@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { mkdirSync, mkdtempSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync } from 'node:fs';
 import { mkdir, rm } from 'node:fs/promises';
 import { execFileSync } from 'node:child_process';
 import { dirname, join, resolve } from 'node:path';
@@ -28,7 +28,7 @@ import { stageWrite } from '../../../memory/src/staging.js';
 import { storeNotification } from '../../../host/src/notifications/store.js';
 import { SessionScheduler } from '../../../host/src/loop/index.js';
 import { createHerdrDataSource, sameFeedContent, type HostDataSourceOptions } from '../../../host/src/herdr/data-source.js';
-import { openSessionRunDb } from '../../../host/src/session-run-db.js';
+import { openSessionHistoryDb, openSessionRunDb } from '../../../host/src/session-run-db.js';
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { atomicPrivateWrite } from '../feed/publisher.js';
 import type { Owner, SessionFeed } from '../contracts.js';
@@ -69,7 +69,7 @@ beforeEach(async () => {
   scheduler = new SessionScheduler(pi, { resolveTimeZone: tz => tz ?? 'UTC', parseAt: value => Date.parse(value), formatInZone: at => new Date(at).toISOString(), parseCron: () => ({}), nextCronAt: () => nextAt });
   await scheduler.loop({ name: 'morning', prompt: 'check external result', cron: '0 8 * * *', tz: 'UTC' }, ctx);
   options = {
-    resolveRunDb: o => ({ ...openSessionRunDb(o.cwd, o.sessionId, project), ledgerOwner: o.sessionId === parent.sessionId ? parent : null }),
+    resolveRunDb: o => ({ ...openSessionRunDb(o.cwd, o.sessionId, project, "existing"), ledgerOwner: o.sessionId === parent.sessionId ? parent : null }),
     openApprovalDbs: () => ({ global: openDb(globalPath), repo: { db: openDb(repoPath), repoKey: 'fixture-repository' } }),
     runEvents: bus, scheduler,
     readUsage: async () => ({ snapshots: [{ ts: now, creditsUsed: 80, resetDate: '2026-02-01', accountLogin: 'fixture', raw: {} }], budget: 100, correctedMonth: null, correctedWindow: null, updatedAt: now }),
@@ -77,6 +77,21 @@ beforeEach(async () => {
   };
 });
 afterEach(async () => { scheduler?.shutdown(); db?.close(); globalDb?.close(); repoDb?.close(); setGlobalDbPathForTests(null); vi.useRealTimers(); vi.unstubAllEnvs(); await rm(dir, { recursive: true, force: true }); });
+it('switches an empty native history feed to the first real store without a reload', async () => {
+  const fresh = join(dir, 'fresh'); await mkdir(fresh); execFileSync('git', ['init', '-q', fresh]);
+  const freshOwner = { ...owner, cwd: fresh };
+  options.resolveRunDb = o => openSessionHistoryDb(o.cwd, o.sessionId);
+  const source = createHerdrDataSource(options);
+  try {
+    expect((await source.snapshot(freshOwner)).runs.rows).toEqual([]);
+    expect(existsSync(join(fresh, '.spider', 'project.db'))).toBe(false);
+    const opened = openSessionRunDb(fresh, owner.sessionId, undefined, 'write');
+    const id = new RunStore(opened.db).create({ sessionId: owner.sessionId, agent: 'worker', name: 'first run' }).id;
+    opened.db.close();
+    expect((await source.snapshot(freshOwner)).runs.rows.map(row => row.id)).toContain(id);
+  } finally { source.dispose(); }
+});
+
 it('closes the last snapshot with its next revision and no further live reads', async () => {
   const source = createHerdrDataSource(options);
   try {
@@ -319,11 +334,11 @@ it('keeps a truthful total when retained completion rows exceed the configured d
 it('reads the exact session-bound run database rather than the caller cwd database', async () => {
   const bound = join(dir, 'bound'); await mkdir(bound); execFileSync('git', ['init', '-q', bound], { env: { ...process.env, TMPDIR: dir } });
   bindSession(globalDb, owner.sessionId, bound);
-  const resolved = openSessionRunDb(owner.cwd, owner.sessionId);
+  const resolved = openSessionRunDb(owner.cwd, owner.sessionId, undefined, "write");
   expect(resolved.dbPath).toBe(join(bound, '.spider', 'project.db'));
   const id = new RunStore(resolved.db).create({ sessionId: owner.sessionId, agent: 'worker', name: 'bound only' }).id;
   new RunStore(resolved.db).start(id); resolved.db.close();
-  options.resolveRunDb = o => openSessionRunDb(o.cwd, o.sessionId);
+  options.resolveRunDb = o => openSessionRunDb(o.cwd, o.sessionId, undefined, "existing");
   const source = createHerdrDataSource(options);
   try { const feed = await source.snapshot(owner); expect(feed.ledger).toEqual({ ready: false }); expect(feed.runs.rows.map(row => row.name)).toEqual(['bound only']); expect(feed.runs.rows.some(row => row.id === ownedRunId)).toBe(false); }
   finally { source.dispose(); }

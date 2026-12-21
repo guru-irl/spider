@@ -1,7 +1,7 @@
 import { skillReviewOptions } from "./skill-reviewer";
 import type { ExtensionContext, ModelRegistry } from "@earendil-works/pi-coding-agent";
-import { openGlobal, openProject, openRepo, type Db, type ProjectInfo } from "@spider/db-core";
-import { openSessionRunDb, resolveSessionRunProject } from "./session-run-db";
+import { openGlobal, type Db, type ProjectInfo } from "@spider/db-core";
+import { liveStore, openSessionRunDb, ownsSessionStore, preparedForBackgroundWrites, resolveSessionRunProject } from "./session-run-db";
 import { digestHistory, type Embedder } from "@spider/memory";
 import { complete, pick, type UsageSinkFactory } from "@spider/models";
 import { emitLog } from "@spider/subagents";
@@ -17,8 +17,11 @@ import { cwdOf, sessionIdOf } from "./session-context";
 interface RuntimeContext {
   sessionId: string;
   cwd: string;
+  injectionCwd?: string;
   project?: ProjectInfo;
   modelRegistry?: unknown;
+  sessionContext?: ExtensionContext;
+  pi?: unknown;
 }
 interface RuntimeEntry {
   context: RuntimeContext;
@@ -119,8 +122,10 @@ export class HostOrganismRuntime {
     if (this.#disposed || !this.admitted()) return; // Keep the receipt in memory when writing is unavailable.
     try {
       const cwd = cwdOf(ctx!) ?? process.cwd();
-      const worktreeDb = openSessionRunDb(cwd, sessionId).db;
+      const worktreeDb = openSessionRunDb(cwd, sessionId, undefined, phase === "startup" ? "deferred" : "write", ctx).db;
       try {
+        if (phase === "startup" && worktreeDb.raw.memory) return;
+        worktreeDb.openForWrite?.();
         worktreeDb.prepare("INSERT OR IGNORE INTO sessions(id,reason,started_at) VALUES (?,?,?)")
           .run(sessionId, "organism-setup-failure", now);
         emitLog(worktreeDb, {
@@ -140,7 +145,7 @@ export class HostOrganismRuntime {
   fromContext(ctx: ExtensionContext): OrganismActionDeps {
     return this.resolve({
       sessionId: sessionIdOf(ctx), cwd: cwdOf(ctx) ?? process.cwd(),
-      modelRegistry: ctx.modelRegistry,
+      modelRegistry: ctx.modelRegistry, sessionContext: ctx,
     });
   }
 
@@ -153,37 +158,37 @@ export class HostOrganismRuntime {
     const key = runtimeKey(context.sessionId, project);
     const existing = this.#entries.get(key);
     if (existing) {
-      existing.context = { ...context, project };
+      existing.context = { ...existing.context, ...context, project };
       return existing.actions;
     }
 
-    const worktreeDb = openProject(project.projectKey);
-    if (worktreeDb.raw.name !== project.dbPath) {
-      worktreeDb.close();
-      throw new Error("Project database changed since session resolution");
-    }
-    let db: Db | undefined;
-    let globalDb: Db;
-    try {
-      db = openRepo(project);
-      globalDb = openGlobal();
-    } catch (error) {
-      db?.close();
-      worktreeDb.close();
-      throw error;
-    }
-    // /bind does not emit another session_start. Without this idempotent insert,
-    // proposals land in the new repo but the session summary updates zero rows.
-    worktreeDb.prepare("INSERT OR IGNORE INTO sessions(id,reason,started_at) VALUES (?,?,?)")
-      .run(context.sessionId, "organism", Date.now());
-    // Getters read current settings rather than freezing configuration at extension load.
-    const config = () => controlConfig("get", project);
     const entry = {} as RuntimeEntry;
     entry.context = { ...context, project };
+    const sessionContext = { sessionManager: { getSessionName: () =>
+      entry.context.sessionContext?.sessionManager?.getSessionName?.() ??
+      (entry.context.pi as { getSessionName?(): string | undefined } | undefined)?.getSessionName?.() } };
+    const globalDb = openGlobal();
+    const owner = ownsSessionStore(project, context.injectionCwd ?? context.sessionContext?.cwd ?? context.cwd, context.sessionId) ? context.sessionId : undefined;
+    const worktreeDb = liveStore(project, "worktree", owner, sessionContext);
+    let db: Db;
+    try { db = liveStore(project, "repo", owner, sessionContext); }
+    catch (error) { worktreeDb.close(); globalDb.close(); throw error; }
+    // /bind does not emit another session_start. Prepare its session only
+    // when the worker is about to write.
+    const ensureSession = () => {
+      worktreeDb.prepare("INSERT OR IGNORE INTO sessions(id,reason,started_at) VALUES (?,?,?)")
+        .run(context.sessionId, "organism", Date.now());
+    };
+    const prepareSession = () => {
+      worktreeDb.openForWrite();
+      ensureSession();
+    };
+    // Getters read current settings rather than freezing configuration at extension load.
+    const config = () => controlConfig("get", project);
     const thisRuntimeLoadedSkills = () => this.getLoadedSkills?.() ?? [];
     const thisRuntimeUsage = this.usage;
     const deps: WorkerDeps = {
-      db, worktreeDb, globalDb, project, getEmbedder: this.getEmbedder,
+      db, worktreeDb, globalDb, project, prepareSession, canStartDeferredDrains: () => preparedForBackgroundWrites(project), getEmbedder: this.getEmbedder,
       onDrainReport: this.onDrainReport,
       get org() { return readOrganismConfig(config()); },
       get curator() { return readCuratorConfig(config()); },

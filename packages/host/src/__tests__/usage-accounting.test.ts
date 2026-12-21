@@ -1,19 +1,46 @@
 import { withPiEvents, hostUnitPorts } from './fixtures/pi-events';
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
-import { bindSession, openGlobal, openDbAt, paths, setGlobalDbPathForTests, type Db } from "@spider/db-core";
+import { bindSession, openForWrite, openGlobal, openDbAt, parsePullRequest, paths, resolveProject, setGlobalDbPathForTests, type Db } from "@spider/db-core";
+import { enqueueSkillReview, runSkillReviewQueue, SkillStore } from "@spider/organism";
+import { sweepRepository } from "@spider/context";
+import { leaseSnapshot, previous, previousRow, publishReport, requestReport, submitDraft, unresolved, type Owner } from "@spider/ledger";
+import { reportNotices } from "../ledger/notices";
+import { openDecisionStore } from "../decisions/store";
+import { publishDecisionNotification } from "../decisions/notifications";
+import { HostOrganismRuntime } from "../organism-runtime";
+import { liveStore } from "../session-run-db";
 import { recordRunUsage, RunStore, registerShared, releaseShared } from "@spider/subagents";
 import { createEventGate } from "../../../subagents/src/rpc-child";
 import { teardownAll } from "../../../subagents/src/coordinators";
 import { resetSharedRegistryForTests } from "../../../subagents/src/child-registry";
 import { UsageAccounting } from "../usage-accounting";
 import spiderExtension from "../extension";
+import { resolveTarget } from "../conversations/target";
 import { controlConfig } from "../control";
 import { windowedHistory } from "./fixtures/windowed-session.js";
 import { testScratchPath } from "./testutil.js";
+import { v0SessionCatalog } from "../../../roam/src/relocate/session-catalog";
 
+const probeFailures = vi.hoisted(() => ({ poll: false, injection: false }));
+vi.mock("@spider/subagents", async original => {
+  const actual = await original<typeof import("@spider/subagents")>();
+  return { ...actual, pollPendingMessages: (...args: Parameters<typeof actual.pollPendingMessages>) => {
+    if (probeFailures.poll) throw new Error("probe-poll-failure");
+    return actual.pollPendingMessages(...args);
+  } };
+});
+vi.mock("../injection-snapshot", async original => {
+  const actual = await original<typeof import("../injection-snapshot")>();
+  return { ...actual, readInjectionSnapshot: (...args: Parameters<typeof actual.readInjectionSnapshot>) => {
+    if (probeFailures.injection) throw new Error("probe-injection-failure");
+    return actual.readInjectionSnapshot(...args);
+  } };
+});
 const projectResolutions = vi.hoisted(() => vi.fn());
 vi.mock("@spider/db-core", async original => {
   const actual = await original<typeof import("@spider/db-core")>();
@@ -40,12 +67,776 @@ function setup(cwd: string, fallback = false, response?: () => Promise<any>, pri
     modelRegistry: { find: () => ({ reasoning: false }), streamSimple: (_model: any, context: any) => ({ result: response ?? (async () => ({ role: "assistant", provider: "fixture", model: "requested", responseModel: "actual", api: "openai-responses", timestamp: 1, stopReason: "stop", usage,
       content: [{ type: "text", text: context.systemPrompt.startsWith("Review a skill candidate.") ? '{"verdict":"new","reason":"reusable"}' : '{"verdict":"new","reason":"durable"}' }] })) }) } };
   spiderExtension(withPiEvents({ registerTool(t: any) { if (t.name === "spider") tool = t; }, registerCommand() {},
-    on(name: string, fn: any) { const list = handlers.get(name) ?? []; list.push(fn); handlers.set(name, list); return () => {}; }, appendEntry() {}, sendMessage() {} } as any), hostUnitPorts);
+    on(name: string, fn: any) { const list = handlers.get(name) ?? []; list.push(fn); handlers.set(name, list); return () => {}; }, appendEntry() {}, sendMessage() {} } as any), { ...hostUnitPorts, decisions: { fetchPullRequest: async () => ({ kind: "open", title: "Test pull request" }) } });
   const emit = async (name: string, event: any = {}) => { for (const fn of handlers.get(name) ?? []) await fn(event, ctx); };
   let stopped = false; const stop = async (reason = "quit") => { if (!stopped) { stopped = true; await emit("session_shutdown", { reason }); } }; stops.push(stop);
   return { session, ctx, emit, stop, execute: (args: any) => tool.execute("fixture", args, undefined, undefined, ctx) };
 }
 const entries = (session: SessionManager) => session.getEntries().filter(e => e.type === "usage");
+
+function stores(cwd: string) {
+  const global = openGlobal();
+  try {
+    return {
+      project: existsSync(join(cwd, ".spider", "project.db")),
+      repo: existsSync(join(cwd, ".spider", "repo.db")),
+      registrations: global.prepare("SELECT project_key FROM projects ORDER BY project_key").pluck().all(),
+    };
+  } finally { global.close(); }
+}
+const empty = { project: false, repo: false, registrations: [] };
+
+it("organism startup leaves an existing unregistered worktree schema unchanged", async () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const cwd = root();
+  controlConfig("set", cwd, "organism.enabled", true);
+  const project = resolveProject(cwd, { mode: "read-only" });
+  const db = openDbAt(project.dbPath, "worktree");
+  try {
+    const schema = () => db.prepare("SELECT name FROM sqlite_schema ORDER BY name").pluck().all();
+    const before = schema();
+    const f = setup(cwd);
+    await f.emit("session_start", { reason: "startup" });
+    expect(schema()).toEqual(before);
+    expect(stores(cwd)).toEqual({ project: true, repo: false, registrations: [] });
+  } finally { db.close(); }
+});
+
+it("startup poll failure does not write an unregistered store", async () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const cwd = root();
+  const project = resolveProject(cwd, { mode: "read-only" });
+  const db = openDbAt(project.dbPath, "worktree");
+  try {
+    const f = setup(cwd);
+    probeFailures.poll = true;
+    try { await f.emit("session_start", { reason: "startup" }); } finally { probeFailures.poll = false; }
+    expect(db.prepare("SELECT description FROM events").all()).toEqual([]);
+    expect(stores(cwd)).toEqual({ project: true, repo: false, registrations: [] });
+  } finally { db.close(); }
+});
+
+it("child injection failure does not write an unregistered store", async () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "1");
+  const cwd = root();
+  const project = resolveProject(cwd, { mode: "read-only", explicitCwd: true });
+  const db = openDbAt(project.dbPath, "worktree");
+  try {
+    const f = setup(cwd);
+    probeFailures.injection = true;
+    try { await f.emit("before_agent_start", { prompt: "hi", systemPromptOptions: { sections: {} } }); } finally { probeFailures.injection = false; }
+    expect(db.prepare("SELECT description FROM events").all()).toEqual([]);
+    expect(stores(cwd)).toEqual({ project: true, repo: false, registrations: [] });
+  } finally { db.close(); }
+});
+
+it("a first worktree write creates both native stores and the owning session", async () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const cwd = root(), f = setup(cwd);
+  f.session.appendSessionInfo("First writer");
+  await f.emit("session_start", { reason: "startup" });
+  expect(stores(cwd)).toEqual(empty);
+  await f.execute({ action: "index", source: "first", content: "quartz" });
+  expect(stores(cwd)).toEqual({ project: true, repo: true, registrations: [cwd] });
+  const db = openDbAt(join(cwd, ".spider", "project.db"), "worktree");
+  try { expect(db.prepare("SELECT name FROM sessions WHERE id=?").pluck().get(f.session.getSessionId())).toBe("First writer"); }
+  finally { db.close(); }
+});
+
+it.each(["fresh", "legacy", "registered", "binding-change", "file-change", "fence-change"] as const)("keeps the catalog writable while a %s project store is locked", async shape => {
+  const cwd = root(), other = join(cwd, "other");
+  mkdirSync(other);
+  if (shape === "fence-change") {
+    openGlobal();
+    mkdirSync(join(cwd, "global", "roam"), { recursive: true });
+    writeFileSync(join(cwd, "global", "roam", "config.json"), "{}");
+  }
+  const project = resolveProject(cwd, { mode: "read-only" });
+  if (shape === "legacy" || shape === "registered") resolveProject(cwd);
+  openDbAt(project.dbPath, "worktree").close();
+  if (shape === "registered") openDbAt(project.repoDbPath, "repo").close();
+  const holder = spawn(process.execPath, ["-e", `
+    const D = require('better-sqlite3');
+    const db = new D(process.argv[1]); db.exec('BEGIN IMMEDIATE');
+    const finish = () => {
+      if (process.argv[2] === 'fence-change') db.prepare('INSERT INTO roam_cursors(peer_machine,peer_stream,last_seq) VALUES (?, ?, 0)').run('', 'mapping-fence');
+      db.exec('COMMIT'); db.close(); process.exit(0);
+    };
+    process.on('SIGUSR1', finish);
+    setTimeout(() => process.exit(2), 10000); // Fail-safe only, not the synchronization signal.
+    process.stdout.write('held\\n');
+  `, project.dbPath, shape], { cwd: process.cwd(), stdio: ["ignore", "pipe", "pipe"] });
+  const holderDone = once(holder, "close");
+  let probe: ReturnType<typeof spawn> | undefined, probeDone: Promise<unknown[]> | undefined;
+  try {
+    await once(holder.stdout!, "data");
+    probe = spawn(process.execPath, ["-e", `
+      const D = require('better-sqlite3');
+      process.once('message', () => {
+        let locked = false, written = false, error = '';
+        try {
+          const project = new D(process.argv[1], { timeout: 0 });
+          try { project.exec('BEGIN IMMEDIATE'); project.exec('ROLLBACK'); }
+          catch (e) { if (e.code === 'SQLITE_BUSY') locked = true; else throw e; }
+          finally { project.close(); }
+          const catalog = new D(process.argv[2], { timeout: 0 });
+          try { catalog.prepare('INSERT INTO session_bindings(session_id, worktree_root, bound_at) VALUES (?, ?, ?)').run(process.argv[4], process.argv[5], 1); written = true; }
+          finally { catalog.close(); }
+          if (process.argv[6] === 'file-change') {
+            const fs = require('node:fs');
+            fs.renameSync(process.argv[1], process.argv[1] + '.old');
+            fs.copyFileSync(process.argv[1] + '.old', process.argv[1]);
+          }
+        } catch (e) { error = String(e); }
+        process.stdout.write(JSON.stringify({ locked, written, error }));
+        process.kill(Number(process.argv[3]), 'SIGUSR1');
+        process.disconnect();
+      });
+      process.send('ready');
+      setTimeout(() => process.exit(2), 10000).unref(); // Fail-safe only, not the synchronization signal.
+    `, project.dbPath, openGlobal().raw.name, String(holder.pid), shape === "binding-change" ? "second-session" : "independent",
+      shape === "binding-change" ? other : "/independent", shape], { cwd: process.cwd(), stdio: ["ignore", "pipe", "pipe", "ipc"] });
+    let output = ""; probe.stdout!.on("data", chunk => { output += String(chunk); });
+    probeDone = once(probe, "close");
+    await once(probe, "message");
+    const catalog = openGlobal(), prepare = catalog.prepare.bind(catalog);
+    let signaled = false;
+    const spy = vi.spyOn(catalog, "prepare").mockImplementation(((sql: string) => {
+      if (!signaled && sql === "SELECT db_path FROM projects WHERE project_key=?") { signaled = true; probe!.send!("go"); }
+      return prepare(sql);
+    }) as typeof catalog.prepare);
+    let failure: unknown;
+    try { openForWrite(project, "worktree", "second-session", undefined, "Second").close(); }
+    catch (error) { failure = error; }
+    finally { spy.mockRestore(); }
+    expect(signaled).toBe(true);
+    expect((await probeDone)[0]).toBe(0);
+    expect((await holderDone)[0]).toBe(0);
+    expect(JSON.parse(output)).toEqual({ locked: true, written: true, error: "" });
+    if (shape === "binding-change") {
+      expect(failure).toMatchObject({ message: "Project changed since resolution" });
+      expect(openGlobal().prepare("SELECT project_key FROM projects").all()).toEqual([]);
+      expect(openGlobal().prepare("SELECT worktree_root FROM session_bindings WHERE session_id='second-session'").pluck().get()).toBe(other);
+    } else if (shape === "file-change" || shape === "fence-change") {
+      expect(failure).toBeInstanceOf(Error);
+      expect(openGlobal().prepare("SELECT project_key FROM projects").all()).toEqual([]);
+      if (shape === "fence-change") {
+        const db = openDbAt(project.dbPath, "worktree");
+        try { expect(db.prepare("SELECT id FROM sessions WHERE id='second-session'").get()).toBeUndefined(); }
+        finally { db.close(); }
+      }
+    } else {
+      expect(failure).toBeUndefined();
+      expect(openGlobal().prepare("SELECT worktree_root FROM session_bindings WHERE session_id='independent'").pluck().get()).toBe("/independent");
+      const db = openDbAt(project.dbPath, "worktree");
+      try { expect(db.prepare("SELECT name FROM sessions WHERE id='second-session'").pluck().get()).toBe("Second"); }
+      finally { db.close(); }
+    }
+  } finally {
+    if (probe && probe.exitCode === null && probe.signalCode === null) probe.kill();
+    if (holder.exitCode === null && holder.signalCode === null) holder.kill("SIGUSR1");
+    if (probeDone) await probeDone;
+    await holderDone;
+  }
+});
+
+it("retries registration after a failed publication without duplicating the session", () => {
+  const cwd = root(), project = resolveProject(cwd, { mode: "read-only" }), catalog = openGlobal();
+  catalog.exec("CREATE TRIGGER reject_project BEFORE INSERT ON projects BEGIN SELECT RAISE(ABORT, 'registration refused'); END");
+  expect(() => openForWrite(project, "worktree", "retry-session", undefined, "Retry")).toThrow("registration refused");
+  expect(stores(cwd)).toEqual({ project: true, repo: true, registrations: [] });
+  expect(catalog.prepare("SELECT count(*) FROM session_bindings WHERE session_id='retry-session'").pluck().get()).toBe(0);
+  catalog.exec("DROP TRIGGER reject_project");
+  openForWrite(project, "worktree", "retry-session", undefined, "Retry").close();
+  openForWrite(project, "worktree", "retry-session", undefined, "Retry").close();
+  expect(stores(cwd)).toEqual({ project: true, repo: true, registrations: [cwd] });
+  const db = openDbAt(project.dbPath, "worktree");
+  try { expect(db.prepare("SELECT id, name FROM sessions WHERE id='retry-session'").all()).toEqual([{ id: "retry-session", name: "Retry" }]); }
+  finally { db.close(); }
+});
+
+it("does not register a first write when the sibling store is corrupt", () => {
+  const cwd = root();
+  mkdirSync(join(cwd, ".spider"), { recursive: true });
+  writeFileSync(join(cwd, ".spider", "repo.db"), "not sqlite");
+  const project = resolveProject(cwd, { mode: "read-only" });
+  expect(() => openForWrite(project, "worktree").close()).toThrow();
+  expect(openGlobal().prepare("SELECT project_key FROM projects").all()).toEqual([]);
+});
+
+it("does not follow a symlinked sibling while registering a first write", () => {
+  const cwd = root(), external = join(cwd, "other.db");
+  openDbAt(external, "repo").close();
+  mkdirSync(join(cwd, ".spider"), { recursive: true });
+  symlinkSync(external, join(cwd, ".spider", "repo.db"));
+  const project = resolveProject(cwd, { mode: "read-only" });
+  expect(() => openForWrite(project, "worktree").close()).toThrow("Native store is not a regular file");
+  expect(openGlobal().prepare("SELECT project_key FROM projects").all()).toEqual([]);
+});
+
+it.each(["worktree", "repo"] as const)("preserves a registered legacy %s store and creates its sibling on the first write", async scope => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const cwd = root();
+  const project = resolveProject(cwd);
+  const existing = scope === "worktree" ? project.dbPath : project.repoDbPath;
+  const legacy = openDbAt(existing, scope);
+  try { legacy.exec("CREATE TABLE legacy_marker(value TEXT); INSERT INTO legacy_marker VALUES ('keep')"); }
+  finally { legacy.close(); }
+  const inode = statSync(existing).ino;
+  const f = setup(cwd);
+  await f.emit("session_start");
+  expect(stores(cwd)).toEqual({ project: scope === "worktree", repo: scope === "repo", registrations: [cwd] });
+  await f.execute({ action: "index", source: "first", content: "quartz" });
+  expect(stores(cwd)).toEqual({ project: true, repo: true, registrations: [cwd] });
+  expect(statSync(existing).ino).toBe(inode);
+  const reopened = openDbAt(existing, scope);
+  try { expect(reopened.prepare("SELECT value FROM legacy_marker").pluck().get()).toBe("keep"); }
+  finally { reopened.close(); }
+});
+
+it("does not follow a symlinked sibling for a registered native project", () => {
+  const cwd = root(), external = join(cwd, "other.db");
+  const project = resolveProject(cwd);
+  openDbAt(project.dbPath, "worktree").close();
+  openDbAt(external, "repo").close();
+  symlinkSync(external, project.repoDbPath);
+  expect(() => openForWrite(project, "worktree", "registered-session")).toThrow("Native store is not a regular file");
+});
+
+it.each(["worktree", "repo"] as const)("refuses a registered legacy %s store with a foreign identity", scope => {
+  const cwd = root();
+  const project = resolveProject(cwd);
+  const existing = scope === "worktree" ? project.dbPath : project.repoDbPath;
+  const missing = scope === "worktree" ? project.repoDbPath : project.dbPath;
+  const db = openDbAt(existing, scope);
+  try { db.prepare("UPDATE roam_meta SET machine_id=? WHERE id=1").run("22222222-2222-4222-8222-222222222222"); }
+  finally { db.close(); }
+  expect(() => openForWrite(project, scope === "worktree" ? "repo" : "worktree")).toThrow("Native store identity does not match");
+  expect(existsSync(missing)).toBe(false);
+});
+
+it("refuses a legacy store whose registered project path differs", () => {
+  const cwd = root();
+  const project = resolveProject(cwd);
+  openDbAt(project.dbPath, "worktree").close();
+  const registered = join(cwd, "different-project.db");
+  openGlobal().prepare("UPDATE projects SET db_path=? WHERE project_key=?").run(registered, project.projectKey);
+  expect(() => openForWrite(project, "repo")).toThrow("Project registration does not match");
+  expect(existsSync(project.repoDbPath)).toBe(false);
+  expect(openGlobal().prepare("SELECT db_path FROM projects WHERE project_key=?").pluck().get(project.projectKey)).toBe(registered);
+});
+
+it("a first repo write creates both native stores and the owning session", async () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const cwd = root(), f = setup(cwd);
+  f.session.appendSessionInfo("Memory writer");
+  await f.emit("session_start", { reason: "startup" });
+  expect(stores(cwd)).toEqual(empty);
+  await f.execute(remember);
+  expect(stores(cwd)).toEqual({ project: true, repo: true, registrations: [cwd] });
+  const db = openDbAt(join(cwd, ".spider", "project.db"), "worktree");
+  try { expect(db.prepare("SELECT name FROM sessions WHERE id=?").pluck().get(f.session.getSessionId())).toBe("Memory writer"); }
+  finally { db.close(); }
+});
+
+it("records a repo-first session after another writer created its stores", async () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const cwd = root(), f = setup(cwd);
+  f.session.appendSessionInfo("Later session");
+  await f.emit("session_start");
+  openForWrite(resolveProject(cwd, { mode: "read-only" }), "worktree").close();
+  const db = openDbAt(join(cwd, ".spider", "project.db"), "worktree");
+  try {
+    expect(db.prepare("SELECT name FROM sessions WHERE id=?").pluck().get(f.session.getSessionId())).toBeUndefined();
+    await f.execute(remember);
+    expect(db.prepare("SELECT name FROM sessions WHERE id=?").pluck().get(f.session.getSessionId())).toBe("Later session");
+  } finally { db.close(); }
+});
+
+it("catalogs a first run when the organism is disabled", async () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const cwd = root(), f = setup(cwd);
+  f.session.appendSessionInfo("Run writer");
+  await f.emit("session_start", { reason: "startup" });
+  expect(stores(cwd)).toEqual(empty);
+  let finish!: (result: { exitCode: number; result: string }) => void;
+  const child = new Promise<{ exitCode: number; result: string }>(resolve => { finish = resolve; });
+  fixtureSpawner.mockImplementationOnce(() => ({ wait: () => child, kill() {}, detach() {} }));
+  try {
+    const reply = await f.execute({ action: "run", agent: "worker", model: "fixture/requested", task: "fixture", context: "fresh" });
+    expect(reply.isError, JSON.stringify(reply)).not.toBe(true);
+    expect(v0SessionCatalog(openGlobal()).sessions).toContainEqual({ id: f.session.getSessionId(), name: "Run writer" });
+  } finally { finish({ exitCode: 0, result: "fixture" }); await new Promise<void>(resolve => setImmediate(resolve)); }
+});
+
+it("removes an untracked pull request without creating stores", async () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const cwd = root(), f = setup(cwd);
+  await f.emit("session_start");
+  const reply = await f.execute({ action: "status", op: "pr", remove: ["https://github.com/example/project/pull/1"] });
+  expect(reply.isError, JSON.stringify(reply)).not.toBe(true);
+  expect(reply.content[0].text).toContain("No pull requests");
+  expect(stores(cwd)).toEqual(empty);
+});
+
+it("decision update registers an existing unlisted worktree", () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const cwd = root(), sessionId = "decision-probe", db = openDbAt(join(cwd, ".spider", "project.db"), "worktree");
+  const fields = { title: "A decision", why: "The choice changes how the fixture is processed.", question: "Which option?", options: [{ label: "One", effect: "Choose the first option." }, { label: "Two", effect: "Choose the second option." }], multiSelect: false, waiting: false };
+  openDecisionStore(db, sessionId).post(fields); db.close();
+  const deferred = liveStore(resolveProject(cwd, { mode: "read-only" }), "worktree", sessionId);
+  try { expect(openDecisionStore(deferred, sessionId).update("D1", { question: "Which option now?" }).question).toBe("Which option now?"); }
+  finally { deferred.close(); }
+  expect(stores(cwd)).toEqual({ project: true, repo: true, registrations: [cwd] });
+});
+
+it.each(["withdraw", "answer", "seen", "delivered", "pull-request-result"] as const)(
+  "registers an existing unlisted worktree on decision %s", op => {
+    vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+    const cwd = root(), sessionId = `decision-${op}`, db = openDbAt(join(cwd, ".spider", "project.db"), "worktree");
+    const original = openDecisionStore(db, sessionId);
+    original.post({ title: "A decision", why: "The choice changes how the fixture is processed.", question: "Which option?", options: [{ label: "One", effect: "Choose the first option." }, { label: "Two", effect: "Choose the second option." }], multiSelect: false, waiting: false });
+    if (op === "delivered") original.answer({ id: "D1", revision: 1, answer: { kind: "custom", text: "chosen" } });
+    if (op === "pull-request-result") original.editPullRequests([parsePullRequest("https://github.com/example/project/pull/1")!], []);
+    db.close();
+    const deferred = liveStore(resolveProject(cwd, { mode: "read-only" }), "worktree", sessionId);
+    try {
+      const store = openDecisionStore(deferred, sessionId);
+      if (op === "withdraw") expect(store.withdraw("D1", "No longer needed").state).toBe("withdrawn");
+      if (op === "answer") expect(store.answer({ id: "D1", revision: 1, answer: { kind: "custom", text: "chosen" } }).state).toBe("answered");
+      if (op === "seen") { store.markSeen("D1", 1); expect(store.list()[0].seenRevision).toBe(1); }
+      if (op === "delivered") { store.markDelivered("D1"); expect(store.pendingAnswers()).toEqual([]); }
+      if (op === "pull-request-result") {
+        expect(store.savePullRequestResult(store.listPullRequests()[0], { kind: "open", title: "Verified PR" }, 123)).toBe(true);
+        expect(store.listPullRequests()[0].title).toBe("Verified PR");
+      }
+    } finally { deferred.close(); }
+    expect(stores(cwd)).toEqual({ project: true, repo: true, registrations: [cwd] });
+  },
+);
+
+it.each(["upsert", "touch", "state", "pinned"] as const)(
+  "registers an existing unlisted repo on skill %s", op => {
+    vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+    const cwd = root(), db = openDbAt(join(cwd, ".spider", "repo.db"), "repo");
+    new SkillStore(db).upsert({ name: "example" }); db.close();
+    const deferred = liveStore(resolveProject(cwd, { mode: "read-only" }), "repo");
+    try {
+      const skills = new SkillStore(deferred);
+      if (op === "upsert") skills.upsert({ name: "example", category: "fixture" });
+      if (op === "touch") skills.touch("example", "use");
+      if (op === "state") skills.setState("example", "stale");
+      if (op === "pinned") skills.setPinned("example", true);
+      expect(skills.get("example")).toMatchObject(op === "upsert" ? { category: "fixture" } : op === "touch" ? { useCount: 1 } : op === "state" ? { state: "stale" } : { pinned: true });
+    } finally { deferred.close(); }
+    expect(stores(cwd)).toEqual({ project: true, repo: true, registrations: [cwd] });
+  },
+);
+
+it("does not write session bookkeeping on an unregistered store during startup", async () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const cwd = root(), f = setup(cwd), file = join(cwd, ".spider", "project.db");
+  openDbAt(file, "worktree").close();
+  await f.emit("session_start", { reason: "startup" });
+  const db = openDbAt(file, "worktree");
+  try { expect(db.prepare("SELECT count(*) FROM sessions WHERE id=?").pluck().get(f.session.getSessionId())).toBe(0); }
+  finally { db.close(); }
+  expect(stores(cwd)).toEqual({ ...empty, project: true });
+});
+
+it("does not write session bookkeeping merely by resolving an organism worker", () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const cwd = root(), file = join(cwd, ".spider", "project.db");
+  openDbAt(file, "worktree").close();
+  const runtime = new HostOrganismRuntime(async () => null);
+  try { runtime.resolve({ cwd, sessionId: "resolve-only" }); } finally { runtime.dispose(); }
+  const db = openDbAt(file, "worktree");
+  try { expect(db.prepare("SELECT count(*) FROM sessions WHERE id='resolve-only'").pluck().get()).toBe(0); }
+  finally { db.close(); }
+  expect(stores(cwd)).toEqual({ ...empty, project: true });
+});
+
+it("registers an existing unlisted worktree before a startup failure receipt", () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const cwd = root(), f = setup(cwd), file = join(cwd, ".spider", "project.db");
+  openDbAt(file, "worktree").close();
+  const runtime = new HostOrganismRuntime(async () => null);
+  try { runtime.recordSetupFailure("startup", new Error("fixture failure"), f.ctx); }
+  finally { runtime.dispose(); }
+  expect(stores(cwd)).toEqual({ project: true, repo: true, registrations: [cwd] });
+  const db = openDbAt(file, "worktree");
+  try { expect(db.prepare("SELECT count(*) FROM run_events WHERE session_id=? AND summary LIKE 'organism drain%'").pluck().get(f.session.getSessionId())).toBe(1); }
+  finally { db.close(); }
+});
+
+it("registers an existing unlisted worktree before recovering a status notice", async () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const cwd = root(), file = join(cwd, ".spider", "project.db"), sessionId = "notice-parent";
+  const db = openDbAt(file, "worktree"), owner: Owner = { project: cwd, sessionId, home: "native" };
+  db.prepare("INSERT INTO sessions(id,started_at,origin_machine) SELECT ?,1,machine_id FROM roam_meta WHERE id=1").run(sessionId);
+  const group = requestReport(db, owner, { eventId: "fixture", ready: true });
+  const snapshot = leaseSnapshot(db, owner, group, "reporter", { previous, previousRow, unresolved, isCurrentRun: () => true });
+  submitDraft(snapshot, { kind: "overview", text: "Fixture status", unresolvedReviewCount: 0 });
+  const publication = publishReport(db, owner, { snapshot });
+  db.close();
+  const deferred = liveStore(resolveProject(cwd, { mode: "read-only" }), "worktree", sessionId);
+  try {
+    const notices = reportNotices(deferred, owner, () => true, { historyDbPath: file });
+    expect(await notices.deliverNotice(publication.publicationId)).toBe("acknowledged");
+    expect(deferred.prepare("SELECT acknowledged_at FROM ledger_notice_intents WHERE publication_id=?").pluck().get(publication.publicationId)).not.toBeNull();
+  } finally { deferred.close(); }
+  expect(stores(cwd)).toEqual({ project: true, repo: true, registrations: [cwd] });
+});
+
+it("registers a bound history store before writing a decision notification", () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const cwd = root(), target = join(cwd, "bound"), sessionId = "bound-decision"; mkdirSync(target);
+  bindSession(openGlobal(), sessionId, target);
+  const history = join(target, ".spider", "project.db"); openDbAt(history, "worktree").close();
+  const db = openDbAt(join(cwd, ".spider", "project.db"), "worktree");
+  try {
+    const store = openDecisionStore(db, sessionId);
+    const decision = store.post({ title: "A decision", why: "The choice changes how the fixture is processed.", question: "Which option?", options: [{ label: "One", effect: "Choose the first option." }, { label: "Two", effect: "Choose the second option." }], multiSelect: false, waiting: false });
+    expect(publishDecisionNotification({ kind: "posted", decision }, store, { cwd, sessionId, toolCallId: "fixture" })).toBe(true);
+    expect(stores(target)).toEqual({ project: true, repo: true, registrations: [target] });
+    const saved = openDbAt(history, "worktree");
+    try { expect(saved.prepare("SELECT count(*) FROM events WHERE session_id=? AND tool='notify'").pluck().get(sessionId)).toBe(1); }
+    finally { saved.close(); }
+  } finally { db.close(); }
+});
+
+it("registers an existing unlisted worktree when tracking a tool call", async () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const cwd = root(), f = setup(cwd), file = join(cwd, ".spider", "project.db");
+  openDbAt(file, "worktree").close();
+  await f.emit("session_start", { reason: "startup" });
+  await f.emit("tool_call", { toolName: "read", toolCallId: "read-one", input: { path: "example" } });
+  expect(stores(cwd)).toEqual({ project: true, repo: true, registrations: [cwd] });
+  const db = openDbAt(file, "worktree");
+  try { expect(db.prepare("SELECT count(*) FROM events WHERE session_id=? AND tool='read'").pluck().get(f.session.getSessionId())).toBe(1); }
+  finally { db.close(); }
+});
+
+it("registers an existing unlisted repo before processing skill reviews", async () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const cwd = root(), file = join(cwd, ".spider", "repo.db"), db = openDbAt(file, "repo");
+  enqueueSkillReview(db, { name: "review-example", body: "---\nname: review-example\ndescription: Use when reviewing an example.\n---\nCheck the example." });
+  db.close();
+  const deferred = liveStore(resolveProject(cwd, { mode: "read-only" }), "repo");
+  try {
+    await runSkillReviewQueue(deferred, { reviewer: async () => {
+      expect(stores(cwd)).toEqual({ project: true, repo: true, registrations: [cwd] });
+      return { verdict: "new", reason: "Reusable example." };
+    }, loadContext: () => ({ rubric: "A reusable technique has a clear trigger.", skills: [] }) });
+    expect(new SkillStore(deferred).get("review-example")?.status).toBe("staged");
+  } finally { deferred.close(); }
+  expect(stores(cwd)).toEqual({ project: true, repo: true, registrations: [cwd] });
+});
+
+it.each(["kill", "steer"] as const)("registers an existing unlisted run store on %s", async action => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const cwd = root(), f = setup(cwd), file = join(cwd, ".spider", "project.db"), db = openDbAt(file, "worktree");
+  const runs = new RunStore(db), row = runs.create({ sessionId: f.session.getSessionId(), agent: "worker" });
+  db.prepare("INSERT INTO run_events(run_id,session_id,ts,type) VALUES (?,?,?,?)")
+    .run(row.id, f.session.getSessionId(), 1, "spider_usage_reported");
+  if (action === "steer") { runs.start(row.id); runs.setLaunch(row.id, { childMode: "rpc" }); }
+  db.close();
+  await f.emit("session_start", { reason: "startup" });
+  const result = await f.execute(action === "kill" ? { action, id: row.id } : { action: "message", to: row.id, message: "/refused" });
+  if (action === "steer") expect(result.isError).toBe(true);
+  expect(stores(cwd)).toEqual({ project: true, repo: true, registrations: [cwd] });
+  const saved = openDbAt(file, "worktree");
+  try {
+    if (action === "kill") expect(new RunStore(saved).get(row.id)?.status).toBe("cancelled");
+    else expect(saved.prepare("SELECT count(*) FROM run_events WHERE run_id=? AND type='steer'").pluck().get(row.id)).toBe(1);
+  } finally { saved.close(); }
+});
+
+it("registers an existing unlisted worktree when restoring run usage", async () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const cwd = root(), f = setup(cwd), db = openDbAt(join(cwd, ".spider", "project.db"), "worktree");
+  const runs = new RunStore(db), row = runs.create({ sessionId: f.session.getSessionId(), agent: "worker" });
+  recordRunUsage(db, row.id, { provider: "fixture", model: "actual", usage });
+  runs.finish(row.id, { status: "done" });
+  db.close();
+  await f.emit("session_start", { reason: "startup" });
+  expect(entries(f.session)).toHaveLength(1);
+  expect(stores(cwd)).toEqual({ project: true, repo: true, registrations: [cwd] });
+  const saved = openDbAt(join(cwd, ".spider", "project.db"), "worktree");
+  try { expect(saved.prepare("SELECT count(*) FROM run_events WHERE run_id=? AND type='spider_usage_reported'").pluck().get(row.id)).toBe(1); }
+  finally { saved.close(); }
+});
+
+it("registers an existing unlisted repo before a conversation sweep", async () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const cwd = root(), sessions = join(cwd, "sessions"); mkdirSync(sessions);
+  openDbAt(join(cwd, ".spider", "repo.db"), "repo").close();
+  const target = resolveTarget(cwd, "sweep");
+  expect(target).toBeDefined();
+  const db = target!.open();
+  try {
+    const result = await sweepRepository(db, { directories: [cwd], sessions: { cwd, sessionDirectory: sessions } }, { owner: "fixture" });
+    expect(result.status).toBe("swept");
+  } finally { db.close(); }
+  expect(stores(cwd)).toEqual({ project: true, repo: true, registrations: [cwd] });
+});
+
+it("scheduled curation registers an existing unlisted repo", async () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const cwd = root(), sessionId = "curation-probe";
+  controlConfig("set", cwd, "organism.enabled", true);
+  openDbAt(join(cwd, ".spider", "repo.db"), "repo").close();
+  const runtime = new HostOrganismRuntime(async () => null);
+  try {
+    const { worker } = runtime.resolve({ cwd, sessionId });
+    const result = await worker.runCurate();
+    expect(result.skipReason).toBeUndefined();
+    expect(stores(cwd)).toEqual({ project: true, repo: true, registrations: [cwd] });
+  } finally { runtime.dispose(); }
+});
+
+it("registers an existing unlisted worktree when removing a tracked pull request", async () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const cwd = root(), f = setup(cwd), url = "https://github.com/example/project/pull/1";
+  const db = openDbAt(join(cwd, ".spider", "project.db"), "worktree");
+  openDecisionStore(db, f.session.getSessionId()).editPullRequests([parsePullRequest(url)!], []); db.close();
+  await f.emit("session_start");
+  expect(stores(cwd)).toEqual({ ...empty, project: true });
+  const absent = await f.execute({ action: "status", op: "pr", remove: ["https://github.com/example/project/pull/2"] });
+  expect(absent.isError, JSON.stringify(absent)).not.toBe(true);
+  expect(stores(cwd)).toEqual({ ...empty, project: true });
+  const reply = await f.execute({ action: "status", op: "pr", remove: [url] });
+  expect(reply.isError, JSON.stringify(reply)).not.toBe(true);
+  expect(stores(cwd)).toEqual({ project: true, repo: true, registrations: [cwd] });
+  expect((await f.execute({ action: "status", op: "pr" })).content[0].text).toContain("No pull requests");
+});
+
+it.each(["approve", "reject"] as const)("registers an existing unlisted repo on skill candidate %s", async op => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const cwd = root(), f = setup(cwd), db = openDbAt(join(cwd, ".spider", "repo.db"), "repo");
+  new SkillStore(db).stageCandidate({ name: "review-example", body: "Use when reviewing an example." }); db.close();
+  await f.emit("session_start");
+  expect(stores(cwd)).toEqual({ ...empty, repo: true });
+  const reply = await f.execute({ action: "skill", op, name: "review-example" });
+  expect(reply.isError, JSON.stringify(reply)).not.toBe(true);
+  expect(stores(cwd)).toEqual({ project: true, repo: true, registrations: [cwd] });
+  const saved = openDbAt(join(cwd, ".spider", "repo.db"), "repo");
+  try { expect(new SkillStore(saved).get("review-example")?.status).toBe(op === "approve" ? "active" : "rejected"); }
+  finally { saved.close(); }
+});
+
+it("registers an existing unlisted worktree before an organism drain writes", async () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const cwd = root(), sessionId = "organism-first-write";
+  controlConfig("set", cwd, "organism.enabled", true);
+  openDbAt(join(cwd, ".spider", "project.db"), "worktree").close();
+  const runtime = new HostOrganismRuntime(async () => null);
+  try {
+    const { worker } = runtime.resolve({ cwd, sessionId });
+    expect(stores(cwd)).toEqual({ ...empty, project: true });
+    await worker.runDrain(sessionId, "shutdown", { transcript: [{ role: "user", content: "Remember this fixture." }] });
+    expect(worker.getLastDrain()?.inputs.messages).toBe(1);
+    expect(stores(cwd)).toEqual({ project: true, repo: true, registrations: [cwd] });
+    const saved = openDbAt(join(cwd, ".spider", "project.db"), "worktree");
+    try { expect(saved.prepare("SELECT count(*) FROM run_events WHERE session_id=? AND summary LIKE 'organism drain%'").pluck().get(sessionId)).toBe(1); }
+    finally { saved.close(); }
+  } finally { runtime.dispose(); }
+});
+
+it("registers an existing unlisted store at the first Ledger mutation", async () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const cwd = root(), f = setup(cwd);
+  openDbAt(join(cwd, ".spider", "project.db"), "project").close();
+  await f.emit("session_start");
+  await f.execute({ action: "ledger", op: "list" });
+  expect(stores(cwd)).toEqual({ ...empty, project: true });
+  const reply = await f.execute({ action: "ledger", op: "add", goal: "Ship", doneWhen: "Verified", next: "Check" });
+  expect(reply.isError, JSON.stringify(reply)).not.toBe(true);
+  expect(stores(cwd)).toEqual({ project: true, repo: true, registrations: [cwd] });
+  expect(JSON.stringify((await f.execute({ action: "ledger", op: "list" })).details)).toContain("Ship");
+});
+
+it("registers an existing unlisted store at the first status request", async () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const cwd = root(), f = setup(cwd);
+  openDbAt(join(cwd, ".spider", "project.db"), "project").close();
+  await f.emit("session_start");
+  expect(stores(cwd)).toEqual({ ...empty, project: true });
+  const reply = await f.execute({ action: "status", op: "refresh" });
+  expect(reply.isError, JSON.stringify(reply)).not.toBe(true);
+  expect(stores(cwd)).toEqual({ project: true, repo: true, registrations: [cwd] });
+});
+
+it("curates an explicit folder independently of the session binding", async () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const cwd = root(), target = join(cwd, "target"); mkdirSync(target);
+  const f = setup(cwd), global = openGlobal();
+  bindSession(global, f.session.getSessionId(), cwd);
+  await f.emit("session_start");
+  const reply = await f.execute({ action: "control", command: "skill", sub: "curate", force: true, cwd: target });
+  expect(reply.isError, JSON.stringify(reply)).not.toBe(true);
+  expect(JSON.stringify(reply)).not.toContain("Project changed since resolution");
+  expect(stores(target)).toEqual({ project: true, repo: true, registrations: [target] });
+});
+
+it.each(["0", "1"])("starts and routes tools without allocating stores (child=%s)", async child => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", child);
+  const cwd = root(), f = setup(cwd);
+  if (child === "0") Object.assign(f.ctx, { hasUI: true, ui: { setWidget: vi.fn(), notify: vi.fn(), custom: vi.fn() } });
+  await f.emit("session_start");
+  expect.soft(stores(cwd)).toEqual(empty);
+  const call = { toolName: "read", toolCallId: "read-one", input: { path: "example" } };
+  await f.emit("tool_call", call);
+  await f.emit("tool_result", { ...call, content: [{ type: "text", text: "example" }] });
+  await f.stop();
+  expect(stores(cwd)).toEqual(empty);
+});
+
+it("shows the first run in the dock mounted before the project store existed", async () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const cwd = root(), f = setup(cwd), setWidget = vi.fn();
+  Object.assign(f.ctx, { hasUI: true, ui: { setWidget, notify: vi.fn(), custom: vi.fn() } });
+  await f.emit("session_start");
+  expect(stores(cwd)).toEqual(empty);
+  let finish!: (result: { exitCode: number; result: string }) => void;
+  const child = new Promise<{ exitCode: number; result: string }>(resolve => { finish = resolve; });
+  fixtureSpawner.mockImplementationOnce(() => ({ wait: () => child, kill() {}, detach() {} }));
+  try {
+    await f.execute({ action: "run", agent: "worker", model: "fixture/requested", task: "fixture", context: "fresh" });
+    expect(setWidget).toHaveBeenCalledWith("spider-agents", expect.any(Function), { placement: "aboveEditor" });
+    expect(stores(cwd)).toEqual({ project: true, repo: true, registrations: [cwd] });
+  } finally {
+    finish({ exitCode: 0, result: "fixture" });
+    await new Promise<void>(resolve => setImmediate(resolve));
+  }
+});
+
+it("treats absent stores as empty through search, list, status and fallback accounting", async () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const cwd = root(), f = setup(cwd);
+  await f.emit("session_start");
+  expect((await f.execute({ action: "recall" })).details).toEqual([]);
+  const target = join(cwd, "other"); mkdirSync(target);
+  for (const args of [
+    { action: "search", query: "absent", cwd: target },
+    { action: "control", command: "memory", sub: "pending" },
+    { action: "control", command: "stats" },
+    { action: "search", query: "absent", kinds: ["content", "memory"] },
+    { action: "search", query: "absent", kinds: ["ledger"] },
+    { action: "skill", op: "list" }, { action: "ask", op: "list" },
+    { action: "ledger", op: "list" }, { action: "status", op: "view" }, { action: "status", op: "pr" },
+    { action: "status", op: "preferences" }, { action: "status", op: "history" },
+  ]) {
+    const reply = await f.execute(args);
+    expect(reply.isError, JSON.stringify({ args, reply })).not.toBe(true);
+  }
+  expect(stores(cwd)).toEqual(empty);
+  expect(stores(target)).toEqual(empty);
+});
+
+it("creates both stores on first index and leaves registration unchanged on reads", async () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const cwd = root(), f = setup(cwd);
+  await f.emit("session_start");
+  const index = { action: "index", source: "fixture", content: "quartz" };
+  await f.execute(index);
+  expect(stores(cwd)).toEqual({ project: true, repo: true, registrations: [cwd] });
+  const projectDb = openDbAt(join(cwd, ".spider", "project.db"), "worktree");
+  try {
+    expect(projectDb.prepare("SELECT id, origin_machine FROM sessions WHERE id=?").get(f.session.getSessionId()))
+      .toEqual({ id: f.session.getSessionId(), origin_machine: projectDb.prepare("SELECT machine_id FROM roam_meta WHERE id=1").pluck().get() });
+  } finally { projectDb.close(); }
+  const global = openGlobal();
+  try {
+    global.prepare("UPDATE projects SET last_seen_at=1").run();
+    await f.emit("session_start", { reason: "reload" });
+    const reply = await f.execute({ action: "search", query: "quartz", kinds: ["content"] });
+    expect(JSON.stringify(reply.details)).toContain("quartz");
+    expect(global.prepare("SELECT last_seen_at FROM projects").pluck().all()).toEqual([1]);
+  } finally { global.close(); }
+  await f.execute({ ...index, source: "second", content: "cobalt" });
+  expect(JSON.stringify((await f.execute({ action: "search", query: "cobalt", kinds: ["content"] })).details)).toContain("cobalt");
+  expect(stores(cwd)).toEqual({ project: true, repo: true, registrations: [cwd] });
+});
+
+it("creates both stores for a first memory and reads it back", async () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const cwd = root(), f = setup(cwd);
+  await f.emit("session_start");
+  await f.execute(remember);
+  expect(JSON.stringify((await f.execute({ action: "recall" })).details)).toContain(remember.content);
+  expect(stores(cwd)).toEqual({ project: true, repo: true, registrations: [cwd] });
+});
+
+it("activates the parent and both stores on the first Ledger write", async () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const cwd = root(), f = setup(cwd);
+  await f.emit("session_start");
+  const added = await f.execute({ action: "ledger", op: "add", goal: "Ship", doneWhen: "Verified", next: "Check" });
+  expect(added.isError, JSON.stringify(added)).not.toBe(true);
+  expect(JSON.stringify((await f.execute({ action: "ledger", op: "list" })).details)).toContain("Ship");
+  expect(stores(cwd)).toEqual({ project: true, repo: true, registrations: [cwd] });
+});
+
+it("registers an existing unlisted store on a write, never on startup or a read", async () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const cwd = root(), f = setup(cwd);
+  openDbAt(join(cwd, ".spider", "project.db"), "project").close();
+  await f.emit("session_start");
+  await f.execute({ action: "search", query: "absent", kinds: ["content"] });
+  expect(stores(cwd)).toEqual({ ...empty, project: true });
+  await f.execute({ action: "index", content: "cobalt", source: "example" });
+  expect(stores(cwd)).toEqual({ project: true, repo: true, registrations: [cwd] });
+});
+
+it("does not allocate project stores for global memory or rejected writes", async () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const cwd = root(), f = setup(cwd);
+  await f.emit("session_start");
+  await f.execute({ ...remember, scope: "global" });
+  expect(JSON.stringify((await f.execute({ action: "recall", scope: "global" })).details)).toContain(remember.content);
+  await f.execute({ ...remember, justification: "" });
+  await f.execute({ action: "ledger", op: "add" });
+  expect(stores(cwd)).toEqual(empty);
+});
+
+it("does not allocate stores for an idle parent with background learning enabled", async () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const cwd = root();
+  controlConfig("set", cwd, "organism.enabled", true);
+  const f = setup(cwd);
+  await f.emit("session_start");
+  expect(stores(cwd)).toEqual(empty);
+  await f.stop();
+  expect(stores(cwd)).toEqual(empty);
+});
+
+it("skips the startup conversation sweep until a repo store exists", async () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const cwd = root(), f = setup(cwd);
+  await f.emit("session_start");
+  const before = resolveTarget(cwd, "sweep")?.open();
+  before?.close();
+  expect(stores(cwd)).toEqual(empty);
+  await f.execute(remember);
+  const after = resolveTarget(cwd, "sweep")?.open();
+  try { expect(after?.raw.name).toBe(join(cwd, ".spider", "repo.db")); }
+  finally { after?.close(); }
+});
+
+it("reads a pull request saved after the decision session mounted on an empty project", async () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const cwd = root(), f = setup(cwd);
+  await f.emit("session_start");
+  const url = "https://github.com/example/project/pull/1";
+  const result = await f.execute({ action: "status", op: "pr", add: [url] });
+  expect(result.isError, JSON.stringify(result)).not.toBe(true);
+  expect(stores(cwd)).toEqual({ project: true, repo: true, registrations: [cwd] });
+  const db = openDbAt(join(cwd, ".spider", "project.db"), "worktree");
+  try { expect(db.prepare("SELECT id FROM sessions WHERE id=?").pluck().get(f.session.getSessionId())).toBe(f.session.getSessionId()); }
+  finally { db.close(); }
+  expect((await f.execute({ action: "status", op: "pr" })).content[0].text).toContain("#1 Test pull request");
+});
 
 function usageLookupDb() {
   const cwd = mkdtempSync(testScratchPath("usage-lookup-"));

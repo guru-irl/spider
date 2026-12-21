@@ -58,9 +58,15 @@ export function reportNotices(
     }
 
     if (typeof target !== "function") {
+      const notice = authorized(pending);
+      if (!notice) return "skipped";
+      if (db.raw.memory || !target.historyDbPath || db.raw.name !== target.historyDbPath) {
+        throw new Error("Local status delivery requires the same session history transaction");
+      }
+      db.openForWrite?.();
       return authorized(() => {
-        const notice = pending();
-        return notice ? receiveNotice(db, owner, target, notice) : "skipped";
+        const current = pending();
+        return current ? receiveNotice(db, owner, target, current) : "skipped";
       });
     }
 
@@ -74,6 +80,8 @@ export function reportNotices(
       return "pending";
     }
 
+    if (!authorized(pending)) return "skipped";
+    db.openForWrite?.();
     return authorized(() => acknowledgeNotice(db, owner, publicationId) ? "acknowledged" : "skipped");
   }
 

@@ -1,8 +1,9 @@
 import { withPiEvents, hostUnitPorts } from './fixtures/pi-events';
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { RunStore, registerShared, setSink, detachShared, getShared, resetSharedRegistryForTests, type SharedHandle } from "@spider/subagents";
+import { bus, openDbAt, openGlobal, resolveProject } from "@spider/db-core";
 import { clearActions } from "../dispatch";
 import { openSessionRunDb } from "../session-run-db";
 import spiderExtension from "../extension";
@@ -42,10 +43,94 @@ afterEach(async () => {
 });
 const tick = async () => { for (let i = 0; i < 5; i++) await new Promise(r => setTimeout(r, 0)); };
 
+it("prepares an unregistered store before recording an adopted running child's usage", async () => {
+  const sessionId = `${scratch}:unregistered-running`;
+  const project = resolveProject(scratch, { mode: "read-only" });
+  const db = openDbAt(project.dbPath, "worktree");
+  let exit!: (value: { exitCode: number; result?: string }) => void;
+  const done = new Promise<{ exitCode: number; result?: string }>(resolve => { exit = resolve; });
+  let adopted = false;
+  let stopObserving = () => {};
+  let completion: Promise<void> | undefined;
+  try {
+    db.prepare("INSERT INTO sessions(id,started_at) VALUES (?,?)").run(sessionId, Date.now());
+    const store = new RunStore(db);
+    const { id } = store.create({ sessionId, agent: "worker", name: "bg", task: "t" });
+    store.start(id);
+    const preparedAtUsage: boolean[] = [];
+    completion = new Promise<void>(resolve => {
+      stopObserving = bus.on(event => {
+        if (event.runId !== id) return;
+        if (event.type === "spider_usage") preparedAtUsage.push(existsSync(project.repoDbPath) && !!openGlobal().prepare("SELECT 1 FROM projects WHERE project_key=?").get(project.projectKey));
+        if (event.type === "status" && (event.payload as { status?: string })?.status === "done") resolve();
+      });
+    });
+    let bound: ((event: Record<string, any>) => void) | undefined;
+    const buffered: Record<string, any>[] = [];
+    const handle: SharedHandle = { wait: () => done, kill: () => {}, killAsync: async () => {},
+      bindEvents(sink) { adopted = true; bound = sink; for (const event of buffered.splice(0)) sink(event); },
+      unbindEvents() { bound = undefined; } } as SharedHandle;
+    registerShared({ runId: id, sessionId, dbPath: project.dbPath, mode: "rpc", handle, survivable: true });
+    setSink(id, () => { throw new Error("old activation"); });
+    await detachShared(sessionId, { ttlMs: 60_000 });
+    const usage = { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, totalTokens: 2, cost: { input: 0.01, output: 0.01, cacheRead: 0, cacheWrite: 0, total: 0.02 } };
+    buffered.push({ type: "spider_usage", provider: "p", model: "m", purpose: "turn", usage });
+    const pi = fakePi(); hosts.push(pi);
+    spiderExtension(withPiEvents(pi as never), hostUnitPorts);
+    vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+    const ctx = { cwd: scratch, ui: { notify() {} }, sessionManager: { getSessionId: () => sessionId, getEntries: () => [] } };
+    await pi.emit("session_start", { type: "session_start", reason: "reload" }, ctx);
+    expect(bound).toBeDefined();
+    expect(db.prepare("SELECT token_count FROM runs WHERE id=?").pluck().get(id)).toBe(2);
+    expect(db.prepare("SELECT type FROM run_events WHERE run_id=? AND type='spider_usage'").pluck().all(id)).toEqual(["spider_usage"]);
+    expect(existsSync(project.repoDbPath)).toBe(true);
+    expect(openGlobal().prepare("SELECT db_path FROM projects WHERE project_key=?").pluck().get(project.projectKey)).toBe(project.dbPath);
+    bound!({ type: "spider_usage", provider: "p", model: "m", purpose: "turn", usage });
+    expect(db.prepare("SELECT token_count FROM runs WHERE id=?").pluck().get(id)).toBe(4);
+    expect(preparedAtUsage).toEqual([true, true]);
+  } finally { exit({ exitCode: 0, result: "done" }); if (adopted) await completion; stopObserving(); db.close(); }
+});
+
+it("prepares an unregistered run store before adopting a completed child", async () => {
+  const sessionId = `${scratch}:unregistered`;
+  const project = resolveProject(scratch, { mode: "read-only" });
+  const db = openDbAt(project.dbPath, "worktree");
+  try {
+    db.prepare("INSERT INTO sessions(id,started_at) VALUES (?,?)").run(sessionId, Date.now());
+    const store = new RunStore(db);
+    const { id } = store.create({ sessionId, agent: "worker", name: "bg", task: "t" });
+    store.start(id);
+    const handle: SharedHandle = { wait: async () => ({ exitCode: 0, result: "completed" }), kill: () => {}, killAsync: async () => {} };
+    registerShared({ runId: id, sessionId, dbPath: project.dbPath, mode: "rpc", handle, survivable: true });
+    setSink(id, () => { throw new Error("old activation"); });
+    await detachShared(sessionId, { ttlMs: 60_000 });
+    await tick();
+    expect(existsSync(project.repoDbPath)).toBe(false);
+    const writesPrepared: boolean[] = [];
+    const off = bus.on(event => {
+      if (event.runId === id && event.type === "status" && (event.payload as { status?: string })?.status === "done") {
+        writesPrepared.push(existsSync(project.repoDbPath) && !!openGlobal().prepare("SELECT 1 FROM projects WHERE project_key=?").get(project.projectKey));
+      }
+    });
+    try {
+      const pi = fakePi(); hosts.push(pi);
+      spiderExtension(withPiEvents(pi as never), hostUnitPorts);
+      vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+      const ctx = { cwd: scratch, ui: { notify() {} }, sessionManager: { getSessionId: () => sessionId, getEntries: () => [] } };
+      await pi.emit("session_start", { type: "session_start", reason: "reload" }, ctx);
+      await tick();
+    } finally { off(); }
+    expect(writesPrepared).toEqual([true]);
+    expect(existsSync(project.repoDbPath)).toBe(true);
+    expect(openGlobal().prepare("SELECT db_path FROM projects WHERE project_key=?").pluck().get(project.projectKey)).toBe(project.dbPath);
+    expect(db.prepare("SELECT status FROM runs WHERE id=?").pluck().get(id)).toBe("done");
+  } finally { db.close(); }
+});
+
 it("session_start adopts a detached child despite invalid childMode config and notifies once", async () => {
   const sessionId = `${scratch}:reload`;
   const ctx = { cwd: scratch, ui: { notify() {} }, sessionManager: { getSessionId: () => sessionId, getEntries: () => [] } };
-  const { db, dbPath } = openSessionRunDb(scratch, sessionId);
+  const { db, dbPath } = openSessionRunDb(scratch, sessionId, undefined, "write");
   const store = new RunStore(db);
   const { id } = store.create({ sessionId, agent: "worker", name: "bg", task: "t" });
   store.start(id);
@@ -80,7 +165,7 @@ it.each(["tui", "rpc"] as const)("adopted notices use the session's %s delivery 
   const notify = vi.fn();
   const ctx = { cwd: scratch, mode, ui: { notify, setFooter: () => {} }, getContextUsage: () => null,
     sessionManager: { getSessionId: () => sessionId, getSessionFile: () => undefined, getEntries: () => [] } };
-  const { db, dbPath } = openSessionRunDb(scratch, sessionId);
+  const { db, dbPath } = openSessionRunDb(scratch, sessionId, undefined, "write");
   const store = new RunStore(db);
   const { id } = store.create({ sessionId, agent: "worker", name: "bg", task: "t" });
   store.start(id);
@@ -123,7 +208,7 @@ it("an adoption that fails is reported to the user instead of failing silently, 
   const sessionId = `${scratch}:refused`;
   const notify = vi.fn();
   const ctx = { cwd: scratch, ui: { notify }, sessionManager: { getSessionId: () => sessionId, getEntries: () => [] } };
-  openSessionRunDb(scratch, sessionId); // the session's DB exists, but holds no row for this run
+  openSessionRunDb(scratch, sessionId, undefined, "write"); // the session's DB exists, but holds no row for this run
   const handle: SharedHandle = { wait: () => new Promise(() => {}), kill: () => {}, killAsync: async () => {} };
   registerShared({ runId: "ghost-run", sessionId, dbPath: "/nowhere/project.db", mode: "rpc", handle, survivable: true });
   setSink("ghost-run", () => {});

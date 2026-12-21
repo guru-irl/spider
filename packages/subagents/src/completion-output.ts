@@ -1,6 +1,8 @@
 import type { Db } from "@spider/db-core";
 import type { TerminalRunStatus } from "./run-store";
 
+type CompletionDb = Pick<Db, "prepare">;
+
 export interface CompletionSignal {
   done: boolean;
   result: string;
@@ -13,7 +15,7 @@ export const NO_DELIVERABLE_RESULT = "No result was finalized: the child exited 
  * responses. A tool-call preamble cannot resolve a blocker or stand in for a final
  * report. Legacy message events without stopReason remain readable as best-effort output.
  */
-export function genuineCompletion(db: Db, runId: string): CompletionSignal {
+export function genuineCompletion(db: CompletionDb, runId: string): CompletionSignal {
   // While the pipe is still parked, its committed question wins even if
   // there was an earlier report or a shutdown hook wrote later prose.
   const wait = db.prepare(`SELECT e.summary, json_extract(e.payload,'$.severity') AS severity
@@ -49,7 +51,7 @@ export function genuineCompletion(db: Db, runId: string): CompletionSignal {
 }
 
 /** Count persisted and gap-buffered steer outcomes together; observed delivery cannot be downgraded. */
-export function summarizeCompletionEvents(db: Db, runId: string, buffered: ReadonlyArray<Record<string, any>> = []): { steerSummary: string; eventsLost: number } {
+export function summarizeCompletionEvents(db: CompletionDb, runId: string, buffered: ReadonlyArray<Record<string, any>> = []): { steerSummary: string; eventsLost: number } {
   const events = db.prepare("SELECT id,type,payload FROM run_events WHERE run_id=? AND type IN ('steer_delivery','steer','warning') ORDER BY id").all(runId) as Array<{ id: number; type: string; payload: string }>;
   let eventsLost = 0;
   const deliveries = new Map<string, string>();
@@ -87,7 +89,7 @@ export function summarizeCompletionEvents(db: Db, runId: string, buffered: Reado
 }
 
 /** Canonical finalized result wins over progress events, including for failed runs. */
-export function latestRunOutput(db: Db, runId: string, fallback?: string): string {
+export function latestRunOutput(db: CompletionDb, runId: string, fallback?: string): string {
   const row = db.prepare("SELECT result FROM runs WHERE id=?").get(runId) as { result: string | null } | undefined;
   const canonical = row?.result?.trim();
   if (canonical) return canonical;
@@ -118,7 +120,7 @@ function isBlankResult(result: string | null | undefined): boolean {
  * runAsync parent-finalizes path) apply the same rule via `Runner.finalize` — fixing
  * only one is a half-fix.
  */
-export function decideOutcome(db: Db, runId: string, exitCode: number, waitResult: string | null | undefined): { status: TerminalRunStatus; result?: string } {
+export function decideOutcome(db: CompletionDb, runId: string, exitCode: number, waitResult: string | null | undefined): { status: TerminalRunStatus; result?: string } {
   if (!isBlankResult(waitResult)) {
     return { status: exitCode === 0 ? "done" : "failed", result: waitResult ?? undefined };
   }

@@ -1,5 +1,6 @@
-import { appendRunEvent, openDbAt, type Db } from "@spider/db-core";
+import { appendRunEvent, openForWrite, openProjectReadOnly, type Db } from "@spider/db-core";
 import { existsSync } from "node:fs";
+import { routedProject } from "../routed-project";
 import { sendIntercom } from "../intercom";
 import { getChild } from "../coordinators";
 import { isLocalRun } from "../roam-origin";
@@ -32,7 +33,7 @@ type OwnedDisposition = { [D in Delivery]: {
 export type OwnedSteerReply = OwnedDisposition & Partial<RunLabel> & Omit<SteerAck, keyof OwnedDisposition | "queued"> & {
   queued: boolean; recipientAcknowledged: false; warning?: string;
 };
-export interface OwnedSteerContext { db?: Db; sessionId: string; isCurrent?(): boolean }
+export interface OwnedSteerContext { db?: Db; sessionId: string; isCurrent?(): boolean; openEventWriter?(): Db }
 interface OwnedSteerResult { content: string; isError: boolean; details: OwnedSteerReply }
 
 function refusedSteer(error: string, label?: RunLabel): OwnedSteerResult {
@@ -45,10 +46,17 @@ function runSteerBlock(db: Db, run: TargetRun): string | undefined {
   if (run.status !== "running" && run.status !== "waiting") return `Subagent ${run.id} is ${run.status}. It cannot accept a reply.`;
   if (run.child_mode !== "rpc") return `Subagent ${run.id} is a one-shot headless print-mode child. Messages cannot steer it. Cancel and confirm termination before starting a new run.`;
 }
-function recordSteer(db: Db, run: TargetRun, text: string, payload: { delivery: string } & Record<string, unknown>): string | undefined {
-  try { appendRunEvent(db, { runId: run.id, sessionId: run.session_id, ts: Date.now(), type: "steer", summary: `Steer ${payload.delivery}: ${text}`, payload }); }
+function recordSteer(db: Db, run: TargetRun, text: string, payload: { delivery: string } & Record<string, unknown>, openEventWriter?: () => Db): string | undefined {
+  let writer: Db | undefined;
+  try {
+    writer = openEventWriter?.() ?? db;
+    writer.openForWrite?.();
+    appendRunEvent(writer, { runId: run.id, sessionId: run.session_id, ts: Date.now(), type: "steer", summary: `Steer ${payload.delivery}: ${text}`, payload });
+  }
   catch { return "The steer transport result is unchanged, but its run event could not be recorded."; }
+  finally { if (writer && writer !== db) writer.close(); }
 }
+
 
 /** Send to an exact run in its active owning session. Never resolve a peer or a run prefix. */
 export async function steerOwnedRun(runId: string, text: string, ctx: OwnedSteerContext): Promise<OwnedSteerResult> {
@@ -66,14 +74,14 @@ export async function steerOwnedRun(runId: string, text: string, ctx: OwnedSteer
     if (!text.trim()) return refuse("Steer text must not be blank.");
     if (Buffer.byteLength(text, "utf8") > MAX_STEER_BYTES) return refuse("Steer text exceeds 16 KiB.");
     if (isSlashCommand(text)) {
-      recordSteer(db, run, text, { accepted: false, delivered: false, delivery: "refused", error: SLASH_REFUSAL });
+      recordSteer(db, run, text, { accepted: false, delivered: false, delivery: "refused", error: SLASH_REFUSAL }, ctx.openEventWriter);
       return refuse(SLASH_REFUSAL);
     }
     const child = getChild(ctx.sessionId, run.id);
     if (!child?.steer || child.cancellationReason || (run.status === "waiting" && child.isAttached?.() === false)) return refuse(`Subagent ${run.id} has no live RPC pipe in its owning session. Check whether it is still attached to this session.`);
     const ack = await child.steer(text);
     const delivery = ack.delivery === "consumed by an extension, not delivered" ? ack.delivery : ack.delivered ? "delivered" : ack.delivery === "no reply yet, delivery unknown" ? ack.delivery : ack.accepted || ack.childAccepted ? "accepted but not confirmed" : "refused";
-    const warning = recordSteer(db, run, text, { transport: "rpc", ...ack, delivery });
+    const warning = recordSteer(db, run, text, { transport: "rpc", ...ack, delivery }, ctx.openEventWriter);
     const stillWaiting = () => (db.prepare("SELECT status FROM runs WHERE id=?").get(run.id) as { status: string } | undefined)?.status === "waiting";
     const retryHint = () => stillWaiting() ? " The child is waiting for your reply. Send another reply, or use spider kill to stop it." : "";
     if (delivery === "refused") {
@@ -103,6 +111,7 @@ export function makeMessageHandler(): (args: any, ctx: any) => Promise<{ content
     let runLabel: RunLabel | undefined;
     const refuse = (error: string) => refusedSteer(error, runLabel);
     let remoteDb: Db | undefined;
+    let openEventWriter: (() => Db) | undefined;
     try {
       const to = typeof args.to === "string" ? args.to.trim() : "";
       if (!to || typeof args.message !== "string" || !args.message.trim()) throw new Error("message requires a non-empty session or run target and message");
@@ -119,7 +128,12 @@ export function makeMessageHandler(): (args: any, ctx: any) => Promise<{ content
           const route = selected[0];
           runLabel = { runId: route.run_id };
           if (!existsSync(route.db_path)) return refuse(`Subagent ${route.run_id}'s owning database is unavailable; steering was not attempted.`);
-          remoteDb = openDbAt(route.db_path, "worktree"); eventDb = remoteDb;
+          const project = routedProject(ctx.globalDb, route.db_path);
+          if (!project) return refuse(`Subagent ${route.run_id}'s owning project cannot be verified; steering was not attempted.`);
+          remoteDb = openProjectReadOnly(project);
+          if (!remoteDb) return refuse(`Subagent ${route.run_id}'s owning database is unavailable; steering was not attempted.`);
+          eventDb = remoteDb;
+          openEventWriter = () => openForWrite(project, "worktree");
           matches = childTarget(remoteDb, route.run_id, ctx.sessionId ?? "");
           if (matches.length === 0) return refuse(`Subagent ${route.run_id}'s launch record is unavailable; steering was not attempted.`);
         }
@@ -130,12 +144,12 @@ export function makeMessageHandler(): (args: any, ctx: any) => Promise<{ content
       if (matches.length === 1) {
         run = matches[0];
         runLabel = labelFor(run);
-        if (run.session_id === ctx.sessionId) return await steerOwnedRun(run.id, args.message, { db: eventDb, sessionId: ctx.sessionId });
+        if (run.session_id === ctx.sessionId) return await steerOwnedRun(run.id, args.message, { db: eventDb, sessionId: ctx.sessionId, openEventWriter });
         const blocked = runSteerBlock(eventDb, run);
         if (blocked) return refuse(blocked);
         if (run.status === "waiting") return refuse(`Subagent ${run.id} is waiting for a reply from its owning session ${run.session_id}.`);
         if (isSlashCommand(args.message)) {
-          recordSteer(eventDb, run, args.message, { accepted: false, delivered: false, delivery: "refused", error: SLASH_REFUSAL });
+          recordSteer(eventDb, run, args.message, { accepted: false, delivered: false, delivery: "refused", error: SLASH_REFUSAL }, openEventWriter);
           return refuse(SLASH_REFUSAL);
         }
         if (!run.intercom_session) return refuse(`This run is owned by session ${run.session_id}; steer it from there, or check bundled intercom readiness and launch a new run.`);
@@ -145,7 +159,7 @@ export function makeMessageHandler(): (args: any, ctx: any) => Promise<{ content
         to: destination, message: args.message, fromSession: ctx.sessionId,
         kind: args.kind, timeoutMs: args.timeoutMs, ephemeral: !!run,
       });
-      const warning = run && recordSteer(eventDb, run, args.message, { transport: "intercom", ...res, accepted: res.acceptance.accepted, delivered: false, delivery: res.delivered ? "accepted but not confirmed" : res.deliveryState === "unknown" && !res.brokerRefused ? "no reply yet, delivery unknown" : "refused" });
+      const warning = run && recordSteer(eventDb, run, args.message, { transport: "intercom", ...res, accepted: res.acceptance.accepted, delivered: false, delivery: res.delivered ? "accepted but not confirmed" : res.deliveryState === "unknown" && !res.brokerRefused ? "no reply yet, delivery unknown" : "refused" }, openEventWriter);
       if (run && (res.timedOut || res.deliveryState === "unknown" && !res.brokerRefused)) return { content: `Message to child ${run.id}: no reply yet, delivery unknown. The steer may still be delivered; do not resend. ${res.error ?? ""}`, isError: false,
         details: { ...res, accepted: res.acceptance.accepted, delivered: false, delivery: "no reply yet, delivery unknown", ...runLabel, ...(warning ? { warning } : {}) } };
       if (run && res.delivered) return { content: `Message to child ${run.id}: accepted but not confirmed. Broker acceptance is not evidence of conversation entry.`, isError: false,

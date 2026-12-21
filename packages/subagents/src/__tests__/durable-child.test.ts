@@ -2,7 +2,7 @@
 import { afterEach, beforeAll, expect, test, vi } from 'vitest';
 import { spawn, execFileSync } from 'node:child_process';
 import { once } from 'node:events';
-import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, mkdtempSync, rmSync, existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { createConnection } from 'node:net';
@@ -10,7 +10,7 @@ import * as adoption from '../durable-adoption';
 import { connectDurableChild } from '../durable-child';
 import { buildViteFixture as build } from '../../../../scripts/test-fixture-build.js';
 import { freshDb, testScratchPath } from './helpers/testutil';
-import { openDbAt } from '@spider/db-core';
+import { openDbAt, openForWrite, openGlobal, resolveProject, setGlobalDbPathForTests, type Db } from '@spider/db-core';
 import { RunStore } from '../run-store';
 import { defaultSpawner } from '../spawn-default';
 import { isProcessAlive } from '../kill-process';
@@ -31,8 +31,8 @@ async function until<T>(probe: () => T | Promise<T>, check: (value: T) => boolea
   for (;;) { const value = await probe(); if (check(value)) return value; if (Date.now() > end) throw new Error(`Deadline waiting for ${String(value)}`); await new Promise(r => setTimeout(r, 20)); }
 }
 function json(path: string): any { try { return JSON.parse(readFileSync(path, 'utf8')); } catch { return null; } }
-function fixture(longPath = false) {
-  const db = freshDb(), store = new RunStore(db);
+function fixture(longPath = false, existingDb?: Db) {
+  const db = existingDb ?? freshDb(), store = new RunStore(db);
   const { id } = store.create({ sessionId: 'planner', agent: 'worker', task: 'finish after a steer' }); store.start(id); store.setLaunch(id, { childMode: 'rpc' });
   const directory = testScratchPath('sa-' + id.slice(0, 8) + (longPath ? '/nested-' + 'x'.repeat(80) : '')); mkdirSync(directory, { recursive: true });
   const dbPath = (db.raw as any)?.name;
@@ -231,10 +231,16 @@ test('idle unauthenticated clients cannot keep a finished supervisor alive', asy
 
 // Break caught: a failed parent notification was marked delivered and lost on the next resume.
 test('a failed completion notification stays recoverable for the next resume', async () => {
-  const f = fixture(), h = defaultSpawner(f.spec); h.detach();
+  const cwd = mkdtempSync(testScratchPath('routed-'));
+  cleanups.push(() => rmSync(cwd, { recursive: true, force: true }));
+  setGlobalDbPathForTests(join(cwd, 'global.db'));
+  vi.stubEnv('GIT_CEILING_DIRECTORIES', resolve(cwd, '..'));
+  cleanups.push(() => { setGlobalDbPathForTests(null); vi.unstubAllEnvs(); });
+  const project = resolveProject(cwd, { mode: 'read-only' });
+  const f = fixture(false, openForWrite(project, 'worktree')), h = defaultSpawner(f.spec); h.detach();
   await h.steer!('recover this completion'); await h.wait();
-  const elsewhere = freshDb(), globalDb = openDbAt(testScratchPath(`routes-${randomUUID()}.db`), 'global');
-  cleanups.push(() => elsewhere.close(), () => globalDb.close());
+  const elsewhere = freshDb(), globalDb = openGlobal();
+  cleanups.push(() => elsewhere.close());
   globalDb.prepare('INSERT INTO run_routes (run_id,session_id,db_path) VALUES (?,?,?)').run(f.id, 'planner', f.spec.supervisor.dbPath);
   const ctx = { db: elsewhere, globalDb, sessionId: 'planner', cwd: resolve('.'), runDbPath: elsewhere.raw.name };
   await adoptReloadedChildren({ ...ctx, pi: { sendMessage() { throw new Error('Parent is unavailable'); } } });

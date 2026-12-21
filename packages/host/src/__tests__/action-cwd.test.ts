@@ -7,7 +7,7 @@
 // Fixture dirs are `git init`-ed before any resolution call so resolveProject's
 // git-toplevel walk cannot escape into this real spider checkout.
 import { afterEach, describe, expect, it } from "vitest";
-import { mkdtempSync, mkdirSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, rmSync, symlinkSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { execFileSync } from "node:child_process";
 import { bindSession, openGlobal, setGlobalDbPathForTests, type Db } from "@spider/db-core";
@@ -113,7 +113,8 @@ describe("buildActionCtx cwd resolution", () => {
     // safeRealpath resolves `link` to `nested` (inside the tree) only to DECIDE
     // containment; the returned cwd is the caller's original symlink path, verbatim.
     expect(ctx.cwd).toBe(link);
-    expect(ctx.repoDb.raw.name).toBe(join(repo, ".git", "spider", "repo.db"));
+    expect(ctx.project.repoDbPath).toBe(join(repo, ".git", "spider", "repo.db"));
+    expect(existsSync(ctx.project.repoDbPath)).toBe(false);
   });
 
   it("path-prefix edge case: a sibling dir sharing a string prefix is NOT treated as contained", () => {

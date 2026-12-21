@@ -88,6 +88,8 @@ describe('schema 14 compatibility test setup', () => {
     expect(script).toContain('ROAM_V14_SOURCE=');
     expect(script).toContain('LEDGER_V14_SOURCE=');
     expect(script).toContain('ROAM_V14_REQUIRED=1');
+    // Fetch runs in a short-lived repository that the script removes on exit.
+    expect(script).toMatch(/git -c gc\.auto=0 -c maintenance\.auto=false -C "\$archive_repo" fetch/);
   });
 });
 
@@ -856,6 +858,12 @@ describe('CI acceptance contract', () => {
     expect(rootRun.run).not.toContain('SPIDER_HERDR_E2E_HC=');
     expect(rootRun.run).toContain('-u SPIDER_HERDR_E2E_HC');
     expect(herdrRun.run).toContain(` ${coreAssignment} node `);
+    expect(herdrRun.run).toContain('SPIDER_HERDR_E2E_DIRECT_SCENARIOS=1');
+    const packaged = step(herdr, 'Verify package contents');
+    expect(packaged).toBeDefined();
+    expect(herdr.steps.indexOf(packaged)).toBeLessThan(herdr.steps.indexOf(herdrRun));
+    expect(packaged.run).toContain('npm pack --json --ignore-scripts');
+    expect(packaged.run).toContain('node scripts/assert-bundle.mjs --package');
     expect(rootRun.run).toContain("workers=$(node --input-type=module -e \"import { prWorkers } from './scripts/selection/manifest.mjs'; console.log(prWorkers)\")");
     expect(rootRun.run).toContain('--maxWorkers="$workers"');
     for (const job of [root, herdr]) {
@@ -866,6 +874,23 @@ describe('CI acceptance contract', () => {
     const legacy = step(root, 'Set up Node 22.23.4 for the shipped bootstrap');
     expect(legacy.if).toBe("steps.inputs.outputs.root == 'true' && contains(inputs.files, 'packages/roam/src/__tests__/provision-legacy-inventory.test.ts')");
     for (const item of afterCheck.filter(item => item !== legacy)) expect(item.if).toBe("steps.inputs.outputs.root == 'true'");
+  });
+
+  it('preserves isolated Herdr story evidence when a named test fails', () => {
+    const herdr = workflow('test-files').jobs.herdr!;
+    const run = step(herdr, 'Run test files');
+    const archive = step(herdr, 'Archive failed Herdr fixtures');
+    const upload = step(herdr, 'Upload failed Herdr fixtures');
+    expect(run.id).toBe('herdr_tests');
+    expect(archive.if).toBe("failure() && steps.herdr_tests.outcome == 'failure'");
+    expect(archive.run).toContain('tar -czf');
+    expect(archive.run).toContain("--exclude='e2/_pack'");
+    expect(archive.run).toContain('-C .spider/scratch e2');
+    expect(upload.if).toBe("failure() && steps.herdr_tests.outcome == 'failure'");
+    expect(upload.uses).toBe('actions/upload-artifact@v4');
+    expect(upload.with).toMatchObject({ name: 'named-herdr-failures', path: '${{ runner.temp }}/named-herdr-failures.tar.gz', 'if-no-files-found': 'error' });
+    expect(herdr.steps.indexOf(archive)).toBeGreaterThan(herdr.steps.indexOf(run));
+    expect(herdr.steps.indexOf(upload)).toBeGreaterThan(herdr.steps.indexOf(archive));
   });
 
   it('validates all named files before choosing either runner', () => {

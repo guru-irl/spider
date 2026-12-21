@@ -251,7 +251,8 @@ it("cleanup runs in finally when a routing db.close throws", async () => {
   // A tracked call opens the real per-activation routing DB. Substitute only
   // its close operation, not registration, action dispatch or cleanup.
   const dbCore = await import("@spider/db-core");
-  const open = vi.spyOn(dbCore, "openProject");
+  openDbAt(join(scratch, ".spider", "project.db"), "project").close();
+  const open = vi.spyOn(dbCore, "openExistingStore");
   for (const fn of pi.hooks.get("tool_call") ?? []) await fn({ toolName: "read", input: {} });
   const routingDb = open.mock.results.find(r => r.type === "return")!.value as Db;
   open.mockRestore();

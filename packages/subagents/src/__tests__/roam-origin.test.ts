@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { appendRunEvent, bus, openDb, openDbReadOnly, type Db } from "@spider/db-core";
-import { mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { V13 } from "../../../db-core/src/__tests__/fixtures/historical-schemas";
 import { createReplica } from "@spider/db-core/testutil";
 import { RunStore } from "../run-store";
@@ -9,7 +9,7 @@ import { reapOrphanRuns } from "../reaper";
 import { killRun, matchKillTargets } from "../kill";
 import { diagnoseDurableChildren, discoverDurableChildren } from "../durable-adoption";
 import { isLocalRun } from "../roam-origin";
-import { getShared, releaseShared } from "../child-registry";
+import { detachShared, getShared, registerShared, releaseShared } from "../child-registry";
 import { makeChildReporter } from "../child-reporter";
 import { makeMessageHandler } from "../actions/message";
 import { adoptReloadedChildren, makeAsyncNotifier, makeRunHandler } from "../actions/run";
@@ -34,6 +34,13 @@ function insert(db: Db, id: string, origin: string, status = "running", session 
 }
 function event(db: Db, id: string, type: string, payload: unknown) {
   appendRunEvent(db, { runId: id, sessionId: "owner", ts: Date.now(), type, payload });
+}
+function completionSettled(id: string): Promise<void> {
+  const entry = getShared(id), sink = entry?.sink;
+  if (!entry || !sink) throw new Error("Missing adopted completion sink");
+  return new Promise(resolve => {
+    entry.sink = (shared, exit) => { try { return sink(shared, exit); } finally { resolve(); } };
+  });
 }
 
 it("discovers and diagnoses a routed schema-13 store after an unreadable route", () => {
@@ -85,6 +92,8 @@ it("adopts and delivers a schema-13 routed child without migrating its store", a
     .run(JSON.stringify({ version: 1, directory: dir }));
   legacy.close();
   global.db.prepare("INSERT INTO run_routes(run_id, session_id, db_path) VALUES ('legacy-adopted', 'owner', ?)").run(legacyPath);
+  const before = statSync(legacyPath), entries = readdirSync(dirname(legacyPath));
+  const catalogBefore = global.db.raw.serialize();
   let delivered!: (value: any) => void;
   const completion = new Promise<any>(resolve => { delivered = resolve; });
   const ctx = { db: current.db, globalDb: global.db, sessionId: "owner", cwd: current.root,
@@ -97,9 +106,115 @@ it("adopts and delivers a schema-13 routed child without migrating its store", a
     try {
       expect(untouched.pragma("user_version")).toBe(13);
       expect(untouched.prepare("SELECT status FROM runs WHERE id='legacy-adopted'").get()).toEqual({ status: "done" });
-      expect(untouched.prepare("SELECT count(*) AS n FROM run_events WHERE type='completion_delivered'").get()).toEqual({ n: 1 });
+      expect(untouched.prepare("SELECT run_id, type FROM run_events ORDER BY id").all()).toEqual([
+        { run_id: 'legacy-adopted', type: 'child_supervisor' },
+        { run_id: 'legacy-adopted', type: 'status' },
+        { run_id: 'legacy-adopted', type: 'completion_delivered' },
+      ]);
     } finally { untouched.close(); }
+    const after = statSync(legacyPath);
+    expect({ dev: after.dev, ino: after.ino }).toEqual({ dev: before.dev, ino: before.ino });
+    expect(readdirSync(dirname(legacyPath)).filter(name => !entries.includes(name) &&
+      name !== `${basename(legacyPath)}-wal` && name !== `${basename(legacyPath)}-shm`)).toEqual([]);
+    expect(global.db.raw.serialize()).toEqual(catalogBefore);
   } finally { releaseShared("legacy-adopted"); }
+}, 5000);
+
+it("retries a legacy completion when the first notification fails", async () => {
+  const current = fixture(), global = createReplica("global", local); replicas.push(global);
+  const legacyPath = join(current.root, "legacy-retry.db"), dir = join(current.root, "retry-supervisor");
+  mkdirSync(dir); writeFileSync(join(dir, "exit.json"), JSON.stringify({ exitCode: 0, result: "recovered result" }));
+  const legacy = openDb(legacyPath);
+  legacy.exec(V13.worktree); legacy.raw.pragma("user_version = 13");
+  legacy.prepare("INSERT INTO runs (id, session_id, agent, status, child_mode) VALUES ('legacy-retry', 'owner', 'worker', 'running', 'rpc')").run();
+  legacy.prepare("INSERT INTO run_events (run_id, session_id, ts, type, payload) VALUES ('legacy-retry', 'owner', 1, 'child_supervisor', ?)")
+    .run(JSON.stringify({ version: 1, directory: dir }));
+  legacy.close();
+  global.db.prepare("INSERT INTO run_routes(run_id, session_id, db_path) VALUES ('legacy-retry', 'owner', ?)").run(legacyPath);
+  const catalogBefore = global.db.raw.serialize();
+  const ctx = { db: current.db, globalDb: global.db, sessionId: "owner", cwd: current.root,
+    runDbPath: current.db.raw.name, pi: { sendMessage: () => { throw new Error("not available"); } } };
+  try {
+    expect(adoptReloadedChildren(ctx).adopted).toContain("legacy-retry");
+    await completionSettled("legacy-retry");
+    const afterFailure = openDbReadOnly(legacyPath)!;
+    try {
+      expect(afterFailure.prepare("SELECT status FROM runs WHERE id='legacy-retry'").pluck().get()).toBe("running");
+      expect(afterFailure.prepare("SELECT type FROM run_events ORDER BY id").pluck().all()).toEqual(["child_supervisor"]);
+    } finally { afterFailure.close(); }
+    const sent = vi.fn((_message: { content: string }) => {});
+    expect(adoptReloadedChildren({ ...ctx, pi: { sendMessage: sent } }).adopted).toContain("legacy-retry");
+    await completionSettled("legacy-retry");
+    expect(sent).toHaveBeenCalledOnce();
+    expect(sent.mock.calls[0][0].content).toContain("recovered result");
+    const completed = openDbReadOnly(legacyPath)!;
+    try { expect(completed.prepare("SELECT type FROM run_events ORDER BY id").pluck().all()).toEqual(["child_supervisor", "status", "completion_delivered"]); }
+    finally { completed.close(); }
+    expect(global.db.raw.serialize()).toEqual(catalogBefore);
+  } finally { releaseShared("legacy-retry"); }
+}, 5000);
+
+it("refuses ordinary steer writes to an unproved legacy run store", async () => {
+  const current = fixture(), global = createReplica("global", local); replicas.push(global);
+  const legacyPath = join(current.root, "legacy-steer.db"), legacy = openDb(legacyPath);
+  legacy.exec(V13.worktree); legacy.raw.pragma("user_version = 13");
+  legacy.prepare("INSERT INTO runs (id, session_id, agent, status, child_mode, intercom_session) VALUES ('legacy-steer', 'owner', 'worker', 'running', 'rpc', 'child')").run();
+  legacy.close();
+  global.db.prepare("INSERT INTO run_routes(run_id, session_id, db_path) VALUES ('legacy-steer', 'owner', ?)").run(legacyPath);
+  const before = statSync(legacyPath), entries = readdirSync(dirname(legacyPath)), catalogBefore = global.db.raw.serialize();
+  const result = await makeMessageHandler()({ to: "legacy-steer", message: "Check the result" },
+    { db: current.db, globalDb: global.db, sessionId: "peer", pi: {} });
+  expect(result).toMatchObject({ isError: true, content: expect.stringMatching(/owning project cannot be verified/) });
+  const snapshot = openDbReadOnly(legacyPath)!;
+  try {
+    expect(snapshot.pragma("user_version")).toBe(13);
+    expect(snapshot.prepare("SELECT * FROM run_events").all()).toEqual([]);
+  } finally { snapshot.close(); }
+  const after = statSync(legacyPath);
+  expect({ dev: after.dev, ino: after.ino }).toEqual({ dev: before.dev, ino: before.ino });
+  expect(readdirSync(dirname(legacyPath)).filter(name => !entries.includes(name) &&
+    name !== `${basename(legacyPath)}-wal` && name !== `${basename(legacyPath)}-shm`)).toEqual([]);
+  expect(global.db.raw.serialize()).toEqual(catalogBefore);
+});
+
+it.each(["row", "store"] as const)("does not write or recreate a missing legacy %s at completion", async missing => {
+  const current = fixture(), global = createReplica("global", local); replicas.push(global);
+  const legacyPath = join(current.root, "missing-at-completion.db");
+  const legacy = openDb(legacyPath);
+  legacy.exec(V13.worktree); legacy.raw.pragma("user_version = 13");
+  legacy.prepare("INSERT INTO runs (id, session_id, agent, status, child_mode) VALUES ('legacy-missing', 'owner', 'worker', 'running', 'rpc')").run();
+  legacy.close();
+  global.db.prepare("INSERT INTO run_routes(run_id, session_id, db_path) VALUES ('legacy-missing', 'owner', ?)").run(legacyPath);
+  let finish!: (exit: { exitCode: number; result: string }) => void;
+  const completed = new Promise<{ exitCode: number; result: string }>(resolve => { finish = resolve; });
+  registerShared({ runId: "legacy-missing", sessionId: "owner", dbPath: legacyPath, mode: "rpc", survivable: true,
+    handle: { durable: true, wait: () => completed, kill() {} } });
+  await detachShared("owner");
+  const send = vi.fn();
+  const ctx = { db: current.db, globalDb: global.db, sessionId: "owner", cwd: current.root,
+    runDbPath: current.db.raw.name, pi: { sendMessage: send } };
+  try {
+    expect(adoptReloadedChildren(ctx).adopted).toContain("legacy-missing");
+    if (missing === "row") {
+      const db = openDb(legacyPath, { fileMustExist: true });
+      try { db.prepare("DELETE FROM runs WHERE id='legacy-missing'").run(); } finally { db.close(); }
+    } else unlinkSync(legacyPath);
+    const entries = readdirSync(dirname(legacyPath));
+    const catalogBefore = global.db.raw.serialize();
+    const settled = completionSettled("legacy-missing");
+    finish({ exitCode: 0, result: "late result" });
+    await settled;
+    expect(send).not.toHaveBeenCalled();
+    expect(global.db.raw.serialize()).toEqual(catalogBefore);
+    expect(readdirSync(dirname(legacyPath)).filter(name => !entries.includes(name) &&
+      name !== `${basename(legacyPath)}-wal` && name !== `${basename(legacyPath)}-shm`)).toEqual([]);
+    if (missing === "store") expect(existsSync(legacyPath)).toBe(false);
+    else {
+      const db = openDbReadOnly(legacyPath)!;
+      try { expect(db.prepare("SELECT * FROM run_events").all()).toEqual([]); }
+      finally { db.close(); }
+    }
+  } finally { releaseShared("legacy-missing"); }
 }, 5000);
 
 it("uses local origin for legacy, empty-origin, and foreign runs across schema changes", async () => {

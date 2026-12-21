@@ -16,11 +16,11 @@ import { withPiEvents, hostUnitPorts } from './fixtures/pi-events';
 // handleControl), the same way c1-memory-routing.test.ts does, against isolated,
 // git-initialized scratch directories -- never the real repo.db or global spider.db.
 import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
-import { mkdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
-import { setGlobalDbPathForTests, openRepo, resolveProject } from "@spider/db-core";
+import { setGlobalDbPathForTests, openDbAt, openGlobal, openRepo, resolveProject } from "@spider/db-core";
 import { addMemory, MemoryOverflowError } from "@spider/memory";
 import spiderExtension from "../extension";
 import { renderSpiderResult } from "../render-result";
@@ -185,13 +185,37 @@ describe("control memory admin: status / consolidate / forget", () => {
       uuid = saved.details.uuid;
       if (status === "archived") await tool.execute("forget", { action: "control", command: "memory", sub: "forget", uuid, cwd: dir }, {});
     }
+    const repoPath = resolveProject(dir, { explicitCwd: true, mode: "read-only" }).repoDbPath;
+    if (status === "unknown") expect(existsSync(repoPath)).toBe(false);
     const res = await tool.execute("approve", { action: "control", command: "memory", sub: "approve", uuid, scope: "repo", cwd: dir }, {});
+    if (status === "unknown") expect(existsSync(repoPath)).toBe(false);
     const want = `control memory approve: no staged entry '${uuid}' in scope 'repo'`;
     expect(res.content[0].text).toContain(want);
     const out = rendered(res, "approve");
     expect(out).toContain(want);
     expect(out).not.toContain("✗ null");
   });
+
+  it.each([['approve', 'staged', 'active'], ['reject', 'staged', 'rejected'], ['forget', 'active', 'archived']] as const)(
+    '%s registers an existing unlisted store before changing the entry', async (sub, initial, expected) => {
+      const dir = join(scratch, `unlisted-${sub}`); mkdirSync(dir, { recursive: true });
+      const project = resolveProject(dir, { explicitCwd: true, mode: 'read-only' });
+      const db = openDbAt(project.repoDbPath, 'repo');
+      let uuid: string;
+      try { uuid = addMemory(db, 'repo', { category: 'preference', content: `fixture ${sub}`, source: 'user', status: initial }).uuid; }
+      finally { db.close(); }
+      const global = openGlobal();
+      try { expect(global.prepare('SELECT project_key FROM projects').all()).toEqual([]); }
+      finally { global.close(); }
+      const result = await makeTool().execute('change', { action: 'control', command: 'memory', sub, uuid, scope: 'repo', cwd: dir }, {});
+      expect(result.content[0].text).not.toMatch(/^Error:/);
+      const check = openDbAt(project.repoDbPath, 'repo');
+      try { expect(check.prepare('SELECT status FROM memory WHERE uuid=?').pluck().get(uuid)).toBe(expected); }
+      finally { check.close(); }
+      const registered = openGlobal();
+      try { expect(registered.prepare('SELECT project_key FROM projects').pluck().all()).toEqual([project.projectKey]); }
+      finally { registered.close(); }
+    });
 
   it("forget without a uuid returns a clear error", async () => {
     const dir = join(scratch, "forget-no-uuid-repo"); mkdirSync(dir, { recursive: true });

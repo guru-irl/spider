@@ -1,16 +1,30 @@
-import { expect, test } from "vitest";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { expect, onTestFinished, test } from "vitest";
 import * as bytes from "../client/bytes";
 
 type Result = { exit: number | null; signal: string | null; stdout: Buffer; hcError?: string };
 const invoke = (Reflect.get(bytes, "invokeExecResult") ?? (async () => { throw Error("missing result client"); })) as
   (binary: string, argv: readonly string[], env: Readonly<NodeJS.ProcessEnv>, options: { timeoutMs: number; maxStdout: number }) => Promise<Result>;
 
-test("timeout releases inherited pipes even after the direct child exits", async()=>{
-  const code=`require('node:child_process').spawn(process.execPath,['-e','setTimeout(()=>{},8000)'],{stdio:'inherit'}).unref()`;
-  const start=Date.now();
+test("timeout releases inherited pipes while a detached descendant is alive", async()=>{
+  const dir=mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!,"exec-result-")), pidFile=join(dir,"pid");
+  onTestFinished(()=>{
+    try {
+      if (existsSync(pidFile)) {
+        const pid=Number(readFileSync(pidFile,"utf8"));
+        if (Number.isSafeInteger(pid) && pid>0) try {process.kill(pid,"SIGKILL");} catch (error) {
+          if ((error as NodeJS.ErrnoException).code!=="ESRCH") throw error;
+        }
+      }
+    } finally {rmSync(dir,{recursive:true,force:true});}
+  });
+  const code=`const {spawn}=require('node:child_process');const {writeFileSync}=require('node:fs');const child=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'inherit',detached:true});writeFileSync(${JSON.stringify(pidFile)},String(child.pid));child.unref()`;
   const result=await invoke(process.execPath,["-e",code],{},{timeoutMs:1500,maxStdout:100});
   expect(result.hcError).toBe("cli-timeout");
-  expect(Date.now()-start).toBeLessThan(6000);
+  const pid=Number(readFileSync(pidFile,"utf8"));
+  expect(Number.isSafeInteger(pid) && pid>0).toBe(true);
+  expect(()=>process.kill(pid,0)).not.toThrow();
 },15000);
 
 test("preserves stdout on nonzero exit while draining noisy stderr", async () => {

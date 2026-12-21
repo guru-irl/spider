@@ -192,6 +192,15 @@ export function createLedgerApply(p:ApplyPorts):(d:Driver,pin:Ref)=>Promise<void
       }
       const exports = new Map<string,Ref>(), committed = new Map<string,Ref>();
       const byId = new Map(units.map(unit=>[unit.id,unit]));
+      async function exported(source:Unit,key:string){
+        let ref=exports.get(key);
+        if(!ref){
+          const produced=await effect({unit:source,verb:'db:export',key});
+          ref=await copy(source.machine,hub,produced);
+          exports.set(key,ref);
+        }
+        return ref;
+      }
       async function dependencies(unit:Unit) {
         const proofs:Ref[] = [], homes:HomeProof[] = [];
         const completed:{unit:string;machine:MachineId;ref:Ref}[] = [];
@@ -203,12 +212,7 @@ export function createLedgerApply(p:ApplyPorts):(d:Driver,pin:Ref)=>Promise<void
         for (const key of unit.proofs) {
           const source = producers.get(key);
           requireCut(source && source.files.every(f=>!pending.has(fileKey(source.machine,f))));
-          let ref = exports.get(key);
-          if (!ref) {
-            const produced = await effect({unit:source,verb:"db:export",key});
-            ref = await copy(source.machine,hub,produced);
-            exports.set(key,ref);
-          }
+          const ref=await exported(source,key);
           homes.push(await verifiedProof(p,d,files,ref,key));
           proofs.push(await copy(hub,unit.machine,ref));
         }
@@ -240,6 +244,11 @@ export function createLedgerApply(p:ApplyPorts):(d:Driver,pin:Ref)=>Promise<void
         const receipt = await effect({unit,verb:"db:committed",proof});
         await p.verifyCommitted(unit,receipt);
         committed.set(unit.id,receipt);
+      }
+      // A home with no dependent unit still determines the result that
+      // every holder must acknowledge. Never infer it from the ack itself.
+      for(const [key,source] of producers)if(!exports.has(key)){
+        await verifiedProof(p,d,files,await exported(source,key),key);
       }
       await settledRun();
       requireCut(latch && !(await scan(p,d,r)).size);

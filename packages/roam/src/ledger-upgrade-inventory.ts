@@ -1,7 +1,8 @@
+import { userDataDirectory, userDataFile } from "./user-data-integrity";
 import { isBoxParticipant, pendingMoveHolds, readDepartures } from "./ledger-upgrade-moves";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
-import { closeSync, constants, fstatSync, linkSync, lstatSync, mkdtempSync, openSync, readdirSync, readSync, realpathSync, rmSync, unlinkSync, writeFileSync, writeSync, type Stats } from "node:fs";
+import { closeSync, constants, fstatSync, linkSync, lstatSync, mkdtempSync, openSync, readdirSync, readSync, realpathSync, rmSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { tmpdir } from "node:os";
 import type Database from "better-sqlite3";
@@ -145,8 +146,11 @@ function assertDirectory(path: string): void {
   const stat = lstatSync(path);
   if (!stat.isDirectory() || stat.isSymbolicLink() || realpathSync(path) !== path) throw new Error("Unsafe directory");
 }
+function assertDataDirectory(path: string): void {
+  if (!userDataDirectory(lstatSync(path)) || realpathSync(path) !== path) throw new Error("Unsafe directory");
+}
 function sameStat(a: ReturnType<typeof fstatSync>, b: ReturnType<typeof fstatSync>): boolean {
-  return a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs && b.nlink === 1;
+  return a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs && a.uid === b.uid && a.mode === b.mode && b.nlink === 1;
 }
 function missing(path: string): boolean {
   try { assertDirectory(dirname(path)); return !lstatSync(path, { throwIfNoEntry: false }); }
@@ -155,8 +159,7 @@ function missing(path: string): boolean {
 function readBounded(path: string, limit: number, privateFile = false): Buffer {
   assertDirectory(dirname(path));
   const initial = lstatSync(path);
-  if (!initial.isFile() || initial.nlink !== 1 || realpathSync(path) !== path ||
-      typeof process.getuid === "function" && initial.uid !== process.getuid() ||
+  if (!userDataFile(initial) || realpathSync(path) !== path ||
       privateFile && process.platform !== "win32" && (initial.mode & 0o077) !== 0) throw new Error("Unsafe file");
   if (!Number.isSafeInteger(initial.size) || initial.size < 0 || initial.size > limit) throw new Error("Oversized file");
   const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -178,7 +181,7 @@ function json(bytes: Buffer): unknown {
 }
 
 function sidecars(path: string): void {
-  assertDirectory(dirname(path));
+  assertDataDirectory(dirname(path));
   const name = basename(path);
   if (readdirSync(dirname(path)).some(n => n === `${name}-wal` || n === `${name}-shm` || n === `${name}-journal` || n.startsWith(`${name}-mj`))) {
     throw new Error("Unaccounted SQLite sidecar");
@@ -195,13 +198,10 @@ type DatabaseSnapshot = { sha256: string; size: number; bytes?: Buffer; file?: s
 
 // Keep source databases closed to SQLite. Copy and hash through a verified
 // descriptor; SQLite opens only the private snapshot under scratch.
-function copyDatabase(path: string, destination?: string, requireSafeMode = false, limit = DB_LIMIT): DatabaseSnapshot {
+function copyDatabase(path: string, destination?: string, limit = DB_LIMIT): DatabaseSnapshot {
   sidecars(path);
-  assertDirectory(dirname(path));
   const initial = lstatSync(path, { bigint: true });
-  if (!initial.isFile() || initial.nlink !== 1n || realpathSync(path) !== path ||
-      typeof process.getuid === "function" && initial.uid !== BigInt(process.getuid()) ||
-      requireSafeMode && process.platform !== "win32" && (initial.mode & 0o022n) !== 0n) throw new Error("Unsafe file");
+  if (!userDataFile(initial) || realpathSync(path) !== path) throw new Error("Unsafe file");
   if (initial.size < 0n || initial.size > BigInt(limit)) throw new Error("Oversized file");
   const same = (a: typeof initial, b: typeof initial) => a.dev === b.dev && a.ino === b.ino && a.size === b.size &&
     a.mode === b.mode && a.uid === b.uid && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs && b.nlink === 1n;
@@ -245,7 +245,7 @@ export function copyCommittedDatabase(path: string, destination: string,
   const stat = lstatSync(parent);
   if (typeof process.getuid === "function" && stat.uid !== process.getuid() ||
       process.platform !== "win32" && (stat.mode & 0o077) !== 0) throw new Error("Unsafe snapshot directory");
-  const snapshot = copyDatabase(path, destination, true, Math.min(limits.database, limits.scratch));
+  const snapshot = copyDatabase(path, destination, Math.min(limits.database, limits.scratch));
   return { sha256: snapshot.sha256, size: snapshot.size };
 }
 function value(v: unknown): unknown {
@@ -726,11 +726,11 @@ class TranscriptFormatError extends Error {}
 
 function header(path: string, expected: boolean): Header | TranscriptDefect | null {
   let fd: number | undefined, identified = false;
-  let before: Stats | undefined;
+  // An untrusted input is not evidence of an unrelated non-session file.
+  assertDataDirectory(dirname(path));
+  const before = lstatSync(path);
+  if (!userDataFile(before) || realpathSync(path) !== path) throw new Error("Unsafe transcript");
   try {
-    assertDirectory(dirname(path));
-    before = lstatSync(path);
-    if (!before.isFile() || before.nlink !== 1 || realpathSync(path) !== path) throw new Error("Unsafe transcript");
     fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     if (!sameStat(before, fstatSync(fd))) throw new Error("Changed transcript");
     const bytes = Buffer.alloc(Math.min(HEADER_LIMIT, before.size)); let used = 0, end = -1;
@@ -806,7 +806,7 @@ function header(path: string, expected: boolean): Header | TranscriptDefect | nu
     return { path, id: parsed.id, cwd: parsed.cwd, version: version as number, timestamp: parsed.timestamp,
       sha256: hash(line), contentSha256, ...(defect ? { defect } : {}) };
   } catch (error) {
-    if (error instanceof TranscriptFormatError && before && fd !== undefined) {
+    if (error instanceof TranscriptFormatError && fd !== undefined) {
       const digest = createHash("sha256"), chunk = Buffer.allocUnsafe(64 * 1024);
       let position = 0;
       while (position < before.size) {
@@ -843,7 +843,7 @@ function transcriptHeaders(roots: string[], placedFiles: string[], errors: Issue
     }
   }
   function visit(dir: string, mode: "root" | "project" | "children" | "child"): void {
-    assertDirectory(dir);
+    assertDataDirectory(dir);
     const names = readdirSync(dir, { withFileTypes: true }).sort((a, b) => order(a.name, b.name));
     for (const entry of names) {
       const path = join(dir, entry.name);
@@ -922,7 +922,7 @@ export function collectOffline(sources: SourceList, options: CollectOptions): Ma
     let snapshot: DatabaseSnapshot;
     if (restored) {
       recoveredBytes.set(path, copyDatabase(path).sha256);
-      if (snapshotDir) snapshot = copyDatabase(restored.path, join(snapshotDir, `${snapshotSequence++}.db`), true);
+      if (snapshotDir) snapshot = copyDatabase(restored.path, join(snapshotDir, `${snapshotSequence++}.db`));
       else {
         // The global catalog is needed before scratch overlap can be ruled out.
         sidecars(restored.path);

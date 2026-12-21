@@ -9,6 +9,7 @@ import { bindSession, openForWrite, openGlobal, openDbAt, parsePullRequest, path
 import { SkillStore } from "@spider/organism";
 import { openDecisionStore } from "../decisions/store";
 import { HostOrganismRuntime } from "../organism-runtime";
+import { liveStore } from "../session-run-db";
 import { recordRunUsage, RunStore, registerShared, releaseShared } from "@spider/subagents";
 import { createEventGate } from "../../../subagents/src/rpc-child";
 import { teardownAll } from "../../../subagents/src/coordinators";
@@ -313,6 +314,31 @@ it("removes an untracked pull request without creating stores", async () => {
   expect(reply.isError, JSON.stringify(reply)).not.toBe(true);
   expect(reply.content[0].text).toContain("No pull requests");
   expect(stores(cwd)).toEqual(empty);
+});
+
+it("decision update registers an existing unlisted worktree", () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const cwd = root(), sessionId = "decision-probe", db = openDbAt(join(cwd, ".spider", "project.db"), "worktree");
+  const fields = { title: "A decision", why: "The choice changes how the fixture is processed.", question: "Which option?", options: [{ label: "One", effect: "Choose the first option." }, { label: "Two", effect: "Choose the second option." }], multiSelect: false, waiting: false };
+  openDecisionStore(db, sessionId).post(fields); db.close();
+  const deferred = liveStore(resolveProject(cwd, { mode: "read-only" }), "worktree", sessionId);
+  try { expect(openDecisionStore(deferred, sessionId).update("D1", { question: "Which option now?" }).question).toBe("Which option now?"); }
+  finally { deferred.close(); }
+  expect(stores(cwd)).toEqual({ project: true, repo: true, registrations: [cwd] });
+});
+
+it("scheduled curation registers an existing unlisted repo", async () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const cwd = root(), sessionId = "curation-probe";
+  controlConfig("set", cwd, "organism.enabled", true);
+  openDbAt(join(cwd, ".spider", "repo.db"), "repo").close();
+  const runtime = new HostOrganismRuntime(async () => null);
+  try {
+    const { worker } = runtime.resolve({ cwd, sessionId });
+    const result = await worker.runCurate();
+    expect(result.skipReason).toBeUndefined();
+    expect(stores(cwd)).toEqual({ project: true, repo: true, registrations: [cwd] });
+  } finally { runtime.dispose(); }
 });
 
 it("registers an existing unlisted worktree when removing a tracked pull request", async () => {

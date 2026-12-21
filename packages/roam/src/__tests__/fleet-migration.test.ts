@@ -644,6 +644,38 @@ test("hub backup-set input is reserved under its pin action",()=>{
   expect(child.document).toEqual(input);expect(child.ordinal).toBe(10);
 });
 
+test("replay supplies earlier same-site stops to receipt verification",()=>{
+  const s=scenario();s.stop();let previous=false;
+  replayMigration(s.log,spec,{...ports,verify(...args){
+    const e=args[1].event;
+    if(e.kind==="success" && e.step==="stop" && e.target===hub && e.session===uuid(31)) {
+      const history:import("../fleet-record").TargetState["history"] = Reflect.get(args,3) ?? [];
+      previous=history.some(entry=>entry.intent.step==="stop" && entry.intent.session===uuid(30) && entry.result?.kind==="success");
+    }
+    return true;
+  }});
+  expect(previous).toBe(true);
+});
+test("distinct stream samples journal their input even when the bytes match",async({onTestFinished})=>{
+  const dir=await mkdtemp(join(tmpdir(),"migration-"));onTestFinished(()=>rm(dir,{recursive:true,force:true}));
+  const s=scenario();s.stop();const parent=s.begin("prepare");
+  for(const verb of ["db:settle","db:inventory","db:backup-a"] as const) for(const m of machines)s.child(parent,m,verb);
+  s.child(parent,hub,"pin:backup-a");s.child(parent,hub,"db:sync");
+  const bytes=Buffer.from(canonicalJson({version:1,verb:"db:streams"})),input=pin(hub,sha("document"),"inputs");
+  input.ref.artifact={name:"inputs.json",bytes:bytes.length,sha256:createHash("sha256").update(bytes).digest("hex")};
+  s.add({kind:"inputs",parent,verb:"db:streams",pin:input});
+  const ordinal=migrationOrdinal("prepare","db:streams",0),action=ports.actionId(parent,hub,"db:streams",s.log.specSha256,ordinal);
+  const child={parent,target:hub,step:"prepare",verb:"db:streams",input,inputsSha256:input.ref.artifact.sha256} as const;
+  s.add({...child,kind:"reserve",sample:0,action,ordinal});s.add({kind:"child",action});
+  s.add({kind:"result",action,outcome:"success",pin:pin(hub,action),observation:observation(hub,action)});
+  for(const m of machines.slice(1))s.child(parent,m,"db:streams");
+  await seed(dir,s.log);
+  const record=migrationJournal(dir,spec,ports),driver=driverJournal(record,{...effects,inputs:async()=>input});
+  await driver.inputs(parent,hub,"db:streams",bytes);
+  expect((await driver.intent({...child,sample:1})).fresh).toBe(true);
+  expect((await record.read()).children.at(-1)?.document).toEqual(input);
+});
+
 test("re-entering the prepare hook reuses consumed inputs and completed transfers without a second grant",async({onTestFinished})=>{
   const dir = await mkdtemp(join(tmpdir(),"migration-"));
   onTestFinished(()=>rm(dir,{recursive:true,force:true}));

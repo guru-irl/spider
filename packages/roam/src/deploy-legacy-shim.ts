@@ -21,7 +21,8 @@ function syncDirectory(path:string):void {
   const fd = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
   try { fsyncSync(fd); } finally { closeSync(fd); }
 }
-function notice(run:string):Buffer {
+export function inertNotice(run:string):Buffer {
+  check(/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(run));
   return Buffer.from(`export default function(pi) {\n  pi.on("session_start", (_event, ctx) => {\n    const message = "Spider is paused for deployment ${run}.";\n    if (ctx.hasUI) ctx.ui.notify(message, "warning");\n    else process.stderr.write(message + "\\n");\n  });\n}\n`);
 }
 export function captureLegacyShim(path:string):ShimSnapshot {
@@ -52,7 +53,7 @@ function save(path:string,bytes:Buffer,mode:number):void {
 export function saveLegacyFence(site:Site,at:At,snapshot:ShimSnapshot):Artifact {
   check(at.slot === "act" && same(snapshot,captureLegacyShim(snapshot.path),true));
   const original = {path:snapshot.path,dev:snapshot.dev,ino:snapshot.ino,mode:snapshot.mode,sha256:snapshot.sha256,content:snapshot.bytes.toString("base64")};
-  const journal:Journal = {version:1,run:at.run,action:at.action,slot:at.slot,original,noticeSha256:hash(notice(at.run))};
+  const journal:Journal = {version:1,run:at.run,action:at.action,slot:at.slot,original,noticeSha256:hash(inertNotice(at.run))};
   const bytes = Buffer.from(canonicalJson(journal)), name = "legacy-shim.json";
   check(bytes.length <= limit * 2);
   const path = artifactPath(site,at.run,at.action,at.slot,name);
@@ -74,7 +75,7 @@ function load(site:Site,from:At,ref:Artifact):{journal:Journal;original:ShimSnap
   } finally { closeSync(fd); }
   const value = strictFleetJson(bytes);
   check(keys(value,"action,noticeSha256,original,run,slot,version") && value.version === 1 && value.run === from.run && value.action === from.action && value.slot === from.slot &&
-    value.noticeSha256 === hash(notice(from.run)) && keys(value.original,"content,dev,ino,mode,path,sha256"));
+    value.noticeSha256 === hash(inertNotice(from.run)) && keys(value.original,"content,dev,ino,mode,path,sha256"));
   const row = value.original;
   check(typeof row.path === "string" && typeof row.dev === "string" && /^\d+$/.test(row.dev) && typeof row.ino === "string" && /^\d+$/.test(row.ino) &&
     Number.isInteger(row.mode) && (row.mode as number) >= 0 && (row.mode as number) <= 0o777 && !((row.mode as number) & 0o022) &&
@@ -89,7 +90,7 @@ export function observeLegacyFence(site:Site,from:At,ref:Artifact):"before"|"aft
   try {
     const {original} = load(site,from,ref), current = captureLegacyShim(original.path);
     if (same(current,original,true)) return "before";
-    if (current.mode === original.mode && current.bytes.equals(notice(from.run))) return "after";
+    if (current.mode === original.mode && current.bytes.equals(inertNotice(from.run))) return "after";
     return "unknown";
   } catch { return "unknown"; }
 }
@@ -98,7 +99,7 @@ async function replace(site:Site,from:At,ref:Artifact,guard:()=>Promise<void>,di
   const expected = direction === "fence" ? "before" : "after";
   await guard();
   check(observeLegacyFence(site,from,ref) === expected);
-  const parent = dirname(original.path), bytes = direction === "fence" ? notice(from.run) : original.bytes;
+  const parent = dirname(original.path), bytes = direction === "fence" ? inertNotice(from.run) : original.bytes;
   const temp = join(parent,`.spider-fence-${randomBytes(16).toString("hex")}.tmp`);
   save(temp,bytes,original.mode);
   await guard();

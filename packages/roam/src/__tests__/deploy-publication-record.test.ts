@@ -3,6 +3,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, 
 import { join } from "node:path";
 import { expect, it, onTestFinished } from "vitest";
 import { canonicalJson, type Request, type Site } from "../deploy-wire";
+import { inertNotice } from "../deploy-legacy-shim";
 import { localPublicationRecord, publicationMarkerBytes, publicationRecordBytes, publishedBoxRecord, publishedInertRecord, publishedRecord } from "../deploy-publication-record";
 import { createLedgerPublication, type Cut, type LegacyEvidence, type PublicationPorts } from "../deploy-ledger-publication";
 import { deployFakes } from "./deploy-fakes";
@@ -154,6 +155,12 @@ it("holds on an interrupted second Mac rename until the matching marker is commi
   const before = record(current, oldSha, protectedDirs), after = record(sibling, newSha, protectedDirs);
   const markerFile = marker(site, current, before);
   expect(await publishedRecord(site)).toEqual({ sha: oldSha, manifestSha256: before.manifestSha256, path: before.path });
+  const active=readFileSync(shim);
+  writeFileSync(shim,inertNotice(run));
+  await expect(publishedRecord(site)).rejects.toThrow();
+  await expect(publishedRecord(site,{run,mode:"inert"})).resolves.toMatchObject({path:before.path});
+  await expect(publishedRecord(site,{run:"11111111-1111-4111-8111-111111111111",mode:"inert"})).rejects.toThrow();
+  writeFileSync(shim,active);
   const markerBytes = readFileSync(markerFile), input = {installedRoot:current,archiveSha256:oldSha,
     pointer:{path:markerFile,sha256:hash(markerBytes)},releaseManifest:{artifact:{sha256:before.manifestSha256}}} as unknown as InstalledInputs;
   expect(await verifyMacPublication(site,input,markerBytes)).toBe(true);

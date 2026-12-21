@@ -1,3 +1,4 @@
+import { inertNotice } from "./deploy-legacy-shim";
 import { withProcessLock, writePrivateJson } from '@spider/herdr/sessions/registry';
 import { privateDirectory } from './fleet-observe';
 import { validMigrationSpec, type MigrationLog, type MigrationSpec } from './fleet-migration';
@@ -223,10 +224,10 @@ async function runSnapshotJob(site:Site,args:readonly string[],stdin:Buffer,io:I
     if (route.coreId!==q.core) throw Error('snapshot-managers');
     const core=createCoreProbe(route,manager),directory=await proveCoreDirectory(route,core);
     const managerInventory=await observeManagerInventory(manager.platform,manager.uid,section.managers,route,
-      (argv,timeout)=>manager.run(argv,undefined,timeout));
+      (argv,timeout)=>manager.run(argv,undefined,timeout),manager.directory,q.run);
     if (await proveCoreDirectory(route,core)!==directory) throw Error('snapshot-managers');
     const observed=await observeInstalled(site,{node:q.stage.node.path,nodeSha256:q.stage.node.sha256,activeCli:captured.activeCli,activeSha256:captured.activeSha256},
-      pinnedNodeVersionRunner(q.stage.node.sha256));
+      pinnedNodeVersionRunner(q.stage.node.sha256),captured.loaderSha256===hash(inertNotice(q.run))?{mode:"inert",run:q.run}:{mode:"active"});
     const shim=await observeShimMode(site,observed.pin,captured.loader,section.shim,q.run);
     const facts={...captured,...await measureSite(site,q.stage.node.path,section.reserveBytes),...partial,shim,managerInventory,
       installed:observed.pin,staticInspection:observed.inspection,deployPolicySha256:hash(policyBytes)};

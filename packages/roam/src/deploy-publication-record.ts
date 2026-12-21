@@ -1,3 +1,4 @@
+import { inertNotice } from "./deploy-legacy-shim";
 import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, closeSync, constants, fchmodSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
@@ -175,9 +176,10 @@ export function publicationMarkerBytes(site: Site, packageDir: string, bytes: Bu
 }
 
 /** Re-read the same validated record after checking the active binding. */
-export async function readPublishedRecord(site:Site):Promise<{sha:string;manifestSha256:string;path:string;bytes:Buffer}> {
-  const first = await publishedRecord(site), bytes = recordBytes(first.path), record = parseRecord(bytes);
-  const second = await publishedRecord(site);
+export type ShimExpectation={mode:"active"}|{mode:"inert";run:string};
+export async function readPublishedRecord(site:Site,expected?:ShimExpectation):Promise<{sha:string;manifestSha256:string;path:string;bytes:Buffer}> {
+  const first = await publishedRecord(site,expected), bytes = recordBytes(first.path), record = parseRecord(bytes);
+  const second = await publishedRecord(site,expected);
   if (first.sha !== second.sha || first.path !== second.path || first.manifestSha256 !== second.manifestSha256 ||
       record.archiveSha256 !== first.sha || record.manifestSha256 !== first.manifestSha256) return bad();
   return {...first,bytes};
@@ -186,8 +188,12 @@ export async function readPublishedRecord(site:Site):Promise<{sha:string;manifes
 type PublishedRecord = { sha: string; manifestSha256: string; path: string };
 
 /** Resolve only a complete, read-only record bound to the active platform path. */
-export async function publishedRecord(site: Site): Promise<PublishedRecord> {
-  return resolvePublishedRecord(site,(s,pkg) => {if (shimBundle(s) !== join(pkg,"dist/extension.js")) bad();});
+export async function publishedRecord(site: Site,expected:ShimExpectation={mode:"active"}): Promise<PublishedRecord> {
+  return resolvePublishedRecord(site,(s,pkg) => {
+    if (expected.mode==="inert") {
+      if (!uuid(expected.run) || !shimBytes(s).equals(inertNotice(expected.run))) bad();
+    } else if (shimBundle(s) !== join(pkg,"dist/extension.js")) bad();
+  });
 }
 
 export type PublicationRecordBinding = {packageDir:string;archiveSha256:string;manifestSha256:string};

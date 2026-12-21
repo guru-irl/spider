@@ -1,3 +1,5 @@
+import { inertNotice } from "./deploy-legacy-shim";
+import { readPublishedRecord } from "./deploy-publication-record";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { deployEnv } from "./deploy-owner";
@@ -149,7 +151,7 @@ async function servicePaths(site:Site):Promise<Job[]> {
   });
 }
 
-export async function captureSnapshot(site:Site,q:Pick<SnapshotRequest,"core"|"controller">,boot:string):Promise<Omit<SnapshotFacts,keyof EnrollmentFacts|"deployPolicySha256">> {
+export async function captureSnapshot(site:Site,q:Pick<SnapshotRequest,"core"|"controller"|"run">,boot:string):Promise<Omit<SnapshotFacts,keyof EnrollmentFacts|"deployPolicySha256">> {
   const root=join(site.root,"herdr"), config=readLocalRoamIdentity(site.root);
   if (config.machineId!==site.machine || config.role!==site.role || !config.enabled) throw Error("snapshot-identity");
   const locks=await listIdLockOwners(root), records=await createProcessPresence(root).list();
@@ -181,11 +183,18 @@ export async function captureSnapshot(site:Site,q:Pick<SnapshotRequest,"core"|"c
   const homes=sessions.map(s=>s.home).sort((a,b)=>a.sessionId.localeCompare(b.sessionId));
   if (locks.length!==homes.length || homes.some(h=>h.role==="controller")!==(site.role==="hub")) throw Error("snapshot-owner");
   const loader=join(site.agentDir,"extensions/spider.ts"), shim=installed(loader,snapshotLimit);
-  const lines=new TextDecoder("utf-8",{fatal:true}).decode(shim).split("\n");
-  if (lines[0]!=="// spider STABLE shim, generated from scripts/extension-shim.mjs.") throw Error("snapshot-loader");
-  const rows=lines.filter(line=>line.startsWith("  const bundle = "));
-  if (rows.length!==1 || !rows[0].endsWith(";")) throw Error("snapshot-loader");
-  const bundle=strictFleetJson(Buffer.from(rows[0].slice("  const bundle = ".length,-1)));
+  let bundle:unknown;
+  if (shim.equals(inertNotice(q.run))) {
+    const record=await readPublishedRecord(site,{mode:"inert",run:q.run});
+    const root=dirname(dirname(record.path));
+    bundle=join(root,site.role==="hub"?"":"node_modules/@guru-irl/spider","dist/extension.js");
+  } else {
+    const lines=new TextDecoder("utf-8",{fatal:true}).decode(shim).split("\n");
+    if (lines[0]!=="// spider STABLE shim, generated from scripts/extension-shim.mjs.") throw Error("snapshot-loader");
+    const rows=lines.filter(line=>line.startsWith("  const bundle = "));
+    if (rows.length!==1 || !rows[0].endsWith(";")) throw Error("snapshot-loader");
+    bundle=strictFleetJson(Buffer.from(rows[0].slice("  const bundle = ".length,-1)));
+  }
   if (typeof bundle!=="string" || !isAbsolute(bundle) || !bundle.endsWith("/dist/extension.js") || realpathSync(bundle)!==bundle) throw Error("snapshot-loader");
   if (site.role==="box" && strictFleetJson(privateBytes(join(site.root,"roam/active-release.json"),4096))!==dirname(dirname(bundle))) throw Error("snapshot-loader");
   const activeCli=join(dirname(bundle),"roam/cli.mjs"), header=installed(bundle,256*snapshotLimit).subarray(0,16384).toString();

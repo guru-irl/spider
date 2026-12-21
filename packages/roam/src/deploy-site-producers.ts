@@ -1,10 +1,10 @@
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
-import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, realpathSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { readApprovedPriorTree } from "./deploy-prior-tree";
-import { readPublishedRecord } from "./deploy-publication-record";
-import { captureLegacyShim } from "./deploy-legacy-shim";
+import { readPublishedRecord, type ShimExpectation } from "./deploy-publication-record";
+import { captureLegacyShim, inertNotice } from "./deploy-legacy-shim";
 import { canonicalJson, strictFleetJson, type Site } from "./deploy-wire";
 import type { DeployManagerPolicy } from "./deploy-ledger-policy";
 import type { InstalledPin, ShimEvidence } from "./deploy-snapshot-facts";
@@ -126,9 +126,9 @@ function observedFile(path:string,limit:number):Buffer {
 }
 
 /** Read the installed tree and execute only the pinned Node version command. */
-export async function observeInstalled(site:Site,base:{node:string;nodeSha256:string;activeCli:string;activeSha256:string},run:ProbeRunner):Promise<{pin:InstalledPin;inspection:StaticInspection}> {
+export async function observeInstalled(site:Site,base:{node:string;nodeSha256:string;activeCli:string;activeSha256:string},run:ProbeRunner,expectedShim?:ShimExpectation):Promise<{pin:InstalledPin;inspection:StaticInspection}> {
   if (typeof run!=="function" || !/^[a-f0-9]{64}$/.test(base.nodeSha256) || !/^[a-f0-9]{64}$/.test(base.activeSha256)) throw Error("snapshot-installed");
-  const published=await readPublishedRecord(site),tree=await readApprovedPriorTree(site),recordRoot=dirname(dirname(published.path));
+  const published=await readPublishedRecord(site,expectedShim),tree=await readApprovedPriorTree(site,expectedShim),recordRoot=dirname(dirname(published.path));
   const packageDir=site.role==="hub" ? recordRoot : join(recordRoot,"node_modules/@guru-irl/spider");
   const entry=join(packageDir,"dist/roam/cli.mjs");
   if (base.activeCli!==entry) throw Error("snapshot-installed");
@@ -146,7 +146,7 @@ export async function observeInstalled(site:Site,base:{node:string;nodeSha256:st
   const reply=await probe(run,[base.node,"--version"],128);
   if (!reply || reply.code!==0 || !Buffer.isBuffer(reply.stdout) || !Buffer.isBuffer(reply.stderr) || reply.stdout.length>128 || reply.stderr.length ||
       !/^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?\n$/.test(reply.stdout.toString("utf8"))) throw Error("snapshot-node");
-  if (hash(observedFile(base.node,256*1024*1024))!==base.nodeSha256 || !(await readApprovedPriorTree(site)).equals(tree)) throw Error("snapshot-installed");
+  if (hash(observedFile(base.node,256*1024*1024))!==base.nodeSha256 || !(await readApprovedPriorTree(site,expectedShim)).equals(tree)) throw Error("snapshot-installed");
   const pin:InstalledPin={packageDir,treeSha256:hash(tree),archiveSha256:published.sha,bundleSha256:hash(bundleBytes),publishedSha256:hash(published.bytes),
     handler:{node:base.node,entry,nodeSha256:base.nodeSha256,entrySha256:hash(cli)}};
   return {pin,inspection:{version:metadata.version,entry,entrySha256:hash(cli),node:base.node,nodeSha256:base.nodeSha256,
@@ -161,31 +161,34 @@ function replaceExactlyOnce(value:string,from:string,to:string):string {
 
 /** Recognize the installed active shim or the exact run-bound maintenance notice. */
 export async function observeShimMode(site:Site,pin:InstalledPin,loader:string,approved?:{path:string;sha256:string},run?:string):Promise<ShimEvidence> {
-  const published=await readPublishedRecord(site),root=dirname(dirname(published.path));
+  const observed=captureLegacyShim(loader);
+  const expectedShim:ShimExpectation=run && observed.bytes.equals(inertNotice(run))?{mode:"inert",run}:{mode:"active"};
+  const published=await readPublishedRecord(site,expectedShim),root=dirname(dirname(published.path));
   const packageDir=site.role==="hub" ? root : join(root,"node_modules/@guru-irl/spider");
-  const tree=await readApprovedPriorTree(site);
+  const tree=await readApprovedPriorTree(site,expectedShim);
   if (packageDir!==pin.packageDir || hash(tree)!==pin.treeSha256) throw Error("snapshot-shim");
   const parsed=strictFleetJson(tree) as {entries:{kind:string;path:string;sha256?:string}[]};
-  const template=observedFile(join(packageDir,"scripts/package-extension.ts"),1024*1024);
-  const entry=parsed.entries.find(row=>row.path==="scripts/package-extension.ts");
-  // Other templates remain unclassified until their generated mode is verified.
-  const supported="985ef9fafaed363accea72e5e1024f8689d50b063174e3e01ab334a991873002";
-  if (!entry || entry.kind!=="file" || entry.sha256!==hash(template) || entry.sha256!==supported) throw Error("snapshot-shim");
-  const decode=new TextDecoder("utf-8",{fatal:true}),bundle=join(packageDir,"dist/extension.js");
-  let expected=decode.decode(template);
-  expected=replaceExactlyOnce(expected,"// spider PACKAGE shim, generated from scripts/extension-shim.mjs.","// spider STABLE shim, generated from scripts/extension-shim.mjs.");
-  expected=replaceExactlyOnce(expected,'  const bundle = fileURLToPath(new URL("../dist/extension.js", import.meta.url));',`  const bundle = ${JSON.stringify(bundle)};`);
-  expected=replaceExactlyOnce(expected,'selectFirstBox(bundle, entry, "PACKAGE", layout, mapsPath, piVersion)','selectFirstBox(bundle, entry, "STABLE", layout, mapsPath, piVersion)');
-  expected=replaceExactlyOnce(expected,'selectNativeOnly(bundle, entry, "PACKAGE", mapsPath, prior)','selectNativeOnly(bundle, entry, "STABLE", mapsPath, prior)');
-  const observed=captureLegacyShim(loader),name=relative(packageDir,loader);
+  if (expectedShim.mode==="active") {
+    const template=observedFile(join(packageDir,"scripts/package-extension.ts"),1024*1024);
+    const entry=parsed.entries.find(row=>row.path==="scripts/package-extension.ts");
+    // Other templates remain unclassified until their generated mode is verified.
+    const supported="985ef9fafaed363accea72e5e1024f8689d50b063174e3e01ab334a991873002";
+    if (!entry || entry.kind!=="file" || entry.sha256!==hash(template) || entry.sha256!==supported) throw Error("snapshot-shim");
+    const decode=new TextDecoder("utf-8",{fatal:true}),bundle=join(packageDir,"dist/extension.js");
+    let expected=decode.decode(template);
+    expected=replaceExactlyOnce(expected,"// spider PACKAGE shim, generated from scripts/extension-shim.mjs.","// spider STABLE shim, generated from scripts/extension-shim.mjs.");
+    expected=replaceExactlyOnce(expected,'  const bundle = fileURLToPath(new URL("../dist/extension.js", import.meta.url));',`  const bundle = ${JSON.stringify(bundle)};`);
+    expected=replaceExactlyOnce(expected,'selectFirstBox(bundle, entry, "PACKAGE", layout, mapsPath, piVersion)','selectFirstBox(bundle, entry, "STABLE", layout, mapsPath, piVersion)');
+    expected=replaceExactlyOnce(expected,'selectNativeOnly(bundle, entry, "PACKAGE", mapsPath, prior)','selectNativeOnly(bundle, entry, "STABLE", mapsPath, prior)');
+    if (!observed.bytes.equals(Buffer.from(expected))) throw Error("snapshot-shim");
+  }
+  const name=relative(packageDir,loader);
   const inside=!!name && !isAbsolute(name) && name!==".." && !name.startsWith(`..${sep}`);
   const shimEntry=inside ? parsed.entries.find(row=>row.path===name.split(sep).join("/")) : undefined;
   if (inside ? !shimEntry || shimEntry.kind!=="file" || shimEntry.sha256!==observed.sha256 :
       !approved || approved.path!==loader || approved.sha256!==observed.sha256) throw Error("snapshot-shim");
-  const notice=typeof run==="string" && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(run) ?
-    Buffer.from(`export default function(pi) {\n  pi.on("session_start", (_event, ctx) => {\n    const message = "Spider is paused for deployment ${run}.";\n    if (ctx.hasUI) ctx.ui.notify(message, "warning");\n    else process.stderr.write(message + "\\n");\n  });\n}\n`) : null;
-  const mode=observed.bytes.equals(Buffer.from(expected)) ? "active" : notice && observed.bytes.equals(notice) ? "inert" : null;
-  if (!mode || !(await readApprovedPriorTree(site)).equals(tree)) throw Error("snapshot-shim");
+  const {mode}=expectedShim;
+  if (!(await readApprovedPriorTree(site,expectedShim)).equals(tree)) throw Error("snapshot-shim");
   const again=captureLegacyShim(loader);
   if (observed.dev!==again.dev || observed.ino!==again.ino || observed.mode!==again.mode || observed.sha256!==again.sha256) throw Error("snapshot-shim");
   return {mode,path:loader,dev:observed.dev,ino:observed.ino,fileMode:observed.mode,sha256:observed.sha256,
@@ -201,7 +204,7 @@ const routeValid=(route:{coreId:string;socket:string})=>!!route && typeof route=
 
 /** The route must come from an independent site observation, never from policy. */
 export async function observeManagerInventory(platform:"darwin"|"linux",uid:number,expected:readonly DeployManagerPolicy[],
-  route:{coreId:string;socket:string},run:ProbeRunner):Promise<ManagerInventoryObservation> {
+  route:{coreId:string;socket:string},run:ProbeRunner,agents?:string,attempt?:string):Promise<ManagerInventoryObservation> {
   if ((platform!=="darwin" && platform!=="linux") || !Number.isSafeInteger(uid) || uid<0 || !Array.isArray(expected) || !expected.length ||
       expected.length>4096 || !routeValid(route) || typeof run!=="function" ||
       expected.some(row=>!managerId(row.id) || row.kind!==(platform==="darwin"?"launchd":"systemd") ||
@@ -224,6 +227,7 @@ export async function observeManagerInventory(platform:"darwin"|"linux",uid:numb
       if (ids.has(id) || id.startsWith(mac?"com.spider.":"spider-")) listed.add(id);
     }
   }
+  const registered=new Set(listed),files=new Map<string,string>();
   const disabled=new Map<string,boolean>();
   if (mac) {
     const text=await command([...ctl,"print-disabled",`gui/${uid}`]),lines=text.split(/\r?\n/).filter(line=>line.trim());
@@ -234,17 +238,40 @@ export async function observeManagerInventory(platform:"darwin"|"linux",uid:numb
       disabled.set(match[1],match[2]==="disabled");
       if (ids.has(match[1]) || match[1].startsWith("com.spider.")) listed.add(match[1]);
     }
+    if (!canonicalPath(agents)) throw Error("snapshot-managers");
+    const dir=lstatSync(agents,{throwIfNoEntry:false});
+    if (dir) {
+      if (!dir.isDirectory() || realpathSync(agents)!==agents) throw Error("snapshot-managers");
+      const names=readdirSync(agents).filter(name=>name.endsWith(".plist"));
+      if (names.length>4096) throw Error("snapshot-managers");
+      for(const name of names) {
+        const file=join(agents,name),before=observedFile(file,1048576);
+        const id=(await command(["/usr/bin/plutil","-extract","Label","raw","-o","-","--",file])).replace(/\n$/,"");
+        if (!before.equals(observedFile(file,1048576)) || !id || /[\r\n]/.test(id)) throw Error("snapshot-managers");
+        if (!ids.has(id) && !id.startsWith("com.spider.")) continue;
+        if (!managerId(id) || files.has(id)) throw Error("snapshot-managers");
+        files.set(id,file);listed.add(id);
+      }
+    }
+    // The run's own transient launchd job is not an installed restarter.
+    const owner=`com.spider.deploy.${attempt}`;
+    if (attempt && registered.has(owner) && !files.has(owner) && !disabled.has(owner)) listed.delete(owner);
   }
   const units:ManagerInventoryObservation["units"]=[];
   for(const row of expected) {
     if (mac) {
+      const file=files.get(row.id);
+      if (!registered.has(row.id)) {
+        if (file) units.push({id:row.id,loaded:false,active:false,pid:null,fragment:file,unitFileState:disabled.get(row.id)?"disabled":"dormant"});
+        continue;
+      }
       const target=`gui/${uid}/${row.id}`,text=await command([...ctl,"print",target]);
       if (!text.startsWith(`${target} = {`)) throw Error("snapshot-managers");
       const fields:Record<string,string>={};
       for(const [,key,value] of text.matchAll(/^\s*(path|state|pid) = (.+)$/gm)) {
         if (Object.hasOwn(fields,key)) throw Error("snapshot-managers");fields[key]=value.trim();
       }
-      if (!["running","waiting","not running"].includes(fields.state) || !canonicalPath(fields.path)) throw Error("snapshot-managers");
+      if (!["running","waiting","not running"].includes(fields.state) || !canonicalPath(fields.path) || file && fields.path!==file) throw Error("snapshot-managers");
       const pid=fields.pid===undefined?null:Number(fields.pid),active=fields.state==="running";
       if (active ? !Number.isSafeInteger(pid) || Number(pid)<1 : pid!==null) throw Error("snapshot-managers");
       units.push({id:row.id,loaded:true,active,pid,fragment:fields.path,unitFileState:disabled.get(row.id)?"disabled":"loaded"});
@@ -280,10 +307,10 @@ export function matchManagerInventory(expected:readonly DeployManagerPolicy[],ob
   return expected.every(row=>{
     const matches=observed.units.filter(unit=>unit.id===row.id),unit=matches[0];
     return matches.length===1 && row.kind===(observed.platform==="darwin"?"launchd":"systemd") && row.owner===observed.uid &&
-      canonicalJson(row.route)===canonicalJson(observed.route) && unit.loaded && canonicalPath(unit.fragment) &&
+      canonicalJson(row.route)===canonicalJson(observed.route) && canonicalPath(unit.fragment) &&
       (unit.active ? Number.isSafeInteger(unit.pid) && Number(unit.pid)>0 ||
         observed.platform==="linux" && !row.id.endsWith(".service") && unit.pid===null : unit.pid===null) &&
-      (observed.platform==="darwin" ? unit.unitFileState==="loaded" :
+      (observed.platform==="darwin" ? (unit.loaded ? unit.unitFileState==="loaded" : !unit.active && unit.unitFileState==="dormant") : unit.loaded &&
         ["enabled","disabled","static","indirect","generated","linked","enabled-runtime","linked-runtime","alias"].includes(unit.unitFileState));
   });
 }

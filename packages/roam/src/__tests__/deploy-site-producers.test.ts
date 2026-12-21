@@ -306,8 +306,8 @@ test("launchd observations use the exact domain and detect additional spider job
     if(argv[1]==="print") expect(argv).toEqual(["/bin/launchctl","print",`gui/501/${expected[0].id}`]);
     return {code:0,stdout:Buffer.from(output),stderr:Buffer.alloc(0)};
   };
-  expect(producers.matchManagerInventory(expected,await producers.observeManagerInventory("darwin",501,expected,route,run(false)))).toBe(true);
-  expect(producers.matchManagerInventory(expected,await producers.observeManagerInventory("darwin",501,expected,route,run(true)))).toBe(false);
+  expect(producers.matchManagerInventory(expected,await producers.observeManagerInventory("darwin",501,expected,route,run(false),"/fixture"))).toBe(true);
+  expect(producers.matchManagerInventory(expected,await producers.observeManagerInventory("darwin",501,expected,route,run(true),"/fixture"))).toBe(false);
 });
 
 test("disabled launchd registrations cannot hide an extra or expected manager",async()=>{
@@ -317,7 +317,7 @@ test("disabled launchd registrations cannot hide an extra or expected manager",a
     const output=argv[1]==="list" ? `PID Status Label\n- 0 ${expected[0].id}\n` : argv[1]==="print-disabled" ?
       `disabled services = {\n${disabled}\n}\n` : `gui/501/${expected[0].id} = {\n path = /fixture/job.plist\n state = waiting\n}\n`;
     return {code:0,stdout:Buffer.from(output),stderr:Buffer.alloc(0)};
-  });
+  },"/fixture");
   expect(producers.matchManagerInventory(expected,await observe(''))).toBe(true);
   expect(producers.matchManagerInventory(expected,await observe(' "com.spider.rogue" => disabled'))).toBe(false);
   expect(producers.matchManagerInventory(expected,await observe(' "com.spider.roam.hub" => disabled'))).toBe(false);
@@ -336,4 +336,22 @@ test("missing and symlinked approved roots cannot produce identities",({onTestFi
   const real=join(dir,"real"),link=join(dir,"link");mkdirSync(real);symlinkSync(real,link);
   expect(()=>producers.observeApprovedRoots([join(dir,"missing")])).toThrow();
   expect(()=>producers.observeApprovedRoots([link])).toThrow();
+});
+
+test("launchd inventory uses the plist Label even for an unregistered job",async({onTestFinished})=>{
+  const home=realpathSync(mkdtempSync(join(tmpdir(),"dormant-")));
+  onTestFinished(()=>rmSync(home,{recursive:true,force:true}));
+  const dir=join(home,"Library/LaunchAgents"),file=join(dir,"other.plist");
+  mkdirSync(dir,{recursive:true});writeFileSync(file,"binary plist",{mode:0o600});
+  const route={coreId:"core",socket:"/fixture/core.sock"};
+  const expected:DeployMachinePolicy["managers"]=[{kind:"launchd",id:"com.spider.dormant",owner:501,route}];
+  const observe=(label:string)=>producers.observeManagerInventory("darwin",501,expected,route,async argv=>{
+    if(argv[0]==="/usr/bin/plutil")expect(argv).toEqual(["/usr/bin/plutil","-extract","Label","raw","-o","-","--",file]);
+    const output=argv[1]==="list"?"PID Status Label\n":argv[1]==="print-disabled"?"disabled services = {\n}\n":`${label}\n`;
+    return {code:0,stdout:Buffer.from(output),stderr:Buffer.alloc(0)};
+  },dir);
+  const actual=await observe(expected[0].id);
+  expect(actual.units[0]).toMatchObject({loaded:false,active:false,fragment:file,unitFileState:"dormant"});
+  expect(producers.matchManagerInventory(expected,actual)).toBe(true);
+  expect(producers.matchManagerInventory(expected,await observe("com.spider.extra"))).toBe(false);
 });

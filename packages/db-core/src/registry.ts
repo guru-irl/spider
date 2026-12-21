@@ -1,6 +1,7 @@
 // packages/db-core/src/registry.ts
 import { accessSync, constants, existsSync, lstatSync, mkdirSync, realpathSync, statSync, type Stats } from "node:fs";
 import { join, dirname, isAbsolute, resolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { openDb, openMemoryDb, openDbReadOnly, assertTestDbPath, type Db } from "./db";
 import { REPO_SCHEMA, WORKTREE_SCHEMA_V15 } from "./schema";
 import { migrate, SCHEMA_VERSION } from "./migrate";
@@ -560,7 +561,7 @@ export function openExistingStore(project: ProjectInfo, scope: "worktree" | "rep
 }
 
 /** Publish a native project only after both stores and its owner are ready.
- * The catalog writer lock also fences changes to bindings and store links. */
+ * Recheck bindings and store links under the short catalog publication lock. */
 export function openForWrite(project: ProjectInfo, scope: "worktree" | "repo", sessionId?: string, existing?: Db, sessionName?: string | null): Db {
   if (existing && (existing.raw.readonly || existing.raw.name !== (scope === "worktree" ? project.dbPath : project.repoDbPath))) {
     throw new StoreProofError("Unexpected store for write");
@@ -568,68 +569,85 @@ export function openForWrite(project: ProjectInfo, scope: "worktree" | "repo", s
   const catalog = openGlobal();
   const prepared = withGitDiscovery(discover => catalog.withRetry(() => {
     let worktree: Db | undefined, repo: Db | undefined;
+    const cwd = sessionId ? project.cwd : project.realPath;
+    const native = project.storage === "native" && !project.storeKeys;
+    const select = () => {
+      const selected = selectSessionProject(catalog, cwd, sessionId, undefined, discover, false);
+      if (selected.projectKey !== project.projectKey || selected.dbPath !== project.dbPath || selected.repoDbPath !== project.repoDbPath ||
+          selected.storeKeys?.worktree !== project.storeKeys?.worktree || selected.storeKeys?.repo !== project.storeKeys?.repo) {
+        throw new StoreProofError("Project changed since resolution");
+      }
+      const registration = catalog.prepare("SELECT db_path FROM projects WHERE project_key=?").get(project.projectKey) as { db_path: string } | undefined;
+      if (native && registration && registration.db_path !== project.dbPath)
+        throw new StoreProofError("Project registration does not match the native store");
+      return registration !== undefined;
+    };
+    const nativeStats = () => [project.dbPath, project.repoDbPath].map(file => {
+      const stat = lstatSync(file, { throwIfNoEntry: false });
+      if (stat && !stat.isFile()) throw new StoreProofError("Native store is not a regular file");
+      return stat;
+    });
     try {
-      const result = catalog.raw.transaction(() => {
-        const cwd = sessionId ? project.cwd : project.realPath;
-        const selected = selectSessionProject(catalog, cwd, sessionId, undefined, discover, false);
-        if (selected.projectKey !== project.projectKey || selected.dbPath !== project.dbPath || selected.repoDbPath !== project.repoDbPath ||
-            selected.storeKeys?.worktree !== project.storeKeys?.worktree || selected.storeKeys?.repo !== project.storeKeys?.repo) {
+      const plan = catalog.raw.transaction(() => {
+        const registered = select();
+        const stats = native ? nativeStats() : [];
+        const pair = native && (!registered || stats.some(stat => !stat));
+        const repoTarget = pair ? repoLocator(catalog, project, discover) : undefined;
+        if (pair && !repoTarget) throw new StoreProofError("Missing repo store");
+        const machine = pair ? catalog.prepare("SELECT machine_id FROM roam_meta WHERE id=1").pluck().get() : undefined;
+        return { registered, pair, repoTarget, machine, stats };
+      }).deferred();
+
+      if (plan.pair) {
+        const openTarget = (target: StoreLocator, kind: "worktree" | "repo") => {
+          const present = lstatSync(target.file, { throwIfNoEntry: false }) !== undefined;
+          const raw = existing && scope === kind ? existing : target.link
+            ? openLinkedStore(catalog, target.link, file => openUnmigratedDbAt(file, { fileMustExist: true }))
+            : openUnmigratedDbAt(target.file);
+          try {
+            if (plan.registered && present && !target.link && raw.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='roam_meta'").get()) {
+              const machine = raw.prepare("SELECT machine_id FROM roam_meta WHERE id=1").pluck().get();
+              if (machine && plan.machine && machine !== plan.machine) throw new StoreProofError("Native store identity does not match the registration");
+            }
+            return raw === existing ? raw : migrateOpened(raw, kind);
+          } catch (error) {
+            if (raw !== existing && raw.raw.open) raw.close();
+            throw error;
+          }
+        };
+        // Validate existing files before creating a missing sibling.
+        const targets: Array<["worktree" | "repo", StoreLocator]> = [["worktree", { file: project.dbPath }], ["repo", plan.repoTarget!]];
+        nativeStats();
+        targets.sort((a, b) => Number(existsSync(b[1].file)) - Number(existsSync(a[1].file)));
+        for (const [kind, target] of targets) {
+          const opened = openTarget(target, kind);
+          if (kind === "worktree") worktree = opened; else repo = opened;
+        }
+      } else if (native && sessionId) {
+        worktree = scope === "worktree" && existing ? existing : migrateOpened(openUnmigratedDbAt(project.dbPath, { fileMustExist: true }), "worktree");
+      }
+      if (worktree && sessionId) worktree.raw.transaction(() => {
+        if (worktree!.prepare("SELECT 1 FROM roam_cursors WHERE peer_machine=? AND peer_stream=?").get(FENCE_MACHINE, FENCE_STREAM))
+          throw new NativeStoreFenceError(project.dbPath);
+        worktree!.prepare("INSERT OR IGNORE INTO sessions(id,name,reason,started_at) VALUES (?,?,?,?)")
+          .run(sessionId, sessionName?.trim() || null, "first-write", Date.now());
+      }).immediate();
+      const preparedStats = native ? nativeStats() : [];
+      if (native && preparedStats.some(stat => !stat)) throw new StoreProofError("Native store disappeared during preparation");
+      if (plan.stats.some((stat, index) => stat && (stat.dev !== preparedStats[index]?.dev || stat.ino !== preparedStats[index]?.ino)))
+        throw new StoreProofError("Native store changed during preparation");
+
+      catalog.raw.transaction(() => {
+        select();
+        if (plan.pair && (!isDeepStrictEqual(repoLocator(catalog, project, discover), plan.repoTarget) ||
+            catalog.prepare("SELECT machine_id FROM roam_meta WHERE id=1").pluck().get() !== plan.machine)) {
           throw new StoreProofError("Project changed since resolution");
         }
-        const registration = catalog.prepare("SELECT db_path FROM projects WHERE project_key=?").get(project.projectKey) as { db_path: string } | undefined;
-        const registered = registration !== undefined;
-        if (project.storage === "native" && !project.storeKeys && registration && registration.db_path !== project.dbPath)
-          throw new StoreProofError("Project registration does not match the native store");
-        let missingNativeStore = false;
-        if (project.storage === "native" && !project.storeKeys) {
-          for (const file of [project.dbPath, project.repoDbPath]) {
-            const stat = lstatSync(file, { throwIfNoEntry: false });
-            if (stat && !stat.isFile()) throw new StoreProofError("Native store is not a regular file");
-            if (!stat) missingNativeStore = true;
-          }
-        }
-        if (project.storage === "native" && !project.storeKeys && registered && !missingNativeStore && sessionId) {
-          worktree = scope === "worktree" && existing ? existing : migrateOpened(openUnmigratedDbAt(project.dbPath, { fileMustExist: true }), "worktree");
-          worktree.prepare("INSERT OR IGNORE INTO sessions(id,name,reason,started_at) VALUES (?,?,?,?)")
-            .run(sessionId, sessionName?.trim() || null, "first-write", Date.now());
-        }
-        if (project.storage === "native" && !project.storeKeys && (!registered || missingNativeStore)) {
-          const repoTarget = repoLocator(catalog, project, discover);
-          if (!repoTarget) throw new StoreProofError("Missing repo store");
-          const openTarget = (target: StoreLocator, kind: "worktree" | "repo") => {
-            const present = lstatSync(target.file, { throwIfNoEntry: false }) !== undefined;
-            const raw = existing && scope === kind ? existing : target.link
-              ? openLinkedStore(catalog, target.link, file => openUnmigratedDbAt(file, { fileMustExist: true }))
-              : openUnmigratedDbAt(target.file);
-            try {
-              if (registered && present && !target.link && raw.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='roam_meta'").get()) {
-                const machine = raw.prepare("SELECT machine_id FROM roam_meta WHERE id=1").pluck().get();
-                const local = catalog.prepare("SELECT machine_id FROM roam_meta WHERE id=1").pluck().get();
-                if (machine && local && machine !== local) throw new StoreProofError("Native store identity does not match the registration");
-              }
-              return raw === existing ? raw : migrateOpened(raw, kind);
-            } catch (error) {
-              if (raw !== existing && raw.raw.open) raw.close();
-              throw error;
-            }
-          };
-          // Validate existing files before creating a missing sibling.
-          const targets: Array<["worktree" | "repo", StoreLocator]> = [["worktree", { file: project.dbPath }], ["repo", repoTarget]];
-          for (const [, target] of targets) {
-            const stat = lstatSync(target.file, { throwIfNoEntry: false });
-            if (!target.link && stat && !stat.isFile()) throw new StoreProofError("Native store is not a regular file");
-          }
-          targets.sort((a, b) => Number(existsSync(b[1].file)) - Number(existsSync(a[1].file)));
-          for (const [kind, target] of targets) {
-            const opened = openTarget(target, kind);
-            if (kind === "worktree") worktree = opened; else repo = opened;
-          }
-          if (sessionId) worktree!.prepare("INSERT OR IGNORE INTO sessions(id,name,reason,started_at) VALUES (?,?,?,?)")
-            .run(sessionId, sessionName?.trim() || null, "first-write", Date.now());
-        }
+        if (native && nativeStats().some((stat, index) => !stat || stat.dev !== preparedStats[index]?.dev || stat.ino !== preparedStats[index]?.ino))
+          throw new StoreProofError("Native store changed during preparation");
         selectSessionProject(catalog, cwd, sessionId, undefined, discover, true);
-        return scope === "worktree" ? worktree : repo;
       }).immediate();
+      const result = scope === "worktree" ? worktree : repo;
       if (worktree && worktree !== result && worktree !== existing) worktree.close();
       if (repo && repo !== result && repo !== existing) repo.close();
       return result;

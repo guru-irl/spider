@@ -256,7 +256,15 @@ export async function runV0Control(control: V0PublicControl, config: RoamConfig,
     message: resolved.candidates.length ? `Session matches multiple candidates: ${resolved.candidates.join(", ")}.` : "The session was not found.",
     nextStep: resolved.candidates.length ? "Retry with one full session ID from those candidates." : "Choose an existing session ID or exact name.",
   });
-  if (control.session !== resolved.sessionId && live.some(row => row.id !== resolved.sessionId && row.nameIncomplete && !row.broken)) return refuse({
+  // A UUID prefix cannot match another ID unless that ID has the prefix.
+  // For a name, an unreadable or truncated transcript remains a possible
+  // collision only when the catalog has no name for that live session.
+  const idPrefix = resolved.sessionId.startsWith(control.session) &&
+    ![...catalog, ...live].some(row => row.name === control.session);
+  if (control.session !== resolved.sessionId && live.some(row => row.id !== resolved.sessionId &&
+      (row.nameIncomplete || row.broken && row.name === null) &&
+      !catalog.some(entry => entry.id === row.id && entry.name !== null) &&
+      (!idPrefix || row.id.startsWith(control.session)))) return refuse({
     code: "ambiguous-session", message: "A live session name could not be verified within the lookup limit.",
     nextStep: "Retry with the full session ID.",
   });

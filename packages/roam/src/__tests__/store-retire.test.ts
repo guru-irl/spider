@@ -2141,3 +2141,33 @@ it('rechecks disposable store counts and holder status inside the transaction',a
   await expect(retireStores({...options,confirm:preview.digest})).rejects.toThrow();
   expect(f.rows('SELECT * FROM projects')).toHaveLength(1);
 });
+
+it('counts a cold disposable store without settling an empty WAL or deleting its SHM',async()=>{
+  const f=populatedDisposable();
+  writeFileSync(`${f.dbPath}-wal`,'');writeFileSync(`${f.dbPath}-shm`,'index');
+  const result=await selectRetireCandidates(f.root,f.protectFile,noHolders,[f.anchor]);
+  expect(result.counts).toMatchObject({disposable:1,content:{stores:1,openTodos:1,todos:2,decisions:1,runs:3,sessions:1}});
+  expect(readFileSync(`${f.dbPath}-wal`)).toHaveLength(0);
+  expect(readFileSync(`${f.dbPath}-shm`,'utf8')).toBe('index');
+  const next=join(f.anchor,'next');writeFileSync(next,'unsettled');renameSync(next,`${f.dbPath}-wal`);
+  expect((await selectRetireCandidates(f.root,f.protectFile,noHolders,[f.anchor])).entries).toEqual([]);
+});
+
+it('checks the native store of a disposable binding without a project row',async()=>{
+  const f=populatedDisposable();
+  f.edit('DELETE FROM projects');f.edit('INSERT INTO session_bindings VALUES (?,?,1)','alone',f.project);
+  const port=createRetireHolderPort({scan:async()=>[],birth:async()=>'birth',
+    holders:files=>new Map(files.filter(file=>file===f.dbPath).map(file=>[file,[72]]))});
+  const held=await selectRetireCandidates(f.root,f.protectFile,port,[f.anchor]);
+  expect(held.entries).toEqual([]);expect(held.held.map(row=>row.reason)).toEqual(['store-held']);
+  const selected=await selectRetireCandidates(f.root,f.protectFile,noHolders,[f.anchor]);
+  expect(selected.counts).toMatchObject({disposable:1,content:{stores:1,todos:2}});
+});
+
+it('holds a disposable registration whose store identity is retained by a real link',async()=>{
+  const f=populatedDisposable(),st=statSync(f.dbPath,{bigint:true});
+  f.edit('INSERT INTO roam_store_links VALUES (?,?,?,?,?,?,?)','worktree:a:b',join(f.root,'real.db'),'native',machine,run,String(st.dev),String(st.ino));
+  const result=await selectRetireCandidates(f.root,f.protectFile,noHolders,[f.anchor]);
+  expect(result.entries).toEqual([]);
+  expect(result.held.map(item=>item.reason)).toEqual(['shared-registration']);
+});

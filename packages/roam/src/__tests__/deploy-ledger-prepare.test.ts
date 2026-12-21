@@ -632,3 +632,25 @@ describe("first-plan providers", () => {
     expect(f.log).not.toContain("discover");
   });
 });
+
+
+it('journal inputs carry a target-local delivery observation for inventory and backup B',async()=>{
+  const f=fixture(),hub=machines[0],peer=machines[1];
+  const delivery={machine:hub,ref:{from:{run,action:hash('sync'),slot:`observe-${'1'.repeat(32)}`},
+    artifact:{name:'delivery.json',bytes:1,sha256:hash('proof')}}};
+  const local={...delivery.ref,from:{run,action:hash('copy'),slot:'in'}};
+  const documents:unknown[]=[];
+  const d={...f.driver,async transfer(from:string,to:string,ref:Pin['ref']){
+    expect([from,to,ref]).toEqual([hub,peer,delivery.ref]);return local;
+  },async inputs(_target:string,_verb:string,value:unknown){documents.push(value);return local;}} as unknown as import('../deploy-driver').Driver;
+  const bound=bindJournalPreparation(d,{...f.control,async inputDocument(){throw Error('unexpected');},async verifyPins(){}});
+  const item=(name:string)=>({machine:peer,ref:{from:{run,action:hash(name),slot:'act'},artifact:{name,bytes:1,sha256:hash(name)}}});
+  const inventory=item('inventory.json'),backup=item('backup.json');
+  await bound.input(hub,'db:inventory',1,[delivery]);
+  await bound.input(peer,'db:inventory',1,[delivery]);
+  await bound.input(peer,'db:backup-b',0,[inventory,backup,delivery]);
+  expect(documents).toEqual([{version:1,verb:'db:inventory',pass:'after',delivery:delivery.ref},
+    {version:1,verb:'db:inventory',pass:'after',delivery:local},
+    {version:1,verb:'db:backup-b',inventory:inventory.ref,previous:backup.ref,delivery:local}]);
+  await expect(bound.input(peer,'db:inventory',1,[{...delivery,machine:peer}])).rejects.toThrow();
+});

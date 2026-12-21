@@ -1,3 +1,5 @@
+import {physicalBindings} from '../deploy-hub-bindings';
+import {artifactPath} from '../deploy-wire';
 import {syncBackup} from '../deploy-sync-process';
 import { readV14Stream } from "../deploy-v14-streams";
 import {helperPins} from './deploy-helper-fixture';
@@ -356,4 +358,37 @@ it('requires a complete observed A set for the same preparation before sync',()=
   readback.readings[1]=readback.readings[2];expect(select).toThrow();
   readback.readings[1]=pin(one,'backup-read.json',observed.ref.from.slot);
   observed.ref.from.action=hash('substitute');expect(select).toThrow();
+});
+
+
+it('publishes only the completed sync and its two exact journaled stream passes',async()=>{
+  const f=fixture(),parent=hash('parent'),site={...deployFakes().site,role:'hub' as const,machine:hub};
+  site.runDir=mkdtempSync(join(tmpdir(),'sync-journal-'));
+  onTestFinished(()=>rmSync(site.runDir,{recursive:true,force:true}));
+  const nonce='30000000-0000-4000-8000-000000000001';
+  const spec={hub,machines:f.d.sites,run,cut:f.d.cut} as import('../fleet-migration').MigrationSpec;
+  let published:Pin|undefined;
+  f.ports.publish=async(_,proof)=>{
+    const child=(verb:string,sample:number,pin:Pin,input:Pin)=>({verb,sample,parent,step:'prepare',action:pin.ref.from.action,
+      target:pin.machine,input,result:{outcome:'success',pin}});
+    const children=[child('db:sync',0,proof.sync,{machine:hub,ref:f.backupA}),
+      ...proof.samples.flatMap((group,i)=>group.map(pin=>child('db:streams',i,pin,proof.context.sites.find(s=>s.machine===pin.machine)!.inventory)))];
+    const state={spec,children,producers:[],roots:[{intent:{step:'prepare',action:parent},result:null}]} as unknown as import('../fleet-migration').MigrationState;
+    const channel={fresh:(pin:Pin)=>f.ports.readPin(f.d,pin),evidence:{},revoked:{}} as unknown as import('../deploy-hub-channel').HubChannel;
+    const bindings=physicalBindings(channel,spec,site,async()=>state);
+    const observe=()=>bindings.observe(parent,proof.sync,nonce,{} as never,proof);
+    const last=children.pop()!;
+    await expect(observe()).rejects.toThrow('delivery');children.push(last);
+    const sample=last.sample;last.sample=0;
+    await expect(observe()).rejects.toThrow('delivery');last.sample=sample;
+    published=await observe();
+    expect(published.ref.from).toEqual({run,action:proof.sync.ref.from.action,slot:`observe-${nonce.replaceAll('-','')}`});
+    const {from,artifact}=published.ref;
+    const data=readFileSync(artifactPath(site,run,from.action,from.slot,artifact.name));
+    expect(data).toEqual(bytes(proof));
+    const read=f.d.read;f.d.read=async(m,ref)=>ref===published?.ref?data:read(m,ref);
+    return published.ref;
+  };
+  const result=await withDeliveryPorts(f.ports,()=>finalSync(f.d,f.backupA));
+  expect(result).toEqual(published?.ref);
 });

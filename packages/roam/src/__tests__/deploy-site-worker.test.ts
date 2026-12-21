@@ -522,12 +522,14 @@ it('requires the first backup and the hub delivery producer before backup B',asy
   const {replay,site}=await fixture('restore'),state=replay();
   const c=state.children.find(row=>row.target===machine && row.verb==='db:backup-b')!;
   const prior=state.children.find(row=>row.target===machine && row.verb==='db:backup-a')!.result!.pin!;
-  const source={machine:hub,ref:{from:{run,action:d,slot:`observe-${'9'.repeat(32)}`},artifact:{name:'delivery.json',sha256:d,bytes:1}}};
+  const sync=state.children.find(row=>row.parent===c.parent && row.verb==='db:sync')!;
+  const source={machine:hub,ref:{from:{run,action:sync.action,slot:`observe-${'9'.repeat(32)}`},artifact:{name:'delivery.json',sha256:d,bytes:1}}};
   const pin={machine,ref:{...source.ref,from:{run,action:hash('transfer'),slot:'in'}}};
   const bound={...state,producers:[...state.producers,source,pin],transfers:[{kind:'transfer' as const,parent:c.parent,source,pin}]};
   expect(()=>authority.requireDeliveryInputs(bound,site,c.parent,pin.ref,prior.ref)).not.toThrow();
   expect(()=>authority.requireDeliveryInputs(bound,site,c.parent,pin.ref,{...prior.ref,from:source.ref.from})).toThrow('trial-backup-origin');
   expect(()=>authority.requireDeliveryInputs(bound,site,c.parent,source.ref,prior.ref)).toThrow('trial-delivery-origin');
+  expect(()=>authority.requireDeliveryInputs({...bound,children:bound.children.filter(child=>child!==sync)},site,c.parent,pin.ref)).toThrow('trial-delivery-origin');
   expect(()=>authority.requireDeliveryInputs({...bound,transfers:[]},site,c.parent,pin.ref)).toThrow('trial-delivery-origin');
 });
 

@@ -4,7 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { connect, createServer } from 'node:net';
 import { copyFile, cp, lstat, mkdir, readFile, readlink, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { expect, vi } from 'vitest';
 import { openDbReadOnly } from '@spider/db-core';
@@ -18,6 +18,9 @@ import { collectSnapshotFacts } from '../../../roam/src/deploy-snapshot-facts.js
 import { draftInstallation, observeApprovedRoots, observeInstalled, observeShimMode, pinnedNodeVersionRunner } from '../../../roam/src/deploy-site-producers.js';
 import { snapshotBirth } from '../../../roam/src/deploy-snapshot.js';
 import { observeProcesses } from '../../../roam/src/deploy-processes.js';
+import { ledgerPlatform } from '../../../roam/src/deploy-ledger-descriptors.js';
+import { parseWriterTable } from '../../../roam/src/deploy-ledger-writers.js';
+import { processArguments } from '../../../roam/src/deploy-trial-children.js';
 import { readSelection } from '../../../roam/src/deploy-roster.js';
 import { captureWriters, checkWriterSnapshot } from '../../../roam/src/deploy-writer-enrollment.js';
 import { parseSession, type Site } from '../../../roam/src/deploy-wire.js';
@@ -193,7 +196,16 @@ export async function observeWriters(suite: Suite, box: Box, before: BoxObservat
       terminal: terminal.id, core: terminal.core, placement: terminal.placement, createdAt: terminal.createdAt,
       ...readSelection(file, presence.selection as Parameters<typeof readSelection>[1]) });
     const input = { sessions: [session], jobs, packageDir: pkg };
-    const writers = await captureWriters(site, input, [site.root, site.agentDir, cwd], boot);
+    const writers = await captureWriters(site, input, [site.root, site.agentDir, cwd], boot).catch(async error => {
+      const table = parseWriterTable(await ledgerPlatform(process.platform).table());
+      for (const { pid, parent } of table.values()) if (parent === before.pid) {
+        const argv = await processArguments(pid);
+        const known = ['--input-type=commonjs', '--eval', '--spider-usage-server', 'events', '--json', '--mode', 'rpc', '--serve', '--root'];
+        console.log('R26-box: Pi child', JSON.stringify({ pid, exe: basename(await readlink(`/proc/${pid}/exe`)),
+          args: argv.slice(1).map(arg => known.includes(arg) ? arg : sha(arg)) }));
+      }
+      throw error;
+    });
     checkWriterSnapshot(writers, input, boot, uid);
     expect(writers.pins.filter(p => p.role === 'owner').map(p => p.pid)).toEqual([before.pid]);
     expect(writers.pins.filter(p => p.role === 'broker').map(p => p.pid)).toEqual([before.broker]);

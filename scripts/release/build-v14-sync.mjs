@@ -230,6 +230,14 @@ export async function buildV14Helper(source, out, revision) {
           const digest = hash(readFileSync(file));
           if (inputs.has(name) && inputs.get(name) !== digest) throw new Error("v14-source-changed");
           inputs.set(name, digest);
+          if (name === "packages/db-core/src/sqlite-native.ts") {
+            // The pinned shim uses this require at module initialization. The
+            // process global is equivalent in Node and lets policy verification
+            // precede every CommonJS require in the generated helper.
+            const before = 'const process: NodeJS.Process = requireFromHere("node:process");';
+            if (code.split(before).length !== 2) throw new Error("v14-sqlite-shim-changed");
+            return { code: code.replace(before, "const process: NodeJS.Process = globalThis.process;"), map: null };
+          }
         }
       }, generateBundle() {
         for (const id of this.getModuleIds()) if (this.getModuleInfo(id)?.isExternal) externalModules.add(id);

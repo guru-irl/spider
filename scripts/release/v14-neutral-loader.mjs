@@ -55,15 +55,15 @@ export function captureV14Selection() {
   }
 }
 
-// Register before evaluating the bundled v14 core. Only built-ins may be
-// required by that core before the approved runtime context has been supplied.
+// Register before evaluating the bundled v14 core. No CommonJS require is
+// allowed from the helper before its runtime context has been qualified.
 registerHooks({ resolve(specifier, context, next) {
   const parent = context.parentURL;
   if (!parent || !parent.startsWith("file:")) return next(specifier, context);
   const parentFile = fileURLToPath(parent);
   if (parentFile !== helperFile && !(active && inTree(active.native.tree, parentFile))) return next(specifier, context);
+  if (!active) throw new Error(`v14-native-not-configured: ${specifier}`);
   if (builtins.has(specifier)) return next(specifier, context);
-  if (!active) throw new Error("v14-native-not-configured");
   verifyNativeClosure(active.native.tree, active.native.files);
   const mapped = active.modules.get(specifier);
   if (!mapped && !specifier.startsWith(".") && !specifier.startsWith("/") && !specifier.startsWith("file:"))

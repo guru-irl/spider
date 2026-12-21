@@ -16,7 +16,7 @@ function git(root: string, ...args: string[]) {
   return execFileSync("git", ["-C", root, ...args], { encoding: "utf8", env: { PATH: "/usr/bin:/bin:/usr/sbin:/sbin", HOME: root,
     GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0" } }).trim();
 }
-function fixture(nativeBody = "module.exports = 14;\n", staticNative = false, earlyRequire = false, realDatabase = false) {
+function fixture(nativeBody = "module.exports = 14;\n", staticNative = false, earlyRequire = false, realDatabase = false, earlyBuiltin = false, processShim = false, changedShim = false) {
   const dir = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, "neutral-loader-"));
   onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
   const source = join(dir, "source"), tree = join(dir, "native"), root = join(dir, "root"), out = join(dir, "helper.mjs");
@@ -24,12 +24,19 @@ function fixture(nativeBody = "module.exports = 14;\n", staticNative = false, ea
   mkdirSync(join(source, "packages/db-core/src"), { recursive: true, mode: 0o700 });
   mkdirSync(tree, { mode: 0o700 }); mkdirSync(root, { mode: 0o700 });
   writeFileSync(join(source, "package.json"), '{"type":"module"}');
-  writeFileSync(join(source, "packages/db-core/src/index.ts"), "export const SCHEMA_VERSION = 14;\n");
+  writeFileSync(join(source, "packages/db-core/src/index.ts"), processShim
+    ? "import {processFromShim} from './sqlite-native'; export const SCHEMA_VERSION = processFromShim === globalThis.process ? 14 : 15;\n"
+    : "export const SCHEMA_VERSION = 14;\n");
+  if (processShim) writeFileSync(join(source, "packages/db-core/src/sqlite-native.ts"), `import { createRequire } from 'node:module';
+const requireFromHere = createRequire(import.meta.url);
+const process: NodeJS.Process = requireFromHere(${changedShim ? "'node:process'" : '"node:process"'});
+export const processFromShim = process;\n`);
   writeFileSync(join(source, "packages/roam/src/local-identity.ts"), "export function readLocalRoamIdentity() {}\n");
   writeFileSync(join(source, "packages/roam/src/provision-input.ts"), "export function parseEnrollmentReservation() {}\n");
   writeFileSync(join(source, "packages/roam/src/relocate/runtime.ts"), `
     ${staticNative ? "import native from 'better-sqlite3';" : "import {createRequire} from 'node:module'; const local = createRequire(import.meta.url);"}
     ${earlyRequire ? "local('better-sqlite3');" : ""}
+    ${earlyBuiltin ? "local('node:path');" : ""}
     export function createV0Runtime() {
       const schema = ${staticNative ? "native" : "local('better-sqlite3')"};
       ${realDatabase ? "const db = new schema(':memory:'); db.loadExtension(local('sqlite-vec').getLoadablePath()); db.exec('PRAGMA user_version=14; CREATE VIRTUAL TABLE vectors USING vec0(embedding float[4]);');" : ""}
@@ -100,6 +107,26 @@ it("rejects a native require during module initialization", async () => {
   // Import is the behavior under test: qualification has not happened yet.
   await expect(import(pathToFileURL(f.out).href)).rejects.toThrow("v14-native-not-configured");
   expect((globalThis as Record<string, unknown>).__v14EarlyNativeExecuted).toBeUndefined();
+});
+
+it("binds the pinned process shim without an early require", async () => {
+  const f = fixture("module.exports = 14;", false, false, false, false, true), entry = await built(f);
+  const helper = entry.loadV14Helper(options(f));
+  const rows = await helper.runV14Sync(f.root, [PEER], join(f.root, "process-shim.json"));
+  expect(rows).toEqual([expect.objectContaining({ machine: PEER, code: 0 })]);
+});
+
+it("refuses an unexpected SQLite process shim", async () => {
+  const f = fixture("", false, false, false, false, true, true);
+  await expect(buildV14Helper(f.source, f.out, f.revision)).rejects.toThrow("v14-sqlite-shim-changed");
+  expect(existsSync(f.out)).toBe(false);
+});
+
+it("rejects even a built-in require before policy verification", async () => {
+  const f = fixture("", false, false, false, true);
+  await buildV14Helper(f.source, f.out, f.revision);
+  // Import is the behavior under test: qualification has not happened yet.
+  await expect(import(pathToFileURL(f.out).href)).rejects.toThrow("v14-native-not-configured");
 });
 
 it("holds on a changed native file before requiring it", async () => {

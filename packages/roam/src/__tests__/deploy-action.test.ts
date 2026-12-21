@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { dirname,join } from "node:path";
 import { expect,onTestFinished,test,vi } from "vitest";
 import { deployFakes, fixtureBuild } from "./deploy-fakes";
-import { readInputs,journalStep,jobEffect,successReceipt,localJobs,execute,settle,type LocalJobs,type SettleContext } from "../deploy-action";
+import { readInputs,journalStep,jobEffect,successReceipt,localJobs,localChildProbe,execute,settle,type LocalJobs,type SettleContext } from "../deploy-action";
 import { actionId,artifactPath,canonicalJson,encodeRequest,encodeReceipt,parseReceipt,type Request,type Site,type WireReceipt,type JobState } from "../deploy-wire";
 import * as admission from "../deploy-admission";
 import type { DeployRoute } from "../deploy-route";
@@ -85,6 +85,26 @@ test.each(["hub","box"] as const)("lost reply while job still runs: %s",async ro
   const done = await foldReceipt(waiting,second);
   expect(done.targets.find(t=>t.target === f.q.target)?.history[0].result).toEqual(second);
   expect(f.fake.effects).toEqual([f.q.action]);
+});
+
+test("local child evidence reads the published request and does not invent an absence proof",async()=>{
+  const {ctx:{site},q}=await setup("hub"), probe=localChildProbe(async()=>"possible");
+  const file=(name:string)=>artifactPath(site,q.run,q.action,"act",name);
+  expect(await probe.read(site,q)).toMatchObject({request:null,started:null,process:null,launch:"possible"});
+  put(file("request.json"),encodeRequest(q));
+  expect(await probe.read(site,q)).toMatchObject({request:encodeRequest(q),started:null,process:null,launch:"possible"});
+  const owner=Buffer.from(canonicalJson({pid:42,birth:"old"}));put(file("started.json"),owner);
+  expect(await probe.read(site,q)).toMatchObject({request:encodeRequest(q),started:owner,process:"dead",boot:"boot-1"});
+});
+
+test("local child evidence verifies the saved exit against receipt bytes and owner",async()=>{
+  const {ctx:{site},q,wire}=await setup("hub"), probe=localChildProbe(async()=>"possible");
+  const file=(name:string)=>artifactPath(site,q.run,q.action,"act",name);
+  put(file("request.json"),encodeRequest(q));
+  put(file("started.json"),Buffer.from(canonicalJson({pid:42,birth:"old"})));
+  const receipt=encodeReceipt(wire(q));put(file("receipt.json"),receipt);
+  put(file("exit.json"),Buffer.from(canonicalJson({pid:42,exit:0,digest:sha(receipt)})));
+  expect(await probe.read(site,q)).toMatchObject({receipt,exit:0,process:"dead",boot:"boot-1"});
 });
 
 test("only an unpublished slot proves non-execution",async()=>{

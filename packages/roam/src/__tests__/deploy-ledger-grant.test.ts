@@ -2,10 +2,10 @@ import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { expect, test } from 'vitest';
+import { expect, onTestFinished, test, vi } from 'vitest';
 import { fixtureBuild } from './deploy-fakes';
 import { trialJournal } from './deploy-ledger-journal-fixture';
-import { actionId, canonicalJson, encodeRequest, type Artifact, type Request } from '../deploy-wire';
+import { actionId, canonicalJson, encodeRequest, encodeReceipt, type Artifact, type Request } from '../deploy-wire';
 import { workerPins, type FleetSpec } from '../fleet-record';
 import { replayMigration, type MigrationPorts, type MigrationSpec } from '../fleet-migration';
 import { publishEvidence } from '../fleet-observe';
@@ -13,7 +13,7 @@ import { captureLedgerRoster, ledgerCensus } from '../deploy-roster';
 import { readTrialRoster } from '../deploy-ledger-site-evidence';
 import { productionTrialPolicy, type TrialPolicyIO } from '../deploy-ledger-policy';
 import { parseActionSpec, withMigrationRecord } from '../deploy-ledger-grant';
-import { childProvider, settleMigrationChild, type SettleContext } from '../deploy-action';
+import { childProvider, recoverOutcome, settleMigrationChild, type SettleContext } from '../deploy-action';
 
 const uuid = (n:number) => `00000000-0000-4000-8000-${String(n).padStart(12,"0")}`;
 const sha = (x:unknown) => createHash("sha256").update(canonicalJson(x)).digest("hex");
@@ -75,7 +75,7 @@ test('only a unique unresolved child gets as far as the receipt reader',async()=
         manifest:{from:spec.bootstrap[hub]!,artifact:{name:'tree.json',sha256:q.workerSha256,bytes:1}}},verify:async()=>({ok:true}),
       local:{async readReceipt(){reads++;return {state:'unknown',reason:'pending'};},async startJob(){throw Error('unexpected launch');}}};
     const settle=(r:typeof state,req=q)=>withMigrationRecord(log,spec,ports,()=>settleMigrationChild({...r,directory,outcome:'active'},req,null,ctx));
-    await expect(settle(state)).resolves.toMatchObject({outcome:'unknown'});
+    await expect(settle(state)).rejects.toThrow('child-pending');
     await expect(settle(state,{...q,inputsSha256:sha('wrong')})).rejects.toThrow();
     await expect(settle(state,{...q,ordinal:10,action:actionId(q.parent,hub,q.verb,q.specSha256,10)})).rejects.toThrow();
     await expect(withMigrationRecord(log,spec,ports,()=>settleMigrationChild({...state,directory,outcome:'active',spec:base},q,null,ctx))).rejects.toThrow();
@@ -162,6 +162,192 @@ test('settlement captures the child output and independently observed digest, no
     const result=await withMigrationRecord(log,spec,ports,()=>settleMigrationChild({...state,directory,outcome:'active'},q,null,ctx));
     expect(result).toMatchObject({outcome:'success',pin:{machine:hub,ref:{artifact:output}},observation:{artifact:observed}});
   } finally {rmSync(directory,{recursive:true,force:true});}
+});
+
+function childSettlement() {
+  const directory=mkdtempSync(join(tmpdir(),'child-state-'));
+  onTestFinished(()=>rmSync(directory,{recursive:true,force:true}));
+  const {log,state,q}=pending(), root=join(directory,run,q.action);
+  const site={machine:hub,role:'hub' as const,root:directory,agentDir:directory,runDir:directory};
+  const put=(slot:string,name:string,data:Buffer):Artifact=>{
+    mkdirSync(join(root,slot),{recursive:true,mode:0o700});
+    publishEvidence(join(root,slot,name),data);
+    return {name,sha256:createHash('sha256').update(data).digest('hex'),bytes:data.length};
+  };
+  const output=put('act','settlement.json',bytes({settled:[],held:[]}));
+  const facts={run,step:q.step,revision:q.revision};
+  const provider=childProvider({async act(){return output;},async observe(_s,r,job){return {job,target:hub,action:r.action,at:1000,
+    facts:{...facts,outputSha256:output.sha256},digest:sha(facts)};}});
+  publishEvidence(join(directory,'spec.json'),bytes(spec));
+  mkdirSync(join(directory,'outbox'),{mode:0o700});
+  publishEvidence(join(directory,'outbox',q.action+'.json'),encodeRequest(q));
+  const current={request:encodeRequest(q) as Buffer|null,started:null as Buffer|null,receipt:null as Buffer|null,
+    process:null as 'live'|'dead'|'unknown'|null,exit:null as number|null,boot:'test' as string|null,
+    launch:'possible' as 'dispatching'|'never-started'|'possible'};
+  let act:import('../deploy-wire').JobState={state:'unknown',reason:'pending'};
+  let read:import('../deploy-wire').JobState={state:'unknown',reason:'pending'};
+  let launches=0, readRequest:Request|undefined, observation:Artifact|undefined;
+  const envelope=(r:Request,outcome:'success'|'failed'|'unknown',artifacts:Artifact[],effect?:string)=>({version:1 as const,run,action:r.action,
+    role:r.role,nonce:r.nonce,machine:hub,boot:'test',workerSha256:q.workerSha256,outcome,artifacts,...(effect?{effectSha256:effect}:{})});
+  const ctx:SettleContext={site,stage:{workerSha256:q.workerSha256,archiveSha256:digest,node:{path:'node',sha256:digest},
+    manifest:{from:spec.bootstrap[hub]!,artifact:{name:'tree.json',sha256:q.workerSha256,bytes:1}}},verify:async()=>({ok:true}),
+    local:{async readReceipt(_s,r){return r.role==='act'?act:read;},async startJob(_s,r){
+      launches++;readRequest=r;
+      const sample=await provider.observe(site,r,r.nonce);
+      observation=put(`observe-${r.nonce.replaceAll('-','')}`,'observation.json',bytes({request:r,boot:'test',facts:sample.facts}));
+      return {state:'unknown',reason:'pending'};
+    }}};
+  const probe={async read(_s:typeof site,r:Request){
+    return r.role==='act'?{...current}:{request:readRequest?encodeRequest(readRequest):null,started:null,receipt:null,process:null,
+      exit:null,boot:'test',launch:'possible' as const};
+  }};
+  const fleet={...state,directory,outcome:'active' as const};
+  const call=()=>withMigrationRecord(log,spec,ports,()=>settleMigrationChild(fleet,q,null,ctx,undefined,probe));
+  const recover=()=>withMigrationRecord(log,spec,ports,()=>recoverOutcome(fleet,q,ctx,{route:null,probe}));
+  async function success() {
+    const {artifacts:extra,...claim}=await provider.act(site,q);
+    const receipt=envelope(q,'success',[claim,...extra!],claim.sha256);
+    return {receipt,claim};
+  }
+  return {q,ctx,current,probe,call,recover,success,envelope,output,get launches(){return launches;},
+    setAct(value:import('../deploy-wire').JobState){act=value;},
+    readEvidence(effect:string){if (!readRequest || !observation) throw Error('missing observer');
+      return {request:encodeRequest(readRequest),started:bytes({pid:456,birth:'observer'}),
+        receipt:encodeReceipt(envelope(readRequest,'success',[observation],effect)),process:'dead' as const,exit:null,boot:'test',launch:'possible' as const};},
+    completeRead(effect:string){if (!readRequest || !observation) throw Error('missing observer');
+      read={state:'receipt',receipt:envelope(readRequest,'success',[observation],effect)};}};
+}
+
+test('child request awaiting dispatch is pending, not a result',async()=>{
+  const f=childSettlement();f.current.launch='dispatching';
+  expect(await f.call()).toMatchObject({kind:'pending',phase:'act'});
+});
+test('a published child is absent only with launcher proof it never started',async()=>{
+  const f=childSettlement();f.current.launch='never-started';
+  expect(await f.call()).toMatchObject({kind:'absent',phase:'act'});
+});
+test('an unproved missing start is not absent',async()=>{
+  const f=childSettlement();f.current.launch='possible';
+  expect(await f.call()).toMatchObject({kind:'pending',phase:'act'});
+});
+test('absence proof cannot authorize a different persisted request',async()=>{
+  const f=childSettlement();f.current.request=Buffer.from('{}');f.current.launch='never-started';
+  expect(await f.call()).toMatchObject({kind:'failed',reason:'evidence-conflict',result:null});
+  expect(f.launches).toBe(0);
+});
+test('an unpublished request stays nonterminal',async()=>{
+  const f=childSettlement();f.current.request=null;f.current.launch='possible';
+  expect(await f.call()).toMatchObject({kind:'unpublished',phase:'act'});
+});
+test('a live child is inflight',async()=>{
+  const f=childSettlement();f.setAct({state:'in-flight',started:{pid:123,birth:'birth'}});
+  expect(await f.call()).toMatchObject({kind:'inflight',phase:'act',started:{pid:123,birth:'birth'}});
+});
+test('a dead child without an observed exit is orphaned',async()=>{
+  const f=childSettlement();f.current.started=bytes({pid:123,birth:'birth'});f.current.process='dead';
+  expect(await f.call()).toMatchObject({kind:'orphan',phase:'act',started:{pid:123,birth:'birth'}});
+});
+test('a definite child failure is a failed result',async()=>{
+  const f=childSettlement();f.setAct({state:'receipt',receipt:f.envelope(f.q,'failed',[])});
+  expect(await f.call()).toMatchObject({kind:'failed',result:{outcome:'failed'}});
+});
+test('a completed child waits for one independent readback before done',async()=>{
+  const f=childSettlement(),{receipt,claim}=await f.success();f.setAct({state:'receipt',receipt});
+  expect(await f.call()).toMatchObject({kind:'pending',phase:'observe'});
+  expect(await f.call()).toMatchObject({kind:'pending',phase:'observe'});
+  expect(f.launches).toBe(1);
+  f.completeRead(claim.sha256);
+  expect(await f.call()).toMatchObject({kind:'done',result:{outcome:'success',pin:{ref:{artifact:f.output}}}});
+  expect(f.launches).toBe(1);
+});
+test('an unavailable readback observer stays pending in the observation phase',async()=>{
+  const f=childSettlement(),{receipt}=await f.success();f.setAct({state:'receipt',receipt});
+  const read=f.ctx.local!.readReceipt;
+  f.ctx.local!.readReceipt=async(site,q,slot)=>q.role==='observe'?Promise.reject(Error('unavailable')):read(site,q,slot);
+  expect(await f.call()).toMatchObject({kind:'pending',phase:'observe'});
+  expect(f.launches).toBe(1);
+});
+test('a lost readback launch reply never sends that request again',async()=>{
+  const f=childSettlement(),{receipt}=await f.success();f.setAct({state:'receipt',receipt});
+  let attempts=0;
+  f.ctx.local!.startJob=async()=>{attempts++;throw Error('lost-reply');};
+  expect(await f.call()).toMatchObject({kind:'pending',phase:'observe'});
+  expect(await f.call()).toMatchObject({kind:'unpublished',phase:'observe'});
+  expect(attempts).toBe(1);
+});
+test('an expired readback is held without launching another',async()=>{
+  const f=childSettlement(),{receipt}=await f.success();f.setAct({state:'receipt',receipt});
+  expect(await f.call()).toMatchObject({kind:'pending',phase:'observe'});
+  vi.useFakeTimers({toFake:['Date']});onTestFinished(()=>{vi.useRealTimers();});
+  vi.setSystemTime(Date.now()+120001);
+  expect(await f.call()).toMatchObject({kind:'failed',reason:'observation-stale',result:null});
+  expect(f.launches).toBe(1);
+});
+test('an orphaned readback recovers without launching it again',async()=>{
+  const f=childSettlement(),{receipt,claim}=await f.success();f.setAct({state:'receipt',receipt});
+  expect(await f.call()).toMatchObject({kind:'pending',phase:'observe'});
+  const read=f.probe.read;
+  f.probe.read=async(site,q)=>q.role==='observe'?f.readEvidence(claim.sha256):read(site,q);
+  expect(await f.call()).toMatchObject({kind:'orphan',phase:'observe'});
+  expect(await f.recover()).toMatchObject({kind:'done',result:{outcome:'success'}});
+  expect(f.launches).toBe(1);
+});
+test('a different independently observed effect cannot complete a child',async()=>{
+  const f=childSettlement(),{receipt}=await f.success();f.setAct({state:'receipt',receipt});
+  expect(await f.call()).toMatchObject({kind:'pending',phase:'observe'});
+  f.completeRead(sha('different'));
+  expect(await f.call()).toMatchObject({kind:'failed',reason:'evidence-conflict',result:null});
+});
+test('an orphan with a canonical receipt recovers only after independent readback',async()=>{
+  const f=childSettlement(),{receipt,claim}=await f.success();
+  f.current.started=bytes({pid:123,birth:'birth'});f.current.process='dead';
+  f.current.receipt=encodeReceipt(receipt);
+  expect(await f.call()).toMatchObject({kind:'orphan',phase:'act'});
+  expect(await f.recover()).toMatchObject({kind:'pending',phase:'observe'});
+  f.completeRead(claim.sha256);
+  expect(await f.recover()).toMatchObject({kind:'done',result:{outcome:'success'}});
+  expect(f.launches).toBe(1);
+});
+test('an orphan without a canonical receipt recovers to a named hold',async()=>{
+  const f=childSettlement();f.current.started=bytes({pid:123,birth:'birth'});f.current.process='dead';
+  expect(await f.recover()).toMatchObject({kind:'failed',reason:'receipt-invalid',result:null});
+  expect(f.launches).toBe(0);
+});
+test('orphan recovery refuses a readback started before the writer was proven dead',async()=>{
+  const f=childSettlement(),{receipt,claim}=await f.success();f.setAct({state:'receipt',receipt});
+  expect(await f.call()).toMatchObject({kind:'pending',phase:'observe'});
+  f.completeRead(claim.sha256);
+  f.setAct({state:'unknown',reason:'pending'});
+  f.current.started=bytes({pid:123,birth:'birth'});f.current.process='dead';f.current.receipt=encodeReceipt(receipt);
+  expect(await f.recover()).toMatchObject({kind:'failed',reason:'readback-not-fresh',result:null});
+  expect(f.launches).toBe(1);
+});
+test('orphan recovery holds if the started identity changes between reads',async()=>{
+  const f=childSettlement(),{receipt}=await f.success();
+  f.current.started=bytes({pid:123,birth:'birth'});f.current.process='dead';f.current.receipt=encodeReceipt(receipt);
+  const read=f.probe.read;let reads=0;
+  f.probe.read=async(site,q)=>{
+    const snapshot=await read(site,q);
+    if (q.role==='act' && ++reads===2) return {...snapshot,started:bytes({pid:123,birth:'different'})};
+    return snapshot;
+  };
+  expect(await f.recover()).toMatchObject({kind:'failed',reason:'receipt-invalid',result:null});
+  expect(f.launches).toBe(0);
+});
+test('a receipt and exit that disagree hold rather than prove failure',async()=>{
+  const f=childSettlement();f.current.started=bytes({pid:123,birth:'birth'});f.current.process='dead';
+  f.current.receipt=encodeReceipt(f.envelope(f.q,'failed',[]));f.current.exit=0;
+  expect(await f.call()).toMatchObject({kind:'failed',reason:'receipt-invalid',result:null});
+});
+test('a malformed completed child receipt is a named hold',async()=>{
+  const f=childSettlement();f.current.started=bytes({pid:123,birth:'birth'});f.current.process='dead';
+  f.current.receipt=Buffer.from('{not-json');f.current.exit=0;
+  expect(await f.call()).toMatchObject({kind:'failed',reason:'receipt-invalid',result:null});
+});
+test('a matching unknown receipt is a named hold, not a journal result',async()=>{
+  const f=childSettlement();f.current.started=bytes({pid:123,birth:'birth'});f.current.process='dead';
+  f.current.receipt=encodeReceipt(f.envelope(f.q,'unknown',[]));f.current.exit=11;
+  expect(await f.call()).toMatchObject({kind:'failed',reason:'unknown-effect',result:null});
 });
 
 test('a strict empty roster and stopped census both require the independent writer observation',async()=>{

@@ -3,7 +3,7 @@ import {canonicalScopedJson} from '@spider/db-core/roam/scoped-prefix';
 import {parseRoamJson} from '@spider/db-core/roam/codec';
 import {randomUUID} from 'node:crypto';
 import {dirname,join} from 'node:path';
-import type {TrialCompositionIO} from './deploy-trial-compose';
+import type {ApplyAdmission,TrialCompositionIO} from './deploy-trial-compose';
 import type {MigrationSpec,MigrationState,Pin} from './fleet-migration';
 import type {LedgerPlan} from './deploy-ledger-plan';
 import type {JournalTrialPorts} from './deploy-ledger-journal-bindings';
@@ -47,6 +47,24 @@ export async function readCold(channel:HubChannel,state:MigrationState,machine:M
     await fresh({machine,ref:writers});
     return {proof:{kind:'proof' as const,role:'cold' as const,pin,observation,expiresAt,writers},cold:{census,restarters}};
   }
+/** Called under the journal intent lock. Earlier conversion checks can go
+ * stale while the operator reviews the plan. No write reservation exists yet. */
+export function applyCensus(channel:HubChannel,admit:ApplyAdmission):ApplyAdmission {
+  return async(state,event,at)=>{
+    if(await admit(state,event,at)!==true)return false;
+    if(event.kind!=='child' || !event.first)return true;
+    const {spec}=state;
+    requireHub(spec.cut.mode==='apply' && !state.firstApply && !state.applyIntent && event.first.child.verb==='db:apply' &&
+      spec.machines.length===8 && new Set(spec.machines).size===8,'apply-census-origin');
+    const readings=await Promise.allSettled(spec.machines.map(m=>readCold(channel,state,m,randomUUID())));
+    const now=Date.now();
+    for(const row of readings){
+      if(row.status==='rejected')throw row.reason;
+      requireHub(row.value.proof.expiresAt>now,'apply-census-expired');
+    }
+    return now>=at && now>=spec.cut.window.start && now<spec.cut.window.end;
+  };
+}
 export function physicalBindings(channel:HubChannel,spec:MigrationSpec,hub:Site,head:()=>Promise<MigrationState>):Omit<TrialCompositionIO,'retirement'> {
   const {evidence,fresh}=channel;
   const cold=(state:MigrationState,machine:Machine,nonce:string)=>readCold(channel,state,machine,nonce);

@@ -259,7 +259,7 @@ export type TrialInputs={
 export type TrialOutputs={
   activate:TrialPin;
   deliver:{head:Digest};
-  refresh:{kind:'permit'|'readiness'|'backup'|'conversion'|'handler'|'cohort'|'sync-status'|'interrupted-pause';pin:TrialPin}|{kind:'cold';pin:TrialPin;observation:TrialRef;expiresAt:number};
+  refresh:{kind:'cold-hold';reason:'herdr-core-restarted'|'terminal-drift'}|{kind:'permit'|'readiness'|'backup'|'conversion'|'handler'|'cohort'|'sync-status'|'interrupted-pause';pin:TrialPin}|{kind:'cold';pin:TrialPin;observation:TrialRef;expiresAt:number};
   revoke:{revoked:true};
   roster:{sessions:readonly Session[]};
   settle:{pending:number;syncRevoked:boolean;launchesRevoked:boolean};
@@ -318,7 +318,8 @@ export function parseTrialOutput<V extends TrialVerb>(verb:V,bytes:Buffer):Trial
   const v=trialObject(bytes,trialLimit);
   switch(verb) {
     case 'deliver':check(shape(v,'head') && digest(v.head));break;
-    case 'refresh':check(shape(v,'kind pin') && (v.kind==='permit'||v.kind==='backup'||v.kind==='readiness'||v.kind==='conversion'||v.kind==='handler'||v.kind==='cohort'||v.kind==='sync-status'||v.kind==='interrupted-pause') && trialPin(v.pin) ||
+    case 'refresh':check(shape(v,'kind reason') && v.kind==='cold-hold' && (v.reason==='herdr-core-restarted'||v.reason==='terminal-drift') ||
+      shape(v,'kind pin') && (v.kind==='permit'||v.kind==='backup'||v.kind==='readiness'||v.kind==='conversion'||v.kind==='handler'||v.kind==='cohort'||v.kind==='sync-status'||v.kind==='interrupted-pause') && trialPin(v.pin) ||
       shape(v,'kind pin observation expiresAt') && v.kind==='cold' && trialPin(v.pin) && trialRef(v.observation) && uint(v.expiresAt));break;
     case 'revoke':check(shape(v,'revoked') && v.revoked===true);break;
     case 'roster':check(shape(v,'sessions') && Array.isArray(v.sessions) && v.sessions.length<=1024 && v.sessions.every(s=>!!parseSession(s)));break;

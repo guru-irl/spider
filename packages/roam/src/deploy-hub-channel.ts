@@ -114,6 +114,7 @@ export function hubChannel(owner:OwnerDeployment,spec:MigrationSpec,facts:Record
   async function refresh(machine:Machine,request:RefreshRequest,revision?:number) {
     const head=await deliver(machine,revision);
     const response=await invoke(machine,'refresh',{...request,head});
+    if(response.kind==='cold-hold')throw Error(response.reason);
     requireHub(response.kind===request.kind && response.pin.machine===machine && response.pin.ref.from.run===spec.run,'refresh-origin');
     if (request.kind!=='permit' && request.kind!=='cold') requireHub(response.pin.ref.from.slot===slot(request.nonce),'refresh-slot');
     return response;

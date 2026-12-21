@@ -423,7 +423,11 @@ async function runControlJob(site:Site,args:readonly string[],stdin:Buffer,io:IO
         return {revoked:true};
       }
       const handler=source.handlers[q.verb] as (site:Site,q:TrialRequest,input:TrialInputs[TrialVerb])=>Promise<TrialOutputs[TrialVerb]>;
-      const result=await withStartedWorker(q,q.slot,()=>handler(site,q,input));
+      const result=await withStartedWorker(q,q.slot,()=>handler(site,q,input)).catch(error=>{
+        if(q.verb==='refresh' && 'kind' in input && input.kind==='cold' && error instanceof Error &&
+          (error.message==='herdr-core-restarted' || error.message==='terminal-drift'))return {kind:'cold-hold',reason:error.message};
+        throw error;
+      });
       requireTrialHead(dir,input.head);
       return result;
     });

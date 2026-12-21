@@ -20,7 +20,7 @@ import {privateBytes} from './fleet-observe';
 import {parsePreflightInputs,refreshingPreconditions,type SiteReadiness} from './deploy-preflight';
 import {hubChannel,requireHub,same,type EnrollmentReader,type Machine,type HubChannel} from './deploy-hub-channel';
 import {physicalDelivery} from './deploy-hub-delivery';
-import {physicalBindings,physicalPinVerifier} from './deploy-hub-bindings';
+import {applyCensus,physicalBindings,physicalPinVerifier} from './deploy-hub-bindings';
 import type {MigrationJournal} from './fleet-migration';
 import type {DeployOperation} from './deploy-approve';
 
@@ -122,7 +122,7 @@ export function hubOwner(root:string,ports:HubJoin):TrialOwnerIO {
       channel=connected;
       return {...physicalBindings(connected,spec,hub,async()=>{
         requireHub(record,'journal-missing');return record.read();
-      }),applyAdmission:ports.apply?.admit,localChildProbe,original:m=>owner.sites.get(m)!,wrap:connected.wrap};
+      }),applyAdmission:ports.apply?applyCensus(connected,ports.apply.admit):undefined,localChildProbe,original:m=>owner.sites.get(m)!,wrap:connected.wrap};
     },
     async pipeline(owner,trial) {
       record=trial.record;

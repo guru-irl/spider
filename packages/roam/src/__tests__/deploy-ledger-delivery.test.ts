@@ -1,3 +1,4 @@
+import { readV14Stream } from "../deploy-v14-streams";
 import {helperPins} from './deploy-helper-fixture';
 import { createHash } from "node:crypto";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -19,6 +20,18 @@ const run = "20000000-0000-4000-8000-000000000001";
 const hash = (bytes:Buffer|string) => createHash("sha256").update(bytes).digest("hex");
 const bytes = (value:unknown) => Buffer.from(canonicalJson(value));
 function artifact(value:Buffer,name = "evidence.json"):Artifact { return {name,sha256:hash(value),bytes:value.length}; }
+
+// One relayed change, with independent v14 batch receipts in each direction.
+const change={seq:1,change_id:"saved-edit",entity:"global_memory",row_key:"memo",op:"delete",hlc_ms:1,hlc_count:0,
+  origin_machine:hub,origin_stream:streamHub,writer_session:null,writer_epoch:null,schema_version:14,body_json:null,wire_json:null};
+function receipt(peer_machine:string,peer_stream:string) {
+  const batch_id=`from-${peer_machine}`;
+  const header={protocol:1,schema:14,batchId:batch_id,senderMachine:peer_machine,senderStream:peer_stream,storeKey:"global",after:0,through:1,count:1};
+  const record={seq:1,changeId:"saved-edit",entity:"global_memory",rowKey:"memo",op:"delete",clock:{ms:1,count:0,machine:hub,stream:streamHub},
+    writerSession:null,writerEpoch:null,schema:14,body:null};
+  const sha256=hash(`${JSON.stringify(header)}\n${JSON.stringify(record)}\n`);
+  return {peer_machine,peer_stream,batch_id,after_seq:0,through_seq:1,sha256,applied_at:150};
+}
 
 function fixture() {
   const f = deployFakes();
@@ -57,18 +70,23 @@ function fixture() {
     {machine:two,startedAt:130,finishedAt:150,code:0,reason:"ok"},
   ];
   const old=Object.fromEntries(machines.map((machine,i) => [machine,String(i+1).repeat(64)]));
-  const context:DeliveryContext = {hub,scope:"c".repeat(64),backupA,sites:machines.map((machine,i) => ({machine,core:`core-${i}`,old:old[machine],inventory:inventory[machine],inventoryDigest:digests[machine],backup:backups[machine],backupObservation:backupObservations[machine],ageLimitMs:100,common:["global"],expectedOperations:machine===hub ? [] : ["pull","push"]})),
+  const context:DeliveryContext = {hub,scope:"c".repeat(64),backupA,sites:machines.map((machine,i) => ({machine,core:`core-${i}`,old:old[machine],inventory:inventory[machine],inventoryDigest:digests[machine],backup:backups[machine],backupObservation:backupObservations[machine],ageLimitMs:100,common:["global"]})),
     configured:[{machine:one,core:"core-1"},{machine:two,core:"core-2"}],pending:{map:0,launch:0,operation:0,move:0},grant:{helper:"a".repeat(64),peers:[one,two],exclusive:true}};
-  const state = {missing:false,wrongStream:false,staleSecond:false,hubCursorOne:7,headOne:3,lost:false,alive:false,closed:0,started:0,statusBad:"",provisionBad:"",cohortDrift:false};
+  const state = {missing:false,wrongStream:false,staleSecond:false,hubCursorOne:1,headOne:1,historyBad:"",lost:false,alive:false,closed:0,started:0,statusBad:"",provisionBad:"",cohortDrift:false};
   let round = 0, cohortCount=0;
   const sampleCounts:Record<string,number>={};
   const makeSample = (machine:string):StreamSample => {
     const pass = Math.floor(round++ / 3);
     const cursors = machine === hub
-      ? [{sender:one,stream:streamOne,through:3},{sender:two,stream:streamTwo,through:4}]
-      : [{sender:hub,stream:state.wrongStream && machine === one ? streamTwo : streamHub,through:machine === one ? state.hubCursorOne : 7}];
+      ? [{sender:one,stream:streamOne,through:state.headOne},{sender:two,stream:streamTwo,through:1}]
+      : [{sender:hub,stream:state.wrongStream && machine === one ? streamTwo : streamHub,through:machine === one ? state.hubCursorOne : 1}];
+    const receipts=machine===hub ? [receipt(one,streamOne),receipt(two,streamTwo)] : [receipt(hub,streamHub)];
+    if (machine===hub && state.historyBad==="missing-return") receipts.shift();
+    if (machine===one && state.historyBad==="missing-forward") receipts.pop();
+    if (machine===one && state.historyBad==="forged") receipts[0].sha256="a".repeat(64);
+    const changes=machine===one && state.historyBad==="skip" ? [{...change,row_key:"different"}] : [change];
     return {version:1,machine,inventory:digests[machine],capturedAt:state.staleSecond && pass === 1 ? 159 : 160+pass,unassigned:[],
-      stores:[{key:"global",stream:machine === hub ? streamHub : machine === one ? streamOne : streamTwo,head:machine === hub ? 7 : machine === one ? state.headOne : 4,
+      stores:[{key:"global",stream:machine === hub ? streamHub : machine === one ? streamOne : streamTwo,head:machine === one ? state.headOne : 1,changes,receipts,
         cursors:state.missing && machine === hub ? cursors.filter(c => c.sender !== one) : cursors}]};
   };
   const d = {
@@ -99,8 +117,7 @@ function fixture() {
     async readPin(_d,pin) {const data=records.get(originKey(pin));if (!data) throw Error("missing");return data;},
     async statuses() {
       const rows=[one,two].map(machine => ({machine,connected:machine!==one || state.statusBad!=="disconnected",lastSyncAt:machine === one ? state.statusBad==="outside-window" ? 121 : 119 : 149,
-        observedAt:machine===one && state.statusBad==="stale" ? 0 : machine===one && state.statusBad==="early" ? 125 : 155,backlog:machine===one && state.statusBad==="backlog" ? null : 0,
-        operations:machine===one && ["missing-operation","omit-both"].includes(state.statusBad) ? [{id:"pull",code:0}] : [{id:"pull",code:0},{id:"push",code:0}],expectedOperations:machine===one && state.statusBad==="omit-both" ? ["pull"] : ["pull","push"]}));
+        observedAt:machine===one && state.statusBad==="stale" ? 0 : machine===one && state.statusBad==="early" ? 125 : 155,backlog:machine===one && state.statusBad==="backlog" ? null : 0}));
       return {rows,ref:observation(rows,"status.json")};
     },
     async syncRows() {return windows;},async prior() {return state.started ? "existing" : "unpublished";},async settle() {return state.alive ? "in-flight" : "gone";},async close() {state.closed++;},
@@ -116,9 +133,11 @@ describe("cold stream observation",() => {
     onTestFinished(() => rmSync(root,{recursive:true,force:true}));
     const file=join(root,"store.db"), db=openSqliteRaw(file);
     try {
-      db.exec("CREATE TABLE roam_meta (id INTEGER, machine_id TEXT, stream_id TEXT, store_key TEXT); CREATE TABLE roam_changes (seq INTEGER); CREATE TABLE roam_cursors (peer_machine TEXT, peer_stream TEXT, last_seq INTEGER)");
+      db.exec("CREATE TABLE roam_meta (id INTEGER, machine_id TEXT, stream_id TEXT, store_key TEXT); PRAGMA user_version=14; CREATE TABLE roam_receipts (peer_machine TEXT,peer_stream TEXT,after_seq INTEGER,batch_id TEXT); CREATE TABLE roam_cursors (peer_machine TEXT, peer_stream TEXT, last_seq INTEGER)");
       db.prepare("INSERT INTO roam_meta VALUES (1,?,?,?)").run(hub,streamHub,"global");
-      db.prepare("INSERT INTO roam_changes VALUES (7)").run();
+      db.exec(`CREATE TABLE roam_changes (${Object.keys(change).join(",")})`);
+      const insert=db.prepare(`INSERT INTO roam_changes VALUES (${Object.keys(change).map(()=>"?").join(",")})`);
+      for (let seq=1;seq<=7;seq++) insert.run(...Object.values({...change,seq,change_id:`change-${seq}`}));
       db.prepare("INSERT INTO roam_cursors VALUES (?,?,?)").run(one,streamOne,3);
     } finally {db.close();}
     chmodSync(file,0o600);
@@ -130,19 +149,20 @@ describe("cold stream observation",() => {
       retired:{run,action:"a".repeat(64),auditSha256:"b".repeat(64),entries:[],counts:{absent:0,legacy:0,orphanBinding:0,staleBinding:0,stub:0}}};
     const inventory:Inventory={...data,digest:hash(canonicalJson(data))};
     const f=fixture();
-    const result=await withDeliveryPorts(f.ports,() => observeStreams(site,inventory,at));
+    const observe=(origin:typeof at)=>observeStreams(site,inventory,origin,f.ports.cold,files=>files.map(file=>readV14Stream(file,hub)));
+    const result=await observe(at);
     const raw=readFileSync(join(site.runDir,run,at.action,at.slot,result.name));
     expect(hash(raw)).toBe(result.sha256);
     expect(JSON.parse(raw.toString())).toMatchObject({machine:hub,stores:[{key:"global",stream:streamHub,head:7,cursors:[{sender:one,stream:streamOne,through:3}]}]});
     expect(readFileSync(file)).toEqual(original);
-    await expect(withDeliveryPorts(f.ports,() => observeStreams(site,inventory,at))).rejects.toThrow();
+    await expect(observe(at)).rejects.toThrow();
     expect(readFileSync(join(site.runDir,run,at.action,at.slot,result.name))).toEqual(raw);
     mkdirSync(join(site.runDir,run,at.action,"in"),{mode:0o700});
-    await expect(withDeliveryPorts(f.ports,() => observeStreams(site,inventory,{...at,slot:"in"}))).rejects.toThrow();
+    await expect(observe({...at,slot:"in"})).rejects.toThrow();
     writeFileSync(`${file}-wal`,"unaccounted",{mode:0o600});
     const later={...at,action:"c".repeat(64)};
     mkdirSync(join(site.runDir,run,later.action,later.slot),{recursive:true,mode:0o700});
-    await expect(withDeliveryPorts(f.ports,() => observeStreams(site,inventory,later))).rejects.toThrow();
+    await expect(observe(later)).rejects.toThrow();
     expect(readFileSync(file)).toEqual(original);
   });
 });
@@ -204,7 +224,7 @@ describe("final delivery",() => {
     try {expect(read.prepare("SELECT value FROM edits").all()).toEqual([{value:"saved-edit"}]);} finally {read.close();}
   });
   it("later peer advances hub head",async () => {
-    const lagged=fixture();lagged.state.hubCursorOne=6;
+    const lagged=fixture();lagged.state.hubCursorOne=0;
     await expect(withDeliveryPorts(lagged.ports,() => finalSync(lagged.d,lagged.backupA))).rejects.toThrow();
     const complete=fixture();
     const proof=await withDeliveryPorts(complete.ports,() => finalSync(complete.d,complete.backupA));
@@ -220,9 +240,14 @@ describe("final delivery",() => {
     const f=fixture();f.state.missing=true;f.state.headOne=0;
     await expect(withDeliveryPorts(f.ports,() => finalSync(f.d,f.backupA))).rejects.toThrow();
   });
-  it.each(["disconnected","stale","early","outside-window","backlog","missing-operation","omit-both"] as const)("rejects %s status",async kind => {
+  it.each(["disconnected","stale","early","outside-window","backlog"] as const)("rejects %s status",async kind => {
     const f=fixture();f.state.statusBad=kind;
     await expect(withDeliveryPorts(f.ports,() => finalSync(f.d,f.backupA))).rejects.toThrow();
+  });
+  it.each(["missing-return","missing-forward","forged","skip"])("blocks backup B with matching heads but %s evidence",async fault=>{
+    const f=fixture();f.state.historyBad=fault;
+    await expect(withDeliveryPorts(f.ports,()=>finalSync(f.d,f.backupA))).rejects.toThrow("delivery-held");
+    expect(f.state.started).toBe(1);
   });
   it.each(["wrongStream","staleSecond"] as const)("rejects %s evidence",async kind => {
     const f=fixture();f.state[kind]=true;

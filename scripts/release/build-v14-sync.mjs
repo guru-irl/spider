@@ -171,7 +171,7 @@ export async function buildV14Helper(source, out, revision) {
     const inputs = new Map(), externalModules = new Set();
     const ownEntry = fileURLToPath(new URL("./v14-neutral-entry.mjs", import.meta.url));
     const ownFiles = new Set(["./v14-neutral-entry.mjs", "./v14-neutral-loader.mjs", "./v14-neutral-context.mjs", "./v14-sync-entry.mjs",
-      "../../packages/roam/src/deploy-v14-native-closure.ts"].map(file => fileURLToPath(new URL(file, import.meta.url))));
+      "../../packages/roam/src/deploy-v14-native-closure.ts", "../../packages/roam/src/deploy-v14-streams.ts"].map(file => fileURLToPath(new URL(file, import.meta.url))));
     const nativeVerifier = fileURLToPath(new URL("../../packages/roam/src/deploy-v14-native-closure.ts", import.meta.url));
     const runtime = join(snapshot, "packages/roam/src/relocate/runtime.ts");
     const schema = join(snapshot, "packages/db-core/src/index.ts");

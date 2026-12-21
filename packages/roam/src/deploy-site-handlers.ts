@@ -1,3 +1,5 @@
+import {observeStreams} from './deploy-ledger-delivery';
+import {readPinnedStreams} from './deploy-sync-process';
 import {publishedReadiness} from './deploy-published-readiness';
 import {activateMigrationShim} from './deploy-migration-adoption';
 import {loaderExclusion} from './deploy-loader-exclusion';
@@ -32,7 +34,7 @@ import {requireSite,sha} from './deploy-site-physical';
 import type {SyncGrant} from './deploy-sync-provision';
 import type {Artifact,TrialHandlers,TrialRequest,TrialInputs} from './deploy-wire';
 
-type Preparation=Omit<TrialWorkerIO['preparation'],'approvedScope'|'cold'|'readInventory'|'settlement'|'retirementProof'|'syncAction'> & {
+type Preparation=Omit<TrialWorkerIO['preparation'],'approvedScope'|'cold'|'readInventory'|'settlement'|'retirementProof'|'syncAction'|'streams'> & {
   syncAction(...args:[...Parameters<TrialWorkerIO['preparation']['syncAction']>,SyncGrant]):Promise<Artifact>;
 };
 export type SiteBindings={
@@ -83,6 +85,11 @@ async function physicalGrant(local:Site,run:string,expectedHead:string,bindings:
   const grant:TrialGrant={approved,raw,ports,io:{apply:apply?.phases?{phases:apply.phases,document:record.document}:undefined,sources,scope,current,roots:discovery.roots,authority,fence,inspect:legacy.inspect,enrolled,
     completeStage:q=>legacy.hooks.preflight(site,legacy.release,{run,action:q.action,slot:'act'}),
     preparation:{...preparation,...sitePreparation(record,cold),cold,
+      async streams(target,inventory,at){
+        requireSite(target.machine===site.machine && at.run===run && at.slot==='act','streams-target');
+        const grant=await legacy.provision();
+        return observeStreams(site,inventory,at,cold,files=>readPinnedStreams(grant,files));
+      },
       async syncAction(target,q,index){
         requireSite(q.verb==='db:sync' && q.run===run && q.target===site.machine && site.machine===approved.hub && target.machine===site.machine,'sync-target');
         return preparation.syncAction(target,q,index,await legacy.provision());

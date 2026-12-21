@@ -1,3 +1,4 @@
+import { readPinnedStreams } from "../deploy-sync-process";
 import {provisionSyncHelper} from '../deploy-sync-provision';
 import Database from "better-sqlite3";
 import { getLoadablePath } from "sqlite-vec";
@@ -614,5 +615,24 @@ it('provisions the shared helper with the installed policy, not a bundled native
   const result=spawnSync(nodePath,['--input-type=module','-e',script],{input:JSON.stringify(local),
     env:{},encoding:'utf8',timeout:10000});
   expect(result.status,result.stderr).toBe(0);expect(result.stdout).toBe('function');
+  const store=join(root,'stream.db'),db=new Database(store);
+  try {
+    db.exec(`PRAGMA user_version=14;
+      CREATE TABLE roam_meta(id INTEGER, machine_id TEXT, stream_id TEXT, store_key TEXT);
+      CREATE TABLE roam_cursors(peer_machine TEXT,peer_stream TEXT,last_seq INTEGER);
+      CREATE TABLE roam_changes(seq INTEGER);
+      CREATE TABLE roam_receipts(peer_machine TEXT,peer_stream TEXT,after_seq INTEGER,batch_id TEXT);`);
+    db.prepare('INSERT INTO roam_meta VALUES (1,?,?,?)').run(HUB,PEER,'global');
+    db.prepare('INSERT INTO roam_cursors VALUES (?,?,?)').run(PEER,HUB,0);
+  } finally {db.close();}
+  chmodSync(store,0o600);
+  const before=readFileSync(store);
+  const child=()=>readPinnedStreams(local,[store]);
+  expect(child()).toEqual([{key:'global',stream:PEER,head:0,cursors:[{sender:PEER,stream:HUB,through:0}],changes:[],receipts:[]}]);
+  expect(readFileSync(store)).toEqual(before);
+  writeFileSync(`${store}-wal`,'unsettled',{mode:0o600});
+  expect(child).toThrow();
+  unlinkSync(`${store}-wal`);
   writeFileSync(loader,'changed');expect(provision).toThrow('sync-helper');
+  expect(child).toThrow();
 });

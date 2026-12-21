@@ -1,13 +1,13 @@
 import {validHelpers} from './deploy-sync-helpers';
-import type { At, Pin, Ref, Cut, Driver } from './deploy-migration';
+import type { At, Pin, Ref, Cut, Driver, Cold } from './deploy-migration';
 export type { At, Pin, Cut, Driver } from './deploy-migration';
 import { checkRetiredInventory, type Inventory } from './deploy-ledger-sources';
 export type { Inventory } from './deploy-ledger-sources';
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
-import { closeSync, constants, fsyncSync, openSync, readFileSync, writeSync } from "node:fs";
-import { dirname, isAbsolute, resolve } from "node:path";
-import { openSqliteRaw } from "@spider/db-core";
+import { closeSync, constants, fsyncSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync, writeSync } from "node:fs";
+import { dirname, isAbsolute, join, resolve } from "node:path";
+import { checkDelivery, originalChanges, type DeliveryHistory } from "@spider/db-core/roam/upgrade-evidence";
 import { isRoamUuid, storeScope } from "@spider/db-core/roam/codec";
 import type { MachineId } from "@spider/db-core/roam/types";
 import { databaseBytes, parseSourceList } from "./ledger-upgrade-inventory";
@@ -17,11 +17,11 @@ import { requireMigrationRestarters, type RestarterCheck } from "./deploy-inhibi
 import { requireMigrationQuiet, type CensusResult } from "./deploy-roster";
 
 export type SyncRow = {machine:string;startedAt:number;finishedAt:number;code:number;reason:string};
-export type StreamSample = {version:1;machine:MachineId;inventory:Digest;capturedAt:number;unassigned:readonly string[];stores:readonly {key:string;stream:string;head:number;cursors:readonly {sender:MachineId;stream:string;through:number}[]}[]};
-export type DeliverySite = {machine:MachineId;core:string;old:Digest;inventory:Pin;inventoryDigest:Digest;backup:Pin;backupObservation:Pin;ageLimitMs:number;common:readonly string[];expectedOperations:readonly string[]};
+export type StreamSample = {version:1;machine:MachineId;inventory:Digest;capturedAt:number;unassigned:readonly string[];stores:readonly {key:string;stream:string;head:number;changes:Record<string,unknown>[];receipts:Record<string,unknown>[];cursors:readonly {sender:MachineId;stream:string;through:number}[]}[]};
+export type DeliverySite = {machine:MachineId;core:string;old:Digest;inventory:Pin;inventoryDigest:Digest;backup:Pin;backupObservation:Pin;ageLimitMs:number;common:readonly string[]};
 export type DeliveryContext = {hub:MachineId;scope:Digest;backupA:Ref;sites:readonly DeliverySite[];configured:readonly {machine:MachineId;core:string}[];pending:{map:number;launch:number;operation:number;move:number};grant:{helper:Digest;peers:readonly MachineId[];exclusive:boolean}};
 export type ExitProof = {drained:boolean;revoked:boolean;hubGone:boolean;peersGone:readonly MachineId[]};
-export type SyncStatus = {machine:MachineId;connected:boolean;lastSyncAt:number;observedAt:number;backlog:number|null;operations:readonly {id:string;code:number}[];expectedOperations:readonly string[]};
+export type SyncStatus = {machine:MachineId;connected:boolean;lastSyncAt:number;observedAt:number;backlog:number|null};
 export type DeliveryProof = {version:1;context:DeliveryContext;cohortChecks:readonly Pin[];provisions:readonly Pin[];sync:Pin;windows:readonly SyncRow[];samples:readonly [readonly Pin[],readonly Pin[]];status:Pin;exits:readonly Pin[]};
 export type DeliveryPorts = {
   context(d:Driver):Promise<DeliveryContext>;
@@ -99,9 +99,8 @@ async function context(p:DeliveryPorts,d:Driver):Promise<DeliveryContext> {
   hold(c.pending.map===0 && c.pending.launch===0 && c.pending.operation===0 && c.pending.move===0);
   validArtifact(c.backupA.artifact); checkedBytes(c.backupA.artifact,await d.read(c.hub,c.backupA));
   for (const s of c.sites) {
-    hold(hasShape(s,"machine core old inventory inventoryDigest backup backupObservation ageLimitMs common expectedOperations") && isRoamUuid(s.machine) && text(s.core) && /^[A-Za-z0-9_-]{1,64}$/.test(s.core) && digest(s.old) && s.old===d.cut.old[s.machine] && digest(s.inventoryDigest) &&
-      natural(s.ageLimitMs) && s.ageLimitMs>0 && s.backup.machine===s.machine && isArray(s.common) && unique(s.common) &&
-      isArray(s.expectedOperations) && s.expectedOperations.every(text) && unique(s.expectedOperations) && (s.machine===c.hub || s.expectedOperations.length>0));
+    hold(hasShape(s,"machine core old inventory inventoryDigest backup backupObservation ageLimitMs common") && isRoamUuid(s.machine) && text(s.core) && /^[A-Za-z0-9_-]{1,64}$/.test(s.core) && digest(s.old) && s.old===d.cut.old[s.machine] && digest(s.inventoryDigest) &&
+      natural(s.ageLimitMs) && s.ageLimitMs>0 && s.backup.machine===s.machine && isArray(s.common) && unique(s.common));
     hold(s.inventory.machine===s.machine);
     const inventory=parseInventory(decode(await readPin(p,d,s.inventory)),s.machine,d.run.spec.run);
     hold(inventory.digest===s.inventoryDigest);
@@ -139,34 +138,39 @@ async function exited(p:DeliveryPorts,d:Driver,c:DeliveryContext):Promise<Pin> {
     sameSet(proof.peersGone,c.sites.filter(s => s.machine!==c.hub).map(s => s.machine)));
   return ref;
 }
+function history(machine:string,store:StreamSample["stores"][number]):DeliveryHistory {
+  return {machine,stream:store.stream,storeKey:store.key,scope:storeScope(store.key),head:store.head,tables:{
+    roam_changes:{rows:store.changes},roam_receipts:{rows:store.receipts},
+    roam_cursors:{rows:store.cursors.map(c=>({peer_machine:c.sender,peer_stream:c.stream,last_seq:c.through}))},
+  }};
+}
 function parseSample(value:unknown):StreamSample {
   hold(shape(value,"version machine inventory capturedAt unassigned stores") && value.version===1 && isRoamUuid(value.machine) &&
     digest(value.inventory) && natural(value.capturedAt) && Array.isArray(value.unassigned) && value.unassigned.every(x => text(x) && isAbsolute(x) && resolve(x)===x) &&
     unique(value.unassigned) && value.unassigned.length<=20000 && Array.isArray(value.stores) && value.stores.length<=20000);
   const stores:StreamSample["stores"][number][]=[];
   for (const raw of value.stores) {
-    hold(shape(raw,"key stream head cursors") && text(raw.key) && isRoamUuid(raw.stream) && natural(raw.head) && Array.isArray(raw.cursors) && raw.cursors.length<=20000);
-    storeScope(raw.key);
+    hold(shape(raw,"key stream head cursors changes receipts") && text(raw.key) && isRoamUuid(raw.stream) && natural(raw.head) && Array.isArray(raw.cursors) && raw.cursors.length<=20000);
+    hold(Array.isArray(raw.changes) && raw.changes.length===raw.head && raw.changes.every(record) &&
+      Array.isArray(raw.receipts) && raw.receipts.every(record));
     const cursors:StreamSample["stores"][number]["cursors"][number][]=[];
     for (const cursor of raw.cursors) {
       hold(shape(cursor,"sender stream through") && isRoamUuid(cursor.sender) && isRoamUuid(cursor.stream) && natural(cursor.through));
       cursors.push({sender:cursor.sender,stream:cursor.stream,through:cursor.through});
     }
     hold(unique(cursors.map(x => `${x.sender}:${x.stream}`)));
-    stores.push({key:raw.key,stream:raw.stream,head:raw.head,cursors:cursors.sort((a,b) => order(`${a.sender}:${a.stream}`,`${b.sender}:${b.stream}`))});
+    stores.push({key:raw.key,stream:raw.stream,head:raw.head,changes:raw.changes,receipts:raw.receipts,cursors:cursors.sort((a,b) => order(`${a.sender}:${a.stream}`,`${b.sender}:${b.stream}`))});
   }
   hold(unique(stores.map(s => s.key)));
+  for (const store of stores) originalChanges(history(value.machine,store));
   return {version:1,machine:value.machine,inventory:value.inventory,capturedAt:value.capturedAt,unassigned:[...value.unassigned].sort(order),stores:stores.sort((a,b) => order(a.key,b.key))};
 }
 function checkStatuses(c:DeliveryContext,windows:readonly SyncRow[],statuses:readonly SyncStatus[],now:number):void {
   hold(natural(now) && Array.isArray(statuses) && sameSet(statuses.map(s => s.machine),windows.map(w => w.machine)));
   for (const row of windows) {
     const status=statuses.find(s => s.machine===row.machine)!, site=c.sites.find(s => s.machine===row.machine)!;
-    hold(shape(status,"machine connected lastSyncAt observedAt backlog operations expectedOperations") && status.connected===true && natural(status.lastSyncAt) && status.lastSyncAt>=row.startedAt && status.lastSyncAt<=row.finishedAt &&
-      natural(status.observedAt) && status.observedAt>=Math.max(...windows.map(w => w.finishedAt)) && status.observedAt<=now && now-status.observedAt<=site.ageLimitMs && status.backlog===0 &&
-      Array.isArray(status.operations) && Array.isArray(status.expectedOperations) && status.expectedOperations.length>0 &&
-      status.operations.every(op => shape(op,"id code") && text(op.id) && op.code===0) && sameSet(status.expectedOperations,site.expectedOperations) &&
-      sameSet(status.operations.map(op => op.id),site.expectedOperations));
+    hold(shape(status,"machine connected lastSyncAt observedAt backlog") && status.connected===true && natural(status.lastSyncAt) && status.lastSyncAt>=row.startedAt && status.lastSyncAt<=row.finishedAt &&
+      natural(status.observedAt) && status.observedAt>=Math.max(...windows.map(w => w.finishedAt)) && status.observedAt<=now && now-status.observedAt<=site.ageLimitMs && status.backlog===0);
   }
 }
 export async function finalSync(d:Driver,backupA:Ref):Promise<Ref> {
@@ -232,6 +236,11 @@ async function verify(peers:readonly MachineId[],windows:readonly SyncRow[],samp
   hold(equal(decode(await readPin(p,d,status.ref)),status.rows));
   checkStatuses(c,checked,status.rows,p.now());
   hold(Array.isArray(samples) && samples.length===2);
+  const files=new Map<string,Set<string>>();
+  for (const site of c.sites) {
+    const inventory=parseInventory(decode(await readPin(p,d,site.inventory)),site.machine,d.run.spec.run);
+    files.set(site.machine,new Set(inventory.stores));
+  }
   const readings:Map<string,StreamSample>[]=[];
   const refs=new Set<string>();
   for (const group of samples) {
@@ -240,10 +249,13 @@ async function verify(peers:readonly MachineId[],windows:readonly SyncRow[],samp
     for (const pin of group) {
       const origin=`${pin.machine}:${pin.ref.from.run}:${pin.ref.from.action}:${pin.ref.from.slot}`;
       hold(!refs.has(origin)); refs.add(origin);
+      hold(pin.ref.from.slot==="act" && pin.ref.artifact.name==="streams.json");
       const sample=parseSample(decode(await readPin(p,d,pin)));
       const site=c.sites.find(s => s.machine===pin.machine)!;
       hold(sample.machine===pin.machine && sample.inventory===site.inventoryDigest && sample.capturedAt>=Math.max(...checked.map(w => w.finishedAt)) &&
         sample.capturedAt<=p.now() && p.now()-sample.capturedAt<=site.ageLimitMs);
+      const listed=files.get(pin.machine)!;
+      hold(sample.stores.length+sample.unassigned.length===listed.size && sample.unassigned.every(file=>listed.has(file)));
       values.set(pin.machine,sample);
     }
     readings.push(values);
@@ -267,43 +279,38 @@ async function verify(peers:readonly MachineId[],windows:readonly SyncRow[],samp
         const received=target.cursors.find(x => x.sender===c.hub && x.stream===source.stream);
         const returned=source.cursors.find(x => x.sender===peer && x.stream===target.stream);
         hold(received && received.through===source.head && returned && returned.through===target.head);
+        hold(checkDelivery(history(c.hub,source),history(peer,target)).length===0);
       }
     }
   }
   const after=await exited(p,d,c); await freshAll(p,d,machines); await d.check();
   return {before,after,status:status.ref};
 }
-export async function observeStreams(site:Site,inventory:Inventory,at:At):Promise<Artifact> {
-  try { return await readStreams(site,inventory,at); } catch { throw Error("delivery-held"); }
-}
-async function readStreams(site:Site,inventory:Inventory,at:At):Promise<Artifact> {
-  hold(at.slot==="act" || /^observe-[a-f0-9]{32}$/.test(at.slot));
-  const p=ports(); checkCold(await p.cold(site,at));
-  inventory=parseInventory(inventory,site.machine,at.run);
-  const stores:StreamSample["stores"][number][]=[],unassigned:string[]=[];
-  for (const file of inventory.stores) {
-    hold(text(file) && isAbsolute(file) && resolve(file)===file);
-    const image=databaseBytes(file,256*1024*1024);
-    hold(image.length>=100 && image.subarray(0,16).toString("binary")==="SQLite format 3\0");
-    if (image[18]===2 && image[19]===2) { image[18]=1; image[19]=1; }
-    else hold(image[18]===1 && image[19]===1);
-    const db=openSqliteRaw(image,{readonly:true});
+export async function observeStreams(site:Site,inventory:Inventory,at:At,cold:Cold,
+  read:(copies:readonly string[])=>unknown,now:()=>number=Date.now):Promise<Artifact> {
+  try {
+    hold(at.slot==="act" || /^observe-[a-f0-9]{32}$/.test(at.slot));
+    checkCold(await cold(site,at));
+    inventory=parseInventory(inventory,site.machine,at.run);
+    const dir=dirname(artifactPath(site,at.run,at.action,at.slot,"streams.json"));
+    const temp=mkdtempSync(join(dir,".streams-"));
     try {
-      const tables=db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('roam_meta','roam_changes','roam_cursors')").all() as {name:string}[];
-      if (!tables.length) {unassigned.push(file);continue;}
-      hold(tables.length===3);
-      const meta=db.prepare("SELECT machine_id AS machine,stream_id AS stream,store_key AS key FROM roam_meta WHERE id=1").get() as {machine:string;stream:string;key:string|null}|undefined;
-      hold(meta && meta.machine===site.machine && isRoamUuid(meta.stream));
-      if (meta.key===null) {unassigned.push(file);continue;}
-      storeScope(meta.key);
-      const head=db.prepare("SELECT coalesce(max(seq),0) AS head FROM roam_changes").get() as {head:number}; hold(natural(head.head));
-      const cursors=db.prepare("SELECT peer_machine AS sender,peer_stream AS stream,last_seq AS through FROM roam_cursors ORDER BY peer_machine,peer_stream LIMIT 20001").all() as {sender:string;stream:string;through:number}[];
-      hold(cursors.length<=20000);
-      stores.push({key:meta.key,stream:meta.stream,head:head.head,cursors});
-    } finally { db.close(); }
-  }
-  const sample=parseSample({version:1,machine:site.machine,inventory:inventory.digest,capturedAt:p.now(),stores,unassigned});
-  checkCold(await p.cold(site,at));
+      // SQLite opens only private copies. The two independent jobs must agree.
+      const copies=inventory.stores.map((file,index)=>{
+        const copy=join(temp,`${index}.db`);
+        writeFileSync(copy,databaseBytes(file,256*1024*1024),{flag:"wx",mode:0o600});
+        return copy;
+      });
+      const rows=read(copies);
+      hold(Array.isArray(rows) && rows.length===copies.length);
+      const sample=parseSample({version:1,machine:site.machine,inventory:inventory.digest,capturedAt:now(),
+        stores:rows.filter(row=>row!==null),unassigned:inventory.stores.filter((_,i)=>rows[i]===null)});
+      checkCold(await cold(site,at));
+      return saveSample(site,at,sample);
+    } finally { rmSync(temp,{recursive:true}); }
+  } catch { throw Error("delivery-held"); }
+}
+function saveSample(site:Site,at:At,sample:StreamSample):Artifact {
   const data=Buffer.from(canonicalJson(sample)); hold(data.length<=64*1024*1024);
   const file=artifactPath(site,at.run,at.action,at.slot,"streams.json"), fd=openSync(file,constants.O_WRONLY|constants.O_CREAT|constants.O_EXCL|constants.O_NOFOLLOW,0o600);
   try { let offset=0; while (offset<data.length) {const n=writeSync(fd,data,offset,data.length-offset);hold(n>0);offset+=n;} fsyncSync(fd); } finally {closeSync(fd);}

@@ -54,7 +54,7 @@ export interface ParentLedger {
 
 function openStores(cwd: string, sessionId: string): Stores {
   const globalDb = openGlobal();
-  try { return { ...openSessionRunDb(cwd, sessionId, undefined, "existing"), globalDb }; }
+  try { return { ...openSessionRunDb(cwd, sessionId, undefined, "deferred"), globalDb }; }
   catch (error) { globalDb.close(); throw error; }
 }
 
@@ -124,13 +124,23 @@ export function createParentLedger(
       missing.cwd === cwdOf(ctx) && ordinaryWorkAllowed(gate.inspect());
   }
   async function prepare(ctx: unknown, args: SpiderArgs, toolCallId: string) {
+    let write = args.action === "status" && startsReport(args, toolCallId);
+    if (args.action === "ledger") {
+      try { write = !["list", "view", "steps", "history", "evidence", "field", "search"].includes(parseLedger(args, toolCallId).op); }
+      catch { return; }
+    }
+    if (active && matches(ctx)) {
+      if (write) {
+        const grant = current();
+        if (!grant) return;
+        grant.assertCanWrite();
+        active.db.openForWrite?.();
+      }
+      return;
+    }
     if (!missing || !empty(ctx)) return;
     const { project, cwd, sessionId } = missing;
-    let write = args.action === "status" && startsReport(args, toolCallId);
-    if (args.action === "ledger" && args.op === "add") {
-      try { write = parseLedger(args, toolCallId).op === "add"; } catch { return; }
-    }
-    if (write) openSessionRunDb(cwd, sessionId, project, "write", ctx).db.close();
+    if (write && (args.action !== "ledger" || args.op === "add")) openSessionRunDb(cwd, sessionId, project, "write", ctx).db.close();
     else if (!existsSync(project.dbPath)) return;
     await refresh();
   }

@@ -287,6 +287,7 @@ export function openDecisionStore(db: Db, sessionId: string, now: () => number =
     },
     listPullRequests,
     editPullRequests(add, remove) {
+      if (!add.length && !listPullRequests().length) return [];
       if (add.length) db.openForWrite?.();
       return write(() => {
         const existing = new Set(listPullRequests().map(row => row.ref.key));

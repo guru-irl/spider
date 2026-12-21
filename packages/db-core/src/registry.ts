@@ -559,21 +559,69 @@ export function openExistingStore(project: ProjectInfo, scope: "worktree" | "rep
   }, {}, true));
 }
 
-/** Only a durable write registers the selected project and auto-binds a
- * native session. Recheck the selection inside the registration transaction:
- * a binding may have changed while a caller was preparing a write. */
-export function openForWrite(project: ProjectInfo, scope: "worktree" | "repo", sessionId?: string, existing?: Db): Db {
+/** Publish a native project only after both stores and its owner are ready.
+ * The catalog writer lock also fences changes to bindings and store links. */
+export function openForWrite(project: ProjectInfo, scope: "worktree" | "repo", sessionId?: string, existing?: Db, sessionName?: string | null): Db {
   if (existing && (existing.raw.readonly || existing.raw.name !== (scope === "worktree" ? project.dbPath : project.repoDbPath))) {
     throw new StoreProofError("Unexpected store for write");
   }
   const catalog = openGlobal();
-  withGitDiscovery(discover => catalog.withRetry(() => catalog.raw.transaction(() => {
-    const selected = selectSessionProject(catalog, sessionId ? project.cwd : project.realPath, sessionId, undefined, discover, true);
-    if (selected.projectKey !== project.projectKey || selected.dbPath !== project.dbPath || selected.repoDbPath !== project.repoDbPath ||
-        selected.storeKeys?.worktree !== project.storeKeys?.worktree || selected.storeKeys?.repo !== project.storeKeys?.repo) {
-      throw new StoreProofError("Project changed since resolution");
+  const prepared = withGitDiscovery(discover => catalog.withRetry(() => {
+    let worktree: Db | undefined, repo: Db | undefined;
+    try {
+      const result = catalog.raw.transaction(() => {
+        const cwd = sessionId ? project.cwd : project.realPath;
+        const selected = selectSessionProject(catalog, cwd, sessionId, undefined, discover, false);
+        if (selected.projectKey !== project.projectKey || selected.dbPath !== project.dbPath || selected.repoDbPath !== project.repoDbPath ||
+            selected.storeKeys?.worktree !== project.storeKeys?.worktree || selected.storeKeys?.repo !== project.storeKeys?.repo) {
+          throw new StoreProofError("Project changed since resolution");
+        }
+        const registered = catalog.prepare("SELECT 1 FROM projects WHERE project_key=?").get(project.projectKey) !== undefined;
+        if (project.storage === "native" && !project.storeKeys && registered &&
+            (!lstatSync(project.dbPath, { throwIfNoEntry: false })?.isFile() || !lstatSync(project.repoDbPath, { throwIfNoEntry: false })?.isFile())) {
+          throw new StoreProofError("Registered project store pair is missing");
+        }
+        if (project.storage === "native" && !project.storeKeys && registered && sessionId) {
+          worktree = scope === "worktree" && existing ? existing : migrateOpened(openUnmigratedDbAt(project.dbPath, { fileMustExist: true }), "worktree");
+          worktree.prepare("INSERT OR IGNORE INTO sessions(id,name,reason,started_at) VALUES (?,?,?,?)")
+            .run(sessionId, sessionName?.trim() || null, "first-write", Date.now());
+        }
+        if (project.storage === "native" && !project.storeKeys && !registered) {
+          const repoTarget = repoLocator(catalog, project, discover);
+          if (!repoTarget) throw new StoreProofError("Missing repo store");
+          const openTarget = (target: StoreLocator, kind: "worktree" | "repo") => {
+            if (existing && scope === kind) return existing;
+            const raw = target.link ? openLinkedStore(catalog, target.link, file => openUnmigratedDbAt(file, { fileMustExist: true }))
+              : openUnmigratedDbAt(target.file);
+            return migrateOpened(raw, kind);
+          };
+          // Validate existing files before creating a missing sibling.
+          const targets: Array<["worktree" | "repo", StoreLocator]> = [["worktree", { file: project.dbPath }], ["repo", repoTarget]];
+          for (const [, target] of targets) {
+            const stat = lstatSync(target.file, { throwIfNoEntry: false });
+            if (!target.link && stat && !stat.isFile()) throw new StoreProofError("Native store is not a regular file");
+          }
+          targets.sort((a, b) => Number(existsSync(b[1].file)) - Number(existsSync(a[1].file)));
+          for (const [kind, target] of targets) {
+            const opened = openTarget(target, kind);
+            if (kind === "worktree") worktree = opened; else repo = opened;
+          }
+          if (sessionId) worktree!.prepare("INSERT OR IGNORE INTO sessions(id,name,reason,started_at) VALUES (?,?,?,?)")
+            .run(sessionId, sessionName?.trim() || null, "first-write", Date.now());
+        }
+        selectSessionProject(catalog, cwd, sessionId, undefined, discover, true);
+        return scope === "worktree" ? worktree : repo;
+      }).immediate();
+      if (worktree && worktree !== result && worktree !== existing) worktree.close();
+      if (repo && repo !== result && repo !== existing) repo.close();
+      return result;
+    } catch (error) {
+      if (worktree && worktree !== existing) worktree.close();
+      if (repo && repo !== existing) repo.close();
+      throw error;
     }
-  }).deferred()));
+  }));
+  if (prepared) return prepared;
   if (existing) return existing;
   if (scope === "repo") return openRepo(project);
   const db = openProject(project.projectKey);

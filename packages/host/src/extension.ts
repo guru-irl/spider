@@ -1129,7 +1129,7 @@ export function buildActionCtx(
   const worktreeDb = sessionRun?.db ?? open(() => readOnlyRepo ? openProjectReadOnly(project)
     : args.action === "search" ? openExistingStore(project, "worktree") ?? openEmptyStore("worktree")
     : liveStore(project, "worktree", owner, sessionContext));
-  const repoDb = open(() => readOnlyRepo ? openRepoReadOnly(project) : liveStore(project, "repo", owner));
+  const repoDb = open(() => readOnlyRepo ? openRepoReadOnly(project) : liveStore(project, "repo", owner, sessionContext));
   // Resolved once per dispatch so packages/subagents/src/actions/run.ts (which cannot
   // import @spider/host to read config itself) can apply the models.defaults[<role>]
   // precedence without ever touching the config file directly.

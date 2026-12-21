@@ -1,7 +1,7 @@
 import { skillReviewOptions } from "./skill-reviewer";
 import type { ExtensionContext, ModelRegistry } from "@earendil-works/pi-coding-agent";
 import { openGlobal, type Db, type ProjectInfo } from "@spider/db-core";
-import { liveStore, openSessionRunDb, resolveSessionRunProject } from "./session-run-db";
+import { liveStore, openSessionRunDb, ownsSessionStore, resolveSessionRunProject } from "./session-run-db";
 import { digestHistory, type Embedder } from "@spider/memory";
 import { complete, pick, type UsageSinkFactory } from "@spider/models";
 import { emitLog } from "@spider/subagents";
@@ -17,6 +17,7 @@ import { cwdOf, sessionIdOf } from "./session-context";
 interface RuntimeContext {
   sessionId: string;
   cwd: string;
+  injectionCwd?: string;
   project?: ProjectInfo;
   modelRegistry?: unknown;
   sessionContext?: ExtensionContext;
@@ -165,9 +166,10 @@ export class HostOrganismRuntime {
       entry.context.sessionContext?.sessionManager?.getSessionName?.() ??
       (entry.context.pi as { getSessionName?(): string | undefined } | undefined)?.getSessionName?.() } };
     const globalDb = openGlobal();
-    const worktreeDb = liveStore(project, "worktree", context.sessionId, sessionContext);
+    const owner = ownsSessionStore(project, context.injectionCwd ?? context.sessionContext?.cwd ?? context.cwd, context.sessionId) ? context.sessionId : undefined;
+    const worktreeDb = liveStore(project, "worktree", owner, sessionContext);
     let db: Db;
-    try { db = liveStore(project, "repo", context.sessionId); }
+    try { db = liveStore(project, "repo", owner, sessionContext); }
     catch (error) { worktreeDb.close(); globalDb.close(); throw error; }
     // /bind does not emit another session_start. Keep the session row for
     // existing stores and defer a new one until there is input to drain.

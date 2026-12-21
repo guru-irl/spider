@@ -86,7 +86,8 @@ export function liveStore(project: ProjectInfo, scope: "worktree" | "repo", sess
     openForWrite() {
       if (closed) throw new Error("Project store is closed");
       if (!writing) {
-        db = openForWrite(project, scope, sessionId, db);
+        const sm = (ctx as { sessionManager?: { getSessionName?(): string | undefined } } | undefined)?.sessionManager;
+        db = openForWrite(project, scope, sessionId, db, sm?.getSessionName?.());
         if (scope === "worktree") ensureFirstWriteSession(db, project, sessionId, ctx);
       }
       writing = true;
@@ -115,7 +116,8 @@ export function openSessionRunDb(
       : resolvedProject ?? resolveSessionRunProject(sessionCwd, sessionId);
     dbPath = project.dbPath;
     const owner = process.env.PI_SUBAGENT_CHILD === "1" ? undefined : sessionId;
-    const db = access === "write" ? openForWrite(project, "worktree", owner)
+    const name = (ctx as { sessionManager?: { getSessionName?(): string | undefined } } | undefined)?.sessionManager?.getSessionName?.();
+    const db = access === "write" ? openForWrite(project, "worktree", owner, undefined, name)
       : access === "deferred" ? liveStore(project, "worktree", owner, ctx)
       : openExistingStore(project, "worktree") ?? openEmptyStore("worktree");
     try {

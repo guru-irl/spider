@@ -26,7 +26,7 @@ export type RosterProcess = {
   presence:PresenceRecord;
   lock:IdLockObservation|null;
   process:{kind:"live";pid:number;birth:string;uid:number;pi:boolean;executable:string}|{kind:"absent"|"unknown"};
-  terminal:{id:string;address:string;core:string;createdAt:number;pid:number;birth:string;cwd:string;members:readonly {pid:number;birth:string}[]}|null;
+  terminal:{id:string;address:string;core:string;createdAt:number;pid:number;birth:string;cwd:string;placement?:import('./deploy-wire').Placement;members:readonly {pid:number;birth:string}[]}|null;
   home:Home|null;
 };
 export type ProcessCandidate = {pid:number;birth:string|null;uid:number|null;kind:"pi"|"broker"|"supervisor"};
@@ -269,6 +269,14 @@ export async function readObservedTerminal(site:Site, record:PresenceRecord, por
   const raw = await ports.get(terminal);
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const detail = raw as Record<string,unknown>, pid = detail.pid, createdAt = detail.created_ms, identity = detail.identity;
+  const placement = (value:unknown) => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+    const labels = value as Record<string,unknown>, space = labels['herdr.space'] ?? null, tab = labels['herdr.tab'] ?? null;
+    if (![space,tab].every(v => v === null || typeof v === 'string' && v.length > 0 && v.length <= 256 && !/[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/.test(v))) return null;
+    return {space:space as string|null,tab:tab as string|null};
+  };
+  const savedPlacement = placement(detail.labels);
+  if (!savedPlacement) return null;
   if (detail.address !== terminal.address || detail.state !== "live" || typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 0 ||
       typeof createdAt !== "number" || !Number.isSafeInteger(createdAt) || createdAt <= 0 || typeof identity !== "string" || !identity) return null;
   const [shell,owner,shellUid,ownerUid,cwd] = await Promise.all([ports.probe(pid),ports.probe(record.pid),ports.uidOf(pid),ports.uidOf(record.pid),ports.cwd(record.pid)]);
@@ -281,8 +289,8 @@ export async function readObservedTerminal(site:Site, record:PresenceRecord, por
       lastOwner.kind !== "live" || !lastOwner.pi || lastOwner.startIdentity !== record.startIdentity || lastCwd !== cwd || lastShellUid !== uid || lastOwnerUid !== uid) return null;
   const last = lastRaw as Record<string,unknown>;
   const matching = lastMappings.filter(item => item.owner.sessionId === record.sessionId && item.owner.terminal.address === record.hcAddress);
-  if (matching.length !== 1 || !isDeepStrictEqual(mapping,matching[0]) || last.address !== terminal.address || last.state !== "live" || last.pid !== pid || last.created_ms !== createdAt || last.identity !== identity) return null;
-  return {id:terminal.terminalId,address:terminal.address,core:terminal.coreId,createdAt,pid,birth:shell.startIdentity,cwd,members};
+  if (matching.length !== 1 || !isDeepStrictEqual(mapping,matching[0]) || last.address !== terminal.address || last.state !== "live" || last.pid !== pid || last.created_ms !== createdAt || last.identity !== identity || !isDeepStrictEqual(placement(last.labels),savedPlacement)) return null;
+  return {id:terminal.terminalId,address:terminal.address,core:terminal.coreId,createdAt,pid,birth:shell.startIdentity,cwd,placement:savedPlacement,members};
 }
 export function readScratchRoots(site:Site):string[] {
   const roots = new Set<string>();

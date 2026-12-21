@@ -281,7 +281,8 @@ async function collect(site:Site, external:Artifact, from:ActionLocation, at:Act
     const selection = selectedSelection(saved.selection,presence.selection);
     const role = old?.home.role ?? (presence.sessionId === controller ? "controller" : home.role === "router" ? "router" : "ordinary");
     const session = parseSession({home:{...home,role},kind:home.epoch === null ? "resident" : "managed",launcher:terminal.pid === owner.pid ? "herdr-pane" : "herdr-shell-child",
-      uid:snapshot.uid,createdAt:terminal.createdAt,boot:snapshot.boot,core:terminal.core,terminal:terminal.id,cwd,file,...selection});
+      uid:snapshot.uid,createdAt:terminal.createdAt,boot:snapshot.boot,core:terminal.core,terminal:terminal.id,cwd,file,...selection,
+      ...(terminal.placement ? {placement:terminal.placement} : {})});
     if (old && !isDeepStrictEqual(old,session)) invalid();
     sessions.push(session);
     const turn = turnReading(session,presence.turn,Date.now());

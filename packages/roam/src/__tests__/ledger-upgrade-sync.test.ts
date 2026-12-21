@@ -1,3 +1,4 @@
+import { checkHealthReceipts } from '../deploy-ledger-observe';
 import { createHash, randomUUID } from "node:crypto";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { join } from "node:path";
@@ -722,4 +723,17 @@ it('a lost global proof does not become an acknowledgement at equal stream heads
   f.replyHook(null);
   expect((await service.sync()).filter(row=>row.code!==0)).toEqual([]);
   expect(readAck(globalDb,'global',BOX)).toEqual(original);
+});
+
+it.each(['hub copy','box copy','project copy'] as const)('published sync health needs the committed %s even at equal stream heads',async missing=>{
+  const {globalDb,box,db,plan,sync,key}=fixture(),service=sync();
+  onTestFinished(()=>service.stop());
+  expect((await service.sync()).filter(row=>row.code!==0)).toEqual([]);
+  const local=missing==='hub copy'?globalDb:missing==='box copy'?box.global.db:db;
+  const store=missing==='box copy'?'global':key;
+  const verify=()=>checkHealthReceipts(local,plan,pin(local),manifest,generation,[]);
+  expect(verify).not.toThrow();
+  const pending=canonicalScopedJson(['ack',store,BOX]);
+  expect(local.prepare('DELETE FROM roam_ledger_upgrade WHERE k=?').run(pending).changes).toBe(1);
+  expect(verify).toThrow('ledger-readback-unverified');
 });

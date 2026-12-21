@@ -1025,10 +1025,19 @@ async function configurePartialRecovery(f:Awaited<ReturnType<typeof fixture>>):P
   }
   const hc={async coreId(){return 'core';},async terminals(){return {complete:true,terminals:[...children.values()].map(child=>({id:child.terminal,state:'live' as const}))};},
     async run(){throw Error('ordinary transport forbidden');}};
+  // The fake child can only bind after terminalRun releases the spawn lock.
+  // Drive the launch clock from that child's adoption, not from disk latency.
+  const started=new Map<string,(work:Promise<void>)=>void>();
   const ports={readInputs,setLabels:async()=>{},verifyCore:async()=>true,verifyHome:async()=>true,modelAvailable:async()=>true,
-    exact:async()=>({hc,base:{leases,processInventory:{leases,presence,processes:async()=>[],probe},processIdentity:launcher,
-      env:{SPIDER_GLOBAL_ROOT:f.site.root,PI_CODING_AGENT_DIR:f.site.agentDir},bootId:async()=>boot,limits:async()=>({soft:1024,hard:100000}),shell:'/bin/sh',
-      machineId:f.site.machine,core:{session:'fixture',socket:'/socket',coreId:'core'},launchMs:1000,reconcileMs:1000}}),
+    exact:async(_site:Site,_inputs:unknown,q:Request)=>{
+      let elapsed=0;
+      const adopted=new Promise<void>(resolve=>started.set(q.action,resolve));
+      void adopted.catch(()=>{}); // The child may fail before the first wait.
+      return {hc,base:{leases,processInventory:{leases,presence,processes:async()=>[],probe},processIdentity:launcher,
+        env:{SPIDER_GLOBAL_ROOT:f.site.root,PI_CODING_AGENT_DIR:f.site.agentDir},bootId:async()=>boot,limits:async()=>({soft:1024,hard:100000}),shell:'/bin/sh',
+        machineId:f.site.machine,core:{session:'fixture',socket:'/socket',coreId:'core'},launchMs:1000,reconcileMs:1000,
+        now:()=>elapsed,wait:async(ms:number)=>{await adopted;elapsed+=ms;}}};
+    },
     replayInfo:async(_site:Site,_core:unknown,terminal:string)=>created.get(terminal),
     terminalInfo:async(_site:Site,_core:unknown,terminal:string)=>{const entry=[...children.entries()].find(([,child])=>child.terminal===terminal)!;
       return {core:'core',terminal,live:true,cwd:f.site.root,session:entry[0],operation:entry[1].action,pid:entry[1].pid,argv:entry[1].argv};},
@@ -1047,7 +1056,7 @@ async function configurePartialRecovery(f:Awaited<ReturnType<typeof fixture>>):P
         const lock=await claimIdLock(stateRoot,session,{pid:child.pid,startIdentity:child.birth},probe,{bootId:async()=>boot,handoff:{operationId:action,nonce:handoff.nonce,file:row.file}});
         locks.push(lock);await leases.adopt(row.file,handoff.leaseToken,{pid:child.pid,startIdentity:child.birth});await removeLaunchHandoff(stateRoot,action);
       })();
-      childWork.push(work);void work.catch(()=>{});
+      childWork.push(work);started.get(action)!(work);
       launches.push(session);return {terminal:child.terminal};
     },
   } as unknown as RestartPorts;

@@ -106,7 +106,7 @@ export function terminalRestarters(core:string, snapshot:unknown, bindings:reado
     const t = raw as Record<string,unknown>, address = t.address;
     if (typeof address !== "string") throw Error("terminal-unverified");
     if (address.includes("/")) continue;
-    if (!/^t[0-9]+$/.test(address) || seen.has(address)) throw Error("terminal-unverified");
+    if (!registryId(address) || seen.has(address)) throw Error("terminal-unverified");
     seen.add(address);
     if ((t.state !== "live" && t.state !== "finished") || typeof t.keep !== "boolean" || !Number.isSafeInteger(t.created_ms) || (t.created_ms as number) < 1 ||
         !t.labels || typeof t.labels !== "object" || Array.isArray(t.labels) || Object.values(t.labels).some(item => typeof item !== "string") ||

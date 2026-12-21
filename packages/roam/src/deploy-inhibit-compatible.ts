@@ -91,7 +91,7 @@ export function compatibleControl(site:Site,route:PinnedCoreRoute,ports:Ports):C
     check(maintenanceEnrolled(site.root) && (site.role === "hub") === (ports.manager.platform === "darwin"));
     const boot = await ports.boot(), owner = site.role === "hub" ? await ports.owner(run) : null;
     check(boot && (!owner || owner.label===`com.spider.deploy.${run}` && positive(owner.pid) && owner.birth));
-    const config = ports.config(), backend = managers(ports.manager,config);
+    const config = ports.config(), backend = managers(ports.manager,config,site.root);
     const identity = {machine:site.machine,boot,route,owner,config:config && createHash("sha256").update(config).digest("hex")};
     const other = await backend.inventory(owner?.label ?? null);
     return {identity,other,backend};
@@ -180,7 +180,10 @@ export function compatibleControl(site:Site,route:PinnedCoreRoute,ports:Ports):C
     }
     if (restore && mode==="normal") {
       for (const [i,pane] of prior.panes.entries()) {
-        if (!pane.keep) continue;
+        if (!pane.keep) {
+          check(!lookup(await client.snapshot(),terminalTargets[i])?.keep);
+          continue;
+        }
         if (!await setPane(client,pane,terminalTargets[i],true,fence)) warnings.push("keep not restored: terminal replaced");
       }
     }

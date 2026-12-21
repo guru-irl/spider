@@ -15,7 +15,7 @@ export function siteSources(record:RetainedSite,triggers:TriggerIO,manager:Manag
   const {site,run,managers:enrolled,snapshot,approved}=record,route=enrolled.route;
   const platform=site.role==='box'?'linux':'darwin';
   requireSite(manager.platform===platform && [triggers?.sample,triggers?.setKeep,triggers?.setTrigger].every(fn=>typeof fn==='function'),'managers-missing');
-  const backend=managers(manager,null),jobs=createManagerJobs(manager);
+  const backend=managers(manager,null,site.root),jobs=createManagerJobs(manager);
   const source:LedgerSources={manager,route,async observe(target,id){
     requireSite(target.machine===site.machine && target.root===site.root && id===run,'manager-origin');
     await record.current();

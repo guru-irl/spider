@@ -72,8 +72,8 @@ async function reconcile(backend: ReturnType<typeof managers>, frame: LedgerObse
   }
 }
 
-async function managed(manager: ManagerCommandPorts, frame: LedgerObservation) {
-  const backend = managers(manager, null), spec = backend.targets[0];
+async function managed(root:string, manager: ManagerCommandPorts, frame: LedgerObservation) {
+  const backend = managers(manager, null, root), spec = backend.targets[0];
   await reconcile(backend, frame, manager.platform === 'linux');
   const job = await backend.read(spec);
   const s = frame.service;
@@ -110,7 +110,7 @@ export async function observeRestarters(site: Site, run: string, route: PinnedCo
     channels.every(c => frame.coverage[c] === true) && frame.triggers.length <= 4096 && frame.expected.length === frame.triggers.length);
   requireProof(site.role === 'box' ? frame.owner === null : frame.owner?.label === `com.spider.deploy.${run}`);
   requireProof(frame.triggers.every(t => typeof t.label === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.@:-]{0,254}$/.test(t.label)));
-  const job = await managed(manager, frame);
+  const job = await managed(site.root, manager, frame);
   const service = frame.service;
   if (service.original !== null) requireProof(positive(service.original.pid) && service.original.birth);
   if (job.active) {

@@ -24,8 +24,6 @@ import {readLaunchHandoff,removeLaunchHandoff} from '@spider/herdr/sessions/laun
 import type {PiSpawnRequest} from '@spider/herdr/sessions/launcher';
 import type {Session} from '../deploy-wire';
 import type {ProcessSnapshot} from '../deploy-processes';
-import type {Journal} from '../contracts';
-import type {JsonObject} from '@spider/db-core/roam/types';
 import {type RestartPorts} from '../deploy-supervisor';
 import {driveTrial,type TrialOwnerIO} from '../deploy-trial-compose';
 import {fixtureBuild} from './deploy-fakes';
@@ -787,6 +785,10 @@ it.each(['trial','apply'] as const)('recovers a receipt-backed partial %s roster
   expect(simulation.servicesRestored()).toBe(true);
   for(const row of stops){
     const action=simulation.actions.get(row.home.sessionId)!;
+    const evidence=(name:string)=>JSON.parse(readFileSync(artifactPath(f.site,run,action,'act',name),'utf8'));
+    expect(evidence('exact-begin.json')).toMatchObject({operation:{id:action,kind:'exact-session-launch',args:{sessionId:row.home.sessionId}}});
+    expect(readdirSync(join(f.site.runDir,run,action,'act')).filter(name=>/^exact-[0-9]+[.]json$/.test(name)).map(evidence))
+      .toContainEqual(expect.objectContaining({action:'exact-terminal',result:{terminalId:expect.any(String)}}));
     const inputs=JSON.parse(readFileSync(artifactPath(f.site,run,action,'inputs','inputs.json'),'utf8'));
     expect(inputs).toMatchObject({strict:'migration',sessions:stops,census:stoppedCensus(state,f.site,row).ref,pi:{path:join(f.site.root,'pi'),sha256:sha('fixture pi')},core:route});
     expect(readBoundLaunch(f.site.root,action)).toBeNull();
@@ -855,9 +857,6 @@ async function configurePartialRecovery(f:Awaited<ReturnType<typeof fixture>>):P
   const children=new Map<string,{pid:number;birth:string;terminal:string;action:string;argv:readonly string[]}>();
   const probe=async(pid:number)=>pid===launcher.pid?{kind:'live' as const,startIdentity:launcher.startIdentity}:
     [...children.values()].some(child=>child.pid===pid)?{kind:'live' as const,startIdentity:[...children.values()].find(child=>child.pid===pid)!.birth}:{kind:'absent' as const};
-  const journalRows=new Map<string,{action:string;result:JsonObject}[]>();
-  const journal:Journal={begin(operation){if(journalRows.has(operation.id))return {kind:'pending',result:null};journalRows.set(operation.id,[]);return {kind:'new',result:null};},
-    record(op,name,result){journalRows.get(op)!.push({action:name,result});},read(op){return journalRows.get(op)??[];}};
   const launches:string[]=[],broker={kind:'broker',pid:9901,birth:'broker-birth',uid},brokerSha=sha('broker');
   f.write(join(f.site.agentDir,'intercom','broker-build.json'),{version:1,pid:broker.pid,birth:broker.birth,boot,sha256:brokerSha});
   const selection=(row:Session)=>({provider:row.provider,model:row.model,thinking:row.thinking});
@@ -886,7 +885,7 @@ async function configurePartialRecovery(f:Awaited<ReturnType<typeof fixture>>):P
   const hc={async coreId(){return 'core';},async terminals(){return {complete:true,terminals:[...children.values()].map(child=>({id:child.terminal,state:'live' as const}))};},
     async run(){throw Error('ordinary transport forbidden');}};
   const ports={readInputs,setLabels:async()=>{},verifyCore:async()=>true,verifyHome:async()=>true,modelAvailable:async()=>true,
-    exact:async()=>({journal,hc,base:{leases,processInventory:{leases,presence,processes:async()=>[],probe},processIdentity:launcher,
+    exact:async()=>({hc,base:{leases,processInventory:{leases,presence,processes:async()=>[],probe},processIdentity:launcher,
       env:{SPIDER_GLOBAL_ROOT:f.site.root,PI_CODING_AGENT_DIR:f.site.agentDir},bootId:async()=>boot,limits:async()=>({soft:1024,hard:100000}),shell:'/bin/sh',
       machineId:f.site.machine,core:{session:'fixture',socket:'/socket',coreId:'core'},launchMs:1000,reconcileMs:1000}}),
     replayInfo:async(_site:Site,_core:unknown,terminal:string)=>created.get(terminal),

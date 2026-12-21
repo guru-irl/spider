@@ -1,5 +1,6 @@
 import { buildLines, presenceBuild, workerFor, workerPins, closeRun, openRun, transition, type FleetSpec } from "../fleet-record";
 import { fixtureBuild } from "./deploy-fakes";
+import { settledRestore } from "./restore-test-support";
 import { actionId, canonicalJson } from "../deploy-wire";
 import { createHash } from "node:crypto";
 import { chmod, link, lstat, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
@@ -218,6 +219,31 @@ test("restarts and checks the saved hub owner only after other adoptions", async
   expect(run.next).toEqual(["finish"]);
 });
 
+for (const reason of ["busy","explicit-failure"] as const) test(`only settled pre-install work may abort: ${reason}`, async ({onTestFinished}) => {
+  const {dir} = await fixture(onTestFinished);
+  const home = {sessionId:hub,machine,epoch:0,role:"ordinary" as const,owner:{pid:4,birth:"old"},build:"old"};
+  let run = await openRun(dir,{...spec,homes:[home]});
+  for (const step of ["preflight","stage"] as const) run = await succeed(run,machine,step);
+  if (reason !== "busy") run = await succeed(run,machine,"pause");
+  const effect = planned(run,machine,reason === "busy" ? "pause":"stop");
+  run = await transition(dir,run.revision,{...effect,kind:"intent"});
+  const abort = {...effect,kind:"abort" as const,reason,digest,affected:reason === "busy" ? []:[hub],restore:{action:digest,receiptSha256:digest}};
+  await expect(transition(dir,run.revision,abort)).rejects.toThrow();
+  run = await transition(dir,run.revision,{...effect,kind:"failed",reason});
+  const restored=await settledRestore(run,run.targets[0].history.at(-1)!,reason === "busy" ? []:[hub]);
+  run=restored.run;
+  if (reason === "busy") await expect(transition(dir,run.revision,{...restored.event,affected:[hub]})).rejects.toThrow("transition-invalid");
+  run = await transition(dir,run.revision,restored.event);
+  await expect(succeed(run,machine,"install")).rejects.toThrow();
+  run = await succeed(run,machine,"health");
+  if (reason !== "busy") for (const step of ["restart","adoption"] as const) run = await succeed(run,machine,step,hub);
+  expect(run.next).toEqual(["finish"]);
+  run = await succeed(run,machine,"finish");
+  const outcome = reason === "busy" ? "cancelled":"restored";
+  await expect(closeRun(run,"completed")).rejects.toThrow();
+  expect((await closeRun(run,outcome)).outcome).toBe(outcome);
+});
+
 test("reserves retry capacity, caps unpublished attempts and rejects stale or foreign intents", async ({onTestFinished}) => {
   const {dir} = await fixture(onTestFinished);
   const homes = Array.from({length:2048},(_,i) => ({sessionId:`00000000-0000-4000-8000-${String(i).padStart(12,"0")}`,machine,epoch:0,role:"ordinary" as const,owner:{pid:i+1,birth:"a"},build:"old"}));
@@ -245,6 +271,25 @@ test("unknown replies remain observable, never become a known abort", async ({on
   run = await transition(dir,run.revision,{...effect,kind:"observe",reason:"unknown-effect"});
   await expect(transition(dir,run.revision,{...effect,kind:"abort",digest,reason:"busy",affected:[],restore:{action:digest,receiptSha256:digest}})).rejects.toThrow();
   expect((await openRun(dir)).next).toEqual(["observe"]);
+});
+
+for (const step of ["pause","stop"] as const) test(`hub waits for recovery after a failed ${step}`, async ({onTestFinished}) => {
+  const {dir} = await fixture(onTestFinished);
+  let run = await openRun(dir,{...spec,hub,machines:[machine,hub],...workerPins(spec.run,{[machine]:digest,[hub]:digest}),settings:{[machine]:digest,[hub]:digest}});
+  for (const phase of ["preflight","stage"] as const) for (const site of [machine,hub]) run = await succeed(run,site,phase);
+  if (step === "stop") run = await succeed(run,machine,"pause");
+  const effect = planned(run,machine,step);
+  const reason = step === "pause" ? "busy" : "explicit-failure";
+  run = await transition(dir,run.revision,{...effect,kind:"intent"});
+  run = await transition(dir,run.revision,{...effect,kind:"failed",reason});
+  await expect(succeed(run,hub,"pause")).rejects.toThrow("transition-invalid");
+  const restored=await settledRestore(run,run.targets.find(site=>site.target===machine)!.history.at(-1)!,[]);
+  run=await transition(dir,restored.run.revision,restored.event);
+  await expect(succeed(run,hub,"pause")).rejects.toThrow("transition-invalid");
+  for (const phase of ["health","finish"] as const) run = await succeed(run,machine,phase);
+  for (const phase of ["pause","stop","install","verify","resume","health","restart","adoption","finish"] as const) run = await succeed(run,hub,phase);
+  const outcome = step === "pause" ? "cancelled" : "restored";
+  expect((await closeRun(run,outcome)).outcome).toBe(outcome);
 });
 
 for (const fault of ["clock reversal","nonce reuse","changed seal","v1 spec","file mode"]) test(`rejects ${fault} on reopen`, async ({onTestFinished}) => {

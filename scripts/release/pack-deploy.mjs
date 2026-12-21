@@ -108,7 +108,7 @@ export function pinnedSource(source) {
 }
 
 export function checkLegacyTools(files) {
-  for (const name of ['scripts/release/legacy-selection-probe.mjs', 'scripts/release/ledger-readiness.mjs']) {
+  for (const name of ['scripts/release/legacy-selection-probe.mjs', 'scripts/release/ledger-readiness.mjs', 'scripts/release/legacy-wrapper.mjs', 'dist/roam/legacy-binding.mjs']) {
     const bytes = files.get(name);
     if (!Buffer.isBuffer(bytes) || !bytes.length) throw new Error('release-entry-missing');
   }

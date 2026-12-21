@@ -1,3 +1,4 @@
+import { productionHolders } from './store-holders';
 import { childProvider, type execute } from './deploy-action';
 import { withMigrationRecord } from './deploy-ledger-grant';
 import { ledgerSources, type LedgerSources } from './deploy-ledger-managers';
@@ -35,8 +36,9 @@ export type TrialWorkerIO = {
   authority:Parameters<typeof journalWriterEnrollment>[1];
   fence:Omit<SiteFenceIO,'enrollment'>;
   inspect:TrialInspection;
+  completeStage(q:Request):Promise<Pin['ref']['artifact']>;
   enrolled:readonly Session[];
-  preparation:Omit<PreparationJoinPorts,'settlement'> & {settlement:Pick<PreparationJoinPorts['settlement'],'deps'>};
+  preparation:Omit<PreparationJoinPorts,'settlement'>;
   pins:Record<'pin:backup-a'|'pin:backup-b',Provider>;
   actor:TrialActorIO;
   settle:TrialRestoreIO['settle'];
@@ -58,7 +60,7 @@ export function withTrialWorker<T>(local:Site,grant:TrialGrant,work:(worker:Work
         !io.scope.cohort.some(row=>row.id===m && row.core===route.coreId) || (site.role==='hub')!==(spec.hub===m))
       throw Error('trial-worker-unavailable');
     const snapshot=readSiteSnapshot(site,spec.snapshots[m],spec.cutPin.sha256,spec.workers[m]);
-    const enrollment=journalWriterEnrollment(io.roots,io.authority), fence={...io.fence,enrollment};
+    const enrollment=journalWriterEnrollment(io.roots,io.authority), fence=Object.assign(Object.create(io.fence) as SiteFenceIO,{enrollment});
     async function current() {
       const head=await io.current(site);
       trialView(head);
@@ -72,9 +74,9 @@ export function withTrialWorker<T>(local:Site,grant:TrialGrant,work:(worker:Work
     }
     await current();
     return work({
-      refresh:pin=>refreshSitePermit(state,site,route,fence,pin),
-      revoke:()=>revokeSitePermits(state,site),
-      roster:()=>readTrialRoster(state,site).roster.sessions,
+      async refresh(pin){return refreshSitePermit(await current(),site,route,fence,pin);},
+      async revoke(){return revokeSitePermits(await current(),site);},
+      async roster(){return readTrialRoster(await current(),site).roster.sessions;},
       settle:root=>io.settle(state,rootFor(root)),
       dispatch(root,op) {
         const saved=rootFor(root);
@@ -108,8 +110,15 @@ export function withTrialWorker<T>(local:Site,grant:TrialGrant,work:(worker:Work
           act:(_,q)=>trialFenceProviders(state,site,route,fence)[step].act(site,q),
           observe:(_,q,nonce)=>trialFenceProviders(state,site,route,fence)[step].observe(site,q,nonce),
         });
-        const providers=new Map<Verb,Provider>([['preflight',preflight],['stage',preflight],['pause',fenced('pause')],['stop',fenced('stop')]]);
-        const settlement={deps:io.preparation.settlement.deps,exclusion:productionWriterExclusion(current,enrollment)};
+        const stage:Provider={...preflight,async act(target,q){
+          const result=await preflight.act(target,q);
+          if(!io.completeStage)throw Error('trial-capability-unavailable');
+          await current();
+          const capability=await io.completeStage(q);
+          return {...result,artifacts:[...result.artifacts??[],capability]};
+        }};
+        const providers=new Map<Verb,Provider>([['preflight',preflight],['stage',stage],['pause',fenced('pause')],['stop',fenced('stop')]]);
+        const settlement={deps:{holders:productionHolders},exclusion:productionWriterExclusion(current,enrollment)};
         for (const [verb,provider] of preparationProviders(bindPreparationPorts({...io.preparation,settlement})))
           providers.set(verb,childProvider(provider));
         for (const verb of ['pin:backup-a','pin:backup-b'] as const) providers.set(verb,childProvider(io.pins[verb]));

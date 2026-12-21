@@ -1,0 +1,59 @@
+import {createHash,randomUUID} from 'node:crypto';
+import {closeSync,constants,fsyncSync,openSync,renameSync,writeFileSync} from 'node:fs';
+import {dirname,join} from 'node:path';
+import {captureLegacyShim,observeLegacyFence} from './deploy-legacy-shim';
+import {canonicalJson,strictFleetJson,type Site,type Stage} from './deploy-wire';
+import {readAdmission} from './deploy-admission';
+import type {LegacyBinding} from './deploy-site-legacy-wrapper';
+import {privateBytes} from './fleet-observe';
+import {installedBytes} from './deploy-site-physical';
+
+const hash=(bytes:Buffer)=>createHash('sha256').update(bytes).digest('hex');
+export function approvedWrapper(stage:string,manifest:Buffer,approved:string):ReturnType<typeof captureLegacyShim>{
+  if(hash(manifest)!==approved) throw Error('legacy-manifest-mismatch');
+  const path='scripts/release/legacy-wrapper.mjs';
+  const rows=(strictFleetJson(manifest) as {entries:{path:string;size:number;sha256:string}[]}).entries?.filter(r=>r.path===path);
+  if(rows?.length!==1) throw Error('legacy-wrapper-missing');
+  const file=captureLegacyShim(join(stage,path));
+  if(file.sha256!==rows[0].sha256 || file.bytes.length!==rows[0].size) throw Error('legacy-wrapper-mismatch');
+  return file;
+}
+export function approvedHelper(stage:string,manifest:Buffer,approved:string):{helper:string;helperSha256:string}{
+  if(hash(manifest)!==approved) throw Error('legacy-manifest-mismatch');
+  const path='dist/roam/legacy-binding.mjs',helper=join(stage,path);
+  const rows=(strictFleetJson(manifest) as {entries:{path:string;size:number;sha256:string}[]}).entries.filter(r=>r.path===path);
+  const bytes=installedBytes(helper,4*1024*1024);
+  if(rows.length!==1 || rows[0].sha256!==hash(bytes) || rows[0].size!==bytes.length) throw Error('legacy-helper-mismatch');
+  return {helper,helperSha256:rows[0].sha256};
+}
+export type WrapperGrant={stage:string;manifest:Buffer;manifestSha256:string;binding:LegacyBinding;
+  capability:Stage['manifest'];journal:Stage['manifest'];authorize():Promise<void>};
+function sync(dir:string){
+  const fd=openSync(dir,constants.O_DIRECTORY|constants.O_NOFOLLOW|constants.O_RDONLY);
+  try{fsyncSync(fd);}finally{closeSync(fd);}
+}
+export async function installGuardedWrapper(site:Site,grant:WrapperGrant,path:string,expected:string):Promise<{wrapper:string;binding:string;run:string;generation:number}>{
+  const {binding,journal}=grant,dir=dirname(path),sidecar=`${path}.binding.json`,temp=join(dir,`.guard-${randomUUID()}`);
+  const wrapper=approvedWrapper(grant.stage,grant.manifest,grant.manifestSha256);
+  const helper=approvedHelper(grant.stage,grant.manifest,grant.manifestSha256);
+  if(helper.helper!==binding.helper || helper.helperSha256!==binding.helperSha256 || wrapper.sha256!==expected || expected!==binding.wrapper || binding.root!==site.root || binding.run!==journal.from.run)
+    throw Error('legacy-wrapper-mismatch');
+  async function guard(){
+    await grant.authorize();
+    const a=await readAdmission(site.root);
+    if(a.state!=='valid' || a.run!==binding.run || a.generation!==binding.generation || a.mode!=='closed' ||
+      observeLegacyFence(site,journal.from,journal.artifact)!=='after') throw Error('legacy-fence-mismatch');
+  }
+  await guard();
+  const bytes=Buffer.from(canonicalJson(binding));
+  writeFileSync(sidecar,bytes,{flag:'wx',mode:0o600,flush:true});
+  writeFileSync(temp,wrapper.bytes,{flag:'wx',mode:0o600,flush:true});
+  sync(dir);
+  await guard();
+  if(!privateBytes(sidecar,4*1024*1024).equals(bytes) || captureLegacyShim(temp).sha256!==expected) throw Error('legacy-wrapper-mismatch');
+  renameSync(temp,path);
+  sync(dir);
+  const installed=captureLegacyShim(path);
+  if(installed.sha256!==expected || !privateBytes(sidecar,4*1024*1024).equals(bytes)) throw Error('legacy-wrapper-readback');
+  return {wrapper:installed.sha256,binding:hash(bytes),run:binding.run,generation:binding.generation};
+}

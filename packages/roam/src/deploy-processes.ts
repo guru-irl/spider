@@ -84,40 +84,80 @@ export function parseLsofHolders(output:string):{pid:number;path:string}[] {
   }
   return rows;
 }
-export async function readProcDescriptors(root:string,uid:number):Promise<{pid:number;path:string}[]> {
-  if (!isAbsolute(root) || resolve(root) !== root || !Number.isSafeInteger(uid) || uid < 0) throw Error("holder-path-invalid");
-  const rootInfo = await lstat(root);
-  if (!rootInfo.isDirectory() || rootInfo.isSymbolicLink()) throw Error("holder-path-invalid");
-  const rows:{pid:number;path:string}[] = [];
-  for (const name of (await readdir(root)).filter(value => /^\d+$/.test(value))) {
-    const directory = join(root,name), pid = Number(name);
-    if (!Number.isSafeInteger(pid) || pid <= 0) throw Error("holder-row-invalid");
-    let info;
-    try { info = await lstat(directory); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") continue; throw error; }
-    if (info.uid !== uid) continue;
-    const goneOrZombie = async () => {
-      try {
-        const stat = await readFile(join(directory,"stat"),"utf8"), end = stat.lastIndexOf(") ");
-        if (end < 0 || !stat[end+2]) throw Error("holder-stat-invalid");
-        return stat[end+2] === "Z";
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-        try { await lstat(directory); return false; } catch (missing) { if ((missing as NodeJS.ErrnoException).code === "ENOENT") return true; throw missing; }
-      }
-    };
-    if (await goneOrZombie()) continue;
-    let descriptors:string[];
-    try { descriptors = await readdir(join(directory,"fd")); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT" && await goneOrZombie()) continue; throw error; }
-    for (const descriptor of descriptors) {
-      if (!/^\d+$/.test(descriptor)) throw Error("holder-row-invalid");
-      try { rows.push({pid,path:await readlink(join(directory,"fd",descriptor))}); }
-      catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
-      if (rows.length > 250000) throw Error("holder-output-too-large");
+type ProcDescriptors={rows:{pid:number;path:string}[];exited:{pid:number;birth:string}[];unknown:number[]};
+class UnreadableHolders extends Error {
+  constructor(readonly pids:number[]){super('holder-unavailable');}
+}
+
+async function procIdentity(directory:string,pid:number):Promise<{birth:string;zombie:boolean}|null>{
+  let stat:string;
+  try {stat=await readFile(join(directory,'stat'),'utf8');}
+  catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return null;throw error;}
+  // comm can include spaces, newlines and parentheses. Field 22 is the
+  // kernel start tick, the same identity used by processStartIdentity.
+  const end=stat.lastIndexOf(') '),fields=stat.slice(end+2).trimEnd().split(/\s+/);
+  if(!stat.startsWith(`${pid} (`) || end<0 || !/^[A-Za-z]$/.test(fields[0]) || !/^\d+$/.test(fields[19]))throw Error('holder-stat-invalid');
+  return {birth:`linux:${fields[19]}`,zombie:fields[0]==='Z'};
+}
+
+// Never use descriptor evidence to declare an owner absent. The owner
+// census has its own boot, PID and birth checks.
+async function scanProcPid(directory:string,pid:number,uid:number,result:ProcDescriptors):Promise<void>{
+  let info;
+  try {info=await lstat(directory);}
+  catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return;throw error;}
+  if(info.uid!==uid)return;
+  const first=await procIdentity(directory,pid);
+  if(!first){
+    try {await lstat(directory);}
+    catch(error){if((error as NodeJS.ErrnoException).code==='ENOENT')return;throw error;}
+    throw Error('holder-stat-invalid');
+  }
+  const exited={pid,birth:first.birth};
+  if(first.zombie){result.exited.push(exited);return;}
+  const fd=join(directory,'fd'),start=result.rows.length;
+  async function ended(error:unknown):Promise<boolean>{
+    const code=(error as NodeJS.ErrnoException).code;
+    if(code!=='EACCES' && code!=='ENOENT')throw error;
+    const now=await procIdentity(directory,pid);
+    if(now && now.birth!==exited.birth)throw Error('holder-drift');
+    if(now && !now.zombie)return false;
+    result.rows.length=start;
+    result.exited.push(exited);
+    return true;
+  }
+  let descriptors:string[];
+  try {descriptors=await readdir(fd);}
+  catch(error){if(await ended(error))return;throw error;}
+  for(const descriptor of descriptors){
+    if(!/^\d+$/.test(descriptor))throw Error('holder-row-invalid');
+    try {result.rows.push({pid,path:await readlink(join(fd,descriptor))});}
+    catch(error){
+      if(await ended(error))return;
+      // An individual descriptor can close while its process lives.
+      if((error as NodeJS.ErrnoException).code!=='ENOENT')throw error;
+    }
+    if(result.rows.length>250000)throw Error('holder-output-too-large');
+  }
+}
+
+export async function readProcDescriptors(root:string,uid:number):Promise<ProcDescriptors> {
+  if (!isAbsolute(root) || resolve(root) !== root || !Number.isSafeInteger(uid) || uid < 0) throw Error('holder-path-invalid');
+  const rootInfo=await lstat(root);
+  if (!rootInfo.isDirectory() || rootInfo.isSymbolicLink()) throw Error('holder-path-invalid');
+  const result:ProcDescriptors={rows:[],exited:[],unknown:[]};
+  for(const name of (await readdir(root)).filter(value=>/^\d+$/.test(value))){
+    const pid=Number(name);
+    if(!Number.isSafeInteger(pid) || pid<=0)throw Error('holder-row-invalid');
+    const start=result.rows.length;
+    try {await scanProcPid(join(root,name),pid,uid,result);}
+    catch(error){
+      if(result.rows.length>250000)throw error;
+      result.rows.length=start;
+      result.unknown.push(pid);
     }
   }
-  return rows;
+  return result;
 }
 export type DatabaseHolder = {pid:number;birth:string;path:string};
 export type HolderSources = {scan(uid:number):Promise<readonly {pid:number;path:string}[]>;probe:OwnerProbe;uidOf(pid:number):Promise<number|null>};
@@ -510,7 +550,14 @@ export async function observeKnownProcesses(site:Site, saved:readonly Session[],
       auxiliaries.push(candidate);
     } else unknown++;
   }
-  const holders = await sources.holders(site,rows), unowned = new Set<string>();
+  let holders:DatabaseHolder[];
+  try {holders=await sources.holders(site,rows);}
+  catch(error){
+    holders=[];
+    const issues=error instanceof UnreadableHolders ? error.pids.map(pid=>({kind:'holder-unavailable',pid})) : [{kind:'holder-unavailable'}];
+    unknown+=issues.length;unknownWriters.push(...issues);
+  }
+  const unowned=new Set<string>();
   for (const holder of holders) {
     const known = rows.some(row => row.process.kind === "live" && row.process.pid === holder.pid && row.process.birth === holder.birth) ||
       details.some(detail => detail.kind === "child" && detail.pid === holder.pid && detail.birth === holder.birth) ||
@@ -561,7 +608,11 @@ async function localHolders(site:Site,rows:readonly RosterProcess[],basis?:PreSt
   if (uid === undefined) throw Error("holder-unavailable");
   const watched = basis?{files:[...basis.former.stores,join(site.root,'roam','journal.db')],roots:basis.roots}:readWatchedPaths(site,rows);
   return readDatabaseHolders(uid,watched.files,watched.roots,{probe:probeLocalProcess,uidOf:localUid,async scan(owner) {
-    if (process.platform === "linux") return readProcDescriptors("/proc",owner);
+    if (process.platform === 'linux') {
+      const scan=await readProcDescriptors('/proc',owner);
+      if(scan.unknown.length)throw new UnreadableHolders(scan.unknown);
+      return scan.rows;
+    }
     if (process.platform !== "darwin") throw Error("holder-unavailable");
     const {stdout,stderr} = await execute("/usr/sbin/lsof",["-nP","-u",String(owner),"-F0pn"],{encoding:"utf8",timeout:15000,maxBuffer:32*1024*1024,env:{PATH:"/usr/bin:/bin",LC_ALL:"C"}});
     if (stderr.trim()) throw Error("holder-unavailable");

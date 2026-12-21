@@ -157,6 +157,21 @@ it("rejects a changed closure even if its sidecar was changed to match", () => {
   expect(existsSync(join(assembled, "v14-helpers.json"))).toBe(false);
 });
 
+it("rejects a source inventory changed in both manifest and sidecar", () => {
+  const f = fixture();
+  saveList(f, [target]);
+  const built = run(f);
+  expect(built.status, built.stderr).toBe(0);
+  const manifestPath = join(f.output, "v14-helpers.json"), manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+  const sidecarPath = join(f.output, `${manifest.helpers[0].file}.pins.json`), sidecar = JSON.parse(readFileSync(sidecarPath, "utf8"));
+  manifest.source.treeSha256 = "f".repeat(64); sidecar.sourceTreeSha256 = manifest.source.treeSha256;
+  writeFileSync(manifestPath, JSON.stringify(manifest));
+  writeFileSync(sidecarPath, JSON.stringify(sidecar));
+  const assembled = join(f.dir, "assembled");
+  expect(assemble(f, assembled, f.output).status).not.toBe(0);
+  expect(existsSync(join(assembled, "v14-helpers.json"))).toBe(false);
+});
+
 it("does not fabricate a helper for a different platform", () => {
   const f = fixture();
   const platform = process.platform === "darwin" ? "linux" : "darwin";

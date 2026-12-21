@@ -5,7 +5,7 @@ import { processStartIdentity } from "@spider/herdr/jobs/handoff";
 import { claimIdLock, type IdLockHandle } from "@spider/herdr/sessions/id-lock";
 import { createConnection, createServer } from "node:net";
 import { PassThrough } from "node:stream";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { testTmpDir } from "@spider/intercom/test-support";
 import { DEFAULT_LIMITS, disabledIntercom, type RoamConfig } from "../contracts";
@@ -682,6 +682,75 @@ describe("v0 controls", () => {
     const duplicate = fixture();
     expect(await main(["roam", "relocate", id, "box-a.invalid", "--json"], duplicate.io, { v0: { services: duplicate.services, catalog: [] } })).toBe(1);
     expect(duplicate.services.relocate).not.toHaveBeenCalled();
+  });
+
+  it("resolves a live fresh session by name or prefix and refuses catalog collisions", async () => {
+    const root = mkdtempSync(join(resolve(".spider/scratch"), "fresh-live-cli-")); roots.push(root);
+    const agent = join(root, "agent"), sessions = join(agent, "sessions", "checkout"), cwd = join(root, "checkout");
+    mkdirSync(sessions, { recursive: true }); mkdirSync(cwd); mkdirSync(join(root, "roam"), { mode: 0o700 });
+    writeFileSync(join(root, "roam", "config.json"), JSON.stringify(config), { mode: 0o600 });
+    writeFileSync(join(root, "roam", "machine.json"), JSON.stringify({ machineId: mac }), { mode: 0o600 });
+    vi.stubEnv("SPIDER_GLOBAL_ROOT", root); vi.stubEnv("PI_CODING_AGENT_DIR", agent);
+    const id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", other = "aaaaaaaa-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    writeFileSync(join(sessions, `2020-01-01_${id}.jsonl`), JSON.stringify({ type: "session", version: 3, id, cwd }) + "\n" +
+      JSON.stringify({ type: "session_info", name: "old-name" }) + "\n" + JSON.stringify({ type: "session_info", name: "fresh-name" }) + "\n");
+    const startIdentity = processStartIdentity(process.pid);
+    if (!startIdentity) throw new Error("Current process identity is unavailable");
+    const lock = await claimIdLock(join(root, "herdr"), id, { pid: process.pid, startIdentity }, async () => ({ kind: "absent" }));
+    try {
+      for (const selector of ["fresh-name", "aaaaaaaa-aaaa"]) {
+        const f = fixture();
+        const result = await main(["roam", "relocate", selector, "box-a.invalid", "--json"], f.io, { v0: { services: f.services, catalog: [] } });
+        expect.soft(result, f.out.join("") + f.err.join("")).toBe(0);
+        expect.soft(f.services.relocate).toHaveBeenCalledExactlyOnceWith({ sessionId: id, destinationMachine: box });
+        expect(existsSync(join(cwd, ".spider", "project.db"))).toBe(false);
+        expect(existsSync(join(cwd, ".spider", "repo.db"))).toBe(false);
+        expect(existsSync(join(root, "spider.db"))).toBe(false);
+      }
+      const ambiguous = fixture();
+      const code = await main(["roam", "relocate", "aaaaaaaa", "box-a.invalid", "--json"], ambiguous.io,
+        { v0: { services: ambiguous.services, catalog: [{ id: other, name: "cataloged" }] } });
+      expect.soft(code).toBe(1);
+      const output = JSON.parse(ambiguous.out.join(""));
+      expect.soft(output).toMatchObject({ ok: false, refusal: { code: "ambiguous-session",
+        message: expect.stringContaining(id), nextStep: expect.stringContaining("full session ID") } });
+      expect.soft(output.refusal?.message).toContain(other);
+      expect.soft(ambiguous.services.relocate).not.toHaveBeenCalled();
+      const sameName = fixture();
+      const namedCode = await main(["roam", "relocate", "fresh-name", "box-a.invalid", "--json"], sameName.io,
+        { v0: { services: sameName.services, catalog: [{ id: other, name: "fresh-name" }] } });
+      expect(namedCode).toBe(1);
+      expect(JSON.parse(sameName.out.join(""))).toMatchObject({ ok: false, refusal: { code: "ambiguous-session",
+        message: expect.stringContaining(id) } });
+      expect(JSON.parse(sameName.out.join("")).refusal.message).toContain(other);
+      expect(sameName.services.relocate).not.toHaveBeenCalled();
+      const sameId = fixture();
+      expect(await main(["roam", "relocate", "fresh-name", "box-a.invalid", "--json"], sameId.io,
+        { v0: { services: sameId.services, catalog: [{ id, name: "fresh-name" }] } })).toBe(0);
+      expect(sameId.services.relocate).toHaveBeenCalledExactlyOnceWith({ sessionId: id, destinationMachine: box });
+      writeFileSync(join(sessions, `2020-01-01_${other}.jsonl`), JSON.stringify({ type: "session", version: 3, id: other, cwd }) + "\n" +
+        JSON.stringify({ type: "session_info", name: "fresh-name" }) + "\n");
+      const second = await claimIdLock(join(root, "herdr"), other, { pid: process.pid, startIdentity }, async () => ({ kind: "absent" }));
+      try {
+        for (const selector of ["aaaaaaaa", "fresh-name"]) {
+          const both = fixture();
+          expect(await main(["roam", "relocate", selector, "box-a.invalid", "--json"], both.io,
+            { v0: { services: both.services, catalog: [] } })).toBe(1);
+          expect(JSON.parse(both.out.join(""))).toMatchObject({ ok: false, refusal: { code: "ambiguous-session", message: expect.stringContaining(id) } });
+          expect(JSON.parse(both.out.join("")).refusal.message).toContain(other);
+          expect(both.services.relocate).not.toHaveBeenCalled();
+        }
+      } finally { await second.release(); }
+      const stale = await claimIdLock(join(root, "herdr"), other, { pid: process.pid, startIdentity: "stale-process" },
+        async () => ({ kind: "absent" }), { bootId: async () => "" });
+      try {
+        const liveOnly = fixture();
+        expect(await main(["roam", "relocate", "fresh-name", "box-a.invalid", "--json"], liveOnly.io,
+          { v0: { services: liveOnly.services, catalog: [] } })).toBe(0);
+        expect(liveOnly.services.relocate).toHaveBeenCalledExactlyOnceWith({ sessionId: id, destinationMachine: box });
+      } finally { await stale.release(); }
+      expect(existsSync(join(cwd, ".spider", "project.db"))).toBe(false);
+    } finally { await lock.release(); }
   });
 
   it("reports an unknown outcome when the hub drops a submitted relocate", async () => {

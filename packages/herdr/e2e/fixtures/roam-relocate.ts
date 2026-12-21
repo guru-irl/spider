@@ -29,7 +29,7 @@ export interface RelocateFixture {
   hub: Machine; box: Machine; original: RelocateOwner;
   home(machine?: Machine): HomeRow | null;
   owner(machine: Machine, terminal: string, sessionId: string, placement?: { file: string; cwd: string }): Promise<RelocateOwner>;
-  relocate(sessionId: string, target: string): Promise<{ terminal: string; file: string; cwd: string }>;
+  relocate(sessionId: string, target: string, selector?: string): Promise<{ terminal: string; file: string; cwd: string }>;
   reopen(machine: Machine): Promise<{ terminal: string; file: string; cwd: string }>;
   stores(machine: Machine): FixtureStores;
   agentScratch(machine: Machine): string;
@@ -70,7 +70,7 @@ function sourceStopCheck(root: string, moveId: string) {
 const SOURCE = ['src', 'relocate-source'] as const;
 
 /** Start real packaged v0 services and a native Pi, but never create its session state. */
-export async function relocateFixture(suite: Suite, { hubCoreWrapper, dirtySource = true, freshSource = false }: { hubCoreWrapper?: string; dirtySource?: boolean; freshSource?: boolean } = {}): Promise<RelocateFixture> {
+export async function relocateFixture(suite: Suite, { hubCoreWrapper, dirtySource = true, freshSource = false, sourceName }: { hubCoreWrapper?: string; dirtySource?: boolean; freshSource?: boolean; sourceName?: string } = {}): Promise<RelocateFixture> {
   const cores = suite.cores;
   if (!cores || process.platform !== 'linux') throw new Error('v0 relocation needs the two owned Linux fixture cores');
   const source = await suite.projectInHome(cores.local.env.HOME, SOURCE);
@@ -98,7 +98,7 @@ export async function relocateFixture(suite: Suite, { hubCoreWrapper, dirtySourc
     // No --session, ID, transcript, membership or home is provided here.
     const launch = await suite.hc(['run', '--bg', '--no-notify', '--outlive-parent', '--keep', '--json', '--cwd', source, '--',
       '/usr/bin/env', '-u', 'PI_CODING_AGENT_SESSION_DIR', `PI_CODING_AGENT_DIR=${hub.agent}`,
-      `SPIDER_GLOBAL_ROOT=${hub.root}`, suite.pi.launcher]);
+      `SPIDER_GLOBAL_ROOT=${hub.root}`, suite.pi.launcher, ...(sourceName ? ['--name', sourceName] : [])]);
     const terminal = (launch.json as { address?: string } | null)?.address;
     expect(launch.exitCode, launch.stderr + launch.stdout).toBe(0);
     if (!terminal) throw new Error('ordinary Pi terminal address is missing');
@@ -249,8 +249,8 @@ export async function relocateFixture(suite: Suite, { hubCoreWrapper, dirtySourc
         console.info(stopReport(samples, epoch, shutdown?.at ?? null, failed));
       }
     }
-    const relocate: RelocateFixture['relocate'] = (id, target) => traceStop(null, async () =>
-      launchReply((await control('relocate', id, target)).stdout, id));
+    const relocate: RelocateFixture['relocate'] = (id, target, selector) => traceStop(null, async () =>
+      launchReply((await control('relocate', selector ?? id, target)).stdout, id));
     const readPlacement = <T>(machine: Machine, use: (catalog: ReturnType<typeof openDb>, placement: PlacementV1) => T): T => {
       const db = openDb(join(machine.root, 'spider.db'), { fileMustExist: true });
       try {

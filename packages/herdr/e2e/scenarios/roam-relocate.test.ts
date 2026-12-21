@@ -185,12 +185,12 @@ async function roundTrip(suite: Suite): Promise<void> {
 
 async function immediateReturn(suite: Suite): Promise<void> {
   const setupAt = performance.now();
-  const fixture = await relocateFixture(suite, { hubCoreWrapper: await stageRelocateHubCore(suite), dirtySource: false, freshSource: true });
+  const fixture = await relocateFixture(suite, { hubCoreWrapper: await stageRelocateHubCore(suite), dirtySource: false, freshSource: true, sourceName: 'fresh-source' });
   const { hub, box, original } = fixture, id = original.sessionId;
   try {
     reportPhase(suite, 'setup', setupAt);
     const moveAt = performance.now();
-    await fixture.relocate(id, suite.cores!.machine);
+    await fixture.relocate(id, suite.cores!.machine, 'fresh-source');
     // No intervening reads, pause, or retry. This is the first return request.
     const back = await fixture.relocate(id, 'mac');
     const home = fixture.home();

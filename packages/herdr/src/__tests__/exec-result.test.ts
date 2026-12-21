@@ -1,3 +1,6 @@
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { expect, test } from "vitest";
 import * as bytes from "../client/bytes";
 
@@ -5,12 +8,15 @@ type Result = { exit: number | null; signal: string | null; stdout: Buffer; hcEr
 const invoke = (Reflect.get(bytes, "invokeExecResult") ?? (async () => { throw Error("missing result client"); })) as
   (binary: string, argv: readonly string[], env: Readonly<NodeJS.ProcessEnv>, options: { timeoutMs: number; maxStdout: number }) => Promise<Result>;
 
-test("timeout releases inherited pipes even after the direct child exits", async()=>{
-  const code=`require('node:child_process').spawn(process.execPath,['-e','setTimeout(()=>{},8000)'],{stdio:'inherit'}).unref()`;
-  const start=Date.now();
-  const result=await invoke(process.execPath,["-e",code],{},{timeoutMs:1500,maxStdout:100});
-  expect(result.hcError).toBe("cli-timeout");
-  expect(Date.now()-start).toBeLessThan(6000);
+test("timeout releases inherited pipes even after the direct child exits", async({onTestFinished})=>{
+  const dir=mkdtempSync(join(tmpdir(),'inherited-pipes-')),marker=join(dir,'state');
+  onTestFinished(()=>rmSync(dir,{recursive:true,force:true}));
+  const hold=`const mark=value=>require('node:fs').writeFileSync(process.env.MARKER,value);
+    mark('holding');setTimeout(()=>mark('released'),8000)`;
+  const code=`require('node:child_process').spawn(process.execPath,['-e',${JSON.stringify(hold)}],{stdio:'inherit'}).unref()`;
+  const result=await invoke(process.execPath,['-e',code],{MARKER:marker},{timeoutMs:1500,maxStdout:100});
+  expect(result.hcError).toBe('cli-timeout');
+  expect(readFileSync(marker,'utf8')).toBe('holding');
 },15000);
 
 test("preserves stdout on nonzero exit while draining noisy stderr", async () => {

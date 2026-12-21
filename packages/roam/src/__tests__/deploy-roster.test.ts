@@ -242,6 +242,15 @@ test("project and private scratch activity contributes to the inventory", async 
   expect((await processEvidence.readScratchActivities('session',roots,{...ports,scan:async(_id,path)=>{if (path === roots[1]) throw Error('unreadable'); return {blockers:[],complete:true};}})).unknown).toBe(1);
 });
 
+test("a replicated run from a different machine cannot make the local owner busy",async()=>{
+  const dir=mkdtempSync(join(tmpdir(),"foreign-runs-"));onTestFinished(()=>rmSync(dir,{recursive:true,force:true}));
+  const file=join(dir,"project.db"),db=openSqliteRaw(file),machine="00000000-0000-4000-8000-000000000001";
+  db.exec("CREATE TABLE runs (id TEXT,session_id TEXT,status TEXT,started_at INTEGER,origin_machine TEXT)");
+  db.prepare("INSERT INTO runs VALUES (?,?,?,?,?)").run("remote","session","running",9000,"00000000-0000-4000-8000-000000000002"); db.close();
+  const ports={machine,now:()=>10000,open:openDiagnosticSnapshot,probe:async()=>({kind:"absent" as const})};
+  expect(await processEvidence.readRunActivity("session",[file],ports)).toEqual({busy:[],unknown:0,details:[]});
+});
+
 test("active runs in a private snapshot prevent a quiet inventory", async () => {
   const dir = mkdtempSync(join(tmpdir(),'roster-runs-'));
   onTestFinished(() => rmSync(dir,{recursive:true,force:true}));

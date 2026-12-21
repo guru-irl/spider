@@ -8,7 +8,7 @@ import {canonicalJson,type Job,type Site,type Stage} from '../deploy-wire';
 import {publishedMarkerPath,publicationRecordBytes,publicationMarkerBytes} from '../deploy-publication-record';
 // @ts-expect-error The shim is an executable JavaScript build helper.
 import {extensionShim} from '../../../../scripts/extension-shim.mjs';
-import {observePublicationFiles,publicationPins} from '../deploy-publication-pins';
+import {retainSuccessor,readSuccessor,observePublicationFiles,publicationPins} from '../deploy-publication-pins';
 
 const id=(n:number)=>`00000000-0000-4000-8000-${String(n).padStart(12,'0')}`;
 const enc=(v:unknown)=>Buffer.from(canonicalJson(v));
@@ -48,6 +48,24 @@ for(const role of ['box','hub'] as const)test(`the ${role} plan derives publicat
     {path:publishedMarkerPath(site),sha256:sha(publicationMarkerBytes(site,next,marker))});
   expect(pins.installed.installedRoot).toBe(next);
   expect(pins.installed.shim.sha256).toBe(sha(extensionShim(join(box?next:prior,'dist/extension.js'))));
+  const bundle=join(box?next:prior,'dist/extension.js');
+  mkdirSync(join(site.runDir,run),{recursive:true,mode:0o700});
+  const successor=Buffer.from(extensionShim(bundle));
+  const inputs={site,stage,approval,facts,manifest,platforms};
+  const generate=vi.fn(async()=>successor);
+  expect(()=>readSuccessor(inputs)).toThrow();
+  await expect(retainSuccessor(inputs,async()=>Buffer.from('different'))).rejects.toThrow('publication-shim');
+  const saved=await retainSuccessor(inputs,generate);
+  expect(generate).toHaveBeenCalledWith(site,stage,bundle,pins.installed.shim.sha256);
+  expect(readSuccessor(inputs)).toEqual(saved);
+  expect(saved.artifact.sha256).toBe(pins.installed.shim.sha256);
+  const dest=join(site.runDir,run,saved.from.action,saved.from.slot,saved.artifact.name);
+  expect(readFileSync(dest)).toEqual(successor);
+  expect(await retainSuccessor(inputs,generate)).toEqual(saved);
+  writeFileSync(dest,'different');
+  expect(()=>readSuccessor(inputs)).toThrow('publication-shim');
+  await expect(retainSuccessor(inputs,generate)).rejects.toThrow('publication-shim');
+  expect(readFileSync(dest,'utf8')).toBe('different');
   expect(pins.installed.cli.path).toBe(box?join(next,'dist/roam/cli.mjs'):link);
   expect(pins.installed.service.path).toBe(unitPath);
   expect(pins.brokerSha256).toBe(sha('new broker'));

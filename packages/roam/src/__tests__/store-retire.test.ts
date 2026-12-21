@@ -85,6 +85,16 @@ it("keeps spaces at the end of protected paths",async()=>{
   writeFileSync(f.protectFile,protectedPath+"\n");
   expect((await retireStores(f)).plan.protection.paths).toEqual([protectedPath]);
 });
+it("runs the cold callback before taking a catalog write descriptor",async()=>{
+  const f=fixture(), preview=await retireStores(f);
+  await setAdmission(f.root,run,"closed");
+  const beforeCommit=vi.fn(async()=>{
+    const probe=openSqliteRaw(join(f.root,"spider.db"),{fileMustExist:true});
+    try {probe.pragma("busy_timeout=0");probe.exec("BEGIN IMMEDIATE; ROLLBACK");} finally {probe.close();}
+  });
+  await retireStores({...f,confirm:preview.digest,beforeCommit});
+  expect(beforeCommit).toHaveBeenCalledOnce();
+});
 it("rechecks absence after the commit callback",async()=>{
   const f=fixture(), preview=await retireStores(f);
   await setAdmission(f.root,run,"closed");

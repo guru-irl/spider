@@ -1,3 +1,5 @@
+import {checkInstalledBinding} from '../deploy-physical-install';
+import {inertNotice} from '../deploy-legacy-shim';
 import {mkdtempSync,rmSync,mkdirSync,writeFileSync,symlinkSync,readFileSync} from 'node:fs';
 import {dirname,join} from 'node:path';
 import {test,expect,vi} from 'vitest';
@@ -52,6 +54,14 @@ for(const role of ['box','hub'] as const)test(`the ${role} plan derives publicat
   mkdirSync(join(site.runDir,run),{recursive:true,mode:0o700});
   const successor=Buffer.from(extensionShim(bundle));
   const inputs={site,stage,approval,facts,manifest,platforms};
+  const expected={...pins.installed,shim:{path:pins.installed.shim.path,sha256:sha(inertNotice(run))},manifest:stage.manifest,
+    node:stage.node,workerSha256,archiveSha256,generation:7,releaseManifest:pins.manifest};
+  expect(checkInstalledBinding(inputs,expected)).toBe(true);
+  for(const field of ['shim','pointer','service','launcher','node','manifest','releaseManifest'] as const){
+    expect(checkInstalledBinding(inputs,{...expected,[field]:{...expected[field],sha256:sha('foreign')}})).toBe(false);
+  }
+  expect(checkInstalledBinding(inputs,{...expected,shim:pins.installed.shim})).toBe(false);
+  expect(checkInstalledBinding(inputs,{...expected,generation:8})).toBe(false);
   const generate=vi.fn(async()=>successor);
   expect(()=>readSuccessor(inputs)).toThrow();
   await expect(retainSuccessor(inputs,async()=>Buffer.from('different'))).rejects.toThrow('publication-shim');

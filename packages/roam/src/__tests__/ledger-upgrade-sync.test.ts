@@ -412,6 +412,13 @@ it("box home and second box: commits hub readback before forwarding and releases
   expect(readRelease(db, key, value.root)).toEqual(decision);
   expect(f.calls.filter(c => proof(c.operation)?.kind === "release").map(c => c.machine)).toEqual([BOX]);
   expect(readRelease(other, key, value.root)).toBeUndefined();
+  const plan=readPlan(globalDb),root={...value,kind:'waiting' as const};
+  for(const local of [globalDb,project,db,other]){
+    expect(()=>checkHealthReceipts(local,plan,pin(local),manifest,generation,[root])).not.toThrow();
+  }
+  const damaged=readAck(other,key,BOX2)!;
+  put(other,['ack',key,BOX2],{version:1,value:{...damaged,entries:[{...damaged.entries[0],rows:sha('not the released rows')}]}});
+  expect(()=>checkHealthReceipts(other,plan,pin(other),manifest,generation,[root])).toThrow('ledger-readback-unverified');
 });
 
 it("missing holder blocks release even with an earlier successful inventory", async () => {

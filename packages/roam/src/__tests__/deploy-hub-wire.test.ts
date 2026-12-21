@@ -48,3 +48,11 @@ test('a core restart is a typed refusal, never a cold proof or free-form worker 
   expect(()=>wire.parseTrialOutput('refresh',bytes({...hold,pin}))).toThrow();
   expect(()=>wire.parseTrialOutput('refresh',bytes({...hold,reason:'untrusted'}))).toThrow();
 });
+
+test('a broker refusal crosses restore dispatch by name and never counts as a launch pin',()=>{
+  const hold={kind:'broker-hold',reason:'v14-broker-silent'};
+  expect(()=>wire.parseTrialOutput('dispatch',bytes(hold))).toThrow('v14-broker-silent');
+  expect(()=>wire.parseTrialOutput('dispatch',bytes({...hold,pin}))).not.toThrow('v14-broker-silent');
+  expect(()=>wire.parseTrialOutput('dispatch',bytes({...hold,reason:'untrusted'}))).not.toThrow('untrusted');
+  expect(()=>wire.parseTrialOutput('roster',bytes(hold))).not.toThrow('v14-broker-silent');
+});

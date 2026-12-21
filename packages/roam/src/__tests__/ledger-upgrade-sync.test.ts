@@ -720,6 +720,28 @@ it('a planned sync proves both global holders even without a worktree change',as
   }
 });
 
+it.each([1, 2])("overlaps independent global proofs within the %i peer limit", async limit => {
+  const { f, globalDb, sync } = pair();
+  f.config.limits.peerConcurrency = limit;
+  const service = sync();
+  onTestFinished(() => service.stop());
+  const active = new Set<string>();
+  let peak = 0;
+  f.hook((peer, op) => {
+    if (op.args.storeKey !== "global" || proof(op)?.kind !== "verify") return;
+    active.add(peer.machineId);
+    peak = Math.max(peak, active.size);
+  });
+  f.replyHook((peer, op, bytes) => {
+    if (op.args.storeKey === "global" && proof(op)?.kind === "verify") active.delete(peer.machineId);
+    return bytes;
+  });
+  expect((await service.sync()).filter(row => row.code !== 0)).toEqual([]);
+  expect(peak).toBe(limit);
+  expect(active.size).toBe(0);
+  for (const id of [BOX, BOX2]) expect(readAck(globalDb, "global", id)).toMatchObject({ manifest, generation });
+});
+
 it.each([[BOX, BOX2], [BOX2, BOX]])("a lost global verify reply from %s leaves %s connected and current", async (lost, healthy) => {
   const { f, globalDb, key, sync } = pair(), service = sync();
   onTestFinished(() => service.stop());

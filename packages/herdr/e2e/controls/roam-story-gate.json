@@ -41,6 +41,7 @@
   "packages/subagents/src/run-store.ts",
   "packages/subagents/src/self-name.ts",
   "scripts/roam-entries.json",
+  "scripts/release/deploy-manifest.mjs",
   "scripts/build-roam.mjs",
   "scripts/check-package-files.cjs",
   "scripts/check-roam-bundle.mjs",

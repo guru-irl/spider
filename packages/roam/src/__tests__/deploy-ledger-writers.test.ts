@@ -114,10 +114,19 @@ it('excludes stray holders and uninhibited restarters before settlement, then cl
   otherHuman=true;
   for (const dirPath of [root,roam,agent,join(root,'work'),dir]) chmodSync(dirPath,0o700);
   await expect(excludePreSettlementWriters(site,q,[root],[],io)).resolves.toEqual(former);
-  chmodSync(stray,0o644);
-  await expect(excludePreSettlementWriters(site,q,[root],[],io)).rejects.toThrow('ledger-writer-incomplete');
-  chmodSync(stray,0o600);chmodSync(dir,0o755);
-  await expect(excludePreSettlementWriters(site,q,[root],[],io)).rejects.toThrow('ledger-writer-incomplete');
+  chmodSync(stray,0o644);chmodSync(dir,0o755);
+  await expect(excludePreSettlementWriters(site,q,[root],[],io)).resolves.toEqual(former);
+  for(const [target,mode,restore] of [[stray,0o664,0o644],[stray,0o666,0o644],[dir,0o775,0o755],[dir,0o777,0o755]] as const){
+    // Change only after the final scan so the initial inventory cannot catch it.
+    let passes=0;
+    const drift={...io,holders(paths:readonly string[]){
+      const result=io.holders(paths);
+      if(++passes===2)chmodSync(target,mode);
+      return result;
+    }};
+    await expect(excludePreSettlementWriters(site,q,[root],[],drift)).rejects.toThrow('ledger-writer-incomplete');
+    expect(passes).toBe(2);chmodSync(target,restore);
+  }
   otherHuman=false;
   inhibited=false;await expect(excludePreSettlementWriters(site,q,[root],[],io)).rejects.toThrow('migration-restarters-required');
   const inventory={...f.inventory,sources:{...f.inventory.sources,machine:site.machine,globalRoot:root,transcriptRoots:[]},stores:[global],state:[journal]};

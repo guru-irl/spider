@@ -16,9 +16,11 @@ import { readPlatforms } from "./deploy-stage";
 import { privateBytes, privateDirectory, publishEvidence } from "./fleet-observe";
 import { parseReleaseManifest, readApproval, type Approval, type Release } from "./deploy-release";
 import { readRoute } from "./deploy-owner";
-import { openRun } from "./fleet-record";
+import { readFleetRecordAny, type CompatibleSpec, type FleetRun } from "./fleet-record";
+import type { MigrationSpec, MigrationState } from "./fleet-migration";
 import { canonicalJson, strictFleetJson, type IO } from "./deploy-wire";
 import { isMachineId } from "./machine-id";
+import { retirementCountsEligible } from "./deploy-retirement-inputs";
 
 export type DeployOperation = "trial"|"compatible"|"migration";
 export type MigrationApproval = {scopeSha256:string;contextSha256:string;environment:"isolated"|"live";
@@ -106,7 +108,16 @@ export function readDeployDecision(db:Pick<Db,"prepare">,session:string,id:strin
 export type ApprovalInput = {archiveSha256:string;releaseSha256:string;manifestSha256:string;platformsSha256:string;
   hub:string;peers:readonly {uuid:string;core:string}[];controller:string;cohort:readonly string[];operation:DeployOperation;
   enrollment?:EnrolledScope["enrollment"];migration?:MigrationApproval;decision?:DecisionUse & {project:string}};
-export async function saveDeployApproval(root:string,input:ApprovalInput,attempt:()=>string = randomUUID):Promise<Approval> {
+export type ApprovalFleetRecord = {v:2;spec:CompatibleSpec;outcome:FleetRun["outcome"]} | {v:3;spec:MigrationSpec;outcome:MigrationState["outcome"]};
+export type ReadFleetRecordAny = (directory:string)=>Promise<ApprovalFleetRecord>;
+const approvalRecord:ReadFleetRecordAny=async directory=>{
+  const record=await readFleetRecordAny(directory);
+  if (record.v===3) return {v:3,spec:record.run.spec,outcome:record.run.outcome};
+  if (record.run.spec.version!==2) throw Error("record-invalid");
+  return {v:2,spec:record.run.spec,outcome:record.run.outcome};
+};
+export async function saveDeployApproval(root:string,input:ApprovalInput,attempt:()=>string = randomUUID,
+  ports:{readFleetRecordAny?:ReadFleetRecordAny} = {}):Promise<Approval> {
   if (!isAbsolute(root) || resolve(root) !== root || ![input.archiveSha256,input.releaseSha256,input.manifestSha256,input.platformsSha256].every(x=>/^[a-f0-9]{64}$/.test(x)) ||
       !isMachineId(input.hub) || !isMachineId(input.controller) || !Array.isArray(input.peers) || input.peers.length + 1 !== input.cohort.length ||
       input.peers.some(p=>!isMachineId(p.uuid) || p.uuid === input.hub || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$/.test(p.core)) ||
@@ -126,7 +137,7 @@ export async function saveDeployApproval(root:string,input:ApprovalInput,attempt
     const decisionPath = input.decision ? join(base,"approval-decisions",`${createHash("sha256").update(canonicalJson({project:input.decision.project,session:input.decision.session,number:input.decision.number})).digest("hex")}.json`) : null;
     if (decisionPath && lstatSync(decisionPath,{throwIfNoEntry:false})) throw Error("decision-used");
     if (lstatSync(approvalPath,{throwIfNoEntry:false})) {
-      await withProcessLock(base,"claim",async () => retireApproval(root,input.archiveSha256));
+      await withProcessLock(base,"claim",async () => retireApproval(root,input.archiveSha256,input.operation,migration,ports.readFleetRecordAny ?? approvalRecord));
     }
     const approval:Approval = {version:1,attempt:id,archiveSha256:input.archiveSha256,manifestSha256:input.manifestSha256,
       platformsSha256:input.platformsSha256,hub:input.hub,peers:input.peers.map(p=>({...p})),controller:input.controller};
@@ -163,7 +174,7 @@ function repairApprovalLink(base:string,sha:string):void {
   const final = lstatSync(file);
   if (final.dev !== before.dev || final.ino !== before.ino || final.nlink !== 1) throw Error("approval-invalid");
 }
-async function retireApproval(root:string,sha:string):Promise<void> {
+async function retireApproval(root:string,sha:string,operation:DeployOperation,migration:MigrationApproval|null,readFleetRecordAny:ReadFleetRecordAny):Promise<void> {
   const base = join(root,"roam","deploy");
   repairApprovalLink(base,sha);
   const approval = await readApproval(root,sha);
@@ -173,9 +184,13 @@ async function retireApproval(root:string,sha:string):Promise<void> {
   if (!active || !isMachineId(active.run)) throw Error("approval-active");
   await readRoute(root,active.run);
   if (canonicalJson(active.input.approval) !== canonicalJson(approval)) throw Error("approval-active");
-  const run = await openRun(join(base,"runs",active.run)), release = active.input.release;
+  const run = await readFleetRecordAny(join(base,"runs",active.run)), release = active.input.release;
+  const terminal=run.v===2 ? run.spec.version===2 && ["completed","restored","cancelled"].includes(run.outcome) :
+    run.v===3 && run.spec.version===3 && run.outcome==="trial-complete" && operation==="migration" && migration?.mode==="apply" &&
+      run.spec.cut.mode==="trial" && run.spec.cut.attempt===approval.attempt && run.spec.cutPin.attempt===approval.attempt &&
+      active.run===approval.attempt && run.spec.cut.release===release.releaseSha256;
   const machines = new Set([approval.hub,...approval.peers.map(peer=>peer.uuid)]);
-  if (!["completed","restored","cancelled"].includes(run.outcome) || run.spec.run !== active.run || run.spec.hub !== approval.hub ||
+  if (!terminal || run.spec.run !== active.run || run.spec.hub !== approval.hub ||
       run.spec.archiveSha256 !== sha || run.spec.releaseSha256 !== release.releaseSha256 || run.spec.readyAt !== release.readyAt ||
       run.spec.schema !== release.schema || run.spec.build.join("\n") !== release.build || run.spec.machines.length !== machines.size ||
       run.spec.machines.some(machine=>!machines.has(machine))) throw Error("approval-active");
@@ -207,7 +222,7 @@ function retirementCounts(input:Scope):DecisionScope["retire"] {
   if (!input.retire) return undefined;
   const sites:Record<string,RetireScope["counts"]>={};
   for (const [id,row] of Object.entries(input.retire)) {
-    if (!row || row.counts.staleBinding || row.counts.orphanBinding) throw Error("retirement-transcripts-unavailable");
+    if (!row || !retirementCountsEligible(row.counts)) throw Error("retirement-orphans-unreviewed");
     sites[id]=row.counts;
   }
   return sites;
@@ -326,6 +341,7 @@ export type ApprovalPorts = {
   enrollment?:(root:string)=>Promise<EnrolledScope>;
   decision?:(root:string,id:string,scope:DecisionScope)=>Promise<DecisionUse & {project:string}>;
   interactive?:(candidate:ReleaseCandidate,cohort:EnrolledScope,io:IO,migration?:MigrationApproval)=>Promise<{operation:DeployOperation;controller:string}>;
+  readFleetRecordAny?:ReadFleetRecordAny;
 };
 
 async function decisionFromStore(_root:string,id:string,scope:DecisionScope):Promise<DecisionUse & {project:string}> {
@@ -408,7 +424,8 @@ export async function approveRelease(tgz:string,root:string,io:IO = {out:text=>p
   if (canonicalJson(first) !== canonicalJson(second) || canonicalJson(scope) !== canonicalJson(current)) throw Error("approval-scope-changed");
   const {release,manifestSha256,platformsSha256} = first;
   return saveDeployApproval(root,{archiveSha256:release.archiveSha256,releaseSha256:release.releaseSha256,manifestSha256,platformsSha256,
-    hub:scope.hub,peers:scope.peers,cohort:scope.cohort,enrollment:scope.enrollment,controller,operation,migration:options.migration,decision});
+    hub:scope.hub,peers:scope.peers,cohort:scope.cohort,enrollment:scope.enrollment,controller,operation,migration:options.migration,decision},randomUUID,
+    {readFleetRecordAny:ports.readFleetRecordAny});
 }
 export async function cacheDeployInputs(tgz:string,root:string,approval:Approval,reader:typeof readPlatforms = readPlatforms):Promise<string> {
   const sha = (bytes:Buffer) => createHash("sha256").update(bytes).digest("hex");

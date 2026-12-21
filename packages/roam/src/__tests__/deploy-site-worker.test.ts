@@ -1,3 +1,7 @@
+import {sitePreparation} from '../deploy-site-preparation';
+import {retiredInventoryFromProof} from '../deploy-ledger-sources';
+import * as authority from '../deploy-trial-authority';
+import {withTrialRecord} from '../deploy-ledger-grant';
 import {join} from 'node:path';
 import {mkdirSync,mkdtempSync,realpathSync,rmSync,writeFileSync,readFileSync,symlinkSync,unlinkSync} from 'node:fs';
 import {expect,it,onTestFinished,vi} from 'vitest';
@@ -23,6 +27,7 @@ import {readInputs} from '../deploy-action';
 import {sessionDigest} from '../deploy-preflight';
 import type {TrialRequest} from '../deploy-wire';
 import type {Inventory} from '../deploy-ledger-sources';
+import * as writerSources from '../deploy-ledger-writers';
 import type {StrictSnapshot} from '../deploy-ledger-writers';
 import type {SnapshotFacts} from '../deploy-snapshot';
 
@@ -47,7 +52,7 @@ vi.mock('../store-holders',async original=>{
   }};
 });
 vi.mock('../deploy-ledger-sources',async original=>({...await original<typeof import('../deploy-ledger-sources')>(),discoverEnrolledSources:async()=>{throw Error('inventory-before-stop');}}));
-vi.mock('../deploy-ledger-writers',async original=>({...await original<typeof import('../deploy-ledger-writers')>(),observeLedgerWriters:async()=>fake.scan}));
+vi.mock('../deploy-ledger-writers',async original=>({...await original<typeof import('../deploy-ledger-writers')>(),formerWritersIndependent:async (site:Site)=>({machine:site.machine,stores:[],state:[],transcripts:[]}),observeLedgerWriters:async()=>fake.scan}));
 vi.mock('../deploy-ledger-restarters',async original=>({...await original<typeof import('../deploy-ledger-restarters')>(),checkLedgerInhibition:async()=>fake.missingRestarters?undefined:{strictness:'migration',ok:!fake.blocked}}));
 vi.mock('../maintenance-jobs',async original=>({...await original<typeof import('../maintenance-jobs')>(),createDeployManagerPorts:()=>({platform:'linux'}),createManagerJobs:()=>({observeJobs:async()=>fake.jobs})}));
 vi.mock('../deploy-ledger-managers',async original=>({...await original<typeof import('../deploy-ledger-managers')>(),observeRestarters:async()=>({inventory:{entries:[],unknown:[],boot:fake.boot,core:{id:'core',socket:'/socket'}}})}));
@@ -200,7 +205,7 @@ async function fixture(phase:'paused'|'settle'|'restore'|'busy'|'unpublished'|'f
   const approved={spec,documents};write(join(retained,'approved.json'),approved);
   const body={approvedSha256:hash(approved),seq:0,prev:null,log,documents:{}};
   const head=hash(body);write(join(retained,'log.json'),{...body,digest:head});
-  const bindings={former:async()=>({machine,stores:[],state:[],transcripts:[]}),ports:()=>ports,triggers:{sample:die,setKeep:die,setTrigger:die},probe:{reached:async(nonce:string)=>({nonce,machine,schema:14,helper}),inspect:die,exclusion:die},
+  const bindings={ports:()=>ports,triggers:{sample:die,setKeep:die,setTrigger:die},probe:{reached:async(nonce:string)=>({nonce,machine,schema:14,helper}),inspect:die,exclusion:die},
     launch:{restart:{},syncRevoked:async()=>true,health:async()=>({machine,run,boot,backlog:0,connected:[]}),exited:die},barrier:die,
     preparation:()=>({preparation:{readInputs,readInventory:async()=>fake.inventory,backupPorts:{},settlement:{get deps(){throw Error('outside holder decision');}}},pins:{}})} as unknown as SiteBindings;
   const q=(verb:TrialRequest['verb']):TrialRequest=>({run,action:d,slot:'act',verb,inputsSha256:d});
@@ -257,8 +262,127 @@ it.each(['busy','unpublished'] as const)('confirms an unchanged %s pause without
 });
 it('refuses a missing independent writer source instead of discovering stores',async()=>{
   const {site,bindings,head}=await fixture('paused');
-  await expect(physicalTrialGrant(site,run,head,{...bindings,former:undefined} as unknown as SiteBindings)).rejects.toThrow('trial-former-writers-unavailable');
+  const missing=vi.spyOn(writerSources,'formerWritersIndependent').mockRejectedValueOnce(Error('trial-former-writers-unavailable'));
+  onTestFinished(()=>missing.mockRestore());
+  await expect(physicalTrialGrant(site,run,head,bindings)).rejects.toThrow('trial-former-writers-unavailable');
 });
+it('binds each preparation grant to its replayed scope and exact list producer',async()=>{
+  const {site,head,bindings,replay,scenario,spec,ports}=await fixture('restore');
+  const {record}=await physicalTrialGrant(site,run,head,bindings);
+  const children=replay().children.filter(c=>c.target===machine);
+  const fixed=[join(site.root,'spider.db'),join(site.root,'roam/journal.db')].sort();
+  for(const path of fixed)writeFileSync(path,'fixture',{mode:0o600});
+  writeFileSync(join(site.root,'roam/machine.json'),canonicalJson({machineId:machine}),{mode:0o600});
+  writeFileSync(join(site.root,'roam/config.json'),canonicalJson({role:'box',machineId:machine,hubMachineId:hub,coreUnit:'fixture.service'}));
+  const open=vi.spyOn(diagnostic,'openDiagnosticSnapshot').mockImplementation(()=>{throw Error('catalog-open');});
+  onTestFinished(()=>open.mockRestore());
+  function grant(verb:string,sample=0){
+    const c=children.find(row=>row.verb===verb && row.sample===sample)!;
+    const state=replayMigration({...scenario.log,revision:c.revision,journal:scenario.log.journal.slice(0,c.revision)},spec,ports);
+    const request:Request={version:1,role:'act',step:c.step,verb:c.verb,run,action:c.action,parent:c.parent,target:machine,
+      nonce:c.nonce,revision:c.revision,ordinal:c.ordinal,intentAt:c.intentAt,workerSha256:c.worker,specSha256:state.specSha256,
+      inputsSha256:c.inputsSha256,input:{name:'spec.json',sha256:state.specSha256,bytes:encoded(spec).length}};
+    return withTrialRecord(state,()=>authority.preparationGrant(record,state,request));
+  }
+  expect(grant('db:settle')).toEqual({kind:'global',paths:fixed});
+  expect(grant('db:list')).toEqual({kind:'list',roots:record.discovery.roots,globalRoot:site.root});
+  const ref=children.find(c=>c.verb==='db:list')!.result!.pin!.ref;
+  const list={ref,paths:[join(site.root,'private.db')]};
+  expect(grant('db:settle',1)).toEqual({kind:'stores',...list});
+  expect(grant('catalog:retire')).toEqual({kind:'retire',...list,retirement:{mode:'skip'}});
+  expect(grant('db:inventory')).toEqual({kind:'inventory',...list});
+  writeFileSync(artifactPath(site,run,ref.from.action,ref.from.slot,ref.artifact.name),'{}');
+  expect(()=>grant('db:settle',1)).toThrow();
+  expect(open).not.toHaveBeenCalled();
+});
+it('rejects immutable enrollment changes even under the right log head',async()=>{
+  const {site,bindings,head}=await fixture('paused');
+  fake.snapshot={...fake.snapshot,roots:{...fake.snapshot.roots,roots:['/substitute']}};
+  await expect(physicalTrialGrant(site,run,head,bindings)).rejects.toThrow('trial-snapshot-documents');
+});
+it('refuses enrollment delivered through the mutable log instead of approved.json',async()=>{
+  const {site,bindings,retained,write}=await fixture();
+  const approved=JSON.parse(readFileSync(join(retained,'approved.json'),'utf8'));
+  const {log}=JSON.parse(readFileSync(join(retained,'log.json'),'utf8'));
+  const roots=approved.documents.roots;delete approved.documents.roots;
+  const body={approvedSha256:hash(approved),seq:0,prev:null,log,documents:{roots}},head=hash(body);
+  write(join(retained,'approved.json'),approved);write(join(retained,'log.json'),{...body,digest:head});
+  await expect(physicalTrialGrant(site,run,head,bindings)).rejects.toThrow('trial-head-conflict');
+});
+
+it('requires the first backup and the hub delivery producer before backup B',async()=>{
+  const {replay,site}=await fixture('restore'),state=replay();
+  const c=state.children.find(row=>row.target===machine && row.verb==='db:backup-b')!;
+  const prior=state.children.find(row=>row.target===machine && row.verb==='db:backup-a')!.result!.pin!;
+  const source={machine:hub,ref:{from:{run,action:d,slot:`observe-${'9'.repeat(32)}`},artifact:{name:'delivery.json',sha256:d,bytes:1}}};
+  const pin={machine,ref:{...source.ref,from:{run,action:hash('transfer'),slot:'in'}}};
+  const bound={...state,producers:[...state.producers,source,pin],transfers:[{kind:'transfer' as const,parent:c.parent,source,pin}]};
+  expect(()=>authority.requireDeliveryInputs(bound,site,c.parent,pin.ref,prior.ref)).not.toThrow();
+  expect(()=>authority.requireDeliveryInputs(bound,site,c.parent,pin.ref,{...prior.ref,from:source.ref.from})).toThrow('trial-backup-origin');
+  expect(()=>authority.requireDeliveryInputs(bound,site,c.parent,source.ref,prior.ref)).toThrow('trial-delivery-origin');
+  expect(()=>authority.requireDeliveryInputs({...bound,transfers:[]},site,c.parent,pin.ref)).toThrow('trial-delivery-origin');
+});
+
+it('refuses the wrong deployment policy even when the move policy matches',async()=>{
+  const {site,head,bindings}=await fixture();
+  Object.assign(fake.snapshot,{deployPolicySha256:hash('changed')});
+  await expect(physicalTrialGrant(site,run,head,bindings)).rejects.toThrow('trial-snapshot-policy');
+});
+
+it('authenticates the retirement skip, claim and independent observation at first inventory',async()=>{
+  const {site,head,bindings,scenario,spec,ports,write,directory}=await fixture('restore');
+  const {record}=await physicalTrialGrant(site,run,head,bindings);
+  const c=record.state.children.find(row=>row.target===machine && row.verb==='db:inventory')!;
+  const completed=record.state.children.find(row=>row.target===machine && row.verb==='catalog:retire')!;
+  const request=(row:typeof c):Request=>({version:1,role:'act',step:row.step,verb:row.verb,run,action:row.action,parent:row.parent,target:machine,
+    nonce:row.nonce,revision:row.revision,ordinal:row.ordinal,intentAt:row.intentAt,workerSha256:row.worker,specSha256:record.state.specSha256,
+    inputsSha256:row.inputsSha256,input:{name:'spec.json',sha256:record.state.specSha256,bytes:encoded(spec).length}});
+  const q=request(completed),action=q.action,act=join(directory,action,'act');
+  const result=scenario.log.journal[completed.revision].event;
+  if(result.kind!=='result'||!result.pin||!result.observation||!completed.document)throw Error('retirement');
+  const skip={version:1,verb:'catalog:retire',mode:'skip'},output={version:1,run,action,inputsSha256:q.inputsSha256,mode:'skip'};
+  write(join(directory,completed.document.ref.from.action,'inputs/inputs.json'),skip);
+  write(join(act,'request.json'),q);write(join(act,'retirement.json'),output);
+  result.pin.ref.artifact={name:'retirement.json',sha256:hash(output),bytes:encoded(output).length};
+  const facts={run,parent:q.parent,step:q.step,verb:q.verb,revision:q.revision,ordinal:q.ordinal,inputsSha256:q.inputsSha256,outputSha256:hash(output)};
+  const claim=join(act,'claim.json');write(claim,Buffer.from(canonicalJson({...facts,specSha256:q.specSha256})+'\n'));
+  const nonce=id(123),slot=`observe-${nonce.replaceAll('-','')}`,observed={request:{...q,role:'observe',nonce},boot:'fixture',facts};
+  write(join(directory,action,slot,'observation.json'),observed);
+  result.observation={from:{run,action,slot},artifact:{name:'observation.json',sha256:hash(observed),bytes:encoded(observed).length}};
+  const state=replayMigration({...scenario.log,revision:c.revision,journal:scenario.log.journal.slice(0,c.revision)},spec,ports);
+  const bound=sitePreparation({...record,state,current:async()=>state},die);
+  const inventory=()=>withTrialRecord(state,async()=>retiredInventoryFromProof(site,await bound.retirementProof(site,request(c))));
+  await expect(inventory()).resolves.toBeUndefined();
+  write(claim,Buffer.from('changed'));
+  await expect(inventory()).rejects.toThrow('inventory-incomplete');
+});
+
+it.each(['db:backup-a','db:backup-b'] as const)('requires the matching inventory and stopped writer coverage at %s',async verb=>{
+  const {site,head,bindings,scenario,spec,ports,write,directory}=await fixture('restore');
+  const {record}=await physicalTrialGrant(site,run,head,bindings);
+  const {children}=record.state,child=children.find(c=>c.target===machine && c.verb===verb)!;
+  const stores=[join(site.root,'spider.db')],paths=[join(site.root,'roam/journal.db')];
+  function publish(name:string,producer:string,sample:number,value:unknown){
+    const row=children.find(c=>c.target===machine && c.verb===producer && c.sample===sample)!;
+    const result=scenario.log.journal[row.revision].event;
+    if(result.kind!=='result'||!result.pin)throw Error('producer');
+    write(join(directory,row.action,'act',name),value);
+    result.pin.ref.artifact={name,sha256:hash(value),bytes:encoded(value).length};return result.pin.ref;
+  }
+  publish('settlement.json','db:settle',0,{formerWriters:{machine,stores,state:paths,transcripts:[]}});
+  const sample=verb==='db:backup-a'?0:1;
+  const body={sources:{version:1,machine,globalRoot:site.root,projects:[],repos:[],additional:[],transcriptRoots:[site.root]},stores,state:paths,replyBytes:1};
+  const pin=publish('inventory.json','db:inventory',sample,{...body,digest:hash(body)});
+  function read(ref:Pin['ref']){
+    const state=replayMigration({...scenario.log,revision:child.revision,journal:scenario.log.journal.slice(0,child.revision)},spec,ports);
+    return withTrialRecord(state,()=>sitePreparation({...record,state,current:async()=>state},die).readInventory(site,ref));
+  }
+  await expect(read(pin)).resolves.toMatchObject({stores});
+  await expect(read({...pin,from:{...pin.from,action:d}})).rejects.toThrow('trial-inventory-origin');
+  const more={...body,stores:[...stores,join(site.root,'other.db')]};
+  await expect(read(publish('inventory.json','db:inventory',sample,{...more,digest:hash(more)}))).rejects.toThrow('trial-uncovered-store');
+});
+
 it('opens the retained grant without opening the catalog before the list child',async()=>{
   const open=vi.spyOn(diagnostic,'openDiagnosticSnapshot').mockImplementation(()=>{throw Error('catalog-before-list');});
   try {
@@ -266,6 +390,12 @@ it('opens the retained grant without opening the catalog before the list child',
     const source=boundJobSource(site,run,bindings);
     const grant=await source.trial(site,run);
     expect(grant.approved.run).toBe(run);
+    await withTrialWorker(site,grant,async worker=>{
+      const providers=worker.providers();
+      for(const verb of ['db:list','db:settle','catalog:retire','db:inventory'] as const){
+        expect(providers.has(verb)).toBe(true);
+      }
+    });
     expect(open).not.toHaveBeenCalled();
   } finally {open.mockRestore();}
 });
@@ -278,6 +408,10 @@ it('refreshes the empty-site permit, refuses a stale head, and persists revocati
   fake.blocked=true;await expect(refresh()).rejects.toThrow();fake.blocked=false;
   fake.scan.unknown=1;await expect(refresh()).rejects.toThrow();fake.scan.unknown=0;
   const marker=artifactPath(site,run,from.action,'act','stop-revoked.json');
+  const former=vi.spyOn(writerSources,'formerWritersIndependent').mockRejectedValueOnce(Error('former-missing'));
+  onTestFinished(()=>former.mockRestore());
+  await expect(handlers.revoke(site,q('revoke'),{head})).rejects.toThrow('former-missing');
+  expect(()=>readFileSync(marker)).toThrow();
   expect(await handlers.revoke(site,q('revoke'),{head})).toEqual({revoked:true});
   const bytes=readFileSync(marker);
   await handlers.revoke(site,q('revoke'),{head});expect(readFileSync(marker)).toEqual(bytes);
@@ -346,7 +480,7 @@ it('refuses legacy settlement before opening the held store without scoped grant
   writeFileSync(join(directory,q.action,'inputs/inputs.json'),input,{mode:0o600});
   await withTrialWorker(site,grant,async worker=>{
     const provider=worker.providers().get('db:settle')!;
-    await expect(provider.act(site,q)).rejects.toThrow('trial-scoped-settlement-unavailable');
+    await expect(provider.act(site,q)).rejects.toThrow('invalid-input');
     expect(fake.scans).toBe(0);expect(readFileSync(file+'-wal')).toHaveLength(0);
   });
 });

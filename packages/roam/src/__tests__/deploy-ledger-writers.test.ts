@@ -1,15 +1,23 @@
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { processStartIdentity } from '@spider/herdr/jobs/handoff';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openSqliteRaw } from '@spider/db-core';
 import { expect, it, onTestFinished } from 'vitest';
 import type { SessionId, TerminalAddress } from '@spider/herdr/contracts';
-import { deployFakes } from './deploy-fakes';
+import { deployFakes, fixtureBuild } from './deploy-fakes';
+import { trialJournal } from './deploy-ledger-journal-fixture';
+import { withMigrationRecord } from '../deploy-ledger-grant';
+import { migrationOrdinal, replayMigration, type MigrationPorts, type MigrationSpec } from '../fleet-migration';
+import { workerPins, type FleetSpec } from '../fleet-record';
+import { artifactPath, canonicalJson, encodeRequest, type Request } from '../deploy-wire';
 import type { ProcessSnapshot, RosterProcess } from '../deploy-processes';
 import type { Session } from '../deploy-wire';
 import { darwinDescriptors, darwinListeners, linuxDescriptors, linuxListeners } from '../deploy-ledger-descriptors';
-import { formerWriters, requireWriterCoverage, observeLedgerWriters, readLedgerEvidence, type LedgerEvidence, type WriterIO } from '../deploy-ledger-writers';
+import { authenticatedPreparationStep, excludePreSettlementWriters, formerWriters, formerWritersIndependent, requireWriterCoverage, observeLedgerWriters, readLedgerEvidence, type LedgerEvidence, type WriterIO } from '../deploy-ledger-writers';
 import { bindLedgerWriterExclusion } from '../deploy-ledger-prepare';
+import { bindRetirementWriterExclusion } from '../deploy-trial-worker';
 
 const digest = 'a'.repeat(64), db = '/synthetic/spider.db', endpoint = '/synthetic/agent/intercom/broker.sock';
 function fixture() {
@@ -56,6 +64,103 @@ function fixture() {
   }
   return { site, evidence, io, owner, broker, processRow, handles, snap, inventory, scan: () => observeLedgerWriters(site, saved, inventory, io) };
 }
+
+it('discovers former writers without opening even an unsettled catalog',async()=>{
+  const f=fixture(),root=mkdtempSync(join(tmpdir(),'independent-writers-'));onTestFinished(()=>rmSync(root,{recursive:true,force:true}));
+  const roam=join(root,'roam'),agent=join(root,'agent');mkdirSync(roam,{mode:0o700});mkdirSync(agent,{mode:0o700});
+  const catalog=join(root,'spider.db'),journal=join(roam,'journal.db');
+  writeFileSync(catalog,'not sqlite',{mode:0o600});writeFileSync(`${catalog}-wal`,'',{mode:0o600});writeFileSync(`${catalog}-shm`,'',{mode:0o600});
+  writeFileSync(journal,'not sqlite',{mode:0o600});
+  const site={...f.site,root,agentDir:agent};
+  await expect(formerWritersIndependent(site,[root])).resolves.toMatchObject({machine:site.machine,stores:[catalog],state:[journal]});
+  await expect(formerWriters(site,[root])).rejects.toThrow();
+});
+
+it('excludes stray holders and uninhibited restarters before settlement, then closes inventory coverage',async()=>{
+  const f=fixture(),root=mkdtempSync(join(tmpdir(),'pre-writers-'));onTestFinished(()=>rmSync(root,{recursive:true,force:true}));
+  const roam=join(root,'roam'),agent=join(root,'agent'),dir=join(root,'work','.spider');
+  mkdirSync(roam,{recursive:true});mkdirSync(agent);mkdirSync(dir,{recursive:true});
+  const global=join(root,'spider.db'),journal=join(roam,'journal.db'),stray=join(dir,'stray.db');
+  for (const file of [global,journal,stray]) writeFileSync(file,'fixture',{mode:0o600});
+  const site={...f.site,root,agentDir:agent},q={run:'run',action:digest,role:'act',verb:'db:settle',step:'prepare',target:site.machine} as Request;
+  const former={machine:site.machine,stores:[global,stray],state:[journal],transcripts:[]};
+  let held=false,inhibited=true,incomplete=false,ownerBirth:string|null=null,holderPid=555;const scanned:string[][]=[];
+  const io={async former(){return former;},async roster(){return {owners:[{session:'saved',pid:71,birth:'old'}],stopped:['saved']};},
+    async probe(pid:number){return pid===71?(ownerBirth?{birth:ownerBirth}:null):{birth:'step'};},async step(){return {pid:99,birth:'step'};},
+    async restarters(){return inhibited?{strictness:'migration' as const,ok:true as const}:{strictness:'migration' as const,ok:false as const,reason:'unsafe'};},
+    holders(paths:readonly string[]){scanned.push([...paths]);return Object.assign(new Map(held?[[stray,[holderPid]]]:[]),{fallbackProcesses:incomplete?1:0});}};
+  expect(await excludePreSettlementWriters(site,q,[root],[],io)).toEqual(former);
+  expect(scanned[0]).toContain(stray);
+  held=true;await expect(excludePreSettlementWriters(site,q,[root],[],io)).rejects.toThrow('ledger-writer-incomplete');
+  holderPid=99;await expect(excludePreSettlementWriters(site,q,[root],[],io)).resolves.toEqual(former);
+  await expect(excludePreSettlementWriters(site,{...q,verb:'catalog:retire'},[root],[],io)).rejects.toThrow('ledger-writer-incomplete');held=false;
+  ownerBirth='old';await expect(excludePreSettlementWriters(site,q,[root],[],io)).rejects.toThrow('ledger-writer-incomplete');
+  ownerBirth='reused';await expect(excludePreSettlementWriters(site,q,[root],[],io)).resolves.toEqual(former);ownerBirth=null;
+  incomplete=true;await expect(excludePreSettlementWriters(site,q,[root],[],io)).rejects.toThrow('ledger-writer-incomplete');incomplete=false;
+  inhibited=false;await expect(excludePreSettlementWriters(site,q,[root],[],io)).rejects.toThrow('migration-restarters-required');
+  const inventory={...f.inventory,sources:{...f.inventory.sources,machine:site.machine,globalRoot:root,transcriptRoots:[]},stores:[global],state:[journal]};
+  expect(()=>requireWriterCoverage(site,inventory,former)).toThrow('ledger-writer-incomplete');
+});
+
+it('uses the independent writer exclusion for retirement including commit',async()=>{
+  const f=fixture(),calls:string[]=[];
+  const q={run:'run',action:digest,role:'act',verb:'catalog:retire',step:'prepare',target:f.site.machine} as Request;
+  const exclude=bindRetirementWriterExclusion(f.site,{async exclusion(site,request,paths){
+    expect(site).toEqual(f.site);expect(request).toEqual(q);expect(paths).toEqual([]);calls.push('independent');
+    return {machine:site.machine,stores:[],state:[],transcripts:[]};
+  }});
+  await exclude(f.site,q,'check');await exclude(f.site,q,'commit');expect(calls).toEqual(['independent','independent']);
+  await expect(bindRetirementWriterExclusion(f.site,undefined)(f.site,q,'commit')).rejects.toThrow();
+});
+
+function retirementGrant(f:ReturnType<typeof fixture>) {
+  const uuid=(n:number)=>`00000000-0000-4000-8000-${String(n).padStart(12,'0')}`;
+  const sha=(v:unknown)=>createHash('sha256').update(canonicalJson(v)).digest('hex');
+  const bytes=(v:unknown)=>Buffer.from(canonicalJson(v));
+  const hash=(v:Buffer)=>createHash('sha256').update(v).digest('hex');
+  const machines=Array.from({length:8},(_,n)=>uuid(n+1)), run=uuid(20), attempt=uuid(21), hub=machines[0], target=f.site.machine;
+  const workers=Object.fromEntries(machines.map(id=>[id,sha(id)])), d=sha('release');
+  const expected=bytes([{kind:'absent-registration'}]), protect=Buffer.alloc(0);
+  const scope={cohort:machines.map((id,i)=>({id,core:`core-${i}`})),limits:Object.fromEntries(machines.map(id=>[id,{partBytes:1,planBytes:1}])),
+    release:d,old:workers,helper:d,policy:d,window:{start:1000,end:Number.MAX_SAFE_INTEGER},retire:{[target]:{expectSha256:hash(expected),protectSha256:hash(protect),
+      counts:{absent:1,stub:0,legacy:0,staleBinding:0,orphanBinding:0}}}};
+  const base:FleetSpec={version:2,run,hub,machines,readyAt:1000,archiveSha256:d,releaseSha256:d,schema:15,runtime:'node',...workerPins(run,workers),
+    build:fixtureBuild,homes:[],rosterSha256:d,scopeSha256:d,authoritySha256:d,settings:workers,drainBudgetMs:120000};
+  const spec:MigrationSpec={...base,version:3,generations:Object.fromEntries(machines.map(id=>[id,1])),cutPin:{attempt,sha256:d,bytes:42},
+    cut:{id:'ledger-v15',mode:'trial',attempt,approval:d,scope:sha(scope),release:d,old:workers,helper:d,policy:d,window:scope.window,environment:'isolated'}};
+  const files=new Map<string,Buffer>();
+  const ref=(name:string,content:Buffer,slot:string,action:string)=>({artifact:{name,sha256:hash(content),bytes:content.length},from:{run,action,slot}});
+  const er=ref('expect.json',expected,'in',sha('expect')),pr=ref('protect.txt',protect,'in',sha('protect'));
+  files.set(canonicalJson(er),expected);files.set(canonicalJson(pr),protect);
+  const auth={scope:()=>scope,read:(_spec:unknown,_target:string,pin:unknown)=>{const b=files.get(canonicalJson(pin));if(!b)throw Error('missing');return b;}};
+  const ports:MigrationPorts={actionId:(parent,machine,verb,inputSha256,ordinal)=>sha({parent,machine,verb,inputSha256,ordinal}),verify:()=>true,beforeIntent:async()=>true,retirement:auth};
+  const journal=trialJournal(spec,ports);journal.stop();const parent=journal.begin('prepare');
+  const document={version:1,verb:'db:settle',inventory:er},body=bytes(document);
+  const input={machine:target,ref:ref('inputs.json',body,'inputs',sha('input'))};files.set(canonicalJson(input.ref),body);
+  const verb='db:settle' as const,ordinal=migrationOrdinal('prepare',verb,0),action=ports.actionId(parent,target,verb,journal.log.specSha256,ordinal);
+  journal.add({kind:'inputs',parent,verb,pin:input});
+  journal.add({kind:'reserve',parent,target,verb,step:'prepare',input,inputsSha256:input.ref.artifact.sha256,sample:0,ordinal,action});
+  journal.add({kind:'child',action});
+  const state=replayMigration(journal.log,spec,ports),child=state.children.find(c=>c.action===action)!;
+  const q:Request={version:1,run,target,parent,step:'prepare',verb,action,ordinal,role:'act',revision:child.revision,nonce:child.nonce,
+    intentAt:child.intentAt,inputsSha256:child.inputsSha256,workerSha256:child.worker,specSha256:journal.log.specSha256,
+    input:{name:'spec.json',sha256:journal.log.specSha256,bytes:bytes(spec).length}};
+  const dir=mkdtempSync(join(tmpdir(),'retire-writer-'));onTestFinished(()=>rmSync(dir,{recursive:true,force:true}));
+  f.site.runDir=dir;
+  const birth=processStartIdentity(process.pid)!;
+  for(const [slot,name,content] of [['act','request.json',encodeRequest(q)],['act','started.json',bytes({pid:process.pid,birth})],['inputs','inputs.json',body]] as const) {
+    const path=artifactPath(f.site,run,action,slot,name);mkdirSync(join(path,'..'),{recursive:true,mode:0o700});writeFileSync(path,content,{mode:0o600});
+  }
+  return {q,birth,log:journal.log,spec,ports};
+}
+
+it('recognizes only the worker authenticated by the child intent and birth', async () => {
+  const f=fixture(), grant=retirementGrant(f);
+  await expect(withMigrationRecord(grant.log,grant.spec,grant.ports,async()=>authenticatedPreparationStep(f.site,grant.q)))
+    .resolves.toEqual({pid:process.pid,birth:grant.birth});
+  await expect(withMigrationRecord(grant.log,grant.spec,grant.ports,async()=>authenticatedPreparationStep(f.site,{...grant.q,action:'f'.repeat(64)})))
+    .rejects.toThrow();
+});
 
 it("another live Pi is not this broker's owner", async () => {
   const f = fixture(); f.owner(10); f.broker(11);

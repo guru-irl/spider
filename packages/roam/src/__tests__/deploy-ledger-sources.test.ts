@@ -5,8 +5,10 @@ import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import { openSqliteRaw } from "@spider/db-core";
 import { deployFakes } from "./deploy-fakes";
-import { canonicalJson } from "../deploy-wire";
-import { discoverEnrolledSources, discoverSources, inventoryEvidence, type DiscoveryScope } from "../deploy-ledger-sources";
+import { canonicalJson, type Request } from "../deploy-wire";
+import { bindPreparationPorts, publishSettlementList, readJournaledSettlementList, type PreparationJoinPorts, type SettlementBinding } from '../deploy-ledger-prepare';
+import type { MigrationState } from '../fleet-migration';
+import { discoverEnrolledSources, discoverSources, inventoryEvidence, listSettlementStores, globalSettlementStores, type DiscoveryScope } from "../deploy-ledger-sources";
 
 const MACHINE = "00000000-0000-4000-8000-000000000002";
 function fixture(registerCleanup:(close:()=>void)=>void = onTestFinished) {
@@ -34,12 +36,68 @@ function fixture(registerCleanup:(close:()=>void)=>void = onTestFinished) {
   return {base,root,agentDir,catalog,site,scope};
 }
 
+it('lists present candidates and reports absent registrations without opening candidates',()=>{
+  const f=fixture(), missing=join(f.base,'missing','project.db'), orphan=join(f.base,'unregistered.db');
+  const catalog=openSqliteRaw(f.catalog);
+  catalog.prepare('INSERT INTO roam_store_links VALUES (?,?,?)').run('worktree:old',missing,'private');catalog.close();
+  writeFileSync(orphan,'not opened');
+  const listing=listSettlementStores(f.site,f.scope);
+  expect(listing.absent).toContain(missing);
+  expect(listing.stores).toContain(orphan);
+  expect(listing.stores).not.toContain(missing);
+  expect(listing.stores).not.toContain(f.catalog);
+  expect(globalSettlementStores(f.site,f.scope)).toEqual([f.catalog,join(f.root,'roam','journal.db')].sort());
+});
+
+it('settles only the retained producer-bound list without opening the catalog',async()=>{
+  const f=fixture(),store=join(f.base,'project.db'),db=openSqliteRaw(store);db.exec('CREATE TABLE fixture(id INTEGER)');db.close();chmodSync(store,0o600);
+  const list=listSettlementStores(f.site,f.scope),run='00000000-0000-4000-8000-000000000100',parent=createHash('sha256').update('parent').digest('hex');
+  const action=createHash('sha256').update('list').digest('hex'),slot=join(f.site.runDir,run,action,'act');mkdirSync(slot,{recursive:true,mode:0o700});
+  const artifact=await publishSettlementList(f.site,{run,action,slot:'act'},list),ref={artifact,from:{run,action,slot:'act'}};
+  const spec={run},specSha256=createHash('sha256').update(canonicalJson(spec)).digest('hex');
+  const q={run,parent,target:f.site.machine,specSha256,action:createHash('sha256').update('settle').digest('hex')} as Request;
+  const state={spec,specSha256,children:[{action,parent,target:f.site.machine,verb:'db:list',sample:0,
+    result:{outcome:'success',pin:{machine:f.site.machine,ref},observation:{from:{run,action,slot:`observe-${'a'.repeat(32)}`},artifact:{name:'observation.json',sha256:'0'.repeat(64),bytes:0}}}}]} as unknown as MigrationState;
+  const former={machine:f.site.machine,stores:[join(f.root,'spider.db')],state:[join(f.root,'roam','journal.db')],transcripts:[]};
+  let clean:readonly string[]=[];
+  const settlement:SettlementBinding={deps:{holders:()=>new Map()},exclusion:async()=>{},
+    early:{exclusion:async()=>former,readList:async(site,request,pin)=>readJournaledSettlementList(site,request,pin,state),
+      readPreSettlementWriters:async()=>former,readFirstInventory:async()=>{throw Error('unused');}},
+    publish:async(_site,_at,result)=>{clean=result.clean;return {name:'settlement.json',bytes:0,sha256:'0'.repeat(64)};}};
+  const joined=bindPreparationPorts({approvedScope:async()=>{throw Error('scope-must-not-be-read');},settlement} as unknown as PreparationJoinPorts);
+  const original=nodeFs.openSync;let catalogOpens=0;
+  const spy=vi.spyOn(nodeFs,'openSync').mockImplementation(((path:nodeFs.PathLike,flags:unknown,mode?:unknown)=>{
+    if (String(path)===f.catalog) {catalogOpens++;throw Error('catalog-opened');}
+    return original(path,flags as never,mode as never);
+  }) as typeof nodeFs.openSync);
+  syncBuiltinESMExports();onTestFinished(()=>{spy.mockRestore();syncBuiltinESMExports();});
+  await expect(joined.settleScoped!(f.site,q,{version:1,verb:'db:settle',scope:'stores',input:ref},{run,action:q.action,slot:'act'})).resolves.toBeDefined();
+  expect(clean).toEqual([store]);expect(catalogOpens).toBe(0);
+  const wrongDigest={...ref,artifact:{...ref.artifact,sha256:'f'.repeat(64)}};
+  const wrongProducer={...ref,from:{...ref.from,action:'f'.repeat(64)}};
+  for (const bad of [wrongDigest,wrongProducer])
+    await expect(joined.settleScoped!(f.site,q,{version:1,verb:'db:settle',scope:'stores',input:bad},{run,action:q.action,slot:'act'})).rejects.toThrow();
+  expect(catalogOpens).toBe(0);
+});
+
+it('refuses to list from a catalog that is not yet sidecar-free',()=>{
+  const f=fixture();writeFileSync(`${f.catalog}-wal`,'');writeFileSync(`${f.catalog}-shm`,'');
+  expect(()=>listSettlementStores(f.site,f.scope)).toThrow('inventory-incomplete');
+});
+
 it("missing former writer blocks planning", async () => {
   const f = fixture();
   const missing = join(f.base,"retired","project.db");
   await expect(discoverSources(f.site,{...f.scope,formerWriters:[{path:missing,scope:"worktree"}]})).rejects.toThrow("inventory-incomplete");
   const valid = await discoverSources(f.site,f.scope);
   expect(valid.stores).toEqual([f.catalog]);
+});
+
+it('accepts a structurally valid but empty post-retirement catalog',async()=>{
+  const f=fixture(), journal=openSqliteRaw(join(f.root,'roam','journal.db'));
+  journal.exec('CREATE TABLE roam_operations(result_json TEXT);CREATE TABLE roam_operation_actions(result_json TEXT)');journal.close();
+  chmodSync(f.catalog,0o600);chmodSync(join(f.root,'roam','journal.db'),0o600);
+  await expect(discoverEnrolledSources(f.site,f.scope)).resolves.toMatchObject({stores:[f.catalog]});
 });
 
 it("requires independent former-writer coverage before returning an enrolled inventory", async () => {

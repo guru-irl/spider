@@ -1,3 +1,4 @@
+import {runSelectRetire} from './deploy-select';
 import { snapshotRefusal } from './deploy-hub-enrollment';
 import { driveTrial, type TrialOwnerIO } from "./deploy-trial-compose";
 import { isDeepStrictEqual } from "node:util";
@@ -206,7 +207,7 @@ export async function runDeploy(root:string,args:readonly string[],io:IO,ports:D
     if(!protectFile || !outDir || ![protectFile,outDir].every(file=>isAbsolute(file) && resolve(file)===file && !/[\x00-\x1f\x7f]/.test(file))){
       io.err('Invalid deploy arguments.\n');return 2;
     }
-    io.err('trial-selection-unavailable\n');return 1;
+    return runSelectRetire({root,protectFile,outDir},io);
   }
   if (args.length === 2 && args[0] === "--status" && isMachineId(args[1])) {
     const id = args[1], dir = join(root,"roam","deploy","runs",id);

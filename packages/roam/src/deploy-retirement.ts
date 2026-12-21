@@ -1,10 +1,12 @@
 import { createHash } from "node:crypto";
+import { join } from 'node:path';
 import type { MachineId } from "@spider/db-core/roam/types";
 import { artifactPath, canonicalJson, encodeRequest, isArtifact, parseRequest, strictFleetJson, type Artifact, type Provider, type Request, type Site } from "./deploy-wire";
 import { privateBytes, publishEvidence } from "./fleet-observe";
 import { effectDigest } from "./fleet-evidence";
 import { readAdmission } from "./deploy-admission";
-import { RETIRE_AUDIT_LIMIT, retireStores, verifyRetireAudit, type RetireAuthorization } from "./store-retire";
+import { RETIRE_AUDIT_LIMIT, retireStores, verifyRetireAudit, type RetireAuthorization, type RetireHolderPort } from "./store-retire";
+import { planSettlement } from './store-settle';
 import { validMigrationSpec } from "./fleet-migration";
 import { parseScopeDocument, type RetireScope, type ScopeDocument } from "./deploy-cut-approval";
 import type { InhibitionJournal as Ref } from "./deploy-inhibit";
@@ -82,8 +84,9 @@ export function readRetireAudit(site:Site,q:Request,audit:RetirementAudit):Buffe
 }
 export type RetirementProviderPorts = {
   scope(site:Site,q:Request):Promise<ScopeDocument>;
-  exclusion(site:Site,q:Request):Promise<void>;
+  exclusion(site:Site,q:Request,phase:"check"|"commit"):Promise<void>;
   now():number;
+  holders?:RetireHolderPort;
 };
 
 export type RetirementResult = {version:1;run:string;action:string;inputsSha256:string;mode:"skip"} |
@@ -96,6 +99,10 @@ function save(site:Site,q:Request,name:string,data:Buffer):Artifact {
 function resultFacts(q:Request,artifact:Artifact) {
   return {run:q.run,parent:q.parent,step:q.step,verb:q.verb,revision:q.revision,ordinal:q.ordinal,
     inputsSha256:q.inputsSha256,outputSha256:artifact.sha256,specSha256:q.specSha256};
+}
+function requireColdCatalog(site:Site):void {
+  const entries=planSettlement([join(site.root,'spider.db')],{holders:()=>new Map()}).entries;
+  insist(entries.length===1 && entries[0].kind==='clean');
 }
 function auditAuthorization(site:Site,q:Request,approved:RetireScope):RetireAuthorization {
   insist(q.inputsSha256);
@@ -131,8 +138,8 @@ export function retirementProvider(ports:RetirementProviderPorts):Provider {
     };
     return {input,unchanged};
   }
-  async function exclude(site:Site,q:Request,unchanged:()=>Promise<void>) {
-    await ports.exclusion({...site},structuredClone(q));await unchanged();
+  async function exclude(site:Site,q:Request,unchanged:()=>Promise<void>,phase:"check"|"commit"="check") {
+    await ports.exclusion({...site},structuredClone(q),phase);await unchanged();
   }
   return {
     async act(site,q) {
@@ -147,10 +154,10 @@ export function retirementProvider(ports:RetirementProviderPorts):Provider {
       else {
         const authorization=auditAuthorization(site,q,input.approved);
         const options={root:site.root,expectFile:artifactPath(site,input.expect.from.run,input.expect.from.action,input.expect.from.slot,input.expect.artifact.name),
-          protectFile:artifactPath(site,input.protect.from.run,input.protect.from.action,input.protect.from.slot,input.protect.artifact.name),authorization};
+          protectFile:artifactPath(site,input.protect.from.run,input.protect.from.action,input.protect.from.slot,input.protect.artifact.name),authorization,holders:ports.holders};
         const preview=await retireStores(options);
         await exclude(site,q,unchanged);
-        const done=await retireStores({...options,confirm:preview.digest,beforeCommit:()=>exclude(site,q,unchanged)});
+        const done=await retireStores({...options,confirm:preview.digest,beforeCommit:()=>exclude(site,q,unchanged,"commit")});
         insist(done.audit===artifactPath(site,q.run,q.action,"act","retire-audit.json") && verifyRetireAudit(site.root,authorization)==="committed");
         await exclude(site,q,unchanged);
         const audit=bindRetireAudit(site,q);
@@ -158,6 +165,7 @@ export function retirementProvider(ports:RetirementProviderPorts):Provider {
         extras=[...audit.parts];
       }
       await unchanged();
+      requireColdCatalog(site);
       const output=save(site,q,"retirement.json",Buffer.from(canonicalJson(result))), facts=resultFacts(q,output);
       const claim=save(site,q,"claim.json",Buffer.from(canonicalJson(facts)+"\n"));
       insist(claim.sha256===effectDigest(facts));
@@ -183,12 +191,13 @@ export function retirementProvider(ports:RetirementProviderPorts):Provider {
           verifyRetireAudit(site.root,auditAuthorization(site,q,input.approved))==="committed");
       }
       await exclude(site,q,unchanged);
+      requireColdCatalog(site);
       const artifact={name:"retirement.json",sha256:hash(data),bytes:data.length}, facts=resultFacts(q,artifact);
       return {action:q.action,target:site.machine,at:ports.now(),job:nonce,digest:effectDigest(facts),facts};
     },
   };
 }
-/** Call after the cohort stop and writer exclusion, before database settlement. */
+/** Run after store settlement and before the first inventory. */
 export async function retireStep(site:MachineId,run:Driver,inputs:RetireStepInputs):Promise<Ref> {
   const doc=inputs===null ? {version:1,verb:"catalog:retire",mode:"skip"} :
     {version:1,verb:"catalog:retire",mode:"retire",expect:structuredClone(inputs.expect),protect:structuredClone(inputs.protect)};

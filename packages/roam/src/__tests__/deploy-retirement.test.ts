@@ -33,13 +33,14 @@ test("journal authorization binds the exact uploaded expect and protect bytes to
   expect(()=>verifyRetirementInputs(spec,machine,f.document,f.auth)).toThrow();
 });
 
-test("an expect file cannot authorize bindings without a trusted transcript index",()=>{
+test("an approved stale binding is verified at replay",()=>{
   const bindingBytes=bytes([{kind:"stale-binding"}]),bindingRef=ref("expect.json",bindingBytes,"in",h("a"));
   const approved={...retire,expectSha256:hash(bindingBytes),counts:{absent:0,stub:0,legacy:0,staleBinding:1,orphanBinding:0}};
   const scoped={...scope,retire:{[machine]:approved}},bound={...spec,cut:{scope:hash(bytes(scoped))}};
   const doc={version:1,verb:"catalog:retire",mode:"retire",expect:bindingRef,protect:protectRef},document=ref("inputs.json",bytes(doc),"inputs",h("c"));
   const files=new Map([[canonicalJson(document),bytes(doc)],[canonicalJson(bindingRef),bindingBytes],[canonicalJson(protectRef),protectBytes]]);
-  expect(()=>verifyRetirementInputs(bound,machine,document,{scope:()=>scoped,read:(_spec,_target,pin)=>files.get(canonicalJson(pin))!})).toThrow();
+  expect(verifyRetirementInputs(bound,machine,document,{scope:()=>scoped,read:(_spec,_target,pin)=>files.get(canonicalJson(pin))!}))
+    .toMatchObject({mode:"retire",approved});
 });
 
 test("an approved empty protect file remains a bound artifact",()=>{

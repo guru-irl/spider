@@ -1,8 +1,9 @@
+import {sitePreparation} from './deploy-site-preparation';
 import {noChangeHandler} from './deploy-site-no-change';
 import {dirname} from 'node:path';
 import {lstatSync} from 'node:fs';
 import {ledgerSources} from './deploy-ledger-managers';
-import {preStopScope,type IndependentWriters} from './deploy-trial-authority';
+import {preStopScope} from './deploy-trial-authority';
 import {journalWriterEnrollment,productionSiteFence,readTrialRoster,revokeSitePermits} from './deploy-ledger-site-evidence';
 import {verifyBackupSet} from './deploy-ledger-backup';
 import {requireMigrationQuiet} from './deploy-roster';
@@ -20,9 +21,8 @@ import {launchBindings,type LaunchIO} from './deploy-site-launch';
 import {requireSite,sha} from './deploy-site-physical';
 import type {TrialHandlers,TrialRequest,TrialInputs} from './deploy-wire';
 
-type Preparation=Omit<TrialWorkerIO['preparation'],'approvedScope'|'cold'>;
+type Preparation=Omit<TrialWorkerIO['preparation'],'approvedScope'|'cold'|'readInventory'|'settlement'|'retirementProof'>;
 export type SiteBindings={
-  former:IndependentWriters;
   ports(site:Site,run:string):MigrationPorts;
   triggers:TriggerIO;probe:ProbeIO;launch:LaunchIO;
   preparation(record:RetainedSite):{preparation:Preparation;pins:TrialWorkerIO['pins']};
@@ -33,7 +33,7 @@ export async function physicalTrialGrant(local:Site,run:string,expectedHead:stri
   const record=await retainedSite(local,run,{expectedHead,ports:bindings.ports(local,run)});
   const {state,current,discovery,approved,raw,ports,scope,sessions:enrolled,writers:authority}=record;
   const sources=siteSources(record,bindings.triggers),site={...local,[ledgerSources]:sources};
-  const basis=await preStopScope(record,bindings.former);
+  const basis=await preStopScope(record);
   const legacy=siteBootstrap(record,site,sources,basis,bindings.probe);
   const fence=siteFence(site,record,{basis,legacy:legacy.hooks},()=>{
     const {pause,inputs}=readTrialRoster(state,site),parent=pause.action;
@@ -65,7 +65,7 @@ export async function physicalTrialGrant(local:Site,run:string,expectedHead:stri
   const launch=launchBindings(record,site,sources,legacy,bindings.launch,observations);
   const grant:TrialGrant={approved,raw,ports,io:{sources,scope,current,roots:discovery.roots,authority,fence,inspect:legacy.inspect,enrolled,
     completeStage:q=>legacy.hooks.preflight(site,legacy.release,{run,action:q.action,slot:'act'}),
-    preparation:{...preparation,cold,backupPorts:{...preparation.backupPorts,cold},approvedScope:async()=>structuredClone(discovery)},pins,
+    preparation:{...preparation,...sitePreparation(record,cold),cold,backupPorts:{...preparation.backupPorts,cold},approvedScope:async()=>structuredClone(discovery)},pins,
     ...launch,observe:observations.observe,readFresh:observations.readFresh}};
   return {grant,record,site,legacy};
 }
@@ -136,6 +136,7 @@ export function siteHandlers(bindings:SiteBindings):Omit<TrialHandlers,'deliver'
       if(input.unchanged)await confirmNoChange(site,q.run,{head:input.head,action:input.unchanged});
       else {
         const record=await retained(site,q,input.head);
+        await preStopScope(record);
         await revokeSitePermits(record.state,site);await record.current();
       }
       return {revoked:true};

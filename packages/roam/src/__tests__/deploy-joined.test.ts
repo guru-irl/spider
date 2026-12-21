@@ -1,3 +1,12 @@
+import {trialInputDocument} from '../deploy-hub-install';
+import {bindJournalPreparation} from '../deploy-ledger-journal-bindings';
+import {prepareLedger} from '../deploy-ledger-prepare';
+import {parseScopeDocument} from '../deploy-cut-approval';
+import {recordIO} from '../fleet-record';
+import {migrationJournal} from '../fleet-migration';
+import {driverJournal} from '../fleet-driver-journal';
+import {snapshotDocuments,type EnrollmentPolicyPort} from '../deploy-hub-enrollment';
+import type {SnapshotFacts} from '../deploy-snapshot';
 import {createHash} from 'node:crypto';
 import {existsSync,mkdirSync,mkdtempSync,readFileSync,realpathSync,rmSync,writeFileSync} from 'node:fs';
 import {dirname,join} from 'node:path';
@@ -10,7 +19,7 @@ import {saveDeployApproval,retainedRunCut} from '../deploy-approve';
 import {describeCutScope,type Scope} from '../deploy-cut-approval';
 import {snapshotTrial,type TrialOwnerIO} from '../deploy-trial-compose';
 import {type OwnerDeployment} from '../deploy-compose';
-import {canonicalJson} from '../deploy-wire';
+import {canonicalJson,type Site} from '../deploy-wire';
 import {workerPins} from '../fleet-record';
 import {replayMigration,type MigrationPorts,type Pin} from '../fleet-migration';
 import {ChildPending,observeChild} from '../fleet-driver-journal';
@@ -40,7 +49,11 @@ vi.mock('../deploy-hub-stage',()=>({stageSite:async (_r:string,_o:unknown,m:stri
   checkedSiteStage:async (_r:string,_o:unknown,m:string)=>({ref:stage(m),generation:2})}));
 vi.mock('../deploy-route',async orig=>({...await orig<typeof import('../deploy-route')>(),snapshotSite:async()=>{os.steps.push('snapshot');},
   snapshotInputs:async()=>({snapshots:map(m=>({from:{run,action:'snapshot',slot:slot(m)},artifact:artifact('snapshot.json')})),
-    facts:map(m=>({rosterSha256:hash(m),settingsSha256:hash(m),homes:m===hub?[{machine:hub,sessionId:controller,owner:{pid:1,birth:'one'},epoch:1,role:'controller',build:'old'}]:[]}))})}));
+    facts:map(m=>{
+      const homes=m===hub?[{machine:hub,sessionId:controller,owner:{pid:1,birth:'one'},epoch:1,role:'controller',build:'old'}]:[];
+      const sessions=homes.map(home=>({home,core:'local',kind:'managed',launcher:'herdr-pane',uid:501,createdAt:1,boot:'test',terminal:'t',cwd:'/fixture',file:'/fixture/a',provider:'test',model:'test',thinking:'off'}));
+      return {rosterSha256:hash(sessions),settingsSha256:hash(m),homes,sessions};
+    })})}));
 const id=(i:number)=>`00000000-0000-4000-8000-${String(i).padStart(12,'0')}`;
 const machines=Array.from({length:8},(_,i)=>id(i+1)),hub=machines[0],run=id(10),controller=id(11);
 const hash=(v:unknown)=>createHash('sha256').update(canonicalJson(v)).digest('hex');
@@ -52,7 +65,7 @@ const stage=(m:string)=>({from:{run,action:'stage',slot:slot(m)},artifact:artifa
 test('launch and resume an ordered trial after a delayed child fails before a plan',async({onTestFinished})=>{
   const checkout=realpathSync(mkdtempSync(join(tmpdir(),'j-'))),root=join(checkout,'.spider','scratch','global'),base=join(root,'roam/deploy'),dir=join(base,'runs',run);
   const server=createServer();
-  onTestFinished(async()=>{vi.unstubAllEnvs();if(server.listening)await new Promise<void>(ok=>server.close(()=>ok()));rmSync(checkout,{recursive:true,force:true});});
+  onTestFinished(async()=>{vi.restoreAllMocks();vi.unstubAllEnvs();if(server.listening)await new Promise<void>(ok=>server.close(()=>ok()));rmSync(checkout,{recursive:true,force:true});});
   const put=(path:string,value:unknown)=>{mkdirSync(dirname(path),{mode:0o700,recursive:true});writeFileSync(path,canonicalJson(value),{mode:0o600,flag:'wx'});};
   vi.stubEnv('SPIDER_TEST_FIXTURE_CHECKOUT',checkout);
   for(const name of ['LAUNCHCTL','SYSTEMCTL']){
@@ -66,11 +79,23 @@ test('launch and resume an ordered trial after a delayed child fails before a pl
   put(join(root,'roam/machine.json'),{machineId:hub});put(join(root,'roam/config.json'),{enabled:true,role:'hub',machineId:hub,hubMachineId:hub,coreUnit:'fixture.service'});
   const peers=machines.slice(1).map((uuid,i)=>({uuid,core:`core-${i}`})),cohort=['a','b','c','d','e','f','g','h'];
   const sha=hash('archive'),window={start:0,end:Number.MAX_SAFE_INTEGER};
+  const roots={approved:[root],transcripts:[root],formerWriters:[],state:[]};
+  const managers={route:{coreId:'local',socket:os.socket},owner:{label:`com.spider.deploy.${run}`,pid:1,birth:"synthetic"},expected:[]};
+  const policy={v:2 as const,machines:map(()=>({reserveBytes:10,roots,shim:{path:'/loader',sha256:sha},managers:[{kind:'service',id:'fixture',owner:managers.owner,route:managers.route}]}))};
+  put(join(base,'cut-inputs',`${hash(policy)}.json`),policy);
   const scope:Scope={machines:[{uuid:hub,core:'local'},...peers].map(({uuid:id,core})=>({id,core,build:hash(id)})),controller,router:run,command:sha,successor:null,
-    helper:sha,policy:sha,release:sha,environment:'isolated',limits:map(()=>({partBytes:1000,planBytes:2000}))};
+    helper:sha,policy:hash(policy),release:sha,environment:'isolated',limits:map(()=>({partBytes:1000,planBytes:2000}))};
   const {scopeSha256,contextSha256,environment}=describeCutScope(scope,window),migration={window,scopeSha256,contextSha256,environment,mode:'trial' as const};
-  put(join(base,'cut-inputs',`${scopeSha256}.json`),scope);
-  const approval=await saveDeployApproval(root,{archiveSha256:sha,manifestSha256:sha,releaseSha256:sha,platformsSha256:sha,hub,controller,peers,cohort,operation:'trial',migration},()=>run);
+  const source=join(root,'scope.json'),file=join(root,'bundle.tgz');put(source,scope);
+  const flags=['--scope-sha256',scopeSha256,'--context-sha256',contextSha256,'--environment',environment,'--window-start','0','--window-end',String(window.end)];
+  let approval!:Awaited<ReturnType<typeof saveDeployApproval>>;
+  expect(await runDeploy(root,['--approve',file,'--decision','D1','--migration','ledger-v15','--mode','trial','--scope',source,...flags],{out:()=>{},err:()=>{}},{
+    async approveRelease(_file,_root,_io,opts){
+      expect(opts.migration).toEqual(migration);
+      approval=await saveDeployApproval(root,{archiveSha256:sha,manifestSha256:sha,releaseSha256:sha,platformsSha256:sha,hub,controller,peers,cohort,operation:'trial',migration:opts.migration},()=>run);
+      return approval;
+    },
+  })).toBe(0);
   const release={archiveSha256:sha,releaseSha256:sha,build:fixtureBuild.join('\n'),pi:'1.2.3',lockSha256:sha,readyAt:1,schema:15};
   let launches=0,effects=0;
   os.start=async()=>{
@@ -79,47 +104,97 @@ test('launch and resume an ordered trial after a delayed child fails before a pl
     const active=JSON.parse(readFileSync(join(base,'active.json'),'utf8'));
     put(join(dir,'owner.json'),{version:1,run,launch:active.launch,pid:1,birth:'synthetic'});
     const retained=retainedRunCut(root,approval);
-    const {spec}=await snapshotTrial(root,{approval,retained,release,pins:workerPins(run,map(hash))} as OwnerDeployment);
+    const site:Site={machine:hub,role:'hub',root,agentDir:root,runDir:join(base,'runs')};
+    const owner={approval,retained,release,pins:workerPins(run,map(hash)),sites:new Map([[hub,{core:'local',ctx:{site,stage:{node:{path:'/fixture/node'},workerSha256:hash(hub),archiveSha256:sha}}}]])} as unknown as OwnerDeployment;
+    const header=await snapshotTrial(root,owner),{spec}=header;
     expect(os.steps).toEqual([...Array(8).fill('stage'),...Array(8).fill('snapshot')]);
-    const ports:MigrationPorts={actionId:(parent,machine,verb,inputSha256,ordinal)=>hash({parent,machine,verb,inputSha256,ordinal}),verify:()=>true,beforeIntent:async()=>false,
+    const f:SnapshotFacts & {deployPolicySha256:string}={...header.facts![hub],managers,roots:{roots:roots.approved,transcriptRoots:roots.transcripts,formerWriters:[],state:[]},
+      installed:{packageDir:'/fixture/pkg',treeSha256:hash(hub),archiveSha256:sha,bundleSha256:sha,publishedSha256:sha,handler:{node:'/fixture/node',entry:'/fixture/handler',nodeSha256:sha,entrySha256:sha}},
+      readiness:{fixture:'/fixture/fixture',sha256:sha,inspection:sha,candidate:'/fixture/candidate',newShim:'/fixture/new',newShimSha256:sha},
+      shim:{mode:'active',path:'/loader',dev:'1',ino:'2',fileMode:384,sha256:sha},loader:'/loader',loaderSha256:sha,
+      activeBuild:release.build,activeCli:'/fixture/pkg/dist/roam/cli.mjs',activeSha256:sha,configSha256:sha,policySha256:sha,deployPolicySha256:hash(policy),
+      freeBytes:100,safetyBytes:10,priorGeneration:0,detachedPath:'/fixture',jobs:[{mode:'hub-v0',label:'com.spider.roam.hub-v0',definitionSha256:sha,node:'/fixture/node',path:'/bin',active:true,pid:12,birth:'linux:123'}]};
+    const policyPort:EnrollmentPolicyPort={parse:bytes=>JSON.parse(bytes.toString()),managers:()=>structuredClone(managers)};
+    const documents=(facts:SnapshotFacts)=>snapshotDocuments(root,owner,{...header,facts:{...header.facts,[hub]:facts}},async()=>({}),policyPort);
+    const ports:MigrationPorts={actionId:(parent,machine,verb,inputSha256,ordinal)=>hash({parent,machine,verb,inputSha256,ordinal}),verify:()=>true,beforeIntent:async(_,e)=>e.kind==='begin' && e.step==='restore',
       confirmedRevocations:(_,r)=>r.sites.map(s=>s.machine),retirement:{scope:()=>retained.scope,read:(_,__,ref)=>os.inputs.get(ref.artifact.sha256)!}};
-    const s=trialJournal(spec,ports);s.stop();const parent=s.begin('prepare'),lists=new Map<string,Pin['ref']>();
-    const durable:{verb:'db:settle'|'catalog:retire';pin:Pin}[]=[];
-    for(const [verb,sample] of [['db:settle',0],['db:list',0],['db:settle',1],['catalog:retire',0]] as const)for(const target of machines){
-      const doc=verb==='db:list'?{version:1,verb}:verb==='catalog:retire'?{version:1,verb,mode:'skip'}:sample?{version:1,verb,scope:'stores',input:lists.get(target)}:{version:1,verb,scope:'global'};
-      const data=Buffer.from(canonicalJson(doc)),input={machine:target,ref:{from:{run,action:hash([target,verb,sample]),slot:'inputs'},artifact:{name:'inputs.json',bytes:data.length,sha256:hash(doc)}}};
-      os.inputs.set(hash(doc),data);s.add({kind:'inputs',parent,verb,pin:input});s.child(parent,target,verb,sample);
-      const reserve=s.log.journal.at(-3)!.event,result=s.log.journal.at(-1)!.event;
-      if(reserve.kind!=='reserve'||result.kind!=='result'||!result.pin)throw Error('missing-result');
-      reserve.input=input;reserve.inputsSha256=hash(doc);
-      result.pin.ref.artifact.name=verb==='db:list'?'store-list.json':verb==='catalog:retire'?'retirement.json':'settlement.json';
-      if(verb==='db:list')lists.set(target,result.pin.ref);else durable.push({verb,pin:result.pin});
+    const s=trialJournal(spec,ports);
+    const read=documents(f);
+    const delivery=await read(site,s.log);
+    expect(delivery.approved).toEqual({managers,roots:f.roots,installed:f.installed,readiness:f.readiness,shim:f.shim});
+    delivery.approved.managers.route.socket='/substitute';
+    expect((await read(site,s.log)).approved.managers.route.socket).toBe(os.socket);
+    for(const change of [{loader:'/other',shim:{...f.shim,path:'/other'}},{deployPolicySha256:sha},{priorGeneration:1},{shim:{...f.shim,sha256:hash('other')}},
+      {installed:{...f.installed,treeSha256:sha}},{managers:{...managers,route:{...managers.route,socket:'/other'}}},
+      {roots:{...f.roots,roots:['/other']}}]){
+      await expect(async()=>documents({...f,...change})(site,s.log)).rejects.toThrow();
     }
-    const action=s.child(parent,hub,'db:inventory');s.log.journal.pop();s.log.revision--;
-    let reads=0;
-    const deadline=Date.now()+120000;
-    const failed=await driver.settleDispatchedChild(action,async()=>{effects++;throw Error('lost reply');},async()=>{
-      expect(replayMigration(s.log,spec,ports).children.at(-1)?.result).toBeNull();
-      const result=await observeChild(action,async()=>++reads===1?{kind:'pending',phase:'act',reason:'dispatch-pending'}:
-        {kind:'failed',reason:'explicit-failure',result:{kind:'result',action,outcome:'failed',pin:null,observation:null}},Date.now(),deadline);
-      if(!result)throw new ChildPending(action,deadline);
-      return result;
+    s.stop();const parent=s.begin('prepare');
+    const sequence:string[]=[];
+    const d:driver.Driver={run:{...replayMigration(s.log,spec,ports),outcome:'active'},cut:spec.cut,sites:machines,
+      check:async()=>{},read:unused,transfer:unused,hubAct:unused,observe:unused,
+      async cold(){return {census:{valid:true,strictness:'migration',unknown:0,homes:[],turns:[],busy:[],writers:artifact('writers.json')},restarters:{strictness:'migration',ok:true}};},
+      async inputs(target,verb,doc){
+        const data=Buffer.from(canonicalJson(doc)),input={machine:target,ref:{from:{run,action:hash([target,verb,doc]),slot:'inputs'},artifact:{name:'inputs.json',bytes:data.length,sha256:hash(doc)}}};
+        os.inputs.set(hash(doc),data);s.add({kind:'inputs',parent,verb,pin:input});return input.ref;
+      },
+      async effect(target,verb,ref,sample=0){
+        sequence.push(`${verb}:${sample}`);
+        const action=s.child(parent,target,verb,sample);
+        const reserve=s.log.journal.at(-3)!.event,result=s.log.journal.at(-1)!.event;
+        if(reserve.kind!=='reserve'||result.kind!=='result'||!result.pin)throw Error('missing-result');
+        reserve.input={machine:target,ref};reserve.inputsSha256=ref.artifact.sha256;
+        if(verb!=='db:inventory'){
+          result.pin.ref.artifact.name=verb==='db:list'?'store-list.json':verb==='catalog:retire'?'retirement.json':'settlement.json';
+          return result.pin.ref;
+        }
+        s.log.journal.pop();s.log.revision--;
+        let reads=0;
+        const deadline=Date.now()+120000;
+        const failed=await driver.settleDispatchedChild(action,async()=>{effects++;throw Error('lost reply');},async()=>{
+          expect(replayMigration(s.log,spec,ports).children.at(-1)?.result).toBeNull();
+          const result=await observeChild(action,async()=>++reads===1?{kind:'pending',phase:'act',reason:'dispatch-pending'}:
+            {kind:'failed',reason:'explicit-failure',result:{kind:'result',action,outcome:'failed',pin:null,observation:null}},Date.now(),deadline);
+          if(!result)throw new ChildPending(action,deadline);
+          return result;
+        });
+        expect(reads).toBe(2);
+        s.add(failed!);throw Error('inventory-failed');
+      },
+    };
+    const preparation=bindJournalPreparation(d,{
+      retirement:async()=>null,completed:async()=>null,recover:async()=>{},scopeDocument:async()=>Buffer.from(canonicalJson(retained.scope)),
+      projectScope(raw){const value=parseScopeDocument(raw);return {cohort:value.cohort.map(r=>r.id),limits:value.limits};},
+      inputDocument:trialInputDocument(async()=>({version:1,verb:'db:inventory',pass:'before'})),
+      verifyPins:unused,verifyPlan:unused,syncIntent:unused,delivery:unused,compareInventory:unused,compareBackups:unused,planScope:unused,
     });
-    expect(reads).toBe(2);
-    s.add(failed!);s.add({kind:'revoke-permits'});
-    for(const m of [...machines.slice(1),hub]){const a=s.begin('restore',m);s.add({kind:'finish',action:a,pin:s.proof('restored',m,a)});}
-    s.add({kind:'close',outcome:'trial-restored',effects:durable});
-    expect(replayMigration(s.log,spec,ports).outcome).toBe('trial-restored');
+    await expect(prepareLedger(d,preparation)).rejects.toThrow('inventory-failed');
+    expect(sequence).toEqual([...['db:settle:0','db:list:0','db:settle:1','catalog:retire:0'].flatMap(v=>Array(8).fill(v)),'db:inventory:0']);
     put(join(dir,'spec.json'),spec);put(join(dir,'fleet.json'),s.log);
+    vi.spyOn(recordIO,'sample').mockResolvedValue({at:1500,mono:1500,up:1500,boot:id(100)});
+    const record=migrationJournal(dir,spec,ports);
+    const journal=driverJournal(record,{check:unused,read:unused,plan:unused,copy:unused,inputs:unused,cold:unused,observe:unused,dispatch:unused,settle:unused,
+      revoke:async()=>{},async restore(state,plan){
+        expect(plan).toBeNull();
+        return state.roots.filter(r=>r.intent.step==='restore').map(({intent:{target,action}})=>{
+          const pin={machine:target,ref:{from:{run,action,slot:'act'},artifact:artifact('proof.json')}};
+          return {kind:'proof',role:'restored',pin,observation:{...pin.ref,from:{run,action,slot:slot(action)}},expiresAt:2000};
+        });
+      },
+    });
+    expect(await journal.recoverTrial!(await journal.fleet.openRun(dir),new Map())).toBe('trial-restored');
+    expect((await record.read()).outcome).toBe('trial-restored');
   };
   const unused=async():Promise<never>=>{throw Error('unexpected dispatch');};
   const trial:TrialOwnerIO={bindings:unused,pipeline:unused,retirementFiles:unused};
   const out:string[]=[],errors:string[]=[];
   const invoke=(args:string[])=>runDeploy(root,args,{out:s=>out.push(s),err:s=>errors.push(s)},{trial,async launchDeploy(r,input){try{return await launchDeploy(r,input);}catch(e){errors.push(String((e as Error).stack));throw e;}},async checkLaunch(r,input){try{await checkLaunch(r,input);}catch(e){errors.push(String((e as Error).stack));throw e;}},async enrollment(){return {hub,peers,cohort};},async readRelease(){return release;},async cacheInputs(){return root;}});
-  expect(await invoke(['--release',join(root,'bundle.tgz'),'--migration','ledger-v15','--trial','--scope-sha256',scopeSha256,'--context-sha256',contextSha256,'--environment',environment,'--window-start','0','--window-end',String(window.end)]),errors.join('')).toBe(3);
+  expect(await invoke(['--release',file,'--migration','ledger-v15','--trial',...flags]),errors.join('')).toBe(3);
   expect(await invoke(['--status',run])).toBe(1);
   expect(JSON.parse(out.at(-1)!)).toMatchObject({run,outcome:'trial-restored'});
   expect(await invoke(['--resume',run])).toBe(1);
   expect(JSON.parse(out.at(-1)!)).toMatchObject({run,outcome:'trial-restored'});
+  await expect(saveDeployApproval(root,{archiveSha256:sha,manifestSha256:sha,releaseSha256:sha,platformsSha256:sha,hub,controller,peers,cohort,
+    operation:'migration',migration:{...migration,mode:'apply'}},()=>id(18))).rejects.toThrow('approval-active');
   expect({launches,effects}).toEqual({launches:1,effects:1});
 });

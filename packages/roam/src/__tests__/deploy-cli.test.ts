@@ -22,7 +22,7 @@ const run = "00000000-0000-4000-8000-000000000003";
 const hub = "00000000-0000-4000-8000-000000000001";
 const sha = "a".repeat(64);
 
-test('retirement selection refuses missing providers and rejects mixed or relative arguments',async({onTestFinished})=>{
+test('retirement selection checks enrollment and rejects mixed or relative arguments',async({onTestFinished})=>{
   const root=mkdtempSync(join(tmpdir(),'select-cli-'));
   onTestFinished(()=>rmSync(root,{recursive:true,force:true}));
   const protect=join(root,'protect.txt'),out=join(root,'out');
@@ -33,9 +33,9 @@ test('retirement selection refuses missing providers and rejects mixed or relati
   expect(await call(...args,'--trial')).toBe(2);
   expect(await call(...args,'--protect',protect)).toBe(2);
   expect(await call('--protect','local','--out',out)).toBe(2);
-  expect(await call(...args,'--release',out)).toBe(2);
+  for(const flag of ['--release','--resume','--approve']) expect(await call(...args,flag,out)).toBe(2);
   expect(await call(...args)).toBe(1);
-  expect(messages.at(-1)).toContain('trial-selection-unavailable');
+  expect(messages.at(-1)).toContain('admission-not-enrolled');
 });
 
 test("public status reads the existing run without changing it", async ({ onTestFinished }) => {
@@ -151,7 +151,7 @@ test("a trial start consumes its approved attempt and rejects changed or repeate
   const errors:string[]=[];
   expect(await runDeploy(root,trial,{...io,err:s=>errors.push(s)},{...ports,...installed,cacheInputs:async()=>file})).toBe(1);
   expect(existsSync(used)).toBe(false);
-  expect(errors.join('')).toMatch(/snapshot-missing:.*managers.route.socket.*roots.*installed.*readiness.fixture/);
+  expect(errors.join('')).toMatch(/snapshot-missing:.*managers.route.socket.*roots.*installed.*readiness.fixture.*shim.mode/);
   for (const reason of ['active-run-exists','route-unavailable']) {
     expect(await runDeploy(root,trial,io,{...ports,cacheInputs:async()=>file,async checkLaunch(){throw Error(reason);}})).toBe(1);
     expect(existsSync(used)).toBe(false);

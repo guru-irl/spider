@@ -20,7 +20,7 @@ export type TrialWorkerIO = {
   inspect:TrialInspection;
   completeStage(q:Request):Promise<Pin['ref']['artifact']>;
   enrolled:readonly Session[];
-  preparation:Omit<PreparationJoinPorts,'settlement'>;
+  preparation:Omit<PreparationJoinPorts,'settlement'> & {settlement:Pick<PreparationJoinPorts['settlement'],'deps'|'early'>};
   pins:Record<'pin:backup-a'|'pin:backup-b',Provider>;
   actor:TrialActorIO;
   settle:TrialRestoreIO['settle'];

@@ -21,7 +21,13 @@ import type { SessionId as JournalSessionId } from '@spider/herdr/contracts';
 import { inspectIntentViews } from './intent';
 import { validJob } from './fleet-observe';
 import type { Digest } from './fleet-record';
-import type { Session, Site } from './deploy-wire';
+import { artifactPath, canonicalJson, encodeRequest, strictFleetJson, type Request, type Session, type Site } from './deploy-wire';
+import { processStartIdentity } from '@spider/herdr/jobs/handoff';
+import { privateBytes } from './fleet-observe';
+import { requireChildIntent } from './deploy-ledger-grant';
+import { requireMigrationRestarters, type RestarterCheck } from './deploy-inhibit';
+import { productionAllHolders, type HolderScan } from './store-holders';
+
 import { observeTrialProcesses, observeProcesses, parseProcessCandidates, readFeedWriterRecords, readScratchRoots, type ProcessSnapshot, type UnknownWriter } from './deploy-processes';
 import { ledgerPlatform, type Descriptor, type Listener } from './deploy-ledger-descriptors';
 import { parseSourceList } from './ledger-upgrade-inventory';
@@ -84,9 +90,10 @@ function inventoryPaths(site: Site, input: Inventory) {
 
 // First pass: follow writer records, not a roster or the output of source
 // discovery. A registration can outlive both its checkout and its owner.
-export async function formerWriters(site: Site, roots: readonly string[]): Promise<FormerWriters> {
+export async function formerWriters(site: Site, roots: readonly string[],retired:readonly string[]=[],options:{independent?:boolean}={}): Promise<FormerWriters> {
   try {
-    check(roots.length && roots.every(canonical));
+    check(roots.length && roots.every(canonical) && retired.every(path=>canonical(path) && roots.some(root=>path===root || path.startsWith(root+'/'))));
+    const retiredPaths=new Set(retired);
     const stores = new Set<string>(), state = new Set<string>(), transcripts = new Set<string>();
     for (const root of roots) check((await lstat(root)).isDirectory() && await realpath(root) === root);
     const enrolled = (path: string) => roots.some(root => path === root || path.startsWith(root + '/'));
@@ -107,6 +114,7 @@ export async function formerWriters(site: Site, roots: readonly string[]): Promi
       check(depth >= 0 && enrolled(directory));
       const info = await privateInfo(directory);
       if (!info.isDirectory()) {
+        if (options.independent && /\.db-(?:wal|shm|journal|mj[^/]*)$/.test(directory)) return;
         if (directory.endsWith('.jsonl')) add(transcripts, directory);
         else if (directory.endsWith('.db')) add(stores, directory);
         else add(state, directory);
@@ -134,13 +142,13 @@ export async function formerWriters(site: Site, roots: readonly string[]): Promi
       if (git?.isDirectory()) await ifPresent(join(root, '.git', 'spider', 'repo.db'));
       else check(!git || git.isFile());
     }
-    for (const record of await createProcessPresence(herdr).list()) add(transcripts, record.sessionFile);
+    for (const record of await createProcessPresence(herdr).list()) {add(transcripts, record.sessionFile);visit(record);}
     for (const mapping of await createTerminalRegistry(herdr).list()) {
       check(mapping.environment.agentDirectory === site.agentDir);
       if (mapping.launchRecorded) check(await readRecordedLaunch(mapping));
-      add(transcripts, mapping.owner.sessionFile);
+      add(transcripts, mapping.owner.sessionFile);visit(mapping);
     }
-    for (const { intent } of await inspectIntentViews(site.root)) add(transcripts, intent.file);
+    for (const { intent } of await inspectIntentViews(site.root)) {add(transcripts, intent.file);visit(intent);}
     const jobPrefix = join(jobJournalRoot(site.root), 'sessions') + '/';
     for (const path of state) {
       if (dirname(path) === join(herdr, 'leases')) {
@@ -163,16 +171,17 @@ export async function formerWriters(site: Site, roots: readonly string[]): Promi
         } else visit(item);
       }
     }
-    // A run route can add a database not listed in projects. Iterate the
-    // growing set to include routes in those copies, too.
+    if (options.independent) return {machine:site.machine,stores:[...stores].sort(),state:[...state].sort(),transcripts:[...transcripts].sort()};
+    // The later inventory coverage pass follows routes in the settled copies.
     const queue = new Set([history, ...stores]);
     for (const file of queue) {
+      if (retiredPaths.has(file)) continue;
       check((await privateInfo(file)).isFile());
       const db = openDiagnosticSnapshot(file); check(db);
       try {
         const has = (name: string) => !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name);
         if (file === history) check(has('roam_operations') && has('roam_operation_actions'));
-        if (file === global) check(['projects', 'run_routes', 'roam_store_links'].some(table => has(table) && db.prepare(`SELECT 1 FROM ${table}`).get()));
+        if (file === global) check(['projects','run_routes','roam_store_links'].some(has));
         if (has('session_bindings')) {
           for (const row of db.prepare('SELECT DISTINCT worktree_root root FROM session_bindings').iterate() as Iterable<{ root: string }>) {
             check(canonical(row.root) && enrolled(row.root));
@@ -202,8 +211,126 @@ export async function formerWriters(site: Site, roots: readonly string[]): Promi
   } catch { throw Error('ledger-former-writers-incomplete'); }
 }
 
+export type PreSettlementWriterIO = {
+  /** Independent physical and writer evidence only: never open the catalog. */
+  former(site:Site,roots:readonly string[]):Promise<FormerWriters>;
+  /** Derived from the authenticated stopped roster and successful stop actions. */
+  roster(site:Site,q:Request):Promise<{owners:readonly {session:string;pid:number;birth:string}[];stopped:readonly string[]}>;
+  /** Null means absent; errors or unknown identities hold. */
+  probe(pid:number):Promise<{birth:string}|null>;
+  /** Authenticated action and started record, including this process's birth. */
+  step(site:Site,q:Request):Promise<{pid:number;birth:string}>;
+  restarters(site:Site,q:Request):Promise<RestarterCheck>;
+  /** An all-process shared holder scan. Any inaccessible process must be reported. */
+  holders(paths:readonly string[]):HolderScan;
+};
+
+/** Physical/writer census which does not open a database or read catalog contents. */
+export function formerWritersIndependent(site:Site,roots:readonly string[]):Promise<FormerWriters> {
+  return formerWriters(site,roots,[],{independent:true});
+}
+
+/** Validate the current action and its started record before allowing its own descriptor. */
+export function authenticatedPreparationStep(site:Site,q:Request):{pid:number;birth:string} {
+  requireChildIntent(q);
+  check((q.role==='act' || q.role==='observe') && q.step==='prepare' && q.target===site.machine);
+  const slot=q.role==='act'?'act':`observe-${q.nonce.replaceAll('-','')}`;
+  const request=privateBytes(artifactPath(site,q.run,q.action,slot,'request.json'),65536);
+  check(request.equals(encodeRequest(q)));
+  const raw=privateBytes(artifactPath(site,q.run,q.action,slot,'started.json'),4096), value:unknown=strictFleetJson(raw);
+  check(value && typeof value==='object' && !Array.isArray(value) && Object.keys(value).sort().join(',')==='birth,pid' && raw.equals(Buffer.from(canonicalJson(value))));
+  const owner=value as {pid:unknown;birth:unknown},birth=processStartIdentity(process.pid);
+  check(owner.pid===process.pid && typeof owner.birth==='string' && birth && owner.birth===birth);
+  return {pid:process.pid,birth};
+}
+
+async function preSettlementDatabasePaths(roots:readonly string[],known:readonly string[]):Promise<string[]> {
+  const order=(a:string,b:string)=>a<b?-1:a>b?1:0, seen=new Set<string>(),files=new Set<string>(), stack=[...roots].sort(order).reverse();
+  let entries=0;
+  while (stack.length) {
+    const path=stack.pop()!;
+    if (seen.has(path)) continue;seen.add(path);
+    check(canonical(path) && roots.some(root=>path===root || path.startsWith(root+'/')));
+    const before=await lstat(path,{bigint:true});
+    check(!before.isSymbolicLink() && await realpath(path)===path && before.uid===BigInt(process.getuid!()));
+    if (before.isDirectory()) {
+      const names=(await readdir(path)).sort(order);entries+=names.length;check(entries<=100000);
+      for (const name of names) {check(!/[\x00-\x1f\x7f]/.test(name));stack.push(join(path,name));}
+      const after=await lstat(path,{bigint:true});
+      check(before.dev===after.dev && before.ino===after.ino && before.mtimeNs===after.mtimeNs && before.ctimeNs===after.ctimeNs);
+    } else {
+      check(before.isFile());
+      if (/\.(?:db|sqlite|sqlite3)(?:-wal|-shm)?$/i.test(path) || /-journal$/.test(path) || /\.db-mj[^/]*$/.test(path)) files.add(path);
+    }
+  }
+  for (const file of known) {
+    check(canonical(file) && roots.some(root=>file===root || file.startsWith(root+'/')));
+    for (const name of [file,`${file}-wal`,`${file}-shm`,`${file}-journal`]) {
+      const info=await lstat(name,{bigint:true}).catch(error=>{if (error.code==='ENOENT') return null;throw error;});
+      if (info) {check(info.isFile() && !info.isSymbolicLink() && info.nlink===1n && await realpath(name)===name);files.add(name);}
+    }
+  }
+  return [...files].sort(order);
+}
+
+/** The returned census is retained with the settle action and checked against B02 before backup A. */
+export async function excludePreSettlementWriters(site:Site,q:Request,roots:readonly string[],known:readonly string[],io:PreSettlementWriterIO):Promise<FormerWriters> {
+  check(roots.length>0 && roots.every(canonical) && roots.some(root=>site.root===root || site.root.startsWith(root+'/')) &&
+    roots.some(root=>site.agentDir===root || site.agentDir.startsWith(root+'/')));
+  const seal=canonicalJson({site,q,roots,known}), own=await io.step(site,q);
+  check(positive(own.pid) && !!own.birth && (await io.probe(own.pid))?.birth===own.birth);
+  const pass=async()=>{
+    const roster=await io.roster(site,q), ids=roster.owners.map(owner=>owner.session);
+    check(new Set(ids).size===ids.length && new Set(roster.stopped).size===roster.stopped.length &&
+      ids.length===roster.stopped.length && ids.every(id=>roster.stopped.includes(id)));
+    for (const owner of roster.owners) {
+      check(owner.session && positive(owner.pid) && owner.birth);
+      const live=await io.probe(owner.pid);
+      check(!live || live.birth!==owner.birth);
+    }
+    requireMigrationRestarters(await io.restarters(site,q));
+    const former=await io.former(site,roots);
+    check(former.machine===site.machine && former.stores.includes(join(site.root,'spider.db')) && former.state.includes(journal(site)));
+    const paths=await preSettlementDatabasePaths(roots,[...known,...former.stores]);
+    const holders=io.holders(paths);
+    check(holders instanceof Map && !(holders.fallbackProcesses ?? 0));
+    for (const [file,pids] of holders) {
+      check(paths.includes(file) && Array.isArray(pids));
+      for (const pid of pids) {
+        check(positive(pid) && pid===own.pid);
+        if (q.verb==='catalog:retire') {
+          const catalog=join(site.root,'spider.db');
+          check(file===catalog || file===`${catalog}-journal` || file===`${catalog}-wal` || file===`${catalog}-shm` || file.startsWith(`${catalog}-mj`));
+        }
+      }
+    }
+    check((await io.probe(own.pid))?.birth===own.birth && canonicalJson({site,q,roots,known})===seal);
+    return {former,roster,paths};
+  };
+  const first=await pass(),second=await pass(), current=await io.step(site,q);
+  check(canonicalJson(first)===canonicalJson(second) && canonicalJson(current)===canonicalJson(own));
+  return first.former;
+}
+
+export function bindPreSettlementWriterExclusion(ports:{
+  /** Approved enrollment roots, not paths inferred from the catalog. */
+  roots(site:Site,q:Request):Promise<readonly string[]>;
+  roster:PreSettlementWriterIO['roster'];
+  restarters:PreSettlementWriterIO['restarters'];
+}):(site:Site,q:Request,known:readonly string[])=>Promise<FormerWriters> {
+  return async (site,q,known)=>{
+    const roots=await ports.roots(site,q), io:PreSettlementWriterIO={
+      former:formerWritersIndependent,roster:ports.roster,restarters:ports.restarters,
+      async probe(pid) {const birth=processStartIdentity(pid);return birth ? {birth} : null;},
+      async step(target,request) {return authenticatedPreparationStep(target,request);},
+      holders:paths=>productionAllHolders(paths),
+    };
+    return excludePreSettlementWriters(site,q,roots,known,io);
+  };
+}
+
 export function requireWriterCoverage(site: Site, input: Inventory, former: FormerWriters): void {
-  const paths = new Set(inventoryPaths(site, input)), stores = new Set(input.stores);
+  const paths = new Set(inventoryPaths(site, input)), stores = new Set([...input.stores,...(input.retired?.entries.map(entry=>entry.path) ?? [])]);
   check(former.machine === site.machine && former.stores.includes(join(site.root, 'spider.db')) && former.state.includes(journal(site)));
   check(former.stores.every(path => stores.has(path)) && former.state.every(path => paths.has(path)));
   check(former.transcripts.every(path => paths.has(path) && input.sources.transcriptRoots.some(root => path.startsWith(root + '/'))));
@@ -535,7 +662,7 @@ async function classify(site: Site, saved: readonly Session[], input: Basis, io:
   const holders: ProcessSnapshot['holders'][number][] = [];
   const readings = [];
   for (const row of table.values()) {
-    const { pid, uid, command } = row, pin = pins.get(pid);
+    const { pid, uid, command } = row, pin=pins.get(pid);
     check(pin && uid === snapshot.uid && pin.uid === uid && pin.boot === snapshot.boot && pin.birth && sha(pin.executable));
     const childBroker = brokers.some(b => b.pid === pid && b.clients.includes(owners.get(row.parent) ?? ''));
     check(!stopped.has(row.group) && (!related.has(row.parent) || childBroker || children.saved.some(c=>c.pid===pid)));

@@ -1,3 +1,4 @@
+import {syncBackup} from '../deploy-sync-process';
 import { readV14Stream } from "../deploy-v14-streams";
 import {helperPins} from './deploy-helper-fixture';
 import { createHash } from "node:crypto";
@@ -334,4 +335,25 @@ describe("final delivery",() => {
     expect(f.state.alive).toBe(true);
     expect(f.state.started).toBe(1);
   });
+});
+
+
+it('requires a complete observed A set for the same preparation before sync',()=>{
+  const parent=hash('prepare'),machines=[hub,one,two];
+  function pin(machine:string,name:string,slot='act'):Pin {
+    return {machine,ref:{artifact:artifact(bytes(machine),name),from:{run,action:hash(machine+name),slot}}};
+  }
+  const backups=machines.map(machine=>pin(machine,'backup.json'));
+  const publication=pin(hub,'backup-set.json'),observed=pin(hub,'backup-reads.json',`observe-${'a'.repeat(32)}`);
+  observed.ref.from.action=publication.ref.from.action;
+  const results=[...backups,publication].map((pin,i)=>({parent,target:pin.machine,verb:i===machines.length?'pin:backup-a':'db:backup-a',
+    result:{outcome:'success',pin}}));
+  const readback={generation:'A',source:publication,readings:machines.map(m=>pin(m,'backup-read.json',observed.ref.from.slot))};
+  const state={spec:{run,machines,hub},children:results,producers:[observed]} as unknown as import('../fleet-migration').MigrationState;
+  const select=()=>syncBackup(state,parent,publication.ref,()=>bytes(readback));
+  expect(select()).toEqual(backups[0].ref);
+  results[1].parent=hash('elsewhere');expect(select).toThrow();results[1].parent=parent;
+  readback.readings[1]=readback.readings[2];expect(select).toThrow();
+  readback.readings[1]=pin(one,'backup-read.json',observed.ref.from.slot);
+  observed.ref.from.action=hash('substitute');expect(select).toThrow();
 });

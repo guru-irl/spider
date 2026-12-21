@@ -1,3 +1,4 @@
+import {stoppingOwner} from './deploy-writer-state';
 import {failedPause} from './deploy-pause-hold';
 import {recoverDescendants,type WriterFrame} from './deploy-writer-enrollment';
 import {processArguments} from './deploy-trial-children';
@@ -132,7 +133,7 @@ export function journalWriterEnrollment(roots:readonly string[],resolve:(state:M
       if(!live && expected.role==='owner'){
         const saved=readRoster(state,site,mode);
         const row=saved.roster.sessions.find(s=>s.home.owner?.pid===expected.pid && s.home.owner.birth===expected.birth);
-        requireEvidence(row && row.uid===expected.uid && row.boot===expected.boot && saved.stopped.includes(row.home.sessionId) &&
+        requireEvidence(row && row.uid===expected.uid && row.boot===expected.boot && stoppingOwner(state,site.machine,row.home.sessionId) &&
           saved.owners.get(row.home.sessionId)?.executable===expected.path);
         continue;
       }
@@ -229,7 +230,10 @@ export function productionSiteFence(state:MigrationState,site:Site,route:PinnedC
       throw Error('trial-admission-unproven');
     return a;
   };
-  return {readInputs,snapshot:(target,rows)=>observeLedgerWriters(target,rows,io.basis,trialWriterIO(state,site,io.enrollment,io.basis,mode)),inhibit:inhibitLedger,async check(target,prior,journal,core,at){
+  return {readInputs,async snapshot(target,rows){
+      const fresh={...io.basis,former:await io.basis.reobserve()};
+      return observeLedgerWriters(target,rows,fresh,trialWriterIO(state,site,io.enrollment,fresh,mode));
+    },inhibit:inhibitLedger,async check(target,prior,journal,core,at){
       const checked=await checkLedgerInhibition(target,prior,journal,core,at);
       if(!checked.ok)return checked;
       const bytes=privateBytes(artifactPath(target,at.run,at.action,at.slot,'inhibited.json'),4096);

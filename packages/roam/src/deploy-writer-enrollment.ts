@@ -1,3 +1,4 @@
+import {ownerFiles} from './deploy-writer-state';
 import {verifyLegacyBroker,type BrokerProof} from './deploy-legacy-broker';
 import {createHash} from 'node:crypto';
 import {basename,join} from 'node:path';
@@ -14,7 +15,7 @@ import type {SnapshotRef} from './deploy-snapshot-map';
 const hash=(value:unknown)=>createHash('sha256').update(canonicalJson(value)).digest('hex');
 function requireWriter(ok:unknown):asserts ok {if(!ok)throw Error('snapshot-writer');}
 type Identity=LedgerEvidence['pins'][number] & {argvSha256:string};
-export type WriterSnapshot={formerWritersSha256:string;pins:Identity[]};
+export type WriterSnapshot={formerWritersSha256:string;ownerFiles?:readonly string[];pins:Identity[]};
 type Input={sessions?:readonly Session[];jobs:readonly Job[];packageDir?:string};
 type Reads=Pick<WriterIO,'probe'|'table'> & {argv:typeof processArguments;former:typeof formerWritersIndependent};
 
@@ -74,7 +75,9 @@ export async function captureWriters(site:Site,input:Input,roots:readonly string
     requireWriter(end && end.birth===birth && end.boot===boot && end.executable===executable && end.uid===uid && end.path===path);
     pins.push({pid,uid,boot,birth,path,executable,role,argvSha256:hash(argv),...(child?{child}:{})});
   }
-  return {formerWritersSha256:hash(former),pins:pins.sort((a,b)=>a.pid-b.pid)};
+  const candidates=new Set(input.sessions.flatMap(row=>ownerFiles(site,row)));
+  const captured=former.state.filter(path=>candidates.has(path));
+  return {formerWritersSha256:hash(former),...(captured.length?{ownerFiles:captured}:{}),pins:pins.sort((a,b)=>a.pid-b.pid)};
 }
 
 type Enrollment={machine:Site['machine'];specSha256:string;revision:number;snapshot:SnapshotRef;rosterSha256:string;writers:WriterSnapshot};

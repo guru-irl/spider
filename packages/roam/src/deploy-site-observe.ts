@@ -199,9 +199,10 @@ export function siteObservations(record:RetainedSite,site:Site,basis:PreStopScop
     });
     const enrollment=journalWriterEnrollment(record.discovery.roots,record.writers,approved.cut.mode,{owners:recovery,services:restoredServices,
       ...(recovery.length?recoveryBroker(record):{brokerSha256:''})});
+    const fresh={...basis,former:await basis.reobserve()};
     const io=writerIO(site,async input=>({pins:await enrollment.pins(state,site,input),residents:rows.flatMap(s=>s.kind==='resident'?
-      [{session:s.home.sessionId,machine,root:s.cwd,file:s.file}]:[])}),enrollment.roots,basis);
-    const census=await observeLedgerWriters(site,rows,basis,io,{busyOwners:new Set(scope.unchanged.map(row=>row.home.sessionId)),preparing});
+      [{session:s.home.sessionId,machine,root:s.cwd,file:s.file}]:[])}),enrollment.roots,fresh);
+    const census=await observeLedgerWriters(site,rows,fresh,io,{busyOwners:new Set(scope.unchanged.map(row=>row.home.sessionId)),preparing});
     requireSite(census.unknown===0 && census.rows.length===rows.length-pending && census.boot===boot,'writer-unknown');
     const terminals=Object.fromEntries(rows.filter(row=>census.rows.some(r=>r.presence.sessionId===row.home.sessionId)).map(s=>[prior.roster.sessions.find(o=>o.home.sessionId===s.home.sessionId)!.terminal,s.terminal]));
     const current=await observeRestarters(site,run,sources.route,sources.manager,terminals);

@@ -2,12 +2,13 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
-import { join, matchesGlob, relative, resolve } from 'node:path';
+import { dirname, join, matchesGlob, relative, resolve } from 'node:path';
 import ts from 'typescript';
 import { describe, expect, it, onTestFinished } from 'vitest';
 import { parseCLI } from 'vitest/node';
 import { parse } from 'yaml';
 import { prWorkers } from '../../../../scripts/selection/manifest.mjs';
+import { PACKED_ENTRIES, verifyPackedRoot } from '../harness/pack.js';
 
 type Step = { id?: string; name?: string; uses?: string; run?: string; if?: string; env?: Record<string, string>; with?: Record<string, string>; 'timeout-minutes'?: number | string };
 type Job = { 'runs-on'?: string; name?: string; uses?: string; with?: Record<string, string>; needs?: string[] | string; permissions?: Record<string, string>; if?: string; env?: Record<string, string>; outputs?: Record<string, string>; steps: Step[]; 'timeout-minutes'?: number | string; strategy?: { matrix: any; 'fail-fast'?: boolean } };
@@ -1111,6 +1112,30 @@ writeFileSync(output, JSON.stringify({ marker, base, head, changes, policy: read
     expect(run({ success: false, testResults: result('passed').testResults }).status).not.toBe(0);
     expect(run({ success: true, testResults: [...result('passed').testResults, ...result('passed').testResults] }).status).not.toBe(0);
     expect(run({ success: true, testResults: [{ name: '/other.test.ts', assertionResults: result('passed').testResults[0]!.assertionResults }] }).status).not.toBe(0);
+  });
+
+  it('accepts the shipped switchover helper but rejects workspace source', () => {
+    const root = mkdtempSync(join(process.cwd(), '.spider/scratch/packed-runtime-'));
+    onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+    const helper = 'packages/roam/src/switchover-files.mjs';
+    writeFileSync(join(root, 'package.json'), JSON.stringify({ files: [helper], pi: { extensions: ['./scripts/package-extension.ts'] } }));
+    for (const file of [...PACKED_ENTRIES, helper]) {
+      mkdirSync(dirname(join(root, file)), { recursive: true });
+      writeFileSync(join(root, file), 'packed fixture');
+    }
+    expect(() => verifyPackedRoot(root)).not.toThrow();
+    const extra = join(root, 'packages/roam/src/other.ts');
+    writeFileSync(extra, 'workspace source');
+    expect(() => verifyPackedRoot(root)).toThrow(/packed-source-link/);
+    rmSync(extra);
+    const other = join(root, 'packages/other/src');
+    mkdirSync(other, { recursive: true });
+    writeFileSync(join(other, 'source.ts'), 'workspace source');
+    expect(() => verifyPackedRoot(root)).toThrow(/packed-source-link/);
+    rmSync(join(root, 'packages/other'), { recursive: true });
+    rmSync(join(root, helper));
+    symlinkSync(join(root, 'dist/extension.js'), join(root, helper));
+    expect(() => verifyPackedRoot(root)).toThrow();
   });
 
   it('prepares the release shrinkwrap before the selected packed deploy cases', () => {

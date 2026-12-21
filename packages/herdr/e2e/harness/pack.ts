@@ -46,7 +46,16 @@ export function verifyPackedRoot(candidate: string): PackedBuild {
   }
   if (!Array.isArray(manifest.pi?.extensions) || !manifest.pi.extensions.includes('./scripts/package-extension.ts')) throw new HarnessError('packed-entry-missing', 'package.json does not declare ./scripts/package-extension.ts');
   if (existsSync(join(root, 'node_modules', '@spider'))) throw new HarnessError('packed-source-link', 'staged dependencies include workspace @spider links');
-  if (existsSync(join(root, 'packages')) && readdirSync(join(root, 'packages')).some(p => existsSync(join(root, 'packages', p, 'src')))) throw new HarnessError('packed-source-link', 'staged package ships workspace source');
+  const packages = join(root, 'packages');
+  if (existsSync(packages)) for (const name of readdirSync(packages)) {
+    const source = join(packages, name, 'src'), info = lstatSync(source, { throwIfNoEntry: false });
+    if (!info) continue;
+    const entries = info.isDirectory() && !info.isSymbolicLink() ? readdirSync(source) : [];
+    const helper = join(source, 'switchover-files.mjs');
+    const allowed = name === 'roam' && shipped.includes('packages/roam/src/switchover-files.mjs') &&
+      entries.length === 1 && entries[0] === 'switchover-files.mjs' && lstatSync(helper).isFile() && !lstatSync(helper).isSymbolicLink();
+    if (!allowed) throw new HarnessError('packed-source-link', 'staged package ships workspace source');
+  }
   const digests = Object.fromEntries(PACKED_ENTRIES.map(e => [e, sha256(join(root, e))])) as PackedBuild['digests'];
   return { root, digests, extension: ownedPath(scratch, join(root, 'dist/extension.js')),
     extensionEntry: ownedPath(scratch, join(root, 'scripts/package-extension.ts')),

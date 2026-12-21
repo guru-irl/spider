@@ -1,3 +1,5 @@
+import {retainedSite} from '../deploy-site-record';
+import {publicationInputs,retainPublication} from '../deploy-publication-inputs';
 import {readTerminalLaunch,saveTerminalLaunch} from '../deploy-terminal-record';
 import {hubServiceLabel} from '../launchd';
 import {writeNativeFixture} from './deploy-native-fixture';
@@ -1029,8 +1031,6 @@ it('passes only the retained disposable prefixes to the list and inventory walks
 
 it('reopens exact immutable publication inputs on the worker without the hub archive',async()=>{
   const {site,head,ports,documents,approval,spec}=await fixture('paused','apply');
-  const {retainedSite}=await import('../deploy-site-record');
-  const {publicationInputs,retainPublication}=await import('../deploy-publication-inputs');
   const record=await retainedSite(site,run,{expectedHead:head,ports},'work','apply');
   const manifest=Buffer.from(documents.manifest as string),platforms=Buffer.from(documents.platforms as string);
   const expected=publicationInputs(site.machine,record.approval,manifest,platforms);

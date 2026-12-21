@@ -1,4 +1,4 @@
-import { openSqliteRaw } from "@spider/db-core";
+import { openSqliteRaw } from "../../db-core/src/sqlite-native.ts";
 import { execFileSync } from "node:child_process";
 import { trustedDirectory } from "./trusted-directory.ts";
 import { createHash } from "node:crypto";

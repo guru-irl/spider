@@ -115,18 +115,23 @@ export function verifyLedgerReleases(expected:LedgerExpectations,readers:LedgerR
 
 type StorePrefixes = { hub: StoreCut; homes: readonly StoreCut[] };
 export type HubCuts = ReadonlyMap<StoreKey, StorePrefixes>;
+export function confirmedHomePrefixes(key: StoreKey, roots: CheckedFile['roots']): StoreCut[] {
+  const homes = new Map<MachineId, StoreCut>();
+  for (const root of roots) {
+    requireReady(root.kind !== "native" && root.home.key === key);
+    const prior = homes.get(root.home.machine);
+    requireReady(!prior || isDeepStrictEqual(prior, root.home));
+    homes.set(root.home.machine, root.home);
+  }
+  return [...homes.values()].sort((a, b) => a.machine < b.machine ? -1 : a.machine > b.machine ? 1 : 0);
+}
+
 export function confirmedHubCuts(files: readonly CheckedFile[], hub: MachineId): HubCuts {
   const cuts = new Map<StoreKey, StorePrefixes>();
   for (const file of files) if (file.machine === hub) {
-    const cut = checkedHubCut(file, hub), homes = new Map<MachineId, StoreCut>();
+    const cut = checkedHubCut(file, hub);
     requireReady(!cuts.has(cut.key));
-    for (const root of file.roots) {
-      requireReady(root.kind !== "native" && root.home.key === cut.key);
-      const prior = homes.get(root.home.machine);
-      requireReady(!prior || isDeepStrictEqual(prior, root.home));
-      homes.set(root.home.machine, root.home);
-    }
-    cuts.set(cut.key, { hub: cut, homes: [...homes.values()].sort((a, b) => a.machine < b.machine ? -1 : a.machine > b.machine ? 1 : 0) });
+    cuts.set(cut.key, { hub: cut, homes: confirmedHomePrefixes(cut.key, file.roots) });
   }
   return cuts;
 }

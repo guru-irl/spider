@@ -223,6 +223,7 @@ export async function observeManagerInventory(platform:"darwin"|"linux",uid:numb
     if (mac && !/^PID\s+Status\s+Label$/.test(lines.shift()?.trim() ?? "")) throw Error("snapshot-managers");
     for(const line of lines) {
       const fields=line.trim().split(/\s+/),id=fields[mac?2:0];
+      if (!mac && (!id || !ids.has(id) && !id.startsWith('spider-'))) continue;
       if (!id || fields.length<(mac?3:2) || mac && fields.length!==3 || !managerId(id)) throw Error("snapshot-managers");
       if (ids.has(id) || id.startsWith(mac?"com.spider.":"spider-")) listed.add(id);
     }
@@ -242,14 +243,16 @@ export async function observeManagerInventory(platform:"darwin"|"linux",uid:numb
     const dir=lstatSync(agents,{throwIfNoEntry:false});
     if (dir) {
       if (!dir.isDirectory() || realpathSync(agents)!==agents) throw Error("snapshot-managers");
-      const names=readdirSync(agents).filter(name=>name.endsWith(".plist"));
+      const names=readdirSync(agents).filter(name=>/^com\.spider\..+\.plist$/.test(name));
       if (names.length>4096) throw Error("snapshot-managers");
       for(const name of names) {
-        const file=join(agents,name),before=observedFile(file,1048576);
+        const file=join(agents,name),identity=lstatSync(file,{bigint:true});
+        if (!identity.isFile() || identity.uid!==BigInt(process.getuid!())) throw Error("snapshot-managers");
+        const before=observedFile(file,1048576);
         const id=(await command(["/usr/bin/plutil","-extract","Label","raw","-o","-","--",file])).replace(/\n$/,"");
-        if (!before.equals(observedFile(file,1048576)) || !id || /[\r\n]/.test(id)) throw Error("snapshot-managers");
-        if (!ids.has(id) && !id.startsWith("com.spider.")) continue;
-        if (!managerId(id) || files.has(id)) throw Error("snapshot-managers");
+        const after=lstatSync(file,{bigint:true});
+        if (!before.equals(observedFile(file,1048576)) || after.dev!==identity.dev || after.ino!==identity.ino || after.uid!==identity.uid ||
+            !managerId(id) || `${id}.plist`!==name || files.has(id)) throw Error("snapshot-managers");
         files.set(id,file);listed.add(id);
       }
     }

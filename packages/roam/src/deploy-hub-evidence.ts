@@ -152,7 +152,8 @@ export function retainedEvidence(spec:MigrationSpec,hub:Site):{
             site.generation===sites[0].generation && site.files.length>0 &&
             site.files.every(f=>f.schema===15 && f.generation===site.generation && /^[0-9a-f]{64}$/.test(f.id))));
         }
-        case 'close':return (spec.cut.mode==='apply' && e.outcome==='completed' || e.outcome==='trial-complete' || e.outcome==='trial-restored' && e.effects.every(effect=>!!read(effect.pin))) && source===null;
+        case 'close':return source===null && (spec.cut.mode==='apply' ? e.outcome==='completed' :
+          e.outcome==='trial-complete' || e.outcome==='trial-restored' && e.effects.every(effect=>!!read(effect.pin)));
         case 'result': {
           if (e.outcome!=='success') return e.pin===null;
           check(source && 'verb' in source && 'nonce' in source);

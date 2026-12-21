@@ -26,7 +26,7 @@ const supervisor='spider-roam-supervisor-v0.service',autostart='fixture-autostar
 const run='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const sha=(id:string)=>createHash('sha256').update(id).digest('hex');
 const timerText='[Timer]\nOnCalendar=hourly\nPersistent=false\n[Install]\nWantedBy=timers.target\n';
-const definition=(id:string)=>id.endsWith('.timer')?timerText:id===supervisor?id:'[Service]\nExecStart=/bin/true\n';
+const definition=(id:string):string=>id.endsWith('.timer')?timerText:id===supervisor?id:'[Service]\nExecStart=/bin/true\n';
 const draft=(text=definition)=>restarterInventory(process.getuid!(),{units:[supervisor,autostart,watchdog].map(id=>({id,sha:sha(text(id))})),shells:[],cron:[],panes:[]});
 
 it('accepts both drafted systemd timers, never an unowned timer or a launchd lookalike',()=>{
@@ -189,6 +189,15 @@ it.each(['missing','wrong destination','extra wants','alias','disabled with link
   if(kind==='alias')symlinkSync(file,join(f.directory,'other.timer'));
   if(kind==='disabled with link')f.timers.get(watchdog)!.enabled=false;
   expect((await f.attempt()).check).toMatchObject({ok:false,reason:`timer-definition-unsupported:${watchdog}`});
+  expect(f.writes).toEqual([]);
+});
+
+it('refuses a linked wants directory rather than following it outside the unit tree',async()=>{
+  const f=await fixture(),outside=join(f.root,'other');
+  mkdirSync(outside);
+  symlinkSync(join(f.directory,autostart),join(outside,autostart));
+  symlinkSync(outside,join(f.directory,'other.target.wants'));
+  expect((await f.attempt()).check).toMatchObject({ok:false,reason:`timer-definition-unsupported:${autostart}`});
   expect(f.writes).toEqual([]);
 });
 

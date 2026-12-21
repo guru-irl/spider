@@ -3,6 +3,10 @@ import type { InhibitionJournal as Ref } from "./deploy-inhibit";
 import { canonicalJson } from "./deploy-wire";
 import type { Digest, FleetRun } from "./fleet-record";
 
+export class PlanDecisionPending extends Error {
+  constructor(){super('waiting-for-plan-decision');}
+}
+
 export type ApplyIntent = {
   child: {parent:Digest; step:"convert"; verb:"db:apply"; target:MachineId; ordinal:number; inputsSha256:Digest};
   unit:string; plan:Digest; answer:Ref; firstApply:Ref;
@@ -13,7 +17,15 @@ export type ApplyRecord = {
 };
 
 export class ForwardOnly extends Error {
-  constructor() { super("ledger-forward-only"); }
+  readonly reason:string;
+  constructor(cause?:unknown) {
+    super("ledger-forward-only");
+    const reason=cause instanceof ForwardOnly?cause.reason:cause instanceof Error?cause.message:'';
+    this.reason=['ledger-completion-missing','ledger-producer-missing','ledger-home-proof-missing','ledger-proof-mismatch',
+      'ledger-home-proof-mismatch','ledger-latch-missing','apply-scan-unverified','apply-window-closed','apply-decision-unverified',
+      'apply-completion-missing','apply-completion-coverage','ledger-distribution-missing','ledger-plan-drift','backup-held',
+      'child-unpublished-timeout','child-pending-timeout','child-pending','ledger-apply-held'].includes(reason)?reason:'ledger-forward-only';
+  }
 }
 
 // The record adapter folds BOTH fields from one synced event. Missing, split or

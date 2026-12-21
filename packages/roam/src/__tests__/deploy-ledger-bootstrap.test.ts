@@ -1,3 +1,4 @@
+import {helperPins} from './deploy-helper-fixture';
 import { createHash } from "node:crypto";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -58,6 +59,31 @@ it("old loader ignores marker but a fenced manual launch displays the run withou
   expect(launched.opens).toBe(0);
   expect(launched.notices.join(" ")).toContain(run);
   expect(observeLegacyFence(site,at,journal)).toBe("after");
+});
+
+it.each([false,true])('inert loader only notifies, without store, service, DB or journal activity (reload: %s)',async reload=>{
+  const {site,shim}=fixture();
+  const effects:string[]=[],notices:string[]=[];
+  const sandbox={
+    openSpider(){effects.push('store');},startService(){effects.push('service');},
+    openDatabase(){effects.push('database');},writeJournal(){effects.push('journal');},
+    process:{stderr:{write:(message:string)=>notices.push(message)}},extension:undefined as unknown,
+  };
+  const handlers=new Map<string,(event:unknown,ctx:unknown)=>void>();
+  const pi={on:(event:string,handler:(event:unknown,ctx:unknown)=>void)=>handlers.set(event,handler)};
+  function load(){
+    handlers.clear();sandbox.extension=undefined;
+    runInNewContext(readFileSync(shim,'utf8').replace('export default','globalThis.extension ='),sandbox,
+      {contextCodeGeneration:{strings:false,wasm:false}});
+    (sandbox.extension as (api:typeof pi)=>void)(pi);
+    expect([...handlers.keys()]).toEqual(['session_start']);
+    handlers.get('session_start')!({}, {hasUI:reload,ui:{notify:(message:string)=>notices.push(message)}});
+  }
+  if(reload){load();expect(effects).toEqual(['store']);}
+  const before=[...effects],journal=saveLegacyFence(site,at,captureLegacyShim(shim));
+  await installLegacyFence(site,at,journal,async()=>{});
+  expect(captureLegacyShim(shim).sha256).toBe('af9632e98c559169a0059c3f585bf6690d515ec4bc2354e781929a3725ac810b');
+  load();expect(effects).toEqual(before);expect(notices).toEqual([expect.stringContaining(run)]);
 });
 
 it("worker dies after inert rename: a fresh observation permits exact old bytes and mode to be recovered", async () => {
@@ -187,7 +213,7 @@ it("synthetic hooks require bound proof before fencing and hold without a restor
     {kind:"package",complete:true,paths:[]},{kind:"recovery",complete:true,paths:[]}],active:[shim],blocked:{input:true,automatic:true,reload:true}};
   const release = {archiveSha256:"5".repeat(64),releaseSha256:"6".repeat(64),build:"new",pi:"1.6.0",lockSha256:"7".repeat(64),readyAt:1,schema:15};
   const cut = {id:"ledger-v15" as const,mode:"trial" as const,attempt:run,approval:"8".repeat(64),scope:"9".repeat(64),release:release.releaseSha256,
-    old:{[site.machine]:tree},helper,policy:"a".repeat(64),window:{start:0,end:100},environment:"isolated" as const};
+    old:{[site.machine]:tree},helperManifestSha256:'a'.repeat(64),helper:helperPins([site.machine],helper),policy:"a".repeat(64),window:{start:0,end:100},environment:"isolated" as const};
   const input:Artifact = {name:"spec.json",sha256:zero,bytes:0};
   function request(step:"stage"|"pause"|"restart", ordinal:number, data:unknown):Request & {inputsSha256:string} {
     const inputsSha256 = createHash("sha256").update(canonicalJson(data)).digest("hex");
@@ -200,8 +226,8 @@ it("synthetic hooks require bound proof before fencing and hold without a restor
   const p:LegacyPorts = {cut,async inventory() {throw Error('catalog-before-stop');},
     async active() {return {revision:rev,build:marker,tree,loaders:[shim]};},async blocked() {return {ok:true};},async verifyStage(_site,q) {expect(q.action).toBe(stageRequest.action);return stage;},
     async probe() {return {scope:cut.scope,policy:cut.policy,build,loaders,space:[{device:"one",free:100,safety:5,reserve}],reservations:[{device:"one",bytes:65,verified:true}],
-      oldSchema:14,newSchema:15,stageRequest,stage,readiness:{fixture:"e".repeat(64),observedFixture:"e".repeat(64),inspection:"f".repeat(64),observedInspection:"f".repeat(64),format:2},
-      wrapper:{approved:"a".repeat(64),observed:"a".repeat(64)},newShim:{approved:"b".repeat(64),observed:"b".repeat(64)}};},
+      oldSchema:14,newSchema:15,stageRequest,stage,readiness:{name:"receipt.json",bytes:123,sha256:"e".repeat(64)},
+      wrapper:{approved:"a".repeat(64),observed:"a".repeat(64)}};},
     readInputs(_site,q,parse) {if (!("inputsSha256" in q) || q.inputsSha256 !== createHash("sha256").update(canonicalJson(inputs)).digest("hex")) throw Error("bad-input");return parse(inputs);}};
   const hooks = legacyHooks(p), capability = await hooks.preflight(site,release,at);
   expect(capability.name).toBe("legacy-capability.json");
@@ -222,7 +248,10 @@ it("synthetic hooks require bound proof before fencing and hold without a restor
   expect(readFileSync(shim)).toEqual(oldBytes);
   inputs = {capability:{artifact:capability,from:at}};
   const fence = request("pause",0,inputs); mkdirSync(join(site.runDir,run,fence.action,"act"),{recursive:true,mode:0o700});
-  const journal = await hooks.fence(site,fence);
+  await expect(hooks.fence(site,fence)).rejects.toThrow('legacy-capability-unverified');
+  let guards=0;
+  const journal = await hooks.fence(site,fence,async()=>{guards++;});
+  expect(guards).toBe(2);
   expect(startPi(shim).opens).toBe(0);
   inputs = {journal:{artifact:journal,from:{run,action:fence.action,slot:"act"}}};
   const restore = request("restart",0,inputs); mkdirSync(join(site.runDir,run,restore.action,"act"),{recursive:true,mode:0o700});

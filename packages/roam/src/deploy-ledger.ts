@@ -30,6 +30,7 @@ export type ReadyPorts = {
   installed(d:Driver):Promise<readonly Pin[]>;
   verifyCohortInstall(d:Driver,installed:readonly Pin[]):Promise<void>;
   cold(d:Driver,machine:MachineId):Promise<ColdObservation>;
+  activateLoaders(d:Driver,installed:readonly Pin[]):Promise<void>;
   resumeServices(d:Driver):Promise<void>;
   verifyRestrictedServices(d:Driver):Promise<void>;
   health(d:Driver):Promise<void>;
@@ -164,6 +165,7 @@ export async function ledgerReady(d:Driver,p?:ReadyPorts):Promise<void> {
         turn.state === "stopped" && isDeepStrictEqual(turn.owner,prior.owner));
     }
   }
+  await step(()=>p.activateLoaders(d,installed));
   await step(()=>p.resumeServices(d));
   await step(()=>p.verifyRestrictedServices(d));
   await step(()=>p.health(d));
@@ -266,7 +268,7 @@ export function createLedgerMigration(bindings:LedgerBindings):Migration {
   const p = bindings.ready;
   requireReady(p && typeof p.confirmed === "function" && typeof p.requireCommitted === "function" && typeof p.installed === "function" &&
     typeof p.verifyCohortInstall === "function" && typeof p.cold === "function" &&
-    typeof p.resumeServices === "function" && typeof p.verifyRestrictedServices === "function" && typeof p.health === "function" && typeof p.awaitSync === "function" &&
+    typeof p.activateLoaders === "function" && typeof p.resumeServices === "function" && typeof p.verifyRestrictedServices === "function" && typeof p.health === "function" && typeof p.awaitSync === "function" &&
     typeof p.readSite === "function" && typeof p.withHub === "function" && typeof p.verifyDelivery === "function");
   const providers = new Map<DbVerb,Provider>([...bindings.preparation,...bindings.repeat,...bindings.apply]);
   return {id:"ledger-v15",preflight:bindings.preflight,fence:bindings.fence,restoreShim:bindings.restoreShim,

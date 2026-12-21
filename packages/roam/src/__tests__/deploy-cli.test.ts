@@ -1,3 +1,6 @@
+import {nativeFixture} from './deploy-native-fixture';
+import {helperPins} from './deploy-helper-fixture';
+import {idleRestarters} from './deploy-restarter-fixture';
 import { describeCutScope, type Scope } from "../deploy-cut-approval";
 import { existsSync, linkSync, unlinkSync, chmodSync, symlinkSync } from "node:fs";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -34,6 +37,12 @@ test('retirement selection checks enrollment and rejects mixed or relative argum
   expect(await call(...args,'--protect',protect)).toBe(2);
   expect(await call('--protect','local','--out',out)).toBe(2);
   for(const flag of ['--release','--resume','--approve']) expect(await call(...args,flag,out)).toBe(2);
+  const link=join(root,'alias');symlinkSync(out,link);
+  for (const bad of ['relative','/',link,join(link,'absent'),`${link}/../other`])
+    expect(await call(...args,'--disposable-prefix',bad)).toBe(2);
+  expect(await call('--disposable-prefix',`${out}/./`,...args,'--disposable-prefix',join(root,'missing'),'--disposable-prefix',out)).toBe(1);
+  expect(messages.at(-1)).toContain('admission-not-enrolled');
+  expect(await runDeploy(root,['--status',run,'--disposable-prefix',out],{out:()=>{},err:()=>{}})).toBe(2);
   expect(await call(...args)).toBe(1);
   expect(messages.at(-1)).toContain('admission-not-enrolled');
 });
@@ -101,10 +110,15 @@ const fixtureOwner={async checkLaunch(){},async ownerOperation(){return 'trial' 
 }};
 function trialInput(root:string, peers:{uuid:string;core:string}[],end=Number.MAX_SAFE_INTEGER) {
   const machines=[{uuid:hub,core:"local"},...peers].map(({uuid:id,core})=>({id,core,build:sha}));
-  const scope:Scope={machines,controller:hub,router:run,command:sha,successor:null,helper:sha,policy:sha,release:sha,environment:"isolated",
+  const bytes=canonicalJson({v:2,machines:Object.fromEntries(machines.map(({id,core})=>[id,{platform:id===hub?'darwin':'linux',arch:id===hub?'arm64':'x64',native:nativeFixture(id===hub),nodePath:'/node',restarters:idleRestarters(),reserveBytes:1,
+    roots:{approved:[root],transcripts:[],formerWriters:[],state:[]},managers:[{kind:id===hub?'launchd':'systemd',
+      id:id===hub?'com.spider.roam.hub':'spider-roam-supervisor.service',owner:501,route:{coreId:core,socket:'/fixture/socket'}}]}]))});
+  const policy=createHash('sha256').update(bytes).digest('hex');
+  const scope:Scope={machines,controller:hub,router:run,command:sha,successor:null,helperManifestSha256:'a'.repeat(64),helper:helperPins(machines.map(m=>m.id),sha),policy,release:sha,environment:"isolated",
     limits:Object.fromEntries(machines.map(m=>[m.id,{partBytes:1234,planBytes:5678}]))};
   const window={start:0,end}, {scopeSha256,contextSha256,environment}=describeCutScope(scope,window);
   const dir=join(root,"roam/deploy/cut-inputs");mkdirSync(dir,{recursive:true,mode:0o700});
+  writeFileSync(join(dir,`${policy}.json`),bytes,{mode:0o600,flag:'wx'});
   writeFileSync(join(dir,`${scopeSha256}.json`),canonicalJson(scope),{mode:0o600,flag:"wx"});
   return {scopeSha256,contextSha256,environment,window,mode:"trial" as const};
 }
@@ -151,7 +165,20 @@ test("a trial start consumes its approved attempt and rejects changed or repeate
   const errors:string[]=[];
   expect(await runDeploy(root,trial,{...io,err:s=>errors.push(s)},{...ports,...installed,cacheInputs:async()=>file})).toBe(1);
   expect(existsSync(used)).toBe(false);
-  expect(errors.join('')).toMatch(/snapshot-missing:.*managers.route.socket.*roots.*installed.*readiness.fixture.*shim.mode/);
+  expect(errors.join('')).toContain('trial-site-bindings-missing');
+  const sourceDir=join(root,'roam/deploy/cut-inputs');
+  const policyPath=join(sourceDir,`${JSON.parse(readFileSync(join(sourceDir,`${migration.scopeSha256}.json`),'utf8')).policy}.json`);
+  const valid=readFileSync(policyPath);
+  const incomplete=JSON.parse(valid.toString());
+  delete incomplete.machines[hub].restarters.channels.login;
+  for (const invalid of [null,{v:1,machines:{}},{v:2,machines:{}},incomplete]) {
+    if(existsSync(policyPath))unlinkSync(policyPath);
+    if(invalid)writeFileSync(policyPath,canonicalJson(invalid),{mode:0o600,flag:'wx'});
+    expect(await runDeploy(root,trial,io,{...ports,cacheInputs:async()=>file})).toBe(1);
+    expect(err.at(-1)).toContain('trial-policy-invalid');
+    expect(existsSync(used)).toBe(false);
+  }
+  unlinkSync(policyPath);writeFileSync(policyPath,valid,{mode:0o600,flag:'wx'});
   for (const reason of ['active-run-exists','route-unavailable']) {
     expect(await runDeploy(root,trial,io,{...ports,cacheInputs:async()=>file,async checkLaunch(){throw Error(reason);}})).toBe(1);
     expect(existsSync(used)).toBe(false);

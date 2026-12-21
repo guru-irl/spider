@@ -120,7 +120,7 @@ export function retainedEvidence(spec:MigrationSpec,hub:Site):{
       effectDigest({...stable,specSha256})===act.r.effectSha256);
     return {act,observation,facts:capture.facts};
   }
-  const verify:MigrationPorts['verify']=(saved,row,source,history)=>{
+  const verify:MigrationPorts['verify']=(saved,row,source,boundary,history)=>{
     try {
       check(same(saved,spec));
       const e=row.event;
@@ -129,9 +129,31 @@ export function retainedEvidence(spec:MigrationSpec,hub:Site):{
         case 'inputs':read(e.pin);return true;
         case 'transfer':return read(e.pin).equals(read(e.source));
         case 'observation':read(e.source);read(e.pin);return true;
-        case 'finish':return e.pin ? !!read(e.pin) : spec.cut.mode==='apply' && !!source && 'intent' in source &&
-          source.intent.action===e.action && (source.intent.step==='convert' || source.intent.step==='ready');
-        case 'close':return source===null && (spec.cut.mode==='apply' ? e.outcome==='completed' :
+        case 'finish': {
+          if (!e.pin) return spec.retirement!==1 && spec.cut.mode==='apply' && !!source && 'intent' in source &&
+            source.intent.action===e.action && (source.intent.step==='convert' || source.intent.step==='ready');
+          const bytes=read(e.pin);
+          if (spec.cut.mode!=='apply') return true;
+          check(source && 'intent' in source && source.intent.action===e.action);
+          const {step}=source.intent;
+          if (step==='prepare') return true;
+          check(boundary?.applyIntent && (step==='convert' || step==='ready'));
+          const {evidence}=strictFleetJson(bytes) as {evidence:unknown[]};
+          check(Array.isArray(evidence) && bytes.equals(encode({run:spec.run,specSha256,action:e.action,step,
+            sites:spec.machines,plan:boundary.applyIntent.plan,evidence})));
+          if (step==='convert') {
+            const committed=boundary.children.filter(c=>c.parent===e.action && c.verb==='db:committed');
+            return spec.machines.every(m=>committed.some(c=>c.target===m && c.result?.outcome==='success')) &&
+              same(evidence,committed.map(c=>c.result));
+          }
+          const sites=evidence as import('./deploy-ledger').SiteReadback[];
+          return sites.length===spec.machines.length && spec.machines.every(machine=>sites.some(site=>site.machine===machine &&
+            site.localUpgradeHolds===0 && site.doctor.every(d=>d.severity!=='block') &&
+            site.reader.minSchema<=15 && site.reader.maxSchema>=15 && /^[0-9a-f]{64}$/.test(site.generation) &&
+            site.generation===sites[0].generation && site.files.length>0 &&
+            site.files.every(f=>f.schema===15 && f.generation===site.generation && /^[0-9a-f]{64}$/.test(f.id))));
+        }
+        case 'close':return source===null && (spec.cut.mode==='apply' ? e.outcome==='completed' || e.outcome==='apply-restored' && e.effects.every(effect=>!!read(effect.pin)) :
           e.outcome==='trial-complete' || e.outcome==='trial-restored' && e.effects.every(effect=>!!read(effect.pin)));
         case 'result': {
           if (e.outcome!=='success') return e.pin===null;

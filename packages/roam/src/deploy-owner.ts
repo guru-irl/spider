@@ -374,6 +374,16 @@ async function copyDependencies(source:string,staging:string):Promise<void> {
       await copy(dependency,src,target,next,Object.hasOwn(optionalDeps,dependency));
     }
   }
+  const binding=join(dirname(dirname(dirname(staging))),"approval-bindings",`${basename(dirname(staging))}.json`);
+  if (lstatSync(binding,{throwIfNoEntry:false})) {
+    const saved=await pointer(binding,1048576);
+    if (object(saved) && saved.operation==='migration') {
+      const peers=root.peerDependencies,names=root.deployScreenPeers;
+      if (!object(peers) || !Array.isArray(names) || names.length!==1 || typeof names[0]!=="string" || !Object.hasOwn(peers,names[0]))
+        throw Error('operator-screen-missing');
+      await copy(names[0],source,staging,new Map(),false);
+    }
+  }
   for (const name of ["better-sqlite3","sqlite-vec"]) if (Object.hasOwn(declared,name)) await copy(name,source,staging,new Map(),false);
 }
 async function copyOperator(dir:string):Promise<void> {
@@ -509,8 +519,40 @@ async function prepare(root:string,a:Active):Promise<void> {
   }
   try {await exclusive(join(dir,"owner.log"),Buffer.alloc(0));} catch (error) {if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;}
 }
-type Terminal = "trial-restored"|"trial-complete"|"completed"|"restored"|"cancelled";
+// A rejected observation is terminal only before the first spec or journal.
+// Pending work, including a lost reply, must still settle on the original run.
+const refusal=/^(?:snapshot-(?!pending$)[a-zA-Z-]{1,48}|trial-enrollment-[a-z-]+|trial-policy-invalid|stage-(?:receipt|conflict|invalid|unverified|worker|path|checks-conflict)|build-incompatible|space-unavailable)$/;
+function preSpec(dir:string):boolean {
+  return ['spec.json','fleet.json'].every(name=>!lstatSync(join(dir,name),{throwIfNoEntry:false}));
+}
+export async function blockedTrial(root:string,run:string,approval?:Approval):Promise<string|null>{
+  if(!uuid(run)) throw Error('run-unavailable');
+  const dir=runPath(root,run),file=join(dir,'blocked.json');
+  if(!lstatSync(file,{throwIfNoEntry:false})) return null;
+  const base=join(root,'roam/deploy');
+  const binding=await pointer(join(base,'approval-bindings',`${run}.json`),ACTIVE_BYTES);
+  const record=await pointer(file,4096);
+  if(!preSpec(dir) || !object(binding) || binding.operation!=='trial' || !object(binding.approval) || binding.approval.attempt!==run ||
+     approval && canonicalJson(binding.approval)!==canonicalJson(approval) ||
+     !object(record) || !keys(record,['version','run','approvalSha256','reason']) || record.version!==1 || record.run!==run ||
+     record.approvalSha256!==hash(canonicalJson(binding.approval)) || typeof record.reason!=='string' || !refusal.test(record.reason) ||
+     canonicalJson(await pointer(join(base,'approval-attempts',`${run}.json`)))!==canonicalJson({version:1,attempt:run,archiveSha256:binding.approval.archiveSha256}))
+    throw Error('trial-block-invalid');
+  return record.reason;
+}
+export async function blockTrial(root:string,approval:Approval,error:unknown):Promise<void>{
+  const run=approval.attempt,dir=runPath(root,run);
+  if(!(error instanceof Error) || !refusal.test(error.message) || !preSpec(dir)) throw error;
+  const active=await readActive(root);
+  if(!active || active.run!==run || active.phase!=='starting' || canonicalJson(active.input.approval)!==canonicalJson(approval) ||
+      await ownerOperation(root,run)!=='trial') throw error;
+  await exclusive(join(dir,'blocked.json'),Buffer.from(canonicalJson({version:1,run,approvalSha256:hash(canonicalJson(approval)),reason:error.message})));
+  if(await blockedTrial(root,run,approval)!==error.message) throw error;
+}
+
+type Terminal = "blocked"|"apply-restored"|"trial-restored"|"trial-complete"|"completed"|"restored"|"cancelled";
 async function terminalOutcome(root:string,a:Active):Promise<Terminal|null> {
+  if(await blockedTrial(root,a.run,a.input.approval)) return "blocked";
   const fleet = join(runPath(root,a.run),"fleet.json");
   try {await lstat(fleet);} catch (error) {if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error;}
   const {run:state} = await readFleetRecordAny(runPath(root,a.run)), spec = state.spec, release = a.input.release, approval = a.input.approval;
@@ -519,14 +561,33 @@ async function terminalOutcome(root:string,a:Active):Promise<Terminal|null> {
       spec.releaseSha256 !== release.releaseSha256 || spec.schema !== release.schema || spec.build.join("\n") !== release.build ||
       spec.machines.length !== machines.size || spec.machines.some(machine => !machines.has(machine))) throw Error("active-invalid");
   if (spec.version===3 && (spec.cut.approval!==hash(canonicalJson(approval)) || spec.cut.attempt!==a.run)) throw Error('active-invalid');
-  return state.outcome === 'trial-restored' || state.outcome === 'trial-complete' || state.outcome === "completed" || state.outcome === "restored" || state.outcome === "cancelled" ? state.outcome : null;
+  return state.outcome === 'apply-restored' || state.outcome === 'trial-restored' || state.outcome === 'trial-complete' || state.outcome === "completed" || state.outcome === "restored" || state.outcome === "cancelled" ? state.outcome : null;
 }
-export async function ownerOperation(root:string,run:string):Promise<'trial'|'compatible'> {
+export async function planCommand(root:string,run:string):Promise<string> {
+  if (!uuid(run)) throw Error('operator-unverified');
+  const {node}=await verifyOperator(runPath(root,run));
+  return [node,cliPath(root,run),'roam','deploy','--approve-plan',run].map(quote).join(' ');
+}
+export async function requireSavedOperator(root:string,run:string,entry:'cli'|'screen'='cli'):Promise<void> {
+  const expected=entry==='cli'?cliPath(root,run):join(runPath(root,run),'operator/dist/herdr/deploy-cut-screen.mjs');
+  if (!uuid(run) || process.argv[1]!==expected) throw Error('operator-unverified');
+  const pin=await verifyOperator(runPath(root,run));
+  if (await realpath(process.execPath)!==pin.node) throw Error('node-changed');
+}
+export async function ownerOperation(root:string,run:string):Promise<'trial'|'compatible'|'migration'> {
   const active=await readActive(root);
   if (!active || active.run!==run || active.input.approval.attempt!==run) throw Error('owner-binding-invalid');
   const binding=await pointer(join(root,'roam/deploy/approval-bindings',`${run}.json`),1048576);
   if (!object(binding) || binding.version!==1 || canonicalJson(binding.approval)!==canonicalJson(active.input.approval) ||
-      binding.releaseSha256!==active.input.release.releaseSha256 || (binding.operation!=='trial' && binding.operation!=='compatible')) throw Error('approval-scope-mismatch');
+      binding.releaseSha256!==active.input.release.releaseSha256 || (binding.operation!=='trial' && binding.operation!=='compatible' && binding.operation!=='migration')) throw Error('approval-scope-mismatch');
+  if (binding.operation==='migration') {
+    if (!object(binding.migration) || binding.migration.mode!=='apply') throw Error('approval-scope-mismatch');
+    const {applyTrial,withMigrationApproval}=await import('./deploy-approve');
+    await withMigrationApproval(root,active.input.approval,async b=>{
+      if (!b.used || b.mode!=='apply') throw Error('approval-required');
+      await applyTrial(root,active.input.approval);
+    });
+  }
   return binding.operation;
 }
 async function launchRoute(root:string,input:Start) {
@@ -536,10 +597,11 @@ async function launchRoute(root:string,input:Start) {
   return coreAt(root,siteFor(root,{input}),socket);
 }
 /** Called under the approval lock after caching and before writing the one-use marker. */
-export async function checkLaunch(root:string,input:Start):Promise<void> {
+export async function checkLaunch(root:string,input:Start,expected?:Route):Promise<void> {
   const active=await readActive(root);
   if (active && !(await terminalOutcome(root,active))) throw Error('active-run-exists');
-  await launchRoute(root,input);
+  const route=await launchRoute(root,input);
+  if(expected && canonicalJson(route)!==canonicalJson(expected))throw Error("route-unavailable");
 }
 export async function launchDeploy(root:string,input:{release:Release;approval:Approval}|{resume:string}):Promise<{run:string;cli:string}> {
   if (!isAbsolute(root) || resolve(root) !== root || await realpath(root) !== root) throw Error("unsafe-deploy-directory");
@@ -621,6 +683,7 @@ export async function ownDeploy(root:string,run:string,drive:(dir:string)=>Promi
     await bindOwner(root,run);
     const a = await readActive(root);
     if (!a || a.run !== run || a.phase !== "starting") throw Error("owner-binding-invalid");
+    if(await blockedTrial(root,run,a.input.approval)) return;
     const pin = await verifyOperator(dir);
     if (await realpath(process.execPath) !== pin.node) throw Error("node-changed");
     const birth = ownerBirth(process.pid,env);

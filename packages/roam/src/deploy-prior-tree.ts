@@ -3,7 +3,7 @@ import { dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { artifactPath, canonicalJson, strictFleetJson, type Artifact, type Site } from "./deploy-wire";
 import { privateBytes, publishEvidence } from "./fleet-observe";
-import { publicationRecordContents, readPublishedRecord } from "./deploy-publication-record";
+import { publicationRecordContents, readPublishedRecord, type ShimExpectation } from "./deploy-publication-record";
 import { verifyInstalledTree, type PriorTree } from "./deploy-mac";
 
 export type PriorTreeOrigin = {run:string;action:string;slot:string};
@@ -19,8 +19,8 @@ function entry(value:unknown,dependency:boolean):Entry {
     typeof value.exec === "boolean" && (!dependency || typeof value.version === "string" && !!value.version));
   return {path:value.path,size:value.size as number,sha256:value.sha256,exec:value.exec};
 }
-async function approvedTree(site:Site):Promise<Buffer> {
-  const published = await readPublishedRecord(site), contents = publicationRecordContents(published.bytes);
+export async function readApprovedPriorTree(site:Site,expected?:ShimExpectation):Promise<Buffer> {
+  const published = await readPublishedRecord(site,expected), contents = publicationRecordContents(published.bytes);
   const manifest = strictFleetJson(Buffer.from(contents.manifest)), index = strictFleetJson(Buffer.from(contents.platforms));
   check(object(manifest) && manifest.archiveSha256 === published.sha && Array.isArray(manifest.entries) && manifest.entries.length > 0 && manifest.entries.length <= 20000 &&
     typeof manifest.lockSha256 === "string" && /^[a-f0-9]{64}$/.test(manifest.lockSha256) && object(index) && index.archiveSha256 === published.sha &&
@@ -42,18 +42,18 @@ async function approvedTree(site:Site):Promise<Buffer> {
   const recordRoot = dirname(dirname(published.path));
   const pkg = site.role === "hub" ? recordRoot : join(recordRoot,"node_modules/@guru-irl/spider");
   verifyInstalledTree(pkg,tree,hash(bytes));
-  const after = await readPublishedRecord(site);
+  const after = await readPublishedRecord(site,expected);
   check(after.sha === published.sha && after.path === published.path && after.manifestSha256 === published.manifestSha256 && after.bytes.equals(published.bytes));
   return bytes;
 }
-export async function capturePriorTree(site:Site,at:PriorTreeOrigin):Promise<Artifact> {
-  check(at.slot === "act");
-  const bytes = await approvedTree(site), name = "prior-tree.json";
+export async function capturePriorTree(site:Site,at:PriorTreeOrigin,expected?:ShimExpectation):Promise<Artifact> {
+  check((!expected || expected.mode==="active" || expected.mode==="inert" && expected.run===at.run) && at.slot === "act");
+  const bytes = await readApprovedPriorTree(site,expected), name = "prior-tree.json";
   publishEvidence(artifactPath(site,at.run,at.action,at.slot,name),bytes);
   return {name,bytes:bytes.length,sha256:hash(bytes)};
 }
-export async function verifyPriorTree(site:Site,at:PriorTreeOrigin,ref:Artifact):Promise<void> {
-  check(at.slot === "act" && ref.name === "prior-tree.json");
+export async function verifyPriorTree(site:Site,at:PriorTreeOrigin,ref:Artifact,expected?:ShimExpectation):Promise<void> {
+  check((!expected || expected.mode==="active" || expected.mode==="inert" && expected.run===at.run) && at.slot === "act" && ref.name === "prior-tree.json");
   const bytes = privateBytes(artifactPath(site,at.run,at.action,at.slot,ref.name),1048576);
-  check(bytes.length === ref.bytes && hash(bytes) === ref.sha256 && isDeepStrictEqual(bytes,await approvedTree(site)));
+  check(bytes.length === ref.bytes && hash(bytes) === ref.sha256 && isDeepStrictEqual(bytes,await readApprovedPriorTree(site,expected)));
 }

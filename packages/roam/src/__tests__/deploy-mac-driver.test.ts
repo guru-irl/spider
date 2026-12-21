@@ -1,3 +1,4 @@
+import {applyFixture} from './deploy-migration-install-fixture';
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -93,7 +94,7 @@ async function fixture(crashOrdinal: number, failPeer?: string, splitPeer?: stri
   };
   const real = createMacDriver(deps), driver: PublicationDriver = { ...real,
     async prepare(...args) { const result = await real.prepare(...args); observed = result.replacements; return result; } };
-  return { site, root, inputs, first, second, observerNonce, current, previous, sibling, marker, cliLink, ids, before, after, slots, events, begun, driver,
+  return { deps, newShim, site, root, inputs, first, second, observerNonce, current, previous, sibling, marker, cliLink, ids, before, after, slots, events, begun, driver,
     observed: () => observed!, setInputs: (value: InstallInputs) => { bound = value; }, setManagerLoaded: () => { managerLoaded = true; }, gates: () => gates };
 }
 
@@ -180,4 +181,21 @@ it("holds before the Mac rename when the CLI link has changed", async () => {
   const f = await fixture(99); unlinkSync(f.cliLink); symlinkSync("/wrong/cli", f.cliLink);
   await expect(publishMac(f.site, f.first, f.driver)).rejects.toThrow();
   expect(existsSync(f.current)).toBe(true); expect(existsSync(f.previous)).toBe(false);
+});
+
+it('requires a site conversion latch and publishes the migration with the run notice still inert',async()=>{
+  const f=await fixture(99),m=applyFixture(f.site,f.first,f.inputs,f.newShim);
+  f.setInputs(m.inputs);
+  const driver=createMacDriver({...f.deps,migration:m.migration});
+  const publish=()=>publishMac(f.site,f.first,driver);
+  const latch=m.state.firstApply;
+  m.state.firstApply=null;
+  await expect(publish()).rejects.toThrow('migration-install-latch');
+  m.state.firstApply=latch;m.state.progress.converted=false;
+  await expect(publish()).rejects.toThrow('migration-install-latch');
+  m.state.progress.converted=true;
+  expect(m.calls()).toBe(0);
+  expect((await publish()).name).toBe('publication.json');
+  expect(m.calls()).toBe(1);
+  expect(readFileSync(m.shim)).toEqual(m.bytes);
 });

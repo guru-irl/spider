@@ -1,3 +1,4 @@
+import {helperPins} from './deploy-helper-fixture';
 import { createHash, randomUUID } from "node:crypto";
 import { syncBuiltinESMExports } from "node:module";
 import fsPromises from "node:fs/promises";
@@ -376,7 +377,7 @@ async function migrationFleet(mode: Cut["mode"] = "trial", stopped = 8) {
   const f = await fleet(8, true), [hub, peer] = f.machines;
   const cut: Cut = {
     id: "ledger-v15", mode, attempt: randomUUID(), approval: d, scope: d, release: d, old: f.initial.spec.settings,
-    helper: d, policy: d, window: { start: 1, end: 2 }, environment: "isolated"
+    helperManifestSha256:'a'.repeat(64),helper:helperPins(f.machines,d), policy: d, window: { start: 1, end: 2 }, environment: "isolated"
   };
   const trace: string[] = [], fault = { after: "", corrupt: false, latch: false };
   const hit = (step: string) => {
@@ -686,7 +687,7 @@ test.each(["machine", "slot", "ambiguity", "bytes", "cut", "latch"])("migration 
 test("the driver grants only an authenticated retirement skip",async()=>{
   const f=await migrationFleet(),hub=f.machines[0],root=f.ports.cut!;
   const machines=[...f.machines].sort(),scope={cohort:machines.map(id=>({id,core:`core-${id}`})),limits:Object.fromEntries(machines.map(id=>[id,{partBytes:1,planBytes:1}])),
-    release:d,old:root.old,helper:d,policy:d,window:root.window};
+    release:d,old:root.old,helperManifestSha256:'a'.repeat(64),helper:helperPins(Object.keys(root.old),d),policy:d,window:root.window};
   root.scope=sha(canonicalJson(scope));f.progress.cut.scope=root.scope;
   for(const site of f.ports.sites.values()) site.cut=structuredClone(root);
   const docs=new Map<string,Buffer>(),input=f.journal.inputs;

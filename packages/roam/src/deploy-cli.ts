@@ -1,5 +1,7 @@
-import {runSelectRetire} from './deploy-select';
-import { snapshotRefusal } from './deploy-hub-enrollment';
+import {normalizeDisposablePrefixes,runSelectRetire} from './deploy-select';
+import { enrollmentPolicy } from './deploy-hub-enrollment';
+import {ForwardOnly} from './deploy-ledger-intent';
+import {approvePlan,waitingForPlan} from './deploy-apply-decision';
 import { driveTrial, type TrialOwnerIO } from "./deploy-trial-compose";
 import { isDeepStrictEqual } from "node:util";
 import { closeSync, constants, fsyncSync, linkSync, lstatSync, openSync, readdirSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
@@ -8,7 +10,7 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { withProcessLock } from "@spider/herdr/sessions/registry";
 import { isMachineId } from "./machine-id";
 import { fleetStatus } from "./fleet-status";
-import { ownerOperation, checkLaunch, bindOwner, launchDeploy, ownDeploy, readRoute } from "./deploy-owner";
+import { blockedTrial, planCommand, ownerOperation, checkLaunch, bindOwner, launchDeploy, ownDeploy, readRoute } from "./deploy-owner";
 import { readFleetRecordAny, buildLines, openRun, reasons, transition, workerFor, type FleetRun, type FleetSpec, type Reason } from "./fleet-record";
 import { advance, foldReceipt, pinnedRequest, type AdvancePorts, type PreconditionSource } from "./fleet-step";
 import { privateBytes, privateDirectory } from "./fleet-observe";
@@ -16,7 +18,7 @@ import { settle, type SettleContext } from "./deploy-action";
 import type { DeployRoute } from "./deploy-route";
 import { readApproval, readRelease, type Approval, type Release } from "./deploy-release";
 import { observedScope, type EnrolledMachine } from "./deploy-compose";
-import { approveRelease, saveCutInput, cacheDeployInputs, requireMigrationWindow, useDeployApproval, type DeployOperation, type MigrationApproval } from "./deploy-approve";
+import { retainedRunCut, approveRelease, saveCutInput, cacheDeployInputs, requireMigrationWindow, useDeployApproval, type DeployOperation, type MigrationApproval } from "./deploy-approve";
 import { canonicalJson, encodeRequest, parseRequest, strictFleetJson, type IO, type Request } from "./deploy-wire";
 
 export type EnrolledScope = {hub:string;peers:readonly {uuid:string;core:string}[];cohort:readonly string[]; enrollment?:readonly EnrolledMachine[]};
@@ -186,14 +188,34 @@ function peersEqual(a:EnrolledScope["peers"],b:EnrolledScope["peers"]):boolean {
   return isDeepStrictEqual(sort(a),sort(b));
 }
 
-function available(ports:DeployPorts,operation:'trial'|'compatible') {
+function available(ports:DeployPorts,operation:DeployOperation) {
   if (ports.driverAvailable?.()===false) return false;
   if (operation==='compatible') return typeof ports.drive==='function';
   const io=ports.trial;
+  if (operation==='migration' && !io?.apply) return false;
   return ports.migrationAvailable?.()!==false && !!io && [io.bindings,io.pipeline,io.retirementFiles].every(f=>typeof f==='function');
 }
-function migrationStatus(io:IO,phase:'status'|'resume',run:import('./fleet-migration').MigrationState):number {
+async function reportBlocked(root:string,run:string,phase:'status'|'resume',io:IO):Promise<boolean>{
+  const reason=await blockedTrial(root,run);
+  if(!reason)return false;
+  io.out(`${JSON.stringify({version:3,run,phase,outcome:'blocked',reason,counts:{},newApprovalRequired:true,
+    recovery:'Fix the reported issue and request a new approval.'})}\n`);
+  return true;
+}
+async function migrationStatus(root:string,io:IO,phase:'status'|'resume',run:import('./fleet-migration').MigrationState):Promise<number> {
   const {outcome,revision,targets,spec:{run:id}}=run;
+  const hold=join(run.directory,`apply-hold-${revision}.json`);
+  if (run.spec.cut.mode==='apply' && outcome==='active' && lstatSync(hold,{throwIfNoEntry:false})) {
+    const saved=strictFleetJson(privateBytes(hold,4096)) as {revision:number;specSha256:string;reason:string};
+    if (saved.revision!==revision || saved.specSha256!==run.specSha256 || new ForwardOnly(Error(saved.reason)).reason!==saved.reason) throw Error('hold-invalid');
+    io.out(`${JSON.stringify({version:3,run:id,phase,outcome:'blocked',revision,reason:saved.reason})}\n`);
+    return 1;
+  }
+  const waiting=waitingForPlan(run);
+  if(waiting){
+    io.out(`${JSON.stringify({version:3,run:id,phase,outcome:'waiting-for-plan-decision',plan:waiting,revision,recovery:await planCommand(root,id)})}\n`);
+    return 3;
+  }
   const counts:Record<string,number>={};
   for(const t of targets)counts[t.next]=(counts[t.next]??0)+1;
   io.out(`${JSON.stringify({version:3,run:id,phase,outcome,revision,counts,...(outcome==='active'?{recovery:`spider roam deploy --resume ${id}`}:{})})}\n`);
@@ -202,13 +224,22 @@ function migrationStatus(io:IO,phase:'status'|'resume',run:import('./fleet-migra
 
 export async function runDeploy(root:string,args:readonly string[],io:IO,ports:DeployPorts = {}):Promise<number> {
   if(args[0]==='--select-retire'){
-    const values=flagValues(args.slice(1),['--protect','--out'],false);
+    const prefixes:string[]=[],single:string[]=[];
+    for (let i=1;i<args.length;i+=2) {
+      if (args[i]==='--disposable-prefix') prefixes.push(args[i+1]);
+      else single.push(args[i],args[i+1]);
+    }
+    let disposablePrefixes:string[];
+    try {disposablePrefixes=normalizeDisposablePrefixes(prefixes);}
+    catch {io.err('Invalid deploy arguments.\n');return 2;}
+    const values=flagValues(single,['--protect','--out'],false);
     const protectFile=values?.get('--protect'),outDir=values?.get('--out');
     if(!protectFile || !outDir || ![protectFile,outDir].every(file=>isAbsolute(file) && resolve(file)===file && !/[\x00-\x1f\x7f]/.test(file))){
       io.err('Invalid deploy arguments.\n');return 2;
     }
-    return runSelectRetire({root,protectFile,outDir},io);
+    return runSelectRetire({root,protectFile,outDir,disposablePrefixes},io);
   }
+  if (args.length===2 && args[0]==='--approve-plan' && isMachineId(args[1])) return approvePlan(root,args[1],io);
   if (args.length === 2 && args[0] === "--status" && isMachineId(args[1])) {
     const id = args[1], dir = join(root,"roam","deploy","runs",id);
     let hasFleet:boolean;
@@ -216,6 +247,7 @@ export async function runDeploy(root:string,args:readonly string[],io:IO,ports:D
     catch {io.out(`${JSON.stringify({version:2,phase:"status",outcome:"blocked",reason:"unavailable",counts:{}})}\n`);return 1;}
     if (!hasFleet) {
       try {
+        if(await reportBlocked(root,id,'status',io))return 1;
         await readRoute(root,id);
         const info = lstatSync(dir);
         if (!info.isDirectory() || info.isSymbolicLink() || info.uid !== process.getuid?.() || (info.mode & 0o7777) !== 0o700 || realpathSync(dir) !== dir) throw Error("unavailable");
@@ -227,7 +259,7 @@ export async function runDeploy(root:string,args:readonly string[],io:IO,ports:D
     try {
       inspected=await readFleetRecordAny(dir);
       if (inspected.run.spec.run!==id) throw Error('record-invalid');
-      if (inspected.v===3) return migrationStatus(io,'status',inspected.run);
+      if (inspected.v===3) return await migrationStatus(root,io,'status',inspected.run);
     } catch {io.out(`${JSON.stringify({phase:'status',outcome:'blocked',reason:'record-invalid',counts:{}})}\n`);return 1;}
     const saved:{run?:FleetRun} = {};
     const output:string[] = [];
@@ -256,7 +288,8 @@ export async function runDeploy(root:string,args:readonly string[],io:IO,ports:D
       await (ports.bindOwner ?? bindOwner)(args[3],args[1]);
       const operation=await (ports.ownerOperation??ownerOperation)(args[3],args[1]);
       const trial=ports.trial;
-      const ownerDrive=operation==='trial' && trial ? (dir:string)=>driveTrial(args[3],args[1],dir,trial) : operation==='compatible'?ports.drive:undefined;
+      const ownerDrive=operation==='compatible'?ports.drive:trial && (operation==='trial'||trial.apply)?
+        (dir:string)=>driveTrial(args[3],args[1],dir,trial,operation==='trial'?'trial':'apply'):undefined;
       if (!ownerDrive) throw Error('driver-unavailable');
       await (ports.ownDeploy ?? ownDeploy)(args[3],args[1],ownerDrive);
       return 0;
@@ -264,17 +297,18 @@ export async function runDeploy(root:string,args:readonly string[],io:IO,ports:D
   }
   if (args.length === 2 && args[0] === "--resume" && isMachineId(args[1])) {
     try {
+      if(await reportBlocked(root,args[1],'resume',io))return 1;
       const operation=await (ports.ownerOperation??ownerOperation)(root,args[1]);
       if (!available(ports,operation)) throw Error('driver-unavailable');
       const result = await (ports.launchDeploy ?? launchDeploy)(root,{resume:args[1]});
       if(result.run!==args[1])throw Error('run-unavailable');
       const dir=join(root,'roam/deploy/runs',result.run);
-      if(operation==='trial' && lstatSync(join(dir,'fleet.json'),{throwIfNoEntry:false})){
+      if(operation!=='compatible' && lstatSync(join(dir,'fleet.json'),{throwIfNoEntry:false})){
         const record=await readFleetRecordAny(dir);
-        if(record.v!==3 || record.run.spec.run!==result.run || record.run.spec.cut.mode!=='trial')throw Error('record-invalid');
-        return migrationStatus(io,'resume',record.run);
+        if(record.v!==3 || record.run.spec.run!==result.run || record.run.spec.cut.mode!==(operation==='trial'?'trial':'apply'))throw Error('record-invalid');
+        return await migrationStatus(root,io,'resume',record.run);
       }
-      io.out(`${JSON.stringify({run:result.run,outcome:operation==='trial'?'active':'pending',recovery:result.cli})}\n`);
+      io.out(`${JSON.stringify({run:result.run,outcome:operation!=='compatible'?'active':'pending',recovery:result.cli})}\n`);
       return 3;
     } catch (error) {
       io.err(error instanceof Error && error.message === "driver-unavailable" ? "Preflight driver unavailable.\n" : "Deploy resume unavailable.\n");
@@ -290,13 +324,13 @@ export async function runDeploy(root:string,args:readonly string[],io:IO,ports:D
         {decision:request.decision,...(request.migration ? {migration:request.migration} : {})});
       io.out(`${JSON.stringify({outcome:"approved",archiveSha256:approval.archiveSha256,attempt:approval.attempt})}\n`);
       return 0;
-    } catch {io.err("Approval refused.\n"); return 1;}
+    } catch (error) {io.err(error instanceof Error && error.message==='new-trial-required'?'A new trial is required for this scope.\n':'Approval refused.\n');return 1;}
   }
   if (args[0] === "--release") {
     const request = startArgs(args);
     if (!request) {io.err("Invalid deploy arguments.\n"); return 2;}
     try {
-      if (request.operation==='migration') throw Error('migration-unavailable');
+      if (request.operation==='migration' && !ports.trial?.apply) throw Error('apply-bindings-missing');
       if (request.operation==='trial' && ports.migrationAvailable?.()===false) {
         await ports.prepareOwner?.(request.operation);
         throw Error('migration-unavailable');
@@ -310,15 +344,16 @@ export async function runDeploy(root:string,args:readonly string[],io:IO,ports:D
         requireMigrationWindow(request.migration);
         return (ports.launchDeploy ?? launchDeploy)(root,{release,approval});
       },request.migration,async () => {
-        await (ports.cacheInputs ?? cacheDeployInputs)(request.file,root,approval);
+        await (ports.cacheInputs ?? cacheDeployInputs)(request.file,root,approval,undefined,request.operation);
         await ports.prepareOwner?.(request.operation);
-        await (ports.checkLaunch??checkLaunch)(root,{release,approval});
+        const route=request.operation!=='compatible'?enrollmentPolicy(root,approval.hub,retainedRunCut(root,approval)).machines[approval.hub].managers[0].route:undefined;
+        await (ports.checkLaunch??checkLaunch)(root,{release,approval},route);
       },current.enrollment);
       io.out(`${JSON.stringify({run:result.run,outcome:"pending",recovery:result.cli})}\n`);
       return 3;
     } catch (error) {
       const message = error instanceof Error ? error.message : "";
-      io.err(message === snapshotRefusal ? `${snapshotRefusal}\n` : message === "driver-unavailable" ? "Preflight driver unavailable.\n" :
+      io.err(message==='apply-bindings-missing'?'Apply bindings missing.\n':message==='new-trial-required'?'A new trial is required for this scope.\n':['trial-policy-invalid','trial-site-bindings-missing','active-run-exists','route-unavailable'].includes(message) ? `${message}\n` : message === "driver-unavailable" ? "Preflight driver unavailable.\n" :
         message === "migration-unavailable" ? "Migration provider unavailable.\n" : "Deployment refused.\n");
       return 1;
     }

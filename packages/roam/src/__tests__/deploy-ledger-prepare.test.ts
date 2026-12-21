@@ -1,3 +1,4 @@
+import {helperPins} from './deploy-helper-fixture';
 import {execFileSync} from 'node:child_process';
 import {chmodSync,existsSync} from 'node:fs';
 import {createHash} from "node:crypto";
@@ -27,7 +28,7 @@ function fixture(reverseScope = false) {
   const limits = Object.fromEntries(machines.map(m=>[m,{partBytes:128*1024*1024,planBytes:1024*1024}]));
   const old = Object.fromEntries(machines.map(m=>[m,hash(`old:${m}`)]));
   const approvedMachines = reverseScope ? [...machines].reverse() : machines;
-  const scopeDocument = {cohort:approvedMachines.map(id=>({id,core:`core-${machines.indexOf(id)}`})),limits,release,old,helper:hash("helper"),policy:hash("policy"),window:{start:0,end:1}};
+  const scopeDocument = {cohort:approvedMachines.map(id=>({id,core:`core-${machines.indexOf(id)}`})),limits,release,old,helperManifestSha256:'a'.repeat(64),helper:helperPins(approvedMachines,hash("helper")),policy:hash("policy"),window:{start:0,end:1}};
   const scopeBytes = Buffer.from(canonicalJson(scopeDocument));
   let completed:CompletedPlan|null = null;
   const origin = (machine:string,ref:Pin["ref"]) => origins.find(p=>p.machine===machine && canonicalJson(p.ref)===canonicalJson(ref));
@@ -52,7 +53,7 @@ function fixture(reverseScope = false) {
   }
   const driver:Driver = {
     run:{spec:{run,hub:machines[0],machines}} as unknown as FleetRun,
-    cut:{id:"ledger-v15",mode:"trial",release,scope:hash(scopeBytes),attempt:run,approval:hash("approval"),old,helper:hash("helper"),policy:hash("policy"),window:{start:0,end:1},environment:"isolated"}, sites:machines,
+    cut:{id:"ledger-v15",mode:"trial",release,scope:hash(scopeBytes),attempt:run,approval:hash("approval"),old,helperManifestSha256:'a'.repeat(64),helper:helperPins(machines,hash("helper")),policy:hash("policy"),window:{start:0,end:1},environment:"isolated"}, sites:machines,
     async check() { log.push("check"); },
     async read(machine:string,ref:Pin["ref"]) { if (!origin(machine,ref)) throw Error("missing-origin"); const result = bytes.get(ref.artifact.sha256); if (!result) throw Error("missing"); return result; },
     async transfer(from:string,to:string,ref:Pin["ref"]) {
@@ -231,7 +232,7 @@ it("journal trial requires its providers and cannot run in apply mode",async()=>
   const missingList=new Map(providers);missingList.delete('db:list');
   expect(()=>bindJournalTrial({...ports,providers:missingList})).toThrow('trial-bindings-unavailable');
   const migration=bindJournalTrial(ports), driver={...f.driver,cut:{...f.driver.cut,mode:'apply' as const}} as import('../deploy-driver-types').Driver;
-  await expect(migration.prepare(driver)).rejects.toThrow('trial-only');
+  await expect(migration.prepare(driver)).rejects.toThrow('migration-mode-mismatch');
   await expect(migration.convert(driver,{} as Pin['ref'])).rejects.toThrow('trial-only');
 });
 

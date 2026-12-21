@@ -14,7 +14,7 @@ import { recordIO } from "./fleet-record";
 import { privateBytes, privateDirectory, publishEvidence } from "./fleet-observe";
 import { launchLocalSnapshot } from "./deploy-job";
 import { verifyLocalStage, verifyStage } from "./deploy-stage";
-import { snapshotLimit, validSnapshots, verifySnapshotBytes, type SnapshotRef, type SnapshotMap, type SnapshotFacts } from "./deploy-snapshot";
+import { snapshotLimit, validSnapshots, verifySnapshotHold, verifySnapshotBytes, type SnapshotRef, type SnapshotMap, type SnapshotFacts } from "./deploy-snapshot";
 import { artifactPath, canonicalJson, encodeSnapshot, parseSnapshot, snapshotAction, snapshotArgv, type SnapshotRequest } from "./deploy-wire";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { constants as fsConstants, lstatSync } from "node:fs";
@@ -492,7 +492,7 @@ async function snapshotEvidence(owner:OwnerDeployment,root:string,run:string,tar
   if (saved.pin.sha256!==cutSha256 || saved.pin.attempt!==run) throw Error("snapshot-authority");
   const approved=await stageSite(root,owner,target,'settle');
   const nonce=mode==="start" ? randomUUID() : parseSnapshot(privateBytes(intent,65536)).nonce;
-  const q:SnapshotRequest={stageReceiptSha256:approved.ref.receipt.sha256,policySha256:retained.cut.policy,policy:approved.policy,version:1,role:"observe",kind:"snapshot",target,run,nonce,action:snapshotAction(run,target),cutSha256,
+  const q:SnapshotRequest={stageReceiptSha256:approved.ref.receipt.sha256,policySha256:retained.cut.policy,policy:approved.policyDocument,version:1,role:"observe",kind:"snapshot",target,run,nonce,action:snapshotAction(run,target),cutSha256,
     approvalSha256:retained.cut.approval,controller:approval.controller,core:member.core,workerSha256:stage.workerSha256,stage};
   const bytes=encodeSnapshot(q),argv=snapshotArgv(site.root,q),slot=`observe-${nonce.replaceAll("-","")}`;
   const file=(name:string)=>artifactPath(site,run,q.action,slot,name);
@@ -540,20 +540,24 @@ async function snapshotEvidence(owner:OwnerDeployment,root:string,run:string,tar
         !isDeepStrictEqual(exit,{pid:started.pid,exit:jobExit[receipt.outcome],digest:sha256(raw)})) throw Error("snapshot-conflict");
   }
   const ref:SnapshotRef={artifact:receipt.artifacts[0],from:{run,action:"snapshot",slot}};
-  if (receipt.outcome!=="success" || !validSnapshots({[target]:ref},run,[target])) throw Error("snapshot-conflict");
+  const held=receipt.outcome==='failed' && receipt.artifacts.length===1 && ref.artifact.name==='snapshot-hold.json' && ref.artifact.bytes<=4096;
+  if (!held && (receipt.outcome!=="success" || !validSnapshots({[target]:ref},run,[target]))) throw Error("snapshot-conflict");
   let path:string;
   if (route) {
     path=posix.join(dir,`snapshot-${target}-${nonce}.json`);
     if (!lstatSync(path,{throwIfNoEntry:false})) await route.transfer("get",run,q.action,slot,ref.artifact,path,snapshotLimit);
   } else path=file(ref.artifact.name);
+  if (!lstatSync(path,{throwIfNoEntry:false})) throw Error('snapshot-missing');
+  if(held)verifySnapshotHold(q,receipt,privateBytes(path,4096));
   const facts=verifySnapshotBytes(q,receipt,privateBytes(path,snapshotLimit));
+  if (facts.installed.treeSha256!==retained.cut.old[target]) throw Error("snapshot-installed");
   return {ref,facts};
 }
 
 /** A control action is an A08 act, with its own action-ID domain and a closed request codec. */
 export async function trialControl<V extends TrialVerb>(owner:OwnerDeployment,target:MachineId,verb:V,input:TrialInputs[V]):Promise<TrialOutputs[V]> {
   const {approval,retained,sites}=owner,member=sites.get(target),hub=sites.get(approval.hub)?.ctx.site,run=approval.attempt;
-  if (!hub || !member || !retained || retained.cut.mode!=='trial' || retained.cut.attempt!==run || retained.cut.approval!==sha256(canonicalJson(approval)) ||
+  if (!hub || !member || !retained || (retained.cut.mode!=='trial' && owner.apply?.migration.mode!=='apply') || retained.cut.attempt!==run || retained.cut.approval!==sha256(canonicalJson(approval)) ||
       !retained.scope.cohort.some(m=>m.id===target && m.core===member.core)) throw Error('trial-authority');
   const {ctx:{site,stage},route}=member,remote=route && snapshotChannels.get(route);
   if (site.machine!==target || stage.archiveSha256!==approval.archiveSha256 || stage.workerSha256!==owner.pins.workers[target] ||

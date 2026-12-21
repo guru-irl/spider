@@ -1,6 +1,10 @@
 import {expect,it} from 'vitest';
 import * as authority from '../deploy-trial-authority';
-import {identifyDescendants} from '../deploy-trial-children';
+import {mkdtempSync,realpathSync,rmSync,writeFileSync} from 'node:fs';
+import {join} from 'node:path';
+import {tmpdir} from 'node:os';
+import {configuredMcpChild} from '../deploy-ledger-pause';
+import {decodeProcessArguments,identifyDescendants} from '../deploy-trial-children';
 import {bindJournalPreparation,type JournalPreparationPorts} from '../deploy-ledger-journal-bindings';
 import type {Driver} from '../deploy-driver-types';
 import {deployFakes} from './deploy-fakes';
@@ -42,4 +46,29 @@ it('rejects a store discovered after stop that the former writer census never co
   expect(()=>authority.requireStoppedCoverage(site,inventory,former)).not.toThrow();
   inventory.stores.push(`${site.root}/private.db`);
   expect(()=>authority.requireStoppedCoverage(site,inventory,former)).toThrow('trial-uncovered-store');
+});
+
+it('matches an enrolled MCP child against the same agent configuration and birth',async({onTestFinished})=>{
+  const agentDir=realpathSync(mkdtempSync(join(tmpdir(),'agent-')));
+  onTestFinished(()=>rmSync(agentDir,{recursive:true,force:true}));
+  const site={...deployFakes().site,agentDir};
+  writeFileSync(join(agentDir,'mcp.json'),JSON.stringify({mcpServers:{search:{command:'tool',args:['--stdio']}}}));
+  const observed={pid:11,birth:'first',session:'one',argv:['tool','--stdio']};
+  const pin=configuredMcpChild(observed,agentDir)!;
+  const scan=(argv:string[],birth='first')=>identifyDescendants(site,new Map([[10,'one']]),new Map([[11,{pid:11,parent:10}]]),[pin],async()=>argv,async()=>({birth}));
+  await expect(scan(decodeProcessArguments('darwin',Buffer.from('tool --stdio\n')))).resolves.toMatchObject({saved:[pin]});
+  await expect(scan(['tool','--unknown'])).rejects.toThrow('child-identity');
+  await expect(scan(observed.argv,'second')).rejects.toThrow('child-identity');
+  writeFileSync(join(agentDir,'mcp.json'),JSON.stringify({mcpServers:{search:{command:'tool',args:['two words']}}}));
+  const configured=(platform:'darwin'|'linux',bytes:Buffer)=>configuredMcpChild({...observed,argv:decodeProcessArguments(platform,bytes)},agentDir,platform);
+  expect(()=>configured('darwin',Buffer.from('tool two words\n'))).toThrow('argv-ambiguous');
+  expect(configured('linux',Buffer.from('tool\0two words\0'))).toMatchObject({kind:'mcp'});
+  writeFileSync(join(agentDir,'mcp.json'),'{}');
+  await expect(scan(observed.argv)).rejects.toThrow('child-identity');
+});
+
+it('preserves Linux argv boundaries and refuses ambiguous macOS output',()=>{
+  expect(decodeProcessArguments('linux',Buffer.from('tool\0two words\0"quoted"\0'))).toEqual(['tool','two words','"quoted"']);
+  for(const line of ['tool "two words"','tool a\tb',"tool 'quoted'",'tool  arg','tool\nextra'])
+    expect(()=>decodeProcessArguments('darwin',Buffer.from(`${line}\n`))).toThrow('argv-ambiguous');
 });

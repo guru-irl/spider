@@ -1,5 +1,6 @@
 import { knownPiChildKinds, type KnownPiChild, type ObservedPiChild } from "./deploy-child-types";
 export { knownPiChildKinds, type KnownPiChildKind, type KnownPiChild, type ObservedPiChild } from "./deploy-child-types";
+import {inertNotice} from './deploy-legacy-shim';
 import type { At, Ref, Pin } from './deploy-migration';
 import type { PreStopAuthority } from './deploy-stop-types';
 import { createHash } from 'node:crypto';
@@ -14,6 +15,7 @@ import { requireMigrationQuiet, type CensusResult } from './deploy-roster';
 import { artifactPath, canonicalJson, strictFleetJson, type Artifact, type Provider, type Request, type Roster, type Session, type Site } from './deploy-wire';
 import { privateBytes, publishEvidence } from './fleet-observe';
 import type { Digest, FleetRun } from './fleet-record';
+import { requireApplyFence, type MigrationState } from './fleet-migration';
 
 import type { LocalIO } from './relocate/local';
 import type { SessionProcessTree } from './relocate/local-process';
@@ -81,9 +83,11 @@ function mcpCommands(agentDir: string): string[][] {
 }
 
 /** A config-derived pin stores only a digest of argv, which can contain secrets. */
-export function configuredMcpChild(observed: ObservedPiChild, agentDir: string): KnownPiChild | null {
+export function configuredMcpChild(observed: ObservedPiChild, agentDir: string, platform?: NodeJS.Platform): KnownPiChild | null {
   if (!Array.isArray(observed.argv) || !observed.argv.length || observed.argv.length > 1024 ||
       !observed.argv.every(arg => typeof arg === 'string' && !arg.includes('\0') && Buffer.byteLength(arg) <= 65536)) return null;
+  if (platform === 'darwin' && mcpCommands(agentDir).some(argv => argv.join(' ') === observed.argv.join(' ') &&
+      argv.some(arg => !arg || /[\s"']/.test(arg)))) throw Error('argv-ambiguous');
   const expected: KnownPiChild = { kind: 'mcp', session: observed.session, pid: observed.pid, birth: observed.birth,
     argv0: observed.argv[0], argvSha256: childArgvHash(observed.argv) };
   return identifyPiChild(observed, expected, agentDir);
@@ -141,7 +145,9 @@ type Reading = Pick<StrictSnapshot, 'coverage' | 'brokers'> & {
   owners: { session: string; seq: number; renewedAt: number; since: number }[];
   children: KnownPiChild[];
 };
+type PauseLoaderExclusion={admissionGeneration:number;restartersSha256:string;inertSha256:string};
 type Permit = {
+  pauseLoaderExclusion:PauseLoaderExclusion;
   kind: 'permit'; strictness: 'migration'; binding: Digest; fence: Fence; journal: Ref; shim: Ref;
   first: Reading; second: Reading;
 };
@@ -157,6 +163,7 @@ type Bound = {
   proof: Ref; roster: Roster; route: PinnedCoreRoute; authority: PreStopAuthority; legacyRequest: Request;
   owners: ReadonlyMap<string, { terminalPid: number; terminalBirth: string; executable: string }>;
   close(): Promise<Fence>;
+  checkpoint?():Promise<Fence|null>;
   guard(shim: Ref): Promise<Fence | null>;
   journal(ref: Ref): Promise<void>;
   permit(): Promise<Ref | undefined>;
@@ -164,13 +171,14 @@ type Bound = {
   cohort(): Promise<void>;
   process: DrainPorts;
   drain(site: Site, roster: Roster, ports?: DrainPorts): Promise<void>;
+  pinStopped(row:Session):Promise<{session:string;leaf:string;bytes:number;sha256:string}>;
 };
 export type FencePorts = {
   readInputs<T>(site: Site, q: Request, parse: (v: unknown) => T): T;
   snapshot(site: Site, saved: readonly Session[]): Promise<StrictSnapshot>;
   inhibit(site: Site, prior: Ref, route: PinnedCoreRoute, at: At): Promise<{ check: RestarterCheck; journal: Ref | null }>;
-  check(site: Site, prior: Ref, journal: Ref, route: PinnedCoreRoute, at: At): Promise<RestarterCheck>;
-  legacy: { preflight(site: Site, release: Release, at: At): Promise<Artifact>; fence(site: Site, q: Request): Promise<Artifact> };
+  check(site: Site, prior: Ref, journal: Ref, route: PinnedCoreRoute, at: At): Promise<RestarterCheck & {readbackSha256?:string}>;
+  legacy: { preflight(site: Site, release: Release, at: At): Promise<Artifact>; fence(site: Site, q: Request, recheck:()=>Promise<void>): Promise<Artifact> };
   cold(site: Site, at: At): Promise<{ census: CensusResult; restarters: RestarterCheck }>;
   local?: {
     parsePauseInputs(value: unknown): PauseInputs;
@@ -325,11 +333,14 @@ function validReading(value: unknown): value is Reading {
     Array.isArray(value.owners) && value.owners.every(owner => fields(owner, 'renewedAt seq session since') &&
       typeof owner.session === 'string' && integer(owner.seq) && integer(owner.since) && integer(owner.renewedAt));
 }
-function validPermit(value: unknown): value is Permit {
-  return fields(value, 'binding fence first journal kind second shim strictness') && value.kind === 'permit' &&
+const inertDigest=(run:string)=>createHash('sha256').update(inertNotice(run)).digest('hex');
+function validPermit(value: unknown,run:string): value is Permit {
+  return fields(value, 'binding fence first journal kind second shim strictness pauseLoaderExclusion') &&
+    fields(value.pauseLoaderExclusion,'admissionGeneration restartersSha256 inertSha256') && digest(value.pauseLoaderExclusion.restartersSha256) &&
+    value.pauseLoaderExclusion.inertSha256===inertDigest(run) && value.kind === 'permit' &&
     value.strictness === 'migration' && digest(value.binding) && validRef(value.journal) && validRef(value.shim) &&
     fields(value.fence, 'boot generation startedAt') && typeof value.fence.boot === 'string' &&
-    integer(value.fence.generation) && integer(value.fence.startedAt) && validReading(value.first) && validReading(value.second);
+    integer(value.fence.generation) && value.fence.generation===value.pauseLoaderExclusion.admissionGeneration && integer(value.fence.startedAt) && validReading(value.first) && validReading(value.second);
 }
 
 // The permit ref comes from the authenticated successful pause, never directory discovery.
@@ -338,7 +349,7 @@ function readPermit(site: Site, ref: Ref | undefined, at: At): Permit {
   const bytes = privateBytes(artifactPath(site, at.run, at.action, at.slot, ref.artifact.name), 1024 * 1024);
   requireProof(bytes.length === ref.artifact.bytes && createHash('sha256').update(bytes).digest('hex') === ref.artifact.sha256);
   const permit = strictFleetJson(bytes);
-  requireProof(validPermit(permit) && Buffer.from(canonicalJson(permit)).equals(bytes));
+  requireProof(validPermit(permit,at.run) && Buffer.from(canonicalJson(permit)).equals(bytes));
   const { first, second, fence } = permit;
   for (const reading of [first, second]) {
     deadline(fence, reading.at);
@@ -409,18 +420,32 @@ async function open(p: FencePorts, site: Site, q: Request, step: 'pause' | 'stop
   const issue = async () => {
     const fence = await b.close();
     deadline(fence, io.now());
-    const shim = { artifact: await p.legacy.fence(site, legacy), from: { run: q.run, action: legacy.action, slot: 'act' } };
-    await guard(fence, shim);
+    requireProof(b.checkpoint && same(await b.checkpoint(),fence));
+    const inertSha256=inertDigest(q.run);
     const { check, journal } = await p.inhibit(site, external, b.route, at);
     if (journal) await b.journal(journal);
     requireMigrationRestarters(check);
     requireProof(journal && same(journal.from, at));
+    async function exclusion():Promise<PauseLoaderExclusion>{
+      const read=await b.readback(at);
+      requireProof(read.run===at.run && read.action===at.action && /^observe-[a-f0-9]{32}$/.test(read.slot) && !used.has(read.slot));
+      used.add(read.slot);
+      const result=await p.check(site,external,journal!,b.route,read);
+      requireMigrationRestarters(result);
+      requireProof(digest(result.readbackSha256) && b.checkpoint && same(await b.checkpoint(),fence));
+      deadline(fence,io.now());
+      return {admissionGeneration:fence.generation,restartersSha256:result.readbackSha256,inertSha256};
+    }
+    const pauseLoaderExclusion=await exclusion();
+    const beforeWrite=async()=>requireProof(same(pauseLoaderExclusion,await exclusion()));
+    const shim = { artifact: await p.legacy.fence(site, legacy,beforeWrite), from: { run: q.run, action: legacy.action, slot: 'act' } };
+    await guard(fence, shim);
     let first: Reading | null = null;
     for (;;) {
       const second = await sample(fence, journal, shim, new Set());
       if (first && second && continuous(first, second, true)) {
-        const permit: Permit = { kind: 'permit', strictness: 'migration', binding, fence, journal, shim, first, second };
-        requireProof(validPermit(permit));
+        const permit: Permit = { kind: 'permit', strictness: 'migration', binding, fence, journal, shim, first, second,pauseLoaderExclusion };
+        requireProof(validPermit(permit,q.run));
         return publish('ledger-permit.json', permit);
       }
       first = second;
@@ -455,6 +480,7 @@ async function open(p: FencePorts, site: Site, q: Request, step: 'pause' | 'stop
     const artifact = publish('ledger-cold.json', { kind: 'cold', binding, reading, census, restarters });
     return { artifact, fence };
   };
+  let stopCensus:Artifact|undefined;
   const previous = new Set(b.stopped);
   requireProof(Array.isArray(b.stopped) && previous.size === b.stopped.length &&
     b.stopped.every(id => roster.sessions.some(row => row.home.sessionId === id)));
@@ -534,7 +560,20 @@ async function open(p: FencePorts, site: Site, q: Request, step: 'pause' | 'stop
       },
     });
     requireProof(stopped.size === previous.size + selected.length);
-    return (await after(stopped)).artifact;
+    const result=await after(stopped);
+    if(selected.length){
+      const row=selected[0],first=await b.pinStopped(row);
+      await refresh(stopped);
+      const last=await b.pinStopped(row);
+      requireProof(same(first,last) && first.session===row.home.sessionId && first.leaf && integer(first.bytes) && first.bytes>0 && digest(first.sha256) && row.home.owner);
+      const turn={session:first.session,state:'stopped',ageMs:null,seq:null,since:null,renewedAt:null,observedAt:io.now(),boot:row.boot,owner:row.home.owner};
+      const value={version:1,strictness:'migration',unknown:0,unknownSessions:[],unknownWriters:[],homes:[{...row.home,owner:null}],
+        turns:[turn],busy:[],details:[],auxiliaries:[],holders:[],tiedBrokers:[],final:[first],writers:inputs.writers.artifact};
+      const bytes=Buffer.from(canonicalJson(value)),name=`census-${createHash('sha256').update(first.session).digest('hex').slice(0,16)}.json`;
+      publishEvidence(artifactPath(site,q.run,q.action,'act',name),bytes);
+      stopCensus={name,bytes:bytes.length,sha256:createHash('sha256').update(bytes).digest('hex')};
+    }
+    return result.artifact;
   };
   const live = async () => {
     const { fence, reading } = await refresh(previous);
@@ -574,6 +613,7 @@ async function open(p: FencePorts, site: Site, q: Request, step: 'pause' | 'stop
     }
     requireProof(evidence.kind!=='permit');
     if (evidence.kind==='cold') artifacts.push(evidence.census.writers);
+    if (stopCensus) artifacts.push(stopCensus);
     const live=new Set(evidence.reading.owners.map(o=>o.session));
     const homes=roster.sessions.map(({home})=>live.has(home.sessionId)?home:{...home,owner:null});
     return {facts:{...common,quiet:evidence.kind==='cold',homes,censusAt:evidence.reading.at},artifacts};
@@ -599,6 +639,59 @@ export function migrationPause(p: FencePorts): { pause: Provider; stop: Provider
     };
   }
   return { pause: provider('pause'), stop: provider('stop') };
+}
+
+/** Reuse the migration fence, but derive every owner and grant from the apply journal. */
+export function journalApplyFenceProviders(state:MigrationState,site:Site,p:FencePorts,current:()=>Promise<MigrationState>):ReturnType<typeof journalFenceProviders> {
+  requireApplyFence(state);
+  requireProof(typeof current==='function' && p.local && state.spec.machines.includes(site.machine));
+  const local=p.local, target=state.targets.find(t=>t.target===site.machine);
+  requireProof(target && state.spec.settings[site.machine]);
+  const homes=state.spec.homes.filter(h=>h.machine===site.machine);
+  const seal=canonicalJson(state);
+  async function live() {
+    const head=await current();
+    requireApplyFence(head);
+    requireProof(canonicalJson(head)===seal);
+  }
+  function grant(q:Request,step:'pause'|'stop',role:'act'|'observe',nonce?:string) {
+    const entry=target!.history.at(-1);
+    requireProof(entry && entry.intent.target===site.machine && entry.intent.step===step && entry.intent.session===q.session &&
+      entry.intent.action===q.action && entry.ordinal===q.ordinal && entry.revision===q.revision && entry.intentAt===q.intentAt &&
+      entry.inputsSha256===q.inputsSha256 && (role==='act' ? !entry.result && q.nonce===entry.nonce :
+        (!entry.result || entry.result.kind==='observe') && q.nonce===nonce && q.nonce!==entry.nonce) &&
+      q.role===role && q.run===state.spec.run && q.parent===q.run && q.target===site.machine && q.step===step && q.verb===step &&
+      q.specSha256===state.specSha256 && q.workerSha256===state.spec.workers[site.machine] && q.input.name==='spec.json' &&
+      q.input.sha256===state.specSha256 && q.input.bytes===Buffer.byteLength(canonicalJson(state.spec)));
+  }
+  const guarded:FencePorts={...p,local:{...local,async authorize(targetSite,q,inputs) {
+    requireProof(same(targetSite,site));
+    await live();
+    const bound=await local.authorize(targetSite,q,inputs);
+    await live();
+    const stopped=target!.history.filter(e=>e.revision<q.revision && e.intent.step==='stop' && e.result?.kind==='success')
+      .map(e=>e.intent.session);
+    requireProof(stopped.every((id):id is string=>typeof id==='string') && new Set(stopped).size===stopped.length &&
+      same([...bound.stopped].sort(),[...stopped].sort()) && same(bound.roster.sessions.map(row=>row.home),homes));
+    const process=bound.process;
+    return {...bound,
+      async close(){await live();const result=await bound.close();await live();return result;},
+      async guard(shim){await live();const result=await bound.guard(shim);await live();return result;},
+      async cohort(){await live();await bound.cohort();await live();},
+      process:{...process,
+        async permit(row,exited){await live();await process.permit(row,exited);await live();},
+        async intent(row,work){await live();return process.intent(row,async()=>{await live();return work();});},
+        async signal(pid,signal){await live();await process.signal(pid,signal);},
+      }};
+  }}};
+  const shared=journalFenceProviders(guarded,state.spec.settings[site.machine]);
+  function provider(step:'pause'|'stop'):Provider {
+    return {
+      async act(targetSite,q){requireProof(same(targetSite,site));grant(q,step,'act');await live();return shared[step].act(site,q);},
+      async observe(targetSite,q,nonce){requireProof(same(targetSite,site));grant(q,step,'observe',nonce);await live();return shared[step].observe(site,q,nonce);},
+    };
+  }
+  return {pause:provider('pause'),stop:provider('stop')};
 }
 
 export async function refreshStopPermit(p:FencePorts,site:Site,pause:Request,pin:Pin):Promise<Pin> {

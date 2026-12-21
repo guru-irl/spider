@@ -726,25 +726,26 @@ it('holds pause until the last spawn but not for the child lifetime', async () =
   const generation = readPauseGeneration(root);
   if (generation === null) throw new Error('generation unavailable');
   await grantLaunch(root, { run, generation, session, action }, jobHash); await endPause(root, run);
-  let entered!: () => void, release!: () => void, waiting!: () => void, finishChild!: () => void;
+  let entered!: () => void, release!: () => void, finishChild!: () => void;
   const started = new Promise<void>(resolve => { entered = resolve; });
   const finishSpawn = new Promise<void>(resolve => { release = resolve; });
-  const lockWaiting = new Promise<void>(resolve => { waiting = resolve; });
   const childLifetime = new Promise<void>(resolve => { finishChild = resolve; });
-  const timer = globalThis.setTimeout;
-  const spy = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((fn: any, ms?: number, ...args: any[]) => {
-    if (ms === 5000) waiting();
-    return timer(fn, ms, ...args);
-  }) as typeof globalThis.setTimeout);
   const spawn = withDeploySpawn(root, session, generation, async () => { entered(); await finishSpawn; return { childLifetime }; }, jobSecret);
   let pause: Promise<unknown> | undefined;
-  onTestFinished(async () => { release(); finishChild(); await spawn.catch(() => {}); await pause?.catch(() => {}); spy.mockRestore(); });
+  onTestFinished(async () => { release(); finishChild(); await spawn.catch(() => {}); await pause?.catch(() => {}); });
   await started;
-  pause = beginPause(root, run);
-  expect(await Promise.race([lockWaiting.then(() => 'waiting'), pause.then(() => 'paused')])).toBe('waiting');
+  // A local contender arms its deadline synchronously. The remaining
+  // duration depends on when the clock ticks between the two reads.
+  const queued = vi.spyOn(globalThis, 'setTimeout');
+  try {
+    pause = beginPause(root, run);
+    expect(queued).toHaveBeenCalled();
+    expect(readPauseGeneration(root)).toBe(generation);
+  } finally { queued.mockRestore(); }
   release();
   expect((await spawn).childLifetime).toBe(childLifetime);
   await pause;
+  expect(readPauseGeneration(root)).toBe(generation + 1);
   finishChild();
 });
 it('does not publish an incomplete launch permit on write failure', async () => {

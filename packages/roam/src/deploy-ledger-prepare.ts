@@ -88,13 +88,13 @@ export type PreparationJoinPorts = Omit<PrepPorts,"discover"|"inventoryEvidence"
   planBinding(site:Site,q:Request):Promise<{approval:Approval;pin:CutPin;cut:Cut;ports:PlanPorts}>;
 };
 
-export function bindColdCollector(cold:Cold):PrepPorts["collect"] {
+export function bindColdCollector(cold:Cold,staged?:PlanIO["staged"]):PrepPorts["collect"] {
   return async (site,inventory,cohort,pass,at,scope) => {
     const original = canonicalJson({site,inventory,cohort,pass,at,scope});
     const proof = await cold(site,at);
     requireMigrationQuiet(proof.census); requireMigrationRestarters(proof.restarters);
     if (canonicalJson({site,inventory,cohort,pass,at,scope}) !== original) return hold();
-    return collectPart(site,inventory,cohort,pass,at,scope);
+    return collectPart(site,inventory,cohort,pass,at,scope,staged);
   };
 }
 
@@ -304,7 +304,7 @@ export function bindPreparationPorts(input:PreparationJoinPorts):PrepPorts {
       return discoverEnrolledSources(site,scope,proof,preSettlement);
     },
     inventoryEvidence,
-    collect:bindColdCollector(ports.cold),
+    collect:bindColdCollector(ports.cold,ports.planIO.staged),
     plan:bindColdPlanner(ports.cold),
     planScope:bindRetainedPlanScope(planBinding),
   };

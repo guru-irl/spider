@@ -1,3 +1,4 @@
+import {helperPins} from './deploy-helper-fixture';
 import { createHash } from "node:crypto";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -71,7 +72,7 @@ function fixture() {
         cursors:state.missing && machine === hub ? cursors.filter(c => c.sender !== one) : cursors}]};
   };
   const d = {
-    run:{spec:{run}},cut:{helper:"a".repeat(64),scope:"c".repeat(64),old},sites:machines,
+    run:{spec:{run}},cut:{helperManifestSha256:'a'.repeat(64),helper:helperPins(machines,"a".repeat(64)),scope:"c".repeat(64),old},sites:machines,
     async effect(machine:string,verb:string,input:Pin["ref"],ordinal:number) {
       if (verb === "db:sync") {
         if (machine!==hub || canonicalJson(input)!==canonicalJson(backupA) || ordinal!==0) throw Error("invalid-sync");

@@ -471,6 +471,7 @@ describe('PR roaming story gate', () => {
     'packages/host/src/roam/**',
     'scripts/roam-entries.json',
     'scripts/build-roam.mjs',
+    'vite.roam.config.mjs',
     'scripts/check-package-files.cjs',
     'scripts/check-roam-bundle.mjs',
     'scripts/herdr-e2e.mjs',

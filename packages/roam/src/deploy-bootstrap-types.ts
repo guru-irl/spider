@@ -7,7 +7,8 @@ import type { WrapperGrant } from "./deploy-site-wrapper";
 
 export type SiteBootstrap={
   hooks:ReturnType<typeof legacyHooks>;inspect:TrialInspection;release:ReturnType<typeof parseReleaseManifest>;
-  installed():Promise<{boot:string;observed:ReturnType<typeof inspectLegacyInstall>;publication:'not-started'}>;
+  installed():Promise<{boot:string;observed:Awaited<ReturnType<typeof inspectLegacyInstall>>;publication:'not-started'}>;
   readiness():Promise<SiteReadiness>;
+  provision():Promise<import('./deploy-sync-provision').SyncGrant>;
   arm(q:Request,grant:Pick<WrapperGrant,'capability'|'journal'|'authorize'>):ReturnType<ReturnType<typeof legacyHooks>['restoreShim']>;
 };

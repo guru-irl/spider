@@ -1,5 +1,6 @@
 import type { Ref } from "./deploy-site-ref";
 export type { Ref } from "./deploy-site-ref";
+import {inertNotice} from './deploy-legacy-shim';
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, constants, fsyncSync, lstatSync, openSync, readdirSync, realpathSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
@@ -35,7 +36,7 @@ import type { MigrationState } from "./fleet-migration";
 export async function requireColdBeforeBackup(state: MigrationState, site: Site, route: PinnedCoreRoute,
   fence: SiteFenceIO, at: Ref["from"], port: Cold): ReturnType<Cold> {
   const seal = canonicalJson({ site, route, at });
-  const fixed = productionSiteFence(state, site, route, fence);
+  const fixed = productionSiteFence(state, site, route, fence, state.spec.cut.mode);
   const used = new Set([at.slot]);
   const read = async () => {
     const fresh = await fence.readback(at);
@@ -230,7 +231,8 @@ export function migrationPin(run: FleetRun, journal: MigrationJournal, machine: 
   check(digest.test(artifact.sha256) && Number.isSafeInteger(artifact.bytes) && artifact.bytes >= 0 &&
     /^[a-z0-9-]{1,32}(\.[a-z0-9]{1,8})?$/.test(artifact.name) && from.run === run.spec.run && digest.test(from.action) &&
     (["act", "in", "inputs"].includes(from.slot) || /^observe-[a-f0-9]{32}$/.test(from.slot)));
-  const matches = journal.producers(run).filter(p => p.machine === machine && same(p.ref, ref));
+  const matches = journal.producers(run).filter(p => p.machine === machine && p.ref.from.action === from.action &&
+    p.ref.from.slot === from.slot && p.ref.artifact.name === artifact.name && same(p.ref, ref));
   check(matches.length === 1);
   return structuredClone(matches[0]);
 }
@@ -305,12 +307,13 @@ export async function planSite(run: FleetRun, action: Action, site: Site, pins: 
       ...pins.installed, version: 1, generation: closed, archiveSha256: spec.archiveSha256, workerSha256: stage.workerSha256,
       releaseSha256: spec.releaseSha256, build, homes, manifest: stage.manifest, releaseManifest: pins.manifest, settings, node: stage.node
     };
+    if (ports.cut) observe.shim = { ...observe.shim, sha256: hash(inertNotice(spec.run)) };
     const launchSha256 = hash(json({ launcher: observe.launcher.sha256, service: observe.service.sha256, node: stage.node.sha256, cli: join(observe.installedRoot, "dist/roam/cli.mjs") }));
     const expected = { generation: closed, filesSha256: stage.workerSha256, pointerSha256: observe.pointer.sha256, shimSha256: observe.shim.sha256, launchSha256 };
     const act: InstallInputs = {
       version: 1, archiveSha256: spec.archiveSha256, stage: stage.manifest, node: pins.node, priorTree, approval: pins.approval,
       manifest: pins.manifest, platforms: pins.platforms, roster, inhibition: { prior: external, journal }, strictness, route: preflight.route,
-      shimSha256: observe.shim.sha256, before: pins.before
+      shimSha256: pins.installed.shim.sha256, before: pins.before
     };
     check(priorTree.artifact.sha256 === pins.before.tree);
     if (site.role === "hub") {
@@ -724,7 +727,8 @@ export type ProductionProviderDependencies = {
   migrationStop?: Provider;
 };
 export function productionProviders(deps: ProductionProviderDependencies): ReadonlyMap<Phase, Provider> {
-  const verifier = createProductionInstalledVerifier(deps.install.verification).verifyProvider;
+  const migration=deps.install.migration;
+  const verifier = createProductionInstalledVerifier(deps.install.verification,migration?.record.run).verifyProvider;
   const registry = new Map(providers({
     preflightProvider, pauseProvider, stopProvider, withPauseInputs,
     pauseBindings(site, q) {

@@ -1,14 +1,18 @@
+import {managerTransition} from './deploy-manager-transition';
 import {dirname,join} from 'node:path';
+import {lstatSync} from 'node:fs';
 import {localBootId} from '@spider/herdr/sessions/id-lock';
 import {processStartIdentity} from '@spider/herdr/jobs/handoff';
-import {artifactPath,canonicalJson,encodeReceipt,encodeRequest,parseRequest,strictFleetJson,type Request,type Site} from './deploy-wire';
+import {artifactPath,canonicalJson,encodeReceipt,encodeRequest,parseReceipt,parseRequest,strictFleetJson,type Artifact,type Request,type Site} from './deploy-wire';
 import {privateBytes,privateDirectory,publishEvidence} from './fleet-observe';
 import {readAdmission,revokePermits,setAdmission} from './deploy-admission';
 import {holdReceipt,successReceipt} from './deploy-action';
-import {readTrialRoster} from './deploy-ledger-site-evidence';
+import {readMigrationRoster} from './deploy-ledger-site-evidence';
+import {recoveryRoster} from './deploy-recovery-roster';
+import {stoppedCensus} from './deploy-recovery-census';
 import type {TrialActorIO,RestoreOperation} from './deploy-ledger-restore';
 import type {TrialWorkerIO} from './deploy-worker-types';
-import {changedTrialSites,trialSettled,type MigrationState,type Pin} from './fleet-migration';
+import {applyRestoreSettled,changedTrialSites,trialSettled,type MigrationState,type Pin} from './fleet-migration';
 import type {ContinuationProof} from './deploy-continue';
 import {parseRestartInputs} from './deploy-supervisor';
 import {observeRestarters,type LedgerSources} from './deploy-ledger-managers';
@@ -41,37 +45,59 @@ export function reserveLaunch(site:Site,q:Request,spec:Buffer,inputs:Buffer):voi
   publishEvidence(join(act,'started.json'),encode({pid:process.pid,birth}));
 }
 export type LaunchIO={
-  restart:Omit<NonNullable<TrialActorIO['restart']>,'expectedWorker'|'snapshot'|'clock'|'terminalRun'>;
+  restart:Omit<NonNullable<TrialActorIO['restart']>,'expectedWorker'|'snapshot'|'clock'|'terminalRun'|'migration'>;
   syncRevoked(state:MigrationState):Promise<boolean>;
   health(site:Site,run:string):Promise<{machine:string;run:string;boot:string;backlog:number;connected:readonly string[]}>;
   exited(pid:number,birth:string):Promise<boolean>;
 };
 export function launchBindings(record:RetainedSite,site:Site,source:LedgerSources,legacy:SiteBootstrap,io:LaunchIO,
-  observations:Pick<ReturnType<typeof import('./deploy-site-observe').siteObservations>,'sample'|'readFresh'>):Pick<TrialWorkerIO,'launch'|'actor'|'settle'>{
+  observations:Pick<ReturnType<typeof import('./deploy-site-observe').siteObservations>,'sample'|'readFresh'|'migration'>):Pick<TrialWorkerIO,'launch'|'actor'|'settle'>{
   const {run,approved,state,snapshot}=record,generation=approved.generations[site.machine];
   const jobs=()=>createManagerJobs(source.manager).observeJobs(site.root);
   function settledChildren(head:MigrationState){
-    return trialSettled(head) && !head.progress.converted && !head.pendingInputs.length &&
-      head.children.every(c=>c.result?.outcome==='success' || !head.progress.plan && c.verb!=='db:sync' && c.result?.outcome==='failed');
+    return (head.spec.cut.mode==='trial' ? trialSettled(head) &&
+      head.children.every(c=>c.result?.outcome==='success' || !head.progress.plan && c.result?.outcome==='failed') :
+      applyRestoreSettled(head)) && !head.progress.converted && !head.pendingInputs.length;
   }
   async function settled(root:Root){
     const head=await record.current();
     requireSite(root.intent.step==='restore' && !root.result && root.intent.target===site.machine && root.generation===generation &&
-      head.roots.some(r=>same(r,root)) && changedTrialSites(head).includes(site.machine) && settledChildren(head) && head.events.some(e=>e.kind==='revoke-permits'),'settlement-missing');
-    const saved=readTrialRoster(head,site);
+      head.roots.some(r=>same(r,root)) && changedTrialSites(head).includes(site.machine) && head.events.some(e=>e.kind==='revoke-permits'),'settlement-missing');
+    const saved=readMigrationRoster(head,site),scope=await recoveryRoster(head,site,saved.roster.sessions,observeProcesses);
+    requireSite(settledChildren(head),'settlement-missing');
     const marker=privateBytes(artifactPath(site,run,saved.pause.action,'act','stop-revoked.json'),4096);
     requireSite(marker.equals(encode({run,machine:site.machine,generation,specSha256:head.specSha256})) && await io.syncRevoked(head),'revocation-missing');
-    return saved;
+    return {...saved,scope};
   }
   function grant(root:Root,step:Request['step'],session?:string){
     const all=record.document<SiteLaunchGrant[]>('launches');
     const matches=all.filter(g=>g.root===root.intent.action && g.request.step===step && g.request.session===session);
     requireSite(matches.length===1,'launch-grant');
     const g=matches[0],q=parseRequest(encode(g.request));
+    const reserved=lstatSync(dirname(dirname(artifactPath(site,run,q.action,'act','request.json'))),{throwIfNoEntry:false});
     requireSite(q.role==='act' && q.target===site.machine && q.run===run && q.parent===run && q.verb===step &&
-      q.revision===state.revision && q.intentAt>=root.intentAt && q.intentAt<=Date.now() && q.specSha256===state.specSha256 && q.workerSha256===root.worker &&
+      q.revision>=root.revision && (q.revision===state.revision || q.revision<state.revision && !!reserved) &&
+      q.intentAt>=root.intentAt && q.intentAt<=Date.now() && q.specSha256===state.specSha256 && q.workerSha256===root.worker &&
       q.inputsSha256===sha(encode(g.inputs)) && all.filter(row=>row.request.action===q.action).length===1,'launch-grant');
     return {...g,request:q};
+  }
+  async function existing(q:Request,inputs:unknown):Promise<boolean>{
+    const dir=dirname(dirname(artifactPath(site,run,q.action,'act','request.json')));
+    if(!lstatSync(dir,{throwIfNoEntry:false}))return false;
+    try {
+      requireSite(privateBytes(artifactPath(site,run,q.action,'act','request.json'),65536).equals(encodeRequest(q)) &&
+        privateBytes(artifactPath(site,run,q.action,'in','spec.json'),1048576).equals(encode(approved)) &&
+        privateBytes(artifactPath(site,run,q.action,'inputs','inputs.json'),1048576).equals(encode(inputs)),'launch-mismatch');
+      const started=strictFleetJson(privateBytes(artifactPath(site,run,q.action,'act','started.json'),4096)) as {pid:number;birth:string};
+      requireSite(Number.isSafeInteger(started.pid) && started.pid>0 && typeof started.birth==='string' && started.birth &&
+        await io.exited(started.pid,started.birth),'launch-unsettled');
+      const receipt=parseReceipt(privateBytes(artifactPath(site,run,q.action,'act','receipt.json'),65536));
+      const result=strictFleetJson(privateBytes(artifactPath(site,run,q.action,'act','result.json'),1048576)) as
+        {primary:Artifact;artifacts:Artifact[];owner:{pid:number;birth:string};boot:string};
+      requireSite(receipt.outcome==='success' && result.boot===await localBootId() && same(result.owner,started) &&
+        same(successReceipt(site,q,{...result.primary,artifacts:result.artifacts},result.boot),receipt),'launch-unsettled');
+      return true;
+    } catch {throw Error(`launch-unsettled:${q.session??q.step}`);}
   }
   function actorRef(q:Request,name:string){
     const from={run,action:q.action,slot:'act'};
@@ -99,11 +125,16 @@ export function launchBindings(record:RetainedSite,site:Site,source:LedgerSource
     async grant(root,q){
       const g=grant(root,q.step,q.session),saved=await settled(root),{journal}=permit();
       requireSite(same(g.request,q),'launch-mismatch');
+      if(q.step==='restart'){
+        const row=saved.scope.stopped.find(s=>s.home.sessionId===q.session),inputs=parseRestartInputs(g.inputs);
+        requireSite(row && same(inputs.sessions,saved.scope.stopped) && same(inputs.census,stoppedCensus(state,site,row).ref),'restart-census-mismatch');
+      }
       const build=snapshot.activeBuild.split('\n');
       requireSite(build.length===2,'build-mismatch');
       const closed=q.step==='resume'?g.closed:actorRef(grant(root,'resume').request,'closed-pause.json');
-      const successors=q.step==='finish'?saved.roster.sessions.filter(s=>saved.stopped.includes(s.home.sessionId)).map((s,index)=>{
+      const successors=q.step==='finish'?saved.scope.stopped.map((s,index)=>{
         const restart=grant(root,'restart',s.home.sessionId),inputs=parseRestartInputs(restart.inputs);
+        requireSite(same(inputs.sessions,saved.scope.stopped) && same(inputs.census,stoppedCensus(state,site,s).ref),'restart-census-mismatch');
         return {run,generation,pi:inputs.pi.path,launch:actorRef(restart.request,`launch-${index}.json`),
           previousBrokers:saved.writers.brokers.map(({pid,birth})=>({pid,birth})),brokerSha256:record.document<string>('broker-sha256')};
       }):[];
@@ -112,10 +143,15 @@ export function launchBindings(record:RetainedSite,site:Site,source:LedgerSource
     },installed:()=>legacy.installed(),health,
     async settle(){
       const head=await record.current();
-      requireSite(settledChildren(head) && await io.syncRevoked(head),'settlement-missing');
+      requireSite(settledChildren(head) && head.events.some(e=>e.kind==='revoke-permits') && await io.syncRevoked(head),'settlement-missing');
       return {ok:true};
     },
-    restart:{...io.restart,expectedWorker:()=>approved.workers[site.machine],snapshot:observeProcesses,clock:{now:Date.now,wait:async ms=>{await delay(ms);}}},
+    restart:{...io.restart,async migration(target,q,preparing){
+      const root=state.roots.find(row=>row.intent.step==='restore' && row.intent.target===site.machine && !row.result);
+      requireSite(root && same(target,site) && same(grant(root,'restart',q.session).request,q),'restart-grant');
+      await settled(root);
+      return observations.migration(root,q,preparing);
+    },expectedWorker:()=>approved.workers[site.machine],snapshot:observeProcesses,clock:{now:Date.now,wait:async ms=>{await delay(ms);}}},
     continuation:{async recoverOutcome(_,q,prior){
       const proof=record.document<ContinuationProof>('continuation');
       requireSite(same(proof.request,q) && same(proof.prior,prior) && proof.writer==='settled' && proof.outcome==='partial','continuation-mismatch');
@@ -127,7 +163,12 @@ export function launchBindings(record:RetainedSite,site:Site,source:LedgerSource
     }},
     async inspectExternal(_,q,plan,terminals){
       const {inventory:prior}=strictFleetJson(readSiteArtifact(site,plan.external)) as {inventory:RestarterInventory};
-      const {inventory}=await observeRestarters(site,run,source.route,source.manager,terminals);
+      const {inventory,frame,job}=await observeRestarters(site,run,source.route,source.manager,
+        q.step==='finish'?terminals:undefined,q.step==='resume'?'restore':undefined);
+      if(job?.active){
+        requireSite(job.enabled===source.serviceBaseline && frame.service.pid && frame.service.birth,'manager-restore');
+        managerTransition(site,plan.external,plan.journal.from,plan.generation).verifyRestored(frame.service.pid,frame.service.birth);
+      }
       if(inventory.unknown.length || inventory.entries.length!==prior.entries.length || inventory.boot!==prior.boot || !same(inventory.core,prior.core)) return 'unknown';
       let pending=false;
       for(const row of prior.entries){
@@ -143,20 +184,42 @@ export function launchBindings(record:RetainedSite,site:Site,source:LedgerSource
   };
   return {actor,async settle(_,root){
     await settled(root);
+    const grants=record.document<SiteLaunchGrant[]>('launches').filter(g=>g.root===root.intent.action);
+    for(const entry of grants){
+      const g=grant(root,entry.request.step,entry.request.session);
+      await existing(g.request,g.inputs);
+    }
     const a=await readAdmission(site.root);
-    requireSite(a.state==='valid' && a.run===run && a.mode==='closed' && a.generation===generation,'settlement-admission');
+    requireSite(a.state==='valid' && a.run===run && ['closed','services','roster','normal'].includes(a.mode) && a.generation===generation,'settlement-admission');
     await revokePermits(site.root,run);
     requireSite(await revokePermits(site.root,run)===0,'launches-outstanding');
     return {pending:0,syncRevoked:true,launchesRevoked:true};
   },async launch(root,op,execute){
     const {request:q,inputs}=grant(root,op.step,op.step==='restart'?op.row.home.sessionId:undefined);
     if(op.step==='restart')requireSite(record.sessions.some(s=>same(s,op.row)),'operation-mismatch');
-    if(op.step==='finish')requireSite(op.proof.machine===site.machine && op.proof.ref.from.run===run && op.proof.ref.from.action===root.intent.action &&
-      await observations.readFresh(op.proof),'finish-proof');
     const saved=await settled(root),boot=await localBootId();
     requireSite(boot,'boot-missing');
-    if(op.step==='restart')requireSite(saved.stopped.includes(op.row.home.sessionId),'operation-mismatch');
+    if(op.step==='restart')requireSite(saved.scope.stopped.some(row=>same(row,op.row)),'operation-mismatch');
+    const replay=await existing(q,inputs);
+    if(op.step==='finish'){
+      requireSite(op.proof.machine===site.machine && op.proof.ref.from.run===run && op.proof.ref.from.action===root.intent.action,'finish-proof');
+      if(replay)requireSite(same(strictFleetJson(privateBytes(artifactPath(site,run,q.action,'act','finish-proof.json'),4096)),op.proof),'finish-proof');
+      else requireSite(await observations.readFresh(op.proof),'finish-proof');
+    }
+    if(replay){
+      if(op.step!=='resume')return observations.sample(root,op,q);
+      const recovered=new Map<string,Pin>();
+      for(const row of saved.scope.stopped){
+        const restart=grant(root,'restart',row.home.sessionId);
+        if(await existing(restart.request,restart.inputs)) recovered.set(row.home.sessionId,await observations.sample(root,{step:'restart',row},restart.request));
+      }
+      const finish=grant(root,'finish'),complete=await existing(finish.request,finish.inputs);
+      const completed=complete ? strictFleetJson(privateBytes(artifactPath(site,run,finish.request.action,'act','finish-proof.json'),4096)) as Pin : null;
+      if(completed)requireSite(completed.machine===site.machine && completed.ref.from.run===run && completed.ref.from.action===root.intent.action,'finish-proof');
+      return observations.sample(root,op,q,{recovered,completed});
+    }
     reserveLaunch(site,q,encode(approved),encode(inputs));
+    if(op.step==='finish')publishEvidence(artifactPath(site,run,q.action,'act','finish-proof.json'),encode(op.proof));
     const receipt=artifactPath(site,run,q.action,'act','receipt.json');
     try {
       if(q.step==='resume' && !Object.hasOwn(inputs as object,'prior')){

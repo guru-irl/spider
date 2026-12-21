@@ -1,3 +1,5 @@
+import {activateMigrationShim} from '../deploy-migration-adoption';
+import {applyFixture} from './deploy-migration-install-fixture';
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -84,7 +86,7 @@ async function fixture(crashOrdinal: number) {
   };
   const real = createBoxDriver(deps), driver: PublicationDriver = { ...real,
     async prepare(...args) { const result = await real.prepare(...args); observed = result.replacements; return result; } };
-  return { site, root, outer, inputs, first, second, observerNonce, oldPkg, newPkg, newRoot, pointer, shimPath, newShim, launcher, unitPath, driver,
+  return { deps, site, root, outer, inputs, first, second, observerNonce, oldPkg, newPkg, newRoot, pointer, shimPath, newShim, launcher, unitPath, driver,
     observed: () => observed!, setInputs: (value: InstallInputs) => { bound = value; }, setRunning: () => { running = true; },
     gates: () => gates, reloads: () => reloads, starts: () => starts };
 }
@@ -170,4 +172,52 @@ it.each([2, 4, 5])("continues a real box publication after replacement ordinal %
   expect(claim.name).toBe("publication.json"); expect(JSON.parse(readFileSync(f.pointer, "utf8"))).toBe(f.newPkg);
   expect(readFileSync(f.shimPath)).toEqual(f.newShim); expect(readFileSync(f.unitPath, "utf8")).toContain(join(f.newPkg, "dist/roam/supervisor.mjs"));
   expect(f.gates()).toBe(1); expect(f.reloads()).toBe(1); expect(f.starts()).toBe(0);
+});
+
+it('requires a site conversion latch and publishes the migration with the run notice still inert',async()=>{
+  const f=await fixture(99),m=applyFixture(f.site,f.first,f.inputs,f.newShim);
+  f.setInputs(m.inputs);
+  const driver=createBoxDriver({...f.deps,migration:m.migration});
+  const publish=()=>publishBox(f.site,f.first,driver);
+  const latch=m.state.firstApply;
+  m.state.firstApply=null;
+  await expect(publish()).rejects.toThrow('migration-install-latch');
+  m.state.firstApply=latch;m.state.progress.converted=false;
+  await expect(publish()).rejects.toThrow('migration-install-latch');
+  m.state.progress.converted=true;
+  expect(m.calls()).toBe(0);
+  expect((await publish()).name).toBe('publication.json');
+  expect(m.calls()).toBe(1);
+  expect(readFileSync(m.shim)).toEqual(m.bytes);
+});
+
+it.each([false,true])('activates after cohort verification and aborts for a newly appearing Pi: %s',async appeared=>{
+  const f=await fixture(99),m=applyFixture(f.site,f.first,f.inputs,f.newShim);
+  f.setInputs(m.inputs);
+  await publishBox(f.site,f.first,createBoxDriver({...f.deps,migration:m.migration}));
+  const request={run,slot:'act' as const,verb:'activate' as const,action:'c'.repeat(64),inputsSha256:worker},root='9'.repeat(64);
+  mkdirSync(join(f.site.runDir,run,request.action,'act'),{recursive:true,mode:0o700});
+  const history=m.state.targets[0].history;
+  history[0].result={kind:'success'};
+  history.push({...history[0],intent:{target:f.site.machine,action:'7'.repeat(64),step:'verify'},revision:2,result:{kind:'success'}});
+  m.state.revision=2;
+  let samples=0;
+  const activate=()=>activateMigrationShim(m.migration.record,request,root,async()=>f.newShim,async()=>{
+    samples++;
+    if(appeared && samples===2)throw Error('loader-exclusion');
+    return {admissionGeneration:3,stopReceiptsSha256:worker,censusSha256:worker,restartersSha256:worker};
+  });
+  await expect(activate()).rejects.toThrow('migration-adoption');
+  expect(readFileSync(m.shim)).toEqual(m.bytes);
+  m.state.roots.push({intent:{step:'ready',target:f.site.machine,action:root},result:null});
+  if(appeared){
+    await expect(activate()).rejects.toThrow('loader-exclusion');
+    expect(readFileSync(m.shim)).toEqual(m.bytes);return;
+  }
+  const proof=await activate();expect(proof.name).toBe('loader-exclusion.json');
+  expect(readFileSync(m.shim)).toEqual(f.newShim);
+  expect(await activate()).toEqual(proof);
+  writeFileSync(m.shim,'unexpected');
+  await expect(activate()).rejects.toThrow('migration-adoption');
+  expect(readFileSync(m.shim,'utf8')).toBe('unexpected');
 });

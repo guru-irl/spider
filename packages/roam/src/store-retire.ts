@@ -10,6 +10,9 @@ import type Database from "better-sqlite3";
 import { artifactPath, canonicalJson, strictFleetJson, type Site } from "./deploy-wire";
 import { deployEnrolled, readAdmission } from "./deploy-admission";
 import { withMaintenanceLock } from "./maintenance";
+import { disposableTables, validDisposablePrefixes, type DisposableTable, type RetireScope } from "./deploy-cut-approval";
+import { retirementCounts, withinDisposable, validateDisposable, type DisposableEntry, type DisposableStore } from "./deploy-retirement-inputs";
+import { planSettle } from "./store-settle";
 import { databaseBytes } from "./ledger-upgrade-inventory";
 import { probeLocalProcess } from "./relocate/local";
 import { productionHolders, localRetireScan, type HolderScan, type RetireOpenFile, type RetireProcessScan, type RetireProcess } from "./store-holders";
@@ -288,11 +291,12 @@ const localRetireHolders = createRetireHolderPort({
 });
 export const RETIRE_AUDIT_LIMIT:number=60*1024*1024;
 export type RetireAuthorization = {site:Site;run:string;action:string;inputsSha256:string;expectSha256:string;protectSha256:string};
-export type RetireOptions = { root: string; expectFile: string; protectFile: string; confirm?: string; holders?: RetireHolderPort; authorization?:RetireAuthorization; beforeCommit?:()=>Promise<void> };
+export type RetireOptions = { disposablePrefixes?:readonly string[]; root: string; expectFile: string; protectFile: string; confirm?: string; holders?: RetireHolderPort; authorization?:RetireAuthorization; beforeCommit?:()=>Promise<void> };
 type ProjectEntry = { kind: "absent-registration" | "stub-store"; projectKey: string; dbPath: string; realPath: string; rowDigest: string; evidenceDigest?: string } |
   { kind: "legacy-store"; projectKey: string; dbPath: string; realPath: string; rowDigest: string; fileSha256: string; userVersion: number };
 type BindingEntry = { kind: "stale-binding" | "orphan-binding"; sessionId: string; worktreeRoot: string; rowDigest: string };
-export type RetireEntry = ProjectEntry | BindingEntry;
+type OriginalEntry = ProjectEntry | BindingEntry;
+export type RetireEntry = OriginalEntry | DisposableEntry;
 type Row = Record<string, unknown>;
 type SavedRow = { id: number; row: Row };
 type Table = { columns: string[]; rows: SavedRow[] } | null;
@@ -312,12 +316,15 @@ function path(value: unknown): value is string {
   return typeof value === "string" && value.length > 0 && value.length <= 4096 && isAbsolute(value) && resolve(value) === value && !/[\u0000-\u001f\u007f]/.test(value);
 }
 function readInput(file: string, limit: number): Buffer {
+  return checkedBytes(file,limit,true);
+}
+function checkedBytes(file: string, limit: number, privateInput:boolean): Buffer {
   if (!path(file) || realpathSync(file) !== file) throw Error("input-invalid");
   const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const before = fstatSync(fd, { bigint: true });
     if (!before.isFile() || before.nlink !== 1n || before.uid !== BigInt(process.getuid?.() ?? -1) ||
-        (before.mode & 0o077n) !== 0n || before.size > BigInt(limit)) throw Error("input-unsafe");
+        privateInput && (before.mode & 0o077n) !== 0n || before.size > BigInt(limit)) throw Error("input-unsafe");
     const bytes = readFileSync(fd), after = fstatSync(fd, { bigint: true }), current = lstatSync(file, { bigint: true });
     if (BigInt(bytes.length) !== before.size || before.dev !== after.dev || before.ino !== after.ino ||
         before.size !== after.size || before.mtimeNs !== after.mtimeNs || before.ctimeNs !== after.ctimeNs ||
@@ -325,7 +332,7 @@ function readInput(file: string, limit: number): Buffer {
     return bytes;
   } finally { closeSync(fd); }
 }
-function expected(file: string,sha256?:string): RetireEntry[] {
+function expected(file: string,prefixes:readonly string[],sha256?:string): RetireEntry[] {
   const bytes = readInput(file, 4 * 1024 * 1024), input = strictFleetJson(bytes);
   if (sha256!==undefined && hash(bytes)!==sha256) throw Error("input-changed");
   if (!Array.isArray(input) || !input.length || input.length > 10000 || bytes.toString("utf8") !== canonicalJson(input)) throw Error("expect-invalid");
@@ -334,6 +341,7 @@ function expected(file: string,sha256?:string): RetireEntry[] {
     const fields = Object.keys(item).sort().join(",");
     const e = item as RetireEntry;
     if (typeof e.rowDigest !== "string" || !/^[a-f0-9]{64}$/.test(e.rowDigest)) throw Error("expect-invalid");
+    if (e.kind==="disposable-registration") {validateDisposable(e,prefixes);return e;}
     if (isBinding(e)) {
       if (fields !== "kind,rowDigest,sessionId,worktreeRoot" || typeof e.sessionId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(e.sessionId) || !path(e.worktreeRoot)) throw Error("expect-invalid");
     } else {
@@ -346,7 +354,7 @@ function expected(file: string,sha256?:string): RetireEntry[] {
     }
     return e;
   });
-  const projects = entries.filter((e): e is ProjectEntry => !isBinding(e)), bindings = entries.filter(isBinding);
+  const projects = entries.filter((e): e is ProjectEntry => e.kind!=="disposable-registration" && !isBinding(e)), bindings = entries.filter(isBinding);
   if (new Set(projects.map(e => e.projectKey)).size !== projects.length || new Set(projects.map(e => e.dbPath)).size !== projects.length || new Set(bindings.map(e => e.sessionId)).size !== bindings.length) throw Error("expect-duplicate");
   return entries;
 }
@@ -383,7 +391,7 @@ function caseInsensitiveVolume(ancestor: string): boolean {
   }
 }
 const foldPath = (value: string) => value.normalize("NFD").toUpperCase().toLowerCase().normalize("NFD");
-const entryPaths = (e: RetireEntry): string[] => isBinding(e) ? [e.worktreeRoot] : [e.projectKey, e.realPath, e.dbPath];
+const entryPaths = (e: RetireEntry): string[] => e.kind==="disposable-registration" ? e.paths : isBinding(e) ? [e.worktreeRoot] : [e.projectKey, e.realPath, e.dbPath];
 function pathRelations(base: string): { contains(value: unknown): boolean; equal(value: unknown): boolean; overlaps(value: unknown): boolean } {
   const candidate = canonicalCandidate(base), insensitive = caseInsensitiveVolume(candidate.ancestor);
   const left = insensitive ? foldPath(candidate.canonical) : candidate.canonical;
@@ -579,14 +587,11 @@ function catalogSnapshot(file: string): { source: CatalogSource; bytes: Buffer; 
   if (before.dev !== after.dev || before.ino !== after.ino || before.size !== after.size || before.mtimeNs !== after.mtimeNs || before.ctimeNs !== after.ctimeNs) throw Error("catalog-changed");
   return { source: { path: file, dev: String(before.dev), ino: String(before.ino), size: bytes.length, sha256: hash(bytes) }, bytes, stat: before };
 }
-export type RetireCounts = {absent:number;stub:number;legacy:number;staleBinding:number;orphanBinding:number};
+export type RetireCounts = RetireScope["counts"];
 export type RetireHeld = {entry:RetireEntry;reason:string};
 export type RetireSelection = {entries:readonly RetireEntry[];held:readonly RetireHeld[];orphans:readonly BindingEntry[];counts:RetireCounts};
-export function retireCounts(entries:readonly RetireEntry[]):RetireCounts {
-  const counts:RetireCounts={absent:0,stub:0,legacy:0,staleBinding:0,orphanBinding:0};
-  const kinds={"absent-registration":"absent","stub-store":"stub","legacy-store":"legacy","stale-binding":"staleBinding","orphan-binding":"orphanBinding"} as const;
-  for (const entry of entries) counts[kinds[entry.kind]]++;
-  return counts;
+export function retireCounts(entries:readonly RetireEntry[],prefixes:readonly string[]=[]):RetireCounts {
+  return retirementCounts(entries,prefixes);
 }
 
 const selectionReason = (error:unknown):string => {
@@ -595,17 +600,194 @@ const selectionReason = (error:unknown):string => {
   return /^[a-z][a-z0-9-]{0,63}$/.test(reason) ? reason : "inspection-unavailable";
 };
 
+function checkPrefixes(prefixes:readonly string[]):void {
+  if (prefixes.length && (!validDisposablePrefixes(prefixes) || prefixes.some(p=>canonicalCandidate(p).canonical!==p)))
+    throw Error("disposable-prefix-invalid");
+}
+
+type DisposableRow = {entry:DisposableEntry;saved:SavedRow;keys:string[];files:string[];session?:string};
+const identityKey=(dev:unknown,ino:unknown)=>`identity:${process.platform==="darwin"?"":dev}:${ino}`;
+function registration(table:DisposableTable,saved:SavedRow):DisposableRow {
+  const {row,id}=saved, keys:string[]=[], files:string[]=[], paths:string[]=[];
+  const add=(p:unknown)=>{if (!path(p)) throw Error("catalog-path-invalid");paths.push(p);return p;};
+  const key=(value:unknown)=>{if (typeof value!=="string" || !value) throw Error("catalog-key-invalid");return value;};
+  let session:string|undefined;
+  switch(table) {
+    case "projects": {
+      const project=add(row.project_key),real=add(row.real_path),file=add(row.db_path);
+      files.push(file);
+      if (file===join(project,".spider","project.db") && row.git_common_dir==null && real===project)
+        files.push(join(project,".spider","repo.db"));
+      break;
+    }
+    case "session_bindings":
+      files.push(join(add(row.worktree_root),".spider","project.db"));session=key(row.session_id);break;
+    case "run_routes": files.push(add(row.db_path));session=key(row.session_id);break;
+    case "roam_store_links": files.push(add(row.file));keys.push(key(row.store_key));break;
+    case "roam_folder_associations": add(row.path);keys.push(key(row.worktree_key),key(row.repo_key));break;
+    case "roam_workspace_maps":
+      files.push(join(add(row.path),".spider","project.db"));
+      keys.push(`worktree:${key(row.repo_key)}:${key(row.workspace_id)}`);break;
+    case "roam_repo_maps": add(row.path);keys.push(`repo:${key(row.repo_key)}`);break;
+  }
+  if (table==="roam_store_links" || table==="roam_folder_associations") keys.push(identityKey(row.dev,row.ino));
+  if (session) keys.push(`session:${session}`);
+  return {entry:{kind:"disposable-registration",id,table,rowDigest:digest(row),paths:[...new Set(paths)],stores:[]},saved,keys,files,session};
+}
+
+function coldCounts(file:string):{store:DisposableStore;key?:string}|undefined {
+  if (!lstatSync(file,{throwIfNoEntry:false})) return;
+  // Holders were checked together. A zero-frame WAL leaves the whole image in the main file.
+  const check=()=>{
+    const [entry]=planSettle([file],{holders:()=>new Map()});
+    if (entry.kind==="hold") throw Error(entry.reason);
+    return entry.kind;
+  };
+  const before=check(), bytes=checkedBytes(file,256*1024*1024,false);
+  if (before!==check()) throw Error("sidecar-changed");
+  const db=memoryDb(bytes);
+  try {
+    const names=new Set((db.prepare("SELECT name FROM sqlite_schema WHERE type='table'").all() as {name:string}[]).map(t=>t.name.toLowerCase()));
+    const count=(name:string,where="")=>names.has(name) ? db.prepare(`SELECT count(*) FROM "${name}" ${where}`).pluck().get() as number : 0;
+    const counts={openTodos:count("todos","WHERE done=0"),todos:count("todos"),decisions:count("decisions"),runs:count("runs"),sessions:count("sessions")};
+    const meta=names.has("roam_meta") && db.prepare("SELECT 1 FROM pragma_table_info('roam_meta') WHERE name='store_key'").get()
+      ? db.prepare("SELECT store_key FROM roam_meta WHERE store_key IS NOT NULL LIMIT 2").pluck().all() : [];
+    if (meta.length>1 || meta.some(k=>typeof k!=="string" || !k)) throw Error("store-key-invalid");
+    return {store:{path:file,sha256:hash(bytes),counts},key:meta[0] as string|undefined};
+  } finally { db.close(); }
+}
+
+function validateHolders(live:Awaited<ReturnType<RetireHolderPort["inspect"]>>,files:readonly string[],paths:readonly string[]):void {
+  if (!live || !Array.isArray(live.sessions) || !Array.isArray(live.cwds) || live.sessions.some(s => typeof s !== "string") || live.cwds.some(c => !path(c)) ||
+      [live.trustedUids, live.otherUids].some(counts => counts && Object.entries(counts).some(([id, count]) => !/^(?:0|[1-9][0-9]*)$/.test(id) || !Number.isSafeInteger(count) || count <= 0)) ||
+      live.otherHuman !== undefined && typeof live.otherHuman !== 'boolean' || live.cwdUnknown !== undefined && typeof live.cwdUnknown !== 'boolean' ||
+      live.heldPaths && (!Array.isArray(live.heldPaths) || live.heldPaths.some(item=>!files.includes(item))) ||
+      live.unknownPaths && (!Array.isArray(live.unknownPaths) || live.unknownPaths.some(item => !paths.includes(item))) ||
+      live.sidecarAliases && (!Array.isArray(live.sidecarAliases) || live.sidecarAliases.some(item => !files.includes(item)))) throw Error("holder-unavailable");
+}
+
+/** A reference, protection or live holder keeps the whole connected registration. */
+async function disposableRows(root:string,catalog:Record<string,Table>,prefixes:readonly string[],protect:Plan["protection"],holders:RetireHolderPort) {
+  checkPrefixes(prefixes);
+  const candidates:DisposableRow[]=[], held:RetireHeld[]=[], selected:DisposableRow[]=[];
+  const retained=new Set<string>(), retainedPaths:string[]=[];
+  const matches=(file:string)=>withinDisposable(prefixes,file);
+  const get=(table:string)=>catalog[table]?.rows ?? [];
+  for (const table of disposableTables) for (const saved of get(table)) {
+    const item=registration(table,saved), {row}=saved;
+    if (item.entry.paths.some(matches)) {
+      candidates.push(item);
+      if (path(row.git_common_dir) && matches(row.git_common_dir)) item.files.push(join(row.git_common_dir,"spider","repo.db"));
+    } else {
+      for (const key of item.keys) retained.add(key);
+      if (typeof row.repo_key==="string" && (table==="projects" || table==="roam_workspace_maps")) retained.add(`repo:${row.repo_key}`);
+      retainedPaths.push(...item.entry.paths,...item.files);
+      if (path(row.git_common_dir)) retainedPaths.push(row.git_common_dir);
+    }
+  }
+  if (candidates.length>10000) throw Error("selection-too-large");
+  if (!candidates.length) return {selected,held};
+  for (const table of ["roam_locations","session_homes","roam_home_actions"]) for (const {row} of get(table)) {
+    retained.add(`session:${row.session_id}`);
+    if (table!=="roam_locations") continue;
+    const keys:unknown=JSON.parse(String(row.stores_json));
+    if (!Array.isArray(keys) || keys.some(k=>typeof k!=="string")) throw Error("location-invalid");
+    for (const key of keys) retained.add(key);
+    for (const p of [row.cwd,row.file]) if (path(p)) retainedPaths.push(p);
+  }
+  for (const {row} of get("roam_cursors")) {
+    if (row.peer_machine!=="" || typeof row.peer_stream!=="string" || !row.peer_stream.startsWith("spider-local:")) continue;
+    const start=row.peer_stream.indexOf(":","spider-local:".length);
+    if (start<0) throw Error("mapping-invalid");
+    const pending:unknown[]=[JSON.parse(row.peer_stream.slice(start+1))];
+    while (pending.length) {
+      const value=pending.pop();
+      if (typeof value==="string") {
+        retained.add(value);retained.add(`session:${value}`);
+        if (path(value)) retainedPaths.push(value);
+      } else if (value && typeof value==="object") for (const [k,v] of Object.entries(value)) pending.push(k,v);
+    }
+  }
+  const unique=(items:string[])=>[...new Set(items)];
+  const files=unique(candidates.flatMap(r=>r.files).filter(matches)), sessions=unique(candidates.flatMap(r=>r.session?[r.session]:[]));
+  const paths=unique([...candidates.flatMap(r=>r.entry.paths).filter(matches),...files]);
+  const live=await holders.inspect(sessions,files,paths);
+  validateHolders(live,files,paths);
+  const blocked=new Map<DisposableRow,string>(), evidence=new Map<string,ReturnType<typeof coldCounts>>();
+  const protectedPaths=protect.paths.map(pathRelations);
+  for (const item of candidates) {
+    try {
+      if (!item.entry.paths.every(matches)) throw Error("shared-registration");
+      if (live.cwdUnknown) throw Error("cwd-unknown");
+      for (const p of [...item.entry.paths,...item.files]) {
+        if (!matches(p) || canonicalCandidate(p).canonical!==p) throw Error("disposable-path-invalid");
+        if (protectedPaths.some(protectedPath=>protectedPath.overlaps(p))) throw Error("protected-path");
+        const stat=lstatSync(p,{bigint:true,throwIfNoEntry:false});
+        if (stat) item.keys.push(identityKey(stat.dev,stat.ino));
+        const relation=pathRelations(p);
+        if (live.cwds.some(c=>relation.contains(c))) throw Error("live-cwd-protected");
+        if (live.unknownPaths?.includes(p)) throw Error("holder-unknown");
+        if (live.heldPaths?.includes(p)) throw Error("store-held");
+        if (live.sidecarAliases?.includes(p)) throw Error("sidecar-alias");
+      }
+      if (item.session && (!/^[A-Za-z0-9_-]{1,128}$/.test(item.session) || live.sessions.includes(item.session) ||
+          await inspectIdLock(join(root,"herdr"),item.session))) throw Error("binding-live");
+      for (const file of unique(item.files)) {
+        if (!evidence.has(file)) evidence.set(file,coldCounts(file));
+        const found=evidence.get(file);
+        if (found) item.entry.stores.push(found.store);
+        if (found?.key) item.keys.push(found.key);
+      }
+    } catch(error) {blocked.set(item,selectionReason(error));}
+  }
+  // Index only candidate roots. An ordinary parent project does not own every nested checkout.
+  const owners=new Map<string,DisposableRow>(), neighbors=new Map<DisposableRow,DisposableRow[]>();
+  const connect=(item:DisposableRow,key:string)=>{
+    const other=owners.get(key);
+    if (!other) owners.set(key,item);
+    else if (other!==item) {neighbors.get(item)!.push(other);neighbors.get(other)!.push(item);}
+  };
+  const ancestors=function*(p:string){for(let dir=p;dirname(dir)!==dir;dir=dirname(dir)) yield `path:${foldPath(dir)}`;};
+  for (const item of candidates) {
+    neighbors.set(item,[]);
+    for (const key of item.keys) {
+      if (retained.has(key)) blocked.set(item,"shared-registration");
+      connect(item,key);
+    }
+    for (const p of [...item.entry.paths,...item.files]) connect(item,`path:${foldPath(p)}`);
+  }
+  for (const item of candidates) for (const p of item.entry.paths) for (const key of ancestors(p)) if (owners.has(key)) connect(item,key);
+  for (const p of unique(retainedPaths)) {
+    for (const target of new Set([p,canonicalCandidate(p).canonical])) for (const key of ancestors(target)) {
+      const owner=owners.get(key);if (owner) blocked.set(owner,"shared-registration");
+    }
+  }
+  const pending=[...blocked.keys()];
+  while (pending.length) {
+    const item=pending.pop()!;
+    for (const other of neighbors.get(item)!) if (!blocked.has(other)) {blocked.set(other,blocked.get(item)!);pending.push(other);}
+  }
+  for (const item of candidates) {
+    const reason=blocked.get(item);
+    if (reason) held.push({entry:item.entry,reason});else selected.push(item);
+  }
+  return {selected,held};
+}
+
 /** Inspect a cold catalog without changing it. The caller must hold closed admission. */
-export async function selectRetireCandidates(root:string,protectFile:string,holders:RetireHolderPort=localRetireHolders):Promise<RetireSelection> {
+export async function selectRetireCandidates(root:string,protectFile:string,holders:RetireHolderPort=localRetireHolders,prefixes:readonly string[]=[]):Promise<RetireSelection> {
   if (!path(root) || realpathSync(root)!==root) throw Error("root-invalid");
   const snapshot=catalogSnapshot(join(root,"spider.db")), db=memoryDb(snapshot.bytes);
   try {
     const data=capture(db), projects=data.projects!.rows, bindings=data.session_bindings!.rows;
-    const candidates:RetireEntry[]=[], held:RetireHeld[]=[], orphans:BindingEntry[]=[];
+    const candidates:OriginalEntry[]=[], held:RetireHeld[]=[], orphans:BindingEntry[]=[];
+    const disposable=prefixes.length ? await disposableRows(root,data,prefixes,protection(protectFile,[]),holders) : null;
+    if (disposable) held.push(...disposable.held);
     if (projects.length+bindings.length>10000) throw Error("selection-too-large");
     const exists=(value:string)=>lstatSync(value,{throwIfNoEntry:false})!==undefined;
     for (const {row} of projects) {
       if (!path(row.project_key) || !path(row.real_path) || !path(row.db_path)) throw Error("catalog-path-invalid");
+      if ([row.project_key,row.real_path,row.db_path].some(p=>withinDisposable(prefixes,p))) continue;
       const base={projectKey:row.project_key,realPath:row.real_path,dbPath:row.db_path,rowDigest:digest(row)};
       if (!exists(base.dbPath)) {
         candidates.push({kind:"absent-registration",...base});continue;
@@ -624,16 +806,17 @@ export async function selectRetireCandidates(root:string,protectFile:string,hold
     }
     for (const {row} of bindings) {
       if (typeof row.session_id!=="string" || !/^[A-Za-z0-9_-]{1,128}$/.test(row.session_id) || !path(row.worktree_root)) throw Error("binding-invalid");
+      if (withinDisposable(prefixes,row.worktree_root)) continue;
       const relation=pathRelations(row.worktree_root);
       const registered=projects.some(p=>relation.overlaps(p.row.project_key) || relation.overlaps(p.row.real_path));
       const entry:BindingEntry={kind:registered?"stale-binding":"orphan-binding",sessionId:row.session_id,worktreeRoot:row.worktree_root,rowDigest:digest(row)};
       if (!registered) {orphans.push(entry);held.push({entry,reason:"orphan-binding-review"});}
       else candidates.push(entry);
     }
-    const groups:RetireEntry[][]=[];
+    const groups:OriginalEntry[][]=[];
     for (const entry of candidates) {
-      const roots=(e:RetireEntry)=>isBinding(e)?[e.worktreeRoot]:[e.projectKey,e.realPath];
-      const overlaps=(left:RetireEntry,right:RetireEntry)=>roots(left).some(a=>roots(right).some(b=>pathRelations(a).overlaps(b)));
+      const roots=(e:OriginalEntry)=>isBinding(e)?[e.worktreeRoot]:[e.projectKey,e.realPath];
+      const overlaps=(left:OriginalEntry,right:OriginalEntry)=>roots(left).some(a=>roots(right).some(b=>pathRelations(a).overlaps(b)));
       const matches=groups.filter(group=>group.some(other=>overlaps(entry,other)));
       const combined=[...matches.flat(),entry];
       for (const group of matches) groups.splice(groups.indexOf(group),1);
@@ -642,7 +825,7 @@ export async function selectRetireCandidates(root:string,protectFile:string,hold
     const sessions=candidates.filter(isBinding).map(e=>e.sessionId), dbPaths=candidates.filter((e):e is ProjectEntry=>!isBinding(e)).map(e=>e.dbPath);
     const transcriptPaths=(data.roam_locations?.rows ?? []).filter(({row})=>sessions.includes(String(row.session_id)) && path(row.file))
       .map(({row})=>({sessionId:String(row.session_id),path:String(row.file)}));
-    const live=await holders.inspect(sessions,dbPaths,candidates.flatMap(entryPaths),transcriptPaths);
+    const live:Awaited<ReturnType<RetireHolderPort["inspect"]>>=candidates.length ? await holders.inspect(sessions,dbPaths,candidates.flatMap(entryPaths),transcriptPaths) : {sessions:[],cwds:[]};
     const filtered:RetireHolderPort={async inspect(ids,dbs,paths=[]) { return {
       ...live,sessions:live.sessions.filter(id=>ids.includes(id)),
       ...(live.heldPaths?{heldPaths:live.heldPaths.filter(p=>dbs.includes(p))}:{}),
@@ -657,15 +840,20 @@ export async function selectRetireCandidates(root:string,protectFile:string,hold
         selected.push(...group);
       } catch (error) { for (const entry of group) held.push({entry,reason:selectionReason(error)}); }
     }
-    if (selected.length) await plan(root,snapshot.source,selected,protection(protectFile,selected),db,holders);
+    if (disposable) selected.push(...disposable.selected.map(item=>item.entry));
+    if (selected.length>10000) throw Error("selection-too-large");
+    if (selected.length) await plan(root,snapshot.source,selected,protection(protectFile,selected),db,holders,prefixes);
     if (canonicalJson(catalogSnapshot(join(root,"spider.db")).source)!==canonicalJson(snapshot.source)) throw Error("catalog-changed");
-    return {entries:selected,held,orphans,counts:retireCounts(selected)};
+    return {entries:selected,held,orphans,counts:retireCounts(selected,prefixes)};
   } finally {db.close();}
 }
 
-async function plan(root: string, source: CatalogSource, entries: RetireEntry[], protect: Plan["protection"], db: Database.Database, holders: RetireHolderPort): Promise<Plan> {
+async function plan(root: string, source: CatalogSource, requested: RetireEntry[], protect: Plan["protection"], db: Database.Database, holders: RetireHolderPort, prefixes:readonly string[]=[]): Promise<Plan> {
   const catalog = capture(db), get = (name: string) => catalog[name]?.rows ?? [];
-  entries = entries.map(e => {
+  const disposable=requested.filter(e=>e.kind==="disposable-registration");
+  const disposableSelection=prefixes.length ? (await disposableRows(root,catalog,prefixes,protect,holders)).selected : [];
+  if (canonicalJson(disposable)!==canonicalJson(disposableSelection.map(item=>item.entry))) throw Error("disposable-drift");
+  const entries = requested.filter(e=>e.kind!=="disposable-registration").map((e):OriginalEntry => {
     if (!isBinding(e)) return e;
     const relation = pathRelations(e.worktreeRoot);
     const registered = get("projects").some(r => relation.overlaps(r.row.project_key) || relation.overlaps(r.row.real_path));
@@ -688,13 +876,10 @@ async function plan(root: string, source: CatalogSource, entries: RetireEntry[],
   if (dbPaths.some(value => !path(value))) throw Error("catalog-path-invalid");
   const transcriptPaths = get("roam_locations").filter(row=>bindingEntries.some(entry=>entry.sessionId===row.row.session_id) && path(row.row.file))
     .map(row=>({sessionId:String(row.row.session_id),path:String(row.row.file)}));
-  const live = await holders.inspect(bindingEntries.map(e => e.sessionId), projectEntries.map(e => e.dbPath), entries.flatMap(entryPaths), transcriptPaths);
-  if (!live || !Array.isArray(live.sessions) || !Array.isArray(live.cwds) || live.sessions.some(s => typeof s !== "string") || live.cwds.some(c => !path(c)) ||
-      [live.trustedUids, live.otherUids].some(counts => counts && Object.entries(counts).some(([id, count]) => !/^(?:0|[1-9][0-9]*)$/.test(id) || !Number.isSafeInteger(count) || count <= 0)) ||
-      live.otherHuman !== undefined && typeof live.otherHuman !== 'boolean' || live.cwdUnknown !== undefined && typeof live.cwdUnknown !== 'boolean' ||
-      live.heldPaths && (!Array.isArray(live.heldPaths) || live.heldPaths.some(item=>!projectEntries.some(e=>e.dbPath===item))) ||
-      live.unknownPaths && (!Array.isArray(live.unknownPaths) || live.unknownPaths.some(item => !entries.flatMap(entryPaths).includes(item))) ||
-      live.sidecarAliases && (!Array.isArray(live.sidecarAliases) || live.sidecarAliases.some(item => !projectEntries.some(e => e.dbPath === item)))) throw Error("holder-unavailable");
+  const live:Awaited<ReturnType<RetireHolderPort["inspect"]>> = entries.length
+    ? await holders.inspect(bindingEntries.map(e => e.sessionId), projectEntries.map(e => e.dbPath), entries.flatMap(entryPaths), transcriptPaths)
+    : {sessions:[],cwds:[]};
+  validateHolders(live,projectEntries.map(e=>e.dbPath),entries.flatMap(entryPaths));
   if (live.cwdUnknown && entries.length) throw Error("cwd-unknown");
   if (live.heldPaths?.length) throw Error("store-held");
   if (live.sidecarAliases?.length) throw Error("sidecar-alias");
@@ -895,7 +1080,14 @@ async function plan(root: string, source: CatalogSource, entries: RetireEntry[],
   for (const binding of bindingEntries) observations.push({ entry: binding, root: absenceEvidence(binding.worktreeRoot),
     liveness: { catalog: ["session_homes", "roam_home_actions", "run_routes", "roam_cursors"], idLock: "absent",
       transcript: transcriptPaths.some(row => row.sessionId === binding.sessionId) ? "no-open-holder" : "transcript-unlocated" } });
-  const removed = { projects, session_bindings: bindings, roam_store_links: links, roam_folder_associations: folders, roam_workspace_maps: workspaces, roam_repo_maps: repos, roam_cursors: redirects };
+  const removed:Record<string,SavedRow[]> = { projects, session_bindings: bindings, roam_store_links: links, roam_folder_associations: folders, roam_workspace_maps: workspaces, roam_repo_maps: repos, roam_cursors: redirects };
+  if (prefixes.length) {
+    for (const table of disposableTables) for (const row of removed[table] ?? []) {
+      if (registration(table,row).entry.paths.some(p=>withinDisposable(prefixes,p))) throw Error("disposable-kind-required");
+    }
+    for (const {entry,saved} of disposableSelection) (removed[entry.table] ??= []).push(saved);
+    observations.push({disposablePrefixes:prefixes});
+  }
   const schemaRows = db.prepare("SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name").all() as Row[];
   const targets = new Set(Object.entries(removed).filter(([, rows]) => rows.length).map(([name]) => name));
   if (schemaRows.some(r => r.type === "trigger" && targets.has(String(r.tbl_name).toLowerCase()))) throw Error("catalog-trigger-unsafe");
@@ -907,7 +1099,7 @@ async function plan(root: string, source: CatalogSource, entries: RetireEntry[],
     if (name.toLowerCase() === "roam_folder_associations" && relevant.every(f => f.table.toLowerCase() === "roam_store_links" && ["NO ACTION", "RESTRICT"].includes(f.on_delete))) continue;
     if (db.prepare(`SELECT 1 FROM ${quoted} LIMIT 1`).get()) throw Error("catalog-foreign-reference");
   }
-  return { version: 1, source, schema: digest(schemaRows), entries, protection: protect, observations,
+  return { version: 1, source, schema: digest(schemaRows), entries:[...entries,...disposable], protection: protect, observations,
     catalog: Object.fromEntries(tables.map(name => [name, digest(catalog[name])])), removed };
 }
 function syncDir(dir: string): void {
@@ -993,8 +1185,8 @@ function audit(root: string, plan: Plan, planDigest: string, state: "prepared" |
   } finally { closeSync(fd); }
 }
 function remove(db: Database.Database, p: Plan): void {
-  for (const name of ["session_bindings", "roam_folder_associations", "roam_workspace_maps", "roam_repo_maps", "roam_cursors", "roam_store_links", "projects"]) {
-    if (!p.removed[name].length) continue;
+  for (const name of ["run_routes", "session_bindings", "roam_folder_associations", "roam_workspace_maps", "roam_repo_maps", "roam_cursors", "roam_store_links", "projects"]) {
+    if (!p.removed[name]?.length) continue;
     if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name=? COLLATE NOCASE LIMIT 1").get(name)) throw Error("catalog-trigger-unsafe");
     const del = db.prepare(`DELETE FROM "${name}" WHERE rowid=?`);
     for (const row of p.removed[name]) if (del.run(row.id).changes !== 1) throw Error("catalog-drift");
@@ -1031,17 +1223,20 @@ export function verifyRetireAudit(root:string,authorization:RetireAuthorization)
   return "drift";
 }
 
+export function retireStores(options:RetireOptions & {disposablePrefixes?:never}):Promise<RetireResult & {entries:readonly OriginalEntry[]}>;
+export function retireStores(options:RetireOptions):Promise<RetireResult>;
 export async function retireStores(options: RetireOptions): Promise<RetireResult> {
+  const prefixes=[...options.disposablePrefixes ?? []];
   if (!path(options.root) || realpathSync(options.root) !== options.root) throw Error("root-invalid");
   const binding=options.authorization && structuredClone(options.authorization);
   if (binding) {
     if (binding.site.root!==options.root || ![binding.inputsSha256,binding.expectSha256,binding.protectSha256].every(value=>/^[a-f0-9]{64}$/.test(value))) throw Error("authorization-invalid");
     artifactPath(binding.site,binding.run,binding.action,"act","retire-audit.json");
   }
-  const entries = expected(options.expectFile,binding?.expectSha256), protect = protection(options.protectFile, entries,binding?.protectSha256), file = join(options.root, "spider.db");
+  const entries = expected(options.expectFile,prefixes,binding?.expectSha256), protect = protection(options.protectFile, entries,binding?.protectSha256), file = join(options.root, "spider.db");
   if (options.confirm === undefined) {
     const snapshot = catalogSnapshot(file), db = memoryDb(snapshot.bytes);
-    try { const p = await plan(options.root, snapshot.source, entries, protect, db, options.holders ?? localRetireHolders); return { entries: p.entries, plan: p, digest: digest(p) }; }
+    try { const p = await plan(options.root, snapshot.source, entries, protect, db, options.holders ?? localRetireHolders,prefixes); return { entries: p.entries, plan: p, digest: digest(p) }; }
     finally { db.close(); }
   }
   if (!/^[a-f0-9]{64}$/.test(options.confirm)) throw Error("confirm-invalid");
@@ -1056,7 +1251,7 @@ export async function retireStores(options: RetireOptions): Promise<RetireResult
       const snapshot = catalogSnapshot(file), copy = memoryDb(snapshot.bytes, true);
       try {
         copy.pragma("foreign_keys = ON");
-        const p = await plan(options.root, snapshot.source, entries, protect, copy, options.holders ?? localRetireHolders), currentDigest = digest(p);
+        const p = await plan(options.root, snapshot.source, entries, protect, copy, options.holders ?? localRetireHolders,prefixes), currentDigest = digest(p);
         if (currentDigest !== options.confirm) throw Error("plan-drift");
         remove(copy, p);
         const after = capture(copy);
@@ -1088,8 +1283,8 @@ export async function retireStores(options: RetireOptions): Promise<RetireResult
       if (!image.equals(snapshot.bytes)) throw Error("catalog-changed");
       const stillClosed = await readAdmission(options.root);
       if (canonicalJson(stillClosed) !== canonicalJson(closed)) throw Error("admission-changed");
-      const currentEntries = expected(options.expectFile,binding?.expectSha256), currentProtect = protection(options.protectFile, currentEntries,binding?.protectSha256);
-      const p = await plan(options.root, snapshot.source, currentEntries, currentProtect, db, options.holders ?? localRetireHolders), currentDigest = digest(p);
+      const currentEntries = expected(options.expectFile,prefixes,binding?.expectSha256), currentProtect = protection(options.protectFile, currentEntries,binding?.protectSha256);
+      const p = await plan(options.root, snapshot.source, currentEntries, currentProtect, db, options.holders ?? localRetireHolders,prefixes), currentDigest = digest(p);
       if (currentDigest !== options.confirm) throw Error("plan-drift");
       remove(db, p);
       if (binding) {

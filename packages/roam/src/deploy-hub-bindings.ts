@@ -69,13 +69,13 @@ export function physicalBindings(channel:HubChannel,spec:MigrationSpec,hub:Site,
     },
     async check(run,parent) {
       const current=await head(),root=current.roots.find(r=>r.intent.action===parent);
-      requireHub(current.specSha256===run.specSha256 && current.revision>=run.revision && current.outcome==='active' && root && !root.result && !current.firstApply,'journal-stale');
+      requireHub(current.specSha256===run.specSha256 && current.revision>=run.revision && current.outcome==='active' && root && !root.result && (!current.firstApply || spec.cut.mode==='apply' && current.applyIntent),'journal-stale');
       const revoked=current.events.some(e=>e.kind==='revoke-permits');
-      requireHub(root.intent.step==='restore'?revoked:root.intent.step==='prepare' && !revoked && Date.now()<=spec.cut.window.end,'window-closed');
+      requireHub(root.intent.step==='restore'?revoked:(root.intent.step==='prepare' || spec.cut.mode==='apply' && (root.intent.step==='convert' || root.intent.step==='ready')) && !revoked && Date.now()<=spec.cut.window.end,'window-closed');
     },
     async cold(parent,site,nonce) {
       const state=await head();
-      requireHub(state.roots.some(r=>r.intent.action===parent && r.intent.step==='prepare' && !r.result),'cold-parent');
+      requireHub(state.roots.some(r=>r.intent.action===parent && (r.intent.step==='prepare' || spec.cut.mode==='apply' && r.intent.step==='convert') && !r.result),'cold-parent');
       return cold(state,site.ctx.site.machine,nonce);
     },
     async observe(parent,source,nonce) {

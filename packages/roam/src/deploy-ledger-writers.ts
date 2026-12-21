@@ -2,6 +2,7 @@ import type { StrictSnapshot } from "./deploy-snapshot-types";
 export type { StrictSnapshot } from "./deploy-snapshot-types";
 import type { FormerWriters } from "./deploy-writer-types";
 export type { FormerWriters } from "./deploy-writer-types";
+import {startedWorker} from './deploy-started-worker';
 import {identifyDescendants,processArguments} from './deploy-trial-children';
 import type {KnownPiChild,ObservedPiChild} from './deploy-ledger-pause';
 import type {PreStopScope} from './deploy-stop-types';
@@ -11,7 +12,7 @@ import { createHash } from 'node:crypto';
 import { lstat, readdir, realpath } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { listIdLockOwners } from '@spider/herdr/sessions/id-lock';
+import { inspectIdLock, listIdLockOwners } from '@spider/herdr/sessions/id-lock';
 import { createSessionLeases } from '@spider/herdr/sessions/lease';
 import { parseJournalJson } from '@spider/db-core/roam/codec';
 import { createProcessPresence } from '@spider/herdr/sessions/presence';
@@ -48,6 +49,7 @@ export type LedgerEvidence = {
   pins: Pin[]; residents: Resident[]; sockets: Listener[];
 };
 export type WriterIO = {
+  holders?(scope:PreStopScope):Promise<HolderScan>;
   argv?(pid:number):Promise<readonly string[]>;
   table(): Promise<string>;
   descriptors(pid: number): Promise<readonly Descriptor[]>;
@@ -485,7 +487,11 @@ export async function readLedgerEvidence(site: Site, input: Basis, authority: Wr
 export function writerIO(site: Site, authority?: WriterAuthority, roots: readonly string[] = [],basis?:PreStopScope): WriterIO {
   const platform = ledgerPlatform(process.platform);
   return {
-    ...platform, argv:processArguments, former: () => basis?basis.reobserve():formerWriters(site, roots), async snapshot(target, saved) {
+    ...platform, argv:processArguments,
+    async holders(scope){
+      const paths=await preSettlementDatabasePaths(scope.roots,[...scope.former.stores,journal(site)]);
+      return productionAllHolders(paths);
+    }, former: () => basis?basis.reobserve():formerWriters(site, roots), async snapshot(target, saved) {
       check(isDeepStrictEqual(site, target));
       return basis?observeTrialProcesses(site,saved,basis):observeProcesses(site,saved);
     }, async evidence(input) {
@@ -495,7 +501,31 @@ export function writerIO(site: Site, authority?: WriterAuthority, roots: readonl
 }
 
 type ProcessRow = { pid: number; parent: number; group: number; uid: number; command: string };
-function parseTable(text: string) {
+export function deployExecutable(value:string):boolean {
+  return /(?:^|[\s/])(pi(?:-coding-agent)?|spider(?:[.-][\w.-]+)?|deploy-job)(?=\s|$)|\/(?:dist\/roam\/cli|intercom\/broker|subagent-supervisor)\.mjs(?=\s|$)/i.test(value);
+}
+
+async function freshExclusions(site:Site,input:PreStopScope,table:Map<number,ProcessRow>,pins:Map<number,Pin>,io:WriterIO){
+  const enrolled=new Set(pins.keys());
+  check(io.holders);
+  const held=await io.holders(input);
+  check(held instanceof Map && !held.fallbackProcesses && !held.otherHuman);
+  for(const pids of held.values())for(const pid of pids)check(enrolled.has(pid));
+  for(const row of table.values()){
+    if(enrolled.has(row.pid))continue;
+    const seen=new Set([row.pid]);
+    for(let p=row.parent;table.has(p);p=table.get(p)!.parent){
+      check(!seen.has(p) && !enrolled.has(p));seen.add(p);
+    }
+    const live=await io.probe(row.pid);
+    check(live?.path);
+    if(row.pid===process.pid || deployExecutable(row.command) || deployExecutable(live.path))
+      check(startedWorker(site,input.authority.snapshot.from.run,row.pid,live.birth));
+    pins.set(row.pid,{pid:row.pid,role:'excluded',uid:live.uid,boot:live.boot,birth:live.birth,executable:live.executable,path:live.path});
+  }
+}
+
+export function parseWriterTable(text: string):Map<number,ProcessRow> {
   const table = new Map<number, ProcessRow>();
   for (const line of text.split('\n').filter(line => line.trim())) {
     const match = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\S.*)$/.exec(line);
@@ -506,7 +536,7 @@ function parseTable(text: string) {
   }
   check(table.size); return table;
 }
-function ownerMap(site: Site, saved: readonly Session[], snapshot: ProcessSnapshot, data: LedgerEvidence) {
+function ownerMap(site: Site, saved: readonly Session[], snapshot: ProcessSnapshot, data: LedgerEvidence, busyOwners:ReadonlySet<string>) {
   const owners = new Map<number, string>();
   check(new Set(saved.map(s => s.home.sessionId)).size === saved.length);
   check(new Set(saved.map(s => s.home.owner?.pid)).size === saved.length);
@@ -516,7 +546,7 @@ function ownerMap(site: Site, saved: readonly Session[], snapshot: ProcessSnapsh
     check(session && expected && home && terminal && lock && process.kind === 'live' && process.pi);
     const { pid, birth } = process;
     check(!owners.has(pid) && ![...owners.values()].includes(session) && process.uid === snapshot.uid && canonical(process.executable));
-    check(!!presence.hcAddress && presence.hcAddress === terminal.address && !presence.turn?.active);
+    check(!!presence.hcAddress && presence.hcAddress === terminal.address && (!presence.turn?.active || busyOwners.has(session)) );
     check(presence.kind === 'top-level' && presence.pid === pid && presence.startIdentity === birth && presence.sessionFile === expected.file);
     check(lock.identity.pid === pid && lock.identity.startIdentity === birth && lock.bootId === snapshot.boot && lock.pendingOperationId === null && lock.pendingFile === null && lock.pendingCoreId === null);
     check(isDeepStrictEqual(expected.home, { ...home, role: expected.home.role }) && home.owner?.pid === pid && home.owner.birth === birth && home.machine === site.machine);
@@ -586,7 +616,20 @@ function brokerProof(site: Site, snapshot: ProcessSnapshot, data: LedgerEvidence
     return { pid: socket.pid, birth: broker.birth, clients };
   });
 }
-function checkLegacy(snapshot: ProcessSnapshot, data: LedgerEvidence, brokers: StrictSnapshot['brokers'], children:readonly KnownPiChild[]) {
+type Preparing={session:string;action:string};
+/** The launcher holds the target's ID lock for exactly one handoff while
+ * checking the full roster a second time, immediately before terminal.run. */
+async function preparedWorker(site:Site,input:Basis,saved:readonly Session[],snapshot:ProcessSnapshot,handoff?:Preparing){
+  if(!handoff)return;
+  const {session,action}=handoff,row=saved.find(s=>s.home.sessionId===session);
+  check('authority' in input && row?.home.owner && snapshot.absent.some(item=>isDeepStrictEqual(item,row.home.owner)));
+  const lock=await inspectIdLock(join(site.root,'herdr'),session),pid=process.pid;
+  check(lock && lock.identity.pid===pid && lock.bootId===snapshot.boot && lock.pendingOperationId===action &&
+    lock.pendingFile===row.file && lock.pendingCoreId===row.core && startedWorker(site,input.authority.snapshot.from.run,pid,lock.identity.startIdentity));
+  return {session,action,pid,birth:lock.identity.startIdentity};
+}
+type Prepared=Awaited<ReturnType<typeof preparedWorker>>;
+function checkLegacy(snapshot: ProcessSnapshot, data: LedgerEvidence, brokers: StrictSnapshot['brokers'], children:readonly KnownPiChild[],prepared:Prepared) {
   const issues = snapshot.unknownWriters ?? [];
   check(snapshot.jobs.every(validJob));
   check(snapshot.unknown === issues.length && !snapshot.rosterProblems?.length && snapshot.busy.length === snapshot.details.length);
@@ -601,6 +644,12 @@ function checkLegacy(snapshot: ProcessSnapshot, data: LedgerEvidence, brokers: S
   const accounted: UnknownWriter[] = [{ kind: 'inventory-incomplete' },
   ...brokers.map(({ pid, birth }) => ({ kind: 'broker', pid, birth })),
   ...data.feeds.map(({ session, pid, birth }) => ({ kind: 'feed', session, pid, birth }))];
+  if(prepared){
+    const {session,action,pid,birth}=prepared;
+    const expected=[{kind:'pending',session,id:action},{kind:'lock',session,pid,birth}];
+    check(expected.every(item=>issues.some(issue=>isDeepStrictEqual(item,issue))));
+    accounted.push(...expected);
+  }
   for (const issue of issues) {
     const index = accounted.findIndex(expected => isDeepStrictEqual(expected, issue));
     check(index >= 0); accounted.splice(index, 1);
@@ -614,14 +663,15 @@ function stableSnapshot(snapshot: ProcessSnapshot) {
     })
   };
 }
-async function classify(site: Site, saved: readonly Session[], input: Basis, io: WriterIO, snapshot: ProcessSnapshot): Promise<StrictSnapshot> {
+async function classify(site: Site, saved: readonly Session[], input: Basis, io: WriterIO, snapshot: ProcessSnapshot, busyOwners:ReadonlySet<string>,handoff?:Preparing): Promise<StrictSnapshot> {
   check(io.former && io.evidence && snapshot.boot && Number.isSafeInteger(snapshot.uid) && snapshot.uid >= 0);
   const former = structuredClone(await io.former());
   if('authority' in input) check(isDeepStrictEqual(input.former,former));
   else requireWriterCoverage(site, input, former);
-  const table = parseTable(await io.table()), data = structuredClone(await io.evidence(input));
+  const table = parseWriterTable(await io.table()), data = structuredClone(await io.evidence(input));
   check(saved.every(s => ('authority' in input?input.transcriptRoots:input.sources.transcriptRoots).some(root => s.file.startsWith(`${root}/`))));
-  const owners = ownerMap(site, saved, snapshot, data);
+  check([...busyOwners].every(id=>saved.some(row=>row.home.sessionId===id)));
+  const owners = ownerMap(site, saved, snapshot, data, busyOwners);
   const brokers = brokerProof(site, snapshot, data, owners);
   const watched = watch(site, input, data);
   async function descendants(){
@@ -635,9 +685,15 @@ async function classify(site: Site, saved: readonly Session[], input: Basis, io:
     return identifyDescendants(site,owners,table,children,io.argv,io.probe);
   }
   const children=await descendants();
-  checkLegacy(snapshot, data, brokers, children.saved);
+  const prepared=await preparedWorker(site,input,saved,snapshot,handoff);
+  checkLegacy(snapshot, data, brokers, children.saved,prepared);
   const pins = new Map(data.pins.map(pin => [pin.pid, pin]));
-  check(pins.size === data.pins.length && pins.size === table.size);
+  check(pins.size === data.pins.length);
+  if('authority' in input){
+    check(data.pins.every(pin=>pin.role!=='excluded'));
+    await freshExclusions(site,input,table,pins,io);
+  }
+  check(pins.size === table.size);
   for (const row of snapshot.rows) {
     const owner = pins.get(row.presence.pid), terminal = row.terminal;
     check(owner?.role === 'owner' && owner.birth === row.presence.startIdentity && terminal && pins.get(terminal.pid)?.birth === terminal.birth);
@@ -649,6 +705,8 @@ async function classify(site: Site, saved: readonly Session[], input: Basis, io:
   for (const claim of data.claims) {
     check(positive(claim.pid) && claim.birth && claim.session);
     if (!table.has(claim.pid)) stopped.add(claim.pid);
+    else if(prepared && claim.session===prepared.session && claim.pid===prepared.pid)
+      check(claim.birth===prepared.birth && claim.boot===snapshot.boot && pins.get(claim.pid)?.birth===claim.birth);
     else check(owners.get(claim.pid) === claim.session && pins.get(claim.pid)?.birth === claim.birth && (claim.boot === undefined || claim.boot === snapshot.boot));
   }
   for (const item of snapshot.absent) {
@@ -699,22 +757,29 @@ async function classify(site: Site, saved: readonly Session[], input: Basis, io:
   check(isDeepStrictEqual(data, await io.evidence(input)));
   check(isDeepStrictEqual(former, await io.former()));
   const final = await io.snapshot(site, saved);
-  checkLegacy(final, data, brokers,children.saved);
+  check(isDeepStrictEqual(prepared,await preparedWorker(site,input,saved,final,handoff)));
+  checkLegacy(final, data, brokers,children.saved,prepared);
   check(isDeepStrictEqual(children,await descendants()));
   check(isDeepStrictEqual(stableSnapshot(snapshot), stableSnapshot(final)));
   for (const { pid, before, fds } of readings) {
     check(isDeepStrictEqual(fds, await io.descriptors(pid)) && isDeepStrictEqual(before, await io.probe(pid)));
   }
-  check(isDeepStrictEqual(table, parseTable(await io.table())));
+  if('authority' in input){
+    const checked=new Map(data.pins.map(pin=>[pin.pid,pin]));
+    await freshExclusions(site,input,table,checked,io);
+    check(isDeepStrictEqual(pins,checked));
+  }
+  check(isDeepStrictEqual(table, parseWriterTable(await io.table())));
   const coverage = hash({ machine: site.machine, digest: 'authority' in input?input.authority:input.digest, former, saved, table: [...table.values()], readings, children:children.saved, data, owners: [...owners], brokers, holders });
   return { ...final, ...('authority' in input?{childPins:children.saved,children:children.observed}:{}), unknown: 0, unknownWriters: [], holders, brokers, coverage };
 }
 
-export async function observeLedgerWriters(site: Site, saved: readonly Session[], inventory: Basis, io: WriterIO): Promise<StrictSnapshot> {
+export async function observeLedgerWriters(site: Site, saved: readonly Session[], inventory: Basis, io: WriterIO,
+    options:{busyOwners?:ReadonlySet<string>;preparing?:Preparing}={}): Promise<StrictSnapshot> {
   let snapshot: ProcessSnapshot;
   try { snapshot = structuredClone(await io.snapshot(site, saved)); }
   catch { throw Error('ledger-snapshot-unavailable'); }
-  try { return await classify(site, saved, inventory, io, snapshot); }
+  try { return await classify(site, saved, inventory, io, snapshot, new Set(options.busyOwners??[]),options.preparing); }
   catch {
     return {
       ...snapshot, unknown: positive(snapshot.unknown) ? snapshot.unknown : 1,

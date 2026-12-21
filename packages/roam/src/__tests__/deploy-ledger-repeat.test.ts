@@ -1,3 +1,4 @@
+import {helperPins} from './deploy-helper-fixture';
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -48,7 +49,7 @@ function fixture(drift = false) {
       authoritySha256: digest("6"), settings: Object.fromEntries(sites.map(s => [s, digest("7")]))},
   };
   const cut: Driver["cut"] = {id: "ledger-v15", mode: "apply", attempt: "attempt", approval: digest("8"), scope: digest("5"),
-    release: digest("e"), old: Object.fromEntries(sites.map(s => [s, digest("9")])), helper: digest("a"), policy: digest("b"),
+    release: digest("e"), old: Object.fromEntries(sites.map(s => [s, digest("9")])), helperManifestSha256:'a'.repeat(64),helper:helperPins(sites,digest("a")), policy: digest("b"),
     window: {start: 1, end: 9000}, environment: "isolated"};
   const d: Driver = {run, cut, sites,
     async effect(target, verb, _input, ordinal) { events.push(`${verb}:${target}:${ordinal}`); if (verb === "db:apply") state.firstApply = pin; return evidenceRef(artifact("receipt.json", "1"),`${target}-${verb}-${ordinal}`); },
@@ -239,7 +240,7 @@ describe("sealed Ledger repeat", () => {
 function decisionFixture() {
   const run = fixture().d.run;
   const scopeDocument = {machines:sites.map((id,i) => ({id,core:`core-${i}`,build:digest("9")})),controller:"session-1",router:"session-2",
-    command:digest("2"),helper:digest("3"),successor:null,policy:digest("4"),release:digest("e"),environment:"isolated" as const};
+    command:digest("2"),helperManifestSha256:'a'.repeat(64),helper:helperPins(sites,digest("3")),successor:null,policy:digest("4"),release:digest("e"),environment:"isolated" as const};
   const scope = createHash("sha256").update(canonicalJson(scopeDocument)).digest("hex");
   const binding: CutBinding = {run: run.spec.run, revision: run.revision, approval: digest("8"), scope, scopeDocument,
     mode:"apply",stage:"repeated",repeat:digest("b"),sites,cohort:plan.cohort, release: digest("e"), plan: plan.confirm, expires: 9000, windowStart: 1, backup: digest("a"), holds: 0,
@@ -290,7 +291,7 @@ describe("final cut consent", () => {
     const many = Array.from({length:256},(_,i) => `00000000-0000-4000-8000-${String(i + 1).padStart(12,"0")}`);
     f.run.spec.machines = many;
     f.binding.sites = many;
-    f.binding.scopeDocument = {...f.binding.scopeDocument,machines:many.map(id => ({id,core:"x".repeat(256),build:digest("9")}))};
+    f.binding.scopeDocument = {...f.binding.scopeDocument,helperManifestSha256:'a'.repeat(64),helper:helperPins(many,digest("3")),machines:many.map(id => ({id,core:"x".repeat(256),build:digest("9")}))};
     f.binding.scope = createHash("sha256").update(canonicalJson(f.binding.scopeDocument)).digest("hex");
     await decision.requestCut(f.run,plan.confirm);
     expect(f.request().length).toBeGreaterThan(65536);
@@ -448,7 +449,7 @@ describe("final cut consent", () => {
     expect(rendered).toContain(f.binding.backup);
     expect(rendered).toContain(f.binding.scope);
     expect(rendered).toContain(f.binding.release);
-    expect(rendered).toContain(f.binding.scopeDocument.helper);
+    expect(rendered).toContain(f.binding.scopeDocument.helper[sites[0]].sha256);
     expect(rendered).toContain("core-0");
     expect(rendered).toContain("isolated");
     expect(rendered).toContain("Holds: 0");

@@ -1,3 +1,4 @@
+import {helperPins} from './deploy-helper-fixture';
 import Database from "better-sqlite3";
 import { linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { gzipSync } from "node:zlib";
@@ -39,7 +40,7 @@ test("retains a scope with stale-binding counts for explicit approval", ({onTest
   const root=mkdtempSync(join(tmpdir(),"deploy-cut-input-"));
   onTestFinished(()=>rmSync(root,{recursive:true,force:true}));
   const machines=Array.from({length:8},(_,n)=>({id:`00000000-0000-4000-8000-${String(n+1).padStart(12,"0")}`,core:`core-${n}`,build:"a".repeat(64)}));
-  const input:Scope={machines,controller:session,router:session,command:"c".repeat(64),successor:null,helper:"d".repeat(64),policy:"e".repeat(64),release:"f".repeat(64),environment:"isolated",
+  const input:Scope={machines,controller:session,router:session,command:"c".repeat(64),successor:null,helperManifestSha256:'a'.repeat(64),helper:helperPins(machines.map(m=>m.id),"d".repeat(64)),policy:"e".repeat(64),release:"f".repeat(64),environment:"isolated",
     limits:Object.fromEntries(machines.map(m=>[m.id,{partBytes:1234,planBytes:5678}])),
     retire:{[session]:{expectSha256:"a".repeat(64),protectSha256:"b".repeat(64),counts:{absent:1,stub:0,legacy:0,staleBinding:2,orphanBinding:0}}}};
   const described=describeCutScope(input,migration.window), file=join(root,"scope.json");
@@ -68,6 +69,10 @@ test("only the selected answered option authorizes the exact release and cohort"
   const retirement=decisionApprovalText({...scope,retire:{[session]:counts}});
   expect(retirement).toContain(`${session}: absent 1, stub 2, legacy 3, stale binding 0, orphan binding 0`);
   expect(retirement).toContain("The trial does not undo retirement.");
+  const disposable=decisionApprovalText({...scope,retire:{[session]:{...counts,disposablePrefixes:["/trees","/work"],
+    disposable:3,tables:{projects:2,run_routes:1},content:{stores:2,openTodos:1,todos:4,decisions:5,runs:6,sessions:7}}}});
+  for(const detail of ['"/trees"','"/work"','disposable 3','projects 2','run_routes 1','stores 2','open todos 1','all todos 4','decisions 5','runs 6','sessions 7'])
+    expect(disposable).toContain(detail);
   expect(()=>decisionApprovalText({...scope,cohort:scope.cohort.slice(1)})).toThrow();
   const options = [{label:"Approve",effect},{label:"Decline",effect:"Do not start this deployment."}];
   writer.prepare("INSERT INTO decisions VALUES (?,?,?,?,?,?,?,?)").run(session,173,"answered",2,4,123,JSON.stringify(options),JSON.stringify({kind:"options",labels:["Approve"]}));
@@ -150,12 +155,7 @@ test("apply needs its own live migration approval and decision wording", async (
   const peers=Array.from({length:7},(_,i)=>({uuid:`00000000-0000-4000-8000-${String(i+10).padStart(12,"0")}`,core:`core-${i}`}));
   const input={archiveSha256:"c".repeat(64),releaseSha256:scope.releaseSha256,manifestSha256:"d".repeat(64),platformsSha256:"e".repeat(64),hub:session,peers,controller:session,cohort:scope.cohort,operation:"migration" as const,migration:apply};
   expect(decisionApprovalText({...scope,operation:"migration",migration:apply})).toContain("mode apply");
-  const approval=await saveDeployApproval(root,input,()=>"00000000-0000-4000-8000-000000000003");
-  const release={archiveSha256:input.archiveSha256,releaseSha256:input.releaseSha256,build:"fixture",pi:"fixture",lockSha256:"a".repeat(64),readyAt:1,schema:14};
-  let starts=0;
-  await expect(useDeployApproval(root,approval,release,"trial",scope.cohort,async()=>++starts,migration)).rejects.toThrow();
-  expect(starts).toBe(0);
-  expect(await useDeployApproval(root,approval,release,"migration",scope.cohort,async()=>++starts,apply)).toBe(1);
+  await expect(saveDeployApproval(root,input)).rejects.toThrow("new-trial-required");
 });
 
 test("approval inspection binds the archive, sidecars and original readiness", async ({onTestFinished}) => {
@@ -267,7 +267,7 @@ test("interactive scope includes the archive and both sidecar digests", async ({
   expect(interactive).toHaveBeenCalledOnce();expect(approval).toMatchObject({archiveSha256:release.archiveSha256,manifestSha256:candidate.manifestSha256,platformsSha256:candidate.platformsSha256});
 });
 
-for (const terminal of ["trial-complete","trial-restored"] as const) test(`a matching v3 ${terminal} permits a fresh approval`, async ({onTestFinished}) => {
+for (const terminal of ["trial-complete","trial-restored"] as const) test(`${terminal} permits a trial retry but never replaces the proof for apply`, async ({onTestFinished}) => {
   const root=mkdtempSync(join(tmpdir(),"deploy-v3-reapprove-"));onTestFinished(()=>rmSync(root,{recursive:true,force:true}));
   const peers=Array.from({length:7},(_,i)=>({uuid:`00000000-0000-4000-8000-${String(i+10).padStart(12,"0")}`,core:`core-${i}`}));
   const input={archiveSha256:"c".repeat(64),releaseSha256:scope.releaseSha256,manifestSha256:"d".repeat(64),platformsSha256:"e".repeat(64),
@@ -280,7 +280,7 @@ for (const terminal of ["trial-complete","trial-restored"] as const) test(`a mat
     authoritySha256:"a".repeat(64),settings:pins,drainBudgetMs:120000};
   const spec:MigrationSpec={...base,version:3,generations:Object.fromEntries(machines.map(m=>[m,1])),cutPin:{attempt:id,sha256:"b".repeat(64),bytes:42},
     cut:{id:"ledger-v15",mode:"trial",attempt:id,approval:"a".repeat(64),scope:"b".repeat(64),release:release.releaseSha256,old:pins,
-      helper:"c".repeat(64),policy:"d".repeat(64),window:migration.window,environment:"isolated"}};
+      helperManifestSha256:'a'.repeat(64),helper:helperPins(machines,"c".repeat(64)),policy:"d".repeat(64),window:migration.window,environment:"isolated"}};
   const route={socket:join(root,"core.sock"),coreId:"core"}, start={release,approval:first};
   const inputSha256=createHash("sha256").update(canonicalJson({input:start,route})).digest("hex");
   writeFileSync(join(root,"roam/deploy/active.json"),canonicalJson({version:1,run:id,inputSha256,input:start,route,phase:"reserved",startedAt:1}),{mode:0o600});
@@ -290,6 +290,12 @@ for (const terminal of ["trial-complete","trial-restored"] as const) test(`a mat
   const port={readFleetRecordAny:async(path:string)=>{expect(path).toBe(join(root,"roam/deploy/runs",id));return {v:3 as const,spec,outcome};}};
   await expect(saveDeployApproval(root,next,()=>"00000000-0000-4000-8000-000000000004",port)).rejects.toThrow();
   expect(await readApproval(root,input.archiveSha256)).toEqual(first);
+  if (terminal==="trial-complete") {
+    outcome="trial-complete";
+    await expect(saveDeployApproval(root,next,()=>"00000000-0000-4000-8000-000000000004",port)).rejects.toThrow("new-trial-required");
+    expect(await readApproval(root,input.archiveSha256)).toEqual(first);
+    return;
+  }
   outcome=terminal;
   const fresh=await saveDeployApproval(root,next,()=>"00000000-0000-4000-8000-000000000004",port);
   expect(fresh.attempt).not.toBe(first.attempt);

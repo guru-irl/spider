@@ -41,6 +41,7 @@ function fixture() {
     async installed(){return installed;},
     async verifyCohortInstall(){events.push("install");},
     async cold(_d,machine){events.push(`cold:${machine}`);return {census:quiet(),restarters:{strictness:"migration",ok:true}};},
+    async activateLoaders(){events.push("activate");},
     async resumeServices(){events.push("services");},
     async verifyRestrictedServices(){events.push("parked");},
     async health(){events.push("health");},
@@ -85,7 +86,7 @@ test("commit is not release", async () => {
   expect(success.launches()).toBe(1);
   expect(success.sites.map(site=>site.files[0].schema)).toEqual([15,15,15]);
   expect(success.events.filter(event=>event!=="check")).toEqual([
-    "committed","install",...machines.map(machine=>`cold:${machine}`),"services","parked","health","sync","delivery:global","delivery:repo:empty",
+    "committed","install",...machines.map(machine=>`cold:${machine}`),"activate","services","parked","health","sync","delivery:global","delivery:repo:empty",
   ]);
 });
 

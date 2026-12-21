@@ -1,3 +1,5 @@
+import {helperPins} from './deploy-helper-fixture';
+import {inertNotice} from '../deploy-legacy-shim';
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -66,7 +68,7 @@ function fixture(trial = false, second?: string | string[], mode: "trial" | "app
     const machines = [machine, ...Array.from({ length: 7 }, () => randomUUID())];
     const rows = Object.fromEntries(machines.map(m => [m, d]));
     ports.cut = { id: "ledger-v15", mode, attempt: id, approval: d, scope: d, release: d,
-      old: rows, helper: d, policy: d, window: { start: 0, end: 5000 }, environment: "isolated" };
+      old: rows, helperManifestSha256:'a'.repeat(64),helper:helperPins(machines,d), policy: d, window: { start: 0, end: 5000 }, environment: "isolated" };
     if (second) spec.homes = [saved.home, ...(Array.isArray(second) ? second : [second]).map((sessionId, index) =>
       ({ ...saved.home, sessionId, role: "ordinary" as const, owner: { pid: index + 2, birth: `live-${index}` } }))];
     run.spec = { ...spec, schema: 15, version: 3, machines, ...workerPins(id, rows), settings: rows, cut: ports.cut,
@@ -407,9 +409,10 @@ test("migration plans never downgrade installation or successor evidence to comp
   const f = fixture();
   f.ports.cut = {
     id: "ledger-v15", mode: "apply", attempt: randomUUID(), approval: d, scope: d, release: d, old: { [f.machine]: d },
-    helper: d, policy: d, window: { start: 1, end: 2 }, environment: "isolated"
+    helperManifestSha256:'a'.repeat(64),helper:helperPins([f.machine],d), policy: d, window: { start: 1, end: 2 }, environment: "isolated"
   };
-  expect((await f.plan("install")).inputs).toMatchObject({ publication: { strictness: "migration" } });
+  const inert=createHash('sha256').update(inertNotice(f.run.spec.run)).digest('hex');
+  expect((await f.plan("install")).inputs).toMatchObject({ publication: { strictness: "migration",shimSha256:d },verification:{shim:{sha256:inert}} });
   expect((await f.plan("restart", f.session)).inputs).toMatchObject({ strict: "migration" });
   f.record.launches[f.session] = { ref: f.record.roster, owner: { pid: 2, birth: "new" } };
   expect((await f.plan("adoption", f.session)).inputs).toMatchObject({ strictness: "migration" });
@@ -503,13 +506,13 @@ test("apply projects each partial stop and the final full census", async () => {
   expect(f.run.targets[0].history.map(entry=>entry.result?.kind)).toEqual(["success","success","success"]);
 });
 
-test("backup checks the fixed fence as well as the installer port", async () => {
+test.each(["trial", "apply"] as const)("%s backup checks the fixed fence as well as the installer port", async mode => {
   const f = fixture(), at = { run: f.id, action: hash("backup"), slot: "act" };
   const cold = { census: { strictness: "migration" as const, homes: [], writers: f.record.census!.artifact,
     unknown: 0, valid: true, busy: [], turns: [] }, restarters: { strictness: "migration" as const, ok: true as const } };
   let serial = 0;
   const fence = { readback: async () => ({ ...at, slot: `observe-${String(++serial).padStart(32, "0")}` }) } as unknown as SiteFenceIO;
-  const state = {} as MigrationState, route = { socket: "/socket", coreId: "core" };
+  const state = {spec:{cut:{mode}}} as MigrationState, route = { socket: "/socket", coreId: "core" };
   let extra = 0;
   const port = async () => { extra++; return cold; };
   fixedCold.mockReset().mockResolvedValue(cold);
@@ -530,7 +533,7 @@ test("migration publication recognizes a verified peer before any restart", asyn
   const f = fixture(), machine = randomUUID(), action = hash("verify");
   f.ports.cut = {
     id: "ledger-v15", mode: "apply", attempt: randomUUID(), approval: d, scope: d, release: d, old: { [f.machine]: d, [machine]: d },
-    helper: d, policy: d, window: { start: 1, end: 2 }, environment: "isolated"
+    helperManifestSha256:'a'.repeat(64),helper:helperPins([f.machine,machine],d), policy: d, window: { start: 1, end: 2 }, environment: "isolated"
   };
   const intent = { target: machine, step: "verify" as const, action };
   const peer = { target: machine, next: "resume" as const, history: [{ intent, revision: 1, nonce: randomUUID(), ordinal: 0, intentAt: 1,

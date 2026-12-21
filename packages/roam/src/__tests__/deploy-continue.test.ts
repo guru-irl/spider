@@ -184,7 +184,7 @@ async function restart(kind:'abort'|'trial'='abort') {
   await setAdmission(site.root,run,'roster');
   const id = home.sessionId, cwd = site.root, file = join(cwd,'session.jsonl');
   const selection = {provider:'local',model:'model',thinking:'high' as const};
-  const session:Session = {home,uid:process.getuid!(),boot:'boot',createdAt:1,kind:'resident',launcher:'herdr-pane',core:'core',terminal:'t1',file,cwd,...selection};
+  const session:Session = {home,uid:process.getuid!(),boot:'boot',createdAt:1,kind:'resident',launcher:'herdr-pane',core:'core',terminal:'t1',file,cwd,...selection,placement:{space:null,tab:null}};
   const text = [
     {type:'session',id,version:3,cwd},
     {type:'model_change',id:'a',parentId:null,provider:'local',modelId:'model'},
@@ -205,7 +205,8 @@ async function restart(kind:'abort'|'trial'='abort') {
   const authorize = createAbortAuthorizer(async()=>proof);
   let launches = 0;
   const ports = {readInputs,expectedWorker:()=>q.workerSha256,verifyCore:async()=>true,verifyHome:async()=>true,modelAvailable:async()=>true,
-    migration:async()=>({census:{valid:true,strictness:'migration',unknown:0,busy:[],homes:[{...home,owner:null}],turns:[{state:'stopped'}]},restarters:{strictness:'migration',ok:true}}),
+    migration:async()=>({census:{valid:true,strictness:'migration',unknown:0,busy:[],writers:{name:'writers.json',sha256:hash('writers'),bytes:2},
+      homes:[{...home,owner:null},other],turns:[{session:id,state:'stopped'},{session:other.sessionId,state:'idle'}]},restarters:{strictness:'migration',ok:true}}),
     snapshot:async()=>({boot:'boot',uid:session.uid,rows:[],absent:[home.owner]}),
     exact:async()=>({base:{env:{SPIDER_GLOBAL_ROOT:site.root,PI_CODING_AGENT_DIR:site.agentDir},machineId:site.machine,
       core:inputs.core,processIdentity:{pid:process.pid,startIdentity:'current'},launchMs:0},hc:{}}),

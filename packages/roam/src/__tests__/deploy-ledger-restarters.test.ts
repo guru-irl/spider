@@ -1,14 +1,15 @@
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { expect, it, onTestFinished } from 'vitest';
 import { scratchDbPath } from '@spider/db-core/testutil';
-import { setAdmission } from '../deploy-admission';
+import { managerTransition } from '../deploy-manager-transition';
+import { grantService,readAdmission,revokePermits,setAdmission } from '../deploy-admission';
 import { createRestarterControl, type InhibitionJournal, type PinnedCoreRoute } from '../deploy-inhibit';
 import { ledgerSources, type LedgerSources, type LedgerTrigger } from '../deploy-ledger-managers';
 import { checkLedgerInhibition, inhibitLedger, ledgerRestarterPorts, undoLedgerInhibition } from '../deploy-ledger-restarters';
 import type { ManagerCommandPorts } from '../maintenance-jobs';
-import type { Stage } from '../deploy-wire';
+import {artifactPath, type Stage } from '../deploy-wire';
 import { deployFakes } from './deploy-fakes';
 
 const run = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
@@ -17,7 +18,7 @@ const supervisor = 'spider-roam-supervisor-v0.service';
 const terminals = { t1: 't2' };
 
 import { hubServiceLabel } from '../launchd';
-async function fixture(options: { armed?:boolean; timerActive?:boolean; running?: boolean; cold?: boolean; shell?: boolean; mac?: boolean } = {}) {
+async function fixture(options: { armed?:boolean; timerActive?:boolean; running?: boolean; cold?: boolean; shell?: boolean; mac?: boolean; disabled?:boolean;leave?:boolean;linuxEnabled?:boolean } = {}) {
   const root = mkdtempSync(join(dirname(scratchDbPath('ledger-restarts')), 'ledger-'));
   onTestFinished(() => rmSync(root, { recursive: true, force: true }));
   mkdirSync(join(root, 'roam'), { mode: 0o700 });
@@ -29,7 +30,7 @@ async function fixture(options: { armed?:boolean; timerActive?:boolean; running?
     return { run, action, slot: 'act' };
   }
   const route: PinnedCoreRoute = { socket: join(root, 'core.sock'), coreId: 'first' };
-  const state = { keep: !options.cold, login: false, queued: false, shell: !!options.shell, crash: false,
+  const state = { keep: !options.cold, login: !!options.linuxEnabled || !!options.mac && !options.disabled, stuck:false, orphan:false, lostAfter:'', birth:'22', pid:22, queued: false, shell: !!options.shell, crash: false,
     active: !!options.running, core: 'first', boot: 'boot', lost: false, replacement: false, authorized: true,
     coverage: true, dispatched: false, retry: false, resume: false, cron: false, missing: false, job: '', ignored: false, extra: false, extraCron: false, targetJob: '', finished:false, armed:!!options.armed, timerActive: options.timerActive ?? !!options.armed };
   const changes: string[] = [];
@@ -55,16 +56,20 @@ async function fixture(options: { armed?:boolean; timerActive?:boolean; running?
       if (argv[2] === 'show') return reply([`Id=${supervisor}`, `ActiveState=${state.active ? 'active' : 'inactive'}`,
         `Job=${state.job}`, `UnitFileState=${state.login ? 'enabled' : 'disabled'}`, 'LoadState=loaded', `FragmentPath=${path}`,
         'DropInPaths=', 'NeedDaemonReload=no', `MainPID=${state.active ? 22 : 0}`].join('\n'));
-      if (argv[1] === 'print-disabled') return reply(`"${hub}" => ${state.login ? 'enabled' : 'disabled'}`);
-      if (argv[1] === 'print') return state.active ? reply(`${argv[2]} = {\n\tpath = ${path}\n\tstate = running\n\tpid = 22\n}`)
+      if (argv[1] === 'print-disabled') return reply(`disabled services = {\n"${hub}" => ${state.login ? 'enabled' : 'disabled'}\n}`);
+      if (argv[1] === 'print') return state.active ? reply(`${argv[2]} = {\n\tpath = ${path}\n\tstate = running\n\tpid = ${state.pid}\n}`)
         : { ...reply(''), code: 113, stderr: Buffer.from(`Could not find service "${hub}" in domain for user gui: ${manager.uid}`) };
       changes.push(argv.join(' '));
-      if (argv[2] === 'stop' || argv[1] === 'bootout') state.active = false;
+      if (argv[1] === 'disable' || argv[2]==='disable') state.login = false;
+      else if (argv[1] === 'enable') state.login = true;
+      else if (argv[2] === 'stop' || argv[1] === 'bootout') state.active = state.stuck;
       else throw Error('unexpected manager action');
+      if(state.lostAfter===argv[1]) throw Error('lost reply');
       return reply('');
     } };
   const original = { address: 't1', createdAt: 10, pid: 7, birth: 'seven' };
-  const source: LedgerSources = { route, manager,
+  const source: LedgerSources = { route, manager,serviceBaseline:options.mac && !options.leave || options.linuxEnabled?'enabled':'disabled',
+    async verifyStopped(){if(state.active || state.orphan)throw Error('writer still running');},
     async observe(site, run) {
       const idle = { definition, queued: false, active: false, persistent: true, enabled: false };
       const triggers: LedgerTrigger[] = [
@@ -83,7 +88,7 @@ async function fixture(options: { armed?:boolean; timerActive?:boolean; running?
         owner: options.mac ? { label: `com.spider.deploy.${run}`, pid: 45, birth: 'owner' } : null,
         coverage: { login: true, retry: true, timer: true, target: true, router: true, watchdog: true,
           shell: true, recovery: true, resume: true, cron: true, side: state.coverage, keep: true },
-        service: { original: options.running ? { pid: 22, birth: '22' } : null, definition, pid: state.active ? 22 : null, birth: state.active ? '22' : null, authorized: state.authorized },
+        service: { original: options.running ? { pid: 22, birth: '22' } : null, definition, pid: state.active ? state.pid : null, birth: state.active ? state.birth : null, authorized: state.authorized },
         expected: triggers.map(t => ({ channel: t.channel, label: t.label, definition: t.definition,
           ...('unrelated' in t ? { unrelated: t.unrelated } : { owned: true as const }) })),
         triggers: state.missing ? triggers.slice(1) : triggers };
@@ -106,7 +111,9 @@ async function fixture(options: { armed?:boolean; timerActive?:boolean; running?
   const { name, sha256, bytes } = await api.restarters(site, from, 'migration');
   const prior = { artifact: { name, sha256, bytes }, from };
   await setAdmission(root, run, 'closed');
-  const attempt = () => inhibitLedger(site, prior, route, at('b'));
+  const pause=at('b');
+  const file=(name:string)=>artifactPath(site,run,pause.action,pause.slot,name);
+  const attempt = () => inhibitLedger(site, prior, route, pause);
   async function inhibit() {
     const result = await attempt();
     if (!result.journal) throw Error('missing intent');
@@ -115,7 +122,19 @@ async function fixture(options: { armed?:boolean; timerActive?:boolean; running?
   const check = (journal: InhibitionJournal, key = 'c') => checkLedgerInhibition(site, prior, journal, route, at(key));
   const restore = (journal: InhibitionJournal, key: string, verified = true, map:Record<string,string> = terminals) =>
     undoLedgerInhibition(site, prior, journal, verified, map, at(key));
-  return { root, state, changes, attempt, inhibit, check, restore, prior, site };
+  const restoreService=async(grant:boolean)=>{
+    await setAdmission(root,run,'services');
+    const a=await readAdmission(root);if(a.state!=='valid')throw Error('invalid');
+    if(grant)await grantService(root,{run,generation:a.generation,label:hub,mode:'hub-v0',definitionSha256:definition});
+    await managerTransition(site,prior,pause,a.generation).restore(async()=>{
+      changes.push('start');state.active=true;state.pid=23;state.birth='successor';
+    });
+  };
+  const verifyRestored=async()=>{
+    const a=await readAdmission(root);if(a.state!=='valid')throw Error('invalid');
+    managerTransition(site,prior,pause,a.generation).verifyRestored(state.pid,state.birth);
+  };
+  return { root, state, changes, attempt, inhibit, check, restore, prior,site,file,restoreService,verifyRestored };
 }
 
 it('disarms a waiting enabled timer before checking cold state',async()=>{
@@ -183,7 +202,7 @@ it('requires persistent launchd exclusion even after bootout removes RunAtLoad a
   const f = await fixture({ mac: true, running: true });
   const { check, journal } = await f.inhibit();
   expect(check.ok).toBe(true);
-  expect(f.changes).toEqual(['t1:false', `/bin/launchctl bootout gui/${process.getuid!()}/${hubServiceLabel(f.root,'v0')}`]);
+  expect(f.changes).toEqual(['t1:false', `/bin/launchctl disable gui/${process.getuid!()}/${hubServiceLabel(f.root,'v0')}`, `/bin/launchctl bootout gui/${process.getuid!()}/${hubServiceLabel(f.root,'v0')}`]);
   expect((await f.check(journal)).ok).toBe(true);
   f.state.login = true;
   expect((await f.check(journal, 'd')).ok).toBe(false);
@@ -283,4 +302,85 @@ it('reconciles live manager jobs and cron with the independent inventory', async
   f.state.timerActive = true;
   expect((await f.check(journal, 'f')).ok).toBe(false);
   expect(f.changes).toEqual(['t1:false']);
+});
+
+it('holds a hub disabled before enrollment without an approved disabled baseline',async()=>{
+  await expect(fixture({mac:true,running:true,disabled:true})).rejects.toThrow();
+});
+it('binds the manager receipt to a disabled and stopped hub and refuses missing evidence',async()=>{
+  const f=await fixture({mac:true,running:true});
+  expect(f.changes).toEqual([]);
+  const {check,journal}=await f.inhibit();expect(check.ok).toBe(true);
+  expect(JSON.parse(readFileSync(f.file('manager-intent.json'),'utf8'))).toMatchObject({id:hubServiceLabel(f.root,'v0'),baseline:'enabled',pid:22,birth:'22'});
+  expect(JSON.parse(readFileSync(f.file('manager-receipt.json'),'utf8'))).toMatchObject({enabled:false,running:false});
+  expect((await f.check(journal)).ok).toBe(true);
+  unlinkSync(f.file('manager-receipt.json'));
+  expect((await f.check(journal,'d')).ok).toBe(false);
+});
+it('does not issue a receipt while a disabled manager is still running',async()=>{
+  const f=await fixture({mac:true,running:true});f.state.stuck=true;
+  expect((await f.attempt()).check.ok).toBe(false);
+  expect(f.state.login).toBe(false);expect(f.state.active).toBe(true);
+  expect(()=>readFileSync(f.file('manager-receipt.json'))).toThrow();
+});
+it.each(['disable','bootout'])('reconciles a lost %s reply without repeating the effect',async lost=>{
+  const f=await fixture({mac:true,running:true});f.state.lostAfter=lost;
+  expect((await f.attempt()).check.ok).toBe(false);
+  expect(()=>readFileSync(f.file('manager-receipt.json'))).toThrow();
+  f.state.lostAfter='';const {journal,check}=await f.inhibit();expect(check.ok).toBe(true);
+  expect((await f.check(journal)).ok).toBe(true);
+  expect(f.changes.map(row=>row.split(' ')[1]??row)).toEqual(['t1:false','disable','bootout']);
+});
+it('holds a replacement PID birth after the manager disable',async()=>{
+  const f=await fixture({mac:true,running:true});f.state.lostAfter='disable';
+  expect((await f.attempt()).check.ok).toBe(false);
+  f.state.birth='other';f.state.lostAfter='';expect((await f.attempt()).check.ok).toBe(false);
+  expect(f.changes.every(row=>!row.includes('bootout'))).toBe(true);
+});
+
+it('restores only its own disable under a service permit and starts once',async()=>{
+  const f=await fixture({mac:true,running:true});await f.inhibit();
+  await expect(f.restoreService(false)).rejects.toThrow();
+  expect(f.state.login).toBe(false);
+  await f.restoreService(true);await f.restoreService(true);
+  expect(f.state.login && f.state.active).toBe(true);
+  expect(f.changes.map(row=>row.split(' ')[1]??row)).toEqual(['t1:false','disable','bootout','enable','start']);
+});
+it('does not restore a missing manager receipt',async()=>{
+  const f=await fixture({mac:true,running:true});await f.inhibit();unlinkSync(f.file('manager-receipt.json'));
+  await expect(f.restoreService(true)).rejects.toThrow();
+  expect(f.state.login || f.state.active).toBe(false);
+});
+
+it('does not mutate an explicitly disabled, stopped manager',async()=>{
+  const f=await fixture({mac:true,leave:true,disabled:true,cold:true});
+  const {journal,check}=await f.inhibit();expect(check.ok).toBe(true);
+  expect((await f.check(journal)).ok).toBe(true);
+  expect(f.changes).toEqual([]);
+});
+it('disables an enabled systemd service without masking it',async()=>{
+  const f=await fixture({linuxEnabled:true,running:true,cold:true});
+  const {journal,check}=await f.inhibit();expect(check.ok).toBe(true);
+  expect((await f.check(journal)).ok).toBe(true);
+  expect(f.changes).toEqual(['disable','stop'].map(verb=>`/usr/bin/systemctl --user ${verb} ${supervisor}`));
+});
+it('does not retry a stop that returned with the same writer still alive',async()=>{
+  const f=await fixture({mac:true,running:true});f.state.stuck=true;
+  expect((await f.attempt()).check.ok).toBe(false);f.state.stuck=false;
+  expect((await f.attempt()).check.ok).toBe(false);
+  expect(f.changes.filter(c=>c.includes('bootout'))).toHaveLength(1);
+});
+
+it('holds a detached original writer even when the manager reports no PID',async()=>{
+  const f=await fixture({mac:true,running:true});f.state.orphan=true;
+  expect((await f.attempt()).check.ok).toBe(false);
+  expect(f.state.login || f.state.active).toBe(false);
+  expect(()=>readFileSync(f.file('manager-receipt.json'))).toThrow();
+});
+
+it('binds the resumed service to its exact new birth after the start permit is retired',async()=>{
+  const f=await fixture({mac:true,running:true});await f.inhibit();await f.restoreService(true);
+  await revokePermits(f.root,run);await setAdmission(f.root,run,'normal');
+  await f.verifyRestored();f.state.birth='reused';
+  await expect(f.verifyRestored()).rejects.toThrow('manager-transition');
 });

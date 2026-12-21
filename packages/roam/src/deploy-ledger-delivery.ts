@@ -1,3 +1,4 @@
+import {validHelpers} from './deploy-sync-helpers';
 import type { At, Pin, Ref, Cut, Driver } from './deploy-migration';
 export type { At, Pin, Cut, Driver } from './deploy-migration';
 import { checkRetiredInventory, type Inventory } from './deploy-ledger-sources';
@@ -94,7 +95,7 @@ async function context(p:DeliveryPorts,d:Driver):Promise<DeliveryContext> {
   const peers=c.sites.filter(s => s.machine!==c.hub);
   hold(c.configured.length===peers.length && unique(c.configured.map(x => x.machine)) && peers.every(s =>
     c.configured.some(x => x.machine===s.machine && x.core===s.core)) &&
-    sameSet(c.grant.peers,peers.map(s => s.machine)) && c.grant.exclusive===true && c.grant.helper===d.cut.helper && digest(c.grant.helper));
+    sameSet(c.grant.peers,peers.map(s => s.machine)) && c.grant.exclusive===true && validHelpers(d.cut.helper,d.sites) && c.grant.helper===d.cut.helper[c.hub]?.sha256 && digest(c.grant.helper));
   hold(c.pending.map===0 && c.pending.launch===0 && c.pending.operation===0 && c.pending.move===0);
   validArtifact(c.backupA.artifact); checkedBytes(c.backupA.artifact,await d.read(c.hub,c.backupA));
   for (const s of c.sites) {

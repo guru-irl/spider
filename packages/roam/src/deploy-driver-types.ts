@@ -10,4 +10,6 @@ export type Driver = MigrationDriver & {
   hubAct(verb: "pin:backup-a" | "pin:backup-b", input: Ref): Promise<Ref>;
   observe(target: MachineId, ref: Ref): Promise<Ref>;
 };
-export type Migration = MigrationPlugin<Driver>;
+export type Migration = MigrationPlugin<Driver> & {
+  completion?(phase:'convert'|'ready',parent:import('./fleet-record').Digest):Promise<import('./deploy-migration').Pin>;
+};

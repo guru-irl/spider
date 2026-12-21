@@ -5,7 +5,7 @@ import type { PinnedCoreRoute, RestarterInventory, RestarterRecord } from './dep
 import { canonicalJson, type Site } from './deploy-wire';
 import type { ManagerCommandPorts } from './maintenance-jobs';
 
-const channels = ['login', 'retry', 'timer', 'target', 'router', 'watchdog', 'shell', 'recovery', 'resume', 'cron', 'side', 'keep'] as const;
+import {restarterChannels as channels} from './deploy-ledger-policy';
 type Channel = typeof channels[number];
 type Pin = { channel: Channel; label: string; definition: string };
 type Expected = Pin & ({ owned: true } | { unrelated: string });
@@ -27,6 +27,8 @@ export type LedgerObservation = {
 // compare the supplied observation under its native lock and sync before returning.
 export interface LedgerSources {
   manager: ManagerCommandPorts;
+  serviceBaseline: 'enabled'|'disabled';
+  verifyStopped():Promise<void>;
   route: PinnedCoreRoute;
   observe(site: Site, run: string): Promise<LedgerObservation>;
   setKeep(frame: LedgerObservation, pane: Pane & Pin, enabled: boolean): Promise<void>;
@@ -80,14 +82,19 @@ async function managed(root:string, manager: ManagerCommandPorts, frame: LedgerO
   requireProof(digest(s.definition) && job.sha === s.definition && job.pid === s.pid &&
     (s.pid === null ? s.birth === null : positive(s.pid) && typeof s.birth === 'string' && s.birth.length > 0));
   if (manager.platform === 'linux') {
-    // Stop suppresses Restart=, not activation on the next login.
-    requireProof(job.loaded && job.enabled === 'disabled' && !job.masked);
+    requireProof(job.loaded && ['enabled','disabled'].includes(job.enabled) && !job.masked);
   } else {
-    const reply = await manager.run(['/bin/launchctl', 'print-disabled', `gui/${manager.uid}`]);
-    requireProof(reply.stdout.length <= 512 * 1024);
-    const lines = new TextDecoder('utf8', { fatal: true }).decode(reply.stdout).split('\n').filter(l => l.includes(job.id));
-    requireProof(reply.code === 0 && !reply.stderr.length && lines.length === 1 &&
-      lines[0].trim() === `"${job.id}" => disabled` && job.loaded === job.active);
+    const reply = await manager.run(['/bin/launchctl','print-disabled',`gui/${manager.uid}`]);
+    requireProof(reply.code===0 && !reply.stderr.length && reply.stdout.length<=512*1024);
+    const lines=new TextDecoder('utf8',{fatal:true}).decode(reply.stdout).split('\n').map(line=>line.trim()).filter(Boolean);
+    requireProof(lines.shift()==='disabled services = {' && lines.pop()==='}');
+    const states=new Map<string,string>();
+    for(const line of lines){
+      const match=/^"([A-Za-z0-9][A-Za-z0-9_.@:-]{0,254})"\s*=>\s*(enabled|disabled)$/.exec(line);
+      requireProof(match && !states.has(match[1]));states.set(match[1],match[2]);
+    }
+    requireProof(job.loaded===job.active);
+    job.enabled=states.get(job.id)??'enabled';
   }
   return job;
 }
@@ -100,7 +107,7 @@ function record(label: string, key: string, definition: string, enabled: boolean
 }
 
 export async function observeRestarters(site: Site, run: string, route: PinnedCoreRoute, manager: ManagerCommandPorts,
-  terminals?: Readonly<Record<string, string>>): Promise<{ inventory: RestarterInventory; frame: LedgerObservation; job: Managed }> {
+  terminals?: Readonly<Record<string, string>>,transition?:'pause'|'restore'): Promise<{ inventory: RestarterInventory; frame: LedgerObservation; job: Managed }> {
   const source = sources(site);
   requireProof(source.manager === manager && canonicalJson(source.route) === canonicalJson(route) &&
     manager.platform === (site.role === 'hub' ? 'darwin' : 'linux'));
@@ -112,9 +119,13 @@ export async function observeRestarters(site: Site, run: string, route: PinnedCo
   requireProof(frame.triggers.every(t => typeof t.label === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.@:-]{0,254}$/.test(t.label)));
   const job = await managed(site.root, manager, frame);
   const service = frame.service;
+  const baseline=source.serviceBaseline;
+  requireProof(baseline==='enabled' || baseline==='disabled');
+  if(!transition)requireProof(job.enabled===(job.active?baseline:'disabled'));
+  if(manager.platform==='darwin')requireProof((baseline==='enabled')===(service.original!==null));
   if (service.original !== null) requireProof(positive(service.original.pid) && service.original.birth);
   if (job.active) {
-    requireProof(service.original && (terminals ? service.authorized === true :
+    requireProof(service.original && (terminals || transition==='restore' ? service.authorized === true :
       service.pid === service.original.pid && service.birth === service.original.birth));
   }
   const expected = new Map(frame.expected.map(pin => [id(pin), pin]));
@@ -150,7 +161,7 @@ export async function observeRestarters(site: Site, run: string, route: PinnedCo
     }
   }
   if (terminals) requireProof(Object.keys(terminals).every(key => panes.has(key)));
-  const definition = canonicalJson({ original: service.original, sha: job.sha, path: job.path, excluded: createHash('sha256').update(canonicalJson(excluded.sort())).digest('hex') });
+  const definition = canonicalJson({ baseline, original: service.original, sha: job.sha, path: job.path, excluded: createHash('sha256').update(canonicalJson(excluded.sort())).digest('hex') });
   // A10 orders by id. Close dormant triggers before stopping the service.
   entries.push(record(job.id, `z-service:${job.id}`, definition, job.active, 'service'));
   const inventory: RestarterInventory = { machine: frame.machine, boot: frame.boot, core: { id: route.coreId, socket: route.socket }, owner: frame.owner, unknown: [], entries };
@@ -160,17 +171,9 @@ export async function observeRestarters(site: Site, run: string, route: PinnedCo
 }
 
 export async function changeRestarter(source: LedgerSources, observation: Awaited<ReturnType<typeof observeRestarters>>, prior: RestarterRecord, restore: boolean): Promise<void> {
-  const { frame, job } = observation;
+  const { frame } = observation;
   requireProof(prior.enabled || prior.kind === 'timer' && prior.active);
-  if (prior.kind === 'service') {
-    requireProof(!restore && job.active && job.id === prior.label);
-    const manager = source.manager;
-    const result = await manager.run(manager.platform === 'linux'
-      ? ['/usr/bin/systemctl', '--user', 'stop', job.id]
-      : ['/bin/launchctl', 'bootout', `gui/${manager.uid}/${job.id}`]);
-    requireProof(result.code === 0 && !result.stderr.length);
-    return;
-  }
+  requireProof(prior.kind!=='service'); // Service effects require the durable manager journal.
   const trigger = frame.triggers.find(t => id(t) === prior.id);
   requireProof(trigger && !('unrelated' in trigger) && (trigger.enabled !== (restore && prior.enabled) || trigger.active !== (restore && prior.active)));
   switch (trigger.channel) {

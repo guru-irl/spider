@@ -868,6 +868,7 @@ function readArtifactBytes(site:Site, from:Location, ref:Artifact):Buffer {
     return bytes;
   } finally { closeSync(fd); }
 }
+export {readArtifact as readRestarterInventory};
 function readArtifact(site:Site,from:Location,ref:Artifact):RestarterInventory {
   const bytes = readArtifactBytes(site,from,ref);
   const value = strictFleetJson(bytes) as {version?:unknown;source?:unknown;inventory?:unknown};

@@ -145,12 +145,19 @@ test("terminal evidence pins the shell and proves the Pi child", async () => {
   const record = {sessionId,pid:11,startIdentity:'pi-birth',sessionFile:'/fixture/session',hcAddress:identity.address};
   const mapping = {owner:{sessionId,sessionFile:record.sessionFile,cwd:'/fixture/project',terminal:identity},environment:{agentDirectory:site.agentDir}};
   let calls = 0;
-  const ports = {uid:()=>123,associations:async()=>[mapping],core:async()=>{calls++;return core;},get:async()=>({address:identity.address,state:'live',pid:10,created_ms:123,identity:'terminal-birth'}),
+  const ports = {uid:()=>123,associations:async()=>[mapping],core:async()=>{calls++;return core;},get:async()=>({address:identity.address,state:'live',pid:10,created_ms:123,identity:'terminal-birth',labels:{'herdr.space':'space-1','herdr.tab':'tab-2'}}),
     probe:async(pid:number)=>({kind:'live',startIdentity:pid === 10 ? 'shell-birth' : 'pi-birth',pi:pid === 11}),uidOf:async()=>123,cwd:async()=>'/fixture/project',
     tree:async()=>({descendants:[{pid:11,startIdentity:'pi-birth',command:'pi'}],groups:[]})};
   const api = processEvidence as unknown as {readObservedTerminal:(target:typeof site,record:unknown,ports:unknown)=>Promise<unknown>};
-  expect(await api.readObservedTerminal(site,record,ports)).toMatchObject({id:'terminal',address:'core:terminal',core:'core',createdAt:123,pid:10,birth:'shell-birth',cwd:'/fixture/project',members:[{pid:11,birth:'pi-birth'}]});
+  expect(await api.readObservedTerminal(site,record,ports)).toMatchObject({id:'terminal',address:'core:terminal',core:'core',createdAt:123,pid:10,birth:'shell-birth',cwd:'/fixture/project',placement:{space:'space-1',tab:'tab-2'},members:[{pid:11,birth:'pi-birth'}]});
   expect(calls).toBe(2);
+  let labelReads = 0;
+  const changedLabels = {...ports,get:async()=>({address:identity.address,state:'live',pid:10,created_ms:123,identity:'terminal-birth',labels:{'herdr.space':'space-1','herdr.tab':++labelReads === 1 ? 'tab-2' : 'tab-3'}})};
+  expect(await api.readObservedTerminal(site,record,changedLabels)).toBeNull();
+  const noLabels = {...ports,get:async()=>({address:identity.address,state:'live',pid:10,created_ms:123,identity:'terminal-birth'})};
+  expect(await api.readObservedTerminal(site,record,noLabels)).toBeNull();
+  const unplaced = {...ports,get:async()=>({address:identity.address,state:'live',pid:10,created_ms:123,identity:'terminal-birth',labels:{}})};
+  expect(await api.readObservedTerminal(site,record,unplaced)).toMatchObject({placement:{space:null,tab:null}});
   let coreCalls = 0;
   const changedCore = {...ports,core:async()=>++coreCalls === 1 ? core : {...core,coreId:'different'}};
   expect(await api.readObservedTerminal(site,record,changedCore)).toBeNull();
@@ -314,6 +321,22 @@ test("resume follows the last entry's branch rather than a sibling or assistant 
   expect(readSelection(file)).toEqual({provider:"fixture",model:"router",thinking:"high"});
 });
 
+test('pins the stopped transcript only if the saved leaf and bytes remain in its history',()=>{
+  const dir=mkdtempSync(join(tmpdir(),'stopped-transcript-'));onTestFinished(()=>rmSync(dir,{recursive:true,force:true}));
+  const file=join(dir,'session.jsonl'),id='00000000-0000-4000-8000-000000000001',timestamp='2026-01-01T00:00:00.000Z';
+  const rows=[{type:'session',version:3,id,cwd:dir,timestamp},
+    {type:'model_change',id:'a',parentId:null,provider:'fixture',modelId:'router',timestamp},
+    {type:'thinking_level_change',id:'b',parentId:'a',thinkingLevel:'high',timestamp}];
+  const before=rows.map(row=>JSON.stringify(row)).join('\n')+'\n';writeFileSync(file,before,{mode:0o600});
+  const prior={leaf:'b',bytes:Buffer.byteLength(before),sha256:createHash('sha256').update(before).digest('hex')};
+  const row={file,cwd:dir,provider:'fixture',model:'router',thinking:'high',home:{sessionId:id}} as Parameters<typeof rosterApi.stoppedTranscript>[0];
+  appendFileSync(file,JSON.stringify({type:'message',id:'c',parentId:'b',timestamp,message:{role:'user',content:'hi'}})+'\n');
+  const pin=rosterApi.stoppedTranscript(row,prior);
+  expect(pin).toMatchObject({session:id,leaf:'c',bytes:Buffer.byteLength(readFileSync(file))});
+  const replacement=`${file}.next`;writeFileSync(replacement,readFileSync(file,'utf8').replace('router','tamper'),{mode:0o600});renameSync(replacement,file);
+  expect(()=>rosterApi.stoppedTranscript(row,prior)).toThrow();
+});
+
 test("refuses an incomplete final record", () => {
   const dir = mkdtempSync(join(tmpdir(), "roster-"));
   onTestFinished(() => rmSync(dir, {recursive:true,force:true}));
@@ -383,7 +406,7 @@ test("shell PID is not the Pi owner", async () => {
     presence:{version:1,sessionId,pid:11,startIdentity:"pi-birth",sessionFile:file,sessionName:null,kind:"top-level",hcAddress:"core:terminal",mode:"tui",extensionArguments:[],build:{sha:"abcdef0",builtAt:"2026-01-01T00:00:00.000Z",version:"1.0.0",dirty:false},selection:{provider:"fixture",model:"router",thinking:"high"},turn:{active:false,since:1,seq:7,renewedAt:100} as {active:boolean;since:number;seq:number;renewedAt:number}|undefined},
     lock:{identity:{pid:11,startIdentity:"pi-birth"},bootId:"boot",pendingOperationId:null,pendingFile:null,pendingCoreId:null,operationId:null},
     process:{kind:"live",pid:11,birth:"pi-birth",uid:process.getuid!(),pi:true,executable:'/fixture/node'},
-    terminal:{id:"terminal",address:"core:terminal",core:"core",createdAt:100,pid:10,birth:"shell-birth",cwd:dir,members:[{pid:11,birth:"pi-birth"}]},home,turn:{kind:"idle",ageMs:0},
+    terminal:{id:"terminal",address:"core:terminal",core:"core",createdAt:100,pid:10,birth:"shell-birth",cwd:dir,placement:{space:'space-1',tab:'tab-2'},members:[{pid:11,birth:"pi-birth"}]},home,turn:{kind:"idle",ageMs:0},
   }]};
   const api = processEvidence as unknown as {observeKnownProcesses:(target:typeof site,rows:readonly unknown[],sources:unknown)=>Promise<{rows:unknown[];unknown:number;busy:unknown[];details:unknown[]}>};
   const sources = {identity:async()=>({machineId:site.machine,role:site.role}),boot:async()=> 'boot',uid:()=>process.getuid!(),jobs:async()=>[],
@@ -453,7 +476,7 @@ test("shell PID is not the Pi owner", async () => {
   expect(relabeled.valid).toBe(false);
   expect(() => rosterApi.requireMigrationQuiet(relabeled)).toThrow();
   const captured = captureRoster(site,external,inputFrom,rosterAt,null, 'migration');
-  await expect(captured).resolves.toMatchObject({sessions:[{terminal:'terminal'}]});
+  await expect(captured).resolves.toMatchObject({sessions:[{terminal:'terminal',placement:{space:'space-1',tab:'tab-2'}}]});
   const roster = await captured;
   expect(roster.sessions[0]?.home.owner?.pid).toBe(11);
   expect(roster.sessions[0].launcher).toBe("herdr-shell-child");
@@ -742,4 +765,15 @@ test('partial transcript selection may supplement live data but cannot contradic
   model.modelId = 'different';
   replace();
   await expect(captureRoster(f.site,f.external,f.from,f.at,null,'compatible')).rejects.toThrow('invalid-session');
+});
+
+test('keeps a socket-proven standalone broker in the migration roster without inventing a child',async()=>{
+  const f=selectionCaptureFixture('matching',true);
+  const broker={pid:55,birth:'broker'};
+  const snapshot={...f.snapshot,coverage:'b'.repeat(64),auxiliaries:[{...broker,kind:'broker',uid:f.snapshot.uid}],
+    brokers:[{...broker,clients:[f.sessionId]}],childPins:[]} as unknown as import('../deploy-ledger-writers').StrictSnapshot;
+  const result=await rosterApi.captureLedgerRoster(f.site,f.external,f.from,f.site.role==='hub'?f.sessionId:null,async()=>snapshot);
+  const evidence=JSON.parse(readFileSync(join(f.site.runDir,f.run,f.action,f.from.slot,result.writers.name),'utf8'));
+  expect(evidence.brokers).toEqual([{...broker,session:f.sessionId}]);
+  expect(evidence.children).toEqual([]);
 });

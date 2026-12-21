@@ -1,5 +1,9 @@
 import type { SiteBootstrap } from "./deploy-bootstrap-types";
 export type { SiteBootstrap } from "./deploy-bootstrap-types";
+import {checkNativePolicy} from './deploy-native-policy';
+import {realpathSync} from 'node:fs';
+import {provisionSyncHelper,type InstalledBuild,type SyncGrant} from './deploy-sync-provision';
+import {verifiedHelperEntries} from './deploy-sync-helpers';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {localBootId} from '@spider/herdr/sessions/id-lock';
@@ -22,38 +26,37 @@ import {ledgerPlatform} from './deploy-ledger-descriptors';
 import {parseReleaseManifest} from './deploy-release';
 
 export type ProbeIO={
-  /** B01 returns the runtime and entry actually reached, not the launch arguments. */
-  reached(nonce:string):Promise<{nonce:string;machine:string;node:string;entry:string;schema:number;helper:string}>;
-  inspect(fixture:string,nonce:string):Promise<{nonce:string;exit:number;stdout:Buffer}>;
   exclusion():Promise<Pick<LegacyProbe,'loaders'|'space'|'reservations'>>;
 };
-type Readiness={fixture:string;sha256:string;inspection:string;candidate:string;newShim:string;newShimSha256:string};
 export function siteBootstrap(record:RetainedSite,site:Site,source:LedgerSources,basis:PreStopScope,io:ProbeIO):SiteBootstrap{
   const {snapshot,install,approved,stage,manifest,approval,sessions,state}=record;
   const {cut}=approved,run=approved.run;
-  const release=parseReleaseManifest(manifest),enrollment=journalWriterEnrollment(record.discovery.roots,record.writers);
+  const release=parseReleaseManifest(manifest),enrollment=journalWriterEnrollment(record.discovery.roots,record.writers,cut.mode);
   requireSite(release.archiveSha256===approved.archiveSha256 && release.releaseSha256===cut.release && release.schema===15,'release-mismatch');
   const wrapper=()=>approvedWrapper(stage,manifest,approval.manifestSha256);
+  const sync=verifiedHelperEntries(cut.helper,approved.machines,manifest,approval.manifestSha256,cut.helperManifestSha256,
+    path=>installedBytes(join(stage,path)))[site.machine];
+  const syncHelper=join(stage,sync.file);
   const helper=()=>approvedHelper(stage,manifest,approval.manifestSha256);
+  function checkSync(){
+    checkNativePolicy(snapshot.native,install.packageDir,sync.platform,sync.arch,site.machine);
+    requireSite(sync.platform===process.platform && sync.arch===process.arch && sync.nodePath===realpathSync(process.execPath) &&
+      sync.nodePath===snapshot.staticInspection.node && install.handler.nodeSha256===snapshot.staticInspection.nodeSha256 &&
+      sha(installedBytes(syncHelper))===sync.sha256,'sync-helper');
+  }
+  checkSync();
   async function installed(){
-    await record.current();
-    const nonce=randomUUID(),reached=await io.reached(nonce);
-    requireSite(reached?.nonce===nonce && reached.machine===site.machine && reached.schema===14 && sha(installedBytes(reached.helper))===cut.helper,'v14-handler');
-    const observed=inspectLegacyInstall(site,install,snapshot,reached);
+    await record.current();checkSync();
+    const restoring=state.roots.some(r=>r.intent.step==='restore' && r.intent.target===site.machine);
+    const observed=await inspectLegacyInstall(site,install,snapshot,run,restoring?wrapper().sha256:undefined);
     const boot=await localBootId();
     requireSite(boot && sessions.every(s=>s.boot===boot),'boot-mismatch');
     return {boot,observed,publication:'not-started' as const};
   }
-  async function inspectReadiness(){
-    const pin=record.document<Readiness>('readiness');
-    const before=privateBytes(pin.fixture,16*1024*1024);
-    const fixture=strictFleetJson(before) as {version:number;parts:{content:{version:number}}[]};
-    requireSite(sha(before)===pin.sha256 && fixture.version===1 && fixture.parts?.length && fixture.parts.every(p=>p.content.version===2),'fixture-mismatch');
-    const nonce=randomUUID(),reply=await io.inspect(pin.fixture,nonce);
-    requireSite(reply?.nonce===nonce && reply.exit===0 && reply.stdout.length<=16*1024*1024 && privateBytes(pin.fixture,16*1024*1024).equals(before),'inspection-missing');
-    const result=strictFleetJson(reply.stdout) as {sha256:string;impacts:{machine:string;file:string;status:string}[];verdicts:unknown[]};
-    requireSite(result.sha256===pin.inspection && Array.isArray(result.verdicts) && result.impacts.some(row=>row.machine===site.machine && row.file===pin.candidate && row.status==='candidate'),'inspection-mismatch');
-    return {fixture:pin.sha256,observedFixture:sha(before),inspection:pin.inspection,observedInspection:result.sha256,format:2 as const};
+  function stageReceipt(){
+    const receipt=approved.stages?.[site.machine]?.receipt;
+    requireSite(receipt && canonicalJson(receipt)===canonicalJson(record.document('readiness')),'stage-receipt');
+    return receipt;
   }
   async function census(){
     const os=ledgerPlatform(process.platform);
@@ -90,27 +93,27 @@ export function siteBootstrap(record:RetainedSite,site:Site,source:LedgerSources
     requireSite(canonicalJson(q)===canonicalJson(stageRequest()),'stage-mismatch');
     return verifyStage(site,{...q,role:'observe',nonce:randomUUID()});
   };
-  const ports:LegacyPorts={cut,readInputs,verifyStage:verify,async active(){
+  const ports:LegacyPorts={cut,preStop:basis,readInputs,verifyStage:verify,async active(){
     const {observed}=await installed();
     return {revision:observed.build[1].slice('SPIDER_BUILD_COMMIT='.length),build:observed.build.join('\n'),tree:observed.treeSha256,loaders:[snapshot.loader]};
   },async blocked(){await blocked();return {ok:true};},async probe(){
-    const evidence=await blocked(),active=await ports.active(site),request=stageRequest(),readiness=await inspectReadiness();
-    const pin=record.document<Readiness>('readiness'),guard=wrapper();helper();
-    const identity={tree:install.treeSha256,marker:snapshot.activeBuild,revision:snapshot.activeBuild.split('SPIDER_BUILD_COMMIT=')[1],bundle:install.bundleSha256,helper:cut.helper};
+    const evidence=await blocked(),active=await ports.active(site),request=stageRequest(),readiness=stageReceipt();
+    const guard=wrapper(),observedHelper=sha(installedBytes(syncHelper));
+    const identity={tree:install.treeSha256,marker:snapshot.activeBuild,revision:snapshot.activeBuild.split('SPIDER_BUILD_COMMIT=')[1],bundle:install.bundleSha256,helper:sync.sha256};
     return {...evidence,scope:cut.scope,policy:cut.policy,oldSchema:14,newSchema:release.schema,stageRequest:request,stage:await verify(site,request),readiness,
-      wrapper:{approved:guard.sha256,observed:captureLegacyShim(guard.path).sha256},newShim:{approved:pin.newShimSha256,observed:captureLegacyShim(pin.newShim).sha256},
-      build:{machine:site.machine,sessions,approved:{...identity,executable:install.handler.nodeSha256},installed:{...identity,tree:active.tree,revision:active.revision,marker:active.build},census:await census()}};
+      wrapper:{approved:guard.sha256,observed:captureLegacyShim(guard.path).sha256},
+      build:{machine:site.machine,sessions,approved:{...identity,executable:install.handler.nodeSha256},installed:{...identity,helper:observedHelper,tree:active.tree,revision:active.revision,marker:active.build},census:await census()}};
   }};
   const hooks=legacyHooks(ports);
   const inspect:TrialInspection=async (local,q,inputs)=>{
     requireSite(local.machine===site.machine && q.run===run && inputs.activeCli===snapshot.activeCli && inputs.activeSha256===snapshot.activeSha256 &&
       inputs.loader===snapshot.loader && inputs.loaderSha256===snapshot.loaderSha256 && inputs.policySha256===snapshot.policySha256 && inputs.configSha256===snapshot.configSha256,'inspection-drift');
-    await installed();await inspectReadiness();await blocked();await census();wrapper();helper();
+    await installed();stageReceipt();await blocked();await census();wrapper();helper();
     await observeRestarters(site,run,source.route,source.manager);
     return [];
   };
   async function readiness():Promise<SiteReadiness>{
-    await installed();await inspectReadiness();
+    await installed();stageReceipt();
     const evidence=await io.exclusion(),budget=calculateLegacySpace(evidence.space);
     const reserved=evidence.reservations.length===budget.length && budget.every(row=>evidence.reservations.some(r=>r.device===row.device && r.bytes===row.bytes && r.verified));
     const sample=await observeTrialProcesses(site,sessions,basis),machine=site.machine;
@@ -128,7 +131,18 @@ export function siteBootstrap(record:RetainedSite,site:Site,source:LedgerSources
       scopeSha256:cut.scope,at:Date.now(),revision:state.revision,stage:stageProof,homes,busy:sample.busy,compatible:!sample.rosterProblems?.length,
       reserved,inhibited:evidence.loaders.blocked.automatic,routerHandoff:evidence.loaders.blocked.input,reloadDrain:evidence.loaders.blocked.reload};
   }
-  return {hooks,inspect,installed,release,readiness,async arm(q:Request,grant:Pick<WrapperGrant,'capability'|'journal'|'authorize'>){
+  async function provision(){
+    const {observed}=await installed();
+    const installedBuilds=record.document<InstalledBuild[]>('installedBuilds');
+    requireSite(installedBuilds.length===approved.machines.length && installedBuilds.every(row=>
+      row.tree===cut.old[row.machine] && record.scope.cohort.some(m=>m.id===row.machine && m.core===row.core) &&
+      (row.machine!==site.machine || row.handler===install.handler.entrySha256 && row.tree===observed.treeSha256)),'sync-fleet');
+    const grant=provisionSyncHelper({stage,machine:site.machine,cohort:approved.machines,helpers:cut.helper,manifest,
+      manifestSha256:approval.manifestSha256,helperManifestSha256:cut.helperManifestSha256,packageDir:install.packageDir,
+      nodeSha256:install.handler.nodeSha256,native:snapshot.native,installedBuilds});
+    await record.current();return grant;
+  }
+  return {hooks,inspect,installed,release,readiness,provision,async arm(q:Request,grant:Pick<WrapperGrant,'capability'|'journal'|'authorize'>){
     return legacyHooks({...ports,async wrapper(){return {...grant,stage,manifest,manifestSha256:approval.manifestSha256,
       binding:{run,root:site.root,generation:approved.generations[site.machine],wrapper:wrapper().sha256,bundle:join(install.packageDir,'dist/extension.js'),
         sha256:install.bundleSha256,node:install.handler.nodeSha256,...helper(),sessions:sessions.map(s=>({id:s.home.sessionId,file:s.file,cwd:s.cwd}))}};}}).restoreShim(site,q);

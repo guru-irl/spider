@@ -1,14 +1,24 @@
+import {checkNativePolicy} from './deploy-native-policy';
+import {observeRestarterPolicy} from './deploy-policy-observe';
+import {checkRestarters} from './deploy-restarter-policy';
+import {captureWriters} from './deploy-writer-enrollment';
+import {withStartedWorker} from './deploy-started-worker';
+import { inertNotice } from "./deploy-legacy-shim";
 import { withProcessLock, writePrivateJson } from '@spider/herdr/sessions/registry';
 import { privateDirectory } from './fleet-observe';
 import { validMigrationSpec, type MigrationLog, type MigrationSpec } from './fleet-migration';
 import { deliveryLimit, trialLimit, trialNonce, trialAction, trialArgv, parseTrialInput, parseTrialOutput, parseTrialRequest, isTrialHead,
   type TrialHead, type TrialInputs, type TrialOutputs, type TrialHandlers, type TrialVerb, type TrialRequest, type Stage } from './deploy-wire';
-import { withTrialWorker, type TrialGrant } from "./deploy-trial-worker";
+import { withApplyStopWorker, withTrialWorker, type ApplyStopWorker, type TrialGrant } from "./deploy-trial-worker";
 import { spawn } from "node:child_process";
 import { lstatSync } from "node:fs";
 import { verifyLocalStage } from "./deploy-stage";
-import { measureSite, captureSnapshot, checkSnapshotFields, snapshotBirth, snapshotLimit, validSnapshots, readSiteSnapshot } from "./deploy-snapshot";
+import { snapshotReasons, measureSite, captureSnapshot, checkSnapshotFields, snapshotBirth, snapshotLimit, validSnapshots, readSiteSnapshot, type SnapshotFacts, type SnapshotRef } from "./deploy-snapshot";
 import { collectSnapshotFacts } from "./deploy-snapshot-facts";
+import { parseDeployPolicy } from "./deploy-ledger-policy";
+import { matchManagerInventory, observeInstalled, observeManagerInventory, observeShimMode, pinnedNodeVersionRunner } from "./deploy-site-producers";
+import { createDeployManagerPorts } from "./maintenance-jobs";
+import { createCoreProbe, proveCoreDirectory } from "./deploy-inhibit";
 import { parseSnapshot, snapshotAction, snapshotArgv, type SnapshotRequest } from "./deploy-wire";
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, constants, fsyncSync, linkSync, openSync, unlinkSync, writeFileSync } from "node:fs";
@@ -44,6 +54,10 @@ export type JobBindings = {
 };
 export type ProductionJobBindings = JobBindings & {providers:ProductionProviderDependencies; migration?:ReadonlyMap<Verb,Provider>};
 
+export function withMigrationStopWorker<T>(site:Site,grant:TrialGrant,work:(worker:ApplyStopWorker)=>Promise<T>):Promise<T> {
+  return grant.approved.cut.mode==='apply' ? withApplyStopWorker(site,grant,work) : withTrialWorker(site,grant,work);
+}
+
 export async function runDeployJobEntry(args:readonly string[],io:IO,stdin:Buffer = Buffer.alloc(0),writer:ReceiptWriter = receiptWriter,bindings?:ProductionJobBindings | TrialJobSource):Promise<number> {
   if (args.length !== 12 || args[0] !== "--role" || !["act","observe"].includes(args[1]) || args[2] !== "--run" ||
       !isMachineId(args[3]) || args[4] !== "--action" || !/^[0-9a-f]{64}$/.test(args[5]) || args[6] !== "--root" ||
@@ -74,6 +88,33 @@ export async function runDeployJobEntry(args:readonly string[],io:IO,stdin:Buffe
     if (bindings && "trial" in bindings) {
       const grant=await bindings.trial(site,args[3]);
       if (grant.approved.run!==args[3]) return jobExit.invalid;
+      if (grant.approved.cut.mode==='apply') {
+        const prior=priorSnapshot(site,args[3]);
+        const {stage}=prior.snapshot;
+        const [node,entry]=snapshotArgv(root,prior.snapshot);
+        const spec=grant.approved;
+        const check=async()=>{
+          if (node!==process.execPath || entry!==process.argv[1] || stage.workerSha256!==spec.workers[site.machine] ||
+              stage.archiveSha256!==spec.archiveSha256 || spec.cutPin.sha256!==prior.snapshot.cutSha256 ||
+              canonicalJson(spec.snapshots?.[site.machine])!==canonicalJson(prior.ref) || !(await verifyLocalStage(site,stage)).ok)
+            throw Error('apply-stage-unverified');
+        };
+        await check();
+        // This process is the pinned staged CLI. Re-enter only its read/plan commands.
+        grant.io.preparation.planIO={...grant.io.preparation.planIO,async staged(argv){
+          if (!['collect','inspect','plan'].includes(argv[0])) throw Error('apply-command-invalid');
+          await check();
+          const {runMigrationCommand}=await import('./ledger-migrate-command');
+          let output='';
+          const code=runMigrationCommand(argv,{out(text){output+=text;},err(){}});
+          if (code!==0) throw Error(`ledger-${argv[0]}-failed`);
+          await check();
+          return output;
+        }};
+      }
+      const operation=parseRequest(privateBytes(artifactPath(site,args[3],args[5],args[11],'request.json'),65536));
+      if (['preflight','stage','pause','stop'].includes(operation.step))
+        return await withMigrationStopWorker(site,grant,worker=>runDeployJob(site,args,stdin,io,worker.providers(),writer));
       return await withTrialWorker(site,grant,worker=>runDeployJob(site,args,stdin,io,worker.providers(),writer));
     }
     const registry = bindings ? new Map<Verb,Provider>(productionProviders(bindings.providers)) : undefined;
@@ -151,7 +192,7 @@ export async function runDeployJob(site:Site,args:readonly string[],stdin:Buffer
       if (plan.release.kind!=="published") selected=restoreBeforePublication;
       else if (q.step==="restart") selected=restoreRestartProvider;
     }
-    const work=()=>execute(site,q,selected,verdict);
+    const work=()=>withStartedWorker(q,slot,()=>execute(site,q,selected,verdict));
     const result = restore ? await withRestoreInputs({...restore,verdict},work) : await work();
     receipt = receiptBound(site,q,boot,writer.success(site,q,result,boot),"success");
     if (canonicalJson(receipt.artifacts) !== canonicalJson(result.artifacts)) throw Error("receipt-conflict");
@@ -209,19 +250,56 @@ async function runSnapshotJob(site:Site,args:readonly string[],stdin:Buffer,io:I
     publishEvidence(started,Buffer.from(canonicalJson({pid:process.pid,birth:snapshotBirth(process.pid)})));
   } catch {return jobExit.invalid;}
   const base={version:1 as const,run:q.run,action:q.action,nonce:q.nonce,machine:q.target,role:q.role,workerSha256:q.workerSha256,boot};
-  let receipt:WireReceipt;
+  let receipt:WireReceipt,collecting='';
   try {
+    const policyBytes=Buffer.from(q.policy,'utf8'),policy=parseDeployPolicy(policyBytes),section=policy.machines[q.target];
+    if (!section || section.nodePath!==q.stage.node.path) throw Error('snapshot-policy');
+    collecting='snapshot-capture';
     const captured=await captureSnapshot(site,q,boot);
-    const facts={...captured,...await measureSite(site,q.stage.node.path,q.policy[q.target]),...collectSnapshotFacts(site,captured)};
-    checkSnapshotFields(facts,q.policy[q.target],q.stage.node.path,{run:q.run,core:q.core});
+    collecting='snapshot-roots';
+    const partial=collectSnapshotFacts(site,captured,section);
+    collecting='snapshot-managers';
+    const manager=createDeployManagerPorts(site),route=section.managers[0].route;
+    if (route.coreId!==q.core) throw Error('snapshot-managers');
+    const core=createCoreProbe(route,manager),directory=await proveCoreDirectory(route,core);
+    const managerInventory=await observeManagerInventory(manager.platform,manager.uid,section.managers,route,
+      (argv,timeout)=>manager.run(argv,undefined,timeout),manager.directory,q.run);
+    if (!matchManagerInventory(section.managers,managerInventory) || await proveCoreDirectory(route,core)!==directory) throw Error('snapshot-managers');
+    collecting='snapshot-restarters';
+    const restarters=section.restarters;
+    checkRestarters(restarters,await observeRestarterPolicy(site,manager,managerInventory));
+    collecting='snapshot-installed';
+    const observed=await observeInstalled(site,{node:q.stage.node.path,nodeSha256:q.stage.node.sha256,activeCli:captured.activeCli,activeSha256:captured.activeSha256},
+      pinnedNodeVersionRunner(q.stage.node.sha256),captured.loaderSha256===hash(inertNotice(q.run))?{mode:"inert",run:q.run}:{mode:"active"});
+    collecting='snapshot-native';
+    checkNativePolicy(section.native,observed.pin.packageDir,section.platform,section.arch,site.machine);
+    collecting='snapshot-shim';
+    const shim=await observeShimMode(site,observed.pin,captured.loader,section.shim,q.run);
+    collecting='snapshot-writer';
+    const writers=await captureWriters(site,{...captured,packageDir:observed.pin.packageDir},section.roots.approved,boot);
+    collecting='snapshot-enrollment';
+    const facts={...captured,writers,restarters,...await measureSite(site,q.stage.node.path,section.reserveBytes),...partial,shim,managerInventory,
+      installed:observed.pin,staticInspection:observed.inspection,deployPolicySha256:hash(policyBytes)};
+    checkSnapshotFields(facts,section.reserveBytes,q.stage.node.path,{run:q.run,core:q.core});
     const bytes=Buffer.from(canonicalJson({request:q,boot,facts}));
     if (bytes.length>snapshotLimit) throw Error("snapshot-limit");
     const artifact={name:"snapshot.json",bytes:bytes.length,sha256:hash(bytes)};
     const file=artifactPath(site,q.run,q.action,slot,artifact.name);
+    collecting='';
     publishEvidence(file,bytes);
     if (!privateBytes(file,snapshotLimit).equals(bytes)) throw Error("snapshot-conflict");
     receipt={...base,outcome:"success",effectSha256:artifact.sha256,artifacts:[artifact]};
-  } catch {receipt={...base,outcome:"unknown",artifacts:[]};}
+  } catch(error) {
+    receipt={...base,outcome:"unknown",artifacts:[]};
+    if(collecting) {
+      const bytes=Buffer.from(error instanceof Error && snapshotReasons.has(error.message)?error.message:collecting);
+      const artifact={name:'snapshot-hold.json',bytes:bytes.length,sha256:hash(bytes)};
+      try {
+        publishEvidence(artifactPath(site,q.run,q.action,slot,artifact.name),bytes);
+        receipt={...base,outcome:'failed',artifacts:[artifact]};
+      } catch { /* Without a durable reason the result remains unknown. */ }
+    }
+  }
   try {
     const bytes=encodeReceipt(receipt);
     publishReceipt(artifactPath(site,q.run,q.action,slot,"receipt.json"),bytes);
@@ -281,7 +359,8 @@ export function retainTrialDelivery(dir:string,input:Delivery,checkpoint?:(step:
 }
 export type TrialJobSource={trial(site:Site,run:string):Promise<TrialGrant>;handlers?:Omit<TrialHandlers,'deliver'> & {confirmNoChange?(site:Site,run:string,pause:{head:string;action:string}):Promise<import('./fleet-migration').Pin>}};
 
-function priorSnapshot(site:Site,run:string) {
+type DeliveryPrior={snapshot:SnapshotRequest;ref:SnapshotRef;facts:SnapshotFacts};
+function priorSnapshot(site:Site,run:string):DeliveryPrior {
   const action=snapshotAction(run,site.machine);
   const {slot}=strictFleetJson(privateBytes(join(site.runDir,run,action,'snapshot-started.json'),4096)) as {slot:string};
   const file=(name:string)=>artifactPath(site,run,action,slot,name);
@@ -291,11 +370,11 @@ function priorSnapshot(site:Site,run:string) {
   const facts=readSiteSnapshot(site,ref,snapshot.cutSha256,snapshot.workerSha256);
   return {snapshot,ref,facts};
 }
-function approvedDelivery(site:Site,run:string,input:Delivery,prior:ReturnType<typeof priorSnapshot>) {
+export function approvedDelivery(site:Site,run:string,input:Delivery,prior:DeliveryPrior):void {
   const bytes=Buffer.from(input.approved);
   const {spec}=document(bytes,'documents,spec') as {spec:MigrationSpec};
   const {snapshot,ref,facts}=prior,m=site.machine;
-  requireControl(validMigrationSpec(spec) && spec.run===run && spec.cut.attempt===run && spec.cut.mode==='trial' && spec.retirement===1 &&
+  requireControl(validMigrationSpec(spec) && spec.run===run && spec.cut.attempt===run && (spec.cut.mode==='trial' || spec.cut.mode==='apply') && spec.retirement===1 &&
     spec.snapshots && spec.stages && canonicalJson(spec.snapshots[m])===canonicalJson(ref) && spec.stages[m].receipt.sha256===snapshot.stageReceiptSha256 &&
     spec.cut.approval===snapshot.approvalSha256 && spec.cut.policy===snapshot.policySha256 && spec.cutPin.sha256===snapshot.cutSha256 &&
     spec.archiveSha256===snapshot.stage.archiveSha256 && spec.workers[m]===snapshot.workerSha256 && spec.settings[m]===facts.settingsSha256 &&
@@ -336,7 +415,7 @@ async function runControlJob(site:Site,args:readonly string[],stdin:Buffer,io:IO
         return {revoked:true};
       }
       const handler=source.handlers[q.verb] as (site:Site,q:TrialRequest,input:TrialInputs[TrialVerb])=>Promise<TrialOutputs[TrialVerb]>;
-      const result=await handler(site,q,input);
+      const result=await withStartedWorker(q,q.slot,()=>handler(site,q,input));
       requireTrialHead(dir,input.head);
       return result;
     });

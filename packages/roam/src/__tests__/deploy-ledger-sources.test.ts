@@ -1,3 +1,4 @@
+import { observeApprovedRoots } from "../deploy-site-producers";
 import { createHash } from "node:crypto";
 import nodeFs, { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
@@ -32,7 +33,7 @@ function fixture(registerCleanup:(close:()=>void)=>void = onTestFinished) {
   const journal = openSqliteRaw(join(root,"roam","journal.db"));
   journal.exec("CREATE TABLE fixture(id INTEGER)"); journal.close();
   const site = {...deployFakes().site,root,agentDir,runDir};
-  const scope:DiscoveryScope = {roots:[base],formerWriters:[],transcriptRoots:[],state:[]};
+  const scope:DiscoveryScope = {roots:[base],rootIdentities:observeApprovedRoots([base]),formerWriters:[],transcriptRoots:[],state:[]};
   return {base,root,agentDir,catalog,site,scope};
 }
 
@@ -64,7 +65,8 @@ it('settles only the retained producer-bound list without opening the catalog',a
     early:{exclusion:async()=>former,readList:async(site,request,pin)=>readJournaledSettlementList(site,request,pin,state),
       readPreSettlementWriters:async()=>former,readFirstInventory:async()=>{throw Error('unused');}},
     publish:async(_site,_at,result)=>{clean=result.clean;return {name:'settlement.json',bytes:0,sha256:'0'.repeat(64)};}};
-  const joined=bindPreparationPorts({approvedScope:async()=>{throw Error('scope-must-not-be-read');},settlement} as unknown as PreparationJoinPorts);
+  const joined=bindPreparationPorts({approvedScope:async()=>{throw Error('scope-must-not-be-read');},
+    planIO:{staged:async()=>{throw Error('planning-must-not-run');}},settlement} as unknown as PreparationJoinPorts);
   const original=nodeFs.openSync;let catalogOpens=0;
   const spy=vi.spyOn(nodeFs,'openSync').mockImplementation(((path:nodeFs.PathLike,flags:unknown,mode?:unknown)=>{
     if (String(path)===f.catalog) {catalogOpens++;throw Error('catalog-opened');}
@@ -295,9 +297,9 @@ it("refuses a configured discovery root outside the approved walk", async () => 
   const config = join(f.root,"roam","config.json"), next = `${config}.next`;
   const value = JSON.parse(readFileSync(config,"utf8")) as Record<string,unknown>;
   writeFileSync(next,JSON.stringify({...value,discoveryRoots:[extra]}),{mode:0o600}); renameSync(next,config);
-  const scope:DiscoveryScope = {...f.scope,roots:[f.root,f.agentDir]};
+  const scope:DiscoveryScope = {...f.scope,roots:[f.root,f.agentDir],rootIdentities:observeApprovedRoots([f.root,f.agentDir])};
   await expect(discoverSources(f.site,scope)).rejects.toThrow("inventory-incomplete");
-  expect((await discoverSources(f.site,{...scope,roots:[...scope.roots,extra]})).stores).toEqual([f.catalog]);
+  expect((await discoverSources(f.site,{...scope,roots:[...scope.roots,extra],rootIdentities:observeApprovedRoots([...scope.roots,extra])})).stores).toEqual([f.catalog]);
 });
 
 it("does not accept an invalid linked repository as an observed source", async () => {
@@ -375,4 +377,43 @@ it("writes and reads a digest-bound private inventory artifact", async () => {
   await expect(inventoryEvidence(f.site,inventory,{run,action,slot})).rejects.toThrow("inventory-incomplete");
   await expect(inventoryEvidence(f.site,{...inventory,replyBytes:1},{run,action,slot})).rejects.toThrow("inventory-incomplete");
   await expect(discoverSources(f.site)).rejects.toThrow("inventory-incomplete");
+});
+
+it('rejects a replaced approved directory before listing, settlement or inventory',async()=>{
+  const f=fixture(),root=join(f.base,'extra');mkdirSync(root);
+  const roots=[f.base,root],scope={...f.scope,roots,rootIdentities:observeApprovedRoots(roots)};
+  expect(globalSettlementStores(f.site,scope)).toContain(f.catalog);
+  renameSync(root,join(f.base,'prior'));mkdirSync(root);
+  expect(()=>globalSettlementStores(f.site,scope)).toThrow('snapshot-roots');
+  expect(()=>listSettlementStores(f.site,scope)).toThrow('snapshot-roots');
+  await expect(discoverSources(f.site,scope)).rejects.toThrow();
+});
+
+it('prunes nested .spider/scratch and approved disposable trees before inspecting any files',async()=>{
+  const f=fixture(),prefix=join(f.base,'trees');
+  const scope={...f.scope,disposablePrefixes:[prefix]};
+  for(const dir of [join(f.base,'project','.spider','scratch','nested'),join(prefix,'work')]) {
+    mkdirSync(dir,{recursive:true});writeFileSync(join(dir,'project.db'),'unreadable database');
+  }
+  expect(listSettlementStores(f.site,scope).stores).toEqual([]);
+  symlinkSync(f.catalog,join(prefix,'link'));
+  await expect(discoverSources(f.site,scope)).resolves.toMatchObject({stores:[f.catalog]});
+  mkdirSync(`${prefix}-real`);writeFileSync(join(`${prefix}-real`,'project.db'),'unregistered');
+  await expect(discoverSources(f.site,scope)).rejects.toThrow('inventory-incomplete');
+});
+
+it.each(['session_bindings','run_routes','roam_workspace_maps','roam_store_links','projects'])('holds a remaining disposable %s registration at inventory',async table=>{
+  const f=fixture(),prefix=join(f.base,'trees'),project=join(prefix,'missing'),file=join(project,'project.db');
+  const scope={...f.scope,disposablePrefixes:[prefix]};
+  const db=openSqliteRaw(f.catalog);
+  try {
+    db.exec('CREATE TABLE session_bindings(worktree_root TEXT); CREATE TABLE run_routes(db_path TEXT)');
+    if(table==='session_bindings') db.prepare('INSERT INTO session_bindings VALUES (?)').run(project);
+    if(table==='run_routes') db.prepare('INSERT INTO run_routes VALUES (?)').run(file);
+    if(table==='roam_workspace_maps') db.prepare('INSERT INTO roam_workspace_maps VALUES (?,?,?)').run('r','w',project);
+    if(table==='roam_store_links') db.prepare('INSERT INTO roam_store_links VALUES (?,?,?)').run('worktree:r:w',file,'native');
+    if(table==='projects') db.prepare('INSERT INTO projects VALUES (?,?,NULL,NULL,?)').run(project,project,file);
+  } finally {db.close();}
+  expect(listSettlementStores(f.site,scope).absent).toEqual([]);
+  await expect(discoverSources(f.site,scope)).rejects.toThrow('inventory-incomplete');
 });

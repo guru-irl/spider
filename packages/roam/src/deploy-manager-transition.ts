@@ -1,0 +1,150 @@
+import {createHash} from 'node:crypto';
+import {lstatSync} from 'node:fs';
+import {readAdmission,readServicePermit,withDeployAdmission} from './deploy-admission';
+import {readRestarterInventory,type InhibitionJournal as Ref} from './deploy-inhibit';
+import {serviceMode} from './deploy-inhibit-managers';
+import {observeRestarters,sources} from './deploy-ledger-managers';
+import {artifactPath,canonicalJson,strictFleetJson,type Site} from './deploy-wire';
+import {privateBytes,publishEvidence} from './fleet-observe';
+
+type At=Ref['from'];
+function check(ok:unknown):asserts ok {if(!ok)throw Error('manager-transition');}
+const bytes=(value:unknown)=>Buffer.from(canonicalJson(value));
+const hash=(value:unknown)=>createHash('sha256').update(bytes(value)).digest('hex');
+
+/** The service sorts last. Earlier switches must have settled before any service effect. */
+export function managerTransition(site:Site,prior:Ref,at:At,generation:number):{
+  verifyRestored(pid:number,birth:string):void;
+  pending():boolean;inhibit():Promise<void>;resume():Promise<Ref>;checkCold():Promise<void>;restore(start:()=>Promise<void>):Promise<void>;
+}{
+  const source=sources(site),{manager,route}=source,{run}=at;
+  check(prior.from.run===run && at.slot==='act');
+  const saved=readRestarterInventory(site,prior.from,prior.artifact);
+  const index=saved.entries.length-1,row=saved.entries[index];
+  check(row?.kind==='service' && row.id===`z-service:${row.label}` && serviceMode(row.label) && !saved.unknown.length);
+  const {original,baseline,sha}=strictFleetJson(Buffer.from(row.definition)) as {
+    original:null|{pid:number;birth:string};baseline:'enabled'|'disabled';sha:string};
+  check(baseline===source.serviceBaseline && row.enabled===!!original);
+  const intent={version:1,run,machine:site.machine,source:at,generation,prior:prior.artifact.sha256,boot:saved.boot,
+    id:row.label,baseline,pid:original?.pid??null,birth:original?.birth??null,definitionSha256:sha};
+  const receipt={version:1,intentSha256:hash(intent),enabled:false,running:false};
+  const journal={version:1,source:at,prior,generation};
+  const from=(name:string)=>artifactPath(site,run,at.action,at.slot,name);
+  const exists=(name:string)=>!!lstatSync(from(name),{throwIfNoEntry:false});
+  function verify(name:string,value:unknown){check(privateBytes(from(name),1048576).equals(bytes(value)));}
+  function save(name:string,value:unknown){
+    if(!exists(name))publishEvidence(from(name),bytes(value));
+    verify(name,value);
+  }
+  const pending=()=>exists('manager-intent.json');
+  function authority(){
+    check(original);
+    verify('journal.json',journal);
+    for(const [i,entry] of saved.entries.entries()){
+      if(!entry.enabled)continue;
+      verify(`inhibit-${i}.json`,{version:1,run,generation,id:entry.id,definition:entry.definition});
+      if(i!==index)verify(`inhibited-${i}.json`,{version:1,run,generation,id:entry.id});
+    }
+  }
+  async function fence(mode:'closed'|'services'){
+    const a=await readAdmission(site.root);
+    check(a.state==='valid' && a.mode===mode && a.run===run && a.generation===generation);
+    if(mode==='services'){
+      const permit=readServicePermit(site.root,row.label);
+      check(permit?.run===run && permit.generation===generation && permit.mode===serviceMode(row.label) && permit.definitionSha256===sha);
+    }
+  }
+  async function observe(restoring=false){
+    const {job,inventory,frame}=await observeRestarters(site,run,route,manager,undefined,restoring?'restore':'pause');
+    check(job.id===row.label && job.sha===sha && !job.masked && frame.boot===saved.boot);
+    const expected={...saved,entries:saved.entries.map(e=>({...e,enabled:e===row && job.active,recovery:e===row && job.active}))};
+    const actual={...inventory,entries:[...inventory.entries].sort((a,b)=>a.id<b.id?-1:a.id>b.id?1:0)};
+    check(canonicalJson(expected)===canonicalJson(actual));
+    return {...job,birth:frame.service.birth};
+  }
+  async function effect(verb:'disable'|'stop'|'enable'){
+    await fence(verb==='enable'?'services':'closed');
+    const command=manager.platform==='darwin'?['/bin/launchctl',verb==='stop'?'bootout':verb,`gui/${manager.uid}/${row.label}`]:
+      ['/usr/bin/systemctl','--user',verb,row.label];
+    const result=await manager.run(command);
+    check(result.code===0 && !result.stderr.length);
+  }
+  async function cold(){
+    const job=await observe();
+    check(job.enabled==='disabled' && !job.active && job.pid===null && (manager.platform!=='darwin' || !job.loaded));
+    await source.verifyStopped();
+  }
+  function proof(){
+    if(!original){check(!pending() && baseline==='disabled');return;}
+    authority();verify('manager-intent.json',intent);verify('manager-receipt.json',receipt);
+  }
+  // Called with the admission lock held, including on recovery.
+  async function inhibit(){
+    authority();await fence('closed');
+    const before=await observe();
+    if(!pending()){
+      check(before.active && before.enabled===baseline && !exists('manager-receipt.json'));
+      save('manager-intent.json',intent);
+    }
+    verify('manager-intent.json',intent);
+    if(!exists('manager-receipt.json')){
+      let job=await observe();
+      if(job.enabled==='enabled'){
+        check(baseline==='enabled' && job.active && !exists('manager-stop.json'));
+        await effect('disable');job=await observe();
+      }
+      check(job.enabled==='disabled');
+      if(job.active){
+        check(!exists('manager-stop.json'));
+        save('manager-stop.json',intent);
+        const fresh=await observe();check(fresh.active && fresh.enabled==='disabled');
+        await effect('stop');
+      }
+    }
+    await cold();await fence('closed');
+    save('manager-receipt.json',receipt);
+  }
+  return {pending,inhibit,
+    verifyRestored(pid,birth){
+      proof();check(original && pid!==original.pid && birth!==original.birth);
+      verify('manager-enable.json',intent);
+      verify('manager-enabled.json',{version:1,intentSha256:hash(intent),enabled:baseline==='enabled'});
+      verify('manager-restored.json',{version:1,intentSha256:hash(intent),pid,birth});
+    },
+    async resume(){
+      return withDeployAdmission(site.root,async()=>{
+        check(pending());await inhibit();
+        save(`inhibited-${index}.json`,{version:1,run,generation,id:row.id});
+        save('inhibit.json',{version:1,run,generation,prior:prior.artifact.sha256});
+        return {from:at,artifact:{name:'journal.json',sha256:hash(journal),bytes:bytes(journal).length}};
+      });
+    },
+    async checkCold(){proof();await cold();await fence('closed');},
+    async restore(start:()=>Promise<void>){
+      check(original);
+      await withDeployAdmission(site.root,async()=>{
+        proof();await fence('services');
+        const job=await observe(true);
+        if(!exists('manager-enable.json')){
+          check(!job.active && job.enabled==='disabled');await source.verifyStopped();
+          save('manager-enable.json',intent);
+        }
+        verify('manager-enable.json',intent);
+        if(baseline==='enabled' && job.enabled==='disabled'){
+          check(!job.active && !exists('manager-enabled.json'));
+          await effect('enable');
+        }
+        check((await observe(true)).enabled===baseline);await fence('services');
+        save('manager-enabled.json',{version:1,intentSha256:hash(intent),enabled:baseline==='enabled'});
+      });
+      // A21 takes the admission lock itself and checks the service grant before starting.
+      if(!(await observe(true)).active){
+        check(!exists('manager-restored.json'));await fence('services');await start();
+      }
+      const after=await observe(true);
+      check(after.active && after.enabled===baseline && after.pid!==original.pid && after.birth && after.birth!==original.birth);
+      await fence('services');
+      save('manager-restored.json',{version:1,intentSha256:hash(intent),pid:after.pid,birth:after.birth});
+    },
+  };
+}

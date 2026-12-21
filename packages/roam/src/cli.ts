@@ -1,5 +1,6 @@
 import { dispatchOptions, dispatchPeers } from "./peer-policy";
-import { runLedgerUpgradeCli, type UpgradeCliPorts } from "./ledger-upgrade";
+import type { UpgradeCliPorts } from "./ledger-upgrade";
+import { runMigrationCommand } from "./ledger-migrate-command";
 import { runIntercomLinkReceive } from "./relocate/intercom";
 import { emitSessionRefusal, parseV0Control, runV0Control, runSessionAction, sessionStatusText, readV0Confirmation } from "./relocate/cli";
 import { runIntercomLinkPoll, runIntercomLinkProbe, runV0LinkOnce } from "./relocate/relay-poll";
@@ -58,7 +59,6 @@ import type { IntercomCliOptions } from "./intercom-cli";
 import { DEFAULT_SSH, DEFAULT_SSH_KEYGEN, DEFAULT_SSH_KEYSCAN } from "./intercom-ssh-defaults";
 import { enrollmentCauseCode } from "./intercom-enrollment";
 import { brokerStartupCause, revocationCauseCode } from "./cause-codes";
-import { collectToFile, inspectBundleFile } from "./ledger-upgrade-inventory";
 
 const HELP = `Usage: spider <command>
 
@@ -72,6 +72,7 @@ const HELP = `Usage: spider <command>
   spider roam preflight --request <file>
   spider roam maintenance pause|resume --run <uuid> --record <file>
   spider roam maintenance status --run <uuid>
+  spider roam deploy-policy draft --machine <id> --out <absolute path>
   spider roam deploy --approve <tarball> [--decision D<number>]
     [--migration ledger-v15 --mode trial|apply <migration scope flags>]
   spider roam deploy --release <tarball> [--migration ledger-v15 [--trial] <migration scope flags>]
@@ -220,40 +221,7 @@ function setupPendingCause(error: unknown): { code: string } {
 
 export async function main(argv: readonly string[], io: CommandIO, options?: { ledgerUpgrade?: UpgradeCliPorts; bundleUrl?: URL; stdin?: Buffer; pairPorts?: LocalPairPorts; fencePort?: typeof requestHelperFence; intercomOptions?: IntercomCliOptions; intercomDoctor?: Parameters<typeof runLocalDoctor>[0]["intercomDoctor"]; runDisabledForget?: RunDisabledForget; retireHolders?: import("./store-retire").RetireHolderPort; moveFactory?: import("./move-runtime-contracts").MoveRuntimeFactory; placementFactory?: import("./contracts").PlacementFactory; v0?: { hub?(root: string): Promise<{ stop(): Promise<void> }>; services?: V0PlacementControlServices; catalog?: readonly { id: string; name: string | null }[]; confirmation?(prompt: string): Promise<string | null>; agent?(input: unknown, root: string): Promise<V0Result<unknown>>; intercom?(input: unknown, root: string): Promise<V0AgentReply | null>; lifecycle?: Partial<V0ServiceOptions> } }): Promise<number> {
   if (argv[0] === "roam" && argv[1] === "stores" && argv[2] === "settle") return runSettleCli(argv.slice(3), io);
-  if (options?.ledgerUpgrade && argv[0] === "control" && argv[1] === "migrate") return runLedgerUpgradeCli(argv.slice(2), io, options.ledgerUpgrade);
-  if (argv[0] === "control" && argv[1] === "migrate" && argv[2] === "collect") {
-    const use = "Use spider control migrate collect --cohort <name> --sources <file> --out <file> [--format 1|2].\n";
-    if (argv.length !== 9 && argv.length !== 11) { io.err(use); return 2; }
-    const options = new Map<string, string>();
-    for (let i = 3; i < argv.length; i += 2) {
-      if (!["--cohort", "--sources", "--out", "--format"].includes(argv[i]) || options.has(argv[i]) || !argv[i + 1] || argv[i + 1].startsWith("--")) { io.err(use); return 2; }
-      options.set(argv[i], argv[i + 1]);
-    }
-    if (!["--cohort", "--sources", "--out"].every(key => options.has(key)) ||
-        options.has("--format") && !["1", "2"].includes(options.get("--format")!)) { io.err(use); return 2; }
-    try {
-      const format = options.get("--format") === "2" ? 2 : 1;
-      const result = collectToFile(options.get("--cohort")!, options.get("--sources")!, options.get("--out")!, format);
-      io.out(`Collected ${result.files} files with ${result.holds} holds. SHA256 ${result.sha256}\n`);
-      return 0;
-    } catch (error) {
-      io.err(`Collection refused: ${clean(error instanceof Error ? error.message : "unavailable evidence")}\n`);
-      return 1;
-    }
-  }
-  if (argv[0] === "control" && argv[1] === "migrate" && argv[2] === "inspect" && !argv.includes("--committed-home")) {
-    if (argv.length !== 5 || argv[3] !== "--manifest" || !argv[4] || argv[4].startsWith("--")) {
-      io.err("Use spider control migrate inspect --manifest <file>.\n"); return 2;
-    }
-    try {
-      io.out(`${JSON.stringify(inspectBundleFile(argv[4]))}\n`);
-      return 0;
-    } catch (error) {
-      io.err(`Inspection refused: ${clean(error instanceof Error ? error.message : "unavailable evidence")}\n`);
-      return 1;
-    }
-  }
-  if (argv[0] === "control" && argv[1] === "migrate") return runLedgerUpgradeCli(argv.slice(2), io, options?.ledgerUpgrade);
+  if (argv[0] === "control" && argv[1] === "migrate") return runMigrationCommand(argv.slice(2), io, options?.ledgerUpgrade);
   let root = process.env.SPIDER_GLOBAL_ROOT || join(homedir(), ".pi", "agent", "spider");
   const privateRoot = argv[0] === "--global-root";
   if (privateRoot) {
@@ -267,6 +235,7 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { l
     io.out(HELP);
     return 0;
   }
+  if (argv[0] === "roam" && argv[1] === "deploy-policy") return (await import("./deploy-policy-draft")).runPolicyDraft(root,argv.slice(2),io);
   if (argv[0] === "roam" && argv[1] === "deploy-job") return (await import("./deploy-job")).runDeployJobEntry(argv.slice(2), io, options?.stdin);
   if (argv[0] === "roam" && argv[1] === "deploy") {
     const {installedOwner}=await import('./deploy-hub-install');

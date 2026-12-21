@@ -1,3 +1,5 @@
+import {managerTransition} from './deploy-manager-transition';
+import {readMigrationRoster} from './deploy-ledger-site-evidence';
 import {localBootId} from '@spider/herdr/sessions/id-lock';
 import {createDeployManagerPorts,createManagerJobs,type ManagerCommandPorts} from './maintenance-jobs';
 import {managers} from './deploy-inhibit-managers';
@@ -9,18 +11,21 @@ import {requireSite,serviceIO,verifyServiceProcess} from './deploy-site-physical
 
 /** The enrolled core owns its holder lock and the site-specific recovery switches. */
 export type TriggerIO=Pick<LedgerSources,'setKeep'|'setTrigger'> & {
-  sample(route:LedgerSources['route'],run:string):Promise<Pick<LedgerObservation,'core'|'triggers'|'coverage'|'owner'|'boot'>>;
+  sample(route:LedgerSources['route'],run:string):Promise<Pick<LedgerObservation,'core'|'triggers'|'coverage'|'owner'|'boot'|'expected'>>;
 };
 export function siteSources(record:RetainedSite,triggers:TriggerIO,manager:ManagerCommandPorts=createDeployManagerPorts(record.site)):LedgerSources {
   const {site,run,managers:enrolled,snapshot,approved}=record,route=enrolled.route;
   const platform=site.role==='box'?'linux':'darwin';
-  requireSite(manager.platform===platform && [triggers?.sample,triggers?.setKeep,triggers?.setTrigger].every(fn=>typeof fn==='function'),'managers-missing');
+  requireSite(manager.platform===platform && enrolled.platform===platform && manager.uid===enrolled.uid && [triggers?.sample,triggers?.setKeep,triggers?.setTrigger].every(fn=>typeof fn==='function'),'managers-missing');
   const backend=managers(manager,null,site.root),jobs=createManagerJobs(manager);
-  const source:LedgerSources={manager,route,async observe(target,id){
+  const unit=enrolled.units.find(row=>row.id===backend.targets[0].id);
+  requireSite(unit && (unit.unitFileState==='disabled' || unit.unitFileState===(platform==='darwin'?'loaded':'enabled') && unit.active),'manager-baseline');
+  const source:LedgerSources={manager,route,serviceBaseline:unit.unitFileState==='disabled'?'disabled':'enabled',
+    async verifyStopped(){requireSite((await jobs.verifyDrained(site.root,snapshot.jobs)).ok,'manager-running');},async observe(target,id){
     requireSite(target.machine===site.machine && target.root===site.root && id===run,'manager-origin');
     await record.current();
     const frame=await triggers.sample(route,run),boot=await localBootId();
-    requireSite(boot && frame.boot===boot && canonicalJson(frame.core)===canonicalJson(route) && canonicalJson(frame.owner)===canonicalJson(enrolled.owner),'manager-route');
+    requireSite(boot && frame.boot===boot && canonicalJson(frame.core)===canonicalJson(route) && (site.role==='hub'?frame.owner?.label===`com.spider.deploy.${run}`:frame.owner===null),'manager-route');
     const service=await backend.read(backend.targets[0]);
     const saved=snapshot.jobs.filter(j=>j.label===service.id);
     requireSite(saved.length===1 && saved[0].definitionSha256===service.sha,'manager-definition');
@@ -32,13 +37,14 @@ export function siteSources(record:RetainedSite,triggers:TriggerIO,manager:Manag
     if(job.active) await verifyServiceProcess(job,serviceIO(manager));
     const generation=approved.generations[site.machine];
     let authorized=job.active && await hasServicePermit(site.root,run,generation,job.label);
-    if(job.active && prior.active && !authorized){
-      // Finish retires permits before reopening admission. This observation
-      // checks the live manager identity above; it cannot issue a new permit.
-      const admission=await readAdmission(site.root);
-      authorized=admission.state==='valid' && admission.mode==='normal' && admission.run===run && admission.generation===generation;
+    if(job.active && original && !authorized && (job.pid!==original.pid || job.birth!==original.birth)){
+      const a=await readAdmission(site.root);
+      requireSite(a.state==='valid' && a.run===run && a.generation===generation && a.mode==='normal','manager-admission');
+      const {pause,inputs}=readMigrationRoster(record.state,target);
+      managerTransition(target,inputs.external,{run,action:pause.action,slot:'act'},generation).verifyRestored(job.pid,job.birth);
+      authorized=true;
     }
-    return {...frame,expected:enrolled.expected,machine:site.machine,run,service:{definition:service.sha,original,pid:job.pid,birth:job.birth,authorized}};
+    return {...frame,machine:site.machine,run,service:{definition:service.sha,original,pid:job.pid,birth:job.birth,authorized}};
   },async setKeep(frame,pane,enabled){
     requireSite(canonicalJson(await source.observe(site,run))===canonicalJson(frame),'holder-drift');
     await triggers.setKeep(frame,pane,enabled);

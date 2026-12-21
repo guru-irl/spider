@@ -5,12 +5,13 @@ import {join} from 'node:path';
 import {processStartTime} from '../../subagents/src/process-identity';
 import {privateBytes} from './fleet-observe';
 import {isMachineId} from './machine-id';
-import {releaseDigest} from './ledger-upgrade';
+import {observeInstalled,pinnedNodeVersionRunner} from './deploy-site-producers';
+import type {InstalledPin} from './deploy-snapshot-facts';
+import {inertNotice,captureLegacyShim} from './deploy-legacy-shim';
 import {canonicalJson,strictFleetJson,type Site} from './deploy-wire';
 import {type ManagerCommandPorts} from './maintenance-jobs';
 import type {SnapshotFacts} from './deploy-snapshot';
 import {isReleaseBuild} from './fleet-record';
-import {publishedMarkerPath} from './deploy-publication-record';
 
 export const sha=(v:Buffer|string):string=>createHash('sha256').update(v).digest('hex');
 export function requireSite(ok:unknown,reason:string):asserts ok {if(!ok) throw Error(`trial-${reason}`);}
@@ -41,7 +42,7 @@ export function installedBytes(path:string,max:number=256*1024*1024):Buffer{
     return bytes;
   } finally {closeSync(fd);}
 }
-export type HandlerPin={node:string;entry:string;nodeSha256:string;entrySha256:string};
+type HandlerPin=InstalledPin['handler'];
 export function verifyHandler(pin:HandlerPin,reached:Pick<HandlerPin,'node'|'entry'>):void{
   requireSite(reached?.node===pin.node && sha(installedBytes(reached.node,512*1024*1024))===pin.nodeSha256,'node-mismatch');
   requireSite(reached.entry===pin.entry && sha(installedBytes(reached.entry))===pin.entrySha256,'handler-mismatch');
@@ -68,27 +69,20 @@ export async function verifyServiceProcess(job:{label:string;pid:number;birth:st
   }
   requireSite(io.birth(job.pid)===job.birth,'process-changed');
 }
-export type InstalledPin={packageDir:string;treeSha256:string;archiveSha256:string;bundleSha256:string;publishedSha256?:string;handler:HandlerPin};
-export function inspectLegacyInstall(site:Site,pin:InstalledPin,snapshot:SnapshotFacts,reached:Pick<HandlerPin,'node'|'entry'>):{treeSha256:string;build:readonly [string,string]}{
-  const pkg=pin.packageDir,bundle=join(pkg,'dist/extension.js');
-  requireSite(snapshot.activeCli===join(pkg,'dist/roam/cli.mjs') && sha(installedBytes(snapshot.activeCli))===snapshot.activeSha256,'cli-mismatch');
-  if(site.role==='box'){
-    const pointer=strictFleetJson(privateBytes(join(site.root,'roam/active-release.json'),16384));
-    requireSite(pointer===pkg && /^[a-f0-9]{64}$/.test(pin.archiveSha256) && pkg.endsWith(`/spider-releases/${pin.archiveSha256}/node_modules/@guru-irl/spider`),'pointer-mismatch');
-  } else {
-    const marker=strictFleetJson(privateBytes(publishedMarkerPath(site),16384)) as Record<string,unknown>;
-    const record=installedBytes(join(pkg,'.spider-deploy/published.json'),16*1024*1024);
-    const publication=strictFleetJson(record) as Record<string,unknown>;
-    requireSite(marker.machine===site.machine && marker.packageDir===pkg && marker.archiveSha256===pin.archiveSha256 && publication.archiveSha256===pin.archiveSha256 &&
-      marker.recordSha256===pin.publishedSha256 && sha(record)===pin.publishedSha256 && typeof publication.manifest==='string' &&
-      sha(publication.manifest)===marker.manifestSha256 && publication.manifestSha256===marker.manifestSha256,'publication-mismatch');
-  }
+export async function inspectLegacyInstall(site:Site,pin:InstalledPin,snapshot:Pick<SnapshotFacts,'activeBuild'|'activeSha256'|'activeCli'|'loader'|'loaderSha256'|'staticInspection'>,run:string,wrapperSha256?:string):Promise<{treeSha256:string;build:readonly [string,string]}>{
+  const bundle=join(pin.packageDir,'dist/extension.js');
+  const loader=captureLegacyShim(snapshot.loader);
+  const expected=loader.bytes.equals(inertNotice(run))?{mode:'inert' as const,run}:
+    wrapperSha256 && loader.sha256===wrapperSha256?{mode:'guarded' as const,wrapperSha256}:{mode:'active' as const};
+  requireSite(expected.mode!=='active' || loader.sha256===snapshot.loaderSha256,'shim-mismatch');
+  const actual=await observeInstalled(site,{...pin.handler,activeCli:snapshot.activeCli,activeSha256:snapshot.activeSha256},
+    pinnedNodeVersionRunner(pin.handler.nodeSha256),expected);
+  requireSite(canonicalJson(actual.pin)===canonicalJson(pin),'tree-mismatch');
+  requireSite(canonicalJson(actual.inspection)===canonicalJson(snapshot.staticInspection),'inspection-mismatch');
   const bytes=installedBytes(bundle),header=bytes.subarray(0,16384).toString();
   const build=[...header.matchAll(/^\/\/ (SPIDER_BUILD_(?:ID|COMMIT)=[^\r\n]+)$/gm)].map(m=>m[1]);
   requireSite(build.length===2 && isReleaseBuild(build.join('\n')) && snapshot.activeBuild===build.join('\n') &&
     installedBytes(`${bundle}.ready`,4096).toString().trim()===build[0] && sha(bytes)===pin.bundleSha256,'build-mismatch');
-  const treeSha256=releaseDigest(pkg);
-  requireSite(treeSha256===pin.treeSha256,'tree-mismatch');
-  verifyHandler(pin.handler,reached);
-  return {treeSha256,build:[build[0],build[1]] as const};
+  verifyHandler(pin.handler,actual.inspection);
+  return {treeSha256:actual.pin.treeSha256,build:[build[0],build[1]] as const};
 }

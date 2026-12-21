@@ -13,10 +13,12 @@ export type { Job, Check } from "./maintenance-jobs";
 export type IO = { out(text:string):void; err(text:string):void };
 export type Site = { root:string; agentDir:string; machine:MachineId; role:"hub"|"box"; runDir:string };
 export type Artifact = { name:string; sha256:Digest; bytes:number };
+export type Placement = {space:string|null;tab:string|null};
 export type Session = {
   home:Home; kind:"managed"|"resident"; launcher:"herdr-pane"|"herdr-shell-child";
   uid:number; createdAt:number; boot:string; core:string; terminal:string; cwd:string; file:string;
   provider:string; model:string; thinking:ThinkingLevel;
+  placement?:Placement;
 };
 export type Roster = { sessions:readonly Session[]; jobs:readonly Job[]; external:Artifact; writers:Artifact;
   busy:readonly {session:string;kind:"turn"|"child"|"write";ageMs:number}[] };
@@ -71,7 +73,9 @@ export function isArtifact(v:unknown):v is Artifact {
   return shape(v,"name sha256 bytes") && filename(v.name) && digest(v.sha256) && uint(v.bytes);
 }
 export function parseSession(value:unknown):Session {
-  check(shape(value,"home kind launcher uid createdAt boot core terminal cwd file provider model thinking"));
+  check(shape(value,"home kind launcher uid createdAt boot core terminal cwd file provider model thinking","placement"));
+  if (Object.hasOwn(value,"placement")) check(shape(value.placement,"space tab") &&
+    [value.placement.space,value.placement.tab].every(v => v === null || text(v,256)));
   const {home:h,kind,launcher,uid,createdAt,boot,core,terminal,cwd,file,provider,model,thinking} = value;
   check(shape(h,"sessionId machine epoch owner role build") && uuid(h.sessionId) && isMachineId(h.machine) &&
     (h.role === "ordinary" || h.role === "router" || h.role === "controller") && (h.build === null || text(h.build)) &&
@@ -199,7 +203,7 @@ export function strictFleetJson(bytes: Buffer): unknown {
 
 // A snapshot uses the observation transport but never enters the spec-authorized provider registry.
 export type SnapshotRequest = Pick<Request,"version"|"run"|"target"|"action"|"nonce"|"workerSha256"> & {
-  stageReceiptSha256:Digest; policySha256:Digest; policy:Record<MachineId,number>;
+  stageReceiptSha256:Digest; policySha256:Digest; policy:string;
   role:"observe"; kind:"snapshot"; cutSha256:Digest; approvalSha256:Digest; stage:Stage; controller:string; core:string;
 };
 export function snapshotAction(run:string,target:MachineId):Digest {
@@ -208,9 +212,7 @@ export function snapshotAction(run:string,target:MachineId):Digest {
 }
 export function encodeSnapshot(q:SnapshotRequest):Buffer {
   check(shape(q,"version run target action nonce workerSha256 role kind cutSha256 approvalSha256 stage controller core stageReceiptSha256 policySha256 policy") && envelope(q) &&
-    digest(q.stageReceiptSha256) && digest(q.policySha256) && q.policy && typeof q.policy==='object' && !Array.isArray(q.policy) &&
-    Object.hasOwn(q.policy,q.target) && Object.entries(q.policy).every(([m,n])=>isMachineId(m) && Number.isSafeInteger(n) && n>0) &&
-    createHash('sha256').update(canonicalJson(q.policy)).digest('hex')===q.policySha256 &&
+    digest(q.stageReceiptSha256) && digest(q.policySha256) && typeof q.policy==='string' && Buffer.byteLength(q.policy)>0 && Buffer.byteLength(q.policy)<=65536 &&
     q.kind==="snapshot" && q.role==="observe" && isMachineId(q.controller) && typeof q.core==="string" && /^[a-z0-9][a-z0-9_.:-]{0,255}$/i.test(q.core) && digest(q.cutSha256) && digest(q.approvalSha256) &&
     q.action===snapshotAction(q.run,q.target));
   const s=q.stage;
@@ -237,15 +239,16 @@ export function snapshotArgv(root:string,q:SnapshotRequest):readonly string[] {
     "roam","deploy-job","--role","observe","--run",q.run,"--action",q.action,"--root",root,"--request",sha,"--slot",`observe-${q.nonce.replaceAll("-","")}`];
 }
 
-export const trialVerbs=['refresh','revoke','roster','settle','dispatch','attest','deliver'] as const;
+export const trialVerbs=['activate','refresh','revoke','roster','settle','dispatch','attest','deliver'] as const;
 export type TrialVerb=typeof trialVerbs[number];
 export type TrialRequest={run:string;action:Digest;slot:'act';verb:TrialVerb;inputsSha256:Digest};
 export type TrialHead={seq:number;prev:Digest|null;digest:Digest};
 type TrialPin=import('./fleet-pin-types').Pin;
 type TrialRef=TrialPin['ref'];
 export type TrialInputs={
+  activate:{head:Digest;root:Digest};
   deliver:{head:TrialHead;approved:string;log:string};
-  refresh:{head:Digest} & ({kind:'permit';pin:TrialPin}|{kind:'cold';action:Digest;nonce:string}|{kind:'readiness';nonce:string}|{kind:'backup';source:TrialPin;nonce:string});
+  refresh:{head:Digest} & ({kind:'permit';pin:TrialPin}|{kind:'cold';action:Digest;nonce:string}|{kind:'readiness';nonce:string}|{kind:'conversion';nonce:string}|{kind:'backup';source:TrialPin;nonce:string});
   revoke:{head:Digest;unchanged?:Digest};
   roster:{head:Digest};
   settle:{head:Digest;root:Digest};
@@ -253,8 +256,9 @@ export type TrialInputs={
   attest:{head:Digest;root:Digest;receipt:TrialRef;data:string};
 };
 export type TrialOutputs={
+  activate:TrialPin;
   deliver:{head:Digest};
-  refresh:{kind:'permit'|'readiness'|'backup';pin:TrialPin}|{kind:'cold';pin:TrialPin;observation:TrialRef;expiresAt:number};
+  refresh:{kind:'permit'|'readiness'|'backup'|'conversion';pin:TrialPin}|{kind:'cold';pin:TrialPin;observation:TrialRef;expiresAt:number};
   revoke:{revoked:true};
   roster:{sessions:readonly Session[]};
   settle:{pending:number;syncRevoked:boolean;launchesRevoked:boolean};
@@ -297,12 +301,12 @@ export function parseTrialInput<V extends TrialVerb>(verb:V,bytes:Buffer):TrialI
     case 'deliver':check(shape(v,'head approved log') && isTrialHead(v.head) && typeof v.approved==='string' && Buffer.byteLength(v.approved)<=trialLimit &&
       typeof v.log==='string' && Buffer.byteLength(v.log)<=8*trialLimit);break;
     case 'refresh':check(shape(v,'head kind pin') && v.kind==='permit' && trialPin(v.pin) ||
-      shape(v,'head kind nonce') && v.kind==='readiness' && isMachineId(v.nonce) ||
+      shape(v,'head kind nonce') && (v.kind==='readiness'||v.kind==='conversion') && isMachineId(v.nonce) ||
       shape(v,'head kind action nonce') && v.kind==='cold' && digest(v.action) && isMachineId(v.nonce) ||
       shape(v,'head kind source nonce') && v.kind==='backup' && trialPin(v.source) && isMachineId(v.nonce));break;
     case 'revoke':check(shape(v,'head','unchanged') && (!Object.hasOwn(v,'unchanged') || digest(v.unchanged)));break;
     case 'roster':check(shape(v,'head'));break;
-    case 'settle':check(shape(v,'head root') && digest(v.root));break;
+    case 'activate':case 'settle':check(shape(v,'head root') && digest(v.root));break;
     case 'dispatch':check(shape(v,'head root operation') && digest(v.root) && trialOperation(v.operation));break;
     case 'attest':check(shape(v,'head root receipt data') && digest(v.root) && trialRef(v.receipt) && typeof v.data==='string' && Buffer.byteLength(v.data)===v.receipt.artifact.bytes);break;
     default:throw Error('invalid-input');
@@ -313,12 +317,12 @@ export function parseTrialOutput<V extends TrialVerb>(verb:V,bytes:Buffer):Trial
   const v=trialObject(bytes,trialLimit);
   switch(verb) {
     case 'deliver':check(shape(v,'head') && digest(v.head));break;
-    case 'refresh':check(shape(v,'kind pin') && (v.kind==='permit'||v.kind==='backup'||v.kind==='readiness') && trialPin(v.pin) ||
+    case 'refresh':check(shape(v,'kind pin') && (v.kind==='permit'||v.kind==='backup'||v.kind==='readiness'||v.kind==='conversion') && trialPin(v.pin) ||
       shape(v,'kind pin observation expiresAt') && v.kind==='cold' && trialPin(v.pin) && trialRef(v.observation) && uint(v.expiresAt));break;
     case 'revoke':check(shape(v,'revoked') && v.revoked===true);break;
     case 'roster':check(shape(v,'sessions') && Array.isArray(v.sessions) && v.sessions.length<=1024 && v.sessions.every(s=>!!parseSession(s)));break;
     case 'settle':check(shape(v,'pending syncRevoked launchesRevoked') && uint(v.pending) && typeof v.syncRevoked==='boolean' && typeof v.launchesRevoked==='boolean');break;
-    case 'dispatch':check(trialPin(v));break;
+    case 'activate':case 'dispatch':check(trialPin(v));break;
     case 'attest':check(shape(v,'kind role pin observation expiresAt') && v.kind==='proof' && v.role==='restored' && trialPin(v.pin) && trialRef(v.observation) && uint(v.expiresAt));break;
     default:throw Error('invalid-input');
   }

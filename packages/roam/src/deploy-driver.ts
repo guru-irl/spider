@@ -1,5 +1,7 @@
 import type { Driver, Migration } from "./deploy-driver-types";
 export type { Driver, Migration } from "./deploy-driver-types";
+import {PlanDecisionPending} from './deploy-ledger-intent';
+import {validHelpers} from './deploy-sync-helpers';
 import type { MachineId } from "@spider/db-core/roam/types";
 import { createHash, randomUUID } from "node:crypto";
 import { requireMigrationQuiet, type CensusResult } from "./deploy-roster";
@@ -33,7 +35,7 @@ type Boundary = Exclude<Extra, "seal"> | "restore";
 type ChildIntent = import("./fleet-migration").ChildRequest;
 type Child = ChildIntent & { ordinal: number };
 export type MigrationJournal = DriverJournal;
-export type DriveResult = FleetRun | (Omit<FleetRun, "outcome"> & { outcome: "trial-complete" | "trial-restored" });
+export type DriveResult = FleetRun | (Omit<FleetRun, "outcome"> & { outcome: "trial-complete" | "trial-restored" | "apply-restored" });
 
 export type SitePipeline = {
   cut?: Cut;
@@ -306,7 +308,7 @@ async function boundary(run: FleetRun, ports: DriverPorts & MigrationBinding, ph
       await plugin.convert(driver, plan.ref);
       authorized(await journal.firstApply(run));
     } else await plugin.ready(driver);
-    await journal.finish(parent, phase);
+    await journal.finish(parent, phase,phase==='restore'?undefined:await plugin.completion?.(phase,parent));
   } finally { end(); }
 }
 
@@ -316,7 +318,7 @@ async function migrationGate(run: FleetRun, ports: DriverPorts & MigrationBindin
   const { cut, migration, journal } = ports;
   if (run.spec.version === 3) authorized(run.spec.retirement === 1 && journal.retirement);
   authorized(cut.id === "ledger-v15" && cut.id === migration.id && (cut.mode === "trial" || cut.mode === "apply"));
-  verified([cut.approval, cut.scope, cut.release, cut.helper, cut.policy].every(value => typeof value === "string" && /^[a-f0-9]{64}$/.test(value)) &&
+  verified(validHelpers(cut.helper,run.spec.machines) && [cut.approval, cut.scope, cut.release, cut.policy, cut.helperManifestSha256].every(value => typeof value === "string" && /^[a-f0-9]{64}$/.test(value)) &&
     cut.release === run.spec.releaseSha256 && (cut.environment === "isolated" || cut.environment === "live") &&
     !!cut.window && Number.isSafeInteger(cut.window.start) && Number.isSafeInteger(cut.window.end) && cut.window.start >= 0 && cut.window.start < cut.window.end);
   const state = journal.progress(run), machines = new Set(run.spec.machines);
@@ -335,7 +337,7 @@ async function migrationGate(run: FleetRun, ports: DriverPorts & MigrationBindin
   if (!state.converted) authorized(!deployPhases.slice(deployPhases.indexOf("install")).some(started));
   if (!state.ready) authorized(!deployPhases.slice(deployPhases.indexOf("resume")).some(started));
   if (run.outcome !== "active" || run.next.includes("hold") || run.next.includes("observe")) return null;
-  if (trial && !state.plan && passed("pause") && await journal.stopProofs?.(run)) return "again";
+  if (!state.plan && passed("pause") && await journal.stopProofs?.(run)) return "again";
   for (const step of beforeMigration) if (!(step === "stop" ? journal.stopped(run, Date.now()) : passed(step))) return step;
   if (!state.plan) {
     await boundary(run, ports, "prepare", null);
@@ -397,10 +399,15 @@ export async function drive(directory: string, ports: DriverPorts): Promise<Driv
       }
     }
     const affected=()=>run.targets.some(t=>t.history.some(e=>e.intent.step==='pause'));
+    const canRecover=async()=>{
+      if (!journal || !ports.cut || !affected()) return false;
+      if (ports.cut.mode==='trial') return !!journal.recoverTrial && !journal.progress(run).plan;
+      return !!journal.recoverApply && !!journal.canRecoverApply && await journal.canRecoverApply(run);
+    };
     const recover=async ():Promise<DriveResult>=>{
-      if (!journal?.recoverTrial || ports.cut?.mode!=='trial' || !affected() || journal.progress(run).plan) throw Error('trial-recovery-unavailable');
-      if (active.size || run.next.includes('observe')) throw Error('trial-writer-unsettled');
-      const outcome=await journal.recoverTrial(run,ports.sites);
+      if (!journal || !ports.cut || !await canRecover()) throw Error('recovery-unavailable');
+      if (active.size) throw Error('recovery-writer-unsettled');
+      const outcome=ports.cut.mode==='trial' ? await journal.recoverTrial!(run,ports.sites) : await journal.recoverApply!(run,ports.sites);
       const done={...await fleet.openRun(directory),outcome};
       await ports.report(done);
       return done;
@@ -422,9 +429,11 @@ export async function drive(directory: string, ports: DriverPorts): Promise<Driv
           if (event?.kind==="abort") run = await transition(directory, run.revision, event);
         }
         if (!journal || !active.size) {
-          if (ports.cut?.mode==='trial' && journal?.recoverTrial && affected() && !journal.progress(run).plan &&
-              (run.outcome==='blocked' || Date.now()>ports.cut.window.end || journal.trial(run).trial.events.some(e=>e.kind==='revoke-permits') ||
-               journal.trial(run).children.some(child=>!child.result))) {
+          if (await canRecover() && ports.cut &&
+              (run.outcome==='blocked' || run.next.includes('hold') || Date.now()>ports.cut.window.end ||
+               ports.cut.mode==='trial' && (journal!.trial(run).trial.events.some(e=>e.kind==='revoke-permits') ||
+                 journal!.trial(run).children.some(child=>!child.result)) ||
+               ports.cut.mode==='apply' && journal!.progress(run).complete)) {
             recovering=true;return await recover();
           }
           const gate = ports.journal ? await migrationGate(run, ports) : undefined;
@@ -481,7 +490,7 @@ export async function drive(directory: string, ports: DriverPorts): Promise<Driv
         if (event.kind === "observe" && entry.result?.kind === "observe") continue;
         run = journal || event.kind === "unpublished" ? await fleet.transition(directory, run.revision, event) : await foldReceipt(run, event);
       }
-      if (ports.cut?.mode==='trial' && journal?.recoverTrial && affected() && !journal.progress(run).plan) {
+      if (await canRecover()) {
         recovering=true;return await recover();
       }
       if (run.targets.every(t => ["done", "cancelled", "restored"].includes(t.next))) {
@@ -494,9 +503,9 @@ export async function drive(directory: string, ports: DriverPorts): Promise<Driv
       await ports.report(run, [...unavailable]);
       return run;
     } catch (error) {
-      if (recovering || ports.cut?.mode!=='trial' || !journal?.recoverTrial || active.size) throw error;
+      if (error instanceof PlanDecisionPending || recovering || !journal || !ports.cut || active.size) throw error;
       run=await fleet.openRun(directory);
-      if (!affected() || journal.progress(run).plan) throw error;
+      if (!await canRecover()) throw error;
       return await recover();
     } finally {
       // Do not release the driver lock while another publication is still possible.

@@ -1,3 +1,4 @@
+import {helperPins} from './deploy-helper-fixture';
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
@@ -21,12 +22,12 @@ const machines = Array.from({length:8},(_,n)=>({id:id(n+1),core:`core-${n+1}`,bu
 const context:Context = {controller:id(30),router:id(31),command:h("c"),successor:null};
 function doc(s:Scope,w:Window):ScopeDocument {
   return {cohort:s.machines.map(({id,core})=>({id,core})),limits:s.limits,release:s.release,
-    old:Object.fromEntries(s.machines.map(m=>[m.id,m.build])),helper:s.helper,policy:s.policy,window:w};
+    old:Object.fromEntries(s.machines.map(m=>[m.id,m.build])),helperManifestSha256:s.helperManifestSha256,helper:s.helper,policy:s.policy,window:w};
 }
 function fixture(root:string,mode:"trial"|"migration"="trial") {
   const a:Approval = {version:1,attempt:id(40),archiveSha256:h("1"),manifestSha256:h("2"),platformsSha256:h("3"),
     hub:machines[0].id,peers:machines.slice(1).map(m=>({uuid:m.id,core:m.core})),controller:context.controller};
-  const scope:Scope = {machines, ...context, helper:h("4"),policy:h("5"),release:h("6"),environment:"isolated",
+  const scope:Scope = {machines, ...context, helperManifestSha256:'a'.repeat(64),helper:helperPins(machines.map(m=>m.id),h("4")),policy:h("5"),release:h("6"),environment:"isolated",
     limits:Object.fromEntries(machines.map(m=>[m.id,{partBytes:1234,planBytes:5678}]))};
   const dir=join(root,"roam/deploy/approvals");mkdirSync(dir,{recursive:true,mode:0o700});
   writeFileSync(join(dir,`${a.archiveSha256}.json`),canonicalJson(a),{mode:0o600});
@@ -136,7 +137,9 @@ test("unanswered or reused decision never starts",async ({onTestFinished})=>{
 test("approved release, identity, limits, window and context cannot drift",async ({onTestFinished})=>{
   const root=setup(onTestFinished),f=fixture(root);
   const drift:Scope[]=[
-    {...f.scope,release:h("9")}, {...f.scope,helper:h("9")}, {...f.scope,policy:h("9")},
+    {...f.scope,helperManifestSha256:h("9")},
+    {...f.scope,helper:{...f.scope.helper,[machines[1].id]:{...f.scope.helper[machines[1].id],nodePath:'/other/node'}}},
+    {...f.scope,release:h("9")}, {...f.scope,helperManifestSha256:'a'.repeat(64),helper:helperPins(machines.map(m=>m.id),h("9"))}, {...f.scope,policy:h("9")},
     {...f.scope,machines:f.scope.machines.map((m,i)=>i === 1 ? {...m,core:"other-core"} : m)},
     {...f.scope,machines:f.scope.machines.map((m,i)=>i === 1 ? {...m,build:h("9")} : m)},
     {...f.scope,limits:{...f.scope.limits,[machines[0].id]:{partBytes:1235,planBytes:5678}}},
@@ -268,4 +271,18 @@ test("a modified cut or scope digest is rejected",async ({onTestFinished})=>{
   const file=join(root,"roam/deploy/cuts",`${f.a.attempt}.json`),value=JSON.parse(readFileSync(file,"utf8"));
   value.cut.mode="apply";writeFileSync(file,canonicalJson(value),{mode:0o600});
   await expect(readCut(root,f.a,pin)).rejects.toThrow();
+});
+
+test("disposable approval binds normalized prefixes and disclosed counts",({onTestFinished})=>{
+  const {scope}=fixture(setup(onTestFinished));
+  const counts={absent:0,stub:0,legacy:0,staleBinding:0,orphanBinding:0,disposable:2,tables:{projects:2},
+    content:{stores:1,openTodos:1,todos:2,decisions:3,runs:4,sessions:5}};
+  const approve=(disposablePrefixes:string[],values=counts)=>describeCutScope({...scope,retire:{[id(1)]:{
+    expectSha256:h("1"),protectSha256:h("2"),disposablePrefixes,counts:values}}},window).scopeSha256;
+  const digest=approve(["/a","/b"]);
+  expect(approve(["/a"])).not.toBe(digest);
+  expect(approve(["/a","/b"],{...counts,content:{...counts.content,runs:3}})).not.toBe(digest);
+  for (const prefixes of [["relative"],["/"],["/a/../b"],["/b","/a"],["/a","/a"],[]]) expect(()=>approve(prefixes)).toThrow();
+  expect(()=>approve(["/a"],{...counts,disposable:1})).toThrow();
+  expect(()=>approve(["/a"],{...counts,content:{...counts.content,todos:0}})).toThrow();
 });

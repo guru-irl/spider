@@ -15,12 +15,15 @@ export type LaunchInput = {
   depsRoot: string;
   archivePath?: string;
   archiveSha256: string;
+  deployPin?: { nodeSha256: string; nodeVersion: string; abi: string; activeSha256: string };
   expectedFiles?: readonly FileDigest[];
   expectedDeps?: readonly DependencyDigest[];
   role: "hub" | "box";
 };
 export type LaunchCheck = { ok: true; files: FileDigest[]; deps: DependencyDigest[] } | { ok: false; reason: string };
 const MAX_BYTES = 256 * 1024 * 1024, MAX_FILES = 10_000;
+// macOS may run code-signature and XProtect assessment on newly copied native addons.
+const NATIVE_PROBE_TIMEOUT_MS = 20_000;
 const hash = (bytes: Buffer) => createHash("sha256").update(bytes).digest("hex");
 const fail = (reason: string): LaunchCheck => ({ ok: false, reason });
 function readBounded(path: string, max: number): Buffer {
@@ -100,12 +103,13 @@ function archiveFiles(path: string, digest: string): FileDigest[] {
   if (!ended || paxPath !== undefined || tar.subarray(offset).some(byte => byte !== 0)) throw new Error();
   return manifest(files);
 }
-function diskFiles(root: string): FileDigest[] {
+function diskFiles(root: string, ownDeps = false): FileDigest[] {
   if (!isAbsolute(root) || !lstatSync(root).isDirectory()) throw new Error();
   const files: FileDigest[] = []; let total = 0, entries = 0;
   function walk(dir: string, depth = 0): void {
     if (depth > 128) throw new Error();
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (ownDeps && dir === root && entry.name === "node_modules") continue;
       if (++entries > MAX_FILES) throw new Error();
       const file = join(dir, entry.name), stat = lstatSync(file);
       if (stat.isDirectory()) { const count = files.length; walk(file, depth + 1); if (count === files.length) throw new Error(); }
@@ -361,7 +365,68 @@ try {
 finally { db.close(); }
 `;
 
+function clearProbeAcl(paths: string[]): void {
+  if (process.platform !== "darwin") return;
+  for (let i = 0; i < paths.length; i += 32) {
+    const batch = paths.slice(i, i + 32);
+    const run = (program: string, flag: string) => {
+      const result = spawnSync(program, [flag, ...batch], { env: { LC_ALL: "C" }, encoding: "utf8", timeout: 5000, maxBuffer: 512 * 1024 });
+      if (result.status !== 0 || result.signal || result.error || result.stderr) throw Error("deps-permissions");
+      return result.stdout;
+    };
+    run("/bin/chmod", "-N");
+    const rows = run("/bin/ls", "-led").trimEnd().split("\n");
+    if (rows.length !== batch.length || rows.some(row => !/^([-]rw-------|drwx------)@?\s/.test(row))) throw Error("deps-permissions");
+  }
+}
+
+// Only the copy is passed to the loader. No path from the original tree is reopened by Node.
+export async function withVerifiedProbe<T>(pkg: string, deps: string, files: readonly FileDigest[], rows: readonly DependencyDigest[],
+  use: (copy: string) => Promise<T>): Promise<T> {
+  const expected = manifest(files), locked = dependencyManifest(rows);
+  if (deps !== join(pkg, "node_modules") || realpathSync(pkg) !== pkg || realpathSync(deps) !== deps ||
+    expected.some(row => row.path.split("/")[0] === "node_modules")) throw Error("stage-digest");
+  const verify = (root: string) => {
+    if (JSON.stringify(diskFiles(root, true)) !== JSON.stringify(expected) ||
+      JSON.stringify(diskFiles(join(root, "node_modules"))) !== JSON.stringify(manifest(locked))) throw Error("stage-digest");
+  };
+  verify(pkg);
+  // A probe must not add entries to the worker being independently verified.
+  const parent = dirname(pkg), box = basename(pkg) === "package" && /^[a-f0-9]{64}$/.test(basename(parent)) && basename(dirname(parent)) === "staged";
+  const copy = mkdtempSync(join(box ? dirname(parent) : parent, ".probe-"));
+  try {
+    clearProbeAcl([copy]);
+    const privateRoot = lstatSync(copy);
+    if (realpathSync(copy) !== copy || !privateRoot.isDirectory() || privateRoot.uid !== process.getuid?.() ||
+      (privateRoot.mode & 0o7777) !== 0o700) throw Error("deps-permissions");
+    const made = new Set<string>();
+    for (const row of [...expected, ...locked.map(file => ({ ...file, path: `node_modules/${file.path}` }))]) {
+      const source = join(pkg, row.path), target = join(copy, row.path), st = lstatSync(source);
+      if (realpathSync(source) !== source || !st.isFile() || st.nlink !== 1 || st.uid !== process.getuid?.() ||
+        (st.mode & 0o7777) !== 0o600 || "size" in row && st.size !== row.size) throw Error("stage-digest");
+      const bytes = readBounded(source, MAX_BYTES);
+      if (hash(bytes) !== row.sha256) throw Error("stage-digest");
+      const dirs = [];
+      for (let dir = dirname(target); dir !== copy && !made.has(dir); dir = dirname(dir)) dirs.unshift(dir);
+      for (const dir of dirs) { mkdirSync(dir, { mode: 0o700 }); made.add(dir); }
+      writeFileSync(target, bytes, { mode: 0o600, flag: "wx" }); made.add(target);
+    }
+    clearProbeAcl([...made]); verify(copy);
+    return await use(copy);
+  } finally { rmSync(copy, { recursive: true, force: true }); }
+}
+
 export async function probeLaunch(input: LaunchInput): Promise<LaunchCheck> {
+  if (!input.deployPin) return launch(input);
+  if (typeof input.node !== "string" || input.node.includes("=")) return fail("service-path");
+  if (!input.expectedFiles || !input.expectedDeps) return fail("deps-digest");
+  try {
+    const pinned = structuredClone(input);
+    return await withVerifiedProbe(pinned.stageDir, pinned.depsRoot, pinned.expectedFiles!, pinned.expectedDeps!,
+      async stageDir => launch({ ...pinned, stageDir, depsRoot: join(stageDir, "node_modules") }));
+  } catch { return fail("stage-digest"); }
+}
+async function launch(input: LaunchInput): Promise<LaunchCheck> {
   let node: string;
   try {
     if (!isAbsolute(input.node)) throw new Error();
@@ -381,7 +446,7 @@ export async function probeLaunch(input: LaunchInput): Promise<LaunchCheck> {
     if (!/^[0-9a-f]{64}$/.test(input.archiveSha256) || !input.archivePath && !input.expectedFiles) throw new Error();
     files = input.archivePath ? archiveFiles(input.archivePath, input.archiveSha256) : manifest(input.expectedFiles!);
     if (input.archivePath && input.expectedFiles && JSON.stringify(files) !== JSON.stringify(manifest(input.expectedFiles))) throw new Error();
-    if (JSON.stringify(files) !== JSON.stringify(diskFiles(input.stageDir))) throw new Error();
+    if (JSON.stringify(files) !== JSON.stringify(diskFiles(input.stageDir, !!input.deployPin))) throw new Error();
   } catch { return fail("stage-digest"); }
   let expectedDeps: DependencyDigest[] | undefined;
   try {
@@ -392,7 +457,7 @@ export async function probeLaunch(input: LaunchInput): Promise<LaunchCheck> {
   try {
     stage = realpathSync(input.stageDir);
     const parent = dirname(stage);
-    deps = basename(parent) === "node_modules" ? parent : basename(dirname(parent)) === "node_modules" ? dirname(parent) : join(parent, "node_modules");
+    deps = input.deployPin ? join(stage, "node_modules") : basename(parent) === "node_modules" ? parent : basename(dirname(parent)) === "node_modules" ? dirname(parent) : join(parent, "node_modules");
     if (!isAbsolute(input.depsRoot) || !lstatSync(input.depsRoot).isDirectory() || realpathSync(input.depsRoot) !== deps) throw new Error();
   } catch { return fail("native"); }
   const dependenciesUnchanged = () => {
@@ -412,6 +477,7 @@ export async function probeLaunch(input: LaunchInput): Promise<LaunchCheck> {
     if (!isAbsolute(input.activeCli)) throw new Error();
     active = realpathSync(input.activeCli);
     activeHash = hash(readBounded(active, MAX_BYTES));
+    if (input.deployPin && activeHash !== input.deployPin.activeSha256) throw Error();
     let dir = dirname(active);
     for (;;) {
       try { lstatSync(join(dir, "package.json")); break; }
@@ -423,8 +489,16 @@ export async function probeLaunch(input: LaunchInput): Promise<LaunchCheck> {
     activeFiles = installedFiles(activePackage);
     if (!activeFiles.some(file => join(activePackage, file.path) === active && file.sha256 === activeHash)) throw new Error();
   } catch { return fail("cli"); }
-  const unchanged = () => { try { return JSON.stringify(files) === JSON.stringify(diskFiles(stage)); } catch { return false; } };
+  const unchanged = () => { try { return JSON.stringify(files) === JSON.stringify(diskFiles(stage, !!input.deployPin)); } catch { return false; } };
   const installedUnchanged = () => { try { return JSON.stringify(activeFiles) === JSON.stringify(installedFiles(activePackage)); } catch { return false; } };
+  // Hash once per probe. Recheck the same file before each spawn; a same-uid
+  // replacement between this check and the OS opening Node remains possible.
+  const runtimeIdentity = () => {
+    const stat = lstatSync(node, { bigint: true });
+    if (!stat.isFile() || realpathSync(node) !== node) throw Error();
+    return `${stat.dev}:${stat.ino}:${stat.ctimeNs}`;
+  };
+  let pinnedRuntime: string | undefined;
   const beforeChild = (): LaunchCheck | undefined => {
     try {
       const paths: { path: string; kind: "tree" | "node-dir" | "node-file" }[] = [
@@ -457,15 +531,16 @@ export async function probeLaunch(input: LaunchInput): Promise<LaunchCheck> {
   let home: string;
   try { home = mkdtempSync(join(tmpdir(), "spider-launch-")); } catch { return fail("runtime"); }
   try {
+    if (input.deployPin) clearProbeAcl([home]);
     const global = join(home, "global"), agent = join(home, "agent"); mkdirSync(global); mkdirSync(agent);
     const preload = join(home, "guard.cjs");
     writeFileSync(preload, loadGuard, { mode: 0o600, flag: "wx" });
-    const fixed = [{ path: active, sha256: activeHash }, ...files.map(file => ({ path: join(stage, file.path), sha256: file.sha256 }))];
+    const fixed = [...(input.deployPin ? [] : [{ path: active, sha256: activeHash }]), ...files.map(file => ({ path: join(stage, file.path), sha256: file.sha256 }))];
     const installed = activeFiles.map(file => ({ path: join(activePackage, file.path), sha256: file.sha256 }));
     const discovered = new Map<string, DependencyDigest>();
     let childNumber = 0;
     const failed = (result: { error?: Error; signal: NodeJS.Signals | null; status: number | null }) => !!result.error || !!result.signal || result.status !== 0;
-    const run = (args: string[], stdin?: string, silent = false) => {
+    const run = (args: string[], stdin?: string, silent = false, timeout = 5000) => {
       const refusal = beforeChild(); if (refusal) return { refusal };
       const id = childNumber++, config = join(home, `guard-${id}.json`), output = join(home, `guard-${id}.result`);
       // Staged records take precedence if the installed and staged trees overlap.
@@ -475,7 +550,14 @@ export async function probeLaunch(input: LaunchInput): Promise<LaunchCheck> {
       // these two variables before the requested program starts.
       const env = { PATH: input.path, HOME: home, SPIDER_GLOBAL_ROOT: global, PI_CODING_AGENT_DIR: agent, PI_OFFLINE: "1", PI_SUBAGENT_CHILD: "1", NODE_V8_COVERAGE: undefined,
         NODE_OPTIONS: `--require=${JSON.stringify(preload)}`, SPIDER_PREFLIGHT_GUARD: config };
-      const result = spawnSync(node, args, { cwd: home, env, input: stdin, encoding: "utf8", stdio: silent ? "ignore" : "pipe", timeout: 5000, killSignal: "SIGKILL", maxBuffer: stdin === undefined ? 4096 : 64 * 1024 * 1024 });
+      if (input.deployPin) {
+        if (pinnedRuntime === undefined) {
+          pinnedRuntime = runtimeIdentity();
+          if (node !== input.node || hash(readBounded(node, MAX_BYTES)) !== input.deployPin.nodeSha256) return { refusal: fail("runtime") };
+        }
+        if (runtimeIdentity() !== pinnedRuntime) return { refusal: fail("runtime") };
+      }
+      const result = spawnSync(node, args, { cwd: home, env, input: stdin, encoding: "utf8", stdio: silent ? "ignore" : "pipe", timeout, killSignal: "SIGKILL", maxBuffer: stdin === undefined ? 4096 : 64 * 1024 * 1024 });
       try {
         const report = JSON.parse(readBounded(output, MAX_BYTES).toString("utf8")) as { refused: boolean; records: DependencyDigest[] };
         if (typeof report.refused !== "boolean" || !Array.isArray(report.records) || report.refused) return { refusal: fail("deps-digest") };
@@ -490,15 +572,16 @@ export async function probeLaunch(input: LaunchInput): Promise<LaunchCheck> {
       }
       return { result };
     };
-    const runtimeRun = run(["-e", "process.stdout.write(JSON.stringify([process.execPath,process.versions.node]))"]);
+    const runtimeRun = run(["-e", "process.stdout.write(JSON.stringify([process.execPath,process.versions.node,process.versions.modules]))"]);
     if (runtimeRun.refusal) return runtimeRun.refusal;
     const runtime = runtimeRun.result!;
     try {
       if (failed(runtime)) throw new Error();
-      const [node, version] = JSON.parse(runtime.stdout), [major, minor, patch] = version.split(".").map(Number);
+      const [node, version, abi] = JSON.parse(runtime.stdout), [major, minor, patch] = version.split(".").map(Number);
+      if (input.deployPin && (version !== input.deployPin.nodeVersion || abi !== input.deployPin.abi)) throw Error();
       if (realpathSync(node) !== realpathSync(input.node) || !(major > 22 || major === 22 && (minor > 19 || minor === 19 && patch >= 0))) throw new Error();
     } catch { return fail("runtime"); }
-    const entries = [active, join(stage, "dist/roam/cli.mjs"), ...(input.role === "box" ? [join(stage, "dist/roam/supervisor.mjs")] : [])];
+    const entries = [...(input.deployPin ? [] : [active]), join(stage, "dist/roam/cli.mjs"), ...(input.role === "box" ? [join(stage, "dist/roam/supervisor.mjs")] : [])];
     for (const file of entries) {
       const helpRun = run([file, "--help"], undefined, true);
       if (helpRun.refusal) return helpRun.refusal;
@@ -506,7 +589,7 @@ export async function probeLaunch(input: LaunchInput): Promise<LaunchCheck> {
       if (!unchanged()) return fail("stage-digest");
       if (!installedUnchanged()) return fail("deps-digest");
     }
-    const nativeRun = run(["-e", nativeProbe, stage, deps], JSON.stringify(expectedDeps ?? null));
+    const nativeRun = run(["-e", nativeProbe, stage, deps], JSON.stringify(expectedDeps ?? null), false, NATIVE_PROBE_TIMEOUT_MS);
     if (nativeRun.refusal) return nativeRun.refusal;
     const native = nativeRun.result!;
     if (failed(native)) return fail(native.stdout === "deps-digest" ? "deps-digest" : native.stdout === "vector" ? "vector" : "native");
@@ -520,7 +603,7 @@ export async function probeLaunch(input: LaunchInput): Promise<LaunchCheck> {
       }
       evidence = dependencyManifest([...discovered.values()]);
     } catch { return fail("native"); }
-    if (expectedDeps && JSON.stringify(expectedDeps) !== JSON.stringify(evidence)) return fail("deps-digest");
+    if (expectedDeps && !input.deployPin && JSON.stringify(expectedDeps) !== JSON.stringify(evidence)) return fail("deps-digest");
     if (!unchanged()) return fail("stage-digest");
     if (!installedUnchanged()) return fail("deps-digest");
     return { ok: true, files, deps: evidence };

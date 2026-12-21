@@ -698,6 +698,10 @@ export interface IntercomAccentOptions {
   /** The host defers delivery until Pi can start a turn again. */
   compacting?(): boolean;
   expireDeferred?(id: string): void;
+  /** Whether the host may accept a new inbound message now. */
+  inboundAllowed?(): boolean;
+  /** Whether an already admitted turn may receive its pending reply. */
+  inboundReplyAllowed?(): boolean;
   accent?(ctx: ExtensionContext): string | undefined;
   onPeerSession?(session: SessionInfo): void;
 }
@@ -860,7 +864,11 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
       accentOptions?.expireDeferred?.(message.id);
       pi.appendEntry("intercom_expired", { messageId: message.id, sessionId: currentSessionId, activationEpoch, timestamp: Date.now() });
       recordReceipt({ messageId: message.id, status: "expired", timestamp: Date.now(), detail: "Question expired before injection." });
-      pi.sendMessage({ customType: "intercom_notice", content: `Question ${message.id} expired before injection.`, display: true, details: { messageId: message.id, status: "expired" } }, { triggerTurn: false });
+      try {
+        pi.sendMessage({ customType: "intercom_notice", content: `Question ${message.id} expired before injection.`, display: true, details: { messageId: message.id, status: "expired" } }, { triggerTurn: false });
+      } catch (error) {
+        if (!error || typeof error !== "object" || !("code" in error) || error.code !== "SPIDER_ADMISSION_CLOSED") throw error;
+      }
     }, Math.max(0, end - Date.now()));
     timer.unref?.(); incomingDeadlines.set(message.id, timer);
   }
@@ -1669,6 +1677,16 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
     const messageGeneration = runtimeGeneration;
     const liveContext = getLiveContext(ctx, messageGeneration);
     if (!liveContext) {
+      return;
+    }
+    const matchingReply = !!replyWaiter && message.replyTo === replyWaiter.replyTo &&
+      sameAddress(sessionAddress(from, getIntercomScopeId() ?? null), replyWaiter.from);
+    let admitted = false;
+    try {
+      admitted = (accentOptions?.inboundAllowed?.() ?? true) || (matchingReply && accentOptions?.inboundReplyAllowed?.() === true);
+    } catch { /* Fail closed if admission is unavailable. */ }
+    if (!admitted) {
+      emitMessageReceipt(message.id, "unknown", "Session admission is closed.");
       return;
     }
     if (historyMode === "unknown") {

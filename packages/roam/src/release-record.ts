@@ -8,6 +8,11 @@ export async function recordRelease(root: string, sha256: string, bytes: Buffer)
   const entry = spawnSync("tar", ["-xOzf", "-", "package/dist/extension.js"],
     { input: bytes, encoding: "utf8", timeout: 15_000, maxBuffer: 16 * 1024 * 1024 });
   const header = entry.status === 0 ? entry.stdout.slice(0, 16384) : "";
+  await recordParsedRelease(root, sha256, header);
+}
+
+/** Persist an identity already checked against the pinned archive bytes. */
+export async function recordParsedRelease(root: string, sha256: string, header: string): Promise<void> {
   const build = parseBuildId(header);
   const commits = [...header.matchAll(/^\/\/ SPIDER_BUILD_COMMIT=([^\r\n]*)$/gm)].map(match => match[1]);
   if (!build || build.sha === "unknown" || commits.length > 1 ||

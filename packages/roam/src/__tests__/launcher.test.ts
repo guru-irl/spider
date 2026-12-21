@@ -755,3 +755,15 @@ it("observes the actual local fake-hc process through the production adapter", a
     expect(calls[2].args).not.toContain("--on");
   } finally { await hc?.dispose(); await new Promise<void>(ok => server.close(() => ok())); }
 }, 5000);
+
+it('ordinary hc transport refuses a launch file it cannot forward to the terminal', async () => {
+  let calls = 0;
+  const local = launcher.createLocalExactHc({ coreId: async () => 'core-1', invoke: async () => ({}),
+    async invokeTracked() { calls++; return { address: 't1' }; } });
+  const request: PiSpawnRequest = { sessionId: 'session-1' as SessionId, sessionFile: '/fixture/session.jsonl', cwd: '/fixture',
+    environment: { agentDirectory: '/fixture', extensionArguments: [] }, argv: ['/fixture/pi', '--session', '/fixture/session.jsonl'],
+    env: { SPIDER_DEPLOY_LAUNCH_FILE: '/fixture/launch.token' },
+    terminal: { background: true, noNotify: true, outliveParent: true, parent: null, labels: {} } };
+  await expect(local.run(request, { started() {}, exited() {} })).rejects.toMatchObject({ code: 'launch-environment-invalid' });
+  expect(calls).toBe(0);
+});

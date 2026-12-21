@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { onTestFinished } from "vitest";
@@ -73,15 +73,21 @@ export function nativeInput(hasTodo: boolean): FixtureInput {
 }
 
 /** Creates real archived v14 exchange files, then binds them to synthetic local projects. */
-export function roamingInput(mode: "first" | "empty" | "unhomed" | "memory" | "globalOnly" | "globalOnlySynced" | "globalOnlyMemory" | "repoOnly" | "moved" | "mixed-runs" | "boxMove" | "returned" | "undo-return" | "late" | "lateSession" | "mixed" | "undone" | "revisit" | "revisit-return", adopted = false, legacyEpoch = 1): FixtureInput {
+export function roamingInput(mode: "first" | "empty" | "unhomed" | "memory" | "globalOnly" | "globalOnlySynced" | "globalOnlyMemory" | "repoOnly" | "moved" | "mixed-runs" | "boxMove" | "returned" | "undo-return" | "late" | "lateSession" | "mixed" | "undone" | "revisit" | "revisit-return", adopted = false, legacyEpoch = 1, seed?: readonly ArchiveFile[]): FixtureInput {
   const archive = process.env.LEDGER_V14_SOURCE;
-  if (!archive) throw new Error("LEDGER_V14_SOURCE is required for the archived fixture");
+  if (!seed && !archive) throw new Error("LEDGER_V14_SOURCE is required for the archived fixture");
+  if (seed && (!(["first", "unhomed"].includes(mode)) || adopted || legacyEpoch !== 1)) throw new Error("Unsupported archived seed");
   const root = caseDirectory(), control = join(root, "control"), exchange = join(root, "exchange");
   mkdirSync(control); mkdirSync(exchange);
-  const child = spawnSync(process.execPath, [fixtureScript, archive, exchange, ["first", "empty", "unhomed"].includes(mode) ? "exchange" : mode, "presync", ...(adopted ? ["adopted", String(legacyEpoch)] : [])], { encoding: "utf8" });
-  if (child.error) throw child.error;
-  assert.equal(child.status, 0, child.stderr);
-  const files = JSON.parse(child.stdout) as ArchiveFile[];
+  let files: readonly ArchiveFile[];
+  if (seed) files = seed;
+  else {
+    if (!archive) throw new Error("LEDGER_V14_SOURCE is required for the archived fixture");
+    const child = spawnSync(process.execPath, [fixtureScript, archive, exchange, ["first", "empty", "unhomed"].includes(mode) ? "exchange" : mode, "presync", ...(adopted ? ["adopted", String(legacyEpoch)] : [])], { encoding: "utf8" });
+    if (child.error) throw child.error;
+    assert.equal(child.status, 0, child.stderr);
+    files = JSON.parse(child.stdout) as ArchiveFile[];
+  }
   const moving = ["moved", "mixed-runs", "boxMove", "returned", "undo-return", "late", "lateSession", "mixed", "undone", "revisit", "revisit-return"].includes(mode);
   assert.equal(files.length, mode === "repoOnly" ? 9 : mode === "boxMove" ? 6 : moving ? 4 : mode.startsWith("globalOnly") ? 11 : 10);
   const sources: SourceList[] = [], workFiles: string[] = [];
@@ -95,6 +101,7 @@ export function roamingInput(mode: "first" | "empty" | "unhomed" | "memory" | "g
     mkdirSync(globalRoot, { recursive: true }); mkdirSync(join(project, ".spider"), { recursive: true });
     const globalFile = join(globalRoot, "spider.db");
     copyFileSync(sourceFile("global"), globalFile);
+    if (seed) chmodSync(globalFile, 0o600);
     originalMachine(globalRoot, machine);
     const roam = join(globalRoot, "roam");
     writeFileSync(join(roam, "config.json"), JSON.stringify({ enabled: true, role: machine === HUB ? "hub" : "box",
@@ -109,6 +116,7 @@ export function roamingInput(mode: "first" | "empty" | "unhomed" | "memory" | "g
     const workFile = privatePair ? replicaPath(global, WORK_KEY) : join(project, ".spider", "project.db");
     if (privatePair) mkdirSync(join(roam, "stores"), { mode: 0o700 });
     copyFileSync(sourceFile(mode === "empty" ? "empty" : "first"), workFile);
+    if (seed) chmodSync(workFile, 0o600);
     const repoFile = mode === "repoOnly" ? join(project, ".spider", "repo.db")
       : putRepo(project, machine, privatePair ? replicaPath(global, REPO_KEY) : undefined);
     if (mode === "repoOnly") copyFileSync(sourceFile("repo"), repoFile);

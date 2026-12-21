@@ -23,9 +23,9 @@ export function processStartIdentity(pid: number): string | null {
       if (fields[0] === 'Z') return null;
       if (fields[19]) return `linux:${fields[19]}`;
     } else if (process.platform !== 'win32') {
-      const state = execFileSync('ps', ['-p', String(pid), '-o', 'stat='], { encoding: 'utf8', timeout: 1000 }).trim();
+      const state = execFileSync('/bin/ps', ['-p', String(pid), '-o', 'stat='], { encoding: 'utf8', timeout: 1000 }).trim();
       if (state.startsWith('Z')) return null;
-      const start = execFileSync('ps', ['-p', String(pid), '-o', 'lstart='], { encoding: 'utf8', timeout: 1000, env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' } }).trim();
+      const start = execFileSync('/bin/ps', ['-p', String(pid), '-o', 'lstart='], { encoding: 'utf8', timeout: 1000, env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' } }).trim();
       if (start) return `posix:${start}`;
     }
   } catch (error) {
@@ -44,7 +44,7 @@ async function asyncProcessStartIdentity(pid: number): Promise<string | null> {
       if (fields[0] === 'Z') return null;
       if (fields[19]) return `linux:${fields[19]}`;
     } else if (process.platform !== 'win32') {
-      const { stdout } = await runPs('ps', ['-p', String(pid), '-o', 'stat=', '-o', 'lstart='], { encoding: 'utf8', timeout: 2000, env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' } });
+      const { stdout } = await runPs('/bin/ps', ['-p', String(pid), '-o', 'stat=', '-o', 'lstart='], { encoding: 'utf8', timeout: 2000, env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' } });
       const line = stdout.trim(), boundary = line.search(/\s/);
       if (line.startsWith('Z')) return null;
       if (boundary >= 0 && line.slice(boundary).trim()) return `posix:${line.slice(boundary).trim()}`;

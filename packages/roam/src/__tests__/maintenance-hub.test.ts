@@ -14,6 +14,7 @@ function fixture(): string {
   mkdirSync(scratch, { recursive: true });
   const root = mkdtempSync(join(scratch, "maintenance-hub-"));
   mkdirSync(join(root, "roam"), { mode: 0o700 });
+  writeFileSync(join(root, "roam", "config.json"), "{}", { mode: 0o600 });
   onTestFinished(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); rmSync(root, { recursive: true, force: true }); });
   vi.spyOn(processIdentity, "processStartTime").mockReturnValue("fixture-start");
   vi.spyOn(process, "kill").mockImplementation(() => true);
@@ -136,6 +137,8 @@ it.each(["hub", "hub-v0"])("holds %s on a corrupt maintenance marker", async com
   let starts = 0;
   const start = async () => { starts++; return { stop: async () => {} }; };
   vi.spyOn(productionHub, "startProductionHub").mockImplementation(start as typeof productionHub.startProductionHub);
-  expect(await main(["roam", command], { out() {}, err() {} }, { v0: { hub: start } })).toBe(1);
+  const pending = main(["roam", command], { out() {}, err() {} }, { v0: { hub: start } });
+  setImmediate(() => process.emit("SIGTERM"));
+  expect(await pending).toBe(0);
   expect(starts).toBe(0);
 });

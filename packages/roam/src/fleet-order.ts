@@ -1,104 +1,67 @@
-import { createHash } from "node:crypto";
 import type { MachineId } from "@spider/db-core/roam/types";
-import type { FleetRun, Home, RunId, Step, TargetState } from "./fleet-record";
+import { actionId } from "./deploy-wire";
+import { presenceBuild, eligible, type Digest, type FleetRun, type Home, type Step, type TargetState } from "./fleet-record";
 
 export type HomeObservation = Home;
-export type Action = { target: MachineId; session?: string; operationId: RunId; step: Step };
+export type Action = {target:MachineId;session?:string;operationId:Digest;step:Step};
 
-const steps: readonly Step[] = ["preflight", "backup", "delivery", "pause", "stop", "install", "verify", "resume", "adoption"];
-
-// Stable across replanning the same revision, but distinct across targets and sessions.
-function operationId(run: FleetRun, target: MachineId, step: Step, session?: string): RunId {
-  const bytes = createHash("sha256").update(JSON.stringify([run.spec.run, run.revision, target, step, session ?? null])).digest().subarray(0, 16);
-  bytes[6] = (bytes[6] & 15) | 0x40;
-  bytes[8] = (bytes[8] & 63) | 0x80;
-  const hex = bytes.toString("hex");
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+function ready(run:FleetRun,site:TargetState,home:Home,current:Home,step:Step):boolean {
+  if (!home.owner) return false;
+  const same = current.owner?.pid === home.owner.pid && current.owner.birth === home.owner.birth && current.build === home.build;
+  if (["preflight","stage","pause","stop"].includes(step)) return same;
+  if (site.abort && !site.abort.affected.includes(home.sessionId)) return same;
+  const started = site.history.some(e => e.intent.step === "restart" && e.intent.session === home.sessionId && e.result?.kind === "success");
+  if (!started) return current.owner === null;
+  return current.owner !== null && current.owner.birth !== home.owner.birth &&
+    current.build === (site.abort ? home.build : presenceBuild(run.spec.build));
 }
 
-function sameOwner(a: Home["owner"], b: Home["owner"]): boolean {
-  return a === null ? b === null : b !== null && a.pid === b.pid && a.birth === b.birth;
+export function nextActions(run:FleetRun,observed:readonly Home[],now:number):readonly Action[] {
+  const spec = run.spec;
+  if (spec.version !== 2) return [];
+  return scheduledActions(run,observed,now,site => eligible(spec,run.targets,site));
 }
 
-// F normally supplies a validated history. Refuse an inconsistent snapshot rather
-// than turning an unresolved or failed operation into another effect.
-function completed(target: TargetState, homes: readonly Home[]): Set<string> | null {
-  let phase = 0;
-  const adopted = new Set<string>();
-  for (const entry of target.history) {
-    const { intent, result } = entry;
-    if (intent.target !== target.target || intent.step !== steps[phase] || (result?.kind !== "success" && result?.kind !== "unpublished")) return null;
-    if (intent.step === "adoption") {
-      if (homes.length ? !intent.session || !homes.some(h => h.sessionId === intent.session) || adopted.has(intent.session) : intent.session !== undefined) return null;
-      if (result.kind === "success" && intent.session) adopted.add(intent.session);
-    } else {
-      if (intent.session !== undefined) return null;
-      if (result.kind === "success") phase++;
-    }
-  }
-  return target.next === steps[phase] ? adopted : null;
-}
-
-export function nextActions(run: FleetRun, observed: readonly HomeObservation[], now: number): readonly Action[] {
-  if (!Number.isSafeInteger(now) || now < run.spec.readyAt || now < run.lastAt ||
-      run.deadline !== run.spec.readyAt + 600000 || now >= run.deadline) return [];
+export function scheduledActions(run:FleetRun,observed:readonly Home[],now:number,
+  select:(site:TargetState)=>Pick<Action,"step"|"session">|undefined):readonly Action[] {
+  if (!Number.isSafeInteger(now) || now < run.spec.readyAt || now < run.lastAt || run.deadline !== run.spec.readyAt+600000 ||
+    (run.outcome !== "active" && run.outcome !== "blocked")) return [];
   const machines = new Set(run.spec.machines);
-  if (machines.size !== run.spec.machines.length || run.targets.length !== machines.size ||
-      new Set(run.targets.map(t => t.target)).size !== machines.size ||
-      run.targets.some(t => !machines.has(t.target)) || observed.length !== run.spec.homes.length) return [];
-
-  const original = new Map<string, Home>();
-  for (const home of run.spec.homes) {
-    if (!machines.has(home.machine) || original.has(home.sessionId)) return [];
-    original.set(home.sessionId, home);
-  }
-  const census = new Map<string, HomeObservation>();
-  const owners = new Set<string>();
+  if (machines.size !== run.spec.machines.length || run.targets.length !== machines.size || !machines.has(run.spec.hub) ||
+    new Set(run.targets.map(t => t.target)).size !== machines.size || run.targets.some(t => !machines.has(t.target))) return [];
+  const original = new Map(run.spec.homes.map(h => [h.sessionId,h]));
+  if (original.size !== run.spec.homes.length || run.spec.homes.some(h => !machines.has(h.machine))) return [];
+  const census = new Map<string,Home>(), owners = new Set<string>(), unsafe = new Set<MachineId>();
   for (const home of observed) {
-    const expected = original.get(home.sessionId);
-    if (!expected || census.has(home.sessionId) || home.machine !== expected.machine ||
-        home.epoch !== expected.epoch || home.role !== expected.role) return [];
+    const saved = original.get(home.sessionId);
+    if (!machines.has(home.machine)) return [];
+    if (!saved || census.has(home.sessionId) || saved.machine !== home.machine || saved.epoch !== home.epoch || saved.role !== home.role) {
+      unsafe.add(home.machine);
+      if (saved) unsafe.add(saved.machine);
+    }
     if (home.owner) {
-      const key = JSON.stringify([home.machine, home.owner.pid, home.owner.birth]);
-      if (owners.has(key)) return [];
+      const key = `${home.machine}:${home.owner.pid}`;
+      if (owners.has(key)) unsafe.add(home.machine);
       owners.add(key);
     }
-    census.set(home.sessionId, home);
+    census.set(home.sessionId,home);
   }
+  for (const h of original.values()) if (!census.has(h.sessionId)) unsafe.add(h.machine);
+  if (unsafe.size && run.targets.some(t => !t.history.some(e => e.intent.step === "stage" && e.result?.kind === "success"))) return [];
 
-  const actions: Action[] = [];
-  for (const target of run.targets) {
-    if (target.next === "done" || target.next === "hold" || target.next === "observe") continue;
-    const ownHomes = run.spec.homes.filter(h => h.machine === target.target);
-    const adopted = completed(target, ownHomes);
-    if (!adopted) continue;
-    const step = target.next;
-    const phase = steps.indexOf(step);
-    if (phase <= steps.indexOf("stop")) {
-      if (ownHomes.some(h => {
-        const current = census.get(h.sessionId)!;
-        return !sameOwner(h.owner, current.owner) || h.build !== current.build;
-      })) continue;
-    } else if (phase < steps.indexOf("adoption")) {
-      if (ownHomes.some(h => census.get(h.sessionId)!.owner !== null)) continue;
-    }
-
-    let session: string | undefined;
-    if (step === "adoption") {
-      if (ownHomes.some(h => {
-        const current = census.get(h.sessionId)!;
-        return !current.owner || current.build !== run.spec.build;
-      })) continue;
-      if (ownHomes.length) {
-        const pending = ownHomes.filter(h => !adopted.has(h.sessionId));
-        const chosen = pending.find(h => h.role !== "controller") ?? pending[0];
-        if (!chosen || (chosen.role === "controller" &&
-            (pending.length !== 1 || run.targets.some(t => t.target !== target.target && t.next !== "done")))) continue;
-        session = chosen.sessionId;
-      }
-    }
-    actions.push({ target: target.target, ...(session === undefined ? {} : { session }),
-      operationId: operationId(run, target.target, step, session), step });
+  const actions:Action[] = [];
+  for (const site of run.targets) {
+    if (unsafe.has(site.target)) continue;
+    const unit = select(site);
+    if (!unit || run.spec.homes.some(h => {
+      if (h.machine !== site.target) return false;
+      const current = census.get(h.sessionId)!;
+      if (run.spec.version === 3 && unit.step === "stop" && site.history.some(e =>
+        e.intent.step === "stop" && e.intent.session === h.sessionId && e.result?.kind === "success")) return current.owner !== null;
+      return !ready(run,site,h,current,unit.step);
+    })) continue;
+    const operationId = actionId(run.spec.run,site.target,unit.step,run.specSha256,site.history.length);
+    actions.push({target:site.target,...unit,operationId});
   }
   return actions;
 }

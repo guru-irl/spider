@@ -33,7 +33,7 @@ export type HubJoin={
   };
   /** Each new worker process independently opens its enrolled local authority. */
   site(site:Site,run:string):Omit<SiteBindings,'ports'>;
-  currentDocuments:CurrentDocuments;
+  currentDocuments?:CurrentDocuments;
   plugin(owner:OwnerDeployment,trial:TrialHeader&ComposedTrial):Promise<Omit<JournalTrialPorts,'preparation'|'delivery'> & {
     phases:ReadonlyMap<Phase,Provider>;
     adapters(member:ComposedSite):SiteAdapters;
@@ -52,7 +52,8 @@ export function installHubJoin(ports:HubJoin|HubStartup):void {
   const join='owner' in ports?ports.join:ports;
   if ('owner' in ports) requireHub(typeof ports.owner==='function','join-invalid');
   if (join) {
-    requireHub([join.site,join.currentDocuments,join.plugin,join.ready].every(f=>typeof f==='function'),'join-invalid');
+    requireHub([join.site,join.plugin,join.ready].every(f=>typeof f==='function') &&
+      (join.currentDocuments===undefined || typeof join.currentDocuments==='function'),'join-invalid');
     joined=Object.freeze({...join});
   }
   if ('owner' in ports) ownerPorts=ports.owner;
@@ -109,6 +110,7 @@ export function hubOwner(root:string,ports:HubJoin):TrialOwnerIO {
       requireHub(hub && hub.root===root && spec.stages && spec.snapshots && facts,'owner-authority');
       documents=snapshotDocuments(root,owner,header,async(site,log)=>{
         const proof=workerEvidence(hub,site,log);
+        if(!ports.currentDocuments)return {'journal-evidence':proof};
         const extra=await ports.currentDocuments(site,structuredClone(log));
         requireHub(!Object.hasOwn(extra,'journal-evidence'),'delivery-conflict');
         return {...extra,'journal-evidence':proof};

@@ -23,4 +23,11 @@ test('real CLI startup installs both the worker and the owner and refuses an unv
   const ports=installedOwner(root);
   expect(ports.trial?.pipeline).toBeTypeOf('function');
   await expect(ports.prepareOwner!('trial')).rejects.toThrow('trial-hub-identity-unverified');
+  const peers=Array.from({length:7},(_,i)=>({machineId:`00000000-0000-4000-8000-00000000000${i+1}`,
+    alias:`peer-${i}`,node:'/node',pi:'/pi',cli:'/cli',core:'/core',globalRoot:'/root'}));
+  const config={machineId:run,hubMachineId:run,enabled:true,role:'hub',coreUnit:'test.service',peers};
+  writeFileSync(join(root,'roam/config.json'),JSON.stringify(config),{mode:0o600});
+  writeFileSync(join(root,'roam/machine.json'),JSON.stringify({machineId:run}),{mode:0o600});
+  await expect(ports.prepareOwner!('trial')).resolves.toBeUndefined();
+  await expect(ports.prepareOwner!('migration')).rejects.toThrow('apply-bindings-missing');
 });

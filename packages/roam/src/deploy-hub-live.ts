@@ -1,3 +1,5 @@
+import {physicalJoin,checkHubIdentity} from './deploy-production';
+import type {LaunchInventory} from './deploy-launch-system';
 import {checkTriggerSupport} from './deploy-site-triggers';
 import {checkMacSwitch} from './deploy-mac-switch';
 import {dirname} from 'node:path';
@@ -36,6 +38,7 @@ async function checkLocal(root:string,file:string,migration:MigrationApproval) {
     if(hub.legacy)checkMacSwitch({root,agentDir:dirname(dirname(hub.shim!.path))},hub.macSwitch);
     const admission=await readAdmission(root);
     if (!deployEnrolled(root) || admission.state!=="valid" || admission.mode!=="normal") throw Error("trial-admission-unavailable");
+    checkHubIdentity(root,approval.hub);
   });
   return release;
 }
@@ -61,4 +64,9 @@ const owner:HubStartup["owner"]=root=>({
   checkLaunch,launchDeploy,bindOwner,ownerOperation,ownDeploy,
 });
 
-installHubJoin({owner});
+let registered:LaunchInventory|undefined;
+export function registerDeploy(inventory:LaunchInventory):void {
+  if(registered===inventory)return;
+  installHubJoin({owner,join:physicalJoin(inventory)});
+  registered=inventory;
+}

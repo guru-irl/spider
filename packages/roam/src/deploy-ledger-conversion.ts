@@ -7,7 +7,7 @@ import type {HomeProof} from '@spider/db-core/roam/upgrade-contracts';
 import {applyTrial} from './deploy-approve';
 import {confirmPlan,decisionFiles,verifyDecision} from './deploy-apply-decision';
 import type {ComposedSite,OwnerDeployment} from './deploy-compose';
-import {settleDispatchedChild,type Driver,type Migration} from './deploy-driver';
+import {settleDispatchedChild,type Driver,type OwnerMigration} from './deploy-driver';
 import {createLedgerApply,type ApplyPorts,type WriteInputs} from './deploy-ledger-apply';
 import {ForwardOnly,type ApplyIntent} from './deploy-ledger-intent';
 import {completedUnit,readBound} from './deploy-ledger-receipts';
@@ -87,7 +87,7 @@ function writeDocument(job:Parameters<ApplyPorts['prepare']>[2],plan:Ref):WriteI
 }
 
 export function bindConversion(root:string,owner:OwnerDeployment,sites:Sites,record:MigrationJournal,journal:DriverJournal,
-    preparation:Migration,io:ConversionIO):Migration {
+    preparation:OwnerMigration,io:ConversionIO):OwnerMigration {
   const required:DbVerb[]=['db:distribute','db:repeat','db:preflight','db:apply','db:export','db:proof','db:committed'];
   const providers=new Map(preparation.providers);
   for (const verb of required) {

@@ -55,7 +55,10 @@ export type SitePipeline = {
   authorizeAbort?(run: FleetRun, failed: Entry, request: Request | null): Promise<import("./deploy-abort-driver").AbortGuard | null>;
   restoreInputs?(run: FleetRun, failed: Entry, action: Action): Promise<string>;
 };
-type MigrationBinding = { migration: Migration; cut: Cut; journal: MigrationJournal };
+// Physical legacy hooks belong to the authenticated site worker, not to
+// the owner that schedules child requests across machines.
+export type OwnerMigration = Omit<Migration,'preflight'|'fence'|'restoreShim'>;
+type MigrationBinding = { migration: OwnerMigration; cut: Cut; journal: MigrationJournal };
 export type DriverPorts = (MigrationBinding | { migration?: never; cut?: never; journal?: never }) & {
   providers: ReadonlyMap<Phase, Provider>;
   sites: ReadonlyMap<MachineId, SitePipeline>;

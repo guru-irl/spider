@@ -113,20 +113,30 @@ export function verifyLedgerReleases(expected:LedgerExpectations,readers:LedgerR
   requireReady(verified);
 }
 
-export type HubCuts=ReadonlyMap<StoreKey,StoreCut>;
-export function confirmedHubCuts(files:readonly CheckedFile[],hub:MachineId):HubCuts {
-  const cuts=new Map<StoreKey,StoreCut>();
-  for(const file of files)if(file.machine===hub){
-    const cut=checkedHubCut(file,hub);
-    requireReady(!cuts.has(cut.key));cuts.set(cut.key,cut);
+type StorePrefixes = { hub: StoreCut; homes: readonly StoreCut[] };
+export type HubCuts = ReadonlyMap<StoreKey, StorePrefixes>;
+export function confirmedHubCuts(files: readonly CheckedFile[], hub: MachineId): HubCuts {
+  const cuts = new Map<StoreKey, StorePrefixes>();
+  for (const file of files) if (file.machine === hub) {
+    const cut = checkedHubCut(file, hub), homes = new Map<MachineId, StoreCut>();
+    requireReady(!cuts.has(cut.key));
+    for (const root of file.roots) {
+      requireReady(root.kind !== "native" && root.home.key === cut.key);
+      const prior = homes.get(root.home.machine);
+      requireReady(!prior || isDeepStrictEqual(prior, root.home));
+      homes.set(root.home.machine, root.home);
+    }
+    cuts.set(cut.key, { hub: cut, homes: [...homes.values()].sort((a, b) => a.machine < b.machine ? -1 : a.machine > b.machine ? 1 : 0) });
   }
   return cuts;
 }
 
-/** Even a box with no seed roots acknowledges the confirmed hub prefix. */
-export function readLedgerAck(db:Db,key:StoreKey,machine:MachineId,cuts:HubCuts):StoreAck|undefined {
-  const cut=cuts.get(key),ack=readAck(db,key,machine);
-  if(!cut || cut.key!==key || ack && machine!==cut.machine && !isDeepStrictEqual(ack.cuts,[cut]))throw Error('ledger-ack-cut');
+/** The hub receives each original home stream once. A box receives only
+ * the hub stream, even for an empty store or its own original home. */
+export function readLedgerAck(db: Db, key: StoreKey, machine: MachineId, cuts: HubCuts): StoreAck | undefined {
+  const expected = cuts.get(key), ack = readAck(db, key, machine);
+  if (!expected || expected.hub.key !== key || ack && !isDeepStrictEqual(ack.cuts,
+      machine === expected.hub.machine ? expected.homes : [expected.hub])) throw Error("ledger-ack-cut");
   return ack;
 }
 

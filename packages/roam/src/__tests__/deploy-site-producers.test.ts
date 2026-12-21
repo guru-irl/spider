@@ -125,6 +125,7 @@ test.for(['hub','box'] as const)('draft and snapshot pin the v14 %s without a ne
     vi.stubEnv('HOME',home);ctx.onTestFinished(()=>{vi.unstubAllEnvs();});
     mkdirSync(dirname(installed),{mode:0o700,recursive:true});renameSync(f.pkg,installed);
     writeFileSync(f.loader,extensionShim(join(installed,'dist/extension.js')));
+    for(const name of ['.git','.spider'])mkdirSync(join(installed,name),{mode:0o700});
   }
   const tree=role==='hub'?installed:dirname(dirname(dirname(installed)));
   const paths=nativeClosureRelPaths(platform,process.arch);
@@ -146,6 +147,13 @@ test.for(['hub','box'] as const)('draft and snapshot pin the v14 %s without a ne
   const {pin}=await producers.observeInstalled(site,base,run);
   expect(pin).toMatchObject({packageDir:installed,treeSha256:draft.legacy!.treeSha256});
   expect(pin).not.toHaveProperty('publishedSha256');
+  if(role==='hub'){
+    writeFileSync(join(installed,'.spider/live.db'),'SQLite format 3\0');
+    expect((await producers.observeInstalled(site,base,run)).pin).toEqual(pin);
+    writeFileSync(join(installed,'unlisted'),'unapproved',{mode:0o600});
+    expect((await producers.observeInstalled(site,base,run)).pin.treeSha256).not.toBe(pin.treeSha256);
+    fs.unlinkSync(join(installed,'unlisted'));
+  }
   const approved={path:f.loader,sha256:sha(readFileSync(f.loader))};
   await expect(producers.observeShimMode(site,pin,f.loader,approved)).resolves.toMatchObject({mode:'active'});
   await expect(readPublishedRecord(site)).rejects.toThrow();

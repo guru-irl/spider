@@ -1,11 +1,11 @@
 import {applyFixture} from './deploy-migration-install-fixture';
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { lstatSync, readlinkSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { expect, it, onTestFinished } from "vitest";
+import { expect, it, onTestFinished, vi } from "vitest";
 import { createMacDriver, publishVerifiedPeer, readVerifiedPeer, verifyMacStableConfig, type MacDriverPorts } from "../deploy-mac-driver";
 import { type InstallInputs, type InstallRef, type PublicationDriver, type ReplacementPorts } from "../deploy-box";
-import { observeMacReplacements, publishMac, type PriorTree } from "../deploy-mac";
+import { legacyMacTree, observeMacReplacements, publishMac, type PriorTree } from "../deploy-mac";
 import { localPublicationRecord, publicationMarkerBytes, publicationRecordBytes, publishedMarkerPath, publishedRecord, verifyPublicationRecordAt } from "../deploy-publication-record";
 import { hubServiceLabel } from "../launchd";
 import { canonicalJson, type Job, type Request, type Site, type Stage } from "../deploy-wire";
@@ -26,29 +26,32 @@ function fileRef(name: string, sha256 = worker): InstallRef {
 function shim(bundle: string, revision: string) {
   return Buffer.from(`// spider STABLE shim, generated from scripts/extension-shim.mjs.\n// spider sqlite-addon-guard:v2\n// ${revision}\n  const bundle = ${JSON.stringify(bundle)};\n`);
 }
-async function fixture(crashOrdinal: number, failPeer?: string, splitPeer?: string) {
+async function fixture(crashOrdinal: number, failPeer?: string, splitPeer?: string, legacy=false) {
   const root = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, "mac-publication-")), fake = deployFakes();
   const site: Site = { ...fake.site, role: "hub", root, agentDir: join(root, "agent"), runDir: join(root, "roam/deploy/runs") };
-  const parent = join(root, "package"), current = join(parent, "spider"), previous = join(parent, `.spider-prev-${oldSha}`),
+  if(legacy){vi.stubEnv('HOME',root);onTestFinished(()=>vi.unstubAllEnvs());}
+  const parent = legacy?join(root,'.local/share'):join(root, "package"), current = join(parent, "spider"), previous = join(parent, `.spider-prev-${oldSha}`),
     sibling = join(parent, `.spider-${newSha}`), managerDirectory = join(root, "manager"), cliLink = join(root, "bin/spider");
   for (const dir of [join(current, "dist/roam"), managerDirectory, join(root, "bin"), join(site.agentDir, "extensions"), join(root, "roam/deploy")]) mkdirSync(dir, { recursive: true, mode: 0o700 });
   const oldPackage = Buffer.from("old package"), oldCli = Buffer.from("old cli");
   writeFileSync(join(current, "package.json"), oldPackage, { mode: 0o600 }); writeFileSync(join(current, "dist/roam/cli.mjs"), oldCli, { mode: 0o600 });
   const oldRecord = approved(oldSha, site.machine), newRecord = approved(newSha, site.machine);
+  if(!legacy){
   const recordIO = localPublicationRecord("record", current, oldRecord), oldStep = await recordIO.prepare("record", null, hash(oldRecord));
   try { oldStep.commit(); } finally { oldStep.abort(); }
+  }
   onTestFinished(() => {
     for (const path of [join(current, ".spider-deploy"), join(previous, ".spider-deploy"), join(sibling, ".spider-deploy")]) if (existsSync(path)) chmodSync(path, 0o700);
     rmSync(root, { recursive: true, force: true });
   });
-  const priorTree: PriorTree = { version: 1, entries: [
+  const priorTree: PriorTree | ReturnType<typeof legacyMacTree> = legacy?legacyMacTree(current):{ version: 1, entries: [
     { path: ".spider-deploy/published.json", kind: "file", sha256: hash(oldRecord), mode: 0o400, exec: false },
     { path: "dist/roam/cli.mjs", kind: "file", sha256: hash(oldCli), mode: 0o600, exec: false },
     { path: "package.json", kind: "file", sha256: hash(oldPackage), mode: 0o600, exec: false },
   ] };
-  const treeSha = hash(enc(priorTree)), bundle = join(current, "dist/extension.js"), oldShim = shim(bundle, "old"), newShim = shim(bundle, "new");
+  const treeSha = hash(enc(priorTree)), bundle = join(current, "dist/extension.js"), oldShim = shim(bundle, "old"), newShim = shim(legacy?join(sibling,"dist/extension.js"):bundle, "new");
   writeFileSync(join(site.agentDir, "extensions/spider.ts"), oldShim, { mode: 0o600 });
-  const marker = publishedMarkerPath(site), oldMarker = publicationMarkerBytes(site, current, oldRecord); writeFileSync(marker, oldMarker, { mode: 0o600 });
+  const marker = publishedMarkerPath(site), oldMarker = publicationMarkerBytes(site, current, oldRecord); if(!legacy)writeFileSync(marker, oldMarker, { mode: 0o600 });
   const linkTarget = join(current, "dist/roam/cli.mjs"); symlinkSync(linkTarget, cliLink);
   const label = hubServiceLabel(root, "v0"), unitPath = join(managerDirectory, `${label}.plist`), oldNode = "/old/node", newNode = "/new/node";
   const oldUnit = `<plist><dict><key>Label</key><string>${label}</string><key>ProgramArguments</key><array><string>${oldNode}</string><string>${linkTarget}</string><string>roam</string><string>hub-v0</string></array><key>SPIDER_GLOBAL_ROOT</key><string>${root}</string></dict></plist>\n`;
@@ -63,7 +66,7 @@ async function fixture(crashOrdinal: number, failPeer?: string, splitPeer?: stri
     approval: fileRef("approval.json"), manifest: fileRef("manifest.json"), platforms: fileRef("platforms.json"), roster: fileRef("roster.json"),
     inhibition: { prior: fileRef("external.json"), journal: fileRef("journal.json") }, strictness: "compatible",
     route: { socket: "/site/core.sock", coreId: "core" }, shimSha256: hash(newShim),
-    before: { unit: job.definitionSha256, shim: hash(oldShim), launcher: null, link: hash(Buffer.from(linkTarget)), pointer: hash(oldMarker), tree: treeSha },
+    before: { unit: job.definitionSha256, shim: hash(oldShim), launcher: null, link: hash(Buffer.from(linkTarget)), pointer: legacy?null:hash(oldMarker), tree: treeSha },
     mac: { policySha256: worker, configSha256: worker }, peers: ids.map((machine, i) => ({ machine, outcome: "installed", proof: fileRef(`proof-${i}.json`), beforeSha256: hash(enc(before[i])) })) };
   const request = (action: string, ordinal: number): Request => ({ version: 1, run, action, parent: run, ordinal, revision: ordinal,
     intentAt: 1, step: "install", verb: "install", role: "act", target: site.machine,
@@ -197,5 +200,26 @@ it('requires a site conversion latch and publishes the migration with the run no
   expect(m.calls()).toBe(0);
   expect((await publish()).name).toBe('publication.json');
   expect(m.calls()).toBe(1);
+  expect(readFileSync(m.shim)).toEqual(m.bytes);
+});
+
+
+it('publishes a sibling for a legacy Mac and leaves the checkout and machine state in place',async()=>{
+  const f=await fixture(99,undefined,undefined,true);
+  const m=applyFixture(f.site,f.first,f.inputs,f.newShim);
+  f.setInputs(m.inputs);
+  const dirs=['.git','.spider'].map(name=>join(f.current,name));
+  for(const dir of dirs){mkdirSync(dir,{mode:0o700});writeFileSync(join(dir,'sentinel'),'unchanged');}
+  const before=[f.current,...dirs].map(path=>lstatSync(path).ino);
+  const driver=createMacDriver({...f.deps,migration:m.migration});
+  expect((await publishMac(f.site,f.first,driver)).name).toBe('publication.json');
+  expect([f.current,...dirs].map(path=>lstatSync(path).ino)).toEqual(before);
+  for(const dir of dirs)expect(readFileSync(join(dir,'sentinel'),'utf8')).toBe('unchanged');
+  expect(readFileSync(join(f.current,'package.json'),'utf8')).toBe('old package');
+  expect(existsSync(join(f.current,'.spider-deploy'))).toBe(false);
+  expect(existsSync(f.previous)).toBe(false);
+  expect(readlinkSync(f.cliLink)).toBe(join(f.sibling,'dist/roam/cli.mjs'));
+  expect(JSON.parse(readFileSync(f.marker,'utf8')).packageDir).toBe(f.sibling);
+  expect(readFileSync(join(f.deps.managerDirectory,`${hubServiceLabel(f.root,'v0')}.plist`),'utf8')).toContain(join(f.sibling,'dist/roam/cli.mjs'));
   expect(readFileSync(m.shim)).toEqual(m.bytes);
 });

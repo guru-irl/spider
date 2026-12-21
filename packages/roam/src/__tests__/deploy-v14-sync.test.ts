@@ -628,7 +628,12 @@ it('provisions the shared helper with the installed policy, not a bundled native
   chmodSync(store,0o600);
   const before=readFileSync(store);
   const child=()=>readPinnedStreams(local,[store]);
-  expect(child()).toEqual([{key:'global',stream:PEER,head:0,cursors:[{sender:PEER,stream:HUB,through:0}],changes:[],receipts:[]}]);
+  const cursors=[{sender:PEER,stream:HUB,through:0}];
+  const empty=createHash('sha256').update('[]').digest('hex');
+  expect(child()).toEqual([{key:'global',stream:PEER,head:0,cursors,changes:[],receipts:[],digests:{
+    changesSha256:empty,receiptsSha256:empty,originsSha256:empty,historySha256:expect.stringMatching(/^[0-9a-f]{64}$/),
+    cursorsSha256:createHash('sha256').update(JSON.stringify(cursors)).digest('hex'),
+  }}]);
   expect(readFileSync(store)).toEqual(before);
   writeFileSync(`${store}-wal`,'unsettled',{mode:0o600});
   expect(child).toThrow();

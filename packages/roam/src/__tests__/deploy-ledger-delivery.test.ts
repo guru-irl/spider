@@ -1,3 +1,4 @@
+import {prepareLedger,type PrepareBindings} from '../deploy-ledger-prepare';
 import {physicalBindings} from '../deploy-hub-bindings';
 import {artifactPath} from '../deploy-wire';
 import {syncBackup} from '../deploy-sync-process';
@@ -83,13 +84,16 @@ function fixture() {
     const cursors = machine === hub
       ? [{sender:one,stream:streamOne,through:state.headOne},{sender:two,stream:streamTwo,through:1}]
       : [{sender:hub,stream:state.wrongStream && machine === one ? streamTwo : streamHub,through:machine === one ? state.hubCursorOne : 1}];
+    // A hub receipt and matching cursor are insufficient if the peer skipped the change.
+    const missing=state.historyBad==='absent';
+    if(missing && machine===hub)cursors[0].through=0;
     const receipts=machine===hub ? [receipt(one,streamOne),receipt(two,streamTwo)] : [receipt(hub,streamHub)];
-    if (machine===hub && state.historyBad==="missing-return") receipts.shift();
+    if (machine===hub && (missing || state.historyBad==="missing-return")) receipts.shift();
     if (machine===one && state.historyBad==="missing-forward") receipts.pop();
     if (machine===one && state.historyBad==="forged") receipts[0].sha256="a".repeat(64);
-    const changes=machine===one && state.historyBad==="skip" ? [{...change,row_key:"different"}] : [change];
+    const changes=machine===one && missing?[]:machine===one && state.historyBad==="skip" ? [{...change,row_key:"different"}] : [change];
     return {version:1,machine,inventory:digests[machine],capturedAt:state.staleSecond && pass === 1 ? 159 : 160+pass,unassigned:[],
-      stores:[{key:"global",stream:machine === hub ? streamHub : machine === one ? streamOne : streamTwo,head:machine === one ? state.headOne : 1,changes,receipts,
+      stores:[{key:"global",stream:machine === hub ? streamHub : machine === one ? streamOne : streamTwo,head:machine === one ? missing?0:state.headOne : 1,changes,receipts,
         cursors:state.missing && machine === hub ? cursors.filter(c => c.sender !== one) : cursors}]};
   };
   const d = {
@@ -235,6 +239,17 @@ describe("final delivery",() => {
     expect(proof.from).toMatchObject({run,slot:"act"});
     const saved=JSON.parse((await complete.d.read(hub,proof)).toString());
     expect(saved.sync.ref.artifact.name).toBe("sync.json");
+    expect(saved.verdicts.map((v:{peer:string})=>v.peer)).toEqual([one,two]);
+    for(const verdict of saved.verdicts){
+      expect(verdict).toMatchObject({cutSha256:hash(bytes(complete.d.cut)),delivered:true,stores:[{key:'global',gaps:[]}]});
+      for(const [name,machine] of [['hub',hub],['peer',verdict.peer]]){
+        const side=verdict.stores[0][name];
+        expect(side.machine).toBe(machine);
+        expect(side.changesSha256).toBe(hash(bytes([change])));
+        expect(side.originsSha256).toBe(hash(bytes([['saved-edit',hub,streamHub]])));
+        for(const field of ['cursorsSha256','receiptsSha256','historySha256','originalsSha256'])expect(side[field]).toMatch(/^[0-9a-f]{64}$/);
+      }
+    }
     expect(saved.cohortChecks).toHaveLength(2);
     expect(saved.provisions).toHaveLength(3);
     expect(saved.samples.map((sample:unknown[]) => sample.length)).toEqual([3,3]);
@@ -391,4 +406,37 @@ it('publishes only the completed sync and its two exact journaled stream passes'
   };
   const result=await withDeliveryPorts(f.ports,()=>finalSync(f.d,f.backupA));
   expect(result).toEqual(published?.ref);
+});
+
+
+it.each([true,false])('zero-exit sync reaches backup B only if the peer installed the change (missing=%s)',async missing=>{
+  const {d,ports,context,backupA,state,windows}=fixture();
+  const scope={cohort:d.sites,limits:Object.fromEntries(d.sites.map(m=>[m,{partBytes:1024,planBytes:1024}]))};
+  context.scope=hash(bytes(scope));Object.assign(d.cut,{id:'ledger-v15',mode:'trial',release:hash('release'),scope:context.scope});
+  Object.assign(d.run.spec,{hub,machines:d.sites});
+  if(missing)state.historyBad='absent';
+  const effect=d.effect,actions:string[]=[];
+  d.effect=async(target,verb,input,sample)=>{
+    actions.push(verb);
+    const site=context.sites.find(s=>s.machine===target)!;
+    if(verb==='db:backup-b')throw Error('reached-backup-B');
+    if(verb==='db:inventory'||verb==='db:settle')return site.inventory.ref;
+    if(verb==='db:backup-a')return site.backup.ref;
+    return effect(target,verb,input,sample);
+  };
+  const observation={machine:hub,ref:{...backupA,from:{...backupA.from,slot:`observe-${'e'.repeat(32)}`}}};
+  const preparation:Partial<PrepareBindings>={scopeDocument:async()=>bytes(scope),projectScope:()=>scope,completed:async()=>null,
+    cold:m=>ports.fresh(d,m),input:async()=>backupA,pinBackups:async()=>({machine:hub,ref:backupA}),observePins:async()=>observation,
+    syncIntent:async()=>null,compareInventory:async()=>{},recover:async()=>{},
+    delivery:async driver=>({machine:hub,ref:await withDeliveryPorts(ports,()=>finalSync(driver,backupA))})};
+  const read=d.read;
+  ports.publish=async(_,proof)=>{
+    const body=bytes(proof),ref={...observation.ref,artifact:artifact(body,'delivery.json')};
+    d.read=async(machine,pin)=>pin===ref?body:read(machine,pin);return ref;
+  };
+  await expect(prepareLedger(d,preparation as PrepareBindings)).rejects.toThrow(missing?'delivery-held':'reached-backup-B');
+  expect(state.started).toBe(1);
+  expect(windows.every(w=>w.code===0)).toBe(true);
+  expect(actions.filter(verb=>verb==='db:streams')).toHaveLength(2*d.sites.length);
+  expect(actions.includes('db:backup-b')).toBe(!missing);
 });

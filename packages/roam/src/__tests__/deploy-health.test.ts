@@ -29,13 +29,13 @@ function fixture() {
   writeFileSync(file, lines.map(line => JSON.stringify(line)).join("\n") + "\n", { mode: 0o600 });
   const uid = process.getuid!(), build = "abcdef0@2026-01-01T00:00:03.000Z v1.0.0";
   const home = {sessionId,machine:site.machine,epoch:1,owner:{pid:11,birth:"old-birth"},role:"ordinary" as const,build:"abcdef0@2026-01-01T00:00:00.000Z v1.0.0"};
-  const row:Session = {home,kind:"managed",launcher:"herdr-pane",uid,createdAt:100,boot:"boot",core:"core",terminal:"old",cwd:root,file,provider:"fixture",model:"router",thinking:"high"};
+  const row:Session = {home,kind:"managed",launcher:"herdr-pane",uid,createdAt:100,boot:"boot",core:"core",terminal:"old",cwd:root,file,provider:"fixture",model:"router",thinking:"high",placement:{space:null,tab:null}};
   const liveHome = {...home,owner:{pid:11,birth:"new-birth"},build};
   const live = {
     presence:{version:1,sessionId,pid:11,startIdentity:"new-birth",sessionFile:file,sessionName:null,kind:"top-level",hcAddress:"core:new",mode:"tui",extensionArguments:[],build:{sha:"abcdef0",builtAt:"2026-01-01T00:00:03.000Z",version:"1.0.0",dirty:false},selection:{provider:"fixture",model:"router",thinking:"high"}},
     lock:{identity:{pid:11,startIdentity:"new-birth"},bootId:"boot",pendingOperationId:null,pendingFile:null,pendingCoreId:null,operationId:null},
     process:{kind:"live",pid:11,birth:"new-birth",uid,pi:true,executable:"/fixture/node"},
-    terminal:{id:"new",address:"core:new",core:"core",createdAt:101,pid:11,birth:"new-birth",cwd:root,members:[]},home:liveHome,
+    terminal:{id:"new",address:"core:new",core:"core",createdAt:101,pid:11,birth:"new-birth",cwd:root,placement:{space:null as string|null,tab:null as string|null},members:[]},home:liveHome,
   };
   mkdirSync(join(root,"intercom"),{mode:0o700});
   writeFileSync(join(root,"intercom","broker-build.json"),JSON.stringify({version:1,pid:51,birth:"new-broker",boot:"boot",sha256:"a".repeat(64)}),{mode:0o600});
@@ -448,6 +448,12 @@ test.each([
   const {site,row,build,live,restart} = fixture();
   live.presence.selection[key] = value;
   expect(await checkAdoption(site,row,build,restart)).toEqual({ok:false,reason:"owner-drift"});
+});
+
+test("adoption refuses a legacy record with no captured placement evidence", async () => {
+  const {site,row,build,restart} = fixture();
+  const {placement:_,...legacy} = row;
+  expect(await checkAdoption(site,legacy,build,restart)).toEqual({ok:false,reason:'placement-unverified'});
 });
 
 test("adoption requires the saved space and tab labels on the successor", async () => {

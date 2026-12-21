@@ -51,7 +51,7 @@ async function fixture(count=0,abort=false) {
   const site:Site={...deployFakes().site,root,agentDir:join(root,'agent'),runDir:join(root,'roam/deploy/runs')};
   const run=randomUUID(),target=site.machine,workerSha256=hash('worker');
   const sessions:Session[]=Array.from({length:count},(_,i)=>({uid:process.getuid!(),boot:'boot',createdAt:1,kind:'resident',launcher:'herdr-pane',
-    core:'core',terminal:`p${i}`,file:join(root,`session${i}.jsonl`),cwd:root,provider:'provider',model:'model',thinking:'high',
+    core:'core',terminal:`p${i}`,file:join(root,`session${i}.jsonl`),cwd:root,provider:'provider',model:'model',thinking:'high',placement:{space:null,tab:null},
     home:{sessionId:randomUUID(),role:'ordinary',machine:target,epoch:null,owner:{pid:11+i,birth:`old${i}`},build:presenceBuild(fixtureBuild)}}));
   const spec=canonicalJson({version:2,run,hub:randomUUID(),machines:[target],workers:{[target]:workerSha256},settings:{[target]:hash('{}')},
     homes:sessions.map(s=>s.home),build:fixtureBuild});

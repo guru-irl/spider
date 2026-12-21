@@ -161,7 +161,7 @@ it('accepts only a bound new owner with matching live router selection', () => {
   expect(() => verifyRestartedOwner(session,snapshot,{...bound,permit:{...bound.permit,generation:1}},buildLabel,run,action,2)).toThrow();
 });
 
-it.each(['success','unplaced','unbound-absent','unbound-live'] as const)('restarts or holds an interrupted resident launch (%s)', async scenario => {
+it.each(['success','unplaced','legacy','unbound-absent','unbound-live'] as const)('restarts or holds an interrupted resident launch (%s)', async scenario => {
   const root = mkdtempSync(join(tmpdir(),'d18-'));
   const identity = vi.spyOn(processIdentity,'processStartTime').mockReturnValue('launcher-birth');
   let childLock:Awaited<ReturnType<typeof claimIdLock>> | undefined;
@@ -185,7 +185,8 @@ it.each(['success','unplaced','unbound-absent','unbound-live'] as const)('restar
   const transcript = Buffer.from(lines.map(row => JSON.stringify(row)).join('\n')+'\n'); writeFileSync(file,transcript,{mode:0o600});
   const old = {pid:21,birth:'old-birth'}, child = {pid:102,startIdentity:'child-birth'}, launcher = {pid:process.pid,startIdentity:'launcher-birth'};
   const home = {sessionId:id,machine:site.machine,epoch:null,owner:old,role:'router' as const,build:'old-build'};
-  const saved = {home,kind:'resident' as const,launcher:'herdr-shell-child' as const,uid:process.getuid!(),createdAt:1,boot:'boot',core:'core',terminal:'t1',cwd,file,...selection,placement:scenario === 'unplaced' ? {space:null,tab:null} : {space:'space-1',tab:'tab-2'}};
+  const saved = {home,kind:'resident' as const,launcher:'herdr-shell-child' as const,uid:process.getuid!(),createdAt:1,boot:'boot',core:'core',terminal:'t1',cwd,file,...selection,
+    ...(scenario === 'legacy' ? {} : {placement:scenario === 'unplaced' ? {space:null,tab:null} : {space:'space-1',tab:'tab-2'}})};
   const build = {sha:'abcdef0',builtAt:'2026-01-01T00:00:00.000Z',version:'1.0.0',dirty:false};
   const buildLabel = 'abcdef0@2026-01-01T00:00:00.000Z v1.0.0';
   const settings = 'e'.repeat(64), worker = 'f'.repeat(64);
@@ -256,6 +257,11 @@ it.each(['success','unplaced','unbound-absent','unbound-live'] as const)('restar
       return {terminal:'t2'};
     }};
   const roster = {sessions:[saved],jobs:[],external:{name:'external.json',sha256:'a'.repeat(64),bytes:2},writers:{name:'writers.json',sha256:'b'.repeat(64),bytes:2},busy:[]};
+  if (scenario === 'legacy') {
+    await expect(restoreRoster(site,roster,{q,ports})).rejects.toThrow('placement-unverified');
+    expect(started).toBe(0);
+    return;
+  }
   await expect(restoreRoster(site,roster,{q,ports})).rejects.toThrow('restart-unverified');
   expect(started).toBe(0);
   unknownWriters = [];

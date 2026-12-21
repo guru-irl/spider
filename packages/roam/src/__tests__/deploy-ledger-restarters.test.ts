@@ -58,6 +58,11 @@ async function fixture(options: { armed?:boolean; timerActive?:boolean; running?
   const text = options.mac ? `<key>Label</key><string>${hub}</string><key>RunAtLoad</key><true/><key>KeepAlive</key><true/>` : '[Service]\nRestart=always\n';
   const definition = createHash('sha256').update(text).digest('hex');
   writeFileSync(path, text, { mode: 0o600 });
+  // Each systemd unit has its own fragment. Editing the supervisor must not
+  // change a timer pin and mask a failed manager definition check.
+  if (!options.mac && !options.replacement) {
+    for (const unit of ['start.timer','start.service']) writeFileSync(join(root,unit),text,{mode:0o600});
+  }
   const reply = (stdout: string) => ({ code: 0, stdout: Buffer.from(stdout), stderr: Buffer.alloc(0) });
   const manager: ManagerCommandPorts = { platform: options.mac ? 'darwin' : 'linux', directory: root, uid: process.getuid!(),
     async run(argv) {
@@ -70,7 +75,7 @@ async function fixture(options: { armed?:boolean; timerActive?:boolean; running?
       if (argv[2] === 'show' && argv[3] !== supervisor) {
         const timer = argv[3] === 'start.timer';
         return reply([`Id=${argv[3]}`, `ActiveState=${timer && state.timerActive ? 'active' : 'inactive'}`,
-          `Job=${timer ? '' : state.targetJob}`, `UnitFileState=${timer && state.armed ? 'enabled' : 'disabled'}`, 'LoadState=loaded', `FragmentPath=${path}`,
+          `Job=${timer ? '' : state.targetJob}`, `UnitFileState=${timer && state.armed ? 'enabled' : 'disabled'}`, 'LoadState=loaded', `FragmentPath=${timer || argv[3] === 'start.service' ? join(root,argv[3]) : path}`,
           'DropInPaths=', 'NeedDaemonReload=no', timer ? 'Triggers=start.service' : 'MainPID=0'].join('\n'));
       }
       if (argv[2] === 'show') return reply([`Id=${supervisor}`, `ActiveState=${state.active ? 'active' : 'inactive'}`,
@@ -328,6 +333,15 @@ it('names the hold instead of guessing a journaled keep-switch baseline',async()
   expect(()=>requireKeepRecoveryJoin(untouched.site,untouched.prior,untouched.pause)).not.toThrow();
   const f=await interruptedManager('disable');
   expect(()=>requireKeepRecoveryJoin(f.site,f.prior,f.pause)).toThrow('keep-recovery-unavailable');
+});
+
+it('names the changed timer when recovering an interrupted manager',async()=>{
+  const f=await interruptedManager('stop',false);
+  writeFileSync(join(f.root,'start.timer'),'[Timer]\nOnBootSec=5min\n');
+  const before=[...f.changes];
+  await expect(recoverManager(f)).rejects.toThrow('timer-drift:start.timer');
+  expect(f.changes).toEqual(before);
+  expect(f.state).toMatchObject({login:false,active:false});
 });
 
 it('refuses to enable a changed but valid manager definition',async()=>{

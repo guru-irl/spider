@@ -563,6 +563,15 @@ test("a v3 migration cannot prepare without the retirement protocol and authorit
   expect(f.trace).toEqual([]);
 });
 
+test("a trial dispatches its first grant before requesting another stop",async()=>{
+  const f=await migrationFleet("trial",6),transition=f.journal.fleet.transition;
+  f.journal.fleet.transition=async(dir,revision,event)=>{
+    if(event.kind==="intent" && (await f.journal.fleet.openRun(dir)).next.includes("observe")) throw Error("trial-held");
+    return transition(dir,revision,event);
+  };
+  expect((await f.run()).outcome).toBe("trial-complete");
+});
+
 test("migration waits for the eighth verified stop and restores v14 without publication", async () => {
   const f = await migrationFleet("trial", 7);
   f.providers.delete("install");

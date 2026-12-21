@@ -570,7 +570,7 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
         await walk(directory); return files;
       },
       layoutSnapshot: () => readAppLayout(request.config.app.binary, appEnv(request)),
-      launcher: { nodePath: process.execPath, cliPath: join(packageRoot, 'dist/herdr/cli.mjs'), configPath: request.configPath }, clock: Date.now,
+      launcher: { nodePath: process.execPath, cliPath: join(packageRoot, 'dist/herdr/cli.mjs'), configPath: request.configPath, generation: readPauseGeneration(request.config.globalRoot) }, clock: Date.now,
       waitForChange: (deadline, signal) => new Promise<void>(resolve => { let timer: ReturnType<typeof setTimeout>; const done = () => { clearTimeout(timer); signal.removeEventListener('abort', done); resolve(); }; timer = setTimeout(done, Math.max(0, Math.min(250, deadline - Date.now()))); signal.addEventListener('abort', done, { once: true }); if (signal.aborted) done(); }),
       reportLive: records => { for (const record of records) process.stderr.write(`Close session ${record.sessionName ?? record.sessionId ?? '(unnamed)'} (PID ${record.pid}) before cutover.\n`); },
       reportBlocked: message => process.stderr.write(message + '\n'),

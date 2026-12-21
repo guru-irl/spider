@@ -633,6 +633,15 @@ function coldCounts(file:string):{store:DisposableStore;key?:string}|undefined {
   } finally { db.close(); }
 }
 
+function validateHolders(live:Awaited<ReturnType<RetireHolderPort["inspect"]>>,files:readonly string[],paths:readonly string[]):void {
+  if (!live || !Array.isArray(live.sessions) || !Array.isArray(live.cwds) || live.sessions.some(s => typeof s !== "string") || live.cwds.some(c => !path(c)) ||
+      [live.trustedUids, live.otherUids].some(counts => counts && Object.entries(counts).some(([id, count]) => !/^(?:0|[1-9][0-9]*)$/.test(id) || !Number.isSafeInteger(count) || count <= 0)) ||
+      live.otherHuman !== undefined && typeof live.otherHuman !== 'boolean' || live.cwdUnknown !== undefined && typeof live.cwdUnknown !== 'boolean' ||
+      live.heldPaths && (!Array.isArray(live.heldPaths) || live.heldPaths.some(item=>!files.includes(item))) ||
+      live.unknownPaths && (!Array.isArray(live.unknownPaths) || live.unknownPaths.some(item => !paths.includes(item))) ||
+      live.sidecarAliases && (!Array.isArray(live.sidecarAliases) || live.sidecarAliases.some(item => !files.includes(item)))) throw Error("holder-unavailable");
+}
+
 /** A reference, protection or live holder keeps the whole connected registration. */
 async function disposableRows(root:string,catalog:Record<string,Table>,prefixes:readonly string[],protect:Plan["protection"],holders:RetireHolderPort) {
   checkPrefixes(prefixes);
@@ -679,7 +688,7 @@ async function disposableRows(root:string,catalog:Record<string,Table>,prefixes:
   const files=unique(candidates.flatMap(r=>r.files).filter(matches)), sessions=unique(candidates.flatMap(r=>r.session?[r.session]:[]));
   const paths=unique([...candidates.flatMap(r=>r.entry.paths).filter(matches),...files]);
   const live=await holders.inspect(sessions,files,paths);
-  if (!Array.isArray(live.cwds) || live.cwds.some(p=>!path(p)) || !Array.isArray(live.sessions)) throw Error("holder-unavailable");
+  validateHolders(live,files,paths);
   const blocked=new Map<DisposableRow,string>(), evidence=new Map<string,ReturnType<typeof coldCounts>>();
   const protectedPaths=protect.paths.map(pathRelations);
   for (const item of candidates) {
@@ -724,8 +733,10 @@ async function disposableRows(root:string,catalog:Record<string,Table>,prefixes:
     for (const p of [...item.entry.paths,...item.files]) connect(item,`path:${foldPath(p)}`);
   }
   for (const item of candidates) for (const p of item.entry.paths) for (const key of ancestors(p)) if (owners.has(key)) connect(item,key);
-  for (const p of retainedPaths) for (const key of ancestors(p)) {
-    const owner=owners.get(key);if (owner) blocked.set(owner,"shared-registration");
+  for (const p of unique(retainedPaths)) {
+    for (const target of new Set([p,canonicalCandidate(p).canonical])) for (const key of ancestors(target)) {
+      const owner=owners.get(key);if (owner) blocked.set(owner,"shared-registration");
+    }
   }
   const pending=[...blocked.keys()];
   while (pending.length) {
@@ -844,12 +855,7 @@ async function plan(root: string, source: CatalogSource, requested: RetireEntry[
   const live:Awaited<ReturnType<RetireHolderPort["inspect"]>> = entries.length
     ? await holders.inspect(bindingEntries.map(e => e.sessionId), projectEntries.map(e => e.dbPath), entries.flatMap(entryPaths), transcriptPaths)
     : {sessions:[],cwds:[]};
-  if (!live || !Array.isArray(live.sessions) || !Array.isArray(live.cwds) || live.sessions.some(s => typeof s !== "string") || live.cwds.some(c => !path(c)) ||
-      [live.trustedUids, live.otherUids].some(counts => counts && Object.entries(counts).some(([id, count]) => !/^(?:0|[1-9][0-9]*)$/.test(id) || !Number.isSafeInteger(count) || count <= 0)) ||
-      live.otherHuman !== undefined && typeof live.otherHuman !== 'boolean' || live.cwdUnknown !== undefined && typeof live.cwdUnknown !== 'boolean' ||
-      live.heldPaths && (!Array.isArray(live.heldPaths) || live.heldPaths.some(item=>!projectEntries.some(e=>e.dbPath===item))) ||
-      live.unknownPaths && (!Array.isArray(live.unknownPaths) || live.unknownPaths.some(item => !entries.flatMap(entryPaths).includes(item))) ||
-      live.sidecarAliases && (!Array.isArray(live.sidecarAliases) || live.sidecarAliases.some(item => !projectEntries.some(e => e.dbPath === item)))) throw Error("holder-unavailable");
+  validateHolders(live,projectEntries.map(e=>e.dbPath),entries.flatMap(entryPaths));
   if (live.cwdUnknown && entries.length) throw Error("cwd-unknown");
   if (live.heldPaths?.length) throw Error("store-held");
   if (live.sidecarAliases?.length) throw Error("sidecar-alias");

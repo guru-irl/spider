@@ -208,7 +208,7 @@ export function assertLegacyBuildEvidence(evidence:LegacyBuildEvidence):void {
       owner.uid !== session.uid || owner.boot !== session.boot || owner.build !== label || owner.bundle !== approved.bundle ||
       owner.executable !== approved.executable) return fail();
     processes.add(key);
-    const selected = readSelection(session.file);
+    const selected = readSelection(session.file,owner.selection);
     if (selected.provider !== session.provider || selected.model !== session.model || selected.thinking !== session.thinking ||
       owner.selection && (owner.selection.provider !== selected.provider || owner.selection.model !== selected.model || owner.selection.thinking !== selected.thinking)) return fail();
   }

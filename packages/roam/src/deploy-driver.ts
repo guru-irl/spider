@@ -460,7 +460,9 @@ export async function drive(directory: string, ports: DriverPorts): Promise<Driv
               }
               return proof;
             },
-            nextActions: (state: FleetRun, homes: FleetRun["spec"]["homes"], now: number) => eligible(state, homes, now).filter(a => plans.has(a.operationId)),
+            nextActions: (state: FleetRun, homes: FleetRun["spec"]["homes"], now: number) =>
+              ports.cut?.mode === "trial" && state.revision !== before ? [] :
+                eligible(state, homes, now).filter(a => plans.has(a.operationId)),
             async inputsSha256(_state: FleetRun, action: Action) {
               if (!plans.has(action.operationId)) throw Error("unavailable");
               return plans.get(action.operationId)!;

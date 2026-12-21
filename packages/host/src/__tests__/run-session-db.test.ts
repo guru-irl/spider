@@ -239,13 +239,13 @@ describe("session-owned run records with an explicit child cwd", () => {
     expect(f.rows(f.repoB)).toHaveLength(0);
   });
 
-  it("a bound session's explicit skill cwd writes its organism row only in the target repo", async () => {
+  it("listing skills in an explicit cwd does not write a session or change the binding", async () => {
     const f = fixture();
     const globalDb = openGlobal(); handles.push(globalDb);
     bindSession(globalDb, f.sessionId, f.repoC);
     const before = getBinding(globalDb, f.sessionId);
     await f.invoke({ action: "skill", op: "list", cwd: f.repoB });
-    expect(f.sessionRows(f.repoB)).toEqual([{ id: f.sessionId }]);
+    expect(existsSync(join(f.repoB, ".spider", "project.db"))).toBe(false);
     expect(f.sessionRows(f.repoC)).toEqual([]);
     expect(getBinding(globalDb, f.sessionId)).toEqual(before);
     for (const fn of f.hooks.session_shutdown ?? []) await fn({ reason: 'quit' });
@@ -258,7 +258,7 @@ describe("session-owned run records with an explicit child cwd", () => {
     const globalDb = openGlobal(); handles.push(globalDb);
     expect(getBinding(globalDb, f.sessionId)).toBeUndefined();
     await f.invoke({ action: "skill", op: "list", cwd: loose });
-    expect(f.sessionRows(loose)).toEqual([{ id: f.sessionId }]);
+    expect(existsSync(join(loose, ".spider", "project.db"))).toBe(false);
     expect(f.sessionRows(f.repoA)).toEqual([]);
     expect(getBinding(globalDb, f.sessionId)).toBeUndefined();
     await f.invoke({ action: "run", cwd: f.repoB, agent: "worker", task: "inspect" });

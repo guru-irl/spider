@@ -47,6 +47,86 @@ function setup(cwd: string, fallback = false, response?: () => Promise<any>, pri
 }
 const entries = (session: SessionManager) => session.getEntries().filter(e => e.type === "usage");
 
+function stores(cwd: string) {
+  const global = openGlobal();
+  try {
+    return {
+      project: existsSync(join(cwd, ".spider", "project.db")),
+      repo: existsSync(join(cwd, ".spider", "repo.db")),
+      registrations: global.prepare("SELECT project_key FROM projects ORDER BY project_key").pluck().all(),
+    };
+  } finally { global.close(); }
+}
+const empty = { project: false, repo: false, registrations: [] };
+
+it.each(["0", "1"])("starts and routes tools without allocating stores (child=%s)", async child => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", child);
+  const cwd = root(), f = setup(cwd);
+  await f.emit("session_start");
+  expect.soft(stores(cwd)).toEqual(empty);
+  const call = { toolName: "read", toolCallId: "read-one", input: { path: "example" } };
+  await f.emit("tool_call", call);
+  await f.emit("tool_result", { ...call, content: [{ type: "text", text: "example" }] });
+  await f.stop();
+  expect(stores(cwd)).toEqual(empty);
+});
+
+it("treats absent stores as empty through search, list, status and fallback accounting", async () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const cwd = root(), f = setup(cwd);
+  await f.emit("session_start");
+  expect((await f.execute({ action: "recall" })).details).toEqual([]);
+  for (const args of [
+    { action: "search", query: "absent", kinds: ["content", "memory"] },
+    { action: "search", query: "absent", kinds: ["ledger"] },
+    { action: "skill", op: "list" }, { action: "ask", op: "list" },
+    { action: "ledger", op: "list" }, { action: "status", op: "view" }, { action: "status", op: "pr" },
+  ]) {
+    const reply = await f.execute(args);
+    expect(reply.isError, JSON.stringify({ args, reply })).not.toBe(true);
+  }
+  expect(stores(cwd)).toEqual(empty);
+});
+
+it("creates only the project store on first index and leaves registration unchanged on reads", async () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const cwd = root(), f = setup(cwd);
+  await f.emit("session_start");
+  const index = { action: "index", source: "fixture", content: "quartz" };
+  await f.execute(index);
+  expect(stores(cwd)).toEqual({ ...empty, project: true, registrations: [cwd] });
+  const global = openGlobal();
+  try {
+    global.prepare("UPDATE projects SET last_seen_at=1").run();
+    await f.emit("session_start", { reason: "reload" });
+    const reply = await f.execute({ action: "search", query: "quartz", kinds: ["content"] });
+    expect(JSON.stringify(reply.details)).toContain("quartz");
+    expect(global.prepare("SELECT last_seen_at FROM projects").pluck().all()).toEqual([1]);
+  } finally { global.close(); }
+  await f.execute({ ...index, source: "second", content: "cobalt" });
+  expect(JSON.stringify((await f.execute({ action: "search", query: "cobalt", kinds: ["content"] })).details)).toContain("cobalt");
+  expect(stores(cwd)).toEqual({ ...empty, project: true, registrations: [cwd] });
+});
+
+it("creates only the repo store for a first memory and reads it back", async () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const cwd = root(), f = setup(cwd);
+  await f.emit("session_start");
+  await f.execute(remember);
+  expect(JSON.stringify((await f.execute({ action: "recall" })).details)).toContain(remember.content);
+  expect(stores(cwd)).toEqual({ ...empty, repo: true, registrations: [cwd] });
+});
+
+it("activates the parent on the first Ledger write without creating a repo store", async () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const cwd = root(), f = setup(cwd);
+  await f.emit("session_start");
+  const added = await f.execute({ action: "ledger", op: "add", goal: "Ship", doneWhen: "Verified", next: "Check" });
+  expect(added.isError, JSON.stringify(added)).not.toBe(true);
+  expect(JSON.stringify((await f.execute({ action: "ledger", op: "list" })).details)).toContain("Ship");
+  expect(stores(cwd)).toEqual({ ...empty, project: true, registrations: [cwd] });
+});
+
 function usageLookupDb() {
   const cwd = mkdtempSync(testScratchPath("usage-lookup-"));
   let db: Db | undefined;

@@ -11,8 +11,8 @@ function valid(){
 }
 test('published health accepts exactly the current connected cohort and a quiet local journal',()=>{
   const {doctor,status,expected}=valid();
-  expect(()=>checkPublishedHealth(doctor,status,expected,7000)).not.toThrow();
-  expect(()=>checkPublishedHealth(doctor,{...status,peers:[]},[],7000)).not.toThrow();
+  expect(()=>checkPublishedHealth(doctor,status,expected,7000,5000)).not.toThrow();
+  expect(()=>checkPublishedHealth(doctor,{...status,peers:[]},[],7000,5000)).not.toThrow();
 });
 test.each(['stale','backlog','different peer','disconnected','pending','not complete','local hold','clock skew'] as const)('published health refuses %s',problem=>{
   const {doctor,status,expected}=valid();
@@ -24,5 +24,13 @@ test.each(['stale','backlog','different peer','disconnected','pending','not comp
   if(problem==='not complete')status.complete=false;
   if(problem==='local hold')status.homeConflicts.push('session');
   if(problem==='clock skew')status.peers[0].lastSyncAt=7001;
-  expect(()=>checkPublishedHealth(doctor,status,expected,7000)).toThrow('ledger-health-unverified');
+  expect(()=>checkPublishedHealth(doctor,status,expected,7000,5000)).toThrow('ledger-health-unverified');
+});
+
+test.each(['previous round','incomplete refresh','unreachable peer'] as const)('published health rejects cached success from %s',problem=>{
+  const {doctor,status,expected}=valid();
+  if(problem==='previous round')status.peers[0].lastSyncAt=4999;
+  if(problem==='incomplete refresh')status.peers[0].observationAgeMs=1000;
+  if(problem==='unreachable peer')status.warnings.push({machineId:expected[0],kind:'unreachable'});
+  expect(()=>checkPublishedHealth(doctor,status,expected,7000,5000)).toThrow('ledger-health-unverified');
 });

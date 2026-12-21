@@ -376,6 +376,11 @@ async function exercisePrepared(setup:Setup,disk:ConversionDisks,fault?:ScanFaul
   vi.spyOn(siteIO,'deploySite').mockImplementation((_,member,pins,ports)=>({ctx:member.ctx,route:member.route,cut:ports.cut,
     async inputsSha256(){return pins.brokerSha256;},async upload(){},async capture(){}}));
   vi.spyOn(actions,'settle').mockImplementation(async(_,q)=>{
+    if(q.step==='health' && q.target===machines.find(m=>m!==hub)){
+      // Stubbed hub acknowledgements cannot establish physical health on a box.
+      const state=await record.read(),site=disk.sites[q.target];
+      await expect(readConvertedStores({site,state,scope,current:()=>record.read()},'published')).rejects.toThrow('ledger-readback-unverified');
+    }
     if(q.step==='restart'||q.step==='adoption'){
       const saved=(await record.read()).spec.homes.find(h=>h.machine===q.target);
       expect(saved).toBeDefined();expect(q.session).toBe(saved!.sessionId);

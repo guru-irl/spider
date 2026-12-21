@@ -199,7 +199,7 @@ test('terminal launch evidence cannot authorize retirement after a late acknowle
   await expect(approve(id(98))).rejects.toThrow();
 },30000);
 
-test.each([12_000,59_000])('does not spend a window with only %i ms left at owner startup',async remaining=>{
+test.each([12_000,59_000,60_000])('does not spend a window with only %i ms left at owner startup',async remaining=>{
   const {root,cohort,migration,approval,release,used,failure}=await approvedLaunch(Date.now()+120_000);
   const launch=vi.fn(async()=>true);
   await expect(useDeployApproval(root,approval,release,'trial',cohort,launch,migration,async()=>{
@@ -207,6 +207,15 @@ test.each([12_000,59_000])('does not spend a window with only %i ms left at owne
   })).rejects.toThrow('approval-window');
   expect(launch).not.toHaveBeenCalled();expect(existsSync(used)).toBe(false);expect(existsSync(failure)).toBe(false);
 },30000);
+
+test('spends with exactly 61 seconds left at owner startup',async()=>{
+  const {root,cohort,migration,approval,release,used,failure}=await approvedLaunch(Date.now()+120_000);
+  const launch=vi.fn(async()=>true);
+  await expect(useDeployApproval(root,approval,release,'trial',cohort,launch,migration,async()=>{
+    vi.spyOn(Date,'now').mockReturnValue(migration.window.end-61_000);
+  })).resolves.toBe(true);
+  expect(launch).toHaveBeenCalledTimes(1);expect(existsSync(used)).toBe(true);expect(existsSync(failure)).toBe(false);
+});
 
 test('the owner acknowledges under the launcher lock and a racing launcher cannot spend twice',async()=>{
   const {root,base,dir,put,cohort,approval,release,migration,used}=await approvedLaunch();

@@ -139,3 +139,24 @@ export async function installLegacyFence(site:Site,from:At,ref:Artifact,guard:()
 export async function recoverLegacyShim(site:Site,from:At,ref:Artifact,guard:()=>Promise<void>):Promise<void> {
   return replace(site,from,ref,guard,"restore");
 }
+
+/** Recovery can find the original shim, its saved journal or the exact inert notice.
+ * Never overwrite an unrecognized loader. Re-establish exclusion at the rename. */
+export async function reconcileHeldShim(site:Site,from:At,pin:Omit<ShimSnapshot,'bytes'>,recheck:()=>Promise<void>):Promise<Artifact> {
+  await recheck();
+  const name='legacy-shim.json',file=artifactPath(site,from.run,from.action,from.slot,name);
+  const matches=(s:ShimSnapshot)=>s.path===pin.path && s.dev===pin.dev && s.ino===pin.ino && s.mode===pin.mode && s.sha256===pin.sha256;
+  let ref:Artifact;
+  if (lstatSync(file,{throwIfNoEntry:false})) {
+    const bytes=privateBytes(file,limit*2);
+    ref={name,bytes:bytes.length,sha256:hash(bytes)};
+    check(matches(load(site,from,ref).original));
+  } else {
+    const original=captureLegacyShim(pin.path);
+    check(matches(original));
+    ref=saveLegacyFence(site,from,original);
+  }
+  if (observeLegacyFence(site,from,ref)==='before') await installLegacyFence(site,from,ref,recheck);
+  check(observeLegacyFence(site,from,ref)==='after');
+  return ref;
+}

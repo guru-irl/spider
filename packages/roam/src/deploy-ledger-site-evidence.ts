@@ -1,3 +1,4 @@
+import {failedPause} from './deploy-pause-hold';
 import {recoverDescendants,type WriterFrame} from './deploy-writer-enrollment';
 import {processArguments} from './deploy-trial-children';
 import { lstatSync } from 'node:fs';
@@ -41,17 +42,19 @@ function document(site:Site,ref:Pin['ref']) {
 
 /** Reconstruct the original pause input binding from the authenticated entry, including during recovery. */
 function readRoster(state:MigrationState,site:Site,mode:'trial'|'apply'):{
-  roster:CapturedRoster;owners:Map<string,Owner>;writers:Writers;inputs:ReturnType<typeof parsePauseInputs>;stopped:string[];pause:Request;
+  recovery:ReturnType<typeof failedPause>;roster:CapturedRoster;owners:Map<string,Owner>;writers:Writers;inputs:ReturnType<typeof parsePauseInputs>;stopped:string[];pause:Request;
 } {
   requireMigrationMode(state,mode);
   const {spec}=state, target=site.machine;
   const history=state.targets.find(t=>t.target===target)?.history;
   const stage=history?.find(e=>e.intent.step==='stage' && e.result?.kind==='success');
   const pause=history?.findLast(e=>e.intent.step==='pause');
-  requireEvidence(stage && pause && (!pause.result || pause.result.kind==='success' || pause.result.kind==='observe') && pause.inputsSha256);
+  requireEvidence(stage && pause && pause.inputsSha256);
   const q:Request={version:1,role:'act',run:spec.run,parent:spec.run,target,step:'pause',verb:'pause',action:pause.intent.action,
     specSha256:state.specSha256,workerSha256:spec.workers[target],revision:pause.revision,ordinal:pause.ordinal,nonce:pause.nonce,
     intentAt:pause.intentAt,inputsSha256:pause.inputsSha256,input:{name:'spec.json',sha256:state.specSha256,bytes:Buffer.byteLength(canonicalJson(spec))}};
+  const recovery=failedPause(state,site,q);
+  requireEvidence(!pause.result || pause.result.kind==='success' || pause.result.kind==='observe' || recovery);
   const inputs=readInputs(site,q,parsePauseInputs);
   requireEvidence(inputs.pauseAction===q.action && inputs.roster.artifact.name==='roster.json' &&
     [inputs.roster,inputs.writers,inputs.external,inputs.stage].every(ref=>ref.from.action===stage.intent.action && ref.from.slot==='act'));
@@ -70,7 +73,7 @@ function readRoster(state:MigrationState,site:Site,mode:'trial'|'apply'):{
   const stopped=history!.flatMap(e=>e.intent.step==='stop' && e.intent.session && e.result?.kind==='success'?[e.intent.session]:[]);
   requireEvidence(new Set(stopped).size===stopped.length && stopped.every(id=>owners.has(id)) &&
     (!state.progress.plan || stopped.length===sessions.length));
-  return {roster,owners,writers,inputs,stopped,pause:q};
+  return {recovery,roster,owners,writers,inputs,stopped,pause:q};
 }
 export function readTrialRoster(state:MigrationState,site:Site):ReturnType<typeof readRoster> {return readRoster(state,site,'trial');}
 export function readApplyRoster(state:MigrationState,site:Site):ReturnType<typeof readRoster> {return readRoster(state,site,'apply');}
@@ -215,6 +218,7 @@ export function productionSiteFence(state:MigrationState,site:Site,route:PinnedC
     if (createHash('sha256').update(data).digest('hex')!==spec.settings[site.machine]) throw Error('settings-mismatch');
   }
   const saved=readRoster(state,site,mode);
+  requireEvidence(!saved.recovery);
   const {pause,roster,owners,inputs,stopped,writers}=saved;
   const permit=state.events.find(e=>e.kind==='permit' && e.pin.machine===site.machine);
   const admission=async()=>{

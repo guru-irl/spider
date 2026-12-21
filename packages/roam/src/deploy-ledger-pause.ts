@@ -1,3 +1,4 @@
+import {recordPauseHold} from './deploy-pause-hold';
 import {inertNotice} from './deploy-legacy-shim';
 import type { At, Ref, Pin } from './deploy-migration';
 import type { PreStopAuthority } from './deploy-trial-authority';
@@ -10,7 +11,7 @@ import { requireMigrationRestarters, type PinnedCoreRoute, type RestarterCheck }
 import type { ProcessSnapshot } from './deploy-processes';
 import type { Release } from './deploy-release';
 import { requireMigrationQuiet, type CensusResult } from './deploy-roster';
-import { artifactPath, canonicalJson, strictFleetJson, type Artifact, type Provider, type Request, type Roster, type Session, type Site } from './deploy-wire';
+import { artifactPath, canonicalJson, encodeRequest, parseReceipt, strictFleetJson, type Artifact, type Provider, type Request, type Roster, type Session, type Site } from './deploy-wire';
 import { privateBytes, publishEvidence } from './fleet-observe';
 import type { Digest, FleetRun } from './fleet-record';
 import { requireApplyFence, type MigrationState } from './fleet-migration';
@@ -365,6 +366,37 @@ function readPermit(site: Site, ref: Ref | undefined, at: At): Permit {
   return permit;
 }
 
+/** The barrier collects hub proofs only after every pause succeeds. A revoked
+ * peer can still restore from its own receipted pause. Never used for a stop. */
+export function restorationPermit(state:MigrationState,site:Site,pause:Request):Ref {
+  const machine=site.machine,generation=state.spec.generations[machine];
+  const proof=state.proofs.find(p=>p.kind==='permit' && p.pin.machine===machine);
+  if (proof) {
+    requireProof(proof.generation===generation && proof.pin.ref.from.action===pause.action);
+    return proof.pin.ref;
+  }
+  const entry=state.targets.find(t=>t.target===machine)?.history.at(-1);
+  requireProof(!state.firstApply && !state.progress.plan && state.events.some(e=>e.kind==='revoke-permits') &&
+    state.roots.some(r=>r.intent.step==='restore' && r.intent.target===machine) &&
+    !state.targets.some(t=>t.history.some(e=>e.intent.step==='stop')) &&
+    entry?.intent.step==='pause' && entry.result?.kind==='success' && entry.intent.action===pause.action &&
+    pause.target===machine && pause.run===state.spec.run && pause.specSha256===state.specSha256 &&
+    pause.workerSha256===state.spec.workers[machine] && pause.nonce===entry.nonce && pause.role==='act' &&
+    pause.inputsSha256===entry.inputsSha256 && pause.revision===entry.revision && pause.intentAt===entry.intentAt);
+  const from={run:pause.run,action:pause.action,slot:'act'};
+  const data=(name:string)=>privateBytes(artifactPath(site,from.run,from.action,from.slot,name),1048576);
+  const receipt=parseReceipt(data('receipt.json'));
+  requireProof(data('request.json').equals(encodeRequest(pause)) && receipt.machine===machine && receipt.run===pause.run &&
+    receipt.action===pause.action && receipt.nonce===pause.nonce && receipt.workerSha256===pause.workerSha256 &&
+    receipt.role==='act' && receipt.outcome==='success' && receipt.effectSha256===entry.result.digest);
+  const claim=data('claim.json'),artifact=receipt.artifacts.find(a=>a.name==='ledger-permit.json');
+  requireProof(artifact && createHash('sha256').update(claim).digest('hex')===receipt.effectSha256 &&
+    receipt.artifacts.some(a=>a.name==='claim.json' && a.sha256===receipt.effectSha256 && a.bytes===claim.length));
+  const permit=readPermit(site,{from,artifact},from);
+  requireProof(permit.fence.boot===receipt.boot && permit.fence.generation===generation && same(permit.journal.from,from));
+  return {from,artifact};
+}
+
 async function open(p: FencePorts, site: Site, q: Request, step: 'pause' | 'stop', nonce?: string) {
   const local = p.local;
   requireProof(local && q.target === site.machine && (step === 'stop' || q.session === undefined) && q.verb === step && q.step === step &&
@@ -442,10 +474,17 @@ async function open(p: FencePorts, site: Site, q: Request, step: 'pause' | 'stop
       deadline(fence,io.now());
       return {admissionGeneration:fence.generation,restartersSha256:result.readbackSha256,inertSha256};
     }
-    const pauseLoaderExclusion=await exclusion();
-    const beforeWrite=async()=>requireProof(same(pauseLoaderExclusion,await exclusion()));
-    const shim = { artifact: await p.legacy.fence(site, legacy,beforeWrite), from: { run: q.run, action: legacy.action, slot: 'act' } };
-    await guard(fence, shim);
+    let pauseLoaderExclusion:PauseLoaderExclusion,shim:Ref;
+    try {
+      pauseLoaderExclusion=await exclusion();
+      const beforeWrite=async()=>requireProof(same(pauseLoaderExclusion,await exclusion()));
+      shim={artifact:await p.legacy.fence(site,legacy,beforeWrite),from:{run:q.run,action:legacy.action,slot:'act'}};
+      await guard(fence,shim);
+    } catch (error) {
+      // Exceptions before a durable close and inhibition journal are still unknown.
+      if (!b.checkpoint || !same(await b.checkpoint(),fence)) throw error;
+      throw recordPauseHold(site,q,{binding,fence,journal,shimAction:legacy.action});
+    }
     let first: Reading | null = null;
     for (;;) {
       const second = await sample(fence, journal, shim, new Set());

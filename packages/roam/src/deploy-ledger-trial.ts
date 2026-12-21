@@ -34,8 +34,8 @@ type Baseline = {run:string; machine:MachineId; generation:number; cut:Digest; b
   syncRevoked:true; launchesRevoked:true; delivery:Digest|null; unknown:0};
 type Service = {label:string; active:boolean; definitionSha256:Digest};
 type Arm = Baseline & {approval:Approval; core:string; at:At; plan:Pin|null; shim:{mode:number;sha256:Digest}; wrapper:WrapperPin;
-  capability:Ref; journal:Ref; permit:Ref; completed:Pin|null; clean:boolean; armed:Digest;
-  services:Service[]; admission:'roster'; owners:Saved[]};
+  capability:Ref; journal:Ref; completed:Pin|null; clean:boolean; armed:Digest;
+  services:Service[]; admission:'roster'; owners:Saved[]} & ({permit:Ref}|{pauseHold:Ref});
 type Broker = {pid:number; birth:string; boot:string; build:Digest; clients:string[]};
 type SiteState = {arm:Pin; prior:Arm; launches:Pin[]; bindings:BoundLegacyLaunch[]; owners:{owner:Session;transcript:Transcript}[]};
 const limit = 1024 * 1024;
@@ -93,12 +93,15 @@ function baseline(c:Cut,run:string,machine:string,generation:number,delivery:Dig
 }
 function validateArm(value:unknown,c:Cut,run:string,machine:string,rows:readonly Session[],plan:Ref|null):Arm {
   const arm = value as Arm;
-  const {generation,delivery,approval,core,at,shim,services,wrapper,owners,capability,journal,permit,completed} = arm;
+  const {generation,delivery,approval,core,at,shim,services,wrapper,owners,capability,journal,completed} = arm;
+  const pause='permit' in arm?{permit:arm.permit}:{pauseHold:arm.pauseHold};
+  if ('pauseHold' in arm) check(plan===null && delivery===null && arm.pauseHold.artifact.name==='pause-hold.json' &&
+    arm.pauseHold.from.slot==='act' && arm.pauseHold.from.action===journal.from.action && owners.every(o=>!o.stopped && !o.recovered));
   approved(approval,c); location(at,run); check(at.slot==='act');
   check(text(core) && (machine===approval.hub || approval.peers.some(p=>p.uuid===machine && p.core===core)));
   equal(arm,{...baseline(c,run,machine,generation,delivery),approval,core,at,shim,services,wrapper,owners,admission:'roster',plan:arm.plan,
-    clean:plan!==null,armed:wrapper.wrapperSha256,capability,journal,permit,completed});
-  for (const ref of [capability,journal,permit,wrapper.wrapper]) reference(ref,run);
+    clean:plan!==null,armed:wrapper.wrapperSha256,capability,journal,...pause,completed});
+  for (const ref of [capability,journal,'permit' in arm?arm.permit:arm.pauseHold,wrapper.wrapper]) reference(ref,run);
   if (completed!==null) producer(completed,machine,run);
   equal(wrapper,{wrapper:wrapper.wrapper,wrapperSha256:wrapper.wrapper.artifact.sha256,originalShimSha256:shim.sha256});
   if (plan) {
@@ -257,6 +260,11 @@ export async function restoreTrial(d:Driver,plan:Ref|null,roster:readonly Sessio
     const rows = roster.filter(r=>r.home.machine===machine);
     const arm = await p.restore(machine);
     const prior = validateArm(await read(d,machine,arm),cut,run,machine,rows,plan);
+    if ('pauseHold' in prior) {
+      const last=targets.find(t=>t.target===machine)?.history.at(-1);
+      check(recovering && last?.intent.step==='pause' && last.intent.action===prior.pauseHold.from.action &&
+        last.result?.kind==='failed' && last.result.reason==='explicit-failure' && !targets.some(t=>t.history.some(e=>e.intent.step==='stop')));
+    }
     if(prior.delivery===null) check(recovering && !(d.run as MigrationState).children.some(c=>c.verb==='db:sync' && c.result?.outcome==='success'));
     check(prior.approval.hub===hub && (controller===null || prior.approval.controller===controller) && prior.approval.archiveSha256===spec.archiveSha256);
     distinct(rows);

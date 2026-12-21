@@ -298,3 +298,20 @@ it("an unguarded prompt refuses the fence and leaves the old loader unchanged", 
   expect(observeLegacyFence(site,at,journal)).toBe("before");
   expect(readFileSync(shim)).toEqual(oldBytes);
 });
+
+it.each(['original','saved','inert'] as const)('restoration rechecks a held pause at the %s shim without issuing a permit',async phase=>{
+  const {site,shim}=fixture(),snapshot=captureLegacyShim(shim);
+  if (phase!=="original") {
+    const journal=saveLegacyFence(site,at,snapshot);
+    if(phase==="inert")await installLegacyFence(site,at,journal,async()=>{});
+  }
+  const before=readFileSync(shim);
+  await expect(reconcileHeldShim(site,at,snapshot,async()=>{throw Error('restarter-unverified');})).rejects.toThrow();
+  expect(readFileSync(shim)).toEqual(before);
+  await expect(reconcileHeldShim(site,at,{...snapshot,sha256:'b'.repeat(64)},async()=>{})).rejects.toThrow();
+  expect(readFileSync(shim)).toEqual(before);
+  const ref=await reconcileHeldShim(site,at,snapshot,async()=>{});
+  expect(observeLegacyFence(site,at,ref)).toBe('after');
+  expect(startPi(shim).opens).toBe(0);
+  expect(await reconcileHeldShim(site,at,snapshot,async()=>{})).toEqual(ref);
+});

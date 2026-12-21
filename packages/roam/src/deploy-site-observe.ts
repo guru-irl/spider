@@ -1,3 +1,4 @@
+import {restorationPermit} from './deploy-ledger-pause';
 import {managerTransition} from './deploy-manager-transition';
 import {lstatSync} from 'node:fs';
 import {localBootId} from '@spider/herdr/sessions/id-lock';
@@ -80,13 +81,13 @@ export function siteObservations(record:RetainedSite,site:Site,basis:PreStopScop
     requireSite(root.intent.target===machine && root.intent.step==='restore' && root.generation===generation &&
       a.state==='valid' && a.run===run && (a.mode==='roster'||a.mode==='normal') && a.generation===generation,'observation-admission');
     const prior=readMigrationRoster(state,site),scope=await recoveryRoster(state,site,prior.roster.sessions,observeProcesses);
-    const proof=state.proofs.find(p=>p.pin.machine===machine && p.kind==='permit');
     const settled=approved.cut.mode==='trial' ? trialSettled(state) && state.children.every(c=>c.result?.outcome==='success' ||
       !state.progress.plan && c.result?.outcome==='failed') : applyRestoreSettled(state);
-    requireSite(proof && settled && changedTrialSites(state).includes(machine) && !state.pendingInputs.length &&
+    requireSite(settled && changedTrialSites(state).includes(machine) && !state.pendingInputs.length &&
       !state.progress.converted && state.events.some(e=>e.kind==='revoke-permits'),'restoration-unsettled');
-    const permit=proof.pin.ref,capability=prior.inputs.proof;
-    const {journal}=strictFleetJson(readSiteArtifact(site,permit)) as {journal:Pin['ref']};
+    const pause=prior.recovery?{pauseHold:prior.recovery.ref}:{permit:restorationPermit(state,site,prior.pause)};
+    const capability=prior.inputs.proof;
+    const {journal}=strictFleetJson(readSiteArtifact(site,pause.permit??pause.pauseHold)) as {journal:Pin['ref']};
     const {shim,wrapper}=strictFleetJson(readSiteArtifact(site,capability)) as {shim:{mode:number;sha256:string;path:string};wrapper:string};
     const actual=captureLegacyShim(snapshot.loader);
     requireSite(shim.path===actual.path && shim.sha256===snapshot.loaderSha256 && actual.sha256===wrapper &&
@@ -103,7 +104,7 @@ export function siteObservations(record:RetainedSite,site:Site,basis:PreStopScop
     }
     const base={run,machine,generation,cut:sha(encode(approved.cut)),build:observed.treeSha256,install:false,firstApply:null,
       syncRevoked:true,launchesRevoked:true,delivery,unknown:0};
-    return {base,boot,prior,scope,capability,journal,permit,shim:{mode:shim.mode,sha256:shim.sha256},services,jobs,actual,mode:a.mode};
+    return {base,boot,prior,scope,capability,journal,pause,shim:{mode:shim.mode,sha256:shim.sha256},services,jobs,actual,mode:a.mode};
   }
   async function observedOwner(row:Session,bound:Session["home"]["owner"]){
     const sample=await observeProcesses(site,[row]);
@@ -129,7 +130,7 @@ export function siteObservations(record:RetainedSite,site:Site,basis:PreStopScop
     return {bound,owner:await observedOwner(row,{pid:bound.pid,birth:bound.birth})};
   }
   async function sample(root:Root,op:RestoreOperation,q:Request,replay?:{recovered:ReadonlyMap<string,Pin>;completed:Pin|null}){
-    const {base,boot,prior,scope,capability,journal,permit,shim,services,actual,mode}=await baseline(root);
+    const {base,boot,prior,scope,capability,journal,pause,shim,services,actual,mode}=await baseline(root);
     const at=reserveObservation(site,{run,action:root.intent.action,slot:'act'});
     if(op.step==='resume'){
       requireSite(mode==='roster' || mode==='normal' && replay?.completed,'arm-mode');
@@ -142,7 +143,7 @@ export function siteObservations(record:RetainedSite,site:Site,basis:PreStopScop
         return {saved,transcript:transcript(saved,stopped,!!recovered),stopped,recovered};
       });
       return publishSitePin(site,at,'arm.json',encode({...base,approval,core:sources.route.coreId,at:{run,action:parent,slot:'act'},plan:state.progress.plan,
-        shim,wrapper:{wrapper,wrapperSha256:actual.sha256,originalShimSha256:shim.sha256},capability,journal,permit,completed:replay?.completed??null,clean:!!state.progress.plan,armed:actual.sha256,
+        shim,wrapper:{wrapper,wrapperSha256:actual.sha256,originalShimSha256:shim.sha256},capability,journal,...pause,completed:replay?.completed??null,clean:!!state.progress.plan,armed:actual.sha256,
         services,admission:'roster',owners}));
     }
     if(op.step==='restart'){

@@ -1,3 +1,4 @@
+import {restorationPermit} from './deploy-ledger-pause';
 import {managerTransition} from './deploy-manager-transition';
 import {dirname,join} from 'node:path';
 import {lstatSync} from 'node:fs';
@@ -19,12 +20,13 @@ import {observeRestarters,type LedgerSources} from './deploy-ledger-managers';
 import {createManagerJobs} from './maintenance-jobs';
 import {sameJobs} from './maintenance-resume';
 import {observeProcesses} from './deploy-processes';
-import type {RestarterInventory} from './deploy-inhibit';
-import {readSiteArtifact} from './deploy-site-fence';
+import {requireMigrationRestarters,type RestarterInventory} from './deploy-inhibit';
+import {checkLedgerInhibition} from './deploy-ledger-restarters';
+import {localCheckpoint,readSiteArtifact,reserveObservation} from './deploy-site-fence';
 import type {SiteBootstrap} from './deploy-site-bootstrap';
 import type {RetainedSite} from './deploy-site-record';
-import {requireSite,sha} from './deploy-site-physical';
-import {captureLegacyShim} from './deploy-legacy-shim';
+import {installedBytes,requireSite,sha} from './deploy-site-physical';
+import {captureLegacyShim,reconcileHeldShim,inertTemplatePath,verifyInertTemplate,type ShimSnapshot} from './deploy-legacy-shim';
 import {approvedWrapper} from './deploy-site-wrapper';
 import {setTimeout as delay} from 'node:timers/promises';
 
@@ -105,11 +107,10 @@ export function launchBindings(record:RetainedSite,site:Site,source:LedgerSource
     const bytes=privateBytes(artifactPath(site,run,q.action,'act',name),1048576);
     return {from,artifact:{name,sha256:sha(bytes),bytes:bytes.length}};
   }
-  function permit(){
-    const p=state.proofs.find(p=>p.kind==='permit' && p.pin.machine===site.machine);
-    requireSite(p && p.generation===generation,'permit-missing');
-    const value=strictFleetJson(readSiteArtifact(site,p.pin.ref)) as {journal:Pin['ref'];shim:Pin['ref']};
-    const actual=privateBytes(artifactPath(site,run,p.pin.ref.from.action,'act','site-inhibition.json'),4096);
+  function permit(pause:Request){
+    const ref=restorationPermit(state,site,pause);
+    const value=strictFleetJson(readSiteArtifact(site,ref)) as {journal:Pin['ref'];shim:Pin['ref']};
+    const actual=privateBytes(artifactPath(site,run,ref.from.action,'act','site-inhibition.json'),4096);
     requireSite(actual.equals(encode(value.journal)),'inhibition-mismatch');
     return value;
   }
@@ -123,7 +124,7 @@ export function launchBindings(record:RetainedSite,site:Site,source:LedgerSource
   }
   const actor:TrialActorIO={
     async grant(root,q){
-      const g=grant(root,q.step,q.session),saved=await settled(root),{journal}=permit();
+      const g=grant(root,q.step,q.session),saved=await settled(root),{journal}=saved.recovery??permit(saved.pause);
       requireSite(same(g.request,q),'launch-mismatch');
       if(q.step==='restart'){
         const row=saved.scope.stopped.find(s=>s.home.sessionId===q.session),inputs=parseRestartInputs(g.inputs);
@@ -223,11 +224,29 @@ export function launchBindings(record:RetainedSite,site:Site,source:LedgerSource
     const receipt=artifactPath(site,run,q.action,'act','receipt.json');
     try {
       if(q.step==='resume' && !Object.hasOwn(inputs as object,'prior')){
-        const {shim}=permit();
-        await legacy.arm(q,{capability:saved.inputs.proof,journal:shim,async authorize(){
+        const {recovery,inputs:{proof,external}}=saved;
+        async function authorize(){
           requireSite(same(grant(root,q.step,q.session).request,q),'launch-mismatch');
-          await settled(root);await legacy.installed();
-        }});
+          const current=await settled(root);
+          await legacy.installed();
+          if (!recovery) return;
+          requireSite(current.recovery && same(current.recovery,recovery) && !current.scope.stopped.length,'pause-hold-drift');
+          const {from}=recovery.journal;
+          const checkpoint=localCheckpoint(site,from,generation);
+          requireSite(same(await checkpoint.checkpoint(),recovery.fence),'pause-hold-fence');
+          verifyInertTemplate(run,record.manifest,record.approval.manifestSha256,installedBytes(join(record.stage,inertTemplatePath)));
+          requireMigrationRestarters(await checkLedgerInhibition(site,external,recovery.journal,source.route,reserveObservation(site,from)));
+          requireSite(same(await checkpoint.checkpoint(),recovery.fence),'pause-hold-fence');
+        }
+        let shim:Pin['ref'];
+        if (recovery) {
+          const from={run,action:recovery.shimAction,slot:'act'};
+          const prior=strictFleetJson(readSiteArtifact(site,proof)) as {run:string;machine:string;cut:string;shim:Omit<ShimSnapshot,'bytes'>};
+          requireSite(prior.run===run && prior.machine===site.machine && prior.cut===sha(encode(approved.cut)) &&
+            prior.shim.path===snapshot.loader && prior.shim.sha256===snapshot.loaderSha256,'pause-hold-shim');
+          shim={from,artifact:await reconcileHeldShim(site,from,prior.shim,authorize)};
+        } else shim=permit(saved.pause).shim;
+        await legacy.arm(q,{capability:proof,journal:shim,authorize});
       }
       const expected=approvedWrapper(record.stage,record.manifest,record.approval.manifestSha256);
       requireSite(captureLegacyShim(snapshot.loader).sha256===expected.sha256,'wrapper-mismatch');

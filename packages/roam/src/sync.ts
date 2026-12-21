@@ -894,11 +894,18 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       }
     }
     for (const key of new Set(plan.holders.map(p => p.key))) {
-      if (key === "global") continue;
       const holders = plan.holders.filter(p => p.key === key && p.machine !== plan.hub);
+      // Global transfers already ran in pull-all, push-all order above.
+      // A failed transfer has its own outcome and cannot earn an ack.
+      if (key === "global" && holders.some(p => !ready.has(p.machine))) continue;
       try {
         for (const holder of holders) peerFor(holder);
-        await proveStore({ globalDb, open: k => (stores as StoreAdapter).openStore(k).db, transfer,
+        await proveStore({ globalDb, open: k => (stores as StoreAdapter).openStore(k).db,
+          async transfer(holder, direction) {
+            if (key !== "global") return transfer(holder, direction);
+            const state = results.get(holder.machine);
+            if (!state?.gathered.has(key) || !state.globalPushed) throw new SyncFailure(1, holderUnavailable);
+          },
           exchange: step => exchangeSeed(peerFor(step.receiver), key, step) }, plan, key);
       } catch (error) {
         for (const holder of holders) {

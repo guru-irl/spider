@@ -369,7 +369,9 @@ export function recoveryCensus(site:Site,at:ActionLocation,rows:readonly Session
       homes.push({...row.home,owner:null});turns.push({...turnReading(row,undefined,observedAt),state:'stopped'});
     }else{
       if(live.length!==1 || live[0].presence.pid!==owner.pid || live[0].presence.startIdentity!==owner.birth)invalid();
-      homes.push(row.home);turns.push(turnReading(row,live[0].presence.turn,observedAt));
+      const turn=turnReading(row,live[0].presence.turn,observedAt);
+      if(turn.state==='unknown')invalid();
+      homes.push(row.home);turns.push(turn);
     }
   }
   const result={strictness:'migration' as const,valid:true,unknown:0,homes,turns,busy:snapshot.busy};

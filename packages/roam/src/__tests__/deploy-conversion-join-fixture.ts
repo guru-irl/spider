@@ -20,6 +20,7 @@ export type ScanFault='replaced backup B'|'owner before read'|'owner after read'
   'restarter before read'|'restarter after read'|'store WAL'|'changed distributed plan'|'wrong local plan member'|'foreign backup reply';
 
 export type ConversionDisks={
+  sites:Record<string,Site>;
   release:ReturnType<typeof releaseDigest>;
   limits:{partBytes:number;planBytes:number};
   parts:Record<string,Artifact>;
@@ -192,5 +193,5 @@ function conversionDisks(root:string,machines:string[],hub:string,release:Return
     }},at,nonce);
     return fault==='foreign backup reply'?{...row,backup:backups[other].b}:row;
   }
-  return {release,prepare,scan,apply,copyPlan,limits,parts,inventory,directory,path,storeDigests};
+  return {sites,release,prepare,scan,apply,copyPlan,limits,parts,inventory,directory,path,storeDigests};
 }

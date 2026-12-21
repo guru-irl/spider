@@ -1,7 +1,7 @@
 import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import {
   createAgentSessionFromServices, createAgentSessionRuntime, createAgentSessionServices,
@@ -181,6 +181,23 @@ describe("named frozen memory through the real pi SDK", () => {
       expect(savedSections(s.host.session.sessionManager)).toHaveLength(firstTurn ? 1 : 2);
     });
   }
+
+  it("does not create or register a child folder when memory injection fails", () => {
+    vi.stubEnv("PI_SUBAGENT_CHILD", "1");
+    const cwd = join(root, "child-failure");
+    mkdirSync(cwd, { recursive: true });
+    execFileSync("git", ["init", "-q"], { cwd });
+    setGlobalDbPathForTests(join(root, "global.db"));
+    const handlers: Record<string, (...args: any[]) => unknown> = {};
+    registerHooks({ on(name, handler) { handlers[name] = handler; } });
+    vi.spyOn(injectionSnapshot, "readInjectionSnapshot").mockImplementation(() => { throw new Error("fixture failure"); });
+    const ctx = { cwd, sessionManager: { getSessionId: () => "child-session" } };
+    expect(handlers.before_agent_start({ systemPromptOptions: { sections: {} } }, ctx)).toBeUndefined();
+    expect(existsSync(join(cwd, ".spider", "project.db"))).toBe(false);
+    expect(existsSync(join(cwd, ".git", "spider", "repo.db"))).toBe(false);
+    const global = openGlobal(); dbs.push(global);
+    expect(global.prepare("SELECT project_key FROM projects").all()).toEqual([]);
+  });
 
   // An earlier extension can carry a previously composed prompt into another run.
   it("does not duplicate memory already present in another extension's force", async () => {

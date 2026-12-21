@@ -185,7 +185,7 @@ async function roundTrip(suite: Suite): Promise<void> {
 
 async function immediateReturn(suite: Suite): Promise<void> {
   const setupAt = performance.now();
-  const fixture = await relocateFixture(suite, { hubCoreWrapper: await stageRelocateHubCore(suite), dirtySource: false });
+  const fixture = await relocateFixture(suite, { hubCoreWrapper: await stageRelocateHubCore(suite), dirtySource: false, freshSource: true });
   const { hub, box, original } = fixture, id = original.sessionId;
   try {
     reportPhase(suite, 'setup', setupAt);
@@ -207,6 +207,6 @@ export const scenarios: readonly ScenarioDefinition[] = [
   { id: storyId('R18'), title: 'packaged Pi moves its transcript and context without its workspace', tiers: ['headless'],
     script: { scripts: { birth: seed } }, run: roundTrip },
   { id: storyId('R18-return'), title: 'packaged Pi returns on the first request after arrival', tiers: ['headless'],
-    script: { scripts: { birth: [tool('source-index', { action: 'index', source: 'fixture', content: 'relocation source' }), remember('source-memory', hubMemory), birth] } }, run: immediateReturn },
+    script: { scripts: { birth: [birth] } }, run: immediateReturn },
 ];
 registerScenarios(scenarios);

@@ -4,6 +4,7 @@ import type { ExtensionToolContext, ToolDefinition } from "@earendil-works/pi-co
 import { openDbAt, paths, setGlobalDbPathForTests, writeRoamMachineRole } from "@spider/db-core";
 import { DEFAULT_LIMITS } from "@spider/roam/contracts";
 import { inspectNativeMoveSource } from "@spider/roam/relocate/ordinary-source";
+import { createRelocateAdapters } from "@spider/roam/relocate/adapters";
 import { inspectSession } from "@spider/roam/session-file";
 import { readLocalIdentity } from "@spider/roam/runtime";
 import type { RelocateAdapterOptions } from "@spider/roam/relocate/types";
@@ -179,6 +180,31 @@ it("prepares a fresh native session for the real move source inspection", async 
   const inspected = await inspectNativeMoveSource(sessionId, options);
   expect(inspected.ok, JSON.stringify(inspected)).toBe(true);
   expect(inspected).toMatchObject({ ok: true, value: { project: { worktreeRoot: f.cwd } } });
+});
+
+it.each([true, false])("hub relocate prepares only a verified fresh native transcript (valid=%s)", async valid => {
+  const f = fixture({ unhomed: true });
+  const agent = join(f.root, "agent"), sessions = join(agent, "sessions", "checkout");
+  mkdirSync(sessions, { recursive: true });
+  const transcript = join(sessions, `2020-01-01_${sessionId}.jsonl`);
+  writeFileSync(transcript, JSON.stringify({ type: "session", version: 3, id: valid ? sessionId : "other-session", cwd: f.cwd, timestamp: "2020-01-01T00:00:00Z" }) + "\n" +
+    JSON.stringify({ type: "message", id: "entry", parentId: null, timestamp: "2020-01-01T00:00:00Z", message: { role: "user", content: [{ type: "text", text: "hello" }] } }) + "\n");
+  vi.stubEnv("PI_CODING_AGENT_DIR", agent);
+  writeRoamMachineRole(f.global, { version: 1, role: "hub", machineId: mac, hubMachineId: mac });
+  const options = { root: f.root, globalDb: f.global, config: readLocalIdentity(f.root), limits: DEFAULT_LIMITS, transport: {} } as RelocateAdapterOptions;
+  const result = await createRelocateAdapters(options).ports.initialSource!(sessionId);
+  expect(result.ok, JSON.stringify(result)).toBe(valid);
+  expect(existsSync(join(f.cwd, ".spider", "project.db"))).toBe(valid);
+  expect(existsSync(join(f.cwd, ".spider", "repo.db"))).toBe(valid);
+  if (valid) {
+    const inspected = await inspectNativeMoveSource(sessionId, options);
+    expect(inspected.ok, JSON.stringify(inspected)).toBe(true);
+    const db = openDbAt(join(f.cwd, ".spider", "project.db"), "worktree");
+    try { expect(db.prepare("SELECT origin_machine FROM sessions WHERE id=?").pluck().get(sessionId)).toBe(mac); }
+    finally { db.close(); }
+  } else {
+    expect(f.global.prepare("SELECT * FROM projects").all()).toEqual([]);
+  }
 });
 
 it("writes a queued move refusal to stderr in a headless session", async () => {

@@ -70,7 +70,7 @@ function sourceStopCheck(root: string, moveId: string) {
 const SOURCE = ['src', 'relocate-source'] as const;
 
 /** Start real packaged v0 services and a native Pi, but never create its session state. */
-export async function relocateFixture(suite: Suite, { hubCoreWrapper, dirtySource = true }: { hubCoreWrapper?: string; dirtySource?: boolean } = {}): Promise<RelocateFixture> {
+export async function relocateFixture(suite: Suite, { hubCoreWrapper, dirtySource = true, freshSource = false }: { hubCoreWrapper?: string; dirtySource?: boolean; freshSource?: boolean } = {}): Promise<RelocateFixture> {
   const cores = suite.cores;
   if (!cores || process.platform !== 'linux') throw new Error('v0 relocation needs the two owned Linux fixture cores');
   const source = await suite.projectInHome(cores.local.env.HOME, SOURCE);
@@ -128,13 +128,19 @@ export async function relocateFixture(suite: Suite, { hubCoreWrapper, dirtySourc
     await turn(hub, original, 'birth', 'ordinary source reply');
     const nativeStores = { project: join(source, '.spider', 'project.db'), repo: join(source, '.git', 'spider', 'repo.db') };
     const before = openDb(join(hub.root, 'spider.db'));
-    const project = openDb(nativeStores.project, { fileMustExist: true });
+    const project = openDbReadOnly(nativeStores.project);
     try {
       expect(before.prepare('SELECT * FROM session_homes WHERE session_id=?').get(sessionId)).toBeUndefined();
       expect(before.prepare('SELECT * FROM roam_locations WHERE session_id=?').get(sessionId)).toBeUndefined();
-      expect(project.prepare('SELECT * FROM roam_sessions WHERE session_id=?').get(sessionId)).toBeUndefined();
-      expect(project.prepare('SELECT origin_machine FROM sessions WHERE id=?').get(sessionId)).toEqual({ origin_machine: hub.id });
-    } finally { project.close(); before.close(); }
+      if (freshSource) {
+        expect(project).toBeUndefined();
+        expect(openDbReadOnly(nativeStores.repo)).toBeUndefined();
+      } else {
+        if (!project) throw new Error('seeded project store is missing');
+        expect(project.prepare('SELECT * FROM roam_sessions WHERE session_id=?').get(sessionId)).toBeUndefined();
+        expect(project.prepare('SELECT origin_machine FROM sessions WHERE id=?').get(sessionId)).toEqual({ origin_machine: hub.id });
+      }
+    } finally { project?.close(); before.close(); }
     if (dirtySource) {
       await writeFile(join(source, 'tracked.txt'), 'staged\n'); await git(source, ['add', 'tracked.txt']);
       await writeFile(join(source, 'tracked.txt'), 'working\n'); await writeFile(join(source, 'untracked.txt'), 'untracked fixture\n');

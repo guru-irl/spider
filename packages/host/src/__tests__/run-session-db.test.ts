@@ -8,6 +8,7 @@ import { makeRunHandler, teardownCoordinators, type ChildSpawnSpec } from "@spid
 import spiderExtension, { buildActionCtx, openSessionRunDb } from "../extension";
 import { dispatch, registerAction, type SpiderArgs } from "../dispatch";
 import { HostOrganismRuntime } from "../organism-runtime";
+import { registerDecisionSessions } from "../decisions/session";
 import { assertPreflightIsolation } from "./fixture-safety";
 
 const scratch = resolve(".spider/scratch/run-session-db-test");
@@ -286,6 +287,47 @@ describe("session-owned run records with an explicit child cwd", () => {
     expect(f.setupReceipts(sessionCwd)).toEqual([]);
     if (mode === "bound") expect(f.setupReceipts(f.repoA)).toEqual([]);
     organism.dispose();
+  });
+
+  it("uses the current session name on the first organism drain and setup failure", async () => {
+    vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+    const f = fixture();
+    let name = "Before";
+    const ctx = { cwd: f.repoA, sessionManager: { getSessionId: () => f.sessionId, getSessionName: () => name } } as never;
+    const organism = new HostOrganismRuntime(async () => null);
+    try {
+      const worker = organism.fromContext(ctx).worker;
+      expect(existsSync(join(f.repoA, ".spider", "project.db"))).toBe(false);
+      name = "At drain";
+      await worker.runDrain(f.sessionId, "before_compact", { transcript: [{ role: "user", content: "A first conversation" }] });
+      const db = openDbAt(join(f.repoA, ".spider", "project.db"), "worktree");
+      try { expect(db.prepare("SELECT name FROM sessions WHERE id=?").pluck().get(f.sessionId)).toBe("At drain"); }
+      finally { db.close(); }
+    } finally { organism.dispose(); }
+    const other = new HostOrganismRuntime(async () => null);
+    try {
+      other.recordSetupFailure("resolve", new Error("fixture failure"), {
+        cwd: f.repoB, sessionManager: { getSessionId: () => "failure-session", getSessionName: () => "Failure name" },
+      } as never);
+      const db = openDbAt(join(f.repoB, ".spider", "project.db"), "worktree");
+      try { expect(db.prepare("SELECT name FROM sessions WHERE id=?").pluck().get("failure-session")).toBe("Failure name"); }
+      finally { db.close(); }
+    } finally { other.dispose(); }
+  });
+
+  it("uses the current session name on the first decision write", () => {
+    vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+    const f = fixture(), hooks: Record<string, Function> = {};
+    let name = "Before";
+    const ctx = { cwd: f.repoA, sessionManager: { getSessionId: () => f.sessionId, getSessionName: () => name, getCwd: () => f.repoA } };
+    const sessions = registerDecisionSessions({ on: (event: string, handler: Function) => { hooks[event] = handler; }, sendMessage() {} } as never, () => true);
+    hooks.session_start({}, ctx);
+    expect(existsSync(join(f.repoA, ".spider", "project.db"))).toBe(false);
+    name = "At decision";
+    sessions.active()!.store.post({ title: "Choose", why: "The result depends on the choice.", question: "Which?", options: [{ label: "One", effect: "Choose the first option." }, { label: "Two", effect: "Choose the second option." }], multiSelect: false, waiting: false });
+    const db = openDbAt(join(f.repoA, ".spider", "project.db"), "worktree");
+    try { expect(db.prepare("SELECT name FROM sessions WHERE id=?").pluck().get(f.sessionId)).toBe("At decision"); }
+    finally { db.close(); hooks.session_shutdown(); }
   });
 
   it("does not repeat the cause's error type when reporting a session run DB open failure", () => {

@@ -576,24 +576,42 @@ export function openForWrite(project: ProjectInfo, scope: "worktree" | "repo", s
             selected.storeKeys?.worktree !== project.storeKeys?.worktree || selected.storeKeys?.repo !== project.storeKeys?.repo) {
           throw new StoreProofError("Project changed since resolution");
         }
-        const registered = catalog.prepare("SELECT 1 FROM projects WHERE project_key=?").get(project.projectKey) !== undefined;
-        if (project.storage === "native" && !project.storeKeys && registered &&
-            (!lstatSync(project.dbPath, { throwIfNoEntry: false })?.isFile() || !lstatSync(project.repoDbPath, { throwIfNoEntry: false })?.isFile())) {
-          throw new StoreProofError("Registered project store pair is missing");
+        const registration = catalog.prepare("SELECT db_path FROM projects WHERE project_key=?").get(project.projectKey) as { db_path: string } | undefined;
+        const registered = registration !== undefined;
+        if (project.storage === "native" && !project.storeKeys && registration && registration.db_path !== project.dbPath)
+          throw new StoreProofError("Project registration does not match the native store");
+        let missingNativeStore = false;
+        if (project.storage === "native" && !project.storeKeys) {
+          for (const file of [project.dbPath, project.repoDbPath]) {
+            const stat = lstatSync(file, { throwIfNoEntry: false });
+            if (stat && !stat.isFile()) throw new StoreProofError("Native store is not a regular file");
+            if (!stat) missingNativeStore = true;
+          }
         }
-        if (project.storage === "native" && !project.storeKeys && registered && sessionId) {
+        if (project.storage === "native" && !project.storeKeys && registered && !missingNativeStore && sessionId) {
           worktree = scope === "worktree" && existing ? existing : migrateOpened(openUnmigratedDbAt(project.dbPath, { fileMustExist: true }), "worktree");
           worktree.prepare("INSERT OR IGNORE INTO sessions(id,name,reason,started_at) VALUES (?,?,?,?)")
             .run(sessionId, sessionName?.trim() || null, "first-write", Date.now());
         }
-        if (project.storage === "native" && !project.storeKeys && !registered) {
+        if (project.storage === "native" && !project.storeKeys && (!registered || missingNativeStore)) {
           const repoTarget = repoLocator(catalog, project, discover);
           if (!repoTarget) throw new StoreProofError("Missing repo store");
           const openTarget = (target: StoreLocator, kind: "worktree" | "repo") => {
-            if (existing && scope === kind) return existing;
-            const raw = target.link ? openLinkedStore(catalog, target.link, file => openUnmigratedDbAt(file, { fileMustExist: true }))
+            const present = lstatSync(target.file, { throwIfNoEntry: false }) !== undefined;
+            const raw = existing && scope === kind ? existing : target.link
+              ? openLinkedStore(catalog, target.link, file => openUnmigratedDbAt(file, { fileMustExist: true }))
               : openUnmigratedDbAt(target.file);
-            return migrateOpened(raw, kind);
+            try {
+              if (registered && present && !target.link && raw.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='roam_meta'").get()) {
+                const machine = raw.prepare("SELECT machine_id FROM roam_meta WHERE id=1").pluck().get();
+                const local = catalog.prepare("SELECT machine_id FROM roam_meta WHERE id=1").pluck().get();
+                if (machine && local && machine !== local) throw new StoreProofError("Native store identity does not match the registration");
+              }
+              return raw === existing ? raw : migrateOpened(raw, kind);
+            } catch (error) {
+              if (raw !== existing && raw.raw.open) raw.close();
+              throw error;
+            }
           };
           // Validate existing files before creating a missing sibling.
           const targets: Array<["worktree" | "repo", StoreLocator]> = [["worktree", { file: project.dbPath }], ["repo", repoTarget]];

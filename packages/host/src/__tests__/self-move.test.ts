@@ -1,9 +1,9 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ExtensionToolContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { openDbAt, paths, setGlobalDbPathForTests, writeRoamMachineRole } from "@spider/db-core";
+import { openDbAt, openForWrite, paths, resolveProject, setGlobalDbPathForTests, writeRoamMachineRole } from "@spider/db-core";
 import { DEFAULT_LIMITS } from "@spider/roam/contracts";
-import { inspectNativeMoveSource } from "@spider/roam/relocate/ordinary-source";
+import { bindNativeMoveSource, inspectNativeMoveSource } from "@spider/roam/relocate/ordinary-source";
 import { createRelocateAdapters } from "@spider/roam/relocate/adapters";
 import { inspectSession } from "@spider/roam/session-file";
 import { readLocalIdentity } from "@spider/roam/runtime";
@@ -180,6 +180,69 @@ it("prepares a fresh native session for the real move source inspection", async 
   const inspected = await inspectNativeMoveSource(sessionId, options);
   expect(inspected.ok, JSON.stringify(inspected)).toBe(true);
   expect(inspected).toMatchObject({ ok: true, value: { project: { worktreeRoot: f.cwd } } });
+});
+
+it.each([
+  ["worktree", "move-first"], ["worktree", "write-first"],
+  ["repo", "move-first"], ["repo", "write-first"],
+] as const)("accepts registered legacy %s source for %s without writing during inspection", async (scope, order) => {
+  const f = fixture({ unhomed: true });
+  const agent = join(f.root, "agent"), sessions = join(agent, "sessions", "checkout");
+  mkdirSync(sessions, { recursive: true });
+  writeFileSync(join(sessions, `2020-01-01_${sessionId}.jsonl`), JSON.stringify({ type: "session", version: 3, id: sessionId, cwd: f.cwd, timestamp: "2020-01-01T00:00:00Z" }) + "\n" +
+    JSON.stringify({ type: "message", id: "entry", parentId: null, timestamp: "2020-01-01T00:00:00Z", message: { role: "user", content: [{ type: "text", text: "hello" }] } }) + "\n");
+  vi.stubEnv("PI_CODING_AGENT_DIR", agent);
+  writeRoamMachineRole(f.global, { version: 1, role: "hub", machineId: mac, hubMachineId: mac });
+  const project = resolveProject(f.cwd);
+  const existing = scope === "worktree" ? project.dbPath : project.repoDbPath;
+  const missing = scope === "worktree" ? project.repoDbPath : project.dbPath;
+  const db = openDbAt(existing, scope);
+  try {
+    db.prepare("UPDATE roam_meta SET machine_id=? WHERE id=1").run(mac);
+    if (scope === "worktree") db.prepare("INSERT INTO sessions(id,origin_machine,started_at) VALUES (?,?,?)").run(sessionId, mac, 1);
+    db.exec("CREATE TABLE legacy_marker(value TEXT); INSERT INTO legacy_marker VALUES ('keep')");
+  } finally { db.close(); }
+  const options = { root: f.root, globalDb: f.global, config: readLocalIdentity(f.root), limits: DEFAULT_LIMITS, transport: {} } as RelocateAdapterOptions;
+  expect(existsSync(missing)).toBe(false);
+  const before = await inspectNativeMoveSource(sessionId, options);
+  expect(before.ok, JSON.stringify(before)).toBe(true);
+  expect(existsSync(missing)).toBe(false);
+  const selectMove = () => createRelocateAdapters(options).ports.initialSource!(sessionId);
+  if (order === "move-first") expect(await selectMove()).toEqual({ ok: true, value: mac });
+  else openForWrite(resolveProject(f.cwd, { mode: "read-only" }), "worktree", sessionId).close();
+  expect(existsSync(missing)).toBe(true);
+  const after = await inspectNativeMoveSource(sessionId, options);
+  expect(after.ok, JSON.stringify(after)).toBe(true);
+  expect(await selectMove()).toEqual({ ok: true, value: mac });
+  if (!after.ok) throw new Error("Legacy source inspection failed");
+  const home: RunningHome = { sessionId, machineId: mac, epoch: 1, state: "running", destination: null, moveId: null, updatedAt: 1 };
+  const placement = bindNativeMoveSource(after.value, home, options);
+  expect(placement).toMatchObject({ sessionId, machineId: mac });
+  expect(placement.stores).toHaveLength(2);
+  expect((await inspectNativeMoveSource(sessionId, options)).ok).toBe(true);
+  const unchanged = openDbAt(existing, scope);
+  try { expect(unchanged.prepare("SELECT value FROM legacy_marker").pluck().get()).toBe("keep"); }
+  finally { unchanged.close(); }
+});
+
+it.each(["worktree", "repo"] as const)("refuses a registered legacy %s source with a foreign store identity", async scope => {
+  const f = fixture({ unhomed: true });
+  const agent = join(f.root, "agent"), sessions = join(agent, "sessions", "checkout");
+  mkdirSync(sessions, { recursive: true });
+  writeFileSync(join(sessions, `2020-01-01_${sessionId}.jsonl`), JSON.stringify({ type: "session", version: 3, id: sessionId, cwd: f.cwd, timestamp: "2020-01-01T00:00:00Z" }) + "\n" +
+    JSON.stringify({ type: "message", id: "entry", parentId: null, timestamp: "2020-01-01T00:00:00Z", message: { role: "user", content: [{ type: "text", text: "hello" }] } }) + "\n");
+  vi.stubEnv("PI_CODING_AGENT_DIR", agent);
+  writeRoamMachineRole(f.global, { version: 1, role: "hub", machineId: mac, hubMachineId: mac });
+  const project = resolveProject(f.cwd);
+  const existing = scope === "worktree" ? project.dbPath : project.repoDbPath;
+  const missing = scope === "worktree" ? project.repoDbPath : project.dbPath;
+  const db = openDbAt(existing, scope);
+  try { db.prepare("UPDATE roam_meta SET machine_id=? WHERE id=1").run(box); }
+  finally { db.close(); }
+  const options = { root: f.root, globalDb: f.global, config: readLocalIdentity(f.root), limits: DEFAULT_LIMITS, transport: {} } as RelocateAdapterOptions;
+  expect(await inspectNativeMoveSource(sessionId, options)).toMatchObject({ ok: false, refusal: { code: "source-binding-unproved" } });
+  expect(await createRelocateAdapters(options).ports.initialSource!(sessionId)).toMatchObject({ ok: false, refusal: { code: "source-binding-unproved" } });
+  expect(existsSync(missing)).toBe(false);
 });
 
 it.each([true, false])("hub relocate prepares only a verified fresh native transcript (valid=%s)", async valid => {

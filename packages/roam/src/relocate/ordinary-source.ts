@@ -188,10 +188,7 @@ export async function prepareNativeMoveSource(id: SessionId, options: RelocateAd
         if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
         throw error;
       });
-      if (!present) {
-        if (binding) return bindingUnproved();
-        continue;
-      }
+      if (!present) continue;
       const valid = readAvailableProjectDb(file, db => {
         const meta = db.prepare("SELECT machine_id, store_key FROM roam_meta WHERE id=1").get() as { machine_id: string; store_key: string | null } | undefined;
         const session = scope === "worktree" ? db.prepare("SELECT origin_machine FROM sessions WHERE id=?").get(id) as { origin_machine: string } | undefined : undefined;
@@ -203,8 +200,6 @@ export async function prepareNativeMoveSource(id: SessionId, options: RelocateAd
       if (scope === "worktree" && registered === undefined) return refusal("source-binding-unproved",
         "The source project database is not registered.", "Make a durable write in this session, such as indexing content, then retry relocation.");
     }
-    // Existing bindings must pass the original inspection unchanged.
-    if (binding) return { ok: true, value: undefined };
     const db = openForWrite(project, "worktree", id, undefined, candidate.value.name);
     try {
       db.prepare("INSERT OR IGNORE INTO sessions(id,name,reason,started_at) VALUES (?,?,?,?)").run(id, candidate.value.name, "first-write", Date.now());
@@ -222,20 +217,34 @@ export async function inspectNativeMoveSource(id: SessionId, options: RelocateAd
   try {
     const registered = globalDb.prepare("SELECT db_path FROM projects WHERE project_key=?").pluck().get(project.projectKey);
     if (registered !== project.dbPath) return bindingUnproved();
+    let present = 0, worktreePresent = false;
     for (const [file, scope] of [[project.dbPath, "worktree"], [project.repoDbPath, "repo"]] as const) {
+      const stat = await lstat(file).catch(error => {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+        throw error;
+      });
+      if (!stat) {
+        if (project.storeKeys) return bindingUnproved();
+        continue;
+      }
+      if (!stat.isFile() || stat.isSymbolicLink()) return bindingUnproved();
       const valid = readAvailableProjectDb(file, db => {
         const meta = db.prepare("SELECT machine_id, store_key FROM roam_meta WHERE id=1").get() as { machine_id: string; store_key: string | null } | undefined;
         return Number(db.pragma("user_version")) === SCHEMA_VERSION && meta?.machine_id === config.machineId &&
           (meta.store_key === null || storeScope(meta.store_key) === scope);
       });
       if (!valid) return bindingUnproved();
+      present++;
+      if (scope === "worktree") worktreePresent = true;
     }
-    const match = readAvailableProjectDb(project.dbPath, db => ({
+    if (!present) return bindingUnproved();
+    const match = worktreePresent ? readAvailableProjectDb(project.dbPath, db => ({
       session: db.prepare("SELECT origin_machine FROM sessions WHERE id=?").pluck().get(id),
       member: db.prepare("SELECT epoch,state FROM roam_sessions WHERE session_id=?").get(id) as NativeMoveSource["member"],
-    }));
-    if (!match || match.session !== config.machineId) return bindingUnproved();
-    return { ok: true, value: { project, origin, logicalPath, verifiedHubProject: verifiedHubProjectPath(project), member: match.member } };
+    })) : undefined;
+    if (worktreePresent && (!match || match.session !== undefined && match.session !== config.machineId ||
+        match.session === undefined && (present === 2 || project.storeKeys))) return bindingUnproved();
+    return { ok: true, value: { project, origin, logicalPath, verifiedHubProject: verifiedHubProjectPath(project), member: match?.member } };
   } catch (error) {
     return error instanceof MoveRefusal ? refusal(error.code as V0RefusalCode, error.message) : bindingUnproved();
   }

@@ -1,6 +1,6 @@
 import { withPiEvents, hostUnitPorts } from './fixtures/pi-events';
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { bindSession, openForWrite, openGlobal, openDbAt, paths, resolveProject, setGlobalDbPathForTests, type Db } from "@spider/db-core";
@@ -93,14 +93,56 @@ it("does not follow a symlinked sibling while registering a first write", () => 
   expect(openGlobal().prepare("SELECT project_key FROM projects").all()).toEqual([]);
 });
 
-it("does not recreate a lost sibling when writing a registered project", async () => {
+it.each(["worktree", "repo"] as const)("preserves a registered legacy %s store and creates its sibling on the first write", async scope => {
   vi.stubEnv("PI_SUBAGENT_CHILD", "0");
-  const cwd = root(), f = setup(cwd);
+  const cwd = root();
+  const project = resolveProject(cwd);
+  const existing = scope === "worktree" ? project.dbPath : project.repoDbPath;
+  const legacy = openDbAt(existing, scope);
+  try { legacy.exec("CREATE TABLE legacy_marker(value TEXT); INSERT INTO legacy_marker VALUES ('keep')"); }
+  finally { legacy.close(); }
+  const inode = statSync(existing).ino;
+  const f = setup(cwd);
   await f.emit("session_start");
+  expect(stores(cwd)).toEqual({ project: scope === "worktree", repo: scope === "repo", registrations: [cwd] });
   await f.execute({ action: "index", source: "first", content: "quartz" });
-  rmSync(join(cwd, ".spider", "repo.db"), { force: true });
-  await expect(f.execute({ action: "index", source: "second", content: "cobalt" })).rejects.toThrow("Registered project store pair is missing");
-  expect(existsSync(join(cwd, ".spider", "repo.db"))).toBe(false);
+  expect(stores(cwd)).toEqual({ project: true, repo: true, registrations: [cwd] });
+  expect(statSync(existing).ino).toBe(inode);
+  const reopened = openDbAt(existing, scope);
+  try { expect(reopened.prepare("SELECT value FROM legacy_marker").pluck().get()).toBe("keep"); }
+  finally { reopened.close(); }
+});
+
+it("does not follow a symlinked sibling for a registered native project", () => {
+  const cwd = root(), external = join(cwd, "other.db");
+  const project = resolveProject(cwd);
+  openDbAt(project.dbPath, "worktree").close();
+  openDbAt(external, "repo").close();
+  symlinkSync(external, project.repoDbPath);
+  expect(() => openForWrite(project, "worktree", "registered-session")).toThrow("Native store is not a regular file");
+});
+
+it.each(["worktree", "repo"] as const)("refuses a registered legacy %s store with a foreign identity", scope => {
+  const cwd = root();
+  const project = resolveProject(cwd);
+  const existing = scope === "worktree" ? project.dbPath : project.repoDbPath;
+  const missing = scope === "worktree" ? project.repoDbPath : project.dbPath;
+  const db = openDbAt(existing, scope);
+  try { db.prepare("UPDATE roam_meta SET machine_id=? WHERE id=1").run("22222222-2222-4222-8222-222222222222"); }
+  finally { db.close(); }
+  expect(() => openForWrite(project, scope === "worktree" ? "repo" : "worktree")).toThrow("Native store identity does not match");
+  expect(existsSync(missing)).toBe(false);
+});
+
+it("refuses a legacy store whose registered project path differs", () => {
+  const cwd = root();
+  const project = resolveProject(cwd);
+  openDbAt(project.dbPath, "worktree").close();
+  const registered = join(cwd, "different-project.db");
+  openGlobal().prepare("UPDATE projects SET db_path=? WHERE project_key=?").run(registered, project.projectKey);
+  expect(() => openForWrite(project, "repo")).toThrow("Project registration does not match");
+  expect(existsSync(project.repoDbPath)).toBe(false);
+  expect(openGlobal().prepare("SELECT db_path FROM projects WHERE project_key=?").pluck().get(project.projectKey)).toBe(registered);
 });
 
 it("a first repo write creates both native stores and the owning session", async () => {

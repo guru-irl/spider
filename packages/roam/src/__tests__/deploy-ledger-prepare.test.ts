@@ -534,6 +534,8 @@ describe("first-plan providers", () => {
   it("rechecks the saved backup on observe without running backup again",async () => {
     const f = providerFixture("db:backup-a","observe");
     f.setInput({version:1,verb:"db:backup-a",inventory:f.ref});
+    f.ports.readInventory=async()=>{f.log.push("read-inventory");return {...f.inventory,stores:["/other/project.db"]};};
+    f.ports.verify=async(_site,_ref,paths)=>{expect(paths).toContain("/other/project.db"); f.log.push("verify-backup");};
     const provider = preparationProviders(f.ports).get("db:backup-a") as Provider;
     const result = await provider.observe(f.site,f.request,f.request.nonce);
     expect(result.action).toBe(f.request.action);

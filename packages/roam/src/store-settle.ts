@@ -1,3 +1,5 @@
+import { execFileSync } from "node:child_process";
+import { trustedDirectory } from "./trusted-directory.ts";
 import Database from "better-sqlite3";
 import { createHash } from "node:crypto";
 import { closeSync, constants, fchmodSync, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, readSync, readdirSync, realpathSync, writeFileSync, type Stats } from "node:fs";
@@ -94,6 +96,7 @@ function inspect(path: string): Candidate {
   const hold = (reason: HoldReason): Candidate => ({ entry: { path, kind: "hold", reason }, files: [] });
   let names: string[];
   try {
+    if (!trustedDirectory(dirname(path))) return hold("owner");
     if (realpathSync(dirname(path)) !== dirname(path)) throw new Error("invalid-path");
     names = readdirSync(dirname(path));
   } catch (error) {
@@ -318,14 +321,37 @@ function readPaths(file: string): string[] {
   } finally { closeSync(fd); }
 }
 
+function reserveOutput(dir: number, file: string): number {
+  const flags = constants.O_WRONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+  if (process.platform === "linux") {
+    return openSync(`/proc/self/fd/${dir}/${basename(file)}`, flags | constants.O_CREAT | constants.O_EXCL, 0o600);
+  }
+  if (process.platform !== "darwin") throw new Error("invalid-output");
+  // Darwin has no /proc/self/fd traversal and Node exposes no openat. Reserve
+  // relative to the inherited directory, then require that inode before writing.
+  const identity = execFileSync("/usr/bin/perl", ["-e", `
+    use Fcntl qw(O_WRONLY O_CREAT O_EXCL O_NOFOLLOW);
+    open(my $dir, "<&=3") or die; chdir($dir) or die;
+    sysopen(my $out, $ARGV[0], O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW, 0600) or die;
+    print join(":", (stat($out))[0,1]);
+  `, "--", basename(file)], { env: {}, stdio: ["ignore", "pipe", "pipe", dir], encoding: "utf8", timeout: 5000 });
+  const fd = openSync(file, flags);
+  try {
+    const st = fstatSync(fd, { bigint: true });
+    if (!st.isFile() || st.nlink !== 1n || `${st.dev}:${st.ino}` !== identity) throw new Error("invalid-output");
+    return fd;
+  } catch (error) { closeSync(fd); throw error; }
+}
+
 function writePlan(file: string, produce: () => unknown): void {
   if (!canonicalPath(file)) throw new Error("invalid-output");
+  if (!trustedDirectory(dirname(file))) throw new Error("invalid-output");
   const parent = dirname(file), stat = privateDirectory(parent);
   const dir = openSync(parent, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
   try {
     const checked = fstatSync(dir);
     if (checked.dev !== stat.dev || checked.ino !== stat.ino || (checked.mode & 0o077) !== 0 || (process.getuid && checked.uid !== process.getuid())) throw new Error("invalid-output");
-    const fd = openSync(file, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+    const fd = reserveOutput(dir, file);
     try {
       fchmodSync(fd, 0o600);
       const reserved = fstatSync(fd), reservedLeaf = lstatSync(file);

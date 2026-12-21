@@ -674,6 +674,8 @@ it("requires 0600 files on macOS only when another human UID is running", () => 
   expect(planSettle([path], { holders })).toEqual([{ path, kind: "hold", reason: "holder-unknown" }]);
   chmodSync(path, 0o600); chmodSync(dirname(path), 0o770);
   onTestFinished(() => chmodSync(dirname(path), 0o700));
+  expect(planSettle([path], { holders })).toEqual([{ path, kind: "hold", reason: "owner" }]);
+  chmodSync(dirname(path), 0o700);
   expect(planSettle([path], { holders })).toEqual([{ path, kind: "settle" }]);
   chmodSync(`${path}-shm`, 0o640);
   expect(planSettle([path], { holders })).toEqual([{ path, kind: "hold", reason: "holder-unknown" }]);

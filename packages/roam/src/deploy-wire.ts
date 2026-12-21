@@ -1,3 +1,4 @@
+import { isThinkingLevel, type ThinkingLevel } from "@spider/db-core/thinking";
 import { createHash } from "node:crypto";
 import { lstatSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
@@ -16,7 +17,7 @@ export type Placement = {space:string|null;tab:string|null};
 export type Session = {
   home:Home; kind:"managed"|"resident"; launcher:"herdr-pane"|"herdr-shell-child";
   uid:number; createdAt:number; boot:string; core:string; terminal:string; cwd:string; file:string;
-  provider:string; model:string; thinking:"off"|"minimal"|"low"|"medium"|"high"|"xhigh"|"max";
+  provider:string; model:string; thinking:ThinkingLevel;
   placement?:Placement;
 };
 export type Roster = { sessions:readonly Session[]; jobs:readonly Job[]; external:Artifact; writers:Artifact;
@@ -83,7 +84,7 @@ export function parseSession(value:unknown):Session {
   check((launcher === "herdr-pane" || launcher === "herdr-shell-child") && uint(uid) && uint(createdAt) && text(boot) && path(cwd) && path(file));
   check([core,terminal].every(v => text(v,64) && /^[A-Za-z0-9_-]+$/.test(v)) &&
     [provider,model].every(v => text(v,128) && /^[A-Za-z0-9._/:-]+$/.test(v)) &&
-    text(thinking) && ["off","minimal","low","medium","high","xhigh","max"].includes(thinking));
+    text(thinking) && isThinkingLevel(thinking));
   return value as Session;
 }
 

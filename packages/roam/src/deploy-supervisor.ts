@@ -1,4 +1,5 @@
 import { trustedDirectory } from "./trusted-directory";
+import { isThinkingLevel } from "@spider/db-core/thinking";
 import {parseActionSpec} from "./deploy-ledger-grant";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from 'node:fs';
 import { createHash, randomBytes } from 'node:crypto';
@@ -107,7 +108,7 @@ function shape(value:unknown,keys:readonly string[]):value is Record<string,unkn
 function validSelection(value:unknown):value is RestartSelection {
   return shape(value,['provider','model','thinking']) && typeof value.provider === 'string' && label.test(value.provider) &&
     typeof value.model === 'string' && label.test(value.model) && typeof value.thinking === 'string' &&
-    ['off','minimal','low','medium','high','xhigh','max'].includes(value.thinking);
+    isThinkingLevel(value.thinking);
 }
 function validReference(value:unknown):value is RestartReference {
   if (!shape(value,['artifact','from']) || !shape(value.artifact,['name','sha256','bytes']) || !shape(value.from,['run','action','slot'])) return false;

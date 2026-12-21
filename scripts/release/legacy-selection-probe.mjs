@@ -1,3 +1,4 @@
+import { isThinkingLevel } from "../../dist/roam/legacy-binding.mjs";
 import { isAbsolute, resolve } from "node:path";
 
 // The caller binds the launch credential and the private observation writer.
@@ -18,7 +19,7 @@ export function registerLegacySelectionProbe(pi, record) {
       typeof leaf !== "string" || !leaf || leaf.length > 128 || /[\u0000-\u001f\u007f-\u009f]/.test(leaf) ||
       typeof provider !== "string" || !/^[A-Za-z0-9._/:-]{1,128}$/.test(provider) ||
       typeof model !== "string" || !/^[A-Za-z0-9._/:-]{1,128}$/.test(model) ||
-      !["off","minimal","low","medium","high","xhigh","max"].includes(thinking) ||
+      !isThinkingLevel(thinking) ||
       (ctx.thinkingLevel !== undefined && ctx.thinkingLevel !== thinking)) throw Error("legacy-selection-unverified");
     await record({session,file,leaf,provider,model,thinking,pid:process.pid});
   });

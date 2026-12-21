@@ -1,3 +1,4 @@
+import { isThinkingLevel } from "@spider/db-core/thinking";
 import { createHash, randomBytes } from "node:crypto";
 import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, readSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, resolve } from "node:path";
@@ -144,7 +145,7 @@ function transcript(file:string, prior?:Pick<Pin,'leaf'|'bytes'|'sha256'>):Trans
         provider = entry.provider; model = entry.modelId;
       }
       if (entry.type === "thinking_level_change" && thinking === undefined) {
-        if (typeof entry.thinkingLevel !== "string" || !["off","minimal","low","medium","high","xhigh","max"].includes(entry.thinkingLevel)) invalid();
+        if (!isThinkingLevel(entry.thinkingLevel)) invalid();
         thinking = entry.thinkingLevel as Selection["thinking"];
       }
       id = entry.parent;
@@ -159,7 +160,7 @@ function selectedSelection(recorded:Partial<Selection>, live?:Readonly<{provider
   const chosen = live ?? recorded;
   if (typeof chosen.provider !== 'string' || !/^[A-Za-z0-9._/:-]{1,128}$/.test(chosen.provider) ||
       typeof chosen.model !== 'string' || !/^[A-Za-z0-9._/:-]{1,128}$/.test(chosen.model) ||
-      typeof chosen.thinking !== 'string' || !['off','minimal','low','medium','high','xhigh','max'].includes(chosen.thinking) ||
+      !isThinkingLevel(chosen.thinking) ||
       recorded.provider !== undefined && recorded.provider !== chosen.provider || recorded.model !== undefined && recorded.model !== chosen.model ||
       recorded.thinking !== undefined && recorded.thinking !== chosen.thinking) invalid();
   return {provider:chosen.provider,model:chosen.model,thinking:chosen.thinking as Selection['thinking']};

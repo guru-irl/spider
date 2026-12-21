@@ -1,3 +1,4 @@
+export { isThinkingLevel } from "@spider/db-core/thinking";
 import {processStartTime} from '../../subagents/src/process-identity';
 import {bindLaunch,readAdmission,takeLaunchFile} from './deploy-admission';
 

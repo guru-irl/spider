@@ -5,7 +5,7 @@ export type { Inventory } from './deploy-ledger-sources';
 import { createHash } from "node:crypto";
 import { closeSync, constants, fchmodSync, fstatSync, fsyncSync, lstatSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, realpathSync, rmSync, statfsSync, writeFileSync, writeSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import Database from "better-sqlite3";
+import { openSqliteRaw } from "@spider/db-core";
 import type { Digest } from "./fleet-record";
 import { requireMigrationQuiet } from "./deploy-roster";
 import { requireMigrationRestarters, type InhibitionJournal } from "./deploy-inhibit";
@@ -170,7 +170,7 @@ function validateDb(site: Site, at: At, store: string, rows: readonly FileRow[])
       check((header[18] === 1 && header[19] === 1) || (header[18] === 2 && header[19] === 2));
       check(!find(store + "-wal") || header[18] === 2 && header[19] === 2);
     } finally { closeSync(fd); }
-    const db = new Database(mainPath, { fileMustExist: true });
+    const db = openSqliteRaw(mainPath, { fileMustExist: true });
     try {
       const version = db.pragma("user_version", { simple: true });
       check(typeof version === "number" && Number.isSafeInteger(version) && version >= 0 &&

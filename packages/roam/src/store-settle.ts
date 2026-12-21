@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { trustedDirectory } from "./trusted-directory.ts";
-import Database from "better-sqlite3";
+import { openSqliteRaw } from "@spider/db-core";
 import { createHash } from "node:crypto";
 import { closeSync, constants, fchmodSync, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, readSync, readdirSync, realpathSync, writeFileSync, type Stats } from "node:fs";
 import { basename, dirname, isAbsolute, join, normalize } from "node:path";
@@ -198,7 +198,7 @@ function settleScanned(path: string, deps: SettleDeps, scanned?: { entry: Settle
   if (requiresPrivate && !privateFromOtherUsers(current.files)) return { path, kind: "held-after", reason: "holder-unknown" };
   let failed = false;
   try {
-    const db = deps.open ? deps.open(path) : new Database(path, { fileMustExist: true });
+    const db = deps.open ? deps.open(path) : openSqliteRaw(path, { fileMustExist: true });
     try { db.prepare("SELECT count(*) FROM sqlite_schema").get(); } finally { db.close(); }
   } catch { failed = true; }
   let after: MainEvidence;

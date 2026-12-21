@@ -82,10 +82,21 @@ export function hubChannel(owner:OwnerDeployment,spec:MigrationSpec,facts:Record
         requireHub(sessions && sessionDigest(sessions)===facts[machine].rosterSha256 && supplied.approved.managers.route.coreId===member.core,'delivery-identity');
         const manifest=privateBytes(`${owner.archive}.deploy.json`,4*trialLimit);
         requireHub(digest(manifest)===owner.approval.manifestSha256,'manifest-mismatch');
-        const fixed={...supplied.approved,approval:owner.approval,scope:owner.retained!.scope,sessions,manifest:manifest.toString('utf8')};
+        const fixed={...supplied.approved,...(spec.cut.mode==='apply'?{apply:owner.apply}:{}),approval:owner.approval,scope:owner.retained!.scope,sessions,manifest:manifest.toString('utf8')};
         const approved=canonicalJson({spec,documents:fixed});
         requireHub(!Object.keys(supplied.current).some(key=>Object.hasOwn(fixed,key)),'delivery-conflict');
-        const body={seq,prev,approvedSha256:digest(Buffer.from(approved)),log:raw,documents:supplied.current};
+        const current={...supplied.current};
+        if (spec.cut.mode==='apply') {
+          requireHub(owner.apply && !Object.hasOwn(current,'applyPlan') && !Object.hasOwn(current,'applyDecision'),'apply-authority');
+          for (const {event} of raw.journal) {
+            if (event.kind==='child' && event.first) {
+              const {answer}=event.first;
+              const text=(name:string)=>privateBytes(join(dir,answer.from.action,'act',name),1048576).toString('utf8');
+              current.applyDecision={request:text('cut-request.json'),answer:text('cut-answer.json'),used:text('cut-used.json')};
+            }
+          }
+        }
+        const body={seq,prev,approvedSha256:digest(Buffer.from(approved)),log:raw,documents:current};
         const head={seq,prev,digest:digest(encode(body))};
         publishEvidence(file,encode({approved,head,log:canonicalJson({...body,digest:head.digest})}));
       }
@@ -101,7 +112,7 @@ export function hubChannel(owner:OwnerDeployment,spec:MigrationSpec,facts:Record
     });
   }
   async function refresh(machine:Machine,request:Omit<Extract<TrialInputs['refresh'],{kind:'permit'}>,'head'>|
-    {kind:'cold';nonce:string;action:string}|{kind:'backup';nonce:string;source:Pin}|{kind:'readiness';nonce:string},revision?:number) {
+    {kind:'cold';nonce:string;action:string}|{kind:'backup';nonce:string;source:Pin}|{kind:'readiness';nonce:string}|{kind:'conversion';nonce:string},revision?:number) {
     const head=await deliver(machine,revision);
     const response=await invoke(machine,'refresh',{...request,head});
     requireHub(response.kind===request.kind && response.pin.machine===machine && response.pin.ref.from.run===spec.run,'refresh-origin');
@@ -153,7 +164,7 @@ export function hubChannel(owner:OwnerDeployment,spec:MigrationSpec,facts:Record
     const startJob:typeof jobs.startJob=async(...args)=>{
       await before(...args);
       const [site,q]=args;
-      if(q.step!=='prepare' || q.parent===q.run) return jobs.startJob(...args);
+      if((q.step!=='prepare' && q.step!=='convert') || q.parent===q.run) return jobs.startJob(...args);
       // localJobs invokes verification only after it has exclusively published this exact request.
       const launch=childLaunch(hub.root,q);
       return localJobs(async(s,stage)=>{

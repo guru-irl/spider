@@ -155,12 +155,7 @@ test("apply needs its own live migration approval and decision wording", async (
   const peers=Array.from({length:7},(_,i)=>({uuid:`00000000-0000-4000-8000-${String(i+10).padStart(12,"0")}`,core:`core-${i}`}));
   const input={archiveSha256:"c".repeat(64),releaseSha256:scope.releaseSha256,manifestSha256:"d".repeat(64),platformsSha256:"e".repeat(64),hub:session,peers,controller:session,cohort:scope.cohort,operation:"migration" as const,migration:apply};
   expect(decisionApprovalText({...scope,operation:"migration",migration:apply})).toContain("mode apply");
-  const approval=await saveDeployApproval(root,input,()=>"00000000-0000-4000-8000-000000000003");
-  const release={archiveSha256:input.archiveSha256,releaseSha256:input.releaseSha256,build:"fixture",pi:"fixture",lockSha256:"a".repeat(64),readyAt:1,schema:14};
-  let starts=0;
-  await expect(useDeployApproval(root,approval,release,"trial",scope.cohort,async()=>++starts,migration)).rejects.toThrow();
-  expect(starts).toBe(0);
-  expect(await useDeployApproval(root,approval,release,"migration",scope.cohort,async()=>++starts,apply)).toBe(1);
+  await expect(saveDeployApproval(root,input)).rejects.toThrow("new-trial-required");
 });
 
 test("approval inspection binds the archive, sidecars and original readiness", async ({onTestFinished}) => {
@@ -272,7 +267,7 @@ test("interactive scope includes the archive and both sidecar digests", async ({
   expect(interactive).toHaveBeenCalledOnce();expect(approval).toMatchObject({archiveSha256:release.archiveSha256,manifestSha256:candidate.manifestSha256,platformsSha256:candidate.platformsSha256});
 });
 
-test("a matching v3 trial-complete permits a fresh apply approval", async ({onTestFinished}) => {
+test("a terminal label without retained scope and restoration evidence cannot authorize apply", async ({onTestFinished}) => {
   const root=mkdtempSync(join(tmpdir(),"deploy-v3-reapprove-"));onTestFinished(()=>rmSync(root,{recursive:true,force:true}));
   const peers=Array.from({length:7},(_,i)=>({uuid:`00000000-0000-4000-8000-${String(i+10).padStart(12,"0")}`,core:`core-${i}`}));
   const input={archiveSha256:"c".repeat(64),releaseSha256:scope.releaseSha256,manifestSha256:"d".repeat(64),platformsSha256:"e".repeat(64),
@@ -296,9 +291,8 @@ test("a matching v3 trial-complete permits a fresh apply approval", async ({onTe
   await expect(saveDeployApproval(root,next,()=>"00000000-0000-4000-8000-000000000004",port)).rejects.toThrow();
   expect(await readApproval(root,input.archiveSha256)).toEqual(first);
   outcome="trial-complete";
-  const fresh=await saveDeployApproval(root,next,()=>"00000000-0000-4000-8000-000000000004",port);
-  expect(fresh.attempt).not.toBe(first.attempt);
-  expect(await readApproval(root,input.archiveSha256)).toEqual(fresh);
+  await expect(saveDeployApproval(root,next,()=>"00000000-0000-4000-8000-000000000004",port)).rejects.toThrow("new-trial-required");
+  expect(await readApproval(root,input.archiveSha256)).toEqual(first);
 });
 
 test("reapproval archives a consumed approval only after its run terminates", async ({onTestFinished}) => {

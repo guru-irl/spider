@@ -51,7 +51,7 @@ export function snapshotDocuments(root:string,owner:OwnerDeployment,header:Trial
   const {spec,roster,facts}=structuredClone(header),{cut,run,stages,snapshots,machines}=spec;
   const {approval}=owner,base=join(root,'roam/deploy');
   requireEnrollment(facts && validSnapshots(snapshots,run,machines) && validStages(stages,run,machines) &&
-    approval.attempt===run && approval.hub===spec.hub && cut.mode==='trial' && spec.archiveSha256===approval.archiveSha256 &&
+    approval.attempt===run && approval.hub===spec.hub && (cut.mode==='trial' || owner.apply?.migration.mode==='apply') && spec.archiveSha256===approval.archiveSha256 &&
     digest(canonicalJson(approval))===cut.approval && digest(canonicalJson(roster))===spec.rosterSha256,'header');
   const retained=readRetainedCut(root,approval,spec.cutPin,run,cut);
   requireEnrollment(owner.retained && same(retained,owner.retained) && retained.scope.policy===cut.policy &&

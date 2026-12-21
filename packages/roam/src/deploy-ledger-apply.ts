@@ -18,7 +18,7 @@ type ColdResult = {census:CensusResult; restarters:RestarterCheck};
 type FileState = {file:string; machine:MachineId} & ({state:"untouched"|"unknown"}|{state:"committed"; schema:number; backup:Artifact});
 type Job = {unit:Unit} & (
   {verb:"db:apply"; proof?:Ref} | {verb:"db:export"; key:string} |
-  {verb:"db:proof"; proofs:readonly Ref[]; completed:readonly {unit:string;machine:MachineId;ref:Ref}[]} | {verb:"db:committed"}
+  {verb:"db:proof"; proofs:readonly Ref[]; completed:readonly {unit:string;machine:MachineId;ref:Ref}[]} | {verb:"db:committed";proof?:Ref}
 );
 export type ApplyPorts = {
   record:ApplyRecord;
@@ -216,8 +216,8 @@ export function createLedgerApply(p:ApplyPorts):(d:Driver,pin:Ref)=>Promise<void
         return completed.length ? effect({unit,verb:"db:proof",proofs,completed}) : undefined;
       }
       for (const unit of units) {
+        const proof = await dependencies(unit);
         if (unit.files.some(f=>pending.has(fileKey(unit.machine,f)))) {
-          const proof = await dependencies(unit);
           await guard();
           const {input,sample,parent} = await p.prepare(d,plan,{unit,verb:"db:apply",proof});
           await unchanged();
@@ -227,7 +227,7 @@ export function createLedgerApply(p:ApplyPorts):(d:Driver,pin:Ref)=>Promise<void
               child:{parent,ordinal:migrationOrdinal("convert","db:apply",sample),target:unit.machine,inputsSha256:input.artifact.sha256,step:"convert",verb:"db:apply"}};
             // Once the append starts, even an exception can mean a durable write.
             forward = true;
-            const saved = await commitApply(current,intent);
+            const saved = await commitApply(await settledRun(),intent);
             latch = intent;
             await unchanged();
             await guard();
@@ -237,7 +237,7 @@ export function createLedgerApply(p:ApplyPorts):(d:Driver,pin:Ref)=>Promise<void
           for (const f of unit.files) pending.delete(fileKey(unit.machine,f));
           await unchanged();
         }
-        const receipt = await effect({unit,verb:"db:committed"});
+        const receipt = await effect({unit,verb:"db:committed",proof});
         await p.verifyCommitted(unit,receipt);
         committed.set(unit.id,receipt);
       }
@@ -246,18 +246,18 @@ export function createLedgerApply(p:ApplyPorts):(d:Driver,pin:Ref)=>Promise<void
       await guard();
     } catch (error) {
       if (!forward && !(error instanceof ForwardOnly)) throw error;
-      try { await p.contain(d); } finally { throw new ForwardOnly(); }
+      try { await p.contain(d); } finally { throw new ForwardOnly(error); }
     }
   };
 }
 
-type WriteInputs = {unit:string;plan:Ref;key:string|null;proof:Ref|null;exports:readonly Ref[];completed:readonly Ref[]};
+export type WriteInputs = {unit:string;plan:Ref;key:string|null;proof:Ref|null;exports:readonly Ref[];completed:readonly Ref[]};
 export type WritePorts = {
   // Resolve the saved child and its exact inputs from the record, not the request body.
   bind(site:Site,q:Request):Promise<{cut:Cut;plan:LedgerPlan;unit:Unit;inputs:WriteInputs;intent:ApplyIntent}>;
   cold(site:Site,at:At):Promise<ColdResult>;
   authorize(site:Site,q:Request):Promise<void>;
-  checkLocal(c:LocalCut):Promise<Artifact>;
+  checkLocal(c:LocalCut,u?:Unit):Promise<Artifact>;
   applyUnit(c:LocalCut,u:Unit):Promise<Artifact>;
   observeUnit(c:LocalCut,u:Unit):Promise<Artifact>;
   exportHome(c:LocalCut,u:Unit,key:string):Promise<Artifact>;
@@ -301,7 +301,7 @@ export function createApplyProviders(p:WritePorts):(read:Inputs)=>ReadonlyMap<Wr
         const c:LocalCut = {site,plan,at};
         const keys = [...new Set(unit.requires)];
         if (inputs.proof) {
-          requireCut(verb==="db:apply" && keys.length && inputs.proof.from.run===q.run);
+          requireCut((verb==="db:apply" || verb==="db:committed") && keys.length && inputs.proof.from.run===q.run);
           c.proof = inputs.proof;
         }
         if (verb!=="db:export") requireCut(inputs.key===null);
@@ -311,7 +311,7 @@ export function createApplyProviders(p:WritePorts):(read:Inputs)=>ReadonlyMap<Wr
           case "db:apply":
             requireCut(!keys.length || c.proof);
             if (q.role==="observe") return p.observeUnit(c,unit);
-            await p.checkLocal(c);
+            await p.checkLocal(c,unit);
             await fence();
             return p.applyUnit(c,unit);
           case "db:committed": return p.observeUnit(c,unit);
@@ -339,7 +339,7 @@ export function createApplyProviders(p:WritePorts):(read:Inputs)=>ReadonlyMap<Wr
         async observe(site,q,nonce) {
           requireCut(q.role==="observe" && q.nonce===nonce);
           const result = await execute(site,q,`observe-${nonce.replaceAll("-","")}`);
-          return {action:q.action,target:q.target,job:nonce,at:Date.now(),digest:result.sha256,facts:{verb,result}};
+          return {action:q.action,target:q.target,job:nonce,at:Date.now(),digest:result.sha256,facts:{verb,result,outputSha256:result.sha256}};
         }
       };
     }

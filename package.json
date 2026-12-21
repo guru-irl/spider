@@ -203,6 +203,7 @@
     "sqlite-vec": "^0.1.6",
     "turndown": "^7.2.0"
   },
+  "deployScreenPeers": ["@earendil-works/pi-tui"],
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": ">=1.2.0",
     "@earendil-works/pi-tui": ">=1.2.0"

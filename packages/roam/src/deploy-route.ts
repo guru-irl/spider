@@ -564,7 +564,7 @@ async function snapshotEvidence(owner:OwnerDeployment,root:string,run:string,tar
 /** A control action is an A08 act, with its own action-ID domain and a closed request codec. */
 export async function trialControl<V extends TrialVerb>(owner:OwnerDeployment,target:MachineId,verb:V,input:TrialInputs[V]):Promise<TrialOutputs[V]> {
   const {approval,retained,sites}=owner,member=sites.get(target),hub=sites.get(approval.hub)?.ctx.site,run=approval.attempt;
-  if (!hub || !member || !retained || retained.cut.mode!=='trial' || retained.cut.attempt!==run || retained.cut.approval!==sha256(canonicalJson(approval)) ||
+  if (!hub || !member || !retained || (retained.cut.mode!=='trial' && owner.apply?.migration.mode!=='apply') || retained.cut.attempt!==run || retained.cut.approval!==sha256(canonicalJson(approval)) ||
       !retained.scope.cohort.some(m=>m.id===target && m.core===member.core)) throw Error('trial-authority');
   const {ctx:{site,stage},route}=member,remote=route && snapshotChannels.get(route);
   if (site.machine!==target || stage.archiveSha256!==approval.archiveSha256 || stage.workerSha256!==owner.pins.workers[target] ||

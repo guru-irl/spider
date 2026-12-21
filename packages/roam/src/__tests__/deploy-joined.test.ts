@@ -1,9 +1,19 @@
 import {nativeFixture} from './deploy-native-fixture';
 import {helperPins} from './deploy-helper-fixture';
 import {idleRestarters} from './deploy-restarter-fixture';
-import {processStartTime} from '../../../subagents/src/process-identity';
 import * as composition from '../deploy-compose';
-import {installHubJoin,installedOwner,trialInputDocument} from '../deploy-hub-install';
+import {exerciseApplyJoin} from './deploy-apply-join-fixture';
+import {installHubJoin,hubOwner,installedOwner,type HubJoin} from '../deploy-hub-install';
+import {decisionFiles,verifyDecision,waitingForPlan} from '../deploy-apply-decision';
+import {createCutDecision,encodePlanAnswer,fileCutDecisionPorts} from '../deploy-cut-decision';
+import {evidenceDigest} from '@spider/db-core/roam/upgrade-evidence';
+import {applyJournal} from '../deploy-ledger-conversion';
+import {createLedgerApply,type ApplyPorts,type Driver} from '../deploy-ledger-apply';
+import {ForwardOnly} from '../deploy-ledger-intent';
+import type {CheckedFile} from '@spider/db-core/roam/upgrade-contracts';
+import {deployFakes} from './deploy-fakes';
+import {onTestFinished} from 'vitest';
+import {trialInputDocument} from '../deploy-hub-install';
 import {bindJournalPreparation} from '../deploy-ledger-journal-bindings';
 import {prepareLedger} from '../deploy-ledger-prepare';
 import {parseScopeDocument} from '../deploy-cut-approval';
@@ -19,7 +29,7 @@ import {tmpdir} from 'node:os';
 import {createServer} from 'node:net';
 import {expect,test,vi} from 'vitest';
 import {runDeploy} from '../deploy-cli';
-import {launchDeploy,checkLaunch} from '../deploy-owner';
+import {planCommand,launchDeploy,checkLaunch} from '../deploy-owner';
 import {saveDeployApproval,retainedRunCut} from '../deploy-approve';
 import {describeCutScope,type Scope} from '../deploy-cut-approval';
 import {snapshotTrial,driveTrial} from '../deploy-trial-compose';
@@ -32,7 +42,7 @@ import * as driver from '../deploy-driver';
 import {trialJournal} from './deploy-ledger-journal-fixture';
 import {fixtureBuild} from './deploy-fakes';
 
-const os=vi.hoisted(()=>({entry:'',socket:'',steps:[] as string[],facts:(_machine:string):object=>({}),start:async()=>{},inputs:new Map<string,Buffer>()}));
+const os=vi.hoisted(()=>({running:false,peerHomes:false,entry:'',socket:'',steps:[] as string[],facts:(_machine:string):object=>({}),start:async()=>{},inputs:new Map<string,Buffer>()}));
 vi.mock('../package-layout',()=>({roamingCliEntry:()=>os.entry}));
 vi.mock('../service-manager',()=>({launchctlBinary:()=>'/fake-manager'}));
 vi.mock('../host-config',()=>({loadHerdrConfig:(root:string)=>({agentDirectory:root,core:{binary:'/fake-core'}})}));
@@ -43,10 +53,15 @@ vi.mock('node:child_process',async orig=>{
   const execFile=Object.assign(()=>{throw Error('unexpected process');},{[Symbol.for('nodejs.util.promisify.custom')]:async (file:string,args:string[])=>{
     if(file!=='/fake-manager')throw Error('unexpected manager');
     if(args[0]==='bootstrap')await os.start();
-    else if(args[0]!=='print')throw Error('unexpected operation');
-    return {stdout:args[0]==='print' && os.steps.includes('trial-start')?`${args[1]} = {\n state = running\n pid = ${process.pid}\n}\n`:'',stderr:''};
+    else if(args[0]==='print' && os.steps.includes('trial-start'))return {stdout:`${args[1]} = { state = running pid = ${process.pid} }`,stderr:''};
+    else if(args[0]==='print')return {stdout:`${args[1]} = { state = ${os.running?'running pid = 2147483600':'exited'} }`,stderr:''};
+    else if(args[0]!=='bootout')throw Error('unexpected operation');
+    return {stdout:'',stderr:''};
   }});
-  return {...actual,execFile};
+  return {...actual,execFile,execFileSync:(file:string,args:string[],options:object)=>{
+    if (file===process.execPath && args[0]==='-e' && (args[2]==='2147483600' || args[2]===String(process.pid)))return 'synthetic';
+    return actual.execFileSync(file,args,options);
+  }};
 });
 vi.mock('../deploy-hub-evidence',async orig=>({...await orig<typeof import('../deploy-hub-evidence')>(),confirmedMarkers:()=> (_spec:unknown,{sites}:{sites:{machine:string}[]})=>sites.map(s=>s.machine),
   retainedEvidence:()=>({verify:()=>true,read:(pin:Pin)=>os.inputs.get(pin.ref.artifact.sha256)})}));
@@ -55,7 +70,7 @@ vi.mock('../deploy-hub-stage',()=>({stageSite:async (_r:string,_o:unknown,m:stri
 vi.mock('../deploy-route',async orig=>({...await orig<typeof import('../deploy-route')>(),snapshotSite:async()=>{os.steps.push('snapshot');},
   snapshotInputs:async()=>({snapshots:map(m=>({from:{run,action:'snapshot',slot:slot(m)},artifact:artifact('snapshot.json')})),
     facts:map(m=>{
-      const homes=m===hub?[{machine:hub,sessionId:controller,owner:{pid:1,birth:'one'},epoch:1,role:'controller',build:'old'}]:[];
+      const homes=m===hub?[{machine:hub,sessionId:controller,owner:{pid:1,birth:'one'},epoch:1,role:'controller',build:'old'}]:os.peerHomes?[{machine:m,sessionId:id(20+machines.indexOf(m)),owner:{pid:2,birth:'prior'},epoch:1,role:'ordinary',build:'old'}]:[];
       const sessions=homes.map(home=>({home,core:'local',kind:'managed',launcher:'herdr-pane',uid:501,createdAt:1,boot:'test',terminal:'t',cwd:'/fixture',file:'/fixture/a',provider:'test',model:'test',thinking:'off'}));
       const sha=hash(m),identity={uid:501,boot:'test',path:'/fixture/node',executable:sha,argvSha256:sha};
       const writers={formerWritersSha256:sha,pins:[...homes.map(h=>({...identity,role:'owner',...h.owner})),{...identity,role:'service',pid:12,birth:'linux:123'}]};
@@ -78,8 +93,9 @@ installHubJoin({
   },
 });
 
-test.for(['start','missing','mismatch','restore'])('launch through the enrolled owner: %s',async(scenario,{onTestFinished})=>{
-  os.steps=[];os.inputs.clear();
+async function setupLaunch(){
+  os.peerHomes=false;os.running=false;os.steps.length=0;os.inputs.clear();
+  os.facts=()=>({});
   const checkout=realpathSync(mkdtempSync(join(tmpdir(),'j-'))),root=join(checkout,'.spider','scratch','global'),base=join(root,'roam/deploy'),dir=join(base,'runs',run);
   const server=createServer();
   onTestFinished(async()=>{vi.restoreAllMocks();vi.unstubAllEnvs();if(server.listening)await new Promise<void>(ok=>server.close(()=>ok()));rmSync(checkout,{recursive:true,force:true});});
@@ -95,7 +111,12 @@ test.for(['start','missing','mismatch','restore'])('launch through the enrolled 
   put(os.entry,'fixture');put(join(root,'pkg/package.json'),{name:'fixture'});
   put(join(root,'roam/machine.json'),{machineId:hub});put(join(root,'roam/config.json'),{enabled:true,role:'hub',machineId:hub,hubMachineId:hub,coreUnit:'fixture.service'});
   const peers=machines.slice(1).map((uuid,i)=>({uuid,core:`core-${i}`})),cohort=['a','b','c','d','e','f','g','h'];
-  const sha=hash('archive'),window={start:0,end:Number.MAX_SAFE_INTEGER};
+  const sha=evidenceDigest('archive'),window={start:0,end:Number.MAX_SAFE_INTEGER};
+  return {checkout,root,base,dir,put,peers,cohort,sha,window};
+}
+
+test.for(['start','missing','mismatch','restore'])('launch through the enrolled owner: %s',async scenario=>{
+  const {checkout,root,base,dir,put,peers,cohort,sha,window}=await setupLaunch();
   const roots={approved:[root],transcripts:[root],formerWriters:[],state:[]};
   const core=(m:string)=>m===hub?'local':peers.find(p=>p.uuid===m)!.core;
   const label=(m:string)=>m===hub?'com.spider.roam.hub-v0':'spider-roam-supervisor-v0.service';
@@ -122,7 +143,7 @@ test.for(['start','missing','mismatch','restore'])('launch through the enrolled 
     launches++;
     expect(existsSync(join(base,'approval-attempts',`${run}.json`))).toBe(true);
     const active=JSON.parse(readFileSync(join(base,'active.json'),'utf8'));
-    put(join(dir,'owner.json'),{version:1,run,launch:active.launch,pid:process.pid,birth:processStartTime(process.pid)});
+    put(join(dir,'owner.json'),{version:1,run,launch:active.launch,pid:process.pid,birth:'synthetic'});
     const retained=retainedRunCut(root,approval);
     const site:Site={machine:hub,role:'hub',root,agentDir:root,runDir:join(base,'runs')};
     const owner={approval,retained,release,pins:workerPins(run,map(hash)),sites:new Map(machines.map(m=>[m,{core:core(m),route:m===hub?null:{},
@@ -248,4 +269,141 @@ test.for(['start','missing','mismatch','restore'])('launch through the enrolled 
   await expect(saveDeployApproval(root,{archiveSha256:sha,manifestSha256:sha,releaseSha256:sha,platformsSha256:sha,hub,controller,peers,cohort,
     operation:'migration',migration:{...migration,mode:'apply'}},()=>id(18))).rejects.toThrow('approval-active');
   expect({launches,effects}).toEqual({launches:1,effects:1});
+});
+
+
+test('launchDeploy resumes eight sites forward after losing the first write and holds a missing predecessor',async()=>{
+  const {root,dir,put,peers,sha,window}=await setupLaunch();
+  const approval={version:1 as const,attempt:run,archiveSha256:sha,manifestSha256:sha,platformsSha256:sha,hub,controller,peers};
+  const release={archiveSha256:sha,releaseSha256:sha,build:fixtureBuild.join('\n'),pi:'1.2.3',lockSha256:sha,readyAt:1,schema:15};
+  const cut={id:'ledger-v15' as const,mode:'apply' as const,attempt:run,approval:hash(approval),release:sha,scope:sha,policy:sha,
+    old:map(hash),helper:helperPins(machines,sha),helperManifestSha256:sha,environment:'isolated' as const,window};
+  const spec={version:3 as const,run,hub,machines,cut,cutPin:{attempt:run,sha256:sha,bytes:1},schema:15,readyAt:1,build:fixtureBuild,
+    archiveSha256:sha,releaseSha256:sha,authoritySha256:cut.approval,scopeSha256:sha,rosterSha256:sha,settings:map(hash),runtime:'node',
+    ...workerPins(run,map(hash)),generations:map(()=>2),drainBudgetMs:120000 as const,homes:[{machine:hub,sessionId:controller,role:'controller' as const,owner:{pid:1,birth:'old'},epoch:1,build:'old'}]};
+  const ports:MigrationPorts={verify:()=>true,beforeIntent:async()=>true,
+    actionId:(parent,machine,verb,inputSha256,ordinal)=>hash({parent,machine,verb,inputSha256,ordinal})};
+  vi.spyOn(recordIO,'sample').mockResolvedValue({at:1500,mono:1500,up:1500,boot:id(100)});
+  const s=trialJournal(spec,ports);s.stop();
+  const prepare=s.begin('prepare');
+  const all=(verb:Parameters<typeof s.child>[2],sample=0)=>{for(const m of machines)s.child(prepare,m,verb,sample);};
+  all('db:settle');all('db:inventory');all('db:backup-a');s.child(prepare,hub,'pin:backup-a');s.child(prepare,hub,'db:sync');
+  all('db:streams');all('db:streams',1);all('db:inventory',1);all('db:backup-b');s.child(prepare,hub,'pin:backup-b');all('db:collect');
+  const planPin=s.proof('plan',hub,s.child(prepare,hub,'db:plan'));all('db:distribute');
+  s.add({kind:'finish',action:prepare,pin:planPin});
+  const parent=s.begin('convert');
+  for(const verb of ['db:inventory','db:repeat','db:preflight'] as const){
+    for(const m of machines)s.child(parent,m,verb,0,'convert');
+    if(verb==='db:repeat')s.child(parent,hub,verb,1,'convert');
+  }
+  const order=[...machines.slice(1),hub],writes:string[]=[],events:string[]=[];
+  const units=order.map((machine,i)=>({machine,id:machine,pass:'base' as const,files:[`/fixture/${machine}`],requires:i?[order[i-1]]:[],proofs:[],exports:[]}));
+  const files:CheckedFile[]=units.map(({machine,files})=>({machine,globalRoot:'/fixture',release:sha,manifest:sha,generation:sha,
+    dispositions:[],homes:[],plan:null,roots:[],inventory:{version:14,scope:'global',file:{path:files[0],dev:'1',ino:'2',birthtimeNs:null,instance:machine,sha256:sha},
+    machine,stream:'stream',storeKey:'global',nativeProject:null,head:0,digest:sha,schema:[],tables:{}}}));
+  const plan={plan:artifact('plan.json'),manifest:artifact('manifest.json'),cohort:`ledger-${run}`,confirm:sha,parts:[],release:sha,limit:100,scopeSha256:sha,backups:{}};
+  const first={machine:order[0],ref:{from:{run,action:hash('first'),slot:'inputs'},artifact:artifact('inputs.json')}};
+  const unused=async():Promise<never>=>{throw Error('unexpected effect');};
+  const sites=new Map(machines.map(machine=>{
+    const fake=deployFakes();
+    return [machine,{core:'local',peer:null,route:fake.route,ctx:{site:{...fake.site,machine},stage:{node:{path:'/fixture/node',sha256:sha},
+      archiveSha256:sha,workerSha256:hash(machine),manifest:planPin.ref},verify:unused,local:null}}];
+  }));
+  let count=0,missing=true;
+  os.start=async()=>{
+    const crash=count++===0;
+    if(crash){put(join(dir,'spec.json'),spec);put(join(dir,'fleet.json'),s.log);}
+    const record=migrationJournal(dir,spec,ports);
+    const journal=driverJournal(record,{check:unused,read:unused,plan:unused,copy:unused,inputs:unused,cold:unused,observe:unused,revoke:unused,restore:unused,
+      async dispatch(child){
+        const latched=await record.read();
+        expect(latched.firstApply).toEqual(first);expect(latched.applyIntent?.unit).toBe(child.target);
+        writes.push(child.target);
+      },async settle(child){
+        if(crash)throw Error('lost reply');
+        const pin={machine:child.target,ref:{from:{run,action:child.action,slot:'act'},artifact:artifact('result.json')}};
+        return {kind:'result',action:child.action,outcome:'success',pin,observation:{from:{...pin.ref.from,slot:slot(child.action)},artifact:artifact('observe.json')}};
+      }});
+    const d:Driver={run:await journal.fleet.openRun(dir),cut,sites:machines,check:async()=>{},read:unused,
+      async transfer(_,to,ref){return {...ref,from:{run,action:hash([ref,to]),slot:'in'}};},
+      async effect(machine,verb,input){
+        if(verb==='db:apply')writes.push(machine);
+        events.push(`${verb}:${machine}`);
+        return {from:{run,action:hash([machine,verb,input]),slot:'act'},artifact:artifact('result.json')};
+      }};
+    const apply:ApplyPorts={...applyJournal(record,journal,sites),async contain(){events.push('contained');},
+      async requireTrial(){return planPin.ref;},async repeatLedger(){return {plan,units};},async reopenSealed(){return {plan,units};},
+      async checked(){return files;},
+      async confirmCut(open,digest){
+        const head=await record.read(),location=decisionFiles(head);
+        const scopeDocument={controller,router:'router',command:sha,helper:helperPins(machines,sha),helperManifestSha256:sha,successor:null,policy:sha,release:sha,environment:cut.environment,
+          machines:machines.map(id=>({id,build:cut.old[id],core:'local'}))};
+        const decision=createCutDecision(fileCutDecisionPorts({...location,now:()=>1500,locked:(r,fn)=>recordIO.locked(r.directory,fn),
+          current:async()=>({run,revision:head.revision,mode:'apply',stage:'repeated',scopeDocument,scope:hash(scopeDocument),
+            approval:cut.approval,sites:machines,cohort:plan.cohort,release:sha,plan:digest,windowStart:0,expires:window.end,
+            repeat:hash('repeat'),backup:hash('backup'),holds:0,firstApply:null,committed:null})}));
+        mkdirSync(dirname(location.request),{recursive:true,mode:0o700});
+        await decision.requestCut(open,digest);
+        expect(waitingForPlan(head)).toBe(digest);
+        expect(await planCommand(root,run)).toContain(`${join(dir,'operator/dist/roam/cli.mjs')} roam deploy --approve-plan ${run}`);
+        expect(writes).toEqual([]);
+        await expect(decision.confirmCut(open,digest)).rejects.toThrow();
+        const request=readFileSync(location.request);
+        writeFileSync(location.answer,encodePlanAnswer(request,'approve'),{mode:0o600,flag:'wx'});
+        await expect(decision.confirmCut({...open,revision:open.revision+1},digest)).rejects.toThrow('stale-decision');
+        await decision.confirmCut(open,digest);
+        await expect(decision.confirmCut(open,digest)).rejects.toThrow();
+        expect(waitingForPlan(head)).toBeUndefined();
+        expect(()=>verifyDecision(head,hash('drift'))).toThrow('apply-decision-unverified');
+        return verifyDecision(head,digest);
+      },async authorize(_,verified,answer){verifyDecision(await record.read(),verified.confirm,answer);},async verifyRetired(){},async verifyBackupSet(){},
+      async cold(){return {census:{strictness:'migration',valid:true,homes:[],writers:artifact('writers.json'),unknown:0,turns:[],busy:[]},restarters:{ok:true,strictness:'migration'}};},
+      async observe(){return units.map(({machine,files})=>({machine,file:files[0],...(writes.includes(machine)?
+        {state:'committed' as const,schema:15,backup:artifact('product.db')}:{state:'untouched' as const})}));},
+      async prepare(_,__,job){
+        if(job.verb==='db:apply' && job.unit.machine===first.machine){
+          await record.append((await record.read()).revision,{kind:'inputs',parent,verb:'db:apply',pin:first});
+          return {input:first.ref,parent,sample:0};
+        }
+        if(job.verb==='db:proof'){
+          expect(job.completed.map(c=>c.unit)).toEqual(job.unit.requires);
+          if(missing)throw Error('ledger-completion-missing');
+        }
+        return {input:planPin.ref,parent,sample:0};
+      },proof(){throw Error('unexpected export');},async verifyCommitted(unit){expect(writes).toContain(unit.machine);}};
+    const convert=createLedgerApply(apply);
+    if(crash){await expect(convert(d,planPin.ref)).rejects.toBeInstanceOf(ForwardOnly);throw Error('owner exited');}
+    await expect(convert(d,planPin.ref)).rejects.toMatchObject({message:'ledger-forward-only',reason:'ledger-completion-missing'});
+    expect(writes).toEqual([order[0]]);missing=false;
+    await convert(d,planPin.ref);
+    const active=JSON.parse(readFileSync(join(root,'roam/deploy/active.json'),'utf8'));
+    put(join(dir,'owner.json'),{version:1,run,launch:active.launch,pid:2147483600,birth:'synthetic'});os.running=true;
+  };
+  await expect(launchDeploy(root,{approval,release})).rejects.toThrow("owner exited");
+  expect(writes,events.join(' ')).toEqual([order[0]]);
+  expect((await launchDeploy(root,{resume:run})).run).toBe(run);
+  expect(writes).toEqual(order);expect(count).toBe(2);
+  expect(events.filter(v=>v==='contained')).toHaveLength(2);
+  expect((await migrationJournal(dir,spec,ports).read()).roots.some(r=>r.intent.step==='restore')).toBe(false);
+});
+
+
+test('the injected HubJoin carries a saved apply from launch through the plan wait to all eight adoptions',async()=>{
+  const setup=await setupLaunch();
+  os.peerHomes=true;
+  await exerciseApplyJoin({...setup,run,hub,controller,machines,os,async start(join:HubJoin){
+    await driveTrial(setup.root,run,setup.dir,hubOwner(setup.root,join),'apply');
+  }});
+});
+
+
+test('unregistered apply refuses before looking up or consuming an approval',async()=>{
+  const {root,base,sha,window}=await setupLaunch();
+  const enrollment=vi.fn(async():Promise<never>=>{throw Error('unexpected enrollment');});
+  const errors:string[]=[];
+  const code=await runDeploy(root,['--release',join(root,'archive.tgz'),'--migration','ledger-v15','--scope-sha256',sha,
+    '--context-sha256',sha,'--environment','isolated','--window-start','0','--window-end',String(window.end)],
+    {out:()=>{},err:text=>errors.push(text)},{...installedOwner(root),enrollment});
+  expect(code).toBe(1);expect(errors).toEqual(['Apply bindings missing.\n']);
+  expect(enrollment).not.toHaveBeenCalled();expect(existsSync(join(base,'approval-attempts'))).toBe(false);
 });

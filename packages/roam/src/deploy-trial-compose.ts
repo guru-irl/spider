@@ -1,7 +1,11 @@
 import {blockTrial,blockedTrial} from './deploy-owner';
+import {bindConversion,type ConversionIO} from './deploy-ledger-conversion';
+import {verifyDecision} from './deploy-apply-decision';
+import {checkStopSet} from './deploy-ledger-pause';
+import {requireApplyState} from './fleet-migration';
 import { drive } from './deploy-driver';
 import { bindSitePorts, deploySite, type SiteAdapters, type SitePins } from './deploy-site';
-import { bindJournalTrial, type JournalTrialPorts } from './deploy-ledger-journal-bindings';
+import { preparationPlugin, type JournalTrialPorts } from './deploy-ledger-journal-bindings';
 import { stageSite, checkedSiteStage } from './deploy-hub-stage';
 import type { StageMap } from './deploy-snapshot-map';
 import { privateDirectory, publishEvidence } from './fleet-observe';
@@ -32,7 +36,7 @@ export type TrialHeader={facts?:Record<Machine,import('./deploy-snapshot').Snaps
 /** Inactive extraction precedes observation. Both settle without resending. */
 export async function snapshotTrial(root:string,owner:OwnerDeployment,priorGenerations?:MigrationSpec['generations']):Promise<TrialHeader> {
   const {approval,release,retained,pins}=owner,run=approval.attempt,hub=approval.hub;
-  requireTrial(retained && retained.cut.mode==='trial' && retained.cut.attempt===run && retained.cut.approval===digest(approval));
+  requireTrial(retained && (retained.cut.mode==='trial' || owner.apply?.migration.mode==='apply') && retained.cut.attempt===run && retained.cut.approval===digest(approval));
   const {cut}=retained, machines=retained.scope.cohort.map(row=>row.id), directory=join(root,'roam/deploy/runs',run);
   const {pin:cutPin}=strictFleetJson(privateBytes(join(directory,'cut-pin.json'),1048576)) as {pin:MigrationSpec['cutPin']};
   const stages:StageMap={},generations:Record<Machine,number>={};
@@ -67,7 +71,9 @@ export async function snapshotTrial(root:string,owner:OwnerDeployment,priorGener
   return {spec,roster,facts};
 }
 
+export type ApplyAdmission=NonNullable<MigrationPorts['beforeIntent']>;
 export type TrialCompositionIO=Pick<JournalBindings,'verify'|'check'|'cold'|'observe'|'plan'> & {
+  applyAdmission?:ApplyAdmission;
   retirement:NonNullable<MigrationPorts['retirement']>;
   wrap?(member:ComposedSite):ComposedSite;
   localChildProbe?:import('./deploy-route').LocalChildProbe;
@@ -79,7 +85,7 @@ export type TrialCompositionIO=Pick<JournalBindings,'verify'|'check'|'cold'|'obs
 export type ComposedTrial={record:MigrationJournal;journal:DriverJournal;ports:MigrationPorts};
 export function composeTrial(header:TrialHeader,members:ReadonlyMap<Machine,ComposedSite>,io:TrialCompositionIO):ComposedTrial {
   const {spec,roster}=structuredClone(header),hub=members.get(spec.hub);
-  requireTrial(hub && spec.cut.mode==='trial' && spec.snapshots && spec.retirement===1 && io.retirement && digest(roster)===spec.rosterSha256);
+  requireTrial(hub && (spec.cut.mode==='trial' || typeof io.applyAdmission==='function') && spec.snapshots && spec.retirement===1 && io.retirement && digest(roster)===spec.rosterSha256);
   if ([io.verify,io.confirmedRevocations,io.stopProof,io.target,io.check,io.cold,io.observe,io.plan,
        io.retirement.scope,io.retirement.read].some(port=>typeof port!=='function')) throw Error('trial-evidence-unavailable');
   const directory=join(hub.ctx.site.runDir,spec.run);
@@ -122,7 +128,38 @@ export function composeTrial(header:TrialHeader,members:ReadonlyMap<Machine,Comp
     dispatch:async(state,root,op)=>(await target(state,root.intent.target)).dispatch(root,op),
     attest:async(state,root,receipt)=>(await target(state,root.intent.target)).attest(root,receipt,await read({machine:spec.hub,ref:receipt})),
   });
-  const journal=composeJournal(spec,members,{...io,...bindings.ports,restore:bindings.restore,
+  const beforeIntent:ApplyAdmission=async(state,event,at)=>{
+    if (state.spec.cut.mode==='trial') return bindings.ports.beforeIntent(state,event,at);
+    requireApplyState(state);
+    const admission=io.applyAdmission;
+    if (!admission || state.outcome!=='active' || state.events.some(e=>e.kind==='revoke-permits') ||
+        event.kind==='begin' && event.step==='restore') return false;
+    const check=async()=>{
+      const head=await currentHead(record),now=Date.now();
+      requireTrial(!head.revoked && head.specSha256===state.specSha256 && head.revision===state.revision &&
+        now>=at && now<spec.cut.window.end && await admission(state,event,at)===true);
+    };
+    if (event.kind==='intent' && event.step==='stop') {
+      const permits=state.events.flatMap(e=>e.kind==='permit'?[e.pin]:[]);
+      requireTrial(event.session && !state.firstApply && !state.roots.length);
+      await checkStopSet({run:state,sites:spec.machines,check,stopSet:{
+        async refresh(pin){
+          const proof=state.proofs.findLast(p=>p.kind==='permit' && canonicalJson(p.pin)===canonicalJson(pin));
+          requireTrial(proof && proof.expiresAt>=Date.now());
+          const actual=await (await target(state,pin.machine)).refresh(pin);
+          requireTrial(proof.expiresAt>=Date.now());return actual;
+        },
+        async revoke(){
+          const stopped=await Promise.allSettled(spec.machines.map(m=>revoke(m,state)));
+          if (stopped.some(s=>s.status==='rejected')) throw Error('apply-stop-revocation-unconfirmed');
+        },
+      }},permits);
+    }
+    const intent=event.kind==='child' && event.first || state.applyIntent;
+    if (intent) verifyDecision(state,intent.plan,intent.answer);
+    await check();return true;
+  };
+  const journal=composeJournal(spec,members,{...io,...bindings.ports,beforeIntent,restore:bindings.restore,
     async revoke(state) {
       const attempts=await Promise.allSettled(trialRestoreTargets(state).map(m=>revoke(m,state)));
       requireTrial(attempts.every(a=>a.status==='fulfilled'));
@@ -231,19 +268,20 @@ export async function uploadRetirement(hub:Site,machine:Machine,route:Pick<impor
 }
 
 export type TrialOwnerIO={
+  apply?:boolean;
   retirementFiles:ApprovedFiles;
   bindings(owner:OwnerDeployment,header:TrialHeader):Promise<Omit<TrialCompositionIO,'retirement'>>;
   pipeline(owner:OwnerDeployment,trial:ComposedTrial & TrialHeader):Promise<{
-    services:Parameters<typeof composeDriver>[2];plugin:JournalTrialPorts;
+    services:Parameters<typeof composeDriver>[2];plugin:JournalTrialPorts;conversion?:ConversionIO;
     site(member:ComposedSite):{pins:SitePins;adapters:SiteAdapters};
   }>;
 };
 /** Called only from the bound owner. Physical adapters are not CLI arguments. */
-export async function driveTrial(root:string,run:string,directory:string,io:TrialOwnerIO):Promise<void> {
+export async function driveTrial(root:string,run:string,directory:string,io:TrialOwnerIO,mode:'trial'|'apply'='trial'):Promise<void> {
   requireTrial(directory===join(root,'roam/deploy/runs',run) && io?.bindings);
   const owner=await openDeployment(root,run);
-  requireTrial(owner.retained?.cut.mode==='trial');
-  if(await blockedTrial(root,run,owner.approval)) return;
+  requireTrial(owner.retained?.cut.mode===mode && (mode==='trial' || owner.apply && io.apply));
+  if(mode==='trial' && await blockedTrial(root,run,owner.approval)) return;
   const retirement=bindRetirement(owner,io.retirementFiles);
   let header:TrialHeader,bindings:Awaited<ReturnType<TrialOwnerIO['bindings']>>;
   try {
@@ -256,14 +294,17 @@ export async function driveTrial(root:string,run:string,directory:string,io:Tria
   const trial=composeTrial(header,members,{...bindings,retirement:retirement.authority});
   await trial.record.open();
   const {journal}=trial,initial=await journal.fleet.openRun(directory);
-  const {services,plugin,site}=await io.pipeline(owner,{...trial,...header});
+  const {services,plugin,site,conversion}=await io.pipeline(owner,{...trial,...header});
   const cut=header.spec.cut;
   const preparation={...plugin.preparation,retirement:retirement.inputs};
+  const base=preparationPlugin({...plugin,preparation},mode);
+  if(mode==='apply' && !conversion)throw Error('apply-bindings-missing');
+  const migration=mode==='apply'?bindConversion(root,owner,members,trial.record,journal,base,conversion!):base;
   const ports=composeDriver(initial,members,services,member=>{
     const {pins,adapters}=site(member);
     requireTrial(pins.priorGeneration+2===header.spec.generations[member.ctx.site.machine]);
     return deploySite(initial,member,{...pins,preflight:{...pins.preflight,roster:header.roster}},bindSitePorts({...adapters,cut}));
-  },{journal,cut,migration:bindJournalTrial({...plugin,preparation})});
+  },{journal,cut,migration});
   const result=await drive(directory,ports);
-  if (result.outcome!=='trial-complete' && result.outcome!=='trial-restored') throw Error('trial-incomplete');
+  if (mode==='apply'?result.outcome!=='completed':result.outcome!=='trial-complete' && result.outcome!=='trial-restored') throw Error('trial-incomplete');
 }

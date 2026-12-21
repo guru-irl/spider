@@ -230,7 +230,8 @@ export function migrationPin(run: FleetRun, journal: MigrationJournal, machine: 
   check(digest.test(artifact.sha256) && Number.isSafeInteger(artifact.bytes) && artifact.bytes >= 0 &&
     /^[a-z0-9-]{1,32}(\.[a-z0-9]{1,8})?$/.test(artifact.name) && from.run === run.spec.run && digest.test(from.action) &&
     (["act", "in", "inputs"].includes(from.slot) || /^observe-[a-f0-9]{32}$/.test(from.slot)));
-  const matches = journal.producers(run).filter(p => p.machine === machine && same(p.ref, ref));
+  const matches = journal.producers(run).filter(p => p.machine === machine && p.ref.from.action === from.action &&
+    p.ref.from.slot === from.slot && p.ref.artifact.name === artifact.name && same(p.ref, ref));
   check(matches.length === 1);
   return structuredClone(matches[0]);
 }

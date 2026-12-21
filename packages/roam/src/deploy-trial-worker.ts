@@ -1,3 +1,6 @@
+import {siteWrites} from './deploy-ledger-write-worker';
+import {repeatWorker} from './deploy-ledger-repeat-journal';
+import {verifyAnswer} from './deploy-apply-decision';
 import { requireDeliveryInputs } from './deploy-trial-authority';
 import { requireColdBeforeBackup } from './deploy-site';
 import { childProvider, readInputs, type execute } from './deploy-action';
@@ -13,7 +16,7 @@ import { readSiteSnapshot } from './deploy-snapshot';
 import { createHash } from 'node:crypto';
 import { canonicalJson, type Provider, type Request, type Session, type Site, type Verb } from './deploy-wire';
 import type { ScopeDocument } from './deploy-cut-approval';
-import { trialView, type MigrationPorts, type MigrationSpec, type MigrationState, type Pin } from './fleet-migration';
+import { trialView,requireApplyState, type MigrationPorts, type MigrationSpec, type MigrationState, type Pin } from './fleet-migration';
 
 export function bindRetirementWriterExclusion(site:Site,early:Pick<NonNullable<SettlementBinding['early']>,'exclusion'>|undefined):RetirementProviderPorts['exclusion'] {
   return async (target,q)=>{
@@ -37,6 +40,7 @@ export type TargetTrial = {
 
 /** Installed locally by the enrolled route, never deserialized from a job request. */
 export type TrialWorkerIO = {
+  apply?:{phases:ReadonlyMap<Verb,Provider>;document<T>(name:string):T};
   sources:LedgerSources;
   scope:ScopeDocument;
   current(site:Site):Promise<MigrationState>;
@@ -60,10 +64,10 @@ export type TrialGrant = {raw:unknown;approved:MigrationSpec;ports:MigrationPort
 
 export function withTrialWorker<T>(local:Site,grant:TrialGrant,work:(worker:WorkerTrial)=>Promise<T>):Promise<T> {
   return withMigrationRecord(grant.raw,grant.approved,grant.ports,async state=>{
-    trialView(state);
+    if (state.spec.cut.mode==='trial') trialView(state);else requireApplyState(state);
     const {io}=grant, {spec}=state, site={...local,[ledgerSources]:io.sources}, route=io.sources.route;
     const m=site.machine;
-    if (state.outcome!=='active' || spec.retirement!==1 || !spec.snapshots || spec.cut.mode!=='trial' ||
+    if (state.outcome!=='active' || spec.retirement!==1 || !spec.snapshots || spec.cut.mode==='apply' && !io.apply ||
         createHash('sha256').update(canonicalJson(io.scope)).digest('hex')!==spec.cut.scope ||
         !io.scope.cohort.some(row=>row.id===m && row.core===route.coreId) || (site.role==='hub')!==(spec.hub===m))
       throw Error('trial-worker-unavailable');
@@ -71,11 +75,12 @@ export function withTrialWorker<T>(local:Site,grant:TrialGrant,work:(worker:Work
     const enrollment=journalWriterEnrollment(io.roots,io.authority), fence=Object.assign(Object.create(io.fence) as SiteFenceIO,{enrollment});
     async function current() {
       const head=await io.current(site);
-      trialView(head);
+      if (spec.cut.mode==='trial') trialView(head);else requireApplyState(head);
       if (head.specSha256!==state.specSha256 || head.revision!==state.revision || head.outcome!=='active') throw Error('trial-journal-stale');
       return head;
     }
     function rootFor(root:Root) {
+      if (spec.cut.mode!=='trial') throw Error('apply-forward-only');
       const saved=state.roots.find(r=>r.intent.target===m && r.intent.step==='restore');
       if (!saved || canonicalJson(saved)!==canonicalJson(root)) throw Error('trial-root-mismatch');
       return saved;
@@ -147,11 +152,34 @@ export function withTrialWorker<T>(local:Site,grant:TrialGrant,work:(worker:Work
         const providers=new Map<Verb,Provider>([['preflight',preflight],['stage',stage],['pause',fenced('pause')],['stop',fenced('stop')]]);
         const cold:TrialWorkerIO['preparation']['cold']=(target,at)=>requireColdBeforeBackup(state,target,route,fence,at,io.preparation.cold);
         const settlement={...io.preparation.settlement,exclusion:productionWriterExclusion(current,enrollment)};
-        for (const [verb,provider] of preparationProviders(bindPreparationPorts({...io.preparation,readInputs,cold,settlement})))
+        const preparation=bindPreparationPorts({...io.preparation,readInputs,cold,settlement});
+        for (const [verb,provider] of preparationProviders(preparation))
           providers.set(verb,guarded(verb,childProvider(provider)));
         for (const verb of ['pin:backup-a','pin:backup-b'] as const) providers.set(verb,guarded(verb,childProvider(io.pins[verb])));
         providers.set('catalog:retire',guarded('catalog:retire',retirementProvider({scope:async()=>io.scope,now:Date.now,
           exclusion:bindRetirementWriterExclusion(site,settlement.early)})));
+        if (spec.cut.mode==='apply') {
+          const apply=io.apply,staged=preparation.planIO.staged;
+          if (!apply || !staged) throw Error('apply-stage-missing');
+          const repeat=repeatWorker(state,io.scope,preparation,current),inventory=providers.get('db:inventory')!;
+          providers.set('db:inventory',{
+            act:(target,q)=>(q.step==='prepare'?inventory:repeat).act(target,q),
+            observe:(target,q,nonce)=>(q.step==='prepare'?inventory:repeat).observe(target,q,nonce),
+          });
+          for (const verb of ['db:distribute','db:repeat','db:preflight'] as const) providers.set(verb,repeat);
+          for (const [verb,provider] of siteWrites(state,site,cold,staged,async q=>{
+            const head=await current();
+            const {request,answer,used}=apply.document<{request:string;answer:string;used:string}>('applyDecision');
+            if (!head.applyIntent || Date.now()<spec.cut.window.start || Date.now()>=spec.cut.window.end) throw Error('apply-window-closed');
+            verifyAnswer(head,head.applyIntent.plan,Buffer.from(request),Buffer.from(answer),Buffer.from(used));
+            pendingChild(state,q);
+          })) providers.set(verb,provider);
+          for (const verb of ['install','verify','resume','health','restart','adoption','finish'] as const) {
+            const provider=apply.phases.get(verb);
+            if (!provider?.act || !provider.observe) throw Error(`apply-phase-missing:${verb}`);
+            providers.set(verb,provider);
+          }
+        }
         return providers;
       },
     });

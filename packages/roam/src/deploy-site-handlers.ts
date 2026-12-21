@@ -1,3 +1,4 @@
+import {publishedReadiness} from './deploy-published-readiness';
 import {activateMigrationShim} from './deploy-migration-adoption';
 import {loaderExclusion} from './deploy-loader-exclusion';
 import {generatePinnedShim,readInstallStage} from './deploy-box';
@@ -6,6 +7,7 @@ import {parseInstallActionInputs} from './deploy-install';
 import {readPublishedRecord} from './deploy-publication-record';
 import {join} from 'node:path';
 import type {SiteReadiness} from './deploy-preflight';
+import {observeConversion} from './deploy-ledger-observe';
 import {sitePreparation} from './deploy-site-preparation';
 import {noChangeHandler} from './deploy-site-no-change';
 import {dirname} from 'node:path';
@@ -32,6 +34,7 @@ import type {TrialHandlers,TrialRequest,TrialInputs} from './deploy-wire';
 type Preparation=Omit<TrialWorkerIO['preparation'],'approvedScope'|'cold'|'readInventory'|'settlement'|'retirementProof'>;
 export type SiteBindings={
   publishedReadiness?(record:RetainedSite,installAction:string):Promise<SiteReadiness>;
+  apply?(record:RetainedSite):NonNullable<TrialWorkerIO['apply']>['phases'];
   ports(site:Site,run:string):MigrationPorts;
   triggers:TriggerIO;probe:ProbeIO;launch:LaunchIO;
   preparation(record:RetainedSite):{preparation:Preparation;pins:TrialWorkerIO['pins']};
@@ -72,7 +75,9 @@ export async function physicalTrialGrant(local:Site,run:string,expectedHead:stri
   const {preparation,pins}=bindings.preparation(record);
   const observations=siteObservations(record,site,basis,sources,legacy);
   const launch=launchBindings(record,site,sources,legacy,bindings.launch,observations);
-  const grant:TrialGrant={approved,raw,ports,io:{sources,scope,current,roots:discovery.roots,authority,fence,inspect:legacy.inspect,enrolled,
+  const apply=approved.cut.mode==='apply'?{phases:bindings.apply?.(record),document:record.document}:undefined;
+  if (apply && !apply.phases) throw Error('apply-site-phases-missing');
+  const grant:TrialGrant={approved,raw,ports,io:{apply:apply?.phases?{phases:apply.phases,document:record.document}:undefined,sources,scope,current,roots:discovery.roots,authority,fence,inspect:legacy.inspect,enrolled,
     completeStage:q=>legacy.hooks.preflight(site,legacy.release,{run,action:q.action,slot:'act'}),
     preparation:{...preparation,...sitePreparation(record,cold),cold,backupPorts:{...preparation.backupPorts,cold},approvedScope:async()=>{await current();return structuredClone({...discovery,disposablePrefixes:scope.retire?.[site.machine]?.disposablePrefixes ?? []});}},pins,
     ...launch,observe:observations.observe,readFresh:observations.readFresh}};
@@ -87,16 +92,19 @@ function ref(site:Site,from:Pin['ref']['from'],name:string):Pin {
   const bytes=privateBytes(artifactPath(site,from.run,from.action,from.slot,name),1048576);
   return {machine:site.machine,ref:{from,artifact:{name,bytes:bytes.length,sha256:sha(bytes)}}};
 }
-export async function readinessForHead(record:RetainedSite,legacy:()=>Promise<SiteReadiness>,published:SiteBindings['publishedReadiness']):Promise<SiteReadiness>{
+/** A successful publication replaces the v14 pointer the old probe authenticates. */
+export async function readinessForHead(record:RetainedSite,legacy:()=>Promise<SiteReadiness>,
+    published:SiteBindings['publishedReadiness']):Promise<SiteReadiness> {
   const {site:{machine},state}=record,{spec}=state;
-  const entry=state.targets.find(t=>t.target===machine)?.history.find(e=>e.intent.step==='install' && e.result?.kind==='success');
-  if(!entry)return legacy();
-  requireSite(spec.cut.mode==='apply' && state.progress.converted && state.firstApply && 'applyIntent' in state && state.applyIntent && published,'apply-readiness-missing');
+  const install=state.targets.find(t=>t.target===machine)?.history.find(e=>e.intent.step==='install' && e.result?.kind==='success');
+  if (!install) return legacy();
+  requireSite(spec.cut.mode==='apply' && state.progress.converted && state.firstApply && state.applyIntent && published,'apply-readiness-missing');
   await record.current();
-  const row=await published(record,entry.intent.action);
+  const row=await published(record,install.intent.action);
   await record.current();
-  requireSite(row.machine===machine && row.specSha256===state.specSha256 && row.revision===state.revision && row.workerSha256===spec.workers[machine] &&
-    row.settingsSha256===spec.settings[machine] && row.authoritySha256===spec.authoritySha256 && row.scopeSha256===spec.scopeSha256,'apply-readiness-mismatch');
+  requireSite(row.machine===machine && row.specSha256===state.specSha256 && row.revision===state.revision &&
+    row.workerSha256===spec.workers[machine] && row.settingsSha256===spec.settings[machine] &&
+    row.authoritySha256===spec.authoritySha256 && row.scopeSha256===spec.scopeSha256,'apply-readiness-mismatch');
   return row;
 }
 async function refresh(ctx:Awaited<ReturnType<typeof physicalTrialGrant>>,worker:WorkerTrial,q:TrialRequest,input:TrialInputs['refresh'],bindings:SiteBindings):ReturnType<TrialHandlers['refresh']>{
@@ -106,7 +114,11 @@ async function refresh(ctx:Awaited<ReturnType<typeof physicalTrialGrant>>,worker
   const at={run,action,slot:`observe-${input.nonce.replaceAll('-','')}`};
   const dir=dirname(artifactPath(site,run,action,at.slot,'read.json'));
   privateDirectory(dir,true);
-  if(input.kind==='readiness')return {kind:'readiness',pin:publishSitePin(site,at,'readiness.json',encode(await readinessForHead({...record,site},legacy.readiness,bindings.publishedReadiness?.bind(bindings))))};
+  if(input.kind==='readiness')return {kind:'readiness',pin:publishSitePin(site,at,'readiness.json',encode(await readinessForHead({...record,site},legacy.readiness,bindings.publishedReadiness?.bind(bindings) ?? publishedReadiness)))};
+  if(input.kind==='conversion') {
+    const result=await observeConversion(record,grant.io.preparation,at,input.nonce);
+    return {kind:'conversion',pin:publishSitePin(site,at,'conversion.json',encode(result))};
+  }
   if(input.kind==='backup'){
     const pin=input.source;
     requireSite(pin.machine===machine && pin.ref.from.run===run && state.children.some(c=>c.target===machine && c.action===pin.ref.from.action &&

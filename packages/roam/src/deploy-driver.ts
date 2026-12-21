@@ -31,7 +31,9 @@ export type Driver = MigrationDriver & {
   observe(target: MachineId, ref: Ref): Promise<Ref>;
 };
 export type Cold = (site: Site, at: Ref["from"]) => ReturnType<Driver["cold"]>;
-export type Migration = MigrationPlugin<Driver>;
+export type Migration = MigrationPlugin<Driver> & {
+  completion?(phase:'convert'|'ready',parent:Digest):Promise<MigrationPin>;
+};
 export type MigrationProgress = {
   cut: Cut; plan: MigrationPin | null; converted: boolean; ready: boolean; restored: boolean; complete: boolean;
 };
@@ -312,7 +314,7 @@ async function boundary(run: FleetRun, ports: DriverPorts & MigrationBinding, ph
       await plugin.convert(driver, plan.ref);
       authorized(await journal.firstApply(run));
     } else await plugin.ready(driver);
-    await journal.finish(parent, phase);
+    await journal.finish(parent, phase,phase==='restore'?undefined:await plugin.completion?.(phase,parent));
   } finally { end(); }
 }
 
@@ -341,7 +343,7 @@ async function migrationGate(run: FleetRun, ports: DriverPorts & MigrationBindin
   if (!state.converted) authorized(!deployPhases.slice(deployPhases.indexOf("install")).some(started));
   if (!state.ready) authorized(!deployPhases.slice(deployPhases.indexOf("resume")).some(started));
   if (run.outcome !== "active" || run.next.includes("hold") || run.next.includes("observe")) return null;
-  if (trial && !state.plan && passed("pause") && await journal.stopProofs?.(run)) return "again";
+  if (!state.plan && passed("pause") && await journal.stopProofs?.(run)) return "again";
   for (const step of beforeMigration) if (!(step === "stop" ? journal.stopped(run, Date.now()) : passed(step))) return step;
   if (!state.plan) {
     await boundary(run, ports, "prepare", null);

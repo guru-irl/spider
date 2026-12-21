@@ -314,6 +314,21 @@ export async function restoreTrial(d:Driver,plan:Ref|null,roster:readonly Sessio
     ...(spec.version===3 && spec.retirement===1 ? {retirement:'not-reversed' as const} : {})});
 }
 
+/** Check the terminal producer before archiving the only active trial approval. */
+export function trialCertificate(root:string,approval:Approval,state:MigrationState,ref:Ref):void {
+  const {spec,progress}=state;
+  check(state.outcome==='trial-complete' && progress.complete && progress.restored && progress.plan && !state.firstApply &&
+    spec.cut.mode==='trial' && spec.run===approval.attempt && spec.hub===approval.hub);
+  approved(approval,spec.cut);
+  reference(ref,spec.run);
+  check(ref.from.slot==='act' && ref.artifact.name===name);
+  const data=privateBytes(terminal(hubSite(root,spec.hub),ref.from),limit);
+  check(data.length===ref.artifact.bytes && hash(data)===ref.artifact.sha256);
+  const trial=parse(data) as Receipt;
+  equal(trial.from,ref.from); equal(trial.cut,spec.cut); equal(trial.plan,progress.plan.ref);
+  validateReceipt(trial,approval);
+}
+
 // The driver supplies records reopened through B00d's authenticated cut reader.
 export type TrialScopeBindings = () => Promise<{trial:RetainedCut;apply:RetainedCut}>;
 

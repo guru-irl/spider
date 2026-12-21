@@ -1,4 +1,6 @@
 import {type SyncHelpers, validHelpers} from './deploy-sync-helpers';
+import { isDeepStrictEqual } from 'node:util';
+import type { ApplyIntent } from "./deploy-ledger-intent";
 import { validStages, type StageMap, validSnapshots, type SnapshotMap } from "./deploy-snapshot-map";
 import { createHash, randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -37,7 +39,7 @@ export type ChildRequest = {
 };
 type Reservation = ChildRequest & {kind:"reserve";ordinal:number;action:Digest};
 type ChildResult = {kind:"result";action:Digest} & (
-  {outcome:"success";pin:Pin;observation:Ref} | {outcome:"failed"|"unknown"|"unpublished";pin:null;observation:Ref|null}
+  {outcome:"success";pin:Pin;observation:Ref;summary?:import("./deploy-ledger-plan").LedgerPlan} | {outcome:"failed"|"unknown"|"unpublished";pin:null;observation:Ref|null}
 );
 type Proof = {kind:"proof";writers?:Ref;role:"permit"|"cold"|"plan"|"restored";pin:Pin;observation:Ref;expiresAt:number};
 type Begin = {kind:"begin";step:Boundary;target:MachineId;action:Digest};
@@ -46,7 +48,7 @@ type Evidence = {kind:"transfer"|"observation";parent:Digest;source:Pin;pin:Pin}
 type Finish = {kind:"finish";action:Digest;pin:Pin|null};
 export type RecoveryEffect={verb:'catalog:retire'|'db:settle';pin:Pin};
 export type MigrationEvent = {kind:'close';outcome:'trial-restored';effects:readonly RecoveryEffect[]} | FleetEvent | Begin | Finish | Inputs | Evidence | Reservation | ChildResult | Proof |
-  {kind:"child";action:Digest} | {kind:"permit";pin:Pin} | {kind:"revoke-permits"} | {kind:"close";outcome:"trial-complete"|"completed"};
+  {kind:"child";action:Digest;reservation?:Reservation;first?:ApplyIntent} | {kind:"permit";pin:Pin} | {kind:"revoke-permits"} | {kind:"close";outcome:"trial-complete"|"completed"};
 type Clock = Awaited<ReturnType<typeof recordIO.sample>>;
 type Row = Clock & {event:MigrationEvent;nonce?:string};
 export type MigrationLog = {spec:MigrationSpec;specSha256:Digest;revision:number;start:Clock;journal:Row[]};
@@ -67,7 +69,7 @@ export type MigrationProgress = {cut:Cut;plan:Pin|null;converted:boolean;ready:b
 export type MigrationState = Omit<FleetRun,"spec"|"outcome"> & {
   spec:MigrationSpec;outcome:FleetRun["outcome"]|"trial-complete"|"trial-restored";progress:MigrationProgress;
   roots:readonly Root[];planned:readonly Reservation[];children:readonly Child[];proofs:readonly TrialProof[];events:readonly TrialEvent[];
-  firstApply:Pin|null;pendingInputs:readonly Inputs[];producers:readonly Pin[];transfers:readonly Evidence[];
+  applyIntent?:ApplyIntent;firstApply:Pin|null;pendingInputs:readonly Inputs[];producers:readonly Pin[];transfers:readonly Evidence[];
 };
 export type RevocationRequest = {revision:number;at:number;sites:readonly {machine:MachineId;pause:Digest;generation:number;unchanged?:true}[]};
 export type MigrationPorts = {
@@ -76,11 +78,12 @@ export type MigrationPorts = {
   // Use the extended wire codec. The compatible wire only accepts ordinary phases.
   actionId(parent:string,machine:MachineId,verb:ChildVerb|Boundary,inputSha256:Digest,ordinal:number):Digest;
   // Authenticate the retained evidence, including the independent observation and its validity interval.
-  verify(spec:MigrationSpec,row:Row,source:Entry|Root|Child|Reservation|null):boolean;
+  verify(spec:MigrationSpec,row:Row,source:Entry|Root|Child|Reservation|null,boundary?:Pick<MigrationState,"applyIntent"|"children">):boolean;
   beforeIntent(state:MigrationState,event:Extract<MigrationEvent,{kind:"intent"|"begin"|"child"}>,at:number):Promise<boolean>;
   retirement?:RetirementAuthority;
 };
 const hash = (value:unknown) => createHash("sha256").update(canonicalJson(value)).digest("hex");
+const samePin = (a:Pin,b:Pin) => a.machine===b.machine && isDeepStrictEqual(a,b);
 const same = (x:unknown,y:unknown) => canonicalJson(x) === canonicalJson(y);
 const uint = (x:unknown):x is number => Number.isSafeInteger(x) && !Object.is(x,-0) && (x as number)>=0;
 const digest = (x:unknown):x is string => typeof x==="string" && /^[a-f0-9]{64}$/.test(x);
@@ -176,7 +179,7 @@ function nextUnit(spec:MigrationSpec,site:TargetState):Unit|"hold"|"observe"|"do
 }
 function allProofs(spec:MigrationSpec,proofs:readonly TrialProof[],events:readonly TrialEvent[],kind:"permit"|"cold",now:number) {
   return spec.machines.every(m=>proofs.some(p=>p.kind===kind && p.pin.machine===m && p.expiresAt>=now &&
-    (kind==="cold" || events.some(e=>e.kind==="permit" && same(e.pin,p.pin))))) && !events.some(e=>e.kind==="revoke-permits");
+    (kind==="cold" || events.some(e=>e.kind==="permit" && samePin(e.pin,p.pin))))) && !events.some(e=>e.kind==="revoke-permits");
 }
 function stopBarrier(state:MigrationState,at:number):boolean {
   if (!uint(at) || at<state.lastAt) return false;
@@ -201,6 +204,10 @@ function eligible(state:MigrationState,site:TargetState,now:number):Unit|undefin
     case "verify": return progress.converted ? unit : undefined;
     case "resume": return progress.ready ? unit : undefined;
     case "health": return all("resume") ? unit : undefined;
+    case "restart":
+      if (unit.session && spec.homes.some(h=>h.sessionId===unit.session && h.role==="controller") &&
+          !targets.every(other=>other===site || other.next==="finish" || other.next==="done")) return;
+      return all("health") ? unit : undefined;
     default: return all("health") ? unit : undefined;
   }
 }
@@ -227,7 +234,7 @@ function requireChild(state:MigrationState,r:Reservation,at:number,retirement:bo
   }
   const hub = spec.hub;
   if (has("db:plan",hub)) requireRow(verb==="db:distribute" && spec.cut.mode==="apply");
-  const ordered=retirement && spec.cut.mode==='trial';
+  const ordered=retirement;
   if (ordered && ['db:settle','db:list','catalog:retire'].includes(verb)) requireRow(r.input.ref.from.slot==='inputs' && r.inputsSha256===r.input.ref.artifact.sha256);
   switch (verb) {
     case 'db:list':requireRow(ordered && all('db:settle',0));break;
@@ -268,12 +275,13 @@ function replay(raw:unknown,expected:MigrationSpec,ports:MigrationPorts,director
   const roots:Root[] = [], planned:Reservation[] = [], children:Child[] = [], proofs:TrialProof[] = [], events:TrialEvent[] = [];
   const pendingInputs:Inputs[] = [], producers:Pin[] = [], transfers:Evidence[] = [];
   // Compare bytes only at the matching origin. A second value there is a conflict.
-  const producer = (pin:Pin) => producers.find(p=>p.machine===pin.machine && p.ref.from.action===pin.ref.from.action &&
-    p.ref.from.slot===pin.ref.from.slot && p.ref.artifact.name===pin.ref.artifact.name);
+  const origins=new Map<string,Pin>();
+  const originKey=({machine,ref:{from,artifact}}:Pin)=>`${machine}:${from.action}:${from.slot}:${artifact.name}`;
+  const producer = (pin:Pin) => origins.get(originKey(pin));
   const remember = (pin:Pin) => {
-    const match = producer(pin);
-    if (match) requireRow(same(match,pin));
-    else producers.push(pin);
+    const key=originKey(pin), match=origins.get(key);
+    if (match) requireRow(samePin(match,pin));
+    else {origins.set(key,pin);producers.push(pin);}
   };
   const progress:MigrationProgress = {cut,plan:null,converted:false,ready:false,restored:false,complete:false};
   const state:MigrationState = {directory,spec,specSha256,targets,progress,roots,planned,children,proofs,events,pendingInputs,producers,transfers,firstApply:null,
@@ -285,7 +293,7 @@ function replay(raw:unknown,expected:MigrationSpec,ports:MigrationPorts,director
   };
   const nonces = new Set<string>(), actions = new Set<string>();
   const unique = (action:string) => { requireRow(digest(action) && !actions.has(action)); actions.add(action); };
-  const fresh = (role:Proof["role"],pin:Pin,at:number) => proofs.some(p=>p.kind===role && same(p.pin,pin) && p.expiresAt>=at);
+  const fresh = (role:Proof["role"],pin:Pin,at:number) => proofs.some(p=>p.kind===role && samePin(p.pin,pin) && p.expiresAt>=at);
   const settled = () => !pendingInputs.length && planned.length===children.length && children.every(c=>c.result?.outcome==="success");
   let previous = start;
   for (const row of journal) {
@@ -312,7 +320,7 @@ function replay(raw:unknown,expected:MigrationSpec,ports:MigrationPorts,director
       else state.unknownMs+=wall-active;
     }
     previous = row; state.lastAt = at;
-    const verify = (source:Parameters<MigrationPorts["verify"]>[2]) => requireRow(ports.verify(spec,row,source)===true);
+    const verify = (source:Parameters<MigrationPorts["verify"]>[2]) => requireRow(ports.verify(spec,row,source,e.kind==="finish" && cut.mode==="apply" ? {applyIntent:state.applyIntent,children}:undefined)===true);
     function confirmRevoked() {
       const revoked=events.find(e=>e.kind==='revoke-permits'),affected=trialRestoreTargets(state);
       requireRow(revoked && affected.length);
@@ -323,6 +331,30 @@ function replay(raw:unknown,expected:MigrationSpec,ports:MigrationPorts,director
       });
       const confirmed=ports.confirmedRevocations?.(structuredClone(spec),{revision:revoked.revision,at:revoked.at,sites});
       requireRow(Array.isArray(confirmed) && confirmed.length===affected.length && new Set(confirmed).size===affected.length && affected.every(m=>confirmed.includes(m)));
+    }
+    function reserve(e:Reservation) {
+        requireRow(exact(e,["kind","parent","step","target","verb","sample","ordinal","action","input","inputsSha256"]) &&
+          digest(e.parent) && (e.inputsSha256===null || digest(e.inputsSha256)) && planned.length===children.length);
+        requireChild(state,e,at,spec.retirement===1);
+        checkPin(e.input,spec,e.target,e.input.ref.from.action,"input");
+        const original=producer(e.input);
+        requireRow(original && samePin(original,e.input));
+        const inputs = pendingInputs.find(p=>p.parent===e.parent && p.pin.machine===e.target);
+        if (inputs) requireRow(inputs.verb===e.verb && inputs.pin.ref.artifact.sha256===e.inputsSha256);
+        else requireRow(e.inputsSha256===null || e.inputsSha256===e.input.ref.artifact.sha256);
+        if (e.input.ref.from.slot==="inputs") requireRow(inputs && samePin(inputs.pin,e.input));
+        if (spec.retirement===1 && (e.verb==='db:settle' || e.verb==='db:list')) {
+          requireRow(inputs && ports.retirement);
+          const data=ports.retirement.read(spec,e.target,inputs.pin.ref);
+          const expected:import('./deploy-wire').TrialPreparationInput=e.verb==='db:list'?{version:1,verb:e.verb}:
+            e.sample===0?{version:1,verb:e.verb,scope:'global'}:{version:1,verb:e.verb,scope:'stores',input:children.find(c=>
+              c.parent===e.parent && c.target===e.target && c.verb==='db:list')!.result!.pin!.ref};
+          requireRow(data.length===inputs.pin.ref.artifact.bytes && data.equals(Buffer.from(canonicalJson(expected))) && hash(expected)===e.inputsSha256);
+        }
+        requireRow(e.action===ports.actionId(e.parent,e.target,e.verb,specSha256,e.ordinal));
+        unique(e.action);
+        requireRow(ports.verify(spec,{...row,event:e},e)===true);
+        planned.push(e);
     }
     switch (e.kind) {
       case "begin": {
@@ -362,11 +394,13 @@ function replay(raw:unknown,expected:MigrationSpec,ports:MigrationPorts,director
           migrationOrdinal(step,e.verb,0);
           if (e.verb==="catalog:retire") {
             requireRow(spec.retirement===1 && ports.retirement);
-            verifyRetirementInputs(spec,pin.machine,pin.ref,ports.retirement);
+            // Match the grant's RetirementSpec; do not copy eight snapshots into each scope read.
+            verifyRetirementInputs({run,machines,cut:{scope:cut.scope}},pin.machine,pin.ref,ports.retirement);
           }
           pendingInputs.push(e);
         } else {
-          requireRow(exact(e,["kind","parent","source","pin"]) && producers.some(p=>same(p,e.source)));
+          const origin=producer(e.source);
+          requireRow(exact(e,["kind","parent","source","pin"]) && origin && same(origin,e.source));
           if (e.kind==="transfer") {
             requireRow(from.slot==="in" && pin.machine!==e.source.machine && same(artifact,e.source.ref.artifact));
             requireRow(!transfers.some(t=>t.parent===e.parent && t.pin.machine===pin.machine && same(t.source,e.source)));
@@ -377,45 +411,48 @@ function replay(raw:unknown,expected:MigrationSpec,ports:MigrationPorts,director
         verify(root); remember(pin); break;
       }
       case "reserve": {
-        requireRow(exact(e,["kind","parent","step","target","verb","sample","ordinal","action","input","inputsSha256"]) &&
-          digest(e.parent) && (e.inputsSha256===null || digest(e.inputsSha256)) && planned.length===children.length);
-        requireChild(state,e,at,spec.retirement===1);
-        checkPin(e.input,spec,e.target,e.input.ref.from.action,"input");
-        const original=producer(e.input);
-        requireRow(original && same(original,e.input));
-        const inputs = pendingInputs.find(p=>p.parent===e.parent && p.pin.machine===e.target);
-        if (inputs) requireRow(inputs.verb===e.verb && inputs.pin.ref.artifact.sha256===e.inputsSha256);
-        else requireRow(e.inputsSha256===null || e.inputsSha256===e.input.ref.artifact.sha256);
-        if (e.input.ref.from.slot==="inputs") requireRow(inputs && same(inputs.pin,e.input));
-        if (cut.mode==='trial' && spec.retirement===1 && (e.verb==='db:settle' || e.verb==='db:list')) {
-          requireRow(inputs && ports.retirement);
-          const data=ports.retirement.read(spec,e.target,inputs.pin.ref);
-          const expected:import('./deploy-wire').TrialPreparationInput=e.verb==='db:list'?{version:1,verb:e.verb}:
-            e.sample===0?{version:1,verb:e.verb,scope:'global'}:{version:1,verb:e.verb,scope:'stores',input:children.find(c=>
-              c.parent===e.parent && c.target===e.target && c.verb==='db:list')!.result!.pin!.ref};
-          requireRow(data.length===inputs.pin.ref.artifact.bytes && data.equals(Buffer.from(canonicalJson(expected))) && hash(expected)===e.inputsSha256);
-        }
-        requireRow(e.action===ports.actionId(e.parent,e.target,e.verb,specSha256,e.ordinal));
-        unique(e.action); verify(e); planned.push(e);
+        reserve(e);
         break;
       }
       case "child": {
+        if (e.reservation) {
+          requireRow(cut.mode==="apply" && e.reservation.kind==="reserve" && e.reservation.verb==="db:apply");
+          reserve(e.reservation);
+        }
         const r = planned[children.length];
-        requireRow(exact(e,["kind","action"]) && r && r.action===e.action);
+        requireRow(exact(e,["kind","action",...(e.reservation?["reservation"]:[]),...(e.first?["first"]:[])]) && r && r.action===e.action);
         requireChild(state,r,at,spec.retirement===1);
         const i = pendingInputs.findIndex(p=>p.parent===r.parent && p.pin.machine===r.target);
         const document = i<0 ? null : pendingInputs.splice(i,1)[0]!.pin;
         const inputs = (document ?? r.input).ref.artifact;
+        if (e.first) {
+          const first=e.first;
+          requireRow(!state.firstApply && e.reservation && document && samePin(document,r.input) && same(document.ref,first.firstApply) &&
+            exact(first,["child","unit","plan","answer","firstApply"]) && digest(first.plan) && typeof first.unit==="string" && first.unit &&
+            same(first.child,{parent:r.parent,step:"convert",verb:"db:apply",target:r.target,ordinal:r.ordinal,inputsSha256:r.inputsSha256}));
+          checkRef(first.answer,run,r.parent,"act");
+          requireRow(first.answer.artifact.name==="cut-answer.json");
+          state.applyIntent=first;
+        }
         children.push({...r,document,...binding(spec,r.target),intentAt:at,revision,nonce:nonce!,result:null});
         if (r.verb==="db:apply") {
-          requireRow(r.inputsSha256===inputs.sha256);
+          requireRow(r.inputsSha256===inputs.sha256 && (spec.retirement!==1 || state.applyIntent));
           state.firstApply ??= document ?? r.input;
         }
         break;
       }
       case "result": {
         const c = children.at(-1);
-        requireRow(exact(e,["kind","action","outcome","pin","observation"]) && c && !c.result && c.action===e.action);
+        const summary=e.outcome==="success" && e.summary;
+        requireRow(exact(e,["kind","action","outcome","pin","observation",...(summary?["summary"]:[])]) && c && !c.result && c.action===e.action);
+        if (summary) {
+          requireRow(cut.mode==="apply" && c.verb==="db:plan" && c.target===hub && e.pin && summary.cohort===`ledger-${run}` &&
+            summary.release===cut.release && digest(summary.confirm) && hash(summary)===e.pin.ref.artifact.sha256 &&
+            Buffer.byteLength(canonicalJson(summary))===e.pin.ref.artifact.bytes && summary.manifest.name==="manifest.json" && summary.plan.name==="plan.json");
+          for (const artifact of [summary.manifest,summary.plan]) {
+            requireRow(isArtifact(artifact));remember({machine:hub,ref:{from:e.pin.ref.from,artifact}});
+          }
+        } else requireRow(spec.retirement!==1 || cut.mode!=="apply" || c.verb!=="db:plan" || e.outcome!=="success");
         if (e.outcome==="success") {
           checkPin(e.pin,spec,c.target,c.action);
           if (c.verb==="catalog:retire") requireRow(e.pin.ref.artifact.name==="retirement.json");
@@ -436,7 +473,7 @@ function replay(raw:unknown,expected:MigrationSpec,ports:MigrationPorts,director
         checkPin(pin,spec,m,action); checkRef(observation,run,action,"observe");
         requireRow(!proofs.some(p=>p.observation.from.action===action && p.observation.from.slot===observation.from.slot));
         if (role==="permit" || role==="cold") {
-          const t = site(m),renewal=role==='permit' && events.some(e=>e.kind==='permit' && same(e.pin,pin));
+          const t = site(m),renewal=role==='permit' && events.some(e=>e.kind==='permit' && samePin(e.pin,pin));
           const source=t.history.findLast(h=>h.result?.kind==='success' && (!renewal || h.intent.step==='pause'));
           requireRow(source && source.intent.action===action && passed(t,"pause") && !events.some(e=>e.kind==="revoke-permits"));
           if (role==='permit') requireRow(source.intent.step==='pause' && !roots.length && (renewal ?
@@ -484,7 +521,13 @@ function replay(raw:unknown,expected:MigrationSpec,ports:MigrationPorts,director
           else requireRow(e.pin.ref.from.action===root.intent.action);
           events.push({kind,pin:e.pin,revision,at});
         } else {
-          requireRow(e.pin===null && state.firstApply);
+          requireRow(state.firstApply);
+          if (spec.retirement===1) {
+            requireRow(state.applyIntent && e.pin && e.pin.ref.artifact.name===`${step}.json`);
+            checkPin(e.pin,spec,hub,e.action);
+            if (step==="convert") requireRow(machines.every(m=>children.some(c=>c.verb==="db:committed" && c.target===m && c.result?.outcome==="success")));
+            remember(e.pin);
+          } else requireRow(e.pin===null);
           if (step==="convert") progress.converted=true;
           else progress.ready=true;
         }
@@ -548,6 +591,12 @@ export function replayMigration(raw:unknown,expected:MigrationSpec,ports:Migrati
   catch { throw Error("record-invalid"); }
 }
 
+export function migrationActions(state:MigrationState,observed:readonly Home[],now:number):readonly Action[] {
+  requireRow(verified.has(state));
+  if (state.outcome!=='active') return [];
+  return scheduledActions({...state,outcome:state.outcome},observed,now,t=>eligible(state,t,now));
+}
+
 function dbPlan(r:Reservation):TrialChildPlan {
   const {parent,step,target,verb,ordinal} = r;
   requireRow(verb!=="pin:backup-a" && verb!=="pin:backup-b");
@@ -555,6 +604,10 @@ function dbPlan(r:Reservation):TrialChildPlan {
 }
 
 /** The policy sees extra roots. They must never enter the ordinary wire dispatch queue. */
+export function requireApplyState(state:MigrationState):void {
+  if (!verified.has(state) || state.spec.cut.mode!=="apply" || state.spec.cut.id!=="ledger-v15") throw Error("apply-record-required");
+}
+
 export function trialView(state:MigrationState):Omit<MigrationState,"targets"> & {
   targets:readonly (Omit<TargetState,"history"> & {history:readonly (Entry|Root)[]})[];trial:TrialJournal;
 } {
@@ -605,7 +658,8 @@ export type MigrationJournal = {
   producers(run:FleetRun):readonly Pin[];
   begin(run:FleetRun|MigrationState,phase:Boundary,target?:MachineId):Promise<Digest>;
   finish(parent:Digest,phase:Boundary,plan?:Pin):Promise<void>;
-  intent(request:ChildRequest):Promise<{action:Digest;fresh:boolean;ordinal:number}>;
+  applyState(run:FleetRun):MigrationState;
+  intent(request:ChildRequest,latch?:{revision:number;first:ApplyIntent}):Promise<{action:Digest;fresh:boolean;ordinal:number}>;
   close(run:FleetRun|MigrationState,outcome:"trial-complete"|"trial-restored"|"completed"):Promise<void>;
 };
 
@@ -721,8 +775,7 @@ export function migrationJournal(directory:string,approved:MigrationSpec,ports:M
       return ordinary(await append(revision,event));
     },
     nextActions(run:FleetRun|MigrationState,observed:readonly Home[],now:number):readonly Action[] {
-      const state = checked(run);
-      return scheduledActions(ordinary(state),observed,now,t=>eligible(state,t,now));
+      return migrationActions(checked(run),observed,now);
     },
   };
   async function begin(run:FleetRun|MigrationState,phase:Boundary,target=spec.hub) {
@@ -743,17 +796,21 @@ export function migrationJournal(directory:string,approved:MigrationSpec,ports:M
     requireRow(root?.intent.step===phase);
     await append(state.revision,{kind:"finish",action:parent,pin:plan??null});
   }
-  async function intent(request:ChildRequest) {
+  async function intent(request:ChildRequest,latch?:{revision:number;first:ApplyIntent}) {
     const child = structuredClone(request);
     const {parent,target,step,verb,sample} = child;
     const ordinal = migrationOrdinal(step,verb,sample);
     const action = ports.actionId(parent,target,verb,specSha256,ordinal);
     const reservation:Reservation = {...child,kind:"reserve",ordinal,action};
     let {state} = await load();
+    if (latch) requireRow(verb==="db:apply" && state.revision===latch.revision && !state.firstApply && state.planned.length===state.children.length);
     const prior = state.planned.find(r=>r.parent===parent && r.target===target && r.ordinal===ordinal);
     if (prior) {
       requireRow(same(prior,reservation));
       if (state.children.some(c=>c.action===action)) return {action,fresh:false,ordinal};
+    } else if (verb==="db:apply") {
+      await append(state.revision,{kind:"child",action,reservation,...(latch?{first:latch.first}:{})});
+      return {action,fresh:true,ordinal};
     } else state=await append(state.revision,reservation);
     await append(state.revision,{kind:"child",action});
     return {action,fresh:true,ordinal};
@@ -762,7 +819,8 @@ export function migrationJournal(directory:string,approved:MigrationSpec,ports:M
     const current=checked(run);
     await append(current.revision,outcome==='trial-restored'?{kind:'close',outcome,effects:recoveryEffects(current)}:{kind:'close',outcome});
   }
-  return {retirement:ports.retirement,open,append,revoke,fleet,begin,finish,intent,close,progress:(run:FleetRun|MigrationState)=>checked(run).progress,
+  return {retirement:ports.retirement,open,append,revoke,fleet,begin,finish,intent,close,
+    applyState(run){const state=checked(run);requireApplyState(state);return state;},progress:(run:FleetRun|MigrationState)=>checked(run).progress,
     read:async()=>(await load()).state,
     stopped:(run,at)=>stopBarrier(checked(run),at),trial:run=>trialView(checked(run)),
     async firstApply(run) { checked(run); return (await load()).state.firstApply; },

@@ -102,8 +102,8 @@ it('catches a writable parent introduced between enrollment and census', async (
   await expect(f.sample(() => chmodSync(join(f.root, '.spider'), 0o777))).rejects.toThrow('ledger-writer-incomplete');
 });
 
-it('allows the sticky bit alone on an owned session directory without changing it', async () => {
+it('refuses a sticky session directory without changing it', async () => {
   const f = fixture(); chmodSync(f.sessions, 0o1755);
-  expect((await f.sample()).files.map(row => row.path)).toContain(f.file);
+  await expect(f.sample()).rejects.toThrow('ledger-former-writers-incomplete');
   expect(statSync(f.sessions).mode & 0o7777).toBe(0o1755);
 });

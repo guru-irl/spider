@@ -2173,6 +2173,25 @@ it.each(([
   await expect(retireStores({ ...f, holders: port })).rejects.toThrow('holder-unknown');
 });
 
+it('keeps a definite store holder when another observed process disappears before its birth is read',async()=>{
+  const f=fixture('stub-store');
+  const port=createRetireHolderPort({
+    holders:()=>new Map([[f.dbPath,[202]]]),
+    scan:async()=>[{pid:101,fd:'cwd',path:f.project}],
+    birth:async()=>null,
+  });
+  await expect(retireStores({...f,holders:port})).rejects.toThrow('store-held');
+});
+
+it('keeps a definite store holder discovered on the second scan despite drift',async()=>{
+  const f=fixture('stub-store');let calls=0;
+  const port=createRetireHolderPort({
+    holders:()=>++calls===1?new Map():new Map([[f.dbPath,[202]]]),
+    scan:async()=>[],birth:async()=> 'birth',
+  });
+  await expect(retireStores({...f,holders:port})).rejects.toThrow('store-held');
+});
+
 it('reports a definite store holder before an inaccessible Pi process', async () => {
   const { f, addProcess, port } = deniedLinuxRetireFixture();
   addProcess(101, ['/usr/bin/node', '/opt/pi/bin/pi.js'], { cwd: true, fd: true });

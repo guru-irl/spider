@@ -246,6 +246,8 @@ export function createRetireHolderPort(sources: RetireHolderSources): RetireHold
     const incompleteHold=(found:typeof firstShared) => ({ sessions:[] as string[], cwds:[] as string[], heldPaths:found.heldPaths,
       otherHuman:found.otherHuman, ...(candidates?.length ? {unknownPaths:[...new Set(candidates)]} : {}) });
     if (firstShared.incomplete) return incompleteHold(firstShared);
+    let known=firstShared;
+    try {
     let firstRaw:Awaited<ReturnType<RetireHolderSources['scan']>>, firstScan:RetireScan;
     try { firstRaw=await sources.scan(candidates, dbPaths, sessionIds, transcriptPaths); firstScan=await normalize(firstRaw); }
     catch (error) {if (firstShared.heldPaths.length) return incompleteHold(firstShared);throw error;}
@@ -262,7 +264,9 @@ export function createRetireHolderPort(sources: RetireHolderSources): RetireHold
     try { lastRaw=await sources.scan(candidates, dbPaths, sessionIds, transcriptPaths); lastScan=await normalize(lastRaw); }
     catch (error) {if (firstShared.heldPaths.length) return incompleteHold(firstShared);throw error;}
     const lastShared=shared();
-    if (lastShared.incomplete) return incompleteHold(lastShared);
+    known={...lastShared,heldPaths:[...new Set([...firstShared.heldPaths,...lastShared.heldPaths])],
+      otherHuman:firstShared.otherHuman || lastShared.otherHuman};
+    if (lastShared.incomplete) return incompleteHold(known);
     if (lastScan.unknown) {
       const heldPaths=[...new Set([...firstShared.heldPaths,...lastShared.heldPaths])];
       if (heldPaths.length) return incompleteHold({heldPaths,otherHuman:firstShared.otherHuman || lastShared.otherHuman});
@@ -285,6 +289,10 @@ export function createRetireHolderPort(sources: RetireHolderSources): RetireHold
       ...(!Array.isArray(lastRaw) || sources.holders?{otherHuman:firstView.otherHuman}:{})};
     return { ...result, ...(!Array.isArray(lastRaw) ? { trustedUids: lastScan.trustedUids, otherUids: lastScan.otherUids } : {}),
       ...(unknownPaths.size ? { unknownPaths: [...unknownPaths].sort() } : {}), ...(sidecarAliases.size ? { sidecarAliases: [...sidecarAliases].sort() } : {}) };
+    } catch(error) {
+      if(known.heldPaths.length) return incompleteHold(known);
+      throw error;
+    }
     } catch (error) {
       if (error instanceof Error && /^holder-[a-z-]+$/.test(error.message)) throw error;
       if (["EPERM", "EACCES"].includes((error as NodeJS.ErrnoException).code ?? "")) throw Error("holder-unknown");

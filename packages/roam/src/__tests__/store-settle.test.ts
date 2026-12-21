@@ -659,7 +659,7 @@ it("uses Linux locks without requiring private file modes for other UIDs", () =>
   expect(planSettle([path], { holders })).toEqual([{ path, kind: "hold", reason: "held:1" }]);
 });
 
-it("requires 0600 files on macOS only when another human UID is running", () => {
+it("allows safe readable stores but not writable data with another macOS user present", () => {
   const path = fixture(); leftover(path);
   const current = process.getuid!(), other = current === 501 ? 502 : 501;
   let processes = `0\n499\n500\n${current}\n`;
@@ -671,6 +671,9 @@ it("requires 0600 files on macOS only when another human UID is running", () => 
   chmodSync(path, 0o644);
   expect(planSettle([path], { holders })).toEqual([{ path, kind: "settle" }]);
   processes += `${other}\n`;
+  chmodSync(dirname(path), 0o755);
+  expect(planSettle([path], { holders })).toEqual([{ path, kind: "settle" }]);
+  chmodSync(path, 0o664);
   expect(planSettle([path], { holders })).toEqual([{ path, kind: "hold", reason: "holder-unknown" }]);
   chmodSync(path, 0o600); chmodSync(dirname(path), 0o770);
   onTestFinished(() => chmodSync(dirname(path), 0o700));
@@ -678,6 +681,8 @@ it("requires 0600 files on macOS only when another human UID is running", () => 
   chmodSync(dirname(path), 0o700);
   expect(planSettle([path], { holders })).toEqual([{ path, kind: "settle" }]);
   chmodSync(`${path}-shm`, 0o640);
+  expect(planSettle([path], { holders })).toEqual([{ path, kind: "settle" }]);
+  chmodSync(`${path}-shm`, 0o666);
   expect(planSettle([path], { holders })).toEqual([{ path, kind: "hold", reason: "holder-unknown" }]);
 });
 
@@ -688,13 +693,19 @@ it("rechecks foreign-user exclusion immediately before opening", () => {
   const entries = planSettle([path], { holders });
   const spy = vi.spyOn(fs, "readSync").mockImplementation(((fd: number, ...args: unknown[]) => {
     const count = Reflect.apply(original, fs, [fd, ...args]);
-    if (fs.fstatSync(fd).ino === ino) chmodSync(`${path}-shm`, 0o644);
+    if (fs.fstatSync(fd).ino === ino) chmodSync(`${path}-shm`, 0o664);
     return count;
   }) as typeof fs.readSync);
   onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); }); syncBuiltinESMExports();
   expect(settleStores(entries, { holders, open: () => { throw new Error("must not open"); } }).held)
     .toEqual([{ path, reason: "holder-unknown" }]);
   expect(existsSync(`${path}-wal`)).toBe(true);
+});
+
+it.each(["", "-wal", "-shm"])("rejects writable SQLite input %s without relying on another user's presence", suffix => {
+  const path = fixture(); leftover(path);
+  chmodSync(path + suffix, 0o664);
+  expect(planSettle([path], { holders: () => new Map() })).toEqual([{ path, kind: "hold", reason: "holder-unknown" }]);
 });
 
 it("matches Linux locks with a high-bit major and minor device number", () => {

@@ -1,3 +1,8 @@
+import { execFileSync, spawn } from 'node:child_process';
+import { once } from 'node:events';
+import fsPromises from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
+import { createInterface } from 'node:readline';
 import { createHash } from "node:crypto";
 import { appendFileSync, chmodSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -46,6 +51,8 @@ test("partial local process observations remain unknown", async () => {
   const sources = {identity:async()=>({machineId:site.machine,role:site.role}),boot:async()=> 'boot',uid:()=>123,jobs:async()=>[],probe:async()=>({kind:'absent'}),
     presence:async()=>[],locks:async()=>[],pending:async()=>[],candidates:async()=>[],feed:async()=>0,inspect:async()=>null,uidOf:async()=>null,terminal:async()=>null,home:async()=>null,holders:async()=>[],activity:async()=>({busy:[],unknown:0,details:[]}),detached:async()=>({busy:[],unknown:0,details:[]})};
   expect(await api.observeKnownProcesses(site,saved,sources)).toMatchObject({boot:'boot',uid:123,unknown:1,rows:[],absent:[{pid:11,birth:'birth'}]});
+  await expect(api.observeKnownProcesses(site,saved,{...sources,holders:async()=>{throw Object.assign(Error(),{code:'EACCES'});}}))
+    .resolves.toMatchObject({unknown:2,unknownWriters:[{kind:'inventory-incomplete'},{kind:'holder-unavailable'}]});
   await expect(api.observeKnownProcesses(site,saved,{...sources,identity:async()=>({machineId:'other',role:site.role})})).rejects.toThrow();
 });
 
@@ -205,12 +212,12 @@ test("Linux descriptor scanning reads owned processes and refuses missing live f
   const root = mkdtempSync(join(tmpdir(),'roster-proc-'));
   onTestFinished(() => rmSync(root,{recursive:true,force:true}));
   mkdirSync(join(root,'123','fd'),{recursive:true});
-  writeFileSync(join(root,'123','stat'),'123 (node) S 1 1 1\n');
+  writeFileSync(join(root,'123','stat'),procStat(123,'S',44));
   symlinkSync('/fixture/project.db-wal',join(root,'123','fd','5'));
   const api = processEvidence as unknown as {readProcDescriptors:(root:string,uid:number)=>Promise<unknown>};
-  expect(await api.readProcDescriptors(root,process.getuid!())).toEqual([{pid:123,path:'/fixture/project.db-wal'}]);
+  expect(await api.readProcDescriptors(root,process.getuid!())).toEqual({rows:[{pid:123,path:'/fixture/project.db-wal'}],exited:[],unknown:[]});
   rmSync(join(root,'123','fd'),{recursive:true});
-  await expect(api.readProcDescriptors(root,process.getuid!())).rejects.toThrow();
+  expect(await api.readProcDescriptors(root,process.getuid!())).toMatchObject({unknown:[123]});
 });
 
 test("database holder evidence includes sidecars and holds on drift", async () => {
@@ -769,4 +776,75 @@ test('keeps a socket-proven standalone broker in the migration roster without in
   const evidence=JSON.parse(readFileSync(join(f.site.runDir,f.run,f.action,f.from.slot,result.writers.name),'utf8'));
   expect(evidence.brokers).toEqual([{...broker,session:f.sessionId}]);
   expect(evidence.children).toEqual([]);
+});
+
+
+function procStat(pid:number,state:string,birth:number){
+  return `${pid} (process ) name) ${state} ${'0 '.repeat(18)}${birth} 0 0\n`;
+}
+function denyDescriptors(dir:string,code:string,before:()=>Promise<void>){
+  const original=fsPromises.readdir;
+  const spy=vi.spyOn(fsPromises,'readdir').mockImplementation((async (path:string,options?:never)=>{
+    if(path!==join(dir,'fd'))return original(path,options);
+    await before();throw Object.assign(Error(code),{code});
+  }) as typeof original);
+  onTestFinished(()=>{spy.mockRestore();syncBuiltinESMExports();});syncBuiltinESMExports();
+}
+
+test.each(['EACCES','ENOENT'])('Linux descriptor failure %s requires fresh exit evidence from the same process',async code=>{
+  const root=mkdtempSync(join(tmpdir(),'proc-race-')),dir=join(root,'123'),stat=join(dir,'stat');
+  onTestFinished(()=>rmSync(root,{recursive:true,force:true}));mkdirSync(dir);
+  let after='';
+  denyDescriptors(dir,code,async()=>{if(after)writeFileSync(stat,after);else unlinkSync(stat);});
+  const scan=(next:string)=>{
+    after=next;writeFileSync(stat,procStat(123,'S',42));
+    return processEvidence.readProcDescriptors(root,process.getuid!());
+  };
+  for(const bad of [procStat(123,'S',42),procStat(123,'Z',43),procStat(124,'Z',42),'123 (p) Z 0'])
+    expect(await scan(bad)).toEqual({rows:[],exited:[],unknown:[123]});
+  for(const good of [procStat(123,'Z',42),''])expect(await scan(good)).toEqual({rows:[],exited:[{pid:123,birth:'linux:42'}],unknown:[]});
+});
+
+// Node reaps its own children. Hold the child under a parent that waits for
+// SIGCHLD, but does not call waitpid until the descriptor scan is finished.
+test('a real child becomes a zombie between the first stat and denied descriptor read',async()=>{
+  const root=mkdtempSync(join(tmpdir(),'proc-child-'));
+  onTestFinished(()=>rmSync(root,{recursive:true,force:true}));
+  const parent=spawn('python3',['-u','-c',`
+import os, signal, sys
+ready, notify = os.pipe()
+release, trigger = os.pipe()
+signal.signal(signal.SIGCHLD, lambda *_: os.write(notify, b'Z'))
+pid = os.fork()
+if pid == 0:
+    os.close(trigger)
+    os.read(release, 1)
+    os._exit(0)
+print(pid)
+sys.stdin.readline()
+os.write(trigger, b'x')
+os.read(ready, 1)
+print('exited')
+sys.stdin.readline()
+print(os.waitpid(pid, 0)[0])
+`]);
+  const closed=once(parent,'close'),lines=createInterface({input:parent.stdout})[Symbol.asyncIterator]();
+  onTestFinished(async()=>{parent.stdin.end();await closed;});
+  const pid=Number((await lines.next()).value);expect(pid).toBeGreaterThan(0);
+  const dir=join(root,String(pid)),stat=join(dir,'stat');mkdirSync(dir);
+  if(process.platform==='linux')symlinkSync(`/proc/${pid}/stat`,stat);
+  else writeFileSync(stat,procStat(pid,'S',42));
+  const birth=readFileSync(stat,'utf8').split(') ').at(-1)!.split(' ')[19];
+  denyDescriptors(dir,'EACCES',async()=>{
+    parent.stdin.write('exit\n');expect((await lines.next()).value).toBe('exited');
+    if(process.platform!=='linux'){
+      const state=execFileSync('/bin/ps',['-p',String(pid),'-o','stat='],{encoding:'utf8'}).trim();
+      expect(state.startsWith('Z')).toBe(true);writeFileSync(stat,procStat(pid,'Z',42));
+    }
+  });
+  const result=await processEvidence.readProcDescriptors(root,process.getuid!());
+  expect(result).toEqual({rows:[],exited:[{pid,birth:`linux:${birth}`}],unknown:[]});
+  expect(readFileSync(stat,'utf8')).toContain(') Z ');
+  parent.stdin.end('reap\n');expect(Number((await lines.next()).value)).toBe(pid);
+  expect((await closed)[0]).toBe(0);
 });

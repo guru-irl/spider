@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
+import { isThinkingLevel, type ThinkingLevel } from '../../../db-core/src/thinking.js';
 import { open, constants, lstat } from 'node:fs/promises';
 import { createHash, randomUUID } from 'node:crypto';
 import { isAbsolute, join, resolve } from 'node:path';
@@ -71,7 +72,7 @@ export async function launchSession(request: SessionLaunchRequest, ports: Sessio
   }
 }
 
-export type ExactLaunchSelection = { provider: string; model: string; thinking: 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' };
+export type ExactLaunchSelection = { provider: string; model: string; thinking: ThinkingLevel };
 export interface ExactSessionLaunchRequest {
   sessionId: string; file: string; cwd: string; sha256: string; epoch: number | null; moveId: string | null; pi: string;
   selection: ExactLaunchSelection | null; deployTokenFile?: string; operationId?: string;
@@ -246,7 +247,7 @@ export async function launchExactSession(input: ExactSessionLaunchRequest | Exis
   const text = (value: unknown) => typeof value === 'string' && value.length > 0 && value.length <= 256 && !/[\x00-\x1f\x7f]/.test(value);
   if (!text(request.sessionId) || !isAbsolute(request.file) || !isAbsolute(request.cwd) || !isAbsolute(request.pi) ||
       !/^[a-f0-9]{64}$/.test(request.sha256) || !(request.epoch === null ? request.moveId === null : Number.isSafeInteger(request.epoch) && request.epoch >= 1) ||
-      request.selection !== null && (!/^[A-Za-z0-9._/:-]{1,128}$/.test(request.selection.provider) || !/^[A-Za-z0-9._/:-]{1,128}$/.test(request.selection.model) || !['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(request.selection.thinking)) ||
+      request.selection !== null && (!/^[A-Za-z0-9._/:-]{1,128}$/.test(request.selection.provider) || !/^[A-Za-z0-9._/:-]{1,128}$/.test(request.selection.model) || !isThinkingLevel(request.selection.thinking)) ||
       request.deployTokenFile !== undefined && (!isAbsolute(request.deployTokenFile) || resolve(request.deployTokenFile) !== request.deployTokenFile || /[\x00-\x1f\x7f]/.test(request.deployTokenFile)) ||
       !(request.moveId === null || text(request.moveId)) || request.operationId !== undefined && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(request.operationId) || !isAbsolute(ports.shell) || !globalRoot || !isAbsolute(globalRoot) ||
       !agentDirectory || !isAbsolute(agentDirectory) || !text(ports.machineId) || !text(ports.core.session) || !text(ports.core.coreId) || !isAbsolute(ports.core.socket)) {

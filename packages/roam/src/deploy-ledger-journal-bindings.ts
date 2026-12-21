@@ -14,7 +14,7 @@ import type { Session } from './deploy-wire';
 import type { PrepareBindings, Pin, PrepareVerb, PlanScope } from './deploy-ledger-prepare';
 import type { MachineId } from '@spider/db-core/roam/types';
 
-export type JournalPreparationPorts = Omit<PrepareBindings,'cold'|'retire'|'input'|'transfer'|'pinBackups'|'observePins'> & {
+export type JournalPreparationPorts = Omit<PrepareBindings,'cold'|'preCold'|'retire'|'input'|'transfer'|'pinBackups'|'observePins'> & {
   retirement?(machine:MachineId):Promise<RetireStepInputs>;
   /** Build a canonical document from authenticated, target-local references only. */
   inputDocument(d:Driver,target:MachineId,verb:PrepareVerb,sample:number,refs:readonly Pin[],scope?:PlanScope):Promise<unknown>;
@@ -23,9 +23,10 @@ export type JournalPreparationPorts = Omit<PrepareBindings,'cold'|'retire'|'inpu
 };
 
 /** No fallback manufactures a producer: every side effect goes through the v3 journal. */
-export function bindJournalPreparation(d:Driver,ports:JournalPreparationPorts):PrepareBindings {
+export function bindJournalPreparation(d:Driver,ports:JournalPreparationPorts):PrepareBindings & {preCold:PrepareBindings['cold']} {
   const {inputDocument,verifyPins,retirement,...rest}=ports, hub=d.run.spec.hub;
   return {...rest,
+    preCold:machine=>d.cold(machine),
     cold:machine=>d.cold(machine),
     async retire(machine) {
       if (!retirement) throw Error('retirement-inputs-unavailable');

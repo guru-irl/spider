@@ -40,14 +40,14 @@ export type LegacyProbe = {scope:string;policy:string;build:LegacyBuildEvidence;
   reservations:readonly {device:string;bytes:number;verified:boolean}[];oldSchema:number;newSchema:number;stageRequest:Request;stage:Artifact;
   readiness:{fixture:string;observedFixture:string;inspection:string;observedInspection:string;format:number};
   wrapper:{approved:string;observed:string};newShim:{approved:string;observed:string}};
-export type LegacyPorts = {cut:Cut;inventory(site:Site):Promise<Inventory>;
+export type LegacyPorts = {cut:Cut;inventory?(site:Site):Promise<Inventory>;
   active(site:Site):Promise<{revision:string;build:string;tree:string;loaders:readonly string[]}>;
   blocked(site:Site):Promise<Check>;verifyStage(site:Site,q:Request):Promise<Artifact>;
   wrapper?(site:Site,q:Request):Promise<WrapperGrant>;
   probe?(site:Site,release:Release,at:At):Promise<LegacyProbe>;
   readInputs?<T>(site:Site,q:Request,parse:(value:unknown)=>T):T};
 type Reference = {artifact:Artifact;from:At};
-type Capability = {version:1;run:string;machine:string;cut:string;release:Release;inventory:string;
+type Capability = {version:1;run:string;machine:string;cut:string;release:Release;inventory:string|null;
   shim:{path:string;dev:string;ino:string;mode:number;sha256:string};stage:Artifact;wrapper:string;newShim:string};
 const capLimit = 1024 * 1024;
 const sha256 = (bytes:Buffer) => createHash("sha256").update(bytes).digest("hex");
@@ -101,7 +101,7 @@ function inputs(site:Site,q:Request,p:LegacyPorts,key:"capability"|"journal"):Re
 function parseCapability(bytes:Buffer):Capability {
   const value = strictFleetJson(bytes);
   hold(shape(value,"cut,inventory,machine,newShim,release,run,shim,stage,version,wrapper") && value.version === 1 &&
-    typeof value.run === "string" && typeof value.machine === "string" && digest(value.cut) && digest(value.inventory) &&
+    typeof value.run === "string" && typeof value.machine === "string" && digest(value.cut) && (value.inventory===null || digest(value.inventory)) &&
     digest(value.wrapper) && digest(value.newShim) && validArtifact(value.stage) &&
     shape(value.shim,"dev,ino,mode,path,sha256") && typeof value.shim.path === "string" && typeof value.shim.dev === "string" && /^\d+$/.test(value.shim.dev) &&
     typeof value.shim.ino === "string" && /^\d+$/.test(value.shim.ino) && Number.isInteger(value.shim.mode) && digest(value.shim.sha256) &&
@@ -115,10 +115,16 @@ async function qualify(site:Site,release:Release,p:LegacyPorts,at:At):Promise<Ca
   hold(at.slot === "act" && p.probe && p.cut.id === "ledger-v15" && (p.cut.mode === "trial" || p.cut.mode === "apply") &&
     digest(p.cut.scope) && digest(p.cut.policy) && digest(p.cut.helper) && digest(p.cut.release) && digest(p.cut.old[site.machine]) &&
     release.schema === 15 && release.releaseSha256 === p.cut.release);
-  const [inventory,active,blocked,proof] = await Promise.all([p.inventory(site),p.active(site),p.blocked(site),p.probe(site,release,at)]);
-  const sources = parseSourceList(inventory.sources);
-  hold(sources.machine === site.machine && sources.globalRoot === site.root && Array.isArray(inventory.stores) && Array.isArray(inventory.state) &&
-    Number.isSafeInteger(inventory.replyBytes) && inventory.replyBytes > 0 && digest(inventory.digest) && blocked.ok === true &&
+  const [active,blocked,proof] = await Promise.all([p.active(site),p.blocked(site),p.probe(site,release,at)]);
+  let inventory:string|null=null;
+  if (p.cut.mode==='apply') {
+    hold(p.inventory);
+    const checked=await p.inventory(site),sources=parseSourceList(checked.sources);
+    hold(sources.machine===site.machine && sources.globalRoot===site.root && Array.isArray(checked.stores) && Array.isArray(checked.state) &&
+      Number.isSafeInteger(checked.replyBytes) && checked.replyBytes>0 && digest(checked.digest));
+    inventory=checked.digest;
+  }
+  hold(blocked.ok === true &&
     proof.scope === p.cut.scope && proof.policy === p.cut.policy && proof.oldSchema === 14 && proof.newSchema === 15 &&
     proof.build.machine === site.machine && proof.build.approved.tree === p.cut.old[site.machine] && proof.build.approved.helper === p.cut.helper &&
     active.tree === proof.build.installed.tree && active.revision === proof.build.installed.revision && active.build === proof.build.installed.marker &&
@@ -133,7 +139,7 @@ async function qualify(site:Site,release:Release,p:LegacyPorts,at:At):Promise<Ca
     newShim && digest(newShim.approved) && newShim.approved === newShim.observed && stageRequest && stageRequest.run === at.run &&
     stageRequest.target === site.machine && stageRequest.role === "act" && validArtifact(stage));
   const checked = await p.verifyStage(site,stageRequest); hold(validArtifact(checked) && sameArtifact(checked,stage));
-  return {version:1,run:at.run,machine:site.machine,cut:sha256(Buffer.from(canonicalJson(p.cut))),release,inventory:inventory.digest,
+  return {version:1,run:at.run,machine:site.machine,cut:sha256(Buffer.from(canonicalJson(p.cut))),release,inventory,
     shim:{path:snapshot.path,dev:snapshot.dev,ino:snapshot.ino,mode:snapshot.mode,sha256:snapshot.sha256},stage,wrapper:wrapper.approved,newShim:newShim.approved};
 }
 export async function ledgerCapability(site:Site,release:Release,p:LegacyPorts,at:At):Promise<Artifact> {

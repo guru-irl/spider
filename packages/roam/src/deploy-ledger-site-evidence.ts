@@ -22,11 +22,12 @@ import { captureLedgerRoster, ledgerCensus, type CapturedRoster } from './deploy
 import { writerIO, type LedgerEvidence } from './deploy-ledger-writers';
 import { ledgerPlatform } from './deploy-ledger-descriptors';
 import type { Inventory } from './deploy-ledger-sources';
+import type {PreStopScope,PreStopAuthority} from './deploy-trial-authority';
 
 const same=(a:unknown,b:unknown)=>canonicalJson(a)===canonicalJson(b);
 function requireEvidence(ok:unknown):asserts ok {if (!ok) throw Error('trial-roster-unproven');}
 type Owner={session:string;terminalPid:number;terminalBirth:string;executable:string;leaf:string;bytes:number;sha256:string};
-type Writers={version:number;strictness:string;unknown:number;boot:string;sessions:Owner[];brokers:{session:string;pid:number;birth:string}[]};
+type Writers={children?:import('./deploy-ledger-pause').KnownPiChild[];version:number;strictness:string;unknown:number;boot:string;sessions:Owner[];brokers:{session:string;pid:number;birth:string}[]};
 function document(site:Site,ref:Pin['ref']) {
   const {from,artifact}=ref;
   const bytes=privateBytes(artifactPath(site,from.run,from.action,from.slot,artifact.name),1048576);
@@ -71,7 +72,7 @@ export function readTrialRoster(state:MigrationState,site:Site):{
 /** Exclusions must come from independent enrollment and launch journals, never the process scan. */
 export type WriterEnrollment={
   roots:readonly string[];
-  pins(state:MigrationState,site:Site,inventory:Inventory):Promise<LedgerEvidence['pins']>;
+  pins(state:MigrationState,site:Site,inventory:Inventory|PreStopScope):Promise<LedgerEvidence['pins']>;
 };
 /** Pinned processes originate in a separate, authenticated enrollment or job record. */
 export function journalWriterEnrollment(roots:readonly string[],resolve:(state:MigrationState,site:Site)=>Promise<Pin>):WriterEnrollment {
@@ -80,13 +81,13 @@ export function journalWriterEnrollment(roots:readonly string[],resolve:(state:M
     const pin=await resolve(state,site);
     if (!pin || pin.machine!==site.machine || pin.ref.from.run!==state.spec.run || pin.ref.artifact.name!=='writer-authority.json')
       throw Error('trial-writer-pins-missing');
-    const frame=document(site,pin.ref) as {machine:string;specSha256:string;revision:number;inventory:string;pins:LedgerEvidence['pins']};
+    const frame=document(site,pin.ref) as {machine:string;specSha256:string;revision:number;inventory?:string;authority?:PreStopAuthority;pins:LedgerEvidence['pins']};
     if (frame.machine!==site.machine || frame.specSha256!==state.specSha256 || frame.revision!==state.revision ||
-        frame.inventory!==inventory.digest || !Array.isArray(frame.pins)) throw Error('trial-writer-pins-stale');
+        ('authority' in inventory ? frame.inventory!==undefined || !frame.authority || !same(frame.authority,inventory.authority) : frame.inventory!==inventory.digest) || !Array.isArray(frame.pins)) throw Error('trial-writer-pins-stale');
     const platform=ledgerPlatform(process.platform);
     const pins:LedgerEvidence['pins']=[];
     for (const expected of frame.pins) {
-      requireEvidence(Number.isSafeInteger(expected.pid) && expected.pid>0 && ['owner','broker','service','excluded'].includes(expected.role));
+      requireEvidence(Number.isSafeInteger(expected.pid) && expected.pid>0 && ['owner','broker','service','excluded','child'].includes(expected.role));
       const live=await platform.probe(expected.pid);
       requireEvidence(live && live.uid===expected.uid && live.boot===expected.boot && live.birth===expected.birth &&
         live.executable===expected.executable && (!expected.path || live.path===expected.path));
@@ -98,7 +99,7 @@ export function journalWriterEnrollment(roots:readonly string[],resolve:(state:M
 
 /** Capture the strict stage roster separately from compatible readiness. */
 export async function captureTrialStage(state:MigrationState,site:Site,route:PinnedCoreRoute,at:Pin['ref']['from'],
-    enrolled:readonly Session[],inventory:Inventory,enrollment:WriterEnrollment):Promise<{roster:Artifact;writers:Artifact;external:Artifact}> {
+    enrolled:readonly Session[],basis:PreStopScope,enrollment:WriterEnrollment):Promise<{roster:Artifact;writers:Artifact;external:Artifact}> {
   trialView(state);
   const {spec}=state, rows=enrolled.map(parseSession), homes=spec.homes.filter(h=>h.machine===site.machine);
   requireEvidence(at.run===spec.run && at.slot==='act' && state.targets.some(t=>t.target===site.machine &&
@@ -110,22 +111,22 @@ export async function captureTrialStage(state:MigrationState,site:Site,route:Pin
   const {strictness,...external}=await control.restarters(site,at,'migration');
   requireEvidence(strictness==='migration');
   const io=writerIO(site,async input=>({pins:await enrollment.pins(state,site,input),residents:rows.flatMap(s=>s.kind==='resident'?
-    [{session:s.home.sessionId,machine:site.machine,root:s.cwd,file:s.file}]:[])}),enrollment.roots);
+    [{session:s.home.sessionId,machine:site.machine,root:s.cwd,file:s.file}]:[])}),enrollment.roots,basis);
   const id=homes.find(h=>h.role==='controller')?.sessionId??null;
-  const roster=await captureLedgerRoster(site,external,at,id,()=>observeLedgerWriters(site,rows,inventory,io));
+  const roster=await captureLedgerRoster(site,external,at,id,()=>observeLedgerWriters(site,rows,basis,io));
   requireEvidence(roster.sessions.length===rows.length && rows.every(s=>roster.sessions.some(r=>same(r,s))));
   const data=Buffer.from(canonicalJson(roster)), name='roster.json';
   publishEvidence(artifactPath(site,at.run,at.action,at.slot,name),data);
   return {roster:{name,bytes:data.length,sha256:createHash('sha256').update(data).digest('hex')},writers:roster.writers,external};
 }
 
-export function trialWriterIO(state:MigrationState,site:Site,enrollment:WriterEnrollment):ReturnType<typeof writerIO> {
+export function trialWriterIO(state:MigrationState,site:Site,enrollment:WriterEnrollment,basis?:PreStopScope):ReturnType<typeof writerIO> {
   if (!enrollment?.roots.length || !enrollment.pins) throw Error('trial-writer-enrollment-missing');
   const {roster,writers,owners}=readTrialRoster(state,site);
   const seal=canonicalJson(roster);
   return writerIO(site,async inventory=>{
     const current=readTrialRoster(state,site);
-    requireEvidence(canonicalJson(current.roster)===seal && inventory.sources.machine===site.machine);
+    requireEvidence(canonicalJson(current.roster)===seal && ('authority' in inventory?inventory.former.machine:inventory.sources.machine)===site.machine);
     const pins=structuredClone(await enrollment.pins(state,site,inventory));
     if (!Array.isArray(pins)) throw Error('trial-writer-pins-missing');
     for (const pin of pins) {
@@ -134,18 +135,19 @@ export function trialWriterIO(state:MigrationState,site:Site,enrollment:WriterEn
         const row=roster.sessions.find(s=>s.home.owner?.pid===pin.pid && s.home.owner.birth===pin.birth);
         requireEvidence(row && row.uid===pin.uid && pin.path===owners.get(row.home.sessionId)?.executable);
       } else if (pin.role==='broker') requireEvidence(writers.brokers.some(b=>b.pid===pin.pid && b.birth===pin.birth && owners.has(b.session)));
+      else if(pin.role==='child')requireEvidence(pin.child && writers.children?.some(child=>same(child,pin.child)));
       else if (pin.role==='service') requireEvidence(roster.jobs.some(j=>j.active && j.pid===pin.pid && j.birth===pin.birth));
       else requireEvidence(pin.role==='excluded');
     }
     const residents=roster.sessions.flatMap(row=>row.kind==='resident'?[{session:row.home.sessionId,machine:site.machine,root:row.cwd,file:row.file}]:[]);
     return {pins,residents};
-  },[...enrollment.roots]);
+  },[...enrollment.roots],basis);
 }
 
 type Bound=Awaited<ReturnType<NonNullable<FencePorts['local']>['authorize']>>;
 export type SiteFenceIO=Pick<FencePorts,'legacy'> & Pick<Bound,'close'|'journal'|'readback'|'cohort'> & {
   enrollment:WriterEnrollment;
-  inventory:Inventory;
+  basis:PreStopScope;
   legacyRequest:Request;
   /** Reopen the original checkpoint and recheck input, reload and timer exclusion. */
   checkpoint():Promise<Awaited<ReturnType<Bound['close']>>|null>;
@@ -170,7 +172,7 @@ export function productionSiteFence(state:MigrationState,site:Site,route:PinnedC
       throw Error('trial-admission-unproven');
     return a;
   };
-  return {readInputs,snapshot:observeLedgerWriters,inhibit:inhibitLedger,check:checkLedgerInhibition,legacy:io.legacy,
+  return {readInputs,snapshot:(target,rows)=>observeLedgerWriters(target,rows,io.basis,trialWriterIO(state,site,io.enrollment,io.basis)),inhibit:inhibitLedger,check:checkLedgerInhibition,legacy:io.legacy,
     async cold(target,at){
       requireEvidence(target.machine===site.machine && at.run===spec.run && permit?.kind==='permit');
       await admission();
@@ -178,8 +180,8 @@ export function productionSiteFence(state:MigrationState,site:Site,route:PinnedC
       requireEvidence(evidence.fence.generation===spec.generations[site.machine] && evidence.fence.boot===writers.boot &&
         evidence.journal.from.action===pause.action && evidence.journal.from.run===spec.run);
       const from={external:inputs.external.from,writers:inputs.writers.from};
-      const reader=trialWriterIO(state,site,io.enrollment);
-      const census=await ledgerCensus(site,roster,from,at,()=>observeLedgerWriters(site,roster.sessions,io.inventory,reader));
+      const reader=trialWriterIO(state,site,io.enrollment,io.basis);
+      const census=await ledgerCensus(site,roster,from,at,()=>observeLedgerWriters(site,roster.sessions,io.basis,reader));
       const restarters=await checkLedgerInhibition(site,inputs.external,evidence.journal,route,at);
       await admission();
       return {census,restarters};
@@ -194,8 +196,7 @@ export function productionSiteFence(state:MigrationState,site:Site,route:PinnedC
         entry.intentAt===q.intentAt && entry.inputsSha256===q.inputsSha256 && entry.revision===q.revision &&
         (q.role==='observe'?q.nonce!==entry.nonce:q.nonce===entry.nonce));
       if (q.step==='stop') requireEvidence(!entry.result || entry.result.kind==='observe');
-      const snapshot=trialWriterIO(state,site,io.enrollment);
-      return {proof:inputs.proof,roster,owners,route,stopped,inventory:io.inventory,io:snapshot,legacyRequest:io.legacyRequest,
+      return {proof:inputs.proof,roster,owners,route,stopped,children:writers.children??[],authority:io.basis.authority,legacyRequest:io.legacyRequest,
         async close(){
           const closed=await io.close(), a=await admission();
           requireEvidence(closed.generation===a.generation && closed.boot===writers.boot && closed.boot===await localBootId());

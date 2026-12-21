@@ -525,10 +525,11 @@ async function localExecutable(pid:number):Promise<string|null> {
     return info.isFile() && isAbsolute(path) && resolve(path) === path ? path : null;
   } catch { return null; }
 }
-async function localHolders(site:Site,rows:readonly RosterProcess[]):Promise<DatabaseHolder[]> {
+type PreStopScope=import('./deploy-trial-authority').PreStopScope;
+async function localHolders(site:Site,rows:readonly RosterProcess[],basis?:PreStopScope):Promise<DatabaseHolder[]> {
   const uid = process.getuid?.();
   if (uid === undefined) throw Error("holder-unavailable");
-  const watched = readWatchedPaths(site,rows);
+  const watched = basis?{files:[...basis.former.stores,join(site.root,'roam','journal.db')],roots:basis.roots}:readWatchedPaths(site,rows);
   return readDatabaseHolders(uid,watched.files,watched.roots,{probe:probeLocalProcess,uidOf:localUid,async scan(owner) {
     if (process.platform === "linux") return readProcDescriptors("/proc",owner);
     if (process.platform !== "darwin") throw Error("holder-unavailable");
@@ -547,19 +548,34 @@ async function localTerminal(site:Site, record:PresenceRecord):Promise<RosterPro
     probe:probeLocalProcess,uidOf:localUid,cwd:localCwd,tree:(pid,target) => localProcessTree(pid,{verifyAncestry:true,targetPid:target}),
   });
 }
-async function localRecordedActivity(site:Site,session:string) {
+async function localRecordedActivity(site:Site,session:string,basis?:PreStopScope) {
+  const roots=basis?[...new Set([join(site.root,'scratch'),...basis.former.stores.map(file=>join(dirname(file),'scratch'))])]:readScratchRoots(site);
   const [scratch,runs] = await Promise.all([
-    readScratchActivities(session,readScratchRoots(site),{now:Date.now,
+    readScratchActivities(session,roots,{now:Date.now,
       scan:(id,path) => scanBackgroundScratch(id as RoamSessionId,path,{strict:true}),
       async mtime(file) { try { const stat = await lstat(file); return stat.isFile() && !stat.isSymbolicLink() && (!process.getuid || stat.uid === process.getuid()) ? stat.mtimeMs : null; } catch { return null; } },
     }),
-    readRunActivity(session,readWatchedPaths(site,[]).files,{now:Date.now,open:openDiagnosticSnapshot,probe:probeLocalProcess}),
+    basis?null:readRunActivity(session,readWatchedPaths(site,[]).files,{now:Date.now,open:openDiagnosticSnapshot,probe:probeLocalProcess}),
   ]);
+  if(!runs)return scratch;
   return {busy:[...scratch.busy,...runs.busy],unknown:scratch.unknown+runs.unknown,details:[...scratch.details,...runs.details]};
 }
-export async function observeProcesses(site:Site, saved:readonly Session[] = []):Promise<ProcessSnapshot> {
+export function observeProcesses(site:Site,saved:readonly Session[]=[]):Promise<ProcessSnapshot>{
+  return observePhysicalProcesses(site,saved);
+}
+export function observeTrialProcesses(site:Site,saved:readonly Session[],basis:PreStopScope):Promise<ProcessSnapshot>{
+  return observePhysicalProcesses(site,saved,basis);
+}
+async function observePhysicalProcesses(site:Site,saved:readonly Session[],basis?:PreStopScope):Promise<ProcessSnapshot> {
   return observeKnownProcesses(site,saved,{identity:readLocalIdentity,boot:localBootId,uid:() => process.getuid?.(),jobs:observeJobs,probe:probeLocalProcess,
-    presence:root => createProcessPresence(root).list(),locks:listIdLockOwners,inspect:inspectIdLock,uidOf:localUid,executable:localExecutable,terminal:localTerminal,home:readObservedHome,
+    presence:root => createProcessPresence(root).list(),locks:listIdLockOwners,inspect:inspectIdLock,uidOf:localUid,executable:localExecutable,terminal:localTerminal,
+    async home(target,record){
+      if(!basis)return readObservedHome(target,record);
+      const session=saved.find(s=>s.home.sessionId===record.sessionId),owner=session?.home.owner;
+      if(!session || !owner || owner.pid!==record.pid || owner.birth!==record.startIdentity || session.file!==record.sessionFile)return null;
+      const build=record.build?`${record.build.sha}@${record.build.builtAt} v${record.build.version}`:null;
+      return {...session.home,build};
+    },
     async feed(root,uid) {
       const writers:UnknownWriter[] = [];
       const unknown = await readFeedWriters(root,uid,{probe:probeLocalProcess,uidOf:localUid,list:base => readFeedWriterRecords(base,uid)},writer => writers.push(writer));
@@ -570,14 +586,14 @@ export async function observeProcesses(site:Site, saved:readonly Session[] = [])
       const {stdout} = await execute("/bin/ps",["-ww","-U",String(owner),"-o","pid=,comm=,args="],{encoding:"utf8",timeout:5000,maxBuffer:8*1024*1024,env:{PATH:"/usr/bin:/bin",LC_ALL:"C"}});
       return stdout;
     }}),
-    holders:localHolders,
-    detached:session => localRecordedActivity(site,session.home.sessionId),
+    holders:(target,rows)=>localHolders(target,rows,basis),
+    detached:session => localRecordedActivity(site,session.home.sessionId,basis),
     async activity(record) {
       const session = record.sessionId!;
       const [tree,recorded] = await Promise.all([
         readTreeActivity(session,{pid:record.pid,birth:record.startIdentity},{uid:() => process.getuid?.(),now:Date.now,uidOf:localUid,
           tree:pid => localProcessTree(pid,{verifyAncestry:true}),probe:pid => probeLocalProcess(pid,true)}),
-        localRecordedActivity(site,session),
+        localRecordedActivity(site,session,basis),
       ]);
       return {busy:[...tree.busy,...recorded.busy],unknown:tree.unknown+recorded.unknown,details:[...tree.details,...recorded.details]};
     }});

@@ -370,7 +370,7 @@ async function load(dir:string):Promise<{state:Stored;run:FleetRun}> {
   } catch { throw Error("record-invalid"); }
 }
 /** Select the replay codec from the independent seal, never from a mutable journal row. */
-export async function readDeployRun(path:string):Promise<{v:2;run:FleetRun}|{v:3;run:import('./fleet-migration').MigrationState}> {
+export async function readFleetRecordAny(path:string):Promise<{v:2;run:FleetRun}|{v:3;run:import('./fleet-migration').MigrationState}> {
   try {
     const dir=await directory(path),seal=strictFleetJson(await readBounded(join(dir,'spec.json')));
     if (object(seal) && seal.version===2) return {v:2,run:await openRun(dir)};

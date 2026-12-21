@@ -52,7 +52,7 @@ export function localCheckpoint(site:Site,at:At,generation:number,boot:()=>Promi
   }};
 }
 export function siteFence(site:Site,record:RetainedSite,
-  input:Pick<SiteFenceIO,'inventory'|'legacy'>,legacy:()=>Request,barrier:(head:MigrationState)=>Promise<readonly Pin[]>):Omit<SiteFenceIO,'enrollment'>{
+  input:Pick<SiteFenceIO,'basis'|'legacy'>,legacy:()=>Request,barrier:(head:MigrationState)=>Promise<readonly Pin[]>):Omit<SiteFenceIO,'enrollment'>{
   const {state,current}=record,{spec}=state,run=spec.run;
   function pause(){
     const row=state.targets.find(t=>t.target===site.machine)?.history.findLast(e=>e.intent.step==='pause');

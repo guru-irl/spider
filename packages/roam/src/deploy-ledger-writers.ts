@@ -1,3 +1,7 @@
+import {identifyDescendants,processArguments} from './deploy-trial-children';
+import type {KnownPiChild,ObservedPiChild} from './deploy-ledger-pause';
+import type {PreStopScope} from './deploy-trial-authority';
+type Basis=Inventory|PreStopScope;
 import type { Inventory } from './deploy-ledger-sources';
 import { createHash } from 'node:crypto';
 import { lstat, readdir, realpath } from 'node:fs/promises';
@@ -14,7 +18,7 @@ import { inspectIntentViews } from './intent';
 import { validJob } from './fleet-observe';
 import type { Digest } from './fleet-record';
 import type { Session, Site } from './deploy-wire';
-import { observeProcesses, parseProcessCandidates, readFeedWriterRecords, readScratchRoots, type ProcessSnapshot, type UnknownWriter } from './deploy-processes';
+import { observeTrialProcesses, observeProcesses, parseProcessCandidates, readFeedWriterRecords, readScratchRoots, type ProcessSnapshot, type UnknownWriter } from './deploy-processes';
 import { ledgerPlatform, type Descriptor, type Listener } from './deploy-ledger-descriptors';
 import { parseSourceList } from './ledger-upgrade-inventory';
 import { openDiagnosticSnapshot } from './diagnostic-snapshot';
@@ -22,7 +26,7 @@ import { scanBackgroundScratch, runWriterFields } from './relocate/local-writers
 import type { SessionId } from './relocate/types';
 
 type Identity = { uid: number; boot: string; birth: string; executable: Digest; path?: string };
-type Pin = Identity & { pid: number; role: 'owner' | 'broker' | 'excluded' | 'service' };
+type Pin = Identity & { pid: number; role: 'owner' | 'broker' | 'excluded' | 'service' | 'child'; child?:KnownPiChild };
 type Resident = { session: string; machine: string; root: string; file: string };
 type Run = { session: string; status: string; pid: number | null; birth: string | null; host: number | null };
 export type LedgerEvidence = {
@@ -34,15 +38,16 @@ export type LedgerEvidence = {
   pins: Pin[]; residents: Resident[]; sockets: Listener[];
 };
 export type WriterIO = {
+  argv?(pid:number):Promise<readonly string[]>;
   table(): Promise<string>;
   descriptors(pid: number): Promise<readonly Descriptor[]>;
   probe(pid: number): Promise<Identity | null>;
   snapshot(site: Site, saved: readonly Session[]): Promise<ProcessSnapshot>;
   former?(): Promise<FormerWriters>;
-  evidence?(inventory: Inventory): Promise<LedgerEvidence>;
+  evidence?(inventory: Basis): Promise<LedgerEvidence>;
 };
-export type StrictSnapshot = ProcessSnapshot & { brokers: readonly { pid: number; birth: string; clients: readonly string[] }[]; coverage: Digest };
-export type WriterAuthority = (inventory: Inventory) => Promise<Pick<LedgerEvidence, 'pins' | 'residents'>>;
+export type StrictSnapshot = ProcessSnapshot & { children?:readonly ObservedPiChild[]; childPins?:readonly KnownPiChild[]; brokers: readonly { pid: number; birth: string; clients: readonly string[] }[]; coverage: Digest };
+export type WriterAuthority = (inventory: Basis) => Promise<Pick<LedgerEvidence, 'pins' | 'residents'>>;
 
 function check(condition: unknown): asserts condition {
   if (!condition) throw Error('ledger-writer-incomplete');
@@ -55,7 +60,14 @@ function hash(value: unknown) {
 }
 function endpoint(site: Site) { return join(site.agentDir, 'intercom', 'broker.sock'); }
 function journal(site: Site) { return join(site.root, 'roam', 'journal.db'); }
-function databases(site: Site, input: Inventory) { return new Set([...input.stores, journal(site)]); }
+function databases(site: Site, input: Basis) { return new Set([...('authority' in input?input.former.stores:input.stores), journal(site)]); }
+function watchedPaths(site:Site,input:Basis) {
+  if(!('authority' in input)) return inventoryPaths(site,input);
+  const {stores,state,transcripts,machine}=input.former;
+  const paths=[...new Set([...stores,...state,...transcripts])];
+  check(machine===site.machine && stores.includes(join(site.root,'spider.db')) && state.includes(journal(site)) && paths.every(canonical));
+  return paths;
+}
 function inventoryPaths(site: Site, input: Inventory) {
   const sources = parseSourceList(input.sources);
   check(sources.machine === site.machine && sources.globalRoot === site.root && sha(input.digest) && positive(input.replyBytes));
@@ -249,7 +261,7 @@ function records(site: Site, input: Inventory, data: LedgerEvidence) {
   check(routes.every(route => runs.has(route)));
   return sessions;
 }
-async function claims(site: Site, input: Inventory, data: LedgerEvidence) {
+async function claims(site: Site, input: Pick<Inventory,'state'>, data: LedgerEvidence) {
   const root = join(site.root, 'herdr');
   for (const lock of await listIdLockOwners(root)) {
     data.claims.push({ session: lock.sessionId, pid: lock.identity.pid, birth: lock.identity.startIdentity, boot: lock.bootId });
@@ -297,8 +309,8 @@ async function claims(site: Site, input: Inventory, data: LedgerEvidence) {
     if (journal.writer) data.claims.push({ session, pid: journal.writer.pid, birth: journal.writer.startIdentity });
   }
 }
-export async function readLedgerEvidence(site: Site, input: Inventory, authority: WriterAuthority, sockets: (path: string) => Promise<Listener[]>): Promise<LedgerEvidence> {
-  const paths = inventoryPaths(site, input), required = new Set(paths), uid = process.getuid!();
+export async function readLedgerEvidence(site: Site, input: Basis, authority: WriterAuthority, sockets: (path: string) => Promise<Listener[]>): Promise<LedgerEvidence> {
+  const paths = watchedPaths(site, input), required = new Set(paths), uid = process.getuid!();
   const { pins, residents } = await authority(input);
   const data: LedgerEvidence = {
     pins, residents, files: [], runs: [], bindings: [], homes: [], openSessions: [], groups: [], claims: [], panes: [],
@@ -314,13 +326,19 @@ export async function readLedgerEvidence(site: Site, input: Inventory, authority
     check(info.isFile() && info.uid === BigInt(uid) && info.nlink === 1n && (info.mode & 0o7777n) === 0o600n && await realpath(path) === path);
     data.files.push({ path, dev: info.dev, ino: info.ino });
   }
-  for (const path of input.sources.transcriptRoots) {
+  for (const path of ('authority' in input?input.transcriptRoots:input.sources.transcriptRoots)) {
     const info = await lstat(path);
     check(info.isDirectory() && info.uid === uid && (info.mode & 0o7777) === 0o700 && await realpath(path) === path);
   }
-  await claims(site, input, data);
-  data.openSessions = [...records(site, input, data)];
-  const roots = new Set([...readScratchRoots(site), ...input.stores.map(file => join(dirname(file), 'scratch'))]);
+  const early='authority' in input;
+  await claims(site,early?input.former:input,data);
+  if(early){
+    for(const {home,cwd} of input.sessions){
+      data.bindings.push({session:home.sessionId,root:cwd});
+      if(home.epoch!==null)data.homes.push({session:home.sessionId,machine:home.machine,epoch:home.epoch});
+    }
+  } else data.openSessions = [...records(site, input, data)];
+  const roots = new Set([...(early?[join(site.root,'scratch')]:readScratchRoots(site)), ...(early?input.former.stores:input.stores).map(file => join(dirname(file), 'scratch'))]);
   for (const root of roots) {
     const scan = await scanBackgroundScratch('' as SessionId, root, { strict: true, inventoryOnly: true });
     check(scan.complete);
@@ -331,12 +349,12 @@ export async function readLedgerEvidence(site: Site, input: Inventory, authority
 
 // Approval supplies process-specific exclusions and authoritative resident
 // records. Never derive either list from the processes being classified.
-export function writerIO(site: Site, authority?: WriterAuthority, roots: readonly string[] = []): WriterIO {
+export function writerIO(site: Site, authority?: WriterAuthority, roots: readonly string[] = [],basis?:PreStopScope): WriterIO {
   const platform = ledgerPlatform(process.platform);
   return {
-    ...platform, former: () => formerWriters(site, roots), async snapshot(target, saved) {
+    ...platform, argv:processArguments, former: () => basis?basis.reobserve():formerWriters(site, roots), async snapshot(target, saved) {
       check(isDeepStrictEqual(site, target));
-      return observeProcesses(site, saved);
+      return basis?observeTrialProcesses(site,saved,basis):observeProcesses(site,saved);
     }, async evidence(input) {
       check(authority); return readLedgerEvidence(site, input, authority, platform.sockets);
     }
@@ -400,8 +418,8 @@ function ownerMap(site: Site, saved: readonly Session[], snapshot: ProcessSnapsh
   return owners;
 }
 
-function watch(site: Site, input: Inventory, data: LedgerEvidence) {
-  const paths = new Set(inventoryPaths(site, input)), identities = new Map<string, string>();
+function watch(site: Site, input: Basis, data: LedgerEvidence) {
+  const paths = new Set(watchedPaths(site, input)), identities = new Map<string, string>();
   for (const store of databases(site, input)) for (const suffix of ['-shm', '-wal', '-journal']) paths.add(store + suffix);
   const seen = new Set<string>();
   for (const { path, dev, ino } of data.files) {
@@ -409,8 +427,8 @@ function watch(site: Site, input: Inventory, data: LedgerEvidence) {
     check(typeof dev === 'bigint' && typeof ino === 'bigint' && paths.has(path) && !seen.has(path) && dev >= 0n && ino > 0n && !identities.has(key));
     seen.add(path); identities.set(key, path);
   }
-  check([...input.stores, ...input.state].every(path => seen.has(path)));
-  const roots = [site.root, site.agentDir, ...input.sources.transcriptRoots];
+  check(watchedPaths(site,input).every(path=>seen.has(path)));
+  const roots = [site.root, site.agentDir, ...('authority' in input?input.roots:input.sources.transcriptRoots)];
   return (fd: Descriptor, role: Pin['role']) => {
     check(typeof fd.dev === 'bigint' && typeof fd.ino === 'bigint' && (fd.path === '/' || canonical(fd.path)) && fd.dev >= 0n && fd.ino > 0n && typeof fd.deleted === 'boolean');
     const name = identities.get(`${fd.dev}:${fd.ino}`);
@@ -435,14 +453,15 @@ function brokerProof(site: Site, snapshot: ProcessSnapshot, data: LedgerEvidence
     return { pid: socket.pid, birth: broker.birth, clients };
   });
 }
-function checkLegacy(snapshot: ProcessSnapshot, data: LedgerEvidence, brokers: StrictSnapshot['brokers']) {
+function checkLegacy(snapshot: ProcessSnapshot, data: LedgerEvidence, brokers: StrictSnapshot['brokers'], children:readonly KnownPiChild[]) {
   const issues = snapshot.unknownWriters ?? [];
   check(snapshot.jobs.every(validJob));
   check(snapshot.unknown === issues.length && !snapshot.rosterProblems?.length && snapshot.busy.length === snapshot.details.length);
   for (const [index, detail] of snapshot.details.entries()) {
     const activity = snapshot.busy[index];
     check(detail.kind === 'child' && activity.kind === 'child' && activity.session === detail.session && activity.ageMs === detail.ageMs);
-    check(brokers.some(b => b.pid === detail.pid && b.birth === detail.birth && b.clients.includes(detail.session)));
+    check(brokers.some(b => b.pid === detail.pid && b.birth === detail.birth && b.clients.includes(detail.session)) ||
+      children.some(c=>c.pid===detail.pid && c.birth===detail.birth && c.session===detail.session));
   }
   // Accept only diagnostics independently resolved by this scan. An opaque
   // counter, an extra lock, or an unpaired broker remains a hold.
@@ -462,22 +481,34 @@ function stableSnapshot(snapshot: ProcessSnapshot) {
     })
   };
 }
-async function classify(site: Site, saved: readonly Session[], input: Inventory, io: WriterIO, snapshot: ProcessSnapshot): Promise<StrictSnapshot> {
+async function classify(site: Site, saved: readonly Session[], input: Basis, io: WriterIO, snapshot: ProcessSnapshot): Promise<StrictSnapshot> {
   check(io.former && io.evidence && snapshot.boot && Number.isSafeInteger(snapshot.uid) && snapshot.uid >= 0);
   const former = structuredClone(await io.former());
-  requireWriterCoverage(site, input, former);
+  if('authority' in input) check(isDeepStrictEqual(input.former,former));
+  else requireWriterCoverage(site, input, former);
   const table = parseTable(await io.table()), data = structuredClone(await io.evidence(input));
-  check(saved.every(s => input.sources.transcriptRoots.some(root => s.file.startsWith(`${root}/`))));
+  check(saved.every(s => ('authority' in input?input.transcriptRoots:input.sources.transcriptRoots).some(root => s.file.startsWith(`${root}/`))));
   const owners = ownerMap(site, saved, snapshot, data);
   const brokers = brokerProof(site, snapshot, data, owners);
   const watched = watch(site, input, data);
-  checkLegacy(snapshot, data, brokers);
+  async function descendants(){
+    if(!('authority' in input))return {saved:[],observed:[]};
+    const children=data.pins.flatMap(pin=>{
+      if(!pin.child){check(pin.role!=='child');return [];}
+      check(pin.child.pid===pin.pid && pin.child.birth===pin.birth && pin.role===(pin.child.kind==='broker'?'broker':'child'));
+      return [pin.child];
+    });
+    check(io.argv);
+    return identifyDescendants(site,owners,table,children,io.argv,io.probe);
+  }
+  const children=await descendants();
+  checkLegacy(snapshot, data, brokers, children.saved);
   const pins = new Map(data.pins.map(pin => [pin.pid, pin]));
   check(pins.size === data.pins.length && pins.size === table.size);
   for (const row of snapshot.rows) {
     const owner = pins.get(row.presence.pid), terminal = row.terminal;
     check(owner?.role === 'owner' && owner.birth === row.presence.startIdentity && terminal && pins.get(terminal.pid)?.birth === terminal.birth);
-    for (const member of terminal.members) check(pins.get(member.pid)?.birth === member.birth && (member.pid === owner.pid || member.pid === terminal.pid));
+    for (const member of terminal.members) check(pins.get(member.pid)?.birth === member.birth && (member.pid === owner.pid || member.pid === terminal.pid || children.saved.some(c=>c.pid===member.pid && c.birth===member.birth)));
   }
   for (const broker of brokers) check(pins.get(broker.pid)?.role === 'broker' && pins.get(broker.pid)?.birth === broker.birth);
   for (const job of snapshot.jobs) if (job.active) check(pins.get(job.pid)?.role === 'service' && pins.get(job.pid)?.birth === job.birth);
@@ -497,7 +528,7 @@ async function classify(site: Site, saved: readonly Session[], input: Inventory,
     if (run.host !== null && owners.get(run.host) !== run.session) { check(positive(run.host)); stopped.add(run.host); }
   }
   for (const pid of stopped) check(positive(pid) && !table.has(pid) && await io.probe(pid) === null);
-  const related = new Set([...stopped, ...owners.keys(), ...brokers.map(b => b.pid)]);
+  const related = new Set([...stopped, ...owners.keys(), ...brokers.map(b => b.pid),...children.saved.map(c=>c.pid)]);
   const groups = new Set([...related].map(pid => table.get(pid)?.group));
   const holders: ProcessSnapshot['holders'][number][] = [];
   const readings = [];
@@ -505,9 +536,10 @@ async function classify(site: Site, saved: readonly Session[], input: Inventory,
     const { pid, uid, command } = row, pin = pins.get(pid);
     check(pin && uid === snapshot.uid && pin.uid === uid && pin.boot === snapshot.boot && pin.birth && sha(pin.executable));
     const childBroker = brokers.some(b => b.pid === pid && b.clients.includes(owners.get(row.parent) ?? ''));
-    check(!stopped.has(row.group) && (!related.has(row.parent) || childBroker));
+    check(!stopped.has(row.group) && (!related.has(row.parent) || childBroker || children.saved.some(c=>c.pid===pid)));
     const kind = parseProcessCandidates(`${pid} ${command}`)[0]?.kind;
     if (pin.role === 'owner') check(kind === 'pi' && owners.has(pid));
+    else if (pin.role==='child') check(children.saved.some(c=>c.pid===pid && c.birth===pin.birth));
     else if (pin.role === 'broker') check(kind === 'broker' && brokers.some(b => b.pid === pid));
     else {
       check(!kind && !related.has(row.group) && !groups.has(row.group));
@@ -522,7 +554,7 @@ async function classify(site: Site, saved: readonly Session[], input: Inventory,
     }
     const fds = structuredClone(await io.descriptors(pid));
     for (const fd of fds) if (watched(fd, pin.role)) {
-      check(pin.role === 'owner' || pin.role === 'service' || pin.role === 'broker');
+      check(pin.role === 'owner' || pin.role === 'service' || pin.role === 'broker' || pin.role==='child');
       holders.push({ pid, birth: before.birth, path: fd.path });
     }
     check(isDeepStrictEqual(before, await io.probe(pid)));
@@ -533,17 +565,18 @@ async function classify(site: Site, saved: readonly Session[], input: Inventory,
   check(isDeepStrictEqual(data, await io.evidence(input)));
   check(isDeepStrictEqual(former, await io.former()));
   const final = await io.snapshot(site, saved);
-  checkLegacy(final, data, brokers);
+  checkLegacy(final, data, brokers,children.saved);
+  check(isDeepStrictEqual(children,await descendants()));
   check(isDeepStrictEqual(stableSnapshot(snapshot), stableSnapshot(final)));
   for (const { pid, before, fds } of readings) {
     check(isDeepStrictEqual(fds, await io.descriptors(pid)) && isDeepStrictEqual(before, await io.probe(pid)));
   }
   check(isDeepStrictEqual(table, parseTable(await io.table())));
-  const coverage = hash({ machine: site.machine, digest: input.digest, former, saved, table: [...table.values()], readings, data, owners: [...owners], brokers, holders });
-  return { ...final, unknown: 0, unknownWriters: [], holders, brokers, coverage };
+  const coverage = hash({ machine: site.machine, digest: 'authority' in input?input.authority:input.digest, former, saved, table: [...table.values()], readings, children:children.saved, data, owners: [...owners], brokers, holders });
+  return { ...final, ...('authority' in input?{childPins:children.saved,children:children.observed}:{}), unknown: 0, unknownWriters: [], holders, brokers, coverage };
 }
 
-export async function observeLedgerWriters(site: Site, saved: readonly Session[], inventory: Inventory, io: WriterIO): Promise<StrictSnapshot> {
+export async function observeLedgerWriters(site: Site, saved: readonly Session[], inventory: Basis, io: WriterIO): Promise<StrictSnapshot> {
   let snapshot: ProcessSnapshot;
   try { snapshot = structuredClone(await io.snapshot(site, saved)); }
   catch { throw Error('ledger-snapshot-unavailable'); }
@@ -552,7 +585,7 @@ export async function observeLedgerWriters(site: Site, saved: readonly Session[]
     return {
       ...snapshot, unknown: positive(snapshot.unknown) ? snapshot.unknown : 1,
       unknownWriters: [...snapshot.unknownWriters ?? [], { kind: 'ledger-writer-incomplete' }], brokers: [],
-      coverage: hash({ machine: site.machine, boot: snapshot.boot, digest: inventory.digest, complete: false })
+      coverage: hash({ machine: site.machine, boot: snapshot.boot, digest: 'authority' in inventory?inventory.authority:inventory.digest, complete: false })
     };
   }
 }

@@ -1,5 +1,5 @@
 import type { At, Ref, Pin } from './deploy-migration';
-import type { Inventory } from './deploy-ledger-sources';
+import type { PreStopAuthority } from './deploy-trial-authority';
 import { createHash } from 'node:crypto';
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -18,28 +18,6 @@ import type { SessionProcessTree } from './relocate/local-process';
 
 type PauseInputs = { roster: Ref; external: Ref; writers: Ref; proof: Ref; stage: Ref; pauseAction: string };
 
-type Identity = { uid: number; boot: string; birth: string; executable: Digest; path?: string };
-type Descriptor = { path: string; dev: bigint; ino: bigint; deleted: boolean };
-type WriterPin = Identity & { pid: number; role: 'owner' | 'broker' | 'excluded' | 'service' };
-type LedgerEvidence = {
-  openSessions: string[]; groups: number[];
-  claims: { session: string; pid: number; birth: string; boot?: string }[];
-  panes: { session: string; core: string; terminal: string; file: string | null; cwd: string }[];
-  files: Omit<Descriptor, 'deleted'>[];
-  runs: { session: string; status: string; pid: number | null; birth: string | null; host: number | null }[];
-  feeds: { session: string; pid: number; birth: string; generation: string }[];
-  homes: { session: string; machine: string; epoch: number }[]; bindings: { session: string; root: string }[];
-  pins: WriterPin[]; residents: { session: string; machine: string; root: string; file: string }[];
-  sockets: { pid: number; path: string; clients: number[] }[];
-};
-type WriterIO = {
-  table(): Promise<string>;
-  descriptors(pid: number): Promise<readonly Descriptor[]>;
-  probe(pid: number): Promise<Identity | null>;
-  snapshot(site: Site, saved: readonly Session[]): Promise<ProcessSnapshot>;
-  former?(): Promise<{ machine: Site['machine']; stores: string[]; state: string[]; transcripts: string[] }>;
-  evidence?(inventory: Inventory): Promise<LedgerEvidence>;
-};
 export const knownPiChildKinds = ['broker', 'embedding', 'subagent', 'mcp'] as const;
 export type KnownPiChildKind = typeof knownPiChildKinds[number];
 type ChildIdentity = { session: string; pid: number; birth: string; argv0: string };
@@ -182,7 +160,7 @@ type Bound = {
   stopped: readonly string[];
   /** Authenticated launch identities from the original saved writer roster. */
   children?: readonly KnownPiChild[];
-  proof: Ref; roster: Roster; route: PinnedCoreRoute; inventory: Inventory; io: WriterIO; legacyRequest: Request;
+  proof: Ref; roster: Roster; route: PinnedCoreRoute; authority: PreStopAuthority; legacyRequest: Request;
   owners: ReadonlyMap<string, { terminalPid: number; terminalBirth: string; executable: string }>;
   close(): Promise<Fence>;
   guard(shim: Ref): Promise<Fence | null>;
@@ -195,7 +173,7 @@ type Bound = {
 };
 export type FencePorts = {
   readInputs<T>(site: Site, q: Request, parse: (v: unknown) => T): T;
-  snapshot(site: Site, saved: readonly Session[], inventory: Inventory, io: WriterIO): Promise<StrictSnapshot>;
+  snapshot(site: Site, saved: readonly Session[]): Promise<StrictSnapshot>;
   inhibit(site: Site, prior: Ref, route: PinnedCoreRoute, at: At): Promise<{ check: RestarterCheck; journal: Ref | null }>;
   check(site: Site, prior: Ref, journal: Ref, route: PinnedCoreRoute, at: At): Promise<RestarterCheck>;
   legacy: { preflight(site: Site, release: Release, at: At): Promise<Artifact>; fence(site: Site, q: Request): Promise<Artifact> };
@@ -388,7 +366,7 @@ async function open(p: FencePorts, site: Site, q: Request, step: 'pause' | 'stop
   const { roster, legacyRequest: legacy, process: io } = b;
   requireProof(proof.artifact.name === 'legacy-capability.json' && same(proof, b.proof) &&
     same(roster.writers, inputs.writers.artifact) && same(roster.external, external.artifact) &&
-    b.owners.size === roster.sessions.length && b.inventory.sources.machine === site.machine && digest(b.inventory.digest) &&
+    b.owners.size === roster.sessions.length && digest(b.authority.rosterSha256) && digest(b.authority.formerWritersSha256) && b.authority.snapshot.from.run===q.run && b.authority.snapshot.from.action==='snapshot' && digest(b.authority.snapshot.artifact.sha256) &&
     roster.sessions.every(row => row.home.machine === site.machine && b.owners.has(row.home.sessionId)) &&
     legacy.action !== pauseAction && legacy.run === q.run && legacy.target === site.machine && legacy.role === 'act' &&
     legacy.specSha256 === q.specSha256 && legacy.workerSha256 === q.workerSha256);
@@ -397,7 +375,7 @@ async function open(p: FencePorts, site: Site, q: Request, step: 'pause' | 'stop
     return proof;
   });
   const binding = hash({ run: q.run, machine: site.machine, spec: q.specSha256, worker: q.workerSha256, inputs,
-    inventory: b.inventory.digest, route: b.route, shimAction: legacy.action, children: b.children ?? [] });
+    authority: b.authority, route: b.route, shimAction: legacy.action, children: b.children ?? [] });
   const at = { run: q.run, action: q.action, slot: nonce === undefined ? 'act' : `observe-${nonce.replaceAll('-', '')}` };
   let latest: {evidence:Evidence;artifact:Artifact}|undefined;
   let sampledGeneration:number|undefined;
@@ -421,7 +399,7 @@ async function open(p: FencePorts, site: Site, q: Request, step: 'pause' | 'stop
     const checkAt = await b.readback(at);
     requireProof(checkAt.run === at.run && checkAt.action === at.action && /^observe-[a-f0-9]{32}$/.test(checkAt.slot) && !used.has(checkAt.slot));
     used.add(checkAt.slot);
-    const snapshot = await p.snapshot(site, roster.sessions, b.inventory, b.io);
+    const snapshot = await p.snapshot(site, roster.sessions);
     const reading = readOwners(snapshot, b, stopped, fence, io.now(), site.agentDir);
     if (reading) for (const child of b.children ?? []) {
       if (stopped.has(child.session) || reading.children.some(current => current.pid === child.pid)) continue;

@@ -30,7 +30,7 @@ type SelectionReadback = {run:string; session:string; pid:number; birth:string; 
 type Transcript = {leaf:string; bytes:number; sha256:Digest};
 type Saved = {saved:Session; transcript:Transcript; stopped:boolean; recovered:Pin|null};
 type Baseline = {run:string; machine:MachineId; generation:number; cut:Digest; build:Digest; install:false; firstApply:null;
-  syncRevoked:true; launchesRevoked:true; delivery:Digest; unknown:0};
+  syncRevoked:true; launchesRevoked:true; delivery:Digest|null; unknown:0};
 type Service = {label:string; active:boolean; definitionSha256:Digest};
 type Arm = Baseline & {approval:Approval; core:string; at:At; plan:Pin|null; shim:{mode:number;sha256:Digest}; wrapper:WrapperPin;
   capability:Ref; journal:Ref; permit:Ref; completed:Pin|null; clean:boolean; armed:Digest;
@@ -85,8 +85,8 @@ function approved(a:Approval,c:Cut) {
   check(cohort.every(isMachineId) && (c.environment!=='live'||cohort.length===8));
   equal(cohort.sort(),Object.keys(c.old).sort());
 }
-function baseline(c:Cut,run:string,machine:string,generation:number,delivery:Digest):Baseline {
-  check(uint(generation) && digest(delivery));
+function baseline(c:Cut,run:string,machine:string,generation:number,delivery:Digest|null):Baseline {
+  check(uint(generation) && (delivery===null || digest(delivery)));
   return {run,machine,generation,cut:hash(encode(c)),build:c.old[machine],install:false,firstApply:null,
     syncRevoked:true,launchesRevoked:true,delivery,unknown:0};
 }
@@ -101,7 +101,7 @@ function validateArm(value:unknown,c:Cut,run:string,machine:string,rows:readonly
   if (completed!==null) producer(completed,machine,run);
   equal(wrapper,{wrapper:wrapper.wrapper,wrapperSha256:wrapper.wrapper.artifact.sha256,originalShimSha256:shim.sha256});
   if (plan) {
-    check(arm.plan); producer(arm.plan,approval.hub,run); equal(arm.plan.ref,plan);
+    check(arm.plan && digest(delivery)); producer(arm.plan,approval.hub,run); equal(arm.plan.ref,plan);
   } else check(arm.plan===null);
   keys(shim,'mode sha256');
   check(uint(shim.mode) && shim.mode<=0o7777 && digest(shim.sha256) && wrapper.wrapperSha256!==shim.sha256);
@@ -250,6 +250,7 @@ export async function restoreTrial(d:Driver,plan:Ref|null,roster:readonly Sessio
     const rows = roster.filter(r=>r.home.machine===machine);
     const arm = await p.restore(machine);
     const prior = validateArm(await read(d,machine,arm),cut,run,machine,rows,plan);
+    if(prior.delivery===null) check(recovering && !(d.run as MigrationState).planned.some(c=>c.verb==='db:sync'));
     check(prior.approval.hub===hub && (controller===null || prior.approval.controller===controller) && prior.approval.archiveSha256===spec.archiveSha256);
     distinct(rows);
     if (states.length) {

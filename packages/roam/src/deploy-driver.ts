@@ -130,6 +130,24 @@ function checkRegistry(run: FleetRun, ports: DriverPorts) {
 function authorized(ok: unknown): asserts ok { if (!ok) throw Error("not-authorized"); }
 function verified(ok: unknown): asserts ok { if (!ok) throw Error("evidence-conflict"); }
 
+export async function settleDispatchedChild<T>(action:Digest,dispatch:(()=>Promise<void>)|null,observe:()=>Promise<T>):Promise<T>{
+  if(dispatch){
+    try {await dispatch();}
+    catch { /* A lost launch reply still requires settlement of this intent. */ }
+  }
+  let deadline=Infinity;
+  for(let delay=100;;delay=Math.min(delay*2,2000)){
+    try {return await observe();}
+    catch(error){
+      if(!(error instanceof ChildPending) || error.action!==action)throw error;
+      deadline=Math.min(deadline,error.deadline);
+      const left=deadline-Date.now();
+      if(!Number.isFinite(left) || left<=0)throw Error('child-pending-timeout');
+      await new Promise<void>(resolve=>setTimeout(resolve,Math.min(left,delay)));
+    }
+  }
+}
+
 function pluginDriver(run: FleetRun, ports: DriverPorts & MigrationBinding, phase: Boundary, parent: Digest) {
   const { journal, cut, migration } = ports;
   const sites = run.spec.machines, hub = run.spec.hub;
@@ -193,23 +211,11 @@ function pluginDriver(run: FleetRun, ports: DriverPorts & MigrationBinding, phas
     if (fresh) {
       await check();
       if (verb === "db:apply") authorized(await journal.firstApply(run));
-      if (!lstatSync(join(run.directory, `${action}.revoked`), { throwIfNoEntry: false })) {
-        try { await journal.dispatch(child, action, pipeline); }
-        catch { /* A lost launch reply still requires settlement of this intent. */ }
-      }
     }
-    // Settlement never reacquires dispatch rights. A transient observation does not fail the trial.
-    for (let delay=100;;delay=Math.min(delay*2,2000)) {
-      try {
-        const pin = await journal.settle(child, action, pipeline.route, pipeline.ctx);
-        return output(pin, target, 'act', action);
-      } catch (error) {
-        if (!(error instanceof ChildPending) || error.action!==action) throw error;
-        const left=error.deadline-Date.now();
-        if (left<=0) throw Error('child-pending-timeout');
-        await new Promise<void>(resolve=>setTimeout(resolve,Math.min(left,delay)));
-      }
-    }
+    const dispatch=fresh && !lstatSync(join(run.directory, `${action}.revoked`), { throwIfNoEntry: false })
+      ? ()=>journal.dispatch(child,action,pipeline) : null;
+    const pin=await settleDispatchedChild(action,dispatch,()=>journal.settle(child,action,pipeline.route,pipeline.ctx));
+    return output(pin,target,'act',action);
   }
   const driver: Driver = {
     run, cut: structuredClone(cut), sites: [...sites], check, effect,

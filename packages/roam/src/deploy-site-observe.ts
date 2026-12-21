@@ -13,8 +13,8 @@ import {requireSite,sha} from './deploy-site-physical';
 import {artifactPath,canonicalJson,parseSession,strictFleetJson,type Request,type Session,type Site} from './deploy-wire';
 import {privateBytes,publishEvidence} from './fleet-observe';
 import type {RetainedSite} from './deploy-site-record';
-import type {Inventory} from './deploy-ledger-sources';
-import type {MigrationState,Pin} from './fleet-migration';
+import type {PreStopScope} from './deploy-trial-authority';
+import {changedTrialSites,trialSettled,type MigrationState,type Pin} from './fleet-migration';
 import type {RestoreOperation} from './deploy-ledger-restore';
 import type {RestarterInventory} from './deploy-inhibit';
 import type {SiteBootstrap} from './deploy-site-bootstrap';
@@ -42,7 +42,7 @@ export function publishSitePin(site:Site,from:Pin['ref']['from'],name:string,dat
   publishEvidence(artifactPath(site,from.run,from.action,from.slot,name),data);
   return {machine:site.machine,ref:{from,artifact:{name,bytes:data.length,sha256:sha(data)}}};
 }
-export function siteObservations(record:RetainedSite,site:Site,inventory:Inventory,sources:LedgerSources,legacy:SiteBootstrap):{
+export function siteObservations(record:RetainedSite,site:Site,basis:PreStopScope,sources:LedgerSources,legacy:SiteBootstrap):{
   sample(root:Root,op:RestoreOperation,q:Request):Promise<Pin>;
   observe(root:Root,launches:readonly Pin[]):Promise<Pin>;
   readFresh(pin:Pin):Promise<Buffer|null>;
@@ -67,8 +67,9 @@ export function siteObservations(record:RetainedSite,site:Site,inventory:Invento
     requireSite(root.intent.target===machine && root.intent.step==='restore' && root.generation===generation &&
       a.state==='valid' && a.run===run && (a.mode==='roster'||a.mode==='normal') && a.generation===generation,'observation-admission');
     const prior=readTrialRoster(state,site),proof=state.proofs.find(p=>p.pin.machine===machine && p.kind==='permit');
-    requireSite(proof && state.progress.plan && !state.firstApply && !state.progress.converted && state.events.some(e=>e.kind==='revoke-permits') &&
-      state.children.every(c=>c.result?.outcome==='success') && prior.stopped.length===prior.roster.sessions.length,'restoration-unsettled');
+    requireSite(proof && trialSettled(state) && changedTrialSites(state).includes(machine) && !state.pendingInputs.length &&
+      !state.progress.converted && state.events.some(e=>e.kind==='revoke-permits') &&
+      state.children.every(c=>c.result?.outcome==='success' || !state.progress.plan && c.verb!=='db:sync' && c.result?.outcome==='failed') && prior.stopped.length===prior.roster.sessions.length,'restoration-unsettled');
     const permit=proof.pin.ref,capability=prior.inputs.proof;
     const {journal}=strictFleetJson(readSiteArtifact(site,permit)) as {journal:Pin['ref']};
     const {shim,wrapper}=strictFleetJson(readSiteArtifact(site,capability)) as {shim:{mode:number;sha256:string;path:string};wrapper:string};
@@ -78,11 +79,15 @@ export function siteObservations(record:RetainedSite,site:Site,inventory:Invento
     const jobs=await createManagerJobs(sources.manager).observeJobs(site.root),view=sameJobs(prior.roster.jobs,jobs);
     requireSite(!view.drift && !view.pending.length && boot===await localBootId(),'service-drift');
     const services=prior.roster.jobs.map(({label,active,definitionSha256})=>({label,active,definitionSha256}));
-    const delivery=record.document<Pin>('delivery');
-    requireSite(delivery.machine===machine && delivery.ref.from.run===run && state.children.some(c=>c.verb==='db:sync' && c.result?.outcome==='success'),'delivery-missing');
-    readSiteArtifact(site,delivery.ref);
+    let delivery:string|null=null;
+    if(state.progress.plan || state.planned.some(c=>c.verb==='db:sync')){
+      const pin=record.document<Pin>('delivery');
+      requireSite(pin.machine===machine && pin.ref.from.run===run && state.children.some(c=>c.verb==='db:sync' && c.result?.outcome==='success'),'delivery-missing');
+      readSiteArtifact(site,pin.ref);
+      delivery=pin.ref.artifact.sha256;
+    }
     const base={run,machine,generation,cut:sha(encode(approved.cut)),build:observed.treeSha256,install:false,firstApply:null,
-      syncRevoked:true,launchesRevoked:true,delivery:delivery.ref.artifact.sha256,unknown:0};
+      syncRevoked:true,launchesRevoked:true,delivery,unknown:0};
     return {base,boot,prior,capability,journal,permit,shim:{mode:shim.mode,sha256:shim.sha256},services,actual,mode:a.mode};
   }
   async function live(row:Session,completedAction?:string){
@@ -142,8 +147,8 @@ export function siteObservations(record:RetainedSite,site:Site,inventory:Invento
     const rows=owners.map(r=>r.owner);
     requireSite(new Set(rows.map(s=>s.home.sessionId)).size===rows.length,'owner-duplicate');
     const io=writerIO(site,async input=>({pins:await enrollment.pins(state,site,input),residents:rows.flatMap(s=>s.kind==='resident'?
-      [{session:s.home.sessionId,machine,root:s.cwd,file:s.file}]:[])}),enrollment.roots);
-    const census=await observeLedgerWriters(site,rows,inventory,io);
+      [{session:s.home.sessionId,machine,root:s.cwd,file:s.file}]:[])}),enrollment.roots,basis);
+    const census=await observeLedgerWriters(site,rows,basis,io);
     requireSite(census.unknown===0 && census.rows.length===rows.length && census.boot===boot,'writer-unknown');
     const terminals=Object.fromEntries(rows.map(s=>[prior.roster.sessions.find(o=>o.home.sessionId===s.home.sessionId)!.terminal,s.terminal]));
     const current=await observeRestarters(site,run,sources.route,sources.manager,terminals);

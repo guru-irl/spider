@@ -9,7 +9,7 @@ import type { RetireStepInputs, RetirementAuthority } from './deploy-retirement'
 import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync } from 'node:fs';
 import { join } from 'node:path';
-import { recoverOutcome, settleMigrationChild } from './deploy-action';
+import { localChildProbe, recoverOutcome, settleMigrationChild } from './deploy-action';
 import { composeDriver, composeJournal, openDeployment, type ComposedSite, type JournalBindings, type OwnerDeployment } from './deploy-compose';
 import { withMigrationRecord } from './deploy-ledger-grant';
 import { productionJournalBindings } from './deploy-ledger-production';
@@ -18,7 +18,7 @@ import { childProbe, snapshotInputs, snapshotSite } from './deploy-route';
 import { withSnapshots } from './deploy-snapshot';
 import type { TargetTrial } from './deploy-trial-worker';
 import { artifactPath, canonicalJson, strictFleetJson, type Site } from './deploy-wire';
-import { ChildPending,observeChild,type ChildState,type DriverJournal } from './fleet-driver-journal';
+import { ChildPending,observeChild,type DriverJournal } from './fleet-driver-journal';
 import { changedTrialSites, trialRestoreTargets, currentHead, revokeJournal, validMigrationSpec, type MigrationEvent, type MigrationJournal, type MigrationPorts, type MigrationSpec, type MigrationState, type Pin } from './fleet-migration';
 import { privateBytes } from './fleet-observe';
 import { buildLines, recordIO } from './fleet-record';
@@ -130,13 +130,10 @@ export function composeTrial(header:TrialHeader,members:ReadonlyMap<Machine,Comp
         requireTrial(state.outcome==='active' && state.children.some(c=>canonicalJson(c)===canonicalJson(child)));
         if (!(route??ctx.local)?.readReceipt) throw Error('child-port-unavailable');
         const run={...state,directory,outcome:'active' as const};
-        const probe=childProbe(io.original?.(q.target).route??route,hub.ctx.site.root,io.localChildProbe);
-        type Result=Extract<MigrationEvent,{kind:'result'}>;
-        const settle:(...args:[typeof run,typeof q,typeof route,typeof ctx,typeof io.retirement,typeof probe])=>Promise<Result|ChildState>=settleMigrationChild;
-        let sample=await settle(run,q,route,ctx,io.retirement,probe);
+        const probe=childProbe(io.original?.(q.target).route??route,hub.ctx.site.root,io.localChildProbe??localChildProbe);
+        let sample=await settleMigrationChild(run,q,route,ctx,io.retirement,probe);
         if (sample.kind==='orphan') {
-          const recover:(...args:[typeof run,typeof q,typeof ctx,{route:typeof route;probe:typeof probe;retirement:typeof io.retirement}])=>Promise<unknown>=recoverOutcome;
-          sample=await recover(run,q,ctx,{route,probe,retirement:io.retirement}) as ChildState;
+          sample=await recoverOutcome(run,q,ctx,{route,probe,retirement:io.retirement});
         }
         requireTrial((await currentHead(record)).revision===state.revision);
         const deadline=Math.min(child.intentAt+120000,approved.cut.window.end);
@@ -172,7 +169,7 @@ export function composeTrial(header:TrialHeader,members:ReadonlyMap<Machine,Comp
   return {record,journal,ports};
 }
 
-type ApprovedFiles=(machine:Machine)=>Promise<{expect:Buffer;protect:Buffer}>;
+type ApprovedFiles=(machine:Machine,approved:import('./deploy-cut-approval').RetireScope)=>Promise<{expect:Buffer;protect:Buffer}>;
 
 /** Files have distinct producer slots because a remote put reserves the whole slot. */
 export function bindRetirement(owner:OwnerDeployment,files:ApprovedFiles):{authority:RetirementAuthority;inputs:(machine:Machine)=>Promise<RetireStepInputs>} {
@@ -193,7 +190,7 @@ export function bindRetirement(owner:OwnerDeployment,files:ApprovedFiles):{autho
     requireTrial(member);
     if (!approved) return null;
     const upload=(name:string,sha256:string,data:Buffer)=>uploadRetirement(hub,machine,member.route,run,name,sha256,data);
-    const data=await files(machine);
+    const data=await files(machine,approved);
     return {expect:await upload('expect.json',approved.expectSha256,data.expect),
       protect:await upload('protect.txt',approved.protectSha256,data.protect)};
   }};

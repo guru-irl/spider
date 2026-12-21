@@ -11,7 +11,7 @@ import { withProcessLock, writePrivateJson } from "@spider/herdr/sessions/regist
 import { observeCoreIdentity } from "@spider/herdr/client/hc";
 import { selectedSocket } from "@spider/herdr/client/parse";
 import { processStartTime } from "../../subagents/src/process-identity";
-import { isReleaseBuild, readDeployRun } from "./fleet-record";
+import { isReleaseBuild, readFleetRecordAny } from "./fleet-record";
 import { roamingCliEntry } from "./package-layout";
 import { launchctlBinary } from "./service-manager";
 import { loadHerdrConfig } from "./host-config";
@@ -506,7 +506,7 @@ type Terminal = "trial-restored"|"trial-complete"|"completed"|"restored"|"cancel
 async function terminalOutcome(root:string,a:Active):Promise<Terminal|null> {
   const fleet = join(runPath(root,a.run),"fleet.json");
   try {await lstat(fleet);} catch (error) {if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error;}
-  const {run:state} = await readDeployRun(runPath(root,a.run)), spec = state.spec, release = a.input.release, approval = a.input.approval;
+  const {run:state} = await readFleetRecordAny(runPath(root,a.run)), spec = state.spec, release = a.input.release, approval = a.input.approval;
   const machines = new Set([approval.hub,...approval.peers.map(peer => peer.uuid)]);
   if (spec.run !== a.run || spec.hub !== approval.hub || spec.readyAt !== release.readyAt || spec.archiveSha256 !== release.archiveSha256 ||
       spec.releaseSha256 !== release.releaseSha256 || spec.schema !== release.schema || spec.build.join("\n") !== release.build ||

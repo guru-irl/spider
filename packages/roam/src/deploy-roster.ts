@@ -299,7 +299,8 @@ async function collect(site:Site, external:Artifact, from:ActionLocation, at:Act
   for (const auxiliary of snapshot.auxiliaries) if (!Number.isSafeInteger(auxiliary.pid) || auxiliary.pid <= 0 || !auxiliary.birth || auxiliary.uid !== snapshot.uid || !["broker","supervisor"].includes(auxiliary.kind)) invalid();
   for (const holder of snapshot.holders) if (!Number.isSafeInteger(holder.pid) || holder.pid <= 0 || !holder.birth || !isAbsolute(holder.path) || resolve(holder.path) !== holder.path) invalid();
   const brokers = snapshot.details.flatMap(detail => detail.kind === 'child' && snapshot.auxiliaries.some(item => item.kind === 'broker' && item.pid === detail.pid && item.birth === detail.birth) ? [{session:detail.session,pid:detail.pid,birth:detail.birth}] : []);
-  const writers = writeArtifact(site,at,"writers",{version:1,strictness:strict,unknown:snapshot.unknown,unknownWriters:snapshot.unknownWriters ?? [],boot:snapshot.boot,sessions:evidence,busy,turns,details:snapshot.details,auxiliaries:snapshot.auxiliaries,holders:snapshot.holders,brokers});
+  const children=(snapshot as import('./deploy-ledger-writers').StrictSnapshot).childPins;
+  const writers = writeArtifact(site,at,"writers",{version:1,...(children?{children}:{}),strictness:strict,unknown:snapshot.unknown,unknownWriters:snapshot.unknownWriters ?? [],boot:snapshot.boot,sessions:evidence,busy,turns,details:snapshot.details,auxiliaries:snapshot.auxiliaries,holders:snapshot.holders,brokers});
   return {sessions,jobs:snapshot.jobs,external,writers,busy,turns,strictness:strict};
 }
 

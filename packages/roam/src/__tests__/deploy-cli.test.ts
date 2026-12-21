@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test, vi } from "vitest";
 import { main } from "../cli";
+import { installedOwner } from '../deploy-hub-install';
 import { drive, runDeploy } from "../deploy-cli";
 import { saveDeployApproval, type MigrationApproval } from "../deploy-approve";
 import { openRun, workerPins, type FleetSpec } from "../fleet-record";
@@ -20,6 +21,22 @@ vi.mock("@spider/herdr/sessions/id-lock", async importOriginal => ({
 const run = "00000000-0000-4000-8000-000000000003";
 const hub = "00000000-0000-4000-8000-000000000001";
 const sha = "a".repeat(64);
+
+test('retirement selection refuses missing providers and rejects mixed or relative arguments',async({onTestFinished})=>{
+  const root=mkdtempSync(join(tmpdir(),'select-cli-'));
+  onTestFinished(()=>rmSync(root,{recursive:true,force:true}));
+  const protect=join(root,'protect.txt'),out=join(root,'out');
+  mkdirSync(out,{mode:0o700});writeFileSync(protect,'',{mode:0o600});
+  const messages:string[]=[];
+  const call=(...args:string[])=>runDeploy(root,['--select-retire',...args],{out:s=>messages.push(s),err:s=>messages.push(s)});
+  const args=['--protect',protect,'--out',out];
+  expect(await call(...args,'--trial')).toBe(2);
+  expect(await call(...args,'--protect',protect)).toBe(2);
+  expect(await call('--protect','local','--out',out)).toBe(2);
+  expect(await call(...args,'--release',out)).toBe(2);
+  expect(await call(...args)).toBe(1);
+  expect(messages.at(-1)).toContain('trial-selection-unavailable');
+});
 
 test("public status reads the existing run without changing it", async ({ onTestFinished }) => {
   const root = mkdtempSync(join(tmpdir(), "deploy-cli-"));
@@ -130,6 +147,11 @@ test("a trial start consumes its approved attempt and rejects changed or repeate
   expect(cached).toBe(0);
   const cut=join(root,"roam/deploy/runs",approval.attempt,"cut.json");
   const used=join(root,"roam/deploy/approval-attempts",`${approval.attempt}.json`);
+  const installed=installedOwner(root);
+  const errors:string[]=[];
+  expect(await runDeploy(root,trial,{...io,err:s=>errors.push(s)},{...ports,...installed,cacheInputs:async()=>file})).toBe(1);
+  expect(existsSync(used)).toBe(false);
+  expect(errors.join('')).toMatch(/snapshot-missing:.*managers.route.socket.*roots.*installed.*readiness.fixture/);
   for (const reason of ['active-run-exists','route-unavailable']) {
     expect(await runDeploy(root,trial,io,{...ports,cacheInputs:async()=>file,async checkLaunch(){throw Error(reason);}})).toBe(1);
     expect(existsSync(used)).toBe(false);

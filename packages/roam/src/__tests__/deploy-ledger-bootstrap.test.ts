@@ -193,7 +193,7 @@ it("synthetic hooks require bound proof before fencing and hold without a restor
   const stageRequest = request("stage",0,{}), stage:Artifact = {name:"stage.json",sha256:"c".repeat(64),bytes:3};
   const reserve = {backupA:10,backupB:10,validation:10,staging:10,collector:10,migration:10};
   let inputs:unknown = {};
-  const p:LegacyPorts = {cut,async inventory() {return {sources:{version:1,machine:site.machine,globalRoot:root,projects:[],repos:[],transcriptRoots:[],additional:[]},stores:[],state:[],replyBytes:1024,digest:"d".repeat(64)};},
+  const p:LegacyPorts = {cut,async inventory() {throw Error('catalog-before-stop');},
     async active() {return {revision:rev,build:marker,tree,loaders:[shim]};},async blocked() {return {ok:true};},async verifyStage(_site,q) {expect(q.action).toBe(stageRequest.action);return stage;},
     async probe() {return {scope:cut.scope,policy:cut.policy,build,loaders,space:[{device:"one",free:100,safety:5,reserve}],reservations:[{device:"one",bytes:65,verified:true}],
       oldSchema:14,newSchema:15,stageRequest,stage,readiness:{fixture:"e".repeat(64),observedFixture:"e".repeat(64),inspection:"f".repeat(64),observedInspection:"f".repeat(64),format:2},

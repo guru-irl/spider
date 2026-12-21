@@ -11,11 +11,11 @@ import {approvedHelper,approvedWrapper,type WrapperGrant} from './deploy-site-wr
 import {installedBytes,inspectLegacyInstall,requireSite,sha} from './deploy-site-physical';
 import type {RetainedSite} from './deploy-site-record';
 import {journalWriterEnrollment} from './deploy-ledger-site-evidence';
-import {observeProcesses} from './deploy-processes';
+import {observeTrialProcesses} from './deploy-processes';
 import {observeLedgerWriters,writerIO} from './deploy-ledger-writers';
 import {observeRestarters} from './deploy-ledger-managers';
 import type {LedgerSources} from './deploy-ledger-managers';
-import {discoverEnrolledSources,type Inventory} from './deploy-ledger-sources';
+import type {PreStopScope} from './deploy-trial-authority';
 import {ledgerPlatform} from './deploy-ledger-descriptors';
 import {parseReleaseManifest} from './deploy-release';
 
@@ -26,7 +26,7 @@ export type ProbeIO={
   exclusion():Promise<Pick<LegacyProbe,'loaders'|'space'|'reservations'>>;
 };
 type Readiness={fixture:string;sha256:string;inspection:string;candidate:string;newShim:string;newShimSha256:string};
-export function siteBootstrap(record:RetainedSite,site:Site,source:LedgerSources,inventory:Inventory,io:ProbeIO):SiteBootstrap{
+export function siteBootstrap(record:RetainedSite,site:Site,source:LedgerSources,basis:PreStopScope,io:ProbeIO):SiteBootstrap{
   const {snapshot,install,approved,stage,manifest,approval,sessions,state}=record;
   const {cut}=approved,run=approved.run;
   const release=parseReleaseManifest(manifest),enrollment=journalWriterEnrollment(record.discovery.roots,record.writers);
@@ -56,8 +56,8 @@ export function siteBootstrap(record:RetainedSite,site:Site,source:LedgerSources
   async function census(){
     const os=ledgerPlatform(process.platform);
     const reader=writerIO(site,async input=>({pins:await enrollment.pins(state,site,input),residents:sessions.flatMap(s=>s.kind==='resident'?
-      [{session:s.home.sessionId,machine:site.machine,root:s.cwd,file:s.file}]:[])}),enrollment.roots);
-    const sample=await observeLedgerWriters(site,sessions,inventory,reader);
+      [{session:s.home.sessionId,machine:site.machine,root:s.cwd,file:s.file}]:[])}),enrollment.roots,basis);
+    const sample=await observeLedgerWriters(site,sessions,basis,reader);
     requireSite(sample.unknown===0 && sample.rows.length===sessions.length,'writer-unknown');
     const owners=await Promise.all(sample.rows.map(async row=>{
       const process=row.process;
@@ -88,10 +88,7 @@ export function siteBootstrap(record:RetainedSite,site:Site,source:LedgerSources
     requireSite(canonicalJson(q)===canonicalJson(stageRequest()),'stage-mismatch');
     return verifyStage(site,{...q,role:'observe',nonce:randomUUID()});
   };
-  const ports:LegacyPorts={cut,readInputs,verifyStage:verify,async inventory(){
-    const observed=await discoverEnrolledSources(site,record.discovery);
-    requireSite(observed.digest===inventory.digest,'inventory-drift');return observed;
-  },async active(){
+  const ports:LegacyPorts={cut,readInputs,verifyStage:verify,async active(){
     const {observed}=await installed();
     return {revision:observed.build[1].slice('SPIDER_BUILD_COMMIT='.length),build:observed.build.join('\n'),tree:observed.treeSha256,loaders:[snapshot.loader]};
   },async blocked(){await blocked();return {ok:true};},async probe(){
@@ -114,7 +111,7 @@ export function siteBootstrap(record:RetainedSite,site:Site,source:LedgerSources
     await installed();await inspectReadiness();
     const evidence=await io.exclusion(),budget=calculateLegacySpace(evidence.space);
     const reserved=evidence.reservations.length===budget.length && budget.every(row=>evidence.reservations.some(r=>r.device===row.device && r.bytes===row.bytes && r.verified));
-    const sample=await observeProcesses(site,sessions),machine=site.machine;
+    const sample=await observeTrialProcesses(site,sessions,basis),machine=site.machine;
     const entry=state.targets.find(t=>t.target===machine)?.history.find(e=>e.intent.step==='stage' && e.result?.kind==='success');
     let stageProof:SiteReadiness['stage']=null;
     if(entry?.result?.kind==='success'){

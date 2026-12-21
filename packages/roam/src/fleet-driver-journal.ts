@@ -15,11 +15,7 @@ type Saved = MigrationState["children"][number];
 type Proof = Extract<MigrationEvent,{kind:"proof"}>;
 type Result = Extract<MigrationEvent,{kind:"result"}>;
 
-type Phase='act'|'observe';
-type ChildOwner={pid:number;birth:string};
-export type ChildState = {kind:'done';result:Result}|{kind:'failed';result:Result|null;reason:string}|
-  {kind:'inflight'|'orphan';phase:Phase;started:ChildOwner}|{kind:'pending';phase:Phase;reason:string}|
-  {kind:'absent';phase:Phase}|{kind:'unpublished';phase:Phase;launch:'dispatching'|'never-started'|'possible'};
+export type ChildState = import('./deploy-action').ChildState;
 export class ChildPending extends Error {
   constructor(readonly action:string,readonly deadline:number) {super('child-pending');}
 }

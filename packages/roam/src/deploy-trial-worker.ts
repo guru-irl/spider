@@ -1,4 +1,5 @@
 import { productionHolders } from './store-holders';
+import { requireColdBeforeBackup } from './deploy-site';
 import { childProvider, type execute } from './deploy-action';
 import { withMigrationRecord } from './deploy-ledger-grant';
 import { ledgerSources, type LedgerSources } from './deploy-ledger-managers';
@@ -7,11 +8,8 @@ import { productionWriterExclusion } from './deploy-ledger-production';
 import { attestTrialRoot, executeTrialActor, type TrialActorIO, type TrialRestoreIO, type RestoreOperation } from './deploy-ledger-restore';
 import { captureTrialStage, journalWriterEnrollment, readTrialRoster, refreshSitePermit, revokeSitePermits, trialFenceProviders, type SiteFenceIO } from './deploy-ledger-site-evidence';
 import { createPreflightProvider, sessionDigest, type TrialInspection } from './deploy-preflight';
-import { retirementProvider } from './deploy-retirement';
 import { readSiteSnapshot } from './deploy-snapshot';
-import { createHash, randomUUID } from 'node:crypto';
-import { requireMigrationQuiet } from './deploy-roster';
-import { requireMigrationRestarters } from './deploy-inhibit';
+import { createHash } from 'node:crypto';
 import { canonicalJson, type Provider, type Request, type Session, type Site, type Verb } from './deploy-wire';
 import type { ScopeDocument } from './deploy-cut-approval';
 import { trialView, type MigrationPorts, type MigrationSpec, type MigrationState, type Pin } from './fleet-migration';
@@ -103,7 +101,7 @@ export function withTrialWorker<T>(local:Site,grant:TrialGrant,work:(worker:Work
               snapshot.settingsSha256!==spec.settings[m] || sessionDigest(io.enrolled)!==snapshot.rosterSha256) throw Error('trial-snapshot-drift');
           const artifacts=await io.inspect(site,q,inputs);
           if (q.step!=='stage' || q.role!=='act') return artifacts;
-          const captured=await captureTrialStage(state,site,route,{run:q.run,action:q.action,slot:'act'},io.enrolled,fence.inventory,enrollment);
+          const captured=await captureTrialStage(state,site,route,{run:q.run,action:q.action,slot:'act'},io.enrolled,fence.basis,enrollment);
           return [...artifacts,captured.roster,captured.external,captured.writers];
         });
         const fenced=(step:'pause'|'stop'):Provider=>({
@@ -118,18 +116,18 @@ export function withTrialWorker<T>(local:Site,grant:TrialGrant,work:(worker:Work
           return {...result,artifacts:[...result.artifacts??[],capability]};
         }};
         const providers=new Map<Verb,Provider>([['preflight',preflight],['stage',stage],['pause',fenced('pause')],['stop',fenced('stop')]]);
+        const cold:TrialWorkerIO['preparation']['cold']=(target,at)=>requireColdBeforeBackup(state,target,route,fence,at,io.preparation.cold);
         const settlement={deps:{holders:productionHolders},exclusion:productionWriterExclusion(current,enrollment)};
-        for (const [verb,provider] of preparationProviders(bindPreparationPorts({...io.preparation,settlement})))
+        for (const [verb,provider] of preparationProviders(bindPreparationPorts({...io.preparation,cold,settlement})))
           providers.set(verb,childProvider(provider));
         for (const verb of ['pin:backup-a','pin:backup-b'] as const) providers.set(verb,childProvider(io.pins[verb]));
-        const exclude=productionWriterExclusion(current,enrollment,'catalog:retire');
-        providers.set('catalog:retire',retirementProvider({scope:async()=>io.scope,now:Date.now,async exclusion(_,q){
-          const at={run:q.run,action:q.action,slot:`observe-${randomUUID().replaceAll('-','')}`};
-          const cold=await io.preparation.cold(site,at);
-          requireMigrationQuiet(cold.census);
-          requireMigrationRestarters(cold.restarters);
-          await exclude(site,fence.inventory);
-        }}));
+        // The legacy settlement provider accepts an inventory. It must never
+        // run in the ordered trial, even if its input passes the old parser.
+        for(const [verb,reason] of [['db:settle','trial-scoped-settlement-unavailable'],['db:list','trial-store-list-unavailable'],
+          ['catalog:retire','trial-retirement-list-unavailable'],['db:inventory','trial-retired-inventory-unavailable']] as const){
+          const refuse=async():Promise<never>=>{throw Error(reason);};
+          providers.set(verb,{act:refuse,observe:refuse});
+        }
         return providers;
       },
     });

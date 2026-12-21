@@ -126,9 +126,8 @@ function fleet(size = 1, { empty = false, scriptedPeers = false } = {}) {
           stopped: [], children, proof: inputs.proof, roster: { sessions: empty ? [] : [row], jobs: [], busy: [], external: inputs.external.artifact, writers: inputs.writers.artifact },
           owners: new Map(empty ? [] : [[session, { terminalPid: 12, terminalBirth: 'sh', executable: '/pi' }]]),
           route: { socket: '/socket', coreId: 'core' },
-          inventory: { sources: { version: 1, machine, globalRoot: site.root, projects: [], repos: [], transcriptRoots: [], additional: [] },
-            stores: [], state: [], replyBytes: 1, digest: digest('inventory') },
-          io: { table: async () => '', probe: async () => null, descriptors: async () => [], snapshot: async () => { throw Error(); } },
+          authority: { rosterSha256:digest('roster'), formerWritersSha256:digest('writers'),
+            snapshot:{from:{run:q.run,action:'snapshot',slot:`observe-${'1'.repeat(32)}`},artifact:artifact('snapshot.json')} },
           legacyRequest: { ...q, action: digest('shim'+machine) },
           close: async () => {
             if (!state.startedAt) { state.startedAt = clock.now(); state.closes++; }

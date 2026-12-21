@@ -8,7 +8,7 @@ import {holdReceipt,successReceipt} from './deploy-action';
 import {readTrialRoster} from './deploy-ledger-site-evidence';
 import type {TrialActorIO,RestoreOperation} from './deploy-ledger-restore';
 import type {TrialWorkerIO} from './deploy-trial-worker';
-import type {MigrationState,Pin} from './fleet-migration';
+import {changedTrialSites,trialSettled,type MigrationState,type Pin} from './fleet-migration';
 import type {ContinuationProof} from './deploy-continue';
 import {parseRestartInputs} from './deploy-supervisor';
 import {observeRestarters,type LedgerSources} from './deploy-ledger-managers';
@@ -50,11 +50,14 @@ export function launchBindings(record:RetainedSite,site:Site,source:LedgerSource
   observations:Pick<ReturnType<typeof import('./deploy-site-observe').siteObservations>,'sample'|'readFresh'>):Pick<TrialWorkerIO,'launch'|'actor'|'settle'>{
   const {run,approved,state,snapshot}=record,generation=approved.generations[site.machine];
   const jobs=()=>createManagerJobs(source.manager).observeJobs(site.root);
+  function settledChildren(head:MigrationState){
+    return trialSettled(head) && !head.progress.converted && !head.pendingInputs.length &&
+      head.children.every(c=>c.result?.outcome==='success' || !head.progress.plan && c.verb!=='db:sync' && c.result?.outcome==='failed');
+  }
   async function settled(root:Root){
     const head=await record.current();
     requireSite(root.intent.step==='restore' && !root.result && root.intent.target===site.machine && root.generation===generation &&
-      head.roots.some(r=>same(r,root)) && head.progress.plan && !head.progress.converted && !head.pendingInputs.length &&
-      head.children.every(c=>c.result?.outcome==='success') && head.events.some(e=>e.kind==='revoke-permits'),'settlement-missing');
+      head.roots.some(r=>same(r,root)) && changedTrialSites(head).includes(site.machine) && settledChildren(head) && head.events.some(e=>e.kind==='revoke-permits'),'settlement-missing');
     const saved=readTrialRoster(head,site);
     requireSite(saved.stopped.length===saved.roster.sessions.length && saved.roster.sessions.every(s=>saved.stopped.includes(s.home.sessionId)),'stop-incomplete');
     const marker=privateBytes(artifactPath(site,run,saved.pause.action,'act','stop-revoked.json'),4096);
@@ -110,7 +113,7 @@ export function launchBindings(record:RetainedSite,site:Site,source:LedgerSource
     },installed:()=>legacy.installed(),health,
     async settle(){
       const head=await record.current();
-      requireSite(!head.pendingInputs.length && head.children.every(c=>c.result?.outcome==='success') && await io.syncRevoked(head),'settlement-missing');
+      requireSite(settledChildren(head) && await io.syncRevoked(head),'settlement-missing');
       return {ok:true};
     },
     restart:{...io.restart,expectedWorker:()=>approved.workers[site.machine],snapshot:observeProcesses,clock:{now:Date.now,wait:async ms=>{await delay(ms);}}},

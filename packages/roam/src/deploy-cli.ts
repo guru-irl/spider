@@ -1,3 +1,4 @@
+import { snapshotRefusal } from './deploy-hub-enrollment';
 import { driveTrial, type TrialOwnerIO } from "./deploy-trial-compose";
 import { isDeepStrictEqual } from "node:util";
 import { closeSync, constants, fsyncSync, linkSync, lstatSync, openSync, readdirSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
@@ -7,7 +8,7 @@ import { withProcessLock } from "@spider/herdr/sessions/registry";
 import { isMachineId } from "./machine-id";
 import { fleetStatus } from "./fleet-status";
 import { ownerOperation, checkLaunch, bindOwner, launchDeploy, ownDeploy, readRoute } from "./deploy-owner";
-import { readDeployRun, buildLines, openRun, reasons, transition, workerFor, type FleetRun, type FleetSpec, type Reason } from "./fleet-record";
+import { readFleetRecordAny, buildLines, openRun, reasons, transition, workerFor, type FleetRun, type FleetSpec, type Reason } from "./fleet-record";
 import { advance, foldReceipt, pinnedRequest, type AdvancePorts, type PreconditionSource } from "./fleet-step";
 import { privateBytes, privateDirectory } from "./fleet-observe";
 import { settle, type SettleContext } from "./deploy-action";
@@ -190,7 +191,23 @@ function available(ports:DeployPorts,operation:'trial'|'compatible') {
   const io=ports.trial;
   return ports.migrationAvailable?.()!==false && !!io && [io.bindings,io.pipeline,io.retirementFiles].every(f=>typeof f==='function');
 }
+function migrationStatus(io:IO,phase:'status'|'resume',run:import('./fleet-migration').MigrationState):number {
+  const {outcome,revision,targets,spec:{run:id}}=run;
+  const counts:Record<string,number>={};
+  for(const t of targets)counts[t.next]=(counts[t.next]??0)+1;
+  io.out(`${JSON.stringify({version:3,run:id,phase,outcome,revision,counts,...(outcome==='active'?{recovery:`spider roam deploy --resume ${id}`}:{})})}\n`);
+  return outcome==='active'?3:outcome==='trial-complete'||outcome==='completed'?0:1;
+}
+
 export async function runDeploy(root:string,args:readonly string[],io:IO,ports:DeployPorts = {}):Promise<number> {
+  if(args[0]==='--select-retire'){
+    const values=flagValues(args.slice(1),['--protect','--out'],false);
+    const protectFile=values?.get('--protect'),outDir=values?.get('--out');
+    if(!protectFile || !outDir || ![protectFile,outDir].every(file=>isAbsolute(file) && resolve(file)===file && !/[\x00-\x1f\x7f]/.test(file))){
+      io.err('Invalid deploy arguments.\n');return 2;
+    }
+    io.err('trial-selection-unavailable\n');return 1;
+  }
   if (args.length === 2 && args[0] === "--status" && isMachineId(args[1])) {
     const id = args[1], dir = join(root,"roam","deploy","runs",id);
     let hasFleet:boolean;
@@ -205,17 +222,11 @@ export async function runDeploy(root:string,args:readonly string[],io:IO,ports:D
         return 3;
       } catch {io.out(`${JSON.stringify({version:2,phase:"status",outcome:"blocked",reason:"unavailable",counts:{}})}\n`); return 1;}
     }
-    let inspected:Awaited<ReturnType<typeof readDeployRun>>;
+    let inspected:Awaited<ReturnType<typeof readFleetRecordAny>>;
     try {
-      inspected=await readDeployRun(dir);
+      inspected=await readFleetRecordAny(dir);
       if (inspected.run.spec.run!==id) throw Error('record-invalid');
-      if (inspected.v===3) {
-        const {outcome,revision,targets}=inspected.run;
-        const counts:Record<string,number>={};
-        for (const t of targets) counts[t.next]=(counts[t.next]??0)+1;
-        io.out(`${JSON.stringify({version:3,run:id,phase:'status',outcome,revision,counts,...(outcome==='active'?{recovery:`spider roam deploy --resume ${id}`}:{})})}\n`);
-        return outcome==='active'?3:outcome==='trial-complete'||outcome==='trial-restored'||outcome==='completed'?0:1;
-      }
+      if (inspected.v===3) return migrationStatus(io,'status',inspected.run);
     } catch {io.out(`${JSON.stringify({phase:'status',outcome:'blocked',reason:'record-invalid',counts:{}})}\n`);return 1;}
     const saved:{run?:FleetRun} = {};
     const output:string[] = [];
@@ -255,7 +266,14 @@ export async function runDeploy(root:string,args:readonly string[],io:IO,ports:D
       const operation=await (ports.ownerOperation??ownerOperation)(root,args[1]);
       if (!available(ports,operation)) throw Error('driver-unavailable');
       const result = await (ports.launchDeploy ?? launchDeploy)(root,{resume:args[1]});
-      io.out(`${JSON.stringify({run:result.run,outcome:"pending",recovery:result.cli})}\n`);
+      if(result.run!==args[1])throw Error('run-unavailable');
+      const dir=join(root,'roam/deploy/runs',result.run);
+      if(operation==='trial' && lstatSync(join(dir,'fleet.json'),{throwIfNoEntry:false})){
+        const record=await readFleetRecordAny(dir);
+        if(record.v!==3 || record.run.spec.run!==result.run || record.run.spec.cut.mode!=='trial')throw Error('record-invalid');
+        return migrationStatus(io,'resume',record.run);
+      }
+      io.out(`${JSON.stringify({run:result.run,outcome:operation==='trial'?'active':'pending',recovery:result.cli})}\n`);
       return 3;
     } catch (error) {
       io.err(error instanceof Error && error.message === "driver-unavailable" ? "Preflight driver unavailable.\n" : "Deploy resume unavailable.\n");
@@ -277,7 +295,11 @@ export async function runDeploy(root:string,args:readonly string[],io:IO,ports:D
     const request = startArgs(args);
     if (!request) {io.err("Invalid deploy arguments.\n"); return 2;}
     try {
-      if (request.operation==='migration' || request.operation==='trial' && ports.migrationAvailable?.()===false) throw Error('migration-unavailable');
+      if (request.operation==='migration') throw Error('migration-unavailable');
+      if (request.operation==='trial' && ports.migrationAvailable?.()===false) {
+        await ports.prepareOwner?.(request.operation);
+        throw Error('migration-unavailable');
+      }
       if (!available(ports,request.operation)) throw Error('driver-unavailable');
       const current = await (ports.enrollment ?? enrolledScope)(root);
       const release = await (ports.readRelease ?? readRelease)(request.file,root);
@@ -295,7 +317,7 @@ export async function runDeploy(root:string,args:readonly string[],io:IO,ports:D
       return 3;
     } catch (error) {
       const message = error instanceof Error ? error.message : "";
-      io.err(message === "driver-unavailable" ? "Preflight driver unavailable.\n" :
+      io.err(message === snapshotRefusal ? `${snapshotRefusal}\n` : message === "driver-unavailable" ? "Preflight driver unavailable.\n" :
         message === "migration-unavailable" ? "Migration provider unavailable.\n" : "Deployment refused.\n");
       return 1;
     }

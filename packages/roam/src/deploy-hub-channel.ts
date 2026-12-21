@@ -17,10 +17,11 @@ import type {TargetTrial} from './deploy-trial-worker';
 import {retainedEvidence,revocations} from './deploy-hub-evidence';
 import {sessionDigest} from './deploy-preflight';
 import type {SnapshotFacts} from './deploy-snapshot';
+import {enrollmentReader} from './deploy-hub-enrollment';
 
 export type Machine=Site['machine'];
 export type SiteDocuments={
-  approved:{managers:{route:{coreId:string;socket:string};expected:unknown;owner:unknown};roots:unknown;installed:unknown;readiness:unknown};
+  approved:{managers:{route:{coreId:string;socket:string};expected:unknown;owner:unknown};roots:unknown;installed:unknown;readiness:unknown;shim?:unknown};
   current:Readonly<Record<string,unknown>>;
 };
 export type EnrollmentReader=(site:Site,log:MigrationLog)=>Promise<SiteDocuments>;
@@ -31,7 +32,8 @@ export const same=(a:unknown,b:unknown):boolean=>encode(a).equals(encode(b));
 export const slot=(nonce:string):string=>`observe-${nonce.replaceAll('-','')}`;
 type Control=typeof trialControl;
 
-export function hubChannel(owner:OwnerDeployment,spec:MigrationSpec,facts:Record<Machine,SnapshotFacts>,documents:EnrollmentReader,send:Control=trialControl):HubChannel {
+export function hubChannel(owner:OwnerDeployment,spec:MigrationSpec,facts:Record<Machine,SnapshotFacts>,reader:EnrollmentReader,send:Control=trialControl):HubChannel {
+  const documents=enrollmentReader(spec,reader);
   const hub=owner.sites.get(spec.hub)!.ctx.site,dir=join(hub.runDir,spec.run),sha=digest(encode(spec));
   const evidence=retainedEvidence(spec,hub),revoked=revocations(spec,owner.sites);
   const base=join(dir,'deliveries');privateDirectory(base);

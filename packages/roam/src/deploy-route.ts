@@ -621,10 +621,9 @@ export async function trialControl<V extends TrialVerb>(owner:OwnerDeployment,ta
   return parseTrialOutput(verb,result);
 }
 
-export type ChildProbeSnapshot={request:Buffer|null;started:Buffer|null;receipt:Buffer|null;
-  process:'live'|'dead'|'unknown'|null;exit:number|null;boot:string|null;launch:'dispatching'|'never-started'|'possible'};
-export type HubChildProbe={read(site:Site,q:Request):Promise<ChildProbeSnapshot>};
-export type LocalChildProbe=(launcher:(site:Site,q:Request)=>Promise<ChildProbeSnapshot['launch']>)=>HubChildProbe;
+export type ChildProbeSnapshot=import('./deploy-action').ChildProbeSnapshot;
+export type HubChildProbe=import('./deploy-action').ChildProbe;
+export type LocalChildProbe=typeof import('./deploy-action').localChildProbe;
 export function childProbe(route:DeployRoute|null,root:string,local?:LocalChildProbe):HubChildProbe {
   if(!route && local) return local(async(site,q)=>{
     if(site.root!==root || site.role!=='hub' || q.target!==site.machine) throw Error('child-probe-route');

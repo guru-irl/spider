@@ -2,7 +2,7 @@ import {noChangeHandler} from './deploy-site-no-change';
 import {dirname} from 'node:path';
 import {lstatSync} from 'node:fs';
 import {ledgerSources} from './deploy-ledger-managers';
-import {discoverEnrolledSources} from './deploy-ledger-sources';
+import {preStopScope,type IndependentWriters} from './deploy-trial-authority';
 import {journalWriterEnrollment,productionSiteFence,readTrialRoster,revokeSitePermits} from './deploy-ledger-site-evidence';
 import {verifyBackupSet} from './deploy-ledger-backup';
 import {requireMigrationQuiet} from './deploy-roster';
@@ -18,10 +18,11 @@ import {readSiteArtifact,reserveObservation,siteFence} from './deploy-site-fence
 import {publishSitePin,siteObservations} from './deploy-site-observe';
 import {launchBindings,type LaunchIO} from './deploy-site-launch';
 import {requireSite,sha} from './deploy-site-physical';
-import type {TrialHandlers,TrialRequest,TrialInputs} from './deploy-site-wire';
+import type {TrialHandlers,TrialRequest,TrialInputs} from './deploy-wire';
 
 type Preparation=Omit<TrialWorkerIO['preparation'],'approvedScope'|'cold'>;
 export type SiteBindings={
+  former:IndependentWriters;
   ports(site:Site,run:string):MigrationPorts;
   triggers:TriggerIO;probe:ProbeIO;launch:LaunchIO;
   preparation(record:RetainedSite):{preparation:Preparation;pins:TrialWorkerIO['pins']};
@@ -32,10 +33,9 @@ export async function physicalTrialGrant(local:Site,run:string,expectedHead:stri
   const record=await retainedSite(local,run,{expectedHead,ports:bindings.ports(local,run)});
   const {state,current,discovery,approved,raw,ports,scope,sessions:enrolled,writers:authority}=record;
   const sources=siteSources(record,bindings.triggers),site={...local,[ledgerSources]:sources};
-  const inventory=await discoverEnrolledSources(local,discovery);
-  requireSite(inventory.sources.machine===local.machine && inventory.sources.globalRoot===local.root,'inventory-origin');
-  const legacy=siteBootstrap(record,site,sources,inventory,bindings.probe);
-  const fence=siteFence(site,record,{inventory,legacy:legacy.hooks},()=>{
+  const basis=await preStopScope(record,bindings.former);
+  const legacy=siteBootstrap(record,site,sources,basis,bindings.probe);
+  const fence=siteFence(site,record,{basis,legacy:legacy.hooks},()=>{
     const {pause,inputs}=readTrialRoster(state,site),parent=pause.action;
     requireSite(inputs.proof.from.action===inputs.stage.from.action && inputs.proof.from.slot==='act' &&
       inputs.proof.artifact.name==='legacy-capability.json','legacy-capability-origin');
@@ -61,7 +61,7 @@ export async function physicalTrialGrant(local:Site,run:string,expectedHead:stri
     await current();return proof;
   };
   const {preparation,pins}=bindings.preparation(record);
-  const observations=siteObservations(record,site,inventory,sources,legacy);
+  const observations=siteObservations(record,site,basis,sources,legacy);
   const launch=launchBindings(record,site,sources,legacy,bindings.launch,observations);
   const grant:TrialGrant={approved,raw,ports,io:{sources,scope,current,roots:discovery.roots,authority,fence,inspect:legacy.inspect,enrolled,
     completeStage:q=>legacy.hooks.preflight(site,legacy.release,{run,action:q.action,slot:'act'}),

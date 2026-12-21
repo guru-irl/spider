@@ -2,7 +2,7 @@ import {createHash} from 'node:crypto';
 import {mkdtempSync,mkdirSync,rmSync,writeFileSync,readFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
-import {test,expect} from 'vitest';
+import {test,expect,vi,onTestFinished} from 'vitest';
 import {fixtureBuild} from './deploy-fakes';
 import {runDeploy} from '../deploy-cli';
 import * as records from '../fleet-record';
@@ -26,10 +26,28 @@ test('status reads a sealed migration journal without contact or mutation',async
   const prior=readFileSync(join(dir,'fleet.json')),out:string[]=[];
   expect(await runDeploy(root,['--status',run],{out:s=>out.push(s),err:()=>{}})).toBe(3);
   expect(JSON.parse(out.join(''))).toMatchObject({version:3,run,outcome:'active'});
-  expect((await records.readDeployRun(dir)).v).toBe(3);
+  expect((await records.readFleetRecordAny(dir)).v).toBe(3);
   expect(readFileSync(join(dir,'fleet.json'))).toEqual(prior);
   writeFileSync(join(dir,'spec.json'),'{}');
-  await expect(records.readDeployRun(dir)).rejects.toThrow();
+  await expect(records.readFleetRecordAny(dir)).rejects.toThrow();
+});
+test.each([['trial-restored',1],['trial-complete',0],['active',3],['blocked',1]] as const)('status and resume report %s',async(outcome,exit)=>{
+  const root=mkdtempSync(join(tmpdir(),'v3-state-'));
+  onTestFinished(()=>rmSync(root,{recursive:true,force:true}));
+  const dir=join(root,'roam/deploy/runs',run);mkdirSync(dir,{recursive:true,mode:0o700});
+  await migrationJournal(dir,spec,{actionId:()=>digest,verify:()=>false,beforeIntent:async()=>false}).open();
+  const record=await records.readFleetRecordAny(dir);
+  if(record.v!==3)throw Error('migration expected');
+  const reader=vi.spyOn(records,'readFleetRecordAny').mockResolvedValue({v:3,run:{...record.run,outcome}});
+  onTestFinished(()=>{reader.mockRestore();});
+  const unused=async():Promise<never>=>{throw Error('unexpected dispatch');};
+  const ports={async ownerOperation(){return 'trial' as const;},trial:{bindings:unused,pipeline:unused,retirementFiles:unused},
+    async launchDeploy(){return {run,cli:'resume'};}};
+  for(const flag of ['--status','--resume']){
+    const out:string[]=[];
+    expect(await runDeploy(root,[flag,run],{out:s=>out.push(s),err:()=>{}},ports)).toBe(exit);
+    expect(JSON.parse(out.join(''))).toMatchObject({run,outcome});
+  }
 });
 test('no compatible driver refuses release before enrollment, caching or approval use',async()=>{
   const err:string[]=[];let reads=0;

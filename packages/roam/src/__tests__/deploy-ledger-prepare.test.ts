@@ -185,6 +185,43 @@ function fixture(reverseScope = false) {
     noDeliveryProof:()=>{noDeliveryProof=true;},changeCut:()=>{changeCut=true;},wrongScope:()=>{wrongScope=true;},emptyPlan:()=>{emptyPlan=true;},extraPart:()=>{extraPart=true;},unsafeDelivery:()=>{unsafeDelivery=true;},requirePinProof:()=>{requirePinProof=true;},extraSync:()=>{extraSync=true;},boxSync:()=>{boxSync=true;},newSyncAfterReopen:()=>{newSyncAfterReopen=true;},strictOrigins:()=>{strictOrigins=true;},requireProducerTransfer:()=>{requireProducerTransfer=true;}};
 }
 
+it('uses the post-settlement inventory for backup A and both later comparisons',async()=>{
+  const f=fixture(), backed=new Map<string,Pin>(), input=f.control.input;
+  f.control.input=async (target,verb,sample,refs,scope)=>{
+    if(verb==='db:backup-a') backed.set(target,refs[0]!);
+    return input(target,verb,sample,refs,scope);
+  };
+  let inventories=0,backups=0;
+  f.control.compareInventory=async (machine,first)=>{
+    expect(first).toEqual(backed.get(machine));
+    expect(first.ref.artifact.name).toBe('settle-0.json');
+    inventories++;
+  };
+  f.control.compareBackups=async (machine,first)=>{
+    expect(first).toEqual(backed.get(machine));backups++;
+  };
+  await prepareLedger(f.driver,f.control);
+  expect(inventories).toBe(machines.length);expect(backups).toBe(machines.length);
+});
+
+it('keeps the later discovered inventory as the baseline when settlement happens first',async()=>{
+  const f=fixture(), backed=new Map<string,Pin>(), input=f.control.input;
+  Object.assign(f.driver.run.spec,{version:3,retirement:1});
+  f.control.preCold=f.control.cold;
+  f.control.retire=async ()=>{};
+  f.control.input=async (target,verb,sample,refs,scope)=>{
+    if(verb==='db:backup-a') backed.set(target,refs[0]!);
+    return input(target,verb,sample,refs,scope);
+  };
+  let comparisons=0;
+  f.control.compareInventory=async (machine,first)=>{
+    expect(first).toEqual(backed.get(machine));expect(first.ref.artifact.name).toBe('inventory-0.json');comparisons++;
+  };
+  f.control.compareBackups=async (machine,first)=>{expect(first).toEqual(backed.get(machine));};
+  await prepareLedger(f.driver,f.control);
+  expect(comparisons).toBe(machines.length);
+});
+
 it("journal trial requires its providers and cannot run in apply mode",async()=>{
   const f=fixture(), provider={act:async()=>({name:'claim.json',sha256:hash('claim'),bytes:1}),observe:async()=>{throw Error('unused');}};
   const providers=new Map((['db:settle','db:list','db:inventory','db:backup-a','db:sync','db:streams','db:backup-b','db:collect','db:plan'] as const).map(verb=>[verb,provider] as const));
@@ -504,16 +541,45 @@ describe("first-plan providers", () => {
     for(const file of [path,...sidecars])chmodSync(file,0o600);
     const state=[...sidecars,join(root,'other.db-wal')];writeFileSync(state[2],'',{mode:0o600});
     const original=await f.ports.readInventory(f.site,f.ref),seen:string[][]=[];
+    const published:{value?:typeof original}={};
+    const settledArtifact={name:'inventory.json',sha256:hash('post-settle'),bytes:42};
     const settle=bindColdSettler(f.ports.cold,{deps:{holders:()=>new Map()},async exclusion(_,inventory){
       seen.push([...inventory.state]);expect(inventory.state.every(path=>existsSync(path))).toBe(true);
-    },async publish(){return f.ref.artifact;}});
-    await settle(f.site,{...original,stores:[path],state},f.ref.from);
+    },async publish(){return f.ref.artifact;},async publishInventory(_,inventory){published.value=inventory;return settledArtifact;}});
+    expect(await settle(f.site,{...original,stores:[path],state},f.ref.from)).toEqual(settledArtifact);
     expect(seen).toEqual([state,[state[2]]]);
+    const {digest,...body}=published.value!;
+    expect(body.state).toEqual([state[2]]);expect(digest).toBe(hash(canonicalJson(body)));
+    expect(original.state).toEqual([]);
+  });
+  it('publishes the authenticated reconciled inventory under the settling action',async()=>{
+    const f=providerFixture('db:settle'),root=mkdtempSync(join(process.env.TMPDIR!,'settled-inventory-'));
+    onTestFinished(()=>rmSync(root,{recursive:true,force:true}));
+    const db=join(root,'spider.db'),other=join(root,'other.db-wal');
+    execFileSync(process.execPath,['-e',`const db=require('better-sqlite3')(process.argv[1]);
+      db.pragma('journal_mode=WAL');db.exec('CREATE TABLE data(v)');db.pragma('wal_checkpoint(TRUNCATE)');process.exit(0)`,db]);
+    for(const file of [db,db+'-shm',db+'-wal'])chmodSync(file,0o600);
+    writeFileSync(other,'other',{mode:0o600});
+    const site:Site={...f.site,root,agentDir:root,runDir:join(root,'runs')},at=f.ref.from;
+    const slot=join(site.runDir,at.run,at.action,at.slot);mkdirSync(slot,{recursive:true,mode:0o700});
+    const body={sources:{version:1 as const,machine:site.machine,globalRoot:root,projects:[],repos:[],transcriptRoots:[],additional:[]},
+      stores:[db],state:[other,db+'-shm',db+'-wal'].sort(),replyBytes:1024};
+    const inventory={...body,digest:hash(canonicalJson(body))};
+    const settle=bindColdSettler(f.ports.cold,{deps:{holders:()=>new Map()},async exclusion(_,view){
+      expect(view.state.every(path=>existsSync(path))).toBe(true);
+    }});
+    const output=await settle(site,inventory,at),bytes=readFileSync(join(slot,output.name)),saved=JSON.parse(bytes.toString());
+    expect(output).toEqual({name:'inventory.json',sha256:hash(bytes),bytes:bytes.length});
+    expect(saved.state).toEqual([other]);
+    const {digest,...rest}=saved;expect(digest).toBe(hash(canonicalJson(rest)));
+    expect(existsSync(join(slot,'settlement.json'))).toBe(true);
+    expect(inventory.state).toEqual(body.state);
   });
   it('settles only after fresh quiet and writer exclusion',async()=>{
     const f=providerFixture('db:settle');f.setInput({version:1,verb:'db:settle',inventory:f.ref});
     const settlement={deps:{holders:()=>{f.log.push('holders');return new Map();}},
-      async exclusion(){f.log.push('exclusion');},async publish(){f.log.push('publish');return f.ref.artifact;}};
+      async exclusion(){f.log.push('exclusion');},async publish(){f.log.push('publish');return f.ref.artifact;},
+      async publishInventory(){return f.ref.artifact;}};
     const ports=bindPreparationPorts({...f.ports,settlement,approvedScope:async()=>{throw Error('unused');},planBinding:async()=>{throw Error('unused');}});
     const provider=preparationProviders(ports).get('db:settle')!;
     await expect(provider.act(f.site,f.request)).resolves.toEqual(f.ref.artifact);

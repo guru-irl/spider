@@ -68,6 +68,7 @@ export type SettlementBinding = {
   deps:SettleDeps;
   exclusion(site:Site,inventory:Inventory):Promise<void>;
   publish?(site:Site,at:At,result:SettleArtifact):Promise<Artifact>;
+  publishInventory?:PrepPorts['inventoryEvidence'];
   early?:{
     /** Must exclude all site writers under the authenticated stopped roster, without requiring an inventory. */
     exclusion(site:Site,q:Request,paths:readonly string[]):Promise<FormerWriters>;
@@ -160,7 +161,14 @@ export function bindColdSettler(cold:Cold,binding:SettlementBinding):NonNullable
     await binding.exclusion(site,view);
     if (canonicalJson({site,inventory,at})!==seal || canonicalJson(view)!==expected) return hold();
     if(result.settled.length)checkPostSyncSettlement(result.settled.map(entry=>entry.path),binding.deps);
-    return (binding.publish ?? publishSettlement)(site,at,result);
+    const resultSeal=canonicalJson(result);
+    await (binding.publish ?? publishSettlement)(site,at,result);
+    if (canonicalJson({site,inventory,at})!==seal || canonicalJson(view)!==expected || canonicalJson(result)!==resultSeal) return hold();
+    const {digest:_,...body}=view;
+    const reconciled={...body,digest:hash(canonicalJson(body))}, reconciledSeal=canonicalJson(reconciled);
+    const artifact=await (binding.publishInventory ?? inventoryEvidence)(site,reconciled,at);
+    if (canonicalJson({site,inventory,at})!==seal || canonicalJson(reconciled)!==reconciledSeal) return hold();
+    return artifact;
   };
 }
 
@@ -659,7 +667,7 @@ async function runPreparation(original:Driver,p:PrepareBindings):Promise<Inhibit
     for (const machine of sites) first[machine]=await effect(d,p,machine,'db:inventory',0,[]);
   } else {
     for (const machine of sites) first[machine] = await effect(d,p,machine,'db:inventory',0,[]);
-    for (const machine of sites) await effect(d,p,machine,'db:settle',0,[first[machine]]);
+    for (const machine of sites) first[machine]=await effect(d,p,machine,'db:settle',0,[first[machine]]);
   }
   for (const machine of sites) a[machine] = await effect(d,p,machine,"db:backup-a",0,[first[machine]]);
   const aProof = await pinSet(d,p,sites,"A",a);

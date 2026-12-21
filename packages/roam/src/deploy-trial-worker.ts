@@ -82,7 +82,7 @@ function inspectionProviders(state:MigrationState,site:Site,route:TrialWorkerIO[
     const captured=await capture(state,site,route,{run:q.run,action:q.action,slot:'act'},io.enrolled,fence.basis,enrollment);
     if(mode==='apply')await current();
     return [...artifacts,captured.roster,captured.external,captured.writers];
-  },site.role==='hub' && snapshot.installed?.legacy?snapshot.installed.treeSha256:undefined);
+  },snapshot.installed?.legacy?snapshot.installed.treeSha256:undefined);
   const stage:Provider={...preflight,async act(target,q){
     const result=await preflight.act(target,q);
     if(!io.completeStage)throw Error('trial-capability-unavailable');

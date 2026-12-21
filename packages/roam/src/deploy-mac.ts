@@ -99,7 +99,18 @@ function rejectEntry(name:string):never {throw Error(`installed-tree-unverified:
 
 /** Never resolve links on disk: a link can lead into an opaque directory, even via another link. */
 export function legacyMacTree(root:string):LegacyMacTree {
-  if(root!==legacyMacRoot() || realpathSync(root)!==root)throw Error('installed-tree-unverified');
+  if(root!==legacyMacRoot())throw Error('installed-tree-unverified');
+  return legacyTree(root,true);
+}
+
+/** Include hoisted native dependencies. No machine-state exceptions on boxes. */
+export function legacyBoxTree(pkg:string):LegacyMacTree {
+  if(!/^\/.*\/spider-releases\/[a-f0-9]{64}\/node_modules\/@guru-irl\/spider$/.test(pkg) ||
+      realpathSync(pkg)!==pkg || !lstatSync(pkg).isDirectory())throw Error('installed-tree-unverified');
+  return legacyTree(dirname(dirname(dirname(pkg))),false);
+}
+function legacyTree(root:string,mac:boolean):LegacyMacTree {
+  if(realpathSync(root)!==root)throw Error('installed-tree-unverified');
   const uid=BigInt(process.getuid!()),entries:LegacyMacTree['entries']=[];
   const seen=new Map<string,BigIntStats>(),links=new Map<string,string>();
   let total=0;
@@ -119,7 +130,7 @@ export function legacyMacTree(root:string):LegacyMacTree {
       const children:LegacyMacTree['entries']=[];
       for(const name of readdirSync(path).sort()){
         const child=rel?`${rel}/${name}`:name;
-        if(!rel && (name==='.git' || name==='.spider')){
+        if(mac && !rel && (name==='.git' || name==='.spider')){
           const opaque=lstatSync(join(root,name),{bigint:true});
           if(!opaque.isDirectory() || opaque.uid!==uid)rejectEntry(name);
           continue;

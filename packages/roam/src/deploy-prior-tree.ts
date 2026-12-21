@@ -4,7 +4,7 @@ import { isDeepStrictEqual } from "node:util";
 import { artifactPath, canonicalJson, strictFleetJson, type Artifact, type Site } from "./deploy-wire";
 import { privateBytes, publishEvidence } from "./fleet-observe";
 import { publicationRecordContents, readPublishedRecord, type ShimExpectation } from "./deploy-publication-record";
-import { legacyMacTree,legacyMacRoot,verifyInstalledTree, type PriorTree } from "./deploy-mac";
+import { legacyBoxTree,legacyMacTree,legacyMacRoot,verifyInstalledTree, type PriorTree } from "./deploy-mac";
 
 export type PriorTreeOrigin = {run:string;action:string;slot:string};
 const hash = (bytes:string|Buffer) => createHash("sha256").update(bytes).digest("hex");
@@ -46,21 +46,22 @@ export async function readApprovedPriorTree(site:Site,expected?:ShimExpectation)
   check(after.sha === published.sha && after.path === published.path && after.manifestSha256 === published.manifestSha256 && after.bytes.equals(published.bytes));
   return bytes;
 }
-function stagePriorTree(site:Site,expected?:ShimExpectation,legacyMacSha?:string):Promise<Buffer> {
-  if(legacyMacSha===undefined)return readApprovedPriorTree(site,expected);
-  check(site.role==='hub');
-  const data=Buffer.from(canonicalJson(legacyMacTree(legacyMacRoot())));
-  check(data.length<=1048576 && hash(data)===legacyMacSha);
+function stagePriorTree(site:Site,expected?:ShimExpectation,legacySha?:string):Promise<Buffer> {
+  if(legacySha===undefined)return readApprovedPriorTree(site,expected);
+  const pkg=site.role==='box'?strictFleetJson(privateBytes(join(site.root,'roam/active-release.json'),16384)):legacyMacRoot();
+  check(typeof pkg==='string');
+  const data=Buffer.from(canonicalJson(site.role==='box'?legacyBoxTree(pkg):legacyMacTree(pkg)));
+  check(data.length<=1048576 && hash(data)===legacySha);
   return Promise.resolve(data);
 }
-export async function capturePriorTree(site:Site,at:PriorTreeOrigin,expected?:ShimExpectation,legacyMacSha?:string):Promise<Artifact> {
+export async function capturePriorTree(site:Site,at:PriorTreeOrigin,expected?:ShimExpectation,legacySha?:string):Promise<Artifact> {
   check((!expected || expected.mode==="active" || expected.mode==="inert" && expected.run===at.run) && at.slot === "act");
-  const bytes = await stagePriorTree(site,expected,legacyMacSha), name = "prior-tree.json";
+  const bytes = await stagePriorTree(site,expected,legacySha), name = "prior-tree.json";
   publishEvidence(artifactPath(site,at.run,at.action,at.slot,name),bytes);
   return {name,bytes:bytes.length,sha256:hash(bytes)};
 }
-export async function verifyPriorTree(site:Site,at:PriorTreeOrigin,ref:Artifact,expected?:ShimExpectation,legacyMacSha?:string):Promise<void> {
+export async function verifyPriorTree(site:Site,at:PriorTreeOrigin,ref:Artifact,expected?:ShimExpectation,legacySha?:string):Promise<void> {
   check((!expected || expected.mode==="active" || expected.mode==="inert" && expected.run===at.run) && at.slot === "act" && ref.name === "prior-tree.json");
   const bytes = privateBytes(artifactPath(site,at.run,at.action,at.slot,ref.name),1048576);
-  check(bytes.length === ref.bytes && hash(bytes) === ref.sha256 && isDeepStrictEqual(bytes,await stagePriorTree(site,expected,legacyMacSha)));
+  check(bytes.length === ref.bytes && hash(bytes) === ref.sha256 && isDeepStrictEqual(bytes,await stagePriorTree(site,expected,legacySha)));
 }

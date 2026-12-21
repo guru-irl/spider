@@ -1,5 +1,5 @@
 import {macLaunchRoot} from './deploy-mac-pointer';
-import {legacyMacRoot,legacyMacTree} from './deploy-mac';
+import {legacyMacRoot,legacyMacTree,legacyBoxTree} from './deploy-mac';
 import {nativeClosureRelPaths,hashNativeClosure} from './deploy-v14-native-closure';
 import type {NativePolicy} from './deploy-native-policy';
 import {privateBytes} from './fleet-observe';
@@ -187,7 +187,7 @@ async function observeLegacy(site:Site,pkg:string,base:Base,run:ProbeRunner){
   const {packageBytes,cli,native,bundleSha256,identity}=legacyFiles(site,pkg);
   const inspection=await inspect(base,run,packageBytes,cli);
   if(canonicalJson(legacyFiles(site,pkg).identity)!==canonicalJson(identity))throw Error('snapshot-installed');
-  const treeSha256=hash(Buffer.from(canonicalJson(site.role==='hub'?legacyMacTree(pkg):{identity,inspection})));
+  const treeSha256=hash(Buffer.from(canonicalJson(site.role==='hub'?legacyMacTree(pkg):legacyBoxTree(pkg))));
   const pin:InstalledPin={packageDir:pkg,bundleSha256,treeSha256,legacy:{nativeRoot:native.tree,nativeSha256:hash(Buffer.from(canonicalJson(native)))},
     handler:{node:base.node,entry:base.activeCli,nodeSha256:base.nodeSha256,entrySha256:base.activeSha256}};
   return {pin,inspection,native};

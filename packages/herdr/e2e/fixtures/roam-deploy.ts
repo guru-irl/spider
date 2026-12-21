@@ -164,11 +164,12 @@ async function manager(suite: Suite, site: Site, target: Site, sites: readonly S
   } };
 }
 
-export async function startResident(suite: Suite, site: V0FixtureMachine & Pick<Site, 'home' | 'hc'>): Promise<string> {
-  const cwd = await suite.projectInHome(site.home, ['project']);
+export async function startResident(suite: Suite, site: V0FixtureMachine & Pick<Site, 'home' | 'hc'>,
+  resume?: { cwd: string; file: string }): Promise<string> {
+  const cwd = resume?.cwd ?? await suite.projectInHome(site.home, ['project']);
   const launch = await runHc(site.hc, ['run', '--bg', '--no-notify', '--outlive-parent', '--keep', '--json', '--cwd', cwd, '--',
     '/usr/bin/env', '-u', 'PI_CODING_AGENT_SESSION_DIR', `PI_CODING_AGENT_DIR=${site.agent}`, `SPIDER_GLOBAL_ROOT=${site.root}`,
-    `SPIDER_HERDR_E2E_PROCESS_DOMAIN=${site.env.SPIDER_HERDR_E2E_PROCESS_DOMAIN}`, suite.pi.launcher], site.env);
+    `SPIDER_HERDR_E2E_PROCESS_DOMAIN=${site.env.SPIDER_HERDR_E2E_PROCESS_DOMAIN}`, suite.pi.launcher, ...(resume ? ['--session', resume.file] : [])], site.env);
   const address = (launch.json as { address?: string } | null)?.address;
   if (launch.exitCode !== 0 || !address) throw new Error('fixture Pi did not start');
   suite.ledger.update(value => { value.terminals.push({ side: site.core.side, address }); });

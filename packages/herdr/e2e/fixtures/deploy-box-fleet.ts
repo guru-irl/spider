@@ -1,20 +1,24 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { createHash, randomUUID } from 'node:crypto';
-import { cp, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { copyFile, cp, mkdir, readFile, readlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { expect } from 'vitest';
+import { expect, vi } from 'vitest';
 import { openDbReadOnly } from '@spider/db-core';
 import { HELPER_EXCHANGE_FEATURE } from '@spider/intercom/protocol';
 import { listIdLockOwners, localBootId } from '../../src/sessions/id-lock.js';
+import { readSessionHeader } from '../../src/sessions/launcher.js';
 import { createProcessPresence } from '../../src/sessions/presence.js';
 import { checkNativePolicy } from '../../../roam/src/deploy-native-policy.js';
 import { legacyBrokerHash } from '../../../roam/src/deploy-mac.js';
 import { collectSnapshotFacts } from '../../../roam/src/deploy-snapshot-facts.js';
 import { draftInstallation, observeApprovedRoots, observeInstalled, observeShimMode, pinnedNodeVersionRunner } from '../../../roam/src/deploy-site-producers.js';
 import { snapshotBirth } from '../../../roam/src/deploy-snapshot.js';
-import type { Site } from '../../../roam/src/deploy-wire.js';
+import { observeProcesses } from '../../../roam/src/deploy-processes.js';
+import { readSelection } from '../../../roam/src/deploy-roster.js';
+import { captureWriters, checkWriterSnapshot } from '../../../roam/src/deploy-writer-enrollment.js';
+import { parseSession, type Site } from '../../../roam/src/deploy-wire.js';
 import { observeBrokerFeatures } from '../../../roam/src/intercom-helper.js';
 import { runHc } from '../harness/hc.js';
 import type { OwnedProcess } from '../harness/processes.js';
@@ -23,36 +27,18 @@ import type { Suite } from '../harness/suite.js';
 import { deadline, waitFor } from '../harness/wait.js';
 import type { BoxPackages } from './deploy-box-package.js';
 import { startResident } from './roam-deploy.js';
-import { configureMachine, extraCore, stageMachine, startFixtureBroker, viaRoute, type V0FixtureCore, type V0FixtureMachine } from './roam-relays.js';
+import { configureMachine, stageMachine, startFixtureBroker, type V0FixtureMachine } from './roam-relays.js';
 
 const sha = (bytes: Buffer | string) => createHash('sha256').update(bytes).digest('hex');
 const json = async (file: string) => JSON.parse(await readFile(file, 'utf8'));
 const create = { flag: 'wx', mode: 0o600 } as const;
-
-async function routes(suite: Suite) {
-  const cores = suite.cores!;
-  const boxes: { core: V0FixtureCore; alias: string }[] = [{ core: cores.dest, alias: cores.machine }];
-  for (const [index, name] of [[2, 'b'], [3, 'c'], [4, 'e'], [5, 'f'], [6, 'g'], [7, 'h']] as const) {
-    const core = await extraCore(suite, name, `ledger-${name}`), alias = `box-${index}.invalid`;
-    suite.ledger.update(ledger => ledger.machines.push({ side: 'local', name: alias }));
-    const result = await suite.hc(['machine', 'add', '--via', await viaRoute(suite, core, index), '--name', alias, '--session', core.namespace, '--json']);
-    expect(result.exitCode, result.stderr).toBe(0);
-    boxes.push({ core, alias });
-  }
-  const result = await suite.hc(['machine', 'ls', '--json']);
-  expect(result.exitCode, result.stderr).toBe(0);
-  const { machines } = result.json as { machines: { name: string; id: string }[] };
-  for (const { core, alias } of boxes) expect(machines.filter(row => row.name === alias).map(row => row.id)).toEqual([core.coreId]);
-  expect(new Set([cores.local.coreId, ...boxes.map(row => row.core.coreId)]).size).toBe(8);
-  return boxes;
-}
 
 interface Box {
   machine: V0FixtureMachine; site: Site; pkg: string; loader: string; loaderSha256: string;
   terminal: string; broker: OwnedProcess;
 }
 
-export async function startBoxes(suite: Suite, packages: BoxPackages): Promise<{ boxes: Box[]; hub: V0FixtureMachine }> {
+export async function startBox(suite: Suite, packages: BoxPackages): Promise<{ box: Box; hub: V0FixtureMachine }> {
   const { old, installed } = packages;
   // Only import these modules after verifying the pinned v14 artifact.
   const writers = await import(/* @vite-ignore */ pathToFileURL(join(old, 'stores.mjs')).href);
@@ -60,39 +46,47 @@ export async function startBoxes(suite: Suite, packages: BoxPackages): Promise<{
   const { extensionShim } = await import(/* @vite-ignore */ pathToFileURL(join(installed.root, 'scripts/extension-shim.mjs')).href);
   const hub = await stageMachine(suite, suite.cores!.local, randomUUID(), 'hub.invalid', 'm0', installed);
   await configureMachine(suite, hub, 'hub', hub.machineId, writers);
-  const boxes: Box[] = [];
-  for (const { core, alias } of await routes(suite)) {
-    const tag = `m${boxes.length + 1}`;
-    const machine = await stageMachine(suite, core, randomUUID(), alias, tag, installed);
-    const { root, agent, env, machineId } = machine;
-    const pkg = suite.ownPath(await json(join(root, 'roam/active-release.json')));
-    await cp(join(old, 'node_modules'), join(pkg, 'node_modules'), { recursive: true, verbatimSymlinks: true });
-    const loader = join(agent, 'extensions/spider.ts'), source = extensionShim(join(pkg, 'dist/extension.js'));
-    await mkdir(dirname(loader), { mode: 0o700 });
-    await writeFile(loader, source, create);
-    const settings = join(agent, 'settings.json'), config = await json(settings);
-    // Load Spider once from its stable shim, keeping the scripted Pi provider and observer.
-    expect(config.packages).toContain(pkg);
-    config.packages = config.packages.filter((value: string) => value !== pkg);
-    await writeFile(settings, JSON.stringify(config));
-    await configureMachine(suite, machine, 'box', hub.machineId, writers);
-    const site: Site = { root, agentDir: agent, machine: machineId, role: 'box', runDir: join(root, 'roam/deploy/runs') };
-    await mkdir(dirname(site.runDir), { mode: 0o700 });
-    const base = dirname(root);
-    env.SPIDER_HERDR_E2E_PROCESS_DOMAIN = join(base, 'manifest.json');
-    await writeFile(env.SPIDER_HERDR_E2E_PROCESS_DOMAIN, JSON.stringify({ version: 1, root: base }), create);
-    const result = await suite.invoke(process.execPath, [join(pkg, 'dist/roam/cli.mjs'), 'roam', 'status', '--json'], env, core.env.HOME);
-    expect(result.exitCode, result.stderr).toBe(0);
-    expect(JSON.parse(result.stdout).hubMachineId).toBe(hub.machineId);
-    const broker = await startFixtureBroker(suite, env, agent, `${tag}-broker`, [], join(pkg, 'dist/intercom/broker.mjs'));
-    const terminal = await startResident(suite, { ...machine, hc: suite.cores!.wrapper, home: core.env.HOME });
-    boxes.push({ machine, site, pkg, loader, loaderSha256: sha(source), terminal, broker });
-  }
-  return { boxes, hub };
+  const { dest: core, machine: alias } = suite.cores!;
+  const routes = await suite.hc(['machine', 'ls', '--json']);
+  expect(routes.exitCode, routes.stderr).toBe(0);
+  expect(routes.json).toMatchObject({ machines: expect.arrayContaining([expect.objectContaining({ name: alias, id: core.coreId })]) });
+  expect(core.coreId).not.toBe(hub.core.coreId);
+  const machine = await stageMachine(suite, core, randomUUID(), alias, 'm1', installed);
+  const { root, agent, env, machineId } = machine;
+  const pkg = suite.ownPath(await json(join(root, 'roam/active-release.json')));
+  await cp(join(old, 'node_modules'), join(pkg, 'node_modules'), { recursive: true, verbatimSymlinks: true });
+  const loader = join(agent, 'extensions/spider.ts'), source = extensionShim(join(pkg, 'dist/extension.js'));
+  await mkdir(dirname(loader), { mode: 0o700 });
+  await writeFile(loader, source, create);
+  const settings = join(agent, 'settings.json'), config = await json(settings);
+  // Load Spider once from its stable shim, keeping the scripted Pi provider and observer.
+  expect(config.packages).toContain(pkg);
+  config.packages = config.packages.filter((value: string) => value !== pkg);
+  await writeFile(settings, JSON.stringify(config));
+  await configureMachine(suite, machine, 'box', hub.machineId, writers);
+  const site: Site = { root, agentDir: agent, machine: machineId, role: 'box', runDir: join(root, 'roam/deploy/runs') };
+  await mkdir(dirname(site.runDir), { mode: 0o700 });
+  const base = dirname(root);
+  env.SPIDER_HERDR_E2E_PROCESS_DOMAIN = join(base, 'manifest.json');
+  await writeFile(env.SPIDER_HERDR_E2E_PROCESS_DOMAIN, JSON.stringify({ version: 1, root: base }), create);
+  const result = await suite.invoke(process.execPath, [join(pkg, 'dist/roam/cli.mjs'), 'roam', 'status', '--json'], env, core.env.HOME);
+  expect(result.exitCode, result.stderr).toBe(0);
+  expect(JSON.parse(result.stdout).hubMachineId).toBe(hub.machineId);
+  const broker = await startFixtureBroker(suite, env, agent, 'box-broker', [], join(pkg, 'dist/intercom/broker.mjs'));
+  // A new, idle Pi has no persisted leaf. Resume a real offline turn so the
+  // snapshot reader can verify the session header, model and thinking level.
+  const cwd = await suite.projectInHome(core.env.HOME, ['project']);
+  const file = suite.ownPath(join(agent, 'sessions', `${randomUUID()}.jsonl`));
+  const seed = await suite.invoke(suite.pi.launcher, ['-p', '--session', file, '[[e2e:seed]]'], env, cwd);
+  expect(seed.exitCode, seed.stderr).toBe(0);
+  expect(seed.stdout).toContain('recorded');
+  const terminal = await startResident(suite, { ...machine, hc: suite.cores!.wrapper, home: core.env.HOME }, { cwd, file });
+  return { box: { machine, site, pkg, loader, loaderSha256: sha(source), terminal, broker }, hub };
 }
 
 export interface BoxObservation {
   machine: string; root: string; core: string; session: string; pid: number; birth: string; broker: number;
+  pidNamespace: string; mountNamespace: string;
   tree: string; shim: string; native: string; build: string; terminal: string;
 }
 
@@ -136,5 +130,44 @@ export async function observeBox(suite: Suite, packages: BoxPackages, box: Box):
   const shim = await observeShimMode(site, pin, loader, { path: loader, sha256: loaderSha256 });
   expect(shim).toMatchObject({ ...facts.shim, mode: 'active', sha256: loaderSha256 });
   return { machine: site.machine, root, core: machine.core.coreId, session, pid, birth, broker: broker.identity.pid,
+    pidNamespace: await readlink('/proc/self/ns/pid'), mountNamespace: await readlink('/proc/self/ns/mnt'),
     tree: pin.treeSha256, shim: shim.sha256, native: pin.legacy!.nativeSha256, build: live.build!.sha, terminal };
+}
+
+/** Observe the live v14 session and capture physical pins, not a writer grant. */
+export async function observeWriters(suite: Suite, box: Box, before: BoxObservation): Promise<void> {
+  const { site, pkg, machine } = box;
+  // The fixture guard requires a private executable. Use the native client,
+  // not the manager simulator used by other stories. Only show is requested.
+  const ctl = suite.ownPath(join(suite.root, 'systemctl'));
+  await copyFile('/usr/bin/systemctl', ctl);
+  vi.stubEnv('SPIDER_TEST_ROAM_SYSTEMCTL', ctl);
+  vi.stubEnv('XDG_RUNTIME_DIR', `/run/user/${process.getuid!()}`);
+  vi.stubEnv('XDG_CONFIG_HOME', machine.env.XDG_CONFIG_HOME);
+  try {
+    const sample = await observeProcesses(site);
+    const { boot, uid, rows, jobs, unknown, unknownWriters, rosterProblems } = sample;
+    console.log('R26-box: raw observer', JSON.stringify({ owners: rows.length, unknown, unknownWriters, rosterProblems }));
+    expect(boot).toBe(await localBootId());
+    expect(uid).toBe(process.getuid!());
+    expect(rosterProblems).toEqual([]);
+    expect(rows).toHaveLength(1);
+    const [{ presence, process: owner, terminal, home }] = rows;
+    expect(owner).toMatchObject({ kind: 'live', pi: true, pid: before.pid, birth: before.birth });
+    expect(home).toMatchObject({ sessionId: before.session, machine: before.machine, owner: { pid: before.pid, birth: before.birth } });
+    expect(terminal).toMatchObject({ address: before.terminal, core: before.core, pid: before.pid });
+    const file = presence.sessionFile;
+    if (!file || !terminal || !home) throw Error('missing live session');
+    const { cwd, id } = await readSessionHeader(file);
+    expect([cwd, id]).toEqual([terminal.cwd, before.session]);
+    const session = parseSession({ home, boot, uid, file, cwd, kind: home.epoch === null ? 'resident' : 'managed', launcher: 'herdr-pane',
+      terminal: terminal.id, core: terminal.core, placement: terminal.placement, createdAt: terminal.createdAt,
+      ...readSelection(file, presence.selection as Parameters<typeof readSelection>[1]) });
+    const input = { sessions: [session], jobs, packageDir: pkg };
+    const writers = await captureWriters(site, input, [site.root, site.agentDir, cwd], boot);
+    checkWriterSnapshot(writers, input, boot, uid);
+    expect(writers.pins.filter(p => p.role === 'owner').map(p => p.pid)).toEqual([before.pid]);
+    expect(writers.pins.filter(p => p.role === 'broker').map(p => p.pid)).toEqual([before.broker]);
+    await suite.evidence('writer-observations.json', { unknown, unknownWriters, rosterProblems, writers });
+  } finally { vi.unstubAllEnvs(); }
 }

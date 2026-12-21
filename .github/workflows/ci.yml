@@ -161,6 +161,24 @@ jobs:
       - name: Install
         run: npm ci
 
+      # Deploy rejects executable ancestry that other users can replace.
+      - name: Prepare trusted Node for deploy tests
+        run: |
+          private="$(mktemp -d "$HOME/.spider-ci-node.XXXXXXXX")"
+          cp "$(command -v node)" "$private/node"
+          chmod 700 "$private/node"
+          "$private/node" --input-type=module -e '
+            import { lstatSync, realpathSync } from "node:fs";
+            import { dirname } from "node:path";
+            import { trustedDirectory } from "./packages/roam/src/trusted-directory.ts";
+            const file = process.execPath, stat = lstatSync(file);
+            if (realpathSync(file) !== file || !trustedDirectory(dirname(file)) || !stat.isFile() ||
+                (stat.uid !== 0 && stat.uid !== process.getuid()) || (stat.mode & 0o022) || !(stat.mode & 0o111)) {
+              throw Error("CI Node is not trusted");
+            }
+          '
+          printf '%s\n' "$private" >> "$GITHUB_PATH"
+
       # Tests keep hc sockets inside their own state homes, as on macOS. With
       # XDG_RUNTIME_DIR empty, hc falls back to /run/user/<uid> when it exists,
       # so remove the runner's copy for the rest of the job.

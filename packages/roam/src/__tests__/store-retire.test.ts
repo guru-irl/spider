@@ -29,7 +29,7 @@ it('uses Linux UID_MIN instead of the Darwin human-account threshold',async()=>{
   expect(parseLinuxUidMin('# no setting\n')).toBe(1000);
   expect(()=>parseLinuxUidMin('UID_MIN nope\n')).toThrow();
   const rows=[{pid:1,uid:600},{pid:2,uid:1200}],probe=async()=> 'absent' as const;
-  const result=await verifyRetireCoverage(rows,[],probe,501,[],true,1200);
+  const result=await verifyRetireCoverage(rows,[],probe,501,[],1200);
   expect(result.trustedUids).toEqual({'600':1});expect(result.otherUids).toEqual({'1200':1});
 });
 
@@ -102,12 +102,15 @@ it("rechecks absence after the commit callback",async()=>{
   await expect(retireStores({...f,confirm:preview.digest,beforeCommit:async()=>{mkdirSync(f.project);}})).rejects.toThrow("path-present");
   expect(f.rows("SELECT project_key FROM projects")).toHaveLength(1);
 });
-it("requires private stores with other Linux users present",async()=>{
+it("allows read-only access but not writes from other Linux users",async()=>{
   const f=fixture("stub-store"),uid=process.getuid!(); chmodSync(f.dbPath,0o644);
   const holders=createRetireHolderPort({
     scan:async()=>({platform:"linux",uid,processes:[{pid:10,uid},{pid:11,uid:uid+2000}],observed:[10],rows:[{pid:10,fd:"cwd",path:f.anchor}]}),
     probe:async()=>"live",birth:async()=>"birth",
   });
+  chmodSync(dirname(f.dbPath),0o755);
+  await expect(retireStores({...f,holders})).rejects.toThrow("cwd-unknown");
+  chmodSync(f.dbPath,0o664);
   await expect(retireStores({...f,holders})).rejects.toThrow("holder-unknown");
 });
 
@@ -1931,7 +1934,7 @@ it("ignores irrelevant lsof types and nameless pipes", () => {
   expect(parseRetireLsof(output)).toEqual([{ pid: 12, fd: "cwd", path: "/project" }, { pid: 12, fd: "7", path: "/project/db", dev: "123", ino: "456" }, { pid: 12, fd: "8r", path: "/project/dir", kind: "directory" }]);
 });
 
-it("requires same-user coverage and applies modes only for another human UID", async () => {
+it("requires same-user coverage and verifies stores and sidecars independently of other UIDs", async () => {
   const f = fixture("stub-store"), uid = process.getuid!(), foreign = uid === 999 ? 998 : 999;
   chmodSync(f.dbPath, 0o600); chmodSync(dirname(f.dbPath), 0o700); chmodSync(f.anchor, 0o770);
   const rows = [{ pid: 1, uid: 0 }, { pid: 2, uid: 499 }, { pid: 3, uid: 500 }].filter(row => row.uid !== uid);
@@ -1941,13 +1944,16 @@ it("requires same-user coverage and applies modes only for another human UID", a
   const unknown = async () => "unknown" as const;
   await expect(verifyRetireCoverage(rows, [12], unknown, uid, [f.dbPath])).resolves.toEqual({ trustedUids, otherUids, unknownPaths: [], sidecarAliases: [] });
   await expect(verifyRetireCoverage(rows, [], unknown, uid, [f.dbPath])).rejects.toThrow("holder-unavailable");
-  chmodSync(f.dbPath, 0o640);
-  await expect(verifyRetireCoverage(rows, [12], unknown, uid, [f.dbPath])).resolves.toMatchObject({ unknownPaths: [f.dbPath] });
+  chmodSync(f.dbPath, 0o644);
+  await expect(verifyRetireCoverage(rows, [12], unknown, uid, [f.dbPath])).resolves.toMatchObject({ unknownPaths: [] });
   await expect(verifyRetireCoverage(rows.filter(row => row.uid !== foreign && row.uid !== 500), [12], unknown, uid, [f.dbPath])).resolves.toMatchObject({ unknownPaths: [] });
   if (uid!==500) await expect(verifyRetireCoverage([{pid:12,uid},{pid:14,uid:500}], [12], unknown, uid, [f.dbPath])).resolves.toMatchObject({unknownPaths:[]});
-  if (uid!==501) await expect(verifyRetireCoverage([{pid:12,uid},{pid:14,uid:501}], [12], unknown, uid, [f.dbPath])).resolves.toMatchObject({unknownPaths:[f.dbPath]});
+  if (uid!==501) await expect(verifyRetireCoverage([{pid:12,uid},{pid:14,uid:501}], [12], unknown, uid, [f.dbPath])).resolves.toMatchObject({unknownPaths:[]});
   chmodSync(f.dbPath, 0o600); writeFileSync(`${f.dbPath}-wal`, "", { mode: 0o644 });
+  await expect(verifyRetireCoverage(rows, [12], unknown, uid, [f.dbPath])).resolves.toMatchObject({ unknownPaths: [] });
+  chmodSync(`${f.dbPath}-wal`, 0o664);
   await expect(verifyRetireCoverage(rows, [12], unknown, uid, [f.dbPath])).resolves.toMatchObject({ unknownPaths: [f.dbPath] });
+  await expect(verifyRetireCoverage([{ pid: 12, uid }], [12], unknown, uid, [f.dbPath])).resolves.toMatchObject({ unknownPaths: [f.dbPath] });
 });
 
 it.each(["wal", "shm", "journal", "normalization", "master-journal"] as const)("reports a %s sidecar alias even without another human UID", async kind => {
@@ -2310,10 +2316,17 @@ it('reports a private store with an inaccessible other human as cwd-unknown, unl
   addProcess(101, ['/usr/bin/editor'], { uid: 60000, cwd: true, fd: true });
   chmodSync(dirname(f.dbPath),0o700);chmodSync(f.dbPath,0o600);
   await expect(retireStores({ ...f, holders: port })).rejects.toThrow('cwd-unknown');
+  chmodSync(f.dbPath,0o644);chmodSync(dirname(f.dbPath),0o755);
+  await expect(retireStores({ ...f, holders: port })).rejects.toThrow('cwd-unknown');
+  for(const mode of [0o664,0o666]){
+    chmodSync(f.dbPath,mode);
+    await expect(retireStores({ ...f, holders: port })).rejects.toThrow('holder-unknown');
+  }
   chmodSync(f.dbPath,0o644);
-  await expect(retireStores({ ...f, holders: port })).rejects.toThrow('holder-unknown');
-  chmodSync(f.dbPath,0o600);chmodSync(dirname(f.dbPath),0o755);
-  await expect(retireStores({ ...f, holders: port })).rejects.toThrow('holder-unknown');
+  for(const mode of [0o775,0o777]){
+    chmodSync(dirname(f.dbPath),mode);
+    await expect(retireStores({ ...f, holders: port })).rejects.toThrow('holder-unknown');
+  }
   addProcess(202, ['/usr/bin/editor'], { held: f.dbPath });
   await expect(retireStores({ ...f, holders: port })).rejects.toThrow('store-held');
 });
@@ -2321,6 +2334,8 @@ it('reports a private store with an inaccessible other human as cwd-unknown, unl
 it('holds an inaccessible other-human process even when its command is not Pi', async () => {
   const { f, addProcess, port } = deniedLinuxRetireFixture();
   addProcess(101, ['/usr/bin/systemd', '--user'], { uid: 60000, cwd: true, fd: true });
+  await expect(retireStores({ ...f, holders: port })).rejects.toThrow('cwd-unknown');
+  chmodSync(f.dbPath,0o664);
   await expect(retireStores({ ...f, holders: port })).rejects.toThrow('holder-unknown');
 });
 

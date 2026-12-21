@@ -8,7 +8,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test, vi } from "vitest";
 
-vi.mock("@spider/herdr/sessions/id-lock", () => ({ localBootId: async () => "00000000-0000-4000-8000-000000000009" }));
+vi.mock(import("@spider/herdr/sessions/id-lock"), async original => ({
+  ...await original(),
+  localBootId: async () => "00000000-0000-4000-8000-000000000009",
+}));
 
 async function replace(file:string,data:string) {
   await writeFile(`${file}.new`,data,{flag:"wx",mode:0o600});

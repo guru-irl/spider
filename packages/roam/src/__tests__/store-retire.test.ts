@@ -7,6 +7,7 @@ import { basename, dirname, join } from "node:path";
 import { userInfo } from "node:os";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { openSqliteRaw } from "@spider/db-core";
+import * as dbCore from "@spider/db-core";
 import { claimIdLock } from "@spider/herdr/sessions/id-lock";
 import { canonicalJson } from "../deploy-wire";
 import { setAdmission } from "../deploy-admission";
@@ -340,6 +341,34 @@ it("binds the audit to the action and rejects artifact, admission, and post-stat
   expect(()=>verifyRetireAudit(f.root,{...authorization,inputsSha256:"d".repeat(64)})).toThrow();
   f.edit("INSERT INTO projects(project_key,real_path,db_path,created_at,last_seen_at) VALUES (?,?,?,1,1)",join(f.anchor,"new"),join(f.anchor,"new"),join(f.anchor,"new","p.db"));
   expect(verifyRetireAudit(f.root,authorization)).toBe("drift");
+});
+
+it.each(["cold census", "catalog check"] as const)("marks the prepared audit rolled back after a %s failure", async failure => {
+  const f = fixture(), action = "a".repeat(64), runDir = join(f.root, "deploy-runs"), slot = join(runDir, run, action, "act");
+  mkdirSync(slot, { recursive: true, mode: 0o700 });
+  const authorization = { site: { root: f.root, agentDir: f.root, machine, role: "hub" as const, runDir }, run, action, inputsSha256: "b".repeat(64),
+    expectSha256: createHash("sha256").update(readFileSync(f.expectFile)).digest("hex"), protectSha256: createHash("sha256").update(readFileSync(f.protectFile)).digest("hex") };
+  const preview = await retireStores({ ...f, authorization });
+  await setAdmission(f.root, run, "closed");
+  const catalog = join(f.root, "spider.db"), extraLink = join(f.root, "catalog-extra-link");
+  const original = dbCore.openSqliteRaw;
+  let afterCensus = false;
+  const spy = vi.spyOn(dbCore, "openSqliteRaw").mockImplementation(((file: string, ...args: unknown[]) => {
+    const db = Reflect.apply(original, undefined, [file, ...args]);
+    if (failure === "catalog check" && afterCensus && file === catalog) linkSync(catalog, extraLink);
+    return db;
+  }) as typeof dbCore.openSqliteRaw);
+  onTestFinished(() => spy.mockRestore());
+  await expect(retireStores({ ...f, authorization, confirm: preview.digest, beforeCommit: async () => {
+    afterCensus = true;
+    if (failure === "cold census") throw Error("fixture-census-failed");
+  } })).rejects.toThrow(failure === "cold census" ? "fixture-census-failed" : "catalog-changed");
+  spy.mockRestore();
+  if (existsSync(extraLink)) rmSync(extraLink);
+  expect(existsSync(join(slot, "retire-audit.rolled-back.json"))).toBe(true);
+  expect(verifyRetireAudit(f.root, authorization)).toBe("not-committed");
+  f.edit("DELETE FROM projects WHERE project_key=?", f.project);
+  expect(verifyRetireAudit(f.root, authorization)).toBe("drift");
 });
 
 it("refuses a prepared audit changed during the cold callback",async()=>{

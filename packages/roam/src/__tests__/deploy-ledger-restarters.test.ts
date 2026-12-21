@@ -264,7 +264,7 @@ it.each(['before-disable','after-disable','after-stop'] as const)
   const digest=(v:unknown)=>createHash('sha256').update(Buffer.isBuffer(v)?v:Buffer.from(canonicalJson(v))).digest('hex');
   const mode=interrupted==='after-stop'?'apply':'trial';let latched=false,actorAlive=false;
   const spec={run,workers:{[f.site.machine]:'c'.repeat(64)},generations:{[f.site.machine]:admission.generation},cut:{mode}};
-  const specSha256=digest(spec),nonce=session;
+  const specSha256=digest(spec);
   f.pause.action=actionId(run,f.site.machine,'pause',specSha256,0);
   mkdirSync(join(f.site.runDir,run,f.pause.action,'act'),{recursive:true,mode:0o700});
   if(interrupted==='before-disable')f.state.lostBefore='disable';
@@ -318,7 +318,7 @@ it.each(['before-disable','after-disable','after-stop'] as const)
   const handlers=mode==='apply'?applyJobSource(bindings,head).handlers:siteHandlers(bindings);
   const request={run,action:'e'.repeat(64),slot:'act',verb:'recover-manager',inputsSha256:'f'.repeat(64)} as TrialRequest;
   const invoke=async()=>{
-    const result=await handlers['recover-manager'](f.site,request,{head,nonce:session});
+    const result=await handlers['recover-manager'](f.site,request,{head,nonce});
     if(result.status==='held')throw Error(result.reason);return result.status;
   };
   await expect(recoverIncompleteManagers(state as unknown as migration.MigrationState,async()=>({recoverManager:invoke}),false)).rejects.toThrow('pause-recovery-incomplete');

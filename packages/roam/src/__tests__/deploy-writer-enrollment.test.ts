@@ -15,7 +15,7 @@ function raceFixture(owner=10){
   const agentDir=realpathSync(mkdtempSync(join(tmpdir(),'capture-')));
   onTestFinished(()=>rmSync(agentDir,{recursive:true,force:true}));
   const site={...deployFakes().site,agentDir},machine=site.machine,boot='boot',uid=process.getuid!();
-  const sessions=[{home:{machine,sessionId:'owner',owner:{pid:owner,birth:`p${owner}`}},boot,uid}] as Session[];
+  const sessions=[{home:{machine,sessionId:piSessionId(1),owner:{pid:owner,birth:`p${owner}`}},boot,uid}] as Session[];
   const jobs:Job[]=[],reads={former:0,table:0},row=`${owner} 1 ${owner} ${uid} pi`;
   const child=(pid:number)=>`\n${pid} ${owner} ${owner} ${uid} tool`;
   const live=(pid:number)=>({uid,boot,birth:`p${pid}`,path:'/bin/node',executable:'a'.repeat(64)});

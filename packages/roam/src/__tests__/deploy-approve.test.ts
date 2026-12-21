@@ -136,7 +136,7 @@ test('refuses a short remaining migration window without consuming the approval'
   const root=mkdtempSync(join(tmpdir(),'deploy-window-'));onTestFinished(()=>rmSync(root,{recursive:true,force:true}));
   const now=Date.now(), windowed={...migration,window:{start:now-1000,end:now+5000}};
   const peers=Array.from({length:7},(_,i)=>({uuid:`00000000-0000-4000-8000-${String(i+10).padStart(12,'0')}`,core:`core-${i}`}));
-  const input={archiveSha256:'c'.repeat(64),releaseSha256:scope.releaseSha256,manifestSha256:'d'.repeat(64),platformsSha256:'e'.repeat(64),hub:session,peers,controller:session,cohort:scope.cohort,operation:'trial' as const,migration:windowed};
+  const input={archiveSha256:'c'.repeat(64),releaseSha256:scope.releaseSha256,manifestSha256:'d'.repeat(64),platformsSha256:'e'.repeat(64),hub,peers,controller:session,cohort:scope.cohort,operation:'trial' as const,migration:windowed};
   const approval=await saveDeployApproval(root,input,()=>"00000000-0000-4000-8000-000000000003");
   const clock=vi.spyOn(Date,'now').mockReturnValue(now);onTestFinished(()=>clock.mockRestore());
   const release={archiveSha256:input.archiveSha256,releaseSha256:input.releaseSha256,build:'fixture',pi:'fixture',lockSha256:'a'.repeat(64),readyAt:1,schema:14};
@@ -227,7 +227,7 @@ test("the approval command reads the v7 controller decision and binds it to one 
   vi.stubEnv("PI_SPIDER_TOP_SESSION_ID",session);
   vi.stubEnv("GIT_CEILING_DIRECTORIES",tmpdir());
   process.chdir(root);
-  const project=resolveDecisionProject(root,session,"read-only");
+  const project=resolveDecisionProject(root,session);
   expect(project.worktreeRoot).toBe(process.cwd());
   mkdirSync(project.stateRoot,{recursive:true});
   const writer=new Database(project.dbPath);
@@ -258,7 +258,7 @@ test("deploy decision lookup leaves an absent project and catalog untouched", as
   vi.stubEnv("PI_SPIDER_TOP_SESSION_ID",session); vi.stubEnv("GIT_CEILING_DIRECTORIES",root);
   onTestFinished(()=>{cwd.mockRestore(); paths.globalRoot=oldRoot; setGlobalDbPathForTests(null); vi.unstubAllEnvs(); rmSync(root,{recursive:true,force:true});});
   const release={archiveSha256:"c".repeat(64),releaseSha256:scope.releaseSha256,build:fixtureBuild.join("\n"),pi:"1.6.0",lockSha256:"a".repeat(64),readyAt:123,schema:14};
-  const ports={candidate:async()=>({release,manifestSha256:"d".repeat(64),platformsSha256:"e".repeat(64)}),enrollment:async()=>({hub:session,peers:[],cohort:scope.cohort})};
+  const ports={candidate:async()=>({release,manifestSha256:"d".repeat(64),platformsSha256:"e".repeat(64)}),enrollment:async()=>({hub,peers:[],cohort:scope.cohort})};
   await expect(approveRelease(join(root,"release.tgz"),root,{out:()=>{},err:()=>{}},{decision:"D173",ports})).rejects.toThrow("decision-unavailable");
   expect(existsSync(join(project,".spider"))).toBe(false);
   expect(existsSync(global)).toBe(false);

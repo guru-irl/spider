@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
+import { fixtureApproval, type FixtureDecision } from './roam-deploy-approval.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { existsSync } from 'node:fs';
@@ -34,7 +35,7 @@ export interface Snapshot {
 }
 export interface DeployFixture {
   readonly sites: readonly Site[]; readonly candidateStamp: string;
-  invoke(args: readonly string[]): Promise<number>;
+  invoke(args: readonly string[], decision?: FixtureDecision): Promise<number>;
   approvalEcho(value: string): Promise<string>;
   interrupt(phase: string): Promise<void>;
   fault(kind: 'lost-reply' | 'failed-install' | 'hold' | 'preflight'): Promise<void>;
@@ -348,10 +349,12 @@ export async function deployFixture(suite: Suite, options: { boxes: number; lega
         if (result.code !== 0) throw new Error('approval terminal failed');
         return result.output.trim().replace(/^echo:/, '');
       },
-      async invoke(args) {
+      async invoke(args, decision) {
         if (args[0] === '--approve') {
-          const sha = digest(await readFile(suite.ownPath(args[1])));
-          return (await terminal(suite, hub, [hub.cli, 'roam', 'deploy', ...args], sha.slice(0, 12))).code;
+          const approval = fixtureApproval(args, decision);
+          suite.ownPath(args[1]);
+          return (await suite.invoke(process.execPath, [hub.cli, 'roam', 'deploy', ...approval.args],
+            { ...hub.env, PI_SPIDER_TOP_SESSION_ID: approval.session }, hub.home)).exitCode ?? 128;
         }
         const result = await cli(args);
         if (result.stdout.trim()) {

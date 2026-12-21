@@ -6,6 +6,7 @@ import { validRetireScopes, type PlanScope } from './deploy-cut-approval';
 export type { PlanScope } from './deploy-cut-approval';
 import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdtempSync, openSync, readSync, realpathSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { parseRoamJson } from "@spider/db-core/roam/codec";
 import { EVIDENCE_PART_LIMIT } from "@spider/db-core/roam/upgrade-budget";
@@ -129,20 +130,22 @@ export async function collectPart(site: Site, inventory: Inventory, cohort: stri
     uint(inventory.replyBytes) && isDigest(inventory.digest));
   const name = `part-${pass}.json`, out = artifactPath(site, at.run, at.action, at.slot, name);
   assertEvidenceBudget(inventory.sources, 4 * 1024 * 1024);
-  const temp = mkdtempSync(join(dirname(out), ".sources-")), source = join(temp, "sources.json");
+  const temp = mkdtempSync(join(realpathSync(tmpdir()), "ledger-collection-"));
+  const source = join(temp,"sources.json"), collected = join(temp,name);
   try {
     writeExclusive(source, encode(inventory.sources));
-    const result = collectToFile(cohort, source, out, 2);
-    const bytes = privateBytes(out, Math.min(EVIDENCE_PART_LIMIT, checked.limits[site.machine].partBytes));
+    const result = collectToFile(cohort, source, collected, 2);
+    const bytes = privateBytes(collected, Math.min(EVIDENCE_PART_LIMIT, checked.limits[site.machine].partBytes));
     const ref = artifact(name, bytes), part = checkedPart(bytes, ref, cohort, site.machine);
     insist(result.holds === 0 && result.sha256 === ref.sha256 && result.files === part.files.length &&
       new Set(inventory.stores).size === inventory.stores.length &&
       canonicalScopedJson([...inventory.stores].sort(order)) === canonicalScopedJson(part.files.map(file => file.path).sort(order)));
-    syncFile(out);
+    writeExclusive(out,bytes);
+    insist(privateBytes(out,bytes.length).equals(bytes));
     return ref;
   } finally {
-    try { unlinkSync(source); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
-    rmdirSync(temp); syncDir(dirname(out));
+    for (const file of [source,collected]) try { unlinkSync(file); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+    rmdirSync(temp);
   }
 }
 

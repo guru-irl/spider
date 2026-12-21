@@ -28,6 +28,7 @@ const reader = `
   const helper = loadV14Helper(grant.options);
   let result;
   if (task.kind==='streams') result=helper.readV14Streams(task.copies);
+  else if (task.kind==='changes') result=task.pairs.map(({before,after})=>helper.classifyV14Changes(before,after));
   else if (task.kind==='readiness') result=helper.readV14Readiness(task.copies,task.journal);
   else if (task.kind==='statuses') result=helper.readV14Statuses(task.copies,task.windows);
   else if (task.kind==='handler') result=helper.checkV14Handler(task.journal);
@@ -46,7 +47,8 @@ const reader = `
 `;
 
 export type CohortEvidence={root:string;catalog:string;journal:string;configSha256:string};
-type Task={kind:'readiness';copies:readonly string[];journal:string}|{kind:'statuses';copies:readonly string[];windows:readonly SyncRow[]}|{kind:'streams';copies:readonly string[]}|{kind:'handler';journal:string}|
+type Pair={before:string;after:string};
+type Task={kind:'changes';pairs:readonly Pair[]}|{kind:'readiness';copies:readonly string[];journal:string}|{kind:'statuses';copies:readonly string[];windows:readonly SyncRow[]}|{kind:'streams';copies:readonly string[]}|{kind:'handler';journal:string}|
   {kind:'cohort';evidence:CohortEvidence}|{kind:'sync';evidence:CohortEvidence;output:string};
 function invoke(grant:SyncGrant,task:Task):unknown {
   const {nodePath,nodeSha256}=grant.options;
@@ -59,6 +61,14 @@ function invoke(grant:SyncGrant,task:Task):unknown {
   return strictFleetJson(result.stdout);
 }
 
+export function checkPinnedChanges(grant:SyncGrant,pairs:readonly Pair[]):string{
+  const rows=invoke(grant,{kind:'changes',pairs});
+  if(!Array.isArray(rows) || rows.length!==pairs.length || rows.some(row=>row?.ok!==true || row.reason!==null ||
+    typeof row.schema?.before!=='string' || row.schema.before!==row.schema.after || !Array.isArray(row.tables) ||
+    row.tables.some((table:{changed:boolean;allowed:boolean})=>table.changed!==false && table.allowed!==true)))
+    throw Error('sync-changes-unverified');
+  return sha(Buffer.from(canonicalJson(rows)));
+}
 export function readPinnedReadiness(grant:SyncGrant,copies:readonly string[],journal:string):V14Readiness{
   const row=invoke(grant,{kind:'readiness',copies,journal}) as V14Readiness;
   if(!Array.isArray(row?.keys) || !row.keys.includes('global') || !row.keys.every(k=>typeof k==='string') ||

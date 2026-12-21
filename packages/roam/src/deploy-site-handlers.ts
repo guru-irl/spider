@@ -3,7 +3,7 @@ import {macLaunchRoot} from './deploy-mac-pointer';
 import {observeStreams,observeStatuses,type SyncRow,type Inventory} from './deploy-ledger-delivery';
 import {listPendingIdLocks} from '@spider/herdr/sessions/id-lock';
 import {inspectIntentReservations} from './intent';
-import {claimSync,readPinnedReadiness,readPinnedStatuses,checkPinnedHandler,checkPinnedCohort,readPinnedStreams,runPinnedSync,syncBackup} from './deploy-sync-process';
+import {checkPinnedChanges,claimSync,readPinnedReadiness,readPinnedStatuses,checkPinnedHandler,checkPinnedCohort,readPinnedStreams,runPinnedSync,syncBackup} from './deploy-sync-process';
 import {publishedReadiness} from './deploy-published-readiness';
 import {activateMigrationShim} from './deploy-migration-adoption';
 import {loaderExclusion} from './deploy-loader-exclusion';
@@ -22,7 +22,7 @@ import {ledgerSources} from './deploy-ledger-managers';
 import {preStopScope} from './deploy-trial-authority';
 import {journalWriterEnrollment,productionSiteFence,readApplyRoster,readTrialRoster,revokeSitePermits} from './deploy-ledger-site-evidence';
 import {siteBackups} from './deploy-site-backup';
-import {backupSources,verifiedSyncCopies,verifyBackupSet} from './deploy-ledger-backup';
+import {verifiedSyncChanges,backupSources,verifiedSyncCopies,verifyBackupSet} from './deploy-ledger-backup';
 import {requireMigrationQuiet} from './deploy-roster';
 import {requireMigrationRestarters} from './deploy-inhibit';
 import {actionId,artifactPath,canonicalJson,parseRequest,strictFleetJson,type Site} from './deploy-wire';
@@ -206,7 +206,7 @@ async function refresh(ctx:Awaited<ReturnType<typeof physicalTrialGrant>>,worker
     readSiteArtifact(site,pin.ref);
     const p=grant.io.preparation;
     await verifyBackupSet(site,pin.ref,backupSources(site,pin.ref),p.backupPorts,at);
-    let readiness;
+    let readiness,comparison;
     if(producer.verb==='db:backup-a'){
       const grant=await legacy.provision(),copies=verifiedSyncCopies(site,pin.ref);
       checkPinnedHandler(grant,copies.journal);
@@ -216,8 +216,18 @@ async function refresh(ctx:Awaited<ReturnType<typeof physicalTrialGrant>>,worker
       requireSite(Object.values(readiness.pending).every(n=>n===0),'sync-work-pending');
       if(machine===approved.hub)checkPinnedCohort(grant,copies);
       await record.current();
+    }else{
+      const a=state.children.filter(c=>c.parent===producer.parent && c.target===machine && c.verb==='db:backup-a');
+      const prior=a[0]?.result;
+      requireSite(a.length===1 && prior?.outcome==='success','backup-pair-missing');
+      const grant=await legacy.provision(),pairs=verifiedSyncChanges(site,prior.pin.ref,pin.ref);
+      const digest=checkPinnedChanges(grant,pairs);
+      requireSite(canonicalJson(pairs)===canonicalJson(verifiedSyncChanges(site,prior.pin.ref,pin.ref)),'backup-pair-drift');
+      comparison={before:prior.pin,after:pin,helper:grant.sha256,digest};
+      await p.cold(site,at);
+      await record.current();
     }
-    return {kind:'backup',pin:publishSitePin(site,at,'backup-read.json',encode({run,machine,source:pin,nonce:input.nonce,at:Date.now(),...(readiness?{readiness}:{})}))};
+    return {kind:'backup',pin:publishSitePin(site,at,'backup-read.json',encode({run,machine,source:pin,nonce:input.nonce,at:Date.now(),...(readiness?{readiness}:{comparison})}))};
   }
   const target=state.targets.find(t=>t.target===machine),last=target?.history.at(-1);
   requireSite(last?.intent.action===action && last.result?.kind==='success' && (last.intent.step==='stop'||last.intent.step==='pause' && !record.sessions.length),'cold-origin');

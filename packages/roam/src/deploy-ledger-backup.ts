@@ -251,6 +251,25 @@ export function verifiedSyncCopies(site:Site,ref:InhibitionJournal):import('./de
     journal:entry(join(site.root,'roam/journal.db')).path,configSha256:entry(join(site.root,'roam/config.json')).sha256};
 }
 
+/** A and B must describe the same files. Only a store or operation journal
+ * can change, and only after a separate table-level comparison succeeds. */
+export function verifiedSyncChanges(site:Site,before:InhibitionJournal,after:InhibitionJournal):{before:string;after:string}[]{
+  const a=readManifest(site,before),b=readManifest(site,after);
+  const sameLayout=(m:SetManifest)=>canonicalJson({inventory:m.inventory,stores:m.stores,roots:m.roots,dirs:m.dirs,versions:m.versions,
+    files:m.files.map(({source,mode})=>({source,mode}))});
+  check(a.generation==='A' && b.generation==='B' && a.from.run===b.from.run && a.from.action!==b.from.action &&
+    a.from.slot==='act' && b.from.slot==='act' && sameLayout(a)===sameLayout(b));
+  readRows(site,a.from,a.files);readRows(site,b.from,b.files);
+  const stores=new Set([...a.stores,join(site.root,'roam/journal.db')]);
+  return a.files.flatMap((left,i)=>{
+    const right=b.files[i];
+    if(left.bytes===right.bytes && left.sha256===right.sha256)return [];
+    check(stores.has(left.source));
+    return [{before:artifactPath(site,a.from.run,a.from.action,a.from.slot,left.name),
+      after:artifactPath(site,b.from.run,b.from.action,b.from.slot,right.name)}];
+  });
+}
+
 export async function backup(site: Site, inventory: Inventory, generation: "A" | "B", p: BackupPorts, at: At): Promise<Artifact> {
   try { return await capture(site, inventory, generation, p, at); }
   catch { throw Error("backup-held"); }

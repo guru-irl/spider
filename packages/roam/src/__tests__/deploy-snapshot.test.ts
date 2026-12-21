@@ -14,6 +14,7 @@ import * as locks from "@spider/herdr/sessions/id-lock";
 import * as presence from "@spider/herdr/sessions/presence";
 import * as hc from "@spider/herdr/client/hc";
 import * as config from "../host-config";
+import * as processIdentity from "../../../subagents/src/process-identity";
 import { fixtureBuild } from "./deploy-fakes";
 import { sessionDigest } from "../deploy-preflight";
 import { validMigrationSpec, type MigrationSpec } from "../fleet-migration";
@@ -47,9 +48,14 @@ test("v3 snapshot refs round trip with complete coverage and exact origins",()=>
   }
 });
 
-function fixture({onTestFinished}:TestContext) {
+function fixture({onTestFinished}:TestContext,fixedProbes=false) {
   const root=mkdtempSync(join(tmpdir(),"snap-")), runDir=join(root,"roam/deploy/runs"), dir=join(runDir,run);
   onTestFinished(()=>{vi.restoreAllMocks();rmSync(root,{recursive:true,force:true});});
+  if (fixedProbes) {
+    vi.spyOn(locks,"localBootId").mockResolvedValue("fixture-boot");
+    vi.spyOn(snapshot,"snapshotBirth").mockReturnValue("fixture-birth");
+    vi.spyOn(processIdentity,"processStartTime").mockReturnValue("fixture-birth");
+  }
   mkdirSync(dir,{recursive:true,mode:0o700});
   const site:Site={root,runDir,machine:hub,role:"hub",agentDir:join(root,"agent")};
   const pins=workerPins(run,{[hub]:worker});
@@ -128,7 +134,7 @@ test("the staged worker snapshots before a spec with fixed argv and an A08 recei
 });
 
 test("snapshot receipts require complete, well-formed enrollment facts",async ctx=>{
-  const f=fixture(ctx), result=await f.start();
+  const f=fixture(ctx,true), result=await f.start();
   const q=f.launch.mock.calls[0][1], receipt=parseReceipt(Buffer.from(f.output()));
   const original=strictFleetJson(readFileSync(join(f.dir,q.action,result.from.slot,"snapshot.json"))) as {request:typeof q;boot:string;facts:Record<string,unknown>};
   const enrollment={
@@ -195,7 +201,7 @@ test("shim collection pins file identity without inventing its state",({onTestFi
 });
 
 test("a snapshot with unavailable enrollment facts never publishes success",async ctx=>{
-  const f=fixture(ctx);
+  const f=fixture(ctx,true);
   f.collect.mockReturnValue({shim:{path:"/loader",dev:"1",ino:"2",fileMode:0o600,sha256:sha}});
   await expect(f.start()).rejects.toThrow();
   expect(f.code()).toBe(11);

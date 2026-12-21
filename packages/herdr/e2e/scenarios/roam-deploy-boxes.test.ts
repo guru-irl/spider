@@ -36,7 +36,9 @@ async function qualify(suite: Suite): Promise<void> {
   const refusal = await suite.invoke(packages.node, [entries[0], 'roam', 'deploy-policy', 'draft', '--machine', hub.machineId, '--out', out],
     { HOME: hub.core.env.HOME, PATH: '/usr/bin:/bin', SPIDER_GLOBAL_ROOT: hub.root, PI_CODING_AGENT_DIR: hub.agent }, hub.root);
   expect(refusal.exitCode, refusal.stderr).toBe(1);
-  expect(refusal.stderr.trim()).toBe('snapshot-restarters');
+  // Node 22 writes its SQLite warning to the same diagnostic stream as the CLI.
+  const sqlite = /^\(node:\d+\) ExperimentalWarning: SQLite is an experimental feature and might change at any time\n\(Use `node --trace-warnings \.\.\.` to show where the warning was created\)\n/m;
+  expect(refusal.stderr.replace(sqlite, '')).toBe('snapshot-restarters\n');
   expect(refusal.stdout).toBe('');
   for (const file of [out, join(hub.root, 'roam/deploy/active.json'), join(hub.root, 'roam/deploy/approval-attempts')]) {
     await expect(lstat(file)).rejects.toMatchObject({ code: 'ENOENT' });

@@ -1,0 +1,116 @@
+import type { Root, TrialWorkerIO } from "./deploy-worker-types";
+export type { TrialWorkerIO } from "./deploy-worker-types";
+import { productionHolders } from './store-holders';
+import { requireColdBeforeBackup } from './deploy-site';
+import { childProvider, type execute } from './deploy-action';
+import { withMigrationRecord } from './deploy-ledger-grant';
+import { ledgerSources, type LedgerSources } from './deploy-ledger-managers';
+import { bindPreparationPorts, preparationProviders, type PreparationJoinPorts } from './deploy-ledger-prepare';
+import { productionWriterExclusion } from './deploy-ledger-production';
+import { attestTrialRoot, executeTrialActor, type TrialActorIO, type TrialRestoreIO, type RestoreOperation } from './deploy-ledger-restore';
+import { captureTrialStage, journalWriterEnrollment, readTrialRoster, refreshSitePermit, revokeSitePermits, trialFenceProviders, type SiteFenceIO } from './deploy-ledger-site-evidence';
+import { createPreflightProvider, sessionDigest, type TrialInspection } from './deploy-preflight';
+import { readSiteSnapshot } from './deploy-snapshot';
+import { createHash } from 'node:crypto';
+import { canonicalJson, type Provider, type Request, type Session, type Site, type Verb } from './deploy-wire';
+import type { ScopeDocument } from './deploy-cut-approval';
+import { trialView, type MigrationPorts, type MigrationSpec, type MigrationState, type Pin } from './fleet-migration';
+
+type Ref=Pin['ref'];
+export type TargetTrial = {
+  refresh(pin:Pin):Promise<Pin>;
+  revoke():Promise<void>;
+  roster():readonly Session[] | Promise<readonly Session[]>;
+  settle(root:Root):ReturnType<TrialRestoreIO['settle']>;
+  dispatch(root:Root,operation:RestoreOperation):Promise<Pin>;
+  attest(root:Root,receipt:Ref,data:Buffer):ReturnType<TrialRestoreIO['attest']>;
+};
+
+export type WorkerTrial = TargetTrial & {providers():ReadonlyMap<Verb,Provider>};
+export type TrialGrant = {raw:unknown;approved:MigrationSpec;ports:MigrationPorts;io:TrialWorkerIO};
+
+export function withTrialWorker<T>(local:Site,grant:TrialGrant,work:(worker:WorkerTrial)=>Promise<T>):Promise<T> {
+  return withMigrationRecord(grant.raw,grant.approved,grant.ports,async state=>{
+    trialView(state);
+    const {io}=grant, {spec}=state, site={...local,[ledgerSources]:io.sources}, route=io.sources.route;
+    const m=site.machine;
+    if (state.outcome!=='active' || spec.retirement!==1 || !spec.snapshots || spec.cut.mode!=='trial' ||
+        createHash('sha256').update(canonicalJson(io.scope)).digest('hex')!==spec.cut.scope ||
+        !io.scope.cohort.some(row=>row.id===m && row.core===route.coreId) || (site.role==='hub')!==(spec.hub===m))
+      throw Error('trial-worker-unavailable');
+    const snapshot=readSiteSnapshot(site,spec.snapshots[m],spec.cutPin.sha256,spec.workers[m]);
+    const enrollment=journalWriterEnrollment(io.roots,io.authority), fence=Object.assign(Object.create(io.fence) as SiteFenceIO,{enrollment});
+    async function current() {
+      const head=await io.current(site);
+      trialView(head);
+      if (head.specSha256!==state.specSha256 || head.revision!==state.revision || head.outcome!=='active') throw Error('trial-journal-stale');
+      return head;
+    }
+    function rootFor(root:Root) {
+      const saved=state.roots.find(r=>r.intent.target===m && r.intent.step==='restore');
+      if (!saved || canonicalJson(saved)!==canonicalJson(root)) throw Error('trial-root-mismatch');
+      return saved;
+    }
+    await current();
+    return work({
+      async refresh(pin){return refreshSitePermit(await current(),site,route,fence,pin);},
+      async revoke(){return revokeSitePermits(await current(),site);},
+      async roster(){return readTrialRoster(await current(),site).roster.sessions;},
+      settle:root=>io.settle(state,rootFor(root)),
+      dispatch(root,op) {
+        const saved=rootFor(root);
+        if (op.step==='verify') return io.observe(saved,op.launches);
+        return io.launch(saved,op,async q=>{
+          await current();
+          if (q.step!==op.step || q.session!==(op.step==='restart'?op.row.home.sessionId:undefined)) throw Error('trial-operation-mismatch');
+          return executeTrialActor(state,site,route,q,io.actor);
+        });
+      },
+      attest(root,receipt,data) {
+        const saved=rootFor(root);
+        return attestTrialRoot({site,action:saved.intent.action,receipt,data,run:spec.run,specSha256:state.specSha256,
+          cut:spec.cut,generation:saved.generation,expiresAt:Date.now()+120000},pin=>io.readFresh(pin));
+      },
+      providers() {
+        const preflight=createPreflightProvider(async (_,q,inputs)=>{
+          const entry=state.targets.find(t=>t.target===m)?.history.at(-1);
+          if (!entry || entry.intent.action!==q.action || entry.intent.step!==q.step || q.parent!==q.run ||
+              entry.ordinal!==q.ordinal || entry.revision!==q.revision || entry.intentAt!==q.intentAt ||
+              entry.inputsSha256!==q.inputsSha256 || (q.role==='act'?entry.nonce!==q.nonce:entry.nonce===q.nonce) ||
+              entry.result && entry.result.kind!=='observe') throw Error('trial-inspection-grant-missing');
+          if (canonicalJson(route)!==canonicalJson(inputs.route) || inputs.roster[m]!==snapshot.rosterSha256 ||
+              snapshot.settingsSha256!==spec.settings[m] || sessionDigest(io.enrolled)!==snapshot.rosterSha256) throw Error('trial-snapshot-drift');
+          const artifacts=await io.inspect(site,q,inputs);
+          if (q.step!=='stage' || q.role!=='act') return artifacts;
+          const captured=await captureTrialStage(state,site,route,{run:q.run,action:q.action,slot:'act'},io.enrolled,fence.basis,enrollment);
+          return [...artifacts,captured.roster,captured.external,captured.writers];
+        });
+        const fenced=(step:'pause'|'stop'):Provider=>({
+          act:(_,q)=>trialFenceProviders(state,site,route,fence)[step].act(site,q),
+          observe:(_,q,nonce)=>trialFenceProviders(state,site,route,fence)[step].observe(site,q,nonce),
+        });
+        const stage:Provider={...preflight,async act(target,q){
+          const result=await preflight.act(target,q);
+          if(!io.completeStage)throw Error('trial-capability-unavailable');
+          await current();
+          const capability=await io.completeStage(q);
+          return {...result,artifacts:[...result.artifacts??[],capability]};
+        }};
+        const providers=new Map<Verb,Provider>([['preflight',preflight],['stage',stage],['pause',fenced('pause')],['stop',fenced('stop')]]);
+        const cold:TrialWorkerIO['preparation']['cold']=(target,at)=>requireColdBeforeBackup(state,target,route,fence,at,io.preparation.cold);
+        const settlement={deps:{holders:productionHolders},exclusion:productionWriterExclusion(current,enrollment)};
+        for (const [verb,provider] of preparationProviders(bindPreparationPorts({...io.preparation,cold,settlement})))
+          providers.set(verb,childProvider(provider));
+        for (const verb of ['pin:backup-a','pin:backup-b'] as const) providers.set(verb,childProvider(io.pins[verb]));
+        // The legacy settlement provider accepts an inventory. It must never
+        // run in the ordered trial, even if its input passes the old parser.
+        for(const [verb,reason] of [['db:settle','trial-scoped-settlement-unavailable'],['db:list','trial-store-list-unavailable'],
+          ['catalog:retire','trial-retirement-list-unavailable'],['db:inventory','trial-retired-inventory-unavailable']] as const){
+          const refuse=async():Promise<never>=>{throw Error(reason);};
+          providers.set(verb,{act:refuse,observe:refuse});
+        }
+        return providers;
+      },
+    });
+  });
+}

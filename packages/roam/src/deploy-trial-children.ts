@@ -40,7 +40,9 @@ export async function identifyDescendants(site:Site,owners:ReadonlyMap<number,st
     const session=owners.get(parent),pin=expected.get(row.pid);
     if(!session){if(pin)throw Error('trial-child-ancestry');continue;}
     if(!pin || !knownPiChildKinds.includes(pin.kind))throw Error('trial-child-pin-missing');
-    const fields=pin.kind==='mcp'?'argv0,argvSha256,birth,kind,pid,session':'argv0,argvPrefix,birth,kind,pid,session';
+    if(pin.kind==='herdr-events' && row.parent!==parent)throw Error('trial-child-ancestry');
+    const fields=pin.kind==='mcp'?'argv0,argvSha256,birth,kind,pid,session':pin.kind==='herdr-events'?
+      'argv0,argvPrefix,birth,clientSha256,kind,pid,session':'argv0,argvPrefix,birth,kind,pid,session';
     if(Object.keys(pin).sort().join(',')!==fields)throw Error('trial-child-pin-invalid');
     const live=await probe(row.pid);
     if(!live)throw Error('trial-child-identity');

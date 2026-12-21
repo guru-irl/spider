@@ -1,6 +1,7 @@
 import type { At, Ref, Pin } from './deploy-migration';
 import type { Inventory } from './deploy-ledger-sources';
 import { createHash } from 'node:crypto';
+import { basename, isAbsolute, resolve } from 'node:path';
 import type { MachineId } from '@spider/db-core/roam/types';
 import { requireMigrationRestarters, type PinnedCoreRoute, type RestarterCheck } from './deploy-inhibit';
 import type { ProcessSnapshot } from './deploy-processes';
@@ -37,7 +38,41 @@ type WriterIO = {
   former?(): Promise<{ machine: Site['machine']; stores: string[]; state: string[]; transcripts: string[] }>;
   evidence?(inventory: Inventory): Promise<LedgerEvidence>;
 };
-type StrictSnapshot = ProcessSnapshot & { brokers: readonly { pid: number; birth: string; clients: readonly string[] }[]; coverage: Digest };
+export const knownPiChildKinds = ['broker', 'embedding', 'subagent'] as const;
+export type KnownPiChildKind = typeof knownPiChildKinds[number];
+export type KnownPiChild = { session: string; pid: number; birth: string; kind: KnownPiChildKind; argv0: string; argvPrefix: readonly string[] };
+export type ObservedPiChild = { session: string; pid: number; birth: string; argv: readonly string[] };
+export type PiChildCensus = { children: readonly ObservedPiChild[] };
+
+// Expected prefixes must come from an authenticated launch or roster, not the observed process table.
+export function identifyPiChild(observed: ObservedPiChild, expected: KnownPiChild): KnownPiChild | null {
+  const { kind, argv0, argvPrefix } = expected;
+  const absolute = (s: unknown): s is string => typeof s === 'string' && isAbsolute(s) && resolve(s) === s && !/[\x00-\x1f\x7f]/.test(s);
+  if (!knownPiChildKinds.includes(kind) || !absolute(argv0) || !Array.isArray(argvPrefix) || !argvPrefix.length ||
+      !argvPrefix.every(v => typeof v === 'string' && v.length > 0 && v.length <= 65536 && !v.includes('\0')) ||
+      !Number.isSafeInteger(expected.pid) || expected.pid <= 1 || typeof expected.birth !== 'string' || !expected.birth ||
+      typeof expected.session !== 'string' || !expected.session ||
+      observed.pid !== expected.pid || observed.birth !== expected.birth || observed.session !== expected.session ||
+      !Array.isArray(observed.argv) || observed.argv[0] !== argv0 ||
+      !argvPrefix.every((arg, i) => observed.argv[i + 1] === arg)) return null;
+  const node = /^(?:node|nodejs)(?:\.exe)?$/i.test(basename(argv0));
+  if (kind === 'broker') {
+    if (!node || argvPrefix.length !== 1 || !absolute(argvPrefix[0]) || !argvPrefix[0].endsWith('/dist/intercom/broker.mjs')) return null;
+  } else if (kind === 'embedding') {
+    // Pin the complete inline program from embeddings/worker.ts, including its watchdog.
+    if (!node || argvPrefix.length !== 3 || argvPrefix[0] !== '--input-type=commonjs' || argvPrefix[1] !== '--eval' ||
+        createHash('sha256').update(argvPrefix[2]).digest('hex') !== '5a39d7db7833e266c510c4eee40bd6d4d0fe69d5677966d77897d6682ec3d3e8') return null;
+  } else {
+    const offset = node ? 1 : 0;
+    if (node ? !absolute(argvPrefix[0]) || !argvPrefix[0].includes('/pi-coding-agent/') : !/^pi(?:\.exe)?$/i.test(basename(argv0))) return null;
+    if (argvPrefix.length !== offset + (argvPrefix[offset + 1] === 'json' ? 3 : 2) || argvPrefix[offset] !== '--mode' ||
+        !(argvPrefix[offset + 1] === 'rpc' || argvPrefix[offset + 1] === 'json' && argvPrefix[offset + 2] === '-p')) return null;
+  }
+  return structuredClone(expected);
+}
+type StrictSnapshot = ProcessSnapshot & { brokers: readonly { pid: number; birth: string; clients: readonly string[] }[]; coverage: Digest;
+  /** Full argv is transient; only its authenticated prefix is published. */
+  children?: readonly ObservedPiChild[] };
 type DrainPorts = Pick<LocalIO, 'probe' | 'signal'> & {
   now(): number;
   wait(ms: number): Promise<void>;
@@ -51,6 +86,7 @@ type Fence = { startedAt: number; generation: number; boot: string };
 type Reading = Pick<StrictSnapshot, 'coverage' | 'brokers'> & {
   at: number;
   owners: { session: string; seq: number; renewedAt: number; since: number }[];
+  children: KnownPiChild[];
 };
 type Permit = {
   kind: 'permit'; strictness: 'migration'; binding: Digest; fence: Fence; journal: Ref; shim: Ref;
@@ -63,6 +99,8 @@ type Evidence = Permit | { kind: 'live'; binding: Digest; reading: Reading } |
 type Bound = {
   /** Successful earlier stops, authenticated by the current journal. */
   stopped: readonly string[];
+  /** Authenticated launch identities from the original saved writer roster. */
+  children?: readonly KnownPiChild[];
   proof: Ref; roster: Roster; route: PinnedCoreRoute; inventory: Inventory; io: WriterIO; legacyRequest: Request;
   owners: ReadonlyMap<string, { terminalPid: number; terminalBirth: string; executable: string }>;
   close(): Promise<Fence>;
@@ -143,7 +181,22 @@ function readOwners(snapshot: StrictSnapshot, bound: Bound, stopped: ReadonlySet
   const owners: Reading['owners'] = [];
   const seen = new Set<string>();
   const pids = new Set<number>();
-  let busy = snapshot.busy.length > 0 || snapshot.details.length > 0;
+  const savedChildren = bound.children ?? [], observedChildren = snapshot.children ?? [];
+  requireProof(new Set(savedChildren.map(child => child.pid)).size === savedChildren.length &&
+    new Set(observedChildren.map(child => child.pid)).size === observedChildren.length);
+  const children = observedChildren.map(child => {
+    const pin = savedChildren.find(saved => saved.pid === child.pid);
+    requireProof(pin && roster.sessions.some(row => row.home.sessionId === pin.session) && !stopped.has(pin.session));
+    const identified = identifyPiChild(child, pin);
+    requireProof(identified);
+    return identified;
+  });
+  let busy = snapshot.busy.length !== snapshot.details.length;
+  for (const [index, detail] of snapshot.details.entries()) {
+    const activity = snapshot.busy[index];
+    if (!activity || activity.kind !== detail.kind || activity.session !== detail.session || activity.ageMs !== detail.ageMs ||
+        detail.kind !== 'child' || !children.some(child => child.session === detail.session && child.pid === detail.pid && child.birth === detail.birth)) busy = true;
+  }
   for (const saved of roster.sessions) {
     const { sessionId: session, owner } = saved.home;
     requireProof(owner && !pids.has(owner.pid) && !seen.has(session) && saved.boot === boot && saved.uid === uid);
@@ -173,6 +226,7 @@ function readOwners(snapshot: StrictSnapshot, bound: Bound, stopped: ReadonlySet
     if (turn.active || turn.renewedAt <= fence.startedAt || at - turn.renewedAt > 2 * renewalInterval) busy = true;
     owners.push({ session, seq: turn.seq, since: turn.since, renewedAt: turn.renewedAt });
   }
+  requireProof(children.every(child => !pids.has(child.pid)));
   for (const broker of brokers) {
     requireProof(!pids.has(broker.pid) && broker.clients.length && new Set(broker.clients).size === broker.clients.length &&
       broker.clients.every(id => seen.has(id) && !stopped.has(id)));
@@ -183,7 +237,7 @@ function readOwners(snapshot: StrictSnapshot, bound: Bound, stopped: ReadonlySet
   requireProof(snapshot.holders.every(holder => related(holder.pid, holder.birth)) &&
     snapshot.auxiliaries.every(aux => aux.uid === uid && aux.kind === 'broker' && brokers.some(broker => broker.pid === aux.pid && broker.birth === aux.birth)));
   if (!rows.length) requireProof(!brokers.length && !snapshot.holders.length && !snapshot.auxiliaries.length);
-  return busy ? null : { at, owners, coverage, brokers };
+  return busy ? null : { at, owners, coverage, brokers, children };
 }
 
 function continuous(before: Reading, after: Reading, pair: boolean) {
@@ -205,7 +259,11 @@ function validRef(value: unknown): value is Ref {
     digest(value.from.action) && typeof value.from.run === 'string' && value.from.slot === 'act';
 }
 function validReading(value: unknown): value is Reading {
-  return fields(value, 'at brokers coverage owners') && integer(value.at) && digest(value.coverage) &&
+  return fields(value, 'at brokers children coverage owners') && integer(value.at) && digest(value.coverage) &&
+    Array.isArray(value.children) && new Set(value.children.map(child => child?.pid)).size === value.children.length &&
+    value.children.every(child => fields(child, 'argv0 argvPrefix birth kind pid session') &&
+      !!identifyPiChild({ session: child.session as string, pid: child.pid as number, birth: child.birth as string,
+        argv: [child.argv0 as string, ...(Array.isArray(child.argvPrefix) ? child.argvPrefix : [])] }, child as unknown as KnownPiChild)) &&
     Array.isArray(value.brokers) && value.brokers.every(broker => fields(broker, 'birth clients pid') && integer(broker.pid) &&
       typeof broker.birth === 'string' && Array.isArray(broker.clients) && broker.clients.every((id: unknown) => typeof id === 'string')) &&
     Array.isArray(value.owners) && value.owners.every(owner => fields(owner, 'renewedAt seq session since') &&
@@ -255,7 +313,7 @@ async function open(p: FencePorts, site: Site, q: Request, step: 'pause' | 'stop
     return proof;
   });
   const binding = hash({ run: q.run, machine: site.machine, spec: q.specSha256, worker: q.workerSha256, inputs,
-    inventory: b.inventory.digest, route: b.route, shimAction: legacy.action });
+    inventory: b.inventory.digest, route: b.route, shimAction: legacy.action, children: b.children ?? [] });
   const at = { run: q.run, action: q.action, slot: nonce === undefined ? 'act' : `observe-${nonce.replaceAll('-', '')}` };
   let latest: {evidence:Evidence;artifact:Artifact}|undefined;
   let sampledGeneration:number|undefined;
@@ -281,6 +339,11 @@ async function open(p: FencePorts, site: Site, q: Request, step: 'pause' | 'stop
     used.add(checkAt.slot);
     const snapshot = await p.snapshot(site, roster.sessions, b.inventory, b.io);
     const reading = readOwners(snapshot, b, stopped, fence, io.now());
+    if (reading) for (const child of b.children ?? []) {
+      if (stopped.has(child.session) || reading.children.some(current => current.pid === child.pid)) continue;
+      const current = await io.probe(child.pid);
+      requireProof(current.kind === 'absent' || current.kind === 'live' && current.startIdentity !== child.birth);
+    }
     sampledGeneration=fence.generation;
     jobs=structuredClone(snapshot.jobs);
     requireMigrationRestarters(await p.check(site, external, journal, b.route, checkAt));
@@ -349,12 +412,30 @@ async function open(p: FencePorts, site: Site, q: Request, step: 'pause' | 'stop
   const halt = async () => {
     const stopped = new Set(previous);
     let active: Session | undefined;
+    let sent: { children: KnownPiChild[]; until: number } | undefined;
     const verify = async (row: Session) => {
       await b.cohort();
-      const { fence } = await refresh(stopped);
+      const result = await refresh(stopped);
       await io.permit(row, stopped);
-      deadline(fence, io.now());
-      return fence;
+      deadline(result.fence, io.now());
+      return result;
+    };
+    const waitForChildren = async () => {
+      requireProof(sent);
+      for (;;) {
+        let alive = false;
+        for (const child of sent.children) {
+          requireProof(io.now() < sent.until);
+          const current = await io.probe(child.pid);
+          requireProof(current.kind !== 'unknown');
+          if (current.kind === 'live' && current.startIdentity === child.birth) alive = true;
+        }
+        if (!alive) return;
+        const now = io.now();
+        requireProof(now < sent.until);
+        await io.wait(Math.min(100, sent.until - now));
+        requireProof(io.now() > now);
+      }
     };
     await b.cohort();
     await refresh(stopped);
@@ -371,7 +452,8 @@ async function open(p: FencePorts, site: Site, q: Request, step: 'pause' | 'stop
         await verify(row);
         await io.intent(row, async () => {
           active = row;
-          try { await work(); } finally { active = undefined; }
+          sent = undefined;
+          try { await work(); await waitForChildren(); } finally { active = undefined; }
         });
         requireProof(await io.released(row));
         stopped.add(row.home.sessionId);
@@ -380,11 +462,15 @@ async function open(p: FencePorts, site: Site, q: Request, step: 'pause' | 'stop
       async signal(pid, signal) {
         const owner = active?.home.owner;
         requireProof(active && owner && owner.pid === pid && signal === 'SIGTERM');
-        const fence = await verify(active);
-        requireProof(!(await io.tree(pid)).descendants.length);
+        const { fence, reading } = await verify(active);
+        const children = reading.children.filter(child => child.session === active!.home.sessionId);
+        const tree = (await io.tree(pid)).descendants;
+        requireProof(!sent && tree.length === children.length && new Set(tree.map(child => child.pid)).size === tree.length &&
+          tree.every(child => child.ancestryVerified !== false && children.some(pin => pin.pid === child.pid && pin.birth === child.startIdentity)));
         const current = await io.probe(pid);
         requireProof(current.kind === 'live' && current.pi && current.startIdentity === owner.birth);
         deadline(fence, io.now());
+        sent = { children, until: Math.min(io.now() + 15000, fence.startedAt + drainBudget) };
         active = undefined;
         await io.signal(pid, 'SIGTERM');
       },

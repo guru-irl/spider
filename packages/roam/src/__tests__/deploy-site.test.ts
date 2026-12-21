@@ -2,12 +2,20 @@ import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { expect, onTestFinished, test } from "vitest";
+import { expect, onTestFinished, test, vi } from "vitest";
 import { deployFakes, fixtureBuild } from "./deploy-fakes";
 import { actionId, canonicalJson, encodeReceipt, encodeRequest, type Artifact, type Phase, type Request, type Session, type WireReceipt } from "../deploy-wire";
 import { workerPins, type FleetRun, type FleetSpec } from "../fleet-record";
 import { pinReadback, captureReadback, privateBytes } from "../fleet-observe";
-import { bindSitePorts, productionProviders, providers, providerInputs, type ProductionProviderDependencies, type ProviderPorts, deploySite, planSite, readSiteRecord, stageOwner, cleanupStage, type SiteRecord, type SitePorts, type SitePins } from "../deploy-site";
+import { bindSitePorts, productionProviders, providers, providerInputs, requireColdBeforeBackup, type ProductionProviderDependencies, type ProviderPorts, deploySite, planSite, readSiteRecord, stageOwner, cleanupStage, type SiteRecord, type SitePorts, type SitePins } from "../deploy-site";
+import type { SiteFenceIO } from "../deploy-ledger-site-evidence";
+import type { MigrationState } from "../fleet-migration";
+
+const fixedCold = vi.hoisted(() => vi.fn<(site: unknown, at: { slot: string }) => Promise<unknown>>());
+vi.mock("../deploy-ledger-site-evidence", async importOriginal => {
+  const real = await importOriginal<typeof import("../deploy-ledger-site-evidence")>();
+  return { ...real, productionSiteFence: () => ({ cold: fixedCold }) };
+});
 import { parseInstallActionInputs } from "../deploy-install";
 import { nextActions } from "../fleet-order";
 import { resumeProvider, finishProvider } from "../deploy-restore";
@@ -21,7 +29,7 @@ function put(file: string, data: Buffer) {
   mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
   writeFileSync(file, data, { flag: "wx", mode: 0o600 });
 }
-function fixture(trial = false, second?: string) {
+function fixture(trial = false, second?: string | string[], mode: "trial" | "apply" = "trial") {
   const fake = deployFakes(), machine = fake.site.machine, id = randomUUID(), session = randomUUID();
   const root = mkdtempSync(join(realpathSync(tmpdir()), "site-"));
   onTestFinished(() => rmSync(root, { recursive: true, force: true }));
@@ -57,9 +65,10 @@ function fixture(trial = false, second?: string) {
   if (trial) {
     const machines = [machine, ...Array.from({ length: 7 }, () => randomUUID())];
     const rows = Object.fromEntries(machines.map(m => [m, d]));
-    ports.cut = { id: "ledger-v15", mode: "trial", attempt: id, approval: d, scope: d, release: d,
+    ports.cut = { id: "ledger-v15", mode, attempt: id, approval: d, scope: d, release: d,
       old: rows, helper: d, policy: d, window: { start: 0, end: 5000 }, environment: "isolated" };
-    if (second) spec.homes = [saved.home, { ...saved.home, sessionId: second, role: "ordinary", owner: { pid: 2, birth: "live" } }];
+    if (second) spec.homes = [saved.home, ...(Array.isArray(second) ? second : [second]).map((sessionId, index) =>
+      ({ ...saved.home, sessionId, role: "ordinary" as const, owner: { pid: index + 2, birth: `live-${index}` } }))];
     run.spec = { ...spec, schema: 15, version: 3, machines, ...workerPins(id, rows), settings: rows, cut: ports.cut,
       cutPin: { attempt: id, sha256: d, bytes: 1 }, generations: Object.fromEntries(machines.map(m => [m, 6])) };
     run.specSha256 = hash(bytes(run.spec));
@@ -69,8 +78,8 @@ function fixture(trial = false, second?: string) {
   function request(step: Phase, sid?: string): Request {
     return { version: 1, run: id, action: action(step).operationId, parent: id, target: machine, ordinal: 0, revision: 1, intentAt: 1, step, verb: step, role: "act", nonce: randomUUID(), specSha256: run.specSha256, workerSha256: d, inputsSha256: null, input: ref("spec.json", bytes(run.spec)), ...(sid ? { session: sid } : {}) };
   }
-  async function capture(step: Phase, values: Record<string, unknown>, sid?: string, hold = false) {
-    const q = request(step, sid), artifacts: Artifact[] = [];
+  async function capture(step: Phase, values: Record<string, unknown>, sid?: string, hold = false, ordinal = 0) {
+    const q = { ...request(step, sid), ordinal, revision: ordinal + 1, action: actionId(id, machine, step, run.specSha256, ordinal) }, artifacts: Artifact[] = [];
     for (const [name, value] of Object.entries(values)) {
       const data = bytes(value);
       artifacts.push(ref(name, data));
@@ -95,7 +104,7 @@ function fixture(trial = false, second?: string) {
     if (hold) { expect(outcome).toBe("hold"); return; }
     expect(outcome).toBeUndefined();
     expect(existsSync(join(directory, `${q.action}.${slot}.results`, artifact.name))).toBe(true);
-    run.targets[0].history = [...run.targets[0].history, { intent, intentAt: 1, revision: 1, ordinal: 0, nonce: q.nonce, result }];
+    run.targets[0].history = [...run.targets[0].history, { intent, intentAt: 1, revision: q.revision, ordinal, nonce: q.nonce, result }];
   }
   return {
     site, id, session, machine, run, record, ports, pipeline, pins, action, request, capture, selected,
@@ -136,6 +145,7 @@ test("the production stop binding authenticates the original pause input", async
     return {artifact:ref(name,data),from};
   };
   const pause=f.request("pause"), stop=f.request("stop");
+  put(join(f.run.directory,stop.action,"in/spec.json"),bytes(f.run.spec));
   const inputs={roster:origin("roster.json"),external:origin("external.json"),writers:origin("writers.json"),
     proof:origin("pause-proof.json"),stage:origin("proof.json"),pauseAction:pause.action};
   const document=bytes(inputs), inputSha256=hash(document), pauseGrant={...pause,inputsSha256:inputSha256}, stopGrant={...stop,inputsSha256:inputSha256};
@@ -152,6 +162,23 @@ test("the production stop binding authenticates the original pause input", async
   expect(reached).toBe(1);
   await expect(Promise.resolve().then(()=>provider.act(f.site,{...stopGrant,workerSha256:"f".repeat(64)}))).rejects.toThrow();
   expect(reached).toBe(1);
+});
+
+test("production refuses an apply stop instead of using the compatible drain", async () => {
+  const f = fixture(true, undefined, "apply"), q = f.request("stop", f.session);
+  put(join(f.run.directory, q.action, "in/spec.json"), bytes(f.run.spec));
+  let reached = 0;
+  const unavailable = async () => { throw Error("unexpected adapter"); };
+  const deps: ProductionProviderDependencies = {
+    install: {box:{} as ProductionProviderDependencies["install"]["box"],mac:{} as ProductionProviderDependencies["install"]["mac"],
+      verification:{verifyLaunchBinding:unavailable,offline:unavailable,native:unavailable}},
+    pause(){reached++;throw Error("compatible drain");},restart:{} as ProductionProviderDependencies["restart"],health:{inspect:unavailable,sync:unavailable},
+    async finalAdoption(){return {ok:false,reason:"unavailable"};},
+  };
+  deps.migrationCold = async () => { reached++; throw Error("unexpected cold"); };
+  deps.migrationStop = { ...deployFakes().provider, async act() { reached++; throw Error("unexpected migration stop"); } };
+  await expect(productionProviders(deps).get("stop")!.act(f.site, q)).rejects.toThrow("migration-stop-unavailable");
+  expect(reached).toBe(0);
 });
 
 test("pin the exact document before upload; refuse a missing or changed grant digest", async () => {
@@ -391,11 +418,14 @@ test("migration plans never downgrade installation or successor evidence to comp
 });
 
 test.each([true, false])("a migration stop needs fresh strict evidence, restarters safe: %s", async safe => {
-  const f = fixture(), { ports } = boundProviders(f), q = f.request("stop");
+  const f = fixture(), { ports } = boundProviders(f), q = f.request("stop", f.session);
   const roster = bytes({ sessions: f.record.sessions, jobs: [], external: f.record.external.artifact, writers: f.record.writers.artifact, busy: [] });
   f.record.roster.artifact = ref("roster.json", roster);
   put(join(f.run.directory, f.record.roster.from.action, "act/roster.json"), roster);
   ports.assertQuiet = async () => { throw Error("compatible"); };
+  ports.migrationStop = { ...ports.stopProvider, async act(site, request) {
+    return { ...await ports.stopProvider.act(site, request), artifacts: [ref("ledger-cold.json", bytes({kind:"cold"}))] };
+  } };
   ports.migrationCold = async (site, at) => {
     expect(site).toEqual(f.site);
     expect(at).toEqual({ run: f.id, action: q.action, slot: "act" });
@@ -406,8 +436,94 @@ test.each([true, false])("a migration stop needs fresh strict evidence, restarte
     };
   };
   const result = providers(ports).get("stop")!.act(f.site, q);
-  if (safe) await expect(result).resolves.toMatchObject({ artifacts: [f.record.census!.artifact] });
+  if (safe) await expect(result).resolves.toMatchObject({ artifacts: [{ name: "ledger-cold.json" }, f.record.census!.artifact] });
   else await expect(result).rejects.toThrow("migration-restarters-required");
+});
+
+test("apply stops three sessions independently and checks cold only on the last", async () => {
+  const f = fixture(true, undefined, "apply"), { ports } = boundProviders(f);
+  const sessions = [f.record.sessions[0], ...[2, 3].map(pid => ({ ...f.record.sessions[0],
+    home: { ...f.record.sessions[0].home, sessionId: randomUUID(), role: "ordinary" as const, owner: { pid, birth: `b${pid}` } } }))];
+  f.record.sessions = sessions;
+  const roster = bytes({ sessions, jobs: [], external: f.record.external.artifact, writers: f.record.writers.artifact, busy: [] });
+  f.record.roster.artifact = ref("roster.json", roster);
+  put(join(f.run.directory, f.record.roster.from.action, "act/roster.json"), roster);
+  const stopped = new Set<string>(); let coldCalls = 0;
+  const migrationStop = { ...ports.stopProvider, async act(_site: typeof f.site, q: Request) {
+    stopped.add(q.session!);
+    const live = sessions.filter(s => !stopped.has(s.home.sessionId));
+    const name = live.length ? "ledger-live.json" : "ledger-cold.json";
+    const data = bytes(live.length ? { kind: "live", reading: { owners: live.map(s => ({ session: s.home.sessionId })) } } : { kind: "cold" });
+    put(join(f.run.directory, q.action, "act", name), data);
+    return { ...ref("claim.json", bytes({})), artifacts: [ref(name, data)] };
+  } };
+  Object.assign(ports, { migrationStop });
+  ports.migrationCold = async () => {
+    coldCalls++;
+    return { census: { strictness: "migration", homes: sessions.map(s => ({ ...s.home, owner: null })), writers: f.record.census!.artifact,
+      unknown: 0, valid: true, busy: [], turns: [] }, restarters: { strictness: "migration", ok: true } };
+  };
+  const stop = providers(ports).get("stop")!;
+  for (const [index, session] of sessions.entries()) {
+    const q = { ...f.request("stop", session.home.sessionId), action: hash(`stop-${index}`) };
+    const result = await stop.act(f.site, q);
+    expect(result.artifacts?.map(a => a.name)).toContain(index < 2 ? "ledger-live.json" : f.record.census!.artifact.name);
+    expect(coldCalls).toBe(index < 2 ? 0 : 1);
+  }
+  expect([...stopped]).toEqual(sessions.map(s => s.home.sessionId));
+});
+
+test("migration stop refuses a missing bound provider and an incorrect live-owner list", async () => {
+  const f = fixture(), { ports } = boundProviders(f), q = f.request("stop", f.session);
+  let compatibleStops = 0, coldCalls = 0;
+  ports.stopProvider = { ...ports.stopProvider, async act() { compatibleStops++; throw Error("compatible stop used"); } };
+  ports.migrationCold = async () => { coldCalls++; throw Error("cold used"); };
+  await expect(providers(ports).get("stop")!.act(f.site, q)).rejects.toThrow();
+  expect(compatibleStops).toBe(0);
+  const roster = bytes({ sessions: f.record.sessions, jobs: [], external: f.record.external.artifact, writers: f.record.writers.artifact, busy: [] });
+  f.record.roster.artifact = ref("roster.json", roster);
+  put(join(f.run.directory, f.record.roster.from.action, "act/roster.json"), roster);
+  ports.migrationStop = { ...ports.stopProvider, async act() {
+    const data = bytes({kind:"live",reading:{owners:[{session:f.session}]}});
+    put(join(f.run.directory, q.action, "act/ledger-live.json"), data);
+    return { ...ref("claim.json", bytes({})), artifacts: [ref("ledger-live.json",data)] };
+  } };
+  await expect(providers(ports).get("stop")!.act(f.site, q)).rejects.toThrow();
+  expect([compatibleStops,coldCalls]).toEqual([0,0]);
+});
+
+test("apply projects each partial stop and the final full census", async () => {
+  const second = randomUUID(), third = randomUUID(), f = fixture(true, [second, third], "apply");
+  const [first, next, last] = f.run.spec.homes;
+  await f.capture("stop", {"ledger-live.json":{kind:"live",reading:{owners:[{session:next.sessionId},{session:last.sessionId}]}}},first.sessionId);
+  await f.capture("stop", {"ledger-live.json":{kind:"live",reading:{owners:[{session:last.sessionId}]}}},next.sessionId,false,1);
+  const final = {version:1,strictness:"migration",unknown:0,busy:[],tiedBrokers:[],homes:f.run.spec.homes.map(home=>({...home,owner:null})),
+    final:f.run.spec.homes.map(home=>({session:home.sessionId}))};
+  await f.capture("stop", {"census-1234567890abcdef.json":final},last.sessionId,false,2);
+  expect(f.run.targets[0].history.map(entry=>entry.result?.kind)).toEqual(["success","success","success"]);
+});
+
+test("backup checks the fixed fence as well as the installer port", async () => {
+  const f = fixture(), at = { run: f.id, action: hash("backup"), slot: "act" };
+  const cold = { census: { strictness: "migration" as const, homes: [], writers: f.record.census!.artifact,
+    unknown: 0, valid: true, busy: [], turns: [] }, restarters: { strictness: "migration" as const, ok: true as const } };
+  let serial = 0;
+  const fence = { readback: async () => ({ ...at, slot: `observe-${String(++serial).padStart(32, "0")}` }) } as unknown as SiteFenceIO;
+  const state = {} as MigrationState, route = { socket: "/socket", coreId: "core" };
+  let extra = 0;
+  const port = async () => { extra++; return cold; };
+  fixedCold.mockReset().mockResolvedValue(cold);
+  await expect(requireColdBeforeBackup(state, f.site, route, fence, at, port)).resolves.toEqual(cold);
+  expect(extra).toBe(1);
+  expect(fixedCold).toHaveBeenCalledTimes(2);
+  expect(fixedCold.mock.calls.map(call => call[1].slot)).toEqual([`observe-${"1".padStart(32, "0")}`, `observe-${"2".padStart(32, "0")}`]);
+  fixedCold.mockReset().mockResolvedValue({ ...cold, census: { ...cold.census, unknown: 1 } });
+  await expect(requireColdBeforeBackup(state, f.site, route, fence, at, port)).rejects.toThrow();
+  expect(extra).toBe(1);
+  fixedCold.mockReset().mockResolvedValue(cold);
+  await expect(requireColdBeforeBackup(state, f.site, route, fence, at, async () => ({ ...cold, restarters: { strictness: "migration", ok: false, reason: "unsafe" } }))).rejects.toThrow();
+  fixedCold.mockReset().mockResolvedValueOnce(cold).mockResolvedValueOnce({ ...cold, census: { ...cold.census, unknown: 1 } });
+  await expect(requireColdBeforeBackup(state, f.site, route, fence, at, port)).rejects.toThrow();
 });
 
 test("migration publication recognizes a verified peer before any restart", async () => {

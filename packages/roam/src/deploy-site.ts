@@ -26,6 +26,32 @@ import { parsePauseInputs, pauseProvider, stopProvider, withPauseInputs } from "
 import { assertQuiet } from "./deploy-roster";
 import { parseReplacements } from "./deploy-replacements";
 import { resumeProvider, finishProvider } from "./deploy-restore";
+import { productionSiteFence, type SiteFenceIO } from "./deploy-ledger-site-evidence";
+import type { MigrationState } from "./fleet-migration";
+
+/** The installer check supplements, never replaces, the closed-fence check. */
+export async function requireColdBeforeBackup(state: MigrationState, site: Site, route: PinnedCoreRoute,
+  fence: SiteFenceIO, at: Ref["from"], port: Cold): ReturnType<Cold> {
+  const seal = canonicalJson({ site, route, at });
+  const fixed = productionSiteFence(state, site, route, fence);
+  const used = new Set([at.slot]);
+  const read = async () => {
+    const fresh = await fence.readback(at);
+    check(fresh.run === at.run && fresh.action === at.action && /^observe-[a-f0-9]{32}$/.test(fresh.slot) && !used.has(fresh.slot));
+    used.add(fresh.slot);
+    const proof = await fixed.cold(site, fresh);
+    requireMigrationQuiet(proof.census);
+    requireMigrationRestarters(proof.restarters);
+    check(canonicalJson({ site, route, at }) === seal);
+    return proof;
+  };
+  await read();
+  const supplemental = await port(site, at);
+  requireMigrationQuiet(supplemental.census);
+  requireMigrationRestarters(supplemental.restarters);
+  check(canonicalJson({ site, route, at }) === seal);
+  return read();
+}
 
 export type Ref = Stage["manifest"];
 type Pin = Stage["node"];
@@ -693,10 +719,12 @@ export type ProductionProviderDependencies = {
   health: import("./deploy-health").HealthDependencies;
   finalAdoption(site: Site, q: Request): Promise<Check>;
   migrationCold?: Cold;
+  /** Journal-bound per-session migration stop; never substitute the compatible drain. */
+  migrationStop?: Provider;
 };
 export function productionProviders(deps: ProductionProviderDependencies): ReadonlyMap<Phase, Provider> {
   const verifier = createProductionInstalledVerifier(deps.install.verification).verifyProvider;
-  return providers({
+  const registry = new Map(providers({
     preflightProvider, pauseProvider, stopProvider, withPauseInputs,
     pauseBindings(site, q) {
       let pause = q;
@@ -715,13 +743,29 @@ export function productionProviders(deps: ProductionProviderDependencies): Reado
     restartProvider, restartPorts: { ...deps.restart, readInputs },
     healthProvider: createProductionHealthProvider(deps.health), adoptionProvider, emptyRestart: adoptionProvider,
     resumeProvider, finishProvider, finalAdoption: deps.finalAdoption,
-    readInputs, parsePauseInputs, assertQuiet, parseRestartInputs, restartArtifacts, migrationCold: deps.migrationCold,
+    readInputs, parsePauseInputs, assertQuiet, parseRestartInputs, restartArtifacts, migrationCold: deps.migrationCold, migrationStop: deps.migrationStop,
+  }));
+  const stop = registry.get("stop")!;
+  const compatible = (site: Site, q: Request) => {
+    check(q.target === site.machine && q.input.name === "spec.json" && q.input.sha256 === q.specSha256);
+    const data = privateBytes(artifactPath(site, q.run, q.action, "in", q.input.name), limit);
+    check(data.length === q.input.bytes && hash(data) === q.specSha256);
+    const spec = strictFleetJson(data) as { version?: unknown };
+    check(data.equals(json(spec)));
+    if (spec.version === 3) throw Error("migration-stop-unavailable");
+    check(spec.version === 2);
+  };
+  registry.set("stop", {
+    async act(site, q) { compatible(site, q); return stop.act(site, q); },
+    async observe(site, q, nonce) { compatible(site, q); return stop.observe(site, q, nonce); },
   });
+  return registry;
 }
 
 export type ReadInputs = <T>(site: Site, q: Request, parse: (value: unknown) => T) => T;
 export type ProviderPorts<P, R> = {
   migrationCold?: Cold;
+  migrationStop?: Provider;
   withPauseInputs<T>(ports: P, work: () => Promise<T>): Promise<T>;
   pauseBindings(site: Site, q: Request): P;
   restartProvider(ports: R): Provider;
@@ -762,33 +806,61 @@ export function providers<P, R>(ports: ProviderPorts<P, R>): ReadonlyMap<Phase, 
     check(typeof provider?.act === "function" && typeof provider.observe === "function");
   }
   const fenced = (provider: Provider): Provider => ({
-    act: (site, q) => ports.withPauseInputs(ports.pauseBindings(site, q), async () => {
-      const claim = await provider.act(site, q);
-      if (q.step === "pause") {
-        const name = "journal.json", data = privateBytes(artifactPath(site, q.run, q.action, "act", name), limit);
-        return { ...claim, artifacts: [...(claim.artifacts ?? []), { name, bytes: data.length, sha256: hash(data) }] };
-      }
-      // Stop can produce intermediate samples. Return one explicit post-stop census.
-      const { roster, writers, external } = ports.readInputs(site, q, ports.parsePauseInputs);
-      const { from, artifact } = roster;
-      check(from.run === q.run && artifact.name === "roster.json");
-      const data = privateBytes(artifactPath(site, q.run, from.action, from.slot, artifact.name), limit);
-      check(data.length === artifact.bytes && hash(data) === artifact.sha256);
-      const saved = strictFleetJson(data) as Roster;
-      check(same(saved.external, external.artifact) && same(saved.writers, writers.artifact));
-      const at = { run: q.run, action: q.action, slot: "act" };
-      if (ports.migrationCold) {
-        const { census, restarters } = await ports.migrationCold(site, at);
-        requireMigrationQuiet(census);
-        requireMigrationRestarters(restarters);
-        check(census.homes.length === saved.sessions.length && saved.sessions.every(s => census.homes.some(h => same(h, { ...s.home, owner: null }))));
-        return { ...claim, artifacts: [...(claim.artifacts ?? []), census.writers] };
-      }
-      const quiet = await ports.assertQuiet(site, saved, { external: external.from, writers: writers.from }, at, "compatible");
-      check(quiet.strictness === "compatible");
-      return { ...claim, artifacts: [...(claim.artifacts ?? []), quiet.writers] };
-    }),
-    observe: (site, q, nonce) => ports.withPauseInputs(ports.pauseBindings(site, q), () => provider.observe(site, q, nonce)),
+    act: async (site, q) => {
+      const migration = q.step === "stop" && !!ports.migrationCold;
+      const chosen = migration ? ports.migrationStop : provider;
+      check(chosen);
+      const act = async () => {
+        const claim = await chosen.act(site, q);
+        if (q.step === "pause") {
+          const name = "journal.json", data = privateBytes(artifactPath(site, q.run, q.action, "act", name), limit);
+          return { ...claim, artifacts: [...(claim.artifacts ?? []), { name, bytes: data.length, sha256: hash(data) }] };
+        }
+        // Stop can produce intermediate samples. Return one explicit post-stop census.
+        const { roster, writers, external } = ports.readInputs(site, q, ports.parsePauseInputs);
+        const { from, artifact } = roster;
+        check(from.run === q.run && artifact.name === "roster.json");
+        const data = privateBytes(artifactPath(site, q.run, from.action, from.slot, artifact.name), limit);
+        check(data.length === artifact.bytes && hash(data) === artifact.sha256);
+        const saved = strictFleetJson(data) as Roster;
+        check(same(saved.external, external.artifact) && same(saved.writers, writers.artifact));
+        const at = { run: q.run, action: q.action, slot: "act" };
+        if (ports.migrationCold) {
+          check(new Set(saved.sessions.map(row => row.home.sessionId)).size === saved.sessions.length &&
+            (saved.sessions.length ? !!q.session && saved.sessions.some(row => row.home.sessionId === q.session) : !q.session));
+          const live = (claim.artifacts ?? []).filter(a => a.name === "ledger-live.json");
+          const cold = (claim.artifacts ?? []).filter(a => a.name === "ledger-cold.json");
+          check(live.length <= 1 && cold.length <= 1 && !(live.length && cold.length));
+          if (live.length) {
+            check(q.session && !cold.length);
+            const bytes = privateBytes(artifactPath(site, q.run, q.action, "act", live[0].name), limit);
+            check(bytes.length === live[0].bytes && hash(bytes) === live[0].sha256);
+            const evidence = strictFleetJson(bytes) as { kind: string; reading: { owners: { session: string }[] } };
+            check(evidence.kind === "live" && Array.isArray(evidence.reading?.owners));
+            const ids = evidence.reading.owners.map(owner => owner.session);
+            check(ids.length > 0 && ids.length < saved.sessions.length && new Set(ids).size === ids.length &&
+              !ids.includes(q.session) && ids.every(id => saved.sessions.some(row => row.home.sessionId === id)));
+            return claim;
+          }
+          if (q.session) check(cold.length === 1);
+          const { census, restarters } = await ports.migrationCold(site, at);
+          requireMigrationQuiet(census);
+          requireMigrationRestarters(restarters);
+          check(census.homes.length === saved.sessions.length && saved.sessions.every(s => census.homes.some(h => same(h, { ...s.home, owner: null }))));
+          return { ...claim, artifacts: [...(claim.artifacts ?? []), census.writers] };
+        }
+        const quiet = await ports.assertQuiet(site, saved, { external: external.from, writers: writers.from }, at, "compatible");
+        check(quiet.strictness === "compatible");
+        return { ...claim, artifacts: [...(claim.artifacts ?? []), quiet.writers] };
+      };
+      return migration ? act() : ports.withPauseInputs(ports.pauseBindings(site, q), act);
+    },
+    observe: async (site, q, nonce) => {
+      const migration = q.step === "stop" && !!ports.migrationCold;
+      const chosen = migration ? ports.migrationStop : provider;
+      check(chosen);
+      return migration ? chosen.observe(site, q, nonce) : ports.withPauseInputs(ports.pauseBindings(site, q), () => chosen.observe(site, q, nonce));
+    },
   });
   const restart: Provider = {
     async act(site, q) {

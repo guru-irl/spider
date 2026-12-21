@@ -5,8 +5,9 @@ import { join } from 'node:path';
 import type { SessionId, TerminalAddress } from '@spider/herdr/contracts';
 import { afterEach, expect, it, vi } from 'vitest';
 import { deployFakes } from './deploy-fakes';
+import { drainRoster } from '../deploy-drain';
 import { type Artifact, type Request, type Session } from '../deploy-wire';
-import { journalFenceProviders, refreshStopPermit, migrationPause, checkStopSet, type FencePorts, type StopDriver } from '../deploy-ledger-pause';
+import { journalFenceProviders, refreshStopPermit, migrationPause, checkStopSet, identifyPiChild, type FencePorts, type StopDriver, type KnownPiChild } from '../deploy-ledger-pause';
 
 const digest = (text: string) => createHash('sha256').update(text).digest('hex');
 const id = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
@@ -54,8 +55,10 @@ function fleet(size = 1, { empty = false, scriptedPeers = false } = {}) {
       ordinal: 0, revision: 1, specSha256: digest('spec'), workerSha256: digest('worker'), input: artifact('spec.json'), inputsSha256: digest('inputs'),
       step: 'pause', verb: 'pause', intentAt: clock.now() };
     const stop: Request = { ...q, ...(empty ? {} : {session}), action: digest('stop'+machine), step: 'stop', verb: 'stop' };
+    const children: { session:string; pid:number; birth:string; kind:'broker'|'subagent'; argv0:string; argvPrefix:string[] }[] = [];
     const state = { transaction: false, login: false, startedAt: 0, timer: false, busy: false, unknown: false, frozen: false, detached: false,
-      alive: true, replace: false, lateChild: false, newShell: false, shell: false, guarded: true, markerCrash: false, coldUnknown: false,
+      alive: true, childLive: false, childOutlives: false, childWaits: 0, childExitAfterWait: 0, childArgvChanged: false, childMissingCensus: false,
+      replace: false, lateChild: false, newShell: false, shell: false, guarded: true, markerCrash: false, coldUnknown: false,
       seq: 1, generation: 1, closes: 0, refreshes: 0, coldReads: 0, journal: false, legacy: false, compatible: false };
     if (empty) state.alive = false;
     let pin: Artifact | undefined;
@@ -99,8 +102,14 @@ function fleet(size = 1, { empty = false, scriptedPeers = false } = {}) {
         terminal: { id: row.terminal, address: 'a', core: row.core, createdAt: 1, pid: state.shell ? owner.pid : 12,
           birth: state.newShell ? 'replaced' : 'sh', cwd: row.cwd, members: [owner] },
       }] : [], jobs: [], unknown: state.detached ? 1 : 0,
-        busy: state.transaction ? [{ session, kind: 'write', ageMs: 0 }] : [], details: [], auxiliaries: [], holders: [],
-        absent: state.alive || empty ? [] : [owner], brokers: [], coverage: digest('coverage') }),
+        busy: state.transaction ? [{ session, kind: 'write', ageMs: 0 }] : state.childLive ? children.map(() => ({session,kind:'child' as const,ageMs:0})) : [],
+        details: state.childLive ? children.map(c => ({session,kind:'child' as const,pid:c.pid,birth:c.birth,ageMs:0})) : [],
+        auxiliaries: state.childLive ? children.filter(c => c.kind === 'broker').map(c => ({pid:c.pid,birth:c.birth,uid:row.uid,kind:'broker' as const})) : [], holders: [],
+        absent: state.alive || empty ? [] : [owner],
+        children: state.childLive && !state.childMissingCensus ? children.map(c => ({ session:c.session, pid:c.pid, birth:c.birth,
+          argv:state.childArgvChanged ? [c.argv0,'/unexpected'] : [c.argv0,...c.argvPrefix] })) : [],
+        brokers: state.childLive ? children.filter(c => c.kind === 'broker').map(c => ({ pid:c.pid, birth:c.birth, clients:[session] })) : [],
+        coverage: digest('coverage') }),
       cold: async () => {
         state.coldReads++;
         return { restarters: manager(), census: { homes: empty ? [] : [{ ...row.home, owner: null }], writers: artifact('cold.json'),
@@ -110,7 +119,7 @@ function fleet(size = 1, { empty = false, scriptedPeers = false } = {}) {
       local: {
         parsePauseInputs: () => inputs, revoke,
         authorize: async () => ({
-          stopped: [], proof: inputs.proof, roster: { sessions: empty ? [] : [row], jobs: [], busy: [], external: inputs.external.artifact, writers: inputs.writers.artifact },
+          stopped: [], children, proof: inputs.proof, roster: { sessions: empty ? [] : [row], jobs: [], busy: [], external: inputs.external.artifact, writers: inputs.writers.artifact },
           owners: new Map(empty ? [] : [[session, { terminalPid: 12, terminalBirth: 'sh', executable: '/pi' }]]),
           route: { socket: '/socket', coreId: 'core' },
           inventory: { sources: { version: 1, machine, globalRoot: site.root, projects: [], repos: [], transcriptRoots: [], additional: [] },
@@ -135,12 +144,16 @@ function fleet(size = 1, { empty = false, scriptedPeers = false } = {}) {
               await p.permit(r, new Set([session]));
             }
           },
-          process: { now: clock.now, wait: async ms => clock.advance(ms), tree: async () => ({ descendants: state.lateChild && intents.length ?
-              [{ pid: 107, startIdentity: 'new', command: 'job' }] : [], groups: [] }),
+          process: { now: clock.now, wait: async ms => {
+              clock.advance(ms);
+              if (!state.alive && state.childLive && ++state.childWaits === state.childExitAfterWait) state.childLive = false;
+            }, tree: async () => ({ descendants: state.lateChild && intents.length ?
+              [{ pid: 107, startIdentity: 'new', command: 'job' }] : state.childLive ? children.map(c => ({pid:c.pid,startIdentity:c.birth,command:c.argv0})) : [], groups: [] }),
             released: async () => !state.alive, permit: async () => {},
             intent: async (_, work) => { intents.push(machine); await work(); },
-            probe: async () => ({ kind: 'live', pi: true, startIdentity: state.replace && intents.includes(machine) ? 'other' : owner.birth }),
-            signal: async pid => { signals.push(pid); state.alive = false; },
+            probe: async pid => pid === owner.pid ? (state.alive ? { kind: 'live', pi: true, startIdentity: state.replace && intents.includes(machine) ? 'other' : owner.birth } : {kind:'absent'}) :
+              state.childLive && children.some(c=>c.pid===pid) ? {kind:'live',pi:false,startIdentity:children.find(c=>c.pid===pid)!.birth} : {kind:'absent'},
+            signal: async pid => { signals.push(pid); state.alive = false; if (!state.childOutlives) state.childLive = false; },
           },
         }),
       },
@@ -155,7 +168,7 @@ function fleet(size = 1, { empty = false, scriptedPeers = false } = {}) {
     const pause = async () => { pin = await api.pause.act(site, q); return pin; };
     const halt = (target=stop.session) => api.stop.act(site, target ? {...stop,session:target} : stop);
     const verify = () => observeAction(stop);
-    return { machine, q, site, ports, stop, slot, clock, state, pause, halt, observe, verify, permitFile, coldFile, inputs, pin: () => pin };
+    return { machine, q, site, ports, stop, slot, clock, state, children, pause, halt, observe, verify, permitFile, coldFile, inputs, pin: () => pin };
   });
   function pins() {
     return nodes.flatMap(n => {
@@ -296,6 +309,78 @@ it('does not signal through a new child after the leaf was selected', async () =
   await n.pause(); n.state.lateChild = true;
   await expect(n.halt()).rejects.toThrow();
   expect(f.signals).toEqual([]);
+});
+
+it.each(['broker', 'subagent'] as const)('stops only the Pi and waits for its saved %s child', async kind => {
+  const f = fleet(), n = f.nodes[0];
+  n.children.push({session:n.stop.session!,pid:107,birth:'child-birth',kind,argv0:'/usr/bin/node',
+    argvPrefix:kind === 'broker' ? ['/opt/spider/dist/intercom/broker.mjs'] : ['/opt/pi-coding-agent/dist/cli.js','--mode','rpc']});
+  n.state.childLive = true; n.state.childOutlives = true; n.state.childExitAfterWait = 2;
+  await n.pause();
+  const permit = JSON.parse(readFileSync(n.permitFile,'utf8'));
+  expect(permit.second.children).toEqual(n.children);
+  await n.halt();
+  expect(f.signals).toEqual([32]);
+  expect(n.state.childLive).toBe(false);
+  expect(n.state.childWaits).toBe(2);
+  expect(JSON.parse(readFileSync(n.coldFile,'utf8')).kind).toBe('cold');
+});
+
+it('uses the real drain to wait for the owner and its child without signalling the child', async () => {
+  const f = fleet(), n = f.nodes[0], local = n.ports.local!;
+  const authorize = local.authorize;
+  local.authorize = async (...args) => ({...await authorize(...args),drain:drainRoster});
+  n.children.push({session:n.stop.session!,pid:107,birth:'birth',kind:'broker',argv0:'/usr/bin/node',argvPrefix:['/opt/spider/dist/intercom/broker.mjs']});
+  n.state.childLive = true; n.state.childOutlives = true; n.state.childExitAfterWait = 2;
+  await n.pause();
+  await n.halt();
+  expect(f.signals).toEqual([32]);
+  expect(n.state.childWaits).toBe(2);
+  expect(JSON.parse(readFileSync(n.coldFile,'utf8')).kind).toBe('cold');
+});
+
+it('identifies only the pinned argv prefix, PID, birth and source-derived kind', () => {
+  const broker:KnownPiChild = {session:id(30),pid:107,birth:'birth',kind:'broker',argv0:'/usr/bin/node',argvPrefix:['/opt/spider/dist/intercom/broker.mjs']};
+  const actual = {session:id(30),pid:107,birth:'birth',argv:['/usr/bin/node','/opt/spider/dist/intercom/broker.mjs']};
+  expect(identifyPiChild(actual,broker)).toEqual(broker);
+  expect(identifyPiChild({...actual,birth:'reused'},broker)).toBeNull();
+  expect(identifyPiChild({...actual,argv:['/usr/bin/node','/opt/other/broker.mjs']},broker)).toBeNull();
+  expect(identifyPiChild(actual,{...broker,argv0:'/usr/bin/python3'})).toBeNull();
+  expect(identifyPiChild({...actual,argv:['/usr/bin/node','/tmp/fake.mjs']},{...broker,argvPrefix:['/tmp/fake.mjs']})).toBeNull();
+  const subagent:KnownPiChild = {...broker,kind:'subagent',argvPrefix:['/opt/pi-coding-agent/dist/cli.js','--mode','rpc']};
+  expect(identifyPiChild({...actual,argv:[subagent.argv0,...subagent.argvPrefix,'--session','/session']},subagent)).toEqual(subagent);
+  const worker = readFileSync(new URL('../../../memory/src/embeddings/worker.ts', import.meta.url),'utf8');
+  const watchdog = /const watchdogSource = String\.raw`([\s\S]*?)`;/.exec(worker)![1];
+  const source = /const source = String\.raw`([\s\S]*?)`;/.exec(worker)![1].replace('${JSON.stringify(watchdogSource)}',JSON.stringify(watchdog));
+  const embedding:KnownPiChild = {...broker,kind:'embedding',argvPrefix:['--input-type=commonjs','--eval',source]};
+  expect(identifyPiChild({...actual,argv:[embedding.argv0,...embedding.argvPrefix]},embedding)).toEqual(embedding);
+  expect(identifyPiChild({...actual,argv:[embedding.argv0,...embedding.argvPrefix.slice(0,2),'other source']},embedding)).toBeNull();
+  const impostor = '\n// After IPC closes, discard this worker without waiting for Node teardown.\nother';
+  expect(identifyPiChild({...actual,argv:[embedding.argv0,'--input-type=commonjs','--eval',impostor]},
+    {...embedding,argvPrefix:['--input-type=commonjs','--eval',impostor]})).toBeNull();
+});
+
+it.each(['childArgvChanged', 'childMissingCensus'] as const)('holds on %s before signalling', async fault => {
+  const f = fleet(), n = f.nodes[0];
+  n.children.push({session:n.stop.session!,pid:107,birth:'birth',kind:'broker',argv0:'/usr/bin/node',argvPrefix:['/opt/spider/dist/intercom/broker.mjs']});
+  n.state.childLive = true;
+  await n.pause();
+  n.state[fault] = true;
+  await expect(n.halt()).rejects.toThrow();
+  expect(f.signals).toEqual([]);
+  expect(f.revoked()).toBe(true);
+});
+
+it('holds when a saved descendant outlives the bounded wait', async () => {
+  const f = fleet(), n = f.nodes[0];
+  n.children.push({session:n.stop.session!,pid:107,birth:'child-birth',kind:'broker',argv0:'/usr/bin/node',argvPrefix:['/opt/spider/dist/intercom/broker.mjs']});
+  n.state.childLive = true; n.state.childOutlives = true;
+  await n.pause();
+  await expect(n.halt()).rejects.toThrow();
+  expect(f.signals).toEqual([32]);
+  expect(f.revoked()).toBe(true);
+  expect(n.state.childLive).toBe(true);
+  expect(n.state.coldReads).toBe(0);
 });
 
 it('never upgrades compatible proof or switches the original pause action', async () => {

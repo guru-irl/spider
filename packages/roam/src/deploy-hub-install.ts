@@ -21,7 +21,7 @@ import {privateBytes} from './fleet-observe';
 import {parsePreflightInputs,refreshingPreconditions,type SiteReadiness} from './deploy-preflight';
 import {hubChannel,requireHub,same,digest,encode,type EnrollmentReader,type Machine,type HubChannel} from './deploy-hub-channel';
 import {hubPreparation} from './deploy-hub-preparation';
-import {physicalDelivery} from './deploy-hub-delivery';
+import {conversionSeal,physicalDelivery} from './deploy-hub-delivery';
 import {applyCensus,physicalBindings} from './deploy-hub-bindings';
 import type {MigrationJournal} from './fleet-migration';
 import type {DeployOperation} from './deploy-approve';
@@ -29,7 +29,7 @@ import type {DeployOperation} from './deploy-approve';
 export type HubJoin={
   apply?:{
     pins(owner:OwnerDeployment,machine:Machine):Promise<Omit<SitePins,'stage'|'priorGeneration'|'preflight'>>;
-    conversion(owner:OwnerDeployment,trial:TrialHeader&ComposedTrial,channel:HubChannel):Promise<Omit<import('./deploy-ledger-conversion').ConversionIO,'observe'|'verifyBackupSet'|'verifyRetired'|'ready'> & {ready:Omit<import('./deploy-ledger').ReadyPorts,'activateLoaders'>}>;
+    conversion(owner:OwnerDeployment,trial:TrialHeader&ComposedTrial,channel:HubChannel):Promise<Omit<import('./deploy-ledger-conversion').ConversionIO,'observe'|'verifyBackupSet'|'verifyRetired'|'sealed'|'ready'> & {ready:Omit<import('./deploy-ledger').ReadyPorts,'activateLoaders'>}>;
   };
   /** Each new worker process independently opens its enrolled local authority. */
   site(site:Site,run:string):Omit<SiteBindings,'ports'>;
@@ -182,11 +182,12 @@ export function hubOwner(root:string,ports:HubJoin):TrialOwnerIO {
         async report(run) {requireHub(run.spec.run===spec.run && run.specSha256===log.specSha256,'report-mismatch');},
       };
       const io=spec.cut.mode==='apply' && ports.apply?await ports.apply.conversion(owner,trial,connected):undefined;
-      const conversion=io && {...io,...physicalScan(trial.record,connected),ready:{...io.ready,
+      const hub=owner.sites.get(spec.hub)!.ctx.site;
+      const conversion=io && {...io,...physicalScan(trial.record,connected),sealed:conversionSeal(hub,connected,()=>trial.record.read()),ready:{...io.ready,
         async activateLoaders(){await connected.activateLoaders(await trial.record.read());}}};
-      const preparation=hubPreparation(owner.sites.get(spec.hub)!.ctx.site,connected,owner.retained.scope,()=>trial.record.read());
+      const preparation=hubPreparation(hub,connected,owner.retained.scope,()=>trial.record.read());
       return {services,conversion,plugin:{...plugin,preparation:{...preparation,inputDocument:trialInputDocument(preparation.inputDocument)},
-        delivery:physicalDelivery(connected,spec,owner.sites.get(spec.hub)!.ctx.site,owner.retained.scope.cohort,()=>trial.record.read())},site(member){
+        delivery:physicalDelivery(connected,spec,hub,owner.retained.scope.cohort,()=>trial.record.read())},site(member){
         const approved=pins.get(member.ctx.site.machine);requireHub(approved,'pins-missing');
         return {pins:approved,adapters:plugin.adapters(member)};
       }};

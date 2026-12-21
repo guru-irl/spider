@@ -5,7 +5,7 @@ import {artifactPath} from './deploy-wire';
 import {lstatSync} from 'node:fs';
 import type {HomeProof} from '@spider/db-core/roam/upgrade-contracts';
 import {applyTrial} from './deploy-approve';
-import {confirmPlan,decisionFiles,verifyDecision} from './deploy-apply-decision';
+import {confirmPlan,decisionFiles,spentApply,verifyDecision} from './deploy-apply-decision';
 import type {ComposedSite,OwnerDeployment} from './deploy-compose';
 import {settleDispatchedChild,type Driver,type OwnerMigration} from './deploy-driver';
 import {createLedgerApply,type ApplyPorts,type WriteInputs} from './deploy-ledger-apply';
@@ -21,7 +21,7 @@ import {canonicalJson,strictFleetJson,type DbVerb,type Provider} from './deploy-
 import {migrationOrdinal,type MigrationJournal,type MigrationState} from './fleet-migration';
 import type {DriverJournal} from './fleet-driver-journal';
 
-export type ConversionIO=Pick<ApplyPorts,'observe'|'contain'|'verifyBackupSet'|'verifyRetired'|'authorize'> & {
+export type ConversionIO=Pick<ApplyPorts,'observe'|'contain'|'verifyBackupSet'|'verifyRetired'> & {
   sealed:RepeatPorts['sealed'];
   ready:ReadyPorts;
   providers:ReadonlyMap<DbVerb,Provider>;
@@ -140,7 +140,8 @@ export function bindConversion(root:string,owner:OwnerDeployment,sites:Sites,rec
           const state=await record.read();
           check(parent(state)===active && same(value,plan) && Date.now()>=d.cut.window.start && Date.now()<d.cut.window.end,'apply-window-closed');
           verifyDecision(state,plan.confirm,answer);
-          await io.authorize(driver,value,answer);
+          check(state.specSha256===driver.run.specSha256 && same(await spentApply(root,state.spec),owner.retained) &&
+            (await record.read()).revision===state.revision && Date.now()<d.cut.window.end,'apply-approval-changed');
         },
         async prepare(_,value,job){
           const state=await record.read(),machine=job.unit.machine;

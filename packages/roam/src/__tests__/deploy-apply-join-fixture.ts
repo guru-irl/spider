@@ -354,8 +354,7 @@ export async function exerciseApplyJoin(setup:Setup):Promise<void>{
       legacy:{},preparation:{inputDocument:unused},adapters:()=>({}),phases:new Map(deployPhases.map(v=>[v,fake.provider]))} as unknown as Awaited<ReturnType<HubJoin['plugin']>>;},
     apply:{
       async pins(_,m){events.push(`pins:${m}`);return {brokerSha256:sha} as unknown as Awaited<ReturnType<NonNullable<HubJoin['apply']>['pins']>>;},
-      async conversion(){return {ready,async sealed(){events.push('external-seal');},async contain(){events.push('contain');},
-        async authorize(){events.push('external-authority');},
+      async conversion(){return {ready,async contain(){events.push('contain');},
         providers:providers(['db:distribute','db:repeat','db:preflight','db:apply','db:export','db:proof','db:committed'])};}},
   };
   os.start=async()=>{

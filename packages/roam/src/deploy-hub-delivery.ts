@@ -92,6 +92,30 @@ function settled(site:Site,state:MigrationState,parent=prepare(state)){
   return {sync,rows,closure,path:file('sync-closed.json')};
 }
 
+function closedSync(site:Site,state:MigrationState,parent:string){
+  const {path,closure}=settled(site,state,parent);
+  requireHub(privateBytes(path,8192).equals(closure),'sync-closure');
+  return digest(closure);
+}
+
+/** Distribution is not a seal. Check the spent v14 grant on both sides of
+ * a fresh site census, without issuing a new grant or another sync. */
+export function conversionSeal(site:Site,channel:HubChannel,head:()=>Promise<MigrationState>):import('./deploy-ledger-repeat').RepeatPorts['sealed'] {
+  return async(d,machine)=>{
+    const before=await head(),{spec}=before;
+    const prepare=before.roots.filter(r=>r.intent.step==='prepare' && r.result?.kind==='success');
+    requireHub(before.specSha256===d.run.specSha256 && same(spec.cut,d.cut) && spec.cut.mode==='apply' &&
+      before.outcome==='active' && !before.firstApply && !before.applyIntent && before.progress.plan && !before.progress.converted &&
+      !before.events.some(e=>e.kind==='revoke-permits') && prepare.length===1 && spec.machines.includes(machine) &&
+      before.roots.some(r=>r.intent.step==='convert' && !r.result),'conversion-seal');
+    const parent=prepare[0].intent.action,closure=closedSync(site,before,parent);
+    const {proof}=await readCold(channel,before,machine,randomUUID());
+    const after=await head();
+    requireHub(before.specSha256===after.specSha256 && before.revision===after.revision &&
+      closedSync(site,after,parent)===closure && Date.now()<proof.expiresAt,'conversion-seal-drift');
+  };
+}
+
 /** A revoked journal cannot issue a new sync. Reopen the old claim rather
  * than inferring drain from a completed prepare or a failed child. */
 export function requireSyncRevoked(site:Site,state:MigrationState):{action:string;closure:string}|null {
@@ -100,9 +124,7 @@ export function requireSyncRevoked(site:Site,state:MigrationState):{action:strin
     children.length<=1 && !state.firstApply && !state.applyIntent,'sync-revocation');
   const child=children[0];
   if(child?.result?.outcome==='success'){
-    const {path,closure}=settled(site,state,child.parent);
-    requireHub(privateBytes(path,8192).equals(closure),'sync-closure');
-    return {action:child.action,closure:digest(closure)};
+    return {action:child.action,closure:closedSync(site,state,child.parent)};
   }
   const indexes=state.children.filter(c=>c.verb==='pin:backup-a' && c.target===hub && c.result?.outcome==='success');
   requireHub(indexes.length<=1 && (!child || child.result?.outcome==='failed' && indexes.length===1 &&

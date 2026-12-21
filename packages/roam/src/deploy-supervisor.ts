@@ -1,3 +1,4 @@
+import { trustedDirectory } from "./trusted-directory";
 import {parseActionSpec} from "./deploy-ledger-grant";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from 'node:fs';
 import { createHash, randomBytes } from 'node:crypto';
@@ -226,7 +227,7 @@ export function restartSelectionSha256(session:string,selection:RestartSelection
   return createHash('sha256').update(canonicalJson({session,...selection})).digest('hex');
 }
 function verifyPi(input:RestartInputs['pi']):void {
-  if (realpathSync(input.path) !== input.path) throw Error('restart-pi-invalid');
+  if (!trustedDirectory(dirname(input.path)) || realpathSync(input.path) !== input.path) throw Error('restart-pi-invalid');
   const fd = openSync(input.path,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
   try {
     const before = fstatSync(fd,{bigint:true});
@@ -376,6 +377,7 @@ export async function restoreRoster(site:Site, roster:Pick<Roster,'sessions'>, c
         const last = await rosterView(site,q,inputs,ports,'prepared');
         if (last.owner) throw Error('restart-unverified');
         await scope.check();
+        verifyPi(inputs.pi);
         const path = publishLaunchFile(site.root,claim);
         captured = [...request.argv];
         invokedAt = (base.now ?? Date.now)();

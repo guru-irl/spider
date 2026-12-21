@@ -152,6 +152,7 @@ function fixture() {
   const site:Site = {root,agentDir:root,machine:HUB,role:"hub",runDir:join(f.control,"runs")};
   const proofs = new Map<string,readonly HomeProof[]>();
   const ports:LocalPorts = {
+    committedProof:async () => { throw Error("unexpected sibling proof"); },
     materialize:async (actualSite,actualPlan) => {
       expect(actualSite).toEqual(site); expect(actualPlan).toEqual(ledger);
       return {manifest:manifestPath,plan:planPath};
@@ -184,6 +185,13 @@ function fixture() {
   };
   return {f,site,repoPath,manifestPath,planPath,planned,cli,ports,units,remoteUnits,cut,read,version,exportProof,root};
 }
+
+it("refuses a missing committedProof port before reading evidence", () => {
+  const consume = vi.fn(() => { throw Error("consumed"); });
+  const ports = {materialize:consume, order:consume, proof:consume, cold:consume} as unknown as LocalPorts;
+  expect(() => createLocal(ports)).toThrow("committedProof-missing");
+  expect(consume).not.toHaveBeenCalled();
+});
 
 it("uses real ordered units and refuses an unproved predecessor", async () => {
   const f = fixture();
@@ -219,7 +227,7 @@ it("dispatches an authorized apply through real ordered local operations", async
     async exportHome(){throw Error("unused");},async readHomes(){throw Error("unused");},async readCompleted(){throw Error("unused");},
     async writeProof(){throw Error("unused");},async checked(){throw Error("unused");},
   };
-  const bound = bindLocalWritePorts(ports,{materialize:f.ports.materialize,proof:f.ports.proof});
+  const bound = bindLocalWritePorts(ports,{materialize:f.ports.materialize,proof:f.ports.proof,committedProof:f.ports.committedProof});
   const provider = createApplyProviders(bound)((_site,_q,parse)=>parse(inputs)).get("db:apply");
   if (!provider) throw Error("Missing apply provider");
   await expect(provider.act(f.site,q)).rejects.toThrow("unbound authorization");

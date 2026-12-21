@@ -83,6 +83,9 @@ export function createLocal(ports:LocalPorts): {
   applyUnit(c:LocalCut,u:Unit):Promise<Artifact>;
   observeUnit(c:LocalCut,u:Unit):Promise<Artifact>;
 } {
+  const committedProof = ports.committedProof;
+  if (typeof committedProof !== "function") throw Error("committedProof-missing");
+  const readCommittedProof:NonNullable<LocalPorts['committedProof']> = committedProof;
   async function requireCold(c:LocalCut) {
     const quiet = await ports.cold(c.site,c.at);
     requireMigrationQuiet(quiet.census);
@@ -128,8 +131,7 @@ export function createLocal(ports:LocalPorts): {
     for (const unit of ordered) {
       if (unit.machine!==c.site.machine || unit===chosen || !unit.proofs.length ||
           !unit.files.some(path=>coldVersion(path)===15) || unit.proofs.every(key=>homes.has(key))) continue;
-      if (!ports.committedProof) throw Error("Missing committed prerequisite evidence");
-      const ref=await ports.committedProof(c,unit);
+      const ref=await readCommittedProof(c,unit);
       const dependencies=ordered.filter(other=>unit.requires.includes(other.id));
       const previous=await ports.proof(c.site,ref,unit,dependencies);
       if (dependencies.length!==unit.requires.length || canonicalJson([...previous.completed].sort())!==canonicalJson([...unit.requires].sort()) ||

@@ -175,15 +175,15 @@ test('publishes pre-tree-shake inputs, direct reads, and renamed executable byte
   assert.deepEqual(Object.keys(relocated.selected), [aliasTest, testFile, inventoryTest]);
 });
 
-test('npm-prepared fixtures match Vitest builds and reuse their stamps', t => {
+test('pnpm-prepared fixtures match Vitest builds and reuse their stamps', t => {
   const scratch = resolve('.spider/scratch'); mkdirSync(scratch, { recursive: true });
   const root = mkdtempSync(join(scratch, 'selection-env-'));
   t.after(() => rmSync(root, { force: true, recursive: true }));
   const runId = randomUUID(), log = join(root, 'builds.jsonl');
   const npmEnv = { ...process.env };
   let npmOutput;
-  try { npmOutput = execFileSync('npm', ['run', 'env', '--silent'], { encoding: 'utf8' }); }
-  catch { throw new Error('Could not inspect npm lifecycle environment'); }
+  try { npmOutput = execFileSync('pnpm', ['exec', 'env'], { encoding: 'utf8' }); }
+  catch { throw new Error('Could not inspect pnpm lifecycle environment'); }
   for (const line of npmOutput.split('\n')) {
     const index = line.indexOf('=');
     if (index > 0) { const key = line.slice(0, index); if (key.startsWith('npm_') || key === 'PATH') npmEnv[key] = line.slice(index + 1); }

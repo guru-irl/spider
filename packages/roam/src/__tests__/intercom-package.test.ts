@@ -55,7 +55,7 @@ it("the release file-list gate rejects either missing helper entry", () => {
     ...Object.keys(roamEntries).map(mode => `dist/roam/${mode}.mjs`), "scripts/link.mjs", "scripts/dev-link.mjs",
     "scripts/intercom-switchover.mjs", "scripts/link-roam.mjs", "scripts/extension-shim.mjs", "scripts/package-extension.ts", "scripts/pi-agent-dir.mjs"];
   for (const missing of ["dist/roam/cli-main.mjs", "dist/roam/intercom-helper.mjs"]) {
-    const result = spawnSync(process.execPath, ["scripts/check-package-files.cjs"], { input: JSON.stringify([{ files: files.filter(file => file !== missing).map(path => ({ path })) }]), encoding: "utf8", timeout: 2000 });
+    const result = spawnSync(process.execPath, ["scripts/check-package-files.cjs"], { input: JSON.stringify({ files: files.filter(file => file !== missing).map(path => ({ path })) }), encoding: "utf8", timeout: 2000 });
     expect(result.status).toBe(1); expect(result.stderr).toContain(missing);
   }
 }, 5000);

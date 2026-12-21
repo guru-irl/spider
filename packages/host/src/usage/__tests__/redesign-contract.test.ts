@@ -281,7 +281,7 @@ describe("usage dashboard v4 contract", () => {
   });
 
   it("reader hooks and browser lifecycle remain optional (typecheck-only guard)", () => {
-    // This guard requires npm run -s typecheck; a Vitest pass alone provides no type coverage.
+    // This guard requires pnpm --silent run typecheck; a Vitest pass alone provides no type coverage.
     // Assign both empty and populated options to pin optionality and the value types.
     const queryHooks = { monthlyBudget: () => 100, viewerSessionId: "session-garden" } satisfies
       Pick<DashboardQueryContext, "monthlyBudget" | "viewerSessionId">;

@@ -200,8 +200,8 @@ describe('README contracts', () => {
     expect(existsSync(join(root, 'docs/assets/spider-mark-light.svg'))).toBe(true);
     const directory = join(root, '.spider/scratch/readme-pack');
     mkdirSync(directory, { recursive: true });
-    const pack = execFileSync('npm', ['pack', '--dry-run', '--json', '--ignore-scripts'], { cwd: root, encoding: 'utf8', env: { ...process.env, npm_config_cache: directory }, timeout: 60_000 });
-    const files = JSON.parse(pack)[0].files.map((file: { path: string }) => file.path) as string[];
+    const pack = execFileSync('pnpm', ['pack', '--dry-run', '--json', '--config.ignore-scripts=true'], { cwd: root, encoding: 'utf8', env: { ...process.env, npm_config_cache: directory }, timeout: 60_000 });
+    const files = JSON.parse(pack).files.map((file: { path: string }) => file.path) as string[];
     expect(files).toContain('README.md');
     expect(files).toContain('skills/setup-spider/SKILL.md');
     expect(files.filter(file => file.startsWith('docs/assets/'))).toEqual([]);

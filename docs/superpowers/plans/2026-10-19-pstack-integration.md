@@ -156,7 +156,7 @@ What changes, in five lanes that run in parallel:
 
 - Licence. Add `packages/context/LICENSE` with the ELv2 text and a modification notice in each derived file. Set the licence field to `MIT AND Elastic-2.0`, and state in the root `LICENSE`, the README and a header in `dist/extension.js` that the bundle contains ELv2 code. Record the context-mode commit spider ported from, because code before upstream commit `a4829808` is MIT. Add a root `NOTICE.md` and a test that fails when an upstream named in the record has no entry.
 - Package. Create `packages/pstack` with `skills/`, a README, pstack-claude's `LICENSE`, a NOTICE and the provenance file. Register the folder in the root `pi.skills` list and in spider's skill discovery. Add the skills guard. It pins the 31 skill names and fails on another host's terms, an unshipped pstack skill name, a model id, `/tmp` or a broken link.
-- Distribution. Add both skill folders, the licence files and the notices to the npm `files` list and the release tarball check. A test runs `npm pack --dry-run` and discovers skills from the packed list.
+- Distribution. Add both skill folders, the licence files and the notices to the npm `files` list and the release tarball check. A test runs `pnpm pack --dry-run` and discovers skills from the packed list.
 - Watch. Seed an upstream-watch entry for `packages/pstack` that tracks `michael-denyer/pstack-claude` from `046341e`, after checking that the commit exists. Add the package to the upstream-watch skill's subsystem sentence, and correct the superpowers README, which lists six watched subsystems while the code seeds five.
 - Fix. `find-polluter.sh` exits 0 only when at least one test ran and none polluted, 1 when it finds a polluter, and 2 when the result is inconclusive.
 

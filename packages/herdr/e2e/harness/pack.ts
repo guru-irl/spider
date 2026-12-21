@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
-// Packed-build staging: npm pack the checkout once, extract under scratch, and launch spider only from there.
+// Packed-build staging: pnpm pack the checkout once, extract under scratch, and launch spider only from there.
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync } from 'node:fs';
@@ -61,16 +61,16 @@ export function stagePackedBuild(env: Readonly<NodeJS.ProcessEnv> = process.env)
   const exported = env[PACKED_ROOT_ENV];
   if (exported !== undefined) return verifyPackedRoot(exported);
   const checkout = checkoutRoot();
-  for (const entry of PACKED_ENTRIES) if (!existsSync(join(checkout, entry))) throw new HarnessError('packed-entry-missing', `${entry} is missing; run npm run build first`);
+  for (const entry of PACKED_ENTRIES) if (!existsSync(join(checkout, entry))) throw new HarnessError('packed-entry-missing', `${entry} is missing; run pnpm run build first`);
   const base = packRoot(), work = join(base, `w${process.pid}-${Date.now()}`);
   mkdirSync(work, { recursive: true });
   try {
-    const pack = spawnSync('npm', ['pack', '--ignore-scripts', '--json', '--pack-destination', work, '--cache', join(base, 'npm-cache')], {
-      cwd: checkout, encoding: 'utf8', env: { PATH: `${process.execPath.replace(/\/node$/, '')}:/usr/bin:/bin`, HOME: join(base, 'h'), TMPDIR: work, npm_config_update_notifier: 'false', npm_config_audit: 'false', npm_config_fund: 'false' },
+    const pack = spawnSync('pnpm', ['pack', '--config.ignore-scripts=true', '--json', '--pack-destination', work], {
+      cwd: checkout, encoding: 'utf8', env: { PATH: process.env.PATH, HOME: join(base, 'h'), TMPDIR: work, npm_config_update_notifier: 'false', npm_config_audit: 'false', npm_config_fund: 'false' },
     });
     if (pack.status !== 0) throw new HarnessError('pack-failed', pack.stderr.slice(0, 2000));
-    const [{ filename }] = JSON.parse(pack.stdout) as { filename: string }[];
-    const tarball = join(work, filename), digest = sha256(tarball).slice(0, 16);
+    const { filename } = JSON.parse(pack.stdout) as { filename: string };
+    const tarball = ownedPath(work, filename), digest = sha256(tarball).slice(0, 16);
     const target = join(base, digest);
     if (!existsSync(join(target, 'package', 'package.json'))) {
       const extract = spawnSync('tar', ['-xzf', tarball, '-C', work], { encoding: 'utf8' });

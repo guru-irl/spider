@@ -141,7 +141,7 @@ nothing answered, messages went to a table nobody read.
 
 **Why:** everything above runs against the source tree. Users get the bundle.
 
-1. `npm run build`; assert-bundle OK.
+1. `pnpm run build`; assert-bundle OK.
 2. `pi update --extensions` (or the documented install path) so the system spider is the new build.
 3. In a NEW session, confirm the new surfaces exist: `spider kill` is dispatchable,
    `/exec-enforce` is registered, `bash` is blocked, and schema is at the expected version.

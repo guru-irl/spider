@@ -12,7 +12,7 @@
 
 ## Global Constraints
 
-- No new npm dependencies and no `package.json` or lockfile change; never run npm install or npm ci.
+- No new npm dependencies and no `package.json` or lockfile change; never run npm install or pnpm install --frozen-lockfile.
 - Production code lives under `packages/host/src/usage/`, apart from narrow integration edits in existing host/UI files.
 - Package DAG remains host -> subagents -> db-core and host -> ui. Memory must not import models or host.
 - Import pi packages from their root, never deep paths. This plan originally inspected pi 0.87.1; spider's current minimum is pi 1.2.0. Check the installed declarations.

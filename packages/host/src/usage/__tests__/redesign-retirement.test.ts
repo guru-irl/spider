@@ -122,7 +122,7 @@ it("guide matches controls, units, budget, footer and the dashboard development 
   expect(text).toContain("If neither is available, the month item is left out");
   const scripts = JSON.parse(readFileSync(new URL("../../../../../package.json", import.meta.url), "utf8")).scripts;
   for (const command of ["dev:dashboard", "build:dashboard"]) {
-    expect(scripts[command]).toBeTypeOf("string"); expect(text).toContain(`npm run ${command}`);
+    expect(scripts[command]).toBeTypeOf("string"); expect(text).toContain(`pnpm run ${command}`);
   }
   expect(text).toContain("30-minute idle timeout");
   expect(text).toContain("SIGTERM"); expect(text).toContain("then run `/usage`");

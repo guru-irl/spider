@@ -94,28 +94,28 @@ pi remove npm:@guru-irl/spider@https://github.com/guru-irl/spider/releases/downl
 
 ### Install a clone for development
 
-Use a clone if you want to change spider or build it yourself. Do not load a clone and a release package at the same time.
+Use a clone if you want to change spider or build it yourself. Install pnpm 10.34.0 with Corepack or `npm install --global pnpm@10.34.0`. Release installs through pi do not need pnpm. Do not load a clone and a release package at the same time.
 
 ```bash
 git clone https://github.com/guru-irl/spider.git
 cd spider
-npm ci
-npm run link
+pnpm install --frozen-lockfile
+pnpm run link
 ```
 
-`npm ci` installs development dependencies, checks native modules, and runs the `prepare` build, including the bundle checks. `npm run link` writes `~/.pi/agent/extensions/spider.ts`, a loader file that points at the clone's `dist/extension.js`. It also removes an existing development loader and links `~/.local/bin/spider` to the built roaming CLI. It refuses to replace an unrelated command. Add `~/.local/bin` to your shell's `PATH` if needed. Run `/reload` in pi or start a new process, then run `/doctor` to check the bundle, native modules, databases, and config.
+`pnpm install --frozen-lockfile` installs development dependencies, checks native modules, and runs the `prepare` build, including the bundle checks. `pnpm run link` writes `~/.pi/agent/extensions/spider.ts`, a loader file that points at the clone's `dist/extension.js`. It also removes an existing development loader and links `~/.local/bin/spider` to the built roaming CLI. It refuses to replace an unrelated command. Add `~/.local/bin` to your shell's `PATH` if needed. Run `/reload` in pi or start a new process, then run `/doctor` to check the bundle, native modules, databases, and config.
 
 The [roaming preview](#roaming-preview) describes the shell controls for moving sessions.
 
 Keep the clone at its linked path. See [Linked shims](architecture/runtime-lifecycle.md#linked-shims) for loading precautions and fallback behavior. Direct `pi install git:` installs are not supported. Pi omits development dependencies, which spider needs to build the unbundled source.
 
-To update the clone, run `git pull` inside it. If `package-lock.json` changed, quit pi, run `npm ci`, then start pi again. Otherwise, run `npm run build`. Sessions started before automatic reload was available need one manual `/reload` to enable it. After that, idle interactive parent sessions reload automatically when a verified build is ready. Set `reload.auto` to `false` to turn this off. Watch builds do not write a ready stamp, so reload them manually.
+To update the clone, run `git pull` inside it. If `pnpm-lock.yaml` or `pnpm-workspace.yaml` changed, quit pi, run `pnpm install --frozen-lockfile`, then start pi again. Otherwise, run `pnpm run build`. Sessions started before automatic reload was available need one manual `/reload` to enable it. After that, idle interactive parent sessions reload automatically when a verified build is ready. Set `reload.auto` to `false` to turn this off. Watch builds do not write a ready stamp, so reload them manually.
 
 Automatic reload waits for open pi prompts and spider overlays, running spider and shell commands, unanswered intercom asks, organism drains and curation, chains and pipelines, and loop or schedule triggers due within a minute. Pending skill reviews resume after the reload, and ordinary background runs can continue. `/spider-reload` skips the quiet-period wait but keeps these checks. A manual `/reload` can still interrupt work.
 
 Pi does not expose the state of built-in selectors, so an open `/model`, `/tree` or `/settings` selector can close during an automatic reload. If a shell command fails before pi records its result, automatic reload stays blocked; after checking the command, use `/reload` to clear it. If `/doctor` reports `RESTART NEEDED`, restart pi instead. Reload refreshes the bundle, not dependencies or native modules.
 
-To remove a linked clone, run `npm run unlink` in the clone. If you used `npm run dev:link`, also run `npm run dev:unlink`. Then quit pi and delete the clone.
+To remove a linked clone, run `pnpm run unlink` in the clone. If you used `pnpm run dev:link`, also run `pnpm run dev:unlink`. Then quit pi and delete the clone.
 
 ### Remove stored data
 
@@ -392,11 +392,11 @@ Sessions on different machines can message one another. `spider roam stop <sessi
 
 ## Troubleshooting
 
-If native modules fail or report a Node ABI mismatch, check [Requirements](#requirements). For a linked clone, run `npm rebuild better-sqlite3` inside the clone, restart pi, and run `/doctor`. A later `npm ci` replaces the manual rebuild, so keep the Node version consistent. For a release install, quit pi, remove the package with `pi remove`, and install it again using pi's Node version.
+If native modules fail or report a Node ABI mismatch, check [Requirements](#requirements). For a linked clone, run `pnpm rebuild better-sqlite3` inside the clone, restart pi, and run `/doctor`. Keep the Node version consistent between installation and pi. For a release install, quit pi, remove the package with `pi remove`, and install it again using pi's Node version.
 
 If `sqlite-vec` fails, check `/doctor` and the [native install diagnostics](architecture/runtime-lifecycle.md#install-time-native-checks) for the effect on search.
 
-If the bundle is stale, follow `/doctor`. A directly loaded bundle needs a restart. Current linked loaders support `/reload` after a rebuild. For an old loader or moved checkout, run `npm run link` or `npm run dev:link` again, then restart pi once. For duplicate tool registration, follow the [linked-shim precautions](architecture/runtime-lifecycle.md#linked-shims).
+If the bundle is stale, follow `/doctor`. A directly loaded bundle needs a restart. Current linked loaders support `/reload` after a rebuild. For an old loader or moved checkout, run `pnpm run link` or `pnpm run dev:link` again, then restart pi once. For duplicate tool registration, follow the [linked-shim precautions](architecture/runtime-lifecycle.md#linked-shims).
 
 If config is invalid, fix the JSON file named by `/doctor`. Reads skip malformed layers, but writes refuse to overwrite them. If a reviewer or learner model is unavailable, check the [model settings and failure behavior](guide/configuration.md#reviewer-and-learner-models), `/doctor`, and the local reviewer logs. See [Runtime lifecycle](architecture/runtime-lifecycle.md) for cache behavior and reload limits.
 

@@ -78,7 +78,7 @@ export function runStoryGroup({ cwd, env, now = Date.now, spawnStory = spawnSync
   for (const id of stories) {
     const at = storyDeadline(id, now(), deadline);
     console.log(`Story ${id}: deadline ${at} (Unix ms)`);
-    const result = spawnStory('npm', ['run', 'test:herdr:e2e', '--', '--built', '--tier', 'headless', '--story', id], {
+    const result = spawnStory('pnpm', ['run', 'test:herdr:e2e', '--built', '--tier', 'headless', '--story', id], {
       cwd, env: { ...childEnv, SPIDER_HERDR_E2E_DEADLINE: String(at) }, stdio: 'inherit',
     });
     const passed = result.status === 0;

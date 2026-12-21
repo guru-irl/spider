@@ -11,7 +11,7 @@ import { agentsHostFixture } from "./fixtures/agents-host";
 import { accentFixtureTheme } from "./fixtures/accent-theme";
 import { hostUnitPorts, withPiEvents } from "./fixtures/pi-events";
 
-const notice = "spider shim is out of date: run npm run link (or npm run dev:link) and restart pi";
+const notice = "spider shim is out of date: run pnpm run link (or pnpm run dev:link) and restart pi";
 const originalGlobalRoot = paths.globalRoot;
 const cleanup: (() => Promise<void>)[] = [];
 afterEach(async () => {
@@ -75,7 +75,7 @@ it("reports a stale shim on startup and in doctor while the agents list stays us
   expect(f.h.stack()).toHaveLength(1);
   expect(f.h.focused()).not.toBe(f.h.view.editor);
   await f.h.send("\r");
-  expect(f.h.ui.notify).toHaveBeenCalledWith("Run view needs a relinked Spider shim: run npm run link (or npm run dev:link) and restart pi", "info");
+  expect(f.h.ui.notify).toHaveBeenCalledWith("Run view needs a relinked Spider shim: run pnpm run link (or pnpm run dev:link) and restart pi", "info");
   expect(f.h.ui.custom).toHaveBeenCalledTimes(1);
   await f.h.send("\u001b");
   await open;

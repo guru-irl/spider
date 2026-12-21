@@ -46,8 +46,8 @@ describe('Spaces packed inventories', () => {
     writeFileSync(userconfig, '');
     env.npm_config_userconfig = userconfig;
     const npmEnv = { ...env, COPYFILE_DISABLE: '1', npm_config_update_notifier: 'false', npm_config_audit: 'false', npm_config_fund: 'false' };
-    const [{ filename }] = JSON.parse(execFileSync('npm', ['pack', '--ignore-scripts', '--json', '--pack-destination', root], { encoding: 'utf8', env: npmEnv })) as { filename: string }[];
-    execFileSync('tar', ['-xzf', path.join(root, filename), '-C', root]);
+    const { filename } = JSON.parse(execFileSync('pnpm', ['pack', '--config.ignore-scripts=true', '--json', '--pack-destination', root], { encoding: 'utf8', env: npmEnv })) as { filename: string };
+    execFileSync('tar', ['-xzf', filename, '-C', root]);
     const packed = path.join(root, 'package');
     for (const asset of spacesAssets) {
       const file = path.join(packed, 'packages/herdr/assets', asset);

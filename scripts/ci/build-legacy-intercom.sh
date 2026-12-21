@@ -22,6 +22,7 @@ trap 'rm -rf -- "$stage"' EXIT
 export ONNXRUNTIME_NODE_INSTALL=skip NPM_CONFIG_AUDIT=false NPM_CONFIG_FUND=false
 (
   cd "$source"
+  # This control must use its original npm lock and packer, not the new workspace.
   npm ci
   # Build the fixture writers against the same checkout as the reader. Keep
   # them outside the installed package, which has no workspace source links.

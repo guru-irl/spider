@@ -6,7 +6,7 @@ import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { cachedBuild, privateCacheBase, runFingerprint, stampedBuild, workspaceFingerprint, writeBuildStamp } from './test-bundle-cache.mjs';
 
-const sourcePaths = ['packages', 'scripts', 'package.json', 'package-lock.json', '.gitignore', 'tsconfig.json', 'tsconfig.base.json',
+const sourcePaths = ['packages', 'scripts', 'package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', '.gitignore', 'tsconfig.json', 'tsconfig.base.json',
   'vitest.config.ts', 'vitest.setup.ts', 'vitest.herdr-global-setup.ts', 'vite.config.mjs', 'vite.dashboard.config.mjs',
   'vite.herdr.config.mjs', 'vite.intercom.config.mjs', 'vite.roam.config.mjs'];
 const fingerprintMemo = new Map();
@@ -20,7 +20,7 @@ export async function testBundleOptions(kind, variant = '', env = process.env) {
   const temp = env.GITHUB_RUN_ID && env.RUNNER_TEMP ? env.RUNNER_TEMP : tmpdir();
   const cacheRoot = join(await privateCacheBase(temp), digest(root), digest(run));
   const variables = Object.fromEntries(Object.entries(env).filter(([key]) => key.startsWith('VITE_')).sort(([a], [b]) => a.localeCompare(b)));
-  // The recorder test builds these kinds in npm and Vitest environments and
+  // The recorder test builds these kinds in pnpm and Vitest environments and
   // rejects the change if their bytes ever diverge across these variables.
   const environment = kind === 'roam' || kind === 'intercom' || kind === 'runtime' ? {} : {
     nodeEnv: env.NODE_ENV ?? '', test: env.TEST ?? '', vitest: env.VITEST ?? '' };

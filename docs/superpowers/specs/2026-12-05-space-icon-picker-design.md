@@ -122,7 +122,7 @@ All new tests follow `TEST-LESSONS.md` (T1 to T12), fail red before implementati
    - `spaces-a-picker-view.test.ts`: Go to space rows render custom icons from `shared("space.icons")`.
    - `spaces-a-goto` / menu tests: **Change icon** appears in the space context menu and opens `spider-space-icons`.
    - `look-patches.test.ts` and `cross-machine-patches.test.ts`: recomposed Spaces A and B recipes pass `--check` and digest checks.
-   - Setup, doctor, and packaging tests: `spider-space-icons` stages, verifies cleanly in doctor, rolls back, and is included in `npm pack`.
+   - Setup, doctor, and packaging tests: `spider-space-icons` stages, verifies cleanly in doctor, rolls back, and is included in `pnpm pack`.
 
 ## Out of scope
 

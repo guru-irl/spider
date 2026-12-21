@@ -14,7 +14,7 @@ To turn them off, set `copyButtons.enabled` to `false` and run `/reload`:
 spider control command:"config" op:"set" key:"copyButtons.enabled" value:false
 ```
 
-If you linked a checkout before this feature, rerun `npm run link` or `npm run dev:link` to update the shim, then reload pi.
+If you linked a checkout before this feature, rerun `pnpm run link` or `pnpm run dev:link` to update the shim, then reload pi.
 
 ## Skills first
 

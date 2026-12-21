@@ -62,7 +62,7 @@ The following example uses text icons. The command is bold in the UI.
 ```text
 ▌ ◆  exec
 ▌
-▌ $  npm run check
+▌ $  pnpm run check
 ▌
 ▌ ✓  exit 0 · 1 line
 ▌    Manifest matches generated files.

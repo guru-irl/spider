@@ -16,7 +16,7 @@ for (const [area, paths, reason] of [
   ['Chrome tests', ['package.json', 'playwright.config.ts', 'scripts/usage-dashboard-playwright.mjs',
     'scripts/usage-dashboard-e2e-server.mjs', 'scripts/usage-dashboard-e2e-real-server.mjs', 'packages/host/src/usage/e2e/flow.e2e.ts',
     'packages/host/src/usage/e2e/.fixtures/example.json'], 'Chrome test inputs changed'],
-  ['packaging and release', ['package.json', 'package-lock.json', 'npm-shrinkwrap.json', 'vite.dashboard.config.mjs',
+  ['packaging and release', ['package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', 'npm-shrinkwrap.json', 'vite.dashboard.config.mjs',
     'scripts/assert-bundle.mjs', 'scripts/check-package-files.cjs', 'scripts/build-roam.mjs', 'scripts/release/stamp.mjs'],
   'Packaging, build, or release inputs changed'],
   ['Herdr harness and stories', ['packages/herdr/e2e/scenarios/runner-contract.test.ts', 'scripts/herdr-e2e.mjs',

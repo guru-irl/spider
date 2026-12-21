@@ -7,9 +7,6 @@
   "bin": {
     "spider": "dist/roam/cli.mjs"
   },
-  "workspaces": [
-    "packages/*"
-  ],
   "keywords": [
     "pi-package",
     "pi-extension",
@@ -48,6 +45,10 @@
     "skills/setup-spider",
     "packages/pstack/LICENSE",
     "README.md",
+    "packages/context/README.md",
+    "packages/herdr/README.md",
+    "packages/pstack/README.md",
+    "packages/superpowers/README.md",
     "LICENSE",
     "NOTICE.md",
     "packages/context/LICENSE",
@@ -70,8 +71,10 @@
     "packages/herdr/assets/picker/main.js",
     "packages/herdr/assets/picker/mod.json",
     "packages/herdr/assets/picker/NOTICE",
-    "packages/herdr/assets/space-icons",
-    "!packages/herdr/assets/space-icons/*.d.ts",
+    "packages/herdr/assets/space-icons/*.js",
+    "packages/herdr/assets/space-icons/*.json",
+    "packages/herdr/assets/space-icons/*.txt",
+    "packages/herdr/assets/space-icons/icons/*.svg",
     "packages/herdr/assets/mods/spider/sound.js",
     "packages/herdr/assets/toast/main.js",
     "packages/herdr/assets/toast/main-0.1.18.js",
@@ -151,7 +154,7 @@
     "scripts/intercom-switchover.mjs"
   ],
   "scripts": {
-    "build": "vite build && npm run build:dashboard && npm run build:herdr && npm run build:roam && npm run build:intercom && node scripts/assert-bundle.mjs && node scripts/test-bundle-stamps.mjs",
+    "build": "vite build && pnpm run build:dashboard && pnpm run build:herdr && pnpm run build:roam && pnpm run build:intercom && node scripts/assert-bundle.mjs && node scripts/test-bundle-stamps.mjs",
     "build:dashboard": "vite build --config vite.dashboard.config.mjs",
     "dev:dashboard": "vite --config vite.dashboard.config.mjs",
     "test:e2e": "node scripts/usage-dashboard-playwright.mjs",
@@ -159,7 +162,7 @@
     "test:herdr:e2e:ci": "node scripts/herdr-e2e.mjs --tier ci",
     "test:herdr:e2e:remote": "node scripts/herdr-e2e.mjs --tier remote",
     "test:herdr:e2e:app": "node scripts/herdr-e2e.mjs --tier app",
-    "prepare": "npm run build 1>&2",
+    "prepare": "pnpm run build 1>&2",
     "bundle": "vite build",
     "dev": "vite build --watch",
     "dev:link": "node scripts/dev-link.mjs",
@@ -178,21 +181,6 @@
     "build:roam": "node scripts/build-roam.mjs",
     "build:intercom": "node scripts/build-intercom.mjs"
   },
-  "overrides": {
-    "sharp": "^0.35.5",
-    "onnxruntime-node": "^1.29.0",
-    "adm-zip": "^0.6.1",
-    "protobufjs": "^7.6.6",
-    "brace-expansion": "^5.0.9",
-    "nanoid": "^3.3.18",
-    "postcss": "^8.5.26",
-    "undici": "^8.13.1",
-    "tar": "^7.5.22",
-    "fastembed": {},
-    "source-map-js": "^1.2.2",
-    "minimatch": "^11.0.8",
-    "cross-spawn": "7.1.1"
-  },
   "dependencies": {
     "better-sqlite3": "^12.9.0",
     "fastembed": "^2.1.1",
@@ -208,6 +196,20 @@
     "@earendil-works/pi-coding-agent": "1.6.0",
     "@earendil-works/pi-tui": "1.6.0",
     "@playwright/test": "1.63.0",
+    "@spider/context": "workspace:*",
+    "@spider/db-core": "workspace:*",
+    "@spider/herdr": "workspace:*",
+    "@spider/host": "workspace:*",
+    "@spider/intercom": "workspace:*",
+    "@spider/ledger": "workspace:*",
+    "@spider/memory": "workspace:*",
+    "@spider/models": "workspace:*",
+    "@spider/organism": "workspace:*",
+    "@spider/pstack": "workspace:*",
+    "@spider/roam": "workspace:*",
+    "@spider/subagents": "workspace:*",
+    "@spider/superpowers": "workspace:*",
+    "@spider/ui": "workspace:*",
     "@types/better-sqlite3": "^7.6.13",
     "@types/node": "^22.19.11",
     "@typescript/native-preview": "^7.0.0-dev.20260702.3",
@@ -215,7 +217,8 @@
     "magic-string": "^0.30.21",
     "typescript": "^5.7.0",
     "vite": "^8.3.8",
-    "vitest": "^4.1.12"
+    "vitest": "^4.1.12",
+    "yaml": "2.9.0"
   },
   "publishConfig": {
     "access": "public"
@@ -227,5 +230,6 @@
   "bugs": {
     "url": "https://github.com/guru-irl/spider/issues"
   },
-  "homepage": "https://github.com/guru-irl/spider#readme"
+  "homepage": "https://github.com/guru-irl/spider#readme",
+  "packageManager": "pnpm@10.34.0"
 }

@@ -53,7 +53,7 @@ export function supervisorEntry(): string {
   const here = dirname(fileURLToPath(import.meta.url));
   const candidates = [join(here, 'herdr/subagent-supervisor.mjs'), join(here, 'subagent-supervisor.mjs'), resolve(here, '../../../dist/herdr/subagent-supervisor.mjs')];
   const entry = candidates.find(existsSync);
-  if (!entry) throw new Error('Subagent supervisor is not built. Run npm run build.');
+  if (!entry) throw new Error('Subagent supervisor is not built. Run pnpm run build.');
   return entry;
 }
 function receipt(directory: string): ExitInfo | undefined {

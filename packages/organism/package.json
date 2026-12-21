@@ -5,12 +5,12 @@
   "main": "./src/index.ts",
   "exports": { ".": "./src/index.ts" },
   "dependencies": {
-    "@spider/db-core": "0.0.0",
-    "@spider/memory": "0.0.0",
-    "@spider/ledger": "0.0.0",
-    "@spider/subagents": "0.0.0",
-    "@spider/context": "0.0.0",
-    "@spider/ui": "0.0.0"
+    "@spider/db-core": "workspace:*",
+    "@spider/memory": "workspace:*",
+    "@spider/ledger": "workspace:*",
+    "@spider/subagents": "workspace:*",
+    "@spider/context": "workspace:*",
+    "@spider/ui": "workspace:*"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": ">=1.2.0"

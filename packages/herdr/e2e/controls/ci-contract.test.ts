@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join, matchesGlob, relative, resolve } from 'node:path';
@@ -9,7 +9,7 @@ import { parseCLI } from 'vitest/node';
 import { parse } from 'yaml';
 import { prWorkers } from '../../../../scripts/selection/manifest.mjs';
 
-type Step = { id?: string; name?: string; uses?: string; run?: string; if?: string; env?: Record<string, string>; with?: Record<string, string>; 'timeout-minutes'?: number | string };
+type Step = { shell?: string; id?: string; name?: string; uses?: string; run?: string; if?: string; env?: Record<string, string>; with?: Record<string, string>; 'timeout-minutes'?: number | string };
 type Job = { 'runs-on'?: string; name?: string; uses?: string; with?: Record<string, string>; needs?: string[] | string; permissions?: Record<string, string>; if?: string; env?: Record<string, string>; outputs?: Record<string, string>; steps: Step[]; 'timeout-minutes'?: number | string; strategy?: { matrix: any; 'fail-fast'?: boolean } };
 type Workflow = { on: Record<string, unknown>; permissions?: Record<string, string>; env?: Record<string, string>; jobs: Record<string, Job>; concurrency?: unknown };
 const source = (name: string): string => readFileSync(join(process.cwd(), '.github/workflows', `${name}.yml`), 'utf8');
@@ -47,12 +47,12 @@ const gitAt = (cwd: string, ...args: string[]): string => execFileSync('git', [
 
 describe('package installation contract', () => {
   it('skips the unbundled GPU runtime download for checkout installs with lifecycle scripts', () => {
-    // onnxruntime-node downloads its CUDA provider from NuGet during npm ci on
+    // onnxruntime-node downloads its CUDA provider from NuGet during pnpm install --frozen-lockfile on
     // Linux x64. CI never uses it, and that download times out intermittently.
     const names = readdirSync(join(process.cwd(), '.github/workflows')).filter(file => file.endsWith('.yml')).map(file => file.slice(0, -4));
     const installing = names.filter(name => Object.values(workflow(name).jobs).some(job =>
       job.steps?.some(step => step.run?.split('\n').some(line =>
-        !line.trimStart().startsWith('#') && /\bnpm ci\b/.test(line) && !line.includes('--ignore-scripts')))));
+        !line.trimStart().startsWith('#') && /\bpnpm install --frozen-lockfile\b/.test(line) && !line.includes('--ignore-scripts')))));
     expect(installing).toEqual(expect.arrayContaining(['ci', 'herdr-stories', 'test-files']));
     for (const name of installing) {
       const env = workflow(name).env;
@@ -267,10 +267,10 @@ esac
     expect(build().status).not.toBe(0);
   });
 
-  it('preserves npm logs after a failed story install', () => {
+  it('preserves pnpm logs after a failed story install', () => {
     const job = workflow('herdr-stories').jobs.prepare!;
     const install = step(job, 'Install and build');
-    const log = step(job, 'Show npm log after a failed install');
+    const log = step(job, 'Show pnpm log after a failed install');
     expect(install.id).toBe('install');
     expect(typeof job['timeout-minutes']).toBe('number');
     expect(typeof install['timeout-minutes']).toBe('number');
@@ -278,34 +278,19 @@ esac
     expect(job.steps.indexOf(log)).toBe(job.steps.indexOf(install) + 1);
     expect(log.if).toBe("${{ always() && steps.install.outcome != 'success' && steps.install.outcome != 'skipped' }}");
 
-    const root = mkdtempSync(join(process.cwd(), '.spider/scratch/npm-log-'));
+    expect(install.shell).toBe('bash'); // pipefail propagates pnpm failures through tee.
+    expect(install.run).toContain('tee "$RUNNER_TEMP/pnpm-install.log"');
+    const root = mkdtempSync(join(process.cwd(), '.spider/scratch/pnpm-log-'));
     try {
-      const bin = join(root, 'bin'), cache = join(root, 'cache with spaces'), logs = join(cache, '_logs');
-      mkdirSync(bin); mkdirSync(logs, { recursive: true });
-      writeFileSync(join(bin, 'npm'), '#!/bin/sh\nprintf "%s\\n" "$CACHE"\n', { mode: 0o700 });
-      const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^npm_config_/i.test(key)));
-      const userconfig = join(root, 'npmrc');
-      writeFileSync(userconfig, '');
-      env.npm_config_userconfig = userconfig;
       const run = () => spawnSync('bash', ['-e', '-o', 'pipefail', '-c', log.run!], {
-        env: { ...env, PATH: `${bin}:${process.env.PATH}`, CACHE: cache }, encoding: 'utf8',
+        env: { ...process.env, RUNNER_TEMP: root }, encoding: 'utf8',
       });
-      const empty = run();
-      expect(empty.status, empty.stderr).toBe(0);
-      expect(empty.stdout).toMatch(/no .*log/i);
-      const older = join(logs, 'z-debug-0.log'), newer = join(logs, 'a-debug-0.log');
-      writeFileSync(older, 'old log\n');
-      writeFileSync(newer, Array.from({ length: 105 }, (_, index) => `line ${index + 1}`).join('\n') + '\n');
-      utimesSync(older, 1000, 1000); utimesSync(newer, 2000, 2000);
+      expect(run().stdout).toMatch(/no .*log/i);
+      const lines = Array.from({ length: 105 }, (_, index) => `line ${index + 1}\n`);
+      writeFileSync(join(root, 'pnpm-install.log'), lines.join(''));
       const result = run();
       expect(result.status, result.stderr).toBe(0);
-      const expected = Array.from({ length: 100 }, (_, index) => `line ${index + 6}`).join('\n') + '\n';
-      expect(result.stdout).toBe(expected);
-      const realNpm = spawnSync('bash', ['-e', '-o', 'pipefail', '-c', log.run!], {
-        env: { ...env, RUNNER_TEMP: root, NPM_CONFIG_CACHE: cache }, encoding: 'utf8',
-      });
-      expect(realNpm.status, realNpm.stderr).toBe(0);
-      expect(realNpm.stdout).toBe(expected);
+      expect(result.stdout).toBe(lines.slice(-100).join(''));
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
@@ -417,7 +402,7 @@ for (const line of lines) {
     expect(definition.on).toHaveProperty('workflow_dispatch');
     expect(prepare.outputs?.matrix).toBe('${{ steps.selection.outputs.matrix }}');
     expect(step(prepare, 'Select stories').run).toContain('ci-matrix.mjs');
-    expect(step(prepare, 'Install and build').run).toContain('npm ci');
+    expect(step(prepare, 'Install and build').run).toContain('pnpm install --frozen-lockfile');
     expect(step(prepare, 'Install the pinned Linux core').run).toContain('sha256sum --check');
     expect(step(prepare, 'Upload shared build').uses).toBe('actions/upload-artifact@v4');
     expect(story.needs).toBe('prepare');
@@ -425,7 +410,7 @@ for (const line of lines) {
     expect(story.strategy?.['fail-fast']).toBe(false);
     expect(story['timeout-minutes']).toBe('${{ matrix.timeout }}');
     expect(step(story, 'Download shared build').uses).toBe('actions/download-artifact@v4');
-    expect(story.steps.some(item => item.run?.includes('npm ci'))).toBe(false);
+    expect(story.steps.some(item => item.run?.includes('pnpm install --frozen-lockfile'))).toBe(false);
     const run = step(story, 'Run headless stories');
     expect(run.env?.STORIES).toBe('${{ matrix.stories }}');
     expect(run['timeout-minutes']).toBe('${{ matrix.timeout }}');
@@ -742,16 +727,16 @@ describe('CI acceptance contract', () => {
       const subset = job.steps.findIndex(item => item.name === 'Herdr packed acceptance (no hc, app or SSH)');
       const artifacts = job.steps.findIndex(item => item.name === 'Herdr acceptance failure artifacts');
       expect(install).toBeGreaterThan(-1); expect(utilities).toBeGreaterThan(install); expect(subset).toBeGreaterThan(utilities); expect(artifacts).toBeGreaterThan(subset);
-      expect(step(job, 'Install').run).toBe('npm ci'); // prepare builds the checkout.
+      expect(step(job, 'Install').run).toBe('pnpm install --frozen-lockfile'); // prepare builds the checkout.
       const checks = jobs.compile!;
       const typecheck = step(checks, 'Herdr acceptance typecheck');
-      expect(typecheck.run).toContain('npm run typecheck:herdr:e2e');
+      expect(typecheck.run).toContain('pnpm run typecheck:herdr:e2e');
       expect(checks.steps.findIndex(item => item.name === 'Install')).toBeLessThan(checks.steps.indexOf(typecheck));
       const command = harnessCommand(job.steps[utilities]!.run!);
       expectWholeHarnessRun(command);
       expectCoreInstallBefore(job, job.steps[utilities]!);
       expect(job.steps.indexOf(step(job, 'Remove runner runtime directory'))).toBeLessThan(utilities);
-      expect(job.steps[subset]!.run).toContain('npm run test:herdr:e2e:ci -- --built');
+      expect(job.steps[subset]!.run).toContain('pnpm run test:herdr:e2e:ci --built');
       expect(job.steps[subset]!.run).not.toContain('SPIDER_HERDR_E2E_HC');
       expect(job.steps[artifacts]!.if).toBe('failure()');
       expect(job.steps[artifacts]!.uses).toBe('actions/upload-artifact@v4');
@@ -817,7 +802,7 @@ describe('CI acceptance contract', () => {
     expect(oldPath?.run ?? '').toContain('scripts/selection/run-root-shard.mjs');
     expect(oldPath.if).toBeUndefined();
     expect(pr.jobs.compile!.if).toBeUndefined();
-    expect(step(pr.jobs.compile!, 'Herdr acceptance typecheck')?.run ?? '').toContain('npm run typecheck:herdr:e2e');
+    expect(step(pr.jobs.compile!, 'Herdr acceptance typecheck')?.run ?? '').toContain('pnpm run typecheck:herdr:e2e');
     const compile = pr.jobs.compile!;
     const confidence = step(compile, harnessStep);
     const removal = step(compile, 'Remove runner runtime directory');
@@ -838,7 +823,7 @@ describe('CI acceptance contract', () => {
     expect(pr.jobs.checks!.steps).toHaveLength(1);
     expect(pr.jobs.checks!.steps[0]!.uses).toBeUndefined();
     for (const job of Object.values(pr.jobs)) for (const item of job.steps ?? []) {
-      expect(item.run ?? '').not.toMatch(/npm run (?:-s )?(?:test:e2e|test:herdr:e2e:ci)/);
+      expect(item.run ?? '').not.toMatch(/pnpm (?:--silent )?run (?:test:e2e|test:herdr:e2e:ci)/);
       if (item.name !== harnessStep) expect(item.run ?? '').not.toContain('--config packages/herdr/e2e/vitest.config.ts');
     }
   });
@@ -1051,13 +1036,13 @@ writeFileSync(output, JSON.stringify({ marker, base, head, changes, policy: read
     }
   });
 
-  it('uses the npm cache in installing jobs and names the required check once per workflow', () => {
+  it('uses the pnpm cache in installing jobs and names the required check once per workflow', () => {
     for (const name of ['ci', 'pr']) {
       expect(source(name).split('typecheck · test · build')).toHaveLength(2);
       for (const [id, job] of Object.entries(workflow(name).jobs)) {
-        if (!job.steps?.some(item => /\bnpm ci\b/.test(item.run ?? ''))) continue;
+        if (!job.steps?.some(item => /\bpnpm install --frozen-lockfile\b/.test(item.run ?? ''))) continue;
         const node = job.steps.find(item => item.uses === 'actions/setup-node@v4');
-        expect(node?.with?.cache, `${name}:${id}`).toBe('npm');
+        expect(node?.with?.cache, `${name}:${id}`).toBe('pnpm');
       }
     }
   });

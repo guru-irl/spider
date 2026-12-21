@@ -40,7 +40,7 @@ it.each(['top-level', 'nested', 'rpc', 'gone', 'file', 'blocked', 'invalid-heade
   const realProcess = core === 'hc' || mode === 'top-level';
   const packageRoot = resolve('.');
   const viewerBundle = join(packageRoot, 'dist/herdr/viewer.mjs');
-  if (realProcess && !existsSync(viewerBundle)) throw new Error(`${viewerBundle}: run npm run build first`);
+  if (realProcess && !existsSync(viewerBundle)) throw new Error(`${viewerBundle}: run pnpm run build first`);
   const h = realProcess ? await createHerdrHarness(core) : await createMemoryViewerHarness();
   cleanups.push(() => h.close());
   if (realProcess) await h.start();

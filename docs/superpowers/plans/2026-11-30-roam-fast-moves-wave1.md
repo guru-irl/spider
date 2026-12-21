@@ -39,11 +39,11 @@ For each test command below, set `CTL_RUN` to the controlled `ctl-run.sh` on the
 Run the bundle gate at each lane's handoff for changes reached by the roaming bundle. A shares normal export and merge code even though the new operations are not wired. B changes a module the CLI already imports. `check-roam-bundle.mjs` exports a function. Running the module by itself does not check the bundle.
 
 ```bash
-npm run build:roam
+pnpm run build:roam
 node --input-type=module -e 'import { assertRoamBundle } from "./scripts/check-roam-bundle.mjs"; assertRoamBundle(".", { requireHelper: true });'
 ```
 
-Both commands must exit 0. Review and land **B, then A**. B has no dependency on the scoped protocol and can land first. On the combined result, repeat the bundle gate and run `npm run typecheck` in CI. Run the following direct typecheck **once** on the combined head in the controlled worktree, not after every task:
+Both commands must exit 0. Review and land **B, then A**. B has no dependency on the scoped protocol and can land first. On the combined result, repeat the bundle gate and run `pnpm run typecheck` in CI. Run the following direct typecheck **once** on the combined head in the controlled worktree, not after every task:
 
 ```bash
 GOMAXPROCS=2 nice -n 10 npx tsgo -p tsconfig.json

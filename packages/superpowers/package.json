@@ -4,6 +4,6 @@
   "type": "module",
   "main": "src/index.ts",
   "scripts": { "test": "vitest run" },
-  "dependencies": { "@spider/db-core": "*", "@spider/ui": "*" },
+  "dependencies": { "@spider/db-core": "workspace:*", "@spider/ui": "workspace:*" },
   "peerDependencies": { "@earendil-works/pi-coding-agent": ">=1.2.0" }
 }

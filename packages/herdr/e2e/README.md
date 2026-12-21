@@ -4,11 +4,11 @@ Run headless stories on GitHub Actions, not on a developer Mac. The commands bel
 
 | Command | Coverage |
 | --- | --- |
-| `npm run test:herdr:e2e` | Linux workflow: packed extension, real pi, owned local hc cores, strict fake app boundary. No native window or real SSH. |
-| `npm run test:herdr:e2e:ci` | Explicit no-hc, no-app, no-SSH subset. Active-core and native stories are **not exercised**. |
-| `npm run typecheck:herdr:e2e` | Acceptance TypeScript, including fixtures and configuration, with repo strictness and isolated declarations. Runs in both CI workflows. |
-| `SPIDER_HERDR_REAL_MACHINE=<explicit-alias> npm run test:herdr:e2e:remote` | Opted-in Linux destination with owned namespaces and independent cleanup. |
-| `SPIDER_HERDR_APP_TESTS=1 SPIDER_HERDR_TEST_DISPLAY_UUID=<chosen-display> SPIDER_HERDR_E2E_APP=<owned-clone-executable> npm run test:herdr:e2e:app` | An owned native copy for each serial story. Missing ownership or interaction capabilities are **blocked**. |
+| `pnpm run test:herdr:e2e` | Linux workflow: packed extension, real pi, owned local hc cores, strict fake app boundary. No native window or real SSH. |
+| `pnpm run test:herdr:e2e:ci` | Explicit no-hc, no-app, no-SSH subset. Active-core and native stories are **not exercised**. |
+| `pnpm run typecheck:herdr:e2e` | Acceptance TypeScript, including fixtures and configuration, with repo strictness and isolated declarations. Runs in both CI workflows. |
+| `SPIDER_HERDR_REAL_MACHINE=<explicit-alias> pnpm run test:herdr:e2e:remote` | Opted-in Linux destination with owned namespaces and independent cleanup. |
+| `SPIDER_HERDR_APP_TESTS=1 SPIDER_HERDR_TEST_DISPLAY_UUID=<chosen-display> SPIDER_HERDR_E2E_APP=<owned-clone-executable> pnpm run test:herdr:e2e:app` | An owned native copy for each serial story. Missing ownership or interaction capabilities are **blocked**. |
 
 The runner builds once, packs once, and supplies `SPIDER_HERDR_E2E_PACKED_ROOT` to `createSuite`. The foundation validates containment and required entries before reusing that root. It packs independently only when no runner root is supplied. `--built` uses the existing build, for CI immediately after its build step; packed-entry digests still must match.
 
@@ -33,14 +33,14 @@ R24 checks negotiated delivery between the current hub and box packages. It runs
 To run R19, R22, H-relay-poll, or the mixed-release R24 stories on a Linux checkout outside CI, use Node 26.4.0 and an owned `hc` executable matching `controls/ci-stories.json`. Keep `hc` and its sibling `herdr-core` under the checkout's owned temporary files. With the absolute path to `hc` in `PINNED_HC`, run:
 
 ```sh
-npm run build
+pnpm run build
 bash scripts/ci/build-legacy-intercom.sh
-SPIDER_HERDR_E2E_HC="$PINNED_HC" npm run test:herdr:e2e -- --built --tier headless --story R19
+SPIDER_HERDR_E2E_HC="$PINNED_HC" pnpm run test:herdr:e2e --built --tier headless --story R19
 ```
 
 Replace `R19` with the story you want to run.
 
-The script checks out the revision pinned in `controls/ci-stories.json`, runs `npm ci`, prunes development dependencies, and prints the package location. It requires network access to install the pinned dependencies. It refuses to overwrite an existing compatibility directory and prints its path. Move an incomplete or obsolete directory aside before building again.
+The script checks out the revision pinned in `controls/ci-stories.json`, uses the historical revision's npm lockfile, prunes development dependencies, and prints the package location. It requires network access to install the pinned dependencies. It refuses to overwrite an existing compatibility directory and prints its path. Move an incomplete or obsolete directory aside before building again.
 
 Run `-f stories=R22` in Linux CI to test direct delivery between owned cores and offline replay on an ordinary local broker. R22 checks that a missing route or a stale home cannot deliver, and that losing the reply to a successful delivery does not cause a resend. It uses one worker and the existing five-minute limit. R22 is excluded from all defaults. Download `herdr-headless-evidence-R22` or `herdr-headless-evidence-R19` after a successful run.
 
@@ -79,7 +79,7 @@ These checks prove launch isolation and command transport. They do not certify S
 Run these stories only in the Linux stories workflow, with its pinned core and packed build. They run serially against independently owned cores connected by synthetic transport. The app boundary owns placement only; targets, proxies, source pi sessions, viewers and consoles are real packed processes. They are excluded from the no-core `ci` and real-machine `remote` profiles.
 
 ```sh
-npm run test:herdr:e2e -- --built --tier headless \
+pnpm run test:herdr:e2e --built --tier headless \
   --story B01,B02,B03,B04,B05,B06,B07,B08
 ```
 
@@ -106,7 +106,7 @@ After compatibility checks, prepare separate 0.1.13 and 0.1.16 copies with `prep
 SPIDER_HERDR_APP_TESTS=1 \
 SPIDER_HERDR_TEST_DISPLAY_UUID="$OWNED_DISPLAY_UUID" \
 SPIDER_HERDR_E2E_APP="$OWNED_APP_BINARY" \
-npm run test:herdr:e2e -- --built --tier app \
+pnpm run test:herdr:e2e --built --tier app \
   --story B01,B02,B03,B04,B05,B06,B07,B08
 ```
 
@@ -145,7 +145,7 @@ Selection is dynamic by tier and ID. `--story S52,S54` and `--task setup|remote|
 Run R10 in the GitHub Linux headless workflow. The preparation job builds the release, and each story invocation packs it using this command:
 
 ```sh
-npm run test:herdr:e2e -- --built --tier headless --story R10
+pnpm run test:herdr:e2e --built --tier headless --story R10
 ```
 
 R10 and R18 are in `headless`, not the no-core `ci` tier. They use one worker and keep

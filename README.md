@@ -117,7 +117,7 @@ Spider loads `.spider/skills` only when Pi trusts the project. If Pi does not pr
 
 ## Run compatibility tests
 
-Before `npm test` or an individual compatibility test, prepare both pinned schema 14 sources from local Git objects. Run these commands in Bash from the checkout root, then run tests in the same shell:
+Before `pnpm test` or an individual compatibility test, prepare both pinned schema 14 sources from local Git objects. Run these commands in Bash from the checkout root, then run tests in the same shell:
 
 ```bash
 archives=$(GIT_NO_LAZY_FETCH=1 bash scripts/ci/roam-v14-source.sh --offline) || exit 1

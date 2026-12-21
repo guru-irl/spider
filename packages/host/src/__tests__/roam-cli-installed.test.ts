@@ -41,15 +41,15 @@ it("the published tarball runs both link commands with their shipped imports", (
   };
   const f = fixture();
   const env = { ...f.env, npm_config_cache: join(f.root, "npm-cache"), npm_config_logs_dir: join(f.root, "npm-logs"), npm_config_update_notifier: "false" };
-  const packed = timed("npm pack", () => spawnSync("npm", ["pack", "--json", "--ignore-scripts", "--pack-destination", f.root], {
+  const packed = timed("pnpm pack", () => spawnSync("pnpm", ["pack", "--json", "--config.ignore-scripts=true", "--pack-destination", f.root], {
     cwd: resolve("."), env, encoding: "utf8", timeout: 4000,
   }));
   expect(packed.status, packed.stderr).toBe(0);
-  const [packageInfo] = JSON.parse(packed.stdout) as Array<{ filename: string; files: Array<{ path: string }> }>;
+  const packageInfo = JSON.parse(packed.stdout) as { filename: string; files: Array<{ path: string }> };
   const scripts = ["link.mjs", "dev-link.mjs", "link-roam.mjs", "extension-shim.mjs", "pi-agent-dir.mjs"].map(name => `scripts/${name}`);
   const listed = new Set(packageInfo.files.map(file => file.path));
   expect(scripts.filter(file => !listed.has(file))).toEqual([]);
-  const archive = join(f.root, packageInfo.filename);
+  const archive = packageInfo.filename;
   const listing = timed("tar list", () => spawnSync("tar", ["-tzf", archive], { env, encoding: "utf8", timeout: 2000 }));
   expect(listing.status, listing.stderr).toBe(0);
   const archiveEntries = new Set(listing.stdout.split("\n"));

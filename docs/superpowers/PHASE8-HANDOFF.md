@@ -101,7 +101,7 @@ the deferred Phase-6 flat↔nested organism-config reconciliation.**
    ```
    npx vitest run <touched packages>
    npx tsgo -p tsconfig.json            # must print nothing / exit 0
-   npm run build                        # must end "assert-bundle: OK"
+   pnpm run build                        # must end "assert-bundle: OK"
    npx --yes madge --circular --extensions ts packages/*/src   # "No circular dependency"
    ```
 3. **Commit per task**, author pinned:

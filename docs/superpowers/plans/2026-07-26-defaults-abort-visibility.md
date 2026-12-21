@@ -162,7 +162,7 @@ script lives in **`code`**, which is absent from the pick list. So it falls thro
 - Run the mutation checks listed for your task. Grep your `/*MUT*/` marker to confirm it
   landed on the intended line, confirm it still compiles, and confirm the fixture actually
   *reaches* the mutated branch — a mutation that silently no-ops looks exactly like a pass.
-- `npm run typecheck` **and** `npx vitest run` must be green before commit. Never commit red.
+- `pnpm run typecheck` **and** `npx vitest run` must be green before commit. Never commit red.
 - Dependency DAG: `subagents` must NEVER import `@spider/host`; `@spider/ui` must NEVER
   import `@spider/subagents`. No deep imports from `@earendil-works/pi-coding-agent`.
 - Scratch under `.spider/scratch/` — never `/tmp`.

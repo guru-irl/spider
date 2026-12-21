@@ -54,7 +54,7 @@ Read it with this plan. File references use `606073e4f`.
   source importer sweep and the supplied repo guard suite for file inventory
   changes. Kill the three named mutants in an independent short-root copy,
   never in an active checkout. Run one typecheck and one build at handoff,
-  without overlapping them with tests. Use `npm run typecheck:herdr:e2e` for a
+  without overlapping them with tests. Use `pnpm run typecheck:herdr:e2e` for a
   story-only task. Stage only owned paths; commit with `git commit -F`.
 
 ## Checkpoint focus

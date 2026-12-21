@@ -1,9 +1,9 @@
-// Verify npm's file list; assert-bundle.mjs separately verifies the tarball bytes.
+// Verify pnpm's file list; assert-bundle.mjs separately verifies the tarball bytes.
 const fs = require('node:fs');
 const roamEntries = require('./roam-entries.json');
 let input = '';
 process.stdin.on('data', chunk => { input += chunk; }).on('end', () => {
-  const [pack] = JSON.parse(input);
+  const pack = JSON.parse(input);
   const files = pack.files.map(file => file.path);
   const skillDirs = ['packages/superpowers/skills', 'packages/pstack/skills', 'packages/intercom/skills', 'skills/setup-spider', 'packages/superpowers/spider-skills'];
   const skills = skillDirs.flatMap(dir => fs.readdirSync(dir, { recursive: true })

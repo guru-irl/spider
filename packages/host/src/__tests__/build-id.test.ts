@@ -125,8 +125,8 @@ describe("doctor bundle line", () => {
       : `// ${state === "mismatch" ? marker.replace("bbe9f61", "abcdef0") : marker}\n`;
     const file = fixture(`hint-${state}`, content);
     const context = { identity: loaded, url: new URL(`file://${file}`).href };
-    expect(runtime.bundleDoctorLine(context)).toContain("loaded without reload support: for a linked checkout run npm run link, then restart pi once");
-    expect(runtime.bundleDoctorLine({ ...context, url: context.url + "?build=1-2" })).not.toContain("run npm run link");
+    expect(runtime.bundleDoctorLine(context)).toContain("loaded without reload support: for a linked checkout run pnpm run link, then restart pi once");
+    expect(runtime.bundleDoctorLine({ ...context, url: context.url + "?build=1-2" })).not.toContain("run pnpm run link");
   });
   it.each([
     ["current", `// ${marker}\nthrow new Error('must not execute');`, "- bundle: current ("],

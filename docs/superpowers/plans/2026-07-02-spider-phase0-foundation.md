@@ -2209,7 +2209,7 @@ Expected: `esbuild: wrote dist/extension.js` then `assert-bundle: OK (...)`.
 
 - [ ] **Step 4: Run the composite build**
 
-Run: `npm run build`
+Run: `pnpm run build`
 Expected: `tsc -b` succeeds, bundle written, assert passes. (`tsc -b` requires the project references from Task 1 to typecheck cleanly.)
 
 - [ ] **Step 5: Commit**
@@ -2332,7 +2332,7 @@ git commit -m "build: postinstall native self-check (better-sqlite3 + sqlite-vec
 
 - [ ] **Step 1: Typecheck the whole graph**
 
-Run: `npm run typecheck`
+Run: `pnpm run typecheck`
 Expected: no errors.
 
 - [ ] **Step 2: Run all tests**
@@ -2342,7 +2342,7 @@ Expected: all Phase 0 suites pass — `paths`, `db`, `migrate`, `registry`, `eve
 
 - [ ] **Step 3: Full build**
 
-Run: `npm run build`
+Run: `pnpm run build`
 Expected: `tsc -b` clean, `dist/extension.js` written, `assert-bundle: OK`.
 
 - [ ] **Step 4: Confirm zero temp-dir usage in source**
@@ -2389,7 +2389,7 @@ git commit -m "chore: Phase 0 green — typecheck + full suite + bundle gate"
 ## Risks & Validation Notes
 
 1. **sqlite-vec prebuilt coverage (native).** `sqlite-vec` ships loadable extensions per-platform; on an exotic arch the prebuild may be absent → `loadVec()` throws. Phase 0 surfaces this in `control doctor` and in Task 7; production degrades to FTS-only (Phase 2). **Validate:** run Task 7 + `control doctor` on the actual target OS/arch. If it fails in the dev env, treat as a genuine wiring gap and pin a known-good `sqlite-vec` version.
-2. **better-sqlite3 vs node:sqlite.** The contract mandates better-sqlite3 (needed for `loadExtension`, which `node:sqlite` gates differently). This plan uses better-sqlite3 directly (unlike context-mode's runtime-switching `loadDatabase`). On Node 26 + macOS arm64 better-sqlite3's native compile has historically broken (#551); prebuilds usually cover it. **Validate:** `npm run build` + `npm test` on each target platform before shipping.
+2. **better-sqlite3 vs node:sqlite.** The contract mandates better-sqlite3 (needed for `loadExtension`, which `node:sqlite` gates differently). This plan uses better-sqlite3 directly (unlike context-mode's runtime-switching `loadDatabase`). On Node 26 + macOS arm64 better-sqlite3's native compile has historically broken (#551); prebuilds usually cover it. **Validate:** `pnpm run build` + `npm test` on each target platform before shipping.
 3. **pi extension API shape.** `registerTool`/`registerCommand`/`on` signatures are inferred from context-mode + the bridge's `PiLikeAPI`. Exact arg tuples for `execute(toolCallId, params, ctx)` and hook return contracts (TC1/TC4/TC6) are pinned from the spec, but the live `@earendil-works/pi-coding-agent` types should be confirmed. **Validate:** typecheck host against the installed peer dep; smoke-load in a headless pi at end of phase (deferred smoke — Phase 0 uses a `fakePi` unit stub).
 4. **`git rev-parse --git-common-dir` cwd semantics.** Returns a path relative to cwd for the main worktree (`.git`) and an absolute path for linked worktrees. `resolveProject` resolves+realpaths both so worktrees share one key. **Validate:** Task 5 covers git-init + non-git; add a linked-worktree case if worktree-sharing is load-bearing before Phase 4.
 5. **postinstall best-effort vs hard-fail.** context-mode hard-fails old Node on Linux; this plan warns-and-continues to keep contributor installs unblocked, but leaves the Node floor as a warning only. If the project wants a hard gate, escalate — flagged as a product decision, not silently chosen.

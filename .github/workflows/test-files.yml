@@ -46,11 +46,12 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: '22.23.4'
+      - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         if: steps.inputs.outputs.root == 'true'
         with:
           node-version: '26.4.0'
-          cache: npm
+          cache: pnpm
 
       - name: Prepare isolated scratch
         if: steps.inputs.outputs.root == 'true'
@@ -62,7 +63,7 @@ jobs:
 
       - name: Install
         if: steps.inputs.outputs.root == 'true'
-        run: npm ci
+        run: pnpm install --frozen-lockfile
 
       - name: Remove runner runtime directory
         if: steps.inputs.outputs.root == 'true'
@@ -111,10 +112,11 @@ jobs:
           FILES: ${{ inputs.files }}
           REPEAT: ${{ inputs.repeat }}
         run: bash scripts/ci/test-files-inputs.sh
+      - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
           node-version: '26.4.0'
-          cache: npm
+          cache: pnpm
 
       - name: Prepare isolated scratch
         run: mkdir -p "$PWD/.spider/scratch/tmp"
@@ -123,7 +125,7 @@ jobs:
         run: command -v sqlite3 || (sudo apt-get update && sudo apt-get install -y sqlite3)
 
       - name: Install
-        run: npm ci
+        run: pnpm install --frozen-lockfile
 
       - name: Remove runner runtime directory
         run: |

@@ -13,7 +13,7 @@ Spec: [Herdr integration](../specs/2026-11-01-herdr-integration.md). Read both d
 ## Global constraints
 
 - The supported baseline is Node.js 22.19.0, pi 1.2.0, hc 0.1.16, and herdr-app 0.1.11. Keep package engines >=22.19.0 and test CI on both 22.19.0 and 26.x. Destinations need Node >=22.19.0 through configured absolute nodePath or their PATH.
-- No npm dependency is added. Use existing packages and Node built-ins. Never run npm install or npm ci.
+- No npm dependency is added. Use existing packages and Node built-ins. Never run npm install or pnpm install --frozen-lockfile.
 - Public artifacts contain only generic configuration and fixtures. User inventories, machine policies, and session paths stay outside the repository.
 - Pi remains the only program-status reporter. The adapter contributes owned pending-child state through the native terminal setter.
 - The exact status enable predicate is `ctx.mode === "tui" && process.env.PI_SUBAGENT_CHILD !== "1" && Boolean(process.env.HC_TERMINAL_ID)`.
@@ -284,7 +284,7 @@ Add cases for split UTF-8 JSON, nonzero CLI exits, oversized replies, missing hc
 
 - [ ] Step 3. Implement the produced signatures in the owned files. Spawn argv without a shell. Preserve HC_SESSION and caller variables. Parse stdout and structured stderr separately. Validate lengths, versions, and selected-core identity. Reject missing on machines and a malformed reply. Resolve the workspace link in this worktree only, without installing packages.
 
-- [ ] Step 4. Repeat `npm test -- packages/herdr/src/__tests__/client.test.ts`. Expect PASS for every case in that file. Run the part's acceptance export after its real dependencies are available. Run `npm run typecheck` before committing.
+- [ ] Step 4. Repeat `npm test -- packages/herdr/src/__tests__/client.test.ts`. Expect PASS for every case in that file. Run the part's acceptance export after its real dependencies are available. Run `pnpm run typecheck` before committing.
 
 - [ ] Step 5. Check `git status --porcelain` and the required author identity. Stage only the task's owned files and commit the passing change.
 
@@ -325,7 +325,7 @@ Test duplicate seq, partial records, stale generations, heartbeat timeout, disco
 
 - [ ] Step 3. Implement the produced signatures in the owned files. Keep one subscriber, buffer records on LF, reconcile snapshots and sequence numbers, detect the 15-second heartbeat, and resubscribe with bounded backoff. Resolve owner placement from the app document by terminal address and return IDs.
 
-- [ ] Step 4. Repeat `npm test -- packages/herdr/src/__tests__/events.test.ts`. Expect PASS for every case in that file. Run the part's acceptance export after its real dependencies are available. Run `npm run typecheck` before committing.
+- [ ] Step 4. Repeat `npm test -- packages/herdr/src/__tests__/events.test.ts`. Expect PASS for every case in that file. Run the part's acceptance export after its real dependencies are available. Run `pnpm run typecheck` before committing.
 
 - [ ] Step 5. Check `git status --porcelain` and the required author identity. Stage only the task's owned files and commit the passing change.
 
@@ -376,7 +376,7 @@ The fake is a transport substitute, not the expected-result generator. Its scena
 
 - [ ] Step 3. Implement the produced signatures in the owned files. Use test-owned directories and actual child processes. The fake hc implements the observed JSON, lifecycle, file-transfer, parent, and observer contracts. Real mode starts two isolated cores with a local fake transport and proves socket paths before mutation. Fence app connections before opening a window.
 
-- [ ] Step 4. Repeat `npm test -- packages/herdr/src/__tests__/harness.test.ts`. Expect PASS for every case in that file. Run the part's acceptance export after its real dependencies are available. Run `npm run typecheck` before committing.
+- [ ] Step 4. Repeat `npm test -- packages/herdr/src/__tests__/harness.test.ts`. Expect PASS for every case in that file. Run the part's acceptance export after its real dependencies are available. Run `pnpm run typecheck` before committing.
 
 - [ ] Step 5. Check `git status --porcelain` and the required author identity. Stage only the task's owned files and commit the passing change.
 
@@ -420,7 +420,7 @@ The module contract uses the repository's pi devDependency modules, not an assum
 
 - [ ] Step 3. Implement the produced signatures in the owned files. Capture the terminal synchronously with an empty widget factory. Validate the installed programStatus cache through a boundary adapter and seed the latest native status before wrapping. If no native value exists, wait for the setter rather than guessing idle. Delegate only contributed idle/done values to the original setter. Use the original formatter and cache. Install only with the exact TUI, top-level, HC predicate.
 
-- [ ] Step 4. Repeat `npm test -- packages/herdr/src/__tests__/status.test.ts`. Expect PASS for every case in that file. Run the part's acceptance export after its real dependencies are available. Run `npm run typecheck` before committing.
+- [ ] Step 4. Repeat `npm test -- packages/herdr/src/__tests__/status.test.ts`. Expect PASS for every case in that file. Run the part's acceptance export after its real dependencies are available. Run `pnpm run typecheck` before committing.
 
 - [ ] Step 5. Check `git status --porcelain` and the required author identity. Stage only the task's owned files and commit the passing change.
 
@@ -461,7 +461,7 @@ Pin 1 MiB feeds, 256 KiB frames, 64 KiB transcript pages, 16 KiB steer text, and
 
 - [ ] Step 3. Implement the produced signatures in the owned files. Use per-session atomic writes and user-only permissions. Separate capability files from feeds and labels. Limit operations to run subscription, steering, view opening, and ping. Enforce ownership, frame bounds, cursors, and backpressure before calling an action. Obtain current placement from owner core labels and validated read-only app-layout facts; publish null for unknown names/order. Keep live status and IPC working for nonpersistent sessions.
 
-- [ ] Step 4. Repeat `npm test -- packages/herdr/src/__tests__/feed-ipc.test.ts`. Expect PASS for every case in that file. Run the part's acceptance export after its real dependencies are available. Run `npm run typecheck` before committing.
+- [ ] Step 4. Repeat `npm test -- packages/herdr/src/__tests__/feed-ipc.test.ts`. Expect PASS for every case in that file. Run the part's acceptance export after its real dependencies are available. Run `pnpm run typecheck` before committing.
 
 - [ ] Step 5. Check `git status --porcelain` and the required author identity. Stage only the task's owned files and commit the passing change.
 
@@ -503,7 +503,7 @@ Run and todo reconciliation is two seconds. Usage is at most once per 30 seconds
 
 - [ ] Step 3. Implement the produced signatures in the owned files. Build one host adapter over real test-owned DBs. Filter session-owned rows exactly. Use listActive for pending counts and a separate retained-completion query for finished child rows. Derive canSteer from child_mode plus getChild(owner.sessionId, runId)?.steer. Keep shared scope truthful. Produce stable run-event and job-journal notification IDs and shared period-plus-threshold budget IDs; never invent a budget owner. Publish after committed changes and use bounded reconciliation. Expose read-only scheduler state without changing delivery or persistence.
 
-- [ ] Step 4. Repeat `npm test -- packages/herdr/src/__tests__/data-source.test.ts`. Expect PASS for every case in that file. Run the part's acceptance export after its real dependencies are available. Run `npm run typecheck` before committing.
+- [ ] Step 4. Repeat `npm test -- packages/herdr/src/__tests__/data-source.test.ts`. Expect PASS for every case in that file. Run the part's acceptance export after its real dependencies are available. Run `pnpm run typecheck` before committing.
 
 - [ ] Step 5. Check `git status --porcelain` and the required author identity. Stage only the task's owned files and commit the passing change.
 
@@ -547,7 +547,7 @@ Add top-level on?: string to ExecuteOptions. Put the destination file under the 
 
 - [ ] Step 3. Implement the produced signatures in the owned files. Select the remote route before local runtime discovery or temporary command creation. Keep language preparation under context licensing. Pass on into exec, exec_file, and every batch entry. Reject per-entry on and preflight the whole batch. Preserve existing output shaping.
 
-- [ ] Step 4. Repeat `npm test -- packages/context/src/__tests__/remote-plan.test.ts`. Expect PASS for every case in that file. Run the part's acceptance export after its real dependencies are available. Run `npm run typecheck` before committing.
+- [ ] Step 4. Repeat `npm test -- packages/context/src/__tests__/remote-plan.test.ts`. Expect PASS for every case in that file. Run the part's acceptance export after its real dependencies are available. Run `pnpm run typecheck` before committing.
 
 - [ ] Step 5. Check `git status --porcelain` and the required author identity. Stage only the task's owned files and commit the passing change.
 
@@ -588,7 +588,7 @@ The echoProgram reads stdin to EOF before printing EOF. Add `an owner crash befo
 
 - [ ] Step 3. Implement the produced signatures in the owned files. Wait for the nonce release file without reading stdin. Build a destination-local environment, strip bypasses, and never import the local host PATH. Reuse the versioned digest-checked runtime install. Spawn exact argv with stdin from /dev/null, pipe and mirror stdout/stderr, write durable raw logs and immutable base64 chunks, and publish only complete chunk indexes. Forward signals to the payload group, persist the receipt, then re-raise a terminating signal in the wrapper.
 
-- [ ] Step 4. Repeat `npm test -- packages/herdr/src/__tests__/remote-runtime.test.ts`. Expect PASS for every case in that file. Run the part's acceptance export after its real dependencies are available. Run `npm run typecheck` before committing.
+- [ ] Step 4. Repeat `npm test -- packages/herdr/src/__tests__/remote-runtime.test.ts`. Expect PASS for every case in that file. Run the part's acceptance export after its real dependencies are available. Run `pnpm run typecheck` before committing.
 
 - [ ] Step 5. Check `git status --porcelain` and the required author identity. Stage only the task's owned files and commit the passing change.
 
@@ -628,7 +628,7 @@ Acceptance scenario C drives on through real registered exec, exec_file, and bat
 
 - [ ] Step 3. Implement the produced signatures in the owned files. Keep local receipt paths and exact result discriminators. Read only payload streams into context previews. Apply current 100 MiB capture and 10,000-byte text limits at the existing output boundary. Call jobs.detach before returning a background timeout and jobs.consumeNotice before returning a synchronous outcome. Keep detached journals recoverable.
 
-- [ ] Step 4. Repeat `npm test -- packages/herdr/src/__tests__/remote-execute.test.ts`. Expect PASS for every case in that file. Run the part's acceptance export after its real dependencies are available. Run `npm run typecheck` before committing.
+- [ ] Step 4. Repeat `npm test -- packages/herdr/src/__tests__/remote-execute.test.ts`. Expect PASS for every case in that file. Run the part's acceptance export after its real dependencies are available. Run `pnpm run typecheck` before committing.
 
 - [ ] Step 5. Check `git status --porcelain` and the required author identity. Stage only the task's owned files and commit the passing change.
 
@@ -672,7 +672,7 @@ Test lost/restarted, missed snapshots, duplicate finish, viewer exit zero with r
 
 - [ ] Step 3. Implement the produced signatures in the owned files. Start one in-process monitor on every session_start, including startup, resume, and reload. Remove all external-monitor process, socket, lease, and run-delegation designs. Reconcile the journal, remote receipts, original finished events, and observed transcript notices before delivering missed outcomes. Allocate job IDs before launch, subscribe before spawning, journal phases and notice state atomically, and reconcile labels after uncertain replies. Verify the runtime receipt and cross-check retained original finished events. A valid receipt alone settles an expired record. Notify directly through the owning pi process. Start with noticeMode=tool, withhold a finish while its waiter exists, and consume the notice before a synchronous return. Switch to async only after explicit detach or proved waiter loss.
 
-- [ ] Step 4. Repeat `npm test -- packages/herdr/src/__tests__/jobs.test.ts`. Expect PASS for every case in that file. Run the part's acceptance export after its real dependencies are available. Run `npm run typecheck` before committing.
+- [ ] Step 4. Repeat `npm test -- packages/herdr/src/__tests__/jobs.test.ts`. Expect PASS for every case in that file. Run the part's acceptance export after its real dependencies are available. Run `pnpm run typecheck` before committing.
 
 - [ ] Step 5. Check `git status --porcelain` and the required author identity. Stage only the task's owned files and commit the passing change.
 
@@ -717,7 +717,7 @@ Test app unavailable, fast failure, two-pane capacity, FIFO third job, two detac
 
 - [ ] Step 3. Implement the produced signatures in the owned files. Create a parentless local observe terminal with explicit --no-parent and the owner tab labels. Read the LOCAL observer with hc.read(address, {lines: 100}) and require its nonce marker plus actual app-document membership. A pane with no marker must produce no release write. Pass --no-notify on the observer launch. Release a detached pane after the tool call returns and retain its row and view action. Use native horizontal adoption, no selected-tab assumptions, and a ten-second acknowledgement deadline.
 
-- [ ] Step 4. Repeat `npm test -- packages/herdr/src/__tests__/placement.test.ts`. Expect PASS for every case in that file. Run the part's acceptance export after its real dependencies are available. Run `npm run typecheck` before committing.
+- [ ] Step 4. Repeat `npm test -- packages/herdr/src/__tests__/placement.test.ts`. Expect PASS for every case in that file. Run the part's acceptance export after its real dependencies are available. Run `pnpm run typecheck` before committing.
 
 - [ ] Step 5. Check `git status --porcelain` and the required author identity. Stage only the task's owned files and commit the passing change.
 
@@ -759,7 +759,7 @@ Test a 30-second refresh and 120-second validity window, failed refresh with val
 
 - [ ] Step 3. Implement the produced signatures in the owned files. Parse operands without executing SSH config. Normalize user, URI, port, IPv6, HostName, jump and explicit proxy targets. Key atomic caches by exact core namespace. Preserve argv for non-managed hosts.
 
-- [ ] Step 4. Repeat `npm test -- packages/herdr/src/__tests__/ssh-policy.test.ts`. Expect PASS for every case in that file. Run the part's acceptance export after its real dependencies are available. Run `npm run typecheck` before committing.
+- [ ] Step 4. Repeat `npm test -- packages/herdr/src/__tests__/ssh-policy.test.ts`. Expect PASS for every case in that file. Run the part's acceptance export after its real dependencies are available. Run `pnpm run typecheck` before committing.
 
 - [ ] Step 5. Check `git status --porcelain` and the required author identity. Stage only the task's owned files and commit the passing change.
 
@@ -803,7 +803,7 @@ Use a local script generator defined in ssh-environment.test.ts for the named te
 
 - [ ] Step 3. Implement the produced signatures in the owned files. Prepend after PATH normalization and pass the final immutable environment to the caller's script generator. L2 separately proves the real executor uses that environment after C is composed. Install the tool guard before the bash opt-out and context route. Replace bash through its public spawnHook definition and handle user_bash through public local operations. Apply the final child merge to RPC and print.
 
-- [ ] Step 4. Repeat `npm test -- packages/herdr/src/__tests__/ssh-environment.test.ts`. Expect PASS for every case in that file. Run the part's acceptance export after its real dependencies are available. Run `npm run typecheck` before committing.
+- [ ] Step 4. Repeat `npm test -- packages/herdr/src/__tests__/ssh-environment.test.ts`. Expect PASS for every case in that file. Run the part's acceptance export after its real dependencies are available. Run `pnpm run typecheck` before committing.
 
 - [ ] Step 5. Check `git status --porcelain` and the required author identity. Stage only the task's owned files and commit the passing change.
 
@@ -842,7 +842,7 @@ Preflight managed scp/SFTP endpoints, rsync -e/RSYNC_RSH, and explicit Git SSH t
 
 - [ ] Step 3. Implement the produced signatures in the owned files. Resolve the trusted wrapper identity before granting the per-operation environment. Audit only owner, wrapper, reason, and destination. Clear capability and bypass values before ordinary payloads and agents.
 
-- [ ] Step 4. Repeat `npm test -- packages/herdr/src/__tests__/ssh-admin.test.ts`. Expect PASS for every case in that file. Run the part's acceptance export after its real dependencies are available. Run `npm run typecheck` before committing.
+- [ ] Step 4. Repeat `npm test -- packages/herdr/src/__tests__/ssh-admin.test.ts`. Expect PASS for every case in that file. Run the part's acceptance export after its real dependencies are available. Run `pnpm run typecheck` before committing.
 
 - [ ] Step 5. Check `git status --porcelain` and the required author identity. Stage only the task's owned files and commit the passing change.
 
@@ -885,7 +885,7 @@ Test queued, paused, print, error, finished, reconnect gap, multibyte split, chi
 
 - [ ] Step 3. Implement the produced signatures in the owned files. Create one local parented viewer per full run ID with --no-notify. Read bounded transcript/event pages and sanitize control sequences. Keep the transcript read-only and its composer separate. Reuse terminals for peek actions and park when the strip is full.
 
-- [ ] Step 4. Repeat `npm test -- packages/herdr/src/__tests__/viewers.test.ts`. Expect PASS for every case in that file. Run the part's acceptance export after its real dependencies are available. Run `npm run typecheck` before committing.
+- [ ] Step 4. Repeat `npm test -- packages/herdr/src/__tests__/viewers.test.ts`. Expect PASS for every case in that file. Run the part's acceptance export after its real dependencies are available. Run `pnpm run typecheck` before committing.
 
 - [ ] Step 5. Check `git status --porcelain` and the required author identity. Stage only the task's owned files and commit the passing change.
 
@@ -924,7 +924,7 @@ Add a real local RPC child with a test-owned deterministic provider. Assert its 
 
 - [ ] Step 3. Implement the produced signatures in the owned files. Check current capability at submission, call the owning message action, and render its real acknowledgement. Do not write to the child terminal or silently resend uncertainty.
 
-- [ ] Step 4. Repeat `npm test -- packages/herdr/src/__tests__/viewer-steering.test.ts`. Expect PASS for every case in that file. Run the part's acceptance export after its real dependencies are available. Run `npm run typecheck` before committing.
+- [ ] Step 4. Repeat `npm test -- packages/herdr/src/__tests__/viewer-steering.test.ts`. Expect PASS for every case in that file. Run the part's acceptance export after its real dependencies are available. Run `pnpm run typecheck` before committing.
 
 - [ ] Step 5. Check `git status --porcelain` and the required author identity. Stage only the task's owned files and commit the passing change.
 
@@ -964,7 +964,7 @@ Build the source over actual test-owned SQLite records and transcript files, not
 
 - [ ] Step 3. Implement the produced signatures in the owned files. Resolve the exact session-bound DB, validate run ownership, and page committed events plus complete child transcript records. Keep an opaque cursor with event position and transcript byte offset. Preserve partial UTF-8 records across reads and send gap for invalidated cursors. L2 only binds this adapter to the endpoint; it does not implement another transcript source.
 
-- [ ] Step 4. Repeat `npm test -- packages/herdr/src/__tests__/run-transcript.test.ts`. Expect PASS for every case in that file. Run `npm run typecheck` and `git diff --check` before committing.
+- [ ] Step 4. Repeat `npm test -- packages/herdr/src/__tests__/run-transcript.test.ts`. Expect PASS for every case in that file. Run `pnpm run typecheck` and `git diff --check` before committing.
 
 - [ ] Step 5. Check `git status --porcelain` and the required author identity. Stage only the task's owned files and commit the passing change.
 
@@ -1008,7 +1008,7 @@ Test symlink aliases, another core with the same t1, normal exit retention, new/
 
 - [ ] Step 3. Implement the produced signatures in the owned files. Record one process-presence file before any HC enable predicate, using currentSession even when owner() is null, and remove it on clean shutdown. Write one association per terminal with recordedAt and coreStartedAt, and one lease per canonical file. Claim before launching pi, transfer the token to its process, and verify PID plus start identity before reclaiming. Session change hooks protect supported switches before another writer opens.
 
-- [ ] Step 4. Repeat `npm test -- packages/herdr/src/__tests__/sessions.test.ts`. Expect PASS for every case in that file. Run the part's acceptance export after its real dependencies are available. Run `npm run typecheck` before committing.
+- [ ] Step 4. Repeat `npm test -- packages/herdr/src/__tests__/sessions.test.ts`. Expect PASS for every case in that file. Run the part's acceptance export after its real dependencies are available. Run `pnpm run typecheck` before committing.
 
 - [ ] Step 5. Check `git status --porcelain` and the required author identity. Stage only the task's owned files and commit the passing change.
 
@@ -1047,7 +1047,7 @@ Test interactive versus noninteractive shells, absent HC, already-running pi, mi
 
 - [ ] Step 3. Implement the produced signatures in the owned files. Use one marked bash/zsh block and an interactive-HC predicate. Print an offer and define the function. The function calls the leased launcher with absolute file and cwd, preserving safe launch environment. After a proved core restart, invoke the leased launcher in the restored shell itself. No extra terminal is created. Reserve the fresh hc run --bg --no-notify --no-parent --outlive-parent path for cutover only.
 
-- [ ] Step 4. Repeat `npm test -- packages/herdr/src/__tests__/resume.test.ts`. Expect PASS for every case in that file. Run the part's acceptance export after its real dependencies are available. Run `npm run typecheck` before committing.
+- [ ] Step 4. Repeat `npm test -- packages/herdr/src/__tests__/resume.test.ts`. Expect PASS for every case in that file. Run the part's acceptance export after its real dependencies are available. Run `pnpm run typecheck` before committing.
 
 - [ ] Step 5. Check `git status --porcelain` and the required author identity. Stage only the task's owned files and commit the passing change.
 
@@ -1094,7 +1094,7 @@ Test one unrecorded pi process that stays blocking after all selected recorded s
 
 - [ ] Step 3. Implement the produced signatures in the owned files. Read latest metadata names without writer-capable SessionManager.open. Refuse ambiguous names and any uncertain pi process. Run from the plain-shell CLI. /herdr-setup only prints the exact command and cutover steps. Wait until every opened file is free, using all process presence and blocking unaccounted PIDs, then create leased tabs in each original cwd and journal IDs.
 
-- [ ] Step 4. Repeat `npm test -- packages/herdr/src/__tests__/spaces.test.ts`. Expect PASS for every case in that file. Run the part's acceptance export after its real dependencies are available. Run `npm run typecheck` before committing.
+- [ ] Step 4. Repeat `npm test -- packages/herdr/src/__tests__/spaces.test.ts`. Expect PASS for every case in that file. Run the part's acceptance export after its real dependencies are available. Run `pnpm run typecheck` before committing.
 
 - [ ] Step 5. Check `git status --porcelain` and the required author identity. Stage only the task's owned files and commit the passing change.
 
@@ -1146,7 +1146,7 @@ The config fixture has worker and reviewer without thinking suffixes and no watc
 
 - [ ] Step 3. Implement the produced signatures in the owned files. Merge the selected project's role map per role and call resolveRoleDefaults over the registry catalog. Add the watcher light/low policy. Check configured pins for availability before automatic fallback can hide an unavailable configured model. Generate command frontmatter with safe argv quoting, provider-qualified model, and explicit thinking. Use a recipe with no model IDs and an empty native template body. Put role instructions in a separate file passed through --append-system-prompt. Use default names spider-reviewer/worker/watcher. Keep managed and licence markers inside frontmatter. Reject unresolved policy before writing.
 
-- [ ] Step 4. Repeat `npm test -- packages/herdr/src/__tests__/templates.test.ts`. Expect PASS for every case in that file. Also run `npm test -- packages/host/src/__tests__/model-policy.test.ts packages/host/src/__tests__/models-catalog.test.ts` and expect PASS, since adding a role to ROLE_POLICY must not leave the combined suite red. Run the part's acceptance export after its real dependencies are available. Run `npm run typecheck` before committing.
+- [ ] Step 4. Repeat `npm test -- packages/herdr/src/__tests__/templates.test.ts`. Expect PASS for every case in that file. Also run `npm test -- packages/host/src/__tests__/model-policy.test.ts packages/host/src/__tests__/models-catalog.test.ts` and expect PASS, since adding a role to ROLE_POLICY must not leave the combined suite red. Run the part's acceptance export after its real dependencies are available. Run `pnpm run typecheck` before committing.
 
 - [ ] Step 5. Check `git status --porcelain` and the required author identity. Stage only the task's owned files and commit the passing change.
 
@@ -1189,7 +1189,7 @@ Run installed key-parser and real-TUI draft checks. Preserve Ctrl-V and ctrl+shi
 
 - [ ] Step 3. Implement the produced signatures in the owned files. Receive shared todos, memory, and loop handlers by injection from L2; extract only the owned agents and usage openers. Never synthesize slash text or copy an existing handler. Register ctrl+shift+a/o/u/m/k and emit only their CSI-u events in Herdr. Add stable conditional HC guidance to the managed block, not a terminal-dependent file toggle.
 
-- [ ] Step 4. Repeat `npm test -- packages/herdr/src/__tests__/shortcuts.test.ts`. Expect PASS for every case in that file. Run the part's acceptance export after its real dependencies are available. Run `npm run typecheck` before committing.
+- [ ] Step 4. Repeat `npm test -- packages/herdr/src/__tests__/shortcuts.test.ts`. Expect PASS for every case in that file. Run the part's acceptance export after its real dependencies are available. Run `pnpm run typecheck` before committing.
 
 - [ ] Step 5. Check `git status --porcelain` and the required author identity. Stage only the task's owned files and commit the passing change.
 
@@ -1231,7 +1231,7 @@ Test malformed/unknown versions, startup watch race, truncated rows with totals,
 
 - [ ] Step 3. Implement the produced signatures in the owned files. Keep data.js free of gpui-kit imports and give it a declaration partner for typed Node tests. main.js loads and watches only the feed directory, displays timestamped unavailable sources, and routes clicks through the packaged IPC client or explicit pane focus. Use the specified right dock, native scroll, shared panel tabs, close action, and disabled stale actions.
 
-- [ ] Step 4. Repeat `npm test -- packages/herdr/src/__tests__/spider-panel.test.ts`. Expect PASS for every case in that file. Run the part's acceptance export after its real dependencies are available. Run `npm run typecheck` before committing.
+- [ ] Step 4. Repeat `npm test -- packages/herdr/src/__tests__/spider-panel.test.ts`. Expect PASS for every case in that file. Run the part's acceptance export after its real dependencies are available. Run `pnpm run typecheck` before committing.
 
 - [ ] Step 5. Check `git status --porcelain` and the required author identity. Stage only the task's owned files and commit the passing change.
 
@@ -1271,7 +1271,7 @@ Test 80 percent, 100 percent, projected-over-budget, a new billing period, null 
 
 - [ ] Step 3. Implement the produced signatures in the owned files. Persist seen IDs per mod copy, seed historical IDs on first load, and notify new result, escalation and budget crossings. Use focus-owner only for session notices. Translate shared open-usage into the existing usage view through a verified live endpoint, never pane focus or invented ownership. Disable the action if no live endpoint exists.
 
-- [ ] Step 4. Repeat `npm test -- packages/herdr/src/__tests__/panel-notifications.test.ts`. Expect PASS for every case in that file. Run the part's acceptance export after its real dependencies are available. Run `npm run typecheck` before committing.
+- [ ] Step 4. Repeat `npm test -- packages/herdr/src/__tests__/panel-notifications.test.ts`. Expect PASS for every case in that file. Run the part's acceptance export after its real dependencies are available. Run `pnpm run typecheck` before committing.
 
 - [ ] Step 5. Check `git status --porcelain` and the required author identity. Stage only the task's owned files and commit the passing change.
 
@@ -1314,7 +1314,7 @@ Read real test-owned text files through a fake readTextFile transport, and use t
 
 - [ ] Step 3. Implement the produced signatures in the owned files. Parse bounded lock, /proc/loadavg, and /proc/meminfo reads in pure functions. The panel supplies readTextFile(path, {on}) off the UI thread. Keep snapshots local to the panel. Delete the metrics-runtime and terminal plan, with no sampler lease or per-machine published runtime file.
 
-- [ ] Step 4. Repeat `npm test -- packages/herdr/src/__tests__/machine-metrics.test.ts`. Expect PASS for every case in that file. Run `npm run typecheck` and `git diff --check` before committing.
+- [ ] Step 4. Repeat `npm test -- packages/herdr/src/__tests__/machine-metrics.test.ts`. Expect PASS for every case in that file. Run `pnpm run typecheck` and `git diff --check` before committing.
 
 - [ ] Step 5. Check `git status --porcelain` and the required author identity. Stage only the task's owned files and commit the passing change.
 
@@ -1357,7 +1357,7 @@ Test unavailable layouts, local machine name null, closed shell, user-configured
 
 - [ ] Step 3. Implement the produced signatures in the owned files. Use gpui-kit only in main.js. Import ./collector.js there and pass Herdr's readTextFile(path, {on}) directly. Show timestamps for stale data, unknown owners, and locks honestly, and use space.new or tab.new for a visible shell. Focus only the returned IDs.
 
-- [ ] Step 4. Repeat `npm test -- packages/herdr/src/__tests__/machines-panel.test.ts`. Expect PASS for every case in that file. Run the part's acceptance export after its real dependencies are available. Run `npm run typecheck` before committing.
+- [ ] Step 4. Repeat `npm test -- packages/herdr/src/__tests__/machines-panel.test.ts`. Expect PASS for every case in that file. Run the part's acceptance export after its real dependencies are available. Run `pnpm run typecheck` before committing.
 
 - [ ] Step 5. Check `git status --porcelain` and the required author identity. Stage only the task's owned files and commit the passing change.
 
@@ -1402,7 +1402,7 @@ Test duplicate anchors, already-patched markers, modified user clone, an app upd
 
 - [ ] Step 3. Implement the produced signatures in the owned files. Clone current built-ins at setup, then apply exact-match idempotent patches. Keep panel-body files/changes and add spider/machines. Patch the spaces header with the two dock buttons, using layout.show/select. One agents clone filters remote observers and top-level subagent-viewer duplicates, preserves native live children, and merges retained job/run rows. Patch its existing tree once.
 
-- [ ] Step 4. Repeat `npm test -- packages/herdr/src/__tests__/look-patches.test.ts`. Expect PASS for every case in that file. Run the part's acceptance export after its real dependencies are available. Run `npm run typecheck` before committing.
+- [ ] Step 4. Repeat `npm test -- packages/herdr/src/__tests__/look-patches.test.ts`. Expect PASS for every case in that file. Run the part's acceptance export after its real dependencies are available. Run `pnpm run typecheck` before committing.
 
 - [ ] Step 5. Check `git status --porcelain` and the required author identity. Stage only the task's owned files and commit the passing change.
 
@@ -1448,7 +1448,7 @@ Pin all sixteen Dracula+ colours and the spec's neutral boxes, text ratio4.5 and
 
 - [ ] Step 3. Implement the produced signatures in the owned files. Copy only the generic generated themes and the two approved OFL fonts. Preserve licence/trademark metadata and renamed Glass Label names. Default code paths to bundled JetBrains Mono, keep terminal font unchanged, and allow optional user-provided monospace/font-notice paths.
 
-- [ ] Step 4. Repeat `npm test -- packages/herdr/src/__tests__/look-theme.test.ts`. Expect PASS for every case in that file. Run the part's acceptance export after its real dependencies are available. Run `npm run typecheck` before committing.
+- [ ] Step 4. Repeat `npm test -- packages/herdr/src/__tests__/look-theme.test.ts`. Expect PASS for every case in that file. Run the part's acceptance export after its real dependencies are available. Run `pnpm run typecheck` before committing.
 
 - [ ] Step 5. Check `git status --porcelain` and the required author identity. Stage only the task's owned files and commit the passing change.
 
@@ -1494,7 +1494,7 @@ Test crash before/after each write, a concurrent settings edit, duplicate TOML n
 
 - [ ] Step 3. Implement the produced signatures in the owned files. Use exclusive setup ownership, verified prewrite backups, atomic compare-before-write updates, a restart journal, and read-only layout export when supported. Otherwise warn before a second app window and use staged isolated cloning. The /herdr-setup pi handler only prints node <installed-package>/dist/herdr/cli.mjs setup --config <absolute-user-file> and cutover steps, with no detached launch or shutdown call. Install mods, layout/theme, keys, pi theme selection, generated roles, notes=false, rc hook, versioned runtime and local cache, file-read measurement configuration, and leased spaces in the spec order.
 
-- [ ] Step 4. Repeat `npm test -- packages/herdr/src/__tests__/setup.test.ts`. Expect PASS for every case in that file. Run the part's acceptance export after its real dependencies are available. Run `npm run typecheck` before committing.
+- [ ] Step 4. Repeat `npm test -- packages/herdr/src/__tests__/setup.test.ts`. Expect PASS for every case in that file. Run the part's acceptance export after its real dependencies are available. Run `pnpm run typecheck` before committing.
 
 - [ ] Step 5. Check `git status --porcelain` and the required author identity. Stage only the task's owned files and commit the passing change.
 
@@ -1542,7 +1542,7 @@ This execution has a separate 90-minute budget after the producers are composed.
 
 - [ ] Step 3. Implement the produced signatures in the owned files. Wire one activation, in-process monitor, and auxiliary placement actor. Bind F3 subscribeRun, the existing makeMessageHandler, and shared openView instances to current context. Wire remote execution, environment policy, schema forwarding, and job rendering. Register doctor and the print-only setup hint. Expose herdr.enabled=auto and herdr.config through schema and config UI. Make no packaging edits in this execution.
 
-- [ ] Step 4. Repeat `npm test -- packages/host/src/__tests__/herdr-wiring.test.ts`. Expect PASS for every case in that file. Run `npm run typecheck` and `git diff --check` before committing.
+- [ ] Step 4. Repeat `npm test -- packages/host/src/__tests__/herdr-wiring.test.ts`. Expect PASS for every case in that file. Run `pnpm run typecheck` and `git diff --check` before committing.
 
 - [ ] Step 5. Check `git status --porcelain` and the required author identity. Stage only the task's owned files and commit the passing change.
 
@@ -1584,13 +1584,13 @@ It exports `buildHerdrEntries(): Promise<void>` in scripts/build-herdr.mjs and t
 	expect(packed.remoteNonBuiltinImports).toEqual([]);
 ```
 
-This execution has a separate 60-minute budget. Keep engines >=22.19.0 and make CI test Node 22.19.0 and 26.x with the same fake conformance and acceptance scenarios. Both workflows inspect the same explicit tarball contents. Exclude test files, recordings, declaration-only assets, user configuration, and frozen built-in mods. Herdr setup is explicit, never postinstall. Update workspace lock metadata without npm install, npm ci, new external dependencies, or changed registry URLs.
+This execution has a separate 60-minute budget. Keep engines >=22.19.0 and make CI test Node 22.19.0 and 26.x with the same fake conformance and acceptance scenarios. Both workflows inspect the same explicit tarball contents. Exclude test files, recordings, declaration-only assets, user configuration, and frozen built-in mods. Herdr setup is explicit, never postinstall. Update workspace lock metadata without npm install, pnpm install --frozen-lockfile, new external dependencies, or changed registry URLs.
 
 - [ ] Step 2. Run `npm test -- packages/herdr/src/__tests__/packaging.test.ts`. Expect FAIL on the named behavior before implementation. Fix fixture or import-configuration errors first.
 
 - [ ] Step 3. Implement the produced signatures in the owned files. Build exactly cli.mjs, viewer.mjs, and built-in-only remote-runtime.mjs plus the existing single extension bundle. Include generic assets and licence notices. Keep native/pi peers external. There is no external monitor entry or metrics runtime. Do not edit host composition in this packaging execution.
 
-- [ ] Step 4. Repeat `npm test -- packages/herdr/src/__tests__/packaging.test.ts`. Expect PASS for every case in that file. Run `npm run typecheck` and `git diff --check` before committing.
+- [ ] Step 4. Repeat `npm test -- packages/herdr/src/__tests__/packaging.test.ts`. Expect PASS for every case in that file. Run `pnpm run typecheck` and `git diff --check` before committing.
 
 - [ ] Step 5. Check `git status --porcelain` and the required author identity. Stage only the task's owned files and commit the passing change.
 
@@ -1664,7 +1664,7 @@ Each B through K producer contributes its scenario body in its own branch report
 
 - [ ] Step 3. Implement the produced signatures in the owned files. Import the real modules and assembled artifacts. Run all feature scenarios against fake hc by default and the real isolated hc under the flag. The real-window mode also checks actual deferred mod rendering and key delivery. Add the setup, policy limitations, cutover, and repair guide to the docs indexes.
 
-- [ ] Step 4. Repeat `npm test -- packages/herdr/src/__tests__/acceptance.test.ts`. Expect PASS for every case in that file. Run the part's acceptance export after its real dependencies are available. Run `npm run typecheck` before committing.
+- [ ] Step 4. Repeat `npm test -- packages/herdr/src/__tests__/acceptance.test.ts`. Expect PASS for every case in that file. Run the part's acceptance export after its real dependencies are available. Run `pnpm run typecheck` before committing.
 
 - [ ] Step 5. Check `git status --porcelain` and the required author identity. Stage only the task's owned files and commit the passing change.
 
@@ -1678,11 +1678,11 @@ git commit -m "test: prove the complete setup through fake and real acceptance"
 Run these commands on the assembled change, not a mixture of unfinished worktrees:
 
 ```sh
-npm run typecheck
+pnpm run typecheck
 npm test
-npm run build
-npm run check:lockfile
-npm pack --dry-run --ignore-scripts --json
+pnpm run build
+pnpm run check:lockfile
+pnpm pack --dry-run --config.ignore-scripts=true --json
 ```
 
 Every command must exit zero. `assert-bundle` must report the single-file extension, existing dashboard, three explicit Herdr entries, external peers/natives, and valid assets. The dry-run package must contain the mods, patch assets, layout edits, two themes, fonts and notices, template recipe, keys fragment, and shell hook. It must contain no user configuration, copied built-in mods, tests, or unplanned runtime chunk. Compare the package manifest's dependency keys and lockfile registry hosts to the planning base. Only internal workspace metadata may change.

@@ -102,7 +102,7 @@ node --input-type=module -e '
 
 The current selector is `scripts/selection/select.mjs`, not `scripts/select-tests.mjs`. It selects every changed root test from the Git tree and follows static imports and named file inputs. No new workspace, `test-resources.json` bundle consumer, test duration record, or hand-edited selection map is needed for these tests. Use packages' stock SDK imports and `src/**/*.test.ts`. For a test that reads a non-code input, name the file in the test. If you instead introduce a built fixture or a bundle reader, add it to the policy and verify `node scripts/selection/sweep.mjs` in CI.
 
-GitHub runs `npm run typecheck` within **compile**, plus selected tests and build, in `.github/workflows/pr.yml` for PRs targeting `main`. Inspect **select tests** and the **typecheck · test · build** result for the exact submitted head. Confirm it includes the phase's files. For a stacked PR not yet targeting `main`, trigger the full CI workflow with `gh workflow run ci.yml --ref <phase-branch>` until the PR can target `main`. Watch the associated run once with `gh run watch <run-id> --exit-status --interval 120`. Require successful compile, tests, and build before landing. Do not run `npm run typecheck` or the full suite locally.
+GitHub runs `pnpm run typecheck` within **compile**, plus selected tests and build, in `.github/workflows/pr.yml` for PRs targeting `main`. Inspect **select tests** and the **typecheck · test · build** result for the exact submitted head. Confirm it includes the phase's files. For a stacked PR not yet targeting `main`, trigger the full CI workflow with `gh workflow run ci.yml --ref <phase-branch>` until the PR can target `main`. Watch the associated run once with `gh run watch <run-id> --exit-status --interval 120`. Require successful compile, tests, and build before landing. Do not run `pnpm run typecheck` or the full suite locally.
 
 ## Phase 1: verbs, storage, delivery, and the answer band
 
@@ -232,7 +232,7 @@ expect(ordinaryRowsAfter).toEqual(ordinaryRowsBefore);
 - [ ] **Run green:** Repeat both Task 5 commands in order. Expect equivalent normal user bands and readable answer bands in both styles.
 - [ ] **Commit:** `feat(ui): render decisions in a sent-message band`.
 
-**Phase 1 gate.** Run the five task test commands and the existing user-band file separately. Run the committed inventory check. Verify `ask post` is guarded in the actual PR 1 production mount, and `status set` and `view` both work headlessly. Require GitHub compile with `npm run typecheck`, selected PR tests, and build as described above. No new local UI or browser launch.
+**Phase 1 gate.** Run the five task test commands and the existing user-band file separately. Run the committed inventory check. Verify `ask post` is guarded in the actual PR 1 production mount, and `status set` and `view` both work headlessly. Require GitHub compile with `pnpm run typecheck`, selected PR tests, and build as described above. No new local UI or browser launch.
 
 ## Phase 2: dock links and the Decisions screen
 
@@ -368,7 +368,7 @@ expect(statusDockRow.trimEnd()).toMatch(/status · 12m ago$/);
 
 **Interfaces:** Render the staged data through Task 10's `StatusScreen` and Task 6's `DecisionScreen`, without a provider or a shell session. Assert packaging through the existing root manifest; the capture is not a package dependency or an installed executable.
 
-- [ ] **Red:** Add `reads status and decisions before gathering chat` for Ketchup, `directs agents to update status after milestones` for the managed block, and `shows a staged session report and credits rpiv` for the README. Check that the README includes the new PNG with descriptive alt text and excludes it from the npm pack list. Use the existing test's repo-relative direct file reads for selector coverage.
+- [ ] **Red:** Add `reads status and decisions before gathering chat` for Ketchup, `directs agents to update status after milestones` for the managed block, and `shows a staged session report and credits rpiv` for the README. Check that the README includes the new PNG with descriptive alt text and excludes it from the pnpm pack list. Use the existing test's repo-relative direct file reads for selector coverage.
 
 ```ts
 expect(firstGatherStep).toMatch(/status.*view[\s\S]*ask.*list/);

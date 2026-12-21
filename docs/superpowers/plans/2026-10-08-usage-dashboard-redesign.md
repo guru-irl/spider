@@ -19,13 +19,13 @@
 
 ## Global Constraints
 
-- `@playwright/test` 1.63.0 is the one authorized new dev dependency, already committed. No other dependency changes or lockfile edits. Only Tasks 2 and 12 edit package.json scripts in exclusive sequence. Never run npm install, npm ci or `npx playwright install`; never download browsers.
+- `@playwright/test` 1.63.0 is the one authorized new dev dependency, already committed. No other dependency changes or lockfile edits. Only Tasks 2 and 12 edit package.json scripts in exclusive sequence. Never run npm install, pnpm install --frozen-lockfile or `npx playwright install`; never download browsers.
 - No framework or chart library. Charts are hand-built SVG, as today.
 - Public repo hygiene: no internal names, no absolute user paths, no real figures. Fixtures, runtime screenshots and docs are synthetic only. No committed screenshots or pixel baselines; only DESIGN.md and `.impeccable/design.json` are finish artifacts for eventual commit. Do not ship the direction contract in HTML, CSS, JavaScript, hidden DOM or assets.
 - No em-dashes in docs or UI copy. Credits have no AIC, est, cal, ~, + or basis markers. Correction basis belongs only on Calibration & data.
 - Tests use fixtures only. Never open real databases, configs, credentials or account endpoints. Task 19 is a controller-only supplied-copy exception; Task 20 permits only an explicitly approved controller deployment backup before linking. No model calls in implementation/test workers.
 - Strict TDD: write assertions first, run RED and retain its output, implement minimally, run GREEN and retain exact counts. Do not implement on a test that already passes for the wrong reason.
-- Required static gate: `npm run -s typecheck`, exit 0. Run targeted tests per task; the controller runs the full `npm test` once, at the final gate, and `npm run build` with the bundle guard. Reviewers do not rerun the full suite.
+- Required static gate: `pnpm --silent run typecheck`, exit 0. Run targeted tests per task; run the full `npm test` once, at the final gate, and `pnpm run build` with the bundle guard. Reviewers do not rerun the full suite.
 - Leave all edits uncommitted. No git add, commit, stash, checkout, reset, branch or rebase in workers. A fresh read-only reviewer gate replaces the skill's commit step. Integration/worktree preparation is controller-owned outside worker steps.
 - One writer per separately prepared worktree, one fresh read-only reviewer per task. No subagents inside workers. Do not edit another lane's files. Reports and RED/GREEN logs use the absolute scratch root supplied in each task brief, under that worktree's `.spider/scratch/`. Never use /tmp, TMPDIR defaults or volatile scratch.
 - Before npm commands, set `TMPDIR`, `npm_config_cache` and `npm_config_logs_dir` to owned directories under the supplied scratch root. Any test/probe loading spider or pi uses `env -u PI_SUBAGENT_CHILD -u PI_SUBAGENT_RUN_ID -u PI_SPIDER_DB_PATH -u PI_SPIDER_SESSION_ID`. Guard every `cd` with `|| exit 1`. Do not alter real HOME.
@@ -165,7 +165,7 @@ type CalibrationData = { correction: { factor: number | null; publishedEstimate:
   - Sessions additionally accept optional unit/buckets although omitted from the spec's route table, because expanded selection must match Overview; defaults are credits/no selection.
   - Share is a fraction in [0,1].
   - Unknown legacy terminal status is null, rendered unavailable rather than guessed.
-- [x] **Step 4: Run GREEN and typecheck.** Repeat the test command and `npm run -s typecheck`; expect all assertions pass and exit 0.
+- [x] **Step 4: Run GREEN and typecheck.** Repeat the test command and `pnpm --silent run typecheck`; expect all assertions pass and exit 0.
 - [x] **Step 5: Fresh reviewer gate.** Check every spec section 11 field against the DTOs, no browser runtime server import, fixture isolation, and no private data. Leave files uncommitted and record the released contract.
 
 ### Task 2: Split the dashboard build and serve authenticated packaged assets
@@ -184,7 +184,7 @@ type CalibrationData = { correction: { factor: number | null; publishedEstimate:
 - Target `es2022`, sourcemap false, publicDir false.
 - `build.modulePreload: { polyfill: false }` and `build.assetsInlineLimit: 0`.
 - `mode=development` and `mode=e2e` add states.html; e2e requires an explicit output directory under owned scratch, never production dist.
-- `npm run dev:dashboard` uses this config and fixture middleware.
+- `pnpm run dev:dashboard` uses this config and fixture middleware.
 - Produces `usageBrowserBoundary(webRoot: string): Plugin` in scripts/usage-dashboard-browser-boundary.mjs.
 - Reject runtime imports outside web, bare/Node/pi/database imports and escaping symlinks; allow Vite's own HTML/CSS virtual plumbing and erased type-only imports.
 - Apply it to build and dev.
@@ -194,7 +194,7 @@ type CalibrationData = { correction: { factor: number | null; publishedEstimate:
 - It is not a production API. states.ts imports only web code, loads this catalogue, and renders isolated component/page examples.
 - Initially show existing app components in a states root without id usage-app so importing app.ts does not auto-start a second page; Tasks 11 and 13-15 extend it to the new components/states, Task 17 registers final mounts.
 - The fixture API never reads databases/configs/transcripts.
-- Script values: `build` = `vite build && npm run build:dashboard && node scripts/assert-bundle.mjs`.
+- Script values: `build` = `vite build && pnpm run build:dashboard && node scripts/assert-bundle.mjs`.
 - `build:dashboard` = `vite build --config vite.dashboard.config.mjs`.
 - `dev:dashboard` = `vite --config vite.dashboard.config.mjs`.
 - `test:e2e` = `playwright test` (configuration follows in Task 12).
@@ -235,7 +235,7 @@ type CalibrationData = { correction: { factor: number | null; publishedEstimate:
   - `external CSP has no inline permission`: exact directives above, no sha256/unsafe-inline/remote style permission, existing nonce/cookie/transport/native-worker lifecycle stays intact. Bundle guard rejects extra root files, missing/extra dashboard files, maps, states and oversize payloads.
 - [x] **Step 2: Run RED.** Run the new build-isolation/asset-routes tests and rewritten dashboard-assets/dashboard-bundle/dashboard-entry/server-security tests with Vitest; expect embedded build/inline CSP/absent asset-loader assertions to fail, not native fixture errors.
 - [x] **Step 3: Implement the separate builds, middleware, loader and safe startup errors.** Extract the small boundary plugin, keep app.ts the HTML entry, replace only the server's HTML transport and font loading, and extend the bundle guard to the exact two-level shape/cap. Preserve old views and routes until their owning tasks; no unsafe inline fallback when files are missing.
-- [x] **Step 4: Run GREEN.** Repeat all new/rewritten tests plus adapted server/launcher/doctor and worker-bundle tests; `npm run -s typecheck`, then `npm run build`. Expect old app still usable, output isolation including watch verified, exact package shape and no inline CSP hash code. Retain exact counts.
+- [x] **Step 4: Run GREEN.** Repeat all new/rewritten tests plus adapted server/launcher/doctor and worker-bundle tests; `pnpm --silent run typecheck`, then `pnpm run build`. Expect old app still usable, output isolation including watch verified, exact package shape and no inline CSP hash code. Retain exact counts.
 - [x] **Step 5: Fresh reviewer gate.** Review output ownership/watch proof, import boundary, cookie-gated exact memory routes, CSP/fonts and typed cross-process startup error. Release package.json, server/entry/security and font files in sequence; leave uncommitted. Old nested-build script/declaration remain dead until Task 17 removes them explicitly.
 
 ### Task 3: Add immutable ledger v4 storage
@@ -263,7 +263,7 @@ type CalibrationData = { correction: { factor: number | null; publishedEstimate:
   - Add all new durable objects through schema-v4.ts, not ad hoc writable opens.
   - Legacy status starts null.
   - Upsert the session map without clobbering newer names; preserve lease transactions and existing import state.
-- [x] **Step 4: Run GREEN.** Run ledger-v4.test.ts, ledger-v3.test.ts, ledger-open.test.ts, ledger-counting.test.ts and ledger-leases.test.ts with Vitest, then `npm run -s typecheck`; expect fixture-only pass, no selection changes.
+- [x] **Step 4: Run GREEN.** Run ledger-v4.test.ts, ledger-v3.test.ts, ledger-open.test.ts, ledger-counting.test.ts and ledger-leases.test.ts with Vitest, then `pnpm --silent run typecheck`; expect fixture-only pass, no selection changes.
 - [x] **Step 5: Fresh reviewer gate.** Review upgrade SQL/layout objects, revision triggers, fence rollback and name precedence. Document backup-before-upgrade and release ledger.ts to Task 4. Leave uncommitted.
 
 ### Task 4: Capture metadata, run status, ownership and collector identity
@@ -302,7 +302,7 @@ type CalibrationData = { correction: { factor: number | null; publishedEstimate:
   - Join runStates by `(dbPath,id)`; normalize unknown status to null before comparing/writing RunMeta so the CHECK cannot reject ingest.
   - Each pass runs normal ingest first, then backfill with fixed `METADATA_BACKFILL_BYTES_PER_PASS = 4 * 1024 * 1024`. Sum all bytes read across sources; large lines can resume across passes with bounded projection state.
   - Backfill each source once in fenced resumable chunks; metadata cursor never resets billing cursor. Preserve complete-line checkpoints and sanitize missing-file diagnostics.
-- [x] **Step 4: Run GREEN.** Run the two new tests plus ingest.test.ts, jsonl-projection.test.ts, discovery.test.ts, runtime.test.ts and worker-entry.test.ts; then `npm run -s typecheck`. Expect unchanged canonical call totals and counter cadence.
+- [x] **Step 4: Run GREEN.** Run the two new tests plus ingest.test.ts, jsonl-projection.test.ts, discovery.test.ts, runtime.test.ts and worker-entry.test.ts; then `pnpm --silent run typecheck`. Expect unchanged canonical call totals and counter cadence.
 - [x] **Step 5: Fresh reviewer gate.** Review privacy/buffer bounds, first-user text-block behavior, source-generation recovery, nested owner evidence, status-only updates and lease fencing. Release worker/mount publication files to Task 16; leave uncommitted.
 
 ### Task 5: Build the shared canonical rollup and time-zone projector
@@ -340,7 +340,7 @@ type CalibrationData = { correction: { factor: number | null; publishedEstimate:
   - Resolve ownership with unique evidence/cycle checks and the human display rule above. Role uses runs_meta when report role is absent. Unknown subagent roles map to `other-runs`, labelled Other runs; omit empty flow nodes per spec sections 6/10.
   - Rank model styles by a cheap all-history uncorrected canonical published-credit aggregate, then model name, using `calls_provider_model_ts`. Cache per ledger and UTC day, not revision; no calibration pass for this catalogue. Use tomato/sky/sage/mustard first, deterministic warm extensions and shape markers.
   - Keep no per-call HMAC or per-row query loop.
-- [x] **Step 4: Run GREEN.** Run both new files plus selection-v3-differential.test.ts and calibration-differential.test.ts; `npm run -s typecheck`. Expect exact token counts and credit assertions within floating precision, unchanged engine differential results and bounded index plans.
+- [x] **Step 4: Run GREEN.** Run both new files plus selection-v3-differential.test.ts and calibration-differential.test.ts; `pnpm --silent run typecheck`. Expect exact token counts and credit assertions within floating precision, unchanged engine differential results and bounded index plans.
 - [x] **Step 5: Fresh reviewer gate.** Review correction reconciliation, full-session chunking, role completeness, reserved identity stability, human display evidence, DST algorithm and query plans. Leave uncommitted.
 
 ### Task 6: Implement billing period and pace calculations
@@ -372,7 +372,7 @@ type CalibrationData = { correction: { factor: number | null; publishedEstimate:
   - Used picks a valid in-period snapshot regardless of whether its freshness is stale, otherwise corrected month estimate.
   - Latest valid entitlement supplies allowance.
   - Zero/invalid denominators remain null, not zero-filled. overAtPace is excess over budget, or allowance without a budget.
-- [x] **Step 4: Run GREEN.** Run billing-pace.test.ts and calibration-periods.test.ts; `npm run -s typecheck`; expect pure fixture calculations and no poller edits.
+- [x] **Step 4: Run GREEN.** Run billing-pace.test.ts and calibration-periods.test.ts; `pnpm --silent run typecheck`; expect pure fixture calculations and no poller edits.
 - [x] **Step 5: Fresh reviewer gate.** Review reset boundaries, interpolation disclosure, fallback window and danger flags; leave uncommitted.
 
 ### Task 7: Implement Overview and paged Sessions queries
@@ -405,7 +405,7 @@ type CalibrationData = { correction: { factor: number | null; publishedEstimate:
   - Model note uses a deterministic strongest source with percentage where known; no inferred prompt composition.
   - Use range summary counts for total sessions/runs and top-three share.
   - Validate optional sessions unit/buckets exactly as Overview.
-- [x] **Step 4: Run GREEN.** Run both new tests; `npm run -s typecheck`; expect consistent routes, no retired generic endpoint dependency.
+- [x] **Step 4: Run GREEN.** Run both new tests; `pnpm --silent run typecheck`; expect consistent routes, no retired generic endpoint dependency.
 - [x] **Step 5: Fresh reviewer gate.** Review exact parameter validation, selection invariants, stable pagination and bounded plans; leave uncommitted.
 
 ### Task 8: Implement whole-session query and transit inputs
@@ -446,7 +446,7 @@ type CalibrationData = { correction: { factor: number | null; publishedEstimate:
   - Attach distinct runs/compaction; compute own sequence, gaps and active periods server-side. Send aggregated ownCallBins and count, never the raw own-call sequence; serialize compact idleGaps with only start/end/cacheWriteCredits, no nextCallId, durationMs or copied period. Separate auxiliary/warmer from own calls.
   - Batch corrected next-call components under Task 5 limits; derive the same shared flow/models.
   - Join status by metadata identity using the mappings above; retain unavailable values. Known no-call sessions return the header/empty state; zero-run sessions retain baseline/own flow only.
-- [x] **Step 4: Run GREEN.** Run query-session.test.ts and selection-v3-detail.test.ts; `npm run -s typecheck`; expect exact lifetime membership, honest nulls and index-plan assertions.
+- [x] **Step 4: Run GREEN.** Run query-session.test.ts and selection-v3-detail.test.ts; `pnpm --silent run typecheck`; expect exact lifetime membership, honest nulls and index-plan assertions.
 - [x] **Step 5: Fresh reviewer gate.** Review ownership, report-only timeline limits, terminal statuses, threshold boundaries and long-session memory; leave uncommitted.
 
 ### Task 9: Implement Calibration & data and Status queries
@@ -478,7 +478,7 @@ type CalibrationData = { correction: { factor: number | null; publishedEstimate:
   - Read live lease state rather than interpreting follower as the collector.
   - Preserve later-endpoint UTC interval grouping and honest missing observations; short UI copy will disclose observed intervals, not imply precise calendar-day billing.
   - Do not read raw counter responses.
-- [x] **Step 4: Run GREEN.** Run both new tests plus calibration.test.ts and calibration-invalid-anchor.test.ts; `npm run -s typecheck`; expect immutable engine results and no private fields.
+- [x] **Step 4: Run GREEN.** Run both new tests plus calibration.test.ts and calibration-invalid-anchor.test.ts; `pnpm --silent run typecheck`; expect immutable engine results and no private fields.
 - [x] **Step 5: Fresh reviewer gate.** Review matched-span comparisons, null gaps, collector expiry, rate units and redaction; leave uncommitted.
 
 ### Task 10: Integrate the five authenticated HTTP routes
@@ -510,7 +510,7 @@ type CalibrationData = { correction: { factor: number | null; publishedEstimate:
   - Resolve session envelope span inside the same reader snapshot; null span uses the empty transport period from Task 8. Override only session not-found body; retain generic fixed path-free errors.
   - Validate opener header after bearer/transport gates, bind to credentials, and preserve origin/security parsing.
   - Keep status fallback build validation and reloadable settings.
-- [x] **Step 4: Run GREEN.** Run redesign-api.test.ts plus server-security.test.ts, server-runtime.test.ts, server-entry.test.ts, dashboard-command.test.ts and server-ingest.test.ts; `npm run -s typecheck`.
+- [x] **Step 4: Run GREEN.** Run redesign-api.test.ts plus server-security.test.ts, server-runtime.test.ts, server-entry.test.ts, dashboard-command.test.ts and server-ingest.test.ts; `pnpm --silent run typecheck`.
 - [x] **Step 5: Fresh reviewer gate.** Review dynamic matching, session 404, fallback envelopes, nonce caller context, security regression and read-only access. Leave uncommitted.
 
 ### Task 11: Replace the shell and shared browser primitives
@@ -553,7 +553,7 @@ type CalibrationData = { correction: { factor: number | null; publishedEstimate:
   - Run the three new tests plus web-primitives.test.ts and dashboard-assets.test.ts; adjust obsolete basis assertions only in new primitives tests until Task 17.
   - Also run dashboard-bundle.test.ts, web-theme.test.ts and server-security.test.ts. Record every failure as an expected visual pin (old font/theme only, owned by Task 17) or a regression; fix regressions here, never absorb them into the retirement rewrite.
   - CSP and packaging assertions must stay green throughout. A recorded visual-pin failure is not a passing command.
-  - Run `npm run -s typecheck`; expect exit 0, browser-only graph and offline shell.
+  - Run `pnpm --silent run typecheck`; expect exit 0, browser-only graph and offline shell.
 - [x] **Step 5: Fresh reviewer gate.** Review keyboard/navigation/abort behavior, CSS/font/CSP compatibility and contrast. Release stable shared helpers to page lanes; leave uncommitted.
 
 ### Task 12: Add the installed-browser Playwright harness and CI smoke
@@ -575,7 +575,7 @@ type CalibrationData = { correction: { factor: number | null; publishedEstimate:
 - Local outputDir `.spider/scratch/playwright/results/`, HTML report `.spider/scratch/playwright/report/`; CI outputDir `playwright-results/`, report `playwright-report/`.
 - Retain trace on failure and screenshot on failure; Task 18 adds explicit review screenshots for all states.
 - Results never ship or get committed.
-- Add root `playwright.config.ts` to tsconfig.json include so `npm run -s typecheck` covers it.
+- Add root `playwright.config.ts` to tsconfig.json include so `pnpm --silent run typecheck` covers it.
 - Exclude `packages/host/src/usage/e2e/**` from Vitest coverage, not typechecking.
 - `webServer.command` invokes `node scripts/usage-dashboard-e2e-server.mjs`; port is validated integer `SPIDER_PLAYWRIGHT_PORT` or 4177, shared through the command env/baseURL/readiness URL.
 - The controller supplies distinct ports in parallel lane briefs.
@@ -606,16 +606,16 @@ type CalibrationData = { correction: { factor: number | null; publishedEstimate:
 - Create/export TMPDIR as `.spider/scratch/playwright/tmp/` before npx starts, not inside config.
 - Step timeout 15 minutes, job timeout 35 minutes.
 - `actions/upload-artifact@v4` with `if: failure()` uploads playwright-results/playwright-report, not profiles/ledgers.
-- Keep the required job name unchanged; existing CI npm ci is not a worker install instruction.
+- Keep the required job name unchanged; existing CI pnpm install --frozen-lockfile is not a worker install instruction.
 
 - [x] **Step 1: Write failing configuration and browser specs.**
   - `installed browser policy`: Vitest config assertions pin suffix/include disjointness, e2e coverage exclusion, root config typecheck inclusion, channel precedence (override/CI/local), exact args, headless, output paths, early TMPDIR in launcher/CI before CLI import, owned port validation and no install/download command. Snapshot process.env before config import; assert import has no env/filesystem side effects, and restore env in finally after channel-precedence tests.
   - `profiles stay in scratch`: assert realpath(os.tmpdir()) is under `.spider/scratch/playwright/tmp/`, then snapshot its profile directories and those in HOME/default system temp (read-only observations, never scratch writes there). Launch through the real config; assert a new `playwright_chromiumdev_profile-*` directory exists on disk under that scratch TMPDIR while the browser is live, and HOME is unchanged. Close browser/context in finally; assert the new profile directory is gone and HOME/default system temp gained no profile. Do not use Browser.getBrowserCommandLine, CDPSession or any custom CDP transport.
   - `shell smoke refreshes fixture status`: load actual shell, assert Overview and Calibration & data nav pills, fresh/stale dot from statusFixture, click refresh and observe a new /api/status request and updated dot/last-update label; assert no browser exceptions. Missing page mounts may show the Task 11 unavailable state until Task 17 integrates pages; do not fake nav/status behavior.
   - `real server bootstrap and one API call`: pin setup's extension and production-dashboard outputs under scratch real-dist, snapshot repo dist hashes before/after setup and teardown and assert unchanged; assert scratch dashboard has no states.html. Real synthetic server, reject unauthenticated page/asset, visit single-use bootstrap, assert HttpOnly SameSite=Strict cookie, loaded page/asset and one successful real /api/status envelope with apiVersion 1 and serverBuild; second bootstrap use fails. Until Task 10 HTTP integration, assert the existing common transport fields, not an invented v4 server response; the final integrated run pins the full Task 1 StatusData shape. No page.route interception in this spec, no live roots/account/model calls.
-- [x] **Step 2: Run RED.** Run playwright-config.test.ts with Vitest and `npm run test:e2e -- --grep "profiles stay|shell smoke|real server"`; retain missing harness/config assertions, not a skipped or missing-installed-browser run.
+- [x] **Step 2: Run RED.** Run playwright-config.test.ts with Vitest and `pnpm run test:e2e --grep "profiles stay|shell smoke|real server"`; retain missing harness/config assertions, not a skipped or missing-installed-browser run.
 - [x] **Step 3: Implement config, static fixture transport, isolated real-server setup and CI steps.** Build states to scratch, use Task 1 builders through page.route, set TMPDIR before launch, preserve real HOME, and make startup/teardown bounded. No new browser transport or production API.
-- [x] **Step 4: Run GREEN.** Repeat configuration test and selected Playwright specs, `npm run -s typecheck`; check workflow/upload/ignore definitions statically. Report executed counts/channel/profile path locally and no surviving fixture process. CI must execute Chrome specs, never an opt-in skip.
+- [x] **Step 4: Run GREEN.** Repeat configuration test and selected Playwright specs, `pnpm --silent run typecheck`; check workflow/upload/ignore definitions statically. Report executed counts/channel/profile path locally and no surviving fixture process. CI must execute Chrome specs, never an opt-in skip.
 - [x] **Step 5: Fresh reviewer gate.** Review actual temp-profile proof, fixture-only routing, unmocked real-server coverage, failures/timeouts/artifact policy and Vitest separation. Release read-only harness helpers to Tasks 13-15 and 18; leave uncommitted.
 
 ### Task 13: Build Overview and its pace interaction
@@ -645,7 +645,7 @@ type CalibrationData = { correction: { factor: number | null; publishedEstimate:
   - `server pruning rewrites URL`: aged-out requested key disappears from hash/remembered selection after response, retaining the surviving key/totals; replace history without remount/refetch, and reload uses the pruned URL.
   - `DST fall-back bars are distinct`: America/New_York repeated 01:00 hours have two keys and offset-bearing labels (`UTC-04:00`, `UTC-05:00`); keyboard selects both independently, request/totals retain both.
   Assertions: `expect(request.params.get("buckets")).toBe(JSON.stringify([firstKey, thirdKey]))`; `expect(root.querySelector(".even-pace-tick")).toBeNull()`; `expect(visibleSessionRows).toHaveLength(10)`; `expect(noBudgetPopover.textContent).not.toContain("Even pace")`.
-- [x] **Step 2: Run RED.** Run web-overview-v4.test.ts/web-pace.test.ts and `npm run test:e2e -- packages/host/src/usage/e2e/overview.e2e.ts`; expect missing page/interaction assertions, not missing-browser skips.
+- [x] **Step 2: Run RED.** Run web-overview-v4.test.ts/web-pace.test.ts and `pnpm run test:e2e packages/host/src/usage/e2e/overview.e2e.ts`; expect missing page/interaction assertions, not missing-browser skips.
 - [x] **Step 3: Implement the Overview layout/interactions.**
   - Follow approved mock with spec overrides: Daily two-thirds/Models one-third, equal height, Total/Average per bucket/Peak chips, no legend under bars.
   - Stacked SVG and same-number tables; numeric session/run/top3 summaries, full-width flow nodes with value/share; role tooltip carries role/credits/tokens/share/runs.
@@ -654,7 +654,7 @@ type CalibrationData = { correction: { factor: number | null; publishedEstimate:
   - Anchor focusable popover to ring; omit no-budget rows and show the exact global slash hint. Danger ring/hatch/popover follow over-pace/budget flags.
   - Keep distinct offset-labelled repeated-hour bars; reconcile server-pruned selection into URL/remembered state. Ordinary right click never selects; Playwright covers the platform modifier and contextmenu behavior.
   - Never zero-fill all-unpriced values or add basis suffixes.
-- [x] **Step 4: Run GREEN.** Run both DOM tests, web-contrast.test.ts and the Overview Playwright command; `npm run -s typecheck`. Assert synthetic fixture mounts and no old endpoint requests; retain exact unit/e2e counts separately. Extend Overview states examples (pace, selection, models, sessions, flow, Chart/Table, loading/empty/error).
+- [x] **Step 4: Run GREEN.** Run both DOM tests, web-contrast.test.ts and the Overview Playwright command; `pnpm --silent run typecheck`. Assert synthetic fixture mounts and no old endpoint requests; retain exact unit/e2e counts separately. Extend Overview states examples (pace, selection, models, sessions, flow, Chart/Table, loading/empty/error).
 - [x] **Step 5: Fresh reviewer gate.** Review selection/table reconciliation, pace anchoring/overflow states, sorting/paging, keyboard and no explanatory-design copy; leave uncommitted.
 
 ### Task 14: Build Session and the mirrored transit route
@@ -681,14 +681,14 @@ type CalibrationData = { correction: { factor: number | null; publishedEstimate:
   - `zero runs and zero calls render honestly`: own-only fixture has baseline/empty runs state/own flow; metadata-only fixture keeps header, no span/chart and exactly one no-calls line.
   - `navigation cancels stale lifetime response`: no old session card after id change.
   Assertions: `expect(layout.branches[1].height / layout.branches[0].height).toBeCloseTo(2)`; `expect(layout.breaks[0].width).toBe(28)`; `expect(visibleRunRows).toHaveLength(20)`; `expect(notFoundRoot.textContent).toContain("Session not found")`; `expect(retryButtons).toHaveLength(0)`.
-- [x] **Step 2: Run RED.** Run web-session.test.ts/session-route-layout.test.ts and `npm run test:e2e -- packages/host/src/usage/e2e/session.e2e.ts`; expect missing page/layout/browser interactions.
+- [x] **Step 2: Run RED.** Run web-session.test.ts/session-route-layout.test.ts and `pnpm run test:e2e packages/host/src/usage/e2e/session.e2e.ts`; expect missing page/layout/browser interactions.
 - [x] **Step 3: Implement Session page and deterministic route.**
   - Use ownCallBins on y=0, coloured model branches, compaction ticks, collapsed idle periods and mirrored linear Credits per run/Tokens per run axis. Fit active periods, not dormant months.
   - No runs -> baseline only/empty runs state/own-calls-only flow. Null span -> header and one line saying no calls were recorded, never fabricated activity.
   - Validate id before client.get; unsupported/undecodable ids render Session not found/Back without a request or Retry.
   - No labels at rest; focused/hovered/pinned card exposes all run fields. Preserve covered/report-only/zero-cost rows with honest unavailable values.
   - Sorting changes table order only; flow reconciles with header.
-- [x] **Step 4: Run GREEN.** Run both DOM/layout tests, web-contrast.test.ts and the Session Playwright command; `npm run -s typecheck`. Expect stable geometry, deterministic keyboard/pinning, no retired detail calls and separate unit/e2e counts. Extend Session states examples for header/route/run marks/idle breaks/tables/flow, own-only, no-calls, 404 and errors.
+- [x] **Step 4: Run GREEN.** Run both DOM/layout tests, web-contrast.test.ts and the Session Playwright command; `pnpm --silent run typecheck`. Expect stable geometry, deterministic keyboard/pinning, no retired detail calls and separate unit/e2e counts. Extend Session states examples for header/route/run marks/idle breaks/tables/flow, own-only, no-calls, 404 and errors.
 - [x] **Step 5: Fresh reviewer gate.** Review long idle transforms, branch crossings, linear scale, marks/unknown evidence, row pinning, keyboard and typed 404; leave uncommitted.
 
 ### Task 15: Build Calibration & data
@@ -709,13 +709,13 @@ type CalibrationData = { correction: { factor: number | null; publishedEstimate:
   - `failures end loading`: error Retry refreshes same section/page, abort during route navigation never paints stale content.
   - `no pace or design explanation`: no basis labels outside correction, no inherited preview controls.
   Assertions: `expect(visibleIntervalRows).toHaveLength(10)`; `expect(gapCell.textContent).toBe("unavailable")`; `expect(root.querySelector(".pace-bar")).toBeNull()`; `expect(request.path).toBe("/api/calibration")`.
-- [x] **Step 2: Run RED.** Run web-calibration.test.ts and `npm run test:e2e -- packages/host/src/usage/e2e/calibration.e2e.ts`; expect missing page/table/keyboard behavior.
+- [x] **Step 2: Run RED.** Run web-calibration.test.ts and `pnpm run test:e2e packages/host/src/usage/e2e/calibration.e2e.ts`; expect missing page/table/keyboard behavior.
 - [x] **Step 3: Implement the three non-nested sections.**
   - Correction chart/table and expandable interval table; Rates and unpriced models; Ingestion facts/errors/gaps.
   - Use short UTC interval coverage copy to distinguish observed deltas from exact calendar-day billing.
   - Keep count/reason labels, not explanatory design prose.
   - Match the approved mock (path given in each task brief), but omit nested section boxes and prototype design options.
-- [x] **Step 4: Run GREEN.** Run web-calibration.test.ts, web-contrast.test.ts and the Calibration Playwright command; `npm run -s typecheck`. Expect equal chart/table values, keyboard Show more, offline content and separate unit/e2e counts. Extend correction/rates/ingestion states examples with every correction status, honest gaps, loading/empty/error and expanded intervals.
+- [x] **Step 4: Run GREEN.** Run web-calibration.test.ts, web-contrast.test.ts and the Calibration Playwright command; `pnpm --silent run typecheck`. Expect equal chart/table values, keyboard Show more, offline content and separate unit/e2e counts. Extend correction/rates/ingestion states examples with every correction status, honest gaps, loading/empty/error and expanded intervals.
 - [x] **Step 5: Fresh reviewer gate.** Review UTC/matched interval semantics, honest gaps, state settling and concise copy; leave uncommitted.
 
 ### Task 16: Register optional monthly budget and replace footer copy
@@ -746,7 +746,7 @@ type CalibrationData = { correction: { factor: number | null; publishedEstimate:
   - Preserve context item first, then corrected credits/CH/month/tokens with middle dots. Month is `Math.round(100 * used / denominator)` plus %, budget first/allowance second.
   - Use worker-computed monthUsed for counter fallback and normalized live budget. Footer traversal/render never opens the ledger.
   - Document unset default, positive constraint, live behavior, exact global slash examples and read-only dashboard setting boundary.
-- [x] **Step 4: Run GREEN.** Run all listed tests plus mount.test.ts; `npm run -s typecheck`. Assert existing FooterAccumulator token counting and lease/poller behavior unchanged.
+- [x] **Step 4: Run GREEN.** Run all listed tests plus mount.test.ts; `pnpm --silent run typecheck`. Assert existing FooterAccumulator token counting and lease/poller behavior unchanged.
 - [x] **Step 5: Fresh reviewer gate.** Review config validation/provenance, blank unset, live callbacks, pure width-safe footer and no-counter month math. Leave uncommitted.
 
 ### Task 17: Retire obsolete surfaces, routes and tests; rewrite the guide
@@ -776,18 +776,18 @@ type CalibrationData = { correction: { factor: number | null; publishedEstimate:
   - `cross route totals match`: Overview selectedTotal, Sessions rows and Session lifetime slice reconcile in synthetic overlapping fixtures through the shared projector.
   - `dictionary and privacy foundations survive`: schema still has dimension_values, redaction regression fixtures pass through the replacement queries.
   - `bundle pins new fonts/theme not security relaxation`: new families/direct fonts.gstatic.com sources and self-only script/style CSP asserted; external HTML references resolve to hashed JS/CSS, no inline code/styles or virtual module, no states in production, exact dist shape/cap and source-free packaging retained.
-  - `guide matches controls`: 7d/credits defaults, 93d custom, Session lifetime, budget command and new footer, no retired navigation instructions; contributor note pins `npm run dev:dashboard` for UI work and `npm run build:dashboard` plus a server restart for checks against real data.
+  - `guide matches controls`: 7d/credits defaults, 93d custom, Session lifetime, budget command and new footer, no retired navigation instructions; contributor note pins `pnpm run dev:dashboard` for UI work and `pnpm run build:dashboard` plus a server restart for checks against real data.
   Assertions: `expect(retiredAuthenticatedReplies.every(r => r.status === 404)).toBe(true)`; `expect(stylesheet).toContain("#16120f")`; `expect(fontUrl).not.toContain("Google+Sans")`; `expect(selectedTotal.credits).toBeCloseTo(sumValues(sessionValues).credits!, 10)`.
 - [x] **Step 2: Run RED.** Run redesign-retirement.test.ts plus updated cross-route/bundle tests; expect retired modules/expectations remain.
 - [x] **Step 3: Apply the audited removals and docs.**
   - Redirect reusable interval/error/rate assertions to Task 9 first. Delete the now-dead nested build/virtual declaration/CDP/screenshot harness and tests, audit all remaining imports, and register final page/state mounts without weakening security. Drive interaction specs through production app.ts after this handoff.
   - Rewrite old UX/performance tests for bounded indexed queries, not wall-clock thresholds.
   - Retain security/lifecycle/worker-bundle and all canonical differential/redaction evidence.
-  - Guide explains three pages, Chart/Table/keyboard, correction gaps/account-wide pace, positive optional budget with `/spider config set usage.monthlyBudget <credits> --global` and `/spider config unset usage.monthlyBudget --global`, unknown session Back state and context-first whole-percent footer; no real figures/paths or mock absolute location. Add a contributor note: UI work uses `npm run dev:dashboard` (fixture data); checks against real data require `npm run build:dashboard` plus a server restart because extension watch does not rebuild browser assets.
+  - Guide explains three pages, Chart/Table/keyboard, correction gaps/account-wide pace, positive optional budget with `/spider config set usage.monthlyBudget <credits> --global` and `/spider config unset usage.monthlyBudget --global`, unknown session Back state and context-first whole-percent footer; no real figures/paths or mock absolute location. Add a contributor note: UI work uses `pnpm run dev:dashboard` (fixture data); checks against real data require `pnpm run build:dashboard` plus a server restart because extension watch does not rebuild browser assets.
 - [x] **Step 4: Run GREEN.**
-  - Run redesign-retirement.test.ts, query-cross-route-consistency.test.ts, dashboard-api.test.ts, dashboard-contract.test.ts, dashboard-bundle.test.ts, worker-bundle.test.ts, dashboard-assets.test.ts and migrated privacy tests; `npm run -s typecheck`, then `npm run build`.
+  - Run redesign-retirement.test.ts, query-cross-route-consistency.test.ts, dashboard-api.test.ts, dashboard-contract.test.ts, dashboard-bundle.test.ts, worker-bundle.test.ts, dashboard-assets.test.ts and migrated privacy tests; `pnpm --silent run typecheck`, then `pnpm run build`.
   - Expect the existing assert-bundle guard passes and no retired module import remains.
-  - Run `npm run test:e2e` against final app.ts, including smoke/profile/real-server/page specs; expect no browser skips or exceptions and no legacy harness imports. Do not run the full Vitest suite yet.
+  - Run `pnpm run test:e2e` against final app.ts, including smoke/profile/real-server/page specs; expect no browser skips or exceptions and no legacy harness imports. Do not run the full Vitest suite yet.
 - [x] **Step 5: Fresh reviewer gate.** Review the removal inventory, preserved shared regressions, packaging/CSP and guide accuracy. Leave uncommitted.
 
 ### Task 18: Add Playwright desktop visual and state acceptance
@@ -807,9 +807,9 @@ type CalibrationData = { correction: { factor: number | null; publishedEstimate:
   - `states page covers every component state`: fixture catalogue names match Task 1 cases, all example roots settle with no overflow, chart/table numbers agree, run marks/pace no-budget/null-scale/overflow states remain honest; production GET /states.html is 404 and its assets never ship.
   - `pace popover stays at ring`: hover/focus then Escape, resize at three widths, pointer/ring alignment above, short label placement and danger/overAtPace/no-budget copy.
   - `computed text contrast and offline fallback`: block remote fonts, assert usable fallback and all actual composited text pairs meet thresholds. Retain per-element failing records locally.
-- [x] **Step 2: Run RED.** `npm run test:e2e -- packages/host/src/usage/e2e/visual-acceptance.e2e.ts`; keep failing layout/state assertions, not a missing browser or opt-in skip. Run local installed Edge; CI runs installed Chrome using the same config/spec.
+- [x] **Step 2: Run RED.** `pnpm run test:e2e packages/host/src/usage/e2e/visual-acceptance.e2e.ts`; keep failing layout/state assertions, not a missing browser or opt-in skip. Run local installed Edge; CI runs installed Chrome using the same config/spec.
 - [x] **Step 3: Implement the acceptance matrix/assertions and review captures.** Use Task 12 page.route fixtures and final states examples. Compare approved mock with spec overrides. Capture one batched initial matrix and at most one reviewer-directed confirmation round, no per-tweak screenshot loop. No new browser transport, pixel baselines or source-data access.
-- [x] **Step 4: Run GREEN.** Repeat visual acceptance, all page interaction/smoke/profile/real-server Playwright specs and `npm run -s typecheck`; retain exact executed counts, channel, screenshot inventory and zero leftover fixture PIDs. CI artifacts upload on failure through Task 12 workflow. No skipped browser run counts as success.
+- [x] **Step 4: Run GREEN.** Repeat visual acceptance, all page interaction/smoke/profile/real-server Playwright specs and `pnpm --silent run typecheck`; retain exact executed counts, channel, screenshot inventory and zero leftover fixture PIDs. CI artifacts upload on failure through Task 12 workflow. No skipped browser run counts as success.
 - [x] **Step 5: Fresh reviewer gate.** Review saved screenshots and computed behavior/layout/contrast records independently. Controller owns visual signoff and releases the synthetic built UI/captures for copied-data checking and Task 20 finish.
 
 ### Task 19: Check real data only on a supplied backup copy (controller)
@@ -873,8 +873,8 @@ type CalibrationData = { correction: { factor: number | null; publishedEstimate:
   - Include actual tokens/frontmatter, canonical heading order, focus/motion/breakpoint/component sidecar extensions and synthetic examples.
   - No raster ships unless provenance is verified; inline SVG data charts require no invented raster.
 - [ ] **Step 4: Run final GREEN gate once.**
-  - Run scratch documentation checker, `npm run -s typecheck`, full `npm test` once, then `npm run build` (extension, dashboard, guard) and the split-artifact bundle guard.
-  - Run full `npm run test:e2e` against the final artifact; for reviewer-directed UI changes, include affected Playwright screenshot/layout confirmation and replace the ignored finish copies. CI must run installed Chrome with results uploaded on failure, never download a browser.
+  - Run scratch documentation checker, `pnpm --silent run typecheck`, full `npm test` once, then `pnpm run build` (extension, dashboard, guard) and the split-artifact bundle guard.
+  - Run full `pnpm run test:e2e` against the final artifact; for reviewer-directed UI changes, include affected Playwright screenshot/layout confirmation and replace the ignored finish copies. CI must run installed Chrome with results uploaded on failure, never download a browser.
   - Record exact Vitest/Playwright counts and real-data limitations. Missing installed browser is a failure/blocker, never a disclosed passing skip.
   - A failure remains a failure; rerun only affected failing files once for an identified timing flake, never claim the failed command was a pass.
 - [ ] **Step 5: Back up before any approved deployment link (controller).**

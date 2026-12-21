@@ -36,10 +36,10 @@ vm.runInThisContext = function(source, options) {
 syncBuiltinESMExports();
 try {
   const packEnv = { ...process.env, npm_config_cache: join(fixture, "npm-cache"), npm_config_logs_dir: join(fixture, "npm-logs"), npm_config_update_notifier: "false" };
-  const [pack] = JSON.parse(execFileSync("npm", ["pack", "--json", "--ignore-scripts", "--pack-destination", fixture], { cwd: root, env: packEnv, encoding: "utf8" }));
+  const pack = JSON.parse(execFileSync("pnpm", ["pack", "--json", "--config.ignore-scripts=true", "--pack-destination", fixture], { cwd: root, env: packEnv, encoding: "utf8" }));
   const unpacked = join(fixture, "unpacked");
   mkdirSync(unpacked);
-  execFileSync("tar", ["-xzf", join(fixture, pack.filename), "-C", unpacked]);
+  execFileSync("tar", ["-xzf", pack.filename, "-C", unpacked]);
   const packagedScripts = join(unpacked, "package", "scripts");
   for (const [loaderName, pi] of loaders) {
     for (const variant of ["stable", "dev"]) {

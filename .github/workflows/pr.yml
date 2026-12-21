@@ -32,18 +32,17 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
+      - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
           node-version: '26.4.0'
-          cache: npm
+          cache: pnpm
 
       - name: Prepare isolated scratch
         run: mkdir -p "$PWD/.spider/scratch/tmp" "$PWD/.spider/scratch/packaging"
 
-      - name: Check lockfile registry and Herdr workspace
-        run: |
-          node scripts/check-lockfile-registry.mjs
-          npm ls --package-lock-only @spider/herdr
+      - name: Check lockfile sources
+        run: node scripts/check-lockfile-registry.mjs --preinstall
 
       - name: Check old-path test inventory
         run: >-
@@ -51,9 +50,12 @@ jobs:
           "import { planRootShards } from './scripts/selection/run-root-shard.mjs';
           planRootShards(process.cwd(), 1)"
 
-      # npm ci runs prepare, which builds and checks the bundle.
+      # pnpm install --frozen-lockfile runs prepare, which builds and checks the bundle.
       - name: Install
-        run: npm ci
+        run: pnpm install --frozen-lockfile
+
+      - name: Check lockfile integrity and Herdr workspace
+        run: pnpm run check:lockfile
 
       - name: Verify bundle shape
         run: node scripts/assert-bundle.mjs
@@ -61,10 +63,9 @@ jobs:
       - name: Verify package contents
         run: |
           export TMPDIR="$PWD/.spider/scratch/tmp"
-          export npm_config_foreground_scripts=false npm_config_pack_destination="$PWD/.spider/scratch/packaging"
-          npm pack --json --ignore-scripts | node -e "require('./scripts/check-package-files.cjs')"
-          TARBALL=$(node -e "process.stdout.write(JSON.parse(require('node:fs').readFileSync('.spider/scratch/packaging/pack.json', 'utf8'))[0].filename)")
-          node scripts/assert-bundle.mjs --package ".spider/scratch/packaging/$TARBALL" --commit "$(git rev-parse --short HEAD)"
+          pnpm pack --pack-destination "$PWD/.spider/scratch/packaging" --config.ignore-scripts=true --json | node -e "require('./scripts/check-package-files.cjs')"
+          TARBALL=$(node -e "process.stdout.write(JSON.parse(require('node:fs').readFileSync('.spider/scratch/packaging/pack.json', 'utf8')).filename)")
+          node scripts/assert-bundle.mjs --package "$TARBALL" --commit "$(git rev-parse --short HEAD)"
 
       - name: Check named test inputs
         run: |
@@ -80,13 +81,13 @@ jobs:
           node --test scripts/selection/generated-fixture-source.test.mjs
 
       - name: Check generated roaming SQL
-        run: npm run check:roam-sql
+        run: pnpm run check:roam-sql
 
       - name: Typecheck
-        run: npm run typecheck
+        run: pnpm run typecheck
 
       - name: Herdr acceptance typecheck
-        run: TMPDIR="$PWD/.spider/scratch/tmp" npm run typecheck:herdr:e2e
+        run: TMPDIR="$PWD/.spider/scratch/tmp" pnpm run typecheck:herdr:e2e
 
       # hc falls back to /run/user/<uid> when XDG_RUNTIME_DIR is empty, so remove
       # the runner's copy before the harness runs, as main's acceptance job does.
@@ -128,10 +129,11 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
+      - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
           node-version: '26.4.0'
-          cache: npm
+          cache: pnpm
 
       - name: Select roam story
         id: roam-story
@@ -150,7 +152,7 @@ jobs:
       # The base selector resolves the head's imports without running tests.
       - name: Install selection dependencies
         if: steps.base-selector.outputs.available == 'yes'
-        run: npm ci --ignore-scripts
+        run: pnpm install --frozen-lockfile --ignore-scripts
 
       - name: Prepare selection directory
         run: mkdir -p .spider/scratch/test-results
@@ -305,10 +307,11 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
+      - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
           node-version: '26.4.0'
-          cache: npm
+          cache: pnpm
 
       - name: Prepare isolated scratch
         run: mkdir -p "$PWD/.spider/scratch/tmp" "$PWD/.spider/scratch/test-results"
@@ -317,7 +320,7 @@ jobs:
         run: command -v sqlite3 || { sudo apt-get update && sudo apt-get install -y sqlite3; }
 
       - name: Install
-        run: npm ci
+        run: pnpm install --frozen-lockfile
 
       # Tests keep hc sockets inside their own state homes, as on macOS. With
       # XDG_RUNTIME_DIR empty, hc falls back to /run/user/<uid> when it exists,

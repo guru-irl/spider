@@ -150,7 +150,7 @@ Update these other fixture users in the same change:
 - In the enrollment fixtures, remove the map calls and checkout inputs used only for mapping. Use the same enrollment path for the multi-box fixture without precloning a destination for each box. See [roam-setup.ts:66-77](../../../packages/herdr/e2e/fixtures/roam-setup.ts#L66-L77) and [roam-multi-box.ts:237-257](../../../packages/herdr/e2e/fixtures/roam-multi-box.ts#L237-L257).
 - In the startup harness test, replace the two checkout-map expectations and the roster-map expectation with assertions that setup, enrollment, and enable issue no map commands. In the no-diagnostics harness test, remove the checkout-map mock, use the new home-relative paths, and keep the assertion that the public relocate command runs without diagnostics. See [roam-relocate-startup.test.ts:69-78](../../../packages/herdr/e2e/harness/__tests__/roam-relocate-startup.test.ts#L69-L78), [roam-relocate-startup.test.ts:105-114](../../../packages/herdr/e2e/harness/__tests__/roam-relocate-startup.test.ts#L105-L114), and [roam-relocate-no-diagnostics.test.ts:21](../../../packages/herdr/e2e/harness/__tests__/roam-relocate-no-diagnostics.test.ts#L21).
 
-Run the focused unit tests, typecheck, and `npm run build:roam` with `assertRoamBundle(process.cwd(), { requireHelper: true })`. Run the changed stories in Linux CI, not as local app tests. See [check-roam-bundle.mjs:52-67](../../../scripts/check-roam-bundle.mjs#L52-L67).
+Run the focused unit tests, typecheck, and `pnpm run build:roam` with `assertRoamBundle(process.cwd(), { requireHelper: true })`. Run the changed stories in Linux CI, not as local app tests. See [check-roam-bundle.mjs:52-67](../../../scripts/check-roam-bundle.mjs#L52-L67).
 
 ## Rollout
 

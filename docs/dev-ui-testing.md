@@ -4,19 +4,19 @@ Use this loop to check the agent dock, the Agents table, and the run view in Pi.
 
 ## How the loop works
 - Vite 8 (Rolldown + Oxc) bundles `packages/host/src/extension.ts` into `dist/extension.js`
-  directly from the TS source. `npm run dev` runs `vite build --watch`, which rebuilds on save (about 40 ms).
+  directly from the TS source. `pnpm run dev` runs `vite build --watch`, which rebuilds on save (about 40 ms).
 - A global dev shim at `~/.pi/agent/extensions/spider-dev.ts` loads the bundle. Pi discovers it on its own,
   and because it is global, pi shows no project-trust prompt. The shim imports the built bundle dynamically
-  **with a cache-buster**, so pi's `/reload` always runs the latest build. It points at `dist/extension.js` in the checkout where you ran `npm run dev:link`.
+  **with a cache-buster**, so pi's `/reload` always runs the latest build. It points at `dist/extension.js` in the checkout where you ran `pnpm run dev:link`.
 - After you save and vite rebuilds, type `/reload` in pi. You do not need to restart.
 
 > The shim is for development only, and it is global, so spider loads in every pi session. Remove it when you finish:
 > `rm ~/.pi/agent/extensions/spider-dev.ts`
 
 ## One-time setup
-1. `npm run dev:link` installs the global dev shim (`~/.pi/agent/extensions/spider-dev.ts`).
-2. `npm run build` produces a first `dist/extension.js`, so the shim has something to import.
-3. In terminal 1, at the repo root, run `npm run dev` and leave it running. It rebuilds on every save.
+1. `pnpm run dev:link` installs the global dev shim (`~/.pi/agent/extensions/spider-dev.ts`).
+2. `pnpm run build` produces a first `dist/extension.js`, so the shim has something to import.
+3. In terminal 1, at the repo root, run `pnpm run dev` and leave it running. It rebuilds on every save.
 4. In terminal 2, run `pi` in any project you want to test in. A real repo gives subagents something useful to do.
 
 ## The loop
@@ -66,8 +66,8 @@ Edit a UI file. Vite rebuilds, and terminal 1 shows `built in NNms`. Type `/relo
 - [ ] In pi, run `/reload`, then open the table or start an agent again. Your change is visible.
 
 ## Teardown
-- Run `npm run dev:unlink`. It removes the global shim, so spider stops loading in every pi session.
-- Press Ctrl-C to stop the `npm run dev` watcher.
+- Run `pnpm run dev:unlink`. It removes the global shim, so spider stops loading in every pi session.
+- Press Ctrl-C to stop the `pnpm run dev` watcher.
 
 ## Notes / gotchas
 - The footer is **session-scoped**. It shows only runs from the current pi session, so start runs

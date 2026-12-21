@@ -43,10 +43,11 @@ jobs:
       hc: ${{ steps.bundle.outputs.hc }}
     steps:
       - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
           node-version: '26.4.0'
-          cache: npm
+          cache: pnpm
 
       - name: Prepare temporary directories
         run: mkdir -p "$PWD/.spider/scratch/tmp" "$PWD/.spider/scratch/e2" "$PWD/.spider/scratch/herdr-ci"
@@ -67,28 +68,18 @@ jobs:
             }' "$matrix")
           echo "legacy=$legacy" >> "$GITHUB_OUTPUT"
 
-      # The root prepare script runs npm run build once during npm ci.
+      # The root prepare script runs pnpm run build once during pnpm install --frozen-lockfile.
       - name: Install and build
         id: install
         timeout-minutes: 3
-        run: TMPDIR="$PWD/.spider/scratch/tmp" npm ci
+        shell: bash
+        run: TMPDIR="$PWD/.spider/scratch/tmp" pnpm install --frozen-lockfile 2>&1 | tee "$RUNNER_TEMP/pnpm-install.log"
 
-      - name: Show npm log after a failed install
+      - name: Show pnpm log after a failed install
         if: ${{ always() && steps.install.outcome != 'success' && steps.install.outcome != 'skipped' }}
         run: |
-          # Keep this npm command's own log separate from the install logs.
-          cache=$(NPM_CONFIG_LOGS_DIR="$RUNNER_TEMP/npm-config-logs" npm config get cache)
-          shopt -s nullglob
-          logs=("$cache/_logs/"*-debug-*.log)
-          if (( ${#logs[@]} == 0 )); then
-            echo 'No npm debug log found.'
-            exit 0
-          fi
-          newest=${logs[0]}
-          for log in "${logs[@]}"; do
-            if [[ "$log" -nt "$newest" ]]; then newest=$log; fi
-          done
-          tail -n 100 -- "$newest"
+          log="$RUNNER_TEMP/pnpm-install.log"
+          if [[ -f "$log" ]]; then tail -n 100 -- "$log"; else echo 'No pnpm install log found.'; fi
 
       - name: Check out the pre-link revision
         if: steps.selection.outputs.legacy != ''
@@ -201,6 +192,7 @@ jobs:
 
       - uses: actions/checkout@v4
         id: checkout
+      - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
           node-version: '26.4.0'

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { execFileSync, spawnSync } from 'node:child_process';
+import { parse } from 'yaml';
 import { builtinModules } from 'node:module';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, cpSync, writeFileSync, symlinkSync, chmodSync, existsSync, statSync } from 'node:fs';
@@ -21,18 +22,18 @@ let packedRoot: string;
 let files: string[];
 let tarball: string;
 const { run, runAsync } = createProcessRunners(root, env);
-const npm = (args: string[]) => execFileSync('npm', args, { cwd: root, env, encoding: 'utf8', timeout: 180_000 });
+const pnpm = (args: string[]) => execFileSync('pnpm', args, { cwd: root, env, encoding: 'utf8', timeout: 180_000 });
 
-// A missing build entry or package allowlist entry must fail through npm's real artifact.
+// A missing build entry or package allowlist entry must fail through pnpm's real artifact.
 const h = {
   async buildAndInspectPackage() {
-    // CI's npm ci already runs prepare and builds this checkout.
-    if (process.env.CI !== 'true') npm(['run', 'build']);
+    // CI's frozen install already runs prepare and builds this checkout.
+    if (process.env.CI !== 'true') pnpm(['run', 'build']);
     const commit = execFileSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim();
     const marker = readFileSync(join(root, 'dist/extension.js'), 'utf8').slice(0, 16 * 1024).match(/SPIDER_BUILD_ID=([0-9a-f]{7,40})(?:-dirty)?@/);
-    expect(marker?.[1], 'Run npm run build for the current commit before packaging').toBe(commit);
-    const manifest = JSON.parse(npm(['pack', '--json', '--ignore-scripts', '--foreground-scripts=false', '--pack-destination', packedRoot]))[0];
-    tarball = join(packedRoot, manifest.filename);
+    expect(marker?.[1], 'Run pnpm run build for the current commit before packaging').toBe(commit);
+    const manifest = JSON.parse(pnpm(['pack', '--json', '--config.ignore-scripts=true', '--pack-destination', packedRoot]));
+    tarball = manifest.filename;
     execFileSync('tar', ['-xzf', tarball, '-C', packedRoot]);
     files = execFileSync('tar', ['-tzf', tarball], { encoding: 'utf8' }).trim().split('\n').map(path => path.replace(/^package\//, ''));
     const remote = files.includes('dist/herdr/remote-runtime.mjs') ? readFileSync(join(packedRoot, 'package/dist/herdr/remote-runtime.mjs'), 'utf8') : '';
@@ -83,16 +84,16 @@ function publishCommands(name: string): string {
 
 describe.sequential('published Herdr artifact', () => {
   it('declares the Herdr workspace for every consuming package in manifests and lock metadata', () => {
-    const lock = JSON.parse(readFileSync(join(root, 'package-lock.json'), 'utf8'));
+    const lock = parse(readFileSync(join(root, 'pnpm-lock.yaml'), 'utf8'));
     for (const consumer of ['host', 'context', 'subagents']) {
       const manifest = JSON.parse(readFileSync(join(root, `packages/${consumer}/package.json`), 'utf8'));
-      expect(manifest.dependencies['@spider/herdr'], consumer).toBe('0.0.0');
-      expect(lock.packages[`packages/${consumer}`].dependencies['@spider/herdr'], consumer).toBe('0.0.0');
+      expect(manifest.dependencies['@spider/herdr'], consumer).toBe('workspace:*');
+      expect(lock.importers[`packages/${consumer}`].dependencies['@spider/herdr'], consumer).toEqual({ specifier: 'workspace:*', version: 'link:../herdr' });
     }
     const herdr = JSON.parse(readFileSync(join(root, 'packages/herdr/package.json'), 'utf8'));
     expect(herdr.license).toBe('MIT AND Apache-2.0');
-    expect(lock.packages['packages/herdr']).toMatchObject({ name: '@spider/herdr', version: '0.0.0', license: 'MIT AND Apache-2.0' });
-    expect(lock.packages['node_modules/@spider/herdr']).toEqual({ resolved: 'packages/herdr', link: true });
+    expect(lock.importers['packages/herdr']).toBeDefined();
+    expect(lock.importers['.'].devDependencies['@spider/herdr'].version).toBe('link:packages/herdr');
   });
   it('the packed package contains the runtimes, optional pi view and assets without frozen mods', async () => {
     const packed = await h.buildAndInspectPackage();
@@ -234,16 +235,17 @@ describe.sequential('published Herdr artifact', () => {
 const args = process.argv.slice(2), log = process.env.PACK_RECORD;
 const event = (kind, file) => fs.appendFileSync(log, JSON.stringify({ kind, file: path.resolve(file), digest: crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex') }) + '\\n');
 if (args[0] === 'pack') {
-  const destination = process.env.npm_config_pack_destination;
+  const destination = args[args.indexOf('--pack-destination') + 1];
   fs.mkdirSync(destination, { recursive: true });
   const artifact = path.join(destination, 'fixture.tgz'); fs.copyFileSync(process.env.PACK_ARTIFACT, artifact); event('pack', artifact);
-  console.log(JSON.stringify([{ filename: 'fixture.tgz', files: JSON.parse(process.env.PACK_FILES).map(path => ({ path })) }]));
+  console.log(JSON.stringify({ filename: artifact, files: JSON.parse(process.env.PACK_FILES).map(path => ({ path })) }));
 } else if (args[0] === 'probe') {
   event('probe', args[1]);
   if (process.env.FAIL_PROBE === 'true') process.exit(1);
 } else if (args[0] === 'publish' && args[2] === '--tag' && args[3] === 'next') event('publish', args[1]);
 else { console.error('Expected a checked tarball with the staging tag'); process.exit(1); }\n`);
       chmodSync(npmPath, 0o755);
+      symlinkSync('npm', join(checkout, 'bin/pnpm'));
       const pack = join(checkout, '.spider/scratch/packaging');
       const releaseVersion = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')).version;
       const runStep = (name: string, cwd: string) => spawnSync('bash', ['-e', '-o', 'pipefail', '-c', publishCommands(name)], {

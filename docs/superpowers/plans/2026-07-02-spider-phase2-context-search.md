@@ -136,7 +136,7 @@ describe("@spider/context", () => {
 
 - [ ] **Step 2: Run it, see it fail**
 
-Run: `cd spider && npm run test -w @spider/context -- smoke`
+Run: `cd spider && pnpm --filter @spider/context test smoke`
 Expected: FAIL — cannot resolve `@spider/context` / `registerContextActions` undefined.
 
 - [ ] **Step 3: Create package.json + tsconfig + stub entry**
@@ -172,7 +172,7 @@ export function registerContextActions(_host: unknown): void {
 
 - [ ] **Step 4: Run test, see it pass**
 
-Run: `cd spider && npm run test -w @spider/context -- smoke`
+Run: `cd spider && pnpm --filter @spider/context test smoke`
 Expected: PASS.
 
 - [ ] **Step 5: Commit**
@@ -212,7 +212,7 @@ describe("runtime detection", () => {
 
 - [ ] **Step 2: Run test to verify it fails**
 
-Run: `cd spider && npm run test -w @spider/context -- runtime`
+Run: `cd spider && pnpm --filter @spider/context test runtime`
 Expected: FAIL — `../src/runtime.js` not found.
 
 - [ ] **Step 3: Copy runtime.ts verbatim**
@@ -221,7 +221,7 @@ Copy `/mnt/data/src/context-mode/src/runtime.ts` → `spider/packages/context/sr
 
 - [ ] **Step 4: Run test to verify it passes**
 
-Run: `cd spider && npm run test -w @spider/context -- runtime`
+Run: `cd spider && pnpm --filter @spider/context test runtime`
 Expected: PASS.
 
 - [ ] **Step 5: Commit**
@@ -285,7 +285,7 @@ describe("PolyglotExecutor scratch isolation", () => {
 
 - [ ] **Step 2: Run test to verify it fails**
 
-Run: `cd spider && npm run test -w @spider/context -- executor-scratch`
+Run: `cd spider && pnpm --filter @spider/context test executor-scratch`
 Expected: FAIL — `../src/executor.js` missing / no `scratchDir` option.
 
 - [ ] **Step 3: Copy executor + helpers, redirect tmp to scratch**
@@ -298,7 +298,7 @@ Copy `executor.ts`, `exit-classify.ts`, `truncate.ts`, `runPool.ts` (→ `run-po
 
 - [ ] **Step 4: Run test to verify it passes**
 
-Run: `cd spider && npm run test -w @spider/context -- executor-scratch`
+Run: `cd spider && pnpm --filter @spider/context test executor-scratch`
 Expected: PASS.
 
 - [ ] **Step 5: Commit**
@@ -350,7 +350,7 @@ describe("exec actions", () => {
 
 - [ ] **Step 2: Run test to verify it fails**
 
-Run: `cd spider && npm run test -w @spider/context -- actions-exec`
+Run: `cd spider && pnpm --filter @spider/context test actions-exec`
 Expected: FAIL — `../src/actions/exec.js` missing.
 
 - [ ] **Step 3: Implement the handlers**
@@ -400,7 +400,7 @@ Wire the executor's `scratchDir` from db-core: in `@spider/host` build the `Acti
 
 - [ ] **Step 4: Run test to verify it passes**
 
-Run: `cd spider && npm run test -w @spider/context -- actions-exec`
+Run: `cd spider && pnpm --filter @spider/context test actions-exec`
 Expected: PASS.
 
 - [ ] **Step 5: Commit**
@@ -451,7 +451,7 @@ describe("chunkMarkdown", () => {
 
 - [ ] **Step 2: Run test to verify it fails**
 
-Run: `cd spider && npm run test -w @spider/context -- chunker`
+Run: `cd spider && pnpm --filter @spider/context test chunker`
 Expected: FAIL — `../src/chunker.js` missing.
 
 - [ ] **Step 3: Extract the chunker**
@@ -460,7 +460,7 @@ From `/mnt/data/src/context-mode/src/store.ts`, lift `#chunkMarkdown` (line ~164
 
 - [ ] **Step 4: Run test to verify it passes**
 
-Run: `cd spider && npm run test -w @spider/context -- chunker`
+Run: `cd spider && pnpm --filter @spider/context test chunker`
 Expected: PASS.
 
 - [ ] **Step 5: Commit**
@@ -537,7 +537,7 @@ describe("ContentStore", () => {
 
 - [ ] **Step 2: Run test to verify it fails**
 
-Run: `cd spider && npm run test -w @spider/context -- content-store`
+Run: `cd spider && pnpm --filter @spider/context test content-store`
 Expected: FAIL — `../src/content-store.js` missing.
 
 - [ ] **Step 3: Implement ContentStore over shared schema**
@@ -612,7 +612,7 @@ Fill the `ftsSearch` SQL: `SELECT content.id, content.source, content.path, cont
 
 - [ ] **Step 4: Run test to verify it passes**
 
-Run: `cd spider && npm run test -w @spider/context -- content-store`
+Run: `cd spider && pnpm --filter @spider/context test content-store`
 Expected: PASS.
 
 - [ ] **Step 5: Commit**
@@ -665,7 +665,7 @@ describe("index action", () => {
 
 - [ ] **Step 2: Run test to verify it fails**
 
-Run: `cd spider && npm run test -w @spider/context -- actions-index`
+Run: `cd spider && pnpm --filter @spider/context test actions-index`
 Expected: FAIL — `../src/actions/index-fetch.js` missing.
 
 - [ ] **Step 3: Implement index/fetch handlers**
@@ -716,7 +716,7 @@ Port `fetch.ts` from `fetch-cache.ts` + the `ctx_fetch_and_index` HTML→markdow
 
 - [ ] **Step 4: Run test to verify it passes**
 
-Run: `cd spider && npm run test -w @spider/context -- actions-index`
+Run: `cd spider && pnpm --filter @spider/context test actions-index`
 Expected: PASS.
 
 - [ ] **Step 5: Commit**
@@ -771,7 +771,7 @@ describe("rrfFuse", () => {
 
 - [ ] **Step 2: Run test to verify it fails**
 
-Run: `cd spider && npm run test -w @spider/context -- fusion`
+Run: `cd spider && pnpm --filter @spider/context test fusion`
 Expected: FAIL — `../src/fusion.js` missing.
 
 - [ ] **Step 3: Implement generalized fusion**
@@ -801,7 +801,7 @@ Port `proximityRerank` from `store.ts` `#applyProximityReranking` (title-match b
 
 - [ ] **Step 4: Run test to verify it passes**
 
-Run: `cd spider && npm run test -w @spider/context -- fusion`
+Run: `cd spider && pnpm --filter @spider/context test fusion`
 Expected: PASS.
 
 - [ ] **Step 5: Commit**
@@ -872,7 +872,7 @@ describe("unifiedSearch (FTS-only degrade path)", () => {
 
 - [ ] **Step 2: Run test to verify it fails**
 
-Run: `cd spider && npm run test -w @spider/context -- search`
+Run: `cd spider && pnpm --filter @spider/context test search`
 Expected: FAIL — `../src/search.js` missing.
 
 - [ ] **Step 3: Implement unifiedSearch + action**
@@ -881,7 +881,7 @@ Implement per algorithm above. Note the test exercises the **FTS-only** path (no
 
 - [ ] **Step 4: Run test to verify it passes**
 
-Run: `cd spider && npm run test -w @spider/context -- search`
+Run: `cd spider && pnpm --filter @spider/context test search`
 Expected: PASS.
 
 - [ ] **Step 5: Commit**
@@ -935,7 +935,7 @@ describe("refreshStaleContent", () => {
 
 - [ ] **Step 2: Run test to verify it fails**
 
-Run: `cd spider && npm run test -w @spider/context -- freshness`
+Run: `cd spider && pnpm --filter @spider/context test freshness`
 Expected: FAIL — `../src/freshness.js` missing.
 
 - [ ] **Step 3: Implement freshness**
@@ -966,7 +966,7 @@ Wire into `unifiedSearch`: at the top, `if (kinds.includes("content")) refreshSt
 
 - [ ] **Step 4: Run test to verify it passes**
 
-Run: `cd spider && npm run test -w @spider/context -- freshness`
+Run: `cd spider && pnpm --filter @spider/context test freshness`
 Expected: PASS.
 
 - [ ] **Step 5: Commit**
@@ -1022,7 +1022,7 @@ describe("defaultDigest (Phase 2 stub)", () => {
 
 - [ ] **Step 2: Run test to verify it fails**
 
-Run: `cd spider && npm run test -w @spider/context -- digest`
+Run: `cd spider && pnpm --filter @spider/context test digest`
 Expected: FAIL — `../src/digest.js` missing.
 
 - [ ] **Step 3: Implement the interface + stub**
@@ -1042,7 +1042,7 @@ export const defaultDigest: SessionDigest = async (t) => {
 
 - [ ] **Step 4: Run test to verify it passes**
 
-Run: `cd spider && npm run test -w @spider/context -- digest`
+Run: `cd spider && pnpm --filter @spider/context test digest`
 Expected: PASS.
 
 - [ ] **Step 5: Commit**
@@ -1096,7 +1096,7 @@ describe("readTranscript", () => {
 
 - [ ] **Step 2: Run test to verify it fails**
 
-Run: `cd spider && npm run test -w @spider/context -- transcript`
+Run: `cd spider && pnpm --filter @spider/context test transcript`
 Expected: FAIL — `../src/transcript.js` missing.
 
 - [ ] **Step 3: Implement transcript reader**
@@ -1105,7 +1105,7 @@ Parse the file as JSONL (line-delimited JSON), tolerating both `content: string`
 
 - [ ] **Step 4: Run test to verify it passes**
 
-Run: `cd spider && npm run test -w @spider/context -- transcript`
+Run: `cd spider && pnpm --filter @spider/context test transcript`
 Expected: PASS.
 
 - [ ] **Step 5: Commit**
@@ -1196,7 +1196,7 @@ describe("importSessions idempotency", () => {
 
 - [ ] **Step 2: Run test to verify it fails**
 
-Run: `cd spider && npm run test -w @spider/context -- import-idempotency`
+Run: `cd spider && pnpm --filter @spider/context test import-idempotency`
 Expected: FAIL — `../src/import.js` missing.
 
 - [ ] **Step 3: Implement importSessions + action + control alias**
@@ -1205,7 +1205,7 @@ Implement per the behavior spec above, defaulting `digest = defaultDigest`. In `
 
 - [ ] **Step 4: Run test to verify it passes**
 
-Run: `cd spider && npm run test -w @spider/context -- import-idempotency`
+Run: `cd spider && pnpm --filter @spider/context test import-idempotency`
 Expected: PASS.
 
 - [ ] **Step 5: Commit**
@@ -1257,7 +1257,7 @@ describe("renderSearchResult", () => {
 
 - [ ] **Step 2: Run test to verify it fails**
 
-Run: `cd spider && npm run test -w @spider/ui -- search-renderer`
+Run: `cd spider && pnpm --filter @spider/ui test search-renderer`
 Expected: FAIL — `../src/renderers/search.js` missing.
 
 - [ ] **Step 3: Implement the renderer**
@@ -1266,7 +1266,7 @@ Build a `Component` composing `SectionRule("🕷 search")`, group rows by `kind`
 
 - [ ] **Step 4: Run test to verify it passes**
 
-Run: `cd spider && npm run test -w @spider/ui -- search-renderer`
+Run: `cd spider && pnpm --filter @spider/ui test search-renderer`
 Expected: PASS.
 
 - [ ] **Step 5: Commit**
@@ -1315,7 +1315,7 @@ describe("renderImportSummaryResult", () => {
 
 - [ ] **Step 2: Run test to verify it fails**
 
-Run: `cd spider && npm run test -w @spider/ui -- import-renderer`
+Run: `cd spider && pnpm --filter @spider/ui test import-renderer`
 Expected: FAIL — `../src/renderers/import.js` missing.
 
 - [ ] **Step 3: Implement the renderer**
@@ -1324,7 +1324,7 @@ Compose `SectionRule("🕷 import")`, a `StatsPanel` of counts, a `ListView` of 
 
 - [ ] **Step 4: Run test to verify it passes**
 
-Run: `cd spider && npm run test -w @spider/ui -- import-renderer`
+Run: `cd spider && pnpm --filter @spider/ui test import-renderer`
 Expected: PASS.
 
 - [ ] **Step 5: Commit**
@@ -1380,7 +1380,7 @@ describe("context e2e via dispatcher", () => {
 
 - [ ] **Step 2: Run test to verify it fails**
 
-Run: `cd spider && npm run test -w @spider/context -- integration-e2e`
+Run: `cd spider && pnpm --filter @spider/context test integration-e2e`
 Expected: FAIL until all actions are registered in `registerContextActions`.
 
 - [ ] **Step 3: Finalize registration + deprecation notes**
@@ -1389,7 +1389,7 @@ Ensure `registerContextActions` calls `registerExecActions`, `registerIndexActio
 
 - [ ] **Step 4: Run test to verify it passes**
 
-Run: `cd spider && npm run test -w @spider/context`
+Run: `cd spider && pnpm --filter @spider/context test`
 Expected: PASS (all suites).
 
 - [ ] **Step 5: Commit**
@@ -1407,7 +1407,7 @@ git commit -m "feat(context): wire Phase 2 actions end-to-end; deprecate legacy 
 
 - [ ] **Step 1: Run the full workspace test suite**
 
-Run: `cd spider && npm run test`
+Run: `cd spider && pnpm run test`
 Expected: all `@spider/context` + `@spider/ui` suites PASS; no `.spider/scratch` leaks into `/tmp` (grep the diff/tree for `tmpdir`/`/tmp`).
 
 - [ ] **Step 2: Grep for forbidden temp-dir usage**

@@ -228,7 +228,7 @@ test('regroups affected old-path tests without changing selection keys or reason
 });
 
 test('runs the complete inventory on toolchain changes', async () => {
-  for (const file of ['package.json', 'packages/one/package.json', 'package-lock.json', 'tsconfig.build.json', 'vitest.config.ts', '.nvmrc', '.node-version', '.tool-versions']) {
+  for (const file of ['package.json', 'packages/one/package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', 'tsconfig.build.json', 'vitest.config.ts', '.nvmrc', '.node-version', '.tool-versions']) {
     const result = await fixture({ changes: [changed(file)] });
     assertSelected(result, ...inventory);
     assert.equal(result.mode, 'full');

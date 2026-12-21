@@ -18,7 +18,7 @@ Source spec: `docs/superpowers/specs/2026-07-25-tiering-intercom-kill-design.md`
 - Scratch/test data goes under a package's `.spider/scratch/` — **never `/tmp`, `$TMPDIR`, or `/var/tmp`.** Use `scratchDbPath()` from `@spider/db-core`'s testutil.
 - All user-visible output renders as a themed card via a registered renderer — **never raw JSON**.
 - Every hook body is defensive: a failure must never block agent start, session start, or shutdown.
-- Run `npm run typecheck` and `npm test` before every commit.
+- Run `pnpm run typecheck` and `npm test` before every commit.
 - Windows parity: process-group kill is Unix-only; Windows uses `taskkill /F /T /PID`. Guard every `detached`/negative-pid call with `process.platform === "win32"`.
 
 ---
@@ -162,7 +162,7 @@ Expected: PASS. The migration path is exercised by db-core's existing migrate te
 - [ ] **Step 8: Typecheck and commit**
 
 ```bash
-npm run typecheck
+pnpm run typecheck
 git add packages/db-core/src/schema.ts packages/db-core/src/migrate.ts packages/subagents/src/run-store.ts packages/subagents/src/__tests__/run-store.test.ts
 git commit -m "feat(subagents): persist child pid + owning host_pid on runs; add RunStore.cancel
 
@@ -324,7 +324,7 @@ Expected: PASS, 6 tests.
 - [ ] **Step 5: Commit**
 
 ```bash
-npm run typecheck
+pnpm run typecheck
 git add packages/subagents/src/kill-process.ts packages/subagents/src/__tests__/kill-process.test.ts
 git commit -m "feat(subagents): process-group kill primitives (SIGTERM -> grace -> SIGKILL)"
 ```
@@ -622,7 +622,7 @@ Expected: PASS. If `modes.test.ts` or `e2e-async.test.ts` fail because their fak
 - [ ] **Step 11: Typecheck and commit**
 
 ```bash
-npm run typecheck
+pnpm run typecheck
 git add packages/subagents/src/spawn-default.ts packages/subagents/src/coordinators.ts packages/subagents/src/runner.ts packages/subagents/src/__tests__/
 git commit -m "feat(subagents): detached children + retained handle registry
 
@@ -896,7 +896,7 @@ Expected: PASS, 10 tests.
 - [ ] **Step 6: Typecheck and commit**
 
 ```bash
-npm run typecheck
+pnpm run typecheck
 git add packages/subagents/src/kill.ts packages/subagents/src/__tests__/kill.test.ts
 git commit -m "feat(subagents): kill target resolution + handle/pid kill paths
 
@@ -972,7 +972,7 @@ Expected: PASS.
 - [ ] **Step 5: Commit**
 
 ```bash
-npm run typecheck
+pnpm run typecheck
 git add packages/subagents/src/actions/run.ts packages/subagents/src/__tests__/async-notifier.test.ts
 git commit -m "fix(subagents): cancelled runs do not fire the completion notifier"
 ```
@@ -1216,7 +1216,7 @@ Expected: PASS.
 - [ ] **Step 12: Typecheck, build, and commit**
 
 ```bash
-npm run typecheck && npm run build
+pnpm run typecheck && pnpm run build
 git add -A packages/subagents packages/ui packages/host
 git commit -m "feat(spider): 'kill' verb with themed result card
 
@@ -1401,7 +1401,7 @@ Expected: PASS.
 - [ ] **Step 7: Typecheck and commit**
 
 ```bash
-npm run typecheck
+pnpm run typecheck
 git add packages/subagents/src/reaper.ts packages/subagents/src/index.ts packages/subagents/src/__tests__/reaper.test.ts packages/host/src/hooks.ts
 git commit -m "feat(subagents): reap subagents orphaned by a host that died without shutdown
 
@@ -1632,13 +1632,13 @@ Confirm `installAgentsUI`'s caller in `extension.ts` passes `actions: createAgen
 
 - [ ] **Step 8: Run the full suite and build**
 
-Run: `npm test && npm run typecheck && npm run build`
+Run: `npm test && pnpm run typecheck && pnpm run build`
 Expected: PASS.
 
 - [ ] **Step 9: Manual verification**
 
 ```bash
-npm run link
+pnpm run link
 ```
 Then in a fresh pi session:
 1. `spider run agent:"worker" task:"sleep 300 using exec, then report"` — note the run name.

@@ -273,14 +273,14 @@ moves into the routes above).
 - The page has its own Vite build: `vite.dashboard.config.mjs`, with the entry
   `packages/host/src/usage/web/index.html`, writes `dist/dashboard/` (the HTML plus hashed
   script and style files). The extension build no longer builds or embeds the page.
-- `npm run build` runs the extension build, then the dashboard build, then the bundle check.
+- `pnpm run build` runs the extension build, then the dashboard build, then the bundle check.
   Neither build deletes the other's output. `dist/` holds `extension.js` and `dashboard/` only.
 - Browser code may import only files inside `web/` (type-only imports excepted), as today.
 - The server reads the dashboard files once when it starts and serves `/` and exact
   `/assets/<file>` paths from memory, behind the existing cookie. The CSP allows scripts and
   styles from the server itself only, with no inline code; Google Fonts stay allowed for fonts.
 - Missing dashboard files give a clear error in `/usage` and `/doctor`.
-- `npm run dev:dashboard` serves the page with fixture data for UI work, including a states page
+- `pnpm run dev:dashboard` serves the page with fixture data for UI work, including a states page
   that renders every component in every state. The states page never ships.
 
 ## 13. Ledger schema v4

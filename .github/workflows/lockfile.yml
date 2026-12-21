@@ -4,15 +4,15 @@ on:
   workflow_dispatch:
     inputs:
       install:
-        description: npm install arguments, such as packages and workspace flags
+        description: pnpm add arguments, including -w for the workspace root
         type: string
         required: false
       overrides:
-        description: JSON object to merge into the root package overrides
+        description: JSON object to merge into the workspace overrides
         type: string
         required: false
       audit_fix:
-        description: Run npm audit fix after install
+        description: Run pnpm audit --fix after install
         type: boolean
         default: false
 
@@ -31,14 +31,19 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
           node-version: '26.4.0'
+          cache: pnpm
+
+      - name: Install lockfile tools
+        run: pnpm install --frozen-lockfile --ignore-scripts
 
       - name: Record audit before
         run: |
           mkdir -p "$RUNNER_TEMP/lockfile"
-          npm audit --json > "$RUNNER_TEMP/lockfile/audit-before.json" || audit_status=$?
+          pnpm audit --json > "$RUNNER_TEMP/lockfile/audit-before.json" || audit_status=$?
           if [ "${audit_status:-0}" -gt 1 ]; then exit "$audit_status"; fi
           node -e 'const a = require(process.argv[1]); if (a.error || !a.metadata?.vulnerabilities) process.exit(1)' "$RUNNER_TEMP/lockfile/audit-before.json"
 
@@ -51,35 +56,40 @@ jobs:
           if (!overrides || typeof overrides !== 'object' || Array.isArray(overrides)) {
             throw new Error('overrides must be a JSON object');
           }
-          const file = 'package.json';
-          const manifest = JSON.parse(fs.readFileSync(file, 'utf8'));
+          const { parse, stringify } = require('yaml');
+          const file = 'pnpm-workspace.yaml';
+          const manifest = parse(fs.readFileSync(file, 'utf8'));
           manifest.overrides = { ...manifest.overrides, ...overrides };
-          fs.writeFileSync(file, JSON.stringify(manifest, null, 2) + '\n');
+          fs.writeFileSync(file, stringify(manifest));
           NODE
           fi
           read -r -a install_args <<< "$INSTALL"
-          npm install "${install_args[@]}" --package-lock-only --ignore-scripts --no-audit --no-fund
+          if [ -n "$INSTALL" ]; then
+            pnpm add "${install_args[@]}" --lockfile-only --ignore-scripts
+          else
+            pnpm install --no-frozen-lockfile --lockfile-only --ignore-scripts
+          fi
 
       - name: Apply audit fixes
         id: audit-fix
         if: inputs.audit_fix
         continue-on-error: true
-        run: npm audit fix --package-lock-only --ignore-scripts --no-fund
+        run: |
+          pnpm audit --fix
+          pnpm install --no-frozen-lockfile --lockfile-only --ignore-scripts
 
       - name: Record audit after
-        if: always() && hashFiles('package-lock.json') != ''
+        if: always() && hashFiles('pnpm-lock.yaml') != ''
         run: |
-          npm audit --json > "$RUNNER_TEMP/lockfile/audit-after.json" || audit_status=$?
+          pnpm audit --json > "$RUNNER_TEMP/lockfile/audit-after.json" || audit_status=$?
           if [ "${audit_status:-0}" -gt 1 ]; then exit "$audit_status"; fi
           node -e 'const a = require(process.argv[1]); if (a.error || !a.metadata?.vulnerabilities) process.exit(1)' "$RUNNER_TEMP/lockfile/audit-after.json"
 
-      - name: Check lockfile registry and Herdr workspace
-        run: |
-          node scripts/check-lockfile-registry.mjs
-          npm ls --package-lock-only @spider/herdr
+      - name: Check lockfile sources
+        run: node scripts/check-lockfile-registry.mjs
 
       - name: Collect changed manifests and lockfile
-        if: always() && hashFiles('package-lock.json') != ''
+        if: always() && hashFiles('pnpm-lock.yaml') != ''
         run: |
           node <<'NODE'
           const { execFileSync } = require('node:child_process');
@@ -87,7 +97,7 @@ jobs:
           const path = require('node:path');
           const dest = path.join(process.env.RUNNER_TEMP, 'lockfile');
           const changed = execFileSync('git', ['ls-files', '--modified', '--others', '--exclude-standard', '-z'], { encoding: 'utf8' }).split('\0');
-          for (const file of ['package-lock.json', ...changed.filter(f => path.basename(f) === 'package.json')]) {
+          for (const file of ['pnpm-lock.yaml', 'pnpm-workspace.yaml', ...changed.filter(f => path.basename(f) === 'package.json')]) {
             fs.mkdirSync(path.dirname(path.join(dest, file)), { recursive: true });
             fs.copyFileSync(file, path.join(dest, file));
           }

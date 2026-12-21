@@ -57,18 +57,17 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+      - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
           node-version: '26.4.0'
-          cache: npm
+          cache: pnpm
 
       - name: Prepare isolated scratch
         run: mkdir -p "$PWD/.spider/scratch/tmp" "$PWD/.spider/scratch/packaging"
 
-      - name: Check lockfile registry and Herdr workspace
-        run: |
-          node scripts/check-lockfile-registry.mjs
-          npm ls --package-lock-only @spider/herdr
+      - name: Check lockfile sources
+        run: node scripts/check-lockfile-registry.mjs --preinstall
 
       # Build from the clean commit. Stamp the manifest only after the build.
       - name: Select release build version
@@ -79,22 +78,25 @@ jobs:
           VERSION=$(node scripts/release/stamp.mjs version "$RELEASE_TAG")
           echo "SPIDER_RELEASE_VERSION=$VERSION" >> "$GITHUB_ENV"
 
-      # npm ci runs prepare, which builds and checks the bundle.
+      # pnpm install --frozen-lockfile runs prepare, which builds and checks the bundle.
       - name: Install
-        run: npm ci
+        run: pnpm install --frozen-lockfile
+
+      - name: Check lockfile integrity and Herdr workspace
+        run: pnpm run check:lockfile
 
       - name: Check named test inputs
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: node scripts/selection/sweep.mjs
 
       - name: Check generated roaming SQL
-        run: npm run check:roam-sql
+        run: pnpm run check:roam-sql
 
       - name: Typecheck
-        run: npm run typecheck
+        run: pnpm run typecheck
 
       - name: Herdr acceptance typecheck
-        run: TMPDIR="$PWD/.spider/scratch/tmp" npm run typecheck:herdr:e2e
+        run: TMPDIR="$PWD/.spider/scratch/tmp" pnpm run typecheck:herdr:e2e
 
       - name: Verify bundle shape
         run: node scripts/assert-bundle.mjs
@@ -118,10 +120,9 @@ jobs:
             node scripts/release/shrinkwrap.mjs
             export REQUIRE_RELEASE_SHRINKWRAP=true
           fi
-          export npm_config_foreground_scripts=false npm_config_pack_destination="$PWD/.spider/scratch/packaging"
-          npm pack --json --ignore-scripts | node -e "require('./scripts/check-package-files.cjs')"
-          TARBALL=$(node -e "process.stdout.write(JSON.parse(require('node:fs').readFileSync('.spider/scratch/packaging/pack.json', 'utf8'))[0].filename)")
-          node scripts/assert-bundle.mjs --package ".spider/scratch/packaging/$TARBALL" --commit "$(git rev-parse --short HEAD)"
+          pnpm pack --pack-destination "$PWD/.spider/scratch/packaging" --config.ignore-scripts=true --json | node -e "require('./scripts/check-package-files.cjs')"
+          TARBALL=$(node -e "process.stdout.write(JSON.parse(require('node:fs').readFileSync('.spider/scratch/packaging/pack.json', 'utf8')).filename)")
+          node scripts/assert-bundle.mjs --package "$TARBALL" --commit "$(git rev-parse --short HEAD)"
 
       - name: Save release package
         if: inputs.release_tag != ''
@@ -145,10 +146,11 @@ jobs:
       ROAM_V14_REQUIRED: '1'
     steps:
       - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
           node-version: '26.4.0'
-          cache: npm
+          cache: pnpm
 
       - name: Prepare isolated scratch
         run: |
@@ -159,7 +161,7 @@ jobs:
         run: command -v sqlite3 || { sudo apt-get update && sudo apt-get install -y sqlite3; }
 
       - name: Install
-        run: npm ci
+        run: pnpm install --frozen-lockfile
 
       # Tests keep hc sockets inside their own state homes, as on macOS. With
       # XDG_RUNTIME_DIR empty, hc falls back to /run/user/<uid> when it exists,
@@ -216,16 +218,17 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
           node-version: '26.4.0'
-          cache: npm
+          cache: pnpm
 
       - name: Prepare isolated scratch
         run: mkdir -p "$PWD/.spider/scratch/tmp"
 
       - name: Install
-        run: npm ci
+        run: pnpm install --frozen-lockfile
 
       # The acceptance steps ran after this removal in the single-job layout; keep
       # the same environment for them.
@@ -261,7 +264,7 @@ jobs:
         timeout-minutes: 10
         run: |
           echo '::notice::The packed acceptance step runs only the no-hc stories.'
-          env -u PI_SUBAGENT_CHILD -u PI_SUBAGENT_RUN_ID -u PI_SPIDER_DB_PATH -u PI_SPIDER_SESSION_ID -u SPIDER_HERDR_E2E -u SPIDER_HERDR_APP_TESTS -u SPIDER_HERDR_REAL_MACHINE -u SPIDER_HERDR_TEST_DISPLAY_UUID TMPDIR="$PWD/.spider/scratch/tmp" npm run test:herdr:e2e:ci -- --built
+          env -u PI_SUBAGENT_CHILD -u PI_SUBAGENT_RUN_ID -u PI_SPIDER_DB_PATH -u PI_SPIDER_SESSION_ID -u SPIDER_HERDR_E2E -u SPIDER_HERDR_APP_TESTS -u SPIDER_HERDR_REAL_MACHINE -u SPIDER_HERDR_TEST_DISPLAY_UUID TMPDIR="$PWD/.spider/scratch/tmp" pnpm run test:herdr:e2e:ci --built
 
       - name: Herdr acceptance failure artifacts
         if: failure()
@@ -289,13 +292,14 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
           node-version: '26.4.0'
-          cache: npm
+          cache: pnpm
 
       - name: Install
-        run: npm ci
+        run: pnpm install --frozen-lockfile
 
       - name: Installed Chrome smoke
         timeout-minutes: 10
@@ -306,7 +310,7 @@ jobs:
           export TMPDIR="$PWD/.spider/scratch/playwright/tmp"
           export npm_config_cache="$PWD/.spider/scratch/playwright/npm-cache"
           export npm_config_logs_dir="$PWD/.spider/scratch/playwright/npm-logs"
-          env -u PI_SUBAGENT_CHILD -u PI_SUBAGENT_RUN_ID -u PI_SPIDER_DB_PATH -u PI_SPIDER_SESSION_ID CI=true npm run -s test:e2e -- ${{ matrix.filter }}
+          env -u PI_SUBAGENT_CHILD -u PI_SUBAGENT_RUN_ID -u PI_SPIDER_DB_PATH -u PI_SPIDER_SESSION_ID CI=true pnpm --silent run test:e2e ${{ matrix.filter }}
 
       - name: Browser failure artifacts
         if: failure()

@@ -1,6 +1,6 @@
 // Real-pi probe: a subagent survives /reload.
 //
-//   npm run build && node scripts/probe-child-survival.mjs
+//   pnpm run build && node scripts/probe-child-survival.mjs
 //
 // Isolation: the probe never writes to this checkout's dist/. Each scenario works on its own COPY of
 // the bundle inside the scratch dir (and "a different build" means appending to that copy). HOME,
@@ -28,7 +28,7 @@ import { DatabaseSync } from "node:sqlite";
 
 const root = resolve(fileURLToPath(new URL("../", import.meta.url)));
 const bundle = join(root, "dist", "extension.js");
-if (!existsSync(bundle)) throw new Error("run `npm run build` first");
+if (!existsSync(bundle)) throw new Error("run `pnpm run build` first");
 const base = join(root, ".spider/scratch/child-survival-probe");
 const pinnedBin = join(root, "node_modules", ".bin");
 const pinnedPi = join(pinnedBin, process.platform === "win32" ? "pi.cmd" : "pi");

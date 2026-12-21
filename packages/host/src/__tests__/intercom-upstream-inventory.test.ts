@@ -9,17 +9,15 @@ import { planRootShards } from '../../../../scripts/selection/run-root-shard.mjs
 import { prWorkers } from '../../../../scripts/selection/manifest.mjs';
 it('declares the intercom workspace dependency consistently', () => {
   const host = JSON.parse(readFileSync(resolve('packages/host/package.json'), 'utf8'));
-  const lock = JSON.parse(readFileSync(resolve('package-lock.json'), 'utf8'));
-  expect(host.dependencies['@spider/intercom']).toBe('0.0.0');
-  expect(lock.packages['packages/host'].dependencies['@spider/intercom']).toBe('0.0.0');
-  expect(lock.packages['node_modules/@spider/intercom']).toEqual({ resolved: 'packages/intercom', link: true });
-  // npm ci links a workspace only when its version satisfies the declared range; otherwise it fetches from the registry.
-  for (const [name, range] of Object.entries(host.dependencies as Record<string, string>)) {
+  const lock = parse(readFileSync(resolve('pnpm-lock.yaml'), 'utf8'));
+  expect(host.dependencies['@spider/intercom']).toBe('workspace:*');
+  for (const [name, range] of Object.entries(host.dependencies)) {
     if (!name.startsWith('@spider/')) continue;
-    const dir = lock.packages[`node_modules/${name}`]?.resolved as string;
-    const pkg = JSON.parse(readFileSync(resolve(dir, 'package.json'), 'utf8'));
-    expect({ name, version: pkg.version }).toEqual({ name, version: range });
-    expect(lock.packages[dir].version).toBe(range);
+    const dir = name.slice('@spider/'.length);
+    expect(range).toBe('workspace:*');
+    expect(lock.importers['packages/host'].dependencies[name]).toEqual({ specifier: range, version: `link:../${dir}` });
+    expect(lock.importers['.'].devDependencies[name].version).toBe(`link:packages/${dir}`);
+    expect(JSON.parse(readFileSync(resolve('packages', dir, 'package.json'), 'utf8')).name).toBe(name);
   }
 });
 it('keeps native stories in full CI instead of extra PR workflows', () => {

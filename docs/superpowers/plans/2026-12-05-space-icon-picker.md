@@ -180,12 +180,12 @@ Details per consumer:
   - Register `'space-icons'` in `modNames(...)`, exclude `'spider-space-icons'` from the bulk `feed.js/open-failure.js/presentations.js` shared copy loop (since `spaceIconsFiles` stages only `shared/italic.js` and `shared/look.js`, matching `railFiles`!), add `'spider-space-icons'` to doctor `item === 'mods'` staging, `managedRoots`, and `loadingUnavailable(...)`.
   - Check `herdr-setup-production-rollback-verification.test.ts` expected `mods` warning list (add `'spider-space-icons'`).
   - Update `spaces-a-install-assets.test.ts` so `spider-space-icons` assets (including `icons/rocket.svg`, `catalog.js`, `model.js`, `main.js`, `mod.json`, `LICENSE-LUCIDE.txt`, `shared/italic.js`, `shared/look.js`) are verified staged with resolvable imports and passing doctor inspection (and check rollback cleans up `mods/spider-space-icons`).
-  - Update `look-asset-packaging.test.ts` and `packaging.test.ts` to assert `packages/herdr/assets/space-icons/main.js`, `model.js`, `catalog.js`, `mod.json`, `LICENSE-LUCIDE.txt`, and `icons/rocket.svg` are packed in `npm pack`.
+  - Update `look-asset-packaging.test.ts` and `packaging.test.ts` to assert `packages/herdr/assets/space-icons/main.js`, `model.js`, `catalog.js`, `mod.json`, `LICENSE-LUCIDE.txt`, and `icons/rocket.svg` are packed in `pnpm pack`.
 
 - [ ] **Step 1: Inspect `assetFiles` in `packages/host/src/herdr/ports.ts` and write failing install/doctor/packaging tests**
 - [ ] **Step 2: Implement `spaceIconsFiles` staging and doctor tracking in `ports.ts` + `spaces-a-inputs.ts`**
 - [ ] **Step 3: Run setup, doctor, rollback, and packaging tests**
-  Run `spaces-a-install-assets.test.ts`, `spaces-a-install.test.ts`, `herdr-setup-production-rollback-verification.test.ts`, `look-asset-packaging.test.ts`, plus `npm run typecheck` once.
+  Run `spaces-a-install-assets.test.ts`, `spaces-a-install.test.ts`, `herdr-setup-production-rollback-verification.test.ts`, `look-asset-packaging.test.ts`, plus `pnpm run typecheck` once.
 
 ---
 
@@ -194,5 +194,5 @@ Details per consumer:
 - Run full single-wave Opus security + correctness review (`github-copilot/claude-opus-5.5`, `context: "fresh"`, read-only) on a frozen clone/diff.
 - Address all Critical and Important findings in one fix round.
 - Run every new and changed test file **3 times each**, one at a time, recording slowest case vs timeout and TEST-LESSONS rules checked.
-- Run `npm run typecheck` once, `npm run build`, `node scripts/compose-spaces-a.mjs --check`, `node scripts/compose-spaces-b.mjs --check`, `node scripts/vendor-space-icons.mjs --check`, and `pr-text-check.sh` + `added-lines-gate.sh`.
+- Run `pnpm run typecheck` once, `pnpm run build`, `node scripts/compose-spaces-a.mjs --check`, `node scripts/compose-spaces-b.mjs --check`, `node scripts/vendor-space-icons.mjs --check`, and `pr-text-check.sh` + `added-lines-gate.sh`.
 - Open PR on `guru-irl/spider`, watch CI + Copilot review, resolve any threads, merge when green, and prepare look18 / live deploy.

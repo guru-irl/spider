@@ -1,3 +1,4 @@
+import { parse } from "yaml";
 import { writeEnabledConfig } from "./fixtures/enabled-config";
 import { afterEach, expect, it, vi } from "vitest";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -18,10 +19,10 @@ import { main } from "../cli";
 import { loadConfig } from "../config";
 import { DEFAULT_LIMITS } from "../contracts";
 
-// npm's prepare step builds these once for the package, including in CI.
+// pnpm's prepare step builds these once for the package, including in CI.
 const builtRoamEntries = resolve("dist/roam");
 function copyBuiltRoamEntries(source: string, destination: string): void {
-  if (!existsSync(source)) throw new Error(`${source}: run npm run build:roam`);
+  if (!existsSync(source)) throw new Error(`${source}: run pnpm run build:roam`);
   cpSync(source, destination, { recursive: true });
 }
 const roots: string[] = [];
@@ -373,13 +374,16 @@ it("the roaming CLI subpath bundles and runs through the fixture builder", async
 it("workspace dependencies and lock metadata resolve the roaming package", () => {
   const workspace = JSON.parse(readFileSync("packages/roam/package.json", "utf8"));
   const host = JSON.parse(readFileSync("packages/host/package.json", "utf8"));
-  const lock = JSON.parse(readFileSync("package-lock.json", "utf8"));
-  expect(workspace.dependencies).toEqual({ "@spider/context": "0.0.0", "@spider/db-core": "0.0.0", "@spider/herdr": "0.0.0", "@spider/intercom": "0.0.0", "@spider/memory": "0.0.0" });
-  expect(host.dependencies["@spider/roam"]).toBe("0.0.0");
-  expect(lock.packages["node_modules/@spider/roam"]).toEqual({ resolved: "packages/roam", link: true });
-  expect(lock.packages["packages/roam"]).toMatchObject({ name: "@spider/roam", version: "0.0.0", dependencies: workspace.dependencies });
-  expect(lock.packages["packages/host"].dependencies["@spider/roam"]).toBe("0.0.0");
-  expect(lock.packages[""].bin.spider).toBe("dist/roam/cli.mjs");
+  const lock = parse(readFileSync("pnpm-lock.yaml", "utf8"));
+  expect(Object.keys(workspace.dependencies).sort()).toEqual(["@spider/context", "@spider/db-core", "@spider/herdr", "@spider/intercom", "@spider/memory"]);
+  for (const name of Object.keys(workspace.dependencies)) {
+    expect(workspace.dependencies[name]).toBe("workspace:*");
+    expect(lock.importers["packages/roam"].dependencies[name]).toEqual({ specifier: "workspace:*", version: `link:../${name.slice(8)}` });
+  }
+  expect(host.dependencies["@spider/roam"]).toBe("workspace:*");
+  expect(lock.importers["packages/host"].dependencies["@spider/roam"].version).toBe("link:../roam");
+  expect(lock.importers["."].devDependencies["@spider/roam"].version).toBe("link:packages/roam");
+  expect(JSON.parse(readFileSync("package.json", "utf8")).bin.spider).toBe("dist/roam/cli.mjs");
 }, 5000);
 
 it("the package gate refuses a missing roaming executable or link script", () => {
@@ -391,7 +395,7 @@ it("the package gate refuses a missing roaming executable or link script", () =>
     ...roamFiles, "scripts/link.mjs", "scripts/dev-link.mjs", "scripts/intercom-switchover.mjs",
     "scripts/link-roam.mjs", "scripts/extension-shim.mjs", "scripts/package-extension.ts", "scripts/pi-agent-dir.mjs", "packages/herdr/assets/shared/presentations.js", ...herdrPackageAssets];
   const gate = (present: string[]) => spawnSync(process.execPath, ["scripts/check-package-files.cjs"], {
-    input: JSON.stringify([{ files: present.map(path => ({ path })) }]), encoding: "utf8", timeout: 2000,
+    input: JSON.stringify({ files: present.map(path => ({ path })) }), encoding: "utf8", timeout: 2000,
   });
   expect(gate(files).status).toBe(0);
   for (const missing of [...roamFiles, "scripts/link.mjs", "scripts/dev-link.mjs",
@@ -405,7 +409,7 @@ it("the package gate refuses a missing roaming executable or link script", () =>
 
 it("explains how to build missing roaming entries", () => {
   const root = fixture(), missing = join(root, "dist/roam");
-  expect(() => copyBuiltRoamEntries(missing, join(root, "copy"))).toThrow(`${missing}: run npm run build:roam`);
+  expect(() => copyBuiltRoamEntries(missing, join(root, "copy"))).toThrow(`${missing}: run pnpm run build:roam`);
 }, 5000);
 
 it("the packaged roaming doctor reads actual loaded builds and leaves stores unchanged", async () => {

@@ -53,10 +53,11 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
           node-version: '26.4.0'
-          cache: npm
+          cache: pnpm
 
       - name: Resolve release version and commit
         env:
@@ -86,7 +87,7 @@ jobs:
       - name: Smoke-test the GitHub tarball installed by Pi
         run: |
           # Use the same pi version as CI, without rebuilding the checkout.
-          npm ci --ignore-scripts
+          pnpm install --frozen-lockfile --ignore-scripts
           CHECKOUT="$PWD"
           TARBALL="$CHECKOUT/.spider/scratch/packaging/guru-irl-spider.tgz"
           SMOKE=$(mktemp -d "$RUNNER_TEMP/spider-smoke.XXXXXX")

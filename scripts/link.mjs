@@ -1,5 +1,5 @@
 // scripts/link.mjs — install/remove the STABLE pi extension shim for a fixed
-// (non-dev) install (`npm run link` / `npm run unlink`).
+// (non-dev) install (`pnpm run link` / `pnpm run unlink`).
 //
 // Writes spider.ts pointing at this checkout's dist. Both stable and dev shims
 // use Node's native import with a bundle-metadata cache key for /reload.

@@ -16,9 +16,9 @@
 | Unreadable or marker unavailable | Doctor cannot verify the installed identity and does not claim it is current. |
 
 - Child diagnostics say that the next child dispatched loads the new bundle.
-- If the query is missing, doctor also suggests that you regenerate a linked shim with `npm run link` and then restart once.
+- If the query is missing, doctor also suggests that you regenerate a linked shim with `pnpm run link` and then restart once.
 - Bundle freshness is for information only. It does not fail the health check by itself.
-- Updating the file does not replace loaded code until the session reloads. Automatic reload requires an idle interactive parent session and a ready stamp matching the installed build. `npm run build` writes the stamp only after the bundle assertions pass.
+- Updating the file does not replace loaded code until the session reloads. Automatic reload requires an idle interactive parent session and a ready stamp matching the installed build. `pnpm run build` writes the stamp only after the bundle assertions pass.
 - Automatic reload waits for pi prompts, spider overlays and commands, user shell commands, unanswered intercom asks, organism drains and curation, chains and pipelines, and loop or schedule triggers due within 60 seconds. Pending skill reviews resume after reload. Ordinary background runs do not block it. `/spider-reload` skips the quiet-period wait but keeps the other checks.
 - Pi does not expose built-in selector state, so automatic reload can close an open `/model`, `/tree` or `/settings` selector. If a shell command fails before pi records a result, automatic reload stays blocked until a manual reload.
 
@@ -26,7 +26,7 @@
 
 - The [installation reference](../reference.md#install-update-and-remove) covers release installation and updates. [Contributing](../../CONTRIBUTING.md#setup) covers linking for watch builds.
 - Do not load a linked shim and the package directly at the same time. Both activate spider, and the tool is registered twice.
-- `npm run link` writes the stable `spider.ts` shim, and `npm run dev:link` writes the development `spider-dev.ts` shim. Both point to the checkout where you ran the command. If you move the checkout, link again.
+- `pnpm run link` writes the stable `spider.ts` shim, and `pnpm run dev:link` writes the development `spider-dev.ts` shim. Both point to the checkout where you ran the command. If you move the checkout, link again.
 - The shim uses `runInThisContext` and `USE_MAIN_CONTEXT_DEFAULT_LOADER` to import the bundle natively in the main context. This bypasses the way jiti rewrites dynamic imports.
 - The shim's cache key is the bundle's mtime and size. After a changed build completes, `/reload` loads it fresh. An unchanged file reuses the module already loaded.
 - During the synchronous compile and import calls, the shim suppresses only the loader-specific `ExperimentalWarning`. It restores normal warning handling before it awaits anything.
@@ -34,7 +34,7 @@
 - Native errors not on the allowlist are thrown again, with no retry. If the fallback also fails, the message names both failures, and an `AggregateError` keeps both original errors.
 - A fallback load needs a restart after each rebuild. A plain dynamic import with a query does not load reliably through pi's jiti loader.
 - The allowlist identifies error codes, not the phase of the load. Keep the bundle's top level free of resource setup and of top-level awaits on optional modules.
-- `npm run build` checks the native import without activating the extension.
+- `pnpm run build` checks the native import without activating the extension.
 
 ## Reload and shutdown cleanup
 

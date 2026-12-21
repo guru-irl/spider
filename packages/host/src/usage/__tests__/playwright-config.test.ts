@@ -35,7 +35,7 @@ it("Vitest stays disjoint, root config is typechecked and CI always runs Chrome"
   const chrome = parse(workflow).jobs.chrome;
   const smoke = chrome.steps.find((step: { name?: string }) => step.name === "Installed Chrome smoke");
   const artifacts = chrome.steps.find((step: { name?: string }) => step.name === "Browser failure artifacts");
-  expect(smoke.run).toContain("command -v google-chrome"); expect(smoke.run).toContain("google-chrome --version"); expect(smoke.run).toContain("CI=true npm run -s test:e2e"); expect(workflow).not.toMatch(/npx\s+(?:--no-install\s+)?playwright test/); expect(smoke.run.indexOf("export TMPDIR=")).toBeLessThan(smoke.run.indexOf("npm run -s test:e2e")); expect(chrome["timeout-minutes"]).toBe(10); expect(smoke["timeout-minutes"]).toBe(10); expect(artifacts.if).toBe("failure()"); expect(artifacts.uses).toBe("actions/upload-artifact@v4");
+  expect(smoke.run).toContain("command -v google-chrome"); expect(smoke.run).toContain("google-chrome --version"); expect(smoke.run).toContain("CI=true pnpm --silent run test:e2e"); expect(workflow).not.toMatch(/npx\s+(?:--no-install\s+)?playwright test/); expect(smoke.run.indexOf("export TMPDIR=")).toBeLessThan(smoke.run.indexOf("pnpm --silent run test:e2e")); expect(chrome["timeout-minutes"]).toBe(10); expect(smoke["timeout-minutes"]).toBe(10); expect(artifacts.if).toBe("failure()"); expect(artifacts.uses).toBe("actions/upload-artifact@v4");
   expect(chrome.needs).toBeUndefined();
   expect(smoke.run).toContain('export npm_config_cache="$PWD/.spider/scratch/playwright/npm-cache"');
   expect(smoke.run).toContain('export npm_config_logs_dir="$PWD/.spider/scratch/playwright/npm-logs"');
@@ -80,7 +80,7 @@ it("CI runs all states-gallery widths together and other browser tests separatel
   expect(new Set(parts.map(part => part.part)).size).toBe(parts.length);
   expect(chrome.strategy["fail-fast"]).toBe(false);
   const smoke = chrome.steps.find((step: { name?: string }) => step.name === "Installed Chrome smoke");
-  expect(smoke.run).toContain("CI=true npm run -s test:e2e -- ${{ matrix.filter }}");
+  expect(smoke.run).toContain("CI=true pnpm --silent run test:e2e ${{ matrix.filter }}");
   const artifacts = chrome.steps.find((step: { name?: string }) => step.name === "Browser failure artifacts");
   expect(artifacts.with.name).toBe("playwright-failures-${{ strategy.job-index }}");
 });

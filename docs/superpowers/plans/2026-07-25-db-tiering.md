@@ -198,7 +198,7 @@ tests that all called the handler directly.
 
 ## Verification for the whole plan
 
-- Full suite green; typecheck; `npm run build` with assert-bundle OK.
+- Full suite green; typecheck; `pnpm run build` with assert-bundle OK.
 - **End-to-end proof (required):** create two worktrees of one repo under `.spider/scratch/`,
   write a memory in each, and assert (a) both see the same repo-tier memory, (b) each sees only
   its own sessions/runs, (c) neither DB path was rewritten by opening the other.

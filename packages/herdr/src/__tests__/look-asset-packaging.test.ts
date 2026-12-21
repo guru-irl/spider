@@ -20,7 +20,7 @@ it.each([
 });
 
 it('packs the native, pane-enabled, and 0.1.18 look assets and the space icons', () => {
-  const [pack] = JSON.parse(execFileSync('npm', ['pack', '--dry-run', '--json', '--ignore-scripts'], { encoding: 'utf8' }));
+  const pack = JSON.parse(execFileSync('pnpm', ['pack', '--dry-run', '--json', '--config.ignore-scripts=true'], { encoding: 'utf8' }));
   const files: string[] = pack.files.map((file: { path: string }) => file.path);
   const spaceIcons = 'packages/herdr/assets/space-icons/';
   const required = [

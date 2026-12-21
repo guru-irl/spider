@@ -6,11 +6,11 @@
 - For watch builds, use the development link:
 
 ```bash
-npm run dev:link
-npm run dev
+pnpm run dev:link
+pnpm run dev
 ```
 
-- The development shim is `~/.pi/agent/extensions/spider-dev.ts`. It loads the same bundle as the stable shim and removes the stable shim. To remove the development shim, run `npm run dev:unlink`.
+- The development shim is `~/.pi/agent/extensions/spider-dev.ts`. It loads the same bundle as the stable shim and removes the stable shim. To remove the development shim, run `pnpm run dev:unlink`.
 - See [Linked shims](docs/architecture/runtime-lifecycle.md#linked-shims) for loading precautions, how to move a checkout, and how reload behaves.
 
 ## Write a release note
@@ -27,32 +27,32 @@ Keep private names, addresses, and paths out of both the subject and the trailer
 
 ## Validation
 
-- You can put temporary files, logs, and the npm cache under `.spider/scratch/`. You do not need to export `TMPDIR`, `npm_config_cache`, or `npm_config_logs_dir`. Vitest sets up its own fixture roots inside the checkout.
+- You can put temporary files, logs, and the package cache under `.spider/scratch/`. You do not need to export `TMPDIR`, `npm_config_cache`, or `npm_config_logs_dir`. Vitest sets up its own fixture roots inside the checkout.
 - Before you run tests or probes, unset the child identity and database variables that your shell may have inherited:
 
 ```bash
 env -u PI_SUBAGENT_CHILD -u PI_SUBAGENT_RUN_ID \
   -u PI_SPIDER_DB_PATH -u PI_SPIDER_SESSION_ID \
-  npm test -- packages/host/src/__tests__/config-reader-guard.test.ts
+  pnpm test packages/host/src/__tests__/config-reader-guard.test.ts
 ```
 
 - Run targeted tests while you work. To run the full gate locally when needed:
 
 ```bash
-npm run check:lockfile
-npm run typecheck
+pnpm run check:lockfile
+pnpm run typecheck
 env -u PI_SUBAGENT_CHILD -u PI_SUBAGENT_RUN_ID \
-  -u PI_SPIDER_DB_PATH -u PI_SPIDER_SESSION_ID npm test
-npm run build
+  -u PI_SPIDER_DB_PATH -u PI_SPIDER_SESSION_ID pnpm test
+pnpm run build
 ```
 
 - `vitest.setup.ts` also clears all nine child identity variables before each test file, including the four that the commands above unset. Tests that need child mode set it themselves.
 - Setup sets `SPIDER_GLOBAL_ROOT`, `PI_CODING_AGENT_DIR`, and `SPIDER_TEST_FIXTURE_CHECKOUT` to fixture-only values. Do not point them at real user data.
 - Fixtures create databases and config in the checkout's scratch directory. Close handles and stop fixture processes in teardown.
-- Vitest uses fork workers to keep native SQLite safe. `npm run test:watch` runs watch mode.
-- `npm run build` builds the extension, then the dashboard, then runs `scripts/assert-bundle.mjs`. The output is `dist/extension.js`, plus `dist/dashboard/index.html` and hashed JavaScript and CSS files in `dist/dashboard/assets/`. The guard checks the layout and the dashboard size, and checks that the dashboard loads its scripts and styles only from external files. It also checks for a valid build marker, for native and pi modules left external, and for a default function that can be imported natively. Source maps and the development states page are not packaged.
-- `npm run bundle` builds only the extension. `npm run dev` watches only the extension, so rebuild after dashboard edits with `npm run build:dashboard`. `npm run dev:dashboard` starts the browser development server with synthetic fixture APIs. Development and e2e dashboard builds need an explicit absolute output directory under `.spider/scratch/`. Production dashboard builds can write only to `dist/dashboard/`.
-- `npm run test:e2e` runs the installed browser headless: Edge locally, Chrome in CI. `SPIDER_PLAYWRIGHT_CHANNEL` overrides the channel, and `SPIDER_PLAYWRIGHT_PORT` overrides the fixture server port. You do not need to download a browser.
+- Vitest uses fork workers to keep native SQLite safe. `pnpm run test:watch` runs watch mode.
+- `pnpm run build` builds the extension, then the dashboard, then runs `scripts/assert-bundle.mjs`. The output is `dist/extension.js`, plus `dist/dashboard/index.html` and hashed JavaScript and CSS files in `dist/dashboard/assets/`. The guard checks the layout and the dashboard size, and checks that the dashboard loads its scripts and styles only from external files. It also checks for a valid build marker, for native and pi modules left external, and for a default function that can be imported natively. Source maps and the development states page are not packaged.
+- `pnpm run bundle` builds only the extension. `pnpm run dev` watches only the extension, so rebuild after dashboard edits with `pnpm run build:dashboard`. `pnpm run dev:dashboard` starts the browser development server with synthetic fixture APIs. Development and e2e dashboard builds need an explicit absolute output directory under `.spider/scratch/`. Production dashboard builds can write only to `dist/dashboard/`.
+- `pnpm run test:e2e` runs the installed browser headless: Edge locally, Chrome in CI. `SPIDER_PLAYWRIGHT_CHANNEL` overrides the channel, and `SPIDER_PLAYWRIGHT_PORT` overrides the fixture server port. You do not need to download a browser.
 - `SPIDER_PLAYWRIGHT_WORDMARK_FONT` is optional. Set it to the absolute path of a local Bebas Neue WOFF2 file. The wordmark test then serves that file to the browser without a network request and checks that its ink lines up with the web glyph. The repository stores no font binary. Without the variable, the test uses an installed face if there is one, or else the system fallback. CI runs the fallback-face check with external requests blocked. A separate platform-font check confirms, offline, that regular and bold resolve to the same usable family.
 - Code at the bundle's top level must not open a database or start optional model setup.
 - For changes to interactive rendering, follow [UI testing](docs/dev-ui-testing.md) and the [Output guidelines](docs/output-ui-guidelines.md).
@@ -170,11 +170,8 @@ policy.
 
 ## Lockfile and local state
 
-- Registry tarballs in `package-lock.json` must use HTTPS `registry.npmjs.org` URLs with no credentials, and must have SHA-512 integrity. Workspace links are allowed.
-- Run `npm run check:lockfile` before you submit. The check runs offline.
-- If you installed through a mirror, run `npm run check:lockfile -- --fix`. It rewrites mirror URLs that use the `/npm/registry/` path layout. To upgrade a SHA-1 entry, it downloads and verifies the tarball before it records SHA-512.
-- Mirror URLs with any other layout need a manual fix. Do not commit private registry URLs or credentials.
-- The guard also checks tracked `.npmrc` files against its allowlist.
+- Use the pnpm version pinned in `package.json`. `pnpm-workspace.yaml` declares the local packages, overrides and permitted native builds. The hoisted linker keeps the root dependency paths used by the test harness and release checks. The hard-link import method shares files between installs and the store on the same volume. Do not edit files under `node_modules` in place.
+- Commit `pnpm-lock.yaml` with SHA-512 integrity and no registry URLs. Use `workspace:*` for local dependencies. Run `pnpm run check:lockfile` after installing. It checks the lock and tracked `.npmrc` files offline. The lockfile workflow can generate an update without changing your checkout.
 - Never commit `.spider/` databases, scratch files, logs, local config, or `.pi-subagents/` files. Read your diff and stage only the files you mean to commit.
 
 ## Pull requests

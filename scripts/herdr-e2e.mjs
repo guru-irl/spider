@@ -261,8 +261,7 @@ export async function finishCleanup(entry, ledgerPath, checkout, env, root, dead
 export async function packEntryDigests(checkout, root, pack) {
   const result = await pack();
   if (result.code !== 0) throw new Error('pack failed');
-  // npm 10 may rebuild dist during pack even with --ignore-scripts. Snapshot
-  // the checkout as packed, including the new build id, not its pre-pack state.
+  // Compare the archive with the checkout as it stood when packing finished.
   const entries = ['extension.js', 'herdr/cli.mjs', 'herdr/viewer.mjs', 'herdr/feed-reader.mjs', 'herdr/pane-endpoint.mjs', 'herdr/remote-runtime.mjs', 'herdr/viewer-pi.mjs', 'herdr/subagent-supervisor.mjs',
     ...Object.keys(roamEntries).map(mode => `roam/${mode}.mjs`), 'intercom/broker.mjs'];
   const digests = Object.fromEntries(entries.map(entry => [entry, createHash('sha256').update(readFileSync(path.join(checkout, 'dist', entry))).digest('hex')]));
@@ -316,12 +315,12 @@ export async function main(argv = process.argv.slice(2)) {
   writeFileSync(path.join(root, 'runner-ledger.json'), JSON.stringify({ ledgerPath: ledger.path, cleanupProofPath: ledger.path.replace(/\.json$/, '.cleanup.json'), watchdog: watchdog.identity }, null, 2));
   try {
     if (options.build) {
-      const build = await work('npm', ['run', 'build'], checkout, env, path.join(root, 'build.log'), false, supervisor);
+      const build = await work('pnpm', ['run', 'build'], checkout, env, path.join(root, 'build.log'), false, supervisor);
       if (build.code !== 0) throw new Error('build failed');
     }
     Object.assign(env, { npm_config_cache: path.join(root, 'npm-cache'), npm_config_logs_dir: path.join(root, 'npm-logs') });
-    const { entries, digests } = await packEntryDigests(checkout, root, () => work('npm', ['pack', '--json', '--ignore-scripts', '--foreground-scripts=false', '--pack-destination', root], checkout, env, path.join(root, 'pack.log'), false, supervisor));
-    // npm output may include prepare diagnostics; use the actual owned tarball,
+    const { entries, digests } = await packEntryDigests(checkout, root, () => work('pnpm', ['pack', '--json', '--config.ignore-scripts=true', '--pack-destination', root], checkout, env, path.join(root, 'pack.log'), false, supervisor));
+    // Pack output may include diagnostics; use the actual owned tarball,
     // not an untrusted filename obtained from mixed stdout and stderr.
     const tarballs = readdirSync(root).filter(name => name.endsWith('.tgz'));
     if (tarballs.length !== 1) throw new Error('pack must produce exactly one tarball');

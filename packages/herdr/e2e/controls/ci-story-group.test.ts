@@ -53,7 +53,7 @@ it('uses one ordered runner call per story, including after a signal or a nonzer
   } });
   expect(result).toBe(1);
   expect(calls).toEqual(['R18', 'R10', 'R18-return'].map((id, i) => ({
-    program: 'npm', args: ['run', 'test:herdr:e2e', '--', '--built', '--tier', 'headless', '--story', id],
+    program: 'pnpm', args: ['run', 'test:herdr:e2e', '--built', '--tier', 'headless', '--story', id],
     deadline: ['1190000', '1430000', '1430000'][i], runtime: '',
   })));
   expect(['R18', 'R10', 'R18-return'].map(id => JSON.parse(readFileSync(join(cwd, `.spider/scratch/herdr-ci/outcomes/${id}.json`), 'utf8'))))

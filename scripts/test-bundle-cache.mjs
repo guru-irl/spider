@@ -57,7 +57,9 @@ export async function workspaceFingerprint(root, paths, extra) {
   const status = git('status', '--porcelain=v1', '-z', '--untracked-files=all');
   const hash = createHash('sha256');
   hash.update('test-bundle-workspace-v1\0').update(process.version).update('\0').update(extra).update('\0').update(index).update(status);
-  if (paths.includes('package-lock.json')) hash.update('\0lockfile-bytes\0').update(await readFile(join(root, 'package-lock.json')));
+  for (const file of ['pnpm-lock.yaml', 'pnpm-workspace.yaml']) {
+    if (paths.includes(file)) hash.update(`\0${file}\0`).update(await readFile(join(root, file)));
+  }
   const records = status.toString('utf8').split('\0');
   for (let i = 0; i < records.length; i++) {
     const record = records[i];

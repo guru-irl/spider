@@ -26,7 +26,7 @@ export function bundleDoctorLine(bundle: LoadedBundle): string {
   try {
     const url = new URL(bundle.url);
     reloadSupported = url.searchParams.has("build");
-    hint = reloadSupported || process.env.PI_SUBAGENT_CHILD === "1" ? "" : " (loaded without reload support: for a linked checkout run npm run link, then restart pi once)";
+    hint = reloadSupported || process.env.PI_SUBAGENT_CHILD === "1" ? "" : " (loaded without reload support: for a linked checkout run pnpm run link, then restart pi once)";
     fd = openSync(url, "r");
     const head = Buffer.alloc(16 * 1024);
     const length = readSync(fd, head, 0, head.length, 0);

@@ -224,9 +224,9 @@ test('the workspace fingerprint includes index, dirty, untracked and lockfile by
     git('init', '-q');
     await mkdir(join(root, 'src'));
     await writeFile(join(root, 'src', 'entry.ts'), 'one');
-    await writeFile(join(root, 'package-lock.json'), 'lock-a');
-    git('add', 'src', 'package-lock.json');
-    const fingerprint = () => workspaceFingerprint(root, ['src', 'package-lock.json'], 'fixture');
+    await writeFile(join(root, 'pnpm-lock.yaml'), 'lock-a');
+    git('add', 'src', 'pnpm-lock.yaml');
+    const fingerprint = () => workspaceFingerprint(root, ['src', 'pnpm-lock.yaml'], 'fixture');
     const first = await fingerprint();
     assert.equal(first, await fingerprint());
     await writeFile(join(root, 'src', 'entry.ts'), 'two');
@@ -238,7 +238,7 @@ test('the workspace fingerprint includes index, dirty, untracked and lockfile by
     await writeFile(join(root, 'src', 'new.ts'), 'new');
     const untracked = await fingerprint();
     assert.notEqual(untracked, staged);
-    await writeFile(join(root, 'package-lock.json'), 'lock-b');
+    await writeFile(join(root, 'pnpm-lock.yaml'), 'lock-b');
     assert.notEqual(await fingerprint(), untracked);
   } finally { await rm(root, { recursive: true, force: true }); }
 });
@@ -250,12 +250,12 @@ test('the lockfile bytes are read even when Git ignores worktree changes', async
   const root = await mkdtemp(join(parent, 'bundle-cache-test-'));
   try {
     const git = (...args) => execFileSync('git', args, { cwd: root, stdio: 'ignore' });
-    git('init', '-q'); await writeFile(join(root, 'package-lock.json'), 'lock-a'); git('add', 'package-lock.json');
+    git('init', '-q'); await writeFile(join(root, 'pnpm-lock.yaml'), 'lock-a'); git('add', 'pnpm-lock.yaml');
     git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '-qm', 'fixture');
-    git('update-index', '--assume-unchanged', 'package-lock.json');
-    const before = await workspaceFingerprint(root, ['package-lock.json'], 'fixture');
-    await writeFile(join(root, 'package-lock.json'), 'lock-b');
-    assert.notEqual(await workspaceFingerprint(root, ['package-lock.json'], 'fixture'), before);
+    git('update-index', '--assume-unchanged', 'pnpm-lock.yaml');
+    const before = await workspaceFingerprint(root, ['pnpm-lock.yaml'], 'fixture');
+    await writeFile(join(root, 'pnpm-lock.yaml'), 'lock-b');
+    assert.notEqual(await workspaceFingerprint(root, ['pnpm-lock.yaml'], 'fixture'), before);
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 

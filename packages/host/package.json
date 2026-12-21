@@ -7,21 +7,21 @@
     ".": "./src/extension.ts"
   },
   "dependencies": {
-    "@spider/context": "0.0.0",
-    "@spider/db-core": "0.0.0",
-    "@spider/ui": "0.0.0",
-    "@spider/models": "0.0.0",
-    "@spider/memory": "0.0.0",
-    "@spider/ledger": "0.0.0",
-    "@spider/organism": "0.0.0",
-    "@spider/superpowers": "0.0.0",
+    "@spider/context": "workspace:*",
+    "@spider/db-core": "workspace:*",
+    "@spider/ui": "workspace:*",
+    "@spider/models": "workspace:*",
+    "@spider/memory": "workspace:*",
+    "@spider/ledger": "workspace:*",
+    "@spider/organism": "workspace:*",
+    "@spider/superpowers": "workspace:*",
     "fastembed": "^2.1.1",
     "marked": "18.0.11",
     "typebox": "^1.1.38",
-    "@spider/subagents": "0.0.0",
-    "@spider/herdr": "0.0.0",
-    "@spider/roam": "0.0.0",
-    "@spider/intercom": "0.0.0"
+    "@spider/subagents": "workspace:*",
+    "@spider/herdr": "workspace:*",
+    "@spider/roam": "workspace:*",
+    "@spider/intercom": "workspace:*"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": ">=1.2.0",

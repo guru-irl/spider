@@ -1,5 +1,5 @@
 // scripts/dev-link.mjs — install/remove the DEV-ONLY pi extension shim for the
-// realtime dev loop (`npm run dev:link` / `npm run dev:unlink`).
+// realtime dev loop (`pnpm run dev:link` / `pnpm run dev:unlink`).
 //
 // The shim lives in pi's GLOBAL auto-discovery dir (~/.pi/agent/extensions/*.ts, no
 // project-trust prompt). Its native import bypasses jiti's import rewrite and keys
@@ -26,6 +26,6 @@ if (process.argv.includes("--unlink")) {
   const stableShim = join(extDir, "spider.ts");
   if (existsSync(stableShim)) { rmSync(stableShim); console.log(`dev:link — removed stable shim ${stableShim}`); }
   writeFileSync(shim, extensionShim(bundle, true));
-  console.log(`dev:link — wrote ${shim}\n  → ${bundle}\nNext: run \`npm run dev\` (rebuild-on-save), then \`/reload\` in an interactive pi.`);
+  console.log(`dev:link: wrote ${shim}\n  → ${bundle}\nNext: run \`pnpm run dev\` (rebuild-on-save), then \`/reload\` in an interactive pi.`);
   linkRoamCommand(repoRoot);
 }

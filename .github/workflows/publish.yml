@@ -40,10 +40,11 @@ jobs:
           ref: ${{ inputs.tag }}
           persist-credentials: false
 
+      - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
           node-version: '26.4.0'
-          cache: npm
+          cache: pnpm
 
       - name: Select release build version
         env:
@@ -60,22 +61,25 @@ jobs:
           echo "SPIDER_RELEASE_VERSION=$VERSION" >> "$GITHUB_ENV"
 
       - name: Check lockfile registry
-        run: node scripts/check-lockfile-registry.mjs
+        run: node scripts/check-lockfile-registry.mjs --preinstall
 
       - name: Install
-        run: npm ci
+        run: pnpm install --frozen-lockfile
+
+      - name: Check lockfile integrity and Herdr workspace
+        run: pnpm run check:lockfile
 
       - name: Typecheck
-        run: npm run typecheck
+        run: pnpm run typecheck
 
       - name: Prepare schema 14 compatibility source
         run: bash scripts/ci/roam-v14-source.sh
 
       - name: Test
-        run: npm test
+        run: pnpm test
 
       - name: Build
-        run: npm run build
+        run: pnpm run build
 
       - name: Stamp the package version
         env:
@@ -102,10 +106,9 @@ jobs:
           PACK="$PWD/.spider/scratch/packaging"
           mkdir -p "$PWD/.spider/scratch/tmp" "$PACK"
           export TMPDIR="$PWD/.spider/scratch/tmp"
-          export npm_config_foreground_scripts=false npm_config_pack_destination="$PACK"
-          npm pack --json --ignore-scripts | REQUIRE_RELEASE_SHRINKWRAP=true node -e "require('./scripts/check-package-files.cjs')"
-          TARBALL=$(node -e "process.stdout.write(JSON.parse(require('node:fs').readFileSync('.spider/scratch/packaging/pack.json', 'utf8'))[0].filename)")
-          mv "$PACK/$TARBALL" "$PACK/package.tgz"
+          pnpm pack --pack-destination "$PACK" --config.ignore-scripts=true --json | REQUIRE_RELEASE_SHRINKWRAP=true node -e "require('./scripts/check-package-files.cjs')"
+          TARBALL=$(node -e "process.stdout.write(JSON.parse(require('node:fs').readFileSync('.spider/scratch/packaging/pack.json', 'utf8')).filename)")
+          mv "$TARBALL" "$PACK/package.tgz"
           node scripts/assert-bundle.mjs --package "$PACK/package.tgz" --commit "$(git rev-parse --short HEAD)"
           tar -xOzf "$PACK/package.tgz" package/package.json | jq -e --arg version "$SPIDER_RELEASE_VERSION" \
             '.name == "@guru-irl/spider" and .version == $version and .tag == null and .publishConfig.tag == null and .publishConfig.registry == null' > /dev/null

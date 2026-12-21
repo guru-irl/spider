@@ -47,8 +47,8 @@ JSON, Vitest, GitHub Actions, systemd user services, and launchd agents.
   timeouts or add test retries.
 - For every task, kill three mutants in an isolated copy. Keep the failing assertions. Sweep importers
   of changed modules and run affected test files one at a time. Record CI-only exclusions.
-- Run one typecheck and one build per task. Use `npm run -s typecheck` or
-  `npm run -s typecheck:herdr:e2e` for an e2e-only task, and `npm run -s build`. Do not overlap them
+- Run one typecheck and one build per task. Use `pnpm --silent run typecheck` or
+  `pnpm --silent run typecheck:herdr:e2e` for an e2e-only task, and `pnpm --silent run build`. Do not overlap them
   with tests. Use the previous task's built broker for a packed-broker red and the new build for green.
   Unset the inherited session variables as in `CONTRIBUTING.md`.
 - Give each task to one worker, sequentially on the same branch. Workers stage only the task files and

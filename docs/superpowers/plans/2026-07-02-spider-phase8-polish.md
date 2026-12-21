@@ -2533,7 +2533,7 @@ Ensure `packages/ui/src/index.ts` re-exports from `./screens/config-schema.js`, 
 
 - [ ] **Step 4: Run the full suite + build**
 
-Run: `npx vitest run && npm run -w spider build`
+Run: `npx vitest run && pnpm run build`
 Expected: all tests PASS; `tsc -b` clean; `esbuild` bundle emits `dist/extension.js`; `assert-bundle` passes.
 
 - [ ] **Step 5: Commit**

@@ -9,10 +9,10 @@
     "./*": "./src/*.ts"
   },
   "dependencies": {
-    "@spider/context": "0.0.0",
-    "@spider/db-core": "0.0.0",
-    "@spider/herdr": "0.0.0",
-    "@spider/intercom": "0.0.0",
-    "@spider/memory": "0.0.0"
+    "@spider/context": "workspace:*",
+    "@spider/db-core": "workspace:*",
+    "@spider/herdr": "workspace:*",
+    "@spider/intercom": "workspace:*",
+    "@spider/memory": "workspace:*"
   }
 }

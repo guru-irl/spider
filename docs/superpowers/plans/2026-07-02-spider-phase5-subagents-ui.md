@@ -1859,7 +1859,7 @@ Expected: PASS.
 
 - [ ] **Step 5: Typecheck + commit**
 
-Run: `npm run typecheck`
+Run: `pnpm run typecheck`
 Expected: no errors.
 
 ```bash
@@ -2215,7 +2215,7 @@ if (ctx.hasUI) {
 }
 ```
 
-Run: `npm run typecheck`
+Run: `pnpm run typecheck`
 Expected: no errors.
 
 - [ ] **Step 6: Commit**
@@ -2263,10 +2263,10 @@ Expected: PASS if Phase 4 already omitted the widget; FAIL if legacy code leaked
 
 - [ ] **Step 3: Full suite + typecheck**
 
-Run: `npm run test`
+Run: `pnpm run test`
 Expected: all Phase 5 suites green.
 
-Run: `npm run typecheck`
+Run: `pnpm run typecheck`
 Expected: no errors.
 
 - [ ] **Step 4: Commit**

@@ -12,7 +12,7 @@
 
 - **TDD always:** no production code without a failing test first (red → green). One behavior per test, real code over mocks.
 - **One commit per task**, conventional-commit messages; keep `.superpowers/sdd/progress.md` + the `todo` list updated.
-- **Verification gate every task:** `npx tsgo -p tsconfig.json` (0 errors), `npx vitest run` (all green), `npm run build` (exit 0), `npx --yes madge --circular --extensions ts packages/*/src` (acyclic).
+- **Verification gate every task:** `npx tsgo -p tsconfig.json` (0 errors), `npx vitest run` (all green), `pnpm run build` (exit 0), `npx --yes madge --circular --extensions ts packages/*/src` (acyclic).
 - **No hardcoded colors** anywhere in `packages/*/src` — every color flows through pi theme tokens via the `ThemeAdapter` (`fg`/`bg`/`bold`/`italic`/`glyph`). No `\x1b[` / hex literals. The only allowed theme token names are those in `ThemeColor` (accent, border, borderMuted, success, error, warning, muted, dim, text, toolTitle, toolOutput, mdHeading, …).
 - **Extensionless imports** (no `.js`/`.ts` suffixes in TS import specifiers).
 - **`isolatedDeclarations`:** every exported symbol needs an explicit type annotation.
@@ -102,7 +102,7 @@ Run: `npx vitest run` — all pass.
 - [ ] **Step 5: Full gate + commit.**
 
 ```bash
-npx tsgo -p tsconfig.json && npm run build && npx --yes madge --circular --extensions ts packages/*/src
+npx tsgo -p tsconfig.json && pnpm run build && npx --yes madge --circular --extensions ts packages/*/src
 git add -A
 git commit -m "feat(subagents)!: remove synchronous wait action — subagents are async-only"
 ```
@@ -204,7 +204,7 @@ In `packages/subagents/src/__tests__/runner.test.ts`, add a case: spawn a fake c
 - [ ] **Step 7: Full gate + commit.**
 
 ```bash
-npx vitest run && npx tsgo -p tsconfig.json && npm run build && npx --yes madge --circular --extensions ts packages/*/src
+npx vitest run && npx tsgo -p tsconfig.json && pnpm run build && npx --yes madge --circular --extensions ts packages/*/src
 git add -A
 git commit -m "feat(subagents): push the child's real final output to the parent on async completion"
 ```
@@ -268,7 +268,7 @@ Run: `npx vitest run`
 - [ ] **Step 5: Gate + commit.**
 
 ```bash
-npx tsgo -p tsconfig.json && npm run build && npx --yes madge --circular --extensions ts packages/*/src
+npx tsgo -p tsconfig.json && pnpm run build && npx --yes madge --circular --extensions ts packages/*/src
 git add -A
 git commit -m "feat(host): neutral run-block colours — glyph/type/status no longer status-coloured (#36)"
 ```
@@ -590,7 +590,7 @@ git commit -am "feat(ui): surface thinking level in footer, run block, and detai
 
 - [ ] Update `.superpowers/sdd/progress.md` with one line per completed task (commit range + "review clean").
 - [ ] Toggle todos #26, #35, #36, #37 (+ the alignment item) done via the `todo` tool.
-- [ ] Run the full gate once more: `npx tsgo -p tsconfig.json && npx vitest run && npm run build && npx --yes madge --circular --extensions ts packages/*/src`.
+- [ ] Run the full gate once more: `npx tsgo -p tsconfig.json && npx vitest run && pnpm run build && npx --yes madge --circular --extensions ts packages/*/src`.
 - [ ] Dispatch the final whole-branch code review (superpowers:requesting-code-review) on the most capable model; fix Critical/Important findings with ONE fix subagent.
 - [ ] Hand back a `/reload` + prefixed live-test prompt (prepend: `"You are an agent helping me test the spider tool. DO NOT TRY TO DEBUG FURTHER, just report any issues."`).
 

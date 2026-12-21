@@ -1013,7 +1013,7 @@ Add a small `readRoutingConfig(cwd)` helper (reuse Phase 0 `controlConfig("get",
 
 - [ ] **Step 2: Run the full Phase-3 suite** — `npx vitest run packages/db-core packages/memory packages/host` → all green.
 
-- [ ] **Step 3: Typecheck + build gate** — `npm run typecheck` then `npm run build` (bundle + assert-bundle). Confirm `@earendil-works/pi-coding-agent` exports `createEditToolDefinition`/`createWriteToolDefinition` resolve against the pinned peer version.
+- [ ] **Step 3: Typecheck + build gate**: `pnpm run typecheck` then `pnpm run build` (bundle + assert-bundle). Confirm `@earendil-works/pi-coding-agent` exports `createEditToolDefinition`/`createWriteToolDefinition` resolve against the pinned peer version.
 
 - [ ] **Step 4: Confirm zero temp-dir usage** — `grep -rniE "tmpdir\\(|/tmp/|/var/tmp|TMPDIR" packages/host/src/routing packages/db-core/src/events.ts packages/memory/src/scanner.ts` → no matches.
 

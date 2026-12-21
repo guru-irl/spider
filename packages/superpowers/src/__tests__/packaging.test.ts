@@ -23,13 +23,13 @@ describe("npm skill packaging", () => {
   it("packs every bundled SKILL.md and the pstack license", () => {
     const cache = testScratchPath(`npm-pack-${crypto.randomUUID()}`);
     mkdirSync(cache, { recursive: true });
-    const output = execFileSync("npm", ["pack", "--dry-run", "--json", "--ignore-scripts"], {
+    const output = execFileSync("pnpm", ["pack", "--dry-run", "--json", "--config.ignore-scripts=true"], {
       cwd: root,
       encoding: "utf8",
       timeout: 30000,
       env: { ...process.env, PATH: `${dirname(process.execPath)}${delimiter}${process.env.PATH ?? ""}`, npm_config_cache: cache, npm_config_update_notifier: "false" },
     });
-    const files = JSON.parse(output)[0].files.map((file: { path: string }) => file.path) as string[];
+    const files = JSON.parse(output).files.map((file: { path: string }) => file.path) as string[];
     expect(skillFiles().length).toBeGreaterThanOrEqual(46);
     const writingGuides = ["discovery.md", "flowcharts.md", "bulletproofing.md"].map(file => `packages/superpowers/skills/writing-skills/references/${file}`);
     expect([...skillFiles(), ...writingGuides, "packages/pstack/LICENSE"].filter(file => !files.includes(file))).toEqual([]);
@@ -41,10 +41,10 @@ describe("release tarball check", () => {
   const base = ["dist/intercom/broker.mjs", "packages/intercom/LICENSE", "packages/intercom/ORIGIN.md", "scripts/intercom-switchover.mjs", "dist/extension.js", "dist/extension.js.ready", "dist/dashboard/index.html", "dist/dashboard/assets/index-abcdefgh.js", "dist/dashboard/assets/index-abcdefgh.css", ...Object.keys(roamEntries).map(mode => `dist/roam/${mode}.mjs`), "packages/herdr/assets/shared/presentations.js", "scripts/link.mjs", "scripts/dev-link.mjs", "scripts/link-roam.mjs", "scripts/extension-shim.mjs", "scripts/package-extension.ts", "scripts/pi-agent-dir.mjs", "README.md", "LICENSE", "NOTICE.md", "packages/context/LICENSE", "packages/pstack/LICENSE", ...herdrPackageAssets];
   function check(files: string[]) {
     const workflow = readFileSync(join(root, ".github/workflows/ci.yml"), "utf8");
-    const code = workflow.match(/npm pack --json --ignore-scripts \| node -e "([\s\S]*?)"\n/)?.[1];
+    const code = workflow.match(/pnpm pack [^\n]+ --json \| node -e "([\s\S]*?)"\n/)?.[1];
     if (!code) throw new Error("release tarball verifier not found");
     return spawnSync(process.execPath, ["-e", code], {
-      cwd: root, encoding: "utf8", input: JSON.stringify([{ files: files.map(path => ({ path })) }]),
+      cwd: root, encoding: "utf8", input: JSON.stringify({ files: files.map(path => ({ path })) }),
     });
   }
   it("accepts extension/dashboard artifacts plus every bundled skill", () => {

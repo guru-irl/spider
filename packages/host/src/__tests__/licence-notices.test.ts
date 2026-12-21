@@ -128,7 +128,7 @@ SOFTWARE.`;
 
   it("requires all distributed licence notices in the release tarball verifier", () => {
     const workflow = readFileSync(join(root, ".github/workflows/ci.yml"), "utf8");
-    const verifier = workflow.match(/npm pack --json --ignore-scripts \| node -e "([\s\S]*?)"\s*$/m)?.[1];
+    const verifier = workflow.match(/pnpm pack [^\n]+ --json \| node -e "([\s\S]*?)"\s*$/m)?.[1];
     expect(verifier, "Release package verifier must be executable").toBeTruthy();
     const skillFiles = ["packages/superpowers/skills", "packages/pstack/skills", "packages/intercom/skills", "skills/setup-spider", "packages/superpowers/spider-skills"].flatMap(dir =>
       readdirSync(join(root, dir), { recursive: true, encoding: "utf8" })
@@ -145,7 +145,7 @@ SOFTWARE.`;
     const verify = (paths: string[]) => spawnSync(process.execPath, ["-e", verifier!], {
       cwd: root,
       encoding: "utf8",
-      input: JSON.stringify([{ files: paths.map(path => ({ path })) }]),
+      input: JSON.stringify({ files: paths.map(path => ({ path })) }),
     });
     const complete = verify(files);
     expect(complete.status, complete.stderr).toBe(0);
@@ -157,7 +157,7 @@ SOFTWARE.`;
   });
 
   it("packs NOTICE.md and both licence files for recipients", () => {
-    const args = ["pack", "--dry-run", "--json", "--ignore-scripts"];
+    const args = ["pack", "--dry-run", "--json", "--config.ignore-scripts=true"];
     const options = {
       cwd: root,
       encoding: "utf8" as const,
@@ -169,10 +169,8 @@ SOFTWARE.`;
         TMPDIR: scratch,
       },
     };
-    const output = process.env.npm_execpath
-      ? execFileSync(process.execPath, [process.env.npm_execpath, ...args], options)
-      : execFileSync("npm", args, options);
-    const [packed] = JSON.parse(output) as Array<{ files: Array<{ path: string }> }>;
+    const output = execFileSync("pnpm", args, options);
+    const packed = JSON.parse(output) as { files: Array<{ path: string }> };
     expect(packed.files.map(({ path }) => path)).toEqual(expect.arrayContaining([
       "LICENSE",
       "NOTICE.md",

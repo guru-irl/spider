@@ -73,6 +73,6 @@
 - [ ] Repeat without useful input, with disabled config, with missing auth/model, with provider failure and during a worktree/session switch. None may claim to have produced a proposal it did not store.
 - [ ] Mutation-check the important boundaries: remove ctx session ID, drop transcript forwarding, disconnect registry completion. Each must make the integration test fail for the expected reason.
 - [ ] Independently review the diff with Opus 5. Integrate the prior four defect workers without clobbering their files.
-- [ ] Run `npm run typecheck`, `npm test`, `npm run build` with actual exit codes and logs under scratch. Check the native binding still loads.
+- [ ] Run `pnpm run typecheck`, `npm test`, `pnpm run build` with actual exit codes and logs under scratch. Check the native binding still loads.
 - [ ] Exercise the built extension using a small synthetic conversation and the real authenticated registry, with all output DBs isolated. Report actual staged items/counters, not just a test pass.
 - [ ] Open the PR; verify the required GitHub CI check actually runs. Update the installed checkout only after a reviewed green build, preserving local files and explaining that a reload is needed.

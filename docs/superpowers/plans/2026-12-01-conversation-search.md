@@ -26,7 +26,7 @@
 - Hit IDs are `conv:<session ID>:<seq>`. Row keys are `<entry_at>:<entry_id>:<part>`.
 - No new dependencies. Don't edit `packages/roam/`, `packages/intercom/`, or Herdr's session and pane code.
 - Tests use synthetic session files and scratch databases from the existing test helpers. Never read real session files or live databases.
-- Run one test file at a time: `npx vitest run <file> --maxWorkers=1`. Run `npm run typecheck` once, before the final push.
+- Run one test file at a time: `npx vitest run <file> --maxWorkers=1`. Run `pnpm run typecheck` once, before the final push.
 - Write each commit message to a file and commit with `git commit -F <file>`, keeping lines to 72 characters or fewer.
 
 ## Review Focus
@@ -589,7 +589,7 @@ Start this task only after the linked-folder store change and `readRoamMachineRo
   - In `agentsmd-content.test.ts`: `expect(SPIDER_BLOCK_BODY).toMatch(/spider search` — .*past conversations/)`.
 - [ ] **Step 2: Run each file and check that it fails.**
 - [ ] **Step 3: Make the changes.**
-- [ ] **Step 4: Run each file again and check that it passes.** Then run `npm run typecheck` once.
+- [ ] **Step 4: Run each file again and check that it passes.** Then run `pnpm run typecheck` once.
 - [ ] **Step 5: Commit** `feat(host): wire conversation search and its setting`, and a separate `docs: describe conversation search`.
 
 ### Task 8: Timing check (controller, not committed)

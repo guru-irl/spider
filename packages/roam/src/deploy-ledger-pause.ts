@@ -1,5 +1,5 @@
 import { quiesceOwner } from './deploy-owner-quiesce';
-import type { OwnerQuiesce } from './deploy-ledger-policy';
+import { drainBudget, exitWaitMs, probeCost, type OwnerQuiesce } from './deploy-ledger-policy';
 import {matchesEventsClient, type EventsCommand} from './deploy-events-client';
 import {recordPauseHold,recordPauseSwitches} from './deploy-pause-hold';
 import {inertNotice} from './deploy-legacy-shim';
@@ -214,7 +214,6 @@ const hash = (data: unknown) => createHash('sha256').update(canonicalJson(data))
 const same = (a: unknown, b: unknown) => canonicalJson(a) === canonicalJson(b);
 const digest = (v: unknown): v is string => typeof v === 'string' && /^[a-f0-9]{64}$/.test(v);
 const integer = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
-const drainBudget = 120000;
 const renewalInterval = 2000;
 
 // Refresh on the owning machine's clock. Neither a hub timestamp nor an earlier receipt proves liveness.
@@ -597,10 +596,16 @@ async function open(p: FencePorts, site: Site, q: Request, step: 'pause' | 'stop
         const {fence}=await verify(row);
         const probe=b.quiesce?.find(p=>p.session===row.home.sessionId);
         // A refusal is recoverable only before the durable signal intent.
-        if(probe)await quiesceOwner(site,q,row,probe,pauseAction,fence,async ms=>{
-          await io.wait(ms);
-          await verify(row);
-        });
+        if(probe){
+          // Leave room for all remaining exits and probes, plus fresh checks
+          // and launch capture between the intent and the actual signal.
+          const others=b.quiesce!.filter(p=>p!==probe && !stopped.has(p.session));
+          const reserve=5000+exitWaitMs*(roster.sessions.length-stopped.size)+others.reduce((ms,p)=>ms+probeCost(p),0);
+          await quiesceOwner(site,q,row,probe,pauseAction,fence,{
+            remaining:()=>fence.startedAt+drainBudget-io.now()-reserve,
+            wait:ms=>io.wait(ms),verify:async()=>{await verify(row);},
+          });
+        }
         await io.intent(row, async () => {
           active = row;
           sent = undefined;
@@ -627,7 +632,7 @@ async function open(p: FencePorts, site: Site, q: Request, step: 'pause' | 'stop
         for (const child of children) if (child.kind === 'herdr-events')
           requireProof(matchesEventsClient([child.argv0, ...child.argvPrefix], child));
         deadline(fence, io.now());
-        sent = { children, until: Math.min(io.now() + 15000, fence.startedAt + drainBudget) };
+        sent = { children, until: Math.min(io.now() + exitWaitMs, fence.startedAt + drainBudget) };
         active = undefined;
         await io.signal(pid, 'SIGTERM');
       },

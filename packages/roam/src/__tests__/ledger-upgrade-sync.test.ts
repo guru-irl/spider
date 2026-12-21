@@ -696,3 +696,15 @@ it("does not use an old peer inventory if the hub plan disappears", async () => 
   expect(await service.sync()).toContainEqual(expect.objectContaining({ code: 1 }));
   expect(f.calls).toHaveLength(before);
 });
+
+it('a planned sync proves both global holders even without a worktree change',async()=>{
+  const {globalDb,box,sync}=fixture(),service=sync();
+  onTestFinished(()=>service.stop());
+  const outcomes=await service.sync();
+  expect(outcomes.filter(row=>row.code!==0)).toEqual([]);
+  for(const db of [globalDb,box.global.db]){
+    const holder=pin(db);
+    expect(readAck(globalDb,'global',holder.machine)).toMatchObject({generation,manifest,
+      receiver:{kind:'present',instance:holder.instance,store:{machineId:holder.machine,storeKey:'global',stream:holder.stream}},entries:[]});
+  }
+});

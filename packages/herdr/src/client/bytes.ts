@@ -15,10 +15,22 @@ export async function invokeExecResult(
     throw new HerdrError('invalid-cli-deadline', 'Invalid bounded execution request');
   if (options.signal?.aborted) return { exit: null, signal: null, stdout: Buffer.alloc(0), hcError: 'cli-aborted' };
   return new Promise(resolve => {
-    const child = spawn(binary, [...argv], { env: { ...env }, stdio: ['pipe', 'pipe', 'pipe'], shell: false });
+    const child = spawn(binary, [...argv], { env: { ...env }, stdio: ['pipe', 'pipe', 'pipe'], shell: false, detached: process.platform !== 'win32' });
     const out: Buffer[] = [], err: Buffer[] = [];
     let size = 0, errorSize = 0, failure: string | undefined;
-    const stop = (reason: string) => { if (!failure) { failure = reason; child.kill('SIGKILL'); } };
+    const stop = (reason: string) => {
+      if (failure) return;
+      failure = reason;
+      clearTimeout(timer);
+      options.signal?.removeEventListener('abort', aborted);
+      try {
+        if (child.pid && process.platform !== 'win32') process.kill(-child.pid, 'SIGKILL');
+        else child.kill('SIGKILL');
+      } catch { /* The group may already be gone. */ }
+      // Detached descendants can outlive the group with a copy of a pipe.
+      child.stdin.destroy(); child.stdout.destroy(); child.stderr.destroy();
+      resolve({ exit: null, signal: null, stdout: Buffer.alloc(0), hcError: reason });
+    };
     const aborted = () => stop('cli-aborted');
     const timer = setTimeout(() => stop('cli-timeout'), options.timeoutMs);
     options.signal?.addEventListener('abort', aborted, { once: true });

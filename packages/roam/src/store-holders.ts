@@ -307,7 +307,7 @@ export function productionAllHolders(paths:readonly string[],options:{platform?:
       if (!match) throw Error('holder-scan-failed');
       const pid=Number(match[1]),uid=Number(match[2]);
       if (!Number.isSafeInteger(pid) || !Number.isSafeInteger(uid) || seen.has(pid)) throw Error('holder-scan-failed');
-      seen.add(pid);if (pid>0 && !/^Z[A-Za-z+<>]*$/.test(match[3])) rows.push({pid,uid,birth:match[4].replace(/\s+/g,' ')});
+      seen.add(pid);if (pid>0 && pid!==result.pid && !/^Z[A-Za-z+<>]*$/.test(match[3])) rows.push({pid,uid,birth:match[4].replace(/\s+/g,' ')});
     }
     if (!rows.length) throw Error('holder-scan-failed');
     return rows;

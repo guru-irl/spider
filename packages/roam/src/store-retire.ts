@@ -213,7 +213,7 @@ export function createRetireHolderPort(sources: RetireHolderSources): RetireHold
       if (Array.isArray(scan)) return { rows: scan, trustedUids: {}, otherUids: {} };
       if (!sources.probe) throw Error("holder-unavailable");
       const processScan = scan as RetireProcessScan;
-      const coverage = await verifyRetireCoverage(processScan.processes, processScan.observed, sources.probe, processScan.uid, dbPaths, processScan.platform!=='linux',processScan.humanUidMin ?? (processScan.platform==='linux'?1000:501));
+      const coverage = await verifyRetireCoverage(processScan.processes, processScan.observed, sources.probe, processScan.uid, dbPaths, true,processScan.humanUidMin ?? (processScan.platform==='linux'?1000:501));
       return { rows: processScan.rows, ...coverage, cwdUnknown:processScan.platform==='darwin' && Object.keys(coverage.otherUids).length>0,
         unknown:processScan.unknown || !!processScan.lockFallback && !sources.holders };
     };
@@ -412,7 +412,7 @@ function protection(file: string, entries: readonly RetireEntry[], sha256?:strin
   const bytes = readInput(file, 4 * 1024 * 1024);
   if (sha256!==undefined && hash(bytes)!==sha256) throw Error("input-changed");
   const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-  const raw = text.split(/\r?\n/).map(line => line.trim()).filter(line => line && !line.startsWith("#"));
+  const raw = text.split(/\r?\n/).filter(line => line.trim() && !line.trimStart().startsWith("#"));
   if (raw.some(item => !path(item))) throw Error("protect-invalid");
   const paths = raw.map(canonicalCandidate);
   const candidates = entries.flatMap(entryPaths).map(canonicalCandidate);
@@ -443,6 +443,7 @@ function absenceEvidence(target: string): unknown {
   while (inside(comparable(home), comparable(current))) {
     const st = lstatSync(current);
     if (!st.isDirectory() || st.isSymbolicLink() || st.dev !== device) throw Error("mount-boundary");
+    if (st.uid !== process.getuid?.() || (st.mode & 0o022)) throw Error("ancestor-unsafe");
     chain.push({ path: current, dev: st.dev, ino: st.ino, mode: st.mode, uid: st.uid });
     if (comparable(current) === comparable(home)) break;
     current = dirname(current);
@@ -1260,6 +1261,8 @@ export async function retireStores(options: RetireOptions): Promise<RetireResult
         if (bytes[18] === 2 && bytes[19] === 2) { bytes[18] = 1; bytes[19] = 1; }
       }
       if (!image.equals(snapshot.bytes)) throw Error("catalog-changed");
+      // The callback can yield. Rebuild all evidence under the lock after it returns.
+      if (options.beforeCommit) await options.beforeCommit();
       const stillClosed = await readAdmission(options.root);
       if (canonicalJson(stillClosed) !== canonicalJson(closed)) throw Error("admission-changed");
       const currentEntries = expected(options.expectFile,prefixes,binding?.expectSha256), currentProtect = protection(options.protectFile, currentEntries,binding?.protectSha256);
@@ -1272,7 +1275,6 @@ export async function retireStores(options: RetireOptions): Promise<RetireResult
       }
       preparedPlan = p; preparedDigest = currentDigest;
       const auditFile = audit(options.root, p, currentDigest, "prepared", undefined, file => { preparedFile = file; },binding,post);
-      if (options.beforeCommit) await options.beforeCommit();
       if (canonicalJson(await readAdmission(options.root))!==canonicalJson(closed)) throw Error("admission-changed");
       db.exec("COMMIT"); transaction = false;
       return { entries: p.entries, plan: p, digest: currentDigest, audit: auditFile };

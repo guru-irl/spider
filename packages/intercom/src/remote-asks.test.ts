@@ -27,6 +27,7 @@ vi.mock("./broker/client.js", async () => {
 });
 import extension from "./local.js";
 import { ReplyTracker } from "./reply-tracker.js";
+import { freezeAdmissionAndIntake, protectAdmissionApi, type AdmissionGate } from "../../host/src/roam/admission.js";
 import { intercomTerminalText, stripIntercomInvisibleCharacters } from "./terminal-text.js";
 const remote: RemoteSessionInfo = { remote: true, id: "peer", address: { sessionId: "peer", scopeId: null }, machineId: "machine-2", machineAlias: "box-1.invalid", homeEpoch: 1, activationEpoch: "remote-1", endpointEpoch: "remote-1", name: "helper", cwd: "/workspace", model: "fixture", startedAt: 1, lastActivity: 1 };
 const cleanups: (() => Promise<void>)[] = [];
@@ -48,7 +49,7 @@ async function fixture(restored: any[] = [], host?: (request: any) => void, link
   handlers.get("session_start")({}, ctx); await vi.advanceTimersByTimeAsync(0);
   const client = state.clients.at(-1), tool = tools.find(t => t.name === "intercom");
   const execute = (params: any) => tool.execute("call", params, new AbortController().signal, undefined, ctx);
-  return { client, execute, entries, messages, ctx, handlers, events, tool, renderers };
+  return { client, execute, entries, messages, ctx, handlers, events, tool, renderers, pi };
 }
 
 it.each([0x200e, 0x200f, 0x2028, 0x2029, 0x202a, 0x202b, 0x202c, 0x202d, 0x202e, 0x2066, 0x2067, 0x2068, 0x2069])("removes display control U+%s without changing ordinary text", (codePoint) => {
@@ -718,6 +719,24 @@ it("an undelivered busy question expires visibly and cannot drain from a stale p
   f.ctx.isIdle = () => true; f.handlers.get("agent_end")({}, f.ctx); await vi.advanceTimersByTimeAsync(0);
   expect(f.messages.filter(m => m.customType === "intercom_message")).toEqual([]);
 }, 5000);
+
+it("does not throw when a pending incoming ask expires after a freeze", async () => {
+  const f=await fixture();
+  f.ctx.hasUI=true; f.ctx.isIdle=()=>false;
+  let frozen=false, intakeClosed=false;
+  const gate={inspect:()=>({kind:frozen?'control-only':'ordinary',home:null,blockers:[]}),
+    freeze:async()=>{frozen=true;},turnAdmitted:()=>false} as unknown as AdmissionGate;
+  const mailbox=protectAdmissionApi(f.pi as unknown as Parameters<typeof protectAdmissionApi>[0],gate,'intercom');
+  f.pi.sendMessage=mailbox.sendMessage as typeof f.pi.sendMessage;
+  f.pi.appendEntry=mailbox.appendEntry as typeof f.pi.appendEntry;
+  f.client.emit('message',remote,{id:'freeze-expiry',expectsReply:true,remainingMs:1000,timestamp:1,content:{text:'question'}});
+  await vi.advanceTimersByTimeAsync(0);
+  await freezeAdmissionAndIntake(gate,'move',1,async()=>{intakeClosed=true;});
+  expect(intakeClosed).toBe(true);
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(state.receipts).toContainEqual(expect.objectContaining({messageId:'freeze-expiry',status:'expired'}));
+  expect(f.messages.some(m=>m.customType==='intercom_notice')).toBe(false);
+});
 
 it("restored undelivered question keeps its original deadline across reload", async () => {
   const f = await fixture([{ type: "custom", customType: "intercom_pending", id: "pending-entry", data: { messageId: "restored-expiry", sessionId: "own", activationEpoch: "old", expectsReply: true, receivedAt: Date.now() - 2000, deadline: Date.now() - 1, from: remote } }]);

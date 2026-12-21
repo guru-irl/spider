@@ -864,7 +864,11 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
       accentOptions?.expireDeferred?.(message.id);
       pi.appendEntry("intercom_expired", { messageId: message.id, sessionId: currentSessionId, activationEpoch, timestamp: Date.now() });
       recordReceipt({ messageId: message.id, status: "expired", timestamp: Date.now(), detail: "Question expired before injection." });
-      pi.sendMessage({ customType: "intercom_notice", content: `Question ${message.id} expired before injection.`, display: true, details: { messageId: message.id, status: "expired" } }, { triggerTurn: false });
+      try {
+        pi.sendMessage({ customType: "intercom_notice", content: `Question ${message.id} expired before injection.`, display: true, details: { messageId: message.id, status: "expired" } }, { triggerTurn: false });
+      } catch (error) {
+        if (!error || typeof error !== "object" || !("code" in error) || error.code !== "SPIDER_ADMISSION_CLOSED") throw error;
+      }
     }, Math.max(0, end - Date.now()));
     timer.unref?.(); incomingDeadlines.set(message.id, timer);
   }

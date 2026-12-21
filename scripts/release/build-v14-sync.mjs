@@ -47,7 +47,7 @@ function qualifyGitConfig(source) {
   if (commonText !== null && !/^[^\r\n]+\r?\n?$/.test(commonText)) throw new Error("unsafe-git-config");
   const common = commonText === null ? gitDir : realpathSync(resolve(gitDir, commonText.replace(/\r?\n$/, "")));
   const configs = new Set([join(common, "config"), join(gitDir, "config"), join(gitDir, "config.worktree")]);
-  const core = new Set(["repositoryformatversion", "filemode", "bare", "logallrefupdates", "ignorecase", "precomposeunicode",
+  const core = new Set(["repositoryformatversion", "filemode", "bare", "logallrefupdates", "ignorecase", "precomposeunicode", "abbrev",
     "symlinks", "autocrlf", "eol", "safecrlf", "trustctime"]);
   for (const file of configs) {
     if (!existsSync(file)) continue;
@@ -296,7 +296,7 @@ export async function buildV14Sync(source, out, revision) {
   const fleet = fleetPins(out, revision);
   const snapshot = snapshotSource(source, tracked, dirname(out));
   try {
-    const inputs = new Map();
+    const inputs = new Map(), externalModules = new Set();
     const ownEntry = fileURLToPath(new URL("./v14-sync-entry.mjs", import.meta.url));
     const runtime = join(snapshot, "packages/roam/src/relocate/runtime.ts");
     const schema = join(snapshot, "packages/db-core/src/index.ts");
@@ -359,12 +359,18 @@ export async function buildV14Sync(source, out, revision) {
           if (inputs.has(name) && inputs.get(name) !== digest) throw new Error("v14-source-changed");
           inputs.set(name, digest);
         }
+      }, generateBundle() {
+        for (const id of this.getModuleIds()) if (this.getModuleInfo(id)?.isExternal) externalModules.add(id);
       } }], ssr: { target: "node", noExternal: true }, build: { ssr: ownEntry, target: "node22", write: false, minify: false,
         rollupOptions: { external: id => builtins.has(id) || native.has(id), output: { format: "es", codeSplitting: false } } } });
     const builds = Array.isArray(result) ? result : [result];
     const chunks = builds.flatMap(item => item.output).filter(item => item.type === "chunk");
     if (chunks.length !== 1) throw new Error("v14-bundle-incomplete");
-    const externals = new Set([...chunks[0].imports, ...chunks[0].dynamicImports].filter(id => !builtins.has(id)));
+    // A dynamic import inlined into the entry is reported as an import of the
+    // chunk itself. External module IDs still come from Rollup's graph, so a
+    // genuine external with the same name cannot hide behind that self-edge.
+    const externals = new Set([...chunks[0].imports, ...chunks[0].dynamicImports.filter(id => id !== chunks[0].fileName),
+      ...externalModules].filter(id => !builtins.has(id)));
     if ([...externals].some(id => !native.has(id))) throw new Error("unexpected-external-dependency");
     // v14 db-core/src/{db,sqlite-native}.ts use createRequire lazily, so the
     // bundler's static external list does not contain these native packages.

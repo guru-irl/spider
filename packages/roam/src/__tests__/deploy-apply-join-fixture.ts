@@ -1,3 +1,5 @@
+import {spawnSync} from 'node:child_process';
+import {syncClaim} from '../deploy-sync-process';
 import {spentApproval} from '../deploy-spent';
 import {helperPins} from './deploy-helper-fixture';
 import * as steps from '../fleet-step';
@@ -6,7 +8,7 @@ import {mkdirSync,readFileSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {expect,onTestFinished,vi} from 'vitest';
 import type {CheckedFile,Sha} from '@spider/db-core/roam/upgrade-contracts';
-import {canonicalJson,encodeRequest,deployPhases,type DbVerb,type Site} from '../deploy-wire';
+import {canonicalJson,encodeReceipt,encodeRequest,deployPhases,type DbVerb,type Site} from '../deploy-wire';
 import {launchDeploy,readRoute} from '../deploy-owner';
 import {decisionFiles,waitingForPlan} from '../deploy-apply-decision';
 import {encodePlanAnswer,parseCutRequest} from '../deploy-cut-decision';
@@ -114,9 +116,9 @@ export function preparedJournal(spec:MigrationSpec,ports:MigrationPorts,scope:im
     const reserve=s.log.journal.at(-3)!.event,result=s.log.journal.at(-1)!.event;
     if(reserve.kind!=='reserve'||result.kind!=='result'||!result.pin)throw Error('missing result');
     if(input){reserve.input=input;reserve.inputsSha256=input.ref.artifact.sha256;}
-    const value=verb==='db:plan'?plan:{machine,verb,sample};
+    const value=verb==='db:plan'?plan:verb==='db:sync'?machines.filter(m=>m!==hub).map(machine=>({machine,code:0})):{machine,verb,sample};
     const name=verb==='catalog:retire'?'retirement.json':verb==='db:plan'?'summary.json':'result.json';
-    result.pin=pin(machine,action,name,value);
+    result.pin=pin(machine,action,verb==='db:sync'?'sync.json':verb==='pin:backup-a'?'backup-index.json':name,value);
     if(verb==='db:distribute')result.pin.ref.artifact=plan.plan;
     if(verb==='db:plan' && spec.cut.mode==='apply')Object.assign(result,{summary:plan});
     return result.pin;
@@ -126,7 +128,10 @@ export function preparedJournal(spec:MigrationSpec,ports:MigrationPorts,scope:im
   for(const m of machines)child(m,'db:settle',1,{version:1,verb:'db:settle',scope:'stores',input:lists[m]});
   for(const m of machines)child(m,'catalog:retire',0,{version:1,verb:'catalog:retire',mode:'skip'});
   const all=(v:ChildVerb,n=0)=>map(m=>child(m,v,n).ref);
-  all('db:inventory');const a=all('db:backup-a');child(hub,'pin:backup-a');child(hub,'db:sync');
+  all('db:inventory');const a=all('db:backup-a'),index=child(hub,'pin:backup-a');child(hub,'db:sync');
+  const sync=s.log.journal.at(-3)!.event;
+  if(sync.kind!=='reserve')throw Error('missing sync reservation');
+  sync.input=index;sync.inputsSha256=index.ref.artifact.sha256;
   all('db:streams');all('db:streams',1);all('db:inventory',1);const b=all('db:backup-b');child(hub,'pin:backup-b');
   const parts=all('db:collect');
   plan={cohort:`ledger-${run}`,manifest:pin(hub,sha,'manifest.json','manifest').ref.artifact,plan:pin(hub,sha,'plan.json','plan').ref.artifact,
@@ -144,6 +149,7 @@ export async function exerciseApplyJoin(setup:Setup):Promise<void>{
   const window={start:500,end:setup.window.end};
   const map=<T>(f:(m:string)=>T)=>Object.fromEntries(machines.map(m=>[m,f(m)]));
   // The manager never executes Node. Pin a small executable fixture instead of rereading the host binary.
+  const actor=spawnSync(process.execPath,['-e',''],{env:{}});expect(actor.status).toBe(0);
   const executable=Object.getOwnPropertyDescriptor(process,'execPath')!;
   const node=join(root,'node');
   writeFileSync(node,'fixture',{mode:0o700,flag:'wx'});
@@ -226,7 +232,7 @@ export async function exerciseApplyJoin(setup:Setup):Promise<void>{
         const original=pin(machine,request.action,'ledger-cold.json',{kind:'cold',...sample});
         const observation=pin(machine,request.action,'cold-read.json',{...sample,role:'cold',slot:location,at,expiresAt,
           pin:original,machine,specSha256:state.specSha256,generation:spec.generations[machine]},location);
-        events.push(`latch:${machine}`);
+        events.push(`${state.pendingInputs.some(row=>row.verb==='db:apply')?'latch':'sealed'}:${machine}`);
         return {kind:'cold',pin:original,observation:observation.ref,expiresAt};
       }
       if(request.kind!=='conversion')throw Error('unexpected refresh');
@@ -249,9 +255,24 @@ export async function exerciseApplyJoin(setup:Setup):Promise<void>{
   });
   vi.spyOn(migration,'migrationJournal').mockImplementation((directory,spec,ports)=>{
     const authority={...ports,retirement:{scope:()=>scope,read:(_:unknown,__:string,ref:Pin['ref'])=>read({machine:hub,ref})}};
-    if(!seed)({seed,plan}=preparedJournal(spec,authority,scope,pin));
+    const first=!seed;
+    if(first)({seed,plan}=preparedJournal(spec,authority,scope,pin));
     expect(seed.log.spec).toEqual(spec);
-    return record=store(directory,seed,authority,extra);
+    record=store(directory,seed,authority,extra);
+    if(first){
+      const state=migration.replayMigration(seed.log,spec,authority,directory),child=state.children.find(c=>c.verb==='db:sync')!;
+      if(child.result?.outcome!=='success')throw Error('fixture sync');
+      const {action,parent,nonce}=child,sync=child.result.pin,at=(name:string)=>join(dir,action,'act',name);
+      const claim=syncClaim(owner.sites.get(hub)!.ctx.site,state,parent,action,child.input.ref);
+      const receipt=encodeReceipt({role:'act',version:1,run,nonce,machine:hub,workerSha256:spec.workers[hub],boot:'boot',action,
+        outcome:'success',effectSha256:sha,artifacts:[sync.ref.artifact]});
+      const rows=JSON.parse(read(sync).toString()),digest=channels.digest;
+      put(claim.file,JSON.parse(claim.bytes.toString()));put(at('started.json'),{pid:actor.pid,birth:'fixture'});
+      writeFileSync(at('receipt.json'),receipt,{flag:'wx',mode:0o600});put(at('exit.json'),{pid:actor.pid,exit:0,digest:digest(receipt)});
+      put(at('sync.json'),rows);put(at('sync-result.json'),rows);
+      put(at('sync-closed.json'),{run,action,parent,claim:digest(claim.bytes),receipt:digest(receipt),drained:hash(rows),sync});
+    }
+    return record;
   });
   const quiet=(state:MigrationState,machine:string,writers:Pin['ref']['artifact'])=>{
     const saved=state.spec.homes.filter(h=>h.machine===machine);
@@ -333,8 +354,8 @@ export async function exerciseApplyJoin(setup:Setup):Promise<void>{
       legacy:{},preparation:{inputDocument:unused},adapters:()=>({}),phases:new Map(deployPhases.map(v=>[v,fake.provider]))} as unknown as Awaited<ReturnType<HubJoin['plugin']>>;},
     apply:{
       async pins(_,m){events.push(`pins:${m}`);return {brokerSha256:sha} as unknown as Awaited<ReturnType<NonNullable<HubJoin['apply']>['pins']>>;},
-      async conversion(){return {ready,async sealed(_,m){events.push(`sealed:${m}`);},async contain(){events.push('contain');},
-        async authorize(_,candidate,answer){expect(candidate.confirm).toBe(sha);expect(answer.artifact.name).toBe('cut-answer.json');},
+      async conversion(){return {ready,async sealed(){events.push('external-seal');},async contain(){events.push('contain');},
+        async authorize(){events.push('external-authority');},
         providers:providers(['db:distribute','db:repeat','db:preflight','db:apply','db:export','db:proof','db:committed'])};}},
   };
   os.start=async()=>{

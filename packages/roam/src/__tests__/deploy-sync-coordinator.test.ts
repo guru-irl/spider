@@ -219,3 +219,27 @@ test('the publication barrier resamples the original cold action after verify bu
     await expect(read()).rejects.toThrow('cold-origin');
   }
 });
+
+test('the conversion seal reopens the closed v14 sync and takes a fresh cold sample',async()=>{
+  const f=fixture(),{state,channel,site,driver,sessions,parent}=f;
+  const convert=digest(encode('convert')),machine=state.spec.machines[3];
+  Object.assign(state.spec.cut,{mode:'apply'});
+  f.start()();await f.open().close(driver);
+  Object.assign(state,{roots:[{intent:{step:'prepare',action:parent},result:{kind:'success'}},
+    {intent:{step:'convert',action:convert},result:null}],progress:{plan:f.sync,converted:false}});
+  sessions.observed.clear();
+  const seal=coordinator.conversionSeal(site,channel,async()=>state);
+  await seal(driver,machine);
+  expect([...sessions.observed]).toEqual([machine]);
+  sessions.restarted=machine;
+  await expect(seal(driver,machine)).rejects.toThrow('herdr-core-restarted');
+  sessions.restarted='';sessions.busy=machine;
+  await expect(seal(driver,machine)).rejects.toThrow();
+  sessions.busy='';
+  const original=readFileSync(f.act('sync-closed.json'));
+  f.put(f.act('sync-closed.json'),encode({}));await expect(seal(driver,machine)).rejects.toThrow('sync-closure');
+  f.put(f.act('sync-closed.json'),original);
+  await seal(driver,machine);
+  Object.assign(state,{firstApply:f.sync});await expect(seal(driver,machine)).rejects.toThrow();
+  Object.assign(state,{firstApply:null});f.put(f.act('sync-result.json'),encode([]));await expect(seal(driver,machine)).rejects.toThrow('sync-drain');
+});

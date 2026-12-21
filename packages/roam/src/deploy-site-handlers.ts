@@ -1,3 +1,4 @@
+import {retainPublication} from './deploy-publication-inputs';
 import {recloseAdmission} from './deploy-admission';
 import {coldOrigin,containmentRoot} from './deploy-migration-install';
 import {settleInterruptedPause} from './deploy-pause-hold';
@@ -96,7 +97,10 @@ async function physicalGrant(local:Site,run:string,expectedHead:string,bindings:
   const apply=approved.cut.mode==='apply'?{phases:bindings.apply?.(record),document:record.document}:undefined;
   if (apply && !apply.phases) throw Error('apply-site-phases-missing');
   const grant:TrialGrant={approved,raw,ports,io:{apply:apply?.phases?{phases:apply.phases,document:record.document}:undefined,sources,scope,current,roots:discovery.roots,authority,fence,inspect:legacy.inspect,enrolled,
-    completeStage:q=>legacy.hooks.preflight(site,legacy.release,{run,action:q.action,slot:'act'}),
+    async completeStage(q){
+      if(mode==='apply')await retainPublication(record);
+      return legacy.hooks.preflight(site,legacy.release,{run,action:q.action,slot:'act'});
+    },
     preparation:{...preparation,...sitePreparation(record,cold),...backups,cold,
       async streams(target,inventory,at){
         requireSite(target.machine===site.machine && at.run===run && at.slot==='act','streams-target');

@@ -23,7 +23,7 @@ export function siteAuthority(site:Site,run:string,expectedHead:string):{approve
     (body.seq===0?body.prev===null:typeof body.prev==='string' && /^[a-f0-9]{64}$/.test(body.prev) && body.prev!==digest) &&
     typeof body.approvedSha256==='string' && /^[a-f0-9]{64}$/.test(body.approvedSha256),'head-mismatch');
   const approved=readSiteDocument(site,run,'approved',body.approvedSha256) as TrialApproval;
-  const fixed=['apply','approval','scope','sessions','manifest','managers','roots','installed','installedBuilds','staticInspection','readiness','shim'];
+  const fixed=['apply','approval','scope','sessions','manifest','platforms','managers','roots','installed','installedBuilds','staticInspection','readiness','shim'];
   requireSite(approved?.documents && body.documents && !Object.keys(body.documents).some(k=>fixed.includes(k)||Object.hasOwn(approved.documents,k)),'head-conflict');
   const documents={...approved.documents,...body.documents};
   function document<T>(name:string):T {
@@ -58,6 +58,8 @@ export async function retainedSite(site:Site,run:string,authority:SiteAuthority,
   if (cut.mode==='apply') {
     const {trial,marker,migration,operation}=document<import('./deploy-compose').ApplyAuthority>('apply');
     checkSpent(marker,approval,{cut,scope,context:trial.context});
+    const platforms=document<unknown>('platforms');
+    requireSite(typeof platforms==='string' && sha(platforms)===approval.platformsSha256,'platforms-mismatch');
     const before=trial.cut,prior={...approval,attempt:before.attempt};
     requireSite(operation==='migration' && migration.mode==='apply' && migration.scopeSha256===cut.scope &&
       migration.environment===cut.environment && same(migration.window,cut.window) && sha(canonicalJson(trial.context))===migration.contextSha256 &&

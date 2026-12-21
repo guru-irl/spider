@@ -1,3 +1,4 @@
+import {capturePublication} from './deploy-publication-pins';
 import {confirmedPauseHold} from './deploy-pause-hold';
 import {checkNativePolicy} from './deploy-native-policy';
 import {observeRestarterPolicy} from './deploy-policy-observe';
@@ -285,8 +286,10 @@ async function runSnapshotJob(site:Site,args:readonly string[],stdin:Buffer,io:I
     const shim=await observeShimMode(site,observed.pin,captured.loader,section.shim,q.run);
     collecting='snapshot-writer';
     const writers=await captureWriters(site,{...captured,packageDir:observed.pin.packageDir},section.roots.approved,boot);
+    collecting='snapshot-publication';
+    const publication=q.trial?await capturePublication(site,q.stage,observed.pin.packageDir,captured.jobs,manager.directory):null;
     collecting='snapshot-enrollment';
-    const facts={...captured,writers,restarters,...await measureSite(site,q.stage.node.path,section.reserveBytes),...partial,shim,managerInventory,
+    const facts={...captured,...(publication?{publication}:{}),writers,restarters,...await measureSite(site,q.stage.node.path,section.reserveBytes),...partial,shim,managerInventory,
       installed:observed.pin,staticInspection:observed.inspection,deployPolicySha256:hash(policyBytes)};
     checkSnapshotFields(facts,section.reserveBytes,q.stage.node.path,{run:q.run,core:q.core});
     const bytes=Buffer.from(canonicalJson({request:q,boot,facts}));

@@ -1,3 +1,5 @@
+import {retainedSite} from '../deploy-site-record';
+import {publicationInputs,retainPublication} from '../deploy-publication-inputs';
 import {readTerminalLaunch,saveTerminalLaunch} from '../deploy-terminal-record';
 import {hubServiceLabel} from '../launchd';
 import {writeNativeFixture} from './deploy-native-fixture';
@@ -154,7 +156,8 @@ async function fixture(phase:'paused'|'settle'|'restore'|'busy'|'unpublished'|'f
   entries.push({path:'v14-helpers.json',size:index.length,sha256:sha(index),exec:false});
   entries.push({path:helperFile,size:6,sha256:local.sha256,exec:false});entries.sort((a,b)=>a.path<b.path?-1:1);
   const manifest=canonicalJson({version:1,schema:15,archiveSha256:d,releaseSha256:d,readyAt:1000,pi:'1.2.3',lockSha256:d,entries,build:fixtureBuild.join('\n')});
-  const approval={version:1,attempt:run,archiveSha256:d,manifestSha256:sha(manifest),platformsSha256:d,hub,controller:id(99),peers:all.slice(1).map(uuid=>({uuid,core:'core'}))};
+  const platforms=canonicalJson({version:1,archiveSha256:d,manifestSha256:sha(manifest)})+"\n";
+  const approval={version:1,attempt:run,archiveSha256:d,manifestSha256:sha(manifest),platformsSha256:sha(platforms),hub,controller:id(99),peers:all.slice(1).map(uuid=>({uuid,core:'core'}))};
   const workers=map(m=>sha(m)),settings=map(()=>hash({})),window={start:1000,end:Number.MAX_SAFE_INTEGER};
   const retire=disposable?{[machine]:{expectSha256:d,protectSha256:d,disposablePrefixes:[join(root,'trees')],
     counts:{absent:0,stub:0,legacy:0,staleBinding:0,orphanBinding:0,disposable:1,tables:{projects:1},
@@ -329,6 +332,7 @@ async function fixture(phase:'paused'|'settle'|'restore'|'busy'|'unpublished'|'f
   }
   if(mode==='apply'){
     const attempt=id(78),context={controller:approval.controller},priorScope={...scope,window:{start:0,end:999}};
+    documents.platforms=platforms;
     documents.apply={operation:'migration',marker:{version:2,attempt:run,archiveSha256:d,releaseSha256:cut.release,operation:'migration',
       approvalSha256:cut.approval,cutSha256:hash({version:1,approval,scope,context,cut}),cohortSha256:hash(scope.cohort),aliasesSha256:d,enrollmentSha256:d},
       migration:{mode,scopeSha256:cut.scope,environment:cut.environment,window,contextSha256:hash(context)},
@@ -1134,4 +1138,26 @@ it('passes only the retained disposable prefixes to the list and inventory walks
   expect(listSettlementStores(site,scope).stores).not.toContain(hidden);
   symlinkSync(hidden,join(root,'trees','link'));
   await expect(discoverSources(site,scope)).resolves.toMatchObject({stores:[join(root,'spider.db')]});
+});
+
+it('reopens exact immutable publication inputs on the worker without the hub archive',async()=>{
+  const {site,head,ports,documents,approval,spec}=await fixture('paused','apply');
+  const record=await retainedSite(site,run,{expectedHead:head,ports},'work','apply');
+  const manifest=Buffer.from(documents.manifest as string),platforms=Buffer.from(documents.platforms as string);
+  const expected=publicationInputs(site.machine,record.approval,manifest,platforms);
+  const file=(key:keyof typeof expected)=>{
+    const {from,artifact}=expected[key];
+    return artifactPath(site,run,from.action,from.slot,artifact.name);
+  };
+  expect(()=>publicationInputs(site.machine,record.approval,manifest,Buffer.from(platforms.toString().trim()))).toThrow();
+  expect(()=>publicationInputs(site.machine,record.approval,Buffer.from('{}'),platforms)).toThrow();
+  expect(await retainPublication(record)).toEqual(expected);
+  expect(readFileSync(file('approval'))).toEqual(encoded(approval));
+  expect(expected.approval.artifact.sha256).toBe(spec.cut.approval);
+  expect(readFileSync(file('platforms'))).toEqual(platforms);
+  expect(readFileSync(file('manifest'))).toEqual(manifest);
+  expect(await retainPublication(record)).toEqual(expected);
+  writeFileSync(file('platforms'),'{}');
+  await expect(retainPublication(record)).rejects.toThrow('publication-input-conflict');
+  expect(readFileSync(file('platforms'),'utf8')).toBe('{}');
 });

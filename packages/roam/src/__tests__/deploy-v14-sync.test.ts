@@ -1,4 +1,4 @@
-import { checkPinnedChanges, readPinnedReadiness, readPinnedStatuses, readPinnedStreams, checkPinnedCohort, checkPinnedHandler, runPinnedSync } from "../deploy-sync-process";
+import { readPinnedHealth, checkPinnedChanges, readPinnedReadiness, readPinnedStatuses, readPinnedStreams, checkPinnedCohort, checkPinnedHandler, runPinnedSync } from "../deploy-sync-process";
 import {provisionSyncHelper} from '../deploy-sync-provision';
 import Database from "better-sqlite3";
 import { getLoadablePath } from "sqlite-vec";
@@ -59,6 +59,11 @@ function sourceFixture(schema = 14, fail = false, mode: "normal" | "empty" | "ma
   writeFileSync(join(source, "packages/db-core/src/index.ts"), `export const SCHEMA_VERSION = ${schema};\n${lazy ? "export { openFake } from './db';" : ""}`);
   if (lazy) writeFileSync(join(source, "packages/db-core/src/db.ts"), `import {createRequire} from 'node:module'; const r=createRequire(import.meta.url); export function openFake(){return r('sqlite-vec');}\n`);
   writeFileSync(join(source, "packages/db-core/package.json"), '{"name":"@spider/db-core","type":"module","exports":"./src/index.ts"}');
+  writeFileSync(join(source, "packages/roam/src/local-diagnostics.ts"), `
+    import {readFileSync} from 'node:fs';
+    import {join} from 'node:path';
+    export function runLocalStatus({root}) { return JSON.parse(readFileSync(join(root,'health.json'),'utf8')); }
+  `);
   writeFileSync(join(source, "packages/roam/src/local-identity.ts"), `
     import {readFileSync} from 'node:fs'; import {join} from 'node:path';
     export function readLocalRoamIdentity(root) {
@@ -699,4 +704,22 @@ it('the pinned sync child rechecks the cohort before its single scoped write',as
   expect(()=>runPinnedSync(grant,evidence,output)).toThrow();
   expect(requests()).toBe(1);
   expect(JSON.parse(readFileSync(join(root,'events.json'),'utf8'))).toMatchObject({opened:1,drained:1,closed:1});
+});
+
+it('reopens v14 health without starting the runtime or accepting stale or incomplete peers',async()=>{
+  const {source,root,out,revision}=sourceFixture(14,false,'normal',[PEER],true);
+  cohortFiles(root);
+  const grant={file:out,sha256:await buildFixture(source,out,revision),options:runtimeOptions(out)};
+  const now=Date.now(),peer={machineId:PEER,lastSyncAt:now,observationAgeMs:1,connected:true,failure:null,backlog:0};
+  const status={enabled:true,cached:true,available:true,complete:true,homeConflicts:[],diagnostics:[],peers:[peer]};
+  const read=(sample:unknown)=>{
+    writeFileSync(join(root,'health.json'),JSON.stringify(sample),{mode:0o600});
+    return readPinnedHealth(grant,root,HUB);
+  };
+  expect(read(status)).toEqual({machine:HUB,connected:[PEER],backlog:0});
+  for(const change of [{connected:false},{backlog:1},{backlog:null},{observationAgeMs:120001},{lastSyncAt:null},{machineId:HUB}])
+    expect(()=>read({...status,peers:[{...peer,...change}]})).toThrow();
+  for(const change of [{complete:false},{peers:[]},{peers:[peer,peer]},{diagnostics:[{severity:'block'}]}])
+    expect(()=>read({...status,...change})).toThrow();
+  expect(JSON.parse(readFileSync(join(root,'events.json'),'utf8')).opened).toBe(0);
 });

@@ -32,6 +32,11 @@ function fixture(nativeBody = "module.exports = 14;\n", staticNative = false, ea
 const requireFromHere = createRequire(import.meta.url);
 const process: NodeJS.Process = requireFromHere(${changedShim ? "'node:process'" : '"node:process"'});
 export const processFromShim = process;\n`);
+  writeFileSync(join(source, "packages/roam/src/local-diagnostics.ts"), `
+    import {readFileSync} from 'node:fs';
+    import {join} from 'node:path';
+    export function runLocalStatus({root}) { return JSON.parse(readFileSync(join(root,'health.json'),'utf8')); }
+  `);
   writeFileSync(join(source, "packages/roam/src/local-identity.ts"), "export function readLocalRoamIdentity() {}\n");
   writeFileSync(join(source, "packages/roam/src/provision-input.ts"), "export function parseEnrollmentReservation() {}\n");
   writeFileSync(join(source, "packages/roam/src/relocate/runtime.ts"), `

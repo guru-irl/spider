@@ -6,7 +6,7 @@ import type {WriterSnapshot} from '../deploy-writer-enrollment';
 
 const pin={pid:1,birth:'before',uid:1,boot:'boot',path:'/node',executable:'a'.repeat(64),argvSha256:'b'.repeat(64),role:'owner' as const};
 const baseline:WriterSnapshot={formerWritersSha256:'c'.repeat(64),pins:[pin,{...pin,pid:2,role:'service'},{...pin,pid:3,role:'broker'}]};
-const former={machine:'box',state:['/catalog/journal.db'],stores:['/catalog/spider.db'],transcripts:[]};
+const former={machine:'box.invalid',state:['/catalog/journal.db'],stores:['/catalog/spider.db'],transcripts:[]};
 const scope={former,authority:{formerWritersSha256:baseline.formerWritersSha256}};
 const current:WriterSnapshot={formerWritersSha256:createHash('sha256').update(canonicalJson(former)).digest('hex'),pins:baseline.pins.map(p=>({...p,pid:p.pid+10,birth:'after',argvSha256:'d'.repeat(64)}))};
 const owners=[{pid:11,birth:'after'}],service={pid:12,birth:'after'},broker={pid:13,birth:'after',boot:pin.boot,version:1,sha256:'e'.repeat(64)};

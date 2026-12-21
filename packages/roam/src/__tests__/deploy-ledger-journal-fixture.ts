@@ -40,7 +40,9 @@ export function trialJournal(header:MigrationSpec,ports:MigrationPorts):{
   }
   function stop() {
     pause();
-    for (const h of header.homes) root(h.machine,"stop",h.sessionId);
+    const homes=[...header.homes];
+    if(header.quiesceFirst)homes.sort((a,b)=>Number(a.role==='controller')-Number(b.role==='controller'));
+    for (const h of homes) root(h.machine,"stop",h.sessionId);
     for (const m of machines) proof("cold",m);
   }
   function begin(step:"prepare"|"restore"|"convert"|"ready",target=hub) {

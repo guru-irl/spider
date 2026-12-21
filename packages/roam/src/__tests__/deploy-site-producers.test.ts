@@ -498,14 +498,15 @@ test('site policy binds each unique owner probe and its bounded retry budget',()
     .map(change=>[{...probe,...change}])])expect(()=>parseDeployPolicy(policy(bad))).toThrow(/reserve-invalid|invalid-input/);
 });
 
-test('shares the 120 second probe and stop budget across all approved launches',()=>{
+test('ten launches share one rolling exit wait and a cumulative probe budget',()=>{
   const command={path:'/opt/bin/idle',argv:[],sha256:'a'.repeat(64)};
-  const probe={session:machine,command,timeoutMs:30000,deferMs:20000,maxDefers:1};
-  const other='00000000-0000-4000-8000-000000000003';
-  const launches=[machine,other].map(session=>({session,router:false,sha256:command.sha256}));
+  const probe={session:machine,command,timeoutMs:5000,deferMs:20000,maxDefers:2};
+  const launches=Array.from({length:10},(_,i)=>({session:i?`00000000-0000-4000-8000-00000000001${i}`:machine,router:i===0,sha256:command.sha256}));
   const check=(quiesce:unknown)=>parseDeployPolicy(bytes({v:2,machines:{[machine]:{...section,launches,quiesce}}}));
-  // Two 15s exit waits plus 10s for fencing/readback leave 80s for all probes.
   expect(check([probe]).machines[machine].quiesce).toEqual([probe]);
-  expect(()=>check([{...probe,deferMs:20001}])).toThrow('reserve-invalid');
-  expect(()=>check([probe,{...probe,session:other,maxDefers:0}])).toThrow('reserve-invalid');
+  // 55s + 40s of probes leave exactly 10s for the site and 15s for the next exit.
+  const other={...probe,session:launches[1].session,timeoutMs:10000,maxDefers:1};
+  expect(check([probe,other]).machines[machine].quiesce).toEqual([probe,other]);
+  expect(()=>check([probe,{...other,deferMs:20001}])).toThrow(/quiesce/);
+  expect(()=>check([{...probe,timeoutMs:30000,maxDefers:1,deferMs:35001}])).toThrow(/quiesce/);
 });

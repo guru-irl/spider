@@ -11,7 +11,8 @@ import { journalStep } from '../deploy-action';
 import { withMigrationRecord } from '../deploy-ledger-grant';
 import { deployFakes, fixtureBuild } from './deploy-fakes';
 import { trialJournal } from './deploy-ledger-journal-fixture';
-import { applyRestoreSettled, migrationJournal, replayMigration, type MigrationPorts, type MigrationSpec, type MigrationState } from '../fleet-migration';
+import { applyRestoreSettled, migrationActions, migrationJournal, replayMigration, type MigrationPorts, type MigrationSpec, type MigrationState } from '../fleet-migration';
+import { recoveryRows } from '../deploy-recovery-roster';
 import { recordIO, workerPins } from '../fleet-record';
 import { spawnSync } from 'node:child_process';
 import { failedPause, recordPauseSwitches, settleInterruptedPause } from '../deploy-pause-hold';
@@ -610,7 +611,7 @@ const applyFactory = (applyStop as unknown as {journalApplyFenceProviders?:Apply
   const unavailable:Provider={async act(){throw Error('apply-stop-unavailable');},async observe(){throw Error('apply-stop-unavailable');}};
   return {pause:unavailable,stop:unavailable};
 });
-async function applyFleet(mode:'apply'|'trial'='apply') {
+async function applyFleet(mode:'apply'|'trial'='apply',quiesceFirst?:string[]) {
   const f=fleet(2), [one,two]=f.nodes;
   one.site.role='hub';one.clock.advance(500000);
   const first=await one.ports.local!.authorize(one.site,one.q,one.inputs);
@@ -619,7 +620,7 @@ async function applyFleet(mode:'apply'|'trial'='apply') {
   const machines=Array.from({length:8},(_,i)=>id(i+1)), hub=one.machine;
   const workers=Object.fromEntries(machines.map(m=>[m,digest(m)])), settings=Object.fromEntries(machines.map(m=>[m,digest('settings')]));
   const release=digest('inputs');
-  const spec:MigrationSpec={version:3,run,hub,machines,homes:rows.map(r=>r.home),schema:15,readyAt:1000,releaseSha256:release,
+  const spec:MigrationSpec={version:3,run,hub,machines,homes:rows.map(r=>r.home),...(quiesceFirst?{quiesceFirst}:{}),schema:15,readyAt:1000,releaseSha256:release,
     archiveSha256:release,runtime:'node',build:fixtureBuild,rosterSha256:release,drainBudgetMs:120000,scopeSha256:release,authoritySha256:release,
     settings,...workerPins(run,workers),generations:Object.fromEntries(machines.map(m=>[m,mode==='trial'?2:1])),cutPin:{attempt:run,sha256:release,bytes:1},
     cut:{id:'ledger-v15',mode,attempt:run,approval:release,scope:release,release,old:workers,helper:helperPins(machines,release),helperManifestSha256:release,policy:release,
@@ -969,15 +970,71 @@ ${body}
 });
 
 
-it.each(['busy','unverified','no time','missing revocation','started step'])('owner quiesce authorizes pre-write restore only after verified refusal: %s',async kind=>{
+it.each(['idle','busy','unverified'])('stops the quiesce owner first when its probe is %s',async kind=>{
+  const x=await applyFleet('apply',[id(31)]),site=x.one.site;
+  const local=x.ports.local!,authorize=local.authorize,path=join(site.agentDir,'first-probe');
+  const script=`#!/bin/sh\nexit ${kind==='idle'?0:kind==='busy'?75:2}\n`;
+  writeFileSync(path,script,{mode:0o700});
+  const probe={session:id(31),command:{path,argv:[],sha256:digest(script)},timeoutMs:5000,deferMs:20000,maxDefers:2};
+  local.authorize=async(...args)=>({...await authorize(...args),quiesce:[probe]});
+  await x.pauseSite();
+  const state=x.getCurrent(),homes=x.rows.map(row=>row.home);
+  expect(migrationActions(state,homes,state.lastAt).map(a=>a.session)).toEqual([id(31)]);
+  const q=x.stop(1),result=x.bind().stop.act(site,q);
+  if(kind==='idle'){
+    x.completeStop(q,(await result).sha256);
+    expect(x.f.signals).toEqual([33]);
+    const next=x.getCurrent();
+    expect(migrationActions(next,[homes[0],{...homes[1],owner:null}],next.lastAt).map(a=>a.session)).toEqual([id(30)]);
+  }else{
+    await expect(result).rejects.toThrow(kind==='busy'?'owner-busy':'owner-quiesce-unverified');
+    expect(x.f.signals).toEqual([]);
+    expect(existsSync(artifactPath(site,run,q.action,'act','stop-intent.json'))).toBe(false);
+    const evidence=JSON.parse(readFileSync(artifactPath(site,run,q.action,'act','owner-quiesce.json'),'utf8'));
+    expect(evidence.attempts).toEqual(kind==='busy'?['busy','busy','busy']:['unverified']);
+  }
+});
+
+it('reserves the full cost of later probes before stopping the first owner',async()=>{
+  const x=await applyFleet(),site=x.one.site,local=x.ports.local!,authorize=local.authorize;
+  const path=join(site.agentDir,'idle-probe'),script='#!/bin/sh\nexit 0\n';
+  writeFileSync(path,script,{mode:0o700});
+  const quiesce=x.rows.map(({home},i)=>({session:home.sessionId,command:{path,argv:[],sha256:digest(script)},
+    timeoutMs:1000,deferMs:20000,maxDefers:i}));
+  local.authorize=async(...args)=>({...await authorize(...args),quiesce});
+  await x.pauseSite();
+  // The later probe needs 22s. Only 46s remain for that probe, site checks and one exit.
+  x.one.clock.advance(72000);x.two.clock.advance(72000);
+  const q=x.stop(0);
+  await expect(x.bind().stop.act(site,q)).rejects.toThrow('owner-stop-budget');
+  expect(x.f.signals).toEqual([]);
+  expect(existsSync(artifactPath(site,run,q.action,'act','stop-intent.json'))).toBe(false);
+});
+
+it.each(['busy','unverified','no time','slow exit','missing revocation','started step'])('owner quiesce authorizes pre-write restore only after verified refusal: %s',async kind=>{
   const x=await applyFleet(),site=x.one.site,root=site.runDir;
   Object.assign(site,{root,runDir:join(root,'roam/deploy/runs')});
-  await x.pauseSite();const q=x.stop(0);x.prepareRealIntent(q,true);
-  const local=x.ports.local!,authorize=local.authorize,script='#!/bin/sh\nexit 75\n',file=join(root,'probe');
-  if(kind!=='unverified')writeFileSync(file,script,{mode:0o700});
-  if(kind==='no time'){x.one.clock.advance(100000);x.two.clock.advance(100000);}
-  const probe={session:q.session!,command:{path:file,argv:[],sha256:digest(script)},timeoutMs:3000,deferMs:20,maxDefers:0};
-  local.authorize=async(...args)=>({...await authorize(...args),quiesce:[probe]});
+  await x.pauseSite();
+  const local=x.ports.local!,authorize=local.authorize;
+  if(kind==='slow exit'){
+    // Start with 35s left. The first exit takes 11s of its allowed 15s.
+    x.one.clock.advance(83000);x.two.clock.advance(83000);
+    local.authorize=async(...args)=>{
+      const b=await authorize(...args),io=b.process;
+      return {...b,process:{...io,async signal(pid,signal){await io.signal(pid,signal);await io.wait(11000);}}};
+    };
+    const first=x.stop(0);
+    x.completeStop(first,(await x.bind().stop.act(site,first)).sha256);
+    local.authorize=authorize;
+  }
+  const q=x.stop(kind==='slow exit'?1:0);x.prepareRealIntent(q,true);
+  if(kind!=='slow exit'){
+    const script='#!/bin/sh\nexit 75\n',file=join(root,'probe');
+    if(kind!=='unverified')writeFileSync(file,script,{mode:0o700});
+    if(kind==='no time'){x.one.clock.advance(100000);x.two.clock.advance(100000);}
+    const probe={session:q.session!,command:{path:file,argv:[],sha256:digest(script)},timeoutMs:3000,deferMs:20,maxDefers:0};
+    local.authorize=async(...args)=>({...await authorize(...args),quiesce:[probe]});
+  }
   local.revoke=async()=>{
     if(kind==='missing revocation')return;
     writeFileSync(artifactPath(site,run,x.pause.action,'act','stop-revoked.json'),Buffer.from(canonicalJson({run,machine:site.machine,generation:1,specSha256:q.specSha256})),{mode:0o600,flag:'wx'});
@@ -985,18 +1042,22 @@ it.each(['busy','unverified','no time','missing revocation','started step'])('ow
   };
   const args=jobArgv('/node','/entry',q,root,'act').slice(4);
   const code=await x.withRecord(()=>runDeployJob(site,args,Buffer.alloc(0),{out(){},err(){}},new Map([['stop',x.bind().stop]])));
-  expect(x.f.signals).toEqual([]);
-  const confirmed=kind==='busy'||kind==='unverified'||kind==='no time';
-  if(kind==='no time'){
+  expect(x.f.signals).toEqual(kind==='slow exit'?[32]:[]);
+  const confirmed=kind==='busy'||kind==='unverified'||kind==='no time'||kind==='slow exit';
+  if(kind==='no time'||kind==='slow exit'){
     expect(existsSync(artifactPath(site,run,q.action,'act','step-0.json'))).toBe(false);
-    expect(JSON.parse(readFileSync(artifactPath(site,run,q.action,'act','owner-quiesce.json'),'utf8')).attempts).toEqual([]);
+    expect(JSON.parse(readFileSync(artifactPath(site,run,q.action,'act','owner-quiesce.json'),'utf8')))
+      .toMatchObject({attempts:[],outcome:'owner-stop-budget'});
   }
   expect(code).toBe(confirmed?jobExit.failed:jobExit.unknown);
   const receipt=parseReceipt(readFileSync(artifactPath(site,run,q.action,'act','receipt.json')));
   expect(receipt.outcome).toBe(confirmed?'failed':'unknown');
   if(confirmed){
     x.journal.add({kind:'failed',step:'stop',target:site.machine,session:q.session,action:q.action,reason:'explicit-failure'});
-    expect(applyRestoreSettled(replayMigration(x.journal.log,x.spec,x.policy))).toBe(true);
+    const state=replayMigration(x.journal.log,x.spec,x.policy);
+    expect(applyRestoreSettled(state)).toBe(true);
+    expect(recoveryRows(state,site,x.rows)).toEqual(kind==='slow exit'?
+      {stopped:[x.rows[0]],unchanged:[x.rows[1]]}:{stopped:[],unchanged:x.rows});
   }
 });
 
@@ -1023,7 +1084,7 @@ exit ${phase.includes('defer')?75:0}
   await n.pause();
   if(phase==='before')n.clock.advance(100000);
   if(phase==='defer')n.clock.advance(90000);
-  const reason=phase==='defer'?'owner-busy':'owner-quiesce-unverified';
+  const reason=phase==='before'||phase==='defer'?'owner-stop-budget':'owner-quiesce-unverified';
   await expect(n.halt()).rejects.toThrow(reason);
   expect(f.intents).toEqual([]);expect(f.signalKinds).toEqual([]);
   expect(existsSync(calls)?readFileSync(calls,'utf8'):'').toBe(phase==='before'?'':'first\n');

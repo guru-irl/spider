@@ -1,4 +1,4 @@
-import {runSelectRetire} from './deploy-select';
+import {normalizeDisposablePrefixes,runSelectRetire} from './deploy-select';
 import { snapshotRefusal } from './deploy-hub-enrollment';
 import { driveTrial, type TrialOwnerIO } from "./deploy-trial-compose";
 import { isDeepStrictEqual } from "node:util";
@@ -202,12 +202,20 @@ function migrationStatus(io:IO,phase:'status'|'resume',run:import('./fleet-migra
 
 export async function runDeploy(root:string,args:readonly string[],io:IO,ports:DeployPorts = {}):Promise<number> {
   if(args[0]==='--select-retire'){
-    const values=flagValues(args.slice(1),['--protect','--out'],false);
+    const prefixes:string[]=[],single:string[]=[];
+    for (let i=1;i<args.length;i+=2) {
+      if (args[i]==='--disposable-prefix') prefixes.push(args[i+1]);
+      else single.push(args[i],args[i+1]);
+    }
+    let disposablePrefixes:string[];
+    try {disposablePrefixes=normalizeDisposablePrefixes(prefixes);}
+    catch {io.err('Invalid deploy arguments.\n');return 2;}
+    const values=flagValues(single,['--protect','--out'],false);
     const protectFile=values?.get('--protect'),outDir=values?.get('--out');
     if(!protectFile || !outDir || ![protectFile,outDir].every(file=>isAbsolute(file) && resolve(file)===file && !/[\x00-\x1f\x7f]/.test(file))){
       io.err('Invalid deploy arguments.\n');return 2;
     }
-    return runSelectRetire({root,protectFile,outDir},io);
+    return runSelectRetire({root,protectFile,outDir,disposablePrefixes},io);
   }
   if (args.length === 2 && args[0] === "--status" && isMachineId(args[1])) {
     const id = args[1], dir = join(root,"roam","deploy","runs",id);

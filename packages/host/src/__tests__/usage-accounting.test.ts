@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writ
 import { join, resolve } from "node:path";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { bindSession, openForWrite, openGlobal, openDbAt, parsePullRequest, paths, resolveProject, setGlobalDbPathForTests, type Db } from "@spider/db-core";
-import { SkillStore } from "@spider/organism";
+import { enqueueSkillReview, runSkillReviewQueue, SkillStore } from "@spider/organism";
 import { openDecisionStore } from "../decisions/store";
 import { HostOrganismRuntime } from "../organism-runtime";
 import { liveStore } from "../session-run-db";
@@ -369,6 +369,54 @@ it.each(["upsert", "touch", "state", "pinned"] as const)(
     expect(stores(cwd)).toEqual({ project: true, repo: true, registrations: [cwd] });
   },
 );
+
+it("does not write session bookkeeping on an unregistered store during startup", async () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const cwd = root(), f = setup(cwd), file = join(cwd, ".spider", "project.db");
+  openDbAt(file, "worktree").close();
+  await f.emit("session_start", { reason: "startup" });
+  const db = openDbAt(file, "worktree");
+  try { expect(db.prepare("SELECT count(*) FROM sessions WHERE id=?").pluck().get(f.session.getSessionId())).toBe(0); }
+  finally { db.close(); }
+  expect(stores(cwd)).toEqual({ ...empty, project: true });
+});
+
+it("does not write session bookkeeping merely by resolving an organism worker", () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const cwd = root(), file = join(cwd, ".spider", "project.db");
+  openDbAt(file, "worktree").close();
+  const runtime = new HostOrganismRuntime(async () => null);
+  try { runtime.resolve({ cwd, sessionId: "resolve-only" }); } finally { runtime.dispose(); }
+  const db = openDbAt(file, "worktree");
+  try { expect(db.prepare("SELECT count(*) FROM sessions WHERE id='resolve-only'").pluck().get()).toBe(0); }
+  finally { db.close(); }
+  expect(stores(cwd)).toEqual({ ...empty, project: true });
+});
+
+it("registers an existing unlisted worktree when tracking a tool call", async () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const cwd = root(), f = setup(cwd), file = join(cwd, ".spider", "project.db");
+  openDbAt(file, "worktree").close();
+  await f.emit("session_start", { reason: "startup" });
+  await f.emit("tool_call", { toolName: "read", toolCallId: "read-one", input: { path: "example" } });
+  expect(stores(cwd)).toEqual({ project: true, repo: true, registrations: [cwd] });
+  const db = openDbAt(file, "worktree");
+  try { expect(db.prepare("SELECT count(*) FROM events WHERE session_id=? AND tool='read'").pluck().get(f.session.getSessionId())).toBe(1); }
+  finally { db.close(); }
+});
+
+it("registers an existing unlisted repo before processing skill reviews", async () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const cwd = root(), file = join(cwd, ".spider", "repo.db"), db = openDbAt(file, "repo");
+  enqueueSkillReview(db, { name: "review-example", body: "---\nname: review-example\ndescription: Use when reviewing an example.\n---\nCheck the example." });
+  db.close();
+  const deferred = liveStore(resolveProject(cwd, { mode: "read-only" }), "repo");
+  try {
+    await runSkillReviewQueue(deferred, { reviewer: async () => ({ verdict: "new", reason: "Reusable example." }), loadContext: () => ({ rubric: "", skills: [] }) });
+    expect(new SkillStore(deferred).get("review-example")?.status).toBe("staged");
+  } finally { deferred.close(); }
+  expect(stores(cwd)).toEqual({ project: true, repo: true, registrations: [cwd] });
+});
 
 it("scheduled curation registers an existing unlisted repo", async () => {
   vi.stubEnv("PI_SUBAGENT_CHILD", "0");

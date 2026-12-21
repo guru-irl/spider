@@ -187,15 +187,111 @@ test("process inventory recognizes Pi, detached supervisors and intercom brokers
   expect(()=>api.parseProcessCandidates('not a process row')).toThrow();
 });
 
-test("candidate inventory holds if its process table changes", async () => {
-  expect('readRelevantProcesses' in processEvidence).toBe(true);
-  const api = processEvidence as unknown as {readRelevantProcesses:(uid:number,ports:unknown)=>Promise<unknown>};
-  const output = '11 pi pi\n12 node node /fixture/dist/subagent-supervisor.mjs\n';
-  const ports = {table:async()=>output,uidOf:async()=>123,probe:async(pid:number)=>({kind:'live',startIdentity:`birth-${pid}`,pi:pid === 11})};
-  expect(await api.readRelevantProcesses(123,ports)).toEqual([{pid:11,birth:'birth-11',uid:123,kind:'pi'},{pid:12,birth:'birth-12',uid:123,kind:'supervisor'}]);
-  let count = 0;
-  const changed = {...ports,table:async()=>++count === 1 ? output : '11 pi pi\n'};
-  await expect(api.readRelevantProcesses(123,changed)).rejects.toThrow();
+test("a stable first inventory needs no retry even when probes are slow", async () => {
+  let reads = 0;
+  const ports = {
+    table:async()=>{reads++; return '11 pi pi\n12 node node /fixture/dist/subagent-supervisor.mjs\n';},
+    uidOf:async()=>123, probe:async(pid:number)=>({kind:'live' as const,startIdentity:`birth-${pid}`,pi:pid === 11}),
+    now:()=>reads ? 2001 : 0,
+  };
+  expect(await processEvidence.readRelevantProcesses(123,ports)).toEqual([{pid:11,birth:'birth-11',uid:123,kind:'pi'},{pid:12,birth:'birth-12',uid:123,kind:'supervisor'}]);
+  expect(reads).toBe(2);
+});
+
+test("candidate inventory discards a changed table and probes the whole stable replacement", async () => {
+  const initial = '11 pi pi\n12 node node /fixture/dist/subagent-supervisor.mjs\n';
+  const stable = '13 node node /fixture/dist/intercom/broker.mjs\n11 pi pi\n';
+  let reads = 0;
+  const probes:number[] = [];
+  const result = await processEvidence.readRelevantProcesses(123,{
+    table:async()=>++reads === 1 ? initial : stable,
+    uidOf:async()=>reads === 1 ? 456 : 123,
+    async probe(pid) {
+      probes.push(pid);
+      return {kind:'live',startIdentity:`birth-${reads}-${pid}`,pi:pid === 11};
+    },
+  });
+  expect(result).toEqual([{pid:11,birth:'birth-3-11',uid:123,kind:'pi'},{pid:13,birth:'birth-3-13',uid:123,kind:'broker'}]);
+  expect(reads).toBe(4);
+  expect(probes).toEqual([11,11,12,12,11,11,13,13]);
+});
+
+test("candidate inventory refuses three mismatches with only the final bounded PID and kind differences", async () => {
+  let reads = 0;
+  const ports = {
+    async table() {
+      const pid = 10 * ++reads;
+      const changed = reads % 2 ? 'node /fixture/subagent-supervisor.mjs' : 'node /fixture/intercom/broker.mjs';
+      return `1 pi pi\n2 node ${changed} --private\n` + Array.from({length:9},(_,i)=>`${pid+i} pi pi --private\n`).join('');
+    },
+    uidOf:async()=>123, probe:async()=>({kind:'unknown' as const}),
+  };
+  const error:unknown = await processEvidence.readRelevantProcesses(123,ports).catch(reason=>reason);
+  expect(reads).toBe(6);
+  expect(error).toBeInstanceOf(Error);
+  expect(error).toMatchObject({message:'process-table-changed',diagnostics:{
+    added:{count:10,sample:[{pid:2,kind:'broker'},...[60,61,62,63,64,65,66].map(pid=>({pid,kind:'pi'}))]},
+    removed:{count:10,sample:[{pid:2,kind:'supervisor'},...[50,51,52,53,54,55,56].map(pid=>({pid,kind:'pi'}))]},
+  }});
+  expect(JSON.stringify(error)).not.toContain('--private');
+});
+
+test("candidate retries share the first read's deadline and cannot return a late stable table", async () => {
+  let reads = 0;
+  const ports = {
+    table:async()=>++reads === 1 ? '11 pi pi' : '11 node node /fixture/intercom/broker.mjs',
+    uidOf:async()=>123, probe:async()=>({kind:'unknown' as const}),
+    now:()=>reads === 4 ? 2000 : reads ? 1500 : 0,
+  };
+  await expect(processEvidence.readRelevantProcesses(123,ports)).rejects.toThrow('process-table-changed');
+  expect(reads).toBe(4);
+  reads = 0;
+  ports.now = ()=>reads >= 2 ? 2000 : 0;
+  await expect(processEvidence.readRelevantProcesses(123,ports)).rejects.toThrow('process-table-changed');
+  expect(reads).toBe(2);
+});
+
+test("candidate inventory keeps failed probes unknown on a retry", async () => {
+  let reads = 0;
+  const ports = {
+    table:async()=>++reads === 1 ? '11 pi pi' : '12 node node /fixture/subagent-supervisor.mjs',
+    uidOf:async()=>123, probe:async()=>{throw Error('unreadable');},
+  };
+  await expect(processEvidence.readRelevantProcesses(123,ports)).resolves.toEqual([{pid:12,kind:'supervisor',birth:null,uid:null}]);
+  expect(reads).toBe(4);
+});
+
+test("candidate inventory never retries invalid tables", async () => {
+  let reads = 0;
+  await expect(processEvidence.readRelevantProcesses(123,{
+    table:async()=>++reads === 2 ? 'malformed' : '11 pi pi',
+    uidOf:async()=>123, probe:async()=>({kind:'unknown'}),
+  })).rejects.toThrow('process-table-invalid');
+  expect(reads).toBe(2);
+});
+
+test("candidate inventory starts over when a child exits during its probe", async () => {
+  const child = spawn(process.execPath,['-e','process.stdin.resume()','/fixture/subagent-supervisor.mjs']);
+  const closed = once(child,'close');
+  onTestFinished(async()=>{child.stdin.end(); await closed;});
+  await once(child,'spawn');
+  const uid = process.getuid!();
+  let reads = 0;
+  const result = await processEvidence.readRelevantProcesses(uid,{
+    now:()=>0,
+    async table() {
+      reads++;
+      return execFileSync('/bin/ps',['-ww','-p',`${process.pid},${child.pid}`,'-o','pid=,comm=,args='],{encoding:'utf8'});
+    },
+    async probe(pid) {
+      if (pid === child.pid) { child.stdin.end(); await closed; }
+      return {kind:'absent'};
+    },
+    uidOf:async()=>uid,
+  });
+  expect(child.exitCode).toBe(0);
+  expect(reads).toBe(4);
+  expect(result).toEqual([]);
 });
 
 test("lsof holder fields retain their process association", () => {

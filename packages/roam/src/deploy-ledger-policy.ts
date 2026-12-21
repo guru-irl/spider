@@ -12,7 +12,7 @@ export const restarterChannels=['login', 'retry', 'timer', 'target', 'router', '
 export type RestarterChannel=typeof restarterChannels[number];
 export type TriggerPin={id:string;owner:number;definitionSha256:string;action:'inhibit'|'leave'};
 export type RestarterPolicy={channels:Record<RestarterChannel,TriggerPin[]>};
-export type DeployMachinePolicy={native:NativePolicy;platform:'darwin'|'linux';arch:'arm64'|'x64';nodePath:string;restarters:RestarterPolicy;reserveBytes:number;roots:{approved:string[];transcripts:string[];
+export type DeployMachinePolicy={legacy?:import('./deploy-site-producers').LegacyIdentity;native:NativePolicy;platform:'darwin'|'linux';arch:'arm64'|'x64';nodePath:string;restarters:RestarterPolicy;reserveBytes:number;roots:{approved:string[];transcripts:string[];
   formerWriters:{path:string;scope:'worktree'|'repo';project?:string}[];state:string[]};
   managers:DeployManagerPolicy[];shim?:{path:string;sha256:string}};
 export type DeployPolicy={v:2;machines:Record<string,DeployMachinePolicy>};
@@ -43,9 +43,16 @@ export function parseDeployPolicy(bytes:Buffer):DeployPolicy {
     Object.keys(doc.machines).length>0 && Object.keys(doc.machines).length<=256 && bytes.equals(Buffer.from(canonicalJson(doc))));
   for(const [machine,value] of Object.entries(doc.machines)) {
     if (policyObject(value) && !hasRestarterChannels(value.restarters)) throw new MissingRestarterChannels();
-    policyCheck(isMachineId(machine) && policyObject(value) &&
-      (policyKeys(value,'arch,managers,native,nodePath,platform,reserveBytes,restarters,roots') || policyKeys(value,'arch,managers,native,nodePath,platform,reserveBytes,restarters,roots,shim')) &&
+    const fields=policyObject(value) && Object.hasOwn(value,'legacy')?'arch,legacy,managers,native,nodePath,platform,reserveBytes,restarters,roots':'arch,managers,native,nodePath,platform,reserveBytes,restarters,roots';
+    policyCheck(isMachineId(machine) && policyObject(value) && (policyKeys(value,fields) || policyKeys(value,fields+',shim')) &&
       (value.platform==='linux' || value.platform==='darwin') && (value.arch==='x64' || value.arch==='arm64') && policyPath(value.nodePath) && value.nodePath.endsWith('/node') && Number.isSafeInteger(value.reserveBytes) && Number(value.reserveBytes)>0 && policyKeys(value.roots,'approved,formerWriters,state,transcripts'));
+    if(Object.hasOwn(value,'legacy')){
+      const pin=value.legacy;
+      policyCheck(policyKeys(pin,'entrySha256,nodeSha256,nodeVersion,treeSha256,version') &&
+        policyDigest(pin.entrySha256) && policyDigest(pin.nodeSha256) && policyDigest(pin.treeSha256) &&
+        typeof pin.version==='string' && /^\d+\.\d+\.\d+[a-zA-Z0-9.+-]*$/.test(pin.version) &&
+        typeof pin.nodeVersion==='string' && /^v\d+\.\d+\.\d+[a-zA-Z0-9.+-]*$/.test(pin.nodeVersion));
+    }
     const native=value.native,wanted=nativeClosureRelPaths(value.platform,value.arch);
     policyCheck(policyKeys(native,'files,tree') && policyPath(native.tree) && Array.isArray(native.files) &&
       native.files.length===wanted.length && native.files.every((file,i)=>policyKeys(file,'relPath,sha256,size') &&

@@ -1,5 +1,3 @@
-import {readPublishedRecord} from './deploy-publication-record';
-import {nativeClosureRelPaths,hashNativeClosure} from './deploy-v14-native-closure';
 import {createHash} from 'node:crypto';
 import {lstatSync,realpathSync} from 'node:fs';
 import {dirname,join} from 'node:path';
@@ -16,7 +14,7 @@ import {captureLegacyShim} from './deploy-legacy-shim';
 import {privateBytes} from './fleet-observe';
 import {createCoreProbe,createPinnedTerminalKeepClient,pinnedPanes,proveCoreDirectory} from './deploy-inhibit';
 import {registryId} from './deploy-inhibit-compatible';
-import {observeApprovedRoots,observedFile,observeManagerInventory,matchManagerInventory,type ManagerInventoryObservation} from './deploy-site-producers';
+import {draftInstallation,observeApprovedRoots,observedFile,observeManagerInventory,matchManagerInventory,type ManagerInventoryObservation} from './deploy-site-producers';
 import type {DeployMachinePolicy,DeployManagerPolicy,RestarterChannel,RestarterPolicy,TriggerPin} from './deploy-ledger-policy';
 
 const hash=(bytes:Buffer|string)=>createHash('sha256').update(bytes).digest('hex');
@@ -117,11 +115,7 @@ export async function observeDraft(root:string,machine:string):Promise<DeployMac
   observeApprovedRoots([...new Set([...approved,...transcripts])]);
   const {path,sha256}=captureLegacyShim(join(site.agentDir,'extensions/spider.ts'));
   const arch=process.arch;check(arch==='x64' || arch==='arm64');
-  const active=await readPublishedRecord(site),base=dirname(dirname(active.path));
-  const tree=site.role==='hub'?base:join(base,'node_modules/@guru-irl/spider');
-  const native={tree,files:hashNativeClosure(tree,nativeClosureRelPaths(platform,arch))};
-  const again=await readPublishedRecord(site);
-  check(again.path===active.path && again.bytes.equals(active.bytes));
-  return {platform,arch,native,nodePath:realpathSync(process.execPath),managers,restarters,reserveBytes:1024**3,shim:{path,sha256},
+  const nodePath=realpathSync(process.execPath),installation=await draftInstallation(site,nodePath);
+  return {platform,arch,...installation,nodePath,managers,restarters,reserveBytes:1024**3,shim:{path,sha256},
     roots:{approved:[...approved].sort(),transcripts:[...transcripts].sort(),formerWriters:[],state:[]}};
 }

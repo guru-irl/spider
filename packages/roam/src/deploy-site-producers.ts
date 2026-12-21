@@ -1,9 +1,13 @@
+import {homedir} from 'node:os';
+import {nativeClosureRelPaths,hashNativeClosure} from './deploy-v14-native-closure';
+import type {NativePolicy} from './deploy-native-policy';
+import {privateBytes} from './fleet-observe';
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { readApprovedPriorTree } from "./deploy-prior-tree";
-import { readPublishedRecord, type ShimExpectation } from "./deploy-publication-record";
+import { publishedMarkerPath, readPublishedRecord, type ShimExpectation } from "./deploy-publication-record";
 import { captureLegacyShim, inertNotice } from "./deploy-legacy-shim";
 import { canonicalJson, strictFleetJson, type Site } from "./deploy-wire";
 import type { DeployManagerPolicy } from "./deploy-ledger-policy";
@@ -125,9 +129,89 @@ export function observedFile(path:string,limit:number):Buffer {
   } finally {closeSync(fd);}
 }
 
+type Base={node:string;nodeSha256:string;activeCli:string;activeSha256:string};
+export type LegacyIdentity=Pick<StaticInspection,'version'|'nodeVersion'|'nodeSha256'|'entrySha256'> & {treeSha256:string};
+export function legacyIdentity(pin:InstalledPin,inspection:StaticInspection):LegacyIdentity {
+  const {version,nodeVersion,nodeSha256,entrySha256}=inspection;
+  return {version,nodeVersion,nodeSha256,entrySha256,treeSha256:pin.treeSha256};
+}
+
+/** This resolver is only for the old side of a cut. A partial publication is never a v14 tree. */
+export function priorPackage(site:Site):string|undefined {
+  let pkg:string,root:string;
+  if(site.role==='box'){
+    const pointer=strictFleetJson(privateBytes(join(site.root,'roam/active-release.json'),16384));
+    if(typeof pointer!=='string' || !canonicalPath(pointer) || !/\/spider-releases\/[a-f0-9]{64}\/node_modules\/@guru-irl\/spider$/.test(pointer))throw Error('snapshot-installed');
+    pkg=pointer;root=dirname(dirname(dirname(pkg)));
+  }else{
+    if(lstatSync(publishedMarkerPath(site),{throwIfNoEntry:false}))return;
+    pkg=root=join(homedir(),'.local/share/spider');
+  }
+  if(lstatSync(join(root,'.spider-deploy'),{throwIfNoEntry:false}))return;
+  for(const dir of [pkg,root]){
+    const st=lstatSync(dir);
+    if(!st.isDirectory() || st.uid!==process.getuid?.() || st.mode&0o022 || realpathSync(dir)!==dir)throw Error('snapshot-installed');
+  }
+  return pkg;
+}
+function legacyFiles(site:Site,pkg:string){
+  if(priorPackage(site)!==pkg)throw Error('snapshot-installed');
+  const platform=site.role==='box'?'linux':'darwin',paths=nativeClosureRelPaths(platform,process.arch);
+  // npm --prefix can hoist the entire native closure. Never mix two roots.
+  const nested=paths.some(p=>lstatSync(join(pkg,...p.split('/').slice(0,2)),{throwIfNoEntry:false}));
+  const tree=site.role==='box' && !nested?dirname(dirname(dirname(pkg))):pkg;
+  const native={tree,files:hashNativeClosure(tree,paths)};
+  const packageBytes=observedFile(join(pkg,'package.json'),1048576);
+  const cli=observedFile(join(pkg,'dist/roam/cli.mjs'),256*1024*1024);
+  const bundleSha256=hash(observedFile(join(pkg,'dist/extension.js'),256*1024*1024));
+  const identity={packageDir:pkg,packageSha256:hash(packageBytes),entrySha256:hash(cli),bundleSha256,native};
+  return {packageBytes,cli,native,bundleSha256,identity};
+}
+async function inspect(base:Base,run:ProbeRunner,packageBytes:Buffer,cli:Buffer):Promise<StaticInspection>{
+  const entry=base.activeCli;
+  const metadata=strictFleetJson(packageBytes) as {name?:unknown;version?:unknown};
+  if (!metadata || metadata.name!=="@guru-irl/spider" || typeof metadata.version!=="string" ||
+      !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(metadata.version) || hash(cli)!==base.activeSha256 ||
+      hash(observedFile(base.node,256*1024*1024))!==base.nodeSha256) throw Error("snapshot-installed");
+  const reply=await probe(run,[base.node,"--version"],128);
+  if (!reply || reply.code!==0 || !Buffer.isBuffer(reply.stdout) || !Buffer.isBuffer(reply.stderr) || reply.stdout.length>128 || reply.stderr.length ||
+      !/^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?\n$/.test(reply.stdout.toString("utf8"))) throw Error("snapshot-node");
+  if(hash(observedFile(base.node,256*1024*1024))!==base.nodeSha256)throw Error('snapshot-node');
+  return {version:metadata.version,entry,entrySha256:hash(cli),node:base.node,nodeSha256:base.nodeSha256,
+    nodeVersion:reply.stdout.toString("utf8").trimEnd(),exit:reply.code,stdoutSha256:hash(reply.stdout)};
+}
+
+async function observeLegacy(site:Site,pkg:string,base:Base,run:ProbeRunner){
+  if(base.activeCli!==join(pkg,'dist/roam/cli.mjs'))throw Error('snapshot-installed');
+  const {packageBytes,cli,native,bundleSha256,identity}=legacyFiles(site,pkg);
+  const inspection=await inspect(base,run,packageBytes,cli);
+  if(canonicalJson(legacyFiles(site,pkg).identity)!==canonicalJson(identity))throw Error('snapshot-installed');
+  const treeSha256=hash(Buffer.from(canonicalJson({identity,inspection})));
+  const pin:InstalledPin={packageDir:pkg,bundleSha256,treeSha256,legacy:{nativeRoot:native.tree,nativeSha256:hash(Buffer.from(canonicalJson(native)))},
+    handler:{node:base.node,entry:base.activeCli,nodeSha256:base.nodeSha256,entrySha256:base.activeSha256}};
+  return {pin,inspection,native};
+}
+export async function draftInstallation(site:Site,node:string,run?:ProbeRunner):Promise<{native:NativePolicy;legacy?:LegacyIdentity}>{
+  const pkg=priorPackage(site);
+  if(pkg){
+    const activeCli=join(pkg,'dist/roam/cli.mjs'),nodeSha256=hash(observedFile(node,256*1024*1024));
+    const activeSha256=hash(observedFile(activeCli,256*1024*1024));
+    const {pin,inspection,native}=await observeLegacy(site,pkg,{node,nodeSha256,activeCli,activeSha256},run??pinnedNodeVersionRunner(nodeSha256));
+    return {native,legacy:legacyIdentity(pin,inspection)};
+  }
+  const active=await readPublishedRecord(site),root=dirname(dirname(active.path));
+  const tree=site.role==='hub'?root:join(root,'node_modules/@guru-irl/spider');
+  const native={tree,files:hashNativeClosure(tree,nativeClosureRelPaths(site.role==='hub'?'darwin':'linux',process.arch))};
+  const again=await readPublishedRecord(site);
+  if(again.path!==active.path || !again.bytes.equals(active.bytes))throw Error('snapshot-installed');
+  return {native};
+}
+
 /** Read the installed tree and execute only the pinned Node version command. */
-export async function observeInstalled(site:Site,base:{node:string;nodeSha256:string;activeCli:string;activeSha256:string},run:ProbeRunner,expectedShim?:ShimExpectation):Promise<{pin:InstalledPin;inspection:StaticInspection}> {
+export async function observeInstalled(site:Site,base:Base,run:ProbeRunner,expectedShim?:ShimExpectation):Promise<{pin:InstalledPin;inspection:StaticInspection}> {
   if (typeof run!=="function" || !/^[a-f0-9]{64}$/.test(base.nodeSha256) || !/^[a-f0-9]{64}$/.test(base.activeSha256)) throw Error("snapshot-installed");
+  const prior=priorPackage(site);
+  if(prior)return observeLegacy(site,prior,base,run);
   const published=await readPublishedRecord(site,expectedShim),tree=await readApprovedPriorTree(site,expectedShim),recordRoot=dirname(dirname(published.path));
   const packageDir=site.role==="hub" ? recordRoot : join(recordRoot,"node_modules/@guru-irl/spider");
   const entry=join(packageDir,"dist/roam/cli.mjs");
@@ -139,18 +223,11 @@ export async function observeInstalled(site:Site,base:{node:string;nodeSha256:st
     return bytes;
   };
   const packageBytes=file("package.json",1024*1024),cli=file("dist/roam/cli.mjs",256*1024*1024),bundleBytes=file("dist/extension.js",256*1024*1024);
-  const metadata=strictFleetJson(packageBytes) as {name?:unknown;version?:unknown};
-  if (!metadata || metadata.name!=="@guru-irl/spider" || typeof metadata.version!=="string" ||
-      !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(metadata.version) || hash(cli)!==base.activeSha256 ||
-      hash(observedFile(base.node,256*1024*1024))!==base.nodeSha256) throw Error("snapshot-installed");
-  const reply=await probe(run,[base.node,"--version"],128);
-  if (!reply || reply.code!==0 || !Buffer.isBuffer(reply.stdout) || !Buffer.isBuffer(reply.stderr) || reply.stdout.length>128 || reply.stderr.length ||
-      !/^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?\n$/.test(reply.stdout.toString("utf8"))) throw Error("snapshot-node");
-  if (hash(observedFile(base.node,256*1024*1024))!==base.nodeSha256 || !(await readApprovedPriorTree(site,expectedShim)).equals(tree)) throw Error("snapshot-installed");
+  const inspection=await inspect(base,run,packageBytes,cli);
+  if (!(await readApprovedPriorTree(site,expectedShim)).equals(tree)) throw Error("snapshot-installed");
   const pin:InstalledPin={packageDir,treeSha256:hash(tree),archiveSha256:published.sha,bundleSha256:hash(bundleBytes),publishedSha256:hash(published.bytes),
     handler:{node:base.node,entry,nodeSha256:base.nodeSha256,entrySha256:hash(cli)}};
-  return {pin,inspection:{version:metadata.version,entry,entrySha256:hash(cli),node:base.node,nodeSha256:base.nodeSha256,
-    nodeVersion:reply.stdout.toString("utf8").trimEnd(),exit:reply.code,stdoutSha256:hash(reply.stdout)}};
+  return {pin,inspection};
 }
 
 function replaceExactlyOnce(value:string,from:string,to:string):string {
@@ -163,6 +240,13 @@ function replaceExactlyOnce(value:string,from:string,to:string):string {
 export async function observeShimMode(site:Site,pin:InstalledPin,loader:string,approved?:{path:string;sha256:string},run?:string):Promise<ShimEvidence> {
   const observed=captureLegacyShim(loader);
   const expectedShim:ShimExpectation=run && observed.bytes.equals(inertNotice(run))?{mode:"inert",run}:{mode:"active"};
+  if(pin.legacy){
+    const pkg=priorPackage(site),again=captureLegacyShim(loader);
+    if(pkg!==pin.packageDir || !approved || approved.path!==loader || approved.sha256!==observed.sha256 ||
+        observed.dev!==again.dev || observed.ino!==again.ino || observed.mode!==again.mode || observed.sha256!==again.sha256 ||
+        expectedShim.mode==='active' && !observed.bytes.toString().split('\n').includes(`  const bundle = ${JSON.stringify(join(pkg,'dist/extension.js'))};`))throw Error('snapshot-shim');
+    return {mode:expectedShim.mode,path:loader,dev:observed.dev,ino:observed.ino,fileMode:observed.mode,sha256:observed.sha256};
+  }
   const published=await readPublishedRecord(site,expectedShim),root=dirname(dirname(published.path));
   const packageDir=site.role==="hub" ? root : join(root,"node_modules/@guru-irl/spider");
   const tree=await readApprovedPriorTree(site,expectedShim);

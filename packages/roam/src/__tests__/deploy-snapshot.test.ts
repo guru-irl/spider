@@ -516,6 +516,7 @@ test("the reader pins the same session digest as preflight, including the launch
     definitionSha256:createHash("sha256").update(text).digest("hex")}]);
   expect((await snapshot.captureSnapshot(site,{run,core,controller:hub},boot)).jobs[0].path).toBe("/bin:/usr/bin");
   write(loader,inertNotice(run).toString());
+  write(publication.publishedMarkerPath(site),"{}",0o600);
   const read=vi.spyOn(publication,"readPublishedRecord").mockResolvedValue({path:join(root,"pkg/.spider-deploy/published.json"),sha,manifestSha256:sha,bytes:Buffer.alloc(0)});
   expect((await snapshot.captureSnapshot(site,{run,core,controller:hub},boot)).activeCli).toBe(facts.activeCli);
   expect(read).toHaveBeenCalledWith(site,{mode:"inert",run});

@@ -1,3 +1,5 @@
+import {nativeClosureRelPaths} from '../deploy-v14-native-closure';
+import {readPublishedRecord} from '../deploy-publication-record';
 import {nativeFixture} from './deploy-native-fixture';
 import {idleRestarters} from './deploy-restarter-fixture';
 import {fixtureBuild} from "./deploy-fakes";
@@ -81,7 +83,7 @@ test("collector records the selected root scope and the observed identities",({o
   expect(result.rootIdentities).toEqual([{path:dir,dev:String(st.dev),ino:String(st.ino)}]);
 });
 
-function installedFixture({onTestFinished}:TestContext,lookalike=false,inside=false,version="1.2.3") {
+function installedFixture({onTestFinished}:TestContext,lookalike=false,inside=false,version="1.2.3",legacy=false) {
   const root=mkdtempSync(join(tmpdir(),"producer-install-")),archive="a".repeat(64),run="00000000-0000-4000-8000-000000000001";
   const release=join(root,"runtime/spider-releases",archive),pkg=join(release,"node_modules/@guru-irl/spider"),node=join(root,"node");
   const site={root,agentDir:join(root,"agent"),runDir:join(root,"roam/deploy/runs"),machine,role:"box" as const};
@@ -108,11 +110,51 @@ function installedFixture({onTestFinished}:TestContext,lookalike=false,inside=fa
   const inventory:unknown[]=[],platforms=JSON.stringify({version:1,archiveSha256:archive,manifestSha256,lockSha256:sha(Buffer.from("lock")),
     platforms:[{os:"linux",arch:process.arch,archiveSha256:archive,lockSha256:sha(Buffer.from("lock")),inventorySha256:sha(Buffer.from(JSON.stringify(inventory))),inventory}]});
   const record=canonicalJson({version:1,run,archiveSha256:archive,manifestSha256,manifest,platformsSha256:sha(Buffer.from(platforms)),platforms,approvalSha256:"f".repeat(64)});
-  const meta=join(release,".spider-deploy");put(join(meta,"published.json"),record,0o400);chmodSync(meta,0o500);
-  onTestFinished(()=>{chmodSync(meta,0o700);rmSync(root,{recursive:true,force:true});});
+  const meta=join(release,".spider-deploy");
+  if(!legacy){put(join(meta,"published.json"),record,0o400);chmodSync(meta,0o500);}
+  onTestFinished(()=>{if(!legacy)chmodSync(meta,0o700);rmSync(root,{recursive:true,force:true});});
   if (!inside) put(loader,active);
   return {site,pkg,node,archive,record,loader,active,build,base:{node,nodeSha256:sha(Buffer.from("fake node")),activeCli:join(pkg,"dist/roam/cli.mjs"),activeSha256:sha(Buffer.from("cli"))}};
 }
+
+test.for(['hub','box'] as const)('draft and snapshot pin the v14 %s without a new publication record',async (role,ctx)=>{
+  const f=installedFixture(ctx,false,false,'1.2.3',true),site={...f.site,role};
+  const platform=role==='hub'?'darwin':'linux',home=realpathSync(site.root);
+  const installed=role==='hub'?join(home,'.local/share/spider'):f.pkg;
+  if(role==='hub'){
+    vi.stubEnv('HOME',home);ctx.onTestFinished(()=>{vi.unstubAllEnvs();});
+    mkdirSync(dirname(installed),{mode:0o700,recursive:true});renameSync(f.pkg,installed);
+    writeFileSync(f.loader,extensionShim(join(installed,'dist/extension.js')));
+  }
+  const tree=role==='hub'?installed:dirname(dirname(dirname(installed)));
+  const paths=nativeClosureRelPaths(platform,process.arch);
+  for(const path of paths){const file=join(tree,path);mkdirSync(dirname(file),{mode:0o700,recursive:true});writeFileSync(file,path,{mode:0o600});}
+  const run=async(argv:readonly string[],timeout:number)=>{
+    expect(argv).toEqual([f.node,'--version']);expect(timeout).toBeLessThanOrEqual(15000);
+    return {code:0,stdout:Buffer.from('v22.19.0\n'),stderr:Buffer.alloc(0)};
+  };
+  const base={...f.base,activeCli:join(installed,'dist/roam/cli.mjs')};
+  const draft=await producers.draftInstallation(site,f.node,run);
+  const section={...draft,platform,arch:process.arch,nodePath:f.node,restarters:idleRestarters(),reserveBytes:1,
+    roots:{approved:[home],transcripts:[],formerWriters:[],state:[]},
+    managers:[{kind:role==='hub'?'launchd':'systemd',id:role==='hub'?'com.spider.roam.hub':'spider-roam-supervisor.service',owner:501,
+      route:{coreId:'core',socket:join(home,'core.sock')}}]};
+  expect(parseDeployPolicy(Buffer.from(canonicalJson({v:2,machines:{[machine]:section}}))).machines[machine]).toEqual(section);
+  expect(draft.native.tree).toBe(tree);
+  expect(draft.native.files.map(f=>f.relPath)).toEqual(paths);
+  expect(draft.legacy).toMatchObject({version:'1.2.3',nodeVersion:'v22.19.0',entrySha256:base.activeSha256,nodeSha256:base.nodeSha256});
+  const {pin}=await producers.observeInstalled(site,base,run);
+  expect(pin).toMatchObject({packageDir:installed,treeSha256:draft.legacy!.treeSha256});
+  expect(pin).not.toHaveProperty('publishedSha256');
+  const approved={path:f.loader,sha256:sha(readFileSync(f.loader))};
+  await expect(producers.observeShimMode(site,pin,f.loader,approved)).resolves.toMatchObject({mode:'active'});
+  await expect(readPublishedRecord(site)).rejects.toThrow();
+  await expect(producers.observeInstalled(site,{...base,activeSha256:'0'.repeat(64)},run)).rejects.toThrow();
+  writeFileSync(join(tree,paths[0]),'changed');
+  expect((await producers.observeInstalled(site,base,run)).pin.treeSha256).not.toBe(pin.treeSha256);
+  mkdirSync(join(tree,'.spider-deploy'),{mode:0o700});
+  await expect(producers.observeInstalled(site,base,run)).rejects.toThrow();
+});
 
 test("installed tree pin and static inspection use the same verified prior tree",async ctx=>{
   const f=installedFixture(ctx);

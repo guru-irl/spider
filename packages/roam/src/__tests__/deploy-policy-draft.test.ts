@@ -1,4 +1,3 @@
-import * as published from '../deploy-publication-record';
 import {nativeClosureRelPaths} from '../deploy-v14-native-closure';
 import {nativeFixture,writeNativeFixture} from './deploy-native-fixture';
 import {canonicalJson} from '../deploy-wire';
@@ -72,9 +71,14 @@ it('drafts from native definition bytes, private terminal evidence and bounded r
   vi.stubEnv('SPIDER_GLOBAL_ROOT',root);
   mkdirSync(join(agentDirectory,'extensions'),{recursive:true,mode:0o700});
   mkdirSync(join(agentDirectory,'sessions'));
-  const tree=join(root,'node_modules/@guru-irl/spider');
+  const tree=join(root,'spider-releases','a'.repeat(64),'node_modules/@guru-irl/spider');
+  mkdirSync(join(root,'roam'),{mode:0o700});
+  mkdirSync(join(tree,'dist/roam'),{recursive:true,mode:0o700});
+  writeFileSync(join(root,'roam/active-release.json'),JSON.stringify(tree),{mode:0o600});
+  writeFileSync(join(tree,'package.json'),JSON.stringify({name:'@guru-irl/spider',version:'1.2.3'}),{mode:0o600});
+  writeFileSync(join(tree,'dist/roam/cli.mjs'),'cli',{mode:0o600});
+  writeFileSync(join(tree,'dist/extension.js'),'extension',{mode:0o600});
   const nativePolicy=writeNativeFixture(tree,nativeClosureRelPaths('linux',process.arch));
-  vi.spyOn(published,'readPublishedRecord').mockResolvedValue({path:join(root,'record','active.json'),sha:'a'.repeat(64),manifestSha256:'b'.repeat(64),bytes:Buffer.from('old')});
   const label='spider-roam-supervisor-v0.service',file=join(root,'draft.json');
   writeFileSync(join(root,label),'[Service]\nRestart=on-failure\n',{mode:0o600});
   writeFileSync(join(root,'.profile'),'# startup\n',{mode:0o600});
@@ -99,6 +103,7 @@ it('drafts from native definition bytes, private terminal evidence and bounded r
   const out=vi.fn(),err=vi.fn();
   expect(await main(['roam','deploy-policy','draft','--machine',id,'--out',file],{out,err}),JSON.stringify(err.mock.calls)).toBe(0);
   const section=parseDeployPolicy(readFileSync(file)).machines[id];
+  expect(section.legacy).toMatchObject({version:'1.2.3',nodeVersion:process.version});
   expect(section.native).toEqual(nativePolicy);
   expect(section.native.files.some(row=>row.relPath.endsWith('better_sqlite3.node'))).toBe(true);
   expect(section.native.files.some(row=>row.relPath.endsWith('vec0.so'))).toBe(true);

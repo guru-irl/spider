@@ -276,7 +276,7 @@ async function runSnapshotJob(site:Site,args:readonly string[],stdin:Buffer,io:I
     const observed=await observeInstalled(site,{node:q.stage.node.path,nodeSha256:q.stage.node.sha256,activeCli:captured.activeCli,activeSha256:captured.activeSha256},
       pinnedNodeVersionRunner(q.stage.node.sha256),captured.loaderSha256===hash(inertNotice(q.run))?{mode:"inert",run:q.run}:{mode:"active"});
     collecting='snapshot-native';
-    checkNativePolicy(section.native,observed.pin.packageDir,section.platform,section.arch,site.machine);
+    checkNativePolicy(section.native,observed.pin.legacy?.nativeRoot??observed.pin.packageDir,section.platform,section.arch,site.machine);
     collecting='snapshot-shim';
     const shim=await observeShimMode(site,observed.pin,captured.loader,section.shim,q.run);
     collecting='snapshot-writer';

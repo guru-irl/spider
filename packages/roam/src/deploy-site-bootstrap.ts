@@ -42,7 +42,7 @@ export function siteBootstrap(record:RetainedSite,site:Site,source:LedgerSources
   const syncHelper=join(stage,sync.file);
   const helper=()=>approvedHelper(stage,manifest,approval.manifestSha256);
   function checkSync(){
-    checkNativePolicy(snapshot.native,install.packageDir,sync.platform,sync.arch,site.machine);
+    checkNativePolicy(snapshot.native,install.legacy?.nativeRoot??install.packageDir,sync.platform,sync.arch,site.machine);
     requireSite(sync.platform===process.platform && sync.arch===process.arch && sync.nodePath===realpathSync(process.execPath) &&
       sync.nodePath===snapshot.staticInspection.node && install.handler.nodeSha256===snapshot.staticInspection.nodeSha256 &&
       sha(installedBytes(syncHelper))===sync.sha256,'sync-helper');
@@ -164,7 +164,7 @@ export function siteBootstrap(record:RetainedSite,site:Site,source:LedgerSources
       row.tree===cut.old[row.machine] && record.scope.cohort.some(m=>m.id===row.machine && m.core===row.core) &&
       (row.machine!==site.machine || row.handler===install.handler.entrySha256 && row.tree===observed.treeSha256)),'sync-fleet');
     const grant=provisionSyncHelper({stage,machine:site.machine,cohort:approved.machines,helpers:cut.helper,manifest,
-      manifestSha256:approval.manifestSha256,helperManifestSha256:cut.helperManifestSha256,packageDir:install.packageDir,
+      manifestSha256:approval.manifestSha256,helperManifestSha256:cut.helperManifestSha256,packageDir:install.legacy?.nativeRoot??install.packageDir,
       nodeSha256:install.handler.nodeSha256,native:snapshot.native,installedBuilds});
     await record.current();return grant;
   }

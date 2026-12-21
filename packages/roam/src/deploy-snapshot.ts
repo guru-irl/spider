@@ -35,7 +35,7 @@ import { artifactPath, snapshotAction, parseSnapshot, parseReceipt, type WireRec
 import { snapshotLimit, validSnapshots, type SnapshotMap, type SnapshotRef } from "./deploy-snapshot-map";
 import { checkEnrollmentFacts, type EnrollmentFacts } from "./deploy-snapshot-facts";
 import { parseDeployPolicy, type DeployMachinePolicy } from "./deploy-ledger-policy";
-import { matchManagerInventory } from "./deploy-site-producers";
+import { matchManagerInventory, legacyIdentity, priorPackage } from "./deploy-site-producers";
 export { snapshotLimit, validSnapshots, type SnapshotMap, type SnapshotRef } from "./deploy-snapshot-map";
 const hash=(bytes:Buffer|string)=>createHash("sha256").update(bytes).digest("hex");
 const keys=(v:unknown,names:string):v is Record<string,unknown>=>!!v && typeof v==="object" && !Array.isArray(v) && Object.keys(v).sort().join()===names;
@@ -187,9 +187,13 @@ export async function captureSnapshot(site:Site,q:Pick<SnapshotRequest,"core"|"c
   const loader=join(site.agentDir,"extensions/spider.ts"), shim=installed(loader,snapshotLimit);
   let bundle:unknown;
   if (shim.equals(inertNotice(q.run))) {
-    const record=await readPublishedRecord(site,{mode:"inert",run:q.run});
-    const root=dirname(dirname(record.path));
-    bundle=join(root,site.role==="hub"?"":"node_modules/@guru-irl/spider","dist/extension.js");
+    const prior=priorPackage(site);
+    if(prior)bundle=join(prior,"dist/extension.js");
+    else {
+      const record=await readPublishedRecord(site,{mode:"inert",run:q.run});
+      const root=dirname(dirname(record.path));
+      bundle=join(root,site.role==="hub"?"":"node_modules/@guru-irl/spider","dist/extension.js");
+    }
   } else {
     const lines=new TextDecoder("utf-8",{fatal:true}).decode(shim).split("\n");
     if (lines[0]!=="// spider STABLE shim, generated from scripts/extension-shim.mjs.") throw Error("snapshot-loader");
@@ -273,7 +277,11 @@ export function checkObservedPolicy(f:Partial<SiteMeasures>,section:DeployMachin
   const roots={roots:section.roots.approved,transcriptRoots:section.roots.transcripts,formerWriters:section.roots.formerWriters,state:section.roots.state};
   if (canonicalJson(f.roots)!==canonicalJson(roots)) throw Error('snapshot-roots');
   if (canonicalJson(section.restarters)!==canonicalJson((f as SnapshotFacts).restarters)) throw Error('snapshot-restarters');
-  if(section.native.tree!==f.installed.packageDir)throw Error('snapshot-native');
+  const legacy=f.installed.legacy;
+  if(section.native.tree!==(legacy?.nativeRoot??f.installed.packageDir) ||
+      legacy && hash(canonicalJson(section.native))!==legacy.nativeSha256)throw Error('snapshot-native');
+  if(legacy ? !section.legacy || canonicalJson(legacyIdentity(f.installed,f.staticInspection))!==canonicalJson(section.legacy) : section.legacy)
+    throw Error('snapshot-installed');
   const {managerInventory}=f;
   if (!matchManagerInventory(section.managers,managerInventory) || f.jobs.some(job=>{
     const unit=managerInventory.units.find(row=>row.id===job.label);

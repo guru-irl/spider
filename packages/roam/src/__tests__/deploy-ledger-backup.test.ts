@@ -342,6 +342,7 @@ it('sync reads the exact A copies, never a replacement file or the live catalog'
   const copies=verifiedSyncCopies(f.site,ref);
   expect(copies.catalog).not.toBe(catalog);
   expect(copies.journal).not.toBe(journal);
+  expect([...copies.stores].sort()).toEqual([copies.catalog,copies.journal].sort());
   expect(readFileSync(copies.catalog)).toEqual(readFileSync(catalog));
   expect(readFileSync(copies.journal)).toEqual(readFileSync(journal));
   expect(copies.configSha256).toBe(hash(Buffer.from('{}')));

@@ -1,4 +1,4 @@
-import { readPinnedStatuses, readPinnedStreams, checkPinnedCohort, checkPinnedHandler, runPinnedSync } from "../deploy-sync-process";
+import { readPinnedReadiness, readPinnedStatuses, readPinnedStreams, checkPinnedCohort, checkPinnedHandler, runPinnedSync } from "../deploy-sync-process";
 import {provisionSyncHelper} from '../deploy-sync-provision';
 import Database from "better-sqlite3";
 import { getLoadablePath } from "sqlite-vec";
@@ -643,6 +643,19 @@ it('provisions the shared helper with the installed policy, not a bundled native
   expect(status()).toEqual([{machine:PEER,lastSyncAt:115,connected:true,backlog:0,observedAt:expect.any(Number)}]);
   expect(readFileSync(store)).toEqual(before);
   const change=(sql:string,...values:unknown[])=>{const copy=new Database(store);try{copy.prepare(sql).run(...values);}finally{copy.close();}};
+  const journal=join(root,'private-journal.db'),operations=new Database(journal);
+  operations.exec(`CREATE TABLE roam_operations(operation_id TEXT,kind TEXT,result_json TEXT,completed_at INTEGER);
+    CREATE TABLE roam_operation_actions(operation_id TEXT,result_json TEXT);
+    CREATE TABLE freeze_journal(state TEXT);`);
+  chmodSync(journal,0o600);
+  const ready=()=>readPinnedReadiness(local,[store],journal);
+  try {
+    expect(ready()).toEqual({keys:['global'],pending:{map:0,operation:0,move:0}});
+    change('INSERT INTO roam_cursors VALUES (?,?,?)','','spider-local:mapping-intent:["a",{}]',0);
+    operations.exec(`INSERT INTO roam_operations VALUES ('x','move',NULL,NULL);INSERT INTO freeze_journal VALUES ('frozen')`);
+    expect(ready()).toEqual({keys:['global'],pending:{map:1,operation:1,move:2}});
+    operations.exec('DROP TABLE roam_operations');expect(ready).toThrow();
+  } finally {operations.close();}
   change('INSERT INTO roam_changes VALUES (?)',1);
   expect(status()[0].backlog).toBe(1);
   for(const row of [{...cached,observedAt:90},{...cached,connected:false},{...cached,lastSyncAt:130},{...cached,cursors:[]},

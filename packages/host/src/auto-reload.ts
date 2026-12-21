@@ -443,12 +443,16 @@ export function registerAutoReload(
       const issued = generation;
       let executing = false;
       try {
-        await withDeployAdmission(paths.globalRoot, async () => {
+        const started = await withDeployAdmission(paths.globalRoot, async () => {
           if (issued !== generation) { refused(); return; }
           if (readPauseGeneration(paths.globalRoot) !== issuedPause || !admitDeploy(paths.globalRoot, 'work')) { invalidateForPause(); refused(); return; }
           executing = true;
-          await executeReload(args, ctx);
+          // Start under admission, but let the new extension reacquire it.
+          const completion = executeReload(args, ctx);
+          void completion.catch(() => {}); // May reject before lock cleanup finishes.
+          return { completion };
         });
+        await started?.completion;
       } catch (error) {
         if (executing) throw error;
         if (issued === generation) invalidateForPause();

@@ -8,7 +8,7 @@ import {fixtureBuild} from './deploy-fakes';
 import {runDeploy} from '../deploy-cli';
 import * as records from '../fleet-record';
 import {migrationJournal,replayMigration,type MigrationLog,type MigrationSpec} from '../fleet-migration';
-import * as reader from '../deploy-hub-reader';
+import * as reader from '../deploy-worker-evidence';
 import {actionId,canonicalJson,encodeRequest,type Site} from '../deploy-wire';
 const id=(n:number)=>`00000000-0000-4000-8000-${String(n).padStart(12,'0')}`;
 const hash=(value:unknown)=>createHash('sha256').update(canonicalJson(value)).digest('hex');
@@ -77,7 +77,7 @@ test('replays the delivered head on a peer without opening the hub, and refuses 
   const request=encodeRequest({...effect,version:1,run,parent:run,ordinal:0,revision:1,intentAt:1001,verb:'preflight',role:'act',nonce,
     specSha256,workerSha256:workers[m],inputsSha256:digest,input:{name:'spec.json',bytes:Buffer.byteLength(canonicalJson(spec)),sha256:specSha256}});
   mkdirSync(join(dir,'outbox'),{mode:0o700});writeFileSync(join(dir,'outbox',`${action}.json`),request,{mode:0o600});
-  expect(()=>reader.workerEvidence(source,target,log)).toThrow('transition-invalid');
+  expect(()=>reader.workerEvidence(source,target,log)).toThrow('record-invalid');
   writeFileSync(join(dir,`${action}.revoked`),request,{mode:0o600});
   const verified=reader.workerEvidence(source,target,log);
   const approved={spec,documents:{}},body={seq:0,prev:null,approvedSha256:hash(approved),log,documents:{'journal-evidence':verified}};
@@ -88,10 +88,10 @@ test('replays the delivered head on a peer without opening the hub, and refuses 
   const ports=reader.workerPorts(target,run,head);
   expect(replayMigration(log,spec,ports).targets[1].history[0].result?.kind).toBe('unpublished');
   const changed=structuredClone(log);changed.journal[1].at++;
-  expect(()=>replayMigration(changed,spec,ports)).toThrow('transition-invalid');
+  expect(()=>replayMigration(changed,spec,ports)).toThrow('record-invalid');
   expect(ports.confirmedRevocations!(spec,{revision:1,at:1000,sites:[{machine:m,pause:action,generation:2}]})).toEqual([]);
   expect(()=>reader.workerPorts(target,run,digest)).toThrow('head-mismatch');
   const file=join(target.runDir,run,action,'act','started.json');mkdirSync(join(target.runDir,run,action,'act'),{recursive:true,mode:0o700});
   writeFileSync(file,'{}',{mode:0o600});
-  expect(()=>replayMigration(log,spec,ports)).toThrow('transition-invalid');
+  expect(()=>replayMigration(log,spec,ports)).toThrow('record-invalid');
 });

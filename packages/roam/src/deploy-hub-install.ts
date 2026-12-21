@@ -1,3 +1,4 @@
+import {workerEvidence,workerPorts} from './deploy-worker-evidence';
 import {physicalScan} from './deploy-ledger-observe';
 import {retainedSelection,snapshotDocuments,type CurrentDocuments} from './deploy-hub-enrollment';
 import {localChildProbe} from './deploy-action';
@@ -29,7 +30,7 @@ export type HubJoin={
     conversion(owner:OwnerDeployment,trial:TrialHeader&ComposedTrial,channel:HubChannel):Promise<Omit<import('./deploy-ledger-conversion').ConversionIO,'observe'|'verifyBackupSet'|'verifyRetired'|'ready'> & {ready:Omit<import('./deploy-ledger').ReadyPorts,'activateLoaders'>}>;
   };
   /** Each new worker process independently opens its enrolled local authority. */
-  site(site:Site,run:string):SiteBindings;
+  site(site:Site,run:string):Omit<SiteBindings,'ports'>;
   currentDocuments:CurrentDocuments;
   plugin(owner:OwnerDeployment,trial:TrialHeader&ComposedTrial):Promise<Omit<JournalTrialPorts,'preparation'> & {
     preparation:Omit<JournalTrialPorts['preparation'],'verifyPins'>;
@@ -57,7 +58,7 @@ export function installHubJoin(ports:HubJoin|HubStartup):void {
 }
 export function installedJobSource(site:Site,run:string):TrialJobSource {
   if (!joined) throw Error('trial-site-bindings-missing');
-  return boundJobSource(site,run,joined.site(site,run));
+  return boundJobSource(site,run,{...joined.site(site,run),ports:workerPorts});
 }
 export function boundJobSource(site:Site,run:string,bindings:SiteBindings):ReturnType<typeof trialJobSource> {
   const log=strictFleetJson(privateBytes(join(site.runDir,run,'site/log.json'),8*1048576)) as {digest:string};
@@ -110,7 +111,12 @@ export function hubOwner(root:string,ports:HubJoin):TrialOwnerIO {
     async bindings(owner,header) {
       const {spec,facts}=header,hub=owner.sites.get(spec.hub)?.ctx.site;
       requireHub(hub && hub.root===root && spec.stages && spec.snapshots && facts,'owner-authority');
-      documents=snapshotDocuments(root,owner,header,ports.currentDocuments);
+      documents=snapshotDocuments(root,owner,header,async(site,log)=>{
+        const proof=workerEvidence(hub,site,log);
+        const extra=await ports.currentDocuments(site,structuredClone(log));
+        requireHub(!Object.hasOwn(extra,'journal-evidence'),'delivery-conflict');
+        return {...extra,'journal-evidence':proof};
+      });
       const connected=hubChannel(owner,spec,facts,documents);
       channel=connected;
       return {...physicalBindings(connected,spec,hub,async()=>{

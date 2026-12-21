@@ -40,7 +40,7 @@ type Preparation=Omit<TrialWorkerIO['preparation'],'approvedScope'|'cold'|'readI
 export type SiteBindings={
   publishedReadiness?(record:RetainedSite,installAction:string):Promise<SiteReadiness>;
   apply?(record:RetainedSite):NonNullable<TrialWorkerIO['apply']>['phases'];
-  ports(site:Site,run:string):MigrationPorts;
+  ports(site:Site,run:string,head:string):MigrationPorts;
   probe:ProbeIO;launch:LaunchIO;
   preparation(record:RetainedSite):{preparation:Preparation;pins:TrialWorkerIO['pins']};
   barrier(state:MigrationState):Promise<readonly Pin[]>;
@@ -51,7 +51,7 @@ function physicalSources(record:RetainedSite){
   return siteSources(record,siteTriggers(record,manager),manager);
 }
 async function physicalGrant(local:Site,run:string,expectedHead:string,bindings:SiteBindings,mode:'trial'|'apply'):Promise<{grant:TrialGrant;record:RetainedSite;site:Site;legacy:ReturnType<typeof siteBootstrap>}>{
-  const record=await retainedSite(local,run,{expectedHead,ports:bindings.ports(local,run)},'work',mode);
+  const record=await retainedSite(local,run,{expectedHead,ports:bindings.ports(local,run,expectedHead)},'work',mode);
   const {state,current,discovery,approved,raw,ports,scope,sessions:enrolled,writers:authority}=record;
   const sources=physicalSources(record),site={...local,[ledgerSources]:sources};
   const basis=await preStopScope(record);
@@ -198,12 +198,12 @@ export function siteHandlers(bindings:SiteBindings):Omit<TrialHandlers,'deliver'
       const output=await work(ctx,worker);await ctx.record.current();return output;
     });
   }
-  const retained=(site:Site,q:TrialRequest,head:string)=>retainedSite(site,q.run,{expectedHead:head,ports:bindings.ports(site,q.run)});
+  const retained=(site:Site,q:TrialRequest,head:string)=>retainedSite(site,q.run,{expectedHead:head,ports:bindings.ports(site,q.run,head)});
   const confirmNoChange=noChangeHandler(bindings.ports);
   return {
     confirmNoChange,
     async activate(site,q,input){
-      const record=await retainedSite(site,q.run,{expectedHead:input.head,ports:bindings.ports(site,q.run)},'work','apply');
+      const record=await retainedSite(site,q.run,{expectedHead:input.head,ports:bindings.ports(site,q.run,input.head)},'work','apply');
       const target={...site,[ledgerSources]:physicalSources(record)};
       const from={run:q.run,action:q.action,slot:q.slot};
       const artifact=await activateMigrationShim(record,q,input.root,async(publication,action)=>{
@@ -223,7 +223,7 @@ export function siteHandlers(bindings:SiteBindings):Omit<TrialHandlers,'deliver'
     async revoke(site,q,input){
       if(input.unchanged)await confirmNoChange(site,q.run,{head:input.head,action:input.unchanged});
       else {
-        const record=await retainedSite(site,q.run,{expectedHead:input.head,ports:bindings.ports(site,q.run)},'revoke');
+        const record=await retainedSite(site,q.run,{expectedHead:input.head,ports:bindings.ports(site,q.run,input.head)},'revoke');
         await preStopScope(record);
         await revokeSitePermits(record.state,site);await record.current();
       }
@@ -260,13 +260,13 @@ export function applyJobSource(bindings:SiteBindings,expectedHead:string):Return
       });
     },
     async roster(site,q,input){
-      const record=await retainedSite(site,q.run,{expectedHead:input.head,ports:bindings.ports(site,q.run)},'work','apply');
+      const record=await retainedSite(site,q.run,{expectedHead:input.head,ports:bindings.ports(site,q.run,input.head)},'work','apply');
       return {sessions:readApplyRoster(record.state,site).roster.sessions};
     },
     async revoke(site,q,input){
       if(input.unchanged)await confirmNoChange(site,q.run,{head:input.head,action:input.unchanged});
       else {
-        const record=await retainedSite(site,q.run,{expectedHead:input.head,ports:bindings.ports(site,q.run)},'revoke','apply');
+        const record=await retainedSite(site,q.run,{expectedHead:input.head,ports:bindings.ports(site,q.run,input.head)},'revoke','apply');
         await preStopScope(record);await revokeSitePermits(record.state,site,'apply');await record.current();
       }
       return {revoked:true};

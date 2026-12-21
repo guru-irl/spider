@@ -739,6 +739,20 @@ it.each(['trial','apply'] as const)('restores a %s site after a settled failed s
   expect(await readAdmission(site.root)).toMatchObject({mode:'normal'});
 });
 
+it.each(['program','record'] as const)('refuses a substituted stopped terminal %s before resuming services',async change=>{
+  const f=await fixture('partial','trial',hub),state=f.replay(),rows=f.documents.sessions as Session[];
+  const root=state.roots.find(r=>r.intent.target===hub && r.intent.step==='restore')!.intent.action;
+  const simulation=await configurePartialRecovery(f);
+  await f.handlers.revoke(f.site,f.q('revoke'),{head:f.head});
+  const {pin}=stoppedCensus(state,f.site,rows[0]);
+  const file=change==='program'?join(f.site.root,'pi'):join(f.site.runDir,run,`terminal-${pin.launchSha256}.json`);
+  writeFileSync(file,'substitution');
+  await expect(f.handlers.settle(f.site,f.q('settle'),{head:f.head,root})).rejects.toThrow('trial-launch-stale');
+  expect(simulation.servicesRestored()).toBe(false);
+  expect(simulation.launches).toEqual([]);
+  expect(await readAdmission(f.site.root)).toMatchObject({mode:'closed'});
+});
+
 it.each(['trial','apply'] as const)('recovers a receipt-backed partial %s roster through the retained actor and replays without another launch',async mode=>{
   const f=await fixture('partial',mode,hub);
   const rows=f.documents.sessions as import('../deploy-wire').Session[];

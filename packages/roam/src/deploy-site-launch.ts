@@ -6,11 +6,12 @@ import {dirname,join} from 'node:path';
 import {lstatSync} from 'node:fs';
 import {localBootId} from '@spider/herdr/sessions/id-lock';
 import {processStartIdentity} from '@spider/herdr/jobs/handoff';
-import {artifactPath,canonicalJson,encodeReceipt,encodeRequest,parseReceipt,parseRequest,strictFleetJson,type Artifact,type Request,type Site} from './deploy-wire';
+import {artifactPath,canonicalJson,encodeReceipt,encodeRequest,parseReceipt,strictFleetJson,type Artifact,type Request,type Site} from './deploy-wire';
 import {privateBytes,privateDirectory,publishEvidence} from './fleet-observe';
 import {readAdmission,revokePermits,setAdmission} from './deploy-admission';
 import {holdReceipt,successReceipt} from './deploy-action';
 import {readMigrationRoster} from './deploy-ledger-site-evidence';
+import {recoveryGrant} from './deploy-recovery-grants';
 import {recoveryRoster} from './deploy-recovery-roster';
 import {stoppedCensus} from './deploy-recovery-census';
 import type {TrialActorIO,RestoreOperation} from './deploy-ledger-restore';
@@ -35,7 +36,6 @@ import {setTimeout as delay} from 'node:timers/promises';
 const encode=(value:unknown)=>Buffer.from(canonicalJson(value));
 const same=(a:unknown,b:unknown)=>canonicalJson(a)===canonicalJson(b);
 type Root=MigrationState['roots'][number];
-export type SiteLaunchGrant={root:string;request:Request;inputs:unknown;closed?:Pin['ref']};
 export function reserveLaunch(site:Site,q:Request,spec:Buffer,inputs:Buffer):void{
   const bytes=encodeRequest(q),birth=processStartIdentity(process.pid);
   requireSite(birth && q.role==='act' && ['resume','restart','finish'].includes(q.step) && q.target===site.machine && q.parent===q.run &&
@@ -75,16 +75,7 @@ export function launchBindings(record:RetainedSite,site:Site,source:LedgerSource
     return {...saved,scope};
   }
   function grant(root:Root,step:Request['step'],session?:string){
-    const all=record.document<SiteLaunchGrant[]>('launches');
-    const matches=all.filter(g=>g.root===root.intent.action && g.request.step===step && g.request.session===session);
-    requireSite(matches.length===1,'launch-grant');
-    const g=matches[0],q=parseRequest(encode(g.request));
-    const reserved=lstatSync(dirname(dirname(artifactPath(site,run,q.action,'act','request.json'))),{throwIfNoEntry:false});
-    requireSite(q.role==='act' && q.target===site.machine && q.run===run && q.parent===run && q.verb===step &&
-      q.revision>=root.revision && (q.revision===state.revision || q.revision<state.revision && !!reserved) &&
-      q.intentAt>=root.intentAt && q.intentAt<=Date.now() && q.specSha256===state.specSha256 && q.workerSha256===root.worker &&
-      q.inputsSha256===sha(encode(g.inputs)) && all.filter(row=>row.request.action===q.action).length===1,'launch-grant');
-    return {...g,request:q};
+    return recoveryGrant(record,root,step,session);
   }
   async function existing(q:Request,inputs:unknown):Promise<boolean>{
     const dir=dirname(dirname(artifactPath(site,run,q.action,'act','request.json')));
@@ -135,7 +126,7 @@ export function launchBindings(record:RetainedSite,site:Site,source:LedgerSource
       }
       const build=snapshot.activeBuild.split('\n');
       requireSite(build.length===2,'build-mismatch');
-      const closed=q.step==='resume'?g.closed:actorRef(grant(root,'resume').request,'closed-pause.json');
+      const closed=q.step==='resume'?undefined:actorRef(grant(root,'resume').request,'closed-pause.json');
       const successors=q.step==='finish'?saved.scope.stopped.map((s,index)=>{
         const restart=grant(root,'restart',s.home.sessionId),inputs=parseRestartInputs(restart.inputs);
         requireSite(same(inputs.sessions,saved.scope.stopped) && same(inputs.census,stoppedCensus(state,site,s).ref),'restart-census-mismatch');
@@ -187,10 +178,10 @@ export function launchBindings(record:RetainedSite,site:Site,source:LedgerSource
     },
   };
   return {actor,async settle(_,root){
-    await settled(root);
-    const grants=record.document<SiteLaunchGrant[]>('launches').filter(g=>g.root===root.intent.action);
-    for(const entry of grants){
-      const g=grant(root,entry.request.step,entry.request.session);
+    const {scope}=await settled(root);
+    const steps:Pick<Request,'step'|'session'>[]=[{step:'resume'},...scope.stopped.map(row=>({step:'restart' as const,session:row.home.sessionId})),{step:'finish'}];
+    for(const {step,session} of steps){
+      const g=grant(root,step,session);
       await existing(g.request,g.inputs);
     }
     const a=await readAdmission(site.root);

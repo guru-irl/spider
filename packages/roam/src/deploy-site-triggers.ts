@@ -10,7 +10,7 @@ import {restarterChannels,type RestarterPolicy} from './deploy-ledger-policy';
 import {readMigrationRoster} from './deploy-ledger-site-evidence';
 import {observeStaticTriggers,restarterInventory} from './deploy-policy-observe';
 import {checkRestarters} from './deploy-restarter-policy';
-import type {SiteLaunchGrant} from './deploy-site-launch';
+import {recoveryGrant} from './deploy-recovery-grants';
 import type {TriggerIO} from './deploy-site-managers';
 import type {RetainedSite} from './deploy-site-record';
 import {canonicalJson} from './deploy-wire';
@@ -116,10 +116,9 @@ export function siteTriggers(record:RetainedSite,manager:ManagerCommandPorts):Tr
   const switches=terminalSwitches(client,epoch);
   function authorized(session:string,holder:Holder){
     const generation=record.approved.generations[site.machine];
-    const grants=record.document<SiteLaunchGrant[]>('launches').filter(g=>g.request.step==='restart' && g.request.session===session &&
-      g.request.target===site.machine && g.request.run===run && state.roots.some(r=>r.intent.action===g.root && r.intent.step==='restore' && r.intent.target===site.machine));
-    check(grants.length===1);
-    const action=grants[0].request.action;
+    const roots=state.roots.filter(r=>r.intent.step==='restore' && r.intent.target===site.machine);
+    check(roots.length===1);
+    const {action}=recoveryGrant(record,roots[0],'restart',session).request;
     const bound=findBoundLaunch(site.root,run,generation,session)??readCompletedLaunch(site.root,run,generation,session,action);
     return !!bound && bound.pid===holder.pid && bound.birth===holder.birth && bound.permit.action===action;
   }

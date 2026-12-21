@@ -160,13 +160,18 @@ export function saveTerminalLaunch(site:Site,run:string,value:TerminalLaunch,exp
   if(!lstatSync(path,{throwIfNoEntry:false}))publishEvidence(path,data);
   check(privateBytes(path,131072).equals(data),'stale');return sha256;
 }
-export function loadTerminalLaunch(site:Site,run:string,sha256:string,session:string,pi:string):TerminalLaunch {
+export function capturedLaunch(site:Site,run:string,sha256:string,session:string):TerminalLaunch {
   const bytes=privateBytes(file(site,run,sha256),131072);
   check(hash(bytes)===sha256,'stale');
   const body=strictFleetJson(bytes) as Capture;
-  check(typeof body.record.keep==='boolean' && body.owner.session===session && body.pi===realpathSync(pi) && same(checkedEnv(site,body.owner,body.record,null),
+  check(typeof body.record.keep==='boolean' && body.owner.session===session && same(checkedEnv(site,body.owner,body.record,null),
     {pi:body.pi,router:body.router,piSha256:body.piSha256}),'stale');
   return {...body,sha256};
+}
+export function loadTerminalLaunch(site:Site,run:string,sha256:string,session:string,pi:string):TerminalLaunch {
+  const value=capturedLaunch(site,run,sha256,session);
+  check(value.pi===realpathSync(pi),'stale');
+  return value;
 }
 export type ReplayRequest=PiSpawnRequest & ({replay:true;keep:boolean;epoch?:CoreEpoch}|{replay?:never;keep?:never});
 export function terminalReplay(request:PiSpawnRequest,launch:TerminalLaunch,paths:AdmissionPaths):ReplayRequest {

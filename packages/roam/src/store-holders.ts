@@ -57,7 +57,10 @@ export function productionHolders(paths: readonly string[], options: { platform?
     if (processes.error || processes.signal || processes.status !== 0 || processes.stderr || !processes.stdout.trim()) throw new Error("holder-scan-failed");
     for (const line of processes.stdout.trim().split("\n")) {
       const text = line.trim();
-      if (!/^\d+$/.test(text) || !Number.isSafeInteger(Number(text))) throw new Error("holder-scan-invalid");
+      if (!/^\d+$/.test(text) || !Number.isSafeInteger(Number(text))) {
+        const bytes = Buffer.from(text, "utf8"), sample = bytes.subarray(0, 120).toString("utf8").replace(/[^0-9+-]/g, "");
+        throw new Error(`holder-scan-invalid:uid=${sample}:bytes=${bytes.length}`);
+      }
       const other = Number(text);
       if (other !== uid) {
         skippedUids[other] = (skippedUids[other] ?? 0) + 1;

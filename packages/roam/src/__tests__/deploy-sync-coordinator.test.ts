@@ -1,6 +1,9 @@
 import * as coordinator from '../deploy-hub-delivery';
+import {observeStatuses} from '../deploy-ledger-delivery';
+import {readV14Statuses} from '../deploy-v14-streams';
+import {DatabaseSync} from 'node:sqlite';
 import {spawnSync} from 'node:child_process';
-import {mkdirSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
+import {chmodSync,mkdirSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {dirname,join} from 'node:path';
 import {expect,onTestFinished,test} from 'vitest';
@@ -24,17 +27,18 @@ function fixture(){
   const cohort=machines.map((id,i)=>({id,core:`core-${i}`}));
   const cut={helper:helperPins(machines,parent),scope:parent,old:Object.fromEntries(machines.map(m=>[m,parent]))};
   const spec={machines,hub,run,cut,workers:cut.old,homes:[],generations:Object.fromEntries(machines.map(m=>[m,2]))};
-  const path=(from:Pin['ref']['from'],name:string)=>artifactPath(site,run,from.action,from.slot,name);
+  const path=(from:Pin['ref']['from'],name:string,machine=hub)=>artifactPath(machine===hub?site:
+    {...site,runDir:join(site.runDir,run,'replicas',machine)},run,from.action,from.slot,name);
   function put(file:string,data:Buffer){
     mkdirSync(dirname(file),{recursive:true,mode:0o700});writeFileSync(file,data,{mode:0o600});
   }
   function pin(machine:string,name:string,value:unknown,location='act',action=digest(encode([machine,name]))):Pin {
     const from={run,action,slot:location},data=encode(value);
-    put(path(from,name),data);
+    put(path(from,name,machine),data);
     return {machine,ref:{from,artifact:{name,sha256:digest(data),bytes:data.length}}};
   }
-  function read({ref:{from,artifact}}:Pin){
-    const data=readFileSync(path(from,artifact.name));expect(digest(data)).toBe(artifact.sha256);return data;
+  function read({machine,ref:{from,artifact}}:Pin){
+    const data=readFileSync(path(from,artifact.name,machine));expect(digest(data)).toBe(artifact.sha256);return data;
   }
   const child=(verb:string,pin:Pin)=>({parent,step:'prepare',action:pin.ref.from.action,target:pin.machine,verb,sample:0,nonce:id(52),result:{outcome:'success',pin}});
   const inventories=machines.map(machine=>pin(machine,'inventory.json',{digest:parent}));
@@ -80,7 +84,7 @@ function fixture(){
       put(act('sync-result.json'),Buffer.from(JSON.stringify(rows)));
     };
   }
-  return {driver,site,state,open,channel,sessions,readings,proof,publication,parent,act,start,sync,put,read,rows};
+  return {driver,site,state,open,cohort,channel,sessions,readings,proof,publication,parent,act,start,sync,put,read,rows};
 }
 
 test('builds stable delivery scope from all eight A observations and refuses pending or unrelated work',async()=>{
@@ -93,6 +97,57 @@ test('builds stable delivery scope from all eight A observations and refuses pen
   await expect(read()).rejects.toThrow();
   f.readings[2].readiness.pending.map=0;Object.assign(f.state,{producers:[f.proof()]});
   f.state.children[1].parent='f'.repeat(64);await expect(read()).rejects.toThrow();
+});
+
+test('status counts only the stores shared with each of seven peers, even with an extra cached cursor',async()=>{
+  const f=fixture(),{site,state,rows,cohort}=f,{hub,run}=state.spec,root=site.root;
+  const global={storeKey:'global',stream:run,through:2},repo={storeKey:'repo:main',stream:hub,through:1};
+  const stores=[global,repo].map(({storeKey,stream},i)=>{
+    const file=join(root,`${i}.db`),db=new DatabaseSync(file);
+    try {
+      db.exec(`PRAGMA user_version=14; PRAGMA synchronous=OFF;
+        CREATE TABLE roam_meta(id,machine_id,stream_id,store_key);
+        CREATE TABLE roam_changes(seq); INSERT INTO roam_changes VALUES (3);
+        CREATE TABLE roam_receipts(peer_machine,peer_stream,after_seq,batch_id);
+        CREATE TABLE roam_cursors(peer_machine,peer_stream,last_seq)`);
+      db.prepare('INSERT INTO roam_meta VALUES (1,?,?,?)').run(hub,stream,storeKey);
+    } finally {db.close();}
+    chmodSync(file,0o600);return file;
+  });
+  function cache(first:typeof global[]){
+    const db=new DatabaseSync(stores[0]);
+    try {
+      db.exec('PRAGMA synchronous=OFF; DELETE FROM roam_cursors');
+      for(const {machine} of rows){
+        const observation={machineId:machine,connected:true,observedAt:11,lastSyncAt:14,cursors:machine===rows[0].machine?first:[global,repo]};
+        db.prepare("INSERT INTO roam_cursors VALUES ('',?,0)").run(`spider-local:sync-peer:${JSON.stringify([machine,{observation}])}`);
+      }
+    } finally {db.close();}
+  }
+  const at=f.sync.ref.from,ports=f.open();
+  const status=async()=>{
+    const peers=await coordinator.statusPeers(site,state,cohort);
+    const data={sources:{version:1 as const,machine:hub,globalRoot:root,projects:[],repos:[],transcriptRoots:[],additional:[]},stores,state:[],replyBytes:1024};
+    const inventory={...data,digest:digest(encode(data))};
+    const result=await observeStatuses(site,inventory,at,ports.cold,rows,peers.toReversed(),(files,windows)=>readV14Statuses(files,hub,windows));
+    return result.map(row=>row.backlog);
+  };
+  cache([global]);
+  await expect(status()).resolves.toEqual([1,3,3,3,3,3,3]);
+  cache([global,repo]);
+  await expect(status()).resolves.toEqual([1,3,3,3,3,3,3]);
+  cache([global,{...repo,through:-1}]);
+  await expect(status()).rejects.toThrow('delivery-status-invalid');
+  cache([global]);
+  f.readings[1].readiness.keys.push('repo:main');Object.assign(state,{producers:[f.proof()]});
+  await expect(status()).rejects.toThrow('delivery-status-invalid');
+  cache([global,repo]);
+  const window=rows[0];
+  for(const common of [['repo:main'],['global','global']]){
+    expect(()=>readV14Statuses(stores,hub,[{...window,common}])).toThrow('delivery-status-invalid');
+  }
+  stores.pop();
+  await expect(status()).rejects.toThrow('delivery-status-invalid');
 });
 
 test('the A grant is single-use; a success row cannot replace drain, worker exit and closure',async()=>{

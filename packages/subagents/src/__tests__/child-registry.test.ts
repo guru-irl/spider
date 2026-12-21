@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { randomUUID } from "node:crypto";
-import { openDbAt } from "@spider/db-core";
+import { existsSync, mkdirSync } from "node:fs";
+import { bus, openDbAt, openGlobal, resolveProject, setGlobalDbPathForTests } from "@spider/db-core";
 import { testScratchPath } from "./helpers/testutil";
 import { RunStore } from "../run-store";
 import {
@@ -280,6 +281,31 @@ describe("finalizing rows by DB path", () => {
     const row = r.store.get(r.id)!;
     expect(row.status).toBe("cancelled");
     expect(row.result).toBe("Session shutdown cancelled this run.");
+  });
+
+  it("prepares an unregistered run store before expiry writes its status", async () => {
+    vi.useFakeTimers();
+    const cwd = testScratchPath(`unregistered-${randomUUID()}`); mkdirSync(cwd);
+    vi.stubEnv("GIT_CEILING_DIRECTORIES", testScratchPath("."));
+    setGlobalDbPathForTests(testScratchPath(`global-${randomUUID()}.db`));
+    const project = resolveProject(cwd, { mode: "read-only" });
+    const db = openDbAt(project.dbPath, "worktree");
+    const store = new RunStore(db);
+    const { id } = store.create({ sessionId: "s1", agent: "worker", task: "t" }); store.start(id);
+    const prepared: boolean[] = [];
+    const off = bus.on(event => {
+      if (event.runId === id && event.type === "status" && (event.payload as { status?: string })?.status === "cancelled") {
+        prepared.push(existsSync(project.repoDbPath) && !!openGlobal().prepare("SELECT 1 FROM projects WHERE project_key=?").get(project.projectKey));
+      }
+    });
+    try {
+      const f = fakeHandle();
+      registerShared(init(id, f.handle, { dbPath: project.dbPath })); setSink(id, () => {});
+      await detachShared("s1", { ttlMs: 1000, graceMs: 1 });
+      await vi.advanceTimersByTimeAsync(1500);
+      expect(prepared).toEqual([true]);
+      expect(store.get(id)?.status).toBe("cancelled");
+    } finally { off(); db.close(); setGlobalDbPathForTests(null); vi.unstubAllEnvs(); }
   });
 
   it("the production TTL expiry (no onExpire override) kills the child and cancels the row", async () => {

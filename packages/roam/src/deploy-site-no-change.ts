@@ -50,7 +50,8 @@ export function noChangeHandler(ports:(site:Site,run:string)=>MigrationPorts){
       await admission();await owners();
       const jobs=await createManagerJobs(createDeployManagerPorts(site)).observeJobs(site.root);
       requireSite(jobs.length>0 && jobs.length===snapshot.jobs.length && snapshot.jobs.every(j=>
-        jobs.filter(current=>canonicalJson(current)===canonicalJson(j)).length===1),'no-change-services');
+        jobs.filter(current=>(current.active || current.path==='') &&
+          canonicalJson(current.active ? current : {...current,path:j.path})===canonicalJson(j)).length===1),'no-change-services');
       requireSite(captureLegacyShim(snapshot.loader).sha256===snapshot.loaderSha256,'no-change-loader');
       await record.current();await owners();await admission();
       privateDirectory(dirname(dirname(file)));privateDirectory(dirname(file));

@@ -151,7 +151,7 @@ async function fixture(phase:'paused'|'settle'|'restore'|'busy'|'unpublished'|'f
     log.journal.length=log.revision=pause.revision+1;
     fake.jobs=[{label:'supervisor',mode:'supervisor',node:'/node',path:'/path',active:true,pid:10,birth:'prior',definitionSha256:d},
       {label:'idle',mode:'supervisor-v0',node:'/node',path:'',active:false,pid:null,birth:null,definitionSha256:d}];
-    Object.assign(fake.snapshot,{priorGeneration:0,jobs:fake.jobs});
+    Object.assign(fake.snapshot,{priorGeneration:0,jobs:fake.jobs.map(job=>job.active?{...job}:{...job,path:'/definition-path'})});
   }else if(phase!=='paused'){
     const parent=phase==='partial'?'':scenario.begin('prepare');
     const lists=new Map<string,unknown>();
@@ -256,6 +256,9 @@ it.each(['busy','unpublished'] as const)('confirms an unchanged %s pause without
   fake.lock=false;await expect(check()).rejects.toThrow('trial-no-change-owner');fake.lock=true;
   fake.crash=true;await expect(check()).rejects.toThrow('interrupted');expect(()=>readFileSync(marker)).toThrow();fake.crash=false;
   const first=await check();expect(await check()).toEqual(first);
+  fake.jobs=fake.jobs.map(job=>job.active?job:{...job,definitionSha256:'f'.repeat(64)});
+  await expect(check()).rejects.toThrow('trial-no-change-services');
+  fake.jobs=fake.jobs.map(job=>job.active?job:{...job,definitionSha256:d});
   expect(await handlers.revoke(site,q('revoke'),{head,unchanged:from.action})).toEqual({revoked:true});
   expect(JSON.parse(readFileSync(marker,'utf8'))).toMatchObject({run,action:from.action,generation:0,machine});
   expect(()=>readFileSync(artifactPath(site,run,from.action,'act','stop-revoked.json'))).toThrow();

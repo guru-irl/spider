@@ -589,6 +589,36 @@ async function twoBoxFixture() {
   return { ...f, get link() { return f.link; }, d, lookup, submit };
 }
 
+it("lists a target machine through the negotiated two-box relay", async () => {
+  const f = await twoBoxFixture();
+  const roster = { kind: "roster", from: f.boxPin, toMachineId: "@target.invalid",
+    generation: f.link.generation, operationId: "roster-target" } as const;
+  try {
+    const result = await f.submit(roster as any);
+    expect(result).toMatchObject({ for: "roster", outcome: { kind: "page", complete: true, rows: [
+      { sessionId: "other-session", name: "observer", cwd: f.d.machine.root, model: "fixture" },
+    ] } });
+    expect(JSON.stringify(result)).not.toContain("private-session");
+    expect(f.state.boxCalls).toBeGreaterThan(0);
+  } finally { f.active.abort(); }
+});
+
+it("refuses unknown, unreachable and oversized remote rosters", async () => {
+  const f = await twoBoxFixture();
+  const roster = { kind: "roster", from: f.boxPin, toMachineId: "@missing.invalid",
+    generation: f.link.generation, operationId: "roster-errors" } as const;
+  try {
+    expect(await f.submit(roster as any)).toMatchObject({ for: "roster", outcome: { kind: "refused", code: "not-configured" } });
+    f.state.destinationLink = null;
+    expect(await f.submit({ ...roster, toMachineId: "@target.invalid", operationId: "roster-unreachable" } as any))
+      .toMatchObject({ for: "roster", outcome: { kind: "refused", code: "unreachable" } });
+    f.state.destinationLink = f.d.link;
+    f.state.alterReceipt = () => Buffer.alloc(1024 * 1024, 0x61);
+    expect(await f.submit({ ...roster, toMachineId: "@target.invalid", operationId: "roster-oversized" } as any))
+      .toMatchObject({ for: "roster", outcome: { kind: "refused" } });
+  } finally { f.active.abort(); }
+});
+
 it("forwards a two-box reply after the asker's link reconnects", async () => {
   const f = await twoBoxFixture();
   let waiting: Promise<unknown> | undefined;

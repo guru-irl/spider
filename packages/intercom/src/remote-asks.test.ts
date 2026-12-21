@@ -51,6 +51,36 @@ async function fixture(restored: any[] = [], host?: (request: any) => void, link
   return { client, execute, entries, messages, ctx, handlers, events, tool, renderers };
 }
 
+it("lists the requested machine through the link without changing the local list", async () => {
+  const link = { homeEpoch: () => undefined, registerLink: () => true,
+    forSession: () => ({ listMachine: async (machine: string) => machine === "peer.invalid"
+      ? { kind: "page", complete: true, rows: [{ sessionId: "12345678-abcd", name: "helper", cwd: "/work", model: "model", status: "idle" }], nextCursor: null }
+      : { kind: "refused", code: "not-configured" } }) };
+  const f = await fixture([], undefined, link);
+  const local = await f.execute({ action: "list" });
+  expect(local.content[0].text).toContain("**Current session:**");
+  expect(local.content[0].text).not.toContain("/work (model)");
+  const remoteList = await f.execute({ action: "list", to: "peer.invalid" });
+  expect(remoteList.content[0].text).toContain("helper");
+  expect(remoteList.content[0].text).toContain("12345678");
+  expect(remoteList.content[0].text).toContain("/work");
+  expect(remoteList.content[0].text).toContain("model");
+  expect(remoteList.content[0].text).toContain("idle");
+  const unknown = await f.execute({ action: "list", to: "unknown.invalid" });
+  expect(unknown.details.error).toBe(true);
+  expect(unknown.content[0].text).toMatch(/not.configured/i);
+});
+
+it("reports an unreachable machine instead of falling back to local sessions", async () => {
+  const link = { homeEpoch: () => undefined, registerLink: () => true,
+    forSession: () => ({ listMachine: async () => ({ kind: "refused", code: "unreachable" }) }) };
+  const f = await fixture([], undefined, link);
+  const result = await f.execute({ action: "list", to: "peer.invalid" });
+  expect(result.details.error).toBe(true);
+  expect(result.content[0].text).toMatch(/unreachable/i);
+  expect(result.content[0].text).not.toContain("**Current session:**");
+});
+
 it.each([0x200e, 0x200f, 0x2028, 0x2029, 0x202a, 0x202b, 0x202c, 0x202d, 0x202e, 0x2066, 0x2067, 0x2068, 0x2069])("removes display control U+%s without changing ordinary text", (codePoint) => {
   const ordinary = "Hello مرحبا नमस्ते 日本語 🐈\nnext\tline";
   expect(intercomTerminalText(`Hello${String.fromCodePoint(codePoint)}${ordinary.slice(5)}`)).toBe(ordinary);

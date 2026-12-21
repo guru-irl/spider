@@ -75,6 +75,31 @@ function fixture(kind: "absent-registration" | "stub-store" = "absent-registrati
   return { root: global.root, anchor, project, dbPath, expectFile, protectFile, entry, edit, rows, holders: noHolders };
 }
 
+it("rejects a writable ancestor above the nearest absent-path parent",async()=>{
+  const f=fixture(); chmodSync(f.root,0o775);
+  try { await expect(retireStores(f)).rejects.toThrow("ancestor-unsafe"); }
+  finally { chmodSync(f.root,0o700); }
+});
+it("keeps spaces at the end of protected paths",async()=>{
+  const f=fixture(), protectedPath=f.project+" ";
+  writeFileSync(f.protectFile,protectedPath+"\n");
+  expect((await retireStores(f)).plan.protection.paths).toEqual([protectedPath]);
+});
+it("rechecks absence after the commit callback",async()=>{
+  const f=fixture(), preview=await retireStores(f);
+  await setAdmission(f.root,run,"closed");
+  await expect(retireStores({...f,confirm:preview.digest,beforeCommit:async()=>{mkdirSync(f.project);}})).rejects.toThrow("path-present");
+  expect(f.rows("SELECT project_key FROM projects")).toHaveLength(1);
+});
+it("requires private stores with other Linux users present",async()=>{
+  const f=fixture("stub-store"),uid=process.getuid!(); chmodSync(f.dbPath,0o644);
+  const holders=createRetireHolderPort({
+    scan:async()=>({platform:"linux",uid,processes:[{pid:10,uid},{pid:11,uid:uid+2000}],observed:[10],rows:[{pid:10,fd:"cwd",path:f.anchor}]}),
+    probe:async()=>"live",birth:async()=>"birth",
+  });
+  await expect(retireStores({...f,holders})).rejects.toThrow("holder-unknown");
+});
+
 it("holds a live binding and its dependent project while selecting an independent project", async () => {
   const f=fixture(), other=join(f.anchor,"other"), otherDb=join(other,".spider","project.db");
   f.edit("INSERT INTO projects(project_key,real_path,db_path,created_at,last_seen_at) VALUES (?,?,?,1,1)",other,other,otherDb);

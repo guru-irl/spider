@@ -174,7 +174,7 @@ it.each(['success','unplaced','legacy','unbound-absent','unbound-live'] as const
   const site = {...deployFakes().site,root,agentDir:join(root,'agent'),runDir:join(root,'roam','deploy','runs')};
   mkdirSync(join(root,'roam'),{mode:0o700}); writeFileSync(join(root,'roam','config.json'),'{}',{mode:0o600});
   mkdirSync(site.agentDir,{mode:0o700}); const cwd = join(root,'work space'); mkdirSync(cwd,{mode:0o700});
-  const file = join(cwd,'session.jsonl'), pi = join(root,'pi'); writeFileSync(pi,'fixture pi',{mode:0o700});
+  const file = join(cwd,'session.jsonl'), pi = join(root,'bin','pi'); mkdirSync(join(root,'bin'),{mode:0o700}); writeFileSync(pi,'fixture pi',{mode:0o700});
   const selection = {provider:'virtual',model:'router/model',thinking:'high' as const};
   const lines = [
     {type:'session',version:3,id,cwd,timestamp:'2026-01-01T00:00:00.000Z'},
@@ -265,6 +265,11 @@ it.each(['success','unplaced','legacy','unbound-absent','unbound-live'] as const
   await expect(restoreRoster(site,roster,{q,ports})).rejects.toThrow('restart-unverified');
   expect(started).toBe(0);
   unknownWriters = [];
+  chmodSync(join(root,'bin'),0o777);
+  try {
+    await expect(restoreRoster(site,roster,{q,ports})).rejects.toThrow('restart-pi-invalid');
+    expect(started).toBe(0);
+  } finally { chmodSync(join(root,'bin'),0o700); }
   const migrationBytes = Buffer.from(canonicalJson({...census,strictness:'migration',unknown:0}));
   const migrationName = 'census-1111111111111111.json'; writeFileSync(join(censusDir,migrationName),migrationBytes,{mode:0o600});
   const migrationInputs = {...inputs,strict:'migration',census:{...reference,artifact:{name:migrationName,sha256:createHash('sha256').update(migrationBytes).digest('hex'),bytes:migrationBytes.length}}};

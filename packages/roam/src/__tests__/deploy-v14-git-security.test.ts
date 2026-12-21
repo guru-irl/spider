@@ -72,6 +72,19 @@ it("accepts raw imports whose content matches the pinned tree", async () => {
   expect(await buildV14Sync(source, out, revision)).toMatch(/^[a-f0-9]{64}$/);
 });
 
+it("accepts an ordinary remote URL", async () => {
+  const { source, out, revision, config } = fixture();
+  appendFileSync(config, '\n[remote "origin"]\n url = https://example.invalid/repo.git\n');
+  expect(await buildV14Sync(source, out, revision)).toMatch(/^[a-f0-9]{64}$/);
+});
+
+it("refuses a remote URL that names an external helper", async () => {
+  const { source, out, revision, config } = fixture();
+  appendFileSync(config, '\n[remote "origin"]\n url = ext::sh -c false\n');
+  await expect(buildV14Sync(source, out, revision)).rejects.toThrow("unsafe-git-config");
+  expect(existsSync(out)).toBe(false);
+});
+
 it("refuses a configured filesystem monitor without running it", async () => {
   const { dir, source, out, revision, config } = fixture();
   const marker = join(dir, "monitor-ran"), script = join(dir, "monitor.sh");

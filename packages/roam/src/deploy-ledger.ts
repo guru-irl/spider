@@ -1,10 +1,11 @@
+import { checkedHubCut } from '@spider/db-core/roam/upgrade-evidence';
 import type { At, Pin, Cut, PrepareVerb, WriteVerb, DbVerb, Driver, Hook, Migration } from './deploy-migration';
 export type { At, Pin, Cut, PrepareVerb, WriteVerb, DbVerb, Driver, Hook, Migration } from './deploy-migration';
 import { isDeepStrictEqual } from "node:util";
 import type { Db } from "@spider/db-core";
 import { readAck, readBinding } from "@spider/db-core/roam/upgrade-state";
 import type { MachineId, StoreKey } from "@spider/db-core/roam/types";
-import type { Plan, Release as LedgerRelease, Sha, StoreAck } from "@spider/db-core/roam/upgrade-contracts";
+import type { Plan, Release as LedgerRelease, Sha, StoreAck, Cut as StoreCut, CheckedFile } from "@spider/db-core/roam/upgrade-contracts";
 import { requireMigrationQuiet, type CensusResult } from "./deploy-roster";
 import { requireMigrationRestarters, type RestarterCheck } from "./deploy-inhibit";
 import { assertReleased, upgradePlan } from "./ledger-upgrade-sync";
@@ -112,13 +113,30 @@ export function verifyLedgerReleases(expected:LedgerExpectations,readers:LedgerR
   requireReady(verified);
 }
 
+export type HubCuts=ReadonlyMap<StoreKey,StoreCut>;
+export function confirmedHubCuts(files:readonly CheckedFile[],hub:MachineId):HubCuts {
+  const cuts=new Map<StoreKey,StoreCut>();
+  for(const file of files)if(file.machine===hub){
+    const cut=checkedHubCut(file,hub);
+    requireReady(!cuts.has(cut.key));cuts.set(cut.key,cut);
+  }
+  return cuts;
+}
+
+/** Even a box with no seed roots acknowledges the confirmed hub prefix. */
+export function readLedgerAck(db:Db,key:StoreKey,machine:MachineId,cuts:HubCuts):StoreAck|undefined {
+  const cut=cuts.get(key),ack=readAck(db,key,machine);
+  if(!cut || cut.key!==key || ack && machine!==cut.machine && !isDeepStrictEqual(ack.cuts,[cut]))throw Error('ledger-ack-cut');
+  return ack;
+}
+
 /** Real readback; this adapter neither starts sync nor opens a remote path. */
-export function ledgerReaders(db:Db):LedgerReaders {
+export function ledgerReaders(db:Db,cuts:HubCuts):LedgerReaders {
   return {
     snapshot:read=>{db.raw.transaction(read).deferred();},
     upgradePlan:()=>upgradePlan(db),
     generation:()=>readBinding(db)?.generation,
-    readAck:(key,machine)=>readAck(db,key,machine),
+    readAck:(key,machine)=>readLedgerAck(db,key,machine,cuts),
     assertReleased:(key,root)=>assertReleased(db,key,root),
   };
 }

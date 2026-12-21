@@ -17,14 +17,14 @@ import { writeLocal } from "@spider/db-core/roam/local-state";
 import { claimMachineIdentity } from "@spider/db-core/roam/machine";
 import { checkDelivery, checkedCut, confirmedCut, evidenceDigest, type ReplayedCut } from "@spider/db-core/roam/upgrade-evidence";
 import { inspectLegacyFile } from "@spider/db-core/roam/upgrade-input";
-import { assertBoundUpgrade, assertLedgerReady, putPlan, readAck, readBinding, readPlan, readRelease, readRoot } from "@spider/db-core/roam/upgrade-state";
+import { assertBoundUpgrade, assertLedgerReady, putPlan, readUpgrade, readAck, readBinding, readPlan, readRelease, readRoot } from "@spider/db-core/roam/upgrade-state";
 import { nativeInput, roamingInput } from "../../../db-core/src/__tests__/fixtures/upgrade-plan";
 import { verifyV14Archive } from "../../../db-core/src/__tests__/fixtures/v14-archive";
 import { openJournal } from "../journal";
 import { collectOffline } from "../ledger-upgrade-inventory";
 import { confirmedFiles } from "../ledger-upgrade-check";
 import { confirmedManifest, prepareConfirmedBackups, releaseDigest, runLedgerUpgradeCli, upgradeLocal } from "../ledger-upgrade";
-import { assertReleased } from "../ledger-upgrade-sync";
+import { assertReleased, upgradePlan } from "../ledger-upgrade-sync";
 import { createStorePort } from "../stores";
 import { createSync } from "../sync";
 import type { Clock, Peer, Transport } from "../contracts";
@@ -614,6 +614,32 @@ function convertedNative(empty: boolean) {
   expect(() => assertBoundUpgrade(globalDb, db, root)).not.toThrow();
   return { globalDb, db, directory, projectKey };
 }
+
+it("syncs a native hub with only a global holder without inventing a roaming cut", async () => {
+  const { globalDb, directory } = convertedNative(true);
+  const { store, instance } = readScopedStoreIdentity(globalDb);
+  const holders = [{ machine: hub, key: store.storeKey, stream: store.stream, instance }];
+  const plan = { hub, digest: evidenceDigest(holders), holders };
+  globalDb.raw.transaction(() => {
+    putPlan(globalDb, plan);
+    globalDb.exec("UPDATE roam_meta SET capture_enabled=1");
+  }).immediate();
+  expect(readUpgrade(globalDb)).toMatchObject({ kind: "native", cut: null });
+  expect(upgradePlan(globalDb)).toEqual(plan);
+  const roam = join(directory, "roam");
+  writeFileSync(join(roam, "config.json"), JSON.stringify({ enabled: true, machineId: hub,
+    hubMachineId: hub, role: "hub", peers: [], coreUnit: "fixture.service" }), { mode: 0o600 });
+  const config = readLocalIdentity(directory), stagingRoot = join(roam, "staging");
+  const stores = createStorePort(config, globalDb, { stagingRoot });
+  onTestFinished(() => stores.close());
+  const unexpected = (): never => { throw new Error("A sole native holder needs no remote read"); };
+  const service = createSync({ globalDb, config, stores, stagingRoot, journal: openJournal(join(roam, "journal.db")),
+    clock: { now: Date.now, later: unexpected }, transport: { resolve: unexpected, bootstrapProbe: unexpected,
+      exec: unexpected, run: unexpected, read: unexpected, write: unexpected } });
+  onTestFinished(() => service.stop());
+  expect(await service.sync()).toEqual([]);
+  expect(readAck(globalDb, "global", hub)).toBeUndefined();
+});
 
 it("admits a new local session after automatic native conversion but never reconstructs a lost cut root", () => {
   const { db, globalDb, projectKey } = convertedNative(false);

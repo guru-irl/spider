@@ -156,11 +156,11 @@ test("a real empty store needs its persisted proof-round receipt", async () => {
   db.prepare("INSERT OR REPLACE INTO roam_ledger_upgrade VALUES (?,?)").run(canonicalScopedJson(["store"]),canonicalScopedJson({...readUpgrade(db),...local,kind:"upgrade",manifest:manifestDigest,release:sha("release"),inventory:sha("inventory"),backup:sha("backup"),dispositions:[],roots:sha("[]"),cut}));
   db.raw.transaction(()=>{saveBinding(db,{generation,hub:machines[0]});putPlan(db,plan);}).immediate();
   const expected:LedgerExpectations={plan,generation,manifest:manifestDigest,stores:[{key:"global",roots:[]}],sites:[{machine:machines[0],files:["7".repeat(64)]}]};
-  expect(()=>verifyLedgerReleases(expected,ledgerReaders(db))).toThrow();
+  expect(()=>verifyLedgerReleases(expected,ledgerReaders(db,new Map([[local.key,cut]])))).toThrow();
   await proveStore({globalDb:db,open:()=>db,async exchange(){throw Error("unexpected exchange");},async transfer(){throw Error("unexpected transfer");}},plan,"global");
-  expect(()=>verifyLedgerReleases(expected,ledgerReaders(db))).not.toThrow();
+  expect(()=>verifyLedgerReleases(expected,ledgerReaders(db,new Map([[local.key,cut]])))).not.toThrow();
   db.prepare("DELETE FROM roam_ledger_upgrade WHERE k=?").run(canonicalScopedJson(["ack","global",machines[0]]));
-  expect(()=>verifyLedgerReleases(expected,ledgerReaders(db))).toThrow();
+  expect(()=>verifyLedgerReleases(expected,ledgerReaders(db,new Map([[local.key,cut]])))).toThrow();
 });
 
 test("trial cannot enter conversion or release readiness", async () => {

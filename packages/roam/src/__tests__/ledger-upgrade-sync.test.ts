@@ -1,3 +1,4 @@
+import { ledgerReaders } from '../deploy-ledger';
 import { checkHealthReceipts } from '../deploy-ledger-observe';
 import { createHash, randomUUID } from "node:crypto";
 import { expect, it, onTestFinished, vi } from "vitest";
@@ -49,6 +50,7 @@ function pin(db: Db): Pin {
   return { machine: store.machineId, key: store.storeKey, stream: store.stream, instance };
 }
 function cut(holder: Pin): Cut { return { ...holder, through: 0, digest: sha(holder.stream) }; }
+function hubCuts(plan:Plan){return new Map(plan.holders.filter(p=>p.machine===plan.hub).map(p=>[p.key,cut(p)]));}
 function completion(home: Pin, root: string): Completion {
   return { project: home.key, root, input: sha(root), home: cut(home), epoch: 1, history: { count: 1, sha256: sha("history") },
     after: 0, through: 0, ids: [], count: 0, envelopes: [], rows: sha("[]"), result: sha(`result:${root}`) };
@@ -414,11 +416,11 @@ it("box home and second box: commits hub readback before forwarding and releases
   expect(readRelease(other, key, value.root)).toBeUndefined();
   const plan=readPlan(globalDb),root={...value,kind:'waiting' as const};
   for(const local of [globalDb,project,db,other]){
-    expect(()=>checkHealthReceipts(local,plan,pin(local),manifest,generation,[root])).not.toThrow();
+    expect(()=>checkHealthReceipts(local,plan,pin(local),manifest,generation,[root],hubCuts(plan))).not.toThrow();
   }
   const damaged=readAck(other,key,BOX2)!;
   put(other,['ack',key,BOX2],{version:1,value:{...damaged,entries:[{...damaged.entries[0],rows:sha('not the released rows')}]}});
-  expect(()=>checkHealthReceipts(other,plan,pin(other),manifest,generation,[root])).toThrow('ledger-readback-unverified');
+  expect(()=>checkHealthReceipts(other,plan,pin(other),manifest,generation,[root],hubCuts(plan))).toThrow('ledger-readback-unverified');
 });
 
 it("missing holder blocks release even with an earlier successful inventory", async () => {
@@ -718,6 +720,45 @@ it('a planned sync proves both global holders even without a worktree change',as
   }
 });
 
+it.each([1, 2])("overlaps independent global proofs within the %i peer limit", async limit => {
+  const { f, globalDb, sync } = pair();
+  f.config.limits.peerConcurrency = limit;
+  const service = sync();
+  onTestFinished(() => service.stop());
+  const active = new Set<string>();
+  let peak = 0;
+  f.hook((peer, op) => {
+    if (op.args.storeKey !== "global" || proof(op)?.kind !== "verify") return;
+    active.add(peer.machineId);
+    peak = Math.max(peak, active.size);
+  });
+  f.replyHook((peer, op, bytes) => {
+    if (op.args.storeKey === "global" && proof(op)?.kind === "verify") active.delete(peer.machineId);
+    return bytes;
+  });
+  expect((await service.sync()).filter(row => row.code !== 0)).toEqual([]);
+  expect(peak).toBe(limit);
+  expect(active.size).toBe(0);
+  for (const id of [BOX, BOX2]) expect(readAck(globalDb, "global", id)).toMatchObject({ manifest, generation });
+});
+
+it.each([[BOX, BOX2], [BOX2, BOX]])("a lost global verify reply from %s leaves %s connected and current", async (lost, healthy) => {
+  const { f, globalDb, key, sync } = pair(), service = sync();
+  onTestFinished(() => service.stop());
+  f.replyHook((peer, op, bytes) => peer.machineId === lost && op.args.storeKey === "global" && proof(op)?.kind === "verify"
+    ? Buffer.from("lost") : bytes);
+  const outcomes = await service.sync();
+  const state = (id: string) => loadPeerState(globalDb, id, f.config.limits.targetBatchBytes);
+  expect(state(healthy)).toMatchObject({ failures: 0, observation: { connected: true, lastSyncAt: f.clock.now() } });
+  expect(state(healthy).observation?.cursors.map(c => c.storeKey)).toEqual(["global", key]);
+  expect(readAck(globalDb, "global", healthy)).toEqual(readAck(f.remotes.get(healthy)!.global.db, "global", healthy));
+  expect(readAck(globalDb, "global", healthy)).toMatchObject({ manifest, generation });
+  expect(readAck(globalDb, key, healthy)).toMatchObject({ manifest, generation });
+  expect(state(lost)).toMatchObject({ failures: 1, observation: { connected: null, cursors: [] } });
+  expect(readAck(globalDb, "global", lost)).toBeUndefined();
+  expect(outcomes.filter(row => row.code !== 0)).toMatchObject([{ code: 3 }]);
+});
+
 it('a lost global proof does not become an acknowledgement at equal stream heads',async()=>{
   const {f,globalDb,box,sync}=fixture(),service=sync();
   onTestFinished(()=>service.stop());
@@ -738,9 +779,26 @@ it.each(['hub copy','box copy','project copy'] as const)('published sync health 
   expect((await service.sync()).filter(row=>row.code!==0)).toEqual([]);
   const local=missing==='hub copy'?globalDb:missing==='box copy'?box.global.db:db;
   const store=missing==='box copy'?'global':key;
-  const verify=()=>checkHealthReceipts(local,plan,pin(local),manifest,generation,[]);
+  const verify=()=>checkHealthReceipts(local,plan,pin(local),manifest,generation,[],hubCuts(plan));
   expect(verify).not.toThrow();
   const pending=canonicalScopedJson(['ack',store,BOX]);
   expect(local.prepare('DELETE FROM roam_ledger_upgrade WHERE k=?').run(pending).changes).toBe(1);
   expect(verify).toThrow('ledger-readback-unverified');
+});
+
+it.each(['missing','foreign'] as const)('an empty-store acknowledgement cannot substitute a %s hub prefix',async problem=>{
+  const {plan,globalDb,box,sync}=fixture(),service=sync();
+  onTestFinished(()=>service.stop());
+  expect((await service.sync()).filter(row=>row.code!==0)).toEqual([]);
+  const cuts=hubCuts(plan),hub=cuts.get('global')!;
+  const readers=ledgerReaders(globalDb,cuts),read=()=>readers.snapshot(()=>{readers.readAck('global',BOX);});
+  const healthy=()=>checkHealthReceipts(box.global.db,plan,pin(box.global.db),manifest,generation,[],cuts);
+  expect(read).not.toThrow();expect(healthy).not.toThrow();
+  for(const db of [globalDb,box.global.db]){
+    const ack=readAck(db,'global',BOX)!;
+    expect(ack.cuts).toEqual([hub]);
+    put(db,['ack','global',BOX],{version:1,value:{...ack,cuts:problem==='missing'?[]:[{...hub,digest:sha('different prefix')}]}});
+  }
+  expect(healthy).toThrow('ledger-ack-cut');
+  expect(read).toThrow('ledger-ack-cut');
 });

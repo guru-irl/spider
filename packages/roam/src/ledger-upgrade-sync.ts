@@ -415,6 +415,12 @@ export function releaseNativeHolder(globalDb: Db, db: Db, key: StoreKey, root: s
   }).immediate();
 }
 
+export class GlobalProofFailures extends Error {
+  constructor(readonly failures: ReadonlyMap<MachineId, unknown>) {
+    super("Global holder proof failed");
+  }
+}
+
 /** Each async call owns only one peer slot. No SQLite transaction spans a transfer. */
 export interface ProofRound {
   globalDb: Db;
@@ -499,7 +505,7 @@ export async function proveStore(round: ProofRound, plan: Plan, key: StoreKey): 
   // A held seed cannot be forwarded on the ordinary stream. The store receipt
   // remains durable for diagnosis; independent stores still run this round.
   requireProof(local.entries.every(entry => entry.kind === "verified"));
-  for (const box of boxes) {
+  const verify = async (box: Pin) => {
     if (all.some(value => value.home.machine !== box.machine)) {
       const reply = await round.exchange({ ...ctx(box), kind: "expect", results: all });
       requireProof(reply.kind === "expect" && same(reply.homes, all.filter(r => r.home.machine === box.machine)));
@@ -507,8 +513,22 @@ export async function proveStore(round: ProofRound, plan: Plan, key: StoreKey): 
     await round.transfer(box, "push");
     const reply = await round.exchange({ ...ctx(box), kind: "verify", results: all, cuts: [hub] });
     requireProof(reply.kind === "verify"); remember(reply.ack); observed.push(reply.ack);
+  };
+  if (key === "global") {
+    // Each exchange uses its own peer slot. Settle every reply before
+    // deciding whether this store can release anything.
+    const replies = await Promise.allSettled(boxes.map(verify));
+    const failed = new Map<MachineId, unknown>();
+    replies.forEach((reply, i) => {
+      if (reply.status === "rejected") failed.set(boxes[i].machine, reply.reason);
+    });
+    // A changed plan or local store is a shared failure, not a peer outage.
+    recheck();
+    if (failed.size) throw new GlobalProofFailures(failed);
+  } else {
+    for (const box of boxes) await verify(box);
+    recheck();
   }
-  recheck();
   const groups = new Map<Pin, Release[]>();
   globalDb.raw.transaction(() => {
     for (const [i, value] of all.entries()) {

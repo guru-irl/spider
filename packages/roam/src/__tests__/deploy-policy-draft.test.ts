@@ -88,7 +88,7 @@ it('drafts from native definition bytes, private terminal evidence and bounded r
   vi.spyOn(inhibit,'proveCoreDirectory').mockResolvedValue(root);
   vi.spyOn(inhibit,'pinnedPanes').mockReturnValue({async roster(){return [];},async snapshot(){return [];},async setKeep(){throw Error('write');},async sync(){throw Error('write');}});
   const commands:string[][]=[];
-  vi.spyOn(manager,'createDeployManagerPorts').mockReturnValue({platform:'linux',directory:root,uid:501,async run(argv,stdin,timeout){
+  vi.spyOn(manager,'createDeployManagerPorts').mockReturnValue({platform:'linux',directory:root,uid:process.getuid!(),async run(argv,stdin,timeout){
     if(stdin || !timeout || timeout>15000)throw Error('unbounded');
     commands.push([...argv]);
     const output=argv[0]==='/usr/bin/crontab'?'* * * * * some-task\n':argv[2]==='show'?

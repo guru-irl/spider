@@ -211,7 +211,7 @@ function rosterRun(sessions:readonly Session[]) {
   run.spec.homes=sessions.map(row=>row.home);
   return run;
 }
-function turn(id:string,state:TurnObservation["state"],owner:{pid:number;birth:string}):TurnObservation {
+function turn(id:string,state:Exclude<TurnObservation["state"],"unproven">,owner:{pid:number;birth:string}):TurnObservation {
   return {session:id,state,owner,boot:"boot",ageMs:null,seq:null,since:null,renewedAt:null,observedAt:1};
 }
 

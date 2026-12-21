@@ -151,7 +151,7 @@ export function journalWriterEnrollment(roots:readonly string[],resolve:(state:M
 
 /** Capture the strict stage roster separately from compatible readiness. */
 async function captureStage(state:MigrationState,site:Site,route:PinnedCoreRoute,at:Pin['ref']['from'],
-    enrolled:readonly Session[],basis:PreStopScope,enrollment:WriterEnrollment,mode:'trial'|'apply'):Promise<{roster:Artifact;writers:Artifact;external:Artifact}> {
+    enrolled:readonly Session[],basis:PreStopScope,enrollment:WriterEnrollment,mode:'trial'|'apply',legacyTree?:LegacyTree):Promise<{roster:Artifact;writers:Artifact;external:Artifact}> {
   requireMigrationMode(state,mode);
   const {spec}=state, rows=enrolled.map(parseSession), homes=spec.homes.filter(h=>h.machine===site.machine);
   requireEvidence(at.run===spec.run && at.slot==='act' && state.targets.some(t=>t.target===site.machine &&
@@ -165,18 +165,18 @@ async function captureStage(state:MigrationState,site:Site,route:PinnedCoreRoute
   const io=writerIO(site,async input=>({pins:await enrollment.pins(state,site,input),residents:rows.flatMap(s=>s.kind==='resident'?
     [{session:s.home.sessionId,machine:site.machine,root:s.cwd,file:s.file}]:[])}),enrollment.roots,basis);
   const id=homes.find(h=>h.role==='controller')?.sessionId??null;
-  const roster=await captureLedgerRoster(site,external,at,id,()=>observeLedgerWriters(site,rows,basis,io));
+  const roster=await captureLedgerRoster(site,external,at,id,()=>observeLedgerWriters(site,rows,basis,io),legacyTree);
   requireEvidence(roster.sessions.length===rows.length && rows.every(s=>roster.sessions.some(r=>same(r,s))));
   const data=Buffer.from(canonicalJson(roster)), name='roster.json';
   publishEvidence(artifactPath(site,at.run,at.action,at.slot,name),data);
   return {roster:{name,bytes:data.length,sha256:createHash('sha256').update(data).digest('hex')},writers:roster.writers,external};
 }
-export function captureTrialStage(state:MigrationState,site:Site,route:PinnedCoreRoute,at:Pin['ref']['from'],enrolled:readonly Session[],basis:PreStopScope,enrollment:WriterEnrollment):Promise<{roster:Artifact;writers:Artifact;external:Artifact}> {
-  return captureStage(state,site,route,at,enrolled,basis,enrollment,'trial');
+export function captureTrialStage(state:MigrationState,site:Site,route:PinnedCoreRoute,at:Pin['ref']['from'],enrolled:readonly Session[],basis:PreStopScope,enrollment:WriterEnrollment,legacyTree?:LegacyTree):Promise<{roster:Artifact;writers:Artifact;external:Artifact}> {
+  return captureStage(state,site,route,at,enrolled,basis,enrollment,'trial',legacyTree);
 }
-export function captureApplyStage(state:MigrationState,site:Site,route:PinnedCoreRoute,at:Pin['ref']['from'],enrolled:readonly Session[],basis:PreStopScope,enrollment:WriterEnrollment):Promise<{roster:Artifact;writers:Artifact;external:Artifact}> {
+export function captureApplyStage(state:MigrationState,site:Site,route:PinnedCoreRoute,at:Pin['ref']['from'],enrolled:readonly Session[],basis:PreStopScope,enrollment:WriterEnrollment,legacyTree?:LegacyTree):Promise<{roster:Artifact;writers:Artifact;external:Artifact}> {
   requireApplyFence(state);
-  return captureStage(state,site,route,at,enrolled,basis,enrollment,'apply');
+  return captureStage(state,site,route,at,enrolled,basis,enrollment,'apply',legacyTree);
 }
 
 export function trialWriterIO(state:MigrationState,site:Site,enrollment:WriterEnrollment,basis?:PreStopScope,mode:'trial'|'apply'='trial'):ReturnType<typeof writerIO> {
@@ -203,8 +203,10 @@ export function trialWriterIO(state:MigrationState,site:Site,enrollment:WriterEn
   },[...enrollment.roots],basis);
 }
 
+type LegacyTree=import('./deploy-site-physical').VerifiedLegacyTree;
 type Bound=Awaited<ReturnType<NonNullable<FencePorts['local']>['authorize']>>;
 export type SiteFenceIO=Pick<FencePorts,'legacy'> & Pick<Bound,'close'|'journal'|'readback'|'cohort'|'captureLaunch'|'quiesce'> & {
+  readLegacyTree?():Promise<LegacyTree|undefined>;
   enrollment:WriterEnrollment;
   basis:PreStopScope;
   legacyRequest:Request;
@@ -267,7 +269,7 @@ export function productionSiteFence(state:MigrationState,site:Site,route:PinnedC
         entry.intentAt===q.intentAt && entry.inputsSha256===q.inputsSha256 && entry.revision===q.revision &&
         (q.role==='observe'?q.nonce!==entry.nonce:q.nonce===entry.nonce));
       if (q.step==='stop') requireEvidence(!entry.result || entry.result.kind==='observe');
-      return {proof:inputs.proof,roster,owners,route,stopped,children:writers.children??[],authority:io.basis.authority,legacyRequest:io.legacyRequest,
+      return {legacyTree:await io.readLegacyTree?.(),proof:inputs.proof,roster,owners,route,stopped,children:writers.children??[],authority:io.basis.authority,legacyRequest:io.legacyRequest,
         async close(){
           const closed=await io.close(), a=await admission();
           requireEvidence(closed.generation===a.generation && closed.boot===writers.boot && closed.boot===await localBootId());

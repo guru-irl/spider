@@ -2,7 +2,7 @@ import { knownPiChildKinds, type KnownPiChild, type ObservedPiChild } from "./de
 export { knownPiChildKinds, type KnownPiChildKind, type KnownPiChild, type ObservedPiChild } from "./deploy-child-types";
 import {matchesEventsClient} from './deploy-events-client';
 import { quiesceOwner } from './deploy-owner-quiesce';
-import type { OwnerQuiesce } from './deploy-ledger-policy';
+import { drainBudget, exitWaitMs, probeCost, type OwnerQuiesce } from './deploy-ledger-policy';
 import {recordPauseHold,recordPauseSwitches} from './deploy-pause-hold';
 import {inertNotice} from './deploy-legacy-shim';
 import type { At, Ref, Pin } from './deploy-migration';
@@ -15,7 +15,7 @@ import type { MachineId } from '@spider/db-core/roam/types';
 import { requireMigrationRestarters, type PinnedCoreRoute, type RestarterCheck } from './deploy-inhibit';
 import type { ProcessSnapshot } from './deploy-processes';
 import type { Release } from './deploy-release';
-import { requireMigrationQuiet, type CensusResult } from './deploy-roster';
+import { missingLegacyTurn, unprovenTurn, requireMigrationQuiet, type CensusResult } from './deploy-roster';
 import { artifactPath, canonicalJson, encodeRequest, parseReceipt, strictFleetJson, type Artifact, type Provider, type Request, type Roster, type Session, type Site } from './deploy-wire';
 import { privateBytes, publishEvidence } from './fleet-observe';
 import type { Digest, FleetRun } from './fleet-record';
@@ -147,7 +147,7 @@ type DrainPorts = Pick<LocalIO, 'probe' | 'signal'> & {
 type Fence = { startedAt: number; generation: number; boot: string };
 type Reading = Pick<StrictSnapshot, 'coverage' | 'brokers'> & {
   at: number;
-  owners: { session: string; seq: number; renewedAt: number; since: number }[];
+  owners: ({session:string;turn:typeof unprovenTurn} | {session:string;seq:number;renewedAt:number;since:number})[];
   children: KnownPiChild[];
 };
 type PauseLoaderExclusion={admissionGeneration:number;restartersSha256:string;inertSha256:string};
@@ -161,6 +161,7 @@ type Evidence = Permit | { kind: 'live'; binding: Digest; reading: Reading } |
 
 // Only trusted local bindings can supply effects. No capability or callback comes from the wire.
 type Bound = {
+  legacyTree?:import('./deploy-site-physical').VerifiedLegacyTree;
   quiesce?:readonly OwnerQuiesce[];
   /** Successful earlier stops, authenticated by the current journal. */
   stopped: readonly string[];
@@ -206,7 +207,6 @@ const hash = (data: unknown) => createHash('sha256').update(canonicalJson(data))
 const same = (a: unknown, b: unknown) => canonicalJson(a) === canonicalJson(b);
 const digest = (v: unknown): v is string => typeof v === 'string' && /^[a-f0-9]{64}$/.test(v);
 const integer = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
-const drainBudget = 120000;
 const renewalInterval = 2000;
 
 // Refresh on the owning machine's clock. Neither a hub timestamp nor an earlier receipt proves liveness.
@@ -288,6 +288,10 @@ function readOwners(snapshot: StrictSnapshot, bound: Bound, stopped: ReadonlySet
       terminal.id === saved.terminal && terminal.createdAt === saved.createdAt && terminal.core === saved.core &&
       terminal.cwd === saved.cwd && (saved.launcher === 'herdr-pane' ? terminal.pid === owner.pid && terminal.birth === owner.birth :
         terminal.pid !== owner.pid && terminal.members.some(member => same(member, owner))));
+    if (missingLegacyTurn(bound.legacyTree,saved,row)) {
+      owners.push({session,turn:unprovenTurn});
+      continue;
+    }
     const turn = presence.turn;
     requireProof(turn && typeof turn.active === 'boolean' && integer(turn.seq) && integer(turn.since) && turn.since <= at &&
       integer(turn.renewedAt) && turn.renewedAt <= at);
@@ -311,7 +315,9 @@ function readOwners(snapshot: StrictSnapshot, bound: Bound, stopped: ReadonlySet
 function continuous(before: Reading, after: Reading, pair: boolean) {
   return after.at - before.at >= (pair ? renewalInterval : 0) && after.owners.every(owner => {
     const prior = before.owners.find(row => row.session === owner.session);
-    return prior && prior.seq === owner.seq && prior.since === owner.since &&
+    if (!prior) return false;
+    if ('turn' in prior || 'turn' in owner) return 'turn' in prior && 'turn' in owner;
+    return prior.seq === owner.seq && prior.since === owner.since &&
       (pair ? prior.renewedAt < owner.renewedAt : prior.renewedAt <= owner.renewedAt);
   });
 }
@@ -337,8 +343,10 @@ function validReading(value: unknown): value is Reading {
         argv: [child.argv0 as string, ...(Array.isArray(child.argvPrefix) ? child.argvPrefix : [])] }, child as unknown as KnownPiChild)) &&
     Array.isArray(value.brokers) && value.brokers.every(broker => fields(broker, 'birth clients pid') && integer(broker.pid) &&
       typeof broker.birth === 'string' && Array.isArray(broker.clients) && broker.clients.every((id: unknown) => typeof id === 'string')) &&
-    Array.isArray(value.owners) && value.owners.every(owner => fields(owner, 'renewedAt seq session since') &&
-      typeof owner.session === 'string' && integer(owner.seq) && integer(owner.since) && integer(owner.renewedAt));
+    Array.isArray(value.owners) && value.owners.every(owner =>
+      fields(owner,'session turn') ? typeof owner.session==='string' && same(owner.turn,unprovenTurn) :
+      fields(owner, 'renewedAt seq session since') && typeof owner.session === 'string' &&
+      integer(owner.seq) && integer(owner.since) && integer(owner.renewedAt));
 }
 const inertDigest=(run:string)=>createHash('sha256').update(inertNotice(run)).digest('hex');
 function validPermit(value: unknown,run:string): value is Permit {
@@ -361,7 +369,7 @@ function readPermit(site: Site, ref: Ref | undefined, at: At): Permit {
   for (const reading of [first, second]) {
     deadline(fence, reading.at);
     requireProof(new Set(reading.owners.map(owner => owner.session)).size === reading.owners.length &&
-      reading.owners.every(owner => owner.renewedAt > fence.startedAt && owner.renewedAt <= reading.at));
+      reading.owners.every(owner => 'turn' in owner || owner.renewedAt > fence.startedAt && owner.renewedAt <= reading.at));
   }
   return permit;
 }
@@ -418,7 +426,8 @@ async function open(p: FencePorts, site: Site, q: Request, step: 'pause' | 'stop
     return proof;
   });
   const binding = hash({ run: q.run, machine: site.machine, spec: q.specSha256, worker: q.workerSha256, inputs,
-    authority: b.authority, route: b.route, shimAction: legacy.action, children: b.children ?? [] });
+    authority: b.authority, route: b.route, shimAction: legacy.action, children: b.children ?? [],
+    ...(b.legacyTree?{legacyTree:b.legacyTree}:{}) });
   const at = { run: q.run, action: q.action, slot: nonce === undefined ? 'act' : `observe-${nonce.replaceAll('-', '')}` };
   let latest: {evidence:Evidence;artifact:Artifact}|undefined;
   let sampledGeneration:number|undefined;
@@ -582,10 +591,16 @@ async function open(p: FencePorts, site: Site, q: Request, step: 'pause' | 'stop
         const {fence}=await verify(row);
         const probe=b.quiesce?.find(p=>p.session===row.home.sessionId);
         // A refusal is recoverable only before the durable signal intent.
-        if(probe)await quiesceOwner(site,q,row,probe,pauseAction,fence,async ms=>{
-          await io.wait(ms);
-          await verify(row);
-        });
+        if(probe){
+          // Leave room for all remaining exits and probes, plus fresh checks
+          // and launch capture between the intent and the actual signal.
+          const others=b.quiesce!.filter(p=>p!==probe && !stopped.has(p.session));
+          const reserve=5000+exitWaitMs*(roster.sessions.length-stopped.size)+others.reduce((ms,p)=>ms+probeCost(p),0);
+          await quiesceOwner(site,q,row,probe,pauseAction,fence,{
+            remaining:()=>fence.startedAt+drainBudget-io.now()-reserve,
+            wait:ms=>io.wait(ms),verify:async()=>{await verify(row);},
+          });
+        }
         await io.intent(row, async () => {
           active = row;
           sent = undefined;
@@ -612,7 +627,7 @@ async function open(p: FencePorts, site: Site, q: Request, step: 'pause' | 'stop
         for (const child of children) if (child.kind === 'herdr-events')
           requireProof(matchesEventsClient([child.argv0, ...child.argvPrefix], child));
         deadline(fence, io.now());
-        sent = { children, until: Math.min(io.now() + 15000, fence.startedAt + drainBudget) };
+        sent = { children, until: Math.min(io.now() + exitWaitMs, fence.startedAt + drainBudget) };
         active = undefined;
         await io.signal(pid, 'SIGTERM');
       },

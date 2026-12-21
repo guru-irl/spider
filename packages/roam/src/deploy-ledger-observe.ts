@@ -110,8 +110,8 @@ export function checkHealthReceipts(db:Db,plan:Plan,local:Holder,manifest:Sha,ge
   for(const holder of catalog?plan.holders:[local]){
     const {key,machine}=holder,ack=readLedgerAck(db,key,machine,cuts);
     const expected=roots.filter(r=>r.project===key);
-    readback(ack && same(ack.receiver,identity(holder)) && ack.manifest===manifest && ack.generation===generation &&
-      ack.entries.length===expected.length);
+    if(!ack || !same(ack.receiver,identity(holder)) || ack.manifest!==manifest || ack.generation!==generation ||
+       ack.entries.length!==expected.length)throw Error('ledger-ack-unverified');
     for(const {root} of expected){
       const entry=ack.entries.find(e=>e.root===root);
       readback(entry?.kind==='verified');

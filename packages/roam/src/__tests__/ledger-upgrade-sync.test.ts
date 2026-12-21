@@ -1,4 +1,5 @@
-import { ledgerReaders } from '../deploy-ledger';
+import * as releases from '../ledger-upgrade-sync';
+import { confirmedHomePrefixes, ledgerReaders } from '../deploy-ledger';
 import { checkHealthReceipts } from '../deploy-ledger-observe';
 import { createHash, randomUUID } from "node:crypto";
 import { expect, it, onTestFinished, vi } from "vitest";
@@ -786,7 +787,7 @@ it.each(['hub copy','box copy','project copy'] as const)('published sync health 
   expect(verify).not.toThrow();
   const pending=canonicalScopedJson(['ack',store,BOX]);
   expect(local.prepare('DELETE FROM roam_ledger_upgrade WHERE k=?').run(pending).changes).toBe(1);
-  expect(verify).toThrow('ledger-readback-unverified');
+  expect(verify).toThrow('ledger-ack-unverified');
 });
 
 it.each(['missing','foreign'] as const)('an empty-store acknowledgement cannot substitute a %s hub prefix',async problem=>{
@@ -835,4 +836,61 @@ it('hub health reopens the project home prefix even when release and catalog rec
   put(project, ['ack', key, HUB], { version: 1, value: { ...ack, cuts: [] } });
   expect(assertReleased(globalDb, key, value.root).result).toBe(value.result);
   expect(healthy).toThrow('ledger-ack-cut');
+});
+
+
+it('a plan change during global verification is one shared global failure, not a peer outage',async()=>{
+  const {f,globalDb,sync}=pair(),service=sync();
+  onTestFinished(()=>service.stop());
+  let changed=false;
+  f.hook((_peer,op)=>{
+    if(!changed && op.args.storeKey==='global' && proof(op)?.kind==='verify'){
+      changed=true;
+      put(globalDb,['plan'],{...readPlan(globalDb),digest:sha('different plan')});
+    }
+  });
+  const failed=(await service.sync()).filter(row=>row.code!==0);
+  expect(failed.filter(row=>row.reason.endsWith('(global)'))).toMatchObject([{operationId:''}]);
+  expect(failed.every(row=>row.operationId==='')).toBe(true);
+});
+
+it.each(['receiver instance','receiver stream','extra entry'])('published health rejects a validly encoded ack with a different %s',async change=>{
+  const {box,plan,sync}=fixture(),service=sync(),db=box.global.db;
+  onTestFinished(()=>service.stop());
+  expect((await service.sync()).filter(row=>row.code)).toEqual([]);
+  const healthy=()=>checkHealthReceipts(db,plan,pin(db),manifest,generation,[],hubCuts(plan));
+  expect(healthy).not.toThrow();
+  const ack=readAck(db,'global',BOX)!,receiver=ack.receiver;
+  const changed=change==='extra entry'?{...ack,entries:[{root:'extra',kind:'verified',result:sha('extra'),rows:sha('[]')}]}:
+    {...ack,receiver:change==='receiver stream'?{...receiver,store:{...receiver.store,stream:'another'}}:{...receiver,instance:sha('another')}};
+  put(db,['ack','global',BOX],{version:1,value:changed});
+  expect(readAck(db,'global',BOX)).toEqual(changed);
+  expect(healthy).toThrow('ledger-ack-unverified');
+});
+
+it('hub health compares each verified release result with its own acknowledgement',async()=>{
+  const {db,key,receiver,globalDb,project,plan,sync}=fixture(),service=sync();
+  onTestFinished(()=>service.stop());
+  const values=['first','second'].map(root=>completion(receiver,root));
+  for(const value of values){home(db,value);waiting(project,value);}
+  expect((await service.sync()).filter(row=>row.code)).toEqual([]);
+  const roots=values.map(value=>({...value,kind:'waiting' as const}));
+  const healthy=()=>checkHealthReceipts(globalDb,plan,pin(globalDb),manifest,generation,roots,hubCuts(plan,[values[0].home]));
+  expect(healthy).not.toThrow();
+  const wrong=assertReleased(globalDb,key,'second');
+  expect(wrong.result).not.toBe(assertReleased(globalDb,key,'first').result);
+  const read=releases.assertReleased;
+  const spy=vi.spyOn(releases,'assertReleased').mockImplementation((catalog,store,root)=>({
+    ...read(catalog,store,root),result:wrong.result,
+  }));
+  onTestFinished(()=>spy.mockRestore());
+  expect(healthy).toThrow('ledger-readback-unverified');
+});
+
+it('one home has one prefix per store, even when different roots refer to it',()=>{
+  const {receiver,key}=fixture(),first=completion(receiver,'first'),second=completion(receiver,'second');
+  const prefixes=()=>confirmedHomePrefixes(key,[{...first,kind:'waiting'},{...second,kind:'waiting'}]);
+  expect(prefixes()).toEqual([first.home]);
+  second.home={...second.home,digest:sha('different home prefix')};
+  expect(prefixes).toThrow('ledger-release-unproved');
 });

@@ -199,6 +199,14 @@ async function exercisePrepared(setup:Setup,disk:ConversionDisks,fault?:ScanFaul
     const outbox=join(dir,'outbox');mkdirSync(outbox,{recursive:true,mode:0o700});
     for(const action of deps.nextActions(initial,proof.census.homes,Date.now())){
       const {target,step,session,operationId}=action;
+      if(step==='health' && target===machines.find(m=>m!==hub)){
+        // Read at the serial intent boundary, before concurrent settlements
+        // can advance the head. Hub-only acks cannot prove box health.
+        const head=await record.read(),site=disk.sites[target];
+        await expect(readConvertedStores({site,state:head,scope,current:()=>record.read()},'published')).rejects.toThrow('ledger-ack-unverified');
+        expect((await record.read()).revision).toBe(head.revision);
+        events.push(`missing-ack:${target}`);
+      }
       const inputsSha256=await deps.inputsSha256(state,action);
       state=await deps.transition(dir,state.revision,{kind:'intent',target,step,action:operationId,...(session?{session}:{}),...(inputsSha256?{inputsSha256}:{})});
       writeFileSync(join(outbox,`${operationId}.json`),encodeRequest(steps.pinnedRequest(state,action)),{mode:0o600,flag:'wx'});
@@ -398,11 +406,6 @@ async function exercisePrepared(setup:Setup,disk:ConversionDisks,fault?:ScanFaul
   vi.spyOn(siteIO,'deploySite').mockImplementation((_,member,pins,ports)=>({ctx:member.ctx,route:member.route,cut:ports.cut,
     async inputsSha256(){return pins.brokerSha256;},async upload(){},async capture(){}}));
   vi.spyOn(actions,'settle').mockImplementation(async(_,q)=>{
-    if(q.step==='health' && q.target===machines.find(m=>m!==hub)){
-      // Stubbed hub acknowledgements cannot establish physical health on a box.
-      const state=await record.read(),site=disk.sites[q.target];
-      await expect(readConvertedStores({site,state,scope,current:()=>record.read()},'published')).rejects.toThrow('ledger-readback-unverified');
-    }
     if(q.step==='restart'||q.step==='adoption'){
       const saved=(await record.read()).spec.homes.find(h=>h.machine===q.target);
       expect(saved).toBeDefined();expect(q.session).toBe(saved!.sessionId);
@@ -481,6 +484,7 @@ async function exercisePrepared(setup:Setup,disk:ConversionDisks,fault?:ScanFaul
   expect(writes).toEqual(order);expect(events).not.toContain('contain');
   // Initial read, both sides of every write, the latch and the final check.
   expect(replies).toEqual(Array.from({length:3+2*order.length},()=>machines).flat());
+  expect(events).toContain(`missing-ack:${machines.find(m=>m!==hub)}`);
   expect(events.filter(e=>e.startsWith('pins:'))).toHaveLength(16);
   expect(events.filter(e=>e.startsWith('sealed:'))).toHaveLength(16);
   expect(releaseIO.readApproval).not.toHaveBeenCalled();

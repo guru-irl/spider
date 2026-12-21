@@ -14,6 +14,15 @@ export type TriggerPin={id:string;owner:number;definitionSha256:string;action:'i
 export type RestarterPolicy={channels:Record<RestarterChannel,TriggerPin[]>};
 export type LaunchPin={session:string;sha256:string;router:boolean};
 export type OwnerQuiesce={session:string;command:{path:string;argv:string[];sha256:string};timeoutMs:number;deferMs:number;maxDefers:number};
+// One 120 s fence per site, not per owner. Reserve 10 s for closing,
+// sampling and final checks, plus the full 15 s TERM wait for every launch.
+// The snapshot repeats the policy check against the actual roster.
+export const drainBudget=120_000, exitWaitMs=15_000;
+export const probeCost=(p:Pick<OwnerQuiesce,'timeoutMs'|'maxDefers'|'deferMs'>):number=>
+  p.timeoutMs*(p.maxDefers+1)+p.deferMs*p.maxDefers;
+export function fitsProbeBudget(probes:readonly OwnerQuiesce[]|undefined,owners:number):boolean {
+  return !probes?.length || probes.reduce((ms,p)=>ms+probeCost(p),0)+10_000+exitWaitMs*owners<=drainBudget;
+}
 export type DeployMachinePolicy={quiesce?:OwnerQuiesce[];macSwitch?:import('./deploy-mac-switch').MacSwitch;launches?:LaunchPin[];legacy?:import('./deploy-site-producers').LegacyIdentity;native:NativePolicy;platform:'darwin'|'linux';arch:'arm64'|'x64';nodePath:string;restarters:RestarterPolicy;reserveBytes:number;roots:{approved:string[];transcripts:string[];
   formerWriters:{path:string;scope:'worktree'|'repo';project?:string}[];state:string[]};
   managers:DeployManagerPolicy[];shim?:{path:string;sha256:string}};
@@ -59,12 +68,13 @@ export function parseDeployPolicy(bytes:Buffer):DeployPolicy {
           Array.isArray(command.argv) && command.argv.length<=64 && command.argv.every(a=>typeof a==='string' && a.length<=4096 && !/[\x00-\x1f\x7f]/.test(a)));
         policyCheck(typeof timeoutMs==='number' && Number.isSafeInteger(timeoutMs) && timeoutMs>0 && timeoutMs<=30000 &&
           typeof deferMs==='number' && Number.isSafeInteger(deferMs) && deferMs>0 && deferMs<=60000 &&
-          typeof maxDefers==='number' && Number.isSafeInteger(maxDefers) && maxDefers>=0 && maxDefers<=100 &&
-          timeoutMs+(timeoutMs+deferMs)*maxDefers<=120000);
+          typeof maxDefers==='number' && Number.isSafeInteger(maxDefers) && maxDefers>=0 && maxDefers<=100);
       }
     }
     if(Object.hasOwn(value,'launches'))policyCheck(Array.isArray(value.launches) && value.launches.length<=4096 &&
       value.launches.every(p=>policyKeys(p,'router,session,sha256') && isMachineId(p.session) && policyDigest(p.sha256) && typeof p.router==='boolean'));
+    const {launches,quiesce}=value as Partial<DeployMachinePolicy>;
+    policyCheck(fitsProbeBudget(quiesce,Math.max(launches?.length??0,quiesce?.length??0)));
     policyCheck(policyKeys(value,fields) &&
       (value.platform==='linux' || value.platform==='darwin') && (value.arch==='x64' || value.arch==='arm64') && policyPath(value.nodePath) && value.nodePath.endsWith('/node') && Number.isSafeInteger(value.reserveBytes) && Number(value.reserveBytes)>0 && policyKeys(value.roots,'approved,formerWriters,state,transcripts'));
     if(Object.hasOwn(value,'legacy')){

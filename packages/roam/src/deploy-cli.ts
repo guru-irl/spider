@@ -1,5 +1,5 @@
 import {runSelectRetire} from './deploy-select';
-import { snapshotRefusal } from './deploy-hub-enrollment';
+import { enrollmentPolicy } from './deploy-hub-enrollment';
 import { driveTrial, type TrialOwnerIO } from "./deploy-trial-compose";
 import { isDeepStrictEqual } from "node:util";
 import { closeSync, constants, fsyncSync, linkSync, lstatSync, openSync, readdirSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
@@ -8,7 +8,7 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { withProcessLock } from "@spider/herdr/sessions/registry";
 import { isMachineId } from "./machine-id";
 import { fleetStatus } from "./fleet-status";
-import { ownerOperation, checkLaunch, bindOwner, launchDeploy, ownDeploy, readRoute } from "./deploy-owner";
+import { blockedTrial, ownerOperation, checkLaunch, bindOwner, launchDeploy, ownDeploy, readRoute } from "./deploy-owner";
 import { readFleetRecordAny, buildLines, openRun, reasons, transition, workerFor, type FleetRun, type FleetSpec, type Reason } from "./fleet-record";
 import { advance, foldReceipt, pinnedRequest, type AdvancePorts, type PreconditionSource } from "./fleet-step";
 import { privateBytes, privateDirectory } from "./fleet-observe";
@@ -16,7 +16,7 @@ import { settle, type SettleContext } from "./deploy-action";
 import type { DeployRoute } from "./deploy-route";
 import { readApproval, readRelease, type Approval, type Release } from "./deploy-release";
 import { observedScope, type EnrolledMachine } from "./deploy-compose";
-import { approveRelease, saveCutInput, cacheDeployInputs, requireMigrationWindow, useDeployApproval, type DeployOperation, type MigrationApproval } from "./deploy-approve";
+import { retainedRunCut, approveRelease, saveCutInput, cacheDeployInputs, requireMigrationWindow, useDeployApproval, type DeployOperation, type MigrationApproval } from "./deploy-approve";
 import { canonicalJson, encodeRequest, parseRequest, strictFleetJson, type IO, type Request } from "./deploy-wire";
 
 export type EnrolledScope = {hub:string;peers:readonly {uuid:string;core:string}[];cohort:readonly string[]; enrollment?:readonly EnrolledMachine[]};
@@ -192,6 +192,13 @@ function available(ports:DeployPorts,operation:'trial'|'compatible') {
   const io=ports.trial;
   return ports.migrationAvailable?.()!==false && !!io && [io.bindings,io.pipeline,io.retirementFiles].every(f=>typeof f==='function');
 }
+async function reportBlocked(root:string,run:string,phase:'status'|'resume',io:IO):Promise<boolean>{
+  const reason=await blockedTrial(root,run);
+  if(!reason)return false;
+  io.out(`${JSON.stringify({version:3,run,phase,outcome:'blocked',reason,counts:{},newApprovalRequired:true,
+    recovery:'Fix the reported issue and request a new approval.'})}\n`);
+  return true;
+}
 function migrationStatus(io:IO,phase:'status'|'resume',run:import('./fleet-migration').MigrationState):number {
   const {outcome,revision,targets,spec:{run:id}}=run;
   const counts:Record<string,number>={};
@@ -216,6 +223,7 @@ export async function runDeploy(root:string,args:readonly string[],io:IO,ports:D
     catch {io.out(`${JSON.stringify({version:2,phase:"status",outcome:"blocked",reason:"unavailable",counts:{}})}\n`);return 1;}
     if (!hasFleet) {
       try {
+        if(await reportBlocked(root,id,'status',io))return 1;
         await readRoute(root,id);
         const info = lstatSync(dir);
         if (!info.isDirectory() || info.isSymbolicLink() || info.uid !== process.getuid?.() || (info.mode & 0o7777) !== 0o700 || realpathSync(dir) !== dir) throw Error("unavailable");
@@ -264,6 +272,7 @@ export async function runDeploy(root:string,args:readonly string[],io:IO,ports:D
   }
   if (args.length === 2 && args[0] === "--resume" && isMachineId(args[1])) {
     try {
+      if(await reportBlocked(root,args[1],'resume',io))return 1;
       const operation=await (ports.ownerOperation??ownerOperation)(root,args[1]);
       if (!available(ports,operation)) throw Error('driver-unavailable');
       const result = await (ports.launchDeploy ?? launchDeploy)(root,{resume:args[1]});
@@ -312,13 +321,14 @@ export async function runDeploy(root:string,args:readonly string[],io:IO,ports:D
       },request.migration,async () => {
         await (ports.cacheInputs ?? cacheDeployInputs)(request.file,root,approval);
         await ports.prepareOwner?.(request.operation);
-        await (ports.checkLaunch??checkLaunch)(root,{release,approval});
+        const route=request.operation==='trial'?enrollmentPolicy(root,approval.hub,retainedRunCut(root,approval)).machines[approval.hub].managers[0].route:undefined;
+        await (ports.checkLaunch??checkLaunch)(root,{release,approval},route);
       },current.enrollment);
       io.out(`${JSON.stringify({run:result.run,outcome:"pending",recovery:result.cli})}\n`);
       return 3;
     } catch (error) {
       const message = error instanceof Error ? error.message : "";
-      io.err(message === snapshotRefusal ? `${snapshotRefusal}\n` : message === "driver-unavailable" ? "Preflight driver unavailable.\n" :
+      io.err(['trial-policy-invalid','trial-site-bindings-missing','active-run-exists','route-unavailable'].includes(message) ? `${message}\n` : message === "driver-unavailable" ? "Preflight driver unavailable.\n" :
         message === "migration-unavailable" ? "Migration provider unavailable.\n" : "Deployment refused.\n");
       return 1;
     }

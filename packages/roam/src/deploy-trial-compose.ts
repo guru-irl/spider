@@ -1,3 +1,4 @@
+import {blockTrial,blockedTrial} from './deploy-owner';
 import { drive } from './deploy-driver';
 import { bindSitePorts, deploySite, type SiteAdapters, type SitePins } from './deploy-site';
 import { bindJournalTrial, type JournalTrialPorts } from './deploy-ledger-journal-bindings';
@@ -47,15 +48,17 @@ export async function snapshotTrial(root:string,owner:OwnerDeployment,priorGener
   const {facts,snapshots}=await snapshotInputs(root,run);
   const roster:Record<Machine,string>={},settings:Record<Machine,string>={};
   for (const m of machines) {
+    if(!facts[m] || !snapshots[m]) throw Error('snapshot-missing');
     const checked=await checkedSiteStage(root,owner,m,facts[m]);
-    requireTrial(digest(stages[m])===digest(checked.ref) && (!priorGenerations || priorGenerations[m]===checked.generation));
+    if(digest(stages[m])!==digest(checked.ref)) throw Error('snapshot-readiness');
+    if(priorGenerations && priorGenerations[m]!==checked.generation) throw Error('snapshot-priorGeneration');
     generations[m]=checked.generation;
-    requireTrial(facts[m].homes.every(h=>h.machine===m));
+    if(!Array.isArray(facts[m].homes) || !facts[m].homes.every(h=>h.machine===m)) throw Error('snapshot-sessions');
     roster[m]=facts[m].rosterSha256;
     settings[m]=facts[m].settingsSha256;
   }
   const homes=machines.flatMap(m=>facts[m].homes);
-  requireTrial(homes.some(h=>h.machine===hub && h.role==='controller' && h.sessionId===approval.controller));
+  if(!homes.some(h=>h.machine===hub && h.role==='controller' && h.sessionId===approval.controller)) throw Error('snapshot-owner');
   const {schema,archiveSha256,releaseSha256,readyAt}=release;
   const spec=withSnapshots({version:3,retirement:1,run,hub,cut,cutPin,generations,stages,homes,machines,settings,...pins,
     build:buildLines(release.build),schema,archiveSha256,releaseSha256,readyAt,runtime:'node',drainBudgetMs:120000,
@@ -240,9 +243,15 @@ export async function driveTrial(root:string,run:string,directory:string,io:Tria
   requireTrial(directory===join(root,'roam/deploy/runs',run) && io?.bindings);
   const owner=await openDeployment(root,run);
   requireTrial(owner.retained?.cut.mode==='trial');
-  const header=await snapshotTrial(root,owner);
+  if(await blockedTrial(root,run,owner.approval)) return;
   const retirement=bindRetirement(owner,io.retirementFiles);
-  const bindings=await io.bindings(owner,header);
+  let header:TrialHeader,bindings:Awaited<ReturnType<TrialOwnerIO['bindings']>>;
+  try {
+    header=await snapshotTrial(root,owner);
+    bindings=await io.bindings(owner,header);
+  } catch(error) {
+    return blockTrial(root,owner.approval,error);
+  }
   const members=new Map([...owner.sites].map(([machine,site])=>[machine,bindings.wrap?.(site)??site]));
   const trial=composeTrial(header,members,{...bindings,retirement:retirement.authority});
   await trial.record.open();

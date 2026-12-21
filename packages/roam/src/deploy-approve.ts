@@ -15,7 +15,7 @@ import { inspectArchive, readBounded, validateManifestEntries, manifestInventory
 import { readPlatforms } from "./deploy-stage";
 import { privateBytes, privateDirectory, publishEvidence } from "./fleet-observe";
 import { parseReleaseManifest, readApproval, type Approval, type Release } from "./deploy-release";
-import { readRoute } from "./deploy-owner";
+import { blockedTrial, readRoute } from "./deploy-owner";
 import { readFleetRecordAny, type CompatibleSpec, type FleetRun } from "./fleet-record";
 import type { MigrationSpec, MigrationState } from "./fleet-migration";
 import { canonicalJson, strictFleetJson, type IO } from "./deploy-wire";
@@ -184,16 +184,20 @@ async function retireApproval(root:string,sha:string,operation:DeployOperation,m
   if (!active || !isMachineId(active.run)) throw Error("approval-active");
   await readRoute(root,active.run);
   if (canonicalJson(active.input.approval) !== canonicalJson(approval)) throw Error("approval-active");
-  const run = await readFleetRecordAny(join(base,"runs",active.run)), release = active.input.release;
-  const terminal=run.v===2 ? run.spec.version===2 && ["completed","restored","cancelled"].includes(run.outcome) :
-    run.v===3 && run.spec.version===3 && run.outcome==="trial-complete" && operation==="migration" && migration?.mode==="apply" &&
-      run.spec.cut.mode==="trial" && run.spec.cut.attempt===approval.attempt && run.spec.cutPin.attempt===approval.attempt &&
-      active.run===approval.attempt && run.spec.cut.release===release.releaseSha256;
-  const machines = new Set([approval.hub,...approval.peers.map(peer=>peer.uuid)]);
-  if (!terminal || run.spec.run !== active.run || run.spec.hub !== approval.hub ||
-      run.spec.archiveSha256 !== sha || run.spec.releaseSha256 !== release.releaseSha256 || run.spec.readyAt !== release.readyAt ||
-      run.spec.schema !== release.schema || run.spec.build.join("\n") !== release.build || run.spec.machines.length !== machines.size ||
-      run.spec.machines.some(machine=>!machines.has(machine))) throw Error("approval-active");
+  const rejected=operation==='trial' && migration?.mode==='trial' && active.run===approval.attempt &&
+    await blockedTrial(root,active.run,approval);
+  if (!rejected) {
+    const run = await readFleetRecordAny(join(base,"runs",active.run)), release = active.input.release;
+    const terminal=run.v===2 ? run.spec.version===2 && ["completed","restored","cancelled"].includes(run.outcome) :
+      run.v===3 && run.spec.version===3 && run.outcome==="trial-complete" && operation==="migration" && migration?.mode==="apply" &&
+        run.spec.cut.mode==="trial" && run.spec.cut.attempt===approval.attempt && run.spec.cutPin.attempt===approval.attempt &&
+        active.run===approval.attempt && run.spec.cut.release===release.releaseSha256;
+    const machines = new Set([approval.hub,...approval.peers.map(peer=>peer.uuid)]);
+    if (!terminal || run.spec.run !== active.run || run.spec.hub !== approval.hub ||
+        run.spec.archiveSha256 !== sha || run.spec.releaseSha256 !== release.releaseSha256 || run.spec.readyAt !== release.readyAt ||
+        run.spec.schema !== release.schema || run.spec.build.join("\n") !== release.build || run.spec.machines.length !== machines.size ||
+        run.spec.machines.some(machine=>!machines.has(machine))) throw Error("approval-active");
+  }
   const source = join(base,"approvals",`${sha}.json`), target = join(base,"approval-archive",`${approval.attempt}.json`);
   linkSync(source,target);
   unlinkSync(source);

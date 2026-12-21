@@ -502,8 +502,40 @@ async function prepare(root:string,a:Active):Promise<void> {
   }
   try {await exclusive(join(dir,"owner.log"),Buffer.alloc(0));} catch (error) {if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;}
 }
-type Terminal = "trial-restored"|"trial-complete"|"completed"|"restored"|"cancelled";
+// A rejected observation is terminal only before the first spec or journal.
+// Pending work, including a lost reply, must still settle on the original run.
+const refusal=/^(?:snapshot-(?!pending$)[a-zA-Z-]{1,48}|trial-enrollment-[a-z-]+|trial-policy-invalid|stage-(?:receipt|conflict|invalid|unverified|worker|path|checks-conflict)|build-incompatible|space-unavailable)$/;
+function preSpec(dir:string):boolean {
+  return ['spec.json','fleet.json'].every(name=>!lstatSync(join(dir,name),{throwIfNoEntry:false}));
+}
+export async function blockedTrial(root:string,run:string,approval?:Approval):Promise<string|null>{
+  if(!uuid(run)) throw Error('run-unavailable');
+  const dir=runPath(root,run),file=join(dir,'blocked.json');
+  if(!lstatSync(file,{throwIfNoEntry:false})) return null;
+  const base=join(root,'roam/deploy');
+  const binding=await pointer(join(base,'approval-bindings',`${run}.json`),ACTIVE_BYTES);
+  const record=await pointer(file,4096);
+  if(!preSpec(dir) || !object(binding) || binding.operation!=='trial' || !object(binding.approval) || binding.approval.attempt!==run ||
+     approval && canonicalJson(binding.approval)!==canonicalJson(approval) ||
+     !object(record) || !keys(record,['version','run','approvalSha256','reason']) || record.version!==1 || record.run!==run ||
+     record.approvalSha256!==hash(canonicalJson(binding.approval)) || typeof record.reason!=='string' || !refusal.test(record.reason) ||
+     canonicalJson(await pointer(join(base,'approval-attempts',`${run}.json`)))!==canonicalJson({version:1,attempt:run,archiveSha256:binding.approval.archiveSha256}))
+    throw Error('trial-block-invalid');
+  return record.reason;
+}
+export async function blockTrial(root:string,approval:Approval,error:unknown):Promise<void>{
+  const run=approval.attempt,dir=runPath(root,run);
+  if(!(error instanceof Error) || !refusal.test(error.message) || !preSpec(dir)) throw error;
+  const active=await readActive(root);
+  if(!active || active.run!==run || active.phase!=='starting' || canonicalJson(active.input.approval)!==canonicalJson(approval) ||
+      await ownerOperation(root,run)!=='trial') throw error;
+  await exclusive(join(dir,'blocked.json'),Buffer.from(canonicalJson({version:1,run,approvalSha256:hash(canonicalJson(approval)),reason:error.message})));
+  if(await blockedTrial(root,run,approval)!==error.message) throw error;
+}
+
+type Terminal = "blocked"|"trial-restored"|"trial-complete"|"completed"|"restored"|"cancelled";
 async function terminalOutcome(root:string,a:Active):Promise<Terminal|null> {
+  if(await blockedTrial(root,a.run,a.input.approval)) return "blocked";
   const fleet = join(runPath(root,a.run),"fleet.json");
   try {await lstat(fleet);} catch (error) {if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error;}
   const {run:state} = await readFleetRecordAny(runPath(root,a.run)), spec = state.spec, release = a.input.release, approval = a.input.approval;
@@ -529,10 +561,11 @@ async function launchRoute(root:string,input:Start) {
   return coreAt(root,siteFor(root,{input}),socket);
 }
 /** Called under the approval lock after caching and before writing the one-use marker. */
-export async function checkLaunch(root:string,input:Start):Promise<void> {
+export async function checkLaunch(root:string,input:Start,expected?:Route):Promise<void> {
   const active=await readActive(root);
   if (active && !(await terminalOutcome(root,active))) throw Error('active-run-exists');
-  await launchRoute(root,input);
+  const route=await launchRoute(root,input);
+  if(expected && canonicalJson(route)!==canonicalJson(expected))throw Error("route-unavailable");
 }
 export async function launchDeploy(root:string,input:{release:Release;approval:Approval}|{resume:string}):Promise<{run:string;cli:string}> {
   if (!isAbsolute(root) || resolve(root) !== root || await realpath(root) !== root) throw Error("unsafe-deploy-directory");
@@ -614,6 +647,7 @@ export async function ownDeploy(root:string,run:string,drive:(dir:string)=>Promi
     await bindOwner(root,run);
     const a = await readActive(root);
     if (!a || a.run !== run || a.phase !== "starting") throw Error("owner-binding-invalid");
+    if(await blockedTrial(root,run,a.input.approval)) return;
     const pin = await verifyOperator(dir);
     if (await realpath(process.execPath) !== pin.node) throw Error("node-changed");
     const birth = ownerBirth(process.pid,env);

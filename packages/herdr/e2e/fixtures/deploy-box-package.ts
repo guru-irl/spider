@@ -24,7 +24,7 @@ const limit = 256 * 1024 * 1024;
 
 export interface BoxPackages {
   old: string; revision: string; installed: IntercomBuild; node: string;
-  archiveSha256: string;
+  archiveSha256: string; nodeSha256: string;
   stage(root: string): Promise<string>;
   verify(root: string): Promise<void>;
 }
@@ -68,7 +68,7 @@ export async function boxPackages(suite: Suite): Promise<BoxPackages> {
   const depsFiles = platform.inventory.map(({ path, size, sha256 }) => ({ path: path.slice('node_modules/'.length), size, sha256 }));
   await suite.evidence('linux-inputs.json', { ...pins, build: candidate.build, cliHash, native: platform.native });
   return {
-    installed, old, node, revision: pins.revision, archiveSha256: pins.archive,
+    installed, old, node, nodeSha256: platform.nodeSha256, revision: pins.revision, archiveSha256: pins.archive,
     async stage(root) {
       const channel = localChannel(root);
       await publishStage(channel, archive, pack, tree);

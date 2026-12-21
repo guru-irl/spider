@@ -40,7 +40,7 @@ async function qualify(suite: Suite): Promise<void> {
   const after = await observeBox(suite, packages, box);
   expect(after).toEqual(before);
   await suite.evidence('after-staging.json', after);
-  await observeWriters(suite, box, before);
+  await observeWriters(suite, packages, box, before);
 }
 
 export const scenarios: readonly ScenarioDefinition[] = [

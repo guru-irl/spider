@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Gurupungav Narayanan
 import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
+import { lstatSync, readFileSync } from 'node:fs';
 import { connect, createServer } from 'node:net';
 import { copyFile, cp, lstat, mkdir, readFile, readlink, realpath, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
@@ -27,6 +28,7 @@ import { readSelection } from '../../../roam/src/deploy-roster.js';
 import { captureWriters, checkWriterSnapshot } from '../../../roam/src/deploy-writer-enrollment.js';
 import { canonicalJson, parseSession, type Site } from '../../../roam/src/deploy-wire.js';
 import { observeBrokerFeatures } from '../../../roam/src/intercom-helper.js';
+import { loadHerdrConfig } from '../../../roam/src/host-config.js';
 import { runHc, selectedHcBinary } from '../harness/hc.js';
 import { readObserved } from '../harness/pi.js';
 import type { OwnedProcess } from '../harness/processes.js';
@@ -158,8 +160,25 @@ export async function observeBox(suite: Suite, packages: BoxPackages, box: Box):
     tree: pin.treeSha256, shim: shim.sha256, native: pin.legacy!.nativeSha256, build: live.build!.sha, terminal };
 }
 
+// Read the failing process before closing the RPC Pi. Never dump stat's command
+// field or retry an incomplete scan: the original failure must reach the runner.
+function descriptorFailure(error: NodeJS.ErrnoException): never {
+  const match = error.code === 'EACCES' && /^\/proc\/(\d+)\/fd(?:\/\d+)?$/.exec(error.path ?? '');
+  if (match) {
+    const pid = Number(match[1]);
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+      const [state, parent] = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+      console.log('R26-box: descriptor denial', JSON.stringify({ pid, state, parent: Number(parent), uid: lstatSync(`/proc/${pid}`).uid }));
+    } catch (failure) {
+      console.log('R26-box: descriptor denial', JSON.stringify({ pid, state: (failure as NodeJS.ErrnoException).code }));
+    }
+  }
+  throw error;
+}
+
 /** Observe the live v14 session and capture physical pins, not a writer grant. */
-export async function observeWriters(suite: Suite, box: Box, before: BoxObservation): Promise<void> {
+export async function observeWriters(suite: Suite, packages: BoxPackages, box: Box, before: BoxObservation): Promise<void> {
   const { site, pkg, machine } = box;
   // The fixture guard requires a private executable. Use the native client,
   // not the manager simulator used by other stories. Only show is requested.
@@ -185,7 +204,7 @@ export async function observeWriters(suite: Suite, box: Box, before: BoxObservat
     vi.stubEnv('SPIDER_TEST_ROAM_SYSTEMCTL', ctl);
     vi.stubEnv('XDG_RUNTIME_DIR', runtime);
     vi.stubEnv('XDG_CONFIG_HOME', machine.env.XDG_CONFIG_HOME);
-    const sample = await observeProcesses(site);
+    const sample = await observeProcesses(site).catch(descriptorFailure);
     const { boot, uid, rows, jobs, unknown, unknownWriters, rosterProblems } = sample;
     console.log('R26-box: raw observer', JSON.stringify({ owners: rows.length, unknown, unknownWriters, rosterProblems }));
     expect(boot).toBe(await localBootId());
@@ -203,7 +222,8 @@ export async function observeWriters(suite: Suite, box: Box, before: BoxObservat
     const session = parseSession({ home, boot, uid, file, cwd, kind: home.epoch === null ? 'resident' : 'managed', launcher: 'herdr-pane',
       terminal: terminal.id, core: terminal.core, placement: terminal.placement, createdAt: terminal.createdAt,
       ...readSelection(file, presence.selection as Parameters<typeof readSelection>[1]) });
-    const input = { sessions: [session], jobs, packageDir: pkg }, roots = [site.root, site.agentDir, cwd];
+    const herdr = { binary: loadHerdrConfig(site.root).core.binary, node: { path: packages.node, sha256: packages.nodeSha256 } };
+    const input = { sessions: [session], jobs, packageDir: pkg, herdr }, roots = [site.root, site.agentDir, cwd];
     const former = await formerWritersIndependent(site, roots);
     expect(former.transcripts).toContain(file);
     expect(former.stores).toContain(join(site.root, 'spider.db'));
@@ -229,19 +249,23 @@ export async function observeWriters(suite: Suite, box: Box, before: BoxObservat
       if (other.mode !== 'rpc') throw Error('expected RPC Pi');
       await other.rpc({ type: 'get_state' });
       const extra = { kind: 'pi', pid: other.pid, birth: snapshotBirth(other.pid) };
-      const held = await observeProcesses(site, input.sessions);
+      console.log('R26-box: RPC Pi', JSON.stringify({ pid: other.pid, uid }));
+      const held = await observeProcesses(site, input.sessions).catch(descriptorFailure);
       expect(held.rows).toHaveLength(1);
       expect(held.unknown).toBe(unknown + 1);
       expect(held.unknownWriters).toContainEqual(extra);
       console.log('R26-box: unowned Pi observed', JSON.stringify(extra));
       await expect(captureWriters(site, input, roots, boot)).rejects.toThrow(/^snapshot-writer$/);
     } finally { await other.close(); }
-    const restored = await observeProcesses(site, input.sessions);
+    const restored = await observeProcesses(site, input.sessions).catch(descriptorFailure);
     expect(restored.unknownWriters).toEqual(unknownWriters);
     expect(restored.unknown).toBe(unknown);
     const writers = await captureWriters(site, input, roots, boot);
     checkWriterSnapshot(writers, input, boot, uid);
     expect(writers.formerWritersSha256).toBe(sha(canonicalJson(former)));
+    const [listener] = listeners;
+    expect(writers.pins.find(p => p.pid === listener.pid)).toMatchObject({ role: 'child', birth: listener.birth, path: binary,
+      child: { kind: 'herdr-events', session: before.session, argv0: binary, argvPrefix: ['events', '--json'], clientSha256: sha(await readFile(binary)) } });
     expect(writers.pins.filter(p => p.role === 'owner').map(p => p.pid)).toEqual([before.pid]);
     expect(writers.pins.filter(p => p.role === 'broker').map(p => p.pid)).toEqual([before.broker]);
     // This is the raw view. Only journal-bound reconciliation may clear it.

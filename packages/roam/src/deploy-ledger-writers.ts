@@ -130,6 +130,7 @@ export async function formerWriters(site: Site, roots: readonly string[],retired
       check(enrolled(path));
       try { await lstat(path); }
       catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return; throw error; }
+      check(userDataDirectory(await lstat(dirname(path))));
       await walk(path, 12);
     };
     for (const name of ['processes', 'terminals', 'leases', 'resume-starts', 'id-locks', 'handoffs', 'feed-writers', 'jobs', 'launch-environments']) await ifPresent(join(herdr, name));
@@ -171,6 +172,16 @@ export async function formerWriters(site: Site, roots: readonly string[],retired
           else if (/^(sessionFile|session_file|transcript|transcriptPath)$/.test(key) || item.endsWith('.jsonl')) add(transcripts, item);
           else if (/^(file|statePath|journalPath)$/.test(key)) add(state, item);
         } else visit(item);
+      }
+    }
+    // Check unsettled database inputs without opening SQLite or adding transient
+    // sidecars to the set of paths that must remain identical after a stop.
+    for (const file of [history, ...stores]) {
+      for (const path of [file, `${file}-wal`, `${file}-shm`, `${file}-journal`]) {
+        const info = await lstat(path).catch(error => {
+          if (error.code !== 'ENOENT') throw error;
+        });
+        if (info) check(userDataFile(info) && await realpath(path) === path && userDataDirectory(await lstat(dirname(path))));
       }
     }
     if (options.independent) return {machine:site.machine,stores:[...stores].sort(),state:[...state].sort(),transcripts:[...transcripts].sort()};
@@ -454,6 +465,7 @@ export async function readLedgerEvidence(site: Site, input: Basis, authority: Wr
     feeds: [...await readFeedWriterRecords(join(site.root, 'herdr'), uid)], sockets: await sockets(endpoint(site))
   };
   const sidecars = [...databases(site, input)].flatMap(file => ['-shm', '-wal', '-journal'].map(suffix => file + suffix));
+  const parents = new Set<string>();
   for (const path of new Set([...paths, ...sidecars])) {
     const info = await lstat(path, { bigint: true }).catch(error => {
       if (error.code === 'ENOENT' && !required.has(path)) return null;
@@ -463,9 +475,11 @@ export async function readLedgerEvidence(site: Site, input: Basis, authority: Wr
     const directory = !('authority' in input) && (input.sources.transcriptRoots.includes(path) ||
       ['locks','v0-locks','move-folder-locks'].some(name=>path===join(site.root,'roam',name)));
     check(await realpath(path) === path && (directory ? userDataDirectory(info, uid) : userDataFile(info, uid)));
+    if (!directory) parents.add(dirname(path));
     data.files.push({ path, dev: info.dev, ino: info.ino });
   }
-  for (const path of ('authority' in input?input.transcriptRoots:input.sources.transcriptRoots)) {
+  for (const path of ('authority' in input ? input.transcriptRoots : input.sources.transcriptRoots)) parents.add(path);
+  for (const path of parents) {
     const info = await lstat(path);
     check(userDataDirectory(info, uid) && await realpath(path) === path);
   }

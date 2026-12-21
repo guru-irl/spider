@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import fs, { appendFileSync, copyFileSync, existsSync, fstatSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, unlinkSync, writeFileSync } from "node:fs";
+import fs, { appendFileSync, chmodSync, copyFileSync, existsSync, fstatSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, unlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import childProcess from "node:child_process";
 import net from "node:net";
@@ -14,7 +14,7 @@ import { createReplica } from "../../../db-core/src/__tests__/roam-v14-replica";
 import { BOX, HUB, WORK_KEY, nativeInput, roamingInput, type FixtureInput } from "../../../db-core/src/__tests__/fixtures/upgrade-plan";
 import { main } from "../cli";
 import * as runtime from "../runtime";
-import { collectOffline } from "../ledger-upgrade-inventory";
+import { collectOffline, coldDatabaseDigest, databaseBytes } from "../ledger-upgrade-inventory";
 
 const MACHINE = "11111111-1111-4111-8111-111111111111";
 
@@ -65,6 +65,37 @@ function fixture() {
     { out: text => out.push(text), err: text => err.push(text) });
   return { global, named, discovered, namedPath, discoveredPath, outside, source, sources, save, run, out, err };
 }
+
+it.each([0o664, 0o666, 0o4644])("checks mode %i on both catalog reads and cold store rechecks", mode => {
+  const f = fixture(), path = join(f.global.root, "spider.db");
+  chmodSync(f.global.root, 0o755); chmodSync(path, 0o644);
+  expect(coldDatabaseDigest(path)).toBe(createHash("sha256").update(databaseBytes(path)).digest("hex"));
+  expect(statSync(path).mode & 0o7777).toBe(0o644);
+  chmodSync(path, mode);
+  expect(() => databaseBytes(path)).toThrow("Unsafe file");
+  expect(() => coldDatabaseDigest(path)).toThrow("Unsafe file");
+});
+
+it("holds writable store directories even with an intact store", () => {
+  const f = fixture(); chmodSync(f.named.root, 0o775);
+  expect(() => coldDatabaseDigest(f.namedPath)).toThrow("Unsafe directory");
+  expect(() => databaseBytes(f.namedPath)).toThrow("Unsafe directory");
+});
+
+it("records unsafe transcript evidence instead of using a writable session or directory", () => {
+  const f = fixture(), root = join(f.named.root, "transcripts"), file = join(root, "session.jsonl");
+  mkdirSync(root); chmodSync(root, 0o755);
+  writeFileSync(file, JSON.stringify({ type: "session", version: 3, id: "root", cwd: f.named.root, timestamp: "2026-01-01T00:00:00.000Z" }) + "\n");
+  chmodSync(file, 0o644); f.source.transcriptRoots.push(root);
+  const read = () => collectOffline(f.source, { cohort: "fixture", scratchRoot: f.outside });
+  expect(read().headers.map(row => row.path)).toContain(file);
+  chmodSync(file, 0o664);
+  const changed = read();
+  expect(changed.headers.map(row => row.path)).not.toContain(file);
+  expect(changed.errors).toContainEqual(expect.objectContaining({ code: "transcript-unreadable", path: file }));
+  chmodSync(file, 0o644); chmodSync(root, 0o2755);
+  expect(read().errors).toContainEqual(expect.objectContaining({ code: "transcript-root-unreadable", path: root }));
+});
 
 it("collects declared and catalog discovered legacy files with stable private evidence", async () => {
   const f = fixture(); f.save();

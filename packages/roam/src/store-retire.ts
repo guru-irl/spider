@@ -595,6 +595,7 @@ function capture(db: Database.Database): Record<string, Table> {
   return result;
 }
 function catalogSnapshot(file: string): { source: CatalogSource; bytes: Buffer; stat: BigIntStats } {
+  if (!userDataDirectory(lstatSync(dirname(file)))) throw Error("ancestor-unsafe");
   const before = lstatSync(file, { bigint: true });
   const bytes = databaseBytes(file, 256 * 1024 * 1024), after = lstatSync(file, { bigint: true });
   if (before.dev !== after.dev || before.ino !== after.ino || before.size !== after.size || before.mtimeNs !== after.mtimeNs || before.ctimeNs !== after.ctimeNs) throw Error("catalog-changed");

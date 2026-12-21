@@ -1,6 +1,6 @@
-import { userDataFile } from "./user-data-integrity";
+import { userDataDirectory, userDataFile } from "./user-data-integrity";
 import {lstatSync,realpathSync,statfsSync} from 'node:fs';
-import {join} from 'node:path';
+import {dirname,join} from 'node:path';
 import {calculateLegacySpace,type LegacyProbe,type SpaceKind,type SpaceVolume} from './deploy-ledger-bootstrap';
 import type {FormerWriters} from './deploy-ledger-writers';
 import {canonicalJson,type Site} from './deploy-wire';
@@ -33,6 +33,7 @@ export function spaceBudget(input:Demand,read:(path:string)=>Reading=volume):Spa
   // Backup and manifest writers need headroom even for an empty source.
   let copy=16*mib;
   for(const path of paths){
+    check(userDataDirectory(lstatSync(dirname(path))));
     let bytes=0;
     for(const suffix of path.endsWith('.db')?['','-wal','-shm','-journal']:['']){
       const file=path+suffix,stat=lstatSync(file,{throwIfNoEntry:false});

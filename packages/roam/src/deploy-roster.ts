@@ -1,4 +1,4 @@
-import { userDataFile } from "./user-data-integrity";
+import { userDataDirectory, userDataFile } from "./user-data-integrity";
 import { isThinkingLevel } from "@spider/db-core/thinking";
 import { type TurnObservation, type CensusStrictness, type CensusResult, ownersStopped } from "./deploy-census-check";
 export { type TurnObservation, type CensusStrictness, type CensusResult, requireMigrationQuiet } from "./deploy-census-check";
@@ -98,7 +98,7 @@ type Pin = {session:string;leaf:string;bytes:number;sha256:string;terminalPid:nu
 type BrokerOwner = {session:string;pid:number;birth:string};
 type PinnedRoster = {boot:string;bySession:Map<string,Pin>;brokers:BrokerOwner[]};
 function transcript(file:string, prior?:Pick<Pin,'leaf'|'bytes'|'sha256'>):Transcript {
-  if (!isAbsolute(file) || resolve(file) !== file || realpathSync(file) !== file) invalid();
+  if (!isAbsolute(file) || resolve(file) !== file || realpathSync(file) !== file || !userDataDirectory(lstatSync(dirname(file)))) invalid();
   const fd = openSync(file,constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   const entries = new Map<string,Entry>();
   const hash = createHash("sha256"), prefix = createHash("sha256"), buffer = Buffer.allocUnsafe(64*1024);

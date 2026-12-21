@@ -88,7 +88,7 @@ export async function measureSite(site:Site,node:string,safetyBytes:number):Prom
     detachedPath=env.PATH;
   } catch {throw Error('snapshot-detachedPath');}
   const admission=await readAdmission(site.root);
-  if (!deployEnrolled(site.root) || admission.state!=='valid' || admission.mode!=='normal' || admission.run===null) throw Error('snapshot-priorGeneration');
+  if (!deployEnrolled(site.root) || admission.state!=='valid' || admission.mode!=='normal') throw Error('snapshot-priorGeneration');
   const fields={freeBytes,detachedPath,safetyBytes,priorGeneration:admission.generation};
   checkSnapshotFields(fields,safetyBytes,node);
   return fields;

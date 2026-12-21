@@ -7,7 +7,8 @@ import { withTrialWorker, type TrialGrant } from "./deploy-trial-worker";
 import { spawn } from "node:child_process";
 import { lstatSync } from "node:fs";
 import { verifyLocalStage } from "./deploy-stage";
-import { measureSite, captureSnapshot, snapshotBirth, snapshotLimit, validSnapshots, readSiteSnapshot } from "./deploy-snapshot";
+import { measureSite, captureSnapshot, checkSnapshotFields, snapshotBirth, snapshotLimit, validSnapshots, readSiteSnapshot } from "./deploy-snapshot";
+import { collectSnapshotFacts } from "./deploy-snapshot-facts";
 import { parseSnapshot, snapshotAction, snapshotArgv, type SnapshotRequest } from "./deploy-wire";
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, constants, fsyncSync, linkSync, openSync, unlinkSync, writeFileSync } from "node:fs";
@@ -210,7 +211,9 @@ async function runSnapshotJob(site:Site,args:readonly string[],stdin:Buffer,io:I
   const base={version:1 as const,run:q.run,action:q.action,nonce:q.nonce,machine:q.target,role:q.role,workerSha256:q.workerSha256,boot};
   let receipt:WireReceipt;
   try {
-    const facts={...await captureSnapshot(site,q,boot),...await measureSite(site,q.stage.node.path,q.policy[q.target])};
+    const captured=await captureSnapshot(site,q,boot);
+    const facts={...captured,...await measureSite(site,q.stage.node.path,q.policy[q.target]),...collectSnapshotFacts(site,captured)};
+    checkSnapshotFields(facts,q.policy[q.target],q.stage.node.path,{run:q.run,core:q.core});
     const bytes=Buffer.from(canonicalJson({request:q,boot,facts}));
     if (bytes.length>snapshotLimit) throw Error("snapshot-limit");
     const artifact={name:"snapshot.json",bytes:bytes.length,sha256:hash(bytes)};

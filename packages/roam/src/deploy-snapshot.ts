@@ -29,6 +29,7 @@ import type { Home } from "./fleet-record";
 import { artifactPath, snapshotAction, parseSnapshot, parseReceipt, type WireReceipt, canonicalJson, strictFleetJson, type Site, type SnapshotRequest, type Job } from "./deploy-wire";
 
 import { snapshotLimit, validSnapshots, type SnapshotMap, type SnapshotRef } from "./deploy-snapshot-map";
+import { checkEnrollmentFacts, type EnrollmentFacts } from "./deploy-snapshot-facts";
 export { snapshotLimit, validSnapshots, type SnapshotMap, type SnapshotRef } from "./deploy-snapshot-map";
 const hash=(bytes:Buffer|string)=>createHash("sha256").update(bytes).digest("hex");
 const keys=(v:unknown,names:string):v is Record<string,unknown>=>!!v && typeof v==="object" && !Array.isArray(v) && Object.keys(v).sort().join()===names;
@@ -58,13 +59,14 @@ export function reservePolicy(bytes:Buffer,expected:string,machines:readonly Mac
       !machines.every(m=>isMachineId(m) && Number.isSafeInteger(policy[m]) && Number(policy[m])>0)) throw Error('reserve-invalid');
   return policy as Record<MachineId,number>;
 }
-export function checkSnapshotFields(f:Partial<SiteMeasures>,reserve:number,node:string):asserts f is SiteMeasures {
+export function checkSnapshotFields(f:Partial<SiteMeasures>,reserve:number,node:string,bound?:{run:string;core:string}):asserts f is SiteMeasures {
   if (!Number.isSafeInteger(f.freeBytes) || f.freeBytes!<0) throw Error('snapshot-freeBytes');
   if (!Number.isSafeInteger(reserve) || reserve<=0 || f.safetyBytes!==reserve) throw Error('snapshot-safetyBytes');
   if (f.freeBytes!<reserve) throw Error('space-unavailable');
   if (typeof f.detachedPath!=='string' || f.detachedPath.split(':')[0]!==dirname(node) ||
       !f.detachedPath.split(':').every(isAbsolute)) throw Error('snapshot-detachedPath');
   if (!Number.isSafeInteger(f.priorGeneration) || f.priorGeneration!<0 || !Number.isSafeInteger(f.priorGeneration!+2)) throw Error('snapshot-priorGeneration');
+  if (bound) checkEnrollmentFacts(f,bound);
 }
 export async function measureSite(site:Site,node:string,safetyBytes:number):Promise<SiteMeasures> {
   let freeBytes:number,detachedPath:string;
@@ -84,7 +86,7 @@ export async function measureSite(site:Site,node:string,safetyBytes:number):Prom
   checkSnapshotFields(fields,safetyBytes,node);
   return fields;
 }
-export type SnapshotFacts = Partial<SiteMeasures> & {sessions?:readonly Session[];homes:readonly Home[];rosterSha256:string;settingsSha256:string;policySha256:string;configSha256:string;
+export type SnapshotFacts = Partial<SiteMeasures> & EnrollmentFacts & {sessions?:readonly Session[];homes:readonly Home[];rosterSha256:string;settingsSha256:string;policySha256:string;configSha256:string;
   loader:string;loaderSha256:string;activeBuild:string;activeCli:string;activeSha256:string;jobs:readonly Job[]};
 
 // Read the kernel's birth record directly; even a signal-zero probe is unnecessary.
@@ -142,7 +144,7 @@ async function servicePaths(site:Site):Promise<Job[]> {
   });
 }
 
-export async function captureSnapshot(site:Site,q:Pick<SnapshotRequest,"core"|"controller">,boot:string):Promise<SnapshotFacts> {
+export async function captureSnapshot(site:Site,q:Pick<SnapshotRequest,"core"|"controller">,boot:string):Promise<Omit<SnapshotFacts,keyof EnrollmentFacts>> {
   const root=join(site.root,"herdr"), config=readLocalRoamIdentity(site.root);
   if (config.machineId!==site.machine || config.role!==site.role || !config.enabled) throw Error("snapshot-identity");
   const locks=await listIdLockOwners(root), records=await createProcessPresence(root).list();
@@ -210,11 +212,11 @@ export function verifySnapshotBytes(q:SnapshotRequest,receipt:WireReceipt,bytes:
       bytes.length>snapshotLimit || bytes.length!==artifact.bytes || hash(bytes)!==artifact.sha256 || receipt.effectSha256!==artifact.sha256) throw Error("snapshot-conflict");
   const doc=strictFleetJson(bytes);
   if (!keys(doc,"boot,facts,request") || doc.boot!==receipt.boot || canonicalJson(doc.request)!==canonicalJson(q) ||
-      !bytes.equals(Buffer.from(canonicalJson(doc))) || !keys(doc.facts,"activeBuild,activeCli,activeSha256,configSha256,detachedPath,freeBytes,homes,jobs,loader,loaderSha256,policySha256,priorGeneration,rosterSha256,safetyBytes,sessions,settingsSha256")) throw Error("snapshot-conflict");
+      !bytes.equals(Buffer.from(canonicalJson(doc))) || !keys(doc.facts,"activeBuild,activeCli,activeSha256,configSha256,detachedPath,freeBytes,homes,installed,jobs,loader,loaderSha256,managers,policySha256,priorGeneration,readiness,roots,rosterSha256,safetyBytes,sessions,settingsSha256,shim")) throw Error("snapshot-conflict");
   if (!Array.isArray(doc.facts.sessions)) throw Error('snapshot-sessions');
   const sessions=doc.facts.sessions.map(parseSession);
   if (sessions.some(s=>s.home.machine!==q.target || s.core!==q.core) || sessionDigest(sessions)!==doc.facts.rosterSha256 ||
       canonicalJson(sessions.map(s=>s.home))!==canonicalJson(doc.facts.homes)) throw Error('snapshot-sessions');
-  checkSnapshotFields(doc.facts,q.policy[q.target],q.stage.node.path);
+  checkSnapshotFields(doc.facts,q.policy[q.target],q.stage.node.path,{run:q.run,core:q.core});
   return doc.facts as SnapshotFacts;
 }

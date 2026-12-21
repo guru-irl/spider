@@ -404,7 +404,8 @@ function records(site: Site, input: Inventory, data: LedgerEvidence) {
 }
 async function claims(site: Site, input: Pick<Inventory,'state'>, data: LedgerEvidence, scope?: PreStopScope) {
   const root = join(site.root, 'herdr');
-  for (const lock of await listIdLockOwners(root)) {
+  const locks = await listIdLockOwners(root);
+  for (const lock of locks) {
     data.claims.push({ session: lock.sessionId, pid: lock.identity.pid, birth: lock.identity.startIdentity, boot: lock.bootId });
   }
   const mappings = await createTerminalRegistry(root).list(), leases = createSessionLeases(root);
@@ -428,9 +429,15 @@ async function claims(site: Site, input: Pick<Inventory,'state'>, data: LedgerEv
     if (dirname(path) === join(root, 'leases')) {
       const match = active.filter(({ owner }) => owner.sessionFile && basename(path) === `${registryHash(owner.sessionFile)}.json`);
       check(match.length === 1 && match[0].owner.sessionFile);
-      const lease = await leases.get(match[0].owner.sessionFile);
-      check(lease?.bootId);
-      data.claims.push({ session: match[0].owner.sessionId, pid: lease.pid, birth: lease.startIdentity, boot: lease.bootId });
+      const session = match[0].owner.sessionId, lease = await leases.get(match[0].owner.sessionFile);
+      check(lease);
+      // Switch and bookkeeping leases omit the boot. Only the ID lock for
+      // this exact session and process can independently establish it.
+      const owners = locks.filter(lock => lock.sessionId === session), lock = owners[0];
+      check(owners.length === 1 && lock.bootId && lock.identity.pid === lease.pid &&
+        lock.identity.startIdentity === lease.startIdentity && (lease.bootId === undefined || lease.bootId === lock.bootId));
+      check(!scope || scope.sessions.some(row => row.home.sessionId === session && row.boot === lock.bootId));
+      data.claims.push({ session, pid: lease.pid, birth: lease.startIdentity, boot: lock.bootId });
     }
     if (path.startsWith(join(root, 'resume-starts') + '/')) {
       const match = mappings.filter(({ owner }) => dirname(path) === join(root, 'resume-starts', terminalIdentityKey(owner.terminal)));

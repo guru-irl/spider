@@ -1,9 +1,11 @@
-import { createHash } from "node:crypto";
+import {execFileSync} from 'node:child_process';
+import {chmodSync,existsSync} from 'node:fs';
+import {createHash} from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it, onTestFinished } from "vitest";
 import { canonicalJson, type Artifact, type Provider, type Request, type Site } from "../deploy-wire";
-import { bindPreparationPorts, checkPostSyncSettlement, readJournaledSettlementList, readJournaledWriterCensus, publishSettlement, prepareLedger, preparationProviders, type Driver, type PrepareBindings, type PrepPorts, type Pin, type BackupProof, type PlanScope, type ScopeProjection, type CompletedPlan } from "../deploy-ledger-prepare";
+import { bindColdSettler, bindPreparationPorts, checkPostSyncSettlement, readJournaledSettlementList, readJournaledWriterCensus, publishSettlement, prepareLedger, preparationProviders, type Driver, type PrepareBindings, type PrepPorts, type Pin, type BackupProof, type PlanScope, type ScopeProjection, type CompletedPlan } from "../deploy-ledger-prepare";
 import { bindJournalPreparation, bindJournalTrial } from "../deploy-ledger-journal-bindings";
 import type { FleetRun } from "../fleet-record";
 
@@ -491,6 +493,22 @@ describe("first-plan providers", () => {
     expect(calls).toEqual(['pre','global','pre','stores','pre','list']);expect(f.log).not.toContain('cold');
     f.request.ordinal=9;
     await expect(providers.get('db:list' as never)!.act(f.site,f.request)).rejects.toThrow();
+  });
+  it('rechecks the settled store without requiring sidecars removed by SQLite',async()=>{
+    const f=providerFixture('db:settle'),root=mkdtempSync(join(process.env.TMPDIR!,'settle-readback-'));
+    onTestFinished(()=>rmSync(root,{recursive:true,force:true}));
+    const path=join(root,'store.db');
+    execFileSync(process.execPath,['-e',`const db=require('better-sqlite3')(process.argv[1]);
+      db.pragma('journal_mode=WAL');db.exec('CREATE TABLE data(v)');db.pragma('wal_checkpoint(TRUNCATE)');process.exit(0)`,path]);
+    const sidecars=[path+'-wal',path+'-shm'];
+    for(const file of [path,...sidecars])chmodSync(file,0o600);
+    const state=[...sidecars,join(root,'other.db-wal')];writeFileSync(state[2],'',{mode:0o600});
+    const original=await f.ports.readInventory(f.site,f.ref),seen:string[][]=[];
+    const settle=bindColdSettler(f.ports.cold,{deps:{holders:()=>new Map()},async exclusion(_,inventory){
+      seen.push([...inventory.state]);expect(inventory.state.every(path=>existsSync(path))).toBe(true);
+    },async publish(){return f.ref.artifact;}});
+    await settle(f.site,{...original,stores:[path],state},f.ref.from);
+    expect(seen).toEqual([state,[state[2]]]);
   });
   it('settles only after fresh quiet and writer exclusion',async()=>{
     const f=providerFixture('db:settle');f.setInput({version:1,verb:'db:settle',inventory:f.ref});

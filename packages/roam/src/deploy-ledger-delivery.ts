@@ -1,6 +1,6 @@
 import type { At, Pin, Ref, Cut, Driver } from './deploy-migration';
 export type { At, Pin, Cut, Driver } from './deploy-migration';
-import type { Inventory } from './deploy-ledger-sources';
+import { checkRetiredInventory, type Inventory } from './deploy-ledger-sources';
 export type { Inventory } from './deploy-ledger-sources';
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
@@ -62,14 +62,17 @@ function decode(data:Buffer):unknown {
   hold(data.equals(canonical) || data.equals(Buffer.concat([canonical,Buffer.from("\n")])));
   return value;
 }
-function parseInventory(value:unknown,machine:MachineId):Inventory {
-  hold(shape(value,"sources stores state replyBytes digest") && Array.isArray(value.stores) && value.stores.length>0 && value.stores.length<=20000 &&
+function parseInventory(value:unknown,machine:MachineId,run:string):Inventory {
+  hold((shape(value,"sources stores state replyBytes digest") || shape(value,"sources stores state replyBytes digest retired")) && Array.isArray(value.stores) && value.stores.length>0 && value.stores.length<=20000 &&
     value.stores.every(x => text(x) && isAbsolute(x) && resolve(x)===x) && unique(value.stores) && Array.isArray(value.state) &&
     value.state.every(x => text(x) && isAbsolute(x) && resolve(x)===x) && unique(value.state) && natural(value.replyBytes) && value.replyBytes>0 && digest(value.digest));
   const sources=parseSourceList(value.sources);
   hold(sources.machine===machine && equal(sources,value.sources));
-  const result={sources,stores:value.stores as string[],state:value.state as string[],replyBytes:value.replyBytes,digest:value.digest};
-  hold(result.digest===sha(canonicalJson({sources:result.sources,stores:result.stores,state:result.state,replyBytes:result.replyBytes})));
+  const body={sources,stores:value.stores as string[],state:value.state as string[],replyBytes:value.replyBytes,
+    ...(Object.hasOwn(value,"retired")?{retired:value.retired as NonNullable<Inventory["retired"]>}:{})};
+  hold(value.digest===sha(canonicalJson(body)));
+  const result={...body,digest:value.digest};
+  checkRetiredInventory(result,run);
   return result;
 }
 function checkCold(value:{census:CensusResult;restarters:RestarterCheck}):void {
@@ -99,7 +102,7 @@ async function context(p:DeliveryPorts,d:Driver):Promise<DeliveryContext> {
       natural(s.ageLimitMs) && s.ageLimitMs>0 && s.backup.machine===s.machine && isArray(s.common) && unique(s.common) &&
       isArray(s.expectedOperations) && s.expectedOperations.every(text) && unique(s.expectedOperations) && (s.machine===c.hub || s.expectedOperations.length>0));
     hold(s.inventory.machine===s.machine);
-    const inventory=parseInventory(decode(await readPin(p,d,s.inventory)),s.machine);
+    const inventory=parseInventory(decode(await readPin(p,d,s.inventory)),s.machine,d.run.spec.run);
     hold(inventory.digest===s.inventoryDigest);
     await readPin(p,d,s.backup);
     hold(s.backupObservation && s.backupObservation.machine===c.hub && /^observe-[a-f0-9]{32}$/.test(s.backupObservation.ref.from.slot));
@@ -275,7 +278,7 @@ export async function observeStreams(site:Site,inventory:Inventory,at:At):Promis
 async function readStreams(site:Site,inventory:Inventory,at:At):Promise<Artifact> {
   hold(at.slot==="act" || /^observe-[a-f0-9]{32}$/.test(at.slot));
   const p=ports(); checkCold(await p.cold(site,at));
-  inventory=parseInventory(inventory,site.machine);
+  inventory=parseInventory(inventory,site.machine,at.run);
   const stores:StreamSample["stores"][number][]=[],unassigned:string[]=[];
   for (const file of inventory.stores) {
     hold(text(file) && isAbsolute(file) && resolve(file)===file);

@@ -355,7 +355,7 @@ export async function runDeploy(root:string,args:readonly string[],io:IO,ports:D
       return 3;
     } catch (error) {
       const message = error instanceof Error ? error.message : "";
-      io.err(message==='apply-bindings-missing'?'Apply bindings missing.\n':message==='new-trial-required'?'A new trial is required for this scope.\n':['trial-scope-invalid','trial-policy-invalid','trial-admission-unavailable','trial-shim-missing','trial-loader-provider-missing','trial-inert-shim-missing','trial-inert-shim-invalid','trial-restarters-missing','trial-site-bindings-missing','active-run-exists','route-unavailable'].includes(message) ? `${message}\n` : message === "driver-unavailable" ? "Preflight driver unavailable.\n" :
+      io.err(message==='apply-bindings-missing'?'Apply bindings missing.\n':message==='new-trial-required'?'A new trial is required for this scope.\n':['trial-scope-invalid','trial-policy-invalid','trial-admission-unavailable','trial-launch-unavailable','trial-launch-stale','trial-launch-reserved','trial-launch-unauthenticated','trial-launch-owner','trial-launch-holder','trial-launch-environment','trial-launch-unspent','trial-shim-missing','trial-loader-provider-missing','trial-inert-shim-missing','trial-inert-shim-invalid','trial-restarters-missing','trial-site-bindings-missing','active-run-exists','route-unavailable'].includes(message) ? `${message}\n` : message === "driver-unavailable" ? "Preflight driver unavailable.\n" :
         message === "migration-unavailable" ? "Migration provider unavailable.\n" : "Deployment refused.\n");
       return 1;
     }

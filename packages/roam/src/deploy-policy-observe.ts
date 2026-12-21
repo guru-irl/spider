@@ -1,3 +1,6 @@
+import {terminalSource} from './deploy-terminal-source';
+import {launchPin,readTerminalLaunch} from './deploy-terminal-record';
+import type {LaunchPin} from './deploy-ledger-policy';
 import {createHash} from 'node:crypto';
 import {lstatSync,realpathSync} from 'node:fs';
 import {dirname,join} from 'node:path';
@@ -60,10 +63,21 @@ export function restarterInventory(owner:number,input:TriggerInputs):RestarterPo
   return {channels};
 }
 
-export async function observeRestarterPolicy(site:Site,manager:ManagerCommandPorts,inventory:ManagerInventoryObservation):Promise<RestarterPolicy>{
+export async function observeRestarterPolicy(site:Site,manager:ManagerCommandPorts,inventory:ManagerInventoryObservation,launches?:LaunchPin[]):Promise<RestarterPolicy>{
   const {route}=inventory,probe=createCoreProbe(route,manager),dir=await proveCoreDirectory(route,probe);
   const client=pinnedPanes(site,route,localBootId,createPinnedTerminalKeepClient(route,manager),probe);
   const roster=await client.roster(),live=await client.snapshot();
+  if(launches && roster.length){
+    const mappings=await createTerminalRegistry(join(site.root,'herdr')).list((_file,error)=>{throw error;});
+    const source=terminalSource(site,route),boot=await localBootId();
+    for(const {address,session,createdAt,pid,birth,ownerPid,ownerBirth} of roster){
+      const rows=mappings.filter(m=>m.owner.sessionId===session && m.owner.terminal.address===address);
+      const owner=rows[0]?.owner;
+      if(pid!==ownerPid || birth!==ownerBirth || rows.length!==1 || !owner?.sessionFile)throw Error('trial-launch-owner');
+      launches.push(launchPin(await readTerminalLaunch(site,route,{address,session,created_ms:createdAt,pid,birth,boot,cwd:owner.cwd,file:owner.sessionFile},source)));
+    }
+    launches.sort((a,b)=>a.session.localeCompare(b.session));
+  }
   const registry=strictFleetJson(privateBytes(join(dir,'terminals.json'),8*1048576)) as {terminals:Record<string,Record<string,unknown>>};
   const panes=roster.map(({address,session,createdAt,pid,birth})=>{
     const row=live.find(t=>t.address===address),saved=registry.terminals[registryId(address)];
@@ -100,7 +114,7 @@ export async function observeDraft(root:string,machine:string):Promise<DeployMac
   const jobs=await createManagerJobs(manager).observeJobs(root);
   const first=await observe(jobs.map(j=>row(j.label))),managers=first.listed.map(row),inventory=await observe(managers);
   check(matchManagerInventory(managers,inventory) && canonicalJson(first.listed)===canonicalJson(inventory.listed));
-  const restarters=await observeRestarterPolicy(site,manager,inventory);
+  const launches:LaunchPin[]=[],restarters=await observeRestarterPolicy(site,manager,inventory,launches);
   const approved=new Set([site.root,site.agentDir]),transcripts=new Set<string>();
   for(const name of ['sessions','subagent-sessions']){
     const path=join(site.agentDir,name);if(lstatSync(path,{throwIfNoEntry:false}))transcripts.add(path);
@@ -116,6 +130,6 @@ export async function observeDraft(root:string,machine:string):Promise<DeployMac
   const {path,sha256}=captureLegacyShim(join(site.agentDir,'extensions/spider.ts'));
   const arch=process.arch;check(arch==='x64' || arch==='arm64');
   const nodePath=realpathSync(process.execPath),installation=await draftInstallation(site,nodePath);
-  return {platform,arch,...installation,nodePath,managers,restarters,reserveBytes:1024**3,shim:{path,sha256},
+  return {platform,arch,...installation,launches,nodePath,managers,restarters,reserveBytes:1024**3,shim:{path,sha256},
     roots:{approved:[...approved].sort(),transcripts:[...transcripts].sort(),formerWriters:[],state:[]}};
 }

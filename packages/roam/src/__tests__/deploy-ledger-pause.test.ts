@@ -160,6 +160,7 @@ function fleet(size = 1, { empty = false, scriptedPeers = false } = {}) {
           journal: async () => { state.journal = true; },
           readback: async at => ({ ...at, slot: 'observe-' + digest(String(ordinal++)).slice(0,32) }),
           permit: async () => pin && { artifact: pin, from: { run, action: pauseAction, slot: 'act' } },
+          captureLaunch:async row=>digest(row.home.sessionId),
           pinStopped:async row=>({session:row.home.sessionId,leaf:'leaf',bytes:12,sha256:digest(row.file)}),
           cohort: async () => checkStopSet(driver, pins()),
           drain: async (_s, roster, p) => {
@@ -673,7 +674,7 @@ it('apply stops one journal-bound session at a time and records the remaining wr
   x.completeStop(first,claim.sha256);
   const pinned=stoppedCensus(x.getCurrent(),x.one.site,x.rows[0]);
   expect(pinned.ref).toEqual({from:{run,action:first.action,slot:'act'},artifact:census});
-  expect(pinned.pin.session).toBe(x.rows[0].home.sessionId);
+  expect(pinned.pin).toMatchObject({session:x.rows[0].home.sessionId,launchSha256:digest(x.rows[0].home.sessionId)});
   const file=artifactPath(x.one.site,run,first.action,'act','receipt.json'),original=readFileSync(file);
   const replacement=`${file}.next`;
   writeFileSync(replacement,encodeReceipt({...receipt,effectSha256:digest('different')}),{mode:0o600});renameSync(replacement,file);

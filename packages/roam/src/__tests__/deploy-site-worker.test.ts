@@ -1,3 +1,4 @@
+import {readTerminalLaunch,saveTerminalLaunch} from '../deploy-terminal-record';
 import {hubServiceLabel} from '../launchd';
 import {writeNativeFixture} from './deploy-native-fixture';
 import {nativeClosureRelPaths} from '../deploy-v14-native-closure';
@@ -216,15 +217,23 @@ async function fixture(phase:'paused'|'settle'|'restore'|'busy'|'unpublished'|'f
   Object.assign(documents,{readiness:spec.stages![machine].receipt,staticInspection:{version:'1.2.3',node:local.nodePath,nodeSha256:d},shim:{...shim,mode:'active'}});
   fake.snapshot={...structuredClone(documents),native:writeNativeFixture(root,nativeClosureRelPaths(local.platform,local.arch)),writers:{formerWritersSha256:authority.formerWritersSha256,pins:[]},managerInventory:documents.managers,rootIdentities:observeApprovedRoots([root]),roots:{roots:[root],formerWriters:[],state:[],transcriptRoots:disposable?[]:[root]},deployPolicySha256:scope.policy,activeBuild:fixtureBuild.join('\n'),activeCli:'/cli',activeSha256:d,loader,loaderSha256:shim.sha256,homes:sessions.map(s=>s.home),rosterSha256:sessionDigest(sessions),settingsSha256:settings[machine],policySha256:d,configSha256:d,jobs:priorJobs} as unknown as SnapshotFacts;
   if(phase==='partial'){
+    const pi=join(root,'pi');write(pi,Buffer.from('fixture pi'));chmodSync(pi,0o700);
     for(const [index,row] of sessions.slice(0,2).entries()){
       const action=actionId(run,machine,'stop',hash(spec),3+index),session=row.home.sessionId;
       const effect={action,target:machine,step:'stop' as const,session};
       scenario.add({kind:'intent',...effect,inputsSha256:d});
       const nonce=log.journal.at(-1)!.nonce!;
       const transcript=transcripts.get(session)!;
+      const live={...row.home.owner!,pi:true,parent:4,env:{}};
+      const captured=await readTerminalLaunch(site,{socket:'/socket',coreId:row.core},
+        {...row.home.owner!,boot,session,address:row.terminal,created_ms:row.createdAt,file:row.file,cwd:row.cwd},{
+          process:async()=>live,holder:async()=>({instance:'holder',pid:4,birth:'holder-birth'}),
+          get:async()=>({pid:live.pid,address:row.terminal,created_ms:row.createdAt,state:'live',holder:'holder',cwd:row.cwd,
+            labels:{'herdr.space':'space','herdr.tab':'tab'},argv:[pi,'--session',row.file]})});
+      const launchSha256=saveTerminalLaunch(site,run,captured,captured.sha256);
       const census=put(action,`census-${String(index+1).repeat(16)}.json`,{version:1,strictness:'migration',unknown:0,unknownSessions:[],unknownWriters:[],
         homes:[{...row.home,owner:null}],turns:[{session,owner:row.home.owner,state:'stopped',boot}],busy:[],details:[],auxiliaries:[],holders:[],tiedBrokers:[],
-        final:[{session,leaf:'b',bytes:transcript.length,sha256:sha(transcript)}],writers:{name:'writers.json',sha256:d,bytes:2}});
+        final:[{session,leaf:'b',bytes:transcript.length,sha256:sha(transcript),launchSha256}],writers:{name:'writers.json',sha256:d,bytes:2}});
       const digest=hash({action,session});
       scenario.add({kind:'success',...effect,digest});
       write(join(directory,action,'act','receipt.json'),encodeReceipt({version:1,run,action,role:'act',nonce,machine,boot,workerSha256:workers[machine],
@@ -811,7 +820,7 @@ async function configurePartialRecovery(f:Awaited<ReturnType<typeof fixture>>):P
   const rows=f.documents.sessions as Session[],stopped=rows.slice(0,2),unchanged=rows[2],state=f.replay();
   const root=state.roots.find(r=>r.intent.target===f.site.machine && r.intent.step==='restore')!;
   const boot=rows[0].boot,uid=rows[0].uid,build={sha:'dd8901f',builtAt:'2026-01-01T00:00:00.000Z',version:'1.2.3',dirty:false};
-  const pi=join(f.site.root,'synthetic-pi');f.write(pi,Buffer.from('fixture pi'));chmodSync(pi,0o700);
+  const pi=join(f.site.root,'pi'),created=new Map<string,unknown>();
   const locks:Awaited<ReturnType<typeof claimIdLock>>[]=[],childWork:Promise<void>[]=[];
   onTestFinished(async()=>{for(const work of childWork)await work.catch(()=>{});for(const lock of locks)await lock.release().catch(()=>{});});
   const launcher={pid:process.pid,startIdentity:'launcher-birth'},stateRoot=join(f.site.root,'herdr');
@@ -862,14 +871,17 @@ async function configurePartialRecovery(f:Awaited<ReturnType<typeof fixture>>):P
     exact:async()=>({journal,hc,base:{leases,processInventory:{leases,presence,processes:async()=>[],probe},processIdentity:launcher,
       env:{SPIDER_GLOBAL_ROOT:f.site.root,PI_CODING_AGENT_DIR:f.site.agentDir},bootId:async()=>boot,limits:async()=>({soft:1024,hard:100000}),shell:'/bin/sh',
       machineId:f.site.machine,core:{session:'fixture',socket:'/socket',coreId:'core'},launchMs:1000,reconcileMs:1000}}),
+    replayInfo:async(_site:Site,_core:unknown,terminal:string)=>created.get(terminal),
     terminalInfo:async(_site:Site,_core:unknown,terminal:string)=>{const entry=[...children.entries()].find(([,child])=>child.terminal===terminal)!;
       return {core:'core',terminal,live:true,cwd:f.site.root,session:entry[0],operation:entry[1].action,pid:entry[1].pid,argv:entry[1].argv};},
     observeUnbound:async()=> 'absent' as const,
     terminalRun:async(_core:unknown,request:PiSpawnRequest)=>{
       if(fake.jobs.length!==2 || !fake.jobs[0].active || fake.jobs[1].active)throw Error('managers not restored');
       const session=String(request.sessionId),index=stopped.findIndex(row=>row.home.sessionId===session),row=stopped[index];
-      const action=request.terminal!.labels['spider.roam.operation'],child={pid:10001+index,birth:`new-${index}`,terminal:`t${index+10}`,action,argv:[...request.argv]};
-      const credential=takeLaunchFile(f.site.root,request.env.SPIDER_DEPLOY_LAUNCH_FILE!);
+      const action=grants[index].request.action,child={pid:10001+index,birth:`new-${index}`,terminal:`t${index+10}`,action,argv:[...request.argv]};
+      created.set(child.terminal,{argv:request.argv,cwd:request.cwd,restart_env:request.env,labels:request.terminal!.labels,
+        address:child.terminal,pid:child.pid,state:'live',created_ms:100+child.pid});
+      const credential=takeLaunchFile(f.site.root,request.env.SPIDER_DEPLOY_LAUNCH_FILE!,{...request.env});
       const work=(async()=>{
         if(!await bindLaunch(f.site.root,session,credential,{pid:child.pid,birth:child.birth}))throw Error('binding failed');
         children.set(session,child);

@@ -1,3 +1,4 @@
+import {checkLaunchCoverage} from './deploy-terminal-record';
 import { deployEnrolled, readAdmission } from "./deploy-admission";
 import { approvedScopeInput, cacheDeployInputs, requireMigrationWindow, withMigrationApproval, type MigrationApproval } from "./deploy-approve";
 import { observedScope } from "./deploy-compose";
@@ -24,6 +25,7 @@ async function checkLocal(root:string,file:string,migration:MigrationApproval) {
       throw Error("trial-scope-invalid");
     const policy=scopePolicy(root,approval.hub,scope);
     checkLoaderCapabilities(scope.cohort.map(m=>m.id),policy,migration.mode,loaderProofFor,approval,manifest,template);
+    checkLaunchCoverage(policy,approval.hub,context);
     const admission=await readAdmission(root);
     if (!deployEnrolled(root) || admission.state!=="valid" || admission.mode!=="normal") throw Error("trial-admission-unavailable");
   });

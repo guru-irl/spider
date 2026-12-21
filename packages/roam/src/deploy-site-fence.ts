@@ -1,3 +1,5 @@
+import {terminalIdentity,terminalSource} from './deploy-terminal-source';
+import {completedTrialLaunch,launchPin,readTerminalLaunch,saveTerminalLaunch} from './deploy-terminal-record';
 import {lstatSync} from 'node:fs';
 import {randomUUID} from 'node:crypto';
 import {dirname} from 'node:path';
@@ -62,6 +64,16 @@ export function siteFence(site:Site,record:RetainedSite,
   }
   function local(){return localCheckpoint(site,pause(),spec.generations[site.machine]);}
   return {...input,get legacyRequest(){return legacy();},
+    async captureLaunch(row){
+      await current();
+      const route=record.managers.route,identity=terminalIdentity(row);
+      const prior=mode==='apply'?completedTrialLaunch(site,record.document<import('./deploy-compose').ApplyAuthority>('apply').trial,identity.session):undefined;
+      const launch=await readTerminalLaunch(site,route,identity,terminalSource(site,route),prior);
+      const approved=record.snapshot.launches?.filter(pin=>pin.session===identity.session);
+      requireSite(approved?.length===1 && canonicalJson(approved[0])===canonicalJson(launchPin(launch)),'launch-stale');
+      await current();
+      return saveTerminalLaunch(site,run,launch,launch.sha256);
+    },
     async close(){
       await current();
       const {roster,inputs,pause:q}=(mode==='trial'?readTrialRoster:readApplyRoster)(state,site);

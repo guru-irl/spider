@@ -1,3 +1,4 @@
+import {readTerminalLaunch,saveTerminalLaunch} from '../deploy-terminal-record';
 import { createServer } from 'node:net';
 import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync, readFileSync as fsRead } from 'node:fs';
@@ -238,6 +239,7 @@ it.each(['success','unplaced','legacy','trial-migration-success','apply-migratio
   };
   const hc = {async coreId(){return 'core';},async terminals(){return {complete:true,terminals:terminalAlive ? [{id:'t2',state:'live' as const}] : []};},
     async placementLabels(){return {'herdr.space':'wrong-space','herdr.tab':'wrong-tab'};},async run(){throw Error('unexpected ordinary transport');}};
+  let received:PiSpawnRequest|undefined;
   const ports:RestartPorts = {readInputs:<T,>(_site:unknown,_q:unknown,parse:(v:unknown)=>T):T=>parse(inputs),expectedWorker:()=>worker,
     verifyCore:async()=>true,verifyHome:async()=>true,modelAvailable:async()=>true,snapshot:async()=>snapshot(),clock,
     exact:async()=>({journal,hc,clock,base:{leases,processInventory:inventory,processIdentity:launcher,env:{SPIDER_GLOBAL_ROOT:root,PI_CODING_AGENT_DIR:site.agentDir},
@@ -247,27 +249,35 @@ it.each(['success','unplaced','legacy','trial-migration-success','apply-migratio
     setLabels:async(_site,_core,terminal,values)=>{expect(terminal).toBe('t2'); labelWrites++; labels={...labels,...values};},
     observeUnbound:async()=>{absenceChecks++; checkedAt=now; return terminalAlive || live ? 'present' as const : 'absent' as const;},
     terminalRun:async(_pin:unknown, request:PiSpawnRequest)=>{
-      started++; actualArgv=request.argv; actualCwd=request.cwd; launchLabels=request.terminal!.labels; terminalAlive=true;
+      started++;received=request;if(isMigration)labels={...request.terminal!.labels}; actualArgv=request.argv; actualCwd=request.cwd; launchLabels=request.terminal!.labels; terminalAlive=true;
       if (scenario !== 'success' && scenario !== 'unplaced' && !isMigration) {terminalAlive=scenario === 'unbound-live'; wake(); return {terminal:'t2'};}
       const launchFile=request.env.SPIDER_DEPLOY_LAUNCH_FILE!;
       childWork = (async()=>{
-        const credential=takeLaunchFile(root,launchFile);
+        const env={...request.env};
+        const credential=takeLaunchFile(root,launchFile,env);
+        if(isMigration)expect(env.SPIDER_HERDR_HANDOFF_FILE).toBe(join(stateRoot,'handoffs',`${action}.json`));
         const bound=await bindLaunch(root,id,credential,{pid:child.pid,birth:child.startIdentity});
         if(!bound) throw Error('binding failed');
-        const operationId=request.terminal!.labels['spider.roam.operation'];
+        const operationId=isMigration?action:request.terminal!.labels['spider.roam.operation'];
         const handoff=await readLaunchHandoff(stateRoot,join(stateRoot,'handoffs',`${operationId}.json`),id,file);
         childLock=await claimIdLock(stateRoot,id,child,probe,{bootId:async()=> 'boot',handoff:{operationId,nonce:handoff.nonce,file}});
         await leases.adopt(file,handoff.leaseToken,child); await removeLaunchHandoff(stateRoot,operationId); live=true;
       })().finally(wake);
       return {terminal:'t2'};
     }};
+  const original={argv:['/usr/bin/env',`SPIDER_GLOBAL_ROOT=${root}`,pi,'--session',file,'--tools','read,write'],cwd,
+    labels:{'herdr.space':'space-1','herdr.tab':'tab-2'},restart_env:{TEAMS_ROUTER:'1',SPIDER_ROAM_PI:pi,PI_INTERCOM_STABLE_ID:'test-router'}};
   const roster = {sessions:[saved],jobs:[],external:{name:'external.json',sha256:'a'.repeat(64),bytes:2},writers:{name:'writers.json',sha256:'b'.repeat(64),bytes:2},busy:[]};
   if (scenario === 'legacy') {
     await expect(restoreRoster(site,roster,{q,ports})).rejects.toThrow('placement-unverified');
     expect(started).toBe(0);return;
   } else if(isMigration){
     unknownWriters=[];
-    const migrationBytes=Buffer.from(canonicalJson({...census,strictness:'migration',unknown:0}));
+    const captured=await readTerminalLaunch(site,inputs.core,{session:id,file,cwd,pid:old.pid,birth:old.birth,boot:'boot',address:'t1',created_ms:1},{
+      get:async()=>({...original,state:'live',pid:old.pid,address:'t1',created_ms:1,holder:'test'}),
+      process:async()=>({...old,parent:4,pi:true,env:{...original.restart_env,SPIDER_GLOBAL_ROOT:root}}),holder:async()=>({pid:4,instance:'test',birth:'holder'})});
+    const launchSha256=saveTerminalLaunch(site,run,captured,captured.sha256);
+    const migrationBytes=Buffer.from(canonicalJson({...census,strictness:'migration',unknown:0,final:[{...pin,launchSha256}]}));
     const migrationName='census-1111111111111111.json';writeFileSync(join(censusDir,migrationName),migrationBytes,{mode:0o600});
     const migrationInputs={...inputs,strict:'migration',sessions:[saved,otherSaved],census:{...reference,artifact:{name:migrationName,sha256:createHash('sha256').update(migrationBytes).digest('hex'),bytes:migrationBytes.length}}};
     const instruction={...q,inputsSha256:createHash('sha256').update(canonicalJson(migrationInputs)).digest('hex')};
@@ -276,12 +286,18 @@ it.each(['success','unplaced','legacy','trial-migration-success','apply-migratio
       pin:prior,observed:prior,affected:[id,otherStopped.sessionId],unaffected:[unchanged]}));
     const proof={strictness:'migration' as const,valid:true,unknown:0,writers:census.writers,homes:[{...home,owner:null},{...otherStopped,owner:null},unchanged],
       turns:[{...turn,state:'stopped' as const},{session:otherStopped.sessionId,state:'stopped' as const},{session:unchanged.sessionId,state:'busy' as const}],busy:[{session:unchanged.sessionId,kind:'turn',ageMs:1}]};
-    const recoveryPorts:RestartPorts={...ports,authorizeAbort,readInputs:<T,>(_site:unknown,_q:unknown,parse:(v:unknown)=>T):T=>parse(migrationInputs),
+    const recoveryPorts:RestartPorts={...ports,authorizeAbort,
+      replayInfo:async()=>({argv:actualArgv,cwd,labels:received!.terminal!.labels,restart_env:received!.env,address:'t2',created_ms:88,state:'live',pid:child.pid}),readInputs:<T,>(_site:unknown,_q:unknown,parse:(v:unknown)=>T):T=>parse(migrationInputs),
       migration:async()=>({census:{...proof,homes:[live?{...home,owner:{pid:child.pid,birth:child.startIdentity}}:{...home,owner:null},{...otherStopped,owner:null},unchanged],
         turns:[{...turn,state:live?'idle':'stopped'},{session:otherStopped.sessionId,state:'stopped'},{session:unchanged.sessionId,state:'busy'}]} as Awaited<ReturnType<NonNullable<RestartPorts['migration']>>>['census'],restarters:{ok:true,strictness:'migration'}})};
     const recoveryRoster={...roster,sessions:migrationInputs.sessions};
     const result=await restoreRoster(site,recoveryRoster,{q:instruction,ports:recoveryPorts});await childWork;
     expect(result.terminalMap).toEqual({t1:'t2'});expect(started).toBe(1);
+    expect(actualArgv).toEqual(original.argv);expect(launchLabels).toEqual(original.labels);
+    const receipt=JSON.parse(fsRead(join(actDir,'launch-0.json'),'utf8'));
+    expect(receipt.replay).toEqual({originalSha256:createHash('sha256').update(canonicalJson(original)).digest('hex'),launchSha256,
+      address:'t2',created_ms:88,added:{SPIDER_DEPLOY_LAUNCH_FILE:received!.env.SPIDER_DEPLOY_LAUNCH_FILE,SPIDER_HERDR_HANDOFF_FILE:join(actDir,'handoff.json')}});
+    expect(JSON.stringify(receipt)).not.toContain('test-router');
     const provider=restartProvider(recoveryPorts),claim=await provider.act(site,instruction);
     expect(claim.artifacts).toEqual(result.artifacts);
     const observation={...instruction,role:'observe' as const,nonce:'dddddddd-dddd-4ddd-8ddd-dddddddddddd'};
@@ -297,7 +313,7 @@ it.each(['success','unplaced','legacy','trial-migration-success','apply-migratio
     await expect(restoreRoster(site,roster,{q,ports})).rejects.toThrow('restart-pi-invalid');
     expect(started).toBe(0);
   } finally { chmodSync(join(root,'bin'),0o700); }
-  const migrationBytes = Buffer.from(canonicalJson({...census,strictness:'migration',unknown:0}));
+  const migrationBytes = Buffer.from(canonicalJson({...census,strictness:'migration',unknown:0,final:[{...pin,launchSha256:'c'.repeat(64)}]}));
   const migrationName = 'census-1111111111111111.json'; writeFileSync(join(censusDir,migrationName),migrationBytes,{mode:0o600});
   const migrationInputs = {...inputs,strict:'migration',census:{...reference,artifact:{name:migrationName,sha256:createHash('sha256').update(migrationBytes).digest('hex'),bytes:migrationBytes.length}}};
   const quiet = {strictness:'migration' as const,homes:[{...home,owner:null}],writers:census.writers,unknown:0,turns:[{...turn,state:'stopped' as const}],busy:[],valid:true};

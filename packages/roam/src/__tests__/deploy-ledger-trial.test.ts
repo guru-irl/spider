@@ -137,8 +137,10 @@ function fixture(environment:'live'|'isolated'='live', count=8) {
       if (launched.has(i)) throw Error('duplicate');
       const session = row.home.sessionId, owner = live(i), from = {run,action:hash(session),slot:'act'};
       const ref = (name:string) => ({from,artifact:{name,sha256:hash(name+session),bytes:123}});
-      const launch = pin(i,'launch',{...base(i),owner,transcript,argv:[fault.drift==='argv'?'--resume':'--session',row.file,'--provider',row.provider,'--model',row.model,'--thinking',row.thinking],
-        bound:{launch:ref('launch-0.json'),binding:fault.drift==='binding'?{...ref('binding.json'),from:{...from,action:hash('other')}}:ref('binding.json'),run,generation:2,session,pid:71,birth:'new',boot:row.boot,wrapperSha256:wrapper},
+      const replay={originalSha256:hash(session),launchSha256:hash('stop'+session),address:owner.terminal,created_ms:owner.createdAt,
+        added:{SPIDER_DEPLOY_LAUNCH_FILE:join(directory,from.action,'act',`launch-${'1'.repeat(32)}.token`),SPIDER_HERDR_HANDOFF_FILE:join(directory,from.action,'act','handoff.json')}};
+      const launch = pin(i,'launch',{...base(i),owner,transcript,originalSha256:fault.drift==='argv'?hash('changed'):replay.originalSha256,
+        bound:{replay,launch:ref('launch-0.json'),binding:fault.drift==='binding'?{...ref('binding.json'),from:{...from,action:hash('other')}}:ref('binding.json'),run,generation:2,session,pid:71,birth:'new',boot:row.boot,wrapperSha256:wrapper},
         selection:{run,session,pid:71,birth:'new',boot:row.boot,file:row.file,leaf:transcript.leaf,provider:row.provider,model:fault.drift==='selection'?'different':row.model,
           thinking:row.thinking,loadedBuild:fault.drift==='build'?'changed':owner.home.build,wrapperSha256:wrapper},beforeLoad:fault.drift!=='wrapper',summary:'read-only'});
       launched.set(i,launch); once(`launch${i}`); return launch;

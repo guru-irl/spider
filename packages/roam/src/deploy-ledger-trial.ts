@@ -1,3 +1,4 @@
+import {validReplay,type SpentReceipt} from './deploy-terminal-record';
 import {validHelpers} from './deploy-sync-helpers';
 import { applyRestoreSettled, changedTrialSites, recoveryEffects, requireApplyUnlatched, type MigrationState, type RecoveryEffect } from './fleet-migration';
 import type { At, Pin, Cut, Driver } from './deploy-migration';
@@ -25,7 +26,7 @@ export type RestorePorts = {
 };
 
 type WrapperPin = {wrapper:Ref; wrapperSha256:Digest; originalShimSha256:Digest};
-type BoundLegacyLaunch = {launch:Ref; binding:Ref; run:string; generation:number; session:string; pid:number; birth:string; boot:string; wrapperSha256:Digest};
+type BoundLegacyLaunch = {replay:SpentReceipt;launch:Ref; binding:Ref; run:string; generation:number; session:string; pid:number; birth:string; boot:string; wrapperSha256:Digest};
 type SelectionReadback = {run:string; session:string; pid:number; birth:string; boot:string; file:string; leaf:string; provider:string;
   model:string; thinking:Session['thinking']; loadedBuild:string; wrapperSha256:Digest};
 type Transcript = {leaf:string; bytes:number; sha256:Digest};
@@ -123,8 +124,7 @@ function validateArm(value:unknown,c:Cut,run:string,machine:string,rows:readonly
   return arm;
 }
 
-// The launcher verifies the complete terminal command. Only the explicit Pi
-// options, never the environment or launch credential, cross this boundary.
+// The authenticated receipt binds the replay digest, never the original argv or environment.
 function launchEvidence(owner:Session,bound:BoundLegacyLaunch,prior:Arm,row:Saved,c:Cut) {
   const {run,machine,generation,delivery,wrapper} = prior;
   const {saved,transcript} = row;
@@ -137,11 +137,12 @@ function launchEvidence(owner:Session,bound:BoundLegacyLaunch,prior:Arm,row:Save
   reference(bound.launch,run); reference(bound.binding,run);
   check(bound.launch.from.slot==='act' && bound.launch.artifact.sha256!==bound.binding.artifact.sha256);
   check(bound.launch.from.action===bound.binding.from.action && /^launch-[0-9]+\.json$/.test(bound.launch.artifact.name));
-  equal(bound,{...common,generation,launch:bound.launch,binding:bound.binding});
+  check(validReplay(bound.replay) && bound.replay.address===owner.terminal && bound.replay.created_ms===owner.createdAt);
+  equal(bound,{...common,generation,launch:bound.launch,binding:bound.binding,replay:bound.replay});
   check(saved.home.build);
   const selection:SelectionReadback = {...common,file,leaf:transcript.leaf,provider,model,thinking,loadedBuild:saved.home.build};
   return {...baseline(c,run,machine,generation,delivery),owner,transcript,beforeLoad:true,summary:'read-only',
-    argv:['--session',file,'--provider',provider,'--model',model,'--thinking',thinking],
+    originalSha256:bound.replay.originalSha256,
     bound,selection};
 }
 

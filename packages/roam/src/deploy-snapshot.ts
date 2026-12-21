@@ -25,7 +25,7 @@ import { readMovePolicy } from "./relocate/move-policy";
 import { supervisorServiceDefinition } from "./relocate/service-install";
 import { hubServiceDefinition, hubServiceLabel, legacyHubServiceDefinition } from "./launchd";
 import { createDeployManagerPorts, observeJobs } from "./maintenance-jobs";
-import { readObservedHome } from "./deploy-processes";
+import { readObservedHome, terminalPlacement } from "./deploy-processes";
 import { readLocalRoamIdentity } from "./local-identity";
 import { privateBytes } from "./fleet-observe";
 import { isMachineId } from "./machine-id";
@@ -177,10 +177,12 @@ export async function captureSnapshot(site:Site,q:Pick<SnapshotRequest,"core"|"c
     const header=await readSessionHeader(file), home=await readObservedHome(site,record), lock=await inspectIdLock(root,id);
     if (header.id!==id || header.cwd!==cwd || !home || !lock || lock.pendingOperationId!==null || lock.bootId!==boot ||
         lock.identity.pid!==record.pid || lock.identity.startIdentity!==record.startIdentity || snapshotBirth(record.pid)!==record.startIdentity) throw Error("snapshot-owner");
+    const placement=terminalPlacement(pane.labels);
+    if(!placement)throw Error('snapshot-terminal');
     const selection=readSelection(file,record.selection as Parameters<typeof readSelection>[1]);
     sessions.push(parseSession({home:{...home,role:id===q.controller ? "controller" : home.role},kind:home.epoch===null ? "resident" : "managed",
       launcher:pane.pid===record.pid ? "herdr-pane" : "herdr-shell-child",uid:process.getuid?.(),createdAt:pane.created_ms,boot,
-      core:q.core,terminal:terminal.terminalId,cwd,file,...selection}));
+      core:q.core,terminal:terminal.terminalId,placement,cwd,file,...selection}));
   }
   const homes=sessions.map(s=>s.home).sort((a,b)=>a.sessionId.localeCompare(b.sessionId));
   if (locks.length!==homes.length || homes.some(h=>h.role==="controller")!==(site.role==="hub")) throw Error("snapshot-owner");
@@ -213,7 +215,7 @@ export async function captureSnapshot(site:Site,q:Pick<SnapshotRequest,"core"|"c
     activeBuild,activeCli,activeSha256:hash(installed(activeCli,128*snapshotLimit)),jobs:await servicePaths(site)};
 }
 
-export function readSiteSnapshot(site:Site,ref:SnapshotRef,cutSha256:string,workerSha256:string,stageReceiptSha256?:string):SnapshotFacts & Pick<DeployMachinePolicy,'native'> {
+export function readSiteSnapshot(site:Site,ref:SnapshotRef,cutSha256:string,workerSha256:string,stageReceiptSha256?:string):SnapshotFacts & Pick<DeployMachinePolicy,'native'|'launches'> {
   const {run,slot}=ref.from;
   if (!validSnapshots({[site.machine]:ref},run,[site.machine])) throw Error("snapshot-invalid");
   const action=snapshotAction(run,site.machine);
@@ -225,8 +227,8 @@ export function readSiteSnapshot(site:Site,ref:SnapshotRef,cutSha256:string,work
       slot!==`observe-${q.nonce.replaceAll("-","")}` || canonicalJson(receipt.artifacts)!==canonicalJson([ref.artifact])) throw Error("snapshot-invalid");
   const facts=verifySnapshotBytes(q,receipt,privateBytes(file(ref.artifact.name),snapshotLimit));
   // Derive from the authenticated request rather than duplicating the policy in snapshot.json.
-  const {native}=parseDeployPolicy(Buffer.from(q.policy)).machines[site.machine];
-  return {...facts,native};
+  const {native,launches}=parseDeployPolicy(Buffer.from(q.policy)).machines[site.machine];
+  return {...facts,native,...(launches?{launches}:{})};
 }
 
 // Only a bounded fact name crosses the site boundary, never probe output or paths.

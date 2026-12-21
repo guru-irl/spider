@@ -583,7 +583,7 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
           return;
         }
         if (!birth) { deny(); return; }
-        const credential = takeLaunchFile(root, file);
+        const credential = takeLaunchFile(root, file, process.env);
         publish('pending', null);
         return bindLaunch(root, current.id, credential, { pid: process.pid, birth }).then(bound => {
           if (!bound || session !== current || !admitDeploy(paths.globalRoot, 'session', current.id)) { deny(); return; }

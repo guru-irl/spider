@@ -52,13 +52,19 @@ export async function attestTrialRoot(args:RootAttestation,read:(pin:Pin)=>Promi
   const observed=checked(bytes,final.ref) as {machine:Machine;generation:number;run:string;admission:string;triggersRestored:boolean;unknown:number};
   check(observed.machine===machine && observed.generation===generation && observed.run===run && observed.admission==='normal' &&
     observed.triggersRestored===true && observed.unknown===0);
-  function publish(slot:string,name:string,value:unknown) {
-    const file=artifactPath(site,run,action,slot,name), bytes=encode(value);
+  function publish(slot:string,name:string,value:unknown,producer=action) {
+    const file=artifactPath(site,run,producer,slot,name), bytes=encode(value);
     privateDirectory(dirname(dirname(file)));privateDirectory(dirname(file));
     if (!lstatSync(file,{throwIfNoEntry:false})) publishEvidence(file,bytes);
     const actual=privateBytes(file,1048576);
     check(actual.equals(bytes),'trial-attestation-conflict');
-    return {from:{run,action,slot},artifact:{name,bytes:actual.length,sha256:hash(actual)}};
+    return {from:{run,action:producer,slot},artifact:{name,bytes:actual.length,sha256:hash(actual)}};
+  }
+  // Retain the exact aggregate bytes. They grant no authority until a later apply
+  // supplies the digest selected by the hub's completed trial certificate.
+  if(cut.mode==='trial' && site.role==='box'){
+    const copy=publish('act','trial.json',body,receipt.from.action);
+    check(copy.artifact.sha256===receipt.artifact.sha256 && copy.artifact.bytes===receipt.artifact.bytes);
   }
   const ref=publish('act','restored.json',{run,action,machine,specSha256,generation,receipt,final});
   const independent=await read(final);

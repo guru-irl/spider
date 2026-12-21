@@ -504,10 +504,10 @@ test("the reader pins the same session digest as preflight, including the launch
   vi.spyOn(presence,"createProcessPresence").mockReturnValue({async list(){return [{sessionId:hub,pid,startIdentity:birth,hcAddress:address,mode:"tui",extensionArguments:[],kind:"top-level",sessionFile:file,build:{dirty:false},selection}];}} as unknown as presence.ProcessPresenceStore);
   vi.spyOn(registry,"createTerminalRegistry").mockReturnValue({async list(){return [{owner:{terminal,cwd:root,sessionId:hub,sessionFile:file},environment:{agentDirectory:site.agentDir}}];}} as unknown as ReturnType<typeof registry.createTerminalRegistry>);
   vi.spyOn(hc,"observeCoreIdentity").mockResolvedValue(terminal as unknown as Awaited<ReturnType<typeof hc.observeCoreIdentity>>);
-  vi.spyOn(hc,"invokeCli").mockResolvedValue({address,state:"live",pid,created_ms:12,identity:"terminal"});
+  vi.spyOn(hc,"invokeCli").mockResolvedValue({address,state:"live",pid,created_ms:12,identity:"terminal",labels:{"herdr.space":"room","herdr.tab":"tab"}});
   const signals=vi.spyOn(process,"kill").mockImplementation(()=>{throw Error("unexpected signal");});
   const facts=await snapshot.captureSnapshot(site,{run,core,controller:hub},boot);
-  const session={home:{...home,role:"controller" as const},kind:"resident" as const,launcher:"herdr-pane" as const,uid:process.getuid!(),createdAt:12,boot,core,terminal:"pane",cwd:root,file,...selection};
+  const session={home:{...home,role:"controller" as const},kind:"resident" as const,launcher:"herdr-pane" as const,uid:process.getuid!(),createdAt:12,boot,core,terminal:"pane",placement:{space:"room",tab:"tab"},cwd:root,file,...selection};
   expect(facts).toMatchObject({homes:[session.home],rosterSha256:sessionDigest([session]),settingsSha256:digest({}),policySha256:sha,loader,activeBuild:fixtureBuild.join("\n"),jobs:[{path:"/bin"}]});
   const text="<key>PATH</key><string>/bin:/usr/bin</string>";
   vi.spyOn(manager,"createDeployManagerPorts").mockReturnValue({directory:root} as ReturnType<typeof manager.createDeployManagerPorts>);

@@ -1,3 +1,4 @@
+import {verifySpentReceipt} from './deploy-terminal-record';
 import {restorationPermit} from './deploy-ledger-pause';
 import {managerTransition} from './deploy-manager-transition';
 import {lstatSync} from 'node:fs';
@@ -152,16 +153,18 @@ export function siteObservations(record:RetainedSite,site:Site,basis:PreStopScop
       requireSite((mode==='roster' || mode==='normal') && index>=0 && q.session===id && bound.permit.action===q.action,'restart-origin');
       const name=`launch-${index}.json`,from={run,action:q.action,slot:'act'};
       const bytes=privateBytes(artifactPath(site,run,q.action,'act',name),1048576),launch=parseLaunchEvidence(strictFleetJson(bytes));
-      const {file,provider,model,thinking}=row,argv=['--session',file,'--provider',provider,'--model',model,'--thinking',thinking];
+      const {file,provider,model,thinking}=row;
       requireSite(launch.action===q.action && launch.session===id && launch.run===run && launch.bound.pid===bound.pid && launch.bound.birth===bound.birth &&
-        launch.bound.boot===boot && launch.terminal.new===owner.terminal && launch.terminal.prior===row.terminal && same(launch.argv.slice(-argv.length),argv),'launch-readback');
+        launch.bound.boot===boot && launch.terminal.new===owner.terminal && launch.terminal.prior===row.terminal && launch.replay && launch.replay.created_ms===owner.createdAt &&
+        launch.replay.launchSha256===stoppedCensus(state,site,row).pin.launchSha256,'launch-readback');
+      verifySpentReceipt(site,run,q.action,id,row.terminal,owner.terminal,launch.replay);
       const common={run,session:id,pid:bound.pid,birth:bound.birth,boot,wrapperSha256:actual.sha256};
       const bindingBytes=encode({...common,generation,action:q.action}),bindingFile=artifactPath(site,run,q.action,'act','binding.json');
       if(!lstatSync(bindingFile,{throwIfNoEntry:false}))publishSitePin(site,from,'binding.json',bindingBytes);
       requireSite(privateBytes(bindingFile,1048576).equals(bindingBytes),'binding-replay-drift');
       const binding={from,artifact:{name:'binding.json',bytes:bindingBytes.length,sha256:sha(bindingBytes)}};
-      const evidence={...common,generation,launch:{from,artifact:{name,bytes:bytes.length,sha256:sha(bytes)}},binding};
-      const data=encode({...base,owner,transcript:pin,beforeLoad:true,summary:'read-only',argv,bound:evidence,
+      const evidence={...common,generation,replay:launch.replay,launch:{from,artifact:{name,bytes:bytes.length,sha256:sha(bytes)}},binding};
+      const data=encode({...base,owner,transcript:pin,beforeLoad:true,summary:'read-only',originalSha256:launch.replay.originalSha256,bound:evidence,
         selection:{...common,file,leaf:pin.leaf,provider,model,thinking,loadedBuild:owner.home.build}});
       const indexFile=artifactPath(site,run,q.action,'act','recovery-pin.json');
       if(lstatSync(indexFile,{throwIfNoEntry:false})){

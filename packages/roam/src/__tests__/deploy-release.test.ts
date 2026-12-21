@@ -533,7 +533,7 @@ it("ignores non-UTF-8 padding after a tar header name", async () => {
   await expect(writeDeployManifest(tgz, 123)).resolves.toBeUndefined();
 });
 
-it.each(["complete","missing shim","missing channel"])("the packaged CLI checks the production hub before consuming an eight-site approval (%s)", async scenario => {
+it.each(["complete","missing shim","missing channel","missing launch"])("the packaged CLI checks the production hub before consuming an eight-site approval (%s)", async scenario => {
   const {root,tgz}=fixture();
   await writeDeployManifest(tgz,123);
   const manifest=readFileSync(`${tgz}.deploy.json`), release=parseReleaseManifest(manifest);
@@ -546,8 +546,10 @@ it.each(["complete","missing shim","missing channel"])("the packaged CLI checks 
   if(scenario==="missing channel") Reflect.deleteProperty(restarters.channels,"keep");
   const policy=Buffer.from(canonicalJson({v:2,machines:Object.fromEntries(machines.map(({id,core},i)=>[id,{
     platform:i?"linux":"darwin",arch:i?"x64":"arm64",nodePath:"/node",native:nativeFixture(!i),reserveBytes:1024,
+    ...(scenario!=="missing launch" || i!==7 ? {launches:i<2?[{session:id,sha256:digest(Buffer.from(id)),router:i===1}]:[]} : {}),
     ...(scenario!=="missing shim" || i!==7 ? {shim:{path:join(root,"extensions/spider.ts"),sha256:digest(Buffer.from(id))}} : {}),
-    roots:{approved:[root],transcripts:[],formerWriters:[],state:[]},restarters,
+    roots:{approved:[root],transcripts:[],formerWriters:[],state:[]},restarters:i<2 && scenario!=="missing channel"?
+      {channels:{...restarters.channels,keep:[{id:`pane-${i}`,owner:501,definitionSha256:digest(Buffer.from(id)),action:"inhibit"}]}}:restarters,
     managers:[{kind:i?"systemd":"launchd",id:i?"spider-roam-supervisor.service":"com.spider.roam.hub",owner:501,route:{coreId:core,socket:"/fixture/socket"}}],
   }]))}));
   const scope={machines,controller:hub,router:peers[0].uuid,command:"2".repeat(64),successor:null,policy:digest(policy),
@@ -575,6 +577,7 @@ it.each(["complete","missing shim","missing channel"])("the packaged CLI checks 
   writeFileSync(join(base,"cut-inputs",`${scope.policy}.json`),policy,{flag:"wx",mode:0o600});
   if (scenario==="missing shim") {run("trial-shim-missing");return;}
   if (scenario==="missing channel") {run("trial-restarters-missing");return;}
+  if (scenario==="missing launch") {run("trial-launch-unavailable");return;}
   // This phase does not read a site, close admission or ask for a stop receipt.
   const parsed=parseDeployPolicy(policy), ids=machines.map(m=>m.id);
   const template=inspectArchive(readFileSync(tgz)).files.get("scripts/release/legacy-inert.mjs")!;

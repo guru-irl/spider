@@ -1,3 +1,4 @@
+import {checkLaunchCoverage} from './deploy-terminal-record';
 import {checkLoaderCapabilities,loaderProofFor} from './deploy-loader-capability';
 import {inertTemplatePath} from './deploy-legacy-shim';
 import {verifySyncHelpers} from './deploy-sync-helpers';
@@ -499,7 +500,7 @@ export async function approveRelease(tgz:string,root:string,io:IO = {out:text=>p
 }
 export async function cacheDeployInputs(tgz:string,root:string,approval:Approval,reader:typeof readPlatforms = readPlatforms,operation:DeployOperation='compatible'):Promise<string> {
   if(operation!=='compatible'){
-    const {cut}=retainedRunCut(root,approval);
+    const {cut,context}=retainedRunCut(root,approval);
     const members=[approval.hub,...approval.peers.map(p=>p.uuid)];
     const policyBytes=privateBytes(join(root,'roam/deploy/cut-inputs',`${cut.policy}.json`),65536);
     if(createHash('sha256').update(policyBytes).digest('hex')!==cut.policy)throw Error('sync-helper-policy');
@@ -513,6 +514,7 @@ export async function cacheDeployInputs(tgz:string,root:string,approval:Approval
     const {files}=inspectArchive(archive);
     const manifest=readBounded(`${tgz}.deploy.json`,4*1048576);
     checkLoaderCapabilities(members,policy,cut.mode,loaderProofFor,approval,manifest,files.get(inertTemplatePath));
+    checkLaunchCoverage(policy,approval.hub,context);
     verifySyncHelpers(cut.helper,members,manifest,approval.manifestSha256,
       cut.helperManifestSha256,path=>{
         const bytes=files.get(path);if(!bytes)throw Error('sync-helper');return bytes;

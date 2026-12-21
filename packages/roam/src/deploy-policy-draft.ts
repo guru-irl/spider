@@ -20,7 +20,7 @@ export async function runPolicyDraft(root:string,args:readonly string[],io:IO):P
     try {fchmodSync(fd,0o600);writeFileSync(fd,bytes);fsyncSync(fd);} finally {closeSync(fd);}
     io.out(`${canonicalJson(section)}\n`);return 0;
   }catch(error){
-    const reason=error instanceof Error && /^(?:draft-[a-z-]+|snapshot-[a-z-]+|reserve-invalid)$/.test(error.message)?error.message:
+    const reason=error instanceof Error && /^(?:draft-[a-z-]+|snapshot-[a-z-]+|trial-launch-(?:unavailable|environment|owner|holder|reserved|stale|unspent|unauthenticated)|reserve-invalid)$/.test(error.message)?error.message:
       (error as NodeJS.ErrnoException)?.code==='EEXIST'?'draft-output-exists':'draft-unavailable';
     io.err(`${reason}\n`);return 1;
   }

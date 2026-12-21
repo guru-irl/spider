@@ -329,7 +329,8 @@ async function fixture(phase:'paused'|'settle'|'restore'|'busy'|'unpublished'|'f
   }
   if(mode==='apply'){
     const attempt=id(78),context={controller:approval.controller},priorScope={...scope,window:{start:0,end:999}};
-    documents.apply={operation:'migration',marker:{version:1,attempt:run,archiveSha256:d},
+    documents.apply={operation:'migration',marker:{version:2,attempt:run,archiveSha256:d,releaseSha256:cut.release,operation:'migration',
+      approvalSha256:cut.approval,cutSha256:hash({version:1,approval,scope,context,cut}),cohortSha256:hash(scope.cohort),aliasesSha256:d,enrollmentSha256:d},
       migration:{mode,scopeSha256:cut.scope,environment:cut.environment,window,contextSha256:hash(context)},
       trial:{context,archive:d,scope:priorScope,cut:{...cut,attempt,mode:'trial',approval:hash({...approval,attempt}),scope:hash(priorScope),window:priorScope.window},
         receipt:{from:{run:attempt,action:d,slot:'act'},artifact:{name:'trial.json',sha256:d,bytes:1}}}};

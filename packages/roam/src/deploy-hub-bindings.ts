@@ -56,6 +56,7 @@ export function applyCensus(channel:HubChannel,admit:ApplyAdmission):ApplyAdmiss
     requireHub(spec.cut.mode==='apply' && !state.firstApply && !state.applyIntent && event.first.child.verb==='db:apply' &&
       spec.machines.length===8 && new Set(spec.machines).size===8,'apply-census-origin');
     const readings=await Promise.allSettled(spec.machines.map(m=>readCold(channel,state,m,randomUUID())));
+    if(await admit(state,event,at)!==true)return false;
     const now=Date.now();
     for(const row of readings){
       if(row.status==='rejected')throw row.reason;

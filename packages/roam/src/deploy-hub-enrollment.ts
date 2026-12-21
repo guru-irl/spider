@@ -1,3 +1,4 @@
+import {readSpent} from './deploy-spent';
 import {writerDocument} from './deploy-writer-enrollment';
 import {trialSuccessors} from './deploy-ledger-trial';
 import {checkObservedPolicy} from './deploy-snapshot';
@@ -54,13 +55,13 @@ export function scopePolicy(root:string,hub:string,scope:RetainedCut['scope']):D
 /** snapshotTrial verified the receipts and the stage against these facts before sealing the spec. */
 export function snapshotDocuments(root:string,owner:OwnerDeployment,header:TrialHeader,current:CurrentDocuments):EnrollmentReader {
   const {spec,roster,facts}=structuredClone(header),{cut,run,stages,snapshots,machines}=spec;
-  const {approval}=owner,base=join(root,'roam/deploy');
+  const {approval}=owner;
   requireEnrollment(facts && validSnapshots(snapshots,run,machines) && validStages(stages,run,machines) &&
     approval.attempt===run && approval.hub===spec.hub && (cut.mode==='trial' || owner.apply?.migration.mode==='apply') && spec.archiveSha256===approval.archiveSha256 &&
     digest(canonicalJson(approval))===cut.approval && digest(canonicalJson(roster))===spec.rosterSha256,'header');
   const retained=readRetainedCut(root,approval,spec.cutPin,run,cut);
-  requireEnrollment(owner.retained && same(retained,owner.retained) && retained.scope.policy===cut.policy &&
-    privateBytes(join(base,'approval-attempts',`${run}.json`),4096).equals(Buffer.from(canonicalJson({version:1,attempt:run,archiveSha256:approval.archiveSha256}))),'approval');
+  requireEnrollment(owner.retained && same(retained,owner.retained) && retained.scope.policy===cut.policy,'approval');
+  readSpent(root,approval,retained);
   const policy=enrollmentPolicy(root,spec.hub,retained);
   const specSha256=digest(canonicalJson(spec));
   const observed=facts,receipts=stages,references=snapshots;

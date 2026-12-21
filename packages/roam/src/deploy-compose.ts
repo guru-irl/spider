@@ -23,10 +23,10 @@ import { readPeerRevocation } from "./revocation";
 import { observeProvisionRoute } from "./transport";
 import { openStagingRoute } from "./deploy-route";
 import { privateBytes } from "./fleet-observe";
-import { readApproval, readRelease } from "./deploy-release";
+import { readOwnerRelease } from "./deploy-release";
 import { approvedWorkers } from "./deploy-preflight";
 import { readPlatforms, stageInput } from "./deploy-stage";
-import { applyTrial, retainedRunCut } from "./deploy-approve";
+import { applyTrial } from "./deploy-approve";
 import { strictFleetJson } from "./deploy-wire";
 import { createHash } from "node:crypto";
 import { isAbsolute, join, resolve } from "node:path";
@@ -181,30 +181,21 @@ async function nodeDigest(peer:Peer|null,route:DeployRoute|null):Promise<string>
 export async function openDeployment(root:string,run:string):Promise<OwnerDeployment> {
   const active=await readOwnerInput(root,run), {hub,archiveSha256}=active.approval;
   const base=join(root,"roam/deploy"), archive=join(base,"releases",archiveSha256,"package.tgz");
-  const approval=await readApproval(root,archiveSha256), release=await readRelease(archive,root);
-  requireSite(hub,same(active,{approval,release}) && approval.attempt===run && approval.peers.length===7);
-  const marker=privateBytes(join(base,"approval-attempts",`${run}.json`),4096);
-  requireSite(hub,marker.equals(Buffer.from(canonicalJson({version:1,attempt:run,archiveSha256}))));
-  const binding=strictFleetJson(privateBytes(join(base,"approval-bindings",`${run}.json`),1048576)) as {
-    version:number;approval:Approval;releaseSha256:string;operation:string;cohort:string[];migration:import("./deploy-approve").MigrationApproval|null};
-  requireSite(hub,binding.version===1 && same(binding.approval,approval) && binding.releaseSha256===release.releaseSha256 &&
-    (binding.operation==="compatible" && binding.migration===null || binding.operation==="trial" && binding.migration?.mode==="trial" ||
-      binding.operation==="migration" && binding.migration?.mode==="apply"));
-  const retained=binding.migration ? retainedRunCut(root,approval) : null;
-  let apply:ApplyAuthority|undefined;
-  if (retained && binding.migration) {
-    const {cut,context}=retained, m=binding.migration;
-    if (cut.mode==="apply") apply={trial:await applyTrial(root,approval),operation:'migration',migration:m,marker:strictFleetJson(marker)};
-    requireSite(hub,cut.attempt===run && cut.release===release.releaseSha256 && cut.mode===m.mode && cut.scope===m.scopeSha256 &&
-      same(cut.window,m.window) && cut.environment===m.environment && hash(canonicalJson(context))===m.contextSha256 && context.successor===null);
-  }
+  const {approval,spent}=active,release=await readOwnerRelease(archive,root,approval);
+  requireSite(hub,same(active.release,release) && approval.attempt===run && approval.peers.length===7);
+  const {retained}=active,{cut,context}=retained;
+  requireSite(hub,cut.attempt===run && cut.release===release.releaseSha256 && context.successor===null);
+  const apply:ApplyAuthority|undefined=cut.mode==='apply'?{
+    trial:await applyTrial(root,approval),operation:'migration',marker:spent,
+    migration:{mode:cut.mode,scopeSha256:cut.scope,contextSha256:hash(canonicalJson(context)),environment:cut.environment,window:cut.window},
+  }:undefined;
   const route=await readRoute(root,run), current=await observedScope(root,route.socket);
   const snapshot=strictFleetJson(privateBytes(join(base,"approval-bindings",`${run}.enrollment.json`),1048576)) as {approval:Approval;enrollment:EnrolledMachine[]};
   requireSite(hub,same(snapshot.approval,approval) && snapshot.enrollment.length===8 && current.hub===hub && current.enrollment[0].core===route.coreId &&
-    same(current.cohort,binding.cohort));
+    hash(canonicalJson(current.cohort))===spent.aliasesSha256 && hash(canonicalJson(snapshot.enrollment))===spent.enrollmentSha256);
   for (const row of snapshot.enrollment) {
     requireSite(row.id,current.enrollment.some(m=>same(m,row)) && (row.id===hub || approval.peers.some(p=>p.uuid===row.id && p.core===row.core)) &&
-      (!retained || retained.scope.cohort.some(m=>m.id===row.id && m.core===row.core)));
+      retained.scope.cohort.some(m=>m.id===row.id && m.core===row.core));
   }
   const config=readLocalRoamIdentity(root), herdr=loadHerdrConfig(root);
   const local:Site={machine:hub,root,role:"hub",agentDir:herdr.agentDirectory,runDir:join(base,"runs")};

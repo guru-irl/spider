@@ -643,13 +643,14 @@ test("only the enrolled box route can settle a pre-spec snapshot",async({onTestF
     [target]:{nativeFrom:'policy',sha256:sha,nodePath:section.nodePath,platform:section.platform,arch:section.arch},
     [other]:{nativeFrom:'policy',sha256:sha,nodePath:hubSection.nodePath,platform:hubSection.platform,arch:hubSection.arch},
   };
-  const cut={mode:"trial",helper,helperManifestSha256:sha,policy:hash(policy),old:{[target]:sha,[other]:sha},attempt:run,approval:hash(canonicalJson(approval)),window:{start:0,end:Number.MAX_SAFE_INTEGER}};
+  const cut={mode:"trial",release:sha,helper,helperManifestSha256:sha,policy:hash(policy),old:{[target]:sha,[other]:sha},attempt:run,approval:hash(canonicalJson(approval)),window:{start:0,end:Number.MAX_SAFE_INTEGER}};
   const retained={cut,archive:sha,scope:{cohort:[{id:target,core:"box-core"},{id:other,core:"hub-core"}]},context:{router:run}};
   const doc=canonicalJson({approval,cut});
   await writeFile(join(dir,"cut.json"),doc,{mode:0o600});
   await writeFile(join(dir,"cut-pin.json"),canonicalJson({pin:{attempt:run,sha256:hash(doc),bytes:doc.length},cut}),{mode:0o600});
   const used=join(root,"roam/deploy/approval-attempts");await mkdir(used,{mode:0o700});
-  await writeFile(join(used,`${run}.json`),canonicalJson({version:1,attempt:run,archiveSha256:sha}),{mode:0o600});
+  await writeFile(join(used,`${run}.json`),canonicalJson({version:2,attempt:run,archiveSha256:sha,releaseSha256:sha,operation:'trial',
+    approvalSha256:cut.approval,cutSha256:hash(canonicalJson({version:1,approval,cut,scope:retained.scope,context:retained.context})),cohortSha256:hash(canonicalJson(retained.scope.cohort)),aliasesSha256:sha,enrollmentSha256:sha}),{mode:0o600});
   const inputs=join(root,"roam/deploy/cut-inputs");
   await mkdir(inputs,{mode:0o700});
   await writeFile(join(inputs,`${cut.policy}.json`),policy,{mode:0o600});

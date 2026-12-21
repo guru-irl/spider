@@ -3,13 +3,13 @@ import {createHash} from 'node:crypto';
 import {lstatSync} from 'node:fs';
 import {dirname,join} from 'node:path';
 import {spawnSync} from 'node:child_process';
-import {controllingTerminal,retainedRunCut} from './deploy-approve';
-import {ownerOperation,requireSavedOperator} from './deploy-owner';
+import {controllingTerminal} from './deploy-approve';
+import {ownerOperation,readSpentRun,requireSavedOperator} from './deploy-owner';
 import {createCutDecision,encodePlanAnswer,fileCutDecisionPorts,parseCutRequest,type CutBinding} from './deploy-cut-decision';
-import {readApproval} from './deploy-release';
+import type {RetainedCut} from './deploy-cut-approval';
 import {privateBytes,privateDirectory} from './fleet-observe';
 import {readFleetRecordAny,recordIO,type FleetRun} from './fleet-record';
-import {requireApplyState,type MigrationState} from './fleet-migration';
+import {requireApplyState,type MigrationSpec,type MigrationState} from './fleet-migration';
 import {artifactPath,canonicalJson,type IO,type Site} from './deploy-wire';
 import {retainedEvidence} from './deploy-hub-evidence';
 import {readBound} from './deploy-ledger-receipts';
@@ -43,12 +43,19 @@ async function current(directory:string) {
   requireApplyState(record.run);
   return record.run;
 }
+/** Plan confirmation can straddle an owner restart. Do not look up the current
+ * approval for the archive: it need not be the one this journal spent. */
+export async function spentApply(root:string,spec:MigrationSpec):Promise<RetainedCut>{
+  const {approval,spent,retained}=await readSpentRun(root,spec.run);
+  check(approval.hub===spec.hub && spec.cutPin.attempt===spec.run && spent.operation==='migration' && spec.cut.mode==='apply' && spent.approvalSha256===spec.cut.approval &&
+    spent.archiveSha256===spec.archiveSha256 && spent.releaseSha256===spec.releaseSha256 && spent.cutSha256===spec.cutPin.sha256 &&
+    digest(retained.cut)===digest(spec.cut) && digest(retained.scope.cohort.map(m=>m.id).sort())===digest([...spec.machines].sort()));
+  return retained;
+}
 async function binding(state:MigrationState):Promise<CutBinding> {
   const {spec,progress}=state,{cut}=spec,{site,at}=decisionFiles(state);
   check(progress.plan && !state.firstApply && !state.pendingInputs.length && state.children.every(c=>c.result?.outcome==='success'));
-  const approval=await readApproval(site.root,spec.archiveSha256),saved=retainedRunCut(site.root,approval);
-  check(digest(saved.cut)===digest(cut) && digest(approval)===cut.approval);
-  const {scope,context}=saved;
+  const {scope,context}=await spentApply(site.root,spec);
   const scopeDocument={...context,machines:scope.cohort.map(row=>({...row,build:cut.old[row.id]})),helper:cut.helper,helperManifestSha256:cut.helperManifestSha256,
     policy:cut.policy,release:cut.release,environment:cut.environment};
   const evidence=retainedEvidence(spec,site);

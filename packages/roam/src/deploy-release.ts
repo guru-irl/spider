@@ -122,7 +122,12 @@ export async function readApprovedPackage(tgz:string, root:string):Promise<{rele
   }
 }
 
-async function readApprovedRelease(tgz: string, root: string) {
+/** The owner has no authority to substitute a pending approval for the
+ * immutable one the launcher bound to this run. */
+export async function readOwnerRelease(tgz:string,root:string,spent:Approval):Promise<Release> {
+  return (await readApprovedRelease(tgz,root,spent)).release;
+}
+async function readApprovedRelease(tgz: string, root: string,spent?:Approval) {
   let manifestBytes: Buffer;
   try { manifestBytes = readBounded(`${tgz}.deploy.json`, 4 * 1024 * 1024); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new Error("manifest-missing"); throw error; }
@@ -133,7 +138,7 @@ async function readApprovedRelease(tgz: string, root: string) {
       !text(manifest.pi) || !digest(manifest.lockSha256) || !integer(manifest.readyAt) || !integer(manifest.schema)) throw new Error("manifest-invalid");
   const archive = readBounded(tgz, 256 * 1024 * 1024);
   if (sha256(archive) !== manifest.archiveSha256) throw new Error("archive-mismatch");
-  const approval = await readApproval(root, manifest.archiveSha256);
+  const approval = spent ? parseApproval(spent,manifest.archiveSha256) : await readApproval(root, manifest.archiveSha256);
   if (sha256(manifestBytes) !== approval.manifestSha256) throw new Error("manifest-mismatch");
   let platforms: Buffer;
   try { platforms = readBounded(`${tgz}.deploy.platforms.json`, 4 * 1024 * 1024); }

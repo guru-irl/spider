@@ -67,7 +67,7 @@ function fleet(size = 1, { empty = false, scriptedPeers = false } = {}) {
       cwd: '/work', file: '/session', kind: 'managed', provider: 'p', model: 'm', thinking: 'low',
     };
     const session = row.home.sessionId;
-    const pauseAction = digest(machine);
+    const pauseAction = actionId(run,machine,'pause',artifact('spec.json').sha256,0);
     const inputs = { roster: ref('roster.json'), external: ref('external.json'), writers: ref('writers.json'),
       stage: ref('stage.json'), proof: ref('legacy-capability.json'), pauseAction };
     const q: Request = { action: pauseAction, target: machine, run, parent: run, version: 1, role: 'act', nonce: id(101),

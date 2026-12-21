@@ -1,3 +1,4 @@
+import {settleInterruptedPause} from './deploy-pause-hold';
 import {macLaunchRoot} from './deploy-mac-pointer';
 import {observeStreams,observeStatuses,type SyncRow,type Inventory} from './deploy-ledger-delivery';
 import {readPinnedStatuses,checkPinnedHandler,checkPinnedCohort,readPinnedStreams,runPinnedSync,syncBackup} from './deploy-sync-process';
@@ -150,6 +151,14 @@ async function refresh(ctx:Awaited<ReturnType<typeof physicalTrialGrant>>,worker
   const at={run,action,slot:`observe-${input.nonce.replaceAll('-','')}`};
   const dir=dirname(artifactPath(site,run,action,at.slot,'read.json'));
   privateDirectory(dir,true);
+  if(input.kind==='interrupted-pause'){
+    const proof=await settleInterruptedPause(site,state,input.action,async()=>{
+      await record.current();
+      await revokeSitePermits(state,site,approved.cut.mode);
+      await record.current();
+    });
+    return {kind:input.kind,pin:publishSitePin(site,at,'pause-settlement.json',encode(proof))};
+  }
   if(input.kind==='readiness')return {kind:'readiness',pin:publishSitePin(site,at,'readiness.json',encode(await readinessForHead({...record,site},legacy.readiness,bindings.publishedReadiness?.bind(bindings) ?? publishedReadiness)))};
   if(input.kind==='conversion') {
     const result=await observeConversion(record,grant.io.preparation,at,input.nonce);

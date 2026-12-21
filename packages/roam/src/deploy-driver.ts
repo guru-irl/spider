@@ -60,6 +60,7 @@ export type DriverPorts = (MigrationBinding | { migration?: never; cut?: never; 
   providers: ReadonlyMap<Phase, Provider>;
   sites: ReadonlyMap<MachineId, SitePipeline>;
   preconditions: PreconditionSource;
+  settlePause?(run:FleetRun,q:Request):Promise<void>;
   checkIn(run: FleetRun, q: Request): Promise<"changed" | "pending" | "unprovable">;
   report(run: DriveResult, unavailable?: readonly MachineId[]): Promise<void>;
   // Additional durable barriers can narrow the schedule, never authorize a skipped step.
@@ -109,7 +110,17 @@ async function reconcile(run: FleetRun, entry: Entry, fresh: boolean, ports: Dri
       if (state === "changed") continue;
       if (state === "unprovable") event = route ? { ...entry.intent, kind: "hold", reason: "unknown-effect" } : await recoverOutcome(run, q, ctx);
     }
-    if (event.kind === "failed" && q.step === "pause" && await site.cancelled?.(run, q)) event = { ...event, reason: "busy" };
+    if (q.step==='pause' && ports.cut && ports.settlePause && event.kind==='hold' &&
+        (event.reason==='unknown-effect' || event.reason==='receipt-invalid') && !revoked() &&
+        (await (route??ctx.local!).readReceipt(ctx.site,q,'act')).state==='unknown') {
+      // Only the target can prove that the actor died after closing admission
+      // and before granting a stop. Do not convert a missing reply into busy.
+      try {
+        verified(privateBytes(join(run.directory,'outbox',`${q.action}.json`),65536).equals(encodeRequest(q)));
+        await ports.settlePause(run,q);
+        event={...entry.intent,kind:'failed',reason:'explicit-failure'};
+      } catch {return {...entry.intent,kind:'observe',reason:'unknown-effect'};}
+    } else if (event.kind === "failed" && q.step === "pause" && await site.cancelled?.(run, q)) event = { ...event, reason: "busy" };
     if (event.kind !== "unpublished" && await site.capture(run, q, event) === "hold") return hold;
     return event;
   }

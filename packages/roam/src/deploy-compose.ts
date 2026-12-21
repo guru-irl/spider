@@ -133,7 +133,7 @@ export async function observedScope(root:string,socket:string=selectedSocket(pro
   return {hub,cohort,peers:rows.map(({id:uuid,core})=>({uuid,core})),enrollment};
 }
 
-type DriverServices = Pick<DriverPorts,"providers"|"checkIn"|"report"|"preconditions"|"phases">;
+type DriverServices = Pick<DriverPorts,"providers"|"settlePause"|"checkIn"|"report"|"preconditions"|"phases">;
 type SiteOperations = Omit<SitePipeline,"ctx"|"route"|"cut">;
 export function composeDriver(run:FleetRun,members:ReadonlyMap<MachineId,ComposedSite>,services:DriverServices,
   operations:(member:ComposedSite)=>SiteOperations,migration?:Pick<Extract<DriverPorts,{cut:unknown}>,"cut"|"journal"|"migration">):DriverPorts {

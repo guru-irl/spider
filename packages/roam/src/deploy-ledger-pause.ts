@@ -1,4 +1,4 @@
-import {recordPauseHold} from './deploy-pause-hold';
+import {recordPauseHold,recordPauseSwitches} from './deploy-pause-hold';
 import {inertNotice} from './deploy-legacy-shim';
 import type { At, Ref, Pin } from './deploy-migration';
 import type { PreStopAuthority } from './deploy-trial-authority';
@@ -461,6 +461,7 @@ async function open(p: FencePorts, site: Site, q: Request, step: 'pause' | 'stop
     deadline(fence, io.now());
     requireProof(b.checkpoint && same(await b.checkpoint(),fence));
     const inertSha256=inertDigest(q.run);
+    recordPauseSwitches(site,q,{binding,fence,shimAction:legacy.action});
     const { check, journal } = await p.inhibit(site, external, b.route, at);
     if (journal) await b.journal(journal);
     requireProof(journal && same(journal.from, at));

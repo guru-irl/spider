@@ -2,7 +2,7 @@ import {workerEvidence,workerPorts} from './deploy-worker-evidence';
 import {physicalScan} from './deploy-ledger-observe';
 import {retainedSelection,snapshotDocuments,type CurrentDocuments} from './deploy-hub-enrollment';
 import {localChildProbe} from './deploy-action';
-import {randomUUID} from 'node:crypto';
+import {randomUUID,createHash} from 'node:crypto';
 import {join} from 'node:path';
 import type {DeployPorts} from './deploy-cli';
 import type {TrialJobSource} from './deploy-job';
@@ -14,7 +14,7 @@ import type {TrialOwnerIO,TrialHeader,ComposedTrial} from './deploy-trial-compos
 import type {JournalTrialPorts} from './deploy-ledger-journal-bindings';
 import type {SitePins,SiteAdapters} from './deploy-site';
 import type {Site,Phase,Provider,TrialPreparationInput} from './deploy-wire';
-import {strictFleetJson,canonicalJson} from './deploy-wire';
+import {strictFleetJson,canonicalJson,encodeRequest} from './deploy-wire';
 import {readRoute} from './deploy-owner';
 import {privateBytes} from './fleet-observe';
 import {parsePreflightInputs,refreshingPreconditions,type SiteReadiness} from './deploy-preflight';
@@ -155,6 +155,19 @@ export function hubOwner(root:string,ports:HubJoin):TrialOwnerIO {
           requireHub(canonicalJson(row)===data.toString() && row.specSha256===run.specSha256 && row.machine===machine,'readiness-conflict');
           return row;
         }),
+        async settlePause(run,q){
+          const state=await trial.record.read(),machine=q.target;
+          requireHub(state.specSha256===run.specSha256 && q.specSha256===state.specSha256 && q.step==='pause' &&
+            q.run===spec.run && q.role==='act' && state.targets.find(t=>t.target===machine)?.history.at(-1)?.intent.action===q.action,'pause-source');
+          const reply=await connected.refresh(machine,{kind:'interrupted-pause',nonce:randomUUID(),action:q.action},state.revision);
+          requireHub(reply.kind==='interrupted-pause' && reply.pin.ref.artifact.name==='pause-settlement.json','pause-source');
+          const bytes=await connected.fresh(reply.pin),row=strictFleetJson(bytes) as {prepared:string;plan:string;journal:string};
+          const {prepared,plan,journal}=row;
+          requireHub([prepared,plan,journal].every(value=>typeof value==='string' && /^[0-9a-f]{64}$/.test(value)) &&
+            bytes.toString()===canonicalJson({version:1,run:spec.run,machine,action:q.action,generation:spec.generations[machine],
+              request:createHash('sha256').update(encodeRequest(q)).digest('hex'),prepared,plan,journal}),'pause-settlement');
+          await connected.revoked.readMarker(state,machine);
+        },
         async checkIn(run,q) {
           const member=owner.sites.get(q.target),jobs=member?.route??member?.ctx.local;
           requireHub(member && jobs,'jobs-missing');

@@ -30,7 +30,8 @@ it("failed bound publication leaves a revocable consumed record",async()=>{
   try {await expect(f.bind()).rejects.toThrow("interrupted");}
   finally {spy.mockRestore();syncBuiltinESMExports();}
   const file=join(f.root,"roam/deploy-admission/consumed",`${f.action}.json`);
-  expect(Object.keys(JSON.parse(readFileSync(file,"utf8"))).sort()).toEqual(["permit","tokenSha256"]);
+  expect(JSON.parse(readFileSync(file,"utf8"))).toMatchObject({revoked:true,permit:{action:f.action}});
+  expect(await f.bind()).toBeNull();
   await revokePermits(f.root,f.run);
   expect(await f.bind()).toBeNull();
 });

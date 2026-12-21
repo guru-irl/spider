@@ -846,7 +846,8 @@ describe('CI acceptance contract', () => {
     const packaged = step(herdr, 'Verify package contents');
     expect(packaged).toBeDefined();
     expect(herdr.steps.indexOf(packaged)).toBeLessThan(herdr.steps.indexOf(herdrRun));
-    expect(packaged.run).toContain('npm pack --json --ignore-scripts');
+    expect(packaged.run).toContain('pnpm pack --pack-destination');
+    expect(packaged.run).toContain('--config.ignore-scripts=true --json');
     expect(packaged.run).toContain('node scripts/assert-bundle.mjs --package');
     expect(rootRun.run).toContain("workers=$(node --input-type=module -e \"import { prWorkers } from './scripts/selection/manifest.mjs'; console.log(prWorkers)\")");
     expect(rootRun.run).toContain('--maxWorkers="$workers"');

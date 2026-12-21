@@ -51,10 +51,15 @@ const valid = {
   packages: { "@scope/widget@1.0.0": { resolution: { integrity: sha512 } } },
   snapshots: { "@scope/widget@1.0.0(peer@2.0.0)": {} },
 };
+const widget = { version: "1.0.0", resolved: "https://registry.npmjs.org/@scope/widget/-/widget-1.0.0.tgz", integrity: sha512 };
+function releaseLock(entry: object) {
+  writeFileSync(join(fixture, "package-lock.json"), JSON.stringify({ lockfileVersion: 3, packages: { "": {}, "node_modules/@scope/widget": entry } }));
+}
 const write = (lock: unknown) => writeFileSync(join(fixture, "pnpm-lock.yaml"), JSON.stringify(lock));
 
 beforeEach(() => {
   writeFileSync(join(fixture, "pnpm-workspace.yaml"), "packages: [packages/*]\n");
+  releaseLock(widget);
   write(valid);
 });
 
@@ -62,6 +67,29 @@ describe("pnpm registry policy", () => {
   it("accepts scoped registry packages with peer snapshots offline", () => {
     const result = run();
     expect(result.status, result.stderr).toBe(0);
+  });
+
+  it("rejects a non-public release tarball before install without printing it", () => {
+    releaseLock({ ...widget, resolved: "https://example.invalid/secret.tgz" });
+    const result = run("--preinstall");
+    expect(result.status).toBe(1);
+    expect(result.stderr).not.toContain("secret");
+  });
+
+  it("rejects a release digest that differs from the workspace", () => {
+    releaseLock({ ...widget, integrity: sha512.replace("tG", "uG") });
+    expect(run().status).toBe(1);
+  });
+
+  it("rejects a missing optional release edge even when every digest matches", () => {
+    releaseLock({ ...widget, optionalDependencies: { missing: "1.0.0" } });
+    expect(run().status).toBe(1);
+  });
+
+  it("rejects a workspace package missing from the release lock", () => {
+    write({ ...valid, packages: { ...valid.packages, "extra@1.0.0": { resolution: { integrity: sha512 } } },
+      snapshots: { ...valid.snapshots, "extra@1.0.0": {} } });
+    expect(run().status).toBe(1);
   });
 
   it.each([{}, { integrity: "sha1-weak" }, { integrity: "sha512-short" }, { integrity: sha512, directory: "../widget" },

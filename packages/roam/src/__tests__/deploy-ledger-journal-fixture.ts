@@ -6,7 +6,7 @@ const sha = (x:unknown) => createHash('sha256').update(canonicalJson(x)).digest(
 export function trialJournal(header:MigrationSpec,ports:MigrationPorts):{
   log:MigrationLog; add(event:MigrationEvent):void; pause():void; stop():void;
   begin(step:'prepare'|'restore'|'convert'|'ready',target?:string):string;
-  child(parent:string,target:string,verb:ChildVerb,sample?:number):string;
+  child(parent:string,target:string,verb:ChildVerb,sample?:number,step?:'prepare'|'convert'):string;
   proof(role:'permit'|'cold'|'plan'|'restored',target:string,action?:string):Pin;
 } {
   const {run,machines,hub}=header, digest=header.releaseSha256;

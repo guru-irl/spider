@@ -135,7 +135,8 @@ export type JournalTrialPorts = {
 };
 
 /** A28 owns the root and restoration; this plugin only executes the first plan. */
-export function bindJournalTrial(ports:JournalTrialPorts):Migration {
+export function bindJournalTrial(ports:JournalTrialPorts):Migration {return preparationPlugin(ports,'trial');}
+export function preparationPlugin(ports:JournalTrialPorts,mode:'apply'|'trial'):Migration {
   const required:readonly DbVerb[]=['db:settle','db:list','db:inventory','db:backup-a','db:sync','db:streams','db:backup-b','db:collect','db:plan'];
   if (!ports || !ports.legacy || required.some(verb=>typeof ports.providers.get(verb)?.act!=='function' || typeof ports.providers.get(verb)?.observe!=='function'))
     throw Error('trial-bindings-unavailable');
@@ -147,7 +148,7 @@ export function bindJournalTrial(ports:JournalTrialPorts):Migration {
   }
   return {...ports.legacy,id:'ledger-v15',providers,
     async prepare(d) {
-      if (d.cut.mode!=='trial') throw Error('trial-only');
+      if (d.cut.mode!==mode) throw Error('migration-mode-mismatch');
       const bindings=bindJournalPreparation(d,{...ports.preparation,
         async delivery(driver,backups:readonly BackupProof[]) {
           if (driver.run.specSha256!==d.run.specSha256 || canonicalJson(driver.cut)!==canonicalJson(d.cut) || canonicalJson(driver.sites)!==canonicalJson(d.sites) ||

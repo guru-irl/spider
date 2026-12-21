@@ -18,7 +18,7 @@ function requireStage(ok:unknown,reason='stage-authority'):asserts ok { if (!ok)
 function stageAuthority(root:string,owner:OwnerDeployment,target:Machine) {
   const {approval,retained,sites,pins,release}=owner,run=approval.attempt;
   const member=sites.get(target),hub=sites.get(approval.hub)?.ctx.site,platform=owner.platforms.get(target);
-  requireStage(member && hub && hub.root===root && platform && retained && retained.cut.mode==='trial' && retained.cut.attempt===run &&
+  requireStage(member && hub && hub.root===root && platform && retained && (retained.cut.mode==='trial' || owner.apply?.migration.mode==='apply') && retained.cut.attempt===run &&
     retained.cut.approval===hash(encode(approval)) && retained.archive===approval.archiveSha256 && release.archiveSha256===approval.archiveSha256 &&
     retained.scope.cohort.some(row=>row.id===target && row.core===member.core));
   const {ctx:{stage,site},route,peer}=member,from=stage.manifest.from;

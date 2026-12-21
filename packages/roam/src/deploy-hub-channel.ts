@@ -82,7 +82,10 @@ export function hubChannel(owner:OwnerDeployment,spec:MigrationSpec,facts:Record
         requireHub(sessions && sessionDigest(sessions)===facts[machine].rosterSha256 && supplied.approved.managers.route.coreId===member.core,'delivery-identity');
         const manifest=privateBytes(`${owner.archive}.deploy.json`,4*trialLimit);
         requireHub(digest(manifest)===owner.approval.manifestSha256,'manifest-mismatch');
-        const fixed={...supplied.approved,...(spec.cut.mode==='apply'?{apply:owner.apply}:{}),approval:owner.approval,scope:owner.retained!.scope,sessions,manifest:manifest.toString('utf8')};
+        const platforms=spec.cut.mode==='apply'?privateBytes(`${owner.archive}.deploy.platforms.json`,4*trialLimit):null;
+        requireHub(!platforms || digest(platforms)===owner.approval.platformsSha256,'platforms-mismatch');
+        const fixed={...supplied.approved,...(platforms?{apply:owner.apply,platforms:platforms.toString('utf8')}:{}),
+          approval:owner.approval,scope:owner.retained!.scope,sessions,manifest:manifest.toString('utf8')};
         const approved=canonicalJson({spec,documents:fixed});
         requireHub(!Object.keys(supplied.current).some(key=>Object.hasOwn(fixed,key)),'delivery-conflict');
         const current={...supplied.current};

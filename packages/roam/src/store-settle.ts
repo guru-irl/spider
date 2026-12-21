@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { trustedDirectory } from "./trusted-directory.ts";
-import { openSqliteRaw } from "@spider/db-core";
+import { openSqliteRaw } from "../../db-core/src/sqlite-native.ts";
 import { createHash } from "node:crypto";
 import { closeSync, constants, fchmodSync, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, readSync, readdirSync, realpathSync, writeFileSync, type Stats } from "node:fs";
 import { basename, dirname, isAbsolute, join, normalize } from "node:path";

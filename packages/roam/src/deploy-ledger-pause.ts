@@ -1,8 +1,8 @@
 import { knownPiChildKinds, type KnownPiChild, type ObservedPiChild } from "./deploy-child-types";
 export { knownPiChildKinds, type KnownPiChildKind, type KnownPiChild, type ObservedPiChild } from "./deploy-child-types";
 import {matchesEventsClient} from './deploy-events-client';
-import { quiesceOwner } from './deploy-owner-quiesce';
-import { drainBudget, exitWaitMs, probeCost, type OwnerQuiesce } from './deploy-ledger-policy';
+import { quiesceOwner, requireStopBudget } from './deploy-owner-quiesce';
+import { drainBudget, exitWaitMs, stopReservation, type OwnerQuiesce } from './deploy-ledger-policy';
 import {recordPauseHold,recordPauseSwitches} from './deploy-pause-hold';
 import {inertNotice} from './deploy-legacy-shim';
 import type { At, Ref, Pin } from './deploy-migration';
@@ -12,7 +12,7 @@ import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpat
 import { homedir } from 'node:os';
 import { basename, isAbsolute, join, resolve } from 'node:path';
 import type { MachineId } from '@spider/db-core/roam/types';
-import { requireMigrationRestarters, type PinnedCoreRoute, type RestarterCheck } from './deploy-inhibit';
+import { namedRestarterHold, requireMigrationRestarters, type PinnedCoreRoute, type RestarterCheck } from './deploy-inhibit';
 import type { ProcessSnapshot } from './deploy-processes';
 import type { Release } from './deploy-release';
 import { missingLegacyTurn, unprovenTurn, requireMigrationQuiet, type CensusResult } from './deploy-roster';
@@ -176,7 +176,9 @@ type Bound = {
   permit(): Promise<Ref | undefined>;
   readback(at: At): Promise<At>;
   cohort(): Promise<void>;
-  process: DrainPorts;
+  process: Omit<DrainPorts,'intent'> & {
+    intent(row:Session,work:()=>Promise<void>,beforePublish:()=>void):Promise<void>;
+  };
   drain(site: Site, roster: Roster, ports?: DrainPorts): Promise<void>;
   captureLaunch(row:Session):Promise<string>;
   pinStopped(row:Session):Promise<{session:string;leaf:string;bytes:number;sha256:string}>;
@@ -440,9 +442,24 @@ async function open(p: FencePorts, site: Site, q: Request, step: 'pause' | 'stop
     latest={artifact,evidence:data};
     return artifact;
   }
+  const previous = new Set(b.stopped);
+  requireProof(Array.isArray(b.stopped) && previous.size === b.stopped.length &&
+    b.stopped.every(id => roster.sessions.some(row => row.home.sessionId === id)));
+  const selected = roster.sessions.filter(row => row.home.sessionId === q.session);
+  if (step === 'stop') requireProof(roster.sessions.length ? selected.length === 1 && !previous.has(q.session!) : !q.session);
+  // One request stops one owner. Only its probe can spend the time left after
+  // reserving site checks, this exit and the full cost of all later probes.
+  const reserve=stopReservation(b.quiesce?.filter(p=>p.session!==q.session && !previous.has(p.session)));
+  const remaining=(fence:Fence,now=io.now())=>fence.startedAt+drainBudget-now-reserve;
+  let checkingOwner:Session|undefined;
+  const checkTime=(fence:Fence)=>{
+    const now=io.now();
+    if(checkingOwner)requireStopBudget(site,q,checkingOwner,pauseAction,fence,remaining(fence,now));
+    deadline(fence,now);
+  };
   const guard = async (fence: Fence, shim: Ref) => {
     requireProof(same(await b.guard(shim), fence));
-    deadline(fence, io.now());
+    checkTime(fence);
   };
   // A10 publishes inhibited.json exclusively. Each recheck needs its own reserved evidence slot.
   const used = new Set([at.slot]);
@@ -471,6 +488,7 @@ async function open(p: FencePorts, site: Site, q: Request, step: 'pause' | 'stop
     const inertSha256=inertDigest(q.run);
     recordPauseSwitches(site,q,{binding,fence,shimAction:legacy.action});
     const { check, journal } = await p.inhibit(site, external, b.route, at);
+    if (!journal) requireMigrationRestarters(check);
     if (journal) await b.journal(journal);
     requireProof(journal && same(journal.from, at));
     async function exclusion():Promise<PauseLoaderExclusion>{
@@ -507,12 +525,12 @@ async function open(p: FencePorts, site: Site, q: Request, step: 'pause' | 'stop
       // A published permit or an unproven closed fence is never an explicit failure.
       if (lstatSync(artifactPath(site,q.run,q.action,'act','ledger-permit.json'),{throwIfNoEntry:false}) || !b.checkpoint || !same(await b.checkpoint(),fence)) throw error;
       let recorded:Error;
-      try {recorded=recordPauseHold(site,q,{binding,fence,journal,shimAction:legacy.action},error instanceof Error && error.message==='busy'?'busy':undefined);}
+      try {recorded=recordPauseHold(site,q,{binding,fence,journal,shimAction:legacy.action},error instanceof Error && (error.message==='busy' || namedRestarterHold(error.message))?error.message:undefined);}
       catch {throw error;}
       throw recorded;
     }
   };
-  const refresh = async (stopped: ReadonlySet<string>) => {
+  const boundPermit = async () => {
     const permit = readPermit(site, await b.permit(), { run: q.run, action: pauseAction, slot: 'act' });
     requireProof(permit.binding === binding &&
       same(permit.journal.from, { run: q.run, action: pauseAction, slot: 'act' }) &&
@@ -520,6 +538,11 @@ async function open(p: FencePorts, site: Site, q: Request, step: 'pause' | 'stop
     const { first, second, fence } = permit;
     requireProof(first.owners.length === roster.sessions.length && second.owners.length === roster.sessions.length &&
       first.at >= fence.startedAt && continuous(first, second, true));
+    return permit;
+  };
+  const refresh = async (stopped: ReadonlySet<string>) => {
+    const permit = await boundPermit();
+    const { second, fence } = permit;
     const reading = await sample(fence, permit.journal, permit.shim, stopped);
     requireProof(reading && continuous(second, reading, false));
     return { fence, reading, shim: permit.shim };
@@ -538,11 +561,6 @@ async function open(p: FencePorts, site: Site, q: Request, step: 'pause' | 'stop
     return { artifact, fence };
   };
   let stopCensus:Artifact|undefined;
-  const previous = new Set(b.stopped);
-  requireProof(Array.isArray(b.stopped) && previous.size === b.stopped.length &&
-    b.stopped.every(id => roster.sessions.some(row => row.home.sessionId === id)));
-  const selected = roster.sessions.filter(row => row.home.sessionId === q.session);
-  if (step === 'stop') requireProof(roster.sessions.length ? selected.length === 1 && !previous.has(q.session!) : !q.session);
   const after = async (stopped: ReadonlySet<string>) => {
     if (stopped.size === roster.sessions.length) return cold();
     const { fence, reading } = await refresh(stopped);
@@ -556,7 +574,7 @@ async function open(p: FencePorts, site: Site, q: Request, step: 'pause' | 'stop
       await b.cohort();
       const result = await refresh(stopped);
       await io.permit(row, stopped);
-      deadline(result.fence, io.now());
+      checkTime(result.fence);
       return result;
     };
     const waitForChildren = async () => {
@@ -576,6 +594,8 @@ async function open(p: FencePorts, site: Site, q: Request, step: 'pause' | 'stop
         requireProof(io.now() > now);
       }
     };
+    checkingOwner=selected[0];
+    if(checkingOwner)checkTime((await boundPermit()).fence);
     await b.cohort();
     await refresh(stopped);
     await b.drain(site, { ...roster, sessions: selected }, {
@@ -583,29 +603,25 @@ async function open(p: FencePorts, site: Site, q: Request, step: 'pause' | 'stop
       probe: (pid, started) => io.probe(pid, started), released: row => io.released(row),
       async permit(row, exited) {
         requireProof(same(row, selected[0]) && exited.size + previous.size === stopped.size && [...exited].every(id => id === q.session && stopped.has(id)));
-        await refresh(stopped);
+        const {fence}=await refresh(stopped);
         await io.permit(row, stopped);
+        checkTime(fence);
       },
       async intent(row, work) {
         requireProof(!active && !stopped.has(row.home.sessionId) && same(selected[0], row));
         const {fence}=await verify(row);
+        // From here the probe records its own attempts and the journal checks
+        // the clock again after admission, just before publishing the intent.
+        checkingOwner=undefined;
         const probe=b.quiesce?.find(p=>p.session===row.home.sessionId);
-        // A refusal is recoverable only before the durable signal intent.
-        if(probe){
-          // Leave room for all remaining exits and probes, plus fresh checks
-          // and launch capture between the intent and the actual signal.
-          const others=b.quiesce!.filter(p=>p!==probe && !stopped.has(p.session));
-          const reserve=5000+exitWaitMs*(roster.sessions.length-stopped.size)+others.reduce((ms,p)=>ms+probeCost(p),0);
-          await quiesceOwner(site,q,row,probe,pauseAction,fence,{
-            remaining:()=>fence.startedAt+drainBudget-io.now()-reserve,
-            wait:ms=>io.wait(ms),verify:async()=>{await verify(row);},
-          });
-        }
+        if(probe)await quiesceOwner(site,q,row,probe,pauseAction,fence,{
+          remaining:()=>remaining(fence),wait:ms=>io.wait(ms),verify:async()=>{await verify(row);},
+        });
         await io.intent(row, async () => {
           active = row;
           sent = undefined;
           try { await work(); await waitForChildren(); } finally { active = undefined; }
-        });
+        },()=>requireStopBudget(site,q,row,pauseAction,fence,remaining(fence),!!probe));
         requireProof(await io.released(row));
         stopped.add(row.home.sessionId);
         await refresh(stopped);
@@ -754,7 +770,7 @@ export function journalApplyFenceProviders(state:MigrationState,site:Site,p:Fenc
       async cohort(){await live();await bound.cohort();await live();},
       process:{...process,
         async permit(row,exited){await live();await process.permit(row,exited);await live();},
-        async intent(row,work){await live();return process.intent(row,async()=>{await live();return work();});},
+        async intent(row,work,beforePublish){await live();return process.intent(row,async()=>{await live();return work();},beforePublish);},
         async signal(pid,signal){await live();await process.signal(pid,signal);},
       }};
   }}};

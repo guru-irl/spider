@@ -1,9 +1,10 @@
+import {timerHold} from './deploy-restarter-check';
 import {createHash} from 'node:crypto';
 import {lstatSync} from 'node:fs';
 import {link,unlink} from 'node:fs/promises';
 import {writePrivateJson} from '@spider/herdr/sessions/registry';
 import {readAdmission,readServicePermit,withDeployAdmission} from './deploy-admission';
-import {readRestarterInventory,type InhibitionJournal as Ref} from './deploy-inhibit';
+import {ledgerTimer,readRestarterInventory,type InhibitionJournal as Ref} from './deploy-inhibit';
 import {managers,serviceMode} from './deploy-inhibit-managers';
 import {sources} from './deploy-ledger-managers';
 import {artifactPath,canonicalJson,strictFleetJson,type Artifact,type Site} from './deploy-wire';
@@ -66,6 +67,14 @@ export async function recoverJournaledManager(site:Site,prior:Ref,at:At,generati
     const backend=managers(manager,null,site.root),spec=backend.targets[0];
     check(spec.id===row.label && manager.uid===process.getuid?.());
     async function observe(){
+      // A service receipt cannot authorize a rearmed timer. Keep the
+      // original dispatch guards cold until verified, normal admission.
+      for(const entry of saved.entries){
+        if(!ledgerTimer(entry))continue;
+        const {unit,target}=await backend.timer(entry.label);
+        if(unit.active || unit.enabled!=='disabled' || entry.definition!==canonicalJson({sha:unit.sha,target:target.id}) ||
+            !saved.entries.some(e=>e.id===`target:${target.id}` && e.definition===target.sha))throw Error(`timer-drift:${entry.label}`);
+      }
       const job=await backend.read(spec,undefined,true);
       check(job.id===row.label && job.sha===sha && job.path===definition.path && !job.masked &&
         (manager.platform==='darwin' || job.loaded));
@@ -147,7 +156,7 @@ export async function recoverJournaledManager(site:Site,prior:Ref,at:At,generati
     return await publish('manager-recovery.json',{version:1,kind:'manager-recovery',previous:hash(beginBytes),intent:hash(intentBytes),
       run:at.run,machine:site.machine,id:row.label,enabled:again.enabled,active:again.active,pid:again.pid,birth:again.birth});
   } catch(error) {
-    if(error instanceof Error && error.message==='manager-recovery-after-latch')throw error;
+    if(error instanceof Error && (error.message==='manager-recovery-after-latch' || timerHold(error.message)))throw error;
     throw Error('manager-recovery-unproven');
   }
 }

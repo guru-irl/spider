@@ -62,6 +62,8 @@ function optionalDefinition(path:string,uid:number,id:string) {
 }
 type ManagerBackend = {
   targets:readonly Spec[];
+  timer(id:string):Promise<{unit:Managed;target:Managed}>;
+  setTimer(prior:Managed,target:Managed,enabled:boolean,active:boolean,authorize:()=>Promise<void>):Promise<void>;
   tolerated():Promise<(Spec & {path:string;sha:string})[]>;
   inventory(owner:string|null,policy?:ReadonlySet<string>):Promise<{jobs:string[];count:number;cron:string[];cronCount:number}>;
   read(spec:Spec,deadline?:number,afterStop?:boolean):Promise<Managed>;
@@ -224,5 +226,34 @@ export function managers(manager:ManagerCommandPorts, config:Buffer|null, root:s
     if (prior.loaded && (prior.active || spec.kind==="systemd-service")) await effect(restore ? "start" : "stop",id);
     if (restore) check(same(prior,await read(spec))); else await off(spec,prior);
   }
-  return {targets,tolerated,inventory,read,off,change};
+  // A timer owns only its switch. Its one dispatch service must be idle and
+  // cannot have an independent login grant. Never start the service ourselves.
+  async function timer(id:string) {
+    try {
+      check(!mac && valid(id) && id.endsWith('.timer'));
+      const unit=await read({kind:'systemd-timer',id});
+      check(unit.loaded && unit.drain && ['enabled','disabled'].includes(unit.enabled));
+      const target=await read({kind:'systemd-service',id:unit.drain});
+      check(target.loaded && !target.active && ['disabled','static'].includes(target.enabled));
+      return {unit,target};
+    } catch {throw Error(`timer-drift:${id}`);}
+  }
+  async function setTimer(prior:Managed,target:Managed,enabled:boolean,active:boolean,authorize:()=>Promise<void>) {
+    const {id}=prior;
+    let expected=prior;
+    async function verify(){
+      const live=await timer(id);
+      if(!same(live.unit,expected,true) || !same(live.target,target,true))throw Error(`timer-drift:${id}`);
+    }
+    async function effect(verb:'disable'|'enable'|'stop'|'start',next:Managed){
+      await authorize();
+      try {await command([...ctl,verb,id,'--quiet']);} catch {throw Error(`timer-drift:${id}`);}
+      expected=next;
+      await verify();
+    }
+    await verify();
+    if((prior.enabled==='enabled')!==enabled)await effect(enabled?'enable':'disable',{...expected,enabled:enabled?'enabled':'disabled'});
+    if(prior.active!==active)await effect(active?'start':'stop',{...expected,active});
+  }
+  return {targets,tolerated,inventory,read,off,change,timer,setTimer};
 }

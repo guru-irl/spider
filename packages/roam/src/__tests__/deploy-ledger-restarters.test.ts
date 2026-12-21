@@ -25,7 +25,7 @@ import * as siteManagers from '../deploy-site-managers';
 import * as maintenanceJobs from '../maintenance-jobs';
 import {applyJobSource,siteHandlers} from '../deploy-site-handlers';
 import {recoverIncompleteManagers} from '../deploy-trial-compose';
-import {requireKeepRecoveryJoin} from '../deploy-site-manager-recovery';
+import {recoverFailedSiteManager,requireKeepRecoveryJoin} from '../deploy-site-manager-recovery';
 import {sessionDigest} from '../deploy-preflight';
 import {savePause} from '../maintenance-cli';
 import {actionId,encodeRequest,type Request,type TrialRequest} from '../deploy-wire';
@@ -58,6 +58,11 @@ async function fixture(options: { armed?:boolean; timerActive?:boolean; running?
   const text = options.mac ? `<key>Label</key><string>${hub}</string><key>RunAtLoad</key><true/><key>KeepAlive</key><true/>` : '[Service]\nRestart=always\n';
   const definition = createHash('sha256').update(text).digest('hex');
   writeFileSync(path, text, { mode: 0o600 });
+  // Each systemd unit has its own fragment. Editing the supervisor must not
+  // change a timer pin and mask a failed manager definition check.
+  if (!options.mac && !options.replacement) {
+    for (const unit of ['start.timer','start.service']) writeFileSync(join(root,unit),text,{mode:0o600});
+  }
   const reply = (stdout: string) => ({ code: 0, stdout: Buffer.from(stdout), stderr: Buffer.alloc(0) });
   const manager: ManagerCommandPorts = { platform: options.mac ? 'darwin' : 'linux', directory: root, uid: process.getuid!(),
     async run(argv) {
@@ -70,7 +75,7 @@ async function fixture(options: { armed?:boolean; timerActive?:boolean; running?
       if (argv[2] === 'show' && argv[3] !== supervisor) {
         const timer = argv[3] === 'start.timer';
         return reply([`Id=${argv[3]}`, `ActiveState=${timer && state.timerActive ? 'active' : 'inactive'}`,
-          `Job=${timer ? '' : state.targetJob}`, `UnitFileState=${timer && state.armed ? 'enabled' : 'disabled'}`, 'LoadState=loaded', `FragmentPath=${path}`,
+          `Job=${timer ? '' : state.targetJob}`, `UnitFileState=${timer && state.armed ? 'enabled' : 'disabled'}`, 'LoadState=loaded', `FragmentPath=${timer || argv[3] === 'start.service' ? join(root,argv[3]) : path}`,
           'DropInPaths=', 'NeedDaemonReload=no', timer ? 'Triggers=start.service' : 'MainPID=0'].join('\n'));
       }
       if (argv[2] === 'show') return reply([`Id=${supervisor}`, `ActiveState=${state.active ? 'active' : 'inactive'}`,
@@ -256,7 +261,7 @@ it.each(['before-disable','after-disable','after-stop'] as const)
   const f=await fixture({mac:true,running:true,realPause:true,cold:true});
   const admission=await readAdmission(f.root);if(admission.state!=='valid')throw Error('admission');
   const digest=(v:unknown)=>createHash('sha256').update(Buffer.isBuffer(v)?v:Buffer.from(canonicalJson(v))).digest('hex');
-  const mode=interrupted==='after-stop'?'apply':'trial';let latched=false;
+  const mode=interrupted==='after-stop'?'apply':'trial';let latched=false,actorAlive=false;
   const spec={run,workers:{[f.site.machine]:'c'.repeat(64)},generations:{[f.site.machine]:admission.generation},cut:{mode}};
   const specSha256=digest(spec),nonce=session;
   f.pause.action=actionId(run,f.site.machine,'pause',specSha256,0);
@@ -291,7 +296,7 @@ it.each(['before-disable','after-disable','after-stop'] as const)
     inhibitionSha256:f.prior.artifact.sha256,observedAt:1000,expiresAt:Number.MAX_SAFE_INTEGER,preflight:'/proof'}},null);
   const mocks=[vi.spyOn(migration,'trialView').mockReturnValue({} as ReturnType<typeof migration.trialView>),
     vi.spyOn(migration,'requireApplyUnlatched').mockImplementation(()=>{if(latched)throw Error('latched');}),
-    vi.spyOn(handoff,'processStartIdentity').mockImplementation(pid=>pid===22?'22':pid===23?'successor':null),
+    vi.spyOn(handoff,'processStartIdentity').mockImplementation(pid=>pid===22?'22':pid===23?'successor':pid===99999999 && actorAlive?'prior-worker':null),
     vi.spyOn(maintenanceJobs,'createDeployManagerPorts').mockReturnValue(f.manager),
     vi.spyOn(siteRecords,'retainedSite').mockResolvedValue(record),vi.spyOn(siteManagers,'siteSources').mockReturnValue(f.source),
     vi.spyOn(maintenanceJobs,'createManagerJobs').mockImplementation(ports=>({
@@ -299,6 +304,15 @@ it.each(['before-disable','after-disable','after-stop'] as const)
       async restoreJobs(){const result=await ports.run(['/bin/launchctl','bootstrap',`gui/${ports.uid}`,f.path]);return result.code===0?{ok:true}:{ok:false,reason:'failed'};},
     }))];
   onTestFinished(()=>mocks.forEach(mock=>mock.mockRestore()));
+  if(mode==='apply'){
+    latched=true;const before=[...f.changes];
+    const noStage={...record,state:{...state,targets:[{target:f.site.machine,history:history.slice(1)}]}} as unknown as siteRecords.RetainedSite;
+    expect(await recoverFailedSiteManager(noStage,f.site)).toEqual({status:'held',reason:'manager-recovery-after-latch'});
+    expect(f.changes).toEqual(before);latched=false;
+  }
+  actorAlive=true;const beforeLive=[...f.changes];
+  expect(await recoverFailedSiteManager(record,f.site)).toEqual({status:'pending'});
+  expect(f.changes).toEqual(beforeLive);actorAlive=false;
   const bindings={ports:()=>({})} as unknown as Parameters<typeof siteHandlers>[0];
   const handlers=mode==='apply'?applyJobSource(bindings,head).handlers:siteHandlers(bindings);
   const request={run,action:'e'.repeat(64),slot:'act',verb:'recover-manager',inputsSha256:'f'.repeat(64)} as TrialRequest;
@@ -319,6 +333,24 @@ it('names the hold instead of guessing a journaled keep-switch baseline',async()
   expect(()=>requireKeepRecoveryJoin(untouched.site,untouched.prior,untouched.pause)).not.toThrow();
   const f=await interruptedManager('disable');
   expect(()=>requireKeepRecoveryJoin(f.site,f.prior,f.pause)).toThrow('keep-recovery-unavailable');
+});
+
+it('names the changed timer when recovering an interrupted manager',async()=>{
+  const f=await interruptedManager('stop',false);
+  writeFileSync(join(f.root,'start.timer'),'[Timer]\nOnBootSec=5min\n');
+  const before=[...f.changes];
+  await expect(recoverManager(f)).rejects.toThrow('timer-drift:start.timer');
+  expect(f.changes).toEqual(before);
+  expect(f.state).toMatchObject({login:false,active:false});
+});
+
+it('refuses to enable a changed but valid manager definition',async()=>{
+  const f=await interruptedManager('stop',false);
+  writeFileSync(f.path,'[Service]\nRestart=always\n# changed\n');
+  const before=[...f.changes];
+  await expect(recoverManager(f)).rejects.toThrow('manager-recovery-unproven');
+  expect(f.changes).toEqual(before);
+  expect(f.state).toMatchObject({login:false,active:false});
 });
 
 it('holds a journaled manager when its definition changes',async()=>{

@@ -925,13 +925,28 @@ function sameRestored(a:RestarterRecord, b:RestarterRecord, exactTimerState = fa
 function ownerEntry(inventory:RestarterInventory, row:RestarterRecord):boolean {
   return !!inventory.owner && row.label === inventory.owner.label && row.kind === "service" && row.pid === inventory.owner.pid && row.birth === inventory.owner.birth;
 }
+export function ledgerTimer(row:RestarterRecord):boolean {
+  return row.kind==='timer' && row.id===`timer:${row.label}` && row.label.endsWith('.timer');
+}
+function switchIntent(site:Site,at:Location,generation:number,index:number,row:RestarterRecord,verb:'inhibit'|'restore',resume:boolean){
+  const {run,action,slot}=at,name=`${verb}-${index}.json`;
+  const claim={version:1,run,generation,id:row.id,definition:row.definition};
+  if(!resume){writeArtifact(site,at,name,claim);return;}
+  // Only the original, still-open timer intent can authorize the second effect.
+  const receipt=`${verb==='inhibit'?'inhibited':'restored'}-${index}.json`;
+  try {
+    const bytes=privateJsonBytes(artifactPath(site,run,action,slot,name),1048576);
+    if(bytes.equals(Buffer.from(canonicalJson(claim))) && !lstatSync(artifactPath(site,run,action,slot,receipt),{throwIfNoEntry:false}))return;
+  } catch { /* Missing or invalid intent. */ }
+  throw Error(`timer-drift:${row.label}`);
+}
 function safeInhibited(row:RestarterRecord):boolean {
   return !row.enabled && !row.recovery && !row.queued && (row.kind !== "timer" || !row.active);
 }
-/** Reopen only a prefix of authenticated terminal writes under the original
- * closed generation. Do not repeat a lost write or infer another switch. */
-function interruptedKeep(site:Site,at:Location,generation:number,prior:InhibitionJournal,
-    saved:RestarterInventory,current:RestarterInventory):Artifact {
+/** Reopen only an authenticated switch prefix under the original closed
+ * generation. A timer can be interrupted between disable and stop. */
+function interruptedSwitches(site:Site,at:Location,generation:number,prior:InhibitionJournal,
+    saved:RestarterInventory,current:RestarterInventory):{journal:Artifact;pending?:number} {
   const {run}=at;
   const file=(name:string)=>artifactPath(site,run,at.action,at.slot,name);
   const exists=(name:string)=>!!lstatSync(file(name),{throwIfNoEntry:false});
@@ -941,23 +956,39 @@ function interruptedKeep(site:Site,at:Location,generation:number,prior:Inhibitio
     return {name,bytes:bytes.length,sha256:createHash('sha256').update(bytes).digest('hex')};
   };
   if(!saved.core.epoch || at.slot!=='act' || exists('inhibit.json') || exists('ledger-permit.json') || exists('claim.json'))throw Error('journal-invalid');
+  for(const [index,row] of saved.entries.entries()){
+    if(ledgerTimer(row) && (!current.entries[index] || canonicalJson(row)!==canonicalJson(current.entries[index])) && !exists(`inhibit-${index}.json`))
+      throw Error(`timer-drift:${row.label}`);
+  }
   const journal=verify('journal.json',{version:1,source:at,prior,generation});
   const expected=structuredClone(saved),completed:{index:number;id:string}[]=[];
+  let pending:number|undefined;
   for(const [index,row] of expected.entries.entries()){
-    if(!row.enabled)continue;
-    if(row.kind!=='terminal' || !row.owned || !row.session || !row.id.startsWith('keep:') || current.entries[index]?.enabled!==false)break;
-    verify(`inhibit-${index}.json`,{version:1,run,generation,id:row.id,definition:row.definition});
+    if(safeInhibited(row))continue;
+    const live=current.entries[index],intent=`inhibit-${index}.json`;
+    const timer=ledgerTimer(row);
+    if(!row.owned || !live || !exists(intent) || !timer &&
+        (row.kind!=='terminal' || !row.session || !row.id.startsWith('keep:') || live.enabled))break;
+    verify(intent,{version:1,run,generation,id:row.id,definition:row.definition});
+    if(timer && !safeInhibited(live)){
+      if(exists(`inhibited-${index}.json`) || live.active!==row.active || live.enabled && !row.enabled)throw Error(`timer-drift:${row.label}`);
+      row.enabled=live.enabled;
+      row.recovery=row.enabled || row.active;
+      pending=index;
+      break;
+    }
+    if(timer)row.active=false;
     row.enabled=row.recovery=false;
     completed.push({index,id:row.id});
   }
-  if(!completed.length || canonicalJson(expected)!==canonicalJson(current))throw Error('journal-invalid');
+  if(!completed.length && pending===undefined || canonicalJson(expected)!==canonicalJson(current))throw Error('journal-invalid');
   for(const {index,id} of completed){
     const name=`inhibited-${index}.json`,receipt={version:1,run,generation,id};
     if(exists(name))verify(name,receipt);
-    else if(index===completed.at(-1)?.index)writeArtifact(site,at,name,receipt);
+    else if(pending===undefined && index===completed.at(-1)?.index)writeArtifact(site,at,name,receipt);
     else throw Error('journal-invalid');
   }
-  return journal;
+  return {journal,pending};
 }
 function migrationControl(ports:RestarterPorts): {
   restarters(site:Site, at:Stage["manifest"]["from"]):Promise<Artifact>;
@@ -993,14 +1024,17 @@ function migrationControl(ports:RestarterPorts): {
         }
         const generation = initial.generation;
         let intent:Artifact|null = null;
-        if(canonicalJson(saved)!==canonicalJson(current)){
+        let pending:number|undefined;
+        if(canonicalJson(saved)!==canonicalJson(current) || ports.exactTimerState && saved.entries.some(ledgerTimer) &&
+            lstatSync(artifactPath(site,at.run,at.action,at.slot,'journal.json'),{throwIfNoEntry:false})){
           if(!saved.core.epoch)return result({ok:false,reason:'restarter-drift'});
-          intent=await withDeployAdmission(site.root,async()=>{
+          const prefix=await withDeployAdmission(site.root,async()=>{
             const fresh=validateInventory(site,from.run,await ports.inventory(site,from.run));
             if(canonicalJson(current)!==canonicalJson(fresh) || canonicalJson(initial)!==canonicalJson(await readAdmission(site.root)))throw Error('restarter-drift');
-            return interruptedKeep(site,at,generation,{artifact:ref,from},saved,fresh);
+            return interruptedSwitches(site,at,generation,{artifact:ref,from},saved,fresh);
           });
-          journal=intent;
+          pending=prefix.pending;
+          journal=intent=prefix.journal;
         }
         for (const [index,row] of saved.entries.entries()) {
           const before = current.entries[index];
@@ -1011,11 +1045,11 @@ function migrationControl(ports:RestarterPorts): {
             const fresh = validateInventory(site,from.run,await ports.inventory(site,from.run));
             if (canonicalJson(fresh) !== canonicalJson(current)) return "restarter-drift";
             if (!intent) intent = writeArtifact(site,at,"journal.json",{version:1,source:at,prior:{artifact:ref,from},generation});
-            writeArtifact(site,at,`inhibit-${index}.json`,{version:1,run:from.run,generation,id:row.id,definition:row.definition});
+            switchIntent(site,at,generation,index,row,'inhibit',index===pending);
             const finalFence = await readAdmission(site.root);
             if (finalFence.state !== "valid" || finalFence.mode !== "closed" || finalFence.run !== from.run || finalFence.generation !== generation) return "not-authorized";
             journal = intent;
-            await ports.inhibit(site,row);
+            await ports.inhibit(site,index===pending?before:row);
             const after = validateInventory(site,from.run,await ports.inventory(site,from.run)), actual = after.entries[index];
             const afterFence = await readAdmission(site.root);
             if (afterFence.state !== "valid" || afterFence.mode !== "closed" || afterFence.run !== from.run || afterFence.generation !== generation) return "not-authorized";
@@ -1095,7 +1129,9 @@ function migrationControl(ports:RestarterPorts): {
             const fresh = validateInventory(site,from.run,await ports.inventory(site,from.run));
             if (!sameScope(saved,fresh) || !sameRestored(before,fresh.entries[index],ports.exactTimerState) || before.active !== fresh.entries[index].active || before.recovery !== fresh.entries[index].recovery ||
                 before.pid !== fresh.entries[index].pid || before.birth !== fresh.entries[index].birth) return "restarter-drift";
-            writeArtifact(site,at,`restore-${index}.json`,{version:1,run:from.run,generation,id:row.id,definition:row.definition});
+            const partial=!!ports.exactTimerState && ledgerTimer(row) && before.enabled;
+            if(partial && (!row.enabled || !row.active || before.active))throw Error(`timer-drift:${row.label}`);
+            switchIntent(site,at,generation,index,row,'restore',partial);
             if (!await mayRestore(row)) return "not-authorized";
             await ports.restore(site,row);
             const after = validateInventory(site,from.run,await ports.inventory(site,from.run));

@@ -4,6 +4,8 @@ import {spawnSync} from 'node:child_process';
 import {syncClaim} from '../deploy-sync-process';
 import {spentApproval} from '../deploy-spent';
 import {helperPins} from './deploy-helper-fixture';
+import {idleRestarters} from './deploy-restarter-fixture';
+import {nativeFixture} from './deploy-native-fixture';
 import * as steps from '../fleet-step';
 import {createHash} from 'node:crypto';
 import fs,{mkdirSync,readFileSync,writeFileSync} from 'node:fs';
@@ -216,10 +218,20 @@ async function exercisePrepared(setup:Setup,disk:ConversionDisks,fault?:ScanFaul
   const fake=deployFakes(),pins=records.workerPins(run,map(hash)),order=[...machines.slice(1),hub];
   const approval={version:1 as const,attempt:run,archiveSha256:sha,manifestSha256:sha,platformsSha256:sha,hub,controller,peers};
   const release={archiveSha256:sha,releaseSha256:sha,build:fixtureBuild.join('\n'),pi:'1.2.3',lockSha256:sha,readyAt:1,schema:15};
-  const policy={controller,router:run,command:sha,successor:null,policy:sha,helper:helperPins(machines,sha),helperManifestSha256:sha,release:sha,environment:'isolated' as const,
-    machines:[{uuid:hub,core:'local'},...peers].map(({uuid:id,core})=>({id,core,build:hash(id)})),limits:map(()=>disk.limits)};
+  const cohort=[{uuid:hub,core:'local'},...peers].map(({uuid:id,core})=>({id,core,build:hash(id)}));
+  const settings={v:2,machines:Object.fromEntries(cohort.map(({id,core})=>{
+    const local=id===hub;
+    return [id,{platform:local?'darwin':'linux',arch:local?'arm64':'x64',native:nativeFixture(local),nodePath:'/node',
+      restarters:idleRestarters(),reserveBytes:1,roots:{approved:[root],transcripts:[],state:[],formerWriters:[]},
+      managers:[{kind:local?'launchd':'systemd',id:local?'com.spider.roam.hub-v0':'spider-roam-supervisor-v0.service',
+        owner:501,route:{coreId:core,socket:'/fixture/core.sock'}}]}];
+  }))};
+  const policySha256=hash(settings);
+  put(join(base,'cut-inputs',`${policySha256}.json`),settings);
+  const policy={controller,router:run,command:sha,successor:null,policy:policySha256,helper:helperPins(machines,sha),helperManifestSha256:sha,release:sha,environment:'isolated' as const,
+    machines:cohort,limits:map(()=>disk.limits)};
   const {scope,context,scopeSha256,contextSha256}=describeCutScope(policy,window);
-  const cut={id:'ledger-v15' as const,mode:'apply' as const,attempt:run,approval:hash(approval),release:sha,scope:scopeSha256,policy:sha,
+  const cut={id:'ledger-v15' as const,mode:'apply' as const,attempt:run,approval:hash(approval),release:sha,scope:scopeSha256,policy:policySha256,
     old:map(hash),helper:helperPins(machines,sha),helperManifestSha256:sha,environment:policy.environment,window};
   const retained={scope,context,cut,archive:sha};
   const spent=spentApproval(approval,retained,hash(machines),hash(null));
@@ -255,6 +267,7 @@ async function exercisePrepared(setup:Setup,disk:ConversionDisks,fault?:ScanFaul
   vi.spyOn(releaseIO,'readApproval');
   vi.spyOn(records,'readFleetRecordAny').mockImplementation(async()=>({v:3,run:await record.read()}));
   vi.spyOn(enrollment,'snapshotDocuments').mockImplementation((_,__,header)=>{
+    expect(header.spec.quiesceFirst).toEqual([]);
     for(const facts of Object.values(header.facts!))Object.assign(facts,{priorGeneration:0});
     return async site=>({approved:{installedBuilds:[],managers:{platform:site.machine===hub?'darwin':'linux',uid:501,listed:[],units:[],route:site.machine===hub?await readRoute(root,run):
       {coreId:owner.sites.get(site.machine)!.core,socket:'/fixture'}},roots:{},installed:{},readiness:{},staticInspection:{},shim:{}},current:{}});

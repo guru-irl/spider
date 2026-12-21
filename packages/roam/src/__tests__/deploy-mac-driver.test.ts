@@ -265,6 +265,13 @@ it.each([false,true])('pre-latch restore returns the identical checkout, linked=
     roots:[{intent:{step:'restore',target:f.site.machine},result:null}],targets:[{target:f.site.machine,history:[]}]});
   renameSync(f.current,f.backup);
   if(linked)symlinkSync(f.sibling,f.current);
+  for(const latch of [{firstApply:{},applyIntent:undefined},{firstApply:null,applyIntent:{}}]){
+    Object.assign(f.record.state,latch);
+    await expect(restoreMacPointer(f.record,f.tree)).rejects.toThrow('mac-publication-forward-only');
+    expect(f.identity(f.backup)).toEqual(f.before);
+    expect(!!lstatSync(f.current,{throwIfNoEntry:false})).toBe(linked);
+  }
+  Object.assign(f.record.state,{firstApply:null,applyIntent:undefined});
   await restoreMacPointer(f.record,f.tree);
   await restoreMacPointer(f.record,f.tree);
   expect(f.identity(f.current)).toEqual(f.before);

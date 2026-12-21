@@ -8,6 +8,7 @@ import {presenceBuild} from './fleet-record';
 import {canonicalJson,parseRequest,strictFleetJson,artifactPath,type Request,type Site,type Provider,type Verb} from './deploy-wire';
 import {readApplyRoster} from './deploy-ledger-site-evidence';
 import {requireConverted} from './deploy-migration-install';
+import {requireMigrationRestarters} from './deploy-restarter-check';
 import {undoLedgerInhibition} from './deploy-ledger-restarters';
 import {observeProcesses} from './deploy-processes';
 import {checkLocalHealth,physicalHealth} from './deploy-physical-health';
@@ -137,7 +138,8 @@ export function physicalApply(record:RetainedSite,site:Site,cold:TrialWorkerIO['
         await revokePermits(site.root,run);
         await authorize(target,q);await setAdmission(site.root,run,'normal');
         const restored=await undoLedgerInhibition(site,view.external,view.journal,true,view.terminals,{run,action:q.action,slot:'act'});
-        check(restored.ok && restored.strictness==='migration' && !restored.warnings?.length);
+        requireMigrationRestarters(restored);
+        check(!restored.warnings?.length);
         await savePause(site.root,{...status,phase:'restored'},'resuming');
         const {facts}=await final(target,q,true),bytes=Buffer.from(canonicalJson(facts)+'\n');
         publishEvidence(artifactPath(site,run,q.action,'act','claim.json'),bytes);

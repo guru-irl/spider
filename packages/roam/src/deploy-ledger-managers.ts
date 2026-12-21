@@ -68,16 +68,22 @@ async function reconcile(backend: ReturnType<typeof managers>, frame: LedgerObse
   requireProof(canonicalJson(cron) === canonicalJson(listed.cron));
   for (const t of frame.triggers) {
     if ('unrelated' in t || 'linked' in t || (t.channel !== 'timer' && t.channel !== 'target')) continue;
-    requireProof(linux && listed.jobs.includes(t.label));
-    const timer = t.channel === 'timer';
-    if (timer) {
-      requireProof(t.label.endsWith('.timer') && frame.triggers.some(other =>
-        other.channel === 'target' && !('unrelated' in other) && other.label === t.target));
-    } else requireProof(t.label.endsWith('.service'));
-    const unit = await backend.read(timer ? { kind: 'systemd-timer', id: t.label, drain: t.target } :
-      { kind: 'systemd-service', id: t.label });
-    requireProof(unit.sha === t.definition && unit.loaded && unit.active === t.active && (!unit.active || timer) &&
-      (t.enabled ? unit.enabled === 'enabled' : ['static', 'disabled'].includes(unit.enabled)));
+    try {
+      requireProof(linux && listed.jobs.includes(t.label));
+      const timer = t.channel === 'timer';
+      if (timer) {
+        requireProof(t.label.endsWith('.timer') && frame.triggers.some(other =>
+          other.channel === 'target' && !('unrelated' in other) && other.label === t.target));
+      } else requireProof(t.label.endsWith('.service'));
+      const unit = await backend.read(timer ? { kind: 'systemd-timer', id: t.label, drain: t.target } :
+        { kind: 'systemd-service', id: t.label });
+      requireProof(unit.sha === t.definition && unit.loaded && unit.active === t.active && (!unit.active || timer) &&
+        (t.enabled ? unit.enabled === 'enabled' : unit.enabled==='disabled' || !timer && unit.enabled==='static'));
+    } catch(error) {
+      const timer=t.channel==='timer'?t:frame.triggers.find(row=>row.channel==='timer' && 'target' in row && row.target===t.label);
+      if(timer)throw Error(`timer-drift:${timer.label}`);
+      throw error;
+    }
   }
 }
 
@@ -175,7 +181,8 @@ export async function observeRestarters(site: Site, run: string, route: PinnedCo
     } else {
       // Live dispatches, cron edits and service starts are never switch operations.
       if (['login', 'retry', 'target', 'recovery', 'cron'].includes(t.channel)) requireProof(!t.enabled);
-      entries.push(record(t.label, id(t), t.definition, t.enabled, t.channel === 'cron' ? 'cron' : 'timer', null, t.active));
+      const definition=t.channel==='timer'?canonicalJson({sha:t.definition,target:t.target}):t.definition;
+      entries.push(record(t.label, id(t), definition, t.enabled, t.channel === 'cron' ? 'cron' : 'timer', null, t.active));
     }
   }
   if (terminals) requireProof(Object.keys(terminals).every(key => panes.has(key)));

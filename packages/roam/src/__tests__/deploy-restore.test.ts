@@ -276,6 +276,19 @@ test('finish reports a successor placement mismatch by name',async()=>{
   await expect(f.runJob(f.finish())).rejects.toThrow('placement-mismatch');
 });
 
+test.each(['returned','thrown'] as const)('a %s changed-core hold keeps its name after successor verification',async kind=>{
+  const f=await fixture(1);await f.runJob(f.resume);await setAdmission(f.root,f.run,'roster');
+  f.ports.adapters!.restoreExternal=async()=>{
+    if(kind==='thrown')throw Error('herdr-core-restarted');
+    return {ok:false,strictness:'compatible',reason:'herdr-core-restarted'};
+  };
+  await expect(f.runJob(f.finish())).rejects.toThrow('herdr-core-restarted');
+  expect(f.effects).toContain('adopt:p0');
+  expect(f.effects).not.toContain('keep');
+  expect(await readAdmission(f.root)).toMatchObject({mode:'normal'});
+  expect((await readSavedPause(f.root,f.run)).phase).toBe('resuming');
+});
+
 test('a warning from keep never becomes a successful finish receipt',async()=>{
   const f=await fixture(); await f.runJob(f.resume);
   f.ports.adapters!.restoreExternal=async()=>({ok:true,strictness:'compatible',warnings:['keep not restored: terminal replaced']});

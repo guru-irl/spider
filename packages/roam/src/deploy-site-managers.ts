@@ -6,7 +6,7 @@ import {createDeployManagerPorts,createManagerJobs,type ManagerCommandPorts} fro
 import {managers} from './deploy-inhibit-managers';
 import {hasServicePermit,readAdmission} from './deploy-admission';
 import {canonicalJson} from './deploy-wire';
-import type {LedgerObservation,LedgerSources} from './deploy-ledger-managers';
+import {ledgerSources,type LedgerObservation,type LedgerSources} from './deploy-ledger-managers';
 import type {RetainedSite} from './deploy-site-record';
 import {requireSite,serviceIO,verifyServiceProcess} from './deploy-site-physical';
 
@@ -48,7 +48,9 @@ export function siteSources(record:RetainedSite,triggers:TriggerIO,manager:Manag
       const a=await readAdmission(site.root);
       requireSite(a.state==='valid' && a.run===run && a.generation===generation && a.mode==='normal','manager-admission');
       const {pause,inputs}=readMigrationRoster(record.state,target);
-      managerTransition(target,inputs.external,{run,action:pause.action,slot:'act'},generation).verifyRestored(job.pid,job.birth);
+      // Rechecks from setKeep/setTrigger receive the original, unbound site.
+      const bound={...target,[ledgerSources]:source};
+      managerTransition(bound,inputs.external,{run,action:pause.action,slot:'act'},generation).verifyRestored(job.pid,job.birth);
       authorized=true;
     }
     return {...frame,machine:site.machine,run,service:{definition:service.sha,...(changed?{priorDefinition:changed.prior}:{}),original,pid:job.pid,birth:job.birth,authorized}};

@@ -1,3 +1,4 @@
+import {executeTrialActor} from '../deploy-ledger-restore';
 import {helperPins} from './deploy-helper-fixture';
 import { applyJournal } from "../deploy-ledger-conversion";
 import { createCommitApply } from "../deploy-ledger-intent";
@@ -987,6 +988,11 @@ test.each(['trial','apply'] as const)('%s partial recovery restarts only a settl
   expect(scope.stopped.map(row=>row.home.sessionId)).toEqual([homes[0].sessionId]);
   expect(scope.unchanged.map(row=>row.home.sessionId)).toEqual([homes[1].sessionId]);
   expect(checked).toEqual([homes[1].sessionId]);
+  await expect(recoveryRoster(state,site,rows,async (_site,[row])=>({boot:row.boot,uid:row.uid,unknown:0,rosterProblems:[],rows:[{home:row.home,
+    presence:{sessionId:row.home.sessionId,pid:row.home.owner!.pid,startIdentity:row.home.owner!.birth},
+    process:{kind:'live',pi:true,uid:row.uid,pid:row.home.owner!.pid,birth:'replaced-birth'},
+    terminal:{id:row.terminal,core:row.core,cwd:row.cwd,createdAt:row.createdAt}}]} as unknown as ProcessSnapshot)))
+    .rejects.toThrow(`recovery-owner-unverified:${homes[1].sessionId}`);
   await expect(recoveryRoster(state,site,rows,async()=>({boot:'boot',uid:1,unknown:0,rows:[]} as unknown as ProcessSnapshot)))
     .rejects.toThrow(homes[1].sessionId);
 });
@@ -994,13 +1000,12 @@ test.each(['trial','apply'] as const)('%s partial recovery restarts only a settl
 test.each(['trial','apply'] as const)('%s recovery holds the named session when stop outcome is unknown',async mode=>{
   const header:MigrationSpec={...spec,cut:{...spec.cut,mode}},s=scenario(header);s.pause();
   s.root(hub,'stop',base.homes[0].sessionId);
-  const row=s.log.journal.at(-1)!,success=row.event as Extract<MigrationEvent,{kind:'success'}>;
-  const {kind:_,digest:ignored,...effect}=success;row.event={...effect,kind:'observe',reason:'missing-reply'};
+  s.log.journal.pop();s.log.revision--;
   const state=replayMigration(s.log,header,ports);
   const rows=base.homes.filter(h=>h.machine===hub).map((home,i)=>({home,kind:'managed',launcher:'herdr-pane',uid:1,createdAt:100,
     boot:'boot',core:'core',terminal:`terminal${i}`,cwd:'/work',file:`/work/${i}`,provider:'p',model:'m',thinking:'high'})) as Session[];
-  const observe=vi.fn();
-  await expect(recoveryRoster(state,{machine:hub} as Site,rows,observe)).rejects.toThrow(base.homes[0].sessionId);
+  const observe=vi.fn(async()=>({boot:'boot',uid:1,unknown:0,rows:[]} as unknown as ProcessSnapshot));
+  await expect(recoveryRoster(state,{machine:hub} as Site,rows,observe)).rejects.toThrow(`stop-outcome-unknown:${base.homes[0].sessionId}`);
   expect(observe).not.toHaveBeenCalled();
 });
 
@@ -1092,12 +1097,20 @@ test.each(['reserved','durable'] as const)('apply %s latch prevents a journaled 
   const recovery={...ports,confirmedRevocations:(_:MigrationSpec,request:import('../fleet-migration').RevocationRequest)=>request.sites.map(row=>row.machine)};
   const latched=replayMigration(s.log,apply,recovery);
   expect(()=>migration.requireApplyUnlatched(latched)).toThrow('transition-invalid');
+  // Isolate the entry guard from the downstream settled-state check.
+  const settled=vi.spyOn(migration,'applyRestoreSettled').mockReturnValue(true);
+  onTestFinished(()=>settled.mockRestore());
+  const grant=vi.fn();
+  await expect(executeTrialActor(latched,{machine:hub} as Site,{} as never,{} as never,{grant} as never))
+    .rejects.toThrow('transition-invalid');
+  expect(grant).not.toHaveBeenCalled();
+  settled.mockRestore();
   const dir=await mkdtemp(join(tmpdir(),'latched-recovery-'));onTestFinished(()=>rm(dir,{recursive:true,force:true}));
   await seed(dir,s.log);const driver=driverJournal(migrationJournal(dir,apply,ports),effects),runState=await driver.fleet.openRun(dir);
   expect(await (driver as unknown as {canRecoverApply?:(run:typeof runState)=>Promise<boolean>}).canRecoverApply?.(runState)).toBe(false);
   const local={machine:hub,role:'hub',root:'/synthetic',agentDir:'/synthetic',runDir:'/synthetic/runs'} as Site;
-  const grant={raw:s.log,approved:apply,ports:recovery,io:{sources:{route:{}}}} as unknown as Parameters<typeof withApplyRestoreWorker>[1];
-  const launch=vi.fn();await expect(withApplyRestoreWorker(local,grant,launch)).rejects.toThrow('transition-invalid');expect(launch).not.toHaveBeenCalled();
+  const workerGrant={raw:s.log,approved:apply,ports:recovery,io:{sources:{route:{}}}} as unknown as Parameters<typeof withApplyRestoreWorker>[1];
+  const launch=vi.fn();await expect(withApplyRestoreWorker(local,workerGrant,launch)).rejects.toThrow('transition-invalid');expect(launch).not.toHaveBeenCalled();
   s.add({kind:'revoke-permits'});
   expect(()=>replayMigration(s.log,apply,recovery)).toThrow('record-invalid');
   const malicious=structuredClone(s.log),revision=++malicious.revision;

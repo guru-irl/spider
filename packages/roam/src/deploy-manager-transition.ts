@@ -1,7 +1,7 @@
 import {createHash} from 'node:crypto';
 import {lstatSync} from 'node:fs';
 import {readAdmission,readServicePermit,withDeployAdmission} from './deploy-admission';
-import {checkCoreEpoch,readRestarterInventory,type InhibitionJournal as Ref} from './deploy-inhibit';
+import {ledgerTimer,checkCoreEpoch,readRestarterInventory,type InhibitionJournal as Ref} from './deploy-inhibit';
 import {serviceMode} from './deploy-inhibit-managers';
 import {observeRestarters,sources} from './deploy-ledger-managers';
 import {artifactPath,canonicalJson,strictFleetJson,type Site} from './deploy-wire';
@@ -43,12 +43,16 @@ export function managerTransition(site:Site,prior:Ref,at:At,generation:number):{
   }
   const pending=()=>exists('manager-intent.json');
   function authority(){
-    check(original);
     verify('journal.json',journal);
     for(const [i,entry] of saved.entries.entries()){
       if(!entry.enabled && !(entry.kind==='timer' && entry.active))continue;
-      verify(`inhibit-${i}.json`,{version:1,run,generation,id:entry.id,definition:entry.definition});
-      if(i!==index)verify(`inhibited-${i}.json`,{version:1,run,generation,id:entry.id});
+      try {
+        verify(`inhibit-${i}.json`,{version:1,run,generation,id:entry.id,definition:entry.definition});
+        if(i!==index)verify(`inhibited-${i}.json`,{version:1,run,generation,id:entry.id});
+      }catch(error){
+        if(ledgerTimer(entry))throw Error(`timer-drift:${entry.label}`);
+        throw error;
+      }
     }
   }
   async function fence(mode:'closed'|'services'){
@@ -67,6 +71,10 @@ export function managerTransition(site:Site,prior:Ref,at:At,generation:number):{
     check(job.id===row.label && (frame.service.priorDefinition??job.sha)===sha && !job.masked && frame.boot===saved.boot);
     const expected={...saved,entries:saved.entries.map(e=>({...e,active:e.kind==='timer'?false:e.active,enabled:e===row && job.active,recovery:e===row && job.active}))};
     const actual={...inventory,entries:[...inventory.entries].sort((a,b)=>a.id<b.id?-1:a.id>b.id?1:0)};
+    for(const [i,entry] of expected.entries.entries()){
+      if(ledgerTimer(entry) && (!actual.entries[i] || canonicalJson(entry)!==canonicalJson(actual.entries[i])))
+        throw Error(`timer-drift:${entry.label}`);
+    }
     check(canonicalJson(expected)===canonicalJson(actual));
     return {...job,birth:frame.service.birth};
   }
@@ -83,12 +91,13 @@ export function managerTransition(site:Site,prior:Ref,at:At,generation:number):{
     await source.verifyStopped();
   }
   function proof(){
+    authority();
     if(!original){check(!pending() && baseline==='disabled');return;}
-    authority();verify('manager-intent.json',intent);verify('manager-receipt.json',receipt);
+    verify('manager-intent.json',intent);verify('manager-receipt.json',receipt);
   }
   // Called with the admission lock held, including on recovery.
   async function inhibit(){
-    authority();check(!exists('manager-enable.json') && !exists('manager-restored.json'));await fence('closed');
+    check(original);authority();check(!exists('manager-enable.json') && !exists('manager-restored.json'));await fence('closed');
     const before=await observe();
     if(!pending()){
       check(before.active && before.enabled===baseline && !exists('manager-receipt.json'));

@@ -1,15 +1,30 @@
 import {findBoundLaunch,readCompletedLaunch} from './deploy-admission';
 import {presenceBuild,type Home} from './fleet-record';
-import type {ProcessSnapshot} from './deploy-processes';
+import {journalWriterEnrollment} from './deploy-ledger-site-evidence';
+import {observeLedgerWriters,writerIO,type StrictSnapshot} from './deploy-ledger-writers';
+import type {Site} from './deploy-wire';
+import type {PreStopScope} from './deploy-trial-authority';
 import type {RetainedSite} from './deploy-site-record';
+
+/** Before any successor starts, the original enrolled actors remain the
+ * only permitted writers, including during a partial stop. */
+export async function enrolledWriters(record:RetainedSite,site:Site,basis:PreStopScope):Promise<StrictSnapshot>{
+  const {sessions,state}=record;
+  const enrollment=journalWriterEnrollment(record.discovery.roots,record.writers,state.spec.cut.mode);
+  const reader=writerIO(site,async input=>({pins:await enrollment.pins(state,site,input),residents:sessions.flatMap(s=>s.kind==='resident'?
+    [{session:s.home.sessionId,machine:site.machine,root:s.cwd,file:s.file}]:[])}),enrollment.roots,basis);
+  return observeLedgerWriters(site,sessions,basis,reader);
+}
+
+export type ReadinessSample={sample:StrictSnapshot;homes:Home[]};
 
 function check(ok:unknown):asserts ok {if(!ok)throw Error('readiness-owner');}
 /** A scheduler needs one row per original home. A missing presence by
  * itself is never evidence of an authorized stop. */
-export function readinessHomes(record:RetainedSite,sample:ProcessSnapshot):Home[]{
+export function readinessHomes(record:RetainedSite,sample:StrictSnapshot):Home[]{
   const {site,state,sessions}=record,{machine}=site;
   const history=state.targets.find(t=>t.target===machine)?.history;
-  check(history && !sample.unknown && !sample.rosterProblems?.length && !sample.unknownWriters?.length &&
+  check(history && /^[0-9a-f]{64}$/.test(sample.coverage) && sample.unknown===0 && !sample.rosterProblems?.length && !sample.unknownWriters?.length &&
     sample.rows.every(r=>r.home && sessions.some(s=>s.home.sessionId===r.home?.sessionId)));
   return sessions.map(({home,boot})=>{
     const {sessionId,owner}=home;

@@ -48,11 +48,13 @@ for(const path of ['trial','published'])test.each([false,true])(`${path} readine
   const f=fixture(path==='published',foreign),first=await f.raw();
   expect(first.unknown).toBe(foreign?2:1);
   expect(first.unknownWriters).toEqual([{kind:'inventory-incomplete'},...foreign?[{kind:'pi',pid:5411,birth:'other'}]:[]]);
+  const legacy=vi.spyOn(processes,'observeTrialProcesses').mockImplementation(f.raw);
+  const installed=vi.spyOn(processes,'observeProcesses').mockImplementation(f.raw);
   const os=vi.spyOn(writers,'writerIO').mockReturnValue(f.io);
   try{
     if(foreign)await expect(f.read()).rejects.toThrow('readiness-owner');
     else await expect(f.read()).resolves.toMatchObject({compatible:true,homes:[]});
-  }finally{os.mockRestore();}
+  }finally{os.mockRestore();installed.mockRestore();legacy.mockRestore();}
 });
 
 for(const step of ['restart','adoption'] as const)test.each([false,true])(`empty box ${step} needs two reconciled samples (unowned Pi on closing read: %s)`,async changed=>{

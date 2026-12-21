@@ -75,12 +75,13 @@ it('the stopped router can progress only while the ready service still verifies'
 it('roster scheduling rechecks every authorized owner and the original restarters',async()=>{
   const {record,home,publication,basis}=barrier();
   const live={...home,owner:{pid:215,birth:'new'},build:'after'};
-  const verify=vi.spyOn(roster,'publishedRoster').mockResolvedValue([live]);
+  const view=(home:Home)=>({census:{homes:[home]}} as roster.PublishedView);
+  const verify=vi.spyOn(roster,'publishedRoster').mockResolvedValue(view(live));
   try{
     const sample=()=>publishedBarrier(record,'roster',[live],publication,basis);
     await expect(sample()).resolves.toEqual({inhibited:true,routerHandoff:true});
     expect(verify).toHaveBeenCalledWith(record,basis);
-    verify.mockResolvedValueOnce([home]);await expect(sample()).rejects.toThrow('apply-roster-drift');
+    verify.mockResolvedValueOnce(view(home));await expect(sample()).rejects.toThrow('apply-roster-drift');
     verify.mockRejectedValueOnce(Error('terminal-drift'));await expect(sample()).rejects.toThrow('terminal-drift');
     await expect(publishedBarrier(record,'closed',[live],publication,basis)).rejects.toThrow();
   }finally{verify.mockRestore();}

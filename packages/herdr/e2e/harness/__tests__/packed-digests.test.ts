@@ -6,7 +6,7 @@ import { dirname, join } from 'node:path';
 import { describe, expect, it, onTestFinished } from 'vitest';
 import roamEntries from '../../../../../scripts/roam-entries.json' with { type: 'json' };
 import { scratchRoot } from '../environment.js';
-import { verifyPackedRoot } from '../pack.js';
+import { verifyPackedRoot, verifyPreviousIntercomRoot } from '../pack.js';
 
 describe('packed roaming output evidence', () => {
   it('records the actual digest of every declared roaming output and rejects a missing output', () => {
@@ -25,7 +25,13 @@ describe('packed roaming output evidence', () => {
       const digest = createHash('sha256').update(`bytes of ${entry}`).digest('hex');
       expect(packed.digests[entry]).toBe(digest);
     }
+    rmSync(join(root, 'dist/roam/legacy-binding.mjs'));
+    expect(() => verifyPackedRoot(root)).toThrow(/packed-entry-missing.*legacy-binding/);
+    const previous = verifyPreviousIntercomRoot(root);
+    expect(Object.keys(previous.digests).sort()).toEqual([...other, ...roaming.filter(entry => entry !== 'dist/roam/legacy-binding.mjs')].sort());
     rmSync(join(root, 'dist/roam/cli-main.mjs'));
+    expect(() => verifyPreviousIntercomRoot(root)).toThrow(/packed-entry-missing.*cli-main/);
+    writeFileSync(join(root, 'dist/roam/legacy-binding.mjs'), 'restored');
     expect(() => verifyPackedRoot(root)).toThrow(/packed-entry-missing.*dist\/roam\/cli-main\.mjs/);
   });
 });

@@ -352,11 +352,11 @@ export function composeJournal(spec:MigrationSpec,members:ReadonlyMap<MachineId,
   const ports:MigrationPorts={
     retirement:bindings.retirement,confirmedRevocations:bindings.confirmedRevocations,
     actionId(parent,machine,verb,inputSha256,ordinal){return hash(canonicalJson({parent,machine,verb,inputSha256,ordinal}));},
-    verify(saved,row,source){
+    verify(saved,row,source,boundary){
       if (!isDeepStrictEqual(saved,spec)) return false;
       const event=row.event;
       if (event.kind==="proof" && (event.expiresAt<row.at || event.expiresAt>row.at+120000)) return false;
-      return bindings.verify(saved,row,source)===true;
+      return bindings.verify(saved,row,source,boundary)===true;
     },
     async beforeIntent(state,event,at) {
       return same(state.spec,spec) && at>=spec.cut.window.start && at<spec.cut.window.end && await bindings.beforeIntent(state,event,at)===true;

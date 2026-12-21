@@ -1,3 +1,6 @@
+import {exerciseApplyJoin} from './deploy-apply-join-fixture';
+import {hubOwner,installedOwner,type HubJoin} from '../deploy-hub-install';
+import {driveTrial} from '../deploy-trial-compose';
 import {decisionFiles,verifyDecision,waitingForPlan} from '../deploy-apply-decision';
 import {createCutDecision,encodePlanAnswer,fileCutDecisionPorts} from '../deploy-cut-decision';
 import {evidenceDigest} from '@spider/db-core/roam/upgrade-evidence';
@@ -36,7 +39,7 @@ import * as driver from '../deploy-driver';
 import {trialJournal} from './deploy-ledger-journal-fixture';
 import {fixtureBuild} from './deploy-fakes';
 
-const os=vi.hoisted(()=>({running:false,entry:'',socket:'',steps:[] as string[],start:async()=>{},inputs:new Map<string,Buffer>()}));
+const os=vi.hoisted(()=>({peerHomes:false,running:false,entry:'',socket:'',steps:[] as string[],start:async()=>{},inputs:new Map<string,Buffer>()}));
 vi.mock('../package-layout',()=>({roamingCliEntry:()=>os.entry}));
 vi.mock('../service-manager',()=>({launchctlBinary:()=>'/fake-manager'}));
 vi.mock('../host-config',()=>({loadHerdrConfig:(root:string)=>({agentDirectory:root,core:{binary:'/fake-core'}})}));
@@ -52,7 +55,7 @@ vi.mock('node:child_process',async orig=>{
     return {stdout:'',stderr:''};
   }});
   return {...actual,execFile,execFileSync:(file:string,args:string[],options:object)=>{
-    if (file===process.execPath && args[0]==='-e' && args[2]==='2147483600')return 'synthetic';
+    if (file===process.execPath && args[0]==='-e' && (args[2]==='2147483600' || args[2]===String(process.pid)))return 'synthetic';
     return actual.execFileSync(file,args,options);
   }};
 });
@@ -63,7 +66,7 @@ vi.mock('../deploy-hub-stage',()=>({stageSite:async (_r:string,_o:unknown,m:stri
 vi.mock('../deploy-route',async orig=>({...await orig<typeof import('../deploy-route')>(),snapshotSite:async()=>{os.steps.push('snapshot');},
   snapshotInputs:async()=>({snapshots:map(m=>({from:{run,action:'snapshot',slot:slot(m)},artifact:artifact('snapshot.json')})),
     facts:map(m=>{
-      const homes=m===hub?[{machine:hub,sessionId:controller,owner:{pid:1,birth:'one'},epoch:1,role:'controller',build:'old'}]:[];
+      const homes=m===hub?[{machine:hub,sessionId:controller,owner:{pid:1,birth:'one'},epoch:1,role:'controller',build:'old'}]:os.peerHomes?[{machine:m,sessionId:id(20+machines.indexOf(m)),owner:{pid:2,birth:'prior'},epoch:1,role:'ordinary',build:'old'}]:[];
       const sessions=homes.map(home=>({home,core:'local',kind:'managed',launcher:'herdr-pane',uid:501,createdAt:1,boot:'test',terminal:'t',cwd:'/fixture',file:'/fixture/a',provider:'test',model:'test',thinking:'off'}));
       return {rosterSha256:hash(sessions),settingsSha256:hash(m),homes,sessions};
     })})}));
@@ -76,7 +79,7 @@ const artifact=(name:string)=>({name,sha256:hash(name),bytes:1});
 const stage=(m:string)=>({from:{run,action:'stage',slot:slot(m)},artifact:artifact('stage.json'),receipt:artifact('receipt.json')});
 
 async function setupLaunch(){
-  os.running=false;os.steps.length=0;os.inputs.clear();
+  os.peerHomes=false;os.running=false;os.steps.length=0;os.inputs.clear();
   const checkout=realpathSync(mkdtempSync(join(tmpdir(),'j-'))),root=join(checkout,'.spider','scratch','global'),base=join(root,'roam/deploy'),dir=join(base,'runs',run);
   const server=createServer();
   onTestFinished(async()=>{vi.restoreAllMocks();vi.unstubAllEnvs();if(server.listening)await new Promise<void>(ok=>server.close(()=>ok()));rmSync(checkout,{recursive:true,force:true});});
@@ -332,4 +335,25 @@ test('launchDeploy resumes eight sites forward after losing the first write and 
   expect(writes).toEqual(order);expect(count).toBe(2);
   expect(events.filter(v=>v==='contained')).toHaveLength(2);
   expect((await migrationJournal(dir,spec,ports).read()).roots.some(r=>r.intent.step==='restore')).toBe(false);
+});
+
+
+test('the injected HubJoin carries a saved apply from launch through the plan wait to all eight adoptions',async()=>{
+  const setup=await setupLaunch();
+  os.peerHomes=true;
+  await exerciseApplyJoin({...setup,run,hub,controller,machines,os,async start(join:HubJoin){
+    await driveTrial(setup.root,run,setup.dir,hubOwner(setup.root,join),'apply');
+  }});
+});
+
+
+test('unregistered apply refuses before looking up or consuming an approval',async()=>{
+  const {root,base,sha,window}=await setupLaunch();
+  const enrollment=vi.fn(async():Promise<never>=>{throw Error('unexpected enrollment');});
+  const errors:string[]=[];
+  const code=await runDeploy(root,['--release',join(root,'archive.tgz'),'--migration','ledger-v15','--scope-sha256',sha,
+    '--context-sha256',sha,'--environment','isolated','--window-start','0','--window-end',String(window.end)],
+    {out:()=>{},err:text=>errors.push(text)},{...installedOwner(root),enrollment});
+  expect(code).toBe(1);expect(errors).toEqual(['Apply bindings missing.\n']);
+  expect(enrollment).not.toHaveBeenCalled();expect(existsSync(join(base,'approval-attempts'))).toBe(false);
 });

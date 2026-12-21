@@ -67,7 +67,10 @@ export function sitePreparation(record:RetainedSite,cold:PreparationJoinPorts['c
     const parent=state.roots.find(r=>r.intent.step==='prepare')?.intent.action;
     requireSite(parent && (parent===child.parent || child.step==='convert' && !state.firstApply),'inventory-parent');
     const former=readJournaledWriterCensus(site,{run,target:site.machine,specSha256:state.specSha256,parent},state);
-    requireStoppedCoverage(site,value,former);
+    const list=state.children.find(c=>c.target===site.machine && c.parent===parent && c.verb==='db:list');
+    requireSite(list?.result?.outcome==='success','list-missing');
+    const {stores}=readJournaledSettlementList(site,{run,target:site.machine,specSha256:state.specSha256,parent},list.result.pin.ref,state);
+    requireStoppedCoverage(site,value,former,stores);
     return value;
   };
   const early:NonNullable<PreparationJoinPorts['settlement']['early']>={

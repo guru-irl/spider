@@ -1,3 +1,4 @@
+import {fixedDeployEnv} from './deploy-owner';
 import {execFileSync,spawnSync} from 'node:child_process';
 import {join} from 'node:path';
 import {realpathSync} from 'node:fs';
@@ -64,7 +65,7 @@ export function physicalLaunch(inventory:LaunchInventory):LaunchIO {
         const before=stamp();
         const child=spawnSync(process.execPath,['--input-type=module','-e',availability,...modules,provider,model],{
           cwd:site.agentDir,stdio:'ignore',timeout:15000,
-          env:{HOME:process.env.HOME,PATH:process.env.PATH,PI_OFFLINE:'1',PI_CODING_AGENT_DIR:site.agentDir}});
+          env:{...fixedDeployEnv(),PI_OFFLINE:'1',PI_CODING_AGENT_DIR:site.agentDir}});
         return !child.error && child.status===0 && !child.signal && before===stamp() && sha(installedBytes(entry))===pi.sha256;
       },
       async exact(site,inputs,q){

@@ -108,3 +108,15 @@ it("holds on missing, duplicate or unsorted inputs", () => {
   const extra = [{ ...expected[0], unexpected: true }];
   expect(() => verifyNativeClosure(root, extra)).toThrow();
 });
+
+it('refuses an otherwise identical native tree below a writable ancestor',()=>{
+  const parent=fixture(),tree=join(parent,'installed','release');
+  mkdirSync(tree,{recursive:true,mode:0o700});
+  renameSync(join(parent,'node_modules'),join(tree,'node_modules'));
+  expect(hashNativeClosure(tree,paths)).toEqual(expected);
+  chmodSync(parent,0o770);
+  try {
+    expect(()=>hashNativeClosure(tree,paths)).toThrow('unsafe-native-closure');
+    expect(()=>verifyNativeClosure(tree,expected)).toThrow('unsafe-native-closure');
+  }finally{chmodSync(parent,0o700);}
+});

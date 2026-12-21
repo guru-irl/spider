@@ -1,3 +1,4 @@
+import {installedService} from '../deploy-service-replacement';
 import {legacyBoxTree} from '../deploy-mac';
 import {activateMigrationShim} from '../deploy-migration-adoption';
 import {applyFixture} from './deploy-migration-install-fixture';
@@ -89,7 +90,7 @@ async function fixture(crashOrdinal: number,legacy=false) {
   };
   const real = createBoxDriver(deps), driver: PublicationDriver = { ...real,
     async prepare(...args) { const result = await real.prepare(...args); observed = result.replacements; return result; } };
-  return { deps, site, root, outer, inputs, first, second, observerNonce, oldPkg, newPkg, newRoot, pointer, shimPath, newShim, launcher, unitPath, driver,
+  return { deps, site, root, outer, job, inputs, first, second, observerNonce, oldPkg, newPkg, newRoot, pointer, shimPath, newShim, launcher, unitPath, driver,
     observed: () => observed!, setInputs: (value: InstallInputs) => { bound = value; }, setRunning: () => { running = true; },
     gates: () => gates, reloads: () => reloads, starts: () => starts };
 }
@@ -235,4 +236,26 @@ it('a box upgrades an approved legacy tree without requiring a previous publicat
   expect(JSON.parse(readFileSync(f.pointer,'utf8'))).toBe(f.newPkg);
   expect(readFileSync(join(f.oldPkg,'package.json'),'utf8')).toBe('old package');
   expect(existsSync(join(f.newRoot,'.spider-deploy/published.json'))).toBe(true);
+});
+
+it('binds the replacement service to its own converted install and rechecks the journal on replay',async()=>{
+  const f=await fixture(99,true),m=applyFixture(f.site,f.first,f.inputs,f.newShim);
+  f.setInputs(m.inputs);
+  const {record}=m.migration;
+  const planned=hash(Buffer.from(renderSupervisorUnit({node:f.job.node,supervisor:join(f.newPkg,'dist/roam/supervisor.mjs'),
+    coreUnit:'spider-core.service',globalRoot:f.site.root,mode:'v0'})));
+  Object.assign(record.snapshot,{installed:{packageDir:f.oldPkg,treeSha256:f.inputs.before.tree,legacy:{nativeRoot:f.oldPkg}},jobs:[f.job],publication:{serviceSha256:planned}});
+  expect(installedService(record)).toBeUndefined();
+  await publishBox(f.site,f.first,createBoxDriver({...f.deps,migration:m.migration}));
+  expect(hash(readFileSync(f.unitPath))).toBe(planned);
+  expect(installedService(record)).toEqual({label:f.job.label,prior:f.job.definitionSha256,successor:planned});
+  const latch=m.state.firstApply;m.state.firstApply=null;
+  expect(()=>installedService(record)).toThrow();m.state.firstApply=latch;
+  const entry=m.state.targets[0].history[0],before=entry.inputsSha256;
+  entry.inputsSha256=worker;expect(()=>installedService(record)).toThrow();entry.inputsSha256=before;
+  const at=join(f.site.runDir,run,f.first.action,'act');
+  const receipt=join(at,'replacements.json'),raw=readFileSync(receipt);
+  const stale=JSON.parse(raw.toString());stale.replacements[0].newSha256=oldSha;
+  writeFileSync(receipt,enc(stale));expect(()=>installedService(record)).toThrow();writeFileSync(receipt,raw);
+  writeFileSync(join(at,'publication.json'),'{}');expect(()=>installedService(record)).toThrow();
 });

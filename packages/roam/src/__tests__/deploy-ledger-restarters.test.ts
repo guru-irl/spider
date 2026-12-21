@@ -33,7 +33,7 @@ const supervisor = 'spider-roam-supervisor-v0.service';
 const terminals = { t1: 't2' };
 
 import { hubServiceLabel } from '../launchd';
-async function fixture(options: { armed?:boolean; timerActive?:boolean; running?: boolean; cold?: boolean; shell?: boolean; mac?: boolean; disabled?:boolean;leave?:boolean;linuxEnabled?:boolean;realPause?:boolean } = {}) {
+async function fixture(options: { armed?:boolean; timerActive?:boolean; running?: boolean; cold?: boolean; shell?: boolean; mac?: boolean; disabled?:boolean;leave?:boolean;linuxEnabled?:boolean;realPause?:boolean;replacement?:boolean } = {}) {
   const root = mkdtempSync(join(dirname(scratchDbPath('ledger-restarts')), 'ledger-'));
   onTestFinished(() => rmSync(root, { recursive: true, force: true }));
   mkdirSync(join(root, 'roam'), { mode: 0o700 });
@@ -45,7 +45,7 @@ async function fixture(options: { armed?:boolean; timerActive?:boolean; running?
     return { run, action, slot: 'act' };
   }
   const route: PinnedCoreRoute = { socket: join(root, 'core.sock'), coreId: 'first' };
-  const state = { startedAt:1234000,createdAt:10,keep: !options.cold, login: !!options.linuxEnabled || !!options.mac && !options.disabled, stuck:false, orphan:false, lostAfter:'', lostBefore:'', birth:'22', pid:22, queued: false, shell: !!options.shell, crash: false,
+  const state = { successor:'',priorDefinition:'', startedAt:1234000,createdAt:10,keep: !options.cold, login: !!options.linuxEnabled || !!options.mac && !options.disabled, stuck:false, orphan:false, lostAfter:'', lostBefore:'', birth:'22', pid:22, queued: false, shell: !!options.shell, crash: false,
     active: !!options.running, core: 'first', boot: options.realPause ? (await localBootId())! : 'boot', lost: false, replacement: false, authorized: true,
     coverage: true, dispatched: false, retry: false, resume: false, cron: false, missing: false, job: '', ignored: false, extra: false, extraCron: false, targetJob: '', finished:false, armed:!!options.armed, timerActive: options.timerActive ?? !!options.armed,
     listedExtra:'' };
@@ -61,6 +61,7 @@ async function fixture(options: { armed?:boolean; timerActive?:boolean; running?
       if (argv[0] === '/usr/bin/crontab' && argv[1] === '-l') return reply(state.extraCron ? '0 * * * * unclassified' : '');
       if (argv[1] === 'list') return reply(`PID Status Label\n- 0 alert${state.listedExtra ? `\n- 0 ${state.listedExtra}` : ''}`);
       if (argv[2] === 'list-unit-files' || argv[2] === 'list-units') {
+        if(options.replacement)return reply('alert disabled');
         return reply(`start.timer disabled\nstart.service disabled\nalert disabled${state.extra ? '\nother.timer enabled' : ''}${state.listedExtra ? `\n${state.listedExtra} enabled` : ''}`);
       }
       if (argv[2] === 'show' && argv[3] !== supervisor) {
@@ -101,12 +102,16 @@ async function fixture(options: { armed?:boolean; timerActive?:boolean; running?
         { ...idle, channel: 'cron', label: 'task', enabled: state.cron },
         { channel: 'watchdog', label: 'alert', definition, unrelated: definition },
       ];
-      if (options.mac) triggers.splice(2, 2);
+      if(options.mac || options.replacement)triggers.splice(2,2);
+      if(options.replacement){
+        triggers.push({channel:'login',label:supervisor,linked:'service',definition:state.priorDefinition||definition});
+      }
+
       return { machine: site.machine, run, boot: state.boot, epoch:{pid:17,birth:'linux:400',startedAt:state.startedAt}, core: { ...route, coreId: state.core },
         owner: options.mac ? { label: `com.spider.deploy.${run}`, pid: 45, birth: 'owner' } : null,
         coverage: { login: true, retry: true, timer: true, target: true, router: true, watchdog: true,
           shell: true, recovery: true, resume: true, cron: true, side: state.coverage, keep: true },
-        service: { original: options.running ? { pid: 22, birth: '22' } : null, definition, pid: state.active ? state.pid : null, birth: state.active ? state.birth : null, authorized: state.authorized },
+        service: { original: options.running ? { pid: 22, birth: '22' } : null, definition:state.successor||definition,...(state.priorDefinition?{priorDefinition:state.priorDefinition}:{}), pid: state.active ? state.pid : null, birth: state.active ? state.birth : null, authorized: state.authorized },
         expected: triggers.map(t => ({ channel: t.channel, label: t.label, definition: t.definition,
           ...('unrelated' in t ? { unrelated: t.unrelated } : { owned: true as const }) })),
         triggers: state.missing ? triggers.slice(1) : triggers };
@@ -756,4 +761,20 @@ it('keeps a stopped original cold while restoring only the surviving pane after 
   await switches.set(epoch,panes[1],true);
   expect((await switches.read(epoch,panes,authorized)).map(t=>t.enabled)).toEqual([true,true]);
   expect(writes).toEqual(['t2']);expect(view[0].keep).toBe(false);
+});
+
+it('preserves the closed service switch while checking the exact installed definition',async()=>{
+  const f=await fixture({cold:true,replacement:true}),{journal}=await f.inhibit();
+  const next='[Service]\nRestart=always\nDescription=successor\n';
+  writeFileSync(f.path,next);
+  expect((await f.check(journal,'c')).ok).toBe(false);
+  f.state.successor=createHash('sha256').update(next).digest('hex');
+  f.state.priorDefinition=f.definition;
+  expect((await f.check(journal,'d')).ok).toBe(true);
+  f.state.priorDefinition='f'.repeat(64);
+  expect((await f.check(journal,'e')).ok).toBe(false);
+  f.state.priorDefinition=f.definition;
+  writeFileSync(f.path,next+'# drift');
+  expect((await f.check(journal,'f')).ok).toBe(false);
+  expect(f.changes).toEqual([]);
 });

@@ -1,5 +1,5 @@
 import type {RetainedCut} from './deploy-cut-approval';
-import {readSpent,spentDigest,type SpentApproval} from './deploy-spent';
+import {readSpent,requireLaunchable,spentDigest,type SpentApproval} from './deploy-spent';
 import { trustedDirectory } from "./trusted-directory";
 import { execFile, execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -51,11 +51,16 @@ export function deployEnv(site:Site):Readonly<NodeJS.ProcessEnv> {
   }
   const local = readLocalRoamIdentity(root,assertTestConfigPath);
   if (site.machine !== local.machineId || site.role !== local.role) throw Error("site-not-local");
+  return Object.freeze({...fixedDeployEnv(),...overrides});
+}
+
+/** Offline Pi inspections get the deploy search path, never caller overrides. */
+export function fixedDeployEnv():Readonly<NodeJS.ProcessEnv> {
   const home = existing(userInfo().homedir), nodeDir = dirname(process.execPath);
   if (!isAbsolute(nodeDir) || nodeDir.includes(delimiter) || /[\u0000-\u001f\u007f]/.test(nodeDir) || /[\u0000-\u001f\u007f]/.test(home)) throw Error("unsafe-deploy-environment");
   if (!trustedNode(process.execPath)) throw Error("unsafe-deploy-environment");
   const paths = [nodeDir,"/usr/bin","/bin",...(process.platform === "darwin" ? ["/usr/sbin","/sbin"] : [])];
-  return Object.freeze({HOME:home,PATH:[...new Set(paths)].join(delimiter),LANG:process.platform === "darwin" ? "en_US.UTF-8" : "C.UTF-8",...overrides});
+  return Object.freeze({HOME:home,PATH:[...new Set(paths)].join(delimiter),LANG:process.platform === "darwin" ? "en_US.UTF-8" : "C.UTF-8"});
 }
 
 const uuid = (value:unknown):value is string => typeof value === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value);
@@ -191,6 +196,7 @@ type SpentRun=Start & {spent:SpentApproval;retained:RetainedCut};
 async function ownerSpend(root:string,active:Active):Promise<SpentRun> {
   const {approval,release}=active.input;
   if(!active.spentSha256 || active.run!==approval.attempt)throw Error('approval-required');
+  requireLaunchable(root,active.run);
   const {retainedRunCut}=await import('./deploy-approve');
   const retained=retainedRunCut(root,approval),spent=readSpent(root,approval,retained);
   if(spentDigest(spent)!==active.spentSha256 || spent.releaseSha256!==release.releaseSha256 ||
@@ -494,8 +500,9 @@ async function retireExitedOwner(root:string,a:Active):Promise<void> {
   }
   if (registered) await manager(root,a,["bootout",target]);
 }
+export const ownerStartupTimeoutMs = 15_000;
 async function awaitOwner(root:string,a:Active):Promise<void> {
-  const end = Date.now()+15000;
+  const end = Date.now()+ownerStartupTimeoutMs;
   while (Date.now() < end) {
     if (await verifyOwner(root,a)) return;
     const ack = await getAck(runPath(root,a.run));
@@ -580,6 +587,19 @@ async function terminalOutcome(root:string,a:Active):Promise<Terminal|null> {
   if (spec.version===3 && (spec.cut.approval!==hash(canonicalJson(approval)) || spec.cut.attempt!==a.run)) throw Error('active-invalid');
   return state.outcome === 'apply-restored' || state.outcome === 'trial-restored' || state.outcome === 'trial-complete' || state.outcome === "completed" || state.outcome === "restored" || state.outcome === "cancelled" ? state.outcome : null;
 }
+/** Called only while holding claim, after authenticating both retained cut
+ * files. Any additional state, even an incomplete owner setup, needs recovery. */
+export async function unclaimedLaunch(root:string,attempt:string):Promise<boolean> {
+  const base=join(root,'roam/deploy'),dir=runPath(root,attempt);
+  await directory(base);await directory(dir);
+  const names=await readdir(base);
+  if(names.some(name=>name.startsWith('active.json.')))return false;
+  if(names.includes('active.json')){
+    const active=activeValue(await pointer(join(base,'active.json'),ACTIVE_BYTES));
+    if(active.run===attempt || active.input.approval.attempt!==active.run || !await terminalOutcome(root,active))return false;
+  }
+  return (await readdir(dir)).sort().join() === 'cut-pin.json,cut.json';
+}
 export async function planCommand(root:string,run:string):Promise<string> {
   if (!uuid(run)) throw Error('operator-unverified');
   const {node}=await verifyOperator(runPath(root,run));
@@ -598,7 +618,8 @@ async function launchRoute(root:string,input:Start) {
   if (!validInput(input)) throw Error('input-invalid');
   const socket=selectedSocket(process.env);
   if (process.env.HC_TERMINAL_SOCKET && process.env.HC_TERMINAL_SOCKET!==socket) throw Error('route-unavailable');
-  return coreAt(root,siteFor(root,{input}),socket);
+  try{return await coreAt(root,siteFor(root,{input}),socket);}
+  catch{throw Error('route-unavailable');}
 }
 /** Called under the approval lock after caching and before writing the one-use marker. */
 export async function checkLaunch(root:string,input:Start,expected?:Route):Promise<void> {
@@ -619,6 +640,7 @@ export async function launchDeploy(root:string,input:{release:Release;approval:A
   }
   const lockEnv = deployEnv(localSite(root));
   const selected = await withProcessLock(base,"claim",async () => {
+    requireLaunchable(root,'resume' in input?input.resume:input.approval.attempt);
     await repairExclusive(join(base,"active.json"));
     let a = await readActive(root);
     if (a && a.run !== a.input.approval.attempt) throw Error("approval-run-conflict");

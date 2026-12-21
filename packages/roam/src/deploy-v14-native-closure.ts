@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync, type BigIntStats } from "node:fs";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 export type NativeClosureFile = { relPath:string; sha256:string; size:number };
 
@@ -29,6 +29,27 @@ function validPath(path:string):boolean {
   return !!path && !isAbsolute(path) && !/[\\\x00-\x1f\x7f]/.test(path) && path.split("/").every(part=>!!part && part!=="." && part!=="..");
 }
 
+/** Shared by the Node probe and the standalone v14 loader. Pin each
+ * ancestor up to the filesystem root, including those above the package. */
+export function pinTrustedParents(path:string,reason:string):()=>void {
+  const uid=process.getuid?.();
+  if(uid===undefined || !isAbsolute(path) || resolve(path)!==path)throw Error(reason);
+  const parents=new Map<string,BigIntStats>();
+  for(let dir=dirname(path);;dir=dirname(dir)){
+    const st=lstatSync(dir,{bigint:true});
+    if(!st.isDirectory() || st.uid!==0n && st.uid!==BigInt(uid) || (st.mode&0o022n)!==0n || realpathSync(dir)!==dir)throw Error(reason);
+    parents.set(dir,st);
+    if(dir===dirname(dir))break;
+  }
+  return ()=>{
+    for(const [dir,before] of parents){
+      const st=lstatSync(dir,{bigint:true});
+      if(st.dev!==before.dev || st.ino!==before.ino || st.mode!==before.mode || st.uid!==before.uid ||
+        st.ctimeNs!==before.ctimeNs || realpathSync(dir)!==dir)throw Error(reason);
+    }
+  };
+}
+
 /** Hash an explicitly selected, sorted set of installed files without executing them.
  * The site snapshot must separately verify its installed-tree pin and ensure
  * the loader resolves exactly the approved list. This function cannot prove
@@ -36,6 +57,7 @@ function validPath(path:string):boolean {
 export function hashNativeClosure(treeRoot:string,relPaths:readonly string[]):NativeClosureFile[] {
   if (typeof treeRoot!=="string" || !isAbsolute(treeRoot) || resolve(treeRoot)!==treeRoot || realpathSync(treeRoot)!==treeRoot ||
       !Array.isArray(relPaths) || !relPaths.length || relPaths.length>1024) fail();
+  const recheck=pinTrustedParents(treeRoot,"unsafe-native-closure");
   const dirs = new Map<string,BigIntStats>();
   function directory(path:string):void {
     const stat=lstatSync(path,{bigint:true}), saved=dirs.get(path);
@@ -76,6 +98,7 @@ export function hashNativeClosure(treeRoot:string,relPaths:readonly string[]):Na
     const after=lstatSync(path,{bigint:true});
     if (!same(before,after) || realpathSync(path)!==path) fail();
   }
+  recheck();
   return result;
 }
 

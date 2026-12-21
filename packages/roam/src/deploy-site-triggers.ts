@@ -1,3 +1,4 @@
+import {installedService} from './deploy-service-replacement';
 import {processBirthTime} from './deploy-process-birth';
 import {join} from 'node:path';
 import {localBootId} from '@spider/herdr/sessions/id-lock';
@@ -127,13 +128,21 @@ export function siteTriggers(record:RetainedSite,manager:ManagerCommandPorts):Tr
       return {session:s.home.sessionId,original:{address:s.terminal,createdAt:s.createdAt,...s.home.owner}};
     }),authorized);
     const input=await observeStaticTriggers(site,manager,managers);
+    const replacement=installedService(record);
+    // The policy identifies the original switch. Match the live definition
+    // to the publication before projecting its login and retry grants.
+    const units=input.units.map(unit=>{
+      if(!replacement || unit.id!==replacement.label)return unit;
+      check(unit.sha===replacement.successor,'manager-definition');
+      return {...unit,sha:replacement.prior};
+    });
     // The recovery grant is for the original switch, not the temporarily disabled value.
     const baseline=panes.map(({original,session,enabled,finished})=>{
       const keep=policy.channels.recovery.some(pin=>pin.id===original.address);
       if(!paused)check(!finished && keep===enabled);
       return {...original,session,keep,resume:null};
     });
-    checkRestarters(policy,restarterInventory(manager.uid,{...input,panes:baseline}));
+    checkRestarters(policy,restarterInventory(manager.uid,{...input,units,panes:baseline}));
     let owner:LedgerObservation['owner']=null;
     if(site.role==='hub'){
       const proof=await proveDeployOwner(site,run,{uid:manager.uid,run:argv=>manager.run(argv),birth:probe.birth});

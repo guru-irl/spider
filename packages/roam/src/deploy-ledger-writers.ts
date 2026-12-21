@@ -496,7 +496,7 @@ export async function readLedgerEvidence(site: Site, input: Basis, authority: Wr
       if(home.epoch!==null)data.homes.push({session:home.sessionId,machine:home.machine,epoch:home.epoch});
     }
   } else data.openSessions = [...records(site, input, data)];
-  const roots = new Set([...(early?[join(site.root,'scratch')]:readScratchRoots(site)), ...(early?input.former.stores:input.stores).map(file => join(dirname(file), 'scratch'))]);
+  const roots = early ? readScratchRoots(site,input.former.stores) : new Set([...readScratchRoots(site), ...input.stores.map(file => join(dirname(file), 'scratch'))]);
   for (const root of roots) {
     const scan = await scanBackgroundScratch('' as SessionId, root, { strict: true, inventoryOnly: true });
     check(scan.complete);

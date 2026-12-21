@@ -1,3 +1,4 @@
+import { privateStatePin } from "./deploy-private-state";
 import {inspectMacSwitch} from './deploy-mac-switch';
 import {terminalSource} from './deploy-terminal-source';
 import {launchPin,readTerminalLaunch} from './deploy-terminal-record';
@@ -132,6 +133,8 @@ export async function observeDraft(root:string,machine:string,restarterUnits:rea
   check(matchManagerInventory(managers,inventory) && canonicalJson(first.listed)===canonicalJson(inventory.listed));
   const launches:LaunchPin[]=[],restarters=await observeRestarterPolicy(site,manager,inventory,launches);
   const approved=new Set([site.root,site.agentDir]),transcripts=new Set<string>();
+  const runtime=privateStatePin(site);
+  if(runtime)approved.add(runtime.path); // Retain dev:ino in the approved root observations.
   for(const name of ['sessions','subagent-sessions']){
     const path=join(site.agentDir,name);if(lstatSync(path,{throwIfNoEntry:false}))transcripts.add(path);
   }

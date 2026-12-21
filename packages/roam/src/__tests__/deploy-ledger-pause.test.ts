@@ -11,7 +11,7 @@ import { journalStep } from '../deploy-action';
 import { withMigrationRecord } from '../deploy-ledger-grant';
 import { deployFakes, fixtureBuild } from './deploy-fakes';
 import { trialJournal } from './deploy-ledger-journal-fixture';
-import { migrationJournal, replayMigration, type MigrationPorts, type MigrationSpec, type MigrationState } from '../fleet-migration';
+import { applyRestoreSettled, migrationJournal, replayMigration, type MigrationPorts, type MigrationSpec, type MigrationState } from '../fleet-migration';
 import { recordIO, workerPins } from '../fleet-record';
 import { spawnSync } from 'node:child_process';
 import { failedPause, recordPauseSwitches, settleInterruptedPause } from '../deploy-pause-hold';
@@ -63,7 +63,7 @@ function fleet(size = 1, { empty = false, scriptedPeers = false } = {}) {
     const owner = { pid: 32 + i, birth: 'pi' };
     const row: Session = {
       home: { sessionId: id(30 + i), machine, owner, epoch: 1, role: i === 7 ? 'controller' : 'ordinary', build: 'old' },
-      boot: clock.boot, uid: 100, terminal: 'pane', core: 'core', createdAt: 1, launcher: 'herdr-shell-child',
+      boot: clock.boot, uid: process.getuid!(), terminal: 'pane', core: 'core', createdAt: 1, launcher: 'herdr-shell-child',
       cwd: '/work', file: '/session', kind: 'managed', provider: 'p', model: 'm', thinking: 'low',
     };
     const session = row.home.sessionId;
@@ -656,7 +656,7 @@ async function applyFleet(mode:'apply'|'trial'='apply') {
   function completeStop(q:Request,resultDigest=release){
     journal.add({kind:'success',target:hub,step:'stop',session:q.session,action:q.action,digest:resultDigest});current=replay();
   }
-  function prepareRealIntent(q:Request){
+  function prepareRealIntent(q:Request,job=false){
     const write=(file:string,data:Buffer)=>{mkdirSync(dirname(file),{recursive:true,mode:0o700});writeFileSync(file,data,{mode:0o600});};
     for(const ref of [inputs.roster,inputs.external,inputs.writers,inputs.proof,inputs.stage])
       write(artifactPath(one.site,run,ref.from.action,ref.from.slot,ref.artifact.name),Buffer.from(ref.artifact.name));
@@ -664,8 +664,8 @@ async function applyFleet(mode:'apply'|'trial'='apply') {
     write(artifactPath(one.site,run,q.action,'in','spec.json'),Buffer.from(canonicalJson(spec)));
     write(artifactPath(one.site,run,q.action,'act','request.json'),encodeRequest(q));
     const owner={pid:process.pid,birth:'fixture'}, a={state:'valid',mode:'closed',run,generation:1};
-    write(artifactPath(one.site,run,q.action,'act','started.json'),Buffer.from(canonicalJson(owner)));
-    write(artifactPath(one.site,run,q.action,'act','prepared.json'),Buffer.from(canonicalJson({request:q,owner,boot:'boot-1',admission:a})));
+    if(!job)write(artifactPath(one.site,run,q.action,'act','started.json'),Buffer.from(canonicalJson(owner)));
+    if(!job)write(artifactPath(one.site,run,q.action,'act','prepared.json'),Buffer.from(canonicalJson({request:q,owner,boot:'boot-1',admission:a})));
     const read=vi.spyOn(admission,'readAdmission').mockResolvedValue(a as Awaited<ReturnType<typeof admission.readAdmission>>);
     onTestFinished(()=>read.mockRestore());
     realIntent=true;
@@ -880,4 +880,67 @@ it('recovers an already paused peer from its receipt when another proof fails be
   expect(applyStop.restorationPermit(state,one.site,pause).artifact).toEqual(permit);
   writeFileSync(join(dir,'ledger-permit.json'),'{}');
   expect(()=>applyStop.restorationPermit(state,one.site,pause)).toThrow();
+});
+
+
+it.each([
+  ['idle','exit 0',1,null],
+  ['busy then idle','if [ -f "$2" ]; then exit 0; fi; : > "$2"; exit 75',2,null],
+  ['still busy','exit 75',3,'owner-busy'],
+  ['hash mismatch','exit 0',0,'owner-quiesce-unverified'],
+  ['missing','exit 0',0,'owner-quiesce-unverified'],
+  ['timeout','while :; do :; done',null,'owner-quiesce-unverified'],
+  ['unknown exit','exit 2',1,'owner-quiesce-unverified'],
+  ['output overflow','while :; do echo 1234567890; done',1,'owner-quiesce-unverified'],
+] as const)('owner quiesce: %s',async (kind,body,count,reason)=>{
+  const f=fleet(),n=f.nodes[0],local=n.ports.local!,authorize=local.authorize;
+  const file=join(n.site.agentDir,'probe'),calls=file+'.calls';
+  const script=`#!/bin/sh
+if read line || [ -n "$PROBE_PARENT_ONLY" ] || [ "$(id -u)" != "$3" ]; then exit 3; fi
+echo invoked >> "$1"
+echo sensitive-output; echo sensitive-error >&2
+${body}
+`;
+  vi.stubEnv('PROBE_PARENT_ONLY','not-in-child');onTestFinished(()=>{vi.unstubAllEnvs();});
+  if(kind!=='missing')writeFileSync(file,script,{mode:0o700});
+  const command={path:file,argv:[calls,file+'.once',String(process.getuid!())],sha256:digest(kind==='hash mismatch'?'other':script)};
+  const probe={session:n.stop.session!,command,timeoutMs:kind==='timeout'?100:3000,deferMs:20,maxDefers:2};
+  local.authorize=async(...args)=>({...await authorize(...args),quiesce:[probe]});
+  await n.pause();
+  expect(existsSync(calls)).toBe(false);
+  if(reason)await expect(n.halt()).rejects.toThrow(reason);else await n.halt();
+  expect(f.signals).toEqual(reason?[]:[32]);
+  expect(f.intents).toEqual(reason?[]:[n.machine]);
+  expect(f.revoked()).toBe(!!reason);
+  if(count!==null)expect(existsSync(calls)?readFileSync(calls,'utf8'):'').toBe('invoked\n'.repeat(count));
+  const text=readFileSync(join(n.slot(n.stop,'act'),'owner-quiesce.json'),'utf8');
+  expect(text).not.toContain('sensitive');expect(text).not.toContain(file);
+  expect(JSON.parse(text)).toMatchObject({session:n.stop.session,outcome:reason??'idle'});
+});
+
+
+it.each(['busy','unverified','missing revocation','started step'])('owner quiesce authorizes pre-write restore only after verified refusal: %s',async kind=>{
+  const x=await applyFleet(),site=x.one.site,root=site.runDir;
+  Object.assign(site,{root,runDir:join(root,'roam/deploy/runs')});
+  await x.pauseSite();const q=x.stop(0);x.prepareRealIntent(q,true);
+  const local=x.ports.local!,authorize=local.authorize,script='#!/bin/sh\nexit 75\n',file=join(root,'probe');
+  if(kind!=='unverified')writeFileSync(file,script,{mode:0o700});
+  const probe={session:q.session!,command:{path:file,argv:[],sha256:digest(script)},timeoutMs:3000,deferMs:20,maxDefers:0};
+  local.authorize=async(...args)=>({...await authorize(...args),quiesce:[probe]});
+  local.revoke=async()=>{
+    if(kind==='missing revocation')return;
+    writeFileSync(artifactPath(site,run,x.pause.action,'act','stop-revoked.json'),Buffer.from(canonicalJson({run,machine:site.machine,generation:1,specSha256:q.specSha256})),{mode:0o600,flag:'wx'});
+    if(kind==='started step')writeFileSync(artifactPath(site,run,q.action,'act','step-0.json'),'{}',{mode:0o600,flag:'wx'});
+  };
+  const args=jobArgv('/node','/entry',q,root,'act').slice(4);
+  const code=await x.withRecord(()=>runDeployJob(site,args,Buffer.alloc(0),{out(){},err(){}},new Map([['stop',x.bind().stop]])));
+  expect(x.f.signals).toEqual([]);
+  const confirmed=kind==='busy'||kind==='unverified';
+  expect(code).toBe(confirmed?jobExit.failed:jobExit.unknown);
+  const receipt=parseReceipt(readFileSync(artifactPath(site,run,q.action,'act','receipt.json')));
+  expect(receipt.outcome).toBe(confirmed?'failed':'unknown');
+  if(confirmed){
+    x.journal.add({kind:'failed',step:'stop',target:site.machine,session:q.session,action:q.action,reason:'explicit-failure'});
+    expect(applyRestoreSettled(replayMigration(x.journal.log,x.spec,x.policy))).toBe(true);
+  }
 });

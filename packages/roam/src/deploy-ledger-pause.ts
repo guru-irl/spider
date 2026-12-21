@@ -1,6 +1,8 @@
 import { knownPiChildKinds, type KnownPiChild, type ObservedPiChild } from "./deploy-child-types";
 export { knownPiChildKinds, type KnownPiChildKind, type KnownPiChild, type ObservedPiChild } from "./deploy-child-types";
 import {matchesEventsClient} from './deploy-events-client';
+import { quiesceOwner } from './deploy-owner-quiesce';
+import type { OwnerQuiesce } from './deploy-ledger-policy';
 import {recordPauseHold,recordPauseSwitches} from './deploy-pause-hold';
 import {inertNotice} from './deploy-legacy-shim';
 import type { At, Ref, Pin } from './deploy-migration';
@@ -159,6 +161,7 @@ type Evidence = Permit | { kind: 'live'; binding: Digest; reading: Reading } |
 
 // Only trusted local bindings can supply effects. No capability or callback comes from the wire.
 type Bound = {
+  quiesce?:readonly OwnerQuiesce[];
   /** Successful earlier stops, authenticated by the current journal. */
   stopped: readonly string[];
   /** Authenticated launch identities from the original saved writer roster. */
@@ -576,7 +579,13 @@ async function open(p: FencePorts, site: Site, q: Request, step: 'pause' | 'stop
       },
       async intent(row, work) {
         requireProof(!active && !stopped.has(row.home.sessionId) && same(selected[0], row));
-        await verify(row);
+        const {fence}=await verify(row);
+        const probe=b.quiesce?.find(p=>p.session===row.home.sessionId);
+        // A refusal is recoverable only before the durable signal intent.
+        if(probe)await quiesceOwner(site,q,row,probe,pauseAction,fence,async ms=>{
+          await io.wait(ms);
+          await verify(row);
+        });
         await io.intent(row, async () => {
           active = row;
           sent = undefined;

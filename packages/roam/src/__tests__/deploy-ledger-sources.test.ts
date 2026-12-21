@@ -1,3 +1,4 @@
+import { readScratchActivities, readScratchRoots } from "../deploy-processes";
 import { observeApprovedRoots } from "../deploy-site-producers";
 import { createHash } from "node:crypto";
 import nodeFs, { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
@@ -426,4 +427,88 @@ it.each(['session_bindings','run_routes','roam_workspace_maps','roam_store_links
   } finally {db.close();}
   expect(listSettlementStores(f.site,scope).absent).toEqual([]);
   await expect(discoverSources(f.site,scope)).rejects.toThrow('inventory-incomplete');
+});
+
+function runtimeFixture(cleanup?: Parameters<typeof fixture>[0]) {
+  const f=fixture(cleanup), runtime=join(f.root,'roam','state');
+  mkdirSync(runtime,{mode:0o700});
+  const roots=[f.base,runtime];
+  return {...f,runtime,scope:{...f.scope,roots,rootIdentities:observeApprovedRoots(roots)}};
+}
+
+it('keeps 101000 runtime entries outside the settlement and backup budgets and checks the last name',async()=>{
+  const f=runtimeFixture(),dir=join(f.runtime,'nested'),file=join(dir,'writable');
+  mkdirSync(dir);writeFileSync(file,'');chmodSync(dir,0o775);chmodSync(file,0o664);
+  // Stream synthetic directory entries instead of creating and removing 101000 files on every run.
+  const open=nodeFs.opendirSync;
+  let planted=false;
+  const spy=vi.spyOn(nodeFs,'opendirSync').mockImplementation((...args)=>{
+    const handle=open(...args);
+    if(handle.path===dir){
+      const sample=handle.readSync()!;
+      let count=0;
+      handle.readSync=()=>{
+        if(++count>101000)return null;
+        sample.name=planted && count===101000?'planted.db':String(count);
+        return sample;
+      };
+    }
+    return handle;
+  });
+  onTestFinished(()=>{spy.mockRestore();syncBuiltinESMExports();});syncBuiltinESMExports();
+  expect(listSettlementStores(f.site,f.scope).stores).toEqual([]);
+  const found=await discoverSources(f.site,f.scope);
+  expect(found.stores).toEqual([f.catalog]);
+  expect(found.state).toEqual([join(f.agentDir,'sessions'),...['config.json','machine.json','journal.db'].map(n=>join(f.root,'roam',n))].sort());
+  planted=true;
+  expect(()=>listSettlementStores(f.site,f.scope)).toThrow('private-state-store-unexplained');
+  await expect(discoverSources(f.site,f.scope)).rejects.toThrow('private-state-store-unexplained');
+});
+
+it.each(['hidden.db','copy.DB-WAL','temp.db-shm','pending-journal','archive.sqlite3.old'])('holds an unexplained runtime name %s',async name=>{
+  const f=runtimeFixture(),dir=join(f.runtime,'nested');mkdirSync(dir);writeFileSync(join(dir,name),'');
+  expect(()=>listSettlementStores(f.site,f.scope)).toThrow('private-state-store-unexplained');
+  await expect(discoverSources(f.site,f.scope)).rejects.toThrow('private-state-store-unexplained');
+});
+
+it.each(['public','symlink','replaced','other'])('requires an intact private runtime boundary: %s',async kind=>{
+  const f=runtimeFixture();
+  if(kind==='public')chmodSync(f.runtime,0o755);
+  if(kind==='symlink'||kind==='replaced'){
+    renameSync(f.runtime,f.runtime+'-old');
+    if(kind==='symlink')symlinkSync(f.runtime+'-old',f.runtime);else mkdirSync(f.runtime,{mode:0o700});
+  }
+  if(kind==='other'){
+    const dir=join(f.root,'roam','other','state');mkdirSync(dir,{recursive:true,mode:0o700});
+    const unsafe=join(dir,'project.db');writeFileSync(unsafe,'');chmodSync(unsafe,0o664);
+  }
+  expect(()=>listSettlementStores(f.site,f.scope)).toThrow();
+  await expect(discoverSources(f.site,f.scope)).rejects.toThrow();
+});
+
+it('retains registered runtime stores, selected transcripts and writer coverage',async()=>{
+  const f=runtimeFixture(),file=join(f.runtime,'linked.db'),sessionDir=join(f.runtime,'history');
+  mkdirSync(sessionDir);const session=join(sessionDir,'session.jsonl');writeFileSync(session,'{}');
+  const db=openSqliteRaw(file);db.exec('CREATE TABLE fixture(id)');db.close();
+  const catalog=openSqliteRaw(f.catalog);
+  catalog.prepare('INSERT INTO roam_store_links VALUES (?,?,?)').run('repo:registered',file,'private');
+  catalog.prepare('INSERT INTO roam_locations VALUES (?,?)').run('s',session);catalog.close();
+  const former=join(f.runtime,'former.db');copyFileSync(file,former);
+  const scope={...f.scope,formerWriters:[{path:former,scope:'repo' as const}]};
+  expect(listSettlementStores(f.site,scope).stores).toEqual([former,file]);
+  const found=await discoverSources(f.site,scope);
+  expect(found.stores).toEqual([former,file,f.catalog].sort());
+  expect(found.state).toEqual(expect.arrayContaining([sessionDir,session]));
+  chmodSync(file,0o664);await expect(discoverSources(f.site,scope)).rejects.toThrow();
+});
+
+it('keeps private agent-tmp activity visible before catalog access',async()=>{
+  const f=runtimeFixture(),key=createHash('sha256').update('worktree:repo:checkout').digest('hex');
+  const store=join(f.root,'roam','stores',key+'.db'),active=join(f.runtime,key,'agent-tmp');
+  const catalog=openSqliteRaw(f.catalog);
+  for(const col of ['machine_id','stream_id','dev','ino'])catalog.exec(`ALTER TABLE roam_store_links ADD COLUMN ${col} TEXT`);
+  catalog.close();
+  const roots=readScratchRoots(f.site,[store]);
+  expect(await readScratchActivities('s',roots,{now:()=>10000,mtime:async()=>9000,
+    scan:async(_session,dir)=>({complete:true,blockers:dir===active?[{id:'running'}]:[]})})).toMatchObject({busy:[{session:'s',kind:'write'}],unknown:0});
 });

@@ -1,3 +1,4 @@
+import {confirmedOwnerHold} from './deploy-owner-quiesce';
 import {capturePublication} from './deploy-publication-pins';
 import {confirmedPauseHold} from './deploy-pause-hold';
 import {checkNativePolicy} from './deploy-native-policy';
@@ -202,7 +203,7 @@ export async function runDeployJob(site:Site,args:readonly string[],stdin:Buffer
     if (canonicalJson(receipt.artifacts) !== canonicalJson(result.artifacts)) throw Error("receipt-conflict");
   } catch (error) {
     try {
-      receipt=await confirmedPauseHold(site,q,boot,error)
+      receipt=await confirmedPauseHold(site,q,boot,error) || await confirmedOwnerHold(site,q,boot,error)
         ? receiptBound(site,q,boot,writer.failure(site,q,boot),"failed")
         : receiptBound(site,q,boot,writer.hold(site,q,boot),"unknown");
     } catch {return jobExit.unknown;}

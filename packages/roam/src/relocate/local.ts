@@ -17,6 +17,7 @@ import { localRecordRows, readManagedPlacementValue, safePid, writeLocalRecord }
 import { openRoamPathReadOnly, openRoamStoreReadOnly } from "@spider/db-core/roam/reads";
 import { inspectSession, SessionNoteError } from "../session-file";
 import { readPause, readPauseGeneration, withAdmission } from "../maintenance";
+import { readAdmission } from "../deploy-admission";
 import { seedSession, enableMemoryCapture } from "@spider/db-core/roam/seed";
 import { createStorePort } from "../stores";
 import { parseLegacyPlacement, parsePlacement, readLocalArrival, object, text, readInstalledPlacement, recordStartupSpawn, errorDiagnostic, type Diagnostic } from "./journal";
@@ -83,6 +84,18 @@ export function exactHome(a: RelocateHome | null, b: RelocateHome): boolean {
 }
 function sameOwner(a: IdLockObservation | null, b: IdLockObservation): boolean {
   return !!a && a.identity.pid === b.identity.pid && a.identity.startIdentity === b.identity.startIdentity && a.bootId === b.bootId && a.pendingOperationId === b.pendingOperationId;
+}
+export async function terminateLocalPi(pid: number, birth: string, io: Pick<LocalIO, "probe" | "signal">,
+  authorized: () => Promise<boolean>, expired: () => boolean): Promise<"delivered" | "ESRCH" | "drift" | "expired"> {
+  if (!safePid(pid) || !await authorized()) return "drift";
+  const current = await io.probe(pid);
+  if (current.kind !== "live" || !current.pi || current.startIdentity !== birth) return "drift";
+  if (expired()) return "expired";
+  try { await io.signal(pid, "SIGTERM"); return "delivered"; }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException | null)?.code === "ESRCH") return "ESRCH";
+    throw error;
+  }
 }
 export async function probeLocalProcess(pid: number, readStartedAt = false): ReturnType<LocalIO["probe"]> {
   let startIdentity: string | null;
@@ -385,12 +398,15 @@ export async function stopLocalSession(sessionId: SessionId, moving: MovingHome 
         : !held || held.identity.pid === pid && held.identity.startIdentity === root.startIdentity && held.pendingOperationId === null;
       // A blocked v0 admission can release its lock and leave pi in the
       // terminal. In that case both labels and the process must still match.
-      async function stillOwned(): Promise<boolean> {
+      async function authorized(): Promise<boolean> {
         if (!observed) {
           const matches = await liveTerminals();
           if (matches.length !== 1 || !matches[0].owned || matches[0].terminal !== address || matches[0].pid !== pid) return false;
         }
-        if (!expectedLock(await io.inspect(sessionId))) return false;
+        return expectedLock(await io.inspect(sessionId));
+      }
+      async function stillOwned(): Promise<boolean> {
+        if (!await authorized()) return false;
         const state = await io.probe(root.pid);
         return state.kind === "live" && state.pi && state.startIdentity === root.startIdentity;
       }
@@ -449,17 +465,14 @@ export async function stopLocalSession(sessionId: SessionId, moving: MovingHome 
       substep = "fallback-signal";
       if (!trace.shutdown?.delivered && (await io.probe(pid)).kind !== "absent") {
         if (beforeSignal) { const blocked = await beforeSignal(); if (blocked) return blocked; }
-        if (!await stillOwned()) return busy([processName(root)]);
-        if (expired()) return timedOut();
         try {
-          await io.signal(pid,"SIGTERM");
-          trace.fallback = "delivered";
+          const result = await terminateLocalPi(pid, root.startIdentity, io, authorized, expired);
+          if (result === "drift") return busy([processName(root)]);
+          if (result === "expired") return timedOut();
+          trace.fallback = result;
         } catch (error) {
-          if ((error as NodeJS.ErrnoException | null)?.code === "ESRCH") trace.fallback = "ESRCH";
-          else {
-            trace.fallback = { code: errorDiagnostic(error).code };
-            throw error;
-          }
+          trace.fallback = { code: errorDiagnostic(error).code };
+          throw error;
         }
       }
       substep = "wait-exit";
@@ -1002,6 +1015,7 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
     return ready;
   }
   async function start(home: RunningHome, placement: SessionPlacement, mode?: { waitForSessionRow: true }): Promise<V0Result<{terminal:string}>> {
+    let admissionRefused = false;
     const generation = readPauseGeneration(options.root);
     if (generation === null || readPause(options.root) !== null) return refusal("start-pending", "Maintenance prevents a new session start.");
     async function launch(time?: ReadinessDeadline): Promise<V0Result<{ terminal: string }>> {
@@ -1043,6 +1057,11 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
         }, time?.remaining, async spawn => {
           const admitted = await withAdmission(options.root, async () => {
             if (readPauseGeneration(options.root) !== generation) throw new Error("Maintenance generation changed");
+            const admission = await readAdmission(options.root);
+            if (admission.state !== "valid" || admission.mode !== "normal") {
+              admissionRefused = true;
+              throw new Error("Maintenance prevents a new session start");
+            }
             return spawn();
           });
           if (!admitted.admitted) throw new Error("Maintenance is paused");
@@ -1097,7 +1116,8 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
         if (!checked?.ok) return checked ?? first;
         return await launch(time);
       } finally { time.close(); }
-    } catch { return refusal("start-pending","The launch reply is pending; retry without starting another copy."); }
+    } catch { return admissionRefused ? refusal("start-pending", "Maintenance prevents a new session start.")
+      : refusal("start-pending","The launch reply is pending; retry without starting another copy."); }
   }
   async function locate(machineId: string,id: SessionId): Promise<V0Result<SessionPlacement>> {
     if (options.cutover?.sessionBlockers[id]) return refusal("legacy-record-unconverted", "The saved local session records must be settled or converted first.");

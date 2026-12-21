@@ -42,7 +42,12 @@ import { EXACT_SEND_FEATURE, EXTENSION_BUS_FEATURE } from "../types.js";
 import type { DeliveryState, IntercomTarget, SessionInfo, Message, MessageReceipt, BrokerMessage, ExtensionCapability, MessageControl } from "../types.js";
 import { ExtensionStateManager } from "./extension-state.js";
 import { assertNoLiveBroker } from "./runtime-claim.js";
+import { captureBrokerBundle, startWithBrokerBuild } from "./deploy-build.js";
+import { fileURLToPath } from "node:url";
+import { localBootId } from "@spider/herdr/sessions/id-lock";
+import { processStartTime } from "../../../subagents/src/process-identity.js";
 
+const BROKER_BUNDLE_SHA256 = captureBrokerBundle(fileURLToPath(import.meta.url));
 const INTERCOM_DIR = getIntercomDirPath();
 const INTERCOM_GLOBAL_ROOT = intercomGlobalRoot();
 const LISTEN_TARGET = getBrokerListenTarget();
@@ -3097,4 +3102,7 @@ class IntercomBroker {
   }
 }
 
-new IntercomBroker().start();
+const broker = new IntercomBroker();
+await startWithBrokerBuild(INTERCOM_DIR, BROKER_BUNDLE_SHA256, async () => ({
+  pid: process.pid, birth: processStartTime(process.pid) ?? "", boot: await localBootId(),
+}), () => broker.start());

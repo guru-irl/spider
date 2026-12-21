@@ -1,10 +1,10 @@
-import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync, realpathSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { getAgentDir, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import { paths, preflightNativeReload } from "@spider/db-core";
-import { readPause, readPauseGeneration, withAdmission } from "@spider/roam/maintenance";
+import { admitDeploy, deployGeneration as readPauseGeneration, deployPause as readPause, withDeployAdmission } from "@spider/roam/deploy-admission";
 import { parseBuildId, type BuildIdentity } from "../../../scripts/build-id.mjs";
 import { AUTO_RELOAD_ARG } from "./auto-reload-arg.js";
 import type { LoadedBundle } from "./build-id.js";
@@ -169,7 +169,10 @@ type BashReloadHandoff = {
   sessionId: string; pending: PendingBash[]; movePending: PendingBash[]; consumed: Set<string>; moveConsumed: Set<string>;
 };
 const bashHandoffKey = Symbol.for("spider.auto-reload.bash-handoff.v1");
+// Presence shares the move fence's exact transcript matching, without the reload timeout.
+const bashProbeKey = Symbol.for("spider.herdr.bash-probe.v1");
 const reloadHost = globalThis as typeof globalThis & {
+  [bashProbeKey]?: WeakMap<ExtensionContext["sessionManager"], (ctx: ExtensionContext) => boolean>;
   [bashHandoffKey]?: WeakMap<ExtensionContext["sessionManager"], BashReloadHandoff>;
 };
 
@@ -269,29 +272,13 @@ export function registerAutoReload(
   // The idle restart workflow will read this target and revalidate it before acting.
   const activation = { isAutomaticReload: () => automaticReload, pendingBoxUpdate: () => {
     const generation = readPauseGeneration(paths.globalRoot);
-    if (readPause(paths.globalRoot) !== null || generation === null || (observedGeneration !== undefined && generation !== observedGeneration)) invalidateForPause();
+    if (readPause(paths.globalRoot) !== null || !admitDeploy(paths.globalRoot, 'work') || generation === null || (observedGeneration !== undefined && generation !== observedGeneration)) invalidateForPause();
     return pendingBox;
   }, activity: {
     busy: () => interactive.busy(), commandActive: () => interactive.commandActive(), overlayActive: () => interactive.overlayActive(),
     bashRunning: (ctx: ExtensionContext) => inspectBash(ctx, false, true), promptOpen: () => promptDepth > 0, promptDepth: () => promptDepth,
   } };
   if (process.env.PI_SUBAGENT_CHILD === "1") return activation;
-  // An absent roaming directory proves there is no roaming config. Create the
-  // shared fence before reload so a concurrent enrollment or pause uses the
-  // same admission lock. Never repair an existing or unreadable directory.
-  try {
-    const root = paths.globalRoot, roam = join(root, "roam");
-    const stat = lstatSync(root);
-    if (!isAbsolute(root) || resolve(root) !== realpathSync(root) || !stat.isDirectory() || stat.isSymbolicLink() ||
-        typeof process.getuid === "function" && stat.uid !== process.getuid() ||
-        process.platform !== "win32" && (stat.mode & 0o022) !== 0) throw Error("Unsafe root");
-    try { lstatSync(roam); }
-    catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      try { mkdirSync(roam, { mode: 0o700 }); }
-      catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
-    }
-  } catch { /* Maintenance reads remain closed if initialization was unsafe. */ }
   // Rebuilt bundles have separate module instances, but the process survives reload.
   // Keep attempts in a versioned process-wide slot so an old build cannot loop.
   const key = Symbol.for("spider.auto-reload.v1");
@@ -323,7 +310,7 @@ export function registerAutoReload(
   const eligible = (ctx: ExtensionContext) =>
     ctx.mode === "tui" && ctx.hasUI && process.env.PI_SUBAGENT_CHILD !== "1";
   const eligibleAdmission = () => {
-    try { return admitted(); } catch { return false; }
+    try { return admitted() && admitDeploy(paths.globalRoot, 'work'); } catch { return false; }
   };
   const ready = (ctx: ExtensionContext, requireQuiet = true, requireEnabled = true, checkBash = true) => {
     try {
@@ -340,7 +327,7 @@ export function registerAutoReload(
   };
   const reportBoxUpdate = (ctx: ExtensionContext, target: PendingBoxUpdate, manual = false) => {
     const generation = readPauseGeneration(paths.globalRoot);
-    if (readPause(paths.globalRoot) !== null || generation === null) { invalidateForPause(); return; }
+    if (readPause(paths.globalRoot) !== null || !admitDeploy(paths.globalRoot, 'work') || generation === null) { invalidateForPause(); return; }
     if (observedGeneration !== undefined && observedGeneration !== generation) { invalidateForPause(); return; }
     observedGeneration = generation;
     pendingBox = target;
@@ -450,17 +437,18 @@ export function registerAutoReload(
     handler: async (args, ctx) => {
       const manual = !args.trim().startsWith(AUTO_RELOAD_ARG);
       const refused = () => { if (manual && ctx.hasUI) ctx.ui.notify("Reload unavailable during maintenance.", "info"); };
-      if (readPause(paths.globalRoot) !== null) { invalidateForPause(); refused(); return; }
+      if (readPause(paths.globalRoot) !== null || !admitDeploy(paths.globalRoot, 'work')) { invalidateForPause(); refused(); return; }
+      const issuedPause = readPauseGeneration(paths.globalRoot);
+      if (issuedPause === null) { invalidateForPause(); refused(); return; }
       const issued = generation;
       let executing = false;
       try {
-        const result = await withAdmission(paths.globalRoot, async () => {
+        await withDeployAdmission(paths.globalRoot, async () => {
           if (issued !== generation) { refused(); return; }
-          if (readPauseGeneration(paths.globalRoot) === null) { invalidateForPause(); refused(); return; }
+          if (readPauseGeneration(paths.globalRoot) !== issuedPause || !admitDeploy(paths.globalRoot, 'work')) { invalidateForPause(); refused(); return; }
           executing = true;
           await executeReload(args, ctx);
         });
-        if (!result.admitted) { if (issued === generation) invalidateForPause(); refused(); }
       } catch (error) {
         if (executing) throw error;
         if (issued === generation) invalidateForPause();
@@ -485,6 +473,7 @@ export function registerAutoReload(
     // Only a matching result clears the move fence. Automatic reload also has an age limit.
     const pending = { command: event.command, excluded: event.excludeFromContext, baseline, startedAt: Date.now() };
     pendingBash.push(pending); movePendingBash.push(pending);
+    (reloadHost[bashProbeKey] ??= new WeakMap()).set(manager, bashMayRun);
   });
   pi.on("turn_end", activity);
   pi.on("agent_start", activity);
@@ -503,6 +492,7 @@ export function registerAutoReload(
       reloadHost[bashHandoffKey].delete(manager);
       if (handoff?.sessionId === manager.getSessionId()) {
         pendingBash = handoff.pending; movePendingBash = handoff.movePending;
+        (reloadHost[bashProbeKey] ??= new WeakMap()).set(manager, bashMayRun);
         for (const id of handoff.consumed) consumedBashResults.add(id);
         for (const id of handoff.moveConsumed) consumedMoveBashResults.add(id);
       }
@@ -521,7 +511,7 @@ export function registerAutoReload(
     if (!box) stopInput = ctx.ui.onTerminalInput?.(() => { activity(); return undefined; });
     timer = setInterval(() => {
       try {
-        if (readPause(paths.globalRoot) !== null) { invalidateForPause(); return; }
+        if (readPause(paths.globalRoot) !== null || !admitDeploy(paths.globalRoot, 'work')) { invalidateForPause(); return; }
         const generation = readPauseGeneration(paths.globalRoot);
         if (generation === null) { invalidateForPause(); return; }
         if ((pending && pending.generation !== generation) || (observedGeneration !== undefined && observedGeneration !== generation)) invalidateForPause();
@@ -555,6 +545,7 @@ export function registerAutoReload(
   });
   pi.on("session_shutdown", (event, ctx) => {
     try {
+      if (ctx?.sessionManager) reloadHost[bashProbeKey]?.delete(ctx.sessionManager);
       if (event?.reason !== "reload" || !movePendingBash.length || !ctx?.sessionManager) return;
       // Pi keeps the manager (and any running shell) when replacing the extension runner.
       const manager = ctx.sessionManager;

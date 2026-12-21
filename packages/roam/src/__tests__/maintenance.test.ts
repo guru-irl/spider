@@ -19,6 +19,7 @@ function fixture(durable = false): string {
   const root = mkdtempSync(join(scratch, "maintenance-"));
   onTestFinished(() => { vi.restoreAllMocks(); syncBuiltinESMExports(); vi.useRealTimers(); rmSync(root, { recursive: true, force: true }); });
   mkdirSync(join(root, "roam"), { mode: 0o700 });
+  writeFileSync(join(root, "roam", "config.json"), "{}", { mode: 0o600 });
   // Avoid inspecting or signaling real processes while keeping the real lock.
   vi.spyOn(processIdentity, "processStartTime").mockReturnValue("fixture-start");
   vi.spyOn(process, "kill").mockImplementation(() => true);
@@ -143,7 +144,7 @@ it("does not admit an unsafe roaming root or lock directory", async () => {
   let starts = 0;
   expect(readPause(root)).toEqual({ closed: true });
   await expect(withAdmission(root, async () => { starts++; })).rejects.toThrow();
-  rmSync(roam); mkdirSync(roam, { mode: 0o700 }); await beginPause(root, runA);
+  rmSync(roam); mkdirSync(roam, { mode: 0o700 }); writeFileSync(join(roam, "config.json"), "{}", { mode: 0o600 }); await beginPause(root, runA);
   rmSync(join(roam, "locks"), { recursive: true }); symlinkSync(other, join(roam, "locks"));
   await expect(withAdmission(root, async () => { starts++; })).rejects.toThrow();
   await expect(beginPause(root, runA)).rejects.toThrow();

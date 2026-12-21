@@ -179,7 +179,7 @@ export class HostOrganismRuntime {
     };
     if (!worktreeDb.raw.memory) ensureSession();
     const prepareSession = () => {
-      if (worktreeDb.raw.memory) worktreeDb.openForWrite();
+      worktreeDb.openForWrite();
       ensureSession();
     };
     // Getters read current settings rather than freezing configuration at extension load.

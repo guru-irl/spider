@@ -5,7 +5,10 @@ import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
-import { bindSession, openForWrite, openGlobal, openDbAt, paths, resolveProject, setGlobalDbPathForTests, type Db } from "@spider/db-core";
+import { bindSession, openForWrite, openGlobal, openDbAt, parsePullRequest, paths, resolveProject, setGlobalDbPathForTests, type Db } from "@spider/db-core";
+import { SkillStore } from "@spider/organism";
+import { openDecisionStore } from "../decisions/store";
+import { HostOrganismRuntime } from "../organism-runtime";
 import { recordRunUsage, RunStore, registerShared, releaseShared } from "@spider/subagents";
 import { createEventGate } from "../../../subagents/src/rpc-child";
 import { teardownAll } from "../../../subagents/src/coordinators";
@@ -310,6 +313,54 @@ it("removes an untracked pull request without creating stores", async () => {
   expect(reply.isError, JSON.stringify(reply)).not.toBe(true);
   expect(reply.content[0].text).toContain("No pull requests");
   expect(stores(cwd)).toEqual(empty);
+});
+
+it("registers an existing unlisted worktree when removing a tracked pull request", async () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const cwd = root(), f = setup(cwd), url = "https://github.com/example/project/pull/1";
+  const db = openDbAt(join(cwd, ".spider", "project.db"), "worktree");
+  openDecisionStore(db, f.session.getSessionId()).editPullRequests([parsePullRequest(url)!], []); db.close();
+  await f.emit("session_start");
+  expect(stores(cwd)).toEqual({ ...empty, project: true });
+  const absent = await f.execute({ action: "status", op: "pr", remove: ["https://github.com/example/project/pull/2"] });
+  expect(absent.isError, JSON.stringify(absent)).not.toBe(true);
+  expect(stores(cwd)).toEqual({ ...empty, project: true });
+  const reply = await f.execute({ action: "status", op: "pr", remove: [url] });
+  expect(reply.isError, JSON.stringify(reply)).not.toBe(true);
+  expect(stores(cwd)).toEqual({ project: true, repo: true, registrations: [cwd] });
+  expect((await f.execute({ action: "status", op: "pr" })).content[0].text).toContain("No pull requests");
+});
+
+it.each(["approve", "reject"] as const)("registers an existing unlisted repo on skill candidate %s", async op => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const cwd = root(), f = setup(cwd), db = openDbAt(join(cwd, ".spider", "repo.db"), "repo");
+  new SkillStore(db).stageCandidate({ name: "review-example", body: "Use when reviewing an example." }); db.close();
+  await f.emit("session_start");
+  expect(stores(cwd)).toEqual({ ...empty, repo: true });
+  const reply = await f.execute({ action: "skill", op, name: "review-example" });
+  expect(reply.isError, JSON.stringify(reply)).not.toBe(true);
+  expect(stores(cwd)).toEqual({ project: true, repo: true, registrations: [cwd] });
+  const saved = openDbAt(join(cwd, ".spider", "repo.db"), "repo");
+  try { expect(new SkillStore(saved).get("review-example")?.status).toBe(op === "approve" ? "active" : "rejected"); }
+  finally { saved.close(); }
+});
+
+it("registers an existing unlisted worktree before an organism drain writes", async () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const cwd = root(), sessionId = "organism-first-write";
+  controlConfig("set", cwd, "organism.enabled", true);
+  openDbAt(join(cwd, ".spider", "project.db"), "worktree").close();
+  const runtime = new HostOrganismRuntime(async () => null);
+  try {
+    const { worker } = runtime.resolve({ cwd, sessionId });
+    expect(stores(cwd)).toEqual({ ...empty, project: true });
+    await worker.runDrain(sessionId, "shutdown", { transcript: [{ role: "user", content: "Remember this fixture." }] });
+    expect(worker.getLastDrain()?.inputs.messages).toBe(1);
+    expect(stores(cwd)).toEqual({ project: true, repo: true, registrations: [cwd] });
+    const saved = openDbAt(join(cwd, ".spider", "project.db"), "worktree");
+    try { expect(saved.prepare("SELECT count(*) FROM run_events WHERE session_id=? AND summary LIKE 'organism drain%'").pluck().get(sessionId)).toBe(1); }
+    finally { saved.close(); }
+  } finally { runtime.dispose(); }
 });
 
 it("registers an existing unlisted store at the first Ledger mutation", async () => {

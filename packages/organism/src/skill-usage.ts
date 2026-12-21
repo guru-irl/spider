@@ -369,6 +369,7 @@ export class SkillStore {
       return { ok: false, error: `skill "${name}" has no staged content to approve` };
     }
 
+    this.db.openForWrite?.();
     let skillFile: string;
     if (typeof project !== "string" && project.storage === "private") {
       try {
@@ -425,6 +426,7 @@ export class SkillStore {
   rejectCandidate(name: string): SkillRow | undefined {
     const existing = this.get(name);
     if (existing === undefined) return undefined;
+    this.db.openForWrite?.();
     this.db
       .prepare("UPDATE skills SET status = 'rejected', updated_at = ? WHERE name = ?")
       .run(Date.now(), name);

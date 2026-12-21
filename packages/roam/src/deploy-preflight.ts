@@ -1,3 +1,4 @@
+import { isSessionId } from "./session-id";
 import { beforeLoaderFence, inertNotice } from "./deploy-legacy-shim";
 import {parseActionSpec} from "./deploy-ledger-grant";
 import { effectDigest } from "./fleet-evidence";
@@ -148,7 +149,7 @@ export async function collectPreconditions(run:FleetRun,now:number,read:(machine
         !uint(row.at) || row.at > now || now-row.at > 120000 || row.at < (target.history.at(-1)?.resultAt ?? spec.readyAt) ||
         !Array.isArray(row.homes) || row.homes.some(h=>!h || h.machine !== machine) ||
         (initial || beforePause) && (row.homes.length !== expectedHomes.length || expectedHomes.some(h=>!row.homes.some(current=>isDeepStrictEqual(current,h)))) ||
-        !Array.isArray(row.busy) || row.busy.some(b=>!b || !uint(b.ageMs) || !["turn","child","write"].includes(b.kind) || typeof b.session !== "string") ||
+        !Array.isArray(row.busy) || row.busy.some(b=>!b || !uint(b.ageMs) || !["turn","child","write"].includes(b.kind) || !isSessionId(b.session)) ||
         "loaderCapability" in row && !beforeLoaderFence(spec,target,row.loaderCapability) ||
         row.compatible !== true || row.reserved !== true || row.authoritySha256 !== spec.authoritySha256 ||
         needsStage && (!row.stage || !stage || stage.result?.kind !== "success" || row.stage.digest !== stage.result.digest ||

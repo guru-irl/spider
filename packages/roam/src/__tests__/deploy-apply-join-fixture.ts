@@ -1,3 +1,4 @@
+import { piSessionId } from "./deploy-session-fixture";
 import {DatabaseSync} from 'node:sqlite';
 import {readConvertedStores} from '../deploy-ledger-observe';
 import {spawnSync} from 'node:child_process';
@@ -40,7 +41,7 @@ const bytes=(value:unknown)=>Buffer.from(canonicalJson(value));
 const hash=(value:unknown)=>createHash('sha256').update(bytes(value)).digest('hex');
 const unused=():never=>{throw Error('unexpected physical operation');};
 const slot=(action:string)=>`observe-${hash(action).slice(0,32)}`;
-type Setup={root:string;dir:string;base:string;run:string;hub:string;controller:string;machines:string[];sha:Sha;
+type Setup={root:string;dir:string;base:string;run:string;hub:string;controller:string;machines:string[];sha:Sha;policySha256:string;
   peers:{uuid:string;core:string}[];window:{start:number;end:number};put(path:string,value:unknown):void;
   os:{inputs:Map<string,Buffer>;start:()=>Promise<void>;running:boolean};start(join:HubJoin):Promise<void>};
 
@@ -194,11 +195,11 @@ async function exercisePrepared(setup:Setup,disk:ConversionDisks,fault?:ScanFaul
   const fake=deployFakes(),pins=records.workerPins(run,map(hash)),order=[...machines.slice(1),hub];
   const approval={version:1 as const,attempt:run,archiveSha256:sha,manifestSha256:sha,platformsSha256:sha,hub,controller,peers};
   const release={archiveSha256:sha,releaseSha256:sha,build:fixtureBuild.join('\n'),pi:'1.2.3',lockSha256:sha,readyAt:1,schema:15};
-  const policy={controller,router:run,command:sha,successor:null,policy:sha,helper:helperPins(machines,sha),helperManifestSha256:sha,release:sha,environment:'isolated' as const,
+  const policy={controller,router:piSessionId(2),command:sha,successor:null,policy:setup.policySha256,helper:helperPins(machines,sha,'/fixture/node'),helperManifestSha256:sha,release:sha,environment:'isolated' as const,
     machines:[{uuid:hub,core:'local'},...peers].map(({uuid:id,core})=>({id,core,build:hash(id)})),limits:map(()=>disk.limits)};
   const {scope,context,scopeSha256,contextSha256}=describeCutScope(policy,window);
-  const cut={id:'ledger-v15' as const,mode:'apply' as const,attempt:run,approval:hash(approval),release:sha,scope:scopeSha256,policy:sha,
-    old:map(hash),helper:helperPins(machines,sha),helperManifestSha256:sha,environment:policy.environment,window};
+  const cut={id:'ledger-v15' as const,mode:'apply' as const,attempt:run,approval:hash(approval),release:sha,scope:scopeSha256,policy:policy.policy,
+    old:map(hash),helper:policy.helper,helperManifestSha256:sha,environment:policy.environment,window};
   const retained={scope,context,cut,archive:sha};
   const spent=spentApproval(approval,retained,hash(machines),hash(null));
   const document={version:1,approval,cut,scope,context};

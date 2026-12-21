@@ -1,3 +1,4 @@
+import { piSessionId } from "./deploy-session-fixture";
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -7,6 +8,9 @@ import { deployFakes, fixtureBuild } from './deploy-fakes';
 import { actionId, artifactPath, canonicalJson, jobArgv, type Request, type Session, type Site } from '../deploy-wire';
 import { runDeployJob } from '../deploy-job';
 import { beginPause, endPause } from '../maintenance';
+import { writeLaunchHandoff } from '@spider/herdr/sessions/launch-handoff';
+import type { ExactSessionLaunchRequest } from '@spider/herdr/sessions/launcher';
+import { readTerminalLaunch, saveTerminalLaunch } from '../deploy-terminal-record';
 import { setAdmission } from '../deploy-admission';
 import { execute, journalStep, readInputs, resolveContinuation } from '../deploy-action';
 import { presenceBuild } from '../fleet-record';
@@ -27,8 +31,8 @@ function fixture() {
   put(join(root,'roam/config.json'),'{}');
   const site:Site = {...deployFakes().site,root,agentDir:join(root,'agent'),runDir:join(root,'roam/deploy/runs')};
   const run = randomUUID(), target = site.machine, workerSha256 = hash('worker'), settings = hash('settings');
-  const home = {machine:target,role:'ordinary' as const,sessionId:randomUUID(),epoch:null,owner:{pid:11,birth:'saved'},build:presenceBuild(fixtureBuild)};
-  const other = {...home,sessionId:randomUUID(),owner:{pid:12,birth:'other'}};
+  const home = {machine:target,role:'ordinary' as const,sessionId:piSessionId(),epoch:null,owner:{pid:11,birth:'saved'},build:presenceBuild(fixtureBuild)};
+  const other = {...home,sessionId:piSessionId(),owner:{pid:12,birth:'other'}};
   const build = ['SPIDER_BUILD_ID=abcdef0@2026-01-01T00:00:00.000Z v1.0.0',`SPIDER_BUILD_COMMIT=abcdef0${'0'.repeat(33)}`];
   const spec = canonicalJson({version:2,run,hub:randomUUID(),machines:[target],workers:{[target]:workerSha256},settings:{[target]:settings},homes:[home,other],build});
   const specSha256 = hash(spec), input = {name:'spec.json',sha256:specSha256,bytes:spec.length};
@@ -177,7 +181,7 @@ test.each(['in flight','unknown','stale','early read','late read','foreign obser
 
 vi.mock('../../../subagents/src/process-identity',()=>({processStartTime:()=> 'current'}));
 vi.mock('../launcher',()=>({createExactLaunchAdapter:({hc}:{hc:{run(request:object):Promise<unknown>}})=>({
-  launch:()=>hc.run({argv:['pi'],env:{}}),
+  launch:({sessionId,file,cwd}:ExactSessionLaunchRequest)=>hc.run({sessionId,sessionFile:file,cwd,terminal:{},argv:['pi'],env:{}}),
 })}));
 async function restart(kind:'abort'|'trial'='abort') {
   const {site,home,other,run,settings,store,request} = fixture();
@@ -194,12 +198,29 @@ async function restart(kind:'abort'|'trial'='abort') {
   const pi = {path:join(cwd,'pi'),sha256:hash('pi')};
   writeFileSync(pi.path,'pi',{mode:0o700,flag:'wx'});
   const strict = kind==='trial'?'migration':'compatible';
+  const core = {coreId:'core',socket:join(cwd,'core.sock')};
+  const final = {session:id,leaf:'b',bytes:text.length,sha256:hash(text)};
+  let launchSha256: string | undefined;
+  if (strict === 'migration') {
+    const owner = {...home.owner,session:id,file,cwd,boot:'boot',address:'t1',created_ms:1};
+    const capture = await readTerminalLaunch(site,core,owner,{
+      get:async()=>({...owner,state:'live',holder:'worker',keep:true,argv:[pi.path,'--session',file],labels:{},restart_env:{}}),
+      holder:async()=>({pid:4,instance:'worker',birth:'holder'}),
+      process:async()=>({...home.owner,parent:4,pi:true,env:{}}),
+    });
+    mkdirSync(join(site.runDir,run),{recursive:true,mode:0o700});
+    launchSha256 = saveTerminalLaunch(site,run,capture,capture.sha256);
+  }
   const census = store(hash('stop'),'act','census-0123456789abcdef.json',{version:1,strictness:strict,unknown:0,unknownSessions:[],unknownWriters:[],
     homes:[{...home,owner:null}],turns:[{session:id,owner:home.owner,state:'stopped',boot:'boot'}],busy:[],details:[],auxiliaries:[],holders:[],tiedBrokers:[],
-    final:[{session:id,leaf:'b',bytes:text.length,sha256:hash(text)}],writers:{name:'writers.json',sha256:hash('writers'),bytes:2}});
-  const inputs:RestartInputs = {version:1,generation:0,sessions:[session],selection,census,pi,core:{coreId:'core',socket:join(cwd,'core.sock')},
+    final:[launchSha256 ? {...final,launchSha256} : final],writers:{name:'writers.json',sha256:hash('writers'),bytes:2}});
+  const inputs:RestartInputs = {version:1,generation:0,sessions:[session],selection,census,pi,core,
     expectedBuild:home.build,settingsSha256:settings,selectionSha256:restartSelectionSha256(id,selection),strict};
   const q = request('restart',3,inputs);
+  // The exact launcher normally publishes this before invoking the terminal.
+  if (strict === 'migration') await writeLaunchHandoff(join(site.root,'herdr'),{
+    version:1,operationId:q.action,sessionId:id,sessionFile:file,nonce:hash('nonce'),leaseToken:hash('lease'),
+  });
   const pin = {build:fixtureBuild,treeSha256:hash('original')};
   const proof:AbortProof = {kind,request:q,generation:0,boot:'boot',publication:'not-started',pin,observed:structuredClone(pin),affected:[id],unaffected:[other]};
   const authorize = createAbortAuthorizer(async()=>proof);

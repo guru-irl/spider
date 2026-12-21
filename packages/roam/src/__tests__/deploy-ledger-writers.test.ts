@@ -1,3 +1,4 @@
+import { piSessionId } from "./deploy-session-fixture";
 import {requireRecoveryCensus} from '../deploy-recovery-roster';
 import {recoveryCensus} from '../deploy-roster';
 import {claimIdLock} from '@spider/herdr/sessions/id-lock';
@@ -44,7 +45,7 @@ function fixture() {
   processRow(2, 'excluded');
   function owner(pid: number) {
     processRow(pid, 'owner');
-    const sessionId = `s${pid}` as SessionId, birth = `p${pid}`, identity = { pid, startIdentity: birth };
+    const sessionId = piSessionId(pid) as SessionId, birth = `p${pid}`, identity = { pid, startIdentity: birth };
     const home = { sessionId, owner: { pid, birth }, machine: site.machine, role: 'ordinary' as const, epoch: 1, build: 'build' };
     const session: Session = { home, uid, boot, core: 'core', terminal: `t${pid}`, cwd: '/work', file: `/sessions/${sessionId}`, kind: 'managed', launcher: 'herdr-pane', createdAt: 1, provider: 'p', model: 'm', thinking: 'off' };
     saved.push(session);
@@ -209,12 +210,12 @@ it('a complete stopped scan resolves only the inventory gap', async () => {
 it('attributes a shared listener to exactly its connected owners', async () => {
   const f = fixture(); f.owner(10); f.owner(11); f.owner(12); f.broker(12, 10);
   f.snap.unknown = 2; f.snap.unknownWriters = [{ kind: 'inventory-incomplete' }, { kind: 'broker', pid: 30, birth: 'p30' }];
-  expect(await f.scan()).toMatchObject({ unknown: 0, brokers: [{ pid: 30, birth: 'p30', clients: ['s10', 's12'] }] });
+  expect(await f.scan()).toMatchObject({ unknown: 0, brokers: [{ pid: 30, birth: 'p30', clients: [piSessionId(10), piSessionId(12)] }] });
 });
 
 it('requires a matching authoritative resident and local binding', async () => {
   const f = fixture(), session = f.owner(10); session.kind = 'resident'; session.home.epoch = null; f.evidence.homes = [];
-  f.evidence.residents.push({ session: 's10', machine: f.site.machine, root: '/work', file: '/sessions/s10' });
+  f.evidence.residents.push({ session: piSessionId(10), machine: f.site.machine, root: '/work', file: `/sessions/${piSessionId(10)}` });
   expect((await f.scan()).unknown).toBe(0);
   f.evidence.bindings = [];
   expect((await f.scan()).unknown).toBeGreaterThan(0);

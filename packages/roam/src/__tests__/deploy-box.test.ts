@@ -1,3 +1,4 @@
+import { piSessionId } from "./deploy-session-fixture";
 import { createHash } from "node:crypto";
 import { chmodSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -73,7 +74,7 @@ it("reopens approved publication materials at their authenticated same-run origi
   const manifest = encode({ version: 1, archiveSha256: one, entries: [] });
   const platforms = encode({ version: 1, archiveSha256: one, manifestSha256: hash(manifest), platforms: [] });
   const approval = encode({ version: 1, attempt: run, archiveSha256: one, manifestSha256: hash(manifest),
-    platformsSha256: hash(platforms), hub: site.machine, peers: [], controller: "controller" });
+    platformsSha256: hash(platforms), hub: site.machine, peers: [], controller: piSessionId(1) });
   const priorTree = encode({ version: 1, entries: [{ path: "package.json", kind: "file", sha256: one, mode: 0o600, exec: false }] });
   const jobs = [{ mode: "supervisor-v0", label: "spider-roam-supervisor-v0.service", definitionSha256: one,
     node: "/node", path: "/workspace", active: false, pid: null, birth: null }], roster = encode({ jobs });

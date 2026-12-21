@@ -1,3 +1,4 @@
+import { piSessionId } from "./deploy-session-fixture";
 import {createHash} from 'node:crypto';
 import {chmodSync,mkdtempSync,realpathSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
@@ -16,7 +17,7 @@ function fixture(form:'native'|'node'|'env'='native'){
   const binary=join(agentDir,form==='native'?'hc':'hc.mjs'),node=join(agentDir,'node');
   writeFileSync(binary,'client',{mode:0o755});writeFileSync(node,'node',{mode:0o755});
   const owner={pid:10,birth:'p10'};
-  const sessions=[{home:{machine:site.machine,sessionId:'owner',owner},boot,uid}] as Session[];
+  const sessions=[{home:{machine:site.machine,sessionId:piSessionId(1),owner},boot,uid}] as Session[];
   const input={sessions,jobs:[],herdr:{binary,node:{path:node,sha256:hash('node')}}};
   const exe=form==='native'?binary:node;
   const argv=[...(form==='native'?[binary]:[form==='env'?'node':node,binary]),'events','--json'];
@@ -37,14 +38,14 @@ it.each(['native','node','env'] as const)('pins the exact v14 %s events listener
   const f=fixture(form),{pins}=await f.capture();
   expect(pins).toHaveLength(2);
   const child=pins.find(p=>p.pid===11)?.child;
-  expect(child).toMatchObject({kind:'herdr-events',session:'owner',pid:11,birth:'p11',clientSha256:hash('client')});
+  expect(child).toMatchObject({kind:'herdr-events',session:piSessionId(1),pid:11,birth:'p11',clientSha256:hash('client')});
   const table=new Map([[10,{pid:10,parent:1}],[11,{pid:11,parent:10}]]);
-  const census=()=>identifyDescendants(f.site,new Map([[10,'owner']]),table,[child!],f.io.argv,f.io.probe);
+  const census=()=>identifyDescendants(f.site,new Map([[10,piSessionId(1)]]),table,[child!],f.io.argv,f.io.probe);
   await expect(census()).resolves.toMatchObject({saved:[child]});
   table.set(12,{pid:12,parent:10});table.get(11)!.parent=12;
   await expect(census()).rejects.toThrow('trial-child-ancestry');
   Object.assign(f.state,{pid:21,parent:20,ownerPid:20,ownerBirth:'p20'});
-  const recover=()=>recoverDescendants(f.site,pins,[{session:'owner',pid:20,birth:'p20'}],{brokerSha256:''},f.io);
+  const recover=()=>recoverDescendants(f.site,pins,[{session:piSessionId(1),pid:20,birth:'p20'}],{brokerSha256:''},f.io);
   expect((await recover()).find(pin=>pin.pid===21)?.child).toMatchObject({kind:'herdr-events',birth:'p21'});
   writeFileSync(f.binary,'another');
   await expect(recover()).rejects.toThrow();

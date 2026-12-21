@@ -8,6 +8,7 @@ import { withProcessLock } from "@spider/herdr/sessions/registry";
 import { inspectArchive, manifestInventorySha256, readBounded, sha256, validateManifestEntries } from "../../../scripts/release/deploy-manifest.mjs";
 import { releaseDigest } from "./ledger-upgrade";
 import { isMachineId } from "./machine-id";
+import { isSessionId } from "./session-id";
 import { recordParsedRelease } from "./release-record";
 import { syncStagingDirectory } from "./staging";
 import { isReleaseBuild } from "./fleet-record";
@@ -81,7 +82,7 @@ export async function readApproval(root: string, sha: string): Promise<Approval>
 export function parseApproval(raw: unknown, sha: string): Approval {
   if (!digest(sha) || !obj(raw) || !keys(raw, ["version", "attempt", "archiveSha256", "manifestSha256", "platformsSha256", "hub", "peers", "controller"]) ||
       raw.version !== 1 || !isMachineId(raw.attempt) || raw.archiveSha256 !== sha || !digest(raw.manifestSha256) ||
-      !digest(raw.platformsSha256) || !isMachineId(raw.hub) || !text(raw.controller) ||
+      !digest(raw.platformsSha256) || !isMachineId(raw.hub) || !isSessionId(raw.controller) ||
       !Array.isArray(raw.peers) || !raw.peers.every(peer => obj(peer) && keys(peer, ["uuid", "core"]) && isMachineId(peer.uuid) && peer.uuid !== raw.hub && typeof peer.core === "string" && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$/.test(peer.core)) ||
       new Set(raw.peers.map(peer => peer.uuid)).size !== raw.peers.length) throw new Error("approval-invalid");
   return raw as Approval;

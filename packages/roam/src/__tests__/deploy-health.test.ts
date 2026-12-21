@@ -1,3 +1,4 @@
+import { piSessionId } from "./deploy-session-fixture";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -19,7 +20,7 @@ function fixture() {
   const root = mkdtempSync(join(tmpdir(), "adoption-"));
   onTestFinished(() => { source.observe.mockReset(); source.bound.mockReset(); rmSync(root, { recursive: true, force: true }); });
   const site = { ...deployFakes().site, root, agentDir: root, runDir: join(root, "runs") };
-  const sessionId = "00000000-0000-4000-8000-000000000001", file = join(root, "session.jsonl");
+  const sessionId = piSessionId(1), file = join(root, "session.jsonl");
   const lines = [
     {type:"session",version:3,id:sessionId,timestamp:"2026-01-01T00:00:00.000Z",cwd:root},
     {type:"model_change",id:"a",parentId:null,timestamp:"2026-01-01T00:00:01.000Z",provider:"fixture",modelId:"router"},
@@ -168,7 +169,7 @@ function adoptionFixture() {
 }
 
 function addSecond(f:ReturnType<typeof adoptionFixture>, live:boolean) {
-  const sessionId = "00000000-0000-4000-8000-000000000009", action = "e".repeat(64), row = structuredClone(f.row);
+  const sessionId = piSessionId(9), action = "e".repeat(64), row = structuredClone(f.row);
   row.home = {...row.home,sessionId,owner:{pid:22,birth:"other-old"}}; row.terminal = "other-old-terminal"; row.file = join(f.site.root,"other.jsonl");
   writeFileSync(row.file,readFileSync(f.row.file,"utf8").replaceAll(f.row.home.sessionId,sessionId),{mode:0o600});
   f.snapshot.absent.push({pid:22,birth:"other-old"});
@@ -288,7 +289,7 @@ test("the controller cannot adopt before the other saved sessions", async () => 
   const f = adoptionFixture(), hub = {...f.site,role:"hub" as const};
   f.row.home.role = "controller";
   const other = structuredClone(f.row);
-  other.home = {...other.home,sessionId:"00000000-0000-4000-8000-000000000009",owner:{pid:12,birth:"other-old"},role:"ordinary"};
+  other.home = {...other.home,sessionId:piSessionId(9),owner:{pid:12,birth:"other-old"},role:"ordinary"};
   f.snapshot.absent.push({pid:12,birth:"other-old"});
   const bytes = Buffer.from(canonicalJson({sessions:[f.row,other],jobs:[],external:{name:"external.json",sha256:"d".repeat(64),bytes:0},writers:f.writers.artifact,busy:[]}));
   const ref = f.roster;
@@ -339,7 +340,7 @@ test("adoption act returns its census result artifact", async () => {
 test("compatible adoption records an unknown non-roster process without blocking", async () => {
   const f = adoptionFixture();
   f.snapshot.unknown = 1; f.snapshot.unknownWriters.push({kind:"inventory-incomplete"});
-  const extra = structuredClone(f.live); extra.presence.sessionId = "00000000-0000-4000-8000-000000000009";
+  const extra = structuredClone(f.live); extra.presence.sessionId = piSessionId(9);
   extra.presence.pid = 44; extra.presence.startIdentity = "unrelated-birth"; extra.process.pid = 44; extra.process.birth = "unrelated-birth";
   f.snapshot.rows.push(extra);
   const result = await f.observe();

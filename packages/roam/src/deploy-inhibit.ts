@@ -13,6 +13,7 @@ import { artifactPath, canonicalJson, strictFleetJson, type Artifact, type Site,
 import { hasServicePermit, readAdmission, readServicePermit, withDeployAdmission } from "./deploy-admission";
 import { maintenanceEnrolled } from "./maintenance";
 import { isMachineId } from "./machine-id";
+import { isSessionId } from "./session-id";
 import { createDeployManagerPorts, createManagerJobs, type Check, type Job, type ManagerCommandPorts } from "./maintenance-jobs";
 import type { ReplacementsRef } from "./deploy-replacements";
 export type { ReplacementsRef } from "./deploy-replacements";
@@ -93,7 +94,7 @@ export function terminalRestarters(core:string, snapshot:unknown, bindings:reado
   if (!Number.isSafeInteger(value.seq) || (value.seq as number) < 0 || value.channel !== null || !Array.isArray(value.terminals) || value.terminals.length > 4096) throw Error("terminal-unverified");
   const byAddress = new Map<string,TerminalBinding>();
   for (const binding of bindings) {
-    if (binding.session !== null && !uuid.test(binding.session) || !/^t[0-9]+$/.test(binding.address) || binding.core !== core || !Number.isSafeInteger(binding.createdAt) || binding.createdAt < 1 ||
+    if (binding.session !== null && !isSessionId(binding.session) || !/^t[0-9]+$/.test(binding.address) || binding.core !== core || !Number.isSafeInteger(binding.createdAt) || binding.createdAt < 1 ||
         !Number.isSafeInteger(binding.pid) || binding.pid < 1 || !shortText(binding.birth) || byAddress.has(binding.address)) throw Error("terminal-unverified");
     byAddress.set(binding.address,binding);
   }
@@ -112,7 +113,7 @@ export function terminalRestarters(core:string, snapshot:unknown, bindings:reado
     const binding = byAddress.get(address), labels = t.labels as Record<string,string>;
     if (!binding && (t.state !== "live" || !t.keep)) continue;
     const owned = !!binding && t.state === "live" && t.pid === binding.pid && t.created_ms === binding.createdAt && (binding.session === null || !labels["spider.session"] || labels["spider.session"] === binding.session);
-    const session = owned ? binding!.session : uuid.test(labels["spider.session"] ?? "") ? labels["spider.session"] : null;
+    const session = owned ? binding!.session : isSessionId(labels["spider.session"]) ? labels["spider.session"] : null;
     rows.push({id:address,label:address,kind:"terminal",definition:canonicalJson({address,argv:t.argv,cwd:t.cwd,createdAt:t.created_ms}),
       identity:canonicalJson({core,address,createdAt:t.created_ms}),owned,session,enabled:t.keep,loaded:true,active:t.state === "live",masked:false,
       queued:t.state === "live" && (t.pid === null || t.reason === "spawn_pending"),recovery:t.keep,pid:owned ? binding!.pid : null,birth:owned ? binding!.birth : null});
@@ -876,7 +877,7 @@ function validateInventory(site:Site, run:string, value:RestarterInventory):Rest
     if (!shortText(row.label) || !/^[A-Za-z0-9][A-Za-z0-9_.@:-]{0,254}$/.test(row.label) ||
         typeof row.definition !== "string" || row.definition.length > 65536 || row.definition.includes("\0") ||
         !shortText(row.identity) || typeof row.owned !== "boolean" || !row.owned && row.kind !== "terminal" ||
-        (row.kind === "terminal" ? row.session !== null && (typeof row.session !== "string" || !uuid.test(row.session)) : row.session !== null) ||
+        (row.kind === "terminal" ? row.session !== null && !isSessionId(row.session) : row.session !== null) ||
         ![row.enabled,row.loaded,row.active,row.masked,row.queued,row.recovery].every(item => typeof item === "boolean") ||
         (row.pid === null) !== (row.birth === null) || row.pid !== null && (!Number.isSafeInteger(row.pid) || row.pid < 1 || !shortText(row.birth))) throw Error("restarter-unverified");
     entries.push(row);

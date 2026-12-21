@@ -12,6 +12,7 @@ import { artifactPath, canonicalJson, parseSession, strictFleetJson, type Artifa
 import { privateBytes, privateDirectory, publishEvidence } from './fleet-observe';
 import type { Digest } from './fleet-record';
 import { isMachineId } from './machine-id';
+import { isSessionId } from './session-id';
 import { parseCutContext, parseScopeDocument, type RetainedCut, type TrialEvidence } from './deploy-cut-approval';
 
 export type RestorePorts = {
@@ -81,7 +82,7 @@ function approved(a:Approval,c:Cut) {
   check(validHelpers(c.helper,Object.keys(c.old)) && [c.scope,c.release,c.policy,c.helperManifestSha256,...Object.values(c.old)].every(digest));
   keys(a,'version attempt archiveSha256 manifestSha256 platformsSha256 hub peers controller');
   check(a.version===1 && isMachineId(a.attempt) && a.attempt===c.attempt && hash(encode(a))===c.approval);
-  check([a.archiveSha256,a.manifestSha256,a.platformsSha256].every(digest) && text(a.controller));
+  check([a.archiveSha256,a.manifestSha256,a.platformsSha256].every(digest) && isSessionId(a.controller));
   for (const p of a.peers) { keys(p,'uuid core'); check(text(p.core)); }
   const cohort = [a.hub,...a.peers.map(p=>p.uuid)];
   check(cohort.every(isMachineId) && (c.environment!=='live'||cohort.length===8));

@@ -29,6 +29,7 @@ import { readFleetRecordAny, type CompatibleSpec, type FleetRun } from "./fleet-
 import type { MigrationSpec, MigrationState } from "./fleet-migration";
 import { canonicalJson, strictFleetJson, type IO } from "./deploy-wire";
 import { isMachineId } from "./machine-id";
+import { isSessionId } from "./session-id";
 import { retirementCountsEligible } from "./deploy-retirement-inputs";
 
 export type DeployOperation = "trial"|"compatible"|"migration";
@@ -105,7 +106,7 @@ export function decisionApprovalText(scope:DecisionScope):string {
 
 /** Read only the chosen option from the named session; other options cannot grant authority. */
 export function readDeployDecision(db:Pick<Db,"prepare">,session:string,id:string,scope:DecisionScope):DecisionUse {
-  if (!isMachineId(session) || !/^D[1-9][0-9]*$/.test(id) || !Number.isSafeInteger(Number(id.slice(1)))) throw Error("decision-invalid");
+  if (!isSessionId(session) || !/^D[1-9][0-9]*$/.test(id) || !Number.isSafeInteger(Number(id.slice(1)))) throw Error("decision-invalid");
   const number = Number(id.slice(1));
   const row = db.prepare("SELECT state, revision, answer_seq, answered_at, options_json, answer_json FROM decisions WHERE session_id=? AND number=?")
     .get(session,number) as {state:unknown;revision:unknown;answer_seq:unknown;answered_at:unknown;options_json:unknown;answer_json:unknown}|undefined;
@@ -137,12 +138,12 @@ const approvalRecord:ReadFleetRecordAny=async directory=>{
 export async function saveDeployApproval(root:string,input:ApprovalInput,attempt:()=>string = randomUUID,
   ports:{readFleetRecordAny?:ReadFleetRecordAny} = {}):Promise<Approval> {
   if (!isAbsolute(root) || resolve(root) !== root || ![input.archiveSha256,input.releaseSha256,input.manifestSha256,input.platformsSha256].every(x=>/^[a-f0-9]{64}$/.test(x)) ||
-      !isMachineId(input.hub) || !isMachineId(input.controller) || !Array.isArray(input.peers) || input.peers.length + 1 !== input.cohort.length ||
+      !isMachineId(input.hub) || !isSessionId(input.controller) || !Array.isArray(input.peers) || input.peers.length + 1 !== input.cohort.length ||
       input.peers.some(p=>!isMachineId(p.uuid) || p.uuid === input.hub || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$/.test(p.core)) ||
       new Set(input.peers.map(p=>p.uuid)).size !== input.peers.length) throw Error("approval-invalid");
   const migration = migrationScope(input.operation,input.migration);
   decisionApprovalText({archivePrefix:input.archiveSha256.slice(0,12),releaseSha256:input.releaseSha256,operation:input.operation,cohort:input.cohort,migration:input.migration});
-  if (input.decision && (!isMachineId(input.decision.session) || !Number.isSafeInteger(input.decision.number) || input.decision.number < 1 ||
+  if (input.decision && (!isSessionId(input.decision.session) || !Number.isSafeInteger(input.decision.number) || input.decision.number < 1 ||
       !Number.isSafeInteger(input.decision.revision) || input.decision.revision < 1 || !Number.isSafeInteger(input.decision.answerSeq) || input.decision.answerSeq < 1 ||
       typeof input.decision.project !== "string" || !input.decision.project || input.decision.project.length > 4096 || /[\u0000-\u001f\u007f]/.test(input.decision.project))) throw Error("decision-invalid");
   for (const dir of [join(root,"roam"),join(root,"roam","deploy")]) privateDirectory(dir);
@@ -470,7 +471,7 @@ export type ApprovalPorts = {
 
 async function decisionFromStore(_root:string,id:string,scope:DecisionScope):Promise<DecisionUse & {project:string}> {
   const session = process.env.PI_SPIDER_TOP_SESSION_ID || process.env.PI_SPIDER_SESSION_ID || process.env.PI_SESSION_ID;
-  if (!session || !isMachineId(session)) throw Error("decision-session-unavailable");
+  if (!isSessionId(session)) throw Error("decision-session-unavailable");
   const project = resolveDecisionProject(process.cwd(),session,"read-only");
   if (project.catalogUnavailable) throw Error("decision-unavailable");
   const db = openProjectReadOnly(project);
@@ -509,7 +510,7 @@ async function interactiveApproval(candidate:ReleaseCandidate,scope:EnrolledScop
     const answer:DeployOperation = migration ? migration.mode === "trial" ? "trial" : "migration" : "compatible";
     if (migration) io.out(`Migration ledger-v15 mode ${migration.mode}\nScope ${migration.scopeSha256}\nContext ${migration.contextSha256}\nEnvironment ${migration.environment}\nWindow ${migration.window.start}-${migration.window.end}\n`);
     const controller = (await prompt.question("Controller session UUID: ")).trim();
-    if (!isMachineId(controller)) throw Error("approval-cancelled");
+    if (!isSessionId(controller)) throw Error("approval-cancelled");
     io.out(`Operation ${answer}; controller ${controller}; archive code ${release.archiveSha256.slice(0,12)}\n`);
     const code = (await prompt.question("Type the archive code to approve: ")).trim();
     if (code !== release.archiveSha256.slice(0,12)) throw Error("approval-cancelled");

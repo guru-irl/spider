@@ -1,3 +1,4 @@
+import { piSessionId } from "./deploy-session-fixture";
 import { spawnSync } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 import { createHash, randomUUID } from "node:crypto";
@@ -481,7 +482,7 @@ it("uses only the pinned synthetic core and its proven terminal registry", async
 });
 
 it("preserves a terminal keep bit without replacing or starting the pane", async () => {
-  const session = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+  const session = piSessionId();
   const terminal = {address:"t1",pid:123,labels:{"spider.session":session},state:"live",keep:true,created_ms:10,identity:"terminal",argv:["/bin/zsh"],cwd:"/home/fixture"};
   const binding = {session,address:"t1",core:"core-1",createdAt:10,pid:123,birth:"birth-123"};
   const client = {async snapshot() {return {seq:1,channel:null,terminals:[structuredClone(terminal)]};},async setKeep(address:string,keep:boolean) {
@@ -534,7 +535,7 @@ it("flushes the verified terminal registry and its directory", () => {
 });
 
 it("classifies a kept terminal from a proved identity binding", () => {
-  const session = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+  const session = piSessionId();
   const terminal = (address:string,pid:number,labels:Record<string,string>) => ({address,pid,labels,state:"live",keep:true,created_ms:10,identity:"terminal",argv:["/bin/zsh"],cwd:"/home/fixture"});
   const rows = terminalRestarters("core-1",{seq:5,channel:null,terminals:[terminal("t1",123,{"spider.session":session}),terminal("t1b",456,{}),terminal("t3",789,{})]},
     [{session,address:"t1",core:"core-1",createdAt:10,pid:123,birth:"birth-123"},{session:null,address:"t3",core:"core-1",createdAt:10,pid:789,birth:"birth-789"}]);
@@ -1060,7 +1061,7 @@ it.each(["invalid", "wrong-run", "stale", "normal", "closed"] as const)("holds r
 
 it.each(["services", "roster", "normal", "newer-pause", "unverified", "no-session"] as const)("terminal recovery follows the %s fence", async condition => {
   const f = restarterFixture();
-  const session = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+  const session = piSessionId();
   Object.assign(f.inventory.entries[0],{id:"terminal-1",label:"terminal-1",kind:"terminal",session:condition === "no-session" ? null : session});
   const prior = await f.apiControl.restarters(f.site,captureAt,"migration");
   await setAdmission(f.site.root,run,"closed");
@@ -1093,7 +1094,7 @@ it("restores the prior state of every known terminal without session membership"
 
 it("does not restore terminal recovery on an unenrolled site", async () => {
   const f = restarterFixture();
-  const session = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+  const session = piSessionId();
   Object.assign(f.inventory.entries[0],{id:"terminal-1",label:"terminal-1",kind:"terminal",session});
   const prior = await f.apiControl.restarters(f.site,captureAt,"migration");
   await setAdmission(f.site.root,run,"closed");
@@ -1267,7 +1268,7 @@ function compatible(platform:"darwin"|"linux" = "linux", present = true) {
   }
   const route = {socket:f.inventory.core.socket,coreId:"core-1"};
   const ports = createPlatformRestarterPorts(site,route,{manager,async boot(){return state.boot;},async owner(){return {label:`com.spider.deploy.${run}`,pid:42,birth:"birth"};},
-    terminals:{async roster(){return state.gone || state.moved || !present ? [] : [{address:state.address,createdAt:1,pid:92,birth:state.birth,session:run,ownerPid:93,ownerBirth:"pi"}];},
+    terminals:{async roster(){return state.gone || state.moved || !present ? [] : [{address:state.address,createdAt:1,pid:92,birth:state.birth,session:piSessionId(1),ownerPid:93,ownerBirth:"pi"}];},
       async snapshot(){hooks.snapshot();return state.gone || !present ? [] : [{address:state.address,createdAt:1,pid:92,live:true,holder:state.holder,keep:state.keep}];},
       async setKeep(address:string,keep:boolean) {
         const journal = JSON.parse(readFileSync(join(site.runDir,run,"b".repeat(64),"act","journal.json"),"utf8"));
@@ -1679,12 +1680,12 @@ async function paneFixture() {
   const pane={address:"t1",pid:123,created_ms:10,state:"live",keep:true,holder:"holder"};
   const save=(changes:Partial<typeof pane>={},pid=45)=>replaceFixtureFile(registry,JSON.stringify({next_id:2,terminals:{1:{...pane,...changes}},holder_pids:{holder:pid}}));
   save();
-  const owner={sessionId:run,generation:"1",name:null,cwd:site.root,sessionFile:join(site.root,"session.jsonl"),
+  const owner={sessionId:piSessionId(1),generation:"1",name:null,cwd:site.root,sessionFile:join(site.root,"session.jsonl"),
     terminal:{...route,terminalId:"1",address:pane.address,sessionNamespace:"test"}} as Owner;
   const processId={pid:pane.pid,startIdentity:"birth"};
   await createProcessPresence(root).record({...processId,kind:"top-level",sessionId:owner.sessionId,sessionName:null,sessionFile:owner.sessionFile,hcAddress:owner.terminal.address});
   await createTerminalRegistry(root).record({owner,recordedAt:1,coreStartedAt:1,environment:{agentDirectory:site.agentDir,extensionArguments:[]}});
-  const held=await claimIdLock(root,run,processId,async()=>({kind:"absent"}),{bootId:async()=>"boot"});
+  const held=await claimIdLock(root,owner.sessionId,processId,async()=>({kind:"absent"}),{bootId:async()=>"boot"});
   onTestFinished(()=>held.release());
   const spy=vi.spyOn(local,"probeLocalProcess").mockResolvedValue({kind:"live",startIdentity:"birth",pi:true});
   onTestFinished(()=>spy.mockRestore());
@@ -1705,7 +1706,7 @@ async function paneFixture() {
 
 it("pinned panes prove the roster against the ID lock boot and live holder",async()=>{
   const {ports,state}=await paneFixture();
-  expect(await ports.roster()).toEqual([{address:"t1",pid:123,birth:"birth",session:run,createdAt:10,ownerPid:123,ownerBirth:"birth"}]);
+  expect(await ports.roster()).toEqual([{address:"t1",pid:123,birth:"birth",session:piSessionId(1),createdAt:10,ownerPid:123,ownerBirth:"birth"}]);
   state.boot="other"; await expect(ports.roster()).rejects.toThrow("terminal-unverified");
   state.boot="boot"; state.attached=false; await expect(ports.roster()).rejects.toThrow("terminal-unverified");
 });
@@ -1848,7 +1849,7 @@ it("holds normal restoration when admission belongs to another run",async()=>{
 
 it("holds strict terminal restoration when normal admission names another run",async()=>{
   const f=restarterFixture();
-  Object.assign(f.inventory.entries[0],{id:"terminal-1",label:"terminal-1",kind:"terminal",session:run});
+  Object.assign(f.inventory.entries[0],{id:"terminal-1",label:"terminal-1",kind:"terminal",session:piSessionId(1)});
   const prior=await f.apiControl.restarters(f.site,captureAt,"migration");
   await setAdmission(f.site.root,run,"closed");
   const journal=await inhibitFixture(f,prior,f.slotFor("b"));

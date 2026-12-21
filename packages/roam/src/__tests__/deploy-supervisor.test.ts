@@ -1,3 +1,4 @@
+import { piSessionId } from "./deploy-session-fixture";
 import {readTerminalLaunch,saveTerminalLaunch} from '../deploy-terminal-record';
 import { createServer } from 'node:net';
 import { createHash } from 'node:crypto';
@@ -50,7 +51,7 @@ it('sends only the launch-file path to the pinned core without putting it in arg
   });
   onTestFinished(async () => { await new Promise<void>(done => server.close(() => done())); rmSync(root, {recursive:true,force:true}); });
   server.listen(socket); await once(server, 'listening'); chmodSync(socket, 0o600);
-  const request:PiSpawnRequest = {sessionId:'fixture' as SessionId,sessionFile:'/fixture/session',cwd:'/fixture/cwd with spaces',
+  const request:PiSpawnRequest = {sessionId:piSessionId() as SessionId,sessionFile:'/fixture/session',cwd:'/fixture/cwd with spaces',
     environment:{agentDirectory:'/fixture/agent',extensionArguments:[]},argv:['/fixture/pi','--session','/fixture/session'],
     env:{SPIDER_DEPLOY_LAUNCH_FILE:launchFile,OTHER:'not forwarded'},terminal:{background:true,noNotify:true,outliveParent:true,parent:null,labels:{'spider.session':'fixture'}}};
   expect(await deployCoreRun({socket,coreId:'fixture-core'},request)).toEqual({terminal:'t12'});
@@ -81,7 +82,7 @@ it('refuses a label write if the addressed terminal or its placement was replace
 
 it('requires a unique saved roster, exact selection and a pinned census reference', () => {
   const machine = deployFakes().site.machine;
-  const session = {home:{sessionId:'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',machine,epoch:null,owner:{pid:3,birth:'old-birth'},role:'router',build:'old-build'},
+  const session = {home:{sessionId:piSessionId(1),machine,epoch:null,owner:{pid:3,birth:'old-birth'},role:'router',build:'old-build'},
     kind:'resident',launcher:'herdr-shell-child',uid:100,createdAt:1,boot:'boot-1',core:'core-1',terminal:'t1',cwd:'/work space',file:'/work space/session.jsonl',
     provider:'virtual',model:'router/model',thinking:'high'};
   const selection = {provider:'virtual',model:'router/model',thinking:'high'};
@@ -94,7 +95,7 @@ it('requires a unique saved roster, exact selection and a pinned census referenc
   expect(parseRestartInputs({...inputs,sessions:[placed]}).sessions[0]).toEqual(placed);
   expect(() => parseRestartInputs({...inputs,sessions:[{...placed,placement:{space:'space-1',tab:'tab-2',other:'bad'}}]})).toThrow();
   expect(() => parseRestartInputs({...inputs,sessions:[{...placed,placement:{space:'space-1',tab:'bad\nlabel'}}]})).toThrow();
-  const other = {...session,home:{...session.home,sessionId:'dddddddd-dddd-4ddd-8ddd-dddddddddddd'},core:'another-core'};
+  const other = {...session,home:{...session.home,sessionId:piSessionId(2)},core:'another-core'};
   expect(parseRestartInputs({...inputs,sessions:[session,other]}).sessions).toHaveLength(2);
   expect(() => parseRestartInputs({...inputs,sessions:[session,session]})).toThrow();
   expect(() => parseRestartInputs({...inputs,selection:{...selection,model:'other'}})).toThrow();
@@ -105,7 +106,7 @@ it('requires a unique saved roster, exact selection and a pinned census referenc
 it('holds if the stopped transcript leaf changes, even when its model remains the same', () => {
   const root = mkdtempSync(join(tmpdir(),'d18-')); onTestFinished(() => rmSync(root,{recursive:true,force:true}));
   const cwd = join(root,'work space'); mkdirSync(cwd,{mode:0o700});
-  const file = join(cwd,'session.jsonl'), id = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const file = join(cwd,'session.jsonl'), id = piSessionId(1);
   const rows = [
     {type:'session',version:3,id,cwd,timestamp:'2026-01-01T00:00:00.000Z'},
     {type:'model_change',id:'a',parentId:null,provider:'virtual',modelId:'router/model',timestamp:'2026-01-01T00:00:01.000Z'},
@@ -135,7 +136,7 @@ it('holds if the stopped transcript leaf changes, even when its model remains th
 it('accepts only the digest-bound post-stop census with every saved owner absent', () => {
   const root = mkdtempSync(join(tmpdir(),'d18-')); onTestFinished(() => rmSync(root,{recursive:true,force:true}));
   const site = {...deployFakes().site,root,agentDir:root,runDir:join(root,'runs')};
-  const run = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', action = 'a'.repeat(64), id = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const run = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', action = 'a'.repeat(64), id = piSessionId(1);
   const dir = join(site.runDir,run,action,'act'); mkdirSync(dir,{recursive:true,mode:0o700});
   const session = {home:{sessionId:id,machine:site.machine,epoch:null,owner:{pid:3,birth:'old'},role:'router' as const,build:'old'},
     kind:'resident' as const,launcher:'herdr-shell-child' as const,uid:process.getuid!(),createdAt:1,boot:'boot',core:'core',terminal:'t1',cwd:root,file:join(root,'session.jsonl'),provider:'virtual',model:'router',thinking:'high' as const};
@@ -151,7 +152,7 @@ it('accepts only the digest-bound post-stop census with every saved owner absent
 });
 
 it('accepts only a bound new owner with matching live router selection', () => {
-  const machine = deployFakes().site.machine, sessionId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const machine = deployFakes().site.machine, sessionId = piSessionId(1);
   const run = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', action = 'a'.repeat(64), uid = process.getuid!();
   const build = {sha:'abcdef0',builtAt:'2026-01-01T00:00:00.000Z',version:'1.0.0',dirty:false};
   const buildLabel = 'abcdef0@2026-01-01T00:00:00.000Z v1.0.0';
@@ -182,7 +183,7 @@ it.each(['success','unplaced','legacy','trial-migration-success','apply-migratio
     try { await childWork.catch(() => {}); await childLock?.release(); }
     finally { identity.mockRestore(); rmSync(root,{recursive:true,force:true}); }
   });
-  const run = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', id = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const run = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', id = piSessionId(1);
   const site = {...deployFakes().site,root,agentDir:join(root,'agent'),runDir:join(root,'roam','deploy','runs')};
   mkdirSync(join(root,'roam'),{mode:0o700}); writeFileSync(join(root,'roam','config.json'),'{}',{mode:0o600});
   mkdirSync(site.agentDir,{mode:0o700}); const cwd = join(root,'work space'); mkdirSync(cwd,{mode:0o700});
@@ -199,8 +200,8 @@ it.each(['success','unplaced','legacy','trial-migration-success','apply-migratio
   const build = {sha:'abcdef0',builtAt:'2026-01-01T00:00:00.000Z',version:'1.0.0',dirty:false};
   const buildLabel = 'abcdef0@2026-01-01T00:00:00.000Z v1.0.0';
   const home = {sessionId:id,machine:site.machine,epoch:null,owner:old,role:'router' as const,build:isMigration?buildLabel:'old-build'};
-  const unchanged={...home,sessionId:'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',owner:{pid:52,birth:'unchanged-birth'},role:'ordinary' as const};
-  const otherStopped={...home,sessionId:'ffffffff-ffff-4fff-8fff-ffffffffffff',owner:{pid:53,birth:'other-old'},role:'ordinary' as const};
+  const unchanged={...home,sessionId:piSessionId(3),owner:{pid:52,birth:'unchanged-birth'},role:'ordinary' as const};
+  const otherStopped={...home,sessionId:piSessionId(4),owner:{pid:53,birth:'other-old'},role:'ordinary' as const};
   const saved = {home,kind:'resident' as const,launcher:'herdr-shell-child' as const,uid:process.getuid!(),createdAt:1,boot:'boot',core:'core',terminal:'t1',cwd,file,...selection,
     ...(scenario === 'legacy' ? {} : {placement:scenario === 'unplaced' ? {space:null,tab:null} : {space:'space-1',tab:'tab-2'}})};
   const otherSaved={...saved,home:otherStopped,terminal:'t3',file:join(cwd,'other.jsonl')};
@@ -397,7 +398,7 @@ it.each(['success','unplaced','legacy','trial-migration-success','apply-migratio
 
 it('revalidates a live-only captured selection against the pinned transcript leaf', () => {
   const root = mkdtempSync(join(tmpdir(),'d18-')); onTestFinished(()=>rmSync(root,{recursive:true,force:true}));
-  const id = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', file = join(root,'session.jsonl');
+  const id = piSessionId(1), file = join(root,'session.jsonl');
   const rows = [{type:'session',version:3,id,cwd:root,timestamp:'2026-01-01T00:00:00.000Z'},
     {type:'message',id:'leaf',parentId:null,timestamp:'2026-01-01T00:00:01.000Z',message:{role:'assistant',provider:'physical',model:'physical',content:[],timestamp:1}}];
   const bytes = Buffer.from(rows.map(row=>JSON.stringify(row)).join('\n')+'\n'); writeFileSync(file,bytes,{mode:0o600});

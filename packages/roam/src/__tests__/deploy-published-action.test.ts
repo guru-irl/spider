@@ -1,9 +1,10 @@
+import { piSessionId } from "./deploy-session-fixture";
 import {expect,test} from 'vitest';
 import {publishedAction,publishedLaunch} from '../deploy-published-action';
 import type {MigrationState} from '../fleet-migration';
 import type {Request} from '../deploy-wire';
 
-const machine='box',session='session',action='a'.repeat(64);
+const machine='box',session=piSessionId(),action='a'.repeat(64);
 function fixture(){
   const spec={run:'run',machines:[machine],workers:{box:'worker'},cut:{mode:'apply',window:{start:1,end:500}}};
   const q={step:'restart',verb:'restart',target:machine,run:spec.run,workerSha256:'worker',specSha256:'spec',role:'act',revision:21,

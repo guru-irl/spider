@@ -1,3 +1,4 @@
+import { piSessionId } from "./deploy-session-fixture";
 import {once} from 'node:events';
 import {chmodSync,existsSync,mkdirSync,mkdtempSync,realpathSync,rmSync,writeFileSync} from 'node:fs';
 import {createServer} from 'node:net';
@@ -31,7 +32,7 @@ async function fixture(){
   });
   onTestFinished(async()=>{if(server.listening)await new Promise<void>(resolve=>server.close(()=>resolve()));rmSync(agentDir,{recursive:true,force:true});});
   server.listen(socket);await once(server,'listening');chmodSync(socket,0o600);
-  const executable=sha('node'),host={session:'test',pid:40,birth:'pi-birth'};
+  const executable=sha('node'),host={session:piSessionId(),pid:40,birth:'pi-birth'};
   const pins=[{role:'broker' as const,pid:50,birth:'old',boot,uid,path:node,executable,argvSha256:sha(canonicalJson([node,script]))}];
   const os={async argv(){return [node,options.script];},async table(){return `40 1 40 ${uid} pi\n${pid} 1 ${pid} ${uid} ${node} ${options.script}`;},
     async probe(id:number){return id===50?null:{...owner,birth:id===40?host.birth:options.birth,path:node,executable};},

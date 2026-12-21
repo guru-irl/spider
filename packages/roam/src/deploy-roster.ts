@@ -1,3 +1,4 @@
+import { isSessionId } from "./session-id";
 import { userDataDirectory, userDataFile } from "./user-data-integrity";
 import { isThinkingLevel } from "@spider/db-core/thinking";
 import { createHash, randomBytes } from "node:crypto";
@@ -254,7 +255,7 @@ function pins(site:Site, saved:Roster, at:ActionLocation, strict:CensusStrictnes
   for (const raw of value.sessions) {
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) invalid();
     const pin = raw as Pin;
-    if (Object.keys(raw).sort().join(",") !== "bytes,executable,leaf,session,sha256,terminalBirth,terminalPid" || typeof pin.session !== "string" || !pin.session ||
+    if (Object.keys(raw).sort().join(",") !== "bytes,executable,leaf,session,sha256,terminalBirth,terminalPid" || !isSessionId(pin.session) ||
       typeof pin.leaf !== "string" || !pin.leaf || !Number.isSafeInteger(pin.bytes) || pin.bytes <= 0 || !/^[a-f0-9]{64}$/.test(pin.sha256) ||
       !Number.isSafeInteger(pin.terminalPid) || pin.terminalPid <= 0 || typeof pin.terminalBirth !== "string" || !pin.terminalBirth || typeof pin.executable !== "string" || !isAbsolute(pin.executable) || resolve(pin.executable) !== pin.executable || result.has(pin.session)) invalid();
     result.set(pin.session,pin);
@@ -285,7 +286,7 @@ async function collect(site:Site, external:Artifact, from:ActionLocation, at:Act
   for (const row of snapshot.rows) {
     const {presence,lock,process:owner,terminal,home} = row;
     if (presence.kind !== "top-level" || presence.mode !== "tui" || presence.extensionArguments.length !== 0) invalid();
-    if (!presence.sessionId || seen.has(presence.sessionId) || !presence.sessionFile || !lock || !terminal || !home ||
+    if (!isSessionId(presence.sessionId) || seen.has(presence.sessionId) || !presence.sessionFile || !lock || !terminal || !home ||
       lock.bootId !== snapshot.boot || lock.pendingOperationId !== null || lock.identity.pid !== presence.pid || lock.identity.startIdentity !== presence.startIdentity ||
       owner.kind !== "live" || !owner.pi || owner.uid !== snapshot.uid || owner.pid !== presence.pid || owner.birth !== presence.startIdentity || !isAbsolute(owner.executable) || resolve(owner.executable) !== owner.executable ||
       home.sessionId !== presence.sessionId || home.machine !== site.machine || home.owner?.pid !== presence.pid || home.owner.birth !== presence.startIdentity ||
@@ -335,7 +336,7 @@ async function collect(site:Site, external:Artifact, from:ActionLocation, at:Act
 
 export async function captureRoster(site:Site, external:Artifact, from:ActionLocation, at:ActionLocation, controller:string|null, strict:CensusStrictness):Promise<CapturedRoster> {
   checkStrictness(strict);
-  if (site.role === "hub" ? typeof controller !== "string" || !controller : controller !== null) invalid();
+  if (site.role === "hub" ? !isSessionId(controller) : controller !== null) invalid();
   return collect(site,external,from,at,strict,undefined,undefined,controller);
 }
 

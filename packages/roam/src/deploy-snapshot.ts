@@ -31,6 +31,7 @@ import { readObservedHome, terminalPlacement } from "./deploy-processes";
 import { readLocalRoamIdentity } from "./local-identity";
 import { privateBytes } from "./fleet-observe";
 import { isMachineId } from "./machine-id";
+import { isSessionId } from "./session-id";
 import type { Home } from "./fleet-record";
 import { artifactPath, snapshotAction, parseSnapshot, parseReceipt, type WireReceipt, canonicalJson, strictFleetJson, type Site, type SnapshotRequest, type Job } from "./deploy-wire";
 
@@ -166,7 +167,7 @@ export async function captureSnapshot(site:Site,q:Pick<SnapshotRequest,"core"|"c
   for (const record of records) {
     if (record.kind!=="top-level") continue;
     const id=record.sessionId, file=record.sessionFile;
-    if (!isMachineId(id) || !record.build || record.build.dirty || !file || record.mode!=="tui" || record.extensionArguments.length ||
+    if (!isSessionId(id) || !record.build || record.build.dirty || !file || record.mode!=="tui" || record.extensionArguments.length ||
         sessions.some(s=>s.home.sessionId===id) || snapshotBirth(record.pid)!==record.startIdentity ||
         locks.filter(l=>l.sessionId===id && l.bootId===boot && l.identity.pid===record.pid && l.identity.startIdentity===record.startIdentity).length!==1) throw Error("snapshot-owner");
     const matches=mappings.filter(m=>m.owner.sessionId===id && m.owner.terminal.address===record.hcAddress);

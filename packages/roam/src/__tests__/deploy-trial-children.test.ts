@@ -1,3 +1,4 @@
+import { piSessionId } from "./deploy-session-fixture";
 import {expect,it} from 'vitest';
 import * as authority from '../deploy-trial-authority';
 import {mkdtempSync,realpathSync,rmSync,writeFileSync} from 'node:fs';
@@ -21,9 +22,9 @@ it('propagates an inventory-free journal hold before settlement',async()=>{
 
 it('rejects unpinned descendants, reparenting and changed argv without persisting extra arguments',async()=>{
   const {site}=deployFakes();
-  const owners=new Map([[10,'first']]);
+  const owners=new Map([[10,piSessionId(1)]]);
   const table=new Map([[10,{pid:10,parent:1}],[11,{pid:11,parent:10}],[12,{pid:12,parent:11}]]);
-  const pins=[11,12].map(pid=>({session:'first',pid,birth:`born-${pid}`,kind:'subagent' as const,argv0:'/bin/pi',argvPrefix:['--mode','json','-p']}));
+  const pins=[11,12].map(pid=>({session:piSessionId(1),pid,birth:`born-${pid}`,kind:'subagent' as const,argv0:'/bin/pi',argvPrefix:['--mode','json','-p']}));
   const argv=async()=>['/bin/pi','--mode','json','-p','not retained'];
   const probe=async(pid:number)=>({birth:`born-${pid}`});
   const scan=()=>identifyDescendants(site,owners,table,pins,argv,probe);
@@ -53,9 +54,9 @@ it('matches an enrolled MCP child against the same agent configuration and birth
   onTestFinished(()=>rmSync(agentDir,{recursive:true,force:true}));
   const site={...deployFakes().site,agentDir};
   writeFileSync(join(agentDir,'mcp.json'),JSON.stringify({mcpServers:{search:{command:'tool',args:['--stdio']}}}));
-  const observed={pid:11,birth:'first',session:'one',argv:['tool','--stdio']};
+  const observed={pid:11,birth:'first',session:piSessionId(1),argv:['tool','--stdio']};
   const pin=configuredMcpChild(observed,agentDir)!;
-  const scan=(argv:string[],birth='first')=>identifyDescendants(site,new Map([[10,'one']]),new Map([[11,{pid:11,parent:10}]]),[pin],async()=>argv,async()=>({birth}));
+  const scan=(argv:string[],birth='first')=>identifyDescendants(site,new Map([[10,piSessionId(1)]]),new Map([[11,{pid:11,parent:10}]]),[pin],async()=>argv,async()=>({birth}));
   await expect(scan(decodeProcessArguments('darwin',Buffer.from('tool --stdio\n')))).resolves.toMatchObject({saved:[pin]});
   await expect(scan(['tool','--unknown'])).rejects.toThrow('child-identity');
   await expect(scan(observed.argv,'second')).rejects.toThrow('child-identity');

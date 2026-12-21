@@ -1,3 +1,4 @@
+import { piSessionId } from "./deploy-session-fixture";
 import {helperPins} from './deploy-helper-fixture';
 import { createHash, randomUUID } from "node:crypto";
 import { syncBuiltinESMExports } from "node:module";
@@ -64,7 +65,7 @@ async function fleet(count = 1, durable = false) {
   onTestFinished(() => rmSync(root, { recursive: true, force: true }));
   if (!durable) skipFixtureFlushes(root);
   const id = randomUUID(), machines: FleetSpec["machines"] = Array.from({ length: count }, () => randomUUID()), hub = machines[0];
-  const homes: Home[] = [hub, ...machines].map((machine, i) => ({ machine, sessionId: randomUUID(), epoch: 1, role: i ? "ordinary" : "controller", build: "old", owner: { pid: i + 1, birth: "old" } }));
+  const homes: Home[] = [hub, ...machines].map((machine, i) => ({ machine, sessionId: piSessionId(), epoch: 1, role: i ? "ordinary" : "controller", build: "old", owner: { pid: i + 1, birth: "old" } }));
   const spec: FleetSpec = {
     version: 2, run: id, hub, archiveSha256: d, ...workerPins(id, Object.fromEntries(machines.map(m => [m, d]))), rosterSha256: d, drainBudgetMs: 120000,
     readyAt: Date.now() - 700000, releaseSha256: d, schema: 1, runtime: "node", build: fixtureBuild, machines, homes, scopeSha256: d, authoritySha256: d, settings: Object.fromEntries(machines.map(m => [m, d]))

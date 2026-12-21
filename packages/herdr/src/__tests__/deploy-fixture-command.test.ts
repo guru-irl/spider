@@ -1,3 +1,4 @@
+import {piSessionId} from '../../../roam/src/__tests__/deploy-session-fixture.js';
 import {fixtureApproval} from '../../e2e/fixtures/roam-deploy-approval.js';
 import {createHash,randomUUID} from 'node:crypto';
 import {execFileSync} from 'node:child_process';
@@ -23,7 +24,8 @@ it('records an authenticated background action from the fixture run slot',()=>{
 });
 
 it('requires an explicit fixture decision rather than a Linux approval terminal',()=>{
-  const session=randomUUID(),args=['--approve','/candidate.tar'];
+  const session=piSessionId(),args=['--approve','/candidate.tar'];
+  expect(()=>fixtureApproval(args,{session:session.replace('-7','-5'),id:'D7'})).toThrow('decision');
   expect(()=>fixtureApproval(args,undefined)).toThrow('decision');
   expect(fixtureApproval(args,{session,id:'D7'})).toEqual({args:[...args,'--decision','D7'],session});
   expect(()=>fixtureApproval([...args,'--decision','D8'],{session,id:'D7'})).toThrow('decision');

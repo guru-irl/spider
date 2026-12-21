@@ -1,3 +1,4 @@
+import { isSessionId } from './session-id';
 import type {RetainedCut} from './deploy-cut-approval';
 import {readSpent,requireLaunchable,spentDigest,type SpentApproval} from './deploy-spent';
 import { trustedDirectory } from "./trusted-directory";
@@ -167,7 +168,7 @@ function validInput(input:unknown):input is Start {
       !keys(a,["version","attempt","archiveSha256","manifestSha256","platformsSha256","hub","peers","controller"]) ||
       ![r.archiveSha256,r.releaseSha256,r.lockSha256,a.archiveSha256,a.manifestSha256,a.platformsSha256].every(digest) ||
       a.version !== 1 || !uuid(a.attempt) || !uuid(a.hub) || r.archiveSha256 !== a.archiveSha256 ||
-      !uint(r.readyAt) || !uint(r.schema) || !isReleaseBuild(r.build) || !text(r.pi) || !text(a.controller) || !Array.isArray(a.peers) || a.peers.length > 255) return false;
+      !uint(r.readyAt) || !uint(r.schema) || !isReleaseBuild(r.build) || !text(r.pi) || !isSessionId(a.controller) || !Array.isArray(a.peers) || a.peers.length > 255) return false;
   const seen = new Set<string>();
   for (const peer of a.peers) {
     if (!object(peer) || !keys(peer,["uuid","core"]) || !uuid(peer.uuid) || peer.uuid === a.hub || seen.has(peer.uuid) ||

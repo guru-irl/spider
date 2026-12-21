@@ -1,3 +1,4 @@
+import { piSessionId } from "./deploy-session-fixture";
 import {syncBuiltinESMExports} from 'node:module';
 import childProcess,{spawnSync} from 'node:child_process';
 import {dirname,delimiter,join,resolve} from 'node:path';
@@ -15,7 +16,7 @@ function fixture(){
   mkdirSync(agentDir,{mode:0o700});
   onTestFinished(()=>rmSync(root,{recursive:true,force:true}));
   const file=join(agentDir,'session.jsonl'),site={...deployFakes().site,agentDir,root};
-  const sessionId='00000000-0000-4000-8000-000000000001';
+  const sessionId=piSessionId(1);
   const session:Session={home:{sessionId,machine:site.machine,epoch:null,owner:{pid:9999,birth:'before'},role:'ordinary',build:null},
     kind:'resident',launcher:'herdr-pane',uid:process.getuid!(),createdAt:1,boot:'boot',core:'core',terminal:'t1',cwd:root,file,
     provider:'local-test',model:'fixture-model',thinking:'off'};

@@ -1,3 +1,4 @@
+import { piSessionId } from "./deploy-session-fixture";
 import { createHash, randomBytes } from 'node:crypto';
 import { bindLaunch, consumeLaunch, grantLaunch, setAdmission } from '../deploy-admission';
 import { createSessionLeases } from '@spider/herdr/sessions/lease';
@@ -29,7 +30,7 @@ async function fixture(withTerminal = false, leaseMode?: 'switch'|'bookkeeping'|
   const presence=createProcessPresence(herdr);
   for(const path of [join(root,'spider.db'),join(root,'roam/journal.db')])writeFileSync(path,'not opened',{mode:0o600});
   async function enroll(pid:number) {
-    const sessionId=`00000000-0000-4000-8000-0000000000${pid}` as SessionId, file=join(agentSessions,`${pid}.jsonl`);
+    const sessionId=piSessionId(pid) as SessionId, file=join(agentSessions,`${pid}.jsonl`);
     const birth=`birth-${pid}`, identity={pid,startIdentity:birth};
     writeFileSync(file,'transcript',{mode:0o600});
     const lock=await claimIdLock(herdr,leaseMode==='other session' && pid===11?'different':sessionId,identity,async()=>({kind:'absent'}),{bootId:async()=>leaseMode==='wrong boot'?'other':boot});

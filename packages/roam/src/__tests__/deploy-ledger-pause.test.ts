@@ -1,3 +1,4 @@
+import { piSessionId } from "./deploy-session-fixture";
 import {helperPins} from './deploy-helper-fixture';
 import {inertNotice} from '../deploy-legacy-shim';
 import { createHash } from 'node:crypto';
@@ -63,7 +64,7 @@ function fleet(size = 1, { empty = false, scriptedPeers = false } = {}) {
     clock.advance(i * 500000);
     const owner = { pid: 32 + i, birth: 'pi' };
     const row: Session = {
-      home: { sessionId: id(30 + i), machine, owner, epoch: 1, role: i === 7 ? 'controller' : 'ordinary', build: 'old' },
+      home: { sessionId: piSessionId(30 + i), machine, owner, epoch: 1, role: i === 7 ? 'controller' : 'ordinary', build: 'old' },
       boot: clock.boot, uid: process.getuid!(), terminal: 'pane', core: 'core', createdAt: 1, launcher: 'herdr-shell-child',
       cwd: '/work', file: '/session', kind: 'managed', provider: 'p', model: 'm', thinking: 'low',
     };
@@ -510,8 +511,8 @@ it('holds if the configured MCP command changes after the pause', async () => {
 });
 
 it('identifies only the pinned argv prefix, PID, birth and source-derived kind', () => {
-  const broker:KnownPiChild = {session:id(30),pid:107,birth:'birth',kind:'broker',argv0:'/usr/bin/node',argvPrefix:['/opt/spider/dist/intercom/broker.mjs']};
-  const actual = {session:id(30),pid:107,birth:'birth',argv:['/usr/bin/node','/opt/spider/dist/intercom/broker.mjs']};
+  const broker:KnownPiChild = {session:piSessionId(30),pid:107,birth:'birth',kind:'broker',argv0:'/usr/bin/node',argvPrefix:['/opt/spider/dist/intercom/broker.mjs']};
+  const actual = {session:piSessionId(30),pid:107,birth:'birth',argv:['/usr/bin/node','/opt/spider/dist/intercom/broker.mjs']};
   expect(identifyPiChild(actual,broker)).toEqual(broker);
   expect(identifyPiChild({...actual,birth:'reused'},broker)).toBeNull();
   expect(identifyPiChild({...actual,argv:['/usr/bin/node','/opt/other/broker.mjs']},broker)).toBeNull();
@@ -975,21 +976,21 @@ ${body}
 
 
 it.each(['idle','busy','unverified'])('stops the quiesce owner first when its probe is %s',async kind=>{
-  const x=await applyFleet('apply',[id(31)]),site=x.one.site;
+  const x=await applyFleet('apply',[piSessionId(31)]),site=x.one.site;
   const local=x.ports.local!,authorize=local.authorize,path=join(site.agentDir,'first-probe');
   const script=`#!/bin/sh\nexit ${kind==='idle'?0:kind==='busy'?75:2}\n`;
   writeFileSync(path,script,{mode:0o700});
-  const probe={session:id(31),command:{path,argv:[],sha256:digest(script)},timeoutMs:5000,deferMs:20000,maxDefers:2};
+  const probe={session:piSessionId(31),command:{path,argv:[],sha256:digest(script)},timeoutMs:5000,deferMs:20000,maxDefers:2};
   local.authorize=async(...args)=>({...await authorize(...args),quiesce:[probe]});
   await x.pauseSite();
   const state=x.getCurrent(),homes=x.rows.map(row=>row.home);
-  expect(migrationActions(state,homes,state.lastAt).map(a=>a.session)).toEqual([id(31)]);
+  expect(migrationActions(state,homes,state.lastAt).map(a=>a.session)).toEqual([piSessionId(31)]);
   const q=x.stop(1),result=x.bind().stop.act(site,q);
   if(kind==='idle'){
     x.completeStop(q,(await result).sha256);
     expect(x.f.signals).toEqual([33]);
     const next=x.getCurrent();
-    expect(migrationActions(next,[homes[0],{...homes[1],owner:null}],next.lastAt).map(a=>a.session)).toEqual([id(30)]);
+    expect(migrationActions(next,[homes[0],{...homes[1],owner:null}],next.lastAt).map(a=>a.session)).toEqual([piSessionId(30)]);
   }else{
     await expect(result).rejects.toThrow(kind==='busy'?'owner-busy':'owner-quiesce-unverified');
     expect(x.f.signals).toEqual([]);

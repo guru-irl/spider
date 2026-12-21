@@ -1,3 +1,4 @@
+import { piSessionId } from "./deploy-session-fixture";
 import {helperPins} from './deploy-helper-fixture';
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync, existsSync } from "node:fs";
@@ -62,7 +63,7 @@ test.each([false,true])("selected binding passes approval, retireStep and replay
   if(disposable) expect(selected.counts).toMatchObject({disposable:2,tables:{projects:1,session_bindings:1}});
   const machines=[machine,...Array.from({length:7},(_,i)=>`00000000-0000-4000-8000-${String(i+1).padStart(12,"0")}`)],
     digest="a".repeat(64),workers=Object.fromEntries(machines.map(id=>[id,digest])), window={start:1,end:Number.MAX_SAFE_INTEGER};
-  const scope:Scope={machines:machines.map((id,i)=>({id,core:`core-${i}`,build:digest})),controller:machine,router:machine,command:digest,successor:null,
+  const scope:Scope={machines:machines.map((id,i)=>({id,core:`core-${i}`,build:digest})),controller:piSessionId(1),router:piSessionId(2),command:digest,successor:null,
     helperManifestSha256:'a'.repeat(64),helper:helperPins(machines,digest),policy:digest,release:digest,environment:"isolated",limits:Object.fromEntries(machines.map(id=>[id,{partBytes:1234,planBytes:5678}])),
     retire:{[machine]:{...extra,expectSha256:selected.expectSha256!,protectSha256:selected.protectSha256,counts:selected.counts}}};
   const described=describeCutScope(scope,window),scopeFile=join(f.root,"scope.json");writeFileSync(scopeFile,canonicalJson(scope),{mode:0o600});
@@ -128,7 +129,7 @@ test("holds when a selected binding becomes live after approval",async()=>{
     protectFile=join(f.root,"roam/deploy/cut-inputs",`${result.protectSha256}.txt`);
   const machines=[machine,...Array.from({length:7},(_,i)=>`00000000-0000-4000-8000-${String(i+1).padStart(12,"0")}`)], digest="a".repeat(64),
     window={start:1,end:Number.MAX_SAFE_INTEGER};
-  const scope:Scope={machines:machines.map((id,i)=>({id,core:`core-${i}`,build:digest})),controller:machine,router:machine,command:digest,successor:null,
+  const scope:Scope={machines:machines.map((id,i)=>({id,core:`core-${i}`,build:digest})),controller:piSessionId(1),router:piSessionId(2),command:digest,successor:null,
     helperManifestSha256:'a'.repeat(64),helper:helperPins(machines,digest),policy:digest,release:digest,environment:"isolated",limits:Object.fromEntries(machines.map(id=>[id,{partBytes:1234,planBytes:5678}])),
     retire:{[machine]:{expectSha256:result.expectSha256!,protectSha256:result.protectSha256,counts:result.counts}}};
   const described=describeCutScope(scope,window),file=join(f.root,"scope.json");writeFileSync(file,canonicalJson(scope),{mode:0o600});

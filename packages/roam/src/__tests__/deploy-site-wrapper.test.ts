@@ -1,3 +1,4 @@
+import { piSessionId } from "./deploy-session-fixture";
 import {createHash,randomBytes,randomUUID} from 'node:crypto';
 import {mkdirSync,mkdtempSync,readFileSync,realpathSync,rmSync,writeFileSync} from 'node:fs';
 import {join,resolve} from 'node:path';
@@ -25,7 +26,7 @@ it('requires the exact release-approved wrapper bytes',()=>{
   expect(()=>approvedWrapper(root,manifest,hash(manifest))).toThrow('legacy-wrapper-mismatch');
 });
 it('loads the prior extension only through the pinned built helper and a one-use file',async()=>{
-  const root=fixture(),run=randomUUID(),action='d'.repeat(64),session=randomUUID(),key=randomBytes(32);
+  const root=fixture(),run=randomUUID(),action='d'.repeat(64),session=piSessionId(),key=randomBytes(32);
   mkdirSync(join(root,'roam/deploy/runs',run,action,'act'),{recursive:true,mode:0o700});
   writeFileSync(join(root,'roam/config.json'),'{}',{mode:0o600});
   await setAdmission(root,run,'roster');
@@ -48,10 +49,10 @@ it('loads the prior extension only through the pinned built helper and a one-use
   await setAdmission(root,run,'normal');
   expect(readBoundLaunch(root,action)).toBeNull();
   expect(await completedBinding(root,run,0,session,action)).toMatchObject({pid:child.pid,permit:{action}});
-  await expect(completedBinding(root,run,0,randomUUID(),action)).rejects.toThrow('trial-binding-mismatch');
+  await expect(completedBinding(root,run,0,piSessionId(),action)).rejects.toThrow('trial-binding-mismatch');
 });
 it('binds the exact child before loading and refuses a recreated launch file',async()=>{
-  const root=fixture(),run=randomUUID(),action='a'.repeat(64),session=randomUUID(),secret=randomBytes(32);
+  const root=fixture(),run=randomUUID(),action='a'.repeat(64),session=piSessionId(),secret=randomBytes(32);
   mkdirSync(join(root,'roam/deploy/runs',run,action,'act'),{recursive:true,mode:0o700});
   writeFileSync(join(root,'roam/config.json'),'{}',{mode:0o600});
   await setAdmission(root,run,'roster');

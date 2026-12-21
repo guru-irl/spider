@@ -1,3 +1,4 @@
+import { piSessionId } from "./deploy-session-fixture";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -29,7 +30,7 @@ function fixture() {
     return {artifact:{name,bytes:bytes.length,sha256:createHash("sha256").update(bytes).digest("hex")},from};
   }
   const external=save("external.json",{strictness:"compatible"});
-  const owner={pid:42,birth:"pi-birth"}, session=randomUUID();
+  const owner={pid:42,birth:"pi-birth"}, session=piSessionId();
   const writers=save("writers.json",{strictness:"compatible",sessions:[{session,terminalPid:10,terminalBirth:"shell"}]});
   const row:Session={home:{machine:site.machine,sessionId:session,epoch:null,role:"ordinary",build:"old",owner},kind:"resident",
     launcher:"herdr-shell-child",uid:10,createdAt:10,boot:f.clock.boot,core:"core",terminal:"term",cwd:"/work",file:"/log",

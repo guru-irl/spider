@@ -1,3 +1,4 @@
+import { isSessionId } from './session-id';
 import {macLaunchRoot} from './deploy-mac-pointer';
 import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
@@ -48,7 +49,7 @@ function ref(v:unknown):v is Reference {
     typeof v.from.slot === "string" && /^(?:in|inputs|act|observe-[a-f0-9]{32})$/.test(v.from.slot);
 }
 function validHome(v:unknown):v is Home {
-  return object(v) && keys(v,"sessionId machine epoch owner role build") && typeof v.sessionId === "string" && /^[a-f0-9-]{36}$/.test(v.sessionId) &&
+  return object(v) && keys(v,"sessionId machine epoch owner role build") && isSessionId(v.sessionId) &&
     typeof v.machine === "string" && /^[a-f0-9-]{36}$/.test(v.machine) && (v.epoch === null || uint(v.epoch)) &&
     object(v.owner) && keys(v.owner,"pid birth") && uint(v.owner.pid) && v.owner.pid > 0 && typeof v.owner.birth === "string" && !!v.owner.birth &&
     (v.role === "ordinary" || v.role === "router" || v.role === "controller") && (v.build === null || typeof v.build === "string" && !!v.build);

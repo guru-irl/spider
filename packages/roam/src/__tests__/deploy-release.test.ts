@@ -1,3 +1,4 @@
+import { piSessionId } from "./deploy-session-fixture";
 import { checkLoaderCapabilities, loaderProofFor } from "../deploy-loader-capability";
 import { inertNotice } from "../deploy-legacy-shim";
 import { parseDeployPolicy } from "../deploy-ledger-policy";
@@ -64,7 +65,7 @@ function approve(root: string, tgz: string, archiveSha: string) {
   writeFileSync(join(dir, `${archiveSha}.json`), JSON.stringify({ version: 1, attempt: "00000000-0000-4000-8000-000000000003", archiveSha256: archiveSha,
     manifestSha256: digest(readFileSync(`${tgz}.deploy.json`)), platformsSha256: digest(platforms),
     hub: "00000000-0000-4000-8000-000000000001", peers: [{ uuid: "00000000-0000-4000-8000-000000000002", core: "core-2" }],
-    controller: "session-1",
+    controller: piSessionId(1),
   }), { mode: 0o600 });
 }
 async function attempt(tgz: string, root: string): Promise<string> {
@@ -121,7 +122,7 @@ it("accepts the minimal approval and preserves its pinned scope", async () => {
   const path = join(root, "roam", "deploy", "approvals", `${archiveSha}.json`);
   const approval = { version: 1, attempt: "00000000-0000-4000-8000-000000000003", archiveSha256: archiveSha,
     manifestSha256: digest(readFileSync(`${tgz}.deploy.json`)), platformsSha256: "a".repeat(64),
-    hub: "00000000-0000-4000-8000-000000000001", peers: [{ uuid: "00000000-0000-4000-8000-000000000002", core: "core.example:42" }], controller: "session-1" };
+    hub: "00000000-0000-4000-8000-000000000001", peers: [{ uuid: "00000000-0000-4000-8000-000000000002", core: "core.example:42" }], controller: piSessionId(1) };
   writeFileSync(path, JSON.stringify(approval), { mode: 0o600 });
   expect(await readApproval(root, archiveSha)).toEqual(approval);
 });
@@ -548,13 +549,13 @@ it.each(["complete","missing shim","missing channel","missing launch","unlisted 
     ...(scenario==='unlisted Mac reference' && !i ? {legacy:{treeSha256:'1'.repeat(64),version:'1.0.0',nodeVersion:'v22.0.0',
       nodeSha256:'1'.repeat(64),entrySha256:'1'.repeat(64)}}:{}),
     platform:i?"linux":"darwin",arch:i?"x64":"arm64",nodePath:"/node",native:nativeFixture(!i),reserveBytes:1024,
-    ...(scenario!=="missing launch" || i!==7 ? {launches:i<2?[{session:id,sha256:digest(Buffer.from(id)),router:i===1}]:[]} : {}),
+    ...(scenario!=="missing launch" || i!==7 ? {launches:i<2?[{session:piSessionId(i),sha256:digest(Buffer.from(id)),router:i===1}]:[]} : {}),
     ...(scenario!=="missing shim" || i!==7 ? {shim:{path:join(root,"extensions/spider.ts"),sha256:digest(Buffer.from(id))}} : {}),
     roots:{approved:[root],transcripts:[],formerWriters:[],state:[]},restarters:i<2 && scenario!=="missing channel"?
       {channels:{...restarters.channels,keep:[{id:`pane-${i}`,owner:501,definitionSha256:digest(Buffer.from(id)),action:"inhibit"}]}}:restarters,
     managers:[{kind:i?"systemd":"launchd",id:i?"spider-roam-supervisor.service":"com.spider.roam.hub",owner:501,route:{coreId:core,socket:"/fixture/socket"}}],
   }]))}));
-  const scope={machines,controller:hub,router:peers[0].uuid,command:"2".repeat(64),successor:null,policy:digest(policy),
+  const scope={machines,controller:piSessionId(0),router:piSessionId(1),command:"2".repeat(64),successor:null,policy:digest(policy),
     release:release.releaseSha256,helperManifestSha256:"3".repeat(64),helper:helperPins(machines.map(m=>m.id),"4".repeat(64)),environment:"isolated" as const,
     limits:Object.fromEntries(machines.map(({id})=>[id,{partBytes:1234,planBytes:5678}]))};
   const window={start:0,end:Number.MAX_SAFE_INTEGER};
@@ -562,7 +563,7 @@ it.each(["complete","missing shim","missing channel","missing launch","unlisted 
   const migration={scopeSha256,contextSha256,environment,window,mode:"trial" as const};
   const source=join(root,"scope.json");writeFileSync(source,canonicalJson(scope),{mode:0o600});
   saveCutInput(root,source,migration);
-  const approval=await saveDeployApproval(root,{hub,peers,controller:hub,operation:"trial",migration,cohort:machines.map(m=>m.core),
+  const approval=await saveDeployApproval(root,{hub,peers,controller:piSessionId(0),operation:"trial",migration,cohort:machines.map(m=>m.core),
     archiveSha256:archive,manifestSha256:digest(manifest),releaseSha256:release.releaseSha256,platformsSha256:digest(readFileSync(`${tgz}.deploy.platforms.json`))});
   const used=join(base,"approval-attempts",`${approval.attempt}.json`);
   function run(reason:string|RegExp) {

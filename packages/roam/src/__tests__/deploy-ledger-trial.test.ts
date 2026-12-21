@@ -1,3 +1,4 @@
+import { piSessionId } from "./deploy-session-fixture";
 import {nativeFixture} from './deploy-native-fixture';
 import {scopePolicy} from '../deploy-hub-enrollment';
 import {helperPins} from './deploy-helper-fixture';
@@ -55,7 +56,7 @@ function fixture(environment:'live'|'isolated'='live', count=8) {
   });
   const old = Object.fromEntries(sites.map(machine=>[machine,hash(machine)]));
   const roster:Session[] = sites.map((machine,i)=>({
-    home:{machine,sessionId:id(i+20),epoch:3,role:i?'ordinary':'controller',owner:{pid:71,birth:'old'},build:`abc1234@2025-05-01T00:00:00.000Z v1.2.${i}`},
+    home:{machine,sessionId:piSessionId(i+20),epoch:3,role:i?'ordinary':'controller',owner:{pid:71,birth:'old'},build:`abc1234@2025-05-01T00:00:00.000Z v1.2.${i}`},
     kind:'managed',launcher:'herdr-pane',uid:1,createdAt:100,boot:'boot-1',core:`core${i}`,terminal:`old${i}`,
     cwd:'/work',file:`/private/${i}.jsonl`,provider:'p',model:'m',thinking:'high',
   }));
@@ -472,8 +473,8 @@ test('eight-site journal replays stops, settlement, backup and lost restore repl
 test('replay stops probes in policy order, preserves ordinary order and waits for peers before the controller',()=>{
   const f=fixture(),{sites,cut}=f.driver,{spec:initial}=f.driver.run;
   const [controller,peer]=initial.homes;
-  const homes=[controller,...[31,32,33,34].map(pid=>({...peer,machine:initial.hub,sessionId:id(pid),owner:{pid,birth:'old'}})),peer];
-  const spec:MigrationSpec={...initial,version:3,cut,homes,quiesceFirst:[id(34),id(32)],
+  const homes=[controller,...[31,32,33,34].map(pid=>({...peer,machine:initial.hub,sessionId:piSessionId(pid),owner:{pid,birth:'old'}})),peer];
+  const spec:MigrationSpec={...initial,version:3,cut,homes,quiesceFirst:[piSessionId(34),piSessionId(32)],
     cutPin:{attempt:cut.attempt,sha256:digest(cut),bytes:bytes(cut).length},generations:Object.fromEntries(sites.map(m=>[m,2]))};
   const ports:MigrationPorts={actionId:(...args)=>digest(args),verify:()=>true,beforeIntent:async()=>true};
   const journal=trialJournal(spec,ports);journal.pause();
@@ -490,7 +491,7 @@ test('replay stops probes in policy order, preserves ordinary order and waits fo
     journal.add({kind:'success',...effect,digest:spec.releaseSha256});
     observed.find(h=>h.sessionId===session)!.owner=null;
   }
-  for(const n of [34,32,31,33])stop(id(n));
+  for(const n of [34,32,31,33])stop(piSessionId(n));
   expect(actions().map(a=>a.session)).toEqual([peer.sessionId]);
   stop(peer.sessionId);
   expect(actions().map(a=>a.session)).toEqual([controller.sessionId]);
@@ -510,7 +511,7 @@ test('approved eight-site trial settles a lost child reply and restores once thr
     managers:[{kind:i?'systemd':'launchd',id:i?'spider-roam-supervisor-v0.service':'com.spider.roam.hub-v0',owner:501,route:{coreId:roster[i].core,socket:'/fixture/core.sock'}}]}]))};
   const policyFile=join(root,'roam/deploy/cut-inputs',`${digest(policy)}.json`);
   mkdirSync(dirname(policyFile),{mode:0o700,recursive:true});writeFileSync(policyFile,bytes(policy),{mode:0o600});
-  const scope={machines:sites.map((id,i)=>({id,core:roster[i].core,build:cut.old[id]})),controller,router:id(31),command:hash('command'),
+  const scope={machines:sites.map((id,i)=>({id,core:roster[i].core,build:cut.old[id]})),controller,router:piSessionId(31),command:hash('command'),
     successor:null,helperManifestSha256:cut.helperManifestSha256,helper:cut.helper,policy:digest(policy),release:cut.release,environment:cut.environment,
     limits:Object.fromEntries(sites.map(m=>[m,{partBytes:1000,planBytes:2000}])),
     retire:{[hub]:{expectSha256:digest(entries),protectSha256:hash(protect),counts}}};

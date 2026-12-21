@@ -171,7 +171,8 @@ policy.
 ## Lockfile and local state
 
 - Use the pnpm version pinned in `package.json`. `pnpm-workspace.yaml` declares the local packages, overrides and permitted native builds. The hoisted linker keeps the root dependency paths used by the test harness and release checks. The hard-link import method shares files between installs and the store on the same volume. Do not edit files under `node_modules` in place.
-- Commit `pnpm-lock.yaml` with SHA-512 integrity and no registry URLs. Use `workspace:*` for local dependencies. Run `pnpm run check:lockfile` after installing. It checks the lock and tracked `.npmrc` files offline. The lockfile workflow can generate an update without changing your checkout.
+- Commit `pnpm-lock.yaml` with SHA-512 integrity and no registry URLs. Use `workspace:*` between packages. At the root, use the exact local version (`workspace:0.0.0`) so parallel workspace lookups do not reorder dependencies in the packed manifest.
+- Keep the generated `package-lock.json` and npm overrides for release and native dependency packaging. Run `pnpm run check:lockfile` after installing. It checks tracked `.npmrc` files, public tarball URLs, package versions, SHA-512 digests and dependency edges offline. Update both locks together. Do not run npm install in the pnpm checkout.
 - Never commit `.spider/` databases, scratch files, logs, local config, or `.pi-subagents/` files. Read your diff and stage only the files you mean to commit.
 
 ## Pull requests

@@ -48,46 +48,46 @@ importers:
         specifier: 1.63.0
         version: 1.63.0
       '@spider/context':
-        specifier: workspace:*
+        specifier: workspace:0.0.0
         version: link:packages/context
       '@spider/db-core':
-        specifier: workspace:*
+        specifier: workspace:0.0.0
         version: link:packages/db-core
       '@spider/herdr':
-        specifier: workspace:*
+        specifier: workspace:0.0.0
         version: link:packages/herdr
       '@spider/host':
-        specifier: workspace:*
+        specifier: workspace:0.0.0
         version: link:packages/host
       '@spider/intercom':
-        specifier: workspace:*
+        specifier: workspace:0.0.0
         version: link:packages/intercom
       '@spider/ledger':
-        specifier: workspace:*
+        specifier: workspace:0.0.0
         version: link:packages/ledger
       '@spider/memory':
-        specifier: workspace:*
+        specifier: workspace:0.0.0
         version: link:packages/memory
       '@spider/models':
-        specifier: workspace:*
+        specifier: workspace:0.0.0
         version: link:packages/models
       '@spider/organism':
-        specifier: workspace:*
+        specifier: workspace:0.0.0
         version: link:packages/organism
       '@spider/pstack':
-        specifier: workspace:*
+        specifier: workspace:0.0.0
         version: link:packages/pstack
       '@spider/roam':
-        specifier: workspace:*
+        specifier: workspace:0.0.0
         version: link:packages/roam
       '@spider/subagents':
-        specifier: workspace:*
+        specifier: workspace:0.0.0
         version: link:packages/subagents
       '@spider/superpowers':
-        specifier: workspace:*
+        specifier: workspace:0.0.0
         version: link:packages/superpowers
       '@spider/ui':
-        specifier: workspace:*
+        specifier: workspace:0.0.0
         version: link:packages/ui
       '@types/better-sqlite3':
         specifier: ^7.6.13

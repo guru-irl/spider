@@ -6,7 +6,7 @@ import { basename, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { cachedBuild, privateCacheBase, runFingerprint, stampedBuild, workspaceFingerprint, writeBuildStamp } from './test-bundle-cache.mjs';
 
-const sourcePaths = ['packages', 'scripts', 'package.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', '.gitignore', 'tsconfig.json', 'tsconfig.base.json',
+const sourcePaths = ['packages', 'scripts', 'package.json', 'package-lock.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml', '.gitignore', 'tsconfig.json', 'tsconfig.base.json',
   'vitest.config.ts', 'vitest.setup.ts', 'vitest.herdr-global-setup.ts', 'vite.config.mjs', 'vite.dashboard.config.mjs',
   'vite.herdr.config.mjs', 'vite.intercom.config.mjs', 'vite.roam.config.mjs'];
 const fingerprintMemo = new Map();

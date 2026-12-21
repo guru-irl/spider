@@ -47,6 +47,7 @@ jobs:
         with:
           node-version: '22.23.4'
       - uses: pnpm/action-setup@v4
+        if: steps.inputs.outputs.root == 'true'
       - uses: actions/setup-node@v4
         if: steps.inputs.outputs.root == 'true'
         with:
@@ -124,7 +125,7 @@ jobs:
       - name: Install SQLite CLI
         run: command -v sqlite3 || (sudo apt-get update && sudo apt-get install -y sqlite3)
 
-      # npm ci runs prepare, which builds the package.
+      # pnpm install runs prepare, which builds the package.
       - name: Install
         run: pnpm install --frozen-lockfile
 
@@ -132,10 +133,9 @@ jobs:
         run: |
           mkdir -p "$PWD/.spider/scratch/packaging"
           export TMPDIR="$PWD/.spider/scratch/tmp"
-          export npm_config_foreground_scripts=false npm_config_pack_destination="$PWD/.spider/scratch/packaging"
-          npm pack --json --ignore-scripts | node -e "require('./scripts/check-package-files.cjs')"
-          TARBALL=$(node -e "process.stdout.write(JSON.parse(require('node:fs').readFileSync('.spider/scratch/packaging/pack.json', 'utf8'))[0].filename)")
-          node scripts/assert-bundle.mjs --package ".spider/scratch/packaging/$TARBALL" --commit "$(git rev-parse --short HEAD)"
+          pnpm pack --pack-destination "$PWD/.spider/scratch/packaging" --config.ignore-scripts=true --json | node -e "require('./scripts/check-package-files.cjs')"
+          TARBALL=$(node -e "process.stdout.write(JSON.parse(require('node:fs').readFileSync('.spider/scratch/packaging/pack.json', 'utf8')).filename)")
+          node scripts/assert-bundle.mjs --package "$TARBALL" --commit "$(git rev-parse --short HEAD)"
 
       - name: Remove runner runtime directory
         run: |

@@ -151,6 +151,7 @@ export async function packDeploy(root) {
     let output;
     const mask = process.umask(0o077);
     try {
+      // npm pack preserves the exact source package.json required by sourceInventory.
       output = execFileSync('npm', ['pack', '--json', '--ignore-scripts', '--pack-destination', work],
         { cwd: source, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, env: { ...process.env, NODE_OPTIONS: '', TMPDIR: work,
           npm_config_cache: join(work, 'npm-cache'), npm_config_update_notifier: 'false', npm_config_foreground_scripts: 'false' } });
@@ -162,7 +163,7 @@ export async function packDeploy(root) {
     preparePackedFile(tgz);
     const archive = readBounded(tgz, 256 * 1024 * 1024);
     checkLegacyTools(inspectArchive(archive).files);
-    checkPackageFiles(source, work, output);
+    checkPackageFiles(source, work, JSON.stringify(result[0]));
     symlinkSync(join(source, 'node_modules'), join(work, 'node_modules'), 'dir');
     execFileSync(process.execPath, ['-e', 'process.umask(0o077);import(process.argv[1])',
       pathToFileURL(join(source, 'scripts/assert-bundle.mjs')).href, '--package', tgz, '--commit', commit],

@@ -54,9 +54,6 @@ jobs:
       - name: Install
         run: pnpm install --frozen-lockfile
 
-      - name: Check lockfile integrity and Herdr workspace
-        run: pnpm run check:lockfile
-
       - name: Verify bundle shape
         run: node scripts/assert-bundle.mjs
 
@@ -66,6 +63,9 @@ jobs:
           pnpm pack --pack-destination "$PWD/.spider/scratch/packaging" --config.ignore-scripts=true --json | node -e "require('./scripts/check-package-files.cjs')"
           TARBALL=$(node -e "process.stdout.write(JSON.parse(require('node:fs').readFileSync('.spider/scratch/packaging/pack.json', 'utf8')).filename)")
           node scripts/assert-bundle.mjs --package "$TARBALL" --commit "$(git rev-parse --short HEAD)"
+
+      - name: Check lockfile integrity and Herdr workspace
+        run: pnpm run check:lockfile
 
       - name: Check named test inputs
         run: |

@@ -53,9 +53,8 @@ async function assertUnlinkedBoxSession(suite: Suite, hub: Machine, box: Machine
   await writeFile(file, JSON.stringify({ type: 'session', version: 3, id, cwd }) + '\n', { mode: 0o600, flag: 'wx' });
   const replies = { 'box-local-first': 'ordinary local reply', 'box-local-second': 'another ordinary local reply' };
   await writeScript(suite.pi.scriptPath, { story: suite.story, scripts: { ...values,
-    ...Object.fromEntries(Object.entries(replies).map(([key, reply]) => [key, key === 'box-local-first'
-      ? [tool('box-local-index', { action: 'index', source: 'fixture', content: 'ordinary box session' }), ...parentTurns(text(reply))]
-      : parentTurns(text(reply))])),
+    ...Object.fromEntries(Object.entries(replies).map(([key, reply]) => [key, parentTurns(text(reply))])),
+    'box-local-index': parentTurns(tool('box-local-index', { action: 'index', source: 'fixture', content: 'ordinary box session' })),
   } });
   // Use RPC to count the actual UI notifications, not the terminal redraws.
   // Unlike launchMachinePi, this launch must not link the fresh folder.
@@ -74,6 +73,15 @@ async function assertUnlinkedBoxSession(suite: Suite, hub: Machine, box: Machine
         return answer >= 0 && rows.slice(answer + 1).some(row => row.type === 'agent_settled');
       }, limit, { reconcileMs: 250 });
     }
+    expect(openDbReadOnly(join(cwd, '.spider', 'project.db'))).toBeUndefined();
+    const assertNotVisible = async () => {
+      const move = await suite.invoke(process.execPath, [suite.packed.roamCli, 'roam', 'relocate', id, 'mac', '--json'], hub.env);
+      expect(move.exitCode, move.stderr).toBe(1);
+      expect(JSON.parse(move.stdout)).toMatchObject({ ok: false, refusal: { code: 'session-not-found' } });
+    };
+    await assertNotVisible();
+    await pi.rpc({ type: 'prompt', message: mark('box-local-index') }, deadline(60_000));
+    expect(await pi.toolResult('box-local-index', deadline(60_000))).toMatchObject({ isError: false });
     const notices = pi.records().filter(row => row.type === 'extension_ui_request' && row.method === 'notify' &&
       String(row.message).includes('participant-store-mapping-failed'));
     await suite.evidence('R11-unlinked-box.json', { sessionId: id, notices });
@@ -89,9 +97,7 @@ async function assertUnlinkedBoxSession(suite: Suite, hub: Machine, box: Machine
       expect(project.prepare('SELECT 1 FROM sessions WHERE id=?').get(id)).toBeDefined();
       expect(project.prepare('SELECT 1 FROM roam_sessions WHERE session_id=?').get(id)).toBeUndefined();
     } finally { project?.close(); catalog?.close(); }
-    const move = await suite.invoke(process.execPath, [suite.packed.roamCli, 'roam', 'relocate', id, 'mac', '--json'], hub.env);
-    expect(move.exitCode, move.stderr).toBe(1);
-    expect(JSON.parse(move.stdout)).toMatchObject({ ok: false, refusal: { code: 'session-not-found' } });
+    await assertNotVisible();
   } finally { await pi.close(); }
 }
 

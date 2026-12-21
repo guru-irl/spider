@@ -3,7 +3,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { connect, createServer } from 'node:net';
-import { copyFile, cp, lstat, mkdir, readFile, readlink, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, cp, lstat, mkdir, readFile, readlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { expect, vi } from 'vitest';
@@ -23,6 +23,7 @@ import { captureWriters, checkWriterSnapshot } from '../../../roam/src/deploy-wr
 import { parseSession, type Site } from '../../../roam/src/deploy-wire.js';
 import { observeBrokerFeatures } from '../../../roam/src/intercom-helper.js';
 import { runHc } from '../harness/hc.js';
+import { readObserved } from '../harness/pi.js';
 import type { OwnedProcess } from '../harness/processes.js';
 import { identityAlive } from '../harness/resources.js';
 import type { Suite } from '../harness/suite.js';
@@ -78,11 +79,21 @@ export async function startBox(suite: Suite, packages: BoxPackages): Promise<{ b
   // A new, idle Pi has no persisted leaf. Resume a real offline turn so the
   // snapshot reader can verify the session header, model and thinking level.
   const cwd = await suite.projectInHome(core.env.HOME, ['project']);
-  const file = suite.ownPath(join(agent, 'sessions', `${randomUUID()}.jsonl`));
-  const seed = await suite.invoke(suite.pi.launcher, ['-p', '--session', file, '[[e2e:seed]]'], env, cwd);
+  // stageMachine creates sessions as 0700. Match the permissions of Pi's
+  // default tree inside this private agent directory, including new files.
+  const sessions = suite.ownPath(join(agent, 'sessions'));
+  await chmod(sessions, 0o755);
+  const seedEnv = { ...env };
+  delete seedEnv.PI_CODING_AGENT_SESSION_DIR;
+  const seed = await suite.invoke(suite.pi.launcher, ['-p', '[[e2e:seed]]'], seedEnv, cwd);
   expect(seed.exitCode, seed.stderr).toBe(0);
   expect(seed.stdout).toContain('recorded');
-  expect((await lstat(file)).mode & 0o777).toBe(0o600);
+  const recorded = (await readObserved(suite.pi.observerDir)).find(row => row.type === 'session_start' && row.cwd === cwd);
+  if (typeof recorded?.sessionFile !== 'string') throw Error('missing persisted session');
+  const file = suite.ownPath(recorded.sessionFile);
+  expect(dirname(dirname(file))).toBe(sessions);
+  expect((await lstat(dirname(file))).mode & 0o777).toBe(0o755);
+  expect((await lstat(file)).mode & 0o777).toBe(0o644);
   const terminal = await startResident(suite, { ...machine, hc: suite.cores!.wrapper, home: core.env.HOME }, { cwd, file });
   return { box: { machine, site, pkg, loader, loaderSha256: sha(source), terminal, broker }, hub };
 }

@@ -195,7 +195,7 @@ it("journal trial requires its providers and cannot run in apply mode",async()=>
   const missingList=new Map(providers);missingList.delete('db:list');
   expect(()=>bindJournalTrial({...ports,providers:missingList})).toThrow('trial-bindings-unavailable');
   const migration=bindJournalTrial(ports), driver={...f.driver,cut:{...f.driver.cut,mode:'apply' as const}} as import('../deploy-driver').Driver;
-  await expect(migration.prepare(driver)).rejects.toThrow('trial-only');
+  await expect(migration.prepare(driver)).rejects.toThrow('migration-mode-mismatch');
   await expect(migration.convert(driver,{} as Pin['ref'])).rejects.toThrow('trial-only');
 });
 

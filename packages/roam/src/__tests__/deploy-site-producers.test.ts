@@ -4,6 +4,7 @@ import {fixtureBuild} from "./deploy-fakes";
 import {inspectLegacyInstall} from "../deploy-site-physical";
 import { createHash } from "node:crypto";
 import childProcess from "node:child_process";
+import fs from "node:fs";
 import { EventEmitter } from "node:events";
 import { syncBuiltinESMExports } from "node:module";
 import { chmodSync, constants, copyFileSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
@@ -225,6 +226,20 @@ test("the pinned Node runner reaches a verified disposable executable",async({on
   const node=join(dir,"node");
   copyFileSync(realpathSync(process.execPath),node,constants.COPYFILE_FICLONE);
   chmodSync(node,0o700);
+  // Sibling tests can change the shared ancestors' directory timestamps.
+  // Keep the private directory, executable and all inode checks live.
+  const shared=new Map<string,bigint>();
+  for(let parent=dirname(dir);;parent=dirname(parent)){
+    shared.set(parent,lstatSync(parent,{bigint:true}).ctimeNs);
+    if(dirname(parent)===parent)break;
+  }
+  const stat=fs.lstatSync;
+  const spy=vi.spyOn(fs,'lstatSync').mockImplementation(((...args:Parameters<typeof stat>)=>{
+    const value=stat(...args),stamp=typeof args[0]==='string'?shared.get(args[0]):undefined;
+    if(value && stamp!==undefined && 'ctimeNs' in value)Object.assign(value,{ctimeNs:stamp});
+    return value;
+  }) as typeof stat);
+  onTestFinished(()=>{spy.mockRestore();syncBuiltinESMExports();});syncBuiltinESMExports();
   const result=await producers.pinnedNodeVersionRunner(sha(readFileSync(node)))([node,"--version"],15000);
   expect(result).toEqual({code:0,stdout:Buffer.from(`${process.version}\n`),stderr:Buffer.alloc(0)});
 });

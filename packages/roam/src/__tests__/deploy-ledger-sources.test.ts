@@ -65,7 +65,8 @@ it('settles only the retained producer-bound list without opening the catalog',a
     early:{exclusion:async()=>former,readList:async(site,request,pin)=>readJournaledSettlementList(site,request,pin,state),
       readPreSettlementWriters:async()=>former,readFirstInventory:async()=>{throw Error('unused');}},
     publish:async(_site,_at,result)=>{clean=result.clean;return {name:'settlement.json',bytes:0,sha256:'0'.repeat(64)};}};
-  const joined=bindPreparationPorts({approvedScope:async()=>{throw Error('scope-must-not-be-read');},settlement} as unknown as PreparationJoinPorts);
+  const joined=bindPreparationPorts({approvedScope:async()=>{throw Error('scope-must-not-be-read');},
+    planIO:{staged:async()=>{throw Error('planning-must-not-run');}},settlement} as unknown as PreparationJoinPorts);
   const original=nodeFs.openSync;let catalogOpens=0;
   const spy=vi.spyOn(nodeFs,'openSync').mockImplementation(((path:nodeFs.PathLike,flags:unknown,mode?:unknown)=>{
     if (String(path)===f.catalog) {catalogOpens++;throw Error('catalog-opened');}

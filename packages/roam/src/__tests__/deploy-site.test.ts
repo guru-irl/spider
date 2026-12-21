@@ -506,13 +506,13 @@ test("apply projects each partial stop and the final full census", async () => {
   expect(f.run.targets[0].history.map(entry=>entry.result?.kind)).toEqual(["success","success","success"]);
 });
 
-test("backup checks the fixed fence as well as the installer port", async () => {
+test.each(["trial", "apply"] as const)("%s backup checks the fixed fence as well as the installer port", async mode => {
   const f = fixture(), at = { run: f.id, action: hash("backup"), slot: "act" };
   const cold = { census: { strictness: "migration" as const, homes: [], writers: f.record.census!.artifact,
     unknown: 0, valid: true, busy: [], turns: [] }, restarters: { strictness: "migration" as const, ok: true as const } };
   let serial = 0;
   const fence = { readback: async () => ({ ...at, slot: `observe-${String(++serial).padStart(32, "0")}` }) } as unknown as SiteFenceIO;
-  const state = {} as MigrationState, route = { socket: "/socket", coreId: "core" };
+  const state = {spec:{cut:{mode}}} as MigrationState, route = { socket: "/socket", coreId: "core" };
   let extra = 0;
   const port = async () => { extra++; return cold; };
   fixedCold.mockReset().mockResolvedValue(cold);

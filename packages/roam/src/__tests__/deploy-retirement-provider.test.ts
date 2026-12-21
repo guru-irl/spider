@@ -204,11 +204,13 @@ test('a retirement skip holds if catalog sidecars reappear',async()=>{
   expect(existsSync(artifactPath(f.site,run,f.q.action,'act','retirement.json'))).toBe(false);
 });
 
-test("a failed final writer exclusion rolls back before commit",async()=>{
+test("a failed final writer exclusion stops before opening a transaction",async()=>{
   const f=await fixture(true,false,true,true);
   await expect(f.provider.act(f.site,f.q)).rejects.toThrow("before-commit");
   expect(projects(f.root)).toHaveLength(1);
-  expect(verifyRetireAudit(f.root,{site:f.site,run,action:f.q.action,inputsSha256:f.q.inputsSha256!,...f.approved})).toBe("not-committed");
+  expect(f.phases.at(-1)).toBe('commit');
+  expect(existsSync(artifactPath(f.site,run,f.q.action,'act','retire-audit.json'))).toBe(false);
+  expect(existsSync(artifactPath(f.site,run,f.q.action,'act','retirement.json'))).toBe(false);
 });
 
 test("a lost reply after commit holds and never repeats retirement",async()=>{
@@ -227,15 +229,30 @@ test.each(["before","after"] as const)("a real worker crash %s commit cannot aut
   const f=await fixture();
   const script=String.raw`
     import {createServer} from 'vite';
+    import fs from 'node:fs';
+    import {join} from 'node:path';
+    import {syncBuiltinESMExports} from 'node:module';
     const chunks=[]; for await (const chunk of process.stdin) chunks.push(chunk);
     const {site,q,scope,phase}=JSON.parse(Buffer.concat(chunks).toString());
+    const prepared=join(site.runDir,q.run,q.action,'act','retire-audit.json'),flush=fs.fsyncSync;
+    if(phase==='before'){
+      // The last exclusion now precedes BEGIN. Interrupt the actual transaction
+      // after its prepared record reaches disk, before SQLite commits.
+      fs.fsyncSync=fd=>{
+        flush(fd);
+        if(!fs.existsSync(prepared))return;
+        const file=fs.statSync(prepared),opened=fs.fstatSync(fd);
+        if(file.ino===opened.ino && file.dev===opened.dev)process.kill(process.pid,'SIGKILL');
+      };
+      syncBuiltinESMExports();
+    }
     const server=await createServer({configFile:false,logLevel:'silent',server:{middlewareMode:true,watch:null},ssr:{noExternal:['@spider/db-core','@spider/herdr']}});
     try {
       const {retirementProvider}=await server.ssrLoadModule('/packages/roam/src/deploy-retirement.ts'); let checks=0;
-      const provider=retirementProvider({scope:async()=>scope,holders:{inspect:async()=>({sessions:[],cwds:[]})},exclusion:async()=>{if(++checks===(phase==='before'?3:4)) process.kill(process.pid,'SIGKILL');},now:()=>100});
+      const provider=retirementProvider({scope:async()=>scope,holders:{inspect:async()=>({sessions:[],cwds:[]})},exclusion:async()=>{if(phase==='after' && ++checks===4) process.kill(process.pid,'SIGKILL');},now:()=>100});
       await provider.act(site,q); process.exitCode=30;
     } catch (error) { console.error(String(error)); process.exitCode=31; }
-    finally {await server.close();}
+    finally {fs.fsyncSync=flush;syncBuiltinESMExports();await server.close();}
   `;
   const child=spawn(process.execPath,["--input-type=module","-e",script],{cwd:process.cwd(),stdio:["pipe","ignore","pipe"]});
   onTestFinished(async()=>{if(child.exitCode===null && child.signalCode===null){child.kill("SIGKILL");await once(child,"exit");}});

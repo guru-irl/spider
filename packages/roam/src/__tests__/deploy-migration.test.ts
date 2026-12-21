@@ -85,6 +85,23 @@ describe("trial policy", () => {
     expect(trialBarrier(state(),legacy,1000)).toBe("hold");
   });
 
+  test("a busy hold is recoverable and requires no replacement on the unchanged peer",()=>{
+    const run=baseRun(),s=state();
+    addPhase(run,"preflight"); addPhase(run,"stage"); addPhase(run,"pause",true);
+    const unchanged=run.targets[7]!.history.at(-1)!;
+    unchanged.result={...unchanged.intent,kind:"hold",reason:"busy"};
+    expect(trialBarrier(s,run,1000)).toBe("restore");
+  });
+  test("only changed peers must supply restore observations after a busy pause",()=>{
+    const run=baseRun(),s=state();
+    addPhase(run,"preflight"); addPhase(run,"stage"); addPhase(run,"pause",true);
+    s.restored=machines.slice(0,7).map(target=>{
+      const e=addRoot(run,target,"restore");
+      return proof(run,"restored",target,e.intent.action,e.resultAt!+1).pin;
+    });
+    run.trial.events=s.restored.map(pin=>({kind:"restored" as const,pin,revision:++run.revision,at:run.revision*10}));
+    expect(trialBarrier(s,run,1000)).toBe("restored");
+  });
   test("one busy peer gives zero stop intents", () => {
     const run = baseRun(), clock = deployFakes().clock;
     addPhase(run,"preflight"); addPhase(run,"stage"); addPhase(run,"pause",true);

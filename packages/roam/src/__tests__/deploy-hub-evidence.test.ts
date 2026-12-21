@@ -12,6 +12,20 @@ import type { MigrationSpec, MigrationState } from '../fleet-migration';
 import { canonicalJson } from '../deploy-wire';
 import * as hubEvidence from '../deploy-hub-evidence';
 
+test.each(['convert','ready'] as const)('replays an apply %s finish without a plan pin',step=>{
+  const spec={cut:{mode:'apply'},run:'run'} as MigrationSpec;
+  const {verify}=hubEvidence.retainedEvidence(spec,{runDir:'/unused'} as Parameters<typeof hubEvidence.retainedEvidence>[1]);
+  const row={event:{kind:'finish',action:'action',pin:null}} as Parameters<typeof verify>[1];
+  const root={intent:{step,action:'action'}} as Parameters<typeof verify>[2];
+  expect(verify(spec,row,root)).toBe(true);
+});
+test('replays a completed apply journal only in apply mode',()=>{
+  const spec={cut:{mode:'apply'},run:'run'} as MigrationSpec;
+  const {verify}=hubEvidence.retainedEvidence(spec,{runDir:'/unused'} as Parameters<typeof hubEvidence.retainedEvidence>[1]);
+  const row={event:{kind:'close',outcome:'completed'}} as Parameters<typeof verify>[1];
+  expect(verify(spec,row,null)).toBe(true);
+});
+
 test('a successful revoke RPC cannot replace any of the eight immutable markers',async ({onTestFinished})=>{
   const root=mkdtempSync(join(tmpdir(),'rev-'));
   onTestFinished(()=>rmSync(root,{recursive:true,force:true}));

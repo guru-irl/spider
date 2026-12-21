@@ -4,6 +4,7 @@ import {tmpdir} from 'node:os';
 import {dirname,join} from 'node:path';
 import {expect,onTestFinished,test} from 'vitest';
 import {applyCensus} from '../deploy-hub-bindings';
+import {journalParts,planIndex,readPreparationOutput} from '../deploy-preparation-plan';
 import {physicalDelivery} from '../deploy-hub-delivery';
 import {claimSync} from '../deploy-sync-process';
 import {digest,encode,slot,type HubChannel} from '../deploy-hub-channel';
@@ -133,4 +134,33 @@ test('the locked first apply decision requires all eight current core and keep o
   sessions.observed.clear();
   expect(await applyCensus(channel,async()=>false)(state,event,Date.now())).toBe(false);
   expect(sessions.observed.size).toBe(0);
+});
+
+
+test('the planner resolves original parts to the unique hub transfers from the same preparation',()=>{
+  const {state,parent}=fixture(),{machines,hub}=state.spec;
+  const pairs=machines.map((m,i)=>{
+    const artifact={name:'part-first.json',sha256:digest(encode(m)),bytes:1};
+    const original={machine:m,ref:{from:{run:state.spec.run,action:digest(encode([m,i])),slot:'act'},artifact}};
+    const local=i?{machine:hub,ref:{from:{run:state.spec.run,action:digest(encode([m,hub])),slot:'in'},artifact}}:original;
+    return {original,local};
+  });
+  const children=pairs.map(({original})=>({parent,step:'prepare',action:original.ref.from.action,target:original.machine,verb:'db:collect',sample:0,result:{outcome:'success',pin:original}}));
+  const transfers=pairs.slice(1).map(({original,local})=>({parent,kind:'transfer',source:original,pin:local}));
+  Object.assign(state,{children,transfers});
+  expect(journalParts(state)).toEqual(pairs);
+  expect(planIndex(pairs)).not.toBe(planIndex([...pairs].reverse()));
+  transfers[0].parent=digest(encode('other'));
+  expect(()=>journalParts(state)).toThrow();
+  transfers[0].parent=parent;transfers.push(transfers[0]);
+  expect(()=>journalParts(state)).toThrow();
+});
+
+test('independent preparation readback rejects a substituted output or receipt nonce',()=>{
+  const f=fixture();f.start()();
+  const child=f.state.children.at(-1)!;
+  expect(readPreparationOutput(f.site,f.state,child,'sync.json').data).toEqual(encode(f.rows));
+  expect(()=>readPreparationOutput(f.site,f.state,{...child,nonce:f.state.spec.run},'sync.json')).toThrow();
+  f.put(f.act('sync.json'),encode([]));
+  expect(()=>readPreparationOutput(f.site,f.state,child,'sync.json')).toThrow();
 });

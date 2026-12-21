@@ -83,6 +83,17 @@ test("the saved owner binds its root before acquiring the run", async ({ onTestF
   expect(calls).toEqual([`bind:${root}:${run}`,`own:${root}:${run}`,`drive:${root}/run`]);
 });
 
+test('the owner names a broker hold without printing untrusted errors',async()=>{
+  const root='/synthetic',errors:string[]=[];
+  for(const message of ['v14-broker-silent','v14-broker-untrusted']){
+    const result=await runDeploy(root,['--own',run,'--root',root],{out(){},err(text){errors.push(text);}},{
+      async ownerOperation(){return 'compatible';},async bindOwner(){},async ownDeploy(){throw Error(message);},async drive(){},
+    });
+    expect(result).toBe(1);
+  }
+  expect(errors).toEqual(['v14-broker-silent\n','Deploy owner unavailable.\n']);
+});
+
 test("the public fleet command exposes status only", async ({ onTestFinished }) => {
   const root=mkdtempSync(join(tmpdir(),"deploy-legacy-"));
   onTestFinished(()=>{vi.unstubAllEnvs();rmSync(root,{recursive:true,force:true});});

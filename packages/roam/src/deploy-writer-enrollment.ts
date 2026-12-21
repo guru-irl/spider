@@ -1,3 +1,4 @@
+import {verifyLegacyBroker,type BrokerProof} from './deploy-legacy-broker';
 import {createHash} from 'node:crypto';
 import {basename,join} from 'node:path';
 import {privateBytes} from './fleet-observe';
@@ -114,7 +115,7 @@ export function checkWriterSnapshot(value:WriterSnapshot,input:Input,boot:string
 /** A restart can replace a process identity, not enroll a new command. The
  * independent writer scan still verifies ancestry, sockets, clients and FDs. */
 export async function recoverDescendants(site:Site,pins:readonly Identity[],owners:readonly {session:string;pid:number;birth:string}[],
-    brokerSha256:string,io:Pick<Reads,'probe'|'table'|'argv'>={...ledgerPlatform(process.platform),argv:processArguments},
+    proof:BrokerProof,io:Pick<Reads,'probe'|'table'|'argv'> & Partial<Pick<ReturnType<typeof ledgerPlatform>,'sockets'>>={...ledgerPlatform(process.platform),argv:processArguments},
     brokerBuild:()=>unknown=()=>strictFleetJson(privateBytes(join(site.agentDir,'intercom','broker-build.json'),4096))):Promise<Identity[]>{
   const result=structuredClone([...pins]);
   if(!owners.length)return result;
@@ -131,13 +132,15 @@ export async function recoverDescendants(site:Site,pins:readonly Identity[],owne
     if(!session && (!broker || pins.some(pin=>pin.pid===pid)))continue;
     const live=await io.probe(pid),argv=await io.argv(pid),digest=hash(argv);
     requireWriter(live && live.uid===uid && !pins.some(pin=>pin.pid===pid));
+    if(broker && proof.legacyBroker)await verifyLegacyBroker(site,proof.legacyBroker,{pid,uid,birth:live.birth,boot:live.boot},io);
     const matches=pins.filter(pin=>pin.uid===uid && pin.boot===live.boot && pin.executable===live.executable && pin.path===live.path &&
       pin.argvSha256===digest && (broker?pin.role==='broker':pin.role==='child' && pin.child?.session===session));
     const old=matches[0];
     requireWriter(matches.length===1 && !replaced.has(old.pid) && !table.has(old.pid) && await io.probe(old.pid)===null);
     replaced.add(old.pid);
     const birth=live.birth,next={...old,pid,birth};
-    if(broker){
+    if(broker && !proof.legacyBroker){
+      const {brokerSha256}=proof;
       requireWriter(/^[a-f0-9]{64}$/.test(brokerSha256) && canonicalJson(brokerBuild())===canonicalJson({version:1,pid,birth,boot:old.boot,sha256:brokerSha256}));
     }
     if(session){

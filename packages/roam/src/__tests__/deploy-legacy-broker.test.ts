@@ -12,14 +12,14 @@ import {recoverDescendants} from '../deploy-writer-enrollment';
 import {deployFakes} from './deploy-fakes';
 
 async function fixture(){
-  const agentDir=realpathSync(mkdtempSync(join(tmpdir(),'b-'))),site={...deployFakes().site,role:'box' as const,agentDir};
+  const agentDir=realpathSync(mkdtempSync(join(tmpdir(),'b-'))),site={...deployFakes().site,role:'box' as const,root:agentDir,agentDir};
   const pkg=join(agentDir,'spider-releases','a'.repeat(64),'node_modules/@guru-irl/spider'),script=join(pkg,'dist/intercom/broker.mjs');
   const socket=join(agentDir,'intercom/broker.sock'),marker=join(agentDir,'intercom/broker-build.json');
   for(const path of [script,socket])mkdirSync(dirname(path),{recursive:true,mode:0o700});
   writeFileSync(script,'original broker',{mode:0o600});
   const tree=sha(canonicalJson(legacyBoxTree(pkg)));
-  const pid=721,birth='posix:Mon Dec 21 00:00:02 2026',boot='local-boot',uid=process.getuid!(),node='/bin/node';
-  const owner={pid,birth,boot,uid},after=Date.UTC(2026,11,21);
+  const pid=721,birth='posix:Mon Dec 21 00:00:02 2020',boot='local-boot',uid=process.getuid!(),node='/bin/node';
+  const owner={pid,birth,boot,uid},after=Date.UTC(2020,11,21);
   const options={version:1,features:['intercom-exchange-v1'],silent:false,duplicate:false,script,birth,after};
   const requests:unknown[]=[];
   const server=createServer(stream=>{

@@ -11,7 +11,7 @@ import {privateBytes,privateDirectory,publishEvidence} from './fleet-observe';
 import {readAdmission,revokePermits,setAdmission} from './deploy-admission';
 import {holdReceipt,successReceipt} from './deploy-action';
 import {readMigrationRoster} from './deploy-ledger-site-evidence';
-import {recoveryGrant} from './deploy-recovery-grants';
+import {recoveryBroker,recoveryGrant} from './deploy-recovery-grants';
 import {recoveryRoster} from './deploy-recovery-roster';
 import {stoppedCensus} from './deploy-recovery-census';
 import type {TrialActorIO,RestoreOperation} from './deploy-ledger-restore';
@@ -131,7 +131,7 @@ export function launchBindings(record:RetainedSite,site:Site,source:LedgerSource
         const restart=grant(root,'restart',s.home.sessionId),inputs=parseRestartInputs(restart.inputs);
         requireSite(same(inputs.sessions,saved.scope.stopped) && same(inputs.census,stoppedCensus(state,site,s).ref),'restart-census-mismatch');
         return {run,generation,pi:inputs.pi.path,launch:actorRef(restart.request,`launch-${index}.json`),
-          previousBrokers:saved.writers.brokers.map(({pid,birth})=>({pid,birth})),brokerSha256:record.document<string>('broker-sha256')};
+          previousBrokers:saved.writers.brokers.map(({pid,birth})=>({pid,birth})),...recoveryBroker(record)};
       }):[];
       return {request:g.request,pin:{build:[build[0],build[1]],treeSha256:approved.cut.old[site.machine]},plan:{generation,route:source.route,
         pause:saved.pause,external:saved.inputs.external,journal,sessions:saved.roster.sessions,successors,...(closed?{closed}:{})}};

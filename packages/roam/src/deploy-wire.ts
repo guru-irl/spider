@@ -314,8 +314,13 @@ export function parseTrialInput<V extends TrialVerb>(verb:V,bytes:Buffer):TrialI
   }
   return v as TrialInputs[V];
 }
-export function parseTrialOutput<V extends TrialVerb>(verb:V,bytes:Buffer):TrialOutputs[V] {
+const brokerHolds=['v14-broker-birth','v14-broker-duplicate','v14-broker-hash','v14-broker-outside-tree','v14-broker-owner',
+  'v14-broker-protocol','v14-broker-silent','v14-broker-socket','v14-broker-unverified'] as const;
+export function brokerHold(reason:unknown):reason is typeof brokerHolds[number]{return brokerHolds.some(r=>r===reason);}
+export function parseTrialResponse<V extends TrialVerb>(verb:V,bytes:Buffer):TrialOutputs[V]|{kind:'broker-hold';reason:typeof brokerHolds[number]} {
   const v=trialObject(bytes,trialLimit);
+  if((verb==='dispatch'||verb==='attest') && shape(v,'kind reason') && v.kind==='broker-hold' && brokerHold(v.reason))
+    return {kind:'broker-hold',reason:v.reason};
   switch(verb) {
     case 'deliver':check(shape(v,'head') && digest(v.head));break;
     case 'refresh':check(shape(v,'kind reason') && v.kind==='cold-hold' && (v.reason==='herdr-core-restarted'||v.reason==='terminal-drift') ||
@@ -329,6 +334,11 @@ export function parseTrialOutput<V extends TrialVerb>(verb:V,bytes:Buffer):Trial
     default:throw Error('invalid-input');
   }
   return v as TrialOutputs[V];
+}
+export function parseTrialOutput<V extends TrialVerb>(verb:V,bytes:Buffer):TrialOutputs[V] {
+  const value=parseTrialResponse(verb,bytes);
+  if('kind' in value && value.kind==='broker-hold')throw Error(value.reason);
+  return value as TrialOutputs[V];
 }
 export function trialNonce(q:TrialRequest):string {
   const h=createHash('sha256').update(canonicalJson(q)).digest('hex');

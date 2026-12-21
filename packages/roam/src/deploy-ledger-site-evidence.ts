@@ -115,7 +115,7 @@ export function recoveryWriterPins<T extends LedgerEvidence['pins'][number]>(sta
 
 /** Pinned processes originate in a separate, authenticated enrollment or job record. */
 export function journalWriterEnrollment(roots:readonly string[],resolve:(state:MigrationState,site:Site)=>Promise<WriterFrame>,mode:'trial'|'apply'='trial',
-  recovery?:{owners:readonly RecoveryWriterOwner[];services:readonly RecoveryWriterService[];brokerSha256:string}):WriterEnrollment {
+  recovery?:{owners:readonly RecoveryWriterOwner[];services:readonly RecoveryWriterService[]} & import('./deploy-legacy-broker').BrokerProof):WriterEnrollment {
   return {roots:[...roots],async pins(state,site,inventory){
     requireMigrationMode(state,mode);
     const frame=await resolve(state,site);
@@ -125,7 +125,7 @@ export function journalWriterEnrollment(roots:readonly string[],resolve:(state:M
     const platform=ledgerPlatform(process.platform);
     const pins:LedgerEvidence['pins']=[];
     const authorized=recovery?await recoverDescendants(site,
-      recoveryWriterPins(state,site.machine,frame.pins,recovery.owners,recovery.services),recovery.owners,recovery.brokerSha256):frame.pins;
+      recoveryWriterPins(state,site.machine,frame.pins,recovery.owners,recovery.services),recovery.owners,recovery):frame.pins;
     for (const expected of authorized) {
       requireEvidence(Number.isSafeInteger(expected.pid) && expected.pid>0 && ['owner','broker','service','excluded','child'].includes(expected.role));
       const live=await platform.probe(expected.pid);

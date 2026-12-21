@@ -10,7 +10,7 @@ import { inertNotice } from "./deploy-legacy-shim";
 import { withProcessLock, writePrivateJson } from '@spider/herdr/sessions/registry';
 import { privateDirectory } from './fleet-observe';
 import { validMigrationSpec, type MigrationLog, type MigrationSpec } from './fleet-migration';
-import { deliveryLimit, trialLimit, trialNonce, trialAction, trialArgv, parseTrialInput, parseTrialOutput, parseTrialRequest, isTrialHead,
+import { deliveryLimit, trialLimit, trialNonce, trialAction, trialArgv, parseTrialInput, parseTrialResponse, brokerHold, parseTrialRequest, isTrialHead,
   type TrialHead, type TrialInputs, type TrialOutputs, type TrialHandlers, type TrialVerb, type TrialRequest, type Stage } from './deploy-wire';
 import { withApplyStopWorker, withTrialWorker, type ApplyStopWorker, type TrialGrant } from "./deploy-trial-worker";
 import { spawn } from "node:child_process";
@@ -424,6 +424,7 @@ async function runControlJob(site:Site,args:readonly string[],stdin:Buffer,io:IO
       }
       const handler=source.handlers[q.verb] as (site:Site,q:TrialRequest,input:TrialInputs[TrialVerb])=>Promise<TrialOutputs[TrialVerb]>;
       const result=await withStartedWorker(q,q.slot,()=>handler(site,q,input)).catch(error=>{
+        if((q.verb==='dispatch' || q.verb==='attest') && error instanceof Error && brokerHold(error.message))return {kind:'broker-hold',reason:error.message};
         if(q.verb==='refresh' && 'kind' in input && input.kind==='cold' && error instanceof Error &&
           (error.message==='herdr-core-restarted' || error.message==='terminal-drift'))return {kind:'cold-hold',reason:error.message};
         throw error;
@@ -431,7 +432,7 @@ async function runControlJob(site:Site,args:readonly string[],stdin:Buffer,io:IO
       requireTrialHead(dir,input.head);
       return result;
     });
-    const data=Buffer.from(canonicalJson(output));parseTrialOutput(q.verb,data);
+    const data=Buffer.from(canonicalJson(output));parseTrialResponse(q.verb,data);
     const artifact={name:'trial-result.json',sha256:hash(data),bytes:data.length};
     publishEvidence(file(artifact.name),data);
     receipt={...base,outcome:'success',effectSha256:artifact.sha256,artifacts:[artifact]};

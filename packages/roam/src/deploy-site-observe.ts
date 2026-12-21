@@ -1,3 +1,4 @@
+import {recoveryBroker} from './deploy-recovery-grants';
 import {verifySpentReceipt} from './deploy-terminal-record';
 import {restorationPermit} from './deploy-ledger-pause';
 import {managerTransition} from './deploy-manager-transition';
@@ -195,7 +196,7 @@ export function siteObservations(record:RetainedSite,site:Site,basis:PreStopScop
       return {prior:{pid:prior.pid,birth:prior.birth},current:{pid:current.pid,birth:current.birth}};
     });
     const enrollment=journalWriterEnrollment(record.discovery.roots,record.writers,approved.cut.mode,{owners:recovery,services:restoredServices,
-      brokerSha256:recovery.length?record.document<string>('broker-sha256'):''});
+      ...(recovery.length?recoveryBroker(record):{brokerSha256:''})});
     const io=writerIO(site,async input=>({pins:await enrollment.pins(state,site,input),residents:rows.flatMap(s=>s.kind==='resident'?
       [{session:s.home.sessionId,machine,root:s.cwd,file:s.file}]:[])}),enrollment.roots,basis);
     const census=await observeLedgerWriters(site,rows,basis,io,{busyOwners:new Set(scope.unchanged.map(row=>row.home.sessionId)),preparing});

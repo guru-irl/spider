@@ -480,3 +480,11 @@ it('recognizes only the started worker’s exact pending handoff at the second r
     f.snap.unknownWriters=[pending,{...held,birth:'other'}];expect((await scan(action)).unknown).toBeGreaterThan(0);
   });
 });
+
+it('preserves a named legacy broker refusal without leaking arbitrary census errors',async()=>{
+  const f=fixture();
+  f.io.evidence=async()=>{throw Error('v14-broker-silent');};
+  await expect(f.scan()).rejects.toThrow('v14-broker-silent');
+  f.io.evidence=async()=>{throw Error('v14-broker-not-a-code');};
+  expect((await f.scan()).unknown).toBeGreaterThan(0);
+});

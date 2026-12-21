@@ -45,3 +45,18 @@ export function recoveryGrant(record:RetainedSite,root:MigrationState['roots'][n
   requireSite(!prior || bytes.equals(prior),'launch-mismatch');
   return {request:parseRequest(bytes),inputs};
 }
+
+/** Select from the run's authenticated installation, never from a marker on
+ * disk. The local resume actor starts before services or terminals are freed. */
+export function recoveryBroker(record:RetainedSite):import('./deploy-legacy-broker').BrokerProof {
+  const {site,install,snapshot,approved,state,run}=record;
+  requireSite(canonicalJson(snapshot.installed)===canonicalJson(install) && install.treeSha256===approved.cut.old[site.machine],'tree-mismatch');
+  if(!install.legacy)return {brokerSha256:record.document<string>('broker-sha256')};
+  const roots=state.roots.filter(r=>r.intent.step==='restore' && r.intent.target===site.machine);
+  requireSite(roots.length===1,'launch-grant');
+  const {request}=recoveryGrant(record,roots[0],'resume');
+  const file=artifactPath(site,run,request.action,'act','started.json');
+  const stat=lstatSync(file);
+  requireSite(stat.isFile() && stat.nlink===1 && stat.uid===process.getuid?.() && (stat.mode&0o777)===0o600,'launch-owner');
+  return {legacyBroker:{packageDir:install.packageDir,treeSha256:install.treeSha256,after:stat.ctimeMs}};
+}

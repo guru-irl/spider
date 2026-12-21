@@ -1,4 +1,4 @@
-import {readFileSync} from 'node:fs';
+import {processBirthTime} from './deploy-process-birth';
 import {join} from 'node:path';
 import {localBootId} from '@spider/herdr/sessions/id-lock';
 import {createTerminalRegistry} from '@spider/herdr/sessions/registry';
@@ -20,14 +20,7 @@ const same=(a:unknown,b:unknown)=>canonicalJson(a)===canonicalJson(b);
 const restarted='herdr-core-restarted';
 function check(ok:unknown,reason='terminal-drift'):asserts ok {if(!ok)throw Error(reason);}
 
-/** Use the same clock as the installed resume-offer, including kernel start ticks. */
-export function coreStart(birth:string,linux?:{boot:number;hz:number}):number {
-  const start=birth.startsWith('posix:')?Date.parse(birth.slice(6)+' UTC'):
-    linux && Number.isSafeInteger(linux.boot) && linux.boot>0 && Number.isSafeInteger(linux.hz) && linux.hz>0 && /^linux:[0-9]+$/.test(birth)?
-      linux.boot*1000+Number(birth.slice(6))*1000/linux.hz:NaN;
-  check(Number.isFinite(start) && start>0,'core-epoch-unavailable');
-  return start;
-}
+export {coreStart} from './deploy-process-birth';
 export function checkShellMappings(startedAt:number,mappings:readonly {recordedAt:number;coreStartedAt:number}[]):void {
   for(const row of mappings){
     check(Number.isFinite(row.recordedAt) && Number.isFinite(row.coreStartedAt),'core-epoch-unavailable');
@@ -104,13 +97,7 @@ export function siteTriggers(record:RetainedSite,manager:ManagerCommandPorts):Tr
       const {core,pid}=await probe.status() as {core:{id:string};pid:number};
       check(core.id===route.coreId && Number.isSafeInteger(pid) && pid>0,restarted);
       const birth=await probe.birth(pid);check(birth,'core-epoch-unavailable');
-      let linux;
-      if(manager.platform==='linux'){
-        const result=await manager.run(['/usr/bin/getconf','CLK_TCK']);
-        check(!result.code && !result.stderr.length,'core-epoch-unavailable');
-        linux={boot:Number(/^btime (\d+)$/m.exec(readFileSync('/proc/stat','utf8'))?.[1]),hz:Number(result.stdout.toString().trim())};
-      }
-      return {pid,birth,startedAt:coreStart(birth,linux)};
+      return {pid,birth,startedAt:await processBirthTime(birth,()=>manager)};
     }catch(e){if(e instanceof Error && e.message==='core-drift')throw Error(restarted);throw e;}
   }
   const switches=terminalSwitches(client,epoch);

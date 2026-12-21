@@ -1,3 +1,5 @@
+import {verifyLegacyBroker,type BrokerProof} from './deploy-legacy-broker';
+import {brokerHold} from './deploy-wire';
 import {validReplay,verifySpentReceipt,type SpentReceipt} from './deploy-terminal-record';
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
@@ -291,7 +293,7 @@ const fail = (reason: string): Check => ({ ok: false, reason });
 const buildPattern = /^[a-f0-9]{7,40}@\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
 
 export type LaunchReference = {artifact:Artifact;from:{run:string;action:string;slot:string}};
-export type RestartEvidence = { pi: string; launch: LaunchReference; run: string; generation: number; previousBrokers: readonly {pid: number; birth: string}[]; brokerSha256: string };
+export type RestartEvidence = { pi: string; launch: LaunchReference; run: string; generation: number; previousBrokers: readonly {pid: number; birth: string}[] } & BrokerProof;
 export type LaunchEvidence = {run:string;action:string;session:string;cwd:string;
   selection:{provider:string;model:string;thinking:string};terminal:{prior:string;new:string};bound:{pid:number;birth:string;boot:string}} & ({argv:readonly string[];replay?:never}|{replay:SpentReceipt;argv?:never});
 
@@ -327,7 +329,7 @@ export async function checkAdoption(site: Site, saved: Session, build: string, r
     const row = parseSession(saved), original = row.home.owner;
     if (!row.placement) return fail('placement-unverified');
     if (!original || row.home.machine !== site.machine || !buildPattern.test(build) || !restart || !restart.launch ||
-        typeof restart.pi !== "string" || !isAbsolute(restart.pi) || resolve(restart.pi) !== restart.pi || !/^[a-f0-9]{64}$/.test(restart.brokerSha256) || !Array.isArray(restart.previousBrokers) ||
+        typeof restart.pi !== "string" || !isAbsolute(restart.pi) || resolve(restart.pi) !== restart.pi || (restart.legacyBroker?purpose!=="final":!/^[a-f0-9]{64}$/.test(restart.brokerSha256)) || !Array.isArray(restart.previousBrokers) ||
         restart.previousBrokers.some(broker => !broker || !Number.isSafeInteger(broker.pid) || broker.pid <= 0 || typeof broker.birth !== "string" || !broker.birth)) return fail("owner-drift");
     const launch = readLaunch(site,restart);
     if (launch.session !== row.home.sessionId || launch.cwd !== row.cwd || launch.terminal.prior !== row.terminal ||
@@ -360,13 +362,21 @@ export async function checkAdoption(site: Site, saved: Session, build: string, r
         bound.permit.generation !== restart.generation) return fail("owner-drift");
     const marker = presence.build;
     if (!marker || marker.dirty || `${marker.sha}@${marker.builtAt} v${marker.version}` !== build || home.build !== build) return fail("build-mismatch");
-    const broker = strictFleetJson(privateBytes(join(site.agentDir, "intercom", "broker-build.json"), 4096));
-    if (!broker || typeof broker !== "object" || Array.isArray(broker) || Object.keys(broker).sort().join(",") !== "birth,boot,pid,sha256,version") return fail("owner-drift");
-    const identity = broker as {version:unknown;pid:unknown;birth:unknown;boot:unknown;sha256:unknown};
-    if (identity.version !== 1 || !Number.isSafeInteger(identity.pid) || (identity.pid as number) <= 0 || typeof identity.birth !== "string" || !identity.birth || identity.boot !== row.boot) return fail("owner-drift");
     const brokers = snapshot.auxiliaries.filter(candidate => candidate.kind === "broker");
-    if (brokers.length !== 1 || brokers[0].pid !== identity.pid || brokers[0].birth !== identity.birth || brokers[0].uid !== row.uid) return fail("owner-drift");
-    if (identity.sha256 !== restart.brokerSha256) return fail("build-mismatch");
+    if (restart.legacyBroker) {
+      if (brokers.length!==1) return fail(brokers.length?'v14-broker-duplicate':'v14-broker-socket');
+      const [{pid,birth,uid}]=brokers;
+      if (!birth || uid!==row.uid) return fail('v14-broker-owner');
+      try { await verifyLegacyBroker(site,restart.legacyBroker,{pid,birth,uid,boot:row.boot}); }
+      catch (error) { return fail(error instanceof Error && brokerHold(error.message)?error.message:'v14-broker-unverified'); }
+    } else {
+      const broker = strictFleetJson(privateBytes(join(site.agentDir, "intercom", "broker-build.json"), 4096));
+      if (!broker || typeof broker !== "object" || Array.isArray(broker) || Object.keys(broker).sort().join(",") !== "birth,boot,pid,sha256,version") return fail("owner-drift");
+      const identity = broker as {version:unknown;pid:unknown;birth:unknown;boot:unknown;sha256:unknown};
+      if (identity.version !== 1 || !Number.isSafeInteger(identity.pid) || (identity.pid as number) <= 0 || typeof identity.birth !== "string" || !identity.birth || identity.boot !== row.boot) return fail("owner-drift");
+      if (brokers.length !== 1 || brokers[0].pid !== identity.pid || brokers[0].birth !== identity.birth || brokers[0].uid !== row.uid) return fail("owner-drift");
+      if (identity.sha256 !== restart.brokerSha256) return fail("build-mismatch");
+    }
     if (realpathSync(row.cwd) !== row.cwd || realpathSync(row.file) !== row.file) return fail("owner-drift");
     const header = await readSessionHeader(row.file), selection = readSelection(row.file,{provider:row.provider,model:row.model,thinking:row.thinking});
     if (header.id !== row.home.sessionId || header.cwd !== row.cwd || !presence.selection ||

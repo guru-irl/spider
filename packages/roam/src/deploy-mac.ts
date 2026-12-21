@@ -104,12 +104,26 @@ export function legacyMacTree(root:string):LegacyMacTree {
 }
 
 /** Include hoisted native dependencies. No machine-state exceptions on boxes. */
-export function legacyBoxTree(pkg:string):LegacyMacTree {
+function legacyBoxRoot(pkg:string):string {
   if(!/^\/.*\/spider-releases\/[a-f0-9]{64}\/node_modules\/@guru-irl\/spider$/.test(pkg) ||
       realpathSync(pkg)!==pkg || !lstatSync(pkg).isDirectory())throw Error('installed-tree-unverified');
-  return legacyTree(dirname(dirname(dirname(pkg))),false);
+  return dirname(dirname(dirname(pkg)));
 }
-function legacyTree(root:string,mac:boolean):LegacyMacTree {
+export function legacyBoxTree(pkg:string):LegacyMacTree {
+  return legacyTree(legacyBoxRoot(pkg),false);
+}
+/** Read the broker leaf during the same walk whose directory hashes were approved.
+ * Do not take a second, unbound sample as the expected script digest. */
+export function legacyBrokerHash(role:Site['role'],pkg:string,approved:string):string {
+  const mac=role==='hub',root=mac?legacyMacRoot():legacyBoxRoot(pkg);
+  if(mac && pkg!==root)throw Error('installed-tree-unverified');
+  const script=join(pkg,'dist/intercom/broker.mjs');
+  let broker:string|undefined;
+  const tree=legacyTree(root,mac,(file,hash)=>{if(file===script)broker=hash;});
+  if(!broker || hashTree(tree)!==approved)throw Error('installed-tree-unverified');
+  return broker;
+}
+function legacyTree(root:string,mac:boolean,leaf?:(file:string,hash:string)=>void):LegacyMacTree {
   if(realpathSync(root)!==root)throw Error('installed-tree-unverified');
   const uid=BigInt(process.getuid!()),entries:LegacyMacTree['entries']=[];
   const seen=new Map<string,BigIntStats>(),links=new Map<string,string>();
@@ -149,7 +163,9 @@ function legacyTree(root:string,mac:boolean):LegacyMacTree {
       if(opened.dev!==stat.dev || opened.ino!==stat.ino || opened.ctimeNs!==stat.ctimeNs)rejectEntry(rel);
       const bytes=readFileSync(fd);
       if(BigInt(bytes.length)!==stat.size || bytes.subarray(0,16).equals(Buffer.from('SQLite format 3\0')))rejectEntry(rel);
-      return hashTree({mode,sha256:createHash('sha256').update(bytes).digest('hex')});
+      const sha256=createHash('sha256').update(bytes).digest('hex');
+      leaf?.(path,sha256);
+      return hashTree({mode,sha256});
     } finally {closeSync(fd);}
   }
   walk('');

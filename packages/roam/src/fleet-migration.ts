@@ -662,7 +662,10 @@ export function migrationJournal(directory:string,approved:MigrationSpec,ports:M
       const lease:Lease={accepting:false,baseRevision:revision};
       return held.run(lease,async()=>{
         const {log,state} = await load();
-        if (!intentKind(event) && log.journal.some(r=>r.event.kind===event.kind && same(r.event,event))) return state;
+        // Input documents are consumed once per reservation. A later sample
+        // may legitimately use identical bytes from the same producer.
+        if (event.kind==="inputs" ? state.pendingInputs.some(row=>same(row,event)) :
+            !intentKind(event) && log.journal.some(r=>r.event.kind===event.kind && same(r.event,event))) return state;
         if (revision!==log.revision) throw Error("revision-conflict");
         const clock = await recordIO.sample();
         log.journal.push({...clock,event,...(intentKind(event)?{nonce:randomUUID()}:{})});

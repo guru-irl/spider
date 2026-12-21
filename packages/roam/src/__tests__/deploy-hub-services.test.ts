@@ -1,3 +1,5 @@
+import {createHash} from 'node:crypto';
+import {canonicalJson} from '../deploy-wire';
 import {mkdirSync,mkdtempSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
@@ -35,6 +37,17 @@ test('a reopened ready grant checks the prior service receipt against the live i
   state.progress.ready=true;state.revision++;state.roots[0].result={kind:'success'};
   const grant=()=>open().inputs(...[d.run,{step:'resume',target:machine},{}] as Parameters<SitePorts['serviceInputs']>);
   await expect(grant()).resolves.toEqual({version:1,run,machine,root,generation:4,start});
+  const finish=()=>open().inputs(...[d.run,{step:'finish',target:machine},{}] as Parameters<SitePorts['serviceInputs']>);
+  const receipt={version:1,run,machine,root,generation:4,start};
+  const inputsSha256=createHash('sha256').update(canonicalJson(receipt)).digest('hex');
+  const success=(step:string)=>({intent:{step,target:machine,action:'0'.repeat(64)},inputsSha256,result:{kind:'success',digest:'1'.repeat(64)}});
+  const history=[success('resume'),success('health')];
+  Object.assign(state,{targets:[{target:machine,history}]});Object.assign(state.spec,{homes:[]});
+  await expect(finish()).rejects.toThrow('finish-unverified');
+  history.push(success('adoption'));
+  await expect(finish()).resolves.toEqual({...receipt,step:'finish',adoptions:['1'.repeat(64)]});
+  history[0].inputsSha256='a'.repeat(64);
+  await expect(finish()).rejects.toThrow('finish-unverified');
   start.birth='reused';
   await expect(grant()).rejects.toThrow('restricted-service-replaced');
   expect(events).toEqual(['activate','start','verify','verify','verify','verify']);

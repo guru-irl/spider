@@ -51,7 +51,7 @@ import type {TrialHandlers,TrialRequest,TrialInputs} from './deploy-wire';
 
 export type SiteBindings={
   publishedReadiness?(record:RetainedSite,installAction:string):Promise<SiteReadiness>;
-  apply?(record:RetainedSite):NonNullable<TrialWorkerIO['apply']>['phases'];
+  apply?(record:RetainedSite,site:Site,cold:TrialWorkerIO['preparation']['cold'],basis:Awaited<ReturnType<typeof preStopScope>>):NonNullable<TrialWorkerIO['apply']>['phases'];
   ports(site:Site,run:string,head:string):MigrationPorts;
   launch:LaunchIO;
 };
@@ -97,7 +97,7 @@ async function physicalGrant(local:Site,run:string,expectedHead:string,bindings:
   const {local:backups,pins}=siteBackups(record,cold);
   const observations=siteObservations(record,site,basis,sources,legacy);
   const launch=launchBindings(record,site,sources,legacy,bindings.launch,observations);
-  const phases=approved.cut.mode==='apply'?bindings.apply?.(record):undefined;
+  const phases=approved.cut.mode==='apply'?bindings.apply?.(record,site,cold,basis):undefined;
   const apply=approved.cut.mode==='apply'?{phases:phases && new Map(phases).set('resume',restrictedResume(record,site)),document:record.document}:undefined;
   if (apply && !apply.phases) throw Error('apply-site-phases-missing');
   const grant:TrialGrant={approved,raw,ports,io:{apply:apply?.phases?{phases:apply.phases,document:record.document}:undefined,sources,scope,current,roots:discovery.roots,authority,fence,inspect:legacy.inspect,enrolled,

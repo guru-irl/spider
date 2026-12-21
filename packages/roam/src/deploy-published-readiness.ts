@@ -1,3 +1,4 @@
+import {readinessHomes} from './deploy-ready-homes';
 import {dirname,join} from 'node:path';
 import {statfsSync} from 'node:fs';
 import {readInputs} from './deploy-action';
@@ -63,13 +64,7 @@ export async function publishedReadiness(record:RetainedSite,installAction:strin
   const {prior,journal}=publication.inhibition;
   requireSite(journal && prior.from.run===run && journal.from.run===run,'apply-inhibition');
   if(before.mode==='closed')requireMigrationRestarters(await checkLedgerInhibition(site,prior,journal,publication.route,reserveObservation(site,journal.from)));
-  const sample=await observeProcesses(site);
-  const homes=sample.rows.map(row=>{
-    const saved=record.sessions.find(s=>s.home.sessionId===row.home?.sessionId);
-    requireSite(saved && row.home && row.process.kind==='live' && row.home.owner?.pid===row.process.pid && row.home.owner.birth===row.process.birth &&
-      row.home.machine===machine && row.home.epoch===saved.home.epoch,'apply-owner');
-    return {...row.home,role:saved.home.role};
-  });
+  const sample=await observeProcesses(site,record.sessions),homes=readinessHomes(record,sample);
   const floor=record.snapshot.safetyBytes;
   requireSite(floor && Number.isSafeInteger(floor) && floor>0 && sample.boot===receipt.boot && sample.unknown===0 && !sample.rosterProblems?.length,'apply-census');
   const reserved=[site.root,v.installedRoot,site.agentDir].every(dir=>{

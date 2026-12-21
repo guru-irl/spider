@@ -912,3 +912,13 @@ test("migration refuses preparation if a latched apply loses its saved plan", as
   await expect(f.run()).rejects.toThrow("evidence-conflict");
   expect(f.trace).toEqual([]);
 });
+
+test('migration health does not sample the hub until every box has verified its own health',async()=>{
+  const f=await migrationFleet('apply'),[hub,...boxes]=f.machines;
+  f.publishedThrough('verify');
+  f.ports.phases={async before(run){return new Set(run.next.includes('restart') && run.targets.every(t=>t.next==='restart')?[]:f.machines);}};
+  await f.run();
+  const checked=f.effects.filter(q=>q.step==='health').map(q=>q.target);
+  expect(checked.at(-1)).toBe(hub);
+  expect(checked.slice(0,-1).sort()).toEqual([...boxes].sort());
+});

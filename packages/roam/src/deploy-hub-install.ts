@@ -39,7 +39,7 @@ export type HubJoin={
   currentDocuments?:CurrentDocuments;
   plugin(owner:OwnerDeployment,trial:TrialHeader&ComposedTrial):Promise<Omit<JournalTrialPorts,'preparation'|'delivery'> & {
     phases:ReadonlyMap<Phase,Provider>;
-    adapters(member:ComposedSite):SiteAdapters;
+    adapters(member:ComposedSite,serviceInputs:import('./deploy-site').SitePorts['serviceInputs']):SiteAdapters;
   }>;
   ready(root:string,operation:DeployOperation):Promise<void>;
 };
@@ -195,7 +195,7 @@ export function hubOwner(root:string,ports:HubJoin):TrialOwnerIO {
       return {services,conversion,plugin:{...plugin,preparation:{...preparation,inputDocument:trialInputDocument(preparation.inputDocument)},
         delivery:physicalDelivery(connected,spec,hub,owner.retained.scope.cohort,()=>trial.record.read())},site(member){
         const approved=pins.get(member.ctx.site.machine);requireHub(approved,'pins-missing');
-        const adapters=plugin.adapters(member);
+        const adapters=plugin.adapters(member,restricted.inputs);
         return {pins:approved,adapters:spec.cut.mode==='apply'?{...adapters,serviceInputs:restricted.inputs}:adapters};
       }};
     },

@@ -1,3 +1,5 @@
+import {physicalApply} from './deploy-forward';
+import {peerAdapters} from './deploy-publication-peers';
 import {physicalReady} from './deploy-physical-ready';
 import type {OwnerDeployment} from './deploy-compose';
 import type {MigrationSpec} from './fleet-migration';
@@ -9,7 +11,7 @@ import {withTrialWorker} from './deploy-trial-worker';
 import {withMigrationStopWorker} from './deploy-job';
 import {workerPorts} from './deploy-worker-evidence';
 import {requireHub,same} from './deploy-hub-channel';
-import {prepareVerbs,type DbVerb,type Phase,type Provider,type Request,type Site,type Verb} from './deploy-wire';
+import {deployPhases,prepareVerbs,type DbVerb,type Phase,type Provider,type Request,type Site,type Verb} from './deploy-wire';
 
 export function checkHubIdentity(root:string,expected?:string):void {
   try{
@@ -26,7 +28,10 @@ const inspections=['preflight','stage','pause','stop'] as const;
  * delivered journal revision changes before every physical operation. */
 export function physicalJoin(inventory:LaunchInventory):HubJoin {
   requireHub(typeof inventory==='function','launch-inventory-missing');
-  const siteBindings:HubJoin['site']=()=>({launch:physicalLaunch(inventory)});
+  const siteBindings:HubJoin['site']=()=>{
+    const launch=physicalLaunch(inventory);
+    return {launch,apply:(record,site,cold,basis)=>physicalApply(record,site,cold,basis,launch)};
+  };
   function registry(owner:OwnerDeployment,spec:MigrationSpec){
     const {run}=spec;
     function member(site:Site){
@@ -67,17 +72,24 @@ export function physicalJoin(inventory:LaunchInventory):HubJoin {
       return {providers,ready:physicalReady(hub,record,channel)};
     }},
     async ready(root,operation){
-      if(operation!=='trial')throw Error('apply-bindings-missing');
+      if(operation!=='trial' && operation!=='migration')throw Error('apply-bindings-missing');
       checkHubIdentity(root);
     },
-    async plugin(owner,{spec,record}){
+    async plugin(owner,trial){
+      const {spec,record}=trial;
       const {run,cut}=spec;
-      requireHub(cut.mode==='trial' && run===owner.approval.attempt && same((await record.read()).spec,spec),'registry-mismatch');
+      requireHub((cut.mode==='trial' || cut.mode==='apply') && run===owner.approval.attempt && same((await record.read()).spec,spec),'registry-mismatch');
       const {member,registration}=registry(owner,spec);
-      const phases=new Map<Phase,Provider>(inspections.map(step=>[step,registration(step)]));
+      const steps:readonly Phase[]=cut.mode==='trial'?inspections:deployPhases;
+      const phases=new Map<Phase,Provider>(steps.map(step=>[step,registration(step)]));
       const providers=new Map<DbVerb,Provider>();
       for(const verb of prepareVerbs)if(verb!=='db:distribute')providers.set(verb,registration(verb));
-      return {phases,providers,adapters({ctx:{site}}){member(site);return {ledger:'trial'};}};
+      return {phases,providers,adapters({ctx:{site}},serviceInputs){
+        member(site);
+        if(cut.mode==='trial')return {ledger:'trial'};
+        requireHub(typeof serviceInputs==='function','registry-services');
+        return {ledger:'apply',serviceInputs,...peerAdapters(owner,trial)};
+      }};
     },
   };
 }

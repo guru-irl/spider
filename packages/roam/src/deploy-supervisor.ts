@@ -399,7 +399,9 @@ export async function restoreRoster(site:Site, roster:Pick<Roster,'sessions'>, c
     if(inputs.strict!=='migration')return;
     if(!ports.migration)throw Error('migration-quiet-required');
     const proof=await ports.migration(site,q,preparing);
-    if(scope.recovery)requireRecoveryCensus(proof.census,[...current.homes,...scope.unchanged],q.session!,scope.unchanged.map(home=>home.sessionId),!!current.owner);
+    // Each earlier published owner is already bound to this run. The
+    // target must still be stopped unless this is a readback of its launch.
+    if(scope.recovery || current.homes.some(home=>home.owner))requireRecoveryCensus(proof.census,[...current.homes,...scope.unchanged],q.session!,scope.unchanged.map(home=>home.sessionId),!!current.owner);
     else requireMigrationQuiet(proof.census);
     requireMigrationRestarters(proof.restarters);
   };
@@ -550,7 +552,7 @@ export function restartProvider(ports:RestartPorts):import('./deploy-wire').Prov
       const map = privateBytes(artifactPath(site,q.run,q.action,'act','terminals.json'),1048576);
       if (!launch.equals(Buffer.from(canonicalJson(expected))) || !map.equals(Buffer.from(canonicalJson({version:1,run:q.run,action:q.action,terminals})))) throw Error('restart-evidence-conflict');
       await scope.check();
-      if(scope.recovery){
+      if(inputs.strict==='migration'){
         if(!ports.migration)throw Error('migration-quiet-required');
         const proof=await ports.migration(site,q);
         requireRecoveryCensus(proof.census,[...view.homes,...scope.unchanged],q.session!,scope.unchanged.map(home=>home.sessionId),true);

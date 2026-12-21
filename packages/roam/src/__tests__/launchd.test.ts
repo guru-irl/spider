@@ -407,3 +407,16 @@ it("the installed hub pins the same pi PATH resolution as ordinary session launc
   await installHubService(f, f.ports);
   expect(plist(plistAt(f.plistDir, f.globalRoot)).xml).toContain(`<key>SPIDER_ROAM_PI</key><string>${f.pi}</string>`);
 }, 5000);
+
+
+it.each([["group", 0o620], ["other", 0o602]])("refuses a %s-writable managed definition", async (_kind, mode) => {
+  const f = fixture();
+  await installHubService(f, f.ports);
+  const file = plistAt(f.plistDir, f.globalRoot);
+  chmodSync(file, mode);
+  f.calls.length = 0;
+  expect(() => launchd.hubServiceDefinition(f.globalRoot, f.plistDir)).toThrow(/unsafe/i);
+  await expect(removeHubService({ globalRoot: f.globalRoot }, f.ports)).rejects.toThrow(/unsafe/i);
+  expect(f.calls).toEqual([]);
+  expect(existsSync(file)).toBe(true);
+});

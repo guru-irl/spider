@@ -12,7 +12,7 @@ Request a code reviewer via `spider run` to catch issues before they cascade. Th
 ## When to Request Review
 
 **Mandatory:**
-- After each task in subagent-driven development
+- For a saved plan, follow its execution method and project review cadence. Do not add a second task review. Both methods finish with one whole-branch review.
 - After completing major feature
 - Before merge to main
 
@@ -36,43 +36,16 @@ HEAD_SHA=$(git rev-parse HEAD)
 Use a pipeline only when the reviewer's task can be written up front; when the worker's run ends, spider spawns a fresh reviewer with the worker's final output as `{previous}`. Findings require a newly dispatched fix stage; `spider message` cannot resume a finished child or redirect a running one.
 
 **Placeholders:**
-- `{DESCRIPTION}` - Brief summary of what you built
-- `{PLAN_OR_REQUIREMENTS}` - What it should do
-- `{BASE_SHA}` - Starting commit
-- `{HEAD_SHA}` - Ending commit
+- `[DESCRIPTION]` - Brief summary of what you built
+- `[PLAN_OR_REQUIREMENTS]` - What it should do
+- `[BASE_SHA]` - Starting commit
+- `[HEAD_SHA]` - Ending commit
 
 **3. Act on feedback:**
 - Fix Critical issues immediately
 - Fix Important issues before proceeding
 - Note Minor issues for later
 - Push back if reviewer is wrong (with reasoning)
-
-## Example
-
-```
-[Just completed Task 2: Add verification function]
-
-You: Let me request code review before proceeding.
-
-BASE_SHA=$(git log --oneline | grep "Task 1" | head -1 | awk '{print $1}')
-HEAD_SHA=$(git rev-parse HEAD)
-
-[spider run reviewer (context:"fresh", configured reviewer defaults) with filled code-reviewer.md]
-  DESCRIPTION: Added verifyIndex() and repairIndex() with 4 issue types
-  PLAN_OR_REQUIREMENTS: Task 2 from docs/superpowers/plans/deployment-plan.md
-  BASE_SHA: a7981ec
-  HEAD_SHA: 3df7661
-
-[Subagent returns]:
-  Strengths: Clean architecture, real tests
-  Issues:
-    Important: Missing progress indicators
-    Minor: Magic number (100) for reporting interval
-  Assessment: Ready to proceed
-
-You: [Fix progress indicators]
-[Continue to Task 3]
-```
 
 ## Common Rationalizations
 

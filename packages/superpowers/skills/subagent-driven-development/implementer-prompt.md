@@ -16,7 +16,7 @@ spider run:
     ## Task Description
 
     Read your task brief first: [BRIEF_FILE]
-    It contains the full task text from the plan.
+    Follow the Global Constraints if present. Implement only the numbered task in the brief.
 
     ## Context
 

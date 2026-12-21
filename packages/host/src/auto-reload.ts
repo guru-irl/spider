@@ -1,9 +1,10 @@
-import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync, realpathSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { getAgentDir, type ExtensionAPI, type ExtensionContext, type SessionEntry } from "@earendil-works/pi-coding-agent";
+import { getAgentDir, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import { paths, preflightNativeReload } from "@spider/db-core";
+import { readPause, readPauseGeneration, withAdmission } from "@spider/roam/maintenance";
 import { parseBuildId, type BuildIdentity } from "../../../scripts/build-id.mjs";
 import { AUTO_RELOAD_ARG } from "./auto-reload-arg.js";
 import type { LoadedBundle } from "./build-id.js";
@@ -184,6 +185,11 @@ export function registerAutoReload(
 ): { isAutomaticReload: () => boolean; activity: ReloadActivity; pendingBoxUpdate: () => PendingBoxUpdate | undefined } {
   let automaticReload = false;
   let pendingBox: PendingBoxUpdate | undefined;
+  let previous: string | undefined;
+  let pending: ReloadTarget & { token: string; generation: number } | undefined;
+  let nativeRefusal: { key: string; unchanged: () => boolean } | undefined;
+  let observedGeneration: number | undefined;
+  const invalidateForPause = () => { previous = undefined; pendingBox = undefined; pending = undefined; nativeRefusal = undefined; observedGeneration = undefined; };
   let promptDepth = 0;
   let pendingBash: PendingBash[] = [], movePendingBash: PendingBash[] = [];
   const consumedBashResults = new Set<string>(), consumedMoveBashResults = new Set<string>();
@@ -261,11 +267,31 @@ export function registerAutoReload(
     return inspectBash(ctx, true);
   };
   // The idle restart workflow will read this target and revalidate it before acting.
-  const activation = { isAutomaticReload: () => automaticReload, pendingBoxUpdate: () => pendingBox, activity: {
+  const activation = { isAutomaticReload: () => automaticReload, pendingBoxUpdate: () => {
+    const generation = readPauseGeneration(paths.globalRoot);
+    if (readPause(paths.globalRoot) !== null || generation === null || (observedGeneration !== undefined && generation !== observedGeneration)) invalidateForPause();
+    return pendingBox;
+  }, activity: {
     busy: () => interactive.busy(), commandActive: () => interactive.commandActive(), overlayActive: () => interactive.overlayActive(),
     bashRunning: (ctx: ExtensionContext) => inspectBash(ctx, false, true), promptOpen: () => promptDepth > 0, promptDepth: () => promptDepth,
   } };
   if (process.env.PI_SUBAGENT_CHILD === "1") return activation;
+  // An absent roaming directory proves there is no roaming config. Create the
+  // shared fence before reload so a concurrent enrollment or pause uses the
+  // same admission lock. Never repair an existing or unreadable directory.
+  try {
+    const root = paths.globalRoot, roam = join(root, "roam");
+    const stat = lstatSync(root);
+    if (!isAbsolute(root) || resolve(root) !== realpathSync(root) || !stat.isDirectory() || stat.isSymbolicLink() ||
+        typeof process.getuid === "function" && stat.uid !== process.getuid() ||
+        process.platform !== "win32" && (stat.mode & 0o022) !== 0) throw Error("Unsafe root");
+    try { lstatSync(roam); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      try { mkdirSync(roam, { mode: 0o700 }); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+    }
+  } catch { /* Maintenance reads remain closed if initialization was unsafe. */ }
   // Rebuilt bundles have separate module instances, but the process survives reload.
   // Keep attempts in a versioned process-wide slot so an old build cannot loop.
   const key = Symbol.for("spider.auto-reload.v1");
@@ -291,9 +317,7 @@ export function registerAutoReload(
   };
   let timer: ReturnType<typeof setInterval> | undefined;
   let stopInput: (() => void) | undefined;
-  let previous: string | undefined;
-  let pending: ReloadTarget & { token: string } | undefined;
-  let nativeRefusal: { key: string; unchanged: () => boolean } | undefined;
+  let generation = 0;
   let lastActivity = Date.now();
   const activity = () => { lastActivity = Date.now(); };
   const eligible = (ctx: ExtensionContext) =>
@@ -315,6 +339,10 @@ export function registerAutoReload(
     if (verifiedRollback) announced?.clear();
   };
   const reportBoxUpdate = (ctx: ExtensionContext, target: PendingBoxUpdate, manual = false) => {
+    const generation = readPauseGeneration(paths.globalRoot);
+    if (readPause(paths.globalRoot) !== null || generation === null) { invalidateForPause(); return; }
+    if (observedGeneration !== undefined && observedGeneration !== generation) { invalidateForPause(); return; }
+    observedGeneration = generation;
     pendingBox = target;
     if (manual || !announced?.has(target.key)) {
       announced?.add(target.key);
@@ -337,6 +365,7 @@ export function registerAutoReload(
     return false;
   };
   const stop = () => {
+    generation++;
     clearInterval(timer); timer = undefined;
     stopInput?.(); stopInput = undefined;
     clearBoxObservation();
@@ -348,9 +377,7 @@ export function registerAutoReload(
     if (shared.active === owner) shared.active = undefined;
   };
   const owner = { stop };
-  pi.registerCommand("spider-reload", {
-    description: "Reload spider when the session is idle",
-    handler: async (args, ctx) => {
+  const executeReload = async (args: string, ctx: ExtensionCommandContext) => {
       const internal = args.trim().startsWith(AUTO_RELOAD_ARG);
       if (box) {
         if (internal) return;
@@ -393,6 +420,7 @@ export function registerAutoReload(
         return;
       }
       if (target) {
+        if (readPauseGeneration(paths.globalRoot) !== target.generation) { previous = undefined; return; }
         try {
           if (readTarget()?.key !== target.key) { previous = undefined; return; }
         } catch { previous = undefined; return; }
@@ -415,6 +443,28 @@ export function registerAutoReload(
         automaticReload = false;
         // Reload invalidates ctx; only the process-wide marker is safe to touch here.
         if (target && shared.notice === target) shared.notice = undefined;
+      }
+  };
+  pi.registerCommand("spider-reload", {
+    description: "Reload spider when the session is idle",
+    handler: async (args, ctx) => {
+      const manual = !args.trim().startsWith(AUTO_RELOAD_ARG);
+      const refused = () => { if (manual && ctx.hasUI) ctx.ui.notify("Reload unavailable during maintenance.", "info"); };
+      if (readPause(paths.globalRoot) !== null) { invalidateForPause(); refused(); return; }
+      const issued = generation;
+      let executing = false;
+      try {
+        const result = await withAdmission(paths.globalRoot, async () => {
+          if (issued !== generation) { refused(); return; }
+          if (readPauseGeneration(paths.globalRoot) === null) { invalidateForPause(); refused(); return; }
+          executing = true;
+          await executeReload(args, ctx);
+        });
+        if (!result.admitted) { if (issued === generation) invalidateForPause(); refused(); }
+      } catch (error) {
+        if (executing) throw error;
+        if (issued === generation) invalidateForPause();
+        refused();
       }
     },
   });
@@ -461,7 +511,7 @@ export function registerAutoReload(
     if (!box && event.reason === "reload" && shared.notice) {
       const notice = shared.notice;
       shared.notice = undefined;
-      if (eligible(ctx) && loadedKey === notice.key) {
+      if (readPause(paths.globalRoot) === null && readPauseGeneration(paths.globalRoot) !== null && eligible(ctx) && loadedKey === notice.key) {
         ctx.ui.notify(`Spider updated to ${notice.identity.sha.slice(0, 7)}.`, "info");
       }
     }
@@ -471,6 +521,11 @@ export function registerAutoReload(
     if (!box) stopInput = ctx.ui.onTerminalInput?.(() => { activity(); return undefined; });
     timer = setInterval(() => {
       try {
+        if (readPause(paths.globalRoot) !== null) { invalidateForPause(); return; }
+        const generation = readPauseGeneration(paths.globalRoot);
+        if (generation === null) { invalidateForPause(); return; }
+        if ((pending && pending.generation !== generation) || (observedGeneration !== undefined && observedGeneration !== generation)) invalidateForPause();
+        observedGeneration = generation;
         if (!eligibleAdmission() || !enabled(ctx.cwd)) { clearBoxObservation(); return; }
         if (box) {
           const observation = readBoxObservation(box, loadedKey);
@@ -490,7 +545,8 @@ export function registerAutoReload(
         if (nativeRefusal?.key !== key) nativeRefusal = undefined;
         if (confirmed && !attempted.has(key) && !pending && ready(ctx) && !nativeRefusal?.unchanged() &&
             nativeReady(ctx, fileURLToPath(bundle.url), target, true)) {
-          pending = { ...target, token: randomUUID() };
+          if (readPause(paths.globalRoot) !== null || readPauseGeneration(paths.globalRoot) !== generation) { invalidateForPause(); return; }
+          pending = { ...target, token: randomUUID(), generation };
           try { pi.sendUserMessage(`/spider-reload ${AUTO_RELOAD_ARG}${pending.token}`, { expandPromptTemplates: true }); }
           catch { pending = undefined; }
         }

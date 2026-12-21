@@ -10,6 +10,7 @@ import { parseV0AgentReply, parseV0AgentRequest, parseV0RelayAgentRequest, V0_IN
 import { readPeerRevocation } from "./revocation";
 import { skippedProjectDbNotice, v0SessionCatalog } from "./relocate/session-catalog";
 import { requestV0Services, runV0Service, type V0PlacementControlServices } from "./relocate/service";
+import { startMaintenanceHub } from "./maintenance-hub";
 import { startV0Hub, runV0Agent, V0HubLockRefusal, recoverMacHomeWithoutHub } from "./relocate/runtime";
 import type { V0Result } from "./relocate/types";
 import { corePinDiagnostics, corePinDiagnosticText } from "./core-pin-diagnostics";
@@ -67,6 +68,10 @@ const HELP = `Usage: spider <command>
   spider roam setup [--hc <absolute path>] [--json]
   spider roam status [--json]
   spider roam sync [machine]
+  spider roam preflight --request <file>
+  spider roam maintenance pause|resume --run <uuid> --record <file>
+  spider roam maintenance status --run <uuid>
+  spider roam fleet start|status|resume --run-dir <dir> [--spec <file> | --receipt <file>]
   spider roam enable|disable
   spider roam doctor [machine]
   spider roam enroll <alias> --node <path> --hc <path> --box-root <path>
@@ -206,16 +211,18 @@ function setupPendingCause(error: unknown): { code: string } {
 export async function main(argv: readonly string[], io: CommandIO, options?: { ledgerUpgrade?: UpgradeCliPorts; bundleUrl?: URL; stdin?: Buffer; pairPorts?: LocalPairPorts; fencePort?: typeof requestHelperFence; intercomOptions?: IntercomCliOptions; intercomDoctor?: Parameters<typeof runLocalDoctor>[0]["intercomDoctor"]; runDisabledForget?: RunDisabledForget; moveFactory?: import("./move-runtime-contracts").MoveRuntimeFactory; placementFactory?: import("./contracts").PlacementFactory; v0?: { hub?(root: string): Promise<{ stop(): Promise<void> }>; services?: V0PlacementControlServices; catalog?: readonly { id: string; name: string | null }[]; confirmation?(prompt: string): Promise<string | null>; agent?(input: unknown, root: string): Promise<V0Result<unknown>>; intercom?(input: unknown, root: string): Promise<V0AgentReply | null>; lifecycle?: Partial<V0ServiceOptions> } }): Promise<number> {
   if (options?.ledgerUpgrade && argv[0] === "control" && argv[1] === "migrate") return runLedgerUpgradeCli(argv.slice(2), io, options.ledgerUpgrade);
   if (argv[0] === "control" && argv[1] === "migrate" && argv[2] === "collect") {
-    const use = "Use spider control migrate collect --cohort <name> --sources <file> --out <file>.\n";
-    if (argv.length !== 9) { io.err(use); return 2; }
+    const use = "Use spider control migrate collect --cohort <name> --sources <file> --out <file> [--format 1|2].\n";
+    if (argv.length !== 9 && argv.length !== 11) { io.err(use); return 2; }
     const options = new Map<string, string>();
     for (let i = 3; i < argv.length; i += 2) {
-      if (!["--cohort", "--sources", "--out"].includes(argv[i]) || options.has(argv[i]) || !argv[i + 1] || argv[i + 1].startsWith("--")) { io.err(use); return 2; }
+      if (!["--cohort", "--sources", "--out", "--format"].includes(argv[i]) || options.has(argv[i]) || !argv[i + 1] || argv[i + 1].startsWith("--")) { io.err(use); return 2; }
       options.set(argv[i], argv[i + 1]);
     }
-    if (options.size !== 3) { io.err(use); return 2; }
+    if (!["--cohort", "--sources", "--out"].every(key => options.has(key)) ||
+        options.has("--format") && !["1", "2"].includes(options.get("--format")!)) { io.err(use); return 2; }
     try {
-      const result = collectToFile(options.get("--cohort")!, options.get("--sources")!, options.get("--out")!);
+      const format = options.get("--format") === "2" ? 2 : 1;
+      const result = collectToFile(options.get("--cohort")!, options.get("--sources")!, options.get("--out")!, format);
       io.out(`Collected ${result.files} files with ${result.holds} holds. SHA256 ${result.sha256}\n`);
       return 0;
     } catch (error) {
@@ -249,6 +256,9 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { l
     io.out(HELP);
     return 0;
   }
+  if (argv[0] === "roam" && argv[1] === "preflight") return (await import("./preflight")).runPreflight(argv.slice(2), io);
+  if (argv[0] === "roam" && argv[1] === "maintenance") return (await import("./maintenance-cli")).runMaintenance(root, argv.slice(2), io);
+  if (argv[0] === "roam" && argv[1] === "fleet") return (await import("./fleet-cli")).runFleet(argv.slice(2), io);
   if (argv[0] === "roam" && argv[1] === "setup") {
     const json = argv.at(-1) === "--json", args = argv.slice(2, json ? -1 : undefined);
     const use = "Use spider roam setup [--hc <absolute path>] [--json].\n";
@@ -354,7 +364,7 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { l
   }
   if (argv[0] === "roam" && argv[1] === "hub-v0") {
     if(argv.length!==2){io.err("Use spider roam hub-v0.\n");return 2;}
-    try{await runV0Service(()=> (options?.v0?.hub ?? startV0Hub)(root));return 0;}
+    try{await runV0Service(()=>startMaintenanceHub(root, () => (options?.v0?.hub ?? startV0Hub)(root)));return 0;}
     catch(error){io.err(error instanceof V0HubLockRefusal ? `${error.message}\n` : "The v0 hub could not start. Check the local roaming configuration.\n");return 1;}
   }
   if (argv[0] === "roam" && ["relocate", "set-home"].includes(argv[1])) {
@@ -667,13 +677,9 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { l
   }
   if (argv[0] === "roam" && argv[1] === "hub" && argv.length === 2) {
     try {
-      const hub = await startProductionHub(root, { moveFactory: options?.moveFactory, placementFactory: options?.placementFactory });
-      try {
-        await new Promise<void>(done => {
-          const stop = () => { process.off("SIGINT", stop); process.off("SIGTERM", stop); done(); };
-          process.once("SIGINT", stop); process.once("SIGTERM", stop);
-        });
-      } finally { await hub.stop(); }
+      await runV0Service(() => startMaintenanceHub(root, () => startProductionHub(root, {
+        moveFactory: options?.moveFactory, placementFactory: options?.placementFactory,
+      })));
       return 0;
     } catch { io.err("Cannot start the roaming hub. Run spider roam doctor.\n"); return 1; }
   }

@@ -24,10 +24,12 @@ Choose Inline when the user selected it, or when per-task subagents are not avai
 
 Read the saved plan and relevant spec, then use the plan to identify the next task before workspace setup. Recover the existing plan ledger rather than recreating the plan.
 
+Before the first edit, check `git branch --show-current` in the execution worktree. Approval to implement is not permission to commit on the default branch. Use the agreed feature branch unless the user explicitly chose the default branch. Run helpers by absolute path from the execution worktree, even when the saved plan is in another checkout. Use numeric `Task N:` headings. Stop on a failed extraction rather than reusing an old brief.
+
 1. Run `bash ../subagent-driven-development/scripts/sdd-workspace PLAN_FILE`
    through `spider exec`. Use its **returned absolute** directory under
    `.superpowers/sdd/` for every artifact. It records the normalized plan
-   path in `plan-path` and creates a self-ignoring `.gitignore`.
+   path in `plan-path` and creates `.gitignore` only if absent.
 2. Read `<workspace>/progress.md`. A new ledger begins with
    `# SDD ledger — plan: <canonical plan-path value>`. If the first line
    names a different plan, stop, do not reset. `Task N: complete` means
@@ -76,7 +78,7 @@ Run through `spider exec`:
 
 `bash scripts/task-done PLAN_FILE N BASE -- TEST_COMMAND [ARGS...]`
 
-Use the task's full covering test command. The script preserves full output in `<workspace>/task-N-tests.log`, prints the last lines and returns the **real command exit code**. Only on success does it append `Task N: complete (commits <base7>..<head7>, tests: <command> → <last result>)` to the ledger, creating a plan-ID first line if this is a new ledger. A failed test adds no completion line. Read its output. With Spider, record the verified task result and, when applicable, the completed step in the workstream using its current revision. Then take the next task. A legacy progress file keeps its original first line.
+Use the task's full covering test command. The script preserves full output in `<workspace>/task-N-tests.log`, prints the last lines and returns the **real command exit code**. Only on success does it append `Task N: complete (commits <base7>..<head7>, tests: <command> → exit 0 — <last result> (log: task-N-tests.log))` to the ledger, creating a plan-ID first line if this is a new ledger. A silent success records `exit 0 (no output)` and the log path. A failed test adds no completion line. Read its output. With Spider, record the verified task result and, when applicable, the completed step in the workstream using its current revision. Then take the next task. A legacy progress file keeps its original first line.
 
 Task completion does not mean delivery. Keep the workstream active through review, merge, rollout, and any remaining checks required by `doneWhen`. The parent alone verifies the promised outcome and records delivery with a verification reference and dispositions for every required step.
 
@@ -98,6 +100,8 @@ Task completion does not mean delivery. Keep the workstream active through revie
 | "I'll fix minors too" | Ledger deferred minors instead of expanding scope without approval. |
 
 ## Final Review and Rulings
+
+Read the plan again for closing sections outside the task briefs. Run the checks they name and compare each result with its expected outcome before preparing the final diff. Do not repeat plan authoring or handoff instructions.
 
 After all tasks, generate
 `bash ../subagent-driven-development/scripts/review-package PLAN_FILE MERGE_BASE HEAD`

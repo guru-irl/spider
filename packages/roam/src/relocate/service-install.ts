@@ -39,6 +39,56 @@ function definition(file: string, rootLine: string, v0: boolean) {
   } finally { closeSync(fd); }
 }
 
+const allowedEnvironment = new Set(["SPIDER_GLOBAL_ROOT", "SPIDER_ROAM_PI", "PI_CODING_AGENT_DIR", "SPIDER_ROAM_HC", "HC_SESSION", "HC_SOCKET", "PATH"]);
+
+// Accept complete systemd words only. Quoted and escaped spaces stay inside
+// their word; an unrecognized form is safer to refuse than to reinterpret.
+function environmentNames(value: string): string[] {
+  const names: string[] = [];
+  let i = 0;
+  while (i < value.length) {
+    while (i < value.length && /[ \t]/.test(value[i])) i++;
+    if (i === value.length) break;
+    const quote = value[i] === '"' || value[i] === "'" ? value[i++] : "";
+    const start = i;
+    while (i < value.length) {
+      const c = value[i];
+      if (c === "\\") { if (++i === value.length) throw new Error("Unsafe roaming supervisor definition."); i++; continue; }
+      if (quote ? c === quote : /[ \t]/.test(c)) break;
+      if (!quote && (c === '"' || c === "'")) throw new Error("Unsafe roaming supervisor definition.");
+      i++;
+    }
+    const assignment = value.slice(start, i);
+    if (quote && (value[i++] !== quote || i < value.length && !/[ \t]/.test(value[i]))) throw new Error("Unsafe roaming supervisor definition.");
+    const match = /^([A-Za-z_][A-Za-z0-9_]*)=/.exec(assignment);
+    if (!match || !allowedEnvironment.has(match[1])) throw new Error("Unsafe roaming supervisor definition.");
+    names.push(match[1]);
+  }
+  if (!names.length) throw new Error("Unsafe roaming supervisor definition.");
+  return names;
+}
+
+export function supervisorServiceDefinition(directory: string, root: string, v0: boolean): { dev: number; ino: number; text: string } | null {
+  const escaped = `SPIDER_GLOBAL_ROOT=${root}`.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/%/g, "%%");
+  const result = definition(join(directory, v0 ? v0Unit : legacyUnit), `Environment="${escaped}"`, v0);
+  if (!result) return null;
+  const allowed: Record<string, readonly string[]> = {
+    Unit: ["Description", "StartLimitIntervalSec"],
+    Service: ["Type", "ExecStart", "Environment", "Restart", "RestartSec", "Nice", "IOSchedulingClass", "RestartSteps", "RestartMaxDelaySec", "UMask"],
+    Install: ["WantedBy"],
+  };
+  const seen = new Set<string>(); let section = "";
+  for (const raw of result.text.split("\n")) {
+    const line = raw.trim(); if (!line || line.startsWith("#")) continue;
+    if (/^\[[A-Za-z]+\]$/.test(line)) { section = line.slice(1, -1); if (!allowed[section] || seen.has(section)) throw new Error("Unsafe roaming supervisor definition."); seen.add(section); continue; }
+    const key = line.slice(0, line.indexOf("="));
+    if (!allowed[section]?.includes(key)) throw new Error("Unsafe roaming supervisor definition.");
+    const ids = key === "Environment" ? environmentNames(line.slice(line.indexOf("=") + 1)).map(name => `${section}:Environment:${name}`) : [`${section}:${key}`];
+    for (const id of ids) { if (seen.has(id)) throw new Error("Unsafe roaming supervisor definition."); seen.add(id); }
+  }
+  return result;
+}
+
 export async function removeLocalSupervisor(ports: SupervisorInstallPorts, rootLine: string, v0: boolean): Promise<string | null> {
   const name = v0 ? v0Unit : legacyUnit, file = join(ports.unitDir, name);
   assertTestConfigPath(file);

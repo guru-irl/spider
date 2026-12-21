@@ -13,7 +13,8 @@ spider run:
     (including appended fix results), and [DIFF_FILE]. The prior findings
     to check, verbatim: [FINDINGS]. FIX_BASE was [FIX_BASE_SHA]; HEAD is
     [HEAD_SHA]. The diff file comes from
-    bash scripts/review-package PLAN_FILE FIX_BASE HEAD.
+    bash scripts/review-package PLAN_FILE FIX_BASE HEAD, run by absolute path
+    from the execution worktree.
 
     Your review is read-only: do not edit source, index, HEAD or branch state.
     Do not dispatch subagents. Do not assume the implementer's claims or test

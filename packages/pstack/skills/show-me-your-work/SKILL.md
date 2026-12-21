@@ -53,7 +53,7 @@ Commit it only when the work is ambitious enough that a reviewer needs the trail
 
 ## Audit the log against the transcript
 
-At the end of the run, before handing back, check the log told the truth. Read this run's transcript, the pi session file for this conversation. Pi keeps it under `~/.pi/agent/sessions/`, in the directory for the current working directory, unless a session directory is configured. `spider search` over sessions also finds it. Don't read across other directories there. That reads unrelated private chats. Walk this run's rows against what actually happened. Each stretch of them begins at one of this run's `start` rows, or at the first row if this run created the log, and ends at the next `start` row of another run:
+At the end of the run, before handing back, check the log told the truth. Read only this conversation's Pi session file. Don't search other sessions, even in the same workspace. That reads unrelated private chats. Walk this run's rows against what actually happened. Each stretch of them begins at one of this run's `start` rows, or at the first row if this run created the log, and ends at the next `start` row of another run:
 
 - Check that every row maps to a real decision or action.
 - Check that each row's evidence resolves and shows what the row claims.
@@ -63,7 +63,7 @@ Correct the log, not the story. The audit never edits or removes a row, even an 
 
 ## Cross-model review of the trail
 
-Before handing back, spawn a reviewer with `spider run` (`agent: "reviewer"`, `context: "fresh"`, told not to edit files) on a model from a different family than the one that did the work. Self-review is not a substitute. The subagent reads the audit trail and the run's transcript, then flags what the user should pay attention to. Not a redo of the work, a scan for what's suboptimal or risky. Pick its `thinking` level for the job.
+Before handing back, use `spider run` to spawn a read-only reviewer (`agent: "reviewer"`, `context: "fresh"`) on another vendor's model than the one that did the work. Self-review is not a substitute. Give the reviewer only the audit trail and this conversation's Pi session file. The reviewer reads both and flags what the user should pay attention to. Not a redo of the work, a scan for what's suboptimal or risky. Pick the reviewer's `thinking` level for the job.
 
 - Decisions logged with weak or absent evidence.
 - Verification steps skipped or claimed without proof in the transcript.

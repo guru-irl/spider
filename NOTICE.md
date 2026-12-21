@@ -193,8 +193,7 @@ This software is provided by the copyright holders and contributors “as is” 
 - Author: Lauren Tan.
 - License: MIT.
 - Copyright (c) 2026 Lauren Tan.
-- Spider takes the original text of 31 skills through pstack-claude and
-  `ketchup` and `ketchup-video` directly from this repository.
+- Spider adapts all 33 bundled pstack skills from `pstack/skills/` in this repository.
 
 ```text
 MIT License
@@ -226,9 +225,7 @@ SOFTWARE.
 - Author: Michael Denyer.
 - License: MIT.
 - Copyright (c) 2026 Michael Denyer. Its license also retains Lauren Tan's copyright above.
-- Spider takes the port's 31 skills and ports the scheduler from
-  `plugins/pstack/pi/schedule.ts` and `plugins/pstack/pi/one-shot.ts` into
-  `packages/host/src/loop/` for `spider loop` and `spider schedule`.
+- Spider retains credit for earlier skill adaptations and the decision log helper. It ports the scheduler from `plugins/pstack/pi/schedule.ts` and `plugins/pstack/pi/one-shot.ts` into `packages/host/src/loop/` for `spider loop` and `spider schedule`.
 - Spider ports the sleep guard from `plugins/pstack/pi/sleep-wait.ts` into
   `packages/host/src/routing/sleep-wait.ts`.
 

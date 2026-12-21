@@ -1,0 +1,240 @@
+import { createHash } from "node:crypto";
+import { chmodSync, linkSync, mkdtempSync, mkdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { expect, onTestFinished, test } from "vitest";
+import { verifyReceipt } from "../fleet-evidence.js";
+
+const target = "11111111-1111-4111-8111-111111111111";
+const action = "22222222-2222-4222-8222-222222222222";
+const runId = "33333333-3333-4333-8333-333333333333";
+const digest = "a".repeat(64);
+const other = "b".repeat(64);
+
+function canonical(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
+  if (value !== null && typeof value === "object") return `{${Object.entries(value).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => `${JSON.stringify(k)}:${canonical(v)}`).join(",")}}`;
+  return JSON.stringify(value);
+}
+function hash(value: unknown): string { return createHash("sha256").update(canonical(value) + "\n").digest("hex"); }
+
+function fixture(step = "install") {
+  const directory = mkdtempSync(join(tmpdir(), "fleet-evidence-"));
+  onTestFinished(() => rmSync(directory, { recursive: true, force: true }));
+  mkdirSync(join(directory, "inbox"), { mode: 0o700 });
+  const now = Date.now();
+  const intent = { target, action, step };
+  const run: any = { directory, specSha256: other, spec: { version: 1, run: runId, readyAt: now - 2000, releaseSha256: digest, schema: 1, runtime: "node", build: "new", machines: [target], homes: [], scopeSha256: digest, authoritySha256: digest, settings: { [target]: digest } }, revision: 1, deadline: now + 598000, lastAt: now, targets: [{ target, history: [{ intent, intentAt: now - 1000, revision: 1, result: null }], next: "observe" }], next: ["observe"] };
+  const reference = `${target}.${action}.json`;
+  const input = { target, action, reference };
+  const receipt: any = { version: 1, run: runId, ...intent, revision: 1, at: now - 100, digest, owner: null, reference, exit: 0 };
+  const observed: any = { action, target, at: now - 50, job: "independent-job", digest, facts: { run: runId, step, revision: 1, specSha256: other, releaseSha256: digest, filesSha256: digest, launchSha256: digest, native: { ok: true, launchSha256: digest } } };
+  receipt.digest = observed.digest = hash(observed.facts);
+  const write = () => writeFileSync(join(directory, "inbox", reference), JSON.stringify(receipt), { mode: 0o600 });
+  write();
+  return { run, input, receipt, observed, write };
+}
+
+test("only independent matching install evidence yields success", () => {
+  const f = fixture();
+  expect(verifyReceipt(f.run, f.input, f.observed)).toMatchObject({ kind: "success", digest: f.receipt.digest });
+  f.observed.digest = other;
+  expect(verifyReceipt(f.run, f.input, f.observed)).toMatchObject({ kind: "hold", reason: "evidence-conflict" });
+});
+
+function reseal(f: ReturnType<typeof fixture>) {
+  f.receipt.digest = f.observed.digest = hash(f.observed.facts);
+  f.write();
+}
+
+test.each([
+  ["spec binding", (f: any) => { f.observed.facts.specSha256 = digest; }, "evidence-conflict"],
+  ["release", (f: any) => { f.observed.facts.releaseSha256 = other; }, "evidence-conflict"],
+  ["settings", (f: any) => { f.observed.facts.settingsSha256 = other; }, "settings-mismatch"],
+  ["native probe", (f: any) => { f.observed.facts.native.ok = false; }, "evidence-conflict"],
+  ["launch binding", (f: any) => { f.observed.facts.launchSha256 = other; }, "evidence-conflict"],
+  ["unknown fact", (f: any) => { f.observed.facts.claimedHealthy = true; }, "evidence-conflict"],
+])("holds on independent %s mismatch", (_name, mutate, reason) => {
+  const f = fixture(); mutate(f); reseal(f);
+  expect(verifyReceipt(f.run, f.input, f.observed)).toMatchObject({ kind: "hold", reason });
+});
+
+test("does not promote missing replies, observations or failed installs", () => {
+  const f = fixture();
+  expect(verifyReceipt(f.run, { ...f.input, reference: null }, f.observed)).toMatchObject({ kind: "observe", reason: "missing-reply" });
+  expect(verifyReceipt(f.run, f.input, null)).toMatchObject({ kind: "observe", reason: "observation-missing" });
+  f.receipt.exit = 1; f.write();
+  expect(verifyReceipt(f.run, f.input, f.observed)).toMatchObject({ kind: "failed", reason: "explicit-failure" });
+});
+
+test.each(["target", "action", "revision", "reference", "run", "step"])("rejects a receipt with changed %s", key => {
+  const f = fixture(); f.receipt[key] = "wrong"; f.write();
+  expect(verifyReceipt(f.run, f.input, f.observed)).toMatchObject({ kind: "hold", reason: "receipt-invalid" });
+});
+
+test("rejects linked or publicly readable inbox files", () => {
+  const f = fixture(); const file = join(f.run.directory, "inbox", f.input.reference);
+  chmodSync(file, 0o644);
+  expect(verifyReceipt(f.run, f.input, f.observed)).toMatchObject({ kind: "hold", reason: "receipt-invalid" });
+  chmodSync(file, 0o600); const copy = join(f.run.directory, "linked"); linkSync(file, copy);
+  expect(verifyReceipt(f.run, f.input, f.observed)).toMatchObject({ kind: "hold", reason: "receipt-invalid" });
+  unlinkSync(file); symlinkSync(copy, file);
+  expect(verifyReceipt(f.run, f.input, f.observed)).toMatchObject({ kind: "hold", reason: "receipt-invalid" });
+});
+
+function adoption() {
+  const f = fixture("adoption");
+  const home = { sessionId: "s1", machine: target, epoch: 5, owner: { pid: 10, birth: "old" }, role: "ordinary", build: "old" };
+  f.run.spec.homes = [home]; f.run.targets[0].history[0].intent.session = "s1";
+  f.receipt.session = "s1"; f.receipt.owner = { pid: 11, birth: "new" };
+  f.observed.facts.homes = [{ ...home, owner: { pid: 11, birth: "new" }, build: "new" }];
+  f.observed.facts.censusAt = f.observed.at; reseal(f);
+  return f;
+}
+
+test("a fresh successor succeeds; the old process and partial identity changes do not", () => {
+  const f = adoption();
+  expect(verifyReceipt(f.run, f.input, f.observed)).toMatchObject({ kind: "success" });
+  f.observed.facts.homes[0].owner = { pid: 10, birth: "old" }; f.receipt.owner = { pid: 10, birth: "old" }; reseal(f);
+  expect(verifyReceipt(f.run, f.input, f.observed)).toMatchObject({ kind: "hold", reason: "owner-drift" });
+  f.observed.facts.homes[0].owner = { pid: 11, birth: "old" }; f.receipt.owner = { pid: 11, birth: "old" }; reseal(f);
+  expect(verifyReceipt(f.run, f.input, f.observed)).toMatchObject({ kind: "hold", reason: "owner-drift" });
+});
+
+test.each([
+  ["epoch", (f: any) => { f.observed.facts.homes[0].epoch++; }, "owner-drift"],
+  ["build", (f: any) => { f.observed.facts.homes[0].build = "old"; }, "build-mismatch"],
+  ["stale census", (f: any) => { f.observed.facts.censusAt -= 121000; }, "stale"],
+  ["receipt owner", (f: any) => { f.receipt.owner.birth = "different"; }, "owner-drift"],
+])("adoption rejects %s", (_name, mutate, reason) => {
+  const f = adoption(); mutate(f); reseal(f);
+  expect(verifyReceipt(f.run, f.input, f.observed)).toMatchObject({ kind: "hold", reason });
+});
+
+test("retention requires explicit authority and an already-current build", () => {
+  const f = adoption(); f.run.spec.homes[0].build = "new";
+  f.observed.facts.homes[0].owner = { pid: 10, birth: "old" }; f.receipt.owner = { pid: 10, birth: "old" };
+  f.observed.facts.retain = { sessionId: "s1", pid: 10, birth: "old", authoritySha256: digest }; reseal(f);
+  expect(verifyReceipt(f.run, f.input, f.observed)).toMatchObject({ kind: "success" });
+  f.observed.facts.retain.authoritySha256 = other; reseal(f);
+  expect(verifyReceipt(f.run, f.input, f.observed)).toMatchObject({ kind: "hold", reason: "owner-drift" });
+});
+
+test("pause and resume require a jobs observation", () => {
+  for (const step of ["pause", "resume"]) {
+    const f = fixture(step);
+    expect(verifyReceipt(f.run, f.input, f.observed)).toMatchObject({ kind: "observe", reason: "observation-missing" });
+    f.observed.facts.jobs = []; reseal(f);
+    expect(verifyReceipt(f.run, f.input, f.observed)).toMatchObject({ kind: "observe", reason: "observation-missing" });
+    expect(verifyReceipt(f.run, f.input, f.observed, [])).toMatchObject({ kind: "success" });
+  }
+});
+
+test("pause and resume prove the complete snapshot and required job states", () => {
+  const active = { mode: "hub" as const, label: "hub", definitionSha256: digest, node: "/node", path: "/path", active: true as const, pid: 12, birth: "old" };
+  const inactive = { ...active, active: false as const, pid: null, birth: null, path: "" };
+  for (const step of ["pause", "resume"]) {
+    const f = fixture(step);
+    f.observed.facts.jobs = [active]; reseal(f);
+    expect(verifyReceipt(f.run, f.input, f.observed)).toMatchObject({ kind: "observe", reason: "observation-missing" });
+    expect(verifyReceipt(f.run, f.input, f.observed, [active])).toMatchObject({ kind: "hold", reason: "evidence-conflict" });
+    f.observed.facts.jobs = [step === "pause" ? inactive : { ...active, pid: 13, birth: "new" }]; reseal(f);
+    expect(verifyReceipt(f.run, f.input, f.observed, [active])).toMatchObject({ kind: "success" });
+    f.observed.facts.jobs = []; reseal(f);
+    expect(verifyReceipt(f.run, f.input, f.observed, [active])).toMatchObject({ kind: "hold", reason: "evidence-conflict" });
+    f.observed.facts.jobs = [inactive, inactive]; reseal(f);
+    expect(verifyReceipt(f.run, f.input, f.observed, [active, active])).toMatchObject({ kind: "hold", reason: "evidence-conflict" });
+  }
+});
+
+
+test("receipt comparison rejects missing, extra, changed or unexpectedly active jobs", () => {
+  const active = { mode: "hub" as const, label: "hub", definitionSha256: digest, node: "/node", path: "/path", active: true as const, pid: 12, birth: "old" };
+  const stopped = { ...active, active: false as const, pid: null, birth: null, path: "" };
+  const idle = { ...stopped, mode: "hub-v0" as const, label: "idle" };
+  for (const step of ["pause", "resume"]) {
+    const f = fixture(step), healthy = step === "pause" ? stopped : { ...active, pid: 13, birth: "new" };
+    for (const jobs of [[healthy], [healthy, idle, idle], [{ ...healthy, node: "/other" }, idle],
+      [healthy, { ...idle, active: true, pid: 20, birth: "new", path: "/path" }]]) {
+      f.observed.facts.jobs = jobs; reseal(f);
+      expect(verifyReceipt(f.run, f.input, f.observed, [active, idle])).toMatchObject({ kind: "hold", reason: "evidence-conflict" });
+    }
+    f.observed.facts.jobs = [healthy, idle]; reseal(f);
+    expect(verifyReceipt(f.run, f.input, f.observed, [active, idle])).toMatchObject({ kind: "success" });
+  }
+});
+
+test("verify needs a fresh matching census and clean structured health", () => {
+  const f = fixture("verify");
+  f.observed.facts.censusAt = f.observed.at; f.observed.facts.homes = [];
+  f.observed.facts.health = { doctor: "ok", status: "ok", sync: "ok" }; reseal(f);
+  expect(verifyReceipt(f.run, f.input, f.observed)).toMatchObject({ kind: "success" });
+  f.observed.facts.health.doctor = "warn"; reseal(f);
+  expect(verifyReceipt(f.run, f.input, f.observed)).toMatchObject({ kind: "hold", reason: "health-failed" });
+});
+
+test("verify requires absent owners, including for a session receipt", () => {
+  const f = fixture("verify");
+  const home = { sessionId: "s1", machine: target, epoch: 5, owner: { pid: 10, birth: "old" }, role: "ordinary", build: "old" };
+  f.run.spec.homes = [home];
+  f.run.targets[0].history[0].intent.session = "s1";
+  f.receipt.session = "s1"; f.receipt.owner = null;
+  f.observed.facts.censusAt = f.observed.at;
+  f.observed.facts.homes = [{ ...home, owner: null }];
+  f.observed.facts.health = { doctor: "ok", status: "ok", sync: "ok" }; reseal(f);
+  expect(verifyReceipt(f.run, f.input, f.observed)).toMatchObject({ kind: "success" });
+  f.observed.facts.homes[0].owner = home.owner; f.receipt.owner = home.owner; reseal(f);
+  expect(verifyReceipt(f.run, f.input, f.observed)).toMatchObject({ kind: "hold" });
+});
+
+test("adoption accepts a new owner for a previously absent home", () => {
+  const f = adoption();
+  f.run.spec.homes[0].owner = null;
+  expect(verifyReceipt(f.run, f.input, f.observed)).toMatchObject({ kind: "success" });
+  f.observed.facts.homes[0].owner = null; f.receipt.owner = null; reseal(f);
+  expect(verifyReceipt(f.run, f.input, f.observed)).toMatchObject({ kind: "hold", reason: "owner-drift" });
+});
+
+test("a nonzero receipt from the wrong owner is not a bound failure", () => {
+  const f = fixture("install"); f.receipt.owner = { pid: 7, birth: "unbound" }; f.receipt.exit = 1; f.write();
+  expect(verifyReceipt(f.run, f.input, f.observed)).toMatchObject({ kind: "hold", reason: "receipt-invalid" });
+});
+
+test("missing required facts stay pending; a fact mutated after hashing is held", () => {
+  const f = fixture(); delete f.observed.facts.run; reseal(f);
+  expect(verifyReceipt(f.run, f.input, f.observed)).toMatchObject({ kind: "observe", reason: "observation-missing" });
+  f.observed.facts.run = runId; reseal(f); f.observed.facts.releaseSha256 = other;
+  expect(verifyReceipt(f.run, f.input, f.observed)).toMatchObject({ kind: "hold", reason: "evidence-conflict" });
+});
+
+test("does not select a duplicate or already completed intent", () => {
+  const f = fixture(); f.run.targets[0].history.push({ ...f.run.targets[0].history[0] });
+  expect(() => verifyReceipt(f.run, f.input, f.observed)).toThrow("receipt-invalid");
+  f.run.targets[0].history.pop(); f.run.targets[0].history[0].result = { ...f.run.targets[0].history[0].intent, kind: "success", digest };
+  expect(() => verifyReceipt(f.run, f.input, f.observed)).toThrow("receipt-invalid");
+});
+
+test("refuses an alleged retained process with altered birth or malformed owner", () => {
+  const f = adoption(); f.run.spec.homes[0].build = "new";
+  f.observed.facts.homes[0].owner = { pid: 10, birth: "changed" }; f.receipt.owner = { pid: 10, birth: "changed" };
+  f.observed.facts.retain = { sessionId: "s1", pid: 10, birth: "changed", authoritySha256: digest }; reseal(f);
+  expect(verifyReceipt(f.run, f.input, f.observed)).toMatchObject({ kind: "hold", reason: "owner-drift" });
+  f.observed.facts.homes[0].owner = {}; f.receipt.owner = {}; reseal(f);
+  expect(verifyReceipt(f.run, f.input, f.observed)).toMatchObject({ kind: "hold", reason: "owner-drift" });
+});
+
+test("allows late evidence without extending the deadline and rejects a different roster", () => {
+  const f = adoption(); f.run.deadline = f.observed.at - 1;
+  expect(verifyReceipt(f.run, f.input, f.observed)).toMatchObject({ kind: "success" });
+  f.run.spec.machines = [];
+  expect(verifyReceipt(f.run, f.input, f.observed)).toMatchObject({ kind: "hold", reason: "evidence-conflict" });
+});
+
+
+test("rejects duplicate receipt keys, a BOM and malformed UTF-8", () => {
+  const f = fixture(), file = join(f.run.directory, "inbox", f.input.reference), raw = JSON.stringify(f.receipt);
+  for (const bytes of [Buffer.from(raw.replace('"exit":0', '"exit":0,"exit":0')), Buffer.from(`\uFEFF${raw}`), Buffer.concat([Buffer.from(raw.slice(0, -1)), Buffer.from([0xff, 0x7d])])]) {
+    writeFileSync(file, bytes);
+    expect(verifyReceipt(f.run, f.input, f.observed)).toMatchObject({ kind: "hold", reason: "receipt-invalid" });
+  }
+});

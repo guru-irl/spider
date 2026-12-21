@@ -27,9 +27,11 @@ Choose this skill for a plan with mostly independent tasks when per-task review 
 
 Read the saved plan and relevant spec, then use the plan to identify the next task before workspace setup. Recover the existing plan ledger rather than recreating the plan.
 
+Before the first edit, check `git branch --show-current` in the execution worktree. Approval to implement is not permission to commit on the default branch. Use the agreed feature branch unless the user explicitly chose the default branch. Run helpers by absolute path from the execution worktree, even when the saved plan is in another checkout. Use numeric `Task N:` headings. Stop on a failed extraction rather than reusing an old brief.
+
 1. Run `bash scripts/sdd-workspace PLAN_FILE` via `spider exec`. The script
    returns an absolute workspace under `<repo>/.superpowers/sdd/`, creates
-   its self-ignoring `.gitignore`, and records the canonical plan path in
+   a default `.gitignore` only if absent, and records the canonical plan path in
    `plan-path`. Same-basename plans get different workspaces. Use that
    returned path for briefs, reports, logs and review packages, not a
    guessed slug. The first line of a **new** `<workspace>/progress.md` is
@@ -49,7 +51,7 @@ Read the saved plan and relevant spec, then use the plan to identify the next ta
    `progress.md`, `plan-path` and related task/review artifacts into it, not
    the entire `.superpowers/sdd/` directory. A markerless scoped ledger is
    readable but cannot be deleted by cleanup.
-4. Read the plan, spec (if supplied), Global Constraints and Review Focus. With Spider, create one Ledger workstream per independently deliverable outcome, with `goal`, `doneWhen`, `next`, and the plan's required tasks as scoped steps. Record each stable work ID in `progress.md`. On resume, read the existing workstream for its current revision and next action rather than adding a replacement. If the ID is missing, search for existing work before deciding whether to add it. Use [pi-tools.md](../using-superpowers/references/pi-tools.md) for the add, revisions, dispositions, and non-Spider fallback. Scan shared files and producer/consumer interfaces for contradictions, plus each task's internal test/code consistency. Record checks and local reversible rulings in `progress.md`. If the plan has no reachable spec, note that there; rulings without a spec are provisional. Escalate outcome-changing conflicts before Task 1. If the workspace is lost to `git clean -fdx`, reconstruct from `git log`, not memory.
+4. Read the plan, spec (if supplied), Global Constraints and Review Focus. With Spider, create one Ledger workstream per independently deliverable outcome, with `goal`, `doneWhen`, `next`, and the plan's required tasks as scoped steps. Record each stable work ID in `progress.md`. On resume, read the existing workstream for its current revision and next action rather than adding a replacement. If the ID is missing, search for existing work before deciding whether to add it. Use [pi-tools.md](../using-superpowers/references/pi-tools.md) for the add, revisions, dispositions, and non-Spider fallback. Scan shared files and producer/consumer interfaces for contradictions, plus each task's internal test/code consistency. Record a row in `progress.md` for each task and each pair sharing files or interfaces. Name what you checked, what each side expects, any disagreement and the local reversible ruling. If the plan has no reachable spec, note that there; rulings without a spec are provisional. Escalate outcome-changing conflicts before Task 1. If the workspace is lost to `git clean -fdx`, reconstruct from `git log`, not memory.
 
 ## Model Routing and Runtime
 
@@ -157,6 +159,8 @@ Task completion does not mean delivery. Keep the workstream active through revie
 | "The worker escalated; retry the same brief" | Diagnose the blocker and change context or capability, or escalate. |
 
 ## Final Review and Finish
+
+Read the plan again for closing sections outside the task briefs. Run the checks they name and compare each result with its expected outcome before preparing the final diff. Do not repeat plan authoring or handoff instructions.
 
 After all tasks, run `bash scripts/review-package PLAN_FILE MERGE_BASE HEAD`
 using the recorded branch merge base (not the last task BASE). Run a **fresh**

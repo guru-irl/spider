@@ -47,7 +47,7 @@ export function isBoxParticipant(row: Row, machine: string, hub: unknown): boole
 }
 
 /** Scope unresolved participants only when their own plan and operation digest identify one root. */
-export function pendingMoveHolds(parts: readonly ReplayPart[], pending: ReadonlySet<string>): { unknown: boolean; roots: Map<string, string> } {
+export function pendingMoveHolds(parts: readonly Pick<ReplayPart, "machine" | "journal" | "sources" | "configuration">[], pending: ReadonlySet<string>): { unknown: boolean; roots: Map<string, string> } {
   const roots = new Map<string, string>();
   let unknown = false;
   for (const encoded of pending) {
@@ -94,6 +94,7 @@ export function pendingMoveHolds(parts: readonly ReplayPart[], pending: Readonly
 /** Replay the saved operation, not a cut supplied by the plan or the latest cursor. */
 export function readDepartures(parts: readonly Pick<ReplayPart, "machine" | "journal" | "files">[], pending: Set<string>): ReadDeparture {
   return (hub, root, key, moveId) => {
+    if (!moveId.startsWith("v0-") || !isRoamUuid(moveId.slice(3))) throw new Error("Unsupported move ID");
     function rows(machine: string, table: string) {
       const journal = parts.find(part => part.machine === machine)?.journal;
       return journal?.tables[table]?.rows.filter(row => row.operation_id === moveId) ?? [];

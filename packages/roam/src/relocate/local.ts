@@ -16,6 +16,7 @@ import { convertedLegacyArrival } from "./context-cutover";
 import { localRecordRows, readManagedPlacementValue, safePid, writeLocalRecord } from "./local-records";
 import { openRoamPathReadOnly, openRoamStoreReadOnly } from "@spider/db-core/roam/reads";
 import { inspectSession, SessionNoteError } from "../session-file";
+import { readPause, readPauseGeneration, withAdmission } from "../maintenance";
 import { seedSession, enableMemoryCapture } from "@spider/db-core/roam/seed";
 import { createStorePort } from "../stores";
 import { parseLegacyPlacement, parsePlacement, readLocalArrival, object, text, readInstalledPlacement, recordStartupSpawn, errorDiagnostic, type Diagnostic } from "./journal";
@@ -74,7 +75,8 @@ export interface LocalIO {
   pause(ms: number): Promise<void>;
   terminals(sessionId: string, admittedPid?: number, includeLaunch?: boolean, stop?: { timeoutMs: number; signal?: AbortSignal }): Promise<readonly LocalTerminal[]>;
   durableTerminal?(address: string, directory: string, timeoutMs: number): Promise<LocalDurableTerminal | null>;
-  launch(request: {home:RunningHome;placement:SessionPlacement}, beforeSpawn?: () => Promise<void>, readinessRemaining?: () => number): Promise<{terminal:string}>;
+  launch(request: {home:RunningHome;placement:SessionPlacement}, beforeSpawn?: () => Promise<void>, readinessRemaining?: () => number,
+    admitSpawn?: (spawn: () => Promise<{terminal:string}>) => Promise<{terminal:string}>): Promise<{terminal:string}>;
 }
 export function exactHome(a: RelocateHome | null, b: RelocateHome): boolean {
   return !!a && a.sessionId === b.sessionId && a.machineId === b.machineId && a.epoch === b.epoch && a.state === b.state && a.destination === b.destination && a.moveId === b.moveId;
@@ -264,7 +266,7 @@ export function createLocalIO(options: RelocateAdapterOptions, shellInspection: 
       if (!isDeepStrictEqual(core, await observeCoreIdentity(binary, env, { timeoutMs }))) return null;
       return { pid, core, identity, createdAt };
     },
-    async launch({home,placement}, beforeSpawn, readinessRemaining) {
+    async launch({home,placement}, beforeSpawn, readinessRemaining, admitSpawn) {
       if (!pi) throw new Error("Pi executable unavailable");
       const controlStarted = performance.now();
       const core = await observeCoreIdentity(binary,env,{timeoutMs:options.limits.controlMs});
@@ -276,7 +278,8 @@ export function createLocalIO(options: RelocateAdapterOptions, shellInspection: 
       const carried = await carryPlacement(hc.placementLabels && ((sessionId, {signal}) => hc.placementLabels!(sessionId,signal)), home.sessionId, remaining, hc.placementFallback?.(home.sessionId));
       const request: PiSpawnRequest = {sessionId:home.sessionId as unknown as HerdrSessionId,sessionFile:placement.file,cwd:placement.cwd,environment:{agentDirectory:launchEnv.PI_CODING_AGENT_DIR!,extensionArguments:[]},argv:piLaunchArgv(pi,placement.file,launchEnv,launch),env:launchEnv,terminal:{background:true,noNotify:true,outliveParent:true,parent:null,labels:{...carried,"spider.kind":"session","spider.session":home.sessionId,"spider.machine":home.machineId,"spider.roam.epoch":String(home.epoch)}}};
       await beforeSpawn?.();
-      return hc.run(request,{started(){},exited(){}});
+      const spawn = () => hc.run(request,{started(){},exited(){}});
+      return admitSpawn ? admitSpawn(spawn) : spawn();
     },
     async cleanup(sessionId, replacement, terminalPid) {
       const coreId = await hc.coreId(new AbortController().signal);
@@ -999,6 +1002,8 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
     return ready;
   }
   async function start(home: RunningHome, placement: SessionPlacement, mode?: { waitForSessionRow: true }): Promise<V0Result<{terminal:string}>> {
+    const generation = readPauseGeneration(options.root);
+    if (generation === null || readPause(options.root) !== null) return refusal("start-pending", "Maintenance prevents a new session start.");
     async function launch(time?: ReadinessDeadline): Promise<V0Result<{ terminal: string }>> {
       // Retry the read without a state lock. The spawn guard checks it again.
       if (placement.version === 1) proveContextLaunch(home, placement);
@@ -1035,7 +1040,14 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
           const startup = placement.version === 1 ? proveContextLaunch(home, placement, placement.cwd, undefined, "spawn") : undefined;
           if (timeExpired(time)) throw new MoveRefusal("start-pending", "The exact session launch ran out of readiness time.");
           if (startup) recordStartupSpawn(options.journal, startup.plan, startup.installed);
-        }, time?.remaining);
+        }, time?.remaining, async spawn => {
+          const admitted = await withAdmission(options.root, async () => {
+            if (readPauseGeneration(options.root) !== generation) throw new Error("Maintenance generation changed");
+            return spawn();
+          });
+          if (!admitted.admitted) throw new Error("Maintenance is paused");
+          return admitted.value;
+        });
         return {ok:true,value:launched};
       }, time?.signal, time?.remaining());
     }

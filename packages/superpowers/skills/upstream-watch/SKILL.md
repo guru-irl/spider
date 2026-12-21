@@ -15,15 +15,12 @@ Spider watches five packages by default (`superpowers`, `memory`, `context`, `su
 ## What the Command Actually Checks
 
 `spider control upstream-watch` reads each package's `upstream_repo` and
-`upstream_ref` from the global `upstream_refs` table. On every run it fetches
-that source into a bare per-package mirror at:
-
-```text
-~/.pi/agent/spider/upstream/<package>
-```
+`upstream_ref` from the global `upstream_refs` table. It fetches each source into a bare mirror under `~/.pi/agent/spider/upstream/`. Most mirrors use the package name.
 
 It resolves the upstream ref and computes `last_reviewed_commit..<head>` **in
 that mirror**, never in spider's own checkout or `packages/<package>`.
+
+For `pstack`, use the official `cursor/plugins` repository. The first watch replaces the previous default source and baseline, not custom repositories or branches. It uses a separate `cursor-plugins/pstack` mirror and lists only commits that touch `pstack/`. Run the watch before marking a commit. Follow the official workflows, including removed steps and files. Translate tools and subagents for Spider.
 
 Each package has one truthful state:
 
@@ -33,7 +30,7 @@ Each package has one truthful state:
   includes the reason and does not call the package up to date.
 - `UNREACHABLE`: the configured ref or recorded baseline cannot be resolved in
   the fetched mirror.
-- `up to date`: a baseline exists and the fetched range is empty.
+- `up to date`: a baseline exists and the range contains no commits in scope.
 - `candidates`: the range contains commits to review as findings.
 
 One package's failure does not hide results for other packages. Older installations may still watch a saved `todo` entry. The watch ignores a saved `db-core` entry because Spider owns that code. It leaves both entries in the database.

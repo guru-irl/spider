@@ -1,10 +1,14 @@
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, expect, it, onTestFinished, vi } from "vitest";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { scratchDbPath } from "@spider/db-core/testutil";
 import { DEFAULT_LIMITS, disabledIntercom, type RoamConfig } from "@spider/roam/contracts";
 import * as runtime from "@spider/roam/runtime";
 import * as productionHub from "@spider/roam/production-hub";
 import * as controls from "@spider/roam/production-controls";
 import type { DisabledForgetResult } from "@spider/roam/disabled-forget-contract";
 import * as disabledForget from "../disabled-forget";
+import * as processIdentity from "../../../../subagents/src/process-identity";
 import { main, startProductionHub } from "../cli-main";
 import { createHostRoamPlacement } from "../readiness";
 import { createHostMoveBindings } from "../move-runtime";
@@ -55,9 +59,15 @@ it("explicit CLI recovery dependencies override production defaults", async () =
   expect(recover).not.toHaveBeenCalled();
 });
 it("the CLI passes its production move factory to hub startup", async () => {
+  const root = mkdtempSync(join(dirname(scratchDbPath("hub-composition")), "hub-"));
+  mkdirSync(join(root, "roam"), { mode: 0o700 });
+  vi.stubEnv("SPIDER_GLOBAL_ROOT", root);
+  vi.spyOn(processIdentity, "processStartTime").mockReturnValue("fixture-start");
+  vi.spyOn(process, "kill").mockImplementation(() => true);
+  onTestFinished(() => { vi.unstubAllEnvs(); rmSync(root, { recursive: true, force: true }); });
   const f = command(), start = vi.spyOn(productionHub, "startProductionHub").mockRejectedValue(new Error("service not started in this test"));
   expect(await main(["roam", "hub"], f.io)).toBe(1);
-  expect(start).toHaveBeenCalledWith(expect.any(String), { moveFactory: createHostMoveBindings, placementFactory: createHostRoamPlacement });
+  expect(start).toHaveBeenCalledExactlyOnceWith(root, { moveFactory: createHostMoveBindings, placementFactory: createHostRoamPlacement });
 });
 it("the packaged hub export supplies host recovery bindings by default", async () => {
   const stop = vi.fn(async () => {}), start = vi.spyOn(productionHub, "startProductionHub").mockResolvedValue({ stop });

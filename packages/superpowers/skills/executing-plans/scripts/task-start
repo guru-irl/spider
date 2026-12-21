@@ -6,9 +6,13 @@ if [ $# -ne 2 ]; then
   echo "usage: task-start PLAN_FILE TASK_NUMBER" >&2
   exit 2
 fi
+base=$(git rev-parse --verify HEAD 2>/dev/null) || {
+  echo "task-start: run inside the execution worktree with a base commit" >&2
+  exit 2
+}
 sdd="$(cd "$(dirname "$0")/../../subagent-driven-development/scripts" && pwd)"
 out=$(bash "$sdd/task-brief" "$1" "$2")
 brief=$(printf '%s\n' "$out" | sed -n 's/^wrote \(.*\): [0-9][0-9]* lines$/\1/p')
 [ -n "$brief" ] || { echo "task-brief did not report a path: $out" >&2; exit 1; }
 echo "brief: $brief"
-echo "base: $(git rev-parse HEAD)"
+echo "base: $base"

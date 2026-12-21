@@ -5,6 +5,8 @@ Use this template when you `spider run` a task reviewer with
 reads the task's diff once and returns two verdicts: spec compliance and
 code quality.
 
+Run the helpers below by absolute path from the execution worktree, not the directory that holds the plan.
+
 **Purpose:** Verify one task's implementation matches its requirements (nothing
 more, nothing less) and is well-built (clean, tested, maintainable)
 

@@ -1,5 +1,5 @@
 import { installLedgerDb } from "./fixtures/ledger-db";
-import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi as vitest } from "vitest";
 import { chmodSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { boxReloadFiles, publishBoxShim, publishFile } from "./fixtures/box-reload.js";
@@ -37,6 +37,15 @@ import type { ParentLedgerPorts } from "../ledger/parent.js";
 import { setup as setupScheduler } from "../loop/__tests__/harness.js";
 import spiderExtension from "../extension.js";
 
+beforeEach(() => { mkdirSync(join(paths.globalRoot, "roam"), { recursive: true, mode: 0o700 }); });
+
+// Pi awaits command handlers; retain the fake dispatch until its real admission settles.
+const reloadDispatches = new Set<Promise<void>>();
+const vi = { ...vitest, async advanceTimersByTimeAsync(ms: number) {
+  const result = await vitest.advanceTimersByTimeAsync(ms);
+  await Promise.all([...reloadDispatches]);
+  return result;
+} };
 const shutdowns: Array<() => Promise<void>> = [];
 const hostDirectories: string[] = [];
 function hostDirectory(): string {
@@ -108,6 +117,7 @@ function ledgerHostForCommand(sessionId: string) {
   vi.stubEnv("GIT_CEILING_DIRECTORIES", root);
   paths.globalRoot = join(root, "global");
   mkdirSync(paths.globalRoot);
+  mkdirSync(join(paths.globalRoot, "roam"), { mode: 0o700 });
   setGlobalDbPathForTests(join(paths.globalRoot, "registry.db"));
   const cwd = join(root, "project");
   mkdirSync(cwd);
@@ -496,7 +506,10 @@ function fixtureHarness(directory: string, loaded: typeof initial = initial, que
     sendUserMessage(text: string, options: unknown) {
       sent.push({ text, options });
       const [name, ...args] = text.slice(1).split(" ");
-      if (state.dispatch) void commands.get(name)?.handler(args.join(" "), context).catch(error => errors.push(error));
+      if (state.dispatch) {
+        const task = commands.get(name)?.handler(args.join(" "), context).catch(error => { errors.push(error); });
+        if (task) { reloadDispatches.add(task); void task.finally(() => reloadDispatches.delete(task)); }
+      }
     },
   } as unknown as ExtensionAPI;
   const bundle = { identity: loaded, url: `${pathToFileURL(file).href}${query}` };

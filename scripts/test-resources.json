@@ -124,6 +124,22 @@
       "reason": "Example, README, configuration and roaming guards read document text."
     },
     {
+      "id": "offline-upgrade-guide",
+      "inputs": [
+        "docs/guide/roaming-upgrade.md",
+        "packages/roam/src/cli.ts",
+        "packages/roam/src/cli-entry.ts",
+        "packages/host/src/roam/cli-main.ts",
+        "packages/roam/src/ledger-upgrade*.ts",
+        "packages/roam/src/migration-holds.ts"
+      ],
+      "tests": [
+        "packages/roam/src/__tests__/upgrade-guide-steps.test.ts"
+      ],
+      "related": [],
+      "reason": "The published offline steps execute against the built migration CLI."
+    },
+    {
       "id": "usage-doc-contract",
       "inputs": [
         "docs/guide/usage.md",
@@ -470,6 +486,7 @@
       "packages/roam/src/__tests__/intercom-upgrade-hardening.test.ts",
       "packages/roam/src/__tests__/intercom-v2-helper.test.ts",
       "packages/roam/src/__tests__/ledger-upgrade-restart.test.ts",
+      "packages/roam/src/__tests__/upgrade-guide-steps.test.ts",
       "packages/roam/src/__tests__/linked-hc-pane.test.ts",
       "packages/roam/src/__tests__/peer-reservations.test.ts",
       "packages/roam/src/__tests__/provision-adapter.test.ts",

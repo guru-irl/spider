@@ -34,6 +34,7 @@ type Part = { version: number; cohort: string; machine: string; files: Entry[]; 
   catalog: { sha256: string; tables: Record<string, { rows: Record<string, unknown>[] } | null> } | null;
   journal: { tables: Record<string, { rows: Record<string, unknown>[] } | null> } | null;
   headers: { path: string; id: string; sha256: string }[]; childBindings: { child: string; parent: string; run: string }[];
+  transcriptDefects?: { path: string; detail: string }[];
   configuration?: { path: string; kind: string; sha256?: string; facts?: unknown }[] };
 
 function files(directory: string): Record<string, string> {
@@ -247,14 +248,14 @@ it("flags distinct files that claim the same store key", async () => {
 
 it("holds an oversized source without reading or changing it", async () => {
   const f = fixture(), file = join(f.named.root, "large.db");
-  writeFileSync(file, ""); truncateSync(file, 256 * 1024 * 1024 + 1);
+  writeFileSync(file, ""); truncateSync(file, 4 * 1024 * 1024 * 1024 + 1);
   f.source.additional.push({ path: file, scope: "repo" }); f.save();
   const output = join(f.outside, "part.json");
   expect(await f.run(output), f.err.join("")).toBe(0);
   const part = JSON.parse(readFileSync(output, "utf8")) as Part;
   expect(part.files).toEqual(expect.arrayContaining([expect.objectContaining({ path: file, kind: "refused",
     errors: expect.arrayContaining([expect.objectContaining({ code: "source-too-large" })]) })]));
-  expect(statSync(file).size).toBe(256 * 1024 * 1024 + 1);
+  expect(statSync(file).size).toBe(4 * 1024 * 1024 * 1024 + 1);
 });
 
 it("does not stat a source file through a linked parent directory", async () => {
@@ -331,7 +332,7 @@ it("collects verified child bindings and headers without transcript bodies", asy
   const root = join(f.named.root, "transcripts"), directory = join(root, "subagent-sessions", run);
   mkdirSync(directory, { recursive: true });
   const file = join(directory, `${run}.jsonl`);
-  writeFileSync(file, `${JSON.stringify({ type: "session", version: 3, id: "child", cwd: f.named.root, timestamp: "2026-01-01T00:00:00.000Z" })}\nprivate transcript body\n`);
+  writeFileSync(file, `${JSON.stringify({ type: "session", version: 3, id: "child", cwd: f.named.root, timestamp: "2026-01-01T00:00:00.000Z" })}\n${JSON.stringify({ type: "message", id: "turn", parentId: null, timestamp: "2026-01-01T00:00:00.000Z", text: "private transcript body" })}\n`);
   f.source.transcriptRoots.push(root);
   const db = openDb(f.namedPath, { fileMustExist: true });
   db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES ('child',1,?)").run(MACHINE);
@@ -487,7 +488,7 @@ it("rejects duplicate JSON keys in source lists", async () => {
   expect(existsSync(rejected)).toBe(false);
 });
 
-it("reports duplicate JSON keys in transcript headers", async () => {
+it("ignores duplicate header keys in an unused transcript copy", async () => {
   const f = fixture();
   const root = join(f.named.root, "transcripts"); mkdirSync(root);
   const file = join(root, "session.jsonl");
@@ -497,7 +498,8 @@ it("reports duplicate JSON keys in transcript headers", async () => {
   expect(await f.run(output), f.err.join("")).toBe(0);
   const part = JSON.parse(readFileSync(output, "utf8")) as Part;
   expect(part.headers).toEqual([]);
-  expect(part.errors).toEqual(expect.arrayContaining([expect.objectContaining({ code: "transcript-unreadable", path: file })]));
+  expect(part.errors.filter(error => error.path === file)).toEqual([]);
+  expect(part.transcriptDefects?.filter(defect => defect.path === file)).toEqual([]);
 });
 
 it("binds every retained change to its exact original row", async () => {
@@ -1167,6 +1169,16 @@ it("refuses an altered directory digest and holds an older incomplete part", asy
   expect(retained.verdicts.find(item => item.file === f.workFiles[0])).toMatchObject({ classification: "unknown", candidate: false });
 });
 
+it("holds an older part that lacks transcript body evidence", async () => {
+  const f = nativeInput(true), { manifest, bundle } = await collectedBundle(f);
+  expect((await inspectBundle(manifest)).verdicts.find(item => item.file === f.workFiles[0])).toMatchObject({ candidate: true });
+  const header = bundle.parts[0].content.headers[0] as { contentSha256?: string };
+  delete header.contentSha256;
+  refreshPart(bundle, 0);
+  writeFileSync(manifest, JSON.stringify(bundle), { mode: 0o600 });
+  expect((await inspectBundle(manifest)).verdicts.find(item => item.file === f.workFiles[0])).toMatchObject({ candidate: false });
+});
+
 it("does not infer zero when the retained todo layout omits the done field", async () => {
   const f = nativeInput(false), { manifest, bundle } = await collectedBundle(f);
   const file = bundle.parts[0].content.files.find(item => item.path === f.workFiles[0])!;
@@ -1288,15 +1300,47 @@ it.each(["worktree", "repo", "global"] as const)("holds every possible dependent
   expect(dependent.reasons.join(" ")).toContain(missing);
 });
 
-it.each([0, 1])("holds a dependent worktree for an unexplained repo todo with done=%i", async done => {
+it.each([0, 1])("reports a proven repo todo layout without holding its worktree, done=%i", async done => {
   const f = nativeInput(false), repoFile = f.sources[0].repos[0].path;
   const repo = openDb(repoFile, { fileMustExist: true });
-  repo.exec("CREATE TABLE todos (id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, seq INTEGER NOT NULL, text TEXT NOT NULL, done INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER)");
-  repo.prepare("INSERT INTO todos VALUES (1,'parent',1,'repo work',?,1,NULL)").run(done); repo.close();
+  repo.exec("CREATE TABLE todos (id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, seq INTEGER NOT NULL, uuid TEXT, text TEXT NOT NULL, done INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER)");
+  repo.prepare("INSERT INTO todos VALUES (1,'parent',1,?,'repo work',?,1,NULL)").run("a".repeat(32), done); repo.close();
   const { manifest } = await collectedBundle(f), result = await inspectBundle(manifest);
-  expect(result.impacts.find(item => item.file === repoFile)).toMatchObject({ scope: "repo", status: "hold", mustStayIntact: true,
+  const impact = result.impacts.find(item => item.file === repoFile)!;
+  expect(impact).toMatchObject({ scope: "repo", status: "context", mustStayIntact: true, unresolvedSessions: [],
     affectedCount: done === 0 ? 1 : 0, dependentFiles: expect.arrayContaining([{ machine: HUB, file: f.workFiles[0] }]) });
-  expect(result.impacts.find(item => item.file === f.workFiles[0])).toMatchObject({ status: "hold", mustStayIntact: true });
+  expect(impact.reasons.join(" ")).not.toMatch(/unresolved sessions/i);
+  expect([...impact.reasons, ...impact.nextEvidence].join(" ")).toMatch(/home.*proof|proof.*home/i);
+  expect(result.impacts.find(item => item.file === f.workFiles[0])).toMatchObject({ status: "candidate" });
+});
+
+it.each(["missing column", "null", "empty", "malformed"] as const)("holds a repo row with %s UUID", async problem => {
+  const f = nativeInput(false), repoFile = f.sources[0].repos[0].path;
+  const repo = openDb(repoFile, { fileMustExist: true });
+  repo.exec(`CREATE TABLE todos (id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, seq INTEGER NOT NULL,
+    ${problem === "missing column" ? "" : "uuid TEXT,"} text TEXT NOT NULL, done INTEGER NOT NULL,
+    created_at INTEGER NOT NULL, updated_at INTEGER)`);
+  if (problem === "missing column") repo.exec("INSERT INTO todos VALUES (1,'parent',1,'repo work',0,1,NULL)");
+  else repo.prepare("INSERT INTO todos VALUES (1,'parent',1,?,'repo work',0,1,NULL)")
+    .run(problem === "null" ? null : problem === "empty" ? "" : "not-a-uuid");
+  repo.close();
+  const { manifest } = await collectedBundle(f), result = await inspectBundle(manifest);
+  const impact = result.impacts.find(item => item.file === repoFile)!;
+  expect(impact).toMatchObject({ scope: "repo", status: "hold", mustStayIntact: true });
+  expect(impact.reasons.join(" ")).toMatch(/todo.*layout|uuid/i);
+  expect(result.impacts.find(item => item.file === f.workFiles[0])).toMatchObject({ status: "hold" });
+});
+
+it("does not report unresolved sessions on a context repo with a legacy sessions table", async () => {
+  const f = nativeInput(false), repoFile = f.sources[0].repos[0].path;
+  const repo = openDb(repoFile, { fileMustExist: true });
+  repo.exec(`CREATE TABLE sessions (id TEXT, origin_machine TEXT, parent_session_id TEXT);
+    INSERT INTO sessions VALUES ('old-repo-session',NULL,NULL)`);
+  repo.close();
+  const { manifest } = await collectedBundle(f), result = await inspectBundle(manifest);
+  const impact = result.impacts.find(item => item.file === repoFile)!;
+  expect(impact).toMatchObject({ scope: "repo", status: "context", unresolvedSessions: [] });
+  expect(impact.reasons.join(" ")).not.toMatch(/unresolved sessions/i);
 });
 
 it.each(["native", "roaming", "zero", "missing", "unhomed", "worker", "bound", "noPlacement", "shared"] as const)(
@@ -1405,14 +1449,83 @@ it.each(["native", "roaming", "zero", "missing", "unhomed", "worker", "bound", "
     }
   });
 
-it("does not treat an unrecognized empty repository todo layout as proof of zero", async () => {
+it.each(["missing columns", "invalid done"] as const)("holds an unproved repository todo layout: %s", async problem => {
   const f = nativeInput(false), repoFile = f.sources[0].repos[0].path;
   const repo = openDb(repoFile, { fileMustExist: true });
-  repo.exec("CREATE TABLE todos (id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, seq INTEGER NOT NULL, text TEXT NOT NULL)");
+  if (problem === "missing columns") {
+    repo.exec("CREATE TABLE todos (id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, seq INTEGER NOT NULL, text TEXT NOT NULL)");
+  } else {
+    repo.exec(`CREATE TABLE todos (id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, seq INTEGER NOT NULL, text TEXT NOT NULL,
+      done INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER);
+      INSERT INTO todos VALUES (1,'parent',1,'repo work',2,1,NULL)`);
+  }
   repo.close();
   const { manifest } = await collectedBundle(f), result = await inspectBundle(manifest);
   expect(result.impacts.find(item => item.file === repoFile)).toMatchObject({ status: "hold", affectedCount: null, mustStayIntact: true });
   expect(result.impacts.find(item => item.file === f.workFiles[0])).toMatchObject({ status: "hold", mustStayIntact: true });
+});
+
+it("isolates a defective root while delaying another root in the shared store", async () => {
+  const f = nativeInput(true), root = f.sources[0].transcriptRoots[0], project = f.sources[0].projects[0].project;
+  const healthy = join(root, "project", "2026-01-01T00-00-00-000Z_healthy.jsonl");
+  writeFileSync(healthy, `${JSON.stringify({ type: "session", version: 3, id: "healthy", cwd: project, timestamp: "2026-01-01T00:00:00.000Z" })}\n`);
+  const db = openDb(f.workFiles[0], { fileMustExist: true });
+  db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES ('healthy',1,?)").run(HUB); db.close();
+  const before = await collectedBundle(f), initial = await inspectBundle(before.manifest);
+  expect(initial.impacts.find(item => item.file === f.workFiles[0])).toMatchObject({ status: "candidate",
+    roots: expect.arrayContaining([expect.objectContaining({ root: "parent", status: "candidate" }), expect.objectContaining({ root: "healthy", status: "candidate" })]) });
+  appendFileSync(join(root, "project", "2026-01-01T00-00-00-000Z_parent.jsonl"), '{"type":"mess');
+  unlinkSync(join(f.control, "part-0.json"));
+  const after = await collectedBundle(f), result = await inspectBundle(after.manifest);
+  const impact = result.impacts.find(item => item.file === f.workFiles[0])!;
+  expect(impact).toMatchObject({ status: "hold", unresolvedSessions: ["parent"], delayedRoots: ["healthy"] });
+  expect(impact.reasons.join(" ")).toMatch(/malformed transcript entry.*parent/i);
+});
+
+it("keeps a different project's root eligible when one transcript is defective", async () => {
+  const f = nativeInput(true), other = nativeInput(false), second = other.sources[0];
+  const oldFile = join(second.transcriptRoots[0], "project", "2026-01-01T00-00-00-000Z_parent.jsonl");
+  const newFile = oldFile.replace("_parent.jsonl", "_other.jsonl");
+  renameSync(oldFile, newFile);
+  writeFileSync(newFile, `${JSON.stringify({ type: "session", version: 3, id: "other", cwd: second.projects[0].project, timestamp: "2026-01-01T00:00:00.000Z" })}\n`);
+  const work = openDb(other.workFiles[0], { fileMustExist: true });
+  work.prepare("DELETE FROM sessions WHERE id='parent'").run();
+  work.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES ('other',1,?)").run(HUB); work.close();
+  const global = openDb(join(f.sources[0].globalRoot, "spider.db"), { fileMustExist: true });
+  global.prepare("INSERT INTO projects(project_key,real_path,git_common_dir,repo_key,db_path,created_at,last_seen_at) VALUES (?,?,NULL,NULL,?,1,1)")
+    .run(second.projects[0].project, second.projects[0].project, second.projects[0].path); global.close();
+  f.sources[0].projects.push(...second.projects); f.sources[0].repos.push(...second.repos);
+  f.sources[0].transcriptRoots.push(...second.transcriptRoots);
+  const before = await collectedBundle(f), initial = await inspectBundle(before.manifest);
+  for (const file of [f.workFiles[0], other.workFiles[0]]) expect(initial.impacts.find(item => item.file === file)?.status).toBe("candidate");
+  appendFileSync(join(f.sources[0].transcriptRoots[0], "project", "2026-01-01T00-00-00-000Z_parent.jsonl"), '{"type":"mess');
+  unlinkSync(join(f.control, "part-0.json"));
+  const after = await collectedBundle(f), result = await inspectBundle(after.manifest);
+  expect(result.impacts.find(item => item.file === f.workFiles[0])).toMatchObject({ status: "hold", unresolvedSessions: ["parent"] });
+  expect(result.impacts.find(item => item.file === other.workFiles[0])).toMatchObject({ status: "candidate", unresolvedSessions: [] });
+});
+
+it("isolates defective child evidence after a healthy child binding", async () => {
+  const f = nativeInput(true), root = f.sources[0].transcriptRoots[0], project = f.sources[0].projects[0].project;
+  const run = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", dir = join(root, "subagent-sessions", run), file = join(dir, `${run}.jsonl`);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(file, `${JSON.stringify({ type: "session", version: 3, id: "child", cwd: project, timestamp: "2026-01-01T00:00:00.000Z" })}\n`);
+  const db = openDb(f.workFiles[0], { fileMustExist: true });
+  db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES ('child',1,?)").run(HUB);
+  db.prepare("INSERT INTO runs(id,session_id,agent,status,origin_machine) VALUES (?,'parent','worker','done',?)").run(run, HUB);
+  db.prepare("INSERT INTO run_events(uuid,run_id,session_id,ts,type,payload) VALUES (?,?,'parent',1,'child_transcript',?)")
+    .run("d".repeat(32), run, JSON.stringify({ version: 1, directory: dir }));
+  db.close();
+  const before = await collectedBundle(f), initial = await inspectBundle(before.manifest);
+  expect(initial.impacts.find(item => item.file === f.workFiles[0])).toMatchObject({ status: "candidate" });
+  appendFileSync(file, '{"type":"mess');
+  unlinkSync(join(f.control, "part-0.json"));
+  const after = await collectedBundle(f), result = await inspectBundle(after.manifest);
+  const impact = result.impacts.find(item => item.file === f.workFiles[0])!;
+  expect(impact.status).toBe("hold");
+  expect(impact.unresolvedSessions).toContain("child");
+  expect(impact.unresolvedSessions).not.toContain("parent");
+  expect(impact.reasons.join(" ")).toMatch(/malformed transcript entry.*child/i);
 });
 
 it("inspects zero only after resolving an actual native root", async () => {

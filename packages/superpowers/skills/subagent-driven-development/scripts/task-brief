@@ -10,18 +10,119 @@ plan=$1
 n=$2
 [ -f "$plan" ] || { echo "no such plan file: $plan" >&2; exit 2; }
 case "$n" in *[!0-9]*|'') echo "invalid task number: $n" >&2; exit 2 ;; esac
-# Validate ownership even if the caller supplies OUTFILE.
-dir=$(bash "$(cd "$(dirname "$0")" && pwd)/sdd-workspace" "$plan")
-out=${3:-"$dir/task-${n}-brief.md"}
-awk -v n="$n" '
-  /^```/ { infence = !infence }
-  !infence && /^#+[ \t]+Task[ \t]+[0-9]+/ {
-    intask = ($0 ~ ("^#+[ \t]+Task[ \t]+" n "([^0-9]|$)"))
-  }
-  intask { print }
-' "$plan" > "$out"
-if [ ! -s "$out" ]; then
-  echo "task ${n} not found in ${plan} (no heading matching 'Task ${n}')" >&2
-  exit 3
+workspace_script="$(cd "$(dirname "$0")" && pwd)/sdd-workspace"
+candidate=${3:-}
+existing_defaults=()
+# Look up an existing workspace without creating or changing it.
+if [ -z "$candidate" ]; then
+  dir=$(bash "$workspace_script" --lookup-only "$plan" 2>/dev/null) || dir=
+  [ -z "$dir" ] || candidate="$dir/task-${n}-brief.md"
+  # Lookup excludes markerless scoped ledgers that normal resolution can adopt.
+  # Remember existing targets, but let normal resolution choose the owner.
+  root=$(git rev-parse --show-toplevel 2>/dev/null) || root=
+  base="$root/.superpowers/sdd"
+  if [ -n "$root" ] && [ ! -L "$root/.superpowers" ] && [ ! -L "$base" ]; then
+    for scoped in "$base"/* "$base"/.[!.]* "$base"/..?*; do
+      [ -d "$scoped" ] || continue
+      physical=$(CDPATH= cd -- "$scoped" && pwd -P) || continue
+      case "$physical" in "$base"/*) ;; *) continue ;; esac
+      target="$physical/task-${n}-brief.md"
+      [ ! -e "$target" ] || existing_defaults+=("$target")
+    done
+  fi
 fi
-echo "wrote ${out}: $(wc -l < "$out" | tr -d ' ') lines"
+if [ -d "$candidate" ]; then echo "task-brief: output path is a directory: $candidate" >&2; exit 2; fi
+if [ -L "$candidate" ]; then echo "task-brief: output path is a symlink: $candidate" >&2; exit 2; fi
+existing=0
+[ ! -e "$candidate" ] || existing=1
+# Keep the entire extraction in memory until it succeeds. The sentinel prevents
+# command substitution from stripping the brief's trailing newlines.
+content=$(awk -v n="$n" '
+  function task_id(line, id) {
+    if (line !~ /^#+[ \t]+Task[ \t]/) return ""
+    id = line
+    sub(/^#+[ \t]+Task[ \t]+/, "", id)
+    if (match(id, /^[A-Za-z0-9]+(\.[A-Za-z0-9]+)*/) && substr(id, 1, RLENGTH) ~ /[0-9]/) return substr(id, 1, RLENGTH)
+    return ""
+  }
+  function fence_step(line, token) {
+    if (line ~ /^ ? ? ?(```+|~~~+)/) {
+      token = line
+      sub(/^ */, "", token)
+      match(token, /^`+|^~+/)
+      if (!fence) { fence = substr(token, 1, RLENGTH); hidden = 0 }
+      else if (index(token, fence) == 1 && token ~ /^(`+|~+)[ \t]*$/) fence = ""
+    }
+    if (fence && line ~ /^#+[ \t]+Task[ \t]+/) hidden = 1
+  }
+  FNR == 1 { fence = ""; hidden = 0 }
+  { sub(/\r$/, ""); fence_step($0) }
+  # Bound the final task only after the last visible task heading, including sub-tasks.
+  NR == FNR {
+    if (!fence && task_id($0) != "") lastTaskLine = FNR
+    next
+  }
+  !fence && /^#+[ \t]+/ {
+    hidden = 0
+    match($0, /^#+/)
+    depth = RLENGTH
+    if (depth <= constraintDepth) constraintDepth = 0
+    id = task_id($0)
+    subtask = taskDepth && depth > taskDepth && substr(id, 1, length(n)) == n && substr(id, length(n) + 1, 1) ~ /[A-Za-z.]/
+    if (id != "") {
+      if (!subtask) {
+        constraintDepth = 0
+        seen = 1
+        taskDepth = 0
+        if (id == n) {
+          taskDepth = depth
+          found = 1
+          if (constraints != "") print constraints "\n---\n"
+        }
+      }
+    } else if (taskDepth && FNR > lastTaskLine && depth <= taskDepth && $0 ~ /^#+[ \t]+[^ \t]/) {
+      print "task-brief: Task " n " is the last task; its brief ends before \"" $0 "\"" > "/dev/stderr"
+      taskDepth = 0
+    } else if (!seen && /^#+[ \t]+Global Constraints[ \t]*$/) constraintDepth = depth
+  }
+  constraintDepth { constraints = constraints $0 "\n" }
+  taskDepth { print }
+  END {
+    if (fence && hidden) exit 4
+    if (!found) exit 3
+  }
+' "$plan" "$plan"
+  rc=$?
+  printf x
+  exit "$rc"
+) || {
+  rc=$?
+  case "$rc" in
+    3) echo "task ${n} not found in ${plan} (expected Task ${n}: heading)" >&2 ;;
+    4) echo "unclosed code fence hides a task heading in ${plan}" >&2 ;;
+  esac
+  exit "$rc"
+}
+content=${content%x}
+lines=$(printf '%s' "$content" | wc -l | tr -d ' ')
+[[ $lines =~ ^[0-9]+$ ]] || { echo "task-brief: could not count lines" >&2; exit 1; }
+# Validate ownership even if the caller supplies OUTFILE, but only after extraction.
+dir=$(bash "$workspace_script" "$plan")
+out=${3:-"$dir/task-${n}-brief.md"}
+[ "$out" = "$candidate" ] || existing=0
+if [ -z "${3:-}" ]; then
+  for target in ${existing_defaults[@]+"${existing_defaults[@]}"}; do
+    [ "$out" != "$target" ] || existing=1
+  done
+fi
+if [ -d "$out" ]; then echo "task-brief: output path is a directory: $out" >&2; exit 2; fi
+# Refuse a symlink that appeared during extraction, including a dangling one.
+if [ -L "$out" ]; then echo "task-brief: output path is a symlink: $out" >&2; exit 2; fi
+if [ "$existing" -eq 1 ]; then
+  [ -e "$out" ] || { echo "task-brief: output disappeared: $out" >&2; exit 1; }
+  printf '%s' "$content" > "$out"
+else
+  # A single exclusive open both creates and writes, even for umask 0377.
+  (set -C; printf '%s' "$content" > "$out")
+fi
+echo "wrote ${out}: ${lines} lines"

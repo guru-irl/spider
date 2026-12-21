@@ -1026,6 +1026,9 @@ export async function retireStores(options: RetireOptions): Promise<RetireResult
   return withMaintenanceLock(options.root, async () => {
     const closed = await readAdmission(options.root);
     if (closed.state !== "valid" || closed.mode !== "closed" || !closed.run || binding && closed.run!==binding.run) throw Error("admission-not-closed");
+    // A cold writer census must not see our own SQLite transaction. Keep
+    // admission locked and rebuild the catalog and holder evidence afterwards.
+    if (options.beforeCommit) await options.beforeCommit();
     const snapshot = catalogSnapshot(file), before = snapshot.stat;
     const db = openSqliteRaw(file, { fileMustExist: true });
     let transaction = false, preparedFile: string | undefined, preparedPlan: Plan | undefined, preparedDigest: string | undefined, post:AuditPost|undefined;
@@ -1043,8 +1046,6 @@ export async function retireStores(options: RetireOptions): Promise<RetireResult
         if (bytes[18] === 2 && bytes[19] === 2) { bytes[18] = 1; bytes[19] = 1; }
       }
       if (!image.equals(snapshot.bytes)) throw Error("catalog-changed");
-      // The callback can yield. Rebuild all evidence under the lock after it returns.
-      if (options.beforeCommit) await options.beforeCommit();
       const stillClosed = await readAdmission(options.root);
       if (canonicalJson(stillClosed) !== canonicalJson(closed)) throw Error("admission-changed");
       const currentEntries = expected(options.expectFile,binding?.expectSha256), currentProtect = protection(options.protectFile, currentEntries,binding?.protectSha256);

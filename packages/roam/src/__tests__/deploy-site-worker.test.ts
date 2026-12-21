@@ -26,7 +26,7 @@ import type {Session} from '../deploy-wire';
 import type {ProcessSnapshot} from '../deploy-processes';
 import type {Journal} from '../contracts';
 import type {JsonObject} from '@spider/db-core/roam/types';
-import {restartSelectionSha256,type RestartInputs,type RestartPorts} from '../deploy-supervisor';
+import {type RestartPorts} from '../deploy-supervisor';
 import {driveTrial,type TrialOwnerIO} from '../deploy-trial-compose';
 import {fixtureBuild} from './deploy-fakes';
 import {trialJournal} from './deploy-ledger-journal-fixture';
@@ -194,8 +194,6 @@ async function fixture(phase:'paused'|'settle'|'restore'|'busy'|'unpublished'|'f
   const inputs={roster,writers,external,proof,stage:save('proof.json',{}),pauseAction:from.action};
   const intent=log.journal[pause.revision-1].event;if(intent.kind!=='intent')throw Error('pause');intent.inputsSha256=hash(inputs);
   put(from.action,'inputs.json',inputs,'inputs');put(legacyAction,'inputs.json',{capability:proof},'inputs');
-  const request=(step:'finish'|'resume',ordinal:number,input:unknown):Request=>({version:1,step,verb:step,run,parent:run,target:machine,action:actionId(run,machine,step,hash(spec),ordinal),
-    nonce:id(456),revision:log.revision,role:'act',ordinal,intentAt:Date.now(),specSha256:hash(spec),workerSha256:workers[machine],inputsSha256:hash(input),input:{name:'spec.json',sha256:hash(spec),bytes:encoded(spec).length}});
   mkdirSync(join(directory,legacyAction,'act'),{mode:0o700});mkdirSync(join(directory,from.action,'act'),{mode:0o700});
   const origin={...from,action:legacyAction},saved=saveLegacyFence(site,origin,original);
   if(!unchanged)await installLegacyFence(site,origin,saved,async()=>{});
@@ -245,8 +243,6 @@ async function fixture(phase:'paused'|'settle'|'restore'|'busy'|'unpublished'|'f
       if(m===machine)scenario.add({kind:'begin',step:'restore',target:m,action:ports.actionId(run,m,'restore',hash(spec),5)});
       else scenario.begin('restore',m);
     }
-    const restore=replay().roots.find(r=>r.intent.target===machine)!;
-    documents.launches=['resume','finish'].map((step,i)=>({root:restore.intent.action,request:request(step as 'resume'|'finish',90+i,{}),inputs:{}}));
     await savePause(root,{jobs:priorJobs,phase:'fenced',record:{version:1,run,machine,releaseSha256:d,rosterSha256:d,authoritySha256:cut.approval,loadersSha256:shim.sha256,
       inhibitionSha256:external.artifact.sha256,observedAt:fence.startedAt,expiresAt:fence.startedAt+120000,action:pause.nonce,preflight:'proof.json'}},null);
   }else if(unchanged){
@@ -311,8 +307,6 @@ async function fixture(phase:'paused'|'settle'|'restore'|'busy'|'unpublished'|'f
       }
       scenario.add({kind:'revoke-permits'});
       for(const m of all)scenario.begin('restore',m);
-      const restore=replay().roots.find(r=>r.intent.target===machine)!;
-      documents.launches=['resume','finish'].map((step,i)=>({root:restore.intent.action,request:request(step as 'resume'|'finish',90+i,{}),inputs:{}}));
       await savePause(root,{jobs:[],phase:'fenced',record:{version:1,run,machine,releaseSha256:d,rosterSha256:d,authoritySha256:cut.approval,loadersSha256:shim.sha256,
         inhibitionSha256:external.artifact.sha256,observedAt:fence.startedAt,expiresAt:fence.startedAt+120000,action:pause.nonce,preflight:'proof.json'}},null);
     }
@@ -753,6 +747,7 @@ it.each(['trial','apply'] as const)('recovers a receipt-backed partial %s roster
   const stops=rows.slice(0,2);
   expect(stops.map(row=>stoppedCensus(state,f.site,row).pin.session)).toEqual(stops.map(row=>row.home.sessionId));
   const simulation=await configurePartialRecovery(f);
+  expect(f.documents).not.toHaveProperty('launches');
   expect(simulation.unchanged).toBe(rows[2].home.sessionId);
   await f.handlers.revoke(f.site,f.q('revoke'),{head:f.head});
   const aggregate=partialAggregate(f,state,root);
@@ -765,6 +760,8 @@ it.each(['trial','apply'] as const)('recovers a receipt-backed partial %s roster
   expect(simulation.servicesRestored()).toBe(true);
   for(const row of stops){
     const action=simulation.actions.get(row.home.sessionId)!;
+    const inputs=JSON.parse(readFileSync(artifactPath(f.site,run,action,'inputs','inputs.json'),'utf8'));
+    expect(inputs).toMatchObject({strict:'migration',sessions:stops,census:stoppedCensus(state,f.site,row).ref,pi:{path:join(f.site.root,'pi'),sha256:sha('fixture pi')},core:route});
     expect(readBoundLaunch(f.site.root,action)).toBeNull();
     const completed=readCompletedLaunch(f.site.root,run,2,row.home.sessionId,action);
     expect(completed).toMatchObject({session:row.home.sessionId,permit:{run,generation:2,action}});
@@ -851,17 +848,8 @@ async function configurePartialRecovery(f:Awaited<ReturnType<typeof fixture>>):P
   fake.scan={...fake.scan,boot,rows:rows as unknown as StrictSnapshot['rows'],brokers:[{pid:broker.pid,birth:broker.birth,clients:rows.map(row=>row.home.sessionId)}]};
   let managerCalls=0;
   fake.managerRestore=jobs=>{managerCalls++;fake.jobs=jobs.map(job=>job.active?{...job,pid:902,birth:'new-service'}:job);};
-  const inputsFor=(row:Session):RestartInputs=>({version:1,generation:2,sessions:stopped,selection:selection(row),census:stoppedCensus(state,f.site,row).ref,
-    pi:{path:pi,sha256:sha('fixture pi')},core:{socket:'/socket',coreId:'core'},expectedBuild:row.home.build!,settingsSha256:f.spec.settings[f.site.machine],
-    selectionSha256:restartSelectionSha256(row.home.sessionId,selection(row)),strict:'migration'});
-  const grants=stopped.map((row,index)=>{
-    const inputs=inputsFor(row),ordinal=100+index,action=actionId(run,f.site.machine,'restart',hash(f.spec),ordinal);
-    const request:Request={version:1,run,step:'restart',verb:'restart',role:'act',action,nonce:id(600+index),revision:state.revision,intentAt:Date.now(),
-      parent:run,ordinal,target:f.site.machine,workerSha256:f.spec.workers[f.site.machine],specSha256:state.specSha256,inputsSha256:sha(encoded(inputs)),
-      input:{name:'spec.json',sha256:state.specSha256,bytes:encoded(f.spec).length},session:row.home.sessionId};
-    return {root:root.intent.action,request,inputs};
-  });
-  f.documents.launches=[...(f.documents.launches as object[]),...grants];f.documents['broker-sha256']=brokerSha;
+  const actions=new Map(stopped.map((row,index)=>[row.home.sessionId,actionId(run,f.site.machine,'restart',hash(f.spec),root.ordinal+1+index)]));
+  f.documents['broker-sha256']=brokerSha;
   const approved={spec:f.spec,documents:f.documents},body={approvedSha256:hash(approved),seq:0,prev:null,log:f.scenario.log,documents:JSON.parse(readFileSync(join(f.retained,'log.json'),'utf8')).documents};
   f.head=hash(body);
   for(const [name,value] of [['approved.json',approved],['log.json',{...body,digest:f.head}]] as const){
@@ -881,7 +869,7 @@ async function configurePartialRecovery(f:Awaited<ReturnType<typeof fixture>>):P
     terminalRun:async(_core:unknown,request:PiSpawnRequest)=>{
       if(fake.jobs.length!==2 || !fake.jobs[0].active || fake.jobs[1].active)throw Error('managers not restored');
       const session=String(request.sessionId),index=stopped.findIndex(row=>row.home.sessionId===session),row=stopped[index];
-      const action=grants[index].request.action,child={pid:10001+index,birth:`new-${index}`,terminal:`t${index+10}`,action,argv:[...request.argv]};
+      const action=actions.get(session)!,child={pid:10001+index,birth:`new-${index}`,terminal:`t${index+10}`,action,argv:[...request.argv]};
       created.set(child.terminal,{keep:(request as {keep?:boolean}).keep,argv:request.argv,cwd:request.cwd,restart_env:request.env,labels:request.terminal!.labels,
         address:child.terminal,pid:child.pid,state:'live',created_ms:100+child.pid});
       const credential=takeLaunchFile(f.site.root,request.env.SPIDER_DEPLOY_LAUNCH_FILE!,{...request.env});
@@ -897,7 +885,7 @@ async function configurePartialRecovery(f:Awaited<ReturnType<typeof fixture>>):P
     },
   } as unknown as RestartPorts;
   f.bindings.launch.restart=ports;f.bindings.launch.exited=async()=>true;
-  return {unchanged:unchanged.home.sessionId,launches,actions:new Map(grants.map(grant=>[grant.request.session!,grant.request.action])),
+  return {unchanged:unchanged.home.sessionId,launches,actions,
     servicesRestored:()=>managerCalls===1 && fake.jobs.length===2 && fake.jobs[0].active && !fake.jobs[1].active};
 }
 
@@ -923,7 +911,9 @@ it('replays a settled restore without repeating the actor, and holds while its o
   expect(await dispatch()).toMatchObject({machine,ref:{artifact:{name:'arm.json'}}});
   expect(await readAdmission(site.root)).toMatchObject({mode:'roster'});
   expect(readFileSync(loader,'utf8')).toBe('scripts/release/legacy-wrapper.mjs');
-  const request=(documents.launches as {request:Request}[]).find(row=>row.request.step==='resume')!.request;
+  expect(documents).not.toHaveProperty('launches');
+  const grant=replay().roots.find(r=>r.intent.action===root)!;
+  const request={action:actionId(run,machine,'resume',replay().specSha256,grant.ordinal+1)};
   const receipt=artifactPath(site,run,request.action,'act','receipt.json'),original=readFileSync(receipt);
   bindings.launch.exited=vi.fn(async()=>false);
   await expect(dispatch()).rejects.toThrow('launch-unsettled');

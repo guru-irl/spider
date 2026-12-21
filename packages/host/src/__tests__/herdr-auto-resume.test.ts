@@ -32,7 +32,7 @@ function fixtureBundle(kind: 'shutdown' | 'runner'): Promise<Buffer> {
     const fixtureRoot = await mkdtemp(join(await realpath(tmpdir()), 'auto-fixtures-'));
     try {
       if (kind === 'shutdown') {
-        await build({ configFile: false, logLevel: 'silent', resolve: { alias: { '@spider/db-core': fileURLToPath(new URL('../../../db-core/src/command-env.ts', import.meta.url)) } }, build: { ssr: fileURLToPath(new URL('../../../herdr/src/__tests__/fixtures/resume-shutdown-process.ts', import.meta.url)), outDir: fixtureRoot, emptyOutDir: false, rollupOptions: { output: { entryFileNames: 'fixture.mjs' } } } });
+        await build({ configFile: false, logLevel: 'silent', resolve: { alias: { '@spider/db-core': fileURLToPath(new URL('../../../db-core/src/index.ts', import.meta.url)) } }, build: { ssr: fileURLToPath(new URL('../../../herdr/src/__tests__/fixtures/resume-shutdown-process.ts', import.meta.url)), outDir: fixtureRoot, emptyOutDir: false, rollupOptions: { output: { entryFileNames: 'fixture.mjs' } } } });
       } else {
         await build({ configFile: false, logLevel: 'silent', define: { 'import.meta.spiderHerdrRuntimeEntry': 'false', 'import.meta.spiderPaneEndpointEntry': 'false' }, ssr: { noExternal: [/^@spider\//] }, build: { ssr: fileURLToPath(new URL('./fixtures/auto-resume-runner.ts', import.meta.url)), outDir: fixtureRoot, emptyOutDir: false, rollupOptions: { output: { entryFileNames: 'fixture.mjs' } } } });
       }

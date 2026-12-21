@@ -133,7 +133,7 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
     };
     if (!admitted) pi.on('session_start', (_event, ctx) => {
       notice(ctx);
-      try { ctx.shutdown?.(); } catch { /* The pane may already be closing. */ }
+      try { if (typeof ctx.shutdown === 'function') requestStop(ctx); } catch { /* The pane may already be closing. */ }
     });
     pi.on('input', (_event, ctx) => {
       const generation = readPauseGeneration(paths.globalRoot);
@@ -548,7 +548,7 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
     if (ctx) ports.setContext?.(ctx);
     const deny = () => {
       ++generation; sessionId = current.id; publish('blocked', null, deployAdmissionNotice(paths.globalRoot));
-      if (ctx) { notify(ctx, reason()); try { ctx.shutdown?.(); } catch { /* The pane may already be closing. */ } }
+      if (ctx) { notify(ctx, reason()); try { if (typeof ctx.shutdown === 'function') requestStop(ctx); } catch { /* The pane may already be closing. */ } }
     };
     const root = paths.globalRoot;
     const prior = reloadState[RELOAD_ADMISSION];
@@ -786,7 +786,10 @@ export function hostTurnAllowed(gate: AdmissionGate, root: string = paths.global
 }
 
 /** Pi dispatches extension commands before input hooks, so host-owned commands need the same gate. */
-export function protectAdmissionApi<T extends ExtensionAPI>(pi: T, gate: AdmissionGate): T {
+export function protectAdmissionApi<T extends ExtensionAPI>(pi: T, gate: AdmissionGate, surface: 'host' | 'intercom' | 'herdr' = 'host'): T {
+  // Without deployment, refused sessions still report process presence and receive
+  // local mail. Herdr checks admission separately before reserving the session file.
+  const localOnly = () => surface !== 'host' && !deployEnrolled(paths.globalRoot);
   const ordinaryWorkAllowed = () => isOrdinaryWorkAllowed(gate.inspect());
   return new Proxy(pi, { get(target, key) {
     const value = Reflect.get(target, key, target);
@@ -799,7 +802,8 @@ export function protectAdmissionApi<T extends ExtensionAPI>(pi: T, gate: Admissi
         let executing = false;
         try {
           return await withMaintenanceLock(paths.globalRoot, async () => {
-            if (!ordinaryWorkAllowed() || !admitDeploy(paths.globalRoot, 'session', id)) return name === 'session_before_switch' ? { cancel: true } : undefined;
+            const bookkeeping = name === 'session_start' && localOnly();
+            if ((!bookkeeping && !ordinaryWorkAllowed()) || !admitDeploy(paths.globalRoot, 'session', id)) return name === 'session_before_switch' ? { cancel: true } : undefined;
             executing = true;
             return handler(...args);
           });
@@ -827,7 +831,8 @@ export function protectAdmissionApi<T extends ExtensionAPI>(pi: T, gate: Admissi
       ? value.apply(target, args) : Promise.reject(new Error(ordinaryWorkAllowed() ? deployAdmissionNotice(paths.globalRoot) : gate.inspect().blockers[0]?.detail ?? VERIFY));
     if (key === "sendMessage") return (...args: unknown[]) => {
       const opts = args[1] as { triggerTurn?: boolean } | undefined;
-      if (!(opts?.triggerTurn ? hostWorkAllowed(gate) : hostTurnAllowed(gate))) throw new AdmissionClosedError(ordinaryWorkAllowed() ? deployAdmissionNotice(paths.globalRoot) : gate.inspect().blockers[0]?.detail ?? VERIFY);
+      const mailbox = surface === 'intercom' && localOnly();
+      if (!mailbox && !(opts?.triggerTurn ? hostWorkAllowed(gate) : hostTurnAllowed(gate))) throw new AdmissionClosedError(ordinaryWorkAllowed() ? deployAdmissionNotice(paths.globalRoot) : gate.inspect().blockers[0]?.detail ?? VERIFY);
       return value.apply(target, args);
     };
     if (key === "sendUserMessage") return (...args: unknown[]) => hostWorkAllowed(gate) ? value.apply(target, args) : undefined;

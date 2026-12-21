@@ -1,4 +1,5 @@
 import {expect,it,vi} from 'vitest';
+import * as observations from '../deploy-site-observe';
 import {siteSources} from '../deploy-site-managers';
 import {launchBindings} from '../deploy-site-launch';
 import type {RetainedSite} from '../deploy-site-record';
@@ -38,4 +39,10 @@ it('uses restoration authority for a restarted service at resume',async()=>{
   const {actor}=launchBindings(record,site,source,{} as never,{restart:{}} as never,{} as never);
   await actor.inspectExternal(site,{step:'resume'} as never,{} as never,{});
   expect(fixture.inspect).toHaveBeenCalledWith(site,'run',source.route,source.manager,{});
+});
+
+it('binds a box-only arm to the first changed site rather than the hub',()=>{
+  const state={spec:{hub:'hub',machines:['hub','box']},targets:[{target:'box',history:[{intent:{step:'pause'}}]}],
+    roots:[{intent:{step:'restore',target:'box',action:'box-parent'}}]};
+  expect(observations.restoreParent(state as never)).toBe('box-parent');
 });

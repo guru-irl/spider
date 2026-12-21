@@ -104,9 +104,9 @@ export async function runDeployJobEntry(args:readonly string[],io:IO,stdin:Buffe
         grant.io.preparation.planIO={...grant.io.preparation.planIO,async staged(argv){
           if (!['collect','inspect','plan'].includes(argv[0])) throw Error('apply-command-invalid');
           await check();
-          const {main}=await import('./cli');
+          const {runMigrationCommand}=await import('./ledger-migrate-command');
           let output='';
-          const code=await main(['control','migrate',...argv],{out(text){output+=text;},err(){}});
+          const code=runMigrationCommand(argv,{out(text){output+=text;},err(){}});
           if (code!==0) throw Error(`ledger-${argv[0]}-failed`);
           await check();
           return output;

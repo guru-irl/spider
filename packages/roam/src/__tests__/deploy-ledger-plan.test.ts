@@ -455,6 +455,28 @@ it("detects a changed transcript in a new repeat collection", async () => {
   expect(() => comparePlans(first, repeat, f.scope)).toThrow();
 });
 
+it("runs staged collection, inspection and planning through the migration command", async () => {
+  const { runMigrationCommand } = await import("../ledger-migrate-command");
+  const f = fixture("first"); realCli(f);
+  const commands: string[] = [];
+  const staged = async (argv: readonly string[]) => {
+    commands.push(argv[0]);
+    let output = "", error = "";
+    const code = runMigrationCommand(argv, { out: text => { output += text; }, err: text => { error += text; } });
+    expect(code, error).toBe(0);
+    return output;
+  };
+  const pin = f.parts[0], source = f.f.sources[0];
+  const part = JSON.parse(readFileSync(f.paths.get(pinKey(pin))!, "utf8"));
+  const inventory: Inventory = { sources: source, stores: part.files.map((file: {path:string}) => file.path), state: [],
+    replyBytes: f.scope.limits[source.machine].planBytes, digest: "e".repeat(64) };
+  const collected = await collectPart(f.site, inventory, `ledger-${run}`, "repeat", anotherAction(f, "d"), f.scope, staged);
+  expect(collected.sha256).toBe(pin.ref.artifact.sha256);
+  const result = await makePlan(f.site, f.parts, 16 * 1024 * 1024, { ...f.io, staged }, at, f.scope);
+  expect(result.confirm).toMatch(/^[a-f0-9]{64}$/);
+  expect(commands).toEqual(["collect", "inspect", "plan"]);
+});
+
 it("holds before planning if staged inspection differs",async()=>{
   const f=fixture("first");realCli(f);
   const io={...f.io,staged:async()=>"{}\\n"};

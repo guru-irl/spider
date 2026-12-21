@@ -1,3 +1,4 @@
+import {idleRestarters} from './deploy-restarter-fixture';
 import {fixtureBuild} from "./deploy-fakes";
 import {inspectLegacyInstall} from "../deploy-site-physical";
 import { createHash } from "node:crypto";
@@ -20,7 +21,7 @@ import { extensionShim } from "../../../../scripts/extension-shim.mjs";
 
 const machine="00000000-0000-4000-8000-000000000002";
 const root="/fixture";
-const section={reserveBytes:42,roots:{approved:[root],transcripts:[`${root}/sessions`],formerWriters:[{path:`${root}/repo`,scope:"repo"}],state:[`${root}/state`]},
+const section={restarters:idleRestarters(),reserveBytes:42,roots:{approved:[root],transcripts:[`${root}/sessions`],formerWriters:[{path:`${root}/repo`,scope:"repo"}],state:[`${root}/state`]},
   managers:[{kind:"systemd",id:"spider-roam-supervisor.service",owner:501,route:{coreId:"core",socket:`${root}/core.sock`}}]};
 const document={v:2,machines:{[machine]:section}};
 const bytes=(value:unknown)=>Buffer.from(canonicalJson(value));
@@ -70,7 +71,7 @@ test("collector records the selected root scope and the observed identities",({o
   mkdirSync(join(agentDir,"extensions"),{recursive:true,mode:0o700});
   writeFileSync(loader,"shim",{mode:0o600});
   const site={root:dir,agentDir,runDir:join(dir,"roam/deploy/runs"),machine,role:"hub" as const};
-  const policy:DeployMachinePolicy={reserveBytes:1,roots:{approved:[dir],transcripts:[],formerWriters:[],state:[]},
+  const policy:DeployMachinePolicy={restarters:idleRestarters(),reserveBytes:1,roots:{approved:[dir],transcripts:[],formerWriters:[],state:[]},
     managers:[{kind:"launchd",id:"com.spider.test",owner:501,route:{coreId:"core",socket:join(dir,"core.sock")}}]};
   const result=collectSnapshotFacts(site,{loader,loaderSha256:sha(Buffer.from("shim"))},policy);
   const st=lstatSync(dir,{bigint:true});
@@ -372,4 +373,17 @@ test("the site rechecks the old tree pin and static inspection without executing
   await expect(inspectLegacyInstall(f.site,pin,snapshot,run)).resolves.toEqual({build:fixtureBuild,treeSha256:pin.treeSha256});
   await expect(inspectLegacyInstall(f.site,{...pin,treeSha256:'b'.repeat(64)},snapshot,run)).rejects.toThrow('trial-tree-mismatch');
   await expect(inspectLegacyInstall(f.site,pin,{...snapshot,staticInspection:{...inspection,nodeVersion:'v21.0.0'}},run)).rejects.toThrow('trial-inspection-mismatch');
+});
+
+test('requires each channel and refuses malformed, duplicate or foreign-owner trigger pins',()=>{
+  const trigger={id:'job.timer',definitionSha256:'a'.repeat(64),action:'inhibit',owner:501};
+  const channels=idleRestarters().channels;
+  function parse(restarters:unknown){return parseDeployPolicy(bytes({v:2,machines:{[machine]:{...section,restarters}}}));}
+  for(const name of Object.keys(channels)){
+    const partial={...channels};Reflect.deleteProperty(partial,name);
+    expect(()=>parse({channels:partial})).toThrow();
+  }
+  for(const timer of [[trigger,trigger],[{...trigger,owner:2}],[{...trigger,action:'ignore'}],[{...trigger,definitionSha256:'short'}]])
+    expect(()=>parse({channels:{...channels,timer}})).toThrow();
+  expect(parse({channels:{...channels,timer:[trigger]}}).machines[machine].restarters.channels.timer).toEqual([trigger]);
 });

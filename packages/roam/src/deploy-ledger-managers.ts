@@ -5,7 +5,7 @@ import type { PinnedCoreRoute, RestarterInventory, RestarterRecord } from './dep
 import { canonicalJson, type Site } from './deploy-wire';
 import type { ManagerCommandPorts } from './maintenance-jobs';
 
-const channels = ['login', 'retry', 'timer', 'target', 'router', 'watchdog', 'shell', 'recovery', 'resume', 'cron', 'side', 'keep'] as const;
+import {restarterChannels as channels} from './deploy-ledger-policy';
 type Channel = typeof channels[number];
 type Pin = { channel: Channel; label: string; definition: string };
 type Expected = Pin & ({ owned: true } | { unrelated: string });

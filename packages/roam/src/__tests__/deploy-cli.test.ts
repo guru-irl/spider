@@ -1,3 +1,4 @@
+import {idleRestarters} from './deploy-restarter-fixture';
 import { describeCutScope, type Scope } from "../deploy-cut-approval";
 import { existsSync, linkSync, unlinkSync, chmodSync, symlinkSync } from "node:fs";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -101,7 +102,7 @@ const fixtureOwner={async checkLaunch(){},async ownerOperation(){return 'trial' 
 }};
 function trialInput(root:string, peers:{uuid:string;core:string}[],end=Number.MAX_SAFE_INTEGER) {
   const machines=[{uuid:hub,core:"local"},...peers].map(({uuid:id,core})=>({id,core,build:sha}));
-  const bytes=canonicalJson({v:2,machines:Object.fromEntries(machines.map(({id,core})=>[id,{reserveBytes:1,
+  const bytes=canonicalJson({v:2,machines:Object.fromEntries(machines.map(({id,core})=>[id,{restarters:idleRestarters(),reserveBytes:1,
     roots:{approved:[root],transcripts:[],formerWriters:[],state:[]},managers:[{kind:id===hub?'launchd':'systemd',
       id:id===hub?'com.spider.roam.hub':'spider-roam-supervisor.service',owner:501,route:{coreId:core,socket:'/fixture/socket'}}]}]))});
   const policy=createHash('sha256').update(bytes).digest('hex');
@@ -160,7 +161,9 @@ test("a trial start consumes its approved attempt and rejects changed or repeate
   const sourceDir=join(root,'roam/deploy/cut-inputs');
   const policyPath=join(sourceDir,`${JSON.parse(readFileSync(join(sourceDir,`${migration.scopeSha256}.json`),'utf8')).policy}.json`);
   const valid=readFileSync(policyPath);
-  for (const invalid of [null,{v:1,machines:{}},{v:2,machines:{}}]) {
+  const incomplete=JSON.parse(valid.toString());
+  delete incomplete.machines[hub].restarters.channels.login;
+  for (const invalid of [null,{v:1,machines:{}},{v:2,machines:{}},incomplete]) {
     if(existsSync(policyPath))unlinkSync(policyPath);
     if(invalid)writeFileSync(policyPath,canonicalJson(invalid),{mode:0o600,flag:'wx'});
     expect(await runDeploy(root,trial,io,{...ports,cacheInputs:async()=>file})).toBe(1);

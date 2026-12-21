@@ -1,3 +1,4 @@
+import {idleRestarters} from './deploy-restarter-fixture';
 import { expect, test } from 'vitest';
 import { createHash } from 'node:crypto';
 import * as maps from '../deploy-snapshot-map';
@@ -15,7 +16,7 @@ test('stage evidence covers exactly the approved machines with distinct slots an
 });
 test('reserve policy is canonical, digest-bound and has no fallback',()=>{
   expect(snapshot.reservePolicy).toBeTypeOf('function');
-  const section=(reserveBytes:number)=>({reserveBytes,roots:{approved:['/fixture'],transcripts:[],formerWriters:[],state:[]},
+  const section=(reserveBytes:number)=>({restarters:idleRestarters(),reserveBytes,roots:{approved:['/fixture'],transcripts:[],formerWriters:[],state:[]},
     managers:[{kind:'systemd',id:'spider-roam-supervisor.service',owner:501,route:{coreId:'core',socket:'/fixture/core.sock'}}]});
   const bytes=Buffer.from(canonicalJson({v:2,machines:{[a]:section(10),[b]:section(20)}}));
   const sha=createHash('sha256').update(bytes).digest('hex');

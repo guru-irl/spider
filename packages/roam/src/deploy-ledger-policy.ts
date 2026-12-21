@@ -6,7 +6,11 @@ import type { TrialPolicyBindings } from './deploy-ledger-journal-bindings';
 import { trialBarrier, replayTrial } from './deploy-migration-record';
 
 export type DeployManagerPolicy={kind:'launchd'|'systemd';id:string;owner:number;route:{coreId:string;socket:string}};
-export type DeployMachinePolicy={reserveBytes:number;roots:{approved:string[];transcripts:string[];
+export const restarterChannels=['login', 'retry', 'timer', 'target', 'router', 'watchdog', 'shell', 'recovery', 'resume', 'cron', 'side', 'keep'] as const;
+export type RestarterChannel=typeof restarterChannels[number];
+export type TriggerPin={id:string;owner:number;definitionSha256:string;action:'inhibit'|'leave'};
+export type RestarterPolicy={channels:Record<RestarterChannel,TriggerPin[]>};
+export type DeployMachinePolicy={restarters:RestarterPolicy;reserveBytes:number;roots:{approved:string[];transcripts:string[];
   formerWriters:{path:string;scope:'worktree'|'repo';project?:string}[];state:string[]};
   managers:DeployManagerPolicy[];shim?:{path:string;sha256:string}};
 export type DeployPolicy={v:2;machines:Record<string,DeployMachinePolicy>};
@@ -28,7 +32,7 @@ export function parseDeployPolicy(bytes:Buffer):DeployPolicy {
     Object.keys(doc.machines).length>0 && Object.keys(doc.machines).length<=256 && bytes.equals(Buffer.from(canonicalJson(doc))));
   for(const [machine,value] of Object.entries(doc.machines)) {
     policyCheck(isMachineId(machine) && policyObject(value) &&
-      (policyKeys(value,'managers,reserveBytes,roots') || policyKeys(value,'managers,reserveBytes,roots,shim')) &&
+      (policyKeys(value,'managers,reserveBytes,restarters,roots') || policyKeys(value,'managers,reserveBytes,restarters,roots,shim')) &&
       Number.isSafeInteger(value.reserveBytes) && Number(value.reserveBytes)>0 && policyKeys(value.roots,'approved,formerWriters,state,transcripts'));
     const roots=value.roots as Record<string,unknown>;
     policyCheck(policyPaths(roots.approved) && roots.approved.length>0 && policyPaths(roots.transcripts) &&
@@ -51,6 +55,17 @@ export function parseDeployPolicy(bytes:Buffer):DeployPolicy {
         Number.isSafeInteger(manager.owner) && Number(manager.owner)>=0 && policyKeys(manager.route,'coreId,socket') &&
         typeof manager.route.coreId==='string' && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$/.test(manager.route.coreId) && policyPath(manager.route.socket));
       const key=`${manager.kind}:${manager.id}`;policyCheck(!managers.has(key));managers.add(key);
+    }
+    const restarters=value.restarters,uid=value.managers[0].owner;
+    policyCheck(policyKeys(restarters,'channels') && policyKeys(restarters.channels,[...restarterChannels].sort().join()));
+    for(const channel of restarterChannels){
+      const rows=restarters.channels[channel],seen=new Set<string>();
+      policyCheck(Array.isArray(rows) && rows.length<=4096);
+      for(const pin of rows){
+        policyCheck(policyKeys(pin,'action,definitionSha256,id,owner') && pin.owner===uid && policyDigest(pin.definitionSha256) &&
+          (pin.action==='inhibit' || pin.action==='leave') && typeof pin.id==='string' && /^[A-Za-z0-9][A-Za-z0-9_.@:-]{0,254}$/.test(pin.id) && !seen.has(pin.id));
+        seen.add(pin.id);
+      }
     }
     if(Object.hasOwn(value,'shim')) policyCheck(policyKeys(value.shim,'path,sha256') && policyPath(value.shim.path) && policyDigest(value.shim.sha256));
   }

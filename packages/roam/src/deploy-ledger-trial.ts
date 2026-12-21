@@ -1,3 +1,4 @@
+import { changedTrialSites, recoveryEffects, type MigrationState, type RecoveryEffect } from './fleet-migration';
 import type { At, Pin, Cut, Driver } from './deploy-migration';
 import { createHash } from 'node:crypto';
 import { lstatSync, realpathSync } from 'node:fs';
@@ -174,7 +175,7 @@ async function verify(d:Driver,p:RestorePorts,state:SiteState,final:boolean) {
 }
 
 type Restored = Sample & {finish:Pin; observation:Pin};
-type Receipt = {version:1; cut:Cut; from:At; plan:Ref|null; restored:Restored[];retirement?:'not-reversed'};
+type Receipt = {version:1; cut:Cut; from:At; plan:Ref|null; restored:Restored[];retirement?:'not-reversed';recovery?:{outcome:'trial-restored';effects:RecoveryEffect[]}};
 const name = 'trial.json';
 
 function hubSite(root:string,machine:MachineId):Site {
@@ -201,18 +202,20 @@ function publish(d:Driver,result:Receipt):Ref {
     // change a single owner, service, launch, generation or plan.
     check(result.restored.every(s=>s.prior.completed));
     const prior = parse(stored) as Receipt;
-    validateReceipt(prior,result.restored[0].prior.approval);
+    if (result.recovery) equal(prior.recovery,result.recovery);
+    else validateReceipt(prior,result.restored[0].prior.approval);
     equal(stable(prior),stable(result));
   }
   return {artifact:{name,bytes:stored.length,sha256:hash(stored)},from:result.from};
 }
-function validateRoster(rows:readonly Session[],cut:Cut,hub:string) {
+function validateRoster(rows:readonly Session[],cut:Cut,hub:string,absent=false) {
   check(new Set(rows.map(r=>r.home.sessionId)).size===rows.length);
   for (const r of rows) {
     parseSession(r);
     check(Object.hasOwn(cut.old,r.home.machine) && text(r.home.build));
   }
   const controllers = rows.filter(r=>r.home.role==='controller');
+  if (absent) {check(!controllers.length);return null;}
   check(controllers.length===1 && controllers[0].home.machine===hub);
   return controllers[0].home.sessionId;
 }
@@ -228,23 +231,26 @@ export async function restoreTrial(d:Driver,plan:Ref|null,roster:readonly Sessio
   await p.settle(d);
   const {spec,targets} = d.run;
   const {run,hub} = spec;
-  check(isMachineId(run) && spec.releaseSha256===cut.release && sites.includes(hub));
-  check(cut.environment==='isolated'||(cut.environment==='live' && sites.length===8));
-  equal([...sites].sort(),Object.keys(cut.old).sort());
-  equal([...spec.machines].sort(),[...sites].sort());
-  equal(targets.map(t=>t.target).sort(),[...sites].sort());
+  const recovering=plan===null && spec.version===3 && 'children' in d.run;
+  const affected=recovering?changedTrialSites(d.run as MigrationState):spec.machines;
+  check(isMachineId(run) && spec.releaseSha256===cut.release && sites.length>0 && spec.machines.includes(hub));
+  check(cut.environment==='isolated'||(cut.environment==='live' && spec.machines.length===8));
+  equal([...spec.machines].sort(),Object.keys(cut.old).sort());
+  equal([...affected].sort(),[...sites].sort());
+  equal(targets.map(t=>t.target).sort(),[...spec.machines].sort());
   for (const t of targets) for (const e of t.history) {
-    check(!['install','seal','convert','db:apply'].includes(e.intent.step) && e.result && !['hold','observe'].includes(e.result.kind));
+    check(!['install','seal','convert','db:apply'].includes(e.intent.step) && e.result && e.result.kind!=='observe' &&
+      (e.result.kind!=='hold' || recovering && ['busy','explicit-failure'].includes(e.result.reason)));
   }
-  const controller = validateRoster(roster,cut,hub);
-  equal(roster.map(r=>r.home),spec.homes);
+  const controller = validateRoster(roster,cut,hub,!sites.includes(hub));
+  equal(roster.map(r=>r.home),spec.homes.filter(h=>sites.includes(h.machine)));
   const states:SiteState[] = [];
   for (const machine of sites) {
     await d.check();
     const rows = roster.filter(r=>r.home.machine===machine);
     const arm = await p.restore(machine);
     const prior = validateArm(await read(d,machine,arm),cut,run,machine,rows,plan);
-    check(prior.approval.hub===hub && prior.approval.controller===controller && prior.approval.archiveSha256===spec.archiveSha256);
+    check(prior.approval.hub===hub && (controller===null || prior.approval.controller===controller) && prior.approval.archiveSha256===spec.archiveSha256);
     distinct(rows);
     if (states.length) {
       equal(prior.at,states[0].prior.at);
@@ -302,6 +308,7 @@ export async function restoreTrial(d:Driver,plan:Ref|null,roster:readonly Sessio
   }
   await d.check();
   return publish(d,{version:1,cut,from:states[0].prior.at,plan,restored,
+    ...(recovering?{recovery:{outcome:'trial-restored' as const,effects:recoveryEffects(d.run as MigrationState)}}:{}),
     ...(spec.version===3 && spec.retirement===1 ? {retirement:'not-reversed' as const} : {})});
 }
 
@@ -323,7 +330,7 @@ export async function readTrialEvidence(root:string,approval:Approval,cut:Cut,bi
   const trial = parse(data) as Receipt;
   equal(trial.from,ref.from);
   const previous = trial.cut;
-  check(trial.version===1 && trial.plan && previous.attempt!==cut.attempt && previous.window.end<=cut.window.start);
+  check(trial.version===1 && !trial.recovery && trial.plan && previous.attempt!==cut.attempt && previous.window.end<=cut.window.start);
   equal(previous,{...cut,mode:'trial',scope:previous.scope,attempt:previous.attempt,approval:previous.approval,window:previous.window});
   const trialScope = parseScopeDocument(scope), applyScope = parseScopeDocument(requested);
   if (Object.keys(trialScope.retire ?? {}).length) check(trial.retirement==='not-reversed');

@@ -3,7 +3,7 @@ import { lstatSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { artifactPath, canonicalJson, strictFleetJson, type Request, type Session, type Site } from './deploy-wire';
 import { privateBytes, privateDirectory, publishEvidence } from './fleet-observe';
-import { trialView, type MigrationState, type Pin, type Cut } from './fleet-migration';
+import { changedTrialSites, trialSettled, trialView, type MigrationState, type Pin, type Cut } from './fleet-migration';
 import { execute, resolveContinuation } from './deploy-action';
 import { withTrialRecord } from './deploy-ledger-grant';
 import { createContinuationVerifier, type AbortProof, type ContinuationPorts } from './deploy-continue';
@@ -65,9 +65,9 @@ export async function attestTrialRoot(args:RootAttestation,read:(pin:Pin)=>Promi
 function restoring(state:MigrationState,machine:Machine) {
   trialView(state);
   const root=state.roots.find(r=>r.intent.step==='restore' && r.intent.target===machine);
-  check(root && state.progress.plan && !state.firstApply && state.events.some(e=>e.kind==='revoke-permits') &&
-    !state.pendingInputs.length && state.children.every(c=>c.result?.outcome==='success') &&
-    state.targets.every(t=>t.history.every(e=>!['install','verify'].includes(e.intent.step) && e.result?.kind==='success')));
+  check(root && trialSettled(state) && changedTrialSites(state).includes(machine) && state.events.some(e=>e.kind==='revoke-permits') &&
+    (!state.progress.plan || !state.pendingInputs.length && state.children.every(c=>c.result?.outcome==='success')) &&
+    state.targets.every(t=>t.history.every(e=>!['install','verify'].includes(e.intent.step))));
   return root;
 }
 
@@ -167,7 +167,7 @@ export function productionTrialRestore(io:TrialRestoreIO):TrialRestoreBindings {
   check(io && [io.driver,io.roster,io.settle,io.dispatch,io.attest,io.read].every(f=>typeof f==='function'),'trial-restore-bindings-missing');
   return {driver:(state,parent)=>io.driver(state,parent),roster:state=>io.roster(state),
     async ports(state,parent) {
-      check(restoring(state,state.spec.hub).intent.action===parent);
+      check(state.roots.some(r=>r.intent.step==='restore' && r.intent.action===parent && (!state.progress.plan || r.intent.target===state.spec.hub)));
       const dispatch=async(machine:Machine,operation:RestoreOperation)=>{
         const root=restoring(state,machine);
         const pin=await io.dispatch(state,root,operation);
@@ -181,7 +181,7 @@ export function productionTrialRestore(io:TrialRestoreIO):TrialRestoreBindings {
       return {
         async settle(d){
           await d.check();
-          for (const m of state.spec.machines) {
+          for (const m of changedTrialSites(state)) {
             const result=await io.settle(state,restoring(state,m));
             check(result && result.pending===0 && result.syncRevoked===true && result.launchesRevoked===true,'trial-settlement-unproven');
           }
@@ -194,7 +194,7 @@ export function productionTrialRestore(io:TrialRestoreIO):TrialRestoreBindings {
     },
     async attest(state,root,receipt){
       const machine=root.intent.target;
-      check(restoring(state,machine).intent.action===root.intent.action && receipt.from.action===restoring(state,state.spec.hub).intent.action);
+      check(restoring(state,machine).intent.action===root.intent.action && state.roots.some(r=>r.intent.step==='restore' && r.intent.action===receipt.from.action && (!state.progress.plan || r.intent.target===state.spec.hub)));
       const body=checked(await io.read(state.spec.hub,receipt),receipt) as {restored:{prior:{machine:Machine};observation:Pin}[]};
       const final=body.restored.find(r=>r.prior.machine===machine)?.observation;
       check(final && final.machine===machine,'trial-attestation-missing');

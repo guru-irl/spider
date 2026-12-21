@@ -1,0 +1,130 @@
+import {randomUUID} from 'node:crypto';
+import {join} from 'node:path';
+import type {DeployPorts} from './deploy-cli';
+import type {TrialJobSource} from './deploy-job';
+import type {ComposedSite,OwnerDeployment} from './deploy-compose';
+import type {TrialOwnerIO,TrialHeader,ComposedTrial} from './deploy-trial-compose';
+import type {JournalTrialPorts} from './deploy-ledger-journal-bindings';
+import type {SitePins,SiteAdapters} from './deploy-site';
+import type {Site,Phase,Provider,TrialPreparationInput} from './deploy-wire';
+import {strictFleetJson,canonicalJson} from './deploy-wire';
+import {readRoute} from './deploy-owner';
+import {privateBytes} from './fleet-observe';
+import {parsePreflightInputs,refreshingPreconditions,type SiteReadiness} from './deploy-preflight';
+import {hubChannel,requireHub,same,type EnrollmentReader,type Machine,type HubChannel} from './deploy-hub-channel';
+import {physicalBindings,physicalPinVerifier} from './deploy-hub-bindings';
+import type {MigrationJournal} from './fleet-migration';
+import type {DeployOperation} from './deploy-approve';
+
+export type HubJoin={
+  localChildProbe:import('./deploy-route').LocalChildProbe;
+  /** Each new worker process independently opens its enrolled local authority. */
+  site(site:Site,run:string,head:string):TrialJobSource;
+  documents:EnrollmentReader;
+  selection(root:string,machine:Machine):ReturnType<TrialOwnerIO['retirementFiles']>;
+  plugin(owner:OwnerDeployment,trial:TrialHeader&ComposedTrial):Promise<Omit<JournalTrialPorts,'preparation'> & {
+    preparation:Omit<JournalTrialPorts['preparation'],'verifyPins'>;
+    phases:ReadonlyMap<Phase,Provider>;
+    adapters(member:ComposedSite):SiteAdapters;
+  }>;
+  ready(root:string,operation:DeployOperation):Promise<void>;
+};
+
+// The joined build installs these ports in both the operator and the staged entry.
+// A partially installed binary must refuse before an approval is consumed.
+let joined:HubJoin|undefined;
+export function installHubJoin(ports:HubJoin):void {
+  requireHub(!joined && [ports?.localChildProbe,ports?.site,ports?.documents,ports?.plugin,ports?.selection,ports?.ready].every(f=>typeof f==='function'),'join-invalid');
+  joined=Object.freeze({...ports});
+}
+export function installedJobSource(site:Site,run:string):TrialJobSource|undefined {
+  if (!joined) return undefined;
+  const log=strictFleetJson(privateBytes(join(site.runDir,run,'site/log.json'),8*1048576)) as {digest:string};
+  requireHub(/^[0-9a-f]{64}$/.test(log.digest),'head-invalid');
+  return joined.site(site,run,log.digest);
+}
+export function installedOwner(root:string):DeployPorts {
+  if (!joined) return {migrationAvailable:()=>false};
+  const ports=joined;
+  return {trial:hubOwner(root,ports),prepareOwner:operation=>ports.ready(root,operation)};
+}
+
+function preparationInputs(plugin:Awaited<ReturnType<HubJoin['plugin']>>,channel:HubChannel):JournalTrialPorts['preparation'] {
+  return {...plugin.preparation,verifyPins:physicalPinVerifier(channel),
+    async inputDocument(d,machine,verb,sample,refs,scope) {
+      if (verb==='db:list' || verb==='db:settle') {
+        let input:TrialPreparationInput;
+        if (verb==='db:list') {
+          requireHub(sample===0 && !refs.length,'list-input');input={version:1,verb};
+        } else if (sample===0) {
+          requireHub(!refs.length,'global-input');input={version:1,verb,scope:'global'};
+        } else {
+          requireHub(sample===1 && refs.length===1 && refs[0].machine===machine && refs[0].ref.from.run===d.run.spec.run && refs[0].ref.from.slot==='act','stores-input');
+          input={version:1,verb,scope:'stores',input:refs[0].ref};
+        }
+        return input;
+      }
+      return plugin.preparation.inputDocument(d,machine,verb,sample,refs,scope);
+    },
+  };
+}
+
+export function hubOwner(root:string,ports:HubJoin):TrialOwnerIO {
+  let channel:HubChannel|undefined,record:MigrationJournal|undefined;
+  return {
+    retirementFiles:machine=>ports.selection(root,machine),
+    async bindings(owner,header) {
+      const {spec,facts}=header,hub=owner.sites.get(spec.hub)?.ctx.site;
+      requireHub(hub && hub.root===root && spec.stages && spec.snapshots && facts,'owner-authority');
+      const connected=hubChannel(owner,spec,facts,ports.documents);
+      channel=connected;
+      return {...physicalBindings(connected,spec,hub,async()=>{
+        requireHub(record,'journal-missing');return record.read();
+      }),localChildProbe:ports.localChildProbe,original:m=>owner.sites.get(m)!,wrap:connected.wrap};
+    },
+    async pipeline(owner,trial) {
+      record=trial.record;
+      const {spec,roster,facts}=trial,connected=channel;
+      requireHub(connected && facts && spec.stages && owner.retained,'pipeline-missing');
+      const plugin=await ports.plugin(owner,trial),local=await readRoute(root,spec.run),log=await connected.log();
+      const peerCores=Object.fromEntries(owner.approval.peers.map(p=>[p.uuid,p.core]));
+      const pins=new Map<Machine,SitePins>();
+      for(const [machine,member] of owner.sites) {
+        const {ctx:{site,stage}}=member,f=facts[machine];
+        requireHub(f && f.priorGeneration!==undefined && f.priorGeneration+2===spec.generations[machine],'admission-mismatch');
+        const enrollment=await ports.documents(site,structuredClone(log)),route=enrollment.approved.managers.route;
+        requireHub(route.coreId===member.core && (machine!==spec.hub || same(route,local)),'core-drift');
+        const archivePath=member.peer?join(site.root,'roam/deploy/staged',spec.archiveSha256,'package.tgz'):owner.archive;
+        const preflight=parsePreflightInputs({archivePath,activeCli:f.activeCli,activeSha256:f.activeSha256,pi:owner.release.pi,
+          loader:f.loader,loaderSha256:f.loaderSha256,route,peerCores,policySha256:f.policySha256,configSha256:f.configSha256,
+          roster,compatibility:owner.index.compatibility,successor:false});
+        // Trial planning returns before the compatible publication branch. Do not invent installation pins.
+        const approved:Pick<SitePins,'stage'|'priorGeneration'|'preflight'>={stage,priorGeneration:f.priorGeneration,preflight};
+        pins.set(machine,approved as SitePins);
+      }
+      const services:Awaited<ReturnType<TrialOwnerIO['pipeline']>>['services']={
+        providers:plugin.phases,
+        preconditions:refreshingPreconditions(async(run,machine)=>{
+          const result=await connected.refresh(machine,{kind:'readiness',nonce:randomUUID()},run.revision);
+          requireHub(result.kind==='readiness' && result.pin.ref.artifact.name==='readiness.json','readiness-missing');
+          const data=await connected.fresh(result.pin),row=strictFleetJson(data) as SiteReadiness;
+          requireHub(canonicalJson(row)===data.toString() && row.specSha256===run.specSha256 && row.machine===machine,'readiness-conflict');
+          return row;
+        }),
+        async checkIn(run,q) {
+          const member=owner.sites.get(q.target),jobs=member?.route??member?.ctx.local;
+          requireHub(member && jobs,'jobs-missing');
+          if (Date.now()>Math.min(q.intentAt+120000,spec.cut.window.end)) return 'unprovable';
+          const state=await jobs.readReceipt(member.ctx.site,q,'act');
+          if (state.state==='receipt') return 'changed';
+          return state.state==='in-flight'?'pending':'unprovable';
+        },
+        async report(run) {requireHub(run.spec.run===spec.run && run.specSha256===log.specSha256,'report-mismatch');},
+      };
+      return {services,plugin:{...plugin,preparation:preparationInputs(plugin,connected)},site(member){
+        const approved=pins.get(member.ctx.site.machine);requireHub(approved,'pins-missing');
+        return {pins:approved,adapters:plugin.adapters(member)};
+      }};
+    },
+  };
+}

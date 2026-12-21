@@ -1,3 +1,9 @@
+import {childLaunch} from './deploy-hub-launch';
+import { launchLocalTrial } from './deploy-job';
+import { trialAction, trialArgv, trialLimit, deliveryLimit, parseTrialInput, parseTrialOutput, parseTrialRequest, trialNonce,
+  type TrialInputs, type TrialOutputs, type TrialVerb, type TrialRequest } from './deploy-wire';
+type TrialRead={kind:'trial';control:TrialRequest;stage:Stage};
+import { stageSite } from "./deploy-hub-stage";
 import { localBootId } from "@spider/herdr/sessions/id-lock";
 import type { MachineId } from "@spider/db-core/roam/types";
 import { isMachineId } from "./machine-id";
@@ -108,7 +114,7 @@ async function reserveSlot(channel:DeployChannel,site:Site,run:string,action:str
   if (await nodePathIdentity(channel,site.root,false) !== rootIdentity) throw Error("unsafe-path");
   return {runDir,actionDir,slotDir,rootIdentity};
 }
-async function publishRequest(channel:DeployChannel,site:Site,q:Request|SnapshotRequest,slot:string,bytes:Buffer):Promise<string> {
+async function publishRequest(channel:DeployChannel,site:Site,q:Pick<Request,"run"|"action">,slot:string,bytes:Buffer):Promise<string> {
   const {runDir,actionDir,slotDir,rootIdentity} = await reserveSlot(channel,site,q.run,q.action,slot);
   const file = posix.join(slotDir,"request.json");
   await channel.write(file,bytes);
@@ -136,7 +142,7 @@ export async function openDeployRoute(opts:TransportOptions,inputPeer:Peer,input
   inputOwner:{root:string;run:string;probeRun?:string}):Promise<DeployRoute> {
   const peer = Object.freeze({...inputPeer}), pin = Object.freeze({...inputPin}), owner = Object.freeze({...inputOwner});
   const channel = await openDeployChannel(opts,peer,pin,owner);
-  const route:DeployRoute & {readReceipt(site:Site,q:SnapshotRequest,slot:string):Promise<JobState>} = {
+  const route:DeployRoute & {readReceipt(site:Site,q:SnapshotRequest|TrialRead,slot:string):Promise<JobState>} = {
     async runShort(target,argv,stdin) {
       if (!isDeepStrictEqual(target,peer) || stdin !== undefined ||
           !(toolCheck(argv) || argv[0] === "/usr/bin/stat" || argv[0] === "/usr/bin/sha256sum" || argv[0] === "/bin/dd" && argv[1]?.startsWith("if=")))
@@ -166,22 +172,26 @@ export async function openDeployRoute(opts:TransportOptions,inputPeer:Peer,input
           if (before !== await requireOwned(channel,file,"file",undefined,1048576)) throw Error("unsafe-path");
         }
         const rootIdentity = await publishRequest(channel,site,request,slot,bytes);
+        const launch=request.step==='prepare' && request.parent!==request.run?childLaunch(owner.root,request):null;
+        launch?.arm();
         if (!(await verify(route,peer,{...site},structuredClone(stage))).ok) return {state:"unknown",reason:"stage-unverified"};
         const nodeBefore = await nodePathIdentity(channel,stage.node.path);
         await verifyHash(channel,stage.node.path,stage.node.sha256);
         if (await nodePathIdentity(channel,stage.node.path) !== nodeBefore || await nodePathIdentity(channel,site.root,false) !== rootIdentity) throw Error("unsafe-node");
         const entry = posix.join(site.root,"roam","deploy","staged",stage.archiveSha256,"package","dist","roam","cli.mjs");
         if (lstatSync(revoked,{throwIfNoEntry:false})) return {state:"unknown",reason:"pending"};
+        launch?.send();
         await channel.run(["/usr/bin/env","-i",...jobArgv(stage.node.path,entry,request,site.root,slot)],request.action);
         return {state:"unknown",reason:"pending"};
       } catch { return {state:"unknown",reason:"unavailable"}; }
       finally { if (held) publishing.delete(held); }
     },
-    async readReceipt(site,q:Request|SnapshotRequest,slot) {
+    async readReceipt(site,q:Request|SnapshotRequest|TrialRead,slot) {
       try {
         site = {...site};
-        const bytes = "kind" in q ? encodeSnapshot(q) : encodeRequest(q);
-        const request = "kind" in q ? parseSnapshot(bytes) : parseRequest(bytes);
+        const bytes = 'kind' in q ? q.kind==='trial'?Buffer.from(canonicalJson(q.control)):encodeSnapshot(q) : encodeRequest(q);
+        const request = 'kind' in q ? q.kind==='trial'?{...parseTrialRequest(bytes),target:site.machine,role:'act' as const,
+          nonce:trialNonce(q.control),workerSha256:q.stage.workerSha256}:parseSnapshot(bytes):parseRequest(bytes);
         const expectedSlot = request.role === "act" ? "act" : `observe-${request.nonce.replaceAll("-","")}`;
         if (slot !== expectedSlot || site.role !== "box" || site.machine !== peer.machineId || site.root !== peer.globalRoot ||
             request.target !== site.machine || request.run !== owner.run || !absolute(site.root) ||
@@ -208,7 +218,7 @@ export async function openDeployRoute(opts:TransportOptions,inputPeer:Peer,input
         }
         const persisted = await readOwned(channel,requestPath,65_536);
         if (persisted === null) return await absent();
-        try { if ("kind" in request) parseSnapshot(persisted); else parseRequest(persisted); } catch { return await absent(); }
+        try { if ("slot" in request) parseTrialRequest(persisted); else if ("kind" in request) parseSnapshot(persisted); else parseRequest(persisted); } catch { return await absent(); }
         if (!persisted.equals(bytes)) throw Error("request-mismatch");
         const startedBytes = await readOwned(channel,posix.join(parent,"started.json"),4096);
         if (startedBytes === null) return {state:"unknown",reason:"pending"};
@@ -441,7 +451,7 @@ export async function readStageManifest(route: DeployRoute, peer: Peer, site: Si
 }
 
 const snapshotChannels=new WeakMap<DeployRoute,{
-  read(site:Site,q:SnapshotRequest,slot:string):Promise<JobState>;
+  read(site:Site,q:SnapshotRequest|TrialRead,slot:string):Promise<JobState>;
   channel:DeployChannel;peer:Peer;pin:{local:string;remote:string};owner:{root:string;run:string};
 }>();
 const sha256=(bytes:Buffer|string)=>createHash("sha256").update(bytes).digest("hex");
@@ -487,8 +497,9 @@ async function snapshotEvidence(owner:OwnerDeployment,root:string,run:string,tar
   if (!privateBytes(marker,4096).equals(consumed)) throw Error("snapshot-authority");
   const saved=strictFleetJson(privateBytes(posix.join(dir,"cut-pin.json"),snapshotLimit)) as {pin:{sha256:string;attempt:string}};
   if (saved.pin.sha256!==cutSha256 || saved.pin.attempt!==run) throw Error("snapshot-authority");
+  const approved=await stageSite(root,owner,target,'settle');
   const nonce=mode==="start" ? randomUUID() : parseSnapshot(privateBytes(intent,65536)).nonce;
-  const q:SnapshotRequest={version:1,role:"observe",kind:"snapshot",target,run,nonce,action:snapshotAction(run,target),cutSha256,
+  const q:SnapshotRequest={stageReceiptSha256:approved.ref.receipt.sha256,policySha256:retained.cut.policy,policy:approved.policy,version:1,role:"observe",kind:"snapshot",target,run,nonce,action:snapshotAction(run,target),cutSha256,
     approvalSha256:retained.cut.approval,controller:approval.controller,core:member.core,workerSha256:stage.workerSha256,stage};
   const bytes=encodeSnapshot(q),argv=snapshotArgv(site.root,q),slot=`observe-${nonce.replaceAll("-","")}`;
   const file=(name:string)=>artifactPath(site,run,q.action,slot,name);
@@ -544,4 +555,114 @@ async function snapshotEvidence(owner:OwnerDeployment,root:string,run:string,tar
   } else path=file(ref.artifact.name);
   const facts=verifySnapshotBytes(q,receipt,privateBytes(path,snapshotLimit));
   return {ref,facts};
+}
+
+/** A control action is an A08 act, with its own action-ID domain and a closed request codec. */
+export async function trialControl<V extends TrialVerb>(owner:OwnerDeployment,target:MachineId,verb:V,input:TrialInputs[V]):Promise<TrialOutputs[V]> {
+  const {approval,retained,sites}=owner,member=sites.get(target),hub=sites.get(approval.hub)?.ctx.site,run=approval.attempt;
+  if (!hub || !member || !retained || retained.cut.mode!=='trial' || retained.cut.attempt!==run || retained.cut.approval!==sha256(canonicalJson(approval)) ||
+      !retained.scope.cohort.some(m=>m.id===target && m.core===member.core)) throw Error('trial-authority');
+  const {ctx:{site,stage},route}=member,remote=route && snapshotChannels.get(route);
+  if (site.machine!==target || stage.archiveSha256!==approval.archiveSha256 || stage.workerSha256!==owner.pins.workers[target] ||
+      (target===hub.machine?route!==null || site.role!=='hub':!remote || remote.owner.root!==hub.root || remote.owner.run!==run ||
+      remote.peer.machineId!==target || remote.peer.globalRoot!==site.root || remote.peer.node!==stage.node.path || remote.pin.remote!==member.core ||
+      remote.pin.local!==sites.get(hub.machine)?.core)) throw Error('trial-route');
+  const data=Buffer.from(canonicalJson(input)),inputsSha256=sha256(data);
+  parseTrialInput(verb,data);
+  const action=trialAction(run,target,verb,inputsSha256),q:TrialRequest={run,action,slot:'act',verb,inputsSha256};
+  const bytes=Buffer.from(canonicalJson(q)),dir=posix.join(hub.runDir,run),outbox=posix.join(dir,'trial-outbox');
+  const intent=posix.join(outbox,`${action}.json`),source=posix.join(outbox,`${action}.inputs`);
+  const file=(name:string)=>artifactPath(site,run,action,'act',name);
+  privateDirectory(outbox);
+  if (!lstatSync(intent,{throwIfNoEntry:false})) {
+    if (!lstatSync(source,{throwIfNoEntry:false})) publishEvidence(source,data);
+    if (!privateBytes(source,deliveryLimit).equals(data)) throw Error('trial-input-conflict');
+    publishEvidence(intent,bytes);
+    if (remote && route) {
+      const {channel,peer}=remote;
+      const ref={name:'inputs.json',sha256:inputsSha256,bytes:data.length};
+      await route.transfer('put',run,action,'inputs',ref,source,verb==='deliver'?deliveryLimit:trialLimit);
+      const identity=await publishRequest(channel,site,q,'act',bytes);
+      if (!(await verifyStage(route,peer,site,stage)).ok) throw Error('trial-stage');
+      const node=await nodePathIdentity(channel,stage.node.path);
+      await verifyHash(channel,stage.node.path,stage.node.sha256);
+      if (await nodePathIdentity(channel,stage.node.path)!==node || await nodePathIdentity(channel,site.root,false)!==identity) throw Error('trial-route');
+      await channel.run(['/usr/bin/env','-i',...trialArgv(site.root,q,stage)],action);
+    } else {
+      if (!(await verifyLocalStage(site,stage)).ok) throw Error('trial-stage');
+      const request=file('request.json'),base=dirname(dirname(request));
+      privateDirectory(base,true);privateDirectory(posix.join(base,'inputs'),true);privateDirectory(dirname(request),true);
+      publishEvidence(artifactPath(site,run,action,'inputs','inputs.json'),data);publishEvidence(request,bytes);
+      launchLocalTrial(site,q,stage);
+    }
+  }
+  if (!privateBytes(intent,4096).equals(bytes) || !privateBytes(source,deliveryLimit).equals(data)) throw Error('trial-input-conflict');
+  let receipt;
+  if (remote) {
+    const state=await remote.read(site,{kind:'trial',control:q,stage},'act');
+    if (state.state!=='receipt') throw Error('trial-pending');
+    receipt=state.receipt;
+  } else {
+    if (!privateBytes(file('request.json'),4096).equals(bytes) || !lstatSync(file('exit.json'),{throwIfNoEntry:false})) throw Error('trial-pending');
+    const started=strictFleetJson(privateBytes(file('started.json'),4096)) as {pid:number;birth:string};
+    const raw=privateBytes(file('receipt.json'),65536),exit=strictFleetJson(privateBytes(file('exit.json'),1024));
+    receipt=parseReceipt(raw);
+    if (!Number.isSafeInteger(started.pid) || started.pid<1 || !started.birth || receipt.boot!==await localBootId() ||
+        !isDeepStrictEqual(exit,{pid:started.pid,exit:jobExit[receipt.outcome],digest:sha256(raw)})) throw Error('trial-exit');
+  }
+  const ref=receipt.artifacts[0];
+  if (receipt.outcome!=='success' || receipt.role!=='act' || receipt.run!==run || receipt.machine!==target || receipt.action!==action ||
+      receipt.workerSha256!==stage.workerSha256 || receipt.nonce!==trialNonce(q) || receipt.artifacts.length!==1 || ref.name!=='trial-result.json' ||
+      ref.sha256!==receipt.effectSha256 || ref.bytes>trialLimit) throw Error('trial-receipt');
+  const path=route?posix.join(outbox,`${action}.result`):file(ref.name);
+  if (route && !lstatSync(path,{throwIfNoEntry:false})) await route.transfer('get',run,action,'act',ref,path,trialLimit);
+  const result=privateBytes(path,trialLimit);
+  if (result.length!==ref.bytes || sha256(result)!==ref.sha256) throw Error('trial-output');
+  return parseTrialOutput(verb,result);
+}
+
+export type ChildProbeSnapshot={request:Buffer|null;started:Buffer|null;receipt:Buffer|null;
+  process:'live'|'dead'|'unknown'|null;exit:number|null;boot:string|null;launch:'dispatching'|'never-started'|'possible'};
+export type HubChildProbe={read(site:Site,q:Request):Promise<ChildProbeSnapshot>};
+export type LocalChildProbe=(launcher:(site:Site,q:Request)=>Promise<ChildProbeSnapshot['launch']>)=>HubChildProbe;
+export function childProbe(route:DeployRoute|null,root:string,local?:LocalChildProbe):HubChildProbe {
+  if(!route && local) return local(async(site,q)=>{
+    if(site.root!==root || site.role!=='hub' || q.target!==site.machine) throw Error('child-probe-route');
+    return childLaunch(root,q).retire();
+  });
+  return {async read(site:Site,q:Request):Promise<ChildProbeSnapshot> {
+    if(!route) throw Error('child-port-unavailable');
+    const remote=snapshotChannels.get(route),slot=q.role==='act'?'act':`observe-${q.nonce.replaceAll('-','')}`;
+    if (!remote || site.role!=='box' || q.target!==site.machine || remote.owner.root!==root || remote.owner.run!==q.run ||
+        remote.peer.globalRoot!==site.root || remote.peer.machineId!==site.machine || site.runDir!==posix.join(site.root,'roam/deploy/runs'))
+      throw Error('child-probe-route');
+    const expected=encodeRequest(q);
+    const read=(name:string,max:number)=>readOwned(remote.channel,artifactPath(site,q.run,q.action,slot,name),max);
+    const request=await read('request.json',65536),started=await read('started.json',4096),receipt=await read('receipt.json',65536);
+    const boot=remote.channel.boot();
+    let processState:ChildProbeSnapshot['process']=null,exit:number|null=null;
+    if (started) {
+      const {pid,birth}=strictFleetJson(started) as {pid:number;birth:string};
+      if (!Number.isSafeInteger(pid) || pid<1 || typeof birth!=='string' || !/^linux:[0-9]+$/.test(birth)) throw Error('child-started-invalid');
+      processState=await remote.channel.running(pid,birth)?'live':'dead';
+      const terminal=await remote.channel.terminal(q.action,slot);
+      if(terminal && (!receipt || terminal.signal!==null || !Number.isSafeInteger(terminal.exit) || processState!=='dead' ||
+          !(await read('started.json',4096))?.equals(started) || !(await read('receipt.json',65536))?.equals(receipt))) throw Error('child-exit-invalid');
+      exit=terminal?.exit??null;
+    }
+    const key=dispatchKey(root,q.run,q.target,q.action,slot);
+    const dispatching=publishing.has(key);
+    const launch=dispatching?'dispatching':request && !started && !receipt && request.equals(expected)?
+      childLaunch(root,q).retire():'possible';
+    return {request,started,receipt,process:processState,exit,boot,launch};
+  }};
+}
+
+/** Keep both read channels pinned when interposing the journal delivery barrier. */
+export function beforeTrialJob(route:DeployRoute,before:(...args:Parameters<DeployRoute['startJob']>)=>Promise<void>):DeployRoute {
+  const wrapped:DeployRoute={...route,async startJob(...args){await before(...args);return route.startJob(...args);}};
+  const stage=channels.get(route),snapshot=snapshotChannels.get(route);
+  if(stage) channels.set(wrapped,stage);
+  if(snapshot) snapshotChannels.set(wrapped,snapshot);
+  return wrapped;
 }

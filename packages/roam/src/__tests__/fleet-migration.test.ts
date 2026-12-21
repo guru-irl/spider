@@ -163,7 +163,7 @@ test("a retirement-aware run cannot bypass missing authorization or skip records
   expect(()=>replayMigration(s.log,header,{...ports,retirement})).toThrow("record-invalid");
 });
 
-test("retirement inputs and per-site skips replay against the retained scope before settlement",async()=>{
+test("global settle, list and stores settle precede every retirement or skip and inventory",async()=>{
   const expectBytes=Buffer.from(canonicalJson([{kind:"absent-registration"}])),protectBytes=Buffer.from("/protected\n");
   const byteHash=(b:Buffer)=>createHash("sha256").update(b).digest("hex");
   const scope={cohort:machines.map((id,i)=>({id,core:`core-${i}`})),limits:map(()=>({partBytes:1,planBytes:1})),release:digest,old:workers,
@@ -176,6 +176,28 @@ test("retirement inputs and per-site skips replay against the retained scope bef
   files.set(canonicalJson(er),expectBytes);files.set(canonicalJson(pr),protectBytes);
   const auth={scope:()=>scope,read:(_spec:unknown,_target:string,ref:unknown)=>{const b=files.get(canonicalJson(ref));if(!b)throw Error("missing");return b;}};
   const checked={...ports,retirement:auth},s=scenario(header);s.stop();const parent=s.begin("prepare");
+  const paths=new Map<string,ReturnType<typeof pin>>();
+  function prepare(target:string,verb:'db:list'|'db:settle',sample:number) {
+    const document=verb==='db:list'?{version:1,verb}:sample===0?{version:1,verb,scope:'global'}:{version:1,verb,scope:'stores',input:paths.get(target)?.ref};
+    const body=Buffer.from(canonicalJson(document)),input={machine:target,ref:mkref('inputs.json',body,'inputs',sha([target,verb,sample]))};
+    files.set(canonicalJson(input.ref),body);
+    const ordinal=migrationOrdinal('prepare',verb,sample),action=ports.actionId(parent,target,verb,s.log.specSha256,ordinal);
+    s.add({kind:'inputs',parent,verb,pin:input});
+    s.add({kind:'reserve',parent,target,verb,step:'prepare',input,inputsSha256:input.ref.artifact.sha256,sample,ordinal,action});
+    if (target===hub) expect(replayMigration(s.log,header,checked).planned.at(-1)?.action).toBe(action);
+    s.add({kind:'child',action});
+    if (target===hub) expect(replayMigration(s.log,header,checked).children.at(-1)?.result).toBeNull();
+    const result=pin(target,action);
+    if (verb==='db:list') {result.ref.artifact.name='paths.json';paths.set(target,result);}
+    s.add({kind:'result',action,outcome:'success',pin:result,observation:observation(target,action)});
+    if (target===hub) expect(replayMigration(s.log,header,checked).children.at(-1)?.result?.outcome).toBe('success');
+  }
+  for (const m of machines) prepare(m,'db:settle',0);
+  for (const m of machines) prepare(m,'db:list',0);
+  for (const m of machines) prepare(m,'db:settle',1);
+  const beforeRetire=structuredClone(s.log);
+  s.child(parent,hub,'db:inventory');expect(()=>replayMigration(s.log,header,checked)).toThrow();
+  Object.assign(s.log,beforeRetire);
   for (const [i,target] of machines.entries()) {
     const doc=target===hub?{version:1,verb:"catalog:retire",mode:"retire",expect:er,protect:pr}:{version:1,verb:"catalog:retire",mode:"skip"};
     const body=Buffer.from(canonicalJson(doc)),input={machine:target,ref:mkref("inputs.json",body,"inputs",sha(`input-${i}`))};
@@ -191,7 +213,12 @@ test("retirement inputs and per-site skips replay against the retained scope bef
   }
   const state=replayMigration(s.log,header,checked);
   expect(state.children.filter(child=>child.verb==="catalog:retire")).toHaveLength(8);
-  expect(trialView(state).trial.children.map(child=>child.child.verb)).toEqual(Array(8).fill("catalog:retire"));
+  expect(state.children.filter(child=>child.target===hub).map(child=>child.ordinal)).toEqual([9,14,15,13]);
+  expect(trialView(state).trial.children.map(child=>child.child.verb)).toEqual(['db:settle','db:list','db:settle','catalog:retire'].flatMap(verb=>Array(8).fill(verb)));
+  const reordered=structuredClone(s.log),first=reordered.journal.findIndex(r=>r.event.kind==='inputs');
+  const moved=reordered.journal.splice(first+3*8*4,4);reordered.journal.splice(first+2*8*4,0,...moved);
+  reordered.journal.forEach((row,i)=>Object.assign(row,clock(1001+i)));
+  expect(()=>replayMigration(reordered,header,checked)).toThrow('record-invalid');
   const wrongResult=structuredClone(s.log),last=wrongResult.journal.at(-1)!.event;
   if(last.kind!=="result" || last.outcome!=="success") throw Error("fixture");
   last.pin.ref.artifact.name="other.json";
@@ -498,11 +525,18 @@ test("driver records the mapped slot once and settles a lost reply without dispa
   expect(grant).toMatchObject({ordinal:9,fresh:true});
   const site:Parameters<typeof driver.dispatch>[2] = {ctx:{site:{...deployFakes().site,machine:hub,role:"hub"},
     stage:{archiveSha256:digest,workerSha256:workers[hub]!,node:{path:"/synthetic/node",sha256:digest},manifest:pin(hub,parent).ref},
-    verify:refuse,local:null},route:null};
+    verify:refuse,local:{startJob:refuse,readReceipt:refuse}},route:null};
   await expect(driver.dispatch(request,grant.action,site)).rejects.toThrow("lost reply");
   const resumed = driverJournal(migrationJournal(dir,spec,ports),bound);
   expect(await resumed.intent(request)).toEqual({...grant,fresh:false});
   await expect(resumed.dispatch(request,grant.action,site)).rejects.toThrow();
+  const pending=driverJournal(migrationJournal(dir,spec,ports),{...bound,async settle(saved){
+    return {kind:'result',action:saved.action,outcome:'unpublished',pin:null,observation:null};
+  }});
+  const before=await readFile(join(dir,'fleet.json'));
+  await expect(pending.settle(request,grant.action,null,{...site.ctx,local:null})).rejects.toThrow('child-port-unavailable');
+  await expect(pending.settle(request,grant.action,null,site.ctx)).rejects.toThrow('child-pending');
+  expect(await readFile(join(dir,'fleet.json'))).toEqual(before);
   const saved = await resumed.settle(request,grant.action,null,site.ctx);
   expect(saved).toEqual(pin(hub,grant.action));
   expect(sent).toBe(1);
@@ -633,4 +667,96 @@ test("re-entering the prepare hook reuses consumed inputs and completed transfer
   expect(resumed.pending(parent,hub)).toBeNull();
   expect(await resumed.copy(result,to,parent)).toEqual(copy);
   expect((await reopened.read()).revision).toBe(before.revision);
+});
+
+for (const failure of ['partial pause','busy pause','refused stop','timeout','prepare','early revoke'] as const) {
+  test(`restores exactly the pause intents after ${failure} and never issues an apply certificate`,()=>{
+    const s=scenario();
+    const touched=failure==='partial pause'?machines.slice(1,3):machines;
+    if (failure==='partial pause') {
+      for(const step of ['preflight','stage'] as const) for(const m of machines) s.root(m,step);
+      for(const m of touched) s.root(m,'pause');
+    } else if (failure==='busy pause') {
+      for(const step of ['preflight','stage','pause'] as const) for(const m of machines) s.root(m,step);
+      const row=s.log.journal.at(-1)!;
+      if(row.event.kind!=='success') throw Error('missing pause');
+      const {digest:_,...event}=row.event;
+      row.event={...event,kind:'failed',reason:'busy'};
+    } else if (failure==='prepare') {
+      s.stop();const parent=s.begin('prepare');
+      s.child(parent,hub,'db:settle');
+      const action=s.child(parent,machines[1],'db:settle');
+      s.log.journal.at(-1)!.event={kind:'result',action,outcome:'failed',pin:null,observation:null};
+    } else {
+      s.pause();
+      if (failure==='refused stop') {
+        s.root(hub,'stop',base.homes[0].sessionId);
+        const row=s.log.journal.at(-1)!;
+        if(row.event.kind!=='success') throw Error('missing stop');
+        const {digest:_,...event}=row.event;
+        row.event={...event,kind:'failed',reason:'explicit-failure'};
+      }
+    }
+    s.add({kind:'revoke-permits'});
+    const interrupted=structuredClone(s.log);
+    const changed=failure==='busy pause'?touched.slice(0,-1):touched;
+    for(const machine of changed) {
+      const action=s.begin('restore',machine);
+      const state=replayMigration(s.log,spec,{...ports,confirmedRevocations:(_,request)=>request.sites.map(row=>row.machine)});
+      expect(state.roots.at(-1)?.intent.action).toBe(action);
+      const p=pin(machine,action);
+      s.add({kind:'proof',role:'restored',pin:p,observation:observation(machine,action,'3'),expiresAt:Number.MAX_SAFE_INTEGER});
+      s.add({kind:'finish',action,pin:p});
+    }
+    const effects=s.log.journal.flatMap(({event})=>event.kind==='result' && event.outcome==='success'?[{verb:'db:settle' as const,pin:event.pin}]:[]);
+    s.add({kind:'close',outcome:'trial-restored',effects});
+    const recovery={...ports,confirmedRevocations:(_:MigrationSpec,request:import('../fleet-migration').RevocationRequest)=>request.sites.map(r=>r.machine)};
+    const result=replayMigration(s.log,spec,recovery);
+    expect(result.outcome).toBe('trial-restored');
+    expect(result.progress.plan).toBeNull();
+    expect(result.roots.filter(r=>r.intent.step==='restore').map(r=>r.intent.target)).toEqual(changed);
+    if(failure==='busy pause') expect(()=>replayMigration(s.log,spec,{...ports,confirmedRevocations:()=>changed})).toThrow();
+    expect(replayMigration(interrupted,spec,recovery).progress.restored).toBe(false);
+    const mixed=structuredClone(s.log);mixed.journal.at(-1)!.event={kind:'close',outcome:'trial-complete'};
+    expect(()=>replayMigration(mixed,spec,recovery)).toThrow();
+    if (failure==='prepare') {
+      const lost=structuredClone(s.log);lost.journal.at(-1)!.event={kind:'close',outcome:'trial-restored',effects:[]};
+      expect(()=>replayMigration(lost,spec,recovery)).toThrow();
+    }
+    s.begin('prepare');expect(()=>replayMigration(s.log,spec,recovery)).toThrow();
+  });
+}
+test('an unsettled child blocks plan-free recovery and apply never enters trial recovery',()=>{
+  const s=scenario();s.stop();const parent=s.begin('prepare');
+  const action=s.child(parent,hub,'db:settle');
+  s.log.journal.at(-1)!.event={kind:'result',action,outcome:'unknown',pin:null,observation:null};
+  s.add({kind:'revoke-permits'});s.begin('restore');expect(()=>replay(s.log)).toThrow();
+  const apply:MigrationSpec={...spec,cut:{...spec.cut,mode:'apply'}};
+  const a=scenario(apply);a.pause();a.begin('restore');expect(()=>replayMigration(a.log,apply,ports)).toThrow();
+});
+
+test('a long stop sequence can renew the original pause permit, never replace it or renew after revoke',()=>{
+  const s=scenario();s.pause();
+  const original=pin(hub,s.last[hub]);
+  s.root(hub,'stop',base.homes[0].sessionId);
+  const renew={kind:'proof' as const,role:'permit' as const,pin:original,observation:observation(hub,original.ref.from.action,'4'),expiresAt:100000};
+  renew.observation.artifact.name="permit-read.json";s.add(renew);
+  expect(replay(s.log).proofs.at(-1)?.pin).toEqual(original);
+  const changed=structuredClone(s.log),row=changed.journal.at(-1)!.event;
+  if(row.kind!=='proof') throw Error('missing');
+  row.pin.ref.artifact.sha256=sha('different');expect(()=>replay(changed)).toThrow();
+  s.add({kind:'revoke-permits'});
+  s.add({...renew,observation:observation(hub,original.ref.from.action,'5')});
+  expect(()=>replay(s.log)).toThrow();
+});
+
+test("cold census writers must share the verified observation origin",()=>{
+  const s=scenario();s.stop();
+  const event=s.log.journal.at(-1)!.event;
+  if(event.kind!=="proof") throw Error("missing-cold");
+  const writers={from:{...event.observation.from},artifact:{name:"writers.json",sha256:digest,bytes:1}};
+  Object.assign(event,{writers});
+  expect(replayMigration(s.log,spec,ports).producers).toContainEqual({machine:event.pin.machine,ref:writers});
+  writers.from.slot="observe-"+"c".repeat(32);
+  expect(()=>replayMigration(s.log,spec,ports)).toThrow();
 });

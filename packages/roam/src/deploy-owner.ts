@@ -11,7 +11,7 @@ import { withProcessLock, writePrivateJson } from "@spider/herdr/sessions/regist
 import { observeCoreIdentity } from "@spider/herdr/client/hc";
 import { selectedSocket } from "@spider/herdr/client/parse";
 import { processStartTime } from "../../subagents/src/process-identity";
-import { isReleaseBuild, openRun } from "./fleet-record";
+import { isReleaseBuild, readDeployRun } from "./fleet-record";
 import { roamingCliEntry } from "./package-layout";
 import { launchctlBinary } from "./service-manager";
 import { loadHerdrConfig } from "./host-config";
@@ -502,16 +502,37 @@ async function prepare(root:string,a:Active):Promise<void> {
   }
   try {await exclusive(join(dir,"owner.log"),Buffer.alloc(0));} catch (error) {if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;}
 }
-type Terminal = "completed"|"restored"|"cancelled";
+type Terminal = "trial-restored"|"trial-complete"|"completed"|"restored"|"cancelled";
 async function terminalOutcome(root:string,a:Active):Promise<Terminal|null> {
   const fleet = join(runPath(root,a.run),"fleet.json");
   try {await lstat(fleet);} catch (error) {if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error;}
-  const state = await openRun(runPath(root,a.run)), spec = state.spec, release = a.input.release, approval = a.input.approval;
+  const {run:state} = await readDeployRun(runPath(root,a.run)), spec = state.spec, release = a.input.release, approval = a.input.approval;
   const machines = new Set([approval.hub,...approval.peers.map(peer => peer.uuid)]);
   if (spec.run !== a.run || spec.hub !== approval.hub || spec.readyAt !== release.readyAt || spec.archiveSha256 !== release.archiveSha256 ||
       spec.releaseSha256 !== release.releaseSha256 || spec.schema !== release.schema || spec.build.join("\n") !== release.build ||
       spec.machines.length !== machines.size || spec.machines.some(machine => !machines.has(machine))) throw Error("active-invalid");
-  return state.outcome === "completed" || state.outcome === "restored" || state.outcome === "cancelled" ? state.outcome : null;
+  if (spec.version===3 && (spec.cut.approval!==hash(canonicalJson(approval)) || spec.cut.attempt!==a.run)) throw Error('active-invalid');
+  return state.outcome === 'trial-restored' || state.outcome === 'trial-complete' || state.outcome === "completed" || state.outcome === "restored" || state.outcome === "cancelled" ? state.outcome : null;
+}
+export async function ownerOperation(root:string,run:string):Promise<'trial'|'compatible'> {
+  const active=await readActive(root);
+  if (!active || active.run!==run || active.input.approval.attempt!==run) throw Error('owner-binding-invalid');
+  const binding=await pointer(join(root,'roam/deploy/approval-bindings',`${run}.json`),1048576);
+  if (!object(binding) || binding.version!==1 || canonicalJson(binding.approval)!==canonicalJson(active.input.approval) ||
+      binding.releaseSha256!==active.input.release.releaseSha256 || (binding.operation!=='trial' && binding.operation!=='compatible')) throw Error('approval-scope-mismatch');
+  return binding.operation;
+}
+async function launchRoute(root:string,input:Start) {
+  if (!validInput(input)) throw Error('input-invalid');
+  const socket=selectedSocket(process.env);
+  if (process.env.HC_TERMINAL_SOCKET && process.env.HC_TERMINAL_SOCKET!==socket) throw Error('route-unavailable');
+  return coreAt(root,siteFor(root,{input}),socket);
+}
+/** Called under the approval lock after caching and before writing the one-use marker. */
+export async function checkLaunch(root:string,input:Start):Promise<void> {
+  const active=await readActive(root);
+  if (active && !(await terminalOutcome(root,active))) throw Error('active-run-exists');
+  await launchRoute(root,input);
 }
 export async function launchDeploy(root:string,input:{release:Release;approval:Approval}|{resume:string}):Promise<{run:string;cli:string}> {
   if (!isAbsolute(root) || resolve(root) !== root || await realpath(root) !== root) throw Error("unsafe-deploy-directory");
@@ -521,10 +542,7 @@ export async function launchDeploy(root:string,input:{release:Release;approval:A
   assertTestConfigPath(base);
   let requested:Route|undefined;
   if (!("resume" in input)) {
-    if (!validInput(input)) throw Error("input-invalid");
-    const socket = selectedSocket(process.env);
-    if (process.env.HC_TERMINAL_SOCKET && process.env.HC_TERMINAL_SOCKET !== socket) throw Error("route-unavailable");
-    requested = await coreAt(root,siteFor(root,{input}),socket);
+    requested = await launchRoute(root,input);
   }
   const lockEnv = deployEnv(localSite(root));
   const selected = await withProcessLock(base,"claim",async () => {

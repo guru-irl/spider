@@ -1,7 +1,8 @@
+import { stageSite } from "../deploy-hub-stage";
 import { createHash } from "node:crypto";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { expect, test, vi, type TestContext } from "vitest";
 import * as identity from "../local-identity";
 import * as launchd from "../launchd";
@@ -54,17 +55,25 @@ function fixture({onTestFinished}:TestContext) {
   const stage:Stage={archiveSha256:sha,workerSha256:worker,node:{path:process.execPath,sha256:sha},
     manifest:{artifact:{name:"tree.json",bytes:100,sha256:worker},from:pins.bootstrap[hub]}};
   const approval={attempt:run,hub,controller:hub,archiveSha256:sha,platformsSha256:sha};
-  const cut={attempt:run,approval:digest(approval),window:{start:0,end:Number.MAX_SAFE_INTEGER}};
+  const reserves={[hub]:10};
+  const cut={attempt:run,mode:'trial',policy:digest(reserves),approval:digest(approval),window:{start:0,end:Number.MAX_SAFE_INTEGER}};
   const retained={cut,context:{router:run},archive:sha,scope:{cohort:[{id:hub,core:"local"}]}};
   const doc={approval,cut};
   const save=(name:string,value:unknown)=>writeFileSync(join(dir,name),canonicalJson(value),{mode:0o600});
+  mkdirSync(join(root,'roam/deploy/cut-inputs'),{mode:0o700});
+  save(`../../cut-inputs/${cut.policy}.json`,reserves);
   save("cut.json",doc);save("cut-pin.json",{pin:{attempt:run,sha256:digest(doc),bytes:canonicalJson(doc).length},cut});
   const used=join(root,"roam/deploy/approval-attempts");mkdirSync(used,{mode:0o700});
   writeFileSync(join(used,`${run}.json`),canonicalJson({version:1,attempt:run,archiveSha256:sha}),{mode:0o600});
   const member={ctx:{site,stage},route:null,core:"local",peer:null};
-  vi.spyOn(compose,"openDeployment").mockResolvedValue({approval,retained,pins,sites:new Map([[hub,member]])} as unknown as compose.OwnerDeployment);
+  const owner={approval,retained,pins,release:{archiveSha256:sha,pi:'1.0.0'},platforms:new Map([[hub,'platform']]),sites:new Map([[hub,member]])} as unknown as compose.OwnerDeployment;
+  vi.spyOn(compose,'openDeployment').mockResolvedValue(owner);
+  const extract=vi.spyOn(stageModule,'extractStage').mockResolvedValue({packageDir:join(root,'roam/deploy/staged',sha,'package'),
+    manifest:stage.manifest.artifact,nodeArtifact:{name:'node.json',bytes:50,sha256:sha},worker:stage,transferMs:0,preparationMs:5});
+  const measures={priorGeneration:0,freeBytes:1000,safetyBytes:10,detachedPath:dirname(process.execPath)};
+  vi.spyOn(snapshot,'measureSite').mockResolvedValue(measures);
   vi.spyOn(stageModule,"verifyLocalStage").mockResolvedValue({ok:true});
-  const facts={homes:[],rosterSha256:digest([]),settingsSha256:sha,policySha256:sha,loader:"/loader",loaderSha256:sha,
+  const facts={...measures,sessions:[],homes:[],rosterSha256:digest([]),settingsSha256:sha,policySha256:sha,loader:"/loader",loaderSha256:sha,
     activeCli:"/active",activeSha256:sha,activeBuild:fixtureBuild.join("\n"),jobs:[],configSha256:sha};
   const capture=vi.spyOn(snapshot,"captureSnapshot").mockResolvedValue(facts);
   let code=-1, output="", args:readonly string[]=[];
@@ -75,8 +84,10 @@ function fixture({onTestFinished}:TestContext) {
     const hash=createHash("sha256").update(output).digest("hex");
     save(join(q.action,args[11],"exit.json"),{pid:process.pid,exit:code,digest:hash});
   });
-  return {site,dir,stage,launch,capture,facts,cut,save,invoke,code:()=>code,output:()=>output,
-    start:()=>snapshotSite(root,run,hub,"start"),settle:()=>snapshotSite(root,run,hub,"settle")};
+  const stageJob=(mode:'start'|'settle')=>stageSite(root,owner,hub,mode);
+  return {site,dir,stage,stageJob,extract,launch,capture,facts,cut,save,invoke,code:()=>code,output:()=>output,
+    snapshot:()=>snapshotSite(root,run,hub,'start'),
+    start:async()=>{await stageJob('start');return snapshotSite(root,run,hub,'start');},settle:()=>snapshotSite(root,run,hub,"settle")};
 }
 
 test("the staged worker snapshots before a spec with fixed argv and an A08 receipt",async ctx=>{
@@ -111,7 +122,7 @@ test("a changed consumption marker closes the gate even after the owner has open
 });
 
 test("a second snapshot cannot mint another nonce",async ctx=>{
-  const f=fixture(ctx);await f.start();await expect(f.start()).rejects.toThrow();expect(f.launch).toHaveBeenCalledTimes(1);
+  const f=fixture(ctx);await f.start();await expect(f.snapshot()).rejects.toThrow();expect(f.launch).toHaveBeenCalledTimes(1);
 });
 
 test("a pinned spec closes dispatch",async ctx=>{
@@ -120,7 +131,7 @@ test("a pinned spec closes dispatch",async ctx=>{
 
 test("a worker outside the approved platform pins is refused",async ctx=>{
   const f=fixture(ctx);f.stage.workerSha256=sha;f.stage.manifest.artifact.sha256=sha;
-  await expect(f.start()).rejects.toThrow("snapshot-authority");expect(f.launch).not.toHaveBeenCalled();
+  await expect(f.snapshot()).rejects.toThrow("snapshot-authority");expect(f.launch).not.toHaveBeenCalled();
 });
 
 test("an unverified stage cannot run even if its declared pins match",async ctx=>{
@@ -210,4 +221,37 @@ test("the reader pins the same session digest as preflight, including the launch
   write(loader,`// unverified\n  const bundle = ${JSON.stringify(bundle)};`);
   await expect(snapshot.captureSnapshot(site,{core,controller:hub},boot)).rejects.toThrow("snapshot-loader");
   expect(signals).not.toHaveBeenCalled();
+});
+
+
+test('only the first stage dispatch can extract and the spec closes dispatch',async ctx=>{
+  const f=fixture(ctx);
+  await expect(f.snapshot()).rejects.toThrow();
+  const first=await f.stageJob('start');
+  await expect(f.stageJob('start')).rejects.toThrow('stage-already-started');
+  await expect(f.stageJob('settle')).resolves.toEqual(first);
+  f.save('spec.json',{});
+  await expect(f.stageJob('start')).rejects.toThrow('spec-changed');
+  expect(f.extract).toHaveBeenCalledTimes(1);
+});
+
+test('a crash during extraction leaves a pending intent and never resends',async ctx=>{
+  const f=fixture(ctx);
+  f.extract.mockRejectedValueOnce(Error('crash'));
+  await expect(f.stageJob('start')).rejects.toThrow('unavailable');
+  await expect(f.stageJob('settle')).rejects.toThrow('stage-pending');
+  await expect(f.stageJob('start')).rejects.toThrow('stage-already-started');
+  await expect(f.snapshot()).rejects.toThrow('stage-pending');
+  expect(f.extract).toHaveBeenCalledTimes(1);
+});
+
+test('a lost stage verification settles from evidence and a forged receipt prevents snapshot',async ctx=>{
+  const f=fixture(ctx);
+  vi.mocked(stageModule.verifyLocalStage).mockRejectedValueOnce(Error('crash'));
+  await expect(f.stageJob('start')).rejects.toThrow('crash');
+  const {ref}=await f.stageJob('settle');
+  f.save(join('stage',ref.from.slot,'receipt.json'),{outcome:'success'});
+  await expect(f.snapshot()).rejects.toThrow('stage-receipt');
+  expect(f.extract).toHaveBeenCalledTimes(1);
+  expect(f.launch).not.toHaveBeenCalled();
 });

@@ -21,7 +21,11 @@ export type Roster = { sessions:readonly Session[]; jobs:readonly Job[]; externa
   busy:readonly {session:string;kind:"turn"|"child"|"write";ageMs:number}[] };
 export const deployPhases = ["preflight","stage","pause","stop","install","verify","resume","health","restart","adoption","finish"] as const;
 export type Phase = typeof deployPhases[number];
-export const prepareVerbs = ["catalog:retire","db:settle","db:inventory","db:backup-a","db:sync","db:streams","db:backup-b","db:collect","db:plan","db:distribute"] as const;
+export type TrialPreparationInput =
+  | {version:1;verb:'db:settle';scope:'global'}
+  | {version:1;verb:'db:list'}
+  | {version:1;verb:'db:settle';scope:'stores';input:Stage['manifest']};
+export const prepareVerbs = ["catalog:retire","db:settle","db:list","db:inventory","db:backup-a","db:sync","db:streams","db:backup-b","db:collect","db:plan","db:distribute"] as const;
 export const convertVerbs = ["db:inventory","db:repeat","db:preflight","db:apply","db:export","db:proof","db:committed"] as const;
 export const pinVerbs = ["pin:backup-a","pin:backup-b"] as const;
 export type DbVerb = typeof prepareVerbs[number] | typeof convertVerbs[number];
@@ -194,6 +198,7 @@ export function strictFleetJson(bytes: Buffer): unknown {
 
 // A snapshot uses the observation transport but never enters the spec-authorized provider registry.
 export type SnapshotRequest = Pick<Request,"version"|"run"|"target"|"action"|"nonce"|"workerSha256"> & {
+  stageReceiptSha256:Digest; policySha256:Digest; policy:Record<MachineId,number>;
   role:"observe"; kind:"snapshot"; cutSha256:Digest; approvalSha256:Digest; stage:Stage; controller:string; core:string;
 };
 export function snapshotAction(run:string,target:MachineId):Digest {
@@ -201,7 +206,10 @@ export function snapshotAction(run:string,target:MachineId):Digest {
   return createHash("sha256").update(canonicalJson({run,target,action:"snapshot"})).digest("hex");
 }
 export function encodeSnapshot(q:SnapshotRequest):Buffer {
-  check(shape(q,"version run target action nonce workerSha256 role kind cutSha256 approvalSha256 stage controller core") && envelope(q) &&
+  check(shape(q,"version run target action nonce workerSha256 role kind cutSha256 approvalSha256 stage controller core stageReceiptSha256 policySha256 policy") && envelope(q) &&
+    digest(q.stageReceiptSha256) && digest(q.policySha256) && q.policy && typeof q.policy==='object' && !Array.isArray(q.policy) &&
+    Object.hasOwn(q.policy,q.target) && Object.entries(q.policy).every(([m,n])=>isMachineId(m) && Number.isSafeInteger(n) && n>0) &&
+    createHash('sha256').update(canonicalJson(q.policy)).digest('hex')===q.policySha256 &&
     q.kind==="snapshot" && q.role==="observe" && isMachineId(q.controller) && typeof q.core==="string" && /^[a-z0-9][a-z0-9_.:-]{0,255}$/i.test(q.core) && digest(q.cutSha256) && digest(q.approvalSha256) &&
     q.action===snapshotAction(q.run,q.target));
   const s=q.stage;
@@ -226,4 +234,107 @@ export function snapshotArgv(root:string,q:SnapshotRequest):readonly string[] {
   const sha=createHash("sha256").update(encodeSnapshot(q)).digest("hex");
   return [q.stage.node.path,join(root,"roam/deploy/staged",q.stage.archiveSha256,"package/dist/roam/cli.mjs"),
     "roam","deploy-job","--role","observe","--run",q.run,"--action",q.action,"--root",root,"--request",sha,"--slot",`observe-${q.nonce.replaceAll("-","")}`];
+}
+
+export const trialVerbs=['refresh','revoke','roster','settle','dispatch','attest','deliver'] as const;
+export type TrialVerb=typeof trialVerbs[number];
+export type TrialRequest={run:string;action:Digest;slot:'act';verb:TrialVerb;inputsSha256:Digest};
+export type TrialHead={seq:number;prev:Digest|null;digest:Digest};
+type TrialPin=import('./fleet-migration').Pin;
+type TrialRef=TrialPin['ref'];
+export type TrialInputs={
+  deliver:{head:TrialHead;approved:string;log:string};
+  refresh:{head:Digest} & ({kind:'permit';pin:TrialPin}|{kind:'cold';action:Digest;nonce:string}|{kind:'readiness';nonce:string}|{kind:'backup';source:TrialPin;nonce:string});
+  revoke:{head:Digest;unchanged?:Digest};
+  roster:{head:Digest};
+  settle:{head:Digest;root:Digest};
+  dispatch:{head:Digest;root:Digest;operation:import('./deploy-ledger-restore').RestoreOperation};
+  attest:{head:Digest;root:Digest;receipt:TrialRef;data:string};
+};
+export type TrialOutputs={
+  deliver:{head:Digest};
+  refresh:{kind:'permit'|'readiness'|'backup';pin:TrialPin}|{kind:'cold';pin:TrialPin;observation:TrialRef;expiresAt:number};
+  revoke:{revoked:true};
+  roster:{sessions:readonly Session[]};
+  settle:{pending:number;syncRevoked:boolean;launchesRevoked:boolean};
+  dispatch:TrialPin;
+  attest:{kind:'proof';role:'restored';pin:TrialPin;observation:TrialRef;expiresAt:number};
+};
+export type TrialHandlers={ [V in TrialVerb]:(site:Site,q:TrialRequest,input:TrialInputs[V])=>Promise<TrialOutputs[V]> };
+export const trialLimit=1048576;
+export const deliveryLimit:number=32*trialLimit;
+function trialObject(bytes:Buffer,max:number) {
+  check(bytes.length>0 && bytes.length<=max);
+  const value=strictFleetJson(bytes);
+  check(value && typeof value==='object' && !Array.isArray(value) && bytes.equals(Buffer.from(canonicalJson(value))));
+  return value as Record<string,unknown>;
+}
+export function parseTrialRequest(bytes:Buffer):TrialRequest {
+  const q=trialObject(bytes,4096);
+  check(shape(q,'run action slot verb inputsSha256') && isMachineId(q.run) && digest(q.action) && q.slot==='act' &&
+    trialVerbs.some(v=>v===q.verb) && digest(q.inputsSha256));
+  return q as TrialRequest;
+}
+function trialRef(v:unknown):v is TrialRef {
+  return shape(v,'from artifact') && isArtifact(v.artifact) && v.artifact.bytes>0 && v.artifact.bytes<=2147483647 &&
+    shape(v.from,'run action slot') && isMachineId(v.from.run) && digest(v.from.action) && slotName(v.from.slot);
+}
+function trialPin(v:unknown):v is TrialPin {return shape(v,'machine ref') && isMachineId(v.machine) && trialRef(v.ref);}
+export function isTrialHead(v:unknown):v is TrialHead {
+  return shape(v,'seq prev digest') && uint(v.seq) && (v.seq===0?v.prev===null:digest(v.prev)) && digest(v.digest);
+}
+function trialOperation(v:unknown) {
+  if (shape(v,'step')) return v.step==='resume';
+  if (shape(v,'step row')) return v.step==='restart' && !!parseSession(v.row);
+  if (shape(v,'step launches')) return v.step==='verify' && Array.isArray(v.launches) && v.launches.length<=1024 && v.launches.every(trialPin);
+  return shape(v,'step proof') && v.step==='finish' && trialPin(v.proof);
+}
+export function parseTrialInput<V extends TrialVerb>(verb:V,bytes:Buffer):TrialInputs[V] {
+  const v=trialObject(bytes,verb==='deliver'?deliveryLimit:trialLimit);
+  if (verb!=='deliver') check(digest(v.head));
+  switch(verb) {
+    case 'deliver':check(shape(v,'head approved log') && isTrialHead(v.head) && typeof v.approved==='string' && Buffer.byteLength(v.approved)<=trialLimit &&
+      typeof v.log==='string' && Buffer.byteLength(v.log)<=8*trialLimit);break;
+    case 'refresh':check(shape(v,'head kind pin') && v.kind==='permit' && trialPin(v.pin) ||
+      shape(v,'head kind nonce') && v.kind==='readiness' && isMachineId(v.nonce) ||
+      shape(v,'head kind action nonce') && v.kind==='cold' && digest(v.action) && isMachineId(v.nonce) ||
+      shape(v,'head kind source nonce') && v.kind==='backup' && trialPin(v.source) && isMachineId(v.nonce));break;
+    case 'revoke':check(shape(v,'head','unchanged') && (!Object.hasOwn(v,'unchanged') || digest(v.unchanged)));break;
+    case 'roster':check(shape(v,'head'));break;
+    case 'settle':check(shape(v,'head root') && digest(v.root));break;
+    case 'dispatch':check(shape(v,'head root operation') && digest(v.root) && trialOperation(v.operation));break;
+    case 'attest':check(shape(v,'head root receipt data') && digest(v.root) && trialRef(v.receipt) && typeof v.data==='string' && Buffer.byteLength(v.data)===v.receipt.artifact.bytes);break;
+    default:throw Error('invalid-input');
+  }
+  return v as TrialInputs[V];
+}
+export function parseTrialOutput<V extends TrialVerb>(verb:V,bytes:Buffer):TrialOutputs[V] {
+  const v=trialObject(bytes,trialLimit);
+  switch(verb) {
+    case 'deliver':check(shape(v,'head') && digest(v.head));break;
+    case 'refresh':check(shape(v,'kind pin') && (v.kind==='permit'||v.kind==='backup'||v.kind==='readiness') && trialPin(v.pin) ||
+      shape(v,'kind pin observation expiresAt') && v.kind==='cold' && trialPin(v.pin) && trialRef(v.observation) && uint(v.expiresAt));break;
+    case 'revoke':check(shape(v,'revoked') && v.revoked===true);break;
+    case 'roster':check(shape(v,'sessions') && Array.isArray(v.sessions) && v.sessions.length<=1024 && v.sessions.every(s=>!!parseSession(s)));break;
+    case 'settle':check(shape(v,'pending syncRevoked launchesRevoked') && uint(v.pending) && typeof v.syncRevoked==='boolean' && typeof v.launchesRevoked==='boolean');break;
+    case 'dispatch':check(trialPin(v));break;
+    case 'attest':check(shape(v,'kind role pin observation expiresAt') && v.kind==='proof' && v.role==='restored' && trialPin(v.pin) && trialRef(v.observation) && uint(v.expiresAt));break;
+    default:throw Error('invalid-input');
+  }
+  return v as TrialOutputs[V];
+}
+export function trialNonce(q:TrialRequest):string {
+  const h=createHash('sha256').update(canonicalJson(q)).digest('hex');
+  return `${h.slice(0,8)}-${h.slice(8,12)}-4${h.slice(13,16)}-8${h.slice(17,20)}-${h.slice(20,32)}`;
+}
+export function trialArgv(root:string,q:TrialRequest,stage:Stage):readonly string[] {
+  const bytes=Buffer.from(canonicalJson(q));parseTrialRequest(bytes);
+  check(path(root) && path(stage.node.path) && !stage.node.path.includes('=') && digest(stage.archiveSha256));
+  return [stage.node.path,join(root,'roam/deploy/staged',stage.archiveSha256,'package/dist/roam/cli.mjs'),'roam','deploy-job',
+    '--role','act','--run',q.run,'--action',q.action,'--root',root,'--request',createHash('sha256').update(bytes).digest('hex'),'--slot',q.slot];
+}
+
+export function trialAction(run:string,target:MachineId,verb:TrialVerb,inputsSha256:Digest):Digest {
+  check(isMachineId(run) && isMachineId(target) && trialVerbs.some(v=>v===verb) && digest(inputsSha256));
+  return createHash('sha256').update(canonicalJson({kind:'trial',run,target,verb,inputsSha256})).digest('hex');
 }

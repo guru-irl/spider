@@ -10,7 +10,7 @@ import { settle, recoverOutcome, type SettleContext } from "./deploy-action";
 import type { Cut, DbVerb, Driver as MigrationDriver, Extra, Migration as MigrationPlugin, Pin as MigrationPin } from "./deploy-migration";
 export type { Cut, DbVerb } from "./deploy-migration";
 export type { Pin as MigrationPin } from "./deploy-migration";
-import type { DriverJournal } from "./fleet-driver-journal";
+import { ChildPending, type DriverJournal } from "./fleet-driver-journal";
 import { migrationPin, readMigrationPin, type Ref } from "./deploy-site";
 import type { DeployRoute } from "./deploy-route";
 import { canonicalJson, type Artifact, type Site, deployPhases, parseRequest, encodeRequest, type Phase, type Provider, type Request } from "./deploy-wire";
@@ -22,7 +22,7 @@ import { verifyRetirementDocument, verifyRetirementInputs } from "./deploy-retir
 
 // Structural ports for the joined migration wire and journal. A v2 run has
 // neither child grants nor an all-site stop itinerary.
-const trialVerbs = ["catalog:retire", "db:settle", "db:inventory", "db:backup-a", "db:sync", "db:streams", "db:backup-b", "db:collect", "db:plan"] as const;
+const trialVerbs = ["catalog:retire", "db:settle", "db:list", "db:inventory", "db:backup-a", "db:sync", "db:streams", "db:backup-b", "db:collect", "db:plan"] as const;
 export type Driver = MigrationDriver & {
   inputs(target: MachineId, verb: DbVerb | "pin:backup-a" | "pin:backup-b", doc: unknown): Promise<Ref>;
   cold(target: MachineId): Promise<{ census: CensusResult; restarters: RestarterCheck }>;
@@ -38,7 +38,7 @@ type Boundary = Exclude<Extra, "seal"> | "restore";
 type ChildIntent = import("./fleet-migration").ChildRequest;
 type Child = ChildIntent & { ordinal: number };
 export type MigrationJournal = DriverJournal;
-export type DriveResult = FleetRun | (Omit<FleetRun, "outcome"> & { outcome: "trial-complete" });
+export type DriveResult = FleetRun | (Omit<FleetRun, "outcome"> & { outcome: "trial-complete" | "trial-restored" });
 
 export type SitePipeline = {
   cut?: Cut;
@@ -198,8 +198,18 @@ function pluginDriver(run: FleetRun, ports: DriverPorts & MigrationBinding, phas
         catch { /* A lost launch reply still requires settlement of this intent. */ }
       }
     }
-    const pin = await journal.settle(child, action, pipeline.route, pipeline.ctx);
-    return output(pin, target, "act", action);
+    // Settlement never reacquires dispatch rights. A transient observation does not fail the trial.
+    for (let delay=100;;delay=Math.min(delay*2,2000)) {
+      try {
+        const pin = await journal.settle(child, action, pipeline.route, pipeline.ctx);
+        return output(pin, target, 'act', action);
+      } catch (error) {
+        if (!(error instanceof ChildPending) || error.action!==action) throw error;
+        const left=error.deadline-Date.now();
+        if (left<=0) throw Error('child-pending-timeout');
+        await new Promise<void>(resolve=>setTimeout(resolve,Math.min(left,delay)));
+      }
+    }
   }
   const driver: Driver = {
     run, cut: structuredClone(cut), sites: [...sites], check, effect,
@@ -385,6 +395,16 @@ export async function drive(directory: string, ports: DriverPorts): Promise<Driv
         active.set(target, reconcile(run, entry, fresh, ports).then(event => ({ target, event }), error => ({ target, error })));
       }
     }
+    const affected=()=>run.targets.some(t=>t.history.some(e=>e.intent.step==='pause'));
+    const recover=async ():Promise<DriveResult>=>{
+      if (!journal?.recoverTrial || ports.cut?.mode!=='trial' || !affected() || journal.progress(run).plan) throw Error('trial-recovery-unavailable');
+      if (active.size || run.next.includes('observe')) throw Error('trial-writer-unsettled');
+      const outcome=await journal.recoverTrial(run,ports.sites);
+      const done={...await fleet.openRun(directory),outcome};
+      await ports.report(done);
+      return done;
+    };
+    let recovering=false;
     const abortChecked = new Set<string>(), unavailable = new Set<MachineId>();
     const restoreBeforePublication=ports.restoreBeforePublication ?? createRestoreBeforePublication({sites:ports.sites,preconditions:ports.preconditions});
     try {
@@ -401,6 +421,10 @@ export async function drive(directory: string, ports: DriverPorts): Promise<Driv
           if (event?.kind==="abort") run = await transition(directory, run.revision, event);
         }
         if (!journal || !active.size) {
+          if (ports.cut?.mode==='trial' && journal?.recoverTrial && affected() && !journal.progress(run).plan &&
+              (run.outcome==='blocked' || Date.now()>ports.cut.window.end || journal.trial(run).trial.events.some(e=>e.kind==='revoke-permits'))) {
+            recovering=true;return await recover();
+          }
           const gate = ports.journal ? await migrationGate(run, ports) : undefined;
           if (gate === "trial-complete") {
             const targets = run.targets.map(t => ({ ...t, next: "restored" as const }));
@@ -453,6 +477,9 @@ export async function drive(directory: string, ports: DriverPorts): Promise<Driv
         if (event.kind === "observe" && entry.result?.kind === "observe") continue;
         run = journal || event.kind === "unpublished" ? await fleet.transition(directory, run.revision, event) : await foldReceipt(run, event);
       }
+      if (ports.cut?.mode==='trial' && journal?.recoverTrial && affected() && !journal.progress(run).plan) {
+        recovering=true;return await recover();
+      }
       if (run.targets.every(t => ["done", "cancelled", "restored"].includes(t.next))) {
         if (journal) {
           authorized(ports.cut?.mode === "apply" && journal.progress(run).ready && run.targets.every(t => t.next === "done"));
@@ -462,6 +489,11 @@ export async function drive(directory: string, ports: DriverPorts): Promise<Driv
       }
       await ports.report(run, [...unavailable]);
       return run;
+    } catch (error) {
+      if (recovering || ports.cut?.mode!=='trial' || !journal?.recoverTrial || active.size) throw error;
+      run=await fleet.openRun(directory);
+      if (!affected() || journal.progress(run).plan) throw error;
+      return await recover();
     } finally {
       // Do not release the driver lock while another publication is still possible.
       await Promise.allSettled(active.values());

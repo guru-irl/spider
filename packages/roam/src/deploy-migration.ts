@@ -13,7 +13,7 @@ export type Mode = "trial"|"apply";
 export type Cut = {id:"ledger-v15";mode:Mode;attempt:string;approval:Digest;scope:Digest;release:Digest;old:Readonly<Record<MachineId,Digest>>;helper:Digest;policy:Digest;window:{start:number;end:number};environment:"isolated"|"live"};
 export type Cold = (site:Site,at:At)=>Promise<{census:CensusResult;restarters:RestarterCheck}>;
 export type Inputs = <T>(site:Site,q:Request,parse:(v:unknown)=>T)=>T;
-export type PrepareVerb = "db:settle"|"db:inventory"|"db:backup-a"|"db:sync"|"db:streams"|"db:backup-b"|"db:collect"|"db:plan"|"db:distribute"|"db:repeat"|"db:preflight";
+export type PrepareVerb = "db:list"|"db:settle"|"db:inventory"|"db:backup-a"|"db:sync"|"db:streams"|"db:backup-b"|"db:collect"|"db:plan"|"db:distribute"|"db:repeat"|"db:preflight";
 export type WriteVerb = "db:apply"|"db:export"|"db:proof"|"db:committed";
 export type Extra = "prepare"|"seal"|"convert"|"ready";
 export type Driver = {run:FleetRun;cut:Cut;sites:readonly MachineId[];effect(target:MachineId,verb:DbVerb,input:Ref,sample?:number):Promise<Ref>;read(target:MachineId,ref:Ref):Promise<Buffer>;transfer(from:MachineId,to:MachineId,ref:Ref):Promise<Ref>;check():Promise<void>};

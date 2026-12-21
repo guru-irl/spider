@@ -6,8 +6,8 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { withProcessLock } from "@spider/herdr/sessions/registry";
 import { isMachineId } from "./machine-id";
 import { fleetStatus } from "./fleet-status";
-import { bindOwner, launchDeploy, ownDeploy, readRoute } from "./deploy-owner";
-import { buildLines, openRun, reasons, transition, workerFor, type FleetRun, type FleetSpec, type Reason } from "./fleet-record";
+import { ownerOperation, checkLaunch, bindOwner, launchDeploy, ownDeploy, readRoute } from "./deploy-owner";
+import { readDeployRun, buildLines, openRun, reasons, transition, workerFor, type FleetRun, type FleetSpec, type Reason } from "./fleet-record";
 import { advance, foldReceipt, pinnedRequest, type AdvancePorts, type PreconditionSource } from "./fleet-step";
 import { privateBytes, privateDirectory } from "./fleet-observe";
 import { settle, type SettleContext } from "./deploy-action";
@@ -20,6 +20,9 @@ import { canonicalJson, encodeRequest, parseRequest, strictFleetJson, type IO, t
 export type EnrolledScope = {hub:string;peers:readonly {uuid:string;core:string}[];cohort:readonly string[]; enrollment?:readonly EnrolledMachine[]};
 export type DeployPorts = {
   trial?:TrialOwnerIO;
+  prepareOwner?(operation:DeployOperation):Promise<void>;
+  checkLaunch?:typeof checkLaunch;
+  ownerOperation?:typeof ownerOperation;
   bindOwner?:typeof bindOwner;
   ownDeploy?:typeof ownDeploy;
   drive?:(dir:string)=>Promise<void>;
@@ -181,6 +184,12 @@ function peersEqual(a:EnrolledScope["peers"],b:EnrolledScope["peers"]):boolean {
   return isDeepStrictEqual(sort(a),sort(b));
 }
 
+function available(ports:DeployPorts,operation:'trial'|'compatible') {
+  if (ports.driverAvailable?.()===false) return false;
+  if (operation==='compatible') return typeof ports.drive==='function';
+  const io=ports.trial;
+  return ports.migrationAvailable?.()!==false && !!io && [io.bindings,io.pipeline,io.retirementFiles].every(f=>typeof f==='function');
+}
 export async function runDeploy(root:string,args:readonly string[],io:IO,ports:DeployPorts = {}):Promise<number> {
   if (args.length === 2 && args[0] === "--status" && isMachineId(args[1])) {
     const id = args[1], dir = join(root,"roam","deploy","runs",id);
@@ -196,11 +205,23 @@ export async function runDeploy(root:string,args:readonly string[],io:IO,ports:D
         return 3;
       } catch {io.out(`${JSON.stringify({version:2,phase:"status",outcome:"blocked",reason:"unavailable",counts:{}})}\n`); return 1;}
     }
+    let inspected:Awaited<ReturnType<typeof readDeployRun>>;
+    try {
+      inspected=await readDeployRun(dir);
+      if (inspected.run.spec.run!==id) throw Error('record-invalid');
+      if (inspected.v===3) {
+        const {outcome,revision,targets}=inspected.run;
+        const counts:Record<string,number>={};
+        for (const t of targets) counts[t.next]=(counts[t.next]??0)+1;
+        io.out(`${JSON.stringify({version:3,run:id,phase:'status',outcome,revision,counts,...(outcome==='active'?{recovery:`spider roam deploy --resume ${id}`}:{})})}\n`);
+        return outcome==='active'?3:outcome==='trial-complete'||outcome==='trial-restored'||outcome==='completed'?0:1;
+      }
+    } catch {io.out(`${JSON.stringify({phase:'status',outcome:'blocked',reason:'record-invalid',counts:{}})}\n`);return 1;}
     const saved:{run?:FleetRun} = {};
     const output:string[] = [];
     const code = await fleetStatus(dir,{out:text=>output.push(text),err:text=>io.err(text)},async (path,spec) => {
       if (spec !== undefined) throw Error("record-invalid");
-      const run = await openRun(path);
+      const run = inspected.run;
       if (run.spec.run !== id) throw Error("record-invalid");
       saved.run = run; return run;
     });
@@ -221,16 +242,18 @@ export async function runDeploy(root:string,args:readonly string[],io:IO,ports:D
       isAbsolute(args[3]) && resolve(args[3]) === args[3]) {
     try {
       await (ports.bindOwner ?? bindOwner)(args[3],args[1]);
+      const operation=await (ports.ownerOperation??ownerOperation)(args[3],args[1]);
       const trial=ports.trial;
-      const ownerDrive=trial && lstatSync(join(args[3],"roam/deploy/runs",args[1],"cut-pin.json"),{throwIfNoEntry:false})
-        ? (dir:string)=>driveTrial(args[3],args[1],dir,trial) : ports.drive ?? drive;
+      const ownerDrive=operation==='trial' && trial ? (dir:string)=>driveTrial(args[3],args[1],dir,trial) : operation==='compatible'?ports.drive:undefined;
+      if (!ownerDrive) throw Error('driver-unavailable');
       await (ports.ownDeploy ?? ownDeploy)(args[3],args[1],ownerDrive);
       return 0;
     } catch { io.err("Deploy owner unavailable.\n"); return 1; }
   }
   if (args.length === 2 && args[0] === "--resume" && isMachineId(args[1])) {
     try {
-      if (!(ports.driverAvailable?.() ?? typeof (ports.launchDeploy ?? launchDeploy) === "function")) throw Error("driver-unavailable");
+      const operation=await (ports.ownerOperation??ownerOperation)(root,args[1]);
+      if (!available(ports,operation)) throw Error('driver-unavailable');
       const result = await (ports.launchDeploy ?? launchDeploy)(root,{resume:args[1]});
       io.out(`${JSON.stringify({run:result.run,outcome:"pending",recovery:result.cli})}\n`);
       return 3;
@@ -254,8 +277,8 @@ export async function runDeploy(root:string,args:readonly string[],io:IO,ports:D
     const request = startArgs(args);
     if (!request) {io.err("Invalid deploy arguments.\n"); return 2;}
     try {
-      if (request.operation !== "compatible" && !(ports.migrationAvailable?.() ?? (request.operation === "trial" && !!(ports.trial || ports.launchDeploy)))) throw Error("migration-unavailable");
-      if (!(ports.driverAvailable?.() ?? typeof (ports.launchDeploy ?? launchDeploy) === "function")) throw Error("driver-unavailable");
+      if (request.operation==='migration' || request.operation==='trial' && ports.migrationAvailable?.()===false) throw Error('migration-unavailable');
+      if (!available(ports,request.operation)) throw Error('driver-unavailable');
       const current = await (ports.enrollment ?? enrolledScope)(root);
       const release = await (ports.readRelease ?? readRelease)(request.file,root);
       const approval = await readApproval(root,release.archiveSha256);
@@ -265,6 +288,8 @@ export async function runDeploy(root:string,args:readonly string[],io:IO,ports:D
         return (ports.launchDeploy ?? launchDeploy)(root,{release,approval});
       },request.migration,async () => {
         await (ports.cacheInputs ?? cacheDeployInputs)(request.file,root,approval);
+        await ports.prepareOwner?.(request.operation);
+        await (ports.checkLaunch??checkLaunch)(root,{release,approval});
       },current.enrollment);
       io.out(`${JSON.stringify({run:result.run,outcome:"pending",recovery:result.cli})}\n`);
       return 3;

@@ -7,7 +7,7 @@ import { prepareLedger, type BackupProof } from './deploy-ledger-prepare';
 import { finalSync, withDeliveryPorts, type DeliveryPorts } from './deploy-ledger-delivery';
 import { restoreTrial, type RestorePorts } from './deploy-ledger-trial';
 import type { DriverEffects } from './fleet-driver-journal';
-import { trialView, type MigrationPorts, type MigrationState } from './fleet-migration';
+import { changedTrialSites, trialView, type MigrationPorts, type MigrationState } from './fleet-migration';
 import { replayTrial, allowTrialChild, allowTrialStop } from './deploy-migration-record';
 import { checkStopSet, type StopDriver } from './deploy-ledger-pause';
 import type { Session } from './deploy-wire';
@@ -109,12 +109,13 @@ export type TrialRestoreBindings = {
 export function bindTrialRestore(p:TrialRestoreBindings):DriverEffects['restore'] {
   return async (state,plan,parent)=>{
     if (state.spec.cut.mode!=='trial' || canonicalJson(state.progress.plan)!==canonicalJson(plan) ||
-        !state.roots.some(root=>root.intent.action===parent && root.intent.step==='restore' && root.intent.target===state.spec.hub)) throw Error('not-authorized');
+        !state.roots.some(root=>root.intent.action===parent && root.intent.step==='restore' && (!plan || root.intent.target===state.spec.hub))) throw Error('not-authorized');
     const roots=state.roots.filter(root=>root.intent.step==='restore');
-    if (roots.length!==state.spec.machines.length || state.spec.machines.some(machine=>roots.filter(root=>root.intent.target===machine).length!==1)) throw Error('evidence-conflict');
+    const affected=plan?state.spec.machines:changedTrialSites(state);
+    if (!affected.length || roots.length!==affected.length || affected.some(machine=>roots.filter(root=>root.intent.target===machine).length!==1)) throw Error('evidence-conflict');
     const [driver,roster,bindings]=await Promise.all([p.driver(state,parent),p.roster(state),p.ports(state,parent)]);
     if (driver.run.specSha256!==state.specSha256 || canonicalJson(driver.cut)!==canonicalJson(state.spec.cut)) throw Error('evidence-conflict');
-    const receipt=await restoreTrial(driver,plan.ref,roster,bindings), proofs=[];
+    const receipt=await restoreTrial(driver,plan?.ref??null,roster,bindings), proofs=[];
     for (const root of roots.filter(root=>!root.result && !state.proofs.some(proof=>proof.kind==='restored' && proof.pin.ref.from.action===root.intent.action))) {
       const proof=await p.attest(state,root,receipt);
       if (proof.role!=='restored' || proof.pin.machine!==root.intent.target || proof.pin.ref.from.action!==root.intent.action || proof.pin.ref.from.slot!=='act')
@@ -134,7 +135,7 @@ export type JournalTrialPorts = {
 
 /** A28 owns the root and restoration; this plugin only executes the first plan. */
 export function bindJournalTrial(ports:JournalTrialPorts):Migration {
-  const required:readonly DbVerb[]=['db:settle','db:inventory','db:backup-a','db:sync','db:streams','db:backup-b','db:collect','db:plan'];
+  const required:readonly DbVerb[]=['db:settle','db:list','db:inventory','db:backup-a','db:sync','db:streams','db:backup-b','db:collect','db:plan'];
   if (!ports || !ports.legacy || required.some(verb=>typeof ports.providers.get(verb)?.act!=='function' || typeof ports.providers.get(verb)?.observe!=='function'))
     throw Error('trial-bindings-unavailable');
   const providers=new Map<DbVerb,Provider>(required.map(verb=>[verb,childProvider(ports.providers.get(verb)!)]));

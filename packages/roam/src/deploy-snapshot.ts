@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, readFileSync, realpathSync } from "node:fs";
+import { deployEnv } from "./deploy-owner";
+import { deployEnrolled, readAdmission } from "./deploy-admission";
+import { statfsSync, closeSync, constants, fstatSync, lstatSync, openSync, readSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, join, isAbsolute } from "node:path";
 import { userInfo } from "node:os";
 import type { MachineId } from "@spider/db-core/roam/types";
@@ -48,7 +50,41 @@ export function withSnapshots(spec:MigrationSpec,refs:unknown):MigrationSpec & {
   return {...spec,snapshots:structuredClone(refs)};
 }
 
-export type SnapshotFacts = {homes:readonly Home[];rosterSha256:string;settingsSha256:string;policySha256:string;configSha256:string;
+export type SiteMeasures = {freeBytes:number;safetyBytes:number;priorGeneration:number;detachedPath:string};
+export function reservePolicy(bytes:Buffer,expected:string,machines:readonly MachineId[]):Record<MachineId,number> {
+  if (hash(bytes)!==expected || bytes.length>snapshotLimit) throw Error('reserve-digest');
+  const policy=strictFleetJson(bytes);
+  if (!keys(policy,[...machines].sort().join()) || !bytes.equals(Buffer.from(canonicalJson(policy))) ||
+      !machines.every(m=>isMachineId(m) && Number.isSafeInteger(policy[m]) && Number(policy[m])>0)) throw Error('reserve-invalid');
+  return policy as Record<MachineId,number>;
+}
+export function checkSnapshotFields(f:Partial<SiteMeasures>,reserve:number,node:string):asserts f is SiteMeasures {
+  if (!Number.isSafeInteger(f.freeBytes) || f.freeBytes!<0) throw Error('snapshot-freeBytes');
+  if (!Number.isSafeInteger(reserve) || reserve<=0 || f.safetyBytes!==reserve) throw Error('snapshot-safetyBytes');
+  if (f.freeBytes!<reserve) throw Error('space-unavailable');
+  if (typeof f.detachedPath!=='string' || f.detachedPath.split(':')[0]!==dirname(node) ||
+      !f.detachedPath.split(':').every(isAbsolute)) throw Error('snapshot-detachedPath');
+  if (!Number.isSafeInteger(f.priorGeneration) || f.priorGeneration!<0 || !Number.isSafeInteger(f.priorGeneration!+2)) throw Error('snapshot-priorGeneration');
+}
+export async function measureSite(site:Site,node:string,safetyBytes:number):Promise<SiteMeasures> {
+  let freeBytes:number,detachedPath:string;
+  try {
+    const fs=statfsSync(site.root,{bigint:true});
+    freeBytes=Number(fs.bavail*fs.bsize);
+  } catch {throw Error('snapshot-freeBytes');}
+  try {
+    const dir=dirname(node),st=lstatSync(dir),env=deployEnv(site);
+    if (process.execPath!==node || realpathSync(dir)!==dir || !st.isDirectory() || st.uid!==userInfo().uid ||
+        (st.mode&0o022)!==0 || !env.PATH) throw Error();
+    detachedPath=env.PATH;
+  } catch {throw Error('snapshot-detachedPath');}
+  const admission=await readAdmission(site.root);
+  if (!deployEnrolled(site.root) || admission.state!=='valid' || admission.mode!=='normal' || admission.run===null) throw Error('snapshot-priorGeneration');
+  const fields={freeBytes,detachedPath,safetyBytes,priorGeneration:admission.generation};
+  checkSnapshotFields(fields,safetyBytes,node);
+  return fields;
+}
+export type SnapshotFacts = Partial<SiteMeasures> & {sessions?:readonly Session[];homes:readonly Home[];rosterSha256:string;settingsSha256:string;policySha256:string;configSha256:string;
   loader:string;loaderSha256:string;activeBuild:string;activeCli:string;activeSha256:string;jobs:readonly Job[]};
 
 // Read the kernel's birth record directly; even a signal-zero probe is unnecessary.
@@ -150,7 +186,7 @@ export async function captureSnapshot(site:Site,q:Pick<SnapshotRequest,"core"|"c
   if (ids.length!==1 || commits.length!==1 || installed(`${bundle}.ready`,4096).toString().trim()!==ids[0][1]) throw Error("snapshot-build");
   const activeBuild=`${ids[0][1]}\n${commits[0][1]}`;
   if (!isReleaseBuild(activeBuild)) throw Error("snapshot-build");
-  return {homes,rosterSha256:sessionDigest(sessions),settingsSha256:hash(privateBytes(join(site.agentDir,"settings.json"),4*snapshotLimit)),
+  return {homes,sessions:sessions.sort((a,b)=>a.home.sessionId.localeCompare(b.home.sessionId)),rosterSha256:sessionDigest(sessions),settingsSha256:hash(privateBytes(join(site.agentDir,"settings.json"),4*snapshotLimit)),
     policySha256:readMovePolicy(site.root,userInfo().homedir).sha256,configSha256:hash(canonicalJson(config)),loader,loaderSha256:hash(shim),
     activeBuild,activeCli,activeSha256:hash(installed(activeCli,128*snapshotLimit)),jobs:await servicePaths(site)};
 }
@@ -174,6 +210,11 @@ export function verifySnapshotBytes(q:SnapshotRequest,receipt:WireReceipt,bytes:
       bytes.length>snapshotLimit || bytes.length!==artifact.bytes || hash(bytes)!==artifact.sha256 || receipt.effectSha256!==artifact.sha256) throw Error("snapshot-conflict");
   const doc=strictFleetJson(bytes);
   if (!keys(doc,"boot,facts,request") || doc.boot!==receipt.boot || canonicalJson(doc.request)!==canonicalJson(q) ||
-      !bytes.equals(Buffer.from(canonicalJson(doc))) || !keys(doc.facts,"activeBuild,activeCli,activeSha256,configSha256,homes,jobs,loader,loaderSha256,policySha256,rosterSha256,settingsSha256")) throw Error("snapshot-conflict");
+      !bytes.equals(Buffer.from(canonicalJson(doc))) || !keys(doc.facts,"activeBuild,activeCli,activeSha256,configSha256,detachedPath,freeBytes,homes,jobs,loader,loaderSha256,policySha256,priorGeneration,rosterSha256,safetyBytes,sessions,settingsSha256")) throw Error("snapshot-conflict");
+  if (!Array.isArray(doc.facts.sessions)) throw Error('snapshot-sessions');
+  const sessions=doc.facts.sessions.map(parseSession);
+  if (sessions.some(s=>s.home.machine!==q.target || s.core!==q.core) || sessionDigest(sessions)!==doc.facts.rosterSha256 ||
+      canonicalJson(sessions.map(s=>s.home))!==canonicalJson(doc.facts.homes)) throw Error('snapshot-sessions');
+  checkSnapshotFields(doc.facts,q.policy[q.target],q.stage.node.path);
   return doc.facts as SnapshotFacts;
 }

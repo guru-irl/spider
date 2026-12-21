@@ -1,4 +1,4 @@
-import { trialView, type MigrationState, type Pin } from './fleet-migration';
+import { changedTrialSites, trialSettled, trialView, type MigrationState, type Pin } from './fleet-migration';
 import { canonicalJson, type Site } from './deploy-wire';
 import type { TrialPolicyBindings } from './deploy-ledger-journal-bindings';
 import { trialBarrier, replayTrial } from './deploy-migration-record';
@@ -22,7 +22,7 @@ export function productionTrialPolicy(io:TrialPolicyIO):TrialPolicyBindings {
     if (!head || head.revision!==state.revision || head.specSha256!==state.specSha256 || state.firstApply || state.outcome!=='active' ||
         !Number.isSafeInteger(now) || now<at || at<state.lastAt) throw Error('trial-journal-stale');
     if (restore) {
-      if (!state.events.some(e=>e.kind==='revoke-permits') || !state.progress.plan || !head.revoked) throw Error('trial-revocation-missing');
+      if (!state.events.some(e=>e.kind==='revoke-permits') || !head.revoked || !trialSettled(state)) throw Error('trial-revocation-missing');
     } else {
       if (head.revoked!==false || state.events.some(e=>e.kind==='revoke-permits')) throw Error('trial-permits-revoked');
       if (at<state.spec.cut.window.start || now>state.spec.cut.window.end) throw Error('trial-window-closed');
@@ -36,7 +36,7 @@ export function productionTrialPolicy(io:TrialPolicyIO):TrialPolicyBindings {
       return {run:state,sites,async check(){await fresh(state,state.lastAt);},stopSet:{
         async refresh(pin) {
           const now=await fresh(state,state.lastAt);
-          const proof=state.proofs.find(p=>p.kind==='permit' && canonicalJson(p.pin)===canonicalJson(pin));
+          const proof=state.proofs.findLast(p=>p.kind==='permit' && canonicalJson(p.pin)===canonicalJson(pin));
           if (!proof || proof.expiresAt<now || !state.events.some(e=>e.kind==='permit' && canonicalJson(e.pin)===canonicalJson(pin)))
             throw Error('trial-permit-missing');
           const actual=await io.refresh(state,pin);
@@ -62,7 +62,7 @@ export function productionTrialPolicy(io:TrialPolicyIO):TrialPolicyBindings {
     async authorize(state,event,at) {
       const restore=event.kind==='begin' && event.step==='restore';
       const now=await fresh(state,at,restore);
-      if (restore) return state.children.every(c=>c.result?.outcome==='success') && state.pendingInputs.length===0;
+      if (restore) return changedTrialSites(state).includes(event.target) && (!state.progress.plan || state.children.every(c=>c.result?.outcome==='success') && state.pendingInputs.length===0);
       const view=trialView(state), trial=replayTrial(view.trial.cut,view.trial.events);
       const phase=trialBarrier(trial,view,now);
       if (event.kind==='child') return phase==='prepare' && state.planned.at(-1)?.action===event.action;

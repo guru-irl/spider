@@ -268,7 +268,10 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { l
     return 0;
   }
   if (argv[0] === "roam" && argv[1] === "deploy-job") return (await import("./deploy-job")).runDeployJobEntry(argv.slice(2), io, options?.stdin);
-  if (argv[0] === "roam" && argv[1] === "deploy") return (await import("./deploy-cli")).runDeploy(root, argv.slice(2), io);
+  if (argv[0] === "roam" && argv[1] === "deploy") {
+    const {installedOwner}=await import('./deploy-hub-install');
+    return (await import('./deploy-cli')).runDeploy(root,argv.slice(2),io,installedOwner(root));
+  }
   if (argv[0] === "roam" && argv[1] === "preflight") return (await import("./preflight")).runPreflight(argv.slice(2), io);
   if (argv[0] === "roam" && argv[1] === "maintenance") return (await import("./maintenance-cli")).runMaintenance(root, argv.slice(2), io);
   if (argv[0] === "roam" && argv[1] === "fleet") {

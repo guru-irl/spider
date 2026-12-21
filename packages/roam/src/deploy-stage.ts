@@ -249,6 +249,14 @@ export async function readLocalStageFile(site: Site, input: WireStage, path: str
 }
 export async function copyLocalStage(site: Site, input: WireStage, pkg: string,
     options: { scratchParent?: string; afterFile?: (path: string) => void } = {}): Promise<void> {
+  if (site.role==='hub') {
+    const {from}=input.manifest;
+    const issued=artifactPath(site,from.run,from.action,from.slot,'node.json');
+    if (from.slot==='in' || lstatSync(issued,{throwIfNoEntry:false})) {
+      const proof=artifactPath(site,from.run,from.action,from.slot,'checked.json');
+      check(lstatSync(proof,{throwIfNoEntry:false}) && readBounded(proof,65536).equals(encode(input)),'stage-checks-missing');
+    }
+  }
   const worker = structuredClone(input), source = join(site.root, "roam/deploy/staged", worker.archiveSha256, "package");
   check(canonical(pkg) && pkg !== source && !pkg.startsWith(source + "/") && !source.startsWith(pkg + "/"));
   const parent = dirname(pkg), stat = lstatSync(parent), scratchParent = options.scratchParent ?? parent;
@@ -337,45 +345,43 @@ export function stageInput(release: Release, index: PlatformIndex, archive: stri
   return { name: "tree.json", sha256: workerSha256, bytes: encoded.length };
 }
 
-export async function stage(site: Site, release: Release, index: PlatformIndex, archive: string, at: StageTarget): Promise<Stage> {
+export type ExtractionTarget = Omit<StageTarget,'activeCli'|'activeSha256'|'activeBuild'|'servicePath'|'detachedPath'|'freeBytes'>;
+export type Extraction = Omit<Stage,'service'|'detached'|'depsRoot'>;
+export async function extractStage(site:Site,release:Release,index:PlatformIndex,archive:string,at:ExtractionTarget):Promise<Extraction> {
+  check(Number.isSafeInteger(at.safetyBytes) && at.safetyBytes>0,'space-unavailable');
   const start = performance.now();
   site = { ...site }; release = { ...release }; index = structuredClone(index);
   at = { ...at, hub: { ...at.hub }, remote: at.remote && { ...at.remote, peer: { ...at.remote.peer } } };
   const from = { run: at.run, action: at.action, slot: at.slot };
   check(at.slot === "in" && at.hub.role === "hub" && canonical(site.root) && site.runDir === join(site.root, "roam/deploy/runs") &&
-    at.hub.runDir === join(at.hub.root, "roam/deploy/runs") && canonical(at.node) && !at.node.includes("=") && canonical(at.activeCli) && digest(at.activeSha256));
+    at.hub.runDir === join(at.hub.root, "roam/deploy/runs") && canonical(at.node) && !at.node.includes("="));
   for (const name of ["tree.json", "node.json", ...(site.role === "hub" ? ["location.json"] : [])]) {
     const file = artifactPath(at.hub, from.run, from.action, from.slot, name);
     directory(dirname(file)); check(!lstatSync(file, { throwIfNoEntry: false }), "stage-pending");
   }
   const { data, pack, platform, files, rows, encoded, workerSha256, tree } = material(release, index, archive, at.platform, at.platformsSha256);
   check(platform.os === (site.role === "hub" ? "darwin" : "linux") && at.pi === release.pi);
-  check(index.compatibility.some(pair => pair.hub === release.build && pair.box === at.activeBuild && pair.boxCliSha256 === at.activeSha256), "build-incompatible");
-  const required = data.length + pack.length + 2 * rows.reduce((n, row) => n + row.size, 0);
-  check(Number.isSafeInteger(at.safetyBytes) && at.safetyBytes > 0 && Number.isSafeInteger(at.freeBytes) && at.freeBytes - required >= at.safetyBytes, "space-unavailable");
   const node = { path: at.node, sha256: platform.nodeSha256 };
-  let packageDir: string, archivePath = archive, transferMs = 0;
+  let packageDir: string, transferMs = 0;
   if (site.role === "box") {
     check(at.remote); const { peer, route } = at.remote;
-    check(at.hub.machine !== site.machine && peer.machineId === site.machine && peer.globalRoot === site.root && peer.node === at.node && peer.cli === at.activeCli);
-    for (const [path, hash] of [[at.node, node.sha256], [at.activeCli, at.activeSha256]]) {
+    check(at.hub.machine !== site.machine && peer.machineId === site.machine && peer.globalRoot === site.root && peer.node === at.node);
+    for (const [path, hash] of [[at.node, node.sha256]]) {
       const result = await route.runShort(peer, ["/usr/bin/sha256sum", "-z", "--", path]);
       check(!result.hcError && result.exit === 0 && result.signal === null && result.stdout.equals(Buffer.from(`${hash}  ${path}\0`)));
     }
     const channel = stageChannel(route, site);
-    packageDir = join(channel.base, tree.archiveSha256, "package"); archivePath = join(dirname(packageDir), "package.tgz");
+    packageDir = join(channel.base, tree.archiveSha256, "package");
     const result = await publishStage(channel, data, pack, rows); transferMs = result.transferMs;
   } else {
-    check(!at.remote && isDeepStrictEqual(site, at.hub) && executable(at.activeCli) === at.activeSha256 && executable(at.node, true) === node.sha256);
-    const active = dirname(dirname(dirname(at.activeCli)));
-    check(at.activeCli === join(active, "dist/roam/cli.mjs"));
+    check(!at.remote && isDeepStrictEqual(site, at.hub) && executable(at.node, true) === node.sha256);
     const deploy = join(site.root, "roam/deploy"); directory(deploy);
     const staged = join(deploy, "staged"), releaseDir = join(staged, tree.archiveSha256);
     for (const dir of [staged, releaseDir]) {
       if (!lstatSync(dir, { throwIfNoEntry: false })) { mkdirSync(dir, { mode: 0o700 }); sync(dirname(dir)); }
       directory(dir);
     }
-    packageDir = join(releaseDir, "package"); check(packageDir !== active);
+    packageDir = join(releaseDir, "package");
     prepareSibling(packageDir, tree, files, at.safetyBytes);
     writeArtifact(site, from, "location.json", encode({ packageDir }));
   }
@@ -389,17 +395,55 @@ export async function stage(site: Site, release: Release, index: PlatformIndex, 
     transferMs += Math.ceil(performance.now() - sending);
     check((await verifyStage(route, peer, site, worker)).ok);
   }
+  return {packageDir,manifest,nodeArtifact,worker,transferMs,preparationMs:Math.max(0,Math.ceil(performance.now()-start)-transferMs)};
+}
+
+async function checkInstalled(site:Site,release:Release,index:PlatformIndex,archive:string,at:StageTarget) {
+  check(canonical(at.activeCli) && digest(at.activeSha256));
+  const materialized=material(release,index,archive,at.platform,at.platformsSha256);
+  const {data,pack,rows}=materialized;
+  check(index.compatibility.some(pair => pair.hub === release.build && pair.box === at.activeBuild && pair.boxCliSha256 === at.activeSha256), "build-incompatible");
+  const required = data.length + pack.length + 2 * rows.reduce((n, row) => n + row.size, 0);
+  check(Number.isSafeInteger(at.safetyBytes) && at.safetyBytes > 0 && Number.isSafeInteger(at.freeBytes) && at.freeBytes - required >= at.safetyBytes, "space-unavailable");
+  if (site.role==='box') {
+    check(at.remote && at.remote.peer.cli===at.activeCli && at.remote.peer.machineId===site.machine);
+    const result=await at.remote.route.runShort(at.remote.peer,['/usr/bin/sha256sum','-z','--',at.activeCli]);
+    check(!result.hcError && result.exit===0 && result.signal===null && result.stdout.equals(Buffer.from(`${at.activeSha256}  ${at.activeCli}\0`)));
+  } else {
+    check(!at.remote && executable(at.activeCli)===at.activeSha256);
+    const active=dirname(dirname(dirname(at.activeCli)));
+    check(at.activeCli===join(active,'dist/roam/cli.mjs') && active!==join(site.root,'roam/deploy/staged',release.archiveSha256,'package'));
+  }
+  return materialized;
+}
+export async function checkStage(site:Site,release:Release,index:PlatformIndex,archive:string,at:StageTarget,prior?:Extraction):Promise<Stage> {
+  const {platform,rows,tree,workerSha256}=await checkInstalled(site,release,index,archive,at);
+  const extracted=prior ?? await extractStage(site,release,index,archive,at);
+  if (prior) check((await (at.remote ? verifyStage(at.remote.route,at.remote.peer,site,prior.worker) : verifyLocalStage(site,prior.worker))).ok);
+  const {packageDir,manifest,nodeArtifact,worker,transferMs,preparationMs}=extracted;
+  check(worker.archiveSha256===tree.archiveSha256 && worker.workerSha256===workerSha256 && worker.node.path===at.node &&
+    worker.node.sha256===platform.nodeSha256 && isDeepStrictEqual(worker.manifest.from,{run:at.run,action:at.action,slot:at.slot}) &&
+    packageDir===join(site.root,'roam/deploy/staged',tree.archiveSha256,'package'));
+  const archivePath=at.remote?join(dirname(packageDir),'package.tgz'):archive;
+  check(at.servicePath && at.detachedPath && [at.servicePath,at.detachedPath].every(value=>value.split(':').every(canonical)),'stage-path');
+  const proof=artifactPath(at.hub,at.run,at.action,at.slot,'checked.json');
+  if (!lstatSync(proof,{throwIfNoEntry:false})) writeArtifact(at.hub,at,'checked.json',encode(worker));
+  check(readBounded(proof,65536).equals(encode(worker)),'stage-checks-conflict');
   const depsRoot = join(packageDir, "node_modules");
   const launch = (path: string): LaunchInput => ({
     node: at.node, path, role: site.role, activeCli: at.activeCli, stageDir: packageDir, depsRoot,
-    archivePath, archiveSha256: tree.archiveSha256, expectedFiles: rows.filter(row => !row.path.startsWith("node_modules/")),
+    archivePath, archiveSha256: worker.archiveSha256, expectedFiles: rows.filter(row => !row.path.startsWith("node_modules/")),
     expectedDeps: rows.filter(row => row.path.startsWith("node_modules/")).map(row => ({ ...row, path: row.path.slice(13) })),
-    deployPin: { nodeSha256: node.sha256, nodeVersion: platform.node, abi: platform.abi, activeSha256: at.activeSha256 }
+    deployPin: { nodeSha256: worker.node.sha256, nodeVersion: platform.node, abi: platform.abi, activeSha256: at.activeSha256 }
   });
   return {
     packageDir, depsRoot, manifest, nodeArtifact, worker, service: launch(at.servicePath), detached: launch(at.detachedPath),
-    transferMs, preparationMs: Math.max(0, Math.ceil(performance.now() - start) - transferMs)
+    transferMs, preparationMs
   };
+}
+
+export async function stage(site: Site, release: Release, index: PlatformIndex, archive: string, at: StageTarget): Promise<Stage> {
+  return checkStage({...site},{...release},structuredClone(index),archive,{...at,hub:{...at.hub},remote:at.remote && {...at.remote,peer:{...at.remote.peer}}});
 }
 
 // The job can only run after bootstrap. Observe the same inactive bytes without

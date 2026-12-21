@@ -54,16 +54,17 @@ export function parseTrial(value:unknown):TrialState {
 export function replayTrial(cut:Cut,events:readonly TrialEvent[]):TrialState {
   const trusted = parseCut(cut), cohort = Object.keys(trusted.old);
   if (!Array.isArray(events) || events.length > 4096) throw Error("trial-invalid");
+  let revoked=false;
   let permits:Pin[] = [], plan:Pin|null = null, restored:Pin[] = [], revision = 0, at = 0;
   for (const event of events) {
     if (!object(event) || !uint(event.revision) || event.revision <= revision || !uint(event.at) || event.at < at) throw Error("trial-invalid");
     revision = event.revision; at = event.at;
-    if (shape(event,["kind","revision","at"]) && event.kind === "revoke-permits") { permits = []; continue; }
+    if (shape(event,["kind","revision","at"]) && event.kind === "revoke-permits") { if (revoked) throw Error("trial-invalid"); revoked=true; permits = []; continue; }
     if (!shape(event,["kind","pin","revision","at"]) || !pin(event.pin,cohort)) throw Error("trial-invalid");
     const p = event.pin;
     switch (event.kind) {
       case "permit":
-        if (plan || restored.length || permits.some(v => v.machine === p.machine)) throw Error("trial-invalid");
+        if (revoked || plan || restored.length || permits.some(v => v.machine === p.machine)) throw Error("trial-invalid");
         permits = [...permits,p]; break;
       case "plan":
         if (plan || restored.length || permits.length !== cohort.length) throw Error("trial-invalid");
@@ -76,7 +77,7 @@ export function replayTrial(cut:Cut,events:readonly TrialEvent[]):TrialState {
   }
   return parseTrial({cut:trusted,firstApply:null,permits,plan,restored});
 }
-const allowed = new Set<DbVerb>(["catalog:retire","db:settle","db:inventory","db:backup-a","db:sync","db:streams","db:backup-b","db:collect","db:plan"]);
+const allowed = new Set<DbVerb>(["catalog:retire","db:settle","db:list","db:inventory","db:backup-a","db:sync","db:streams","db:backup-b","db:collect","db:plan"]);
 function validChild(v:unknown,cut:Cut):v is Child {
   return shape(v,["parent","step","verb","target","ordinal","inputsSha256"]) && digest(v.parent) && v.step === "prepare" &&
     typeof v.verb === "string" && allowed.has(v.verb as DbVerb) && isMachineId(v.target) && Object.hasOwn(cut.old,v.target) &&

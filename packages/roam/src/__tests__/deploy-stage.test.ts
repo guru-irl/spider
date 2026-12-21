@@ -826,3 +826,12 @@ it("pins distinct Darwin and Linux trees from the approved sidecars before stagi
   expect(staged.worker.manifest.from).toEqual(pins.bootstrap[hub]);
   expect(staged.worker.workerSha256).toBe(pins.workers[hub]);
 });
+
+it("refuses publication before the installed-state checks and after a reserve violation",async()=>{
+  const {site,release,index,tgz,at}=local();
+  const result=await stageModule.extractStage(site,release,index,tgz,at);
+  const destination=join(site.root,"unchecked-release");
+  await expect(stageModule.copyLocalStage(site,result.worker,destination)).rejects.toThrow("stage-checks-missing");
+  await expect(stageModule.checkStage(site,release,index,tgz,{...at,freeBytes:at.safetyBytes},result)).rejects.toThrow("space-unavailable");
+  await expect(stageModule.copyLocalStage(site,result.worker,destination)).rejects.toThrow("stage-checks-missing");
+});

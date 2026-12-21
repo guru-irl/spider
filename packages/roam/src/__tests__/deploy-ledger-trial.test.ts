@@ -1,3 +1,4 @@
+import * as hubStages from '../deploy-hub-stage';
 import { dirname } from 'node:path';
 import { runDeploy } from '../deploy-cli';
 import { retainedRunCut, saveDeployApproval } from '../deploy-approve';
@@ -442,6 +443,10 @@ test('approved eight-site trial settles a lost child reply and restores once thr
   const {scopeSha256,contextSha256}=describeCutScope(scope,cut.window);
   const args=['--scope-sha256',scopeSha256,'--context-sha256',contextSha256,'--environment','isolated','--window-start','1','--window-end','2000'];
   const release={archiveSha256,releaseSha256:cut.release,build:fixtureBuild.join('\n'),schema:15,pi:'1.2.3',readyAt:1,lockSha256:hash('lock')};
+const fixtureOwner={async checkLaunch(){},async ownerOperation(){return 'trial' as const;},trial:{
+  async bindings():Promise<never>{throw Error('not launched');},async pipeline():Promise<never>{throw Error('not launched');},
+  async retirementFiles():Promise<never>{throw Error('not launched');},
+}};
   const cli={out:()=>{},err:()=>{}};
   expect(await runDeploy(root,['--approve',file,'--decision','D1','--migration','ledger-v15','--mode','trial','--scope',source,...args],cli,{
     async approveRelease(_file,_root,_io,{migration}) {
@@ -451,7 +456,7 @@ test('approved eight-site trial settles a lost child reply and restores once thr
   })).toBe(0);
   approval.attempt=run;
   expect(await runDeploy(root,['--release',file,'--migration','ledger-v15','--trial',...args],cli,{
-    readRelease:async()=>release,enrollment:async()=>({hub,peers,cohort}),cacheInputs:async()=>file,
+    ...fixtureOwner,readRelease:async()=>release,enrollment:async()=>({hub,peers,cohort}),cacheInputs:async()=>file,
     async launchDeploy(_,start){expect(start).toEqual({approval,release});return {run,cli:'resume'};},
   })).toBe(3);
   const retained=retainedRunCut(root,approval);
@@ -500,6 +505,9 @@ test('approved eight-site trial settles a lost child reply and restores once thr
   const snapshots=map(m=>({from:{run,action:'snapshot' as const,slot:`observe-${m.replaceAll('-','')}`},artifact:{name:'snapshot.json',bytes:1,sha256:hash(m)}}));
   const facts=map((m,i)=>({homes:[roster[i].home],settingsSha256:hash(m),rosterSha256:sessionDigest([roster[i]]),policySha256:cut.policy,
     configSha256:hash('config'),loader:'/loader',loaderSha256:hash('loader'),activeBuild:release.build,activeCli:'/cli',activeSha256:hash('cli'),jobs:[]}));
+  const stages=map(m=>({from:{run,action:'stage' as const,slot:`observe-${hash(m).slice(0,32)}`},artifact:{name:'stage.json',bytes:1,sha256:hash(m)},receipt:{name:'receipt.json',bytes:2,sha256:hash(m+'receipt')}}));
+  vi.spyOn(hubStages,'stageSite').mockImplementation(async (_,__,m)=>({ref:stages[m]}) as Awaited<ReturnType<typeof hubStages.stageSite>>);
+  vi.spyOn(hubStages,'checkedSiteStage').mockImplementation(async (_,__,m)=>({ref:stages[m],generation:2}) as Awaited<ReturnType<typeof hubStages.checkedSiteStage>>);
   const start=vi.spyOn(routes,'snapshotSite').mockImplementation(async(_,__,m)=>{
     put(join(directory,`snapshot-${m}.json`),bytes(snapshots[m]));
     if (m===sites[3]) throw Error('lost snapshot');
@@ -590,6 +598,21 @@ test('approved eight-site trial settles a lost child reply and restores once thr
       return (await trial.journal.settle(child,action,member.route,member.ctx)).ref;
     },
   };
+  Object.assign(log,JSON.parse(readFileSync(join(directory,'fleet.json'),'utf8')));
+  const lists=new Map<string,Pin>();
+  for(const [verb,sample] of [['db:settle',0],['db:list',0],['db:settle',1]] as const) for(const target of sites) {
+    const ordinal=migrationOrdinal('prepare',verb,sample),action=trial.ports.actionId(parent,target,verb,log.specSha256,ordinal);
+    const data=bytes(verb==='db:list'?{version:1,verb}:sample===0?{version:1,verb,scope:'global'}:{version:1,verb,scope:'stores',input:lists.get(target)!.ref});
+    const input={machine:target,ref:{artifact:{name:'inputs.json',bytes:data.length,sha256:hash(data)},from:{run,action:hash(target+verb+sample),slot:'inputs'}}};
+    evidence.set(canonicalJson(input),data);
+    scenario.add({kind:'inputs',parent,verb,pin:input});
+    scenario.add({kind:'reserve',parent,target,step:'prepare',verb,input,inputsSha256:hash(data),ordinal,sample,action});
+    scenario.add({kind:'child',action});
+    const pin={machine:target,ref:{from:{run,action,slot:'act'},artifact:{name:verb==='db:list'?'paths.json':'settlement.json',bytes:1,sha256:hash(action)}}};
+    if(verb==='db:list') lists.set(target,pin);
+    scenario.add({kind:'result',action,outcome:'success',pin,observation:{...pin.ref,from:{run,action,slot:`observe-${action.slice(0,32)}`}}});
+  }
+  saveLog();
   await expect(retireStep(hub,d,approved)).rejects.toThrow('lost retirement reply');
   trial=compose();
   await retireStep(hub,d,approved);
@@ -609,11 +632,11 @@ test('approved eight-site trial settles a lost child reply and restores once thr
     scenario.add({kind:'result',action,outcome:'success',pin,observation:{...pin.ref,from:{run,action,slot:`observe-${action.slice(0,32)}`}}});
   }
   for (const m of sites) scenario.child(parent,m,'db:inventory');
-  for (const verb of ['db:settle','db:backup-a'] as const) {
+  for (const verb of ['db:backup-a'] as const) {
     for (const m of sites.slice(1)) scenario.child(parent,m,verb);
     saveLog();
     const output=await d.effect(hub,verb,await d.inputs(hub,verb,{version:1,verb}));
-    expect(output.artifact.name).toBe(verb==='db:settle'?'settlement.json':'backup-a.json');
+    expect(output.artifact.name).toBe('backup-a.json');
     Object.assign(log,JSON.parse(readFileSync(join(directory,'fleet.json'),'utf8')));
   }
   scenario.child(parent,hub,'pin:backup-a');scenario.child(parent,hub,'db:sync');

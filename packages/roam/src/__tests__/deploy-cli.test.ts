@@ -46,6 +46,7 @@ test("the saved owner binds its root before acquiring the run", async ({ onTestF
   const calls:string[] = [];
   const io = {out: (_s:string) => {}, err: (_s:string) => {}};
   const ports = {
+    async ownerOperation(){return 'compatible' as const;},
     async bindOwner(r:string,id:string) { calls.push(`bind:${r}:${id}`); },
     async ownDeploy(r:string,id:string,drive:(dir:string)=>Promise<void>) {
       calls.push(`own:${r}:${id}`); await drive(join(r,"run"));
@@ -77,6 +78,10 @@ test("malformed internal jobs are rejected before roaming configuration is opene
   expect(err).toEqual([]);
 });
 
+const fixtureOwner={async checkLaunch(){},async ownerOperation(){return 'trial' as const;},trial:{
+  async bindings():Promise<never>{throw Error('not launched');},async pipeline():Promise<never>{throw Error('not launched');},
+  async retirementFiles():Promise<never>{throw Error('not launched');},
+}};
 function trialInput(root:string, peers:{uuid:string;core:string}[],end=Number.MAX_SAFE_INTEGER) {
   const machines=[{uuid:hub,core:"local"},...peers].map(({uuid:id,core})=>({id,core,build:sha}));
   const scope:Scope={machines,controller:hub,router:run,command:sha,successor:null,helper:sha,policy:sha,release:sha,environment:"isolated",
@@ -110,7 +115,7 @@ test("a trial start consumes its approved attempt and rejects changed or repeate
   const release = {archiveSha256:sha,releaseSha256:sha,build:fixtureBuild.join("\n"),pi:"1.2.3",lockSha256:sha,readyAt:1,schema:14};
   let starts = 0, cached = 0; const out:string[] = [], err:string[] = [];
   const io = {out:(s:string)=>out.push(s),err:(s:string)=>err.push(s)};
-  const ports = {async readRelease(){return release;},async enrollment(){return {hub,peers,cohort};},
+  const ports = {...fixtureOwner,async readRelease(){return release;},async enrollment(){return {hub,peers,cohort};},
     async cacheInputs(){cached++;return join(root,"cached.tgz");},
     async launchDeploy(_root:string,chosen:unknown){expect(cached).toBe(1);expect(chosen).toEqual({release,approval});starts++;return {run,cli:"saved resume"};},
     };
@@ -125,6 +130,12 @@ test("a trial start consumes its approved attempt and rejects changed or repeate
   expect(cached).toBe(0);
   const cut=join(root,"roam/deploy/runs",approval.attempt,"cut.json");
   const used=join(root,"roam/deploy/approval-attempts",`${approval.attempt}.json`);
+  for (const reason of ['active-run-exists','route-unavailable']) {
+    expect(await runDeploy(root,trial,io,{...ports,cacheInputs:async()=>file,async checkLaunch(){throw Error(reason);}})).toBe(1);
+    expect(existsSync(used)).toBe(false);
+  }
+  expect(await runDeploy(root,trial,io,{...ports,trial:undefined})).toBe(1);
+  expect(existsSync(used)).toBe(false);
   let interrupted=false;
   expect(await runDeploy(root,trial,io,{...ports,async cacheInputs(){
     interrupted=existsSync(cut) && !existsSync(used);throw Error("interrupted");
@@ -151,7 +162,7 @@ test("a trial start consumes its approved attempt and rejects changed or repeate
   let resumes=0;
   expect(await runDeploy(root,["--resume",run],io,{...ports,driverAvailable:()=>false,async launchDeploy(){resumes++;return {run,cli:"resume"};}})).toBe(1);
   expect(resumes).toBe(0);
-  expect(await runDeploy(root,["--resume",run],io,{async launchDeploy(){resumes++;return {run,cli:"resume"};}})).toBe(3);
+  expect(await runDeploy(root,["--resume",run],io,{...fixtureOwner,async launchDeploy(){resumes++;return {run,cli:"resume"};}})).toBe(3);
   expect(resumes).toBe(1);
   expect(await runDeploy(root,["--resume",run,"--release",file],io,ports)).toBe(2);
 });
@@ -165,7 +176,7 @@ test("a migration window that closes during caching cannot launch", async ({onTe
   await saveDeployApproval(root,{archiveSha256:sha,releaseSha256:sha,manifestSha256:sha,platformsSha256:sha,hub,peers,controller:hub,cohort,operation:"trial",migration},()=>"00000000-0000-4000-8000-000000000005");
   const release={archiveSha256:sha,releaseSha256:sha,build:fixtureBuild.join("\n"),pi:"1.6.0",lockSha256:sha,readyAt:1,schema:14};
   let starts=0;
-  const ports={driverAvailable:()=>true,migrationAvailable:()=>true,readRelease:async()=>release,enrollment:async()=>({hub,peers,cohort}),
+  const ports={...fixtureOwner,driverAvailable:()=>true,migrationAvailable:()=>true,readRelease:async()=>release,enrollment:async()=>({hub,peers,cohort}),
     cacheInputs:async()=>{clock.mockReturnValue(200);return join(root,"cached.tgz");},
     launchDeploy:async()=>{starts++;return {run,cli:"resume"};}};
   const args=["--release",join(root,"release.tgz"),"--migration","ledger-v15","--trial","--scope-sha256",migration.scopeSha256,

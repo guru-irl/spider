@@ -6,7 +6,7 @@ import type { CensusResult } from "./deploy-roster";
 import type { DeployRoute } from "./deploy-route";
 import { canonicalJson } from "./deploy-wire";
 import type { Digest, FleetRun } from "./fleet-record";
-import { migrationJournal, type ChildRequest, type ChildVerb, type MigrationEvent, type MigrationJournal, type MigrationState, type Pin, type MigrationSpec, type MigrationPorts } from "./fleet-migration";
+import { changedTrialSites, trialRestoreTargets, trialSettled, migrationJournal, type ChildRequest, type ChildVerb, type MigrationEvent, type MigrationJournal, type MigrationState, type Pin, type MigrationSpec, type MigrationPorts } from "./fleet-migration";
 
 type Site = {ctx:SettleContext;route:DeployRoute|null};
 type Cold = {census:CensusResult;restarters:RestarterCheck};
@@ -15,13 +15,45 @@ type Saved = MigrationState["children"][number];
 type Proof = Extract<MigrationEvent,{kind:"proof"}>;
 type Result = Extract<MigrationEvent,{kind:"result"}>;
 
+type Phase='act'|'observe';
+type ChildOwner={pid:number;birth:string};
+export type ChildState = {kind:'done';result:Result}|{kind:'failed';result:Result|null;reason:string}|
+  {kind:'inflight'|'orphan';phase:Phase;started:ChildOwner}|{kind:'pending';phase:Phase;reason:string}|
+  {kind:'absent';phase:Phase}|{kind:'unpublished';phase:Phase;launch:'dispatching'|'never-started'|'possible'};
+export class ChildPending extends Error {
+  constructor(readonly action:string,readonly deadline:number) {super('child-pending');}
+}
+export async function observeChild(action:Digest,observe:(()=>Promise<ChildState|Result>)|undefined,now:number,deadline:number):Promise<Result|null> {
+  if (!observe) throw Error('child-port-unavailable');
+  const state=await observe();
+  check(state && (state.kind!=='result' || state.action===action));
+  if (state.kind==='done' || state.kind==='failed') {
+    if (!state.result || state.kind==='failed' && state.reason!=='explicit-failure') throw Error(`child-${state.kind==='failed'?state.reason:'invalid'}`);
+    check(state.result.action===action && state.result.outcome===(state.kind==='done'?'success':'failed'));
+    return state.result;
+  }
+  if (state.kind==='result' && (state.outcome==='success'||state.outcome==='failed')) return state;
+  const kind=state.kind==='result'?(state.outcome==='unpublished'?'unpublished':'pending'):state.kind;
+  if (now>=deadline) throw Error(`child-${kind}-timeout`);
+  return null;
+}
+const childWindow=120000;
+async function terminalChild(effects:DriverEffects,state:MigrationState,c:Saved,route:DeployRoute|null,ctx:SettleContext) {
+  if (!effects.settle || !(route??ctx.local)?.readReceipt) throw Error('child-port-unavailable');
+  if (state.spec.cut.mode!=='trial') return effects.settle(c,route,ctx);
+  const deadline=Math.min(c.intentAt+childWindow,state.spec.cut.window.end);
+  const result=await observeChild(c.action,()=>effects.settle(c,route,ctx),Date.now(),deadline);
+  if (!result) throw new ChildPending(c.action,deadline);
+  return result;
+}
+
 // Physical operations are supplied by the authenticated site and transport bindings.
 // Restore reconciles the saved roots, returning independent proofs only for missing sites.
 export type DriverEffects = {
   check(run:FleetRun,parent:Digest):Promise<void>;
   read(pin:Pin):Promise<Buffer>;
   revoke(state:MigrationState):Promise<void>;
-  restore(state:MigrationState,plan:Pin,parent:Digest):Promise<readonly Proof[]>;
+  restore(state:MigrationState,plan:Pin|null,parent:Digest):Promise<readonly Proof[]>;
   plan(state:MigrationState,plan:Pin):Promise<Proof>;
   copy(source:Pin,to:MachineId,parent:Digest):Promise<Pin>;
   inputs(parent:Digest,target:MachineId,verb:ChildVerb,bytes:Buffer):Promise<Pin>;
@@ -32,6 +64,7 @@ export type DriverEffects = {
 };
 export type DriverJournal = Pick<MigrationJournal,"retirement"|"fleet"|"progress"|"stopped"|"trial"|"begin"|"finish"|"close"|"firstApply"|"pending"|"producers"> &
   Pick<DriverEffects,"check"|"read"|"copy"|"inputs"|"observe"> & {
+    recoverTrial?(run:FleetRun,sites:ReadonlyMap<MachineId,Site>):Promise<'trial-restored'>;
     stopProofs?(run:FleetRun):Promise<boolean>;
     cold(parent:Digest,site:Site,nonce:string):Promise<Cold & {writers:Pin["ref"]}>;
     restore(run:FleetRun,plan:Pin,parent:Digest):Promise<readonly Pin[]>;
@@ -90,6 +123,47 @@ export function driverJournal(record:MigrationJournal,effects:DriverEffects):Dri
         await record.append(state.revision,proof);
       }
       await record.finish(parent,phase,plan);
+    },
+    async recoverTrial(run,sites) {
+      let state=await record.read();
+      check(state.specSha256===run.specSha256 && state.spec.cut.mode==='trial' && !state.firstApply && !state.progress.plan);
+      if (state.outcome==='trial-restored') return 'trial-restored';
+      const targets=changedTrialSites(state);
+      check(trialRestoreTargets(state).length>0);
+      for(const child of state.children) {
+        if (child.result) continue;
+        const member=sites.get(child.target);check(member);
+        const result=await terminalChild(effects,state,child,member.route,member.ctx);
+        if (result.outcome==='unknown') throw Error('trial-child-unsettled');
+        state=await record.append(state.revision,result);
+      }
+      if (!trialSettled(state)) throw Error('trial-writer-unsettled');
+      if (!state.events.some(e=>e.kind==='revoke-permits')) state=await record.revoke(state);
+      if (!state.roots.some(r=>r.intent.step==='restore')) await effects.revoke(state);
+      if (!targets.length) {
+        await record.close(state,'trial-restored');
+        check((await record.read()).outcome==='trial-restored');
+        return 'trial-restored';
+      }
+      const parentSite=targets.includes(state.spec.hub)?state.spec.hub:targets[0];
+      const parent=await record.begin(state,'restore',parentSite);
+      for (const m of targets) await record.begin(state,'restore',m);
+      state=await record.read();
+      const remaining=state.roots.filter(r=>r.intent.step==='restore' && !r.result);
+      if (remaining.some(r=>!state.proofs.some(p=>p.kind==='restored' && p.pin.ref.from.action===r.intent.action))) {
+        for(const proof of await effects.restore(state,null,parent)) {
+          check(proof.role==='restored' && targets.includes(proof.pin.machine));
+          state=await record.append(state.revision,proof);
+        }
+      }
+      for (const root of remaining) {
+        const proof=state.proofs.findLast(p=>p.kind==='restored' && p.pin.ref.from.action===root.intent.action);
+        check(proof);await record.finish(root.intent.action,'restore',proof.pin);
+      }
+      state=await record.read();check(state.progress.restored);
+      await record.close(state,'trial-restored');
+      check((await record.read()).outcome==='trial-restored');
+      return 'trial-restored';
     },
     async restore(run,plan,parent) {
       let state = await record.read();
@@ -150,9 +224,9 @@ export function driverJournal(record:MigrationJournal,effects:DriverEffects):Dri
       const state = await record.read();
       const {cold,proof} = await effects.cold(parent,site,nonce);
       check(proof.role==="cold" && proof.pin.machine===site.ctx.site.machine && proof.observation.from.slot===slot(nonce) &&
-        same(proof.observation.artifact,cold.census.writers));
+        same((proof.writers??proof.observation).artifact,cold.census.writers));
       await record.append(state.revision,proof);
-      return {...cold,writers:proof.observation};
+      return {...cold,writers:proof.writers??proof.observation};
     },
     async intent(child) {
       const id = key(child.parent,child.target), prior = selected.get(id);
@@ -172,8 +246,9 @@ export function driverJournal(record:MigrationJournal,effects:DriverEffects):Dri
       fresh.delete(action);
       const {state,c} = await saved(child,action);
       check(ctx.site.machine===c.target);
-      const result = c.result ?? await effects.settle(c,route,ctx);
+      const result = c.result ?? await terminalChild(effects,state,c,route,ctx);
       check(result.action===action);
+      if (state.spec.cut.mode==='trial' && result.outcome==='unknown') throw Error('trial-child-unsettled');
       if (!c.result) await record.append(state.revision,result);
       check(result.outcome==="success");
       return result.pin;

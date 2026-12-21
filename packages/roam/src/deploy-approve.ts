@@ -241,7 +241,7 @@ async function qualifyingTrial(root:string,approval:Approval) {
   return {trial,ref};
 }
 
-export async function applyTrial(root:string,approval:Approval) {
+export async function applyTrial(root:string,approval:Approval):Promise<import('./deploy-cut-approval').TrialEvidence> {
   const base=join(root,"roam/deploy"),apply=retainedRunCut(root,approval);
   const claim=strictFleetJson(privateBytes(join(base,"cuts",`${approval.attempt}.trial.json`),1048576)) as {ref:Ref};
   const attempt=claim.ref.from.run;
@@ -410,7 +410,7 @@ async function decisionFromStore(_root:string,id:string,scope:DecisionScope):Pro
 export function isAgentCommand(command:string):boolean {
   return /(?:^|[\s/])(?:pi|pi-coding-agent|spider-exec|spider-worker|spider-reviewer)(?=\/|\.m?js(?:\s|$)|\s|$)/i.test(command);
 }
-function controllingTerminal():boolean {
+export function controllingTerminal():boolean {
   if (process.platform !== "darwin" || !process.stdin.isTTY || !process.stdout.isTTY ||
       Object.entries(process.env).some(([key,value])=>key.startsWith("PI_") && !!value) ||
       process.env.SPIDER_TOOL_NAME || process.env.SPIDER_EXEC) return false;

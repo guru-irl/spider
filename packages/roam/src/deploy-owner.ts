@@ -514,12 +514,25 @@ async function terminalOutcome(root:string,a:Active):Promise<Terminal|null> {
   if (spec.version===3 && (spec.cut.approval!==hash(canonicalJson(approval)) || spec.cut.attempt!==a.run)) throw Error('active-invalid');
   return state.outcome === 'trial-restored' || state.outcome === 'trial-complete' || state.outcome === "completed" || state.outcome === "restored" || state.outcome === "cancelled" ? state.outcome : null;
 }
-export async function ownerOperation(root:string,run:string):Promise<'trial'|'compatible'> {
+export async function requireSavedOperator(root:string,run:string):Promise<void> {
+  if (!uuid(run) || process.argv[1]!==cliPath(root,run)) throw Error('operator-unverified');
+  const pin=await verifyOperator(runPath(root,run));
+  if (await realpath(process.execPath)!==pin.node) throw Error('node-changed');
+}
+export async function ownerOperation(root:string,run:string):Promise<'trial'|'compatible'|'migration'> {
   const active=await readActive(root);
   if (!active || active.run!==run || active.input.approval.attempt!==run) throw Error('owner-binding-invalid');
   const binding=await pointer(join(root,'roam/deploy/approval-bindings',`${run}.json`),1048576);
   if (!object(binding) || binding.version!==1 || canonicalJson(binding.approval)!==canonicalJson(active.input.approval) ||
-      binding.releaseSha256!==active.input.release.releaseSha256 || (binding.operation!=='trial' && binding.operation!=='compatible')) throw Error('approval-scope-mismatch');
+      binding.releaseSha256!==active.input.release.releaseSha256 || (binding.operation!=='trial' && binding.operation!=='compatible' && binding.operation!=='migration')) throw Error('approval-scope-mismatch');
+  if (binding.operation==='migration') {
+    if (!object(binding.migration) || binding.migration.mode!=='apply') throw Error('approval-scope-mismatch');
+    const {applyTrial,withMigrationApproval}=await import('./deploy-approve');
+    await withMigrationApproval(root,active.input.approval,async b=>{
+      if (!b.used || b.mode!=='apply') throw Error('approval-required');
+      await applyTrial(root,active.input.approval);
+    });
+  }
   return binding.operation;
 }
 async function launchRoute(root:string,input:Start) {

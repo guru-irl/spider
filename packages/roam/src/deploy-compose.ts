@@ -23,7 +23,7 @@ import { privateBytes } from "./fleet-observe";
 import { readApproval, readRelease } from "./deploy-release";
 import { approvedWorkers } from "./deploy-preflight";
 import { readPlatforms, stageInput } from "./deploy-stage";
-import { retainedRunCut } from "./deploy-approve";
+import { applyTrial, retainedRunCut } from "./deploy-approve";
 import { strictFleetJson } from "./deploy-wire";
 import { createHash } from "node:crypto";
 import { isAbsolute, join, resolve } from "node:path";
@@ -150,7 +150,9 @@ export function composeDriver(run:FleetRun,members:ReadonlyMap<MachineId,Compose
   return migration ? {...migration,...services,sites} : {...services,sites};
 }
 
+export type ApplyAuthority={trial:Awaited<ReturnType<typeof applyTrial>>;operation:'migration';migration:import('./deploy-approve').MigrationApproval;marker:unknown};
 export type OwnerDeployment = {
+  apply?:ApplyAuthority;
   approval:Approval; release:Release; archive:string; index:PlatformIndex; retained:RetainedCut|null;
   platforms:ReadonlyMap<MachineId,string>; sites:ReadonlyMap<MachineId,ComposedSite>; pins:SiteMaterial["pins"];
 };
@@ -179,10 +181,13 @@ export async function openDeployment(root:string,run:string):Promise<OwnerDeploy
   const binding=strictFleetJson(privateBytes(join(base,"approval-bindings",`${run}.json`),1048576)) as {
     version:number;approval:Approval;releaseSha256:string;operation:string;cohort:string[];migration:import("./deploy-approve").MigrationApproval|null};
   requireSite(hub,binding.version===1 && same(binding.approval,approval) && binding.releaseSha256===release.releaseSha256 &&
-    (binding.operation==="compatible" && binding.migration===null || binding.operation==="trial" && binding.migration?.mode==="trial"));
+    (binding.operation==="compatible" && binding.migration===null || binding.operation==="trial" && binding.migration?.mode==="trial" ||
+      binding.operation==="migration" && binding.migration?.mode==="apply"));
   const retained=binding.migration ? retainedRunCut(root,approval) : null;
+  let apply:ApplyAuthority|undefined;
   if (retained && binding.migration) {
     const {cut,context}=retained, m=binding.migration;
+    if (cut.mode==="apply") apply={trial:await applyTrial(root,approval),operation:'migration',migration:m,marker:strictFleetJson(marker)};
     requireSite(hub,cut.attempt===run && cut.release===release.releaseSha256 && cut.mode===m.mode && cut.scope===m.scopeSha256 &&
       same(cut.window,m.window) && cut.environment===m.environment && hash(canonicalJson(context))===m.contextSha256 && context.successor===null);
   }
@@ -225,7 +230,7 @@ export async function openDeployment(root:string,run:string):Promise<OwnerDeploy
   const sites=await composeSites({approval,hub:{root,agentDir:local.agentDir,core:route.coreId},peers:config.peers,
     enrollment:snapshot.enrollment,pins,workers},async peer=>routes.get(peer.machineId)!);
   requireSite(hub,same(await readRoute(root,run),route) && same(await readOwnerInput(root,run),active));
-  return {approval,release,archive,index,retained,platforms,sites,pins};
+  return {approval,release,archive,index,retained,platforms,sites,pins,apply};
 }
 
 type Child = Parameters<DriverEffects["dispatch"]>[0];
@@ -326,7 +331,13 @@ export function migrationTransport(approved:MigrationSpec,members:ReadonlyMap<Ma
       if (result.outcome==="success") {
         requireSite(q.target,result.pin.machine===q.target && result.pin.ref.from.action===child.action && result.pin.ref.from.slot==="act" &&
           result.observation.from.action===child.action && /^observe-[a-f0-9]{32}$/.test(result.observation.from.slot));
-        await read(result.pin);await read({machine:q.target,ref:result.observation});
+        const output=await read(result.pin);await read({machine:q.target,ref:result.observation});
+        if (spec.cut.mode==='apply' && child.verb==='db:plan') {
+          const summary=strictFleetJson(output) as import('./deploy-ledger-plan').LedgerPlan;
+          requireSite(q.target,q.target===hub && output.equals(Buffer.from(canonicalJson(summary))));
+          for (const artifact of [summary.plan,summary.manifest]) await read({machine:hub,ref:{from:result.pin.ref.from,artifact}});
+          return {...result,summary};
+        }
       }
       return result;
     },

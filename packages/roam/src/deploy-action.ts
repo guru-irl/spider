@@ -20,6 +20,56 @@ export type LocalJobs = Pick<DeployRoute,"startJob"|"readReceipt">;
 export type SettleContext = {site:Site; stage:Stage; verify:VerifyStage; local:LocalJobs|null};
 export type Executed = Artifact & {artifacts:readonly Artifact[]};
 
+type ChildResult = Extract<import('./fleet-migration').MigrationEvent,{kind:'result'}>;
+type ChildSuccess = Extract<ChildResult,{outcome:'success'}>;
+type ChildFailure = Extract<ChildResult,{outcome:'failed'|'unknown'|'unpublished'}> & {outcome:'failed'};
+type ChildPhase = 'act'|'observe';
+type ChildOwner = {pid:number;birth:string};
+/** Only done and an explicit failure carry a journal result. All other states hold the intent open. */
+export type ChildState =
+  | {kind:'done';result:ChildSuccess}
+  | {kind:'failed';reason:string;result:ChildFailure|null}
+  | {kind:'inflight';phase:ChildPhase;started:ChildOwner}
+  | {kind:'pending';phase:ChildPhase;reason:string}
+  | {kind:'absent';phase:ChildPhase}
+  | {kind:'unpublished';phase:ChildPhase;launch:'dispatching'|'never-started'|'possible'}
+  | {kind:'orphan';phase:ChildPhase;started:ChildOwner};
+/** Private slot bytes and independent process, boot and launcher observations for this exact job.
+ * `never-started` requires durable proof that no launch has occurred or can still occur.
+ * An exit must be bound to the started identity and the exact receipt bytes. */
+export type ChildProbeSnapshot = {request:Buffer|null;started:Buffer|null;receipt:Buffer|null;
+  process:'live'|'dead'|'unknown'|null;exit:number|null;boot:string|null;
+  launch:'dispatching'|'never-started'|'possible'};
+export type ChildProbe = {read(site:Site,q:Request):Promise<ChildProbeSnapshot>};
+export type ChildRecovery = {route:DeployRoute|null;probe:ChildProbe;retirement?:RetirementAuthority};
+export type ChildLauncher = (site:Site,q:Request)=>Promise<ChildProbeSnapshot['launch']>;
+/** The launcher must prove that a never-started job cannot start later. */
+export function localChildProbe(launcher:ChildLauncher):ChildProbe {
+  return {async read(site,q) {
+    site={...site};q=hubRequest(site,q);
+    const read=(name:string,max:number)=>{
+      const file=path(site,q,name);
+      return lstatSync(file,{throwIfNoEntry:false}) ? privateBytes(file,max) : null;
+    };
+    const request=read('request.json',65536), started=read('started.json',4096), receipt=read('receipt.json',65536);
+    const savedExit=read('exit.json',1024), boot=await localBootId();
+    let process:'live'|'dead'|'unknown'|null=null, exit:number|null=null;
+    if (started) {
+      const owner=probeOwner(started), birth=processStartIdentity(owner.pid);
+      process=birth===owner.birth?'live':'dead';
+      if (savedExit) {
+        const value=strictFleetJson(savedExit) as {pid:unknown;exit:unknown;digest:unknown};
+        if (!value || Object.keys(value).sort().join()!=='digest,exit,pid' || value.pid!==owner.pid ||
+            !Number.isSafeInteger(value.exit) || !receipt || value.digest!==hash(receipt)) throw Error('receipt-invalid');
+        exit=value.exit as number;
+      }
+    } else if (savedExit) throw Error('receipt-invalid');
+    const launch=await launcher(site,q);
+    if (!['dispatching','never-started','possible'].includes(launch)) throw Error('evidence-conflict');
+    return {request,started,receipt,process,exit,boot,launch};
+  }};
+}
+
 const limit = 1048576;
 const hash = (bytes:Buffer) => createHash("sha256").update(bytes).digest("hex");
 const json = (value:unknown) => Buffer.from(canonicalJson(value));
@@ -435,7 +485,10 @@ export async function journalStep<T>(site:Site,q:Request,ordinal:number,expected
   return result;
 }
 
-export async function recoverOutcome(run:FleetRun,q:Request,ctx:SettleContext):Promise<FleetEvent> {
+export function recoverOutcome(run:FleetRun,q:Request,ctx:SettleContext):Promise<FleetEvent>;
+export function recoverOutcome(run:FleetRun,q:Request,ctx:SettleContext,child:ChildRecovery):Promise<ChildState>;
+export async function recoverOutcome(run:FleetRun,q:Request,ctx:SettleContext,child?:ChildRecovery):Promise<FleetEvent|ChildState> {
+  if (child) return recoverChildOutcome(run,q,ctx,child);
   q = parseRequest(encodeRequest(q));
   const {intent} = checkGrant(run,q,ctx), {site,local} = ctx;
   const invalid = {...intent,kind:"hold",reason:"receipt-invalid"} as const;
@@ -477,51 +530,157 @@ export async function recoverOutcome(run:FleetRun,q:Request,ctx:SettleContext):P
   } catch { return invalid; }
 }
 
-/** A child is not a phase receipt. Keep its act and independent readback under the child action. */
-export async function settleMigrationChild(run:FleetRun,q:Request,route:DeployRoute|null,ctx:SettleContext,retirement?:RetirementAuthority):Promise<Extract<import('./fleet-migration').MigrationEvent,{kind:'result'}>> {
+type ChildJob = ChildState | {kind:'receipt';receipt:WireReceipt};
+const childHold = (reason:string):ChildState => ({kind:'failed',reason,result:null});
+function probeOwner(raw:Buffer):ChildOwner {
+  const owner=strictFleetJson(raw) as ChildOwner;
+  if (!owner || Object.keys(owner).sort().join()!=='birth,pid' || !Number.isSafeInteger(owner.pid) || owner.pid<=0 ||
+      typeof owner.birth!=='string' || !owner.birth) throw Error('receipt-invalid');
+  return owner;
+}
+async function childJob(jobs:LocalJobs,site:Site,q:Request,probe?:ChildProbe):Promise<ChildJob> {
+  const phase:ChildPhase=q.role, observed=await jobs.readReceipt(site,q,slot(q));
+  if (observed.state==='receipt') return {kind:'receipt',receipt:bound(q,observed.receipt)};
+  if (observed.state==='in-flight') return {kind:'inflight',phase,started:observed.started};
+  if (!probe) return {kind:'pending',phase,reason:'evidence-unavailable'};
+  const s=await probe.read(site,q);
+  if (!s.request) {
+    if (s.started || s.receipt || s.process!==null || s.exit!==null) return childHold('evidence-conflict');
+    return {kind:'unpublished',phase,launch:s.launch};
+  }
+  if (!s.request.equals(encodeRequest(q))) return childHold('evidence-conflict');
+  if (!s.started) {
+    if (s.receipt || s.process!==null || s.exit!==null) return childHold('evidence-conflict');
+    return s.launch==='never-started' ? {kind:'absent',phase} : {kind:'pending',phase,reason:'dispatch-pending'};
+  }
+  const owner=probeOwner(s.started);
+  if (s.exit!==null) {
+    if (!s.receipt || !s.boot) return childHold('receipt-invalid');
+    const receipt=bound(q,parseReceipt(s.receipt));
+    if (receipt.boot!==s.boot || s.exit!==jobExit[receipt.outcome]) return childHold('receipt-invalid');
+    return {kind:'receipt',receipt};
+  }
+  if (s.process==='live') return {kind:'inflight',phase,started:owner};
+  if (s.process==='dead') return {kind:'orphan',phase,started:owner};
+  return {kind:'pending',phase,reason:'owner-unavailable'};
+}
+async function orphanReceipt(site:Site,q:Request,probe:ChildProbe,expected:ChildOwner):Promise<WireReceipt> {
+  const s=await probe.read(site,q);
+  if (!s.request?.equals(encodeRequest(q)) || !s.started || s.process!=='dead' || s.exit!==null || !s.receipt || !s.boot)
+    throw Error('receipt-invalid');
+  const owner=probeOwner(s.started);
+  if (owner.pid!==expected.pid || owner.birth!==expected.birth) throw Error('receipt-invalid');
+  const receipt=bound(q,parseReceipt(s.receipt));
+  if (receipt.boot!==s.boot) throw Error('receipt-invalid');
+  return receipt;
+}
+
+/** A pinned readback is never dispatched a second time, including after restart. */
+async function childReadback(dir:string,q:Request,orphan?:WireReceipt):Promise<{nonce:string;fresh:boolean}|null> {
+  const root=join(dir,'observations',q.action), marker=join(root,'child-recovery.json');
+  const pins=lstatSync(root,{throwIfNoEntry:false}) ? readdirSync(root).filter(name=>/^\d+\.pin$/.test(name)) : [];
+  if (orphan) {
+    const receipt=hash(encodeReceipt(orphan));
+    if (lstatSync(marker,{throwIfNoEntry:false})) {
+      const saved=strictFleetJson(privateBytes(marker,131072)) as {q:Request;receipt:string;nonce:string};
+      if (!saved || Object.keys(saved).sort().join()!=='nonce,q,receipt' || saved.receipt!==receipt ||
+          !encodeRequest(saved.q).equals(encodeRequest(q)) || pendingReadback(dir,q)!==saved.nonce) throw Error('evidence-conflict');
+      return {nonce:saved.nonce,fresh:false};
+    }
+    if (pins.length) throw Error('readback-not-fresh');
+    const nonce=await pinReadback(dir,q);
+    save(marker,{q,receipt,nonce});
+    return {nonce,fresh:true};
+  }
+  if (pins.length) {
+    const nonce=pendingReadback(dir,q);
+    return nonce ? {nonce,fresh:false} : null;
+  }
+  return {nonce:await pinReadback(dir,q),fresh:true};
+}
+
+async function settleChild(run:FleetRun,q:Request,route:DeployRoute|null,ctx:SettleContext,retirement:RetirementAuthority|undefined,
+  probe:ChildProbe|undefined,recover:boolean):Promise<ChildState> {
   q=parseRequest(encodeRequest(q));
   checkGrant(run,q,ctx,true);
   const {site}=ctx, jobs=route??ctx.local;
-  const unknown={kind:'result',action:q.action,outcome:'unknown',pin:null,observation:null} as const;
-  if (!jobs || (route===null)!==(site.role==='hub')) return unknown;
-  const act=await jobs.readReceipt(site,q,'act');
-  if (act.state!=='receipt') return unknown;
-  if (lstatSync(join(run.directory,`${q.action}.revoked`),{throwIfNoEntry:false}) ||
-      !privateBytes(join(run.directory,'outbox',`${q.action}.json`),65536).equals(encodeRequest(q))) throw Error('evidence-conflict');
-  const claim=bound(q,act.receipt);
-  if (claim.outcome!=='success' || !claim.effectSha256) return unknown;
-  const artifacts=await captureArtifacts(run.directory,route,site,q,claim);
-  const bytes=artifacts.get('claim.json')!;
-  if (hash(bytes)!==claim.effectSha256) throw Error('evidence-conflict');
-  const prior=pendingReadback(run.directory,q), nonce=prior??await pinReadback(run.directory,q);
-  const read:Request={...q,role:'observe',nonce};
-  if (!prior) await jobs.startJob(site,read,ctx.stage,ctx.verify);
-  const response=await jobs.readReceipt(site,read,slot(read));
-  if (response.state!=='receipt') return unknown;
-  const reply=bound(read,response.receipt);
-  if (reply.outcome!=='success' || reply.boot!==claim.boot || reply.effectSha256!==claim.effectSha256) throw Error('evidence-conflict');
-  const observed=await captureArtifacts(run.directory,route,site,read,reply);
-  const capture=strictFleetJson(observed.get('observation.json')!) as {request:Request;boot:string;facts:Record<string,unknown>};
-  const facts=capture.facts;
-  if (pendingReadback(run.directory,q)!==nonce || !encodeRequest(capture.request).equals(encodeRequest(read)) || capture.boot!==claim.boot || facts.run!==q.run ||
-      facts.step!==q.step || facts.revision!==q.revision || effectDigest({...facts,specSha256:q.specSha256})!==claim.effectSha256)
-    throw Error('evidence-conflict');
-  const from={run:q.run,action:q.action};
-  const outputs=claim.artifacts.filter(a=>q.verb==='catalog:retire'?a.name==='retirement.json':a.name!=='claim.json');
-  if (q.verb==='catalog:retire') {
-    const child=pendingChild(run,q);
-    if (!retirement || run.spec.version!==3 || run.spec.retirement!==1 || outputs.length!==1) throw Error('retirement-unverified');
-    const input=verifyRetirementInputs(run.spec,q.target,(child.document??child.input).ref,retirement);
-    const expected=input.mode==='retire'?retirement.read(run.spec,q.target,input.expect):null;
-    const parts=claim.artifacts.filter(a=>a.name!=='claim.json' && a.name!=='retirement.json')
-      .map(artifact=>({artifact,bytes:artifacts.get(artifact.name)!}));
-    verifyRetirementEvidence(q,input,expected,bytes,artifacts.get('retirement.json')!,parts,{...facts,specSha256:q.specSha256});
+  if (!jobs || (route===null)!==(site.role==='hub')) return childHold('unavailable');
+  let phase:ChildPhase='act';
+  try {
+    let act=await childJob(jobs,site,q,probe), orphaned=false;
+    if (recover && act.kind==='orphan') {
+      if (!probe) return childHold('receipt-invalid');
+      act={kind:'receipt',receipt:await orphanReceipt(site,q,probe,act.started)};
+      orphaned=true;
+    }
+    if (act.kind!=='receipt') return act;
+    if (lstatSync(join(run.directory,`${q.action}.revoked`),{throwIfNoEntry:false}) ||
+        !privateBytes(join(run.directory,'outbox',`${q.action}.json`),65536).equals(encodeRequest(q))) return childHold('evidence-conflict');
+    const claim=bound(q,act.receipt);
+    if (claim.outcome==='failed') return {kind:'failed',reason:'explicit-failure',result:{kind:'result',action:q.action,outcome:'failed',pin:null,observation:null}};
+    if (claim.outcome!=='success' || !claim.effectSha256) return childHold('unknown-effect');
+    const artifacts=await captureArtifacts(run.directory,route,site,q,claim);
+    const bytes=artifacts.get('claim.json')!;
+    if (hash(bytes)!==claim.effectSha256) return childHold('evidence-conflict');
+    phase='observe';
+    const pinned=await childReadback(run.directory,q,orphaned?claim:undefined);
+    if (!pinned) return childHold('observation-stale');
+    const {nonce}=pinned, read:Request={...q,role:'observe',nonce};
+    if (pinned.fresh) {
+      try { await jobs.startJob(site,read,ctx.stage,ctx.verify); }
+      catch { return {kind:'pending',phase:'observe',reason:'dispatch-pending'}; }
+    }
+    let response=await childJob(jobs,site,read,probe);
+    if (recover && response.kind==='orphan') {
+      if (!probe) return childHold('observation-missing');
+      response={kind:'receipt',receipt:await orphanReceipt(site,read,probe,response.started)};
+    }
+    if (response.kind!=='receipt') return response;
+    const reply=bound(read,response.receipt);
+    if (reply.outcome!=='success' || reply.boot!==claim.boot || reply.effectSha256!==claim.effectSha256) return childHold('evidence-conflict');
+    const observed=await captureArtifacts(run.directory,route,site,read,reply);
+    const capture=strictFleetJson(observed.get('observation.json')!) as {request:Request;boot:string;facts:Record<string,unknown>};
+    const facts=capture.facts;
+    if (pendingReadback(run.directory,q)!==nonce || !encodeRequest(capture.request).equals(encodeRequest(read)) || capture.boot!==claim.boot || facts.run!==q.run ||
+        facts.step!==q.step || facts.revision!==q.revision || effectDigest({...facts,specSha256:q.specSha256})!==claim.effectSha256)
+      return childHold('evidence-conflict');
+    const from={run:q.run,action:q.action};
+    const outputs=claim.artifacts.filter(a=>q.verb==='catalog:retire'?a.name==='retirement.json':a.name!=='claim.json');
+    if (q.verb==='catalog:retire') {
+      const child=pendingChild(run,q);
+      if (!retirement || run.spec.version!==3 || run.spec.retirement!==1 || outputs.length!==1) return childHold('retirement-unverified');
+      const input=verifyRetirementInputs(run.spec,q.target,(child.document??child.input).ref,retirement);
+      const expected=input.mode==='retire'?retirement.read(run.spec,q.target,input.expect):null;
+      const parts=claim.artifacts.filter(a=>a.name!=='claim.json' && a.name!=='retirement.json')
+        .map(artifact=>({artifact,bytes:artifacts.get(artifact.name)!}));
+      verifyRetirementEvidence(q,input,expected,bytes,artifacts.get('retirement.json')!,parts,{...facts,specSha256:q.specSha256});
+    }
+    if (outputs.length!==1 || outputs[0].sha256!==facts.outputSha256 || facts.verb!==q.verb || facts.parent!==q.parent ||
+        facts.inputsSha256!==q.inputsSha256 || facts.ordinal!==q.ordinal) return childHold('evidence-conflict');
+    const ref={from:{...from,slot:'act'},artifact:outputs[0]};
+    const observation={from:{...from,slot:slot(read)},artifact:reply.artifacts.find(a=>a.name==='observation.json')!};
+    return {kind:'done',result:{kind:'result',action:q.action,outcome:'success',pin:{machine:q.target,ref},observation}};
+  } catch (error) {
+    if (error instanceof Error && error.message==='invalid-input') return childHold('receipt-invalid');
+    if (error instanceof Error && ['receipt-invalid','evidence-conflict','retirement-unverified','readback-not-fresh'].includes(error.message)) return childHold(error.message);
+    if (recover) return childHold('receipt-invalid');
+    return {kind:'pending',phase,reason:'evidence-unavailable'};
   }
-  if (outputs.length!==1 || outputs[0].sha256!==facts.outputSha256 || facts.verb!==q.verb || facts.parent!==q.parent ||
-      facts.inputsSha256!==q.inputsSha256 || facts.ordinal!==q.ordinal) throw Error('evidence-conflict');
-  const ref={from:{...from,slot:'act'},artifact:outputs[0]};
-  const observation={from:{...from,slot:slot(read)},artifact:reply.artifacts.find(a=>a.name==='observation.json')!};
-  return {kind:'result',action:q.action,outcome:'success',pin:{machine:q.target,ref},observation};
+}
+
+/** The six-argument form exposes nonterminal states to the journal owner.
+ * The five-argument form never returns a terminal unknown: it throws while unresolved. */
+export function settleMigrationChild(run:FleetRun,q:Request,route:DeployRoute|null,ctx:SettleContext,retirement?:RetirementAuthority):Promise<ChildResult>;
+export function settleMigrationChild(run:FleetRun,q:Request,route:DeployRoute|null,ctx:SettleContext,retirement:RetirementAuthority|undefined,probe:ChildProbe):Promise<ChildState>;
+export async function settleMigrationChild(run:FleetRun,q:Request,route:DeployRoute|null,ctx:SettleContext,retirement?:RetirementAuthority,probe?:ChildProbe):Promise<ChildResult|ChildState> {
+  const state=await settleChild(run,q,route,ctx,retirement,probe,false);
+  if (probe) return state;
+  if (state.kind==='done') return state.result;
+  if (state.kind==='failed' && state.result) return state.result;
+  throw Error(state.kind==='failed' ? state.reason : 'child-pending');
+}
+async function recoverChildOutcome(run:FleetRun,q:Request,ctx:SettleContext,child:ChildRecovery):Promise<ChildState> {
+  return settleChild(run,q,child.route,ctx,child.retirement,child.probe,true);
 }
 
 /** The journal references the domain output. A08 also requires a stable claim about that output. */

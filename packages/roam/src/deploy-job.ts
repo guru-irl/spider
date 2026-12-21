@@ -74,6 +74,30 @@ export async function runDeployJobEntry(args:readonly string[],io:IO,stdin:Buffe
     if (bindings && "trial" in bindings) {
       const grant=await bindings.trial(site,args[3]);
       if (grant.approved.run!==args[3]) return jobExit.invalid;
+      if (grant.approved.cut.mode==='apply') {
+        const prior=priorSnapshot(site,args[3]);
+        const {stage}=prior.snapshot;
+        const [node,entry]=snapshotArgv(root,prior.snapshot);
+        const spec=grant.approved;
+        const check=async()=>{
+          if (node!==process.execPath || entry!==process.argv[1] || stage.workerSha256!==spec.workers[site.machine] ||
+              stage.archiveSha256!==spec.archiveSha256 || spec.cutPin.sha256!==prior.snapshot.cutSha256 ||
+              canonicalJson(spec.snapshots?.[site.machine])!==canonicalJson(prior.ref) || !(await verifyLocalStage(site,stage)).ok)
+            throw Error('apply-stage-unverified');
+        };
+        await check();
+        // This process is the pinned staged CLI. Re-enter only its read/plan commands.
+        grant.io.preparation.planIO={...grant.io.preparation.planIO,async staged(argv){
+          if (!['collect','inspect','plan'].includes(argv[0])) throw Error('apply-command-invalid');
+          await check();
+          const {main}=await import('./cli');
+          let output='';
+          const code=await main(['control','migrate',...argv],{out(text){output+=text;},err(){}});
+          if (code!==0) throw Error(`ledger-${argv[0]}-failed`);
+          await check();
+          return output;
+        }};
+      }
       return await withTrialWorker(site,grant,worker=>runDeployJob(site,args,stdin,io,worker.providers(),writer));
     }
     const registry = bindings ? new Map<Verb,Provider>(productionProviders(bindings.providers)) : undefined;
@@ -295,7 +319,7 @@ function approvedDelivery(site:Site,run:string,input:Delivery,prior:ReturnType<t
   const bytes=Buffer.from(input.approved);
   const {spec}=document(bytes,'documents,spec') as {spec:MigrationSpec};
   const {snapshot,ref,facts}=prior,m=site.machine;
-  requireControl(validMigrationSpec(spec) && spec.run===run && spec.cut.attempt===run && spec.cut.mode==='trial' && spec.retirement===1 &&
+  requireControl(validMigrationSpec(spec) && spec.run===run && spec.cut.attempt===run && (spec.cut.mode==='trial' || spec.cut.mode==='apply') && spec.retirement===1 &&
     spec.snapshots && spec.stages && canonicalJson(spec.snapshots[m])===canonicalJson(ref) && spec.stages[m].receipt.sha256===snapshot.stageReceiptSha256 &&
     spec.cut.approval===snapshot.approvalSha256 && spec.cut.policy===snapshot.policySha256 && spec.cutPin.sha256===snapshot.cutSha256 &&
     spec.archiveSha256===snapshot.stage.archiveSha256 && spec.workers[m]===snapshot.workerSha256 && spec.settings[m]===facts.settingsSha256 &&

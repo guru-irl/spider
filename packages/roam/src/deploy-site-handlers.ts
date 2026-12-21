@@ -1,3 +1,4 @@
+import {observeConversion} from './deploy-ledger-observe';
 import {sitePreparation} from './deploy-site-preparation';
 import {noChangeHandler} from './deploy-site-no-change';
 import {dirname} from 'node:path';
@@ -23,6 +24,7 @@ import type {TrialHandlers,TrialRequest,TrialInputs} from './deploy-wire';
 
 type Preparation=Omit<TrialWorkerIO['preparation'],'approvedScope'|'cold'|'readInventory'|'settlement'|'retirementProof'>;
 export type SiteBindings={
+  apply?(record:RetainedSite):NonNullable<TrialWorkerIO['apply']>['phases'];
   ports(site:Site,run:string):MigrationPorts;
   triggers:TriggerIO;probe:ProbeIO;launch:LaunchIO;
   preparation(record:RetainedSite):{preparation:Preparation;pins:TrialWorkerIO['pins']};
@@ -63,7 +65,9 @@ export async function physicalTrialGrant(local:Site,run:string,expectedHead:stri
   const {preparation,pins}=bindings.preparation(record);
   const observations=siteObservations(record,site,basis,sources,legacy);
   const launch=launchBindings(record,site,sources,legacy,bindings.launch,observations);
-  const grant:TrialGrant={approved,raw,ports,io:{sources,scope,current,roots:discovery.roots,authority,fence,inspect:legacy.inspect,enrolled,
+  const apply=approved.cut.mode==='apply'?{phases:bindings.apply?.(record),document:record.document}:undefined;
+  if (apply && !apply.phases) throw Error('apply-site-phases-missing');
+  const grant:TrialGrant={approved,raw,ports,io:{apply:apply?.phases?{phases:apply.phases,document:record.document}:undefined,sources,scope,current,roots:discovery.roots,authority,fence,inspect:legacy.inspect,enrolled,
     completeStage:q=>legacy.hooks.preflight(site,legacy.release,{run,action:q.action,slot:'act'}),
     preparation:{...preparation,...sitePreparation(record,cold),cold,backupPorts:{...preparation.backupPorts,cold},approvedScope:async()=>structuredClone(discovery)},pins,
     ...launch,observe:observations.observe,readFresh:observations.readFresh}};
@@ -86,6 +90,10 @@ async function refresh(ctx:Awaited<ReturnType<typeof physicalTrialGrant>>,worker
   const dir=dirname(artifactPath(site,run,action,at.slot,'read.json'));
   privateDirectory(dir,true);
   if(input.kind==='readiness')return {kind:'readiness',pin:publishSitePin(site,at,'readiness.json',encode(await legacy.readiness()))};
+  if(input.kind==='conversion') {
+    const result=await observeConversion(record,grant.io.preparation,at,input.nonce);
+    return {kind:'conversion',pin:publishSitePin(site,at,'conversion.json',encode(result))};
+  }
   if(input.kind==='backup'){
     const pin=input.source;
     requireSite(pin.machine===machine && pin.ref.from.run===run && state.children.some(c=>c.target===machine && c.action===pin.ref.from.action &&

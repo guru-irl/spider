@@ -6,7 +6,7 @@ import {canonicalJson,parseSession,type Site} from './deploy-wire';
 import {readSiteSnapshot} from './deploy-snapshot';
 import {sessionDigest} from './deploy-preflight';
 import {readSiteDocument,requireSite,sha,type InstalledPin} from './deploy-site-physical';
-import {replayMigration,trialView,validMigrationSpec,type MigrationPorts,type MigrationState,type Pin} from './fleet-migration';
+import {replayMigration,trialView,requireApplyState,validMigrationSpec,type MigrationPorts,type MigrationState,type Pin} from './fleet-migration';
 import type {DiscoveryScope} from './deploy-ledger-sources';
 import type {LedgerObservation} from './deploy-ledger-managers';
 import type {PinnedCoreRoute} from './deploy-inhibit';
@@ -22,7 +22,7 @@ export function siteAuthority(site:Site,run:string,expectedHead:string):{approve
     (body.seq===0?body.prev===null:typeof body.prev==='string' && /^[a-f0-9]{64}$/.test(body.prev) && body.prev!==digest) &&
     typeof body.approvedSha256==='string' && /^[a-f0-9]{64}$/.test(body.approvedSha256),'head-mismatch');
   const approved=readSiteDocument(site,run,'approved',body.approvedSha256) as TrialApproval;
-  const fixed=['approval','scope','sessions','manifest','managers','roots','installed','readiness','shim'];
+  const fixed=['apply','approval','scope','sessions','manifest','managers','roots','installed','readiness','shim'];
   requireSite(approved?.documents && body.documents && !Object.keys(body.documents).some(k=>fixed.includes(k)||Object.hasOwn(approved.documents,k)),'head-conflict');
   const documents={...approved.documents,...body.documents};
   function document<T>(name:string):T {
@@ -35,12 +35,12 @@ export type ManagerEnrollment=Pick<LedgerObservation,'expected'|'owner'> & {rout
 const same=(a:unknown,b:unknown)=>canonicalJson(a)===canonicalJson(b);
 export async function retainedSite(site:Site,run:string,authority:SiteAuthority,purpose:'work'|'no-change'='work'):Promise<RetainedSite>{
   const head=siteAuthority(site,run,authority.expectedHead),{approved,document}=head;
-  requireSite(validMigrationSpec(approved) && approved.run===run && approved.cut.attempt===run && approved.cut.mode==='trial' && approved.snapshots &&
+  requireSite(validMigrationSpec(approved) && approved.run===run && approved.cut.attempt===run && approved.snapshots &&
     approved.retirement===1 && approved.machines.includes(site.machine) && (approved.hub===site.machine)===(site.role==='hub'),'approved-invalid');
   const raw=head.log,ports=authority.ports;
   const state=replayMigration(raw,approved,ports);
-  trialView(state);
-  requireSite((state.outcome==='active' || purpose==='no-change' && !state.roots.length) && !state.firstApply,'journal-stale');
+  if (approved.cut.mode==='trial') trialView(state);else requireApplyState(state);
+  requireSite((state.outcome==='active' || purpose==='no-change' && !state.roots.length) && (!state.firstApply || state.applyIntent && purpose==='work'),'journal-stale');
   async function current(){
     const fresh=siteAuthority(site,run,head.digest);
     requireSite(fresh.seq===head.seq && same(fresh.approved,state.spec),'journal-stale');
@@ -52,6 +52,17 @@ export async function retainedSite(site:Site,run:string,authority:SiteAuthority,
   requireSite(sha(canonicalJson(approval))===cut.approval && sha(canonicalJson(scope))===cut.scope && approval.attempt===run && approval.hub===approved.hub && approved.authoritySha256===cut.approval &&
     approved.scopeSha256===cut.scope && scope.release===cut.release && scope.helper===cut.helper && scope.policy===cut.policy && same(scope.old,cut.old) &&
     same(scope.window,cut.window) && same(scope.cohort.map(m=>m.id).sort(),[...approved.machines].sort()),'scope-mismatch');
+  if (cut.mode==='apply') {
+    const {trial,marker,migration,operation}=document<import('./deploy-compose').ApplyAuthority>('apply');
+    const before=trial.cut,prior={...approval,attempt:before.attempt};
+    requireSite(operation==='migration' && migration.mode==='apply' && migration.scopeSha256===cut.scope &&
+      migration.environment===cut.environment && same(migration.window,cut.window) && sha(canonicalJson(trial.context))===migration.contextSha256 &&
+      same(marker,{version:1,attempt:run,archiveSha256:approved.archiveSha256}) && trial.archive===approved.archiveSha256 &&
+      before.mode==='trial' && before.attempt!==run && before.approval===sha(canonicalJson(prior)) && before.environment===cut.environment &&
+      before.window.end<=cut.window.start && before.scope===sha(canonicalJson(trial.scope)) && same({...trial.scope,window:cut.window},scope) &&
+      trial.receipt.from.run===before.attempt && trial.receipt.from.slot==='act' && trial.receipt.artifact.name==='trial.json' &&
+      /^[0-9a-f]{64}$/.test(trial.receipt.artifact.sha256),'apply-trial-missing');
+  }
   const snapshot=readSiteSnapshot(site,approved.snapshots[site.machine],approved.cutPin.sha256,approved.workers[site.machine]);
   requireSite('deployPolicySha256' in snapshot && snapshot.deployPolicySha256===cut.policy,'snapshot-policy');
   for(const key of ['managers','roots','installed','readiness','shim'] as const)

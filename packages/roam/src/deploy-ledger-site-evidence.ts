@@ -14,7 +14,7 @@ import { sources } from './deploy-ledger-managers';
 import { createRestarterControl, type PinnedCoreRoute } from './deploy-inhibit';
 import { createHash } from 'node:crypto';
 import { artifactPath, canonicalJson, parseSession, strictFleetJson, type Artifact, type Session, type Request, type Site } from './deploy-wire';
-import { trialView, type MigrationState, type Pin } from './fleet-migration';
+import { trialView,requireApplyState, type MigrationState, type Pin } from './fleet-migration';
 import { privateBytes, publishEvidence, validJob } from './fleet-observe';
 import { journalStep, readInputs } from './deploy-action';
 import { parsePauseInputs } from './deploy-pause';
@@ -41,7 +41,7 @@ function document(site:Site,ref:Pin['ref']) {
 export function readTrialRoster(state:MigrationState,site:Site):{
   roster:CapturedRoster;owners:Map<string,Owner>;writers:Writers;inputs:ReturnType<typeof parsePauseInputs>;stopped:string[];pause:Request;
 } {
-  trialView(state);
+  if (state.spec.cut.mode==='trial') trialView(state);else requireApplyState(state);
   const {spec}=state, target=site.machine;
   const history=state.targets.find(t=>t.target===target)?.history;
   const stage=history?.find(e=>e.intent.step==='stage' && e.result?.kind==='success');
@@ -77,7 +77,7 @@ export type WriterEnrollment={
 /** Pinned processes originate in a separate, authenticated enrollment or job record. */
 export function journalWriterEnrollment(roots:readonly string[],resolve:(state:MigrationState,site:Site)=>Promise<Pin>):WriterEnrollment {
   return {roots:[...roots],async pins(state,site,inventory){
-    trialView(state);
+    if (state.spec.cut.mode==='trial') trialView(state);else requireApplyState(state);
     const pin=await resolve(state,site);
     if (!pin || pin.machine!==site.machine || pin.ref.from.run!==state.spec.run || pin.ref.artifact.name!=='writer-authority.json')
       throw Error('trial-writer-pins-missing');
@@ -100,7 +100,7 @@ export function journalWriterEnrollment(roots:readonly string[],resolve:(state:M
 /** Capture the strict stage roster separately from compatible readiness. */
 export async function captureTrialStage(state:MigrationState,site:Site,route:PinnedCoreRoute,at:Pin['ref']['from'],
     enrolled:readonly Session[],basis:PreStopScope,enrollment:WriterEnrollment):Promise<{roster:Artifact;writers:Artifact;external:Artifact}> {
-  trialView(state);
+  if (state.spec.cut.mode==='trial') trialView(state);else requireApplyState(state);
   const {spec}=state, rows=enrolled.map(parseSession), homes=spec.homes.filter(h=>h.machine===site.machine);
   requireEvidence(at.run===spec.run && at.slot==='act' && state.targets.some(t=>t.target===site.machine &&
     t.history.some(e=>e.intent.step==='stage' && e.intent.action===at.action && !e.result)) &&
@@ -244,7 +244,7 @@ export async function refreshSitePermit(state:MigrationState,site:Site,route:Pin
   return refreshStopPermit(ports,site,readTrialRoster(state,site).pause,pin);
 }
 export async function revokeSitePermits(state:MigrationState,site:Site):Promise<void> {
-  trialView(state);
+  if (state.spec.cut.mode==='trial') trialView(state);else requireApplyState(state);
   const a=await readAdmission(site.root);
   requireEvidence(a.state==='valid' && a.run===state.spec.run && a.mode==='closed' && a.generation===state.spec.generations[site.machine]);
   const pause=state.targets.find(t=>t.target===site.machine)?.history.findLast(e=>e.intent.step==='pause');

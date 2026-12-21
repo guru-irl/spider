@@ -88,7 +88,7 @@ export function siteBootstrap(record:RetainedSite,site:Site,source:LedgerSources
     requireSite(canonicalJson(q)===canonicalJson(stageRequest()),'stage-mismatch');
     return verifyStage(site,{...q,role:'observe',nonce:randomUUID()});
   };
-  const ports:LegacyPorts={cut,readInputs,verifyStage:verify,async active(){
+  const ports:LegacyPorts={cut,preStop:basis,readInputs,verifyStage:verify,async active(){
     const {observed}=await installed();
     return {revision:observed.build[1].slice('SPIDER_BUILD_COMMIT='.length),build:observed.build.join('\n'),tree:observed.treeSha256,loaders:[snapshot.loader]};
   },async blocked(){await blocked();return {ok:true};},async probe(){

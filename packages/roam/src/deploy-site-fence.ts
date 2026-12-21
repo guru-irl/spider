@@ -5,7 +5,7 @@ import {readAdmission,setAdmission} from './deploy-admission';
 import {beginPause,readPause} from './maintenance';
 import {privateBytes,privateDirectory,publishEvidence} from './fleet-observe';
 import {artifactPath,canonicalJson,strictFleetJson,type Request,type Site,type Stage} from './deploy-wire';
-import {replayMigration,trialView,type MigrationLog,type MigrationState,type Pin} from './fleet-migration';
+import {replayMigration,trialView,requireApplyState,type MigrationLog,type MigrationState,type Pin} from './fleet-migration';
 import {replayTrial,trialBarrier} from './deploy-migration-record';
 import {revokeSitePermits,type SiteFenceIO} from './deploy-ledger-site-evidence';
 import type {RetainedSite} from './deploy-site-record';
@@ -96,9 +96,17 @@ export function siteFence(site:Site,record:RetainedSite,
       requireSite(pending?.intent.step==='stop' && !pending.result && pending.revision===head.revision,'stop-intent');
       const log=record.raw as MigrationLog;
       const prior=replayMigration({...log,journal:log.journal.slice(0,-1),revision:log.revision-1},spec,record.ports);
-      const view=trialView(prior),trial=replayTrial(view.trial.cut,view.trial.events);
       const pins=await barrier(head),now=Date.now();
-      requireSite(trialBarrier(trial,view,now)==='stop' && pins.length===spec.machines.length && spec.machines.every(machine=>{
+      if (spec.cut.mode==='trial') {
+        const view=trialView(prior),trial=replayTrial(view.trial.cut,view.trial.events);
+        requireSite(trialBarrier(trial,view,now)==='stop','trial-barrier-mismatch');
+      } else {
+        requireApplyState(prior);
+        requireSite(!prior.roots.length && !prior.firstApply && prior.outcome==='active' && now>=spec.cut.window.start && now<spec.cut.window.end &&
+          prior.targets.every(t=>t.history.some(h=>h.intent.step==='pause' && h.result?.kind==='success')) &&
+          prior.events.every(e=>e.kind==='permit'),'apply-barrier-mismatch');
+      }
+      requireSite(pins.length===spec.machines.length && spec.machines.every(machine=>{
         const proof=head.proofs.find(p=>p.kind==='permit' && p.pin.machine===machine);
         return proof && proof.expiresAt>=now && pins.some(p=>canonicalJson(p)===canonicalJson(proof.pin));
       }),'barrier-mismatch');

@@ -40,7 +40,7 @@ type PreparationGrant=
 export function preparationGrant(record:RetainedSite,state:MigrationState,q:Request):PreparationGrant {
   const {site,discovery,ports}=record;
   if(q.run!==record.run || q.target!==site.machine || q.specSha256!==state.specSha256 || state.specSha256!==record.state.specSha256 ||
-    state.spec.cut.mode!=='trial' || state.spec.retirement!==1 || q.step!=='prepare' || state.events.some(e=>e.kind==='revoke-permits'))throw Error('trial-grant-unbound');
+    state.spec.cut.mode!==record.approved.cut.mode || state.firstApply || state.spec.retirement!==1 || q.step!=='prepare' || state.events.some(e=>e.kind==='revoke-permits'))throw Error('trial-grant-unbound');
   const child=pendingChild(state,q);
   if(child.verb==='db:settle' && child.sample===0)return {kind:'global',paths:globalSettlementStores(site,discovery)};
   if(child.verb==='db:list')return {kind:'list',roots:discovery.roots,globalRoot:site.root};

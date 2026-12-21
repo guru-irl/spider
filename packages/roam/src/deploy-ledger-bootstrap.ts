@@ -40,7 +40,7 @@ export type LegacyProbe = {scope:string;policy:string;build:LegacyBuildEvidence;
   reservations:readonly {device:string;bytes:number;verified:boolean}[];oldSchema:number;newSchema:number;stageRequest:Request;stage:Artifact;
   readiness:{fixture:string;observedFixture:string;inspection:string;observedInspection:string;format:number};
   wrapper:{approved:string;observed:string};newShim:{approved:string;observed:string}};
-export type LegacyPorts = {cut:Cut;inventory?(site:Site):Promise<Inventory>;
+export type LegacyPorts = {cut:Cut;preStop?:import('./deploy-trial-authority').PreStopScope;inventory?(site:Site):Promise<Inventory>;
   active(site:Site):Promise<{revision:string;build:string;tree:string;loaders:readonly string[]}>;
   blocked(site:Site):Promise<Check>;verifyStage(site:Site,q:Request):Promise<Artifact>;
   wrapper?(site:Site,q:Request):Promise<WrapperGrant>;
@@ -117,7 +117,12 @@ async function qualify(site:Site,release:Release,p:LegacyPorts,at:At):Promise<Ca
     release.schema === 15 && release.releaseSha256 === p.cut.release);
   const [active,blocked,proof] = await Promise.all([p.active(site),p.blocked(site),p.probe(site,release,at)]);
   let inventory:string|null=null;
-  if (p.cut.mode==='apply') {
+  if (p.cut.mode==='apply' && p.preStop) {
+    const {authority,reobserve}=p.preStop;
+    const writers=await reobserve();
+    hold(writers.machine===site.machine && authority.snapshot.from.run===at.run && digest(authority.rosterSha256) &&
+      sha256(Buffer.from(canonicalJson(writers)))===authority.formerWritersSha256);
+  } else if (p.cut.mode==='apply') {
     hold(p.inventory);
     const checked=await p.inventory(site),sources=parseSourceList(checked.sources);
     hold(sources.machine===site.machine && sources.globalRoot===site.root && Array.isArray(checked.stores) && Array.isArray(checked.state) &&

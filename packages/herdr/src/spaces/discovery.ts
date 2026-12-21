@@ -44,7 +44,7 @@ export interface SessionSelection { file: string | null; sessionId: SessionId | 
 export interface ResolvedSession extends SessionSelection { file: string; sessionId: SessionId; cwd: string }
 export interface SessionManifest { config: HerdrConfig; sessions: SessionSelection[]; unresolved: boolean }
 /** Scan in fixed chunks. A bounded scan only reports names found in the complete suffix. */
-export async function readSessionMetadata(file: string, maxBytes = Infinity): Promise<{ file: string; sessionId: SessionId; name: string | null; cwd: string }> {
+export async function readSessionMetadata(file: string, maxBytes: number = Infinity): Promise<{ file: string; sessionId: SessionId; name: string | null; cwd: string }> {
   const header = await readSessionHeader(file); const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
     const size = (await handle.stat()).size, maxRecord = 1024 * 1024;

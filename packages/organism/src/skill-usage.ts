@@ -308,6 +308,7 @@ export class SkillStore {
       }
     }
     const now = Date.now();
+    this.db.openForWrite?.();
     const related = c.related !== undefined ? JSON.stringify(c.related) : null;
     if (existing === undefined) {
       this.db

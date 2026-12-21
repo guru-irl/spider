@@ -66,6 +66,7 @@ export function stageWrite(
     return { status: "rejected", reason: "duplicate" };
   }
 
+  db.openForWrite?.();
   // 4. DECIDE STAGED vs ACTIVE.
   const cap = opts?.cap ?? DEFAULT_MEMORY_CHAR_CAP;
   const forceStage = input.source === "auto" || input.source === "import" || opts?.autoStage === true;

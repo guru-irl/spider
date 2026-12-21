@@ -37,6 +37,7 @@ export interface WorkerDeps {
   db: Db; // repo: memory, skills, curator state
   worktreeDb: Db; // sessions, runs, tracked events
   globalDb: Db;
+  prepareSession?: () => void;
   project: ProjectInfo;
   getEmbedder: () => Promise<Embedder | null>;
   makeModel: (signal?: AbortSignal, purpose?: "learner" | "skill-curate") => DigestModel | null;
@@ -93,6 +94,7 @@ export class OrganismWorker {
   startSkillReviews(): void {
     if (process.env.PI_SUBAGENT_CHILD === "1" || this.#shuttingDown || this.#reviewTask || !this.#deps.org.enabled) return;
     if (this.#reviewTimer) { clearTimeout(this.#reviewTimer); this.#reviewTimer = undefined; }
+    if (this.#deps.db.raw.memory) return;
     this.#reviewController = new AbortController();
     const deferred: number[] = [];
     this.#reviewTask = runSkillReviewQueue(this.#deps.db, { ...this.#deps.skillReview, signal: this.#reviewController.signal, onDeferred: retryAt => deferred.push(retryAt) })
@@ -117,6 +119,7 @@ export class OrganismWorker {
   /** Restore pending work when a live session starts, including after a restart. */
   startDeferredDrains(): void {
     if (process.env.PI_SUBAGENT_CHILD === "1" || this.#shuttingDown || this.#paused || !this.#deps.org.enabled) return;
+    if (this.#deps.worktreeDb.raw.memory) return;
     const store = new DrainRetryStore(this.#deps.worktreeDb);
     if (store.next()) this.#scheduleDrainRetry(store.outage()?.retryAt ?? Date.now());
   }
@@ -246,11 +249,6 @@ export class OrganismWorker {
     timer.unref();
     let successfulPasses = 0;
     try {
-      retryStore = new DrainRetryStore(worktreeDb);
-      const store = retryStore;
-      const ownsDeferredInput = () => !retryOwner || (
-        store.owns(retryOwner) && (!deferred || store.contains(deferred.bundle))
-      );
       const input = deferred?.bundle ?? drainSession(worktreeDb, sessionId, reason, {
         ...opts,
         readCompletedWork: org.passes.completedWorkMemory ? (id, limit) => {
@@ -265,8 +263,16 @@ export class OrganismWorker {
       };
       if (Object.values(report.inputs).every(n => n === 0)) {
         report.status = "skipped"; report.skipReason = "no-input";
+        suppressReceipt = worktreeDb.raw.memory;
+        if (deferred) retryStore = new DrainRetryStore(worktreeDb);
         return summary;
       }
+      this.#deps.prepareSession?.();
+      retryStore = new DrainRetryStore(worktreeDb);
+      const store = retryStore;
+      const ownsDeferredInput = () => !retryOwner || (
+        store.owns(retryOwner) && (!deferred || store.contains(deferred.bundle))
+      );
       const outage = retryStore.outage();
       if (outage && outage.retryAt > Date.now()) {
         const pending = retryStore.defer(input, required);
@@ -481,6 +487,8 @@ export class OrganismWorker {
     if (!org.enabled && opts?.force !== true) {
       return { toStale: [], toArchived: [], skipped: [], consolidated: false, skipReason: "disabled" };
     }
+    if (opts?.force) db.openForWrite?.();
+    else if (db.raw.memory) return { toStale: [], toArchived: [], skipped: [], consolidated: false, skipReason: "interval" };
     if (opts?.force !== true && !curatorShouldRun(db, ts, curator)) {
       const state = db.prepare("SELECT paused FROM curator_state WHERE scope = 'project'").get() as { paused: number };
       return { toStale: [], toArchived: [], skipped: [], consolidated: false, skipReason: state.paused ? "paused" : "interval" };

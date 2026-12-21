@@ -143,7 +143,7 @@ export function registerHooks(pi: PiLikeAPI, herdrGuard?: HerdrToolGuard, admitt
               try {
                 const sessionId = sessionIdOf(ctx);
                 if (sessionId) {
-                  db = openSessionRunDb(cwdOf(ctx) ?? process.cwd(), sessionId).db;
+                  db = openSessionRunDb(cwdOf(ctx) ?? process.cwd(), sessionId, undefined, "existing").db;
                   appendEvent(db, {
                     sessionId, ts: Date.now(), phase: "after", tool: "memory",
                     description: `memory injection failed: ${String((error as Error)?.message ?? error)}`,
@@ -189,8 +189,12 @@ export function registerHooks(pi: PiLikeAPI, herdrGuard?: HerdrToolGuard, admitt
             } catch { /* a diagnostic must not break session start */ }
           };
           try {
-            db = openSessionRunDb(cwd, sessionId).db;
+            db = openSessionRunDb(cwd, sessionId, undefined, "existing").db;
             globalDb = openGlobal();
+            if (db.raw.memory) {
+              await pollPendingMessages(globalDb, sessionId, pi);
+              return;
+            }
             upsertSession(db, sessionId, ctx, event?.reason ?? null);
 
             // Keep these connection lifetimes through the asynchronous operations,

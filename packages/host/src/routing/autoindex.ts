@@ -5,8 +5,8 @@ export interface AutoIndexOpts {
   indexLargeOutput?: (text: string, source: string) => void;
 }
 
-export function autoIndexOutput(db: Db, text: string, source: string, opts: AutoIndexOpts): boolean {
-  if (!text || text.length < opts.threshold) return false;
+export function autoIndexOutput(db: Db | undefined, text: string, source: string, opts: AutoIndexOpts): boolean {
+  if (!db || !text || text.length < opts.threshold) return false;
   try {
     if (opts.indexLargeOutput) {
       opts.indexLargeOutput(text, source);

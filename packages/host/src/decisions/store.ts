@@ -198,8 +198,10 @@ export function openDecisionStore(db: Db, sessionId: string, now: () => number =
   return {
     readNeeds: () => readSessionNeeds(db, sessionId),
     needsStamp() {
-      needsVersion ??= db.prepare('PRAGMA data_version').pluck();
-      needsChanges ??= db.prepare('SELECT total_changes()').pluck();
+      if (needsVersion?.database !== db.raw || !needsChanges) {
+        needsVersion = db.prepare('PRAGMA data_version').pluck();
+        needsChanges = db.prepare('SELECT total_changes()').pluck();
+      }
       return { source: db.raw, dataVersion: Number(needsVersion.get()), changes: Number(needsChanges.get()) };
     },
     list() {
@@ -207,6 +209,7 @@ export function openDecisionStore(db: Db, sessionId: string, now: () => number =
       return rows.map(fromRow);
     },
     post(fields) {
+      db.openForWrite?.();
       return write(() => {
         const { number, open } = db.prepare(`SELECT COALESCE(max(number), 0) + 1 AS number,
           count(*) FILTER (WHERE state = 'open') AS open FROM decisions WHERE session_id = ?`).get(sessionId) as { number: number; open: number };
@@ -284,6 +287,7 @@ export function openDecisionStore(db: Db, sessionId: string, now: () => number =
     },
     listPullRequests,
     editPullRequests(add, remove) {
+      if (add.length) db.openForWrite?.();
       return write(() => {
         const existing = new Set(listPullRequests().map(row => row.ref.key));
         const additions = new Map(add.map(ref => [ref.key, ref]));

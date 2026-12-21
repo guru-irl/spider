@@ -10,6 +10,7 @@ import { teardownAll } from "../../../subagents/src/coordinators";
 import { resetSharedRegistryForTests } from "../../../subagents/src/child-registry";
 import { UsageAccounting } from "../usage-accounting";
 import spiderExtension from "../extension";
+import { resolveTarget } from "../conversations/target";
 import { controlConfig } from "../control";
 import { windowedHistory } from "./fixtures/windowed-session.js";
 import { testScratchPath } from "./testutil.js";
@@ -40,7 +41,7 @@ function setup(cwd: string, fallback = false, response?: () => Promise<any>, pri
     modelRegistry: { find: () => ({ reasoning: false }), streamSimple: (_model: any, context: any) => ({ result: response ?? (async () => ({ role: "assistant", provider: "fixture", model: "requested", responseModel: "actual", api: "openai-responses", timestamp: 1, stopReason: "stop", usage,
       content: [{ type: "text", text: context.systemPrompt.startsWith("Review a skill candidate.") ? '{"verdict":"new","reason":"reusable"}' : '{"verdict":"new","reason":"durable"}' }] })) }) } };
   spiderExtension(withPiEvents({ registerTool(t: any) { if (t.name === "spider") tool = t; }, registerCommand() {},
-    on(name: string, fn: any) { const list = handlers.get(name) ?? []; list.push(fn); handlers.set(name, list); return () => {}; }, appendEntry() {}, sendMessage() {} } as any), hostUnitPorts);
+    on(name: string, fn: any) { const list = handlers.get(name) ?? []; list.push(fn); handlers.set(name, list); return () => {}; }, appendEntry() {}, sendMessage() {} } as any), { ...hostUnitPorts, decisions: { fetchPullRequest: async () => ({ kind: "open", title: "Test pull request" }) } });
   const emit = async (name: string, event: any = {}) => { for (const fn of handlers.get(name) ?? []) await fn(event, ctx); };
   let stopped = false; const stop = async (reason = "quit") => { if (!stopped) { stopped = true; await emit("session_shutdown", { reason }); } }; stops.push(stop);
   return { session, ctx, emit, stop, execute: (args: any) => tool.execute("fixture", args, undefined, undefined, ctx) };
@@ -62,6 +63,7 @@ const empty = { project: false, repo: false, registrations: [] };
 it.each(["0", "1"])("starts and routes tools without allocating stores (child=%s)", async child => {
   vi.stubEnv("PI_SUBAGENT_CHILD", child);
   const cwd = root(), f = setup(cwd);
+  if (child === "0") Object.assign(f.ctx, { hasUI: true, ui: { setWidget: vi.fn(), notify: vi.fn(), custom: vi.fn() } });
   await f.emit("session_start");
   expect.soft(stores(cwd)).toEqual(empty);
   const call = { toolName: "read", toolCallId: "read-one", input: { path: "example" } };
@@ -71,21 +73,46 @@ it.each(["0", "1"])("starts and routes tools without allocating stores (child=%s
   expect(stores(cwd)).toEqual(empty);
 });
 
+it("shows the first run in the dock mounted before the project store existed", async () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const cwd = root(), f = setup(cwd), setWidget = vi.fn();
+  Object.assign(f.ctx, { hasUI: true, ui: { setWidget, notify: vi.fn(), custom: vi.fn() } });
+  await f.emit("session_start");
+  expect(stores(cwd)).toEqual(empty);
+  let finish!: (result: { exitCode: number; result: string }) => void;
+  const child = new Promise<{ exitCode: number; result: string }>(resolve => { finish = resolve; });
+  fixtureSpawner.mockImplementationOnce(() => ({ wait: () => child, kill() {}, detach() {} }));
+  try {
+    await f.execute({ action: "run", agent: "worker", model: "fixture/requested", task: "fixture", context: "fresh" });
+    expect(setWidget).toHaveBeenCalledWith("spider-agents", expect.any(Function), { placement: "aboveEditor" });
+    expect(stores(cwd)).toEqual({ ...empty, project: true, registrations: [cwd] });
+  } finally {
+    finish({ exitCode: 0, result: "fixture" });
+    await new Promise<void>(resolve => setImmediate(resolve));
+  }
+});
+
 it("treats absent stores as empty through search, list, status and fallback accounting", async () => {
   vi.stubEnv("PI_SUBAGENT_CHILD", "0");
   const cwd = root(), f = setup(cwd);
   await f.emit("session_start");
   expect((await f.execute({ action: "recall" })).details).toEqual([]);
+  const target = join(cwd, "other"); mkdirSync(target);
   for (const args of [
+    { action: "search", query: "absent", cwd: target },
+    { action: "control", command: "memory", sub: "pending" },
+    { action: "control", command: "stats" },
     { action: "search", query: "absent", kinds: ["content", "memory"] },
     { action: "search", query: "absent", kinds: ["ledger"] },
     { action: "skill", op: "list" }, { action: "ask", op: "list" },
     { action: "ledger", op: "list" }, { action: "status", op: "view" }, { action: "status", op: "pr" },
+    { action: "status", op: "preferences" }, { action: "status", op: "history" },
   ]) {
     const reply = await f.execute(args);
     expect(reply.isError, JSON.stringify({ args, reply })).not.toBe(true);
   }
   expect(stores(cwd)).toEqual(empty);
+  expect(stores(target)).toEqual(empty);
 });
 
 it("creates only the project store on first index and leaves registration unchanged on reads", async () => {
@@ -125,6 +152,63 @@ it("activates the parent on the first Ledger write without creating a repo store
   expect(added.isError, JSON.stringify(added)).not.toBe(true);
   expect(JSON.stringify((await f.execute({ action: "ledger", op: "list" })).details)).toContain("Ship");
   expect(stores(cwd)).toEqual({ ...empty, project: true, registrations: [cwd] });
+});
+
+it("registers an existing unlisted store on a write, never on startup or a read", async () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const cwd = root(), f = setup(cwd);
+  openDbAt(join(cwd, ".spider", "project.db"), "project").close();
+  await f.emit("session_start");
+  await f.execute({ action: "search", query: "absent", kinds: ["content"] });
+  expect(stores(cwd)).toEqual({ ...empty, project: true });
+  await f.execute({ action: "index", content: "cobalt", source: "example" });
+  expect(stores(cwd)).toEqual({ ...empty, project: true, registrations: [cwd] });
+});
+
+it("does not allocate project stores for global memory or rejected writes", async () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const cwd = root(), f = setup(cwd);
+  await f.emit("session_start");
+  await f.execute({ ...remember, scope: "global" });
+  expect(JSON.stringify((await f.execute({ action: "recall", scope: "global" })).details)).toContain(remember.content);
+  await f.execute({ ...remember, justification: "" });
+  await f.execute({ action: "ledger", op: "add" });
+  expect(stores(cwd)).toEqual(empty);
+});
+
+it("does not allocate stores for an idle parent with background learning enabled", async () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const cwd = root();
+  controlConfig("set", cwd, "organism.enabled", true);
+  const f = setup(cwd);
+  await f.emit("session_start");
+  expect(stores(cwd)).toEqual(empty);
+  await f.stop();
+  expect(stores(cwd)).toEqual(empty);
+});
+
+it("skips the startup conversation sweep until a repo store exists", async () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const cwd = root(), f = setup(cwd);
+  await f.emit("session_start");
+  const before = resolveTarget(cwd, "sweep")?.open();
+  before?.close();
+  expect(stores(cwd)).toEqual(empty);
+  await f.execute(remember);
+  const after = resolveTarget(cwd, "sweep")?.open();
+  try { expect(after?.raw.name).toBe(join(cwd, ".spider", "repo.db")); }
+  finally { after?.close(); }
+});
+
+it("reads a pull request saved after the decision session mounted on an empty project", async () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const cwd = root(), f = setup(cwd);
+  await f.emit("session_start");
+  const url = "https://github.com/example/project/pull/1";
+  const result = await f.execute({ action: "status", op: "pr", add: [url] });
+  expect(result.isError, JSON.stringify(result)).not.toBe(true);
+  expect(stores(cwd)).toEqual({ ...empty, project: true, registrations: [cwd] });
+  expect((await f.execute({ action: "status", op: "pr" })).content[0].text).toContain("#1 Test pull request");
 });
 
 function usageLookupDb() {

@@ -95,7 +95,9 @@ describe("session-owned run records with an explicit child cwd", () => {
       const f = fixture();
       await f.invoke({ action: "run", cwd: f.repoB, ...options });
       expect(f.rows(f.repoA)).toHaveLength(1);
-      expect(f.rows(f.repoB)).toHaveLength(0);
+      expect(existsSync(join(f.repoB, ".spider", "project.db"))).toBe(false);
+      expect(existsSync(join(f.repoB, ".git", "spider", "repo.db"))).toBe(false);
+      expect(openGlobal().prepare("SELECT project_key FROM projects").pluck().all()).toEqual([f.repoA]);
       expect(f.specs).toHaveLength(1);
       expect(f.specs[0].cwd).toBe(f.repoB);
       expect(f.specs[0].env.PI_SPIDER_DB_PATH).toBe(join(f.repoA, ".spider", "project.db"));

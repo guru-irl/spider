@@ -1,7 +1,7 @@
 import { skillReviewOptions } from "./skill-reviewer";
 import type { ExtensionContext, ModelRegistry } from "@earendil-works/pi-coding-agent";
-import { openGlobal, openProject, openRepo, type Db, type ProjectInfo } from "@spider/db-core";
-import { openSessionRunDb, resolveSessionRunProject } from "./session-run-db";
+import { openGlobal, type Db, type ProjectInfo } from "@spider/db-core";
+import { liveStore, openSessionRunDb, resolveSessionRunProject } from "./session-run-db";
 import { digestHistory, type Embedder } from "@spider/memory";
 import { complete, pick, type UsageSinkFactory } from "@spider/models";
 import { emitLog } from "@spider/subagents";
@@ -119,7 +119,7 @@ export class HostOrganismRuntime {
     if (this.#disposed || !this.admitted()) return; // Keep the receipt in memory when writing is unavailable.
     try {
       const cwd = cwdOf(ctx!) ?? process.cwd();
-      const worktreeDb = openSessionRunDb(cwd, sessionId).db;
+      const worktreeDb = openSessionRunDb(cwd, sessionId, undefined, phase === "startup" ? "existing" : "write").db;
       try {
         worktreeDb.prepare("INSERT OR IGNORE INTO sessions(id,reason,started_at) VALUES (?,?,?)")
           .run(sessionId, "organism-setup-failure", now);
@@ -157,25 +157,22 @@ export class HostOrganismRuntime {
       return existing.actions;
     }
 
-    const worktreeDb = openProject(project.projectKey);
-    if (worktreeDb.raw.name !== project.dbPath) {
-      worktreeDb.close();
-      throw new Error("Project database changed since session resolution");
-    }
-    let db: Db | undefined;
-    let globalDb: Db;
-    try {
-      db = openRepo(project);
-      globalDb = openGlobal();
-    } catch (error) {
-      db?.close();
-      worktreeDb.close();
-      throw error;
-    }
-    // /bind does not emit another session_start. Without this idempotent insert,
-    // proposals land in the new repo but the session summary updates zero rows.
-    worktreeDb.prepare("INSERT OR IGNORE INTO sessions(id,reason,started_at) VALUES (?,?,?)")
-      .run(context.sessionId, "organism", Date.now());
+    const globalDb = openGlobal();
+    const worktreeDb = liveStore(project, "worktree", context.sessionId);
+    let db: Db;
+    try { db = liveStore(project, "repo", context.sessionId); }
+    catch (error) { worktreeDb.close(); globalDb.close(); throw error; }
+    // /bind does not emit another session_start. Keep the session row for
+    // existing stores and defer a new one until there is input to drain.
+    const ensureSession = () => {
+      worktreeDb.prepare("INSERT OR IGNORE INTO sessions(id,reason,started_at) VALUES (?,?,?)")
+        .run(context.sessionId, "organism", Date.now());
+    };
+    if (!worktreeDb.raw.memory) ensureSession();
+    const prepareSession = () => {
+      if (worktreeDb.raw.memory) worktreeDb.openForWrite();
+      ensureSession();
+    };
     // Getters read current settings rather than freezing configuration at extension load.
     const config = () => controlConfig("get", project);
     const entry = {} as RuntimeEntry;
@@ -183,7 +180,7 @@ export class HostOrganismRuntime {
     const thisRuntimeLoadedSkills = () => this.getLoadedSkills?.() ?? [];
     const thisRuntimeUsage = this.usage;
     const deps: WorkerDeps = {
-      db, worktreeDb, globalDb, project, getEmbedder: this.getEmbedder,
+      db, worktreeDb, globalDb, project, prepareSession, getEmbedder: this.getEmbedder,
       onDrainReport: this.onDrainReport,
       get org() { return readOrganismConfig(config()); },
       get curator() { return readCuratorConfig(config()); },

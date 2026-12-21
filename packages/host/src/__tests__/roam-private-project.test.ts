@@ -210,7 +210,11 @@ it("tool dispatch routes an explicit cwd independently of the session placement"
   const check = (args: { action: "recall"; cwd?: string }, expected: string) => {
     expect(SPIDER_PARAMETERS.properties.action.enum).toContain(args.action);
     const context = buildActionCtx({} as never, args, sessionId, launchFolder);
-    try { expect(context.repoDb.raw.name).toBe(expected); }
+    try {
+      expect(context.project.repoDbPath).toBe(expected);
+      if (args.cwd) expect(existsSync(expected)).toBe(false);
+      else expect(context.repoDb.raw.name).toBe(expected);
+    }
     finally { for (const db of [context.repoDb, context.db, context.globalDb]) db.close(); }
   };
   check({ action: "recall", cwd: outside }, join(outside, ".spider", "repo.db"));
@@ -471,7 +475,8 @@ it("uses the child's cwd for tools and memory, even with parent bookkeeping", ()
   finally { childRepo.close(); }
   const ctx = buildActionCtx({} as never, { action: "recall" }, sessionId, outside);
   try {
-    expect.soft(ctx.db.raw.name).toBe(join(outside, ".spider", "project.db"));
+    expect(ctx.project.dbPath).toBe(join(outside, ".spider", "project.db"));
+    expect(existsSync(ctx.project.dbPath)).toBe(false);
     expect.soft(ctx.repoDb.raw.name).toBe(join(outside, ".spider", "repo.db"));
   } finally { for (const db of [ctx.repoDb, ctx.db, ctx.globalDb]) db.close(); }
   expect(hooksAt(outside).prompt()).toContain("Child's own fact");

@@ -9,6 +9,7 @@ import type { LedgerGrant } from "./authority";
 export interface SearchHost {
   current?: () => LedgerGrant | undefined;
   sessionId: string;
+  empty?: boolean;
   session(args: SpiderArgs, callerOnly: boolean, port?: LedgerSearchPort): ReturnType<typeof runSessionSearch>;
   repository(): SearchActionCtx;
 }
@@ -73,18 +74,20 @@ function failure(text: string): ToolResult {
 
 /** Return undefined only for ordinary ranked searches, which keep their array details. */
 export async function executeLedgerSearch(args: SpiderArgs, host: SearchHost): Promise<ToolResult | undefined> {
-  // The ordinary repository path registers its cwd before context validates kinds.
+  // Reject retired kinds before resolving the search target.
   if (Array.isArray(args.kinds) && args.kinds.includes("todo")) return failure("Use the ledger search kind instead.");
   const explicit = args.cursor !== undefined || args.since !== undefined || args.until !== undefined ||
     Array.isArray(args.kinds) && args.kinds.some(kind => kind === "ledger" || kind === "status");
   if (!explicit && (args.kinds !== undefined || args.around)) return;
   try {
     const initial = host.current?.();
-    if (!initial || !host.current || initial.owner.sessionId !== host.sessionId) {
+    if (initial ? !host.current || initial.owner.sessionId !== host.sessionId : !host.empty) {
       return explicit ? failure("Ledger search unavailable.") : undefined;
     }
     if (args.on !== undefined) return failure("Ledger search does not support remote execution.");
-    const ledgerSearch = searchPort(host.current, initial);
+    const ledgerSearch: LedgerSearchPort = initial && host.current ? searchPort(host.current, initial)
+      : request => () => request.cursor !== undefined ? fitReply({ error: "Refresh the original search." })
+        : { content: [{ type: "text", text: "" }], details: { rows: [] } };
     // Never register a cwd or open a writer for a continuation. Even an
     // unrelated catalog write can advance the authority's index revision.
     let preview: SearchActionCtx | undefined;

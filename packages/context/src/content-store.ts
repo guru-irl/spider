@@ -65,6 +65,7 @@ export class ContentStore {
     const source = opts.source ?? opts.path ?? "untitled";
     const hash = createHash("sha256").update(text).digest("hex");
     const chunks = chunkMarkdown(text);
+    this.#db.openForWrite?.();
 
     return this.#db.transaction(() => {
       this.deleteBySource(source); // replace prior chunks for this source

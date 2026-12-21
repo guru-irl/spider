@@ -7,6 +7,7 @@ import type { SkillCandidate } from "./types.js";
 interface QueuedSkill { name: string; category: string | null; body: string; origin: SkillReviewCandidate["origin"]; related: string | null; created_at: number; attempts: number; last_error: string | null }
 interface QueueOptions extends SkillReviewOptions { onDeferred?: (retryAt: number) => void }
 export function enqueueSkillReview(db: Db, candidate: SkillCandidate): boolean {
+  db.openForWrite?.();
   return db.prepare(`INSERT OR IGNORE INTO skill_review_queue(name,category,body,origin,related,created_at) VALUES (?,?,?,'learner',?,?)`)
     .run(candidate.name, candidate.category ?? null, candidate.body, JSON.stringify(candidate.related ?? []), Date.now()).changes > 0;
 }

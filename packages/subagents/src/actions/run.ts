@@ -262,6 +262,7 @@ export function makeRunHandler(overrides: RunDeps = {}): (args: any, ctx: any) =
     const deferred = assigned && (Array.isArray(args.chain) || Array.isArray(args.pipeline));
     const bindLedger = deferred && binder?.forDeferred ? binder.forDeferred()
       : parallelSteps.size > 0 && binder?.forParallel ? binder.forParallel() : binder;
+    ctx.db?.openForWrite?.();
     const store = overrides.makeStore?.(ctx.db) ?? new RunStore(ctx.db, ctx.globalDb, bindLedger);
     const coords =
       overrides.getCoordinators?.(ctx) ??

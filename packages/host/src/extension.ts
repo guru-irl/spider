@@ -94,7 +94,7 @@ import { registerRouting, DEFAULT_ROUTING_CONFIG, type RoutingConfig } from "./r
 import { ContentStore } from "@spider/context";
 import { enqueueEmbed } from "@spider/memory";
 import * as models from "@spider/models";
-import { resolveProject, openGlobal, openGlobalReadOnly, openProject, openRepo, openRepoReadOnly, openProjectReadOnly, paths, readRoamMachineRole, SCHEMA_VERSION, type Db, type ProjectInfo } from "@spider/db-core";
+import { resolveProject, openGlobal, openGlobalReadOnly, openEmptyStore, openExistingStore, openRepoReadOnly, openProjectReadOnly, paths, readRoamMachineRole, SCHEMA_VERSION, type Db, type ProjectInfo } from "@spider/db-core";
 import { readLocalStorePlacement } from "@spider/db-core/roam/store-links";
 import {
   reviewedWrite, recall, listPending, approvePending, rejectPending, forgetMemory,
@@ -125,7 +125,7 @@ import { runUpstreamWatch, type UpstreamWatchReport, markReviewed, prepareManage
 import { execFile } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
 import * as path from "node:path";
-import { openSessionHistoryDb, openSessionRunDb, resolveSessionRunProject, sessionStateProject } from "./session-run-db";
+import { liveStore, openSessionHistoryDb, openSessionRunDb, resolveSessionRunProject, sessionStateProject } from "./session-run-db";
 import { registerIntro } from "./intro/index.js";
 export { openSessionRunDb } from "./session-run-db";
 import { mountAgentsUI, registerDockItems } from "./agents/mount";
@@ -768,7 +768,7 @@ async function handleControl(args: SpiderArgs, ctx?: DoctorActionCtx, doctorSnap
                   : `${last.status}${last.skipReason ? ` (${last.skipReason})` : ""}`
                 : "waiting for compaction or shutdown; no verified drain recorded")
             : "disabled";
-          const version = ctx.repoDb ? Number(ctx.repoDb.pragma("user_version")) : undefined;
+          const version = ctx.repoDb && !ctx.repoDb.raw.memory ? Number(ctx.repoDb.pragma("user_version")) : undefined;
           if (version !== undefined && version < SCHEMA_VERSION) {
             report.ok = false;
             report.lines.push(`- repo DB schema v${version} < v${SCHEMA_VERSION}; run spider control migrate with apply=true`);
@@ -1062,9 +1062,8 @@ export function buildActionCtx(
   const rawCwd = String((args as { cwd?: unknown }).cwd ?? ctxCwd ?? process.cwd());
   // If args.cwd is provided, it's an explicit user-specified path; otherwise honor bindings
   const explicitCwd = !!(args as { cwd?: unknown }).cwd;
-  const mode = readOnlyRepo ? "read-only" : "register";
-  const project = args.action === "ask" || args.action === "status" ? resolveDecisionProject(rawCwd, sessionId, mode)
-    : resolveProject(rawCwd, { sessionId, explicitCwd: explicitCwd || process.env.PI_SUBAGENT_CHILD === "1", mode });
+  const project = args.action === "ask" || args.action === "status" ? resolveDecisionProject(rawCwd, sessionId)
+    : resolveProject(rawCwd, { sessionId, explicitCwd: explicitCwd || process.env.PI_SUBAGENT_CHILD === "1", mode: "read-only" });
   // resolveProject may have selected a different worktree than rawCwd (a session binding
   // pointing at another tree entirely). An explicit args.cwd is always honored verbatim.
   // Otherwise: if rawCwd is still inside the selected WORKTREE (including nested
@@ -1100,7 +1099,7 @@ export function buildActionCtx(
   // Keep `project`, `cwd`, repoDb and modelDefaults tied to the target as before.
   const runRecordAction = args.action === "run" || args.action === "kill" || args.action === "message";
   // With no explicit override, this resolution also identifies the session-owned DB.
-  const sessionRun = runRecordAction ? openSessionRunDb(ctxCwd ?? process.cwd(), sessionId, !explicitCwd ? project : undefined) : undefined;
+  const sessionRun = runRecordAction ? openSessionRunDb(ctxCwd ?? process.cwd(), sessionId, !explicitCwd ? project : undefined, "deferred") : undefined;
   let runScratchProject: ProjectInfo | string | undefined;
   if (args.action === "run" && sessionRun) {
     try {
@@ -1124,8 +1123,11 @@ export function buildActionCtx(
       throw new DecisionDatabaseError(DECISION_DB_UNAVAILABLE, { cause: error });
     }
   }
-  const worktreeDb = sessionRun?.db ?? open(() => readOnlyRepo ? openProjectReadOnly(project) : openProject(project.projectKey));
-  const repoDb = open(() => readOnlyRepo ? openRepoReadOnly(project) : openRepo(project));
+  const owner = explicitCwd || process.env.PI_SUBAGENT_CHILD === "1" ? undefined : sessionId;
+  const worktreeDb = sessionRun?.db ?? open(() => readOnlyRepo ? openProjectReadOnly(project)
+    : args.action === "search" ? openExistingStore(project, "worktree") ?? openEmptyStore("worktree")
+    : liveStore(project, "worktree", owner));
+  const repoDb = open(() => readOnlyRepo ? openRepoReadOnly(project) : liveStore(project, "repo", owner));
   // Resolved once per dispatch so packages/subagents/src/actions/run.ts (which cannot
   // import @spider/host to read config itself) can apply the models.defaults[<role>]
   // precedence without ever touching the config file directly.
@@ -1507,12 +1509,14 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
   const embeddings = new HostEmbeddingRuntime(() => currentContext, resolveEmbedder, { admitted: ordinaryWorkAllowed, enabled: project => embeddingDrainEnabled(project.stateRoot) });
   const dockItems = registerDockItems(pi as unknown as ExtensionAPI);
   const routingDbs = new Map<string, Db>();
-  const routingProject = (mode: "register" | "read-only" = "read-only") =>
-    resolveSessionRunProject(cwdOf(currentContext) ?? process.cwd(), sessionIdOf(currentContext), mode);
+  const routingProject = () => resolveSessionRunProject(cwdOf(currentContext) ?? process.cwd(), sessionIdOf(currentContext));
   const routingDb = () => {
-    const project = routingProject("register");
+    const project = routingProject();
     let db = routingDbs.get(project.dbPath);
-    if (!db) { db = openProject(project.projectKey); routingDbs.set(project.dbPath, db); }
+    if (!db) {
+      db = openExistingStore(project, "worktree");
+      if (db) routingDbs.set(project.dbPath, db);
+    }
     return db;
   };
   // control is owned by the host from Phase 0; ctx is threaded for memory routing.
@@ -1677,11 +1681,8 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
     if (process.env.PI_SUBAGENT_CHILD === "1" && ["distill", "approve", "reject"].includes(String(args.op))) {
       return { error: "organism is disabled in subagent sessions" };
     }
-    if (process.env.PI_SUBAGENT_CHILD === "1" || args.op === "add") {
-      return skillAction({ db: ctx.repoDb, project: ctx.project,
-        skillReview: skillReviewOptions(ctx.project, ctx.modelRegistry, ctx.signal, piLoadedSkills(ctx.pi), ctx.usage) }, args as SkillActionArgs);
-    }
-    return skillAction(buildOrganismDeps(ctx), args as SkillActionArgs);
+    return skillAction({ db: ctx.repoDb, project: ctx.project,
+      skillReview: skillReviewOptions(ctx.project, ctx.modelRegistry, ctx.signal, piLoadedSkills(ctx.pi), ctx.usage) }, args as SkillActionArgs);
   });
   registerSlashCommands(pi as any, {
     run: (a, ctx) =>
@@ -1827,7 +1828,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
       if (args?.action === "control" && args.command === "move-self")
         return toToolResult(await requestSelfMove(args, ctx as ExtensionContext, signal instanceof AbortSignal ? signal : undefined));
       if (!ordinaryWorkAllowed()) throw new Error("Session ownership is not available; run /spider roam doctor.");
-      // Callers can bypass Pi validation. Even building a dispatch context registers a project.
+      // Callers can bypass Pi validation. Reject retired actions before resolving paths.
       const rawAction = args?.action;
       const action = String(rawAction ?? "");
       if (action === "todo") {
@@ -1841,8 +1842,12 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
           throw new Error("source mode 'todos-db' not yet implemented");
         }
       }
+      if (!(signal instanceof AbortSignal && signal.aborted) && (action === "search" || action === "ledger" || (action === "status" && args.op !== "pr"))) {
+        await ledger?.prepare(ctx, args, toolCallId);
+      }
       if (action === "search") {
         const page = await executeLedgerSearch(args, {
+          empty: ledger?.empty(ctx),
           current: ports.ledgerCurrent ?? (() => ledger?.matches(ctx) ? ledger.current() : undefined),
           get sessionId() { return sessionIdOf(ctx); },
           session: (params, callerOnly, port) => readSessionSearch(params, ctx, callerOnly, port),
@@ -1887,7 +1892,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
       // Ledger already budgets the complete Pi reply. Do not resolve an action
       // cwd, normalize the reply again, or append fallback usage to this page.
       if (action === "ledger") {
-        if (!ledger?.matches(ctx)) return executeLedger({ authorize: () => undefined }, args, toolCallId, abortSignal);
+        if (!ledger?.matches(ctx)) return executeLedger({ authorize: () => undefined, emptySessionId: ledger?.empty(ctx) ? sessionIdOf(ctx) : undefined }, args, toolCallId, abortSignal);
         const caller = ctx as ExtensionContext;
         accounting.activate(caller);
         return executeLedger({ authorize: ledger.current, project: ledger.project,
@@ -1929,7 +1934,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
       if (!(action === "search" && callerRunScope(args)) && action !== "loop" && action !== "schedule" && !(action === "control" && ["doctor", "migrate"].includes(String(args.command))) && sessionId && process.env.PI_SUBAGENT_CHILD !== "1") {
         try {
           const { db } = openSessionRunDb(cwdOf(ctx) ?? process.cwd(), sessionId,
-            sessionProject && existsSync(sessionProject.projectKey) ? sessionProject : undefined);
+            sessionProject && existsSync(sessionProject.projectKey) ? sessionProject : undefined, "existing");
           try {
             const usage = accounting.takeFallback(db, sessionId);
             if (usage) return { ...result, usage };
@@ -2047,7 +2052,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
     embeddings.start();
     if (currentSessionId && process.env.PI_SUBAGENT_CHILD !== "1") {
       try {
-        const { db } = openSessionRunDb(cwdOf(ctx) ?? process.cwd(), currentSessionId);
+        const { db } = openSessionRunDb(cwdOf(ctx) ?? process.cwd(), currentSessionId, undefined, "existing");
         try { accounting.restore(db, currentSessionId); } finally { db.close(); }
       } catch { /* usage restoration is best effort, even when the project DB is broken */ }
     }
@@ -2063,7 +2068,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
       if (!ordinaryWorkAllowed() || !ctx?.hasUI || typeof ctx.ui?.setWidget !== "function" || process.env.PI_SUBAGENT_CHILD === "1") return undefined;
       const cwd = cwdOf(ctx) ?? process.cwd();
       const sessionId = sessionIdOf(ctx) || currentSessionId;
-      const { db, project } = openSessionRunDb(cwd, sessionId);
+      const { db, project } = openSessionRunDb(cwd, sessionId, undefined, "deferred");
       disposeAgentsUI = mountAgentsUI(pi as any, ctx as any, {
         db,
         project,
@@ -2121,7 +2126,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
       getSessionId: () => sessionIdOf(currentContext) || currentSessionId,
       getCwd: () => { const project = routingProject(); return project.storage === "private" ? project.cwd : project.realPath; },
       get config() { return readRoutingConfig(routingProject()); },
-      indexLargeOutput: (text, source) => makeIndexer(routingDb())(text, source),
+      indexLargeOutput: (text, source) => { const db = routingDb(); if (db) makeIndexer(db)(text, source); },
       admitted: ordinaryWorkAllowed,
       async runRemoteFile(on, request, signal) {
         return herdr?.remoteFile?.(on, request, signal) ?? fileToolError(on, request, HERDR_NOTICES.remoteDisabled.text);

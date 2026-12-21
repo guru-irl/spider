@@ -1,7 +1,8 @@
 // packages/db-core/src/registry.ts
 import { accessSync, constants, existsSync, lstatSync, mkdirSync, realpathSync, statSync, type Stats } from "node:fs";
 import { join, dirname, isAbsolute, resolve } from "node:path";
-import { openDb, openDbReadOnly, assertTestDbPath, type Db } from "./db";
+import { openDb, openMemoryDb, openDbReadOnly, assertTestDbPath, type Db } from "./db";
+import { REPO_SCHEMA, WORKTREE_SCHEMA_V15 } from "./schema";
 import { migrate, SCHEMA_VERSION } from "./migrate";
 import { discoverGit } from "./native-paths";
 import { paths, type Scope } from "./paths";
@@ -217,17 +218,22 @@ function assertNativeStoresUnfenced(catalog: Db | undefined, options: StoreOpenO
   }
 }
 
-function openWithCatalogFence(scope: "worktree" | "repo", locate: (catalog?: Db) => StoreLocator, options: StoreOpenOptions = {}): Db {
+type Locate = (catalog?: Db) => StoreLocator;
+function openWithCatalogFence(scope: "worktree" | "repo", locate: Locate, options?: StoreOpenOptions): Db;
+function openWithCatalogFence(scope: "worktree" | "repo", locate: Locate, options: StoreOpenOptions, existingOnly: true): Db | undefined;
+function openWithCatalogFence(scope: "worktree" | "repo", locate: Locate, options: StoreOpenOptions = {}, existingOnly = false): Db | undefined {
   const native = readCatalog(catalog => {
     const { file, link } = locate(catalog);
+    if (existingOnly && !link && !lstatSync(file, { throwIfNoEntry: false })) return null;
     const linkedCatalog = catalog !== undefined && hasStoreLinkSchema(catalog);
     // Open an existing unlinked file in the read snapshot without taking a
     // writer lock. Fence creation once the catalog can publish associations.
     if (link || (linkedCatalog && !existsSync(file))) return undefined;
     assertNativeStoresUnfenced(catalog, options, file);
-    return openUnmigratedDbAt(file, { fileMustExist: linkedCatalog, busyTimeoutMs: options.busyTimeoutMs,
+    return openUnmigratedDbAt(file, { fileMustExist: existingOnly || linkedCatalog, busyTimeoutMs: options.busyTimeoutMs,
       checkpointOnClose: options.busyTimeoutMs === undefined ? undefined : false });
   }, options);
+  if (native === null) return;
   if (native) return migrateOpened(native, scope, options);
   const path = globalDbPath();
   const identity = statSync(path);
@@ -243,7 +249,7 @@ function openWithCatalogFence(scope: "worktree" | "repo", locate: (catalog?: Db)
       if (!link) assertNativeStoresUnfenced(catalog, options, file);
       return link ? openLinkedStore(catalog, link, file => openDb(file, { fileMustExist: true, maxCoreSchemaVersion: SCHEMA_VERSION,
         busyTimeoutMs: options.busyTimeoutMs, checkpointOnClose: options.busyTimeoutMs === undefined ? undefined : false }))
-        : openUnmigratedDbAt(file, { busyTimeoutMs: options.busyTimeoutMs,
+        : openUnmigratedDbAt(file, { fileMustExist: existingOnly, busyTimeoutMs: options.busyTimeoutMs,
           checkpointOnClose: options.busyTimeoutMs === undefined ? undefined : false });
     });
   }
@@ -530,6 +536,61 @@ export function resolveRegisteredProject(catalog: Db, row: {
     if (isPrivateStorePath(catalog, row.dbPath)) throw new StoreProofError("Missing folder association for the registered private store link");
     return { ...resolved.info, dbPath: row.dbPath };
   }).deferred();
+}
+
+/** Open an already selected store for work such as reaping runs or marking
+ * usage. Neither registration nor file creation is part of this operation.
+ * Check for absence first, then require the file at SQLite open as well. */
+export function openExistingStore(project: ProjectInfo, scope: "worktree" | "repo"): Db | undefined {
+  const file = scope === "worktree" ? project.dbPath : project.repoDbPath;
+  return withGitDiscovery(discover => openWithCatalogFence(scope, catalog => {
+    if (scope === "repo") {
+      const target = repoLocator(catalog, project, discover);
+      if (!target) throw new StoreProofError("Missing repo store");
+      return target;
+    }
+    if (!project.storeKeys) {
+      if (catalog && isPrivateStorePath(catalog, file)) throw new StoreProofError("Missing project store link");
+      return { file };
+    }
+    const link = catalog && readStoreLink(catalog, project.storeKeys.worktree);
+    if (!link || link.file !== file || link.storage !== project.storage) throw new StoreProofError("Project database changed since project resolution");
+    return { file, link };
+  }, {}, true));
+}
+
+/** Only a durable write registers the selected project and auto-binds a
+ * native session. Recheck the selection inside the registration transaction:
+ * a binding may have changed while a caller was preparing a write. */
+export function openForWrite(project: ProjectInfo, scope: "worktree" | "repo", sessionId?: string, existing?: Db): Db {
+  if (existing && (existing.raw.readonly || existing.raw.name !== (scope === "worktree" ? project.dbPath : project.repoDbPath))) {
+    throw new StoreProofError("Unexpected store for write");
+  }
+  const catalog = openGlobal();
+  withGitDiscovery(discover => catalog.withRetry(() => catalog.raw.transaction(() => {
+    const selected = selectSessionProject(catalog, sessionId ? project.cwd : project.realPath, sessionId, undefined, discover, true);
+    if (selected.projectKey !== project.projectKey || selected.dbPath !== project.dbPath || selected.repoDbPath !== project.repoDbPath ||
+        selected.storeKeys?.worktree !== project.storeKeys?.worktree || selected.storeKeys?.repo !== project.storeKeys?.repo) {
+      throw new StoreProofError("Project changed since resolution");
+    }
+  }).deferred()));
+  if (existing) return existing;
+  if (scope === "repo") return openRepo(project);
+  const db = openProject(project.projectKey);
+  if (db.raw.name === project.dbPath) return db;
+  db.close();
+  throw new StoreProofError("Project database changed since session resolution");
+}
+
+/** A private empty schema lets ordinary queries keep their exact result
+ * shapes when the project has never been written. No file or registry row. */
+export function openEmptyStore(scope: "worktree" | "repo"): Db {
+  const db = openMemoryDb();
+  try {
+    db.exec(scope === "worktree" ? WORKTREE_SCHEMA_V15 : REPO_SCHEMA);
+    db.pragma("query_only = ON");
+    return db;
+  } catch (error) { db.close(); throw error; }
 }
 
 /** An existing project snapshot. A linked file is re-proved at open. */

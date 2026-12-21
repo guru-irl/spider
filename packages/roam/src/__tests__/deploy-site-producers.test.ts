@@ -144,7 +144,12 @@ test.for(['hub','box'] as const)('draft and snapshot pin the v14 %s without a ne
   expect(draft.native.tree).toBe(tree);
   expect(draft.native.files.map(f=>f.relPath)).toEqual(paths);
   expect(draft.legacy).toMatchObject({version:'1.2.3',nodeVersion:'v22.19.0',entrySha256:base.activeSha256,nodeSha256:base.nodeSha256});
-  const {pin}=await producers.observeInstalled(site,base,run);
+  const {pin,inspection}=await producers.observeInstalled(site,base,run);
+  const runner=vi.spyOn(producers,'pinnedNodeVersionRunner').mockReturnValue(run);
+  ctx.onTestFinished(()=>runner.mockRestore());
+  const snapshot={...base,loader:f.loader,loaderSha256:sha(readFileSync(f.loader)),activeBuild:fixtureBuild.join('\n'),staticInspection:inspection};
+  await expect(inspectLegacyInstall(site,pin,snapshot,'00000000-0000-4000-8000-000000000001')).resolves.toMatchObject({
+    legacyTree:{treeSha256:draft.legacy!.treeSha256,build:fixtureBuild[0].slice('SPIDER_BUILD_ID='.length)}});
   expect(pin).toMatchObject({packageDir:installed,treeSha256:draft.legacy!.treeSha256});
   expect(pin).not.toHaveProperty('publishedSha256');
   if(role==='hub'){

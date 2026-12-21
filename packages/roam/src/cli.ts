@@ -72,7 +72,7 @@ const HELP = `Usage: spider <command>
   spider roam preflight --request <file>
   spider roam maintenance pause|resume --run <uuid> --record <file>
   spider roam maintenance status --run <uuid>
-  spider roam deploy-policy draft --machine <id> --out <absolute path>
+  spider roam deploy-policy draft --machine <id> --out <absolute path> [--restarter-unit <name>]...
   spider roam deploy --approve <tarball> [--decision D<number>]
     [--migration ledger-v15 --mode trial|apply <migration scope flags>]
   spider roam deploy --release <tarball> [--migration ledger-v15 [--trial] <migration scope flags>]

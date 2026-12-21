@@ -2032,6 +2032,89 @@ it.each(
   await expect(retireStores({...f,holders:port})).rejects.toThrow('store-held');
 });
 
+function deniedLinuxRetireFixture() {
+  const f = fixture('stub-store'), proc = join(f.root, 'fake-proc'), defs = join(f.root, 'login.defs');
+  mkdirSync(proc); writeFileSync(join(proc, 'mounts'), 'proc /proc proc rw,relatime 0 0\n');
+  writeFileSync(join(proc, 'locks'), ''); writeFileSync(defs, 'UID_MIN 1000\n');
+  const denied = new Set<string>(), uid = process.getuid!(), originalLink = fs.readlinkSync, originalDir = fs.readdirSync;
+  vi.spyOn(fs, 'readlinkSync').mockImplementation(((file: fs.PathLike, ...args: unknown[]) => {
+    if (denied.has(String(file))) throw Object.assign(new Error('denied'), { code: 'EACCES' });
+    return Reflect.apply(originalLink, fs, [file, ...args]);
+  }) as typeof fs.readlinkSync);
+  vi.spyOn(fs, 'readdirSync').mockImplementation(((file: fs.PathLike, ...args: unknown[]) => {
+    if (denied.has(String(file))) throw Object.assign(new Error('denied'), { code: 'EACCES' });
+    return Reflect.apply(originalDir, fs, [file, ...args]);
+  }) as typeof fs.readdirSync);
+  syncBuiltinESMExports(); onTestFinished(() => { vi.restoreAllMocks(); syncBuiltinESMExports(); });
+  const addProcess = (pid: number, argv: string[] | null, options: { uid?: number; cwd?: boolean; fd?: boolean; held?: string } = {}) => {
+    const dir = join(proc, String(pid)), account = options.uid ?? uid;
+    mkdirSync(join(dir, 'fd'), { recursive: true });
+    writeFileSync(join(dir, 'stat'), `${pid} (fixture) S 1 1\n`);
+    writeFileSync(join(dir, 'status'), `Uid:\t${account}\t${account}\t${account}\t${account}\n`);
+    if (argv) writeFileSync(join(dir, 'cmdline'), `${argv.join('\0')}\0`);
+    symlinkSync(f.anchor, join(dir, 'cwd'));
+    if (options.held) symlinkSync(options.held, join(dir, 'fd', '3'));
+    if (options.cwd) denied.add(join(dir, 'cwd'));
+    if (options.fd) denied.add(join(dir, 'fd'));
+  };
+  const lock = (file: string, pid: number) => {
+    const { dev, ino } = statSync(file, { bigint: true });
+    const major = ((dev >> 8n) & 0xfffn) | ((dev >> 32n) & 0xfffff000n);
+    const minor = (dev & 0xffn) | ((dev >> 12n) & 0xffffff00n);
+    writeFileSync(join(proc, 'locks'), `1: POSIX ADVISORY READ ${pid} ${major.toString(16)}:${minor.toString(16)}:${ino} 0 EOF\n`);
+  };
+  const port = createRetireHolderPort({
+    scan: async (_candidates, _dbPaths, ids = [], locations = []) => linuxRetireScan(proc, ids, locations, defs),
+    holders: paths => productionHolders(paths, { platform: 'linux', procRoot: proc, loginDefs: defs }),
+    probe: async () => 'live', birth: async () => 'birth',
+  });
+  return { f, proc, addProcess, lock, port };
+}
+
+it.each(['cwd', 'fd'] as const)('allows an inaccessible same-uid non-Pi %s when no selected file is locked', async kind => {
+  const { f, addProcess, port } = deniedLinuxRetireFixture();
+  addProcess(101, ['/usr/bin/systemd', '--user'], { [kind]: true });
+  await expect(retireStores({ ...f, holders: port })).resolves.toMatchObject({ entries: [expect.objectContaining({ kind: 'stub-store' })] });
+});
+
+it('holds an inaccessible same-uid non-Pi process with a selected sidecar lock', async () => {
+  const { f, addProcess, lock, port } = deniedLinuxRetireFixture();
+  const shm = `${f.dbPath}-shm`; writeFileSync(shm, 'sidecar');
+  addProcess(101, ['/usr/bin/systemd', '--user'], { cwd: true, fd: true }); lock(shm, 101);
+  await expect(retireStores({ ...f, holders: port })).rejects.toThrow('store-held');
+});
+
+it.each(([
+  ['Pi', ['/usr/bin/node', '/opt/pi/bin/pi.js']],
+  ['Spider', ['/usr/bin/node', '/opt/spider/dist/roam/cli.mjs']],
+  ['deploy worker', ['/usr/bin/node', '/opt/deploy-site-worker.mjs']],
+  ['unreadable command', null],
+] as const).flatMap(([label, argv]) => (['cwd', 'fd'] as const).map(kind => ({ label, argv, kind }))))
+('holds an inaccessible same-uid $label process with denied $kind as unknown', async ({ argv, kind }) => {
+  const { f, addProcess, port } = deniedLinuxRetireFixture();
+  addProcess(101, argv ? [...argv] : null, { [kind]: true });
+  await expect(retireStores({ ...f, holders: port })).rejects.toThrow('holder-unknown');
+});
+
+it('reports a definite store holder before an inaccessible Pi process', async () => {
+  const { f, addProcess, port } = deniedLinuxRetireFixture();
+  addProcess(101, ['/usr/bin/node', '/opt/pi/bin/pi.js'], { cwd: true, fd: true });
+  addProcess(202, ['/usr/bin/node', 'holder.js'], { held: f.dbPath });
+  await expect(retireStores({ ...f, holders: port })).rejects.toThrow('store-held');
+});
+
+it('skips an inaccessible trusted system account', async () => {
+  const { f, addProcess, port } = deniedLinuxRetireFixture();
+  addProcess(101, null, { uid: 0, cwd: true, fd: true });
+  await expect(retireStores({ ...f, holders: port })).resolves.toMatchObject({ entries: [expect.objectContaining({ kind: 'stub-store' })] });
+});
+
+it('holds an inaccessible other-human process even when its command is not Pi', async () => {
+  const { f, addProcess, port } = deniedLinuxRetireFixture();
+  addProcess(101, ['/usr/bin/systemd', '--user'], { uid: 60000, cwd: true, fd: true });
+  await expect(retireStores({ ...f, holders: port })).rejects.toThrow('holder-unknown');
+});
+
 it.skipIf(process.platform !== "darwin")("runs the real holder adapter for an unrelated synthetic candidate", async () => {
   const previousRoot = process.env.SPIDER_GLOBAL_ROOT!, previousTmp = process.env.TMPDIR;
   const testTmp = mkdtempSync(join(previousRoot, "real-holder-"));

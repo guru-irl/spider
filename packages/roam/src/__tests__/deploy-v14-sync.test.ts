@@ -1,3 +1,4 @@
+import {provisionSyncHelper} from '../deploy-sync-provision';
 import Database from "better-sqlite3";
 import { getLoadablePath } from "sqlite-vec";
 import nodeFs from "node:fs";
@@ -594,4 +595,34 @@ it("holds an unrelated table's sequence drift", async () => {
   expect(result.ok).toBe(false);
   expect(result.tables.find((table: { name: string }) => table.name === "sqlite_sequence/private_state"))
     .toMatchObject({ allowed: false, changed: true });
+});
+
+it('provisions a native helper from the approved inventory and refuses a changed closure',async()=>{
+  const {source,out,revision,root}=sourceFixture(14,false,'normal',[PEER],true);
+  const nodePath=nodeFs.realpathSync(process.execPath),platform=process.platform as 'darwin'|'linux',arch=process.arch as 'arm64'|'x64';
+  const file=`v14-${createHash('sha256').update(JSON.stringify([platform,arch,nodePath])).digest('hex')}.mjs`;
+  const loader=join(out,'..',file),sha256=await buildV14Sync(source,loader,revision);
+  const pin={sha256,platform,arch,nodePath},pins={[HUB]:pin,[PEER]:pin};
+  const target=join(root,'release');mkdirSync(target,{mode:0o700});
+  const closure=`${loader}.closure`;
+  mkdirSync(join(target,`${file}.closure`),{mode:0o700});
+  copyFileSync(loader,join(target,file));
+  for(const path of nodeFs.readdirSync(closure,{recursive:true,encoding:'utf8'})){
+    const dest=join(target,`${file}.closure`,...path.split('/').map(part=>part==='node_modules'?'_native_modules':part));
+    if(nodeFs.lstatSync(join(closure,path)).isDirectory())mkdirSync(dest,{recursive:true,mode:0o700});
+    else copyFileSync(join(closure,path),dest);
+  }
+  const index=Buffer.from(JSON.stringify({v:1,source:{revision,treeSha256:'a'.repeat(64)},helpers:[{...pin,nodeSha256:fixtureNode.sha256,file,size:nodeFs.statSync(loader).size}]}));
+  writeFileSync(join(target,'v14-helpers.json'),index,{mode:0o600});
+  const paths=nodeFs.readdirSync(target,{recursive:true,encoding:'utf8'}).filter(path=>nodeFs.lstatSync(join(target,path)).isFile());
+  expect(paths.every(path=>!path.split('/').includes('node_modules'))).toBe(true);
+  const manifest=Buffer.from(JSON.stringify({entries:paths.map(path=>{
+    const data=readFileSync(join(target,path));return {path,size:data.length,sha256:createHash('sha256').update(data).digest('hex')};
+  })}));
+  const expected=createHash('sha256').update(manifest).digest('hex');
+  const provision=()=>provisionSyncHelper(root,target,HUB,[HUB,PEER],pins,manifest,expected,createHash('sha256').update(index).digest('hex'));
+  const local=provision();expect(provision()).toBe(local);
+  expect(typeof (await import(pathToFileURL(local).href)).runV14Sync).toBe('function');
+  writeFileSync(join(target,paths.find(p=>p.endsWith('core.mjs'))!),'changed');
+  expect(provision).toThrow('sync-helper');
 });

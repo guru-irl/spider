@@ -1,3 +1,4 @@
+import {hubServices,type ServiceBarrier} from './deploy-hub-services';
 import {publicationPins} from './deploy-publication-pins';
 import {spentApply} from './deploy-apply-decision';
 import {workerEvidence,workerPorts} from './deploy-worker-evidence';
@@ -30,7 +31,7 @@ import type {DeployOperation} from './deploy-approve';
 export type HubJoin={
   apply?:{
     pins?(owner:OwnerDeployment,machine:Machine):Promise<Omit<SitePins,'stage'|'priorGeneration'|'preflight'>>;
-    conversion(owner:OwnerDeployment,trial:TrialHeader&ComposedTrial,channel:HubChannel):Promise<Omit<import('./deploy-ledger-conversion').ConversionIO,'observe'|'verifyBackupSet'|'verifyRetired'|'sealed'|'contain'|'ready'> & {ready:Omit<import('./deploy-ledger').ReadyPorts,'activateLoaders'>}>;
+    conversion(owner:OwnerDeployment,trial:TrialHeader&ComposedTrial,channel:HubChannel):Promise<Omit<import('./deploy-ledger-conversion').ConversionIO,'observe'|'verifyBackupSet'|'verifyRetired'|'sealed'|'contain'|'ready'> & {ready:Omit<import('./deploy-ledger').ReadyPorts,keyof ServiceBarrier>}>;
   };
   /** Each new worker process independently opens its enrolled local authority. */
   site(site:Site,run:string):Omit<SiteBindings,'ports'>;
@@ -186,14 +187,15 @@ export function hubOwner(root:string,ports:HubJoin):TrialOwnerIO {
       };
       const io=spec.cut.mode==='apply' && ports.apply?await ports.apply.conversion(owner,trial,connected):undefined;
       const hub=owner.sites.get(spec.hub)!.ctx.site;
+      const restricted=hubServices(hub,trial.record,connected);
       const conversion=io && {...io,...physicalScan(trial.record,connected),contain:containConversion(()=>trial.record.read(),connected),
-        sealed:conversionSeal(hub,connected,()=>trial.record.read()),ready:{...io.ready,
-        async activateLoaders(){await connected.activateLoaders(await trial.record.read());}}};
+        sealed:conversionSeal(hub,connected,()=>trial.record.read()),ready:{...io.ready,...restricted.ready}};
       const preparation=hubPreparation(hub,connected,owner.retained.scope,()=>trial.record.read());
       return {services,conversion,plugin:{...plugin,preparation:{...preparation,inputDocument:trialInputDocument(preparation.inputDocument)},
         delivery:physicalDelivery(connected,spec,hub,owner.retained.scope.cohort,()=>trial.record.read())},site(member){
         const approved=pins.get(member.ctx.site.machine);requireHub(approved,'pins-missing');
-        return {pins:approved,adapters:plugin.adapters(member)};
+        const adapters=plugin.adapters(member);
+        return {pins:approved,adapters:spec.cut.mode==='apply'?{...adapters,serviceInputs:restricted.inputs}:adapters};
       }};
     },
   };

@@ -1,3 +1,4 @@
+import {workerPublicationStage} from '../deploy-publication-pins';
 import {retainedSite} from '../deploy-site-record';
 import {publicationInputs,retainPublication} from '../deploy-publication-inputs';
 import {readTerminalLaunch,saveTerminalLaunch} from '../deploy-terminal-record';
@@ -1160,4 +1161,23 @@ it('reopens exact immutable publication inputs on the worker without the hub arc
   writeFileSync(file('platforms'),'{}');
   await expect(retainPublication(record)).rejects.toThrow('publication-input-conflict');
   expect(readFileSync(file('platforms'),'utf8')).toBe('{}');
+});
+
+it('reopens the approved worker tree and the stage actor Node result, never a bootstrap input in its place',async()=>{
+  const {site,head,ports,spec,write}=await fixture('paused','apply');
+  const record=await retainedSite(site,run,{expectedHead:head,ports},'work','apply');
+  const {action}=spec.bootstrap[site.machine],inspection=record.snapshot.staticInspection;
+  const node={path:inspection.node,sha256:inspection.nodeSha256};
+  const tree=Buffer.from(site.machine);
+  const file=(slot:string,name:string)=>artifactPath(site,run,action,slot,name);
+  write(file('in','tree.json'),tree);
+  write(file('in','node.json'),node);
+  expect(()=>workerPublicationStage(record)).toThrow();
+  write(file('act','node.json'),node);
+  expect(workerPublicationStage(record)).toEqual({node,archiveSha256:spec.archiveSha256,workerSha256:spec.workers[site.machine],
+    manifest:{from:spec.bootstrap[site.machine],artifact:{name:'tree.json',sha256:sha(tree),bytes:tree.length}}});
+  write(file('act','node.json'),{...node,path:'/different/node'});
+  expect(()=>workerPublicationStage(record)).toThrow('publication-node');
+  write(file('act','node.json'),node);write(file('in','tree.json'),Buffer.from('changed'));
+  expect(()=>workerPublicationStage(record)).toThrow('publication-tree');
 });

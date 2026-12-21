@@ -9,6 +9,8 @@ import {privateBytes,publishEvidence} from './fleet-observe';
 export {recoverJournaledManager} from './deploy-manager-recovery';
 
 type At=Ref['from'];
+export type ReadyGrant={root:string;specSha256:string;install:string;revision:number;definitionSha256:string};
+export type RestrictedStart={version:1;grantSha256:string;pid:number;birth:string};
 function check(ok:unknown):asserts ok {if(!ok)throw Error('manager-transition');}
 const bytes=(value:unknown)=>Buffer.from(canonicalJson(value));
 const hash=(value:unknown)=>createHash('sha256').update(bytes(value)).digest('hex');
@@ -16,6 +18,8 @@ const hash=(value:unknown)=>createHash('sha256').update(bytes(value)).digest('he
 /** The service sorts last. Earlier switches must have settled before any service effect. */
 export function managerTransition(site:Site,prior:Ref,at:At,generation:number):{
   verifyRestored(pid:number,birth:string):void;
+  startRestricted(grant:ReadyGrant,start:()=>Promise<void>):Promise<RestrictedStart>;
+  verifyRestricted(grant:ReadyGrant):Promise<RestrictedStart>;
   pending():boolean;inhibit():Promise<void>;resume():Promise<Ref>;checkCold():Promise<void>;restore(start:()=>Promise<void>):Promise<void>;
 }{
   const source=sources(site),{manager,route}=source,{run}=at;
@@ -108,17 +112,98 @@ export function managerTransition(site:Site,prior:Ref,at:At,generation:number):{
     await cold();await fence('closed');
     save('manager-receipt.json',receipt);
   }
-  return {pending,inhibit,
-    verifyRestored(pid,birth){
-      if(!exists('manager-receipt.json')){
+  function restored(pid:number,birth:string,mode:'recovery'|'restricted'){
+    if(mode==='recovery' && !exists('manager-receipt.json')){
+      authority();verify('manager-intent.json',intent);
+      if(exists('manager-stop.json'))verify('manager-stop.json',intent);
+      check(original && pid===original.pid && birth===original.birth);
+    }else {proof();check(original && pid!==original.pid && birth!==original.birth);}
+    verify('manager-enable.json',intent);
+    verify('manager-enabled.json',{version:1,intentSha256:hash(intent),enabled:baseline==='enabled'});
+    verify('manager-restored.json',{version:1,intentSha256:hash(intent),pid,birth});
+  }
+  async function restore(start:()=>Promise<void>,mode:'recovery'|'restricted'){
+    check(original);
+    let partial=false;
+    await withDeployAdmission(site.root,async()=>{
+      await fence('services');
+      if(mode==='recovery' && !exists('manager-receipt.json')){
         authority();verify('manager-intent.json',intent);
         if(exists('manager-stop.json'))verify('manager-stop.json',intent);
-        check(original && pid===original.pid && birth===original.birth);
-      }else {proof();check(original && pid!==original.pid && birth!==original.birth);}
+        const job=await observe(true);
+        check(job.active && job.pid===original.pid && job.birth===original.birth &&
+          (job.enabled==='disabled' || job.enabled===baseline));
+        save('manager-enable.json',intent);
+        if(baseline==='enabled' && job.enabled==='disabled'){
+          check(!exists('manager-enabled.json'));await effect('enable');
+        }
+        const after=await observe(true);
+        check(after.active && after.pid===original.pid && after.birth===original.birth && after.enabled===baseline);
+        await fence('services');
+        save('manager-enabled.json',{version:1,intentSha256:hash(intent),enabled:baseline==='enabled'});
+        save('manager-restored.json',{version:1,intentSha256:hash(intent),pid:original.pid,birth:original.birth});
+        partial=true;return;
+      }
+      proof();
+      const job=await observe(true);
+      if(!exists('manager-enable.json')){
+        check(!job.active && job.enabled==='disabled');await source.verifyStopped();
+        save('manager-enable.json',intent);
+      }
       verify('manager-enable.json',intent);
-      verify('manager-enabled.json',{version:1,intentSha256:hash(intent),enabled:baseline==='enabled'});
-      verify('manager-restored.json',{version:1,intentSha256:hash(intent),pid,birth});
+      if(baseline==='enabled' && job.enabled==='disabled'){
+        check(!job.active && !exists('manager-enabled.json'));
+        await effect('enable');
+      }
+      check((await observe(true)).enabled===baseline);await fence('services');
+      save('manager-enabled.json',{version:1,intentSha256:hash(intent),enabled:baseline==='enabled'});
+    });
+    if(partial)return;
+    // A21 takes the admission lock itself and checks the service grant before starting.
+    if(!(await observe(true)).active){
+      check(!exists('manager-restored.json'));await fence('services');await start();
+    }
+    const after=await observe(true);
+    check(after.active && after.enabled===baseline && after.pid!==original.pid && after.birth && after.birth!==original.birth);
+    await fence('services');
+    save('manager-restored.json',{version:1,intentSha256:hash(intent),pid:after.pid,birth:after.birth});
+  }
+  const started='restricted-starting.json',completed='restricted-service.json';
+  function binding(grant:ReadyGrant){
+    return {version:1,grant,intentSha256:hash(intent)};
+  }
+  async function restricted(grant:ReadyGrant,record:boolean):Promise<RestrictedStart>{
+    const claim=binding(grant);
+    if(!exists(started) || !exists('manager-restored.json') || !record && !exists(completed))throw Error('restricted-service-unsettled');
+    if(!privateBytes(from(started),4096).equals(bytes(claim)))throw Error('restricted-service-conflict');
+    await fence('services');
+    const job=await observe(true);
+    if(!job.active || !job.pid || !job.birth)throw Error('restricted-service-exited');
+    if(job.enabled!==baseline || job.sha!==grant.definitionSha256)throw Error('restricted-service-conflict');
+    if(!privateBytes(from('manager-restored.json'),4096).equals(bytes({version:1,intentSha256:hash(intent),pid:job.pid,birth:job.birth})))
+      throw Error('restricted-service-replaced');
+    restored(job.pid,job.birth,'restricted');
+    const receipt:RestrictedStart={version:1,grantSha256:hash(claim),pid:job.pid,birth:job.birth};
+    await fence('services');
+    if(record && !exists(completed))publishEvidence(from(completed),bytes(receipt));
+    if(!privateBytes(from(completed),4096).equals(bytes(receipt)))throw Error('restricted-service-conflict');
+    return receipt;
+  }
+  return {pending,inhibit,restore:start=>restore(start,'recovery'),verifyRestored:(pid,birth)=>restored(pid,birth,'recovery'),
+    async startRestricted(grant,start){
+      if(!exists(started)){
+        proof();await fence('services');
+        const before=await observe(true);
+        if(!original || before.active || before.sha!==grant.definitionSha256 || exists('manager-enable.json') ||
+          exists('manager-restored.json') || exists(completed))throw Error('restricted-service-conflict');
+        // Persist before enabling the unit: an enable can itself start it.
+        // No replay is allowed to issue a second start after this boundary.
+        publishEvidence(from(started),bytes(binding(grant)));
+        await restore(start,'restricted');
+      }
+      return restricted(grant,true);
     },
+    verifyRestricted:grant=>restricted(grant,false),
     async resume(){
       return withDeployAdmission(site.root,async()=>{
         check(pending());await inhibit();
@@ -128,51 +213,5 @@ export function managerTransition(site:Site,prior:Ref,at:At,generation:number):{
       });
     },
     async checkCold(){proof();await cold();await fence('closed');},
-    async restore(start:()=>Promise<void>){
-      check(original);
-      let partial=false;
-      await withDeployAdmission(site.root,async()=>{
-        await fence('services');
-        if(!exists('manager-receipt.json')){
-          authority();verify('manager-intent.json',intent);
-          if(exists('manager-stop.json'))verify('manager-stop.json',intent);
-          const job=await observe(true);
-          check(job.active && job.pid===original.pid && job.birth===original.birth &&
-            (job.enabled==='disabled' || job.enabled===baseline));
-          save('manager-enable.json',intent);
-          if(baseline==='enabled' && job.enabled==='disabled'){
-            check(!exists('manager-enabled.json'));await effect('enable');
-          }
-          const after=await observe(true);
-          check(after.active && after.pid===original.pid && after.birth===original.birth && after.enabled===baseline);
-          await fence('services');
-          save('manager-enabled.json',{version:1,intentSha256:hash(intent),enabled:baseline==='enabled'});
-          save('manager-restored.json',{version:1,intentSha256:hash(intent),pid:original.pid,birth:original.birth});
-          partial=true;return;
-        }
-        proof();
-        const job=await observe(true);
-        if(!exists('manager-enable.json')){
-          check(!job.active && job.enabled==='disabled');await source.verifyStopped();
-          save('manager-enable.json',intent);
-        }
-        verify('manager-enable.json',intent);
-        if(baseline==='enabled' && job.enabled==='disabled'){
-          check(!job.active && !exists('manager-enabled.json'));
-          await effect('enable');
-        }
-        check((await observe(true)).enabled===baseline);await fence('services');
-        save('manager-enabled.json',{version:1,intentSha256:hash(intent),enabled:baseline==='enabled'});
-      });
-      if(partial)return;
-      // A21 takes the admission lock itself and checks the service grant before starting.
-      if(!(await observe(true)).active){
-        check(!exists('manager-restored.json'));await fence('services');await start();
-      }
-      const after=await observe(true);
-      check(after.active && after.enabled===baseline && after.pid!==original.pid && after.birth && after.birth!==original.birth);
-      await fence('services');
-      save('manager-restored.json',{version:1,intentSha256:hash(intent),pid:after.pid,birth:after.birth});
-    },
   };
 }

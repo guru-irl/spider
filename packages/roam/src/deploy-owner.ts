@@ -19,7 +19,7 @@ import { roamingCliEntry } from "./package-layout";
 import { launchctlBinary } from "./service-manager";
 import { loadHerdrConfig } from "./host-config";
 import { readLocalRoamIdentity } from "./local-identity";
-import { brokerHold, canonicalJson, strictFleetJson, type Site } from "./deploy-wire";
+import { serviceHold, brokerHold, canonicalJson, strictFleetJson, type Site } from "./deploy-wire";
 import type { Approval, Release } from "./deploy-release";
 
 const fixtureKeys = ["SPIDER_TEST_FIXTURE_CHECKOUT", "SPIDER_TEST_ROAM_LAUNCHCTL", "SPIDER_TEST_ROAM_SYSTEMCTL"] as const;
@@ -727,6 +727,6 @@ export async function ownDeploy(root:string,run:string,drive:(dir:string)=>Promi
     await logOwner(dir,"owner started\n");
     await writePrivateJson(join(dir,"owner.json"),{version:1,run,launch:a.launch!,pid:process.pid,birth} satisfies Ack);
     try { await drive(dir); await logOwner(dir,"owner finished\n"); }
-    catch (error) {await logOwner(dir,error instanceof Error && brokerHold(error.message)?`owner stopped: ${error.message}\n`:"owner stopped\n"); throw error;}
+    catch (error) {await logOwner(dir,error instanceof Error && (brokerHold(error.message)||serviceHold(error.message))?`owner stopped: ${error.message}\n`:"owner stopped\n"); throw error;}
   },lockOptions(env,600000));
 }

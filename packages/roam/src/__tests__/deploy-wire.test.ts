@@ -230,3 +230,21 @@ test('conversion containment binds an independent nonce to the current journal a
   for(const bad of [{...response,generation:-1},{...response,head:parent},{...response,machine:zero}])
     expect(()=>parseTrialResponse('contain',encode(bad))).toThrow();
 });
+
+
+test('restricted services bind a fresh probe to one ready root and reject a partial process identity',()=>{
+  const encode=(v:unknown)=>Buffer.from(canonicalJson(v));
+  const request={head:zero,root:action,nonce,operation:'start'};
+  const response={...request,run:parent,machine,generation:7,start:{version:1,pid:301,birth:'linux:23',grantSha256:zero}};
+  expect(parseTrialInput('services',encode(request))).toEqual(request);
+  expect(parseTrialInput('services',encode({...request,operation:'verify'}))).toMatchObject({operation:'verify'});
+  expect(parseTrialResponse('services',encode(response))).toEqual(response);
+  for(const bad of [{...request,root:parent},{...request,operation:'restart'},{...request,pid:42}])
+    expect(()=>parseTrialInput('services',encode(bad))).toThrow();
+  for(const bad of [{...response.start,birth:''},{...response.start,pid:0},{...response.start,grantSha256:parent}])
+    expect(()=>parseTrialResponse('services',encode({...response,start:bad}))).toThrow();
+  const hold={kind:'service-hold',reason:'restricted-service-exited'};
+  expect(parseTrialResponse('services',encode(hold))).toEqual(hold);
+  expect(()=>parseTrialResponse('services',encode({...hold,reason:'opaque'}))).toThrow();
+  expect(()=>parseTrialResponse('activate',encode(hold))).toThrow();
+});

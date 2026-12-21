@@ -3,7 +3,10 @@ import { mkdirSync, mkdtempSync, rmSync, readFileSync, unlinkSync, writeFileSync
 import { dirname, join } from 'node:path';
 import { expect, it, onTestFinished,vi } from 'vitest';
 import {localBootId} from '@spider/herdr/sessions/id-lock';
-import {beginPause} from '../maintenance';
+import {beginPause,readPause} from '../maintenance';
+import {restrictedService,restrictedResume} from '../deploy-restricted-service';
+import * as evidence from '../deploy-ledger-site-evidence';
+import {trialAction} from '../deploy-wire';
 import { scratchDbPath } from '@spider/db-core/testutil';
 import { terminalSwitches,coreStart,checkShellMappings } from '../deploy-site-triggers';
 import { managerTransition } from '../deploy-manager-transition';
@@ -33,7 +36,7 @@ const supervisor = 'spider-roam-supervisor-v0.service';
 const terminals = { t1: 't2' };
 
 import { hubServiceLabel } from '../launchd';
-async function fixture(options: { armed?:boolean; timerActive?:boolean; running?: boolean; cold?: boolean; shell?: boolean; mac?: boolean; disabled?:boolean;leave?:boolean;linuxEnabled?:boolean;realPause?:boolean;replacement?:boolean } = {}) {
+async function fixture(options: { armed?:boolean; timerActive?:boolean; running?: boolean; cold?: boolean; shell?: boolean; mac?: boolean; disabled?:boolean;leave?:boolean;linuxEnabled?:boolean;realPause?:boolean;paused?:boolean;replacement?:boolean } = {}) {
   const root = mkdtempSync(join(dirname(scratchDbPath('ledger-restarts')), 'ledger-'));
   onTestFinished(() => rmSync(root, { recursive: true, force: true }));
   mkdirSync(join(root, 'roam'), { mode: 0o700 });
@@ -133,7 +136,7 @@ async function fixture(options: { armed?:boolean; timerActive?:boolean; running?
   const from = at('a');
   const { name, sha256, bytes } = await api.restarters(site, from, 'migration');
   const prior = { artifact: { name, sha256, bytes }, from };
-  if(options.realPause)expect((await beginPause(root,run)).status).toBe('paused');
+  if(options.realPause || options.paused)expect((await beginPause(root,run)).status).toBe('paused');
   await setAdmission(root, run, 'closed');
   const pause=at('b');
   const file=(name:string)=>artifactPath(site,run,pause.action,pause.slot,name);
@@ -154,11 +157,20 @@ async function fixture(options: { armed?:boolean; timerActive?:boolean; running?
       changes.push('start');state.active=true;state.pid=23;state.birth='successor';
     });
   };
+  async function restricted(){
+    await setAdmission(root,run,'services');
+    const a=await readAdmission(root);if(a.state!=='valid')throw Error('invalid');
+    await grantService(root,{run,generation:a.generation,label:hub,mode:'hub-v0',definitionSha256:definition});
+    const grant={root:'d'.repeat(64),specSha256:'e'.repeat(64),install:'f'.repeat(64),revision:87,definitionSha256:definition};
+    const reopen=()=>managerTransition(site,prior,pause,a.generation);
+    const start=async()=>{changes.push('start');state.active=true;state.pid=23;state.birth='successor';};
+    return {grant,reopen,start};
+  }
   const verifyRestored=async()=>{
     const a=await readAdmission(root);if(a.state!=='valid')throw Error('invalid');
     managerTransition(site,prior,pause,a.generation).verifyRestored(state.pid,state.birth);
   };
-  return { root, readback:()=>JSON.parse(readFileSync(join(site.runDir,run,'c'.repeat(64),'act','inhibited.json'),'utf8')), state, changes, attempt, inhibit, check, restore, file,restoreService,verifyRestored,site,source,manager,route,prior,pause,definition,path,hub };
+  return { root, restricted, readback:()=>JSON.parse(readFileSync(join(site.runDir,run,'c'.repeat(64),'act','inhibited.json'),'utf8')), state, changes, attempt, inhibit, check, restore, file,restoreService,verifyRestored,site,source,manager,route,prior,pause,definition,path,hub };
 }
 
 type RecoveryFixture=Awaited<ReturnType<typeof fixture>>;
@@ -777,4 +789,88 @@ it('preserves the closed service switch while checking the exact installed defin
   writeFileSync(f.path,next+'# drift');
   expect((await f.check(journal,'f')).ok).toBe(false);
   expect(f.changes).toEqual([]);
+});
+
+it('records a restricted start under ready and verifies the identical live owner on resume',async()=>{
+  const f=await fixture({mac:true,running:true});await f.inhibit();
+  const {grant,start,reopen}=await f.restricted();
+  const receipt=await reopen().startRestricted(grant,start);
+  expect(receipt).toMatchObject({pid:23,birth:'successor'});
+  expect(JSON.parse(readFileSync(f.file('restricted-service.json'),'utf8'))).toEqual(receipt);
+  expect(await reopen().startRestricted(grant,start)).toEqual(receipt);
+  expect(await reopen().verifyRestricted(grant)).toEqual(receipt);
+  await expect(reopen().verifyRestricted({...grant,root:'8'.repeat(64)})).rejects.toThrow('restricted-service-conflict');
+  expect(f.changes.filter(x=>x==='start')).toHaveLength(1);
+});
+
+it.each(['exited','different pid','same pid different birth'] as const)('does not restart a restricted service on resume: %s',async fault=>{
+  const f=await fixture({mac:true,running:true});await f.inhibit();
+  const {grant,start,reopen}=await f.restricted();
+  await reopen().startRestricted(grant,start);
+  if(fault==='exited')f.state.active=false;
+  else if(fault==='different pid')f.state.pid++;
+  else f.state.birth='reused';
+  const reason=fault==='exited'?'restricted-service-exited':'restricted-service-replaced';
+  await expect(reopen().verifyRestricted(grant)).rejects.toThrow(reason);
+  await expect(reopen().startRestricted(grant,start)).rejects.toThrow(reason);
+  expect(f.changes.filter(x=>x==='start')).toHaveLength(1);
+});
+
+it('does not repeat a restricted start when both the reply and the process have gone',async()=>{
+  const f=await fixture({mac:true,running:true});await f.inhibit();
+  const {grant,start,reopen}=await f.restricted();
+  await expect(reopen().startRestricted(grant,async()=>{await start();throw Error('lost reply');})).rejects.toThrow('lost reply');
+  f.state.active=false;
+  await expect(reopen().startRestricted(grant,start)).rejects.toThrow('restricted-service-unsettled');
+  await expect(reopen().verifyRestricted(grant)).rejects.toThrow('restricted-service-unsettled');
+  expect(f.changes.filter(x=>x==='start')).toHaveLength(1);
+});
+
+it('the ready grant releases only services and the resume actor and observer verify its receipt without starting',async()=>{
+  const f=await fixture({mac:true,running:true,paused:true});await f.inhibit();
+  const site={...f.site,agentDir:f.root},machine=site.machine,settings=Buffer.from('{}');
+  const digest=(data:Buffer|string)=>createHash('sha256').update(data).digest('hex');
+  const bytes=(v:unknown)=>Buffer.from(canonicalJson(v));
+  const write=(path:string,data:Buffer)=>{mkdirSync(dirname(path),{recursive:true,mode:0o700});writeFileSync(path,data,{mode:0o600,flag:'wx'});};
+  const admission=await readAdmission(f.root);if(admission.state!=='valid')throw Error('missing fence');
+  const {generation}=admission,head=digest('head'),root=digest('ready'),specSha256=digest('spec'),install=digest('install');
+  const jobs=[{mode:'hub-v0' as const,label:hubServiceLabel(f.root,'v0'),definitionSha256:f.definition,node:'/node',path:'/bin',active:true as const,pid:22,birth:'22'}];
+  await savePause(f.root,{jobs,phase:'fenced',record:{version:1,run,machine,releaseSha256:specSha256,rosterSha256:specSha256,
+    observedAt:1,expiresAt:2,action:session,preflight:'/fixture',authoritySha256:specSha256,loadersSha256:specSha256,inhibitionSha256:f.prior.artifact.sha256}},null);
+  write(join(f.root,'settings.json'),settings);write(join(f.root,'extensions/spider.ts'),Buffer.from('successor'));
+  const action=trialAction(run,machine,'activate',digest(bytes({head,root})));
+  write(artifactPath(site,run,action,'act','loader-exclusion.json'),bytes({version:1,run,root,machine,action,install,specSha256,
+    revision:40,successorSha256:digest('successor'),loaderExclusion:{admissionGeneration:generation}}));
+  const success={kind:'success'},firstApply={machine,ref:{from:{run}}},parent=digest('convert');
+  const ready={intent:{step:'ready',action:root,target:machine},revision:40,result:null as object|null};
+  const history:object[]=[{intent:{step:'install',action:install},result:success},{intent:{step:'verify'},result:success}];
+  const state={revision:40,specSha256,firstApply,outcome:'active',events:[],targets:[{target:machine,history}],
+    spec:{run,hub:machine,workers:{[machine]:specSha256},settings:{[machine]:digest(settings)},generations:{[machine]:generation},
+      cut:{mode:'apply',id:'ledger-v15',attempt:run,window:{start:0,end:Number.MAX_SAFE_INTEGER}}},
+    applyIntent:{child:{target:machine,parent},firstApply:firstApply.ref},progress:{converted:true,ready:false},
+    roots:[{intent:{step:'convert',action:parent},result:success},ready],
+    children:['db:apply','db:committed'].map(verb=>({verb,target:machine,parent,step:'convert',document:firstApply,result:{outcome:'success'}}))};
+  const record={run,site,head:{digest:head},state,current:async()=>state,snapshot:{jobs,staticInspection:{node:'/node'},publication:{serviceSha256:f.definition}}} as unknown as siteRecords.RetainedSite;
+  const roster=vi.spyOn(evidence,'readApplyRoster').mockReturnValue({pause:{action:f.pause.action,nonce:session},inputs:{external:f.prior},roster:{jobs}} as unknown as ReturnType<typeof evidence.readApplyRoster>);
+  const original=maintenanceJobs.createManagerJobs;
+  const started=vi.fn(async()=>{f.state.active=true;f.state.pid=23;f.state.birth='new';return {ok:true} as const;});
+  const manager=vi.spyOn(maintenanceJobs,'createManagerJobs').mockImplementation(ports=>({...original(ports),restoreJobs:started}));
+  onTestFinished(()=>{manager.mockRestore();roster.mockRestore();});
+  const {start}=await restrictedService(record,site,root,'start');
+  expect(start).toMatchObject({pid:23,birth:'new'});
+  expect(readPause(f.root)).toBeNull();expect(await readAdmission(f.root)).toMatchObject({mode:'services',run,generation});
+  expect((await restrictedService(record,site,root,'start')).start).toEqual(start);
+  ready.result=success;state.progress.ready=true;state.revision++;
+  await expect(restrictedService(record,site,root,'start')).rejects.toThrow('restricted-service-conflict');
+  const doc=bytes({version:1,run,machine,root,generation,start});
+  const q={run,parent:run,action:digest('resume'),target:machine,step:'resume',verb:'resume',role:'act',specSha256,
+    workerSha256:specSha256,inputsSha256:digest(doc),revision:++state.revision,ordinal:7,nonce:session} as Request;
+  history.push({intent:{step:'resume',action:q.action},revision:q.revision,ordinal:7,inputsSha256:q.inputsSha256});
+  write(artifactPath(site,run,q.action,'inputs','inputs.json'),doc);mkdirSync(join(site.runDir,run,q.action,'act'),{mode:0o700});
+  await restrictedResume(record,site).act(site,q);
+  const observed=await restrictedResume(record,site).observe(site,{...q,role:'observe'},session);
+  expect(observed.facts.jobs).toEqual([{...jobs[0],pid:23,birth:'new'}]);
+  f.state.active=false;
+  await expect(restrictedResume(record,site).observe(site,{...q,role:'observe'},session)).rejects.toThrow('restricted-service-exited');
+  expect(started).toHaveBeenCalledTimes(1);
 });

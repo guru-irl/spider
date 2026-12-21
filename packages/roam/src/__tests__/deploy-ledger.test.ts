@@ -316,3 +316,18 @@ test("the controller cannot restart before the fleet has adopted", async () => {
   const census:CensusResult={...quiet(),homes:[{...row.home,owner:null}],turns:[turn("one","stopped",row.home.owner!)]};
   await expect(requireRestartReadiness({run:rosterRun([row]),machine:machines[0],target:"one",sessions:[row],census,restarters:{strictness:"migration",ok:true},successors:[],async verifySuccessor(){},async verifyControllerLast(){throw Error("other site pending");}})).rejects.toThrow();
 });
+
+
+test('an authenticated ready replay verifies restricted starts instead of requiring cold services or activating twice',async()=>{
+  const f=fixture();let granted=false;
+  f.ports.activated=async()=>granted;
+  f.ports.activateLoaders=async()=>{granted=true;f.events.push('activate');};
+  f.ports.health=async()=>{throw Error('health-pending');};
+  await expect(f.tryLaunch()).rejects.toThrow('health-pending');
+  f.ports.health=async()=>{f.events.push('health');};
+  await f.tryLaunch();
+  expect(f.events.filter(e=>e==='activate')).toHaveLength(1);
+  expect(f.events.filter(e=>e==='parked')).toHaveLength(2);
+  expect(f.events.filter(e=>e.startsWith('cold:'))).toHaveLength(f.driver.sites.length);
+  expect(f.launches()).toBe(1);
+});

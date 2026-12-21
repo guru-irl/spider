@@ -1,8 +1,9 @@
+import {restrictedResume,restrictedService} from './deploy-restricted-service';
 import {retainPublication} from './deploy-publication-inputs';
 import {recloseAdmission} from './deploy-admission';
 import {coldOrigin,containmentRoot} from './deploy-migration-install';
 import {settleInterruptedPause} from './deploy-pause-hold';
-import {macLaunchRoot} from './deploy-mac-pointer';
+import {publicationPins,readSuccessor,retainSuccessor,successorSource} from './deploy-publication-pins';
 import {observeStreams,observeStatuses,type SyncRow,type Inventory} from './deploy-ledger-delivery';
 import {listPendingIdLocks} from '@spider/herdr/sessions/id-lock';
 import {inspectIntentReservations} from './intent';
@@ -11,7 +12,7 @@ import {publishedReadiness} from './deploy-published-readiness';
 import {recoverFailedSiteManager,requireKeepRecoveryJoin} from './deploy-site-manager-recovery';
 import {activateMigrationShim} from './deploy-migration-adoption';
 import {loaderExclusion} from './deploy-loader-exclusion';
-import {generatePinnedShim,readInstallStage} from './deploy-box';
+import {readInstallStage} from './deploy-box';
 import {readInputs} from './deploy-action';
 import {parsePauseInputs} from './deploy-pause';
 import {parseInstallActionInputs} from './deploy-install';
@@ -94,11 +95,16 @@ async function physicalGrant(local:Site,run:string,expectedHead:string,bindings:
   const {local:backups,pins}=siteBackups(record,cold);
   const observations=siteObservations(record,site,basis,sources,legacy);
   const launch=launchBindings(record,site,sources,legacy,bindings.launch,observations);
-  const apply=approved.cut.mode==='apply'?{phases:bindings.apply?.(record),document:record.document}:undefined;
+  const phases=approved.cut.mode==='apply'?bindings.apply?.(record):undefined;
+  const apply=approved.cut.mode==='apply'?{phases:phases && new Map(phases).set('resume',restrictedResume(record,site)),document:record.document}:undefined;
   if (apply && !apply.phases) throw Error('apply-site-phases-missing');
   const grant:TrialGrant={approved,raw,ports,io:{apply:apply?.phases?{phases:apply.phases,document:record.document}:undefined,sources,scope,current,roots:discovery.roots,authority,fence,inspect:legacy.inspect,enrolled,
     async completeStage(q){
-      if(mode==='apply')await retainPublication(record);
+      if(mode==='apply'){
+        await retainPublication(record);
+        await retainSuccessor(successorSource(record));
+        await current();
+      }
       return legacy.hooks.preflight(site,legacy.release,{run,action:q.action,slot:'act'});
     },
     preparation:{...preparation,...sitePreparation(record,cold),...backups,cold,
@@ -298,6 +304,7 @@ export function siteHandlers(bindings:SiteBindings):Omit<TrialHandlers,'deliver'
     confirmNoChange,
     'recover-manager':(site,q,input)=>recoverManagerJob(bindings,site,q,input,'trial'),
     async contain(){throw Error('trial-containment-forbidden');},
+    async services(){throw Error('trial-services-forbidden');},
     async activate(site,q,input){
       const record=await retainedSite(site,q.run,{expectedHead:input.head,ports:bindings.ports(site,q.run,input.head)},'work','apply');
       const target={...site,[ledgerSources]:physicalSources(record)};
@@ -308,7 +315,11 @@ export function siteHandlers(bindings:SiteBindings):Omit<TrialHandlers,'deliver'
         requireSite(request.action===action && request.role==='act' && request.specSha256===record.state.specSha256 &&
           request.workerSha256===record.approved.workers[site.machine] && request.run===q.run,'activation-input');
         const stage=await readInstallStage(site,request,publication);
-        return generatePinnedShim(site,stage,join(site.role==='hub'?macLaunchRoot(verification.installedRoot):verification.installedRoot,'dist/extension.js'),publication.shimSha256);
+        const source=successorSource(record),ref=readSuccessor(source);
+        requireSite(canonicalJson(source.stage)===canonicalJson(stage) && ref.artifact.sha256===publication.shimSha256 &&
+          verification.installedRoot===publicationPins(source.site,source.stage,source.approval,source.manifest,source.platforms,
+            source.facts,verification.piVersion).installed.installedRoot,'activation-successor');
+        return readSiteArtifact(site,ref);
       },publication=>loaderExclusion(record,target,from,publication));
       const current=await readPublishedRecord(site,{mode:'active'});
       requireSite(current.sha===record.approved.archiveSha256 && current.manifestSha256===record.approval.manifestSha256,'activation-publication');
@@ -346,6 +357,12 @@ export function applyJobSource(bindings:SiteBindings,expectedHead:string):Return
   const handlers:ReturnType<typeof siteHandlers>={
     confirmNoChange,activate:siteHandlers(bindings).activate,
     'recover-manager':(site,q,input)=>recoverManagerJob(bindings,site,q,input,'apply'),
+    async services(site,q,input){
+      const record=await retainedSite(site,q.run,{expectedHead:input.head,ports:bindings.ports(site,q.run,input.head)},'work','apply');
+      const target={...site,[ledgerSources]:physicalSources(record)};
+      const {start}=await restrictedService(record,target,input.root,input.operation);
+      return {...input,run:q.run,machine:site.machine,generation:record.approved.generations[site.machine],start};
+    },
     async contain(site,q,input){
       const record=await retainedSite(site,q.run,{expectedHead:input.head,ports:bindings.ports(site,q.run,input.head)},'work','apply');
       requireSite(containmentRoot(await record.current())===input.root,'containment-origin');

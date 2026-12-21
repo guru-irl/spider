@@ -248,7 +248,14 @@ async function exercisePrepared(setup:Setup,disk:ConversionDisks,fault?:ScanFaul
       return {kind:'conversion',pin:pin(machine,hash(request),'conversion.json',row)};
     };
     const contain:channels.HubChannel['contain']=async()=>{events.push('contain');throw Error('unexpected containment');};
-    return {refresh,contain,async activateLoaders(state:MigrationState){expect(state.progress.converted).toBe(true);events.push('activation');},log:async()=>seed.log,fresh:async(p:Pin)=>read(p)} as channels.HubChannel;
+    const services:channels.HubChannel['services']=async(machine,root,operation,revision)=>{
+      const state=await record.read();
+      expect(state.roots.some(r=>r.intent.step==='ready' && r.intent.action===root && !r.result)).toBe(true);
+      expect(events).toContain('activation');expect(revision).toBe(state.revision);
+      events.push(operation==='start'?`start:${machine}`:`verify:service:${machine}`);
+      return {version:1,grantSha256:hash([machine,root]),pid:401+machines.indexOf(machine),birth:`service:${machine}`};
+    };
+    return {refresh,contain,services,async activateLoaders(state:MigrationState){expect(state.progress.converted).toBe(true);events.push('activation');},log:async()=>seed.log,fresh:async(p:Pin)=>read(p)} as channels.HubChannel;
   });
   vi.spyOn(physical,'physicalBindings').mockReturnValue({
     verify:(_,row,source,boundary)=>{
@@ -351,14 +358,13 @@ async function exercisePrepared(setup:Setup,disk:ConversionDisks,fault?:ScanFaul
     events.push(`${q.step}:${q.target}`);
     return {kind:'success',action:q.action,target:q.target,step:q.step,...(q.session?{session:q.session}:{}),digest:sha} as records.FleetEvent;
   });
-  const ready:Omit<ReadyPorts,'activateLoaders'>={
+  const ready:Omit<ReadyPorts,'activateLoaders'|'activated'|'resumeServices'|'verifyRestrictedServices'>={
     async confirmed(){return {plan:{hub,digest:sha,holders:machines.map(machine=>({machine,key:'global',instance:sha,stream:run}))},
       sites:machines.map(machine=>({machine,files:[hash(machine)]})),stores:[{key:'global',roots:[]}],generation:sha,manifest:sha};},
     async requireCommitted(){expect(writes).toEqual(order);},
     async installed(){return machines.map(m=>({machine:m,ref:receipt}));},
     async verifyCohortInstall(){events.push('publication');},
     async cold(_,machine){return quiet(await record.read(),machine,receipt.artifact);},
-    async resumeServices(){events.push('services');},async verifyRestrictedServices(){events.push('restricted');},
     async health(){events.push('healthy');},async awaitSync(){events.push('sync');},
     async readSite(_,machine){return {machine,generation:sha,files:[{id:hash(machine),schema:15,generation:sha}],reader:{minSchema:15,maxSchema:15},doctor:[],localUpgradeHolds:0};},
     async withHub(_,expected,verify){verify({snapshot:fn=>fn(),upgradePlan:()=>expected.plan,generation:()=>sha,assertReleased:unused,
@@ -420,6 +426,8 @@ async function exercisePrepared(setup:Setup,disk:ConversionDisks,fault?:ScanFaul
   expect(releaseIO.readApproval).not.toHaveBeenCalled();
   expect(readFileSync(used)).toEqual(bytes(spent));
   expect(events.filter(e=>e.startsWith('latch:')).sort()).toEqual(machines.map(m=>`latch:${m}`).sort());
-  expect(events.filter(e=>!e.includes(':'))).toEqual(['publication','activation','services','restricted','healthy','sync','delivery']);
+  expect(events.filter(e=>!e.includes(':'))).toEqual(['publication','activation','healthy','sync','delivery']);
+  expect(events.filter(e=>e.startsWith('start:')).sort()).toEqual(machines.map(m=>`start:${m}`).sort());
+  expect(events.filter(e=>e.startsWith('verify:service:'))).toHaveLength(8);
   expect(events.filter(e=>e.startsWith('adoption:'))).toEqual([...machines.slice(1),hub].map(m=>`adoption:${m}`));
 }

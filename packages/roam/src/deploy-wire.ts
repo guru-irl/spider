@@ -240,7 +240,7 @@ export function snapshotArgv(root:string,q:SnapshotRequest):readonly string[] {
     "roam","deploy-job","--role","observe","--run",q.run,"--action",q.action,"--root",root,"--request",sha,"--slot",`observe-${q.nonce.replaceAll("-","")}`];
 }
 
-export const trialVerbs=['activate','contain','refresh','revoke','roster','settle','dispatch','attest','deliver','recover-manager'] as const;
+export const trialVerbs=['activate','services','contain','refresh','revoke','roster','settle','dispatch','attest','deliver','recover-manager'] as const;
 export type TrialVerb=typeof trialVerbs[number];
 export type TrialRequest={run:string;action:Digest;slot:'act';verb:TrialVerb;inputsSha256:Digest};
 export type TrialHead={seq:number;prev:Digest|null;digest:Digest};
@@ -248,6 +248,7 @@ type TrialPin=import('./fleet-pin-types').Pin;
 type TrialRef=TrialPin['ref'];
 export type TrialInputs={
   activate:{head:Digest;root:Digest};
+  services:{head:Digest;root:Digest;operation:'start'|'verify';nonce:string};
   contain:{head:Digest;root:Digest;nonce:string};
   deliver:{head:TrialHead;approved:string;log:string};
   refresh:{head:Digest} & ({kind:'permit';pin:TrialPin}|{kind:'cold'|'interrupted-pause';action:Digest;nonce:string}|{kind:'readiness';nonce:string}|{kind:'conversion';nonce:string}|{kind:'backup'|'handler'|'cohort'|'sync-status';source:TrialPin;nonce:string});
@@ -260,6 +261,7 @@ export type TrialInputs={
 };
 export type TrialOutputs={
   activate:TrialPin;
+  services:TrialInputs['services'] & {run:string;machine:MachineId;generation:number;start:import('./deploy-manager-transition').RestrictedStart};
   contain:TrialInputs['contain'] & {run:string;machine:MachineId;generation:number};
   deliver:{head:Digest};
   refresh:{kind:'cold-hold';reason:'herdr-core-restarted'|'terminal-drift'}|{kind:'permit'|'readiness'|'backup'|'conversion'|'handler'|'cohort'|'sync-status'|'interrupted-pause';pin:TrialPin}|{kind:'cold';pin:TrialPin;observation:TrialRef;expiresAt:number};
@@ -312,6 +314,7 @@ export function parseTrialInput<V extends TrialVerb>(verb:V,bytes:Buffer):TrialI
     case 'revoke':check(shape(v,'head','unchanged') && (!Object.hasOwn(v,'unchanged') || digest(v.unchanged)));break;
     case 'roster':check(shape(v,'head'));break;
     case 'recover-manager':check(shape(v,'head nonce') && isMachineId(v.nonce));break;
+    case 'services':check(shape(v,'head root operation nonce') && digest(v.root) && (v.operation==='start'||v.operation==='verify') && isMachineId(v.nonce));break;
     case 'contain':check(shape(v,'head root nonce') && digest(v.root) && isMachineId(v.nonce));break;
     case 'activate':case 'settle':check(shape(v,'head root') && digest(v.root));break;
     case 'dispatch':check(shape(v,'head root operation') && digest(v.root) && trialOperation(v.operation));break;
@@ -323,8 +326,12 @@ export function parseTrialInput<V extends TrialVerb>(verb:V,bytes:Buffer):TrialI
 const brokerHolds=['v14-broker-birth','v14-broker-duplicate','v14-broker-hash','v14-broker-outside-tree','v14-broker-owner',
   'v14-broker-protocol','v14-broker-silent','v14-broker-socket','v14-broker-unverified'] as const;
 export function brokerHold(reason:unknown):reason is typeof brokerHolds[number]{return brokerHolds.some(r=>r===reason);}
-export function parseTrialResponse<V extends TrialVerb>(verb:V,bytes:Buffer):TrialOutputs[V]|{kind:'broker-hold';reason:typeof brokerHolds[number]} {
+const serviceHolds=['restricted-service-exited','restricted-service-replaced','restricted-service-conflict','restricted-service-unsettled',
+  'restricted-service-start-failed','restricted-service-unverified','herdr-core-restarted','terminal-drift'] as const;
+export function serviceHold(reason:unknown):reason is typeof serviceHolds[number]{return serviceHolds.some(r=>r===reason);}
+export function parseTrialResponse<V extends TrialVerb>(verb:V,bytes:Buffer):TrialOutputs[V]|{kind:'broker-hold';reason:typeof brokerHolds[number]}|{kind:'service-hold';reason:typeof serviceHolds[number]} {
   const v=trialObject(bytes,trialLimit);
+  if(verb==='services' && shape(v,'kind reason') && v.kind==='service-hold' && serviceHold(v.reason))return {kind:'service-hold',reason:v.reason};
   if((verb==='dispatch'||verb==='attest') && shape(v,'kind reason') && v.kind==='broker-hold' && brokerHold(v.reason))
     return {kind:'broker-hold',reason:v.reason};
   switch(verb) {
@@ -337,6 +344,10 @@ export function parseTrialResponse<V extends TrialVerb>(verb:V,bytes:Buffer):Tri
     case 'recover-manager':check(shape(v,'status') && (v.status==='none'||v.status==='pending'||v.status==='recovered') ||
       shape(v,'status reason') && v.status==='held' && (v.reason==='manager-recovery-after-latch'||v.reason==='manager-recovery-unproven'||v.reason==='keep-recovery-unavailable'));break;
     case 'settle':check(shape(v,'pending syncRevoked launchesRevoked') && uint(v.pending) && typeof v.syncRevoked==='boolean' && typeof v.launchesRevoked==='boolean');break;
+    case 'services':check(shape(v,'head root operation nonce run machine generation start') && digest(v.head) && digest(v.root) &&
+      (v.operation==='start'||v.operation==='verify') && isMachineId(v.nonce) && isMachineId(v.run) && isMachineId(v.machine) && uint(v.generation) &&
+      shape(v.start,'version grantSha256 pid birth') && v.start.version===1 && digest(v.start.grantSha256) && uint(v.start.pid) && v.start.pid>0 &&
+      typeof v.start.birth==='string' && v.start.birth.length>0 && v.start.birth.length<=256 && !/[\x00-\x1f\x7f]/.test(v.start.birth));break;
     case 'contain':check(shape(v,'head root nonce run machine generation') && digest(v.head) && digest(v.root) &&
       isMachineId(v.nonce) && isMachineId(v.run) && isMachineId(v.machine) && uint(v.generation));break;
     case 'activate':case 'dispatch':check(trialPin(v));break;
@@ -347,7 +358,7 @@ export function parseTrialResponse<V extends TrialVerb>(verb:V,bytes:Buffer):Tri
 }
 export function parseTrialOutput<V extends TrialVerb>(verb:V,bytes:Buffer):TrialOutputs[V] {
   const value=parseTrialResponse(verb,bytes);
-  if('kind' in value && value.kind==='broker-hold')throw Error(value.reason);
+  if('kind' in value && (value.kind==='broker-hold'||value.kind==='service-hold'))throw Error(value.reason);
   return value as TrialOutputs[V];
 }
 export function trialNonce(q:TrialRequest):string {

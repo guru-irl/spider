@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import nodeFs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
-import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
 // @ts-expect-error The release script is an untyped JavaScript module.
@@ -63,8 +63,9 @@ function fixture(kind: "normal" | "raw" | "workspace" = "normal") {
 }
 
 it("accepts a clean pinned synthetic checkout", async () => {
-  const { source, out, revision } = fixture();
+  const { dir, source, out, revision } = fixture();
   expect(await buildV14Sync(source, out, revision)).toMatch(/^[a-f0-9]{64}$/);
+  expect(readdirSync(dir).filter(name => name.startsWith(".v14-source-"))).toEqual([]);
 });
 
 it("accepts raw imports whose content matches the pinned tree", async () => {
@@ -174,14 +175,39 @@ it("accepts a pinned workspace package manifest", async () => {
   expect(await buildV14Sync(source, out, revision)).toMatch(/^[a-f0-9]{64}$/);
 });
 
-it("refuses an untracked nested manifest that redirects a workspace import", async () => {
+it("does not consume a transient workspace manifest change", async () => {
   const { source, out, revision } = fixture("workspace");
+  const manifest = join(source, "packages/db-core/package.json"), safe = readFileSync(manifest);
+  const original = nodeFs.realpathSync;
+  let changed = false, restored = false;
+  const spy = vi.spyOn(nodeFs, "realpathSync").mockImplementation(((file: nodeFs.PathLike, options?: nodeFs.EncodingOption) => {
+    const result = original(file, options as BufferEncoding);
+    if (typeof file === "string" && file.endsWith("/node_modules/@spider/db-core") && !changed) {
+      writeFileSync(manifest, '{"name":"@spider/db-core","type":"module","exports":"./src/alternate.ts"}\n'); changed = true;
+    } else if (typeof file === "string" && changed && !restored &&
+      (file.endsWith("/packages/db-core/src/index.ts") || file.endsWith("/packages/db-core/src/alternate.ts"))) {
+      writeFileSync(manifest, safe); restored = true;
+    }
+    return result;
+  }) as typeof nodeFs.realpathSync);
+  onTestFinished(() => { spy.mockRestore(); writeFileSync(manifest, safe); syncBuiltinESMExports(); });
+  syncBuiltinESMExports();
+  await buildV14Sync(source, out, revision);
+  const pins = JSON.parse(readFileSync(`${out}.pins.json`, "utf8"));
+  expect(changed).toBe(true);
+  expect(restored).toBe(true);
+  expect(pins.inputs.map((input: { file: string }) => input.file)).not.toContain("packages/db-core/src/alternate.ts");
+});
+
+it("refuses an untracked nested manifest that redirects a workspace import", async () => {
+  const { dir, source, out, revision } = fixture("workspace");
   const fake = join(source, "packages/roam/src/relocate/node_modules/@spider/db-core");
   mkdirSync(fake, { recursive: true });
   writeFileSync(join(fake, "package.json"), '{"name":"@spider/db-core","exports":"./index.ts"}\n');
   symlinkSync(join(source, "packages/db-core/src/alternate.ts"), join(fake, "index.ts"));
   await expect(buildV14Sync(source, out, revision)).rejects.toThrow("v14-workspace-resolution-mismatch");
   expect(existsSync(out)).toBe(false);
+  expect(readdirSync(dir).filter(name => name.startsWith(".v14-source-"))).toEqual([]);
 });
 
 it("refuses an untracked package manifest beside pinned sources", async () => {

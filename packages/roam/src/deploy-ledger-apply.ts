@@ -257,7 +257,7 @@ export type WritePorts = {
   bind(site:Site,q:Request):Promise<{cut:Cut;plan:LedgerPlan;unit:Unit;inputs:WriteInputs;intent:ApplyIntent}>;
   cold(site:Site,at:At):Promise<ColdResult>;
   authorize(site:Site,q:Request):Promise<void>;
-  checkLocal(c:LocalCut,u?:Unit):Promise<Artifact>;
+  checkLocal(c:LocalCut,unit:Unit):Promise<Artifact>;
   applyUnit(c:LocalCut,u:Unit):Promise<Artifact>;
   observeUnit(c:LocalCut,u:Unit):Promise<Artifact>;
   exportHome(c:LocalCut,u:Unit,key:string):Promise<Artifact>;
@@ -314,7 +314,9 @@ export function createApplyProviders(p:WritePorts):(read:Inputs)=>ReadonlyMap<Wr
             await p.checkLocal(c,unit);
             await fence();
             return p.applyUnit(c,unit);
-          case "db:committed": return p.observeUnit(c,unit);
+          case "db:committed":
+            requireCut(!keys.length || c.proof);
+            return p.observeUnit(c,unit);
           case "db:export":
             requireCut(inputs.key && unit.exports.includes(inputs.key));
             return p.exportHome(c,unit,inputs.key);

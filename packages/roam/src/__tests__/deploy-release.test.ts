@@ -27,6 +27,8 @@ function fixture(options: { builtAt?: string; dirty?: boolean; ready?: string; c
   const files: Record<string, string> = {
     "package.json": options.packageJson ?? JSON.stringify({ name: "@guru-irl/spider", version: "1.2.3" }),
     "npm-shrinkwrap.json": JSON.stringify({ name: "@guru-irl/spider", version: "1.2.3", lockfileVersion: 3, packages: {} }),
+    "scripts/release/legacy-wrapper.mjs": "export default function guarded() {}\n",
+    "dist/roam/legacy-binding.mjs": "export async function bindLegacyFile() {}\n",
     "dist/extension.js": `// ${marker}\n// SPIDER_BUILD_COMMIT=${commit}\n`,
     "dist/extension.js.ready": `${options.ready ?? marker}\n`,
     "dist/roam/cli-main.mjs": options.pi ?? 'const pin = "spider-box-pi-pin:1.6.0";\n',
@@ -134,9 +136,24 @@ it("does not change linked files when preparing the packed archive", () => {
   expect(statSync(tgz).mode & 0o777).toBe(0o600);
 });
 
-it("refuses a deployment archive missing either Ledger utility", () => {
+it("binds the packed legacy wrapper to the approved manifest", async () => {
+  const {root,tgz} = fixture(), path = "scripts/release/legacy-wrapper.mjs";
+  const bytes = readFileSync(tgz), files = inspectArchive(bytes).files;
+  await writeDeployManifest(tgz,123);
+  const manifest = JSON.parse(readFileSync(`${tgz}.deploy.json`,"utf8"));
+  const row = manifest.entries.find((entry:{path:string}) => entry.path === path);
+  expect(row.sha256).toBe(digest(files.get(path)!));
+  const helper = "dist/roam/legacy-binding.mjs";
+  expect(manifest.entries.find((entry:{path:string}) => entry.path === helper).sha256).toBe(digest(files.get(helper)!));
+  row.sha256 = digest(Buffer.from("changed"));
+  writeFileSync(`${tgz}.deploy.json`, JSON.stringify(manifest));
+  approve(root,tgz,digest(bytes));
+  await expect(readRelease(tgz,root)).rejects.toThrow(/manifest-(mismatch|invalid)/);
+});
+
+it("refuses a deployment archive missing any Ledger utility", () => {
   const {tgz} = fixture(), files = inspectArchive(readFileSync(tgz)).files;
-  const paths = ["scripts/release/legacy-selection-probe.mjs", "scripts/release/ledger-readiness.mjs"];
+  const paths = ["scripts/release/legacy-selection-probe.mjs", "scripts/release/ledger-readiness.mjs", "scripts/release/legacy-wrapper.mjs", "dist/roam/legacy-binding.mjs"];
   expect(() => checkLegacyTools(files)).toThrow("release-entry-missing");
   for (const path of paths) files.set(path,Buffer.from("fixture"));
   expect(() => checkLegacyTools(files)).not.toThrow();

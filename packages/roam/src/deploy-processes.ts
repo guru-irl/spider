@@ -1,3 +1,4 @@
+import { isMachineId } from "./machine-id";
 import type { PresenceRecord } from "@spider/herdr/sessions/presence";
 import type { Db } from "@spider/db-core";
 import type { CoreIdentity, TerminalIdentity } from "@spider/herdr/contracts";
@@ -193,7 +194,7 @@ export async function readScratchActivities(session:string,roots:readonly string
   }
   return result;
 }
-export async function readRunActivity(session:string,files:readonly string[],ports:{now():number;open(file:string):Db|undefined;probe:OwnerProbe}):Promise<Awaited<ReturnType<typeof readScratchActivity>>> {
+export async function readRunActivity(session:string,files:readonly string[],ports:{machine?:string;now():number;open(file:string):Db|undefined;probe:OwnerProbe}):Promise<Awaited<ReturnType<typeof readScratchActivity>>> {
   const result:Awaited<ReturnType<typeof readScratchActivity>> = {busy:[],unknown:0,details:[]}, now = ports.now();
   if (!Number.isSafeInteger(now) || now < 0) return {...result,unknown:1};
   for (const file of new Set(files)) {
@@ -205,9 +206,14 @@ export async function readRunActivity(session:string,files:readonly string[],por
         if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runs'").get()) continue;
         const columns = new Set((db.prepare("PRAGMA table_info(runs)").all() as {name:string}[]).map(column => column.name));
         const pid = columns.has("pid") ? "pid" : "NULL", birth = columns.has("pid_start_time") ? "pid_start_time" : "NULL";
-        const rows = db.prepare(`SELECT id,status,started_at,${pid} AS pid,${birth} AS birth FROM runs WHERE session_id=? LIMIT 10001`).all(session) as {id:unknown;status:unknown;started_at:unknown;pid:unknown;birth:unknown}[];
+        const origin = columns.has("origin_machine") ? "origin_machine" : "NULL";
+        const rows = db.prepare(`SELECT ${origin} AS origin,id,status,started_at,${pid} AS pid,${birth} AS birth FROM runs WHERE session_id=? LIMIT 10001`).all(session) as {origin:unknown;id:unknown;status:unknown;started_at:unknown;pid:unknown;birth:unknown}[];
         if (rows.length > 10000) { result.unknown++; continue; }
         for (const row of rows) {
+          if (row.origin !== null && row.origin !== ports.machine) {
+            if (!isMachineId(ports.machine) || !isMachineId(row.origin)) result.unknown++;
+            continue;
+          }
           if (typeof row.status === "string" && ["done","failed","cancelled"].includes(row.status)) {
             if (row.pid == null) continue;
             if (typeof row.pid !== "number" || !Number.isSafeInteger(row.pid) || row.pid <= 0) { result.unknown++; continue; }
@@ -555,7 +561,7 @@ async function localRecordedActivity(site:Site,session:string,basis?:PreStopScop
       scan:(id,path) => scanBackgroundScratch(id as RoamSessionId,path,{strict:true}),
       async mtime(file) { try { const stat = await lstat(file); return stat.isFile() && !stat.isSymbolicLink() && (!process.getuid || stat.uid === process.getuid()) ? stat.mtimeMs : null; } catch { return null; } },
     }),
-    basis?null:readRunActivity(session,readWatchedPaths(site,[]).files,{now:Date.now,open:openDiagnosticSnapshot,probe:probeLocalProcess}),
+    basis?null:readRunActivity(session,readWatchedPaths(site,[]).files,{machine:site.machine,now:Date.now,open:openDiagnosticSnapshot,probe:probeLocalProcess}),
   ]);
   if(!runs)return scratch;
   return {busy:[...scratch.busy,...runs.busy],unknown:scratch.unknown+runs.unknown,details:[...scratch.details,...runs.details]};

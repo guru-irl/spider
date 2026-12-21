@@ -452,7 +452,11 @@ export async function readLedgerEvidence(site: Site, input: Basis, authority: Wr
       throw error;
     });
     if (!info) continue;
-    check(info.isFile() && info.uid === BigInt(uid) && info.nlink === 1n && (info.mode & 0o7777n) === 0o600n && await realpath(path) === path);
+    const directory = !('authority' in input) && (input.sources.transcriptRoots.includes(path) ||
+      ['locks','v0-locks','move-folder-locks'].some(name=>path===join(site.root,'roam',name)));
+    check(info.uid === BigInt(uid) && await realpath(path) === path && (directory
+      ? info.isDirectory() && (info.mode & 0o7777n) === 0o700n
+      : info.isFile() && info.nlink === 1n && (info.mode & 0o7777n) === 0o600n));
     data.files.push({ path, dev: info.dev, ino: info.ino });
   }
   for (const path of ('authority' in input?input.transcriptRoots:input.sources.transcriptRoots)) {
@@ -652,8 +656,9 @@ async function classify(site: Site, saved: readonly Session[], input: Basis, io:
     stopped.add(item.pid);
   }
   for (const run of data.runs) {
-    check(typeof run.session === 'string' && run.session && ['done', 'failed', 'cancelled'].includes(run.status) && positive(run.pid));
-    stopped.add(run.pid);
+    check(typeof run.session === 'string' && run.session && ['done', 'failed', 'cancelled'].includes(run.status));
+    if (run.pid === null) check(run.birth === null);
+    else { check(positive(run.pid)); stopped.add(run.pid); }
     if (run.host !== null && owners.get(run.host) !== run.session) { check(positive(run.host)); stopped.add(run.host); }
   }
   for (const pid of stopped) check(positive(pid) && !table.has(pid) && await io.probe(pid) === null);

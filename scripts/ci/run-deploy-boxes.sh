@@ -10,12 +10,16 @@ mkdir -p -m 700 "$scratch/e2"
 # namespaces: PID 42 can belong to a different owner in the very next run.
 for n in {1..7}; do
   echo "R26-box: Linux site $n of 7"
-  mkdir -m 700 "$batch/$n"
+  mkdir -m 700 "$batch/$n" "$batch/$n/manager"
+  # The pinned core delegates startup outside the namespace if it sees
+  # /run/user. Expose the native manager only at the observer's private path.
   sudo /usr/bin/unshare --pid --fork --mount-proc --kill-child --propagation private -- /bin/sh -ec '
     /usr/bin/mount --bind "$1" "$2"
-    shift 2
+    /usr/bin/mount --bind "/run/user/$3" "$2/manager"
+    /usr/bin/mount -t tmpfs -o mode=755,nosuid,nodev,noexec tmpfs /run/user
+    shift 3
     exec /usr/sbin/runuser "$@"
-  ' site "$batch/$n" "$scratch/e2" -u "$(id -un)" -- /usr/bin/env -i \
+  ' site "$batch/$n" "$scratch/e2" "$(id -u)" -u "$(id -un)" -- /usr/bin/env -i \
     PATH="$PATH" HOME="$HOME" USER="$(id -un)" CI=true GITHUB_ACTIONS=true \
     SPIDER_HERDR_E2E_HC="$scratch/herdr-ci/hc" SPIDER_HERDR_E2E_BOX_INPUTS_SHA256="$SPIDER_HERDR_E2E_BOX_INPUTS_SHA256" \
     node scripts/herdr-e2e.mjs --built --tier headless --story R26-box

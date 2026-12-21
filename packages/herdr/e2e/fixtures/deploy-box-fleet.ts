@@ -141,8 +141,12 @@ export async function observeWriters(suite: Suite, box: Box, before: BoxObservat
   // not the manager simulator used by other stories. Only show is requested.
   const ctl = suite.ownPath(join(suite.root, 'systemctl'));
   await copyFile('/usr/bin/systemctl', ctl);
+  const runtime = join(dirname(suite.root), 'manager');
+  const probe = await suite.invoke(ctl, ['--user', 'show', 'spider-roam-supervisor-v0.service', '--property=LoadState'],
+    { HOME: machine.env.HOME, PATH: '/usr/bin:/bin', XDG_RUNTIME_DIR: runtime });
+  expect(probe.exitCode, probe.stderr).toBe(0);
   vi.stubEnv('SPIDER_TEST_ROAM_SYSTEMCTL', ctl);
-  vi.stubEnv('XDG_RUNTIME_DIR', `/run/user/${process.getuid!()}`);
+  vi.stubEnv('XDG_RUNTIME_DIR', runtime);
   vi.stubEnv('XDG_CONFIG_HOME', machine.env.XDG_CONFIG_HOME);
   try {
     const sample = await observeProcesses(site);

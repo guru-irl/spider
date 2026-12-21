@@ -173,7 +173,10 @@ function fieldParams(fields: DecisionFields) {
 
 export function openDecisionStore(db: Db, sessionId: string, now: () => number = () => Date.now()): DecisionStore {
   let needsVersion: ReturnType<Db['prepare']> | undefined, needsChanges: ReturnType<Db['prepare']> | undefined;
-  const write = <T>(fn: () => T): T => db.withRetry(() => db.raw.transaction(fn).immediate());
+  const write = <T>(fn: () => T): T => {
+    db.openForWrite?.();
+    return db.withRetry(() => db.raw.transaction(fn).immediate());
+  };
   function expectOpen(id: DecisionId): OpenDecision {
     const row = db.prepare("SELECT * FROM decisions WHERE session_id = ? AND number = ? AND state = 'open'")
       .get(sessionId, Number(id.slice(1))) as DecisionRow | undefined;
@@ -198,8 +201,10 @@ export function openDecisionStore(db: Db, sessionId: string, now: () => number =
   return {
     readNeeds: () => readSessionNeeds(db, sessionId),
     needsStamp() {
-      needsVersion ??= db.prepare('PRAGMA data_version').pluck();
-      needsChanges ??= db.prepare('SELECT total_changes()').pluck();
+      if (needsVersion?.database !== db.raw || !needsChanges) {
+        needsVersion = db.prepare('PRAGMA data_version').pluck();
+        needsChanges = db.prepare('SELECT total_changes()').pluck();
+      }
       return { source: db.raw, dataVersion: Number(needsVersion.get()), changes: Number(needsChanges.get()) };
     },
     list() {
@@ -207,6 +212,7 @@ export function openDecisionStore(db: Db, sessionId: string, now: () => number =
       return rows.map(fromRow);
     },
     post(fields) {
+      db.openForWrite?.();
       return write(() => {
         const { number, open } = db.prepare(`SELECT COALESCE(max(number), 0) + 1 AS number,
           count(*) FILTER (WHERE state = 'open') AS open FROM decisions WHERE session_id = ?`).get(sessionId) as { number: number; open: number };
@@ -221,6 +227,9 @@ export function openDecisionStore(db: Db, sessionId: string, now: () => number =
     },
     update(id, patch) {
       if (!Object.keys(patch).length) throw new DecisionInputError("update", "Provide at least one decision field to update.");
+      const existing = expectOpen(id);
+      const candidate = validateDecisionFields({ ...fieldsOf(existing), ...patch, ...(patch.recommended === null ? { recommended: undefined } : {}) });
+      if (isDeepStrictEqual(fieldsOf(existing), candidate)) return existing;
       return write(() => {
         const current = expectOpen(id);
         const previous = fieldsOf(current);
@@ -236,6 +245,8 @@ export function openDecisionStore(db: Db, sessionId: string, now: () => number =
       });
     },
     withdraw(id, reason) {
+      expectOpen(id);
+      decisionText(reason, "reason");
       return write(() => {
         const current = expectOpen(id);
         const withdrawReason = decisionText(reason, "reason");
@@ -246,6 +257,10 @@ export function openDecisionStore(db: Db, sessionId: string, now: () => number =
       });
     },
     answer(draft) {
+      const existing = expectOpen(draft.id);
+      if (existing.revision !== draft.revision) throw new DecisionInputError("revision", "This decision was updated. Review it before answering.");
+      validateAnswer(draft.answer, existing);
+      if (draft.note !== undefined && draft.note !== "") decisionText(draft.note, "note");
       return write(() => {
         const current = expectOpen(draft.id);
         if (current.revision !== draft.revision) throw new DecisionInputError("revision", "This decision was updated. Review it before answering.");
@@ -260,6 +275,10 @@ export function openDecisionStore(db: Db, sessionId: string, now: () => number =
     },
     markSeen(id, revision) {
       if (!Number.isSafeInteger(revision) || revision < 1) return;
+      const number = Number(id.slice(1));
+      if (!db.prepare("SELECT 1 FROM decisions WHERE session_id=? AND number=? AND state='open' AND seen_revision < ? AND revision >= ?")
+        .get(sessionId, number, revision, revision)) return;
+      db.openForWrite?.();
       db.prepare(`UPDATE decisions SET seen_revision = @revision
         WHERE session_id = @sessionId AND number = @number AND state = 'open' AND seen_revision < @revision AND revision >= @revision`)
         .run({ sessionId, number: Number(id.slice(1)), revision });
@@ -270,6 +289,10 @@ export function openDecisionStore(db: Db, sessionId: string, now: () => number =
       return rows.map(fromRow) as AnsweredDecision[];
     },
     markDelivered(id) {
+      const number = Number(id.slice(1));
+      if (!db.prepare("SELECT 1 FROM decisions WHERE session_id=? AND number=? AND state='answered' AND delivered_at IS NULL")
+        .get(sessionId, number)) return;
+      db.openForWrite?.();
       db.prepare("UPDATE decisions SET delivered_at = ? WHERE session_id = ? AND number = ? AND state = 'answered' AND delivered_at IS NULL")
         .run(now(), sessionId, Number(id.slice(1)));
     },
@@ -284,6 +307,11 @@ export function openDecisionStore(db: Db, sessionId: string, now: () => number =
     },
     listPullRequests,
     editPullRequests(add, remove) {
+      if (!add.length) {
+        const existing = listPullRequests();
+        if (!remove.some(ref => existing.some(row => row.ref.key === ref.key))) return existing;
+      }
+      db.openForWrite?.();
       return write(() => {
         const existing = new Set(listPullRequests().map(row => row.ref.key));
         const additions = new Map(add.map(ref => [ref.key, ref]));
@@ -299,6 +327,9 @@ export function openDecisionStore(db: Db, sessionId: string, now: () => number =
       });
     },
     savePullRequestResult(row, result, at) {
+      if (!(result.kind === "closed" || result.kind === "rate-limited" || result.kind === "unavailable" || "title" in result)) return false;
+      if (!db.prepare("SELECT 1 FROM status_pull_requests WHERE session_id=? AND key=? AND generation=?")
+        .get(sessionId, row.ref.key, row.generation)) return false;
       return write(() => {
         const identity = [sessionId, row.ref.key, row.generation];
         const guard = "WHERE session_id = ? AND key = ? AND generation = ?";

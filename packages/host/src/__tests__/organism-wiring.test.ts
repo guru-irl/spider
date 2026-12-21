@@ -95,6 +95,8 @@ function setup(sub: string): { pi: ReturnType<typeof fakePi>; ctx: ActionCtx; di
   // Track BEFORE the post-open assertion so a thrown assertion still leaves every
   // handle registered for afterEach cleanup (nothing leaks on the failure path).
   liveFixtures.push(fixture);
+  ctx.db.openForWrite?.();
+  ctx.repoDb.openForWrite?.();
   // Worktree and repo tiers must live inside `dir` (its own git repo); the global DB
   // is a scratch-scoped override that is legitimately OUTSIDE `dir` — it sits as a
   // sibling under `scratch`, one level above the project subdirectory.

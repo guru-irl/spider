@@ -10,10 +10,19 @@ function duration(ms: number): string {
 }
 
 export function createRunSource(db: Db, sessionId: string): RunSource & { listNotices(runId: string): string[] } {
-  const listStmt = db.prepare(
+  // A dock mounted before the first run switches from an empty snapshot
+  // to the real store. Never reuse statements across that switch.
+  const statement = (sql: string) => {
+    let cached: ReturnType<Db["prepare"]> | undefined;
+    return () => {
+      if (!cached || cached.database !== db.raw) cached = db.prepare(sql);
+      return cached;
+    };
+  };
+  const listStmt = statement(
     `SELECT * FROM runs WHERE session_id = ? AND (ended_at IS NULL OR ended_at > ?) ORDER BY started_at ASC`);
-  const getStmt = db.prepare(`SELECT * FROM runs WHERE id = ? AND session_id = ?`);
-  const noticesStmt = db.prepare(`SELECT type, tool,
+  const getStmt = statement(`SELECT * FROM runs WHERE id = ? AND session_id = ?`);
+  const noticesStmt = statement(`SELECT type, tool,
     CASE WHEN type NOT IN ('message', 'tool_result') THEN substr(summary, 1, 2000) END AS summary,
     CASE WHEN type IN ('message', 'tool_result') AND json_valid(payload) THEN json_extract(payload, '$.durationMs') END AS ms
     FROM run_events WHERE run_id = ? AND +session_id = ? AND (
@@ -33,14 +42,14 @@ export function createRunSource(db: Db, sessionId: string): RunSource & { listNo
   };
   return {
     listActive(): RunRow[] {
-      return (listStmt.all(sessionId, Date.now() - RETENTION_MS) as RunRow[]).map(withCost);
+      return (listStmt().all(sessionId, Date.now() - RETENTION_MS) as RunRow[]).map(withCost);
     },
     getRun(runId: string): RunRow | undefined {
-      const row = getStmt.get(runId, sessionId) as RunRow | undefined;
+      const row = getStmt().get(runId, sessionId) as RunRow | undefined;
       return row ? withCost(row) : undefined;
     },
     listNotices(runId: string): string[] {
-      const rows = noticesStmt.all(runId, sessionId) as { type: string; tool: string | null; summary: string | null; ms: number | null }[];
+      const rows = noticesStmt().all(runId, sessionId) as { type: string; tool: string | null; summary: string | null; ms: number | null }[];
       return rows.reverse().flatMap(({ type, tool, summary, ms }) => {
         if (ms !== null && Number.isFinite(ms)) return [type === 'message' ? `response time ${duration(ms)}`
           : `tool time ${duration(ms)}${tool ? ` · ${tool}` : ''}`];

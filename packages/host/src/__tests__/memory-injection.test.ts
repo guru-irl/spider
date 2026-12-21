@@ -485,14 +485,16 @@ describe("production memory injection", () => {
       expect(existsSync(f.repoPath)).toBe(false);
     });
 
-    it(`${entry} doctor reports a setup failure and a last drain in another session with no repo DB`, async () => {
+    it(`${entry} doctor reports a setup failure and a last drain after its first durable write`, async () => {
       vi.stubEnv("PI_SUBAGENT_CHILD", "0");
       const f = fixture(`setup-absent-${entry}`);
       const handlers: CompactHook[] = [];
       const { tool, commands, messages } = organismDoctor(handler => handlers.push(handler));
       expect(handlers).toHaveLength(1);
       const badContext = { cwd: f.cwd, sessionManager: { getSessionId: () => "setup-session", getBranch() { throw new Error("capture failed"); } } };
+      expect(existsSync(f.repoPath)).toBe(false);
       await handlers[0]!({}, badContext);
+      expect(existsSync(f.repoPath)).toBe(true);
       const check = async (sessionId: string) => {
         const context = { cwd: f.cwd, sessionManager: { getSessionId: () => sessionId } };
         return entry === "tool"
@@ -506,7 +508,7 @@ describe("production memory injection", () => {
       expect(other.lines.join("\n")).toContain("organism: last drain in this worktree (session setup-session,");
       expect(other.lines.join("\n")).toContain(": failed");
       expect(other.ok).toBe(false);
-      expect(existsSync(f.repoPath)).toBe(false);
+      expect(existsSync(f.repoPath)).toBe(true);
     });
   }
 

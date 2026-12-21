@@ -41,6 +41,8 @@ export function createLedgerRunRuntime(
     const { db, owner } = grant;
     const check = () => grant.assertCanWrite();
     const pages = createResultPages(db, owner, run => run(), consume => {
+      grant.assertCanWrite();
+      db.openForWrite?.();
       const write = () => {
         consume();
         grant.assertCanWrite();

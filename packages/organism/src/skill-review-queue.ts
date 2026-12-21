@@ -7,6 +7,7 @@ import type { SkillCandidate } from "./types.js";
 interface QueuedSkill { name: string; category: string | null; body: string; origin: SkillReviewCandidate["origin"]; related: string | null; created_at: number; attempts: number; last_error: string | null }
 interface QueueOptions extends SkillReviewOptions { onDeferred?: (retryAt: number) => void }
 export function enqueueSkillReview(db: Db, candidate: SkillCandidate): boolean {
+  db.openForWrite?.();
   return db.prepare(`INSERT OR IGNORE INTO skill_review_queue(name,category,body,origin,related,created_at) VALUES (?,?,?,'learner',?,?)`)
     .run(candidate.name, candidate.category ?? null, candidate.body, JSON.stringify(candidate.related ?? []), Date.now()).changes > 0;
 }
@@ -22,6 +23,8 @@ export function skillReviewQueueStatus(db: Db): { pending: number; recent: Array
  * and processes; a crashed owner expires after the maximum in-flight review budget. */
 export async function runSkillReviewQueue(db: Db, opts: QueueOptions): Promise<void> {
   if (process.env.PI_SUBAGENT_CHILD === "1" || !opts.reviewer || opts.signal?.aborted) return;
+  if (!db.prepare("SELECT 1 FROM skill_review_queue LIMIT 1").get()) return;
+  db.openForWrite?.();
   // Organism-owned state is created lazily so older sessions can still open the repo DB.
   db.exec(`CREATE TABLE IF NOT EXISTS skill_review_outage (
     id INTEGER PRIMARY KEY CHECK (id=1), retry_at INTEGER NOT NULL, failures INTEGER NOT NULL

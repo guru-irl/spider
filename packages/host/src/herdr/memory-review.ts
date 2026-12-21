@@ -2,40 +2,55 @@
 // Copyright (c) 2026 Gurupungav Narayanan
 // Memory review for the Herdr panel, with no pi session: the same staging
 // functions as `spider control memory sub=approve|reject`, behind the CLI.
-import { openGlobal, openGlobalReadOnly, openRepo, openRepoReadOnly, type Db } from '@spider/db-core';
+import { openExistingRepo, openGlobal, openGlobalReadOnly, openRepoReadOnly, resolveProject, type Db } from '@spider/db-core';
 import { resolveSessionRunProject } from '../session-run-db.js';
 import { approvePending, getMemory, rejectPending, MemoryOverflowError, PeerMemoryApprovalError, type MemoryApprovalRequester, type MemoryScope } from '@spider/memory';
 import { listPendingWithOrigin, memoryOriginLabels } from '../pending-memory.js';
 
 export interface MemoryReviewDbs {
   openGlobal(): Db;
-  /** A registered repo's DB for reading, or null when spider does not know the repo or it has no DB. */
+  /** A bound repo's DB for reading, or null when it has no accessible DB. */
   readRepo(repoKey: string): Db | null;
-  /** A registered repo's DB for a decision, or null when spider does not know the repo or it has no DB. */
+  /** A bound repo's existing DB for a decision; never creates a store. */
   writeRepo(repoKey: string): Db | null;
+  knowsRepo?(repoKey: string): boolean;
 }
 export interface MemoryReviewItem { scope: MemoryScope; repoKey: string | null; uuid: string; category: string; content: string; createdAt: number; origin?: string }
 export type MemoryReviewTarget = { scope: 'global'; repoKey: null; uuid: string } | { scope: 'repo'; repoKey: string; uuid: string };
-export type MemoryReviewFailure = { ok: false; code: 'unknown-repo' | 'not-pending' | 'memory-full' | 'unavailable' | 'peer-approval-required'; message: string };
+export type MemoryReviewFailure = { ok: false; code: 'unknown-repo' | 'memory-review-unbound-repo' | 'not-pending' | 'memory-full' | 'unavailable' | 'peer-approval-required'; message: string };
 export type MemoryReviewDecision = { ok: true; op: 'approve' | 'reject'; uuid: string } | MemoryReviewFailure;
 
-/** Repo keys come from the panel; only repos spider registered may be opened. */
-function registeredRepo(repoKey: string): boolean {
+/** Repo-only operations require a registered project or a live project binding. */
+function boundRepo(repoKey: string): boolean {
   const global = openGlobalReadOnly();
   if (!global) return false;
-  try { return Boolean(global.withRetry(() => global.prepare('SELECT 1 FROM projects WHERE repo_key = ? LIMIT 1').get(repoKey))); }
-  finally { global.close(); }
+  let bindings: { worktree_root: string }[];
+  try {
+    if (global.prepare('SELECT 1 FROM projects WHERE repo_key = ? LIMIT 1').get(repoKey)) return true;
+    bindings = global.prepare('SELECT DISTINCT worktree_root FROM session_bindings').all() as typeof bindings;
+  } finally { global.close(); }
+  return bindings.some(({ worktree_root }) => {
+    try { return resolveProject(worktree_root, { explicitCwd: true, mode: 'read-only' }).repoKey === repoKey; }
+    catch { return false; } // An unavailable or unproved binding grants no access.
+  });
 }
+class UnboundRepoError extends Error {}
 export function createMemoryReviewDbs(): MemoryReviewDbs {
-  const readRepo = (repoKey: string) => registeredRepo(repoKey) ? openRepoReadOnly(repoKey) ?? null : null;
+  const readRepo = (repoKey: string) => boundRepo(repoKey) ? openRepoReadOnly(repoKey) ?? null : null;
   return {
     openGlobal,
     readRepo,
+    knowsRepo: boundRepo,
     writeRepo(repoKey) {
-      const existing = readRepo(repoKey);
-      if (!existing) return null;
-      existing.close();
-      return openRepo(repoKey);
+      if (!boundRepo(repoKey)) {
+        const existing = openRepoReadOnly(repoKey);
+        if (!existing) return null;
+        existing.close();
+        throw new UnboundRepoError();
+      }
+      const db = openExistingRepo(repoKey);
+      if (db && !boundRepo(repoKey)) { db.close(); throw new UnboundRepoError(); }
+      return db ?? null;
     },
   };
 }
@@ -71,8 +86,16 @@ export function listMemoryReview(dbs: MemoryReviewDbs, repoKeys: readonly string
 
 /** Approve or reject one staged memory; anything not waiting for review is left alone. */
 export function decideMemoryReview(dbs: MemoryReviewDbs, op: 'approve' | 'reject', target: MemoryReviewTarget, requester: MemoryApprovalRequester = 'agent'): MemoryReviewDecision {
-  const db = target.scope === 'global' ? dbs.openGlobal() : dbs.writeRepo(target.repoKey);
-  if (!db) return { ok: false, code: 'unknown-repo', message: "Spider doesn't know this memory's repo." };
+  let db: Db | null;
+  try { db = target.scope === 'global' ? dbs.openGlobal() : dbs.writeRepo(target.repoKey); }
+  catch (error) {
+    if (error instanceof UnboundRepoError) return { ok: false, code: 'memory-review-unbound-repo', message: 'Register or bind a project to this repo before reviewing its memory.' };
+    throw error;
+  }
+  if (!db) {
+    if (target.scope === 'repo' && dbs.knowsRepo?.(target.repoKey)) return { ok: false, code: 'not-pending', message: 'This repo has no memory waiting for review.' };
+    return { ok: false, code: 'unknown-repo', message: "Spider doesn't know this memory's repo." };
+  }
   try {
     return db.withRetry((): MemoryReviewDecision => {
       // rejectPending retires any row; check it is still staged first.

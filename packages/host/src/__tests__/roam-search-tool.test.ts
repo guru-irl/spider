@@ -93,7 +93,7 @@ it("session search finds the caller's unroamed history without registration writ
     expect(mixed.details.map((hit: { snippet: string }) => hit.snippet).sort()).toEqual([
       "needle caller history", "needle caller run", "needle override session",
     ]);
-    expect(global.db.prepare("SELECT project_key FROM projects").pluck().all()).toEqual([elsewhere]);
+    expect(global.db.prepare("SELECT * FROM projects").all()).toEqual(before);
     expect(db.prepare("SELECT count(*) FROM run_events WHERE type='spider_usage_reported'").pluck().get()).toBe(0);
   } finally { db.close(); }
 }, 5000);

@@ -198,7 +198,8 @@ export function parseV0Control(argv: readonly string[]): V0PublicControl | null 
 
 export async function runV0Control(control: V0PublicControl, config: RoamConfig,
   catalog: readonly { id: string; name: string | null }[], services: V0PlacementControlServices,
-  io: V0CommandIO, options: { json?: boolean; isForgotten?: (machineId: string) => boolean } = {}): Promise<number> {
+  io: V0CommandIO, options: { json?: boolean; isForgotten?: (machineId: string) => boolean; hasNativeSession?: (id: SessionId) => Promise<boolean>;
+    liveSessions?: (selector: string) => Promise<readonly { id: string; name: string | null; broken?: true; nameIncomplete?: true }[]> } = {}): Promise<number> {
   const emit = (result: V0Result<RelocateSuccess | StoppedRelocateSuccess | SettledHome>): number => {
     const nextStep = !config.intercom.enabled && result.ok && "disposition" in result.value && result.value.disposition === "already-home" &&
       "firstHomeAssigned" in result.value && result.value.firstHomeAssigned === true &&
@@ -236,11 +237,44 @@ export async function runV0Control(control: V0PublicControl, config: RoamConfig,
   const refuse = (refusal: V0Refusal) => emit({ ok: false, refusal });
   if (config.role !== "hub" || config.machineId !== config.hubMachineId) return refuse({ code: "mac-required", message: "Relocation and home reassignment must run on the Mac.", nextStep: "Run this command on the Mac." });
   if (control.kind === "relocate" && !config.enabled) return refuse({ code: "replication-disabled", message: "Relocation needs replication enabled.", nextStep: "Enable replication on the Mac, then retry relocation." });
-  const resolved = resolveControlSession(control.session, catalog);
+  let live: readonly { id: string; name: string | null; broken?: true; nameIncomplete?: true }[] = [];
+  if (control.kind === "relocate" && options.liveSessions) {
+    try { live = await options.liveSessions(control.session); }
+    catch { return refuse({ code: "home-unavailable", message: "The local session catalog could not be read safely.", nextStep: "Run spider roam doctor to check the local sessions, then retry." }); }
+  }
+  // A verified name in the transcript tail is newer than its catalog entry.
+  const liveNames = new Map(live.filter(row => !row.broken && row.name !== null).map(row => [row.id, row.name]));
+  const effectiveCatalog = catalog.map(row => liveNames.has(row.id) ? { ...row, name: liveNames.get(row.id)! } : row);
+  const candidates = [...effectiveCatalog, ...live];
+  let resolved = resolveControlSession(control.session, candidates);
+  // Fresh native sessions have no project row yet. Only a full Pi UUID with
+  // one local transcript can bypass the catalog; the hub verifies it again.
+  if ("reason" in resolved && !resolved.candidates.length && control.kind === "relocate" && options.hasNativeSession &&
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(control.session)) {
+    try {
+      if (await options.hasNativeSession(control.session as SessionId)) resolved = { sessionId: control.session };
+    } catch { return refuse({ code: "home-unavailable", message: "The local session catalog could not be read safely.", nextStep: "Run spider roam doctor to check the local sessions, then retry." }); }
+  }
   if ("reason" in resolved) return refuse({
     code: resolved.candidates.length ? "ambiguous-session" : "session-not-found",
     message: resolved.candidates.length ? `Session matches multiple candidates: ${resolved.candidates.join(", ")}.` : "The session was not found.",
     nextStep: resolved.candidates.length ? "Retry with one full session ID from those candidates." : "Choose an existing session ID or exact name.",
+  });
+  // A UUID prefix cannot match another ID unless that ID has the prefix.
+  // For a name, an unreadable or truncated transcript remains a possible
+  // collision only when the catalog has no name for that live session.
+  const idPrefix = resolved.sessionId.startsWith(control.session) &&
+    !candidates.some(row => row.name === control.session);
+  if (control.session !== resolved.sessionId && live.some(row => row.id !== resolved.sessionId &&
+      (row.nameIncomplete || row.broken && row.name === null) &&
+      !effectiveCatalog.some(entry => entry.id === row.id && entry.name !== null) &&
+      (!idPrefix || row.id.startsWith(control.session)))) return refuse({
+    code: "ambiguous-session", message: "A live session name could not be verified within the lookup limit.",
+    nextStep: "Retry with the full session ID.",
+  });
+  if (live.some(row => row.id === resolved.sessionId && row.broken)) return refuse({
+    code: "source-binding-unproved", message: "The selected live session could not be verified.",
+    nextStep: "Restore the session transcript and its folder, then retry.",
   });
   const destinationMachine = resolveControlMachine(control.machine, config);
   if (!destinationMachine) return refuse({ code: "machine-not-found", message: "The destination does not identify exactly one machine.", nextStep: "Use mac or one configured machine ID or alias." });

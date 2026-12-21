@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import type { MessagePort } from "node:worker_threads";
 import type { ConversationEvent, ConversationJob, ConversationTarget } from "./protocol.js";
 
-export interface ConversationWorkerDeps { resolveTarget(cwd: string): ConversationTarget | undefined }
+export interface ConversationWorkerDeps { resolveTarget(cwd: string, job: ConversationJob["type"]): ConversationTarget | undefined }
 
 type Warning = Extract<ConversationEvent, { type: "warning" }>;
 
@@ -25,7 +25,7 @@ export function bootConversationWorker(port: MessagePort, deps: ConversationWork
   const post = (event: ConversationEvent) => port.postMessage(event);
 
   async function run(job: ConversationJob): Promise<void> {
-    const target = deps.resolveTarget(job.cwd);
+    const target = deps.resolveTarget(job.cwd, job.type);
     if (!target) return;
     const db = target.open();
     try {

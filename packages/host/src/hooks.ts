@@ -20,7 +20,7 @@
 // intentionally NOT registered here to avoid double-registration.
 import { openGlobal, type ProjectInfo, appendEvent, type Db } from "@spider/db-core";
 import { StoreProofError } from "@spider/db-core/roam/store-links";
-import { openSessionRunDb, resolveSessionRunProject, sessionStateProject } from "./session-run-db";
+import { openSessionRunDb, preparedForBackgroundWrites, resolveSessionRunProject, sessionStateProject } from "./session-run-db";
 import * as piHost from "@earendil-works/pi-coding-agent";
 import type { BeforeAgentStartEvent, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { statSync } from "node:fs";
@@ -143,8 +143,9 @@ export function registerHooks(pi: PiLikeAPI, herdrGuard?: HerdrToolGuard, admitt
               try {
                 const sessionId = sessionIdOf(ctx);
                 if (sessionId) {
-                  db = openSessionRunDb(cwdOf(ctx) ?? process.cwd(), sessionId).db;
-                  appendEvent(db, {
+                  const child = process.env.PI_SUBAGENT_CHILD === "1";
+                  db = openSessionRunDb(cwdOf(ctx) ?? process.cwd(), sessionId, undefined, child ? "existing" : "write", ctx).db;
+                  if (!db.raw.memory && (!child || preparedForBackgroundWrites(projectOf(cwd, ctx)))) appendEvent(db, {
                     sessionId, ts: Date.now(), phase: "after", tool: "memory",
                     description: `memory injection failed: ${String((error as Error)?.message ?? error)}`,
                   });
@@ -182,6 +183,7 @@ export function registerHooks(pi: PiLikeAPI, herdrGuard?: HerdrToolGuard, admitt
           const logFailure = (tool: string, error: unknown) => {
             if (!db) return;
             try {
+              if (!preparedForBackgroundWrites(resolveSessionRunProject(cwd, sessionId))) return;
               appendEvent(db, {
                 sessionId, ts: Date.now(), phase: "after", tool,
                 description: `${tool} failed: ${String((error as Error)?.message ?? error)}`,
@@ -189,8 +191,13 @@ export function registerHooks(pi: PiLikeAPI, herdrGuard?: HerdrToolGuard, admitt
             } catch { /* a diagnostic must not break session start */ }
           };
           try {
-            db = openSessionRunDb(cwd, sessionId).db;
+            const opened = openSessionRunDb(cwd, sessionId, undefined, "existing");
+            db = opened.db;
             globalDb = openGlobal();
+            if (db.raw.memory || !preparedForBackgroundWrites(opened.project)) {
+              await pollPendingMessages(globalDb, sessionId, pi);
+              return;
+            }
             upsertSession(db, sessionId, ctx, event?.reason ?? null);
 
             // Keep these connection lifetimes through the asynchronous operations,

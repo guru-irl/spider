@@ -10,7 +10,9 @@ import {
   bus,
   openDb,
   openDbAt,
+  openGlobal,
   paths,
+  resolveProject,
   resolveProjectReadOnlyIn,
   setGlobalDbPathForTests,
 } from '@spider/db-core';
@@ -165,6 +167,17 @@ it.each([false, true])('refuses arbitrary notifications and points to ask/status
   const note = await f.call('retired', { action: 'notify', message: 'Choose a fix', urgency: 'attention', cwd: '/nonexistent/unsafe-cwd' });
   expect(note).toMatchObject({ isError: true, content: [{ type: 'text', text: expect.stringMatching(/retired.*ask post.*status set/i) }] });
   expect(f.queue).not.toHaveBeenCalled();
+});
+
+it('prepares an existing unregistered history before storing a notification', () => {
+  const f = fixture();
+  f.db().close();
+  const project = resolveProject(f.root, { mode: 'read-only' });
+  expect(existsSync(project.repoDbPath)).toBe(false);
+  expect(notifyHandler({ action: 'notify', message: 'A notice' },
+    { cwd: f.root, sessionId: 'parent-session', toolCallId: 'notice-1' } as ActionCtx, f.queue)).toMatchObject({ ok: true });
+  expect(existsSync(project.repoDbPath)).toBe(true);
+  expect(openGlobal().prepare('SELECT db_path FROM projects WHERE project_key=?').pluck().get(project.projectKey)).toBe(project.dbPath);
 });
 
 it('stores with no app and no Herdr activation', async () => {

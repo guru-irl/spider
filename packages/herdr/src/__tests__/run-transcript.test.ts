@@ -40,7 +40,7 @@ describe('owned host transcript source', () => {
     const repos = ['a', 'b', 'c'].map(name => { const path = join(root, name); mkdirSync(path); execFileSync('git', ['init', '-q', path]); return path; });
     const globalRoot = join(root, 'global'); mkdirSync(globalRoot); vi.stubEnv('SPIDER_GLOBAL_ROOT', globalRoot);
     setGlobalDbPathForTests(scratchDbPath('source-binding-global')); const global = openGlobal(); bindSession(global, 'bound-owner', repos[1]);
-    const opened = openSessionRunDb(repos[0], 'bound-owner'); const store = new RunStore(opened.db);
+    const opened = openSessionRunDb(repos[0], 'bound-owner', undefined, "write"); const store = new RunStore(opened.db);
     const runId = store.create({ sessionId: 'bound-owner', agent: 'worker' }).id as RunId; store.start(runId);
     const owner = { sessionId: 'bound-owner', generation: 'activation', cwd: repos[0] } as Owner;
     const source = createRunTranscriptSource({ owner: () => owner, transcriptRoots: () => [root] }); const frames: RunViewFrame[] = [];

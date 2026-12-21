@@ -348,7 +348,7 @@ export type ApprovalPorts = {
 async function decisionFromStore(_root:string,id:string,scope:DecisionScope):Promise<DecisionUse & {project:string}> {
   const session = process.env.PI_SPIDER_TOP_SESSION_ID || process.env.PI_SPIDER_SESSION_ID || process.env.PI_SESSION_ID;
   if (!session || !isMachineId(session)) throw Error("decision-session-unavailable");
-  const project = resolveDecisionProject(process.cwd(),session,"read-only");
+  const project = resolveDecisionProject(process.cwd(),session);
   if (project.catalogUnavailable) throw Error("decision-unavailable");
   const db = openProjectReadOnly(project);
   if (!db) throw Error("decision-unavailable");

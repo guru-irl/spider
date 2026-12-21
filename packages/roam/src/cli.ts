@@ -9,6 +9,7 @@ import { RELAY_HOLD_MS, RELAY_POLL_MAX_BYTES } from "@spider/intercom/relay-prot
 import { parseV0AgentReply, parseV0AgentRequest, parseV0RelayAgentRequest, V0_INTERCOM_BYTES, type V0AgentReply } from "@spider/intercom/roam-v0";
 import { readPeerRevocation } from "./revocation";
 import { skippedProjectDbNotice, v0SessionCatalog } from "./relocate/session-catalog";
+import { hasNativeSessionTranscript, liveNativeSessions } from "./relocate/ordinary-source";
 import { requestV0Services, runV0Service, type V0PlacementControlServices } from "./relocate/service";
 import { startMaintenanceHub } from "./maintenance-hub";
 import { startV0Hub, runV0Agent, V0HubLockRefusal, recoverMacHomeWithoutHub } from "./relocate/runtime";
@@ -448,7 +449,8 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { l
       }
     } };
     return runV0Control(control, config, catalog, services, { ...io, confirmation },
-      { json, isForgotten: machineId => readPeerRevocation(root, machineId) });
+      { json, isForgotten: machineId => readPeerRevocation(root, machineId), hasNativeSession: hasNativeSessionTranscript,
+        liveSessions: selector => liveNativeSessions(root, config.limits.sessionBytes, selector) });
   }
   if (argv[0] === "move" || argv[0] === "roam" && argv[1] === "move") {
     const json = argv.at(-1) === "--json";

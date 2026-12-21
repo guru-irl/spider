@@ -35,7 +35,7 @@ if (( ${#missing[@]} )); then
   trap 'rm -rf -- "$archive_repo"' EXIT
   git init -q "$archive_repo"
   for commit in "${missing[@]}"; do
-    git -C "$archive_repo" fetch --depth=1 --no-tags "$(git remote get-url origin)" "$commit"
+    git -c gc.auto=0 -c maintenance.auto=false -C "$archive_repo" fetch --depth=1 --no-tags "$(git remote get-url origin)" "$commit"
   done
 fi
 

@@ -1,11 +1,11 @@
 import { withPiEvents, hostUnitPorts } from './fixtures/pi-events';
 import { accentFixtureTheme } from './fixtures/accent-theme';
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { join, resolve } from "node:path";
-import { openDbAt, paths, setGlobalDbPathForTests } from "@spider/db-core";
+import { openDbAt, openForWrite, paths, resolveProject, setGlobalDbPathForTests } from "@spider/db-core";
 import spiderExtension from "../extension";
 import { HostEmbeddingRuntime } from "../embedding-runtime";
 import * as admission from "../roam/admission";
@@ -360,7 +360,9 @@ it("nonparticipating sessions keep existing startup without ID lock", async () =
   vi.stubEnv("GIT_CEILING_DIRECTORIES", root); vi.stubEnv("PI_SUBAGENT_CHILD", "0");
   paths.globalRoot = globalRoot; vi.stubEnv("SPIDER_GLOBAL_ROOT", globalRoot); setGlobalDbPathForTests(join(globalRoot, "spider.db"));
   const global = openDbAt(join(globalRoot, "spider.db"), "global");
-  const worktree = openDbAt(join(cwd, ".spider", "project.db"), "worktree");
+  const project = resolveProject(cwd, { mode: "read-only" });
+  const worktree = openForWrite(project, "worktree");
+  onTestFinished(() => { if (worktree.raw.open) worktree.close(); if (global.raw.open) global.close(); });
   worktree.prepare("INSERT INTO sessions(id, reason, started_at) VALUES (?, ?, ?)").run("ordinary-session", "unchanged", 1);
   const file = join(root, "session.jsonl");
   writeFileSync(file, JSON.stringify({ type: "session", version: 3, id: "ordinary-session", cwd }) + "\n");

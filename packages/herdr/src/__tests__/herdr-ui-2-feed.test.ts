@@ -59,7 +59,7 @@ beforeEach(async () => {
   registerProject(project);
   scheduler = new SessionScheduler({ appendEntry() {}, sendUserMessage() {} } as unknown as ExtensionAPI, { resolveTimeZone: tz => tz ?? 'UTC', parseAt: Date.parse, formatInZone: at => new Date(at).toISOString(), parseCron: () => ({}), nextCronAt: () => now });
   options = {
-    resolveRunDb: o => openSessionRunDb(o.cwd, o.sessionId, project),
+    resolveRunDb: o => openSessionRunDb(o.cwd, o.sessionId, project, 'existing'),
     openApprovalDbs: () => ({ global: openDb(globalPath), repo: null }),
     runEvents: bus, scheduler,
     readUsage: async () => ({ snapshots: [], budget: 5000, correctedMonth: 1284.4, correctedWindow: null, updatedAt: now - 4 * 60000 }),

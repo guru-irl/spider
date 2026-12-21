@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdirSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { openDbAt } from "@spider/db-core";
-import { freshDb, testScratchPath } from "./helpers/testutil";
+import { freshDb, registeredDb, testScratchPath } from "./helpers/testutil";
 import { resetSharedRegistryForTests, getShared } from "../child-registry";
 import type { ChildHandle, Spawner } from "../runner";
 
@@ -45,10 +45,11 @@ function activation(db: Fixture["db"], sessionId = "sess"): Fixture {
 const sessionCtx = (sessionId: string) => ({ sessionManager: { getSessionId: () => sessionId } });
 const shutdown = (a: Fixture, reason: string) => a.hooks.get("session_shutdown")!({ type: "session_shutdown", reason }, sessionCtx(a.sessionId));
 
+let cleanupRegistered: (() => void) | undefined;
 beforeEach(() => { vi.stubEnv("PI_SUBAGENT_CHILD", "0"); resetSharedRegistryForTests(); });
 afterEach(async () => {
   const coords = await import("../coordinators");
-  coords.teardownAll(); resetSharedRegistryForTests(); vi.unstubAllEnvs(); vi.useRealTimers();
+  coords.teardownAll(); resetSharedRegistryForTests(); cleanupRegistered?.(); cleanupRegistered = undefined; vi.unstubAllEnvs(); vi.useRealTimers();
 });
 
 async function launch(mods: Mods, a: Fixture, child: ReturnType<typeof fakeChild>, args: Record<string, unknown> = { task: "do it", agent: "worker", name: "bg" }) {
@@ -131,11 +132,12 @@ describe("I1: every registry operation is scoped to one session", () => {
 
 describe("I3: quit disposes children that were detached but never adopted", () => {
   it("kills the child and finalizes its row as cancelled with a shutdown reason", async () => {
-    const path = testScratchPath(`reload-${randomUUID()}.db`);
-    const db = openDbAt(path, "project");
+    const fixture = registeredDb(), db = fixture.db;
+    cleanupRegistered = () => { if (db.raw.open) db.close(); fixture.cleanup(); };
     const child = fakeChild();
     const A = activation(db);
-    A.ctx.runDbPath = path; // the registry finalizes the row through the entry's own DB path
+    A.ctx.cwd = fixture.cwd;
+    A.ctx.runDbPath = db.raw.name; // the registry finalizes the row through the entry's own DB path
     const run = await launch(await loadBuild(), A, child);
     await shutdown(A, "reload");
     expect(status(db, run.id)).toBe("running");

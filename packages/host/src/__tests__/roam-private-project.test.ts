@@ -180,7 +180,7 @@ it("runs session producers without writing into the arrival directory", async ()
   const fresh = hooksAt(launchFolder);
   await fresh.start();
   expect.soft(fresh.prompt()).toContain(privateMemory);
-  const run = openSessionRunDb(launchFolder, sessionId);
+  const run = openSessionRunDb(launchFolder, sessionId, undefined, "write");
   try { expect(run.db.raw.name).toBe(project.dbPath); }
   finally { run.db.close(); }
   let history: ReturnType<typeof openSessionHistoryDb> | undefined;
@@ -210,7 +210,11 @@ it("tool dispatch routes an explicit cwd independently of the session placement"
   const check = (args: { action: "recall"; cwd?: string }, expected: string) => {
     expect(SPIDER_PARAMETERS.properties.action.enum).toContain(args.action);
     const context = buildActionCtx({} as never, args, sessionId, launchFolder);
-    try { expect(context.repoDb.raw.name).toBe(expected); }
+    try {
+      expect(context.project.repoDbPath).toBe(expected);
+      if (args.cwd) expect(existsSync(expected)).toBe(false);
+      else expect(context.repoDb.raw.name).toBe(expected);
+    }
     finally { for (const db of [context.repoDb, context.db, context.globalDb]) db.close(); }
   };
   check({ action: "recall", cwd: outside }, join(outside, ".spider", "repo.db"));
@@ -471,7 +475,8 @@ it("uses the child's cwd for tools and memory, even with parent bookkeeping", ()
   finally { childRepo.close(); }
   const ctx = buildActionCtx({} as never, { action: "recall" }, sessionId, outside);
   try {
-    expect.soft(ctx.db.raw.name).toBe(join(outside, ".spider", "project.db"));
+    expect(ctx.project.dbPath).toBe(join(outside, ".spider", "project.db"));
+    expect(existsSync(ctx.project.dbPath)).toBe(false);
     expect.soft(ctx.repoDb.raw.name).toBe(join(outside, ".spider", "repo.db"));
   } finally { for (const db of [ctx.repoDb, ctx.db, ctx.globalDb]) db.close(); }
   expect(hooksAt(outside).prompt()).toContain("Child's own fact");
@@ -615,7 +620,7 @@ it("reuses a placement's fetch cache from a different cwd", async () => {
 });
 
 it("discovers a linked run transcript through the private state directory", async () => {
-  const projectDb = openSessionRunDb(launchFolder, sessionId).db;
+  const projectDb = openSessionRunDb(launchFolder, sessionId, undefined, "write").db;
   const run = new RunStore(projectDb).create({ sessionId, agent: "worker" });
   projectDb.close();
   const file = join(project.stateRoot, "agent-tmp", "subagent-sessions", run.id, `${run.id}.jsonl`);
@@ -776,7 +781,7 @@ it("uses native cwd config for an agents footer bound to another project", () =>
 it("uses placed private config for the agents footer", () => {
   controlConfig("set", outside, "ui.footer", false);
   controlConfig("set", project, "ui.footer", true);
-  const db = openSessionRunDb(launchFolder, sessionId).db;
+  const db = openSessionRunDb(launchFolder, sessionId, undefined, "write").db;
   db.prepare("INSERT INTO runs (id, session_id, agent, status, step_count, token_count, started_at) VALUES ('private-ui', ?, 'worker', 'running', 1, 0, 0)").run(sessionId);
   const widgets = new Map<string, unknown>();
   const ui = { widgets, setWidget: (key: string, value: unknown) => value === undefined ? widgets.delete(key) : widgets.set(key, value),
@@ -938,7 +943,7 @@ it("opens new organism handles when a project's database path changes", async ()
     expect(second.db.raw).not.toBe(first.db.raw);
     expect(runtime.peekLastDrain("organism-relink", updated)).toBeUndefined();
     const check = openDbAt(replacement, "worktree");
-    try { expect(check.prepare("SELECT id FROM sessions WHERE id=?").get("organism-relink")).toEqual({ id: "organism-relink" }); }
+    try { expect(check.prepare("SELECT id FROM sessions WHERE id=?").get("organism-relink")).toBeUndefined(); }
     finally { check.close(); }
     expect(() => runtime.resolve({ cwd, sessionId: "organism-relink", project: { ...updated, repoDbPath: join(root, "wrong-repo.db") } })).toThrow(/link changed/i);
   } finally { runtime.dispose(); }

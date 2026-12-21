@@ -122,8 +122,18 @@ jobs:
       - name: Install SQLite CLI
         run: command -v sqlite3 || (sudo apt-get update && sudo apt-get install -y sqlite3)
 
+      # npm ci runs prepare, which builds the package.
       - name: Install
         run: npm ci
+
+      - name: Verify package contents
+        run: |
+          mkdir -p "$PWD/.spider/scratch/packaging"
+          export TMPDIR="$PWD/.spider/scratch/tmp"
+          export npm_config_foreground_scripts=false npm_config_pack_destination="$PWD/.spider/scratch/packaging"
+          npm pack --json --ignore-scripts | node -e "require('./scripts/check-package-files.cjs')"
+          TARBALL=$(node -e "process.stdout.write(JSON.parse(require('node:fs').readFileSync('.spider/scratch/packaging/pack.json', 'utf8'))[0].filename)")
+          node scripts/assert-bundle.mjs --package ".spider/scratch/packaging/$TARBALL" --commit "$(git rev-parse --short HEAD)"
 
       - name: Remove runner runtime directory
         run: |
@@ -147,6 +157,7 @@ jobs:
         run: bash scripts/ci/install-herdr-core.sh
 
       - name: Run test files
+        id: herdr_tests
         env:
           FILES: ${{ inputs.files }}
           REPEAT: ${{ inputs.repeat }}
@@ -159,7 +170,20 @@ jobs:
           status=0
           for ((i = 1; i <= REPEAT; i++)); do
             echo "::group::run $i of $REPEAT"
-            env -u PI_SUBAGENT_CHILD -u PI_SUBAGENT_RUN_ID -u PI_SPIDER_DB_PATH -u PI_SPIDER_SESSION_ID -u SPIDER_HERDR_E2E -u SPIDER_HERDR_APP_TESTS -u SPIDER_HERDR_APP_E2E -u SPIDER_HERDR_E2E_RUN_ROOT -u SPIDER_HERDR_E2E_OPTIONS -u SPIDER_HERDR_REAL_MACHINE -u SPIDER_HERDR_TEST_DISPLAY_UUID -u XDG_RUNTIME_DIR TMPDIR="$PWD/.spider/scratch/tmp" SPIDER_HERDR_E2E_HC="$PWD/.spider/scratch/herdr-ci/hc" node node_modules/vitest/vitest.mjs run --config packages/herdr/e2e/vitest.config.ts --reporter=tree "${herdr_files[@]}" || status=1
+            env -u PI_SUBAGENT_CHILD -u PI_SUBAGENT_RUN_ID -u PI_SPIDER_DB_PATH -u PI_SPIDER_SESSION_ID -u SPIDER_HERDR_E2E -u SPIDER_HERDR_APP_TESTS -u SPIDER_HERDR_APP_E2E -u SPIDER_HERDR_E2E_RUN_ROOT -u SPIDER_HERDR_E2E_OPTIONS -u SPIDER_HERDR_REAL_MACHINE -u SPIDER_HERDR_TEST_DISPLAY_UUID -u XDG_RUNTIME_DIR TMPDIR="$PWD/.spider/scratch/tmp" SPIDER_HERDR_E2E_DIRECT_SCENARIOS=1 SPIDER_HERDR_E2E_HC="$PWD/.spider/scratch/herdr-ci/hc" node node_modules/vitest/vitest.mjs run --config packages/herdr/e2e/vitest.config.ts --reporter=tree "${herdr_files[@]}" || status=1
             echo "::endgroup::"
           done
           exit "$status"
+
+      - name: Archive failed Herdr fixtures
+        if: failure() && steps.herdr_tests.outcome == 'failure'
+        run: tar -czf "$RUNNER_TEMP/named-herdr-failures.tar.gz" --exclude='e2/_pack' --exclude='*/node_modules' -C .spider/scratch e2
+
+      - name: Upload failed Herdr fixtures
+        if: failure() && steps.herdr_tests.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: named-herdr-failures
+          path: ${{ runner.temp }}/named-herdr-failures.tar.gz
+          if-no-files-found: error
+          retention-days: 3

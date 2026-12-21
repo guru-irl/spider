@@ -65,7 +65,7 @@ export async function mountedViewerFixture(mode: 'fake' | 'hc', existingRun = fa
     } finally { await cli.dispose(); }
     execFileSync('git', ['init', '-q', h.directories.local]);
     setGlobalDbPathForTests(join(h.directories.global, 'global.db')); const global = openGlobal();
-    const opened = openSessionRunDb(h.directories.local, h.owner!.sessionId), store = new RunStore(opened.db);
+    const opened = openSessionRunDb(h.directories.local, h.owner!.sessionId, undefined, "write"), store = new RunStore(opened.db);
     installLedgerSchema(opened.db); installLedgerReviewSchema(opened.db);
     opened.db.prepare('UPDATE roam_meta SET store_key=coalesce(store_key, ?)').run('worktree:fixture:main');
     const seedSession = (id: string) => {

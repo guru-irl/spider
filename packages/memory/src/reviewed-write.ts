@@ -178,6 +178,7 @@ export async function reviewedWrite(
     try {
       if (replacement) {
         // Lock before reading current target status/size, then archive and insert together.
+        dbs[scope].openForWrite?.();
         saved = dbs[scope].raw.transaction(() => {
           if (!staged) {
             for (const uuid of targets) {

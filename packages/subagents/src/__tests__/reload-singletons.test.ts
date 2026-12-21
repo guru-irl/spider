@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { randomUUID } from "node:crypto";
-import { openDbAt, type Db } from "@spider/db-core";
+import { mkdtempSync, rmSync } from "node:fs";
+import { openForWrite, resolveProject, type Db } from "@spider/db-core";
 import type { ChildRegistryV1, ExitInfo, SharedChildEntry } from "../child-registry";
 import { RunStore } from "../run-store";
 import { testScratchPath } from "./helpers/testutil";
@@ -22,7 +22,7 @@ afterEach(async () => {
   delete globals[exitKey];
   for (const close of teardown.splice(0).reverse()) close();
   vi.useRealTimers();
-  vi.restoreAllMocks();
+  vi.restoreAllMocks(); vi.unstubAllEnvs();
   vi.doUnmock("@spider/db-core");
   vi.doUnmock("../completion-delivery");
   vi.doUnmock("../process-identity");
@@ -30,8 +30,11 @@ afterEach(async () => {
 });
 
 function runDb() {
-  const path = testScratchPath(`reload-singletons/${randomUUID()}/project.db`);
-  const db = openDbAt(path, "project");
+  const cwd = mkdtempSync(testScratchPath("reload-singletons-"));
+  teardown.push(() => rmSync(cwd, { recursive: true, force: true }));
+  vi.stubEnv("GIT_CEILING_DIRECTORIES", testScratchPath("."));
+  const project = resolveProject(cwd, { mode: "read-only" }), path = project.dbPath;
+  const db = openForWrite(project, "worktree");
   teardown.push(() => db.close());
   return { path, db, store: new RunStore(db) };
 }
@@ -49,9 +52,9 @@ function child(runId: string, dbPath: string, sessionId = "owner") {
 function tagDbOpen(file: string, tag: string, openedBy: string[]) {
   vi.doMock("@spider/db-core", async importOriginal => {
     const db = await importOriginal<typeof import("@spider/db-core")>();
-    return { ...db, openDb: (...args: Parameters<typeof db.openDb>) => {
+    return { ...db, openDbReadOnlyAt: (...args: Parameters<typeof db.openDbReadOnlyAt>) => {
       if (args[0] === file) openedBy.push(tag);
-      return db.openDb(...args);
+      return db.openDbReadOnlyAt(...args);
     } };
   });
 }
@@ -144,16 +147,17 @@ it("runs the latest exit sweep through the same process listener", async () => {
   const first = await loadSubagents();
   const id = startRun(db, "owner");
   first.registerShared(child(id, db.path).init);
+  const fixtureListeners = new Set(testExitListeners());
   first.parkSession("owner");
-  const listeners = testExitListeners();
+  const listeners = testExitListeners().filter(listener => !fixtureListeners.has(listener));
   expect(listeners).toHaveLength(1);
   openedBy.length = 0;
 
   vi.resetModules();
   tagDbOpen(db.path, "second", openedBy);
   await loadSubagents();
-  expect(testExitListeners()).toEqual(listeners);
-  runExitListeners();
+  expect(testExitListeners().filter(listener => !fixtureListeners.has(listener))).toEqual(listeners);
+  for (const listener of listeners) listener.call(process, 0);
 
   expect(openedBy).toEqual(["second"]);
   expect(db.store.get(id)?.status).toBe("cancelled");

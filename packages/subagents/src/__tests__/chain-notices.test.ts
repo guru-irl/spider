@@ -2,8 +2,8 @@ import { afterEach, expect, it, vi } from "vitest";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
-import { appendRunEvent, bus, openDbAt } from "@spider/db-core";
-import { freshDb, testScratchPath } from "./helpers/testutil";
+import { appendRunEvent, bus, openDbAt, openGlobal } from "@spider/db-core";
+import { freshDb, registeredDb, testScratchPath } from "./helpers/testutil";
 import { makeRunHandler, makeAsyncNotifier, adoptReloadedChildren } from "../actions/run";
 import { detachForReload, teardownAllAsync } from "../coordinators";
 import { resetSharedRegistryForTests } from "../child-registry";
@@ -19,15 +19,19 @@ interface FakeChild {
 }
 
 const openDbs: ReturnType<typeof freshDb>[] = [];
+let cleanupRegistered: (() => void) | undefined;
 afterEach(async () => {
   await teardownAllAsync();
   resetSharedRegistryForTests();
   for (const db of openDbs.splice(0)) db.close();
+  cleanupRegistered?.(); cleanupRegistered = undefined; vi.unstubAllEnvs();
 });
 
-function fixture(withGlobal = false) {
-  const db = freshDb(); openDbs.push(db);
-  const globalDb = withGlobal ? openDbAt(testScratchPath(`chain-routes-${randomUUID()}.db`), "global") : undefined;
+function fixture(withGlobal = false, registered = false) {
+  const prepared = registered ? registeredDb() : undefined;
+  if (prepared) cleanupRegistered = prepared.cleanup;
+  const db = prepared?.db ?? freshDb(); openDbs.push(db);
+  const globalDb = withGlobal ? prepared ? openGlobal() : openDbAt(testScratchPath(`chain-routes-${randomUUID()}.db`), "global") : undefined;
   if (globalDb) openDbs.push(globalDb);
   const sessionId = `chain-${randomUUID()}`;
   const children: FakeChild[] = [];
@@ -37,7 +41,7 @@ function fixture(withGlobal = false) {
   };
   const firstParent = parent();
   const toasts: string[] = [];
-  const ctx = { db, globalDb, sessionId, cwd: process.cwd(), runDbPath: db.raw.name, pi: firstParent.pi,
+  const ctx = { db, globalDb, sessionId, cwd: prepared?.cwd ?? process.cwd(), runDbPath: db.raw.name, pi: firstParent.pi,
     ui: { notify: (message: string) => toasts.push(message) } };
   const handler = makeRunHandler({ supervise: true, spawner: spec => {
     const supervisor = spec.supervisor!;
@@ -265,7 +269,7 @@ it("does not repeat a delivered stopped step when finalization or adoption runs 
 
 // Break: clearing the route on a failed send loses the pending step after a binding change.
 it("retains the original route until a stopped step is retried in a different binding", async () => {
-  const f = fixture(true);
+  const f = fixture(true, true);
   let attempts = 0;
   f.firstParent.pi.sendMessage = () => { attempts++; throw new Error("step notice unavailable"); };
   await f.handler({ chain: [{ name: "one", task: "fails" }] }, f.ctx);
@@ -341,7 +345,7 @@ it("keeps a long failure in the output once and caps the header cause", async ()
 
 // Break: the handover stops a successful non-final step but its notice claims the chain continues.
 it("reports the unstarted steps when reload interrupts a successful chain step", async () => {
-  const f = fixture();
+  const f = fixture(false, true);
   await f.handler({ chain: [{ name: "one", task: "first" }, { name: "two", task: "not started" }] }, f.ctx);
   await detachForReload(f.sessionId);
   const next = f.parent(), nextCtx = { ...f.ctx, pi: next.pi };

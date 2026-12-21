@@ -23,6 +23,7 @@ interface PropertyRange { keyStart: number; valueStart: number; valueEnd: number
 interface HeaderLayout { cwd: PropertyRange; parent: PropertyRange | null; close: number }
 interface SessionScan {
   manifest: SessionManifest;
+  name: string | null;
   header: Header;
   headerBytes: number;
   headerLayout: HeaderLayout;
@@ -40,7 +41,7 @@ type JsonFrame = {
   kind: "object" | "array"; state: JsonState; scope: JsonScope; target: Record<string, unknown> | null;
   key: string | null; keyStart: number; valueStart: number; precedingComma: number | null; completedKey: string | null;
 };
-const ROOT_KEYS = new Set(["type", "version", "id", "timestamp", "cwd", "parentSession", "parentId", "firstKeptEntryId", "customType", "data"]);
+const ROOT_KEYS = new Set(["type", "version", "id", "timestamp", "cwd", "parentSession", "parentId", "firstKeptEntryId", "customType", "data", "name"]);
 const SEGMENT_KEYS = new Set(["version", "moveId", "epoch", "previousMachine", "nextMachine", "historyMachine", "parentRef"]);
 const REFERENCE_KEYS = new Set(["machineId", "reference"]);
 const jsonSpace = (b: number) => b === 32 || b === 9 || b === 13;
@@ -256,7 +257,7 @@ function scanSession(file: string, expectedId: string, liveLeaf?: string, limits
     const decoder = new TextDecoder("utf-8", { fatal: true });
     const parents = new Map<string, string | null>();
     let header: Header | undefined, headerBytes = 0, headerLayout: HeaderLayout | undefined, lastLeaf: string | undefined;
-    let lastEntry: Record<string, unknown> | undefined, lastLineStart = 0;
+    let lastEntry: Record<string, unknown> | undefined, lastLineStart = 0, name: string | null = null;
     let firstHistoryMachine: string | null = null, lastSegment: Segment | null = null, lastSegmentLineStart: number | null = null;
     let line = new SessionJsonLine(), lineStart = 0, position = 0;
     const buffer = Buffer.allocUnsafe(64 * 1024);
@@ -275,6 +276,7 @@ function scanSession(file: string, expectedId: string, liveLeaf?: string, limits
           !(item.parentId === null || text(item.parentId))) invalid("invalid entry");
       const id = item.id, parent = item.parentId;
       if (parents.has(id) || parent !== null && !parents.has(parent)) invalid("duplicate ID or invalid parent");
+      if (item.type === "session_info") name = typeof item.name === "string" ? item.name : null;
       if (item.type === "compaction") {
         if (!text(item.firstKeptEntryId)) invalid("invalid compaction boundary");
         let current: string | null = parent;
@@ -326,7 +328,7 @@ function scanSession(file: string, expectedId: string, liveLeaf?: string, limits
     if (!named.isFile() || named.dev !== before.dev || named.ino !== before.ino || after.size !== before.size ||
         after.mtimeMs !== before.mtimeMs || after.ctimeMs !== before.ctimeMs) invalid("source changed while reading");
     return {
-      header, headerBytes, headerLayout, parents, firstHistoryMachine, lastSegment, lastSegmentLineStart, lastEntry, lastLineStart,
+      header, headerBytes, headerLayout, parents, firstHistoryMachine, lastSegment, lastSegmentLineStart, lastEntry, lastLineStart, name,
       manifest: { file, sessionId: expectedId, cwd: header.cwd, leaf, size,
         sha256: whole.digest("hex"), historySha256: history.digest("hex"), artifactId: randomUUID() },
     };
@@ -335,6 +337,11 @@ function scanSession(file: string, expectedId: string, liveLeaf?: string, limits
 
 export async function inspectSession(file: string, expectedId: string, liveLeaf?: string, limits?: Readonly<Limits>): Promise<SessionManifest> {
   return scanSession(file, expectedId, liveLeaf, limits).manifest;
+}
+
+export function inspectSessionWithName(file: string, expectedId: string, limits?: Readonly<Limits>): { session: SessionManifest; name: string | null } {
+  const { manifest: session, name } = scanSession(file, expectedId, undefined, limits);
+  return { session, name };
 }
 
 export function inspectSessionSync(file: string, expectedId: string, limits?: Readonly<Limits>): SessionManifest {

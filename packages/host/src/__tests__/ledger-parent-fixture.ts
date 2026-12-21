@@ -158,12 +158,13 @@ export function fixture(version = 15, child = false, human = false, freshParent 
   if (freshParent) {
     // Run normal startup without a Ledger port. Only redirect the ordinary file openers.
     vi.spyOn(core, "openGlobal").mockImplementation(() => open(globalDb.raw.name));
-    vi.spyOn(history, "openSessionRunDb").mockImplementation((dir, id) => {
-      if (dir !== cwd || id !== sessionId) throw Error("Unexpected project");
-      const db = core.openDbAt(project.dbPath, "worktree");
-      handles.push(db);
-      opened.push(db);
-      return { db, dbPath: project.dbPath, project };
+    const openSessionRunDb = history.openSessionRunDb;
+    vi.spyOn(history, "openSessionRunDb").mockImplementation((...args) => {
+      if (args[0] !== cwd || args[1] !== sessionId) throw Error("Unexpected project");
+      const result = openSessionRunDb(...args);
+      handles.push(result.db);
+      opened.push(result.db);
+      return result;
     });
     vi.spyOn(history, "openSessionHistoryDb").mockImplementation(() => ({ db: open(project.dbPath), dbPath: project.dbPath }));
   }

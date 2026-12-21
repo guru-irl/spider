@@ -1,7 +1,7 @@
 import { fixtureIntercom } from "../roam/__tests__/intercom-move-fixture";
 import { withPiEvents, hostUnitPorts } from './fixtures/pi-events';
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -313,6 +313,24 @@ it("wakes an idle runtime on enqueue and honors embeddings.drain false", async (
   await vi.advanceTimersByTimeAsync(30000);
   expect(getVectorState(repo)).toMatchObject({ mapped: 1, pending: 1 });
   expect(controlDoctor(root).lines.join("\n")).toContain("drain=disabled");
+});
+
+it("registers an existing unlisted repo before draining embeddings", async () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const project = resolveProject(root, { mode: "read-only" });
+  const repo = openDbAt(project.repoDbPath, "repo"); dbs.push(repo);
+  addMemory(repo, "repo", { category: "insight", content: "unlisted embedding fixture" });
+  const catalog = openGlobal();
+  expect(catalog.prepare("SELECT 1 FROM projects WHERE project_key=?").get(project.projectKey)).toBeUndefined();
+  const runtime = new HostEmbeddingRuntime(context, async () => ({ model: "fixture", dim: 384,
+    async embed(texts) { return texts.map(() => { const vector = new Float32Array(384); vector[0] = 1; return vector; }); } }));
+  runtime.start();
+  try {
+    await vi.advanceTimersByTimeAsync(5002);
+    expect(getVectorState(repo)).toMatchObject({ mapped: 1, pending: 0 });
+    expect(existsSync(project.dbPath)).toBe(true);
+    expect(catalog.prepare("SELECT 1 FROM projects WHERE project_key=?").get(project.projectKey)).toBeDefined();
+  } finally { await runtime.stop(); }
 });
 
 it("drains the same repo DB path for a non-git project", async () => {

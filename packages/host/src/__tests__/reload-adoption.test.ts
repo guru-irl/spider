@@ -49,15 +49,26 @@ it("prepares an unregistered store before recording an adopted running child's u
   const db = openDbAt(project.dbPath, "worktree");
   let exit!: (value: { exitCode: number; result?: string }) => void;
   const done = new Promise<{ exitCode: number; result?: string }>(resolve => { exit = resolve; });
+  let adopted = false;
+  let stopObserving = () => {};
+  let completion: Promise<void> | undefined;
   try {
     db.prepare("INSERT INTO sessions(id,started_at) VALUES (?,?)").run(sessionId, Date.now());
     const store = new RunStore(db);
     const { id } = store.create({ sessionId, agent: "worker", name: "bg", task: "t" });
     store.start(id);
+    const preparedAtUsage: boolean[] = [];
+    completion = new Promise<void>(resolve => {
+      stopObserving = bus.on(event => {
+        if (event.runId !== id) return;
+        if (event.type === "spider_usage") preparedAtUsage.push(existsSync(project.repoDbPath) && !!openGlobal().prepare("SELECT 1 FROM projects WHERE project_key=?").get(project.projectKey));
+        if (event.type === "status" && (event.payload as { status?: string })?.status === "done") resolve();
+      });
+    });
     let bound: ((event: Record<string, any>) => void) | undefined;
     const buffered: Record<string, any>[] = [];
     const handle: SharedHandle = { wait: () => done, kill: () => {}, killAsync: async () => {},
-      bindEvents(sink) { bound = sink; for (const event of buffered.splice(0)) sink(event); },
+      bindEvents(sink) { adopted = true; bound = sink; for (const event of buffered.splice(0)) sink(event); },
       unbindEvents() { bound = undefined; } } as SharedHandle;
     registerShared({ runId: id, sessionId, dbPath: project.dbPath, mode: "rpc", handle, survivable: true });
     setSink(id, () => { throw new Error("old activation"); });
@@ -69,7 +80,6 @@ it("prepares an unregistered store before recording an adopted running child's u
     vi.stubEnv("PI_SUBAGENT_CHILD", "0");
     const ctx = { cwd: scratch, ui: { notify() {} }, sessionManager: { getSessionId: () => sessionId, getEntries: () => [] } };
     await pi.emit("session_start", { type: "session_start", reason: "reload" }, ctx);
-    await tick();
     expect(bound).toBeDefined();
     expect(db.prepare("SELECT token_count FROM runs WHERE id=?").pluck().get(id)).toBe(2);
     expect(db.prepare("SELECT type FROM run_events WHERE run_id=? AND type='spider_usage'").pluck().all(id)).toEqual(["spider_usage"]);
@@ -77,7 +87,8 @@ it("prepares an unregistered store before recording an adopted running child's u
     expect(openGlobal().prepare("SELECT db_path FROM projects WHERE project_key=?").pluck().get(project.projectKey)).toBe(project.dbPath);
     bound!({ type: "spider_usage", provider: "p", model: "m", purpose: "turn", usage });
     expect(db.prepare("SELECT token_count FROM runs WHERE id=?").pluck().get(id)).toBe(4);
-  } finally { exit({ exitCode: 0, result: "done" }); await tick(); db.close(); }
+    expect(preparedAtUsage).toEqual([true, true]);
+  } finally { exit({ exitCode: 0, result: "done" }); if (adopted) await completion; stopObserving(); db.close(); }
 });
 
 it("prepares an unregistered run store before adopting a completed child", async () => {

@@ -192,14 +192,16 @@ export async function prepareNativeMoveSource(id: SessionId, options: RelocateAd
         if (binding) return bindingUnproved();
         continue;
       }
-      if (scope === "worktree" && registered === undefined) return bindingUnproved();
       const valid = readAvailableProjectDb(file, db => {
         const meta = db.prepare("SELECT machine_id, store_key FROM roam_meta WHERE id=1").get() as { machine_id: string; store_key: string | null } | undefined;
         const session = scope === "worktree" ? db.prepare("SELECT origin_machine FROM sessions WHERE id=?").get(id) as { origin_machine: string } | undefined : undefined;
         return Number(db.pragma("user_version")) === SCHEMA_VERSION && meta?.machine_id === config.machineId &&
-          (meta.store_key === null || storeScope(meta.store_key) === scope) && (!session || session.origin_machine === config.machineId);
+          (meta.store_key === null || storeScope(meta.store_key) === scope) && (!session || session.origin_machine === config.machineId) &&
+          (registered !== undefined || scope !== "worktree" || meta.store_key === null);
       });
       if (!valid) return bindingUnproved();
+      if (scope === "worktree" && registered === undefined) return refusal("source-binding-unproved",
+        "The source project database is not registered.", "Make a durable write in this session, such as indexing content, then retry relocation.");
     }
     // Existing bindings must pass the original inspection unchanged.
     if (binding) return { ok: true, value: undefined };

@@ -178,7 +178,7 @@ type OldPin = {build:FleetSpec['build'];treeSha256:string};
 /** The pin and affected IDs come from the authenticated abort or trial arm.
  * observed and unaffected must be sampled again for every authorization. */
 export type AbortProof = {
-  request:Request; kind:'abort'|'trial'; generation:number; boot:string;
+  request:Request; kind:'abort'|'trial'|'apply-restore'; generation:number; boot:string;
   publication:'not-started'|'failed'|'unknown'|'published';
   pin:OldPin; observed:OldPin; affected:readonly string[]; unaffected:readonly Home[];
 };
@@ -191,7 +191,7 @@ export function createAbortAuthorizer(restore:(site:Site,q:Request)=>Promise<Abo
         q.input.name==='spec.json' && q.input.sha256===q.specSha256 && hash(canonicalJson(inputs))===q.inputsSha256);
       const proof = await restore(site,q);
       requireProof(proof && same(proof.request,q) && proof.generation===inputs.generation && proof.boot===session.boot && proof.publication==='not-started' &&
-        proof.kind===(inputs.strict==='migration'?'trial':'abort') && same(proof.pin,proof.observed) &&
+        (inputs.strict==='migration' ? proof.kind==='trial' || proof.kind==='apply-restore' : proof.kind==='abort') && same(proof.pin,proof.observed) &&
         typeof proof.pin.treeSha256==='string' && /^[a-f0-9]{64}$/.test(proof.pin.treeSha256) && presenceBuild(proof.pin.build)===inputs.expectedBuild);
       const spec = read(site,q.run,{from:{run:q.run,action:q.action,slot:'in'},artifact:q.input});
       const affected = new Set(proof.affected);
@@ -214,12 +214,12 @@ export function createAbortAuthorizer(restore:(site:Site,q:Request)=>Promise<Abo
 /** A partial stop has an absent-owner census only for the affected rows.
  * Include the rest in the result only after proving their identities live. */
 export function restartScope(site:Site,q:Request,inputs:RestartInputs,target:Session,homes:Home[],build:string,
-  authorize?:AbortAuthorizer):{unchanged:Home[];check():Promise<void>} {
+  authorize?:AbortAuthorizer):{unchanged:Home[];recovery:boolean;check():Promise<void>} {
   const old = inputs.expectedBuild!==build || target.home.build===inputs.expectedBuild;
   const affected = new Set(inputs.sessions.map(row=>row.home.sessionId));
   const unchanged = homes.filter(home=>!affected.has(home.sessionId));
   if (old ? inputs.sessions.some(row=>row.home.build!==inputs.expectedBuild) : homes.length!==inputs.sessions.length) throw Error('restart-input-invalid');
-  return {unchanged,async check() {
+  return {unchanged,recovery:old && inputs.strict==='migration',async check() {
     if (old) requireProof((await authorize?.(site,q,target,inputs))?.ok===true);
   }};
 }

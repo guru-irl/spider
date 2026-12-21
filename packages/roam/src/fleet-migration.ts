@@ -44,7 +44,8 @@ type Inputs = {kind:"inputs";parent:Digest;verb:ChildVerb;pin:Pin};
 type Evidence = {kind:"transfer"|"observation";parent:Digest;source:Pin;pin:Pin};
 type Finish = {kind:"finish";action:Digest;pin:Pin|null};
 export type RecoveryEffect={verb:'catalog:retire'|'db:settle';pin:Pin};
-export type MigrationEvent = {kind:'close';outcome:'trial-restored';effects:readonly RecoveryEffect[]} | FleetEvent | Begin | Finish | Inputs | Evidence | Reservation | ChildResult | Proof |
+export type MigrationEvent = {kind:'close';outcome:'trial-restored'|'apply-restored';effects:readonly RecoveryEffect[]} |
+  {kind:'discard-prewrite';reservation:Digest|null;inputs:readonly Inputs[]} | FleetEvent | Begin | Finish | Inputs | Evidence | Reservation | ChildResult | Proof |
   {kind:"child";action:Digest} | {kind:"permit";pin:Pin} | {kind:"revoke-permits"} | {kind:"close";outcome:"trial-complete"|"completed"};
 type Clock = Awaited<ReturnType<typeof recordIO.sample>>;
 type Row = Clock & {event:MigrationEvent;nonce?:string};
@@ -64,7 +65,7 @@ export type TrialJournal = {
 };
 export type MigrationProgress = {cut:Cut;plan:Pin|null;converted:boolean;ready:boolean;restored:boolean;complete:boolean};
 export type MigrationState = Omit<FleetRun,"spec"|"outcome"> & {
-  spec:MigrationSpec;outcome:FleetRun["outcome"]|"trial-complete"|"trial-restored";progress:MigrationProgress;
+  spec:MigrationSpec;outcome:FleetRun["outcome"]|"trial-complete"|"trial-restored"|"apply-restored";progress:MigrationProgress;
   roots:readonly Root[];planned:readonly Reservation[];children:readonly Child[];proofs:readonly TrialProof[];events:readonly TrialEvent[];
   firstApply:Pin|null;pendingInputs:readonly Inputs[];producers:readonly Pin[];transfers:readonly Evidence[];
 };
@@ -156,6 +157,18 @@ export function trialSettled(state:MigrationState):boolean {
     const r=h.result;
     return r && r.kind!=='observe' && (r.kind!=='hold' || r.reason==='busy' || r.reason==='explicit-failure');
   })) && state.children.every(c=>c.result && c.result.outcome!=='unknown');
+}
+
+/** A reserved first write is already forward-only, even before its child is appended. */
+export function applyRestoreSettled(state:MigrationState):boolean {
+  return state.spec.cut.mode==='apply' && !state.firstApply &&
+    !state.planned.some(p=>p.step==='convert' && p.verb==='db:apply') &&
+    !state.children.some(c=>c.step==='convert' && c.verb==='db:apply') &&
+    !state.pendingInputs.length && state.planned.length===state.children.length &&
+    state.targets.every(t=>!pending(t) && t.history.every(h=>{
+      const r=h.result;
+      return r && r.kind!=='observe' && (r.kind!=='hold' || r.reason==='busy' || r.reason==='explicit-failure');
+    })) && state.children.every(c=>c.result && c.result.outcome!=='unknown');
 }
 function nextUnit(spec:MigrationSpec,site:TargetState):Unit|"hold"|"observe"|"done" {
   if (pending(site)) return "observe";
@@ -293,13 +306,14 @@ function replay(raw:unknown,expected:MigrationSpec,ports:MigrationPorts,director
     const {event:e,at,nonce} = row;
     const restoring=e.kind==='begin' && e.step==='restore';
     if (events.some(v=>v.kind==='revoke-permits')) {
-      requireRow(restoring || e.kind==='proof' && e.role==='restored' || e.kind==='finish' && roots.some(r=>r.intent.step==='restore' && r.intent.action===e.action) ||
+      requireRow(restoring || e.kind==='discard-prewrite' || e.kind==='proof' && e.role==='restored' || e.kind==='finish' && roots.some(r=>r.intent.step==='restore' && r.intent.action===e.action) ||
         e.kind==='close' || e.kind==='result' || e.kind==='unpublished' || e.kind==='success' || e.kind==='failed' || e.kind==='hold' || e.kind==='observe');
     }
     const intent = e.kind==="intent" || e.kind==="begin" || e.kind==="child";
     requireRow(exact(row,["at","mono","up","boot","event",...(intent?["nonce"]:[])]));
     if (intent) {
-      requireRow(isMachineId(nonce) && !nonces.has(nonce) && (state.outcome==="active" || restoring && state.outcome==="blocked" && !progress.plan));
+      requireRow(isMachineId(nonce) && !nonces.has(nonce) && (state.outcome==="active" || restoring && state.outcome==="blocked" &&
+        (!progress.plan || cut.mode==='apply' && applyRestoreSettled(state))));
       nonces.add(nonce);
     }
     if ((intent || e.kind==="reserve") && !(e.kind==="begin" && e.step==="restore"))
@@ -328,11 +342,13 @@ function replay(raw:unknown,expected:MigrationSpec,ports:MigrationPorts,director
         const {target,step,action} = e, t = site(target);
         const ordinal = t.history.length+roots.filter(r=>r.intent.target===target).length;
         requireRow(exact(e,["kind","target","step","action"]) && !roots.some(r=>r.intent.target===target && r.intent.step===step) &&
-          (step==="restore" && !progress.plan ? trialSettled(state) : targets.every(t=>!pending(t) && t.next!=="hold") && settled()));
+          (step==='restore' && cut.mode==='apply' ? applyRestoreSettled(state) :
+            step==="restore" && !progress.plan ? trialSettled(state) : targets.every(t=>!pending(t) && t.next!=="hold") && settled()));
         if (step==="restore") {
           const revoked=events.find(e=>e.kind==="revoke-permits");
           const affected=trialRestoreTargets(state);
-          requireRow(cut.mode==='trial' && !state.firstApply && revoked && affected.includes(target) && (!progress.plan || affected.length===machines.length));
+          requireRow((cut.mode==='trial' && !state.firstApply || cut.mode==='apply' && applyRestoreSettled(state)) &&
+            revoked && affected.includes(target) && (!progress.plan || affected.length===machines.length));
           requireRow(changedTrialSites(state).includes(target));
           confirmRevoked();
         } else {
@@ -465,13 +481,27 @@ function replay(raw:unknown,expected:MigrationSpec,ports:MigrationPorts,director
           !events.some(v=>v.kind==="revoke-permits" || v.kind==="permit" && v.pin.machine===e.pin.machine));
         events.push({...e,revision,at}); break;
       case "revoke-permits":
-        requireRow(exact(e,["kind"]) && cut.mode==="trial" && !events.some(v=>v.kind==="revoke-permits"));
+        requireRow(exact(e,["kind"]) && !events.some(v=>v.kind==="revoke-permits") &&
+          (cut.mode==='trial' || !state.firstApply && !planned.some(p=>p.verb==='db:apply') && !children.some(c=>c.verb==='db:apply')));
         events.push({...e,revision,at});
-        if (!progress.plan && trialRestoreTargets(state).length && trialSettled(state)) state.outcome='active';
+        if (trialRestoreTargets(state).length && (!progress.plan && trialSettled(state) || applyRestoreSettled(state))) state.outcome='active';
         break;
+      case "discard-prewrite": {
+        const reserved=planned.length===children.length+1?planned.at(-1):undefined;
+        requireRow(exact(e,['kind','reservation','inputs']) && cut.mode==='apply' && events.some(v=>v.kind==='revoke-permits') &&
+          !state.firstApply && !planned.some(p=>p.verb==='db:apply') && !children.some(c=>c.verb==='db:apply') &&
+          (planned.length===children.length || !!reserved) && (pendingInputs.length>0 || !!reserved) &&
+          e.reservation===(reserved?.action??null) && same(e.inputs,pendingInputs));
+        if(reserved)planned.pop();
+        pendingInputs.splice(0);
+        if(applyRestoreSettled(state))state.outcome='active';
+        break;
+      }
       case "finish": {
         const root = roots.find(r=>r.intent.action===e.action);
-        requireRow(exact(e,["kind","action","pin"]) && root && !root.result && (root.intent.step==="restore" && !progress.plan ? trialSettled(state):settled()));
+        requireRow(exact(e,["kind","action","pin"]) && root && !root.result &&
+          (root.intent.step==='restore' && cut.mode==='apply' ? applyRestoreSettled(state) :
+            root.intent.step==="restore" && !progress.plan ? trialSettled(state):settled()));
         const {step,target} = root.intent;
         if (step==="prepare" || step==="restore") {
           const kind = step==="prepare" ? "plan" : "restored";
@@ -497,10 +527,11 @@ function replay(raw:unknown,expected:MigrationSpec,ports:MigrationPorts,director
         break;
       }
       case "close":
-        if (e.outcome==='trial-restored') {
+        if (e.outcome==='trial-restored' || e.outcome==='apply-restored') {
           confirmRevoked();
           if (!changedTrialSites(state).length) progress.restored=true;
-          requireRow(exact(e,['kind','outcome','effects']) && !progress.plan && trialSettled(state) && progress.restored &&
+          requireRow(exact(e,['kind','outcome','effects']) &&
+            (e.outcome==='trial-restored' ? !progress.plan && trialSettled(state) : applyRestoreSettled(state)) && progress.restored &&
             events.some(v=>v.kind==='revoke-permits') && same(e.effects,recoveryEffects(state)));
         } else requireRow(exact(e,["kind","outcome"]) && state.outcome==="active" && (cut.mode==="trial" ?
           e.outcome==="trial-complete" && !!progress.plan && progress.restored : e.outcome==="completed" && progress.ready && targets.every(t=>t.next==="done")));
@@ -545,6 +576,32 @@ export function replayMigration(raw:unknown,expected:MigrationSpec,ports:Migrati
     return state;
   }
   catch { throw Error("record-invalid"); }
+}
+
+/** Callers cannot turn an assembled object into authenticated journal state. */
+export function requireMigrationMode(state:MigrationState,mode:Cut['mode']):void {
+  requireRow(verified.has(state) && state.spec.cut.mode===mode);
+}
+
+/** A reservation is forward-only even before the first child is appended. */
+export function requireApplyUnlatched(state:MigrationState):void {
+  requireMigrationMode(state,'apply');
+  requireRow(!state.firstApply && !state.planned.some(p=>p.step==='convert' && p.verb==='db:apply') &&
+    !state.children.some(c=>c.step==='convert' && c.verb==='db:apply'));
+}
+
+/** Only an active apply journal with no reserved write may stop owners. */
+export function requireApplyFence(state:MigrationState):void {
+  requireApplyUnlatched(state);
+  requireRow(state.outcome==='active' && !state.events.some(e=>e.kind==='revoke-permits'));
+}
+
+export function allowApplyStop(state:MigrationState,target:MachineId,session:string,at:number):void {
+  requireApplyFence(state);
+  const site=state.targets.find(t=>t.target===target);
+  requireRow(site && uint(at) && at>=state.lastAt);
+  const next=eligible(state,site,at);
+  requireRow(next?.step==='stop' && next.session===session);
 }
 
 function dbPlan(r:Reservation):TrialChildPlan {
@@ -605,7 +662,7 @@ export type MigrationJournal = {
   begin(run:FleetRun|MigrationState,phase:Boundary,target?:MachineId):Promise<Digest>;
   finish(parent:Digest,phase:Boundary,plan?:Pin):Promise<void>;
   intent(request:ChildRequest):Promise<{action:Digest;fresh:boolean;ordinal:number}>;
-  close(run:FleetRun|MigrationState,outcome:"trial-complete"|"trial-restored"|"completed"):Promise<void>;
+  close(run:FleetRun|MigrationState,outcome:"trial-complete"|"trial-restored"|"apply-restored"|"completed"):Promise<void>;
 };
 
 export type MigrationHead = {revision:number;specSha256:string;revoked:boolean};
@@ -709,7 +766,7 @@ export function migrationJournal(directory:string,approved:MigrationSpec,ports:M
     return state;
   }
   // The driver returns trial-complete after consulting progress.complete; never expose a compatible completion.
-  const ordinary = (state:MigrationState):FleetRun => ({...state,outcome:state.outcome==="trial-complete" || state.outcome==="trial-restored"?"active":state.outcome});
+  const ordinary = (state:MigrationState):FleetRun => ({...state,outcome:state.outcome==="trial-complete" || state.outcome==="trial-restored" || state.outcome==="apply-restored"?"active":state.outcome});
   const fleet = {
     async openRun(dir:string,initial?:FleetSpec) {
       guard(dir); requireRow(initial===undefined);
@@ -761,7 +818,12 @@ export function migrationJournal(directory:string,approved:MigrationSpec,ports:M
     const current=checked(run);
     await append(current.revision,outcome==='trial-restored'?{kind:'close',outcome,effects:recoveryEffects(current)}:{kind:'close',outcome});
   }
-  return {retirement:ports.retirement,open,append,revoke,fleet,begin,finish,intent,close,progress:(run:FleetRun|MigrationState)=>checked(run).progress,
+  async function closeApply(run:FleetRun|MigrationState) {
+    const current=checked(run);
+    await append(current.revision,{kind:'close',outcome:'apply-restored',effects:recoveryEffects(current)});
+  }
+  return {retirement:ports.retirement,open,append,revoke,fleet,begin,finish,intent,
+    close:(run,outcome)=>outcome==='apply-restored'?closeApply(run):close(run,outcome),progress:(run:FleetRun|MigrationState)=>checked(run).progress,
     read:async()=>(await load()).state,
     stopped:(run,at)=>stopBarrier(checked(run),at),trial:run=>trialView(checked(run)),
     async firstApply(run) { checked(run); return (await load()).state.firstApply; },

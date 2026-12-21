@@ -9,16 +9,16 @@ import { localProcessTree } from './relocate/local-process';
 import { observeLegacyFence } from './deploy-legacy-shim';
 import { checkLedgerInhibition, inhibitLedger, ledgerRestarterPorts } from './deploy-ledger-restarters';
 import { observeLedgerWriters } from './deploy-ledger-writers';
-import { journalFenceProviders, refreshStopPermit, type FencePorts } from './deploy-ledger-pause';
+import { journalApplyFenceProviders, journalFenceProviders, refreshStopPermit, type FencePorts } from './deploy-ledger-pause';
 import { sources } from './deploy-ledger-managers';
 import { createRestarterControl, type PinnedCoreRoute } from './deploy-inhibit';
 import { createHash } from 'node:crypto';
 import { artifactPath, canonicalJson, parseSession, strictFleetJson, type Artifact, type Session, type Request, type Site } from './deploy-wire';
-import { trialView, type MigrationState, type Pin } from './fleet-migration';
+import { requireApplyFence, requireApplyUnlatched, requireMigrationMode, type MigrationState, type Pin } from './fleet-migration';
 import { privateBytes, publishEvidence, validJob } from './fleet-observe';
 import { journalStep, readInputs } from './deploy-action';
 import { parsePauseInputs } from './deploy-pause';
-import { captureLedgerRoster, ledgerCensus, type CapturedRoster } from './deploy-roster';
+import { captureLedgerRoster, ledgerCensus, stoppedTranscript, type CapturedRoster } from './deploy-roster';
 import { writerIO, type LedgerEvidence } from './deploy-ledger-writers';
 import { ledgerPlatform } from './deploy-ledger-descriptors';
 import type { Inventory } from './deploy-ledger-sources';
@@ -38,10 +38,10 @@ function document(site:Site,ref:Pin['ref']) {
 }
 
 /** Reconstruct the original pause input binding from the authenticated entry, including during recovery. */
-export function readTrialRoster(state:MigrationState,site:Site):{
+function readRoster(state:MigrationState,site:Site,mode:'trial'|'apply'):{
   roster:CapturedRoster;owners:Map<string,Owner>;writers:Writers;inputs:ReturnType<typeof parsePauseInputs>;stopped:string[];pause:Request;
 } {
-  trialView(state);
+  requireMigrationMode(state,mode);
   const {spec}=state, target=site.machine;
   const history=state.targets.find(t=>t.target===target)?.history;
   const stage=history?.find(e=>e.intent.step==='stage' && e.result?.kind==='success');
@@ -68,16 +68,49 @@ export function readTrialRoster(state:MigrationState,site:Site):{
   const stopped=history!.flatMap(e=>e.intent.step==='stop' && e.intent.session && e.result?.kind==='success'?[e.intent.session]:[]);
   return {roster,owners,writers,inputs,stopped,pause:q};
 }
+export function readTrialRoster(state:MigrationState,site:Site):ReturnType<typeof readRoster> {return readRoster(state,site,'trial');}
+export function readApplyRoster(state:MigrationState,site:Site):ReturnType<typeof readRoster> {return readRoster(state,site,'apply');}
+export function readMigrationRoster(state:MigrationState,site:Site):ReturnType<typeof readRoster> {return readRoster(state,site,state.spec.cut.mode);}
 
 /** Exclusions must come from independent enrollment and launch journals, never the process scan. */
 export type WriterEnrollment={
   roots:readonly string[];
   pins(state:MigrationState,site:Site,inventory:Inventory|PreStopScope):Promise<LedgerEvidence['pins']>;
 };
+export type RecoveryWriterOwner={session:string;pid:number;birth:string};
+export type RecoveryWriterService={prior:{pid:number;birth:string};current:{pid:number;birth:string}};
+export function recoveryWriterPins(state:MigrationState,machine:Site['machine'],pins:LedgerEvidence['pins'],owners:readonly RecoveryWriterOwner[],
+  services:readonly RecoveryWriterService[]=[]):LedgerEvidence['pins'] {
+  requireMigrationMode(state,state.spec.cut.mode);
+  if(state.spec.cut.mode==='apply')requireApplyUnlatched(state);
+  requireEvidence(state.events.some(event=>event.kind==='revoke-permits') && state.roots.some(root=>root.intent.target===machine && root.intent.step==='restore') &&
+    new Set(owners.map(owner=>owner.session)).size===owners.length && new Set(owners.map(owner=>owner.pid)).size===owners.length);
+  const target=state.targets.find(row=>row.target===machine),result=pins.map(pin=>({...pin}));
+  requireEvidence(target);
+  for(const owner of owners){
+    const prior=state.spec.homes.find(home=>home.machine===machine && home.sessionId===owner.session)?.owner;
+    requireEvidence(prior);
+    const stops=target.history.filter(entry=>entry.intent.step==='stop' && entry.intent.session===owner.session && entry.result?.kind==='success');
+    const matches=result.filter(pin=>pin.role==='owner' && pin.pid===prior.pid && pin.birth===prior.birth);
+    requireEvidence(stops.length===1 && matches.length===1 && Number.isSafeInteger(owner.pid) && owner.pid>0 &&
+      typeof owner.birth==='string' && owner.birth.length>0 && (owner.pid!==prior.pid || owner.birth!==prior.birth) &&
+      !result.some(pin=>pin!==matches[0] && pin.pid===owner.pid));
+    matches[0].pid=owner.pid;matches[0].birth=owner.birth;
+  }
+  for(const {prior,current} of services){
+    const matches=result.filter(pin=>pin.role==='service' && pin.pid===prior.pid && pin.birth===prior.birth);
+    requireEvidence(matches.length===1 && Number.isSafeInteger(current.pid) && current.pid>0 && typeof current.birth==='string' && current.birth.length>0 &&
+      (current.pid!==prior.pid || current.birth!==prior.birth) && !result.some(pin=>pin!==matches[0] && pin.pid===current.pid));
+    matches[0].pid=current.pid;matches[0].birth=current.birth;
+  }
+  return result;
+}
+
 /** Pinned processes originate in a separate, authenticated enrollment or job record. */
-export function journalWriterEnrollment(roots:readonly string[],resolve:(state:MigrationState,site:Site)=>Promise<Pin>):WriterEnrollment {
+export function journalWriterEnrollment(roots:readonly string[],resolve:(state:MigrationState,site:Site)=>Promise<Pin>,mode:'trial'|'apply'='trial',
+  recovery?:{owners:readonly RecoveryWriterOwner[];services:readonly RecoveryWriterService[]}):WriterEnrollment {
   return {roots:[...roots],async pins(state,site,inventory){
-    trialView(state);
+    requireMigrationMode(state,mode);
     const pin=await resolve(state,site);
     if (!pin || pin.machine!==site.machine || pin.ref.from.run!==state.spec.run || pin.ref.artifact.name!=='writer-authority.json')
       throw Error('trial-writer-pins-missing');
@@ -86,7 +119,8 @@ export function journalWriterEnrollment(roots:readonly string[],resolve:(state:M
         ('authority' in inventory ? frame.inventory!==undefined || !frame.authority || !same(frame.authority,inventory.authority) : frame.inventory!==inventory.digest) || !Array.isArray(frame.pins)) throw Error('trial-writer-pins-stale');
     const platform=ledgerPlatform(process.platform);
     const pins:LedgerEvidence['pins']=[];
-    for (const expected of frame.pins) {
+    const authorized=recovery?recoveryWriterPins(state,site.machine,frame.pins,recovery.owners,recovery.services):frame.pins;
+    for (const expected of authorized) {
       requireEvidence(Number.isSafeInteger(expected.pid) && expected.pid>0 && ['owner','broker','service','excluded','child'].includes(expected.role));
       const live=await platform.probe(expected.pid);
       requireEvidence(live && live.uid===expected.uid && live.boot===expected.boot && live.birth===expected.birth &&
@@ -98,9 +132,9 @@ export function journalWriterEnrollment(roots:readonly string[],resolve:(state:M
 }
 
 /** Capture the strict stage roster separately from compatible readiness. */
-export async function captureTrialStage(state:MigrationState,site:Site,route:PinnedCoreRoute,at:Pin['ref']['from'],
-    enrolled:readonly Session[],basis:PreStopScope,enrollment:WriterEnrollment):Promise<{roster:Artifact;writers:Artifact;external:Artifact}> {
-  trialView(state);
+async function captureStage(state:MigrationState,site:Site,route:PinnedCoreRoute,at:Pin['ref']['from'],
+    enrolled:readonly Session[],basis:PreStopScope,enrollment:WriterEnrollment,mode:'trial'|'apply'):Promise<{roster:Artifact;writers:Artifact;external:Artifact}> {
+  requireMigrationMode(state,mode);
   const {spec}=state, rows=enrolled.map(parseSession), homes=spec.homes.filter(h=>h.machine===site.machine);
   requireEvidence(at.run===spec.run && at.slot==='act' && state.targets.some(t=>t.target===site.machine &&
     t.history.some(e=>e.intent.step==='stage' && e.intent.action===at.action && !e.result)) &&
@@ -119,13 +153,20 @@ export async function captureTrialStage(state:MigrationState,site:Site,route:Pin
   publishEvidence(artifactPath(site,at.run,at.action,at.slot,name),data);
   return {roster:{name,bytes:data.length,sha256:createHash('sha256').update(data).digest('hex')},writers:roster.writers,external};
 }
+export function captureTrialStage(state:MigrationState,site:Site,route:PinnedCoreRoute,at:Pin['ref']['from'],enrolled:readonly Session[],basis:PreStopScope,enrollment:WriterEnrollment):Promise<{roster:Artifact;writers:Artifact;external:Artifact}> {
+  return captureStage(state,site,route,at,enrolled,basis,enrollment,'trial');
+}
+export function captureApplyStage(state:MigrationState,site:Site,route:PinnedCoreRoute,at:Pin['ref']['from'],enrolled:readonly Session[],basis:PreStopScope,enrollment:WriterEnrollment):Promise<{roster:Artifact;writers:Artifact;external:Artifact}> {
+  requireApplyFence(state);
+  return captureStage(state,site,route,at,enrolled,basis,enrollment,'apply');
+}
 
-export function trialWriterIO(state:MigrationState,site:Site,enrollment:WriterEnrollment,basis?:PreStopScope):ReturnType<typeof writerIO> {
+export function trialWriterIO(state:MigrationState,site:Site,enrollment:WriterEnrollment,basis?:PreStopScope,mode:'trial'|'apply'='trial'):ReturnType<typeof writerIO> {
   if (!enrollment?.roots.length || !enrollment.pins) throw Error('trial-writer-enrollment-missing');
-  const {roster,writers,owners}=readTrialRoster(state,site);
+  const {roster,writers,owners}=readRoster(state,site,mode);
   const seal=canonicalJson(roster);
   return writerIO(site,async inventory=>{
-    const current=readTrialRoster(state,site);
+    const current=readRoster(state,site,mode);
     requireEvidence(canonicalJson(current.roster)===seal && ('authority' in inventory?inventory.former.machine:inventory.sources.machine)===site.machine);
     const pins=structuredClone(await enrollment.pins(state,site,inventory));
     if (!Array.isArray(pins)) throw Error('trial-writer-pins-missing');
@@ -153,7 +194,7 @@ export type SiteFenceIO=Pick<FencePorts,'legacy'> & Pick<Bound,'close'|'journal'
   checkpoint():Promise<Awaited<ReturnType<Bound['close']>>|null>;
   revoke():Promise<void>;
 };
-export function productionSiteFence(state:MigrationState,site:Site,route:PinnedCoreRoute,io:SiteFenceIO):FencePorts {
+export function productionSiteFence(state:MigrationState,site:Site,route:PinnedCoreRoute,io:SiteFenceIO,mode:'trial'|'apply'='trial'):FencePorts {
   const {spec}=state;
   if (!io?.checkpoint || !io.cohort || !io.close || !io.journal || !io.readback || !io.revoke || !io.legacy?.fence || !io.legacyRequest)
     throw Error('trial-fence-bindings-missing');
@@ -161,7 +202,7 @@ export function productionSiteFence(state:MigrationState,site:Site,route:PinnedC
     const data=privateBytes(join(site.agentDir,'settings.json'),4*1048576);
     if (createHash('sha256').update(data).digest('hex')!==spec.settings[site.machine]) throw Error('settings-mismatch');
   }
-  const saved=readTrialRoster(state,site);
+  const saved=readRoster(state,site,mode);
   const {pause,roster,owners,inputs,stopped,writers}=saved;
   const permit=state.events.find(e=>e.kind==='permit' && e.pin.machine===site.machine);
   const admission=async()=>{
@@ -172,7 +213,7 @@ export function productionSiteFence(state:MigrationState,site:Site,route:PinnedC
       throw Error('trial-admission-unproven');
     return a;
   };
-  return {readInputs,snapshot:(target,rows)=>observeLedgerWriters(target,rows,io.basis,trialWriterIO(state,site,io.enrollment,io.basis)),inhibit:inhibitLedger,check:checkLedgerInhibition,legacy:io.legacy,
+  return {readInputs,snapshot:(target,rows)=>observeLedgerWriters(target,rows,io.basis,trialWriterIO(state,site,io.enrollment,io.basis,mode)),inhibit:inhibitLedger,check:checkLedgerInhibition,legacy:io.legacy,
     async cold(target,at){
       requireEvidence(target.machine===site.machine && at.run===spec.run && permit?.kind==='permit');
       await admission();
@@ -180,7 +221,7 @@ export function productionSiteFence(state:MigrationState,site:Site,route:PinnedC
       requireEvidence(evidence.fence.generation===spec.generations[site.machine] && evidence.fence.boot===writers.boot &&
         evidence.journal.from.action===pause.action && evidence.journal.from.run===spec.run);
       const from={external:inputs.external.from,writers:inputs.writers.from};
-      const reader=trialWriterIO(state,site,io.enrollment,io.basis);
+      const reader=trialWriterIO(state,site,io.enrollment,io.basis,mode);
       const census=await ledgerCensus(site,roster,from,at,()=>observeLedgerWriters(site,roster.sessions,io.basis,reader));
       const restarters=await checkLedgerInhibition(site,inputs.external,evidence.journal,route,at);
       await admission();
@@ -215,6 +256,11 @@ export function productionSiteFence(state:MigrationState,site:Site,route:PinnedC
           requireEvidence(permit?.kind==='permit' && !state.events.some(e=>e.kind==='revoke-permits'));
           return permit.pin.ref;
         },
+        async pinStopped(row){
+          const pin=owners.get(row.home.sessionId);
+          requireEvidence(pin && roster.sessions.some(saved=>same(saved,row)));
+          return stoppedTranscript(row,pin);
+        },
         process:{now:Date.now,wait:async ms=>{await delay(ms);},tree:pid=>localProcessTree(pid,{verifyAncestry:true}),probe:probeLocalProcess,
           async released(row){return await inspectIdLock(join(site.root,'herdr'),row.home.sessionId)===null;},
           async permit(row,exited){
@@ -239,12 +285,13 @@ export function productionSiteFence(state:MigrationState,site:Site,route:PinnedC
         }};
     }}};
 }
-export async function refreshSitePermit(state:MigrationState,site:Site,route:PinnedCoreRoute,io:SiteFenceIO,pin:Pin):Promise<Pin> {
-  const ports=productionSiteFence(state,site,route,io);
-  return refreshStopPermit(ports,site,readTrialRoster(state,site).pause,pin);
+export async function refreshSitePermit(state:MigrationState,site:Site,route:PinnedCoreRoute,io:SiteFenceIO,pin:Pin,mode:'trial'|'apply'='trial'):Promise<Pin> {
+  if(mode==='apply')requireApplyFence(state);
+  const ports=productionSiteFence(state,site,route,io,mode);
+  return refreshStopPermit(ports,site,readRoster(state,site,mode).pause,pin);
 }
-export async function revokeSitePermits(state:MigrationState,site:Site):Promise<void> {
-  trialView(state);
+export async function revokeSitePermits(state:MigrationState,site:Site,mode:'trial'|'apply'='trial'):Promise<void> {
+  requireMigrationMode(state,mode);
   const a=await readAdmission(site.root);
   requireEvidence(a.state==='valid' && a.run===state.spec.run && a.mode==='closed' && a.generation===state.spec.generations[site.machine]);
   const pause=state.targets.find(t=>t.target===site.machine)?.history.findLast(e=>e.intent.step==='pause');
@@ -258,4 +305,8 @@ export async function revokeSitePermits(state:MigrationState,site:Site):Promise<
 
 export function trialFenceProviders(state:MigrationState,site:Site,route:PinnedCoreRoute,io:SiteFenceIO):ReturnType<typeof journalFenceProviders> {
   return journalFenceProviders(productionSiteFence(state,site,route,io),state.spec.settings[site.machine]);
+}
+export function applyFenceProviders(state:MigrationState,site:Site,route:PinnedCoreRoute,io:SiteFenceIO,current:()=>Promise<MigrationState>):ReturnType<typeof journalFenceProviders> {
+  requireApplyFence(state);
+  return journalApplyFenceProviders(state,site,productionSiteFence(state,site,route,io,'apply'),current);
 }

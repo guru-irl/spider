@@ -18,6 +18,7 @@ import { createProcessPresence } from '@spider/herdr/sessions/presence';
 import { claimIdLock } from '@spider/herdr/sessions/id-lock';
 import { readLaunchHandoff, removeLaunchHandoff } from '@spider/herdr/sessions/launch-handoff';
 import { deployCoreRun, parseRestartInputs, verifyRestartPin, readRestartCensus, verifyRestartedOwner, restoreRoster, restartProvider, restartArtifacts, type RestartPorts } from '../deploy-supervisor';
+import { createAbortAuthorizer } from '../deploy-continue';
 import type { ProcessSnapshot } from '../deploy-processes';
 import type { Journal } from '../contracts';
 import type { JsonObject } from '@spider/db-core/roam/types';
@@ -139,7 +140,8 @@ it('accepts only a bound new owner with matching live router selection', () => {
   expect(() => verifyRestartedOwner(session,snapshot,{...bound,permit:{...bound.permit,generation:1}},buildLabel,run,action,2)).toThrow();
 });
 
-it.each(['success','unbound-absent','unbound-live'] as const)('restarts or holds an interrupted resident launch (%s)', async scenario => {
+it.each(['success','trial-migration-success','apply-migration-success','unbound-absent','unbound-live'] as const)('restarts or holds an interrupted resident launch (%s)', async scenario => {
+  const isMigration=scenario.endsWith('migration-success');
   const root = mkdtempSync(join(tmpdir(),'d18-'));
   const identity = vi.spyOn(processIdentity,'processStartTime').mockReturnValue('launcher-birth');
   let childLock:Awaited<ReturnType<typeof claimIdLock>> | undefined;
@@ -162,12 +164,15 @@ it.each(['success','unbound-absent','unbound-live'] as const)('restarts or holds
   ];
   const transcript = Buffer.from(lines.map(row => JSON.stringify(row)).join('\n')+'\n'); writeFileSync(file,transcript,{mode:0o600});
   const old = {pid:21,birth:'old-birth'}, child = {pid:102,startIdentity:'child-birth'}, launcher = {pid:process.pid,startIdentity:'launcher-birth'};
-  const home = {sessionId:id,machine:site.machine,epoch:null,owner:old,role:'router' as const,build:'old-build'};
-  const saved = {home,kind:'resident' as const,launcher:'herdr-shell-child' as const,uid:process.getuid!(),createdAt:1,boot:'boot',core:'core',terminal:'t1',cwd,file,...selection};
   const build = {sha:'abcdef0',builtAt:'2026-01-01T00:00:00.000Z',version:'1.0.0',dirty:false};
   const buildLabel = 'abcdef0@2026-01-01T00:00:00.000Z v1.0.0';
+  const home = {sessionId:id,machine:site.machine,epoch:null,owner:old,role:'router' as const,build:isMigration?buildLabel:'old-build'};
+  const unchanged={...home,sessionId:'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',owner:{pid:52,birth:'unchanged-birth'},role:'ordinary' as const};
+  const otherStopped={...home,sessionId:'ffffffff-ffff-4fff-8fff-ffffffffffff',owner:{pid:53,birth:'other-old'},role:'ordinary' as const};
+  const saved = {home,kind:'resident' as const,launcher:'herdr-shell-child' as const,uid:process.getuid!(),createdAt:1,boot:'boot',core:'core',terminal:'t1',cwd,file,...selection};
+  const otherSaved={...saved,home:otherStopped,terminal:'t3',file:join(cwd,'other.jsonl')};
   const settings = 'e'.repeat(64), worker = 'f'.repeat(64);
-  const spec = {version:2,run,machines:[site.machine],hub:'00000000-0000-4000-8000-000000000001',homes:[home],settings:{[site.machine]:settings},build:[`SPIDER_BUILD_ID=${buildLabel}`,`SPIDER_BUILD_COMMIT=abcdef0${'0'.repeat(33)}`]};
+  const spec = {version:2,run,machines:[site.machine],hub:'00000000-0000-4000-8000-000000000001',homes:isMigration?[home,otherStopped,unchanged]:[home],settings:{[site.machine]:settings},build:[`SPIDER_BUILD_ID=${buildLabel}`,`SPIDER_BUILD_COMMIT=abcdef0${'0'.repeat(33)}`] as [string,string]};
   const specBytes = Buffer.from(canonicalJson(spec)), specSha = createHash('sha256').update(specBytes).digest('hex');
   const action = actionId(run,site.machine,'restart',specSha,0);
   const input = {name:'spec.json',sha256:specSha,bytes:specBytes.length};
@@ -201,7 +206,7 @@ it.each(['success','unbound-absent','unbound-live'] as const)('restarts or holds
     if (settling) settlingObserved = true;
     const transient = {kind:'presence',session:id,pid:child.pid,birth:child.startIdentity};
     return {boot:'boot',uid:saved.uid,jobs:[],busy:[],details:[],auxiliaries:[],holders:[],unknown:1,
-      unknownWriters:settling ? [...unknownWriters,transient] : unknownWriters,rosterProblems:settling ? [transient] : [],absent:[old],rows:live && !settling ? [{
+      unknownWriters:settling ? [...unknownWriters,transient] : unknownWriters,rosterProblems:settling ? [transient] : [],absent:isMigration?[old,otherStopped.owner]:[old],rows:live && !settling ? [{
     presence:{version:1,sessionId:id as SessionId,pid:child.pid,startIdentity:child.startIdentity,sessionFile:file,sessionName:null,kind:'top-level',mode:'tui',extensionArguments:[],hcAddress:'t2' as TerminalAddress,selection:observedSelection,build},
     lock:{identity:child,bootId:'boot',pendingOperationId:null,pendingFile:null,pendingCoreId:null,operationId:action},process:{kind:'live',pid:child.pid,birth:child.startIdentity,uid:saved.uid,pi:true,executable:pi},
     terminal:{id:'t2',address:'t2',core:'core',createdAt:2,pid:child.pid,birth:child.startIdentity,cwd,members:[]},
@@ -217,7 +222,7 @@ it.each(['success','unbound-absent','unbound-live'] as const)('restarts or holds
     observeUnbound:async()=>{absenceChecks++; checkedAt=now; return terminalAlive || live ? 'present' as const : 'absent' as const;},
     terminalRun:async(_pin:unknown, request:PiSpawnRequest)=>{
       started++; actualArgv=request.argv; actualCwd=request.cwd; terminalAlive=true;
-      if (scenario !== 'success') {terminalAlive=scenario === 'unbound-live'; wake(); return {terminal:'t2'};}
+      if (scenario !== 'success' && !isMigration) {terminalAlive=scenario === 'unbound-live'; wake(); return {terminal:'t2'};}
       const launchFile=request.env.SPIDER_DEPLOY_LAUNCH_FILE!;
       childWork = (async()=>{
         const credential=takeLaunchFile(root,launchFile);
@@ -231,6 +236,30 @@ it.each(['success','unbound-absent','unbound-live'] as const)('restarts or holds
       return {terminal:'t2'};
     }};
   const roster = {sessions:[saved],jobs:[],external:{name:'external.json',sha256:'a'.repeat(64),bytes:2},writers:{name:'writers.json',sha256:'b'.repeat(64),bytes:2},busy:[]};
+  if(isMigration){
+    unknownWriters=[];
+    const migrationBytes=Buffer.from(canonicalJson({...census,strictness:'migration',unknown:0}));
+    const migrationName='census-1111111111111111.json';writeFileSync(join(censusDir,migrationName),migrationBytes,{mode:0o600});
+    const migrationInputs={...inputs,strict:'migration',sessions:[saved,otherSaved],census:{...reference,artifact:{name:migrationName,sha256:createHash('sha256').update(migrationBytes).digest('hex'),bytes:migrationBytes.length}}};
+    const instruction={...q,inputsSha256:createHash('sha256').update(canonicalJson(migrationInputs)).digest('hex')};
+    const prior={build:spec.build,treeSha256:'c'.repeat(64)} as const;
+    const authorizeAbort=createAbortAuthorizer(async(_site,request)=>({request,kind:scenario==='apply-migration-success'?'apply-restore':'trial',generation:0,boot:'boot',publication:'not-started',
+      pin:prior,observed:prior,affected:[id,otherStopped.sessionId],unaffected:[unchanged]}));
+    const proof={strictness:'migration' as const,valid:true,unknown:0,writers:census.writers,homes:[{...home,owner:null},{...otherStopped,owner:null},unchanged],
+      turns:[{...turn,state:'stopped' as const},{session:otherStopped.sessionId,state:'stopped' as const},{session:unchanged.sessionId,state:'busy' as const}],busy:[{session:unchanged.sessionId,kind:'turn',ageMs:1}]};
+    const recoveryPorts:RestartPorts={...ports,authorizeAbort,readInputs:<T,>(_site:unknown,_q:unknown,parse:(v:unknown)=>T):T=>parse(migrationInputs),
+      migration:async()=>({census:{...proof,homes:[live?{...home,owner:{pid:child.pid,birth:child.startIdentity}}:{...home,owner:null},{...otherStopped,owner:null},unchanged],
+        turns:[{...turn,state:live?'idle':'stopped'},{session:otherStopped.sessionId,state:'stopped'},{session:unchanged.sessionId,state:'busy'}]} as Awaited<ReturnType<NonNullable<RestartPorts['migration']>>>['census'],restarters:{ok:true,strictness:'migration'}})};
+    const recoveryRoster={...roster,sessions:migrationInputs.sessions};
+    const result=await restoreRoster(site,recoveryRoster,{q:instruction,ports:recoveryPorts});await childWork;
+    expect(result.terminalMap).toEqual({t1:'t2'});expect(started).toBe(1);
+    const provider=restartProvider(recoveryPorts),claim=await provider.act(site,instruction);
+    expect(claim.artifacts).toEqual(result.artifacts);
+    const observation={...instruction,role:'observe' as const,nonce:'dddddddd-dddd-4ddd-8ddd-dddddddddddd'};
+    expect(effectDigest((await provider.observe(site,observation,observation.nonce)).facts)).toBe(claim.sha256);
+    expect(started).toBe(1);
+    return;
+  }
   await expect(restoreRoster(site,roster,{q,ports})).rejects.toThrow('restart-unverified');
   expect(started).toBe(0);
   unknownWriters = [];

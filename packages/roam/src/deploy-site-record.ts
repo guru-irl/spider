@@ -6,7 +6,7 @@ import {canonicalJson,parseSession,type Site} from './deploy-wire';
 import {readSiteSnapshot} from './deploy-snapshot';
 import {sessionDigest} from './deploy-preflight';
 import {readSiteDocument,requireSite,sha,type InstalledPin} from './deploy-site-physical';
-import {replayMigration,trialView,validMigrationSpec,type MigrationPorts,type MigrationState,type Pin} from './fleet-migration';
+import {replayMigration,requireApplyUnlatched,trialView,validMigrationSpec,type MigrationPorts,type MigrationState,type Pin} from './fleet-migration';
 import type {DiscoveryScope} from './deploy-ledger-sources';
 import type {LedgerObservation} from './deploy-ledger-managers';
 import type {PinnedCoreRoute} from './deploy-inhibit';
@@ -33,14 +33,14 @@ export function siteAuthority(site:Site,run:string,expectedHead:string):{approve
 }
 export type ManagerEnrollment=Pick<LedgerObservation,'expected'|'owner'> & {route:PinnedCoreRoute};
 const same=(a:unknown,b:unknown)=>canonicalJson(a)===canonicalJson(b);
-export async function retainedSite(site:Site,run:string,authority:SiteAuthority,purpose:'work'|'no-change'='work'):Promise<RetainedSite>{
+export async function retainedSite(site:Site,run:string,authority:SiteAuthority,purpose:'work'|'no-change'|'revoke'='work',mode:'trial'|'apply'='trial'):Promise<RetainedSite>{
   const head=siteAuthority(site,run,authority.expectedHead),{approved,document}=head;
-  requireSite(validMigrationSpec(approved) && approved.run===run && approved.cut.attempt===run && approved.cut.mode==='trial' && approved.snapshots &&
+  requireSite(validMigrationSpec(approved) && approved.run===run && approved.cut.attempt===run && approved.cut.mode===mode && approved.snapshots &&
     approved.retirement===1 && approved.machines.includes(site.machine) && (approved.hub===site.machine)===(site.role==='hub'),'approved-invalid');
   const raw=head.log,ports=authority.ports;
   const state=replayMigration(raw,approved,ports);
-  trialView(state);
-  requireSite((state.outcome==='active' || purpose==='no-change' && !state.roots.length) && !state.firstApply,'journal-stale');
+  if(mode==='trial')trialView(state);else requireApplyUnlatched(state);
+  requireSite((state.outcome==='active' || purpose==='no-change' && !state.roots.length || purpose==='revoke' && state.outcome==='blocked') && !state.firstApply,'journal-stale');
   async function current(){
     const fresh=siteAuthority(site,run,head.digest);
     requireSite(fresh.seq===head.seq && same(fresh.approved,state.spec),'journal-stale');

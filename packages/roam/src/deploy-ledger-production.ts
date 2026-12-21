@@ -1,11 +1,11 @@
-import { productionTrialPolicy, type TrialPolicyIO } from './deploy-ledger-policy';
+import { productionApplyStopPolicy, productionTrialPolicy, type TrialPolicyIO } from './deploy-ledger-policy';
 import { productionTrialRestore, type TrialRestoreIO } from './deploy-ledger-restore';
 import { readTrialRoster, trialWriterIO, type WriterEnrollment } from './deploy-ledger-site-evidence';
 import type { MigrationState } from './fleet-migration';
 import type { MigrationPorts } from './fleet-migration';
 import type { DriverEffects } from './fleet-driver-journal';
 import type { Site } from './deploy-wire';
-import { bindTrialPolicy, bindTrialRestore } from './deploy-ledger-journal-bindings';
+import { bindApplyStopPolicy, bindTrialPolicy, bindTrialRestore } from './deploy-ledger-journal-bindings';
 import { bindLedgerWriterExclusion, type SettlementBinding } from './deploy-ledger-prepare';
 
 /** Install both locked checks together. Physical requests still travel on the enrolled site route. */
@@ -14,6 +14,13 @@ export function productionJournalBindings(base:Omit<MigrationPorts,'beforeIntent
 } {
   if (!policy || !restore) throw Error('trial-bindings-unavailable');
   return {ports:bindTrialPolicy(base,productionTrialPolicy(policy)),restore:bindTrialRestore(productionTrialRestore(restore))};
+}
+
+export function productionApplyStopBindings(base:MigrationPorts,policy:TrialPolicyIO,restore:TrialRestoreIO):{
+  ports:MigrationPorts;restore:DriverEffects['restore'];
+} {
+  if (!policy || !restore) throw Error('apply-stop-bindings-unavailable');
+  return {ports:bindApplyStopPolicy(base,productionApplyStopPolicy(policy)),restore:bindTrialRestore(productionTrialRestore(restore))};
 }
 
 export function productionWriterExclusion(current:(site:Site)=>Promise<MigrationState>,enrollment:WriterEnrollment,verb:"db:settle"|"catalog:retire"="db:settle"):SettlementBinding['exclusion'] {

@@ -33,7 +33,7 @@ import type { MigrationState } from "./fleet-migration";
 export async function requireColdBeforeBackup(state: MigrationState, site: Site, route: PinnedCoreRoute,
   fence: SiteFenceIO, at: Ref["from"], port: Cold): ReturnType<Cold> {
   const seal = canonicalJson({ site, route, at });
-  const fixed = productionSiteFence(state, site, route, fence);
+  const fixed = productionSiteFence(state, site, route, fence, state.spec.cut.mode);
   const used = new Set([at.slot]);
   const read = async () => {
     const fresh = await fence.readback(at);

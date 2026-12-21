@@ -7,7 +7,7 @@ import { prepareLedger, type BackupProof } from './deploy-ledger-prepare';
 import { finalSync, withDeliveryPorts, type DeliveryPorts } from './deploy-ledger-delivery';
 import { restoreTrial, type RestorePorts } from './deploy-ledger-trial';
 import type { DriverEffects } from './fleet-driver-journal';
-import { changedTrialSites, trialView, type MigrationPorts, type MigrationState } from './fleet-migration';
+import { allowApplyStop, applyRestoreSettled, changedTrialSites, requireApplyUnlatched, trialView, type MigrationPorts, type MigrationState } from './fleet-migration';
 import { replayTrial, allowTrialChild, allowTrialStop } from './deploy-migration-record';
 import { checkStopSet, type StopDriver } from './deploy-ledger-pause';
 import type { Session } from './deploy-wire';
@@ -99,6 +99,30 @@ export function bindTrialPolicy(base:Omit<MigrationPorts,'beforeIntent'>,p:Trial
   }};
 }
 
+/** Wrap the apply owner’s existing policy; conversion and approvals remain its responsibility. */
+export function bindApplyStopPolicy(base:MigrationPorts,p:TrialPolicyBindings):MigrationPorts {
+  return {...base,async beforeIntent(state,event,at){
+    if(state.spec.cut.mode!=='apply')return base.beforeIntent(state,event,at);
+    if(event.kind==='intent' && event.step==='stop'){
+      if(!event.session)return false;
+      try {
+        const driver=await p.stopDriver(state),permits=state.events.flatMap(e=>e.kind==='permit'?[e.pin]:[]);
+        await checkStopSet(driver,permits);
+        try {
+          allowApplyStop(state,event.target,event.session,at);
+          if(await p.authorize(state,event,at)===true)return true;
+        } catch { /* Revoke before refusing a stale grant. */ }
+        await driver.stopSet!.revoke();
+      } catch {return false;}
+      return false;
+    }
+    if(event.kind==='begin' && event.step==='restore'){
+      try {requireApplyUnlatched(state);return await p.authorize(state,event,at)===true;} catch {return false;}
+    }
+    return base.beforeIntent(state,event,at);
+  }};
+}
+
 export type TrialRestoreBindings = {
   driver: (state:Parameters<DriverEffects['restore']>[0],parent:string)=>Promise<Driver>;
   roster: (state:Parameters<DriverEffects['restore']>[0])=>Promise<readonly Session[]>;
@@ -109,10 +133,14 @@ export type TrialRestoreBindings = {
 /** A verified trial receipt precedes each independently authenticated site proof. */
 export function bindTrialRestore(p:TrialRestoreBindings):DriverEffects['restore'] {
   return async (state,plan,parent)=>{
-    if (state.spec.cut.mode!=='trial' || canonicalJson(state.progress.plan)!==canonicalJson(plan) ||
+    if (state.spec.cut.mode==='apply') {
+      requireApplyUnlatched(state);
+      if (!applyRestoreSettled(state) || !state.events.some(e=>e.kind==='revoke-permits')) throw Error('not-authorized');
+    }
+    if (canonicalJson(state.progress.plan)!==canonicalJson(plan) ||
         !state.roots.some(root=>root.intent.action===parent && root.intent.step==='restore' && (!plan || root.intent.target===state.spec.hub))) throw Error('not-authorized');
     const roots=state.roots.filter(root=>root.intent.step==='restore');
-    const affected=plan?state.spec.machines:changedTrialSites(state);
+    const affected=plan && state.spec.cut.mode==='trial'?state.spec.machines:changedTrialSites(state);
     if (!affected.length || roots.length!==affected.length || affected.some(machine=>roots.filter(root=>root.intent.target===machine).length!==1)) throw Error('evidence-conflict');
     const [driver,roster,bindings]=await Promise.all([p.driver(state,parent),p.roster(state),p.ports(state,parent)]);
     if (driver.run.specSha256!==state.specSha256 || canonicalJson(driver.cut)!==canonicalJson(state.spec.cut)) throw Error('evidence-conflict');

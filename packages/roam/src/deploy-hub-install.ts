@@ -4,7 +4,9 @@ import {randomUUID} from 'node:crypto';
 import {join} from 'node:path';
 import type {DeployPorts} from './deploy-cli';
 import type {TrialJobSource} from './deploy-job';
-import {trialJobSource,type SiteBindings} from './deploy-site-handlers';
+import {applyJobSource,trialJobSource,type SiteBindings} from './deploy-site-handlers';
+import {siteAuthority} from './deploy-site-record';
+import {validMigrationSpec} from './fleet-migration';
 import type {ComposedSite,OwnerDeployment} from './deploy-compose';
 import type {TrialOwnerIO,TrialHeader,ComposedTrial} from './deploy-trial-compose';
 import type {JournalTrialPorts} from './deploy-ledger-journal-bindings';
@@ -45,7 +47,9 @@ export function installedJobSource(site:Site,run:string):TrialJobSource {
 export function boundJobSource(site:Site,run:string,bindings:SiteBindings):ReturnType<typeof trialJobSource> {
   const log=strictFleetJson(privateBytes(join(site.runDir,run,'site/log.json'),8*1048576)) as {digest:string};
   requireHub(/^[0-9a-f]{64}$/.test(log.digest),'head-invalid');
-  return trialJobSource(bindings,log.digest);
+  const {approved}=siteAuthority(site,run,log.digest);
+  requireHub(validMigrationSpec(approved) && approved.run===run,'head-invalid');
+  return approved.cut.mode==='apply'?applyJobSource(bindings,log.digest):trialJobSource(bindings,log.digest);
 }
 export function installedOwner(root:string):DeployPorts {
   if (!joined) return {prepareOwner:operation=>enrollmentReady(root,operation),migrationAvailable:()=>false};

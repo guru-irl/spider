@@ -1,4 +1,4 @@
-import { changedTrialSites, recoveryEffects, type MigrationState, type RecoveryEffect } from './fleet-migration';
+import { applyRestoreSettled, changedTrialSites, recoveryEffects, requireApplyUnlatched, type MigrationState, type RecoveryEffect } from './fleet-migration';
 import type { At, Pin, Cut, Driver } from './deploy-migration';
 import { createHash } from 'node:crypto';
 import { lstatSync, realpathSync } from 'node:fs';
@@ -175,7 +175,7 @@ async function verify(d:Driver,p:RestorePorts,state:SiteState,final:boolean) {
 }
 
 type Restored = Sample & {finish:Pin; observation:Pin};
-type Receipt = {version:1; cut:Cut; from:At; plan:Ref|null; restored:Restored[];retirement?:'not-reversed';recovery?:{outcome:'trial-restored';effects:RecoveryEffect[]}};
+type Receipt = {version:1; cut:Cut; from:At; plan:Ref|null; restored:Restored[];retirement?:'not-reversed';recovery?:{outcome:'trial-restored'|'apply-restored';effects:RecoveryEffect[]}};
 const name = 'trial.json';
 
 function hubSite(root:string,machine:MachineId):Site {
@@ -186,17 +186,18 @@ function hubSite(root:string,machine:MachineId):Site {
   }
   return {root,machine,role:'hub',agentDir:root,runDir};
 }
-function terminal(site:Site,at:At) { return artifactPath(site,at.run,at.action,at.slot,name); }
+function terminal(site:Site,at:At,artifact=name) { return artifactPath(site,at.run,at.action,at.slot,artifact); }
 function publish(d:Driver,result:Receipt):Ref {
   const {directory,spec} = d.run;
   const site = hubSite(join(directory,'../../../..'),spec.hub);
   check(directory===join(site.runDir,spec.run));
-  const file = terminal(site,result.from), data = encode(result);
+  const artifact=result.cut.mode==='trial'?name:'apply-restore.json';
+  const file = terminal(site,result.from,artifact), data = encode(result);
   check(data.length<=limit);
   privateDirectory(dirname(dirname(file)));
   privateDirectory(dirname(file));
   if (!lstatSync(file,{throwIfNoEntry:false})) publishEvidence(file,data);
-  const stored = privateBytes(terminal(site,result.from),limit);
+  const stored = privateBytes(terminal(site,result.from,artifact),limit);
   if (!stored.equals(data)) {
     // Recovery can add settled references and fresh observation nonces, not
     // change a single owner, service, launch, generation or plan.
@@ -206,7 +207,7 @@ function publish(d:Driver,result:Receipt):Ref {
     else validateReceipt(prior,result.restored[0].prior.approval);
     equal(stable(prior),stable(result));
   }
-  return {artifact:{name,bytes:stored.length,sha256:hash(stored)},from:result.from};
+  return {artifact:{name:artifact,bytes:stored.length,sha256:hash(stored)},from:result.from};
 }
 function validateRoster(rows:readonly Session[],cut:Cut,hub:string,absent=false) {
   check(new Set(rows.map(r=>r.home.sessionId)).size===rows.length);
@@ -227,11 +228,16 @@ function distinct(rows:readonly Session[]) {
 
 export async function restoreTrial(d:Driver,plan:Ref|null,roster:readonly Session[],p:RestorePorts):Promise<Ref> {
   const {cut,sites} = d;
-  check(cut.mode==='trial' && cut.id==='ledger-v15');
+  check((cut.mode==='trial' || cut.mode==='apply') && cut.id==='ledger-v15');
+  if (cut.mode==='apply') {
+    const state=d.run as MigrationState;
+    requireApplyUnlatched(state);
+    check(applyRestoreSettled(state) && state.events.some(e=>e.kind==='revoke-permits') && canonicalJson(state.spec.cut)===canonicalJson(cut));
+  }
   await p.settle(d);
   const {spec,targets} = d.run;
   const {run,hub} = spec;
-  const recovering=plan===null && spec.version===3 && 'children' in d.run;
+  const recovering=spec.version===3 && 'children' in d.run && (plan===null || cut.mode==='apply');
   const affected=recovering?changedTrialSites(d.run as MigrationState):spec.machines;
   check(isMachineId(run) && spec.releaseSha256===cut.release && sites.length>0 && spec.machines.includes(hub));
   check(cut.environment==='isolated'||(cut.environment==='live' && spec.machines.length===8));
@@ -250,7 +256,7 @@ export async function restoreTrial(d:Driver,plan:Ref|null,roster:readonly Sessio
     const rows = roster.filter(r=>r.home.machine===machine);
     const arm = await p.restore(machine);
     const prior = validateArm(await read(d,machine,arm),cut,run,machine,rows,plan);
-    if(prior.delivery===null) check(recovering && !(d.run as MigrationState).planned.some(c=>c.verb==='db:sync'));
+    if(prior.delivery===null) check(recovering && !(d.run as MigrationState).children.some(c=>c.verb==='db:sync' && c.result?.outcome==='success'));
     check(prior.approval.hub===hub && (controller===null || prior.approval.controller===controller) && prior.approval.archiveSha256===spec.archiveSha256);
     distinct(rows);
     if (states.length) {
@@ -309,7 +315,7 @@ export async function restoreTrial(d:Driver,plan:Ref|null,roster:readonly Sessio
   }
   await d.check();
   return publish(d,{version:1,cut,from:states[0].prior.at,plan,restored,
-    ...(recovering?{recovery:{outcome:'trial-restored' as const,effects:recoveryEffects(d.run as MigrationState)}}:{}),
+    ...(recovering?{recovery:{outcome:cut.mode==='trial'?'trial-restored' as const:'apply-restored' as const,effects:recoveryEffects(d.run as MigrationState)}}:{}),
     ...(spec.version===3 && spec.retirement===1 ? {retirement:'not-reversed' as const} : {})});
 }
 
@@ -355,8 +361,12 @@ export async function requireTrial(root:string,approval:Approval,cut:Cut,binding
 }
 
 function stable(r:Receipt) {
-  return {...r,restored:r.restored.map(({prior,launches,bindings,owners,brokers})=>({launches,bindings,owners,brokers,
-    prior:{...prior,completed:null,owners:prior.owners.map(o=>({...o,recovered:null}))}}))};
+  return {...r,restored:r.restored.map(({prior,launches,bindings,owners,brokers})=>{
+    const original=prior.wrapper.wrapper.from;
+    const from={...original,slot:original.slot.startsWith('observe-')?'observe':original.slot};
+    return {launches,bindings,owners,brokers,prior:{...prior,completed:null,owners:prior.owners.map(o=>({...o,recovered:null})),
+      wrapper:{...prior.wrapper,wrapper:{...prior.wrapper.wrapper,from}}}};
+  })};
 }
 function matches(pin:Pin,value:unknown,machine:string,run:string) {
   producer(pin,machine,run);

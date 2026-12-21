@@ -15,10 +15,10 @@ import {retainedSite} from './deploy-site-record';
 import type {MigrationPorts,Pin} from './fleet-migration';
 
 export type PauseIntent={head:string;action:string};
-export function noChangeHandler(ports:(site:Site,run:string)=>MigrationPorts){
+export function noChangeHandler(ports:(site:Site,run:string)=>MigrationPorts,mode:'trial'|'apply'='trial'){
   return async function confirmNoChange(site:Site,run:string,pauseIntent:PauseIntent):Promise<Pin>{
     const {head,action}=pauseIntent;
-    const record=await retainedSite(site,run,{expectedHead:head,ports:ports(site,run)},'no-change');
+    const record=await retainedSite(site,run,{expectedHead:head,ports:ports(site,run)},'no-change',mode);
     await preStopScope(record);
     const {snapshot,state,sessions}=record,machine=site.machine;
     const last=state.targets.find(t=>t.target===machine)?.history.at(-1),result=last?.result;

@@ -234,6 +234,19 @@ export function readBoundLaunch(root: string, action: string): BoundLaunch | nul
     return bound.permit.action === action && bound.permit.run === s.run && bound.permit.generation === generation ? bound : null;
   } catch { return null; }
 }
+
+/** Read identity evidence after release; this does not authorize a launch. */
+export function readCompletedLaunch(root:string,run:string,generation:number,session:string,action:string):Pick<BoundLaunch,'pid'|'birth'|'permit'|'session'>|null {
+  try {
+    if (!uuid.test(run) || !uuid.test(session) || !digest.test(action) || !Number.isSafeInteger(generation) || generation<0 || readPause(root)!==null) return null;
+    const first=state(root);
+    if (!first || first.mode!=='normal' || first.run!==run || first.generation!==generation || readPauseGeneration(root)!==generation) return null;
+    const bound=parseBound(readPrivate(join(checkedPermitDirs(root).bound,action+'.json')));
+    if (bound.session!==session || bound.permit.run!==run || bound.permit.generation!==generation || bound.permit.action!==action ||
+        JSON.stringify(state(root))!==JSON.stringify(first) || readPauseGeneration(root)!==generation || readPause(root)!==null) return null;
+    return {pid:bound.pid,birth:bound.birth,session:bound.session,permit:bound.permit};
+  } catch {return null;}
+}
 function launchDirectory(root: string, run: string, action: string): string {
   if (resolve(root) !== root || realpathSync(root) !== root || !uuid.test(run) || !digest.test(action)) throw Error('launch-file-invalid');
   const dirs = [root, join(root, 'roam'), join(root, 'roam', 'deploy'), join(root, 'roam', 'deploy', 'runs'),

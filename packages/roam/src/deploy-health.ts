@@ -9,7 +9,7 @@ import { privateBytes, publishEvidence, validJob, type Observation } from "./fle
 import type { Job } from "./maintenance-jobs";
 import { observeProcesses } from "./deploy-processes";
 import { readSelection } from "./deploy-roster";
-import { readBoundLaunch } from "./deploy-admission";
+import { readBoundLaunch, readCompletedLaunch } from "./deploy-admission";
 import { verifyRestartArgv } from "./deploy-supervisor";
 import { journalStep, readInputs } from "./deploy-action";
 import { phaseFence } from "./deploy-phase-fence";
@@ -340,7 +340,7 @@ export async function checkAdoption(site: Site, saved: Session, build: string, r
         !home || home.sessionId !== row.home.sessionId || home.machine !== row.home.machine || home.epoch !== row.home.epoch ||
         home.owner?.pid !== process.pid || home.owner.birth !== process.birth || launch.terminal.new !== terminal.id ||
         launch.bound.pid !== process.pid || launch.bound.birth !== process.birth || launch.bound.boot !== snapshot.boot) return fail("owner-drift");
-    const bound = readBoundLaunch(site.root, launch.action);
+    const bound = readBoundLaunch(site.root, launch.action) ?? readCompletedLaunch(site.root,restart.run,restart.generation,row.home.sessionId,launch.action);
     if (!bound || bound.pid !== process.pid || bound.birth !== process.birth || bound.session !== row.home.sessionId ||
         bound.permit.session !== row.home.sessionId || bound.permit.run !== restart.run || bound.permit.action !== launch.action ||
         bound.permit.generation !== restart.generation) return fail("owner-drift");

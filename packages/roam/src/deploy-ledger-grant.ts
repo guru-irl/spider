@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
-import { replayMigration, trialView, type MigrationPorts, type MigrationSpec, type MigrationState } from './fleet-migration';
+import { applyRestoreSettled, replayMigration, requireApplyUnlatched, trialView, type MigrationPorts, type MigrationSpec, type MigrationState } from './fleet-migration';
 import type { FleetRun, FleetSpec } from './fleet-record';
 import { canonicalJson, strictFleetJson, type Request } from './deploy-wire';
 
@@ -14,6 +14,16 @@ export function withMigrationRecord<T>(raw:unknown, approved:MigrationSpec, port
 
 export function withTrialRecord<T>(state:MigrationState, work:()=>T):T {
   trialView(state);
+  return active.run(state,work);
+}
+
+export function withRestoreRecord<T>(state:MigrationState,work:()=>T):T {
+  if (state.spec.cut.mode==='trial') trialView(state);
+  else {
+    requireApplyUnlatched(state);
+    if (!applyRestoreSettled(state) || !state.events.some(e=>e.kind==='revoke-permits') ||
+        !state.roots.some(r=>r.intent.step==='restore' && !r.result)) throw Error('restore-not-authorized');
+  }
   return active.run(state,work);
 }
 

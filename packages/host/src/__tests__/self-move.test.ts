@@ -208,6 +208,29 @@ it.each([true, false])("hub relocate prepares only a verified fresh native trans
   }
 });
 
+it.each(["local", "foreign", "linked"] as const)("refuses an unregistered native store with the right reason (%s)", async kind => {
+  const f = fixture({ unhomed: true });
+  const agent = join(f.root, "agent"), sessions = join(agent, "sessions", "checkout");
+  mkdirSync(sessions, { recursive: true });
+  writeFileSync(join(sessions, `2020-01-01_${sessionId}.jsonl`), JSON.stringify({ type: "session", version: 3, id: sessionId, cwd: f.cwd, timestamp: "2020-01-01T00:00:00Z" }) + "\n" +
+    JSON.stringify({ type: "message", id: "entry", parentId: null, timestamp: "2020-01-01T00:00:00Z", message: { role: "user", content: [{ type: "text", text: "hello" }] } }) + "\n");
+  vi.stubEnv("PI_CODING_AGENT_DIR", agent);
+  writeRoamMachineRole(f.global, { version: 1, role: "hub", machineId: mac, hubMachineId: mac });
+  const file = join(f.cwd, ".spider", "project.db"), db = openDbAt(file, "worktree");
+  if (kind === "foreign") db.prepare("UPDATE roam_meta SET machine_id=? WHERE id=1").run(box);
+  if (kind === "linked") db.prepare("UPDATE roam_meta SET store_key=? WHERE id=1").run("worktree:other:workspace");
+  db.close();
+  expect(f.global.prepare("SELECT * FROM projects").all()).toEqual([]);
+  const options = { root: f.root, globalDb: f.global, config: readLocalIdentity(f.root), limits: DEFAULT_LIMITS, transport: {} } as RelocateAdapterOptions;
+  const result = await createRelocateAdapters(options).ports.initialSource!(sessionId);
+  expect(result).toMatchObject({ ok: false, refusal: kind === "local" ? {
+    code: "source-binding-unproved", message: "The source project database is not registered.",
+    nextStep: expect.stringContaining("indexing content"),
+  } : { code: "source-binding-unproved", message: "The source transcript does not resolve to one verified project and repo store." } });
+  expect(existsSync(join(f.cwd, ".spider", "repo.db"))).toBe(false);
+  expect(f.global.prepare("SELECT * FROM projects").all()).toEqual([]);
+});
+
 it("does not replace or register a corrupt source store when preparing a relocation", async () => {
   const f = fixture({ unhomed: true });
   const agent = join(f.root, "agent"), sessions = join(agent, "sessions", "checkout");

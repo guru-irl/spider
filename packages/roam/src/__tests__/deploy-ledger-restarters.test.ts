@@ -436,3 +436,25 @@ it('matches the resume-offer epoch on both platforms and rejects a mapping alrea
   expect(()=>checkShellMappings(startedAt,[mapping])).not.toThrow();
   expect(()=>checkShellMappings(startedAt+2000,[mapping])).toThrow('herdr-core-restarted');
 });
+
+it('reopens the exact interrupted keep intent before completing inhibition for a pre-latch restore',async()=>{
+  const f=await fixture({running:true});f.state.crash=true;
+  const lost=await f.inhibit();expect(lost.check.ok).toBe(false);
+  expect(f.state.active).toBe(true);expect(f.state.keep).toBe(false);
+  const resumed=await f.attempt();
+  expect(resumed.check.ok).toBe(true);
+  expect(resumed.journal).toEqual(lost.journal);
+  expect((await f.check(lost.journal)).ok).toBe(true);
+  expect(f.changes).toEqual(['t1:false',`/usr/bin/systemctl --user stop ${supervisor}`]);
+});
+
+it.each(['lost intent','reused','restarted','changed switch'])('does not adopt a partial keep switch after %s',async fault=>{
+  const f=await fixture({running:true});f.state.crash=true;
+  const lost=await f.inhibit();expect(lost.check.ok).toBe(false);
+  if(fault==='lost intent')unlinkSync(f.file('inhibit-1.json'));
+  if(fault==='reused')f.state.createdAt++;
+  if(fault==='restarted')f.state.startedAt++;
+  if(fault==='changed switch')f.state.shell=true;
+  expect((await f.attempt()).check.ok).toBe(false);
+  expect(f.changes).toEqual(['t1:false']);
+});

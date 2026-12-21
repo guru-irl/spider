@@ -749,7 +749,7 @@ it('withholds the stop permit on a failed inert shim readback',async()=>{
   await expect(n.pause()).rejects.toThrow();expect(n.state.legacy).toBe(true);expect(n.pin()).toBeUndefined();
 });
 
-it('restores a trial after a failed pause shim readback, without issuing a permit or completing the trial',async()=>{
+it.each(['shim','keep'])('restores a trial after a failed pause %s readback, without issuing a permit or completing the trial',async fault=>{
   const {spec,policy,journal,one,ports,pause,getCurrent,inputs}=await applyFleet('trial');
   // Trim the fixture to the actual pause intent before invoking the job.
   journal.log.journal.length=journal.log.revision=getCurrent().revision;
@@ -776,7 +776,7 @@ it('restores a trial after a failed pause shim readback, without issuing a permi
     }},async inhibit(){
       const bytes=canonicalJson({version:1,run,generation:2,source:at,prior:inputs.external.artifact.sha256});
       put('act','journal.json',Buffer.from(bytes));
-      return {check:{ok:true,strictness:'migration'},journal:{from:at,artifact:artifact('journal.json',bytes)}};
+      return {check:fault==='keep'?{ok:false,reason:'observe',strictness:'migration'}:{ok:true,strictness:'migration'},journal:{from:at,artifact:artifact('journal.json',bytes)}};
     }},spec.settings[one.machine]);
   const args=jobArgv('/node','/entry',pause,root,'act').slice(4);
   const code=await withMigrationRecord(journal.log,spec,policy,()=>runDeployJob(site,args,Buffer.alloc(0),

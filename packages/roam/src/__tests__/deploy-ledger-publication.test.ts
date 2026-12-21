@@ -104,6 +104,16 @@ test("an injected installed success cannot hide a bad box publication record",as
   await expect(createLedgerPublication(f.p).verifyCohortInstall(f.d,f.pins)).rejects.toThrow();
 });
 
+test("box publication verification runs at the owning site",async()=>{
+  const f=fixture();
+  const context=f.p.installContext;
+  f.p.installContext=async(d,pin)=>{
+    const v=await context(d,pin);
+    return v.site.role==="box" ? {...v,site:{...v.site,root:"/remote-only"}} : v;
+  };
+  await expect(createLedgerPublication(f.p).verifyCohortInstall(f.d,f.pins)).resolves.toBeUndefined();
+});
+
 test("one unknown box keeps every restart closed",async () => {
   const f = fixture(), publication = createLedgerPublication(f.p);
   f.sites[1].unknown = 1;

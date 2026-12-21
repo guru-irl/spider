@@ -4,7 +4,8 @@ import { afterEach, expect, it, vi } from "vitest";
 import { chmodSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { runFleet } from "../fleet-cli";
+import { openRun } from "../fleet-record";
+import { runFleetWith, runFleet } from "../fleet-cli";
 
 vi.mock("@spider/herdr/sessions/id-lock", () => ({ localBootId: async () => "00000000-0000-4000-8000-000000000009" }));
 
@@ -66,10 +67,19 @@ it("rejects duplicate keys, a BOM, and invalid UTF-8 in the input spec", async (
   }
 });
 
+it("forwards a digest-named receipt to the fleet step",async()=>{
+  const f=fixture(); await runFleet(["start","--run-dir",f.directory,"--spec",f.spec],f.io);
+  const inbox=join(f.directory,"inbox"), reference=`${target}.${digest}.json`, file=join(inbox,reference);
+  mkdirSync(inbox,{mode:0o700}); writeFileSync(file,"{}",{mode:0o600});
+  const advance=vi.fn(async (run:Awaited<ReturnType<typeof openRun>>)=>run);
+  await runFleetWith(["resume","--run-dir",f.directory,"--receipt",file],f.io,{openRun,advance,fleetStatus:async()=>1});
+  expect(advance).toHaveBeenCalledWith(expect.anything(),{target,action:digest,reference},expect.anything());
+});
+
 it("refuses foreign, symlinked, hardlinked and non-private receipts", async () => {
   const f = fixture(); await runFleet(["start", "--run-dir", f.directory, "--spec", f.spec], f.io);
   const inbox = join(f.directory, "inbox"); mkdirSync(inbox, { mode: 0o700 });
-  const name = `${target}.${action}.json`, good = join(inbox, name), other = join(f.root, name);
+  const name = `${target}.${digest}.json`, good = join(inbox, name), other = join(f.root, name);
   writeFileSync(other, "{}", { mode: 0o600 });
   const check = (file: string) => runFleet(["resume", "--run-dir", f.directory, "--receipt", file], f.io);
   expect(await check(other)).toBe(1);

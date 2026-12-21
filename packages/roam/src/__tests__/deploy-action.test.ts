@@ -349,6 +349,14 @@ test("journals each mutation before calling it and never repeats an interrupted 
   expect(calls).toBe(1);
 });
 
+test("settling a restore binds the exact act receipt", async()=>{
+  const f=await setup("hub"), receipt=f.wire(f.q);
+  const targets=f.run.targets.map(t=>({...t,history:t.history.map(e=>({...e,restoreOf:sha("failed")}))}));
+  put(artifactPath(f.ctx.site,f.q.run,f.q.action,"act","claim.json"),f.claim);
+  f.set({state:"receipt",receipt});
+  expect(await settle({...f.run,targets},f.q,null,f.ctx)).toMatchObject({kind:"success",receiptSha256:sha(encodeReceipt(receipt))});
+});
+
 test("a pending observer cannot reconcile a changed durable result",async()=>{
   const f = await setup("box"), jobs = f.route!, read = jobs.readReceipt;
   const receipt = f.wire(f.q);

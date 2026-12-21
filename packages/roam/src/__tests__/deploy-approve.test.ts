@@ -267,7 +267,7 @@ test("interactive scope includes the archive and both sidecar digests", async ({
   expect(interactive).toHaveBeenCalledOnce();expect(approval).toMatchObject({archiveSha256:release.archiveSha256,manifestSha256:candidate.manifestSha256,platformsSha256:candidate.platformsSha256});
 });
 
-test("a terminal label without retained scope and restoration evidence cannot authorize apply", async ({onTestFinished}) => {
+for (const terminal of ["trial-complete","trial-restored"] as const) test(`${terminal} permits a trial retry but never replaces the proof for apply`, async ({onTestFinished}) => {
   const root=mkdtempSync(join(tmpdir(),"deploy-v3-reapprove-"));onTestFinished(()=>rmSync(root,{recursive:true,force:true}));
   const peers=Array.from({length:7},(_,i)=>({uuid:`00000000-0000-4000-8000-${String(i+10).padStart(12,"0")}`,core:`core-${i}`}));
   const input={archiveSha256:"c".repeat(64),releaseSha256:scope.releaseSha256,manifestSha256:"d".repeat(64),platformsSha256:"e".repeat(64),
@@ -285,14 +285,21 @@ test("a terminal label without retained scope and restoration evidence cannot au
   const inputSha256=createHash("sha256").update(canonicalJson({input:start,route})).digest("hex");
   writeFileSync(join(root,"roam/deploy/active.json"),canonicalJson({version:1,run:id,inputSha256,input:start,route,phase:"reserved",startedAt:1}),{mode:0o600});
   await useDeployApproval(root,first,release,"trial",scope.cohort,async()=>({run:id}),migration);
-  const next={...input,operation:"migration" as const,migration:{...migration,mode:"apply" as const}};
-  let outcome:"active"|"trial-complete"="active";
+  const next=terminal==="trial-restored" ? input : {...input,operation:"migration" as const,migration:{...migration,mode:"apply" as const}};
+  let outcome:"active"|"trial-complete"|"trial-restored"="active";
   const port={readFleetRecordAny:async(path:string)=>{expect(path).toBe(join(root,"roam/deploy/runs",id));return {v:3 as const,spec,outcome};}};
   await expect(saveDeployApproval(root,next,()=>"00000000-0000-4000-8000-000000000004",port)).rejects.toThrow();
   expect(await readApproval(root,input.archiveSha256)).toEqual(first);
-  outcome="trial-complete";
-  await expect(saveDeployApproval(root,next,()=>"00000000-0000-4000-8000-000000000004",port)).rejects.toThrow("new-trial-required");
-  expect(await readApproval(root,input.archiveSha256)).toEqual(first);
+  if (terminal==="trial-complete") {
+    outcome="trial-complete";
+    await expect(saveDeployApproval(root,next,()=>"00000000-0000-4000-8000-000000000004",port)).rejects.toThrow("new-trial-required");
+    expect(await readApproval(root,input.archiveSha256)).toEqual(first);
+    return;
+  }
+  outcome=terminal;
+  const fresh=await saveDeployApproval(root,next,()=>"00000000-0000-4000-8000-000000000004",port);
+  expect(fresh.attempt).not.toBe(first.attempt);
+  expect(await readApproval(root,input.archiveSha256)).toEqual(fresh);
 });
 
 test("reapproval archives a consumed approval only after its run terminates", async ({onTestFinished}) => {

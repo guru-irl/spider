@@ -176,7 +176,7 @@ export function publicationMarkerBytes(site: Site, packageDir: string, bytes: Bu
 }
 
 /** Re-read the same validated record after checking the active binding. */
-export type ShimExpectation={mode:"active"}|{mode:"inert";run:string};
+export type ShimExpectation={mode:"active"}|{mode:"inert";run:string}|{mode:"guarded";wrapperSha256:string};
 export async function readPublishedRecord(site:Site,expected?:ShimExpectation):Promise<{sha:string;manifestSha256:string;path:string;bytes:Buffer}> {
   const first = await publishedRecord(site,expected), bytes = recordBytes(first.path), record = parseRecord(bytes);
   const second = await publishedRecord(site,expected);
@@ -192,6 +192,8 @@ export async function publishedRecord(site: Site,expected:ShimExpectation={mode:
   return resolvePublishedRecord(site,(s,pkg) => {
     if (expected.mode==="inert") {
       if (!uuid(expected.run) || !shimBytes(s).equals(inertNotice(expected.run))) bad();
+    } else if (expected.mode==="guarded") {
+      if (!digest(expected.wrapperSha256) || hash(shimBytes(s))!==expected.wrapperSha256) bad();
     } else if (shimBundle(s) !== join(pkg,"dist/extension.js")) bad();
   });
 }

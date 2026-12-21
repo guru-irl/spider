@@ -46,14 +46,14 @@ export async function readApprovedPriorTree(site:Site,expected?:ShimExpectation)
   check(after.sha === published.sha && after.path === published.path && after.manifestSha256 === published.manifestSha256 && after.bytes.equals(published.bytes));
   return bytes;
 }
-export async function capturePriorTree(site:Site,at:PriorTreeOrigin):Promise<Artifact> {
-  check(at.slot === "act");
-  const bytes = await readApprovedPriorTree(site), name = "prior-tree.json";
+export async function capturePriorTree(site:Site,at:PriorTreeOrigin,expected?:ShimExpectation):Promise<Artifact> {
+  check((!expected || expected.mode==="active" || expected.mode==="inert" && expected.run===at.run) && at.slot === "act");
+  const bytes = await readApprovedPriorTree(site,expected), name = "prior-tree.json";
   publishEvidence(artifactPath(site,at.run,at.action,at.slot,name),bytes);
   return {name,bytes:bytes.length,sha256:hash(bytes)};
 }
-export async function verifyPriorTree(site:Site,at:PriorTreeOrigin,ref:Artifact):Promise<void> {
-  check(at.slot === "act" && ref.name === "prior-tree.json");
+export async function verifyPriorTree(site:Site,at:PriorTreeOrigin,ref:Artifact,expected?:ShimExpectation):Promise<void> {
+  check((!expected || expected.mode==="active" || expected.mode==="inert" && expected.run===at.run) && at.slot === "act" && ref.name === "prior-tree.json");
   const bytes = privateBytes(artifactPath(site,at.run,at.action,at.slot,ref.name),1048576);
-  check(bytes.length === ref.bytes && hash(bytes) === ref.sha256 && isDeepStrictEqual(bytes,await readApprovedPriorTree(site)));
+  check(bytes.length === ref.bytes && hash(bytes) === ref.sha256 && isDeepStrictEqual(bytes,await readApprovedPriorTree(site,expected)));
 }

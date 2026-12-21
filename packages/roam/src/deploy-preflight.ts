@@ -1,3 +1,4 @@
+import { inertNotice } from "./deploy-legacy-shim";
 import {parseActionSpec} from "./deploy-ledger-grant";
 import { effectDigest } from "./fleet-evidence";
 import { createHash } from "node:crypto";
@@ -601,10 +602,11 @@ async function facts(site:Site,q:Request,inspect?:TrialInspection) {
   const common = {run:q.run,step:q.step,revision:q.revision,specSha256:q.specSha256,settingsSha256:spec.settings[q.target]};
   if (q.step === "preflight") return {facts:{...common,rosterSha256:spec.rosterSha256,compatible:true},artifacts};
   const at = {run:q.run,action:q.action,slot:"act"};
-  if (q.role === "act") artifacts.push(await capturePriorTree(site,at));
+  const shim=spec.version===3 && c.inputs.loaderSha256===hash(inertNotice(q.run)) ? {mode:"inert" as const,run:q.run} : undefined;
+  if (q.role === "act") artifacts.push(await capturePriorTree(site,at,shim));
   else {
     const bytes = privateBytes(artifactPath(site,q.run,q.action,"act","prior-tree.json"),MB);
-    await verifyPriorTree(site,at,{name:"prior-tree.json",bytes:bytes.length,sha256:hash(bytes)});
+    await verifyPriorTree(site,at,{name:"prior-tree.json",bytes:bytes.length,sha256:hash(bytes)},shim);
   }
   const proof = q.role === "act" ? await journalStep(site,q,0,q.workerSha256,()=>verifyStage(site,q)) : await verifyStage(site,q);
   if (q.role === "act") artifacts.push(proof);

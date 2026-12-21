@@ -1,3 +1,5 @@
+import {fixtureBuild} from "./deploy-fakes";
+import {inspectLegacyInstall} from "../deploy-site-physical";
 import { createHash } from "node:crypto";
 import childProcess from "node:child_process";
 import { EventEmitter } from "node:events";
@@ -92,8 +94,9 @@ function installedFixture({onTestFinished}:TestContext,lookalike=false,inside=fa
     '// spider sqlite-addon-guard:v2',`  const bundle = ${JSON.stringify(bundle)};`,
     '          const selected = selectFirstBox(bundle, entry, "STABLE", layout, mapsPath, piVersion);',
     '          const native = selectNativeOnly(bundle, entry, "STABLE", mapsPath, prior);',''].join('\n') : extensionShim(bundle);
-  const files=[{path:"package.json",data:JSON.stringify({name:"@guru-irl/spider",version})},
-    {path:"dist/roam/cli.mjs",data:"cli"},{path:"dist/extension.js",data:"bundle"},{path:"npm-shrinkwrap.json",data:"lock"},
+  const build=fixtureBuild.map(line=>`// ${line}\n`).join('');
+  const files=[{path:"dist/extension.js.ready",data:fixtureBuild[0]},{path:"package.json",data:JSON.stringify({name:"@guru-irl/spider",version})},
+    {path:"dist/roam/cli.mjs",data:"cli"},{path:"dist/extension.js",data:build},{path:"npm-shrinkwrap.json",data:"lock"},
     {path:"scripts/package-extension.ts",data:template},...(inside?[{path:"scripts/spider.ts",data:active}]:[])];
   for(const file of files) put(join(pkg,file.path),file.data);
   put(node,"fake node",0o700);put(join(root,"roam/active-release.json"),JSON.stringify(pkg));
@@ -105,7 +108,7 @@ function installedFixture({onTestFinished}:TestContext,lookalike=false,inside=fa
   const meta=join(release,".spider-deploy");put(join(meta,"published.json"),record,0o400);chmodSync(meta,0o500);
   onTestFinished(()=>{chmodSync(meta,0o700);rmSync(root,{recursive:true,force:true});});
   if (!inside) put(loader,active);
-  return {site,pkg,node,archive,record,loader,active,base:{node,nodeSha256:sha(Buffer.from("fake node")),activeCli:join(pkg,"dist/roam/cli.mjs"),activeSha256:sha(Buffer.from("cli"))}};
+  return {site,pkg,node,archive,record,loader,active,build,base:{node,nodeSha256:sha(Buffer.from("fake node")),activeCli:join(pkg,"dist/roam/cli.mjs"),activeSha256:sha(Buffer.from("cli"))}};
 }
 
 test("installed tree pin and static inspection use the same verified prior tree",async ctx=>{
@@ -115,7 +118,7 @@ test("installed tree pin and static inspection use the same verified prior tree"
     return {code:0,stdout:Buffer.from("v22.19.0\n"),stderr:Buffer.alloc(0)};
   };
   const observed=await producers.observeInstalled(f.site,f.base,run),tree=await readApprovedPriorTree(f.site);
-  expect(observed.pin).toMatchObject({packageDir:f.pkg,treeSha256:sha(tree),archiveSha256:f.archive,bundleSha256:sha(Buffer.from("bundle")),
+  expect(observed.pin).toMatchObject({packageDir:f.pkg,treeSha256:sha(tree),archiveSha256:f.archive,bundleSha256:sha(Buffer.from(f.build)),
     handler:{node:f.node,entry:f.base.activeCli,nodeSha256:f.base.nodeSha256,entrySha256:f.base.activeSha256}});
   expect(observed.inspection).toEqual({version:"1.2.3",entry:f.base.activeCli,entrySha256:f.base.activeSha256,
     node:f.node,nodeSha256:f.base.nodeSha256,nodeVersion:"v22.19.0",exit:0,stdoutSha256:sha(Buffer.from("v22.19.0\n"))});
@@ -354,4 +357,19 @@ test("launchd inventory uses the plist Label even for an unregistered job",async
   expect(actual.units[0]).toMatchObject({loaded:false,active:false,fragment:file,unitFileState:"dormant"});
   expect(producers.matchManagerInventory(expected,actual)).toBe(true);
   expect(producers.matchManagerInventory(expected,await observe("com.spider.extra"))).toBe(false);
+});
+
+test("the site rechecks the old tree pin and static inspection without executing the CLI",async ctx=>{
+  const f=installedFixture(ctx),run="00000000-0000-4000-8000-000000000001";
+  const probe=async(argv:readonly string[])=>{
+    expect(argv).toEqual([f.node,"--version"]);
+    return {code:0,stdout:Buffer.from("v22.19.0\n"),stderr:Buffer.alloc(0)};
+  };
+  const runner=vi.spyOn(producers,'pinnedNodeVersionRunner').mockReturnValue(probe);
+  ctx.onTestFinished(()=>runner.mockRestore());
+  const {pin,inspection}=await producers.observeInstalled(f.site,f.base,probe);
+  const snapshot={...f.base,loader:f.loader,loaderSha256:sha(Buffer.from(f.active)),activeBuild:fixtureBuild.join('\n'),staticInspection:inspection};
+  await expect(inspectLegacyInstall(f.site,pin,snapshot,run)).resolves.toEqual({build:fixtureBuild,treeSha256:pin.treeSha256});
+  await expect(inspectLegacyInstall(f.site,{...pin,treeSha256:'b'.repeat(64)},snapshot,run)).rejects.toThrow('trial-tree-mismatch');
+  await expect(inspectLegacyInstall(f.site,pin,{...snapshot,staticInspection:{...inspection,nodeVersion:'v21.0.0'}},run)).rejects.toThrow('trial-inspection-mismatch');
 });

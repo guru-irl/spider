@@ -22,7 +22,7 @@ for n in {1..7}; do
   ' site "$batch/$n" "$scratch/e2" "$(id -u)" -u "$(id -un)" -- /usr/bin/env -i \
     PATH="$PATH" HOME="$HOME" USER="$(id -un)" CI=true GITHUB_ACTIONS=true \
     SPIDER_HERDR_E2E_HC="$scratch/herdr-ci/hc" SPIDER_HERDR_E2E_BOX_INPUTS_SHA256="$SPIDER_HERDR_E2E_BOX_INPUTS_SHA256" \
-    node scripts/herdr-e2e.mjs --built --tier headless --story R26-box
+    /bin/sh -ec 'umask 077; exec node scripts/herdr-e2e.mjs --built --tier headless --story R26-box'
 done
 node --input-type=module - "$batch" <<'JS'
 import assert from 'node:assert/strict';

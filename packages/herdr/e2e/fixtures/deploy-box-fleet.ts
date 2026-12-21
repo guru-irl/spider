@@ -3,7 +3,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { connect, createServer } from 'node:net';
-import { copyFile, cp, mkdir, readFile, readlink, writeFile } from 'node:fs/promises';
+import { copyFile, cp, lstat, mkdir, readFile, readlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { expect, vi } from 'vitest';
@@ -82,6 +82,7 @@ export async function startBox(suite: Suite, packages: BoxPackages): Promise<{ b
   const seed = await suite.invoke(suite.pi.launcher, ['-p', '--session', file, '[[e2e:seed]]'], env, cwd);
   expect(seed.exitCode, seed.stderr).toBe(0);
   expect(seed.stdout).toContain('recorded');
+  expect((await lstat(file)).mode & 0o777).toBe(0o600);
   const terminal = await startResident(suite, { ...machine, hc: suite.cores!.wrapper, home: core.env.HOME }, { cwd, file });
   return { box: { machine, site, pkg, loader, loaderSha256: sha(source), terminal, broker }, hub };
 }
@@ -186,6 +187,12 @@ export async function observeWriters(suite: Suite, box: Box, before: BoxObservat
     checkWriterSnapshot(writers, input, boot, uid);
     expect(writers.pins.filter(p => p.role === 'owner').map(p => p.pid)).toEqual([before.pid]);
     expect(writers.pins.filter(p => p.role === 'broker').map(p => p.pid)).toEqual([before.broker]);
+    // This is the raw view. Only journal-bound reconciliation may clear it.
+    const broker = writers.pins.find(p => p.role === 'broker')!;
+    expect(unknown).toBe(3);
+    expect(unknownWriters).toEqual([{ kind: 'inventory-incomplete' },
+      { kind: 'feed', session: before.session, pid: before.pid, birth: before.birth },
+      { kind: 'broker', pid: broker.pid, birth: broker.birth }]);
     await suite.evidence('writer-observations.json', { unknown, unknownWriters, rosterProblems, writers });
   } finally {
     vi.unstubAllEnvs();

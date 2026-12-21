@@ -7,7 +7,7 @@ import {createHash} from 'node:crypto';
 import {mkdirSync,readFileSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {expect,onTestFinished,vi} from 'vitest';
-import type {CheckedFile,Sha} from '@spider/db-core/roam/upgrade-contracts';
+import type {Sha} from '@spider/db-core/roam/upgrade-contracts';
 import {canonicalJson,encodeReceipt,encodeRequest,deployPhases,type DbVerb,type Site} from '../deploy-wire';
 import {launchDeploy,readRoute} from '../deploy-owner';
 import {decisionFiles,waitingForPlan} from '../deploy-apply-decision';
@@ -25,7 +25,8 @@ import * as channels from '../deploy-hub-channel';
 import * as physical from '../deploy-hub-bindings';
 import * as approvals from '../deploy-approve';
 import * as releaseIO from '../deploy-release';
-import * as workers from '../deploy-ledger-write-worker';
+import {withConversionDisks,type ConversionDisks,type ScanFault} from './deploy-conversion-join-fixture';
+import type {Unit} from '../deploy-ledger-order';
 import * as preflight from '../deploy-preflight';
 import * as siteIO from '../deploy-site';
 import * as actions from '../deploy-action';
@@ -42,7 +43,7 @@ type Setup={root:string;dir:string;base:string;run:string;hub:string;controller:
   os:{inputs:Map<string,Buffer>;start:()=>Promise<void>;running:boolean};start(join:HubJoin):Promise<void>};
 
 /** The synthetic store replays the actual migration format on every revision. */
-function store(directory:string,s:ReturnType<typeof trialJournal>,ports:MigrationPorts,extra:Pin[]):MigrationJournal {
+function store(directory:string,s:ReturnType<typeof trialJournal>,ports:MigrationPorts,extra:Pin[],prepare:()=>Promise<void>):MigrationJournal {
   const {spec,specSha256}=s.log;
   // Immutable fixture rows keep the same object identity between replays.
   const checked=new WeakSet<object>();
@@ -56,7 +57,7 @@ function store(directory:string,s:ReturnType<typeof trialJournal>,ports:Migratio
     if(!ports.verify(saved,row,source,boundary))return false;
     checked.add(row.event);return true;
   }};
-  let head=migration.replayMigration(s.log,spec,replayPorts,directory);
+  let head:MigrationState;
   const snapshots=new WeakMap<records.FleetSpec,MigrationState>();
   function asFleet(state:MigrationState):records.FleetRun {
     if(state.outcome!=='active' && state.outcome!=='completed')throw Error('unexpected outcome');
@@ -71,7 +72,9 @@ function store(directory:string,s:ReturnType<typeof trialJournal>,ports:Migratio
     head=migration.replayMigration(s.log,spec,replayPorts,directory);
     return head;
   };
-  return {retirement:ports.retirement,open:async()=>head,read:async()=>head,append,revoke:unused,trial:unused,
+  return {retirement:ports.retirement,async open(){
+      await prepare();head=migration.replayMigration(s.log,spec,replayPorts,directory);return head;
+    },read:async()=>head,append,revoke:unused,trial:unused,
     progress:()=>head.progress,firstApply:async()=>head.firstApply,stopped:()=>head.events.filter(e=>e.kind==='permit').length===8,
     applyState(run){const saved=snapshots.get(run.spec);if(saved?.revision!==run.revision)throw Error('stale projection');return saved;},
     producers:()=>[...head.producers,...extra],pending(parent,target){return head.pendingInputs.find(p=>p.parent===parent && p.pin.machine===target)??null;},
@@ -144,10 +147,16 @@ export function preparedJournal(spec:MigrationSpec,ports:MigrationPorts,scope:im
   return {seed:s,plan};
 }
 
-export type ScanFault='replaced backup B'|'owner before read'|'owner after read'|'journal changed during read'|
-  'changed distributed plan'|'wrong local plan member'|'foreign backup reply';
 export async function exerciseApplyJoin(setup:Setup,fault?:ScanFault):Promise<void>{
-  const {hub,run,controller,root,dir,base,peers,sha,machines,os,put}=setup;
+  const {root,machines,hub}=setup;
+  return withConversionDisks(root,machines,hub,async disk=>{
+    await exercisePrepared(setup,disk,fault);
+  });
+}
+
+async function exercisePrepared(setup:Setup,disk:ConversionDisks,fault?:ScanFault){
+  const {hub,run,controller,root,dir,base,peers,machines,os,put}=setup;
+  const sha=disk.release;
   const window={start:500,end:setup.window.end};
   const map=<T>(f:(m:string)=>T)=>Object.fromEntries(machines.map(m=>[m,f(m)]));
   // The manager never executes Node. Pin a small executable fixture instead of rereading the host binary.
@@ -176,7 +185,7 @@ export async function exerciseApplyJoin(setup:Setup,fault?:ScanFault):Promise<vo
   const approval={version:1 as const,attempt:run,archiveSha256:sha,manifestSha256:sha,platformsSha256:sha,hub,controller,peers};
   const release={archiveSha256:sha,releaseSha256:sha,build:fixtureBuild.join('\n'),pi:'1.2.3',lockSha256:sha,readyAt:1,schema:15};
   const policy={controller,router:run,command:sha,successor:null,policy:sha,helper:helperPins(machines,sha),helperManifestSha256:sha,release:sha,environment:'isolated' as const,
-    machines:[{uuid:hub,core:'local'},...peers].map(({uuid:id,core})=>({id,core,build:hash(id)})),limits:map(()=>({partBytes:1000,planBytes:2000}))};
+    machines:[{uuid:hub,core:'local'},...peers].map(({uuid:id,core})=>({id,core,build:hash(id)})),limits:map(()=>disk.limits)};
   const {scope,context,scopeSha256,contextSha256}=describeCutScope(policy,window);
   const cut={id:'ledger-v15' as const,mode:'apply' as const,attempt:run,approval:hash(approval),release:sha,scope:scopeSha256,policy:sha,
     old:map(hash),helper:helperPins(machines,sha),helperManifestSha256:sha,environment:policy.environment,window};
@@ -204,22 +213,15 @@ export async function exerciseApplyJoin(setup:Setup,fault?:ScanFault):Promise<vo
           manifest:{from:pins.bootstrap[machine],artifact:receipt.artifact}},verify:unused,local:local?fake.route:null}};
       return [machine,member as unknown as compose.ComposedSite];
     }))};
-  const units=order.map((machine,i)=>({machine,id:machine,pass:'base' as const,files:[`/fixture/${machine}`],requires:i?[order[i-1]]:[],proofs:[],exports:[]}));
-  const files=units.map(({machine,files})=>({machine,manifest:sha,release:sha,inventory:{file:{path:files[0],instance:machine}}})) as CheckedFile[];
+  let units:readonly Unit[],answered=false;
+  const replies:string[]=[];
   const writes:string[]=[],events:string[]=[],extra:Pin[]=[];
   let record:MigrationJournal,seed:ReturnType<typeof trialJournal>,plan:LedgerPlan;
   const read=(p:Pin)=>os.inputs.get(p.ref.artifact.sha256)??unused();
-  const observed=(state:MigrationState,m:string,verb:ChildVerb,step='prepare')=>{
-    const row=state.children.find(c=>c.step===step && c.target===m && c.verb===verb)?.result;
-    if(row?.outcome!=='success')throw Error(`missing ${verb}`);return row.pin.ref;
-  };
   vi.spyOn(compose,'openDeployment').mockResolvedValue(owner);
   vi.spyOn(approvals,'applyTrial').mockResolvedValue(trial);
   vi.spyOn(releaseIO,'readApproval');
   vi.spyOn(records,'readFleetRecordAny').mockImplementation(async()=>({v:3,run:await record.read()}));
-  vi.spyOn(workers,'reopenPlan').mockImplementation(async(_,value)=>{
-    expect(value).toEqual(plan);return {units,files} as unknown as Awaited<ReturnType<typeof workers.reopenPlan>>;
-  });
   vi.spyOn(enrollment,'snapshotDocuments').mockImplementation((_,__,header)=>{
     for(const facts of Object.values(header.facts!))Object.assign(facts,{priorGeneration:0});
     return async site=>({approved:{installedBuilds:[],managers:{platform:site.machine===hub?'darwin':'linux',uid:501,listed:[],units:[],route:site.machine===hub?await readRoute(root,run):
@@ -238,10 +240,11 @@ export async function exerciseApplyJoin(setup:Setup,fault?:ScanFault):Promise<vo
         return {kind:'cold',pin:original,observation:observation.ref,expiresAt};
       }
       if(request.kind!=='conversion')throw Error('unexpected refresh');
-      const state=await record.read(),unit=units.find(u=>u.machine===machine)!;
-      const file=unit.files[0],files=[{machine,file,...(writes.includes(machine)?{state:'committed',schema:15,backup:receipt.artifact}:{state:'untouched'})}];
-      const row={run,machine,nonce:request.nonce,revision,specSha256:hash(spec),plan:plan.confirm,files,
-        inventory:observed(state,machine,'db:inventory','convert'),backup:observed(state,machine,'db:backup-b')};
+      const state=await record.read();
+      expect(state.revision).toBe(revision);
+      const row=await disk.scan(state,scope,machine,request.nonce,()=>record.read(),
+        async()=>quiet(state,machine,receipt.artifact),machine===hub && answered?fault:undefined);
+      if(answered)replies.push(machine);
       return {kind:'conversion',pin:pin(machine,hash(request),'conversion.json',row)};
     };
     const contain:channels.HubChannel['contain']=async()=>{events.push('contain');throw Error('unexpected containment');};
@@ -259,9 +262,14 @@ export async function exerciseApplyJoin(setup:Setup,fault?:ScanFault):Promise<vo
   vi.spyOn(migration,'migrationJournal').mockImplementation((directory,spec,ports)=>{
     const authority={...ports,retirement:{scope:()=>scope,read:(_:unknown,__:string,ref:Pin['ref'])=>read({machine:hub,ref})}};
     const first=!seed;
-    if(first)({seed,plan}=preparedJournal(spec,authority,scope,pin));
+    if(first)({seed,plan}=preparedJournal(spec,authority,scope,(m,a,name,value,slot)=>
+      pin(m,a,name,(value as {verb?:string}).verb==='db:inventory'?disk.inventory[m]:value,slot)));
     expect(seed.log.spec).toEqual(spec);
-    record=store(directory,seed,authority,extra);
+    record=store(directory,seed,authority,extra,async()=>{
+      if(!first)return;
+      ({plan,units}=await disk.prepare(seed.log,scope,os.inputs));
+      order.splice(0,order.length,...units.map(u=>u.machine));
+    });
     if(first){
       const state=migration.replayMigration(seed.log,spec,authority,directory),child=state.children.find(c=>c.verb==='db:sync')!;
       if(child.result?.outcome!=='success')throw Error('fixture sync');
@@ -289,26 +297,32 @@ export async function exerciseApplyJoin(setup:Setup,fault?:ScanFault):Promise<vo
       async inputs(parent,machine,verb,data){return pin(machine,hash([parent,machine,verb,data.toString()]),'inputs.json',JSON.parse(data.toString()),'inputs');},
       async dispatch(child){
         if(child.verb==='db:apply'){
-          const state=await saved.read();expect(state.applyIntent?.unit).toBe(order[0]);
+          const state=await saved.read();expect(state.applyIntent?.unit).toBe(units[0].id);
           expect(writes).toEqual(order.slice(0,writes.length));writes.push(child.target);
+          if(fault)throw Error('unexpected-conversion-dispatch');
+          await disk.apply(child.target,plan);
         }
         events.push(`${child.verb}:${child.target}`);
       },
       async settle(c){
-        const {action,target:m,verb}=c,state=await saved.read();
+        const {action,target:m,verb}=c;
         const unit=units.find(u=>u.machine===m)!;
         let value:unknown={machine:m,verb};
-        if(verb==='db:inventory')value={machine:m,verb,sample:1};
-        if(verb==='db:repeat')value=c.sample===1?plan:{machine:m,verb:'db:collect',sample:0};
-        if(verb==='db:preflight')value={machine:m,partDigest:observed(state,m,'db:collect').artifact.sha256,planDigest:sha,releaseDigest:sha};
-        if(verb==='db:proof'){
-          const doc=JSON.parse(read(c.document!).toString());expect(doc.completed).toHaveLength(1);
-          const producer=observed(state,unit.requires[0],'db:committed','convert');
-          expect(state.transfers.find(t=>t.pin.ref.from.action===doc.completed[0].from.action)?.source.ref).toEqual(producer);
+        if(verb==='db:inventory')value=disk.inventory[m];
+        if(verb==='db:repeat' && c.sample===1){value=plan;disk.copyPlan(plan,action);}
+        if(verb==='db:preflight')value={machine:m,partDigest:disk.parts[m].sha256,planDigest:plan.confirm,releaseDigest:sha};
+        if(verb==='db:committed')value={version:1,machine:m,unit:unit.id,plan:plan.confirm,files:unit.files.map(path=>({path,status:'committed'}))};
+        const result=pin(m,action,'result.json',value);
+        if(verb==='db:repeat' && c.sample===0)result.ref.artifact=disk.parts[m];
+        if(verb==='db:inventory'){
+          disk.directory(m,result.ref.from);
+          writeFileSync(disk.path(m,result.ref),bytes(value),{mode:0o600,flag:'wx'});
         }
-        if(verb==='db:committed')value={version:1,machine:m,unit:m,plan:sha,files:unit.files.map(path=>({path,status:'committed'}))};
-        return {kind:'result',action,outcome:'success',pin:pin(m,action,'result.json',value),observation:pin(m,action,'observation.json',value,slot(action)).ref};
+        return {kind:'result',action,outcome:'success',pin:result,observation:pin(m,action,'observation.json',value,slot(action)).ref};
       }});
+    // This transport has no restore actors. Surface the original scan refusal
+    // rather than replacing it with an unsupported recovery operation.
+    delete journal.recoverApply;
     journal.cold=async(parent,member,nonce)=>{
       const machine=member.ctx.site.machine;
       const p=pin(machine,parent,'writers.json',{machine},`observe-${nonce.replaceAll('-','')}`);extra.splice(0,extra.length,p);
@@ -370,13 +384,18 @@ export async function exerciseApplyJoin(setup:Setup,fault?:ScanFault):Promise<vo
   const decision=parseCutRequest(readFileSync(location.request));
   expect(decision.binding.scopeDocument.helperManifestSha256).toBe(state.spec.cut.helperManifestSha256);
   expect(decision.binding.scopeDocument.helper).toEqual(state.spec.cut.helper);
-  expect(waitingForPlan(state)).toBe(sha);expect(writes).toEqual([]);
+  expect(waitingForPlan(state)).toBe(plan!.confirm);expect(writes).toEqual([]);
   writeFileSync(location.answer,encodePlanAnswer(readFileSync(location.request),'approve'),{flag:'wx',mode:0o600});
+  answered=true;
   if(fault){
+    const before=disk.storeDigests();
     const reasons:Record<ScanFault,string>={
       'replaced backup B':'backup-held',
       'owner before read':'migration-quiet-required',
       'owner after read':'migration-quiet-required',
+      'restarter before read':'terminal-drift',
+      'restarter after read':'terminal-drift',
+      'store WAL':'backup-held',
       'journal changed during read':'Journal changed before writing',
       'changed distributed plan':'evidence-mismatch',
       'wrong local plan member':'apply-scan-unverified',
@@ -384,9 +403,13 @@ export async function exerciseApplyJoin(setup:Setup,fault?:ScanFault):Promise<vo
     };
     await expect(launchDeploy(root,{resume:run})).rejects.toThrow(reasons[fault]);
     const held=await record!.read();
+    // A later scan may catch persistent drift too. The affected site must
+    // refuse this observation, not send an unsafe success to the hub first.
+    expect(replies).toEqual(fault==='foreign backup reply'?[hub]:[]);
     expect(held.firstApply).toBeNull();
     expect(held.children.some(c=>c.verb==='db:apply')).toBe(false);
     expect(writes).toEqual([]);
+    expect(disk.storeDigests()).toEqual(before);
     return;
   }
   await launchDeploy(root,{resume:run});
@@ -398,5 +421,5 @@ export async function exerciseApplyJoin(setup:Setup,fault?:ScanFault):Promise<vo
   expect(readFileSync(used)).toEqual(bytes(spent));
   expect(events.filter(e=>e.startsWith('latch:')).sort()).toEqual(machines.map(m=>`latch:${m}`).sort());
   expect(events.filter(e=>!e.includes(':'))).toEqual(['publication','activation','services','restricted','healthy','sync','delivery']);
-  expect(events.filter(e=>e.startsWith('adoption:'))).toEqual(order.map(m=>`adoption:${m}`));
+  expect(events.filter(e=>e.startsWith('adoption:'))).toEqual([...machines.slice(1),hub].map(m=>`adoption:${m}`));
 }

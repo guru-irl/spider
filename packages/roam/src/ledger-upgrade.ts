@@ -748,7 +748,10 @@ export function preflightPlan(path: string, manifest: Manifest, cohort: string, 
   };
   checkJournal();
   // Recollect every completed file from its verified v14 backup and recheck its live bytes.
-  verifyCollectedSources(local, dirname(path), recovery);
+  // Distributed manifests live under the global store. Keep the collector's
+  // private snapshot outside that source, just as during initial collection.
+  const scratch = path.startsWith(join(root, "roam", "deploy", "runs") + sep) ? realpathSync(tmpdir()) : dirname(path);
+  verifyCollectedSources(local, scratch, recovery);
   confirmedLocalBinding(localFiles, plan.hub);
   assertConfirmedRelease(localFiles, runningPackageRoot());
   const pending = localFiles.filter(file => coldVersion(file.inventory.file.path) !== 15);

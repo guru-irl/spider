@@ -1,3 +1,5 @@
+import {observeRestarterPolicy} from './deploy-policy-observe';
+import {checkRestarters} from './deploy-restarter-policy';
 import {captureWriters} from './deploy-writer-enrollment';
 import {withStartedWorker} from './deploy-started-worker';
 import { inertNotice } from "./deploy-legacy-shim";
@@ -231,6 +233,9 @@ async function runSnapshotJob(site:Site,args:readonly string[],stdin:Buffer,io:I
     const managerInventory=await observeManagerInventory(manager.platform,manager.uid,section.managers,route,
       (argv,timeout)=>manager.run(argv,undefined,timeout),manager.directory,q.run);
     if (await proveCoreDirectory(route,core)!==directory) throw Error('snapshot-managers');
+    collecting='snapshot-restarters';
+    const restarters=section.restarters;
+    checkRestarters(restarters,await observeRestarterPolicy(site,manager,managerInventory));
     collecting='snapshot-installed';
     const observed=await observeInstalled(site,{node:q.stage.node.path,nodeSha256:q.stage.node.sha256,activeCli:captured.activeCli,activeSha256:captured.activeSha256},
       pinnedNodeVersionRunner(q.stage.node.sha256),captured.loaderSha256===hash(inertNotice(q.run))?{mode:"inert",run:q.run}:{mode:"active"});
@@ -239,7 +244,7 @@ async function runSnapshotJob(site:Site,args:readonly string[],stdin:Buffer,io:I
     collecting='snapshot-writer';
     const writers=await captureWriters(site,{...captured,packageDir:observed.pin.packageDir},section.roots.approved,boot);
     collecting='snapshot-enrollment';
-    const facts={...captured,writers,...await measureSite(site,q.stage.node.path,section.reserveBytes),...partial,shim,managerInventory,
+    const facts={...captured,writers,restarters,...await measureSite(site,q.stage.node.path,section.reserveBytes),...partial,shim,managerInventory,
       installed:observed.pin,staticInspection:observed.inspection,deployPolicySha256:hash(policyBytes)};
     checkSnapshotFields(facts,section.reserveBytes,q.stage.node.path,{run:q.run,core:q.core});
     const bytes=Buffer.from(canonicalJson({request:q,boot,facts}));

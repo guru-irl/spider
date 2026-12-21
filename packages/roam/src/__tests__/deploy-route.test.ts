@@ -1,3 +1,4 @@
+import {idleRestarters} from './deploy-restarter-fixture';
 import { ddFlags, syncVersion } from "../transport";
 import { createHash } from "node:crypto";
 import { mkdtempSync, realpathSync } from "node:fs";
@@ -633,7 +634,7 @@ test("only the enrolled box route can settle a pre-spec snapshot",async({onTestF
   const hub={root,agentDir:join(root,"agent"),machine:other,role:"hub",runDir:join(root,"roam/deploy/runs")};
   const approval={attempt:run,hub:other,controller:other,archiveSha256:sha,platformsSha256:sha};
   const managerRoute={coreId:"box-core",socket:"/fixture/core.sock"},label="spider-roam-supervisor-v0.service";
-  const section={reserveBytes:10,roots:{approved:["/fixture"],transcripts:[],formerWriters:[],state:[]},
+  const section={restarters:idleRestarters(),reserveBytes:10,roots:{approved:["/fixture"],transcripts:[],formerWriters:[],state:[]},
     managers:[{kind:"systemd",id:label,owner:501,route:managerRoute}],shim:{path:"/loader",sha256:sha}};
   const hubSection={...section,managers:[{kind:"launchd",id:"com.spider.roam.hub-v0",owner:501,route:{coreId:"hub-core",socket:"/fixture/hub.sock"}}]};
   const policy=canonicalJson({v:2,machines:{[target]:section,[other]:hubSection}});
@@ -669,7 +670,7 @@ test("only the enrolled box route can settle a pre-spec snapshot",async({onTestF
   expect(verify).toHaveBeenCalledWith(f.route,f.peer,f.site,stage);
   const request=[...f.files.keys()].find(file=>file.endsWith("/request.json"))!,q=parseSnapshot(f.files.get(request)!);
   const slot=request.slice(0,-"request.json".length);
-  const facts={writers:{formerWritersSha256:sha,pins:[]},homes:[],sessions:[],rosterSha256:hash("[]"),settingsSha256:sha,policySha256:sha,deployPolicySha256:cut.policy,loader:"/loader",loaderSha256:sha,
+  const facts={restarters:idleRestarters(),writers:{formerWritersSha256:sha,pins:[]},homes:[],sessions:[],rosterSha256:hash("[]"),settingsSha256:sha,policySha256:sha,deployPolicySha256:cut.policy,loader:"/loader",loaderSha256:sha,
     activeCli:"/fixture/pkg/dist/roam/cli.mjs",activeSha256:sha,activeBuild:fixtureBuild.join("\n"),configSha256:sha,
     freeBytes:1000,safetyBytes:10,priorGeneration:0,detachedPath:`${dirname(stage.node.path)}:/bin`,
     jobs:[{mode:"supervisor-v0",label,definitionSha256:sha,node:"/fixture/node",path:"/bin",active:false,pid:null,birth:null}],

@@ -1,3 +1,4 @@
+import {idleRestarters} from './deploy-restarter-fixture';
 import {processStartTime} from '../../../subagents/src/process-identity';
 import * as composition from '../deploy-compose';
 import {installHubJoin,installedOwner,trialInputDocument} from '../deploy-hub-install';
@@ -56,7 +57,7 @@ vi.mock('../deploy-route',async orig=>({...await orig<typeof import('../deploy-r
       const sessions=homes.map(home=>({home,core:'local',kind:'managed',launcher:'herdr-pane',uid:501,createdAt:1,boot:'test',terminal:'t',cwd:'/fixture',file:'/fixture/a',provider:'test',model:'test',thinking:'off'}));
       const sha=hash(m),identity={uid:501,boot:'test',path:'/fixture/node',executable:sha,argvSha256:sha};
       const writers={formerWritersSha256:sha,pins:[...homes.map(h=>({...identity,role:'owner',...h.owner})),{...identity,role:'service',pid:12,birth:'linux:123'}]};
-      return {...os.facts(m),writers,rosterSha256:hash(sessions),settingsSha256:hash(m),homes,sessions};
+      return {...os.facts(m),restarters:idleRestarters(),writers,rosterSha256:hash(sessions),settingsSha256:hash(m),homes,sessions};
     })})}));
 const id=(i:number)=>`00000000-0000-4000-8000-${String(i).padStart(12,'0')}`;
 const machines=Array.from({length:8},(_,i)=>id(i+1)),hub=machines[0],run=id(10),controller=id(11);
@@ -96,7 +97,7 @@ test.for(['start','missing','mismatch','restore'])('launch through the enrolled 
   const roots={approved:[root],transcripts:[root],formerWriters:[],state:[]};
   const core=(m:string)=>m===hub?'local':peers.find(p=>p.uuid===m)!.core;
   const label=(m:string)=>m===hub?'com.spider.roam.hub-v0':'spider-roam-supervisor-v0.service';
-  const policy={v:2 as const,machines:map(m=>({reserveBytes:10,roots,shim:{path:'/loader',sha256:sha},
+  const policy={v:2 as const,machines:map(m=>({restarters:idleRestarters(),reserveBytes:10,roots,shim:{path:'/loader',sha256:sha},
     managers:[{kind:m===hub?'launchd':'systemd',id:label(m),owner:501,route:{coreId:core(m),socket:os.socket}}]}))};
   put(join(base,'cut-inputs',`${hash(policy)}.json`),policy);
   const scope:Scope={machines:[{uuid:hub,core:'local'},...peers].map(({uuid:id,core})=>({id,core,build:hash(id)})),controller,router:run,command:sha,successor:null,

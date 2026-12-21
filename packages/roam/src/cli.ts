@@ -72,6 +72,7 @@ const HELP = `Usage: spider <command>
   spider roam preflight --request <file>
   spider roam maintenance pause|resume --run <uuid> --record <file>
   spider roam maintenance status --run <uuid>
+  spider roam deploy-policy draft --machine <id> --out <absolute path>
   spider roam deploy --approve <tarball> [--decision D<number>]
     [--migration ledger-v15 --mode trial|apply <migration scope flags>]
   spider roam deploy --release <tarball> [--migration ledger-v15 [--trial] <migration scope flags>]
@@ -267,6 +268,7 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { l
     io.out(HELP);
     return 0;
   }
+  if (argv[0] === "roam" && argv[1] === "deploy-policy") return (await import("./deploy-policy-draft")).runPolicyDraft(root,argv.slice(2),io);
   if (argv[0] === "roam" && argv[1] === "deploy-job") return (await import("./deploy-job")).runDeployJobEntry(argv.slice(2), io, options?.stdin);
   if (argv[0] === "roam" && argv[1] === "deploy") {
     const {installedOwner}=await import('./deploy-hub-install');

@@ -110,7 +110,7 @@ export function recheckApprovedRoots(roots:readonly RootObservation[]):void {
   if (!matchApprovedRoots(paths,roots) || canonicalJson(observeApprovedRoots(paths))!==canonicalJson(roots)) throw Error("snapshot-roots");
 }
 
-function observedFile(path:string,limit:number):Buffer {
+export function observedFile(path:string,limit:number):Buffer {
   if (!canonicalPath(path) || realpathSync(path)!==path) throw Error("snapshot-installed");
   const fd=openSync(path,constants.O_RDONLY|constants.O_NONBLOCK|constants.O_NOFOLLOW);
   try {

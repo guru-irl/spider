@@ -1,3 +1,4 @@
+import type {RestarterPolicy} from './deploy-ledger-policy';
 import {checkWriterSnapshot,type WriterSnapshot} from './deploy-writer-enrollment';
 import { inertNotice } from "./deploy-legacy-shim";
 import { readPublishedRecord } from "./deploy-publication-record";
@@ -92,7 +93,7 @@ export async function measureSite(site:Site,node:string,safetyBytes:number):Prom
   checkSnapshotFields(fields,safetyBytes,node);
   return fields;
 }
-export type SnapshotFacts = Partial<SiteMeasures> & EnrollmentFacts & {writers:WriterSnapshot;sessions?:readonly Session[];homes:readonly Home[];rosterSha256:string;settingsSha256:string;policySha256:string;deployPolicySha256:string;configSha256:string;
+export type SnapshotFacts = Partial<SiteMeasures> & EnrollmentFacts & {restarters:RestarterPolicy;writers:WriterSnapshot;sessions?:readonly Session[];homes:readonly Home[];rosterSha256:string;settingsSha256:string;policySha256:string;deployPolicySha256:string;configSha256:string;
   loader:string;loaderSha256:string;activeBuild:string;activeCli:string;activeSha256:string;jobs:readonly Job[]};
 
 // Read the kernel's birth record directly; even a signal-zero probe is unnecessary.
@@ -152,7 +153,7 @@ async function servicePaths(site:Site):Promise<Job[]> {
   });
 }
 
-export async function captureSnapshot(site:Site,q:Pick<SnapshotRequest,"core"|"controller"|"run">,boot:string):Promise<Omit<SnapshotFacts,keyof EnrollmentFacts|"deployPolicySha256"|"writers">> {
+export async function captureSnapshot(site:Site,q:Pick<SnapshotRequest,"core"|"controller"|"run">,boot:string):Promise<Omit<SnapshotFacts,keyof EnrollmentFacts|"deployPolicySha256"|"writers"|"restarters">> {
   const root=join(site.root,"herdr"), config=readLocalRoamIdentity(site.root);
   if (config.machineId!==site.machine || config.role!==site.role || !config.enabled) throw Error("snapshot-identity");
   const locks=await listIdLockOwners(root), records=await createProcessPresence(root).list();
@@ -225,7 +226,7 @@ export function readSiteSnapshot(site:Site,ref:SnapshotRef,cutSha256:string,work
 export const snapshotReasons:ReadonlySet<string>=new Set(['snapshot-managers','snapshot-roots','snapshot-installed','snapshot-inspection',
   'snapshot-shim','snapshot-policy','snapshot-node','snapshot-owner','snapshot-loader','snapshot-build','snapshot-identity',
   'snapshot-service','snapshot-sessions','snapshot-terminal','snapshot-freeBytes','snapshot-safetyBytes','snapshot-detachedPath',
-  'snapshot-priorGeneration','snapshot-enrollment','space-unavailable','snapshot-limit','snapshot-capture','snapshot-writer','argv-ambiguous']);
+  'snapshot-priorGeneration','snapshot-enrollment','space-unavailable','snapshot-limit','snapshot-capture','snapshot-writer','argv-ambiguous','snapshot-restarters']);
 export function verifySnapshotHold(q:SnapshotRequest,receipt:WireReceipt,bytes:Buffer):never {
   const [artifact]=receipt.artifacts;
   if (receipt.run!==q.run || receipt.machine!==q.target || receipt.nonce!==q.nonce || receipt.action!==q.action || receipt.role!=="observe" ||
@@ -244,11 +245,11 @@ export function verifySnapshotBytes(q:SnapshotRequest,receipt:WireReceipt,bytes:
   const doc=strictFleetJson(bytes);
   if (!keys(doc,"boot,facts,request") || doc.boot!==receipt.boot || canonicalJson(doc.request)!==canonicalJson(q) ||
       !bytes.equals(Buffer.from(canonicalJson(doc)))) throw Error("snapshot-conflict");
-  const required={managerInventory:'managers',jobs:'managers',roots:'roots',rootIdentities:'roots',installed:'installed',staticInspection:'inspection',shim:'shim',writers:'writer'};
+  const required={managerInventory:'managers',jobs:'managers',roots:'roots',rootIdentities:'roots',installed:'installed',staticInspection:'inspection',shim:'shim',writers:'writer',restarters:'restarters'};
   for(const [key,reason] of Object.entries(required)) {
     if(!doc.facts || typeof doc.facts!=='object' || !Object.hasOwn(doc.facts,key))throw Error(`snapshot-${reason}`);
   }
-  if (!keys(doc.facts,"activeBuild,activeCli,activeSha256,configSha256,deployPolicySha256,detachedPath,freeBytes,homes,installed,jobs,loader,loaderSha256,managerInventory,policySha256,priorGeneration,rootIdentities,roots,rosterSha256,safetyBytes,sessions,settingsSha256,shim,staticInspection,writers")) throw Error("snapshot-conflict");
+  if (!keys(doc.facts,"activeBuild,activeCli,activeSha256,configSha256,deployPolicySha256,detachedPath,freeBytes,homes,installed,jobs,loader,loaderSha256,managerInventory,policySha256,priorGeneration,restarters,rootIdentities,roots,rosterSha256,safetyBytes,sessions,settingsSha256,shim,staticInspection,writers")) throw Error("snapshot-conflict");
   if (!Array.isArray(doc.facts.sessions)) throw Error('snapshot-sessions');
   const sessions=doc.facts.sessions.map(parseSession);
   if (sessions.some(s=>s.home.machine!==q.target || s.core!==q.core) || sessionDigest(sessions)!==doc.facts.rosterSha256 ||
@@ -267,6 +268,7 @@ export function checkObservedPolicy(f:Partial<SiteMeasures>,section:DeployMachin
   checkSnapshotFields(f,section.reserveBytes,node.path,bound);
   const roots={roots:section.roots.approved,transcriptRoots:section.roots.transcripts,formerWriters:section.roots.formerWriters,state:section.roots.state};
   if (canonicalJson(f.roots)!==canonicalJson(roots)) throw Error('snapshot-roots');
+  if (canonicalJson(section.restarters)!==canonicalJson((f as SnapshotFacts).restarters)) throw Error('snapshot-restarters');
   const {managerInventory}=f;
   if (!matchManagerInventory(section.managers,managerInventory) || f.jobs.some(job=>{
     const unit=managerInventory.units.find(row=>row.id===job.label);

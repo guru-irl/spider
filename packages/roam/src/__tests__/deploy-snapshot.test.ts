@@ -1,3 +1,5 @@
+import * as draftObservation from '../deploy-policy-observe';
+import {idleRestarters} from './deploy-restarter-fixture';
 import { inertNotice } from "../deploy-legacy-shim";
 import * as publication from "../deploy-publication-record";
 import { stageSite } from "../deploy-hub-stage";
@@ -69,7 +71,7 @@ function fixture({onTestFinished}:TestContext,fixedProbes=true) {
   const stage:Stage={archiveSha256:sha,workerSha256:worker,node:{path:process.execPath,sha256:sha},
     manifest:{artifact:{name:"tree.json",bytes:100,sha256:worker},from:pins.bootstrap[hub]}};
   const approval={attempt:run,hub,controller:hub,archiveSha256:sha,platformsSha256:sha};
-  const reserves={v:2,machines:{[hub]:{reserveBytes:10,roots:{approved:["/fixture"],transcripts:["/fixture/sessions"],
+  const reserves={v:2,machines:{[hub]:{restarters:idleRestarters(),reserveBytes:10,roots:{approved:["/fixture"],transcripts:["/fixture/sessions"],
     formerWriters:[{path:"/fixture/repo/store.db",scope:"repo"}],state:["/fixture/state"]},
     managers:[{kind:"launchd",id:"fixture.service",owner:501,route:{coreId:"local",socket:"/fixture/core.sock"}},
       {kind:"launchd",id:"com.spider.roam.hub-v0",owner:501,route:{coreId:"local",socket:"/fixture/core.sock"}}],
@@ -106,6 +108,7 @@ function fixture({onTestFinished}:TestContext,fixedProbes=true) {
       nodeVersion:"v22.19.0",exit:0,stdoutSha256:createHash("sha256").update("v22.19.0\n").digest("hex")},
     shim:{mode:"active",path:"/loader",dev:"1",ino:"2",fileMode:0o600,sha256:sha},
   };
+  const triggers=vi.spyOn(draftObservation,'observeRestarterPolicy').mockResolvedValue(idleRestarters());
   const writers={formerWritersSha256:sha,pins:[{role:'service' as const,pid:12,birth:'linux:123',boot:'fixture-boot',uid:501,path:'/fixture/node',executable:sha,argvSha256:sha}]};
   vi.spyOn(writerEnrollment,'captureWriters').mockResolvedValue(writers);
   const capture=vi.spyOn(snapshot,"captureSnapshot").mockResolvedValue(facts);
@@ -126,7 +129,7 @@ function fixture({onTestFinished}:TestContext,fixedProbes=true) {
     save(join(q.action,args[11],"exit.json"),{pid:process.pid,exit:code,digest:hash});
   });
   const stageJob=(mode:'start'|'settle')=>stageSite(root,owner,hub,mode);
-  return {site,dir,stage,stageJob,extract,launch,capture,collect,inventory,managerPorts,inspect,shimMode,facts,reserves,expected:{...facts,...enrollment,writers,deployPolicySha256:cut.policy},cut,save,invoke,code:()=>code,output:()=>output,
+  return {site,dir,stage,stageJob,extract,launch,capture,collect,inventory,triggers,managerPorts,inspect,shimMode,facts,reserves,expected:{...facts,...enrollment,writers,restarters:idleRestarters(),deployPolicySha256:cut.policy},cut,save,invoke,code:()=>code,output:()=>output,
     snapshot:()=>snapshotSite(root,run,hub,'start'),
     start:async()=>{await stageJob('start');return snapshotSite(root,run,hub,'start');},settle:()=>snapshotSite(root,run,hub,"settle")};
 }
@@ -535,4 +538,13 @@ test('a lost stage verification settles from evidence and a forged receipt preve
   await expect(f.snapshot()).rejects.toThrow('stage-receipt');
   expect(f.extract).toHaveBeenCalledTimes(1);
   expect(f.launch).not.toHaveBeenCalled();
+});
+
+test('an unlisted trigger stops snapshot enrollment before installed inspection',async ctx=>{
+  const f=fixture(ctx),restarters=idleRestarters();
+  restarters.channels.timer.push({id:'unlisted.timer',owner:501,action:'inhibit',definitionSha256:sha});
+  f.triggers.mockResolvedValueOnce(restarters);
+  await expect(f.start()).rejects.toThrow('snapshot-restarters');
+  expect(f.inspect).not.toHaveBeenCalled();
+  await expect(f.settle()).rejects.toThrow('snapshot-restarters');
 });

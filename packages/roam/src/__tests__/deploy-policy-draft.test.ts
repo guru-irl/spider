@@ -1,0 +1,99 @@
+import * as manager from '../maintenance-jobs';
+import * as owner from '../deploy-owner';
+import * as inhibit from '../deploy-inhibit';
+import * as hc from '@spider/herdr/client/hc';
+import * as parse from '@spider/herdr/client/parse';
+import * as identity from '../local-identity';
+import * as config from '../host-config';
+import {expect,it,vi} from 'vitest';
+import {mkdirSync,writeFileSync,mkdtempSync,readFileSync,realpathSync,rmSync,statSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {main} from '../cli';
+import {parseDeployPolicy} from '../deploy-ledger-policy';
+import * as native from '../deploy-policy-observe';
+import {checkRestarters} from '../deploy-restarter-policy';
+import {idleRestarters} from './deploy-restarter-fixture';
+
+const id='00000000-0000-4000-8000-000000000002';
+const timer={id:'daily.timer',owner:501,definitionSha256:'a'.repeat(64),action:'inhibit' as const};
+it('refuses an unlisted, missing or changed trigger before an effect',()=>{
+  const expected=idleRestarters(),observed=idleRestarters();
+  observed.channels.timer.push(timer);
+  expect(()=>checkRestarters(expected,observed)).toThrow('snapshot-restarters');
+  expect(()=>checkRestarters(observed,expected)).toThrow('snapshot-restarters');
+  expected.channels.timer.push({...timer,definitionSha256:'b'.repeat(64)});
+  expect(()=>checkRestarters(expected,observed)).toThrow('snapshot-restarters');
+  expected.channels.timer[0]=timer;
+  expect(()=>checkRestarters(expected,observed)).not.toThrow();
+});
+
+it('round-trips the reviewed single-machine draft and cannot replace an output',async({onTestFinished})=>{
+  const dir=realpathSync(mkdtempSync(join(tmpdir(),'draft-'))),file=join(dir,'draft.json');
+  onTestFinished(()=>rmSync(dir,{recursive:true,force:true}));
+  const restarters=idleRestarters();restarters.channels.timer.push(timer);
+  const section={reserveBytes:1024,roots:{approved:[dir],transcripts:[],formerWriters:[],state:[]},restarters,
+    managers:[{id:'daily.timer',owner:501,kind:'systemd' as const,route:{coreId:'test',socket:join(dir,'socket')}}]};
+  const observe=vi.spyOn(native,'observeDraft').mockResolvedValue(section);
+  onTestFinished(()=>observe.mockRestore());
+  const out=vi.fn(),err=vi.fn(),args=['roam','deploy-policy','draft','--machine',id,'--out'];
+  expect(await main([...args,'relative'],{out,err})).toBe(2);
+  expect(observe).not.toHaveBeenCalled();
+  expect(await main([...args,file],{out,err})).toBe(0);
+  const bytes=readFileSync(file);
+  expect(statSync(file).mode&0o777).toBe(0o600);
+  expect(parseDeployPolicy(bytes)).toEqual({v:2,machines:{[id]:section}});
+  expect(JSON.parse(out.mock.calls[0][0])).toEqual(section);
+  expect(await main([...args,file],{out,err})).toBe(1);
+  expect(readFileSync(file)).toEqual(bytes);
+});
+
+it('projects all twelve channels from manager, core, shell and cron evidence without publishing command text',()=>{
+  const definition='a'.repeat(64);
+  const restarters=native.restarterInventory(501,{
+    units:['spider-roam-supervisor-v0.service','daily.timer','daily.service','spider-router.service','spider-watchdog.service','com.spider.backup'].map(id=>({id,sha:definition})),
+    cron:[definition],shells:[{id:'shell-zprofile',sha:definition}],
+    panes:[{address:'t1',session:'test',createdAt:10,pid:42,birth:'test-birth',keep:true,resume:{argv:['not-published']}}],
+  });
+  expect(Object.keys(restarters.channels).sort()).toEqual(['cron','keep','login','recovery','resume','retry','router','shell','side','target','timer','watchdog']);
+  for(const pins of Object.values(restarters.channels))expect(pins).toEqual([{id:expect.any(String),owner:501,definitionSha256:expect.stringMatching(/^[0-9a-f]{64}$/),action:'inhibit'}]);
+  expect(JSON.stringify(restarters)).not.toContain('not-published');
+});
+
+it('drafts from native definition bytes, private terminal evidence and bounded read-only commands',async({onTestFinished})=>{
+  const root=realpathSync(mkdtempSync(join(tmpdir(),'draft-'))),agentDirectory=join(root,'agent');
+  onTestFinished(()=>{vi.restoreAllMocks();vi.unstubAllEnvs();rmSync(root,{recursive:true,force:true});});
+  vi.stubEnv('SPIDER_GLOBAL_ROOT',root);
+  mkdirSync(join(agentDirectory,'extensions'),{recursive:true,mode:0o700});
+  mkdirSync(join(agentDirectory,'sessions'));
+  const label='spider-roam-supervisor-v0.service',file=join(root,'draft.json');
+  writeFileSync(join(root,label),'[Service]\nRestart=on-failure\n',{mode:0o600});
+  writeFileSync(join(root,'.profile'),'# startup\n',{mode:0o600});
+  writeFileSync(join(root,'terminals.json'),'{"terminals":{}}',{mode:0o600});
+  writeFileSync(join(agentDirectory,'extensions/spider.ts'),'// shim',{mode:0o600});
+  vi.spyOn(identity,'readLocalRoamIdentity').mockReturnValue({machineId:id,role:'box'} as ReturnType<typeof identity.readLocalRoamIdentity>);
+  vi.spyOn(config,'loadHerdrConfig').mockReturnValue({agentDirectory,core:{binary:'/hc'}} as ReturnType<typeof config.loadHerdrConfig>);
+  vi.spyOn(owner,'deployEnv').mockReturnValue({HOME:root});
+  vi.spyOn(parse,'selectedSocket').mockReturnValue(join(root,'core.sock'));
+  vi.spyOn(hc,'observeCoreIdentity').mockResolvedValue({coreId:'test'} as Awaited<ReturnType<typeof hc.observeCoreIdentity>>);
+  vi.spyOn(inhibit,'proveCoreDirectory').mockResolvedValue(root);
+  vi.spyOn(inhibit,'pinnedPanes').mockReturnValue({async roster(){return [];},async snapshot(){return [];},async setKeep(){throw Error('write');},async sync(){throw Error('write');}});
+  const commands:string[][]=[];
+  vi.spyOn(manager,'createDeployManagerPorts').mockReturnValue({platform:'linux',directory:root,uid:501,async run(argv,stdin,timeout){
+    if(stdin || !timeout || timeout>15000)throw Error('unbounded');
+    commands.push([...argv]);
+    const output=argv[0]==='/usr/bin/crontab'?'* * * * * some-task\n':argv[2]==='show'?
+      `Id=${label}\nLoadState=loaded\nActiveState=inactive\nMainPID=0\nFragmentPath=${join(root,label)}\nUnitFileState=disabled\n`:`${label} disabled\n`;
+    return {code:0,stdout:Buffer.from(output),stderr:Buffer.alloc(0)};
+  }});
+  vi.spyOn(manager,'createManagerJobs').mockReturnValue({observeJobs:async()=>[{label}]} as unknown as ReturnType<typeof manager.createManagerJobs>);
+  const out=vi.fn(),err=vi.fn();
+  expect(await main(['roam','deploy-policy','draft','--machine',id,'--out',file],{out,err}),JSON.stringify(err.mock.calls)).toBe(0);
+  const section=parseDeployPolicy(readFileSync(file)).machines[id];
+  expect(section.roots.approved).toEqual([root,agentDirectory]);
+  expect(section.restarters.channels.login[0].id).toBe(label);
+  expect(section.restarters.channels.shell[0].id).toBe('shell-profile');
+  expect(section.restarters.channels.cron).toHaveLength(1);
+  expect(out.mock.calls[0][0]).not.toContain('some-task');
+  expect(commands.map(argv=>argv[2]??argv[1])).toEqual(['list-unit-files','list-units','show','list-unit-files','list-units','show','-l']);
+});

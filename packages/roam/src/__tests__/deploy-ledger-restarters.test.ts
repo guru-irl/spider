@@ -30,7 +30,7 @@ async function fixture(options: { armed?:boolean; running?: boolean; cold?: bool
     return { run, action, slot: 'act' };
   }
   const route: PinnedCoreRoute = { socket: join(root, 'core.sock'), coreId: 'first' };
-  const state = { keep: !options.cold, login: !!options.linuxEnabled || !!options.mac && !options.disabled, stuck:false, orphan:false, lostAfter:'', birth:'22', pid:22, queued: false, shell: !!options.shell, crash: false,
+  const state = { startedAt:1234000,createdAt:10,keep: !options.cold, login: !!options.linuxEnabled || !!options.mac && !options.disabled, stuck:false, orphan:false, lostAfter:'', birth:'22', pid:22, queued: false, shell: !!options.shell, crash: false,
     active: !!options.running, core: 'first', boot: 'boot', lost: false, replacement: false, authorized: true,
     coverage: true, dispatched: false, retry: false, resume: false, cron: false, missing: false, job: '', ignored: false, extra: false, extraCron: false, targetJob: '', finished:false, armed:!!options.armed, timerActive: !!options.armed };
   const changes: string[] = [];
@@ -74,7 +74,7 @@ async function fixture(options: { armed?:boolean; running?: boolean; cold?: bool
       const idle = { definition, queued: false, active: false, persistent: true, enabled: false };
       const triggers: LedgerTrigger[] = [
         { ...idle, channel: 'keep', label: 't1', original, session, enabled: state.keep, authorized: state.authorized,
-          finished: state.finished, holder: state.lost ? null : state.replacement ? { address: 't2', createdAt: 20, pid: 8, birth: 'eight' } : original },
+          finished: state.finished, holder: state.lost ? null : state.replacement ? { address: 't2', createdAt: 20, pid: 8, birth: 'eight' } : {...original,createdAt:state.createdAt} },
         { ...idle, channel: 'shell', label: 'hook', enabled: state.shell },
         { ...idle, channel: 'timer', label: 'start.timer', target: 'start.service', enabled:state.armed, queued: state.queued },
         { ...idle, channel: 'target', label: 'start.service', active: state.dispatched },
@@ -84,7 +84,7 @@ async function fixture(options: { armed?:boolean; running?: boolean; cold?: bool
         { channel: 'watchdog', label: 'alert', definition, unrelated: definition },
       ];
       if (options.mac) triggers.splice(2, 2);
-      return { machine: site.machine, run, boot: state.boot, core: { ...route, coreId: state.core },
+      return { machine: site.machine, run, boot: state.boot, epoch:{pid:17,birth:'linux:400',startedAt:state.startedAt}, core: { ...route, coreId: state.core },
         owner: options.mac ? { label: `com.spider.deploy.${run}`, pid: 45, birth: 'owner' } : null,
         coverage: { login: true, retry: true, timer: true, target: true, router: true, watchdog: true,
           shell: true, recovery: true, resume: true, cron: true, side: state.coverage, keep: true },
@@ -134,7 +134,7 @@ async function fixture(options: { armed?:boolean; running?: boolean; cold?: bool
     const a=await readAdmission(root);if(a.state!=='valid')throw Error('invalid');
     managerTransition(site,prior,pause,a.generation).verifyRestored(state.pid,state.birth);
   };
-  return { root, state, changes, attempt, inhibit, check, restore, file,restoreService,verifyRestored };
+  return { root, readback:()=>JSON.parse(readFileSync(join(site.runDir,run,'c'.repeat(64),'act','inhibited.json'),'utf8')), state, changes, attempt, inhibit, check, restore, file,restoreService,verifyRestored };
 }
 
 it('disarms a waiting enabled timer before checking cold state',async()=>{
@@ -372,4 +372,32 @@ it('binds the resumed service to its exact new birth after the start permit is r
   await revokePermits(f.root,run);await setAdmission(f.root,run,'normal');
   await f.verifyRestored();f.state.birth='reused';
   await expect(f.verifyRestored()).rejects.toThrow('manager-transition');
+});
+
+it('binds proof A to the core start and the verified keep-off set, even when already off',async()=>{
+  for(const cold of [false,true]){
+    const f=await fixture({cold}),{journal}=await f.inhibit();
+    expect((await f.check(journal)).ok).toBe(true);
+    expect(f.readback()).toMatchObject({core:{id:'first',epoch:{pid:17,birth:'linux:400',startedAt:1234000}},keepOffSha256:expect.stringMatching(/^[0-9a-f]{64}$/)});
+    f.state.startedAt++;
+    expect(await f.check(journal,'d')).toMatchObject({ok:false,reason:'herdr-core-restarted'});
+    await setAdmission(f.root,run,'normal');
+    expect(await f.restore(journal,'e',true,{})).toMatchObject({ok:false,reason:'herdr-core-restarted'});
+    expect(f.state.keep).toBe(false);
+  }
+});
+
+it('refuses created_ms drift by name without touching the replacement terminal',async()=>{
+  const f=await fixture();f.state.createdAt++;
+  expect((await f.attempt()).check).toMatchObject({ok:false,reason:'terminal-drift'});
+  expect(f.changes).toEqual([]);
+});
+
+it('restores an interrupted keep write on a surviving terminal exactly once without a stop receipt',async()=>{
+  const f=await fixture();f.state.crash=true;
+  const {journal,check}=await f.inhibit();
+  expect(check.ok).toBe(false);expect(f.state.keep).toBe(false);
+  await setAdmission(f.root,run,'normal');
+  for(const key of ['d','e'])expect((await f.restore(journal,key,true,{})).ok).toBe(true);
+  expect(f.changes).toEqual(['t1:false','t1:true']);
 });

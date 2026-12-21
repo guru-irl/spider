@@ -96,12 +96,12 @@ vi.mock('../deploy-ledger-restarters',async original=>({...await original<typeof
   const [site,prior,,,at]=args;
   if(fake.missingRestarters)return undefined;
   if(!fake.blocked)writeFileSync(artifactPath(site,at.run,at.action,at.slot,'inhibited.json'),
-    canonicalJson({version:1,run:at.run,generation:2,prior:prior.artifact.sha256}),{mode:0o600,flag:'wx'});
+    canonicalJson({version:1,run:at.run,generation:2,prior:prior.artifact.sha256,core:fixtureCore,keepOffSha256:hash([])}),{mode:0o600,flag:'wx'});
   return {strictness:'migration',ok:!fake.blocked};
 }}));
 vi.mock('../maintenance-jobs',async original=>({...await original<typeof import('../maintenance-jobs')>(),createDeployManagerPorts:(site:Site)=>({uid:process.getuid!(),platform:site.role==='hub'?'darwin':'linux'}),createManagerJobs:()=>({
   observeJobs:async()=>fake.jobs,restoreJobs:async(_root:string,jobs:SnapshotFacts['jobs'])=>{fake.managerRestore?.(jobs);return {ok:true};}})}));
-vi.mock('../deploy-ledger-managers',async original=>({...await original<typeof import('../deploy-ledger-managers')>(),observeRestarters:async(_site:Site,_run:string,_route:unknown,_manager:unknown,terminals?:unknown)=>({inventory:{entries:[],unknown:terminals && fake.blocked?['unknown']:[],boot:fake.boot,core:{id:'core',socket:'/socket'}}})}));
+vi.mock('../deploy-ledger-managers',async original=>({...await original<typeof import('../deploy-ledger-managers')>(),observeRestarters:async(_site:Site,_run:string,_route:unknown,_manager:unknown,terminals?:unknown)=>({inventory:{entries:[],unknown:terminals && fake.blocked?['unknown']:[],boot:fake.boot,core:fixtureCore}})}));
 vi.mock('../fleet-observe',async original=>{
   const actual=await original<typeof import('../fleet-observe')>();
   return {...actual,publishEvidence(file:string,data:Buffer){
@@ -113,6 +113,7 @@ vi.mock('../deploy-site-physical',async original=>({...await original<typeof imp
 const id=(i:number)=>`00000000-0000-4000-8000-${String(i).padStart(12,'0')}`;
 const encoded=(v:unknown)=>Buffer.from(canonicalJson(v));
 const hash=(v:unknown)=>sha(encoded(v));
+const fixtureCore={id:'core',socket:'/socket',epoch:{pid:17,birth:'linux:22',startedAt:10022}};
 const all=Array.from({length:8},(_,n)=>id(n+1)),hub=all[0],machine=all[7],run=id(20);
 const map=<T>(fn:(m:string,i:number)=>T)=>Object.fromEntries(all.map((m,i)=>[m,fn(m,i)]));
 const d=sha('release'),route={socket:'/socket',coreId:'core'};
@@ -185,7 +186,7 @@ async function fixture(phase:'paused'|'settle'|'restore'|'busy'|'unpublished'|'f
   const owners=phase==='partial'?sessions.map((s,i)=>({session:s.home.sessionId,terminalPid:5001+i,terminalBirth:`terminal-${i}`,executable:'/fixture/pi',leaf:'b',
     bytes:transcripts.get(s.home.sessionId)!.length,sha256:sha(transcripts.get(s.home.sessionId)!)})):sessions.map(s=>({session:s.home.sessionId,terminalPid:55,terminalBirth:'pane',executable:'/node',leaf:'leaf',bytes:1,sha256:d}));
   const writers=save('writers-123456789abcdef0.json',{version:1,strictness:'migration',unknown:0,boot,sessions:owners,brokers:[]});
-  const external=save('external.json',{inventory:{entries:[],boot,core:{id:'core',socket:'/socket'}}});
+  const external=save('external.json',{inventory:{entries:[],boot,core:fixtureCore}});
   const roster=save('roster.json',{sessions,strictness:'migration',jobs:priorJobs,writers:writers.artifact,external:external.artifact,busy:[],turns:[]});
   const original=captureLegacyShim(loader),{bytes:_,...shim}=original;
   const proof=save('legacy-capability.json',{version:1,run,machine,cut:hash(cut),inventory:null,shim,wrapper:entries.find(e=>e.path==='scripts/release/legacy-wrapper.mjs')!.sha256,readiness:d,stage:external.artifact,
@@ -207,7 +208,7 @@ async function fixture(phase:'paused'|'settle'|'restore'|'busy'|'unpublished'|'f
   const authority={rosterSha256:sessionDigest(sessions),formerWritersSha256:hash({machine,stores:[],state:[],transcripts:[]}),snapshot:spec.snapshots![machine]};
   const binding=hash({run,machine,spec:hash(spec),worker:workers[machine],inputs,authority,route,shimAction:legacyAction,children:[]});
   const pauseLoaderExclusion={admissionGeneration:fence.generation,inertSha256:sha(inertNotice(run)),
-    restartersSha256:hash({version:1,run,generation:2,prior:external.artifact.sha256})};
+    restartersSha256:hash({version:1,run,generation:2,prior:external.artifact.sha256,core:fixtureCore,keepOffSha256:hash([])})};
   const permit={machine,ref:put(from.action,'ledger-permit.json',{kind:'permit',pauseLoaderExclusion,strictness:'migration',fence,first,second:{...first,at:first.at+2000},journal,shim:{from:origin,artifact:saved},binding})};
   for(const row of log.journal){const e=row.event;if((e.kind==='permit'||e.kind==='proof' && e.role==='permit') && e.pin.machine===machine)e.pin=permit;}
   const helper=join(stageDir,helperFile);write(helper,Buffer.from('helper'));

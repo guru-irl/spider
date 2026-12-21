@@ -76,7 +76,7 @@ export type MigrationPorts = {
   // Use the extended wire codec. The compatible wire only accepts ordinary phases.
   actionId(parent:string,machine:MachineId,verb:ChildVerb|Boundary,inputSha256:Digest,ordinal:number):Digest;
   // Authenticate the retained evidence, including the independent observation and its validity interval.
-  verify(spec:MigrationSpec,row:Row,source:Entry|Root|Child|Reservation|null):boolean;
+  verify(spec:MigrationSpec,row:Row,source:Entry|Root|Child|Reservation|null,boundary?:Pick<MigrationState,"applyIntent"|"children">):boolean;
   beforeIntent(state:MigrationState,event:Extract<MigrationEvent,{kind:"intent"|"begin"|"child"}>,at:number):Promise<boolean>;
   retirement?:RetirementAuthority;
 };
@@ -316,7 +316,7 @@ function replay(raw:unknown,expected:MigrationSpec,ports:MigrationPorts,director
       else state.unknownMs+=wall-active;
     }
     previous = row; state.lastAt = at;
-    const verify = (source:Parameters<MigrationPorts["verify"]>[2]) => requireRow(ports.verify(spec,row,source)===true);
+    const verify = (source:Parameters<MigrationPorts["verify"]>[2]) => requireRow(ports.verify(spec,row,source,e.kind==="finish" && cut.mode==="apply" ? {applyIntent:state.applyIntent,children}:undefined)===true);
     function confirmRevoked() {
       const revoked=events.find(e=>e.kind==='revoke-permits'),affected=trialRestoreTargets(state);
       requireRow(revoked && affected.length);

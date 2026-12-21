@@ -49,3 +49,24 @@ test('a successful revoke RPC cannot replace any of the eight immutable markers'
   writeFileSync(join(dir,sites[0].pause,'act','stop-revoked.json'),'{}');
   expect(confirmations.confirmedRevocations(spec,request)).not.toContain(hub);
 });
+
+
+test('an apply boundary label without replayed completion evidence cannot release the cohort',({onTestFinished})=>{
+  const root=mkdtempSync(join(tmpdir(),'boundary-'));
+  onTestFinished(()=>rmSync(root,{recursive:true,force:true}));
+  const machines=Array.from({length:8},(_,i)=>`11111111-1111-4111-8111-${String(i).padStart(12,'0')}` as MachineId);
+  const hub=machines[0],run='22222222-2222-4222-8222-222222222222';
+  const spec={run,hub,machines,cut:{mode:'apply'}} as unknown as MigrationSpec;
+  const specSha256=createHash('sha256').update(canonicalJson(spec)).digest('hex');
+  const {verify}=hubEvidence.retainedEvidence(spec,{machine:hub,role:'hub',root,agentDir:root,runDir:root});
+  for(const [i,step] of ['convert','ready'].entries()){
+    const action=String(i).repeat(64),plan='1'.repeat(64),name=`${step}.json`;
+    const bytes=Buffer.from(canonicalJson({run,specSha256,action,step,sites:machines,plan}));
+    const dir=join(root,run,action,'act');mkdirSync(dir,{mode:0o700,recursive:true});
+    writeFileSync(join(dir,name),bytes,{mode:0o600});
+    const pin={machine:hub,ref:{from:{run,action,slot:'act'},artifact:{name,bytes:bytes.length,sha256:createHash('sha256').update(bytes).digest('hex')}}};
+    const row={at:1,up:1,boot:run,mono:1,event:{kind:'finish' as const,action,pin}};
+    const source={intent:{action,step}} as Parameters<typeof verify>[2];
+    expect(verify(spec,row,source)).toBe(false);
+  }
+});

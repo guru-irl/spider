@@ -225,7 +225,7 @@ function runningPackageRoot(): string {
   return root;
 }
 
-function coldVersion(path: string): number {
+export function coldVersion(path: string): number {
   const name = basename(path);
   if (realpathSync(path) !== path || readdirSync(dirname(path)).some(item => item === `${name}-wal` || item === `${name}-shm` ||
       item === `${name}-journal` || item.startsWith(`${name}-mj`))) throw new Error("Expected a cold source");

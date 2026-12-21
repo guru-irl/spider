@@ -11,7 +11,7 @@ import type { LedgerPlan } from "./deploy-ledger-plan";
 import { homeProofKey, orderLedger, type Unit } from "./deploy-ledger-order";
 export type { LedgerPlan } from "./deploy-ledger-plan";
 export type { Unit } from "./deploy-ledger-order";
-import { confirmedManifest, localFileStatus, preflightPlan, selectLocalUnit, upgradeLocalPass } from "./ledger-upgrade";
+import { coldVersion, confirmedManifest, localFileStatus, preflightPlan, selectLocalUnit, upgradeLocalPass } from "./ledger-upgrade";
 import { confirmUpgrade } from "./ledger-upgrade-check";
 
 type At = Stage["manifest"]["from"];
@@ -20,6 +20,8 @@ export type LocalPorts = {
   /** Materialize the exact producer-bound artifacts through the deployment driver. */
   materialize(site:Site,plan:LedgerPlan):Promise<{manifest:string;plan:string}>;
   order(manifest:Manifest,confirm:string):readonly Unit[];
+  /** Reopen the recorded proof for an already committed sibling, never the selected write. */
+  committedProof?(cut:LocalCut,unit:Unit):Promise<InhibitionJournal>;
   /** Authenticate the exact prerequisite exports and their producer actions. */
   proof(site:Site,ref:InhibitionJournal,unit:Unit|undefined,requires:readonly Unit[]):Promise<{
     homes:readonly HomeProof[];completed:readonly string[];
@@ -120,12 +122,31 @@ export function createLocal(ports:LocalPorts): {
     const files = checked.filter(file => file.machine === c.site.machine);
     if (!files.length || files.some(file => file.globalRoot !== c.site.root)) throw new Error("Wrong local machine");
     const selected = chosen ? selectLocalUnit(files,chosen,ordered) : files;
+    // Preflight verifies every committed file. Authenticate sibling proofs
+    // separately so none can authorize the selected unit's writes.
+    const homes = new Map(proof.homes.map(home=>[homeProofKey(checked,home),home]));
+    for (const unit of ordered) {
+      if (unit.machine!==c.site.machine || unit===chosen || !unit.proofs.length ||
+          !unit.files.some(path=>coldVersion(path)===15) || unit.proofs.every(key=>homes.has(key))) continue;
+      if (!ports.committedProof) throw Error("Missing committed prerequisite evidence");
+      const ref=await ports.committedProof(c,unit);
+      const dependencies=ordered.filter(other=>unit.requires.includes(other.id));
+      const previous=await ports.proof(c.site,ref,unit,dependencies);
+      if (dependencies.length!==unit.requires.length || canonicalJson([...previous.completed].sort())!==canonicalJson([...unit.requires].sort()) ||
+          canonicalJson(previous.homes.map(home=>homeProofKey(checked,home)).sort())!==canonicalJson([...unit.proofs].sort()))
+        throw Error("Incorrect committed prerequisite evidence");
+      for (const home of previous.homes) {
+        const key=homeProofKey(checked,home);
+        if (homes.has(key) && canonicalJson(homes.get(key))!==canonicalJson(home)) throw Error("Conflicting home proof");
+        homes.set(key,home);
+      }
+    }
     pinned(paths.manifest,c.plan.manifest); pinned(paths.plan,c.plan.plan);
-    return {paths,manifest,plan,ordered,proof,requires,chosen,selected,observing};
+    return {paths,manifest,plan,ordered,homes:[...homes.values()],requires,chosen,selected,observing};
   }
   function preflight(c:LocalCut, state:Awaited<ReturnType<typeof bind>>) {
-    const {paths,manifest,plan,proof,ordered,chosen,requires} = state;
-    const local = preflightPlan(paths.manifest,manifest,c.plan.cohort,c.plan.confirm,proof.homes,c.site.root,true);
+    const {paths,manifest,plan,homes,ordered,chosen,requires} = state;
+    const local = preflightPlan(paths.manifest,manifest,c.plan.cohort,c.plan.confirm,homes,c.site.root,true);
     if (local.machine !== c.site.machine) throw new Error("Wrong local machine");
     const selected = chosen ? selectLocalUnit(local.localFiles,chosen,ordered) : local.localFiles;
     for (const previous of requires.filter(unit => !state.observing && unit.machine === c.site.machine)) {

@@ -14,12 +14,13 @@ const hash=(s:string|Buffer)=>createHash('sha256').update(s).digest('hex');
 const run=id(1),hub=id(2),specSha256=hash('spec');
 const machines=Array.from({length:8},(_,i)=>id(i+2));
 const saved:Home={machine:hub,sessionId:id(42),epoch:2,role:'controller',build:'old',owner:{pid:215,birth:'first'}};
-function fixture(homes:Home[]=[],sample:Home[]=homes.map(h=>({...h,owner:null}))){
+const schedule=[...machines.slice(1),hub].flatMap(machine=>[`install:${machine}`,`verify:${machine}`]);
+function fixture(homes:Home[]=[],sample:Home[]=homes.map(h=>({...h,owner:null})),order=schedule){
   const spec={run,hub,machines,homes,authoritySha256:hash('authority'),scopeSha256:hash('scope'),cut:{mode:'apply'},workers:Object.fromEntries(machines.map(m=>[m,hash(m)])),
     settings:Object.fromEntries(machines.map(m=>[m,hash(`settings-${m}`)])),generations:Object.fromEntries(machines.map(m=>[m,3])),releaseSha256:hash('release')};
   const rows=new Map<string,{data:Buffer;q:Request}>();
-  const targets=machines.map((machine,i)=>({target:machine,history:['install','verify'].map((step,offset)=>{
-    const revision=2*(i||8)+offset,action=hash(`${step}:${machine}`),nonce=id(100+revision);
+  const targets=machines.map(machine=>({target:machine,history:['install','verify'].map(step=>{
+    const revision=order.indexOf(`${step}:${machine}`)+2,action=hash(`${step}:${machine}`),nonce=id(100+revision);
     const data=Buffer.from(canonicalJson({run,step,revision,specSha256,filesSha256:spec.workers[machine],generation:3,
       settingsSha256:spec.settings[machine],releaseSha256:spec.releaseSha256,shimSha256:hash(inertNotice(run)),native:{ok:true,launchSha256:hash('launch')},launchSha256:hash('launch')})+'\n');
     const q={action,target:machine,run,step,nonce,revision,specSha256,role:'act',workerSha256:spec.workers[machine]} as Request;
@@ -77,7 +78,14 @@ test.each(['install','verify'] as const)('a changed %s claim prevents the activa
   await expect(f.open().installed(f.driver)).rejects.toThrow('publication-unverified');
 });
 test('a hub publication before the last box is never accepted as complete',async()=>{
-  const f=fixture();f.state.targets[0].history[0].revision=1;
+  const order=[...schedule.slice(0,-4),...schedule.slice(-2),...schedule.slice(-4,-2)];
+  const f=fixture([],[],order);
+  await expect(f.open().installed(f.driver)).rejects.toThrow('publication-unverified');
+});
+test('the hub installs last but cannot install before the last box verifies',async()=>{
+  const [boxVerify,hubInstall,hubVerify]=schedule.slice(-3);
+  const order=[...schedule.slice(0,-3),hubInstall,boxVerify,hubVerify];
+  const f=fixture([],[],order);
   await expect(f.open().installed(f.driver)).rejects.toThrow('publication-unverified');
 });
 

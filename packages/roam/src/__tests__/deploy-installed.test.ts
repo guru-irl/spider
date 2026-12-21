@@ -192,11 +192,15 @@ test('hub publication derives a route only from the successful box verification 
   const row={revision:q.revision,intent:{step:'verify',target,action},inputsSha256:hash(data),result:{kind:'success',digest:hash(claim)}};
   const spec={run,hub:hub.machine,archiveSha256:input.archiveSha256,releaseSha256:input.releaseSha256,cut:{mode:'apply'},
     workers:{[target]:workerSha256},generations:{[target]:input.generation},settings:{[target]:input.settings.sha256}};
-  const state={spec,specSha256,targets:[{target,history:[row]}]} as unknown as import('../fleet-migration').MigrationState;
+  const history=[row];
+  const state={spec,specSha256,targets:[{target,history}]} as unknown as import('../fleet-migration').MigrationState;
   const peer={machineId:target,alias:'remote',core:'pinned',node:input.node.path,pi:'/bin/pi',globalRoot:site.root,cli:'/old'};
   const check=()=>verifiedBox(hub,state,target,{peer,route:peer});
   expect(check()).toEqual({after:{peer:{...peer,cli},route:{...peer,cli}},proof:{from:{run,action,slot:'act'},artifact:{name:'claim.json',bytes:Buffer.byteLength(claim),sha256:hash(claim)}}});
   replace(document,data+' ');expect(check).toThrow('peer-unverified');replace(document,data);
   replace(file,claim+' ');expect(check).toThrow('peer-unverified');replace(file,claim);
+  history.push({...row,intent:{...row.intent,action:hash('second verify')}});
+  expect(check).toThrow('peer-unverified');
+  history.pop();
   row.result.kind='failed';expect(check).toThrow('peer-unverified');
 });

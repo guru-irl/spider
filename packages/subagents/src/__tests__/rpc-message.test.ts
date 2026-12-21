@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { EventEmitter } from "node:events";
+import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { openDbAt, openForWrite, resolveProject, setGlobalDbPathForTests, type Db } from "@spider/db-core";
@@ -191,6 +192,29 @@ describe("steerable child message routing", () => {
     expect(existsSync(project.repoDbPath)).toBe(!terminal);
     expect(!!f.globalDb.prepare("SELECT 1 FROM projects WHERE project_key=?").get(project.projectKey)).toBe(true);
     expect(routedDb.prepare("SELECT type FROM run_events WHERE run_id=? AND type='steer'").all(id)).toHaveLength(terminal ? 0 : 1);
+  });
+
+  it("routes through the registered Git root when the last registered subdirectory is removed", async () => {
+    const f = fixture("rpc", true);
+    setGlobalDbPathForTests(join(f.root, "global.db"));
+    vi.stubEnv("GIT_CEILING_DIRECTORIES", f.root);
+    const repo = join(f.root, "routed"), nested = join(repo, "nested");
+    mkdirSync(nested, { recursive: true });
+    execFileSync("git", ["init", "--quiet", repo]);
+    const project = resolveProject(nested, { mode: "register" });
+    expect(project.projectKey).toBe(repo);
+    const routedDb = openDbAt(project.dbPath, "worktree"); dbs.push(routedDb);
+    const store = new RunStore(routedDb);
+    const { id } = store.create({ sessionId: "owner", agent: "worker", name: "routed" });
+    store.start(id); store.setLaunch(id, { childMode: "rpc", intercomSession: "task-child-unique" });
+    f.globalDb.prepare("INSERT INTO run_routes VALUES (?,?,?)").run(id, "owner", project.dbPath);
+    rmSync(nested, { recursive: true });
+
+    const result = await makeMessageHandler()({ to: id, message: "Check the manifest" }, { ...f, sessionId: "peer" });
+    expect(result.isError).toBe(false);
+    expect(result.details.delivery).toBe("broker-accepted");
+    expect(routedDb.prepare("SELECT type FROM run_events WHERE run_id=? AND type='steer'").all(id)).toHaveLength(1);
+    expect(existsSync(nested)).toBe(false);
   });
 
   it("routes a run from another worktree through its owner's persisted capability", async () => {

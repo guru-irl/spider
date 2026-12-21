@@ -2,49 +2,83 @@ import { createHash, randomBytes } from 'node:crypto';
 import { bindLaunch, consumeLaunch, grantLaunch, setAdmission } from '../deploy-admission';
 import { claimIdLock } from '@spider/herdr/sessions/id-lock';
 import { createProcessPresence } from '@spider/herdr/sessions/presence';
-import type { SessionId } from '@spider/herdr/contracts';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import type { SessionId, Owner } from '@spider/herdr/contracts';
+import { createTerminalRegistry } from '@spider/herdr/sessions/registry';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, onTestFinished } from 'vitest';
 import { observeApprovedRoots } from '../deploy-site-producers';
 import { sessionDigest } from '../deploy-preflight';
 import { preStopScope } from '../deploy-trial-authority';
-import { formerWritersIndependent } from '../deploy-ledger-writers';
+import { formerWritersIndependent, readLedgerEvidence } from '../deploy-ledger-writers';
 import { captureWriters } from '../deploy-writer-enrollment';
 import type { RetainedSite } from '../deploy-site-record';
-import type { Session } from '../deploy-wire';
+import { actionId, canonicalJson, encodeRequest, type Session } from '../deploy-wire';
+import { recoveryJournal } from '../deploy-recovery-journal';
+import { parseRestartInputs } from '../deploy-supervisor';
 import { deployFakes } from './deploy-fakes';
 
-async function fixture() {
-  const root=mkdtempSync(join(tmpdir(),'stop-scope-')), agentDir=join(root,'agent'), herdr=join(root,'herdr');
-  onTestFinished(()=>rmSync(root,{recursive:true,force:true}));
-  const site={...deployFakes().site,root,agentDir}, machine=site.machine, run='00000000-0000-4000-8000-000000000020';
+async function fixture(withTerminal = false) {
+  const base=mkdtempSync(join(tmpdir(),'stop-scope-')),agentDir=join(base,'agent'),root=join(agentDir,'spider'),herdr=join(root,'herdr');
+  onTestFinished(()=>rmSync(base,{recursive:true,force:true}));
+  const site={...deployFakes().site,root,agentDir,runDir:join(root,'roam/deploy/runs')}, machine=site.machine, run='00000000-0000-4000-8000-000000000020';
   const boot='boot', uid=process.getuid!(), agentSessions=join(agentDir,'sessions');
-  mkdirSync(agentDir,{mode:0o700});mkdirSync(agentSessions,{mode:0o700});mkdirSync(join(root,'roam'),{mode:0o700});
+  mkdirSync(root,{mode:0o700,recursive:true});mkdirSync(agentSessions,{mode:0o700});mkdirSync(join(root,'roam'),{mode:0o700});
   const presence=createProcessPresence(herdr);
+  for(const path of [join(root,'spider.db'),join(root,'roam/journal.db')])writeFileSync(path,'not opened',{mode:0o600});
   async function enroll(pid:number) {
     const sessionId=`00000000-0000-4000-8000-0000000000${pid}` as SessionId, file=join(agentSessions,`${pid}.jsonl`);
     const birth=`birth-${pid}`, identity={pid,startIdentity:birth};
     writeFileSync(file,'transcript',{mode:0o600});
     const lock=await claimIdLock(herdr,sessionId,identity,async()=>({kind:'absent'}),{bootId:async()=>boot});
-    await presence.record({...identity,sessionId,sessionFile:file,kind:'top-level',sessionName:null,hcAddress:null});
+    await presence.record({...identity,sessionId,sessionFile:file,kind:'top-level',sessionName:null,hcAddress:withTerminal && pid===11?'t11':null});
     const session:Session={home:{sessionId,owner:{pid,birth},machine,role:'ordinary',epoch:1,build:'original'},uid,boot,
       core:'core',terminal:`t${pid}`,cwd:root,file,kind:'managed',launcher:'herdr-pane',createdAt:1,provider:'p',model:'m',thinking:'off'};
     return {session,lock,remove:()=>presence.remove(identity)};
   }
   const first=await enroll(11), second=await enroll(12), sessions=[first.session,second.session];
-  const writers=await captureWriters(site,{sessions,jobs:[]},[root],boot,{
+  const registry=createTerminalRegistry(herdr);
+  const terminal = async (session: Session, pid: number, birth: string, activityId: string) => {
+    const owner = {sessionId:session.home.sessionId,sessionFile:session.file,cwd:session.cwd,name:null,generation:'generation',
+      terminal:{coreId:session.core,terminalId:session.terminal,address:session.terminal,socket:join(root,'core.sock'),sessionNamespace:'default'}} as Owner;
+    await registry.record({owner,activityId,environment:{agentDirectory:agentDir,extensionArguments:[]},recordedAt:pid,coreStartedAt:1,
+      launch:{program:'/bin/pi',argv:[],cwd:session.cwd,variables:{}}},{pid,startIdentity:birth});
+  };
+  if(withTerminal)await terminal(first.session,11,'birth-11','1'.repeat(32));
+  const writers=await captureWriters(site,{sessions,jobs:[]},[base],boot,{
     async table(){return `11 1 11 ${uid} pi\n12 1 12 ${uid} pi`;},
     async probe(pid){return {uid,boot,birth:`birth-${pid}`,path:'/bin/node',executable:'a'.repeat(64)};},
     async argv(){return ['pi'];},former:formerWritersIndependent,
   });
   const stop={intent:{step:'stop',target:machine,session:first.session.home.sessionId},result:null as null|{kind:string}};
-  const history:typeof stop[]=[], state={targets:[{target:machine,history}],roots:[]};
+  const specSha256='d'.repeat(64);
+  const history:typeof stop[]=[], state={specSha256,targets:[{target:machine,history}],roots:[]};
   const record={site,run,sessions,approved:{run,snapshots:{[machine]:{from:{run}}},generations:{[machine]:0}},
-    discovery:{roots:[root],rootIdentities:observeApprovedRoots([root]),transcriptRoots:[agentSessions]},
+    discovery:{roots:[base],rootIdentities:observeApprovedRoots([base]),transcriptRoots:[agentSessions]},
     snapshot:{rosterSha256:sessionDigest(sessions),writers},state,async current(){return state;}} as unknown as RetainedSite;
-  return {root,agentSessions,herdr,first,second,stop,history,run,machine,read:()=>preStopScope(record)};
+  function launch(address:string){
+    const saved=first.session,session=saved.home.sessionId,action=actionId(run,machine,'restart',specSha256,0);
+    const hash=(bytes:string)=>createHash('sha256').update(bytes).digest('hex');
+    const {provider,model,thinking}=saved,selection={provider,model,thinking};
+    const census={from:{run,action:'c'.repeat(64),slot:'act'},artifact:{name:'census-0123456789abcdef.json',sha256:hash('{}'),bytes:2}};
+    const inputs=parseRestartInputs({version:1,generation:0,sessions:[saved],selection,census,pi:{path:'/bin/pi',sha256:'b'.repeat(64)},
+      core:{socket:join(root,'core.sock'),coreId:saved.core},expectedBuild:'build',settingsSha256:'e'.repeat(64),selectionSha256:'f'.repeat(64),strict:'migration'});
+    const inputsSha256=hash(canonicalJson(inputs));
+    const q={version:1 as const,run,parent:run,action,session,target:machine,ordinal:0,revision:1,intentAt:1,step:'restart' as const,verb:'restart' as const,
+      role:'act' as const,nonce:'cccccccc-cccc-4ccc-8ccc-cccccccccccc',specSha256,workerSha256:'f'.repeat(64),inputsSha256,input:{name:'spec.json',sha256:specSha256,bytes:2}};
+    const dir=join(site.runDir,run,action),prior=join(site.runDir,run,census.from.action,'act');
+    for(const path of [join(dir,'act'),join(dir,'inputs'),prior])mkdirSync(path,{recursive:true,mode:0o700});
+    writeFileSync(join(prior,census.artifact.name),'{}',{mode:0o600});
+    writeFileSync(join(dir,'act','request.json'),encodeRequest(q),{mode:0o600});
+    writeFileSync(join(dir,'inputs','inputs.json'),canonicalJson(inputs),{mode:0o600});
+    const journal=recoveryJournal(site,q,inputs);
+    journal.begin({id:action,kind:'exact-session-launch',machineId:machine,expectedEpoch:saved.home.epoch,args:{sessionId:session}});
+    journal.record(action,'exact-attempt',{attemptId:run});journal.record(action,'exact-core',{coreId:saved.core});
+    journal.record(action,'exact-terminal',{terminalId:address});
+    return {action,inputsSha256};
+  }
+  return {site,root,agentSessions,herdr,first,second,stop,history,run,machine,terminal,launch,read:()=>preStopScope(record)};
 }
 
 it('reopens the real owner lock and presence inventory during stop and after the receipt', async()=>{
@@ -77,27 +111,64 @@ it.each(['no intent','failed','other owner','unexpected lock','extra transcript'
     await expect(f.read()).rejects.toThrow('trial-former-writers-unbound');
   });
 
-it('requires the exact bound launch to replace the stopped process record',async()=>{
-  const {root,run,herdr,first,history,stop,machine,read}=await fixture();
-  const {sessionId}=first.session.home,action='a'.repeat(64),key=randomBytes(32);
+async function restart(change:'unmapped'|'same'|'new', reply?:string){
+  const f=await fixture(change!=='unmapped');
+  const {root,run,herdr,first,history,stop,machine,read}=f;
+  const {sessionId}=first.session.home,key=randomBytes(32);
   stop.result={kind:'success'};history.push(stop);
   await first.lock.release();await first.remove();
-  const before=await read();
-  const restart={intent:{step:'restart',target:machine,session:sessionId,action},result:null};
+  const before=await read(),address=change==='new'?'t99':'t11';
+  const {action,inputsSha256}=f.launch(reply??address);
+  const restart={intent:{step:'restart',target:machine,session:sessionId,action},result:null,inputsSha256};
   history.push(restart);
   writeFileSync(join(root,'roam/config.json'),'{}',{mode:0o600});
   await setAdmission(root,run,'roster');
   await grantLaunch(root,{run,action,session:sessionId,generation:0},createHash('sha256').update(key).digest('hex'));
   const claim=await consumeLaunch(root,sessionId,key);
   const presence=createProcessPresence(herdr),owner={pid:123,startIdentity:'successor'};
-  const publish=(startIdentity:string)=>presence.record({...owner,startIdentity,sessionId:sessionId as SessionId,
-    sessionFile:first.session.file,kind:'top-level',sessionName:null,hcAddress:null});
+  const publish=(startIdentity:string,hcAddress=address)=>presence.record({...owner,startIdentity,sessionId:sessionId as SessionId,
+    sessionFile:first.session.file,kind:'top-level',sessionName:null,hcAddress:change==='unmapped'?null:hcAddress});
   await publish(owner.startIdentity);
   await expect(read()).rejects.toThrow('trial-former-writers-unbound');
   expect(await bindLaunch(root,sessionId,`${action}.${claim!.token}`,{pid:owner.pid,birth:owner.startIdentity})).not.toBeNull();
+  return {...f,before,publish,owner,successor:{...first.session,terminal:address}};
+}
+
+it.each(['unmapped','same','new'] as const)('requires the exact bound launch to replace the process and terminal records: %s',async change=>{
+  const {site,owner,terminal,read,before,successor,publish}=await restart(change);
+  if(change!=='unmapped')await terminal(successor,owner.pid,owner.startIdentity,'2'.repeat(32));
   const next=await read();
   expect(next.authority).toEqual(before.authority);
   expect(next.former.state).toContainEqual(expect.stringContaining('/herdr/processes/123-'));
+  if(change!=='unmapped'){
+    expect(next.former.state).toContainEqual(expect.stringContaining(`/live-${'2'.repeat(32)}-123`));
+    const data=await readLedgerEvidence(site,next,async()=>({pins:[],residents:[]}),async()=>[]);
+    expect(data.panes.map(row=>row.terminal)).toEqual([successor.terminal]);
+    expect(data.claims).toContainEqual(expect.objectContaining({pid:owner.pid,birth:owner.startIdentity}));
+    expect(data.files.map(file=>file.path)).toEqual(expect.arrayContaining([...next.former.state]));
+  }
   await publish('another birth');
   await expect(read()).rejects.toThrow('trial-former-writers-unbound');
 });
+
+it.each(['wrong pid','wrong birth','wrong file','wrong cwd','wrong core','wrong address','wrong reply','extra mapping',
+  'unreferenced marker','unreferenced launch','deleted predecessor','changed launch'] as const)(
+  'does not treat %s as a terminal replacement',async change=>{
+    const {terminal,successor,owner,read,before,publish,herdr,second}=await restart('new',change==='wrong reply'?'t77':undefined);
+    const row={...successor};
+    if(change==='wrong file')row.file=second.session.file;
+    if(change==='wrong cwd')row.cwd=herdr;
+    if(change==='wrong core')row.core='another';
+    await terminal(row,change==='wrong pid'?321:owner.pid,change==='wrong birth'?'another':owner.startIdentity,'2'.repeat(32));
+    if(change==='wrong address')await publish(owner.startIdentity,'t77');
+    if(change==='extra mapping')await terminal({...row,terminal:'t33'},owner.pid,owner.startIdentity,'3'.repeat(32));
+    if(change==='deleted predecessor')unlinkSync(before.former.state.find(path=>path.includes('/live-'))!);
+    if(change==='unreferenced marker' || change==='unreferenced launch' || change==='changed launch'){
+      const current=(await read()).former.state.filter(path=>!before.former.state.includes(path));
+      const path=current.find(path=>path.includes(change==='unreferenced marker'?'/live-':'/launch-environments/'))!;
+      const bytes=readFileSync(path);
+      if(change==='changed launch')writeFileSync(path,JSON.stringify({...JSON.parse(bytes.toString()),sessionId:second.session.home.sessionId}));
+      else writeFileSync(path+'.other',bytes,{mode:0o600});
+    }
+    await expect(read()).rejects.toThrow(/trial-former-writers-unbound|ledger-former-writers-incomplete/);
+  });

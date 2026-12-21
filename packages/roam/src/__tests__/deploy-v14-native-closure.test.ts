@@ -1,4 +1,4 @@
-import { linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync, chmodSync } from "node:fs";
+import { linkSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync, chmodSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { expect, it, onTestFinished } from "vitest";
 import { hashNativeClosure, verifyNativeClosure } from "../deploy-v14-native-closure";
@@ -41,6 +41,13 @@ it("holds on a symlinked native file", () => {
   expect(() => verifyNativeClosure(root, expected)).toThrow();
 });
 
+it("holds on a symlinked package directory", () => {
+  const root = fixture(), dir = join(root, "node_modules/better-sqlite3/lib"), moved = join(root, "moved-lib");
+  renameSync(dir, moved);
+  symlinkSync(moved, dir);
+  expect(() => verifyNativeClosure(root, expected)).toThrow();
+});
+
 it("holds on a path that escapes the installed tree", () => {
   const root = fixture();
   expect(() => hashNativeClosure(root, ["../outside.node"])).toThrow();
@@ -63,4 +70,6 @@ it("holds on missing, duplicate or unsorted inputs", () => {
   expect(() => hashNativeClosure(root, [addon, addon])).toThrow();
   expect(() => hashNativeClosure(root, [wrapper, addon])).toThrow();
   expect(() => hashNativeClosure(root, ["node_modules/missing.node"])).toThrow();
+  const extra = [{ ...expected[0], unexpected: true }];
+  expect(() => verifyNativeClosure(root, extra)).toThrow();
 });

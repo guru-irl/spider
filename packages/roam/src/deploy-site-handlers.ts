@@ -1,3 +1,4 @@
+import {macLaunchRoot} from './deploy-mac-pointer';
 import {observeStreams} from './deploy-ledger-delivery';
 import {checkPinnedHandler,checkPinnedCohort,readPinnedStreams,runPinnedSync,syncBackup} from './deploy-sync-process';
 import {publishedReadiness} from './deploy-published-readiness';
@@ -205,7 +206,7 @@ export function siteHandlers(bindings:SiteBindings):Omit<TrialHandlers,'deliver'
         requireSite(request.action===action && request.role==='act' && request.specSha256===record.state.specSha256 &&
           request.workerSha256===record.approved.workers[site.machine] && request.run===q.run,'activation-input');
         const stage=await readInstallStage(site,request,publication);
-        return generatePinnedShim(site,stage,join(verification.installedRoot,'dist/extension.js'),publication.shimSha256);
+        return generatePinnedShim(site,stage,join(site.role==='hub'?macLaunchRoot(verification.installedRoot):verification.installedRoot,'dist/extension.js'),publication.shimSha256);
       },publication=>loaderExclusion(record,target,from,publication));
       const current=await readPublishedRecord(site,{mode:'active'});
       requireSite(current.sha===record.approved.archiveSha256 && current.manifestSha256===record.approval.manifestSha256,'activation-publication');

@@ -3,7 +3,7 @@ import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, rea
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { hubServiceLabel } from './launchd';
-import { legacyMacRoot } from './deploy-mac';
+import { legacyMacRoot } from './deploy-mac-pointer';
 import { canonicalJson, type Site } from './deploy-wire';
 
 export type MacSwitch = {kind:'cli'|'unit'|'shim';path:string;sha256:string}[];
@@ -21,11 +21,34 @@ export function macPaths(site:Target):Record<MacSwitch[number]['kind'],string> {
 export function inspectMacSwitch(site:Target,installed?:MacSwitch):MacSwitch {
   const home=homedir(),root=legacyMacRoot(),paths=macPaths(site),result:MacSwitch=[];
   const holds=new Set<string>();
-  const contains=(text:string)=>{
+  // Stop at the stable name, even during the rename gap. Resolve aliases component
+  // by component so a dangling alias into the future backup is caught as well.
+  const legacy=/^spider\.legacy-[0-9a-f]{12}$/i;
+  function bypass(path:string){
+    const pending=path.split('/');let here='/',hops=0;
+    while(pending.length){
+      const part=pending.shift()!;
+      if(!part || part==='.')continue;
+      here=resolve(here,part);
+      if(here===root)return false;
+      if(dirname(here)===dirname(root) && legacy.test(part))return true;
+      if(!lstatSync(here,{throwIfNoEntry:false})?.isSymbolicLink())continue;
+      if(++hops>40)throw Error();
+      const target=readlinkSync(here);
+      here=target.startsWith('/')?'/':dirname(here);
+      pending.unshift(...target.split('/'));
+    }
+    return false;
+  }
+  function contains(text:string){
     const expanded=text.replaceAll('\\/','/').replaceAll('\\u002f','/').replaceAll('\\u002F','/')
       .replaceAll('${HOME}',home).replaceAll('$HOME',home).replaceAll('~/',home+'/');
-    return expanded.includes(root+'/') || expanded.endsWith(root) || ["'",'"',' ','\n','<'].some(c=>expanded.includes(root+c));
-  };
+    if(expanded.includes(root+'.legacy-'))return true;
+    for(const match of expanded.matchAll(/\/[^\s"'<>;|(){}\[\]`,\\]+/g)){
+      if(match[0].startsWith(home+'/') && bypass(match[0]))return true;
+    }
+    return false;
+  }
   let count=0,total=0;
   function inspect(file:string,required=false){
     try {
@@ -44,17 +67,10 @@ export function inspectMacSwitch(site:Target,installed?:MacSwitch):MacSwitch {
         if(dirname(file)!==dirname(paths.cli))throw Error();
         bytes=readlinkSync(file,{encoding:'buffer'});
         const value=new TextDecoder('utf8',{fatal:true}).decode(bytes);
-        let target=resolve(dirname(file),value);
-        if(kind==='cli'){
-          if(target!==join(root,'dist/roam/cli.mjs'))throw Error();
-        }else{
-          for(let i=0;i<40;i++){
-            if(target===root || target.startsWith(root+'/') || target===paths.cli)throw Error();
-            if(!lstatSync(target,{throwIfNoEntry:false})?.isSymbolicLink())return;
-            target=resolve(dirname(target),readlinkSync(target));
-          }
-          throw Error();
-        }
+        const target=resolve(dirname(file),value);
+        if(bypass(target))throw Error();
+        if(!kind)return;
+        if(kind!=='cli' || target!==join(root,'dist/roam/cli.mjs'))throw Error();
       }else{
         if(!stat.isFile() || kind==='cli' || (stat.mode&0o022n)!==0n)throw Error();
         const fd=openSync(file,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
@@ -75,7 +91,7 @@ export function inspectMacSwitch(site:Target,installed?:MacSwitch):MacSwitch {
             if(contains(JSON.stringify(value)))throw Error();
             if(file===join(site.root,'config.json') && value?.['herdr.config']!==undefined){
               const configured=resolve(site.root,value['herdr.config']);
-              if(configured!==join(site.root,'herdr/config.json'))throw Error();
+              if(configured!==file && configured!==join(site.root,'herdr/config.json'))inspect(configured,true);
             }
           }
           return;

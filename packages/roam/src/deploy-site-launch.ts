@@ -1,3 +1,5 @@
+import {restoreMacPointer} from './deploy-mac-pointer';
+import type {LegacyMacTree} from './deploy-mac';
 import {restorationPermit} from './deploy-ledger-pause';
 import {managerTransition} from './deploy-manager-transition';
 import {dirname,join} from 'node:path';
@@ -63,6 +65,7 @@ export function launchBindings(record:RetainedSite,site:Site,source:LedgerSource
   }
   async function settled(root:Root){
     const head=await record.current();
+    requireSite(head.firstApply===null && !head.applyIntent && !head.progress.converted,'restore-after-apply');
     requireSite(root.intent.step==='restore' && !root.result && root.intent.target===site.machine && root.generation===generation &&
       head.roots.some(r=>same(r,root)) && changedTrialSites(head).includes(site.machine) && head.events.some(e=>e.kind==='revoke-permits'),'settlement-missing');
     const saved=readMigrationRoster(head,site),scope=await recoveryRoster(head,site,saved.roster.sessions,observeProcesses);
@@ -225,6 +228,11 @@ export function launchBindings(record:RetainedSite,site:Site,source:LedgerSource
     try {
       if(q.step==='resume' && !Object.hasOwn(inputs as object,'prior')){
         const {recovery,inputs:{proof,external}}=saved;
+        if(site.role==='hub' && snapshot.installed?.legacy){
+          const stage=saved.inputs.stage.from;
+          const tree=strictFleetJson(privateBytes(artifactPath(site,run,stage.action,'act','prior-tree.json'),1048576)) as LegacyMacTree;
+          await restoreMacPointer(record,tree);
+        }
         async function authorize(){
           requireSite(same(grant(root,q.step,q.session).request,q),'launch-mismatch');
           const current=await settled(root);

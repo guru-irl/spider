@@ -533,12 +533,12 @@ async function migrationFleet(mode: Cut["mode"] = "trial", stopped = 8) {
   };
   for (const site of f.ports.sites.values()) site.cut = structuredClone(cut);
   const ports: DriverPorts = { ...f.ports, cut, migration, journal };
-  function publishedThrough(step: "install" | "verify" | "health", count = 8) {
+  function publishedThrough(step: "install" | "verify" | "health", count = 8, start = 0) {
     fault.latch = true;
     progress.plan = pins[0];
     progress.converted = true;
     progress.ready = step === "health";
-    for (const t of run.targets.slice(0, count)) {
+    for (const t of run.targets.slice(start, start+count)) {
       for (const phase of deployPhases.slice(t.history.length, deployPhases.indexOf(step) + 1)) {
         const ordinal = t.history.length;
         const intent = { step: phase, target: t.target, action: actionId(run.spec.run, t.target, phase, run.specSha256, ordinal) };
@@ -648,13 +648,14 @@ test("migration resumes a successor only after ready", async () => {
 
 test.each([0,1])("migration holds without restarting when publication fails after the latch on site %i", async index => {
   const f = await migrationFleet("apply");
+  if(index===0)f.publishedThrough("verify",7,1);
   f.ports.phases = { async before() { return new Set([f.machines[index]]); } };
   f.ports.restoreBeforePublication = async () => { throw Error("rollback"); };
   f.faults.fail = f.machines[index];
   f.fault.after = "db:apply";
   expect((await f.run()).outcome).toBe("blocked");
   expect((await f.run()).outcome).toBe("blocked");
-  expect(f.trace).toEqual(["prepare", "prepare-saved", "convert", "copy", "db:apply", "convert-saved"]);
+  expect(f.trace).toEqual(index===0?[]:["prepare", "prepare-saved", "convert", "copy", "db:apply", "convert-saved"]);
   expect(f.effects.map(q => q.step)).toEqual(["install"]);
 });
 

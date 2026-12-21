@@ -1,3 +1,4 @@
+import {legacyMacRoot} from './deploy-mac-pointer';
 import type {RestarterPolicy} from './deploy-ledger-policy';
 import {checkWriterSnapshot,type WriterSnapshot} from './deploy-writer-enrollment';
 import { inertNotice } from "./deploy-legacy-shim";
@@ -204,6 +205,10 @@ export async function captureSnapshot(site:Site,q:Pick<SnapshotRequest,"core"|"c
     const rows=lines.filter(line=>line.startsWith("  const bundle = "));
     if (rows.length!==1 || !rows[0].endsWith(";")) throw Error("snapshot-loader");
     bundle=strictFleetJson(Buffer.from(rows[0].slice("  const bundle = ".length,-1)));
+  }
+  if(site.role==='hub' && bundle===join(legacyMacRoot(),'dist/extension.js') && lstatSync(legacyMacRoot()).isSymbolicLink()){
+    const active=await readPublishedRecord(site);
+    bundle=join(dirname(dirname(active.path)),'dist/extension.js');
   }
   if (typeof bundle!=="string" || !isAbsolute(bundle) || !bundle.endsWith("/dist/extension.js") || realpathSync(bundle)!==bundle) throw Error("snapshot-loader");
   if (site.role==="box" && strictFleetJson(privateBytes(join(site.root,"roam/active-release.json"),4096))!==dirname(dirname(bundle))) throw Error("snapshot-loader");

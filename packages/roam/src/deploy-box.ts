@@ -150,7 +150,7 @@ export async function readPublicationMaterials(site: Site, q: Request, raw: Inst
   if (!object(priorTree) || !Array.isArray(priorTree.entries) || !priorBytes.equals(bytesOf(priorTree)) ||
       !(priorTree.version === 1 && keys(priorTree, ["version", "entries"]) ||
         priorTree.version === 14 && inputs.strictness==='migration' && site.role==='hub' && inputs.before.pointer===null &&
-        keys(priorTree,['version','entries','packageDir']) && typeof priorTree.packageDir==='string' && absolutePath(priorTree.packageDir))) throw Error("evidence-conflict");
+        keys(priorTree,['version','entries','packageDir','identity']) && typeof priorTree.packageDir==='string' && absolutePath(priorTree.packageDir))) throw Error("evidence-conflict");
   const rosterBytes = read(inputs.roster, 1024 * 1024), roster = strictFleetJson(rosterBytes);
   if (!object(roster) || !Array.isArray(roster.jobs) || roster.jobs.length > 64 || !rosterBytes.equals(bytesOf(roster))) throw Error("evidence-conflict");
   const labels = new Set<string>();
@@ -258,7 +258,7 @@ export async function expectedJobs(site: Site, prior: readonly Job[], stage: Sta
 }
 
 export type ReadInstallInputs = <T>(site: Site, q: Request, parse: (value: unknown) => T) => T;
-export type PublicationPlan = { restoreUnpublished?():Promise<void>; plan: readonly Replacement[]; replacements: ReplacementPorts; jobPorts: ExpectedJobPorts;
+export type PublicationPlan = { plan: readonly Replacement[]; replacements: ReplacementPorts; jobPorts: ExpectedJobPorts;
   verifyTarget(): Promise<void>; verifyFinal(): Promise<void>; readJob(job: Job): Promise<string> };
 export type PublicationDriver = { readInputs: ReadInstallInputs; beforePublish: BeforePublish;
   readStage(site: Site, q: Request, inputs: InstallInputs): Promise<Stage>;
@@ -292,10 +292,7 @@ export async function executePublicationArtifacts(site: Site, q: Request, driver
       }else await driver.beforePublish(...args);
     },
   };
-  const journal = await publishReplacements(site, q, inputs, plan, ports).catch(async error=>{
-    await prepared.restoreUnpublished?.();
-    throw error;
-  });
+  const journal = await publishReplacements(site, q, inputs, plan, ports);
   await prepared.verifyFinal();
   const replacements = await writeJobReplacements(site, q, materials.jobs, expected, prepared.readJob, ports.save);
   const claim = await saved(q, "publication.json", { version: 1, run: q.run, action: q.action, target: q.target,

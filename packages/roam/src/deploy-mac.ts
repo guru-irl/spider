@@ -1,4 +1,5 @@
-import { homedir } from "node:os";
+import {legacyMacRoot,type MacIdentity} from './deploy-mac-pointer';
+export {legacyMacRoot,legacyMacDestination,restoreMacPointer} from './deploy-mac-pointer';
 import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, type BigIntStats } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
@@ -92,12 +93,7 @@ export function verifyInstalledTree(root: string, tree: PriorTree, expectedSha25
 }
 
 /** Keep the v14 proof small even for a source checkout with a full dependency tree. */
-export type LegacyMacTree = {version:14;packageDir:string;entries:{name:string;sha256:string}[]};
-export function legacyMacRoot():string {return join(homedir(),'.local/share/spider');}
-export function legacyMacDestination(archive:string):string {
-  if(!/^[a-f0-9]{64}$/.test(archive))throw Error('install-input-invalid');
-  return join(dirname(legacyMacRoot()),`.spider-${archive}`);
-}
+export type LegacyMacTree = {version:14;packageDir:string;identity:MacIdentity;entries:{name:string;sha256:string}[]};
 const hashTree=(value:unknown)=>createHash('sha256').update(canonicalJson(value)).digest('hex');
 function rejectEntry(name:string):never {throw Error(`installed-tree-unverified:${JSON.stringify(name)}`);}
 
@@ -169,7 +165,8 @@ export function legacyMacTree(root:string):LegacyMacTree {
        before.size!==after.size || before.mode!==after.mode || before.uid!==after.uid || before.nlink!==after.nlink)rejectEntry(rel);
   }
   if(!entries.length)throw Error('installed-tree-unverified');
-  return {version:14,packageDir:root,entries};
+  const {dev,ino}=seen.get('')!;
+  return {version:14,packageDir:root,identity:{dev:String(dev),ino:String(ino)},entries};
 }
 export function verifyLegacyMacTree(root:string,tree:LegacyMacTree,expectedSha256:string):string {
   if(tree?.version!==14 || tree.packageDir!==root || hashTree(tree)!==expectedSha256)throw Error('installed-tree-unverified');

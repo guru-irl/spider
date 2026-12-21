@@ -1,3 +1,4 @@
+import {macLaunchRoot} from './deploy-mac-pointer';
 import {legacyMacRoot,legacyMacTree} from './deploy-mac';
 import {nativeClosureRelPaths,hashNativeClosure} from './deploy-v14-native-closure';
 import type {NativePolicy} from './deploy-native-policy';
@@ -258,7 +259,7 @@ export async function observeShimMode(site:Site,pin:InstalledPin,loader:string,a
     // Other templates remain unclassified until their generated mode is verified.
     const supported="985ef9fafaed363accea72e5e1024f8689d50b063174e3e01ab334a991873002";
     if (!entry || entry.kind!=="file" || entry.sha256!==hash(template) || entry.sha256!==supported) throw Error("snapshot-shim");
-    const decode=new TextDecoder("utf-8",{fatal:true}),bundle=join(packageDir,"dist/extension.js");
+    const decode=new TextDecoder("utf-8",{fatal:true}),bundle=join(site.role==="hub"?macLaunchRoot(packageDir):packageDir,"dist/extension.js");
     let expected=decode.decode(template);
     expected=replaceExactlyOnce(expected,"// spider PACKAGE shim, generated from scripts/extension-shim.mjs.","// spider STABLE shim, generated from scripts/extension-shim.mjs.");
     expected=replaceExactlyOnce(expected,'  const bundle = fileURLToPath(new URL("../dist/extension.js", import.meta.url));',`  const bundle = ${JSON.stringify(bundle)};`);

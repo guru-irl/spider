@@ -241,6 +241,7 @@ it.each([2,3,4,99])('publishes the Mac stable path across a crash after step %i'
     expect(f.identity(f.backup)).toEqual(f.before);
     if(crash===2)expect(lstatSync(f.current,{throwIfNoEntry:false})).toBeUndefined();
     else expect(readlinkSync(f.current)).toBe(f.sibling);
+    if(crash===2)symlinkSync(f.sibling,join(f.current,'..',`.spider-link-${newSha}`));
     const prior=await observeMacReplacements(f.site,{...f.first,role:'observe',nonce:f.observerNonce},driver);
     const next=f.bind(f.second,{...f.inputs,prior});
     expect((await publishMac(f.site,f.second,next)).name).toBe('publication.json');
@@ -306,4 +307,14 @@ it.each([
   symlinkSync(legacy,join(f.root,'other-name'));
   reference(join(f.root,'other-name'));
   expect(()=>checkMacSwitch(f.site,expected)).toThrow(name);
+});
+
+
+it('holds if a different inode replaces the saved legacy directory during recovery',async()=>{
+  const f=await legacyFixture(2);
+  await expect(publishMac(f.site,f.first,f.driver)).rejects.toThrow('mac-publication-forward-only');
+  renameSync(f.backup,`${f.backup}-saved`);mkdirSync(f.backup,{mode:0o700});
+  await expect(observeMacReplacements(f.site,{...f.first,role:'observe',nonce:f.observerNonce},f.driver)).rejects.toThrow('mac-pointer-conflict');
+  expect(lstatSync(f.current,{throwIfNoEntry:false})).toBeUndefined();
+  expect(f.identity(`${f.backup}-saved`)).toEqual(f.before);
 });

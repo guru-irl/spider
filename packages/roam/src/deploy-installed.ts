@@ -1,3 +1,4 @@
+import {macLaunchRoot} from './deploy-mac-pointer';
 import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
@@ -109,10 +110,11 @@ async function sample(site:Site,q:Request,ports:InstalledPorts) {
   assert((await ports.verifyReleaseTree(site,stage,input.installedRoot)).ok && await ports.verifyLaunchBinding(site,input));
   const shim = pinnedFile(input.shim), launcher = pinnedFile(input.launcher), service = pinnedFile(input.service), settings = pinnedFile(input.settings);
   const expectedCli = join(input.installedRoot,"dist/roam/cli.mjs");
+  const launchCli=site.role==='hub'?join(macLaunchRoot(input.installedRoot),'dist/roam/cli.mjs'):expectedCli;
   const cliMatches = () => {
     const cli = lstatSync(input.cli.path);
     return realpathSync(input.cli.path) === expectedCli && (cli.isSymbolicLink()
-      ? resolve(dirname(input.cli.path),readlinkSync(input.cli.path)) === expectedCli
+      ? resolve(dirname(input.cli.path),readlinkSync(input.cli.path)) === launchCli
       : input.cli.path === expectedCli && cli.isFile() && cli.nlink === 1 && !(cli.mode & 0o022));
   };
   assert(cliMatches());

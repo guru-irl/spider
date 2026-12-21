@@ -1,4 +1,5 @@
 export {inspectMacSwitch,checkMacSwitch} from './deploy-mac-switch';
+import {macLaunchRoot,macPointer} from './deploy-mac-pointer';
 import {checkMacSwitch,macPaths} from './deploy-mac-switch';
 import {migrationShim,type MigrationInstall} from './deploy-migration-install';
 import { createHash } from "node:crypto";
@@ -193,8 +194,15 @@ export function createMacDriver(deps: MacDriverPorts): PublicationDriver {
       const current = legacy ? legacyMacRoot() : path(marker!.packageDir as string), parent = dirname(current);
       const previous = legacy ? current : join(parent, `.spider-prev-${marker!.archiveSha256}`);
       const sibling = legacy ? legacyMacDestination(stage.archiveSha256) : join(parent, `.spider-${stage.archiveSha256}`);
-      const destination = legacy ? sibling : current;
-      const verifyLegacy = () => verifyLegacyMacTree(current,material.priorTree as LegacyMacTree,inputs.before.tree);
+      const launch=macLaunchRoot(current);
+      const pointer=legacy ? macPointer(stage.archiveSha256,{tree:material.priorTree as LegacyMacTree,hash:inputs.before.tree}) :
+        launch!==current ? macPointer(stage.archiveSha256,{release:marker!.archiveSha256 as string}) : undefined;
+      const destination = pointer ? sibling : current;
+      const verifyLegacy = () => {
+        // Once moved, only the journaled directory identity may be inspected.
+        return pointer!.read('move-legacy')===null ?
+          verifyLegacyMacTree(current,material.priorTree as LegacyMacTree,inputs.before.tree) : inputs.before.tree;
+      };
       if (legacy) {
         const installed=deps.migration?.record.snapshot.installed;
         if (!installed?.legacy || installed.packageDir!==current || installed.treeSha256!==inputs.before.tree ||
@@ -204,9 +212,10 @@ export function createMacDriver(deps: MacDriverPorts): PublicationDriver {
         checkMacSwitch(site,manifest,true);
         if(!manifest || paths.cli!==deps.cliLink || dirname(paths.unit)!==deps.managerDirectory ||
           manifest.some(row=>row.sha256!==inputs.before[row.kind==='cli'?'link':row.kind]))throw Error('mac-switch-conflict');
+        if(!prior && pointer!.read('move-legacy')!==null)throw Error('mac-pointer-conflict');
         verifyLegacy();
       } else {
-        const oldLocations = [current, previous].filter(candidate => {
+        const oldLocations = (pointer?[current]:[current, previous]).filter(candidate => {
           try { return verifyInstalledTree(candidate, material.priorTree as PriorTree, inputs.before.tree) === inputs.before.tree; } catch { return false; }
         });
         if (oldLocations.length !== 1 || !prior && oldLocations[0] !== current) throw Error("installed-tree-unverified");
@@ -219,20 +228,20 @@ export function createMacDriver(deps: MacDriverPorts): PublicationDriver {
         shim: { path: shimPath, kind: "file", mode: 0o600, priorModes: [0o600, 0o644] },
         unit: { path: unitPath, kind: "file", mode: 0o600, priorModes: [0o600, 0o644] }, link: { path: deps.cliLink, kind: "symlink" } });
       const [shimNow, unitNow, linkNow] = await Promise.all([files.read("shim"), files.read("unit"), files.read("link")]);
-      const linkBefore=legacy?oldValue('link',linkNow,prior):linkNow;
-      const linkAfter=legacy?b64(Buffer.from(join(destination,'dist/roam/cli.mjs'))):linkBefore;
-      const shimBefore = oldValue("shim", shimNow, prior), unitBefore = oldValue("unit", unitNow, prior),
+      const linkBefore=linkNow;
+      const shimBefore = oldValue("shim", shimNow, prior), unitBefore = pointer ? unitNow : oldValue("unit", unitNow, prior),
         oldShim = pinned(shimBefore, migration ? hash(migration.inert) : inputs.before.shim), oldUnit = pinned(unitBefore, inputs.before.unit), link = pinned(linkBefore, inputs.before.link);
-      if (!oldShim || !oldUnit || !link || resolve(dirname(deps.cliLink), new TextDecoder("utf-8", { fatal: true }).decode(link)) !== join(current, "dist/roam/cli.mjs")) throw Error("link-unverified");
-      const bundle = join(destination, "dist/extension.js"); if (!migration) assertShim(oldShim, bundle);
+      if (!oldShim || !oldUnit || !link || resolve(dirname(deps.cliLink), new TextDecoder("utf-8", { fatal: true }).decode(link)) !== join(launch, "dist/roam/cli.mjs")) throw Error("link-unverified");
+      const bundle = join(launch, "dist/extension.js"); if (!migration) assertShim(oldShim, bundle);
       const observedShim = currentPlan && decode(currentPlan.find(row => row.name === "shim")?.after ?? null);
       const newShim = migration ? migration.successor : currentPlan ? observedShim : await (deps.generateShim ?? generatePinnedShim)(site, stage, bundle, inputs.shimSha256);
       if (!newShim || hash(newShim) !== inputs.shimSha256) throw Error("evidence-conflict"); assertShim(newShim, bundle);
       const managed = hubServiceDefinition(site.root, deps.managerDirectory, "v0");
       if (!managed || ![unitBefore, unitNow].includes(b64(Buffer.from(managed.text)))) throw Error("job-unverified");
       const jobPorts = { async definition() { return new TextDecoder("utf-8", { fatal: true }).decode(oldUnit); },
-        async program() { return join(destination, "dist/roam/cli.mjs"); } };
+        async program() { return join(launch, "dist/roam/cli.mjs"); } };
       const definitions = await expectedJobDefinitions(site, material.jobs, stage, jobPorts), newUnit = Buffer.from(definitions[0].definition);
+      if(pointer && !oldUnit.equals(newUnit))throw Error('mac-launchagent-drift');
       const recordHash = hash(material.record), newMarker = publicationMarkerBytes(site, destination, material.record),
         record = localPublicationRecord("record", sibling, material.record);
       const newTree = (dir: string) => verifyPublished(site, stage, dir, recordHash);
@@ -240,7 +249,7 @@ export function createMacDriver(deps: MacDriverPorts): PublicationDriver {
         try { return verifyInstalledTree(dir, material.priorTree as PriorTree, inputs.before.tree); }
         catch { if (newTree(dir)) return stage.workerSha256; throw Error("installed-tree-unverified"); }
       };
-      const renames = legacy ? null : localDirectoryRenames({
+      const renames = pointer ? null : localDirectoryRenames({
         "rename-old": { source: current, target: previous, observe: "target", sourceSha256: inputs.before.tree },
         "rename-new": { source: sibling, target: current, observe: "source", sourceSha256: stage.workerSha256 },
       }, digestTree);
@@ -262,10 +271,9 @@ export function createMacDriver(deps: MacDriverPorts): PublicationDriver {
       const plan: Replacement[] = [
         { name: "copy", before: null, after: stage.workerSha256 }, { name: "record", before: null, after: recordHash },
         { name: "shim", before: shimBefore, after: b64(migration?.inert ?? newShim) },
-        ...(legacy ? [
-          { name: "link", before: linkBefore, after: linkAfter, publication: true as const },
-          { name: "unit", before: unitBefore, after: b64(newUnit), publication: true as const },
-          { name: "marker", before: null, after: b64(newMarker), publication: true as const },
+        ...(pointer ? [
+          ...pointer.plan,
+          { name: "marker", before: markerBefore, after: b64(newMarker), publication: true as const },
         ] : [
           { name: "rename-old", before: null, after: inputs.before.tree, publication: true as const },
           { name: "rename-new", before: "pending", after: "done", publication: true as const },
@@ -284,25 +292,34 @@ export function createMacDriver(deps: MacDriverPorts): PublicationDriver {
           if (hasRecord ? !newTree(sibling) : !(await verifyCopy(site, stage, sibling)).ok) throw Error("stage-unverified");
           return stage.workerSha256;
         }
-        if (!legacy && lstatSync(current, { throwIfNoEntry: false }) && newTree(current)) return stage.workerSha256;
+        if (!pointer && lstatSync(current, { throwIfNoEntry: false }) && newTree(current)) return stage.workerSha256;
         return null;
       }
       async function recordState() {
         if (lstatSync(sibling, { throwIfNoEntry: false })) return record.read("record");
-        if (!legacy && lstatSync(current, { throwIfNoEntry: false }) && newTree(current)) return recordHash;
+        if (!pointer && lstatSync(current, { throwIfNoEntry: false }) && newTree(current)) return recordHash;
         return null;
       }
       async function newRenameState() {
         if (lstatSync(sibling, { throwIfNoEntry: false })) return "pending";
-        if (!legacy && lstatSync(current, { throwIfNoEntry: false }) && newTree(current)) return "done";
+        if (!pointer && lstatSync(current, { throwIfNoEntry: false }) && newTree(current)) return "done";
         return "pending";
       }
       async function checkHeld() {
         for (const peer of held) if (hash(encoded(slots(await readPeer(site, peer.machine)))) !== peer.sha) throw Error("peer-unverified");
       }
-      const replacements: ReplacementPorts = { migration: deps.migration, ...artifacts, step: deps.step,
+      const replacements: ReplacementPorts = { migration: deps.migration, ...artifacts,
+        async step(...args){
+          try{await deps.step(...args);}
+          catch(cause){
+            // Migration install requires requireConverted. The only permitted recovery is forward.
+            if(migration && pointer)throw Error('mac-publication-forward-only',{cause});
+            throw cause;
+          }
+        },
         async gate() { await deps.guard(); await deps.unloaded(site); await stableConfig(site, inputs, plan); await checkHeld(); },
         async read(name) {
+          if(pointer?.plan.some(row=>row.name===name))return pointer.read(name);
           if (name === "copy") return copyState();
           if (name === "record") return recordState();
           if (renames && name === "rename-old") return renames.read(name);
@@ -312,6 +329,7 @@ export function createMacDriver(deps: MacDriverPorts): PublicationDriver {
           return files.read(name);
         },
         async prepare(name, before, after) {
+          if(pointer?.plan.some(row=>row.name===name))return {commit(){pointer.commit(name);},abort(){}};
           if (name === "copy") {
             if (before !== null || after !== stage.workerSha256 || await copyState() !== null) throw Error("evidence-conflict");
             await copy(site, stage, sibling);
@@ -340,30 +358,15 @@ export function createMacDriver(deps: MacDriverPorts): PublicationDriver {
           return files.prepare(name, before, after);
         },
       };
-      // The marker is the publication boundary. Until then, put the exact original
-      // bytes back in reverse order, never overwriting an unrelated concurrent edit.
-      async function restoreUnpublished(){
-        if(!legacy || await files.read('marker')!==null)return;
-        await deps.guard();await deps.unloaded(site);
-        for(const row of [...plan].reverse()){
-          if(row.name!=='unit' && row.name!=='link')continue;
-          const actual=await files.read(row.name);
-          if(actual===row.before)continue;
-          if(actual!==row.after || await files.read('marker')!==null)throw Error('mac-switch-conflict');
-          const restore=await files.prepare(row.name,row.after,row.before);
-          try {restore.commit();} finally {restore.abort();}
-          if(await files.read(row.name)!==row.before)throw Error('mac-switch-conflict');
-        }
-      }
-      return { plan, replacements, jobPorts, ...(legacy?{restoreUnpublished}:{}),
+      return { plan, replacements, jobPorts,
         async verifyTarget() { if (legacy) {
             checkMacSwitch(site,deps.migration?.record.snapshot.macSwitch,true);
             verifyLegacy();
           } if (!newTree(sibling) || await recordState() !== recordHash) throw Error("stage-unverified"); },
         async verifyFinal() {
           const active = await publishedRecord(site,migration ? {mode:"inert",run:q.run} : undefined);
-          if (active.sha !== stage.archiveSha256 || !newTree(destination) || (legacy ? verifyLegacy() : digestTree(previous)) !== inputs.before.tree ||
-              await files.read("link") !== linkAfter) throw Error("evidence-conflict");
+          if (active.sha !== stage.archiveSha256 || !newTree(destination) || (legacy ? verifyLegacy() : digestTree(pointer?current:previous)) !== inputs.before.tree ||
+              await files.read("link") !== linkBefore) throw Error("evidence-conflict");
           await deps.unloaded(site); await checkHeld();
           for (const peer of peerPlans) if (!isDeepStrictEqual(slots(await readPeer(site, peer.machine)), peer.after)) throw Error("peer-unverified");
         },

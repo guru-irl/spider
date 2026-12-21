@@ -12,12 +12,108 @@ function unchanged(before, after) {
     before.mtimeMs === after.mtimeMs && before.ctimeMs === after.ctimeMs;
 }
 
+const gitOptions = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "core.untrackedCache=false", "-c", "protocol.allow=never"];
+const gitEnv = { PATH: "/usr/bin:/bin:/usr/sbin:/sbin", HOME: "/", GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1",
+  GIT_NO_LAZY_FETCH: "1", GIT_NO_REPLACE_OBJECTS: "1", GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0" };
 function git(source, ...args) {
-  return execFileSync("git", ["-C", source, ...args], { encoding: "utf8", maxBuffer: 32 * 1024 * 1024,
-    env: { PATH: "/usr/bin:/bin:/usr/sbin:/sbin", HOME: source, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1",
-      GIT_NO_LAZY_FETCH: "1", GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0" } }).trim();
+  return execFileSync("git", [...gitOptions, "-C", source, ...args], { cwd: "/", encoding: "utf8", maxBuffer: 32 * 1024 * 1024, env: gitEnv }).trim();
 }
 function inside(root, file) { return file === root || file.startsWith(root + sep); }
+
+// Parse supplied config as stdin from outside the checkout, with includes off.
+// A small allowlist is intentional: unknown keys may acquire executable meaning.
+function qualifyGitConfig(source) {
+  function readData(file, limit) {
+    const before = lstatSync(file);
+    if (!before.isFile() || before.isSymbolicLink() || before.size > limit) throw new Error("unsafe-git-config");
+    const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const opened = fstatSync(fd), data = readFileSync(fd), after = fstatSync(fd);
+      if (!unchanged(before, opened) || !unchanged(opened, after) || data.length !== before.size) throw new Error("unsafe-git-config");
+      return data;
+    } finally { closeSync(fd); }
+  }
+  const dot = join(source, ".git"), stat = lstatSync(dot);
+  let gitDir;
+  if (stat.isDirectory() && !stat.isSymbolicLink()) gitDir = realpathSync(dot);
+  else {
+    const text = readData(dot, 8192).toString("utf8");
+    const match = /^gitdir: ([^\r\n]+)\r?\n?$/.exec(text);
+    if (!match) throw new Error("unsafe-git-config");
+    gitDir = realpathSync(resolve(source, match[1]));
+  }
+  const commonFile = join(gitDir, "commondir");
+  const commonText = existsSync(commonFile) ? readData(commonFile, 8192).toString("utf8") : null;
+  if (commonText !== null && !/^[^\r\n]+\r?\n?$/.test(commonText)) throw new Error("unsafe-git-config");
+  const common = commonText === null ? gitDir : realpathSync(resolve(gitDir, commonText.replace(/\r?\n$/, "")));
+  const configs = new Set([join(common, "config"), join(gitDir, "config"), join(gitDir, "config.worktree")]);
+  const core = new Set(["repositoryformatversion", "filemode", "bare", "logallrefupdates", "ignorecase", "precomposeunicode",
+    "symlinks", "autocrlf", "eol", "safecrlf", "trustctime"]);
+  for (const file of configs) {
+    if (!existsSync(file)) continue;
+    const data = readData(file, 1024 * 1024);
+    let rows;
+    try {
+      rows = execFileSync("git", [...gitOptions, "config", "--no-includes", "--file", "-", "--null", "--name-only", "--list"],
+        { cwd: "/", input: data, encoding: "utf8", maxBuffer: 4 * 1024 * 1024, env: gitEnv });
+    } catch { throw new Error("unsafe-git-config"); }
+    for (const row of rows.split("\0").filter(Boolean)) {
+      const key = row.toLowerCase();
+      const allowed = key.startsWith("core.") && core.has(key.slice(5)) ||
+        /^(?:user\.(?:name|email)|extensions\.(?:worktreeconfig|objectformat|preciousobjects))$/.test(key) ||
+        /^remote\..+\.(?:url|pushurl|fetch|tagopt|prune|prunetags|mirror|skipdefaultupdate|skipfetchall)$/.test(key) ||
+        /^branch\..+\.(?:remote|merge|rebase|description|pushremote)$/.test(key);
+      if (!allowed) throw new Error("unsafe-git-config");
+    }
+  }
+}
+
+const blobId = bytes => createHash("sha1").update(`blob ${bytes.length}\0`).update(bytes).digest("hex");
+function pinnedTree(source, tree) {
+  const tracked = new Map();
+  for (const entry of git(source, "ls-tree", "-r", "-z", "--full-tree", tree).split("\0").filter(Boolean)) {
+    const match = /^(100644|100755) blob ([a-f0-9]{40})\t([^\0]+)$/.exec(entry);
+    if (!match || match[3].includes("\ufffd") || match[3].split("/").some(part => !part || part === "." || part === "..") || tracked.has(match[3]))
+      throw new Error("unsafe-pinned-tree");
+    tracked.set(match[3], { mode: match[1], blob: match[2] });
+  }
+  if (!tracked.size) throw new Error("unsafe-pinned-tree");
+  return tracked;
+}
+function verifyIndex(source, tracked) {
+  const seen = new Set();
+  for (const entry of git(source, "ls-files", "-v", "--stage", "-z").split("\0").filter(Boolean)) {
+    const match = /^H (100644|100755) ([a-f0-9]{40}) 0\t([^\0]+)$/.exec(entry);
+    const pin = match && tracked.get(match[3]);
+    if (!pin || pin.mode !== match[1] || pin.blob !== match[2] || seen.has(match[3])) throw new Error("source-index-mismatch");
+    seen.add(match[3]);
+  }
+  if (seen.size !== tracked.size) throw new Error("source-index-mismatch");
+}
+function verifyTree(source, tracked) {
+  const dirs = new Set([source]);
+  for (const name of tracked.keys()) {
+    for (let dir = dirname(join(source, name)); inside(source, dir); dir = dirname(dir)) {
+      dirs.add(dir);
+      if (dir === source) break;
+    }
+  }
+  // Package metadata can affect resolution without appearing in transform().
+  for (const dir of dirs) {
+    const file = join(dir, "package.json");
+    if (existsSync(file) && !tracked.has(relative(source, file))) throw new Error("untracked-v14-manifest");
+  }
+  for (const [name, pin] of tracked) {
+    const file = join(source, name), before = lstatSync(file);
+    if (!before.isFile() || before.isSymbolicLink() || realpathSync(file) !== file) throw new Error("source-tree-mismatch");
+    const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const opened = fstatSync(fd), bytes = readFileSync(fd), after = fstatSync(fd);
+      if (!unchanged(before, opened) || !unchanged(opened, after) || bytes.length !== before.size || blobId(bytes) !== pin.blob)
+        throw new Error("source-tree-mismatch");
+    } finally { closeSync(fd); }
+  }
+}
 // The fleet attestation must authenticate this private input and verify each
 // installed tree, Node executable and reached handler before dispatch.
 function fleetPins(out, revision) {
@@ -158,9 +254,12 @@ export async function buildV14Sync(source, out, revision) {
   if (typeof revision !== "string" || !/^[a-f0-9]{40}$/.test(revision)) throw new Error("invalid-revision");
   if (typeof source !== "string" || !isAbsolute(source) || resolve(source) !== source || realpathSync(source) !== source)
     throw new Error("source-revision-mismatch");
+  qualifyGitConfig(source);
   const [top, head, tree, ...extra] = git(source, "rev-parse", "--show-toplevel", "HEAD", "HEAD^{tree}").split("\n");
-  if (top !== source || head !== revision || !/^[a-f0-9]{40}$/.test(tree) || extra.length ||
-      git(source, "status", "--porcelain", "--untracked-files=no") !== "") throw new Error("source-revision-mismatch");
+  if (top !== source || head !== revision || !/^[a-f0-9]{40}$/.test(tree) || extra.length) throw new Error("source-revision-mismatch");
+  const tracked = pinnedTree(source, tree);
+  verifyIndex(source, tracked);
+  verifyTree(source, tracked);
   if (typeof out !== "string" || !isAbsolute(out) || resolve(out) !== out || realpathSync(dirname(out)) !== dirname(out))
     throw new Error("unsafe-build-output");
   const directory = lstatSync(dirname(out));
@@ -168,7 +267,6 @@ export async function buildV14Sync(source, out, revision) {
       typeof process.getuid === "function" && directory.uid !== process.getuid() || existsSync(out) || existsSync(`${out}.pins.json`))
     throw new Error("unsafe-build-output");
   const fleet = fleetPins(out, revision);
-  const tracked = new Set(git(source, "ls-files", "-z").split("\0").filter(Boolean));
   const inputs = new Map();
   const ownEntry = fileURLToPath(new URL("./v14-sync-entry.mjs", import.meta.url));
   const runtime = join(source, "packages/roam/src/relocate/runtime.ts");
@@ -188,18 +286,44 @@ export async function buildV14Sync(source, out, revision) {
       if (id === "@v14/identity") return identity;
       if (id === "@v14/enrollment") return enrollment;
       if (!id.startsWith("@spider/")) return null;
+      const name = id.split("/")[1];
+      if (!/^[a-z0-9][a-z0-9._-]*$/i.test(name) || name.includes("..") || !importer) throw new Error("v14-workspace-resolution-mismatch");
+      const expected = join(source, "packages", name), from = dirname(importer.split("?")[0]);
+      if (!inside(source, from) || realpathSync(expected) !== expected) throw new Error("v14-workspace-resolution-mismatch");
+      let found = false;
+      for (let dir = from; inside(source, dir); dir = dirname(dir)) {
+        const candidate = join(dir, "node_modules", "@spider", name);
+        try {
+          lstatSync(candidate);
+          if (realpathSync(candidate) !== expected) throw new Error("v14-workspace-resolution-mismatch");
+          found = true; break;
+        } catch (error) { if (error?.code !== "ENOENT") throw error; }
+        if (dir === source) break;
+      }
+      if (!found) throw new Error("v14-workspace-resolution-missing");
       const resolved = await this.resolve(id, importer, { skipSelf: true });
       if (!resolved || resolved.external) throw new Error("v14-workspace-resolution-missing");
-      const name = id.split("/")[1], expected = join(source, "packages", name);
       if (!inside(expected, realpathSync(resolved.id))) throw new Error("v14-workspace-resolution-mismatch");
       return resolved;
-    }, transform(_code, id) {
+    }, transform(code, id) {
       if (id.startsWith("\0")) return;
       const file = realpathSync(id.split("?")[0]);
       if (file !== ownEntry && !inside(source, file)) throw new Error("v14-source-escaped");
       if (file !== ownEntry) {
         const name = relative(source, file);
-        if (!name.startsWith(`node_modules${sep}`) && !tracked.has(name)) throw new Error("untracked-v14-source");
+        if (!name.startsWith(`node_modules${sep}`)) {
+          const pin = tracked.get(name);
+          if (!pin) throw new Error("untracked-v14-source");
+          let contents = code;
+          if (/[?&]raw\b/.test(id)) {
+            try {
+              if (!code.startsWith("export default ")) throw new Error();
+              contents = JSON.parse(code.slice("export default ".length));
+              if (typeof contents !== "string") throw new Error();
+            } catch { throw new Error("v14-source-changed"); }
+          }
+          if (blobId(Buffer.from(contents)) !== pin.blob) throw new Error("v14-source-changed");
+        }
         const digest = hash(readFileSync(file));
         if (inputs.has(name) && inputs.get(name) !== digest) throw new Error("v14-source-changed");
         inputs.set(name, digest);
@@ -217,8 +341,10 @@ export async function buildV14Sync(source, out, revision) {
     externals.add("better-sqlite3"); externals.add("sqlite-vec");
   }
   const packages = packageClosure(source, [...externals]);
-  if (git(source, "rev-parse", "HEAD") !== revision || git(source, "status", "--porcelain", "--untracked-files=no") !== "")
-    throw new Error("v14-source-changed");
+  qualifyGitConfig(source);
+  if (git(source, "rev-parse", "HEAD") !== revision) throw new Error("v14-source-changed");
+  verifyIndex(source, tracked);
+  verifyTree(source, tracked);
   for (const [file, digest] of inputs) if (hash(readFileSync(join(source, file))) !== digest) throw new Error("v14-source-changed");
   const closure = `${out}.closure`;
   mkdirSync(closure, { mode: 0o700 });

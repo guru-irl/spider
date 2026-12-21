@@ -26,6 +26,12 @@ env:
   NPM_CONFIG_FUND: 'false'
 
 jobs:
+  deploy-manager:
+    if: contains(inputs.files, 'packages/herdr/e2e/') || contains(inputs.files, 'packages/roam/src/__tests__/deploy-inhibit.test.ts')
+    uses: ./.github/workflows/deploy-manager.yml
+    with:
+      repeat: ${{ inputs.repeat }}
+
   root:
     name: root files
     runs-on: ubuntu-24.04-arm

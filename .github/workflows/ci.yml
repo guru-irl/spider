@@ -38,7 +38,7 @@ jobs:
   checks:
     # Branch protection matches these exact middle-dot characters.
     name: typecheck · test · build
-    needs: [compile, test, herdr-acceptance, chrome, stories]
+    needs: [compile, test, herdr-acceptance, chrome, stories, deploy-manager]
     if: ${{ always() && !inputs.package_only }}
     runs-on: ubuntu-latest
     timeout-minutes: 2
@@ -47,7 +47,11 @@ jobs:
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
         run: |
-          jq -e 'length == 5 and all(.[]; .result == "success")' <<< "$NEEDS_JSON"
+          jq -e 'length == 6 and all(.[]; .result == "success")' <<< "$NEEDS_JSON"
+
+  deploy-manager:
+    if: ${{ !inputs.package_only }}
+    uses: ./.github/workflows/deploy-manager.yml
 
   compile:
     name: compile

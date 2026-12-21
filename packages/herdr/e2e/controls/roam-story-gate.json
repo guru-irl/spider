@@ -42,6 +42,7 @@
   "packages/subagents/src/self-name.ts",
   "scripts/roam-entries.json",
   "scripts/build-roam.mjs",
+  "scripts/release/deploy-manifest.mjs",
   "scripts/check-package-files.cjs",
   "scripts/check-roam-bundle.mjs",
   "scripts/herdr-e2e.mjs",

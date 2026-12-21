@@ -713,7 +713,7 @@ describe('PR roaming story gate', () => {
     const run = (value: string, storyResult: string, override?: string, result = 'success') => {
       const needs: Record<string, { result: string; outputs?: Record<string, string> }> = {
         compile: { result: 'success' }, select: { result: 'success', outputs: { roam_story: value } },
-        tests: { result: 'success' }, 'roam-story': { result: storyResult },
+        tests: { result: 'success' }, 'roam-story': { result: storyResult }, 'deploy-manager': { result: 'success' },
       };
       if (override) needs[override]!.result = result;
       return spawnSync('bash', ['-e', '-o', 'pipefail', '-c', script],
@@ -723,7 +723,7 @@ describe('PR roaming story gate', () => {
       const expected = flag === 'true' ? result === 'success' : result === 'skipped';
       expect(run(flag, result), `${flag}/${result}`).toBe(expected ? 0 : 1);
     }
-    for (const job of ['compile', 'select', 'tests']) for (const result of ['failure', 'cancelled', 'skipped']) {
+    for (const job of ['compile', 'select', 'tests', 'deploy-manager']) for (const result of ['failure', 'cancelled', 'skipped']) {
       expect(run('true', 'success', job, result), `${job}/${result}`).not.toBe(0);
     }
     for (const invalid of ['', 'other']) expect(run(invalid, 'skipped')).not.toBe(0);
@@ -773,7 +773,7 @@ describe('CI acceptance contract', () => {
 
   it('requires every full CI job except the audit to pass', () => {
     const ci = workflow('ci'), checks = ci.jobs.checks!;
-    const required = ['chrome', 'compile', 'herdr-acceptance', 'stories', 'test'];
+    const required = ['chrome', 'compile', 'deploy-manager', 'herdr-acceptance', 'stories', 'test'];
     expect(checks.name).toBe('typecheck · test · build');
     expect([...(checks.needs as string[])].sort()).toEqual(required);
     expect(checks.if).toBe('${{ always() && !inputs.package_only }}');
@@ -811,7 +811,7 @@ describe('CI acceptance contract', () => {
   it('runs five PR test groups from a shared selection and requires the selected jobs to pass', () => {
     const pr = workflow('pr');
     expect(pr.on).toEqual({ pull_request: { branches: ['main'] } });
-    expect(Object.keys(pr.jobs).sort()).toEqual(['checks', 'compile', 'roam-story', 'select', 'tests']);
+    expect(Object.keys(pr.jobs).sort()).toEqual(['checks', 'compile', 'deploy-manager', 'roam-story', 'select', 'tests']);
     expect(pr.jobs.compile!.name).toBe('compile');
     const oldPath = step(pr.jobs.compile!, 'Check old-path test inventory');
     expect(oldPath?.run ?? '').toContain('scripts/selection/run-root-shard.mjs');
@@ -833,7 +833,7 @@ describe('CI acceptance contract', () => {
     expect(pr.jobs.tests!.if).toBeUndefined();
     expect(pr.jobs.tests!.needs).toEqual(['select']);
     expect(pr.jobs.checks!.name).toBe('typecheck · test · build');
-    expect(pr.jobs.checks!.needs).toEqual(['compile', 'select', 'tests', 'roam-story']);
+    expect(pr.jobs.checks!.needs).toEqual(['compile', 'select', 'tests', 'roam-story', 'deploy-manager']);
     expect(pr.jobs.checks!.if).toBe('always()');
     expect(pr.jobs.checks!.steps).toHaveLength(1);
     expect(pr.jobs.checks!.steps[0]!.uses).toBeUndefined();
@@ -1087,6 +1087,48 @@ writeFileSync(output, JSON.stringify({ marker, base, head, changes, policy: read
     expect(artifact.with!.path).toContain('.spider/scratch/test-results/ordinary-shard-${{ matrix.shard }}.json');
     expect(artifact.with!.path).toContain('.spider/scratch/test-results/serial-shard-${{ matrix.shard }}.json');
     expect(step(job, 'Prepare isolated scratch').run).toContain('${{ strategy.job-total }}');
+  });
+
+  it('requires an executed real-systemd stop test in the manager report', () => {
+    const root = mkdtempSync(join(process.cwd(), '.spider/scratch/manager-report-'));
+    onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+    const report = join(root, 'report.json');
+    const guard = resolve('scripts/ci/assert-deploy-manager.mjs');
+    const title = 'explicit stop leaves a Restart=always user service inactive for three seconds';
+    const run = (value: unknown) => {
+      writeFileSync(report, JSON.stringify(value));
+      return spawnSync(process.execPath, [guard, report], { encoding: 'utf8' });
+    };
+    const result = (status: string) => ({ success: true, testResults: [{
+      name: '/checkout/packages/roam/src/__tests__/deploy-inhibit.test.ts',
+      assertionResults: [{ title, fullName: title, status }],
+    }] });
+    expect(run(result('passed')).status).toBe(0);
+    expect(run(result('pending')).status).not.toBe(0);
+    expect(run(result('skipped')).status).not.toBe(0);
+    expect(run(result('failed')).status).not.toBe(0);
+    expect(run({ success: true, testResults: [] }).status).not.toBe(0);
+    expect(run({ success: false, testResults: result('passed').testResults }).status).not.toBe(0);
+    expect(run({ success: true, testResults: [...result('passed').testResults, ...result('passed').testResults] }).status).not.toBe(0);
+    expect(run({ success: true, testResults: [{ name: '/other.test.ts', assertionResults: result('passed').testResults[0]!.assertionResults }] }).status).not.toBe(0);
+  });
+
+  it('requires the real user manager job in full, PR and selected-file CI', () => {
+    const call = './.github/workflows/deploy-manager.yml';
+    for (const name of ['ci', 'pr', 'test-files']) expect(workflow(name).jobs['deploy-manager']?.uses).toBe(call);
+    expect(workflow('ci').jobs.checks!.needs).toContain('deploy-manager');
+    expect(workflow('pr').jobs.checks!.needs).toContain('deploy-manager');
+    expect(workflow('test-files').jobs['deploy-manager']!.with?.repeat).toBe('${{ inputs.repeat }}');
+    const manager = workflow('deploy-manager').jobs.manager!;
+    expect(manager['runs-on']).toBe('ubuntu-latest');
+    const setup = step(manager, 'Start the user manager');
+    expect(setup.run).toContain('loginctl enable-linger');
+    expect(setup.run).toContain('XDG_RUNTIME_DIR=/run/user/$(id -u)');
+    expect(setup.run).toContain('DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus');
+    const test = step(manager, 'Run the real manager test');
+    expect(test.run).toContain('packages/roam/src/__tests__/deploy-inhibit.test.ts');
+    expect(test.run).toContain('assert-deploy-manager.mjs');
+    expect(step(manager, 'Restore linger').if).toBe('always()');
   });
 
   it('keeps the dashboard and acceptance typecheck entry points unchanged', () => {

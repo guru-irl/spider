@@ -365,9 +365,12 @@ jobs:
     with:
       stories: R24
 
+  deploy-manager:
+    uses: ./.github/workflows/deploy-manager.yml
+
   checks:
     name: typecheck · test · build
-    needs: [compile, select, tests, roam-story]
+    needs: [compile, select, tests, roam-story, deploy-manager]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -376,9 +379,9 @@ jobs:
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
         run: |
-          if ! jq -e 'all(.compile, .select, .tests; .result == "success") and
+          if ! jq -e 'all(.compile, .select, .tests, .["deploy-manager"]; .result == "success") and
             ((.select.outputs.roam_story == "true" and .["roam-story"].result == "success") or
              (.select.outputs.roam_story == "false" and .["roam-story"].result == "skipped"))' <<< "$NEEDS_JSON"; then
-            echo '::error::Selection, compile, tests and the selected roam story must succeed.'
+            echo '::error::Selection, compile, tests, manager and the selected roam story must succeed.'
             exit 1
           fi

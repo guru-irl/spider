@@ -7,6 +7,7 @@ import { join, resolve } from "node:path";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { bindSession, openForWrite, openGlobal, openDbAt, parsePullRequest, paths, resolveProject, setGlobalDbPathForTests, type Db } from "@spider/db-core";
 import { enqueueSkillReview, runSkillReviewQueue, SkillStore } from "@spider/organism";
+import { sweepRepository } from "@spider/context";
 import { openDecisionStore } from "../decisions/store";
 import { HostOrganismRuntime } from "../organism-runtime";
 import { liveStore } from "../session-run-db";
@@ -412,9 +413,41 @@ it("registers an existing unlisted repo before processing skill reviews", async 
   db.close();
   const deferred = liveStore(resolveProject(cwd, { mode: "read-only" }), "repo");
   try {
-    await runSkillReviewQueue(deferred, { reviewer: async () => ({ verdict: "new", reason: "Reusable example." }), loadContext: () => ({ rubric: "", skills: [] }) });
+    await runSkillReviewQueue(deferred, { reviewer: async () => {
+      expect(stores(cwd)).toEqual({ project: true, repo: true, registrations: [cwd] });
+      return { verdict: "new", reason: "Reusable example." };
+    }, loadContext: () => ({ rubric: "A reusable technique has a clear trigger.", skills: [] }) });
     expect(new SkillStore(deferred).get("review-example")?.status).toBe("staged");
   } finally { deferred.close(); }
+  expect(stores(cwd)).toEqual({ project: true, repo: true, registrations: [cwd] });
+});
+
+it("registers an existing unlisted worktree when restoring run usage", async () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const cwd = root(), f = setup(cwd), db = openDbAt(join(cwd, ".spider", "project.db"), "worktree");
+  const runs = new RunStore(db), row = runs.create({ sessionId: f.session.getSessionId(), agent: "worker" });
+  recordRunUsage(db, row.id, { provider: "fixture", model: "actual", usage });
+  runs.finish(row.id, { status: "done" });
+  db.close();
+  await f.emit("session_start", { reason: "startup" });
+  expect(entries(f.session)).toHaveLength(1);
+  expect(stores(cwd)).toEqual({ project: true, repo: true, registrations: [cwd] });
+  const saved = openDbAt(join(cwd, ".spider", "project.db"), "worktree");
+  try { expect(saved.prepare("SELECT count(*) FROM run_events WHERE run_id=? AND type='spider_usage_reported'").pluck().get(row.id)).toBe(1); }
+  finally { saved.close(); }
+});
+
+it("registers an existing unlisted repo before a conversation sweep", async () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const cwd = root(), sessions = join(cwd, "sessions"); mkdirSync(sessions);
+  openDbAt(join(cwd, ".spider", "repo.db"), "repo").close();
+  const target = resolveTarget(cwd, "sweep");
+  expect(target).toBeDefined();
+  const db = target!.open();
+  try {
+    const result = await sweepRepository(db, { directories: [cwd], sessions: { cwd, sessionDirectory: sessions } }, { owner: "fixture" });
+    expect(result.status).toBe("swept");
+  } finally { db.close(); }
   expect(stores(cwd)).toEqual({ project: true, repo: true, registrations: [cwd] });
 });
 

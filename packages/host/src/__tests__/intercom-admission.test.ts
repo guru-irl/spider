@@ -112,6 +112,7 @@ it('an admitted session never acknowledges a dropped inbound message as injected
 it.each([
   ['duplicate', 'startup'], ['duplicate', 'broker'], ['duplicate', 'delivery'],
   ['frozen', 'startup'], ['frozen', 'broker'], ['frozen', 'delivery'],
+  ['foreign', 'startup'], ['foreign', 'broker'], ['foreign', 'delivery'],
 ] as const)('blocks %s session intercom %s without deploy enrollment', async (refusal, operation) => {
   vi.stubEnv('PI_SUBAGENT_CHILD', '0');
   expect(deployEnrolled(root)).toBe(false);
@@ -127,16 +128,16 @@ it.each([
   const releaseOwner = async () => { if (ownerLock && !released) { released = true; await ownerLock.release(); } };
   onTestFinished(releaseOwner);
   const ports: ReturnType<typeof admission.createAdmissionPorts> = {
-    expectedEpoch: null, knownParticipant: () => refusal === 'frozen', warnOnce() {}, setContext() {},
+    expectedEpoch: null, knownParticipant: () => refusal !== 'duplicate', warnOnce() {}, setContext() {},
     localMachine: async () => 'origin.invalid', lock: async () => async () => {},
     ...(ownerLock ? { lockSessionId: async (id: string) => {
       const lock = await claimIdLock(lockRoot, id, { pid: 102, startIdentity: 'contender' }, probe, { bootId: async () => 'fixture-boot' });
       return () => lock.release();
     } } : {}),
-    load: async () => refusal === 'frozen'
-      ? { home: { sessionId, machineId: 'origin.invalid', epoch: 3, moveId: null, updatedAt: 1 },
-        states: [{ sessionId, epoch: 3, state: 'frozen', moveId: 'move-1', freezeSeq: 1 }],
-        origin: 'origin.invalid', participating: true, captureSafe: true, unfinishedFreeze: true, initialConflict: false }
+    load: async () => refusal !== 'duplicate'
+      ? { home: { sessionId, machineId: refusal === 'foreign' ? 'remote.invalid' : 'origin.invalid', epoch: 3, moveId: null, updatedAt: 1 },
+        states: [{ sessionId, epoch: 3, state: refusal === 'foreign' ? 'active' : 'frozen', moveId: refusal === 'foreign' ? null : 'move-1', freezeSeq: refusal === 'foreign' ? null : 1 }],
+        origin: 'origin.invalid', participating: true, captureSafe: true, unfinishedFreeze: refusal === 'frozen', initialConflict: false }
       : { home: null, states: [], origin: null, participating: false, captureSafe: true, unfinishedFreeze: false, initialConflict: false },
   };
   vi.spyOn(admission, 'createAdmissionPorts').mockReturnValue(ports);
@@ -161,8 +162,8 @@ it.each([
   try {
     await spiderExtension(fixture.pi as never);
     for (const handler of fixture.hooks.get('session_start') ?? []) await handler({ reason: 'startup' }, fixture.ctx);
-    expect(gate?.inspect().kind).toBe(refusal === 'duplicate' ? 'blocked' : 'control-only');
-    expect(gate?.inspect().blockers[0]?.detail).toContain(refusal === 'duplicate' ? 'Cannot lock this session' : 'frozen for a move');
+    expect(gate?.inspect().kind).toBe(refusal === 'frozen' ? 'control-only' : 'blocked');
+    expect(gate?.inspect().blockers[0]?.detail).toContain(refusal === 'duplicate' ? 'Cannot lock this session' : refusal === 'frozen' ? 'frozen for a move' : 'This session is at remote.invalid');
     expect(mailbox).toBeDefined(); expect(connect).toBeDefined();
     if (operation === 'startup') {
       expect(starts).toBe(0);

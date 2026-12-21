@@ -66,6 +66,8 @@ export function readTrialRoster(state:MigrationState,site:Site):{
       o.terminalPid>0 && o.terminalBirth && isAbsolute(o.executable) && o.leaf && Number.isSafeInteger(o.bytes) && o.bytes>0 && /^[a-f0-9]{64}$/.test(o.sha256));
   }
   const stopped=history!.flatMap(e=>e.intent.step==='stop' && e.intent.session && e.result?.kind==='success'?[e.intent.session]:[]);
+  requireEvidence(new Set(stopped).size===stopped.length && stopped.every(id=>owners.has(id)) &&
+    (!state.progress.plan || stopped.length===sessions.length));
   return {roster,owners,writers,inputs,stopped,pause:q};
 }
 
@@ -89,6 +91,13 @@ export function journalWriterEnrollment(roots:readonly string[],resolve:(state:M
     for (const expected of frame.pins) {
       requireEvidence(Number.isSafeInteger(expected.pid) && expected.pid>0 && ['owner','broker','service','excluded','child'].includes(expected.role));
       const live=await platform.probe(expected.pid);
+      if(!live && expected.role==='owner'){
+        const saved=readTrialRoster(state,site);
+        const row=saved.roster.sessions.find(s=>s.home.owner?.pid===expected.pid && s.home.owner.birth===expected.birth);
+        requireEvidence(row && row.uid===expected.uid && row.boot===expected.boot && saved.stopped.includes(row.home.sessionId) &&
+          saved.owners.get(row.home.sessionId)?.executable===expected.path);
+        continue;
+      }
       requireEvidence(live && live.uid===expected.uid && live.boot===expected.boot && live.birth===expected.birth &&
         live.executable===expected.executable && (!expected.path || live.path===expected.path));
       pins.push({...expected,path:live.path});

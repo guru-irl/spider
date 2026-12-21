@@ -69,7 +69,7 @@ export function siteObservations(record:RetainedSite,site:Site,basis:PreStopScop
     const prior=readTrialRoster(state,site),proof=state.proofs.find(p=>p.pin.machine===machine && p.kind==='permit');
     requireSite(proof && trialSettled(state) && changedTrialSites(state).includes(machine) && !state.pendingInputs.length &&
       !state.progress.converted && state.events.some(e=>e.kind==='revoke-permits') &&
-      state.children.every(c=>c.result?.outcome==='success' || !state.progress.plan && c.verb!=='db:sync' && c.result?.outcome==='failed') && prior.stopped.length===prior.roster.sessions.length,'restoration-unsettled');
+      state.children.every(c=>c.result?.outcome==='success' || !state.progress.plan && c.verb!=='db:sync' && c.result?.outcome==='failed'),'restoration-unsettled');
     const permit=proof.pin.ref,capability=prior.inputs.proof;
     const {journal}=strictFleetJson(readSiteArtifact(site,permit)) as {journal:Pin['ref']};
     const {shim,wrapper}=strictFleetJson(readSiteArtifact(site,capability)) as {shim:{mode:number;sha256:string;path:string};wrapper:string};
@@ -90,16 +90,27 @@ export function siteObservations(record:RetainedSite,site:Site,basis:PreStopScop
       syncRevoked:true,launchesRevoked:true,delivery,unknown:0};
     return {base,boot,prior,capability,journal,permit,shim:{mode:shim.mode,sha256:shim.sha256},services,actual,mode:a.mode};
   }
-  async function live(row:Session,completedAction?:string){
+  async function observedOwner(row:Session,bound:Session["home"]["owner"]){
     const sample=await observeProcesses(site,[row]);
     const id=row.home.sessionId,matched=sample.rows.filter(r=>r.presence.sessionId===id),owner=matched[0];
-    const bound=completedAction===undefined?findBoundLaunch(site.root,run,generation,id):await completedBinding(site.root,run,generation,id,completedAction);
     requireSite(matched.length===1 && bound && owner.process.kind==='live' && owner.process.pi && owner.process.pid===bound.pid && owner.process.birth===bound.birth &&
       owner.home && same({...owner.home,role:row.home.role},{...row.home,owner:{pid:bound.pid,birth:bound.birth}}) && sample.boot===row.boot &&
       owner.terminal && owner.terminal.core===row.core && owner.terminal.cwd===row.cwd && owner.presence.sessionFile===row.file && owner.presence.selection,'successor-drift');
     const selected=readSelection(row.file,owner.presence.selection as Parameters<typeof readSelection>[1]);
     requireSite(selected.model===row.model && selected.provider===row.provider && selected.thinking===row.thinking,'selection-drift');
-    return {bound,owner:parseSession({...row,home:{...owner.home,role:row.home.role},terminal:owner.terminal.id,createdAt:owner.terminal.createdAt})};
+    const observed=parseSession({...row,home:{...owner.home,role:row.home.role},terminal:owner.terminal.id,createdAt:owner.terminal.createdAt});
+    return observed;
+  }
+  async function original(row:Session){
+    const owner=await observedOwner(row,row.home.owner);
+    requireSite(same(row,owner),'original-owner-drift');
+    return owner;
+  }
+  async function live(row:Session,completedAction?:string){
+    const id=row.home.sessionId;
+    const bound=completedAction===undefined?findBoundLaunch(site.root,run,generation,id):await completedBinding(site.root,run,generation,id,completedAction);
+    requireSite(bound,'successor-binding');
+    return {bound,owner:await observedOwner(row,{pid:bound.pid,birth:bound.birth})};
   }
   async function sample(root:Root,op:RestoreOperation,q:Request){
     const {base,boot,prior,capability,journal,permit,shim,services,actual,mode}=await baseline(root);
@@ -109,13 +120,14 @@ export function siteObservations(record:RetainedSite,site:Site,basis:PreStopScop
       const hub=state.roots.find(r=>r.intent.target===approved.hub && r.intent.step==='restore');
       requireSite(hub,'arm-root');
       const wrapper=publishSitePin(site,at,'wrapper.mjs',actual.bytes).ref;
+      for(const row of prior.roster.sessions)if(!prior.stopped.includes(row.home.sessionId))await original(row);
       const owners=prior.roster.sessions.map(saved=>({saved,transcript:transcript(saved),stopped:prior.stopped.includes(saved.home.sessionId),recovered:null}));
       return publishSitePin(site,at,'arm.json',encode({...base,approval,core:sources.route.coreId,at:{run,action:hub.intent.action,slot:'act'},plan:state.progress.plan,
         shim,wrapper:{wrapper,wrapperSha256:actual.sha256,originalShimSha256:shim.sha256},capability,journal,permit,completed:null,clean:state.progress.plan!==null,armed:actual.sha256,
         services,admission:mode,owners}));
     }
     if(op.step==='restart'){
-      const row=op.row,index=prior.roster.sessions.findIndex(s=>same(s,row)),id=row.home.sessionId;
+      const row=op.row,index=prior.roster.sessions.filter(s=>prior.stopped.includes(s.home.sessionId)).findIndex(s=>same(s,row)),id=row.home.sessionId;
       const {bound,owner}=await live(row),pin=transcript(row);
       requireSite(mode==='roster' && index>=0 && q.session===id && bound.permit.action===q.action,'restart-origin');
       const name=`launch-${index}.json`,from={run,action:q.action,slot:'act'};
@@ -134,15 +146,20 @@ export function siteObservations(record:RetainedSite,site:Site,basis:PreStopScop
   }
   async function verify(root:Root,launches:readonly Pin[]){
     const {base,boot,prior,shim,services,mode}=await baseline(root);
-    requireSite(launches.length===prior.roster.sessions.length,'launch-count');
-    const owners=await Promise.all(launches.map(async pin=>{
+    requireSite(launches.length===prior.stopped.length,'launch-count');
+    const replacements=await Promise.all(launches.map(async pin=>{
       const data=strictFleetJson(read(pin)) as {owner:Session;transcript:unknown;bound:{launch:Pin['ref'];binding:Pin['ref']}};
       const saved=prior.roster.sessions.find(s=>s.home.sessionId===data.owner.home.sessionId);
-      requireSite(saved && pin.ref.from.action===root.intent.action,'owner-missing');
+      requireSite(saved && prior.stopped.includes(saved.home.sessionId) && pin.ref.from.action===root.intent.action,'owner-missing');
       const {owner,bound}=await live(saved,mode==='normal'?data.bound.launch.from.action:undefined),original=transcript(saved);
       requireSite(same(data.owner,owner) && same(data.transcript,original) && data.bound.launch.from.action===bound.permit.action,'owner-drift');
       readSiteArtifact(site,data.bound.launch);readSiteArtifact(site,data.bound.binding);
       return {owner,transcript:original};
+    }));
+    const owners=await Promise.all(prior.roster.sessions.map(async saved=>{
+      if(!prior.stopped.includes(saved.home.sessionId))return {owner:await original(saved),transcript:transcript(saved)};
+      const replacement=replacements.find(r=>r.owner.home.sessionId===saved.home.sessionId);
+      requireSite(replacement,'owner-missing');return replacement;
     }));
     const rows=owners.map(r=>r.owner);
     requireSite(new Set(rows.map(s=>s.home.sessionId)).size===rows.length,'owner-duplicate');

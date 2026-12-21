@@ -14,7 +14,7 @@ function git(source: string, ...args: string[]) {
   } }).trim();
 }
 
-function fixture(kind: "normal" | "raw" | "workspace" = "normal") {
+function fixture(kind: "normal" | "raw" | "workspace" | "dynamic" | "external" = "normal") {
   const dir = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, "pinned-git-"));
   // These cases inspect completed files, not crash durability; skip only fixture flushes.
   const descriptors = new Set<number>();
@@ -39,7 +39,10 @@ function fixture(kind: "normal" | "raw" | "workspace" = "normal") {
   writeFileSync(join(source, "packages/roam/src/relocate/runtime.ts"), kind === "raw"
     ? "import text from './input.txt?raw'; export function createV0Runtime() { return text; }\n"
     : kind === "workspace" ? "import { SCHEMA_VERSION } from '@spider/db-core'; export function createV0Runtime() { return SCHEMA_VERSION; }\n"
+    : kind === "dynamic" ? "export async function createV0Runtime() { return (await import('./lazy')).value; }\n"
+    : kind === "external" ? "import value from 'missing-external'; export function createV0Runtime() { return value; }\n"
     : "export function createV0Runtime() {}\n");
+  if (kind === "dynamic") writeFileSync(join(source, "packages/roam/src/relocate/lazy.ts"), "export const value = 14;\n");
   if (kind === "raw") writeFileSync(join(source, "packages/roam/src/relocate/input.txt"), "pinned raw content\n");
   if (kind === "workspace") {
     writeFileSync(join(source, "packages/db-core/package.json"), '{"name":"@spider/db-core","type":"module","exports":"./src/index.ts"}\n');
@@ -66,6 +69,23 @@ it("accepts a clean pinned synthetic checkout", async () => {
   const { dir, source, out, revision } = fixture();
   expect(await buildV14Sync(source, out, revision)).toMatch(/^[a-f0-9]{64}$/);
   expect(readdirSync(dir).filter(name => name.startsWith(".v14-source-"))).toEqual([]);
+});
+
+it("builds a clean checkout with a configured Git abbreviation", async () => {
+  const { source, out, revision, config } = fixture();
+  appendFileSync(config, "\n[core]\n abbrev = 9\n");
+  expect(await buildV14Sync(source, out, revision)).toMatch(/^[a-f0-9]{64}$/);
+});
+
+it("builds a source tree containing an inlined dynamic import", async () => {
+  const { source, out, revision } = fixture("dynamic");
+  expect(await buildV14Sync(source, out, revision)).toMatch(/^[a-f0-9]{64}$/);
+});
+
+it("does not publish a helper with an unresolved external dependency", async () => {
+  const { source, out, revision } = fixture("external");
+  await expect(buildV14Sync(source, out, revision)).rejects.toThrow();
+  expect(existsSync(out)).toBe(false);
 });
 
 it("accepts raw imports whose content matches the pinned tree", async () => {

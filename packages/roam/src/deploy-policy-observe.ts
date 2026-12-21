@@ -87,6 +87,11 @@ export async function observeRestarterPolicy(site:Site,manager:ManagerCommandPor
     const entries=Object.entries(saved).filter(([key,value])=>/resume/i.test(key) && value!=null);
     return {address,session,createdAt,pid,birth,keep:row.keep,resume:entries.length?Object.fromEntries(entries):null};
   });
+  const input=await observeStaticTriggers(site,manager,inventory);
+  check(await proveCoreDirectory(route,probe)===dir);
+  return restarterInventory(manager.uid,{...input,panes});
+}
+export async function observeStaticTriggers(site:Site,manager:ManagerCommandPorts,inventory:ManagerInventoryObservation):Promise<Omit<TriggerInputs,'panes'>>{
   const units=inventory.units.map(unit=>{
     check(/\.(?:plist|service|socket|target|timer|path|mount|automount|slice|scope)$/.test(unit.fragment));
     return {id:unit.id,sha:hash(observedFile(unit.fragment,1048576))};
@@ -98,8 +103,7 @@ export async function observeRestarterPolicy(site:Site,manager:ManagerCommandPor
     if(lstatSync(file,{throwIfNoEntry:false}))shells.push({id:`shell-${name.slice(1).replaceAll('/','-')}`,sha:hash(observedFile(file,1048576))});
   }
   const lines=await cron(manager);
-  check(await proveCoreDirectory(route,probe)===dir);
-  return restarterInventory(manager.uid,{units,shells,cron:lines,panes});
+  return {units,shells,cron:lines};
 }
 
 export async function observeDraft(root:string,machine:string):Promise<DeployMachinePolicy>{

@@ -458,3 +458,23 @@ it.each(['lost intent','reused','restarted','changed switch'])('does not adopt a
   expect((await f.attempt()).check.ok).toBe(false);
   expect(f.changes).toEqual(['t1:false']);
 });
+
+it('keeps a stopped original cold while restoring only the surviving pane after a partial stop',async()=>{
+  const a={address:'t1',createdAt:10,pid:30,birth:'linux:10'},b={address:'t2',createdAt:11,pid:31,birth:'linux:11'};
+  const c={address:'t3',createdAt:12,pid:32,birth:'linux:12'};
+  const epoch={pid:5,birth:'linux:4',startedAt:7000};
+  const bSession='cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+  const panes=[{original:a,session},{original:b,session:bSession}];
+  const writes:string[]=[],synced:string[]=[];
+  const view=[{...a,live:false,holder:false,keep:false},{...b,live:true,holder:true,keep:false},{...c,live:true,holder:true,keep:true}];
+  const switches=terminalSwitches({snapshot:async()=>view,roster:async()=>[b,c].map(h=>({...h,session:h===b?bSession:session,ownerPid:h.pid,ownerBirth:h.birth})),
+    async setKeep(address,keep){writes.push(address);view.find(t=>t.address===address)!.keep=keep;},
+    async sync(address,createdAt,keep){synced.push(`${address}:${createdAt}:${keep}`);}},async()=>epoch);
+  const authorized=(id:string,h:typeof c)=>id===session && h.address===c.address && h.createdAt===c.createdAt;
+  await expect(switches.read(epoch,panes,()=>false)).rejects.toThrow('terminal-drift');
+  expect((await switches.read(epoch,panes,authorized)).map(t=>t.enabled)).toEqual([true,false]);
+  expect(synced).toContain('t1:10:false');expect(synced).toContain('t2:11:false');
+  await switches.set(epoch,panes[1],true);
+  expect((await switches.read(epoch,panes,authorized)).map(t=>t.enabled)).toEqual([true,true]);
+  expect(writes).toEqual(['t2']);expect(view[0].keep).toBe(false);
+});

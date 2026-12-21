@@ -26,7 +26,9 @@ import {privateBytes,privateDirectory,publishEvidence} from './fleet-observe';
 import {withApplyRestoreWorker,withApplyStopWorker,withTrialWorker,type TrialGrant,type TrialWorkerIO,type WorkerTrial} from './deploy-trial-worker';
 import type {MigrationPorts,MigrationState,Pin} from './fleet-migration';
 import {retainedSite,type RetainedSite} from './deploy-site-record';
-import {siteSources,type TriggerIO} from './deploy-site-managers';
+import {siteTriggers} from './deploy-site-triggers';
+import {createDeployManagerPorts} from './maintenance-jobs';
+import {siteSources} from './deploy-site-managers';
 import {siteBootstrap,type ProbeIO} from './deploy-site-bootstrap';
 import {readSiteArtifact,reserveObservation,siteFence} from './deploy-site-fence';
 import {publishSitePin,siteObservations} from './deploy-site-observe';
@@ -39,15 +41,19 @@ export type SiteBindings={
   publishedReadiness?(record:RetainedSite,installAction:string):Promise<SiteReadiness>;
   apply?(record:RetainedSite):NonNullable<TrialWorkerIO['apply']>['phases'];
   ports(site:Site,run:string):MigrationPorts;
-  triggers:TriggerIO;probe:ProbeIO;launch:LaunchIO;
+  probe:ProbeIO;launch:LaunchIO;
   preparation(record:RetainedSite):{preparation:Preparation;pins:TrialWorkerIO['pins']};
   barrier(state:MigrationState):Promise<readonly Pin[]>;
 };
 const encode=(v:unknown)=>Buffer.from(canonicalJson(v));
+function physicalSources(record:RetainedSite){
+  const manager=createDeployManagerPorts(record.site);
+  return siteSources(record,siteTriggers(record,manager),manager);
+}
 async function physicalGrant(local:Site,run:string,expectedHead:string,bindings:SiteBindings,mode:'trial'|'apply'):Promise<{grant:TrialGrant;record:RetainedSite;site:Site;legacy:ReturnType<typeof siteBootstrap>}>{
   const record=await retainedSite(local,run,{expectedHead,ports:bindings.ports(local,run)},'work',mode);
   const {state,current,discovery,approved,raw,ports,scope,sessions:enrolled,writers:authority}=record;
-  const sources=siteSources(record,bindings.triggers),site={...local,[ledgerSources]:sources};
+  const sources=physicalSources(record),site={...local,[ledgerSources]:sources};
   const basis=await preStopScope(record);
   const legacy=siteBootstrap(record,site,sources,basis,bindings.probe);
   const fence=siteFence(site,record,{basis,legacy:legacy.hooks},()=>{
@@ -198,7 +204,7 @@ export function siteHandlers(bindings:SiteBindings):Omit<TrialHandlers,'deliver'
     confirmNoChange,
     async activate(site,q,input){
       const record=await retainedSite(site,q.run,{expectedHead:input.head,ports:bindings.ports(site,q.run)},'work','apply');
-      const target={...site,[ledgerSources]:siteSources(record,bindings.triggers)};
+      const target={...site,[ledgerSources]:physicalSources(record)};
       const from={run:q.run,action:q.action,slot:q.slot};
       const artifact=await activateMigrationShim(record,q,input.root,async(publication,action)=>{
         const request=parseRequest(privateBytes(artifactPath(site,q.run,action,'act','request.json'),65536));

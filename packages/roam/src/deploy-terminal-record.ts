@@ -1,3 +1,4 @@
+import type {CoreEpoch} from './deploy-inhibit';
 import type {DeployPolicy,LaunchPin} from './deploy-ledger-policy';
 import {createHash} from 'node:crypto';
 import {lstatSync,realpathSync} from 'node:fs';
@@ -20,7 +21,7 @@ export type AdmissionPaths=Record<typeof reserved[number],string>;
 export type TerminalDefinition={keep:boolean;argv:string[];cwd:string;restart_env:Values;labels:Values};
 export type TerminalIdentity={session:string;file:string;cwd:string;boot:string;pid:number;birth:string;address:string;created_ms:number};
 type Holder={instance:string;pid:number;birth:string};
-type Capture={owner:TerminalIdentity;record:TerminalDefinition;holder:Holder;pi:string;piSha256:string;router:boolean};
+type Capture={epoch?:CoreEpoch;owner:TerminalIdentity;record:TerminalDefinition;holder:Holder;pi:string;piSha256:string;router:boolean};
 export type TerminalLaunch=Capture & {sha256:string};
 export type LaunchSource={
   get(address:string):Promise<unknown>;
@@ -113,7 +114,7 @@ function checkedEnv(site:Site,owner:TerminalIdentity,record:TerminalDefinition,a
   return {pi,router,piSha256:hash(observedFile(pi,256*1024*1024))};
 }
 export async function readTerminalLaunch(site:Site,route:{coreId:string;socket:string},owner:TerminalIdentity,source:LaunchSource,prior?:Previous,
-    inhibited?:{address:string;createdAt:number;pid:number;birth:string;keep:boolean}):Promise<TerminalLaunch>{
+    inhibited?:{epoch:CoreEpoch;address:string;createdAt:number;pid:number;birth:string;keep:boolean}):Promise<TerminalLaunch>{
   if(inhibited && (inhibited.address!==owner.address || inhibited.createdAt!==owner.created_ms || inhibited.pid!==owner.pid ||
       inhibited.birth!==owner.birth || typeof inhibited.keep!=='boolean'))throw Error('terminal-drift');
   try {
@@ -140,7 +141,7 @@ export async function readTerminalLaunch(site:Site,route:{coreId:string;socket:s
       check(same(added,replay.added) && digest(record)===replay.originalSha256 && digest(original)===replay.launchSha256 &&
         same(record,original.record),'stale');
     }
-    const capture={owner,holder,record,...checkedEnv(site,owner,record,live.env)};
+    const capture={...(inhibited?{epoch:inhibited.epoch}:{}),owner,holder,record,...checkedEnv(site,owner,record,live.env)};
     const again=await source.get(owner.address) as TerminalIdentity & {holder:string};
     check(again.address===raw.address && again.created_ms===raw.created_ms && again.pid===raw.pid && again.holder===raw.holder &&
       same(holder,await source.holder(raw.holder)) && same(definition(raw),definition(again)),'stale');
@@ -167,13 +168,13 @@ export function loadTerminalLaunch(site:Site,run:string,sha256:string,session:st
     {pi:body.pi,router:body.router,piSha256:body.piSha256}),'stale');
   return {...body,sha256};
 }
-export type ReplayRequest=PiSpawnRequest & ({replay:true;keep:boolean}|{replay?:never;keep?:never});
+export type ReplayRequest=PiSpawnRequest & ({replay:true;keep:boolean;epoch?:CoreEpoch}|{replay?:never;keep?:never});
 export function terminalReplay(request:PiSpawnRequest,launch:TerminalLaunch,paths:AdmissionPaths):ReplayRequest {
   const {argv,cwd,restart_env,labels,keep}=launch.record;
   reservedKeys(argv,restart_env);
   check(request.terminal && request.sessionId===launch.owner.session && request.sessionFile===launch.owner.file && request.cwd===cwd &&
     Object.keys(paths).sort().join()===reserved.join() && reserved.every(k=>isAbsolute(paths[k])));
-  return {...request,replay:true,keep,argv,cwd,terminal:{...request.terminal,labels},env:{...restart_env,...paths}};
+  return {...request,replay:true,keep,epoch:launch.epoch,argv,cwd,terminal:{...request.terminal,labels},env:{...restart_env,...paths}};
 }
 export function spentReceipt(site:Site,run:string,action:string,launch:TerminalLaunch,live:unknown):SpentReceipt {
   const record=definition(live),added=stripped(site,run,action,record);

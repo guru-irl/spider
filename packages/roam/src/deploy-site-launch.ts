@@ -23,7 +23,7 @@ import {createManagerJobs} from './maintenance-jobs';
 import {sameJobs} from './maintenance-resume';
 import {observeProcesses} from './deploy-processes';
 import {requireMigrationRestarters,type RestarterInventory} from './deploy-inhibit';
-import {checkLedgerInhibition} from './deploy-ledger-restarters';
+import {checkLedgerInhibition,inhibitLedger} from './deploy-ledger-restarters';
 import {localCheckpoint,readSiteArtifact,reserveObservation} from './deploy-site-fence';
 import type {SiteBootstrap} from './deploy-site-bootstrap';
 import type {RetainedSite} from './deploy-site-record';
@@ -243,6 +243,13 @@ export function launchBindings(record:RetainedSite,site:Site,source:LedgerSource
           const checkpoint=localCheckpoint(site,from,generation);
           requireSite(same(await checkpoint.checkpoint(),recovery.fence),'pause-hold-fence');
           verifyInertTemplate(run,record.manifest,record.approval.manifestSha256,installedBytes(join(record.stage,inertTemplatePath)));
+          if(!lstatSync(artifactPath(site,run,from.action,from.slot,'inhibit.json'),{throwIfNoEntry:false})){
+            // A failed pause has no stop grant. Finish only its journaled prefix
+            // under this verified pre-latch restore before touching the shim.
+            const resumed=await inhibitLedger(site,external,source.route,from);
+            requireMigrationRestarters(resumed.check);
+            requireSite(same(resumed.journal,recovery.journal),'pause-hold-journal');
+          }
           requireMigrationRestarters(await checkLedgerInhibition(site,external,recovery.journal,source.route,reserveObservation(site,from)));
           requireSite(same(await checkpoint.checkpoint(),recovery.fence),'pause-hold-fence');
         }

@@ -3,13 +3,16 @@ import { createHash } from 'node:crypto';
 import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { readAdmission, withDeployAdmission } from './deploy-admission';
-import { createRestarterControl, type InhibitionJournal as Ref, type PinnedCoreRoute, type RestarterCheck, type RestarterPorts, type RestarterRecord } from './deploy-inhibit';
+import { namedRestarterHold, createRestarterControl, type InhibitionJournal as Ref, type PinnedCoreRoute, type RestarterCheck, type RestarterPorts, type RestarterRecord } from './deploy-inhibit';
 import { changeRestarter, observeRestarters, sources } from './deploy-ledger-managers';
 import { artifactPath, canonicalJson, type Site, type Stage } from './deploy-wire';
 import type { ManagerCommandPorts } from './maintenance-jobs';
 
 type At = Stage['manifest']['from'];
 const held: RestarterCheck = { strictness: 'migration', ok: false, reason: 'restarter-unverified' };
+function failure(error:unknown):RestarterCheck {
+  return error instanceof Error && namedRestarterHold(error.message)?{strictness:'migration',ok:false,reason:error.message}:held;
+}
 function check(value: unknown): asserts value {
   if (!value) throw Error('restarter-unverified');
 }
@@ -111,7 +114,7 @@ export async function inhibitLedger(site: Site, prior: Ref, route: PinnedCoreRou
     const result = await control.inhibit(site, prior.artifact, prior.from, at, 'migration');
     const journal = result.journal ? { artifact: result.journal, from: at } : result.check.ok ? await unchanged(site, prior, at) : null;
     return { check: { ...result.check, strictness: 'migration' }, journal };
-  } catch { return { check: held, journal: null }; }
+  } catch (error) { return { check: failure(error), journal: null }; }
 }
 
 export async function checkLedgerInhibition(site: Site, prior: Ref, journal: Ref, route: PinnedCoreRoute, at: At): Promise<RestarterCheck> {
@@ -122,7 +125,7 @@ export async function checkLedgerInhibition(site: Site, prior: Ref, journal: Ref
     requireFile(site, journal.from, 'inhibit.json', { version: 1, run: at.run, generation: fence.generation, prior: prior.artifact.sha256 });
     const control = createRestarterControl(ledgerRestarterPorts(site, route, sources(site).manager));
     return await control.inhibited(site, prior.artifact, prior.from, journal, at, 'migration');
-  } catch { return held; }
+  } catch (error) { return failure(error); }
 }
 
 export async function undoLedgerInhibition(site: Site, prior: Ref, journal: Ref, verified: boolean, terminals: Readonly<Record<string, string>>, at: At): Promise<RestarterCheck> {
@@ -132,5 +135,5 @@ export async function undoLedgerInhibition(site: Site, prior: Ref, journal: Ref,
     const { route, manager } = sources(site);
     const control = createRestarterControl(strictPorts(site, route, manager, { journal, terminals: { ...terminals } }));
     return await control.restoreExternal(site, prior.artifact, prior.from, journal, verified, at, 'migration');
-  } catch { return held; }
+  } catch (error) { return failure(error); }
 }

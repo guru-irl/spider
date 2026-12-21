@@ -14,7 +14,7 @@ import { checkLedgerInhibition, inhibitLedger, ledgerRestarterPorts } from './de
 import { observeLedgerWriters } from './deploy-ledger-writers';
 import { journalApplyFenceProviders, journalFenceProviders, refreshStopPermit, type FencePorts } from './deploy-ledger-pause';
 import { sources } from './deploy-ledger-managers';
-import { createRestarterControl, type PinnedCoreRoute } from './deploy-inhibit';
+import { shellExclusion, createRestarterControl, type RestarterInventory, type PinnedCoreRoute } from './deploy-inhibit';
 import { createHash } from 'node:crypto';
 import { artifactPath, canonicalJson, parseSession, strictFleetJson, type Artifact, type Session, type Request, type Site } from './deploy-wire';
 import { requireApplyFence, requireApplyUnlatched, requireMigrationMode, type MigrationState, type Pin } from './fleet-migration';
@@ -233,7 +233,9 @@ export function productionSiteFence(state:MigrationState,site:Site,route:PinnedC
       const checked=await checkLedgerInhibition(target,prior,journal,core,at);
       if(!checked.ok)return checked;
       const bytes=privateBytes(artifactPath(target,at.run,at.action,at.slot,'inhibited.json'),4096);
-      requireEvidence(bytes.equals(Buffer.from(canonicalJson({version:1,run:at.run,generation:spec.generations[target.machine],prior:prior.artifact.sha256}))));
+      const {inventory}=document(target,prior) as {inventory:RestarterInventory};
+      requireEvidence(bytes.equals(Buffer.from(canonicalJson({version:1,run:at.run,generation:spec.generations[target.machine],
+        prior:prior.artifact.sha256,...shellExclusion(inventory)}))));
       return {...checked,readbackSha256:createHash('sha256').update(bytes).digest('hex')};
     },legacy:io.legacy,
     async cold(target,at){

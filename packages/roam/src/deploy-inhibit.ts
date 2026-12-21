@@ -23,7 +23,8 @@ export type RestarterRecord = {
   enabled:boolean; loaded:boolean; active:boolean; masked:boolean; queued:boolean; recovery:boolean;
   pid:number|null; birth:string|null;
 };
-export type RestarterInventory = {machine:string; boot:string; core:{id:string;socket:string}; owner:{label:string;pid:number;birth:string}|null; unknown:readonly string[]; entries:readonly RestarterRecord[]};
+export type CoreEpoch = {pid:number;birth:string;startedAt:number};
+export type RestarterInventory = {machine:string; boot:string; core:{id:string;socket:string;epoch?:CoreEpoch}; owner:{label:string;pid:number;birth:string}|null; unknown:readonly string[]; entries:readonly RestarterRecord[]};
 export async function callPinnedCore(socket:string, coreId:string, method:"events.subscribe"|"server.status", params:Record<string,unknown>):Promise<unknown> {
   if ((method !== "events.subscribe" && method !== "server.status") || !params || typeof params !== "object" || Array.isArray(params) || Object.keys(params).length !== 0) throw Error("core-unverified");
   return coreRequest(socket,coreId,method,params);
@@ -719,7 +720,9 @@ export type InhibitResult = {check:Check;journal:Artifact|null;strictness:Restar
 export type RestarterCheck = Check & {strictness:RestarterStrictness;warnings?:readonly string[]};
 export type RestarterSnapshot = Artifact & {strictness:RestarterStrictness};
 export function requireMigrationRestarters(result:RestarterCheck|InhibitResult):void {
-  if (result.strictness!=="migration" || ("check" in result ? result.check : result).ok!==true) throw Error("migration-restarters-required");
+  const status="check" in result ? result.check : result;
+  if(!status.ok && namedRestarterHold(status.reason))throw Error(status.reason);
+  if (result.strictness!=="migration" || status.ok!==true) throw Error("migration-restarters-required");
 }
 function strictMode(strict:RestarterStrictness) {
   if (strict!=="compatible" && strict!=="migration") throw Error("invalid-strictness");
@@ -835,9 +838,31 @@ function writeArtifact(site:Site, at:Stage["manifest"]["from"], name:string, dat
   } finally { closeSync(verify); }
   return {name,sha256:createHash("sha256").update(bytes).digest("hex"),bytes:bytes.length};
 }
+function validCore(core:RestarterInventory['core']) {
+  if(exactKeys(core,["id","socket"]))return true;
+  const epoch=core?.epoch;
+  return exactKeys(core,["id","socket","epoch"]) && epoch && exactKeys(epoch,["pid","birth","startedAt"]) &&
+    Number.isSafeInteger(epoch.pid) && epoch.pid>0 && shortText(epoch.birth) && Number.isFinite(epoch.startedAt) && epoch.startedAt>0;
+}
+export function namedRestarterHold(reason:string):boolean {
+  return reason==='herdr-core-restarted' || reason==='terminal-drift';
+}
+function failedObservation(error:unknown):Check {
+  return {ok:false,reason:error instanceof Error && namedRestarterHold(error.message)?error.message:'observe'};
+}
+export function checkCoreEpoch(saved:RestarterInventory['core'],actual:RestarterInventory['core']):void {
+  if(saved.epoch && canonicalJson(saved)!==canonicalJson(actual))throw Error('herdr-core-restarted');
+}
+/** The proof is stable across stops: finished panes must still match the original off switch. */
+export function shellExclusion(inventory:RestarterInventory):{core:RestarterInventory['core'];keepOffSha256:string}{
+  const {core,entries}=inventory;
+  if(!validCore(core) || !core.epoch)throw Error('core-unverified');
+  const panes=entries.filter(r=>r.kind==='terminal').map(({id,session,identity})=>({id,session,identity,keep:false}));
+  return {core,keepOffSha256:createHash('sha256').update(canonicalJson(panes)).digest('hex')};
+}
 function validateInventory(site:Site, run:string, value:RestarterInventory):RestarterInventory {
   if (!exactKeys(value,["machine","boot","core","owner","unknown","entries"]) || !isMachineId(site.machine) || value.machine !== site.machine || !shortText(value.boot) ||
-      !exactKeys(value.core,["id","socket"]) || !shortText(value.core.id) || !isAbsolute(value.core.socket) || resolve(value.core.socket) !== value.core.socket ||
+      !validCore(value.core) || !shortText(value.core.id) || !isAbsolute(value.core.socket) || resolve(value.core.socket) !== value.core.socket ||
       !Array.isArray(value.unknown) || value.unknown.length > 1024 || value.unknown.some(item => typeof item !== "string" || !/^[a-z0-9][a-z0-9-]{0,127}$/.test(item)) || new Set(value.unknown).size !== value.unknown.length ||
       !Array.isArray(value.entries) || value.entries.length > 2048) throw Error("restarter-unverified");
   if (value.owner && (!exactKeys(value.owner,["label","pid","birth"]) || site.role !== "hub" || value.owner.label !== `com.spider.deploy.${run}` || !Number.isSafeInteger(value.owner.pid) || value.owner.pid < 1 || !shortText(value.owner.birth))) throw Error("restarter-unverified");
@@ -912,6 +937,37 @@ function ownerEntry(inventory:RestarterInventory, row:RestarterRecord):boolean {
 function safeInhibited(row:RestarterRecord):boolean {
   return !row.enabled && !row.recovery && !row.queued && (row.kind !== "timer" || !row.active);
 }
+/** Reopen only a prefix of authenticated terminal writes under the original
+ * closed generation. Do not repeat a lost write or infer another switch. */
+function interruptedKeep(site:Site,at:Location,generation:number,prior:InhibitionJournal,
+    saved:RestarterInventory,current:RestarterInventory):Artifact {
+  const {run}=at;
+  const file=(name:string)=>artifactPath(site,run,at.action,at.slot,name);
+  const exists=(name:string)=>!!lstatSync(file(name),{throwIfNoEntry:false});
+  const verify=(name:string,value:unknown)=>{
+    const bytes=privateJsonBytes(file(name),1048576);
+    if(!bytes.equals(Buffer.from(canonicalJson(value))))throw Error('journal-invalid');
+    return {name,bytes:bytes.length,sha256:createHash('sha256').update(bytes).digest('hex')};
+  };
+  if(!saved.core.epoch || at.slot!=='act' || exists('inhibit.json') || exists('ledger-permit.json') || exists('claim.json'))throw Error('journal-invalid');
+  const journal=verify('journal.json',{version:1,source:at,prior,generation});
+  const expected=structuredClone(saved),completed:{index:number;id:string}[]=[];
+  for(const [index,row] of expected.entries.entries()){
+    if(!row.enabled)continue;
+    if(row.kind!=='terminal' || !row.owned || !row.session || !row.id.startsWith('keep:') || current.entries[index]?.enabled!==false)break;
+    verify(`inhibit-${index}.json`,{version:1,run,generation,id:row.id,definition:row.definition});
+    row.enabled=row.recovery=false;
+    completed.push({index,id:row.id});
+  }
+  if(!completed.length || canonicalJson(expected)!==canonicalJson(current))throw Error('journal-invalid');
+  for(const {index,id} of completed){
+    const name=`inhibited-${index}.json`,receipt={version:1,run,generation,id};
+    if(exists(name))verify(name,receipt);
+    else if(index===completed.at(-1)?.index)writeArtifact(site,at,name,receipt);
+    else throw Error('journal-invalid');
+  }
+  return journal;
+}
 function migrationControl(ports:RestarterPorts): {
   restarters(site:Site, at:Stage["manifest"]["from"]):Promise<Artifact>;
   inhibit(site:Site, prior:Artifact, from:Stage["manifest"]["from"], at:Stage["manifest"]["from"]):Promise<Omit<InhibitResult,"strictness">>;
@@ -935,7 +991,8 @@ function migrationControl(ports:RestarterPorts): {
         const saved = readArtifact(site,from,ref);
         if (saved.unknown.length) return result({ok:false,reason:"restarter-unknown"});
         let current = validateInventory(site,from.run,await ports.inventory(site,from.run));
-        if (canonicalJson(saved) !== canonicalJson(current) || saved.entries.some(row => row.queued)) return result({ok:false,reason:"restarter-drift"});
+        checkCoreEpoch(saved.core,current.core);
+        if (saved.entries.some(row => row.queued)) return result({ok:false,reason:"restarter-drift"});
         const initial = await readAdmission(site.root);
         if (initial.state !== "valid" || initial.mode !== "closed" || initial.run !== from.run) return result({ok:false,reason:"not-authorized"});
         const held = saved.entries.filter(row => row.kind === "terminal" && !row.owned).map(row => row.id);
@@ -945,6 +1002,15 @@ function migrationControl(ports:RestarterPorts): {
         }
         const generation = initial.generation;
         let intent:Artifact|null = null;
+        if(canonicalJson(saved)!==canonicalJson(current)){
+          if(!saved.core.epoch)return result({ok:false,reason:'restarter-drift'});
+          intent=await withDeployAdmission(site.root,async()=>{
+            const fresh=validateInventory(site,from.run,await ports.inventory(site,from.run));
+            if(canonicalJson(current)!==canonicalJson(fresh) || canonicalJson(initial)!==canonicalJson(await readAdmission(site.root)))throw Error('restarter-drift');
+            return interruptedKeep(site,at,generation,{artifact:ref,from},saved,fresh);
+          });
+          journal=intent;
+        }
         for (const [index,row] of saved.entries.entries()) {
           const before = current.entries[index];
           if (ownerEntry(saved,row) || safeInhibited(before)) continue;
@@ -973,7 +1039,7 @@ function migrationControl(ports:RestarterPorts): {
         if (current.entries.some(row => !ownerEntry(saved,row) && !safeInhibited(row))) return result({ok:false,reason:"restarter-drift"});
         writeArtifact(site,at,"inhibit.json",{version:1,run:from.run,generation,prior:ref.sha256});
         return result({ok:true});
-      } catch { return result({ok:false,reason:"observe"}); }
+      } catch (error) { return result(failedObservation(error)); }
     },
     async inhibited(site,ref,from,journal,at) {
       try {
@@ -982,12 +1048,14 @@ function migrationControl(ports:RestarterPorts): {
         if (saved.unknown.length) return {ok:false,reason:"restarter-unknown"};
         if (fence.state !== "valid" || fence.mode !== "closed" || fence.run !== from.run || generation !== null && fence.generation !== generation) return {ok:false,reason:"not-authorized"};
         const current = validateInventory(site,from.run,await ports.inventory(site,from.run));
+        checkCoreEpoch(saved.core,current.core);
         if (!sameScope(saved,current) || current.entries.some(row => !ownerEntry(saved,row) && !safeInhibited(row))) return {ok:false,reason:"restarter-drift"};
         const after = await readAdmission(site.root);
         if (after.state !== "valid" || after.mode !== "closed" || after.run !== from.run || after.generation !== fence.generation) return {ok:false,reason:"not-authorized"};
-        writeArtifact(site,at,"inhibited.json",{version:1,run:from.run,generation:fence.generation,prior:ref.sha256});
+        writeArtifact(site,at,"inhibited.json",{version:1,run:from.run,generation:fence.generation,prior:ref.sha256,
+          ...(current.core.epoch?shellExclusion(current):{})});
         return {ok:true};
-      } catch { return {ok:false,reason:"observe"}; }
+      } catch (error) { return failedObservation(error); }
     },
     async restoreExternal(site,ref,from,journal,verified,at,phase) {
       try {
@@ -1013,6 +1081,7 @@ function migrationControl(ports:RestarterPorts): {
           return permit.definitionSha256 === definitionSha256 && row.identity === `${permit.mode}:${definitionSha256}`;
         };
         let current = validateInventory(site,from.run,await ports.inventory(site,from.run));
+        checkCoreEpoch(saved.core,current.core);
         if (!sameScope(saved,current) || saved.entries.some(row => row.queued) || current.entries.some(row => row.queued)) return {ok:false,reason:"restarter-drift"};
         if (phase && initial.mode!==(phase==="services"?"services":"normal")) return {ok:false,reason:"not-authorized"};
         const ordered = saved.entries.map((row,index) => ({row,index})).sort((a,b) => Number(b.row.kind === "service" && b.row.active) - Number(a.row.kind === "service" && a.row.active));
@@ -1051,7 +1120,7 @@ function migrationControl(ports:RestarterPorts): {
         if (!await validFence()) return {ok:false,reason:"not-authorized"};
         writeArtifact(site,at,"restore.json",{version:1,run:from.run,generation,prior:ref.sha256});
         return {ok:true};
-      } catch { return {ok:false,reason:"observe"}; }
+      } catch (error) { return failedObservation(error); }
     },
   };
 }

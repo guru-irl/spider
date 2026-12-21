@@ -1,7 +1,7 @@
 import {createHash} from 'node:crypto';
 import {lstatSync} from 'node:fs';
 import {readAdmission,readServicePermit,withDeployAdmission} from './deploy-admission';
-import {readRestarterInventory,type InhibitionJournal as Ref} from './deploy-inhibit';
+import {checkCoreEpoch,readRestarterInventory,type InhibitionJournal as Ref} from './deploy-inhibit';
 import {serviceMode} from './deploy-inhibit-managers';
 import {observeRestarters,sources} from './deploy-ledger-managers';
 import {artifactPath,canonicalJson,strictFleetJson,type Site} from './deploy-wire';
@@ -56,6 +56,7 @@ export function managerTransition(site:Site,prior:Ref,at:At,generation:number):{
   }
   async function observe(restoring=false){
     const {job,inventory,frame}=await observeRestarters(site,run,route,manager,undefined,restoring?'restore':'pause');
+    checkCoreEpoch(saved.core,inventory.core);
     check(job.id===row.label && job.sha===sha && !job.masked && frame.boot===saved.boot);
     const expected={...saved,entries:saved.entries.map(e=>({...e,enabled:e===row && job.active,recovery:e===row && job.active}))};
     const actual={...inventory,entries:[...inventory.entries].sort((a,b)=>a.id<b.id?-1:a.id>b.id?1:0)};

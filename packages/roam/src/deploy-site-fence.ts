@@ -72,9 +72,9 @@ export function siteFence(site:Site,record:RetainedSite,
       const {inputs:{external}}=readMigrationRoster(state,site);
       const saved=readRestarterInventory(site,external.from,external.artifact);
       const panes=saved.entries.filter(t=>t.kind==='terminal' && t.session===identity.session);
-      requireSite(panes.length===1 && panes[0].label===identity.address && saved.core.id===route.coreId && saved.core.socket===route.socket,'terminal-drift');
+      requireSite(saved.core.epoch && panes.length===1 && panes[0].label===identity.address && saved.core.id===route.coreId && saved.core.socket===route.socket,'terminal-drift');
       const {original}=strictFleetJson(Buffer.from(panes[0].definition)) as {original:{address:string;createdAt:number;pid:number;birth:string}};
-      const launch=await readTerminalLaunch(site,route,identity,terminalSource(site,route),prior,{...original,keep:panes[0].enabled});
+      const launch=await readTerminalLaunch(site,route,identity,terminalSource(site,route),prior,{...original,epoch:saved.core.epoch,keep:panes[0].enabled});
       const approved=record.snapshot.launches?.filter(pin=>pin.session===identity.session);
       requireSite(approved?.length===1 && canonicalJson(approved[0])===canonicalJson(launchPin(launch)),'launch-stale');
       await current();

@@ -10,6 +10,7 @@ import {stoppedTranscript} from './deploy-roster';
 import {captureLegacyShim} from './deploy-legacy-shim';
 import {approvedWrapper} from './deploy-site-wrapper';
 import {observeLedgerWriters,writerIO} from './deploy-ledger-writers';
+import {checkCoreEpoch} from './deploy-inhibit';
 import {observeRestarters,type LedgerSources} from './deploy-ledger-managers';
 import {journalWriterEnrollment,readMigrationRoster} from './deploy-ledger-site-evidence';
 import {recoveryRoster} from './deploy-recovery-roster';
@@ -202,9 +203,11 @@ export function siteObservations(record:RetainedSite,site:Site,basis:PreStopScop
     const terminals=Object.fromEntries(rows.filter(row=>census.rows.some(r=>r.presence.sessionId===row.home.sessionId)).map(s=>[prior.roster.sessions.find(o=>o.home.sessionId===s.home.sessionId)!.terminal,s.terminal]));
     const current=await observeRestarters(site,run,sources.route,sources.manager,terminals);
     const old=strictFleetJson(readSiteArtifact(site,prior.inputs.external)) as {inventory:RestarterInventory};
+    checkCoreEpoch(old.inventory.core,current.inventory.core);
+    const replayed=new Set(adopted.map(s=>s.home.sessionId));
     requireSite(!current.inventory.unknown.length && current.inventory.boot===boot && same(current.inventory.core,old.inventory.core) &&
       current.inventory.entries.length===old.inventory.entries.length && old.inventory.entries.every(r=>current.inventory.entries.some(t=>
-      t.id===r.id && t.identity===r.identity && !t.queued && t.enabled===(mode==='normal'||r.kind==='service'?r.enabled:false))),'trigger-drift');
+      t.id===r.id && t.identity===r.identity && !t.queued && t.enabled===(mode==='normal'||r.kind==='service'||r.kind==='terminal' && r.session && replayed.has(r.session)?r.enabled:false))),'trigger-drift');
     return census;
   }
   async function migration(root:Root,q:Request,preparing=false){

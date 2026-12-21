@@ -783,7 +783,7 @@ it.each(['shim','keep'])('restores a trial after a failed pause %s readback, wit
     {out(){},err(){}},new Map([['pause',fence.pause]])));
   expect(code).toBe(jobExit.failed);
   expect(parseReceipt(readFileSync(artifactPath(site,run,pause.action,'act','receipt.json'))).outcome).toBe('failed');
-  expect(one.state.legacy).toBe(true);
+  expect(one.state.legacy).toBe(fault==='shim');
   const evidence=JSON.parse(readFileSync(artifactPath(one.site,run,pause.action,'act','pause-hold.json'),'utf8'));
   expect(evidence.request).toBe(digest(encodeRequest(pause).toString()));
   expect(evidence.fence.generation).toBe(spec.generations[one.machine]);

@@ -463,7 +463,6 @@ async function open(p: FencePorts, site: Site, q: Request, step: 'pause' | 'stop
     const inertSha256=inertDigest(q.run);
     const { check, journal } = await p.inhibit(site, external, b.route, at);
     if (journal) await b.journal(journal);
-    requireMigrationRestarters(check);
     requireProof(journal && same(journal.from, at));
     async function exclusion():Promise<PauseLoaderExclusion>{
       const read=await b.readback(at);
@@ -477,6 +476,7 @@ async function open(p: FencePorts, site: Site, q: Request, step: 'pause' | 'stop
     }
     let pauseLoaderExclusion:PauseLoaderExclusion,shim:Ref;
     try {
+      requireMigrationRestarters(check);
       pauseLoaderExclusion=await exclusion();
       const beforeWrite=async()=>requireProof(same(pauseLoaderExclusion,await exclusion()));
       shim={artifact:await p.legacy.fence(site,legacy,beforeWrite),from:{run:q.run,action:legacy.action,slot:'act'}};

@@ -33,7 +33,7 @@ import { inspectSessionSync } from './session-file';
 export async function deployCoreRun(pin: { socket:string; coreId:string }, request:ReplayRequest): Promise<{terminal:string}> {
   const {socket,coreId} = pin, terminal = request.terminal, file = request.env.SPIDER_DEPLOY_LAUNCH_FILE;
   if (!isAbsolute(socket) || resolve(socket) !== socket || realpathSync(socket) !== socket || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$/.test(coreId) ||
-      request.replay && typeof request.keep!=='boolean' || !terminal || !terminal.background || !terminal.noNotify || !terminal.outliveParent || terminal.parent !== null ||
+      request.replay && (typeof request.keep!=='boolean' || !request.epoch) || !terminal || !terminal.background || !terminal.noNotify || !terminal.outliveParent || terminal.parent !== null ||
       !file || !isAbsolute(file) || resolve(file) !== file || !isAbsolute(request.cwd) || resolve(request.cwd) !== request.cwd ||
       !request.argv.length || request.argv.some(arg => typeof arg !== 'string' || /[\u0000-\u001f\u007f]/.test(arg))) throw Error('launch-unverified');
   const parent = lstatSync(dirname(socket)), before = lstatSync(socket);
@@ -77,10 +77,26 @@ export async function deployCoreRun(pin: { socket:string; coreId:string }, reque
           if (!reply || reply.jsonrpc !== '2.0' || reply.id !== stage+1 || Object.hasOwn(reply,'error') || !Object.hasOwn(reply,'result')) return finish(Error('launch-pending'));
           if (stage === 0) {
             const hello = reply.result as {generation?:unknown;framed?:unknown;core?:{id?:unknown};methods?:unknown};
+            if (request.replay && hello?.core?.id!==coreId) return finish(Error('herdr-core-restarted'));
             if (!hello || hello.generation !== 1 || hello.framed !== false || hello.core?.id !== coreId || !Array.isArray(hello.methods) ||
                 !hello.methods.includes('terminal.run') || !sameSocket() || !checkFile()) return finish(Error('launch-pending'));
-            stage = 1;
-            connection.write(JSON.stringify({jsonrpc:'2.0',id:2,method:'terminal.run',params:{argv:request.argv,cwd:request.cwd,
+            if(request.replay){
+              if(!hello.methods.includes('server.status'))return finish(Error('core-epoch-unavailable'));
+              stage=1;
+              connection.write(JSON.stringify({jsonrpc:'2.0',id:2,method:'server.status',params:{}})+'\n');
+              continue;
+            }
+          }
+          if(stage===(request.replay?1:0)){
+            // Check the process serving this very connection, after hello and
+            // immediately before dispatch. A socket path or core ID can survive a restart.
+            if(request.replay){
+              const status=reply.result as {core?:{id?:unknown};pid?:number},epoch=request.epoch;
+              if(!epoch || status?.core?.id!==coreId || status.pid!==epoch.pid || processStartTime(epoch.pid)!==epoch.birth ||
+                  !sameSocket() || !checkFile())return finish(Error('herdr-core-restarted'));
+            }
+            stage++;
+            connection.write(JSON.stringify({jsonrpc:'2.0',id:stage+1,method:'terminal.run',params:{argv:request.argv,cwd:request.cwd,
               env:request.replay?request.env:{SPIDER_DEPLOY_LAUNCH_FILE:file},labels:terminal.labels,no_parent:true,no_notify:true,outlive_parent:true,keep:request.replay?request.keep:false}}) + '\n');
           } else {
             const address = (reply.result as {address?:unknown})?.address;

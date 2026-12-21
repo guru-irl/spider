@@ -11,7 +11,7 @@ import {requireSite,serviceIO,verifyServiceProcess} from './deploy-site-physical
 
 /** The enrolled core owns its holder lock and the site-specific recovery switches. */
 export type TriggerIO=Pick<LedgerSources,'setKeep'|'setTrigger'> & {
-  sample(route:LedgerSources['route'],run:string):Promise<Pick<LedgerObservation,'core'|'triggers'|'coverage'|'owner'|'boot'|'expected'>>;
+  sample(route:LedgerSources['route'],run:string):Promise<Pick<LedgerObservation,'core'|'epoch'|'triggers'|'coverage'|'owner'|'boot'|'expected'>>;
 };
 export function siteSources(record:RetainedSite,triggers:TriggerIO,manager:ManagerCommandPorts=createDeployManagerPorts(record.site)):LedgerSources {
   const {site,run,managers:enrolled,snapshot,approved}=record,route=enrolled.route;

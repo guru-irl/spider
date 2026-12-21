@@ -5,7 +5,7 @@ import {ledgerPlatform} from './deploy-ledger-descriptors';
 import {deployExecutable,parseWriterTable} from './deploy-ledger-writers';
 import {startedWorker} from './deploy-started-worker';
 import {checkLedgerInhibition} from './deploy-ledger-restarters';
-import {requireMigrationRestarters} from './deploy-inhibit';
+import {readRestarterInventory,shellExclusion,requireMigrationRestarters} from './deploy-inhibit';
 import {reserveObservation} from './deploy-site-fence';
 import {sha} from './deploy-site-physical';
 import type {RetainedSite} from './deploy-site-record';
@@ -86,7 +86,8 @@ export async function loaderExclusion(record:RetainedSite,site:Site,at:Stage['ma
       const read=reserveObservation(site,at);
       requireMigrationRestarters(await checkLedgerInhibition(site,prior,journal,input.route,read));
       const data=privateBytes(artifactPath(site,run,read.action,read.slot,'inhibited.json'),4096);
-      check(data.equals(Buffer.from(canonicalJson({version:1,run,generation,prior:prior.artifact.sha256}))));
+      const saved=readRestarterInventory(site,prior.from,prior.artifact);
+      check(data.equals(Buffer.from(canonicalJson({version:1,run,generation,prior:prior.artifact.sha256,...shellExclusion(saved)}))));
       return sha(data);
     },
   });

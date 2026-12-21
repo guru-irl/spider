@@ -1,3 +1,5 @@
+import type {MigrationState,Pin} from './fleet-migration';
+import {privateBytes,publishEvidence} from './fleet-observe';
 import type { At, Cold } from './deploy-migration';
 export type { Cold } from './deploy-migration';
 import type { Inventory } from './deploy-ledger-sources';
@@ -13,8 +15,8 @@ import { parseSourceList } from "./ledger-upgrade-inventory";
 import { assertNotPlantable } from "./preflight-launch";
 import { artifactPath, canonicalJson, strictFleetJson, type Artifact, type Site } from "./deploy-wire";
 
-// This synthetic port requires an immutable pin and must not recreate a lost pin.
-// Production needs separate hub-initiated publication and readback actions.
+// The local digest is sealed before manifest publication. The hub independently
+// publishes the complete set and reads every candidate back on its source.
 export type BackupPorts = { cold: Cold; pin(site: Site, generation: "A" | "B", digest: Digest): Promise<Digest> };
 
 type Stamp = ReturnType<typeof stamp>;
@@ -292,6 +294,11 @@ async function capture(site: Site, inventory: Inventory, generation: "A" | "B", 
   return artifact;
 }
 
+export function backupSources(site:Site,pin:InhibitionJournal):string[]{
+  const {stores,roots}=readManifest(site,pin);
+  return [...new Set([...stores,...roots])];
+}
+
 export async function verifyBackupSet(site: Site, pin: InhibitionJournal, untouched: readonly string[], p: BackupPorts, at: At): Promise<void> {
   try { await verify(site, pin, untouched, p, at); }
   catch { throw Error("backup-held"); }
@@ -331,4 +338,50 @@ async function verify(site: Site, pin: InhibitionJournal, untouched: readonly st
   await quiet(site, at, p);
   checkUntouched();
   readRows(site, pin.from, m.files);
+}
+
+
+export function candidatePorts(site:Site,from:At,generation:'A'|'B',cold:Cold,phase:'capture'|'readback'):BackupPorts {
+  check(from.slot==='act');
+  const path=artifactPath(site,from.run,from.action,from.slot,'backup-pin.json');
+  return {cold,async pin(target,which,sha256){
+    check(canonicalJson(target)===canonicalJson(site) && which===generation && hex(sha256));
+    const bytes=Buffer.from(canonicalJson({machine:site.machine,from,generation,sha256}));
+    if(phase==='capture')publishEvidence(path,bytes);
+    const saved=privateBytes(path,4096);
+    check(saved.equals(bytes));
+    return (strictFleetJson(saved) as {sha256:string}).sha256;
+  }};
+}
+
+/** Local refs are transfer destinations. Only the original action and machine
+ * can identify a backup set; never derive them from a copied manifest. */
+export function backupIndex(site:Site,state:MigrationState,parent:string,generation:'A'|'B',input:unknown):{
+  version:1;run:string;generation:'A'|'B';parent:string;backups:Pin[];
+}{
+  const {run,hub,machines}=state.spec,verb=generation==='A'?'db:backup-a':'db:backup-b';
+  check(site.machine===hub && site.role==='hub' && machines.length===8 && new Set(machines).size===8 &&
+    exact(input,['version','generation','backups']) && input.version===1 && input.generation===generation && Array.isArray(input.backups));
+  const local=input.backups as Pin[];
+  check(local.length===machines.length);
+  const backups=machines.map(machine=>{
+    const children=state.children.filter(c=>c.verb===verb && c.target===machine && c.parent===parent);
+    const child=children[0],result=child?.result;
+    check(children.length===1 && result?.outcome==='success' && result.pin.machine===machine);
+    const original=result.pin,{from,artifact}=original.ref;
+    check(from.run===run && from.action===child.action && from.slot==='act' && artifact.name==='backup.json' && artifact.bytes<=MANIFEST_LIMIT);
+    let ref=original.ref;
+    if(machine!==hub){
+      const transfers=state.transfers.filter(t=>t.kind==='transfer' && t.parent===parent && t.pin.machine===hub && canonicalJson(t.source)===canonicalJson(original));
+      check(transfers.length===1);ref=transfers[0].pin.ref;
+      check(ref.from.run===run && ref.from.slot==='in' && canonicalJson(ref.artifact)===canonicalJson(artifact));
+    }
+    check(local.filter(p=>canonicalJson(p)===canonicalJson({machine,ref})).length===1);
+    const bytes=privateBytes(artifactPath(site,run,ref.from.action,ref.from.slot,artifact.name),MANIFEST_LIMIT);
+    check(bytes.length===artifact.bytes && hash(bytes)===artifact.sha256);
+    const manifest=parseManifest(bytes,{...site,machine},from);
+    check(manifest.generation===generation && manifest.versions.every(r=>r.version!==null));
+    return original;
+  });
+  return {version:1,generation,run,parent,backups};
 }

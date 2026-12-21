@@ -18,7 +18,8 @@ import {lstatSync} from 'node:fs';
 import {ledgerSources} from './deploy-ledger-managers';
 import {preStopScope} from './deploy-trial-authority';
 import {journalWriterEnrollment,productionSiteFence,readApplyRoster,readTrialRoster,revokeSitePermits} from './deploy-ledger-site-evidence';
-import {verifiedSyncCopies,verifyBackupSet} from './deploy-ledger-backup';
+import {siteBackups} from './deploy-site-backup';
+import {backupSources,verifiedSyncCopies,verifyBackupSet} from './deploy-ledger-backup';
 import {requireMigrationQuiet} from './deploy-roster';
 import {requireMigrationRestarters} from './deploy-inhibit';
 import {actionId,artifactPath,canonicalJson,parseRequest,strictFleetJson,type Site} from './deploy-wire';
@@ -36,13 +37,13 @@ import {launchBindings,type LaunchIO} from './deploy-site-launch';
 import {requireSite,sha} from './deploy-site-physical';
 import type {TrialHandlers,TrialRequest,TrialInputs} from './deploy-wire';
 
-type Preparation=Omit<TrialWorkerIO['preparation'],'approvedScope'|'cold'|'readInventory'|'settlement'|'retirementProof'|'syncAction'|'streams'>;
+type Preparation=Omit<TrialWorkerIO['preparation'],'approvedScope'|'cold'|'readInventory'|'settlement'|'retirementProof'|'syncAction'|'streams'|'backup'|'backupResult'|'backupPorts'|'verify'>;
 export type SiteBindings={
   publishedReadiness?(record:RetainedSite,installAction:string):Promise<SiteReadiness>;
   apply?(record:RetainedSite):NonNullable<TrialWorkerIO['apply']>['phases'];
   ports(site:Site,run:string,head:string):MigrationPorts;
   probe:ProbeIO;launch:LaunchIO;
-  preparation(record:RetainedSite):{preparation:Preparation;pins:TrialWorkerIO['pins']};
+  preparation(record:RetainedSite):{preparation:Preparation};
   barrier(state:MigrationState):Promise<readonly Pin[]>;
 };
 const encode=(v:unknown)=>Buffer.from(canonicalJson(v));
@@ -50,7 +51,7 @@ function physicalSources(record:RetainedSite){
   const manager=createDeployManagerPorts(record.site);
   return siteSources(record,siteTriggers(record,manager),manager);
 }
-async function physicalGrant(local:Site,run:string,expectedHead:string,bindings:SiteBindings,mode:'trial'|'apply'):Promise<{grant:TrialGrant;record:RetainedSite;site:Site;legacy:ReturnType<typeof siteBootstrap>}>{
+async function physicalGrant(local:Site,run:string,expectedHead:string,bindings:SiteBindings,mode:'trial'|'apply'):Promise<{grant:TrialGrant;record:RetainedSite;site:Site;sample:TrialWorkerIO['preparation']['cold'];legacy:ReturnType<typeof siteBootstrap>}>{
   const record=await retainedSite(local,run,{expectedHead,ports:bindings.ports(local,run,expectedHead)},'work',mode);
   const {state,current,discovery,approved,raw,ports,scope,sessions:enrolled,writers:authority}=record;
   const sources=physicalSources(record),site={...local,[ledgerSources]:sources};
@@ -74,21 +75,24 @@ async function physicalGrant(local:Site,run:string,expectedHead:string,bindings:
     return parseRequest(encode({...pause,action,parent,ordinal:0,inputsSha256:sha(bytes)}));
   },bindings.barrier,mode);
   const enrollment=journalWriterEnrollment(discovery.roots,authority,mode);
-  const cold:TrialWorkerIO['preparation']['cold']=async (_,at)=>{
+  const sample:TrialWorkerIO['preparation']['cold']=async (_,at)=>{
     await current();
     const proof=await productionSiteFence(state,site,sources.route,{...fence,enrollment},mode).cold(site,at);
     requireSite(proof?.census?.writers && proof.restarters,'cold-read-missing');
     requireMigrationQuiet(proof.census);requireMigrationRestarters(proof.restarters);
     await current();return proof;
   };
-  const {preparation,pins}=bindings.preparation(record);
+  // Nested preparation checks cannot reuse the caller's exclusive evidence slot.
+  const cold:typeof sample=(target,at)=>sample(target,reserveObservation(site,at));
+  const {preparation}=bindings.preparation(record);
+  const {local:backups,pins}=siteBackups(record,cold);
   const observations=siteObservations(record,site,basis,sources,legacy);
   const launch=launchBindings(record,site,sources,legacy,bindings.launch,observations);
   const apply=approved.cut.mode==='apply'?{phases:bindings.apply?.(record),document:record.document}:undefined;
   if (apply && !apply.phases) throw Error('apply-site-phases-missing');
   const grant:TrialGrant={approved,raw,ports,io:{apply:apply?.phases?{phases:apply.phases,document:record.document}:undefined,sources,scope,current,roots:discovery.roots,authority,fence,inspect:legacy.inspect,enrolled,
     completeStage:q=>legacy.hooks.preflight(site,legacy.release,{run,action:q.action,slot:'act'}),
-    preparation:{...preparation,...sitePreparation(record,cold),cold,
+    preparation:{...preparation,...sitePreparation(record,cold),...backups,cold,
       async streams(target,inventory,at){
         requireSite(target.machine===site.machine && at.run===run && at.slot==='act','streams-target');
         const grant=await legacy.provision();
@@ -105,9 +109,9 @@ async function physicalGrant(local:Site,run:string,expectedHead:string,bindings:
         const rows=runPinnedSync(grant,evidence,output);
         await current();
         return publishSitePin(site,{run,action:q.action,slot:'act'},'sync.json',encode(rows)).ref.artifact;
-      },backupPorts:{...preparation.backupPorts,cold},approvedScope:async()=>{await current();return structuredClone({...discovery,disposablePrefixes:scope.retire?.[site.machine]?.disposablePrefixes ?? []});}},pins,
+      },approvedScope:async()=>{await current();return structuredClone({...discovery,disposablePrefixes:scope.retire?.[site.machine]?.disposablePrefixes ?? []});}},pins,
     ...launch,observe:observations.observe,readFresh:observations.readFresh}};
-  return {grant,record,site,legacy};
+  return {grant,record,site,sample,legacy};
 }
 export function physicalTrialGrant(local:Site,run:string,expectedHead:string,bindings:SiteBindings):ReturnType<typeof physicalGrant> {
   return physicalGrant(local,run,expectedHead,bindings,'trial');
@@ -158,7 +162,7 @@ async function refresh(ctx:Awaited<ReturnType<typeof physicalTrialGrant>>,worker
     requireSite(pin.machine===machine && pin.ref.from.run===run && producer,'backup-origin');
     readSiteArtifact(site,pin.ref);
     const p=grant.io.preparation;
-    await verifyBackupSet(site,pin.ref,record.document<string[]>('untouched'),p.backupPorts,at);
+    await verifyBackupSet(site,pin.ref,backupSources(site,pin.ref),p.backupPorts,at);
     if(producer.verb==='db:backup-a'){
       const grant=await legacy.provision(),copies=verifiedSyncCopies(site,pin.ref);
       checkPinnedHandler(grant,copies.journal);
@@ -169,7 +173,7 @@ async function refresh(ctx:Awaited<ReturnType<typeof physicalTrialGrant>>,worker
   }
   const target=state.targets.find(t=>t.target===machine),last=target?.history.at(-1);
   requireSite(last?.intent.action===action && last.result?.kind==='success' && (last.intent.step==='stop'||last.intent.step==='pause' && !record.sessions.length),'cold-origin');
-  const first=await grant.io.preparation.cold(site,at),act={run,action,slot:'act'};
+  const first=await ctx.sample(site,at),act={run,action,slot:'act'};
   const name='ledger-cold.json';
   if(!lstatSync(artifactPath(site,run,action,'act',name),{throwIfNoEntry:false})){
     requireSite(!record.sessions.length && last.intent.step==='pause','cold-pin-missing');

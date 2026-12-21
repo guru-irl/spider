@@ -367,6 +367,7 @@ it('pins the candidate once, verifies it after worker restart and never recreate
 
 it.each(['A','B'] as const)('checks all eight original %s manifests and the exact transferred bytes before hub publication',async generation=>{
   const f=fixture(),from=f.action('a'),parent='9'.repeat(64),hub=f.site.machine;
+  f.site.role='hub';
   const db=new Database(f.file);db.exec('CREATE TABLE items(id INTEGER)');db.close();
   const artifact=await backup(f.site,f.inventory,generation,f.p,from);
   const base=manifest(f.site,from,artifact);

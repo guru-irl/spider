@@ -585,6 +585,13 @@ test('apply accepts only the completed trial owner for keep and recovery',ctx=>{
   expect(()=>snapshot.checkObservedPolicy(facts,config,stage.node,bound,[{saved:{...saved,createdAt:999},owner}])).toThrow('snapshot-restarters');
 });
 
+test('the hub reports unstable writer capture from the saved snapshot hold',async ctx=>{
+  const f=fixture(ctx);
+  vi.mocked(writerEnrollment.captureWriters).mockRejectedValueOnce(Error('writer-capture-unstable'));
+  await expect(f.start()).rejects.toThrow('writer-capture-unstable');
+  await expect(f.settle()).rejects.toThrow('writer-capture-unstable');
+});
+
 test('an unlisted trigger stops snapshot enrollment before installed inspection',async ctx=>{
   const f=fixture(ctx),restarters=idleRestarters();
   restarters.channels.timer.push({id:'unlisted.timer',owner:501,action:'inhibit',definitionSha256:sha});

@@ -1,8 +1,9 @@
 import { withPiEvents, hostUnitPorts } from './fixtures/pi-events';
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { RunStore, registerShared, setSink, detachShared, getShared, resetSharedRegistryForTests, type SharedHandle } from "@spider/subagents";
+import { bus, openDbAt, openGlobal, resolveProject } from "@spider/db-core";
 import { clearActions } from "../dispatch";
 import { openSessionRunDb } from "../session-run-db";
 import spiderExtension from "../extension";
@@ -41,6 +42,42 @@ afterEach(async () => {
   rmSync(scratch, { recursive: true, force: true });
 });
 const tick = async () => { for (let i = 0; i < 5; i++) await new Promise(r => setTimeout(r, 0)); };
+
+it("prepares an unregistered run store before adopting a completed child", async () => {
+  const sessionId = `${scratch}:unregistered`;
+  const project = resolveProject(scratch, { mode: "read-only" });
+  const db = openDbAt(project.dbPath, "worktree");
+  try {
+    db.prepare("INSERT INTO sessions(id,started_at) VALUES (?,?)").run(sessionId, Date.now());
+    const store = new RunStore(db);
+    const { id } = store.create({ sessionId, agent: "worker", name: "bg", task: "t" });
+    store.start(id);
+    const handle: SharedHandle = { wait: async () => ({ exitCode: 0, result: "completed" }), kill: () => {}, killAsync: async () => {} };
+    registerShared({ runId: id, sessionId, dbPath: project.dbPath, mode: "rpc", handle, survivable: true });
+    setSink(id, () => { throw new Error("old activation"); });
+    await detachShared(sessionId, { ttlMs: 60_000 });
+    await tick();
+    expect(existsSync(project.repoDbPath)).toBe(false);
+    const writesPrepared: boolean[] = [];
+    const off = bus.on(event => {
+      if (event.runId === id && event.type === "status" && (event.payload as { status?: string })?.status === "done") {
+        writesPrepared.push(existsSync(project.repoDbPath) && !!openGlobal().prepare("SELECT 1 FROM projects WHERE project_key=?").get(project.projectKey));
+      }
+    });
+    try {
+      const pi = fakePi(); hosts.push(pi);
+      spiderExtension(withPiEvents(pi as never), hostUnitPorts);
+      vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+      const ctx = { cwd: scratch, ui: { notify() {} }, sessionManager: { getSessionId: () => sessionId, getEntries: () => [] } };
+      await pi.emit("session_start", { type: "session_start", reason: "reload" }, ctx);
+      await tick();
+    } finally { off(); }
+    expect(writesPrepared).toEqual([true]);
+    expect(existsSync(project.repoDbPath)).toBe(true);
+    expect(openGlobal().prepare("SELECT db_path FROM projects WHERE project_key=?").pluck().get(project.projectKey)).toBe(project.dbPath);
+    expect(db.prepare("SELECT status FROM runs WHERE id=?").pluck().get(id)).toBe("done");
+  } finally { db.close(); }
+});
 
 it("session_start adopts a detached child despite invalid childMode config and notifies once", async () => {
   const sessionId = `${scratch}:reload`;

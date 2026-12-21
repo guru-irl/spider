@@ -1,6 +1,7 @@
 import {createHash} from 'node:crypto';
 import {lstatSync} from 'node:fs';
 import {dirname,join} from 'node:path';
+import {spawnSync} from 'node:child_process';
 import {controllingTerminal,retainedRunCut} from './deploy-approve';
 import {ownerOperation,requireSavedOperator} from './deploy-owner';
 import {createCutDecision,encodePlanAnswer,fileCutDecisionPorts,parseCutRequest,type CutBinding} from './deploy-cut-decision';
@@ -68,14 +69,17 @@ async function binding(state:MigrationState):Promise<CutBinding> {
 }
 export async function approvePlan(root:string,run:string,io:IO):Promise<number> {
   if (!controllingTerminal()) {io.err('An independent terminal is required.\n');return 1;}
-  const {createApprovePlan,showCutScreen}=await import('../../host/src/roam/deploy-cut-screen');
-  return createApprovePlan({terminal:controllingTerminal,now:Date.now,show:showCutScreen,async resolve(){
-    const directory=join(root,'roam/deploy/runs',run);
-    await requireSavedOperator(root,run);
-    check(await ownerOperation(root,run)==='migration');
-    const {request,answer}=decisionFiles(await current(directory));
-    return {request,answer,current:async()=>binding(await current(directory))};
-  }})(root,run,io);
+  await requireSavedOperator(root,run);
+  const screen=join(root,'roam/deploy/runs',run,'operator/dist/herdr/deploy-cut-screen.mjs');
+  const result=spawnSync(process.execPath,[screen,root,run],{stdio:'inherit'});
+  return result.status===0?0:1;
+}
+export async function resolveScreen(root:string,run:string):Promise<{request:string;answer:string;current():Promise<CutBinding>}> {
+  const directory=join(root,'roam/deploy/runs',run);
+  await requireSavedOperator(root,run,'screen');
+  check(await ownerOperation(root,run)==='migration');
+  const {request,answer}=decisionFiles(await current(directory));
+  return {request,answer,current:async()=>binding(await current(directory))};
 }
 export function verifyAnswer(state:MigrationState,plan:string,request:Buffer,raw:Buffer,used:Buffer):void {
   requireApplyState(state);

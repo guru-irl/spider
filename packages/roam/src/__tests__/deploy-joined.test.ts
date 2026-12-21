@@ -1,3 +1,5 @@
+import {decisionFiles,verifyDecision,waitingForPlan} from '../deploy-apply-decision';
+import {createCutDecision,encodePlanAnswer,fileCutDecisionPorts} from '../deploy-cut-decision';
 import {evidenceDigest} from '@spider/db-core/roam/upgrade-evidence';
 import {applyJournal} from '../deploy-ledger-conversion';
 import {createLedgerApply,type ApplyPorts,type Driver} from '../deploy-ledger-apply';
@@ -247,7 +249,6 @@ test('launchDeploy resumes eight sites forward after losing the first write and 
     dispositions:[],homes:[],plan:null,roots:[],inventory:{version:14,scope:'global',file:{path:files[0],dev:'1',ino:'2',birthtimeNs:null,instance:machine,sha256:sha},
     machine,stream:'stream',storeKey:'global',nativeProject:null,head:0,digest:sha,schema:[],tables:{}}}));
   const plan={plan:artifact('plan.json'),manifest:artifact('manifest.json'),cohort:`ledger-${run}`,confirm:sha,parts:[],release:sha,limit:100,scopeSha256:sha,backups:{}};
-  const answer={from:{run,action:parent,slot:'act'},artifact:artifact('cut-answer.json')};
   const first={machine:order[0],ref:{from:{run,action:hash('first'),slot:'inputs'},artifact:artifact('inputs.json')}};
   const unused=async():Promise<never>=>{throw Error('unexpected effect');};
   const sites=new Map(machines.map(machine=>{
@@ -279,7 +280,29 @@ test('launchDeploy resumes eight sites forward after losing the first write and 
       }};
     const apply:ApplyPorts={...applyJournal(record,journal,sites),async contain(){events.push('contained');},
       async requireTrial(){return planPin.ref;},async repeatLedger(){return {plan,units};},async reopenSealed(){return {plan,units};},
-      async checked(){return files;},async confirmCut(){return answer;},async authorize(){},async verifyRetired(){},async verifyBackupSet(){},
+      async checked(){return files;},
+      async confirmCut(open,digest){
+        const head=await record.read(),location=decisionFiles(head);
+        const scopeDocument={controller,router:'router',command:sha,helper:sha,successor:null,policy:sha,release:sha,environment:cut.environment,
+          machines:machines.map(id=>({id,build:cut.old[id],core:'local'}))};
+        const decision=createCutDecision(fileCutDecisionPorts({...location,now:()=>1500,locked:(r,fn)=>recordIO.locked(r.directory,fn),
+          current:async()=>({run,revision:head.revision,mode:'apply',stage:'repeated',scopeDocument,scope:hash(scopeDocument),
+            approval:cut.approval,sites:machines,cohort:plan.cohort,release:sha,plan:digest,windowStart:0,expires:window.end,
+            repeat:hash('repeat'),backup:hash('backup'),holds:0,firstApply:null,committed:null})}));
+        mkdirSync(dirname(location.request),{recursive:true,mode:0o700});
+        await decision.requestCut(open,digest);
+        expect(waitingForPlan(head)).toBe(digest);
+        expect(writes).toEqual([]);
+        await expect(decision.confirmCut(open,digest)).rejects.toThrow();
+        const request=readFileSync(location.request);
+        writeFileSync(location.answer,encodePlanAnswer(request,'approve'),{mode:0o600,flag:'wx'});
+        await expect(decision.confirmCut({...open,revision:open.revision+1},digest)).rejects.toThrow('stale-decision');
+        await decision.confirmCut(open,digest);
+        await expect(decision.confirmCut(open,digest)).rejects.toThrow();
+        expect(waitingForPlan(head)).toBeUndefined();
+        expect(()=>verifyDecision(head,hash('drift'))).toThrow('apply-decision-unverified');
+        return verifyDecision(head,digest);
+      },async authorize(_,verified,answer){verifyDecision(await record.read(),verified.confirm,answer);},async verifyRetired(){},async verifyBackupSet(){},
       async cold(){return {census:{strictness:'migration',valid:true,homes:[],writers:artifact('writers.json'),unknown:0,turns:[],busy:[]},restarters:{ok:true,strictness:'migration'}};},
       async observe(){return units.map(({machine,files})=>({machine,file:files[0],...(writes.includes(machine)?
         {state:'committed' as const,schema:15,backup:artifact('product.db')}:{state:'untouched' as const})}));},

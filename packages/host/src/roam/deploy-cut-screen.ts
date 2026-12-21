@@ -1,6 +1,6 @@
 import { dirname, isAbsolute, resolve as resolvePath } from "node:path";
 import { ProcessTerminal, TuiAltScreen } from "@earendil-works/pi-tui";
-import { DecisionScreen, type DecisionView } from "@spider/ui";
+import { DecisionScreen, type DecisionView } from "../../../ui/src/decisions/decision-screen";
 import { canonicalJson, type IO } from "@spider/roam/deploy-wire";
 import { privateBytes, publishEvidence } from "@spider/roam/fleet-observe";
 import { CUT_REQUEST_LIMIT, encodePlanAnswer, parseCutRequest, type CutBinding } from "@spider/roam/deploy-cut-decision";

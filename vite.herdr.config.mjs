@@ -8,6 +8,7 @@ import { archiveMaps, sourcemap } from './scripts/selection/build-maps.mjs';
 
 const entries = {
   cli: 'packages/herdr/src/bin/cli.ts',
+  'deploy-cut-screen': 'packages/host/src/roam/deploy-cut-main.ts',
   'pane-endpoint': 'packages/host/src/herdr/bin/pane-endpoint-main.ts',
   'feed-reader': 'packages/host/src/herdr/bin/feed-reader.ts',
   viewer: 'packages/herdr/src/bin/viewer.ts',

@@ -367,6 +367,16 @@ async function copyDependencies(source:string,staging:string):Promise<void> {
       await copy(dependency,src,target,next,Object.hasOwn(optionalDeps,dependency));
     }
   }
+  const binding=join(dirname(dirname(dirname(staging))),"approval-bindings",`${basename(dirname(staging))}.json`);
+  if (lstatSync(binding,{throwIfNoEntry:false})) {
+    const saved=await pointer(binding,1048576);
+    if (object(saved) && saved.operation==='migration') {
+      const peers=root.peerDependencies,names=root.deployScreenPeers;
+      if (!object(peers) || !Array.isArray(names) || names.length!==1 || typeof names[0]!=="string" || !Object.hasOwn(peers,names[0]))
+        throw Error('operator-screen-missing');
+      await copy(names[0],source,staging,new Map(),false);
+    }
+  }
   for (const name of ["better-sqlite3","sqlite-vec"]) if (Object.hasOwn(declared,name)) await copy(name,source,staging,new Map(),false);
 }
 async function copyOperator(dir:string):Promise<void> {
@@ -514,8 +524,9 @@ async function terminalOutcome(root:string,a:Active):Promise<Terminal|null> {
   if (spec.version===3 && (spec.cut.approval!==hash(canonicalJson(approval)) || spec.cut.attempt!==a.run)) throw Error('active-invalid');
   return state.outcome === 'trial-restored' || state.outcome === 'trial-complete' || state.outcome === "completed" || state.outcome === "restored" || state.outcome === "cancelled" ? state.outcome : null;
 }
-export async function requireSavedOperator(root:string,run:string):Promise<void> {
-  if (!uuid(run) || process.argv[1]!==cliPath(root,run)) throw Error('operator-unverified');
+export async function requireSavedOperator(root:string,run:string,entry:'cli'|'screen'='cli'):Promise<void> {
+  const expected=entry==='cli'?cliPath(root,run):join(runPath(root,run),'operator/dist/herdr/deploy-cut-screen.mjs');
+  if (!uuid(run) || process.argv[1]!==expected) throw Error('operator-unverified');
   const pin=await verifyOperator(runPath(root,run));
   if (await realpath(process.execPath)!==pin.node) throw Error('node-changed');
 }

@@ -188,7 +188,8 @@ it.each([true, false])("hub relocate prepares only a verified fresh native trans
   mkdirSync(sessions, { recursive: true });
   const transcript = join(sessions, `2020-01-01_${sessionId}.jsonl`);
   writeFileSync(transcript, JSON.stringify({ type: "session", version: 3, id: valid ? sessionId : "other-session", cwd: f.cwd, timestamp: "2020-01-01T00:00:00Z" }) + "\n" +
-    JSON.stringify({ type: "message", id: "entry", parentId: null, timestamp: "2020-01-01T00:00:00Z", message: { role: "user", content: [{ type: "text", text: "hello" }] } }) + "\n");
+    JSON.stringify({ type: "message", id: "entry", parentId: null, timestamp: "2020-01-01T00:00:00Z", message: { role: "user", content: [{ type: "text", text: "hello" }] } }) + "\n" +
+    JSON.stringify({ type: "session_info", id: "name-entry", parentId: "entry", timestamp: "2020-01-01T00:00:01Z", name: "Named source" }) + "\n");
   vi.stubEnv("PI_CODING_AGENT_DIR", agent);
   writeRoamMachineRole(f.global, { version: 1, role: "hub", machineId: mac, hubMachineId: mac });
   const options = { root: f.root, globalDb: f.global, config: readLocalIdentity(f.root), limits: DEFAULT_LIMITS, transport: {} } as RelocateAdapterOptions;
@@ -200,7 +201,7 @@ it.each([true, false])("hub relocate prepares only a verified fresh native trans
     const inspected = await inspectNativeMoveSource(sessionId, options);
     expect(inspected.ok, JSON.stringify(inspected)).toBe(true);
     const db = openDbAt(join(f.cwd, ".spider", "project.db"), "worktree");
-    try { expect(db.prepare("SELECT origin_machine FROM sessions WHERE id=?").pluck().get(sessionId)).toBe(mac); }
+    try { expect(db.prepare("SELECT origin_machine,name FROM sessions WHERE id=?").get(sessionId)).toEqual({ origin_machine: mac, name: "Named source" }); }
     finally { db.close(); }
   } else {
     expect(f.global.prepare("SELECT * FROM projects").all()).toEqual([]);

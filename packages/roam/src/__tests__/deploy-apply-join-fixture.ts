@@ -358,17 +358,24 @@ async function exercisePrepared(setup:Setup,disk:ConversionDisks,fault?:ScanFaul
     events.push(`${q.step}:${q.target}`);
     return {kind:'success',action:q.action,target:q.target,step:q.step,...(q.session?{session:q.session}:{}),digest:sha} as records.FleetEvent;
   });
-  const ready:Omit<ReadyPorts,'activateLoaders'|'activated'|'resumeServices'|'verifyRestrictedServices'>={
-    async confirmed(){return {plan:{hub,digest:sha,holders:machines.map(machine=>({machine,key:'global',instance:sha,stream:run}))},
-      sites:machines.map(machine=>({machine,files:[hash(machine)]})),stores:[{key:'global',roots:[]}],generation:sha,manifest:sha};},
-    async requireCommitted(){expect(writes).toEqual(order);},
+  const ready:Omit<ReadyPorts,'confirmed'|'requireCommitted'|'activateLoaders'|'activated'|'resumeServices'|'verifyRestrictedServices'>={
     async installed(){return machines.map(m=>({machine:m,ref:receipt}));},
     async verifyCohortInstall(){events.push('publication');},
     async cold(_,machine){return quiet(await record.read(),machine,receipt.artifact);},
     async health(){events.push('healthy');},async awaitSync(){events.push('sync');},
-    async readSite(_,machine){return {machine,generation:sha,files:[{id:hash(machine),schema:15,generation:sha}],reader:{minSchema:15,maxSchema:15},doctor:[],localUpgradeHolds:0};},
-    async withHub(_,expected,verify){verify({snapshot:fn=>fn(),upgradePlan:()=>expected.plan,generation:()=>sha,assertReleased:unused,
-      readAck:(storeKey,machineId)=>({receiver:{kind:'present',instance:sha,store:{machineId,storeKey,stream:run}},manifest:sha,generation:sha,entries:[],cuts:[]})});},
+    async readSite(_,machine,expected){
+      expect(writes).toEqual(order);expect(expected.manifest).toBe(plan.confirm);
+      expect(expected.plan.holders.map(h=>h.machine).sort()).toEqual([...machines].sort());
+      const unit=units.find(u=>u.machine===machine)!;
+      const id=unit.id.slice('unit:'.length);
+      expect(expected.sites.find(s=>s.machine===machine)).toEqual({machine,files:[id]});
+      return {machine,generation:expected.generation,files:[{id,schema:15,generation:expected.generation}],reader:{minSchema:15,maxSchema:15},doctor:[],localUpgradeHolds:0};
+    },
+    async withHub(_,expected,verify){verify({snapshot:fn=>fn(),upgradePlan:()=>expected.plan,generation:()=>expected.generation,assertReleased:unused,
+      readAck:(storeKey,machineId)=>{
+        const {instance,stream}=expected.plan.holders.find(h=>h.machine===machineId && h.key===storeKey)!;
+        return {receiver:{kind:'present',instance,store:{machineId,storeKey,stream}},manifest:expected.manifest,generation:expected.generation,entries:[],cuts:[]};
+      }});},
     async verifyDelivery(){events.push('delivery');},
   };
   const providers=(verbs:DbVerb[])=>new Map(verbs.map(v=>[v,fake.provider]));

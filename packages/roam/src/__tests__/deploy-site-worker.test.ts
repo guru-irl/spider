@@ -1,3 +1,4 @@
+import * as descriptors from '../deploy-ledger-descriptors';
 import {sitePreparation} from '../deploy-site-preparation';
 import {retiredInventoryFromProof} from '../deploy-ledger-sources';
 import * as authority from '../deploy-trial-authority';
@@ -71,7 +72,7 @@ const all=Array.from({length:8},(_,n)=>id(n+1)),hub=all[0],machine=all[7],run=id
 const map=<T>(fn:(m:string,i:number)=>T)=>Object.fromEntries(all.map((m,i)=>[m,fn(m,i)]));
 const d=sha('release'),route={socket:'/socket',coreId:'core'};
 const die=async():Promise<never>=>{throw Error('unexpected effect');};
-async function fixture(phase:'paused'|'settle'|'restore'|'busy'|'unpublished'|'failed'|'early'='paused'){
+async function fixture(phase:'paused'|'settle'|'restore'|'busy'|'unpublished'|'failed'|'early'|'partial'|'stopped'='paused'){
   const root=mkdtempSync(join(realpathSync(process.env.SPIDER_GLOBAL_ROOT!), 'site-'));
   onTestFinished(()=>rmSync(root,{recursive:true,force:true}));
   const site:Site={root,runDir:join(root,'roam/deploy/runs'),agentDir:root,machine,role:'box'};
@@ -92,7 +93,7 @@ async function fixture(phase:'paused'|'settle'|'restore'|'busy'|'unpublished'|'f
   const scope={cohort:all.map(id=>({id,core:'core'})),limits:map(()=>({partBytes:1024,planBytes:1024})),old:workers,release:d,policy:d,helper:sha('helper'),window};
   const cut={id:'ledger-v15' as const,mode:'trial' as const,attempt:run,approval:hash(approval),scope:hash(scope),release:d,old:workers,policy:d,helper:scope.helper,window,environment:'isolated' as const};
   const unchanged=phase==='busy'||phase==='unpublished';
-  const sessions=unchanged?[{home:{machine,sessionId:id(45),owner:{pid:42,birth:'prior'},epoch:1,role:'ordinary' as const,build:'old'},
+  const sessions=unchanged||phase==='partial'||phase==='stopped'?[{home:{machine,sessionId:id(45),owner:{pid:42,birth:'prior'},epoch:1,role:'ordinary' as const,build:'old'},
     kind:'managed' as const,launcher:'herdr-pane' as const,uid:1,createdAt:1,boot,core:'core',terminal:'t2',cwd:root,file:join(root,'session.jsonl'),provider:'test',model:'test',thinking:'low' as const}]:[];
   const spec:MigrationSpec={version:3,retirement:1,schema:15,hub,run,machines:all,readyAt:1000,build:fixtureBuild,archiveSha256:d,releaseSha256:d,authoritySha256:cut.approval,
     scopeSha256:cut.scope,runtime:'node',rosterSha256:hash(map(()=>d)),drainBudgetMs:120000,settings,homes:[{machine:hub,sessionId:id(99),owner:{pid:1,birth:'a'},epoch:1,role:'controller',build:'old'},...sessions.map(s=>s.home)],
@@ -103,7 +104,7 @@ async function fixture(phase:'paused'|'settle'|'restore'|'busy'|'unpublished'|'f
   const ports:MigrationPorts={actionId:(parent,machine,verb,inputSha256,ordinal)=>hash({parent,machine,verb,inputSha256,ordinal}),verify:()=>true,beforeIntent:async()=>false,
     confirmedRevocations:()=>all,retirement:{scope:()=>scope,read:(_spec,_target,ref)=>{const data=inputsByHash.get(ref.artifact.sha256);if(!data)throw Error('unexpected input');return data;}}};
   const scenario=trialJournal(spec,ports),{log}=scenario;
-  if(phase==='paused'||unchanged) scenario.pause();else scenario.stop();
+  if(phase==='paused'||phase==='partial'||unchanged) scenario.pause();else scenario.stop();
   const replay=()=>replayMigration(log,spec,ports);
   const [,stage,pause]=replay().targets[7].history;
   const from={run,action:pause.intent.action,slot:'act'},legacyAction=actionId(pause.intent.action,machine,'pause',hash(spec),0);
@@ -112,9 +113,9 @@ async function fixture(phase:'paused'|'settle'|'restore'|'busy'|'unpublished'|'f
     return {from:{run,action,slot},artifact:{name,sha256:hash(value),bytes:encoded(value).length}};
   };
   const save=(name:string,value:unknown)=>put(stage.intent.action,name,value);
-  const writers=save('writers-123456789abcdef0.json',{version:1,strictness:'migration',unknown:0,boot,sessions:[],brokers:[]});
+  const writers=save('writers-123456789abcdef0.json',{version:1,strictness:'migration',unknown:0,boot,sessions:sessions.map(s=>({session:s.home.sessionId,terminalPid:55,terminalBirth:'pane',executable:'/node',leaf:'leaf',bytes:1,sha256:d})),brokers:[]});
   const external=save('external.json',{inventory:{entries:[],boot,core:{id:'core',socket:'/socket'}}});
-  const roster=save('roster.json',{sessions:[],strictness:'migration',jobs:[],writers:writers.artifact,external:external.artifact,busy:[],turns:[]});
+  const roster=save('roster.json',{sessions,strictness:'migration',jobs:[],writers:writers.artifact,external:external.artifact,busy:[],turns:[]});
   const original=captureLegacyShim(loader),{bytes:_,...shim}=original;
   const proof=save('legacy-capability.json',{version:1,run,machine,cut:hash(cut),inventory:null,shim,wrapper:entries[1].sha256,newShim:d,stage:external.artifact,
     release:{schema:15,archiveSha256:d,releaseSha256:d,readyAt:1000,pi:'1.2.3',lockSha256:d,build:fixtureBuild.join('\n')}});
@@ -152,7 +153,7 @@ async function fixture(phase:'paused'|'settle'|'restore'|'busy'|'unpublished'|'f
       {label:'idle',mode:'supervisor-v0',node:'/node',path:'',active:false,pid:null,birth:null,definitionSha256:d}];
     Object.assign(fake.snapshot,{priorGeneration:0,jobs:fake.jobs});
   }else if(phase!=='paused'){
-    const parent=scenario.begin('prepare');
+    const parent=phase==='partial'?'':scenario.begin('prepare');
     const lists=new Map<string,unknown>();
     function prepare(m:string,verb:'db:settle'|'db:list'|'catalog:retire',sample=0){
       const value=verb==='catalog:retire'?{version:1,verb,mode:'skip'}:verb==='db:list'?{version:1,verb}:
@@ -174,7 +175,7 @@ async function fixture(phase:'paused'|'settle'|'restore'|'busy'|'unpublished'|'f
     }
     if(phase==='settle') {prepare(machine,'db:settle');log.journal.pop();log.revision--;}
     else {
-      if(phase==='failed'||phase==='early'){
+      if(phase==='failed'||phase==='early'||phase==='partial'||phase==='stopped'){
         delete documents.delivery;
         if(phase==='failed'){
           prepare(machine,'db:settle');
@@ -488,6 +489,26 @@ it('refuses legacy settlement before opening the held store without scoped grant
     await expect(provider.act(site,q)).rejects.toThrow('invalid-input');
     expect(fake.scans).toBe(0);expect(readFileSync(file+'-wal')).toHaveLength(0);
   });
+});
+it('settles a paused site before planning even when the original owner did not stop',async()=>{
+  const {handlers,site,q,head,replay}=await fixture('partial');
+  const root=replay().roots.find(r=>r.intent.target===machine && r.intent.step==='restore')!.intent.action;
+  await handlers.revoke(site,q('revoke'),{head});
+  expect(await handlers.settle(site,q('settle'),{head,root})).toEqual({pending:0,syncRevoked:true,launchesRevoked:true});
+});
+it('drops only the absent owner whose exact identity has an authenticated stop',async()=>{
+  const {site,write,replay,from}=await fixture('stopped'),state=replay();
+  const platform=descriptors.ledgerPlatform(process.platform);
+  const spy=vi.spyOn(descriptors,'ledgerPlatform').mockReturnValue({...platform,probe:async()=>null});
+  onTestFinished(()=>spy.mockRestore());
+  async function pins(birth:string){
+    const frame={machine,specSha256:state.specSha256,revision:state.revision,inventory:d,pins:[{pid:42,uid:1,role:'owner',birth,boot:fake.boot,path:'/node',executable:d}]};
+    const name='writer-authority.json';write(artifactPath(site,run,from.action,from.slot,name),frame);
+    const enrollment=journalWriterEnrollment([site.root],async()=>({machine,ref:{from,artifact:{name,sha256:hash(frame),bytes:encoded(frame).length}}}));
+    return enrollment.pins(state,site,fake.inventory);
+  }
+  await expect(pins('other')).rejects.toThrow();
+  await expect(pins('prior')).resolves.toEqual([]);
 });
 it.each(['failed','early'] as const)('restores a stopped site before planning after %s',async phase=>{
   const {handlers,site,q,head,replay}=await fixture(phase);

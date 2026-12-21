@@ -166,8 +166,8 @@ function decodeCapture(bytes:Buffer,p:ReturnType<typeof pin>,received:number,che
   // A remote census supplies its age at sampling, never a foreign wall clock.
   if (Object.hasOwn(data,"censusAt")) fail("evidence-conflict");
   if (Object.hasOwn(data,"censusAgeMs")) {
-    if (!integer(data.censusAgeMs) || data.censusAgeMs > 120000) fail("stale");
-    data.censusAt = p.requested; delete data.censusAgeMs;
+    if (!integer(data.censusAgeMs) || data.censusAgeMs > p.requested || checkedAt-p.requested+data.censusAgeMs > 120000) fail("stale");
+    data.censusAt = p.requested-data.censusAgeMs; delete data.censusAgeMs;
   }
   return {boot:value.boot,data};
 }

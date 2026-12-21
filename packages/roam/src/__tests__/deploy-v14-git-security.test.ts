@@ -135,7 +135,7 @@ it.each([
   ["conditional include", '[includeIf "gitdir:~/example/"]\n path = /nonexistent\n'],
   ["alias", '[alias]\n status = !touch /nonexistent\n'],
   ["text converter", '[diff "example"]\n textconv = false\n'],
-  ["ssh command", '[core]\n sshCommand = false\n'],
+  ["remote shell option", '[core]\n sshCommand = false\n'],
   ["external attributes", '[core]\n attributesFile = /nonexistent\n'],
   ["external diff", '[diff]\n external = false\n'],
   ["credential helper", '[credential]\n helper = !false\n'],

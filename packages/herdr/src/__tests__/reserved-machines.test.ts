@@ -31,7 +31,8 @@ function scanTestSource(file: string, text: string): string[] {
     if (properties.length !== node.parent.properties.length) return false;
     const fields = properties.map(p => p.name.getText(source).replace(/^['"]|['"]$/g, '')).sort().join(',');
     return fields === 'beforeSha256,machine,outcome,proof' || fields === 'doctor,machine,status,sync' ||
-      fields === 'additional,globalRoot,machine,projects,repos,transcriptRoots,version' || fields === 'core,machine';
+      fields === 'additional,globalRoot,machine,projects,repos,transcriptRoots,version' || fields === 'core,machine' ||
+      fields === 'core,handler,machine,node,tree';
   };
   const walk = (node: ts.Node) => {
     if (ts.isPropertyAssignment(node)) {
@@ -117,6 +118,9 @@ it.each([
   ['peer identity with a non-UUID', 'const value = { machine: "unsafe.example", core: "extra" };', ['fixture.test.ts:1: unreserved test machine unsafe.example']],
   ['peer identity with a spread', 'const value = { machine: "00000000-0000-4000-8000-000000000003", core: "extra", ...other };', ['fixture.test.ts:1: unreserved test machine 00000000-0000-4000-8000-000000000003']],
   ['peer identity with a method', 'const value = { machine: "00000000-0000-4000-8000-000000000003", core: "extra", other() {} };', ['fixture.test.ts:1: unreserved test machine 00000000-0000-4000-8000-000000000003']],
+  ['installed build identity', 'const value = { machine: "00000000-0000-4000-8000-000000000003", core: "x", tree: "x", handler: "x", node };', []],
+  ['installed build with a hostname', 'const value = { machine: "unsafe.example", core: "x", tree: "x", handler: "x", node };', ['fixture.test.ts:1: unreserved test machine unsafe.example']],
+  ['installed build with an extra field', 'const value = { machine: "00000000-0000-4000-8000-000000000003", core: "x", tree: "x", handler: "x", node, extra: true };', ['fixture.test.ts:1: unreserved test machine 00000000-0000-4000-8000-000000000003']],
 ])('checks deploy %s', (_name, text, expected) => {
   expect(scanTestSource('fixture.test.ts', text)).toEqual(expected);
 });

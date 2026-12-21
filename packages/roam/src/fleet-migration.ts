@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import type { ApplyIntent } from "./deploy-ledger-intent";
 import { validStages, type StageMap, validSnapshots, type SnapshotMap } from "./deploy-snapshot-map";
 import { createHash, randomUUID } from "node:crypto";
@@ -81,6 +82,7 @@ export type MigrationPorts = {
   retirement?:RetirementAuthority;
 };
 const hash = (value:unknown) => createHash("sha256").update(canonicalJson(value)).digest("hex");
+const samePin = (a:Pin,b:Pin) => a.machine===b.machine && isDeepStrictEqual(a,b);
 const same = (x:unknown,y:unknown) => canonicalJson(x) === canonicalJson(y);
 const uint = (x:unknown):x is number => Number.isSafeInteger(x) && !Object.is(x,-0) && (x as number)>=0;
 const digest = (x:unknown):x is string => typeof x==="string" && /^[a-f0-9]{64}$/.test(x);
@@ -176,7 +178,7 @@ function nextUnit(spec:MigrationSpec,site:TargetState):Unit|"hold"|"observe"|"do
 }
 function allProofs(spec:MigrationSpec,proofs:readonly TrialProof[],events:readonly TrialEvent[],kind:"permit"|"cold",now:number) {
   return spec.machines.every(m=>proofs.some(p=>p.kind===kind && p.pin.machine===m && p.expiresAt>=now &&
-    (kind==="cold" || events.some(e=>e.kind==="permit" && same(e.pin,p.pin))))) && !events.some(e=>e.kind==="revoke-permits");
+    (kind==="cold" || events.some(e=>e.kind==="permit" && samePin(e.pin,p.pin))))) && !events.some(e=>e.kind==="revoke-permits");
 }
 function stopBarrier(state:MigrationState,at:number):boolean {
   if (!uint(at) || at<state.lastAt) return false;
@@ -272,12 +274,13 @@ function replay(raw:unknown,expected:MigrationSpec,ports:MigrationPorts,director
   const roots:Root[] = [], planned:Reservation[] = [], children:Child[] = [], proofs:TrialProof[] = [], events:TrialEvent[] = [];
   const pendingInputs:Inputs[] = [], producers:Pin[] = [], transfers:Evidence[] = [];
   // Compare bytes only at the matching origin. A second value there is a conflict.
-  const producer = (pin:Pin) => producers.find(p=>p.machine===pin.machine && p.ref.from.action===pin.ref.from.action &&
-    p.ref.from.slot===pin.ref.from.slot && p.ref.artifact.name===pin.ref.artifact.name);
+  const origins=new Map<string,Pin>();
+  const originKey=({machine,ref:{from,artifact}}:Pin)=>`${machine}:${from.action}:${from.slot}:${artifact.name}`;
+  const producer = (pin:Pin) => origins.get(originKey(pin));
   const remember = (pin:Pin) => {
-    const match = producer(pin);
-    if (match) requireRow(same(match,pin));
-    else producers.push(pin);
+    const key=originKey(pin), match=origins.get(key);
+    if (match) requireRow(samePin(match,pin));
+    else {origins.set(key,pin);producers.push(pin);}
   };
   const progress:MigrationProgress = {cut,plan:null,converted:false,ready:false,restored:false,complete:false};
   const state:MigrationState = {directory,spec,specSha256,targets,progress,roots,planned,children,proofs,events,pendingInputs,producers,transfers,firstApply:null,
@@ -289,7 +292,7 @@ function replay(raw:unknown,expected:MigrationSpec,ports:MigrationPorts,director
   };
   const nonces = new Set<string>(), actions = new Set<string>();
   const unique = (action:string) => { requireRow(digest(action) && !actions.has(action)); actions.add(action); };
-  const fresh = (role:Proof["role"],pin:Pin,at:number) => proofs.some(p=>p.kind===role && same(p.pin,pin) && p.expiresAt>=at);
+  const fresh = (role:Proof["role"],pin:Pin,at:number) => proofs.some(p=>p.kind===role && samePin(p.pin,pin) && p.expiresAt>=at);
   const settled = () => !pendingInputs.length && planned.length===children.length && children.every(c=>c.result?.outcome==="success");
   let previous = start;
   for (const row of journal) {
@@ -334,11 +337,11 @@ function replay(raw:unknown,expected:MigrationSpec,ports:MigrationPorts,director
         requireChild(state,e,at,spec.retirement===1);
         checkPin(e.input,spec,e.target,e.input.ref.from.action,"input");
         const original=producer(e.input);
-        requireRow(original && same(original,e.input));
+        requireRow(original && samePin(original,e.input));
         const inputs = pendingInputs.find(p=>p.parent===e.parent && p.pin.machine===e.target);
         if (inputs) requireRow(inputs.verb===e.verb && inputs.pin.ref.artifact.sha256===e.inputsSha256);
         else requireRow(e.inputsSha256===null || e.inputsSha256===e.input.ref.artifact.sha256);
-        if (e.input.ref.from.slot==="inputs") requireRow(inputs && same(inputs.pin,e.input));
+        if (e.input.ref.from.slot==="inputs") requireRow(inputs && samePin(inputs.pin,e.input));
         if (spec.retirement===1 && (e.verb==='db:settle' || e.verb==='db:list')) {
           requireRow(inputs && ports.retirement);
           const data=ports.retirement.read(spec,e.target,inputs.pin.ref);
@@ -390,11 +393,13 @@ function replay(raw:unknown,expected:MigrationSpec,ports:MigrationPorts,director
           migrationOrdinal(step,e.verb,0);
           if (e.verb==="catalog:retire") {
             requireRow(spec.retirement===1 && ports.retirement);
-            verifyRetirementInputs(spec,pin.machine,pin.ref,ports.retirement);
+            // Match the grant's RetirementSpec; do not copy eight snapshots into each scope read.
+            verifyRetirementInputs({run,machines,cut:{scope:cut.scope}},pin.machine,pin.ref,ports.retirement);
           }
           pendingInputs.push(e);
         } else {
-          requireRow(exact(e,["kind","parent","source","pin"]) && producers.some(p=>same(p,e.source)));
+          const origin=producer(e.source);
+          requireRow(exact(e,["kind","parent","source","pin"]) && origin && same(origin,e.source));
           if (e.kind==="transfer") {
             requireRow(from.slot==="in" && pin.machine!==e.source.machine && same(artifact,e.source.ref.artifact));
             requireRow(!transfers.some(t=>t.parent===e.parent && t.pin.machine===pin.machine && same(t.source,e.source)));
@@ -421,7 +426,7 @@ function replay(raw:unknown,expected:MigrationSpec,ports:MigrationPorts,director
         const inputs = (document ?? r.input).ref.artifact;
         if (e.first) {
           const first=e.first;
-          requireRow(!state.firstApply && e.reservation && document && same(document,r.input) && same(document.ref,first.firstApply) &&
+          requireRow(!state.firstApply && e.reservation && document && samePin(document,r.input) && same(document.ref,first.firstApply) &&
             exact(first,["child","unit","plan","answer","firstApply"]) && digest(first.plan) && typeof first.unit==="string" && first.unit &&
             same(first.child,{parent:r.parent,step:"convert",verb:"db:apply",target:r.target,ordinal:r.ordinal,inputsSha256:r.inputsSha256}));
           checkRef(first.answer,run,r.parent,"act");
@@ -467,7 +472,7 @@ function replay(raw:unknown,expected:MigrationSpec,ports:MigrationPorts,director
         checkPin(pin,spec,m,action); checkRef(observation,run,action,"observe");
         requireRow(!proofs.some(p=>p.observation.from.action===action && p.observation.from.slot===observation.from.slot));
         if (role==="permit" || role==="cold") {
-          const t = site(m),renewal=role==='permit' && events.some(e=>e.kind==='permit' && same(e.pin,pin));
+          const t = site(m),renewal=role==='permit' && events.some(e=>e.kind==='permit' && samePin(e.pin,pin));
           const source=t.history.findLast(h=>h.result?.kind==='success' && (!renewal || h.intent.step==='pause'));
           requireRow(source && source.intent.action===action && passed(t,"pause") && !events.some(e=>e.kind==="revoke-permits"));
           if (role==='permit') requireRow(source.intent.step==='pause' && !roots.length && (renewal ?
@@ -583,6 +588,12 @@ export function replayMigration(raw:unknown,expected:MigrationSpec,ports:Migrati
     return state;
   }
   catch { throw Error("record-invalid"); }
+}
+
+export function migrationActions(state:MigrationState,observed:readonly Home[],now:number):readonly Action[] {
+  requireRow(verified.has(state));
+  if (state.outcome!=='active') return [];
+  return scheduledActions({...state,outcome:state.outcome},observed,now,t=>eligible(state,t,now));
 }
 
 function dbPlan(r:Reservation):TrialChildPlan {
@@ -763,8 +774,7 @@ export function migrationJournal(directory:string,approved:MigrationSpec,ports:M
       return ordinary(await append(revision,event));
     },
     nextActions(run:FleetRun|MigrationState,observed:readonly Home[],now:number):readonly Action[] {
-      const state = checked(run);
-      return scheduledActions(ordinary(state),observed,now,t=>eligible(state,t,now));
+      return migrationActions(checked(run),observed,now);
     },
   };
   async function begin(run:FleetRun|MigrationState,phase:Boundary,target=spec.hub) {

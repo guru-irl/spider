@@ -1,9 +1,12 @@
+import {lstatSync} from 'node:fs';
+import {privateBytes,privateDirectory,publishEvidence} from './fleet-observe';
+import type {RetainedSite} from './deploy-site-record';
 import {homedir} from 'node:os';
 import {dirname,isAbsolute,join,resolve} from 'node:path';
 // @ts-expect-error The shim is an executable JavaScript build helper.
 import {extensionShim} from '../../../scripts/extension-shim.mjs';
 import {readEmbeddedBoxPiPin} from '../../../scripts/build-id.mjs';
-import {expectedJobDefinitions,localReplacementFiles} from './deploy-box';
+import {generatePinnedShim,expectedJobDefinitions,localReplacementFiles} from './deploy-box';
 import {boxLauncher} from './deploy-box-driver';
 import {hubServiceLabel} from './launchd';
 import {servicePi} from './deploy-preflight';
@@ -12,7 +15,7 @@ import {publicationMarkerBytes,publicationRecordBytes,publishedMarkerPath} from 
 import type {Approval} from './deploy-release';
 import type {SitePins} from './deploy-site';
 import {installedBytes,sha} from './deploy-site-physical';
-import {canonicalJson,strictFleetJson,type Site,type Job,type Stage} from './deploy-wire';
+import {artifactPath,canonicalJson,strictFleetJson,type Site,type Job,type Stage} from './deploy-wire';
 
 type LaunchPin=SitePins['pi'];
 export type PublicationFacts={home:string;directory:string;pi:LaunchPin;piVersion:string;serviceSha256:string;
@@ -96,4 +99,48 @@ export function publicationPins(site:Site,stage:Stage,approval:Approval,manifest
       launcher:{path:paths.launcher,sha256:launcher},service:{path:paths.service,sha256:p.serviceSha256},cli:{path:paths.box?paths.cli:paths.link},
       shim:{path:join(site.agentDir,'extensions/spider.ts'),sha256:sha(extensionShim(paths.bundle))}},
     pi:p.pi,brokerSha256:file('dist/intercom/broker.mjs'),servicesGeneration:generation,rosterGeneration:generation,normalGeneration:generation};
+}
+
+/** Only the stage actor issues a Node pin. The bootstrap input alone is not
+ * evidence that this machine actually checked the approved executable. */
+export function workerPublicationStage(record:RetainedSite):Stage {
+  const {site,approved,run,snapshot}=record,{machine}=site;
+  const from=approved.bootstrap[machine],workerSha256=approved.workers[machine];
+  check(approved.cut.mode==='apply' && from.run===run && from.slot==='in' && approved.run===run);
+  const tree=privateBytes(artifactPath(site,run,from.action,'in','tree.json'),4*1024*1024);
+  if(sha(tree)!==workerSha256)throw Error('publication-tree');
+  const node={path:snapshot.staticInspection.node,sha256:snapshot.staticInspection.nodeSha256};
+  if(!privateBytes(artifactPath(site,run,from.action,'act','node.json'),8192).equals(encode(node)) ||
+    node.path!==approved.cut.helper[machine].nodePath)throw Error('publication-node');
+  return {archiveSha256:approved.archiveSha256,workerSha256,node,
+    manifest:{from,artifact:{name:'tree.json',sha256:workerSha256,bytes:tree.length}}};
+}
+
+type SuccessorSource={site:Site;stage:Stage;approval:Approval;manifest:Buffer;platforms:Buffer;facts:Source};
+export function successorSource(record:RetainedSite):SuccessorSource {
+  const {site,approval,manifest,snapshot:facts}=record;
+  return {site,stage:workerPublicationStage(record),approval,manifest,facts,platforms:Buffer.from(record.document<string>('platforms'))};
+}
+function successor(source:SuccessorSource){
+  const {site,stage,approval,manifest,platforms,facts}=source,p=facts.publication;
+  checkPublicationFacts(p);
+  const pins=publicationPins(site,stage,approval,manifest,platforms,facts,p.piVersion);
+  const {from}=pins.approval,name='successor.ts',file=artifactPath(site,from.run,from.action,from.slot,name);
+  const {bundle}=layout(site,stage,facts.installed.packageDir,facts.jobs,p.home,p.directory);
+  return {from,name,file,bundle,expected:pins.installed.shim.sha256};
+}
+export function readSuccessor(source:SuccessorSource):Stage['manifest']{
+  const {from,name,file,expected}=successor(source),bytes=privateBytes(file,256*1024);
+  if(sha(bytes)!==expected)throw Error('publication-shim');
+  return {from,artifact:{name,sha256:expected,bytes:bytes.length}};
+}
+export async function retainSuccessor(source:SuccessorSource,generate:typeof generatePinnedShim=generatePinnedShim):Promise<Stage['manifest']>{
+  const {file,bundle,expected}=successor(source);
+  if(!lstatSync(file,{throwIfNoEntry:false})){
+    const data=await generate(source.site,source.stage,bundle,expected);
+    if(data.length>256*1024 || sha(data)!==expected)throw Error('publication-shim');
+    privateDirectory(dirname(dirname(file)));privateDirectory(dirname(file));
+    publishEvidence(file,data);
+  }
+  return readSuccessor(source);
 }

@@ -3,7 +3,7 @@ import {retainPublication} from './deploy-publication-inputs';
 import {recloseAdmission} from './deploy-admission';
 import {coldOrigin,containmentRoot} from './deploy-migration-install';
 import {settleInterruptedPause} from './deploy-pause-hold';
-import {macLaunchRoot} from './deploy-mac-pointer';
+import {publicationPins,readSuccessor,retainSuccessor,successorSource} from './deploy-publication-pins';
 import {observeStreams,observeStatuses,type SyncRow,type Inventory} from './deploy-ledger-delivery';
 import {listPendingIdLocks} from '@spider/herdr/sessions/id-lock';
 import {inspectIntentReservations} from './intent';
@@ -11,7 +11,7 @@ import {checkPinnedChanges,claimSync,readPinnedReadiness,readPinnedStatuses,chec
 import {publishedReadiness} from './deploy-published-readiness';
 import {activateMigrationShim} from './deploy-migration-adoption';
 import {loaderExclusion} from './deploy-loader-exclusion';
-import {generatePinnedShim,readInstallStage} from './deploy-box';
+import {readInstallStage} from './deploy-box';
 import {readInputs} from './deploy-action';
 import {parseInstallActionInputs} from './deploy-install';
 import {readPublishedRecord} from './deploy-publication-record';
@@ -98,7 +98,11 @@ async function physicalGrant(local:Site,run:string,expectedHead:string,bindings:
   if (apply && !apply.phases) throw Error('apply-site-phases-missing');
   const grant:TrialGrant={approved,raw,ports,io:{apply:apply?.phases?{phases:apply.phases,document:record.document}:undefined,sources,scope,current,roots:discovery.roots,authority,fence,inspect:legacy.inspect,enrolled,
     async completeStage(q){
-      if(mode==='apply')await retainPublication(record);
+      if(mode==='apply'){
+        await retainPublication(record);
+        await retainSuccessor(successorSource(record));
+        await current();
+      }
       return legacy.hooks.preflight(site,legacy.release,{run,action:q.action,slot:'act'});
     },
     preparation:{...preparation,...sitePreparation(record,cold),...backups,cold,
@@ -282,7 +286,11 @@ export function siteHandlers(bindings:SiteBindings):Omit<TrialHandlers,'deliver'
         requireSite(request.action===action && request.role==='act' && request.specSha256===record.state.specSha256 &&
           request.workerSha256===record.approved.workers[site.machine] && request.run===q.run,'activation-input');
         const stage=await readInstallStage(site,request,publication);
-        return generatePinnedShim(site,stage,join(site.role==='hub'?macLaunchRoot(verification.installedRoot):verification.installedRoot,'dist/extension.js'),publication.shimSha256);
+        const source=successorSource(record),ref=readSuccessor(source);
+        requireSite(canonicalJson(source.stage)===canonicalJson(stage) && ref.artifact.sha256===publication.shimSha256 &&
+          verification.installedRoot===publicationPins(source.site,source.stage,source.approval,source.manifest,source.platforms,
+            source.facts,verification.piVersion).installed.installedRoot,'activation-successor');
+        return readSiteArtifact(site,ref);
       },publication=>loaderExclusion(record,target,from,publication));
       const current=await readPublishedRecord(site,{mode:'active'});
       requireSite(current.sha===record.approved.archiveSha256 && current.manifestSha256===record.approval.manifestSha256,'activation-publication');

@@ -228,7 +228,7 @@ async function fixture(phase:'paused'|'settle'|'restore'|'busy'|'unpublished'|'f
       const captured=await readTerminalLaunch(site,{socket:'/socket',coreId:row.core},
         {...row.home.owner!,boot,session,address:row.terminal,created_ms:row.createdAt,file:row.file,cwd:row.cwd},{
           process:async()=>live,holder:async()=>({instance:'holder',pid:4,birth:'holder-birth'}),
-          get:async()=>({pid:live.pid,address:row.terminal,created_ms:row.createdAt,state:'live',holder:'holder',cwd:row.cwd,
+          get:async()=>({keep:index===0,pid:live.pid,address:row.terminal,created_ms:row.createdAt,state:'live',holder:'holder',cwd:row.cwd,
             labels:{'herdr.space':'space','herdr.tab':'tab'},argv:[pi,'--session',row.file]})});
       const launchSha256=saveTerminalLaunch(site,run,captured,captured.sha256);
       const census=put(action,`census-${String(index+1).repeat(16)}.json`,{version:1,strictness:'migration',unknown:0,unknownSessions:[],unknownWriters:[],
@@ -881,7 +881,7 @@ async function configurePartialRecovery(f:Awaited<ReturnType<typeof fixture>>):P
       if(fake.jobs.length!==2 || !fake.jobs[0].active || fake.jobs[1].active)throw Error('managers not restored');
       const session=String(request.sessionId),index=stopped.findIndex(row=>row.home.sessionId===session),row=stopped[index];
       const action=grants[index].request.action,child={pid:10001+index,birth:`new-${index}`,terminal:`t${index+10}`,action,argv:[...request.argv]};
-      created.set(child.terminal,{argv:request.argv,cwd:request.cwd,restart_env:request.env,labels:request.terminal!.labels,
+      created.set(child.terminal,{keep:(request as {keep?:boolean}).keep,argv:request.argv,cwd:request.cwd,restart_env:request.env,labels:request.terminal!.labels,
         address:child.terminal,pid:child.pid,state:'live',created_ms:100+child.pid});
       const credential=takeLaunchFile(f.site.root,request.env.SPIDER_DEPLOY_LAUNCH_FILE!,{...request.env});
       const work=(async()=>{

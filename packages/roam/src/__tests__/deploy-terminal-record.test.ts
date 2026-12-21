@@ -34,9 +34,11 @@ function fixture(){
   return {site,route,run,action,dir,owner,source,original,record,paths,request,pi};
 }
 
-it('sends the original router argv, cwd, labels and env through terminal.run, adding only two private paths',async()=>{
+it.each([true,false])('replays the pre-inhibition keep=%s and router definition through terminal.run',async keep=>{
   const f=fixture(),{site,route,run,owner,source,record,request,paths}=f;
-  const capture=await readTerminalLaunch(site,route,owner,source);
+  const baseline={address:owner.address,createdAt:owner.created_ms,pid:owner.pid,birth:owner.birth,keep};
+  const capture=await readTerminalLaunch(site,route,owner,source,undefined,baseline);
+  expect(capture.record.keep).toBe(keep);
   saveTerminalLaunch(site,run,capture,capture.sha256);
   const saved=loadTerminalLaunch(site,run,capture.sha256,owner.session,f.pi);
   for(const file of Object.values(paths))writeFileSync(file,'private',{mode:0o600});
@@ -56,7 +58,7 @@ it('sends the original router argv, cwd, labels and env through terminal.run, ad
   expect(await deployCoreRun(route,terminalReplay(request,saved,paths))).toEqual({terminal:'t2'});
   expect(calls).toHaveLength(2);
   expect(calls[1]).toEqual({jsonrpc:'2.0',id:2,method:'terminal.run',params:{argv:record.argv,cwd:record.cwd,labels:record.labels,
-    env:{...record.restart_env,...paths},no_parent:true,no_notify:true,outlive_parent:true,keep:false}});
+    env:{...record.restart_env,...paths},no_parent:true,no_notify:true,outlive_parent:true,keep}});
   expect(JSON.stringify(calls)).not.toContain('private');
 });
 
@@ -79,12 +81,12 @@ it('accepts the authenticated trial successor for apply and rejects stale or for
   const trial={cut,receipt} as unknown as TrialEvidence;
   const prior=completedTrialLaunch(site,trial,owner.session);
   const capture=(change:object={},evidence:typeof prior|undefined=prior)=>readTerminalLaunch(site,route,next,{...source,get:async()=>({...live,...change})},evidence);
-  const after=await capture();expect(after.record).toEqual(record);
+  const after=await capture();expect(after.record).toEqual({...record,keep:false});
   expect(()=>completedTrialLaunch(site,{...trial,receipt:{...receipt,artifact:{...receipt.artifact,sha256:'b'.repeat(64)}}},owner.session)).toThrow('trial-launch-unauthenticated');
   const newPaths={SPIDER_DEPLOY_LAUNCH_FILE:paths.SPIDER_DEPLOY_LAUNCH_FILE.replace(run,owner.session),SPIDER_HERDR_HANDOFF_FILE:paths.SPIDER_HERDR_HANDOFF_FILE.replace(run,owner.session)};
   expect(terminalReplay(f.request,after,newPaths).env).toEqual({...record.restart_env,...newPaths});
   await expect(readTerminalLaunch(site,route,next,{...source,get:async()=>live})).rejects.toThrow('trial-launch-reserved');
-  for(const change of [{created_ms:301},{address:'t3'},{labels:{...live.labels,'herdr.tab':'stale'}},
+  for(const change of [{keep:true},{created_ms:301},{address:'t3'},{labels:{...live.labels,'herdr.tab':'stale'}},
     {argv:[...live.argv,'--more']},{restart_env:{...live.restart_env,EXTRA:'changed'}},
     {restart_env:{...live.restart_env,SPIDER_DEPLOY_LAUNCH_FILE:join(f.dir,'forged')}},
     {restart_env:{...live.restart_env,SPIDER_HERDR_HANDOFF_FILE:join(f.dir,'forged')}}])await expect(capture(change)).rejects.toThrow('trial-launch');
@@ -106,4 +108,13 @@ it('holds missing, shell, wrong owner, wrong holder, unaccounted env and reserve
     for(const fields of [{restart_env:{...original.restart_env,[key]:'private'}},{argv:[...original.argv,`${key}=private`]}])
       await expect(capture({get:async()=>({...original,...fields})})).rejects.toThrow(/^trial-launch-reserved$/);
   }
+});
+
+it('refuses a reused terminal address, missing keep or a still armed terminal at stop',async()=>{
+  const {site,route,owner,source,original}=fixture();
+  const baseline={address:owner.address,createdAt:owner.created_ms,pid:owner.pid,birth:owner.birth,keep:true};
+  for(const change of [{createdAt:121},{pid:43},{address:'t2'},{birth:'other'}])
+    await expect(readTerminalLaunch(site,route,owner,source,undefined,{...baseline,...change})).rejects.toThrow('terminal-drift');
+  for(const keep of [true,undefined])
+    await expect(readTerminalLaunch(site,route,owner,{...source,get:async()=>({...original,keep})},undefined,baseline)).rejects.toThrow('trial-launch');
 });

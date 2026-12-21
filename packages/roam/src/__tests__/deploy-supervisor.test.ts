@@ -265,7 +265,7 @@ it.each(['success','unplaced','legacy','trial-migration-success','apply-migratio
       })().finally(wake);
       return {terminal:'t2'};
     }};
-  const original={argv:['/usr/bin/env',`SPIDER_GLOBAL_ROOT=${root}`,pi,'--session',file,'--tools','read,write'],cwd,
+  const original={keep:true,argv:['/usr/bin/env',`SPIDER_GLOBAL_ROOT=${root}`,pi,'--session',file,'--tools','read,write'],cwd,
     labels:{'herdr.space':'space-1','herdr.tab':'tab-2'},restart_env:{TEAMS_ROUTER:'1',SPIDER_ROAM_PI:pi,PI_INTERCOM_STABLE_ID:'test-router'}};
   const roster = {sessions:[saved],jobs:[],external:{name:'external.json',sha256:'a'.repeat(64),bytes:2},writers:{name:'writers.json',sha256:'b'.repeat(64),bytes:2},busy:[]};
   if (scenario === 'legacy') {
@@ -287,7 +287,7 @@ it.each(['success','unplaced','legacy','trial-migration-success','apply-migratio
     const proof={strictness:'migration' as const,valid:true,unknown:0,writers:census.writers,homes:[{...home,owner:null},{...otherStopped,owner:null},unchanged],
       turns:[{...turn,state:'stopped' as const},{session:otherStopped.sessionId,state:'stopped' as const},{session:unchanged.sessionId,state:'busy' as const}],busy:[{session:unchanged.sessionId,kind:'turn',ageMs:1}]};
     const recoveryPorts:RestartPorts={...ports,authorizeAbort,
-      replayInfo:async()=>({argv:actualArgv,cwd,labels:received!.terminal!.labels,restart_env:received!.env,address:'t2',created_ms:88,state:'live',pid:child.pid}),readInputs:<T,>(_site:unknown,_q:unknown,parse:(v:unknown)=>T):T=>parse(migrationInputs),
+      replayInfo:async()=>({keep:(received as {keep?:boolean}).keep,argv:actualArgv,cwd,labels:received!.terminal!.labels,restart_env:received!.env,address:'t2',created_ms:88,state:'live',pid:child.pid}),readInputs:<T,>(_site:unknown,_q:unknown,parse:(v:unknown)=>T):T=>parse(migrationInputs),
       migration:async()=>({census:{...proof,homes:[live?{...home,owner:{pid:child.pid,birth:child.startIdentity}}:{...home,owner:null},{...otherStopped,owner:null},unchanged],
         turns:[{...turn,state:live?'idle':'stopped'},{session:otherStopped.sessionId,state:'stopped'},{session:unchanged.sessionId,state:'busy'}]} as Awaited<ReturnType<NonNullable<RestartPorts['migration']>>>['census'],restarters:{ok:true,strictness:'migration'}})};
     const recoveryRoster={...roster,sessions:migrationInputs.sessions};

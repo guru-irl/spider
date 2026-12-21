@@ -11,7 +11,7 @@ import {claimSync} from '../deploy-sync-process';
 import {digest,encode,slot,type HubChannel} from '../deploy-hub-channel';
 import {artifactPath,encodeReceipt,type Site} from '../deploy-wire';
 import type {MigrationState,Pin} from '../fleet-migration';
-import type {Driver} from '../deploy-ledger-delivery';
+import type {Driver} from '../deploy-driver';
 import {helperPins} from './deploy-helper-fixture';
 
 function fixture(){

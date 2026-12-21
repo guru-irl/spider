@@ -21,6 +21,7 @@ import {lstatSync} from 'node:fs';
 import {ledgerSources} from './deploy-ledger-managers';
 import {preStopScope} from './deploy-trial-authority';
 import {journalWriterEnrollment,productionSiteFence,readApplyRoster,readTrialRoster,revokeSitePermits} from './deploy-ledger-site-evidence';
+import {sitePlan} from './deploy-preparation-plan';
 import {siteBackups} from './deploy-site-backup';
 import {verifiedSyncChanges,backupSources,verifiedSyncCopies,verifyBackupSet} from './deploy-ledger-backup';
 import {requireMigrationQuiet} from './deploy-roster';
@@ -40,14 +41,11 @@ import {launchBindings,type LaunchIO} from './deploy-site-launch';
 import {requireSite,sha} from './deploy-site-physical';
 import type {TrialHandlers,TrialRequest,TrialInputs} from './deploy-wire';
 
-type Preparation=Omit<TrialWorkerIO['preparation'],'approvedScope'|'cold'|'readInventory'|'settlement'|'retirementProof'|'syncAction'|'streams'|'backup'|'backupResult'|'backupPorts'|'verify'>;
 export type SiteBindings={
   publishedReadiness?(record:RetainedSite,installAction:string):Promise<SiteReadiness>;
   apply?(record:RetainedSite):NonNullable<TrialWorkerIO['apply']>['phases'];
   ports(site:Site,run:string,head:string):MigrationPorts;
   probe:ProbeIO;launch:LaunchIO;
-  preparation(record:RetainedSite):{preparation:Preparation};
-  barrier(state:MigrationState):Promise<readonly Pin[]>;
 };
 const encode=(v:unknown)=>Buffer.from(canonicalJson(v));
 function physicalSources(record:RetainedSite){
@@ -76,7 +74,7 @@ async function physicalGrant(local:Site,run:string,expectedHead:string,bindings:
     }
     requireSite(privateBytes(file,1048576).equals(bytes),'legacy-input-mismatch');
     return parseRequest(encode({...pause,action,parent,ordinal:0,inputsSha256:sha(bytes)}));
-  },bindings.barrier,mode);
+  },async head=>head.events.flatMap(e=>e.kind==='permit'?[e.pin]:[]),mode);
   const enrollment=journalWriterEnrollment(discovery.roots,authority,mode);
   const sample:TrialWorkerIO['preparation']['cold']=async (_,at)=>{
     await current();
@@ -87,7 +85,7 @@ async function physicalGrant(local:Site,run:string,expectedHead:string,bindings:
   };
   // Nested preparation checks cannot reuse the caller's exclusive evidence slot.
   const cold:typeof sample=(target,at)=>sample(target,reserveObservation(site,at));
-  const {preparation}=bindings.preparation(record);
+  const preparation=sitePlan(record);
   const {local:backups,pins}=siteBackups(record,cold);
   const observations=siteObservations(record,site,basis,sources,legacy);
   const launch=launchBindings(record,site,sources,legacy,bindings.launch,observations);

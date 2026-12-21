@@ -19,8 +19,9 @@ import {readRoute} from './deploy-owner';
 import {privateBytes} from './fleet-observe';
 import {parsePreflightInputs,refreshingPreconditions,type SiteReadiness} from './deploy-preflight';
 import {hubChannel,requireHub,same,type EnrollmentReader,type Machine,type HubChannel} from './deploy-hub-channel';
+import {hubPreparation} from './deploy-hub-preparation';
 import {physicalDelivery} from './deploy-hub-delivery';
-import {applyCensus,physicalBindings,physicalPinVerifier} from './deploy-hub-bindings';
+import {applyCensus,physicalBindings} from './deploy-hub-bindings';
 import type {MigrationJournal} from './fleet-migration';
 import type {DeployOperation} from './deploy-approve';
 
@@ -34,7 +35,6 @@ export type HubJoin={
   site(site:Site,run:string):Omit<SiteBindings,'ports'>;
   currentDocuments:CurrentDocuments;
   plugin(owner:OwnerDeployment,trial:TrialHeader&ComposedTrial):Promise<Omit<JournalTrialPorts,'preparation'|'delivery'> & {
-    preparation:Omit<JournalTrialPorts['preparation'],'verifyPins'>;
     phases:ReadonlyMap<Phase,Provider>;
     adapters(member:ComposedSite):SiteAdapters;
   }>;
@@ -97,11 +97,6 @@ export function trialInputDocument(other:InputDocument):InputDocument {
     }
     return other(d,machine,verb,sample,refs,scope);
   };
-}
-
-function preparationInputs(plugin:Awaited<ReturnType<HubJoin['plugin']>>,channel:HubChannel):JournalTrialPorts['preparation'] {
-  return {...plugin.preparation,verifyPins:physicalPinVerifier(channel),
-    inputDocument:trialInputDocument(plugin.preparation.inputDocument)};
 }
 
 export function hubOwner(root:string,ports:HubJoin):TrialOwnerIO {
@@ -182,7 +177,8 @@ export function hubOwner(root:string,ports:HubJoin):TrialOwnerIO {
       const io=spec.cut.mode==='apply' && ports.apply?await ports.apply.conversion(owner,trial,connected):undefined;
       const conversion=io && {...io,...physicalScan(trial.record,connected),ready:{...io.ready,
         async activateLoaders(){await connected.activateLoaders(await trial.record.read());}}};
-      return {services,conversion,plugin:{...plugin,preparation:preparationInputs(plugin,connected),
+      const preparation=hubPreparation(owner.sites.get(spec.hub)!.ctx.site,connected,owner.retained.scope,()=>trial.record.read());
+      return {services,conversion,plugin:{...plugin,preparation:{...preparation,inputDocument:trialInputDocument(preparation.inputDocument)},
         delivery:physicalDelivery(connected,spec,owner.sites.get(spec.hub)!.ctx.site,owner.retained.scope.cohort,()=>trial.record.read())},site(member){
         const approved=pins.get(member.ctx.site.machine);requireHub(approved,'pins-missing');
         return {pins:approved,adapters:plugin.adapters(member)};

@@ -13,6 +13,7 @@ for n in {1..7}; do
   mkdir -m 700 "$batch/$n" "$batch/$n/manager"
   # The pinned core delegates startup outside the namespace if it sees
   # /run/user. Expose the native manager only at the observer's private path.
+  # setsid gives the runner a visible group instead of a host-only PGID (0).
   sudo /usr/bin/unshare --pid --fork --mount-proc --kill-child --propagation private -- /bin/sh -ec '
     /usr/bin/mount --bind "$1" "$2"
     /usr/bin/mount --bind "/run/user/$3" "$2/manager"
@@ -22,7 +23,11 @@ for n in {1..7}; do
   ' site "$batch/$n" "$scratch/e2" "$(id -u)" -u "$(id -un)" -- /usr/bin/env -i \
     PATH="$PATH" HOME="$HOME" USER="$(id -un)" CI=true GITHUB_ACTIONS=true \
     SPIDER_HERDR_E2E_HC="$scratch/herdr-ci/hc" SPIDER_HERDR_E2E_BOX_INPUTS_SHA256="$SPIDER_HERDR_E2E_BOX_INPUTS_SHA256" \
-    /bin/sh -ec 'umask 022; exec node scripts/herdr-e2e.mjs --built --tier headless --story R26-box'
+    /usr/bin/setsid --wait /bin/sh -ec '
+      umask 022
+      test "$(/bin/ps -o pgid= -p $$ | tr -d " ")" = "$$"
+      exec node scripts/herdr-e2e.mjs --built --tier headless --story R26-box
+    '
 done
 node --input-type=module - "$batch" <<'JS'
 import assert from 'node:assert/strict';

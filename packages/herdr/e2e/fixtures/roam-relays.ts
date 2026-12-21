@@ -84,7 +84,7 @@ function checked(result: HcResult, what: string): Record<string, unknown> {
   return result.json as Record<string, unknown>;
 }
 
-export async function extraCore(suite: Suite, namespace: 'b' | 'c' | 'e' | 'f' | 'g' | 'h', side: `ledger-${string}` | 'relay-target' | 'relay-backup' | 'direct-target' | 'box-b' | 'box-next'): Promise<V0FixtureCore> {
+export async function extraCore(suite: Suite, namespace: 'b' | 'c', side: 'relay-target' | 'relay-backup' | 'direct-target' | 'box-b' | 'box-next'): Promise<V0FixtureCore> {
   const cores = suite.cores!;
   const env: Record<string, string> = { ...cores.dest.env, HC_SESSION: namespace, HOME: suite.ownPath(join(suite.root, `h${namespace}`)),
     TMPDIR: suite.ownPath(join(suite.root, `t${namespace}`)), XDG_CONFIG_HOME: suite.ownPath(join(suite.root, `c${namespace}`)) };
@@ -108,7 +108,7 @@ export async function extraCore(suite: Suite, namespace: 'b' | 'c' | 'e' | 'f' |
   return { side, namespace, socket, env, coreId: core.id, pid: status.pid };
 }
 
-export async function viaRoute(suite: Suite, destination: V0FixtureCore, index: 2 | 3 | 4 | 5 | 6 | 7): Promise<string> {
+export async function viaRoute(suite: Suite, destination: V0FixtureCore, index: 2 | 3): Promise<string> {
   const descriptor = suite.ownPath(join(suite.root, `via-i${index}.json`));
   const via = suite.ownPath(join(suite.root, 'bin', `via-i${index}`));
   await writeFile(descriptor, JSON.stringify({ root: suite.root, env: destination.env, log: suite.cores!.viaLog,
@@ -119,14 +119,14 @@ export async function viaRoute(suite: Suite, destination: V0FixtureCore, index: 
 }
 
 export async function stageMachine(suite: Suite, core: V0FixtureCore, machineId: string, alias: string, name: string,
-  packed: IntercomBuild = suite.packed): Promise<V0FixtureMachine> {
+  packed: IntercomBuild = suite.packed, sessions: 'fixture' | 'pi' = 'fixture'): Promise<V0FixtureMachine> {
   const base = suite.ownPath(join(suite.root, name)), root = suite.ownPath(join(base, 'g'));
   await mkdir(base, { recursive: true, mode: 0o700 });
   const staged = await stageRoamDestination({ root: base, sourceAgent: suite.directories.PI_CODING_AGENT_DIR,
     box: root, home: core.env.HOME, release: packed.root, sourceRelease: suite.packed.root, checkout: checkoutRoot(), cli: packed.roamCli });
   await copyFile(join(suite.directories.PI_CODING_AGENT_DIR, 'models.json'), join(staged.agent, 'models.json'));
   await copyFile(join(suite.directories.SPIDER_GLOBAL_ROOT, 'config.json'), join(root, 'config.json'));
-  await mkdir(join(staged.agent, 'sessions'), { recursive: true, mode: 0o700 });
+  if (sessions === 'fixture') await mkdir(join(staged.agent, 'sessions'), { recursive: true, mode: 0o700 });
   suite.ledger.update(ledger => { (ledger.intercomDirectories ??= []).push(join(staged.agent, 'intercom')); });
   const env = { ...suite.env, ...core.env, HC_SESSION: core.namespace, HC_SOCKET: core.socket,
     HOME: core.env.HOME, PI_CODING_AGENT_DIR: staged.agent, PI_CODING_AGENT_SESSION_DIR: join(staged.agent, 'sessions'),

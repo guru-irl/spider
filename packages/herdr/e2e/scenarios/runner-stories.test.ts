@@ -67,7 +67,10 @@ describe(`Herdr ${options.tier} stories`, () => {
         else await story.run(suite);
       });
     } catch (error) { failure = error; }
-    try { cleanup = await suite?.close(); } catch (error) { cleanupFailed = true; failure = new Error(`cleanup failed: ${String(error)}; scenario: ${String(failure ?? 'returned')}`); cleanup = (error as { details?: unknown }).details; }
+    // A repeated box qualification can create 35 pairs of unpacked releases.
+    // Evidence and cleanup proofs live outside the disposable site root.
+    try { cleanup = await suite?.close({ removeRoot: story.id === 'R26-box' && !failure }); }
+    catch (error) { cleanupFailed = true; failure = new Error(`cleanup failed: ${String(error)}; scenario: ${String(failure ?? 'returned')}`); cleanup = (error as { details?: unknown }).details; }
     if (failure) {
       record(story.id, failureStatus(failure, cleanupFailed), String((failure as Error).message ?? failure), startedAt, suite, cleanup);
       throw failure;

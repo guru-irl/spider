@@ -3,7 +3,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { connect, createServer } from 'node:net';
-import { chmod, copyFile, cp, lstat, mkdir, readFile, readlink, writeFile } from 'node:fs/promises';
+import { copyFile, cp, lstat, mkdir, readFile, readlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { expect, vi } from 'vitest';
@@ -54,7 +54,7 @@ export async function startBox(suite: Suite, packages: BoxPackages): Promise<{ b
   expect(routes.exitCode, routes.stderr).toBe(0);
   expect(routes.json).toMatchObject({ machines: expect.arrayContaining([expect.objectContaining({ name: alias, id: core.coreId })]) });
   expect(core.coreId).not.toBe(hub.core.coreId);
-  const machine = await stageMachine(suite, core, randomUUID(), alias, 'm1', installed);
+  const machine = await stageMachine(suite, core, randomUUID(), alias, 'm1', installed, 'pi');
   const { root, agent, env, machineId } = machine;
   const pkg = suite.ownPath(await json(join(root, 'roam/active-release.json')));
   await cp(join(old, 'node_modules'), join(pkg, 'node_modules'), { recursive: true, verbatimSymlinks: true });
@@ -79,10 +79,8 @@ export async function startBox(suite: Suite, packages: BoxPackages): Promise<{ b
   // A new, idle Pi has no persisted leaf. Resume a real offline turn so the
   // snapshot reader can verify the session header, model and thinking level.
   const cwd = await suite.projectInHome(core.env.HOME, ['project']);
-  // stageMachine creates sessions as 0700. Match the permissions of Pi's
-  // default tree inside this private agent directory, including new files.
+  // Let Pi create the session tree under the runner's normal umask (022).
   const sessions = suite.ownPath(join(agent, 'sessions'));
-  await chmod(sessions, 0o755);
   const seedEnv = { ...env };
   delete seedEnv.PI_CODING_AGENT_SESSION_DIR;
   const seed = await suite.invoke(suite.pi.launcher, ['-p', '[[e2e:seed]]'], seedEnv, cwd);
@@ -92,6 +90,7 @@ export async function startBox(suite: Suite, packages: BoxPackages): Promise<{ b
   if (typeof recorded?.sessionFile !== 'string') throw Error('missing persisted session');
   const file = suite.ownPath(recorded.sessionFile);
   expect(dirname(dirname(file))).toBe(sessions);
+  expect((await lstat(sessions)).mode & 0o777).toBe(0o755);
   expect((await lstat(dirname(file))).mode & 0o777).toBe(0o755);
   expect((await lstat(file)).mode & 0o777).toBe(0o644);
   const terminal = await startResident(suite, { ...machine, hc: suite.cores!.wrapper, home: core.env.HOME }, { cwd, file });

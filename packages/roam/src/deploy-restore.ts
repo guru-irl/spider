@@ -7,7 +7,7 @@ import { journalStep, readInputs } from './deploy-action';
 import { grantService, readAdmission, readServicePermit, revokePermits, setAdmission } from './deploy-admission';
 import { createAbortAuthorizer, pinClosedPause, pinContinuation, type AbortProof, type ContinuationVerdict, type Ref } from './deploy-continue';
 import { adoptionSelectionDigest, checkAdoption, parseLaunchEvidence, type RestartEvidence } from './deploy-health';
-import { restoreExternal, type PinnedCoreRoute, type RestarterStrictness } from './deploy-inhibit';
+import { namedRestarterHold, restoreExternal, type PinnedCoreRoute, type RestarterStrictness } from './deploy-inhibit';
 import { parseRestartInputs, restartProvider, type RestartPorts } from './deploy-supervisor';
 import { observePause, withPauseInputs, type PauseBindings } from './deploy-pause';
 import { parseReplacements } from './deploy-replacements';
@@ -195,7 +195,8 @@ async function external(c:Context,terminals:Record<string,string>,artifacts:Arti
   await c.fence(verified?'normal':'services');
   const result=await io.restoreExternal(site,plan.external.artifact,plan.external.from,plan.journal,verified,plan.route,at,plan.strict,
     terminals,plan.release.kind==='published'?plan.release.replacements:null,verified?'deferred':'services');
-  requireState(result.ok && result.strictness===plan.strict && !result.warnings?.length && await inspect()==='after','unknown-effect');
+  requireState(result.ok && result.strictness===plan.strict && !result.warnings?.length && await inspect()==='after',
+    verified && !result.ok && namedRestarterHold(result.reason)?result.reason:'unknown-effect');
   const data=privateBytes(artifactPath(site,q.run,q.action,'act','restore.json'),1048576);
   const row=strictFleetJson(data) as Record<string,unknown>;
   requireState(row.version===1 && row.run===q.run && row.generation===plan.generation && row.prior===plan.external.artifact.sha256);
@@ -284,7 +285,10 @@ async function finish(c:Context,artifacts:Artifact[]) {
     artifacts.push({name,bytes:data.length,sha256:hash(data)});
   }
   try { await external(c,terminals,artifacts); }
-  catch { throw Error('keep not restored'); }
+  catch (error) {
+    if (error instanceof Error && namedRestarterHold(error.message)) throw error;
+    throw Error('keep not restored');
+  }
 }
 async function facts(c:Context,acting:boolean) {
   const {q,site,plan,base}=c,done=q.step==='finish',mode=done?'normal':'services';

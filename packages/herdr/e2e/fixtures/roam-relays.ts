@@ -24,7 +24,7 @@ import { mark, text, tool } from './child-scripts.js';
 import { associateNativeFixtureFolder, associatePrivateFixtureFolder, stageRoamDestination, type FixtureStores } from './roam-destination.js';
 import ciStories from '../controls/ci-stories.json' with { type: 'json' };
 import { assertSocketPath, checkoutRoot, HarnessError, scratchRoot } from '../harness/environment.js';
-import { verifyPackedRoot, type PackedBuild } from '../harness/pack.js';
+import { verifyPreviousIntercomRoot, type IntercomBuild } from '../harness/pack.js';
 import { realHcBinary, runHc, type HcResult } from '../harness/hc.js';
 import { writeScript, type RpcDriver } from '../harness/pi.js';
 import { spawnOwned, type OwnedProcess } from '../harness/processes.js';
@@ -46,15 +46,15 @@ export interface V0FixtureCore { side: string; namespace: string; socket: string
 export interface V0FixtureMachine { machineId: string; alias: string; core: V0FixtureCore; root: string; agent: string; cli: string; env: Record<string, string>; legacyPlacement: boolean }
 export interface RelayEndpoint { id: string; machineId: string; alias: string; pi: RpcDriver; root: string; agent: string; file: string }
 
-export async function previousIntercomBuild(suite: Suite, directory: string = join(scratchRoot(), 'compat-intercom')): Promise<PackedBuild> {
+export async function previousIntercomBuild(suite: Suite, directory: string = join(scratchRoot(), 'compat-intercom')): Promise<IntercomBuild> {
   const missing = () => new HarnessError('missing-prerequisite',
     'The pinned intercom package is missing or incomplete. On Linux, run `bash scripts/ci/build-legacy-intercom.sh` from the checkout root. Move an incomplete compatibility directory aside first.');
   let revision: string;
   try { revision = (await readFile(join(directory, 'revision'), 'utf8')).trim(); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw missing(); throw error; }
   if (revision !== ciStories.legacyIntercom.revision || !existsSync(join(directory, 'stores.mjs'))) throw missing();
-  let packed: PackedBuild;
-  try { packed = verifyPackedRoot(join(directory, 'package')); }
+  let packed: IntercomBuild;
+  try { packed = verifyPreviousIntercomRoot(join(directory, 'package')); }
   catch (error) {
     if (error instanceof HarnessError && ['packed-root-missing', 'packed-entry-missing'].includes(error.code)) throw missing();
     throw error;
@@ -119,7 +119,7 @@ export async function viaRoute(suite: Suite, destination: V0FixtureCore, index: 
 }
 
 export async function stageMachine(suite: Suite, core: V0FixtureCore, machineId: string, alias: string, name: string,
-  packed: PackedBuild = suite.packed): Promise<V0FixtureMachine> {
+  packed: IntercomBuild = suite.packed): Promise<V0FixtureMachine> {
   const base = suite.ownPath(join(suite.root, name)), root = suite.ownPath(join(base, 'g'));
   await mkdir(base, { recursive: true, mode: 0o700 });
   const staged = await stageRoamDestination({ root: base, sourceAgent: suite.directories.PI_CODING_AGENT_DIR,

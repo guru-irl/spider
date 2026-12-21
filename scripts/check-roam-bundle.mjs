@@ -14,26 +14,31 @@ function checkImports(code, path) {
   const tree = ts.createSourceFile(path, code, ts.ScriptTarget.Latest, false, ts.ScriptKind.JS);
   if (tree.parseDiagnostics.length) throw new Error(`invalid roaming JavaScript: ${path}`);
   const cliMain = basename(path) === "cli-main.mjs";
+  // Resolve the TypeScript exports once, not for every node in the bundle.
+  const { isStringLiteralLike, isCallExpression, isIdentifier, forEachChild, SyntaxKind } = ts;
   const visit = node => {
-    if (cliMain && ts.isStringLiteralLike(node) && forbiddenRoamDependency(node.text)) {
-      throw new Error(`heavyweight dependency ${node.text} in roaming entry: ${path}`);
+    if (isStringLiteralLike(node)) {
+      if (cliMain && forbiddenRoamDependency(node.text)) {
+        throw new Error(`heavyweight dependency ${node.text} in roaming entry: ${path}`);
+      }
+      if (node.text.trim() === "A runtime request file is required") {
+        throw new Error(`unexpected remote runtime main in roaming entry: ${path}`);
+      }
+      if (node.text.startsWith("@earendil-works/pi-")) {
+        throw new Error(`pi import in roaming entry: ${path}`);
+      }
+    } else if (isCallExpression(node)) {
+      const { expression, arguments: args } = node;
+      if (isIdentifier(expression) && /^runPaneEndpointCli(?:\$\d+)?$/.test(expression.text) &&
+          args[0] && /\bprocess\s*\.\s*argv\b/.test(args[0].getText(tree))) {
+        throw new Error(`unexpected pane endpoint main in roaming entry: ${path}`);
+      }
+      if ((expression.kind === SyntaxKind.ImportKeyword || isIdentifier(expression) && expression.text === "require") &&
+          (args.length !== 1 || !isStringLiteralLike(args[0]))) {
+        throw new Error(`pi import cannot be excluded from a nonliteral import in roaming entry: ${path}`);
+      }
     }
-    if (ts.isStringLiteralLike(node) && node.text.trim() === "A runtime request file is required") {
-      throw new Error(`unexpected remote runtime main in roaming entry: ${path}`);
-    }
-    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && /^runPaneEndpointCli(?:\$\d+)?$/.test(node.expression.text) &&
-        node.arguments[0] && /\bprocess\s*\.\s*argv\b/.test(node.arguments[0].getText(tree))) {
-      throw new Error(`unexpected pane endpoint main in roaming entry: ${path}`);
-    }
-    if (ts.isStringLiteralLike(node) && node.text.startsWith("@earendil-works/pi-")) {
-      throw new Error(`pi import in roaming entry: ${path}`);
-    }
-    if (ts.isCallExpression(node) && (node.expression.kind === ts.SyntaxKind.ImportKeyword ||
-      ts.isIdentifier(node.expression) && node.expression.text === "require") &&
-      (node.arguments.length !== 1 || !ts.isStringLiteralLike(node.arguments[0]))) {
-      throw new Error(`pi import cannot be excluded from a nonliteral import in roaming entry: ${path}`);
-    }
-    ts.forEachChild(node, visit);
+    forEachChild(node, visit);
   };
   visit(tree);
   if (code.includes("node_modules/@earendil-works/pi-")) throw new Error(`pi import in roaming entry: ${path}`);

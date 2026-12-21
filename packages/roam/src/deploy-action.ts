@@ -326,7 +326,8 @@ export async function settle(run:FleetRun,q:Request,route:DeployRoute|null,ctx:S
     if (!privateBytes(file,65536).equals(json(receipt))) throw Error("receipt-invalid");
     save(join(inbox,`${nonce}.proof`),{claim:digest,read:hash(encodeReceipt(reply)),capture:hash(bytes),effect:claim.effectSha256,observation:observation.digest});
     const jobsBefore=run.spec.version===3 && q.step==='pause'?expectedEffect(run.directory,q).jobs:undefined;
-    return verifyReceipt(run,{target:q.target,action:q.action,reference},observation,jobsBefore);
+    const event = verifyReceipt(run,{target:q.target,action:q.action,reference},observation,jobsBefore);
+    return entry.restoreOf && event.kind === "success" ? {...event,receiptSha256:digest} : event;
   } catch (e) {
     if (e instanceof Error && ["receipt-invalid","evidence-conflict"].includes(e.message)) return {...entry.intent,kind:"hold",reason:"evidence-conflict"};
     return pending;
@@ -522,7 +523,8 @@ export async function recoverOutcome(run:FleetRun,q:Request,ctx:SettleContext,ch
         if (r.role === "act") return act;
         let read = await local.readReceipt(s,r,key);
         if (read.state === "unknown" && lstatSync(path(s,r,"started.json"),{throwIfNoEntry:false})) read = await orphan(r);
-        waiting = read.state === "in-flight" || launched && (read.state === "absent" || read.state === "unknown");
+        waiting = read.state === "in-flight" || read.state === "unknown" && read.reason === "pending" ||
+          launched && (read.state === "absent" || read.state === "unknown");
         return read;
       },
     }});

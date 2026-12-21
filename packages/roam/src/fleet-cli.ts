@@ -71,8 +71,8 @@ async function receiptSelection(run: FleetRun, file: string): Promise<{ target: 
     const inbox = join(run.directory, "inbox"), path = resolve(file), reference = basename(path);
     if (dirname(path) !== inbox) throw new Error("receipt-invalid");
     await privateDir(inbox);
-    const match = /^([0-9a-f-]{36})\.([0-9a-f-]{36})\.json$/.exec(reference);
-    if (!match || !isMachineId(match[1]) || !uuid.test(match[2])) throw new Error("receipt-invalid");
+    const match = /^([0-9a-f-]{36})\.([0-9a-f]{64})\.json$/.exec(reference);
+    if (!match || !isMachineId(match[1])) throw new Error("receipt-invalid");
     const fd = await privateFile(path, "receipt-invalid"); await fd.close();
     return { target: match[1], action: match[2], reference };
   } catch { throw new Error("receipt-invalid"); }

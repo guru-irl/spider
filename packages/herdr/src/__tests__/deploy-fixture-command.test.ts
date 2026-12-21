@@ -20,3 +20,11 @@ it('records an authenticated background action from the fixture run slot',()=>{
   expect(events).toHaveLength(1);
   expect(JSON.parse(readFileSync(join(root,events[0]),'utf8'))).toEqual({verb:'install',action});
 });
+
+it('requires an explicit fixture decision rather than a Linux approval terminal',async()=>{
+  const {fixtureApproval}=await import('../../e2e/fixtures/roam-deploy-approval.js');
+  const session=randomUUID(),args=['--approve','/candidate.tar'];
+  expect(()=>fixtureApproval(args,undefined)).toThrow('decision');
+  expect(fixtureApproval(args,{session,id:'D7'})).toEqual({args:[...args,'--decision','D7'],session});
+  expect(()=>fixtureApproval([...args,'--decision','D8'],{session,id:'D7'})).toThrow('decision');
+});

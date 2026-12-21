@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { bindLaunch, consumeLaunch, grantLaunch, setAdmission } from '../deploy-admission';
+import { createSessionLeases } from '@spider/herdr/sessions/lease';
 import { claimIdLock } from '@spider/herdr/sessions/id-lock';
 import { createProcessPresence } from '@spider/herdr/sessions/presence';
 import type { SessionId, Owner, TerminalAddress } from '@spider/herdr/contracts';
@@ -19,7 +20,7 @@ import { recoveryJournal } from '../deploy-recovery-journal';
 import { parseRestartInputs } from '../deploy-supervisor';
 import { deployFakes } from './deploy-fakes';
 
-async function fixture(withTerminal = false) {
+async function fixture(withTerminal = false, leaseMode?: 'switch'|'bookkeeping'|'wrong pid'|'wrong birth'|'wrong boot'|'other session') {
   const base=mkdtempSync(join(tmpdir(),'stop-scope-')),agentDir=join(base,'agent'),root=join(agentDir,'spider'),herdr=join(root,'herdr');
   onTestFinished(()=>rmSync(base,{recursive:true,force:true}));
   const site={...deployFakes().site,root,agentDir,runDir:join(root,'roam/deploy/runs')}, machine=site.machine, run='00000000-0000-4000-8000-000000000020';
@@ -31,7 +32,7 @@ async function fixture(withTerminal = false) {
     const sessionId=`00000000-0000-4000-8000-0000000000${pid}` as SessionId, file=join(agentSessions,`${pid}.jsonl`);
     const birth=`birth-${pid}`, identity={pid,startIdentity:birth};
     writeFileSync(file,'transcript',{mode:0o600});
-    const lock=await claimIdLock(herdr,sessionId,identity,async()=>({kind:'absent'}),{bootId:async()=>boot});
+    const lock=await claimIdLock(herdr,leaseMode==='other session' && pid===11?'different':sessionId,identity,async()=>({kind:'absent'}),{bootId:async()=>leaseMode==='wrong boot'?'other':boot});
     await presence.record({...identity,sessionId,sessionFile:file,kind:'top-level',sessionName:null,hcAddress:withTerminal && pid===11?'t11' as TerminalAddress:null});
     const session:Session={home:{sessionId,owner:{pid,birth},machine,role:'ordinary',epoch:1,build:'original'},uid,boot,
       core:'core',terminal:`t${pid}`,cwd:root,file,kind:'managed',launcher:'herdr-pane',createdAt:1,provider:'p',model:'m',thinking:'off'};
@@ -46,6 +47,13 @@ async function fixture(withTerminal = false) {
       launch:{program:'/bin/pi',argv:[],cwd:session.cwd,variables:{}}},{pid,startIdentity:birth});
   };
   if(withTerminal)await terminal(first.session,11,'birth-11','1'.repeat(32));
+  if(leaseMode){
+    const leases=createSessionLeases(herdr),identity={pid:leaseMode==='wrong pid'?22:11,startIdentity:leaseMode==='wrong birth'?'reused':'birth-11'};
+    const own={...presence,async list(){return (await presence.list()).filter(p=>p.pid!==identity.pid);}};
+    const lease=await leases.claim(first.session.file,identity,{presence:own,leases,processes:async()=>[],probe:async()=>({kind:'absent'})},
+      leaseMode==='switch'?{mode:'switch',sessionId:first.session.home.sessionId as SessionId}:{mode:'bookkeeping'});
+    expect(lease.bootId).toBeUndefined();
+  }
   const writers=await captureWriters(site,{sessions,jobs:[]},[base],boot,{
     async table(){return `11 1 11 ${uid} pi\n12 1 12 ${uid} pi`;},
     async probe(pid){return {uid,boot,birth:`birth-${pid}`,path:'/bin/node',executable:'a'.repeat(64)};},
@@ -111,12 +119,17 @@ it.each(['no intent','failed','other owner','unexpected lock','extra transcript'
     await expect(f.read()).rejects.toThrow('trial-former-writers-unbound');
   });
 
-async function restart(change:'unmapped'|'same'|'new', reply?:string, generation=0){
-  const f=await fixture(change!=='unmapped');
+async function restart(change:'unmapped'|'same'|'new', reply?:string, generation=0, withLease=false){
+  const f=await fixture(change!=='unmapped',withLease?'switch':undefined);
   const {root,run,herdr,first,history,stop,machine,read}=f;
   const {sessionId}=first.session.home,key=randomBytes(32);
   stop.result={kind:'success'};history.push(stop);
   await first.lock.release();await first.remove();
+  const leases=createSessionLeases(herdr);
+  if(withLease){
+    const prior=await leases.get(first.session.file);
+    await leases.release(first.session.file,prior!.token,{mode:'switch'});
+  }
   const before=await read(),address=change==='new'?'t99':'t11';
   const {action,inputsSha256}=f.launch(reply??address,generation);
   const restart={intent:{step:'restart',target:machine,session:sessionId,action},result:null,inputsSha256};
@@ -131,6 +144,10 @@ async function restart(change:'unmapped'|'same'|'new', reply?:string, generation
   await publish(owner.startIdentity);
   await expect(read()).rejects.toThrow('trial-former-writers-unbound');
   expect(await bindLaunch(root,sessionId,`${action}.${claim!.token}`,{pid:owner.pid,birth:owner.startIdentity})).not.toBeNull();
+  if(withLease){
+    await claimIdLock(herdr,sessionId,owner,async()=>({kind:'absent'}),{bootId:async()=>'boot'});
+    await leases.claim(first.session.file,owner,{presence,leases,processes:async()=>[],probe:async()=>({kind:'absent'})},{mode:'bookkeeping'});
+  }
   return {...f,before,publish,owner,successor:{...first.session,terminal:address}};
 }
 
@@ -173,6 +190,29 @@ it.each(['wrong pid','wrong birth','wrong file','wrong cwd','wrong core','wrong 
     await expect(read()).rejects.toThrow(/trial-former-writers-unbound|ledger-former-writers-incomplete/);
   });
 
+it.each(['switch','bookkeeping'] as const)('uses the exact ID lock boot for the real %s lease',async mode=>{
+  const f=await fixture(true,mode);
+  const data=await readLedgerEvidence(f.site,await f.read(),async()=>({pins:[],residents:[]}),async()=>[]);
+  const expected={session:f.first.session.home.sessionId,pid:11,birth:'birth-11',boot:'boot'};
+  expect(data.claims.filter(c=>c.session===expected.session && c.boot)).toEqual([expected,expected]);
+});
+
+it.each(['wrong pid','wrong birth','wrong boot','other session','missing lock'] as const)('refuses a bootless lease with %s',async problem=>{
+  const f=await fixture(true,problem==='missing lock'?'switch':problem);
+  if(problem==='missing lock'){ f.history.push(f.stop);await f.first.lock.release(); }
+  await expect(readLedgerEvidence(f.site,await f.read(),async()=>({pins:[],residents:[]}),async()=>[])).rejects.toThrow('ledger-writer-incomplete');
+});
+
+it('binds the successor lease to the new terminal while watching both marker files',async()=>{
+  const f=await restart('new',undefined,0,true);
+  await f.terminal(f.successor,f.owner.pid,f.owner.startIdentity,'2'.repeat(32));
+  const data=await readLedgerEvidence(f.site,await f.read(),async()=>({pins:[],residents:[]}),async()=>[]);
+  expect(data.panes.map(row=>row.terminal)).toEqual(['t99']);
+  expect(data.claims.filter(c=>c.session===f.successor.home.sessionId && c.boot)).toEqual(Array(2).fill({
+    session:f.successor.home.sessionId,pid:f.owner.pid,birth:f.owner.startIdentity,boot:'boot'}));
+  expect(data.files.filter(row=>row.path.includes('/live-'))).toHaveLength(2);
+  expect(data.claims).toContainEqual({session:f.first.session.home.sessionId,pid:11,birth:'birth-11'});
+});
 
 it('does not excuse an absent lock when a pending stop is not the latest entry',async()=>{
   const f=await fixture();

@@ -1,7 +1,7 @@
 import {localBootId} from '@spider/herdr/sessions/id-lock';
 import {createDeployManagerPorts,createManagerJobs,type ManagerCommandPorts} from './maintenance-jobs';
 import {managers} from './deploy-inhibit-managers';
-import {hasServicePermit} from './deploy-admission';
+import {hasServicePermit,readAdmission} from './deploy-admission';
 import {canonicalJson} from './deploy-wire';
 import type {LedgerObservation,LedgerSources} from './deploy-ledger-managers';
 import type {RetainedSite} from './deploy-site-record';
@@ -27,10 +27,17 @@ export function siteSources(record:RetainedSite,triggers:TriggerIO,manager:Manag
     const prior=saved[0],original=prior.active?{pid:prior.pid,birth:prior.birth}:null;
     const observed=(await jobs.observeJobs(site.root)).filter(j=>j.label===service.id);
     requireSite(observed.length===1 && observed[0].pid===service.pid && observed[0].definitionSha256===service.sha &&
-      observed[0].path===prior.path && observed[0].node===prior.node,'manager-drift');
+      (observed[0].active?observed[0].path===prior.path:observed[0].path==='') && observed[0].node===prior.node,'manager-drift');
     const job=observed[0];
     if(job.active) await verifyServiceProcess(job,serviceIO(manager));
-    const authorized=job.active && await hasServicePermit(site.root,run,approved.generations[site.machine],job.label);
+    const generation=approved.generations[site.machine];
+    let authorized=job.active && await hasServicePermit(site.root,run,generation,job.label);
+    if(job.active && prior.active && !authorized){
+      // Finish retires permits before reopening admission. This observation
+      // checks the live manager identity above; it cannot issue a new permit.
+      const admission=await readAdmission(site.root);
+      authorized=admission.state==='valid' && admission.mode==='normal' && admission.run===run && admission.generation===generation;
+    }
     return {...frame,expected:enrolled.expected,machine:site.machine,run,service:{definition:service.sha,original,pid:job.pid,birth:job.birth,authorized}};
   },async setKeep(frame,pane,enabled){
     requireSite(canonicalJson(await source.observe(site,run))===canonicalJson(frame),'holder-drift');

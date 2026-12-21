@@ -89,6 +89,8 @@ it("accepts a matching fake policy and holds on a swapped vector addon", () => {
   }
   const policy={v:2,machines:{[machine]:{native:{tree:root,files:hashNativeClosure(root,list)}}}};
   expect(()=>verifyPolicyNativeClosure(policy,machine,"linux","x64")).not.toThrow();
+  const incomplete={v:2,machines:{[machine]:{native:{tree:root,files:policy.machines[machine].native.files.slice(1)}}}};
+  expect(()=>verifyPolicyNativeClosure(incomplete,machine,"linux","x64")).toThrow("native-policy-invalid");
   writeFileSync(join(root,"node_modules/sqlite-vec-linux-x64/vec0.so"),"swapped");
   expect(()=>verifyPolicyNativeClosure(policy,machine,"linux","x64")).toThrow("native-closure-mismatch");
 });

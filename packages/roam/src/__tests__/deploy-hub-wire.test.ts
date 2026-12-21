@@ -26,3 +26,11 @@ test.each(Object.keys(cases) as (keyof typeof cases)[])('strict %s request, inpu
   expect(()=>wire.parseTrialInput(verb,bytes({...input,extra:0}))).toThrow();
   expect(()=>wire.parseTrialOutput(verb,bytes({...output,extra:0}))).toThrow();
 });
+
+test.each(['sync-status','handler','cohort'])('requires an exact journal source for %s readback',kind=>{
+  const input={head,kind,source:pin,nonce:run},output={kind,pin};
+  expect(wire.parseTrialInput('refresh',bytes(input))).toEqual(input);
+  expect(wire.parseTrialOutput('refresh',bytes(output))).toEqual(output);
+  expect(()=>wire.parseTrialInput('refresh',bytes({...input,source:null}))).toThrow();
+  expect(()=>wire.parseTrialInput('refresh',bytes({...input,windows:[]}))).toThrow();
+});

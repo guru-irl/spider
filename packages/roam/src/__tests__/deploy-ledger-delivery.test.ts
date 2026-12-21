@@ -12,7 +12,7 @@ import { openSqliteRaw } from "@spider/db-core";
 import { describe, expect, it, onTestFinished } from "vitest";
 import { canonicalJson, type Artifact } from "../deploy-wire";
 import { deployFakes } from "./deploy-fakes";
-import { finalSync, observeStreams, withDeliveryPorts, type DeliveryContext, type DeliveryPorts, type Driver, type Inventory, type Pin, type StreamSample, type SyncRow } from "../deploy-ledger-delivery";
+import { finalSync, observeStatuses, observeStreams, withDeliveryPorts, type DeliveryContext, type DeliveryPorts, type Driver, type Inventory, type Pin, type StreamSample, type SyncRow } from "../deploy-ledger-delivery";
 
 const hub = "00000000-0000-4000-8000-000000000001";
 const one = "00000000-0000-4000-8000-000000000002";
@@ -161,6 +161,15 @@ describe("cold stream observation",() => {
     const inventory:Inventory={...data,digest:hash(canonicalJson(data))};
     const f=fixture();
     const observe=(origin:typeof at)=>observeStreams(site,inventory,origin,f.ports.cold,files=>files.map(file=>readV14Stream(file,hub)));
+    const windows=[{machine:one,startedAt:1,finishedAt:4,code:0,reason:'done'}];
+    const status={machine:one,connected:true,lastSyncAt:3,observedAt:5,backlog:0};
+    const statuses=()=>observeStatuses(site,inventory,at,f.ports.cold,windows,[one],copies=>{
+      expect(copies[0]).not.toBe(file);
+      expect(readFileSync(copies[0])).toEqual(original);
+      return [status];
+    });
+    expect(await statuses()).toEqual([status]);
+    status.lastSyncAt=6;await expect(statuses()).rejects.toThrow();
     const result=await observe(at);
     const raw=readFileSync(join(site.runDir,run,at.action,at.slot,result.name));
     expect(hash(raw)).toBe(result.sha256);

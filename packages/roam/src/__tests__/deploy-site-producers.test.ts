@@ -1,3 +1,4 @@
+import { piSessionId } from "./deploy-session-fixture";
 import {nativeClosureRelPaths} from '../deploy-v14-native-closure';
 import {readPublishedRecord} from '../deploy-publication-record';
 import {nativeFixture} from './deploy-native-fixture';
@@ -488,7 +489,7 @@ test('the hub baseline is enabled and running unless explicitly left disabled',(
 
 test('site policy binds each unique owner probe and its bounded retry budget',()=>{
   const command={path:'/opt/bin/idle',argv:['--read-only'],sha256:'a'.repeat(64)};
-  const probe={session:machine,command,timeoutMs:2000,deferMs:1000,maxDefers:3};
+  const probe={session:piSessionId(),command,timeoutMs:2000,deferMs:1000,maxDefers:3};
   const policy=(quiesce:unknown)=>bytes({v:2,machines:{[machine]:{...section,quiesce}}});
   const good=policy([probe]);
   expect(parseDeployPolicy(good).machines[machine].quiesce).toEqual([probe]);
@@ -500,10 +501,10 @@ test('site policy binds each unique owner probe and its bounded retry budget',()
 
 test('ten launches share one rolling exit wait and a cumulative probe budget',()=>{
   const command={path:'/opt/bin/idle',argv:[],sha256:'a'.repeat(64)};
-  const probe={session:machine,command,timeoutMs:5000,deferMs:20000,maxDefers:2};
-  const launches=Array.from({length:10},(_,i)=>({session:i?`00000000-0000-4000-8000-00000000001${i}`:machine,router:i===0,sha256:command.sha256}));
+  const probe={session:piSessionId(),command,timeoutMs:5000,deferMs:20000,maxDefers:2};
+  const launches=Array.from({length:10},(_,i)=>({session:i?piSessionId():probe.session,router:i===0,sha256:command.sha256}));
   const check=(quiesce:unknown)=>parseDeployPolicy(bytes({v:2,machines:{[machine]:{...section,launches,quiesce}}}));
-  expect(check([probe]).machines[machine].quiesce).toEqual([probe]);
+  expect(check([probe]).machines[machine]).toMatchObject({quiesce:[probe],launches});
   // 55s + 40s of probes leave exactly 10s for the site and 15s for the next exit.
   const other={...probe,session:launches[1].session,timeoutMs:10000,maxDefers:1};
   expect(check([probe,other]).machines[machine].quiesce).toEqual([probe,other]);

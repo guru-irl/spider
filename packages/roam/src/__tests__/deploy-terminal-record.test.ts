@@ -1,3 +1,4 @@
+import { piSessionId } from "./deploy-session-fixture";
 import {processStartTime} from '../../../subagents/src/process-identity';
 import {createServer} from 'node:net';
 import {once} from 'node:events';
@@ -17,7 +18,7 @@ const hash=(b:Buffer)=>createHash('sha256').update(b).digest('hex');
 function fixture(){
   const root=realpathSync(mkdtempSync(join(tmpdir(),'d18-')));
   onTestFinished(()=>rmSync(root,{recursive:true,force:true}));
-  const run='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',session='bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb' as SessionId;
+  const run='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',session=piSessionId() as SessionId;
   const site={...deployFakes().site,root,agentDir:join(root,'agent'),runDir:join(root,'roam/deploy/runs')};
   const action='a'.repeat(64),dir=join(site.runDir,run,action,'act');mkdirSync(dir,{recursive:true,mode:0o700});
   const pi=join(root,'pi'),file=join(root,'test session.jsonl'),cwd=join(root,'test work');
@@ -35,7 +36,7 @@ function fixture(){
   return {site,route,run,action,dir,owner,source,original,record,paths,request,pi};
 }
 
-it.each([true,false])('replays the pre-inhibition keep=%s and router definition through terminal.run',async keep=>{
+it.each([true,false])('replays a v7 owner and its pre-inhibition keep=%s and router definition through terminal.run',async keep=>{
   const f=fixture(),{site,route,run,owner,source,record,request,paths}=f;
   const epoch={pid:process.pid,birth:processStartTime(process.pid)!,startedAt:12345};
   const baseline={epoch,address:owner.address,createdAt:owner.created_ms,pid:owner.pid,birth:owner.birth,keep};

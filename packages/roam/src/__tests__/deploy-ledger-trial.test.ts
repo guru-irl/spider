@@ -22,7 +22,7 @@ import { expect, onTestFinished, test, vi } from 'vitest';
 import { deployFakes, fixtureBuild } from './deploy-fakes';
 import { workerPins } from '../fleet-record';
 import { canonicalJson, type Artifact, type Session } from '../deploy-wire';
-import { readTrialEvidence, requireTrial, restoreTrial, type RestorePorts } from '../deploy-ledger-trial';
+import { trialSuccessors, readTrialEvidence, requireTrial, restoreTrial, type RestorePorts } from '../deploy-ledger-trial';
 import { trialJournal } from './deploy-ledger-journal-fixture';
 import type { TrialPolicyIO } from '../deploy-ledger-policy';
 import { productionJournalBindings } from '../deploy-ledger-production';
@@ -210,6 +210,11 @@ test('trial stops at first plan and restores the controller last',async()=>{
   await expect(f.checkTrial()).resolves.toEqual(artifact);
   const evidence = await readTrialEvidence(f.root,f.next,f.apply,f.scopeBindings);
   expect(evidence.receipt).toEqual(artifact);
+  expect(trialSuccessors(f.root,evidence.receipt,f.next.hub,evidence.cut.policy)).toMatchObject([
+    {saved:{terminal:'old0'},owner:{terminal:'new0',home:{owner:{pid:71,birth:'new'}}}},
+  ]);
+  const forged={...artifact,artifact:{...artifact.artifact,sha256:hash('substitute')}};
+  expect(()=>trialSuccessors(f.root,forged,f.next.hub,evidence.cut.policy)).toThrow();
   expect(evidence.cut.mode).toBe('trial');
   expect(evidence.scope.window).toEqual({start:1,end:2000});
 });

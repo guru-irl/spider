@@ -558,6 +558,29 @@ test('a lost stage verification settles from evidence and a forged receipt preve
   expect(f.launch).not.toHaveBeenCalled();
 });
 
+test('apply accepts only the completed trial owner for keep and recovery',ctx=>{
+  const {expected,stage,reserves}=fixture(ctx);
+  const saved:import('../deploy-wire').Session={home:{machine:hub,role:'controller',sessionId:hub,epoch:null,owner:{pid:21,birth:'before'},build:'fixture'},
+    kind:'resident',launcher:'herdr-pane',uid:501,createdAt:15,boot:'boot',core:'local',terminal:'old',cwd:'/repo',file:'/file',provider:'test',model:'small',thinking:'low'};
+  const owner={...saved,home:{...saved.home,owner:{pid:32,birth:'after'}},terminal:'new',createdAt:23};
+  const observed=(row:typeof saved)=>draftObservation.restarterInventory(501,{units:[],shells:[],cron:[],panes:[{
+    address:row.terminal,session:hub,createdAt:row.createdAt,...row.home.owner!,keep:true,resume:null}]});
+  const config={...reserves.machines[hub],restarters:observed(saved),managers:[{kind:'launchd' as const,id:'fixture.service',owner:501,route:{coreId:'local',socket:'/fixture/core.sock'}},
+    {kind:'launchd' as const,id:'com.spider.roam.hub-v0',owner:501,route:{coreId:'local',socket:'/fixture/core.sock'}}]};
+  const bound={run,core:'local'},facts={...expected,restarters:observed(owner),sessions:[owner]};
+  const authority=[{saved,owner}];
+  expect(()=>snapshot.checkObservedPolicy(facts,config,stage.node,bound)).toThrow('snapshot-restarters');
+  expect(()=>snapshot.checkObservedPolicy(facts,config,stage.node,bound,authority)).not.toThrow();
+  for(const other of [{...owner,terminal:'substitute'},{...owner,createdAt:24},{...owner,home:{...owner.home,owner:{pid:32,birth:'reused'}}}]){
+    const replaced={...facts,sessions:[other],restarters:observed(other)};
+    expect(()=>snapshot.checkObservedPolicy(replaced,config,stage.node,bound,authority)).toThrow('snapshot-restarters');
+  }
+  const changed=structuredClone(facts);
+  changed.restarters.channels.recovery=[];
+  expect(()=>snapshot.checkObservedPolicy(changed,config,stage.node,bound,authority)).toThrow('snapshot-restarters');
+  expect(()=>snapshot.checkObservedPolicy(facts,config,stage.node,bound,[{saved:{...saved,createdAt:999},owner}])).toThrow('snapshot-restarters');
+});
+
 test('an unlisted trigger stops snapshot enrollment before installed inspection',async ctx=>{
   const f=fixture(ctx),restarters=idleRestarters();
   restarters.channels.timer.push({id:'unlisted.timer',owner:501,action:'inhibit',definitionSha256:sha});

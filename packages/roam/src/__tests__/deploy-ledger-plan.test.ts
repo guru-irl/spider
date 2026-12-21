@@ -130,6 +130,7 @@ it("collects format 2 into distinct private action slots and binds the inventory
   const content = JSON.parse(readFileSync(f.paths.get(pinKey(saved))!, "utf8"));
   const inventory: Inventory = { sources: source, stores: content.files.map((file: {path:string}) => file.path), state: [],
     replyBytes: f.scope.limits[source.machine].planBytes, digest: "e".repeat(64) };
+  f.site.runDir=join(source.globalRoot,"roam","deploy","runs");
   const one = anotherAction(f, "1"), two = anotherAction(f, "2");
   let coldCalls = 0;
   const collect = bindColdCollector(async (site,location) => {

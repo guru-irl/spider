@@ -897,6 +897,11 @@ it.each(['shim','keep','interrupted'])('restores a trial after a failed pause %s
       expect(plan).toBeNull();
       expect(state.roots.map(r=>r.intent.target)).toEqual([one.machine]);
       expect(failedPause(state,site,pause)?.ref.artifact.name).toBe('pause-hold.json');
+      // Exercise this guard independently of replay's permit barrier.
+      const peer=state.targets.find(target=>target.target!==site.machine)!;
+      const withStop={...state,targets:state.targets.map(target=>target===peer?{...target,history:[...target.history,
+        {intent:{step:'stop'}} as typeof target.history[number]]}:target)};
+      expect(()=>failedPause(withStop,site,pause)).toThrow('pause-recovery-unverified');
       const {action}=state.roots[0].intent;
       const pin={machine:one.machine,ref:ref('restored.json',action)};
       return [{kind:'proof',role:'restored',pin,observation:{...pin.ref,from:{run,action,slot:`observe-${'1'.repeat(32)}`}},expiresAt:2000}];
@@ -968,6 +973,25 @@ ${body}
   expect(JSON.parse(text)).toMatchObject({session:n.stop.session,outcome:reason??'idle'});
 });
 
+
+it('rechecks the stop permit after a quiesce deferral before writing intent',async()=>{
+  const f=fleet(),n=f.nodes[0],local=n.ports.local!,authorize=local.authorize;
+  const file=join(n.site.agentDir,'probe'),marker=file+'.once';
+  const script='#!/bin/sh\nif [ -f "$1" ]; then exit 0; fi; : > "$1"; exit 75\n';
+  writeFileSync(file,script,{mode:0o700});
+  const probe={session:n.stop.session!,command:{path:file,argv:[marker],sha256:digest(script)},timeoutMs:3000,deferMs:20,maxDefers:2};
+  let duringStop=false;
+  local.authorize=async(...args)=>{
+    const grant=await authorize(...args),wait=grant.process.wait;
+    return {...grant,quiesce:[probe],process:{...grant.process,async wait(ms){await wait(ms);if(duringStop)n.state.guarded=false;}}};
+  };
+  await n.pause();duringStop=true;
+  await expect(n.halt()).rejects.toThrow();
+  expect(existsSync(marker)).toBe(true);
+  expect(f.intents).toEqual([]);
+  expect(f.signals).toEqual([]);
+  expect(f.revoked()).toBe(true);
+});
 
 it.each(['busy','unverified','no time','missing revocation','started step'])('owner quiesce authorizes pre-write restore only after verified refusal: %s',async kind=>{
   const x=await applyFleet(),site=x.one.site,root=site.runDir;

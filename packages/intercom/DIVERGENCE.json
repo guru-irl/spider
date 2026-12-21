@@ -4,7 +4,7 @@
     {
       "path": "broker/broker.ts",
       "task": "4.3c",
-      "reason": "Route durable mail and confirm pair-revocation notices only after the addressed session acknowledges processing. Publish first-home adoption on the existing local registration; refuse later epoch changes. Retain physical receipt evidence across bridge reconnects. Opt-in move intake persists each local socket dispatch closure before acknowledging the bridge closure generation. After a restart, require a new close handshake before treating the stored generation as current. Use the active bridge for homeless move-capable recipients. During a bridge outage, allow direct local delivery to unfenced residents whose intake is open. Check disk fences for ordinary local delivery only on hosts with a POSIX uid. Advertise Spider identity and federation capability in private-socket health. Normalize local accents on registration and presence without projecting them to federation. Serve negotiated box polls on the private socket, recheck source admission at pickup, and refuse unpicked resident work when a fence is installed. Mark negotiated asks for local turn and reply handling. Confirm the resolved recipient in local delivery acknowledgements, including mailbox acceptance and replay.",
+      "reason": "Publish the loaded build before starting the broker. Route durable mail and confirm pair-revocation notices only after the addressed session acknowledges processing. Publish first-home adoption on the existing local registration; refuse later epoch changes. Retain physical receipt evidence across bridge reconnects. Opt-in move intake persists each local socket dispatch closure before acknowledging the bridge closure generation. After a restart, require a new close handshake before treating the stored generation as current. Use the active bridge for homeless move-capable recipients. During a bridge outage, allow direct local delivery to unfenced residents whose intake is open. Check disk fences for ordinary local delivery only on hosts with a POSIX uid. Advertise Spider identity and federation capability in private-socket health. Normalize local accents on registration and presence without projecting them to federation. Serve negotiated box polls on the private socket, recheck source admission at pickup, and refuse unpicked resident work when a fence is installed. Mark negotiated asks for local turn and reply handling. Confirm the resolved recipient in local delivery acknowledgements, including mailbox acceptance and replay.",
       "upstreamHash": "65d9ec1dbed5368ea952a1c7c3f978c83b44cd092e1922509085aa070f06829b"
     },
     {
@@ -12,6 +12,12 @@
       "task": "4.3c",
       "reason": "Negotiate federation and helper capabilities, acknowledge processed notices, and fence asynchronous completions to their original broker connection. Carry owner-approved first-home presence updates without reconnecting the session. Pace receipts while preserving durable evidence and queue order. Negotiate move fences and bind intake completions to the requesting broker connection. Avoid unregister writes after broker hangup and expected disconnect-time socket errors. Allow a local accent in the existing presence request. Advertise the negotiated registration feature only when the host opts in. Expose the resolved recipient from a local broker acknowledgement when present.",
       "upstreamHash": "c810c80fdc0147dc9d7b636f071b82db7a50383dee6b860a6fe6cc0946f6212d"
+    },
+    {
+      "path": "broker/deploy-build.ts",
+      "task": "4.3c",
+      "reason": "Record the loaded broker build and process identity at startup so deployment can verify adoption.",
+      "upstreamHash": null
     },
     {
       "path": "broker/federation.ts",
@@ -64,7 +70,7 @@
     {
       "path": "broker/roam-link-fixture.ts",
       "task": "3.6a-4",
-      "reason": "Share private broker and catalog setup between negotiated delivery tests. Seed the real outbox over child IPC in poll tests only.",
+      "reason": "Share private broker and catalog setup between negotiated delivery tests. Seed the real outbox over child IPC in poll tests only, retaining the normal broker startup and build recording.",
       "upstreamHash": null
     },
     {

@@ -11,12 +11,12 @@ import { settledRestore } from "./restore-test-support";
 import type { Cut, DbVerb, Migration, MigrationJournal, MigrationPin, MigrationProgress } from "../deploy-driver";
 import type { ChildVerb } from "../fleet-migration";
 import { drive, type DriverPorts, type SitePipeline } from "../deploy-driver";
-import { actionId, artifactPath, canonicalJson, deployPhases, encodeReceipt, parseReceipt, type JobState, type Request, type WireReceipt, type Phase } from "../deploy-wire";
+import { actionId, encodeRequest, artifactPath, canonicalJson, deployPhases, encodeReceipt, parseReceipt, type JobState, type Request, type WireReceipt, type Phase } from "../deploy-wire";
 import { openRun, workerPins, presenceBuild, type FleetEvent, type FleetRun, type FleetSpec, type Home, type TargetState } from "../fleet-record";
 import { privateBytes } from "../fleet-observe";
 import { writePrivateJson } from "@spider/herdr/sessions/registry";
 import { pinExpected } from "../fleet-evidence";
-import { advance } from "../fleet-step";
+import { advance, pinnedRequest } from "../fleet-step";
 import type { LocalJobs } from "../deploy-action";
 import { retireStep } from "../deploy-retirement";
 
@@ -548,8 +548,30 @@ async function migrationFleet(mode: Cut["mode"] = "trial", stopped = 8) {
     }
     save();
   }
-  return { ...f, pins, progress, journal, migration, ports, fault, trace, artifact, publishedThrough, run: () => drive(run.directory, ports) };
+  function interruptPause(machine:string){
+    const t=run.targets.find(row=>row.target===machine)!,entry=t.history.at(-1)!;
+    expect(entry.intent.step).toBe('pause');
+    entry.result=null;t.next='observe';save();
+    const q=pinnedRequest(run,{target:machine,step:'pause',operationId:entry.intent.action});
+    put(join(run.directory,'outbox',`${q.action}.json`),encodeRequest(q));
+    return q;
+  }
+  return { ...f, interruptPause, pins, progress, journal, migration, ports, fault, trace, artifact, publishedThrough, run: () => drive(run.directory, ports) };
 }
+
+test.each([0,1])('settles a missing pause receipt on site %i without replaying the actor',async index=>{
+  const f=await migrationFleet('trial',0),target=f.machines[index],q=f.interruptPause(target);
+  const member=f.ports.sites.get(target)!;
+  (member.route??member.ctx.local!).readReceipt=async()=>({state:'unknown',reason:'unavailable'});
+  f.ports.checkIn=async()=> 'unprovable';
+  const calls:Request[]=[];
+  f.ports.settlePause=async(_,request)=>{calls.push(request);};
+  f.journal.recoverTrial=async()=> 'trial-restored';
+  const result=await f.run();
+  expect(calls).toEqual([q]);
+  expect(result.targets[index].history.at(-1)?.result).toMatchObject({kind:'failed',reason:'explicit-failure'});
+  expect(f.effects).toEqual([]);
+});
 
 test("a v3 migration cannot prepare without the retirement protocol and authority",async()=>{
   const f=await migrationFleet(),open=f.journal.fleet.openRun;

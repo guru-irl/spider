@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync } from "node:fs";
-import { bus, openDbAt, openGlobal, resolveProject, setGlobalDbPathForTests } from "@spider/db-core";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import { bus, openDbAt, openForWrite, openGlobal, resolveProject, setGlobalDbPathForTests, type Db } from "@spider/db-core";
 import { testScratchPath } from "./helpers/testutil";
 import { RunStore } from "../run-store";
 import {
@@ -30,8 +30,17 @@ const init = (runId: string, handle: SharedHandle, extra: Record<string, unknown
 });
 const tick = () => new Promise(r => setTimeout(r, 0));
 
+const fixtureRoots: string[] = [], fixtureDbs: Db[] = [];
+function fixtureRoot(prefix: string): string {
+  const cwd = mkdtempSync(testScratchPath(prefix)); fixtureRoots.push(cwd); return cwd;
+}
 beforeEach(() => resetSharedRegistryForTests());
-afterEach(() => { vi.useRealTimers(); resetSharedRegistryForTests(); });
+afterEach(() => {
+  vi.useRealTimers(); resetSharedRegistryForTests();
+  for (const db of fixtureDbs.splice(0)) if (db.raw.open) db.close();
+  setGlobalDbPathForTests(null); vi.unstubAllEnvs();
+  for (const cwd of fixtureRoots.splice(0)) rmSync(cwd, { recursive: true, force: true });
+});
 
 describe("shared child registry", () => {
   it("lives on globalThis under a versioned Symbol.for key", () => {
@@ -183,8 +192,11 @@ describe("shared child registry", () => {
 
 /** A run row in a real DB file, so registry code that finalizes rows BY PATH is exercised for real. */
 function realRun(sessionId = "s1") {
-  const path = testScratchPath(`registry-${randomUUID()}.db`);
-  const db = openDbAt(path, "project");
+  const cwd = fixtureRoot("registry-");
+  vi.stubEnv("GIT_CEILING_DIRECTORIES", testScratchPath("."));
+  const project = resolveProject(cwd, { mode: "read-only" });
+  const path = project.dbPath;
+  const db = openForWrite(project, "worktree"); fixtureDbs.push(db);
   const store = new RunStore(db);
   const { id } = store.create({ sessionId, agent: "worker", task: "t" });
   store.start(id);
@@ -283,12 +295,12 @@ describe("finalizing rows by DB path", () => {
     expect(row.result).toBe("Session shutdown cancelled this run.");
   });
 
-  it("prepares an unregistered run store before expiry writes its status", async () => {
+  it("prepares a registered single-store project before expiry writes its status", async () => {
     vi.useFakeTimers();
-    const cwd = testScratchPath(`unregistered-${randomUUID()}`); mkdirSync(cwd);
+    const cwd = fixtureRoot("single-store-");
     vi.stubEnv("GIT_CEILING_DIRECTORIES", testScratchPath("."));
-    setGlobalDbPathForTests(testScratchPath(`global-${randomUUID()}.db`));
-    const project = resolveProject(cwd, { mode: "read-only" });
+    setGlobalDbPathForTests(join(cwd, "global.db"));
+    const project = resolveProject(cwd, { mode: "register" });
     const db = openDbAt(project.dbPath, "worktree");
     const store = new RunStore(db);
     const { id } = store.create({ sessionId: "s1", agent: "worker", task: "t" }); store.start(id);

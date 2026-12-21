@@ -1535,9 +1535,10 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
   const routingDb = () => {
     const project = routingProject();
     let db = routingDbs.get(project.dbPath);
-    if (!db) {
-      db = openExistingStore(project, "worktree");
-      if (db) routingDbs.set(project.dbPath, db);
+    if (!db && existsSync(project.dbPath)) {
+      const sessionId = sessionIdOf(currentContext);
+      db = liveStore(project, "worktree", process.env.PI_SUBAGENT_CHILD === "1" ? undefined : sessionId, currentContext);
+      routingDbs.set(project.dbPath, db);
     }
     return db;
   };
@@ -1956,7 +1957,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
       if (!(action === "search" && callerRunScope(args)) && action !== "loop" && action !== "schedule" && !(action === "control" && ["doctor", "migrate"].includes(String(args.command))) && sessionId && process.env.PI_SUBAGENT_CHILD !== "1") {
         try {
           const { db } = openSessionRunDb(cwdOf(ctx) ?? process.cwd(), sessionId,
-            sessionProject && existsSync(sessionProject.projectKey) ? sessionProject : undefined, "existing");
+            sessionProject && existsSync(sessionProject.projectKey) ? sessionProject : undefined, "deferred", ctx);
           try {
             const usage = accounting.takeFallback(db, sessionId);
             if (usage) return { ...result, usage };
@@ -2074,7 +2075,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
     embeddings.start();
     if (currentSessionId && process.env.PI_SUBAGENT_CHILD !== "1") {
       try {
-        const { db } = openSessionRunDb(cwdOf(ctx) ?? process.cwd(), currentSessionId, undefined, "existing");
+        const { db } = openSessionRunDb(cwdOf(ctx) ?? process.cwd(), currentSessionId, undefined, "deferred", ctx);
         try { accounting.restore(db, currentSessionId); } finally { db.close(); }
       } catch { /* usage restoration is best effort, even when the project DB is broken */ }
     }

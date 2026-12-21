@@ -11,7 +11,7 @@ import type { SpiderArgs } from "../dispatch";
 import { ordinaryWorkAllowed } from "../roam/activation";
 import type { AdmissionGate } from "../roam/admission";
 import { cwdOf, sessionIdOf } from "../session-context";
-import { openSessionHistoryDb, openSessionRunDb } from "../session-run-db";
+import { openSessionHistoryDb, openSessionRunDb, preparedForBackgroundWrites } from "../session-run-db";
 import { createLedgerAuthority, type LedgerGrant, type LedgerHostSession } from "./authority";
 import { emptyStatus, startsReport } from "./status-action";
 import { createReportRuntime, type ReportRuntime } from "./report-runtime";
@@ -206,7 +206,14 @@ export function createParentLedger(
         return;
       }
       if (Number(stores.db.pragma("user_version")) !== SCHEMA_VERSION) return;
-      upsertSession(stores.db, sessionId, ctx, startReason);
+      if (preparedForBackgroundWrites(stores.project)) {
+        upsertSession(stores.db, sessionId, ctx, startReason);
+      } else if (!stores.db.prepare("SELECT 1 FROM sessions WHERE id=?").get(sessionId)) {
+        if (!gate.inspect().home && !stores.project.catalogUnavailable && stores.project.storage === "native" && !stores.project.storeKeys) {
+          missing = { ctx, sessionId, cwd, project: stores.project };
+        }
+        return;
+      }
       active = { ...stores, ctx, sessionId, cwd, lifetime: new AbortController() };
       stores = undefined;
       if (!current()) { retire(); return; }

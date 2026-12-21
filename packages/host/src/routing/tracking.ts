@@ -41,6 +41,7 @@ export interface ResultInput extends CallCorrelation {
 
 export function recordIntent(db: Db | undefined, r: IntentInput): boolean {
   if (!db || isExempt(r.tool)) return false;
+  db.openForWrite?.();
   appendEvent(db, {
     sessionId: r.sessionId,
     ts: r.ts ?? Date.now(),
@@ -55,6 +56,9 @@ export function recordIntent(db: Db | undefined, r: IntentInput): boolean {
 /** Edit/write already recorded line counts; attach the host's parent id in place. */
 export function correlateResult(db: Db | undefined, r: ResultInput): void {
   if (!db || !r.toolCallId || !r.parentToolCallId) return;
+  if (!db.prepare(`SELECT 1 FROM events WHERE session_id=? AND tool=? AND phase='after'
+    AND json_extract(payload, '$.toolCallId')=? LIMIT 1`).get(r.sessionId, r.tool, r.toolCallId)) return;
+  db.openForWrite?.();
   db.withRetry(() => db.prepare(`UPDATE events SET payload = json_set(payload, '$.parentToolCallId', ?)
     WHERE id = (SELECT id FROM events WHERE session_id = ? AND tool = ? AND phase = 'after'
       AND json_extract(payload, '$.toolCallId') = ? ORDER BY id DESC LIMIT 1)`)
@@ -63,6 +67,7 @@ export function correlateResult(db: Db | undefined, r: ResultInput): void {
 
 export function recordResult(db: Db | undefined, r: ResultInput): boolean {
   if (!db || isExempt(r.tool)) return false;
+  db.openForWrite?.();
   appendEvent(db, {
     sessionId: r.sessionId,
     ts: r.ts ?? Date.now(),

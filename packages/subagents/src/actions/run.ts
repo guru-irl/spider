@@ -1,4 +1,4 @@
-import { appendRunEvent, ensurePrivateWorktreeDirectory, openDb, paths, stripThinkingSuffix, thinkingFromModel, type Db } from "@spider/db-core";
+import { appendRunEvent, ensurePrivateWorktreeDirectory, openDbReadOnly, paths, stripThinkingSuffix, thinkingFromModel, type Db } from "@spider/db-core";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { accessSync, constants, statSync } from "node:fs";
 import { resolve } from "node:path";
@@ -20,9 +20,11 @@ import { routeRun, type RouteItem } from "../route-run";
 import type { Decision } from "../worker-classifier";
 import { defaultSpawner } from "../spawn-default";
 import { latestRunOutput } from "../completion-output";
-import { adoptShared, adoptableFor, CHAIN_STEPS_QUERY, getShared, sharedRegistry, type AdoptResult } from "../child-registry";
+import { adoptShared, adoptableFor, CHAIN_STEPS_QUERY, getShared, releaseShared, sharedRegistry, type AdoptResult } from "../child-registry";
 import { isShutdownReason } from "../shutdown-reason";
 import { discoverDurableChildren } from '../durable-adoption';
+import { openRoutedRunWriter, routedProject } from '../routed-project';
+import { finalizeExistingRunRow } from '../legacy-finalize';
 
 export const WARNINGS_QUERY = "SELECT payload FROM run_events WHERE run_id=? AND type='warning'";
 export const SUPERVISED_QUERY = "SELECT 1 FROM run_events WHERE run_id=? AND type='child_supervisor' LIMIT 1";
@@ -36,7 +38,8 @@ function formatCompactionCount(compactionCount?: number): string {
 }
 
 /** Inject a completion message; retain UI notifications outside the TUI. Best-effort. */
-export function makeAsyncNotifier(ctx: { formatRunCost?: (costs: readonly { provider?: string; model?: string; cost: number; usage?: import("../usage").UsageLike; at?: number }[]) => string; [key: string]: any }, ledger?: RunLedgerRuntime): (run: any, status: string, result?: string) => void {
+export function makeAsyncNotifier(ctx: { formatRunCost?: (costs: readonly { provider?: string; model?: string; cost: number; usage?: import("../usage").UsageLike; at?: number }[]) => string; [key: string]: any }, ledger?: RunLedgerRuntime,
+  options: { completionClaimed?: boolean; strictDelivery?: boolean } = {}): (run: any, status: string, result?: string) => void {
   return (run, status, result) => {
     if (!isTerminalRunStatus(status)) return;
     const local = (row: any): boolean => {
@@ -54,7 +57,7 @@ export function makeAsyncNotifier(ctx: { formatRunCost?: (costs: readonly { prov
     const shutdown = status === "cancelled" && isShutdownReason(result ?? run.result ?? "");
     try {
       let output = result ?? run.result;
-      if (status !== "cancelled") {
+      if (status !== "cancelled" && !options.completionClaimed) {
         try { output = latestRunOutput(ctx.db, run.id, result); } catch { /* use the saved result when the optional DB is closed */ }
       }
       // Compatibility notes are notification metadata, never stage deliverables.
@@ -125,7 +128,7 @@ export function makeAsyncNotifier(ctx: { formatRunCost?: (costs: readonly { prov
       );
       let supervised = false;
       try { supervised = Boolean(ctx.db?.prepare(SUPERVISED_QUERY).get(run.id)); } catch { /* A closed optional DB cannot suppress a legacy shutdown notice. */ }
-      if (supervised) {
+      if (supervised && !options.completionClaimed) {
         const delivered = ctx.db.transaction(() => {
           // Write first so competing activations cannot both deliver the same notice.
           if (!ctx.db.prepare(CLAIM_COMPLETION_QUERY).run(Date.now(), run.id, run.id).changes) return false;
@@ -137,8 +140,14 @@ export function makeAsyncNotifier(ctx: { formatRunCost?: (costs: readonly { prov
         }
         if (!delivered) return;
       } else deliver();
-      if (ctx.mode !== "tui") ctx.ui?.notify?.(`subagent "${name}" ${status}`, status === "failed" ? "error" : "info");
-    } catch { /* best-effort; saved completions remain recoverable */ }
+      if (ctx.mode !== "tui") {
+        try { ctx.ui?.notify?.(`subagent "${name}" ${status}`, status === "failed" ? "error" : "info"); }
+        catch { /* A UI warning must not undo an accepted completion. */ }
+      }
+    } catch (error) {
+      if (options.strictDelivery) throw error;
+      // Best-effort; saved completions remain recoverable.
+    }
   };
 }
 
@@ -453,7 +462,30 @@ export function adoptReloadedChildren(ctx: any, overrides: RunDeps = {}): AdoptR
     if (!resource) {
       // /bind or /unbind may have changed the session DB. The live child's recorded path is
       // authoritative; never move its history or cancel bookkeeping into the new session DB.
-      const db = openDb(entry.dbPath, { fileMustExist: true });
+      if (!routedProject(ctx.globalDb, entry.dbPath)) {
+        const snapshot = openDbReadOnly(entry.dbPath);
+        if (!snapshot) throw new Error("legacy-run-missing-store: recorded store is unavailable");
+        try {
+          if (!isLocalRun(snapshot, entry.runId) || !snapshot.prepare("SELECT 1 FROM runs WHERE id=? AND session_id=?").get(entry.runId, entry.sessionId))
+            throw new Error("legacy-run-missing-row: recorded run is unavailable");
+        } finally { snapshot.close(); }
+        entry.sink = (_owned, exit) => {
+          try {
+            finalizeExistingRunRow(entry, exit, {
+              deliver: typeof ctx.pi?.sendMessage !== "function" ? undefined : (run, status, output) => {
+                const reader = openDbReadOnly(entry.dbPath);
+                if (!reader) throw new Error("legacy-run-missing-store: recorded store is unavailable");
+                try { makeAsyncNotifier({ ...ctx, db: reader }, undefined, { completionClaimed: true, strictDelivery: true })(run, status, output); }
+                finally { reader.close(); }
+              },
+            });
+          } catch (error) {
+            try { ctx.ui?.notify?.(`Legacy subagent completion could not be saved: ${String((error as Error)?.message ?? error)}`, "warning"); } catch { /* best-effort */ }
+          } finally { releaseShared(entry.runId); }
+        };
+        return;
+      }
+      const db = openRoutedRunWriter(ctx.globalDb, entry.dbPath, entry.runId);
       try {
         const ownStore = overrides.makeStore?.(db) ?? new RunStore(db, ctx.globalDb);
         const tailer = new RunEventTailer(db, cursor === undefined ? {} : { sinceId: cursor });
@@ -491,10 +523,11 @@ function reportAdoptionFailures(ctx: any, result: AdoptResult): void {
     let db: Db | undefined;
     try {
       if (!entry) continue;
-      const runDb: Db = entry.dbPath === (ctx.runDbPath ?? ctx.project?.dbPath ?? ctx.db.raw.name) ? ctx.db : openDb(entry.dbPath, { fileMustExist: true });
+      const runDb: Db = entry.dbPath === (ctx.runDbPath ?? ctx.project?.dbPath ?? ctx.db.raw.name) ? ctx.db : openRoutedRunWriter(ctx.globalDb, entry.dbPath, runId);
       db = runDb;
       // A deleted row is not a run history. Never leave orphan diagnostics in any DB.
       if (!isLocalRun(runDb, runId)) continue;
+      runDb.openForWrite?.();
       appendRunEvent(runDb, { runId, sessionId: entry.sessionId, ts: Date.now(), type: "warning", summary: message, payload: { type: "warning", message, adoptionFailed: true } });
     } catch { /* missing or inaccessible run DB: the UI warning above is still visible */ }
     finally { try { if (db !== ctx.db) db?.close(); } catch { /* best-effort */ } }

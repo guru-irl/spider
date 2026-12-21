@@ -18,7 +18,8 @@ export function resolveTarget(cwd: string, job?: ConversationJob["type"]): Conve
         if (job !== "sweep") return openForWrite(info, "repo");
         const db = openExistingStore(info, "repo");
         if (!db) throw new Error("Conversation store disappeared before the sweep");
-        return db;
+        try { return openForWrite(info, "repo", undefined, db); }
+        catch (error) { db.close(); throw error; }
       },
       directories: repositoryDirectories({ cwd, projectKey: info.projectKey, repoKey: info.repoKey }, registry),
     };

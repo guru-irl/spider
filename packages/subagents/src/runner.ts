@@ -168,6 +168,7 @@ export class Runner {
         try { recordRunUsage(this.db, run.id, { provider: event.provider, model: event.model, usage: event.usage }, event.purpose, event.compactionCount, event.aggregate === true, event.priceAt); }
         catch (error) { warnUsage(this.db, run, error); }
       } else if (PERSISTED_EVENT_TYPES.includes(event.type)) {
+        this.db.openForWrite?.();
         appendRunEvent(this.db, { runId: run.id, sessionId: this.sessionId, ts: Date.now(), type: event.type,
           summary: event.message ?? event.error ?? (event.type === "spider_compaction" ? "Child compacted." : "Child pending queue changed."), payload: event });
         if (event.type === "warning" && isHandledPrompt(event)) {
@@ -342,6 +343,7 @@ export class Runner {
     let cur = this.deps.store.get(run.id);
     if (cur && !isTerminalRunStatus(cur.status)) {
       const outcome = this.withSteerSummary(run.id, cancellationReason ? { status: "cancelled" as const, result: cancellationReason } : decideOutcome(this.db, run.id, exitCode, waitResult));
+      this.db.openForWrite?.();
       const changed = this.db.transaction(() => {
         const changed = this.deps.store.finish(run.id, outcome, { removeRoute: false });
         if (changed) emitStatus(this.db, { runId: run.id, sessionId: this.sessionId, status: outcome.status, summary: run.name ?? undefined });
@@ -361,6 +363,7 @@ export class Runner {
     const result = refine ? waitResult : cur?.result ?? undefined;
     let outcome = this.withSteerSummary(run.id, { status: isTerminalRunStatus(cur?.status) ? cur.status : (exitCode === 0 ? "done" : "failed"), result });
     if (outcome.result !== cur?.result) {
+      this.db.openForWrite?.();
       if (refine) {
         const changed = this.db.prepare("UPDATE runs SET result=? WHERE id=? AND status='failed' AND result=?")
           .run(outcome.result ?? null, run.id, cur!.result).changes;
@@ -431,6 +434,7 @@ export class Runner {
           // Both atomic finalization attempts failed. Keep the row/event unchanged
           // and leave reconciliation to the reaper after the recorded host exits.
           try {
+            this.db.openForWrite?.();
             appendRunEvent(this.db, { runId: run.id, sessionId: this.sessionId, ts: Date.now(), type: "warning",
               summary: `Finalization failed; reconciliation requires host exit: ${String(finalizeError)}` });
           } catch { /* a broken DB may also reject the diagnostic */ }

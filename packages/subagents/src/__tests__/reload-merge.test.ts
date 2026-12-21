@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { EventEmitter } from "node:events";
+import { mkdtempSync, rmSync } from "node:fs";
 import { PassThrough } from "node:stream";
 import type { ChildProcess } from "node:child_process";
-import { openDbAt, bus, type Db } from "@spider/db-core";
+import { openDbAt, openForWrite, resolveProject, bus, type Db } from "@spider/db-core";
 import { RunStore } from "../run-store";
 import { Runner } from "../runner";
 import { RunEventTailer } from "../event-tailer";
@@ -12,9 +13,8 @@ import { makeMessageHandler } from "../actions/message";
 import { detachForReload, teardownAll } from "../coordinators";
 import { adoptShared, detachShared, disposeSessionRegistries, registerShared, resetSharedRegistryForTests, sweepDetachedOnExit } from "../child-registry";
 import { testScratchPath } from "./helpers/testutil";
-import { randomUUID } from "node:crypto";
 
-const dbs: Db[] = [];
+const dbs: Db[] = [], roots: string[] = [];
 interface RpcFixture {
   child: EventEmitter & { stdin: PassThrough; stdout: PassThrough; stderr: PassThrough };
   commands: any[];
@@ -24,20 +24,22 @@ interface RpcFixture {
 }
 const streams: RpcFixture[] = [];
 const offs: Array<() => void> = [];
-beforeEach(() => resetSharedRegistryForTests());
+beforeEach(() => { vi.stubEnv("GIT_CEILING_DIRECTORIES", testScratchPath(".")); resetSharedRegistryForTests(); });
 afterEach(() => {
   for (const off of offs.splice(0)) off();
   for (const f of streams.splice(0)) {
     f.child.emit("exit", 0);
     f.child.stdin.destroy(); f.child.stdout.destroy(); f.child.stderr.destroy();
   }
-  teardownAll(); resetSharedRegistryForTests(); vi.useRealTimers(); vi.restoreAllMocks();
+  teardownAll(); resetSharedRegistryForTests(); vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllEnvs();
   for (const db of dbs.splice(0)) if (db.raw.open) db.close();
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 const tick = async () => { await new Promise<void>(r => setImmediate(r)); };
 function database() {
-  const path = testScratchPath(`reload-merge-${randomUUID()}.db`);
-  const db = openDbAt(path, "project"); dbs.push(db);
+  const cwd = mkdtempSync(testScratchPath("reload-merge-")); roots.push(cwd);
+  const project = resolveProject(cwd, { mode: "read-only" }), path = project.dbPath;
+  const db = openForWrite(project, "worktree"); dbs.push(db);
   return { db, path, store: new RunStore(db) };
 }
 function rpcFixture(sink?: (event: Record<string, any>) => void): RpcFixture {

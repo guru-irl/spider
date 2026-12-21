@@ -210,6 +210,7 @@ export class SkillStore {
   }): SkillRow {
     const now = Date.now();
     const existing = this.get(s.name);
+    this.db.openForWrite?.();
     if (existing === undefined) {
       this.db
         .prepare(
@@ -266,6 +267,8 @@ export class SkillStore {
   }
 
   touch(name: string, kind: "use" | "view" | "patch"): void {
+    if (!this.get(name)) return;
+    this.db.openForWrite?.();
     const now = Date.now();
     const col =
       kind === "use" ? "use_count" : kind === "view" ? "view_count" : "patch_count";
@@ -277,12 +280,16 @@ export class SkillStore {
   }
 
   setState(name: string, state: SkillState): void {
+    if (!this.get(name)) return;
+    this.db.openForWrite?.();
     this.db
       .prepare("UPDATE skills SET state = ?, updated_at = ? WHERE name = ?")
       .run(state, Date.now(), name);
   }
 
   setPinned(name: string, pinned: boolean): void {
+    if (!this.get(name)) return;
+    this.db.openForWrite?.();
     this.db
       .prepare("UPDATE skills SET pinned = ?, updated_at = ? WHERE name = ?")
       .run(pinned ? 1 : 0, Date.now(), name);

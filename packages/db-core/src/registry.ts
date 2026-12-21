@@ -730,6 +730,15 @@ export function openRepo(repo: ProjectInfo | string, options: StoreOpenOptions =
   }, options));
 }
 
+/** Open and migrate an existing repo for a repo-only write, without creating it. */
+export function openExistingRepo(repo: ProjectInfo | string, options: StoreOpenOptions = {}): Db | undefined {
+  return withGitDiscovery(discover => openWithCatalogFence("repo", catalog => {
+    const target = repoLocator(catalog, repo, discover, options);
+    if (!target) throw new Error(`openExistingRepo: invalid or unknown repo identity ${repo}`);
+    return target;
+  }, options, true));
+}
+
 export function openRepoReadOnly(repo: ProjectInfo | string, options: StoreOpenOptions = {}): Db | undefined {
   return withGitDiscovery(discover => readCatalog(catalog => {
     const target = repoLocator(catalog, repo, discover, options);

@@ -16,7 +16,9 @@
 // reload, adopt, dispose on quit/new/resume/fork, the TTL). A reload or quit of session A never
 // touches session B's children. Wait observers and timers created before the slots existed
 // cannot be rebound. They still use the same entries and the current activation's sink.
-import { appendRunEvent, commandEnv, openDb, type Db } from "@spider/db-core";
+import { appendRunEvent, commandEnv, openDbReadOnlyAt, openGlobalReadOnly, openProjectReadOnly, type Db } from "@spider/db-core";
+import { openRoutedRunWriter, routedProject } from "./routed-project";
+import { finalizeExistingRunRow } from "./legacy-finalize";
 import { isLocalRun } from "./roam-origin";
 import { execFileSync } from "node:child_process";
 import type { SteerAck } from "./rpc-child";
@@ -206,9 +208,18 @@ const TTL_REASON = "Run detached by a reload and never re-adopted by the reloade
  * 'exit' hook. No-op when the row is already terminal.
  */
 function finalizeRowByPath(entry: SharedChildEntry, cancelReason: string, finished: boolean): void {
-  let db;
+  let db: Db | undefined, catalog: Db | undefined;
   try {
-    db = openDb(entry.dbPath, { fileMustExist: true });
+    const snapshot = openDbReadOnlyAt(entry.dbPath);
+    if (!snapshot) throw new Error("The run's owning database is unavailable");
+    try { if (!isLocalRun(snapshot, entry.runId)) return; }
+    finally { snapshot.close(); }
+    catalog = openGlobalReadOnly();
+    if (!routedProject(catalog, entry.dbPath)) {
+      finalizeExistingRunRow(entry, finished ? entry.exit : undefined, { cancellationReason: finished ? undefined : cancelReason });
+      return;
+    }
+    db = openRoutedRunWriter(catalog, entry.dbPath, entry.runId);
     const store = new RunStore(db);
     const row = store.get(entry.runId);
     if (!row || !isLocalRun(db, entry.runId)) return;
@@ -230,7 +241,7 @@ function finalizeRowByPath(entry: SharedChildEntry, cancelReason: string, finish
     try { console.warn(`Could not finalize detached run ${entry.runId}: ${String(error)}`); } catch { /* exiting */ }
     // Leave the original row for the reaper, never recreate a removed worktree's DB.
   }
-  finally { try { db?.close(); } catch { /* best-effort */ } }
+  finally { try { db?.close(); catalog?.close(); } catch { /* best-effort */ } }
 }
 
 /** Never-adopted entries lose their gate on disposal. Drain to counts, not to a dead sink or
@@ -283,10 +294,13 @@ async function expire(entry: SharedChildEntry, opts: DetachOpts): Promise<void> 
 }
 
 function recordChainInterruption(entry: SharedChildEntry, closed: boolean): void {
-  let db: Db | undefined;
+  let db: Db | undefined, catalog: Db | undefined;
   try {
-    db = openDb(entry.dbPath, { fileMustExist: true });
-    if (!isLocalRun(db, entry.runId)) return;
+    catalog = openGlobalReadOnly();
+    const project = routedProject(catalog, entry.dbPath);
+    if (!project) return;
+    db = openProjectReadOnly(project);
+    if (!db || !isLocalRun(db, entry.runId)) return;
     const event = db.prepare(CHAIN_STEPS_QUERY).get(entry.runId) as { payload: string } | undefined;
     if (!event) return;
     const remaining = JSON.parse(event.payload).remaining;
@@ -294,9 +308,11 @@ function recordChainInterruption(entry: SharedChildEntry, closed: boolean): void
     const warnings = db.prepare(CHAIN_WARNINGS_QUERY).all(entry.runId) as Array<{ payload: string }>;
     if (warnings.some(warning => { try { return JSON.parse(warning.payload).chainInterrupted === true; } catch { return false; } })) return;
     const message = (closed ? HERDR_NOTICES.chainClosed : HERDR_NOTICES.chainReloaded).text.replace('<steps>', remaining.join('. '));
+    db.close(); db = undefined;
+    db = openRoutedRunWriter(catalog, entry.dbPath, entry.runId);
     appendRunEvent(db, { runId: entry.runId, sessionId: entry.sessionId, ts: Date.now(), type: 'warning', summary: message, payload: { reload: true, chainInterrupted: true, message } });
   } catch { /* a diagnostic must not block releasing the child */ }
-  finally { db?.close(); }
+  finally { db?.close(); catalog?.close(); }
 }
 
 function doomedByPark(entry: SharedChildEntry, opts: Pick<DetachOpts, "durableOnly">): boolean {

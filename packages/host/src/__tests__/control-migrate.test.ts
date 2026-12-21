@@ -16,15 +16,18 @@ import { controlMigrate } from "../control/migrate-cmd";
 
 const scratchParent = join(dirname(fileURLToPath(import.meta.url)), "..", "..", ".spider", "scratch");
 let scratch = "";
+const originalGlobalRoot = paths.globalRoot;
 
 beforeEach(() => {
   mkdirSync(scratchParent, { recursive: true });
   scratch = mkdtempSync(join(scratchParent, "migrate-"));
+  paths.globalRoot = join(scratch, "global-root");
   setGlobalDbPathForTests(join(scratch, "global.db"));
 });
 
 afterEach(() => {
   setGlobalDbPathForTests(null);
+  paths.globalRoot = originalGlobalRoot;
   rmSync(scratch, { recursive: true, force: true });
 });
 

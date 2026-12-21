@@ -99,7 +99,9 @@ describe('memory review without pi', () => {
     const project = resolveProject(join(scratch, 'alpha'), { mode: 'read-only' });
     const uuid = stage('repo', 'Keep the unbound repository staged.');
     openGlobal().prepare('DELETE FROM projects WHERE repo_key=?').run(repoKey);
-    const result = decideMemoryReview(createMemoryReviewDbs(), 'approve', { scope: 'repo', repoKey, uuid });
+    const dbs = createMemoryReviewDbs();
+    expect(listMemoryReview(dbs, [repoKey])).toMatchObject({ items: [], unavailable: [repoKey] });
+    const result = decideMemoryReview(dbs, 'approve', { scope: 'repo', repoKey, uuid });
     expect(result).toMatchObject({ ok: false, code: 'memory-review-unbound-repo', message: expect.stringMatching(/bind|register/i) });
     expect(status('repo', uuid)).toBe('staged');
     expect(existsSync(project.dbPath)).toBe(false);

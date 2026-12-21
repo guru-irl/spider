@@ -8,7 +8,7 @@ import { scrubSecrets } from '@spider/memory';
 import { RunStore } from '../../../subagents/src/run-store.js';
 import type { NotificationUrgency, RunId, SessionId } from '../../../herdr/src/contracts.js';
 import type { ActionCtx, SpiderArgs } from '../dispatch.js';
-import { openSessionHistoryDb } from '../session-run-db.js';
+import { openExistingSessionHistoryWriter } from '../session-run-db.js';
 import { storeNotification } from './store.js';
 
 export function cleanNotificationText(message: string): string {
@@ -33,7 +33,7 @@ export function notifyHandler(args: SpiderArgs, ctx: ActionCtx, queue: (sessionI
   const input = parseNotificationInput(args);
   if (typeof ctx.toolCallId !== 'string' || !ctx.toolCallId.trim()) throw new Error('notify requires a tool call ID');
   const child = process.env.PI_SUBAGENT_CHILD === '1';
-  let sessionId: SessionId, runId: RunId | null, dbPath: string;
+  let sessionId: SessionId, runId: RunId | null, dbPath: string | undefined;
   if (child) {
     const inherited = process.env.PI_SPIDER_SESSION_ID, top = process.env.PI_SPIDER_TOP_SESSION_ID;
     const run = process.env.PI_SUBAGENT_RUN_ID, path = process.env.PI_SPIDER_DB_PATH;
@@ -43,11 +43,9 @@ export function notifyHandler(args: SpiderArgs, ctx: ActionCtx, queue: (sessionI
   } else {
     if (!ctx.sessionId) throw new Error('notify session ownership is unavailable');
     sessionId = ctx.sessionId as SessionId; runId = null;
-    const history = openSessionHistoryDb(ctx.injectionCwd ?? ctx.cwd, sessionId);
-    dbPath = history.dbPath; history.db.close();
   }
   let db: ReturnType<typeof openDb>;
-  try { db = openDb(dbPath, { fileMustExist: true }); }
+  try { db = child ? openDb(dbPath!, { fileMustExist: true }) : openExistingSessionHistoryWriter(ctx.injectionCwd ?? ctx.cwd, sessionId); }
   catch (error) {
     if (child && (error as NodeJS.ErrnoException).code === 'SQLITE_CANTOPEN') throw new Error('notify is unavailable to nested or remote subagents');
     throw error;

@@ -122,8 +122,10 @@ export class HostOrganismRuntime {
     if (this.#disposed || !this.admitted()) return; // Keep the receipt in memory when writing is unavailable.
     try {
       const cwd = cwdOf(ctx!) ?? process.cwd();
-      const worktreeDb = openSessionRunDb(cwd, sessionId, undefined, phase === "startup" ? "existing" : "write", ctx).db;
+      const worktreeDb = openSessionRunDb(cwd, sessionId, undefined, phase === "startup" ? "deferred" : "write", ctx).db;
       try {
+        if (phase === "startup" && worktreeDb.raw.memory) return;
+        worktreeDb.openForWrite?.();
         worktreeDb.prepare("INSERT OR IGNORE INTO sessions(id,reason,started_at) VALUES (?,?,?)")
           .run(sessionId, "organism-setup-failure", now);
         emitLog(worktreeDb, {
@@ -171,13 +173,12 @@ export class HostOrganismRuntime {
     let db: Db;
     try { db = liveStore(project, "repo", owner, sessionContext); }
     catch (error) { worktreeDb.close(); globalDb.close(); throw error; }
-    // /bind does not emit another session_start. Keep the session row for
-    // existing stores and defer a new one until there is input to drain.
+    // /bind does not emit another session_start. Prepare its session only
+    // when the worker is about to write.
     const ensureSession = () => {
       worktreeDb.prepare("INSERT OR IGNORE INTO sessions(id,reason,started_at) VALUES (?,?,?)")
         .run(context.sessionId, "organism", Date.now());
     };
-    if (!worktreeDb.raw.memory) ensureSession();
     const prepareSession = () => {
       worktreeDb.openForWrite();
       ensureSession();

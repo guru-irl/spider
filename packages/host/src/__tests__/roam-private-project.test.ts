@@ -943,7 +943,7 @@ it("opens new organism handles when a project's database path changes", async ()
     expect(second.db.raw).not.toBe(first.db.raw);
     expect(runtime.peekLastDrain("organism-relink", updated)).toBeUndefined();
     const check = openDbAt(replacement, "worktree");
-    try { expect(check.prepare("SELECT id FROM sessions WHERE id=?").get("organism-relink")).toEqual({ id: "organism-relink" }); }
+    try { expect(check.prepare("SELECT id FROM sessions WHERE id=?").get("organism-relink")).toBeUndefined(); }
     finally { check.close(); }
     expect(() => runtime.resolve({ cwd, sessionId: "organism-relink", project: { ...updated, repoDbPath: join(root, "wrong-repo.db") } })).toThrow(/link changed/i);
   } finally { runtime.dispose(); }

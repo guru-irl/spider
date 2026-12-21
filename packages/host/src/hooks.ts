@@ -20,7 +20,7 @@
 // intentionally NOT registered here to avoid double-registration.
 import { openGlobal, type ProjectInfo, appendEvent, type Db } from "@spider/db-core";
 import { StoreProofError } from "@spider/db-core/roam/store-links";
-import { openSessionRunDb, resolveSessionRunProject, sessionStateProject } from "./session-run-db";
+import { openSessionRunDb, preparedForBackgroundWrites, resolveSessionRunProject, sessionStateProject } from "./session-run-db";
 import * as piHost from "@earendil-works/pi-coding-agent";
 import type { BeforeAgentStartEvent, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { statSync } from "node:fs";
@@ -190,9 +190,10 @@ export function registerHooks(pi: PiLikeAPI, herdrGuard?: HerdrToolGuard, admitt
             } catch { /* a diagnostic must not break session start */ }
           };
           try {
-            db = openSessionRunDb(cwd, sessionId, undefined, "existing").db;
+            const opened = openSessionRunDb(cwd, sessionId, undefined, "existing");
+            db = opened.db;
             globalDb = openGlobal();
-            if (db.raw.memory) {
+            if (db.raw.memory || !preparedForBackgroundWrites(opened.project)) {
               await pollPendingMessages(globalDb, sessionId, pi);
               return;
             }

@@ -70,6 +70,8 @@ export function reportRunUsage(db: Db, run: RunRow, sink: (run: RunRow, usage: M
   if (!isLocalRun(db, run.id) || !["done", "failed", "cancelled"].includes(run.status)) return false;
   const refused = Symbol("refused usage sink");
   try {
+    if (db.prepare("SELECT 1 FROM run_events WHERE run_id=? AND type='spider_usage_reported'").get(run.id)) return false;
+    db.openForWrite?.();
     return db.transaction(() => {
       // Insert before any read or session append to acquire the write lock without a
       // read-to-write upgrade. Refusal/exception rolls the marker back. Session JSONL

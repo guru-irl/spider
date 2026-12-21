@@ -35,6 +35,13 @@ function insert(db: Db, id: string, origin: string, status = "running", session 
 function event(db: Db, id: string, type: string, payload: unknown) {
   appendRunEvent(db, { runId: id, sessionId: "owner", ts: Date.now(), type, payload });
 }
+function completionSettled(id: string): Promise<void> {
+  const entry = getShared(id), sink = entry?.sink;
+  if (!entry || !sink) throw new Error("Missing adopted completion sink");
+  return new Promise(resolve => {
+    entry.sink = (shared, exit) => { try { return sink(shared, exit); } finally { resolve(); } };
+  });
+}
 
 it("discovers and diagnoses a routed schema-13 store after an unreadable route", () => {
   const current = fixture();
@@ -113,6 +120,40 @@ it("adopts and delivers a schema-13 routed child without migrating its store", a
   } finally { releaseShared("legacy-adopted"); }
 }, 5000);
 
+it("retries a legacy completion when the first notification fails", async () => {
+  const current = fixture(), global = createReplica("global", local); replicas.push(global);
+  const legacyPath = join(current.root, "legacy-retry.db"), dir = join(current.root, "retry-supervisor");
+  mkdirSync(dir); writeFileSync(join(dir, "exit.json"), JSON.stringify({ exitCode: 0, result: "recovered result" }));
+  const legacy = openDb(legacyPath);
+  legacy.exec(V13.worktree); legacy.raw.pragma("user_version = 13");
+  legacy.prepare("INSERT INTO runs (id, session_id, agent, status, child_mode) VALUES ('legacy-retry', 'owner', 'worker', 'running', 'rpc')").run();
+  legacy.prepare("INSERT INTO run_events (run_id, session_id, ts, type, payload) VALUES ('legacy-retry', 'owner', 1, 'child_supervisor', ?)")
+    .run(JSON.stringify({ version: 1, directory: dir }));
+  legacy.close();
+  global.db.prepare("INSERT INTO run_routes(run_id, session_id, db_path) VALUES ('legacy-retry', 'owner', ?)").run(legacyPath);
+  const catalogBefore = global.db.raw.serialize();
+  const ctx = { db: current.db, globalDb: global.db, sessionId: "owner", cwd: current.root,
+    runDbPath: current.db.raw.name, pi: { sendMessage: () => { throw new Error("not available"); } } };
+  try {
+    expect(adoptReloadedChildren(ctx).adopted).toContain("legacy-retry");
+    await completionSettled("legacy-retry");
+    const afterFailure = openDbReadOnly(legacyPath)!;
+    try {
+      expect(afterFailure.prepare("SELECT status FROM runs WHERE id='legacy-retry'").pluck().get()).toBe("running");
+      expect(afterFailure.prepare("SELECT type FROM run_events ORDER BY id").pluck().all()).toEqual(["child_supervisor"]);
+    } finally { afterFailure.close(); }
+    const sent = vi.fn((_message: { content: string }) => {});
+    expect(adoptReloadedChildren({ ...ctx, pi: { sendMessage: sent } }).adopted).toContain("legacy-retry");
+    await completionSettled("legacy-retry");
+    expect(sent).toHaveBeenCalledOnce();
+    expect(sent.mock.calls[0][0].content).toContain("recovered result");
+    const completed = openDbReadOnly(legacyPath)!;
+    try { expect(completed.prepare("SELECT type FROM run_events ORDER BY id").pluck().all()).toEqual(["child_supervisor", "status", "completion_delivered"]); }
+    finally { completed.close(); }
+    expect(global.db.raw.serialize()).toEqual(catalogBefore);
+  } finally { releaseShared("legacy-retry"); }
+}, 5000);
+
 it("refuses ordinary steer writes to an unproved legacy run store", async () => {
   const current = fixture(), global = createReplica("global", local); replicas.push(global);
   const legacyPath = join(current.root, "legacy-steer.db"), legacy = openDb(legacyPath);
@@ -160,8 +201,9 @@ it.each(["row", "store"] as const)("does not write or recreate a missing legacy 
     } else unlinkSync(legacyPath);
     const entries = readdirSync(dirname(legacyPath));
     const catalogBefore = global.db.raw.serialize();
+    const settled = completionSettled("legacy-missing");
     finish({ exitCode: 0, result: "late result" });
-    await new Promise<void>(resolve => setImmediate(resolve));
+    await settled;
     expect(send).not.toHaveBeenCalled();
     expect(global.db.raw.serialize()).toEqual(catalogBefore);
     expect(readdirSync(dirname(legacyPath)).filter(name => !entries.includes(name) &&

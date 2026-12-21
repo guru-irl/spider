@@ -1,10 +1,10 @@
-import { existsSync } from "node:fs";
+import { existsSync, lstatSync } from "node:fs";
 import { cutoverBeforePiResolution } from "@spider/roam/relocate/context-cutover";
-import { paths, openProjectReadOnly, openRoamingCatalogReadOnly, resolveProject, openForWrite, openEmptyStore, openExistingStore, type Db, type ProjectInfo } from "@spider/db-core";
+import { paths, openDb, openProjectReadOnly, openRoamingCatalogReadOnly, resolveProject, openForWrite, openEmptyStore, openExistingStore, type Db, type ProjectInfo } from "@spider/db-core";
 import { resolveSessionReplica } from "@spider/db-core/roam/catalog";
 import { readLocalStorePlacement } from "@spider/db-core/roam/store-links";
 
-export function openSessionHistoryDb(sessionCwd: string, sessionId: string): { db: Db; dbPath: string } {
+export function openSessionHistoryDb(sessionCwd: string, sessionId: string): { db: Db; dbPath: string; project?: ProjectInfo } {
   if (!cutoverBeforePiResolution(paths.globalRoot, sessionId)) throw new Error("legacy-record-unconverted: session history store");
   const global = openRoamingCatalogReadOnly();
   try {
@@ -19,8 +19,22 @@ export function openSessionHistoryDb(sessionCwd: string, sessionId: string): { d
     const project = resolveSessionProject(sessionCwd, sessionId, "read-only");
     const db = openProjectReadOnly(project);
     if (!db && (project.storage !== "native" || project.storeKeys)) throw new Error("Session history database is unavailable");
-    return { db: db ?? openEmptyStore("worktree"), dbPath: project.dbPath };
+    return { db: db ?? openEmptyStore("worktree"), dbPath: project.dbPath, project };
   } finally { global?.close(); }
+}
+
+/** History notifications never create a missing destination. Native project
+ * history is promoted before writing; replica history uses its proved path. */
+export function openExistingSessionHistoryWriter(cwd: string, sessionId: string, sessionName?: string): Db {
+  const history = openSessionHistoryDb(cwd, sessionId);
+  const missing = history.db.raw.memory;
+  history.db.close();
+  if (missing) throw new Error("Session history database is unavailable");
+  if (!history.project) return openDb(history.dbPath, { fileMustExist: true });
+  const db = openExistingStore(history.project, "worktree");
+  if (!db) throw new Error("Session history database is unavailable");
+  try { return openForWrite(history.project, "worktree", sessionId, db, sessionName); }
+  catch (error) { db.close(); throw error; }
 }
 
 /** Resolve a session-owned project; a child always uses its own explicit cwd. */
@@ -68,6 +82,24 @@ function ensureFirstWriteSession(db: Db, project: ProjectInfo, sessionId?: strin
   const name = sm?.getSessionName?.()?.trim() || null;
   db.prepare("INSERT OR IGNORE INTO sessions(id,name,reason,started_at) SELECT ?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM sessions WHERE id=?)")
     .run(sessionId, name, "first-write", Date.now(), sessionId);
+}
+
+/** Startup bookkeeping must not mutate an unregistered or incomplete native store.
+ * Real writers use openForWrite, which prepares and proves the full pair. */
+export function preparedForBackgroundWrites(project: ProjectInfo): boolean {
+  if (project.catalogUnavailable) return false;
+  try {
+    if (!project.storeKeys && [project.dbPath, project.repoDbPath].some(file => !lstatSync(file).isFile())) return false;
+    const catalog = openRoamingCatalogReadOnly();
+    if (!catalog) return false;
+    try {
+      return !!catalog.prepare("SELECT 1 FROM projects WHERE project_key=? AND db_path=?")
+        .get(project.projectKey, project.dbPath);
+    } finally { catalog.close(); }
+  } catch (error) {
+    if (["ENOENT", "ENOTDIR"].includes((error as NodeJS.ErrnoException).code ?? "")) return false;
+    throw error;
+  }
 }
 
 /** Long-lived readers must see the first write without waiting for a reload.

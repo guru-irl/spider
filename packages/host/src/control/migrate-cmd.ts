@@ -1,7 +1,7 @@
 // packages/host/src/control/migrate-cmd.ts
 import { existsSync, mkdirSync, copyFileSync, readdirSync, statSync, readFileSync, realpathSync } from "node:fs";
 import { join, basename, dirname } from "node:path";
-import { openDbAt, openDbReadOnlyAt, openGlobalReadOnly, openRepo, openRepoReadOnly, openSqliteRaw, paths, resolveProject, SCHEMA_VERSION, type Db, type ProjectInfo } from "@spider/db-core";
+import { openDbReadOnlyAt, openForWrite, openGlobalReadOnly, openRepoReadOnly, openSqliteRaw, paths, resolveProject, SCHEMA_VERSION, type Db, type ProjectInfo } from "@spider/db-core";
 import type { StoreKey } from "@spider/db-core/roam/types";
 import { readMachineIdentity } from "@spider/db-core/roam/machine";
 import { scopedFileIdentity } from "@spider/db-core/roam/scoped-prefix";
@@ -360,8 +360,8 @@ export function controlMigrate(opts: MigrateOptions): MigrateResult {
       if (changed) return changed;
       // Keep all writers fenced until every input has passed on its actual
       // connection. A later held source must not leave earlier rows moved.
-      for (const { path } of needsMigration) writable.set(path, openDbAt(path, "worktree"));
-      if (needsRepoUpgrade || project.gitCommonDir) writable.set(repoPath, openRepo(project));
+      for (const { path, project: source } of needsMigration) writable.set(path, openForWrite(source, "worktree"));
+      if (needsRepoUpgrade || project.gitCommonDir) writable.set(repoPath, openForWrite(project, "repo"));
       for (const db of writable.values()) db.exec("BEGIN IMMEDIATE");
       const refused = preflight();
       if (refused) return refused;

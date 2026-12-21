@@ -12,6 +12,7 @@ export function autoIndexOutput(db: Db | undefined, text: string, source: string
       opts.indexLargeOutput(text, source);
       return true;
     }
+    db.openForWrite?.();
     db.withRetry(() => {
       const run = db.transaction(() => {
         const info = db

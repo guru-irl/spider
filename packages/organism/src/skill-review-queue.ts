@@ -23,6 +23,8 @@ export function skillReviewQueueStatus(db: Db): { pending: number; recent: Array
  * and processes; a crashed owner expires after the maximum in-flight review budget. */
 export async function runSkillReviewQueue(db: Db, opts: QueueOptions): Promise<void> {
   if (process.env.PI_SUBAGENT_CHILD === "1" || !opts.reviewer || opts.signal?.aborted) return;
+  if (!db.prepare("SELECT 1 FROM skill_review_queue LIMIT 1").get()) return;
+  db.openForWrite?.();
   // Organism-owned state is created lazily so older sessions can still open the repo DB.
   db.exec(`CREATE TABLE IF NOT EXISTS skill_review_outage (
     id INTEGER PRIMARY KEY CHECK (id=1), retry_at INTEGER NOT NULL, failures INTEGER NOT NULL

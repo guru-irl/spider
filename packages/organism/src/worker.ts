@@ -140,6 +140,7 @@ export class OrganismWorker {
   async #retryDeferredDrains(): Promise<void> {
     const store = new DrainRetryStore(this.#deps.worktreeDb);
     if (!store.next()) return;
+    this.#deps.prepareSession?.();
     const owner = randomUUID();
     const duration = Math.max(1, this.#deps.drainTimeoutMs ?? ORGANISM_DRAIN_TIMEOUT_MS) + 5000;
     const lease = store.acquire(owner, duration);
@@ -430,6 +431,7 @@ export class OrganismWorker {
           ? "partial" : "failed";
       }
       if (!suppressReceipt) try {
+        this.#deps.prepareSession?.();
         emitLog(worktreeDb, {
           sessionId,
           summary: `organism drain (${reason}): ${report.status}${report.skipReason ? ` (${report.skipReason})` : ""}; ` +

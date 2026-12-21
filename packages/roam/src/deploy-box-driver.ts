@@ -55,7 +55,7 @@ function assertShim(bytes: Buffer, bundle: string) {
       !/^\/\/ spider sqlite-addon-guard:v(?:[2-9]|[1-9][0-9]+)$/.test(lines[1]) ||
       decl.length !== 1 || decl[0] !== `  const bundle = ${JSON.stringify(bundle)};`) throw Error("shim-unverified");
 }
-function launcher(agent: string, root: string, pi: string, node: string): Buffer {
+export function boxLauncher(agent: string, root: string, pi: string, node: string): Buffer {
   const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
   const values = { PI_CODING_AGENT_DIR: agent, SPIDER_GLOBAL_ROOT: root, SPIDER_ROAM_PI: pi };
   return Buffer.from(["#!/bin/sh", "# Installed by spider roam: `pi` on this box starts the roaming Pi with",
@@ -140,7 +140,7 @@ export function createBoxDriver(deps: BoxDriverPorts): PublicationDriver {
       const newBundle = join(nextPackage, "dist/extension.js"), observedShim = currentPlan && decode(currentPlan.find(row => row.name === "shim")?.after ?? null);
       const newShim = migration ? migration.successor : currentPlan ? observedShim : await (deps.generateShim ?? generatePinnedShim)(site, stage, newBundle, inputs.shimSha256);
       if (!newShim || hash(newShim) !== inputs.shimSha256) throw Error("evidence-conflict"); assertShim(newShim, newBundle);
-      const newLauncher = launcher(site.agentDir, site.root, join(prefix, "bin/pi"), stage.node.path);
+      const newLauncher = boxLauncher(site.agentDir, site.root, join(prefix, "bin/pi"), stage.node.path);
       const jobPorts = { async definition() { return text(oldUnit); }, async program() { return join(nextPackage, "dist/roam/supervisor.mjs"); } };
       const definitions = await expectedJobDefinitions(site, material.jobs, stage, jobPorts), newUnit = Buffer.from(definitions[0].definition);
       const record = localPublicationRecord("record", release, material.record), recordHash = hash(material.record), newPointer = Buffer.from(JSON.stringify(nextPackage));

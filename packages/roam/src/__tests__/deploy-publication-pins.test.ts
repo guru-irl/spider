@@ -6,6 +6,7 @@ import {renderSupervisorUnit} from '../systemd';
 import {sha} from '../deploy-site-physical';
 import {canonicalJson,type Job,type Site,type Stage} from '../deploy-wire';
 import {publishedMarkerPath,publicationRecordBytes,publicationMarkerBytes} from '../deploy-publication-record';
+// @ts-expect-error The shim is an executable JavaScript build helper.
 import {extensionShim} from '../../../../scripts/extension-shim.mjs';
 import {observePublicationFiles,publicationPins} from '../deploy-publication-pins';
 

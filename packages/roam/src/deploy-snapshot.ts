@@ -1,3 +1,4 @@
+import {checkPublicationFacts,type PublicationFacts} from './deploy-publication-pins';
 import {legacyMacRoot} from './deploy-mac-pointer';
 import type {RestarterPolicy} from './deploy-ledger-policy';
 import {checkWriterSnapshot,type WriterSnapshot} from './deploy-writer-enrollment';
@@ -96,7 +97,7 @@ export async function measureSite(site:Site,node:string,safetyBytes:number):Prom
   checkSnapshotFields(fields,safetyBytes,node);
   return fields;
 }
-export type SnapshotFacts = Partial<SiteMeasures> & EnrollmentFacts & {restarters:RestarterPolicy;writers:WriterSnapshot;sessions?:readonly Session[];homes:readonly Home[];rosterSha256:string;settingsSha256:string;policySha256:string;deployPolicySha256:string;configSha256:string;
+export type SnapshotFacts = Partial<SiteMeasures> & EnrollmentFacts & {publication?:PublicationFacts;restarters:RestarterPolicy;writers:WriterSnapshot;sessions?:readonly Session[];homes:readonly Home[];rosterSha256:string;settingsSha256:string;policySha256:string;deployPolicySha256:string;configSha256:string;
   loader:string;loaderSha256:string;activeBuild:string;activeCli:string;activeSha256:string;jobs:readonly Job[]};
 
 // Read the kernel's birth record directly; even a signal-zero probe is unnecessary.
@@ -239,7 +240,7 @@ export function readSiteSnapshot(site:Site,ref:SnapshotRef,cutSha256:string,work
 }
 
 // Only a bounded fact name crosses the site boundary, never probe output or paths.
-export const snapshotReasons:ReadonlySet<string>=new Set(['snapshot-mac-switch','snapshot-managers','snapshot-roots','snapshot-installed','snapshot-inspection',
+export const snapshotReasons:ReadonlySet<string>=new Set(['snapshot-publication','snapshot-mac-switch','snapshot-managers','snapshot-roots','snapshot-installed','snapshot-inspection',
   'snapshot-shim','snapshot-native','snapshot-policy','snapshot-node','snapshot-owner','snapshot-loader','snapshot-build','snapshot-identity',
   'snapshot-service','snapshot-sessions','snapshot-terminal','snapshot-freeBytes','snapshot-safetyBytes','snapshot-detachedPath',
   'snapshot-priorGeneration','snapshot-enrollment','space-unavailable','snapshot-limit','snapshot-capture','snapshot-writer','argv-ambiguous','snapshot-restarters']);
@@ -265,7 +266,10 @@ export function verifySnapshotBytes(q:SnapshotRequest,receipt:WireReceipt,bytes:
   for(const [key,reason] of Object.entries(required)) {
     if(!doc.facts || typeof doc.facts!=='object' || !Object.hasOwn(doc.facts,key))throw Error(`snapshot-${reason}`);
   }
-  if (!keys(doc.facts,"activeBuild,activeCli,activeSha256,configSha256,deployPolicySha256,detachedPath,freeBytes,homes,installed,jobs,loader,loaderSha256,managerInventory,policySha256,priorGeneration,restarters,rootIdentities,roots,rosterSha256,safetyBytes,sessions,settingsSha256,shim,staticInspection,writers")) throw Error("snapshot-conflict");
+  const fields="activeBuild,activeCli,activeSha256,configSha256,deployPolicySha256,detachedPath,freeBytes,homes,installed,jobs,loader,loaderSha256,managerInventory,policySha256,priorGeneration,"+
+    (q.trial?"publication,":"")+"restarters,rootIdentities,roots,rosterSha256,safetyBytes,sessions,settingsSha256,shim,staticInspection,writers";
+  if (!keys(doc.facts,fields)) throw Error("snapshot-conflict");
+  if(q.trial)checkPublicationFacts(doc.facts.publication);
   if (!Array.isArray(doc.facts.sessions)) throw Error('snapshot-sessions');
   const sessions=doc.facts.sessions.map(parseSession);
   if (sessions.some(s=>s.home.machine!==q.target || s.core!==q.core) || sessionDigest(sessions)!==doc.facts.rosterSha256 ||

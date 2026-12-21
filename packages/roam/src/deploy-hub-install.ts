@@ -1,3 +1,4 @@
+import {publicationPins} from './deploy-publication-pins';
 import {spentApply} from './deploy-apply-decision';
 import {workerEvidence,workerPorts} from './deploy-worker-evidence';
 import {physicalScan} from './deploy-ledger-observe';
@@ -28,7 +29,7 @@ import type {DeployOperation} from './deploy-approve';
 
 export type HubJoin={
   apply?:{
-    pins(owner:OwnerDeployment,machine:Machine):Promise<Omit<SitePins,'stage'|'priorGeneration'|'preflight'>>;
+    pins?(owner:OwnerDeployment,machine:Machine):Promise<Omit<SitePins,'stage'|'priorGeneration'|'preflight'>>;
     conversion(owner:OwnerDeployment,trial:TrialHeader&ComposedTrial,channel:HubChannel):Promise<Omit<import('./deploy-ledger-conversion').ConversionIO,'observe'|'verifyBackupSet'|'verifyRetired'|'sealed'|'contain'|'ready'> & {ready:Omit<import('./deploy-ledger').ReadyPorts,'activateLoaders'>}>;
   };
   /** Each new worker process independently opens its enrolled local authority. */
@@ -75,7 +76,7 @@ export function installedOwner(root:string):DeployPorts {
   const ports=joined;
   return {...owner,trial:hubOwner(root,ports),async prepareOwner(operation){
     if (operation==='migration') {
-      if (![ports.apply?.pins,ports.apply?.conversion].every(f=>typeof f==='function')) throw Error('apply-bindings-missing');
+      if (typeof ports.apply?.conversion!=='function' || ports.apply.pins!==undefined && typeof ports.apply.pins!=='function') throw Error('apply-bindings-missing');
     }
     await ports.ready(root,operation);
   }};
@@ -146,7 +147,9 @@ export function hubOwner(root:string,ports:HubJoin):TrialOwnerIO {
         const approved:Pick<SitePins,'stage'|'priorGeneration'|'preflight'>={stage,priorGeneration:f.priorGeneration,preflight};
         if (spec.cut.mode==='apply') {
           requireHub(ports.apply,'apply-pins-missing');
-          pins.set(machine,{...await ports.apply.pins(owner,machine),...approved});
+          const inputs=ports.apply.pins?await ports.apply.pins(owner,machine):publicationPins(site,stage,owner.approval,
+            privateBytes(`${owner.archive}.deploy.json`,4*1048576),privateBytes(`${owner.archive}.deploy.platforms.json`,4*1048576),f,owner.release.pi);
+          pins.set(machine,{...inputs,...approved});
         } else pins.set(machine,approved as SitePins);
       }
       const services:Awaited<ReturnType<TrialOwnerIO['pipeline']>>['services']={

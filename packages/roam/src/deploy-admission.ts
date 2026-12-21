@@ -319,8 +319,10 @@ export async function bindLaunch(root: string, session: string, credential: stri
     const supplied = createHash('sha256').update(Buffer.from(token, 'hex')).digest();
     if (!timingSafeEqual(supplied, Buffer.from(consumed.tokenSha256, 'hex'))) return null;
     const bound = parseBound({ ...consumed, pid: identity.pid, birth: identity.birth, session });
-    // Publish the binding before removing the spent claim. If interrupted,
-    // both records remain parseable and the bound record prevents reuse.
+    // Spend before publication. A failed move leaves a parseable tombstone,
+    // never a usable claim, even if this process exits during the write.
+    await writePrivateJson(file, { ...consumed, revoked: true });
+    await syncStateDirectory(dirs.consumed);
     await writePrivateJson(target, bound);
     await syncStateDirectory(dirs.bound);
     await unlink(file);

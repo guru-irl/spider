@@ -1,3 +1,5 @@
+import {supervisorPublication} from '../deploy-box-driver';
+import type {ManagerCommandPorts} from '../maintenance-jobs';
 import {installedService} from '../deploy-service-replacement';
 import {legacyBoxTree} from '../deploy-mac';
 import {activateMigrationShim} from '../deploy-migration-adoption';
@@ -258,4 +260,41 @@ it('binds the replacement service to its own converted install and rechecks the 
   const stale=JSON.parse(raw.toString());stale.replacements[0].newSha256=oldSha;
   writeFileSync(receipt,enc(stale));expect(()=>installedService(record)).toThrow();writeFileSync(receipt,raw);
   writeFileSync(join(at,'publication.json'),'{}');expect(()=>installedService(record)).toThrow();
+});
+
+it('reloads the pinned disabled supervisor only after the new unit is present and waits for its clean readback',async()=>{
+  const f=await fixture(99,true),m=applyFixture(f.site,f.first,f.inputs,f.newShim);
+  f.setInputs(m.inputs);
+  const {record}=m.migration;
+  const planned=hash(Buffer.from(renderSupervisorUnit({node:f.job.node,supervisor:join(f.newPkg,'dist/roam/supervisor.mjs'),
+    coreUnit:'spider-core.service',globalRoot:f.site.root,mode:'v0'})));
+  Object.assign(record.snapshot,{installed:{packageDir:f.oldPkg,treeSha256:f.inputs.before.tree,legacy:{nativeRoot:f.oldPkg}},
+    jobs:[f.job],publication:{directory:f.deps.managerDirectory,serviceSha256:planned,home:f.deps.home}});
+  const mutations:string[]=[];
+  let fault='',reloaded=false;
+  const manager:ManagerCommandPorts={platform:'linux',directory:f.deps.managerDirectory,uid:process.getuid!(),async run(argv){
+    const reply=(text:string)=>({code:0,stdout:Buffer.from(text),stderr:Buffer.alloc(0)});
+    expect(argv.slice(0,2)).toEqual(['/usr/bin/systemctl','--user']);
+    const changed=hash(readFileSync(f.unitPath))===planned;
+    if(argv[2]==='daemon-reload'){
+      expect(argv).toHaveLength(3);expect(changed).toBe(true);expect(fault).toBe('');
+      mutations.push('reload');await new Promise<void>(resolve=>setImmediate(resolve));reloaded=true;return reply('');
+    }
+    expect(argv.slice(2,4)).toEqual(['show',f.job.label]);
+    const fields:Record<string,string>={Id:f.job.label,LoadState:'loaded',ActiveState:'inactive',MainPID:'0',Job:'',UnitFileState:'disabled',
+      FragmentPath:f.unitPath,DropInPaths:'',Transient:'no',NeedDaemonReload:changed && !reloaded?'yes':'no'};
+    if(fault)fields[fault]='unexpected';
+    return reply(Object.entries(fields).map(([key,value])=>`${key}=${value}\n`).join(''));
+  }};
+  const commands=supervisorPublication(record,manager);
+  await expect(commands.reload()).rejects.toThrow('publication-manager');
+  for(fault of ['Id','LoadState','MainPID','ActiveState','Job','Transient','DropInPaths','UnitFileState','FragmentPath','NeedDaemonReload']){
+    await expect(commands.inactiveRaw(f.site)).rejects.toThrow('publication-manager');
+  }
+  fault='';expect(mutations).toEqual([]);
+  const driver=createBoxDriver({...f.deps,...commands,migration:m.migration});
+  expect((await publishBox(f.site,f.first,driver)).name).toBe('publication.json');
+  expect(reloaded).toBe(true);expect(mutations).toEqual(['reload']);
+  await expect(commands.reload()).rejects.toThrow('publication-manager');
+  expect(mutations).toEqual(['reload']);
 });

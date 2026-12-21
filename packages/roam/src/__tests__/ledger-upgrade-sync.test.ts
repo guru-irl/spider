@@ -720,6 +720,23 @@ it('a planned sync proves both global holders even without a worktree change',as
   }
 });
 
+it.each([[BOX, BOX2], [BOX2, BOX]])("a lost global verify reply from %s leaves %s connected and current", async (lost, healthy) => {
+  const { f, globalDb, key, sync } = pair(), service = sync();
+  onTestFinished(() => service.stop());
+  f.replyHook((peer, op, bytes) => peer.machineId === lost && op.args.storeKey === "global" && proof(op)?.kind === "verify"
+    ? Buffer.from("lost") : bytes);
+  const outcomes = await service.sync();
+  const state = (id: string) => loadPeerState(globalDb, id, f.config.limits.targetBatchBytes);
+  expect(state(healthy)).toMatchObject({ failures: 0, observation: { connected: true, lastSyncAt: f.clock.now() } });
+  expect(state(healthy).observation?.cursors.map(c => c.storeKey)).toEqual(["global", key]);
+  expect(readAck(globalDb, "global", healthy)).toEqual(readAck(f.remotes.get(healthy)!.global.db, "global", healthy));
+  expect(readAck(globalDb, "global", healthy)).toMatchObject({ manifest, generation });
+  expect(readAck(globalDb, key, healthy)).toMatchObject({ manifest, generation });
+  expect(state(lost)).toMatchObject({ failures: 1, observation: { connected: null, cursors: [] } });
+  expect(readAck(globalDb, "global", lost)).toBeUndefined();
+  expect(outcomes.filter(row => row.code !== 0)).toMatchObject([{ code: 3 }]);
+});
+
 it('a lost global proof does not become an acknowledgement at equal stream heads',async()=>{
   const {f,globalDb,box,sync}=fixture(),service=sync();
   onTestFinished(()=>service.stop());

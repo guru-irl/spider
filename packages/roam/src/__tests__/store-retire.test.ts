@@ -16,27 +16,6 @@ import { createRetireHolderPort, parseRetireLsof, parseRetireProcessTable, retir
 import { linuxRetireScan, parseLinuxUidMin, productionHolders } from '../store-holders';
 import { main as cliMain } from "../cli";
 
-it.skipIf(process.platform !== 'linux')('diagnoses inaccessible runner process names', () => {
-  const uid = process.getuid?.();
-  for (const pid of readdirSync('/proc').filter(name => /^[1-9][0-9]*$/.test(name))) {
-    try {
-      const dir = join('/proc', pid), status = readFileSync(join(dir, 'status'), 'utf8');
-      const real = /^Uid:\s+(\d+)/m.exec(status)?.[1], state = /^State:\s+(\w)/m.exec(status)?.[1];
-      if (Number(real) !== uid || !state || ['Z', 'X', 'x'].includes(state)) continue;
-      for (const kind of ['cwd', 'fd'] as const) {
-        try { if (kind === 'cwd') fs.readlinkSync(join(dir, kind)); else readdirSync(join(dir, kind)); }
-        catch (error) {
-          const code = (error as NodeJS.ErrnoException).code;
-          if (code !== 'EACCES' && code !== 'EPERM') continue;
-          let comm = 'unknown';
-          try { const name = readFileSync(join(dir, 'comm'), 'utf8').trim(); if (/^[A-Za-z0-9._() -]+$/.test(name)) comm = name; } catch {}
-          console.log(`HOLDER_COMM pid=${pid} uid=${real} errno=${code} class=${kind} comm=${comm}`);
-        }
-      }
-    } catch {}
-  }
-});
-
 it('decodes raw lsof UTF-8 bytes and hexadecimal escapes without Unicode normalization',()=>{
   const nfd='Re\u0301sume\u0301.txt';
   const raw=Buffer.concat([Buffer.from('p42\0fcwd\0tDIR\0n/private\0f3r\0tREG\0D0x01\0i123\0n/private/R\\xc3\\xa9sum\\xc3\\xa9.txt\0f4r\0tREG\0D0x01\0i124\0n/private/'),Buffer.from(nfd),Buffer.from('\0')]);
@@ -2098,6 +2077,27 @@ it.each(['cwd', 'fd'] as const)('allows an inaccessible same-uid non-Pi %s when 
   await expect(retireStores({ ...f, holders: port })).resolves.toMatchObject({ entries: [expect.objectContaining({ kind: 'stub-store' })] });
 });
 
+it('requires a shared lock scan before accepting an inaccessible non-Pi process', async () => {
+  const { f, proc, addProcess } = deniedLinuxRetireFixture();
+  addProcess(101, ['/usr/bin/systemd', '--user'], { cwd: true });
+  const port = createRetireHolderPort({
+    scan: async (_candidates, _dbPaths, ids = [], locations = []) => linuxRetireScan(proc, ids, locations, join(f.root, 'login.defs')),
+    probe: async () => 'live', birth: async () => 'birth',
+  });
+  await expect(retireStores({ ...f, holders: port })).rejects.toThrow('holder-unknown');
+});
+
+it('holds a process with an explicitly unreadable cmdline', async () => {
+  const { f, proc, addProcess, port } = deniedLinuxRetireFixture(), original = fs.readFileSync;
+  addProcess(101, ['/usr/bin/systemd', '--user'], { cwd: true });
+  vi.spyOn(fs, 'readFileSync').mockImplementation(((file: fs.PathOrFileDescriptor, ...args: unknown[]) => {
+    if (String(file) === join(proc, '101', 'cmdline')) throw Object.assign(new Error('denied'), { code: 'EACCES' });
+    return Reflect.apply(original, fs, [file, ...args]);
+  }) as typeof fs.readFileSync);
+  syncBuiltinESMExports();
+  await expect(retireStores({ ...f, holders: port })).rejects.toThrow('holder-unknown');
+});
+
 it('holds an inaccessible same-uid non-Pi process with a selected sidecar lock', async () => {
   const { f, addProcess, lock, port } = deniedLinuxRetireFixture();
   const shm = `${f.dbPath}-shm`; writeFileSync(shm, 'sidecar');
@@ -2122,6 +2122,38 @@ it('reports a definite store holder before an inaccessible Pi process', async ()
   addProcess(101, ['/usr/bin/node', '/opt/pi/bin/pi.js'], { cwd: true, fd: true });
   addProcess(202, ['/usr/bin/node', 'holder.js'], { held: f.dbPath });
   await expect(retireStores({ ...f, holders: port })).rejects.toThrow('store-held');
+});
+
+it('reports a definite descriptor even when the lock list is unavailable', async () => {
+  const { f, proc, addProcess, port } = deniedLinuxRetireFixture();
+  addProcess(101, ['/usr/bin/node', 'holder.js'], { held: f.dbPath });
+  rmSync(join(proc, 'locks'));
+  await expect(retireStores({ ...f, holders: port })).rejects.toThrow('store-held');
+});
+
+it('refuses an unavailable lock list when no definite descriptor is found', async () => {
+  const { f, proc, addProcess, port } = deniedLinuxRetireFixture();
+  addProcess(101, ['/usr/bin/systemd', '--user'], { cwd: true });
+  rmSync(join(proc, 'locks'));
+  await expect(retireStores({ ...f, holders: port })).rejects.toThrow('holder-scan-failed');
+});
+
+it('reports a definite store holder when the supplemental scan fails', async () => {
+  const f = fixture('stub-store');
+  const port = createRetireHolderPort({
+    holders: () => Object.assign(new Map([[f.dbPath, [202]]]), { linux: true }),
+    scan: async () => { throw Error('holder-unavailable'); }, birth: async () => 'birth',
+  });
+  await expect(retireStores({ ...f, holders: port })).rejects.toThrow('store-held');
+});
+
+it('keeps the existing non-Linux response when the supplemental scan fails', async () => {
+  const f = fixture('stub-store');
+  const port = createRetireHolderPort({
+    holders: () => new Map([[f.dbPath, [202]]]),
+    scan: async () => { throw Error('holder-unavailable'); }, birth: async () => 'birth',
+  });
+  await expect(retireStores({ ...f, holders: port })).rejects.toThrow('holder-unavailable');
 });
 
 it('skips an inaccessible trusted system account', async () => {

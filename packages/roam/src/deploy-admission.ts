@@ -274,8 +274,23 @@ function removeLaunchFiles(root: string, run: string, action: string): void {
     try { fsyncSync(fd); } finally { closeSync(fd); }
   }
 }
+// Persist only an operation-scoped reference in Herdr. The lease itself stays in the
+// existing private handoff file and follows the normal adoption and removal checks.
+function handoffReference(root:string,action:string) {
+  const file=join(root,'herdr','handoffs',`${action}.json`),record=readPrivate(file) as {operationId?:unknown};
+  if(!record || record.operationId!==action)throw Error('launch-file-invalid');
+  return {file,digest:createHash('sha256').update(JSON.stringify(record)).digest('hex')};
+}
+export function publishDeployHandoff(root:string,permit:LaunchPermit):string {
+  const {run,action}=parsePermit(permit),dir=launchDirectory(root,run,action),file=join(dir,'handoff.json');
+  const reference=handoffReference(root,action);
+  const fd=openSync(file,constants.O_WRONLY|constants.O_EXCL|constants.O_CREAT|constants.O_NOFOLLOW,0o600);
+  try{writeFileSync(fd,JSON.stringify(reference.digest));fsyncSync(fd);}finally{closeSync(fd);}
+  if(readPrivate(file)!==reference.digest)throw Error('launch-file-invalid');
+  return file;
+}
 /** Remove the one-use file durably before any credential can be bound. */
-export function takeLaunchFile(root: string, file: string): string {
+export function takeLaunchFile(root: string, file: string, env?:NodeJS.ProcessEnv): string {
   const parts = relative(join(root, 'roam', 'deploy', 'runs'), file).split('/');
   if (resolve(file) !== file || parts.length !== 4 || parts[2] !== 'act' || !/^launch-[a-f0-9]{32}\.token$/.test(parts[3])) throw Error('launch-file-invalid');
   const [run, action] = parts, dir = launchDirectory(root, run, action);
@@ -291,6 +306,12 @@ export function takeLaunchFile(root: string, file: string): string {
         named.dev !== before.dev || named.ino !== before.ino || named.mode !== before.mode || named.uid !== before.uid || named.nlink !== 1n) throw Error('launch-file-invalid');
     const value = bytes.subarray(0, used).toString('utf8');
     if (!/^[0-9a-f]{64}\.[0-9a-f]{64}$/.test(value) || value.slice(0, 64) !== action) throw Error('launch-file-invalid');
+    if(env?.SPIDER_HERDR_HANDOFF_FILE!==undefined){
+      const handoff=env.SPIDER_HERDR_HANDOFF_FILE,reference=handoffReference(root,action);
+      if(handoff!==join(dir,'handoff.json') || readPrivate(handoff)!==reference.digest)throw Error('launch-file-invalid');
+      unlinkSync(handoff);
+      env.SPIDER_HERDR_HANDOFF_FILE=reference.file;
+    }
     unlinkSync(file);
     const directory = openSync(dirname(file), constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
     try { fsyncSync(directory); } finally { closeSync(directory); }

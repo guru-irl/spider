@@ -6,7 +6,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, unlinkSync, wri
 import { join } from 'node:path';
 import { describe, expect, it, onTestFinished } from "vitest";
 import { canonicalJson, type Artifact, type Provider, type Request, type Site } from "../deploy-wire";
-import { bindColdSettler, bindPreparationPorts, checkPostSyncSettlement, readJournaledSettlementList, readJournaledWriterCensus, publishSettlement, prepareLedger, preparationProviders, type Driver, type PrepareBindings, type PrepPorts, type Pin, type BackupProof, type PlanScope, type ScopeProjection, type CompletedPlan } from "../deploy-ledger-prepare";
+import { parsePreparationInputs, bindColdSettler, bindPreparationPorts, checkPostSyncSettlement, readJournaledSettlementList, readJournaledWriterCensus, publishSettlement, prepareLedger, preparationProviders, type Driver, type PrepareBindings, type PrepPorts, type Pin, type BackupProof, type PlanScope, type ScopeProjection, type CompletedPlan } from "../deploy-ledger-prepare";
 import { bindJournalPreparation, bindJournalTrial } from "../deploy-ledger-journal-bindings";
 import type { FleetRun } from "../fleet-record";
 
@@ -653,10 +653,10 @@ describe("first-plan providers", () => {
       return {cohort:`ledger-${run}`,manifest:f.ref.artifact,plan:f.ref.artifact,confirm:hash("confirm"),parts:[f.ref.artifact],release,limit,scopeSha256:hash("scope"),backups:{[f.site.machine]:{a:f.ref.artifact.sha256,b:b.artifact.sha256}}};
     };
     f.ports.writePlan = async()=>f.ref.artifact;
-    f.setInput({version:1,verb:"db:plan",parts:f.ref,limit:100});
+    f.setInput({version:1,verb:"db:plan",partsSha256:f.ref.artifact.sha256,limit:100});
     const provider = preparationProviders(f.ports).get("db:plan") as Provider;
     await expect(provider.act(f.site,f.request)).resolves.toEqual(f.ref.artifact);
-    f.setInput({version:1,verb:"db:plan",parts:f.ref,limit:101});
+    f.setInput({version:1,verb:"db:plan",partsSha256:f.ref.artifact.sha256,limit:101});
     await expect(provider.act(f.site,f.request)).rejects.toThrow();
   });
   it("derives collection scope from the run record rather than a scope-file input",async () => {
@@ -685,7 +685,7 @@ describe("first-plan providers", () => {
     f.ports.planScope = async()=>scope;
     f.ports.readParts = async()=> {scope.limits[f.site.machine].planBytes = 1; return [{machine:f.site.machine,ref:f.ref}];};
     f.ports.plan = async()=> {f.log.push("plan"); throw Error("should-not-plan");};
-    f.setInput({version:1,verb:"db:plan",parts:f.ref,limit:100});
+    f.setInput({version:1,verb:"db:plan",partsSha256:f.ref.artifact.sha256,limit:100});
     const provider = preparationProviders(f.ports).get("db:plan") as Provider;
     await expect(provider.act(f.site,f.request)).rejects.toThrow();
     expect(f.log).not.toContain("plan");
@@ -697,4 +697,35 @@ describe("first-plan providers", () => {
     await expect(provider.act(f.site,f.request)).rejects.toThrow();
     expect(f.log).not.toContain("discover");
   });
+});
+
+
+it('journal inputs carry a target-local delivery observation for inventory and backup B',async()=>{
+  const f=fixture(),hub=machines[0],peer=machines[1];
+  const delivery={machine:hub,ref:{from:{run,action:hash('sync'),slot:`observe-${'1'.repeat(32)}`},
+    artifact:{name:'delivery.json',bytes:1,sha256:hash('proof')}}};
+  const local={...delivery.ref,from:{run,action:hash('copy'),slot:'in'}};
+  const documents:unknown[]=[];
+  const d={...f.driver,async transfer(from:string,to:string,ref:Pin['ref']){
+    expect([from,to,ref]).toEqual([hub,peer,delivery.ref]);return local;
+  },async inputs(_target:string,_verb:string,value:unknown){documents.push(value);return local;}} as unknown as import('../deploy-driver').Driver;
+  const bound=bindJournalPreparation(d,{...f.control,async inputDocument(){throw Error('unexpected');},async verifyPins(){}});
+  const item=(name:string)=>({machine:peer,ref:{from:{run,action:hash(name),slot:'act'},artifact:{name,bytes:1,sha256:hash(name)}}});
+  const inventory=item('inventory.json'),backup=item('backup.json');
+  await bound.input(hub,'db:inventory',1,[delivery]);
+  await bound.input(peer,'db:inventory',1,[delivery]);
+  await bound.input(peer,'db:backup-b',0,[inventory,backup,delivery]);
+  expect(documents).toEqual([{version:1,verb:'db:inventory',pass:'after',delivery:delivery.ref},
+    {version:1,verb:'db:inventory',pass:'after',delivery:local},
+    {version:1,verb:'db:backup-b',inventory:inventory.ref,previous:backup.ref,delivery:local}]);
+  await expect(bound.input(peer,'db:inventory',1,[{...delivery,machine:peer}])).rejects.toThrow();
+});
+
+
+it('binds a plan to the complete ordered journal index, not a single unverified file',()=>{
+  const f=providerFixture('db:plan');
+  const value={version:1,verb:'db:plan',partsSha256:hash('pairs'),limit:100};
+  expect(parsePreparationInputs(value)).toEqual(value);
+  expect(()=>parsePreparationInputs({...value,partsSha256:'invalid'})).toThrow();
+  expect(()=>parsePreparationInputs({version:1,verb:'db:plan',parts:f.ref,limit:100})).toThrow();
 });

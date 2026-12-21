@@ -1,3 +1,4 @@
+import {readTerminalLaunch,saveTerminalLaunch} from '../deploy-terminal-record';
 import {hubServiceLabel} from '../launchd';
 import {writeNativeFixture} from './deploy-native-fixture';
 import {nativeClosureRelPaths} from '../deploy-v14-native-closure';
@@ -23,9 +24,7 @@ import {readLaunchHandoff,removeLaunchHandoff} from '@spider/herdr/sessions/laun
 import type {PiSpawnRequest} from '@spider/herdr/sessions/launcher';
 import type {Session} from '../deploy-wire';
 import type {ProcessSnapshot} from '../deploy-processes';
-import type {Journal} from '../contracts';
-import type {JsonObject} from '@spider/db-core/roam/types';
-import {restartSelectionSha256,type RestartInputs,type RestartPorts} from '../deploy-supervisor';
+import {type RestartPorts} from '../deploy-supervisor';
 import {driveTrial,type TrialOwnerIO} from '../deploy-trial-compose';
 import {fixtureBuild} from './deploy-fakes';
 import {trialJournal} from './deploy-ledger-journal-fixture';
@@ -97,12 +96,12 @@ vi.mock('../deploy-ledger-restarters',async original=>({...await original<typeof
   const [site,prior,,,at]=args;
   if(fake.missingRestarters)return undefined;
   if(!fake.blocked)writeFileSync(artifactPath(site,at.run,at.action,at.slot,'inhibited.json'),
-    canonicalJson({version:1,run:at.run,generation:2,prior:prior.artifact.sha256}),{mode:0o600,flag:'wx'});
+    canonicalJson({version:1,run:at.run,generation:2,prior:prior.artifact.sha256,core:fixtureCore,keepOffSha256:hash([])}),{mode:0o600,flag:'wx'});
   return {strictness:'migration',ok:!fake.blocked};
 }}));
 vi.mock('../maintenance-jobs',async original=>({...await original<typeof import('../maintenance-jobs')>(),createDeployManagerPorts:(site:Site)=>({uid:process.getuid!(),platform:site.role==='hub'?'darwin':'linux'}),createManagerJobs:()=>({
   observeJobs:async()=>fake.jobs,restoreJobs:async(_root:string,jobs:SnapshotFacts['jobs'])=>{fake.managerRestore?.(jobs);return {ok:true};}})}));
-vi.mock('../deploy-ledger-managers',async original=>({...await original<typeof import('../deploy-ledger-managers')>(),observeRestarters:async(_site:Site,_run:string,_route:unknown,_manager:unknown,terminals?:unknown)=>({inventory:{entries:[],unknown:terminals && fake.blocked?['unknown']:[],boot:fake.boot,core:{id:'core',socket:'/socket'}}})}));
+vi.mock('../deploy-ledger-managers',async original=>({...await original<typeof import('../deploy-ledger-managers')>(),observeRestarters:async(_site:Site,_run:string,_route:unknown,_manager:unknown,terminals?:unknown)=>({inventory:{entries:[],unknown:terminals && fake.blocked?['unknown']:[],boot:fake.boot,core:fixtureCore}})}));
 vi.mock('../fleet-observe',async original=>{
   const actual=await original<typeof import('../fleet-observe')>();
   return {...actual,publishEvidence(file:string,data:Buffer){
@@ -110,10 +109,19 @@ vi.mock('../fleet-observe',async original=>{
     actual.publishEvidence(file,data);
   }};
 });
+vi.mock('../deploy-site-bootstrap',async original=>{
+  const actual=await original<typeof import('../deploy-site-bootstrap')>();
+  return {...actual,siteBootstrap(...args:Parameters<typeof actual.siteBootstrap>){
+    const [record]=args;
+    return {...actual.siteBootstrap(...args),async health(){return {machine:record.site.machine,connected:record.site.role==='hub'?
+      record.approved.machines.filter(m=>m!==record.site.machine):[],backlog:0};}};
+  }};
+});
 vi.mock('../deploy-site-physical',async original=>({...await original<typeof import('../deploy-site-physical')>(),inspectLegacyInstall:(_site:Site,pin:{treeSha256:string})=>({build:fixtureBuild,treeSha256:pin.treeSha256})}));
 const id=(i:number)=>`00000000-0000-4000-8000-${String(i).padStart(12,'0')}`;
 const encoded=(v:unknown)=>Buffer.from(canonicalJson(v));
 const hash=(v:unknown)=>sha(encoded(v));
+const fixtureCore={id:'core',socket:'/socket',epoch:{pid:17,birth:'linux:22',startedAt:10022}};
 const all=Array.from({length:8},(_,n)=>id(n+1)),hub=all[0],machine=all[7],run=id(20);
 const map=<T>(fn:(m:string,i:number)=>T)=>Object.fromEntries(all.map((m,i)=>[m,fn(m,i)]));
 const d=sha('release'),route={socket:'/socket',coreId:'core'};
@@ -186,7 +194,7 @@ async function fixture(phase:'paused'|'settle'|'restore'|'busy'|'unpublished'|'f
   const owners=phase==='partial'?sessions.map((s,i)=>({session:s.home.sessionId,terminalPid:5001+i,terminalBirth:`terminal-${i}`,executable:'/fixture/pi',leaf:'b',
     bytes:transcripts.get(s.home.sessionId)!.length,sha256:sha(transcripts.get(s.home.sessionId)!)})):sessions.map(s=>({session:s.home.sessionId,terminalPid:55,terminalBirth:'pane',executable:'/node',leaf:'leaf',bytes:1,sha256:d}));
   const writers=save('writers-123456789abcdef0.json',{version:1,strictness:'migration',unknown:0,boot,sessions:owners,brokers:[]});
-  const external=save('external.json',{inventory:{entries:[],boot,core:{id:'core',socket:'/socket'}}});
+  const external=save('external.json',{inventory:{entries:[],boot,core:fixtureCore}});
   const roster=save('roster.json',{sessions,strictness:'migration',jobs:priorJobs,writers:writers.artifact,external:external.artifact,busy:[],turns:[]});
   const original=captureLegacyShim(loader),{bytes:_,...shim}=original;
   const proof=save('legacy-capability.json',{version:1,run,machine,cut:hash(cut),inventory:null,shim,wrapper:entries.find(e=>e.path==='scripts/release/legacy-wrapper.mjs')!.sha256,readiness:d,stage:external.artifact,
@@ -194,8 +202,6 @@ async function fixture(phase:'paused'|'settle'|'restore'|'busy'|'unpublished'|'f
   const inputs={roster,writers,external,proof,stage:save('proof.json',{}),pauseAction:from.action};
   const intent=log.journal[pause.revision-1].event;if(intent.kind!=='intent')throw Error('pause');intent.inputsSha256=hash(inputs);
   put(from.action,'inputs.json',inputs,'inputs');put(legacyAction,'inputs.json',{capability:proof},'inputs');
-  const request=(step:'finish'|'resume',ordinal:number,input:unknown):Request=>({version:1,step,verb:step,run,parent:run,target:machine,action:actionId(run,machine,step,hash(spec),ordinal),
-    nonce:id(456),revision:log.revision,role:'act',ordinal,intentAt:Date.now(),specSha256:hash(spec),workerSha256:workers[machine],inputsSha256:hash(input),input:{name:'spec.json',sha256:hash(spec),bytes:encoded(spec).length}});
   mkdirSync(join(directory,legacyAction,'act'),{mode:0o700});mkdirSync(join(directory,from.action,'act'),{mode:0o700});
   const origin={...from,action:legacyAction},saved=saveLegacyFence(site,origin,original);
   if(!unchanged)await installLegacyFence(site,origin,saved,async()=>{});
@@ -208,25 +214,32 @@ async function fixture(phase:'paused'|'settle'|'restore'|'busy'|'unpublished'|'f
   const authority={rosterSha256:sessionDigest(sessions),formerWritersSha256:hash({machine,stores:[],state:[],transcripts:[]}),snapshot:spec.snapshots![machine]};
   const binding=hash({run,machine,spec:hash(spec),worker:workers[machine],inputs,authority,route,shimAction:legacyAction,children:[]});
   const pauseLoaderExclusion={admissionGeneration:fence.generation,inertSha256:sha(inertNotice(run)),
-    restartersSha256:hash({version:1,run,generation:2,prior:external.artifact.sha256})};
+    restartersSha256:hash({version:1,run,generation:2,prior:external.artifact.sha256,core:fixtureCore,keepOffSha256:hash([])})};
   const permit={machine,ref:put(from.action,'ledger-permit.json',{kind:'permit',pauseLoaderExclusion,strictness:'migration',fence,first,second:{...first,at:first.at+2000},journal,shim:{from:origin,artifact:saved},binding})};
   for(const row of log.journal){const e=row.event;if((e.kind==='permit'||e.kind==='proof' && e.role==='permit') && e.pin.machine===machine)e.pin=permit;}
   const helper=join(stageDir,helperFile);write(helper,Buffer.from('helper'));
-  const delivery={machine,ref:save('delivery.json',{})};
   const documents:Record<string,unknown>={manifest,approval,scope,sessions,managers:{route,uid:process.getuid!(),platform:site.role==='hub'?'darwin':'linux',units:[{id:site.role==='hub'?hubServiceLabel(root,'v0'):'spider-roam-supervisor-v0.service',unitFileState:'disabled',active:false}]},roots:{rootIdentities:observeApprovedRoots([root]),roots:[root],formerWriters:[],state:[],transcriptRoots:disposable?[]:[root]},
-    installed:{treeSha256:workers[machine],packageDir:root,bundleSha256:d,handler:{nodeSha256:d}},delivery,health:[]};
+    installed:{treeSha256:workers[machine],packageDir:root,bundleSha256:d,handler:{nodeSha256:d}}};
   Object.assign(documents,{readiness:spec.stages![machine].receipt,staticInspection:{version:'1.2.3',node:local.nodePath,nodeSha256:d},shim:{...shim,mode:'active'}});
   fake.snapshot={...structuredClone(documents),native:writeNativeFixture(root,nativeClosureRelPaths(local.platform,local.arch)),writers:{formerWritersSha256:authority.formerWritersSha256,pins:[]},managerInventory:documents.managers,rootIdentities:observeApprovedRoots([root]),roots:{roots:[root],formerWriters:[],state:[],transcriptRoots:disposable?[]:[root]},deployPolicySha256:scope.policy,activeBuild:fixtureBuild.join('\n'),activeCli:'/cli',activeSha256:d,loader,loaderSha256:shim.sha256,homes:sessions.map(s=>s.home),rosterSha256:sessionDigest(sessions),settingsSha256:settings[machine],policySha256:d,configSha256:d,jobs:priorJobs} as unknown as SnapshotFacts;
   if(phase==='partial'){
+    const pi=join(root,'pi');write(pi,Buffer.from('fixture pi'));chmodSync(pi,0o700);
     for(const [index,row] of sessions.slice(0,2).entries()){
       const action=actionId(run,machine,'stop',hash(spec),3+index),session=row.home.sessionId;
       const effect={action,target:machine,step:'stop' as const,session};
       scenario.add({kind:'intent',...effect,inputsSha256:d});
       const nonce=log.journal.at(-1)!.nonce!;
       const transcript=transcripts.get(session)!;
+      const live={...row.home.owner!,pi:true,parent:4,env:{}};
+      const captured=await readTerminalLaunch(site,{socket:'/socket',coreId:row.core},
+        {...row.home.owner!,boot,session,address:row.terminal,created_ms:row.createdAt,file:row.file,cwd:row.cwd},{
+          process:async()=>live,holder:async()=>({instance:'holder',pid:4,birth:'holder-birth'}),
+          get:async()=>({keep:index===0,pid:live.pid,address:row.terminal,created_ms:row.createdAt,state:'live',holder:'holder',cwd:row.cwd,
+            labels:{'herdr.space':'space','herdr.tab':'tab'},argv:[pi,'--session',row.file]})});
+      const launchSha256=saveTerminalLaunch(site,run,captured,captured.sha256);
       const census=put(action,`census-${String(index+1).repeat(16)}.json`,{version:1,strictness:'migration',unknown:0,unknownSessions:[],unknownWriters:[],
         homes:[{...row.home,owner:null}],turns:[{session,owner:row.home.owner,state:'stopped',boot}],busy:[],details:[],auxiliaries:[],holders:[],tiedBrokers:[],
-        final:[{session,leaf:'b',bytes:transcript.length,sha256:sha(transcript)}],writers:{name:'writers.json',sha256:d,bytes:2}});
+        final:[{session,leaf:'b',bytes:transcript.length,sha256:sha(transcript),launchSha256}],writers:{name:'writers.json',sha256:d,bytes:2}});
       const digest=hash({action,session});
       scenario.add({kind:'success',...effect,digest});
       write(join(directory,action,'act','receipt.json'),encodeReceipt({version:1,run,action,role:'act',nonce,machine,boot,workerSha256:workers[machine],
@@ -237,8 +250,6 @@ async function fixture(phase:'paused'|'settle'|'restore'|'busy'|'unpublished'|'f
       if(m===machine)scenario.add({kind:'begin',step:'restore',target:m,action:ports.actionId(run,m,'restore',hash(spec),5)});
       else scenario.begin('restore',m);
     }
-    const restore=replay().roots.find(r=>r.intent.target===machine)!;
-    documents.launches=['resume','finish'].map((step,i)=>({root:restore.intent.action,request:request(step as 'resume'|'finish',90+i,{}),inputs:{}}));
     await savePause(root,{jobs:priorJobs,phase:'fenced',record:{version:1,run,machine,releaseSha256:d,rosterSha256:d,authoritySha256:cut.approval,loadersSha256:shim.sha256,
       inhibitionSha256:external.artifact.sha256,observedAt:fence.startedAt,expiresAt:fence.startedAt+120000,action:pause.nonce,preflight:'proof.json'}},null);
   }else if(unchanged){
@@ -274,7 +285,6 @@ async function fixture(phase:'paused'|'settle'|'restore'|'busy'|'unpublished'|'f
     if(phase==='settle') {prepare(machine,'db:settle');log.journal.pop();log.revision--;}
     else {
       if(phase==='failed'||phase==='early'||phase==='paused-owner'||phase==='stopped'){
-        delete documents.delivery;
         if(phase==='failed'){
           prepare(machine,'db:settle');
           const row=log.journal.at(-1)!;
@@ -287,13 +297,19 @@ async function fixture(phase:'paused'|'settle'|'restore'|'busy'|'unpublished'|'f
         for(const m of all)prepare(m,'db:settle',1);
         for(const m of all)prepare(m,'catalog:retire');
       for(const verb of ['db:inventory','db:backup-a'] as const)for(const m of all)scenario.child(parent,m,verb);
-      scenario.child(parent,hub,'pin:backup-a');scenario.child(parent,hub,'db:sync');
+      scenario.child(parent,hub,'pin:backup-a');const syncAction=scenario.child(parent,hub,'db:sync');
       if(phase==='sync-failed'){
-        delete documents.delivery;
         const row=log.journal.at(-1)!;if(row.event.kind!=='result')throw Error('missing sync');
         row.event={kind:'result',action:row.event.action,outcome:'failed',pin:null,observation:null};
       }else{
       for(const sample of [0,1])for(const m of all)scenario.child(parent,m,'db:streams',sample);
+      const sync=replay().children.find(c=>c.action===syncAction)!.result!.pin!;
+      const source={machine:hub,ref:put(syncAction,'delivery.json',{sync},`observe-${'9'.repeat(32)}`)};
+      scenario.add({kind:'observation',parent,source:sync,pin:source});
+      if(machine!==hub){
+        const pin={machine,ref:put(hash('transfer'),'delivery.json',{sync},'in')};
+        scenario.add({kind:'transfer',parent,source,pin});
+      }
       for(const m of all)scenario.child(parent,m,'db:inventory',1);
       for(const m of all)scenario.child(parent,m,'db:backup-b');
       scenario.child(parent,hub,'pin:backup-b');for(const m of all)scenario.child(parent,m,'db:collect');
@@ -303,8 +319,6 @@ async function fixture(phase:'paused'|'settle'|'restore'|'busy'|'unpublished'|'f
       }
       scenario.add({kind:'revoke-permits'});
       for(const m of all)scenario.begin('restore',m);
-      const restore=replay().roots.find(r=>r.intent.target===machine)!;
-      documents.launches=['resume','finish'].map((step,i)=>({root:restore.intent.action,request:request(step as 'resume'|'finish',90+i,{}),inputs:{}}));
       await savePause(root,{jobs:[],phase:'fenced',record:{version:1,run,machine,releaseSha256:d,rosterSha256:d,authoritySha256:cut.approval,loadersSha256:shim.sha256,
         inhibitionSha256:external.artifact.sha256,observedAt:fence.startedAt,expiresAt:fence.startedAt+120000,action:pause.nonce,preflight:'proof.json'}},null);
     }
@@ -318,10 +332,12 @@ async function fixture(phase:'paused'|'settle'|'restore'|'busy'|'unpublished'|'f
   }
   const approved={spec,documents};write(join(retained,'approved.json'),approved);
   const doc=writerDocument({machine,specSha256:hash(spec),revision:log.revision,snapshot:authority.snapshot,rosterSha256:authority.rosterSha256,writers:fake.snapshot.writers});
-  const body={approvedSha256:hash(approved),seq:0,prev:null,log,documents:{'writer-authority':doc}};
+  const sync=replay().children.find(child=>child.verb==='db:sync');
+  const evidence={machine,logSha256:hash(log),sync:sync?.result?.outcome==='success'?{action:sync.action,closure:d}:null};
+  const body={approvedSha256:hash(approved),seq:0,prev:null,log,documents:{'writer-authority':doc,'journal-evidence':evidence}};
   const head=hash(body);write(join(retained,'log.json'),{...body,digest:head});
-  const bindings={apply:()=>new Map(),ports:()=>ports,triggers:{sample:die,setKeep:die,setTrigger:die},probe:{exclusion:die},
-    launch:{restart:{},syncRevoked:async()=>true,health:async()=>({machine,run,boot,backlog:0,connected:[]}),exited:die},barrier:die,
+  const bindings={apply:()=>new Map(),ports:()=>ports,triggers:{sample:die,setKeep:die,setTrigger:die},probe:{resources:die},
+    launch:{restart:{},exited:die},barrier:die,
     preparation:()=>({preparation:{readInputs,planIO:{},readInventory:async()=>fake.inventory,backupPorts:{},settlement:{get deps(){throw Error('outside holder decision');}}},pins:{}})} as unknown as SiteBindings;
   const q=(verb:TrialRequest['verb']):TrialRequest=>({run,action:d,slot:'act',verb,inputsSha256:d});
   const handlers=boundJobSource(site,run,bindings).handlers;
@@ -518,12 +534,13 @@ it('requires the first backup and the hub delivery producer before backup B',asy
   const {replay,site}=await fixture('restore'),state=replay();
   const c=state.children.find(row=>row.target===machine && row.verb==='db:backup-b')!;
   const prior=state.children.find(row=>row.target===machine && row.verb==='db:backup-a')!.result!.pin!;
-  const source={machine:hub,ref:{from:{run,action:d,slot:`observe-${'9'.repeat(32)}`},artifact:{name:'delivery.json',sha256:d,bytes:1}}};
-  const pin={machine,ref:{...source.ref,from:{run,action:hash('transfer'),slot:'in'}}};
-  const bound={...state,producers:[...state.producers,source,pin],transfers:[{kind:'transfer' as const,parent:c.parent,source,pin}]};
+  const sync=state.children.find(row=>row.parent===c.parent && row.verb==='db:sync')!;
+  const {source,pin}=state.transfers.find(t=>t.parent===c.parent && t.source.ref.artifact.name==='delivery.json')!;
+  const bound=state;
   expect(()=>authority.requireDeliveryInputs(bound,site,c.parent,pin.ref,prior.ref)).not.toThrow();
   expect(()=>authority.requireDeliveryInputs(bound,site,c.parent,pin.ref,{...prior.ref,from:source.ref.from})).toThrow('trial-backup-origin');
   expect(()=>authority.requireDeliveryInputs(bound,site,c.parent,source.ref,prior.ref)).toThrow('trial-delivery-origin');
+  expect(()=>authority.requireDeliveryInputs({...bound,children:bound.children.filter(child=>child!==sync)},site,c.parent,pin.ref)).toThrow('trial-delivery-origin');
   expect(()=>authority.requireDeliveryInputs({...bound,transfers:[]},site,c.parent,pin.ref)).toThrow('trial-delivery-origin');
 });
 
@@ -738,6 +755,20 @@ it.each(['trial','apply'] as const)('restores a %s site after a settled failed s
   expect(await readAdmission(site.root)).toMatchObject({mode:'normal'});
 });
 
+it.each(['program','record'] as const)('refuses a substituted stopped terminal %s before resuming services',async change=>{
+  const f=await fixture('partial','trial',hub),state=f.replay(),rows=f.documents.sessions as Session[];
+  const root=state.roots.find(r=>r.intent.target===hub && r.intent.step==='restore')!.intent.action;
+  const simulation=await configurePartialRecovery(f);
+  await f.handlers.revoke(f.site,f.q('revoke'),{head:f.head});
+  const {pin}=stoppedCensus(state,f.site,rows[0]);
+  const file=change==='program'?join(f.site.root,'pi'):join(f.site.runDir,run,`terminal-${pin.launchSha256}.json`);
+  writeFileSync(file,'substitution');
+  await expect(f.handlers.settle(f.site,f.q('settle'),{head:f.head,root})).rejects.toThrow('trial-launch-stale');
+  expect(simulation.servicesRestored()).toBe(false);
+  expect(simulation.launches).toEqual([]);
+  expect(await readAdmission(f.site.root)).toMatchObject({mode:'closed'});
+});
+
 it.each(['trial','apply'] as const)('recovers a receipt-backed partial %s roster through the retained actor and replays without another launch',async mode=>{
   const f=await fixture('partial',mode,hub);
   const rows=f.documents.sessions as import('../deploy-wire').Session[];
@@ -746,6 +777,7 @@ it.each(['trial','apply'] as const)('recovers a receipt-backed partial %s roster
   const stops=rows.slice(0,2);
   expect(stops.map(row=>stoppedCensus(state,f.site,row).pin.session)).toEqual(stops.map(row=>row.home.sessionId));
   const simulation=await configurePartialRecovery(f);
+  expect(f.documents).not.toHaveProperty('launches');
   expect(simulation.unchanged).toBe(rows[2].home.sessionId);
   await f.handlers.revoke(f.site,f.q('revoke'),{head:f.head});
   const aggregate=partialAggregate(f,state,root);
@@ -758,6 +790,12 @@ it.each(['trial','apply'] as const)('recovers a receipt-backed partial %s roster
   expect(simulation.servicesRestored()).toBe(true);
   for(const row of stops){
     const action=simulation.actions.get(row.home.sessionId)!;
+    const evidence=(name:string)=>JSON.parse(readFileSync(artifactPath(f.site,run,action,'act',name),'utf8'));
+    expect(evidence('exact-begin.json')).toMatchObject({operation:{id:action,kind:'exact-session-launch',args:{sessionId:row.home.sessionId}}});
+    expect(readdirSync(join(f.site.runDir,run,action,'act')).filter(name=>/^exact-[0-9]+[.]json$/.test(name)).map(evidence))
+      .toContainEqual(expect.objectContaining({action:'exact-terminal',result:{terminalId:expect.any(String)}}));
+    const inputs=JSON.parse(readFileSync(artifactPath(f.site,run,action,'inputs','inputs.json'),'utf8'));
+    expect(inputs).toMatchObject({strict:'migration',sessions:stops,census:stoppedCensus(state,f.site,row).ref,pi:{path:join(f.site.root,'pi'),sha256:sha('fixture pi')},core:route});
     expect(readBoundLaunch(f.site.root,action)).toBeNull();
     const completed=readCompletedLaunch(f.site.root,run,2,row.home.sessionId,action);
     expect(completed).toMatchObject({session:row.home.sessionId,permit:{run,generation:2,action}});
@@ -767,6 +805,12 @@ it.each(['trial','apply'] as const)('recovers a receipt-backed partial %s roster
     expect(readCompletedLaunch(f.site.root,run,2,rows[2].home.sessionId,action)).toBeNull();
   }
   expect(await restoreTrial(aggregate.driver,null,rows,aggregate.ports)).toEqual(receipt);
+  expect(simulation.launches).toEqual(expected);
+  const changed=simulation.actions.get(expected[0])!,slot=join(f.site.runDir,run,changed,'act');
+  const reply=readdirSync(slot).filter(name=>/^exact-[0-9]+[.]json$/.test(name)).find(name=>JSON.parse(readFileSync(join(slot,name),'utf8')).action==='exact-terminal')!;
+  const path=join(slot,reply),saved=JSON.parse(readFileSync(path,'utf8'));
+  f.write(path,{...saved,result:{terminalId:'t999'}});
+  await expect(restoreTrial(aggregate.driver,null,rows,aggregate.ports)).rejects.toThrow('launch-unsettled');
   expect(simulation.launches).toEqual(expected);
   expect(simulation.servicesRestored()).toBe(true);
 });
@@ -919,7 +963,7 @@ async function configurePartialRecovery(f:Awaited<ReturnType<typeof fixture>>):P
   const rows=f.documents.sessions as Session[],stopped=rows.slice(0,2),unchanged=rows[2],state=f.replay();
   const root=state.roots.find(r=>r.intent.target===f.site.machine && r.intent.step==='restore')!;
   const boot=rows[0].boot,uid=rows[0].uid,build={sha:'dd8901f',builtAt:'2026-01-01T00:00:00.000Z',version:'1.2.3',dirty:false};
-  const pi=join(f.site.root,'synthetic-pi');f.write(pi,Buffer.from('fixture pi'));chmodSync(pi,0o700);
+  const pi=join(f.site.root,'pi'),created=new Map<string,unknown>();
   const locks:Awaited<ReturnType<typeof claimIdLock>>[]=[],childWork:Promise<void>[]=[];
   onTestFinished(async()=>{for(const work of childWork)await work.catch(()=>{});for(const lock of locks)await lock.release().catch(()=>{});});
   const launcher={pid:process.pid,startIdentity:'launcher-birth'},stateRoot=join(f.site.root,'herdr');
@@ -927,9 +971,6 @@ async function configurePartialRecovery(f:Awaited<ReturnType<typeof fixture>>):P
   const children=new Map<string,{pid:number;birth:string;terminal:string;action:string;argv:readonly string[]}>();
   const probe=async(pid:number)=>pid===launcher.pid?{kind:'live' as const,startIdentity:launcher.startIdentity}:
     [...children.values()].some(child=>child.pid===pid)?{kind:'live' as const,startIdentity:[...children.values()].find(child=>child.pid===pid)!.birth}:{kind:'absent' as const};
-  const journalRows=new Map<string,{action:string;result:JsonObject}[]>();
-  const journal:Journal={begin(operation){if(journalRows.has(operation.id))return {kind:'pending',result:null};journalRows.set(operation.id,[]);return {kind:'new',result:null};},
-    record(op,name,result){journalRows.get(op)!.push({action:name,result});},read(op){return journalRows.get(op)??[];}};
   const launches:string[]=[],broker={kind:'broker',pid:9901,birth:'broker-birth',uid},brokerSha=sha('broker');
   f.write(join(f.site.agentDir,'intercom','broker-build.json'),{version:1,pid:broker.pid,birth:broker.birth,boot,sha256:brokerSha});
   const selection=(row:Session)=>({provider:row.provider,model:row.model,thinking:row.thinking});
@@ -947,17 +988,8 @@ async function configurePartialRecovery(f:Awaited<ReturnType<typeof fixture>>):P
   fake.scan={...fake.scan,boot,rows:rows as unknown as StrictSnapshot['rows'],brokers:[{pid:broker.pid,birth:broker.birth,clients:rows.map(row=>row.home.sessionId)}]};
   let managerCalls=0;
   fake.managerRestore=jobs=>{managerCalls++;fake.jobs=jobs.map(job=>job.active?{...job,pid:902,birth:'new-service'}:job);};
-  const inputsFor=(row:Session):RestartInputs=>({version:1,generation:2,sessions:stopped,selection:selection(row),census:stoppedCensus(state,f.site,row).ref,
-    pi:{path:pi,sha256:sha('fixture pi')},core:{socket:'/socket',coreId:'core'},expectedBuild:row.home.build!,settingsSha256:f.spec.settings[f.site.machine],
-    selectionSha256:restartSelectionSha256(row.home.sessionId,selection(row)),strict:'migration'});
-  const grants=stopped.map((row,index)=>{
-    const inputs=inputsFor(row),ordinal=100+index,action=actionId(run,f.site.machine,'restart',hash(f.spec),ordinal);
-    const request:Request={version:1,run,step:'restart',verb:'restart',role:'act',action,nonce:id(600+index),revision:state.revision,intentAt:Date.now(),
-      parent:run,ordinal,target:f.site.machine,workerSha256:f.spec.workers[f.site.machine],specSha256:state.specSha256,inputsSha256:sha(encoded(inputs)),
-      input:{name:'spec.json',sha256:state.specSha256,bytes:encoded(f.spec).length},session:row.home.sessionId};
-    return {root:root.intent.action,request,inputs};
-  });
-  f.documents.launches=[...(f.documents.launches as object[]),...grants];f.documents['broker-sha256']=brokerSha;
+  const actions=new Map(stopped.map((row,index)=>[row.home.sessionId,actionId(run,f.site.machine,'restart',hash(f.spec),root.ordinal+1+index)]));
+  f.documents['broker-sha256']=brokerSha;
   const approved={spec:f.spec,documents:f.documents},body={approvedSha256:hash(approved),seq:0,prev:null,log:f.scenario.log,documents:JSON.parse(readFileSync(join(f.retained,'log.json'),'utf8')).documents};
   f.head=hash(body);
   for(const [name,value] of [['approved.json',approved],['log.json',{...body,digest:f.head}]] as const){
@@ -967,17 +999,20 @@ async function configurePartialRecovery(f:Awaited<ReturnType<typeof fixture>>):P
   const hc={async coreId(){return 'core';},async terminals(){return {complete:true,terminals:[...children.values()].map(child=>({id:child.terminal,state:'live' as const}))};},
     async run(){throw Error('ordinary transport forbidden');}};
   const ports={readInputs,setLabels:async()=>{},verifyCore:async()=>true,verifyHome:async()=>true,modelAvailable:async()=>true,
-    exact:async()=>({journal,hc,base:{leases,processInventory:{leases,presence,processes:async()=>[],probe},processIdentity:launcher,
+    exact:async()=>({hc,base:{leases,processInventory:{leases,presence,processes:async()=>[],probe},processIdentity:launcher,
       env:{SPIDER_GLOBAL_ROOT:f.site.root,PI_CODING_AGENT_DIR:f.site.agentDir},bootId:async()=>boot,limits:async()=>({soft:1024,hard:100000}),shell:'/bin/sh',
       machineId:f.site.machine,core:{session:'fixture',socket:'/socket',coreId:'core'},launchMs:1000,reconcileMs:1000}}),
+    replayInfo:async(_site:Site,_core:unknown,terminal:string)=>created.get(terminal),
     terminalInfo:async(_site:Site,_core:unknown,terminal:string)=>{const entry=[...children.entries()].find(([,child])=>child.terminal===terminal)!;
       return {core:'core',terminal,live:true,cwd:f.site.root,session:entry[0],operation:entry[1].action,pid:entry[1].pid,argv:entry[1].argv};},
     observeUnbound:async()=> 'absent' as const,
     terminalRun:async(_core:unknown,request:PiSpawnRequest)=>{
       if(fake.jobs.length!==2 || !fake.jobs[0].active || fake.jobs[1].active)throw Error('managers not restored');
       const session=String(request.sessionId),index=stopped.findIndex(row=>row.home.sessionId===session),row=stopped[index];
-      const action=request.terminal!.labels['spider.roam.operation'],child={pid:10001+index,birth:`new-${index}`,terminal:`t${index+10}`,action,argv:[...request.argv]};
-      const credential=takeLaunchFile(f.site.root,request.env.SPIDER_DEPLOY_LAUNCH_FILE!);
+      const action=actions.get(session)!,child={pid:10001+index,birth:`new-${index}`,terminal:`t${index+10}`,action,argv:[...request.argv]};
+      created.set(child.terminal,{keep:(request as {keep?:boolean}).keep,argv:request.argv,cwd:request.cwd,restart_env:request.env,labels:request.terminal!.labels,
+        address:child.terminal,pid:child.pid,state:'live',created_ms:100+child.pid});
+      const credential=takeLaunchFile(f.site.root,request.env.SPIDER_DEPLOY_LAUNCH_FILE!,{...request.env});
       const work=(async()=>{
         if(!await bindLaunch(f.site.root,session,credential,{pid:child.pid,birth:child.birth}))throw Error('binding failed');
         children.set(session,child);
@@ -990,7 +1025,7 @@ async function configurePartialRecovery(f:Awaited<ReturnType<typeof fixture>>):P
     },
   } as unknown as RestartPorts;
   f.bindings.launch.restart=ports;f.bindings.launch.exited=async()=>true;
-  return {unchanged:unchanged.home.sessionId,launches,actions:new Map(grants.map(grant=>[grant.request.session!,grant.request.action])),
+  return {unchanged:unchanged.home.sessionId,launches,actions,
     servicesRestored:()=>managerCalls===1 && fake.jobs.length===2 && fake.jobs[0].active && !fake.jobs[1].active};
 }
 
@@ -1005,6 +1040,18 @@ it('restores a pre-latch apply site through the retained recovery actor',async()
   expect(await readAdmission(site.root)).toMatchObject({mode:'normal'});
 });
 
+it('does not arm services with a sync closure from another revision',async()=>{
+  const f=await fixture('restore'),state=f.replay();
+  const root=state.roots.find(r=>r.intent.target===machine && r.intent.step==='restore')!.intent.action;
+  const log=join(f.retained,'log.json'),{digest:_,...body}=JSON.parse(readFileSync(log,'utf8'));
+  body.documents['journal-evidence'].logSha256=d;
+  const head=hash(body);
+  f.write(log,{...body,digest:head});
+  await f.handlers.revoke(f.site,f.q('revoke'),{head});
+  await expect(f.handlers.settle(f.site,f.q('settle'),{head,root})).rejects.toThrow('trial-revocation-missing');
+  expect(await readAdmission(f.site.root)).toMatchObject({mode:'closed'});
+});
+
 it('replays a settled restore without repeating the actor, and holds while its owner is unresolved',async()=>{
   const {handlers,site,q,head,replay,loader,bindings,documents}=await fixture('restore');
   chmodSync(join(site.root,'extensions'),0o755);
@@ -1016,7 +1063,9 @@ it('replays a settled restore without repeating the actor, and holds while its o
   expect(await dispatch()).toMatchObject({machine,ref:{artifact:{name:'arm.json'}}});
   expect(await readAdmission(site.root)).toMatchObject({mode:'roster'});
   expect(readFileSync(loader,'utf8')).toBe('scripts/release/legacy-wrapper.mjs');
-  const request=(documents.launches as {request:Request}[]).find(row=>row.request.step==='resume')!.request;
+  expect(documents).not.toHaveProperty('launches');
+  const grant=replay().roots.find(r=>r.intent.action===root)!;
+  const request={action:actionId(run,machine,'resume',replay().specSha256,grant.ordinal+1)};
   const receipt=artifactPath(site,run,request.action,'act','receipt.json'),original=readFileSync(receipt);
   bindings.launch.exited=vi.fn(async()=>false);
   await expect(dispatch()).rejects.toThrow('launch-unsettled');

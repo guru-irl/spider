@@ -22,7 +22,7 @@ import type { SessionId as JournalSessionId } from '@spider/herdr/contracts';
 import { inspectIntentViews } from './intent';
 import { validJob } from './fleet-observe';
 import type { Digest } from './fleet-record';
-import { artifactPath, canonicalJson, encodeRequest, strictFleetJson, type Request, type Session, type Site } from './deploy-wire';
+import { artifactPath, brokerHold, canonicalJson, encodeRequest, strictFleetJson, type Request, type Session, type Site } from './deploy-wire';
 import { processStartIdentity } from '@spider/herdr/jobs/handoff';
 import { privateBytes } from './fleet-observe';
 import { requireChildIntent } from './deploy-ledger-grant';
@@ -785,7 +785,8 @@ export async function observeLedgerWriters(site: Site, saved: readonly Session[]
   try { snapshot = structuredClone(await io.snapshot(site, saved)); }
   catch { throw Error('ledger-snapshot-unavailable'); }
   try { return await classify(site, saved, inventory, io, snapshot, new Set(options.busyOwners??[]),options.preparing); }
-  catch {
+  catch (error) {
+    if(error instanceof Error && brokerHold(error.message))throw error;
     return {
       ...snapshot, unknown: positive(snapshot.unknown) ? snapshot.unknown : 1,
       unknownWriters: [...snapshot.unknownWriters ?? [], { kind: 'ledger-writer-incomplete' }], brokers: [],

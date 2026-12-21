@@ -214,6 +214,16 @@ export async function exerciseApplyJoin(setup:Setup):Promise<void>{
   });
   vi.spyOn(channels,'hubChannel').mockImplementation((_,spec)=>{
     const refresh:channels.HubChannel['refresh']=async(machine,request,revision)=>{
+      if(request.kind==='cold'){
+        const state=await record.read(),location=channels.slot(request.nonce),at=Date.now(),expiresAt=at+120000;
+        expect(state.firstApply).toBeNull();expect(state.revision).toBe(revision);
+        const writers=pin(machine,request.action,'writers.json',{machine,revision},location),sample=quiet(state,machine,writers.ref.artifact);
+        const original=pin(machine,request.action,'ledger-cold.json',{kind:'cold',...sample});
+        const observation=pin(machine,request.action,'cold-read.json',{...sample,role:'cold',slot:location,at,expiresAt,
+          pin:original,machine,specSha256:state.specSha256,generation:spec.generations[machine]},location);
+        events.push(`latch:${machine}`);
+        return {kind:'cold',pin:original,observation:observation.ref,expiresAt};
+      }
       if(request.kind!=='conversion')throw Error('unexpected refresh');
       const state=await record.read(),unit=units.find(u=>u.machine===machine)!;
       const file=unit.files[0],files=[{machine,file,...(writes.includes(machine)?{state:'committed',schema:15,backup:receipt.artifact}:{state:'untouched'})}];
@@ -342,6 +352,7 @@ export async function exerciseApplyJoin(setup:Setup):Promise<void>{
   expect(events.filter(e=>e.startsWith('pins:'))).toHaveLength(16);
   expect(events.filter(e=>e.startsWith('sealed:'))).toHaveLength(16);
   expect(events).toContain('admit:child');
+  expect(events.filter(e=>e.startsWith('latch:')).sort()).toEqual(machines.map(m=>`latch:${m}`).sort());
   expect(events.filter(e=>!e.includes(':'))).toEqual(['publication','activation','services','restricted','healthy','sync','delivery']);
   expect(events.filter(e=>e.startsWith('adoption:'))).toEqual(order.map(m=>`adoption:${m}`));
 }

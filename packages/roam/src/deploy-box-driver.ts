@@ -5,11 +5,11 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import { expectedJobDefinitions, generatePinnedShim, localReplacementArtifacts, localReplacementFiles, priorReplacementPlan,
   readInstallStage, readPublicationMaterials, type BeforePublish, type InstallInputs, type PublicationDriver,
   type ReadInstallInputs, type Replacement, type ReplacementPorts } from "./deploy-box";
-import { verifyInstalledTree, type PriorTree } from "./deploy-mac";
+import { legacyBoxTree, verifyInstalledTree, type PriorTree } from "./deploy-mac";
 import { copyLocalStage, verifyLocalApprovedCopy, verifyLocalStage } from "./deploy-stage";
 import { localPublicationRecord, publishedRecord } from "./deploy-publication-record";
 import { supervisorServiceDefinition } from "./relocate/service-install";
-import type { Request, Site, Stage } from "./deploy-wire";
+import { canonicalJson, type Request, type Site, type Stage } from "./deploy-wire";
 
 export type BoxDriverPorts = {
   migration?: MigrationInstall;
@@ -103,9 +103,19 @@ export function createBoxDriver(deps: BoxDriverPorts): PublicationDriver {
       const match = /^(\/.*)\/spider-releases\/([a-f0-9]{64})\/node_modules\/@guru-irl\/spider$/.exec(oldPackage);
       if (!match || match[2] === stage.archiveSha256) throw Error("published-record-unverified");
       const prefix = path(match[1]), releases = join(prefix, "spider-releases"), release = join(releases, stage.archiveSha256);
-      const nextPackage = join(release, "node_modules/@guru-irl/spider"), active = await publishedRecord(site,migration ? {mode:"inert",run:q.run} : undefined);
-      if (active.sha !== match[2] && (!prior || active.sha !== stage.archiveSha256)) throw Error("published-record-unverified");
-      verifyInstalledTree(oldPackage, material.priorTree as PriorTree, inputs.before.tree);
+      const nextPackage = join(release, "node_modules/@guru-irl/spider");
+      const installed=migration && deps.migration?.record.snapshot.installed;
+      const verifyLegacy=()=>{
+        if(!installed?.legacy || installed.packageDir!==oldPackage || installed.treeSha256!==inputs.before.tree ||
+          hash(Buffer.from(canonicalJson(material.priorTree)))!==inputs.before.tree ||
+          canonicalJson(legacyBoxTree(oldPackage))!==canonicalJson(material.priorTree))throw Error('installed-tree-unverified');
+      };
+      if(installed?.legacy)verifyLegacy();
+      else verifyInstalledTree(oldPackage, material.priorTree as PriorTree, inputs.before.tree);
+      if(!installed?.legacy || pointerNow!==pointerBefore){
+        const active=await publishedRecord(site,migration ? {mode:"inert",run:q.run} : undefined);
+        if (active.sha !== match[2] && (!prior || active.sha !== stage.archiveSha256)) throw Error("published-record-unverified");
+      }
       if (material.jobs.length !== 1 || material.jobs[0].mode !== "supervisor-v0" ||
           material.jobs[0].label !== "spider-roam-supervisor-v0.service" || material.jobs[0].definitionSha256 !== inputs.before.unit) throw Error("job-unverified");
       const unitPath = join(deps.managerDirectory, material.jobs[0].label), shimPath = join(site.agentDir, "extensions/spider.ts"),
@@ -193,6 +203,7 @@ export function createBoxDriver(deps: BoxDriverPorts): PublicationDriver {
       };
       return { plan, replacements, jobPorts,
         async verifyTarget() {
+          if(installed?.legacy)verifyLegacy();
           if (await copyState() !== stage.workerSha256 || await record.read("record") !== recordHash) throw Error("stage-unverified");
         },
         async verifyFinal() {

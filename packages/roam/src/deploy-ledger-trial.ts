@@ -1,3 +1,4 @@
+import {validReplay,type SpentReceipt} from './deploy-terminal-record';
 import {validHelpers} from './deploy-sync-helpers';
 import { applyRestoreSettled, changedTrialSites, recoveryEffects, requireApplyUnlatched, type MigrationState, type RecoveryEffect } from './fleet-migration';
 import type { At, Pin, Cut, Driver } from './deploy-migration';
@@ -25,7 +26,7 @@ export type RestorePorts = {
 };
 
 type WrapperPin = {wrapper:Ref; wrapperSha256:Digest; originalShimSha256:Digest};
-type BoundLegacyLaunch = {launch:Ref; binding:Ref; run:string; generation:number; session:string; pid:number; birth:string; boot:string; wrapperSha256:Digest};
+type BoundLegacyLaunch = {replay:SpentReceipt;launch:Ref; binding:Ref; run:string; generation:number; session:string; pid:number; birth:string; boot:string; wrapperSha256:Digest};
 type SelectionReadback = {run:string; session:string; pid:number; birth:string; boot:string; file:string; leaf:string; provider:string;
   model:string; thinking:Session['thinking']; loadedBuild:string; wrapperSha256:Digest};
 type Transcript = {leaf:string; bytes:number; sha256:Digest};
@@ -124,8 +125,7 @@ function validateArm(value:unknown,c:Cut,run:string,machine:string,rows:readonly
   return arm;
 }
 
-// The launcher verifies the complete terminal command. Only the explicit Pi
-// options, never the environment or launch credential, cross this boundary.
+// The authenticated receipt binds the replay digest, never the original argv or environment.
 function launchEvidence(owner:Session,bound:BoundLegacyLaunch,prior:Arm,row:Saved,c:Cut) {
   check('wrapper' in prior);
   const {run,machine,generation,delivery,wrapper} = prior;
@@ -139,11 +139,12 @@ function launchEvidence(owner:Session,bound:BoundLegacyLaunch,prior:Arm,row:Save
   reference(bound.launch,run); reference(bound.binding,run);
   check(bound.launch.from.slot==='act' && bound.launch.artifact.sha256!==bound.binding.artifact.sha256);
   check(bound.launch.from.action===bound.binding.from.action && /^launch-[0-9]+\.json$/.test(bound.launch.artifact.name));
-  equal(bound,{...common,generation,launch:bound.launch,binding:bound.binding});
+  check(validReplay(bound.replay) && bound.replay.address===owner.terminal && bound.replay.created_ms===owner.createdAt);
+  equal(bound,{...common,generation,launch:bound.launch,binding:bound.binding,replay:bound.replay});
   check(saved.home.build);
   const selection:SelectionReadback = {...common,file,leaf:transcript.leaf,provider,model,thinking,loadedBuild:saved.home.build};
   return {...baseline(c,run,machine,generation,delivery),owner,transcript,beforeLoad:true,summary:'read-only',
-    argv:['--session',file,'--provider',provider,'--model',model,'--thinking',thinking],
+    originalSha256:bound.replay.originalSha256,
     bound,selection};
 }
 
@@ -369,6 +370,27 @@ export function trialCertificate(root:string,approval:Approval,state:MigrationSt
   const trial=parse(data) as Receipt;
   equal(trial.from,ref.from); equal(trial.cut,spec.cut); equal(trial.plan,progress.plan.ref);
   validateReceipt(trial,approval);
+}
+
+export type TrialSuccessor={saved:Session;owner:Session};
+/** The hub selects this ref through applyTrial. Each peer retained the same bytes at attestation. */
+export function trialSuccessors(root:string,ref:Ref,machine:MachineId,policy:string):TrialSuccessor[] {
+  reference(ref,ref.from.run);
+  check(ref.from.slot==='act' && ref.artifact.name===name);
+  const data=privateBytes(terminal(hubSite(root,machine),ref.from),limit);
+  check(data.length===ref.artifact.bytes && hash(data)===ref.artifact.sha256);
+  const trial=parse(data) as Receipt;
+  equal(trial.from,ref.from);
+  check(trial.plan && !trial.recovery && trial.cut.policy===policy && trial.cut.attempt===ref.from.run);
+  const site=trial.restored.find(s=>s.prior.machine===machine);
+  check(site);
+  approved(site.prior.approval,trial.cut);
+  validateReceipt(trial,site.prior.approval);
+  return site.owners.map(({owner})=>{
+    const prior=site.prior.owners.find(row=>row.saved.home.sessionId===owner.home.sessionId);
+    check(prior?.stopped);
+    return {saved:prior.saved,owner};
+  });
 }
 
 // The driver supplies records reopened through B00d's authenticated cut reader.

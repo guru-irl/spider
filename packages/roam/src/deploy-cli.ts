@@ -1,5 +1,6 @@
 import {normalizeDisposablePrefixes,runSelectRetire} from './deploy-select';
 import {readRecoveryHold} from './deploy-recovery-hold';
+import {MacSwitchHold} from './deploy-mac-switch';
 import { enrollmentPolicy } from './deploy-hub-enrollment';
 import {ForwardOnly} from './deploy-ledger-intent';
 import {approvePlan,waitingForPlan} from './deploy-apply-decision';
@@ -20,11 +21,12 @@ import type { DeployRoute } from "./deploy-route";
 import { readApproval, readRelease, type Approval, type Release } from "./deploy-release";
 import { observedScope, type EnrolledMachine } from "./deploy-compose";
 import { retainedRunCut, approveRelease, saveCutInput, cacheDeployInputs, requireMigrationWindow, useDeployApproval, type DeployOperation, type MigrationApproval } from "./deploy-approve";
-import { canonicalJson, encodeRequest, parseRequest, strictFleetJson, type IO, type Request } from "./deploy-wire";
+import { brokerHold, canonicalJson, encodeRequest, parseRequest, strictFleetJson, type IO, type Request } from "./deploy-wire";
 
 export type EnrolledScope = {hub:string;peers:readonly {uuid:string;core:string}[];cohort:readonly string[]; enrollment?:readonly EnrolledMachine[]};
 export type DeployPorts = {
   trial?:TrialOwnerIO;
+  checkLocal?(file:string,migration:MigrationApproval):Promise<Release>;
   prepareOwner?(operation:DeployOperation):Promise<void>;
   checkLaunch?:typeof checkLaunch;
   ownerOperation?:typeof ownerOperation;
@@ -299,7 +301,7 @@ export async function runDeploy(root:string,args:readonly string[],io:IO,ports:D
       if (!ownerDrive) throw Error('driver-unavailable');
       await (ports.ownDeploy ?? ownDeploy)(args[3],args[1],ownerDrive);
       return 0;
-    } catch { io.err("Deploy owner unavailable.\n"); return 1; }
+    } catch (error) { io.err(error instanceof Error && brokerHold(error.message)?`${error.message}\n`:"Deploy owner unavailable.\n"); return 1; }
   }
   if (args.length === 2 && args[0] === "--resume" && isMachineId(args[1])) {
     try {
@@ -336,6 +338,7 @@ export async function runDeploy(root:string,args:readonly string[],io:IO,ports:D
     const request = startArgs(args);
     if (!request) {io.err("Invalid deploy arguments.\n"); return 2;}
     try {
+      const checked=request.migration && await ports.checkLocal?.(request.file,request.migration);
       if (request.operation==='migration' && !ports.trial?.apply) throw Error('apply-bindings-missing');
       if (request.operation==='trial' && ports.migrationAvailable?.()===false) {
         await ports.prepareOwner?.(request.operation);
@@ -343,7 +346,7 @@ export async function runDeploy(root:string,args:readonly string[],io:IO,ports:D
       }
       if (!available(ports,request.operation)) throw Error('driver-unavailable');
       const current = await (ports.enrollment ?? enrolledScope)(root);
-      const release = await (ports.readRelease ?? readRelease)(request.file,root);
+      const release = checked ?? await (ports.readRelease ?? readRelease)(request.file,root);
       const approval = await readApproval(root,release.archiveSha256);
       if (current.hub !== approval.hub || !peersEqual(current.peers,approval.peers)) throw Error("approval-scope-mismatch");
       const result = await useDeployApproval(root,approval,release,request.operation,current.cohort,async () => {
@@ -359,7 +362,7 @@ export async function runDeploy(root:string,args:readonly string[],io:IO,ports:D
       return 3;
     } catch (error) {
       const message = error instanceof Error ? error.message : "";
-      io.err(message==='apply-bindings-missing'?'Apply bindings missing.\n':message==='new-trial-required'?'A new trial is required for this scope.\n':['trial-policy-invalid','trial-site-bindings-missing','active-run-exists','route-unavailable'].includes(message) ? `${message}\n` : message === "driver-unavailable" ? "Preflight driver unavailable.\n" :
+      io.err(error instanceof MacSwitchHold || /^unsupported-restarter:[a-z]+:[A-Za-z0-9_.@:-]{1,255}$/.test(message)?`${message}\n`:message==='apply-bindings-missing'?'Apply bindings missing.\n':message==='new-trial-required'?'A new trial is required for this scope.\n':['trial-scope-invalid','trial-policy-invalid','trial-admission-unavailable','trial-launch-unavailable','trial-launch-stale','trial-launch-reserved','trial-launch-unauthenticated','trial-launch-owner','trial-launch-holder','trial-launch-environment','trial-launch-unspent','trial-shim-missing','trial-loader-provider-missing','trial-inert-shim-missing','trial-inert-shim-invalid','trial-restarters-missing','trial-site-bindings-missing','active-run-exists','route-unavailable'].includes(message) ? `${message}\n` : message === "driver-unavailable" ? "Preflight driver unavailable.\n" :
         message === "migration-unavailable" ? "Migration provider unavailable.\n" : "Deployment refused.\n");
       return 1;
     }

@@ -1,3 +1,6 @@
+import {checkLaunchCoverage} from './deploy-terminal-record';
+import {checkLoaderCapabilities,loaderProofFor} from './deploy-loader-capability';
+import {inertTemplatePath} from './deploy-legacy-shim';
 import {verifySyncHelpers} from './deploy-sync-helpers';
 import {parseDeployPolicy} from './deploy-ledger-policy';
 import { readTrialEvidence, trialCertificate } from "./deploy-ledger-trial";
@@ -281,6 +284,10 @@ function checkedScope(bytes:Buffer,migration:MigrationApproval):Scope {
   retirementCounts(input);
   return input;
 }
+/** Read-only comparison before enrollment. The approval lock repeats this at launch. */
+export function approvedScopeInput(root:string,migration:MigrationApproval):Scope {
+  return checkedScope(privateBytes(scopeFile(root,migration),1048576),migration);
+}
 function retirementCounts(input:Scope):DecisionScope["retire"] {
   if (!input.retire) return undefined;
   const sites:Record<string,DecisionCounts>={};
@@ -303,7 +310,7 @@ export function saveCutInput(root:string,file:string,migration:MigrationApproval
 // Called only while holding the approval lock. bindCut takes the claim lock second.
 async function prepareCut(root:string,a:Approval,release:Release,migration:MigrationApproval):Promise<CutPin> {
   const base = join(root,"roam/deploy"), run = a.attempt, dir = join(base,"runs",run);
-  const input = checkedScope(privateBytes(scopeFile(root,migration),1048576),migration);
+  const input = approvedScopeInput(root,migration);
   if (input.release !== release.releaseSha256 || input.successor !== null) throw Error("migration-unavailable");
   const claim = join(base,"cut-claims",`${run}.json`);
   const pin = lstatSync(claim,{throwIfNoEntry:false}) ? (strictFleetJson(privateBytes(claim,4096)) as {pin:CutPin}).pin :
@@ -495,7 +502,7 @@ export async function approveRelease(tgz:string,root:string,io:IO = {out:text=>p
 }
 export async function cacheDeployInputs(tgz:string,root:string,approval:Approval,reader:typeof readPlatforms = readPlatforms,operation:DeployOperation='compatible'):Promise<string> {
   if(operation!=='compatible'){
-    const {cut}=retainedRunCut(root,approval);
+    const {cut,context}=retainedRunCut(root,approval);
     const members=[approval.hub,...approval.peers.map(p=>p.uuid)];
     const policyBytes=privateBytes(join(root,'roam/deploy/cut-inputs',`${cut.policy}.json`),65536);
     if(createHash('sha256').update(policyBytes).digest('hex')!==cut.policy)throw Error('sync-helper-policy');
@@ -507,7 +514,10 @@ export async function cacheDeployInputs(tgz:string,root:string,approval:Approval
     const archive=readBounded(tgz,256*1024*1024);
     if(createHash('sha256').update(archive).digest('hex')!==approval.archiveSha256)throw Error('sync-helper');
     const {files}=inspectArchive(archive);
-    verifySyncHelpers(cut.helper,members,readBounded(`${tgz}.deploy.json`,4*1048576),approval.manifestSha256,
+    const manifest=readBounded(`${tgz}.deploy.json`,4*1048576);
+    checkLoaderCapabilities(members,policy,cut.mode,loaderProofFor,approval,manifest,files.get(inertTemplatePath));
+    checkLaunchCoverage(policy,approval.hub,context);
+    verifySyncHelpers(cut.helper,members,manifest,approval.manifestSha256,
       cut.helperManifestSha256,path=>{
         const bytes=files.get(path);if(!bytes)throw Error('sync-helper');return bytes;
       });

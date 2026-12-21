@@ -1,6 +1,6 @@
 import { knownPiChildKinds, type KnownPiChild, type ObservedPiChild } from "./deploy-child-types";
 export { knownPiChildKinds, type KnownPiChildKind, type KnownPiChild, type ObservedPiChild } from "./deploy-child-types";
-import {recordPauseHold} from './deploy-pause-hold';
+import {recordPauseHold,recordPauseSwitches} from './deploy-pause-hold';
 import {inertNotice} from './deploy-legacy-shim';
 import type { At, Ref, Pin } from './deploy-migration';
 import type { PreStopAuthority } from './deploy-stop-types';
@@ -172,6 +172,7 @@ type Bound = {
   cohort(): Promise<void>;
   process: DrainPorts;
   drain(site: Site, roster: Roster, ports?: DrainPorts): Promise<void>;
+  captureLaunch(row:Session):Promise<string>;
   pinStopped(row:Session):Promise<{session:string;leaf:string;bytes:number;sha256:string}>;
 };
 export type FencePorts = {
@@ -454,9 +455,9 @@ async function open(p: FencePorts, site: Site, q: Request, step: 'pause' | 'stop
     deadline(fence, io.now());
     requireProof(b.checkpoint && same(await b.checkpoint(),fence));
     const inertSha256=inertDigest(q.run);
+    recordPauseSwitches(site,q,{binding,fence,shimAction:legacy.action});
     const { check, journal } = await p.inhibit(site, external, b.route, at);
     if (journal) await b.journal(journal);
-    requireMigrationRestarters(check);
     requireProof(journal && same(journal.from, at));
     async function exclusion():Promise<PauseLoaderExclusion>{
       const read=await b.readback(at);
@@ -469,6 +470,7 @@ async function open(p: FencePorts, site: Site, q: Request, step: 'pause' | 'stop
       return {admissionGeneration:fence.generation,restartersSha256:result.readbackSha256,inertSha256};
     }
     try {
+      requireMigrationRestarters(check);
       const pauseLoaderExclusion=await exclusion();
       const beforeWrite=async()=>requireProof(same(pauseLoaderExclusion,await exclusion()));
       const shim={artifact:await p.legacy.fence(site,legacy,beforeWrite),from:{run:q.run,action:legacy.action,slot:'act'}};
@@ -534,7 +536,7 @@ async function open(p: FencePorts, site: Site, q: Request, step: 'pause' | 'stop
   };
   const halt = async () => {
     const stopped = new Set(previous);
-    let active: Session | undefined;
+    let active: Session | undefined, launchSha256:string|undefined;
     let sent: { children: KnownPiChild[]; until: number } | undefined;
     const verify = async (row: Session) => {
       await b.cohort();
@@ -590,6 +592,8 @@ async function open(p: FencePorts, site: Site, q: Request, step: 'pause' | 'stop
         const tree = (await io.tree(pid)).descendants;
         requireProof(!sent && tree.length === children.length && new Set(tree.map(child => child.pid)).size === tree.length &&
           tree.every(child => child.ancestryVerified !== false && children.some(pin => pin.pid === child.pid && pin.birth === child.startIdentity)));
+        launchSha256=await b.captureLaunch(active);
+        requireProof(digest(launchSha256));
         const current = await io.probe(pid);
         requireProof(current.kind === 'live' && current.pi && current.startIdentity === owner.birth);
         for (const child of children) if (child.kind === 'mcp') requireProof(mcpCommands(site.agentDir).some(argv =>
@@ -603,13 +607,14 @@ async function open(p: FencePorts, site: Site, q: Request, step: 'pause' | 'stop
     requireProof(stopped.size === previous.size + selected.length);
     const result=await after(stopped);
     if(selected.length){
+      requireProof(launchSha256 && digest(launchSha256));
       const row=selected[0],first=await b.pinStopped(row);
       await refresh(stopped);
       const last=await b.pinStopped(row);
       requireProof(same(first,last) && first.session===row.home.sessionId && first.leaf && integer(first.bytes) && first.bytes>0 && digest(first.sha256) && row.home.owner);
       const turn={session:first.session,state:'stopped',ageMs:null,seq:null,since:null,renewedAt:null,observedAt:io.now(),boot:row.boot,owner:row.home.owner};
       const value={version:1,strictness:'migration',unknown:0,unknownSessions:[],unknownWriters:[],homes:[{...row.home,owner:null}],
-        turns:[turn],busy:[],details:[],auxiliaries:[],holders:[],tiedBrokers:[],final:[first],writers:inputs.writers.artifact};
+        turns:[turn],busy:[],details:[],auxiliaries:[],holders:[],tiedBrokers:[],final:[{...first,launchSha256}],writers:inputs.writers.artifact};
       const bytes=Buffer.from(canonicalJson(value)),name=`census-${createHash('sha256').update(first.session).digest('hex').slice(0,16)}.json`;
       publishEvidence(artifactPath(site,q.run,q.action,'act',name),bytes);
       stopCensus={name,bytes:bytes.length,sha256:createHash('sha256').update(bytes).digest('hex')};

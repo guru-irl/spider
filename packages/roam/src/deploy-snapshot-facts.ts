@@ -10,8 +10,10 @@ import { matchApprovedRoots, observeApprovedRoots, type ManagerInventoryObservat
 
 // These shapes are consumed by the site enrollment reader. A partial observation
 // is not enrollment evidence and must never be treated as a completed snapshot.
-export type InstalledPin = {packageDir:string;treeSha256:string;archiveSha256:string;bundleSha256:string;publishedSha256?:string;
-  handler:{node:string;entry:string;nodeSha256:string;entrySha256:string}};
+export type InstalledPin = {packageDir:string;treeSha256:string;bundleSha256:string;
+  handler:{node:string;entry:string;nodeSha256:string;entrySha256:string}} & (
+  {archiveSha256:string;publishedSha256?:string;legacy?:never} |
+  {legacy:{nativeRoot:string;nativeSha256:string};archiveSha256?:never;publishedSha256?:never});
 export type ShimEvidence = {mode:"active"|"inert";path:string;dev:string;ino:string;fileMode:number;sha256:string;tree?:string};
 export type EnrollmentFacts = {managerInventory:ManagerInventoryObservation;roots:Omit<DiscoveryScope,"rootIdentities">;rootIdentities:RootObservation[];installed:InstalledPin;staticInspection:StaticInspection;shim:ShimEvidence};
 export type PartialEnrollmentFacts = Partial<Omit<EnrollmentFacts,"shim">> & {shim?:Partial<ShimEvidence>};
@@ -76,10 +78,12 @@ export function checkEnrollmentFacts(f:unknown,bound:{run:string;core:string}):a
   const installed=f.installed;
   requireField(object(installed),"installed");
   const installedKeys=Object.keys(installed).sort().join();
-  requireField((installedKeys==="archiveSha256,bundleSha256,handler,packageDir,treeSha256" ||
-      installedKeys==="archiveSha256,bundleSha256,handler,packageDir,publishedSha256,treeSha256" && digest(installed.publishedSha256)) &&
-    path(installed.packageDir) && digest(installed.treeSha256) && digest(installed.archiveSha256) && digest(installed.bundleSha256) &&
-    (managers.platform==="linux" || digest(installed.publishedSha256)) &&
+  const legacy=installedKeys==='bundleSha256,handler,legacy,packageDir,treeSha256' && shape(installed.legacy,'nativeRoot,nativeSha256') &&
+    path(installed.legacy.nativeRoot) && digest(installed.legacy.nativeSha256) && (installed.legacy.nativeRoot===installed.packageDir ||
+      managers.platform==='linux' && installed.packageDir===join(installed.legacy.nativeRoot,'node_modules/@guru-irl/spider'));
+  const published=(installedKeys==='archiveSha256,bundleSha256,handler,packageDir,treeSha256' && managers.platform==='linux' ||
+    installedKeys==='archiveSha256,bundleSha256,handler,packageDir,publishedSha256,treeSha256' && digest(installed.publishedSha256)) && digest(installed.archiveSha256);
+  requireField((legacy || published) && path(installed.packageDir) && digest(installed.treeSha256) && digest(installed.bundleSha256) &&
     shape(installed.handler,"entry,entrySha256,node,nodeSha256") && path(installed.handler.entry) && path(installed.handler.node) &&
     digest(installed.handler.entrySha256) && digest(installed.handler.nodeSha256) && f.activeCli===join(installed.packageDir,"dist/roam/cli.mjs"),"installed");
   const inspection=f.staticInspection;

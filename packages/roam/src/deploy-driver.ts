@@ -19,7 +19,7 @@ import { migrationPin, readMigrationPin, type Ref } from "./deploy-site";
 import type { DeployRoute } from "./deploy-route";
 import { canonicalJson, type Artifact, type Site, deployPhases, parseRequest, encodeRequest, type Phase, type Provider, type Request } from "./deploy-wire";
 import { nextActions, type Action } from "./fleet-order";
-import { advance, foldReceipt, pinnedRequest, type AdvancePorts, type Preconditions, type PreconditionSource } from "./fleet-step";
+import { advance, foldReceipt, pinnedRequest, siteRefusal, type AdvancePorts, type Preconditions, type PreconditionSource } from "./fleet-step";
 import { openRun, transition, closeRun, type Digest, type Entry, type FleetRun, type FleetEvent } from "./fleet-record";
 import { createRestoreBeforePublication, type AbortAnswer } from "./deploy-abort-driver";
 import { verifyRetirementDocument, verifyRetirementInputs } from "./deploy-retirement";
@@ -53,6 +53,7 @@ export type DriverPorts = (MigrationBinding | { migration?: never; cut?: never; 
   providers: ReadonlyMap<Phase, Provider>;
   sites: ReadonlyMap<MachineId, SitePipeline>;
   preconditions: PreconditionSource;
+  settlePause?(run:FleetRun,q:Request):Promise<void>;
   checkIn(run: FleetRun, q: Request): Promise<"changed" | "pending" | "unprovable">;
   report(run: DriveResult, unavailable?: readonly MachineId[]): Promise<void>;
   // Additional durable barriers can narrow the schedule, never authorize a skipped step.
@@ -75,11 +76,9 @@ function request(run: FleetRun, entry: Entry, fresh: boolean): Request {
 }
 
 // Upload can outlive the proof that authorized the outbox entry.
-function current(proof: Preconditions, target: MachineId, at: number): boolean {
-  const local = proof.sites.get(target);
-  const fresh = (value: object) => !("expiresAt" in value) || typeof value.expiresAt === "number" && value.expiresAt > at;
-  return !!local && local.at <= at && at - local.at <= 120000 && fresh(proof) && fresh(local) &&
-    [proof.reservation, proof.authority, proof.compatibility, local.inhibition, local.routerHandoff, local.reloadDrain].every(c => c.ok === true);
+function current(run:FleetRun,proof: Preconditions, target: MachineId, at: number): boolean {
+  return (proof.expiresAt===undefined || proof.expiresAt>at) && !siteRefusal(run,at,proof,target) &&
+    [proof.reservation,proof.authority,proof.compatibility].every(c=>c.ok===true);
 }
 
 async function reconcile(run: FleetRun, entry: Entry, fresh: boolean, ports: DriverPorts): Promise<FleetEvent> {
@@ -93,7 +92,7 @@ async function reconcile(run: FleetRun, entry: Entry, fresh: boolean, ports: Dri
     try {
       await site.upload(run, q);
       const proof = await ports.preconditions(run, Date.now());
-      if (current(proof, q.target, Date.now()) && !revoked()) await (route ?? ctx.local!).startJob(ctx.site, q, ctx.stage, ctx.verify);
+      if (current(run, proof, q.target, Date.now()) && !revoked()) await (route ?? ctx.local!).startJob(ctx.site, q, ctx.stage, ctx.verify);
     } catch { /* Only the target can prove non-publication. */ }
   }
   for (; ;) {
@@ -104,7 +103,17 @@ async function reconcile(run: FleetRun, entry: Entry, fresh: boolean, ports: Dri
       if (state === "changed") continue;
       if (state === "unprovable") event = route ? { ...entry.intent, kind: "hold", reason: "unknown-effect" } : await recoverOutcome(run, q, ctx);
     }
-    if (event.kind === "failed" && q.step === "pause" && await site.cancelled?.(run, q)) event = { ...event, reason: "busy" };
+    if (q.step==='pause' && ports.cut && ports.settlePause && event.kind==='hold' &&
+        (event.reason==='unknown-effect' || event.reason==='receipt-invalid') && !revoked() &&
+        (await (route??ctx.local!).readReceipt(ctx.site,q,'act')).state==='unknown') {
+      // Only the target can prove that the actor died after closing admission
+      // and before granting a stop. Do not convert a missing reply into busy.
+      try {
+        verified(privateBytes(join(run.directory,'outbox',`${q.action}.json`),65536).equals(encodeRequest(q)));
+        await ports.settlePause(run,q);
+        event={...entry.intent,kind:'failed',reason:'explicit-failure'};
+      } catch {return {...entry.intent,kind:'observe',reason:'unknown-effect'};}
+    } else if (event.kind === "failed" && q.step === "pause" && await site.cancelled?.(run, q)) event = { ...event, reason: "busy" };
     if (event.kind !== "unpublished" && await site.capture(run, q, event) === "hold") return hold;
     return event;
   }
@@ -258,10 +267,10 @@ function pluginDriver(run: FleetRun, ports: DriverPorts & MigrationBinding, phas
       authorized(verb === "pin:backup-a" || verb === "pin:backup-b");
       return effect(hub, verb, input);
     },
-    async observe(target, ref) {
+    async observe(target, ref, delivery) {
       await check();
       const source = locate(target, ref), nonce = randomUUID();
-      const pin = await journal.observe(parent, source, nonce, site(target));
+      const pin = await journal.observe(parent, source, nonce, site(target), delivery);
       return output(pin, target, `observe-${nonce.replaceAll("-", "")}`, source.ref.from.action);
     },
     async read(target, ref) {
@@ -463,7 +472,7 @@ export async function drive(directory: string, ports: DriverPorts): Promise<Driv
                 const at = Date.now(), actions = eligible(state, proof.census.homes, at);
                 await Promise.all(actions.map(async action => {
                   const { target, operationId } = action;
-                  if (unavailable.has(target) || allowed && !allowed.has(target) || !current(proof, target, at)) return;
+                  if (unavailable.has(target) || allowed && !allowed.has(target) || !current(state, proof, target, at)) return;
                   try { plans.set(operationId, await ports.sites.get(target)!.inputsSha256(state, action)); }
                   catch { unavailable.add(target); }
                 }));

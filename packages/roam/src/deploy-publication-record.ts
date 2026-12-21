@@ -1,3 +1,4 @@
+import {macLaunchRoot,verifyMacLink} from './deploy-mac-pointer';
 import { inertNotice } from "./deploy-legacy-shim";
 import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, closeSync, constants, fchmodSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
@@ -194,7 +195,7 @@ export async function publishedRecord(site: Site,expected:ShimExpectation={mode:
       if (!uuid(expected.run) || !shimBytes(s).equals(inertNotice(expected.run))) bad();
     } else if (expected.mode==="guarded") {
       if (!digest(expected.wrapperSha256) || hash(shimBytes(s))!==expected.wrapperSha256) bad();
-    } else if (shimBundle(s) !== join(pkg,"dist/extension.js")) bad();
+    } else if (shimBundle(s) !== join(macLaunchRoot(pkg),"dist/extension.js")) bad();
   });
 }
 
@@ -253,6 +254,7 @@ async function resolvePublishedRecord(site: Site, verifyHub:(site:Site,pkg:strin
         marker.version !== 1 || marker.machine !== site.machine || !canonicalPath(marker.packageDir) || !digest(marker.archiveSha256) ||
         !digest(marker.manifestSha256) || !digest(marker.recordSha256) || !bytes.equals(Buffer.from(canonicalJson(marker)))) return bad();
     directory(marker.packageDir);
+    verifyMacLink(marker.packageDir,marker.archiveSha256);
     verifyHub(site,marker.packageDir);
     expectedSha = marker.archiveSha256; expectedManifest = marker.manifestSha256; expectedRecord = marker.recordSha256;
     path = join(marker.packageDir, ".spider-deploy/published.json");

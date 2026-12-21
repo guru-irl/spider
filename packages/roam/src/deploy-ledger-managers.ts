@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { registryId } from './deploy-inhibit-compatible';
 import { managers, type Managed } from './deploy-inhibit-managers';
 import { relevantManager } from './deploy-manager-relevance';
-import type { PinnedCoreRoute, RestarterInventory, RestarterRecord } from './deploy-inhibit';
+import type { CoreEpoch, PinnedCoreRoute, RestarterInventory, RestarterRecord } from './deploy-inhibit';
 import { canonicalJson, type Site } from './deploy-wire';
 import type { ManagerCommandPorts } from './maintenance-jobs';
 
@@ -15,12 +15,14 @@ type Switch = { channel: 'timer'; target: string; enabled: boolean } | { channel
 type Pane = { channel: 'keep'; session: string; enabled: boolean; original: Holder; holder: Holder | null; finished: boolean; authorized: boolean };
 export type LedgerTrigger = Pin & (
   | { unrelated: string }
+  | { channel:'login'|'retry';linked:'service' }
+  | { channel:'shell'|'recovery';linked:'core-and-keep' }
   | ({ queued: boolean; active: boolean; persistent: boolean } & (
       | Switch | Pane | { channel: 'login' | 'retry' | 'target' | 'recovery' | 'cron'; enabled: boolean }
     ))
 );
 export type LedgerObservation = {
-  machine: string; run: string; boot: string; core: PinnedCoreRoute; owner: RestarterInventory['owner'];
+  machine: string; run: string; boot: string; core: PinnedCoreRoute; epoch: CoreEpoch; owner: RestarterInventory['owner'];
   coverage: Readonly<Record<Channel, boolean>>; expected: readonly Expected[]; triggers: readonly LedgerTrigger[];
   service: { original: { pid: number; birth: string } | null; definition: string; pid: number | null; birth: string | null; authorized: boolean };
 };
@@ -65,7 +67,7 @@ async function reconcile(backend: ReturnType<typeof managers>, frame: LedgerObse
   const cron = frame.triggers.filter(t => t.channel === 'cron' && 'unrelated' in t).map(t => t.definition).sort();
   requireProof(canonicalJson(cron) === canonicalJson(listed.cron));
   for (const t of frame.triggers) {
-    if ('unrelated' in t || (t.channel !== 'timer' && t.channel !== 'target')) continue;
+    if ('unrelated' in t || 'linked' in t || (t.channel !== 'timer' && t.channel !== 'target')) continue;
     requireProof(linux && listed.jobs.includes(t.label));
     const timer = t.channel === 'timer';
     if (timer) {
@@ -118,6 +120,8 @@ export async function observeRestarters(site: Site, run: string, route: PinnedCo
     manager.platform === (site.role === 'hub' ? 'darwin' : 'linux'));
   requireProof(Number.isSafeInteger(manager.uid) && manager.uid >= 0);
   const frame = structuredClone(await source.observe(site, run));
+  if(frame.core.coreId!==route.coreId)throw Error('herdr-core-restarted');
+  requireProof(frame.epoch && positive(frame.epoch.pid) && frame.epoch.birth && Number.isFinite(frame.epoch.startedAt) && frame.epoch.startedAt>0);
   requireProof(frame.machine === site.machine && frame.run === run && canonicalJson(frame.core) === canonicalJson(route) &&
     channels.every(c => frame.coverage[c] === true) && frame.triggers.length <= 4096 && frame.expected.length === frame.triggers.length);
   requireProof(site.role === 'box' ? frame.owner === null : frame.owner?.label === `com.spider.deploy.${run}`);
@@ -145,6 +149,13 @@ export async function observeRestarters(site: Site, run: string, route: PinnedCo
       excluded.push(canonicalJson(t));
       continue;
     }
+    // One physical switch can cover multiple policy channels. Bind the links
+    // to its definition rather than inventing independently disabled switches.
+    if('linked' in t){
+      requireProof('owned' in pin && pin.owned && (t.linked==='service'?t.label===job.id && t.definition===job.sha:
+        t.channel==='shell' || frame.triggers.some(r=>r.channel==='keep' && r.label===t.label)));
+      excluded.push(canonicalJson(t));continue;
+    }
     requireProof('owned' in pin && pin.owned === true && t.queued === false && typeof t.active === 'boolean' &&
       (!t.active || t.channel === 'timer') && t.persistent === true && typeof t.enabled === 'boolean');
     if (t.channel === 'keep') {
@@ -155,7 +166,7 @@ export async function observeRestarters(site: Site, run: string, route: PinnedCo
       const h = t.holder, original = t.original;
       requireProof(original.address === t.label && positive(original.createdAt) && positive(original.pid) && original.birth);
       if (terminals) requireProof(t.authorized === true);
-      if (h && target === t.label) requireProof(canonicalJson(h) === canonicalJson(original));
+      if (h && target === t.label && canonicalJson(h)!==canonicalJson(original)) throw Error('terminal-drift');
       if (h === null) requireProof(target === t.label && !t.enabled && t.finished === true);
       else requireProof(t.finished === false && h.address === target && positive(h.createdAt) && positive(h.pid) && typeof h.birth === 'string' && h.birth.length);
       entries.push(record(t.label, id(t), canonicalJson({ sha: t.definition, original }), t.enabled, 'terminal', t.session));
@@ -169,9 +180,11 @@ export async function observeRestarters(site: Site, run: string, route: PinnedCo
   const definition = canonicalJson({ baseline, original: service.original, sha: job.sha, path: job.path, excluded: createHash('sha256').update(canonicalJson(excluded.sort())).digest('hex') });
   // A10 orders by id. Close dormant triggers before stopping the service.
   entries.push(record(job.id, `z-service:${job.id}`, definition, job.active, 'service'));
-  const inventory: RestarterInventory = { machine: frame.machine, boot: frame.boot, core: { id: route.coreId, socket: route.socket }, owner: frame.owner, unknown: [], entries };
+  const inventory: RestarterInventory = { machine: frame.machine, boot: frame.boot, core: { id: route.coreId, socket: route.socket, epoch:frame.epoch }, owner: frame.owner, unknown: [], entries };
   // Manager queries may span a holder exit or a core restart.
-  requireProof(canonicalJson(frame) === canonicalJson(await source.observe(site, run)));
+  const again=await source.observe(site,run);
+  if(again.core.coreId!==route.coreId || canonicalJson(again.epoch)!==canonicalJson(frame.epoch))throw Error('herdr-core-restarted');
+  requireProof(canonicalJson(frame) === canonicalJson(again));
   return { inventory, frame, job };
 }
 
@@ -180,7 +193,7 @@ export async function changeRestarter(source: LedgerSources, observation: Awaite
   requireProof(prior.enabled || prior.kind === 'timer' && prior.active);
   requireProof(prior.kind!=='service'); // Service effects require the durable manager journal.
   const trigger = frame.triggers.find(t => id(t) === prior.id);
-  requireProof(trigger && !('unrelated' in trigger) && (trigger.enabled !== (restore && prior.enabled) || trigger.active !== (restore && prior.active)));
+  requireProof(trigger && 'enabled' in trigger && (trigger.enabled !== (restore && prior.enabled) || trigger.active !== (restore && prior.active)));
   switch (trigger.channel) {
     case 'keep':
       requireProof(trigger.holder);

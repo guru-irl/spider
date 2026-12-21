@@ -11,7 +11,8 @@ import { ledgerSources, type LedgerSources } from './deploy-ledger-managers';
 import { bindPreparationPorts, parsePreparationInputs, preparationProviders, type PreparationJoinPorts, type SettlementBinding } from './deploy-ledger-prepare';
 import { productionWriterExclusion } from './deploy-ledger-production';
 import { attestTrialRoot, executeTrialActor, type TrialActorIO, type TrialRestoreIO, type RestoreOperation } from './deploy-ledger-restore';
-import { applyFenceProviders, captureApplyStage, captureTrialStage, journalWriterEnrollment, readApplyRoster, readTrialRoster, refreshSitePermit, revokeSitePermits, trialFenceProviders, type SiteFenceIO, type WriterEnrollment } from './deploy-ledger-site-evidence';
+import { loaderProofFor } from './deploy-loader-capability';
+import { captureApplyStage, captureTrialStage, journalWriterEnrollment, readApplyRoster, readTrialRoster, refreshSitePermit, revokeSitePermits, type SiteFenceIO, type WriterEnrollment } from './deploy-ledger-site-evidence';
 import { createPreflightProvider, sessionDigest, type TrialInspection } from './deploy-preflight';
 import { retirementProvider, type RetirementProviderPorts } from './deploy-retirement';
 import { readSiteSnapshot } from './deploy-snapshot';
@@ -62,7 +63,7 @@ function inspectionProviders(state:MigrationState,site:Site,route:TrialWorkerIO[
     const captured=await capture(state,site,route,{run:q.run,action:q.action,slot:'act'},io.enrolled,fence.basis,enrollment);
     if(mode==='apply')await current();
     return [...artifacts,captured.roster,captured.external,captured.writers];
-  });
+  },snapshot.installed?.legacy?snapshot.installed.treeSha256:undefined);
   const stage:Provider={...preflight,async act(target,q){
     const result=await preflight.act(target,q);
     if(!io.completeStage)throw Error('trial-capability-unavailable');
@@ -118,6 +119,8 @@ export function withTrialWorker<T>(local:Site,grant:TrialGrant,work:(worker:Work
       },
       providers() {
         const {preflight,stage}=inspectionProviders(state,site,route,io,fence,enrollment,snapshot,current,'trial');
+        const trialFenceProviders=loaderProofFor(site.machine)?.trial;
+        if (!trialFenceProviders) throw Error('trial-loader-provider-missing');
         const fenced=(step:'pause'|'stop'):Provider=>({
           act:(_,q)=>trialFenceProviders(state,site,route,fence)[step].act(site,q),
           observe:(_,q,nonce)=>trialFenceProviders(state,site,route,fence)[step].observe(site,q,nonce),
@@ -252,6 +255,8 @@ export function withApplyStopWorker<T>(local:Site,grant:TrialGrant,work:(worker:
       async roster(){return readApplyRoster(await current(),site).roster.sessions;},
       providers(){
         const {preflight,stage}=inspectionProviders(state,site,route,io,fence,enrollment,snapshot,current,'apply');
+        const applyFenceProviders=loaderProofFor(site.machine)?.apply;
+        if (!applyFenceProviders) throw Error('trial-loader-provider-missing');
         const fenced=(step:'pause'|'stop'):Provider=>({
           act:(target,q)=>applyFenceProviders(state,site,route,fence,current)[step].act(target,q),
           observe:(target,q,nonce)=>applyFenceProviders(state,site,route,fence,current)[step].observe(target,q,nonce),

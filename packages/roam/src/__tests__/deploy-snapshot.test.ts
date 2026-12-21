@@ -1,3 +1,4 @@
+import {parseDeployPolicy} from '../deploy-ledger-policy';
 import * as nativePolicy from '../deploy-native-policy';
 import {nativeFixture} from './deploy-native-fixture';
 import {helperPins} from './deploy-helper-fixture';
@@ -504,10 +505,10 @@ test("the reader pins the same session digest as preflight, including the launch
   vi.spyOn(presence,"createProcessPresence").mockReturnValue({async list(){return [{sessionId:hub,pid,startIdentity:birth,hcAddress:address,mode:"tui",extensionArguments:[],kind:"top-level",sessionFile:file,build:{dirty:false},selection}];}} as unknown as presence.ProcessPresenceStore);
   vi.spyOn(registry,"createTerminalRegistry").mockReturnValue({async list(){return [{owner:{terminal,cwd:root,sessionId:hub,sessionFile:file},environment:{agentDirectory:site.agentDir}}];}} as unknown as ReturnType<typeof registry.createTerminalRegistry>);
   vi.spyOn(hc,"observeCoreIdentity").mockResolvedValue(terminal as unknown as Awaited<ReturnType<typeof hc.observeCoreIdentity>>);
-  vi.spyOn(hc,"invokeCli").mockResolvedValue({address,state:"live",pid,created_ms:12,identity:"terminal"});
+  vi.spyOn(hc,"invokeCli").mockResolvedValue({address,state:"live",pid,created_ms:12,identity:"terminal",labels:{"herdr.space":"room","herdr.tab":"tab"}});
   const signals=vi.spyOn(process,"kill").mockImplementation(()=>{throw Error("unexpected signal");});
   const facts=await snapshot.captureSnapshot(site,{run,core,controller:hub},boot);
-  const session={home:{...home,role:"controller" as const},kind:"resident" as const,launcher:"herdr-pane" as const,uid:process.getuid!(),createdAt:12,boot,core,terminal:"pane",cwd:root,file,...selection};
+  const session={home:{...home,role:"controller" as const},kind:"resident" as const,launcher:"herdr-pane" as const,uid:process.getuid!(),createdAt:12,boot,core,terminal:"pane",placement:{space:"room",tab:"tab"},cwd:root,file,...selection};
   expect(facts).toMatchObject({homes:[session.home],rosterSha256:sessionDigest([session]),settingsSha256:digest({}),policySha256:sha,loader,activeBuild:fixtureBuild.join("\n"),jobs:[{path:"/bin"}]});
   const text="<key>PATH</key><string>/bin:/usr/bin</string>";
   vi.spyOn(manager,"createDeployManagerPorts").mockReturnValue({directory:root} as ReturnType<typeof manager.createDeployManagerPorts>);
@@ -516,6 +517,7 @@ test("the reader pins the same session digest as preflight, including the launch
     definitionSha256:createHash("sha256").update(text).digest("hex")}]);
   expect((await snapshot.captureSnapshot(site,{run,core,controller:hub},boot)).jobs[0].path).toBe("/bin:/usr/bin");
   write(loader,inertNotice(run).toString());
+  write(publication.publishedMarkerPath(site),"{}",0o600);
   const read=vi.spyOn(publication,"readPublishedRecord").mockResolvedValue({path:join(root,"pkg/.spider-deploy/published.json"),sha,manifestSha256:sha,bytes:Buffer.alloc(0)});
   expect((await snapshot.captureSnapshot(site,{run,core,controller:hub},boot)).activeCli).toBe(facts.activeCli);
   expect(read).toHaveBeenCalledWith(site,{mode:"inert",run});
@@ -555,6 +557,29 @@ test('a lost stage verification settles from evidence and a forged receipt preve
   await expect(f.snapshot()).rejects.toThrow('stage-receipt');
   expect(f.extract).toHaveBeenCalledTimes(1);
   expect(f.launch).not.toHaveBeenCalled();
+});
+
+test('apply accepts only the completed trial owner for keep and recovery',ctx=>{
+  const {expected,stage,reserves}=fixture(ctx);
+  const saved:import('../deploy-wire').Session={home:{machine:hub,role:'controller',sessionId:hub,epoch:null,owner:{pid:21,birth:'before'},build:'fixture'},
+    kind:'resident',launcher:'herdr-pane',uid:501,createdAt:15,boot:'boot',core:'local',terminal:'old',cwd:'/repo',file:'/file',provider:'test',model:'small',thinking:'low'};
+  const owner={...saved,home:{...saved.home,owner:{pid:32,birth:'after'}},terminal:'new',createdAt:23};
+  const observed=(row:typeof saved)=>draftObservation.restarterInventory(501,{units:[],shells:[],cron:[],panes:[{
+    address:row.terminal,session:hub,createdAt:row.createdAt,...row.home.owner!,keep:true,resume:null}]});
+  const config=parseDeployPolicy(Buffer.from(canonicalJson(reserves))).machines[hub];
+  config.restarters=observed(saved);
+  const bound={run,core:'local'},facts={...expected,restarters:observed(owner),sessions:[owner]};
+  const authority=[{saved,owner}];
+  expect(()=>snapshot.checkObservedPolicy(facts,config,stage.node,bound)).toThrow('snapshot-restarters');
+  expect(()=>snapshot.checkObservedPolicy(facts,config,stage.node,bound,authority)).not.toThrow();
+  for(const other of [{...owner,terminal:'substitute'},{...owner,createdAt:24},{...owner,home:{...owner.home,owner:{pid:32,birth:'reused'}}}]){
+    const replaced={...facts,sessions:[other],restarters:observed(other)};
+    expect(()=>snapshot.checkObservedPolicy(replaced,config,stage.node,bound,authority)).toThrow('snapshot-restarters');
+  }
+  const changed=structuredClone(facts);
+  changed.restarters.channels.recovery=[];
+  expect(()=>snapshot.checkObservedPolicy(changed,config,stage.node,bound,authority)).toThrow('snapshot-restarters');
+  expect(()=>snapshot.checkObservedPolicy(facts,config,stage.node,bound,[{saved:{...saved,createdAt:999},owner}])).toThrow('snapshot-restarters');
 });
 
 test('an unlisted trigger stops snapshot enrollment before installed inspection',async ctx=>{

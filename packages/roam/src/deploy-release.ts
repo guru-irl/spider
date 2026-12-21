@@ -1,3 +1,4 @@
+import { inertTemplatePath } from "./deploy-legacy-shim";
 import { randomBytes } from "node:crypto";
 import { closeSync, constants, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -106,6 +107,10 @@ export function parseReleaseManifest(bytes:Buffer):Release {
 }
 
 export async function readRelease(tgz: string, root: string): Promise<Release> {
+  return (await readApprovedPackage(tgz, root)).release;
+}
+
+export async function readApprovedPackage(tgz:string, root:string):Promise<{release:Release;approval:Approval;manifest:Buffer;template:Buffer|undefined}> {
   try { return await readApprovedRelease(tgz, root); }
   catch (error) {
     const reasons = ["unsafe-input", "unsafe-state-path", "input-changed", "manifest-invalid", "manifest-mismatch",
@@ -117,7 +122,7 @@ export async function readRelease(tgz: string, root: string): Promise<Release> {
   }
 }
 
-async function readApprovedRelease(tgz: string, root: string): Promise<Release> {
+async function readApprovedRelease(tgz: string, root: string) {
   let manifestBytes: Buffer;
   try { manifestBytes = readBounded(`${tgz}.deploy.json`, 4 * 1024 * 1024); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new Error("manifest-missing"); throw error; }
@@ -164,6 +169,7 @@ async function readApprovedRelease(tgz: string, root: string): Promise<Release> 
     saveImmutable(root, join(directory, "readiness.json"), identity, "readiness-conflict");
     await recordParsedRelease(root, manifest.archiveSha256 as string, parsed.header);
   });
-  return { archiveSha256: manifest.archiveSha256, releaseSha256: manifest.releaseSha256, build: manifest.build,
+  const release:Release = { archiveSha256: manifest.archiveSha256, releaseSha256: manifest.releaseSha256, build: manifest.build,
     pi: manifest.pi, lockSha256: manifest.lockSha256, readyAt: manifest.readyAt, schema: manifest.schema };
+  return {release,approval,manifest:manifestBytes,template:parsed.files.get(inertTemplatePath)};
 }

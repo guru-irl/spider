@@ -1,11 +1,13 @@
+import {restoreMacPointer} from '../deploy-mac';
+import {inspectMacSwitch,checkMacSwitch} from '../deploy-mac-driver';
 import {applyFixture} from './deploy-migration-install-fixture';
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { renameSync, lstatSync, readlinkSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { expect, it, onTestFinished } from "vitest";
+import { expect, it, onTestFinished, vi } from "vitest";
 import { createMacDriver, publishVerifiedPeer, readVerifiedPeer, verifyMacStableConfig, type MacDriverPorts } from "../deploy-mac-driver";
 import { type InstallInputs, type InstallRef, type PublicationDriver, type ReplacementPorts } from "../deploy-box";
-import { observeMacReplacements, publishMac, type PriorTree } from "../deploy-mac";
+import { legacyMacTree, observeMacReplacements, publishMac, type PriorTree } from "../deploy-mac";
 import { localPublicationRecord, publicationMarkerBytes, publicationRecordBytes, publishedMarkerPath, publishedRecord, verifyPublicationRecordAt } from "../deploy-publication-record";
 import { hubServiceLabel } from "../launchd";
 import { canonicalJson, type Job, type Request, type Site, type Stage } from "../deploy-wire";
@@ -26,31 +28,35 @@ function fileRef(name: string, sha256 = worker): InstallRef {
 function shim(bundle: string, revision: string) {
   return Buffer.from(`// spider STABLE shim, generated from scripts/extension-shim.mjs.\n// spider sqlite-addon-guard:v2\n// ${revision}\n  const bundle = ${JSON.stringify(bundle)};\n`);
 }
-async function fixture(crashOrdinal: number, failPeer?: string, splitPeer?: string) {
+async function fixture(crashOrdinal: number, failPeer?: string, splitPeer?: string, legacy=false, pointed=false) {
   const root = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, "mac-publication-")), fake = deployFakes();
   const site: Site = { ...fake.site, role: "hub", root, agentDir: join(root, "agent"), runDir: join(root, "roam/deploy/runs") };
-  const parent = join(root, "package"), current = join(parent, "spider"), previous = join(parent, `.spider-prev-${oldSha}`),
-    sibling = join(parent, `.spider-${newSha}`), managerDirectory = join(root, "manager"), cliLink = join(root, "bin/spider");
-  for (const dir of [join(current, "dist/roam"), managerDirectory, join(root, "bin"), join(site.agentDir, "extensions"), join(root, "roam/deploy")]) mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if(legacy||pointed){vi.stubEnv('HOME',root);onTestFinished(()=>{vi.unstubAllEnvs();});}
+  const parent = legacy||pointed?join(root,'.local/share'):join(root, "package"), stable=join(parent,"spider"), current = pointed?join(parent,`.spider-${oldSha}`):stable, previous = join(parent, `.spider-prev-${oldSha}`),
+    sibling = join(parent, `.spider-${newSha}`), managerDirectory = join(root, legacy?'Library/LaunchAgents':'manager'), cliLink = join(root, legacy?'.local/bin/spider':'bin/spider');
+  for (const dir of [join(current, "dist/roam"), managerDirectory, join(root, legacy?".local/bin":"bin"), join(site.agentDir, "extensions"), join(root, "roam/deploy")]) mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if(pointed)symlinkSync(current,stable);
   const oldPackage = Buffer.from("old package"), oldCli = Buffer.from("old cli");
   writeFileSync(join(current, "package.json"), oldPackage, { mode: 0o600 }); writeFileSync(join(current, "dist/roam/cli.mjs"), oldCli, { mode: 0o600 });
   const oldRecord = approved(oldSha, site.machine), newRecord = approved(newSha, site.machine);
+  if(!legacy){
   const recordIO = localPublicationRecord("record", current, oldRecord), oldStep = await recordIO.prepare("record", null, hash(oldRecord));
   try { oldStep.commit(); } finally { oldStep.abort(); }
+  }
   onTestFinished(() => {
     for (const path of [join(current, ".spider-deploy"), join(previous, ".spider-deploy"), join(sibling, ".spider-deploy")]) if (existsSync(path)) chmodSync(path, 0o700);
     rmSync(root, { recursive: true, force: true });
   });
-  const priorTree: PriorTree = { version: 1, entries: [
+  const priorTree: PriorTree | ReturnType<typeof legacyMacTree> = legacy?legacyMacTree(current):{ version: 1, entries: [
     { path: ".spider-deploy/published.json", kind: "file", sha256: hash(oldRecord), mode: 0o400, exec: false },
     { path: "dist/roam/cli.mjs", kind: "file", sha256: hash(oldCli), mode: 0o600, exec: false },
     { path: "package.json", kind: "file", sha256: hash(oldPackage), mode: 0o600, exec: false },
   ] };
-  const treeSha = hash(enc(priorTree)), bundle = join(current, "dist/extension.js"), oldShim = shim(bundle, "old"), newShim = shim(bundle, "new");
+  const treeSha = hash(enc(priorTree)), bundle = join(stable, "dist/extension.js"), oldShim = shim(bundle, "old"), newShim = shim(bundle, "new");
   writeFileSync(join(site.agentDir, "extensions/spider.ts"), oldShim, { mode: 0o600 });
-  const marker = publishedMarkerPath(site), oldMarker = publicationMarkerBytes(site, current, oldRecord); writeFileSync(marker, oldMarker, { mode: 0o600 });
-  const linkTarget = join(current, "dist/roam/cli.mjs"); symlinkSync(linkTarget, cliLink);
-  const label = hubServiceLabel(root, "v0"), unitPath = join(managerDirectory, `${label}.plist`), oldNode = "/old/node", newNode = "/new/node";
+  const marker = publishedMarkerPath(site), oldMarker = publicationMarkerBytes(site, current, oldRecord); if(!legacy)writeFileSync(marker, oldMarker, { mode: 0o600 });
+  const linkTarget = join(stable, "dist/roam/cli.mjs"); symlinkSync(linkTarget, cliLink);
+  const label = hubServiceLabel(root, "v0"), unitPath = join(managerDirectory, `${label}.plist`), oldNode = "/old/node", newNode = legacy||pointed?oldNode:"/new/node";
   const oldUnit = `<plist><dict><key>Label</key><string>${label}</string><key>ProgramArguments</key><array><string>${oldNode}</string><string>${linkTarget}</string><string>roam</string><string>hub-v0</string></array><key>SPIDER_GLOBAL_ROOT</key><string>${root}</string></dict></plist>\n`;
   writeFileSync(unitPath, oldUnit, { mode: 0o600 });
   const job: Job = { mode: "hub-v0", label, definitionSha256: hash(Buffer.from(oldUnit)), node: oldNode, path: "/workspace", active: false, pid: null, birth: null };
@@ -63,7 +69,7 @@ async function fixture(crashOrdinal: number, failPeer?: string, splitPeer?: stri
     approval: fileRef("approval.json"), manifest: fileRef("manifest.json"), platforms: fileRef("platforms.json"), roster: fileRef("roster.json"),
     inhibition: { prior: fileRef("external.json"), journal: fileRef("journal.json") }, strictness: "compatible",
     route: { socket: "/site/core.sock", coreId: "core" }, shimSha256: hash(newShim),
-    before: { unit: job.definitionSha256, shim: hash(oldShim), launcher: null, link: hash(Buffer.from(linkTarget)), pointer: hash(oldMarker), tree: treeSha },
+    before: { unit: job.definitionSha256, shim: hash(oldShim), launcher: null, link: hash(Buffer.from(linkTarget)), pointer: legacy?null:hash(oldMarker), tree: treeSha },
     mac: { policySha256: worker, configSha256: worker }, peers: ids.map((machine, i) => ({ machine, outcome: "installed", proof: fileRef(`proof-${i}.json`), beforeSha256: hash(enc(before[i])) })) };
   const request = (action: string, ordinal: number): Request => ({ version: 1, run, action, parent: run, ordinal, revision: ordinal,
     intentAt: 1, step: "install", verb: "install", role: "act", target: site.machine,
@@ -94,7 +100,7 @@ async function fixture(crashOrdinal: number, failPeer?: string, splitPeer?: stri
   };
   const real = createMacDriver(deps), driver: PublicationDriver = { ...real,
     async prepare(...args) { const result = await real.prepare(...args); observed = result.replacements; return result; } };
-  return { deps, newShim, site, root, inputs, first, second, observerNonce, current, previous, sibling, marker, cliLink, ids, before, after, slots, events, begun, driver,
+  return { deps, stable,unitPath,newShim, site, root, inputs, first, second, observerNonce, current, previous, sibling, marker, cliLink, ids, before, after, slots, events, begun, driver,
     observed: () => observed!, setInputs: (value: InstallInputs) => { bound = value; }, setManagerLoaded: () => { managerLoaded = true; }, gates: () => gates };
 }
 
@@ -198,4 +204,117 @@ it('requires a site conversion latch and publishes the migration with the run no
   expect((await publish()).name).toBe('publication.json');
   expect(m.calls()).toBe(1);
   expect(readFileSync(m.shim)).toEqual(m.bytes);
+});
+
+
+async function legacyFixture(crash=99){
+  const f=await fixture(crash,undefined,undefined,true),macSwitch=inspectMacSwitch(f.site);
+  const backup=`${f.current}.legacy-${newSha.slice(0,12)}`;
+  const dirs=['','.git','.spider'];
+  for(const name of dirs.slice(1)){
+    const dir=join(f.current,name);mkdirSync(dir,{mode:0o700});writeFileSync(join(dir,'sentinel'),'unchanged');
+  }
+  function identity(root:string){return dirs.map(name=>{
+    const dir=join(root,name),{dev,ino}=lstatSync(dir,{bigint:true});
+    return {dev,ino,bytes:readFileSync(join(dir,name?'sentinel':'package.json'))};
+  });}
+  const tree=legacyMacTree(f.current);
+  let record!:ReturnType<typeof applyFixture>["migration"]["record"];
+  const before=identity(f.current),unit=readFileSync(f.unitPath),cli=lstatSync(f.cliLink).ino;
+  function bind(q:Request,inputs:InstallInputs){
+    const m=applyFixture(f.site,q,inputs,f.newShim);
+    Object.assign(m.migration.record.snapshot,{macSwitch,installed:{packageDir:f.current,treeSha256:f.inputs.before.tree,legacy:{nativeRoot:f.current}}});
+    record=m.migration.record;f.setInputs(m.inputs);
+    return createMacDriver({...f.deps,migration:m.migration});
+  }
+  return {...f,backup,identity,before,unit,cli,bind,tree,driver:bind(f.first,f.inputs),record};
+}
+
+it.each([2,3,4,99])('publishes the Mac stable path across a crash after step %i',async crash=>{
+  const f=await legacyFixture(crash);
+  const driver=f.driver;
+  if(crash!==99){
+    await expect(publishMac(f.site,f.first,driver)).rejects.toThrow('mac-publication-forward-only');
+    await expect(restoreMacPointer(f.record,f.tree)).rejects.toThrow('mac-publication-forward-only');
+    expect(f.events).toEqual([]);
+    expect(f.record.state.progress.ready).toBe(false);
+    expect(f.identity(f.backup)).toEqual(f.before);
+    if(crash===2)expect(lstatSync(f.current,{throwIfNoEntry:false})).toBeUndefined();
+    else expect(readlinkSync(f.current)).toBe(f.sibling);
+    if(crash===2)symlinkSync(f.sibling,join(f.current,'..',`.spider-link-${newSha}`));
+    const prior=await observeMacReplacements(f.site,{...f.first,role:'observe',nonce:f.observerNonce},driver);
+    const next=f.bind(f.second,{...f.inputs,prior});
+    expect((await publishMac(f.site,f.second,next)).name).toBe('publication.json');
+  }else expect((await publishMac(f.site,f.first,driver)).name).toBe('publication.json');
+  expect(f.identity(f.backup)).toEqual(f.before);
+  expect(readlinkSync(f.current)).toBe(f.sibling);
+  expect(readFileSync(join(f.current,'package.json'),'utf8')).toBe('new package');
+  expect(readlinkSync(f.cliLink)).toBe(join(f.current,'dist/roam/cli.mjs'));
+  expect(lstatSync(f.cliLink).ino).toBe(f.cli);
+  expect(readFileSync(f.unitPath)).toEqual(f.unit);
+  expect(JSON.parse(readFileSync(f.marker,'utf8')).packageDir).toBe(f.sibling);
+  writeFileSync(join(f.site.agentDir,'extensions/spider.ts'),f.newShim);
+  expect((await publishedRecord(f.site)).sha).toBe(newSha);
+  unlinkSync(f.current);symlinkSync(f.backup,f.current);
+  await expect(publishedRecord(f.site)).rejects.toThrow();
+});
+
+it.each([false,true])('pre-latch restore returns the identical checkout, linked=%s',async linked=>{
+  const f=await legacyFixture();
+  Object.assign(f.record.state,{firstApply:null,applyIntent:undefined,progress:{converted:false,ready:false},children:[],
+    roots:[{intent:{step:'restore',target:f.site.machine},result:null}],targets:[{target:f.site.machine,history:[]}]});
+  renameSync(f.current,f.backup);
+  if(linked)symlinkSync(f.sibling,f.current);
+  await restoreMacPointer(f.record,f.tree);
+  await restoreMacPointer(f.record,f.tree);
+  expect(f.identity(f.current)).toEqual(f.before);
+  expect(existsSync(f.backup)).toBe(false);
+  expect(existsSync(f.marker)).toBe(false);
+});
+
+it('later publications swap only the stable symlink, preserving the previous release',async()=>{
+  const f=await fixture(99,undefined,undefined,false,true),before=lstatSync(f.current).ino;
+  expect((await publishMac(f.site,f.first,f.driver)).name).toBe('publication.json');
+  expect(readlinkSync(f.stable)).toBe(f.sibling);
+  expect(lstatSync(f.current).ino).toBe(before);
+  expect((await publishedRecord(f.site)).sha).toBe(newSha);
+});
+
+it.each([
+  ['agent/settings.json','{"packages":["ROOT"]}'],
+  ['agent/extensions/other.ts','import "ROOT/dist/extension.js"'],
+  ['Library/LaunchAgents/com.spider.extra.plist','<string>ROOT/job</string>'],
+  ['herdr/config.json','{"command":"ROOT/bin"}'],
+  ['herdr/resume.sh','exec ROOT/resume'],
+  ['.zshrc','source resume.sh "ROOT/dist/herdr/cli.mjs"'],
+  ['.config/herdr-app/mods/test/config.json','{"run":"ROOT/bin"}'],
+  ['.config/herdr-app/layouts/.state/Layout.json','{"run":"ROOT/bin"}'],
+  ['.local/state/herdr-core/default/terminals.json','{"argv":["ROOT/dist/herdr/cli.mjs"]}'],
+  ['.local/bin/other',null],
+] as const)('accepts stable paths but refuses a direct legacy reference in %s',async(name,value)=>{
+  const f=await fixture(99,undefined,undefined,true),expected=inspectMacSwitch(f.site);
+  const file=join(f.root,name);
+  mkdirSync(join(file,'..'),{recursive:true,mode:0o700});
+  function reference(root:string){
+    if(value===null){if(lstatSync(file,{throwIfNoEntry:false}))unlinkSync(file);symlinkSync(join(root,'dist/cli'),file);}
+    else writeFileSync(file,value.replace('ROOT',root),{mode:0o600});
+  }
+  reference(f.current);
+  expect(()=>checkMacSwitch(f.site,expected)).not.toThrow();
+  const legacy=`${f.current}.legacy-${newSha.slice(0,12)}`;
+  reference(legacy);
+  expect(()=>checkMacSwitch(f.site,expected)).toThrow(name);
+  symlinkSync(legacy,join(f.root,'other-name'));
+  reference(join(f.root,'other-name'));
+  expect(()=>checkMacSwitch(f.site,expected)).toThrow(name);
+});
+
+
+it('holds if a different inode replaces the saved legacy directory during recovery',async()=>{
+  const f=await legacyFixture(2);
+  await expect(publishMac(f.site,f.first,f.driver)).rejects.toThrow('mac-publication-forward-only');
+  renameSync(f.backup,`${f.backup}-saved`);mkdirSync(f.backup,{mode:0o700});
+  await expect(observeMacReplacements(f.site,{...f.first,role:'observe',nonce:f.observerNonce},f.driver)).rejects.toThrow('mac-pointer-conflict');
+  expect(lstatSync(f.current,{throwIfNoEntry:false})).toBeUndefined();
+  expect(f.identity(`${f.backup}-saved`)).toEqual(f.before);
 });

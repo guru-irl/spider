@@ -2,7 +2,7 @@ import type { SiteReadiness, PreflightInputs, TrialInspection } from "./deploy-i
 export type { SiteReadiness, PreflightInputs, TrialInspection } from "./deploy-inspection-types";
 import { hash, sessionDigest } from "./deploy-session-digest";
 export { sessionDigest } from "./deploy-session-digest";
-import { inertNotice } from "./deploy-legacy-shim";
+import { beforeLoaderFence, inertNotice } from "./deploy-legacy-shim";
 import {parseActionSpec} from "./deploy-ledger-grant";
 import { effectDigest } from "./fleet-evidence";
 import { createHash } from "node:crypto";
@@ -146,6 +146,7 @@ export async function collectPreconditions(run:FleetRun,now:number,read:(machine
         !Array.isArray(row.homes) || row.homes.some(h=>!h || h.machine !== machine) ||
         (initial || beforePause) && (row.homes.length !== expectedHomes.length || expectedHomes.some(h=>!row.homes.some(current=>isDeepStrictEqual(current,h)))) ||
         !Array.isArray(row.busy) || row.busy.some(b=>!b || !uint(b.ageMs) || !["turn","child","write"].includes(b.kind) || typeof b.session !== "string") ||
+        "loaderCapability" in row && !beforeLoaderFence(spec,target,row.loaderCapability) ||
         row.compatible !== true || row.reserved !== true || row.authoritySha256 !== spec.authoritySha256 ||
         needsStage && (!row.stage || !stage || stage.result?.kind !== "success" || row.stage.digest !== stage.result.digest ||
           !uint(row.stage.at) || row.stage.at < stage.intentAt || row.stage.at > row.at || now-row.stage.at > 120000 ||
@@ -161,7 +162,8 @@ export async function collectPreconditions(run:FleetRun,now:number,read:(machine
     homes.push(...row.homes);
     const expiry = Math.min(row.at+120001,needsStage && row.stage ? row.stage.expiresAt : Number.MAX_SAFE_INTEGER);
     if (initial) expiresAt = Math.min(expiresAt,expiry);
-    sites.set(machine,{at:row.at,expiresAt:expiry,inhibition:check(row.inhibited,"unavailable"),routerHandoff:check(row.routerHandoff,"busy"),reloadDrain:check(row.reloadDrain,"busy")});
+    if ("loaderCapability" in row) sites.set(machine,{at:row.at,expiresAt:expiry,loaderCapability:row.loaderCapability});
+    else sites.set(machine,{at:row.at,expiresAt:expiry,inhibition:check(row.inhibited,"unavailable"),routerHandoff:check(row.routerHandoff,"busy"),reloadDrain:check(row.reloadDrain,"busy")});
   }
   if (initial && !ready) sites.clear();
   return {expiresAt,census:{homes},sites,reservation:check(reserved,"reservation-lost"),authority:check(authorized,"not-authorized"),compatibility:check(ready,refusal)};
@@ -582,7 +584,7 @@ export async function verifyStage(site:Site,q:Request):Promise<Artifact> {
     prior.filesSha256 === q.workerSha256 && prior.releaseSha256 === c.spec.releaseSha256);
   return proveLaunch(site,q,c);
 }
-async function facts(site:Site,q:Request,inspect?:TrialInspection) {
+async function facts(site:Site,q:Request,inspect?:TrialInspection,legacySha?:string) {
   const c = context(site,q), {spec} = c;
   if (spec.version===3 && !inspect) throw Error("trial-inspection-unavailable");
   const artifacts = inspect ? await inspect(site,q,c.inputs) : await inspectSite(site,q,c);
@@ -590,26 +592,27 @@ async function facts(site:Site,q:Request,inspect?:TrialInspection) {
   if (q.step === "preflight") return {facts:{...common,rosterSha256:spec.rosterSha256,compatible:true},artifacts};
   const at = {run:q.run,action:q.action,slot:"act"};
   const shim=spec.version===3 && c.inputs.loaderSha256===hash(inertNotice(q.run)) ? {mode:"inert" as const,run:q.run} : undefined;
-  if (q.role === "act") artifacts.push(await capturePriorTree(site,at,shim));
+  if(legacySha!==undefined)requireProof(spec.version===3 && spec.cut.old[site.machine]===legacySha);
+  if (q.role === "act") artifacts.push(await capturePriorTree(site,at,shim,legacySha));
   else {
     const bytes = privateBytes(artifactPath(site,q.run,q.action,"act","prior-tree.json"),MB);
-    await verifyPriorTree(site,at,{name:"prior-tree.json",bytes:bytes.length,sha256:hash(bytes)},shim);
+    await verifyPriorTree(site,at,{name:"prior-tree.json",bytes:bytes.length,sha256:hash(bytes)},shim,legacySha);
   }
   const proof = q.role === "act" ? await journalStep(site,q,0,q.workerSha256,()=>verifyStage(site,q)) : await verifyStage(site,q);
   if (q.role === "act") artifacts.push(proof);
   requireProof(settings(site) === common.settingsSha256,"settings-mismatch");
   return {facts:{...common,archiveSha256:spec.archiveSha256,workerSha256:q.workerSha256,launchSha256:proof.sha256},artifacts};
 }
-export function createPreflightProvider(inspect?:TrialInspection):Provider {
+export function createPreflightProvider(inspect?:TrialInspection,legacySha?:string):Provider {
   return {
   async act(site,q){
     requireProof(q.role === "act");
-    const result = await facts(site,q,inspect);
+    const result = await facts(site,q,inspect,legacySha);
     return {...artifact(site,q,"claim.json",Buffer.from(canonicalJson(result.facts)+"\n")),artifacts:result.artifacts};
   },
   async observe(site,q,nonce){
     requireProof(q.role === "observe" && q.nonce === nonce);
-    const current = await facts(site,q,inspect);
+    const current = await facts(site,q,inspect,legacySha);
     return {action:q.action,target:q.target,at:Date.now(),job:nonce,digest:effectDigest(current.facts),facts:current.facts,artifacts:current.artifacts};
   }
   };

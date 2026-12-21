@@ -203,7 +203,7 @@ export function strictFleetJson(bytes: Buffer): unknown {
 
 // A snapshot uses the observation transport but never enters the spec-authorized provider registry.
 export type SnapshotRequest = Pick<Request,"version"|"run"|"target"|"action"|"nonce"|"workerSha256"> & {
-  stageReceiptSha256:Digest; policySha256:Digest; policy:string;
+  stageReceiptSha256:Digest; policySha256:Digest; policy:string; trial?:TrialRef;
   role:"observe"; kind:"snapshot"; cutSha256:Digest; approvalSha256:Digest; stage:Stage; controller:string; core:string;
 };
 export function snapshotAction(run:string,target:MachineId):Digest {
@@ -211,7 +211,8 @@ export function snapshotAction(run:string,target:MachineId):Digest {
   return createHash("sha256").update(canonicalJson({run,target,action:"snapshot"})).digest("hex");
 }
 export function encodeSnapshot(q:SnapshotRequest):Buffer {
-  check(shape(q,"version run target action nonce workerSha256 role kind cutSha256 approvalSha256 stage controller core stageReceiptSha256 policySha256 policy") && envelope(q) &&
+  check(shape(q,"version run target action nonce workerSha256 role kind cutSha256 approvalSha256 stage controller core stageReceiptSha256 policySha256 policy","trial") && envelope(q) &&
+    (!Object.hasOwn(q,'trial') || trialRef(q.trial) && q.trial.from.run!==q.run && q.trial.from.slot==='act' && q.trial.artifact.name==='trial.json') &&
     digest(q.stageReceiptSha256) && digest(q.policySha256) && typeof q.policy==='string' && Buffer.byteLength(q.policy)>0 && Buffer.byteLength(q.policy)<=65536 &&
     q.kind==="snapshot" && q.role==="observe" && isMachineId(q.controller) && typeof q.core==="string" && /^[a-z0-9][a-z0-9_.:-]{0,255}$/i.test(q.core) && digest(q.cutSha256) && digest(q.approvalSha256) &&
     q.action===snapshotAction(q.run,q.target));
@@ -248,7 +249,7 @@ type TrialRef=TrialPin['ref'];
 export type TrialInputs={
   activate:{head:Digest;root:Digest};
   deliver:{head:TrialHead;approved:string;log:string};
-  refresh:{head:Digest} & ({kind:'permit';pin:TrialPin}|{kind:'cold';action:Digest;nonce:string}|{kind:'readiness';nonce:string}|{kind:'conversion';nonce:string}|{kind:'backup';source:TrialPin;nonce:string});
+  refresh:{head:Digest} & ({kind:'permit';pin:TrialPin}|{kind:'cold'|'interrupted-pause';action:Digest;nonce:string}|{kind:'readiness';nonce:string}|{kind:'conversion';nonce:string}|{kind:'backup'|'handler'|'cohort'|'sync-status';source:TrialPin;nonce:string});
   revoke:{head:Digest;unchanged?:Digest};
   roster:{head:Digest};
   settle:{head:Digest;root:Digest};
@@ -259,7 +260,7 @@ export type TrialInputs={
 export type TrialOutputs={
   activate:TrialPin;
   deliver:{head:Digest};
-  refresh:{kind:'permit'|'readiness'|'backup'|'conversion';pin:TrialPin}|{kind:'cold';pin:TrialPin;observation:TrialRef;expiresAt:number};
+  refresh:{kind:'cold-hold';reason:'herdr-core-restarted'|'terminal-drift'}|{kind:'permit'|'readiness'|'backup'|'conversion'|'handler'|'cohort'|'sync-status'|'interrupted-pause';pin:TrialPin}|{kind:'cold';pin:TrialPin;observation:TrialRef;expiresAt:number};
   revoke:{revoked:true};
   roster:{sessions:readonly Session[]};
   settle:{pending:number;syncRevoked:boolean;launchesRevoked:boolean};
@@ -304,8 +305,8 @@ export function parseTrialInput<V extends TrialVerb>(verb:V,bytes:Buffer):TrialI
       typeof v.log==='string' && Buffer.byteLength(v.log)<=8*trialLimit);break;
     case 'refresh':check(shape(v,'head kind pin') && v.kind==='permit' && trialPin(v.pin) ||
       shape(v,'head kind nonce') && (v.kind==='readiness'||v.kind==='conversion') && isMachineId(v.nonce) ||
-      shape(v,'head kind action nonce') && v.kind==='cold' && digest(v.action) && isMachineId(v.nonce) ||
-      shape(v,'head kind source nonce') && v.kind==='backup' && trialPin(v.source) && isMachineId(v.nonce));break;
+      shape(v,'head kind action nonce') && (v.kind==='cold'||v.kind==='interrupted-pause') && digest(v.action) && isMachineId(v.nonce) ||
+      shape(v,'head kind source nonce') && (v.kind==='backup'||v.kind==='handler'||v.kind==='cohort'||v.kind==='sync-status') && trialPin(v.source) && isMachineId(v.nonce));break;
     case 'revoke':check(shape(v,'head','unchanged') && (!Object.hasOwn(v,'unchanged') || digest(v.unchanged)));break;
     case 'roster':check(shape(v,'head'));break;
     case 'recover-manager':check(shape(v,'head nonce') && isMachineId(v.nonce));break;
@@ -316,11 +317,17 @@ export function parseTrialInput<V extends TrialVerb>(verb:V,bytes:Buffer):TrialI
   }
   return v as TrialInputs[V];
 }
-export function parseTrialOutput<V extends TrialVerb>(verb:V,bytes:Buffer):TrialOutputs[V] {
+const brokerHolds=['v14-broker-birth','v14-broker-duplicate','v14-broker-hash','v14-broker-outside-tree','v14-broker-owner',
+  'v14-broker-protocol','v14-broker-silent','v14-broker-socket','v14-broker-unverified'] as const;
+export function brokerHold(reason:unknown):reason is typeof brokerHolds[number]{return brokerHolds.some(r=>r===reason);}
+export function parseTrialResponse<V extends TrialVerb>(verb:V,bytes:Buffer):TrialOutputs[V]|{kind:'broker-hold';reason:typeof brokerHolds[number]} {
   const v=trialObject(bytes,trialLimit);
+  if((verb==='dispatch'||verb==='attest') && shape(v,'kind reason') && v.kind==='broker-hold' && brokerHold(v.reason))
+    return {kind:'broker-hold',reason:v.reason};
   switch(verb) {
     case 'deliver':check(shape(v,'head') && digest(v.head));break;
-    case 'refresh':check(shape(v,'kind pin') && (v.kind==='permit'||v.kind==='backup'||v.kind==='readiness'||v.kind==='conversion') && trialPin(v.pin) ||
+    case 'refresh':check(shape(v,'kind reason') && v.kind==='cold-hold' && (v.reason==='herdr-core-restarted'||v.reason==='terminal-drift') ||
+      shape(v,'kind pin') && (v.kind==='permit'||v.kind==='backup'||v.kind==='readiness'||v.kind==='conversion'||v.kind==='handler'||v.kind==='cohort'||v.kind==='sync-status'||v.kind==='interrupted-pause') && trialPin(v.pin) ||
       shape(v,'kind pin observation expiresAt') && v.kind==='cold' && trialPin(v.pin) && trialRef(v.observation) && uint(v.expiresAt));break;
     case 'revoke':check(shape(v,'revoked') && v.revoked===true);break;
     case 'roster':check(shape(v,'sessions') && Array.isArray(v.sessions) && v.sessions.length<=1024 && v.sessions.every(s=>!!parseSession(s)));break;
@@ -332,6 +339,11 @@ export function parseTrialOutput<V extends TrialVerb>(verb:V,bytes:Buffer):Trial
     default:throw Error('invalid-input');
   }
   return v as TrialOutputs[V];
+}
+export function parseTrialOutput<V extends TrialVerb>(verb:V,bytes:Buffer):TrialOutputs[V] {
+  const value=parseTrialResponse(verb,bytes);
+  if('kind' in value && value.kind==='broker-hold')throw Error(value.reason);
+  return value as TrialOutputs[V];
 }
 export function trialNonce(q:TrialRequest):string {
   const h=createHash('sha256').update(canonicalJson(q)).digest('hex');

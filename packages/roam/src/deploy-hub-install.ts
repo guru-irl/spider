@@ -1,7 +1,8 @@
+import {workerEvidence,workerPorts} from './deploy-worker-evidence';
 import {physicalScan} from './deploy-ledger-observe';
 import {retainedSelection,snapshotDocuments,type CurrentDocuments} from './deploy-hub-enrollment';
 import {localChildProbe} from './deploy-action';
-import {randomUUID} from 'node:crypto';
+import {randomUUID,createHash} from 'node:crypto';
 import {join} from 'node:path';
 import type {DeployPorts} from './deploy-cli';
 import type {TrialJobSource} from './deploy-job';
@@ -13,12 +14,14 @@ import type {TrialOwnerIO,TrialHeader,ComposedTrial} from './deploy-trial-compos
 import type {JournalTrialPorts} from './deploy-ledger-journal-bindings';
 import type {SitePins,SiteAdapters} from './deploy-site';
 import type {Site,Phase,Provider,TrialPreparationInput} from './deploy-wire';
-import {strictFleetJson,canonicalJson} from './deploy-wire';
+import {strictFleetJson,canonicalJson,encodeRequest} from './deploy-wire';
 import {readRoute} from './deploy-owner';
 import {privateBytes} from './fleet-observe';
 import {parsePreflightInputs,refreshingPreconditions,type SiteReadiness} from './deploy-preflight';
 import {hubChannel,requireHub,same,type EnrollmentReader,type Machine,type HubChannel} from './deploy-hub-channel';
-import {physicalBindings,physicalPinVerifier} from './deploy-hub-bindings';
+import {hubPreparation} from './deploy-hub-preparation';
+import {physicalDelivery} from './deploy-hub-delivery';
+import {applyCensus,physicalBindings} from './deploy-hub-bindings';
 import type {MigrationJournal} from './fleet-migration';
 import type {DeployOperation} from './deploy-approve';
 
@@ -29,25 +32,34 @@ export type HubJoin={
     conversion(owner:OwnerDeployment,trial:TrialHeader&ComposedTrial,channel:HubChannel):Promise<Omit<import('./deploy-ledger-conversion').ConversionIO,'observe'|'verifyBackupSet'|'verifyRetired'|'ready'> & {ready:Omit<import('./deploy-ledger').ReadyPorts,'activateLoaders'>}>;
   };
   /** Each new worker process independently opens its enrolled local authority. */
-  site(site:Site,run:string):SiteBindings;
+  site(site:Site,run:string):Omit<SiteBindings,'ports'>;
   currentDocuments:CurrentDocuments;
-  plugin(owner:OwnerDeployment,trial:TrialHeader&ComposedTrial):Promise<Omit<JournalTrialPorts,'preparation'> & {
-    preparation:Omit<JournalTrialPorts['preparation'],'verifyPins'>;
+  plugin(owner:OwnerDeployment,trial:TrialHeader&ComposedTrial):Promise<Omit<JournalTrialPorts,'preparation'|'delivery'> & {
     phases:ReadonlyMap<Phase,Provider>;
     adapters(member:ComposedSite):SiteAdapters;
   }>;
   ready(root:string,operation:DeployOperation):Promise<void>;
 };
 
-// Registration is process-local. A partial installation must refuse before approval use.
-let joined:HubJoin|undefined;
-export function installHubJoin(ports:HubJoin):void {
-  requireHub(!joined && [ports?.site,ports?.currentDocuments,ports?.plugin,ports?.ready].every(f=>typeof f==='function'),'join-invalid');
-  joined=Object.freeze({...ports});
+// Site jobs run in separate processes. Owner-only enrollment does not grant site authority.
+export type HubStartup={
+  owner(root:string):Required<Pick<DeployPorts,'checkLocal'|'readRelease'|'cacheInputs'|'enrollment'|'checkLaunch'|'launchDeploy'|'bindOwner'|'ownerOperation'|'ownDeploy'>>;
+  join?:HubJoin;
+};
+let joined:HubJoin|undefined, ownerPorts:HubStartup['owner']|undefined;
+export function installHubJoin(ports:HubJoin|HubStartup):void {
+  requireHub(!joined && !ownerPorts && ports,'join-invalid');
+  const join='owner' in ports?ports.join:ports;
+  if ('owner' in ports) requireHub(typeof ports.owner==='function','join-invalid');
+  if (join) {
+    requireHub([join.site,join.currentDocuments,join.plugin,join.ready].every(f=>typeof f==='function'),'join-invalid');
+    joined=Object.freeze({...join});
+  }
+  if ('owner' in ports) ownerPorts=ports.owner;
 }
 export function installedJobSource(site:Site,run:string):TrialJobSource {
   if (!joined) throw Error('trial-site-bindings-missing');
-  return boundJobSource(site,run,joined.site(site,run));
+  return boundJobSource(site,run,{...joined.site(site,run),ports:workerPorts});
 }
 export function boundJobSource(site:Site,run:string,bindings:SiteBindings):ReturnType<typeof trialJobSource> {
   const log=strictFleetJson(privateBytes(join(site.runDir,run,'site/log.json'),8*1048576)) as {digest:string};
@@ -57,9 +69,10 @@ export function boundJobSource(site:Site,run:string,bindings:SiteBindings):Retur
   return approved.cut.mode==='apply'?applyJobSource(bindings,log.digest):trialJobSource(bindings,log.digest);
 }
 export function installedOwner(root:string):DeployPorts {
-  if (!joined) return {async prepareOwner(){throw Error('trial-site-bindings-missing');},migrationAvailable:()=>false};
+  const owner=ownerPorts?.(root);
+  if (!joined) return {...owner,async prepareOwner(){throw Error('trial-site-bindings-missing');},migrationAvailable:()=>false};
   const ports=joined;
-  return {trial:hubOwner(root,ports),async prepareOwner(operation){
+  return {...owner,trial:hubOwner(root,ports),async prepareOwner(operation){
     if (operation==='migration') {
       if (![ports.apply?.admit,ports.apply?.pins,ports.apply?.conversion].every(f=>typeof f==='function')) throw Error('apply-bindings-missing');
     }
@@ -86,11 +99,6 @@ export function trialInputDocument(other:InputDocument):InputDocument {
   };
 }
 
-function preparationInputs(plugin:Awaited<ReturnType<HubJoin['plugin']>>,channel:HubChannel):JournalTrialPorts['preparation'] {
-  return {...plugin.preparation,verifyPins:physicalPinVerifier(channel),
-    inputDocument:trialInputDocument(plugin.preparation.inputDocument)};
-}
-
 export function hubOwner(root:string,ports:HubJoin):TrialOwnerIO {
   let channel:HubChannel|undefined,record:MigrationJournal|undefined,documents:EnrollmentReader|undefined;
   return {
@@ -99,12 +107,17 @@ export function hubOwner(root:string,ports:HubJoin):TrialOwnerIO {
     async bindings(owner,header) {
       const {spec,facts}=header,hub=owner.sites.get(spec.hub)?.ctx.site;
       requireHub(hub && hub.root===root && spec.stages && spec.snapshots && facts,'owner-authority');
-      documents=snapshotDocuments(root,owner,header,ports.currentDocuments);
+      documents=snapshotDocuments(root,owner,header,async(site,log)=>{
+        const proof=workerEvidence(hub,site,log);
+        const extra=await ports.currentDocuments(site,structuredClone(log));
+        requireHub(!Object.hasOwn(extra,'journal-evidence'),'delivery-conflict');
+        return {...extra,'journal-evidence':proof};
+      });
       const connected=hubChannel(owner,spec,facts,documents);
       channel=connected;
       return {...physicalBindings(connected,spec,hub,async()=>{
         requireHub(record,'journal-missing');return record.read();
-      }),applyAdmission:ports.apply?.admit,localChildProbe,original:m=>owner.sites.get(m)!,wrap:connected.wrap};
+      }),applyAdmission:ports.apply?applyCensus(connected,ports.apply.admit):undefined,localChildProbe,original:m=>owner.sites.get(m)!,wrap:connected.wrap};
     },
     async pipeline(owner,trial) {
       record=trial.record;
@@ -138,6 +151,19 @@ export function hubOwner(root:string,ports:HubJoin):TrialOwnerIO {
           requireHub(canonicalJson(row)===data.toString() && row.specSha256===run.specSha256 && row.machine===machine,'readiness-conflict');
           return row;
         }),
+        async settlePause(run,q){
+          const state=await trial.record.read(),machine=q.target;
+          requireHub(state.specSha256===run.specSha256 && q.specSha256===state.specSha256 && q.step==='pause' &&
+            q.run===spec.run && q.role==='act' && state.targets.find(t=>t.target===machine)?.history.at(-1)?.intent.action===q.action,'pause-source');
+          const reply=await connected.refresh(machine,{kind:'interrupted-pause',nonce:randomUUID(),action:q.action},state.revision);
+          requireHub(reply.kind==='interrupted-pause' && reply.pin.ref.artifact.name==='pause-settlement.json','pause-source');
+          const bytes=await connected.fresh(reply.pin),row=strictFleetJson(bytes) as {prepared:string;plan:string;journal:string};
+          const {prepared,plan,journal}=row;
+          requireHub([prepared,plan,journal].every(value=>typeof value==='string' && /^[0-9a-f]{64}$/.test(value)) &&
+            bytes.toString()===canonicalJson({version:1,run:spec.run,machine,action:q.action,generation:spec.generations[machine],
+              request:createHash('sha256').update(encodeRequest(q)).digest('hex'),prepared,plan,journal}),'pause-settlement');
+          await connected.revoked.readMarker(state,machine);
+        },
         async checkIn(run,q) {
           const member=owner.sites.get(q.target),jobs=member?.route??member?.ctx.local;
           requireHub(member && jobs,'jobs-missing');
@@ -151,7 +177,9 @@ export function hubOwner(root:string,ports:HubJoin):TrialOwnerIO {
       const io=spec.cut.mode==='apply' && ports.apply?await ports.apply.conversion(owner,trial,connected):undefined;
       const conversion=io && {...io,...physicalScan(trial.record,connected),ready:{...io.ready,
         async activateLoaders(){await connected.activateLoaders(await trial.record.read());}}};
-      return {services,conversion,plugin:{...plugin,preparation:preparationInputs(plugin,connected)},site(member){
+      const preparation=hubPreparation(owner.sites.get(spec.hub)!.ctx.site,connected,owner.retained.scope,()=>trial.record.read());
+      return {services,conversion,plugin:{...plugin,preparation:{...preparation,inputDocument:trialInputDocument(preparation.inputDocument)},
+        delivery:physicalDelivery(connected,spec,owner.sites.get(spec.hub)!.ctx.site,owner.retained.scope.cohort,()=>trial.record.read())},site(member){
         const approved=pins.get(member.ctx.site.machine);requireHub(approved,'pins-missing');
         return {pins:approved,adapters:plugin.adapters(member)};
       }};

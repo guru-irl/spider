@@ -45,7 +45,7 @@ it('rebinds an enrolled broker and MCP child only after their original processes
   const {pins}=await captureWriters(site,{sessions,jobs:[],packageDir:'/pkg'},[site.root],boot,io);
   current=true;
   const owner={session:'owner',pid:20,birth:'p20'},receipt={version:1,boot,pid:22,birth:'p22',sha256:sha};
-  const read=()=>recoverDescendants(site,pins,[owner],sha,io,()=>receipt);
+  const read=()=>recoverDescendants(site,pins,[owner],{brokerSha256:sha},io,()=>receipt);
   expect(await read()).toMatchObject([{pid:10},{pid:21,child:{pid:21,birth:'p21',kind:'mcp'}},{pid:22,child:{pid:22,birth:'p22',kind:'broker'}}]);
   expect(pins.map(pin=>pin.pid)).toEqual([10,11,12]);
   old=true;await expect(read()).rejects.toThrow('snapshot-writer');old=false;

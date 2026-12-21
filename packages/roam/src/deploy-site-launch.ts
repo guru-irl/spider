@@ -1,14 +1,20 @@
+import {recoveryJournal} from './deploy-recovery-journal';
+import {parseLaunchEvidence} from './deploy-health';
+import {restoreSyncRevoked} from './deploy-worker-evidence';
+import {restoreMacPointer} from './deploy-mac-pointer';
+import type {LegacyMacTree} from './deploy-mac';
 import {restorationPermit} from './deploy-ledger-pause';
 import {managerTransition} from './deploy-manager-transition';
 import {dirname,join} from 'node:path';
 import {lstatSync} from 'node:fs';
 import {localBootId} from '@spider/herdr/sessions/id-lock';
 import {processStartIdentity} from '@spider/herdr/jobs/handoff';
-import {artifactPath,canonicalJson,encodeReceipt,encodeRequest,parseReceipt,parseRequest,strictFleetJson,type Artifact,type Request,type Site} from './deploy-wire';
+import {artifactPath,canonicalJson,encodeReceipt,encodeRequest,parseReceipt,strictFleetJson,type Artifact,type Request,type Site} from './deploy-wire';
 import {privateBytes,privateDirectory,publishEvidence} from './fleet-observe';
 import {readAdmission,revokePermits,setAdmission} from './deploy-admission';
 import {holdReceipt,successReceipt} from './deploy-action';
 import {readMigrationRoster} from './deploy-ledger-site-evidence';
+import {recoveryBroker,recoveryGrant} from './deploy-recovery-grants';
 import {recoveryRoster} from './deploy-recovery-roster';
 import {stoppedCensus} from './deploy-recovery-census';
 import type {TrialActorIO,RestoreOperation} from './deploy-ledger-restore';
@@ -21,19 +27,18 @@ import {createManagerJobs} from './maintenance-jobs';
 import {sameJobs} from './maintenance-resume';
 import {observeProcesses} from './deploy-processes';
 import {requireMigrationRestarters,type RestarterInventory} from './deploy-inhibit';
-import {checkLedgerInhibition} from './deploy-ledger-restarters';
+import {checkLedgerInhibition,inhibitLedger} from './deploy-ledger-restarters';
 import {localCheckpoint,readSiteArtifact,reserveObservation} from './deploy-site-fence';
 import type {SiteBootstrap} from './deploy-bootstrap-types';
 import type {RetainedSite} from './deploy-site-record';
-import {requireSite,sha} from './deploy-site-physical';
-import {captureLegacyShim,existingLegacyFence,saveLegacyFence,restoreHeldLegacy,inertNotice,type ShimSnapshot} from './deploy-legacy-shim';
+import {installedBytes,requireSite,sha} from './deploy-site-physical';
+import {captureLegacyShim,existingLegacyFence,saveLegacyFence,restoreHeldLegacy,inertTemplatePath,verifyInertTemplate,type ShimSnapshot} from './deploy-legacy-shim';
 import {approvedWrapper} from './deploy-site-wrapper';
 import {setTimeout as delay} from 'node:timers/promises';
 
 const encode=(value:unknown)=>Buffer.from(canonicalJson(value));
 const same=(a:unknown,b:unknown)=>canonicalJson(a)===canonicalJson(b);
 type Root=MigrationState['roots'][number];
-export type SiteLaunchGrant={root:string;request:Request;inputs:unknown;closed?:Pin['ref']};
 export function reserveLaunch(site:Site,q:Request,spec:Buffer,inputs:Buffer):void{
   const bytes=encodeRequest(q),birth=processStartIdentity(process.pid);
   requireSite(birth && q.role==='act' && ['resume','restart','finish'].includes(q.step) && q.target===site.machine && q.parent===q.run &&
@@ -46,10 +51,12 @@ export function reserveLaunch(site:Site,q:Request,spec:Buffer,inputs:Buffer):voi
   }
   publishEvidence(join(act,'started.json'),encode({pid:process.pid,birth}));
 }
+type RecoveryRestart=NonNullable<TrialActorIO['restart']>;
+type Exact=RecoveryRestart['exact'];
 export type LaunchIO={
-  restart:Omit<NonNullable<TrialActorIO['restart']>,'expectedWorker'|'snapshot'|'clock'|'terminalRun'|'migration'>;
-  syncRevoked(state:MigrationState):Promise<boolean>;
-  health(site:Site,run:string):Promise<{machine:string;run:string;boot:string;backlog:number;connected:readonly string[]}>;
+  restart:Omit<RecoveryRestart,'expectedWorker'|'snapshot'|'clock'|'terminalRun'|'migration'|'exact'> & {
+    exact(...args:Parameters<Exact>):Promise<Omit<Awaited<ReturnType<Exact>>,'journal'>>;
+  };
   exited(pid:number,birth:string):Promise<boolean>;
 };
 export function launchBindings(record:RetainedSite,site:Site,source:LedgerSources,legacy:SiteBootstrap,io:LaunchIO,
@@ -63,25 +70,24 @@ export function launchBindings(record:RetainedSite,site:Site,source:LedgerSource
   }
   async function settled(root:Root){
     const head=await record.current();
+    requireSite(head.firstApply===null && !head.applyIntent && !head.progress.converted,'restore-after-apply');
     requireSite(root.intent.step==='restore' && !root.result && root.intent.target===site.machine && root.generation===generation &&
       head.roots.some(r=>same(r,root)) && changedTrialSites(head).includes(site.machine) && head.events.some(e=>e.kind==='revoke-permits'),'settlement-missing');
     const saved=readMigrationRoster(head,site),scope=await recoveryRoster(head,site,saved.roster.sessions,observeProcesses);
     requireSite(settledChildren(head),'settlement-missing');
     const marker=privateBytes(artifactPath(site,run,saved.pause.action,'act','stop-revoked.json'),4096);
-    requireSite(marker.equals(encode({run,machine:site.machine,generation,specSha256:head.specSha256})) && await io.syncRevoked(head),'revocation-missing');
+    requireSite(marker.equals(encode({run,machine:site.machine,generation,specSha256:head.specSha256})) && restoreSyncRevoked(record),'revocation-missing');
     return {...saved,scope};
   }
   function grant(root:Root,step:Request['step'],session?:string){
-    const all=record.document<SiteLaunchGrant[]>('launches');
-    const matches=all.filter(g=>g.root===root.intent.action && g.request.step===step && g.request.session===session);
-    requireSite(matches.length===1,'launch-grant');
-    const g=matches[0],q=parseRequest(encode(g.request));
-    const reserved=lstatSync(dirname(dirname(artifactPath(site,run,q.action,'act','request.json'))),{throwIfNoEntry:false});
-    requireSite(q.role==='act' && q.target===site.machine && q.run===run && q.parent===run && q.verb===step &&
-      q.revision>=root.revision && (q.revision===state.revision || q.revision<state.revision && !!reserved) &&
-      q.intentAt>=root.intentAt && q.intentAt<=Date.now() && q.specSha256===state.specSha256 && q.workerSha256===root.worker &&
-      q.inputsSha256===sha(encode(g.inputs)) && all.filter(row=>row.request.action===q.action).length===1,'launch-grant');
-    return {...g,request:q};
+    return recoveryGrant(record,root,step,session);
+  }
+  function checkReply(q:Request,inputs:unknown){
+    if(q.step!=='restart')return;
+    const parsed=parseRestartInputs(inputs),index=parsed.sessions.findIndex(s=>s.home.sessionId===q.session);
+    const rows=recoveryJournal(site,q,parsed).read(q.action);
+    const launch=parseLaunchEvidence(strictFleetJson(privateBytes(artifactPath(site,q.run,q.action,'act',`launch-${index}.json`),1048576)));
+    requireSite(launch.session===q.session && launch.action===q.action && rows.length===3 && rows[2].result.terminalId===launch.terminal.new,'launch-journal');
   }
   async function existing(q:Request,inputs:unknown):Promise<boolean>{
     const dir=dirname(dirname(artifactPath(site,run,q.action,'act','request.json')));
@@ -98,6 +104,7 @@ export function launchBindings(record:RetainedSite,site:Site,source:LedgerSource
         {primary:Artifact;artifacts:Artifact[];owner:{pid:number;birth:string};boot:string};
       requireSite(receipt.outcome==='success' && result.boot===await localBootId() && same(result.owner,started) &&
         same(successReceipt(site,q,{...result.primary,artifacts:result.artifacts},result.boot),receipt),'launch-unsettled');
+      checkReply(q,inputs);
       return true;
     } catch {throw Error(`launch-unsettled:${q.session??q.step}`);}
   }
@@ -115,11 +122,10 @@ export function launchBindings(record:RetainedSite,site:Site,source:LedgerSource
     return value;
   }
   async function health(){
-    const status=await io.health(site,run),boot=await localBootId(),view=sameJobs(snapshot.jobs,await jobs());
-    const peers=record.document<string[]>('health');
-    requireSite(status && status.machine===site.machine && status.run===run && status.boot===boot && status.backlog===0 &&
-      same([...status.connected].sort(),[...peers].sort()) && !view.drift && !view.pending.length,'health-mismatch');
-    await legacy.installed();
+    const boot=await localBootId(),status=await legacy.health(),view=sameJobs(snapshot.jobs,await jobs());
+    const peers=site.role==='hub'?approved.machines.filter(machine=>machine!==site.machine):[];
+    requireSite(boot && status.machine===site.machine && status.backlog===0 && same([...status.connected].sort(),peers.sort()) &&
+      !view.drift && !view.pending.length && (await legacy.installed()).boot===boot,'health-mismatch');
     return {ok:true as const};
   }
   const actor:TrialActorIO={
@@ -132,22 +138,25 @@ export function launchBindings(record:RetainedSite,site:Site,source:LedgerSource
       }
       const build=snapshot.activeBuild.split('\n');
       requireSite(build.length===2,'build-mismatch');
-      const closed=q.step==='resume'?g.closed:actorRef(grant(root,'resume').request,'closed-pause.json');
+      const closed=q.step==='resume'?undefined:actorRef(grant(root,'resume').request,'closed-pause.json');
       const successors=q.step==='finish'?saved.scope.stopped.map((s,index)=>{
         const restart=grant(root,'restart',s.home.sessionId),inputs=parseRestartInputs(restart.inputs);
         requireSite(same(inputs.sessions,saved.scope.stopped) && same(inputs.census,stoppedCensus(state,site,s).ref),'restart-census-mismatch');
         return {run,generation,pi:inputs.pi.path,launch:actorRef(restart.request,`launch-${index}.json`),
-          previousBrokers:saved.writers.brokers.map(({pid,birth})=>({pid,birth})),brokerSha256:record.document<string>('broker-sha256')};
+          previousBrokers:saved.writers.brokers.map(({pid,birth})=>({pid,birth})),...recoveryBroker(record)};
       }):[];
       return {request:g.request,pin:{build:[build[0],build[1]],treeSha256:approved.cut.old[site.machine]},plan:{generation,route:source.route,
         pause:saved.pause,external:saved.inputs.external,journal,sessions:saved.roster.sessions,successors,...(closed?{closed}:{})}};
     },installed:()=>legacy.installed(),health,
     async settle(){
       const head=await record.current();
-      requireSite(settledChildren(head) && head.events.some(e=>e.kind==='revoke-permits') && await io.syncRevoked(head),'settlement-missing');
+      requireSite(settledChildren(head) && head.events.some(e=>e.kind==='revoke-permits') && restoreSyncRevoked(record),'settlement-missing');
       return {ok:true};
     },
-    restart:{...io.restart,async migration(target,q,preparing){
+    restart:{...io.restart,async exact(target,inputs,q){
+      requireSite(same(target,site),'launch-mismatch');
+      return {...await io.restart.exact(site,inputs,q),journal:recoveryJournal(site,q,inputs)};
+    },async migration(target,q,preparing){
       const root=state.roots.find(row=>row.intent.step==='restore' && row.intent.target===site.machine && !row.result);
       requireSite(root && same(target,site) && same(grant(root,'restart',q.session).request,q),'restart-grant');
       await settled(root);
@@ -185,10 +194,10 @@ export function launchBindings(record:RetainedSite,site:Site,source:LedgerSource
     },
   };
   return {actor,async settle(_,root){
-    await settled(root);
-    const grants=record.document<SiteLaunchGrant[]>('launches').filter(g=>g.root===root.intent.action);
-    for(const entry of grants){
-      const g=grant(root,entry.request.step,entry.request.session);
+    const {scope}=await settled(root);
+    const steps:Pick<Request,'step'|'session'>[]=[{step:'resume'},...scope.stopped.map(row=>({step:'restart' as const,session:row.home.sessionId})),{step:'finish'}];
+    for(const {step,session} of steps){
+      const g=grant(root,step,session);
       await existing(g.request,g.inputs);
     }
     const a=await readAdmission(site.root);
@@ -226,6 +235,11 @@ export function launchBindings(record:RetainedSite,site:Site,source:LedgerSource
     try {
       if(q.step==='resume' && !Object.hasOwn(inputs as object,'prior')){
         const {recovery,inputs:{proof,external}}=saved;
+        if(site.role==='hub' && snapshot.installed?.legacy){
+          const stage=saved.inputs.stage.from;
+          const tree=strictFleetJson(privateBytes(artifactPath(site,run,stage.action,'act','prior-tree.json'),1048576)) as LegacyMacTree;
+          await restoreMacPointer(record,tree);
+        }
         async function authorize(){
           requireSite(same(grant(root,q.step,q.session).request,q),'launch-mismatch');
           const current=await settled(root);
@@ -235,7 +249,14 @@ export function launchBindings(record:RetainedSite,site:Site,source:LedgerSource
           const {from}=recovery.journal;
           const checkpoint=localCheckpoint(site,from,generation);
           requireSite(same(await checkpoint.checkpoint(),recovery.fence),'pause-hold-fence');
-          inertNotice(run);
+          verifyInertTemplate(run,record.manifest,record.approval.manifestSha256,installedBytes(join(record.stage,inertTemplatePath)));
+          if(!lstatSync(artifactPath(site,run,from.action,from.slot,'inhibit.json'),{throwIfNoEntry:false})){
+            // A failed pause has no stop grant. Finish only its journaled prefix
+            // under this verified pre-latch restore before touching the shim.
+            const resumed=await inhibitLedger(site,external,source.route,from);
+            requireMigrationRestarters(resumed.check);
+            requireSite(same(resumed.journal,recovery.journal),'pause-hold-journal');
+          }
           requireMigrationRestarters(await checkLedgerInhibition(site,external,recovery.journal,source.route,reserveObservation(site,from)));
           requireSite(same(await checkpoint.checkpoint(),recovery.fence),'pause-hold-fence');
         }
@@ -257,6 +278,7 @@ export function launchBindings(record:RetainedSite,site:Site,source:LedgerSource
       if(saved.recovery)requireSite(loader.sha256===snapshot.loaderSha256,'pause-hold-shim');
       else requireSite(loader.sha256===approvedWrapper(record.stage,record.manifest,record.approval.manifestSha256).sha256,'wrapper-mismatch');
       const result=await execute(q);
+      checkReply(q,inputs);
       if(q.step==='resume'){
         await health();
         const a=await readAdmission(site.root);

@@ -140,21 +140,21 @@ it('restores a held shim to its exact original bytes and replays its chained rec
   await expect(recover!(site,at,journal,original,hold,async()=>{})).rejects.toThrow('legacy-shim-unverified');
 });
 
-it("second loader or unguarded prompt refuses before maintenance", () => {
+it("second loader or incomplete discovery refuses before maintenance", () => {
   const {root,site,shim} = fixture();
   const second = join(root,"agent","extensions","other.ts");
   writeFileSync(second,oldBytes,{mode:0o600});
   const evidence:LoaderEvidence = {
     routes:[{kind:"implicit",complete:true,paths:[shim]}, {kind:"explicit",complete:true,paths:[]},
       {kind:"package",complete:true,paths:[]}, {kind:"recovery",complete:true,paths:[]}],
-    active:[shim],blocked:{input:true,automatic:true,reload:true},
+    active:[shim],
   };
   const valid = assertLegacyLoaderEvidence(evidence);
   expect(valid.path).toBe(shim);
   const attempts = [
     {...evidence,routes:evidence.routes.map(row => row.kind === "explicit" ? {...row,paths:[second]} : row)},
     {...evidence,routes:evidence.routes.map(row => row.kind === "explicit" ? {...row,paths:[join(root,"missing.ts")]} : row)},
-    {...evidence,blocked:{...evidence.blocked,input:false}},
+    {...evidence,active:[]},
     {...evidence,routes:evidence.routes.map(row => row.kind === "recovery" ? {...row,complete:false} : row)},
   ];
   let maintenance = 0;
@@ -245,13 +245,13 @@ it("readiness exercises the real format-2 collector and inspector on a disposabl
     inspectedSha256:createHash("sha256").update(canonicalScopedJson(badBundle)).digest("hex"),candidate:f.workFiles[0],machine:f.sources[0].machine})).rejects.toThrow();
 });
 
-it("synthetic hooks require bound proof before fencing and hold without a restore wrapper", async () => {
+it("preflight needs no pause receipts and fencing still needs a fresh proof", async () => {
   const {root,site,shim} = fixture(), rev = "b".repeat(40), tree = "1".repeat(64), helper = "4".repeat(64), zero = "0".repeat(64);
   const marker = `SPIDER_BUILD_ID=bbbbbbb@2026-01-01T00:00:00.000Z v0.1.0\nSPIDER_BUILD_COMMIT=${rev}`;
   const approved = {revision:rev,tree,marker,bundle:"2".repeat(64),executable:"3".repeat(64),helper};
   const build:LegacyBuildEvidence = {machine:site.machine,approved,installed:{revision:rev,tree,marker,bundle:approved.bundle,helper},sessions:[],census:{complete:true,unknown:0,owners:[]}};
   const loaders:LoaderEvidence = {routes:[{kind:"implicit",complete:true,paths:[shim]},{kind:"explicit",complete:true,paths:[]},
-    {kind:"package",complete:true,paths:[]},{kind:"recovery",complete:true,paths:[]}],active:[shim],blocked:{input:true,automatic:true,reload:true}};
+    {kind:"package",complete:true,paths:[]},{kind:"recovery",complete:true,paths:[]}],active:[shim]};
   const release = {archiveSha256:"5".repeat(64),releaseSha256:"6".repeat(64),build:"new",pi:"1.6.0",lockSha256:"7".repeat(64),readyAt:1,schema:15};
   const cut = {id:"ledger-v15" as const,mode:"trial" as const,attempt:run,approval:"8".repeat(64),scope:"9".repeat(64),release:release.releaseSha256,
     old:{[site.machine]:tree},helperManifestSha256:'a'.repeat(64),helper:helperPins([site.machine],helper),policy:"a".repeat(64),window:{start:0,end:100},environment:"isolated" as const};
@@ -265,7 +265,7 @@ it("synthetic hooks require bound proof before fencing and hold without a restor
   const reserve = {backupA:10,backupB:10,validation:10,staging:10,collector:10,migration:10};
   let inputs:unknown = {};
   const p:LegacyPorts = {cut,async inventory() {throw Error('catalog-before-stop');},
-    async active() {return {revision:rev,build:marker,tree,loaders:[shim]};},async blocked() {return {ok:true};},async verifyStage(_site,q) {expect(q.action).toBe(stageRequest.action);return stage;},
+    async active() {return {revision:rev,build:marker,tree,loaders:[shim]};},async verifyStage(_site,q) {expect(q.action).toBe(stageRequest.action);return stage;},
     async probe() {return {scope:cut.scope,policy:cut.policy,build,loaders,space:[{device:"one",free:100,safety:5,reserve}],reservations:[{device:"one",bytes:65,verified:true}],
       oldSchema:14,newSchema:15,stageRequest,stage,readiness:{name:"receipt.json",bytes:123,sha256:"e".repeat(64)},
       wrapper:{approved:"a".repeat(64),observed:"a".repeat(64)}};},
@@ -275,7 +275,7 @@ it("synthetic hooks require bound proof before fencing and hold without a restor
   const good = await p.probe!(site,release,at);
   const refusals:LegacyPorts[] = [
     {...p,probe:undefined},
-    {...p,async blocked() {return {ok:false,reason:"input"};}},
+    {...p,async probe() {return {...good,loaders:{...loaders,active:[]}};}},
     {...p,async active() {return {revision:rev,build:marker.replace("2026-01-01","2026-01-02"),tree,loaders:[shim]};}},
     {...p,async probe() {return {...good,oldSchema:15};}},
     {...p,async probe() {return {...good,wrapper:{...good.wrapper,observed:"f".repeat(64)}};}},

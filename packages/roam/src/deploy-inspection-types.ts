@@ -8,8 +8,8 @@ import type { PlatformIndex } from "./deploy-platform-types";
 export type SiteReadiness = {
   machine:MachineId;specSha256:string;workerSha256:string;settingsSha256:string;authoritySha256:string;scopeSha256:string;
   at:number;revision:number;stage:{at:number;expiresAt:number;digest:string}|null;homes:readonly Home[];busy:Roster["busy"];
-  compatible:boolean;reason?:"node-unavailable";reserved:boolean;inhibited:boolean;routerHandoff:boolean;reloadDrain:boolean;
-};
+  compatible:boolean;reason?:"node-unavailable";reserved:boolean;
+} & ({loaderCapability:string} | {inhibited:boolean;routerHandoff:boolean;reloadDrain:boolean});
 /** Inputs are pinned by the original grant. Never accept a remote package path or command. */
 export type PreflightInputs = {
   activeCli:string; archivePath:string; activeSha256:string; pi:string; loader:string; loaderSha256:string;

@@ -1,3 +1,4 @@
+import { readPinnedHealth, checkPinnedChanges, readPinnedReadiness, readPinnedStatuses, readPinnedStreams, checkPinnedCohort, checkPinnedHandler, runPinnedSync } from "../deploy-sync-process";
 import {provisionSyncHelper} from '../deploy-sync-provision';
 import Database from "better-sqlite3";
 import { getLoadablePath } from "sqlite-vec";
@@ -58,6 +59,11 @@ function sourceFixture(schema = 14, fail = false, mode: "normal" | "empty" | "ma
   writeFileSync(join(source, "packages/db-core/src/index.ts"), `export const SCHEMA_VERSION = ${schema};\n${lazy ? "export { openFake } from './db';" : ""}`);
   if (lazy) writeFileSync(join(source, "packages/db-core/src/db.ts"), `import {createRequire} from 'node:module'; const r=createRequire(import.meta.url); export function openFake(){return r('sqlite-vec');}\n`);
   writeFileSync(join(source, "packages/db-core/package.json"), '{"name":"@spider/db-core","type":"module","exports":"./src/index.ts"}');
+  writeFileSync(join(source, "packages/roam/src/local-diagnostics.ts"), `
+    import {readFileSync} from 'node:fs';
+    import {join} from 'node:path';
+    export function runLocalStatus({root}) { return JSON.parse(readFileSync(join(root,'health.json'),'utf8')); }
+  `);
   writeFileSync(join(source, "packages/roam/src/local-identity.ts"), `
     import {readFileSync} from 'node:fs'; import {join} from 'node:path';
     export function readLocalRoamIdentity(root) {
@@ -614,5 +620,106 @@ it('provisions the shared helper with the installed policy, not a bundled native
   const result=spawnSync(nodePath,['--input-type=module','-e',script],{input:JSON.stringify(local),
     env:{},encoding:'utf8',timeout:10000});
   expect(result.status,result.stderr).toBe(0);expect(result.stdout).toBe('function');
+  const store=join(root,'stream.db'),db=new Database(store);
+  const cached={machineId:PEER,observedAt:101,connected:true,lastSyncAt:115,failure:null,
+    cursors:[{storeKey:'global',stream:PEER,through:0}]};
+  const localValue=(observation:unknown)=>`spider-local:sync-peer:${JSON.stringify([PEER,{observation}])}`;
+  try {
+    db.exec(`PRAGMA user_version=14;
+      CREATE TABLE roam_meta(id INTEGER, machine_id TEXT, stream_id TEXT, store_key TEXT);
+      CREATE TABLE roam_cursors(peer_machine TEXT,peer_stream TEXT,last_seq INTEGER);
+      CREATE TABLE roam_changes(seq INTEGER);
+      CREATE TABLE roam_receipts(peer_machine TEXT,peer_stream TEXT,after_seq INTEGER,batch_id TEXT);`);
+    db.prepare('INSERT INTO roam_meta VALUES (1,?,?,?)').run(HUB,PEER,'global');
+    db.prepare('INSERT INTO roam_cursors VALUES (?,?,?)').run(PEER,HUB,0);
+    db.prepare('INSERT INTO roam_cursors VALUES (?,?,?)').run('',localValue(cached),0);
+    db.prepare('INSERT INTO roam_cursors VALUES (?,?,?)').run('','spider-local:other:["private",42]',0);
+  } finally {db.close();}
+  chmodSync(store,0o600);
+  const before=readFileSync(store);
+  const child=()=>readPinnedStreams(local,[store]);
+  const cursors=[{sender:PEER,stream:HUB,through:0}];
+  const empty=createHash('sha256').update('[]').digest('hex');
+  expect(child()).toEqual([{key:'global',stream:PEER,head:0,cursors,changes:[],receipts:[],digests:{
+    changesSha256:empty,receiptsSha256:empty,originsSha256:empty,historySha256:expect.stringMatching(/^[0-9a-f]{64}$/),
+    cursorsSha256:createHash('sha256').update(JSON.stringify(cursors)).digest('hex'),
+  }}]);
+  const status=()=>readPinnedStatuses(local,[store],[{machine:PEER,startedAt:100,finishedAt:120,code:0,reason:'complete'}]);
+  expect(status()).toEqual([{machine:PEER,lastSyncAt:115,connected:true,backlog:0,observedAt:expect.any(Number)}]);
+  expect(readFileSync(store)).toEqual(before);
+  const change=(sql:string,...values:unknown[])=>{const copy=new Database(store);try{copy.prepare(sql).run(...values);}finally{copy.close();}};
+  const other=join(root,'after.db');writeFileSync(other,before,{mode:0o600});
+  const changes=()=>checkPinnedChanges(local,[{before:store,after:other}]);
+  expect(changes()).toEqual(expect.stringMatching(/^[a-f0-9]{64}$/));
+  const altered=new Database(other);altered.exec('CREATE TABLE unauthorized (id TEXT)');altered.close();
+  expect(changes).toThrow('sync-changes-unverified');
+  const journal=join(root,'private-journal.db'),operations=new Database(journal);
+  operations.exec(`CREATE TABLE roam_operations(operation_id TEXT,kind TEXT,result_json TEXT,completed_at INTEGER);
+    CREATE TABLE roam_operation_actions(operation_id TEXT,result_json TEXT);
+    CREATE TABLE freeze_journal(state TEXT);`);
+  chmodSync(journal,0o600);
+  const ready=()=>readPinnedReadiness(local,[store],journal);
+  try {
+    expect(ready()).toEqual({keys:['global'],pending:{map:0,operation:0,move:0}});
+    change('INSERT INTO roam_cursors VALUES (?,?,?)','','spider-local:mapping-intent:["a",{}]',0);
+    operations.exec(`INSERT INTO roam_operations VALUES ('x','move',NULL,NULL);INSERT INTO freeze_journal VALUES ('frozen')`);
+    expect(ready()).toEqual({keys:['global'],pending:{map:1,operation:1,move:2}});
+    operations.exec('DROP TABLE roam_operations');expect(ready).toThrow();
+  } finally {operations.close();}
+  change('INSERT INTO roam_changes VALUES (?)',1);
+  expect(status()[0].backlog).toBe(1);
+  for(const row of [{...cached,observedAt:90},{...cached,connected:false},{...cached,lastSyncAt:130},{...cached,cursors:[]},
+    {...cached,cursors:[...cached.cursors,...cached.cursors]},{...cached,cursors:[{...cached.cursors[0],through:2}]}]){
+    change("UPDATE roam_cursors SET peer_stream=? WHERE peer_machine='' AND peer_stream LIKE 'spider-local:sync-peer:%'",localValue(row));
+    expect(status).toThrow('delivery-reader-failed');
+  }
+  change('INSERT INTO roam_cursors VALUES (?,?,?)','','not-local',0);
+  expect(child).toThrow('delivery-reader-failed');
+  writeFileSync(`${store}-wal`,'unsettled',{mode:0o600});
+  expect(child).toThrow();
+  unlinkSync(`${store}-wal`);
   writeFileSync(loader,'changed');expect(provision).toThrow('sync-helper');
+  expect(child).toThrow();
+});
+
+
+it('the pinned sync child rechecks the cohort before its single scoped write',async()=>{
+  const {source,root,out,revision}=sourceFixture(14,false,'normal',[PEER],true);
+  const {catalog,journal}=cohortFiles(root);
+  const grant={file:out,sha256:await buildFixture(source,out,revision),options:runtimeOptions(out)};
+  const config=join(root,'roam/config.json'),original=readFileSync(config);
+  const evidence={root,catalog,journal,configSha256:createHash('sha256').update(original).digest('hex')};
+  const output=join(root,'sync-result.json');
+  const requests=()=>JSON.parse(readFileSync(join(root,'peer.json'),'utf8')).requests;
+  checkPinnedHandler(grant,journal);
+  expect(checkPinnedCohort(grant,evidence)).toBe(evidence.configSha256);
+  writeFileSync(config,Buffer.concat([original,Buffer.from(' ')]));
+  expect(()=>runPinnedSync(grant,evidence,output)).toThrow();
+  expect(existsSync(output)).toBe(false);
+  expect(requests()).toBe(0);
+  writeFileSync(config,original);
+  const rows=runPinnedSync(grant,evidence,output);
+  expect(rows).toEqual([expect.objectContaining({machine:PEER,code:0})]);
+  expect(JSON.parse(readFileSync(output,'utf8'))).toEqual(rows);
+  expect(()=>runPinnedSync(grant,evidence,output)).toThrow();
+  expect(requests()).toBe(1);
+  expect(JSON.parse(readFileSync(join(root,'events.json'),'utf8'))).toMatchObject({opened:1,drained:1,closed:1});
+});
+
+it('reopens v14 health without starting the runtime or accepting stale or incomplete peers',async()=>{
+  const {source,root,out,revision}=sourceFixture(14,false,'normal',[PEER],true);
+  cohortFiles(root);
+  const grant={file:out,sha256:await buildFixture(source,out,revision),options:runtimeOptions(out)};
+  const now=Date.now(),peer={machineId:PEER,lastSyncAt:now,observationAgeMs:1,connected:true,failure:null,backlog:0};
+  const status={enabled:true,cached:true,available:true,complete:true,homeConflicts:[],diagnostics:[],peers:[peer]};
+  const read=(sample:unknown)=>{
+    writeFileSync(join(root,'health.json'),JSON.stringify(sample),{mode:0o600});
+    return readPinnedHealth(grant,root,HUB);
+  };
+  expect(read(status)).toEqual({machine:HUB,connected:[PEER],backlog:0});
+  for(const change of [{connected:false},{backlog:1},{backlog:null},{observationAgeMs:120001},{lastSyncAt:null},{machineId:HUB}])
+    expect(()=>read({...status,peers:[{...peer,...change}]})).toThrow();
+  for(const change of [{complete:false},{peers:[]},{peers:[peer,peer]},{diagnostics:[{severity:'block'}]}])
+    expect(()=>read({...status,...change})).toThrow();
+  expect(JSON.parse(readFileSync(join(root,'events.json'),'utf8')).opened).toBe(0);
 });

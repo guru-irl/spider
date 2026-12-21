@@ -10,5 +10,6 @@ export type SiteBootstrap={
   installed():Promise<{boot:string;observed:Awaited<ReturnType<typeof inspectLegacyInstall>>;publication:'not-started'}>;
   readiness():Promise<SiteReadiness>;
   provision():Promise<import('./deploy-sync-provision').SyncGrant>;
+  health():Promise<ReturnType<typeof import('./deploy-sync-process').readPinnedHealth>>;
   arm(q:Request,grant:Pick<WrapperGrant,'capability'|'journal'|'authorize'>):ReturnType<ReturnType<typeof legacyHooks>['restoreShim']>;
 };

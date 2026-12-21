@@ -53,6 +53,11 @@ function fixture(kind: "normal" | "raw" | "workspace" | "dynamic" | "external" =
     writeFileSync(join(source, "packages/db-core/package.json"), '{"name":"@spider/db-core","type":"module","exports":"./src/index.ts"}\n');
     writeFileSync(join(source, "packages/db-core/src/alternate.ts"), "export const SCHEMA_VERSION = 15;\n");
   }
+  writeFileSync(join(source, "packages/roam/src/local-diagnostics.ts"), `
+    import {readFileSync} from 'node:fs';
+    import {join} from 'node:path';
+    export function runLocalStatus({root}) { return JSON.parse(readFileSync(join(root,'health.json'),'utf8')); }
+  `);
   writeFileSync(join(source, "packages/roam/src/local-identity.ts"), "export function readLocalRoamIdentity() {}\n");
   writeFileSync(join(source, "packages/roam/src/provision-input.ts"), "export function parseEnrollmentReservation() {}\n");
   setup?.(source);

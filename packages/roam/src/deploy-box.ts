@@ -148,8 +148,10 @@ export async function readPublicationMaterials(site: Site, q: Request, raw: Inst
     return bytes;
   };
   const priorBytes = read(inputs.priorTree, 4 * 1024 * 1024), priorTree = strictFleetJson(priorBytes);
-  if (!object(priorTree) || !keys(priorTree, ["version", "entries"]) || priorTree.version !== 1 ||
-      !Array.isArray(priorTree.entries) || !priorBytes.equals(bytesOf(priorTree))) throw Error("evidence-conflict");
+  if (!object(priorTree) || !Array.isArray(priorTree.entries) || !priorBytes.equals(bytesOf(priorTree)) ||
+      !(priorTree.version === 1 && keys(priorTree, ["version", "entries"]) ||
+        priorTree.version === 14 && inputs.strictness==='migration' && (site.role==='hub' ? inputs.before.pointer===null : inputs.before.pointer!==null) &&
+        keys(priorTree,['version','entries','packageDir','identity']) && typeof priorTree.packageDir==='string' && absolutePath(priorTree.packageDir))) throw Error("evidence-conflict");
   const rosterBytes = read(inputs.roster, 1024 * 1024), roster = strictFleetJson(rosterBytes);
   if (!object(roster) || !Array.isArray(roster.jobs) || roster.jobs.length > 64 || !rosterBytes.equals(bytesOf(roster))) throw Error("evidence-conflict");
   const labels = new Set<string>();

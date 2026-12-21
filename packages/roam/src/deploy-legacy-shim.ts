@@ -1,3 +1,4 @@
+import type { FleetSpec, TargetState } from "./fleet-record";
 import { createHash, randomBytes } from "node:crypto";
 import { closeSync, constants, fchmodSync, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
@@ -28,6 +29,24 @@ export function inertNotice(run:string):Buffer {
   // Pin the notice exercised by the fresh-load and reload tests, apart from its validated run ID.
   check(hash(Buffer.from(bytes.toString().replace(run, ""))) === "741467c7566d843321a8dde3f6a249c6bb11e80e0c21c7cc112c127d5c6633c8");
   return bytes;
+}
+export const inertTemplatePath = "scripts/release/legacy-inert.mjs";
+
+/** The approval signs the template before the per-attempt run ID is assigned. */
+export function verifyInertTemplate(run:string,manifest:Buffer,manifestSha256:string,bytes:Buffer|undefined):string {
+  if (!bytes) throw Error("trial-inert-shim-missing");
+  if (hash(manifest)!==manifestSha256) throw Error("trial-inert-shim-invalid");
+  const entries=(strictFleetJson(manifest) as {entries:{path:string;sha256:string;size:number}[]}).entries;
+  const rows=entries.filter(e=>e.path===inertTemplatePath);
+  const notice=inertNotice(run);
+  if (rows.length!==1 || rows[0].sha256!==hash(bytes) || rows[0].size!==bytes.length ||
+      !bytes.equals(Buffer.from(notice.toString().replace(run,"__SPIDER_DEPLOY_RUN__")))) throw Error("trial-inert-shim-invalid");
+  return hash(notice);
+}
+/** A capability authorizes only a fresh preflight, stage or pause, never a stop. */
+export function beforeLoaderFence(spec:FleetSpec,target:TargetState,digest:string):boolean {
+  return spec.version===3 && spec.cut.attempt===spec.run && digest===hash(inertNotice(spec.run)) &&
+    target.history.every(e=>e.intent.step==="preflight" || e.intent.step==="stage" || e.intent.step==="pause" && !e.result);
 }
 export function captureLegacyShim(path:string):ShimSnapshot {
   check(isAbsolute(path) && resolve(path) === path && realpathSync(path) === path);

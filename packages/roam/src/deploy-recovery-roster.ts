@@ -36,10 +36,7 @@ export function requireSettledStops(state:MigrationState,machine?:Site['machine'
   }
 }
 
-/** Never infer a successful stop from an absent process. Only journaled success
- * authorizes a restart; all other settled rows must still have their old owner. */
-export async function recoveryRoster(state:MigrationState,site:Site,sessions:readonly Session[],
-  observe:(site:Site,rows:readonly Session[])=>Promise<ProcessSnapshot>):Promise<{stopped:Session[];unchanged:Session[]}> {
+export function recoveryRows(state:MigrationState,site:Site,sessions:readonly Session[]):{stopped:Session[];unchanged:Session[]}{
   requireMigrationMode(state,state.spec.cut.mode);
   if (state.spec.cut.mode==='apply') requireApplyUnlatched(state);
   const target=state.targets.find(t=>t.target===site.machine), homes=state.spec.homes.filter(h=>h.machine===site.machine);
@@ -55,6 +52,14 @@ export async function recoveryRoster(state:MigrationState,site:Site,sessions:rea
   }
   if (target.history.some(e=>e.intent.step==='stop' && !sessions.some(s=>s.home.sessionId===e.intent.session)))
     throw Error('recovery-roster-mismatch');
+  return {stopped,unchanged};
+}
+
+/** Never infer a successful stop from an absent process. Only journaled success
+ * authorizes a restart; all other settled rows must still have their old owner. */
+export async function recoveryRoster(state:MigrationState,site:Site,sessions:readonly Session[],
+  observe:(site:Site,rows:readonly Session[])=>Promise<ProcessSnapshot>):Promise<{stopped:Session[];unchanged:Session[]}> {
+  const {stopped,unchanged}=recoveryRows(state,site,sessions);
   if (!unchanged.length) return {stopped,unchanged};
   let snapshot:ProcessSnapshot;
   try { snapshot=await observe(site,unchanged); }

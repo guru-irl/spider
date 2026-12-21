@@ -1,14 +1,16 @@
 import {confirmedPauseHold} from './deploy-pause-hold';
 import {checkNativePolicy} from './deploy-native-policy';
 import {observeRestarterPolicy} from './deploy-policy-observe';
-import {checkRestarters} from './deploy-restarter-policy';
+import {checkMacSwitch} from './deploy-mac-switch';
+import {trialSuccessors} from './deploy-ledger-trial';
+import {checkRestarters,successorRestarters} from './deploy-restarter-policy';
 import {captureWriters} from './deploy-writer-enrollment';
 import {withStartedWorker} from './deploy-started-worker';
 import { inertNotice } from "./deploy-legacy-shim";
 import { withProcessLock, writePrivateJson } from '@spider/herdr/sessions/registry';
 import { privateDirectory } from './fleet-observe';
 import { validMigrationSpec, type MigrationLog, type MigrationSpec } from './fleet-migration';
-import { deliveryLimit, trialLimit, trialNonce, trialAction, trialArgv, parseTrialInput, parseTrialOutput, parseTrialRequest, isTrialHead,
+import { deliveryLimit, trialLimit, trialNonce, trialAction, trialArgv, parseTrialInput, parseTrialResponse, brokerHold, parseTrialRequest, isTrialHead,
   type TrialHead, type TrialInputs, type TrialOutputs, type TrialHandlers, type TrialVerb, type TrialRequest, type Stage } from './deploy-wire';
 import { withApplyStopWorker, withTrialWorker, type ApplyStopWorker, type TrialGrant } from "./deploy-trial-worker";
 import { spawn } from "node:child_process";
@@ -258,6 +260,7 @@ async function runSnapshotJob(site:Site,args:readonly string[],stdin:Buffer,io:I
   try {
     const policyBytes=Buffer.from(q.policy,'utf8'),policy=parseDeployPolicy(policyBytes),section=policy.machines[q.target];
     if (!section || section.nodePath!==q.stage.node.path) throw Error('snapshot-policy');
+    if(site.role==='hub' && section.legacy){collecting='snapshot-mac-switch';checkMacSwitch(site,section.macSwitch);}
     collecting='snapshot-capture';
     const captured=await captureSnapshot(site,q,boot);
     collecting='snapshot-roots';
@@ -270,13 +273,14 @@ async function runSnapshotJob(site:Site,args:readonly string[],stdin:Buffer,io:I
       (argv,timeout)=>manager.run(argv,undefined,timeout),manager.directory,q.run);
     if (!matchManagerInventory(section.managers,managerInventory) || await proveCoreDirectory(route,core)!==directory) throw Error('snapshot-managers');
     collecting='snapshot-restarters';
-    const restarters=section.restarters;
+    const restarters=q.trial?successorRestarters(section.restarters,
+      trialSuccessors(site.root,q.trial,site.machine,q.policySha256)):section.restarters;
     checkRestarters(restarters,await observeRestarterPolicy(site,manager,managerInventory));
     collecting='snapshot-installed';
     const observed=await observeInstalled(site,{node:q.stage.node.path,nodeSha256:q.stage.node.sha256,activeCli:captured.activeCli,activeSha256:captured.activeSha256},
       pinnedNodeVersionRunner(q.stage.node.sha256),captured.loaderSha256===hash(inertNotice(q.run))?{mode:"inert",run:q.run}:{mode:"active"});
     collecting='snapshot-native';
-    checkNativePolicy(section.native,observed.pin.packageDir,section.platform,section.arch,site.machine);
+    checkNativePolicy(section.native,observed.pin.legacy?.nativeRoot??observed.pin.packageDir,section.platform,section.arch,site.machine);
     collecting='snapshot-shim';
     const shim=await observeShimMode(site,observed.pin,captured.loader,section.shim,q.run);
     collecting='snapshot-writer';
@@ -419,11 +423,16 @@ async function runControlJob(site:Site,args:readonly string[],stdin:Buffer,io:IO
         return {revoked:true};
       }
       const handler=source.handlers[q.verb] as (site:Site,q:TrialRequest,input:TrialInputs[TrialVerb])=>Promise<TrialOutputs[TrialVerb]>;
-      const result=await withStartedWorker(q,q.slot,()=>handler(site,q,input));
+      const result=await withStartedWorker(q,q.slot,()=>handler(site,q,input)).catch(error=>{
+        if((q.verb==='dispatch' || q.verb==='attest') && error instanceof Error && brokerHold(error.message))return {kind:'broker-hold',reason:error.message};
+        if(q.verb==='refresh' && 'kind' in input && input.kind==='cold' && error instanceof Error &&
+          (error.message==='herdr-core-restarted' || error.message==='terminal-drift'))return {kind:'cold-hold',reason:error.message};
+        throw error;
+      });
       requireTrialHead(dir,input.head);
       return result;
     });
-    const data=Buffer.from(canonicalJson(output));parseTrialOutput(q.verb,data);
+    const data=Buffer.from(canonicalJson(output));parseTrialResponse(q.verb,data);
     const artifact={name:'trial-result.json',sha256:hash(data),bytes:data.length};
     publishEvidence(file(artifact.name),data);
     receipt={...base,outcome:'success',effectSha256:artifact.sha256,artifacts:[artifact]};

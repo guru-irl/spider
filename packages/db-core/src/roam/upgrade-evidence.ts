@@ -128,7 +128,12 @@ export function routeRepoRows(files: readonly LegacyInventory[], owners: readonl
   return { groups: impacts.length ? [] : [...groups.values()], impacts };
 }
 
-export function originalChanges(file: LegacyInventory): StoredRecord[] {
+/** The cold sync proof needs only original stream rows, not application data. */
+export type DeliveryHistory = Pick<LegacyInventory, "machine" | "stream" | "scope" | "storeKey" | "head"> & {
+  tables: Record<string, { rows: Record<string, unknown>[] } | null>;
+};
+
+export function originalChanges(file: DeliveryHistory): StoredRecord[] {
   const rows = file.tables.roam_changes?.rows;
   if (!rows || rows.length !== file.head || !isRoamUuid(file.machine) || !isRoamUuid(file.stream) ||
       storeScope(file.storeKey) !== file.scope) throw new Error("Missing legacy stream");
@@ -143,7 +148,7 @@ export function originalChanges(file: LegacyInventory): StoredRecord[] {
 }
 
 type SlotGap = { sender: string; seq: number; reason: "tail" | "receipt" | "skip" | "stream" };
-function receiptMatches(file: LegacyInventory, records: StoredRecord[], receipt: Record<string, unknown>, relay: boolean) {
+function receiptMatches(file: DeliveryHistory, records: StoredRecord[], receipt: Record<string, unknown>, relay: boolean) {
   const { after_seq: after, through_seq: through, batch_id: batchId } = receipt;
   if (!integer(after) || !integer(through) || !text(batchId) || through <= after || through > records.length) return false;
   // Recreate v14 wire bytes, not canonical JSON. Header and record property order matter.
@@ -157,7 +162,7 @@ function receiptMatches(file: LegacyInventory, records: StoredRecord[], receipt:
   return hash.digest("hex") === receipt.sha256;
 }
 
-function direction(from: LegacyInventory, to: LegacyInventory, records: StoredRecord[], destination: StoredRecord[]): SlotGap[] {
+function direction(from: DeliveryHistory, to: DeliveryHistory, records: StoredRecord[], destination: StoredRecord[]): SlotGap[] {
   const sender = from.machine!;
   const matches = (row: Record<string, unknown>) => row.peer_machine === sender && row.peer_stream === from.stream;
   const cursors = to.tables.roam_cursors?.rows.filter(matches);
@@ -184,7 +189,7 @@ function direction(from: LegacyInventory, to: LegacyInventory, records: StoredRe
   return gaps;
 }
 
-export function checkDelivery(a: LegacyInventory, b: LegacyInventory): SlotGap[] {
+export function checkDelivery(a: DeliveryHistory, b: DeliveryHistory): SlotGap[] {
   try {
     if (a.storeKey !== b.storeKey || a.machine === b.machine) throw new Error("Different stores");
     const left = originalChanges(a), right = originalChanges(b);

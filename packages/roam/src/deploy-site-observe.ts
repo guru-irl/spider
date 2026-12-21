@@ -1,3 +1,6 @@
+import {journalDelivery} from './deploy-trial-authority';
+import {recoveryBroker} from './deploy-recovery-grants';
+import {verifySpentReceipt} from './deploy-terminal-record';
 import {restorationPermit} from './deploy-ledger-pause';
 import {managerTransition} from './deploy-manager-transition';
 import {lstatSync} from 'node:fs';
@@ -9,6 +12,7 @@ import {stoppedTranscript} from './deploy-roster';
 import {captureLegacyShim,existingLegacyFence,verifyHeldLegacyRecovery,type ShimSnapshot} from './deploy-legacy-shim';
 import {approvedWrapper} from './deploy-site-wrapper';
 import {observeLedgerWriters,writerIO} from './deploy-ledger-writers';
+import {checkCoreEpoch} from './deploy-inhibit';
 import {observeRestarters,type LedgerSources} from './deploy-ledger-managers';
 import {journalWriterEnrollment,readMigrationRoster} from './deploy-ledger-site-evidence';
 import {recoveryRoster} from './deploy-recovery-roster';
@@ -101,9 +105,10 @@ export function siteObservations(record:RetainedSite,site:Site,basis:PreStopScop
     requireSite(!view.drift && !view.pending.length && boot===await localBootId(),'service-drift');
     const services=prior.roster.jobs.map(({label,active,definitionSha256})=>({label,active,definitionSha256}));
     let delivery:string|null=null;
-    if(state.progress.plan || state.children.some(c=>c.verb==='db:sync' && c.result?.outcome==='success')){
-      const pin=record.document<Pin>('delivery');
-      requireSite(pin.machine===machine && pin.ref.from.run===run && state.children.some(c=>c.verb==='db:sync' && c.result?.outcome==='success'),'delivery-missing');
+    const sync=state.children.find(c=>c.verb==='db:sync' && c.result?.outcome==='success');
+    if(state.progress.plan || sync){
+      requireSite(sync,'delivery-missing');
+      const pin=journalDelivery(state,site,sync.parent);
       readSiteArtifact(site,pin.ref);
       delivery=pin.ref.artifact.sha256;
     }
@@ -158,16 +163,18 @@ export function siteObservations(record:RetainedSite,site:Site,basis:PreStopScop
       requireSite((mode==='roster' || mode==='normal') && index>=0 && q.session===id && bound.permit.action===q.action,'restart-origin');
       const name=`launch-${index}.json`,from={run,action:q.action,slot:'act'};
       const bytes=privateBytes(artifactPath(site,run,q.action,'act',name),1048576),launch=parseLaunchEvidence(strictFleetJson(bytes));
-      const {file,provider,model,thinking}=row,argv=['--session',file,'--provider',provider,'--model',model,'--thinking',thinking];
+      const {file,provider,model,thinking}=row;
       requireSite(launch.action===q.action && launch.session===id && launch.run===run && launch.bound.pid===bound.pid && launch.bound.birth===bound.birth &&
-        launch.bound.boot===boot && launch.terminal.new===owner.terminal && launch.terminal.prior===row.terminal && same(launch.argv.slice(-argv.length),argv),'launch-readback');
+        launch.bound.boot===boot && launch.terminal.new===owner.terminal && launch.terminal.prior===row.terminal && launch.replay && launch.replay.created_ms===owner.createdAt &&
+        launch.replay.launchSha256===stoppedCensus(state,site,row).pin.launchSha256,'launch-readback');
+      verifySpentReceipt(site,run,q.action,id,row.terminal,owner.terminal,launch.replay);
       const common={run,session:id,pid:bound.pid,birth:bound.birth,boot,wrapperSha256:actual.sha256};
       const bindingBytes=encode({...common,generation,action:q.action}),bindingFile=artifactPath(site,run,q.action,'act','binding.json');
       if(!lstatSync(bindingFile,{throwIfNoEntry:false}))publishSitePin(site,from,'binding.json',bindingBytes);
       requireSite(privateBytes(bindingFile,1048576).equals(bindingBytes),'binding-replay-drift');
       const binding={from,artifact:{name:'binding.json',bytes:bindingBytes.length,sha256:sha(bindingBytes)}};
-      const evidence={...common,generation,launch:{from,artifact:{name,bytes:bytes.length,sha256:sha(bytes)}},binding};
-      const data=encode({...base,owner,transcript:pin,beforeLoad:true,summary:'read-only',argv,bound:evidence,
+      const evidence={...common,generation,replay:launch.replay,launch:{from,artifact:{name,bytes:bytes.length,sha256:sha(bytes)}},binding};
+      const data=encode({...base,owner,transcript:pin,beforeLoad:true,summary:'read-only',originalSha256:launch.replay.originalSha256,bound:evidence,
         selection:{...common,file,leaf:pin.leaf,provider,model,thinking,loadedBuild:owner.home.build}});
       const indexFile=artifactPath(site,run,q.action,'act','recovery-pin.json');
       if(lstatSync(indexFile,{throwIfNoEntry:false})){
@@ -197,7 +204,7 @@ export function siteObservations(record:RetainedSite,site:Site,basis:PreStopScop
       return {prior:{pid:prior.pid,birth:prior.birth},current:{pid:current.pid,birth:current.birth}};
     });
     const enrollment=journalWriterEnrollment(record.discovery.roots,record.writers,approved.cut.mode,{owners:recovery,services:restoredServices,
-      brokerSha256:recovery.length?record.document<string>('broker-sha256'):''});
+      ...(recovery.length?recoveryBroker(record):{brokerSha256:''})});
     const io=writerIO(site,async input=>({pins:await enrollment.pins(state,site,input),residents:rows.flatMap(s=>s.kind==='resident'?
       [{session:s.home.sessionId,machine,root:s.cwd,file:s.file}]:[])}),enrollment.roots,basis);
     const census=await observeLedgerWriters(site,rows,basis,io,{busyOwners:new Set(scope.unchanged.map(row=>row.home.sessionId)),preparing});
@@ -205,6 +212,8 @@ export function siteObservations(record:RetainedSite,site:Site,basis:PreStopScop
     const terminals=Object.fromEntries(rows.filter(row=>census.rows.some(r=>r.presence.sessionId===row.home.sessionId)).map(s=>[prior.roster.sessions.find(o=>o.home.sessionId===s.home.sessionId)!.terminal,s.terminal]));
     const current=await observeRestarters(site,run,sources.route,sources.manager,terminals);
     const old=strictFleetJson(readSiteArtifact(site,prior.inputs.external)) as {inventory:RestarterInventory};
+    checkCoreEpoch(old.inventory.core,current.inventory.core);
+    const replayed=new Set(adopted.map(s=>s.home.sessionId));
     requireSite(!current.inventory.unknown.length && current.inventory.boot===boot && same(current.inventory.core,old.inventory.core) &&
       current.inventory.entries.length===old.inventory.entries.length && old.inventory.entries.every(r=>current.inventory.entries.some(t=>
       t.id===r.id && t.identity===r.identity && !t.queued && (r.kind!=='timer'||t.active===(mode==='normal' && r.active)) &&

@@ -1,5 +1,7 @@
-import {readPublishedRecord} from './deploy-publication-record';
-import {nativeClosureRelPaths,hashNativeClosure} from './deploy-v14-native-closure';
+import {inspectMacSwitch} from './deploy-mac-switch';
+import {terminalSource} from './deploy-terminal-source';
+import {launchPin,readTerminalLaunch} from './deploy-terminal-record';
+import type {LaunchPin} from './deploy-ledger-policy';
 import {createHash} from 'node:crypto';
 import {lstatSync,realpathSync} from 'node:fs';
 import {dirname,join} from 'node:path';
@@ -16,7 +18,7 @@ import {captureLegacyShim} from './deploy-legacy-shim';
 import {privateBytes} from './fleet-observe';
 import {createCoreProbe,createPinnedTerminalKeepClient,pinnedPanes,proveCoreDirectory} from './deploy-inhibit';
 import {registryId} from './deploy-inhibit-compatible';
-import {observeApprovedRoots,observedFile,observeManagerInventory,matchManagerInventory,type ManagerInventoryObservation} from './deploy-site-producers';
+import {draftInstallation,observeApprovedRoots,observedFile,observeManagerInventory,matchManagerInventory,type ManagerInventoryObservation} from './deploy-site-producers';
 import type {DeployMachinePolicy,DeployManagerPolicy,RestarterChannel,RestarterPolicy,TriggerPin} from './deploy-ledger-policy';
 
 const hash=(bytes:Buffer|string)=>createHash('sha256').update(bytes).digest('hex');
@@ -62,10 +64,21 @@ export function restarterInventory(owner:number,input:TriggerInputs):RestarterPo
   return {channels};
 }
 
-export async function observeRestarterPolicy(site:Site,manager:ManagerCommandPorts,inventory:ManagerInventoryObservation):Promise<RestarterPolicy>{
+export async function observeRestarterPolicy(site:Site,manager:ManagerCommandPorts,inventory:ManagerInventoryObservation,launches?:LaunchPin[]):Promise<RestarterPolicy>{
   const {route}=inventory,probe=createCoreProbe(route,manager),dir=await proveCoreDirectory(route,probe);
   const client=pinnedPanes(site,route,localBootId,createPinnedTerminalKeepClient(route,manager),probe);
   const roster=await client.roster(),live=await client.snapshot();
+  if(launches && roster.length){
+    const mappings=await createTerminalRegistry(join(site.root,'herdr')).list((_file,error)=>{throw error;});
+    const source=terminalSource(site,route),boot=await localBootId();
+    for(const {address,session,createdAt,pid,birth,ownerPid,ownerBirth} of roster){
+      const rows=mappings.filter(m=>m.owner.sessionId===session && m.owner.terminal.address===address);
+      const owner=rows[0]?.owner;
+      if(pid!==ownerPid || birth!==ownerBirth || rows.length!==1 || !owner?.sessionFile)throw Error('trial-launch-owner');
+      launches.push(launchPin(await readTerminalLaunch(site,route,{address,session,created_ms:createdAt,pid,birth,boot,cwd:owner.cwd,file:owner.sessionFile},source)));
+    }
+    launches.sort((a,b)=>a.session.localeCompare(b.session));
+  }
   const registry=strictFleetJson(privateBytes(join(dir,'terminals.json'),8*1048576)) as {terminals:Record<string,Record<string,unknown>>};
   const panes=roster.map(({address,session,createdAt,pid,birth})=>{
     const row=live.find(t=>t.address===address),saved=registry.terminals[registryId(address)];
@@ -74,6 +87,11 @@ export async function observeRestarterPolicy(site:Site,manager:ManagerCommandPor
     const entries=Object.entries(saved).filter(([key,value])=>/resume/i.test(key) && value!=null);
     return {address,session,createdAt,pid,birth,keep:row.keep,resume:entries.length?Object.fromEntries(entries):null};
   });
+  const input=await observeStaticTriggers(site,manager,inventory);
+  check(await proveCoreDirectory(route,probe)===dir);
+  return restarterInventory(manager.uid,{...input,panes});
+}
+export async function observeStaticTriggers(site:Site,manager:ManagerCommandPorts,inventory:ManagerInventoryObservation):Promise<Omit<TriggerInputs,'panes'>>{
   const units=inventory.units.map(unit=>{
     check(/\.(?:plist|service|socket|target|timer|path|mount|automount|slice|scope)$/.test(unit.fragment));
     return {id:unit.id,sha:hash(observedFile(unit.fragment,1048576))};
@@ -85,8 +103,7 @@ export async function observeRestarterPolicy(site:Site,manager:ManagerCommandPor
     if(lstatSync(file,{throwIfNoEntry:false}))shells.push({id:`shell-${name.slice(1).replaceAll('/','-')}`,sha:hash(observedFile(file,1048576))});
   }
   const lines=await cron(manager);
-  check(await proveCoreDirectory(route,probe)===dir);
-  return restarterInventory(manager.uid,{units,shells,cron:lines,panes});
+  return {units,shells,cron:lines};
 }
 
 export function validRestarterUnit(value:unknown):value is string {
@@ -113,7 +130,7 @@ export async function observeDraft(root:string,machine:string,restarterUnits:rea
   check(restarterUnits.every(id=>first.listed.includes(id)));
   const managers=first.listed.map(row),inventory=await observe(managers);
   check(matchManagerInventory(managers,inventory) && canonicalJson(first.listed)===canonicalJson(inventory.listed));
-  const restarters=await observeRestarterPolicy(site,manager,inventory);
+  const launches:LaunchPin[]=[],restarters=await observeRestarterPolicy(site,manager,inventory,launches);
   const approved=new Set([site.root,site.agentDir]),transcripts=new Set<string>();
   for(const name of ['sessions','subagent-sessions']){
     const path=join(site.agentDir,name);if(lstatSync(path,{throwIfNoEntry:false}))transcripts.add(path);
@@ -128,11 +145,7 @@ export async function observeDraft(root:string,machine:string,restarterUnits:rea
   observeApprovedRoots([...new Set([...approved,...transcripts])]);
   const {path,sha256}=captureLegacyShim(join(site.agentDir,'extensions/spider.ts'));
   const arch=process.arch;check(arch==='x64' || arch==='arm64');
-  const active=await readPublishedRecord(site),base=dirname(dirname(active.path));
-  const tree=site.role==='hub'?base:join(base,'node_modules/@guru-irl/spider');
-  const native={tree,files:hashNativeClosure(tree,nativeClosureRelPaths(platform,arch))};
-  const again=await readPublishedRecord(site);
-  check(again.path===active.path && again.bytes.equals(active.bytes));
-  return {platform,arch,native,nodePath:realpathSync(process.execPath),managers,restarters,reserveBytes:1024**3,shim:{path,sha256},
+  const nodePath=realpathSync(process.execPath),installation=await draftInstallation(site,nodePath);
+  return {platform,arch,...installation,...(site.role==='hub' && installation.legacy?{macSwitch:inspectMacSwitch(site)}:{}),launches,nodePath,managers,restarters,reserveBytes:1024**3,shim:{path,sha256},
     roots:{approved:[...approved].sort(),transcripts:[...transcripts].sort(),formerWriters:[],state:[]}};
 }

@@ -22,7 +22,7 @@ import { expect, onTestFinished, test, vi } from 'vitest';
 import { deployFakes, fixtureBuild } from './deploy-fakes';
 import { workerPins } from '../fleet-record';
 import { canonicalJson, type Artifact, type Session } from '../deploy-wire';
-import { readTrialEvidence, requireTrial, restoreTrial, type RestorePorts } from '../deploy-ledger-trial';
+import { trialSuccessors, readTrialEvidence, requireTrial, restoreTrial, type RestorePorts } from '../deploy-ledger-trial';
 import { trialJournal } from './deploy-ledger-journal-fixture';
 import type { TrialPolicyIO } from '../deploy-ledger-policy';
 import { productionJournalBindings } from '../deploy-ledger-production';
@@ -58,7 +58,7 @@ function fixture(environment:'live'|'isolated'='live', count=8) {
     kind:'managed',launcher:'herdr-pane',uid:1,createdAt:100,boot:'boot-1',core:`core${i}`,terminal:`old${i}`,
     cwd:'/work',file:`/private/${i}.jsonl`,provider:'p',model:'m',thinking:'high',
   }));
-  const approval:Approval = {version:1,attempt:id(51),archiveSha256:hash('tgz'),manifestSha256:hash('manifest'),
+  const approval:Approval = {version:1,attempt:run,archiveSha256:hash('tgz'),manifestSha256:hash('manifest'),
     platformsSha256:hash('platforms'),hub,controller:roster[0].home.sessionId,peers:sites.slice(1).map((uuid,i)=>({uuid,core:roster[i+1].core}))};
   const scope:ScopeDocument = {cohort:sites.map((id,i)=>({id,core:roster[i].core})),
     limits:Object.fromEntries(sites.map(id=>[id,{partBytes:1048576,planBytes:1048576}])),release:hash('candidate'),old,
@@ -137,8 +137,10 @@ function fixture(environment:'live'|'isolated'='live', count=8) {
       if (launched.has(i)) throw Error('duplicate');
       const session = row.home.sessionId, owner = live(i), from = {run,action:hash(session),slot:'act'};
       const ref = (name:string) => ({from,artifact:{name,sha256:hash(name+session),bytes:123}});
-      const launch = pin(i,'launch',{...base(i),owner,transcript,argv:[fault.drift==='argv'?'--resume':'--session',row.file,'--provider',row.provider,'--model',row.model,'--thinking',row.thinking],
-        bound:{launch:ref('launch-0.json'),binding:fault.drift==='binding'?{...ref('binding.json'),from:{...from,action:hash('other')}}:ref('binding.json'),run,generation:2,session,pid:71,birth:'new',boot:row.boot,wrapperSha256:wrapper},
+      const replay={originalSha256:hash(session),launchSha256:hash('stop'+session),address:owner.terminal,created_ms:owner.createdAt,
+        added:{SPIDER_DEPLOY_LAUNCH_FILE:join(directory,from.action,'act',`launch-${'1'.repeat(32)}.token`),SPIDER_HERDR_HANDOFF_FILE:join(directory,from.action,'act','handoff.json')}};
+      const launch = pin(i,'launch',{...base(i),owner,transcript,originalSha256:fault.drift==='argv'?hash('changed'):replay.originalSha256,
+        bound:{replay,launch:ref('launch-0.json'),binding:fault.drift==='binding'?{...ref('binding.json'),from:{...from,action:hash('other')}}:ref('binding.json'),run,generation:2,session,pid:71,birth:'new',boot:row.boot,wrapperSha256:wrapper},
         selection:{run,session,pid:71,birth:'new',boot:row.boot,file:row.file,leaf:transcript.leaf,provider:row.provider,model:fault.drift==='selection'?'different':row.model,
           thinking:row.thinking,loadedBuild:fault.drift==='build'?'changed':owner.home.build,wrapperSha256:wrapper},beforeLoad:fault.drift!=='wrapper',summary:'read-only'});
       launched.set(i,launch); once(`launch${i}`); return launch;
@@ -208,6 +210,11 @@ test('trial stops at first plan and restores the controller last',async()=>{
   await expect(f.checkTrial()).resolves.toEqual(artifact);
   const evidence = await readTrialEvidence(f.root,f.next,f.apply,f.scopeBindings);
   expect(evidence.receipt).toEqual(artifact);
+  expect(trialSuccessors(f.root,evidence.receipt,f.next.hub,evidence.cut.policy)).toMatchObject([
+    {saved:{terminal:'old0'},owner:{terminal:'new0',home:{owner:{pid:71,birth:'new'}}}},
+  ]);
+  const forged={...artifact,artifact:{...artifact.artifact,sha256:hash('substitute')}};
+  expect(()=>trialSuccessors(f.root,forged,f.next.hub,evidence.cut.policy)).toThrow();
   expect(evidence.cut.mode).toBe('trial');
   expect(evidence.scope.window).toEqual({start:1,end:2000});
 });

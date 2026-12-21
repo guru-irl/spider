@@ -15,7 +15,7 @@ import { checkLedgerInhibition, inhibitLedger, ledgerRestarterPorts } from './de
 import { observeLedgerWriters } from './deploy-ledger-writers';
 import { journalApplyFenceProviders, journalFenceProviders, refreshStopPermit, type FencePorts } from './deploy-ledger-pause';
 import { sources } from './deploy-ledger-managers';
-import { createRestarterControl, type PinnedCoreRoute } from './deploy-inhibit';
+import { shellExclusion, createRestarterControl, type RestarterInventory, type PinnedCoreRoute } from './deploy-inhibit';
 import { createHash } from 'node:crypto';
 import { artifactPath, canonicalJson, parseSession, strictFleetJson, type Artifact, type Session, type Request, type Site } from './deploy-wire';
 import { requireApplyFence, requireApplyUnlatched, requireMigrationMode, type MigrationState, type Pin } from './fleet-migration';
@@ -117,7 +117,7 @@ export function recoveryWriterPins<T extends LedgerEvidence['pins'][number]>(sta
 
 /** Pinned processes originate in a separate, authenticated enrollment or job record. */
 export function journalWriterEnrollment(roots:readonly string[],resolve:(state:MigrationState,site:Site)=>Promise<WriterFrame>,mode:'trial'|'apply'='trial',
-  recovery?:{owners:readonly RecoveryWriterOwner[];services:readonly RecoveryWriterService[];brokerSha256:string}):WriterEnrollment {
+  recovery?:{owners:readonly RecoveryWriterOwner[];services:readonly RecoveryWriterService[]} & import('./deploy-legacy-broker').BrokerProof):WriterEnrollment {
   return {roots:[...roots],async pins(state,site,inventory){
     requireMigrationMode(state,mode);
     const frame=await resolve(state,site);
@@ -127,7 +127,7 @@ export function journalWriterEnrollment(roots:readonly string[],resolve:(state:M
     const platform=ledgerPlatform(process.platform);
     const pins:LedgerEvidence['pins']=[];
     const authorized=recovery?await recoverDescendants(site,
-      recoveryWriterPins(state,site.machine,frame.pins,recovery.owners,recovery.services),recovery.owners,recovery.brokerSha256):frame.pins;
+      recoveryWriterPins(state,site.machine,frame.pins,recovery.owners,recovery.services),recovery.owners,recovery):frame.pins;
     for (const expected of authorized) {
       requireEvidence(Number.isSafeInteger(expected.pid) && expected.pid>0 && ['owner','broker','service','excluded','child'].includes(expected.role));
       const live=await platform.probe(expected.pid);
@@ -203,7 +203,7 @@ export function trialWriterIO(state:MigrationState,site:Site,enrollment:WriterEn
 }
 
 type Bound=Awaited<ReturnType<NonNullable<FencePorts['local']>['authorize']>>;
-export type SiteFenceIO=Pick<FencePorts,'legacy'> & Pick<Bound,'close'|'journal'|'readback'|'cohort'> & {
+export type SiteFenceIO=Pick<FencePorts,'legacy'> & Pick<Bound,'close'|'journal'|'readback'|'cohort'|'captureLaunch'> & {
   enrollment:WriterEnrollment;
   basis:PreStopScope;
   legacyRequest:Request;
@@ -235,7 +235,9 @@ export function productionSiteFence(state:MigrationState,site:Site,route:PinnedC
       const checked=await checkLedgerInhibition(target,prior,journal,core,at);
       if(!checked.ok)return checked;
       const bytes=privateBytes(artifactPath(target,at.run,at.action,at.slot,'inhibited.json'),4096);
-      requireEvidence(bytes.equals(Buffer.from(canonicalJson({version:1,run:at.run,generation:spec.generations[target.machine],prior:prior.artifact.sha256}))));
+      const {inventory}=document(target,prior) as {inventory:RestarterInventory};
+      requireEvidence(bytes.equals(Buffer.from(canonicalJson({version:1,run:at.run,generation:spec.generations[target.machine],
+        prior:prior.artifact.sha256,...shellExclusion(inventory)}))));
       return {...checked,readbackSha256:createHash('sha256').update(bytes).digest('hex')};
     },legacy:io.legacy,
     async cold(target,at){
@@ -281,6 +283,7 @@ export function productionSiteFence(state:MigrationState,site:Site,route:PinnedC
           requireEvidence(permit?.kind==='permit' && !state.events.some(e=>e.kind==='revoke-permits'));
           return permit.pin.ref;
         },
+        captureLaunch:io.captureLaunch,
         async pinStopped(row){
           const pin=owners.get(row.home.sessionId);
           requireEvidence(pin && roster.sessions.some(saved=>same(saved,row)));

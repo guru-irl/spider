@@ -269,6 +269,12 @@ export async function readTreeActivity(session:string, owner:{pid:number;birth:s
     return {busy,unknown,details};
   } catch { return {busy:[],unknown:unknown+1,details:[]}; }
 }
+export function terminalPlacement(value:unknown):import('./deploy-wire').Placement|null {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+    const labels = value as Record<string,unknown>, space = labels['herdr.space'] ?? null, tab = labels['herdr.tab'] ?? null;
+    if (![space,tab].every(v => v === null || typeof v === 'string' && v.length > 0 && v.length <= 256 && !/[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/.test(v))) return null;
+    return {space:space as string|null,tab:tab as string|null};
+}
 export async function readObservedTerminal(site:Site, record:PresenceRecord, ports:TerminalSources):Promise<RosterProcess["terminal"]> {
   if (!record.sessionId || !record.sessionFile || !record.hcAddress) return null;
   const uid = ports.uid();
@@ -282,13 +288,7 @@ export async function readObservedTerminal(site:Site, record:PresenceRecord, por
   const raw = await ports.get(terminal);
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const detail = raw as Record<string,unknown>, pid = detail.pid, createdAt = detail.created_ms, identity = detail.identity;
-  const placement = (value:unknown) => {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
-    const labels = value as Record<string,unknown>, space = labels['herdr.space'] ?? null, tab = labels['herdr.tab'] ?? null;
-    if (![space,tab].every(v => v === null || typeof v === 'string' && v.length > 0 && v.length <= 256 && !/[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/.test(v))) return null;
-    return {space:space as string|null,tab:tab as string|null};
-  };
-  const savedPlacement = placement(detail.labels);
+  const savedPlacement = terminalPlacement(detail.labels);
   if (!savedPlacement) return null;
   if (detail.address !== terminal.address || detail.state !== "live" || typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 0 ||
       typeof createdAt !== "number" || !Number.isSafeInteger(createdAt) || createdAt <= 0 || typeof identity !== "string" || !identity) return null;
@@ -302,7 +302,7 @@ export async function readObservedTerminal(site:Site, record:PresenceRecord, por
       lastOwner.kind !== "live" || !lastOwner.pi || lastOwner.startIdentity !== record.startIdentity || lastCwd !== cwd || lastShellUid !== uid || lastOwnerUid !== uid) return null;
   const last = lastRaw as Record<string,unknown>;
   const matching = lastMappings.filter(item => item.owner.sessionId === record.sessionId && item.owner.terminal.address === record.hcAddress);
-  if (matching.length !== 1 || !isDeepStrictEqual(mapping,matching[0]) || last.address !== terminal.address || last.state !== "live" || last.pid !== pid || last.created_ms !== createdAt || last.identity !== identity || !isDeepStrictEqual(placement(last.labels),savedPlacement)) return null;
+  if (matching.length !== 1 || !isDeepStrictEqual(mapping,matching[0]) || last.address !== terminal.address || last.state !== "live" || last.pid !== pid || last.created_ms !== createdAt || last.identity !== identity || !isDeepStrictEqual(terminalPlacement(last.labels),savedPlacement)) return null;
   return {id:terminal.terminalId,address:terminal.address,core:terminal.coreId,createdAt,pid,birth:shell.startIdentity,cwd,placement:savedPlacement,members};
 }
 export function readScratchRoots(site:Site):string[] {

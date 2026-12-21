@@ -1,3 +1,5 @@
+import { helperPins } from "./deploy-helper-fixture";
+import { inertNotice } from "../deploy-legacy-shim";
 import * as launch from "../preflight-launch";
 import * as manager from "../maintenance-jobs";
 import * as launchd from "../launchd";
@@ -369,4 +371,23 @@ test("an unavailable service Node remains a specific refusal before pause",async
     {...f.proofs.get(machine)!,compatible:false,reason:"node-unavailable"} : f.proofs.get(machine));
   expect(p.compatibility).toEqual({ok:false,reason:"node-unavailable"});
   expect(p.sites.size).toBe(0);
+});
+
+test("a migration loader capability admits pause, never a stop or a compatible action",async()=>{
+  const {run,proofs}=cohort(),base=run.spec;
+  const rows=async(machine:string)=>{
+    const {inhibited,routerHandoff,reloadDrain,...row}=proofs.get(machine)!;
+    return {...row,loaderCapability:hash(inertNotice(id).toString())};
+  };
+  const collect=()=>collectPreconditions(run,now,rows);
+  expect((await collect()).sites.size).toBe(0);
+  run.spec={...base,version:3,cutPin:{attempt:id,sha256:digest,bytes:1},generations:Object.fromEntries(machines.map(m=>[m,2])),
+    cut:{id:"ledger-v15",mode:"trial",attempt:id,approval:digest,scope:digest,release:digest,old:base.workers,helper:helperPins(machines,digest),
+      helperManifestSha256:digest,policy:digest,window:{start:0,end:now+100},environment:"isolated"}};
+  expect((await collect()).sites.size).toBe(8);
+  const wrong=await collectPreconditions(run,now,async machine=>({...await rows(machine),loaderCapability:hash("another run")}));
+  expect(wrong.sites.size).toBe(0);
+  const target=run.targets[0],intent={step:"pause" as const,target:target.target,action:digest};
+  run.targets=run.targets.map(t=>t!==target?t:{...t,next:"stop",history:[...t.history,{intent,ordinal:2,nonce:id,revision:3,intentAt:now-2,resultAt:now-1,result:{...intent,kind:"success",digest}}]});
+  expect((await collect()).sites.has(target.target)).toBe(false);
 });

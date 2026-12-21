@@ -5,6 +5,7 @@ import { expect, it, onTestFinished,vi } from 'vitest';
 import {localBootId} from '@spider/herdr/sessions/id-lock';
 import {beginPause} from '../maintenance';
 import { scratchDbPath } from '@spider/db-core/testutil';
+import { terminalSwitches,coreStart,checkShellMappings } from '../deploy-site-triggers';
 import { managerTransition } from '../deploy-manager-transition';
 import * as transitions from '../deploy-manager-transition';
 import { grantService,readAdmission,revokePermits,setAdmission } from '../deploy-admission';
@@ -44,7 +45,7 @@ async function fixture(options: { armed?:boolean; timerActive?:boolean; running?
     return { run, action, slot: 'act' };
   }
   const route: PinnedCoreRoute = { socket: join(root, 'core.sock'), coreId: 'first' };
-  const state = { keep: !options.cold, login: !!options.linuxEnabled || !!options.mac && !options.disabled, stuck:false, orphan:false, lostAfter:'', lostBefore:'', birth:'22', pid:22, queued: false, shell: !!options.shell, crash: false,
+  const state = { startedAt:1234000,createdAt:10,keep: !options.cold, login: !!options.linuxEnabled || !!options.mac && !options.disabled, stuck:false, orphan:false, lostAfter:'', lostBefore:'', birth:'22', pid:22, queued: false, shell: !!options.shell, crash: false,
     active: !!options.running, core: 'first', boot: options.realPause ? (await localBootId())! : 'boot', lost: false, replacement: false, authorized: true,
     coverage: true, dispatched: false, retry: false, resume: false, cron: false, missing: false, job: '', ignored: false, extra: false, extraCron: false, targetJob: '', finished:false, armed:!!options.armed, timerActive: options.timerActive ?? !!options.armed,
     listedExtra:'' };
@@ -91,7 +92,7 @@ async function fixture(options: { armed?:boolean; timerActive?:boolean; running?
       const idle = { definition, queued: false, active: false, persistent: true, enabled: false };
       const triggers: LedgerTrigger[] = [
         { ...idle, channel: 'keep', label: 't1', original, session, enabled: state.keep, authorized: state.authorized,
-          finished: state.finished, holder: state.lost ? null : state.replacement ? { address: 't2', createdAt: 20, pid: 8, birth: 'eight' } : original },
+          finished: state.finished, holder: state.lost ? null : state.replacement ? { address: 't2', createdAt: 20, pid: 8, birth: 'eight' } : {...original,createdAt:state.createdAt} },
         { ...idle, channel: 'shell', label: 'hook', enabled: state.shell },
         { ...idle, channel: 'timer', label: 'start.timer', target: 'start.service', enabled:state.armed, active:state.timerActive, queued: state.queued },
         { ...idle, channel: 'target', label: 'start.service', active: state.dispatched },
@@ -101,7 +102,7 @@ async function fixture(options: { armed?:boolean; timerActive?:boolean; running?
         { channel: 'watchdog', label: 'alert', definition, unrelated: definition },
       ];
       if (options.mac) triggers.splice(2, 2);
-      return { machine: site.machine, run, boot: state.boot, core: { ...route, coreId: state.core },
+      return { machine: site.machine, run, boot: state.boot, epoch:{pid:17,birth:'linux:400',startedAt:state.startedAt}, core: { ...route, coreId: state.core },
         owner: options.mac ? { label: `com.spider.deploy.${run}`, pid: 45, birth: 'owner' } : null,
         coverage: { login: true, retry: true, timer: true, target: true, router: true, watchdog: true,
           shell: true, recovery: true, resume: true, cron: true, side: state.coverage, keep: true },
@@ -152,7 +153,7 @@ async function fixture(options: { armed?:boolean; timerActive?:boolean; running?
     const a=await readAdmission(root);if(a.state!=='valid')throw Error('invalid');
     managerTransition(site,prior,pause,a.generation).verifyRestored(state.pid,state.birth);
   };
-  return { root, state, changes, attempt, inhibit, check, restore, file,restoreService,verifyRestored,site,source,manager,route,prior,pause,definition,path,hub };
+  return { root, readback:()=>JSON.parse(readFileSync(join(site.runDir,run,'c'.repeat(64),'act','inhibited.json'),'utf8')), state, changes, attempt, inhibit, check, restore, file,restoreService,verifyRestored,site,source,manager,route,prior,pause,definition,path,hub };
 }
 
 type RecoveryFixture=Awaited<ReturnType<typeof fixture>>;
@@ -266,7 +267,7 @@ it.each(['before-disable','after-disable','after-stop'] as const)
     result:{kind:'failed'},inputsSha256:q.inputsSha256,revision:q.revision,ordinal:0,nonce,intentAt:q.intentAt}];
   const state={spec,specSha256,revision:2,outcome:'active',targets:[{target:f.site.machine,history}],events:[],firstApply:null};
   const raw={spec,specSha256,revision:2,start:{},journal:[{},{}]},head='d'.repeat(64);
-  const record={site:f.site,run,state,raw,head:{digest:head},snapshot:{jobs:[job],rosterSha256:sessionDigest([])},sessions:[],
+  const record={site:f.site,run,state,raw,head:{digest:head},managers:{route:f.route},snapshot:{jobs:[job],rosterSha256:sessionDigest([])},sessions:[],
     current:async()=>state} as unknown as siteRecords.RetainedSite;
   await savePause(f.root,{phase:'fenced',jobs:[job],record:{version:1,run,machine:f.site.machine,action:nonce,
     releaseSha256:specSha256,rosterSha256:sessionDigest([]),authoritySha256:specSha256,loadersSha256:specSha256,
@@ -274,13 +275,14 @@ it.each(['before-disable','after-disable','after-stop'] as const)
   const mocks=[vi.spyOn(migration,'trialView').mockReturnValue({} as ReturnType<typeof migration.trialView>),
     vi.spyOn(migration,'requireApplyUnlatched').mockImplementation(()=>{if(latched)throw Error('latched');}),
     vi.spyOn(handoff,'processStartIdentity').mockImplementation(pid=>pid===22?'22':pid===23?'successor':null),
+    vi.spyOn(maintenanceJobs,'createDeployManagerPorts').mockReturnValue(f.manager),
     vi.spyOn(siteRecords,'retainedSite').mockResolvedValue(record),vi.spyOn(siteManagers,'siteSources').mockReturnValue(f.source),
     vi.spyOn(maintenanceJobs,'createManagerJobs').mockImplementation(ports=>({
       observeJobs:async()=>f.state.active?[{...job,pid:f.state.pid,birth:f.state.birth}]:[],drainJobs:async()=>({ok:true}),verifyDrained:async()=>({ok:true}),
       async restoreJobs(){const result=await ports.run(['/bin/launchctl','bootstrap',`gui/${ports.uid}`,f.path]);return result.code===0?{ok:true}:{ok:false,reason:'failed'};},
     }))];
   onTestFinished(()=>mocks.forEach(mock=>mock.mockRestore()));
-  const bindings={ports:()=>({}),triggers:{}} as unknown as Parameters<typeof siteHandlers>[0];
+  const bindings={ports:()=>({})} as unknown as Parameters<typeof siteHandlers>[0];
   const handlers=mode==='apply'?applyJobSource(bindings,head).handlers:siteHandlers(bindings);
   const request={run,action:'e'.repeat(64),slot:'act',verb:'recover-manager',inputsSha256:'f'.repeat(64)} as TrialRequest;
   const invoke=async()=>{
@@ -641,4 +643,117 @@ it('binds the resumed service to its exact new birth after the start permit is r
   await revokePermits(f.root,run);await setAdmission(f.root,run,'normal');
   await f.verifyRestored();f.state.birth='reused';
   await expect(f.verifyRestored()).rejects.toThrow('manager-transition');
+});
+
+it('binds proof A to the core start and the verified keep-off set, even when already off',async()=>{
+  for(const cold of [false,true]){
+    const f=await fixture({cold}),{journal}=await f.inhibit();
+    expect((await f.check(journal)).ok).toBe(true);
+    expect(f.readback()).toMatchObject({core:{id:'first',epoch:{pid:17,birth:'linux:400',startedAt:1234000}},keepOffSha256:expect.stringMatching(/^[0-9a-f]{64}$/)});
+    f.state.startedAt++;
+    expect(await f.check(journal,'d')).toMatchObject({ok:false,reason:'herdr-core-restarted'});
+    await setAdmission(f.root,run,'normal');
+    expect(await f.restore(journal,'e',true,{})).toMatchObject({ok:false,reason:'herdr-core-restarted'});
+    expect(f.state.keep).toBe(false);
+  }
+});
+
+it('refuses created_ms drift by name without touching the replacement terminal',async()=>{
+  const f=await fixture();f.state.createdAt++;
+  expect((await f.attempt()).check).toMatchObject({ok:false,reason:'terminal-drift'});
+  expect(f.changes).toEqual([]);
+});
+
+it('restores an interrupted keep write on a surviving terminal exactly once without a stop receipt',async()=>{
+  const f=await fixture();f.state.crash=true;
+  const {journal,check}=await f.inhibit();
+  expect(check.ok).toBe(false);expect(f.state.keep).toBe(false);
+  await setAdmission(f.root,run,'normal');
+  for(const key of ['d','e'])expect((await f.restore(journal,key,true,{})).ok).toBe(true);
+  expect(f.changes).toEqual(['t1:false','t1:true']);
+});
+
+it('synchronizes native keep changes, survives a partial stop, and rejects reuse or a changed core',async()=>{
+  const epoch={pid:24,birth:'linux:500',startedAt:1700000005000};
+  const original={address:'t1',pid:27,birth:'linux:30',createdAt:70};
+  const live={...original,ownerPid:27,ownerBirth:original.birth,session};
+  const view={...original,live:true,holder:true,keep:true};
+  const effects:string[]=[];
+  const switches=terminalSwitches({roster:async()=>view.live?[live]:[],snapshot:async()=>[{...view}],
+    async setKeep(address,keep,binding){expect(binding).toEqual(live);effects.push(`${address}:${keep}`);view.keep=keep;},
+    async sync(address,created,keep){effects.push(`sync:${address}:${created}:${keep}`);}},async()=>({...epoch}));
+  const saved={...epoch},pane={original,session};
+  await switches.set(saved,pane,false);
+  expect(effects).toEqual(['t1:false','sync:t1:70:false']);
+  expect((await switches.read(saved,[pane]))[0]).toMatchObject({enabled:false,finished:false});
+  view.live=view.holder=false;
+  expect((await switches.read(saved,[pane]))[0]).toMatchObject({enabled:false,finished:true,holder:null});
+  await expect(switches.set(saved,pane,true)).rejects.toThrow('terminal-drift');
+  view.live=view.holder=true;view.createdAt++;
+  await expect(switches.set(saved,pane,true)).rejects.toThrow('terminal-drift');
+  view.createdAt--;epoch.startedAt++;
+  await expect(switches.set(saved,pane,true)).rejects.toThrow('herdr-core-restarted');
+  expect(view.keep).toBe(false);
+  epoch.startedAt--;await switches.set(saved,pane,true);
+  expect(effects.slice(-2)).toEqual(['t1:true','sync:t1:70:true']);
+});
+
+it('matches the resume-offer epoch on both platforms and rejects a mapping already eligible at pause',()=>{
+  expect(coreStart('posix:Mon Dec 21 00:00:00 2026')).toBe(Date.UTC(2026,11,21));
+  const startedAt=coreStart('linux:512',{boot:1700000000,hz:100});
+  expect(startedAt).toBe(1700000005120);
+  const mapping={recordedAt:startedAt+1000,coreStartedAt:startedAt};
+  expect(()=>checkShellMappings(startedAt,[mapping])).not.toThrow();
+  expect(()=>checkShellMappings(startedAt+2000,[mapping])).toThrow('herdr-core-restarted');
+});
+
+it('reopens the exact interrupted keep intent before completing inhibition for a pre-latch restore',async()=>{
+  const f=await fixture({running:true});f.state.crash=true;
+  const lost=await f.inhibit();expect(lost.check.ok).toBe(false);
+  expect(f.state.active).toBe(true);expect(f.state.keep).toBe(false);
+  const {generation}=JSON.parse(readFileSync(f.file('journal.json'),'utf8'));
+  const plan={version:1,request:'a'.repeat(64),binding:'b'.repeat(64),fence:{generation,boot:f.state.boot,startedAt:1},shimAction:'c'.repeat(64)};
+  const hold={...plan,journal:lost.journal};
+  writeFileSync(f.file('pause-switches.json'),canonicalJson(plan),{mode:0o600});
+  writeFileSync(f.file('pause-hold.json'),canonicalJson(hold),{mode:0o600});
+  expect(()=>requireKeepRecoveryJoin(f.site,f.prior,f.pause)).not.toThrow();
+  const resumed=await f.attempt();
+  expect(resumed.check.ok).toBe(true);
+  expect(resumed.journal).toEqual(lost.journal);
+  expect((await f.check(lost.journal)).ok).toBe(true);
+  expect(()=>requireKeepRecoveryJoin(f.site,f.prior,f.pause)).not.toThrow();
+  writeFileSync(f.file('pause-switches.json'),canonicalJson({...plan,binding:'d'.repeat(64)}));
+  expect(()=>requireKeepRecoveryJoin(f.site,f.prior,f.pause)).toThrow('keep-recovery-unavailable');
+  expect(f.changes).toEqual(['t1:false',`/usr/bin/systemctl --user stop ${supervisor}`]);
+});
+
+it.each(['lost intent','reused','restarted','changed switch'])('does not adopt a partial keep switch after %s',async fault=>{
+  const f=await fixture({running:true});f.state.crash=true;
+  const lost=await f.inhibit();expect(lost.check.ok).toBe(false);
+  if(fault==='lost intent')unlinkSync(f.file('inhibit-1.json'));
+  if(fault==='reused')f.state.createdAt++;
+  if(fault==='restarted')f.state.startedAt++;
+  if(fault==='changed switch')f.state.shell=true;
+  expect((await f.attempt()).check.ok).toBe(false);
+  expect(f.changes).toEqual(['t1:false']);
+});
+
+it('keeps a stopped original cold while restoring only the surviving pane after a partial stop',async()=>{
+  const a={address:'t1',createdAt:10,pid:30,birth:'linux:10'},b={address:'t2',createdAt:11,pid:31,birth:'linux:11'};
+  const c={address:'t3',createdAt:12,pid:32,birth:'linux:12'};
+  const epoch={pid:5,birth:'linux:4',startedAt:7000};
+  const bSession='cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+  const panes=[{original:a,session},{original:b,session:bSession}];
+  const writes:string[]=[],synced:string[]=[];
+  const view=[{...a,live:false,holder:false,keep:false},{...b,live:true,holder:true,keep:false},{...c,live:true,holder:true,keep:true}];
+  const switches=terminalSwitches({snapshot:async()=>view,roster:async()=>[b,c].map(h=>({...h,session:h===b?bSession:session,ownerPid:h.pid,ownerBirth:h.birth})),
+    async setKeep(address,keep){writes.push(address);view.find(t=>t.address===address)!.keep=keep;},
+    async sync(address,createdAt,keep){synced.push(`${address}:${createdAt}:${keep}`);}},async()=>epoch);
+  const authorized=(id:string,h:typeof c)=>id===session && h.address===c.address && h.createdAt===c.createdAt;
+  await expect(switches.read(epoch,panes,()=>false)).rejects.toThrow('terminal-drift');
+  expect((await switches.read(epoch,panes,authorized)).map(t=>t.enabled)).toEqual([true,false]);
+  expect(synced).toContain('t1:10:false');expect(synced).toContain('t2:11:false');
+  await switches.set(epoch,panes[1],true);
+  expect((await switches.read(epoch,panes,authorized)).map(t=>t.enabled)).toEqual([true,true]);
+  expect(writes).toEqual(['t2']);expect(view[0].keep).toBe(false);
 });

@@ -43,6 +43,7 @@
     "scripts/package-extension.ts",
     "scripts/pi-agent-dir.mjs",
     "scripts/release/legacy-selection-probe.mjs",
+    "scripts/release/legacy-inert.mjs",
     "scripts/release/legacy-wrapper.mjs",
     "scripts/release/ledger-readiness.mjs",
     "packages/superpowers/skills",

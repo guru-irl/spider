@@ -24,11 +24,34 @@ const encode=(value:unknown)=>Buffer.from(canonicalJson(value));
 const hash=(value:Buffer)=>createHash('sha256').update(value).digest('hex');
 const same=(a:unknown,b:unknown)=>canonicalJson(a)===canonicalJson(b);
 function check(value:unknown):asserts value {if(!value)throw Error('manager-recovery-unproven');}
-/** Join seam: the other branch must replace this hold with durable keep-baseline recovery. */
+/** Only the closed-pause path may resume a terminal switch. The actor must
+ * still reconcile the live core and each switch before restoring the shim. */
 export function requireKeepRecoveryJoin(site:Site,prior:import('./deploy-inhibit').InhibitionJournal,at:import('./deploy-inhibit').InhibitionJournal['from']):void {
   const inventory=readRestarterInventory(site,prior.from,prior.artifact);
-  if(inventory.entries.some((entry,index)=>entry.kind==='terminal' && lstatSync(artifactPath(site,at.run,at.action,at.slot,`inhibit-${index}.json`),{throwIfNoEntry:false})))
-    throw Error('keep-recovery-unavailable');
+  const file=(name:string)=>artifactPath(site,at.run,at.action,at.slot,name);
+  const exists=(name:string)=>!!lstatSync(file(name),{throwIfNoEntry:false});
+  const intents=inventory.entries.flatMap((row,index)=>row.kind==='terminal' && exists(`inhibit-${index}.json`)?[{row,index}]:[]);
+  if(!intents.length)return;
+  try {
+    check(at.slot==='act' && prior.from.run===at.run && inventory.core.epoch && !exists('ledger-permit.json') && !exists('claim.json'));
+    const journal=privateBytes(file('journal.json'),1048576);
+    const {generation}=strictFleetJson(journal) as {generation:number};
+    check(Number.isSafeInteger(generation) && generation>=0 && journal.equals(encode({version:1,source:at,prior,generation})));
+    const plan=privateBytes(file('pause-switches.json'),4096);
+    const {version,request,binding,fence,shimAction}=strictFleetJson(plan) as {version:number;request:string;binding:string;fence:{generation:number;boot:string};shimAction:string};
+    check(version===1 && fence.generation===generation && fence.boot===inventory.boot && [request,binding,shimAction].every(v=>/^[0-9a-f]{64}$/.test(v)) &&
+      plan.equals(encode({version,request,binding,fence,shimAction})));
+    const ref={from:at,artifact:{name:'journal.json',bytes:journal.length,sha256:hash(journal)}};
+    check(privateBytes(file('pause-hold.json'),4096).equals(encode({version,request,binding,fence,shimAction,journal:ref})));
+    for(const {row,index} of intents){
+      check(row.enabled && row.owned && row.session && row.id.startsWith('keep:'));
+      const intent={version,run:at.run,generation,id:row.id,definition:row.definition};
+      check(privateBytes(file(`inhibit-${index}.json`),1048576).equals(encode(intent)));
+      const name=`inhibited-${index}.json`;
+      if(exists(name))check(privateBytes(file(name),4096).equals(encode({version,run:at.run,generation,id:row.id})));
+      else check(index===intents.at(-1)?.index && !exists('inhibit.json') && !exists('manager-intent.json'));
+    }
+  } catch {throw Error('keep-recovery-unavailable');}
 }
 
 /** A failed pause is recovered separately; the normal restore prerequisites stay unchanged. */

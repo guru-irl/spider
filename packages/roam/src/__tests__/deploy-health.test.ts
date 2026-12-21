@@ -514,3 +514,13 @@ test("same commit is not the same build, even with a reused PID", async () => {
   live.presence.build.builtAt = "2026-01-01T00:00:00.000Z";
   expect(await checkAdoption(site,row,build,restart)).toEqual({ok:false,reason:"build-mismatch"});
 });
+
+test('a v15 receipt cannot stand in for duplicate v14 listeners during adoption',async()=>{
+  const {site,row,build,restart,snapshot}=fixture();
+  const {brokerSha256:_,...rest}=restart;
+  const legacy={...rest,legacyBroker:{packageDir:site.root,treeSha256:'a'.repeat(64),after:1}};
+  snapshot.auxiliaries.push({...snapshot.auxiliaries[0],pid:52});
+  expect(await checkAdoption(site,row,build,legacy,'final')).toEqual({ok:false,reason:'v14-broker-duplicate'});
+  snapshot.auxiliaries.pop();
+  expect(await checkAdoption(site,row,build,restart,'final')).toEqual({ok:true});
+});

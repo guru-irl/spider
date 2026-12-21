@@ -1,3 +1,6 @@
+import {readRestarterInventory} from './deploy-inhibit';
+import {terminalIdentity,terminalSource} from './deploy-terminal-source';
+import {completedTrialLaunch,launchPin,readTerminalLaunch,saveTerminalLaunch} from './deploy-terminal-record';
 import {lstatSync} from 'node:fs';
 import {randomUUID} from 'node:crypto';
 import {dirname} from 'node:path';
@@ -11,7 +14,7 @@ import {replayTrial,trialBarrier} from './deploy-migration-record';
 import {revokeSitePermits,type SiteFenceIO} from './deploy-ledger-site-evidence';
 import type {RetainedSite} from './deploy-site-record';
 import {readSavedPause,savePause} from './maintenance-cli';
-import {readApplyRoster,readTrialRoster} from './deploy-ledger-site-evidence';
+import {readMigrationRoster,readApplyRoster,readTrialRoster} from './deploy-ledger-site-evidence';
 import {requireSite,sha} from './deploy-site-physical';
 
 type At=Stage['manifest']['from'];
@@ -62,6 +65,21 @@ export function siteFence(site:Site,record:RetainedSite,
   }
   function local(){return localCheckpoint(site,pause(),spec.generations[site.machine]);}
   return {...input,get legacyRequest(){return legacy();},
+    async captureLaunch(row){
+      await current();
+      const route=record.managers.route,identity=terminalIdentity(row);
+      const prior=mode==='apply'?completedTrialLaunch(site,record.document<import('./deploy-compose').ApplyAuthority>('apply').trial,identity.session):undefined;
+      const {inputs:{external}}=readMigrationRoster(state,site);
+      const saved=readRestarterInventory(site,external.from,external.artifact);
+      const panes=saved.entries.filter(t=>t.kind==='terminal' && t.session===identity.session);
+      requireSite(saved.core.epoch && panes.length===1 && panes[0].label===identity.address && saved.core.id===route.coreId && saved.core.socket===route.socket,'terminal-drift');
+      const {original}=strictFleetJson(Buffer.from(panes[0].definition)) as {original:{address:string;createdAt:number;pid:number;birth:string}};
+      const launch=await readTerminalLaunch(site,route,identity,terminalSource(site,route),prior,{...original,epoch:saved.core.epoch,keep:panes[0].enabled});
+      const approved=record.snapshot.launches?.filter(pin=>pin.session===identity.session);
+      requireSite(approved?.length===1 && canonicalJson(approved[0])===canonicalJson(launchPin(launch)),'launch-stale');
+      await current();
+      return saveTerminalLaunch(site,run,launch,launch.sha256);
+    },
     async close(){
       await current();
       const {roster,inputs,pause:q}=(mode==='trial'?readTrialRoster:readApplyRoster)(state,site);

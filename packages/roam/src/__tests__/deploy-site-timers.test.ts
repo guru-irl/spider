@@ -1,5 +1,5 @@
 import {createHash} from 'node:crypto';
-import {mkdirSync,mkdtempSync,realpathSync,renameSync,rmSync,unlinkSync,writeFileSync} from 'node:fs';
+import {mkdirSync,mkdtempSync,readdirSync,realpathSync,renameSync,rmSync,symlinkSync,unlinkSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {expect,it,onTestFinished,vi} from 'vitest';
@@ -25,7 +25,9 @@ import {deployFakes} from './deploy-fakes';
 const supervisor='spider-roam-supervisor-v0.service',autostart='fixture-autostart.timer',watchdog='fixture-watchdog.timer';
 const run='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const sha=(id:string)=>createHash('sha256').update(id).digest('hex');
-const draft=()=>restarterInventory(process.getuid!(),{units:[supervisor,autostart,watchdog].map(id=>({id,sha:sha(id)})),shells:[],cron:[],panes:[]});
+const timerText='[Timer]\nOnCalendar=hourly\nPersistent=false\n[Install]\nWantedBy=timers.target\n';
+const definition=(id:string)=>id.endsWith('.timer')?timerText:id===supervisor?id:'[Service]\nExecStart=/bin/true\n';
+const draft=(text=definition)=>restarterInventory(process.getuid!(),{units:[supervisor,autostart,watchdog].map(id=>({id,sha:sha(text(id))})),shells:[],cron:[],panes:[]});
 
 it('accepts both drafted systemd timers, never an unowned timer or a launchd lookalike',()=>{
   const policy=draft();
@@ -37,15 +39,15 @@ it('accepts both drafted systemd timers, never an unowned timer or a launchd loo
   expect(()=>checkTriggerSupport(service)).toThrow('unsupported-restarter:watchdog:fixture-watchdog.service');
 });
 
-it('carries only bounded timer names in cold holds',()=>{
-  const hold=(id:string)=>parseTrialResponse('refresh',Buffer.from(canonicalJson({kind:'cold-hold',reason:`timer-drift:${id}`})));
-  expect(hold(watchdog)).toEqual({kind:'cold-hold',reason:`timer-drift:${watchdog}`});
+it.each(['timer-drift','timer-definition-unsupported'])('carries only bounded timer names in %s holds',reason=>{
+  const hold=(id:string)=>parseTrialResponse('refresh',Buffer.from(canonicalJson({kind:'cold-hold',reason:`${reason}:${id}`})));
+  expect(hold(watchdog)).toEqual({kind:'cold-hold',reason:`${reason}:${watchdog}`});
   expect(()=>hold('../bad.timer')).toThrow();
-  const held={status:'held',reason:`timer-drift:${watchdog}`};
+  const held={status:'held',reason:`${reason}:${watchdog}`};
   expect(parseTrialResponse('recover-manager',Buffer.from(canonicalJson(held)))).toEqual(held);
 });
 
-async function fixture(active=true,enabled=true){
+async function fixture(active=true,enabled=true,text=definition){
   const root=realpathSync(mkdtempSync(join(tmpdir(),'timers-')));
   onTestFinished(()=>{vi.restoreAllMocks();rmSync(root,{recursive:true,force:true});});
   mkdirSync(join(root,'roam'),{mode:0o700});
@@ -60,19 +62,29 @@ async function fixture(active=true,enabled=true){
   const timers=new Map([[autostart,{active:true,enabled:true}],[watchdog,{active,enabled}]]);
   const target=(id:string)=>id.replace(/\.timer$/,'.service');
   const labels=[supervisor,...timers.keys()],listed=[...labels,target(autostart),target(watchdog)];
-  for(const id of listed)writeFileSync(join(root,id),id,{mode:0o600});
+  const directory=join(root,'units'),wants=join(directory,'timers.target.wants');
+  mkdirSync(wants,{recursive:true,mode:0o700});
+  for(const id of listed)writeFileSync(join(directory,id),text(id),{mode:0o600});
+  function setEnabled(id:string,on:boolean){
+    const timer=timers.get(id)!;
+    if(on)symlinkSync(join(directory,id),join(wants,id));
+    else unlinkSync(join(wants,id));
+    timer.enabled=on;
+  }
+  for(const [id,timer] of timers)if(timer.enabled)setEnabled(id,true);
+  const overrides=new Map<string,{pid?:number;unitFileState?:string}>();
   const state={pid:22,ignore:'',lose:'',queued:'',latched:false},writes:string[]=[];
   const reply=(text:string)=>({code:0,stdout:Buffer.from(text),stderr:Buffer.alloc(0)});
-  const manager:jobs.ManagerCommandPorts={platform:'linux',directory:root,uid,async run(argv){
+  const manager:jobs.ManagerCommandPorts={platform:'linux',directory,uid,async run(argv){
     if(argv[0]==='/usr/bin/crontab' && argv[1]==='-l')return reply('');
     if(argv[0]!=='/usr/bin/systemctl' || argv[1]!=='--user')throw Error('unexpected command');
     const [verb,id]=argv.slice(2).filter(arg=>arg!=='--quiet');
     if(verb==='list-unit-files'||verb==='list-units')return reply(listed.map(unit=>`${unit} loaded`).join('\n'));
     if(!labels.includes(id) && !timers.has(id.replace(/\.service$/,'.timer')))throw Error(`unexpected unit ${id}`);
-    const timer=timers.get(id),pid=id===supervisor?state.pid:0;
+    const timer=timers.get(id),override=overrides.get(id),pid=override?.pid??(id===supervisor?state.pid:0);
     if(verb==='show'){
       const fields=[`Id=${id}`,'LoadState=loaded',`ActiveState=${timer?.active||pid?'active':'inactive'}`,
-        `FragmentPath=${join(root,id)}`,`UnitFileState=${timer?.enabled?'enabled':'disabled'}`];
+        `FragmentPath=${join(directory,id)}`,`UnitFileState=${override?.unitFileState??(timer?.enabled?'enabled':'disabled')}`];
       if(!timer)fields.push(`MainPID=${pid}`); // A timer has no MainPID property.
       if(argv[4]!=='-p'){
         fields.push(`Job=${state.queued===id?'12':''}`,'DropInPaths=','NeedDaemonReload=no');
@@ -82,7 +94,7 @@ async function fixture(active=true,enabled=true){
     }
     const effect=`${verb} ${id}`;writes.push(effect);
     if(state.ignore===effect)return reply('');
-    if(timer && (verb==='disable'||verb==='enable'))timer.enabled=verb==='enable';
+    if(timer && (verb==='disable'||verb==='enable'))setEnabled(id,verb==='enable');
     else if(timer && (verb==='stop'||verb==='start'))timer.active=verb==='start';
     else if(id===supervisor && verb==='stop')state.pid=0;
     else throw Error('unexpected effect');
@@ -106,9 +118,10 @@ async function fixture(active=true,enabled=true){
   const {generation}=fence;
   const history:{intent:{step:string}}[]=[];
   vi.spyOn(migration,'requireApplyUnlatched').mockImplementation(current=>{if(current.firstApply)throw Error('latched');});
-  const record={site,run,managers,snapshot:{restarters:draft(),jobs:[job()]},sessions:[],approved:{generations:{[site.machine]:generation}},
+  const record={site,run,managers,snapshot:{restarters:draft(text),jobs:[job()]},sessions:[],approved:{generations:{[site.machine]:generation}},
     current:async()=>({spec:{cut:{mode:'apply'}},firstApply:state.latched}),state:{targets:[{target:site.machine,history}]}} as unknown as RetainedSite;
-  const bound={...site,[ledgerSources]:siteSources(record,siteTriggers(record,manager),manager)};
+  const triggers=siteTriggers(record,manager),sources=siteSources(record,triggers,manager);
+  const bound={...site,[ledgerSources]:sources};
   const control=inhibit.createRestarterControl(ledgerRestarterPorts(bound,route,manager));
   const from=at('a'),pause=at('b');
   const {name,sha256,bytes}=await control.restarters(bound,from,'migration'),prior={from,artifact:{name,sha256,bytes}};
@@ -120,7 +133,8 @@ async function fixture(active=true,enabled=true){
     await setAdmission(root,run,'services');
     await grantService(root,{run,generation,label:supervisor,mode:'supervisor-v0',definitionSha256:sha(supervisor)});
   }
-  return {root,timers,writes,state,undo,listed,removeReceipt(label:string){
+  return {root,directory,wants,setEnabled,timers,writes,state,undo,listed,manager,overrides,triggers,history,policy:record.snapshot.restarters,
+    observe:()=>sources.observe(site,run),removeReceipt(label:string){
     const saved=inhibit.readRestarterInventory(bound,from,prior.artifact);
     const index=saved.entries.findIndex(row=>row.label===label);
     unlinkSync(join(site.runDir,run,pause.action,pause.slot,`inhibited-${index}.json`));
@@ -145,11 +159,82 @@ it.each([[true,true],[false,true],[true,false],[false,false]])('restores both us
   const result=await f.attempt();
   expect(result.check).toEqual({strictness:'migration',ok:true});
   expect([...f.timers.values()]).toEqual([{active:false,enabled:false},{active:false,enabled:false}]);
+  expect(readdirSync(f.wants)).toEqual([]);
   expect(f.writes.at(-1)).toBe(`stop ${supervisor}`);
   expect((await f.check(result.journal!)).ok).toBe(true);
   expect((await f.restore(result.journal!)).ok).toBe(true);
   expect([...f.timers.values()]).toEqual([{active:true,enabled:true},{active,enabled}]);
+  expect(readdirSync(f.wants).sort()).toEqual(enabled?[autostart,watchdog]:[autostart]);
   expect(f.writes.filter(w=>w.startsWith('start '))).toEqual(active?[`start ${autostart}`,`start ${watchdog}`]:[`start ${autostart}`]);
+});
+
+it.each([watchdog,'fixture-watchdog.service'])('rejects an approved Also grant on %s before inhibition',async unit=>{
+  await expect(fixture(true,true,id=>definition(id)+(id===unit?'[Install]\n Also = sibling.service\n':'')))
+    .rejects.toThrow(`timer-definition-unsupported:${watchdog}`);
+});
+
+it.each([watchdog,'fixture-watchdog.service'])('rejects an approved Alias grant on %s before inhibition',async unit=>{
+  await expect(fixture(true,true,id=>definition(id)+(id===unit?`[Install]\nAlias=other.${id.split('.').at(-1)}\n`:'')))
+    .rejects.toThrow(`timer-definition-unsupported:${watchdog}`);
+});
+
+it.each(['missing','wrong destination','extra wants','alias','disabled with link'])('refuses nonstandard timer links before any write: %s',async kind=>{
+  const f=await fixture(),file=join(f.directory,watchdog),link=join(f.wants,watchdog);
+  if(kind==='missing' || kind==='wrong destination')unlinkSync(link);
+  if(kind==='wrong destination')symlinkSync(join(f.directory,supervisor),link);
+  if(kind==='extra wants'){
+    const other=join(f.directory,'other.target.wants');mkdirSync(other);
+    symlinkSync(`../${watchdog}`,join(other,watchdog));
+  }
+  if(kind==='alias')symlinkSync(file,join(f.directory,'other.timer'));
+  if(kind==='disabled with link')f.timers.get(watchdog)!.enabled=false;
+  expect((await f.attempt()).check).toMatchObject({ok:false,reason:`timer-definition-unsupported:${watchdog}`});
+  expect(f.writes).toEqual([]);
+});
+
+it('refuses a matching timer frame without an inhibit pin',async()=>{
+  const f=await fixture(),frame=await f.observe();
+  const timer=frame.triggers.find(t=>t.label===autostart);
+  if(!timer || !('target' in timer))throw Error('missing timer');
+  f.policy.channels.timer=f.policy.channels.timer.filter(p=>p.id!==autostart);
+  await expect(f.triggers.setTrigger(frame,timer,false,false)).rejects.toThrow(`unsupported-restarter:timer:${autostart}`);
+  expect(f.writes).toEqual([]);
+});
+
+it('stops issuing effects when admission reopens after disable',async()=>{
+  const f=await fixture(),command=f.manager.run,frame=await f.observe();
+  const timer=frame.triggers.find(t=>t.label===autostart);
+  if(!timer || !('target' in timer))throw Error('missing timer');
+  f.manager.run=async(...args)=>{
+    const reply=await command(...args);
+    if(args[0][2]==='show' && args[0][3]===autostart && f.writes.at(-1)===`disable ${autostart}`)
+      await setAdmission(f.root,run,'normal');
+    return reply;
+  };
+  await expect(f.triggers.setTrigger(frame,timer,false,false)).rejects.toThrow(`timer-drift:${autostart}`);
+  expect(await readAdmission(f.root)).toMatchObject({state:'valid',mode:'normal'});
+  expect(f.writes).toEqual([`disable ${autostart}`]);
+});
+
+it.each(['active','enabled'])('refuses an independently %s dispatch service during observation',async state=>{
+  const f=await fixture();
+  f.overrides.set('fixture-watchdog.service',state==='active'?{pid:42}:{unitFileState:'enabled'});
+  await expect(f.observe()).rejects.toThrow(`timer-drift:${watchdog}`);
+  expect(f.writes).toEqual([]);
+});
+
+it('rejects a changed active state before the pause is recorded',async()=>{
+  const f=await fixture();f.history.pop();
+  f.timers.get(watchdog)!.active=false;
+  await expect(f.observe()).rejects.toThrow(`timer-drift:${watchdog}`);
+  expect(f.writes).toEqual([]);
+});
+
+it('rejects a static timer instead of reporting it as disabled',async()=>{
+  const f=await fixture(false,false);
+  f.overrides.set(watchdog,{unitFileState:'static'});
+  await expect(f.observe()).rejects.toThrow(`timer-drift:${watchdog}`);
+  expect(f.writes).toEqual([]);
 });
 
 it('holds a lying stop before the supervisor stops, then reconciles the durable timer intent',async()=>{
@@ -186,7 +271,7 @@ it('requires both the systemd listing and the receipt for each timer',async()=>{
 it('holds by name when the timer definition changes before a write',async()=>{
   const f=await fixture();
   writeFileSync(join(f.root,'replacement'),'changed',{mode:0o600});
-  renameSync(join(f.root,'replacement'),join(f.root,watchdog));
+  renameSync(join(f.root,'replacement'),join(f.directory,watchdog));
   expect((await f.attempt()).check).toMatchObject({ok:false,reason:`timer-drift:${watchdog}`});
   expect(f.writes).toEqual([]);
 });
@@ -201,8 +286,8 @@ it('does not adopt an enable that lacks a finish intent',async()=>{
   const f=await fixture(),result=await f.attempt();
   f.state.ignore=`enable ${autostart}`;
   expect(await f.restore(result.journal!)).toMatchObject({ok:false,reason:`timer-drift:${autostart}`});
-  f.timers.get(watchdog)!.enabled=true;
-  f.timers.get(autostart)!.enabled=true;
+  f.setEnabled(watchdog,true);
+  f.setEnabled(autostart,true);
   expect(await f.undo(result.journal!)).toMatchObject({ok:false,reason:`timer-drift:${watchdog}`});
   expect(f.writes).not.toContain(`start ${watchdog}`);
 });

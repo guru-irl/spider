@@ -100,7 +100,7 @@ export async function runPreflight(args: readonly string[], io: IO, ports?: Pref
     const jobs = jobsChecked(await ports.observeJobs(root), config.role), inputs = await ports.launchInputs(stage, stageSha, config.role);
     if (!sameStage(inputs.service, inputs.detached, stage, stageSha, config.role)) return refuse("binding-mismatch");
     const evidence: LaunchCheck[] = [];
-    for (const input of [...jobs.filter(j => j.active || inputs.service.deployPin).map(j => ({ ...inputs.service, node: j.node, path: j.path })), inputs.detached]) {
+    for (const input of [...jobs.filter(j => j.active || inputs.service.deployPin).map(j => ({ ...inputs.service, node: j.node, path: j.active ? j.path : inputs.service.path })), inputs.detached]) {
       const check = await ports.launch(input); if (!check.ok) return refuse(reasons.has(check.reason) ? check.reason : "unavailable");
       if (evidence.length && JSON.stringify(check) !== JSON.stringify(evidence[0])) return refuse("stage-digest");
       evidence.push(check);

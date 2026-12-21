@@ -108,9 +108,14 @@ async function sample(site:Site,q:Request,ports:InstalledPorts) {
   const stage:Stage = {archiveSha256:input.archiveSha256,workerSha256:input.workerSha256,node:input.node,manifest:input.manifest};
   assert((await ports.verifyReleaseTree(site,stage,input.installedRoot)).ok && await ports.verifyLaunchBinding(site,input));
   const shim = pinnedFile(input.shim), launcher = pinnedFile(input.launcher), service = pinnedFile(input.service), settings = pinnedFile(input.settings);
-  const cli = lstatSync(input.cli.path);
-  assert(cli.isSymbolicLink() && resolve(dirname(input.cli.path),readlinkSync(input.cli.path)) === join(input.installedRoot,"dist/roam/cli.mjs") &&
-    realpathSync(input.cli.path) === join(input.installedRoot,"dist/roam/cli.mjs"));
+  const expectedCli = join(input.installedRoot,"dist/roam/cli.mjs");
+  const cliMatches = () => {
+    const cli = lstatSync(input.cli.path);
+    return realpathSync(input.cli.path) === expectedCli && (cli.isSymbolicLink()
+      ? resolve(dirname(input.cli.path),readlinkSync(input.cli.path)) === expectedCli
+      : input.cli.path === expectedCli && cli.isFile() && cli.nlink === 1 && !(cli.mode & 0o022));
+  };
+  assert(cliMatches());
   const [marker,commit,...extra] = input.build.split("\n"), parsed = parseBuildId(marker);
   assert(!extra.length && parsed && !parsed.dirty && parsed.sha !== "unknown" && /^SPIDER_BUILD_COMMIT=[a-f0-9]{40}$/.test(commit) && commit.slice(20).startsWith(parsed.sha));
   const extension = safeRead(join(input.installedRoot,"dist/extension.js"),256*1024*1024).subarray(0,16384).toString("utf8");
@@ -129,7 +134,7 @@ async function sample(site:Site,q:Request,ports:InstalledPorts) {
     await ports.verifyPublication(site,input) && await ports.verifyLaunchBinding(site,input) && (site.role === "box" || await ports.verifyHubBinding(site,input,pointer)));
   assert(pinnedFile(input.pointer).equals(pointer) && pinnedFile(input.shim).equals(shim) && pinnedFile(input.launcher).equals(launcher) &&
     pinnedFile(input.service).equals(service) && pinnedFile(input.settings).equals(settings) &&
-    lstatSync(input.cli.path).isSymbolicLink() && realpathSync(input.cli.path) === join(input.installedRoot,"dist/roam/cli.mjs"));
+    cliMatches());
   return {run:q.run,step:q.step,revision:q.revision,specSha256:q.specSha256,generation:input.generation,settingsSha256:sha(settings),
     filesSha256:input.workerSha256,pointerSha256:sha(pointer),shimSha256:sha(shim),launchSha256,releaseSha256:input.releaseSha256,
     native:{ok:true,launchSha256},homes:offline.homes,censusAt:offline.censusAt};

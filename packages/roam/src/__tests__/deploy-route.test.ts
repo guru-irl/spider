@@ -10,7 +10,6 @@ import * as owner from "../deploy-owner";
 import { actionId, canonicalJson, encodeReceipt, encodeRequest, jobArgv, type Request, type Stage } from "../deploy-wire";
 import * as compose from "../deploy-compose";
 import * as stages from "../deploy-stage";
-import * as hubStage from "../deploy-hub-stage";
 import { workerPins } from "../fleet-record";
 import { parseSnapshot } from "../deploy-wire";
 import { snapshotSite, openDeployRoute } from "../deploy-route";
@@ -631,27 +630,43 @@ test("only the enrolled box route can settle a pre-spec snapshot",async({onTestF
   const f=await harness(onTestFinished,"/synthetic",root), target=f.site.machine;
   const pins=workerPins(run,{[target]:sha}), hash=(bytes:string|Buffer)=>createHash("sha256").update(bytes).digest("hex");
   const stage={...f.stage,manifest:{artifact:{name:"tree.json",sha256:sha,bytes:100},from:pins.bootstrap[target]}};
-  const approval={attempt:run,hub:other,controller:other,archiveSha256:sha};
+  const hub={root,agentDir:join(root,"agent"),machine:other,role:"hub",runDir:join(root,"roam/deploy/runs")};
+  const approval={attempt:run,hub:other,controller:other,archiveSha256:sha,platformsSha256:sha};
   const managerRoute={coreId:"box-core",socket:"/fixture/core.sock"},label="spider-roam-supervisor-v0.service";
   const section={reserveBytes:10,roots:{approved:["/fixture"],transcripts:[],formerWriters:[],state:[]},
     managers:[{kind:"systemd",id:label,owner:501,route:managerRoute}],shim:{path:"/loader",sha256:sha}};
-  const policy=canonicalJson({v:2,machines:{[target]:section}});
-  const cut={attempt:run,approval:hash(canonicalJson(approval)),policy:hash(policy),old:{[target]:sha},window:{start:0,end:Number.MAX_SAFE_INTEGER}};
-  vi.spyOn(hubStage,"stageSite").mockResolvedValue({ref:{receipt:{sha256:sha}},policy:{[target]:10},policyDocument:policy} as Awaited<ReturnType<typeof hubStage.stageSite>>);
-  const retained={cut,archive:sha,scope:{cohort:[{id:target,core:"box-core"}]},context:{router:run}};
+  const hubSection={...section,managers:[{kind:"launchd",id:"com.spider.roam.hub-v0",owner:501,route:{coreId:"hub-core",socket:"/fixture/hub.sock"}}]};
+  const policy=canonicalJson({v:2,machines:{[target]:section,[other]:hubSection}});
+  const cut={mode:"trial",policy:hash(policy),old:{[target]:sha,[other]:sha},attempt:run,approval:hash(canonicalJson(approval)),window:{start:0,end:Number.MAX_SAFE_INTEGER}};
+  const retained={cut,archive:sha,scope:{cohort:[{id:target,core:"box-core"},{id:other,core:"hub-core"}]},context:{router:run}};
   const doc=canonicalJson({approval,cut});
   await writeFile(join(dir,"cut.json"),doc,{mode:0o600});
   await writeFile(join(dir,"cut-pin.json"),canonicalJson({pin:{attempt:run,sha256:hash(doc),bytes:doc.length},cut}),{mode:0o600});
   const used=join(root,"roam/deploy/approval-attempts");await mkdir(used,{mode:0o700});
   await writeFile(join(used,`${run}.json`),canonicalJson({version:1,attempt:run,archiveSha256:sha}),{mode:0o600});
-  const member={ctx:{site:f.site,stage},core:"box-core",route:f.route};
-  vi.spyOn(compose,"openDeployment").mockResolvedValue({approval,pins,retained,sites:new Map<string,unknown>([[target,member],[other,{core:"hub-core"}]])} as unknown as compose.OwnerDeployment);
-  vi.spyOn(stages,"verifyStage").mockResolvedValue({ok:true});
+  const inputs=join(root,"roam/deploy/cut-inputs");
+  await mkdir(inputs,{mode:0o700});
+  await writeFile(join(inputs,`${cut.policy}.json`),policy,{mode:0o600});
+
+  // A snapshot settles an existing stage. Supply its pinned request and extraction.
+  const stageSlot=`observe-${"b".repeat(32)}`;
+  const requestStage={run,target,core:"box-core",cutSha256:hash(doc),approvalSha256:cut.approval,stage,policySha256:cut.policy,slot:stageSlot};
+  const extraction:stages.Extraction={worker:stage,packageDir:join(f.site.root,"roam/deploy/staged",sha,"package"),
+    manifest:stage.manifest.artifact,nodeArtifact:{name:"node",bytes:12,sha256:stage.node.sha256},transferMs:1,preparationMs:1};
+  await writeFile(join(dir,`stage-${target}.json`),canonicalJson(requestStage),{mode:0o600});
+  await mkdir(join(dir,"stage",stageSlot),{recursive:true,mode:0o700});
+  await writeFile(join(dir,"stage",stageSlot,"stage.json"),canonicalJson(extraction),{mode:0o600});
+  const verify=vi.spyOn(stages,"verifyStage").mockResolvedValue({ok:true});
+  const member={ctx:{site:f.site,stage,verify:stages.verifyStage},core:"box-core",route:f.route,peer:f.peer};
+  const sites=new Map<string,unknown>([[target,member],[other,{core:"hub-core",ctx:{site:hub}}]]);
+  vi.spyOn(compose,"openDeployment").mockResolvedValue({approval,pins,retained,sites,
+    platforms:new Map([[target,"linux-x64"]]),release:{archiveSha256:sha,pi:f.peer.pi}} as unknown as compose.OwnerDeployment);
   member.core="different";
   await expect(snapshotSite(root,run,target,"start")).rejects.toThrow();expect(f.launches).toBe(0);
   member.core="box-core";
   await expect(snapshotSite(root,run,target,"start")).rejects.toThrow("snapshot-pending");
   expect(f.launches).toBe(1);
+  expect(verify).toHaveBeenCalledWith(f.route,f.peer,f.site,stage);
   const request=[...f.files.keys()].find(file=>file.endsWith("/request.json"))!,q=parseSnapshot(f.files.get(request)!);
   const slot=request.slice(0,-"request.json".length);
   const facts={homes:[],sessions:[],rosterSha256:hash("[]"),settingsSha256:sha,policySha256:sha,deployPolicySha256:cut.policy,loader:"/loader",loaderSha256:sha,

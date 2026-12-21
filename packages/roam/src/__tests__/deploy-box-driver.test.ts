@@ -244,7 +244,7 @@ it('binds the replacement service to its own converted install and rechecks the 
   const {record}=m.migration;
   const planned=hash(Buffer.from(renderSupervisorUnit({node:f.job.node,supervisor:join(f.newPkg,'dist/roam/supervisor.mjs'),
     coreUnit:'spider-core.service',globalRoot:f.site.root,mode:'v0'})));
-  Object.assign(record.snapshot,{jobs:[f.job],publication:{serviceSha256:planned}});
+  Object.assign(record.snapshot,{installed:{packageDir:f.oldPkg,treeSha256:f.inputs.before.tree,legacy:{nativeRoot:f.oldPkg}},jobs:[f.job],publication:{serviceSha256:planned}});
   expect(installedService(record)).toBeUndefined();
   await publishBox(f.site,f.first,createBoxDriver({...f.deps,migration:m.migration}));
   expect(hash(readFileSync(f.unitPath))).toBe(planned);

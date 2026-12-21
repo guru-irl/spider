@@ -23,7 +23,7 @@ export type LedgerTrigger = Pin & (
 export type LedgerObservation = {
   machine: string; run: string; boot: string; core: PinnedCoreRoute; epoch: CoreEpoch; owner: RestarterInventory['owner'];
   coverage: Readonly<Record<Channel, boolean>>; expected: readonly Expected[]; triggers: readonly LedgerTrigger[];
-  service: { original: { pid: number; birth: string } | null; definition: string; pid: number | null; birth: string | null; authorized: boolean };
+  service: { priorDefinition?:string; original: { pid: number; birth: string } | null; definition: string; pid: number | null; birth: string | null; authorized: boolean };
 };
 // The adapter binds the approved inventory independently of discovery. Each write must
 // compare the supplied observation under its native lock and sync before returning.
@@ -123,6 +123,8 @@ export async function observeRestarters(site: Site, run: string, route: PinnedCo
   requireProof(frame.triggers.every(t => typeof t.label === 'string' && /^[A-Za-z0-9][A-Za-z0-9_.@:-]{0,254}$/.test(t.label)));
   const job = await managed(site.root, manager, frame);
   const service = frame.service;
+  const switchDefinition=service.priorDefinition??job.sha;
+  requireProof(digest(switchDefinition) && (service.priorDefinition===undefined || manager.platform==='linux' && service.priorDefinition!==job.sha));
   const baseline=source.serviceBaseline;
   requireProof(baseline==='enabled' || baseline==='disabled');
   if(!transition)requireProof(job.enabled===(job.active?baseline:'disabled'));
@@ -147,7 +149,7 @@ export async function observeRestarters(site: Site, run: string, route: PinnedCo
     // One physical switch can cover multiple policy channels. Bind the links
     // to its definition rather than inventing independently disabled switches.
     if('linked' in t){
-      requireProof('owned' in pin && pin.owned && (t.linked==='service'?t.label===job.id && t.definition===job.sha:
+      requireProof('owned' in pin && pin.owned && (t.linked==='service'?t.label===job.id && t.definition===switchDefinition:
         t.channel==='shell' || frame.triggers.some(r=>r.channel==='keep' && r.label===t.label)));
       excluded.push(canonicalJson(t));continue;
     }
@@ -171,7 +173,7 @@ export async function observeRestarters(site: Site, run: string, route: PinnedCo
     }
   }
   if (terminals) requireProof(Object.keys(terminals).every(key => panes.has(key)));
-  const definition = canonicalJson({ baseline, original: service.original, sha: job.sha, path: job.path, excluded: createHash('sha256').update(canonicalJson(excluded.sort())).digest('hex') });
+  const definition = canonicalJson({ baseline, original: service.original, sha: switchDefinition, path: job.path, excluded: createHash('sha256').update(canonicalJson(excluded.sort())).digest('hex') });
   // A10 orders by id. Close dormant triggers before stopping the service.
   entries.push(record(job.id, `z-service:${job.id}`, definition, job.active, 'service'));
   const inventory: RestarterInventory = { machine: frame.machine, boot: frame.boot, core: { id: route.coreId, socket: route.socket, epoch:frame.epoch }, owner: frame.owner, unknown: [], entries };

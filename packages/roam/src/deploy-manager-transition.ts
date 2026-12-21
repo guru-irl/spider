@@ -51,13 +51,15 @@ export function managerTransition(site:Site,prior:Ref,at:At,generation:number):{
     check(a.state==='valid' && a.mode===mode && a.run===run && a.generation===generation);
     if(mode==='services'){
       const permit=readServicePermit(site.root,row.label);
-      check(permit?.run===run && permit.generation===generation && permit.mode===serviceMode(row.label) && permit.definitionSha256===sha);
+      const service=(await source.observe(site,run)).service;
+      check((service.priorDefinition??service.definition)===sha);
+      check(permit?.run===run && permit.generation===generation && permit.mode===serviceMode(row.label) && permit.definitionSha256===service.definition);
     }
   }
   async function observe(restoring=false){
     const {job,inventory,frame}=await observeRestarters(site,run,route,manager,undefined,restoring?'restore':'pause');
     checkCoreEpoch(saved.core,inventory.core);
-    check(job.id===row.label && job.sha===sha && !job.masked && frame.boot===saved.boot);
+    check(job.id===row.label && (frame.service.priorDefinition??job.sha)===sha && !job.masked && frame.boot===saved.boot);
     const expected={...saved,entries:saved.entries.map(e=>({...e,enabled:e===row && job.active,recovery:e===row && job.active}))};
     const actual={...inventory,entries:[...inventory.entries].sort((a,b)=>a.id<b.id?-1:a.id>b.id?1:0)};
     check(canonicalJson(expected)===canonicalJson(actual));

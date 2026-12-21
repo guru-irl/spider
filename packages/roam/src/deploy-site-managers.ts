@@ -1,3 +1,4 @@
+import {installedService} from './deploy-service-replacement';
 import {managerTransition} from './deploy-manager-transition';
 import {readMigrationRoster} from './deploy-ledger-site-evidence';
 import {localBootId} from '@spider/herdr/sessions/id-lock';
@@ -21,14 +22,20 @@ export function siteSources(record:RetainedSite,triggers:TriggerIO,manager:Manag
   const unit=enrolled.units.find(row=>row.id===backend.targets[0].id);
   requireSite(unit && (unit.unitFileState==='disabled' || unit.unitFileState===(platform==='darwin'?'loaded':'enabled') && unit.active),'manager-baseline');
   const source:LedgerSources={manager,route,serviceBaseline:unit.unitFileState==='disabled'?'disabled':'enabled',
-    async verifyStopped(){requireSite((await jobs.verifyDrained(site.root,snapshot.jobs)).ok,'manager-running');},async observe(target,id){
+    async verifyStopped(){
+      const changed=installedService(record);
+      const expected=snapshot.jobs.map(job=>job.label===changed?.label?{...job,definitionSha256:changed.successor}:job);
+      requireSite((await jobs.verifyDrained(site.root,expected)).ok,'manager-running');
+    },async observe(target,id){
     requireSite(target.machine===site.machine && target.root===site.root && id===run,'manager-origin');
     await record.current();
     const frame=await triggers.sample(route,run),boot=await localBootId();
     requireSite(boot && frame.boot===boot && canonicalJson(frame.core)===canonicalJson(route) && (site.role==='hub'?frame.owner?.label===`com.spider.deploy.${run}`:frame.owner===null),'manager-route');
     const service=await backend.read(backend.targets[0]);
     const saved=snapshot.jobs.filter(j=>j.label===service.id);
-    requireSite(saved.length===1 && saved[0].definitionSha256===service.sha,'manager-definition');
+    const changed=installedService(record);
+    requireSite(saved.length===1 && (changed?changed.label===service.id && changed.successor===service.sha:
+      saved[0].definitionSha256===service.sha),'manager-definition');
     const prior=saved[0],original=prior.active?{pid:prior.pid,birth:prior.birth}:null;
     const observed=(await jobs.observeJobs(site.root)).filter(j=>j.label===service.id);
     requireSite(observed.length===1 && observed[0].pid===service.pid && observed[0].definitionSha256===service.sha &&
@@ -44,7 +51,7 @@ export function siteSources(record:RetainedSite,triggers:TriggerIO,manager:Manag
       managerTransition(target,inputs.external,{run,action:pause.action,slot:'act'},generation).verifyRestored(job.pid,job.birth);
       authorized=true;
     }
-    return {...frame,machine:site.machine,run,service:{definition:service.sha,original,pid:job.pid,birth:job.birth,authorized}};
+    return {...frame,machine:site.machine,run,service:{definition:service.sha,...(changed?{priorDefinition:changed.prior}:{}),original,pid:job.pid,birth:job.birth,authorized}};
   },async setKeep(frame,pane,enabled){
     requireSite(canonicalJson(await source.observe(site,run))===canonicalJson(frame),'holder-drift');
     await triggers.setKeep(frame,pane,enabled);

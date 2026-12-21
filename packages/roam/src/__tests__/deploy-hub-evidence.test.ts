@@ -1,3 +1,6 @@
+import {readinessForHead} from '../deploy-site-handlers';
+import type {RetainedSite} from '../deploy-site-record';
+import type {SiteReadiness} from '../deploy-preflight';
 import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -69,4 +72,19 @@ test('an apply boundary label without replayed completion evidence cannot releas
     const source={intent:{action,step}} as Parameters<typeof verify>[2];
     expect(verify(spec,row,source)).toBe(false);
   }
+});
+
+
+test('published sites must read the installed release, never the old handler',async()=>{
+  const machine='11111111-1111-4111-8111-111111111111',digest='a'.repeat(64);
+  const sample:SiteReadiness={machine,specSha256:digest,workerSha256:digest,settingsSha256:digest,authoritySha256:digest,scopeSha256:digest,
+    at:1000,revision:12,stage:null,homes:[],busy:[],compatible:true,reserved:true,inhibited:true,routerHandoff:true,reloadDrain:true};
+  const installed={intent:{step:'install',action:digest},result:{kind:'success',digest}};
+  const record={site:{machine},current:async()=>{},state:{revision:12,specSha256:digest,progress:{converted:true},firstApply:{},applyIntent:{},
+    spec:{cut:{mode:'apply'},workers:{[machine]:digest},settings:{[machine]:digest},scopeSha256:digest,authoritySha256:digest},
+    targets:[{target:machine,history:[installed]}]}} as unknown as RetainedSite;
+  const old=async():Promise<never>=>{throw Error('old-handler');};
+  await expect(readinessForHead(record,old,undefined)).rejects.toThrow('apply-readiness-missing');
+  await expect(readinessForHead(record,old,async()=>({...sample,revision:11}))).rejects.toThrow('apply-readiness-mismatch');
+  await expect(readinessForHead(record,old,async(_,action)=>{expect(action).toBe(digest);return sample;})).resolves.toEqual(sample);
 });

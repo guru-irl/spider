@@ -1,3 +1,4 @@
+import type {SiteReadiness} from './deploy-preflight';
 import {observeConversion} from './deploy-ledger-observe';
 import {sitePreparation} from './deploy-site-preparation';
 import {noChangeHandler} from './deploy-site-no-change';
@@ -24,6 +25,7 @@ import type {TrialHandlers,TrialRequest,TrialInputs} from './deploy-wire';
 
 type Preparation=Omit<TrialWorkerIO['preparation'],'approvedScope'|'cold'|'readInventory'|'settlement'|'retirementProof'>;
 export type SiteBindings={
+  publishedReadiness?(record:RetainedSite,installAction:string):Promise<SiteReadiness>;
   apply?(record:RetainedSite):NonNullable<TrialWorkerIO['apply']>['phases'];
   ports(site:Site,run:string):MigrationPorts;
   triggers:TriggerIO;probe:ProbeIO;launch:LaunchIO;
@@ -82,14 +84,29 @@ function ref(site:Site,from:Pin['ref']['from'],name:string):Pin {
   const bytes=privateBytes(artifactPath(site,from.run,from.action,from.slot,name),1048576);
   return {machine:site.machine,ref:{from,artifact:{name,bytes:bytes.length,sha256:sha(bytes)}}};
 }
-async function refresh(ctx:Awaited<ReturnType<typeof physicalTrialGrant>>,worker:WorkerTrial,q:TrialRequest,input:TrialInputs['refresh']):ReturnType<TrialHandlers['refresh']>{
+/** A successful publication replaces the v14 pointer the old probe authenticates. */
+export async function readinessForHead(record:RetainedSite,legacy:()=>Promise<SiteReadiness>,
+    published:SiteBindings['publishedReadiness']):Promise<SiteReadiness> {
+  const {site:{machine},state}=record,{spec}=state;
+  const install=state.targets.find(t=>t.target===machine)?.history.find(e=>e.intent.step==='install' && e.result?.kind==='success');
+  if (!install) return legacy();
+  requireSite(spec.cut.mode==='apply' && state.progress.converted && state.firstApply && state.applyIntent && published,'apply-readiness-missing');
+  await record.current();
+  const row=await published(record,install.intent.action);
+  await record.current();
+  requireSite(row.machine===machine && row.specSha256===state.specSha256 && row.revision===state.revision &&
+    row.workerSha256===spec.workers[machine] && row.settingsSha256===spec.settings[machine] &&
+    row.authoritySha256===spec.authoritySha256 && row.scopeSha256===spec.scopeSha256,'apply-readiness-mismatch');
+  return row;
+}
+async function refresh(ctx:Awaited<ReturnType<typeof physicalTrialGrant>>,worker:WorkerTrial,q:TrialRequest,input:TrialInputs['refresh'],bindings:SiteBindings):ReturnType<TrialHandlers['refresh']>{
   const {site,record,legacy,grant}=ctx,{state,approved,run}=record,machine=site.machine;
   if(input.kind==='permit')return {kind:'permit',pin:await worker.refresh(input.pin)};
   const action=input.kind==='cold'?input.action:q.action;
   const at={run,action,slot:`observe-${input.nonce.replaceAll('-','')}`};
   const dir=dirname(artifactPath(site,run,action,at.slot,'read.json'));
   privateDirectory(dir,true);
-  if(input.kind==='readiness')return {kind:'readiness',pin:publishSitePin(site,at,'readiness.json',encode(await legacy.readiness()))};
+  if(input.kind==='readiness')return {kind:'readiness',pin:publishSitePin(site,at,'readiness.json',encode(await readinessForHead(record,legacy.readiness,bindings.publishedReadiness?.bind(bindings))))};
   if(input.kind==='conversion') {
     const result=await observeConversion(record,grant.io.preparation,at,input.nonce);
     return {kind:'conversion',pin:publishSitePin(site,at,'conversion.json',encode(result))};
@@ -138,7 +155,7 @@ export function siteHandlers(bindings:SiteBindings):Omit<TrialHandlers,'deliver'
   const confirmNoChange=noChangeHandler(bindings.ports);
   return {
     confirmNoChange,
-    refresh:(site,q,input)=>run(site,q,input.head,(ctx,worker)=>refresh(ctx,worker,q,input)),
+    refresh:(site,q,input)=>run(site,q,input.head,(ctx,worker)=>refresh(ctx,worker,q,input,bindings)),
     async roster(site,q,input){const record=await retained(site,q,input.head);return {sessions:readTrialRoster(record.state,site).roster.sessions};},
     async revoke(site,q,input){
       if(input.unchanged)await confirmNoChange(site,q.run,{head:input.head,action:input.unchanged});

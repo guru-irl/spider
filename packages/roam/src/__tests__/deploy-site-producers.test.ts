@@ -516,3 +516,16 @@ test('the hub baseline is enabled and running unless explicitly left disabled',(
   expect(producers.matchManagerInventory([{...manager,action:'leave',baseline:'disabled'}],disabled)).toBe(true);
   expect(producers.matchManagerInventory([{...manager,action:'leave',baseline:'disabled'}],observation)).toBe(false);
 });
+
+
+test('site policy binds each unique owner probe and its bounded retry budget',()=>{
+  const command={path:'/opt/bin/idle',argv:['--read-only'],sha256:'a'.repeat(64)};
+  const probe={session:machine,command,timeoutMs:2000,deferMs:1000,maxDefers:3};
+  const policy=(quiesce:unknown)=>bytes({v:2,machines:{[machine]:{...section,quiesce}}});
+  const good=policy([probe]);
+  expect(parseDeployPolicy(good).machines[machine].quiesce).toEqual([probe]);
+  expect(()=>reservePolicy(policy([{...probe,maxDefers:2}]),sha(good),[machine])).toThrow();
+  for(const bad of [null,[probe,probe],...[{session:'other'},{timeoutMs:0},{deferMs:-1},{maxDefers:1.5},{maxDefers:1000000},
+      {extra:true},...[{path:'relative'},{path:'/opt/../probe'},{sha256:'bad'},{argv:['bad\0arg']},{argv:[1]},{shell:true}].map(v=>({command:{...command,...v}}))]
+    .map(change=>[{...probe,...change}])])expect(()=>parseDeployPolicy(policy(bad))).toThrow(/reserve-invalid|invalid-input/);
+});

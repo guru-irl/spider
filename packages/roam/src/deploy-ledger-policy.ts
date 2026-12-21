@@ -13,7 +13,8 @@ export type RestarterChannel=typeof restarterChannels[number];
 export type TriggerPin={id:string;owner:number;definitionSha256:string;action:'inhibit'|'leave'};
 export type RestarterPolicy={channels:Record<RestarterChannel,TriggerPin[]>};
 export type LaunchPin={session:string;sha256:string;router:boolean};
-export type DeployMachinePolicy={macSwitch?:import('./deploy-mac-switch').MacSwitch;launches?:LaunchPin[];legacy?:import('./deploy-site-producers').LegacyIdentity;native:NativePolicy;platform:'darwin'|'linux';arch:'arm64'|'x64';nodePath:string;restarters:RestarterPolicy;reserveBytes:number;roots:{approved:string[];transcripts:string[];
+export type OwnerQuiesce={session:string;command:{path:string;argv:string[];sha256:string};timeoutMs:number;deferMs:number;maxDefers:number};
+export type DeployMachinePolicy={quiesce?:OwnerQuiesce[];macSwitch?:import('./deploy-mac-switch').MacSwitch;launches?:LaunchPin[];legacy?:import('./deploy-site-producers').LegacyIdentity;native:NativePolicy;platform:'darwin'|'linux';arch:'arm64'|'x64';nodePath:string;restarters:RestarterPolicy;reserveBytes:number;roots:{approved:string[];transcripts:string[];
   formerWriters:{path:string;scope:'worktree'|'repo';project?:string}[];state:string[]};
   managers:DeployManagerPolicy[];shim?:{path:string;sha256:string}};
 export type DeployPolicy={v:2;machines:Record<string,DeployMachinePolicy>};
@@ -46,7 +47,22 @@ export function parseDeployPolicy(bytes:Buffer):DeployPolicy {
     if (policyObject(value) && !hasRestarterChannels(value.restarters)) throw new MissingRestarterChannels();
     policyCheck(isMachineId(machine) && policyObject(value));
     const fields=['arch','managers','native','nodePath','platform','reserveBytes','restarters','roots',
-      ...['launches','legacy','shim','macSwitch'].filter(key=>Object.hasOwn(value,key))].sort().join();
+      ...['launches','legacy','shim','macSwitch','quiesce'].filter(key=>Object.hasOwn(value,key))].sort().join();
+    if(Object.hasOwn(value,'quiesce')){
+      policyCheck(Array.isArray(value.quiesce) && value.quiesce.length<=4096);
+      const sessions=new Set<string>();
+      for(const probe of value.quiesce){
+        policyCheck(policyKeys(probe,'command,deferMs,maxDefers,session,timeoutMs') && isMachineId(probe.session) && !sessions.has(probe.session));
+        sessions.add(probe.session);
+        const {command,timeoutMs,deferMs,maxDefers}=probe;
+        policyCheck(policyKeys(command,'argv,path,sha256') && policyPath(command.path) && policyDigest(command.sha256) &&
+          Array.isArray(command.argv) && command.argv.length<=64 && command.argv.every(a=>typeof a==='string' && a.length<=4096 && !/[\x00-\x1f\x7f]/.test(a)));
+        policyCheck(typeof timeoutMs==='number' && Number.isSafeInteger(timeoutMs) && timeoutMs>0 && timeoutMs<=30000 &&
+          typeof deferMs==='number' && Number.isSafeInteger(deferMs) && deferMs>0 && deferMs<=60000 &&
+          typeof maxDefers==='number' && Number.isSafeInteger(maxDefers) && maxDefers>=0 && maxDefers<=100 &&
+          timeoutMs+(timeoutMs+deferMs)*maxDefers<=120000);
+      }
+    }
     if(Object.hasOwn(value,'launches'))policyCheck(Array.isArray(value.launches) && value.launches.length<=4096 &&
       value.launches.every(p=>policyKeys(p,'router,session,sha256') && isMachineId(p.session) && policyDigest(p.sha256) && typeof p.router==='boolean'));
     policyCheck(policyKeys(value,fields) &&

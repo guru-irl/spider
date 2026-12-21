@@ -1,3 +1,4 @@
+import { scanPrivateState, UnexplainedPrivateStore } from "./deploy-private-state";
 import { userDataDirectory, userDataFile } from "./user-data-integrity";
 import { matchApprovedRoots, recheckApprovedRoots, type RootObservation } from "./deploy-site-producers";
 import { createHash } from "node:crypto";
@@ -105,17 +106,16 @@ function pruneStores(roots:readonly string[],prefixes:readonly string[]=[]) {
     return parts.some((part,i)=>part==='scratch' && (i ? parts[i-1] : basename(root))==='.spider');
   });
 }
-function scan(roots:readonly string[],pruned:(file:string)=>boolean):Set<string> {
+function scan(roots:readonly string[],pruned:(file:string)=>boolean,budget={remaining:LIMIT}):Set<string> {
   const files = new Set<string>(), stack = [...roots].sort(order).reverse();
-  let count = 0;
   while (stack.length) {
     const dir = stack.pop()!;
     if (pruned(dir)) continue;
     directory(dir);
     const before = lstatSync(dir);
     const names = readdirSync(dir).sort(order);
-    count += names.length;
-    if (count > LIMIT) fail();
+    budget.remaining -= names.length;
+    if (budget.remaining < 0) fail();
     for (const name of names) {
       const file = join(dir,name);
       if (pruned(file)) continue;
@@ -328,7 +328,9 @@ export function listSettlementStores(site:Site,scope:DiscoveryScope):SettlementS
         }
       }
     });
-    const walked=scan(roots,pruned);
+    const runtime=scanPrivateState(site,candidates);
+    const walked=scan(roots,file=>file===runtime.root || pruned(file),{remaining:LIMIT-runtime.selected.size});
+    for(const file of runtime.selected)walked.add(file);
     for (const file of walked) {
       if (/\.(?:db|sqlite|sqlite3)$/i.test(file)) add(file);
       const sidecar=/^(.*?)(?:-wal|-shm|-journal|-mj.*)$/.exec(file);
@@ -341,8 +343,10 @@ export function listSettlementStores(site:Site,scope:DiscoveryScope):SettlementS
       if (!userDataFile(st) || realpathSync(file)!==file) fail();
       stores.push(file);
     }
+    runtime.recheck();
+    checkDiscoveryScope(scope);
     return {version:1,machine:site.machine,root:site.root,stores,absent};
-  } catch {return fail();}
+  } catch(error) {if(error instanceof UnexplainedPrivateStore)throw error;return fail();}
 }
 
 export async function discoverEnrolledSources(site:Site, scope:DiscoveryScope, proof?:RetirementInventoryProof, preSettlement?:FormerWriters):Promise<Inventory> {
@@ -495,7 +499,10 @@ export async function discoverSources(site:Site, scope?:DiscoveryScope, proof?:R
       if (has("roam_operations") && db.prepare("SELECT 1 FROM roam_operations WHERE result_json IS NULL OR typeof(result_json) <> 'text' OR json_valid(result_json) = 0 OR json_type(result_json) <> 'object' LIMIT 1").get()) fail();
       if (has("freeze_journal") && db.prepare("SELECT 1 FROM freeze_journal WHERE state IS NULL OR state NOT IN ('complete','aborted') LIMIT 1").get()) fail();
     });
-    const walked = scan(top,pruned);
+    const runtime=scanPrivateState(site,new Set([...files.keys(),...retiredPaths]));
+    const budget={remaining:LIMIT-runtime.selected.size};
+    const walked=scan(top,file=>file===runtime.root || pruned(file),budget);
+    for(const file of runtime.selected)walked.add(file);
     const auxiliary = [join(site.root,"usage.db"),join(roam,"intercom","queue.db")];
     for (const file of auxiliary) if (walked.has(file)) {if (files.has(file)) fail(); state.add(file);}
     for (const name of ["locks","v0-locks","move-folder-locks"]) {
@@ -535,6 +542,16 @@ export async function discoverSources(site:Site, scope?:DiscoveryScope, proof?:R
         }
       });
     }
+    // Explicit references still receive normal coverage. Never recursively
+    // select the runtime tree itself (or an ancestor) as a backup input.
+    const selectedDirs:string[]=[];
+    for(const file of new Set([...state,...transcriptRoots])){
+      if(inside(file,runtime.root))fail();
+      if(!inside(runtime.root,file))continue;
+      if(lstatSync(file).isDirectory())selectedDirs.push(file);
+      else walked.add(file);
+    }
+    for(const file of scan(selectedDirs,pruned,budget))walked.add(file);
     if (!walked.has(global)) fail();
     for (const entry of retired?.entries ?? []) if (entry.kind!=='absent-registration') {
       if (!walked.has(entry.path) || files.has(entry.path)) fail();state.add(entry.path);
@@ -584,8 +601,10 @@ export async function discoverSources(site:Site, scope?:DiscoveryScope, proof?:R
     checkRetired();
     const body = {sources,stores:[global,...files.keys()].sort(order),state:[...state].sort(order),replyBytes:identity.limits.replyBytes,...(retired?{retired}:{})};
     if (canonicalJson(readLocalIdentity(site.root)) !== canonicalJson(identity)) fail();
+    runtime.recheck();
+    checkDiscoveryScope(scope);
     return {...body,digest:digestInventory(body)};
-  } catch {return fail();}
+  } catch(error) {if(error instanceof UnexplainedPrivateStore)throw error;return fail();}
 }
 
 export function checkRetiredInventory(input:Inventory,run:string):void {

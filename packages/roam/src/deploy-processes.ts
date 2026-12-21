@@ -305,13 +305,23 @@ export async function readObservedTerminal(site:Site, record:PresenceRecord, por
   if (matching.length !== 1 || !isDeepStrictEqual(mapping,matching[0]) || last.address !== terminal.address || last.state !== "live" || last.pid !== pid || last.created_ms !== createdAt || last.identity !== identity || !isDeepStrictEqual(terminalPlacement(last.labels),savedPlacement)) return null;
   return {id:terminal.terminalId,address:terminal.address,core:terminal.coreId,createdAt,pid,birth:shell.startIdentity,cwd,placement:savedPlacement,members};
 }
-export function readScratchRoots(site:Site):string[] {
+export function readScratchRoots(site:Site,preStopStores?:readonly string[]):string[] {
   const roots = new Set<string>();
   const add = (path:unknown) => {
     if (typeof path !== "string" || !isAbsolute(path) || resolve(path) !== path) throw Error("scratch-path-invalid");
     roots.add(path);
   };
   add(join(site.root,"scratch"));
+  // Before settlement we cannot open the catalog. Private stores and
+  // their runtime directories share the same store-key digest.
+  if(preStopStores){
+    for(const file of preStopStores){
+      add(join(dirname(file),'scratch'));
+      if(dirname(file)===join(site.root,'roam','stores') && /^[a-f0-9]{64}\.db$/.test(basename(file)))
+        add(join(site.root,'roam','state',basename(file,'.db'),'agent-tmp'));
+    }
+    return [...roots].sort();
+  }
   const db = openDiagnosticSnapshot(join(site.root,"spider.db"));
   if (!db) throw Error("scratch-catalog-unavailable");
   try {
@@ -576,7 +586,7 @@ async function localTerminal(site:Site, record:PresenceRecord):Promise<RosterPro
   });
 }
 async function localRecordedActivity(site:Site,session:string,basis?:PreStopScope) {
-  const roots=basis?[...new Set([join(site.root,'scratch'),...basis.former.stores.map(file=>join(dirname(file),'scratch'))])]:readScratchRoots(site);
+  const roots=readScratchRoots(site,basis?.former.stores);
   const [scratch,runs] = await Promise.all([
     readScratchActivities(session,roots,{now:Date.now,
       scan:(id,path) => scanBackgroundScratch(id as RoamSessionId,path,{strict:true}),

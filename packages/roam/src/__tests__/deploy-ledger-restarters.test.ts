@@ -136,11 +136,20 @@ async function fixture(options: { armed?:boolean; running?: boolean; cold?: bool
       changes.push('start');state.active=true;state.pid=23;state.birth='successor';
     });
   };
+  async function restricted(){
+    await setAdmission(root,run,'services');
+    const a=await readAdmission(root);if(a.state!=='valid')throw Error('invalid');
+    await grantService(root,{run,generation:a.generation,label:hub,mode:'hub-v0',definitionSha256:definition});
+    const grant={root:'d'.repeat(64),specSha256:'e'.repeat(64),install:'f'.repeat(64),revision:87,definitionSha256:definition};
+    const reopen=()=>managerTransition(site,prior,pause,a.generation);
+    const start=async()=>{changes.push('start');state.active=true;state.pid=23;state.birth='successor';};
+    return {grant,reopen,start};
+  }
   const verifyRestored=async()=>{
     const a=await readAdmission(root);if(a.state!=='valid')throw Error('invalid');
     managerTransition(site,prior,pause,a.generation).verifyRestored(state.pid,state.birth);
   };
-  return { root, path, definition, readback:()=>JSON.parse(readFileSync(join(site.runDir,run,'c'.repeat(64),'act','inhibited.json'),'utf8')), state, changes, attempt, inhibit, check, restore, file,restoreService,verifyRestored };
+  return { root, path, definition, restricted, readback:()=>JSON.parse(readFileSync(join(site.runDir,run,'c'.repeat(64),'act','inhibited.json'),'utf8')), state, changes, attempt, inhibit, check, restore, file,restoreService,verifyRestored };
 }
 
 it('disarms a waiting enabled timer before checking cold state',async()=>{
@@ -498,4 +507,39 @@ it('preserves the closed service switch while checking the exact installed defin
   writeFileSync(f.path,next+'# drift');
   expect((await f.check(journal,'f')).ok).toBe(false);
   expect(f.changes).toEqual([]);
+});
+
+it('records a restricted start under ready and verifies the identical live owner on resume',async()=>{
+  const f=await fixture({mac:true,running:true});await f.inhibit();
+  const {grant,start,reopen}=await f.restricted();
+  const receipt=await reopen().startRestricted(grant,start);
+  expect(receipt).toMatchObject({pid:23,birth:'successor'});
+  expect(JSON.parse(readFileSync(f.file('restricted-service.json'),'utf8'))).toEqual(receipt);
+  expect(await reopen().startRestricted(grant,start)).toEqual(receipt);
+  expect(await reopen().verifyRestricted(grant)).toEqual(receipt);
+  await expect(reopen().verifyRestricted({...grant,root:'8'.repeat(64)})).rejects.toThrow('restricted-service-conflict');
+  expect(f.changes.filter(x=>x==='start')).toHaveLength(1);
+});
+
+it.each(['exited','different pid','same pid different birth'] as const)('does not restart a restricted service on resume: %s',async fault=>{
+  const f=await fixture({mac:true,running:true});await f.inhibit();
+  const {grant,start,reopen}=await f.restricted();
+  await reopen().startRestricted(grant,start);
+  if(fault==='exited')f.state.active=false;
+  else if(fault==='different pid')f.state.pid++;
+  else f.state.birth='reused';
+  const reason=fault==='exited'?'restricted-service-exited':'restricted-service-replaced';
+  await expect(reopen().verifyRestricted(grant)).rejects.toThrow(reason);
+  await expect(reopen().startRestricted(grant,start)).rejects.toThrow(reason);
+  expect(f.changes.filter(x=>x==='start')).toHaveLength(1);
+});
+
+it('does not repeat a restricted start when both the reply and the process have gone',async()=>{
+  const f=await fixture({mac:true,running:true});await f.inhibit();
+  const {grant,start,reopen}=await f.restricted();
+  await expect(reopen().startRestricted(grant,async()=>{await start();throw Error('lost reply');})).rejects.toThrow('lost reply');
+  f.state.active=false;
+  await expect(reopen().startRestricted(grant,start)).rejects.toThrow('restricted-service-unsettled');
+  await expect(reopen().verifyRestricted(grant)).rejects.toThrow('restricted-service-unsettled');
+  expect(f.changes.filter(x=>x==='start')).toHaveLength(1);
 });

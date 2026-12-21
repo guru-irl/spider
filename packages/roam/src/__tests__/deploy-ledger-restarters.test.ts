@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, readFileSync, unlinkSync, writeFileSync
 import { dirname, join } from 'node:path';
 import { expect, it, onTestFinished } from 'vitest';
 import { scratchDbPath } from '@spider/db-core/testutil';
+import { terminalSwitches,coreStart,checkShellMappings } from '../deploy-site-triggers';
 import { managerTransition } from '../deploy-manager-transition';
 import { grantService,readAdmission,revokePermits,setAdmission } from '../deploy-admission';
 import { createRestarterControl, type InhibitionJournal, type PinnedCoreRoute } from '../deploy-inhibit';
@@ -400,4 +401,38 @@ it('restores an interrupted keep write on a surviving terminal exactly once with
   await setAdmission(f.root,run,'normal');
   for(const key of ['d','e'])expect((await f.restore(journal,key,true,{})).ok).toBe(true);
   expect(f.changes).toEqual(['t1:false','t1:true']);
+});
+
+it('synchronizes native keep changes, survives a partial stop, and rejects reuse or a changed core',async()=>{
+  const epoch={pid:24,birth:'linux:500',startedAt:1700000005000};
+  const original={address:'t1',pid:27,birth:'linux:30',createdAt:70};
+  const live={...original,ownerPid:27,ownerBirth:original.birth,session};
+  const view={...original,live:true,holder:true,keep:true};
+  const effects:string[]=[];
+  const switches=terminalSwitches({roster:async()=>view.live?[live]:[],snapshot:async()=>[{...view}],
+    async setKeep(address,keep,binding){expect(binding).toEqual(live);effects.push(`${address}:${keep}`);view.keep=keep;},
+    async sync(address,created,keep){effects.push(`sync:${address}:${created}:${keep}`);}},async()=>({...epoch}));
+  const saved={...epoch},pane={original,session};
+  await switches.set(saved,pane,false);
+  expect(effects).toEqual(['t1:false','sync:t1:70:false']);
+  expect((await switches.read(saved,[pane]))[0]).toMatchObject({enabled:false,finished:false});
+  view.live=view.holder=false;
+  expect((await switches.read(saved,[pane]))[0]).toMatchObject({enabled:false,finished:true,holder:null});
+  await expect(switches.set(saved,pane,true)).rejects.toThrow('terminal-drift');
+  view.live=view.holder=true;view.createdAt++;
+  await expect(switches.set(saved,pane,true)).rejects.toThrow('terminal-drift');
+  view.createdAt--;epoch.startedAt++;
+  await expect(switches.set(saved,pane,true)).rejects.toThrow('herdr-core-restarted');
+  expect(view.keep).toBe(false);
+  epoch.startedAt--;await switches.set(saved,pane,true);
+  expect(effects.slice(-2)).toEqual(['t1:true','sync:t1:70:true']);
+});
+
+it('matches the resume-offer epoch on both platforms and rejects a mapping already eligible at pause',()=>{
+  expect(coreStart('posix:Mon Dec 21 00:00:00 2026')).toBe(Date.UTC(2026,11,21));
+  const startedAt=coreStart('linux:512',{boot:1700000000,hz:100});
+  expect(startedAt).toBe(1700000005120);
+  const mapping={recordedAt:startedAt+1000,coreStartedAt:startedAt};
+  expect(()=>checkShellMappings(startedAt,[mapping])).not.toThrow();
+  expect(()=>checkShellMappings(startedAt+2000,[mapping])).toThrow('herdr-core-restarted');
 });

@@ -1,3 +1,4 @@
+import {processStartTime} from '../../../subagents/src/process-identity';
 import {createServer} from 'node:net';
 import {once} from 'node:events';
 import {createHash} from 'node:crypto';
@@ -36,28 +37,33 @@ function fixture(){
 
 it.each([true,false])('replays the pre-inhibition keep=%s and router definition through terminal.run',async keep=>{
   const f=fixture(),{site,route,run,owner,source,record,request,paths}=f;
-  const baseline={address:owner.address,createdAt:owner.created_ms,pid:owner.pid,birth:owner.birth,keep};
+  const epoch={pid:process.pid,birth:processStartTime(process.pid)!,startedAt:12345};
+  const baseline={epoch,address:owner.address,createdAt:owner.created_ms,pid:owner.pid,birth:owner.birth,keep};
   const capture=await readTerminalLaunch(site,route,owner,source,undefined,baseline);
   expect(capture.record.keep).toBe(keep);
   saveTerminalLaunch(site,run,capture,capture.sha256);
   const saved=loadTerminalLaunch(site,run,capture.sha256,owner.session,f.pi);
   for(const file of Object.values(paths))writeFileSync(file,'private',{mode:0o600});
-  const calls:unknown[]=[];
+  const calls:unknown[]=[];let restarted=true;
   const server=createServer(conn=>{
     let pending='';conn.on('data',chunk=>{
       pending+=chunk.toString();
       while(pending.includes('\n')){
         const at=pending.indexOf('\n'),q=JSON.parse(pending.slice(0,at));pending=pending.slice(at+1);calls.push(q);
-        const result=q.method==='hello'?{generation:1,framed:false,core:{id:route.coreId},methods:['terminal.run']}:{address:'t2'};
+        const result=q.method==='hello'?{generation:1,framed:false,core:{id:route.coreId},methods:['terminal.run','server.status']}:
+          q.method==='server.status'?{core:{id:route.coreId},pid:restarted?process.pid+1:process.pid}:{address:'t2'};
         conn.write(JSON.stringify({jsonrpc:'2.0',id:q.id,result})+'\n');
       }
     });
   });
   onTestFinished(async()=>{await new Promise<void>(done=>server.close(()=>done()));});
   server.listen(route.socket);await once(server,'listening');chmodSync(route.socket,0o600);
+  await expect(deployCoreRun(route,terminalReplay(request,saved,paths))).rejects.toThrow('herdr-core-restarted');
+  expect(calls).toHaveLength(2);expect(calls[1]).toMatchObject({method:'server.status'});
+  restarted=false;calls.length=0;
   expect(await deployCoreRun(route,terminalReplay(request,saved,paths))).toEqual({terminal:'t2'});
-  expect(calls).toHaveLength(2);
-  expect(calls[1]).toEqual({jsonrpc:'2.0',id:2,method:'terminal.run',params:{argv:record.argv,cwd:record.cwd,labels:record.labels,
+  expect(calls).toHaveLength(3);
+  expect(calls[2]).toEqual({jsonrpc:'2.0',id:3,method:'terminal.run',params:{argv:record.argv,cwd:record.cwd,labels:record.labels,
     env:{...record.restart_env,...paths},no_parent:true,no_notify:true,outlive_parent:true,keep}});
   expect(JSON.stringify(calls)).not.toContain('private');
 });
@@ -112,7 +118,8 @@ it('holds missing, shell, wrong owner, wrong holder, unaccounted env and reserve
 
 it('refuses a reused terminal address, missing keep or a still armed terminal at stop',async()=>{
   const {site,route,owner,source,original}=fixture();
-  const baseline={address:owner.address,createdAt:owner.created_ms,pid:owner.pid,birth:owner.birth,keep:true};
+  const epoch={pid:process.pid,birth:processStartTime(process.pid)!,startedAt:12345};
+  const baseline={epoch,address:owner.address,createdAt:owner.created_ms,pid:owner.pid,birth:owner.birth,keep:true};
   for(const change of [{createdAt:121},{pid:43},{address:'t2'},{birth:'other'}])
     await expect(readTerminalLaunch(site,route,owner,source,undefined,{...baseline,...change})).rejects.toThrow('terminal-drift');
   for(const keep of [true,undefined])

@@ -93,7 +93,7 @@ class MetadataLine {
 type Pin = {session:string;leaf:string;bytes:number;sha256:string;terminalPid:number;terminalBirth:string;executable:string};
 type BrokerOwner = {session:string;pid:number;birth:string};
 type PinnedRoster = {boot:string;bySession:Map<string,Pin>;brokers:BrokerOwner[]};
-function transcript(file:string, prior?:Pin):Transcript {
+function transcript(file:string, prior?:Pick<Pin,'leaf'|'bytes'|'sha256'>):Transcript {
   if (!isAbsolute(file) || resolve(file) !== file || realpathSync(file) !== file) invalid();
   const fd = openSync(file,constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   const entries = new Map<string,Entry>();
@@ -165,6 +165,13 @@ function selectedSelection(recorded:Partial<Selection>, live?:Readonly<{provider
   return {provider:chosen.provider,model:chosen.model,thinking:chosen.thinking as Selection['thinking']};
 }
 export function readSelection(file:string, live?:Selection):Selection { return selectedSelection(transcript(file).selection,live); }
+
+export function stoppedTranscript(row:Session,prior:Pick<Pin,'leaf'|'bytes'|'sha256'>):{session:string;leaf:string;bytes:number;sha256:string} {
+  const value=transcript(row.file,prior),inspected=inspectSessionSync(row.file,row.home.sessionId);
+  selectedSelection(value.selection,row);
+  if(inspected.cwd!==row.cwd || inspected.leaf!==value.leaf || inspected.size!==value.bytes || inspected.sha256!==value.sha256)invalid();
+  return {session:row.home.sessionId,leaf:value.leaf,bytes:value.bytes,sha256:value.sha256};
+}
 
 export type TurnObservation = {session:string;state:"idle"|"busy"|"unknown"|"stopped";ageMs:number|null;seq:number|null;since:number|null;renewedAt:number|null;observedAt:number;boot:string;owner:{pid:number;birth:string}};
 export type CensusStrictness = 'compatible'|'migration';

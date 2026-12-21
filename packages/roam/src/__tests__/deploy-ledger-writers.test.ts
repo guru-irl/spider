@@ -62,8 +62,18 @@ function fixture() {
     snap.auxiliaries = [{ pid: 30, birth: 'p30', kind: 'broker', uid }];
     evidence.sockets.push({ pid: 30, path: endpoint, clients });
   }
-  return { site, evidence, io, owner, broker, processRow, handles, snap, inventory, scan: () => observeLedgerWriters(site, saved, inventory, io) };
+  return { site, evidence, io, owner, broker, processRow, handles, snap, inventory, saved, scan: () => observeLedgerWriters(site, saved, inventory, io) };
 }
+
+it('accepts a specifically authorized busy unchanged owner only during recovery observation',async()=>{
+  const f=fixture(),session=f.owner(11);
+  f.snap.rows[0].presence.turn={active:true,since:1,seq:1,renewedAt:2};
+  expect((await f.scan()).unknown).toBeGreaterThan(0);
+  const scan=observeLedgerWriters as unknown as (site:typeof f.site,saved:typeof f.saved,inventory:typeof f.inventory,io:typeof f.io,
+    options:{busyOwners:ReadonlySet<string>})=>ReturnType<typeof observeLedgerWriters>;
+  expect((await scan(f.site,f.saved,f.inventory,f.io,{busyOwners:new Set([session.home.sessionId])})).unknown).toBe(0);
+  expect((await scan(f.site,f.saved,f.inventory,f.io,{busyOwners:new Set(['other'])})).unknown).toBeGreaterThan(0);
+});
 
 it('discovers former writers without opening even an unsettled catalog',async()=>{
   const f=fixture(),root=mkdtempSync(join(tmpdir(),'independent-writers-'));onTestFinished(()=>rmSync(root,{recursive:true,force:true}));

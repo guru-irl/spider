@@ -292,6 +292,22 @@ test("resume follows the last entry's branch rather than a sibling or assistant 
   expect(readSelection(file)).toEqual({provider:"fixture",model:"router",thinking:"high"});
 });
 
+test('pins the stopped transcript only if the saved leaf and bytes remain in its history',()=>{
+  const dir=mkdtempSync(join(tmpdir(),'stopped-transcript-'));onTestFinished(()=>rmSync(dir,{recursive:true,force:true}));
+  const file=join(dir,'session.jsonl'),id='00000000-0000-4000-8000-000000000001',timestamp='2026-01-01T00:00:00.000Z';
+  const rows=[{type:'session',version:3,id,cwd:dir,timestamp},
+    {type:'model_change',id:'a',parentId:null,provider:'fixture',modelId:'router',timestamp},
+    {type:'thinking_level_change',id:'b',parentId:'a',thinkingLevel:'high',timestamp}];
+  const before=rows.map(row=>JSON.stringify(row)).join('\n')+'\n';writeFileSync(file,before,{mode:0o600});
+  const prior={leaf:'b',bytes:Buffer.byteLength(before),sha256:createHash('sha256').update(before).digest('hex')};
+  const row={file,cwd:dir,provider:'fixture',model:'router',thinking:'high',home:{sessionId:id}} as Parameters<typeof rosterApi.stoppedTranscript>[0];
+  appendFileSync(file,JSON.stringify({type:'message',id:'c',parentId:'b',timestamp,message:{role:'user',content:'hi'}})+'\n');
+  const pin=rosterApi.stoppedTranscript(row,prior);
+  expect(pin).toMatchObject({session:id,leaf:'c',bytes:Buffer.byteLength(readFileSync(file))});
+  const replacement=`${file}.next`;writeFileSync(replacement,readFileSync(file,'utf8').replace('router','tamper'),{mode:0o600});renameSync(replacement,file);
+  expect(()=>rosterApi.stoppedTranscript(row,prior)).toThrow();
+});
+
 test("refuses an incomplete final record", () => {
   const dir = mkdtempSync(join(tmpdir(), "roster-"));
   onTestFinished(() => rmSync(dir, {recursive:true,force:true}));

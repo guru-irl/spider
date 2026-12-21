@@ -1,7 +1,7 @@
 import { Type } from "typebox";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import {
   createAgentSessionFromServices, createAgentSessionRuntime, createAgentSessionServices,
@@ -19,6 +19,7 @@ import { hostUnitPorts } from "./fixtures/pi-events";
 import { registerHooks } from "../hooks";
 import * as injectionSnapshot from "../injection-snapshot";
 import { openSessionRunDb } from "../session-run-db";
+import * as nativePaths from "../../../db-core/src/native-paths";
 
 const root = join(process.cwd(), ".spider", "scratch", `memory-sections-${process.pid}`);
 const hosts: AgentSessionRuntime[] = [];
@@ -184,9 +185,9 @@ describe("named frozen memory through the real pi SDK", () => {
 
   it("does not create or register a child folder when memory injection fails", () => {
     vi.stubEnv("PI_SUBAGENT_CHILD", "1");
-    const cwd = join(root, "child-failure");
-    mkdirSync(cwd, { recursive: true });
-    execFileSync("git", ["init", "-q"], { cwd });
+    mkdirSync(root, { recursive: true });
+    const cwd = mkdtempSync(join(root, "child-failure-"));
+    vi.spyOn(nativePaths, "discoverGit").mockImplementation(dir => ({ root: dir, checkedAt: 0, fingerprint: "fixture" }));
     setGlobalDbPathForTests(join(root, "global.db"));
     const handlers: Record<string, (...args: any[]) => unknown> = {};
     registerHooks({ on(name, handler) { handlers[name] = handler; } });
@@ -194,7 +195,7 @@ describe("named frozen memory through the real pi SDK", () => {
     const ctx = { cwd, sessionManager: { getSessionId: () => "child-session" } };
     expect(handlers.before_agent_start({ systemPromptOptions: { sections: {} } }, ctx)).toBeUndefined();
     expect(existsSync(join(cwd, ".spider", "project.db"))).toBe(false);
-    expect(existsSync(join(cwd, ".git", "spider", "repo.db"))).toBe(false);
+    expect(existsSync(join(cwd, ".spider", "repo.db"))).toBe(false);
     const global = openGlobal(); dbs.push(global);
     expect(global.prepare("SELECT project_key FROM projects").all()).toEqual([]);
   });

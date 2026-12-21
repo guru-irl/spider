@@ -19,6 +19,8 @@ interface RuntimeContext {
   cwd: string;
   project?: ProjectInfo;
   modelRegistry?: unknown;
+  sessionContext?: ExtensionContext;
+  pi?: unknown;
 }
 interface RuntimeEntry {
   context: RuntimeContext;
@@ -119,7 +121,7 @@ export class HostOrganismRuntime {
     if (this.#disposed || !this.admitted()) return; // Keep the receipt in memory when writing is unavailable.
     try {
       const cwd = cwdOf(ctx!) ?? process.cwd();
-      const worktreeDb = openSessionRunDb(cwd, sessionId, undefined, phase === "startup" ? "existing" : "write").db;
+      const worktreeDb = openSessionRunDb(cwd, sessionId, undefined, phase === "startup" ? "existing" : "write", ctx).db;
       try {
         worktreeDb.prepare("INSERT OR IGNORE INTO sessions(id,reason,started_at) VALUES (?,?,?)")
           .run(sessionId, "organism-setup-failure", now);
@@ -140,7 +142,7 @@ export class HostOrganismRuntime {
   fromContext(ctx: ExtensionContext): OrganismActionDeps {
     return this.resolve({
       sessionId: sessionIdOf(ctx), cwd: cwdOf(ctx) ?? process.cwd(),
-      modelRegistry: ctx.modelRegistry,
+      modelRegistry: ctx.modelRegistry, sessionContext: ctx,
     });
   }
 
@@ -153,12 +155,17 @@ export class HostOrganismRuntime {
     const key = runtimeKey(context.sessionId, project);
     const existing = this.#entries.get(key);
     if (existing) {
-      existing.context = { ...context, project };
+      existing.context = { ...existing.context, ...context, project };
       return existing.actions;
     }
 
+    const entry = {} as RuntimeEntry;
+    entry.context = { ...context, project };
+    const sessionContext = { sessionManager: { getSessionName: () =>
+      entry.context.sessionContext?.sessionManager?.getSessionName?.() ??
+      (entry.context.pi as { getSessionName?(): string | undefined } | undefined)?.getSessionName?.() } };
     const globalDb = openGlobal();
-    const worktreeDb = liveStore(project, "worktree", context.sessionId);
+    const worktreeDb = liveStore(project, "worktree", context.sessionId, sessionContext);
     let db: Db;
     try { db = liveStore(project, "repo", context.sessionId); }
     catch (error) { worktreeDb.close(); globalDb.close(); throw error; }
@@ -175,8 +182,6 @@ export class HostOrganismRuntime {
     };
     // Getters read current settings rather than freezing configuration at extension load.
     const config = () => controlConfig("get", project);
-    const entry = {} as RuntimeEntry;
-    entry.context = { ...context, project };
     const thisRuntimeLoadedSkills = () => this.getLoadedSkills?.() ?? [];
     const thisRuntimeUsage = this.usage;
     const deps: WorkerDeps = {

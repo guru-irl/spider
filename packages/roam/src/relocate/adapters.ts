@@ -25,7 +25,7 @@ import { createRelocateJournal, errorDiagnostic, json, parseMoveStoreLinks, pars
 import { callV0, createV0ArtifactTransport, decodeStopObservation, handleRelocateAgent, refusal, reviewLocalCheckout } from "./remote";
 import { createLocalRuntime, exactHome, requestLocalStop, SessionSeedBusy, seedBusyRefusal } from "./local";
 import { captureContextSession, installContextArrival, rebuildContextReturn, stageContextArrival, stagingRoot, stopContextSource } from "./transfer";
-import { inspectNativeMoveSource, bindNativeMoveSource, nativeReturnLogicalPath, verifiedHubProjectPath } from "./ordinary-source";
+import { inspectNativeMoveSource, prepareNativeMoveSource, bindNativeMoveSource, nativeReturnLogicalPath, verifiedHubProjectPath } from "./ordinary-source";
 import { assertContextMoving, assertPinnedMoveLinks, contextMovingHome, authorizeContextDestination, inspectContextSource, localContextPlacement, moveMachineRole, nativeReturnPlacement, wireContextPlan } from "./context-placement";
 import { assertParkedGeneration, assertParkedRoute, hasParkedDeparture, preparedRoute, selectParkedBase } from "./prepared-transcript";
 import { expectedStartupProof, packStartupPages, prepareStartupIndex, prepareStartupRows } from "./startup-rows";
@@ -183,6 +183,8 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
       const location = options.globalDb.prepare("SELECT home_json FROM roam_locations WHERE session_id=?").get(id) as { home_json: string | null } | undefined;
       const known = legacy?.machine_id ?? (location?.home_json ? object(JSON.parse(location.home_json)).machineId : undefined);
       if (known !== undefined) return isMachineId(known) ? { ok: true, value: known } : refusal("home-conflict", "The source has no verified home owner.");
+      const prepared = await prepareNativeMoveSource(id, options);
+      if (!prepared.ok) return prepared;
       const native = await inspectNativeMoveSource(id, options);
       return native.ok ? { ok: true, value: options.config.machineId } : native;
     } catch { return refusal("home-unavailable", "The source catalog could not be read safely."); }

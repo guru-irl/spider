@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ExtensionToolContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { openDbAt, paths, setGlobalDbPathForTests, writeRoamMachineRole } from "@spider/db-core";
@@ -205,6 +205,24 @@ it.each([true, false])("hub relocate prepares only a verified fresh native trans
   } else {
     expect(f.global.prepare("SELECT * FROM projects").all()).toEqual([]);
   }
+});
+
+it("does not replace or register a corrupt source store when preparing a relocation", async () => {
+  const f = fixture({ unhomed: true });
+  const agent = join(f.root, "agent"), sessions = join(agent, "sessions", "checkout");
+  mkdirSync(sessions, { recursive: true });
+  writeFileSync(join(sessions, `2020-01-01_${sessionId}.jsonl`), JSON.stringify({ type: "session", version: 3, id: sessionId, cwd: f.cwd, timestamp: "2020-01-01T00:00:00Z" }) + "\n" +
+    JSON.stringify({ type: "message", id: "entry", parentId: null, timestamp: "2020-01-01T00:00:00Z", message: { role: "user", content: [{ type: "text", text: "hello" }] } }) + "\n");
+  vi.stubEnv("PI_CODING_AGENT_DIR", agent);
+  writeRoamMachineRole(f.global, { version: 1, role: "hub", machineId: mac, hubMachineId: mac });
+  mkdirSync(join(f.cwd, ".spider"));
+  const broken = join(f.cwd, ".spider", "project.db");
+  writeFileSync(broken, "not a database");
+  const options = { root: f.root, globalDb: f.global, config: readLocalIdentity(f.root), limits: DEFAULT_LIMITS, transport: {} } as RelocateAdapterOptions;
+  expect(await createRelocateAdapters(options).ports.initialSource!(sessionId)).toMatchObject({ ok: false, refusal: { code: "source-binding-unproved" } });
+  expect(existsSync(join(f.cwd, ".spider", "repo.db"))).toBe(false);
+  expect(f.global.prepare("SELECT * FROM projects").all()).toEqual([]);
+  expect(readFileSync(broken, "utf8")).toBe("not a database");
 });
 
 it("writes a queued move refusal to stderr in a headless session", async () => {

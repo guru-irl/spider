@@ -2187,8 +2187,12 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
             owner.cwd === activationContext.cwd && owner.sessionId === sessionIdOf(activationContext) ? ledger.current() : undefined;
           const history = openSessionHistoryDb(owner.cwd, owner.sessionId);
           const ledgerOwner = grant && history.dbPath === grant.db.raw.name ? grant.owner : null;
+          const emptyContext = activationContext && owner.cwd === activationContext.cwd && owner.sessionId === sessionIdOf(activationContext)
+            && history.db.raw.memory && ledger?.empty(activationContext) ? activationContext : undefined;
           // The owner object belongs to this binding, even across same-path reopens.
-          return { ...history, ledgerOwner, ledgerCurrent: () => !!ledgerOwner && ledger?.current()?.owner === ledgerOwner };
+          return { ...history, ledgerOwner, ledgerEmpty: !!emptyContext, ledgerCurrent: () => emptyContext
+            ? activationContext === emptyContext && !existsSync(history.dbPath) && ledger?.empty(emptyContext) === true
+            : !!ledgerOwner && ledger?.current()?.owner === ledgerOwner };
         },
         needs: herdrDecisionNeeds(decisions, currentLedger),
         openApprovalDbs: openApprovalSnapshot,

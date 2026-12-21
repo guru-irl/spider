@@ -23,7 +23,7 @@ export interface HostDataSourceOptions {
   /** Each opener transfers fresh handles for one synchronous read. The host supplies
    * the confirmed home for roaming sessions, or null if it cannot verify one.
    * ledgerCurrent rechecks the same grant after async work and on cache hits. */
-  resolveRunDb(owner: Owner): { db: Db; dbPath: string; ledgerOwner?: LedgerOwner | null; ledgerCurrent?(): boolean };
+  resolveRunDb(owner: Owner): { db: Db; dbPath: string; ledgerOwner?: LedgerOwner | null; ledgerEmpty?: boolean; ledgerCurrent?(): boolean };
   openApprovalDbs(owner: Owner): { global: Db; repo: { db: Db; repoKey: string } | null; repoPath?: string | null };
   runEvents: { on(listener: (event: RunEvent) => void): () => void };
   scheduler: Pick<SessionScheduler, 'listTriggers' | 'subscribe'>;
@@ -227,12 +227,12 @@ export function createHerdrDataSource(options: HostDataSourceOptions): HostSessi
     });
     return { runs: { rows, total: facts.total, truncated: facts.truncated }, steerable, previews: next };
   };
-  const readRunData = (db: Db, owner: Owner, cache: OwnerCache, limits: Limits, grant?: LedgerOwner | null): RunData => {
+  const readRunData = (db: Db, owner: Owner, cache: OwnerCache, limits: Limits, grant?: LedgerOwner | null, empty = false): RunData => {
     const read = () => {
       const runAt = options.clock();
       const facts = readRunFacts(db, owner, runAt, limits), projected = projectRuns(owner, facts, cache.runPreviews);
       const { ledger, nextDue, publication } = readLedgerFeed(db, owner.sessionId, grant, runAt,
-        (key, text) => cachedPreview(cache.runPreviews, projected.previews, key, text, 4096));
+        (key, text) => cachedPreview(cache.runPreviews, projected.previews, key, text, 4096), empty);
       const noticeAt = options.clock(), notifications = readNotifications(db, owner.sessionId, noticeAt);
       const future = db.prepare("SELECT MIN(ts) FROM events WHERE session_id=? AND phase='after' AND tool='notify' AND ts>?").pluck().get(owner.sessionId, noticeAt) as number | null;
       // Notifications remain visible for seven days, including the boundary millisecond.
@@ -298,11 +298,11 @@ export function createHerdrDataSource(options: HostDataSourceOptions): HostSessi
     const runExpired = !data || runNow < data.readAt || runNow >= data.nextChange ||
       data.completedHours !== limits.completedHours || data.completedRows !== limits.completedRows;
     if (runExpired || !sameDb(run?.store, runSample) || globalChanged || moved || aliasChanged) {
-      const { db, ledgerOwner, ledgerCurrent } = options.resolveRunDb(owner);
+      const { db, ledgerOwner, ledgerEmpty, ledgerCurrent } = options.resolveRunDb(owner);
       try {
         const store = openedDbSample(db, runSample, fileClock);
         if (runExpired || !sameDb(run?.store, store) || data?.grantKey !== JSON.stringify(ledgerOwner)) {
-          cache.runs = { store, data: { ...readRunData(db, owner, cache, limits, ledgerOwner), ledgerCurrent } };
+          cache.runs = { store, data: { ...readRunData(db, owner, cache, limits, ledgerOwner, ledgerEmpty), ledgerCurrent } };
         }
       } finally { closeDb(db); }
     }

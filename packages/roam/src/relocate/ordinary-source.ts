@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { lstat, readdir, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { homedir } from "node:os";
-import { SCHEMA_VERSION, getBinding, readRoamMachineRole, resolveProjectReadOnlyIn, type ProjectInfo } from "@spider/db-core";
+import { SCHEMA_VERSION, getBinding, openForWrite, readRoamMachineRole, resolveProjectReadOnlyIn, type ProjectInfo } from "@spider/db-core";
 import { storeScope } from "@spider/db-core/roam/codec";
 import { ensureNativeStoreLinks } from "@spider/db-core/roam/repo-map";
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
@@ -96,8 +96,10 @@ export function verifiedHubProjectPath(project: ProjectInfo): NativeMoveSource["
   catch (error) { if (!(error instanceof MoveRefusal) || error.code !== "source-outside-home") throw error; }
 }
 
-/** First contact proves the current effective binding, not merely a row found by scanning DBs. */
-export async function inspectNativeMoveSource(id: SessionId, options: RelocateAdapterOptions): Promise<V0Result<NativeMoveSource>> {
+type NativeCandidate = Pick<NativeMoveSource, "project" | "origin" | "logicalPath">;
+
+/** Resolve a unique canonical transcript and its current effective project. */
+async function nativeCandidate(id: SessionId, options: RelocateAdapterOptions): Promise<V0Result<NativeCandidate>> {
   const { globalDb, config } = options;
   if (config.machineId !== config.hubMachineId || readRoamMachineRole(globalDb, options.root) !== "hub")
     return refusal("session-not-found", "No native hub source is available.");
@@ -116,9 +118,55 @@ export async function inspectNativeMoveSource(id: SessionId, options: RelocateAd
     const logicalPath = nativeLogicalPath(cwd, homedir());
     const binding = getBinding(globalDb, id);
     const project = resolveProjectReadOnlyIn(globalDb, cwd, id);
+    if (project.storage !== "native" || binding && await realpath(binding) !== binding) return bindingUnproved();
+    const origin: NativeOrigin = { machineId: config.machineId, folder: { path: cwd, dev: String(folder.dev), ino: String(folder.ino) }, file };
+    return { ok: true, value: { project, origin, logicalPath } };
+  } catch (error) {
+    return error instanceof MoveRefusal ? refusal(error.code as V0RefusalCode, error.message) : bindingUnproved();
+  }
+}
+
+/** A relocation is a durable write, but never initializes linked or unproved sources. */
+export async function prepareNativeMoveSource(id: SessionId, options: RelocateAdapterOptions): Promise<V0Result<void>> {
+  const candidate = await nativeCandidate(id, options);
+  if (!candidate.ok) return candidate;
+  const { project } = candidate.value, { globalDb, config } = options;
+  try {
+    if (!config.enabled) return bindingUnproved();
+    if (project.storeKeys) return { ok: true, value: undefined };
     const registered = globalDb.prepare("SELECT db_path FROM projects WHERE project_key=?").pluck().get(project.projectKey);
-    if (project.storage !== "native" || registered !== project.dbPath || binding && await realpath(binding) !== binding)
-      return bindingUnproved();
+    if (registered !== undefined && registered !== project.dbPath) return bindingUnproved();
+    for (const [file, scope] of [[project.dbPath, "worktree"], [project.repoDbPath, "repo"]] as const) {
+      const present = await lstat(file).then(() => true, error => {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+        throw error;
+      });
+      if (!present) continue;
+      const valid = readAvailableProjectDb(file, db => {
+        const meta = db.prepare("SELECT machine_id, store_key FROM roam_meta WHERE id=1").get() as { machine_id: string; store_key: string | null } | undefined;
+        const session = scope === "worktree" ? db.prepare("SELECT origin_machine FROM sessions WHERE id=?").get(id) as { origin_machine: string } | undefined : undefined;
+        return Number(db.pragma("user_version")) === SCHEMA_VERSION && meta?.machine_id === config.machineId &&
+          (meta.store_key === null || storeScope(meta.store_key) === scope) && (!session || session.origin_machine === config.machineId);
+      });
+      if (!valid) return bindingUnproved();
+    }
+    const db = openForWrite(project, "worktree", id);
+    try {
+      db.prepare("INSERT OR IGNORE INTO sessions(id,name,reason,started_at) VALUES (?,NULL,?,?)").run(id, "first-write", Date.now());
+    } finally { db.close(); }
+    openForWrite(project, "repo", id).close();
+    return { ok: true, value: undefined };
+  } catch { return bindingUnproved(); }
+}
+
+/** First contact proves the current effective binding, not merely a row found by scanning DBs. */
+export async function inspectNativeMoveSource(id: SessionId, options: RelocateAdapterOptions): Promise<V0Result<NativeMoveSource>> {
+  const candidate = await nativeCandidate(id, options);
+  if (!candidate.ok) return candidate;
+  const { project, origin, logicalPath } = candidate.value, { globalDb, config } = options;
+  try {
+    const registered = globalDb.prepare("SELECT db_path FROM projects WHERE project_key=?").pluck().get(project.projectKey);
+    if (registered !== project.dbPath) return bindingUnproved();
     for (const [file, scope] of [[project.dbPath, "worktree"], [project.repoDbPath, "repo"]] as const) {
       const valid = readAvailableProjectDb(file, db => {
         const meta = db.prepare("SELECT machine_id, store_key FROM roam_meta WHERE id=1").get() as { machine_id: string; store_key: string | null } | undefined;
@@ -132,7 +180,6 @@ export async function inspectNativeMoveSource(id: SessionId, options: RelocateAd
       member: db.prepare("SELECT epoch,state FROM roam_sessions WHERE session_id=?").get(id) as NativeMoveSource["member"],
     }));
     if (!match || match.session !== config.machineId) return bindingUnproved();
-    const origin: NativeOrigin = { machineId: config.machineId, folder: { path: cwd, dev: String(folder.dev), ino: String(folder.ino) }, file };
     return { ok: true, value: { project, origin, logicalPath, verifiedHubProject: verifiedHubProjectPath(project), member: match.member } };
   } catch (error) {
     return error instanceof MoveRefusal ? refusal(error.code as V0RefusalCode, error.message) : bindingUnproved();

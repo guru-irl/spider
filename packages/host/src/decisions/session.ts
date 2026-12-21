@@ -86,9 +86,9 @@ export function resolveDecisionProject(cwd: string, sessionId: string): ProjectI
   return resolveProject(cwd, { sessionId, explicitCwd: !placed, mode: "read-only" });
 }
 
-function openSessionStore(cwd: string, sessionId: string): OwnedStore {
+function openSessionStore(cwd: string, sessionId: string, ctx: ExtensionContext): OwnedStore {
   const project = resolveDecisionProject(cwd, sessionId);
-  const db = liveStore(project, "worktree", ownsSessionStore(project, cwd, sessionId) ? sessionId : undefined);
+  const db = liveStore(project, "worktree", ownsSessionStore(project, cwd, sessionId) ? sessionId : undefined, ctx);
   return { store: openDecisionStore(db, sessionId), close: () => db.close() };
 }
 
@@ -111,7 +111,7 @@ export function registerDecisionSessions(
     const cwd = nativeDecisionCwd(ctx);
     if (!sessionId || !cwd) return;
     try {
-      const ownedStore = (ports.openStore ?? openSessionStore)(cwd, sessionId);
+      const ownedStore = ports.openStore ? ports.openStore(cwd, sessionId) : openSessionStore(cwd, sessionId, ctx);
       current = new DecisionSession(sessionId, ctx, ownedStore, ordinaryWorkAllowed, onAnswerSaved, ports.fetchPullRequest);
     } catch { /* Tool calls map database errors to the /doctor refusal. */ }
   });

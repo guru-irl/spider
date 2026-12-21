@@ -236,7 +236,13 @@ export async function runV0Control(control: V0PublicControl, config: RoamConfig,
   const refuse = (refusal: V0Refusal) => emit({ ok: false, refusal });
   if (config.role !== "hub" || config.machineId !== config.hubMachineId) return refuse({ code: "mac-required", message: "Relocation and home reassignment must run on the Mac.", nextStep: "Run this command on the Mac." });
   if (control.kind === "relocate" && !config.enabled) return refuse({ code: "replication-disabled", message: "Relocation needs replication enabled.", nextStep: "Enable replication on the Mac, then retry relocation." });
-  const resolved = resolveControlSession(control.session, catalog);
+  let resolved = resolveControlSession(control.session, catalog);
+  // Fresh native sessions have no project row yet. Only a full Pi UUID can
+  // bypass the catalog; the hub still verifies its unique native transcript.
+  if ("reason" in resolved && !resolved.candidates.length && control.kind === "relocate" &&
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(control.session)) {
+    resolved = { sessionId: control.session };
+  }
   if ("reason" in resolved) return refuse({
     code: resolved.candidates.length ? "ambiguous-session" : "session-not-found",
     message: resolved.candidates.length ? `Session matches multiple candidates: ${resolved.candidates.join(", ")}.` : "The session was not found.",

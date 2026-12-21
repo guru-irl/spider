@@ -37,7 +37,7 @@ export function siteSources(record:RetainedSite,triggers:TriggerIO,manager:Manag
     if(job.active) await verifyServiceProcess(job,serviceIO(manager));
     const generation=approved.generations[site.machine];
     let authorized=job.active && await hasServicePermit(site.root,run,generation,job.label);
-    if(job.active && original && !authorized && job.pid!==original.pid){
+    if(job.active && original && !authorized && (job.pid!==original.pid || job.birth!==original.birth)){
       const a=await readAdmission(site.root);
       requireSite(a.state==='valid' && a.run===run && a.generation===generation && a.mode==='normal','manager-admission');
       const {pause,inputs}=readTrialRoster(record.state,target);

@@ -362,7 +362,7 @@ export function productionAllHolders(paths:readonly string[],options:{platform?:
   const finish=()=>{
     if (fd===undefined) return;
     if (!pid) throw Error('holder-scan-failed');
-    if (!type && !name && fd!=='NOFD') {fd=type=name=dev=ino=undefined;return;}
+    if (!type && !name && dev===undefined && ino===undefined && fd!=='NOFD') {fd=type=name=dev=ino=undefined;return;}
     let decoded:string|undefined;
     if (name!==undefined) try {decoded=decodeLsofName(Buffer.from(name,'latin1'));} catch {markIncomplete(pid,'invalid-name');}
     const validDev=dev===undefined || /^0x[0-9a-f]+$/i.test(dev), validIno=ino===undefined || /^[0-9]+$/.test(ino);

@@ -641,9 +641,10 @@ it('finds macOS selected files in typeless lsof records and ignores unrelated ty
   expect(productionAllHolders([path],{platform:'darwin'}).get(path)).toEqual([101]);
   output=Buffer.from('p101\0fcwd\0tDIR\0n/\0f3r\0nkqueue\0f4r\0');
   expect(productionAllHolders([path],{platform:'darwin'}).has(path)).toBe(false);
-  output=Buffer.from(`p101\0fcwd\0tDIR\0n/\0f3r\0D0x${info.dev.toString(16)}\0i${info.ino}\0f4r\0Dbad\0ibad\0`);
-  const nameless=productionAllHolders([path],{platform:'darwin'});
-  expect(nameless.has(path)).toBe(false);expect(nameless.fallbackProcesses).toBe(0);
+  output=Buffer.from(`p101\0fcwd\0tDIR\0n/\0f3r\0D0x${info.dev.toString(16)}\0i${info.ino}\0`);
+  expect(productionAllHolders([path],{platform:'darwin'}).get(path)).toEqual([101]);
+  output=Buffer.from('p101\0fcwd\0tDIR\0n/\0f4r\0Dbad\0ibad\0');
+  expect(()=>productionAllHolders([path],{platform:'darwin'})).toThrow('invalid-identity');
 });
 
 it('checks a late same-user macOS holder directly when other processes keep starting',()=>{
@@ -659,6 +660,41 @@ it('checks a late same-user macOS holder directly when other processes keep star
   syncBuiltinESMExports();onTestFinished(()=>{spy.mockRestore();syncBuiltinESMExports();});
   expect(planSettle([path],{holders:paths=>productionAllHolders(paths,{platform:'darwin'})}))
     .toEqual([{path,kind:'hold',reason:'held:1'}]);
+});
+
+it('holds when targeted macOS lsof fails even if it lists the process',()=>{
+  const path=fixture();writeFileSync(path,'data',{mode:0o600});const uid=process.getuid!();let calls=0;
+  const row=(pid:number)=>`${pid} ${uid} S Thu Dec 20 12:00:00 2026\n`;
+  const spy=vi.spyOn(childProcess,'spawnSync').mockImplementation(((command:string,args:string[])=>command==='/bin/ps'
+    ? args.includes('ucomm=') ? {pid:199,status:0,signal:null,stdout:'fixture\n',stderr:''}
+      : {pid:199,status:0,signal:null,stdout:args.includes('-p')?row(102):row(101)+(++calls===1?'':row(102)),stderr:''}
+    : args.includes('-p') ? {status:2,signal:null,stdout:Buffer.from('p102\0fcwd\0tDIR\0n/\0'),stderr:Buffer.from('error')}
+      : {status:0,signal:null,stdout:Buffer.from('p101\0fcwd\0tDIR\0n/\0'),stderr:Buffer.alloc(0)}) as typeof childProcess.spawnSync);
+  syncBuiltinESMExports();onTestFinished(()=>{spy.mockRestore();syncBuiltinESMExports();});
+  expect(()=>productionAllHolders([path],{platform:'darwin'})).toThrow('target-lsof-error');
+});
+
+it('finds a selected store held by a reused macOS PID',()=>{
+  const path=fixture();leftover(path);const uid=process.getuid!();let calls=0;
+  const row=(pid:number,birth='00')=>`${pid} ${uid} S Thu Dec 20 12:00:${birth} 2026\n`;
+  const spy=vi.spyOn(childProcess,'spawnSync').mockImplementation(((command:string,args:string[])=>command==='/bin/ps'
+    ? {pid:199,status:0,signal:null,stdout:args.includes('-p')?row(102,'01'):row(101)+row(102,++calls===1?'00':'01'),stderr:''}
+    : {status:0,signal:null,stdout:Buffer.from(args.includes('-p')
+      ? `p102\0fcwd\0tDIR\0n/\0f3r\0n${path}\0`
+      : 'p101\0fcwd\0tDIR\0n/\0'),stderr:Buffer.alloc(0)}) as typeof childProcess.spawnSync);
+  syncBuiltinESMExports();onTestFinished(()=>{spy.mockRestore();syncBuiltinESMExports();});
+  expect(planSettle([path],{holders:paths=>productionAllHolders(paths,{platform:'darwin'})}))
+    .toEqual([{path,kind:'hold',reason:'held:1'}]);
+});
+
+it('rejects a PID that targeted macOS lsof was not asked to inspect',()=>{
+  const path=fixture();writeFileSync(path,'data',{mode:0o600});const uid=process.getuid!();let calls=0;
+  const row=(pid:number)=>`${pid} ${uid} S Thu Dec 20 12:00:00 2026\n`;
+  const spy=vi.spyOn(childProcess,'spawnSync').mockImplementation(((command:string,args:string[])=>command==='/bin/ps'
+    ? {pid:199,status:0,signal:null,stdout:row(101)+(++calls===1?'':row(102)),stderr:''}
+    : {status:0,signal:null,stdout:Buffer.from(args.includes('-p')?'p303\0fcwd\0tDIR\0n/\0':'p101\0fcwd\0tDIR\0n/\0'),stderr:Buffer.alloc(0)}) as typeof childProcess.spawnSync);
+  syncBuiltinESMExports();onTestFinished(()=>{spy.mockRestore();syncBuiltinESMExports();});
+  expect(()=>productionAllHolders([path],{platform:'darwin'})).toThrow('holder-scan-failed');
 });
 
 it('finds a macOS holder that appears during lsof',()=>{

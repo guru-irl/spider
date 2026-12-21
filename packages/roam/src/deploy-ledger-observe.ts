@@ -20,7 +20,8 @@ import {requireMigrationRestarters} from './deploy-inhibit';
 type Files=Awaited<ReturnType<ApplyPorts['observe']>>;
 const same=(a:unknown,b:unknown)=>canonicalJson(a)===canonicalJson(b);
 function check(ok:unknown):asserts ok {if (!ok) throw Error('apply-scan-unverified');}
-export async function observeConversion(record:RetainedSite,p:TrialWorkerIO['preparation'],at:At,nonce:string):Promise<{machine:string;nonce:string;run:string;specSha256:string;revision:number;plan:string;inventory:import('./deploy-migration').Ref;backup:import('./deploy-migration').Ref;files:Files}>{
+export async function observeConversion(record:Pick<RetainedSite,'site'|'state'|'scope'|'current'>,
+    p:Pick<TrialWorkerIO['preparation'],'cold'|'backupPorts'>,at:At,nonce:string):Promise<{machine:string;nonce:string;run:string;specSha256:string;revision:number;plan:string;inventory:import('./deploy-migration').Ref;backup:import('./deploy-migration').Ref;files:Files}>{
   const {site,state,scope}=record,{machine}=site,{spec}=state;
   check(state.progress.plan && state.roots.some(r=>r.intent.step==='convert' && !r.result) && !state.progress.converted);
   const {plan,scope:bound}=sealedPlan(state,scope);

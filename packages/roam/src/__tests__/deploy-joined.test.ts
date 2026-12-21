@@ -2,6 +2,7 @@ import {nativeFixture} from './deploy-native-fixture';
 import {helperPins} from './deploy-helper-fixture';
 import {idleRestarters} from './deploy-restarter-fixture';
 import * as composition from '../deploy-compose';
+import type {ScanFault} from './deploy-conversion-join-fixture';
 import {exerciseApplyJoin,preparedJournal} from './deploy-apply-join-fixture';
 import {installHubJoin,hubOwner,installedOwner,type HubJoin} from '../deploy-hub-install';
 import {decisionFiles,verifyDecision,waitingForPlan} from '../deploy-apply-decision';
@@ -476,7 +477,8 @@ test('launchDeploy resumes eight sites forward after losing the first write and 
     const crash=count++===0;
     if(crash){put(join(dir,'spec.json'),spec);put(join(dir,'fleet.json'),s.log);}
     const record=migrationJournal(dir,spec,ports);
-    const journal=driverJournal(record,{check:async()=>{},read:unused,plan:unused,copy:unused,inputs:unused,cold:unused,observe:unused,revoke:unused,restore:unused,
+    const journal=driverJournal(record,{check:async()=>{},read:unused,plan:unused,
+      async copy(source,machine){return {machine,ref:{...source.ref,from:{run,action:hash([source,machine]),slot:'in'}}};},inputs:unused,cold:unused,observe:unused,revoke:unused,restore:unused,
       async dispatch(child){
         const latched=await record.read();
         expect(latched.firstApply).toEqual(first);expect(latched.applyIntent?.unit).toBe(child.target);
@@ -487,10 +489,22 @@ test('launchDeploy resumes eight sites forward after losing the first write and 
         return {kind:'result',action:child.action,outcome:'success',pin,observation:{from:{...pin.ref.from,slot:slot(child.action)},artifact:artifact('observe.json')}};
       }});
     const d:Driver={run:await journal.fleet.openRun(dir),cut,sites:machines,check:async()=>{},read:unused,
-      async transfer(_,to,ref){return {...ref,from:{run,action:hash([ref,to]),slot:'in'}};},
+      async transfer(machine,to,ref){return (await journal.copy({machine,ref},to,parent)).ref;},
       async effect(machine,verb,input){
         if(verb==='db:apply')writes.push(machine);
         events.push(`${verb}:${machine}`);
+        if(verb==='db:committed'){
+          const {children}=await record.read();
+          const prior=children.find(c=>c.target===machine && c.verb===verb)?.result;
+          if(prior?.outcome==='success')return prior.pin.ref;
+          const checked=children.find(c=>c.target===machine && c.verb==='db:preflight')?.result;
+          if(checked?.outcome!=='success')throw Error('missing preflight');
+          const {action}=await record.intent({parent,step:'convert',verb,target:machine,input:checked.pin,inputsSha256:null,sample:0});
+          const ref={from:{run,action,slot:'act'},artifact:artifact('result.json')};
+          await record.append((await record.read()).revision,{kind:'result',action,outcome:'success',pin:{machine,ref},
+            observation:{from:{run,action,slot:slot(action)},artifact:artifact('observe.json')}});
+          return ref;
+        }
         return {from:{run,action:hash([machine,verb,input]),slot:'act'},artifact:artifact('result.json')};
       }};
     const apply:ApplyPorts={...applyJournal(record,journal,sites),async contain(){events.push('contained');},
@@ -529,6 +543,10 @@ test('launchDeploy resumes eight sites forward after losing the first write and 
         }
         if(job.verb==='db:proof'){
           expect(job.completed.map(c=>c.unit)).toEqual(job.unit.requires);
+          const state=await record.read(),[completed]=job.completed;
+          const producer=state.children.find(c=>c.target===completed.machine && c.verb==='db:committed')?.result;
+          if(producer?.outcome!=='success')throw Error('missing predecessor');
+          expect(state.transfers.find(t=>t.pin.ref.from.action===completed.ref.from.action)?.source).toEqual(producer.pin);
           if(missing)throw Error('ledger-completion-missing');
         }
         return {input:planPin.ref,parent,sample:0};
@@ -550,14 +568,22 @@ test('launchDeploy resumes eight sites forward after losing the first write and 
 });
 
 
-test('the injected HubJoin carries a saved apply from launch through the plan wait to all eight adoptions',async()=>{
+async function joinedApply(fault?:ScanFault){
   const setup=await setupLaunch();
   os.peerHomes=true;
   await exerciseApplyJoin({...setup,run,hub,controller,machines,os,async start(join:HubJoin){
     await driveTrial(setup.root,run,setup.dir,hubOwner(setup.root,join),'apply');
-  }});
+  }},fault);
+}
+
+test('the injected HubJoin carries a saved apply from launch through the plan wait to all eight adoptions',async()=>{
+  await joinedApply();
 });
 
+test.each(['replaced backup B','owner before read','owner after read','journal changed during read',
+  'restarter before read','restarter after read','store WAL',
+  'changed distributed plan','wrong local plan member','foreign backup reply'] as const)(
+  'joined conversion holds before the first write: %s',async fault=>{await joinedApply(fault);});
 
 test('unregistered apply refuses before looking up or consuming an approval',async()=>{
   const {root,base,sha,window}=await setupLaunch();

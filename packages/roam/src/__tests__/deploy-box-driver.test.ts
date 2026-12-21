@@ -1,3 +1,4 @@
+import {legacyBoxTree} from '../deploy-mac';
 import {activateMigrationShim} from '../deploy-migration-adoption';
 import {applyFixture} from './deploy-migration-install-fixture';
 import { createHash } from "node:crypto";
@@ -27,7 +28,7 @@ function fileRef(name: string, sha256 = worker): InstallRef {
 function shim(bundle: string) {
   return Buffer.from(`// spider STABLE shim, generated from scripts/extension-shim.mjs.\n// spider sqlite-addon-guard:v2\n  const bundle = ${JSON.stringify(bundle)};\n`);
 }
-async function fixture(crashOrdinal: number) {
+async function fixture(crashOrdinal: number,legacy=false) {
   const outer = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, "box-publication-")), root = join(outer, "site"), fake = deployFakes();
   mkdirSync(root, { mode: 0o700 });
   const site: Site = { ...fake.site, role: "box", root, agentDir: join(root, "agent"), runDir: join(root, "roam/deploy/runs") };
@@ -36,10 +37,12 @@ async function fixture(crashOrdinal: number) {
     newPkg = join(newRoot, "node_modules/@guru-irl/spider"), managerDirectory = join(root, "manager");
   for (const dir of [oldPkg, managerDirectory, join(home, "bin"), join(prefix, "bin"), join(site.agentDir, "extensions"), join(root, "roam/deploy")]) mkdirSync(dir, { recursive: true, mode: 0o700 });
   const oldFile = Buffer.from("old package"), file = join(oldPkg, "package.json"); writeFileSync(file, oldFile, { mode: 0o600 });
-  const priorTree = { version: 1, entries: [{ path: "package.json", kind: "file", sha256: hash(oldFile), mode: 0o600, exec: false }] };
+  const priorTree = legacy?legacyBoxTree(oldPkg):{ version: 1, entries: [{ path: "package.json", kind: "file", sha256: hash(oldFile), mode: 0o600, exec: false }] };
   const treeSha = hash(enc(priorTree)), oldRecord = approved(oldSha, site.machine), newRecord = approved(nextSha, site.machine);
-  const recordIO = localPublicationRecord("record", oldRoot, oldRecord), oldRecordStep = await recordIO.prepare("record", null, hash(oldRecord));
-  try { oldRecordStep.commit(); } finally { oldRecordStep.abort(); }
+  if(!legacy){
+    const recordIO = localPublicationRecord("record", oldRoot, oldRecord), oldRecordStep = await recordIO.prepare("record", null, hash(oldRecord));
+    try { oldRecordStep.commit(); } finally { oldRecordStep.abort(); }
+  }
   onTestFinished(() => {
     for (const path of [join(oldRoot, ".spider-deploy"), join(newRoot, ".spider-deploy")]) if (existsSync(path)) chmodSync(path, 0o700);
     rmSync(outer, { recursive: true, force: true });
@@ -220,4 +223,16 @@ it.each([false,true])('activates after cohort verification and aborts for a newl
   writeFileSync(m.shim,'unexpected');
   await expect(activate()).rejects.toThrow('migration-adoption');
   expect(readFileSync(m.shim,'utf8')).toBe('unexpected');
+});
+
+
+it('a box upgrades an approved legacy tree without requiring a previous publication record',async()=>{
+  const f=await fixture(99,true),m=applyFixture(f.site,f.first,f.inputs,f.newShim);
+  f.setInputs(m.inputs);
+  Object.assign(m.migration.record.snapshot,{installed:{packageDir:f.oldPkg,treeSha256:f.inputs.before.tree,legacy:{nativeRoot:f.oldPkg}}});
+  const driver=createBoxDriver({...f.deps,migration:m.migration});
+  expect((await publishBox(f.site,f.first,driver)).name).toBe('publication.json');
+  expect(JSON.parse(readFileSync(f.pointer,'utf8'))).toBe(f.newPkg);
+  expect(readFileSync(join(f.oldPkg,'package.json'),'utf8')).toBe('old package');
+  expect(existsSync(join(f.newRoot,'.spider-deploy/published.json'))).toBe(true);
 });

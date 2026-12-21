@@ -150,6 +150,14 @@ test.for(['hub','box'] as const)('draft and snapshot pin the v14 %s without a ne
   if(role==='hub'){
     writeFileSync(join(installed,'.spider/live.db'),'SQLite format 3\0');
     expect((await producers.observeInstalled(site,base,run)).pin).toEqual(pin);
+  }else{
+    for(const name of ['.git','.spider']){
+      mkdirSync(join(installed,name),{mode:0o700});
+      await expect(producers.observeInstalled(site,base,run)).rejects.toThrow(name);
+      fs.rmdirSync(join(installed,name));
+    }
+  }
+  {
     const at={run:'00000000-0000-4000-8000-000000000001',action:'a'.repeat(64),slot:'act'};
     mkdirSync(join(site.runDir,at.run,at.action,at.slot),{recursive:true,mode:0o700});
     const prior=await capturePriorTree(site,at,undefined,pin.treeSha256);

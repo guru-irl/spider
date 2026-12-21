@@ -1,4 +1,5 @@
 import { openSqliteRaw } from "../../db-core/src/sqlite-native.ts";
+import { userDataDirectory, userDataFile } from "./user-data-integrity.ts";
 import { execFileSync } from "node:child_process";
 import { trustedDirectory } from "./trusted-directory.ts";
 import { createHash } from "node:crypto";
@@ -69,7 +70,7 @@ export function settleStores(entries: readonly SettleEntry[], deps: SettleDeps, 
     }
     for (const entry of scanned.entries) {
       try {
-        const result = settleScanned(entry.path, deps, { entry, files: scanned.files.get(entry.path) ?? [], requiresPrivate: scanned.requiresPrivate });
+        const result = settleScanned(entry.path, deps, { entry, files: scanned.files.get(entry.path) ?? [] });
         if (result.kind === "settled") artifact.settled.push({ path: entry.path, mainSha256: result.mainSha256 });
         else if (result.reason === "already-clean") artifact.clean.push(entry.path);
         else artifact.held.push({ path: entry.path, reason: result.reason });
@@ -96,7 +97,7 @@ function inspect(path: string): Candidate {
   const hold = (reason: HoldReason): Candidate => ({ entry: { path, kind: "hold", reason }, files: [] });
   let names: string[];
   try {
-    if (!trustedDirectory(dirname(path))) return hold("owner");
+    if (!trustedDirectory(dirname(path)) || !userDataDirectory(lstatSync(dirname(path)))) return hold("owner");
     if (realpathSync(dirname(path)) !== dirname(path)) throw new Error("invalid-path");
     names = readdirSync(dirname(path));
   } catch (error) {
@@ -119,6 +120,8 @@ function inspect(path: string): Candidate {
   if (!main.isFile()) return hold("not-regular");
   if (process.getuid && main.uid !== process.getuid()) return hold("owner");
   if (main.nlink !== 1) return hold("multi-link");
+  if (realpathSync(path) !== path) return hold("holder-unknown");
+  let unsafeMode = !userDataFile(main);
   if (sidecars.some(p => p === `${path}-journal` || p.startsWith(`${path}-mj`))) return hold("hot-journal");
   for (const p of sidecars) {
     const stat = lstatSync(p, { throwIfNoEntry: false });
@@ -127,8 +130,12 @@ function inspect(path: string): Candidate {
     if (!stat.isFile()) return hold("not-regular");
     if (process.getuid && stat.uid !== process.getuid()) return hold("owner");
     if (stat.nlink !== 1) return hold("multi-link");
+    if (realpathSync(p) !== p) return hold("holder-unknown");
+    if (!userDataFile(stat)) unsafeMode = true;
     if (p === `${path}-wal` && stat.size !== 0) return hold("wal-nonempty");
   }
+  // Keep structurally valid paths in the scan even when their modes block opening.
+  if (unsafeMode) return { entry: { path, kind: "hold", reason: "holder-unknown" }, files: [path, ...sidecars] };
   if (!sidecars.length) return { entry: { path, kind: "clean" }, files: [path] };
   return { entry: { path, kind: "settle" }, files: [path, ...sidecars] };
 }
@@ -140,8 +147,8 @@ function mainEvidence(path: string): MainEvidence {
   try {
     const before = fstatSync(fd);
     const leaf = lstatSync(path);
-    if (!before.isFile() || !leaf.isFile() || before.dev !== leaf.dev || before.ino !== leaf.ino ||
-        before.nlink !== 1 || !Number.isSafeInteger(before.size) || before.size < 0 || (process.getuid && before.uid !== process.getuid())) throw new Error(MAIN_CHANGED);
+    if (!userDataFile(before) || !userDataFile(leaf) || before.dev !== leaf.dev || before.ino !== leaf.ino ||
+        !Number.isSafeInteger(before.size) || before.size < 0 || realpathSync(path) !== path) throw new Error(MAIN_CHANGED);
     const hash = createHash("sha256"), buffer = Buffer.allocUnsafe(64 * 1024);
     let remaining = before.size;
     while (remaining > 0) {
@@ -153,7 +160,7 @@ function mainEvidence(path: string): MainEvidence {
     const after = fstatSync(fd), current = lstatSync(path);
     if (after.dev !== before.dev || after.ino !== before.ino || after.size !== before.size ||
         after.mtimeMs !== before.mtimeMs || after.ctimeMs !== before.ctimeMs || current.dev !== before.dev || current.ino !== before.ino ||
-        current.nlink !== 1 || !current.isFile()) throw new Error(MAIN_CHANGED);
+        !userDataFile(current) || !userDataFile(after)) throw new Error(MAIN_CHANGED);
     return { sha256: hash.digest("hex"), size: before.size, mtimeMs: before.mtimeMs, ctimeMs: before.ctimeMs, dev: before.dev, ino: before.ino };
   } finally { closeSync(fd); }
 }
@@ -161,7 +168,7 @@ function mainEvidence(path: string): MainEvidence {
 function assertMainIdentity(path: string, before: MainEvidence): void {
   try {
     const current = lstatSync(path);
-    if (!current.isFile() || current.nlink !== 1 || (process.getuid && current.uid !== process.getuid()) ||
+    if (!userDataFile(current) || realpathSync(path) !== path ||
         current.dev !== before.dev || current.ino !== before.ino || current.size !== before.size || current.mtimeMs !== before.mtimeMs || current.ctimeMs !== before.ctimeMs) throw new Error(MAIN_CHANGED);
   } catch { throw new Error(MAIN_CHANGED); }
 }
@@ -170,17 +177,16 @@ export function settleOne(path: string, deps: SettleDeps): SettleResult {
   return settleScanned(path, deps);
 }
 
-function settleScanned(path: string, deps: SettleDeps, scanned?: { entry: SettleEntry; files: readonly string[]; requiresPrivate: boolean }): SettleResult {
+function settleScanned(path: string, deps: SettleDeps, scanned?: { entry: SettleEntry; files: readonly string[] }): SettleResult {
   const initial = scanned ? undefined : planWithEvidence([path], deps);
   let entry = scanned?.entry ?? initial!.entries[0];
   let files = scanned?.files ?? initial!.files.get(path) ?? [];
-  let requiresPrivate = scanned?.requiresPrivate ?? initial?.requiresPrivate ?? false;
   if (entry.kind !== "settle") return { path, kind: "held-after", reason: entry.kind === "hold" ? entry.reason : "already-clean" };
   const before = mainEvidence(path);
   try {
     if (!scanned) {
       const next = planWithEvidence([path], deps);
-      entry = next.entries[0]; files = next.files.get(path) ?? []; requiresPrivate ||= next.requiresPrivate;
+      entry = next.entries[0]; files = next.files.get(path) ?? [];
     }
   } catch (error) { assertMainIdentity(path, before); throw error; }
   assertMainIdentity(path, before);
@@ -195,7 +201,6 @@ function settleScanned(path: string, deps: SettleDeps, scanned?: { entry: Settle
   assertMainIdentity(path, before);
   if (entry.kind !== "settle") return { path, kind: "held-after", reason: entry.kind === "hold" ? entry.reason : "already-clean" };
   if (JSON.stringify(files) !== JSON.stringify(current.files)) return { path, kind: "held-after", reason: "changed" };
-  if (requiresPrivate && !privateFromOtherUsers(current.files)) return { path, kind: "held-after", reason: "holder-unknown" };
   let failed = false;
   try {
     const db = deps.open ? deps.open(path) : openSqliteRaw(path, { fileMustExist: true });
@@ -215,18 +220,7 @@ function settleScanned(path: string, deps: SettleDeps, scanned?: { entry: Settle
   return { path, kind: "settled", mainSha256: after.sha256 };
 }
 
-function privateFromOtherUsers(files: readonly string[]): boolean {
-  try {
-    const uid=process.getuid?.();
-    return uid!==undefined && files.every(file => {
-      const st=lstatSync(file), directory=dirname(file), parent=lstatSync(directory);
-      return st.isFile() && !st.isSymbolicLink() && st.uid===uid && (st.mode & 0o7777)===0o600 &&
-        parent.isDirectory() && !parent.isSymbolicLink() && parent.uid===uid && (parent.mode & 0o7777)===0o700 && realpathSync(directory)===directory;
-    });
-  } catch { return false; }
-}
-
-type PlanEvidence = { entries: SettleEntry[]; skippedUids: Record<string, number>; fallbackProcesses: number; requiresPrivate: boolean; otherHuman: boolean; files: Map<string, readonly string[]> };
+type PlanEvidence = { entries: SettleEntry[]; skippedUids: Record<string, number>; fallbackProcesses: number; otherHuman: boolean; files: Map<string, readonly string[]> };
 
 function planWithEvidence(paths: string[], deps: SettleDeps): PlanEvidence {
   checkPathSet(paths);
@@ -241,6 +235,8 @@ function planWithEvidence(paths: string[], deps: SettleDeps): PlanEvidence {
   const holders: HolderScan = deps.holders(allFiles);
   const scannedFiles = new Map<string, readonly string[]>();
   const entries = candidates.map<SettleEntry>(({ entry, files }) => {
+    const pids = new Set(files.flatMap(file => holders.get(file) ?? []));
+    if (pids.size) return { path: entry.path, kind: "hold", reason: `held:${pids.size}` };
     if (entry.kind === "hold") return entry;
     let current: Candidate;
     try { current = inspect(entry.path); }
@@ -250,13 +246,11 @@ function planWithEvidence(paths: string[], deps: SettleDeps): PlanEvidence {
     }
     if (current.entry.kind === "hold") return current.entry;
     if (entry.kind !== current.entry.kind || JSON.stringify(files) !== JSON.stringify(current.files)) return { path: entry.path, kind: "hold", reason: "changed" };
-    const pids = new Set(files.flatMap(file => holders.get(file) ?? []));
-    if (pids.size) return { path: entry.path, kind: "hold", reason: `held:${pids.size}` };
-    if (holders.fallbackProcesses || holders.requiresPrivate && !privateFromOtherUsers(files)) return { path: entry.path, kind: "hold", reason: "holder-unknown" };
+    if (holders.fallbackProcesses) return { path: entry.path, kind: "hold", reason: "holder-unknown" };
     if (current.entry.kind === "settle") scannedFiles.set(entry.path, current.files);
     return current.entry;
   });
-  return { entries, skippedUids: holders.skippedUids ?? {}, fallbackProcesses: holders.fallbackProcesses ?? 0, requiresPrivate: holders.requiresPrivate ?? false, otherHuman: holders.otherHuman ?? false, files: scannedFiles };
+  return { entries, skippedUids: holders.skippedUids ?? {}, fallbackProcesses: holders.fallbackProcesses ?? 0, otherHuman: holders.otherHuman ?? false, files: scannedFiles };
 }
 
 export function planSettle(paths: string[], deps: SettleDeps): SettleEntry[] {

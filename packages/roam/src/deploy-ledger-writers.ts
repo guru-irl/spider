@@ -130,6 +130,7 @@ export async function formerWriters(site: Site, roots: readonly string[],retired
       check(enrolled(path));
       try { await lstat(path); }
       catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return; throw error; }
+      check(userDataDirectory(await lstat(dirname(path))));
       await walk(path, 12);
     };
     for (const name of ['processes', 'terminals', 'leases', 'resume-starts', 'id-locks', 'handoffs', 'feed-writers', 'jobs', 'launch-environments']) await ifPresent(join(herdr, name));
@@ -171,6 +172,16 @@ export async function formerWriters(site: Site, roots: readonly string[],retired
           else if (/^(sessionFile|session_file|transcript|transcriptPath)$/.test(key) || item.endsWith('.jsonl')) add(transcripts, item);
           else if (/^(file|statePath|journalPath)$/.test(key)) add(state, item);
         } else visit(item);
+      }
+    }
+    // Check unsettled database inputs without opening SQLite or adding transient
+    // sidecars to the set of paths that must remain identical after a stop.
+    for (const file of [history, ...stores]) {
+      for (const path of [file, `${file}-wal`, `${file}-shm`, `${file}-journal`]) {
+        const info = await lstat(path).catch(error => {
+          if (error.code !== 'ENOENT') throw error;
+        });
+        if (info) check(userDataFile(info) && await realpath(path) === path && userDataDirectory(await lstat(dirname(path))));
       }
     }
     if (options.independent) return {machine:site.machine,stores:[...stores].sort(),state:[...state].sort(),transcripts:[...transcripts].sort()};
@@ -398,13 +409,18 @@ function records(site: Site, input: Inventory, data: LedgerEvidence) {
   check(routes.every(route => runs.has(route)));
   return sessions;
 }
-async function claims(site: Site, input: Pick<Inventory,'state'>, data: LedgerEvidence) {
+async function claims(site: Site, input: Pick<Inventory,'state'>, data: LedgerEvidence, scope?: PreStopScope) {
   const root = join(site.root, 'herdr');
   for (const lock of await listIdLockOwners(root)) {
     data.claims.push({ session: lock.sessionId, pid: lock.identity.pid, birth: lock.identity.startIdentity, boot: lock.bootId });
   }
   const mappings = await createTerminalRegistry(root).list(), leases = createSessionLeases(root);
-  for (const { owner } of mappings) {
+  // A new terminal can leave its predecessor registered. Its files and
+  // process claims stay in the scan, but it cannot own the current lease.
+  const prior = scope?.priorTerminals && new Set(mappings.map(m => m.owner.sessionId)).size !== mappings.length
+    ? await scope.priorTerminals(scope.former, mappings) : new Set<string>();
+  const active = mappings.filter(m => !prior.has(terminalIdentityKey(m.owner.terminal)));
+  for (const { owner } of active) {
     data.panes.push({ session: owner.sessionId, core: owner.terminal.coreId, terminal: owner.terminal.terminalId, file: owner.sessionFile, cwd: owner.cwd });
   }
   for (const { intent, supervision } of await inspectIntentViews(site.root, "discovery")) {
@@ -417,7 +433,7 @@ async function claims(site: Site, input: Pick<Inventory,'state'>, data: LedgerEv
   const prefix = join(jobJournalRoot(site.root), 'sessions') + '/';
   for (const path of input.state) {
     if (dirname(path) === join(root, 'leases')) {
-      const match = mappings.filter(({ owner }) => owner.sessionFile && basename(path) === `${registryHash(owner.sessionFile)}.json`);
+      const match = active.filter(({ owner }) => owner.sessionFile && basename(path) === `${registryHash(owner.sessionFile)}.json`);
       check(match.length === 1 && match[0].owner.sessionFile);
       const lease = await leases.get(match[0].owner.sessionFile);
       check(lease?.bootId);
@@ -454,6 +470,7 @@ export async function readLedgerEvidence(site: Site, input: Basis, authority: Wr
     feeds: [...await readFeedWriterRecords(join(site.root, 'herdr'), uid)], sockets: await sockets(endpoint(site))
   };
   const sidecars = [...databases(site, input)].flatMap(file => ['-shm', '-wal', '-journal'].map(suffix => file + suffix));
+  const parents = new Set<string>();
   for (const path of new Set([...paths, ...sidecars])) {
     const info = await lstat(path, { bigint: true }).catch(error => {
       if (error.code === 'ENOENT' && !required.has(path)) return null;
@@ -463,14 +480,16 @@ export async function readLedgerEvidence(site: Site, input: Basis, authority: Wr
     const directory = !('authority' in input) && (input.sources.transcriptRoots.includes(path) ||
       ['locks','v0-locks','move-folder-locks'].some(name=>path===join(site.root,'roam',name)));
     check(await realpath(path) === path && (directory ? userDataDirectory(info, uid) : userDataFile(info, uid)));
+    if (!directory) parents.add(dirname(path));
     data.files.push({ path, dev: info.dev, ino: info.ino });
   }
-  for (const path of ('authority' in input?input.transcriptRoots:input.sources.transcriptRoots)) {
+  for (const path of ('authority' in input ? input.transcriptRoots : input.sources.transcriptRoots)) parents.add(path);
+  for (const path of parents) {
     const info = await lstat(path);
     check(userDataDirectory(info, uid) && await realpath(path) === path);
   }
   const early='authority' in input;
-  await claims(site,early?input.former:input,data);
+  await claims(site,early?input.former:input,data,early?input:undefined);
   if(early){
     for(const {home,cwd} of input.sessions){
       data.bindings.push({session:home.sessionId,root:cwd});
@@ -514,7 +533,7 @@ async function freshExclusions(site:Site,input:PreStopScope,table:Map<number,Pro
   check(io.holders);
   const held=await io.holders(input);
   check(held instanceof Map && !held.fallbackProcesses && !held.otherHuman);
-  for(const pids of held.values())for(const pid of pids)check(enrolled.has(pid));
+  for(const pids of held.values())for(const pid of pids)check(enrolled.has(pid) && pins.get(pid)?.child?.kind!=='herdr-events');
   for(const row of table.values()){
     if(enrolled.has(row.pid))continue;
     const seen=new Set([row.pid]);
@@ -750,7 +769,7 @@ async function classify(site: Site, saved: readonly Session[], input: Basis, io:
     }
     const fds = structuredClone(await io.descriptors(pid));
     for (const fd of fds) if (watched(fd, pin.role)) {
-      check(pin.role === 'owner' || pin.role === 'service' || pin.role === 'broker' || pin.role==='child');
+      check(pin.role === 'owner' || pin.role === 'service' || pin.role === 'broker' || pin.role==='child' && pin.child?.kind!=='herdr-events');
       holders.push({ pid, birth: before.birth, path: fd.path });
     }
     check(isDeepStrictEqual(before, await io.probe(pid)));

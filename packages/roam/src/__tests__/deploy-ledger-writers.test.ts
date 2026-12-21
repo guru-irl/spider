@@ -521,3 +521,29 @@ it('preserves a named legacy broker refusal without leaking arbitrary census err
   f.io.evidence=async()=>{throw Error('v14-broker-not-a-code');};
   expect((await f.scan()).unknown).toBeGreaterThan(0);
 });
+
+it.each(['', '-wal', '-shm', '-journal'])('never excludes a Herdr events listener holding a store%s', async suffix => {
+  const f=fixture(),owner=f.owner(11),client=join(temporary(),'hc');
+  writeFileSync(client,'client',{mode:0o755});
+  f.evidence.pins.shift();
+  const child={session:owner.home.sessionId,pid:12,birth:'p12',kind:'herdr-events' as const,argv0:client,
+    argvPrefix:['events','--json'],clientSha256:createHash('sha256').update('client').digest('hex')};
+  f.evidence.pins.push({pid:12,uid:f.snap.uid,boot:f.snap.boot,birth:'p12',role:'child',executable:digest,child});
+  const former={machine:f.site.machine,stores:[db],state:['/synthetic/config','/synthetic/roam/journal.db'],transcripts:[owner.file]};
+  const basis={authority:{},sessions:f.saved,roots:['/synthetic'],transcriptRoots:['/sessions'],former,reobserve:async()=>former} as unknown as import('../deploy-trial-authority').PreStopScope;
+  f.io.former=basis.reobserve;
+  f.io.table=async()=>`11 1 11 ${f.snap.uid} pi\n12 11 11 ${f.snap.uid} hc events --json`;
+  f.io.probe=async pid=>({uid:f.snap.uid,boot:f.snap.boot,birth:`p${pid}`,executable:digest});
+  f.io.argv=async()=>[client,'events','--json'];
+  const scan=()=>observeLedgerWriters(f.site,f.saved,basis,f.io);
+  f.io.holders=async()=>new Map();
+  expect((await scan()).unknown).toBe(0);
+  f.io.holders=async()=>new Map([[db+suffix,[12]]]);
+  expect((await scan()).unknown).toBeGreaterThan(0);
+  f.io.holders=async()=>new Map();
+  const file={path:db+suffix,dev:1n,ino:suffix?77n:2n};
+  if(suffix)f.evidence.files.push(file);
+  expect((await scan()).unknown).toBe(0);
+  f.handles.set(12,[{...file,deleted:false}]);
+  expect((await scan()).unknown).toBeGreaterThan(0);
+});

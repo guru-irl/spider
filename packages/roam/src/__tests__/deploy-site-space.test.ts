@@ -1,4 +1,4 @@
-import {mkdirSync,mkdtempSync,realpathSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
+import {chmodSync,mkdirSync,mkdtempSync,realpathSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {it,expect,onTestFinished} from 'vitest';
@@ -48,4 +48,12 @@ it('includes a live WAL, rejects aliases and never accepts an exhausted safety f
   expect(()=>reserveSiteSpace({...input,safety:Number.MAX_SAFE_INTEGER})).toThrow('legacy-space-unverified');
   const link=join(input.site.root,'alias');symlinkSync(state,link);
   expect(()=>reserveSiteSpace({...input,former:{...input.former,state:[link]}})).toThrow('legacy-space-unverified');
+});
+
+it('refuses an unsafe source directory even if the store is still read-only to others',()=>{
+  const {input,store}=fixture();
+  chmodSync(store,0o644);chmodSync(input.site.root,0o755);
+  expect(spaceBudget(input)).toHaveLength(1);
+  chmodSync(input.site.root,0o775);
+  expect(()=>spaceBudget(input)).toThrow('legacy-space-unverified');
 });

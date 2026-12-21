@@ -1,3 +1,5 @@
+import {pinEventsClient,type EventsClient} from './deploy-events-client';
+import {captureTerminalPins,type TerminalPin} from './deploy-writer-terminals';
 import {ownerFiles} from './deploy-writer-state';
 import {verifyLegacyBroker,type BrokerProof} from './deploy-legacy-broker';
 import {createHash} from 'node:crypto';
@@ -15,8 +17,8 @@ import type {SnapshotRef} from './deploy-snapshot-map';
 const hash=(value:unknown)=>createHash('sha256').update(canonicalJson(value)).digest('hex');
 function requireWriter(ok:unknown):asserts ok {if(!ok)throw Error('snapshot-writer');}
 type Identity=LedgerEvidence['pins'][number] & {argvSha256:string};
-export type WriterSnapshot={formerWritersSha256:string;ownerFiles?:readonly string[];pins:Identity[]};
-type Input={sessions?:readonly Session[];jobs:readonly Job[];packageDir?:string};
+export type WriterSnapshot={formerWritersSha256:string;ownerFiles?:readonly string[];terminals?:readonly TerminalPin[];pins:Identity[]};
+type Input={sessions?:readonly Session[];jobs:readonly Job[];packageDir?:string;herdr?:EventsClient};
 type Reads=Pick<WriterIO,'probe'|'table'> & {argv:typeof processArguments;former:typeof formerWritersIndependent};
 
 function childIdentity(site:Site,input:Input,observed:ObservedPiChild,exe:string):KnownPiChild {
@@ -54,7 +56,10 @@ export async function captureWriters(site:Site,input:Input,roots:readonly string
       requireWriter(!seen.has(ancestor));seen.add(ancestor);ancestor=table.get(ancestor)!.parent;
     }
     const host=owners.get(ancestor),kind=parseProcessCandidates(`${pid} ${command}`)[0]?.kind;
-    if(!owner && !service && !host && !kind)continue;
+    if(!owner && !service && !host && !kind){
+      requireWriter(!input.herdr || !command.includes(`${input.herdr.binary} events --json`));
+      continue;
+    }
     const live=await io.probe(pid);
     requireWriter(live?.path && live.boot===boot && live.uid===uid);
     const {birth,path,executable}=live,argv=await io.argv(pid);
@@ -65,7 +70,14 @@ export async function captureWriters(site:Site,input:Input,roots:readonly string
     }else if(service){
       requireWriter(!host && service===birth);role='service';
     }else if(host){
-      child=childIdentity(site,input,{session:host.home.sessionId,pid,birth,argv},path);
+      const session=host.home.sessionId,client=input.herdr;
+      if(client && (argv[0]===client.binary || argv[1]===client.binary || argv.at(-2)==='events' && argv.at(-1)==='--json')){
+        const listener=pinEventsClient(argv,client,{path,executable});
+        requireWriter(listener && parent===ancestor && uid===host.uid && host.home.owner?.pid===parent);
+        const liveOwner=await io.probe(parent);
+        requireWriter(liveOwner?.birth===host.home.owner.birth && liveOwner.uid===uid && liveOwner.boot===boot);
+        child={session,pid,birth,...listener};
+      }else child=childIdentity(site,input,{session,pid,birth,argv},path);
       role=child.kind==='broker'?'broker':'child';
     }else{
       requireWriter(kind==='broker' && input.packageDir && argv[0]===path && argv[1]===join(input.packageDir,'dist/intercom/broker.mjs'));
@@ -77,7 +89,8 @@ export async function captureWriters(site:Site,input:Input,roots:readonly string
   }
   const candidates=new Set(input.sessions.flatMap(row=>ownerFiles(site,row)));
   const captured=former.state.filter(path=>candidates.has(path));
-  return {formerWritersSha256:hash(former),...(captured.length?{ownerFiles:captured}:{}),pins:pins.sort((a,b)=>a.pid-b.pid)};
+  const terminals=await captureTerminalPins(site,input.sessions,former.state);
+  return {formerWritersSha256:hash(former),...(terminals.length?{terminals}:{}),...(captured.length?{ownerFiles:captured}:{}),pins:pins.sort((a,b)=>a.pid-b.pid)};
 }
 
 type Enrollment={machine:Site['machine'];specSha256:string;revision:number;snapshot:SnapshotRef;rosterSha256:string;writers:WriterSnapshot};
@@ -147,6 +160,7 @@ export async function recoverDescendants(site:Site,pins:readonly Identity[],owne
       requireWriter(/^[a-f0-9]{64}$/.test(brokerSha256) && canonicalJson(brokerBuild())===canonicalJson({version:1,pid,birth,boot:old.boot,sha256:brokerSha256}));
     }
     if(session){
+      if(old.child?.kind==='herdr-events')requireWriter(parent===ancestor && table.get(parent)?.uid===uid);
       const expected=old.child??{kind:'broker' as const,argv0:argv[0],argvPrefix:[argv[1]]};
       const child=identifyPiChild({session,pid,birth,argv},{...expected,session,pid,birth},site.agentDir);
       requireWriter(child && broker===(child.kind==='broker'));next.child=child;

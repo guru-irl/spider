@@ -124,6 +124,10 @@ it('holds if the stopped transcript leaf changes, even when its model remains th
   chmodSync(file,0o644);
   expect(() => verifyRestartPin(session,pin,selection)).not.toThrow();
   expect(statSync(file).mode & 0o7777).toBe(0o644);
+  chmodSync(cwd,0o775);
+  expect(() => verifyRestartPin(session,pin,selection)).toThrow('restart-drift');
+  chmodSync(cwd,0o755);
+  expect(() => verifyRestartPin(session,pin,selection)).not.toThrow();
   replaceFixtureFile(file,Buffer.concat([bytes,Buffer.from(JSON.stringify({type:'message',id:'d',parentId:'c',message:{role:'user',content:'more',timestamp:2},timestamp:'2026-01-01T00:00:04.000Z'})+'\n')]));
   expect(() => verifyRestartPin(session,pin,selection)).toThrow();
 });

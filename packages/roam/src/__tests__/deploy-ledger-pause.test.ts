@@ -355,6 +355,24 @@ it.each(['broker', 'subagent'] as const)('stops only the Pi and waits for its sa
   expect(JSON.parse(readFileSync(n.coldFile,'utf8')).kind).toBe('cold');
 });
 
+it.each(['exit','holder','changed'] as const)('verifies the Herdr listener at pause and owner exit: %s', async scenario => {
+  const f=fleet(),n=f.nodes[0],hc=join(n.site.agentDir,'hc');
+  writeFileSync(hc,'client',{mode:0o755});
+  n.children.push({session:n.stop.session!,pid:107,birth:'birth',kind:'herdr-events',argv0:hc,
+    argvPrefix:['events','--json'],clientSha256:digest('client')} as KnownPiChild);
+  n.state.childLive=true;n.state.childOutlives=true;n.state.childExitAfterWait=2;
+  n.state.childHolds=scenario==='holder';
+  if(scenario==='holder'){
+    await expect(n.pause()).rejects.toThrow();expect(f.signals).toEqual([]);return;
+  }
+  await n.pause();
+  if(scenario==='changed'){
+    writeFileSync(hc,'replacement');await expect(n.halt()).rejects.toThrow();expect(f.signals).toEqual([]);return;
+  }
+  await n.halt();expect(f.signals).toEqual([32]);expect(n.state.childWaits).toBe(2);
+  expect(n.state.childLive).toBe(false);
+});
+
 it('uses the real drain to wait for the owner and its child without signalling the child', async () => {
   const f = fleet(), n = f.nodes[0], local = n.ports.local!;
   const authorize = local.authorize;

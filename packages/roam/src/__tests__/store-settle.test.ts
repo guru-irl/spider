@@ -908,7 +908,7 @@ it('holds unreadable same-user writers unless the non-Pi lock fallback proves th
   expect(planSettle([path],{holders})).toEqual([{path,kind:'hold',reason:'held:1'}]);
 });
 
-it('requires a private file and directory for an inaccessible other human',()=>{
+it('checks file and directory integrity for an inaccessible other human',()=>{
   const path=fixture();leftover(path);const proc=fakeProc(),fd=procProcess(proc,101,60000);
   const original=fs.readdirSync.bind(fs);
   const spy=vi.spyOn(fs,'readdirSync').mockImplementation(((file:fs.PathLike,...args:unknown[])=>{
@@ -918,16 +918,25 @@ it('requires a private file and directory for an inaccessible other human',()=>{
   syncBuiltinESMExports();onTestFinished(()=>{spy.mockRestore();syncBuiltinESMExports();});
   const holders=(paths:readonly string[])=>productionHolders(paths,{platform:'linux',procRoot:proc,loginDefs:join(proc,'absent')});
   expect(planSettle([path],{holders})).toEqual([{path,kind:'settle'}]);
-  chmodSync(path,0o644);expect(planSettle([path],{holders})).toEqual([{path,kind:'hold',reason:'holder-unknown'}]);
-  chmodSync(path,0o600);chmodSync(dirname(path),0o755);
-  expect(planSettle([path],{holders})).toEqual([{path,kind:'hold',reason:'holder-unknown'}]);
+  chmodSync(path,0o644);chmodSync(dirname(path),0o755);
+  expect(planSettle([path],{holders})).toEqual([{path,kind:'settle'}]);
+  for(const mode of [0o664,0o666]){
+    chmodSync(path,mode);
+    expect(planSettle([path],{holders})).toEqual([{path,kind:'hold',reason:'holder-unknown'}]);
+  }
+  chmodSync(path,0o644);
+  for(const mode of [0o775,0o777]){
+    chmodSync(dirname(path),mode);
+    expect(planSettle([path],{holders})).toEqual([{path,kind:'hold',reason:'owner'}]);
+  }
+  chmodSync(dirname(path),0o755);
   writeFileSync(join(proc,'locks'),lockLine(path,101));
   expect(planSettle([path],{holders})).toEqual([{path,kind:'hold',reason:'held:1'}]);
 });
 
-it("holds non-private Linux stores for other humans and still reports definite locks first", () => {
+it("holds writable Linux stores for other humans and still reports definite locks first", () => {
   const path = fixture(); leftover(path);
-  chmodSync(path, 0o644);
+  chmodSync(path, 0o664);
   const proc = fakeProc(); procProcess(proc, 101, 60000);
   const holders = (paths: readonly string[]) => productionHolders(paths, { platform: "linux", procRoot: proc });
   expect(planSettle([path], { holders })).toEqual([{ path, kind: "hold", reason: "holder-unknown" }]);
@@ -948,7 +957,7 @@ it('refuses incomplete same-user macOS coverage in the settlement scan',()=>{
   expect(()=>productionHolders([path],{platform:'darwin'})).toThrow('holder-scan-failed');
 });
 
-it("requires 0600 files on macOS only when another human UID is running", () => {
+it("allows safe readable stores but not writable data with another macOS user present", () => {
   const path = fixture(); leftover(path);
   const current = process.getuid!(), other = current === 501 ? 502 : 501;
   const row=(pid:number,uid:number)=>`${pid} ${uid} S Thu Dec 20 12:00:00 2026\n`;
@@ -961,6 +970,9 @@ it("requires 0600 files on macOS only when another human UID is running", () => 
   chmodSync(path, 0o644);
   expect(planSettle([path], { holders })).toEqual([{ path, kind: "settle" }]);
   processes += row(102,other);
+  chmodSync(dirname(path), 0o755);
+  expect(planSettle([path], { holders })).toEqual([{ path, kind: "settle" }]);
+  chmodSync(path, 0o664);
   expect(planSettle([path], { holders })).toEqual([{ path, kind: "hold", reason: "holder-unknown" }]);
   chmodSync(path, 0o600); chmodSync(dirname(path), 0o770);
   onTestFinished(() => chmodSync(dirname(path), 0o700));
@@ -968,6 +980,8 @@ it("requires 0600 files on macOS only when another human UID is running", () => 
   chmodSync(dirname(path), 0o700);
   expect(planSettle([path], { holders })).toEqual([{ path, kind: "settle" }]);
   chmodSync(`${path}-shm`, 0o640);
+  expect(planSettle([path], { holders })).toEqual([{ path, kind: "settle" }]);
+  chmodSync(`${path}-shm`, 0o666);
   expect(planSettle([path], { holders })).toEqual([{ path, kind: "hold", reason: "holder-unknown" }]);
 });
 
@@ -978,13 +992,19 @@ it("rechecks foreign-user exclusion immediately before opening", () => {
   const entries = planSettle([path], { holders });
   const spy = vi.spyOn(fs, "readSync").mockImplementation(((fd: number, ...args: unknown[]) => {
     const count = Reflect.apply(original, fs, [fd, ...args]);
-    if (fs.fstatSync(fd).ino === ino) chmodSync(`${path}-shm`, 0o644);
+    if (fs.fstatSync(fd).ino === ino) chmodSync(`${path}-shm`, 0o664);
     return count;
   }) as typeof fs.readSync);
   onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); }); syncBuiltinESMExports();
   expect(settleStores(entries, { holders, open: () => { throw new Error("must not open"); } }).held)
     .toEqual([{ path, reason: "holder-unknown" }]);
   expect(existsSync(`${path}-wal`)).toBe(true);
+});
+
+it.each(["", "-wal", "-shm"])("rejects writable SQLite input %s without relying on another user's presence", suffix => {
+  const path = fixture(); leftover(path);
+  chmodSync(path + suffix, 0o664);
+  expect(planSettle([path], { holders: () => new Map() })).toEqual([{ path, kind: "hold", reason: "holder-unknown" }]);
 });
 
 it("matches Linux locks with a high-bit major and minor device number", () => {

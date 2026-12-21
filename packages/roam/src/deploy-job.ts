@@ -1,6 +1,7 @@
 import {confirmedPauseHold} from './deploy-pause-hold';
 import {checkNativePolicy} from './deploy-native-policy';
 import {observeRestarterPolicy} from './deploy-policy-observe';
+import {checkMacSwitch} from './deploy-mac-switch';
 import {trialSuccessors} from './deploy-ledger-trial';
 import {checkRestarters,successorRestarters} from './deploy-restarter-policy';
 import {captureWriters} from './deploy-writer-enrollment';
@@ -259,6 +260,7 @@ async function runSnapshotJob(site:Site,args:readonly string[],stdin:Buffer,io:I
   try {
     const policyBytes=Buffer.from(q.policy,'utf8'),policy=parseDeployPolicy(policyBytes),section=policy.machines[q.target];
     if (!section || section.nodePath!==q.stage.node.path) throw Error('snapshot-policy');
+    if(site.role==='hub' && section.legacy){collecting='snapshot-mac-switch';checkMacSwitch(site,section.macSwitch);}
     collecting='snapshot-capture';
     const captured=await captureSnapshot(site,q,boot);
     collecting='snapshot-roots';

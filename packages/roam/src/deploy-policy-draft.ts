@@ -3,6 +3,7 @@ import {dirname,isAbsolute,resolve} from 'node:path';
 import {canonicalJson,type IO} from './deploy-wire';
 import {isMachineId} from './machine-id';
 import {parseDeployPolicy} from './deploy-ledger-policy';
+import {MacSwitchHold} from './deploy-mac-switch';
 import {observeDraft} from './deploy-policy-observe';
 
 export async function runPolicyDraft(root:string,args:readonly string[],io:IO):Promise<number>{
@@ -20,7 +21,7 @@ export async function runPolicyDraft(root:string,args:readonly string[],io:IO):P
     try {fchmodSync(fd,0o600);writeFileSync(fd,bytes);fsyncSync(fd);} finally {closeSync(fd);}
     io.out(`${canonicalJson(section)}\n`);return 0;
   }catch(error){
-    const reason=error instanceof Error && /^(?:draft-[a-z-]+|snapshot-[a-z-]+|trial-launch-(?:unavailable|environment|owner|holder|reserved|stale|unspent|unauthenticated)|reserve-invalid)$/.test(error.message)?error.message:
+    const reason=error instanceof MacSwitchHold?error.message:error instanceof Error && /^(?:draft-[a-z-]+|snapshot-[a-z-]+|trial-launch-(?:unavailable|environment|owner|holder|reserved|stale|unspent|unauthenticated)|reserve-invalid)$/.test(error.message)?error.message:
       (error as NodeJS.ErrnoException)?.code==='EEXIST'?'draft-output-exists':'draft-unavailable';
     io.err(`${reason}\n`);return 1;
   }

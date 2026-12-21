@@ -1,3 +1,4 @@
+import {inspectMacSwitch} from './deploy-mac-switch';
 import {terminalSource} from './deploy-terminal-source';
 import {launchPin,readTerminalLaunch} from './deploy-terminal-record';
 import type {LaunchPin} from './deploy-ledger-policy';
@@ -130,6 +131,6 @@ export async function observeDraft(root:string,machine:string):Promise<DeployMac
   const {path,sha256}=captureLegacyShim(join(site.agentDir,'extensions/spider.ts'));
   const arch=process.arch;check(arch==='x64' || arch==='arm64');
   const nodePath=realpathSync(process.execPath),installation=await draftInstallation(site,nodePath);
-  return {platform,arch,...installation,launches,nodePath,managers,restarters,reserveBytes:1024**3,shim:{path,sha256},
+  return {platform,arch,...installation,...(site.role==='hub' && installation.legacy?{macSwitch:inspectMacSwitch(site)}:{}),launches,nodePath,managers,restarters,reserveBytes:1024**3,shim:{path,sha256},
     roots:{approved:[...approved].sort(),transcripts:[...transcripts].sort(),formerWriters:[],state:[]}};
 }

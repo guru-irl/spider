@@ -1,8 +1,10 @@
+import {checkMacSwitch} from './deploy-mac-switch';
+import {dirname} from 'node:path';
 import {checkLaunchCoverage} from './deploy-terminal-record';
 import { deployEnrolled, readAdmission } from "./deploy-admission";
 import {trialSuccessors} from './deploy-ledger-trial';
 import {successorRestarters} from './deploy-restarter-policy';
-import { applyTrial, approvedScopeInput, cacheDeployInputs, requireMigrationWindow, withMigrationApproval, type MigrationApproval } from "./deploy-approve";
+import { applyTrial, retainedRunCut, approvedScopeInput, cacheDeployInputs, requireMigrationWindow, withMigrationApproval, type MigrationApproval } from "./deploy-approve";
 import { observedScope } from "./deploy-compose";
 import { describeCutScope, matchesApproval } from "./deploy-cut-approval";
 import { scopePolicy } from "./deploy-hub-enrollment";
@@ -28,6 +30,8 @@ async function checkLocal(root:string,file:string,migration:MigrationApproval) {
     const policy=scopePolicy(root,approval.hub,scope);
     checkLoaderCapabilities(scope.cohort.map(m=>m.id),policy,migration.mode,loaderProofFor,approval,manifest,template);
     checkLaunchCoverage(policy,approval.hub,context);
+    const hub=policy.machines[approval.hub];
+    if(hub.legacy)checkMacSwitch({root,agentDir:dirname(dirname(hub.shim!.path))},hub.macSwitch);
     const admission=await readAdmission(root);
     if (!deployEnrolled(root) || admission.state!=="valid" || admission.mode!=="normal") throw Error("trial-admission-unavailable");
   });
@@ -45,7 +49,12 @@ const owner:HubStartup["owner"]=root=>({
         successorRestarters(section.restarters,rows);
       }
     }
-    return cacheDeployInputs(file,path,approval,reader,operation);
+    const archive=await cacheDeployInputs(file,path,approval,reader,operation);
+    if(operation==='migration' || operation==='trial'){
+      const hub=scopePolicy(path,approval.hub,retainedRunCut(path,approval).scope).machines[approval.hub];
+      if(hub.legacy)checkMacSwitch({root:path,agentDir:dirname(dirname(hub.shim!.path))},hub.macSwitch);
+    }
+    return archive;
   },
   checkLaunch,launchDeploy,bindOwner,ownerOperation,ownDeploy,
 });

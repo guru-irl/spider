@@ -258,7 +258,7 @@ export async function expectedJobs(site: Site, prior: readonly Job[], stage: Sta
 }
 
 export type ReadInstallInputs = <T>(site: Site, q: Request, parse: (value: unknown) => T) => T;
-export type PublicationPlan = { plan: readonly Replacement[]; replacements: ReplacementPorts; jobPorts: ExpectedJobPorts;
+export type PublicationPlan = { restoreUnpublished?():Promise<void>; plan: readonly Replacement[]; replacements: ReplacementPorts; jobPorts: ExpectedJobPorts;
   verifyTarget(): Promise<void>; verifyFinal(): Promise<void>; readJob(job: Job): Promise<string> };
 export type PublicationDriver = { readInputs: ReadInstallInputs; beforePublish: BeforePublish;
   readStage(site: Site, q: Request, inputs: InstallInputs): Promise<Stage>;
@@ -292,7 +292,10 @@ export async function executePublicationArtifacts(site: Site, q: Request, driver
       }else await driver.beforePublish(...args);
     },
   };
-  const journal = await publishReplacements(site, q, inputs, plan, ports);
+  const journal = await publishReplacements(site, q, inputs, plan, ports).catch(async error=>{
+    await prepared.restoreUnpublished?.();
+    throw error;
+  });
   await prepared.verifyFinal();
   const replacements = await writeJobReplacements(site, q, materials.jobs, expected, prepared.readJob, ports.save);
   const claim = await saved(q, "publication.json", { version: 1, run: q.run, action: q.action, target: q.target,

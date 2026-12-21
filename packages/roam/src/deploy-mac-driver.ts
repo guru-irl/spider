@@ -1,3 +1,5 @@
+export {inspectMacSwitch,checkMacSwitch} from './deploy-mac-switch';
+import {checkMacSwitch,macPaths} from './deploy-mac-switch';
 import {migrationShim,type MigrationInstall} from './deploy-migration-install';
 import { createHash } from "node:crypto";
 import { lstatSync } from "node:fs";
@@ -198,6 +200,10 @@ export function createMacDriver(deps: MacDriverPorts): PublicationDriver {
         if (!installed?.legacy || installed.packageDir!==current || installed.treeSha256!==inputs.before.tree ||
             [deps.cliLink,deps.managerDirectory,site.agentDir,site.root].some(p=>p===current || p.startsWith(current+'/')))
           throw Error('installed-tree-unverified');
+        const paths=macPaths(site),manifest=deps.migration?.record.snapshot.macSwitch;
+        checkMacSwitch(site,manifest,true);
+        if(!manifest || paths.cli!==deps.cliLink || dirname(paths.unit)!==deps.managerDirectory ||
+          manifest.some(row=>row.sha256!==inputs.before[row.kind==='cli'?'link':row.kind]))throw Error('mac-switch-conflict');
         verifyLegacy();
       } else {
         const oldLocations = [current, previous].filter(candidate => {
@@ -257,14 +263,15 @@ export function createMacDriver(deps: MacDriverPorts): PublicationDriver {
         { name: "copy", before: null, after: stage.workerSha256 }, { name: "record", before: null, after: recordHash },
         { name: "shim", before: shimBefore, after: b64(migration?.inert ?? newShim) },
         ...(legacy ? [
-          { name: "marker", before: markerBefore, after: b64(newMarker), publication: true as const },
           { name: "link", before: linkBefore, after: linkAfter, publication: true as const },
+          { name: "unit", before: unitBefore, after: b64(newUnit), publication: true as const },
+          { name: "marker", before: null, after: b64(newMarker), publication: true as const },
         ] : [
           { name: "rename-old", before: null, after: inputs.before.tree, publication: true as const },
           { name: "rename-new", before: "pending", after: "done", publication: true as const },
           { name: "marker", before: markerBefore, after: b64(newMarker) },
+          { name: "unit", before: unitBefore, after: b64(newUnit) },
         ]),
-        { name: "unit", before: unitBefore, after: b64(newUnit) },
         ...peerPlans.map(peer => {
           const before = b64(encoded(peer.before)), after = b64(encoded(peer.after));
           const between = b64(encoded({ peer: peer.before.peer, route: peer.after.route }));
@@ -333,8 +340,26 @@ export function createMacDriver(deps: MacDriverPorts): PublicationDriver {
           return files.prepare(name, before, after);
         },
       };
-      return { plan, replacements, jobPorts,
-        async verifyTarget() { if (legacy) verifyLegacy(); if (!newTree(sibling) || await recordState() !== recordHash) throw Error("stage-unverified"); },
+      // The marker is the publication boundary. Until then, put the exact original
+      // bytes back in reverse order, never overwriting an unrelated concurrent edit.
+      async function restoreUnpublished(){
+        if(!legacy || await files.read('marker')!==null)return;
+        await deps.guard();await deps.unloaded(site);
+        for(const row of [...plan].reverse()){
+          if(row.name!=='unit' && row.name!=='link')continue;
+          const actual=await files.read(row.name);
+          if(actual===row.before)continue;
+          if(actual!==row.after || await files.read('marker')!==null)throw Error('mac-switch-conflict');
+          const restore=await files.prepare(row.name,row.after,row.before);
+          try {restore.commit();} finally {restore.abort();}
+          if(await files.read(row.name)!==row.before)throw Error('mac-switch-conflict');
+        }
+      }
+      return { plan, replacements, jobPorts, ...(legacy?{restoreUnpublished}:{}),
+        async verifyTarget() { if (legacy) {
+            checkMacSwitch(site,deps.migration?.record.snapshot.macSwitch,true);
+            verifyLegacy();
+          } if (!newTree(sibling) || await recordState() !== recordHash) throw Error("stage-unverified"); },
         async verifyFinal() {
           const active = await publishedRecord(site,migration ? {mode:"inert",run:q.run} : undefined);
           if (active.sha !== stage.archiveSha256 || !newTree(destination) || (legacy ? verifyLegacy() : digestTree(previous)) !== inputs.before.tree ||

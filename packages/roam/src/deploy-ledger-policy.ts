@@ -13,7 +13,7 @@ export type RestarterChannel=typeof restarterChannels[number];
 export type TriggerPin={id:string;owner:number;definitionSha256:string;action:'inhibit'|'leave'};
 export type RestarterPolicy={channels:Record<RestarterChannel,TriggerPin[]>};
 export type LaunchPin={session:string;sha256:string;router:boolean};
-export type DeployMachinePolicy={launches?:LaunchPin[];legacy?:import('./deploy-site-producers').LegacyIdentity;native:NativePolicy;platform:'darwin'|'linux';arch:'arm64'|'x64';nodePath:string;restarters:RestarterPolicy;reserveBytes:number;roots:{approved:string[];transcripts:string[];
+export type DeployMachinePolicy={macSwitch?:import('./deploy-mac-switch').MacSwitch;launches?:LaunchPin[];legacy?:import('./deploy-site-producers').LegacyIdentity;native:NativePolicy;platform:'darwin'|'linux';arch:'arm64'|'x64';nodePath:string;restarters:RestarterPolicy;reserveBytes:number;roots:{approved:string[];transcripts:string[];
   formerWriters:{path:string;scope:'worktree'|'repo';project?:string}[];state:string[]};
   managers:DeployManagerPolicy[];shim?:{path:string;sha256:string}};
 export type DeployPolicy={v:2;machines:Record<string,DeployMachinePolicy>};
@@ -46,7 +46,7 @@ export function parseDeployPolicy(bytes:Buffer):DeployPolicy {
     if (policyObject(value) && !hasRestarterChannels(value.restarters)) throw new MissingRestarterChannels();
     policyCheck(isMachineId(machine) && policyObject(value));
     const fields=['arch','managers','native','nodePath','platform','reserveBytes','restarters','roots',
-      ...['launches','legacy','shim'].filter(key=>Object.hasOwn(value,key))].sort().join();
+      ...['launches','legacy','shim','macSwitch'].filter(key=>Object.hasOwn(value,key))].sort().join();
     if(Object.hasOwn(value,'launches'))policyCheck(Array.isArray(value.launches) && value.launches.length<=4096 &&
       value.launches.every(p=>policyKeys(p,'router,session,sha256') && isMachineId(p.session) && policyDigest(p.sha256) && typeof p.router==='boolean'));
     policyCheck(policyKeys(value,fields) &&
@@ -57,6 +57,12 @@ export function parseDeployPolicy(bytes:Buffer):DeployPolicy {
         policyDigest(pin.entrySha256) && policyDigest(pin.nodeSha256) && policyDigest(pin.treeSha256) &&
         typeof pin.version==='string' && /^\d+\.\d+\.\d+[a-zA-Z0-9.+-]*$/.test(pin.version) &&
         typeof pin.nodeVersion==='string' && /^v\d+\.\d+\.\d+[a-zA-Z0-9.+-]*$/.test(pin.nodeVersion));
+    }
+    if(Object.hasOwn(value,'macSwitch')){
+      const rows=value.macSwitch;
+      policyCheck(value.platform==='darwin' && value.legacy && Array.isArray(rows) && rows.length===3 &&
+        rows.every((row,i)=>policyKeys(row,'kind,path,sha256') && row.kind===['cli','shim','unit'][i] &&
+          policyPath(row.path) && policyDigest(row.sha256)));
     }
     const native=value.native,wanted=nativeClosureRelPaths(value.platform,value.arch);
     policyCheck(policyKeys(native,'files,tree') && policyPath(native.tree) && Array.isArray(native.files) &&

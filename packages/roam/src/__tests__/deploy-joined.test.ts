@@ -23,7 +23,7 @@ import {tmpdir} from 'node:os';
 import {createServer} from 'node:net';
 import {expect,test,vi} from 'vitest';
 import {runDeploy} from '../deploy-cli';
-import {launchDeploy,checkLaunch} from '../deploy-owner';
+import {planCommand,launchDeploy,checkLaunch} from '../deploy-owner';
 import {saveDeployApproval,retainedRunCut} from '../deploy-approve';
 import {describeCutScope,type Scope} from '../deploy-cut-approval';
 import {snapshotTrial,type TrialOwnerIO} from '../deploy-trial-compose';
@@ -292,6 +292,7 @@ test('launchDeploy resumes eight sites forward after losing the first write and 
         mkdirSync(dirname(location.request),{recursive:true,mode:0o700});
         await decision.requestCut(open,digest);
         expect(waitingForPlan(head)).toBe(digest);
+        expect(await planCommand(root,run)).toContain(`${join(dir,'operator/dist/roam/cli.mjs')} roam deploy --approve-plan ${run}`);
         expect(writes).toEqual([]);
         await expect(decision.confirmCut(open,digest)).rejects.toThrow();
         const request=readFileSync(location.request);

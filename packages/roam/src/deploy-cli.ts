@@ -10,7 +10,7 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { withProcessLock } from "@spider/herdr/sessions/registry";
 import { isMachineId } from "./machine-id";
 import { fleetStatus } from "./fleet-status";
-import { ownerOperation, checkLaunch, bindOwner, launchDeploy, ownDeploy, readRoute } from "./deploy-owner";
+import { planCommand, ownerOperation, checkLaunch, bindOwner, launchDeploy, ownDeploy, readRoute } from "./deploy-owner";
 import { readFleetRecordAny, buildLines, openRun, reasons, transition, workerFor, type FleetRun, type FleetSpec, type Reason } from "./fleet-record";
 import { advance, foldReceipt, pinnedRequest, type AdvancePorts, type PreconditionSource } from "./fleet-step";
 import { privateBytes, privateDirectory } from "./fleet-observe";
@@ -195,7 +195,7 @@ function available(ports:DeployPorts,operation:DeployOperation) {
   if (operation==='migration' && !io?.apply) return false;
   return ports.migrationAvailable?.()!==false && !!io && [io.bindings,io.pipeline,io.retirementFiles].every(f=>typeof f==='function');
 }
-function migrationStatus(io:IO,phase:'status'|'resume',run:import('./fleet-migration').MigrationState):number {
+async function migrationStatus(root:string,io:IO,phase:'status'|'resume',run:import('./fleet-migration').MigrationState):Promise<number> {
   const {outcome,revision,targets,spec:{run:id}}=run;
   const hold=join(run.directory,`apply-hold-${revision}.json`);
   if (run.spec.cut.mode==='apply' && outcome==='active' && lstatSync(hold,{throwIfNoEntry:false})) {
@@ -206,7 +206,7 @@ function migrationStatus(io:IO,phase:'status'|'resume',run:import('./fleet-migra
   }
   const waiting=waitingForPlan(run);
   if(waiting){
-    io.out(`${JSON.stringify({version:3,run:id,phase,outcome:'waiting-for-plan-decision',plan:waiting,revision,recovery:`spider roam deploy --approve-plan ${id}`})}\n`);
+    io.out(`${JSON.stringify({version:3,run:id,phase,outcome:'waiting-for-plan-decision',plan:waiting,revision,recovery:await planCommand(root,id)})}\n`);
     return 3;
   }
   const counts:Record<string,number>={};
@@ -243,7 +243,7 @@ export async function runDeploy(root:string,args:readonly string[],io:IO,ports:D
     try {
       inspected=await readFleetRecordAny(dir);
       if (inspected.run.spec.run!==id) throw Error('record-invalid');
-      if (inspected.v===3) return migrationStatus(io,'status',inspected.run);
+      if (inspected.v===3) return await migrationStatus(root,io,'status',inspected.run);
     } catch {io.out(`${JSON.stringify({phase:'status',outcome:'blocked',reason:'record-invalid',counts:{}})}\n`);return 1;}
     const saved:{run?:FleetRun} = {};
     const output:string[] = [];
@@ -289,7 +289,7 @@ export async function runDeploy(root:string,args:readonly string[],io:IO,ports:D
       if(operation!=='compatible' && lstatSync(join(dir,'fleet.json'),{throwIfNoEntry:false})){
         const record=await readFleetRecordAny(dir);
         if(record.v!==3 || record.run.spec.run!==result.run || record.run.spec.cut.mode!==(operation==='trial'?'trial':'apply'))throw Error('record-invalid');
-        return migrationStatus(io,'resume',record.run);
+        return await migrationStatus(root,io,'resume',record.run);
       }
       io.out(`${JSON.stringify({run:result.run,outcome:operation!=='compatible'?'active':'pending',recovery:result.cli})}\n`);
       return 3;

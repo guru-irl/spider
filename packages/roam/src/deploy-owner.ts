@@ -524,6 +524,11 @@ async function terminalOutcome(root:string,a:Active):Promise<Terminal|null> {
   if (spec.version===3 && (spec.cut.approval!==hash(canonicalJson(approval)) || spec.cut.attempt!==a.run)) throw Error('active-invalid');
   return state.outcome === 'trial-restored' || state.outcome === 'trial-complete' || state.outcome === "completed" || state.outcome === "restored" || state.outcome === "cancelled" ? state.outcome : null;
 }
+export async function planCommand(root:string,run:string):Promise<string> {
+  if (!uuid(run)) throw Error('operator-unverified');
+  const {node}=await verifyOperator(runPath(root,run));
+  return [node,cliPath(root,run),'roam','deploy','--approve-plan',run].map(quote).join(' ');
+}
 export async function requireSavedOperator(root:string,run:string,entry:'cli'|'screen'='cli'):Promise<void> {
   const expected=entry==='cli'?cliPath(root,run):join(runPath(root,run),'operator/dist/herdr/deploy-cut-screen.mjs');
   if (!uuid(run) || process.argv[1]!==expected) throw Error('operator-unverified');

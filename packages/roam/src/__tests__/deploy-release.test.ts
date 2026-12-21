@@ -578,7 +578,7 @@ it.each(["complete","missing shim","missing channel","missing launch","unlisted 
   run("trial-policy-invalid");
   writeFileSync(join(base,"cut-inputs",`${scope.policy}.json`),policy,{flag:"wx",mode:0o600});
   if(scenario==='unlisted Mac reference'){
-    writeFileSync(join(root,'.zshrc'),'source resume.sh "$HOME/.local/share/spider/dist/herdr/cli.mjs"',{mode:0o600});
+    writeFileSync(join(root,'.zshrc'),'source resume.sh "$HOME/.local/share/spider.legacy-123456789abc/dist/herdr/cli.mjs"',{mode:0o600});
     run(/^mac-switch-unverified: .*\.zshrc/);return;
   }
   if (scenario==="missing shim") {run("trial-shim-missing");return;}

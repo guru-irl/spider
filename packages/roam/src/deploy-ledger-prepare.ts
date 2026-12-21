@@ -152,8 +152,14 @@ export function bindColdSettler(cold:Cold,binding:SettlementBinding):NonNullable
     if (result.digest!==plan.digest || result.stopped || result.held.length || result.settled.length+result.clean.length!==inventory.stores.length) return hold();
     const after=await cold(site,at);
     requireMigrationQuiet(after.census);requireMigrationRestarters(after.restarters);
-    await binding.exclusion(site,inventory);
-    if (canonicalJson({site,inventory,at})!==seal) return hold();
+    // Keep the producer digest for enrollment. Only the post-settle watch
+    // list changes: SQLite consumed these sidecars under the cold fence.
+    const removed=new Set(result.settled.flatMap(({path})=>['-shm','-wal','-journal'].map(suffix=>path+suffix)));
+    const view={...inventory,state:inventory.state.filter(path=>!removed.has(path))};
+    const expected=canonicalJson(view);
+    await binding.exclusion(site,view);
+    if (canonicalJson({site,inventory,at})!==seal || canonicalJson(view)!==expected) return hold();
+    if(result.settled.length)checkPostSyncSettlement(result.settled.map(entry=>entry.path),binding.deps);
     return (binding.publish ?? publishSettlement)(site,at,result);
   };
 }

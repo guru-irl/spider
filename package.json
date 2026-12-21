@@ -221,7 +221,25 @@
     "yaml": "2.9.0"
   },
   "publishConfig": {
-    "access": "public"
+    "access": "public",
+    "executableFiles": [
+      "dist/intercom/broker.mjs",
+      "dist/roam/cli-main.mjs",
+      "dist/roam/intercom-helper.mjs",
+      "dist/roam/relay-soak.mjs",
+      "dist/roam/supervisor.mjs",
+      "packages/pstack/skills/show-me-your-work/scripts/log.sh",
+      "packages/superpowers/skills/brainstorming/scripts/start-server.sh",
+      "packages/superpowers/skills/brainstorming/scripts/stop-server.sh",
+      "packages/superpowers/skills/executing-plans/scripts/task-done",
+      "packages/superpowers/skills/executing-plans/scripts/task-start",
+      "packages/superpowers/skills/subagent-driven-development/scripts/review-package",
+      "packages/superpowers/skills/subagent-driven-development/scripts/sdd-cleanup",
+      "packages/superpowers/skills/subagent-driven-development/scripts/sdd-workspace",
+      "packages/superpowers/skills/subagent-driven-development/scripts/task-brief",
+      "packages/superpowers/skills/systematic-debugging/find-polluter.sh",
+      "packages/superpowers/skills/writing-skills/render-graphs.js"
+    ]
   },
   "repository": {
     "type": "git",

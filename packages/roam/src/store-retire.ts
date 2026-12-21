@@ -443,12 +443,12 @@ function absenceEvidence(target: string): unknown {
   if (comparable(current) !== comparable(home)) throw Error("path-outside-home");
   return chain;
 }
-function memoryDb(bytes: Buffer): Database.Database {
+function memoryDb(bytes: Buffer, writable = false): Database.Database {
   const copy = Buffer.from(bytes);
   if (copy.length < 100 || copy.subarray(0, 16).toString("binary") !== "SQLite format 3\0") throw Error("database-invalid");
   if (copy[18] === 2 && copy[19] === 2) { copy[18] = 1; copy[19] = 1; }
   else if (copy[18] !== 1 || copy[19] !== 1) throw Error("database-invalid");
-  const db = openSqliteRaw(copy, { readonly: true });
+  const db = openSqliteRaw(copy, { readonly: !writable });
   try { if (db.pragma("quick_check", { simple: true }) !== "ok") throw Error("database-invalid"); }
   catch (error) { db.close(); throw error; }
   return db;
@@ -1049,12 +1049,28 @@ export async function retireStores(options: RetireOptions): Promise<RetireResult
   return withMaintenanceLock(options.root, async () => {
     const closed = await readAdmission(options.root);
     if (closed.state !== "valid" || closed.mode !== "closed" || !closed.run || binding && closed.run!==binding.run) throw Error("admission-not-closed");
+    let preparedFile: string | undefined, preparedPlan: Plan | undefined, preparedDigest: string | undefined, preparedPost:AuditPost|undefined;
+    // Publish recoverable evidence before a cold census can fail or be interrupted.
+    // Simulate the removal in a private in-memory copy, not a catalog transaction.
+    if (binding && options.beforeCommit) {
+      const snapshot = catalogSnapshot(file), copy = memoryDb(snapshot.bytes, true);
+      try {
+        copy.pragma("foreign_keys = ON");
+        const p = await plan(options.root, snapshot.source, entries, protect, copy, options.holders ?? localRetireHolders), currentDigest = digest(p);
+        if (currentDigest !== options.confirm) throw Error("plan-drift");
+        remove(copy, p);
+        const after = capture(copy);
+        preparedPost = {schema:p.schema,catalog:Object.fromEntries(tables.map(name=>[name,digest(after[name])]))};
+        preparedPlan = p; preparedDigest = currentDigest;
+        audit(options.root, p, currentDigest, "prepared", undefined, file => { preparedFile = file; },binding,preparedPost);
+      } finally { copy.close(); }
+    }
     // A cold writer census must not see our own SQLite transaction. Keep
     // admission locked and rebuild the catalog and holder evidence afterwards.
     if (options.beforeCommit) await options.beforeCommit();
     const snapshot = catalogSnapshot(file), before = snapshot.stat;
     const db = openSqliteRaw(file, { fileMustExist: true });
-    let transaction = false, preparedFile: string | undefined, preparedPlan: Plan | undefined, preparedDigest: string | undefined, post:AuditPost|undefined;
+    let transaction = false, post:AuditPost|undefined;
     try {
       const after = lstatSync(file, { bigint: true });
       if (after.dev !== before.dev || after.ino !== before.ino || after.nlink !== 1n) throw Error("catalog-changed");
@@ -1079,8 +1095,16 @@ export async function retireStores(options: RetireOptions): Promise<RetireResult
         const after=capture(db);
         post={schema:p.schema,catalog:Object.fromEntries(tables.map(name=>[name,digest(after[name])]))};
       }
-      preparedPlan = p; preparedDigest = currentDigest;
-      const auditFile = audit(options.root, p, currentDigest, "prepared", undefined, file => { preparedFile = file; },binding,post);
+      let auditFile: string;
+      if (preparedFile && binding) {
+        const expectedAudit = Buffer.from(canonicalJson({version:1,state:"prepared",digest:currentDigest,plan:p,
+          binding:{run:binding.run,action:binding.action,inputsSha256:binding.inputsSha256,expectSha256:binding.expectSha256,protectSha256:binding.protectSha256},post}));
+        if (preparedDigest !== currentDigest || canonicalJson(preparedPost) !== canonicalJson(post) || !readInput(preparedFile,RETIRE_AUDIT_LIMIT).equals(expectedAudit)) throw Error("audit-changed");
+        auditFile = preparedFile;
+      } else {
+        preparedPlan = p; preparedDigest = currentDigest;
+        auditFile = audit(options.root, p, currentDigest, "prepared", undefined, file => { preparedFile = file; },binding,post);
+      }
       if (canonicalJson(await readAdmission(options.root))!==canonicalJson(closed)) throw Error("admission-changed");
       db.exec("COMMIT"); transaction = false;
       return { entries: p.entries, plan: p, digest: currentDigest, audit: auditFile };
@@ -1088,7 +1112,7 @@ export async function retireStores(options: RetireOptions): Promise<RetireResult
       if (transaction) {
         db.exec("ROLLBACK"); transaction = false;
         if (preparedFile && preparedPlan && preparedDigest) {
-          try { audit(options.root, preparedPlan, preparedDigest, "rolled-back", preparedFile,undefined,binding,post); }
+          try { audit(options.root, preparedPlan, preparedDigest, "rolled-back", preparedFile,undefined,binding,preparedPost ?? post); }
           catch { throw Error("rollback-audit-failed", { cause: error }); }
         }
       }

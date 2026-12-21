@@ -342,6 +342,36 @@ it("binds the audit to the action and rejects artifact, admission, and post-stat
   expect(verifyRetireAudit(f.root,authorization)).toBe("drift");
 });
 
+it("refuses a prepared audit changed during the cold callback",async()=>{
+  const f=fixture(),action="a".repeat(64),runDir=join(f.root,"deploy-runs"),slot=join(runDir,run,action,"act");
+  mkdirSync(slot,{recursive:true,mode:0o700});
+  const authorization={site:{root:f.root,agentDir:f.root,machine,role:"hub" as const,runDir},run,action,inputsSha256:"b".repeat(64),
+    expectSha256:createHash("sha256").update(readFileSync(f.expectFile)).digest("hex"),protectSha256:createHash("sha256").update(readFileSync(f.protectFile)).digest("hex")};
+  const preview=await retireStores({...f,authorization});await setAdmission(f.root,run,"closed");
+  const audit=join(slot,"retire-audit.json");
+  await expect(retireStores({...f,authorization,confirm:preview.digest,beforeCommit:async()=>{
+    const probe=openSqliteRaw(join(f.root,"spider.db"),{fileMustExist:true});
+    try {probe.pragma("busy_timeout=0");probe.exec("BEGIN IMMEDIATE; ROLLBACK");} finally {probe.close();}
+    expect(existsSync(audit)).toBe(true);
+    writeFileSync(audit,"{}");
+  }})).rejects.toThrow("audit-changed");
+  expect(f.rows("SELECT project_key FROM projects")).toHaveLength(1);
+  expect(()=>verifyRetireAudit(f.root,authorization)).toThrow();
+});
+
+it("refuses catalog drift after preparing a bound audit",async()=>{
+  const f=fixture(),action="a".repeat(64),runDir=join(f.root,"deploy-runs"),slot=join(runDir,run,action,"act");
+  mkdirSync(slot,{recursive:true,mode:0o700});
+  const authorization={site:{root:f.root,agentDir:f.root,machine,role:"hub" as const,runDir},run,action,inputsSha256:"b".repeat(64),
+    expectSha256:createHash("sha256").update(readFileSync(f.expectFile)).digest("hex"),protectSha256:createHash("sha256").update(readFileSync(f.protectFile)).digest("hex")};
+  const preview=await retireStores({...f,authorization});await setAdmission(f.root,run,"closed");
+  await expect(retireStores({...f,authorization,confirm:preview.digest,beforeCommit:async()=>{
+    f.edit("UPDATE projects SET name='changed' WHERE project_key=?",f.project);
+  }})).rejects.toThrow();
+  expect(f.rows("SELECT project_key FROM projects")).toHaveLength(1);
+  expect(verifyRetireAudit(f.root,authorization)).toBe("drift");
+});
+
 it("a prepared audit classifies a pre-commit interruption and rejects a corrupt rollback marker",async()=>{
   const f=fixture(),action="a".repeat(64),runDir=join(f.root,"deploy-runs"),slot=join(runDir,run,action,"act");
   mkdirSync(slot,{recursive:true,mode:0o700});

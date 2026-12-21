@@ -16,6 +16,35 @@ import { createRetireHolderPort, parseRetireLsof, parseRetireProcessTable, retir
 import { linuxRetireScan, parseLinuxUidMin, productionHolders } from '../store-holders';
 import { main as cliMain } from "../cli";
 
+it.skipIf(process.platform !== 'linux')('diagnoses real Linux holder scan', async () => {
+  const originalRead = fs.readFileSync;
+  let stage = 'setup';
+  const report = (operation: string, value: unknown, error: unknown) => {
+    const path = String(value), match = /^\/proc\/(\d+)\/(stat|status|cwd|fd)(?:\/\d+)?$/.exec(path);
+    const code = (error as NodeJS.ErrnoException).code ?? 'UNKNOWN';
+    if (!match || !/^[A-Z0-9]+$/.test(code)) return;
+    let uid = 'unknown';
+    try { uid = /^Uid:\s+(\d+)/m.exec(originalRead(`/proc/${match[1]}/status`, 'utf8'))?.[1] ?? uid; } catch {}
+    console.log(`HOLDER_DIAG stage=${stage} op=${operation} pid=${match[1]} uid=${uid} errno=${code} class=${match[2]}`);
+  };
+  const read = fs.readFileSync, readdir = fs.readdirSync, readlink = fs.readlinkSync, stat = fs.statSync;
+  vi.spyOn(fs, 'readFileSync').mockImplementation(((...args: any[]) => { try { return (read as any)(...args); } catch (error) { report('read', args[0], error); throw error; } }) as typeof fs.readFileSync);
+  vi.spyOn(fs, 'readdirSync').mockImplementation(((...args: any[]) => { try { return (readdir as any)(...args); } catch (error) { report('readdir', args[0], error); throw error; } }) as typeof fs.readdirSync);
+  vi.spyOn(fs, 'readlinkSync').mockImplementation(((...args: any[]) => { try { return (readlink as any)(...args); } catch (error) { report('readlink', args[0], error); throw error; } }) as typeof fs.readlinkSync);
+  vi.spyOn(fs, 'statSync').mockImplementation(((...args: any[]) => { try { return (stat as any)(...args); } catch (error) { report('stat', args[0], error); throw error; } }) as typeof fs.statSync);
+  syncBuiltinESMExports();
+  onTestFinished(() => { vi.restoreAllMocks(); syncBuiltinESMExports(); });
+  for (const [label, scan] of [
+    ['holders', () => productionHolders([])],
+    ['retire', () => linuxRetireScan('/proc', [], [])],
+    ['retire-session', () => linuxRetireScan('/proc', ['diagnostic'], [])],
+  ] as const) {
+    stage = label;
+    try { scan(); console.log(`HOLDER_DIAG stage=${stage} result=ok`); }
+    catch (error) { console.log(`HOLDER_DIAG stage=${stage} result=${error instanceof Error && /^holder-[a-z-]+(?::[A-Z]+)?$/.test(error.message) ? error.message : 'unknown'}`); }
+  }
+});
+
 it('decodes raw lsof UTF-8 bytes and hexadecimal escapes without Unicode normalization',()=>{
   const nfd='Re\u0301sume\u0301.txt';
   const raw=Buffer.concat([Buffer.from('p42\0fcwd\0tDIR\0n/private\0f3r\0tREG\0D0x01\0i123\0n/private/R\\xc3\\xa9sum\\xc3\\xa9.txt\0f4r\0tREG\0D0x01\0i124\0n/private/'),Buffer.from(nfd),Buffer.from('\0')]);

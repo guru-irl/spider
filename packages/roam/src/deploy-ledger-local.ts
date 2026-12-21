@@ -77,7 +77,7 @@ export function createOrderedLocal(ports:Omit<LocalPorts,"order">):ReturnType<ty
 }
 
 export function createLocal(ports:LocalPorts): {
-  checkLocal(c:LocalCut):Promise<Artifact>;
+  checkLocal(c:LocalCut,u?:Unit):Promise<Artifact>;
   applyUnit(c:LocalCut,u:Unit):Promise<Artifact>;
   observeUnit(c:LocalCut,u:Unit):Promise<Artifact>;
 } {
@@ -146,7 +146,7 @@ export function createLocal(ports:LocalPorts): {
     return publish(c,{version:1,machine:c.site.machine,plan:c.plan.confirm,unit:state.chosen?.id ?? null,files});
   }
   return {
-    async checkLocal(c) { return evidence(c,preflight(c,await bind(c))); },
+    async checkLocal(c,u) { return evidence(c,preflight(c,await bind(c,u))); },
     async applyUnit(c,u) {
       const state = preflight(c,await bind(c,u));
       await requireCold(c);

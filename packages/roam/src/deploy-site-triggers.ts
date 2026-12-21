@@ -1,16 +1,18 @@
 import {publishedLaunch} from './deploy-published-action';
+import {requireApplyUnlatched} from './fleet-migration';
 import {installedService} from './deploy-service-replacement';
 import {processBirthTime} from './deploy-process-birth';
 import {join} from 'node:path';
 import {localBootId} from '@spider/herdr/sessions/id-lock';
 import {createTerminalRegistry} from '@spider/herdr/sessions/registry';
-import {findBoundLaunch,readCompletedLaunch} from './deploy-admission';
+import {findBoundLaunch,readAdmission,readCompletedLaunch} from './deploy-admission';
+import {managers as managerBackend} from './deploy-inhibit-managers';
 import {createCoreProbe,createPinnedTerminalKeepClient,pinnedPanes,proveDeployOwner,readRestarterInventory,type CoreEpoch} from './deploy-inhibit';
 import type {TerminalPorts} from './deploy-inhibit-compatible';
 import type {LedgerObservation,LedgerTrigger} from './deploy-ledger-managers';
 import {restarterChannels,type RestarterPolicy} from './deploy-ledger-policy';
 import {readMigrationRoster} from './deploy-ledger-site-evidence';
-import {observeStaticTriggers,restarterInventory} from './deploy-policy-observe';
+import {observeStaticTriggers,restarterInventory,validRestarterUnit} from './deploy-policy-observe';
 import {checkRestarters} from './deploy-restarter-policy';
 import {recoveryGrant} from './deploy-recovery-grants';
 import type {TriggerIO} from './deploy-site-managers';
@@ -81,17 +83,21 @@ export function terminalSwitches(client:TerminalPorts,epoch:()=>Promise<CoreEpoc
   return {read,set};
 }
 
-export function checkTriggerSupport(policy:RestarterPolicy):void{
+const linkedChannels=['keep','recovery','login','retry','shell'];
+export function checkTriggerSupport(policy:RestarterPolicy,platform:ManagerCommandPorts['platform']='linux'):void{
   for(const channel of restarterChannels){
     for(const pin of policy.channels[channel]){
-      if(channel==='keep' && pin.action!=='inhibit' || !['keep','recovery','login','retry','shell'].includes(channel) && pin.action!=='leave')
-        throw Error(`unsupported-restarter:${channel}:${pin.id}`);
+      if(channel==='timer'){
+        if(platform==='linux' && pin.action==='inhibit' && validRestarterUnit(pin.id) && pin.id.endsWith('.timer'))continue;
+      }else if(linkedChannels.includes(channel) ? channel!=='keep' || pin.action==='inhibit' : pin.action==='leave')continue;
+      throw Error(`unsupported-restarter:${channel}:${pin.id}`);
     }
   }
 }
 
 export function siteTriggers(record:RetainedSite,manager:ManagerCommandPorts):TriggerIO {
   const {site,managers,run,snapshot,state}=record,{route}=managers;
+  const backend=managerBackend(manager,null,site.root);
   const probe=createCoreProbe(route,manager);
   const client=pinnedPanes(site,route,localBootId,createPinnedTerminalKeepClient(route,manager),probe);
   async function epoch():Promise<CoreEpoch>{
@@ -115,7 +121,7 @@ export function siteTriggers(record:RetainedSite,manager:ManagerCommandPorts):Tr
   return {async sample(core,id){
     check(id===run && same(core,route));
     const observed=await epoch(),policy=snapshot.restarters;
-    checkTriggerSupport(policy);
+    checkTriggerSupport(policy,manager.platform);
     const paused=state.targets.find(t=>t.target===site.machine)?.history.some(e=>e.intent.step==='pause');
     if(paused){
       const {inputs:{external}}=readMigrationRoster(state,site);
@@ -144,6 +150,9 @@ export function siteTriggers(record:RetainedSite,manager:ManagerCommandPorts):Tr
       if(!paused)check(!finished && keep===enabled);
       return {...original,session,keep,resume:null};
     });
+    for(const pin of policy.channels.timer){
+      check(units.some(unit=>unit.id===pin.id && unit.sha===pin.definitionSha256),`timer-drift:${pin.id}`);
+    }
     checkRestarters(policy,restarterInventory(manager.uid,{...input,units,panes:baseline}));
     let owner:LedgerObservation['owner']=null;
     if(site.role==='hub'){
@@ -154,7 +163,23 @@ export function siteTriggers(record:RetainedSite,manager:ManagerCommandPorts):Tr
     const triggers:LedgerTrigger[]=[],expected:LedgerObservation['expected'][number][]=[];
     for(const channel of restarterChannels)for(const pin of policy.channels[channel]){
       const key={channel,label:pin.id,definition:pin.definitionSha256};
-      if(!['keep','recovery','login','retry','shell'].includes(channel)){
+      if(channel==='timer'){
+        const {unit,target}=await backend.timer(pin.id);
+        const saved=managers.units.find(u=>u.id===pin.id);
+        check(saved && unit.path===saved.fragment && unit.sha===pin.definitionSha256 &&
+          (paused || unit.active===saved.active && unit.enabled===saved.unitFileState),`timer-drift:${pin.id}`);
+        expected.push({...key,owned:true});
+        triggers.push({...key,channel,target:target.id,active:unit.active,enabled:unit.enabled==='enabled',queued:false,persistent:true});
+        // Triggers is read from the loaded timer, not guessed from its name.
+        // This guard has no write authority, even if several timers share it.
+        if(!triggers.some(t=>t.channel==='target' && t.label===target.id)){
+          const guard={channel:'target' as const,label:target.id,definition:target.sha};
+          expected.push({...guard,owned:true});
+          triggers.push({...guard,active:false,enabled:false,queued:false,persistent:true});
+        }
+        continue;
+      }
+      if(!linkedChannels.includes(channel)){
         check(pin.action==='leave');
         const row={...key,unrelated:key.definition};expected.push(row);triggers.push(row);continue;
       }
@@ -170,5 +195,22 @@ export function siteTriggers(record:RetainedSite,manager:ManagerCommandPorts):Tr
     return {core,epoch:observed,boot:await localBootId(),owner,expected,triggers,
       coverage:{login:true,retry:true,timer:true,target:true,router:true,watchdog:true,shell:true,recovery:true,resume:true,cron:true,side:true,keep:true}};
   },async setKeep(frame,pane,enabled){await switches.set(frame.epoch,pane,enabled);},
-  async setTrigger(){throw Error('unsupported-restarter');}};
+  async setTrigger(frame,trigger,enabled,active){
+    const {label}=trigger;
+    if(trigger.channel!=='timer' || manager.platform!=='linux' ||
+      !snapshot.restarters.channels.timer.some(p=>p.id===label && p.action==='inhibit' && p.definitionSha256===trigger.definition))
+      throw Error(`unsupported-restarter:${trigger.channel}:${label}`);
+    const {unit,target}=await backend.timer(label);
+    const before=frame.triggers.find(t=>t.channel==='timer' && t.label===label);
+    check(before && 'active' in before && before.active===unit.active && trigger.enabled===(unit.enabled==='enabled') &&
+      unit.sha===trigger.definition && unit.path===managers.units.find(u=>u.id===label)?.fragment && target.id===trigger.target &&
+      frame.triggers.some(t=>t.channel==='target' && t.label===target.id && t.definition===target.sha),`timer-drift:${label}`);
+    await backend.setTimer(unit,target,enabled,active,async()=>{
+      const current=await record.current();
+      if(!enabled && !active && current.spec.cut.mode==='apply')requireApplyUnlatched(current);
+      const a=await readAdmission(site.root);
+      check(a.state==='valid' && a.run===run && a.generation===record.approved.generations[site.machine] &&
+        a.mode===(enabled || active?'normal':'closed'),`timer-drift:${label}`);
+    });
+  }};
 }

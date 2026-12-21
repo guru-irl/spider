@@ -195,8 +195,8 @@ async function external(c:Context,terminals:Record<string,string>,artifacts:Arti
   await c.fence(verified?'normal':'services');
   const result=await io.restoreExternal(site,plan.external.artifact,plan.external.from,plan.journal,verified,plan.route,at,plan.strict,
     terminals,plan.release.kind==='published'?plan.release.replacements:null,verified?'deferred':'services');
-  requireState(result.ok && result.strictness===plan.strict && !result.warnings?.length && await inspect()==='after',
-    verified && !result.ok && namedRestarterHold(result.reason)?result.reason:'unknown-effect');
+  if(!result.ok && namedRestarterHold(result.reason))throw Error(result.reason);
+  requireState(result.ok && result.strictness===plan.strict && !result.warnings?.length && await inspect()==='after','unknown-effect');
   const data=privateBytes(artifactPath(site,q.run,q.action,'act','restore.json'),1048576);
   const row=strictFleetJson(data) as Record<string,unknown>;
   requireState(row.version===1 && row.run===q.run && row.generation===plan.generation && row.prior===plan.external.artifact.sha256);

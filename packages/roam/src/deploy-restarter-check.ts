@@ -4,8 +4,13 @@ export type RestorePhase = "services"|"deferred";
 export type RestarterStrictness = "compatible"|"migration";
 export type InhibitResult = {check:Check;journal:Artifact|null;strictness:RestarterStrictness};
 export type RestarterCheck = Check & {strictness:RestarterStrictness;warnings?:readonly string[]};
-export function namedRestarterHold(reason:string):boolean {
-  return reason==='herdr-core-restarted' || reason==='terminal-drift';
+export type TimerHold=`timer-drift:${string}`;
+export type RestarterHold='herdr-core-restarted'|'terminal-drift'|TimerHold;
+export function timerHold(reason:unknown):reason is TimerHold {
+  return typeof reason==='string' && /^timer-drift:[A-Za-z0-9][A-Za-z0-9_.@:-]{0,248}\.timer$/.test(reason);
+}
+export function namedRestarterHold(reason:unknown):reason is RestarterHold {
+  return reason==='herdr-core-restarted' || reason==='terminal-drift' || timerHold(reason);
 }
 export function requireMigrationRestarters(result:RestarterCheck|InhibitResult):void {
   const status="check" in result ? result.check : result;

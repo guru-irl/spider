@@ -368,6 +368,11 @@ export async function observeManagerInventory(platform:"darwin"|"linux",uid:numb
         const at=line.indexOf("="),key=line.slice(0,at);
         if (at<1 || Object.hasOwn(fields,key)) throw Error("snapshot-managers");fields[key]=line.slice(at+1);
       }
+      // systemd exposes MainPID on services, not timers.
+      if (row.id.endsWith('.timer')) {
+        if (fields.MainPID!==undefined && fields.MainPID!=='0') throw Error('snapshot-managers');
+        fields.MainPID='0';
+      }
       if (Object.keys(fields).sort().join()!=="ActiveState,FragmentPath,Id,LoadState,MainPID,UnitFileState" || fields.Id!==row.id ||
           !["active","inactive"].includes(fields.ActiveState) || !/^(?:0|[1-9][0-9]*)$/.test(fields.MainPID)) throw Error("snapshot-managers");
       const pid=Number(fields.MainPID);

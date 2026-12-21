@@ -6,7 +6,7 @@ import { scratchDbPath } from '@spider/db-core/testutil';
 import { managerTransition } from '../deploy-manager-transition';
 import { grantService,readAdmission,revokePermits,setAdmission } from '../deploy-admission';
 import { createRestarterControl, type InhibitionJournal, type PinnedCoreRoute } from '../deploy-inhibit';
-import { ledgerSources, type LedgerSources, type LedgerTrigger } from '../deploy-ledger-managers';
+import { ledgerSources, observeRestarters, type LedgerSources, type LedgerTrigger } from '../deploy-ledger-managers';
 import { checkLedgerInhibition, inhibitLedger, ledgerRestarterPorts, undoLedgerInhibition } from '../deploy-ledger-restarters';
 import type { ManagerCommandPorts } from '../maintenance-jobs';
 import {artifactPath, type Stage } from '../deploy-wire';
@@ -32,7 +32,8 @@ async function fixture(options: { armed?:boolean; running?: boolean; cold?: bool
   const route: PinnedCoreRoute = { socket: join(root, 'core.sock'), coreId: 'first' };
   const state = { keep: !options.cold, login: !!options.linuxEnabled || !!options.mac && !options.disabled, stuck:false, orphan:false, lostAfter:'', birth:'22', pid:22, queued: false, shell: !!options.shell, crash: false,
     active: !!options.running, core: 'first', boot: 'boot', lost: false, replacement: false, authorized: true,
-    coverage: true, dispatched: false, retry: false, resume: false, cron: false, missing: false, job: '', ignored: false, extra: false, extraCron: false, targetJob: '', finished:false, armed:!!options.armed, timerActive: !!options.armed };
+    coverage: true, dispatched: false, retry: false, resume: false, cron: false, missing: false, job: '', ignored: false, extra: false, extraCron: false, targetJob: '', finished:false, armed:!!options.armed, timerActive: !!options.armed,
+    listedExtra:'' };
   const changes: string[] = [];
   const hub = hubServiceLabel(root,'v0');
   const path = join(root, options.mac ? `${hub}.plist` : supervisor);
@@ -43,9 +44,9 @@ async function fixture(options: { armed?:boolean; running?: boolean; cold?: bool
   const manager: ManagerCommandPorts = { platform: options.mac ? 'darwin' : 'linux', directory: root, uid: process.getuid!(),
     async run(argv) {
       if (argv[0] === '/usr/bin/crontab' && argv[1] === '-l') return reply(state.extraCron ? '0 * * * * unclassified' : '');
-      if (argv[1] === 'list') return reply('PID Status Label\n- 0 alert');
+      if (argv[1] === 'list') return reply(`PID Status Label\n- 0 alert${state.listedExtra ? `\n- 0 ${state.listedExtra}` : ''}`);
       if (argv[2] === 'list-unit-files' || argv[2] === 'list-units') {
-        return reply(`start.timer disabled\nstart.service disabled\nalert disabled${state.extra ? '\nother.timer enabled' : ''}`);
+        return reply(`start.timer disabled\nstart.service disabled\nalert disabled${state.extra ? '\nother.timer enabled' : ''}${state.listedExtra ? `\n${state.listedExtra} enabled` : ''}`);
       }
       if (argv[2] === 'show' && argv[3] !== supervisor) {
         const timer = argv[3] === 'start.timer';
@@ -134,8 +135,30 @@ async function fixture(options: { armed?:boolean; running?: boolean; cold?: bool
     const a=await readAdmission(root);if(a.state!=='valid')throw Error('invalid');
     managerTransition(site,prior,pause,a.generation).verifyRestored(state.pid,state.birth);
   };
-  return { root, state, changes, attempt, inhibit, check, restore, file,restoreService,verifyRestored };
+  return { root, state, changes, attempt, inhibit, check, restore, file,restoreService,verifyRestored,site,source,manager,route };
 }
+
+it.each([{mac:true,id:'org.example.agent'},{mac:false,id:'awake.timer'}])
+('ignores an unrelated $id during manager reconciliation',async({mac,id})=>{
+  const f=await fixture({mac,running:true,linuxEnabled:true});f.state.listedExtra=id;
+  const seen:string[][]=[],runCommand=f.manager.run.bind(f.manager);
+  f.manager.run=async(argv,...rest)=>{seen.push([...argv]);return runCommand(argv,...rest);};
+  await expect(observeRestarters(f.site,run,f.route,f.manager)).resolves.toMatchObject({inventory:{unknown:[]}});
+  expect(seen.some(argv=>argv.includes(id))).toBe(false);
+  expect(f.changes.some(change=>change.includes(id))).toBe(false);
+});
+
+it('names an unknown Spider launchd job rather than ignoring it',async()=>{
+  const f=await fixture({mac:true,running:true});f.state.listedExtra='com.spider.unknown';
+  await expect(observeRestarters(f.site,run,f.route,f.manager)).rejects.toThrow('com.spider.unknown');
+});
+
+it('holds a listed policy timer when its trigger is absent',async()=>{
+  const f=await fixture({running:true,linuxEnabled:true}),sample=f.source.observe.bind(f.source);
+  f.source.observe=async(...args)=>{const frame=await sample(...args);return {...frame,triggers:frame.triggers.map(trigger=>
+    trigger.channel==='timer' && trigger.label==='start.timer'?{...trigger,label:'different.timer'}:trigger)};};
+  await expect(observeRestarters(f.site,run,f.route,f.manager)).rejects.toThrow('start.timer');
+});
 
 it('disarms a waiting enabled timer before checking cold state',async()=>{
   const f=await fixture({armed:true});
@@ -280,9 +303,10 @@ it('reconciles live manager jobs and cron with the independent inventory', async
   const f = await fixture();
   const { journal } = await f.inhibit();
   f.state.extra = true;
+  expect((await f.check(journal)).ok).toBe(true);
+  f.state.extra = false;f.state.listedExtra='spider-rogue.timer';
   expect((await f.check(journal)).ok).toBe(false);
-  f.state.extra = false;
-  f.state.extraCron = true;
+  f.state.listedExtra='';f.state.extraCron = true;
   expect((await f.check(journal, 'd')).ok).toBe(false);
   f.state.extraCron = false;
   f.state.targetJob = '5';

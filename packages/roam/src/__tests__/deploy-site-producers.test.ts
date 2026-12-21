@@ -338,6 +338,22 @@ test("launchd observations use the exact domain and detect additional spider job
   expect(producers.matchManagerInventory(expected,await producers.observeManagerInventory("darwin",501,expected,route,run(true),"/fixture"))).toBe(false);
 });
 
+test('ignores malformed unrelated launchd rows without probing their definitions',async()=>{
+  const expected:DeployMachinePolicy['managers']=[{kind:'launchd',id:'com.spider.roam.hub',owner:501,route:{coreId:'core',socket:'/fixture/core.sock'}}];
+  const calls:string[][]=[];
+  const observe=async(extra:string,disabled:string)=>producers.observeManagerInventory('darwin',501,expected,expected[0].route,async argv=>{
+    calls.push([...argv]);
+    const output=argv[1]==='list'?`PID Status Label\n- 0 ${expected[0].id}\n${extra}\n`:
+      argv[1]==='print-disabled'?`disabled services = {\n${disabled}\n}\n`:
+      `gui/501/${expected[0].id} = {\n path = /fixture/job.plist\n state = waiting\n}\n`;
+    return {code:0,stdout:Buffer.from(output),stderr:Buffer.alloc(0)};
+  },'/fixture');
+  expect(producers.matchManagerInventory(expected,await observe('- 0 org.example.agent extra','"org.example.agent" => malformed'))).toBe(true);
+  expect(calls.some(argv=>argv.some(value=>value.includes('org.example.agent')))).toBe(false);
+  await expect(observe('- 0 com.spider.unknown extra','')).rejects.toThrow('snapshot-managers');
+  await expect(observe('', '"com.spider.unknown => malformed')).rejects.toThrow('snapshot-managers');
+});
+
 test("disabled launchd registrations cannot hide an extra or expected manager",async()=>{
   const expected:DeployMachinePolicy["managers"]=[{kind:"launchd",id:"com.spider.roam.hub",owner:501,route:{coreId:"core",socket:"/fixture/core.sock"}}];
   const route=expected[0].route;

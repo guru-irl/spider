@@ -3,7 +3,7 @@
 export type FixtureDecision = { session: string; id: string };
 
 /** Supply an existing fixture decision. The packed CLI verifies its scope and consumes it. */
-export function fixtureApproval(args: readonly string[], decision?: FixtureDecision) {
+export function fixtureApproval(args: readonly string[], decision?: FixtureDecision): { args: string[]; session: string } {
   if (args[0] !== '--approve' || args.includes('--decision') || !decision || !/^D[1-9][0-9]*$/.test(decision.id) ||
       !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(decision.session))
     throw new Error('Linux approval requires a fixture decision');

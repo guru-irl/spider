@@ -1,3 +1,4 @@
+import {fixtureApproval} from '../../e2e/fixtures/roam-deploy-approval.js';
 import {createHash,randomUUID} from 'node:crypto';
 import {execFileSync} from 'node:child_process';
 import {copyFileSync,mkdirSync,mkdtempSync,readdirSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
@@ -21,8 +22,7 @@ it('records an authenticated background action from the fixture run slot',()=>{
   expect(JSON.parse(readFileSync(join(root,events[0]),'utf8'))).toEqual({verb:'install',action});
 });
 
-it('requires an explicit fixture decision rather than a Linux approval terminal',async()=>{
-  const {fixtureApproval}=await import('../../e2e/fixtures/roam-deploy-approval.js');
+it('requires an explicit fixture decision rather than a Linux approval terminal',()=>{
   const session=randomUUID(),args=['--approve','/candidate.tar'];
   expect(()=>fixtureApproval(args,undefined)).toThrow('decision');
   expect(fixtureApproval(args,{session,id:'D7'})).toEqual({args:[...args,'--decision','D7'],session});

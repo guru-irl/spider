@@ -2,12 +2,11 @@ import type {V14Readiness} from './deploy-v14-streams';
 import type {SyncRow,SyncStatus} from './deploy-ledger-delivery';
 import type {MigrationState,Pin} from './fleet-migration';
 import { spawnSync } from "node:child_process";
-import { realpathSync } from "node:fs";
 import {artifactPath,type Site} from './deploy-wire';
 import { privateBytes,publishEvidence } from './fleet-observe';
 import { canonicalJson, strictFleetJson } from "./deploy-wire";
 import { installedBytes, sha } from "./deploy-site-physical";
-import type { SyncGrant } from "./deploy-sync-provision";
+import { checkSyncNode,type SyncGrant } from "./deploy-sync-provision";
 
 // Keep native selection in a clean process. Supply the exact hashed source to
 // Node's loader, retaining the module URL for relative native resolution.
@@ -53,8 +52,8 @@ type Task={kind:'health';root:string;hub:string}|{kind:'changes';pairs:readonly 
   {kind:'cohort';evidence:CohortEvidence}|{kind:'sync';evidence:CohortEvidence;output:string};
 function invoke(grant:SyncGrant,task:Task):unknown {
   const {nodePath,nodeSha256}=grant.options;
-  if (nodePath!==realpathSync(process.execPath) || sha(installedBytes(nodePath,512*1024*1024))!==nodeSha256 ||
-      sha(installedBytes(grant.file))!==grant.sha256) throw Error("sync-helper-changed");
+  checkSyncNode(nodePath,nodeSha256);
+  if (sha(installedBytes(grant.file))!==grant.sha256) throw Error("sync-helper-changed");
   const result=spawnSync(nodePath,["--input-type=module","-e",reader],{
     input:JSON.stringify({grant,task}),env:{},maxBuffer:64*1024*1024,timeout:120000,killSignal:"SIGKILL",
   });

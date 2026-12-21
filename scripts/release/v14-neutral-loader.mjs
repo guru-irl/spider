@@ -4,7 +4,7 @@ import { builtinModules, createRequire, registerHooks } from "node:module";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { getEnvironmentData } from "node:worker_threads";
-import { nativeClosureRelPaths, verifyNativeClosure } from "@v14/native";
+import { nativeClosureRelPaths, pinTrustedParents, verifyNativeClosure } from "@v14/native";
 import { currentV14Context, setV14Context } from "./v14-neutral-context.mjs";
 
 const helperFile = fileURLToPath(import.meta.url);
@@ -24,6 +24,7 @@ function verifyNode(node) {
     if (!isAbsolute(node.path) || resolve(node.path) !== node.path || realpathSync(node.path) !== node.path ||
         realpathSync(process.execPath) !== node.path || process.versions.node !== node.version || process.versions.modules !== node.abi ||
         process.platform !== node.platform || process.arch !== node.arch) throw new Error();
+    const recheck = pinTrustedParents(node.path, "node-pin-mismatch");
     const named = lstatSync(node.path), fd = openSync(node.path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
       const before = fstatSync(fd), bytes = readFileSync(fd), after = fstatSync(fd), current = lstatSync(node.path);
@@ -31,6 +32,7 @@ function verifyNode(node) {
       if (!named.isFile() || !same(named, before) || !same(before, after) || !same(after, current) || bytes.length !== before.size ||
           createHash("sha256").update(bytes).digest("hex") !== node.sha256) throw new Error();
     } finally { closeSync(fd); }
+    recheck();
   } catch { throw new Error("node-pin-mismatch"); }
 }
 function verifySelection() {

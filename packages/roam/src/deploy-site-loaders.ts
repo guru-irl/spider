@@ -1,3 +1,4 @@
+import {fixedDeployEnv} from './deploy-owner';
 import {spawnSync} from 'node:child_process';
 import {lstatSync,realpathSync} from 'node:fs';
 import {join} from 'node:path';
@@ -14,6 +15,18 @@ import {privateBytes} from './fleet-observe';
 type Route=LaunchEnvironment & {cwd:string};
 type LoaderInput={site:Site;pi:string;shim:ShimSnapshot;settingsSha256:string;projects:readonly string[];recovery:readonly Route[]};
 function check(ok:unknown):asserts ok {if(!ok)throw Error('legacy-loader-unverified');}
+
+class ProjectCommand extends Error {
+  constructor(){super('legacy-loader-project-command');}
+}
+// Session directories are not trusted Pi projects. Only the two loader
+// declarations may cross into the resolver, even in the trusted comparison.
+function projectSettings(bytes:Buffer):string {
+  const settings=strictFleetJson(bytes);
+  check(settings && typeof settings==='object' && !Array.isArray(settings));
+  if(['npmCommand','shellPath','shellCommandPrefix','externalEditor'].some(key=>Object.hasOwn(settings,key)))throw new ProjectCommand();
+  return canonicalJson(Object.fromEntries(Object.entries(settings).filter(([key])=>key==='extensions' || key==='packages')));
+}
 
 // Settings are snapshots, not writable Pi storage. Resolve both trust modes:
 // ignoring a project can reveal a global package shadowed by that project.
@@ -58,13 +71,14 @@ export function resolveSiteLoaders(input:LoaderInput):LoaderEvidence {
         check(realpathSync(cwd)===cwd && lstatSync(cwd).isDirectory());
         const path=join(cwd,'.pi/settings.json');
         if(!lstatSync(path,{throwIfNoEntry:false}))return {cwd};
-        return {cwd,project:installedBytes(path,4*1024*1024).toString('utf8')};
+        const bytes=installedBytes(path,4*1024*1024);
+        return {cwd,project:projectSettings(bytes),sha256:sha(bytes)};
       })});
     }
     const data=snapshot();check(Buffer.byteLength(data)<=8*1024*1024);
     const child=spawnSync(process.execPath,['--input-type=module','-e',resolver,...modules,agentDir],{
       cwd:agentDir,input:data,timeout:15000,maxBuffer:2*1024*1024,
-      env:{HOME:process.env.HOME,PATH:process.env.PATH,PI_OFFLINE:'1',PI_CODING_AGENT_DIR:agentDir}});
+      env:{...fixedDeployEnv(),PI_OFFLINE:'1',PI_CODING_AGENT_DIR:agentDir}});
     check(child.status===0 && !child.signal && !child.error && before===stamps() && snapshot()===data);
     const rows=strictFleetJson(child.stdout);
     check(Array.isArray(rows) && rows.length===2*projects.length);
@@ -86,7 +100,7 @@ export function resolveSiteLoaders(input:LoaderInput):LoaderEvidence {
     const live=assertLegacyLoaderEvidence(evidence);
     check(live.dev===shim.dev && live.ino===shim.ino && live.mode===shim.mode && live.sha256===shim.sha256);
     return evidence;
-  }catch{throw Error('legacy-loader-unverified');}
+  }catch(error){if(error instanceof ProjectCommand)throw error;throw Error('legacy-loader-unverified');}
 }
 
 export async function siteLoaders(record:RetainedSite):Promise<LoaderEvidence>{

@@ -51,11 +51,16 @@ export function deployEnv(site:Site):Readonly<NodeJS.ProcessEnv> {
   }
   const local = readLocalRoamIdentity(root,assertTestConfigPath);
   if (site.machine !== local.machineId || site.role !== local.role) throw Error("site-not-local");
+  return Object.freeze({...fixedDeployEnv(),...overrides});
+}
+
+/** Offline Pi inspections get the deploy search path, never caller overrides. */
+export function fixedDeployEnv():Readonly<NodeJS.ProcessEnv> {
   const home = existing(userInfo().homedir), nodeDir = dirname(process.execPath);
   if (!isAbsolute(nodeDir) || nodeDir.includes(delimiter) || /[\u0000-\u001f\u007f]/.test(nodeDir) || /[\u0000-\u001f\u007f]/.test(home)) throw Error("unsafe-deploy-environment");
   if (!trustedNode(process.execPath)) throw Error("unsafe-deploy-environment");
   const paths = [nodeDir,"/usr/bin","/bin",...(process.platform === "darwin" ? ["/usr/sbin","/sbin"] : [])];
-  return Object.freeze({HOME:home,PATH:[...new Set(paths)].join(delimiter),LANG:process.platform === "darwin" ? "en_US.UTF-8" : "C.UTF-8",...overrides});
+  return Object.freeze({HOME:home,PATH:[...new Set(paths)].join(delimiter),LANG:process.platform === "darwin" ? "en_US.UTF-8" : "C.UTF-8"});
 }
 
 const uuid = (value:unknown):value is string => typeof value === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value);

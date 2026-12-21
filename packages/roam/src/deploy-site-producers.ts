@@ -1,6 +1,6 @@
 import {macLaunchRoot} from './deploy-mac-pointer';
 import {legacyMacRoot,legacyMacTree,legacyBoxTree} from './deploy-mac';
-import {nativeClosureRelPaths,hashNativeClosure} from './deploy-v14-native-closure';
+import {nativeClosureRelPaths,hashNativeClosure,pinTrustedParents} from './deploy-v14-native-closure';
 import type {NativePolicy} from './deploy-native-policy';
 import {privateBytes} from './fleet-observe';
 import { createHash } from "node:crypto";
@@ -36,17 +36,7 @@ export function pinnedNodeVersionRunner(expectedSha256:string,execute:NodeVersio
   return async(argv,timeoutMs)=>{
     if (!/^[a-f0-9]{64}$/.test(expectedSha256) || argv.length!==2 || !canonicalPath(argv[0]) || argv[1]!=="--version" ||
         !Number.isSafeInteger(timeoutMs) || timeoutMs<1 || timeoutMs>15000 || realpathSync(argv[0])!==argv[0]) throw Error("snapshot-node");
-    const parents=()=>{
-      const rows:{dev:bigint;ino:bigint;mode:bigint;uid:bigint;ctimeNs:bigint}[]=[];
-      for(let dir=dirname(argv[0]);;) {
-        const st=lstatSync(dir,{bigint:true});
-        if (!st.isDirectory() || (st.uid!==0n && st.uid!==BigInt(process.getuid!())) || (st.mode&0o022n)!==0n || realpathSync(dir)!==dir)
-          throw Error("snapshot-node");
-        rows.push({dev:st.dev,ino:st.ino,mode:st.mode,uid:st.uid,ctimeNs:st.ctimeNs});
-        const parent=dirname(dir);if(parent===dir) return rows;dir=parent;
-      }
-    };
-    const directories=parents(),fd=openSync(argv[0],constants.O_RDONLY|constants.O_NONBLOCK|constants.O_NOFOLLOW);
+    const recheck=pinTrustedParents(argv[0],'snapshot-node'),fd=openSync(argv[0],constants.O_RDONLY|constants.O_NONBLOCK|constants.O_NOFOLLOW);
     try {
       const before=fstatSync(fd,{bigint:true});
       if (!before.isFile() || before.nlink!==1n || (before.uid!==0n && before.uid!==BigInt(process.getuid!())) ||
@@ -54,9 +44,7 @@ export function pinnedNodeVersionRunner(expectedSha256:string,execute:NodeVersio
       const bytes=readFileSync(fd);
       if (BigInt(bytes.length)!==before.size || hash(bytes)!==expectedSha256) throw Error("snapshot-node");
       const result=await execute(fd,timeoutMs,argv[0]),after=fstatSync(fd,{bigint:true}),named=lstatSync(argv[0],{bigint:true});
-      const later=parents();
-      if (later.length!==directories.length || later.some((row,i)=>row.dev!==directories[i].dev || row.ino!==directories[i].ino ||
-          row.mode!==directories[i].mode || row.uid!==directories[i].uid || row.ctimeNs!==directories[i].ctimeNs)) throw Error("snapshot-node");
+      recheck();
       if (before.dev!==after.dev || before.ino!==after.ino || before.mode!==after.mode || before.nlink!==after.nlink ||
           before.size!==after.size || before.ctimeNs!==after.ctimeNs || before.mtimeNs!==after.mtimeNs ||
           before.dev!==named.dev || before.ino!==named.ino || before.ctimeNs!==named.ctimeNs || realpathSync(argv[0])!==argv[0]) throw Error("snapshot-node");

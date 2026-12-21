@@ -293,7 +293,7 @@ function installed(file:string,maximum:number):Buffer {
     return bytes;
   } finally { closeSync(fd); }
 }
-function piVersion(executable:string):string {
+export function piPackage(executable:string):{root:string;version:string;entry:string} {
   requireProof(absolute(executable),"pi-unavailable");
   accessSync(executable,constants.X_OK);
   const path = realpathSync(executable);
@@ -304,7 +304,7 @@ function piVersion(executable:string):string {
     const pkg = strictFleetJson(installed(file,MB)) as {name:string;version:string;bin:{pi:string}};
     requireProof([posix.join("@earendil-works","pi-coding-agent"),posix.join("@mariozechner","pi-coding-agent")].includes(pkg.name) &&
       resolve(dir,pkg.bin.pi) === path,"pi-unavailable");
-    return pkg.version;
+    return {root:dir,version:pkg.version,entry:path};
   }
   throw Error("pi-unavailable");
 }
@@ -322,6 +322,17 @@ function serviceEnvironment(site:Site,directory:string,job:Job) {
   };
   return {path:job.active ? job.path : read("PATH"),pi:read("SPIDER_ROAM_PI")};
 }
+/** Derive the Pi entry from the exact service definitions enrolled in the snapshot. */
+export function servicePi(site:Site,jobs:readonly Job[],pin:string):string {
+  const {directory}=createDeployManagerPorts(site);
+  const entries=jobs.map(job=>{
+    const pkg=piPackage(serviceEnvironment(site,directory,job).pi);
+    requireProof(pkg.version===pin,'pi-unavailable');
+    return pkg.entry;
+  });
+  requireProof(new Set(entries).size===1,'pi-unavailable');
+  return entries[0];
+}
 async function serviceJobs(site:Site,pin:string):Promise<Job[]> {
   const manager = createDeployManagerPorts(site), rows = await createManagerJobs(manager).observeJobs(site.root);
   requireProof(rows.length,"job-unverified");
@@ -329,7 +340,7 @@ async function serviceJobs(site:Site,pin:string):Promise<Job[]> {
     const {path,pi} = serviceEnvironment(site,manager.directory,job);
     serviceNode(path,job.node);
     requireProof(job.node === process.execPath,"node-unavailable");
-    requireProof(piVersion(pi) === pin,"pi-unavailable");
+    requireProof(piPackage(pi).version === pin,"pi-unavailable");
     return {...job,path};
   }).sort((a,b)=>a.mode.localeCompare(b.mode) || a.label.localeCompare(b.label));
 }

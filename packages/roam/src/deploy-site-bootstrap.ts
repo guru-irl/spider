@@ -1,3 +1,4 @@
+import {siteLoaders} from './deploy-site-loaders';
 import {stagedBytes} from './deploy-stage';
 import {reserveSiteSpace} from './deploy-site-space';
 import {readPinnedHealth} from './deploy-sync-process';
@@ -15,7 +16,7 @@ import {localCheckpoint,readSiteArtifact,reserveObservation} from './deploy-site
 import {checkLedgerInhibition} from './deploy-ledger-restarters';
 import {requireMigrationRestarters} from './deploy-inhibit';
 import type {Pin} from './fleet-migration';
-import {calculateLegacySpace,legacyHooks,type LegacyPorts,type LegacyProbe} from './deploy-ledger-bootstrap';
+import {calculateLegacySpace,legacyHooks,type LegacyPorts} from './deploy-ledger-bootstrap';
 import {verifyStage,type TrialInspection,type SiteReadiness} from './deploy-preflight';
 import {readInputs} from './deploy-action';
 import {canonicalJson,artifactPath,strictFleetJson,parseRequest,type Request,type Site} from './deploy-wire';
@@ -32,10 +33,7 @@ import type {PreStopScope} from './deploy-trial-authority';
 import {ledgerPlatform} from './deploy-ledger-descriptors';
 import {parseReleaseManifest} from './deploy-release';
 
-export type ProbeIO={
-  resources(record:RetainedSite):Promise<LegacyProbe['loaders']>;
-};
-export function siteBootstrap(record:RetainedSite,site:Site,source:LedgerSources,basis:PreStopScope,io:ProbeIO):SiteBootstrap{
+export function siteBootstrap(record:RetainedSite,site:Site,source:LedgerSources,basis:PreStopScope):SiteBootstrap{
   const {snapshot,install,approved,stage,manifest,approval,sessions,state}=record;
   const {cut}=approved,run=approved.run;
   const release=parseReleaseManifest(manifest),enrollment=journalWriterEnrollment(record.discovery.roots,record.writers,cut.mode);
@@ -87,7 +85,7 @@ export function siteBootstrap(record:RetainedSite,site:Site,source:LedgerSources
     const safety=snapshot.safetyBytes;
     requireSite(safety!==undefined,'space-unverified');
     const packageBytes=stagedBytes(site,approved.bootstrap[site.machine],approved.workers[site.machine],approved.archiveSha256);
-    const loaders=await io.resources(record);
+    const loaders=await siteLoaders(record);
     const space=reserveSiteSpace({site,run,stage,former:basis.former,safety,packageBytes,specSha256:state.specSha256,revision:state.revision});
     await record.current();
     return {loaders,...space};

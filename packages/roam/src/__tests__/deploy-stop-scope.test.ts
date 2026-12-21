@@ -1,3 +1,5 @@
+import { createHash, randomBytes } from 'node:crypto';
+import { bindLaunch, consumeLaunch, grantLaunch, setAdmission } from '../deploy-admission';
 import { claimIdLock } from '@spider/herdr/sessions/id-lock';
 import { createProcessPresence } from '@spider/herdr/sessions/presence';
 import type { SessionId } from '@spider/herdr/contracts';
@@ -39,10 +41,10 @@ async function fixture() {
   });
   const stop={intent:{step:'stop',target:machine,session:first.session.home.sessionId},result:null as null|{kind:string}};
   const history:typeof stop[]=[], state={targets:[{target:machine,history}],roots:[]};
-  const record={site,run,sessions,approved:{run,snapshots:{[machine]:{from:{run}}},generations:{[machine]:1}},
+  const record={site,run,sessions,approved:{run,snapshots:{[machine]:{from:{run}}},generations:{[machine]:0}},
     discovery:{roots:[root],rootIdentities:observeApprovedRoots([root]),transcriptRoots:[agentSessions]},
     snapshot:{rosterSha256:sessionDigest(sessions),writers},state,async current(){return state;}} as unknown as RetainedSite;
-  return {root,agentSessions,herdr,first,second,stop,history,read:()=>preStopScope(record)};
+  return {root,agentSessions,herdr,first,second,stop,history,run,machine,read:()=>preStopScope(record)};
 }
 
 it('reopens the real owner lock and presence inventory during stop and after the receipt', async()=>{
@@ -74,3 +76,28 @@ it.each(['no intent','failed','other owner','unexpected lock','extra transcript'
     if(change==='new store')writeFileSync(join(f.agentSessions,'other.db'),'new',{mode:0o600});
     await expect(f.read()).rejects.toThrow('trial-former-writers-unbound');
   });
+
+it('requires the exact bound launch to replace the stopped process record',async()=>{
+  const {root,run,herdr,first,history,stop,machine,read}=await fixture();
+  const {sessionId}=first.session.home,action='a'.repeat(64),key=randomBytes(32);
+  stop.result={kind:'success'};history.push(stop);
+  await first.lock.release();await first.remove();
+  const before=await read();
+  const restart={intent:{step:'restart',target:machine,session:sessionId,action},result:null};
+  history.push(restart);
+  writeFileSync(join(root,'roam/config.json'),'{}',{mode:0o600});
+  await setAdmission(root,run,'roster');
+  await grantLaunch(root,{run,action,session:sessionId,generation:0},createHash('sha256').update(key).digest('hex'));
+  const claim=await consumeLaunch(root,sessionId,key);
+  const presence=createProcessPresence(herdr),owner={pid:123,startIdentity:'successor'};
+  const publish=(startIdentity:string)=>presence.record({...owner,startIdentity,sessionId:sessionId as SessionId,
+    sessionFile:first.session.file,kind:'top-level',sessionName:null,hcAddress:null});
+  await publish(owner.startIdentity);
+  await expect(read()).rejects.toThrow('trial-former-writers-unbound');
+  expect(await bindLaunch(root,sessionId,`${action}.${claim!.token}`,{pid:owner.pid,birth:owner.startIdentity})).not.toBeNull();
+  const next=await read();
+  expect(next.authority).toEqual(before.authority);
+  expect(next.former.state).toContainEqual(expect.stringContaining('/herdr/processes/123-'));
+  await publish('another birth');
+  await expect(read()).rejects.toThrow('trial-former-writers-unbound');
+});

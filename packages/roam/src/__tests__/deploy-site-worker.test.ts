@@ -724,8 +724,10 @@ it('settles a paused site before planning even when the original owner did not s
   await handlers.revoke(site,q('revoke'),{head});
   expect(await handlers.settle(site,q('settle'),{head,root})).toEqual({pending:0,syncRevoked:true,launchesRevoked:true});
 });
-it('drops only the absent owner whose exact identity has an authenticated stop',async()=>{
-  const {site,replay,spec}=await fixture('stopped'),state=replay();
+it.each(['observing','stopped'] as const)('drops only the absent owner of the authenticated stop: %s',async phase=>{
+  const {site,replay,spec,scenario,ports}=await fixture('stopped'),done=replay();
+  const revision=done.targets.find(t=>t.target===machine)!.history.find(e=>e.intent.step==='stop')!.revision;
+  const state=phase==='stopped'?done:replayMigration({...scenario.log,revision,journal:scenario.log.journal.slice(0,revision)},spec,ports);
   const platform=descriptors.ledgerPlatform(process.platform);
   const spy=vi.spyOn(descriptors,'ledgerPlatform').mockReturnValue({...platform,probe:async()=>null});
   onTestFinished(()=>spy.mockRestore());

@@ -10,6 +10,7 @@ import { tmpdir } from "node:os";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { claimIdLock } from "@spider/herdr/sessions/id-lock";
 import { createProcessPresence } from "@spider/herdr/sessions/presence";
+import { hubServiceLabel } from "../launchd";
 import { createTerminalRegistry } from "@spider/herdr/sessions/registry";
 import type { Owner } from "@spider/herdr/contracts";
 import * as local from "../relocate/local";
@@ -535,11 +536,11 @@ it("flushes the verified terminal registry and its directory", () => {
 it("classifies a kept terminal from a proved identity binding", () => {
   const session = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
   const terminal = (address:string,pid:number,labels:Record<string,string>) => ({address,pid,labels,state:"live",keep:true,created_ms:10,identity:"terminal",argv:["/bin/zsh"],cwd:"/home/fixture"});
-  const rows = terminalRestarters("core-1",{seq:5,channel:null,terminals:[terminal("t1",123,{"spider.session":session}),terminal("t2",456,{}),terminal("t3",789,{})]},
+  const rows = terminalRestarters("core-1",{seq:5,channel:null,terminals:[terminal("t1",123,{"spider.session":session}),terminal("t1b",456,{}),terminal("t3",789,{})]},
     [{session,address:"t1",core:"core-1",createdAt:10,pid:123,birth:"birth-123"},{session:null,address:"t3",core:"core-1",createdAt:10,pid:789,birth:"birth-789"}]);
   expect(rows.map(row => ({id:row.id,owned:row.owned,session:row.session,recovery:row.recovery}))).toEqual([
     {id:"t1",owned:true,session,recovery:true},
-    {id:"t2",owned:false,session:null,recovery:true},
+    {id:"t1b",owned:false,session:null,recovery:true},
     {id:"t3",owned:true,session:null,recovery:true},
   ]);
 });
@@ -1199,10 +1200,18 @@ it("restores a saved service after ordinary maintenance follows a finished deplo
   expect(f.isStarted()).toBe(true);
 });
 
+it("refuses an enabled replacement for a disabled terminal",async()=>{
+  const f=compatible(); f.state.keep=false;
+  const {result,restore}=await f.close(); expect(result.check.ok).toBe(true);
+  await setAdmission(f.site.root,run,"normal");
+  f.state.address="t2"; f.state.keep=true;
+  expect((await restore("3",true,{t1:"t2"})).ok).toBe(false);
+});
+
 function compatible(platform:"darwin"|"linux" = "linux", present = true) {
   const f = restarterFixture(), mac = platform === "darwin", directory = f.manager.directory;
   const site = {...f.site,role:mac ? "hub" as const : "box" as const};
-  const label = mac ? "com.spider.roam.hub-v0" : "spider-roam-supervisor-v0.service";
+  const label = mac ? hubServiceLabel(site.root,"v0") : "spider-roam-supervisor-v0.service";
   const extra = mac ? "example.agent" : "example.timer";
   const file = (id:string) => join(directory,id+(mac ? ".plist" : ""));
   const config = join(site.root,"roam","deploy","restarters.json");

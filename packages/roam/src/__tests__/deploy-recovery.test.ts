@@ -93,6 +93,7 @@ test.each(["live", "gone", "reuse", "failed", "unknown", "tampered", "missing", 
 test("a fresh readback may not have written its start record yet", async () => {
   const { run, q, ctx, launched } = await interrupted("delayed");
   expect(await recoverOutcome(run, q, ctx)).toMatchObject({ kind: "observe" });
+  expect(await recoverOutcome(run, q, ctx)).toMatchObject({ kind: "observe" });
   expect(launched.map(r => r.role)).toEqual(["observe"]);
 });
 

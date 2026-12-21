@@ -8,7 +8,7 @@ import type { MachineId } from "@spider/db-core/roam/types";
 import type { Site, Artifact } from "../deploy-wire";
 import { artifactPath, canonicalJson } from "../deploy-wire";
 import { workerPins, type FleetRun, type FleetSpec } from "../fleet-record";
-import { createEvidenceTransfer, inspectEvidenceIndex, materializeEvidence, type Pin, type TransferPorts } from "../deploy-ledger-transfer";
+import { requireEvidencePin, createEvidenceTransfer, inspectEvidenceIndex, materializeEvidence, type Pin, type TransferPorts } from "../deploy-ledger-transfer";
 import { createDriver, type Cut, type Child, type DriverPorts, type MigrationRequest } from "../deploy-ledger-driver";
 import { deployFakes, fixtureBuild } from "./deploy-fakes";
 
@@ -141,6 +141,16 @@ it("substituted slot and partial chunk hold",async () => {
   expect(g.counts().calls).toBe(before);
 });
 
+it("accepts the authenticated child input slot for transfer",async()=>{
+  const f=await childFixture();
+  const pin={...f.input,ref:{...f.input.ref,artifact:{...f.input.ref.artifact,name:"inputs.json"},from:{...f.input.ref.from,slot:"inputs"}}};
+  expect(()=>requireEvidencePin(box1,pin,65536)).not.toThrow();
+});
+it("accepts the authenticated child input slot for dispatch",async()=>{
+  const f=await childFixture();
+  Object.assign(f.input.ref.from,{slot:"inputs"}); Object.assign(f.input.ref.artifact,{name:"inputs.json"});
+  expect(await createDriver(f.fleet,f.cut,f.p).effect(box1,"db:inventory",f.input.ref,0)).toEqual(f.primary.ref);
+});
 async function childFixture() {
   const f=await fixture(), fake=deployFakes(), input=await f.produce(box1,Buffer.from("input"));
   const spec:FleetSpec={version:2,run,hub,runtime:"runtime",...workerPins(run,{[hub]:id(33),[box1]:id(33),[box2]:id(33)}),drainBudgetMs:120000,machines:[hub,box1,box2],homes:[],rosterSha256:id(34),scopeSha256:id(35),authoritySha256:id(36),settings:{[hub]:id(37),[box1]:id(38),[box2]:id(39)},readyAt:0,archiveSha256:id(40),releaseSha256:id(41),schema:14,build:fixtureBuild};

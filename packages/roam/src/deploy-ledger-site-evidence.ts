@@ -202,7 +202,7 @@ export function trialWriterIO(state:MigrationState,site:Site,enrollment:WriterEn
 }
 
 type Bound=Awaited<ReturnType<NonNullable<FencePorts['local']>['authorize']>>;
-export type SiteFenceIO=Pick<FencePorts,'legacy'> & Pick<Bound,'close'|'journal'|'readback'|'cohort'|'captureLaunch'> & {
+export type SiteFenceIO=Pick<FencePorts,'legacy'> & Pick<Bound,'close'|'journal'|'readback'|'cohort'|'captureLaunch'|'quiesce'> & {
   enrollment:WriterEnrollment;
   basis:PreStopScope;
   legacyRequest:Request;
@@ -285,7 +285,7 @@ export function productionSiteFence(state:MigrationState,site:Site,route:PinnedC
           requireEvidence(permit?.kind==='permit' && !state.events.some(e=>e.kind==='revoke-permits'));
           return permit.pin.ref;
         },
-        captureLaunch:io.captureLaunch,
+        captureLaunch:io.captureLaunch,quiesce:io.quiesce,
         async pinStopped(row){
           const pin=owners.get(row.home.sessionId);
           requireEvidence(pin && roster.sessions.some(saved=>same(saved,row)));

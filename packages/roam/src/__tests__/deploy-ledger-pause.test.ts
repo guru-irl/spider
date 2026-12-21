@@ -901,7 +901,7 @@ echo invoked >> "$1"
 echo sensitive-output; echo sensitive-error >&2
 ${body}
 `;
-  vi.stubEnv('PROBE_PARENT_ONLY','not-in-child');onTestFinished(()=>vi.unstubAllEnvs());
+  vi.stubEnv('PROBE_PARENT_ONLY','not-in-child');onTestFinished(()=>{vi.unstubAllEnvs();});
   if(kind!=='missing')writeFileSync(file,script,{mode:0o700});
   const command={path:file,argv:[calls,file+'.once',String(process.getuid!())],sha256:digest(kind==='hash mismatch'?'other':script)};
   const probe={session:n.stop.session!,command,timeoutMs:kind==='timeout'?100:3000,deferMs:20,maxDefers:2};

@@ -223,7 +223,7 @@ export async function captureSnapshot(site:Site,q:Pick<SnapshotRequest,"core"|"c
     activeBuild,activeCli,activeSha256:hash(installed(activeCli,128*snapshotLimit)),jobs:await servicePaths(site)};
 }
 
-export function readSiteSnapshot(site:Site,ref:SnapshotRef,cutSha256:string,workerSha256:string,stageReceiptSha256?:string):SnapshotFacts & Pick<DeployMachinePolicy,'native'|'launches'|'macSwitch'> {
+export function readSiteSnapshot(site:Site,ref:SnapshotRef,cutSha256:string,workerSha256:string,stageReceiptSha256?:string):SnapshotFacts & Pick<DeployMachinePolicy,'native'|'launches'|'macSwitch'|'quiesce'> {
   const {run,slot}=ref.from;
   if (!validSnapshots({[site.machine]:ref},run,[site.machine])) throw Error("snapshot-invalid");
   const action=snapshotAction(run,site.machine);
@@ -235,8 +235,8 @@ export function readSiteSnapshot(site:Site,ref:SnapshotRef,cutSha256:string,work
       slot!==`observe-${q.nonce.replaceAll("-","")}` || canonicalJson(receipt.artifacts)!==canonicalJson([ref.artifact])) throw Error("snapshot-invalid");
   const facts=verifySnapshotBytes(q,receipt,privateBytes(file(ref.artifact.name),snapshotLimit),site.root);
   // Derive from the authenticated request rather than duplicating the policy in snapshot.json.
-  const {native,launches,macSwitch}=parseDeployPolicy(Buffer.from(q.policy)).machines[site.machine];
-  return {...facts,native,...(launches?{launches}:{}),...(macSwitch?{macSwitch}:{})};
+  const {native,launches,macSwitch,quiesce}=parseDeployPolicy(Buffer.from(q.policy)).machines[site.machine];
+  return {...facts,native,...(quiesce?{quiesce}:{}),...(launches?{launches}:{}),...(macSwitch?{macSwitch}:{})};
 }
 
 // Only a bounded fact name crosses the site boundary, never probe output or paths.
@@ -292,6 +292,7 @@ export function checkObservedPolicy(f:Partial<SiteMeasures>,section:DeployMachin
   const roots={roots:section.roots.approved,transcriptRoots:section.roots.transcripts,formerWriters:section.roots.formerWriters,state:section.roots.state};
   if (canonicalJson(f.roots)!==canonicalJson(roots)) throw Error('snapshot-roots');
   const {sessions,restarters}=f as SnapshotFacts;
+  if(section.quiesce?.some(probe=>!sessions?.some(row=>row.home.sessionId===probe.session)))throw Error('snapshot-policy');
   if(successors){
     const expected=successors.map(row=>row.owner).sort((a,b)=>a.home.sessionId.localeCompare(b.home.sessionId));
     if(!sessions || canonicalJson(expected)!==canonicalJson(sessions))throw Error('snapshot-restarters');

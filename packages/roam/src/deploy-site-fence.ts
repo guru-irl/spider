@@ -64,7 +64,7 @@ export function siteFence(site:Site,record:RetainedSite,
     return {run,action:row.intent.action,slot:'act'};
   }
   function local(){return localCheckpoint(site,pause(),spec.generations[site.machine]);}
-  return {...input,get legacyRequest(){return legacy();},
+  return {...input,quiesce:record.snapshot.quiesce,get legacyRequest(){return legacy();},
     async captureLaunch(row){
       await current();
       const route=record.managers.route,identity=terminalIdentity(row);

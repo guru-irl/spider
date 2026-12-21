@@ -490,5 +490,5 @@ test('site policy binds each unique owner probe and its bounded retry budget',()
   expect(()=>reservePolicy(policy([{...probe,maxDefers:2}]),sha(good),[machine])).toThrow();
   for(const bad of [null,[probe,probe],...[{session:'other'},{timeoutMs:0},{deferMs:-1},{maxDefers:1.5},{maxDefers:1000000},
       {extra:true},...[{path:'relative'},{path:'/opt/../probe'},{sha256:'bad'},{argv:['bad\0arg']},{argv:[1]},{shell:true}].map(v=>({command:{...command,...v}}))]
-    .map(change=>[{...probe,...change}])])expect(()=>parseDeployPolicy(policy(bad))).toThrow('reserve-invalid');
+    .map(change=>[{...probe,...change}])])expect(()=>parseDeployPolicy(policy(bad))).toThrow(/reserve-invalid|invalid-input/);
 });

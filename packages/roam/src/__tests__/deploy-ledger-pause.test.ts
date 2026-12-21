@@ -11,7 +11,7 @@ import { journalStep } from '../deploy-action';
 import { withMigrationRecord } from '../deploy-ledger-grant';
 import { deployFakes, fixtureBuild } from './deploy-fakes';
 import { trialJournal } from './deploy-ledger-journal-fixture';
-import { migrationJournal, replayMigration, type MigrationPorts, type MigrationSpec, type MigrationState } from '../fleet-migration';
+import { applyRestoreSettled, migrationJournal, replayMigration, type MigrationPorts, type MigrationSpec, type MigrationState } from '../fleet-migration';
 import { recordIO, workerPins } from '../fleet-record';
 import { spawnSync } from 'node:child_process';
 import { failedPause, recordPauseSwitches, settleInterruptedPause } from '../deploy-pause-hold';
@@ -656,7 +656,7 @@ async function applyFleet(mode:'apply'|'trial'='apply') {
   function completeStop(q:Request,resultDigest=release){
     journal.add({kind:'success',target:hub,step:'stop',session:q.session,action:q.action,digest:resultDigest});current=replay();
   }
-  function prepareRealIntent(q:Request){
+  function prepareRealIntent(q:Request,job=false){
     const write=(file:string,data:Buffer)=>{mkdirSync(dirname(file),{recursive:true,mode:0o700});writeFileSync(file,data,{mode:0o600});};
     for(const ref of [inputs.roster,inputs.external,inputs.writers,inputs.proof,inputs.stage])
       write(artifactPath(one.site,run,ref.from.action,ref.from.slot,ref.artifact.name),Buffer.from(ref.artifact.name));
@@ -664,8 +664,8 @@ async function applyFleet(mode:'apply'|'trial'='apply') {
     write(artifactPath(one.site,run,q.action,'in','spec.json'),Buffer.from(canonicalJson(spec)));
     write(artifactPath(one.site,run,q.action,'act','request.json'),encodeRequest(q));
     const owner={pid:process.pid,birth:'fixture'}, a={state:'valid',mode:'closed',run,generation:1};
-    write(artifactPath(one.site,run,q.action,'act','started.json'),Buffer.from(canonicalJson(owner)));
-    write(artifactPath(one.site,run,q.action,'act','prepared.json'),Buffer.from(canonicalJson({request:q,owner,boot:'boot-1',admission:a})));
+    if(!job)write(artifactPath(one.site,run,q.action,'act','started.json'),Buffer.from(canonicalJson(owner)));
+    if(!job)write(artifactPath(one.site,run,q.action,'act','prepared.json'),Buffer.from(canonicalJson({request:q,owner,boot:'boot-1',admission:a})));
     const read=vi.spyOn(admission,'readAdmission').mockResolvedValue(a as Awaited<ReturnType<typeof admission.readAdmission>>);
     onTestFinished(()=>read.mockRestore());
     realIntent=true;
@@ -916,4 +916,31 @@ ${body}
   const text=readFileSync(join(n.slot(n.stop,'act'),'owner-quiesce.json'),'utf8');
   expect(text).not.toContain('sensitive');expect(text).not.toContain(file);
   expect(JSON.parse(text)).toMatchObject({session:n.stop.session,outcome:reason??'idle'});
+});
+
+
+it.each(['busy','unverified','missing revocation','started step'])('owner quiesce authorizes pre-write restore only after verified refusal: %s',async kind=>{
+  const x=await applyFleet(),site=x.one.site,root=site.runDir;
+  Object.assign(site,{root,runDir:join(root,'roam/deploy/runs')});
+  await x.pauseSite();const q=x.stop(0);x.prepareRealIntent(q,true);
+  const local=x.ports.local!,authorize=local.authorize,script='#!/bin/sh\nexit 75\n',file=join(root,'probe');
+  if(kind!=='unverified')writeFileSync(file,script,{mode:0o700});
+  const probe={session:q.session!,command:{path:file,argv:[],sha256:digest(script)},timeoutMs:3000,deferMs:20,maxDefers:0};
+  local.authorize=async(...args)=>({...await authorize(...args),quiesce:[probe]});
+  local.revoke=async()=>{
+    if(kind==='missing revocation')return;
+    writeFileSync(artifactPath(site,run,x.pause.action,'act','stop-revoked.json'),Buffer.from(canonicalJson({run,machine:site.machine,generation:1,specSha256:q.specSha256})),{mode:0o600,flag:'wx'});
+    if(kind==='started step')writeFileSync(artifactPath(site,run,q.action,'act','step-0.json'),'{}',{mode:0o600,flag:'wx'});
+  };
+  const args=jobArgv('/node','/entry',q,root,'act').slice(4);
+  const code=await x.withRecord(()=>runDeployJob(site,args,Buffer.alloc(0),{out(){},err(){}},new Map([['stop',x.bind().stop]])));
+  expect(x.f.signals).toEqual([]);
+  const confirmed=kind==='busy'||kind==='unverified';
+  expect(code).toBe(confirmed?jobExit.failed:jobExit.unknown);
+  const receipt=parseReceipt(readFileSync(artifactPath(site,run,q.action,'act','receipt.json')));
+  expect(receipt.outcome).toBe(confirmed?'failed':'unknown');
+  if(confirmed){
+    x.journal.add({kind:'failed',step:'stop',target:site.machine,session:q.session,action:q.action,reason:'explicit-failure'});
+    expect(applyRestoreSettled(replayMigration(x.journal.log,x.spec,x.policy))).toBe(true);
+  }
 });

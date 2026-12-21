@@ -1,3 +1,4 @@
+import {publishedLaunch} from './deploy-published-action';
 import {installedService} from './deploy-service-replacement';
 import {processBirthTime} from './deploy-process-birth';
 import {join} from 'node:path';
@@ -105,8 +106,9 @@ export function siteTriggers(record:RetainedSite,manager:ManagerCommandPorts):Tr
   function authorized(session:string,holder:Holder){
     const generation=record.approved.generations[site.machine];
     const roots=state.roots.filter(r=>r.intent.step==='restore' && r.intent.target===site.machine);
-    check(roots.length===1);
-    const {action}=recoveryGrant(record,roots[0],'restart',session).request;
+    const published=!!state.firstApply;
+    check(published?roots.length===0:roots.length===1);
+    const action=published?publishedLaunch(state,site.machine,session):recoveryGrant(record,roots[0],'restart',session).request.action;
     const bound=findBoundLaunch(site.root,run,generation,session)??readCompletedLaunch(site.root,run,generation,session,action);
     return !!bound && bound.pid===holder.pid && bound.birth===holder.birth && bound.permit.action===action;
   }

@@ -1,3 +1,5 @@
+import {finishGrant,type ServiceReceipt} from './deploy-published-action';
+import {strictFleetJson} from './deploy-wire';
 import {lstatSync} from 'node:fs';
 import {dirname} from 'node:path';
 import {privateBytes,privateDirectory,publishEvidence} from './fleet-observe';
@@ -71,7 +73,13 @@ export function hubServices(hub:Site,journal:Pick<MigrationJournal,'read'>,
     resumeServices:()=>cohort(true),verifyRestrictedServices:()=>cohort(false),
   },async inputs(run,action){
     const {state,grant,file}=await authority(true);
-    check(action.step==='resume' && run.specSha256===state.specSha256 && state.spec.machines.includes(action.target));
+    check(run.specSha256===state.specSha256 && state.spec.machines.includes(action.target));
+    if(action.step==='finish'){
+      const data=privateBytes(file(receipt(state,action.target)),4096),saved=strictFleetJson(data) as ServiceReceipt;
+      check(data.equals(encode(saved)) && saved.root===grant.root);
+      return finishGrant(state,action.target,saved);
+    }
+    check(action.step==='resume');
     const value=await ask(state,grant.root,action.target,'verify');
     match(file(receipt(state,action.target)),value);
     return value;

@@ -1,3 +1,4 @@
+import {coldOrigin} from './deploy-migration-install';
 import {settleInterruptedPause} from './deploy-pause-hold';
 import {macLaunchRoot} from './deploy-mac-pointer';
 import {observeStreams,observeStatuses,type SyncRow,type Inventory} from './deploy-ledger-delivery';
@@ -229,8 +230,8 @@ async function refresh(ctx:Awaited<ReturnType<typeof physicalTrialGrant>>,worker
     }
     return {kind:'backup',pin:publishSitePin(site,at,'backup-read.json',encode({run,machine,source:pin,nonce:input.nonce,at:Date.now(),...(readiness?{readiness}:{comparison})}))};
   }
-  const target=state.targets.find(t=>t.target===machine),last=target?.history.at(-1);
-  requireSite(last?.intent.action===action && last.result?.kind==='success' && (last.intent.step==='stop'||last.intent.step==='pause' && !record.sessions.length),'cold-origin');
+  const last=coldOrigin(state,machine);
+  requireSite(last.intent.action===action,'cold-origin');
   const first=await ctx.sample(site,at),act={run,action,slot:'act'};
   const name='ledger-cold.json';
   if(!lstatSync(artifactPath(site,run,action,'act',name),{throwIfNoEntry:false})){

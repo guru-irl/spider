@@ -1,3 +1,4 @@
+import {coldOrigin} from './deploy-migration-install';
 import {checkDeliveryVerdicts} from './deploy-ledger-delivery';
 import {canonicalScopedJson} from '@spider/db-core/roam/scoped-prefix';
 import {parseRoamJson} from '@spider/db-core/roam/codec';
@@ -25,9 +26,7 @@ export async function readCold(channel:HubChannel,state:MigrationState,machine:M
   proof:Extract<import('./fleet-migration').MigrationEvent,{kind:'proof'}>;cold:{census:CensusResult;restarters:RestarterCheck};
 }>{
     const {spec}=state,{fresh}=channel;
-    const source=state.targets.find(t=>t.target===machine)?.history.at(-1);
-    requireHub(source?.result?.kind==='success' && (source.intent.step==='stop' || source.intent.step==='pause' && !spec.homes.some(h=>h.machine===machine)),'cold-origin');
-    const action=source.intent.action;
+    const action=coldOrigin(state,machine).intent.action;
     const response=await channel.refresh(machine,{kind:'cold',nonce,action},state.revision);
     requireHub(response.kind==='cold' && response.pin.ref.from.action===action && response.pin.ref.from.slot==='act' &&
       response.observation.from.action===action && response.observation.from.slot===slot(nonce) && response.observation.artifact.name==='cold-read.json','cold-origin');

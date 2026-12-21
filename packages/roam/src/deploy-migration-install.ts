@@ -31,6 +31,23 @@ export function requireConverted(state:MigrationState,machine:string):void {
     writes.some(c=>c.target===machine && c.verb==='db:committed'));
 }
 
+/** Installation does not issue a second stop receipt. The activation barrier
+ * must resample the original stopped set, never an install or verify action. */
+export function coldOrigin(state:MigrationState,machine:string):MigrationState['targets'][number]['history'][number]{
+  const history=state.targets.find(t=>t.target===machine)?.history;
+  let last=history?.at(-1);
+  if(last?.intent.step==='verify'){
+    const install=history?.at(-2);
+    if(last.result?.kind!=='success' || install?.intent.step!=='install' || install.result?.kind!=='success' || state.progress.ready)
+      throw Error('trial-cold-origin');
+    requireConverted(state,machine);
+    last=history?.at(-3);
+  }
+  if(!last || last.result?.kind!=='success' || !(last.intent.step==='stop' ||
+      last.intent.step==='pause' && !state.spec.homes.some(home=>home.machine===machine)))throw Error('trial-cold-origin');
+  return last;
+}
+
 /** Called before any preparation, and again at the journal and publication boundaries. */
 export async function migrationShim(site:Site,q:Request,input:InstallInputs,authority?:MigrationInstall):Promise<MigrationShim|undefined>{
   if(input.strictness==='compatible')return undefined;

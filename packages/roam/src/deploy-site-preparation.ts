@@ -59,7 +59,10 @@ export function sitePreparation(record:RetainedSite,cold:PreparationJoinPorts['c
     const {digest,...body}=value;
     requireSite(sha(canonicalJson(body))===digest && data.equals(Buffer.from(canonicalJson(value))),'inventory-invalid');
     const former=readJournaledWriterCensus(site,{run,target:site.machine,specSha256:state.specSha256,parent:child.parent},state);
-    requireStoppedCoverage(site,value,former);
+    const list=state.children.find(c=>c.target===site.machine && c.parent===child.parent && c.verb==='db:list');
+    requireSite(list?.result?.outcome==='success','list-missing');
+    const {stores}=readJournaledSettlementList(site,{run,target:site.machine,specSha256:state.specSha256,parent:child.parent},list.result.pin.ref,state);
+    requireStoppedCoverage(site,value,former,stores);
     return value;
   };
   const early:NonNullable<PreparationJoinPorts['settlement']['early']>={

@@ -180,7 +180,7 @@ function journaledPreparationOutput(site:Site,q:PreparationOrigin,state:Migratio
 const orderedPaths=(value:unknown):value is string[]=>Array.isArray(value) && value.length<=100000 && value.every(item=>typeof item==='string' &&
   isAbsolute(item) && resolve(item)===item && !/[\x00-\x1f\x7f]/.test(item)) && same(value,[...new Set(value)].sort());
 /** State must be the authenticated replay, not a reconstruction from the current request. */
-export function readJournaledSettlementList(site:Site,q:Request,ref:Stage['manifest'],state:MigrationState):SettlementStoreList {
+export function readJournaledSettlementList(site:Site,q:PreparationOrigin,ref:Stage['manifest'],state:MigrationState):SettlementStoreList {
   const value=journaledPreparationOutput(site,q,state,'db:list',0,'store-list.json',ref);
   if (!obj(value) || !keys(value,['version','machine','root','stores','absent']) || value.version!==1 || value.machine!==site.machine || value.root!==site.root ||
       !orderedPaths(value.stores) || !orderedPaths(value.absent)) return hold();

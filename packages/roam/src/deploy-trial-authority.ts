@@ -26,9 +26,9 @@ export async function preStopScope(record:RetainedSite):Promise<PreStopScope>{
     roots:discovery.roots,transcriptRoots:discovery.transcriptRoots,sessions};
 }
 
-export function requireStoppedCoverage(site:Site,inventory:Inventory,former:FormerWriters):void {
+export function requireStoppedCoverage(site:Site,inventory:Inventory,former:FormerWriters,settled:readonly string[]=[]):void {
   requireWriterCoverage(site,inventory,former);
-  const covered=new Set(former.stores);
+  const covered=new Set([...former.stores,...settled]);
   if(inventory.stores.some(path=>!covered.has(path))) throw Error('trial-uncovered-store');
 }
 

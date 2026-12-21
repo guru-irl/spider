@@ -1,3 +1,4 @@
+import {checkDeliveryVerdicts} from './deploy-ledger-delivery';
 import {canonicalScopedJson} from '@spider/db-core/roam/scoped-prefix';
 import {parseRoamJson} from '@spider/db-core/roam/codec';
 import {randomUUID} from 'node:crypto';
@@ -89,6 +90,7 @@ export function physicalBindings(channel:HubChannel,spec:MigrationSpec,hub:Site,
           (await fresh(sync)).equals(encode(windows)),'delivery-sync');
         requireHub(samples.length===2 && context.sites.length===spec.machines.length,'delivery-sites');
         for(const [sample,group] of samples.entries()){
+          const bytes:Buffer[]=[];
           requireHub(group.length===spec.machines.length,'delivery-samples');
           for(const machine of spec.machines){
             const pin=group.find(p=>p.machine===machine),site=context.sites.find(s=>s.machine===machine);
@@ -96,8 +98,9 @@ export function physicalBindings(channel:HubChannel,spec:MigrationSpec,hub:Site,
               c.verb==='db:streams' && c.sample===sample);
             requireHub(pin && site && stream?.result?.outcome==='success' && stream.action===pin.ref.from.action &&
               same(stream.result.pin,pin) && same(stream.input,site.inventory),'delivery-origin');
-            await fresh(pin);
+            bytes.push(await fresh(pin));
           }
+          checkDeliveryVerdicts(spec.cut,proof,bytes);
         }
         requireHub(same(proof,delivery),'delivery-drift');
         return publish(hub,spec,spec.hub,child.action,nonce,'delivery.json',proof);

@@ -1,3 +1,4 @@
+import {streamDigests,type StreamDigests} from './deploy-v14-streams';
 import {validHelpers} from './deploy-sync-helpers';
 import type { At, Pin, Ref, Cut, Driver, Cold } from './deploy-migration';
 export type { At, Pin, Cut, Driver } from './deploy-migration';
@@ -7,7 +8,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { closeSync, constants, fsyncSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
-import { checkDelivery, originalChanges, type DeliveryHistory } from "@spider/db-core/roam/upgrade-evidence";
+import { checkDelivery, evidenceDigest, originalChanges, type DeliveryHistory } from "@spider/db-core/roam/upgrade-evidence";
 import { isRoamUuid, storeScope } from "@spider/db-core/roam/codec";
 import type { MachineId } from "@spider/db-core/roam/types";
 import { databaseBytes, parseSourceList } from "./ledger-upgrade-inventory";
@@ -17,12 +18,14 @@ import { requireMigrationRestarters, type RestarterCheck } from "./deploy-inhibi
 import { requireMigrationQuiet, type CensusResult } from "./deploy-roster";
 
 export type SyncRow = {machine:string;startedAt:number;finishedAt:number;code:number;reason:string};
-export type StreamSample = {version:1;machine:MachineId;inventory:Digest;capturedAt:number;unassigned:readonly string[];stores:readonly {key:string;stream:string;head:number;changes:Record<string,unknown>[];receipts:Record<string,unknown>[];cursors:readonly {sender:MachineId;stream:string;through:number}[]}[]};
+export type StreamSample = {version:1;machine:MachineId;inventory:Digest;capturedAt:number;unassigned:readonly string[];stores:readonly {digests:StreamDigests;key:string;stream:string;head:number;changes:Record<string,unknown>[];receipts:Record<string,unknown>[];cursors:readonly {sender:MachineId;stream:string;through:number}[]}[]};
 export type DeliverySite = {machine:MachineId;core:string;old:Digest;inventory:Pin;inventoryDigest:Digest;backup:Pin;backupObservation:Pin;ageLimitMs:number;common:readonly string[]};
 export type DeliveryContext = {hub:MachineId;scope:Digest;backupA:Ref;sites:readonly DeliverySite[];configured:readonly {machine:MachineId;core:string}[];pending:{map:number;launch:number;operation:number;move:number};grant:{helper:Digest;peers:readonly MachineId[];exclusive:boolean}};
 export type ExitProof = {drained:boolean;revoked:boolean;hubGone:boolean;peersGone:readonly MachineId[]};
 export type SyncStatus = {machine:MachineId;connected:boolean;lastSyncAt:number;observedAt:number;backlog:number|null};
-export type DeliveryProof = {version:1;context:DeliveryContext;cohortChecks:readonly Pin[];provisions:readonly Pin[];sync:Pin;windows:readonly SyncRow[];samples:readonly [readonly Pin[],readonly Pin[]];status:Pin;exits:readonly Pin[]};
+type Side=StreamDigests & {machine:MachineId;stream:string;head:number;originalsSha256:string};
+export type DeliveryVerdict={peer:MachineId;cutSha256:string;delivered:true;stores:{key:string;hub:Side;peer:Side;gaps:ReturnType<typeof checkDelivery>}[]};
+export type DeliveryProof = {version:1;verdicts:DeliveryVerdict[];context:DeliveryContext;cohortChecks:readonly Pin[];provisions:readonly Pin[];sync:Pin;windows:readonly SyncRow[];samples:readonly [readonly Pin[],readonly Pin[]];status:Pin;exits:readonly Pin[]};
 export type DeliveryPorts = {
   context(d:Driver):Promise<DeliveryContext>;
   cohort(d:Driver):Promise<Pin>;
@@ -150,7 +153,7 @@ function parseSample(value:unknown):StreamSample {
     unique(value.unassigned) && value.unassigned.length<=20000 && Array.isArray(value.stores) && value.stores.length<=20000);
   const stores:StreamSample["stores"][number][]=[];
   for (const raw of value.stores) {
-    hold(shape(raw,"key stream head cursors changes receipts") && text(raw.key) && isRoamUuid(raw.stream) && natural(raw.head) && Array.isArray(raw.cursors) && raw.cursors.length<=20000);
+    hold(shape(raw,"key stream head cursors changes receipts digests") && text(raw.key) && isRoamUuid(raw.stream) && natural(raw.head) && Array.isArray(raw.cursors) && raw.cursors.length<=20000);
     hold(Array.isArray(raw.changes) && raw.changes.length===raw.head && raw.changes.every(record) &&
       Array.isArray(raw.receipts) && raw.receipts.every(record));
     const cursors:StreamSample["stores"][number]["cursors"][number][]=[];
@@ -159,7 +162,11 @@ function parseSample(value:unknown):StreamSample {
       cursors.push({sender:cursor.sender,stream:cursor.stream,through:cursor.through});
     }
     hold(unique(cursors.map(x => `${x.sender}:${x.stream}`)));
-    stores.push({key:raw.key,stream:raw.stream,head:raw.head,changes:raw.changes,receipts:raw.receipts,cursors:cursors.sort((a,b) => order(`${a.sender}:${a.stream}`,`${b.sender}:${b.stream}`))});
+    const store={key:raw.key,stream:raw.stream,head:raw.head,changes:raw.changes,receipts:raw.receipts,
+      cursors:cursors.sort((a,b)=>order(`${a.sender}:${a.stream}`,`${b.sender}:${b.stream}`))};
+    const digests=streamDigests(value.machine,store);
+    hold(equal(raw.digests,digests));
+    stores.push({...store,digests});
   }
   hold(unique(stores.map(s => s.key)));
   for (const store of stores) originalChanges(history(value.machine,store));
@@ -213,7 +220,7 @@ async function runFinalSync(d:Driver,backupA:Ref):Promise<Ref> {
   hold(cleanupExit);
   const exits=[cleanupExit,verified.before,verified.after];
   hold(unique(exits.map(ref => `${ref.machine}:${ref.ref.from.run}:${ref.ref.from.action}:${ref.ref.from.slot}`)));
-  const proof:DeliveryProof={version:1,context:c,cohortChecks:[firstCohort.pin,secondCohort.pin],provisions,sync,windows,samples,status:verified.status,exits};
+  const proof:DeliveryProof={version:1,verdicts:verified.verdicts,context:c,cohortChecks:[firstCohort.pin,secondCohort.pin],provisions,sync,windows,samples,status:verified.status,exits};
   await d.check();
   const resultProof=await p.publish(d,proof), expected=Buffer.from(canonicalJson(proof));
   hold(resultProof.artifact.name==="delivery.json");
@@ -224,7 +231,7 @@ async function runFinalSync(d:Driver,backupA:Ref):Promise<Ref> {
 export async function verifyDelivery(peers:readonly MachineId[],windows:readonly SyncRow[],samples:readonly [readonly Pin[],readonly Pin[]],d:Driver):Promise<void> {
   try { await verify(peers,windows,samples,d); } catch { throw Error("delivery-held"); }
 }
-async function verify(peers:readonly MachineId[],windows:readonly SyncRow[],samples:readonly [readonly Pin[],readonly Pin[]],d:Driver,expected?:DeliveryContext):Promise<{before:Pin;after:Pin;status:Pin}> {
+async function verify(peers:readonly MachineId[],windows:readonly SyncRow[],samples:readonly [readonly Pin[],readonly Pin[]],d:Driver,expected?:DeliveryContext):Promise<{before:Pin;after:Pin;status:Pin;verdicts:DeliveryVerdict[]}> {
   const p=ports(), c=await context(p,d), machines=c.sites.map(s => s.machine);
   if (expected) hold(equal(c,expected));
   hold(sameSet(peers,machines.filter(m => m!==c.hub)));
@@ -266,25 +273,46 @@ async function verify(peers:readonly MachineId[],windows:readonly SyncRow[],samp
     const a=first.get(machine)!,b=second.get(machine)!;
     hold(b.capturedAt>latestFirst && equal(a.stores,b.stores) && equal(a.unassigned,b.unassigned));
   }
-  for (const peer of peers) {
-    const site=c.sites.find(s => s.machine===peer)!;
-    for (const reading of readings) {
-      const a=reading.get(c.hub)!,b=reading.get(peer)!;
-      const sources=new Map(a.stores.map(store => [store.key,store])), targets=new Map(b.stores.map(store => [store.key,store]));
-      const common=[...sources.keys()].filter(key => targets.has(key));
-      hold(sameSet(common,site.common));
-      for (const key of site.common) {
-        const source=sources.get(key)!, target=targets.get(key)!;
-        // A missing cursor is not evidence of a zero head.
-        const received=target.cursors.find(x => x.sender===c.hub && x.stream===source.stream);
-        const returned=source.cursors.find(x => x.sender===peer && x.stream===target.stream);
-        hold(received && received.through===source.head && returned && returned.through===target.head);
-        hold(checkDelivery(history(c.hub,source),history(peer,target)).length===0);
-      }
-    }
-  }
+  const verdicts=deliveryVerdicts(d.cut,c,first);
+  hold(equal(verdicts,deliveryVerdicts(d.cut,c,second)));
   const after=await exited(p,d,c); await freshAll(p,d,machines); await d.check();
-  return {before,after,status:status.ref};
+  return {before,after,status:status.ref,verdicts};
+}
+
+/** Only empty bilateral gap sets can authorize the next inventory and backup B. */
+function deliveryVerdicts(cut:Cut,c:DeliveryContext,reading:Map<string,StreamSample>):DeliveryVerdict[]{
+  const cutSha256=sha(canonicalJson(cut));
+  const sources=new Map(reading.get(c.hub)!.stores.map(store=>[store.key,store]));
+  function side(machine:MachineId,store:StreamSample['stores'][number],rows:DeliveryHistory):Side {
+    return {machine,stream:store.stream,head:store.head,...store.digests,originalsSha256:evidenceDigest(originalChanges(rows))};
+  }
+  return c.sites.filter(site=>site.machine!==c.hub).map(site=>{
+    const peer=site.machine,targets=new Map(reading.get(peer)!.stores.map(store=>[store.key,store]));
+    const common=[...sources.keys()].filter(key=>targets.has(key));
+    hold(sameSet(common,site.common) && common.includes('global'));
+    const stores=common.map(key=>{
+      const source=sources.get(key)!,target=targets.get(key)!;
+      const received=target.cursors.find(x=>x.sender===c.hub && x.stream===source.stream);
+      const returned=source.cursors.find(x=>x.sender===peer && x.stream===target.stream);
+      hold(received && received.through===source.head && returned && returned.through===target.head);
+      const a=history(c.hub,source),b=history(peer,target),gaps=checkDelivery(a,b);
+      hold(gaps.length===0);
+      return {key,hub:side(c.hub,source,a),peer:side(peer,target,b),gaps};
+    });
+    return {peer,cutSha256,delivered:true,stores};
+  });
+}
+
+/** Recompute from receipted bytes, not the producer's boolean. */
+export function checkDeliveryVerdicts(cut:Cut,proof:DeliveryProof,samples:readonly Buffer[]):void {
+  const reading=new Map<string,StreamSample>();
+  for(const bytes of samples){
+    const sample=parseSample(decode(bytes));
+    hold(!reading.has(sample.machine) && sample.inventory===proof.context.sites.find(s=>s.machine===sample.machine)?.inventoryDigest);
+    reading.set(sample.machine,sample);
+  }
+  hold(sameSet([...reading.keys()],Object.keys(cut.old)) && sameSet(proof.context.sites.map(s=>s.machine),Object.keys(cut.old)) &&
+    equal(proof.verdicts,deliveryVerdicts(cut,proof.context,reading)));
 }
 export async function observeStreams(site:Site,inventory:Inventory,at:At,cold:Cold,
   read:(copies:readonly string[])=>unknown,now:()=>number=Date.now):Promise<Artifact> {

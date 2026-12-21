@@ -2,7 +2,7 @@ import {prepareLedger,type PrepareBindings} from '../deploy-ledger-prepare';
 import {physicalBindings} from '../deploy-hub-bindings';
 import {artifactPath} from '../deploy-wire';
 import {syncBackup} from '../deploy-sync-process';
-import { readV14Stream } from "../deploy-v14-streams";
+import { readV14Stream,streamDigests } from "../deploy-v14-streams";
 import {helperPins} from './deploy-helper-fixture';
 import { createHash } from "node:crypto";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -92,9 +92,13 @@ function fixture() {
     if (machine===one && state.historyBad==="missing-forward") receipts.pop();
     if (machine===one && state.historyBad==="forged") receipts[0].sha256="a".repeat(64);
     const changes=machine===one && missing?[]:machine===one && state.historyBad==="skip" ? [{...change,row_key:"different"}] : [change];
-    return {version:1,machine,inventory:digests[machine],capturedAt:state.staleSecond && pass === 1 ? 159 : 160+pass,unassigned:[],
-      stores:[{key:"global",stream:machine === hub ? streamHub : machine === one ? streamOne : streamTwo,head:machine === one ? missing?0:state.headOne : 1,changes,receipts,
-        cursors:state.missing && machine === hub ? cursors.filter(c => c.sender !== one) : cursors}]};
+    const store={key:'global',stream:machine===hub?streamHub:machine===one?streamOne:streamTwo,
+      head:machine===one?(missing?0:state.headOne):1,changes,receipts,
+      cursors:state.missing && machine===hub?cursors.filter(c=>c.sender!==one):cursors};
+    const stamps=streamDigests(machine,store);
+    if(machine===one && state.historyBad==='digest')stamps.historySha256=hash('wrong');
+    return {version:1,machine,inventory:digests[machine],capturedAt:state.staleSecond && pass===1?159:160+pass,unassigned:[],
+      stores:[{...store,digests:stamps}]};
   };
   const d = {
     run:{spec:{run}},cut:{helperManifestSha256:'a'.repeat(64),helper:helperPins(machines,"a".repeat(64)),scope:"c".repeat(64),old},sites:machines,
@@ -262,7 +266,7 @@ describe("final delivery",() => {
     const f=fixture();f.state.statusBad=kind;
     await expect(withDeliveryPorts(f.ports,() => finalSync(f.d,f.backupA))).rejects.toThrow();
   });
-  it.each(["missing-return","missing-forward","forged","skip"])("blocks backup B with matching heads but %s evidence",async fault=>{
+  it.each(["missing-return","missing-forward","forged","skip","digest"])("blocks backup B with matching heads but %s evidence",async fault=>{
     const f=fixture();f.state.historyBad=fault;
     await expect(withDeliveryPorts(f.ports,()=>finalSync(f.d,f.backupA))).rejects.toThrow("delivery-held");
     expect(f.state.started).toBe(1);
@@ -396,6 +400,10 @@ it('publishes only the completed sync and its two exact journaled stream passes'
     await expect(observe()).rejects.toThrow('delivery');children.push(last);
     const sample=last.sample;last.sample=0;
     await expect(observe()).rejects.toThrow('delivery');last.sample=sample;
+    const verdict=proof.verdicts[0],cut=verdict.cutSha256;
+    verdict.cutSha256=hash('other-cut');await expect(observe()).rejects.toThrow('delivery');verdict.cutSha256=cut;
+    const digests=verdict.stores[0].peer,history=digests.historySha256;
+    digests.historySha256=hash('wrong-history');await expect(observe()).rejects.toThrow('delivery');digests.historySha256=history;
     published=await observe();
     expect(published.ref.from).toEqual({run,action:proof.sync.ref.from.action,slot:`observe-${nonce.replaceAll('-','')}`});
     const {from,artifact}=published.ref;

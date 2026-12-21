@@ -1,7 +1,21 @@
+import {createHash} from 'node:crypto';
 import { lstatSync, realpathSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
+
+export type StreamDigests={changesSha256:string;cursorsSha256:string;originsSha256:string;receiptsSha256:string;historySha256:string};
+
+/** The neutral v14 bundle may not import the successor codec or its database runtime. */
+export function streamDigests(machine:string,store:{key:unknown;stream:unknown;head:unknown;
+  changes:readonly Record<string,unknown>[];receipts:readonly Record<string,unknown>[];cursors:readonly unknown[]}):StreamDigests {
+  const digest=(value:unknown)=>createHash('sha256').update(JSON.stringify(value,(_,row)=>
+    row && typeof row==='object' && !Array.isArray(row)?Object.fromEntries(Object.keys(row).sort().map(key=>[key,row[key]])):row)).digest('hex');
+  const {key,stream,head,changes,receipts,cursors}=store;
+  const origins=changes.map(row=>[row.change_id,row.origin_machine,row.origin_stream]);
+  const hashes={changesSha256:digest(changes),cursorsSha256:digest(cursors),originsSha256:digest(origins),receiptsSha256:digest(receipts)};
+  return {...hashes,historySha256:digest({machine,key,stream,head,...hashes})};
+}
 
 function stamp(file:string) {
   const dir=lstatSync(dirname(file)), st=lstatSync(file,{bigint:true});
@@ -32,7 +46,8 @@ export function readV14Stream(file:string,machine:string):Record<string,unknown>
     const receipts=db.prepare("SELECT * FROM roam_receipts ORDER BY peer_machine,peer_stream,after_seq,batch_id LIMIT 1000001").all();
     const cursors=db.prepare("SELECT peer_machine AS sender,peer_stream AS stream,last_seq AS through FROM roam_cursors ORDER BY peer_machine,peer_stream LIMIT 20001").all();
     if (changes.length>1000000 || receipts.length>1000000 || cursors.length>20000) throw Error("delivery-limit");
-    return {key,stream,head:changes.at(-1)?.seq ?? 0,changes,receipts,cursors};
+    const store={key,stream,head:changes.at(-1)?.seq ?? 0,changes,receipts,cursors};
+    return {...store,digests:streamDigests(machine,store)};
   } finally {
     db.close();
     if (stamp(file)!==before) throw Error("delivery-copy-changed");

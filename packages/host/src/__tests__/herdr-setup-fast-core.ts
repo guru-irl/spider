@@ -14,7 +14,7 @@ type Reply = { result?: unknown; raw?: string; bytesBase64?: string; stderr?: un
 // Keep the real fake-core daemons, routing, filesystem and clients. Only the
 // per-request fake hc CLI process is replaced; streaming and special transport
 // options continue through the production process transport.
-export function installFastCoreTransport(h: HerdrHarness): () => void {
+export function installFastCoreTransport(h: HerdrHarness, fixture: { boundedBinary?: string } = {}): () => void {
   const original = transport.invokeCli;
   const spy = vi.spyOn(transport, 'invokeCli').mockImplementation(async (binary, argv, env, maxBytes, input, options = {}) => {
     const root = env.HERDR_FAKE_ROOT;
@@ -22,13 +22,17 @@ export function installFastCoreTransport(h: HerdrHarness): () => void {
       ? join(env.XDG_STATE_HOME, 'herdr-core', env.HC_SESSION, `${env.HC_SESSION}.sock`) : undefined);
     const supported = ['server', 'machine', 'ls', 'get', 'run', 'file', 'read', 'kill', 'rm', 'label', 'keep'].includes(argv[0]);
     const namedRun = argv[0] === 'run' && argv.some(arg => arg === '--name' || arg.startsWith('--name='));
-    if (binary !== h.hcBinary || env.HERDR_TEST_ROOT !== h.root || ![h.directories.local, h.directories.remote].includes(root ?? '') ||
+    const bounded = binary === fixture.boundedBinary && options.timeoutMs === 1000 && options.signal !== undefined &&
+      (argv[0] === 'machine' && argv[1] === 'ls' || ['get', 'rm'].includes(argv[0]) || argv[0] === 'file' && argv[1] === 'write');
+    if ((!bounded && binary !== h.hcBinary) || env.HERDR_TEST_ROOT !== h.root || ![h.directories.local, h.directories.remote].includes(root ?? '') ||
       ![h.localSocket, h.remoteSocket].includes(socket ?? '') || !supported || namedRun ||
-      argv[0] === 'server' && ['start', 'stop'].includes(argv[1]) || input !== undefined ||
-      options.raw || options.signal || options.timeoutMs !== undefined || options.processObserver || options.strictInput) {
+      argv[0] === 'server' && ['start', 'stop'].includes(argv[1]) || !bounded && (input !== undefined || options.signal || options.timeoutMs !== undefined) ||
+      options.raw || options.processObserver || options.strictInput || options.onStdinHandoff) {
       return original(binary, argv, env, maxBytes, input, options);
     }
 
+    if (options.signal?.aborted) throw new HerdrError('cli-aborted', 'CLI request aborted');
+    if (bounded) appendFileSync(`${binary}.jsonl`, JSON.stringify({ argv }) + '\n');
     appendFileSync(join(root!, 'calls.jsonl'), JSON.stringify({ argv, pid: process.pid, parentPid: process.ppid,
       env: Object.fromEntries(Object.entries(env).filter(([key]) => key.startsWith('HC_') || ['PI_SUBAGENT_CHILD', 'PI_SUBAGENT_RUN_ID'].includes(key))) }) + '\n');
     const limit = maxBytes ?? cliReplyByteLimit(argv);
@@ -36,11 +40,15 @@ export function installFastCoreTransport(h: HerdrHarness): () => void {
       const client = connect(socket!); let pending = Buffer.alloc(0), done = false;
       const finish = (error?: Error, value?: Reply) => {
         if (done) return;
-        done = true; clearTimeout(deadline); client.destroy();
+        done = true; clearTimeout(deadline); options.signal?.removeEventListener('abort', aborted); client.destroy();
         if (error) reject(error); else resolve(value!);
       };
-      const deadline = setTimeout(() => finish(new HerdrError('cli-timeout', 'CLI request exceeded 15000 ms', { timeoutMs: 15000 })), 15000);
-      client.once('connect', () => client.write(JSON.stringify({ argv, env, input: '' }) + '\n'));
+      const timeoutMs = options.timeoutMs ?? 15000;
+      const aborted = () => finish(new HerdrError('cli-aborted', 'CLI request aborted', { timeoutMs }));
+      const deadline = setTimeout(() => finish(new HerdrError('cli-timeout', `CLI request exceeded ${timeoutMs} ms`, { timeoutMs })), timeoutMs);
+      options.signal?.addEventListener('abort', aborted, { once: true });
+      if (options.signal?.aborted) aborted();
+      client.once('connect', () => client.write(JSON.stringify({ argv, env, input: input?.toString('base64') ?? '' }) + '\n'));
       client.once('error', error => finish(new HerdrError('server_stopped', error.message, { exitCode: 3, signal: null })));
       client.once('end', () => finish(new HerdrError('invalid-reply', 'Expected valid UTF-8 JSON')));
       client.on('data', bytes => {

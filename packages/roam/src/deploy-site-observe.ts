@@ -111,7 +111,7 @@ export function siteObservations(record:RetainedSite,site:Site,basis:PreStopScop
       const wrapper=publishSitePin(site,at,'wrapper.mjs',actual.bytes).ref;
       const owners=prior.roster.sessions.map(saved=>({saved,transcript:transcript(saved),stopped:prior.stopped.includes(saved.home.sessionId),recovered:null}));
       return publishSitePin(site,at,'arm.json',encode({...base,approval,core:sources.route.coreId,at:{run,action:hub.intent.action,slot:'act'},plan:state.progress.plan,
-        shim,wrapper:{wrapper,wrapperSha256:actual.sha256,originalShimSha256:shim.sha256},capability,journal,permit,completed:null,clean:true,armed:actual.sha256,
+        shim,wrapper:{wrapper,wrapperSha256:actual.sha256,originalShimSha256:shim.sha256},capability,journal,permit,completed:null,clean:state.progress.plan!==null,armed:actual.sha256,
         services,admission:mode,owners}));
     }
     if(op.step==='restart'){

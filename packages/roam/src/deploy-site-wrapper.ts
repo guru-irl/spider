@@ -1,11 +1,10 @@
 import {createHash,randomUUID} from 'node:crypto';
-import {closeSync,constants,fsyncSync,openSync,renameSync,writeFileSync} from 'node:fs';
+import {closeSync,constants,fsyncSync,lstatSync,openSync,renameSync,writeFileSync} from 'node:fs';
 import {dirname,join} from 'node:path';
 import {captureLegacyShim,observeLegacyFence} from './deploy-legacy-shim';
 import {canonicalJson,strictFleetJson,type Site,type Stage} from './deploy-wire';
 import {readAdmission} from './deploy-admission';
 import type {LegacyBinding} from './deploy-site-legacy-wrapper';
-import {privateBytes} from './fleet-observe';
 import {installedBytes} from './deploy-site-physical';
 
 const hash=(bytes:Buffer)=>createHash('sha256').update(bytes).digest('hex');
@@ -46,14 +45,25 @@ export async function installGuardedWrapper(site:Site,grant:WrapperGrant,path:st
   }
   await guard();
   const bytes=Buffer.from(canonicalJson(binding));
+  // Extensions directories can be public-readable. The binding itself must
+  // remain private and attached to the checked directory throughout readback.
+  const parent=lstatSync(dir);
+  function matchesBinding(){
+    const before=lstatSync(sidecar,{bigint:true}), actual=installedBytes(sidecar,4*1024*1024);
+    const after=lstatSync(sidecar,{bigint:true}), current=lstatSync(dir);
+    return parent.isDirectory() && parent.uid===process.getuid?.() && !(parent.mode&0o022) &&
+      current.dev===parent.dev && current.ino===parent.ino && current.mode===parent.mode && current.uid===parent.uid &&
+      before.uid===BigInt(process.getuid!()) && (before.mode&0o7777n)===0o600n && before.nlink===1n &&
+      after.dev===before.dev && after.ino===before.ino && after.ctimeNs===before.ctimeNs && actual.equals(bytes);
+  }
   writeFileSync(sidecar,bytes,{flag:'wx',mode:0o600,flush:true});
   writeFileSync(temp,wrapper.bytes,{flag:'wx',mode:0o600,flush:true});
   sync(dir);
   await guard();
-  if(!privateBytes(sidecar,4*1024*1024).equals(bytes) || captureLegacyShim(temp).sha256!==expected) throw Error('legacy-wrapper-mismatch');
+  if(!matchesBinding() || captureLegacyShim(temp).sha256!==expected) throw Error('legacy-wrapper-mismatch');
   renameSync(temp,path);
   sync(dir);
   const installed=captureLegacyShim(path);
-  if(installed.sha256!==expected || !privateBytes(sidecar,4*1024*1024).equals(bytes)) throw Error('legacy-wrapper-readback');
+  if(installed.sha256!==expected || !matchesBinding()) throw Error('legacy-wrapper-readback');
   return {wrapper:installed.sha256,binding:hash(bytes),run:binding.run,generation:binding.generation};
 }

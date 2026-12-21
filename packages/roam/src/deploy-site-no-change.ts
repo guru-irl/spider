@@ -49,7 +49,7 @@ export function noChangeHandler(ports:(site:Site,run:string)=>MigrationPorts){
     return withDeployAdmission(site.root,async()=>{
       await admission();await owners();
       const jobs=await createManagerJobs(createDeployManagerPorts(site)).observeJobs(site.root);
-      requireSite(jobs.length>0 && jobs.length===snapshot.jobs.length && snapshot.jobs.every(j=>j.active &&
+      requireSite(jobs.length>0 && jobs.length===snapshot.jobs.length && snapshot.jobs.every(j=>
         jobs.filter(current=>canonicalJson(current)===canonicalJson(j)).length===1),'no-change-services');
       requireSite(captureLegacyShim(snapshot.loader).sha256===snapshot.loaderSha256,'no-change-loader');
       await record.current();await owners();await admission();

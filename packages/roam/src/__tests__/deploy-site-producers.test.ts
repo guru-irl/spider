@@ -497,3 +497,15 @@ test('site policy binds each unique owner probe and its bounded retry budget',()
       {extra:true},...[{path:'relative'},{path:'/opt/../probe'},{sha256:'bad'},{argv:['bad\0arg']},{argv:[1]},{shell:true}].map(v=>({command:{...command,...v}}))]
     .map(change=>[{...probe,...change}])])expect(()=>parseDeployPolicy(policy(bad))).toThrow(/reserve-invalid|invalid-input/);
 });
+
+test('shares the 120 second probe and stop budget across all approved launches',()=>{
+  const command={path:'/opt/bin/idle',argv:[],sha256:'a'.repeat(64)};
+  const probe={session:machine,command,timeoutMs:30000,deferMs:20000,maxDefers:1};
+  const other='00000000-0000-4000-8000-000000000003';
+  const launches=[machine,other].map(session=>({session,router:false,sha256:command.sha256}));
+  const check=(quiesce:unknown)=>parseDeployPolicy(bytes({v:2,machines:{[machine]:{...section,launches,quiesce}}}));
+  // Two 15s exit waits plus 10s for fencing/readback leave 80s for all probes.
+  expect(check([probe]).machines[machine].quiesce).toEqual([probe]);
+  expect(()=>check([{...probe,deferMs:20001}])).toThrow('reserve-invalid');
+  expect(()=>check([probe,{...probe,session:other,maxDefers:0}])).toThrow('reserve-invalid');
+});

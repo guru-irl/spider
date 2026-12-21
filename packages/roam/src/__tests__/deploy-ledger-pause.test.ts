@@ -939,7 +939,7 @@ it.each([
   ['missing','exit 0',0,'owner-quiesce-unverified'],
   ['timeout','while :; do :; done',null,'owner-quiesce-unverified'],
   ['unknown exit','exit 2',1,'owner-quiesce-unverified'],
-  ['output overflow','while :; do echo 1234567890; done',1,'owner-quiesce-unverified'],
+  ['output overflow','head -c 65537 /dev/zero; exit 0',1,'owner-quiesce-unverified'],
 ] as const)('owner quiesce: %s',async (kind,body,count,reason)=>{
   const f=fleet(),n=f.nodes[0],local=n.ports.local!;
   if(kind==='still busy')legacyOwner(n);
@@ -969,12 +969,13 @@ ${body}
 });
 
 
-it.each(['busy','unverified','missing revocation','started step'])('owner quiesce authorizes pre-write restore only after verified refusal: %s',async kind=>{
+it.each(['busy','unverified','no time','missing revocation','started step'])('owner quiesce authorizes pre-write restore only after verified refusal: %s',async kind=>{
   const x=await applyFleet(),site=x.one.site,root=site.runDir;
   Object.assign(site,{root,runDir:join(root,'roam/deploy/runs')});
   await x.pauseSite();const q=x.stop(0);x.prepareRealIntent(q,true);
   const local=x.ports.local!,authorize=local.authorize,script='#!/bin/sh\nexit 75\n',file=join(root,'probe');
   if(kind!=='unverified')writeFileSync(file,script,{mode:0o700});
+  if(kind==='no time'){x.one.clock.advance(100000);x.two.clock.advance(100000);}
   const probe={session:q.session!,command:{path:file,argv:[],sha256:digest(script)},timeoutMs:3000,deferMs:20,maxDefers:0};
   local.authorize=async(...args)=>({...await authorize(...args),quiesce:[probe]});
   local.revoke=async()=>{
@@ -985,7 +986,11 @@ it.each(['busy','unverified','missing revocation','started step'])('owner quiesc
   const args=jobArgv('/node','/entry',q,root,'act').slice(4);
   const code=await x.withRecord(()=>runDeployJob(site,args,Buffer.alloc(0),{out(){},err(){}},new Map([['stop',x.bind().stop]])));
   expect(x.f.signals).toEqual([]);
-  const confirmed=kind==='busy'||kind==='unverified';
+  const confirmed=kind==='busy'||kind==='unverified'||kind==='no time';
+  if(kind==='no time'){
+    expect(existsSync(artifactPath(site,run,q.action,'act','step-0.json'))).toBe(false);
+    expect(JSON.parse(readFileSync(artifactPath(site,run,q.action,'act','owner-quiesce.json'),'utf8')).attempts).toEqual([]);
+  }
   expect(code).toBe(confirmed?jobExit.failed:jobExit.unknown);
   const receipt=parseReceipt(readFileSync(artifactPath(site,run,q.action,'act','receipt.json')));
   expect(receipt.outcome).toBe(confirmed?'failed':'unknown');
@@ -993,4 +998,52 @@ it.each(['busy','unverified','missing revocation','started step'])('owner quiesc
     x.journal.add({kind:'failed',step:'stop',target:site.machine,session:q.session,action:q.action,reason:'explicit-failure'});
     expect(applyRestoreSettled(replayMigration(x.journal.log,x.spec,x.policy))).toBe(true);
   }
+});
+
+it.each(['before','idle','after idle','defer','revoked during defer'] as const)('checks the remaining stop budget and permit %s',async phase=>{
+  const f=fleet(),n=f.nodes[0],local=n.ports.local!,authorize=local.authorize;
+  const path=join(n.site.agentDir,'budget'),calls=path+'.calls';
+  const script=`#!/bin/sh
+if [ -f "$1" ]; then echo retry >> "$1";exit 0;fi
+echo first > "$1"
+exit ${phase.includes('defer')?75:0}
+`;
+  writeFileSync(path,script,{mode:0o700});
+  const probe={session:n.stop.session!,command:{path,argv:[calls],sha256:digest(script)},timeoutMs:1000,deferMs:10000,maxDefers:1};
+  local.authorize=async(...args)=>{
+    const b=await authorize(...args),io=b.process;
+    return {...b,quiesce:[probe],async cohort(){
+      if(phase==='after idle' && existsSync(calls))n.state.guarded=false;
+      await b.cohort();
+    },process:{...io,
+      now:()=>io.now()+(phase==='idle' && existsSync(calls)?120000:0),
+      async wait(ms){await io.wait(ms);if(ms===probe.deferMs && phase==='revoked during defer')n.state.guarded=false;},
+    }};
+  };
+  await n.pause();
+  if(phase==='before')n.clock.advance(100000);
+  if(phase==='defer')n.clock.advance(90000);
+  const reason=phase==='defer'?'owner-busy':'owner-quiesce-unverified';
+  await expect(n.halt()).rejects.toThrow(reason);
+  expect(f.intents).toEqual([]);expect(f.signalKinds).toEqual([]);
+  expect(existsSync(calls)?readFileSync(calls,'utf8'):'').toBe(phase==='before'?'':'first\n');
+  expect(JSON.parse(readFileSync(join(n.slot(n.stop,'act'),'owner-quiesce.json'),'utf8')).outcome).toBe(reason);
+});
+
+it.each(['timeout','leader exit','inherited pipes'] as const)('reaps the entire quiesce probe group on %s',async phase=>{
+  const f=fleet(),n=f.nodes[0],local=n.ports.local!,authorize=local.authorize;
+  const path=join(n.site.agentDir,'group'),ids=path+'.ids';
+  const script=`#!/bin/sh
+sleep 3 ${phase==='inherited pipes'?'':'>/dev/null 2>&1'} &
+echo "$$ $!" > "$1"
+${phase==='timeout'?'while :; do :; done':'exit 0'}
+`;
+  writeFileSync(path,script,{mode:0o700});
+  const probe={session:n.stop.session!,command:{path,argv:[ids],sha256:digest(script)},timeoutMs:500,deferMs:1,maxDefers:0};
+  local.authorize=async(...args)=>({...await authorize(...args),quiesce:[probe]});
+  await n.pause();await expect(n.halt()).rejects.toThrow('owner-quiesce-unverified');
+  const [group,child]=readFileSync(ids,'utf8').trim().split(' ').map(Number);
+  expect(group).toBeGreaterThan(1);expect(child).toBeGreaterThan(1);
+  for(const pid of [-group,child])expect(()=>process.kill(pid,0)).toThrow(expect.objectContaining({code:'ESRCH'}));
+  expect(f.intents).toEqual([]);expect(f.signals).toEqual([]);
 });

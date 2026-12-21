@@ -1,52 +1,62 @@
-import { afterAll, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, expect, it, vi } from 'vitest';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { createHostSessionFixture } from './fixtures/pi-events';
 import { accentFixtureTheme } from './fixtures/accent-theme';
-import { SessionManager } from '@earendil-works/pi-coding-agent';
+import { SessionManager, type ExtensionAPI } from '@earendil-works/pi-coding-agent';
+import type { AdmissionGate, AdmissionPorts } from '../roam/admission';
+import { claimIdLock } from '@spider/herdr/sessions/id-lock';
+import { paths } from '@spider/db-core';
+import type { IntercomBrokerPort } from '@spider/intercom';
 
 const scratch = resolve('.spider/scratch/i');
 mkdirSync(scratch, { recursive: true });
 const root = mkdtempSync(join(scratch, 'admission-'));
-const previousAgent = process.env.PI_CODING_AGENT_DIR;
+const previousAgent = process.env.PI_CODING_AGENT_DIR, previousRoot = paths.globalRoot;
 process.env.PI_CODING_AGENT_DIR = root;
+paths.globalRoot = root;
 const admission = await import('../roam/admission');
 const { default: spiderExtension } = await import('../extension');
 const { IntercomClient } = await import('../../../intercom/src/broker/client');
+const intercomApi = await import('@spider/intercom');
+const { deployEnrolled } = await import('@spider/roam/deploy-admission');
 let broker: ChildProcess | undefined;
 
-afterAll(async () => {
-  vi.restoreAllMocks(); vi.unstubAllEnvs();
-  if (broker && broker.exitCode === null) { const exited = once(broker, 'exit'); broker.kill(); await exited; }
-  if (previousAgent === undefined) delete process.env.PI_CODING_AGENT_DIR;
-  else process.env.PI_CODING_AGENT_DIR = previousAgent;
-  rmSync(root, { recursive: true, force: true });
-}, 5000);
-
-it('blocked admission gates intercom calls but never acknowledges a dropped inbound message as injected', async () => {
-  vi.stubEnv('PI_SUBAGENT_CHILD', '0');
-  const sessionManager = SessionManager.create(root, join(root, 'sessions'));
-  sessionManager.appendMessage({ role: 'user', content: 'prior conversation', timestamp: 0 });
-  const sessionId = sessionManager.getSessionId(), sessionFile = sessionManager.getSessionFile()!;
-  vi.spyOn(admission, 'createAdmissionPorts').mockReturnValue({
-    expectedEpoch: null,
-    knownParticipant: () => true,
-    warnOnce() {}, setContext() {},
-    localMachine: async () => 'local.invalid',
-    lock: async () => async () => {},
-    load: async () => ({ home: { sessionId, machineId: 'other.invalid', epoch: 1, moveId: null, updatedAt: 1 },
-      states: [{ sessionId, epoch: 1, state: 'retired', moveId: null, freezeSeq: null }],
-      origin: 'other.invalid', participating: true, captureSafe: true, unfinishedFreeze: false, initialConflict: false }),
-  });
+beforeAll(async () => {
   broker = spawn(process.execPath, [resolve('dist/intercom/broker.mjs')], { env: process.env, stdio: ['ignore', 'pipe', 'pipe'] });
   await new Promise<void>((ready, reject) => {
     const timer = setTimeout(() => reject(new Error('Fixture broker did not start')), 3000);
     broker!.once('exit', code => { clearTimeout(timer); reject(new Error(`Fixture broker exited ${code}`)); });
     broker!.stdout!.on('data', chunk => { if (String(chunk).includes('Intercom broker started')) { clearTimeout(timer); ready(); } });
   });
-  const fixture = createHostSessionFixture({ cwd: root, sessionId, sessionName: 'blocked-target', sessionManager });
+});
+afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); });
+
+afterAll(async () => {
+  vi.restoreAllMocks(); vi.unstubAllEnvs();
+  if (broker && broker.exitCode === null) { const exited = once(broker, 'exit'); broker.kill(); await exited; }
+  if (previousAgent === undefined) delete process.env.PI_CODING_AGENT_DIR;
+  else process.env.PI_CODING_AGENT_DIR = previousAgent;
+  paths.globalRoot = previousRoot;
+  rmSync(root, { recursive: true, force: true });
+}, 5000);
+
+it('an admitted session never acknowledges a dropped inbound message as injected', async () => {
+  vi.stubEnv('PI_SUBAGENT_CHILD', '0');
+  const sessionManager = SessionManager.create(root, join(root, 'sessions'));
+  sessionManager.appendMessage({ role: 'user', content: 'prior conversation', timestamp: 0 });
+  const sessionId = sessionManager.getSessionId(), sessionFile = sessionManager.getSessionFile()!;
+  vi.spyOn(admission, 'createAdmissionPorts').mockReturnValue({
+    expectedEpoch: null,
+    knownParticipant: () => false,
+    warnOnce() {}, setContext() {},
+    localMachine: async () => 'local.invalid',
+    lock: async () => async () => {},
+    load: async () => ({ home: null, states: [], origin: null, participating: false, captureSafe: true, unfinishedFreeze: false, initialConflict: false }),
+  });
+  const fixture = createHostSessionFixture({ cwd: root, sessionId, sessionName: 'admitted-target', sessionManager });
   const { pi, ctx, hooks, sent } = fixture;
   Object.assign(ctx.ui, { theme: accentFixtureTheme() });
   const sender = new IntercomClient();
@@ -54,7 +64,7 @@ it('blocked admission gates intercom calls but never acknowledges a dropped inbo
     spiderExtension(pi as never);
     for (const handler of hooks.get('session_start') ?? []) await handler({ reason: 'startup' }, ctx);
     const gateResults = await Promise.all((hooks.get('tool_call') ?? []).map(handler => handler({ toolName: 'intercom', input: { action: 'list' } }, ctx)));
-    expect(gateResults).toContainEqual(expect.objectContaining({ block: true }));
+    expect(gateResults).not.toContainEqual(expect.objectContaining({ block: true }));
     const now = Date.now();
     await sender.connect({ cwd: root, name: 'sender', model: 'fixture', pid: process.pid, startedAt: now, lastActivity: now }, 'sender');
     await vi.waitFor(async () => expect((await sender.listSessions()).map(session => session.id)).toContain(sessionId), { timeout: 3000, interval: 20 });
@@ -82,5 +92,83 @@ it('blocked admission gates intercom calls but never acknowledges a dropped inbo
   } finally {
     await sender.disconnect();
     for (const handler of hooks.get('session_shutdown') ?? []) await handler({ reason: 'quit' }, ctx);
+  }
+}, 5000);
+
+it.each([
+  ['duplicate', 'startup'], ['duplicate', 'broker'], ['duplicate', 'delivery'],
+  ['frozen', 'startup'], ['frozen', 'broker'], ['frozen', 'delivery'],
+] as const)('blocks %s session intercom %s without deploy enrollment', async (refusal, operation) => {
+  vi.stubEnv('PI_SUBAGENT_CHILD', '0');
+  expect(deployEnrolled(root)).toBe(false);
+  const sessionManager = SessionManager.create(root, join(root, 'sessions'));
+  sessionManager.appendMessage({ role: 'user', content: 'owned transcript', timestamp: 0 });
+  const sessionId = sessionManager.getSessionId(), sessionFile = sessionManager.getSessionFile()!;
+  const baseline = readFileSync(sessionFile, 'utf8');
+  const lockRoot = join(root, `id-lock-${sessionId}`);
+  const probe = async () => ({ kind: 'live' as const, startIdentity: 'owner' });
+  const ownerLock = refusal === 'duplicate'
+    ? await claimIdLock(lockRoot, sessionId, { pid: 101, startIdentity: 'owner' }, probe, { bootId: async () => 'fixture-boot' }) : undefined;
+  const ports: AdmissionPorts = {
+    expectedEpoch: null, knownParticipant: () => refusal === 'frozen', warnOnce() {}, setContext() {},
+    localMachine: async () => 'origin.invalid', lock: async () => async () => {},
+    ...(ownerLock ? { lockSessionId: async (id: string) => {
+      const lock = await claimIdLock(lockRoot, id, { pid: 102, startIdentity: 'contender' }, probe, { bootId: async () => 'fixture-boot' });
+      return () => lock.release();
+    } } : {}),
+    load: async () => refusal === 'frozen'
+      ? { home: { sessionId, machineId: 'origin.invalid', epoch: 3, moveId: null, updatedAt: 1 },
+        states: [{ sessionId, epoch: 3, state: 'frozen', moveId: 'move-1', freezeSeq: 1 }],
+        origin: 'origin.invalid', participating: true, captureSafe: true, unfinishedFreeze: true, initialConflict: false }
+      : { home: null, states: [], origin: null, participating: false, captureSafe: true, unfinishedFreeze: false, initialConflict: false },
+  };
+  vi.spyOn(admission, 'createAdmissionPorts').mockReturnValue(ports);
+  const realAdmission = admission.registerAdmission;
+  let gate: AdmissionGate | undefined, mailbox: ExtensionAPI | undefined, connect: IntercomBrokerPort | undefined, starts = 0;
+  vi.spyOn(admission, 'registerAdmission').mockImplementation((...args) => { gate = realAdmission(...args); return gate; });
+  const realIntercom = intercomApi.registerIntercomOnce;
+  vi.spyOn(intercomApi, 'registerIntercomOnce').mockImplementation((api, port, v0, warning, accent, history) => {
+    mailbox = api; connect = port;
+    const observed = new Proxy(api, { get(target, key, receiver) {
+      if (key === 'on') return (name: string, handler: (...args: any[]) => unknown) => (target.on as any)(name, (...args: any[]) => {
+        if (name === 'session_start') starts++;
+        return handler(...args);
+      });
+      return Reflect.get(target, key, receiver);
+    } });
+    return realIntercom(observed, port, v0, warning, accent, history);
+  });
+  const fixture = createHostSessionFixture({ cwd: root, sessionId, sessionName: 'refused', sessionManager });
+  Object.assign(fixture.ctx.ui, { theme: accentFixtureTheme() });
+  const owner = new IntercomClient(), sender = new IntercomClient(), duplicate = new IntercomClient();
+  try {
+    await spiderExtension(fixture.pi as never);
+    for (const handler of fixture.hooks.get('session_start') ?? []) await handler({ reason: 'startup' }, fixture.ctx);
+    expect(gate?.inspect().kind).toBe(refusal === 'duplicate' ? 'blocked' : 'control-only');
+    expect(gate?.inspect().blockers[0]?.detail).toContain(refusal === 'duplicate' ? 'Cannot lock this session' : 'frozen for a move');
+    expect(mailbox).toBeDefined(); expect(connect).toBeDefined();
+    if (operation === 'startup') {
+      expect(starts).toBe(0);
+    } else if (operation === 'broker') {
+      const now = Date.now(), info = { cwd: root, model: 'fixture', pid: process.pid, startedAt: now, lastActivity: now };
+      await owner.connect({ ...info, name: 'owner' }, sessionId);
+      await sender.connect({ ...info, name: 'sender' }, `sender-${sessionId}`);
+      const denied = await connect!(async () => { await duplicate.connect({ ...info, name: 'refused' }, sessionId); }).then(() => false, () => true);
+      expect(denied).toBe(true);
+      expect((await sender.listSessions()).find(row => row.id === sessionId)?.name).toBe('owner');
+      const delivered = once(owner, 'message');
+      expect((await sender.send(sessionId, { messageId: 'owned-mail', text: 'for the owner' })).delivered).toBe(true);
+      const [, message] = await delivered;
+      expect(message.id).toBe('owned-mail');
+    } else {
+      expect(() => mailbox!.sendMessage({ customType: 'intercom_message', content: 'refused mail', display: true }, { triggerTurn: true }))
+        .toThrow(admission.AdmissionClosedError);
+      expect(fixture.sent).toEqual([]);
+    }
+    expect(readFileSync(sessionFile, 'utf8')).toBe(baseline);
+  } finally {
+    await Promise.all([owner.disconnect(), sender.disconnect(), duplicate.disconnect()]);
+    for (const handler of fixture.hooks.get('session_shutdown') ?? []) await handler({ reason: 'quit' }, fixture.ctx);
+    await ownerLock?.release();
   }
 }, 5000);

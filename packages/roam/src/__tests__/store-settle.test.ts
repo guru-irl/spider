@@ -42,6 +42,35 @@ it("refuses output below a writable ancestor before reserving a file",()=>{
   expect(existsSync(file)).toBe(false);
 });
 
+it.skipIf(process.platform !== "darwin" && process.platform !== "linux")("reserves output in the opened directory even if its path is replaced", () => {
+  const path = fixture(), root = dirname(path), dir = join(root, "out"), moved = join(root, "original"), input = join(root, "paths.txt"), output = join(dir, "plan.json");
+  mkdirSync(dir, { mode: 0o700 });
+  writeFileSync(input, `${path}\n`, { mode: 0o600 });
+  leftover(path);
+  const open = fs.openSync, fstat = fs.fstatSync;
+  let directoryFd = -1, swapped = false;
+  const openSpy = vi.spyOn(fs, "openSync").mockImplementation(((file: fs.PathLike, ...args: unknown[]) => {
+    const fd = Reflect.apply(open, fs, [file, ...args]);
+    if (file === dir) directoryFd = fd;
+    return fd;
+  }) as typeof fs.openSync);
+  const statSpy = vi.spyOn(fs, "fstatSync").mockImplementation(((fd: number, ...args: unknown[]) => {
+    const result = Reflect.apply(fstat, fs, [fd, ...args]);
+    if (fd === directoryFd && !swapped) {
+      swapped = true;
+      renameSync(dir, moved);
+      mkdirSync(dir, { mode: 0o700 });
+    }
+    return result;
+  }) as typeof fs.fstatSync);
+  syncBuiltinESMExports();
+  onTestFinished(() => { openSpy.mockRestore(); statSpy.mockRestore(); syncBuiltinESMExports(); });
+  expect(runSettleCli(["--paths-file", input, "--out", output], { out() {}, err() {} }, noHolders)).toBe(1);
+  expect(swapped).toBe(true);
+  expect(existsSync(output)).toBe(false);
+  expect(readFileSync(join(moved, "plan.json"), "utf8")).toBe("");
+});
+
 it("loads the standalone source with native TypeScript stripping", () => {
   const url = pathToFileURL(join(process.cwd(), "packages/roam/src/store-settle.ts")).href;
   const output = execFileSync(process.execPath, ["--no-warnings", "--input-type=module", "-e", `const m = await import(${JSON.stringify(url)}); process.stdout.write(typeof m.runSettleCli);`], { encoding: "utf8" });

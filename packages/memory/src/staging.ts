@@ -136,6 +136,10 @@ export class PeerMemoryApprovalError extends Error {
 }
 
 export function approvePending(db: Db, scope: MemoryScope, uuid: string, requester: MemoryApprovalRequester = "agent"): MemoryRecord | null {
+  // Avoid a write transaction on the empty query-only schema for a missing entry.
+  const candidate = getMemory(db, scope, uuid);
+  if (!candidate || candidate.status !== "staged") return null;
+  db.openForWrite?.();
   // Hold the write lock across the status and origin reads, cap check and activation.
   return db.raw.transaction(() => {
     const rec = getMemory(db, scope, uuid);
@@ -152,6 +156,8 @@ export function approvePending(db: Db, scope: MemoryScope, uuid: string, request
 }
 
 export function rejectPending(db: Db, scope: MemoryScope, uuid: string): void {
+  if (!getMemory(db, scope, uuid)) return;
+  db.openForWrite?.();
   setStatus(db, scope, uuid, "rejected");
 }
 
@@ -170,6 +176,7 @@ export function rejectPending(db: Db, scope: MemoryScope, uuid: string): void {
 export function forgetMemory(db: Db, scope: MemoryScope, uuid: string): MemoryRecord | null {
   const existing = getMemory(db, scope, uuid);
   if (!existing) return null;
+  db.openForWrite?.();
   removeMemory(db, scope, uuid);
   return getMemory(db, scope, uuid);
 }

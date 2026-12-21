@@ -10,7 +10,7 @@ import { dirname, join } from "node:path";
 import { validateToolArguments, type ToolCall } from "@earendil-works/pi-ai";
 import { afterAll, expect, it, onTestFinished, vi } from "vitest";
 import {
-  bindSession, openDb, openDbReadOnly, openGlobal, paths, SCHEMA_VERSION,
+  bindSession, openDb, openDbReadOnly, openGlobal, paths,
   resolveProjectReadOnlyIn, setGlobalDbPathForTests, type Db,
 } from "@spider/db-core";
 import { scratchDbPath } from "@spider/db-core/testutil";
@@ -126,11 +126,7 @@ it("resolves separate registered workers across native bindings only while admit
     workers.push(result);
     const project = resolveProjectReadOnlyIn(globalDb, dir, sessionId);
     expect(project.realPath).toBe(dir);
-    const db = openDbReadOnly(project.dbPath)!;
-    try {
-      expect(db.pragma("user_version")).toBe(SCHEMA_VERSION);
-      expect(db.prepare("SELECT id FROM sessions WHERE id=?").get(sessionId)).toEqual({ id: sessionId });
-    } finally { db.close(); }
+    expect(openDbReadOnly(project.dbPath)).toBeUndefined();
     return result;
   };
   const first = worker(cwd);

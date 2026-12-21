@@ -69,6 +69,8 @@ function assertFixtureIsolation(dir: string): void {
   assertPreflightIsolation(dir, scratch);
   const probe = buildActionCtx({} as never, { action: "control", cwd: dir } as never, "s-isolation-probe", dir);
   probeHandles.push(probe.db, probe.repoDb, probe.globalDb);
+  probe.db.openForWrite?.();
+  probe.repoDb.openForWrite?.();
   assertPostOpenIsolation(probe, EXPECTED, { requireRepoKey: true });
 }
 
@@ -100,6 +102,8 @@ function gitInitScratch(): void {
 function assertPreActionIsolation(args: SpiderArgs, sessionId: string, ctxCwd?: string): void {
   const probe = buildActionCtx({} as never, args, sessionId, ctxCwd);
   probeHandles.push(probe.db, probe.repoDb, probe.globalDb);
+  probe.db.openForWrite?.();
+  probe.repoDb.openForWrite?.();
   assertPostOpenIsolation(probe, EXPECTED, { requireRepoKey: true });
 }
 
@@ -722,6 +726,8 @@ describe("spider extension entry", () => {
     // and the actual on-disk file of all three SQLite handles (I1: this site already
     // holds a real ActionCtx, so the post-open guard costs zero extra DB opens/probes).
     probeHandles.push(ctx.db, ctx.repoDb, ctx.globalDb);
+    ctx.db.openForWrite?.();
+    ctx.repoDb.openForWrite?.();
     assertPostOpenIsolation(ctx, EXPECTED, { requireRepoKey: true });
     expect(typeof ctx.models.catalog).toBe("function");
     expect(typeof ctx.models.pick).toBe("function");
@@ -749,10 +755,14 @@ describe("spider extension entry", () => {
     const pi = fakePi(); spiderExtension(withPiEvents(pi as never), hostUnitPorts);
     const c1 = buildActionCtx(pi as never, { action: "recall", cwd: dirA }, "s", dirB);
     probeHandles.push(c1.db, c1.repoDb, c1.globalDb);
+    c1.db.openForWrite?.();
+    c1.repoDb.openForWrite?.();
     assertPostOpenIsolation(c1, EXPECTED, { requireRepoKey: true });
     expect(c1.cwd).toBe(dirA);
     const c2 = buildActionCtx(pi as never, { action: "recall" }, "s", dirB);
     probeHandles.push(c2.db, c2.repoDb, c2.globalDb);
+    c2.db.openForWrite?.();
+    c2.repoDb.openForWrite?.();
     assertPostOpenIsolation(c2, EXPECTED, { requireRepoKey: true });
     expect(c2.cwd).toBe(dirB);
   });

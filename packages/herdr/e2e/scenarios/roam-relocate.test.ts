@@ -207,6 +207,6 @@ export const scenarios: readonly ScenarioDefinition[] = [
   { id: storyId('R18'), title: 'packaged Pi moves its transcript and context without its workspace', tiers: ['headless'],
     script: { scripts: { birth: seed } }, run: roundTrip },
   { id: storyId('R18-return'), title: 'packaged Pi returns on the first request after arrival', tiers: ['headless'],
-    script: { scripts: { birth: [birth] } }, run: immediateReturn },
+    script: { scripts: { birth: [tool('source-index', { action: 'index', source: 'fixture', content: 'relocation source' }), remember('source-memory', hubMemory), birth] } }, run: immediateReturn },
 ];
 registerScenarios(scenarios);

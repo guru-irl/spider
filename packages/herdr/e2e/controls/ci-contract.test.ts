@@ -88,6 +88,8 @@ describe('schema 14 compatibility test setup', () => {
     expect(script).toContain('ROAM_V14_SOURCE=');
     expect(script).toContain('LEDGER_V14_SOURCE=');
     expect(script).toContain('ROAM_V14_REQUIRED=1');
+    // Fetch runs in a short-lived repository that the script removes on exit.
+    expect(script).toMatch(/git -c gc\.auto=0 -c maintenance\.auto=false -C "\$archive_repo" fetch/);
   });
 });
 

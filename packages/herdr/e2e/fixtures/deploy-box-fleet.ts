@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { createHash, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { connect, createServer } from 'node:net';
 import { copyFile, cp, mkdir, readFile, readlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -141,14 +143,26 @@ export async function observeWriters(suite: Suite, box: Box, before: BoxObservat
   // not the manager simulator used by other stories. Only show is requested.
   const ctl = suite.ownPath(join(suite.root, 'systemctl'));
   await copyFile('/usr/bin/systemctl', ctl);
-  const runtime = join(dirname(suite.root), 'manager');
-  const probe = await suite.invoke(ctl, ['--user', 'show', 'spider-roam-supervisor-v0.service', '--property=LoadState'],
-    { HOME: machine.env.HOME, PATH: '/usr/bin:/bin', XDG_RUNTIME_DIR: runtime });
-  expect(probe.exitCode, probe.stderr).toBe(0);
-  vi.stubEnv('SPIDER_TEST_ROAM_SYSTEMCTL', ctl);
-  vi.stubEnv('XDG_RUNTIME_DIR', runtime);
-  vi.stubEnv('XDG_CONFIG_HOME', machine.env.XDG_CONFIG_HOME);
+  // A manager outside the PID namespace has no local PID for systemctl's
+  // peer check. Relay the user manager socket without parsing either stream.
+  const runtime = suite.ownPath(join(suite.root, 'runtime'));
+  await mkdir(join(runtime, 'systemd'), { recursive: true, mode: 0o700 });
+  const relay = createServer(client => {
+    const manager = connect(join(dirname(suite.root), 'manager/systemd/private'));
+    client.on('error', () => manager.destroy());
+    manager.on('error', () => client.destroy());
+    client.pipe(manager).pipe(client);
+  });
+  relay.listen(join(runtime, 'systemd/private'));
+  await once(relay, 'listening');
   try {
+    const probe = await suite.invoke(ctl, ['--user', 'show', 'spider-roam-supervisor-v0.service', '--property=LoadState'],
+      { HOME: machine.env.HOME, PATH: '/usr/bin:/bin', XDG_RUNTIME_DIR: runtime });
+    expect(probe.exitCode, probe.stderr).toBe(0);
+    expect(probe.stdout.trim()).toBe('LoadState=not-found');
+    vi.stubEnv('SPIDER_TEST_ROAM_SYSTEMCTL', ctl);
+    vi.stubEnv('XDG_RUNTIME_DIR', runtime);
+    vi.stubEnv('XDG_CONFIG_HOME', machine.env.XDG_CONFIG_HOME);
     const sample = await observeProcesses(site);
     const { boot, uid, rows, jobs, unknown, unknownWriters, rosterProblems } = sample;
     console.log('R26-box: raw observer', JSON.stringify({ owners: rows.length, unknown, unknownWriters, rosterProblems }));
@@ -173,5 +187,8 @@ export async function observeWriters(suite: Suite, box: Box, before: BoxObservat
     expect(writers.pins.filter(p => p.role === 'owner').map(p => p.pid)).toEqual([before.pid]);
     expect(writers.pins.filter(p => p.role === 'broker').map(p => p.pid)).toEqual([before.broker]);
     await suite.evidence('writer-observations.json', { unknown, unknownWriters, rosterProblems, writers });
-  } finally { vi.unstubAllEnvs(); }
+  } finally {
+    vi.unstubAllEnvs();
+    relay.close();
+  }
 }

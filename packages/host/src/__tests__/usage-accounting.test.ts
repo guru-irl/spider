@@ -11,6 +11,7 @@ import { sweepRepository } from "@spider/context";
 import { leaseSnapshot, previous, previousRow, publishReport, requestReport, submitDraft, unresolved, type Owner } from "@spider/ledger";
 import { reportNotices } from "../ledger/notices";
 import { openDecisionStore } from "../decisions/store";
+import { publishDecisionNotification } from "../decisions/notifications";
 import { HostOrganismRuntime } from "../organism-runtime";
 import { liveStore } from "../session-run-db";
 import { recordRunUsage, RunStore, registerShared, releaseShared } from "@spider/subagents";
@@ -426,6 +427,23 @@ it("registers an existing unlisted worktree before recovering a status notice", 
     expect(deferred.prepare("SELECT acknowledged_at FROM ledger_notice_intents WHERE publication_id=?").pluck().get(publication.publicationId)).not.toBeNull();
   } finally { deferred.close(); }
   expect(stores(cwd)).toEqual({ project: true, repo: true, registrations: [cwd] });
+});
+
+it("registers a bound history store before writing a decision notification", () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const cwd = root(), target = join(cwd, "bound"), sessionId = "bound-decision"; mkdirSync(target);
+  bindSession(openGlobal(), sessionId, target);
+  const history = join(target, ".spider", "project.db"); openDbAt(history, "worktree").close();
+  const db = openDbAt(join(cwd, ".spider", "project.db"), "worktree");
+  try {
+    const store = openDecisionStore(db, sessionId);
+    const decision = store.post({ title: "A decision", why: "The choice changes how the fixture is processed.", question: "Which option?", options: [{ label: "One", effect: "Choose the first option." }, { label: "Two", effect: "Choose the second option." }], multiSelect: false, waiting: false });
+    expect(publishDecisionNotification({ kind: "posted", decision }, store, { cwd, sessionId, toolCallId: "fixture" })).toBe(true);
+    expect(stores(target)).toEqual({ project: true, repo: true, registrations: [target] });
+    const saved = openDbAt(history, "worktree");
+    try { expect(saved.prepare("SELECT count(*) FROM events WHERE session_id=? AND tool='notify'").pluck().get(sessionId)).toBe(1); }
+    finally { saved.close(); }
+  } finally { db.close(); }
 });
 
 it("registers an existing unlisted worktree when tracking a tool call", async () => {

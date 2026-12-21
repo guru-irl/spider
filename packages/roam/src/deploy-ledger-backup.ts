@@ -229,6 +229,21 @@ function readManifest(site: Site, ref: InhibitionJournal): SetManifest {
   } finally { closeSync(fd); }
 }
 
+/** Resolve fixed helper inputs only from a journal-selected A manifest and its checked copies. */
+export function verifiedSyncCopies(site:Site,ref:InhibitionJournal):import('./deploy-sync-process').CohortEvidence {
+  const {from}=ref,manifest=readManifest(site,ref);
+  check(from.slot==='act' && manifest.generation==='A');
+  function entry(source:string){
+    const row=manifest.files.find(f=>f.source===source);
+    check(row && !manifest.files.some(f=>f.source===`${source}-wal` || f.source===`${source}-shm` ||
+      f.source===`${source}-journal` || f.source.startsWith(`${source}-mj`)));
+    readRows(site,from,[row]);
+    return {path:artifactPath(site,from.run,from.action,from.slot,row.name),sha256:row.sha256};
+  }
+  return {root:site.root,catalog:entry(join(site.root,'spider.db')).path,
+    journal:entry(join(site.root,'roam/journal.db')).path,configSha256:entry(join(site.root,'roam/config.json')).sha256};
+}
+
 export async function backup(site: Site, inventory: Inventory, generation: "A" | "B", p: BackupPorts, at: At): Promise<Artifact> {
   try { return await capture(site, inventory, generation, p, at); }
   catch { throw Error("backup-held"); }

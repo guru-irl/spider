@@ -1,6 +1,8 @@
+import type {MigrationState,Pin} from './fleet-migration';
 import { spawnSync } from "node:child_process";
 import { realpathSync } from "node:fs";
-import { strictFleetJson } from "./deploy-wire";
+import { privateBytes } from './fleet-observe';
+import { canonicalJson, strictFleetJson } from "./deploy-wire";
 import { installedBytes, sha } from "./deploy-site-physical";
 import type { SyncGrant } from "./deploy-sync-provision";
 
@@ -11,7 +13,7 @@ const reader = `
   import { readFileSync } from 'node:fs';
   import { registerHooks } from 'node:module';
   import { pathToFileURL } from 'node:url';
-  const { grant, copies } = JSON.parse(readFileSync(0, 'utf8'));
+  const { grant, task } = JSON.parse(readFileSync(0, 'utf8'));
   const url = pathToFileURL(grant.file).href;
   const source = readFileSync(grant.file);
   if (createHash('sha256').update(source).digest('hex') !== grant.sha256) throw Error('sync-helper-changed');
@@ -20,17 +22,84 @@ const reader = `
   }});
   const { loadV14Helper } = await import(url);
   hook.deregister();
-  const result = loadV14Helper(grant.options).readV14Streams(copies);
+  const helper = loadV14Helper(grant.options);
+  let result;
+  if (task.kind==='streams') result=helper.readV14Streams(task.copies);
+  else if (task.kind==='handler') result=helper.checkV14Handler(task.journal);
+  else {
+    const {root,catalog,journal,configSha256}=task.evidence;
+    const approved=grant.options.installedBuilds.map(({machine:id,core})=>({id,core}));
+    const check=helper.checkV14Cohort(root,catalog,journal,approved);
+    if (!check.ok || check.configSha256!==configSha256) throw Error('sync-cohort-changed');
+    if (task.kind==='cohort') result=check;
+    else if (task.kind==='sync') {
+      const peers=approved.map(p=>p.id).filter(id=>id!==grant.options.machine);
+      result=await helper.runV14Sync(root,peers,task.output);
+    } else throw Error('sync-task-invalid');
+  }
   process.stdout.write(JSON.stringify(result));
 `;
 
-export function readPinnedStreams(grant:SyncGrant,copies:readonly string[]):unknown {
+export type CohortEvidence={root:string;catalog:string;journal:string;configSha256:string};
+type Task={kind:'streams';copies:readonly string[]}|{kind:'handler';journal:string}|
+  {kind:'cohort';evidence:CohortEvidence}|{kind:'sync';evidence:CohortEvidence;output:string};
+function invoke(grant:SyncGrant,task:Task):unknown {
   const {nodePath,nodeSha256}=grant.options;
   if (nodePath!==realpathSync(process.execPath) || sha(installedBytes(nodePath,512*1024*1024))!==nodeSha256 ||
       sha(installedBytes(grant.file))!==grant.sha256) throw Error("sync-helper-changed");
   const result=spawnSync(nodePath,["--input-type=module","-e",reader],{
-    input:JSON.stringify({grant,copies}),env:{},maxBuffer:64*1024*1024,timeout:120000,killSignal:"SIGKILL",
+    input:JSON.stringify({grant,task}),env:{},maxBuffer:64*1024*1024,timeout:120000,killSignal:"SIGKILL",
   });
   if (result.error || result.signal || result.status!==0) throw Error("delivery-reader-failed");
   return strictFleetJson(result.stdout);
+}
+
+export function readPinnedStreams(grant:SyncGrant,copies:readonly string[]):unknown {
+  return invoke(grant,{kind:'streams',copies});
+}
+export function checkPinnedHandler(grant:SyncGrant,journal:string):void {
+  const result=invoke(grant,{kind:'handler',journal}) as {ok:boolean};
+  if(result?.ok!==true)throw Error('sync-handler-unqualified');
+}
+export function checkPinnedCohort(grant:SyncGrant,evidence:CohortEvidence):string {
+  const result=invoke(grant,{kind:'cohort',evidence}) as {ok:boolean;configSha256:string};
+  if(result?.ok!==true || result.configSha256!==evidence.configSha256)throw Error('sync-cohort-changed');
+  return result.configSha256;
+}
+/** The helper creates the output exclusively before opening the old runtime. Never retry a lost result. */
+export function runPinnedSync(grant:SyncGrant,evidence:CohortEvidence,output:string):unknown {
+  const rows=invoke(grant,{kind:'sync',evidence,output});
+  const peers=grant.options.installedBuilds.filter(p=>p.machine!==grant.options.machine);
+  if(!Array.isArray(rows) || rows.length!==peers.length || !peers.length || rows.some((row,i)=>
+    row?.machine!==peers[i].machine || row.code!==0 || !Number.isSafeInteger(row.startedAt) ||
+    !Number.isSafeInteger(row.finishedAt) || row.finishedAt<row.startedAt || !row.reason) ||
+    canonicalJson(strictFleetJson(privateBytes(output,1048576)))!==canonicalJson(rows))throw Error('sync-result-unverified');
+  return rows;
+}
+
+
+/** The hub's backup observation is separate from both the pin act and its A08 receipt. */
+export function syncBackup(state:MigrationState,parent:string,index:Pin['ref'],read:(ref:Pin['ref'])=>Buffer):Pin['ref'] {
+  const {machines,hub,run}=state.spec;
+  const result=(target:string,verb:'db:backup-a'|'pin:backup-a')=>{
+    const matches=state.children.filter(c=>c.parent===parent && c.target===target && c.verb===verb);
+    const child=matches[0]?.result;
+    if(matches.length!==1 || child?.outcome!=='success' || child.pin.machine!==target || child.pin.ref.from.run!==run ||
+      child.pin.ref.from.slot!=='act')throw Error('sync-backup-origin');
+    return child.pin;
+  };
+  const source=result(hub,'pin:backup-a');
+  if(canonicalJson(source.ref)!==canonicalJson(index))throw Error('sync-backup-origin');
+  const matches=state.producers.filter(p=>p.machine===hub && p.ref.from.run===run && p.ref.from.action===index.from.action &&
+    /^observe-[a-f0-9]{32}$/.test(p.ref.from.slot) && p.ref.artifact.name==='backup-reads.json');
+  if(matches.length!==1)throw Error('sync-backup-readback');
+  const proof=strictFleetJson(read(matches[0].ref)) as {generation:string;source:Pin;readings:Pin[]};
+  if(proof.generation!=='A' || canonicalJson(proof.source)!==canonicalJson(source) || !Array.isArray(proof.readings) ||
+    proof.readings.length!==machines.length)throw Error('sync-backup-readback');
+  for(const m of machines){
+    const reading=proof.readings.find(p=>p.machine===m);
+    if(!reading || reading.ref.from.run!==run || reading.ref.from.slot!==matches[0].ref.from.slot ||
+      reading.ref.artifact.name!=='backup-read.json' || result(m,'db:backup-a').ref.artifact.name!=='backup.json')throw Error('sync-backup-readback');
+  }
+  return result(hub,'db:backup-a').ref;
 }

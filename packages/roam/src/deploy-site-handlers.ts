@@ -1,5 +1,5 @@
 import {observeStreams} from './deploy-ledger-delivery';
-import {readPinnedStreams} from './deploy-sync-process';
+import {checkPinnedHandler,checkPinnedCohort,readPinnedStreams,runPinnedSync,syncBackup} from './deploy-sync-process';
 import {publishedReadiness} from './deploy-published-readiness';
 import {activateMigrationShim} from './deploy-migration-adoption';
 import {loaderExclusion} from './deploy-loader-exclusion';
@@ -17,7 +17,7 @@ import {lstatSync} from 'node:fs';
 import {ledgerSources} from './deploy-ledger-managers';
 import {preStopScope} from './deploy-trial-authority';
 import {journalWriterEnrollment,productionSiteFence,readApplyRoster,readTrialRoster,revokeSitePermits} from './deploy-ledger-site-evidence';
-import {verifyBackupSet} from './deploy-ledger-backup';
+import {verifiedSyncCopies,verifyBackupSet} from './deploy-ledger-backup';
 import {requireMigrationQuiet} from './deploy-roster';
 import {requireMigrationRestarters} from './deploy-inhibit';
 import {actionId,artifactPath,canonicalJson,parseRequest,strictFleetJson,type Site} from './deploy-wire';
@@ -31,12 +31,9 @@ import {readSiteArtifact,reserveObservation,siteFence} from './deploy-site-fence
 import {publishSitePin,siteObservations} from './deploy-site-observe';
 import {launchBindings,type LaunchIO} from './deploy-site-launch';
 import {requireSite,sha} from './deploy-site-physical';
-import type {SyncGrant} from './deploy-sync-provision';
-import type {Artifact,TrialHandlers,TrialRequest,TrialInputs} from './deploy-wire';
+import type {TrialHandlers,TrialRequest,TrialInputs} from './deploy-wire';
 
-type Preparation=Omit<TrialWorkerIO['preparation'],'approvedScope'|'cold'|'readInventory'|'settlement'|'retirementProof'|'syncAction'|'streams'> & {
-  syncAction(...args:[...Parameters<TrialWorkerIO['preparation']['syncAction']>,SyncGrant]):Promise<Artifact>;
-};
+type Preparation=Omit<TrialWorkerIO['preparation'],'approvedScope'|'cold'|'readInventory'|'settlement'|'retirementProof'|'syncAction'|'streams'>;
 export type SiteBindings={
   publishedReadiness?(record:RetainedSite,installAction:string):Promise<SiteReadiness>;
   apply?(record:RetainedSite):NonNullable<TrialWorkerIO['apply']>['phases'];
@@ -92,7 +89,15 @@ async function physicalGrant(local:Site,run:string,expectedHead:string,bindings:
       },
       async syncAction(target,q,index){
         requireSite(q.verb==='db:sync' && q.run===run && q.target===site.machine && site.machine===approved.hub && target.machine===site.machine,'sync-target');
-        return preparation.syncAction(target,q,index,await legacy.provision());
+        const grant=await legacy.provision(),head=await current();
+        const backup=syncBackup(head,q.parent,index,ref=>readSiteArtifact(site,ref));
+        readSiteArtifact(site,index);
+        const evidence=verifiedSyncCopies(site,backup);
+        await current();
+        const output=artifactPath(site,run,q.action,'act','sync-result.json');
+        const rows=runPinnedSync(grant,evidence,output);
+        await current();
+        return publishSitePin(site,{run,action:q.action,slot:'act'},'sync.json',encode(rows)).ref.artifact;
       },backupPorts:{...preparation.backupPorts,cold},approvedScope:async()=>{await current();return structuredClone({...discovery,disposablePrefixes:scope.retire?.[site.machine]?.disposablePrefixes ?? []});}},pins,
     ...launch,observe:observations.observe,readFresh:observations.readFresh}};
   return {grant,record,site,legacy};
@@ -141,11 +146,18 @@ async function refresh(ctx:Awaited<ReturnType<typeof physicalTrialGrant>>,worker
   }
   if(input.kind==='backup'){
     const pin=input.source;
-    requireSite(pin.machine===machine && pin.ref.from.run===run && state.children.some(c=>c.target===machine && c.action===pin.ref.from.action &&
-      (c.verb==='db:backup-a'||c.verb==='db:backup-b') && c.result?.outcome==='success'),'backup-origin');
+    const producer=state.children.find(c=>c.target===machine && c.action===pin.ref.from.action &&
+      (c.verb==='db:backup-a'||c.verb==='db:backup-b') && c.result?.outcome==='success' && canonicalJson(c.result.pin)===canonicalJson(pin));
+    requireSite(pin.machine===machine && pin.ref.from.run===run && producer,'backup-origin');
     readSiteArtifact(site,pin.ref);
     const p=grant.io.preparation;
     await verifyBackupSet(site,pin.ref,record.document<string[]>('untouched'),p.backupPorts,at);
+    if(producer.verb==='db:backup-a'){
+      const grant=await legacy.provision(),copies=verifiedSyncCopies(site,pin.ref);
+      checkPinnedHandler(grant,copies.journal);
+      if(machine===approved.hub)checkPinnedCohort(grant,copies);
+      await record.current();
+    }
     return {kind:'backup',pin:publishSitePin(site,at,'backup-read.json',encode({run,machine,source:pin,nonce:input.nonce,at:Date.now()}))};
   }
   const target=state.targets.find(t=>t.target===machine),last=target?.history.at(-1);

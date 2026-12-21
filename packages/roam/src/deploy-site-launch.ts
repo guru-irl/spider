@@ -1,3 +1,4 @@
+import {restoreSyncRevoked} from './deploy-worker-evidence';
 import {restoreMacPointer} from './deploy-mac-pointer';
 import type {LegacyMacTree} from './deploy-mac';
 import {restorationPermit} from './deploy-ledger-pause';
@@ -50,7 +51,6 @@ export function reserveLaunch(site:Site,q:Request,spec:Buffer,inputs:Buffer):voi
 }
 export type LaunchIO={
   restart:Omit<NonNullable<TrialActorIO['restart']>,'expectedWorker'|'snapshot'|'clock'|'terminalRun'|'migration'>;
-  syncRevoked(state:MigrationState):Promise<boolean>;
   health(site:Site,run:string):Promise<{machine:string;run:string;boot:string;backlog:number;connected:readonly string[]}>;
   exited(pid:number,birth:string):Promise<boolean>;
 };
@@ -71,7 +71,7 @@ export function launchBindings(record:RetainedSite,site:Site,source:LedgerSource
     const saved=readMigrationRoster(head,site),scope=await recoveryRoster(head,site,saved.roster.sessions,observeProcesses);
     requireSite(settledChildren(head),'settlement-missing');
     const marker=privateBytes(artifactPath(site,run,saved.pause.action,'act','stop-revoked.json'),4096);
-    requireSite(marker.equals(encode({run,machine:site.machine,generation,specSha256:head.specSha256})) && await io.syncRevoked(head),'revocation-missing');
+    requireSite(marker.equals(encode({run,machine:site.machine,generation,specSha256:head.specSha256})) && restoreSyncRevoked(record),'revocation-missing');
     return {...saved,scope};
   }
   function grant(root:Root,step:Request['step'],session?:string){
@@ -138,7 +138,7 @@ export function launchBindings(record:RetainedSite,site:Site,source:LedgerSource
     },installed:()=>legacy.installed(),health,
     async settle(){
       const head=await record.current();
-      requireSite(settledChildren(head) && head.events.some(e=>e.kind==='revoke-permits') && await io.syncRevoked(head),'settlement-missing');
+      requireSite(settledChildren(head) && head.events.some(e=>e.kind==='revoke-permits') && restoreSyncRevoked(record),'settlement-missing');
       return {ok:true};
     },
     restart:{...io.restart,async migration(target,q,preparing){

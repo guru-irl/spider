@@ -15,8 +15,8 @@ function prepare(state:MigrationState){
   requireHub(state.outcome==='active' && roots.length===1 && !state.events.some(e=>e.kind==='revoke-permits'),'sync-head');
   return roots[0].intent.action;
 }
-function result(state:MigrationState,target:Machine,verb:'db:inventory'|'db:backup-a'|'pin:backup-a'|'db:sync'){
-  const parent=prepare(state),matches=state.children.filter(c=>c.parent===parent && c.target===target && c.step==='prepare' && c.verb===verb && c.sample===0);
+function result(state:MigrationState,target:Machine,verb:'db:inventory'|'db:backup-a'|'pin:backup-a'|'db:sync',parent=prepare(state)){
+  const matches=state.children.filter(c=>c.parent===parent && c.target===target && c.step==='prepare' && c.verb===verb && c.sample===0);
   const child=matches[0],value=child?.result;
   requireHub(matches.length===1 && value?.outcome==='success' && value.pin.machine===target && value.pin.ref.from.run===state.spec.run &&
     value.pin.ref.from.action===child.action && value.pin.ref.from.slot==='act','sync-origin');
@@ -69,9 +69,9 @@ async function context(channel:HubChannel,state:MigrationState,cohort:ScopeDocum
 
 /** The pinned helper writes sync-result only after drain and close. The job
  * publishes sync.json only after the synchronous helper process has exited. */
-function settled(site:Site,state:MigrationState){
-  const {spec}=state,{run,hub}=spec,parent=prepare(state),publication=result(state,hub,'pin:backup-a');
-  const sync=result(state,hub,'db:sync'),action=sync.ref.from.action,child=state.children.find(c=>c.action===action)!;
+function settled(site:Site,state:MigrationState,parent=prepare(state)){
+  const {spec}=state,{run,hub}=spec,publication=result(state,hub,'pin:backup-a',parent);
+  const sync=result(state,hub,'db:sync',parent),action=sync.ref.from.action,child=state.children.find(c=>c.action===action)!;
   const claim=syncClaim(site,state,parent,action,publication.ref);
   requireHub(privateBytes(claim.file,8192).equals(claim.bytes),'sync-claim');
   const file=(name:string)=>artifactPath(site,run,action,'act',name);
@@ -90,6 +90,28 @@ function settled(site:Site,state:MigrationState){
     spec.machines.every(m=>m===hub || rows.some(row=>row.machine===m)) && data.equals(encode(strictFleetJson(raw))),'sync-drain');
   const closure=encode({run,action,parent,claim:digest(claim.bytes),receipt:digest(receipt),drained:digest(raw),sync});
   return {sync,rows,closure,path:file('sync-closed.json')};
+}
+
+/** A revoked journal cannot issue a new sync. Reopen the old claim rather
+ * than inferring drain from a completed prepare or a failed child. */
+export function requireSyncRevoked(site:Site,state:MigrationState):{action:string;closure:string}|null {
+  const {run,hub}=state.spec,children=state.children.filter(c=>c.verb==='db:sync');
+  requireHub(site.role==='hub' && site.machine===hub && state.events.some(e=>e.kind==='revoke-permits') &&
+    children.length<=1 && !state.firstApply && !state.applyIntent,'sync-revocation');
+  const child=children[0];
+  if(child?.result?.outcome==='success'){
+    const {path,closure}=settled(site,state,child.parent);
+    requireHub(privateBytes(path,8192).equals(closure),'sync-closure');
+    return {action:child.action,closure:digest(closure)};
+  }
+  const indexes=state.children.filter(c=>c.verb==='pin:backup-a' && c.target===hub && c.result?.outcome==='success');
+  requireHub(indexes.length<=1 && (!child || child.result?.outcome==='failed' && indexes.length===1 &&
+    indexes[0].parent===child.parent && same(indexes[0].result?.pin,child.input)),'sync-unsettled');
+  for(const index of indexes){
+    const file=artifactPath(site,run,index.action,'act','sync-claimed.json');
+    requireHub(!lstatSync(file,{throwIfNoEntry:false}),'sync-unsettled');
+  }
+  return null;
 }
 
 export function physicalDelivery(channel:HubChannel,spec:MigrationSpec,site:Site,cohort:ScopeDocument['cohort'],

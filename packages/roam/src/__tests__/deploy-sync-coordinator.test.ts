@@ -179,7 +179,9 @@ test('restore reopens the revoked sync on the hub, including the original closed
   const check=()=>coordinator.requireSyncRevoked(f.site,state());
   expect(check).not.toThrow();
   const complete=f.start();
-  expect(check).toThrow();
+  expect(check).toThrow('sync-unsettled');
+  const failure={...state(),children:f.state.children.map(c=>c.verb==='db:sync'?{...c,result:{outcome:'failed',pin:null,observation:null}}:c)} as MigrationState;
+  expect(()=>coordinator.requireSyncRevoked(f.site,failure)).toThrow('sync-unsettled');
   complete();
   expect(check).toThrow();
   await ports.close(d);

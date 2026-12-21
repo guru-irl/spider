@@ -1,3 +1,5 @@
+import {requireSyncRevoked} from './deploy-hub-delivery';
+import type {RetainedSite} from './deploy-site-record';
 import {lstatSync} from 'node:fs';
 import {parseScopeDocument} from './deploy-cut-approval';
 import {hubPorts} from './deploy-hub-reader';
@@ -9,7 +11,7 @@ import {privateBytes} from './fleet-observe';
 const digest=(value:unknown)=>sha(canonicalJson(value));
 const actionId:MigrationPorts['actionId']=(parent,machine,verb,inputSha256,ordinal)=>digest({parent,machine,verb,inputSha256,ordinal});
 
-type JournalEvidence={machine:string;logSha256:string;checks:string[];revocations:string[];inputs:Record<string,string>};
+type JournalEvidence={sync?:ReturnType<typeof requireSyncRevoked>;machine:string;logSha256:string;checks:string[];revocations:string[];inputs:Record<string,string>};
 type Verification=Parameters<MigrationPorts['verify']>;
 function observation([,row,source,boundary,history]:Verification){
   return digest({row,source,boundary:boundary?{applyIntent:boundary.applyIntent??null,children:boundary.children}:null,history:history??null});
@@ -21,7 +23,7 @@ export function workerEvidence(hub:Site,target:Site,log:MigrationLog):JournalEvi
   if(hub.machine!==spec.hub || hub.role!=='hub' || !spec.machines.includes(target.machine))throw Error('trial-evidence-origin');
   const ports=hubPorts(hub,spec),retirement=ports.retirement!;
   const result:JournalEvidence={machine:target.machine,logSha256:digest(log),checks:[],revocations:[],inputs:{}};
-  replayMigration(log,spec,{...ports,
+  const state=replayMigration(log,spec,{...ports,
     verify(...args){
       if(!ports.verify(...args))return false;
       result.checks.push(observation(args));return true;
@@ -37,7 +39,18 @@ export function workerEvidence(hub:Site,target:Site,log:MigrationLog):JournalEvi
       return bytes;
     }},
   });
+  if(state.roots.some(root=>root.intent.step==='restore'))result.sync=requireSyncRevoked(hub,state);
   return result;
+}
+
+export function restoreSyncRevoked(record:RetainedSite):boolean {
+  const {site,state,raw}=record,proof=record.document<JournalEvidence>('journal-evidence');
+  if(proof.machine!==site.machine || proof.logSha256!==digest(raw) || proof.sync===undefined ||
+      !state.events.some(e=>e.kind==='revoke-permits') || state.firstApply || state.applyIntent)return false;
+  if(site.role==='hub' && digest(proof.sync)!==digest(requireSyncRevoked(site,state)))return false;
+  const sync=state.children.find(c=>c.verb==='db:sync');
+  return sync?.result?.outcome==='success'?proof.sync?.action===sync.action && /^[a-f0-9]{64}$/.test(proof.sync.closure):
+    proof.sync===null && (!sync || sync.result?.outcome==='failed');
 }
 
 function localPin(site:Site,run:string,{machine,ref:{from,artifact}}:Pin):Buffer {

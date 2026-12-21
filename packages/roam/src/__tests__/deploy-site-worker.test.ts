@@ -919,6 +919,18 @@ it('restores a pre-latch apply site through the retained recovery actor',async()
   expect(await readAdmission(site.root)).toMatchObject({mode:'normal'});
 });
 
+it('does not arm services with a sync closure from another revision',async()=>{
+  const f=await fixture('restore'),state=f.replay();
+  const root=state.roots.find(r=>r.intent.target===machine && r.intent.step==='restore')!.intent.action;
+  const log=join(f.retained,'log.json'),{digest:_,...body}=JSON.parse(readFileSync(log,'utf8'));
+  body.documents['journal-evidence'].logSha256=d;
+  const head=hash(body);
+  f.write(log,{...body,digest:head});
+  await f.handlers.revoke(f.site,f.q('revoke'),{head});
+  await expect(f.handlers.settle(f.site,f.q('settle'),{head,root})).rejects.toThrow('trial-revocation-missing');
+  expect(await readAdmission(f.site.root)).toMatchObject({mode:'closed'});
+});
+
 it('replays a settled restore without repeating the actor, and holds while its owner is unresolved',async()=>{
   const {handlers,site,q,head,replay,loader,bindings,documents}=await fixture('restore');
   chmodSync(join(site.root,'extensions'),0o755);

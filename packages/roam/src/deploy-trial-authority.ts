@@ -59,7 +59,7 @@ export function preparationGrant(record:RetainedSite,state:MigrationState,q:Requ
 }
 
 /** The delivery is a hub observation. A peer must use its own journaled transfer. */
-export function requireDeliveryInputs(state:MigrationState,site:Site,parent:string,delivery:Pin['ref'],previous?:Pin['ref']):void {
+export function journalDelivery(state:MigrationState,site:Site,parent:string):Pin {
   const same=(a:unknown,b:unknown)=>canonicalJson(a)===canonicalJson(b);
   const sources=state.producers.filter(p=>p.machine===state.spec.hub && p.ref.from.run===state.spec.run &&
     /^observe-[a-f0-9]{32}$/.test(p.ref.from.slot) && p.ref.artifact.name==='delivery.json');
@@ -67,9 +67,14 @@ export function requireDeliveryInputs(state:MigrationState,site:Site,parent:stri
   const source=sources[0];
   const sync=state.children.find(c=>c.parent===parent && c.target===state.spec.hub && c.verb==='db:sync' && c.action===source.ref.from.action);
   if(sync?.result?.outcome!=='success')throw Error('trial-delivery-origin');
-  const local=site.machine===state.spec.hub?source:state.transfers.find(t=>t.kind==='transfer' && t.parent===parent &&
-    t.pin.machine===site.machine && same(t.source,source))?.pin;
-  if(!local || !same(local.ref,delivery))throw Error('trial-delivery-origin');
+  if(site.machine===state.spec.hub)return source;
+  const matches=state.transfers.filter(t=>t.kind==='transfer' && t.parent===parent && t.pin.machine===site.machine && same(t.source,source));
+  if(matches.length!==1 || !same(matches[0].pin.ref.artifact,source.ref.artifact))throw Error('trial-delivery-origin');
+  return matches[0].pin;
+}
+export function requireDeliveryInputs(state:MigrationState,site:Site,parent:string,delivery:Pin['ref'],previous?:Pin['ref']):void {
+  const same=(a:unknown,b:unknown)=>canonicalJson(a)===canonicalJson(b);
+  if(!same(journalDelivery(state,site,parent).ref,delivery))throw Error('trial-delivery-origin');
   if(previous){
     const prior=state.children.find(c=>c.parent===parent && c.target===site.machine && c.verb==='db:backup-a')?.result;
     if(prior?.outcome!=='success' || prior.pin.machine!==site.machine || !same(prior.pin.ref,previous))throw Error('trial-backup-origin');

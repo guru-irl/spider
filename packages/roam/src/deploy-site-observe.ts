@@ -1,3 +1,4 @@
+import {journalDelivery} from './deploy-trial-authority';
 import {recoveryBroker} from './deploy-recovery-grants';
 import {verifySpentReceipt} from './deploy-terminal-record';
 import {restorationPermit} from './deploy-ledger-pause';
@@ -99,9 +100,10 @@ export function siteObservations(record:RetainedSite,site:Site,basis:PreStopScop
     requireSite(!view.drift && !view.pending.length && boot===await localBootId(),'service-drift');
     const services=prior.roster.jobs.map(({label,active,definitionSha256})=>({label,active,definitionSha256}));
     let delivery:string|null=null;
-    if(state.progress.plan || state.children.some(c=>c.verb==='db:sync' && c.result?.outcome==='success')){
-      const pin=record.document<Pin>('delivery');
-      requireSite(pin.machine===machine && pin.ref.from.run===run && state.children.some(c=>c.verb==='db:sync' && c.result?.outcome==='success'),'delivery-missing');
+    const sync=state.children.find(c=>c.verb==='db:sync' && c.result?.outcome==='success');
+    if(state.progress.plan || sync){
+      requireSite(sync,'delivery-missing');
+      const pin=journalDelivery(state,site,sync.parent);
       readSiteArtifact(site,pin.ref);
       delivery=pin.ref.artifact.sha256;
     }

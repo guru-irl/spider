@@ -96,7 +96,7 @@ export function terminalRestarters(core:string, snapshot:unknown, bindings:reado
   if (!Number.isSafeInteger(value.seq) || (value.seq as number) < 0 || value.channel !== null || !Array.isArray(value.terminals) || value.terminals.length > 4096) throw Error("terminal-unverified");
   const byAddress = new Map<string,TerminalBinding>();
   for (const binding of bindings) {
-    if (binding.session !== null && !uuid.test(binding.session) || !/^t[0-9]+$/.test(binding.address) || binding.core !== core || !Number.isSafeInteger(binding.createdAt) || binding.createdAt < 1 ||
+    if (binding.session !== null && !uuid.test(binding.session) || !registryId(binding.address) || binding.core !== core || !Number.isSafeInteger(binding.createdAt) || binding.createdAt < 1 ||
         !Number.isSafeInteger(binding.pid) || binding.pid < 1 || !shortText(binding.birth) || byAddress.has(binding.address)) throw Error("terminal-unverified");
     byAddress.set(binding.address,binding);
   }

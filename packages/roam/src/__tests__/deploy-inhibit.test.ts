@@ -545,6 +545,13 @@ it("classifies a kept terminal from a proved identity binding", () => {
   ]);
 });
 
+it("accepts an alphanumeric address in a proved terminal binding", () => {
+  const terminal = {address:"t1b",pid:456,labels:{},state:"live",keep:true,created_ms:10,identity:"terminal",argv:["/bin/zsh"],cwd:"/home/fixture"};
+  const rows = terminalRestarters("core-1",{seq:5,channel:null,terminals:[terminal]},
+    [{session:null,address:"t1b",core:"core-1",createdAt:10,pid:456,birth:"birth-456"}]);
+  expect(rows).toMatchObject([{id:"t1b",owned:true,pid:456,birth:"birth-456"}]);
+});
+
 it("reads closed admission during an active deploy pause", async () => {
   const f = fixture();
   await beginPause(f.site.root,run);

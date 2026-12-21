@@ -355,6 +355,13 @@ async function fixture(phase:'paused'|'settle'|'restore'|'busy'|'unpublished'|'f
   return {site,head,bindings,handlers,q,permit,from,replay,loader,directory,retained,documents,scope,scenario,approval,spec,write,ports};
 }
 
+it('rejects a stop order that omits a local quiesce owner',async()=>{
+  const {site,head,ports}=await fixture('paused-owner');
+  const probe={session:piSessionId(45),command:{path:'/fixture/idle',argv:[],sha256:d},timeoutMs:5000,deferMs:1,maxDefers:0};
+  Object.assign(fake.snapshot,{quiesce:[probe]});
+  await expect(retainedSite(site,run,{expectedHead:head,ports})).rejects.toThrow('trial-snapshot-quiesce');
+});
+
 it('driveTrial reopens the completed eight-site record after a lost report, without launching anything',async()=>{
   const {scenario,spec,site,scope,approval,directory,write}=await fixture('restore');
   const {log}=scenario;

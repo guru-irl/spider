@@ -466,7 +466,7 @@ it('keeps 101000 runtime entries outside the settlement and backup budgets and c
   await expect(discoverSources(f.site,f.scope)).rejects.toThrow('private-state-store-unexplained');
 });
 
-it.each(['hidden.db','temp.db3','temp.db3-wal','hidden.sqlite-wal','copy.DB-WAL','temp.db-shm','pending-journal','archive.sqlite3.old'])('holds an unexplained runtime name %s',async name=>{
+it.each(['hidden.db','temp.db3','temp.db3-wal','hidden.sqlite-wal','copy.DB-WAL','temp.db-shm','temp.Db3-ShM','upper.DB','mixed.Db3','copy.SqLite','cache.SQLITE-JOURNAL','copy.DB3-MJ123','pending-journal','archive.sqlite3.old'])('holds an unexplained runtime name %s',async name=>{
   const f=runtimeFixture(),dir=join(f.runtime,'nested');mkdirSync(dir);writeFileSync(join(dir,name),'');
   expect(()=>listSettlementStores(f.site,f.scope)).toThrow('private-state-store-unexplained');
   await expect(discoverSources(f.site,f.scope)).rejects.toThrow('private-state-store-unexplained');
@@ -514,11 +514,23 @@ it('keeps private agent-tmp activity visible before catalog access',async()=>{
     scan:async(_session,dir)=>({complete:true,blockers:dir===active?[{id:'running'}]:[]})})).toMatchObject({busy:[{session:'s',kind:'write'}],unknown:0});
 });
 
-it.each(['orphan.jsonl','subagent-sessions/run/run.jsonl','empty subagent-sessions'])('holds an unexplained runtime transcript: %s',async name=>{
+it.each(['orphan.jsonl','ORPHAN.JSONL','Mixed.JsOnL','subagent-sessions/run/run.jsonl','empty subagent-sessions'])('holds an unexplained runtime transcript: %s',async name=>{
   const f=runtimeFixture(),base=join(f.runtime,'key','agent-tmp');
-  mkdirSync(name==='orphan.jsonl'?base:join(base,'subagent-sessions','run'),{recursive:true,mode:0o700});
+  mkdirSync(name.includes('subagent-sessions')?join(base,'subagent-sessions','run'):base,{recursive:true,mode:0o700});
   if(!name.startsWith('empty '))writeFileSync(join(base,name),'{}');
   await expect(discoverSources(f.site,f.scope)).rejects.toThrow('private-state-transcript-unexplained');
+});
+
+it('includes mixed-case sidecars and transcripts under registered runtime paths',async()=>{
+  const f=runtimeFixture(),store=join(f.runtime,'linked.Db3'),sidecar=store+'-Mj123';
+  const dir=join(f.runtime,'history'),session=join(dir,'session.JSONL');
+  mkdirSync(dir);writeFileSync(session,'{}');
+  const db=openSqliteRaw(store);db.exec('CREATE TABLE fixture(id)');db.close();
+  writeFileSync(sidecar,'');
+  const scope={...f.scope,formerWriters:[{path:store,scope:'repo' as const}],transcriptRoots:[...f.scope.transcriptRoots,dir]};
+  const found=await discoverSources(f.site,scope);
+  expect(found.stores).toContain(store);
+  expect(found.state).toEqual(expect.arrayContaining([sidecar,session]));
 });
 
 it('rechecks the runtime inode after the directory handles close',()=>{

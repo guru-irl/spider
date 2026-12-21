@@ -1,3 +1,4 @@
+import {verifyWriterDocument,type WriterFrame} from './deploy-writer-enrollment';
 import {join,relative} from 'node:path';
 import {realpathSync} from 'node:fs';
 import {parseApproval} from './deploy-release';
@@ -6,7 +7,7 @@ import {canonicalJson,parseSession,type Site} from './deploy-wire';
 import {readSiteSnapshot} from './deploy-snapshot';
 import {sessionDigest} from './deploy-preflight';
 import {readSiteDocument,requireSite,sha} from './deploy-site-physical';
-import {replayMigration,trialView,validMigrationSpec,type MigrationPorts,type MigrationState,type Pin} from './fleet-migration';
+import {replayMigration,trialView,validMigrationSpec,type MigrationPorts,type MigrationState} from './fleet-migration';
 import {checkDiscoveryScope,type DiscoveryScope} from './deploy-ledger-sources';
 import type {InstalledPin,EnrollmentFacts} from './deploy-snapshot-facts';
 
@@ -75,12 +76,12 @@ export async function retainedSite(site:Site,run:string,authority:SiteAuthority,
   const manifest=Buffer.from(document<string>('manifest'),'utf8');
   requireSite(sha(manifest)===approval.manifestSha256,'manifest-mismatch');
   const stage=join(site.root,'roam/deploy/staged',approved.archiveSha256,'package');
-  async function writers(s:MigrationState,target:Site):Promise<Pin>{
+  const frame=verifyWriterDocument({machine:site.machine,specSha256:state.specSha256,revision:state.revision,
+    snapshot:approved.snapshots[site.machine],rosterSha256:snapshot.rosterSha256,writers:snapshot.writers},document('writer-authority'));
+  async function writers(s:MigrationState,target:Site):Promise<WriterFrame>{
     await current();
     requireSite(s.specSha256===state.specSha256 && s.revision===state.revision && target.machine===site.machine,'writer-head');
-    const pin=document<Pin>('writer-authority');
-    requireSite(pin.machine===site.machine && pin.ref.from.run===run && pin.ref.artifact.name==='writer-authority.json','writer-authority-mismatch');
-    return pin;
+    return structuredClone(frame);
   }
   return {site,run,head,approved,ports,raw,state,current,document,approval,scope,snapshot,managers,sessions,discovery,install,stage,manifest,writers};
 }
@@ -89,5 +90,5 @@ export type RetainedSite={
   state:MigrationState;current():Promise<MigrationState>;document<T>(name:string):T;
   approval:ReturnType<typeof parseApproval>;scope:ReturnType<typeof parseScopeDocument>;snapshot:ReturnType<typeof readSiteSnapshot>;
   managers:EnrollmentFacts['managerInventory'];sessions:ReturnType<typeof parseSession>[];discovery:DiscoveryScope;install:InstalledPin;
-  stage:string;manifest:Buffer;writers(state:MigrationState,target:Site):Promise<Pin>;
+  stage:string;manifest:Buffer;writers(state:MigrationState,target:Site):Promise<WriterFrame>;
 };

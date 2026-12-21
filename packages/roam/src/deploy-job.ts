@@ -1,3 +1,4 @@
+import {captureWriters} from './deploy-writer-enrollment';
 import {withStartedWorker} from './deploy-started-worker';
 import { inertNotice } from "./deploy-legacy-shim";
 import { withProcessLock, writePrivateJson } from '@spider/herdr/sessions/registry';
@@ -235,8 +236,10 @@ async function runSnapshotJob(site:Site,args:readonly string[],stdin:Buffer,io:I
       pinnedNodeVersionRunner(q.stage.node.sha256),captured.loaderSha256===hash(inertNotice(q.run))?{mode:"inert",run:q.run}:{mode:"active"});
     collecting='snapshot-shim';
     const shim=await observeShimMode(site,observed.pin,captured.loader,section.shim,q.run);
+    collecting='snapshot-writer';
+    const writers=await captureWriters(site,{...captured,packageDir:observed.pin.packageDir},section.roots.approved,boot);
     collecting='snapshot-enrollment';
-    const facts={...captured,...await measureSite(site,q.stage.node.path,section.reserveBytes),...partial,shim,managerInventory,
+    const facts={...captured,writers,...await measureSite(site,q.stage.node.path,section.reserveBytes),...partial,shim,managerInventory,
       installed:observed.pin,staticInspection:observed.inspection,deployPolicySha256:hash(policyBytes)};
     checkSnapshotFields(facts,section.reserveBytes,q.stage.node.path,{run:q.run,core:q.core});
     const bytes=Buffer.from(canonicalJson({request:q,boot,facts}));

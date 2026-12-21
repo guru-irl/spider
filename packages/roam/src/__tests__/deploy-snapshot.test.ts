@@ -24,6 +24,7 @@ import { sessionDigest } from "../deploy-preflight";
 import { validMigrationSpec, type MigrationSpec } from "../fleet-migration";
 import * as compose from "../deploy-compose";
 import * as stageModule from "../deploy-stage";
+import * as writerEnrollment from '../deploy-writer-enrollment';
 import * as snapshot from "../deploy-snapshot";
 import * as enrollmentFacts from "../deploy-snapshot-facts";
 import * as producers from "../deploy-site-producers";
@@ -105,6 +106,8 @@ function fixture({onTestFinished}:TestContext,fixedProbes=true) {
       nodeVersion:"v22.19.0",exit:0,stdoutSha256:createHash("sha256").update("v22.19.0\n").digest("hex")},
     shim:{mode:"active",path:"/loader",dev:"1",ino:"2",fileMode:0o600,sha256:sha},
   };
+  const writers={formerWritersSha256:sha,pins:[{role:'service' as const,pid:12,birth:'linux:123',boot:'fixture-boot',uid:501,path:'/fixture/node',executable:sha,argvSha256:sha}]};
+  vi.spyOn(writerEnrollment,'captureWriters').mockResolvedValue(writers);
   const capture=vi.spyOn(snapshot,"captureSnapshot").mockResolvedValue(facts);
   const collect=vi.spyOn(enrollmentFacts,"collectSnapshotFacts").mockReturnValue(enrollment);
   const managerPorts:manager.ManagerCommandPorts={platform:"darwin",uid:501,directory:"/fixture",run:async()=>({code:0,stdout:Buffer.alloc(0),stderr:Buffer.alloc(0)})};
@@ -123,7 +126,7 @@ function fixture({onTestFinished}:TestContext,fixedProbes=true) {
     save(join(q.action,args[11],"exit.json"),{pid:process.pid,exit:code,digest:hash});
   });
   const stageJob=(mode:'start'|'settle')=>stageSite(root,owner,hub,mode);
-  return {site,dir,stage,stageJob,extract,launch,capture,collect,inventory,managerPorts,inspect,shimMode,facts,reserves,expected:{...facts,...enrollment,deployPolicySha256:cut.policy},cut,save,invoke,code:()=>code,output:()=>output,
+  return {site,dir,stage,stageJob,extract,launch,capture,collect,inventory,managerPorts,inspect,shimMode,facts,reserves,expected:{...facts,...enrollment,writers,deployPolicySha256:cut.policy},cut,save,invoke,code:()=>code,output:()=>output,
     snapshot:()=>snapshotSite(root,run,hub,'start'),
     start:async()=>{await stageJob('start');return snapshotSite(root,run,hub,'start');},settle:()=>snapshotSite(root,run,hub,"settle")};
 }

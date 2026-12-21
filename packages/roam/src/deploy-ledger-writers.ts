@@ -519,7 +519,7 @@ async function freshExclusions(site:Site,input:PreStopScope,table:Map<number,Pro
   }
 }
 
-function parseTable(text: string) {
+export function parseWriterTable(text: string):Map<number,ProcessRow> {
   const table = new Map<number, ProcessRow>();
   for (const line of text.split('\n').filter(line => line.trim())) {
     const match = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\S.*)$/.exec(line);
@@ -643,7 +643,7 @@ async function classify(site: Site, saved: readonly Session[], input: Basis, io:
   const former = structuredClone(await io.former());
   if('authority' in input) check(isDeepStrictEqual(input.former,former));
   else requireWriterCoverage(site, input, former);
-  const table = parseTable(await io.table()), data = structuredClone(await io.evidence(input));
+  const table = parseWriterTable(await io.table()), data = structuredClone(await io.evidence(input));
   check(saved.every(s => ('authority' in input?input.transcriptRoots:input.sources.transcriptRoots).some(root => s.file.startsWith(`${root}/`))));
   const owners = ownerMap(site, saved, snapshot, data);
   const brokers = brokerProof(site, snapshot, data, owners);
@@ -738,7 +738,7 @@ async function classify(site: Site, saved: readonly Session[], input: Basis, io:
     await freshExclusions(site,input,table,checked,io);
     check(isDeepStrictEqual(pins,checked));
   }
-  check(isDeepStrictEqual(table, parseTable(await io.table())));
+  check(isDeepStrictEqual(table, parseWriterTable(await io.table())));
   const coverage = hash({ machine: site.machine, digest: 'authority' in input?input.authority:input.digest, former, saved, table: [...table.values()], readings, children:children.saved, data, owners: [...owners], brokers, holders });
   return { ...final, ...('authority' in input?{childPins:children.saved,children:children.observed}:{}), unknown: 0, unknownWriters: [], holders, brokers, coverage };
 }

@@ -1,3 +1,4 @@
+import {checkWriterSnapshot,type WriterSnapshot} from './deploy-writer-enrollment';
 import { inertNotice } from "./deploy-legacy-shim";
 import { readPublishedRecord } from "./deploy-publication-record";
 import { createHash } from "node:crypto";
@@ -91,7 +92,7 @@ export async function measureSite(site:Site,node:string,safetyBytes:number):Prom
   checkSnapshotFields(fields,safetyBytes,node);
   return fields;
 }
-export type SnapshotFacts = Partial<SiteMeasures> & EnrollmentFacts & {sessions?:readonly Session[];homes:readonly Home[];rosterSha256:string;settingsSha256:string;policySha256:string;deployPolicySha256:string;configSha256:string;
+export type SnapshotFacts = Partial<SiteMeasures> & EnrollmentFacts & {writers:WriterSnapshot;sessions?:readonly Session[];homes:readonly Home[];rosterSha256:string;settingsSha256:string;policySha256:string;deployPolicySha256:string;configSha256:string;
   loader:string;loaderSha256:string;activeBuild:string;activeCli:string;activeSha256:string;jobs:readonly Job[]};
 
 // Read the kernel's birth record directly; even a signal-zero probe is unnecessary.
@@ -151,7 +152,7 @@ async function servicePaths(site:Site):Promise<Job[]> {
   });
 }
 
-export async function captureSnapshot(site:Site,q:Pick<SnapshotRequest,"core"|"controller"|"run">,boot:string):Promise<Omit<SnapshotFacts,keyof EnrollmentFacts|"deployPolicySha256">> {
+export async function captureSnapshot(site:Site,q:Pick<SnapshotRequest,"core"|"controller"|"run">,boot:string):Promise<Omit<SnapshotFacts,keyof EnrollmentFacts|"deployPolicySha256"|"writers">> {
   const root=join(site.root,"herdr"), config=readLocalRoamIdentity(site.root);
   if (config.machineId!==site.machine || config.role!==site.role || !config.enabled) throw Error("snapshot-identity");
   const locks=await listIdLockOwners(root), records=await createProcessPresence(root).list();
@@ -224,7 +225,7 @@ export function readSiteSnapshot(site:Site,ref:SnapshotRef,cutSha256:string,work
 export const snapshotReasons:ReadonlySet<string>=new Set(['snapshot-managers','snapshot-roots','snapshot-installed','snapshot-inspection',
   'snapshot-shim','snapshot-policy','snapshot-node','snapshot-owner','snapshot-loader','snapshot-build','snapshot-identity',
   'snapshot-service','snapshot-sessions','snapshot-terminal','snapshot-freeBytes','snapshot-safetyBytes','snapshot-detachedPath',
-  'snapshot-priorGeneration','snapshot-enrollment','space-unavailable','snapshot-limit','snapshot-capture']);
+  'snapshot-priorGeneration','snapshot-enrollment','space-unavailable','snapshot-limit','snapshot-capture','snapshot-writer','argv-ambiguous']);
 export function verifySnapshotHold(q:SnapshotRequest,receipt:WireReceipt,bytes:Buffer):never {
   const [artifact]=receipt.artifacts;
   if (receipt.run!==q.run || receipt.machine!==q.target || receipt.nonce!==q.nonce || receipt.action!==q.action || receipt.role!=="observe" ||
@@ -243,11 +244,11 @@ export function verifySnapshotBytes(q:SnapshotRequest,receipt:WireReceipt,bytes:
   const doc=strictFleetJson(bytes);
   if (!keys(doc,"boot,facts,request") || doc.boot!==receipt.boot || canonicalJson(doc.request)!==canonicalJson(q) ||
       !bytes.equals(Buffer.from(canonicalJson(doc)))) throw Error("snapshot-conflict");
-  const required={managerInventory:'managers',jobs:'managers',roots:'roots',rootIdentities:'roots',installed:'installed',staticInspection:'inspection',shim:'shim'};
+  const required={managerInventory:'managers',jobs:'managers',roots:'roots',rootIdentities:'roots',installed:'installed',staticInspection:'inspection',shim:'shim',writers:'writer'};
   for(const [key,reason] of Object.entries(required)) {
     if(!doc.facts || typeof doc.facts!=='object' || !Object.hasOwn(doc.facts,key))throw Error(`snapshot-${reason}`);
   }
-  if (!keys(doc.facts,"activeBuild,activeCli,activeSha256,configSha256,deployPolicySha256,detachedPath,freeBytes,homes,installed,jobs,loader,loaderSha256,managerInventory,policySha256,priorGeneration,rootIdentities,roots,rosterSha256,safetyBytes,sessions,settingsSha256,shim,staticInspection")) throw Error("snapshot-conflict");
+  if (!keys(doc.facts,"activeBuild,activeCli,activeSha256,configSha256,deployPolicySha256,detachedPath,freeBytes,homes,installed,jobs,loader,loaderSha256,managerInventory,policySha256,priorGeneration,rootIdentities,roots,rosterSha256,safetyBytes,sessions,settingsSha256,shim,staticInspection,writers")) throw Error("snapshot-conflict");
   if (!Array.isArray(doc.facts.sessions)) throw Error('snapshot-sessions');
   const sessions=doc.facts.sessions.map(parseSession);
   if (sessions.some(s=>s.home.machine!==q.target || s.core!==q.core) || sessionDigest(sessions)!==doc.facts.rosterSha256 ||
@@ -255,7 +256,9 @@ export function verifySnapshotBytes(q:SnapshotRequest,receipt:WireReceipt,bytes:
   const policyBytes=Buffer.from(q.policy,'utf8'),policy=parseDeployPolicy(policyBytes),section=policy.machines[q.target];
   if (!section || hash(policyBytes)!==q.policySha256 || doc.facts.deployPolicySha256!==q.policySha256) throw Error('snapshot-policy');
   checkObservedPolicy(doc.facts,section,q.stage.node,{run:q.run,core:q.core});
-  return doc.facts as SnapshotFacts;
+  const facts=doc.facts as SnapshotFacts;
+  checkWriterSnapshot(facts.writers,facts,receipt.boot,facts.managerInventory.uid);
+  return facts;
 }
 
 /** Both the wire reader and the hub validate against their own policy copy. */

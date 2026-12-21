@@ -54,7 +54,9 @@ vi.mock('../deploy-route',async orig=>({...await orig<typeof import('../deploy-r
     facts:map(m=>{
       const homes=m===hub?[{machine:hub,sessionId:controller,owner:{pid:1,birth:'one'},epoch:1,role:'controller',build:'old'}]:[];
       const sessions=homes.map(home=>({home,core:'local',kind:'managed',launcher:'herdr-pane',uid:501,createdAt:1,boot:'test',terminal:'t',cwd:'/fixture',file:'/fixture/a',provider:'test',model:'test',thinking:'off'}));
-      return {...os.facts(m),rosterSha256:hash(sessions),settingsSha256:hash(m),homes,sessions};
+      const sha=hash(m),identity={uid:501,boot:'test',path:'/fixture/node',executable:sha,argvSha256:sha};
+      const writers={formerWritersSha256:sha,pins:[...homes.map(h=>({...identity,role:'owner',...h.owner})),{...identity,role:'service',pid:12,birth:'linux:123'}]};
+      return {...os.facts(m),writers,rosterSha256:hash(sessions),settingsSha256:hash(m),homes,sessions};
     })})}));
 const id=(i:number)=>`00000000-0000-4000-8000-${String(i).padStart(12,'0')}`;
 const machines=Array.from({length:8},(_,i)=>id(i+1)),hub=machines[0],run=id(10),controller=id(11);
@@ -151,6 +153,7 @@ test.for(['start','missing','mismatch','restore'])('launch through the enrolled 
     const read=documents(f);
     const delivery=await read(site,s.log);
     expect(delivery.approved).toEqual({managers,roots:{...f.roots,rootIdentities:f.rootIdentities},installed:f.installed,readiness:spec.stages![hub].receipt,staticInspection:f.staticInspection,shim:f.shim});
+    expect(delivery.current['writer-authority']).toMatchObject({name:'writer-authority.json',frame:{machine:hub,revision:s.log.revision,specSha256:s.log.specSha256,pins:f.writers.pins}});
     delivery.approved.managers.route.socket='/substitute';
     expect((await read(site,s.log)).approved.managers.route.socket).toBe(os.socket);
     for(const change of [{loader:'/other',shim:{...f.shim,path:'/other'}},{deployPolicySha256:sha},{priorGeneration:1},{shim:{...f.shim,sha256:hash('other')}},

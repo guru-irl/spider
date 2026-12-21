@@ -507,7 +507,7 @@ const fixtureOwner={async checkLaunch(){},async ownerOperation(){return 'trial' 
     members.set(machine,{core:roster[i].core,peer:null,route:i?route:null,ctx:{site,stage,verify:async()=>({ok:true}),local:i?null:route}});
   }
   const snapshots=map(m=>({from:{run,action:'snapshot' as const,slot:`observe-${m.replaceAll('-','')}`},artifact:{name:'snapshot.json',bytes:1,sha256:hash(m)}}));
-  const facts:Record<string,import('../deploy-snapshot').SnapshotFacts>=map((m,i)=>({homes:[roster[i].home],settingsSha256:hash(m),rosterSha256:sessionDigest([roster[i]]),policySha256:cut.policy,deployPolicySha256:cut.policy,
+  const facts:Record<string,import('../deploy-snapshot').SnapshotFacts>=map((m,i)=>({writers:{formerWritersSha256:hash(m),pins:[]},homes:[roster[i].home],settingsSha256:hash(m),rosterSha256:sessionDigest([roster[i]]),policySha256:cut.policy,deployPolicySha256:cut.policy,
     configSha256:hash('config'),loader:'/loader',loaderSha256:hash('loader'),activeBuild:release.build,activeCli:'/fixture/pkg/dist/roam/cli.mjs',activeSha256:hash('cli'),
     jobs:[i ? {mode:'supervisor-v0' as const,label:'spider-roam-supervisor-v0.service',definitionSha256:hash('unit'),node:'/fixture/node',path:'/bin',active:false as const,pid:null,birth:null}
       : {mode:'hub-v0' as const,label:'com.spider.roam.hub-v0',definitionSha256:hash('unit'),node:'/fixture/node',path:'/bin',active:true as const,pid:12,birth:'birth'}],

@@ -669,7 +669,7 @@ test("only the enrolled box route can settle a pre-spec snapshot",async({onTestF
   expect(verify).toHaveBeenCalledWith(f.route,f.peer,f.site,stage);
   const request=[...f.files.keys()].find(file=>file.endsWith("/request.json"))!,q=parseSnapshot(f.files.get(request)!);
   const slot=request.slice(0,-"request.json".length);
-  const facts={homes:[],sessions:[],rosterSha256:hash("[]"),settingsSha256:sha,policySha256:sha,deployPolicySha256:cut.policy,loader:"/loader",loaderSha256:sha,
+  const facts={writers:{formerWritersSha256:sha,pins:[]},homes:[],sessions:[],rosterSha256:hash("[]"),settingsSha256:sha,policySha256:sha,deployPolicySha256:cut.policy,loader:"/loader",loaderSha256:sha,
     activeCli:"/fixture/pkg/dist/roam/cli.mjs",activeSha256:sha,activeBuild:fixtureBuild.join("\n"),configSha256:sha,
     freeBytes:1000,safetyBytes:10,priorGeneration:0,detachedPath:`${dirname(stage.node.path)}:/bin`,
     jobs:[{mode:"supervisor-v0",label,definitionSha256:sha,node:"/fixture/node",path:"/bin",active:false,pid:null,birth:null}],

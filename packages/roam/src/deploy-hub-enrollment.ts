@@ -1,3 +1,4 @@
+import {writerDocument} from './deploy-writer-enrollment';
 import {checkObservedPolicy} from './deploy-snapshot';
 import {parseDeployPolicy,type DeployPolicy} from './deploy-ledger-policy';
 import {validSnapshots,validStages} from './deploy-snapshot-map';
@@ -84,7 +85,10 @@ export function snapshotDocuments(root:string,owner:OwnerDeployment,header:Trial
     const fixed=validate(site);
     const mutable=await current(structuredClone(site),structuredClone(log));
     requireEnrollment(!Object.keys(mutable).some(key=>Object.hasOwn(fixed,key)||['approval','scope','sessions','manifest'].includes(key)),'shadow');
-    return structuredClone({approved:fixed,current:mutable});
+    requireEnrollment(!Object.hasOwn(mutable,'writer-authority'),'shadow');
+    const machine=site.machine,{writers,rosterSha256}=observed[machine];
+    const authority=writerDocument({machine,specSha256,revision:log.revision,snapshot:references[machine],rosterSha256,writers});
+    return structuredClone({approved:fixed,current:{...mutable,'writer-authority':authority}});
   };
 }
 

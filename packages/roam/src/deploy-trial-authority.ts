@@ -21,7 +21,7 @@ export async function preStopScope(record:RetainedSite):Promise<PreStopScope>{
   const reobserve=()=>{checkDiscoveryScope(discovery);return formerWritersIndependent(site,discovery.roots);};
   const former=await reobserve();
   await record.current();
-  if(former.machine!==site.machine) throw Error('trial-former-writers-unbound');
+  if(former.machine!==site.machine || writerDigest(former)!==record.snapshot.writers.formerWritersSha256) throw Error('trial-former-writers-unbound');
   return {reobserve,authority:{snapshot,rosterSha256,formerWritersSha256:writerDigest(former)},former,
     roots:discovery.roots,transcriptRoots:discovery.transcriptRoots,sessions};
 }

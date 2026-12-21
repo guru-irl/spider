@@ -1,3 +1,5 @@
+import type {WriterFrame} from './deploy-writer-enrollment';
+import {processArguments} from './deploy-trial-children';
 import { lstatSync } from 'node:fs';
 import { join, isAbsolute } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -22,7 +24,7 @@ import { captureLedgerRoster, ledgerCensus, type CapturedRoster } from './deploy
 import { writerIO, type LedgerEvidence } from './deploy-ledger-writers';
 import { ledgerPlatform } from './deploy-ledger-descriptors';
 import type { Inventory } from './deploy-ledger-sources';
-import type {PreStopScope,PreStopAuthority} from './deploy-trial-authority';
+import type {PreStopScope} from './deploy-trial-authority';
 
 const same=(a:unknown,b:unknown)=>canonicalJson(a)===canonicalJson(b);
 function requireEvidence(ok:unknown):asserts ok {if (!ok) throw Error('trial-roster-unproven');}
@@ -75,21 +77,21 @@ export type WriterEnrollment={
   pins(state:MigrationState,site:Site,inventory:Inventory|PreStopScope):Promise<LedgerEvidence['pins']>;
 };
 /** Pinned processes originate in a separate, authenticated enrollment or job record. */
-export function journalWriterEnrollment(roots:readonly string[],resolve:(state:MigrationState,site:Site)=>Promise<Pin>):WriterEnrollment {
+export function journalWriterEnrollment(roots:readonly string[],resolve:(state:MigrationState,site:Site)=>Promise<WriterFrame>):WriterEnrollment {
   return {roots:[...roots],async pins(state,site,inventory){
     trialView(state);
-    const pin=await resolve(state,site);
-    if (!pin || pin.machine!==site.machine || pin.ref.from.run!==state.spec.run || pin.ref.artifact.name!=='writer-authority.json')
-      throw Error('trial-writer-pins-missing');
-    const frame=document(site,pin.ref) as {machine:string;specSha256:string;revision:number;inventory?:string;authority?:PreStopAuthority;pins:LedgerEvidence['pins']};
+    const frame=await resolve(state,site);
     if (frame.machine!==site.machine || frame.specSha256!==state.specSha256 || frame.revision!==state.revision ||
-        ('authority' in inventory ? frame.inventory!==undefined || !frame.authority || !same(frame.authority,inventory.authority) : frame.inventory!==inventory.digest) || !Array.isArray(frame.pins)) throw Error('trial-writer-pins-stale');
+        !same(frame.authority.snapshot,state.spec.snapshots?.[site.machine]) ||
+        ('authority' in inventory && !same(frame.authority,inventory.authority))) throw Error('trial-writer-pins-stale');
     const platform=ledgerPlatform(process.platform);
     const pins:LedgerEvidence['pins']=[];
     for (const expected of frame.pins) {
       requireEvidence(Number.isSafeInteger(expected.pid) && expected.pid>0 && ['owner','broker','service','excluded','child'].includes(expected.role));
       const live=await platform.probe(expected.pid);
-      requireEvidence(live && live.uid===expected.uid && live.boot===expected.boot && live.birth===expected.birth &&
+      if(!live)continue; // The census independently requires all live owners, services and children.
+      requireEvidence(createHash('sha256').update(canonicalJson(await processArguments(expected.pid))).digest('hex')===expected.argvSha256);
+      requireEvidence(live.uid===expected.uid && live.boot===expected.boot && live.birth===expected.birth &&
         live.executable===expected.executable && (!expected.path || live.path===expected.path));
       pins.push({...expected,path:live.path});
     }

@@ -1,6 +1,7 @@
 import {observeApprovedRoots} from "../deploy-site-producers";
 import {sitePreparation} from '../deploy-site-preparation';
 import {retiredInventoryFromProof} from '../deploy-ledger-sources';
+import {writerDocument} from '../deploy-writer-enrollment';
 import * as authority from '../deploy-trial-authority';
 import {withTrialRecord} from '../deploy-ledger-grant';
 import {join} from 'node:path';
@@ -141,7 +142,7 @@ async function fixture(phase:'paused'|'settle'|'restore'|'busy'|'unpublished'|'f
   const documents:Record<string,unknown>={manifest,approval,scope,sessions,managers:{route,uid:process.getuid!(),platform:'linux'},roots:{rootIdentities:observeApprovedRoots([root]),roots:[root],formerWriters:[],state:[],transcriptRoots:[root]},
     installed:{treeSha256:workers[machine],packageDir:root,bundleSha256:d,handler:{nodeSha256:d}},delivery,health:[]};
   Object.assign(documents,{readiness:spec.stages![machine].receipt,staticInspection:{version:'1.2.3'},shim:{...shim,mode:'active'}});
-  fake.snapshot={...structuredClone(documents),managerInventory:documents.managers,rootIdentities:observeApprovedRoots([root]),roots:{roots:[root],formerWriters:[],state:[],transcriptRoots:[root]},deployPolicySha256:scope.policy,activeBuild:fixtureBuild.join('\n'),activeCli:'/cli',activeSha256:d,loader,loaderSha256:shim.sha256,homes:sessions.map(s=>s.home),rosterSha256:sessionDigest(sessions),settingsSha256:settings[machine],policySha256:d,configSha256:d,jobs:[]} as unknown as SnapshotFacts;
+  fake.snapshot={...structuredClone(documents),writers:{formerWritersSha256:authority.formerWritersSha256,pins:[]},managerInventory:documents.managers,rootIdentities:observeApprovedRoots([root]),roots:{roots:[root],formerWriters:[],state:[],transcriptRoots:[root]},deployPolicySha256:scope.policy,activeBuild:fixtureBuild.join('\n'),activeCli:'/cli',activeSha256:d,loader,loaderSha256:shim.sha256,homes:sessions.map(s=>s.home),rosterSha256:sessionDigest(sessions),settingsSha256:settings[machine],policySha256:d,configSha256:d,jobs:[]} as unknown as SnapshotFacts;
   if(unchanged){
     const result=log.journal[pause.revision];
     if(result.event.kind!=='success')throw Error('pause');
@@ -204,7 +205,8 @@ async function fixture(phase:'paused'|'settle'|'restore'|'busy'|'unpublished'|'f
     }
   }
   const approved={spec,documents};write(join(retained,'approved.json'),approved);
-  const body={approvedSha256:hash(approved),seq:0,prev:null,log,documents:{}};
+  const doc=writerDocument({machine,specSha256:hash(spec),revision:log.revision,snapshot:authority.snapshot,rosterSha256:authority.rosterSha256,writers:fake.snapshot.writers});
+  const body={approvedSha256:hash(approved),seq:0,prev:null,log,documents:{'writer-authority':doc}};
   const head=hash(body);write(join(retained,'log.json'),{...body,digest:head});
   const bindings={ports:()=>ports,triggers:{sample:die,setKeep:die,setTrigger:die},probe:{syncHelper:helper,exclusion:die},
     launch:{restart:{},syncRevoked:async()=>true,health:async()=>({machine,run,boot,backlog:0,connected:[]}),exited:die},barrier:die,

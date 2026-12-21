@@ -1,0 +1,111 @@
+import {createHash} from 'node:crypto';
+import {basename,join} from 'node:path';
+import {canonicalJson,type Job,type Session,type Site} from './deploy-wire';
+import {parseProcessCandidates} from './deploy-processes';
+import {formerWritersIndependent,parseWriterTable,type LedgerEvidence,type WriterIO} from './deploy-ledger-writers';
+import {configuredMcpChild,identifyPiChild,type KnownPiChild,type ObservedPiChild} from './deploy-ledger-pause';
+import {ledgerPlatform} from './deploy-ledger-descriptors';
+import {processArguments} from './deploy-trial-children';
+import type {PreStopAuthority} from './deploy-trial-authority';
+import type {SnapshotRef} from './deploy-snapshot-map';
+
+const hash=(value:unknown)=>createHash('sha256').update(canonicalJson(value)).digest('hex');
+function requireWriter(ok:unknown):asserts ok {if(!ok)throw Error('snapshot-writer');}
+type Identity=LedgerEvidence['pins'][number] & {argvSha256:string};
+export type WriterSnapshot={formerWritersSha256:string;pins:Identity[]};
+type Input={sessions?:readonly Session[];jobs:readonly Job[];packageDir?:string};
+type Reads=Pick<WriterIO,'probe'|'table'> & {argv:typeof processArguments;former:typeof formerWritersIndependent};
+
+function childIdentity(site:Site,input:Input,observed:ObservedPiChild,exe:string):KnownPiChild {
+  const {session,pid,birth,argv}=observed,argv0=argv[0];
+  const configured=configuredMcpChild(observed,site.agentDir,process.platform);
+  if(configured)return configured;
+  requireWriter(argv0===exe);
+  const prefix=(kind:'broker'|'embedding'|'subagent',argvPrefix:readonly string[])=>
+    identifyPiChild(observed,{kind,session,pid,birth,argv0,argvPrefix});
+  const broker=input.packageDir && prefix('broker',[join(input.packageDir,'dist/intercom/broker.mjs')]);
+  const offset=basename(argv0)==='pi'?0:1;
+  const child=broker || prefix('embedding',argv.slice(1,4)) || prefix('subagent',argv.slice(1,offset+(argv[offset+2]==='json'?4:3)));
+  requireWriter(child);return child;
+}
+
+/** The snapshot receipt binds argument vectors by digest; never publish command-line secrets. */
+export async function captureWriters(site:Site,input:Input,roots:readonly string[],boot:string,
+    io:Reads={...ledgerPlatform(process.platform),argv:processArguments,former:formerWritersIndependent}):Promise<WriterSnapshot>{
+  const former=await io.former(site,roots),table=parseWriterTable(await io.table());
+  requireWriter(former.machine===site.machine && input.sessions);
+  const owners=new Map<number,Session>(),services=new Map<number,string>();
+  for(const session of input.sessions){
+    const owner=session.home.owner;
+    requireWriter(owner && session.boot===boot && table.has(owner.pid) && !owners.has(owner.pid));
+    owners.set(owner.pid,session);
+  }
+  for(const job of input.jobs)if(job.active){
+    requireWriter(table.has(job.pid) && !owners.has(job.pid) && !services.has(job.pid));services.set(job.pid,job.birth);
+  }
+  const pins:Identity[]=[];
+  for(const {pid,parent,command,uid} of table.values()){
+    const owner=owners.get(pid),service=services.get(pid);
+    const seen=new Set([pid]);let ancestor=parent;
+    while(table.has(ancestor) && !owners.has(ancestor)){
+      requireWriter(!seen.has(ancestor));seen.add(ancestor);ancestor=table.get(ancestor)!.parent;
+    }
+    const host=owners.get(ancestor),kind=parseProcessCandidates(`${pid} ${command}`)[0]?.kind;
+    if(!owner && !service && !host && !kind)continue;
+    const live=await io.probe(pid);
+    requireWriter(live?.path && live.boot===boot && live.uid===uid);
+    const {birth,path,executable}=live,argv=await io.argv(pid);
+    requireWriter(argv.length && argv[0]);
+    let role:Identity['role'],child:KnownPiChild|undefined;
+    if(owner){
+      requireWriter(!host && kind==='pi' && owner.uid===uid && owner.home.owner?.birth===birth);role='owner';
+    }else if(service){
+      requireWriter(!host && service===birth);role='service';
+    }else if(host){
+      child=childIdentity(site,input,{session:host.home.sessionId,pid,birth,argv},path);
+      role=child.kind==='broker'?'broker':'child';
+    }else{
+      requireWriter(kind==='broker' && input.packageDir && argv[0]===path && argv[1]===join(input.packageDir,'dist/intercom/broker.mjs'));
+      role='broker';
+    }
+    const end=await io.probe(pid);
+    requireWriter(end && end.birth===birth && end.boot===boot && end.executable===executable && end.uid===uid && end.path===path);
+    pins.push({pid,uid,boot,birth,path,executable,role,argvSha256:hash(argv),...(child?{child}:{})});
+  }
+  return {formerWritersSha256:hash(former),pins:pins.sort((a,b)=>a.pid-b.pid)};
+}
+
+type Enrollment={machine:Site['machine'];specSha256:string;revision:number;snapshot:SnapshotRef;rosterSha256:string;writers:WriterSnapshot};
+export type WriterFrame={machine:Site['machine'];specSha256:string;revision:number;authority:PreStopAuthority;pins:Identity[]};
+type WriterDocument={name:'writer-authority.json';sha256:string;frame:WriterFrame};
+export function writerDocument({machine,specSha256,revision,snapshot,rosterSha256,writers}:Enrollment):WriterDocument{
+  requireWriter(writers && /^[a-f0-9]{64}$/.test(writers.formerWritersSha256) && Array.isArray(writers.pins));
+  const authority={snapshot,rosterSha256,formerWritersSha256:writers.formerWritersSha256};
+  const frame={machine,specSha256,revision,authority,pins:structuredClone(writers.pins)};
+  return {name:'writer-authority.json',sha256:hash(frame),frame};
+}
+export function verifyWriterDocument(input:Enrollment,value:unknown):WriterFrame{
+  const expected=writerDocument(input);
+  if(canonicalJson(expected)!==canonicalJson(value))throw Error('trial-writer-authority-mismatch');
+  return expected.frame;
+}
+
+export function checkWriterSnapshot(value:WriterSnapshot,input:Input,boot:string,uid:number):void{
+  requireWriter(value && /^[a-f0-9]{64}$/.test(value.formerWritersSha256) && Array.isArray(value.pins));
+  const owners=new Map(input.sessions?.map(s=>[s.home.owner?.pid,s]));
+  const services=new Map(input.jobs.flatMap(j=>j.active?[[j.pid,j.birth] as const]:[]));
+  const seen=new Set<number>();
+  for(const pin of value.pins){
+    requireWriter(pin && Number.isSafeInteger(pin.pid) && pin.pid>0 && !seen.has(pin.pid) && pin.uid===uid && pin.boot===boot &&
+      typeof pin.birth==='string' && pin.birth && pin.path?.startsWith('/') && /^[a-f0-9]{64}$/.test(pin.executable) && /^[a-f0-9]{64}$/.test(pin.argvSha256));
+    seen.add(pin.pid);
+    if(pin.role==='owner')requireWriter(!pin.child && owners.get(pin.pid)?.home.owner?.birth===pin.birth && owners.delete(pin.pid));
+    else if(pin.role==='service')requireWriter(!pin.child && services.get(pin.pid)===pin.birth && services.delete(pin.pid));
+    else {
+      requireWriter(pin.role==='broker' || pin.role==='child' && pin.child);
+      if(pin.child)requireWriter(pin.child.pid===pin.pid && pin.child.birth===pin.birth && (pin.child.kind==='broker')===(pin.role==='broker') &&
+        input.sessions?.some(s=>s.home.sessionId===pin.child!.session));
+    }
+  }
+  requireWriter(!owners.size && !services.size);
+}

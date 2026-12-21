@@ -1,3 +1,4 @@
+import {fixtureLaunchAdapter,stoppedLaunch} from './restore-test-support';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -176,9 +177,7 @@ test.each(['in flight','unknown','stale','early read','late read','foreign obser
 });
 
 vi.mock('../../../subagents/src/process-identity',()=>({processStartTime:()=> 'current'}));
-vi.mock('../launcher',()=>({createExactLaunchAdapter:({hc}:{hc:{run(request:object):Promise<unknown>}})=>({
-  launch:()=>hc.run({argv:['pi'],env:{}}),
-})}));
+vi.mock('../launcher',()=>({createExactLaunchAdapter:(args:Parameters<typeof fixtureLaunchAdapter>[0])=>fixtureLaunchAdapter(args)}));
 async function restart(kind:'abort'|'trial'='abort') {
   const {site,home,other,run,settings,store,request} = fixture();
   await setAdmission(site.root,run,'roster');
@@ -196,7 +195,8 @@ async function restart(kind:'abort'|'trial'='abort') {
   const strict = kind==='trial'?'migration':'compatible';
   const census = store(hash('stop'),'act','census-0123456789abcdef.json',{version:1,strictness:strict,unknown:0,unknownSessions:[],unknownWriters:[],
     homes:[{...home,owner:null}],turns:[{session:id,owner:home.owner,state:'stopped',boot:'boot'}],busy:[],details:[],auxiliaries:[],holders:[],tiedBrokers:[],
-    final:[{session:id,leaf:'b',bytes:text.length,sha256:hash(text)}],writers:{name:'writers.json',sha256:hash('writers'),bytes:2}});
+    final:[{session:id,leaf:'b',bytes:text.length,sha256:hash(text),
+      ...strict==='migration'?await stoppedLaunch(site,run,session,join(cwd,'core.sock'),pi.path):{}}],writers:{name:'writers.json',sha256:hash('writers'),bytes:2}});
   const inputs:RestartInputs = {version:1,generation:0,sessions:[session],selection,census,pi,core:{coreId:'core',socket:join(cwd,'core.sock')},
     expectedBuild:home.build,settingsSha256:settings,selectionSha256:restartSelectionSha256(id,selection),strict};
   const q = request('restart',3,inputs);

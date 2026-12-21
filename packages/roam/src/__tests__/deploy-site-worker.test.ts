@@ -31,7 +31,7 @@ import {trialJournal} from './deploy-ledger-journal-fixture';
 import {actionId,artifactPath,canonicalJson,encodeReceipt,encodeRequest,type Site,type Request} from '../deploy-wire';
 import {changedTrialSites,replayMigration,type MigrationSpec,type MigrationPorts,type Pin} from '../fleet-migration';
 import {presenceBuild,workerPins} from '../fleet-record';
-import {inertNotice,captureLegacyShim,saveLegacyFence,installLegacyFence} from '../deploy-legacy-shim';
+import {inertTemplatePath,inertNotice,captureLegacyShim,saveLegacyFence,installLegacyFence} from '../deploy-legacy-shim';
 import {setAdmission,readAdmission,bindLaunch,takeLaunchFile,readBoundLaunch,readCompletedLaunch} from '../deploy-admission';
 import {savePause} from '../maintenance-cli';
 import {physicalTrialGrant,type SiteBindings} from '../deploy-site-handlers';
@@ -143,6 +143,9 @@ async function fixture(phase:'paused'|'settle'|'restore'|'busy'|'unpublished'|'f
   const entries=['dist/roam/legacy-binding.mjs','scripts/release/legacy-wrapper.mjs'].map(path=>{
     write(join(stageDir,path),Buffer.from(path));return {path,size:path.length,sha256:sha(path),exec:false};
   });
+  const template=readFileSync(inertTemplatePath);
+  write(join(stageDir,inertTemplatePath),template);
+  entries.push({path:inertTemplatePath,size:template.length,sha256:sha(template),exec:false});
   const targetRow={platform:process.platform as 'linux'|'darwin',arch:process.arch as 'x64'|'arm64',nodePath:realpathSync(process.execPath),nativeFrom:'policy' as const};
   const local={...targetRow,sha256:sha('helper')},helperFile='v14-sync.mjs';
   const helpers:SyncHelpers=map(()=>local);
@@ -210,6 +213,7 @@ async function fixture(phase:'paused'|'settle'|'restore'|'busy'|'unpublished'|'f
   write(join(directory,from.action,'act/site-fence.json'),{...fence,machine,run,action:from.action});
   const journal=put(from.action,'journal.json',{version:1,source:from,prior:external,generation:2});
   put(from.action,'site-inhibition.json',journal);
+  put(from.action,'inhibit.json',{version:1,run,generation:2,prior:external.artifact.sha256});
   const first={owners:[],at:fence.startedAt,coverage:d,brokers:[],children:[]};
   const authority={rosterSha256:sessionDigest(sessions),formerWritersSha256:hash({machine,stores:[],state:[],transcripts:[]}),snapshot:spec.snapshots![machine]};
   const binding=hash({run,machine,spec:hash(spec),worker:workers[machine],inputs,authority,route,shimAction:legacyAction,children:[]});
@@ -847,12 +851,10 @@ it.each(['available','unavailable','missing-admission','conflicting-admission','
   const checkpoint={generation:fence.generation,boot:fence.boot,startedAt:fence.startedAt};
   const journal=JSON.parse(readFileSync(join(actionDir,'site-inhibition.json'),'utf8'));
   recordPauseHold(f.site,request,{binding:hash(['cut',hub]),fence:checkpoint,journal,shimAction:actionId(request.action,hub,'pause',state.specSha256,0)});
-  f.documents.launches=(['resume','finish'] as const).map((step,i)=>({root,request:{version:1,run,step,verb:step,role:'act',action:actionId(run,hub,step,hash(f.spec),90+i),
-    nonce:id(600+i),revision:state.revision,intentAt:Date.now(),parent:run,ordinal:90+i,target:hub,workerSha256:f.spec.workers[hub],
-    specSha256:state.specSha256,inputsSha256:hash({}),input:{name:'spec.json',sha256:state.specSha256,bytes:encoded(f.spec).length}},inputs:{}}));
   const writerAuthority=writerDocument({machine:hub,specSha256:state.specSha256,revision:state.revision,snapshot:f.spec.snapshots![hub],
     rosterSha256:fake.snapshot.rosterSha256,writers:fake.snapshot.writers});
-  const approved={spec:f.spec,documents:f.documents},body={approvedSha256:hash(approved),seq:0,prev:null,log,documents:{'writer-authority':writerAuthority}};
+  const approved={spec:f.spec,documents:f.documents},body={approvedSha256:hash(approved),seq:0,prev:null,log,documents:{'writer-authority':writerAuthority,
+    'journal-evidence':{machine:hub,logSha256:hash(log),sync:null}}};
   f.head=hash(body);
   for(const [name,value] of [['approved.json',approved],['log.json',{...body,digest:f.head}]] as const){
     const path=join(f.retained,name),next=`${path}.next`;writeFileSync(next,encoded(value),{mode:0o600,flag:'wx'});renameSync(next,path);
@@ -890,11 +892,13 @@ it.each(['available','unavailable','missing-admission','conflicting-admission','
     expect(await readAdmission(f.site.root)).not.toMatchObject({mode:'normal'});
     return;
   }
+  const restoreRoot=state.roots.find(row=>row.intent.action===root)!;
+  const finishAction=actionId(run,hub,'finish',state.specSha256,restoreRoot.ordinal+1);
   if(keep==='missing-admission' || keep==='conflicting-admission'){
     const normal=aggregate.ports.normal;
     aggregate.ports.normal=async(...args)=>{
       await normal(...args);
-      const file=artifactPath(f.site,run,actionId(run,hub,'finish',state.specSha256,91),'act','admission-restored.json');
+      const file=artifactPath(f.site,run,finishAction,'act','admission-restored.json');
       if(keep==='missing-admission')unlinkSync(file);else writeFileSync(file,encoded({version:1,mode:'normal',previous:d}),{mode:0o600});
     };
     await expect(restoreTrial(aggregate.driver,null,rows,aggregate.ports)).rejects.toThrow('admission-recovery-unproven');
@@ -911,7 +915,6 @@ it.each(['available','unavailable','missing-admission','conflicting-admission','
   expect(existsSync(join(actionDir,'ledger-permit.json'))).toBe(false);
   const shimAction=actionId(request.action,hub,'pause',state.specSha256,0);
   expect(existsSync(artifactPath(f.site,run,shimAction,'act','shim-recovered.json'))).toBe(true);
-  const finishAction=actionId(run,hub,'finish',state.specSha256,91);
   expect(existsSync(artifactPath(f.site,run,finishAction,'act','admission-restored.json'))).toBe(true);
   const proof=f.scenario.proof('restored',hub,root);f.scenario.add({kind:'finish',action:root,pin:proof});f.scenario.add({kind:'close',outcome:'trial-restored',effects:[]});
   expect(f.replay().outcome).toBe('trial-restored');

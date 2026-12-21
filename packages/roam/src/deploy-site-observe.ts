@@ -1,5 +1,5 @@
 import {journalDelivery} from './deploy-trial-authority';
-import {recoveryBroker} from './deploy-recovery-grants';
+import {recoveryBroker,recoveryGrant} from './deploy-recovery-grants';
 import {verifySpentReceipt} from './deploy-terminal-record';
 import {restorationPermit} from './deploy-ledger-pause';
 import {managerTransition} from './deploy-manager-transition';
@@ -19,7 +19,7 @@ import {recoveryRoster} from './deploy-recovery-roster';
 import {stoppedCensus} from './deploy-recovery-census';
 import {readSiteArtifact,reserveObservation} from './deploy-site-fence';
 import {requireSite,sha} from './deploy-site-physical';
-import {artifactPath,canonicalJson,encodeRequest,parseRequest,parseSession,strictFleetJson,type Request,type Session,type Site} from './deploy-wire';
+import {artifactPath,canonicalJson,encodeRequest,parseSession,strictFleetJson,type Request,type Session,type Site} from './deploy-wire';
 import {privateBytes,publishEvidence} from './fleet-observe';
 import type {RetainedSite} from './deploy-site-record';
 import type {PreStopScope} from './deploy-stop-types';
@@ -258,14 +258,10 @@ export function siteObservations(record:RetainedSite,site:Site,basis:PreStopScop
     let admissionRecovery:{closed:Pin['ref'];receipt:Pin['ref']}|undefined;
     if(prior.recovery && mode==='normal'){
       try {
-        const grants=record.document<{root:string;request:Request}[]>('launches');
         const request=(step:'resume'|'finish')=>{
-          const matches=grants.filter(g=>g.root===root.intent.action && g.request.step===step && !g.request.session);
-          requireSite(matches.length===1,'admission-recovery-unproven');
-          const q=parseRequest(encode(matches[0].request));
-          requireSite(q.run===run && q.target===machine && q.parent===run && q.step===step && q.verb===step &&
-            q.role==='act' && q.specSha256===state.specSha256 && q.workerSha256===approved.workers[machine] &&
-            privateBytes(artifactPath(site,run,q.action,'act','request.json'),65536).equals(encodeRequest(q)),'admission-recovery-unproven');
+          const {request:q}=recoveryGrant(record,root,step);
+          requireSite(privateBytes(artifactPath(site,run,q.action,'act','request.json'),65536).equals(encodeRequest(q)),
+            'admission-recovery-unproven');
           return q;
         };
         const resume=request('resume'),finish=request('finish');

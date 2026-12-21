@@ -474,7 +474,7 @@ function replay(raw:unknown,expected:MigrationSpec,ports:MigrationPorts,director
           if (c.verb==="catalog:retire") requireRow(e.pin.ref.artifact.name==="retirement.json");
           checkRef(e.observation,run,c.action,"observe");
         } else {
-          requireRow((cut.mode==="trial" ? e.outcome==="failed" : ["failed","unknown","unpublished"].includes(e.outcome)) && e.pin===null);
+          requireRow(e.outcome==="failed" && e.pin===null);
           if (e.observation!==null) checkRef(e.observation,run,c.action,"observe");
           state.outcome="blocked";
         }

@@ -577,7 +577,7 @@ test("first write reserves and latches in one revision and never redispatches",a
   expect(sends).toHaveLength(1);
 });
 
-test("apply starts only after the repeat preflight; an unknown first write remains latched",()=>{
+test("apply keeps the first-write latch and rejects nonterminal child results",()=>{
   const apply:MigrationSpec = {...spec,cut:{...spec.cut,mode:"apply"}};
   const s = scenario(apply); s.prepare();
   const parent = s.begin("convert");
@@ -587,7 +587,11 @@ test("apply starts only after the repeat preflight; an unknown first write remai
   for (const [i,m] of machines.entries()) s.child(parent,m,"db:preflight",i,"convert");
   const action = s.child(parent,hub,"db:apply",0,"convert");
   const event = s.log.journal.at(-1)!.event;
-  Object.assign(event,{outcome:"unknown",pin:null,observation:null});
+  for (const outcome of ["unknown", "unpublished"]) {
+    Object.assign(event,{outcome,pin:null,observation:null});
+    expect(()=>replayMigration(s.log,apply,ports),outcome).toThrow("record-invalid");
+  }
+  Object.assign(event,{outcome:"failed",pin:null,observation:null});
   const state = replayMigration(s.log,apply,ports);
   expect(state.firstApply).toEqual(pin(hub,s.last[hub]!));
   expect(state.children.at(-1)?.action).toBe(action);

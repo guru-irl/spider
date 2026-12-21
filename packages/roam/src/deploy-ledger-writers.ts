@@ -8,7 +8,7 @@ import { createHash } from 'node:crypto';
 import { lstat, readdir, realpath } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { listIdLockOwners } from '@spider/herdr/sessions/id-lock';
+import { inspectIdLock, listIdLockOwners } from '@spider/herdr/sessions/id-lock';
 import { createSessionLeases } from '@spider/herdr/sessions/lease';
 import { parseJournalJson } from '@spider/db-core/roam/codec';
 import { createProcessPresence } from '@spider/herdr/sessions/presence';
@@ -614,7 +614,20 @@ function brokerProof(site: Site, snapshot: ProcessSnapshot, data: LedgerEvidence
     return { pid: socket.pid, birth: broker.birth, clients };
   });
 }
-function checkLegacy(snapshot: ProcessSnapshot, data: LedgerEvidence, brokers: StrictSnapshot['brokers'], children:readonly KnownPiChild[]) {
+type Preparing={session:string;action:string};
+/** The launcher holds the target's ID lock for exactly one handoff while
+ * checking the full roster a second time, immediately before terminal.run. */
+async function preparedWorker(site:Site,input:Basis,saved:readonly Session[],snapshot:ProcessSnapshot,handoff?:Preparing){
+  if(!handoff)return;
+  const {session,action}=handoff,row=saved.find(s=>s.home.sessionId===session);
+  check('authority' in input && row?.home.owner && snapshot.absent.some(item=>isDeepStrictEqual(item,row.home.owner)));
+  const lock=await inspectIdLock(join(site.root,'herdr'),session),pid=process.pid;
+  check(lock && lock.identity.pid===pid && lock.bootId===snapshot.boot && lock.pendingOperationId===action &&
+    lock.pendingFile===row.file && lock.pendingCoreId===row.core && startedWorker(site,input.authority.snapshot.from.run,pid,lock.identity.startIdentity));
+  return {session,action,pid,birth:lock.identity.startIdentity};
+}
+type Prepared=Awaited<ReturnType<typeof preparedWorker>>;
+function checkLegacy(snapshot: ProcessSnapshot, data: LedgerEvidence, brokers: StrictSnapshot['brokers'], children:readonly KnownPiChild[],prepared:Prepared) {
   const issues = snapshot.unknownWriters ?? [];
   check(snapshot.jobs.every(validJob));
   check(snapshot.unknown === issues.length && !snapshot.rosterProblems?.length && snapshot.busy.length === snapshot.details.length);
@@ -629,6 +642,12 @@ function checkLegacy(snapshot: ProcessSnapshot, data: LedgerEvidence, brokers: S
   const accounted: UnknownWriter[] = [{ kind: 'inventory-incomplete' },
   ...brokers.map(({ pid, birth }) => ({ kind: 'broker', pid, birth })),
   ...data.feeds.map(({ session, pid, birth }) => ({ kind: 'feed', session, pid, birth }))];
+  if(prepared){
+    const {session,action,pid,birth}=prepared;
+    const expected=[{kind:'pending',session,id:action},{kind:'lock',session,pid,birth}];
+    check(expected.every(item=>issues.some(issue=>isDeepStrictEqual(item,issue))));
+    accounted.push(...expected);
+  }
   for (const issue of issues) {
     const index = accounted.findIndex(expected => isDeepStrictEqual(expected, issue));
     check(index >= 0); accounted.splice(index, 1);
@@ -642,7 +661,7 @@ function stableSnapshot(snapshot: ProcessSnapshot) {
     })
   };
 }
-async function classify(site: Site, saved: readonly Session[], input: Basis, io: WriterIO, snapshot: ProcessSnapshot, busyOwners:ReadonlySet<string>): Promise<StrictSnapshot> {
+async function classify(site: Site, saved: readonly Session[], input: Basis, io: WriterIO, snapshot: ProcessSnapshot, busyOwners:ReadonlySet<string>,handoff?:Preparing): Promise<StrictSnapshot> {
   check(io.former && io.evidence && snapshot.boot && Number.isSafeInteger(snapshot.uid) && snapshot.uid >= 0);
   const former = structuredClone(await io.former());
   if('authority' in input) check(isDeepStrictEqual(input.former,former));
@@ -664,7 +683,8 @@ async function classify(site: Site, saved: readonly Session[], input: Basis, io:
     return identifyDescendants(site,owners,table,children,io.argv,io.probe);
   }
   const children=await descendants();
-  checkLegacy(snapshot, data, brokers, children.saved);
+  const prepared=await preparedWorker(site,input,saved,snapshot,handoff);
+  checkLegacy(snapshot, data, brokers, children.saved,prepared);
   const pins = new Map(data.pins.map(pin => [pin.pid, pin]));
   check(pins.size === data.pins.length);
   if('authority' in input){
@@ -683,6 +703,8 @@ async function classify(site: Site, saved: readonly Session[], input: Basis, io:
   for (const claim of data.claims) {
     check(positive(claim.pid) && claim.birth && claim.session);
     if (!table.has(claim.pid)) stopped.add(claim.pid);
+    else if(prepared && claim.session===prepared.session && claim.pid===prepared.pid)
+      check(claim.birth===prepared.birth && claim.boot===snapshot.boot && pins.get(claim.pid)?.birth===claim.birth);
     else check(owners.get(claim.pid) === claim.session && pins.get(claim.pid)?.birth === claim.birth && (claim.boot === undefined || claim.boot === snapshot.boot));
   }
   for (const item of snapshot.absent) {
@@ -733,7 +755,8 @@ async function classify(site: Site, saved: readonly Session[], input: Basis, io:
   check(isDeepStrictEqual(data, await io.evidence(input)));
   check(isDeepStrictEqual(former, await io.former()));
   const final = await io.snapshot(site, saved);
-  checkLegacy(final, data, brokers,children.saved);
+  check(isDeepStrictEqual(prepared,await preparedWorker(site,input,saved,final,handoff)));
+  checkLegacy(final, data, brokers,children.saved,prepared);
   check(isDeepStrictEqual(children,await descendants()));
   check(isDeepStrictEqual(stableSnapshot(snapshot), stableSnapshot(final)));
   for (const { pid, before, fds } of readings) {
@@ -750,11 +773,11 @@ async function classify(site: Site, saved: readonly Session[], input: Basis, io:
 }
 
 export async function observeLedgerWriters(site: Site, saved: readonly Session[], inventory: Basis, io: WriterIO,
-    options:{busyOwners?:ReadonlySet<string>}={}): Promise<StrictSnapshot> {
+    options:{busyOwners?:ReadonlySet<string>;preparing?:Preparing}={}): Promise<StrictSnapshot> {
   let snapshot: ProcessSnapshot;
   try { snapshot = structuredClone(await io.snapshot(site, saved)); }
   catch { throw Error('ledger-snapshot-unavailable'); }
-  try { return await classify(site, saved, inventory, io, snapshot, new Set(options.busyOwners??[])); }
+  try { return await classify(site, saved, inventory, io, snapshot, new Set(options.busyOwners??[]),options.preparing); }
   catch {
     return {
       ...snapshot, unknown: positive(snapshot.unknown) ? snapshot.unknown : 1,

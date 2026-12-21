@@ -1,3 +1,4 @@
+import {claimIdLock} from '@spider/herdr/sessions/id-lock';
 import {helperPins} from './deploy-helper-fixture';
 import { withStartedWorker } from '../deploy-started-worker';
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
@@ -448,4 +449,34 @@ it('checks fresh same-user processes against protected files, ancestry and execu
   expect(await worker()).toBe(0);
   writeFileSync(file('started.json'),canonicalJson({pid,birth:'reused'}));
   expect(await worker()).toBe(1);
+});
+
+it('recognizes only the started worker’s exact pending handoff at the second restart census',async()=>{
+  const f=fixture(),root=mkdtempSync(join(tmpdir(),'restart-writers-'));
+  onTestFinished(()=>rmSync(root,{recursive:true,force:true}));
+  const site={...f.site,root,runDir:join(root,'runs')},row=f.owner(10),session=row.home.sessionId;
+  const run='00000000-0000-4000-8000-000000000020',slot='act',action=digest,pid=process.pid,birth='worker-birth',boot=f.snap.boot;
+  const q={run,action,slot,verb:'dispatch',inputsSha256:digest} as const;
+  mkdirSync(join(site.runDir,run,action,slot),{recursive:true,mode:0o700});
+  for(const [name,value] of [['request.json',q],['started.json',{pid,birth}]] as const)
+    writeFileSync(artifactPath(site,run,action,slot,name),canonicalJson(value),{mode:0o600});
+  const lock=await claimIdLock(join(root,'herdr'),session,{pid,startIdentity:birth},async()=>({kind:'absent'}),{bootId:async()=>boot});
+  await lock.prepareHandoff(action,row.file,row.core);
+  const stores=[join(root,'spider.db')],state=[join(root,'roam','journal.db')],former={machine:site.machine,stores,state,transcripts:[row.file]};
+  const scope={roots:[root],transcriptRoots:['/sessions'],former,sessions:[row],reobserve:async()=>former,authority:{rosterSha256:digest,
+    formerWritersSha256:digest,snapshot:{artifact:{name:'snapshot.json',bytes:1,sha256:digest},from:{run,action:'snapshot' as const,slot:'act'}}}};
+  f.io.former=scope.reobserve;f.io.argv=async()=>['node'];f.io.holders=async()=>new Map();
+  f.io.table=async()=>`${pid} 1 ${pid} 501 node /pkg/dist/roam/cli.mjs roam deploy-job`;
+  f.io.probe=async id=>id===pid?{uid:501,boot,birth,executable:digest,path:'/bin/node'}:null;
+  f.evidence.files=[...stores,...state,row.file].map((path,index)=>({path,dev:1n,ino:BigInt(index+1)}));
+  f.evidence.pins=[];f.evidence.claims=[{session,pid,birth,boot}];
+  const pending={kind:'pending',session,id:action},held={kind:'lock',session,pid,birth};
+  Object.assign(f.snap,{rows:[],absent:[row.home.owner],unknown:2,unknownWriters:[pending,held]});
+  const scan=(id:string)=>observeLedgerWriters(site,[row],scope,f.io,{preparing:{session,action:id}});
+  expect((await scan(action)).unknown).toBeGreaterThan(0);
+  await withStartedWorker(q,slot,async()=>{
+    expect((await scan(action)).unknown).toBe(0);
+    expect((await scan('b'.repeat(64))).unknown).toBeGreaterThan(0);
+    f.snap.unknownWriters=[pending,{...held,birth:'other'}];expect((await scan(action)).unknown).toBeGreaterThan(0);
+  });
 });

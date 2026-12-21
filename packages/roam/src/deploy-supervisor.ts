@@ -219,7 +219,7 @@ export type RestartPorts = {
   /** Return absent only after independently proving no labelled terminal or successor process. */
   observeUnbound(site:Site,q:Request,session:Session,core:RestartInputs['core']):Promise<'absent'|'present'|'unknown'>;
   terminalRun?(core:RestartInputs['core'],request:PiSpawnRequest):Promise<{terminal:string}>;
-  migration?(site:Site,q:Request):Promise<{census:CensusResult;restarters:RestarterCheck}>;
+  migration?(site:Site,q:Request,preparing?:boolean):Promise<{census:CensusResult;restarters:RestarterCheck}>;
   clock:{now():number;wait(ms:number):Promise<void>};
 };
 export type AbortAuthorizationPorts = {
@@ -360,10 +360,10 @@ export async function restoreRoster(site:Site, roster:Pick<Roster,'sessions'>, c
     verifyPi(inputs.pi);
   };
   let view = await rosterView(site,q,inputs,ports), captured:readonly string[]|undefined, replyTerminal:string|undefined;
-  const migration=async(current:typeof view)=>{
+  const migration=async(current:typeof view,preparing=false)=>{
     if(inputs.strict!=='migration')return;
     if(!ports.migration)throw Error('migration-quiet-required');
-    const proof=await ports.migration(site,q);
+    const proof=await ports.migration(site,q,preparing);
     if(scope.recovery)requireRecoveryCensus(proof.census,[...current.homes,...scope.unchanged],q.session!,scope.unchanged.map(home=>home.sessionId),!!current.owner);
     else requireMigrationQuiet(proof.census);
     requireMigrationRestarters(proof.restarters);
@@ -386,7 +386,7 @@ export async function restoreRoster(site:Site, roster:Pick<Roster,'sessions'>, c
         await checkEnvironment(); verifyRestartPin(session,pin,inputs.selection);
         const last = await rosterView(site,q,inputs,ports,'prepared');
         if (last.owner) throw Error('restart-unverified');
-        await scope.check();await migration(last);
+        await scope.check();await migration(last,true);
         verifyPi(inputs.pi);
         const path = publishLaunchFile(site.root,claim);
         captured = [...request.argv];

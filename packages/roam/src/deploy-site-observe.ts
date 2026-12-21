@@ -54,7 +54,7 @@ export function restoreParent(state:MigrationState):string {
 }
 export function siteObservations(record:RetainedSite,site:Site,basis:PreStopScope,sources:LedgerSources,legacy:SiteBootstrap):{
   sample(root:Root,op:RestoreOperation,q:Request,replay?:{recovered:ReadonlyMap<string,Pin>;completed:Pin|null}):Promise<Pin>;
-  migration(root:Root,q:Request):Promise<{census:CensusResult;restarters:{ok:true;strictness:'migration'}}>;
+  migration(root:Root,q:Request,preparing?:boolean):Promise<{census:CensusResult;restarters:{ok:true;strictness:'migration'}}>;
   observe(root:Root,launches:readonly Pin[]):Promise<Pin>;
   readFresh(pin:Pin):Promise<Buffer|null>;
 }{
@@ -177,7 +177,7 @@ export function siteObservations(record:RetainedSite,site:Site,basis:PreStopScop
     return publishSitePin(site,at,'finish.json',encode({...base,proof:op.proof,admission:mode}));
   }
   async function inspect({prior,scope,boot,jobs,mode,journal}:Pick<Awaited<ReturnType<typeof baseline>>,'prior'|'scope'|'boot'|'jobs'|'mode'|'journal'>,
-      rows:Session[],adopted:Session[],pending:number){
+      rows:Session[],adopted:Session[],pending:number,preparing?:{session:string;action:string}){
     const recovery=adopted.map(owner=>{
       requireSite(owner.home.owner,'owner-missing');
       return {session:owner.home.sessionId,...owner.home.owner};
@@ -193,7 +193,7 @@ export function siteObservations(record:RetainedSite,site:Site,basis:PreStopScop
       brokerSha256:recovery.length?record.document<string>('broker-sha256'):''});
     const io=writerIO(site,async input=>({pins:await enrollment.pins(state,site,input),residents:rows.flatMap(s=>s.kind==='resident'?
       [{session:s.home.sessionId,machine,root:s.cwd,file:s.file}]:[])}),enrollment.roots,basis);
-    const census=await observeLedgerWriters(site,rows,basis,io,{busyOwners:new Set(scope.unchanged.map(row=>row.home.sessionId))});
+    const census=await observeLedgerWriters(site,rows,basis,io,{busyOwners:new Set(scope.unchanged.map(row=>row.home.sessionId)),preparing});
     requireSite(census.unknown===0 && census.rows.length===rows.length-pending && census.boot===boot,'writer-unknown');
     const terminals=Object.fromEntries(rows.filter(row=>census.rows.some(r=>r.presence.sessionId===row.home.sessionId)).map(s=>[prior.roster.sessions.find(o=>o.home.sessionId===s.home.sessionId)!.terminal,s.terminal]));
     const current=await observeRestarters(site,run,sources.route,sources.manager,terminals);
@@ -203,7 +203,7 @@ export function siteObservations(record:RetainedSite,site:Site,basis:PreStopScop
       t.id===r.id && t.identity===r.identity && !t.queued && t.enabled===(mode==='normal'||r.kind==='service'?r.enabled:false))),'trigger-drift');
     return census;
   }
-  async function migration(root:Root,q:Request){
+  async function migration(root:Root,q:Request,preparing=false){
     const view=await baseline(root),pending=new Set<string>(),adopted:Session[]=[],rows=[...view.scope.unchanged];
     requireSite(view.mode==='roster' && view.scope.stopped.some(row=>row.home.sessionId===q.session),'restart-roster');
     for(const saved of view.scope.stopped){
@@ -212,7 +212,8 @@ export function siteObservations(record:RetainedSite,site:Site,basis:PreStopScop
       const owner=await observedOwner(saved,{pid:bound.pid,birth:bound.birth});
       adopted.push(owner);rows.push(owner);
     }
-    const snapshot=await inspect(view,rows,adopted,pending.size);
+    requireSite(q.session && (!preparing || pending.has(q.session)),'restart-handoff');
+    const snapshot=await inspect(view,rows,adopted,pending.size,preparing?{session:q.session,action:q.action}:undefined);
     await record.current();
     const census=recoveryCensus(site,{run,action:q.action,slot:'act'},rows,pending,snapshot);
     return {census,restarters:{ok:true as const,strictness:'migration' as const}};

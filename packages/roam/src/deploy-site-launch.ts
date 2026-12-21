@@ -146,11 +146,11 @@ export function launchBindings(record:RetainedSite,site:Site,source:LedgerSource
       requireSite(settledChildren(head) && head.events.some(e=>e.kind==='revoke-permits') && await io.syncRevoked(head),'settlement-missing');
       return {ok:true};
     },
-    restart:{...io.restart,async migration(target,q){
+    restart:{...io.restart,async migration(target,q,preparing){
       const root=state.roots.find(row=>row.intent.step==='restore' && row.intent.target===site.machine && !row.result);
       requireSite(root && same(target,site) && same(grant(root,'restart',q.session).request,q),'restart-grant');
       await settled(root);
-      return observations.migration(root,q);
+      return observations.migration(root,q,preparing);
     },expectedWorker:()=>approved.workers[site.machine],snapshot:observeProcesses,clock:{now:Date.now,wait:async ms=>{await delay(ms);}}},
     continuation:{async recoverOutcome(_,q,prior){
       const proof=record.document<ContinuationProof>('continuation');

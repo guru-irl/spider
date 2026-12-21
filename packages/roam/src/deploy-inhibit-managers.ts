@@ -4,7 +4,9 @@ import { isAbsolute, join, resolve } from "node:path";
 import { canonicalJson, strictFleetJson } from "./deploy-wire";
 import type { ManagerCommandPorts } from "./maintenance-jobs";
 
-const hub = "com.spider.roam.hub-v0", supervisor = "spider-roam-supervisor-v0.service";
+import { hubServiceLabel } from "./launchd";
+
+const supervisor = "spider-roam-supervisor-v0.service";
 type Spec = {kind:"systemd-service"|"systemd-timer"|"launchd";id:string;drain?:string};
 type State = {path:string;sha:string;loaded:boolean;active:boolean;enabled:string;masked:boolean;pid:number|null};
 export type Managed = Spec & State;
@@ -12,9 +14,9 @@ const hash = (data:string|Buffer) => createHash("sha256").update(data).digest("h
 function check(ok:unknown): asserts ok { if (!ok) throw Error("manager-unverified"); }
 const valid = (s:unknown):s is string => typeof s === "string" && /^[A-Za-z0-9][A-Za-z0-9_.@:-]{0,254}$/.test(s);
 const service = (s:unknown) => valid(s) && s.endsWith(".service");
-export function serviceMode(id:string):"hub-v0"|"supervisor-v0"|null { return id === hub ? "hub-v0" : id === supervisor ? "supervisor-v0" : null; }
-function specs(mac:boolean, config:Buffer|null) {
-  const targets:Spec[] = [mac ? {kind:"launchd",id:hub} : {kind:"systemd-service",id:supervisor}];
+export function serviceMode(id:string):"hub-v0"|"supervisor-v0"|null { return /^com\.spider\.roam\.hub-v0(?:\.[0-9a-f]{16})?$/.test(id) ? "hub-v0" : id === supervisor ? "supervisor-v0" : null; }
+function specs(mac:boolean, config:Buffer|null, root:string) {
+  const targets:Spec[] = [mac ? {kind:"launchd",id:hubServiceLabel(root,"v0")} : {kind:"systemd-service",id:supervisor}];
   if (!config) return {targets,tolerate:[]};
   const value = strictFleetJson(config) as {version:number;extras:Spec[];tolerate?:Spec[]};
   check(value && ["extras,version","extras,tolerate,version"].includes(Object.keys(value).sort().join()) && value.version === 1);
@@ -65,8 +67,8 @@ type ManagerBackend = {
   off(spec:Spec,prior:Managed):Promise<void>;
   change(spec:Spec,prior:Managed,restore:boolean,authorize:()=>Promise<void>):Promise<void>;
 };
-export function managers(manager:ManagerCommandPorts, config:Buffer|null):ManagerBackend {
-  const mac = manager.platform === "darwin", domain = `gui/${manager.uid}`, {targets,tolerate} = specs(mac,config);
+export function managers(manager:ManagerCommandPorts, config:Buffer|null, root:string):ManagerBackend {
+  const mac = manager.platform === "darwin", domain = `gui/${manager.uid}`, {targets,tolerate} = specs(mac,config,root);
   const ctl = mac ? ["/bin/launchctl"] : ["/usr/bin/systemctl","--user"];
   async function command(argv:string[], absent?:"cron"|"job", deadline?:number) {
     const timeout = deadline === undefined ? undefined : Math.ceil(deadline-performance.now());

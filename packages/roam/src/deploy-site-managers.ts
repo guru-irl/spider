@@ -17,7 +17,7 @@ export function siteSources(record:RetainedSite,triggers:TriggerIO,manager:Manag
   const {site,run,managers:enrolled,snapshot,approved}=record,route=enrolled.route;
   const platform=site.role==='box'?'linux':'darwin';
   requireSite(manager.platform===platform && enrolled.platform===platform && manager.uid===enrolled.uid && [triggers?.sample,triggers?.setKeep,triggers?.setTrigger].every(fn=>typeof fn==='function'),'managers-missing');
-  const backend=managers(manager,null),jobs=createManagerJobs(manager);
+  const backend=managers(manager,null,site.root),jobs=createManagerJobs(manager);
   const unit=enrolled.units.find(row=>row.id===backend.targets[0].id);
   requireSite(unit && (unit.unitFileState==='disabled' || unit.unitFileState===(platform==='darwin'?'loaded':'enabled') && unit.active),'manager-baseline');
   const source:LedgerSources={manager,route,serviceBaseline:unit.unitFileState==='disabled'?'disabled':'enabled',

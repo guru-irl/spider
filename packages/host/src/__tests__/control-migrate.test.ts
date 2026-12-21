@@ -5,7 +5,7 @@ import nodeFs, { mkdirSync, mkdtempSync, rmSync, existsSync, readFileSync, write
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
-import { openDb, openDbAt, openDbReadOnlyAt, paths, SCHEMA_VERSION } from "@spider/db-core";
+import { openDb, openDbAt, openDbReadOnlyAt, openGlobal, paths, SCHEMA_VERSION } from "@spider/db-core";
 import { canonicalScopedJson } from "@spider/db-core/roam/scoped-prefix";
 import { readUpgrade } from "@spider/db-core/roam/upgrade-state";
 import { V13 } from "../../../db-core/src/__tests__/fixtures/historical-schemas";
@@ -158,6 +158,17 @@ function setupCollapsedRepo(heldSecond = false, secondName = "wt2"): { repoDir: 
 }
 
 describe("control migrate", () => {
+  it("registers each unlisted worktree before migrating its existing store", () => {
+    const { repoDir, worktrees } = setupCollapsedRepo();
+    const catalog = openGlobal();
+    expect(catalog.prepare("SELECT project_key FROM projects").all()).toEqual([]);
+    expect(controlMigrate({ cwd: worktrees[0], dryRun: true }).dryRun).toBe(true);
+    expect(catalog.prepare("SELECT project_key FROM projects").all()).toEqual([]);
+    expect(existsSync(join(repoDir, ".git", "spider", "repo.db"))).toBe(false);
+    expect(controlMigrate({ cwd: worktrees[0], apply: true }).applied).toBe(true);
+    expect(catalog.prepare("SELECT project_key FROM projects ORDER BY project_key").pluck().all()).toEqual([...worktrees].sort());
+    expect(existsSync(join(repoDir, ".git", "spider", "repo.db"))).toBe(true);
+  });
   it("refuses the same held v14 source on dry run and apply without moving or changing data", () => {
     const { repoDir, worktrees } = setupCollapsedRepo(true);
     const files = worktrees.map(wt => join(wt, ".spider", "project.db"));

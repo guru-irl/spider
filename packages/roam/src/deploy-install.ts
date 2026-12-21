@@ -3,7 +3,8 @@ import {inertNotice} from './deploy-legacy-shim';
 import {createHash} from 'node:crypto';
 import { journalStep, readInputs } from "./deploy-action";
 import { observePublicationReplacements, parseInstallInputs, publishBoxArtifacts, readInstallStage, type InstallInputs, type PublicationDriver } from "./deploy-box";
-import { createBoxDriver, type BoxDriverPorts } from "./deploy-box-driver";
+import {createDeployManagerPorts} from "./maintenance-jobs";
+import { createBoxDriver, supervisorPublication, type BoxDriverPorts } from "./deploy-box-driver";
 import { publishMacArtifacts } from "./deploy-mac";
 import { createMacDriver, type MacDriverPorts } from "./deploy-mac-driver";
 import { beforePublish, requireInactiveSupervisor } from "./deploy-preflight";
@@ -82,10 +83,16 @@ export function createProductionInstallProvider(deps:ProductionInstallDependenci
         if (!(await phaseFence(site,q,inputs.verification.generation))) throw Error("install-unverified");
         await additional();
       };
-      if (site.role === "box") return createBoxDriver({...deps.box, migration:deps.migration, readInputs:publicationInputs, beforePublish, step,
-        guard:()=>guard(deps.box.guard),
-        async inactive(actual) {await requireInactiveSupervisor(actual); await deps.box.inactive(actual);},
-        async inactiveRaw(actual) {await requireInactiveSupervisor(actual); await deps.box.inactiveRaw(actual);}});
+      if(site.role==='box'){
+        const manager=deps.migration?supervisorPublication(deps.migration.record,createDeployManagerPorts(site)):undefined;
+        return createBoxDriver({...deps.box,...manager,migration:deps.migration,readInputs:publicationInputs,beforePublish,step,
+          guard:()=>guard(deps.box.guard),
+          async inactive(actual){await requireInactiveSupervisor(actual);await deps.box.inactive(actual);},
+          async inactiveRaw(actual){
+            if(manager)return manager.inactiveRaw(actual);
+            await requireInactiveSupervisor(actual);await deps.box.inactiveRaw(actual);
+          }});
+      }
       return createMacDriver({...deps.mac,migration:deps.migration,readInputs:publicationInputs,beforePublish,step,guard:()=>guard(deps.mac.guard)});
     },
   });

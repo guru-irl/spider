@@ -1,4 +1,6 @@
-import {migrationShim,type MigrationInstall} from './deploy-migration-install';
+import {installedBytes} from './deploy-site-physical';
+import type {ManagerCommandPorts} from './maintenance-jobs';
+import {requireConverted,migrationShim,type MigrationInstall} from './deploy-migration-install';
 import { createHash } from "node:crypto";
 import { closeSync, constants, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
@@ -22,7 +24,7 @@ export type BoxDriverPorts = {
   inactiveRaw(site: Site): Promise<void>;
   launcherState(home: string): Promise<"ok" | "missing" | "unsafe" | "path-warning">;
   reloadState(): Promise<"clean" | "dirty" | "unsafe">;
-  reload(): void;
+  reload(): void | Promise<void>;
   step: ReplacementPorts["step"];
   readStage?(site: Site, q: Request, inputs: InstallInputs): Promise<Stage>;
   materials?: PublicationDriver["materials"];
@@ -195,7 +197,10 @@ export function createBoxDriver(deps: BoxDriverPorts): PublicationDriver {
           if (name === "reload") {
             if (before !== "pending" || after !== "done" || await reloadState() !== "pending" || await files.read("unit") !== unitAfter) throw Error("job-unverified");
             await deps.inactiveRaw(site);
-            return { commit() { deps.reload(); }, abort() {} };
+            let settled:Promise<void>|undefined;
+            return { commit(){settled=Promise.resolve(deps.reload());}, abort(){},async wait(){
+              if(!settled)throw Error('job-unverified');await settled;
+            } };
           }
           if (name === "unit") await deps.inactive(site);
           return files.prepare(name, before, after);
@@ -217,6 +222,51 @@ export function createBoxDriver(deps: BoxDriverPorts): PublicationDriver {
           const bytes = decode(await files.read("unit")); if (!bytes) throw Error("job-unverified"); return hash(bytes);
         },
       };
+    },
+  };
+}
+
+/** A normal service observation refuses NeedDaemonReload. During publication
+ * the staged unit is deliberately different from the loaded one. Accept that
+ * interval only for this exact saved definition, with no job, drop-in or PID. */
+export function supervisorPublication(record:MigrationInstall['record'],manager:ManagerCommandPorts):
+    Pick<BoxDriverPorts,'inactiveRaw'|'reloadState'|'reload'>{
+  const {site,snapshot}=record,job=snapshot.jobs[0],planned=snapshot.publication;
+  const label='spider-roam-supervisor-v0.service',file=join(manager.directory,label);
+  const keys=['Id','LoadState','ActiveState','MainPID','Job','UnitFileState','FragmentPath','DropInPaths','Transient','NeedDaemonReload'];
+  function check(ok:unknown):asserts ok {if(!ok)throw Error('publication-manager');}
+  check(site.role==='box' && manager.platform==='linux' && manager.uid===process.getuid?.() && planned &&
+    manager.directory===planned.directory && snapshot.jobs.length===1 && job.label===label && job.mode==='supervisor-v0');
+  const successor=planned.serviceSha256;
+  const ctl=['/usr/bin/systemctl','--user'];
+  async function inspect(){
+    const before=hash(installedBytes(file,131072));
+    check(before===job.definitionSha256 || before===successor);
+    const result=await manager.run([...ctl,'show',label,`--property=${keys.join(',')}`,'--all']);
+    check(result.code===0 && !result.stderr.length && result.stdout.length<65536 && hash(installedBytes(file,131072))===before);
+    const lines=text(result.stdout).replace(/\n$/,'').split('\n');
+    const fields=new Map<string,string>();
+    for(const line of lines){
+      const i=line.indexOf('='),key=line.slice(0,i);
+      check(i>0 && keys.includes(key) && !fields.has(key));fields.set(key,line.slice(i+1));
+    }
+    check(fields.size===keys.length && fields.get('Id')===label && fields.get('LoadState')==='loaded' &&
+      ['inactive','failed'].includes(fields.get('ActiveState')!) && fields.get('MainPID')==='0' && fields.get('Job')==='' &&
+      fields.get('UnitFileState')==='disabled' && fields.get('FragmentPath')===file && fields.get('DropInPaths')==='' && fields.get('Transient')==='no');
+    const dirty=fields.get('NeedDaemonReload');
+    check(dirty==='no' || dirty==='yes' && before===successor && before!==job.definitionSha256);
+    return {dirty:dirty==='yes',sha:before};
+  }
+  return {
+    async inactiveRaw(actual){check(canonicalJson(site)===canonicalJson(actual));await inspect();},
+    async reloadState(){return (await inspect()).dirty?'dirty':'clean';},
+    async reload(){
+      const head=await record.current();requireConverted(head,site.machine);
+      check(head.revision===record.state.revision && head.specSha256===record.state.specSha256 &&
+        !head.events.some(e=>e.kind==='revoke-permits') && (await inspect()).dirty);
+      const result=await manager.run([...ctl,'daemon-reload']);
+      check(result.code===0 && !result.stderr.length && !result.stdout.length);
+      const after=await inspect();check(!after.dirty && after.sha===successor);
     },
   };
 }

@@ -251,6 +251,19 @@ test("a replicated run from a different machine cannot make the local owner busy
   expect(await processEvidence.readRunActivity("session",[file],ports)).toEqual({busy:[],unknown:0,details:[]});
 });
 
+test("foreign run history cannot hide local activity behind the row limit", async () => {
+  const dir=mkdtempSync(join(tmpdir(),"foreign-limit-")); onTestFinished(()=>rmSync(dir,{recursive:true,force:true}));
+  const file=join(dir,"project.db"), db=openSqliteRaw(file), machine="00000000-0000-4000-8000-000000000001";
+  db.exec("CREATE TABLE runs (id TEXT,session_id TEXT,status TEXT,started_at INTEGER,origin_machine TEXT)");
+  const insert=db.prepare("INSERT INTO runs VALUES (?,?,?,?,?)");
+  db.transaction(()=>{ for(let i=0;i<10001;i++) insert.run(`remote-${i}`,"session","done",9000,"00000000-0000-4000-8000-000000000002"); })();
+  insert.run("local","session","running",9000,machine); db.close();
+  const ports={machine,now:()=>10000,open:openDiagnosticSnapshot,probe:async()=>({kind:"absent" as const})};
+  expect(await processEvidence.readRunActivity("session",[file],ports)).toEqual({busy:[{session:"session",kind:"write",ageMs:1000}],unknown:0,details:[{session:"session",kind:"write",id:"local",ageMs:1000}]});
+  const writer=openSqliteRaw(file); writer.prepare("INSERT INTO runs VALUES (?,?,?,?,?)").run("bad","session","done",9000,"not-a-machine"); writer.close();
+  expect((await processEvidence.readRunActivity("session",[file],ports)).unknown).toBeGreaterThan(0);
+});
+
 test("active runs in a private snapshot prevent a quiet inventory", async () => {
   const dir = mkdtempSync(join(tmpdir(),'roster-runs-'));
   onTestFinished(() => rmSync(dir,{recursive:true,force:true}));

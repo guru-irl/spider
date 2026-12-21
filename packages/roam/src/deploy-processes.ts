@@ -207,7 +207,14 @@ export async function readRunActivity(session:string,files:readonly string[],por
         const columns = new Set((db.prepare("PRAGMA table_info(runs)").all() as {name:string}[]).map(column => column.name));
         const pid = columns.has("pid") ? "pid" : "NULL", birth = columns.has("pid_start_time") ? "pid_start_time" : "NULL";
         const origin = columns.has("origin_machine") ? "origin_machine" : "NULL";
-        const rows = db.prepare(`SELECT ${origin} AS origin,id,status,started_at,${pid} AS pid,${birth} AS birth FROM runs WHERE session_id=? LIMIT 10001`).all(session) as {origin:unknown;id:unknown;status:unknown;started_at:unknown;pid:unknown;birth:unknown}[];
+        const filterForeign = columns.has("origin_machine") && isMachineId(ports.machine);
+        if (filterForeign) {
+          for (const row of db.prepare("SELECT DISTINCT origin_machine AS origin FROM runs WHERE session_id=? AND origin_machine IS NOT NULL AND origin_machine COLLATE BINARY != ?").iterate(session,ports.machine) as Iterable<{origin:unknown}>) {
+            if (!isMachineId(row.origin)) { result.unknown++; break; }
+          }
+        }
+        const query = `SELECT ${origin} AS origin,id,status,started_at,${pid} AS pid,${birth} AS birth FROM runs WHERE session_id=?${filterForeign ? " AND (origin_machine IS NULL OR origin_machine COLLATE BINARY = ?)" : ""} LIMIT 10001`;
+        const rows = (filterForeign ? db.prepare(query).all(session,ports.machine) : db.prepare(query).all(session)) as {origin:unknown;id:unknown;status:unknown;started_at:unknown;pid:unknown;birth:unknown}[];
         if (rows.length > 10000) { result.unknown++; continue; }
         for (const row of rows) {
           if (row.origin !== null && row.origin !== ports.machine) {

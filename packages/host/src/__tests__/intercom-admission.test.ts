@@ -1,5 +1,5 @@
 import { afterAll, afterEach, beforeAll, expect, it, vi } from 'vitest';
-import { spawn, type ChildProcess } from 'node:child_process';
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -25,6 +25,7 @@ const { deployEnrolled } = await import('@spider/roam/deploy-admission');
 let broker: ChildProcess | undefined;
 
 beforeAll(async () => {
+  execFileSync('git', ['init', '-q', root], { env: { ...process.env, HOME: root, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' } });
   broker = spawn(process.execPath, [resolve('dist/intercom/broker.mjs')], { env: process.env, stdio: ['ignore', 'pipe', 'pipe'] });
   await new Promise<void>((ready, reject) => {
     const timer = setTimeout(() => reject(new Error('Fixture broker did not start')), 3000);
@@ -56,8 +57,9 @@ it('an admitted session never acknowledges a dropped inbound message as injected
     lock: async () => async () => {},
     load: async () => ({ home: null, states: [], origin: null, participating: false, captureSafe: true, unfinishedFreeze: false, initialConflict: false }),
   });
-  const fixture = createHostSessionFixture({ cwd: root, sessionId, sessionName: 'admitted-target', sessionManager });
+  const fixture = createHostSessionFixture({ cwd: root, sessionId, sessionName: 'admitted-target', sessionManager, hasUI: false });
   const { pi, ctx, hooks, sent } = fixture;
+  ctx.mode = 'rpc';
   Object.assign(ctx.ui, { theme: accentFixtureTheme() });
   const sender = new IntercomClient();
   try {
@@ -170,5 +172,50 @@ it.each([
     await Promise.all([owner.disconnect(), sender.disconnect(), duplicate.disconnect()]);
     for (const handler of fixture.hooks.get('session_shutdown') ?? []) await handler({ reason: 'quit' }, fixture.ctx);
     await ownerLock?.release();
+  }
+}, 5000);
+
+it('does not receive or save broker mail after a running session freezes', async () => {
+  vi.stubEnv('PI_SUBAGENT_CHILD', '0');
+  expect(deployEnrolled(root)).toBe(false);
+  const sessionManager = SessionManager.create(root, join(root, 'sessions'));
+  sessionManager.appendMessage({ role: 'user', content: 'owned transcript', timestamp: 0 });
+  const sessionId = sessionManager.getSessionId(), sessionFile = sessionManager.getSessionFile()!;
+  vi.spyOn(admission, 'createAdmissionPorts').mockReturnValue({
+    expectedEpoch: null, knownParticipant: () => true, warnOnce() {}, setContext() {},
+    localMachine: async () => 'origin.invalid', lock: async () => async () => {},
+    load: async () => ({ home: null,
+      states: [{ sessionId, epoch: 1, state: 'active', moveId: null, freezeSeq: null }],
+      origin: 'origin.invalid', participating: true, captureSafe: true, unfinishedFreeze: false, initialConflict: false }),
+  });
+  const realAdmission = admission.registerAdmission;
+  let gate: AdmissionGate | undefined;
+  vi.spyOn(admission, 'registerAdmission').mockImplementation((...args) => { gate = realAdmission(...args); return gate; });
+  const fixture = createHostSessionFixture({ cwd: root, sessionId, sessionName: 'freezing-target', sessionManager, hasUI: false });
+  fixture.ctx.mode = 'rpc';
+  Object.assign(fixture.ctx.ui, { theme: accentFixtureTheme() });
+  const sender = new IntercomClient(), receipts: Array<{ messageId: string; status: string }> = [];
+  sender.onMessageReceipt((_from, receipt) => receipts.push(receipt));
+  try {
+    await spiderExtension(fixture.pi as never);
+    for (const handler of fixture.hooks.get('session_start') ?? []) await handler({ reason: 'startup' }, fixture.ctx);
+    expect(gate?.inspect().kind).toBe('ordinary');
+    const now = Date.now();
+    await sender.connect({ cwd: root, name: 'sender', model: 'fixture', pid: process.pid, startedAt: now, lastActivity: now }, `sender-${sessionId}`);
+    await vi.waitFor(async () => expect((await sender.listSessions()).some(row => row.id === sessionId)).toBe(true), { timeout: 2000, interval: 20 });
+    const before = await sender.send(sessionId, { messageId: 'before-freeze', text: 'admitted mail' });
+    expect(before).toMatchObject({ delivered: true });
+    await vi.waitFor(() => expect(receipts.some(row => row.messageId === 'before-freeze' && row.status === 'injected')).toBe(true), { timeout: 2000, interval: 20 });
+    expect(fixture.sent).toHaveLength(1);
+    await gate!.freeze('move-1', 1);
+    const baseline = readFileSync(sessionFile, 'utf8');
+    expect((await sender.send(sessionId, { messageId: 'after-freeze', text: 'refused mail' })).delivered).toBe(true);
+    await vi.waitFor(() => expect(receipts.some(row => row.messageId === 'after-freeze' && row.status === 'unknown')).toBe(true), { timeout: 2000, interval: 20 });
+    expect(receipts.filter(row => row.messageId === 'after-freeze').map(row => row.status)).toEqual(['unknown']);
+    expect(fixture.sent).toHaveLength(1);
+    expect(readFileSync(sessionFile, 'utf8')).toBe(baseline);
+  } finally {
+    await sender.disconnect();
+    for (const handler of fixture.hooks.get('session_shutdown') ?? []) await handler({ reason: 'quit' }, fixture.ctx);
   }
 }, 5000);

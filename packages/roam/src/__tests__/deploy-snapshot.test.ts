@@ -1,3 +1,4 @@
+import * as ownerEnv from "../deploy-owner";
 import { stageSite } from "../deploy-hub-stage";
 import { createHash } from "node:crypto";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync, readFileSync, existsSync, statSync } from "node:fs";
@@ -48,6 +49,16 @@ test("v3 snapshot refs round trip with complete coverage and exact origins",()=>
   }
 });
 
+test("measures a newly enrolled site before its first admission run",async({onTestFinished})=>{
+  vi.spyOn(ownerEnv,"deployEnv").mockReturnValue({PATH:dirname(process.execPath)});
+  const root=mkdtempSync(join(tmpdir(),"snap-first-"));
+  onTestFinished(()=>{vi.restoreAllMocks();rmSync(root,{recursive:true,force:true});});
+  mkdirSync(join(root,"roam"),{mode:0o700});
+  writeFileSync(join(root,"roam/config.json"),"{}",{mode:0o600});
+  vi.spyOn(identity,"readLocalRoamIdentity").mockReturnValue({machineId:hub,role:"hub",enabled:true} as ReturnType<typeof identity.readLocalRoamIdentity>);
+  const site:Site={root,runDir:join(root,"runs"),machine:hub,role:"hub",agentDir:join(root,"agent")};
+  await expect(snapshot.measureSite(site,process.execPath,1)).resolves.toMatchObject({priorGeneration:0});
+});
 function fixture({onTestFinished}:TestContext,fixedProbes=false) {
   const root=mkdtempSync(join(tmpdir(),"snap-")), runDir=join(root,"roam/deploy/runs"), dir=join(runDir,run);
   onTestFinished(()=>{vi.restoreAllMocks();rmSync(root,{recursive:true,force:true});});

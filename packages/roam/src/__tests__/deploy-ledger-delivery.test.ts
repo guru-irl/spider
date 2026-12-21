@@ -125,7 +125,8 @@ describe("cold stream observation",() => {
     const site={...deployFakes().site,root,agentDir:root,machine:hub,role:"hub" as const,runDir:join(root,"runs")};
     const at={run,action:"b".repeat(64),slot:"act"};
     mkdirSync(join(site.runDir,run,at.action,at.slot),{recursive:true,mode:0o700});
-    const data={sources:{version:1 as const,machine:hub,globalRoot:root,projects:[],repos:[],transcriptRoots:[],additional:[]},stores:[file],state:[],replyBytes:1024};
+    const data={sources:{version:1 as const,machine:hub,globalRoot:root,projects:[],repos:[],transcriptRoots:[],additional:[]},stores:[file],state:[],replyBytes:1024,
+      retired:{run,action:"a".repeat(64),auditSha256:"b".repeat(64),entries:[],counts:{absent:0,legacy:0,orphanBinding:0,staleBinding:0,stub:0}}};
     const inventory:Inventory={...data,digest:hash(canonicalJson(data))};
     const f=fixture();
     const result=await withDeliveryPorts(f.ports,() => observeStreams(site,inventory,at));

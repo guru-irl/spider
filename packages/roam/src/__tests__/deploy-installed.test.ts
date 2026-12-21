@@ -132,6 +132,12 @@ test("a stale offline census cannot authorize verification", async () => {
   await expect(f.verifier.observeInstalled(f.site,f.q,f.q.nonce)).rejects.toThrow();
 });
 
+test("accepts the exact direct release CLI when the launch binding verifies it",async()=>{
+  const f=fixture(); f.input.cli.path=join(f.dest,"dist/roam/cli.mjs");
+  f.ports.verifyLaunchBinding=async(_site,input)=>input.cli.path===f.input.cli.path;
+  await expect(f.verifier.observeInstalled(f.site,f.q,f.q.nonce)).resolves.toBeDefined();
+});
+
 test("matching bytes can be independently observed after an installer failure", async () => {
   const f = fixture();
   const install = async () => {throw Error("reply lost");};

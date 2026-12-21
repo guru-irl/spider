@@ -71,6 +71,14 @@ async function nativeTranscripts(id: SessionId): Promise<string[]> {
   return files;
 }
 
+export async function hasNativeSessionTranscript(id: SessionId): Promise<boolean> {
+  try { return (await nativeTranscripts(id)).length === 1; }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
+}
+
 export { nativeOriginRecord };
 
 export function nativeReturnLogicalPath(id: SessionId, options: RelocateAdapterOptions): NativeMoveSource["logicalPath"] | undefined {
@@ -135,13 +143,18 @@ export async function prepareNativeMoveSource(id: SessionId, options: RelocateAd
     if (!config.enabled) return bindingUnproved();
     if (project.storeKeys) return { ok: true, value: undefined };
     const registered = globalDb.prepare("SELECT db_path FROM projects WHERE project_key=?").pluck().get(project.projectKey);
-    if (registered !== undefined && registered !== project.dbPath) return bindingUnproved();
+    const binding = getBinding(globalDb, id);
+    if (registered !== undefined && registered !== project.dbPath || binding && registered !== project.dbPath) return bindingUnproved();
     for (const [file, scope] of [[project.dbPath, "worktree"], [project.repoDbPath, "repo"]] as const) {
       const present = await lstat(file).then(() => true, error => {
         if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
         throw error;
       });
-      if (!present) continue;
+      if (!present) {
+        if (binding) return bindingUnproved();
+        continue;
+      }
+      if (scope === "worktree" && registered === undefined) return bindingUnproved();
       const valid = readAvailableProjectDb(file, db => {
         const meta = db.prepare("SELECT machine_id, store_key FROM roam_meta WHERE id=1").get() as { machine_id: string; store_key: string | null } | undefined;
         const session = scope === "worktree" ? db.prepare("SELECT origin_machine FROM sessions WHERE id=?").get(id) as { origin_machine: string } | undefined : undefined;
@@ -150,6 +163,8 @@ export async function prepareNativeMoveSource(id: SessionId, options: RelocateAd
       });
       if (!valid) return bindingUnproved();
     }
+    // Existing bindings must pass the original inspection unchanged.
+    if (binding) return { ok: true, value: undefined };
     const db = openForWrite(project, "worktree", id);
     try {
       db.prepare("INSERT OR IGNORE INTO sessions(id,name,reason,started_at) VALUES (?,NULL,?,?)").run(id, "first-write", Date.now());

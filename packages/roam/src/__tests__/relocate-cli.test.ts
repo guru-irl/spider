@@ -54,8 +54,14 @@ function fixture(confirmation: string | null = null) {
 }
 it("passes an uncataloged full session ID to the hub for native source verification", async () => {
   const f = fixture(), fresh = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
-  expect(await runV0Control({ kind: "relocate", session: fresh, machine: "box-a.invalid" }, config, [], f.services, f.io)).toBe(0);
+  expect(await runV0Control({ kind: "relocate", session: fresh, machine: "box-a.invalid" }, config, [], f.services, f.io,
+    { hasNativeSession: async id => id === fresh })).toBe(0);
   expect(f.services.relocate).toHaveBeenCalledExactlyOnceWith({ sessionId: fresh, destinationMachine: box });
+  const missing = fixture();
+  expect(await runV0Control({ kind: "relocate", session: fresh, machine: "box-a.invalid" }, config, [], missing.services, missing.io,
+    { hasNativeSession: async () => false })).toBe(1);
+  expect(missing.services.relocate).not.toHaveBeenCalled();
+  expect(missing.err.join("")).toContain("The session was not found");
   const partial = fixture();
   expect(await runV0Control({ kind: "relocate", session: "aaaaaaaa", machine: "box-a.invalid" }, config, [], partial.services, partial.io)).toBe(1);
   expect(partial.services.relocate).not.toHaveBeenCalled();
@@ -654,6 +660,30 @@ describe("v0 controls", () => {
       }
     } finally { setGlobalDbPathForTests(null); project.close(); global.close(); }
   });
+  it("selects a fresh local transcript by full ID and refuses missing or duplicate transcripts", async () => {
+    const root = mkdtempSync(join(resolve(".spider/scratch"), "fresh-transcript-cli-")); roots.push(root);
+    const agent = join(root, "agent"), sessions = join(agent, "sessions", "checkout");
+    mkdirSync(sessions, { recursive: true }); mkdirSync(join(root, "roam"), { mode: 0o700 });
+    writeFileSync(join(root, "roam", "config.json"), JSON.stringify(config), { mode: 0o600 });
+    writeFileSync(join(root, "roam", "machine.json"), JSON.stringify({ machineId: mac }), { mode: 0o600 });
+    vi.stubEnv("SPIDER_GLOBAL_ROOT", root); vi.stubEnv("PI_CODING_AGENT_DIR", agent);
+    const id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", file = `2020-01-01_${id}.jsonl`;
+    writeFileSync(join(sessions, file), "fixture transcript");
+    const f = fixture();
+    const selected = await main(["roam", "relocate", id, "box-a.invalid", "--json"], f.io, { v0: { services: f.services, catalog: [] } });
+    expect(selected, f.out.join("") + f.err.join("")).toBe(0);
+    expect(f.services.relocate).toHaveBeenCalledExactlyOnceWith({ sessionId: id, destinationMachine: box });
+    const absent = fixture();
+    expect(await main(["roam", "relocate", "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", "box-a.invalid", "--json"], absent.io,
+      { v0: { services: absent.services, catalog: [] } })).toBe(1);
+    expect(JSON.parse(absent.out.join(""))).toMatchObject({ ok: false, refusal: { code: "session-not-found" } });
+    expect(absent.services.relocate).not.toHaveBeenCalled();
+    const duplicateDir = join(agent, "sessions", "other"); mkdirSync(duplicateDir); writeFileSync(join(duplicateDir, file), "duplicate");
+    const duplicate = fixture();
+    expect(await main(["roam", "relocate", id, "box-a.invalid", "--json"], duplicate.io, { v0: { services: duplicate.services, catalog: [] } })).toBe(1);
+    expect(duplicate.services.relocate).not.toHaveBeenCalled();
+  });
+
   it("reports an unknown outcome when the hub drops a submitted relocate", async () => {
     const root = mkdtempSync(join(resolve(".spider/scratch"), "lr-")); roots.push(root);
     mkdirSync(join(root, "roam"), { mode: 0o700 });

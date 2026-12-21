@@ -128,7 +128,7 @@ export async function relocateFixture(suite: Suite, { hubCoreWrapper, dirtySourc
     await turn(hub, original, 'birth', 'ordinary source reply');
     const nativeStores = { project: join(source, '.spider', 'project.db'), repo: join(source, '.git', 'spider', 'repo.db') };
     const before = openDb(join(hub.root, 'spider.db'));
-    const project = openDbReadOnly(nativeStores.project);
+    const project = freshSource ? openDbReadOnly(nativeStores.project) : openDb(nativeStores.project, { fileMustExist: true });
     try {
       expect(before.prepare('SELECT * FROM session_homes WHERE session_id=?').get(sessionId)).toBeUndefined();
       expect(before.prepare('SELECT * FROM roam_locations WHERE session_id=?').get(sessionId)).toBeUndefined();

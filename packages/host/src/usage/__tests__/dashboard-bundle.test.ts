@@ -285,6 +285,24 @@ it("boot failure stops participant and supplies live calibration getter", async 
   finally { ledger.close(); }
 });
 
+function browserReference(node: ts.Node): node is ts.Identifier {
+  if (!ts.isIdentifier(node) || (node.text !== "document" && node.text !== "window")) return false;
+  // With noResolve, a field on an imported type can lack a symbol. Only the receiver is a lookup.
+  const parent = node.parent;
+  return !ts.isPropertyAccessExpression(parent) || parent.name !== node || parent.expression.getText() === "globalThis";
+}
+
+it("distinguishes browser globals from fields on imported records", () => {
+  const source = ts.createSourceFile("probe.ts", "cut.window; child?.document; window.location; document.title; globalThis.document;", ts.ScriptTarget.Latest, true);
+  const references: string[] = [];
+  function visit(node: ts.Node) {
+    if (browserReference(node)) references.push(node.getText());
+    ts.forEachChild(node, visit);
+  }
+  visit(source);
+  expect(references).toEqual(["window", "document", "document"]);
+});
+
 it("non-browser package sources cannot use browser globals", () => {
   // DOM lib declarations are program-wide, so typecheck alone would permit accidental document/window access in Node.
   const files: string[] = [];
@@ -301,7 +319,7 @@ it("non-browser package sources cannot use browser globals", () => {
   for (const file of files) {
     const source = program.getSourceFile(file)!;
     function visit(node: ts.Node) {
-      if (ts.isIdentifier(node) && (node.text === "document" || node.text === "window")) {
+      if (browserReference(node)) {
         const declarations = checker.getSymbolAtLocation(node)?.declarations ?? [];
         if (!declarations.length || declarations.some(d => d.getSourceFile().isDeclarationFile)) violations.push(`${file}:${source.getLineAndCharacterOfPosition(node.pos).line + 1}`);
       }

@@ -1,11 +1,11 @@
+import type { Check, Job } from "./maintenance-jobs";
+export type { Check, Job } from "./maintenance-jobs";
 import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { writePrivateJson, withProcessLock } from "@spider/herdr/sessions/registry";
 import type { MaintenanceRecord, SavedPause } from "./maintenance-cli";
-import type { Job } from "./maintenance-jobs";
 import { isMachineId } from "./machine-id";
-export type Check = { ok: true } | { ok: false; reason: string };
 export type ResumeRecord = MaintenanceRecord & { publication: "success" | "abort-before-publication" | "failed" | "unknown";
   claimSha256: string; readbackSha256: string; originalSha256: string; pauseSha256: string };
 type IO = { out(text: string): void; err(text: string): void };
@@ -62,7 +62,7 @@ function recordFrom(file: string, authority: Authority, saved: SavedPause): Resu
   return value;
 }
 type Intent = { version: 1; run: string; jobs: readonly Job[]; recordSha256: string; time: number; done: boolean };
-function sameJobs(expected: readonly Job[], observed: readonly Job[]): { pending: Job[]; drift: boolean } {
+export function sameJobs(expected: readonly Job[], observed: readonly Job[]): { pending: Job[]; drift: boolean } {
   const keys = ["mode", "label", "definitionSha256", "node"] as const, pending: Job[] = [];
   if (observed.length !== expected.length) return { pending, drift: true };
   const seen = new Set<string>();

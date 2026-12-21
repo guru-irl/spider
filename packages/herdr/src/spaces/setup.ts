@@ -21,7 +21,7 @@ function layoutPanes(snapshot: LayoutSnapshot) {
   return snapshot.spaces.flatMap(space => space.tabs.flatMap(tab => tabTerminals(tab).map(row => ({ space, tab, row }))));
 }
 export interface SessionTab { space: SpaceId; tab: TabId; terminal: TerminalAddress }
-export interface LeasedLauncherCommand { nodePath: string; cliPath: string; configPath: string }
+export interface LeasedLauncherCommand { nodePath: string; cliPath: string; configPath: string; generation?: number | null }
 export interface SpaceSetupPorts extends SessionDiscoveryPorts {
   journalRoot: string; app: AppClient; layoutSnapshot(): Promise<LayoutSnapshot>; coreIdentity(): Promise<CoreIdentity>;
   launcher: LeasedLauncherCommand;
@@ -80,7 +80,11 @@ export function leasedLauncherArgv(target: ResolvedSession, options: LeasedLaunc
   if (![options.nodePath, options.cliPath, options.configPath, agentDirectory, target.file, target.cwd].every(isAbsolute)) throw new HerdrError('launch-environment-invalid', 'Leased launcher paths must be absolute');
   // Herdr's app may have a different environment from the setup shell. Set pi's
   // directory before loading the CLI so its resume preflight sees the same path.
-  const bootstrap = 'process.env.PI_CODING_AGENT_DIR=process.argv[1].slice("PI_CODING_AGENT_DIR=".length);process.argv.splice(1,2);import(require("node:url").pathToFileURL(process.argv[1]).href)';
+  const generation = options.generation;
+  if (generation !== undefined && (generation === null || !Number.isSafeInteger(generation) || generation < 0))
+    throw new HerdrError('maintenance-paused', 'Unavailable resume generation');
+  const bootstrap = (generation === undefined ? '' : `process.env.SPIDER_HERDR_RESUME_GENERATION='${generation}';`) +
+    'process.env.PI_CODING_AGENT_DIR=process.argv[1].slice("PI_CODING_AGENT_DIR=".length);process.argv.splice(1,2);import(require("node:url").pathToFileURL(process.argv[1]).href)';
   return [options.nodePath, '-e', bootstrap, `PI_CODING_AGENT_DIR=${agentDirectory}`, options.nodePath, options.cliPath, 'resume', '--config', options.configPath, '--file', target.file, '--session-id', target.sessionId, '--cwd', target.cwd, '--cutover'];
 }
 export async function allocateTab(app: AppClient, space: SpaceId, name: string, cwd: string, argv: readonly string[]): Promise<SessionTab> {

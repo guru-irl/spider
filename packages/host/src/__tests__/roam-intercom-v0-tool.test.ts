@@ -653,13 +653,19 @@ it.each([
   if (scenario.child) host.ctx.mode = "rpc";
   try {
     paths.globalRoot = root;
-    const registration = nextRegistration(observer, sessionId);
+    const registration = scenario.kind === "blocked" ? undefined : nextRegistration(observer, sessionId);
     spiderExtension(host.pi as never, { linkIntercom: factory, piVersion: "1.2.0" } as never);
     for (const handler of host.hooks.get("session_start") ?? []) {
       await handler({}, host.ctx);
       if ((host.pi as any).getAllTools().some((item: any) => item.name === "intercom")) break;
     }
-    const registered = await registration;
+    if (scenario.kind === "blocked") {
+      expect(connect).not.toHaveBeenCalled();
+      expect((host.pi as any).getAllTools().some((item: any) => item.name === "intercom")).toBe(false);
+      expect(legacyAdapter).toHaveBeenCalledTimes(scenario.skipLegacy ? 0 : 1);
+      return;
+    }
+    const registered = await registration!;
     if (registered.remote) throw new Error("Host registration must be local");
     expect(registered.v0HomeEpoch).toBeUndefined();
     expect(connect).toHaveBeenCalledWith(expect.objectContaining({ address: { sessionId, scopeId: null } }), sessionId,

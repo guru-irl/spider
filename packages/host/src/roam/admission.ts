@@ -2,6 +2,9 @@ import { backgroundWarning } from "../warnings/index.js";
 import { recordMoveSetupFailure } from "@spider/roam/setup-diagnostics";
 import { moveSetupFailure, moveSetupMessage, type MoveSetupFailure, type MoveSetupStage } from "@spider/roam/setup-failure";
 import { rollbackMoveId } from "@spider/roam/move-recovery";
+import { admitDeploy, bindLaunch, takeLaunchFile, deployAdmissionNotice, deployEnrolled, deployGeneration as readPauseGeneration, withDeployAdmission as withMaintenanceLock } from "@spider/roam/deploy-admission";
+import { processStartTime } from "../../../subagents/src/process-identity";
+import { prepareMaintenanceSync } from "@spider/roam/maintenance";
 import type { ExtensionAPI, ExtensionContext, SessionHeader } from "@earendil-works/pi-coding-agent";
 import type { Blocker, Home, MachineId, SessionState, StoreKey } from "@spider/db-core/roam/types";
 import { getBinding, openDb, openDbReadOnlyAt, openGlobalReadOnly, openProjectReadOnly, paths, resolveProject, type Db } from "@spider/db-core";
@@ -39,6 +42,7 @@ import { createStopIntent, type StopIntent } from "../shutdown-intent";
 export interface Admission { kind: "pending" | "ordinary" | "control-only" | "blocked"; home: Home | null; blockers: readonly Blocker[]; setupFailure?: MoveSetupFailure }
 export interface AdmissionGate {
   inspect(): Admission;
+  turnAdmitted?(): boolean;
   refreshInitialHome(): Promise<Admission>;
   whenSettled(): Promise<Admission>;
   close(): Promise<void>;
@@ -104,17 +108,46 @@ export class AdmissionClosedError extends Error {
 
 // A rebuilt extension may load a fresh module instance in the same pi process.
 const RELOAD_LAUNCH = Symbol.for("spider.roam.reload-launch.v1");
-const reloadState = globalThis as typeof globalThis & { [RELOAD_LAUNCH]?: ManagedLaunch };
+const RELOAD_ADMISSION = Symbol.for("spider.roam.reload-admission.v1");
+const reloadState = globalThis as typeof globalThis & {
+  [RELOAD_LAUNCH]?: ManagedLaunch;
+  [RELOAD_ADMISSION]?: { root: string; pid: number; birth: string; id: string; file: string; home: Home | null };
+};
 
-export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, requestStop: StopIntent["request"] = createStopIntent().request): AdmissionGate {
+export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, requestStop: StopIntent["request"] = createStopIntent().request, suppliedLaunchFile?: string | null): AdmissionGate {
+  let launchFile = suppliedLaunchFile === undefined ? process.env.SPIDER_DEPLOY_LAUNCH_FILE : suppliedLaunchFile;
+  delete process.env.SPIDER_DEPLOY_LAUNCH_FILE;
   let initialLaunch = consumeManagedLaunch();
   let reloadLaunch = reloadState[RELOAD_LAUNCH];
   delete reloadState[RELOAD_LAUNCH];
   let admittedLaunch: ManagedLaunch | undefined;
   let handoffRequired = process.env.SPIDER_HERDR_HANDOFF_FILE !== undefined;
   if (process.env.PI_SUBAGENT_CHILD === "1" && !handoffRequired && initialLaunch === undefined && !reloadLaunch) {
-    const child: Admission = { kind: "ordinary", home: null, blockers: [] };
-    return { inspect: () => child, refreshInitialHome: async () => child, whenSettled: async () => child, close: async () => {}, freeze: async () => { throw new Error(VERIFY); }, unfreeze: async () => { throw new Error(VERIFY); } };
+    let admitted = false;
+    try { if (deployEnrolled(paths.globalRoot)) prepareMaintenanceSync(paths.globalRoot); admitted = admitDeploy(paths.globalRoot, 'work'); } catch { /* Invalid state stays closed. */ }
+    const child: Admission = admitted ? { kind: "ordinary", home: null, blockers: [] } : { kind: 'blocked', home: null, blockers: [{ kind: 'admission', id: '', detail: deployAdmissionNotice(paths.globalRoot) }] };
+    let childActive = false, offered: number | undefined;
+    const notice = (ctx: ExtensionContext) => {
+      const message = deployAdmissionNotice(paths.globalRoot);
+      try { if (ctx.hasUI) ctx.ui.notify(message, 'warning'); else process.stderr.write(message + '\n'); } catch { /* The pane may already be closing. */ }
+    };
+    if (!admitted) pi.on('session_start', (_event, ctx) => {
+      notice(ctx);
+      try { if (typeof ctx.shutdown === 'function') requestStop(ctx); } catch { /* The pane may already be closing. */ }
+    });
+    pi.on('input', (_event, ctx) => {
+      const generation = readPauseGeneration(paths.globalRoot);
+      if (!admitted || generation === null || !admitDeploy(paths.globalRoot, 'work')) { notice(ctx); return { action: 'handled' as const }; }
+      offered = generation;
+      return undefined;
+    });
+    pi.on('before_agent_start', (_event, ctx) => {
+      const generation = readPauseGeneration(paths.globalRoot), expected = offered; offered = undefined;
+      childActive = admitted && generation !== null && (expected === undefined || generation === expected) && admitDeploy(paths.globalRoot, 'work') && readPauseGeneration(paths.globalRoot) === generation;
+      if (!childActive) { notice(ctx); try { ctx.abort(); } catch { /* The context may already be gone. */ } }
+    });
+    pi.on('agent_end', () => { childActive = false; });
+    return { inspect: () => child, turnAdmitted: () => childActive, refreshInitialHome: async () => child, whenSettled: async () => child, close: async () => {}, freeze: async () => { throw new Error(VERIFY); }, unfreeze: async () => { throw new Error(VERIFY); } };
   }
   let admission: Admission = { kind: initialLaunch === undefined && !reloadLaunch ? "ordinary" : "pending", home: null, blockers: [] };
   const ordinaryWorkAllowed = () => isOrdinaryWorkAllowed(admission);
@@ -194,7 +227,11 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
     const { id, file, interactive, header } = current;
     if (initialLaunch === undefined && reloadLaunch?.sessionId === id) initialLaunch = reloadLaunch;
     reloadLaunch = undefined;
-    const ticket = ++generation, launch = initialLaunch;
+    const ticket = ++generation, launch = initialLaunch, admissionGeneration = readPauseGeneration(paths.globalRoot);
+    const guarded = <T>(work: () => Promise<T>): Promise<T> => withMaintenanceLock(paths.globalRoot, async () => {
+      if (admissionGeneration === null || readPauseGeneration(paths.globalRoot) !== admissionGeneration || !admitDeploy(paths.globalRoot, 'session', id)) throw Error('maintenance-paused');
+      return work();
+    });
     let result: Admission | undefined, admitted = false, stage = "eligibility";
     let setupFailure: MoveSetupFailure | undefined;
     let unsafeParticipantStore = false;
@@ -202,19 +239,23 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
       if (ticket !== generation || session !== current) return;
       try { ports.warnOnce(id, detail); } catch { /* A stale pane cannot report a warning. */ }
     };
-    const setupFailed = (stage: MoveSetupStage, error: unknown) => {
+    const recordDiagnostic = async (failure: MoveSetupFailure | null) => {
+      if (!ports.setupDiagnostic) return;
+      try { await guarded(async () => ports.setupDiagnostic!(id, failure)); } catch { /* Diagnostics cannot close ordinary admission. */ }
+    };
+    const setupFailed = async (stage: MoveSetupStage, error: unknown) => {
       setupFailure = moveSetupFailure(stage, error);
-      try { ports.setupDiagnostic?.(id, setupFailure); } catch { /* Diagnostics cannot close ordinary admission. */ }
+      await recordDiagnostic(setupFailure);
       return moveSetupMessage(setupFailure);
     };
     const acquire = async (enableMoves = true) => {
-      const unlock = await ports.lock(id, file);
+      const unlock = await guarded(() => ports.lock(id, file));
       let deactivate: (() => Promise<void>) | undefined;
       try {
-        if (enableMoves) deactivate = await ports.activate?.(id, file);
+        if (enableMoves && ports.activate) deactivate = await guarded(() => ports.activate!(id, file));
         moveReady = enableMoves;
       } catch (error) {
-        const detail = setupFailed("move-bindings", error);
+        const detail = await setupFailed("move-bindings", error);
         if (!late) warn(detail);
         moveReady = false;
       }
@@ -224,6 +265,7 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
     };
     const publishResult = (kind: Admission["kind"], home: Home | null, detail?: string) => {
       if (ticket !== generation) return;
+      if (kind === 'ordinary' && (admissionGeneration === null || readPauseGeneration(paths.globalRoot) !== admissionGeneration || !admitDeploy(paths.globalRoot, 'session', id))) { kind = 'blocked'; detail = deployAdmissionNotice(paths.globalRoot); }
       if (late) result = { kind, home, blockers: detail ? [{ kind: "admission", id, detail }] : [], ...(setupFailure ? { setupFailure } : {}) };
       else publish(kind, home, detail, setupFailure);
     };
@@ -244,7 +286,7 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
         if (!id) { publishResult(handoffRequired || pinId ? "blocked" : "ordinary", null, handoffRequired ? VERIFY : pinId ? ID_LOCK : undefined); return; }
         if (pinId && !pinned && !held) {
           try {
-            pinned = { sessionId: id, release: await pinId.call(ports, id), valid: true };
+            pinned = { sessionId: id, release: await guarded(() => pinId.call(ports, id)), valid: true };
             if (ticket !== generation) { await releasePinnedId(); return; }
           } catch {
             if (ticket === generation) publishResult("blocked", null, ID_LOCK);
@@ -316,11 +358,11 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
               }
               const isAdmitted = () => ticket === generation && !!v0Control && held?.valid &&
                 ordinaryWorkAllowed() && admission.home === home;
-              v0Control = await ports.v0Ready?.(id as SessionId, file, home, async () => {
+              v0Control = ports.v0Ready ? await guarded(() => ports.v0Ready!(id as SessionId, file, home, async () => {
                 if (!isAdmitted()) return null;
                 const owner = await ports.v0Owner?.(id as SessionId, file);
                 return isAdmitted() ? owner ?? null : null;
-              });
+              })) : undefined;
               if (ticket !== generation) { await closeV0Control(); await release(); return; }
               if (launch) {
                 const readyHome = await lookupHome();
@@ -345,8 +387,8 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
         stage = "prepare";
         let preparationFailed = false, preparationFailure: unknown;
         preparationPending = false;
-        try { preparationPending = await ports.prepare?.(id, file, header) === "pending-file"; }
-        catch (error) { if (ticket !== generation) return; preparationFailed = true; preparationFailure = error; setupFailed("preparation", error); }
+        try { preparationPending = ports.prepare ? await guarded(() => ports.prepare!(id, file, header)) === "pending-file" : false; }
+        catch (error) { if (ticket !== generation) return; preparationFailed = true; preparationFailure = error; await setupFailed("preparation", error); }
         if (ticket !== generation) return;
         let state: Awaited<ReturnType<AdmissionPorts["load"]>>;
         stage = "load";
@@ -379,10 +421,10 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
             }
           } catch (error) {
             if (ticket !== generation) return;
-            warn(setupFailed("ownership", error));
+            warn(await setupFailed("ownership", error));
           }
           freeze = undefined; publishResult("ordinary", null, setupFailure ? moveSetupMessage(setupFailure) : undefined);
-          if (!setupFailure) { try { ports.setupDiagnostic?.(id, null); } catch { /* Best-effort diagnostic cleanup. */ } }
+          if (!setupFailure) await recordDiagnostic(null);
           discoverable = state.captureSafe && Boolean(file);
           captureVersion = ports.captureVersion?.() ?? null;
           return;
@@ -446,17 +488,17 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
           }
           ownershipVerified = true;
           stage = "readiness";
-          await ports.ready?.(id, file, epoch, home);
+          if (ports.ready) await guarded(() => ports.ready!(id, file, epoch!, home));
           if (ticket !== generation) return;
           if (reopening) freeze = undefined;
           admitted = true;
           if (preparationFailed && !late) warn(moveSetupMessage(setupFailure!));
-          if (!setupFailure) { try { ports.setupDiagnostic?.(id, null); } catch { /* Best-effort diagnostic cleanup. */ } }
+          if (!setupFailure) await recordDiagnostic(null);
           publishResult("ordinary", home, setupFailure ? moveSetupMessage(setupFailure) : undefined);
           if (!late) watchSignals();
         } catch (error) {
           if (ticket === generation) {
-            setupFailed(stage === "readiness" ? "socket-publication" : "ownership", error);
+            await setupFailed(stage === "readiness" ? "socket-publication" : "ownership", error);
             publishResult("blocked", home, initialAdmissionFailure(stage, error, id));
           }
         }
@@ -499,17 +541,61 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
     } catch { /* The pane may be stale; warnings must not interrupt admission. */ }
   };
 
-  pi.on("session_start", (_event, ctx) => {
+  pi.on("session_start", (event, ctx) => {
     const manager = ctx?.sessionManager;
     const current = session = { id: manager?.getSessionId?.() ?? "", file: manager?.getSessionFile?.() ?? "",
       interactive: ctx?.mode === "tui" && ctx.hasUI, header: manager?.getHeader?.(), shutdown: ctx?.shutdown };
     if (ctx) ports.setContext?.(ctx);
-    const starting = start(current), ticket = generation;
-    return starting.then(() => {
-      if (ctx && session === current && ticket === generation && !ordinaryWorkAllowed()) notify(ctx, reason());
-    });
+    const deny = () => {
+      ++generation; sessionId = current.id; publish('blocked', null, deployAdmissionNotice(paths.globalRoot));
+      if (ctx) { notify(ctx, reason()); try { if (typeof ctx.shutdown === 'function') requestStop(ctx); } catch { /* The pane may already be closing. */ } }
+    };
+    const root = paths.globalRoot;
+    const prior = reloadState[RELOAD_ADMISSION];
+    delete reloadState[RELOAD_ADMISSION];
+    const begin = () => {
+      const starting = start(current), ticket = generation;
+      return starting.then(() => {
+        if (session !== current || ticket !== generation) return;
+        if (!ordinaryWorkAllowed()) { if (ctx) notify(ctx, reason()); return; }
+        const birth = processStartTime(process.pid);
+        if (birth && current.id) reloadState[RELOAD_ADMISSION] = {
+          root, pid: process.pid, birth, id: current.id, file: current.file, home: admission.home,
+        };
+      });
+    };
+    try {
+      if (deployEnrolled(root)) prepareMaintenanceSync(root);
+      const file = launchFile; launchFile = undefined;
+      const hasLaunchFile = typeof file === 'string';
+      if (hasLaunchFile && admitDeploy(root, 'work')) { deny(); return; }
+      if (!admitDeploy(root, 'work')) {
+        if (!hasLaunchFile && admitDeploy(root, 'session', current.id)) return begin();
+        const birth = processStartTime(process.pid);
+        if (!hasLaunchFile) {
+          if (event?.reason !== 'reload' || !prior || prior.root !== root || prior.pid !== process.pid ||
+              prior.birth !== birth || prior.id !== current.id || prior.file !== current.file) { deny(); return; }
+          // Reload retains the process locks. Do not reopen writers while admission is closed.
+          sessionId = current.id; sessionFile = current.file;
+          admittedLaunch = reloadLaunch; reloadLaunch = undefined;
+          reloadState[RELOAD_ADMISSION] = prior;
+          publish('ordinary', prior.home);
+          return;
+        }
+        if (!birth) { deny(); return; }
+        const credential = takeLaunchFile(root, file);
+        publish('pending', null);
+        return bindLaunch(root, current.id, credential, { pid: process.pid, birth }).then(bound => {
+          if (!bound || session !== current || !admitDeploy(paths.globalRoot, 'session', current.id)) { deny(); return; }
+          return begin();
+        }).catch(() => { deny(); });
+      }
+      if (!admitDeploy(root, 'session', current.id)) { deny(); return; }
+    } catch { deny(); return; }
+    return begin();
   });
   pi.on("session_shutdown", async event => {
+    if (event.reason !== "reload" || !ordinaryWorkAllowed()) delete reloadState[RELOAD_ADMISSION];
     if (event.reason === "reload" && admittedLaunch?.sessionId === sessionId) reloadState[RELOAD_LAUNCH] = admittedLaunch;
     // Revoke access before a pending admission or an incoming control request can resume.
     endSession();
@@ -538,24 +624,65 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
     if (ticket === generation) notify(ctx, admission.kind === "pending" ? CHECKING : reason());
     return refuse(true);
   }
-  pi.on("input", (_event, ctx) => awaitAdmission(ctx, () => ({ action: "handled" as const })));
+  let workGeneration: number | undefined, turnActive = false;
+  pi.on("input", async (_event, ctx) => {
+    if (!admitDeploy(paths.globalRoot, 'work')) { notify(ctx, deployAdmissionNotice(paths.globalRoot)); return { action: 'handled' as const }; }
+    const result = await awaitAdmission(ctx, () => ({ action: "handled" as const }));
+    if (result) return result;
+    if (!admitDeploy(paths.globalRoot, 'work')) { notify(ctx, deployAdmissionNotice(paths.globalRoot)); return { action: 'handled' as const }; }
+    const generation = readPauseGeneration(paths.globalRoot);
+    if (generation === null) { notify(ctx, deployAdmissionNotice(paths.globalRoot)); return { action: 'handled' as const }; }
+    workGeneration = generation;
+    return undefined;
+  });
   const guardTurn = (ctx: ExtensionContext) => awaitAdmission(ctx, sameSession => {
     if (!sameSession) return;
     try { ctx.abort(); } catch { /* Pi may already have invalidated the context. */ }
   });
-  pi.on("before_agent_start", (_event, ctx) => guardTurn(ctx));
-  pi.on("turn_start", (_event, ctx) => guardTurn(ctx));
-  pi.on("tool_call", () => ordinaryWorkAllowed() ? undefined : { block: true, reason: reason() });
-  pi.on("user_bash", () => ordinaryWorkAllowed() ? undefined : {
-    result: { output: reason(), exitCode: 1, cancelled: false, truncated: false },
+  pi.on("before_agent_start", async (_event, ctx) => {
+    const offered = workGeneration;
+    workGeneration = undefined;
+    await guardTurn(ctx);
+    if (!ordinaryWorkAllowed()) { turnActive = false; return; }
+    let allowed = false;
+    try {
+      const current = readPauseGeneration(paths.globalRoot);
+      allowed = current !== null && (offered === undefined || current === offered) && admitDeploy(paths.globalRoot, 'work') && readPauseGeneration(paths.globalRoot) === current;
+    } catch { /* An unverifiable fence remains closed. */ }
+    if (!allowed) {
+      notify(ctx, deployAdmissionNotice(paths.globalRoot));
+      try { ctx.abort(); } catch { /* The context may already be gone. */ }
+      turnActive = false;
+      return;
+    }
+    turnActive = true;
   });
-  pi.on("cache_warming_decision", () => ordinaryWorkAllowed() ? undefined : { action: "stop" });
-  pi.on("session_before_compact", () => ordinaryWorkAllowed() ? undefined : { cancel: true });
-  pi.on("session_before_tree", () => ordinaryWorkAllowed() ? undefined : { cancel: true });
-  pi.on("session_before_fork", () => ordinaryWorkAllowed() ? undefined : { cancel: true });
+  pi.on("turn_start", async (_event, ctx) => {
+    await guardTurn(ctx);
+    if (!ordinaryWorkAllowed()) { turnActive = false; return; }
+    if (!turnActive && !admitDeploy(paths.globalRoot, 'work')) {
+      notify(ctx, deployAdmissionNotice(paths.globalRoot));
+      try { ctx.abort(); } catch { /* The context may already be gone. */ }
+      return;
+    }
+    turnActive = true;
+  });
+  pi.on('agent_end', () => { turnActive = false; });
+  pi.on("tool_call", () => ordinaryWorkAllowed() ? undefined : { block: true, reason: reason() });
+  pi.on("user_bash", () => {
+    if (hostWorkAllowed(gate)) return;
+    // Pi appends even a refused result. An error stops dispatch without recording a command.
+    if (ordinaryWorkAllowed() || !admitDeploy(paths.globalRoot, 'work')) throw new AdmissionClosedError(deployAdmissionNotice(paths.globalRoot));
+    return { result: { output: reason(), exitCode: 1, cancelled: false, truncated: false } };
+  });
+  pi.on("cache_warming_decision", () => hostWorkAllowed(gate) ? undefined : { action: "stop" });
+  pi.on("session_before_compact", () => hostTurnAllowed(gate) ? undefined : { cancel: true });
+  pi.on("session_before_tree", () => hostWorkAllowed(gate) ? undefined : { cancel: true });
+  pi.on("session_before_fork", () => hostWorkAllowed(gate) ? undefined : { cancel: true });
 
-  return {
+  const gate: AdmissionGate = {
     inspect: () => admission,
+    turnAdmitted: () => turnActive,
     async refreshInitialHome() {
       const current = session;
       if (!current) return admission;
@@ -642,6 +769,7 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
       if (session !== current || !ordinaryWorkAllowed()) throw new Error(VERIFY);
     },
   };
+  return gate;
 }
 
 /** Admission validates and closes synchronously before intake can close. */
@@ -650,12 +778,41 @@ export async function freezeAdmissionAndIntake<T>(gate: AdmissionGate, moveId: s
   return closeIntake();
 }
 
+export function hostWorkAllowed(gate: AdmissionGate, root: string = paths.globalRoot): boolean {
+  return isOrdinaryWorkAllowed(gate.inspect()) && admitDeploy(root, 'work');
+}
+export function hostTurnAllowed(gate: AdmissionGate, root: string = paths.globalRoot): boolean {
+  return isOrdinaryWorkAllowed(gate.inspect()) && (gate.turnAdmitted?.() === true || admitDeploy(root, 'work'));
+}
+
 /** Pi dispatches extension commands before input hooks, so host-owned commands need the same gate. */
-export function protectAdmissionApi<T extends ExtensionAPI>(pi: T, gate: AdmissionGate): T {
+export function protectAdmissionApi<T extends ExtensionAPI>(pi: T, gate: AdmissionGate, surface: 'host' | 'intercom' | 'herdr' = 'host'): T {
+  // Herdr may report process presence without deploy enrollment. It checks
+  // admission separately before reserving the session file.
+  const localOnly = () => surface === 'herdr' && !deployEnrolled(paths.globalRoot);
   const ordinaryWorkAllowed = () => isOrdinaryWorkAllowed(gate.inspect());
   return new Proxy(pi, { get(target, key) {
     const value = Reflect.get(target, key, target);
     if (typeof value !== "function") return value;
+    if (key === 'on') return (name: string, handler: (...args: any[]) => unknown) => {
+      if (!['session_start', 'session_info_changed', 'model_select', 'thinking_level_select', 'session_tree', 'session_before_switch'].includes(name)) return value.call(target, name, handler);
+      return value.call(target, name, async (...args: any[]) => {
+        const ctx = args[1] as ExtensionContext | undefined;
+        const id = ctx?.sessionManager?.getSessionId?.() ?? '';
+        let executing = false;
+        try {
+          return await withMaintenanceLock(paths.globalRoot, async () => {
+            const bookkeeping = name === 'session_start' && localOnly();
+            if ((!bookkeeping && !ordinaryWorkAllowed()) || !admitDeploy(paths.globalRoot, 'session', id)) return name === 'session_before_switch' ? { cancel: true } : undefined;
+            executing = true;
+            return handler(...args);
+          });
+        } catch (error) {
+          if (executing) throw error;
+          return name === 'session_before_switch' ? { cancel: true } : undefined;
+        }
+      });
+    };
     if (key === "registerCommand" || key === "registerShortcut") return (name: string, command: { handler: (...args: unknown[]) => unknown }) => value.call(target, name, {
       ...command, handler: (...args: unknown[]) => {
         const arg = typeof args[0] === "string" ? args[0].trim() : "";
@@ -663,21 +820,22 @@ export function protectAdmissionApi<T extends ExtensionAPI>(pi: T, gate: Admissi
         // The automatic handler validates its token and rechecks admission itself.
         // It must see a refusal so it can clear the queued attempt without a toast.
         const queuedReload = key === "registerCommand" && name === "spider-reload" && arg.startsWith(AUTO_RELOAD_ARG);
-        if (ordinaryWorkAllowed() || readOnlyDoctor || queuedReload) return command.handler(...args);
-        const detail = gate.inspect().blockers[0]?.detail ?? VERIFY;
+        if (hostWorkAllowed(gate) || readOnlyDoctor || queuedReload) return command.handler(...args);
+        const detail = ordinaryWorkAllowed() ? deployAdmissionNotice(paths.globalRoot) : gate.inspect().blockers[0]?.detail ?? VERIFY;
         const ctx = args[key === "registerCommand" ? 1 : 0] as ExtensionContext | undefined;
         if (ctx?.hasUI) ctx.ui.notify(detail, "warning"); else process.stderr.write(detail + "\n");
         return undefined;
       },
     });
-    if (key === "exec") return (...args: unknown[]) => ordinaryWorkAllowed()
-      ? value.apply(target, args) : Promise.reject(new Error(gate.inspect().blockers[0]?.detail ?? VERIFY));
+    if (key === "exec") return (...args: unknown[]) => hostTurnAllowed(gate)
+      ? value.apply(target, args) : Promise.reject(new Error(ordinaryWorkAllowed() ? deployAdmissionNotice(paths.globalRoot) : gate.inspect().blockers[0]?.detail ?? VERIFY));
     if (key === "sendMessage") return (...args: unknown[]) => {
-      if (!ordinaryWorkAllowed()) throw new AdmissionClosedError(gate.inspect().blockers[0]?.detail ?? VERIFY);
+      const opts = args[1] as { triggerTurn?: boolean } | undefined;
+      if (!(opts?.triggerTurn ? hostWorkAllowed(gate) : hostTurnAllowed(gate))) throw new AdmissionClosedError(ordinaryWorkAllowed() ? deployAdmissionNotice(paths.globalRoot) : gate.inspect().blockers[0]?.detail ?? VERIFY);
       return value.apply(target, args);
     };
-    if (key === "sendUserMessage" || key === "appendEntry") return (...args: unknown[]) =>
-      ordinaryWorkAllowed() ? value.apply(target, args) : undefined;
+    if (key === "sendUserMessage") return (...args: unknown[]) => hostWorkAllowed(gate) ? value.apply(target, args) : undefined;
+    if (key === "appendEntry") return (...args: unknown[]) => hostTurnAllowed(gate) ? value.apply(target, args) : undefined;
     return value.bind(target);
   } });
 }

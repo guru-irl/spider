@@ -71,8 +71,8 @@ async function receiptSelection(run: FleetRun, file: string): Promise<{ target: 
     const inbox = join(run.directory, "inbox"), path = resolve(file), reference = basename(path);
     if (dirname(path) !== inbox) throw new Error("receipt-invalid");
     await privateDir(inbox);
-    const match = /^([0-9a-f-]{36})\.([0-9a-f-]{36})\.json$/.exec(reference);
-    if (!match || !isMachineId(match[1]) || !uuid.test(match[2])) throw new Error("receipt-invalid");
+    const match = /^([0-9a-f-]{36})\.([0-9a-f]{64})\.json$/.exec(reference);
+    if (!match || !isMachineId(match[1])) throw new Error("receipt-invalid");
     const fd = await privateFile(path, "receipt-invalid"); await fd.close();
     return { target: match[1], action: match[2], reference };
   } catch { throw new Error("receipt-invalid"); }
@@ -80,8 +80,7 @@ async function receiptSelection(run: FleetRun, file: string): Promise<{ target: 
 // Independent production observers are wired by the join; until then no effect may be scheduled.
 const productionPreconditions: PreconditionSource = async () => {
   const missing = { ok: false as const, reason: "observation-missing" };
-  return { census: { at: 0, homes: [] }, reservation: missing, authority: missing, inhibition: missing,
-    reloadDrain: missing, compatibility: missing, routerHandoff: missing };
+  return { census: { homes: [] }, reservation: missing, authority: missing, compatibility: missing, sites: new Map() };
 };
 function report(run: FleetRun & { refusal?: Reason }, op: Command["op"], io: IO): number {
   if (!uuid.test(run.spec.run) || !Array.isArray(run.next) || !run.next.length) throw new Error("record-invalid");

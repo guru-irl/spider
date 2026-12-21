@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import nodeFs, { mkdirSync } from "node:fs";
+import nodeFs, { mkdirSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { basename, join } from "node:path";
 import { openDb } from "@spider/db-core";
@@ -35,6 +35,7 @@ it("does not launch a queued v0 retry during pause, then launches once after rel
     return true;
   });
   mkdirSync(join(replica.root, "roam"), { mode: 0o700 });
+  writeFileSync(join(replica.root, "roam", "config.json"), "{}", { mode: 0o600 });
   writer = openDb(replica.db.raw.name, { fileMustExist: true, checkpointOnClose: false });
   writer.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,move_id,updated_at,state,destination) VALUES (?, ?, 1, NULL, 1, 'running', NULL)").run(session, machine);
   const placement = { sessionId: session, machineId: machine, repoKey: "repo", workspaceId: "ws",

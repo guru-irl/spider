@@ -205,12 +205,12 @@ export function useLinkBroker(role: "hub" | "box" = "hub", { pauseRows = false }
     if (role !== "box" && !pauseRows) return;
     // Only the fixture bundle has this hook. The parent owns the IPC channel;
     // socket peers cannot seed the outbox or bypass source admission.
-    const startup = "new IntercomBroker().start();";
+    const startup = "broker = new IntercomBroker();";
     const bundle = readFileSync(entry, "utf8");
     if (!bundle.includes(startup)) throw new Error("Missing broker startup for outbox fixture");
     writeFileSync(entry, bundle.replace(startup, `
-      const fixtureBroker = new IntercomBroker();
-      fixtureBroker.start();
+      ${startup}
+      const fixtureBroker = broker;
       ${pauseRows ? `
         const readRow = fixtureBroker.linkRow.bind(fixtureBroker);
         let pause;

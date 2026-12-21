@@ -127,6 +127,17 @@ describe("compatible preflight", () => {
   });
 });
 
+it("uses the pinned definition PATH when no service process is running",async()=>{
+  const f=fixture();
+  f.ports.observeJobs=async()=>[{...f.job,active:false,path:"",pid:null,birth:null}];
+  const pinned={...f.input,deployPin:{nodeSha256:sha,nodeVersion:"v22",abi:"127",activeSha256:sha}};
+  f.ports.launchInputs=async()=>({service:pinned,detached:pinned});
+  const paths:string[]=[], launch=f.ports.launch;
+  f.ports.launch=async input=>{paths.push(input.path);return launch(input);};
+  expect(await runPreflight(["--request",f.request],f.io,f.ports)).toBe(0);
+  expect(paths).toEqual(["/bin","/bin"]);
+});
+
 it("accepts an installed inactive job with no effective process PATH", async () => {
   const f = fixture();
   f.ports.observeJobs = async () => [f.job, { ...f.job, mode: "hub-v0", label: "idle", active: false, path: "", pid: null, birth: null }];

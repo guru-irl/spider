@@ -16,7 +16,7 @@ import {
 } from '../fixtures/roam-relays.js';
 import { HarnessError } from '../harness/environment.js';
 import type { HcResult } from '../harness/hc.js';
-import type { PackedBuild } from '../harness/pack.js';
+import type { IntercomBuild } from '../harness/pack.js';
 import { writeScript, type RpcDriver } from '../harness/pi.js';
 import type { OwnedProcess } from '../harness/processes.js';
 import { storyId, type ScenarioDefinition } from '../harness/scenario.js';
@@ -69,7 +69,7 @@ async function stopFixture(sessions: RpcDriver[], brokers: OwnedProcess[]): Prom
   if (errors.length) throw new AggregateError(errors, 'could not close packed intercom fixtures');
 }
 
-async function direct(suite: Suite, logs: Set<string>, packed: PackedBuild): Promise<void> {
+async function direct(suite: Suite, logs: Set<string>, packed: IntercomBuild): Promise<void> {
   const cores = suite.cores!;
   const remoteCore = await extraCore(suite, 'b', 'direct-target');
   const [hub, first, second] = await Promise.all([
@@ -303,7 +303,7 @@ async function direct(suite: Suite, logs: Set<string>, packed: PackedBuild): Pro
   await suite.evidence('R22-direct-receipts.json', { deliveries, persisted, refusedBodies });
 }
 
-async function ordinaryLocal(suite: Suite, logs: Set<string>, packed: PackedBuild): Promise<void> {
+async function ordinaryLocal(suite: Suite, logs: Set<string>, packed: IntercomBuild): Promise<void> {
   const base = suite.ownPath(mkdtempSync(join(suite.root, 'o')));
   onTestFinished(async () => {
     const proof = await readFile(suite.cleanupProofPath, 'utf8').catch(() => undefined);

@@ -15,10 +15,15 @@ type RoamEntry = `dist/roam/${keyof typeof roamEntries}.mjs`;
 export type PackedEntry = (typeof fixedEntries)[number] | RoamEntry;
 export const PACKED_ENTRIES: readonly PackedEntry[] = [...fixedEntries,
   ...(Object.keys(roamEntries) as (keyof typeof roamEntries)[]).map(name => `dist/roam/${name}.mjs` as const)];
-export interface PackedBuild {
+// The pre-link revision pinned in ci-stories.json has its own roam-entries.json.
+// Do not require later deployment helpers or report digests for files it never shipped.
+const previousRoamEntries = ['dist/roam/cli.mjs', 'dist/roam/cli-main.mjs',
+  'dist/roam/intercom-helper.mjs', 'dist/roam/relay-soak.mjs', 'dist/roam/supervisor.mjs'] as const;
+export type IntercomBuild = PackedBuild<(typeof fixedEntries)[number] | (typeof previousRoamEntries)[number]>;
+export interface PackedBuild<Entry extends PackedEntry = PackedEntry> {
   /** The extracted package directory, which pi loads as an installed package. */
   root: OwnedPath;
-  digests: Record<PackedEntry, string>;
+  digests: Record<Entry, string>;
   cli: OwnedPath; viewer: OwnedPath; extension: OwnedPath; extensionEntry: OwnedPath; remoteRuntime: OwnedPath; roamCli: OwnedPath; roamSupervisor: OwnedPath; intercomBroker: OwnedPath;
 }
 
@@ -30,6 +35,14 @@ function packRoot(): string { return join(scratchRoot(), 'e2', '_pack'); }
  * every entry the package manifest ships, and no workspace-source links in its dependency view.
  */
 export function verifyPackedRoot(candidate: string): PackedBuild {
+  return verifyEntries(candidate, PACKED_ENTRIES);
+}
+
+export function verifyPreviousIntercomRoot(candidate: string): IntercomBuild {
+  return verifyEntries(candidate, [...fixedEntries, ...previousRoamEntries]);
+}
+
+function verifyEntries<Entry extends PackedEntry>(candidate: string, entries: readonly Entry[]): PackedBuild<Entry> {
   const scratch = scratchRoot();
   const suffix = relative(scratch, candidate);
   if (!suffix || suffix === '..' || suffix.startsWith(`..${sep}`) || isAbsolute(suffix)) throw new HarnessError('packed-root-outside-scratch', `${candidate} is not under ${scratch}`);
@@ -40,14 +53,14 @@ export function verifyPackedRoot(candidate: string): PackedBuild {
   let manifest: { files?: unknown; pi?: { extensions?: unknown } };
   try { manifest = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8')); } catch { throw new HarnessError('packed-entry-missing', `${root}/package.json is missing or invalid`); }
   const shipped = Array.isArray(manifest.files) ? manifest.files.filter((f): f is string => typeof f === 'string' && !f.includes('*')) : [];
-  for (const entry of [...PACKED_ENTRIES, ...shipped]) {
+  for (const entry of [...entries, ...shipped]) {
     const path = ownedPath(scratch, join(root, entry));
     if (!existsSync(path) || lstatSync(path).isSymbolicLink()) throw new HarnessError('packed-entry-missing', `packed build lacks ${entry}`);
   }
   if (!Array.isArray(manifest.pi?.extensions) || !manifest.pi.extensions.includes('./scripts/package-extension.ts')) throw new HarnessError('packed-entry-missing', 'package.json does not declare ./scripts/package-extension.ts');
   if (existsSync(join(root, 'node_modules', '@spider'))) throw new HarnessError('packed-source-link', 'staged dependencies include workspace @spider links');
   if (existsSync(join(root, 'packages')) && readdirSync(join(root, 'packages')).some(p => existsSync(join(root, 'packages', p, 'src')))) throw new HarnessError('packed-source-link', 'staged package ships workspace source');
-  const digests = Object.fromEntries(PACKED_ENTRIES.map(e => [e, sha256(join(root, e))])) as PackedBuild['digests'];
+  const digests = Object.fromEntries(entries.map(e => [e, sha256(join(root, e))])) as PackedBuild<Entry>['digests'];
   return { root, digests, extension: ownedPath(scratch, join(root, 'dist/extension.js')),
     extensionEntry: ownedPath(scratch, join(root, 'scripts/package-extension.ts')),
     cli: ownedPath(scratch, join(root, 'dist/herdr/cli.mjs')), viewer: ownedPath(scratch, join(root, 'dist/herdr/viewer.mjs')),

@@ -16,56 +16,24 @@ import { createRetireHolderPort, parseRetireLsof, parseRetireProcessTable, retir
 import { linuxRetireScan, parseLinuxUidMin, productionHolders } from '../store-holders';
 import { main as cliMain } from "../cli";
 
-it.skipIf(process.platform !== 'linux')('diagnoses real Linux holder scan', async () => {
-  const originalRead = fs.readFileSync;
-  let stage = 'setup';
-  const report = (operation: string, value: unknown, error: unknown) => {
-    const path = String(value), match = /^\/proc\/(\d+)\/(stat|status|cwd|fd)(?:\/\d+)?$/.exec(path);
-    const code = (error as NodeJS.ErrnoException).code ?? 'UNKNOWN';
-    if (!match || !/^[A-Z0-9]+$/.test(code)) return;
-    let uid = 'unknown', reason = 'unknown';
+it.skipIf(process.platform !== 'linux')('diagnoses inaccessible runner process names', () => {
+  const uid = process.getuid?.();
+  for (const pid of readdirSync('/proc').filter(name => /^[1-9][0-9]*$/.test(name))) {
     try {
-      const status = originalRead(`/proc/${match[1]}/status`, 'utf8');
-      uid = /^Uid:\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)/m.exec(status)?.slice(1).join(',') ?? uid;
-      const state = /^State:\s+(\w)/m.exec(status)?.[1];
-      reason = state ? (['Z', 'X', 'x'].includes(state) ? 'zombie' : 'live') : reason;
+      const dir = join('/proc', pid), status = readFileSync(join(dir, 'status'), 'utf8');
+      const real = /^Uid:\s+(\d+)/m.exec(status)?.[1], state = /^State:\s+(\w)/m.exec(status)?.[1];
+      if (Number(real) !== uid || !state || ['Z', 'X', 'x'].includes(state)) continue;
+      for (const kind of ['cwd', 'fd'] as const) {
+        try { if (kind === 'cwd') fs.readlinkSync(join(dir, kind)); else readdirSync(join(dir, kind)); }
+        catch (error) {
+          const code = (error as NodeJS.ErrnoException).code;
+          if (code !== 'EACCES' && code !== 'EPERM') continue;
+          let comm = 'unknown';
+          try { const name = readFileSync(join(dir, 'comm'), 'utf8').trim(); if (/^[A-Za-z0-9._-]+$/.test(name)) comm = name; } catch {}
+          console.log(`HOLDER_COMM pid=${pid} uid=${real} errno=${code} class=${kind} comm=${comm}`);
+        }
+      }
     } catch {}
-    console.log(`HOLDER_DIAG stage=${stage} op=${operation} pid=${match[1]} uid=${uid} errno=${code} class=${match[2]} reason=${reason}`);
-  };
-  const read = fs.readFileSync, readdir = fs.readdirSync, readlink = fs.readlinkSync, stat = fs.statSync;
-  vi.spyOn(fs, 'readFileSync').mockImplementation(((...args: any[]) => { try { return (read as any)(...args); } catch (error) { report('read', args[0], error); throw error; } }) as typeof fs.readFileSync);
-  vi.spyOn(fs, 'readdirSync').mockImplementation(((...args: any[]) => {
-    try {
-      const result = (readdir as any)(...args);
-      if (stage !== 'retire-without-system' || args[0] !== '/proc') return result;
-      return result.filter((pid: string) => {
-        if (!/^[1-9][0-9]*$/.test(pid)) return true;
-        try {
-          const real = /^Uid:\s+(\d+)/m.exec(originalRead(`/proc/${pid}/status`, 'utf8'))?.[1];
-          return real === undefined || Number(real) >= parseLinuxUidMin(originalRead('/etc/login.defs', 'utf8'));
-        } catch { return true; }
-      });
-    } catch (error) { report('readdir', args[0], error); throw error; }
-  }) as typeof fs.readdirSync);
-  vi.spyOn(fs, 'readlinkSync').mockImplementation(((...args: any[]) => { try { return (readlink as any)(...args); } catch (error) { report('readlink', args[0], error); throw error; } }) as typeof fs.readlinkSync);
-  vi.spyOn(fs, 'statSync').mockImplementation(((...args: any[]) => { try { return (stat as any)(...args); } catch (error) { report('stat', args[0], error); throw error; } }) as typeof fs.statSync);
-  syncBuiltinESMExports();
-  onTestFinished(() => { vi.restoreAllMocks(); syncBuiltinESMExports(); });
-  console.log(`HOLDER_DIAG stage=identity uid=${process.getuid?.() ?? 'unknown'}`);
-  stage = 'inventory';
-  for (const pid of fs.readdirSync('/proc').filter(name => /^[1-9][0-9]*$/.test(name))) {
-    try { fs.readlinkSync(`/proc/${pid}/cwd`); } catch {}
-    try { fs.readdirSync(`/proc/${pid}/fd`); } catch {}
-  }
-  for (const [label, scan] of [
-    ['holders', () => productionHolders([])],
-    ['retire', () => linuxRetireScan('/proc', [], [])],
-    ['retire-without-system', () => linuxRetireScan('/proc', [], [])],
-    ['retire-session', () => linuxRetireScan('/proc', ['diagnostic'], [])],
-  ] as const) {
-    stage = label;
-    try { scan(); console.log(`HOLDER_DIAG stage=${stage} result=ok`); }
-    catch (error) { console.log(`HOLDER_DIAG stage=${stage} result=${error instanceof Error && /^holder-[a-z-]+(?::[A-Z]+)?$/.test(error.message) ? error.message : 'unknown'}`); }
   }
 });
 

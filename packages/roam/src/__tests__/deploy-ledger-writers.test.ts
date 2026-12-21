@@ -212,6 +212,8 @@ it('distinguishes an exited owner and run from a PID-less terminal record', asyn
   expect((await f.scan()).unknown).toBe(0);
   f.evidence.runs[0].pid = null;
   expect((await f.scan()).unknown).toBeGreaterThan(0);
+  f.evidence.runs[0].birth=null;
+  expect((await f.scan()).unknown).toBe(0);
 });
 it('retains only holders with the enrolled identity and a verified owner', async () => {
   const f = fixture(); f.owner(10);
@@ -286,7 +288,7 @@ it('reads non-roster runs from a disposable v14 diagnostic copy', async () => {
       CREATE TABLE freeze_journal(state TEXT)`);
   } finally { history.close(); }
   chmodSync(journal, 0o600);
-  const site = { ...f.site, root }, inventory = { ...f.inventory, stores: [file], state: [config, journal], sources: { ...f.inventory.sources, globalRoot: root, transcriptRoots: [root] } };
+  const site = { ...f.site, root }, inventory = { ...f.inventory, stores: [file], state: [config, journal, root], sources: { ...f.inventory.sources, globalRoot: root, transcriptRoots: [root] } };
   const data = await readLedgerEvidence(site, inventory, async () => ({ pins: f.evidence.pins, residents: [] }), async () => []);
   expect(data.runs).toMatchObject([{ session: 'other', status: 'queued', pid: null, host: 11 }]);
   const io = { ...f.io, former: async () => ({ machine: site.machine, stores: [file], state: [journal], transcripts: [] }), evidence: async () => data };

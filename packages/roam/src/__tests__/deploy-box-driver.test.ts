@@ -251,6 +251,9 @@ it('binds the replacement service to its own converted install and rechecks the 
   await publishBox(f.site,f.first,createBoxDriver({...f.deps,migration:m.migration}));
   expect(hash(readFileSync(f.unitPath))).toBe(planned);
   expect(installedService(record)).toEqual({label:f.job.label,prior:f.job.definitionSha256,successor:planned});
+  // Keep the entire receipt chain intact. Only the approved successor differs.
+  const changed={...record,snapshot:{...record.snapshot,publication:{...record.snapshot.publication!,serviceSha256:oldSha}}};
+  expect(()=>installedService(changed)).toThrow('trial-manager-replacement');
   const latch=m.state.firstApply;m.state.firstApply=null;
   expect(()=>installedService(record)).toThrow();m.state.firstApply=latch;
   const entry=m.state.targets[0].history[0],before=entry.inputsSha256;

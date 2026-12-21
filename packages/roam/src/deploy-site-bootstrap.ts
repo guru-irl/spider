@@ -1,3 +1,5 @@
+import {readinessHomes} from './deploy-ready-homes';
+import {requireConverted} from './deploy-migration-install';
 import {siteLoaders} from './deploy-site-loaders';
 import {stagedBytes} from './deploy-stage';
 import {reserveSiteSpace} from './deploy-site-space';
@@ -49,7 +51,11 @@ export function siteBootstrap(record:RetainedSite,site:Site,source:LedgerSources
       sync.nodePath===snapshot.staticInspection.node && install.handler.nodeSha256===snapshot.staticInspection.nodeSha256 &&
       sha(installedBytes(syncHelper))===sync.sha256,'sync-helper');
   }
-  checkSync();
+  // The legacy Mac tree moves under the journaled install. Reopening a
+  // converted worker must not inspect v15 as a legacy native tree. Every
+  // operation that uses v14 still calls installed() and checks the closure.
+  const publishing=site.role==='hub' && cut.mode==='apply' && state.targets.find(t=>t.target===site.machine)?.history.some(e=>e.intent.step==='install');
+  if(publishing)requireConverted(state,site.machine);else checkSync();
   async function installed(){
     await record.current();checkSync();
     const restoring=state.roots.some(r=>r.intent.step==='restore' && r.intent.target===site.machine);
@@ -164,7 +170,7 @@ export function siteBootstrap(record:RetainedSite,site:Site,source:LedgerSources
       stageProof={at:proof.proof.observedAt,expiresAt:proof.proof.expiresAt,digest:entry.result.digest};
     }
     const settingsSha256=sha(privateBytes(join(site.agentDir,'settings.json'),4*1024*1024));
-    const homes=sample.rows.map(r=>{const saved=sessions.find(s=>s.home.sessionId===r.home?.sessionId);requireSite(r.home && saved,'home-missing');return {...r.home,role:saved.home.role};});
+    const homes=readinessHomes(record,sample);
     return {machine,specSha256:state.specSha256,workerSha256:approved.workers[machine],settingsSha256,authoritySha256:approved.authoritySha256,
       scopeSha256:cut.scope,at:Date.now(),revision:state.revision,stage:stageProof,homes,busy:sample.busy,compatible:!sample.rosterProblems?.length,
       reserved,...await loaderReadiness()};

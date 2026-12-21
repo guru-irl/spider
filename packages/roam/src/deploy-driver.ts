@@ -379,6 +379,10 @@ async function migrationGate(run: FleetRun, ports: DriverPorts & MigrationBindin
 
 function allowedStep(run: FleetRun, action: Action, gate?: Phase) {
   if (!gate) return true;
+  if (gate === "health" && action.target === run.spec.hub) {
+    return action.step === "health" && run.targets.every(t => t.target === run.spec.hub ||
+      t.history.some(e => e.intent.step === "health" && e.result?.kind === "success"));
+  }
   if (gate === "install") {
     // The hub publishes against verified peers, not restarted peers.
     if (action.step === "verify") return true;

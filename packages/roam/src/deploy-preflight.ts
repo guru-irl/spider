@@ -488,6 +488,26 @@ function verifiedLaunch(input:LaunchInput,native:PlatformIndex["platforms"][numb
   });
 }
 
+/** Probe the sealed data-only copy under both launch paths. The caller
+ * checks the installed executable tree against this same manifest on both
+ * sides of the probe. Never load native modules from a partially moved tree. */
+export async function installedLaunch(site:Site,stage:Stage,stageDir:string,root:string,pi:string,detachedPath:string):Promise<boolean>{
+  const {artifact,from}=stage.manifest;
+  const bytes=privateBytes(artifactPath(site,from.run,from.action,from.slot,artifact.name),4*MB);
+  requireProof(bytes.length===artifact.bytes && hash(bytes)===stage.workerSha256 && artifact.sha256===stage.workerSha256);
+  const {platform,files,archiveSha256}=strictFleetJson(bytes) as Manifest;
+  requireProof(archiveSha256===stage.archiveSha256 && platform.nodeSha256===stage.node.sha256 && platform.os===process.platform);
+  const activeCli=join(root,'dist/roam/cli.mjs'),activeSha256=files.find(row=>row.path==='dist/roam/cli.mjs')?.sha256;
+  requireProof(activeSha256);
+  const jobs=await serviceJobs(site,pi);
+  requireProof(jobs.length===1);
+  const input:LaunchInput={role:site.role,node:stage.node.path,stageDir,depsRoot:join(stageDir,'node_modules'),activeCli,archiveSha256,
+    path:jobs[0].path,deployPin:{nodeSha256:platform.nodeSha256,nodeVersion:platform.node,abi:platform.abi,activeSha256},
+    expectedFiles:files.filter(row=>!row.path.startsWith('node_modules/')),
+    expectedDeps:files.filter(row=>row.path.startsWith('node_modules/')).map(row=>({...row,path:row.path.slice(13)}))};
+  return verifiedLaunch(input,platform.native,[await probeLaunch(input),await probeLaunch({...input,path:detachedPath})],2);
+}
+
 function attempt(site:Site,q:Request) {
   if (q.role === "act") return q.nonce;
   const act = parseRequest(privateBytes(artifactPath(site,q.run,q.action,"act","request.json"),65536));

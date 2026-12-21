@@ -59,9 +59,12 @@ export function joinInstallProvider(ports:JoinedInstallPorts):Provider {
 type BoxDependencies = Pick<BoxDriverPorts,"managerDirectory"|"home"|"guard"|"inactive"|"inactiveRaw"|"launcherState"|"reloadState"|"reload">;
 type MacDependencies = Pick<MacDriverPorts,"managerDirectory"|"cliLink"|"guard"|"unloaded"|"stableConfig"|"readPeer"|"verifyPeer"|"publishPeer"|"beginPeerOperation">;
 export type ProductionInstallDependencies = {migration?:MigrationInstall;box:BoxDependencies;mac:MacDependencies;verification:InstalledDependencies};
+type LocalInstallDependencies = {verification:InstalledDependencies} & (
+  {migration:MigrationInstall;box:BoxDependencies;mac?:never} |
+  {migration:MigrationInstall;mac:MacDependencies;box?:never});
 
 /** Callers supply manager, native and live-census adapters, not proof or stage overrides. */
-export function createProductionInstallProvider(deps:ProductionInstallDependencies):Provider {
+export function createProductionInstallProvider(deps:ProductionInstallDependencies|LocalInstallDependencies):Provider {
   const verifier = createInstalledVerifier({...deps.verification,
     readInputs:(site,q,parse)=>part(site,q,"verification",parse), fence:phaseFence, parseManifest:parseReleaseManifest,
     ...publicationChecks(deps.migration?.record.run)}).verifyProvider;
@@ -84,16 +87,18 @@ export function createProductionInstallProvider(deps:ProductionInstallDependenci
         await additional();
       };
       if(site.role==='box'){
+        const {box}=deps;if(!box)throw Error('publication-role');
         const manager=deps.migration?supervisorPublication(deps.migration.record,createDeployManagerPorts(site)):undefined;
-        return createBoxDriver({...deps.box,...manager,migration:deps.migration,readInputs:publicationInputs,beforePublish,step,
-          guard:()=>guard(deps.box.guard),
-          async inactive(actual){await requireInactiveSupervisor(actual);await deps.box.inactive(actual);},
+        return createBoxDriver({...box,...manager,migration:deps.migration,readInputs:publicationInputs,beforePublish,step,
+          guard:()=>guard(box.guard),
+          async inactive(actual){await requireInactiveSupervisor(actual);await box.inactive(actual);},
           async inactiveRaw(actual){
             if(manager)return manager.inactiveRaw(actual);
-            await requireInactiveSupervisor(actual);await deps.box.inactiveRaw(actual);
+            await requireInactiveSupervisor(actual);await box.inactiveRaw(actual);
           }});
       }
-      return createMacDriver({...deps.mac,migration:deps.migration,readInputs:publicationInputs,beforePublish,step,guard:()=>guard(deps.mac.guard)});
+      const {mac}=deps;if(!mac)throw Error('publication-role');
+      return createMacDriver({...mac,migration:deps.migration,readInputs:publicationInputs,beforePublish,step,guard:()=>guard(mac.guard)});
     },
   });
 }

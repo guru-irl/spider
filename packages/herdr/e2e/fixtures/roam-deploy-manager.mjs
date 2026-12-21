@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { createConnection } from 'node:net';
 import { basename, dirname, join } from 'node:path';
@@ -10,7 +10,7 @@ import { readFileSync, renameSync, writeFileSync } from 'node:fs';
 // Installed as a private executable per site. Never fall back to the OS manager.
 const file = fileURLToPath(import.meta.url), directory = dirname(file);
 const kind = basename(file, '.mjs'), args = process.argv.slice(2);
-const { socket, core, target, targetPorts, route } = JSON.parse(readFileSync(join(directory, 'ports.json'), 'utf8'));
+const { socket, core, target, targetPorts, roots, route } = JSON.parse(readFileSync(join(directory, 'ports.json'), 'utf8'));
 if (kind === 'launchctl' || kind === 'systemctl') {
   const client = createConnection(socket);
   client.setTimeout(15000, () => client.destroy(new Error('manager deadline')));
@@ -21,18 +21,20 @@ if (kind === 'launchctl' || kind === 'systemctl') {
   process.stdout.write(stdout);
   process.exitCode = code;
 } else if (kind === 'hc') {
-  let input, fault;
+  let fault;
   const at = args.indexOf('--on');
-  if (args[0] === 'exec' && at >= 0 && args.includes('deploy-job') && args.includes('--stdin')) {
-    const chunks = [];
-    let size = 0;
-    for await (const chunk of process.stdin) {
-      if ((size += chunk.length) > 65536) throw new Error('oversize fixture request');
-      chunks.push(chunk);
-    }
-    input = Buffer.concat(chunks);
-    const { role, verb, action } = JSON.parse(input);
-    if (role === 'act' && /^[a-z-]+$/.test(verb) && /^[a-f0-9]{64}$/.test(action)) {
+  const job = args.indexOf('deploy-job');
+  if (args[0] === 'run' && args.includes('--bg') && at >= 0 && job > args.indexOf('--') && job > 0) {
+    const flags = args.slice(job + 1);
+    const value = key => flags.includes(key) ? flags[flags.indexOf(key) + 1] : undefined;
+    if (value('--role') === 'act' && value('--slot') === 'act') {
+      const run = value('--run'), action = value('--action'), root = value('--root');
+      if (!root || !Object.hasOwn(roots, args[at + 1]) || root !== roots[args[at + 1]] ||
+          !/^[a-f0-9-]{36}$/.test(run) || !/^[a-f0-9]{64}$/.test(action)) throw new Error('wrong fixture action');
+      const input = readFileSync(join(root, 'roam/deploy/runs', run, action, 'act/request.json'));
+      if (input.length > 65536 || createHash('sha256').update(input).digest('hex') !== value('--request')) throw new Error('wrong fixture request');
+      const request = JSON.parse(input), { verb } = request;
+      if (request.run !== run || request.action !== action || request.role !== 'act' || !/^[a-z0-9:-]+$/.test(verb)) throw new Error('wrong fixture binding');
       const event = join(directory, `act-${randomUUID()}`);
       writeFileSync(event + '.new', JSON.stringify({ verb, action }), { mode: 0o600, flag: 'wx' });
       renameSync(event + '.new', event);
@@ -57,8 +59,7 @@ if (kind === 'launchctl' || kind === 'systemctl') {
   // Let the real installer see a manager failure and produce its own receipt.
   // A transport error here would instead leave the install outcome unknown.
   if (fault === 'failed-install') writeFileSync(join(targetPorts, 'fail-reload'), '', { mode: 0o600, flag: 'wx' });
-  const child = spawn(core, args, { env: { ...process.env, ...route }, stdio: [input ? 'pipe' : 'inherit', fault === 'lost-reply' ? 'ignore' : 'inherit', 'inherit'] });
-  if (input) child.stdin.end(input);
+  const child = spawn(core, args, { env: { ...process.env, ...route }, stdio: ['inherit', fault === 'lost-reply' ? 'ignore' : 'inherit', 'inherit'] });
   for (const signal of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(signal, () => child.kill(signal));
   child.once('close', code => { process.exitCode = fault === 'lost-reply' ? 1 : code ?? 1; });
 } else throw new Error('unknown fixture executable');

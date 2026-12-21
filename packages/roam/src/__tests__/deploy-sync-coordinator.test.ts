@@ -1,0 +1,93 @@
+import {spawnSync} from 'node:child_process';
+import {mkdirSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {dirname,join} from 'node:path';
+import {expect,onTestFinished,test} from 'vitest';
+import {physicalDelivery} from '../deploy-hub-delivery';
+import {claimSync} from '../deploy-sync-process';
+import {digest,encode,slot,type HubChannel} from '../deploy-hub-channel';
+import {artifactPath,encodeReceipt,type Site} from '../deploy-wire';
+import type {MigrationState,Pin} from '../fleet-migration';
+import type {Driver} from '../deploy-ledger-delivery';
+import {helperPins} from './deploy-helper-fixture';
+
+function fixture(){
+  const root=mkdtempSync(join(tmpdir(),'physical-sync-'));
+  onTestFinished(()=>rmSync(root,{recursive:true,force:true}));
+  const id=(i:number)=>`00000000-0000-4000-8000-${String(i).padStart(12,'0')}`;
+  const machines=Array.from({length:8},(_,i)=>id(i+1)),hub=machines[0],run=id(9),parent=digest(encode(run));
+  const site:Site={root,agentDir:root,runDir:join(root,'runs'),machine:hub,role:'hub'};
+  const cohort=machines.map((id,i)=>({id,core:`core-${i}`}));
+  const cut={helper:helperPins(machines,parent),scope:parent,old:Object.fromEntries(machines.map(m=>[m,parent]))};
+  const spec={machines,hub,run,cut,workers:cut.old,homes:[]};
+  const path=(from:Pin['ref']['from'],name:string)=>artifactPath(site,run,from.action,from.slot,name);
+  function put(file:string,data:Buffer){
+    mkdirSync(dirname(file),{recursive:true,mode:0o700});writeFileSync(file,data,{mode:0o600});
+  }
+  function pin(machine:string,name:string,value:unknown,location='act',action=digest(encode([machine,name]))):Pin {
+    const from={run,action,slot:location},data=encode(value);
+    put(path(from,name),data);
+    return {machine,ref:{from,artifact:{name,sha256:digest(data),bytes:data.length}}};
+  }
+  function read({ref:{from,artifact}}:Pin){
+    const data=readFileSync(path(from,artifact.name));expect(digest(data)).toBe(artifact.sha256);return data;
+  }
+  const child=(verb:string,pin:Pin)=>({parent,step:'prepare',action:pin.ref.from.action,target:pin.machine,verb,sample:0,nonce:id(52),result:{outcome:'success',pin}});
+  const inventories=machines.map(machine=>pin(machine,'inventory.json',{digest:parent}));
+  const backups=machines.map(machine=>pin(machine,'backup.json',{machine,generation:'A',inventory:parent}));
+  const publication=pin(hub,'backup-index.json',{version:1,generation:'A',run,parent,backups});
+  const readings=machines.map((machine,i)=>({run,machine,source:backups[i],nonce:id(7),at:1,readiness:{helper:parent,
+    keys:i===1?['global']:['global','repo:main'],pending:{map:0,operation:0,move:0,launch:0}}}));
+  const verified=machines.map((machine,i)=>pin(hub,'backup-verified.json',{version:1,machine,backup:backups[i].ref,verified:true},slot(id(7)),backups[i].ref.from.action));
+  function proof(){return pin(hub,'backup-reads.json',{generation:'A',source:publication,verified,
+    readings:readings.map(row=>pin(row.machine,'backup-read.json',row,slot(id(7))))},slot(id(7)),publication.ref.from.action);}
+  const state={spec,specSha256:digest(encode(spec)),revision:31,outcome:'active',events:[],roots:[{intent:{step:'prepare',action:parent},result:null}],
+    children:[...inventories.map(p=>child('db:inventory',p)),...backups.map(p=>child('db:backup-a',p)),child('pin:backup-a',publication)],
+    producers:[proof()],planned:[],targets:machines.map(target=>({target,history:[{intent:{step:'pause',action:digest(encode(target))},result:{kind:'success'}}]})),
+  } as unknown as MigrationState;
+  const channel={fresh:async(p:Pin)=>read(p),evidence:{read}} as unknown as HubChannel;
+  const driver={sites:machines,cut,run:state,check:async()=>{}} as unknown as Driver;
+  const open=()=>physicalDelivery(channel,state.spec,site,cohort,async()=>state);
+  const rows=machines.slice(1).map(machine=>({machine,code:0,startedAt:10,finishedAt:15,reason:'done'}));
+  const sync=pin(hub,'sync.json',rows),act=(name:string)=>path(sync.ref.from,name);
+  function start(){
+    const job={...child('db:sync',sync),input:publication,result:null};
+    Object.assign(state,{children:[...state.children,job]});
+    claimSync(site,state,parent,job.action,publication.ref);
+    return ()=>{
+      Object.assign(job,{result:{outcome:'success',pin:sync}});
+      const owner=spawnSync(process.execPath,['-e',''],{env:{}});expect(owner.status).toBe(0);
+      const receipt=encodeReceipt({role:'act',version:1,run,nonce:job.nonce,machine:hub,workerSha256:parent,boot:'boot',
+        action:job.action,outcome:'success',effectSha256:parent,artifacts:[sync.ref.artifact]});
+      put(act('started.json'),encode({pid:owner.pid,birth:'fixture'}));put(act('receipt.json'),receipt);
+      put(act('exit.json'),encode({pid:owner.pid,exit:0,digest:digest(receipt)}));
+      put(act('sync-result.json'),Buffer.from(JSON.stringify(rows)));
+    };
+  }
+  return {driver,site,state,open,readings,proof,publication,parent,act,start,sync,put,read,rows};
+}
+
+test('builds stable delivery scope from all eight A observations and refuses pending or unrelated work',async()=>{
+  const f=fixture(),ports=f.open(),read=()=>ports.context(f.driver);
+  const c=await read();
+  expect(c.sites.map(s=>s.common)).toEqual([['global','repo:main'],['global'],...Array(6).fill(['global','repo:main'])]);
+  expect(c.configured).toHaveLength(7);expect(c.grant.peers).toHaveLength(7);
+  expect(await f.open().context(f.driver)).toEqual(c);
+  f.readings[2].readiness.pending.map=1;Object.assign(f.state,{producers:[f.proof()]});
+  await expect(read()).rejects.toThrow();
+  f.readings[2].readiness.pending.map=0;Object.assign(f.state,{producers:[f.proof()]});
+  f.state.children[1].parent='f'.repeat(64);await expect(read()).rejects.toThrow();
+});
+
+test('the A grant is single-use; a success row cannot replace drain, worker exit and closure',async()=>{
+  const f=fixture(),ports=f.open(),d=f.driver;
+  expect(await ports.prior(d)).toBe('unpublished');
+  const complete=f.start();expect(await ports.prior(d)).toBe('existing');
+  expect(()=>claimSync(f.site,f.state,f.parent,f.sync.ref.from.action,f.publication.ref)).toThrow();
+  await expect(ports.close(d)).rejects.toThrow();
+  complete();expect(await ports.settle(d)).toBe('gone');
+  expect(await ports.syncRows(d)).toEqual(f.rows);
+  f.put(f.act('sync-result.json'),encode([]));await expect(ports.close(d)).rejects.toThrow();
+  f.put(f.act('sync-result.json'),Buffer.from(JSON.stringify(f.rows)));await ports.close(d);await f.open().close(d);
+  f.put(f.act('started.json'),encode({pid:process.pid,birth:'fixture'}));await expect(ports.close(d)).rejects.toThrow();
+});

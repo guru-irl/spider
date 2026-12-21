@@ -2138,6 +2138,22 @@ it('holds a process with an explicitly unreadable cmdline', async () => {
   await expect(retireStores({ ...f, holders: port })).rejects.toThrow('holder-unknown');
 });
 
+it('reports store-held when a non-dumpable process only has a selected shm DMS lock', async () => {
+  const {f,proc,addProcess,lock}=deniedLinuxRetireFixture(),shm=`${f.dbPath}-shm`,wal=`${f.dbPath}-wal`;
+  writeFileSync(shm,'shm');writeFileSync(wal,'');
+  addProcess(101,['/usr/bin/systemd','--user'],{cwd:true,fd:true});
+  lock(shm,101);
+  writeFileSync(join(proc,'locks'),readFileSync(join(proc,'locks'),'utf8').replace(' 0 EOF',' 128 128'));
+  let scanned:readonly string[]=[];
+  const port=createRetireHolderPort({
+    scan:async(_candidates,_dbPaths,ids=[],locations=[])=>linuxRetireScan(proc,ids,locations,join(f.root,'login.defs')),
+    holders:paths=>{scanned=[...paths];return productionHolders(paths,{platform:'linux',procRoot:proc,loginDefs:join(f.root,'login.defs')});},
+    probe:async()=> 'live',birth:async()=> 'birth',
+  });
+  await expect(retireStores({...f,holders:port})).rejects.toThrow('store-held');
+  expect(scanned).toEqual(expect.arrayContaining([f.dbPath,wal,shm]));
+});
+
 it('holds an inaccessible same-uid non-Pi process with a selected sidecar lock', async () => {
   const { f, addProcess, lock, port } = deniedLinuxRetireFixture();
   const shm = `${f.dbPath}-shm`; writeFileSync(shm, 'sidecar');

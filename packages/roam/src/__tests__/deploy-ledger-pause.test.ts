@@ -1,13 +1,13 @@
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { SessionId, TerminalAddress } from '@spider/herdr/contracts';
 import { afterEach, expect, it, vi } from 'vitest';
 import { deployFakes } from './deploy-fakes';
 import { drainRoster } from '../deploy-drain';
-import { type Artifact, type Request, type Session } from '../deploy-wire';
-import { journalFenceProviders, refreshStopPermit, migrationPause, checkStopSet, identifyPiChild, type FencePorts, type StopDriver, type KnownPiChild } from '../deploy-ledger-pause';
+import { canonicalJson, type Artifact, type Request, type Session } from '../deploy-wire';
+import { journalFenceProviders, refreshStopPermit, migrationPause, checkStopSet, identifyPiChild, configuredMcpChild, type FencePorts, type StopDriver, type KnownPiChild } from '../deploy-ledger-pause';
 
 const digest = (text: string) => createHash('sha256').update(text).digest('hex');
 const id = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
@@ -33,7 +33,7 @@ function fleet(size = 1, { empty = false, scriptedPeers = false } = {}) {
   roots.push(root);
   if (size === 8) fastRoots.add(root);
   const machines = Array.from({ length: size }, (_, i) => id(i + 1));
-  const signals: number[] = [], intents: string[] = [];
+  const signals: number[] = [], signalKinds: string[] = [], intents: string[] = [];
   let revoked = false;
   const revoke = async () => { revoked = true; };
   const nodes = machines.map((machine, i) => {
@@ -55,7 +55,10 @@ function fleet(size = 1, { empty = false, scriptedPeers = false } = {}) {
       ordinal: 0, revision: 1, specSha256: digest('spec'), workerSha256: digest('worker'), input: artifact('spec.json'), inputsSha256: digest('inputs'),
       step: 'pause', verb: 'pause', intentAt: clock.now() };
     const stop: Request = { ...q, ...(empty ? {} : {session}), action: digest('stop'+machine), step: 'stop', verb: 'stop' };
-    const children: { session:string; pid:number; birth:string; kind:'broker'|'subagent'; argv0:string; argvPrefix:string[] }[] = [];
+    const children: KnownPiChild[] = [];
+    const childArgv = new Map<number,string[]>();
+    site.agentDir = join(site.runDir, 'agent');
+    mkdirSync(site.agentDir, { recursive:true, mode:0o700 });
     const state = { transaction: false, login: false, startedAt: 0, timer: false, busy: false, unknown: false, frozen: false, detached: false,
       alive: true, childLive: false, childOutlives: false, childWaits: 0, childExitAfterWait: 0, childArgvChanged: false, childMissingCensus: false, childHolds: false,
       replace: false, lateChild: false, newShell: false, shell: false, guarded: true, markerCrash: false, coldUnknown: false,
@@ -108,7 +111,7 @@ function fleet(size = 1, { empty = false, scriptedPeers = false } = {}) {
         holders: state.childLive && state.childHolds ? children.map(c => ({pid:c.pid,birth:c.birth,path:'/work/project.db'})) : [],
         absent: state.alive || empty ? [] : [owner],
         children: state.childLive && !state.childMissingCensus ? children.map(c => ({ session:c.session, pid:c.pid, birth:c.birth,
-          argv:state.childArgvChanged ? [c.argv0,'/unexpected'] : [c.argv0,...c.argvPrefix] })) : [],
+          argv:state.childArgvChanged ? [c.argv0,'/unexpected'] : childArgv.get(c.pid) ?? (c.kind === 'mcp' ? [] : [c.argv0,...c.argvPrefix]) })) : [],
         brokers: state.childLive ? children.filter(c => c.kind === 'broker').map(c => ({ pid:c.pid, birth:c.birth, clients:[session] })) : [],
         coverage: digest('coverage') }),
       cold: async () => {
@@ -154,7 +157,7 @@ function fleet(size = 1, { empty = false, scriptedPeers = false } = {}) {
             intent: async (_, work) => { intents.push(machine); await work(); },
             probe: async pid => pid === owner.pid ? (state.alive ? { kind: 'live', pi: true, startIdentity: state.replace && intents.includes(machine) ? 'other' : owner.birth } : {kind:'absent'}) :
               state.childLive && children.some(c=>c.pid===pid) ? {kind:'live',pi:false,startIdentity:children.find(c=>c.pid===pid)!.birth} : {kind:'absent'},
-            signal: async pid => { signals.push(pid); state.alive = false; if (!state.childOutlives) state.childLive = false; },
+            signal: async (pid, signal) => { signals.push(pid); signalKinds.push(signal); state.alive = false; if (!state.childOutlives) state.childLive = false; },
           },
         }),
       },
@@ -169,7 +172,7 @@ function fleet(size = 1, { empty = false, scriptedPeers = false } = {}) {
     const pause = async () => { pin = await api.pause.act(site, q); return pin; };
     const halt = (target=stop.session) => api.stop.act(site, target ? {...stop,session:target} : stop);
     const verify = () => observeAction(stop);
-    return { machine, q, site, ports, stop, slot, clock, state, children, pause, halt, observe, verify, permitFile, coldFile, inputs, pin: () => pin };
+    return { machine, q, site, ports, stop, slot, clock, state, children, childArgv, pause, halt, observe, verify, permitFile, coldFile, inputs, pin: () => pin };
   });
   function pins() {
     return nodes.flatMap(n => {
@@ -194,7 +197,7 @@ function fleet(size = 1, { empty = false, scriptedPeers = false } = {}) {
       return pin;
     } },
   };
-  return { nodes, signals, intents, revoked: () => revoked, gate: (set = pins()) => checkStopSet(driver, set), pins };
+  return { nodes, signals, signalKinds, intents, revoked: () => revoked, gate: (set = pins()) => checkStopSet(driver, set), pins };
 }
 
 it('eighth site busy after seven permits', async () => {
@@ -322,6 +325,7 @@ it.each(['broker', 'subagent'] as const)('stops only the Pi and waits for its sa
   expect(permit.second.children).toEqual(n.children);
   await n.halt();
   expect(f.signals).toEqual([32]);
+  expect(f.signalKinds).toEqual(['SIGTERM']);
   expect(n.state.childLive).toBe(false);
   expect(n.state.childWaits).toBe(2);
   expect(JSON.parse(readFileSync(n.coldFile,'utf8')).kind).toBe('cold');
@@ -338,6 +342,80 @@ it('uses the real drain to wait for the owner and its child without signalling t
   expect(f.signals).toEqual([32]);
   expect(n.state.childWaits).toBe(2);
   expect(JSON.parse(readFileSync(n.coldFile,'utf8')).kind).toBe('cold');
+});
+
+it('stops a Pi with a configured MCP child without persisting its argv', async () => {
+  const f = fleet(), n = f.nodes[0], argv = ['/usr/bin/node','/tools/mcp-server.mjs','--token=sensitive-fixture'];
+  writeFileSync(join(n.site.agentDir,'mcp.json'), JSON.stringify({mcpServers:{tools:{command:argv[0],args:argv.slice(1)}}}), {mode:0o600});
+  n.children.push({session:n.stop.session!,pid:107,birth:'birth',kind:'mcp',argv0:argv[0],argvSha256:digest(canonicalJson(argv))} as unknown as KnownPiChild);
+  n.childArgv.set(107,argv); n.state.childLive = true; n.state.childOutlives = true; n.state.childExitAfterWait = 2; n.state.childHolds = true;
+  const local = n.ports.local!, authorize = local.authorize;
+  local.authorize = async (...args) => ({...await authorize(...args),drain:drainRoster});
+  await n.pause();
+  expect(readFileSync(n.permitFile,'utf8')).not.toContain('sensitive-fixture');
+  await n.halt();
+  expect(f.signals).toEqual([32]);
+  expect(f.signalKinds).toEqual(['SIGTERM']);
+  expect(n.state.childWaits).toBe(2);
+  expect(JSON.parse(readFileSync(n.coldFile,'utf8')).kind).toBe('cold');
+});
+
+it.each(['unmatched', 'missing'] as const)('holds an MCP child with %s configuration before signalling', async fault => {
+  const f = fleet(), n = f.nodes[0], argv = ['/usr/bin/node','/tools/mcp-server.mjs'];
+  if (fault === 'unmatched') writeFileSync(join(n.site.agentDir,'mcp.json'), JSON.stringify({mcpServers:{tools:{command:argv[0],args:['/tools/other.mjs']}}}), {mode:0o600});
+  n.children.push({session:n.stop.session!,pid:107,birth:'birth',kind:'mcp',argv0:argv[0],argvSha256:digest(canonicalJson(argv))} as unknown as KnownPiChild);
+  n.childArgv.set(107,argv); n.state.childLive = true;
+  await expect(n.pause()).rejects.toThrow();
+  expect(f.signals).toEqual([]);
+  expect(f.revoked()).toBe(true);
+});
+
+it('matches only the full enabled MCP argv and never executes config values', () => {
+  const f = fleet(), n = f.nodes[0], argv = ['/usr/bin/node','/tools/mcp-server.mjs','--read-only'];
+  const marker = join(n.site.agentDir,'must-not-exist');
+  writeFileSync(join(n.site.agentDir,'mcp.json'), JSON.stringify({mcpServers:{tools:{command:argv[0],args:argv.slice(1),env:{X:`!touch ${marker}`}},
+    noargs:{command:'/usr/bin/server'},disabled:{command:'/usr/bin/other',enabled:false},remote:{url:'https://example.test/mcp'}}}), {mode:0o644});
+  const observed = {session:n.stop.session!,pid:107,birth:'birth',argv};
+  const pin = configuredMcpChild(observed,n.site.agentDir);
+  expect(pin).toEqual({kind:'mcp',session:observed.session,pid:107,birth:'birth',argv0:argv[0],argvSha256:digest(canonicalJson(argv))});
+  expect(configuredMcpChild({...observed,argv:[...argv,'extra']},n.site.agentDir)).toBeNull();
+  expect(configuredMcpChild({...observed,argv:['/usr/bin/server']},n.site.agentDir)).toMatchObject({kind:'mcp',argv0:'/usr/bin/server'});
+  expect(configuredMcpChild({...observed,argv:['/usr/bin/other']},n.site.agentDir)).toBeNull();
+  expect(readFileSync(join(n.site.agentDir,'mcp.json'),'utf8')).toContain('!touch');
+  expect(() => readFileSync(marker)).toThrow();
+});
+
+it('does not follow a symlinked MCP configuration', () => {
+  const f = fleet(), n = f.nodes[0], argv = ['/usr/bin/node','/tools/mcp-server.mjs'];
+  const target = join(n.site.agentDir,'other.json');
+  writeFileSync(target,JSON.stringify({mcpServers:{tools:{command:argv[0],args:argv.slice(1)}}}),{mode:0o600});
+  symlinkSync(target,join(n.site.agentDir,'mcp.json'));
+  expect(() => configuredMcpChild({session:n.stop.session!,pid:107,birth:'birth',argv},n.site.agentDir)).toThrow();
+});
+
+it('does not expose malformed MCP config contents or paths in errors', () => {
+  const f = fleet(), n = f.nodes[0], file = join(n.site.agentDir,'mcp.json');
+  writeFileSync(file,'{"mcpServers":{"secret-fixture":', {mode:0o600});
+  let message = '';
+  try { configuredMcpChild({session:n.stop.session!,pid:107,birth:'birth',argv:['/usr/bin/node']},n.site.agentDir); }
+  catch (error) { message = (error as Error).message; }
+  expect(message).toBe('ledger-fence-unproven');
+  expect(message).not.toContain('secret-fixture');
+  expect(message).not.toContain(n.site.agentDir);
+});
+
+it('holds if the configured MCP command changes after the pause', async () => {
+  const f = fleet(), n = f.nodes[0], argv = ['/usr/bin/node','/tools/mcp-server.mjs'];
+  const file = join(n.site.agentDir,'mcp.json');
+  writeFileSync(file, JSON.stringify({mcpServers:{tools:{command:argv[0],args:argv.slice(1)}}}), {mode:0o600});
+  n.children.push({session:n.stop.session!,pid:107,birth:'birth',kind:'mcp',argv0:argv[0],argvSha256:digest(canonicalJson(argv))} as KnownPiChild);
+  n.childArgv.set(107,argv); n.state.childLive = true;
+  await n.pause();
+  writeFileSync(`${file}.new`,JSON.stringify({mcpServers:{tools:{command:argv[0],args:['/tools/other.mjs']}}}),{mode:0o600});
+  renameSync(`${file}.new`,file);
+  await expect(n.halt()).rejects.toThrow();
+  expect(f.signals).toEqual([]);
+  expect(f.revoked()).toBe(true);
 });
 
 it('identifies only the pinned argv prefix, PID, birth and source-derived kind', () => {
@@ -379,6 +457,7 @@ it('holds when a saved descendant outlives the bounded wait', async () => {
   await n.pause();
   await expect(n.halt()).rejects.toThrow();
   expect(f.signals).toEqual([32]);
+  expect(f.signalKinds).toEqual(['SIGTERM']);
   expect(f.revoked()).toBe(true);
   expect(n.state.childLive).toBe(true);
   expect(n.state.coldReads).toBe(0);

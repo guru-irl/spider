@@ -1,7 +1,9 @@
 import type { At, Ref, Pin } from './deploy-migration';
 import type { Inventory } from './deploy-ledger-sources';
 import { createHash } from 'node:crypto';
-import { basename, isAbsolute, resolve } from 'node:path';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { basename, isAbsolute, join, resolve } from 'node:path';
 import type { MachineId } from '@spider/db-core/roam/types';
 import { requireMigrationRestarters, type PinnedCoreRoute, type RestarterCheck } from './deploy-inhibit';
 import type { ProcessSnapshot } from './deploy-processes';
@@ -38,33 +40,112 @@ type WriterIO = {
   former?(): Promise<{ machine: Site['machine']; stores: string[]; state: string[]; transcripts: string[] }>;
   evidence?(inventory: Inventory): Promise<LedgerEvidence>;
 };
-export const knownPiChildKinds = ['broker', 'embedding', 'subagent'] as const;
+export const knownPiChildKinds = ['broker', 'embedding', 'subagent', 'mcp'] as const;
 export type KnownPiChildKind = typeof knownPiChildKinds[number];
-export type KnownPiChild = { session: string; pid: number; birth: string; kind: KnownPiChildKind; argv0: string; argvPrefix: readonly string[] };
+type ChildIdentity = { session: string; pid: number; birth: string; argv0: string };
+export type KnownPiChild = ChildIdentity & (
+  { kind: Exclude<KnownPiChildKind, 'mcp'>; argvPrefix: readonly string[] } |
+  { kind: 'mcp'; argvSha256: Digest }
+);
 export type ObservedPiChild = { session: string; pid: number; birth: string; argv: readonly string[] };
 export type PiChildCensus = { children: readonly ObservedPiChild[] };
 
+const absoluteCommand = (s: unknown): s is string => typeof s === 'string' && isAbsolute(s) && resolve(s) === s && !/[\x00-\x1f\x7f]/.test(s);
+const commandName = (s: unknown): s is string => absoluteCommand(s) || typeof s === 'string' && /^[A-Za-z0-9_+.-]+$/.test(s) && s !== '.' && s !== '..';
+const childArgvHash = (argv: readonly string[]) => createHash('sha256').update(canonicalJson(argv)).digest('hex');
+
+// Read only the agent-level Pi config. Env, headers and auth are never evaluated or published.
+function readMcpCommands(agentDir: string): string[][] {
+  requireProof(absoluteCommand(agentDir));
+  const beforeDir = lstatSync(agentDir);
+  requireProof(beforeDir.isDirectory() && !beforeDir.isSymbolicLink() && realpathSync(agentDir) === agentDir &&
+    (!process.getuid || beforeDir.uid === process.getuid()) && !(beforeDir.mode & 0o022));
+  const file = join(agentDir, 'mcp.json');
+  let fd: number;
+  try { fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    const afterDir = lstatSync(agentDir);
+    requireProof(beforeDir.dev === afterDir.dev && beforeDir.ino === afterDir.ino && afterDir.isDirectory() &&
+      (!process.getuid || afterDir.uid === process.getuid()) && !(afterDir.mode & 0o022) && !lstatSync(file, { throwIfNoEntry: false }));
+    return [];
+  }
+  let bytes: Buffer;
+  try {
+    const before = fstatSync(fd);
+    requireProof(before.isFile() && before.nlink === 1 && (!process.getuid || before.uid === process.getuid()) &&
+      !(before.mode & 0o022) && before.size <= 1024 * 1024);
+    const buffer = Buffer.alloc(before.size + 1); let size = 0;
+    while (size < buffer.length) { const n = readSync(fd, buffer, size, buffer.length - size, size); if (!n) break; size += n; }
+    const after = fstatSync(fd), named = lstatSync(file), afterDir = lstatSync(agentDir);
+    requireProof(beforeDir.dev === afterDir.dev && beforeDir.ino === afterDir.ino && afterDir.isDirectory() &&
+      (!process.getuid || afterDir.uid === process.getuid()) && !(afterDir.mode & 0o022) &&
+      named.dev === before.dev && named.ino === before.ino && before.dev === after.dev && before.ino === after.ino && after.nlink === 1 &&
+      before.size === after.size && size === before.size && before.mtimeMs === after.mtimeMs && before.ctimeMs === after.ctimeMs);
+    bytes = buffer.subarray(0, size);
+  } finally { closeSync(fd); }
+  if (bytes.subarray(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf]))) bytes = bytes.subarray(3);
+  const document = strictFleetJson(bytes);
+  const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
+  requireProof(object(document) && (document.mcpServers === undefined || object(document.mcpServers)));
+  const entries = Object.entries(document.mcpServers ?? {}), names = new Set<string>(), commands: string[][] = [];
+  const expand = (value: string) => value === '~' ? homedir() : value.startsWith('~/') ? join(homedir(), value.slice(2)) : value;
+  for (const [name, raw] of entries) {
+    const namespace = name.replaceAll('-', '_');
+    requireProof(/^[A-Za-z0-9_-]+$/.test(name) && !names.has(namespace) && object(raw));
+    names.add(namespace);
+    requireProof(raw.enabled === undefined || typeof raw.enabled === 'boolean');
+    if (raw.enabled === false || Object.hasOwn(raw, 'url')) continue;
+    requireProof((raw.type === undefined || raw.type === 'stdio') && typeof raw.command === 'string' &&
+      (raw.args === undefined || Array.isArray(raw.args) && raw.args.every(arg => typeof arg === 'string' && !arg.includes('\0'))));
+    const argv = [expand(raw.command), ...((raw.args ?? []) as string[]).map(expand)];
+    requireProof(commandName(argv[0]) && argv.length <= 1024 && argv.every(arg => Buffer.byteLength(arg) <= 65536));
+    commands.push(argv);
+  }
+  return commands;
+}
+function mcpCommands(agentDir: string): string[][] {
+  try { return readMcpCommands(agentDir); } catch { throw Error('ledger-fence-unproven'); }
+}
+
+/** A config-derived pin stores only a digest of argv, which can contain secrets. */
+export function configuredMcpChild(observed: ObservedPiChild, agentDir: string): KnownPiChild | null {
+  if (!Array.isArray(observed.argv) || !observed.argv.length || observed.argv.length > 1024 ||
+      !observed.argv.every(arg => typeof arg === 'string' && !arg.includes('\0') && Buffer.byteLength(arg) <= 65536)) return null;
+  const expected: KnownPiChild = { kind: 'mcp', session: observed.session, pid: observed.pid, birth: observed.birth,
+    argv0: observed.argv[0], argvSha256: childArgvHash(observed.argv) };
+  return identifyPiChild(observed, expected, agentDir);
+}
+
 // Expected prefixes must come from an authenticated launch or roster, not the observed process table.
-export function identifyPiChild(observed: ObservedPiChild, expected: KnownPiChild): KnownPiChild | null {
-  const { kind, argv0, argvPrefix } = expected;
-  const absolute = (s: unknown): s is string => typeof s === 'string' && isAbsolute(s) && resolve(s) === s && !/[\x00-\x1f\x7f]/.test(s);
-  if (!knownPiChildKinds.includes(kind) || !absolute(argv0) || !Array.isArray(argvPrefix) || !argvPrefix.length ||
-      !argvPrefix.every(v => typeof v === 'string' && v.length > 0 && v.length <= 65536 && !v.includes('\0')) ||
-      !Number.isSafeInteger(expected.pid) || expected.pid <= 1 || typeof expected.birth !== 'string' || !expected.birth ||
-      typeof expected.session !== 'string' || !expected.session ||
+export function identifyPiChild(observed: ObservedPiChild, expected: KnownPiChild, agentDir?: string): KnownPiChild | null {
+  const { kind, argv0 } = expected;
+  if (!knownPiChildKinds.includes(kind) || !Number.isSafeInteger(expected.pid) || expected.pid <= 1 ||
+      typeof expected.birth !== 'string' || !expected.birth || typeof expected.session !== 'string' || !expected.session ||
       observed.pid !== expected.pid || observed.birth !== expected.birth || observed.session !== expected.session ||
-      !Array.isArray(observed.argv) || observed.argv[0] !== argv0 ||
+      !Array.isArray(observed.argv) || observed.argv.length > 1024 ||
+      !observed.argv.every(arg => typeof arg === 'string' && !arg.includes('\0') && Buffer.byteLength(arg) <= 65536) ||
+      observed.argv[0] !== argv0) return null;
+  if (kind === 'mcp') {
+    if (!commandName(argv0) || !agentDir || !/^[a-f0-9]{64}$/.test(expected.argvSha256) ||
+        childArgvHash(observed.argv) !== expected.argvSha256 ||
+        !mcpCommands(agentDir).some(argv => canonicalJson(argv) === canonicalJson(observed.argv))) return null;
+    return structuredClone(expected);
+  }
+  const { argvPrefix } = expected;
+  if (!absoluteCommand(argv0) || !Array.isArray(argvPrefix) || !argvPrefix.length ||
+      !argvPrefix.every(v => typeof v === 'string' && v.length > 0 && v.length <= 65536 && !v.includes('\0')) ||
       !argvPrefix.every((arg, i) => observed.argv[i + 1] === arg)) return null;
   const node = /^(?:node|nodejs)(?:\.exe)?$/i.test(basename(argv0));
   if (kind === 'broker') {
-    if (!node || argvPrefix.length !== 1 || !absolute(argvPrefix[0]) || !argvPrefix[0].endsWith('/dist/intercom/broker.mjs')) return null;
+    if (!node || argvPrefix.length !== 1 || !absoluteCommand(argvPrefix[0]) || !argvPrefix[0].endsWith('/dist/intercom/broker.mjs')) return null;
   } else if (kind === 'embedding') {
     // Pin the complete inline program from embeddings/worker.ts, including its watchdog.
     if (!node || argvPrefix.length !== 3 || argvPrefix[0] !== '--input-type=commonjs' || argvPrefix[1] !== '--eval' ||
         createHash('sha256').update(argvPrefix[2]).digest('hex') !== '5a39d7db7833e266c510c4eee40bd6d4d0fe69d5677966d77897d6682ec3d3e8') return null;
   } else {
     const offset = node ? 1 : 0;
-    if (node ? !absolute(argvPrefix[0]) || !argvPrefix[0].includes('/pi-coding-agent/') : !/^pi(?:\.exe)?$/i.test(basename(argv0))) return null;
+    if (node ? !absoluteCommand(argvPrefix[0]) || !argvPrefix[0].includes('/pi-coding-agent/') : !/^pi(?:\.exe)?$/i.test(basename(argv0))) return null;
     if (argvPrefix.length !== offset + (argvPrefix[offset + 1] === 'json' ? 3 : 2) || argvPrefix[offset] !== '--mode' ||
         !(argvPrefix[offset + 1] === 'rpc' || argvPrefix[offset + 1] === 'json' && argvPrefix[offset + 2] === '-p')) return null;
   }
@@ -173,7 +254,7 @@ function deadline(fence: Fence, now: number) {
   if (now - fence.startedAt >= drainBudget) throw Error('busy');
 }
 
-function readOwners(snapshot: StrictSnapshot, bound: Bound, stopped: ReadonlySet<string>, fence: Fence, at: number): Reading | null {
+function readOwners(snapshot: StrictSnapshot, bound: Bound, stopped: ReadonlySet<string>, fence: Fence, at: number, agentDir: string): Reading | null {
   const { roster } = bound;
   const { rows, coverage, brokers, boot, uid } = snapshot;
   requireProof(boot === fence.boot && digest(coverage) && !snapshot.unknownWriters?.length && !snapshot.rosterProblems?.length &&
@@ -187,7 +268,7 @@ function readOwners(snapshot: StrictSnapshot, bound: Bound, stopped: ReadonlySet
   const children = observedChildren.map(child => {
     const pin = savedChildren.find(saved => saved.pid === child.pid);
     requireProof(pin && roster.sessions.some(row => row.home.sessionId === pin.session) && !stopped.has(pin.session));
-    const identified = identifyPiChild(child, pin);
+    const identified = identifyPiChild(child, pin, agentDir);
     requireProof(identified);
     return identified;
   });
@@ -261,7 +342,10 @@ function validRef(value: unknown): value is Ref {
 function validReading(value: unknown): value is Reading {
   return fields(value, 'at brokers children coverage owners') && integer(value.at) && digest(value.coverage) &&
     Array.isArray(value.children) && new Set(value.children.map(child => child?.pid)).size === value.children.length &&
-    value.children.every(child => fields(child, 'argv0 argvPrefix birth kind pid session') &&
+    value.children.every(child => child?.kind === 'mcp' ? fields(child, 'argv0 argvSha256 birth kind pid session') &&
+      commandName(child.argv0) && digest(child.argvSha256) && integer(child.pid) && child.pid > 1 &&
+      typeof child.birth === 'string' && !!child.birth && typeof child.session === 'string' && !!child.session :
+      fields(child, 'argv0 argvPrefix birth kind pid session') &&
       !!identifyPiChild({ session: child.session as string, pid: child.pid as number, birth: child.birth as string,
         argv: [child.argv0 as string, ...(Array.isArray(child.argvPrefix) ? child.argvPrefix : [])] }, child as unknown as KnownPiChild)) &&
     Array.isArray(value.brokers) && value.brokers.every(broker => fields(broker, 'birth clients pid') && integer(broker.pid) &&
@@ -338,7 +422,7 @@ async function open(p: FencePorts, site: Site, q: Request, step: 'pause' | 'stop
     requireProof(checkAt.run === at.run && checkAt.action === at.action && /^observe-[a-f0-9]{32}$/.test(checkAt.slot) && !used.has(checkAt.slot));
     used.add(checkAt.slot);
     const snapshot = await p.snapshot(site, roster.sessions, b.inventory, b.io);
-    const reading = readOwners(snapshot, b, stopped, fence, io.now());
+    const reading = readOwners(snapshot, b, stopped, fence, io.now(), site.agentDir);
     if (reading) for (const child of b.children ?? []) {
       if (stopped.has(child.session) || reading.children.some(current => current.pid === child.pid)) continue;
       const current = await io.probe(child.pid);
@@ -469,6 +553,8 @@ async function open(p: FencePorts, site: Site, q: Request, step: 'pause' | 'stop
           tree.every(child => child.ancestryVerified !== false && children.some(pin => pin.pid === child.pid && pin.birth === child.startIdentity)));
         const current = await io.probe(pid);
         requireProof(current.kind === 'live' && current.pi && current.startIdentity === owner.birth);
+        for (const child of children) if (child.kind === 'mcp') requireProof(mcpCommands(site.agentDir).some(argv =>
+          argv[0] === child.argv0 && childArgvHash(argv) === child.argvSha256));
         deadline(fence, io.now());
         sent = { children, until: Math.min(io.now() + 15000, fence.startedAt + drainBudget) };
         active = undefined;

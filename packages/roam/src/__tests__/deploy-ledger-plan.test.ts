@@ -450,3 +450,9 @@ it("detects a changed transcript in a new repeat collection", async () => {
   const next = anotherAction(f, "d"), repeat = await makePlan(f.site, [replacement, ...f.parts.slice(1)], 16 * 1024 * 1024, f.io, next, f.scope);
   expect(() => comparePlans(first, repeat, f.scope)).toThrow();
 });
+
+it("holds before planning if staged inspection differs",async()=>{
+  const f=fixture("first");realCli(f);
+  const io={...f.io,staged:async()=>"{}\\n"};
+  await expect(makePlan(f.site,f.parts,16*1024*1024,io,at,f.scope)).rejects.toThrow("ledger-inspect-mismatch");
+});

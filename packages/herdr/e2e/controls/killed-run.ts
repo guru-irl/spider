@@ -37,9 +37,13 @@ export async function holdCleanupFixture(suite: Suite, runnerRoot: string, phase
   return new Promise<never>(() => {});
 }
 
+export function cleanupRunnerEnv(fenced: Suite['env'], searchPath = process.env.PATH ?? ''): Record<string, string> {
+  return { ...fenced };
+}
+
 async function startVictim(suite: Suite, label: string, phase: 'daemon' | 'destination'): Promise<{ process: OwnedProcess; ready: Ready; log: string }> {
   const log = suite.ownPath(join(suite.root, `${label}.log`));
-  const proc = spawnOwned(suite.ledger, { label, command: process.execPath, args: [join(checkoutRoot(), 'scripts/herdr-e2e.mjs'), '--built', '--tier', suite.options.tier === 'ci' ? 'ci' : 'headless', '--story', 'S55', '--cleanup-control', phase], cwd: checkoutRoot(), env: { ...suite.env }, stdio: 'pipe' });
+  const proc = spawnOwned(suite.ledger, { label, command: process.execPath, args: [join(checkoutRoot(), 'scripts/herdr-e2e.mjs'), '--built', '--tier', suite.options.tier === 'ci' ? 'ci' : 'headless', '--story', 'S55', '--cleanup-control', phase], cwd: checkoutRoot(), env: cleanupRunnerEnv(suite.env), stdio: 'pipe' });
   proc.child.stdin!.end();
   let output = '';
   const save = (chunk: Buffer) => { output += chunk.toString(); appendFileSync(log, chunk); };

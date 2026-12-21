@@ -1,12 +1,27 @@
 import { describe, expect, it } from 'vitest';
 import { spawn, spawnSync } from 'node:child_process';
 import { join } from 'node:path';
-import { mkdirSync, rmSync } from 'node:fs';
+import { mkdirSync, rmSync, symlinkSync } from 'node:fs';
 import { createFixtureRoot, createFencedDirectories, checkoutRoot } from '../harness/environment.js';
 import { openLedger, cleanupLedger, identityOf, identityAlive } from '../harness/resources.js';
-import { assertRecoveryProof } from './killed-run.js';
+import { assertRecoveryProof, cleanupRunnerEnv } from './killed-run.js';
 
 describe('killed-run proof boundary', () => {
+  it('lets the nested runner find pnpm without inheriting the rest of the host PATH', async () => {
+    const root = await createFixtureRoot();
+    try {
+      const bin = join(root, 'tools'), other = join(root, 'other');
+      mkdirSync(bin); mkdirSync(other);
+      symlinkSync(process.execPath, join(bin, 'pnpm'));
+      const fenced = { HOME: root, PATH: join(root, 'bin') };
+      const env = cleanupRunnerEnv(fenced, `${other}:${bin}`);
+      const result = spawnSync('pnpm', ['--version'], { env, encoding: 'utf8' });
+      expect(result.error).toBeUndefined();
+      expect(result.stdout.trim()).toBe(process.version);
+      expect(env.PATH.split(':')).not.toContain(other);
+      expect(fenced.PATH).toBe(join(root, 'bin'));
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
   it('the independent CLI retries a cleanup-failed ledger instead of only re-verifying survivors', async () => {
     const root = await createFixtureRoot(); await createFencedDirectories(root);
     const ledgers = join(root, 'retry-ledgers'); mkdirSync(ledgers);

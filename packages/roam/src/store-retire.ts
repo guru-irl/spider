@@ -566,7 +566,9 @@ function catalogSnapshot(file: string): { source: CatalogSource; bytes: Buffer; 
 export type RetireCounts = RetireScope["counts"];
 export type RetireHeld = {entry:RetireEntry;reason:string};
 export type RetireSelection = {entries:readonly RetireEntry[];held:readonly RetireHeld[];orphans:readonly BindingEntry[];counts:RetireCounts};
-export const retireCounts = retirementCounts;
+export function retireCounts(entries:readonly RetireEntry[],prefixes:readonly string[]=[]):RetireCounts {
+  return retirementCounts(entries,prefixes);
+}
 
 const selectionReason = (error:unknown):string => {
   const text=error instanceof Error ? error.message : "";

@@ -24,7 +24,6 @@ export type ProbeIO={
   syncHelper:string;
   exclusion():Promise<Pick<LegacyProbe,'loaders'|'space'|'reservations'>>;
 };
-  loaderPins?(record:RetainedSite):Promise<readonly import('./deploy-ledger-pause').LoaderPin[]>;
 export function siteBootstrap(record:RetainedSite,site:Site,source:LedgerSources,basis:PreStopScope,io:ProbeIO):SiteBootstrap{
   const {snapshot,install,approved,stage,manifest,approval,sessions,state}=record;
   const {cut}=approved,run=approved.run;

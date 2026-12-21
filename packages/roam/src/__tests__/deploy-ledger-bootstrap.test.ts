@@ -61,6 +61,31 @@ it("old loader ignores marker but a fenced manual launch displays the run withou
 });
 
 it("worker dies after inert rename: a fresh observation permits exact old bytes and mode to be recovered", async () => {
+it.each([false,true])('inert loader only notifies, without store, service, DB or journal activity (reload: %s)',async reload=>{
+  const {site,shim}=fixture();
+  const effects:string[]=[],notices:string[]=[];
+  const sandbox={
+    openSpider(){effects.push('store');},startService(){effects.push('service');},
+    openDatabase(){effects.push('database');},writeJournal(){effects.push('journal');},
+    process:{stderr:{write:(message:string)=>notices.push(message)}},extension:undefined as unknown,
+  };
+  const handlers=new Map<string,(event:unknown,ctx:unknown)=>void>();
+  const pi={on:(event:string,handler:(event:unknown,ctx:unknown)=>void)=>handlers.set(event,handler)};
+  function load(){
+    handlers.clear();sandbox.extension=undefined;
+    runInNewContext(readFileSync(shim,'utf8').replace('export default','globalThis.extension ='),sandbox,
+      {contextCodeGeneration:{strings:false,wasm:false}});
+    (sandbox.extension as (api:typeof pi)=>void)(pi);
+    expect([...handlers.keys()]).toEqual(['session_start']);
+    handlers.get('session_start')!({}, {hasUI:reload,ui:{notify:(message:string)=>notices.push(message)}});
+  }
+  if(reload){load();expect(effects).toEqual(['store']);}
+  const before=[...effects],journal=saveLegacyFence(site,at,captureLegacyShim(shim));
+  await installLegacyFence(site,at,journal,async()=>{});
+  expect(captureLegacyShim(shim).sha256).toBe('af9632e98c559169a0059c3f585bf6690d515ec4bc2354e781929a3725ac810b');
+  load();expect(effects).toEqual(before);expect(notices).toEqual([expect.stringContaining(run)]);
+});
+
   const {site,shim} = fixture();
   const before = captureLegacyShim(shim);
   const journal = saveLegacyFence(site,at,before);

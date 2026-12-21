@@ -1,3 +1,4 @@
+import {inertNotice} from '../deploy-legacy-shim';
 import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -60,7 +61,7 @@ function fleet(size = 1, { empty = false, scriptedPeers = false } = {}) {
     site.agentDir = join(site.runDir, 'agent');
     mkdirSync(site.agentDir, { recursive:true, mode:0o700 });
     const order:string[]=[];
-    const state = { missingPin:false, pinDrift:false, readbackMissing:false,transaction: false, login: false, startedAt: 0, timer: false, busy: false, unknown: false, frozen: false, detached: false,
+    const state = { checkpointDrift:false, shimDrift:false, readbackMissing:false,transaction: false, login: false, startedAt: 0, timer: false, busy: false, unknown: false, frozen: false, detached: false,
       alive: true, childLive: false, childOutlives: false, childWaits: 0, childExitAfterWait: 0, childArgvChanged: false, childMissingCensus: false, childHolds: false,
       replace: false, lateChild: false, newShell: false, shell: false, guarded: true, markerCrash: false, coldUnknown: false,
       seq: 1, generation: 1, closes: 0, refreshes: 0, coldReads: 0, journal: false, legacy: false, compatible: false };
@@ -85,7 +86,7 @@ function fleet(size = 1, { empty = false, scriptedPeers = false } = {}) {
       legacy: { preflight: async () => inputs.proof.artifact, fence: async (_, request, recheck) => {
         expect(request.action).not.toBe(pauseAction);
         expect(state.startedAt).toBeGreaterThan(0);
-        if(state.pinDrift)state.missingPin=true;
+        if(state.checkpointDrift)state.guarded=false;
         await recheck!();order.push('shim');state.legacy = true;
         return artifact('shim.json');
       } },
@@ -138,9 +139,7 @@ function fleet(size = 1, { empty = false, scriptedPeers = false } = {}) {
             return fence();
           },
           checkpoint:async()=>state.guarded?fence():null,
-          loaderPins:async()=>empty || state.missingPin?[]:[{session,boot:row.boot,pid:owner.pid,birth:owner.birth,build:row.home.build!,
-            releaseSha256:digest('release'),reloadAuto:false,lifetime:true,manualReloadBlocked:true}],
-          guard: async () => state.guarded && state.legacy && state.startedAt ? fence() : null,
+          guard: async () => !state.shimDrift && state.guarded && state.legacy && state.startedAt ? fence() : null,
           journal: async () => { state.journal = true; },
           readback: async at => ({ ...at, slot: 'observe-' + digest(String(ordinal++)).slice(0,32) }),
           permit: async () => pin && { artifact: pin, from: { run, action: pauseAction, slot: 'act' } },
@@ -535,10 +534,15 @@ it('the action claim and fresh stop readback agree without reusing the cold obse
 it('closes maintenance and reads back inhibition before fencing live loaders and issuing a permit',async()=>{
   const n=fleet().nodes[0];await n.pause();
   expect(n.order.slice(0,5)).toEqual(['close','inhibit','readback','readback','shim']);
-  expect(JSON.parse(readFileSync(n.permitFile,'utf8')).pauseLoaderExclusion).toMatchObject({admissionGeneration:1,
-    restartersSha256:digest('restarters'),loaders:[{pid:32,birth:'pi',lifetime:true,reloadAuto:false}]});
+  expect(JSON.parse(readFileSync(n.permitFile,'utf8')).pauseLoaderExclusion).toEqual({admissionGeneration:1,
+    restartersSha256:digest('restarters'),inertSha256:digest(inertNotice(run).toString())});
 });
-it.each(['missingPin','pinDrift','readbackMissing','markerCrash','timer'] as const)('refuses %s before changing the live shim',async key=>{
+it.each(['checkpointDrift','readbackMissing','markerCrash','timer'] as const)('refuses %s before changing the live shim',async key=>{
   const n=fleet().nodes[0];n.state[key]=true;
   await expect(n.pause()).rejects.toThrow();expect(n.state.legacy).toBe(false);expect(n.pin()).toBeUndefined();
+});
+
+it('withholds the stop permit on a failed inert shim readback',async()=>{
+  const n=fleet().nodes[0];n.state.shimDrift=true;
+  await expect(n.pause()).rejects.toThrow();expect(n.state.legacy).toBe(true);expect(n.pin()).toBeUndefined();
 });

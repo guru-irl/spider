@@ -147,7 +147,7 @@ export function trialWriterIO(state:MigrationState,site:Site,enrollment:WriterEn
 }
 
 type Bound=Awaited<ReturnType<NonNullable<FencePorts['local']>['authorize']>>;
-export type SiteFenceIO=Pick<FencePorts,'legacy'> & Pick<Bound,'close'|'journal'|'readback'|'cohort'|'loaderPins'> & {
+export type SiteFenceIO=Pick<FencePorts,'legacy'> & Pick<Bound,'close'|'journal'|'readback'|'cohort'> & {
   enrollment:WriterEnrollment;
   basis:PreStopScope;
   legacyRequest:Request;
@@ -210,7 +210,6 @@ export function productionSiteFence(state:MigrationState,site:Site,route:PinnedC
           requireEvidence(closed.generation===a.generation && closed.boot===writers.boot && closed.boot===await localBootId());
           return closed;
         },
-        loaderPins:io.loaderPins,
         async checkpoint(){await admission();return io.checkpoint();},
         journal:ref=>io.journal(ref),readback:at=>io.readback(at),cohort:()=>io.cohort(),drain:drainRoster,
         async guard(shim){

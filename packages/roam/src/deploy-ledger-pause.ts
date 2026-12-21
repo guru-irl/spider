@@ -1,3 +1,4 @@
+import {inertNotice} from './deploy-legacy-shim';
 import type { At, Ref, Pin } from './deploy-migration';
 import type { PreStopAuthority } from './deploy-trial-authority';
 import { createHash } from 'node:crypto';
@@ -149,9 +150,7 @@ type Reading = Pick<StrictSnapshot, 'coverage' | 'brokers'> & {
   owners: { session: string; seq: number; renewedAt: number; since: number }[];
   children: KnownPiChild[];
 };
-export type LoaderPin={session:string;pid:number;birth:string;boot:string;build:string;releaseSha256:string;
-  reloadAuto:false;lifetime:true;manualReloadBlocked:true};
-type PauseLoaderExclusion={admissionGeneration:number;restartersSha256:string;loaders:readonly LoaderPin[]};
+type PauseLoaderExclusion={admissionGeneration:number;restartersSha256:string;inertSha256:string};
 type Permit = {
   pauseLoaderExclusion:PauseLoaderExclusion;
   kind: 'permit'; strictness: 'migration'; binding: Digest; fence: Fence; journal: Ref; shim: Ref;
@@ -170,7 +169,6 @@ type Bound = {
   owners: ReadonlyMap<string, { terminalPid: number; terminalBirth: string; executable: string }>;
   close(): Promise<Fence>;
   checkpoint?():Promise<Fence|null>;
-  loaderPins?():Promise<readonly LoaderPin[]>;
   guard(shim: Ref): Promise<Fence | null>;
   journal(ref: Ref): Promise<void>;
   permit(): Promise<Ref | undefined>;
@@ -339,15 +337,11 @@ function validReading(value: unknown): value is Reading {
     Array.isArray(value.owners) && value.owners.every(owner => fields(owner, 'renewedAt seq session since') &&
       typeof owner.session === 'string' && integer(owner.seq) && integer(owner.since) && integer(owner.renewedAt));
 }
-function validPins(pins:unknown):pins is LoaderPin[]{
-  return Array.isArray(pins) && pins.every(pin=>fields(pin,'session pid birth boot build releaseSha256 reloadAuto lifetime manualReloadBlocked') &&
-    typeof pin.session==='string' && typeof pin.birth==='string' && typeof pin.boot==='string' && typeof pin.build==='string' &&
-    integer(pin.pid) && pin.pid>0 && digest(pin.releaseSha256) && pin.reloadAuto===false && pin.lifetime===true && pin.manualReloadBlocked===true);
-}
-function validPermit(value: unknown): value is Permit {
+const inertDigest=(run:string)=>createHash('sha256').update(inertNotice(run)).digest('hex');
+function validPermit(value: unknown,run:string): value is Permit {
   return fields(value, 'binding fence first journal kind second shim strictness pauseLoaderExclusion') &&
-    fields(value.pauseLoaderExclusion,'admissionGeneration restartersSha256 loaders') && digest(value.pauseLoaderExclusion.restartersSha256) &&
-    validPins(value.pauseLoaderExclusion.loaders) && value.kind === 'permit' &&
+    fields(value.pauseLoaderExclusion,'admissionGeneration restartersSha256 inertSha256') && digest(value.pauseLoaderExclusion.restartersSha256) &&
+    value.pauseLoaderExclusion.inertSha256===inertDigest(run) && value.kind === 'permit' &&
     value.strictness === 'migration' && digest(value.binding) && validRef(value.journal) && validRef(value.shim) &&
     fields(value.fence, 'boot generation startedAt') && typeof value.fence.boot === 'string' &&
     integer(value.fence.generation) && value.fence.generation===value.pauseLoaderExclusion.admissionGeneration && integer(value.fence.startedAt) && validReading(value.first) && validReading(value.second);
@@ -359,7 +353,7 @@ function readPermit(site: Site, ref: Ref | undefined, at: At): Permit {
   const bytes = privateBytes(artifactPath(site, at.run, at.action, at.slot, ref.artifact.name), 1024 * 1024);
   requireProof(bytes.length === ref.artifact.bytes && createHash('sha256').update(bytes).digest('hex') === ref.artifact.sha256);
   const permit = strictFleetJson(bytes);
-  requireProof(validPermit(permit) && Buffer.from(canonicalJson(permit)).equals(bytes));
+  requireProof(validPermit(permit,at.run) && Buffer.from(canonicalJson(permit)).equals(bytes));
   const { first, second, fence } = permit;
   for (const reading of [first, second]) {
     deadline(fence, reading.at);
@@ -430,17 +424,8 @@ async function open(p: FencePorts, site: Site, q: Request, step: 'pause' | 'stop
   const issue = async () => {
     const fence = await b.close();
     deadline(fence, io.now());
-    async function pinned(){
-      requireProof(b.checkpoint && same(await b.checkpoint(),fence));
-      const loaders=structuredClone(await b.loaderPins?.());
-      requireProof(validPins(loaders) && loaders.length===roster.sessions.length && roster.sessions.every(row=>{
-        const matches=loaders.filter(pin=>pin.session===row.home.sessionId),pin=matches[0];
-        return matches.length===1 && row.home.owner && row.home.owner.pid===pin.pid && row.home.owner.birth===pin.birth &&
-          row.boot===pin.boot && pin.boot===fence.boot && pin.build===row.home.build;
-      }));
-      return loaders;
-    }
-    const loaders=await pinned();
+    requireProof(b.checkpoint && same(await b.checkpoint(),fence));
+    const inertSha256=inertDigest(q.run);
     const { check, journal } = await p.inhibit(site, external, b.route, at);
     if (journal) await b.journal(journal);
     requireMigrationRestarters(check);
@@ -451,9 +436,9 @@ async function open(p: FencePorts, site: Site, q: Request, step: 'pause' | 'stop
       used.add(read.slot);
       const result=await p.check(site,external,journal!,b.route,read);
       requireMigrationRestarters(result);
-      requireProof(digest(result.readbackSha256) && same(loaders,await pinned()));
+      requireProof(digest(result.readbackSha256) && b.checkpoint && same(await b.checkpoint(),fence));
       deadline(fence,io.now());
-      return {admissionGeneration:fence.generation,restartersSha256:result.readbackSha256,loaders};
+      return {admissionGeneration:fence.generation,restartersSha256:result.readbackSha256,inertSha256};
     }
     const pauseLoaderExclusion=await exclusion();
     const beforeWrite=async()=>requireProof(same(pauseLoaderExclusion,await exclusion()));
@@ -464,7 +449,7 @@ async function open(p: FencePorts, site: Site, q: Request, step: 'pause' | 'stop
       const second = await sample(fence, journal, shim, new Set());
       if (first && second && continuous(first, second, true)) {
         const permit: Permit = { kind: 'permit', strictness: 'migration', binding, fence, journal, shim, first, second,pauseLoaderExclusion };
-        requireProof(validPermit(permit));
+        requireProof(validPermit(permit,q.run));
         return publish('ledger-permit.json', permit);
       }
       first = second;

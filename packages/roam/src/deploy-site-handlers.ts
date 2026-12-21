@@ -44,14 +44,7 @@ export async function physicalTrialGrant(local:Site,run:string,expectedHead:stri
   const sources=siteSources(record,bindings.triggers),site={...local,[ledgerSources]:sources};
   const basis=await preStopScope(record);
   const legacy=siteBootstrap(record,site,sources,basis,bindings.probe);
-  const fence=siteFence(site,record,{basis,legacy:legacy.hooks,async loaderPins(){
-    await current();
-    if(!enrolled.length)return [];
-    requireSite(bindings.probe.loaderPins,'loader-lifetime-missing');
-    const pins=await bindings.probe.loaderPins(record);
-    requireSite(pins.every(pin=>pin.releaseSha256===record.install.treeSha256),'loader-release');
-    await current();return pins;
-  }},()=>{
+  const fence=siteFence(site,record,{basis,legacy:legacy.hooks},()=>{
     const {pause,inputs}=readTrialRoster(state,site),parent=pause.action;
     requireSite(inputs.proof.from.action===inputs.stage.from.action && inputs.proof.from.slot==='act' &&
       inputs.proof.artifact.name==='legacy-capability.json','legacy-capability-origin');

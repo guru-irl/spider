@@ -10,7 +10,7 @@ import * as ledger from '../deploy-ledger-backup';
 import type {MigrationState,Pin} from '../fleet-migration';
 import { canonicalJson,artifactPath, type Artifact, type Site, type Stage } from "../deploy-wire";
 import { deployFakes } from "./deploy-fakes";
-import { backup, verifiedSyncCopies, verifyBackupSet, type BackupPorts, type Inventory } from "../deploy-ledger-backup";
+import { backup, verifiedSyncChanges, verifiedSyncCopies, verifyBackupSet, type BackupPorts, type Inventory } from "../deploy-ledger-backup";
 
 type At = Stage["manifest"]["from"];
 const run = "00000000-0000-4000-8000-000000000001";
@@ -393,4 +393,22 @@ it.each(['A','B'] as const)('checks all eight original %s manifests and the exac
   const copy=backups[2];backups[2]=backups[3];expect(check).toThrow();backups[2]=copy;
   const last=backups[7].ref;writeFileSync(artifactPath(f.site,run,last.from.action,'in','backup.json'),'{}');
   expect(check).toThrow();
+});
+
+
+it.each([false,true])('selects only changed stores for table validation, transcript drift %s',async drift=>{
+  const f=fixture(),db=new Database(f.file);
+  db.exec('CREATE TABLE items (id INTEGER)');db.close();
+  const a=f.action('a'),b=f.action('b');
+  const before={from:a,artifact:await backup(f.site,f.inventory,'A',f.p,a)};
+  const next=new Database(f.file);next.exec('INSERT INTO items VALUES (1)');next.close();
+  if(drift)writeFileSync(f.transcript,'changed');
+  const after={from:b,artifact:await backup(f.site,f.inventory,'B',f.p,b)};
+  const changed=()=>verifiedSyncChanges(f.site,before,after);
+  if(drift){expect(changed).toThrow('backup-held');return;}
+  const pairs=changed();expect(pairs).toHaveLength(1);
+  expect(pairs[0].before).not.toBe(f.file);expect(pairs[0].after).not.toBe(f.file);
+  expect(readFileSync(pairs[0].after)).toEqual(readFileSync(f.file));
+  expect(()=>verifiedSyncChanges(f.site,after,before)).toThrow();
+  writeFileSync(pairs[0].before,'substitution');expect(changed).toThrow();
 });

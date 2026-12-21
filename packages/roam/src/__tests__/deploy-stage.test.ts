@@ -375,6 +375,11 @@ it("stages the hub under its root and rechecks the local tree before publication
   const { site, at, prepare } = local();
   const staged = await prepare();
   const expected = join(site.root, "roam/deploy/staged", staged.worker.archiveSha256, "package");
+  const files = readdirSync(expected, {recursive:true, encoding:'utf8'}).map(name => lstatSync(join(expected, name)));
+  const actual = files.reduce((total, info) => total + (info.isFile() ? info.size : 0), 0);
+  const {manifest, archiveSha256, workerSha256} = staged.worker;
+  expect(stageModule.stagedBytes(site, manifest.from, workerSha256, archiveSha256)).toBe(actual);
+  expect(() => stageModule.stagedBytes(site, manifest.from, '0'.repeat(64), archiveSha256)).toThrow('stage-unverified');
   expect(staged.packageDir).toBe(expected);
   const verify = (stageModule as typeof stageModule & { verifyLocalStage?: (site: Site, stage: typeof staged.worker) => Promise<{ok: boolean}> }).verifyLocalStage;
   expect(await verify?.(site, staged.worker)).toEqual({ ok: true });

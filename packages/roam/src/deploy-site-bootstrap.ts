@@ -1,3 +1,5 @@
+import {stagedBytes} from './deploy-stage';
+import {reserveSiteSpace} from './deploy-site-space';
 import {readPinnedHealth} from './deploy-sync-process';
 import {readLocalRoamIdentity} from './local-identity';
 import {checkNativePolicy} from './deploy-native-policy';
@@ -31,7 +33,7 @@ import {ledgerPlatform} from './deploy-ledger-descriptors';
 import {parseReleaseManifest} from './deploy-release';
 
 export type ProbeIO={
-  resources():Promise<Pick<LegacyProbe,'loaders'|'space'|'reservations'>>;
+  resources(record:RetainedSite):Promise<LegacyProbe['loaders']>;
 };
 export function siteBootstrap(record:RetainedSite,site:Site,source:LedgerSources,basis:PreStopScope,io:ProbeIO):SiteBootstrap{
   const {snapshot,install,approved,stage,manifest,approval,sessions,state}=record;
@@ -80,6 +82,16 @@ export function siteBootstrap(record:RetainedSite,site:Site,source:LedgerSources
     }));
     return {complete:true,unknown:sample.unknown,owners};
   }
+  async function resources(){
+    await record.current();
+    const safety=snapshot.safetyBytes;
+    requireSite(safety!==undefined,'space-unverified');
+    const packageBytes=stagedBytes(site,approved.bootstrap[site.machine],approved.workers[site.machine],approved.archiveSha256);
+    const loaders=await io.resources(record);
+    const space=reserveSiteSpace({site,run,stage,former:basis.former,safety,packageBytes,specSha256:state.specSha256,revision:state.revision});
+    await record.current();
+    return {loaders,...space};
+  }
   function capability(){
     requireSite(snapshot.shim?.path===snapshot.loader && snapshot.shim.sha256===snapshot.loaderSha256 &&
       captureLegacyShim(snapshot.loader).sha256===snapshot.loaderSha256,'shim-mismatch');
@@ -125,7 +137,7 @@ export function siteBootstrap(record:RetainedSite,site:Site,source:LedgerSources
     return {revision:observed.build[1].slice('SPIDER_BUILD_COMMIT='.length),build:observed.build.join('\n'),tree:observed.treeSha256,loaders:[snapshot.loader]};
   },async probe(){
     capability();
-    const evidence=await io.resources(),active=await ports.active(site),request=stageRequest(),readiness=stageReceipt();
+    const evidence=await resources(),active=await ports.active(site),request=stageRequest(),readiness=stageReceipt();
     const guard=wrapper(),observedHelper=sha(installedBytes(syncHelper));
     const identity={tree:install.treeSha256,marker:snapshot.activeBuild,revision:snapshot.activeBuild.split('SPIDER_BUILD_COMMIT=')[1],bundle:install.bundleSha256,helper:sync.sha256};
     return {...evidence,scope:cut.scope,policy:cut.policy,oldSchema:14,newSchema:release.schema,stageRequest:request,stage:await verify(site,request),readiness,
@@ -142,7 +154,7 @@ export function siteBootstrap(record:RetainedSite,site:Site,source:LedgerSources
   };
   async function readiness():Promise<SiteReadiness>{
     await installed();stageReceipt();
-    const evidence=await io.resources(),budget=calculateLegacySpace(evidence.space);
+    const evidence=await resources(),budget=calculateLegacySpace(evidence.space);
     const reserved=evidence.reservations.length===budget.length && budget.every(row=>evidence.reservations.some(r=>r.device===row.device && r.bytes===row.bytes && r.verified));
     const sample=await observeTrialProcesses(site,sessions,basis),machine=site.machine;
     const entry=state.targets.find(t=>t.target===machine)?.history.find(e=>e.intent.step==='stage' && e.result?.kind==='success');

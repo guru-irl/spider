@@ -15,17 +15,19 @@ function fixture(){
   for(const path of [directory,stage])mkdirSync(path,{mode:0o700,recursive:true});
   for(const path of [store,journal,state])writeFileSync(path,Buffer.alloc(4096),{mode:0o600});
   const former={machine:site.machine,stores:[store],state:[state,journal],transcripts:[]};
-  return {store,state,directory,input:{site,run,former,stage,specSha256:'1'.repeat(64),safety:8192,packageBytes:4096}};
+  return {store,state,directory,input:{site,run,former,stage,revision:1,specSha256:'1'.repeat(64),safety:8192,packageBytes:4096}};
 }
 
 it('combines six demands on one device and reopens the reservation before reporting readiness',()=>{
-  const {input}=fixture();
+  const {input,directory}=fixture();
   const first=reserveSiteSpace(input),next=reserveSiteSpace(input);
   expect(first.space).toHaveLength(1);
   expect(Object.values(first.space[0].reserve).every(bytes=>bytes>0)).toBe(true);
   expect(first.reservations).toEqual(calculateLegacySpace(first.space).map(row=>({...row,verified:true})));
   expect(next.reservations).toEqual(first.reservations);
   expect(()=>reserveSiteSpace({...input,specSha256:'2'.repeat(64)})).toThrow('legacy-reservation');
+  writeFileSync(join(directory,'space-reservation-1.json'),'{}');
+  expect(()=>reserveSiteSpace(input)).toThrow('legacy-reservation');
 });
 
 it('charges migration to the store device, not to a larger stage filesystem',()=>{

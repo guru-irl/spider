@@ -401,7 +401,7 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { l
     } };
     return runV0Control(control, config, catalog, services, { ...io, confirmation },
       { json, isForgotten: machineId => readPeerRevocation(root, machineId), hasNativeSession: hasNativeSessionTranscript,
-        liveSessions: () => liveNativeSessions(root, config.limits.sessionBytes) });
+        liveSessions: selector => liveNativeSessions(root, config.limits.sessionBytes, selector) });
   }
   if (argv[0] === "move" || argv[0] === "roam" && argv[1] === "move") {
     const json = argv.at(-1) === "--json";

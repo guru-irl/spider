@@ -43,13 +43,13 @@ export function selectedProcessInventory(config: HerdrConfig, inventory: Process
 export interface SessionSelection { file: string | null; sessionId: SessionId | null; name: string | null; cwd: string | null; spaceName: string; spaceOrder: number; sessionOrder: number; extensionArguments: readonly string[] }
 export interface ResolvedSession extends SessionSelection { file: string; sessionId: SessionId; cwd: string }
 export interface SessionManifest { config: HerdrConfig; sessions: SessionSelection[]; unresolved: boolean }
-/** Scan the whole snapshot in fixed chunks. Oversized message records never accumulate in memory. */
-export async function readSessionMetadata(file: string): Promise<{ file: string; sessionId: SessionId; name: string | null; cwd: string }> {
+/** Scan in fixed chunks. A bounded scan only reports names found in the complete suffix. */
+export async function readSessionMetadata(file: string, maxBytes = Infinity): Promise<{ file: string; sessionId: SessionId; name: string | null; cwd: string }> {
   const header = await readSessionHeader(file); const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
     const size = (await handle.stat()).size, maxRecord = 1024 * 1024;
     const buffer = Buffer.alloc(65536);
-    let position = 0, pending: Buffer = Buffer.alloc(0), skipping = false, name: string | null = null;
+    let position = Math.max(0, size - maxBytes), pending: Buffer = Buffer.alloc(0), skipping = position > 0, name: string | null = null;
     while (position < size) {
       const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, size - position), position);
       if (!bytesRead) throw new HerdrError('session-metadata-changed', 'Session changed during metadata lookup');

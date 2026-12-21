@@ -199,7 +199,7 @@ export function parseV0Control(argv: readonly string[]): V0PublicControl | null 
 export async function runV0Control(control: V0PublicControl, config: RoamConfig,
   catalog: readonly { id: string; name: string | null }[], services: V0PlacementControlServices,
   io: V0CommandIO, options: { json?: boolean; isForgotten?: (machineId: string) => boolean; hasNativeSession?: (id: SessionId) => Promise<boolean>;
-    liveSessions?: () => Promise<readonly { id: string; name: string | null }[]> } = {}): Promise<number> {
+    liveSessions?: (selector: string) => Promise<readonly { id: string; name: string | null; broken?: true; nameIncomplete?: true }[]> } = {}): Promise<number> {
   const emit = (result: V0Result<RelocateSuccess | StoppedRelocateSuccess | SettledHome>): number => {
     const nextStep = !config.intercom.enabled && result.ok && "disposition" in result.value && result.value.disposition === "already-home" &&
       "firstHomeAssigned" in result.value && result.value.firstHomeAssigned === true &&
@@ -237,9 +237,9 @@ export async function runV0Control(control: V0PublicControl, config: RoamConfig,
   const refuse = (refusal: V0Refusal) => emit({ ok: false, refusal });
   if (config.role !== "hub" || config.machineId !== config.hubMachineId) return refuse({ code: "mac-required", message: "Relocation and home reassignment must run on the Mac.", nextStep: "Run this command on the Mac." });
   if (control.kind === "relocate" && !config.enabled) return refuse({ code: "replication-disabled", message: "Relocation needs replication enabled.", nextStep: "Enable replication on the Mac, then retry relocation." });
-  let live: readonly { id: string; name: string | null }[] = [];
+  let live: readonly { id: string; name: string | null; broken?: true; nameIncomplete?: true }[] = [];
   if (control.kind === "relocate" && options.liveSessions) {
-    try { live = await options.liveSessions(); }
+    try { live = await options.liveSessions(control.session); }
     catch { return refuse({ code: "home-unavailable", message: "The local session catalog could not be read safely.", nextStep: "Run spider roam doctor to check the local sessions, then retry." }); }
   }
   let resolved = resolveControlSession(control.session, [...catalog, ...live]);
@@ -255,6 +255,14 @@ export async function runV0Control(control: V0PublicControl, config: RoamConfig,
     code: resolved.candidates.length ? "ambiguous-session" : "session-not-found",
     message: resolved.candidates.length ? `Session matches multiple candidates: ${resolved.candidates.join(", ")}.` : "The session was not found.",
     nextStep: resolved.candidates.length ? "Retry with one full session ID from those candidates." : "Choose an existing session ID or exact name.",
+  });
+  if (control.session !== resolved.sessionId && live.some(row => row.id !== resolved.sessionId && row.nameIncomplete && !row.broken)) return refuse({
+    code: "ambiguous-session", message: "A live session name could not be verified within the lookup limit.",
+    nextStep: "Retry with the full session ID.",
+  });
+  if (live.some(row => row.id === resolved.sessionId && row.broken)) return refuse({
+    code: "source-binding-unproved", message: "The selected live session could not be verified.",
+    nextStep: "Restore the session transcript and its folder, then retry.",
   });
   const destinationMachine = resolveControlMachine(control.machine, config);
   if (!destinationMachine) return refuse({ code: "machine-not-found", message: "The destination does not identify exactly one machine.", nextStep: "Use mac or one configured machine ID or alias." });

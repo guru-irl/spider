@@ -6,7 +6,7 @@ import { SCHEMA_VERSION, getBinding, openForWrite, readRoamMachineRole, resolveP
 import { storeScope } from "@spider/db-core/roam/codec";
 import { ensureNativeStoreLinks } from "@spider/db-core/roam/repo-map";
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
-import { inspectSession } from "../session-file";
+import { inspectSession, inspectSessionWithName } from "../session-file";
 import { processStartIdentity } from "@spider/herdr/jobs/handoff";
 import { bootIdChanged, inspectIdLock, listIdLockOwners, localBootId } from "@spider/herdr/sessions/id-lock";
 import { readSessionMetadata } from "@spider/herdr/spaces/discovery";
@@ -74,36 +74,37 @@ async function nativeTranscripts(id: SessionId): Promise<string[]> {
   return files;
 }
 
-/** Read running IDs from Herdr's ownership locks without registering a project. */
-export async function liveNativeSessions(root: string, sessionBytes: number): Promise<Array<{ id: string; name: string | null }>> {
+/** Read running IDs without registering projects or scanning full transcripts. */
+export async function liveNativeSessions(root: string, sessionBytes: number, selector?: string): Promise<Array<{ id: string; name: string | null; broken?: true; nameIncomplete?: true }>> {
   const lockRoot = join(root, "herdr"), owners = await listIdLockOwners(lockRoot);
   if (!owners.length) return [];
   const boot = await localBootId();
   if (!boot) throw new Error("Session owner boot identity unavailable");
-  const sessions: Array<{ id: string; name: string | null }> = [];
+  const sessions: Array<{ id: string; name: string | null; broken?: true; nameIncomplete?: true }> = [];
+  const exactId = selector && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(selector);
   for (const owner of owners) {
-    const lock = await inspectIdLock(lockRoot, owner.sessionId);
-    if (!lock) continue;
-    if (processStartIdentity(lock.identity.pid) !== lock.identity.startIdentity) continue;
-    if (!lock.bootId || lock.bootId !== boot && !bootIdChanged(lock.bootId, boot)) throw new Error("Session owner boot identity unavailable");
-    if (bootIdChanged(lock.bootId, boot)) continue;
-    const files = await nativeTranscripts(owner.sessionId as SessionId).catch(error => {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-      throw error;
-    });
-    if (files.length > 1) throw new Error("Ambiguous native session transcript");
-    let name: string | null = null;
-    if (files.length === 1) {
+    const entry: { id: string; name: string | null; broken?: true; nameIncomplete?: true } = { id: owner.sessionId, name: null };
+    try {
+      const lock = await inspectIdLock(lockRoot, owner.sessionId);
+      if (!lock || processStartIdentity(lock.identity.pid) !== lock.identity.startIdentity) continue;
+      if (!lock.bootId || lock.bootId !== boot && !bootIdChanged(lock.bootId, boot)) throw new Error("Session owner boot identity unavailable");
+      if (bootIdChanged(lock.bootId, boot)) continue;
+      // An exact ID cannot collide with another session's name or prefix.
+      if (exactId && owner.sessionId !== selector) { sessions.push(entry); continue; }
+      const files = await nativeTranscripts(owner.sessionId as SessionId);
+      if (files.length !== 1) throw new Error("Invalid native session transcript count");
       const file = files[0], stat = await lstat(file);
       if (!stat.isFile() || stat.isSymbolicLink() || stat.size > sessionBytes || await realpath(file) !== file) throw new Error("Invalid native session transcript");
-      const metadata = await readSessionMetadata(file);
+      // A suffix gives the latest name when it is present without reading long histories.
+      const metadata = await readSessionMetadata(file, 4 * 1024 * 1024);
+      entry.name = metadata.name;
+      if (metadata.name === null && stat.size > 4 * 1024 * 1024) entry.nameIncomplete = true;
       if (metadata.sessionId !== owner.sessionId || await realpath(metadata.cwd) !== metadata.cwd) throw new Error("Invalid native session metadata");
-      name = metadata.name;
-    }
-    const current = await inspectIdLock(lockRoot, owner.sessionId);
-    if (!current || !isDeepStrictEqual(current, lock) || processStartIdentity(lock.identity.pid) !== lock.identity.startIdentity)
-      throw new Error("Session owner changed during discovery");
-    sessions.push({ id: owner.sessionId, name });
+      const current = await inspectIdLock(lockRoot, owner.sessionId);
+      if (!current || !isDeepStrictEqual(current, lock) || processStartIdentity(lock.identity.pid) !== lock.identity.startIdentity)
+        throw new Error("Session owner changed during discovery");
+    } catch { entry.broken = true; }
+    sessions.push(entry);
   }
   return sessions;
 }
@@ -141,7 +142,7 @@ export function verifiedHubProjectPath(project: ProjectInfo): NativeMoveSource["
   catch (error) { if (!(error instanceof MoveRefusal) || error.code !== "source-outside-home") throw error; }
 }
 
-type NativeCandidate = Pick<NativeMoveSource, "project" | "origin" | "logicalPath">;
+type NativeCandidate = Pick<NativeMoveSource, "project" | "origin" | "logicalPath"> & { name: string | null };
 
 /** Resolve a unique canonical transcript and its current effective project. */
 async function nativeCandidate(id: SessionId, options: RelocateAdapterOptions): Promise<V0Result<NativeCandidate>> {
@@ -156,7 +157,7 @@ async function nativeCandidate(id: SessionId, options: RelocateAdapterOptions): 
     if (files.length !== 1) return refusal(files.length ? "ambiguous-session" : "session-not-found", "The session needs exactly one native transcript.");
     const file = files[0];
     if (await realpath(file) !== file) return bindingUnproved();
-    const session = await inspectSession(file, id, undefined, options.limits);
+    const { session, name } = inspectSessionWithName(file, id, options.limits);
     const cwd = await realpath(session.cwd);
     const folder = await lstat(cwd, { bigint: true });
     if (session.cwd !== cwd || !folder.isDirectory() || folder.ino === 0n) return bindingUnproved();
@@ -165,7 +166,7 @@ async function nativeCandidate(id: SessionId, options: RelocateAdapterOptions): 
     const project = resolveProjectReadOnlyIn(globalDb, cwd, id);
     if (project.storage !== "native" || binding && await realpath(binding) !== binding) return bindingUnproved();
     const origin: NativeOrigin = { machineId: config.machineId, folder: { path: cwd, dev: String(folder.dev), ino: String(folder.ino) }, file };
-    return { ok: true, value: { project, origin, logicalPath } };
+    return { ok: true, value: { project, origin, logicalPath, name } };
   } catch (error) {
     return error instanceof MoveRefusal ? refusal(error.code as V0RefusalCode, error.message) : bindingUnproved();
   }
@@ -202,9 +203,9 @@ export async function prepareNativeMoveSource(id: SessionId, options: RelocateAd
     }
     // Existing bindings must pass the original inspection unchanged.
     if (binding) return { ok: true, value: undefined };
-    const db = openForWrite(project, "worktree", id);
+    const db = openForWrite(project, "worktree", id, undefined, candidate.value.name);
     try {
-      db.prepare("INSERT OR IGNORE INTO sessions(id,name,reason,started_at) VALUES (?,NULL,?,?)").run(id, "first-write", Date.now());
+      db.prepare("INSERT OR IGNORE INTO sessions(id,name,reason,started_at) VALUES (?,?,?,?)").run(id, candidate.value.name, "first-write", Date.now());
     } finally { db.close(); }
     openForWrite(project, "repo", id).close();
     return { ok: true, value: undefined };

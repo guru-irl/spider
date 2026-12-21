@@ -86,6 +86,11 @@ describe("pnpm registry policy", () => {
     expect(run().status).toBe(1);
   });
 
+  it("rejects a different workspace target even when the registry inventory matches", () => {
+    write({ ...valid, importers: { ...valid.importers, ".": { dependencies: { "@scope/widget": { version: "2.0.0" } } } } });
+    expect(run().status).toBe(1);
+  });
+
   it("rejects a workspace package missing from the release lock", () => {
     write({ ...valid, packages: { ...valid.packages, "extra@1.0.0": { resolution: { integrity: sha512 } } },
       snapshots: { ...valid.snapshots, "extra@1.0.0": {} } });

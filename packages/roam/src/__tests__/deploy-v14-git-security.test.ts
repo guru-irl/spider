@@ -7,7 +7,11 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { expect, it, onTestFinished, vi } from "vitest";
 // @ts-expect-error The release script is an untyped JavaScript module.
-import { buildV14Core, buildV14Sync } from "../../../../scripts/release/build-v14-sync.mjs";
+import { buildV14Helper } from "../../../../scripts/release/build-v14-sync.mjs";
+
+async function buildFixture(source: string, out: string, revision: string) {
+  return (await buildV14Helper(source, out, revision)).sha256;
+}
 
 function git(source: string, ...args: string[]) {
   return execFileSync("git", ["-C", source, ...args], { encoding: "utf8", env: {
@@ -66,12 +70,12 @@ function fixture(kind: "normal" | "raw" | "workspace" | "dynamic" | "external" =
   return { dir, source, out, revision, config: join(source, ".git/config") };
 }
 
-it("produces a reproducible neutral core without embedding this machine's Node pin", async () => {
+it("produces a reproducible neutral helper without embedding this machine's Node pin", async () => {
   const { dir, source, revision } = fixture("dynamic");
   const first = join(dir, "neutral-a.mjs"), second = join(dir, "neutral-b.mjs");
   rmSync(join(dir, "v14-fleet-pins.json"));
-  const a = await buildV14Core(source, first, revision);
-  const b = await buildV14Core(source, second, revision);
+  const a = await buildV14Helper(source, first, revision);
+  const b = await buildV14Helper(source, second, revision);
   expect(a).toEqual(b);
   expect(a.sha256).toMatch(/^[a-f0-9]{64}$/);
   expect(a.treeSha256).toMatch(/^[a-f0-9]{64}$/);
@@ -82,56 +86,57 @@ it("produces a reproducible neutral core without embedding this machine's Node p
   expect(bytes.toString()).not.toContain(process.execPath);
   expect(bytes.toString()).not.toContain(createHash("sha256").update(readFileSync(process.execPath)).digest("hex"));
   expect(existsSync(`${first}.closure`)).toBe(false);
-  const inert = await import(pathToFileURL(first).href);
-  expect(typeof inert.v14NeutralCore).toBe("string");
+  // Import behavior is under test: the generated entry must not expose unqualified operations.
+  const entry = await import(pathToFileURL(first).href);
+  expect(Object.keys(entry)).toEqual(["loadV14Helper"]);
 });
 
 it("rejects a changed source tree when producing a neutral core", async () => {
   const { dir, source, revision } = fixture();
   appendFileSync(join(source, "packages/db-core/src/index.ts"), "// changed\n");
   const out = join(dir, "neutral.mjs");
-  await expect(buildV14Core(source, out, revision)).rejects.toThrow("source-tree-mismatch");
+  await expect(buildV14Helper(source, out, revision)).rejects.toThrow("source-tree-mismatch");
   expect(existsSync(out)).toBe(false);
 });
 
 it("accepts a clean pinned synthetic checkout", async () => {
   const { dir, source, out, revision } = fixture();
-  expect(await buildV14Sync(source, out, revision)).toMatch(/^[a-f0-9]{64}$/);
+  expect(await buildFixture(source, out, revision)).toMatch(/^[a-f0-9]{64}$/);
   expect(readdirSync(dir).filter(name => name.startsWith(".v14-source-"))).toEqual([]);
 });
 
 it("builds a clean checkout with a configured Git abbreviation", async () => {
   const { source, out, revision, config } = fixture();
   appendFileSync(config, "\n[core]\n abbrev = 9\n");
-  expect(await buildV14Sync(source, out, revision)).toMatch(/^[a-f0-9]{64}$/);
+  expect(await buildFixture(source, out, revision)).toMatch(/^[a-f0-9]{64}$/);
 });
 
 it("builds a source tree containing an inlined dynamic import", async () => {
   const { source, out, revision } = fixture("dynamic");
-  expect(await buildV14Sync(source, out, revision)).toMatch(/^[a-f0-9]{64}$/);
+  expect(await buildFixture(source, out, revision)).toMatch(/^[a-f0-9]{64}$/);
 });
 
 it("does not publish an unresolved external named like the entry chunk", async () => {
   const { source, out, revision } = fixture("external");
-  await expect(buildV14Sync(source, out, revision)).rejects.toThrow();
+  await expect(buildFixture(source, out, revision)).rejects.toThrow();
   expect(existsSync(out)).toBe(false);
 });
 
 it("accepts raw imports whose content matches the pinned tree", async () => {
   const { source, out, revision } = fixture("raw");
-  expect(await buildV14Sync(source, out, revision)).toMatch(/^[a-f0-9]{64}$/);
+  expect(await buildFixture(source, out, revision)).toMatch(/^[a-f0-9]{64}$/);
 });
 
 it("accepts an ordinary remote URL", async () => {
   const { source, out, revision, config } = fixture();
   appendFileSync(config, '\n[remote "origin"]\n url = https://example.invalid/repo.git\n');
-  expect(await buildV14Sync(source, out, revision)).toMatch(/^[a-f0-9]{64}$/);
+  expect(await buildFixture(source, out, revision)).toMatch(/^[a-f0-9]{64}$/);
 });
 
 it("refuses a remote URL that names an external helper", async () => {
   const { source, out, revision, config } = fixture();
   appendFileSync(config, '\n[remote "origin"]\n url = ext::sh -c false\n');
-  await expect(buildV14Sync(source, out, revision)).rejects.toThrow("unsafe-git-config");
+  await expect(buildFixture(source, out, revision)).rejects.toThrow("unsafe-git-config");
   expect(existsSync(out)).toBe(false);
 });
 
@@ -140,7 +145,7 @@ it("refuses a configured filesystem monitor without running it", async () => {
   const marker = join(dir, "monitor-ran"), script = join(dir, "monitor.sh");
   writeFileSync(script, `#!/bin/sh\ntouch '${marker}'\nexit 0\n`); chmodSync(script, 0o700);
   appendFileSync(config, `\n[core]\n fsmonitor = ${script}\n`);
-  const error = await buildV14Sync(source, out, revision).then(() => null, (error: unknown) => error);
+  const error = await buildFixture(source, out, revision).then(() => null, (error: unknown) => error);
   expect(existsSync(marker)).toBe(false);
   expect(error).toMatchObject({ message: "unsafe-git-config" });
   expect(existsSync(out)).toBe(false);
@@ -149,7 +154,7 @@ it("refuses a configured filesystem monitor without running it", async () => {
 it("refuses a configured hooks path", async () => {
   const { dir, source, out, revision, config } = fixture();
   appendFileSync(config, `\n[core]\n hooksPath = ${dir}/hooks\n`);
-  await expect(buildV14Sync(source, out, revision)).rejects.toThrow("unsafe-git-config");
+  await expect(buildFixture(source, out, revision)).rejects.toThrow("unsafe-git-config");
   expect(existsSync(out)).toBe(false);
 });
 
@@ -161,7 +166,7 @@ it("refuses a configured filter without running its clean command", async () => 
   const tracked = join(source, "packages/db-core/src/index.ts");
   writeFileSync(tracked, readFileSync(tracked));
   appendFileSync(config, `\n[filter "fixture"]\n clean = ${script}\n`);
-  const error = await buildV14Sync(source, out, revision).then(() => null, (error: unknown) => error);
+  const error = await buildFixture(source, out, revision).then(() => null, (error: unknown) => error);
   expect(existsSync(marker)).toBe(false);
   expect(error).toMatchObject({ message: "unsafe-git-config" });
   expect(existsSync(out)).toBe(false);
@@ -175,7 +180,7 @@ it.each([
   const file = "packages/db-core/src/index.ts";
   git(source, "update-index", flag, file);
   writeFileSync(join(source, file), "export const SCHEMA_VERSION = 15;\n");
-  await expect(buildV14Sync(source, out, revision)).rejects.toThrow("source-index-mismatch");
+  await expect(buildFixture(source, out, revision)).rejects.toThrow("source-index-mismatch");
   expect(existsSync(out)).toBe(false);
 });
 
@@ -192,7 +197,7 @@ it.each([
 ])("refuses checkout-local %s configuration", async (_label, contents) => {
   const { source, out, revision, config } = fixture();
   appendFileSync(config, `\n${contents}`);
-  await expect(buildV14Sync(source, out, revision)).rejects.toThrow("unsafe-git-config");
+  await expect(buildFixture(source, out, revision)).rejects.toThrow("unsafe-git-config");
   expect(existsSync(out)).toBe(false);
 });
 
@@ -200,7 +205,7 @@ it("refuses a hidden modification to a resolution manifest", async () => {
   const { source, out, revision } = fixture();
   git(source, "update-index", "--assume-unchanged", "package.json");
   writeFileSync(join(source, "package.json"), '{"type":"commonjs"}\n');
-  await expect(buildV14Sync(source, out, revision)).rejects.toThrow("source-index-mismatch");
+  await expect(buildFixture(source, out, revision)).rejects.toThrow("source-index-mismatch");
   expect(existsSync(out)).toBe(false);
 });
 
@@ -215,13 +220,13 @@ it("checks file bytes even when Git reports a clean unflagged index", async () =
   utimesSync(file, old, old);
   expect(git(source, "ls-files", "-v", name)).toBe(`H ${name}`);
   expect(git(source, "status", "--porcelain", "--untracked-files=no")).toBe("");
-  await expect(buildV14Sync(source, out, revision)).rejects.toThrow("source-tree-mismatch");
+  await expect(buildFixture(source, out, revision)).rejects.toThrow("source-tree-mismatch");
   expect(existsSync(out)).toBe(false);
 });
 
 it("accepts a pinned workspace package manifest", async () => {
   const { source, out, revision } = fixture("workspace");
-  expect(await buildV14Sync(source, out, revision)).toMatch(/^[a-f0-9]{64}$/);
+  expect(await buildFixture(source, out, revision)).toMatch(/^[a-f0-9]{64}$/);
 });
 
 it("does not consume a transient workspace manifest change", async () => {
@@ -241,8 +246,7 @@ it("does not consume a transient workspace manifest change", async () => {
   }) as typeof nodeFs.realpathSync);
   onTestFinished(() => { spy.mockRestore(); writeFileSync(manifest, safe); syncBuiltinESMExports(); });
   syncBuiltinESMExports();
-  await buildV14Sync(source, out, revision);
-  const pins = JSON.parse(readFileSync(`${out}.pins.json`, "utf8"));
+  const pins = await buildV14Helper(source, out, revision);
   expect(changed).toBe(true);
   expect(restored).toBe(true);
   expect(pins.inputs.map((input: { file: string }) => input.file)).not.toContain("packages/db-core/src/alternate.ts");
@@ -254,7 +258,7 @@ it("refuses an untracked nested manifest that redirects a workspace import", asy
   mkdirSync(fake, { recursive: true });
   writeFileSync(join(fake, "package.json"), '{"name":"@spider/db-core","exports":"./index.ts"}\n');
   symlinkSync(join(source, "packages/db-core/src/alternate.ts"), join(fake, "index.ts"));
-  await expect(buildV14Sync(source, out, revision)).rejects.toThrow("v14-workspace-resolution-mismatch");
+  await expect(buildFixture(source, out, revision)).rejects.toThrow("v14-workspace-resolution-mismatch");
   expect(existsSync(out)).toBe(false);
   expect(readdirSync(dir).filter(name => name.startsWith(".v14-source-"))).toEqual([]);
 });
@@ -262,7 +266,7 @@ it("refuses an untracked nested manifest that redirects a workspace import", asy
 it("refuses an untracked package manifest beside pinned sources", async () => {
   const { source, out, revision } = fixture();
   writeFileSync(join(source, "packages/roam/src/relocate/package.json"), '{"type":"commonjs"}\n');
-  await expect(buildV14Sync(source, out, revision)).rejects.toThrow("untracked-v14-manifest");
+  await expect(buildFixture(source, out, revision)).rejects.toThrow("untracked-v14-manifest");
   expect(existsSync(out)).toBe(false);
 });
 
@@ -270,7 +274,7 @@ it("accepts a clean linked worktree", async () => {
   const { dir, source, out, revision } = fixture();
   const linked = join(dir, "linked");
   git(source, "worktree", "add", "--detach", linked, revision);
-  expect(await buildV14Sync(linked, out, revision)).toMatch(/^[a-f0-9]{64}$/);
+  expect(await buildFixture(linked, out, revision)).toMatch(/^[a-f0-9]{64}$/);
 });
 
 it("refuses executable settings in a linked worktree config", async () => {
@@ -280,7 +284,7 @@ it("refuses executable settings in a linked worktree config", async () => {
   git(source, "worktree", "add", "--detach", linked, revision);
   const gitdir = readFileSync(join(linked, ".git"), "utf8").trim().slice("gitdir: ".length);
   writeFileSync(join(gitdir, "config.worktree"), "[core]\n hooksPath = /nonexistent\n");
-  await expect(buildV14Sync(linked, out, revision)).rejects.toThrow("unsafe-git-config");
+  await expect(buildFixture(linked, out, revision)).rejects.toThrow("unsafe-git-config");
   expect(existsSync(out)).toBe(false);
 });
 
@@ -293,14 +297,14 @@ it("does not inherit ambient Git command settings", async () => {
   vi.stubEnv("GIT_CONFIG_KEY_0", "core.fsmonitor");
   vi.stubEnv("GIT_CONFIG_VALUE_0", script);
   vi.stubEnv("GIT_DIR", "/nonexistent");
-  expect(await buildV14Sync(source, out, revision)).toMatch(/^[a-f0-9]{64}$/);
+  expect(await buildFixture(source, out, revision)).toMatch(/^[a-f0-9]{64}$/);
   expect(existsSync(marker)).toBe(false);
 });
 
 it.each(["--assume-unchanged", "--skip-worktree"])("refuses %s even on an unchanged file", async flag => {
   const { source, out, revision } = fixture();
   git(source, "update-index", flag, "package.json");
-  await expect(buildV14Sync(source, out, revision)).rejects.toThrow("source-index-mismatch");
+  await expect(buildFixture(source, out, revision)).rejects.toThrow("source-index-mismatch");
   expect(existsSync(out)).toBe(false);
 });
 
@@ -310,6 +314,6 @@ it("refuses a staged change even if the working file is restored", async () => {
   writeFileSync(file, '{"type":"commonjs"}\n');
   git(source, "add", "package.json");
   writeFileSync(file, original);
-  await expect(buildV14Sync(source, out, revision)).rejects.toThrow("source-index-mismatch");
+  await expect(buildFixture(source, out, revision)).rejects.toThrow("source-index-mismatch");
   expect(existsSync(out)).toBe(false);
 });

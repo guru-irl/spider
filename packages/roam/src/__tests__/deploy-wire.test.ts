@@ -248,3 +248,16 @@ test('restricted services bind a fresh probe to one ready root and reject a part
   expect(()=>parseTrialResponse('services',encode({...hold,reason:'opaque'}))).toThrow();
   expect(()=>parseTrialResponse('activate',encode(hold))).toThrow();
 });
+
+test('a ledger readback asks for an independent sample, never a supplied schema or holder list',()=>{
+  const nonce='00000000-0000-4000-8000-000000000009',head='1'.repeat(64),kind='ledger';
+  const data={kind,nonce,head};
+  const bytes=(v:unknown)=>Buffer.from(canonicalJson(v));
+  expect(parseTrialInput('refresh',bytes(data))).toEqual(data);
+  for(const bad of [{...data,schema:15},{...data,holders:[]},{...data,nonce:head}])
+    expect(()=>parseTrialInput('refresh',bytes(bad))).toThrow('invalid-input');
+  const pin={machine:nonce,ref:{from:{run:nonce,action:head,slot:`observe-${nonce.replaceAll('-','')}`},
+    artifact:{name:'ledger.json',sha256:head,bytes:1}}};
+  expect(parseTrialResponse('refresh',bytes({kind,pin}))).toEqual({kind,pin});
+  expect(()=>parseTrialResponse('refresh',bytes({kind,pin,healthy:true}))).toThrow('invalid-input');
+});

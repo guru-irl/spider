@@ -1,3 +1,5 @@
+import {pathToFileURL} from 'node:url';
+import {runLocalDoctor} from './local-diagnostics';
 import {restrictedResume,restrictedService} from './deploy-restricted-service';
 import {retainPublication} from './deploy-publication-inputs';
 import {recloseAdmission} from './deploy-admission';
@@ -19,7 +21,7 @@ import {parseInstallActionInputs} from './deploy-install';
 import {readPublishedRecord} from './deploy-publication-record';
 import {join} from 'node:path';
 import type {SiteReadiness} from './deploy-preflight';
-import {observeConversion} from './deploy-ledger-observe';
+import {observeConversion,readConvertedStores} from './deploy-ledger-observe';
 import {sitePreparation} from './deploy-site-preparation';
 import {noChangeHandler} from './deploy-site-no-change';
 import {dirname} from 'node:path';
@@ -175,6 +177,19 @@ async function refresh(ctx:Awaited<ReturnType<typeof physicalTrialGrant>>,worker
     return {kind:input.kind,pin:publishSitePin(site,at,'pause-settlement.json',encode(proof))};
   }
   if(input.kind==='readiness')return {kind:'readiness',pin:publishSitePin(site,at,'readiness.json',encode(await readinessForHead({...record,site},legacy.readiness,bindings.publishedReadiness?.bind(bindings) ?? publishedReadiness)))};
+  if(input.kind==='ledger'){
+    const ready=state.roots.find(r=>r.intent.step==='ready' && !r.result);
+    requireSite(ready && state.applyIntent,'ledger-root');
+    await restrictedService(record,site,ready.intent.action,'verify');
+    const stores=await readConvertedStores(record),source=successorSource(record);
+    const pins=publicationPins(site,source.stage,source.approval,source.manifest,source.platforms,source.facts,source.facts.publication!.piVersion);
+    const result=await runLocalDoctor({root:site.root,bundleUrl:pathToFileURL(join(pins.installed.installedRoot,'dist/extension.js')),loginShell:false});
+    requireSite(result.enabled,'ledger-disabled');
+    await restrictedService(record,site,ready.intent.action,'verify');
+    const readback={...stores,doctor:result.diagnostics.map(({severity})=>({severity}))};
+    const data={version:1,run,specSha256:state.specSha256,revision:state.revision,nonce:input.nonce,plan:state.applyIntent.plan,readback};
+    return {kind:'ledger',pin:publishSitePin(site,at,'ledger.json',encode(data))};
+  }
   if(input.kind==='conversion') {
     const result=await observeConversion(record,grant.io.preparation,at,input.nonce);
     return {kind:'conversion',pin:publishSitePin(site,at,'conversion.json',encode(result))};

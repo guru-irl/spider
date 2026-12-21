@@ -251,7 +251,7 @@ export type TrialInputs={
   services:{head:Digest;root:Digest;operation:'start'|'verify';nonce:string};
   contain:{head:Digest;root:Digest;nonce:string};
   deliver:{head:TrialHead;approved:string;log:string};
-  refresh:{head:Digest} & ({kind:'permit';pin:TrialPin}|{kind:'cold'|'interrupted-pause';action:Digest;nonce:string}|{kind:'readiness';nonce:string}|{kind:'conversion';nonce:string}|{kind:'backup'|'handler'|'cohort'|'sync-status';source:TrialPin;nonce:string});
+  refresh:{head:Digest} & ({kind:'permit';pin:TrialPin}|{kind:'cold'|'interrupted-pause';action:Digest;nonce:string}|{kind:'readiness';nonce:string}|{kind:'conversion';nonce:string}|{kind:'ledger';nonce:string}|{kind:'backup'|'handler'|'cohort'|'sync-status';source:TrialPin;nonce:string});
   revoke:{head:Digest;unchanged?:Digest};
   roster:{head:Digest};
   settle:{head:Digest;root:Digest};
@@ -264,7 +264,7 @@ export type TrialOutputs={
   services:TrialInputs['services'] & {run:string;machine:MachineId;generation:number;start:import('./deploy-manager-transition').RestrictedStart};
   contain:TrialInputs['contain'] & {run:string;machine:MachineId;generation:number};
   deliver:{head:Digest};
-  refresh:{kind:'cold-hold';reason:'herdr-core-restarted'|'terminal-drift'}|{kind:'permit'|'readiness'|'backup'|'conversion'|'handler'|'cohort'|'sync-status'|'interrupted-pause';pin:TrialPin}|{kind:'cold';pin:TrialPin;observation:TrialRef;expiresAt:number};
+  refresh:{kind:'cold-hold';reason:'herdr-core-restarted'|'terminal-drift'}|{kind:'permit'|'readiness'|'backup'|'conversion'|'ledger'|'handler'|'cohort'|'sync-status'|'interrupted-pause';pin:TrialPin}|{kind:'cold';pin:TrialPin;observation:TrialRef;expiresAt:number};
   revoke:{revoked:true};
   roster:{sessions:readonly Session[]};
   settle:{pending:number;syncRevoked:boolean;launchesRevoked:boolean};
@@ -308,7 +308,7 @@ export function parseTrialInput<V extends TrialVerb>(verb:V,bytes:Buffer):TrialI
     case 'deliver':check(shape(v,'head approved log') && isTrialHead(v.head) && typeof v.approved==='string' && Buffer.byteLength(v.approved)<=trialLimit &&
       typeof v.log==='string' && Buffer.byteLength(v.log)<=8*trialLimit);break;
     case 'refresh':check(shape(v,'head kind pin') && v.kind==='permit' && trialPin(v.pin) ||
-      shape(v,'head kind nonce') && (v.kind==='readiness'||v.kind==='conversion') && isMachineId(v.nonce) ||
+      shape(v,'head kind nonce') && (v.kind==='readiness'||v.kind==='conversion'||v.kind==='ledger') && isMachineId(v.nonce) ||
       shape(v,'head kind action nonce') && (v.kind==='cold'||v.kind==='interrupted-pause') && digest(v.action) && isMachineId(v.nonce) ||
       shape(v,'head kind source nonce') && (v.kind==='backup'||v.kind==='handler'||v.kind==='cohort'||v.kind==='sync-status') && trialPin(v.source) && isMachineId(v.nonce));break;
     case 'revoke':check(shape(v,'head','unchanged') && (!Object.hasOwn(v,'unchanged') || digest(v.unchanged)));break;
@@ -337,7 +337,7 @@ export function parseTrialResponse<V extends TrialVerb>(verb:V,bytes:Buffer):Tri
   switch(verb) {
     case 'deliver':check(shape(v,'head') && digest(v.head));break;
     case 'refresh':check(shape(v,'kind reason') && v.kind==='cold-hold' && (v.reason==='herdr-core-restarted'||v.reason==='terminal-drift') ||
-      shape(v,'kind pin') && (v.kind==='permit'||v.kind==='backup'||v.kind==='readiness'||v.kind==='conversion'||v.kind==='handler'||v.kind==='cohort'||v.kind==='sync-status'||v.kind==='interrupted-pause') && trialPin(v.pin) ||
+      shape(v,'kind pin') && (v.kind==='permit'||v.kind==='backup'||v.kind==='readiness'||v.kind==='conversion'||v.kind==='ledger'||v.kind==='handler'||v.kind==='cohort'||v.kind==='sync-status'||v.kind==='interrupted-pause') && trialPin(v.pin) ||
       shape(v,'kind pin observation expiresAt') && v.kind==='cold' && trialPin(v.pin) && trialRef(v.observation) && uint(v.expiresAt));break;
     case 'revoke':check(shape(v,'revoked') && v.revoked===true);break;
     case 'roster':check(shape(v,'sessions') && Array.isArray(v.sessions) && v.sessions.length<=1024 && v.sessions.every(s=>!!parseSession(s)));break;

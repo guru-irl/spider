@@ -1,3 +1,4 @@
+import {readConvertedStores} from '../deploy-ledger-observe';
 import {spawnSync} from 'node:child_process';
 import {syncClaim} from '../deploy-sync-process';
 import {spentApproval} from '../deploy-spent';
@@ -229,6 +230,18 @@ async function exercisePrepared(setup:Setup,disk:ConversionDisks,fault?:ScanFaul
   });
   vi.spyOn(channels,'hubChannel').mockImplementation((_,spec)=>{
     const refresh:channels.HubChannel['refresh']=async(machine,request,revision)=>{
+      if(request.kind==='ledger'){
+        const state=await record.read();
+        expect(state.revision).toBe(revision);expect(writes).toEqual(order);
+        const site=disk.sites[machine];
+        const result=await readConvertedStores({site,state,scope,current:()=>record.read()});
+        const unit=units.find(u=>u.machine===machine)!;
+        expect(result.files).toEqual([{id:unit.id.slice(5),schema:15,generation:result.generation}]);
+        expect(result.localUpgradeHolds).toBe(0);
+        events.push(`readback:${machine}`);
+        const row={version:1,run,specSha256:state.specSha256,revision,nonce:request.nonce,plan:plan.confirm,readback:{...result,doctor:[]}};
+        return {kind:'ledger',pin:pin(machine,hash(request),'ledger.json',row,channels.slot(request.nonce))};
+      }
       if(request.kind==='cold'){
         const state=await record.read(),location=channels.slot(request.nonce),at=Date.now(),expiresAt=at+120000;
         expect(state.firstApply).toBeNull();expect(state.revision).toBe(revision);
@@ -358,20 +371,16 @@ async function exercisePrepared(setup:Setup,disk:ConversionDisks,fault?:ScanFaul
     events.push(`${q.step}:${q.target}`);
     return {kind:'success',action:q.action,target:q.target,step:q.step,...(q.session?{session:q.session}:{}),digest:sha} as records.FleetEvent;
   });
-  const ready:Omit<ReadyPorts,'confirmed'|'requireCommitted'|'activateLoaders'|'activated'|'resumeServices'|'verifyRestrictedServices'>={
+  const ready:Omit<ReadyPorts,'readSite'|'confirmed'|'requireCommitted'|'activateLoaders'|'activated'|'resumeServices'|'verifyRestrictedServices'>={
     async installed(){return machines.map(m=>({machine:m,ref:receipt}));},
     async verifyCohortInstall(){events.push('publication');},
     async cold(_,machine){return quiet(await record.read(),machine,receipt.artifact);},
     async health(){events.push('healthy');},async awaitSync(){events.push('sync');},
-    async readSite(_,machine,expected){
-      expect(writes).toEqual(order);expect(expected.manifest).toBe(plan.confirm);
+    async withHub(_,expected,verify){
+      expect(expected.manifest).toBe(plan.confirm);
       expect(expected.plan.holders.map(h=>h.machine).sort()).toEqual([...machines].sort());
-      const unit=units.find(u=>u.machine===machine)!;
-      const id=unit.id.slice('unit:'.length);
-      expect(expected.sites.find(s=>s.machine===machine)).toEqual({machine,files:[id]});
-      return {machine,generation:expected.generation,files:[{id,schema:15,generation:expected.generation}],reader:{minSchema:15,maxSchema:15},doctor:[],localUpgradeHolds:0};
-    },
-    async withHub(_,expected,verify){verify({snapshot:fn=>fn(),upgradePlan:()=>expected.plan,generation:()=>expected.generation,assertReleased:unused,
+      expect(events.filter(e=>e.startsWith('readback:'))).toHaveLength(8);
+      verify({snapshot:fn=>fn(),upgradePlan:()=>expected.plan,generation:()=>expected.generation,assertReleased:unused,
       readAck:(storeKey,machineId)=>{
         const {instance,stream}=expected.plan.holders.find(h=>h.machine===machineId && h.key===storeKey)!;
         return {receiver:{kind:'present',instance,store:{machineId,storeKey,stream}},manifest:expected.manifest,generation:expected.generation,entries:[],cuts:[]};

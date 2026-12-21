@@ -223,11 +223,11 @@ export async function grantLaunch(root: string, input: LaunchPermit, secretSha25
     await writePrivateJson(file, { permit, secretSha256 }, async (source, target) => { await link(source, target); await unlink(source); });
   });
 }
-export function readBoundLaunch(root: string, action: string): BoundLaunch | null {
+export function readBoundLaunch(root: string, action: string, purpose:"launch"|"final"="launch"): BoundLaunch | null {
   try {
     if (!digest.test(action) || readPause(root) !== null) return null;
     const s = state(root), generation = readPauseGeneration(root);
-    if (!s || s.mode !== 'roster' || generation === null || s.generation !== generation) return null;
+    if (!s || (s.mode !== 'roster' && !(purpose==='final' && s.mode==='normal')) || generation === null || s.generation !== generation) return null;
     const dirs = checkedPermitDirs(root), value = readPrivate(join(dirs.bound, action + '.json'));
     if (value === undefined) return null;
     const bound = parseBound(value);
@@ -319,9 +319,11 @@ export async function bindLaunch(root: string, session: string, credential: stri
     const supplied = createHash('sha256').update(Buffer.from(token, 'hex')).digest();
     if (!timingSafeEqual(supplied, Buffer.from(consumed.tokenSha256, 'hex'))) return null;
     const bound = parseBound({ ...consumed, pid: identity.pid, birth: identity.birth, session });
-    await writePrivateJson(file, bound);
-    await rename(file, target);
+    // Publish the binding before removing the spent claim. If interrupted,
+    // both records remain parseable and the bound record prevents reuse.
+    await writePrivateJson(target, bound);
     await syncStateDirectory(dirs.bound);
+    await unlink(file);
     await syncStateDirectory(dirs.consumed);
     return bound;
   });

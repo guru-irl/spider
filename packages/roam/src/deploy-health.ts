@@ -320,7 +320,7 @@ function readLaunch(site:Site,proof:RestartEvidence):LaunchEvidence {
   return value;
 }
 
-export async function checkAdoption(site: Site, saved: Session, build: string, restart?: RestartEvidence): Promise<Check> {
+export async function checkAdoption(site: Site, saved: Session, build: string, restart?: RestartEvidence, purpose:"launch"|"final"="launch"): Promise<Check> {
   try {
     const row = parseSession(saved), original = row.home.owner;
     if (!row.placement) return fail('placement-unverified');
@@ -348,7 +348,7 @@ export async function checkAdoption(site: Site, saved: Session, build: string, r
         home.owner?.pid !== process.pid || home.owner.birth !== process.birth || launch.terminal.new !== terminal.id ||
         launch.bound.pid !== process.pid || launch.bound.birth !== process.birth || launch.bound.boot !== snapshot.boot) return fail("owner-drift");
     if (row.placement && !isDeepStrictEqual(terminal.placement,row.placement)) return fail('placement-mismatch');
-    const bound = readBoundLaunch(site.root, launch.action);
+    const bound = readBoundLaunch(site.root, launch.action,purpose);
     if (!bound || bound.pid !== process.pid || bound.birth !== process.birth || bound.session !== row.home.sessionId ||
         bound.permit.session !== row.home.sessionId || bound.permit.run !== restart.run || bound.permit.action !== launch.action ||
         bound.permit.generation !== restart.generation) return fail("owner-drift");

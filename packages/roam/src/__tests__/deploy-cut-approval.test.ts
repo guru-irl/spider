@@ -1,3 +1,4 @@
+import {requireConsumedApply} from "../deploy-approve";
 import {helperPins} from './deploy-helper-fixture';
 import { createHash } from "node:crypto";
 import fs from "node:fs";
@@ -285,4 +286,34 @@ test("disposable approval binds normalized prefixes and disclosed counts",({onTe
   for (const prefixes of [["relative"],["/"],["/a/../b"],["/b","/a"],["/a","/a"],[]]) expect(()=>approve(prefixes)).toThrow();
   expect(()=>approve(["/a"],{...counts,disposable:1})).toThrow();
   expect(()=>approve(["/a"],{...counts,content:{...counts.content,todos:0}})).toThrow();
+});
+
+test("apply admission reopens the spent approval, binding, claim and retained cut at the intent time",async ({onTestFinished})=>{
+  const root=setup(onTestFinished),f=fixture(root,"migration"),{a}=f,base=join(root,"roam/deploy");
+  const cutPin=await bindCut(root,a,f.scope,window,"apply",f.ports),cut=await readCut(root,a,cutPin);
+  const spec={run:a.attempt,cutPin,cut,archiveSha256:a.archiveSha256,releaseSha256:cut.release,hub:a.hub};
+  const migration={scopeSha256:cut.scope,contextSha256:hash(context),environment:cut.environment,window,mode:cut.mode};
+  const data={version:1,approval:a,operation:"migration",migration,decision:null,releaseSha256:cut.release,cohort:machines.map(m=>m.id)};
+  for(const d of ["approval-attempts","approval-bindings",`runs/${a.attempt}`])mkdirSync(join(base,d),{mode:0o700,recursive:true});
+  await retainCut(root,a,cutPin,a.attempt);
+  const binding=join(base,"approval-bindings",`${a.attempt}.json`),used=join(base,"approval-attempts",`${a.attempt}.json`);
+  const save=(file:string,v:unknown)=>writeFileSync(file,canonicalJson(v),{mode:0o600});
+  const check=(at=150)=>requireConsumedApply(root,a,spec,at);
+  save(binding,data);
+  await expect(check()).rejects.toThrow("apply-approval-unverified");
+  save(used,{version:1,attempt:a.attempt,archiveSha256:a.archiveSha256});
+  await expect(check()).resolves.toBeUndefined();
+  for(const at of [99,200])await expect(check(at)).rejects.toThrow("approval-window");
+  for(const change of [{contextSha256:h('b')},{scopeSha256:h('b')},{environment:'live'},{window:{start:100,end:250}}]){
+    save(binding,{...data,migration:{...migration,...change}});
+    await expect(check()).rejects.toThrow("apply-approval-unverified");
+  }
+  save(binding,data);
+  await expect(requireConsumedApply(root,a,{...spec,run:id(98)},150)).rejects.toThrow();
+  await expect(requireConsumedApply(root,a,{...spec,releaseSha256:h('d')},150)).rejects.toThrow();
+  await expect(check()).resolves.toBeUndefined();
+  const retained=join(base,"runs",a.attempt,"cut.json"),original=readFileSync(retained);
+  save(retained,{cut});await expect(check()).rejects.toThrow();writeFileSync(retained,original);
+  await expect(check()).resolves.toBeUndefined();
+  save(join(base,"cuts",`${a.attempt}.json`),{cut});await expect(check()).rejects.toThrow();
 });

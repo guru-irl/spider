@@ -156,6 +156,10 @@ it("stale build or a different live selection refuses before maintenance", () =>
     {...evidence,census:{...evidence.census,owners:[{...evidence.census.owners[0],selection:{provider:"fixture",model:"other",thinking:"high" as const}}]}},
     {...evidence,census:{...evidence.census,unknown:1}},
   ]) expect(() => assertLegacyBuildEvidence(bad)).toThrow();
+  writeFileSync(file,JSON.stringify(rows[0])+"\n",{mode:0o600});
+  expect(()=>assertLegacyBuildEvidence(evidence)).toThrow();
+  const live={...evidence.census.owners[0],selection:{provider:"fixture",model:"router",thinking:"high" as const}};
+  expect(()=>assertLegacyBuildEvidence({...evidence,census:{...evidence.census,owners:[live]}})).not.toThrow();
 });
 
 it("orders mixed-case evidence paths as the canonical inspector does", () => {

@@ -17,7 +17,8 @@ const session = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
 const supervisor = 'spider-roam-supervisor-v0.service';
 const terminals = { t1: 't2' };
 
-async function fixture(options: { running?: boolean; cold?: boolean; shell?: boolean; mac?: boolean; disabled?:boolean;leave?:boolean;linuxEnabled?:boolean } = {}) {
+import { hubServiceLabel } from '../launchd';
+async function fixture(options: { armed?:boolean; running?: boolean; cold?: boolean; shell?: boolean; mac?: boolean; disabled?:boolean;leave?:boolean;linuxEnabled?:boolean } = {}) {
   const root = mkdtempSync(join(dirname(scratchDbPath('ledger-restarts')), 'ledger-'));
   onTestFinished(() => rmSync(root, { recursive: true, force: true }));
   mkdirSync(join(root, 'roam'), { mode: 0o700 });
@@ -31,9 +32,9 @@ async function fixture(options: { running?: boolean; cold?: boolean; shell?: boo
   const route: PinnedCoreRoute = { socket: join(root, 'core.sock'), coreId: 'first' };
   const state = { keep: !options.cold, login: !!options.linuxEnabled || !!options.mac && !options.disabled, stuck:false, orphan:false, lostAfter:'', birth:'22', pid:22, queued: false, shell: !!options.shell, crash: false,
     active: !!options.running, core: 'first', boot: 'boot', lost: false, replacement: false, authorized: true,
-    coverage: true, dispatched: false, retry: false, resume: false, cron: false, missing: false, job: '', ignored: false, extra: false, extraCron: false, targetJob: '', timerActive: false };
+    coverage: true, dispatched: false, retry: false, resume: false, cron: false, missing: false, job: '', ignored: false, extra: false, extraCron: false, targetJob: '', finished:false, armed:!!options.armed, timerActive: !!options.armed };
   const changes: string[] = [];
-  const hub = 'com.spider.roam.hub-v0';
+  const hub = hubServiceLabel(root,'v0');
   const path = join(root, options.mac ? `${hub}.plist` : supervisor);
   const text = options.mac ? `<key>Label</key><string>${hub}</string><key>RunAtLoad</key><true/><key>KeepAlive</key><true/>` : '[Service]\nRestart=always\n';
   const definition = createHash('sha256').update(text).digest('hex');
@@ -49,7 +50,7 @@ async function fixture(options: { running?: boolean; cold?: boolean; shell?: boo
       if (argv[2] === 'show' && argv[3] !== supervisor) {
         const timer = argv[3] === 'start.timer';
         return reply([`Id=${argv[3]}`, `ActiveState=${timer && state.timerActive ? 'active' : 'inactive'}`,
-          `Job=${timer ? '' : state.targetJob}`, 'UnitFileState=disabled', 'LoadState=loaded', `FragmentPath=${path}`,
+          `Job=${timer ? '' : state.targetJob}`, `UnitFileState=${timer && state.armed ? 'enabled' : 'disabled'}`, 'LoadState=loaded', `FragmentPath=${path}`,
           'DropInPaths=', 'NeedDaemonReload=no', timer ? 'Triggers=start.service' : 'MainPID=0'].join('\n'));
       }
       if (argv[2] === 'show') return reply([`Id=${supervisor}`, `ActiveState=${state.active ? 'active' : 'inactive'}`,
@@ -73,9 +74,9 @@ async function fixture(options: { running?: boolean; cold?: boolean; shell?: boo
       const idle = { definition, queued: false, active: false, persistent: true, enabled: false };
       const triggers: LedgerTrigger[] = [
         { ...idle, channel: 'keep', label: 't1', original, session, enabled: state.keep, authorized: state.authorized,
-          finished: false, holder: state.lost ? null : state.replacement ? { address: 't2', createdAt: 20, pid: 8, birth: 'eight' } : original },
+          finished: state.finished, holder: state.lost ? null : state.replacement ? { address: 't2', createdAt: 20, pid: 8, birth: 'eight' } : original },
         { ...idle, channel: 'shell', label: 'hook', enabled: state.shell },
-        { ...idle, channel: 'timer', label: 'start.timer', target: 'start.service', queued: state.queued },
+        { ...idle, channel: 'timer', label: 'start.timer', target: 'start.service', enabled:state.armed, queued: state.queued },
         { ...idle, channel: 'target', label: 'start.service', active: state.dispatched },
         { ...idle, channel: 'retry', label: 'internal', enabled: state.retry },
         { ...idle, channel: 'resume', label: 'report', enabled: state.resume },
@@ -99,6 +100,7 @@ async function fixture(options: { running?: boolean; cold?: boolean; shell?: boo
     },
     async setTrigger(_frame, trigger, enabled) {
       changes.push(`${trigger.label}:${enabled}`);
+      if(trigger.channel==='timer'){state.timerActive=state.armed=enabled;return;}
       if (trigger.channel !== 'shell') throw Error('wrong trigger');
       state.shell = enabled;
     },
@@ -134,6 +136,18 @@ async function fixture(options: { running?: boolean; cold?: boolean; shell?: boo
   };
   return { root, state, changes, attempt, inhibit, check, restore, file,restoreService,verifyRestored };
 }
+
+it('disarms a waiting enabled timer before checking cold state',async()=>{
+  const f=await fixture({armed:true});
+  expect((await f.inhibit()).check.ok).toBe(true);
+  expect(f.state.timerActive).toBe(false);
+});
+it('accepts a finished disabled terminal without a replacement',async()=>{
+  const f=await fixture({cold:true}),{journal}=await f.inhibit();
+  f.state.lost=true; f.state.finished=true;
+  await setAdmission(f.root,run,'normal');
+  expect((await f.restore(journal,'c',true,{})).ok).toBe(true);
+});
 
 it('login rearms a stopped supervisor', async () => {
   const f = await fixture({ running: true });
@@ -177,7 +191,7 @@ it('requires persistent launchd exclusion even after bootout removes RunAtLoad a
   const f = await fixture({ mac: true, running: true });
   const { check, journal } = await f.inhibit();
   expect(check.ok).toBe(true);
-  expect(f.changes).toEqual(['t1:false', `/bin/launchctl disable gui/${process.getuid!()}/com.spider.roam.hub-v0`, `/bin/launchctl bootout gui/${process.getuid!()}/com.spider.roam.hub-v0`]);
+  expect(f.changes).toEqual(['t1:false', `/bin/launchctl disable gui/${process.getuid!()}/${hubServiceLabel(f.root,'v0')}`, `/bin/launchctl bootout gui/${process.getuid!()}/${hubServiceLabel(f.root,'v0')}`]);
   expect((await f.check(journal)).ok).toBe(true);
   f.state.login = true;
   expect((await f.check(journal, 'd')).ok).toBe(false);
@@ -286,7 +300,7 @@ it('binds the manager receipt to a disabled and stopped hub and refuses missing 
   const f=await fixture({mac:true,running:true});
   expect(f.changes).toEqual([]);
   const {check,journal}=await f.inhibit();expect(check.ok).toBe(true);
-  expect(JSON.parse(readFileSync(f.file('manager-intent.json'),'utf8'))).toMatchObject({id:'com.spider.roam.hub-v0',baseline:'enabled',pid:22,birth:'22'});
+  expect(JSON.parse(readFileSync(f.file('manager-intent.json'),'utf8'))).toMatchObject({id:hubServiceLabel(f.root,'v0'),baseline:'enabled',pid:22,birth:'22'});
   expect(JSON.parse(readFileSync(f.file('manager-receipt.json'),'utf8'))).toMatchObject({enabled:false,running:false});
   expect((await f.check(journal)).ok).toBe(true);
   unlinkSync(f.file('manager-receipt.json'));

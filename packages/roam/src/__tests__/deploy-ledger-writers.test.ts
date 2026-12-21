@@ -328,6 +328,7 @@ it('joins Linux listeners to both socket ends, not a nearby process', () => {
   const server = `u_str LISTEN 0 128 ${endpoint} 50 * 0 users:(("node",pid=30,fd=1))\nu_str ESTAB 0 0 ${endpoint} 51 * 52 users:(("node",pid=30,fd=2))\n`;
   const capture = server + `u_str ESTAB 0 0 * 52 ${endpoint} 51 users:(("pi",pid=10,fd=4))\n`;
   expect(linuxListeners(capture, endpoint)).toEqual([{ pid: 30, path: endpoint, clients: [10] }]);
+  expect(linuxListeners('u_dgr UNCONN 0 0 * 1 * 0\n',endpoint)).toEqual([]);
   expect(linuxListeners(capture, '/absent')).toEqual([]);
   expect(() => linuxListeners(server, endpoint)).toThrow();
 });

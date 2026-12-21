@@ -86,7 +86,8 @@ async function fixture(count=0,abort=false) {
     action:pause.nonce,preflight:'/preflight',authoritySha256:hash('authority'),loadersSha256:hash('loader'),inhibitionSha256:external.artifact.sha256};
   await savePause(root,{phase:'fenced',record,jobs},null); await savePause(root,{phase:'drained',record,jobs},'fenced');
   const install=hash('install'),replacements=store(install,'act','replacements.json',{version:1,run,action:install,replacements:[{
-    kind:'systemd-service',id:job.label,priorSha256:job.definitionSha256,newSha256:expected.definitionSha256}]});
+    kind:'systemd-service',id:job.label,priorSha256:job.definitionSha256,newSha256:expected.definitionSha256},
+    {kind:'systemd-timer',id:'extra.timer',priorSha256:hash('old timer'),newSha256:hash('new timer')}]});
   const successors=sessions.map((s,i)=>{
     const action=hash(`launch${i}`),launch=store(action,'act',`launch-${i}.json`,{run,action,session:s.home.sessionId,argv:Array(9).fill('pi'),cwd:s.cwd,
       selection:{provider:s.provider,model:s.model,thinking:s.thinking},terminal:{prior:s.terminal,new:`n${i}`},bound:{pid:71+i,birth:`new${i}`,boot:'boot'}});

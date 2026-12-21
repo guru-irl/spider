@@ -1113,6 +1113,34 @@ writeFileSync(output, JSON.stringify({ marker, base, head, changes, policy: read
     expect(run({ success: true, testResults: [{ name: '/other.test.ts', assertionResults: result('passed').testResults[0]!.assertionResults }] }).status).not.toBe(0);
   });
 
+  it('prepares the release shrinkwrap before the selected packed deploy cases', () => {
+    const job = workflow('test-files').jobs.herdr!;
+    const prepare = step(job, 'Prepare the deploy release shrinkwrap');
+    const run = step(job, 'Run test files');
+    expect(prepare.if).toBe("contains(inputs.files, 'packages/herdr/e2e/scenarios/roam-deploy-packed.test.ts')");
+    expect(prepare.run).toBe('node scripts/release/shrinkwrap.mjs');
+    expect(job.steps.indexOf(prepare)).toBeGreaterThan(job.steps.indexOf(step(job, 'Install')));
+    expect(job.steps.indexOf(prepare)).toBeLessThan(job.steps.indexOf(run));
+  });
+
+  it('selects each packed refusal scenario separately without claiming qualification', () => {
+    const ids = ['R25-pack', 'R26-trial-refusal', 'R26-fault-refusal', 'R26-apply-refusal', 'R26-resume-refusal'];
+    const config = JSON.parse(readFileSync(resolve('packages/herdr/e2e/controls/ci-stories.json'), 'utf8'));
+    for (const id of ids) {
+      expect(config.stories).not.toContain(id);
+      expect(config.isolated).toContain(id);
+      expect(config.timeouts[id]).toBe(5);
+    }
+    const expression = `import { storyMatrix } from './packages/herdr/e2e/controls/ci-matrix.mjs'; process.stdout.write(JSON.stringify(storyMatrix(${JSON.stringify(ids.join(','))})));`;
+    const result = spawnSync(process.execPath, ['--input-type=module', '-e', expression], { cwd: process.cwd(), encoding: 'utf8' });
+    expect(result.status, result.stderr).toBe(0);
+    const rows = JSON.parse(result.stdout).include as { stories: string; timeout: number }[];
+    expect(rows.map(row => row.stories).sort()).toEqual([...ids].sort());
+    expect(rows.every(row => row.timeout === 5)).toBe(true);
+    const run = step(workflow('test-files').jobs.herdr!, 'Run test files').run!;
+    for (const id of ids) expect(run).toContain(id);
+  });
+
   it('requires the real user manager job in full, PR and selected-file CI', () => {
     const call = './.github/workflows/deploy-manager.yml';
     for (const name of ['ci', 'pr', 'test-files']) expect(workflow(name).jobs['deploy-manager']?.uses).toBe(call);

@@ -152,6 +152,10 @@ jobs:
       - name: Install the pinned Linux core
         run: bash scripts/ci/install-herdr-core.sh
 
+      - name: Prepare the deploy release shrinkwrap
+        if: contains(inputs.files, 'packages/herdr/e2e/scenarios/roam-deploy-packed.test.ts')
+        run: node scripts/release/shrinkwrap.mjs
+
       - name: Run test files
         env:
           FILES: ${{ inputs.files }}
@@ -159,13 +163,25 @@ jobs:
         run: |
           set -f
           herdr_files=()
+          packed=false
           for f in $FILES; do
-            case "$f" in packages/herdr/e2e/*) herdr_files+=("$f") ;; esac
+            case "$f" in
+              packages/herdr/e2e/scenarios/roam-deploy-packed.test.ts) packed=true ;;
+              packages/herdr/e2e/*) herdr_files+=("$f") ;;
+            esac
           done
           status=0
           for ((i = 1; i <= REPEAT; i++)); do
             echo "::group::run $i of $REPEAT"
-            env -u PI_SUBAGENT_CHILD -u PI_SUBAGENT_RUN_ID -u PI_SPIDER_DB_PATH -u PI_SPIDER_SESSION_ID -u SPIDER_HERDR_E2E -u SPIDER_HERDR_APP_TESTS -u SPIDER_HERDR_APP_E2E -u SPIDER_HERDR_E2E_RUN_ROOT -u SPIDER_HERDR_E2E_OPTIONS -u SPIDER_HERDR_REAL_MACHINE -u SPIDER_HERDR_TEST_DISPLAY_UUID -u XDG_RUNTIME_DIR TMPDIR="$PWD/.spider/scratch/tmp" SPIDER_HERDR_E2E_HC="$PWD/.spider/scratch/herdr-ci/hc" node node_modules/vitest/vitest.mjs run --config packages/herdr/e2e/vitest.config.ts --reporter=tree "${herdr_files[@]}" || status=1
+            if (( ${#herdr_files[@]} )); then
+              env -u PI_SUBAGENT_CHILD -u PI_SUBAGENT_RUN_ID -u PI_SPIDER_DB_PATH -u PI_SPIDER_SESSION_ID -u SPIDER_HERDR_E2E -u SPIDER_HERDR_APP_TESTS -u SPIDER_HERDR_APP_E2E -u SPIDER_HERDR_E2E_RUN_ROOT -u SPIDER_HERDR_E2E_OPTIONS -u SPIDER_HERDR_REAL_MACHINE -u SPIDER_HERDR_TEST_DISPLAY_UUID -u XDG_RUNTIME_DIR TMPDIR="$PWD/.spider/scratch/tmp" SPIDER_HERDR_E2E_HC="$PWD/.spider/scratch/herdr-ci/hc" node node_modules/vitest/vitest.mjs run --config packages/herdr/e2e/vitest.config.ts --maxWorkers=1 --reporter=tree "${herdr_files[@]}" || status=1
+            fi
+            if [ "$packed" = true ]; then
+              for story in R25-pack R26-trial-refusal R26-fault-refusal R26-apply-refusal R26-resume-refusal; do
+                env -u PI_SUBAGENT_CHILD -u PI_SUBAGENT_RUN_ID -u PI_SPIDER_DB_PATH -u PI_SPIDER_SESSION_ID -u XDG_RUNTIME_DIR TMPDIR="$PWD/.spider/scratch/tmp" SPIDER_HERDR_E2E_HC="$PWD/.spider/scratch/herdr-ci/hc" node scripts/herdr-e2e.mjs --tier headless --built --story "$story" || { status=1; break; }
+              done
+            fi
             echo "::endgroup::"
+            if [ "$status" -ne 0 ]; then break; fi
           done
           exit "$status"

@@ -37,7 +37,7 @@ export async function holdCleanupFixture(suite: Suite, runnerRoot: string, phase
   return new Promise<never>(() => {});
 }
 
-export function cleanupRunnerEnv(fenced: Suite['env'], searchPath = process.env.PATH ?? ''): Record<string, string> {
+export function cleanupRunnerEnv(fenced: Suite['env'], searchPath: string = process.env.PATH ?? ''): Record<string, string> {
   // This runner packs the checkout again. Keep the ordinary fixture PATH unchanged.
   for (const dir of searchPath.split(':')) {
     if (!isAbsolute(dir)) continue;

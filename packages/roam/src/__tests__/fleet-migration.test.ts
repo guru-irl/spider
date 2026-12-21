@@ -458,6 +458,28 @@ test("all stream samples precede the second inventory and no early success relea
   expect(()=>replay({...s.log,journal,revision:journal.length})).toThrow();
 });
 
+test("first write reserves and latches in one revision and never redispatches",async()=>{
+  const apply:MigrationSpec = {...spec,cut:{...spec.cut,mode:"apply"}};
+  const s = scenario(apply); s.prepare();
+  const parent = s.begin("convert");
+  for (const [i,m] of machines.entries()) s.child(parent,m,"db:inventory",i,"convert");
+  for (const [i,m] of machines.entries()) s.child(parent,m,"db:repeat",i,"convert");
+  s.child(parent,hub,"db:repeat",8,"convert");
+  for (const [i,m] of machines.entries()) s.child(parent,m,"db:preflight",i,"convert");
+  const dir=await mkdtemp(join(tmpdir(),"atomic-"));
+  onTestFinished(()=>rm(dir,{recursive:true,force:true}));
+  await seed(dir,s.log);
+  const input=pin(hub,s.last[hub]!);
+  const child={parent,target:hub,step:"convert",verb:"db:apply",input,inputsSha256:input.ref.artifact.sha256,sample:0} as const;
+  const journal=migrationJournal(dir,apply,ports);
+  const grant=await journal.intent(child);
+  const resumed=migrationJournal(dir,apply,ports);
+  const head=await resumed.read();
+  expect(head.revision).toBe(s.log.revision+1);
+  expect(head.firstApply).toEqual(input);
+  expect(await resumed.intent(child)).toEqual({...grant,fresh:false});
+});
+
 test("apply starts only after the repeat preflight; an unknown first write remains latched",()=>{
   const apply:MigrationSpec = {...spec,cut:{...spec.cut,mode:"apply"}};
   const s = scenario(apply); s.prepare();

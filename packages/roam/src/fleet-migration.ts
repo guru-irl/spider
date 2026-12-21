@@ -45,7 +45,7 @@ type Evidence = {kind:"transfer"|"observation";parent:Digest;source:Pin;pin:Pin}
 type Finish = {kind:"finish";action:Digest;pin:Pin|null};
 export type RecoveryEffect={verb:'catalog:retire'|'db:settle';pin:Pin};
 export type MigrationEvent = {kind:'close';outcome:'trial-restored';effects:readonly RecoveryEffect[]} | FleetEvent | Begin | Finish | Inputs | Evidence | Reservation | ChildResult | Proof |
-  {kind:"child";action:Digest} | {kind:"permit";pin:Pin} | {kind:"revoke-permits"} | {kind:"close";outcome:"trial-complete"|"completed"};
+  {kind:"child";action:Digest;reservation?:Reservation} | {kind:"permit";pin:Pin} | {kind:"revoke-permits"} | {kind:"close";outcome:"trial-complete"|"completed"};
 type Clock = Awaited<ReturnType<typeof recordIO.sample>>;
 type Row = Clock & {event:MigrationEvent;nonce?:string};
 export type MigrationLog = {spec:MigrationSpec;specSha256:Digest;revision:number;start:Clock;journal:Row[]};
@@ -323,6 +323,30 @@ function replay(raw:unknown,expected:MigrationSpec,ports:MigrationPorts,director
       const confirmed=ports.confirmedRevocations?.(structuredClone(spec),{revision:revoked.revision,at:revoked.at,sites});
       requireRow(Array.isArray(confirmed) && confirmed.length===affected.length && new Set(confirmed).size===affected.length && affected.every(m=>confirmed.includes(m)));
     }
+    function reserve(e:Reservation) {
+        requireRow(exact(e,["kind","parent","step","target","verb","sample","ordinal","action","input","inputsSha256"]) &&
+          digest(e.parent) && (e.inputsSha256===null || digest(e.inputsSha256)) && planned.length===children.length);
+        requireChild(state,e,at,spec.retirement===1);
+        checkPin(e.input,spec,e.target,e.input.ref.from.action,"input");
+        const original=producer(e.input);
+        requireRow(original && same(original,e.input));
+        const inputs = pendingInputs.find(p=>p.parent===e.parent && p.pin.machine===e.target);
+        if (inputs) requireRow(inputs.verb===e.verb && inputs.pin.ref.artifact.sha256===e.inputsSha256);
+        else requireRow(e.inputsSha256===null || e.inputsSha256===e.input.ref.artifact.sha256);
+        if (e.input.ref.from.slot==="inputs") requireRow(inputs && same(inputs.pin,e.input));
+        if (cut.mode==='trial' && spec.retirement===1 && (e.verb==='db:settle' || e.verb==='db:list')) {
+          requireRow(inputs && ports.retirement);
+          const data=ports.retirement.read(spec,e.target,inputs.pin.ref);
+          const expected:import('./deploy-wire').TrialPreparationInput=e.verb==='db:list'?{version:1,verb:e.verb}:
+            e.sample===0?{version:1,verb:e.verb,scope:'global'}:{version:1,verb:e.verb,scope:'stores',input:children.find(c=>
+              c.parent===e.parent && c.target===e.target && c.verb==='db:list')!.result!.pin!.ref};
+          requireRow(data.length===inputs.pin.ref.artifact.bytes && data.equals(Buffer.from(canonicalJson(expected))) && hash(expected)===e.inputsSha256);
+        }
+        requireRow(e.action===ports.actionId(e.parent,e.target,e.verb,specSha256,e.ordinal));
+        unique(e.action);
+        requireRow(ports.verify(spec,{...row,event:e},e)===true);
+        planned.push(e);
+    }
     switch (e.kind) {
       case "begin": {
         const {target,step,action} = e, t = site(target);
@@ -376,31 +400,16 @@ function replay(raw:unknown,expected:MigrationSpec,ports:MigrationPorts,director
         verify(root); remember(pin); break;
       }
       case "reserve": {
-        requireRow(exact(e,["kind","parent","step","target","verb","sample","ordinal","action","input","inputsSha256"]) &&
-          digest(e.parent) && (e.inputsSha256===null || digest(e.inputsSha256)) && planned.length===children.length);
-        requireChild(state,e,at,spec.retirement===1);
-        checkPin(e.input,spec,e.target,e.input.ref.from.action,"input");
-        const original=producer(e.input);
-        requireRow(original && same(original,e.input));
-        const inputs = pendingInputs.find(p=>p.parent===e.parent && p.pin.machine===e.target);
-        if (inputs) requireRow(inputs.verb===e.verb && inputs.pin.ref.artifact.sha256===e.inputsSha256);
-        else requireRow(e.inputsSha256===null || e.inputsSha256===e.input.ref.artifact.sha256);
-        if (e.input.ref.from.slot==="inputs") requireRow(inputs && same(inputs.pin,e.input));
-        if (cut.mode==='trial' && spec.retirement===1 && (e.verb==='db:settle' || e.verb==='db:list')) {
-          requireRow(inputs && ports.retirement);
-          const data=ports.retirement.read(spec,e.target,inputs.pin.ref);
-          const expected:import('./deploy-wire').TrialPreparationInput=e.verb==='db:list'?{version:1,verb:e.verb}:
-            e.sample===0?{version:1,verb:e.verb,scope:'global'}:{version:1,verb:e.verb,scope:'stores',input:children.find(c=>
-              c.parent===e.parent && c.target===e.target && c.verb==='db:list')!.result!.pin!.ref};
-          requireRow(data.length===inputs.pin.ref.artifact.bytes && data.equals(Buffer.from(canonicalJson(expected))) && hash(expected)===e.inputsSha256);
-        }
-        requireRow(e.action===ports.actionId(e.parent,e.target,e.verb,specSha256,e.ordinal));
-        unique(e.action); verify(e); planned.push(e);
+        reserve(e);
         break;
       }
       case "child": {
+        if (e.reservation) {
+          requireRow(cut.mode==="apply" && e.reservation.kind==="reserve" && e.reservation.verb==="db:apply");
+          reserve(e.reservation);
+        }
         const r = planned[children.length];
-        requireRow(exact(e,["kind","action"]) && r && r.action===e.action);
+        requireRow(exact(e,e.reservation?["kind","action","reservation"]:["kind","action"]) && r && r.action===e.action);
         requireChild(state,r,at,spec.retirement===1);
         const i = pendingInputs.findIndex(p=>p.parent===r.parent && p.pin.machine===r.target);
         const document = i<0 ? null : pendingInputs.splice(i,1)[0]!.pin;
@@ -753,6 +762,9 @@ export function migrationJournal(directory:string,approved:MigrationSpec,ports:M
     if (prior) {
       requireRow(same(prior,reservation));
       if (state.children.some(c=>c.action===action)) return {action,fresh:false,ordinal};
+    } else if (verb==="db:apply") {
+      await append(state.revision,{kind:"child",action,reservation});
+      return {action,fresh:true,ordinal};
     } else state=await append(state.revision,reservation);
     await append(state.revision,{kind:"child",action});
     return {action,fresh:true,ordinal};

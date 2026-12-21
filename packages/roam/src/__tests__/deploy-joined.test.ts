@@ -29,8 +29,8 @@ import {tmpdir} from 'node:os';
 import {createServer} from 'node:net';
 import {expect,test,vi} from 'vitest';
 import {runDeploy} from '../deploy-cli';
-import {planCommand,launchDeploy,checkLaunch} from '../deploy-owner';
-import {saveDeployApproval,retainedRunCut} from '../deploy-approve';
+import {planCommand,launchDeploy,checkLaunch,ownerOperation} from '../deploy-owner';
+import {saveDeployApproval,retainedRunCut,useDeployApproval} from '../deploy-approve';
 import {describeCutScope,type Scope} from '../deploy-cut-approval';
 import {snapshotTrial,driveTrial} from '../deploy-trial-compose';
 import {type OwnerDeployment} from '../deploy-compose';
@@ -115,6 +115,34 @@ async function setupLaunch(){
   const sha=evidenceDigest('archive'),window={start:0,end:Number.MAX_SAFE_INTEGER};
   return {checkout,root,base,dir,put,peers,cohort,sha,window};
 }
+
+test('the owner acknowledges under the launcher lock and a racing launcher cannot spend twice',async()=>{
+  const {root,base,dir,put,peers,cohort,sha,window}=await setupLaunch();
+  const scope:Scope={machines:[{uuid:hub,core:'local'},...peers].map(({uuid:id,core})=>({id,core,build:hash(id)})),controller,router:run,command:sha,successor:null,
+    helperManifestSha256:sha,helper:helperPins(machines,sha,'/fixture/node'),policy:sha,release:sha,environment:'isolated',limits:map(()=>({partBytes:1000,planBytes:2000}))};
+  const {scopeSha256,contextSha256,environment}=describeCutScope(scope,window),migration={window,scopeSha256,contextSha256,environment,mode:'trial' as const};
+  put(join(base,'cut-inputs',`${scopeSha256}.json`),scope);
+  const approval=await saveDeployApproval(root,{archiveSha256:sha,manifestSha256:sha,releaseSha256:sha,platformsSha256:sha,hub,controller,peers,cohort,operation:'trial',migration},()=>run);
+  const release={archiveSha256:sha,releaseSha256:sha,build:fixtureBuild.join('\n'),pi:'1.2.3',lockSha256:sha,readyAt:1,schema:15};
+  const used=join(base,'approval-attempts',`${run}.json`);
+  let starts=0,ack='',racer:Promise<string>|undefined;
+  const launch=()=>useDeployApproval(root,approval,release,'trial',cohort,spent=>launchDeploy(root,{approval,release},spent),migration,async()=>{});
+  os.start=async()=>{
+    starts++;
+    if(starts!==1)throw Error('unexpected duplicate owner');
+    racer=launch().then(()=> 'accepted',(e:Error)=>e.message);
+    const active=JSON.parse(readFileSync(join(base,'active.json'),'utf8'));
+    ack=readFileSync(used,'utf8');
+    expect(active.spentSha256).toBe(hash(JSON.parse(ack)));
+    expect(await ownerOperation(root,run)).toBe('trial');
+    put(join(dir,'owner.json'),{version:1,run,launch:active.launch,pid:2147483600,birth:'synthetic'});os.running=true;
+  };
+  expect((await launch()).run).toBe(run);
+  expect(await racer).toBe('approval-consumed');expect(starts).toBe(1);
+  expect(readFileSync(used,'utf8')).toBe(ack);
+  writeFileSync(used,canonicalJson({...JSON.parse(ack),attempt:id(99)}));
+  await expect(ownerOperation(root,run)).rejects.toThrow();
+},30000);
 
 test.for(['start','missing','mismatch','restore','complete'])('launch through the enrolled owner: %s',async scenario=>{
   const {checkout,root,base,dir,put,peers,cohort,sha,window}=await setupLaunch();
@@ -262,7 +290,7 @@ test.for(['start','missing','mismatch','restore','complete'])('launch through th
   };
   const unused=async():Promise<never>=>{throw Error('unexpected dispatch');};
   const out:string[]=[],errors:string[]=[];
-  const invoke=(args:string[])=>runDeploy(root,args,{out:s=>out.push(s),err:s=>errors.push(s)},{...installedOwner(root),async launchDeploy(r,input){try{return await launchDeploy(r,input);}catch(e){errors.push(String((e as Error).stack));throw e;}},async checkLaunch(r,input,route){try{await checkLaunch(r,input,route);}catch(e){errors.push(String((e as Error).stack));throw e;}},async enrollment(){return {hub,peers,cohort};},async readRelease(){return release;},async cacheInputs(){return root;}});
+  const invoke=(args:string[])=>runDeploy(root,args,{out:s=>out.push(s),err:s=>errors.push(s)},{...installedOwner(root),async launchDeploy(r,input,spent){try{return await launchDeploy(r,input,spent);}catch(e){errors.push(String((e as Error).stack));throw e;}},async checkLaunch(r,input,route){try{await checkLaunch(r,input,route);}catch(e){errors.push(String((e as Error).stack));throw e;}},async enrollment(){return {hub,peers,cohort};},async readRelease(){return release;},async cacheInputs(){return root;}});
   expect(await invoke(['--release',file,'--migration','ledger-v15','--trial',...flags]),errors.join('')).toBe(3);
   expect(os.steps).toEqual(['ready',...Array(8).fill('stage'),...Array(8).fill('snapshot'),...(scenario==='start'?['trial-start']:[])]);
   if(scenario==='complete'){

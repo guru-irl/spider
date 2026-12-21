@@ -1,4 +1,6 @@
-import {requireConsumedApply} from "../deploy-approve";
+import {withProcessLock} from '@spider/herdr/sessions/registry';
+import {ownerOperation} from '../deploy-owner';
+import {fixtureBuild} from './deploy-fakes';
 import {helperPins} from './deploy-helper-fixture';
 import { createHash } from "node:crypto";
 import fs from "node:fs";
@@ -288,32 +290,33 @@ test("disposable approval binds normalized prefixes and disclosed counts",({onTe
   expect(()=>approve(["/a"],{...counts,content:{...counts.content,todos:0}})).toThrow();
 });
 
-test("apply admission reopens the spent approval, binding, claim and retained cut at the intent time",async ({onTestFinished})=>{
+test("the apply owner reads only the pinned spend while the launcher holds the approval lock",async ({onTestFinished})=>{
   const root=setup(onTestFinished),f=fixture(root,"migration"),{a}=f,base=join(root,"roam/deploy");
-  const cutPin=await bindCut(root,a,f.scope,window,"apply",f.ports),cut=await readCut(root,a,cutPin);
-  const spec={run:a.attempt,cutPin,cut,archiveSha256:a.archiveSha256,releaseSha256:cut.release,hub:a.hub};
-  const migration={scopeSha256:cut.scope,contextSha256:hash(context),environment:cut.environment,window,mode:cut.mode};
-  const data={version:1,approval:a,operation:"migration",migration,decision:null,releaseSha256:cut.release,cohort:machines.map(m=>m.id)};
-  for(const d of ["approval-attempts","approval-bindings",`runs/${a.attempt}`])mkdirSync(join(base,d),{mode:0o700,recursive:true});
-  await retainCut(root,a,cutPin,a.attempt);
-  const binding=join(base,"approval-bindings",`${a.attempt}.json`),used=join(base,"approval-attempts",`${a.attempt}.json`);
+  const pin=await bindCut(root,a,f.scope,window,"apply",f.ports),cut=await readCut(root,a,pin);
+  const run=a.attempt,dir=join(base,'runs',run),used=join(base,'approval-attempts',`${run}.json`);
+  for(const d of [dir,join(base,'approval-attempts')])mkdirSync(d,{mode:0o700,recursive:true});
+  await retainCut(root,a,pin,run);
   const save=(file:string,v:unknown)=>writeFileSync(file,canonicalJson(v),{mode:0o600});
-  const check=(at=150)=>requireConsumedApply(root,a,spec,at);
-  save(binding,data);
-  await expect(check()).rejects.toThrow("apply-approval-unverified");
-  save(used,{version:1,attempt:a.attempt,archiveSha256:a.archiveSha256});
-  await expect(check()).resolves.toBeUndefined();
-  for(const at of [99,200])await expect(check(at)).rejects.toThrow("approval-window");
-  for(const change of [{contextSha256:h('b')},{scopeSha256:h('b')},{environment:'live'},{window:{start:100,end:250}}]){
-    save(binding,{...data,migration:{...migration,...change}});
-    await expect(check()).rejects.toThrow("apply-approval-unverified");
+  save(join(dir,'cut-pin.json'),{pin,cut});
+  const release={archiveSha256:a.archiveSha256,releaseSha256:cut.release,build:fixtureBuild.join('\n'),pi:'1.2.3',lockSha256:h('a'),readyAt:1,schema:15};
+  const input={approval:a,release},route={socket:join(root,'core.sock'),coreId:machines[0].core};
+  const spent={version:2,attempt:run,archiveSha256:a.archiveSha256,releaseSha256:cut.release,operation:'migration',
+    approvalSha256:hash(a),cutSha256:hash(cut),cohortSha256:hash(doc(f.scope,window).cohort),aliasesSha256:hash(machines.map(m=>m.id)),enrollmentSha256:hash(null)};
+  function start(record:unknown){
+    const spentSha256=hash(record);
+    save(join(base,'active.json'),{version:1,run,input,route,phase:'starting',startedAt:1,launch:id(80),spentSha256,inputSha256:hash({input,route,spentSha256})});
   }
-  save(binding,data);
-  await expect(requireConsumedApply(root,a,{...spec,run:id(98)},150)).rejects.toThrow();
-  await expect(requireConsumedApply(root,a,{...spec,releaseSha256:h('d')},150)).rejects.toThrow();
-  await expect(check()).resolves.toBeUndefined();
-  const retained=join(base,"runs",a.attempt,"cut.json"),original=readFileSync(retained);
-  save(retained,{cut});await expect(check()).rejects.toThrow();writeFileSync(retained,original);
-  await expect(check()).resolves.toBeUndefined();
-  save(join(base,"cuts",`${a.attempt}.json`),{cut});await expect(check()).rejects.toThrow();
-});
+  fs.unlinkSync(join(base,'approvals',`${a.archiveSha256}.json`));
+  await withProcessLock(base,'approval',async()=>{
+    start(spent);
+    await expect(ownerOperation(root,run)).rejects.toThrow();expect(fs.existsSync(used)).toBe(false);
+    save(used,spent);expect(await ownerOperation(root,run)).toBe('migration');
+    for(const change of [{attempt:id(99)},{releaseSha256:h('b')},{cutSha256:h('c')},{cohortSha256:h('d')},{operation:'trial'}]){
+      const other={...spent,...change};start(other);save(used,other);
+      await expect(ownerOperation(root,run)).rejects.toThrow();
+      expect(readFileSync(used,'utf8')).toBe(canonicalJson(other));
+    }
+    start(spent);save(used,{...spent,aliasesSha256:h('e')});await expect(ownerOperation(root,run)).rejects.toThrow();
+    save(used,spent);expect(await ownerOperation(root,run)).toBe('migration');
+  });
+},30000);

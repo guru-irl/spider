@@ -19,7 +19,7 @@ import { productionHolders, localRetireScan, type HolderScan, type RetireOpenFil
 export { parseRetireLsof, parseRetireProcessTable, type RetireOpenFile, type RetireProcess } from "./store-holders";
 
 export type RetireHolderPort = { inspect(sessionIds: readonly string[], dbPaths: readonly string[], candidates?: readonly string[], transcriptPaths?: readonly {sessionId:string;path:string}[]): Promise<{ sessions: readonly string[]; cwds: readonly string[]; heldPaths?: readonly string[]; otherHuman?: boolean; cwdUnknown?: boolean; trustedUids?: Readonly<Record<string, number>>; otherUids?: Readonly<Record<string, number>>; unknownPaths?: readonly string[]; sidecarAliases?: readonly string[] }> };
-type RetireScan = { rows: readonly RetireOpenFile[]; trustedUids: Readonly<Record<string, number>>; otherUids: Readonly<Record<string, number>>; cwdUnknown?:boolean; unknownPaths?: readonly string[]; sidecarAliases?: readonly string[] };
+type RetireScan = { rows: readonly RetireOpenFile[]; trustedUids: Readonly<Record<string, number>>; otherUids: Readonly<Record<string, number>>; cwdUnknown?:boolean; unknown?:boolean; unknownPaths?: readonly string[]; sidecarAliases?: readonly string[] };
 export type RetireHolderSources = { scan(candidates?: readonly string[], dbPaths?: readonly string[], sessionIds?:readonly string[], transcriptPaths?:readonly {sessionId:string;path:string}[]): Promise<readonly RetireOpenFile[] | RetireProcessScan>; birth(pid: number): Promise<string | null>; probe?(pid: number): Promise<"live" | "absent" | "unknown">; holders?(paths:readonly string[]):HolderScan };
 function inspectStoreAccess(file: string, uid: number, requirePrivate: boolean): { unknown: boolean; alias: boolean } {
   try {
@@ -214,18 +214,33 @@ export function createRetireHolderPort(sources: RetireHolderSources): RetireHold
       if (!sources.probe) throw Error("holder-unavailable");
       const processScan = scan as RetireProcessScan;
       const coverage = await verifyRetireCoverage(processScan.processes, processScan.observed, sources.probe, processScan.uid, dbPaths, processScan.platform!=='linux',processScan.humanUidMin ?? (processScan.platform==='linux'?1000:501));
-      return { rows: processScan.rows, ...coverage, cwdUnknown:processScan.platform==='darwin' && Object.keys(coverage.otherUids).length>0 };
+      return { rows: processScan.rows, ...coverage, cwdUnknown:processScan.platform==='darwin' && Object.keys(coverage.otherUids).length>0,
+        unknown:processScan.unknown || !!processScan.lockFallback && !sources.holders };
     };
-    const shared = () => {
+    const shared = (): {heldPaths:string[];otherHuman:boolean;incomplete?:boolean;linux?:boolean} => {
       if (!sources.holders) return {heldPaths:[] as string[],otherHuman:false};
       const files:string[]=[];
       for (const [file,store] of selectedFiles) try { lstatSync(file); files.push(file); }
       catch (error) { const code=(error as NodeJS.ErrnoException).code; if (code==='ENOENT') continue; if (code==='EPERM' || code==='EACCES') {markUnknown(store);continue;} throw error; }
-      const scan=sources.holders(files);
-      return {heldPaths:[...new Set(files.filter(file=>(scan.get(file)?.length ?? 0)>0).map(file=>selectedFiles.get(file)!))].sort(),otherHuman:scan.otherHuman ?? false};
+      let scan:HolderScan;
+      try {scan=sources.holders(files);}
+      catch (error) {
+        const partial=(error as {partialHolderPaths?:unknown})?.partialHolderPaths;
+        if (!Array.isArray(partial)) throw error;
+        const heldPaths=[...new Set(files.filter(file=>partial.includes(file)).map(file=>selectedFiles.get(file)!))].sort();
+        if (!heldPaths.length) throw error;
+        return {heldPaths,otherHuman:false,incomplete:true,linux:true};
+      }
+      return {heldPaths:[...new Set(files.filter(file=>(scan.get(file)?.length ?? 0)>0).map(file=>selectedFiles.get(file)!))].sort(),otherHuman:scan.otherHuman ?? false,linux:scan.linux};
     };
     const firstShared=shared();
-    const firstRaw = await sources.scan(candidates, dbPaths, sessionIds, transcriptPaths), firstScan = await normalize(firstRaw);
+    const incompleteHold=(found:typeof firstShared) => ({ sessions:[] as string[], cwds:[] as string[], heldPaths:found.heldPaths,
+      otherHuman:found.otherHuman, ...(candidates?.length ? {unknownPaths:[...new Set(candidates)]} : {}) });
+    if (firstShared.incomplete) return incompleteHold(firstShared);
+    let firstRaw:Awaited<ReturnType<RetireHolderSources['scan']>>, firstScan:RetireScan;
+    try { firstRaw=await sources.scan(candidates, dbPaths, sessionIds, transcriptPaths); firstScan=await normalize(firstRaw); }
+    catch (error) {if (firstShared.linux && firstShared.heldPaths.length) return incompleteHold(firstShared);throw error;}
+    if (firstScan.unknown) {if (firstShared.heldPaths.length) return incompleteHold(firstShared);throw Error('holder-unknown');}
     for (const item of firstScan.unknownPaths ?? []) markUnknown(item);
     for (const item of firstScan.sidecarAliases ?? []) sidecarAliases.add(item);
     const first = select(firstScan.rows), births = new Map<number, string>();
@@ -234,8 +249,16 @@ export function createRetireHolderPort(sources: RetireHolderSources): RetireHold
       if (!birth) throw Error("holder-unavailable");
       births.set(row.pid, birth);
     }
-    const lastRaw = await sources.scan(candidates, dbPaths, sessionIds, transcriptPaths), lastScan = await normalize(lastRaw);
+    let lastRaw:Awaited<ReturnType<RetireHolderSources['scan']>>, lastScan:RetireScan;
+    try { lastRaw=await sources.scan(candidates, dbPaths, sessionIds, transcriptPaths); lastScan=await normalize(lastRaw); }
+    catch (error) {if (firstShared.linux && firstShared.heldPaths.length) return incompleteHold(firstShared);throw error;}
     const lastShared=shared();
+    if (lastShared.incomplete) return incompleteHold(lastShared);
+    if (lastScan.unknown) {
+      const heldPaths=[...new Set([...firstShared.heldPaths,...lastShared.heldPaths])];
+      if (heldPaths.length) return incompleteHold({heldPaths,otherHuman:firstShared.otherHuman || lastShared.otherHuman});
+      throw Error('holder-unknown');
+    }
     for (const item of lastScan.unknownPaths ?? []) markUnknown(item);
     for (const item of lastScan.sidecarAliases ?? []) sidecarAliases.add(item);
     const last = select(lastScan.rows);

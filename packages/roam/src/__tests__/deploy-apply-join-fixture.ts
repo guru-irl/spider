@@ -207,7 +207,7 @@ export async function exerciseApplyJoin(setup:Setup):Promise<void>{
   };
   vi.spyOn(compose,'openDeployment').mockResolvedValue(owner);
   vi.spyOn(approvals,'applyTrial').mockResolvedValue(trial);
-  vi.spyOn(releaseIO,'readApproval').mockResolvedValue(approval);
+  vi.spyOn(releaseIO,'readApproval');
   vi.spyOn(records,'readFleetRecordAny').mockImplementation(async()=>({v:3,run:await record.read()}));
   vi.spyOn(workers,'reopenPlan').mockImplementation(async(_,value)=>{
     expect(value).toEqual(plan);return {units,files} as unknown as Awaited<ReturnType<typeof workers.reopenPlan>>;
@@ -331,7 +331,7 @@ export async function exerciseApplyJoin(setup:Setup):Promise<void>{
   const injected:HubJoin={site:unused,ready:async()=>{},currentDocuments:unused,
     async plugin(){return {providers:providers(['db:settle','db:list','db:inventory','db:backup-a','db:sync','db:streams','db:backup-b','db:collect','db:plan','catalog:retire']),
       legacy:{},preparation:{inputDocument:unused},adapters:()=>({}),phases:new Map(deployPhases.map(v=>[v,fake.provider]))} as unknown as Awaited<ReturnType<HubJoin['plugin']>>;},
-    apply:{async admit(state,event){events.push(`admit:${event.kind}`);return state.spec.run===run;},
+    apply:{
       async pins(_,m){events.push(`pins:${m}`);return {brokerSha256:sha} as unknown as Awaited<ReturnType<NonNullable<HubJoin['apply']>['pins']>>;},
       async conversion(){return {ready,async sealed(_,m){events.push(`sealed:${m}`);},async contain(){events.push('contain');},
         async authorize(_,candidate,answer){expect(candidate.confirm).toBe(sha);expect(answer.artifact.name).toBe('cut-answer.json');},

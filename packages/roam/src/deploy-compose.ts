@@ -23,7 +23,7 @@ import { privateBytes } from "./fleet-observe";
 import { readOwnerRelease } from "./deploy-release";
 import { approvedWorkers } from "./deploy-preflight";
 import { readPlatforms, stageInput } from "./deploy-stage";
-import { applyTrial, retainedRunCut } from "./deploy-approve";
+import { applyTrial } from "./deploy-approve";
 import { strictFleetJson } from "./deploy-wire";
 import { createHash } from "node:crypto";
 import { isAbsolute, join, resolve } from "node:path";
@@ -176,7 +176,7 @@ export async function openDeployment(root:string,run:string):Promise<OwnerDeploy
   const base=join(root,"roam/deploy"), archive=join(base,"releases",archiveSha256,"package.tgz");
   const {approval,spent}=active,release=await readOwnerRelease(archive,root,approval);
   requireSite(hub,same(active.release,release) && approval.attempt===run && approval.peers.length===7);
-  const retained=retainedRunCut(root,approval),{cut,context}=retained;
+  const {retained}=active,{cut,context}=retained;
   requireSite(hub,cut.attempt===run && cut.release===release.releaseSha256 && context.successor===null);
   const apply:ApplyAuthority|undefined=cut.mode==='apply'?{
     trial:await applyTrial(root,approval),operation:'migration',marker:spent,
@@ -188,7 +188,7 @@ export async function openDeployment(root:string,run:string):Promise<OwnerDeploy
     hash(canonicalJson(current.cohort))===spent.aliasesSha256 && hash(canonicalJson(snapshot.enrollment))===spent.enrollmentSha256);
   for (const row of snapshot.enrollment) {
     requireSite(row.id,current.enrollment.some(m=>same(m,row)) && (row.id===hub || approval.peers.some(p=>p.uuid===row.id && p.core===row.core)) &&
-      (!retained || retained.scope.cohort.some(m=>m.id===row.id && m.core===row.core)));
+      retained.scope.cohort.some(m=>m.id===row.id && m.core===row.core));
   }
   const config=readLocalRoamIdentity(root), herdr=loadHerdrConfig(root);
   const local:Site={machine:hub,root,role:"hub",agentDir:herdr.agentDirectory,runDir:join(base,"runs")};

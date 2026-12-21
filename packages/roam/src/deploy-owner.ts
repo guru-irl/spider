@@ -1,3 +1,4 @@
+import type {RetainedCut} from './deploy-cut-approval';
 import {readSpent,spentDigest,type SpentApproval} from './deploy-spent';
 import { trustedDirectory } from "./trusted-directory";
 import { execFile, execFileSync } from "node:child_process";
@@ -184,22 +185,28 @@ async function readActive(root:string):Promise<Active|null> {
   try { return activeValue(await pointer(join(root,"roam","deploy","active.json"),ACTIVE_BYTES)); }
   catch (error) {if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error;}
 }
+type SpentRun=Start & {spent:SpentApproval;retained:RetainedCut};
 /** Never take the launcher's approval lock or consult a pending approval.
  * Its exclusive spend and the retained cut are already durable before spawn. */
-async function ownerSpend(root:string,active:Active):Promise<SpentApproval> {
+async function ownerSpend(root:string,active:Active):Promise<SpentRun> {
   const {approval,release}=active.input;
   if(!active.spentSha256 || active.run!==approval.attempt)throw Error('approval-required');
   const {retainedRunCut}=await import('./deploy-approve');
   const retained=retainedRunCut(root,approval),spent=readSpent(root,approval,retained);
   if(spentDigest(spent)!==active.spentSha256 || spent.releaseSha256!==release.releaseSha256 ||
       !retained.scope.cohort.some(row=>row.id===approval.hub && row.core===active.route.coreId))throw Error('approval-scope-mismatch');
-  return spent;
+  return {approval,release,spent,retained};
 }
-export async function readOwnerInput(root:string,run:string):Promise<Start & {spent:SpentApproval}> {
+export async function readSpentRun(root:string,run:string):Promise<SpentRun> {
+  const active=await readActive(root);
+  if(!active || active.run!==run || active.input.approval.attempt!==run)throw Error('owner-binding-invalid');
+  return ownerSpend(root,active);
+}
+export async function readOwnerInput(root:string,run:string):Promise<SpentRun> {
   await bindOwner(root,run);
   const active=await readActive(root);
   if (!active || active.phase!=="starting" || active.run!==run || active.input.approval.attempt!==run) throw Error("owner-binding-invalid");
-  return {...active.input,spent:await ownerSpend(root,active)};
+  return ownerSpend(root,active);
 }
 export async function readRoute(root:string,run:string):Promise<{socket:string;coreId:string}> {
   if (!isAbsolute(root) || resolve(root) !== root || !uuid(run) || await realpath(root) !== root) throw Error("route-unavailable");
@@ -543,7 +550,7 @@ export async function blockedTrial(root:string,run:string,approval?:Approval):Pr
   const dir=runPath(root,run),file=join(dir,'blocked.json');
   if(!lstatSync(file,{throwIfNoEntry:false})) return null;
   const active=await readActive(root),record=await pointer(file,4096);
-  if(!preSpec(dir) || !active || active.run!==run || (await ownerSpend(root,active)).operation!=='trial' ||
+  if(!preSpec(dir) || !active || active.run!==run || (await ownerSpend(root,active)).spent.operation!=='trial' ||
      approval && canonicalJson(active.input.approval)!==canonicalJson(approval) ||
      !object(record) || !keys(record,['version','run','approvalSha256','reason']) || record.version!==1 || record.run!==run ||
      record.approvalSha256!==hash(canonicalJson(active.input.approval)) || typeof record.reason!=='string' || !refusal.test(record.reason))
@@ -585,9 +592,7 @@ export async function requireSavedOperator(root:string,run:string,entry:'cli'|'s
   if (await realpath(process.execPath)!==pin.node) throw Error('node-changed');
 }
 export async function ownerOperation(root:string,run:string):Promise<'trial'|'compatible'|'migration'> {
-  const active=await readActive(root);
-  if (!active || active.run!==run || active.input.approval.attempt!==run) throw Error('owner-binding-invalid');
-  return (await ownerSpend(root,active)).operation;
+  return (await readSpentRun(root,run)).spent.operation;
 }
 async function launchRoute(root:string,input:Start) {
   if (!validInput(input)) throw Error('input-invalid');

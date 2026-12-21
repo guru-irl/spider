@@ -857,6 +857,12 @@ describe('CI acceptance contract', () => {
     expect(rootRun.run).not.toContain('SPIDER_HERDR_E2E_HC=');
     expect(rootRun.run).toContain('-u SPIDER_HERDR_E2E_HC');
     expect(herdrRun.run).toContain(` ${coreAssignment} node `);
+    expect(herdrRun.run).toContain('SPIDER_HERDR_E2E_DIRECT_SCENARIOS=1');
+    const packaged = step(herdr, 'Verify package contents');
+    expect(packaged).toBeDefined();
+    expect(herdr.steps.indexOf(packaged)).toBeLessThan(herdr.steps.indexOf(herdrRun));
+    expect(packaged.run).toContain('npm pack --json --ignore-scripts');
+    expect(packaged.run).toContain('node scripts/assert-bundle.mjs --package');
     expect(rootRun.run).toContain("workers=$(node --input-type=module -e \"import { prWorkers } from './scripts/selection/manifest.mjs'; console.log(prWorkers)\")");
     expect(rootRun.run).toContain('--maxWorkers="$workers"');
     for (const job of [root, herdr]) {

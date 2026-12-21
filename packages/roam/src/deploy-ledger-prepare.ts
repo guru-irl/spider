@@ -601,7 +601,7 @@ export function preparationProviders(p:PrepPorts):ReadonlyMap<TrialVerb,Provider
         const inventory = await p.readInventory(site,input.inventory), result = await p.backupResult(site,q);
         checkPin({machine:site.machine,ref:result},site.machine,q.run);
         if (result.from.action !== q.action || result.from.slot !== "act") return hold();
-        const untouched = [...new Set([...inventory.state,...inventory.sources.transcriptRoots])];
+        const untouched = [...new Set([...inventory.stores,...inventory.state,...inventory.sources.transcriptRoots])];
         await p.verify(site,result,untouched,backupPorts,at);
       }
       if (early) {if (!p.preCheck) return hold();await p.preCheck(site,q);} else await workerCold(p,site,at);

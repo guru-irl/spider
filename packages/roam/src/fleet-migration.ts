@@ -75,7 +75,7 @@ export type MigrationPorts = {
   // Use the extended wire codec. The compatible wire only accepts ordinary phases.
   actionId(parent:string,machine:MachineId,verb:ChildVerb|Boundary,inputSha256:Digest,ordinal:number):Digest;
   // Authenticate the retained evidence, including the independent observation and its validity interval.
-  verify(spec:MigrationSpec,row:Row,source:Entry|Root|Child|Reservation|null):boolean;
+  verify(spec:MigrationSpec,row:Row,source:Entry|Root|Child|Reservation|null,history?:readonly Entry[]):boolean;
   beforeIntent(state:MigrationState,event:Extract<MigrationEvent,{kind:"intent"|"begin"|"child"}>,at:number):Promise<boolean>;
   retirement?:RetirementAuthority;
 };
@@ -518,7 +518,7 @@ function replay(raw:unknown,expected:MigrationSpec,ports:MigrationPorts,director
           const entry = t.history.at(-1);
           requireRow(entry && pending(t) && entry.intent.action===e.action && entry.intent.step===e.step && entry.intent.session===e.session &&
             (!entry.result || (e.kind!=="unpublished" && e.kind!=="observe")));
-          verify(entry); entry.result=e; entry.resultAt=at;
+          requireRow(ports.verify(spec,row,entry,t.history)===true); entry.result=e; entry.resultAt=at;
         }
         const next = nextUnit(spec,t);
         t.next=typeof next==="string" ? next : next.step;

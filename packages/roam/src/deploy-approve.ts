@@ -200,7 +200,8 @@ async function retireApproval(root:string,sha:string,operation:DeployOperation,m
   if (!rejected) {
     const run = await readFleetRecordAny(join(base,"runs",active.run)), release = active.input.release;
     const terminal=run.v===2 ? run.spec.version===2 && ["completed","restored","cancelled"].includes(run.outcome) :
-      run.v===3 && run.spec.version===3 && run.outcome==="trial-complete" && operation==="migration" && migration?.mode==="apply" &&
+      run.v===3 && run.spec.version===3 && ((run.outcome==="trial-complete" && operation==="migration" && migration?.mode==="apply") ||
+        (run.outcome==="trial-restored" && operation==="trial" && migration?.mode==="trial")) &&
         run.spec.cut.mode==="trial" && run.spec.cut.attempt===approval.attempt && run.spec.cutPin.attempt===approval.attempt &&
         active.run===approval.attempt && run.spec.cut.release===release.releaseSha256;
     const machines = new Set([approval.hub,...approval.peers.map(peer=>peer.uuid)]);

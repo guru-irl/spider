@@ -57,7 +57,7 @@ export function createDriver(initial:FleetRun,approved:Cut,p:DriverPorts):Driver
     const pin=structuredClone(p.resolve(machine,structuredClone(ref)));
     requireEvidencePin(machine,pin,256*1024*1024);
     if (!pin || pin.machine !== machine || !pin.ref || !pin.ref.from || pin.ref.from.run !== run.spec.run ||
-        !digest(pin.ref.from.action) || !(pin.ref.from.slot === "in" || pin.ref.from.slot === "act" || /^observe-[a-f0-9]{32}$/.test(pin.ref.from.slot)) ||
+        !digest(pin.ref.from.action) || !(pin.ref.from.slot === "inputs" || pin.ref.from.slot === "in" || pin.ref.from.slot === "act" || /^observe-[a-f0-9]{32}$/.test(pin.ref.from.slot)) ||
         canonicalJson(pin.ref)!==canonicalJson(ref)) throw Error("evidence-origin");
     return pin;
   }

@@ -98,7 +98,7 @@ export function requireEvidencePin(machine:MachineId,pin:Pin,limit:number):void 
   checkedLimit(artifact,limit);
   if (!/^[a-z0-9-]{1,32}(\.[a-z0-9]{1,8})?$/.test(artifact.name) ||
       !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(from.run) || !digest(from.action) ||
-      !(from.slot === "in" || from.slot === "act" || /^observe-[a-f0-9]{32}$/.test(from.slot))) throw Error("evidence-origin");
+      !(from.slot === "in" || (from.slot === "inputs" && artifact.name === "inputs.json") || from.slot === "act" || /^observe-[a-f0-9]{32}$/.test(from.slot))) throw Error("evidence-origin");
 }
 function validatePin(site:Site,pin:Pin,limit:number):string {
   requireEvidencePin(site.machine,pin,limit);

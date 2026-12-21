@@ -3,6 +3,7 @@ import {captureTerminalPins,type TerminalPin} from './deploy-writer-terminals';
 import {ownerFiles} from './deploy-writer-state';
 import {verifyLegacyBroker,type BrokerProof} from './deploy-legacy-broker';
 import {createHash} from 'node:crypto';
+import {stat} from 'node:fs/promises';
 import {basename,join} from 'node:path';
 import {privateBytes} from './fleet-observe';
 import {canonicalJson,strictFleetJson,type Job,type Session,type Site} from './deploy-wire';
@@ -19,7 +20,21 @@ function requireWriter(ok:unknown):asserts ok {if(!ok)throw Error('snapshot-writ
 type Identity=LedgerEvidence['pins'][number] & {argvSha256:string};
 export type WriterSnapshot={formerWritersSha256:string;ownerFiles?:readonly string[];terminals?:readonly TerminalPin[];pins:Identity[]};
 type Input={sessions?:readonly Session[];jobs:readonly Job[];packageDir?:string;herdr?:EventsClient};
-type Reads=Pick<WriterIO,'probe'|'table'> & {argv:typeof processArguments;former:typeof formerWritersIndependent};
+type Reads=Pick<WriterIO,'probe'|'table'> & {
+  argv:typeof processArguments;former:typeof formerWritersIndependent;
+  gone?(pid:number):Promise<boolean>;now?():number;
+};
+
+// A null birth probe can also mean a zombie. Require absence, not just
+// an unreadable identity, and refuse if the PID has already reappeared.
+async function confirmedGone(pid:number):Promise<boolean>{
+  if(process.platform==='linux'){
+    try{await stat(`/proc/${pid}/stat`);return false;}
+    catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')return false;}
+  }
+  try{process.kill(pid,0);return false;}
+  catch(error){return (error as NodeJS.ErrnoException).code==='ESRCH';}
+}
 
 function childIdentity(site:Site,input:Input,observed:ObservedPiChild,exe:string):KnownPiChild {
   const {session,pid,birth,argv}=observed,argv0=argv[0];
@@ -37,7 +52,24 @@ function childIdentity(site:Site,input:Input,observed:ObservedPiChild,exe:string
 /** The snapshot receipt binds argument vectors by digest; never publish command-line secrets. */
 export async function captureWriters(site:Site,input:Input,roots:readonly string[],boot:string,
     io:Reads={...ledgerPlatform(process.platform),argv:processArguments,former:formerWritersIndependent}):Promise<WriterSnapshot>{
-  const former=await io.former(site,roots),table=parseWriterTable(await io.table());
+  const now=io.now??(()=>performance.now()),deadline=now()+2000;
+  // Charge the first pass to the retry budget without limiting a stable first capture.
+  const checkBudget=()=>{if(now()>=deadline)throw Error('writer-capture-unstable');};
+  let snapshot=await captureAttempt(site,input,roots,boot,io);
+  for(let attempt=2;!snapshot && attempt<=3;attempt++){
+    checkBudget();
+    snapshot=await captureAttempt(site,input,roots,boot,io,checkBudget);
+    checkBudget();
+  }
+  if(!snapshot)throw Error('writer-capture-unstable');
+  return snapshot;
+}
+
+async function captureAttempt(site:Site,input:Input,roots:readonly string[],boot:string,io:Reads,
+    checkBudget?:()=>void):Promise<WriterSnapshot|null>{
+  const former=await io.former(site,roots);
+  checkBudget?.();
+  const table=parseWriterTable(await io.table());
   requireWriter(former.machine===site.machine && input.sessions);
   const owners=new Map<number,Session>(),services=new Map<number,string>();
   for(const session of input.sessions){
@@ -47,6 +79,18 @@ export async function captureWriters(site:Site,input:Input,roots:readonly string
   }
   for(const job of input.jobs)if(job.active){
     requireWriter(table.has(job.pid) && !owners.has(job.pid) && !services.has(job.pid));services.set(job.pid,job.birth);
+  }
+  // Finish checking the other rows so an exit cannot mask a missing
+  // owner, an active service or an unidentified live process later on.
+  let unstable=false;
+  async function probe(pid:number){
+    checkBudget?.();
+    const live=await io.probe(pid);
+    if(live===null){
+      requireWriter(!owners.has(pid) && !services.has(pid) && await (io.gone??confirmedGone)(pid));
+      unstable=true;
+    }
+    return live;
   }
   const pins:Identity[]=[];
   for(const {pid,parent,command,uid} of table.values()){
@@ -60,8 +104,10 @@ export async function captureWriters(site:Site,input:Input,roots:readonly string
       requireWriter(!input.herdr || !command.includes(`${input.herdr.binary} events --json`));
       continue;
     }
-    const live=await io.probe(pid);
+    const live=await probe(pid);
+    if(live===null)continue;
     requireWriter(live?.path && live.boot===boot && live.uid===uid);
+    checkBudget?.();
     const {birth,path,executable}=live,argv=await io.argv(pid);
     requireWriter(argv.length && argv[0]);
     let role:Identity['role'],child:KnownPiChild|undefined;
@@ -74,7 +120,7 @@ export async function captureWriters(site:Site,input:Input,roots:readonly string
       if(client && (argv[0]===client.binary || argv[1]===client.binary || argv.at(-2)==='events' && argv.at(-1)==='--json')){
         const listener=pinEventsClient(argv,client,{path,executable});
         requireWriter(listener && parent===ancestor && uid===host.uid && host.home.owner?.pid===parent);
-        const liveOwner=await io.probe(parent);
+        const liveOwner=await probe(parent);
         requireWriter(liveOwner?.birth===host.home.owner.birth && liveOwner.uid===uid && liveOwner.boot===boot);
         child={session,pid,birth,...listener};
       }else child=childIdentity(site,input,{session,pid,birth,argv},path);
@@ -83,10 +129,13 @@ export async function captureWriters(site:Site,input:Input,roots:readonly string
       requireWriter(kind==='broker' && input.packageDir && argv[0]===path && argv[1]===join(input.packageDir,'dist/intercom/broker.mjs'));
       role='broker';
     }
-    const end=await io.probe(pid);
+    const end=await probe(pid);
+    if(end===null)continue;
     requireWriter(end && end.birth===birth && end.boot===boot && end.executable===executable && end.uid===uid && end.path===path);
     pins.push({pid,uid,boot,birth,path,executable,role,argvSha256:hash(argv),...(child?{child}:{})});
   }
+  if(unstable)return null;
+  checkBudget?.();
   const candidates=new Set(input.sessions.flatMap(row=>ownerFiles(site,row)));
   const captured=former.state.filter(path=>candidates.has(path));
   const terminals=await captureTerminalPins(site,input.sessions,former.state);

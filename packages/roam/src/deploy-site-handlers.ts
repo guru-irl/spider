@@ -1,6 +1,6 @@
 import {macLaunchRoot} from './deploy-mac-pointer';
-import {observeStreams} from './deploy-ledger-delivery';
-import {checkPinnedHandler,checkPinnedCohort,readPinnedStreams,runPinnedSync,syncBackup} from './deploy-sync-process';
+import {observeStreams,observeStatuses,type SyncRow,type Inventory} from './deploy-ledger-delivery';
+import {readPinnedStatuses,checkPinnedHandler,checkPinnedCohort,readPinnedStreams,runPinnedSync,syncBackup} from './deploy-sync-process';
 import {publishedReadiness} from './deploy-published-readiness';
 import {activateMigrationShim} from './deploy-migration-adoption';
 import {loaderExclusion} from './deploy-loader-exclusion';
@@ -154,6 +154,37 @@ async function refresh(ctx:Awaited<ReturnType<typeof physicalTrialGrant>>,worker
   if(input.kind==='conversion') {
     const result=await observeConversion(record,grant.io.preparation,at,input.nonce);
     return {kind:'conversion',pin:publishSitePin(site,at,'conversion.json',encode(result))};
+  }
+  if(input.kind==='sync-status' || input.kind==='handler' || input.kind==='cohort'){
+    const {source,kind}=input,verb=kind==='sync-status'?'db:sync':'db:backup-a';
+    const child=state.children.find(c=>c.target===machine && c.step==='prepare' && c.verb===verb &&
+      c.result?.outcome==='success' && canonicalJson(c.result.pin)===canonicalJson(source));
+    requireSite(child && (kind==='handler' || machine===approved.hub) && !state.events.some(e=>e.kind==='revoke-permits') &&
+      state.roots.some(r=>r.intent.action===child.parent && r.intent.step==='prepare' && !r.result),'delivery-source');
+    const data=readSiteArtifact(site,source.ref),grantSync=await legacy.provision();
+    const cold=grant.io.preparation.cold;
+    await cold(site,at);
+    let result:unknown;
+    if(kind==='sync-status'){
+      const inventory=state.children.find(c=>c.parent===child.parent && c.verb==='db:inventory' && c.sample===0 && c.target===machine)?.result;
+      requireSite(inventory?.outcome==='success' && source.ref.artifact.name==='sync.json','delivery-inventory');
+      const stores=strictFleetJson(readSiteArtifact(site,inventory.pin.ref,64*1048576)) as Inventory;
+      result=await observeStatuses(site,stores,at,cold,strictFleetJson(data) as SyncRow[],approved.machines.filter(m=>m!==machine),
+        (copies,windows)=>readPinnedStatuses(grantSync,copies,windows));
+    }else{
+      const copies=verifiedSyncCopies(site,source.ref);
+      if(kind==='cohort'){
+        const configSha256=checkPinnedCohort(grantSync,copies);
+        result={version:1,scope:approved.cut.scope,hub:machine,configSha256,ok:true,
+          approved:record.scope.cohort.map(({id,core})=>({machine:id,core}))};
+      }else{
+        checkPinnedHandler(grantSync,copies.journal);
+        result={version:1,machine,clear:true};
+      }
+    }
+    await cold(site,at);
+    requireSite(data.equals(readSiteArtifact(site,source.ref)),'delivery-drift');
+    return {kind,pin:publishSitePin(site,at,`${kind}.json`,encode(result))};
   }
   if(input.kind==='backup'){
     const pin=input.source;

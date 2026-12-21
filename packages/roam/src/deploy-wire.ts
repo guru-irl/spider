@@ -249,7 +249,7 @@ type TrialRef=TrialPin['ref'];
 export type TrialInputs={
   activate:{head:Digest;root:Digest};
   deliver:{head:TrialHead;approved:string;log:string};
-  refresh:{head:Digest} & ({kind:'permit';pin:TrialPin}|{kind:'cold';action:Digest;nonce:string}|{kind:'readiness';nonce:string}|{kind:'conversion';nonce:string}|{kind:'backup';source:TrialPin;nonce:string});
+  refresh:{head:Digest} & ({kind:'permit';pin:TrialPin}|{kind:'cold';action:Digest;nonce:string}|{kind:'readiness';nonce:string}|{kind:'conversion';nonce:string}|{kind:'backup'|'handler'|'cohort'|'sync-status';source:TrialPin;nonce:string});
   revoke:{head:Digest;unchanged?:Digest};
   roster:{head:Digest};
   settle:{head:Digest;root:Digest};
@@ -259,7 +259,7 @@ export type TrialInputs={
 export type TrialOutputs={
   activate:TrialPin;
   deliver:{head:Digest};
-  refresh:{kind:'permit'|'readiness'|'backup'|'conversion';pin:TrialPin}|{kind:'cold';pin:TrialPin;observation:TrialRef;expiresAt:number};
+  refresh:{kind:'permit'|'readiness'|'backup'|'conversion'|'handler'|'cohort'|'sync-status';pin:TrialPin}|{kind:'cold';pin:TrialPin;observation:TrialRef;expiresAt:number};
   revoke:{revoked:true};
   roster:{sessions:readonly Session[]};
   settle:{pending:number;syncRevoked:boolean;launchesRevoked:boolean};
@@ -304,7 +304,7 @@ export function parseTrialInput<V extends TrialVerb>(verb:V,bytes:Buffer):TrialI
     case 'refresh':check(shape(v,'head kind pin') && v.kind==='permit' && trialPin(v.pin) ||
       shape(v,'head kind nonce') && (v.kind==='readiness'||v.kind==='conversion') && isMachineId(v.nonce) ||
       shape(v,'head kind action nonce') && v.kind==='cold' && digest(v.action) && isMachineId(v.nonce) ||
-      shape(v,'head kind source nonce') && v.kind==='backup' && trialPin(v.source) && isMachineId(v.nonce));break;
+      shape(v,'head kind source nonce') && (v.kind==='backup'||v.kind==='handler'||v.kind==='cohort'||v.kind==='sync-status') && trialPin(v.source) && isMachineId(v.nonce));break;
     case 'revoke':check(shape(v,'head','unchanged') && (!Object.hasOwn(v,'unchanged') || digest(v.unchanged)));break;
     case 'roster':check(shape(v,'head'));break;
     case 'activate':case 'settle':check(shape(v,'head root') && digest(v.root));break;
@@ -318,7 +318,7 @@ export function parseTrialOutput<V extends TrialVerb>(verb:V,bytes:Buffer):Trial
   const v=trialObject(bytes,trialLimit);
   switch(verb) {
     case 'deliver':check(shape(v,'head') && digest(v.head));break;
-    case 'refresh':check(shape(v,'kind pin') && (v.kind==='permit'||v.kind==='backup'||v.kind==='readiness'||v.kind==='conversion') && trialPin(v.pin) ||
+    case 'refresh':check(shape(v,'kind pin') && (v.kind==='permit'||v.kind==='backup'||v.kind==='readiness'||v.kind==='conversion'||v.kind==='handler'||v.kind==='cohort'||v.kind==='sync-status') && trialPin(v.pin) ||
       shape(v,'kind pin observation expiresAt') && v.kind==='cold' && trialPin(v.pin) && trialRef(v.observation) && uint(v.expiresAt));break;
     case 'revoke':check(shape(v,'revoked') && v.revoked===true);break;
     case 'roster':check(shape(v,'sessions') && Array.isArray(v.sessions) && v.sessions.length<=1024 && v.sessions.every(s=>!!parseSession(s)));break;

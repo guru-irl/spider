@@ -314,12 +314,9 @@ export function checkDeliveryVerdicts(cut:Cut,proof:DeliveryProof,samples:readon
   hold(sameSet([...reading.keys()],Object.keys(cut.old)) && sameSet(proof.context.sites.map(s=>s.machine),Object.keys(cut.old)) &&
     equal(proof.verdicts,deliveryVerdicts(cut,proof.context,reading)));
 }
-export async function observeStreams(site:Site,inventory:Inventory,at:At,cold:Cold,
-  read:(copies:readonly string[])=>unknown,now:()=>number=Date.now):Promise<Artifact> {
-  try {
-    hold(at.slot==="act" || /^observe-[a-f0-9]{32}$/.test(at.slot));
+async function privateCopies<T>(site:Site,inventory:Inventory,at:At,cold:Cold,read:(copies:readonly string[])=>T){
+    hold(at.slot==='act' || /^observe-[a-f0-9]{32}$/.test(at.slot));
     checkCold(await cold(site,at));
-    inventory=parseInventory(inventory,site.machine,at.run);
     const dir=dirname(artifactPath(site,at.run,at.action,at.slot,"streams.json"));
     const temp=mkdtempSync(join(dir,".streams-"));
     try {
@@ -329,14 +326,34 @@ export async function observeStreams(site:Site,inventory:Inventory,at:At,cold:Co
         writeFileSync(copy,databaseBytes(file,256*1024*1024),{flag:"wx",mode:0o600});
         return copy;
       });
-      const rows=read(copies);
-      hold(Array.isArray(rows) && rows.length===copies.length);
-      const sample=parseSample({version:1,machine:site.machine,inventory:inventory.digest,capturedAt:now(),
-        stores:rows.filter(row=>row!==null),unassigned:inventory.stores.filter((_,i)=>rows[i]===null)});
+      const value=read(copies);
       checkCold(await cold(site,at));
-      return saveSample(site,at,sample);
+      return value;
     } finally { rmSync(temp,{recursive:true}); }
-  } catch { throw Error("delivery-held"); }
+}
+export async function observeStatuses(site:Site,inventory:Inventory,at:At,cold:Cold,windows:readonly SyncRow[],peers:readonly string[],
+  read:(copies:readonly string[],windows:readonly SyncRow[])=>SyncStatus[]):Promise<SyncStatus[]>{
+  const checked=parseWindows(windows,peers),input=parseInventory(inventory,site.machine,at.run);
+  hold(site.role==='hub' && peers.length>0);
+  const rows=await privateCopies(site,input,at,cold,files=>read(files,checked));
+  hold(sameSet(rows.map(r=>r.machine),peers));
+  for(const w of checked){
+    const row=rows.find(r=>r.machine===w.machine);
+    hold(row && row.connected===true && natural(row.backlog) && natural(row.lastSyncAt) && row.lastSyncAt>=w.startedAt &&
+      row.lastSyncAt<=w.finishedAt && natural(row.observedAt) && row.observedAt>=w.finishedAt && row.observedAt<=Date.now());
+  }
+  return rows;
+}
+export async function observeStreams(site:Site,inventory:Inventory,at:At,cold:Cold,
+  read:(copies:readonly string[])=>unknown,now:()=>number=Date.now):Promise<Artifact> {
+  try {
+    inventory=parseInventory(inventory,site.machine,at.run);
+    const rows=await privateCopies(site,inventory,at,cold,read);
+    hold(Array.isArray(rows) && rows.length===inventory.stores.length);
+    const sample=parseSample({version:1,machine:site.machine,inventory:inventory.digest,capturedAt:now(),
+      stores:rows.filter(row=>row!==null),unassigned:inventory.stores.filter((_,i)=>rows[i]===null)});
+    return saveSample(site,at,sample);
+  } catch { throw Error('delivery-held'); }
 }
 function saveSample(site:Site,at:At,sample:StreamSample):Artifact {
   const data=Buffer.from(canonicalJson(sample)); hold(data.length<=64*1024*1024);

@@ -111,8 +111,7 @@ export function hubChannel(owner:OwnerDeployment,spec:MigrationSpec,facts:Record
       return ack.head;
     });
   }
-  async function refresh(machine:Machine,request:Omit<Extract<TrialInputs['refresh'],{kind:'permit'}>,'head'>|
-    {kind:'cold';nonce:string;action:string}|{kind:'backup';nonce:string;source:Pin}|{kind:'readiness';nonce:string}|{kind:'conversion';nonce:string},revision?:number) {
+  async function refresh(machine:Machine,request:RefreshRequest,revision?:number) {
     const head=await deliver(machine,revision);
     const response=await invoke(machine,'refresh',{...request,head});
     requireHub(response.kind===request.kind && response.pin.machine===machine && response.pin.ref.from.run===spec.run,'refresh-origin');

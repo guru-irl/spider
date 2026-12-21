@@ -8,6 +8,8 @@ import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { bindSession, openForWrite, openGlobal, openDbAt, parsePullRequest, paths, resolveProject, setGlobalDbPathForTests, type Db } from "@spider/db-core";
 import { enqueueSkillReview, runSkillReviewQueue, SkillStore } from "@spider/organism";
 import { sweepRepository } from "@spider/context";
+import { leaseSnapshot, previous, previousRow, publishReport, requestReport, submitDraft, unresolved, type Owner } from "@spider/ledger";
+import { reportNotices } from "../ledger/notices";
 import { openDecisionStore } from "../decisions/store";
 import { HostOrganismRuntime } from "../organism-runtime";
 import { liveStore } from "../session-run-db";
@@ -392,6 +394,38 @@ it("does not write session bookkeeping merely by resolving an organism worker", 
   try { expect(db.prepare("SELECT count(*) FROM sessions WHERE id='resolve-only'").pluck().get()).toBe(0); }
   finally { db.close(); }
   expect(stores(cwd)).toEqual({ ...empty, project: true });
+});
+
+it("registers an existing unlisted worktree before a startup failure receipt", () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const cwd = root(), f = setup(cwd), file = join(cwd, ".spider", "project.db");
+  openDbAt(file, "worktree").close();
+  const runtime = new HostOrganismRuntime(async () => null);
+  try { runtime.recordSetupFailure("startup", new Error("fixture failure"), f.ctx); }
+  finally { runtime.dispose(); }
+  expect(stores(cwd)).toEqual({ project: true, repo: true, registrations: [cwd] });
+  const db = openDbAt(file, "worktree");
+  try { expect(db.prepare("SELECT count(*) FROM run_events WHERE session_id=? AND summary LIKE 'organism drain%'").pluck().get(f.session.getSessionId())).toBe(1); }
+  finally { db.close(); }
+});
+
+it("registers an existing unlisted worktree before recovering a status notice", async () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const cwd = root(), file = join(cwd, ".spider", "project.db"), sessionId = "notice-parent";
+  const db = openDbAt(file, "worktree"), owner: Owner = { project: cwd, sessionId, home: "native" };
+  db.prepare("INSERT INTO sessions(id,started_at,origin_machine) SELECT ?,1,machine_id FROM roam_meta WHERE id=1").run(sessionId);
+  const group = requestReport(db, owner, { eventId: "fixture", ready: true });
+  const snapshot = leaseSnapshot(db, owner, group, "reporter", { previous, previousRow, unresolved, isCurrentRun: () => true });
+  submitDraft(snapshot, { kind: "overview", text: "Fixture status", unresolvedReviewCount: 0 });
+  const publication = publishReport(db, owner, { snapshot });
+  db.close();
+  const deferred = liveStore(resolveProject(cwd, { mode: "read-only" }), "worktree", sessionId);
+  try {
+    const notices = reportNotices(deferred, owner, () => true, { historyDbPath: file });
+    expect(await notices.deliverNotice(publication.publicationId)).toBe("acknowledged");
+    expect(deferred.prepare("SELECT acknowledged_at FROM ledger_notice_intents WHERE publication_id=?").pluck().get(publication.publicationId)).not.toBeNull();
+  } finally { deferred.close(); }
+  expect(stores(cwd)).toEqual({ project: true, repo: true, registrations: [cwd] });
 });
 
 it("registers an existing unlisted worktree when tracking a tool call", async () => {

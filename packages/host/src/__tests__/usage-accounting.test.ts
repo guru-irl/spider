@@ -327,6 +327,49 @@ it("decision update registers an existing unlisted worktree", () => {
   expect(stores(cwd)).toEqual({ project: true, repo: true, registrations: [cwd] });
 });
 
+it.each(["withdraw", "answer", "seen", "delivered", "pull-request-result"] as const)(
+  "registers an existing unlisted worktree on decision %s", op => {
+    vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+    const cwd = root(), sessionId = `decision-${op}`, db = openDbAt(join(cwd, ".spider", "project.db"), "worktree");
+    const original = openDecisionStore(db, sessionId);
+    original.post({ title: "A decision", why: "The choice changes how the fixture is processed.", question: "Which option?", options: [{ label: "One", effect: "Choose the first option." }, { label: "Two", effect: "Choose the second option." }], multiSelect: false, waiting: false });
+    if (op === "delivered") original.answer({ id: "D1", revision: 1, answer: { kind: "custom", text: "chosen" } });
+    if (op === "pull-request-result") original.editPullRequests([parsePullRequest("https://github.com/example/project/pull/1")!], []);
+    db.close();
+    const deferred = liveStore(resolveProject(cwd, { mode: "read-only" }), "worktree", sessionId);
+    try {
+      const store = openDecisionStore(deferred, sessionId);
+      if (op === "withdraw") expect(store.withdraw("D1", "No longer needed").state).toBe("withdrawn");
+      if (op === "answer") expect(store.answer({ id: "D1", revision: 1, answer: { kind: "custom", text: "chosen" } }).state).toBe("answered");
+      if (op === "seen") { store.markSeen("D1", 1); expect(store.list()[0].seenRevision).toBe(1); }
+      if (op === "delivered") { store.markDelivered("D1"); expect(store.pendingAnswers()).toEqual([]); }
+      if (op === "pull-request-result") {
+        expect(store.savePullRequestResult(store.listPullRequests()[0], { kind: "open", title: "Verified PR" }, 123)).toBe(true);
+        expect(store.listPullRequests()[0].title).toBe("Verified PR");
+      }
+    } finally { deferred.close(); }
+    expect(stores(cwd)).toEqual({ project: true, repo: true, registrations: [cwd] });
+  },
+);
+
+it.each(["upsert", "touch", "state", "pinned"] as const)(
+  "registers an existing unlisted repo on skill %s", op => {
+    vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+    const cwd = root(), db = openDbAt(join(cwd, ".spider", "repo.db"), "repo");
+    new SkillStore(db).upsert({ name: "example" }); db.close();
+    const deferred = liveStore(resolveProject(cwd, { mode: "read-only" }), "repo");
+    try {
+      const skills = new SkillStore(deferred);
+      if (op === "upsert") skills.upsert({ name: "example", category: "fixture" });
+      if (op === "touch") skills.touch("example", "use");
+      if (op === "state") skills.setState("example", "stale");
+      if (op === "pinned") skills.setPinned("example", true);
+      expect(skills.get("example")).toMatchObject(op === "upsert" ? { category: "fixture" } : op === "touch" ? { useCount: 1 } : op === "state" ? { state: "stale" } : { pinned: true });
+    } finally { deferred.close(); }
+    expect(stores(cwd)).toEqual({ project: true, repo: true, registrations: [cwd] });
+  },
+);
+
 it("scheduled curation registers an existing unlisted repo", async () => {
   vi.stubEnv("PI_SUBAGENT_CHILD", "0");
   const cwd = root(), sessionId = "curation-probe";

@@ -6,6 +6,7 @@ import { readApprovedPriorTree } from "./deploy-prior-tree";
 import { readPublishedRecord, type ShimExpectation } from "./deploy-publication-record";
 import { captureLegacyShim, inertNotice } from "./deploy-legacy-shim";
 import { canonicalJson, strictFleetJson, type Site } from "./deploy-wire";
+import { relevantManager } from './deploy-manager-relevance';
 import type { DeployManagerPolicy } from "./deploy-ledger-policy";
 import type { InstalledPin, ShimEvidence } from "./deploy-snapshot-facts";
 
@@ -223,8 +224,12 @@ export async function observeManagerInventory(platform:"darwin"|"linux",uid:numb
     if (mac && !/^PID\s+Status\s+Label$/.test(lines.shift()?.trim() ?? "")) throw Error("snapshot-managers");
     for(const line of lines) {
       const fields=line.trim().split(/\s+/),id=fields[mac?2:0];
-      if (!id || fields.length<(mac?3:2) || mac && fields.length!==3 || !managerId(id)) throw Error("snapshot-managers");
-      if (ids.has(id) || id.startsWith(mac?"com.spider.":"spider-")) listed.add(id);
+      if (!id || !relevantManager(platform,id,ids)) {
+        if(fields.some(field=>relevantManager(platform,field,ids))) throw Error('snapshot-managers');
+        continue;
+      }
+      if (fields.length<(mac?3:2) || mac && fields.length!==3 || !managerId(id)) throw Error("snapshot-managers");
+      listed.add(id);
     }
   }
   const registered=new Set(listed),files=new Map<string,string>();
@@ -233,23 +238,31 @@ export async function observeManagerInventory(platform:"darwin"|"linux",uid:numb
     const text=await command([...ctl,"print-disabled",`gui/${uid}`]),lines=text.split(/\r?\n/).filter(line=>line.trim());
     if (lines.shift()?.trim()!=="disabled services = {" || lines.pop()?.trim()!=="}") throw Error("snapshot-managers");
     for(const line of lines) {
+      const raw=/^\s*"([^"]*)"/.exec(line)?.[1];
+      if (!raw) {
+        if (/^\s*"com\.spider\./.test(line) || [...ids].some(id=>line.trimStart().startsWith(`"${id}`))) throw Error("snapshot-managers");
+        continue;
+      }
+      if (!relevantManager(platform,raw,ids)) continue;
       const match=/^\s*"([A-Za-z0-9][A-Za-z0-9_.@:-]{0,254})"\s*=>\s*(enabled|disabled)\s*$/.exec(line);
       if (!match || disabled.has(match[1])) throw Error("snapshot-managers");
       disabled.set(match[1],match[2]==="disabled");
-      if (ids.has(match[1]) || match[1].startsWith("com.spider.")) listed.add(match[1]);
+      listed.add(match[1]);
     }
     if (!canonicalPath(agents)) throw Error("snapshot-managers");
     const dir=lstatSync(agents,{throwIfNoEntry:false});
     if (dir) {
       if (!dir.isDirectory() || realpathSync(agents)!==agents) throw Error("snapshot-managers");
-      const names=readdirSync(agents).filter(name=>name.endsWith(".plist"));
+      const names=readdirSync(agents).filter(name=>name.endsWith('.plist') && relevantManager(platform,name.slice(0,-6),ids));
       if (names.length>4096) throw Error("snapshot-managers");
       for(const name of names) {
-        const file=join(agents,name),before=observedFile(file,1048576);
+        const file=join(agents,name),identity=lstatSync(file,{bigint:true});
+        if (!identity.isFile() || identity.uid!==BigInt(process.getuid!())) throw Error("snapshot-managers");
+        const before=observedFile(file,1048576);
         const id=(await command(["/usr/bin/plutil","-extract","Label","raw","-o","-","--",file])).replace(/\n$/,"");
-        if (!before.equals(observedFile(file,1048576)) || !id || /[\r\n]/.test(id)) throw Error("snapshot-managers");
-        if (!ids.has(id) && !id.startsWith("com.spider.")) continue;
-        if (!managerId(id) || files.has(id)) throw Error("snapshot-managers");
+        const after=lstatSync(file,{bigint:true});
+        if (!before.equals(observedFile(file,1048576)) || after.dev!==identity.dev || after.ino!==identity.ino || after.uid!==identity.uid ||
+            !managerId(id) || `${id}.plist`!==name || files.has(id)) throw Error("snapshot-managers");
         files.set(id,file);listed.add(id);
       }
     }

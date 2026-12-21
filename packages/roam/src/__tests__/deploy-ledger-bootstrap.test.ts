@@ -1,6 +1,6 @@
 import {helperPins} from './deploy-helper-fixture';
 import { createHash } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { runInNewContext } from "node:vm";
 import { expect, it, onTestFinished } from "vitest";
@@ -9,9 +9,10 @@ import { nativeInput } from "../../../db-core/src/__tests__/fixtures/upgrade-pla
 import { canonicalScopedJson } from "@spider/db-core/roam/scoped-prefix";
 import { collectToFile } from "../ledger-upgrade-inventory";
 import { main as roamMain } from "../cli";
-import { captureLegacyShim, installLegacyFence, observeLegacyFence, recoverLegacyShim, saveLegacyFence } from "../deploy-legacy-shim";
+import { captureLegacyShim, installLegacyFence, observeLegacyFence, recoverLegacyShim, reconcileHeldShim, saveLegacyFence } from "../deploy-legacy-shim";
+import * as shimRecovery from '../deploy-legacy-shim';
 import { assertLegacyBuildEvidence, assertLegacyLoaderEvidence, calculateLegacySpace, legacyHooks, type LegacyBuildEvidence, type LegacyPorts, type LoaderEvidence } from "../deploy-ledger-bootstrap";
-import { actionId, canonicalJson, type Artifact, type Request } from "../deploy-wire";
+import { actionId, artifactPath, canonicalJson, type Artifact, type Request } from "../deploy-wire";
 // @ts-expect-error Release utility is JavaScript and has no separate declaration.
 import { registerLegacySelectionProbe } from "../../../../scripts/release/legacy-selection-probe.mjs";
 // @ts-expect-error Release utility is JavaScript and has no separate declaration.
@@ -86,6 +87,29 @@ it.each([false,true])('inert loader only notifies, without store, service, DB or
   load();expect(effects).toEqual(before);expect(notices).toEqual([expect.stringContaining(run)]);
 });
 
+it('reuses an exact fence journal and inert shim after an interrupted write',async()=>{
+  const {site,shim}=fixture(),original=captureLegacyShim(shim);
+  const journal=saveLegacyFence(site,at,original);
+  expect(saveLegacyFence(site,at,original)).toEqual(journal);
+  const file=artifactPath(site,at.run,at.action,at.slot,journal.name),saved=readFileSync(file);
+  writeFileSync(file,'conflict');
+  expect(()=>saveLegacyFence(site,at,original)).toThrow();
+  expect(readFileSync(file,'utf8')).toBe('conflict');
+  writeFileSync(file,saved);
+  let guards=0;
+  await installLegacyFence(site,at,journal,async()=>{guards++;});
+  await installLegacyFence(site,at,journal,async()=>{guards++;});
+  expect(guards).toBe(3);
+  expect(observeLegacyFence(site,at,journal)).toBe('after');
+});
+
+it('cleans the fence temporary file if a later guard fails',async()=>{
+  const {site,shim}=fixture(),journal=saveLegacyFence(site,at,captureLegacyShim(shim));let calls=0;
+  await expect(installLegacyFence(site,at,journal,async()=>{if(++calls===2)throw Error('guard');})).rejects.toThrow('guard');
+  expect(observeLegacyFence(site,at,journal)).toBe('before');
+  expect(readdirSync(join(site.agentDir,'extensions')).filter(name=>name.startsWith('.spider-fence-'))).toEqual([]);
+});
+
 it("worker dies after inert rename: a fresh observation permits exact old bytes and mode to be recovered", async () => {
   const {site,shim} = fixture();
   const before = captureLegacyShim(shim);
@@ -97,6 +121,23 @@ it("worker dies after inert rename: a fresh observation permits exact old bytes 
   expect(readFileSync(shim)).toEqual(oldBytes);
   expect(statSync(shim).mode & 0o7777).toBe(0o640);
   expect(startPi(shim).opens).toBe(1);
+});
+
+it('restores a held shim to its exact original bytes and replays its chained receipt',async()=>{
+  const {site,shim}=fixture(),original=captureLegacyShim(shim),journal=saveLegacyFence(site,at,original);
+  await installLegacyFence(site,at,journal,async()=>{});
+  const holdData=Buffer.from(canonicalJson({run,reason:'pause-failed'})),holdName='pause-hold.json';
+  writeFileSync(artifactPath(site,run,action,'act',holdName),holdData,{mode:0o600});
+  const hold={from:at,artifact:{name:holdName,bytes:holdData.length,sha256:createHash('sha256').update(holdData).digest('hex')}};
+  const recover=(shimRecovery as unknown as {restoreHeldLegacy?:Function}).restoreHeldLegacy;
+  expect(recover).toBeTypeOf('function');
+  let guards=0;await expect(recover!(site,at,journal,original,hold,async()=>{if(++guards===4)throw Error('interrupted');})).rejects.toThrow();
+  expect(readFileSync(shim)).toEqual(oldBytes);
+  const receipt=await recover!(site,at,journal,original,hold,async()=>{});
+  expect(readFileSync(shim)).toEqual(oldBytes);expect(statSync(shim).mode & 0o7777).toBe(original.mode);
+  expect(await recover!(site,at,journal,original,hold,async()=>{})).toEqual(receipt);
+  writeFileSync(shim,'conflicting loader');
+  await expect(recover!(site,at,journal,original,hold,async()=>{})).rejects.toThrow('legacy-shim-unverified');
 });
 
 it("second loader or unguarded prompt refuses before maintenance", () => {
@@ -250,9 +291,14 @@ it("synthetic hooks require bound proof before fencing and hold without a restor
   const fence = request("pause",0,inputs); mkdirSync(join(site.runDir,run,fence.action,"act"),{recursive:true,mode:0o700});
   await expect(hooks.fence(site,fence)).rejects.toThrow('legacy-capability-unverified');
   let guards=0;
+  const original=captureLegacyShim(shim),fenceAt={run,action:fence.action,slot:'act'};
+  const prepared=saveLegacyFence(site,fenceAt,original);
   const journal = await hooks.fence(site,fence,async()=>{guards++;});
+  expect(journal).toEqual(prepared);
   expect(guards).toBe(2);
   expect(startPi(shim).opens).toBe(0);
+  expect(await hooks.fence(site,fence,async()=>{guards++;})).toEqual(journal);
+  expect(guards).toBe(3);
   inputs = {journal:{artifact:journal,from:{run,action:fence.action,slot:"act"}}};
   const restore = request("restart",0,inputs); mkdirSync(join(site.runDir,run,restore.action,"act"),{recursive:true,mode:0o700});
   await expect(hooks.restoreShim(site,restore)).rejects.toThrow("legacy-wrapper-unavailable");
@@ -297,4 +343,21 @@ it("an unguarded prompt refuses the fence and leaves the old loader unchanged", 
   await expect(installLegacyFence(site,at,journal,async () => { throw Error("input-not-blocked"); })).rejects.toThrow("input-not-blocked");
   expect(observeLegacyFence(site,at,journal)).toBe("before");
   expect(readFileSync(shim)).toEqual(oldBytes);
+});
+
+it.each(['original','saved','inert'] as const)('restoration rechecks a held pause at the %s shim without issuing a permit',async phase=>{
+  const {site,shim}=fixture(),snapshot=captureLegacyShim(shim);
+  if (phase!=="original") {
+    const journal=saveLegacyFence(site,at,snapshot);
+    if(phase==="inert")await installLegacyFence(site,at,journal,async()=>{});
+  }
+  const before=readFileSync(shim);
+  await expect(reconcileHeldShim(site,at,snapshot,async()=>{throw Error('restarter-unverified');})).rejects.toThrow();
+  expect(readFileSync(shim)).toEqual(before);
+  await expect(reconcileHeldShim(site,at,{...snapshot,sha256:'b'.repeat(64)},async()=>{})).rejects.toThrow();
+  expect(readFileSync(shim)).toEqual(before);
+  const ref=await reconcileHeldShim(site,at,snapshot,async()=>{});
+  expect(observeLegacyFence(site,at,ref)).toBe('after');
+  expect(startPi(shim).opens).toBe(0);
+  expect(await reconcileHeldShim(site,at,snapshot,async()=>{})).toEqual(ref);
 });

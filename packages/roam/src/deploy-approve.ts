@@ -265,6 +265,7 @@ export async function applyTrial(root:string,approval:Approval):Promise<import('
   return readTrialEvidence(root,approval,apply.cut,async()=>({trial,apply}));
 }
 
+const LAUNCH_WINDOW_MARGIN_MS = 5_000;
 export function requireMigrationWindow(value:MigrationApproval|undefined,now:number = Date.now()):void {
   if (value && (!Number.isSafeInteger(now) || now < value.window.start || now >= value.window.end)) throw Error("approval-window");
 }
@@ -368,6 +369,7 @@ export async function useDeployApproval<T>(root:string,approval:Approval,release
     if (canonicalJson(await readApproval(root,release.archiveSha256)) !== canonicalJson(approval) ||
         !privateBytes(join(base,"approval-bindings",`${approval.attempt}.json`),1048576).equals(bytes)) throw Error("approval-changed");
     const marker = Buffer.from(canonicalJson({version:1,attempt:approval.attempt,archiveSha256:approval.archiveSha256}));
+    requireMigrationWindow(migration,Date.now()+LAUNCH_WINDOW_MARGIN_MS);
     publishEvidence(used,marker);
     if (pin) await checkCutForLaunch(root,approval,pin,{
       now:Date.now,

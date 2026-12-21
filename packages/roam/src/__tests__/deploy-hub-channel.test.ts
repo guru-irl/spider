@@ -50,10 +50,14 @@ test('eight site deliveries survive a lost ack without trusting a substituted cu
   const owner={archive,sites,retained:{scope:{}},approval:{manifestSha256:digest(encode(manifest))}} as unknown as OwnerDeployment;
   const facts=Object.fromEntries(machines.map(m=>[m,{sessions:[],rosterSha256:sessionDigest([])}])) as unknown as Record<string,SnapshotFacts>;
   const docs:EnrollmentReader=async site=>({approved:{installedBuilds:[],managers:{route:{coreId:site.machine,socket:'/fixture'},platform:'linux',uid:501,listed:[],units:[]},roots:{},installed:{treeSha256:'a'.repeat(64)},readiness:{},staticInspection:{},shim:{}},current:{}});
-  let lost=true;
-  const send=(async (_:OwnerDeployment,m:string,verb:string,input:TrialInputs['deliver'])=>{
+  let lost=true;const recoveries:TrialInputs['recover-manager'][]=[];
+  const send=(async (_:OwnerDeployment,m:string,verb:string,input:TrialInputs['deliver']|TrialInputs['recover-manager'])=>{
+    if(verb==='recover-manager'){
+      recoveries.push(input as TrialInputs['recover-manager']);
+      return recoveries.length===1?{status:'held',reason:'manager-recovery-after-latch'}:{status:'recovered'};
+    }
     expect(verb).toBe('deliver');
-    const result=await retainTrialDelivery(join(sites.get(m)!.ctx.site.runDir,run,'site'),input);
+    const result=await retainTrialDelivery(join(sites.get(m)!.ctx.site.runDir,run,'site'),input as TrialInputs['deliver']);
     if(lost){lost=false;throw Error('lost-reply');}
     return result;
   }) as typeof trialControl;
@@ -71,6 +75,12 @@ test('eight site deliveries survive a lost ack without trusting a substituted cu
     expect(saved).toMatchObject({seq:0,digest:head,prev:null,log});
     expect(await open().deliver(m,0)).toBe(head);
   }
+  const state={specSha256:digest(encode(spec)),revision:0} as import('../fleet-migration').MigrationState;
+  const actor=await open().target(state,sites.get(hub)! as unknown as import('../deploy-compose').ComposedSite);
+  expect(actor.recoverManager).toBeTypeOf('function');
+  await expect(actor.recoverManager!()).rejects.toThrow('manager-recovery-after-latch');
+  expect(await actor.recoverManager!()).toBe('recovered');
+  expect(recoveries[0].head).toBe(recoveries[1].head);expect(recoveries[0].nonce).not.toBe(recoveries[1].nonce);
   const cursor=join(dir,'deliveries',hub,'cursor.json');
   save(cursor,{...JSON.parse(readFileSync(cursor,'utf8')),head:'f'.repeat(64)});
   await expect(open().deliver(hub,0)).rejects.toThrow('head-fork');

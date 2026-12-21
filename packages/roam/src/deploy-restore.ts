@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
+import { lstatSync } from 'node:fs';
 import { join } from 'node:path';
 import { isDeepStrictEqual as same } from 'node:util';
 import { journalStep, readInputs } from './deploy-action';
@@ -272,6 +273,16 @@ async function finish(c:Context,artifacts:Artifact[]) {
     await setAdmission(site.root,q.run,'normal');
   }
   await c.fence('normal');
+  if(c.plan.strict==='migration' && c.plan.release.kind!=='published'){
+    const closed=c.plan.closed;
+    requireState(closed && !readPause(site.root),'admission-recovery-unproven');
+    const name='admission-restored.json',file=artifactPath(site,q.run,q.action,'act',name);
+    const data=Buffer.from(canonicalJson({version:1,run:q.run,machine:site.machine,generation:c.plan.generation,mode:'normal',
+      previous:closed.artifact.sha256,journal:c.plan.journal.artifact.sha256}));
+    if(!lstatSync(file,{throwIfNoEntry:false}))publishEvidence(file,data);
+    requireState(privateBytes(file,4096).equals(data),'admission-recovery-unproven');
+    artifacts.push({name,bytes:data.length,sha256:hash(data)});
+  }
   try { await external(c,terminals,artifacts); }
   catch { throw Error('keep not restored'); }
 }

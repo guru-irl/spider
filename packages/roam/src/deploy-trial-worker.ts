@@ -31,6 +31,7 @@ export function bindRetirementWriterExclusion(site:Site,early:Pick<NonNullable<S
 
 type Ref=Pin['ref'];
 export type TargetTrial = {
+  recoverManager?():Promise<'none'|'pending'|'recovered'>;
   refresh(pin:Pin):Promise<Pin>;
   revoke():Promise<void>;
   roster():readonly Session[] | Promise<readonly Session[]>;

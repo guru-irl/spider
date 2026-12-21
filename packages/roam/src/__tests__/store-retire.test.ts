@@ -141,7 +141,8 @@ it("records an unlocated transcript only after proving the stale binding root ab
 });
 
 it.each(['absent-registration','stub-store'] as const)('holds %s cwd-dependent retirement for another macOS human',async kind=>{
-  const f=fixture(kind),uid=501,foreign=502;
+  const f=fixture(kind),uid=process.getuid!(),foreign=uid===501?502:501;
+  if (kind==='stub-store') {chmodSync(f.dbPath,0o600);chmodSync(dirname(f.dbPath),0o700);}
   if (kind==='absent-registration') {
     f.edit('INSERT INTO session_bindings VALUES (?,?,1)','session',f.project);
     writeFileSync(f.expectFile,canonicalJson([f.entry,bindingEntry(f)]),{mode:0o600});
@@ -1911,7 +1912,11 @@ it("keeps typeless pathname descriptors as unknown and ignores non-file records"
   const prefix = "p12\0fcwd\0tDIR\0n/project\0\n";
   expect(parseRetireLsof(`${prefix}f8u\0nprotocol unavailable\0\n`)).toEqual([{ pid: 12, fd: "cwd", path: "/project" }]);
   expect(parseRetireLsof(`${prefix}f8u\0n/project/unknown\0\n`)).toEqual([{ pid: 12, fd: "cwd", path: "/project" }, { pid: 12, fd: "8u", path: "/project/unknown", kind: "unknown" }]);
-  expect(() => parseRetireLsof(`${prefix}f8u\0D0x7b\0i456\0nprotocol unavailable\0\n`)).toThrow("holder-output-invalid");
+  expect(parseRetireLsof(`${prefix}f8u\0D0x7b\0i456\0nprotocol unavailable\0\n`)).toEqual([{ pid: 12, fd: "cwd", path: "/project" }]);
+  expect(parseRetireLsof(`${prefix}f8u\0f9u\0D0x7b\0i456\0n/project/db\0\n`)).toEqual([
+    { pid: 12, fd: "cwd", path: "/project" },
+    { pid: 12, fd: "9u", path: "/project/db", dev: "123", ino: "456" },
+  ]);
 });
 
 it("reports a typeless descriptor only for its relevant candidate", async () => {
@@ -1928,7 +1933,7 @@ it("ignores irrelevant lsof types and nameless pipes", () => {
 
 it("requires same-user coverage and applies modes only for another human UID", async () => {
   const f = fixture("stub-store"), uid = process.getuid!(), foreign = uid === 999 ? 998 : 999;
-  chmodSync(f.dbPath, 0o600); chmodSync(f.anchor, 0o770);
+  chmodSync(f.dbPath, 0o600); chmodSync(dirname(f.dbPath), 0o700); chmodSync(f.anchor, 0o770);
   const rows = [{ pid: 1, uid: 0 }, { pid: 2, uid: 499 }, { pid: 3, uid: 500 }].filter(row => row.uid !== uid);
   rows.push({ pid: 12, uid }, { pid: 13, uid: foreign });
   const trustedUids = Object.fromEntries(rows.filter(row => row.uid !== uid && row.uid < 501).map(row => [String(row.uid), 1]));
@@ -2145,7 +2150,7 @@ function deniedLinuxRetireFixture() {
     mkdirSync(join(dir, 'fd'), { recursive: true });
     writeFileSync(join(dir, 'stat'), `${pid} (fixture) S 1 1\n`);
     writeFileSync(join(dir, 'status'), `Uid:\t${account}\t${account}\t${account}\t${account}\n`);
-    if (argv) writeFileSync(join(dir, 'cmdline'), `${argv.join('\0')}\0`);
+    if (argv) {writeFileSync(join(dir, 'cmdline'), `${argv.join('\0')}\0`);writeFileSync(join(dir,'comm'),`${basename(argv[0])}\n`);}
     symlinkSync(f.anchor, join(dir, 'cwd'));
     if (options.held) symlinkSync(options.held, join(dir, 'fd', '3'));
     if (options.cwd) denied.add(join(dir, 'cwd'));
@@ -2192,6 +2197,22 @@ it('holds a process with an explicitly unreadable cmdline', async () => {
   await expect(retireStores({ ...f, holders: port })).rejects.toThrow('holder-unknown');
 });
 
+it('reports store-held when a non-dumpable process only has a selected shm DMS lock', async () => {
+  const {f,proc,addProcess,lock}=deniedLinuxRetireFixture(),shm=`${f.dbPath}-shm`,wal=`${f.dbPath}-wal`;
+  writeFileSync(shm,'shm');writeFileSync(wal,'');
+  addProcess(101,['/usr/bin/systemd','--user'],{cwd:true,fd:true});
+  lock(shm,101);
+  writeFileSync(join(proc,'locks'),readFileSync(join(proc,'locks'),'utf8').replace(' 0 EOF',' 128 128'));
+  let scanned:readonly string[]=[];
+  const port=createRetireHolderPort({
+    scan:async(_candidates,_dbPaths,ids=[],locations=[])=>linuxRetireScan(proc,ids,locations,join(f.root,'login.defs')),
+    holders:paths=>{scanned=[...paths];return productionHolders(paths,{platform:'linux',procRoot:proc,loginDefs:join(f.root,'login.defs')});},
+    probe:async()=> 'live',birth:async()=> 'birth',
+  });
+  await expect(retireStores({...f,holders:port})).rejects.toThrow('store-held');
+  expect(scanned).toEqual(expect.arrayContaining([f.dbPath,wal,shm]));
+});
+
 it('holds an inaccessible same-uid non-Pi process with a selected sidecar lock', async () => {
   const { f, addProcess, lock, port } = deniedLinuxRetireFixture();
   const shm = `${f.dbPath}-shm`; writeFileSync(shm, 'sidecar');
@@ -2209,6 +2230,25 @@ it.each(([
   const { f, addProcess, port } = deniedLinuxRetireFixture();
   addProcess(101, argv ? [...argv] : null, { [kind]: true });
   await expect(retireStores({ ...f, holders: port })).rejects.toThrow('holder-unknown');
+});
+
+it('keeps a definite store holder when another observed process disappears before its birth is read',async()=>{
+  const f=fixture('stub-store');
+  const port=createRetireHolderPort({
+    holders:()=>new Map([[f.dbPath,[202]]]),
+    scan:async()=>[{pid:101,fd:'cwd',path:f.project}],
+    birth:async()=>null,
+  });
+  await expect(retireStores({...f,holders:port})).rejects.toThrow('store-held');
+});
+
+it('keeps a definite store holder discovered on the second scan despite drift',async()=>{
+  const f=fixture('stub-store');let calls=0;
+  const port=createRetireHolderPort({
+    holders:()=>++calls===1?new Map():new Map([[f.dbPath,[202]]]),
+    scan:async()=>[],birth:async()=> 'birth',
+  });
+  await expect(retireStores({...f,holders:port})).rejects.toThrow('store-held');
 });
 
 it('reports a definite store holder before an inaccessible Pi process', async () => {
@@ -2241,19 +2281,41 @@ it('reports a definite store holder when the supplemental scan fails', async () 
   await expect(retireStores({ ...f, holders: port })).rejects.toThrow('store-held');
 });
 
-it('keeps the existing non-Linux response when the supplemental scan fails', async () => {
+it('reports a definite macOS store holder when the supplemental scan fails', async () => {
   const f = fixture('stub-store');
   const port = createRetireHolderPort({
     holders: () => new Map([[f.dbPath, [202]]]),
     scan: async () => { throw Error('holder-unavailable'); }, birth: async () => 'birth',
   });
-  await expect(retireStores({ ...f, holders: port })).rejects.toThrow('holder-unavailable');
+  await expect(retireStores({ ...f, holders: port })).rejects.toThrow('store-held');
+});
+
+it('holds when the shared holder scan is incomplete even if the supplemental scan is clear', async () => {
+  const f = fixture('stub-store');
+  const port = createRetireHolderPort({
+    holders: () => Object.assign(new Map<string, readonly number[]>(), { fallbackProcesses: 1 }),
+    scan: async () => [], birth: async () => 'birth',
+  });
+  await expect(retireStores({ ...f, holders: port })).rejects.toThrow('holder-unknown');
 });
 
 it('skips an inaccessible trusted system account', async () => {
   const { f, addProcess, port } = deniedLinuxRetireFixture();
   addProcess(101, null, { uid: 0, cwd: true, fd: true });
   await expect(retireStores({ ...f, holders: port })).resolves.toMatchObject({ entries: [expect.objectContaining({ kind: 'stub-store' })] });
+});
+
+it('reports a private store with an inaccessible other human as cwd-unknown, unless a holder is known', async () => {
+  const { f, addProcess, port } = deniedLinuxRetireFixture();
+  addProcess(101, ['/usr/bin/editor'], { uid: 60000, cwd: true, fd: true });
+  chmodSync(dirname(f.dbPath),0o700);chmodSync(f.dbPath,0o600);
+  await expect(retireStores({ ...f, holders: port })).rejects.toThrow('cwd-unknown');
+  chmodSync(f.dbPath,0o644);
+  await expect(retireStores({ ...f, holders: port })).rejects.toThrow('holder-unknown');
+  chmodSync(f.dbPath,0o600);chmodSync(dirname(f.dbPath),0o755);
+  await expect(retireStores({ ...f, holders: port })).rejects.toThrow('holder-unknown');
+  addProcess(202, ['/usr/bin/editor'], { held: f.dbPath });
+  await expect(retireStores({ ...f, holders: port })).rejects.toThrow('store-held');
 });
 
 it('holds an inaccessible other-human process even when its command is not Pi', async () => {

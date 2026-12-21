@@ -36,11 +36,18 @@ function inspectStoreAccess(file: string, uid: number, requirePrivate: boolean):
         if (!names.includes(name)) alias = true;
       } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
     }
-    if (requirePrivate) for (const item of [file, ...sidecars.map(name => join(dir, name))]) {
-      try {
-        const st = lstatSync(item);
-        if (!st.isFile() || st.isSymbolicLink() || st.uid !== uid || (st.mode & 0o7777) !== 0o600) unknown = true;
-      } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+    if (requirePrivate) {
+      let present=false;
+      for (const item of [file, ...sidecars.map(name => join(dir, name))]) {
+        try {
+          const st = lstatSync(item);present=true;
+          if (!st.isFile() || st.isSymbolicLink() || st.uid !== uid || (st.mode & 0o7777) !== 0o600) unknown = true;
+        } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+      }
+      if (present) {
+        const parent=lstatSync(dir);
+        if (!parent.isDirectory() || parent.isSymbolicLink() || parent.uid!==uid || (parent.mode & 0o7777)!==0o700 || realpathSync(dir)!==dir) unknown=true;
+      }
     }
     return { unknown, alias };
   } catch (error) {
@@ -214,7 +221,7 @@ export function createRetireHolderPort(sources: RetireHolderSources): RetireHold
       if (!sources.probe) throw Error("holder-unavailable");
       const processScan = scan as RetireProcessScan;
       const coverage = await verifyRetireCoverage(processScan.processes, processScan.observed, sources.probe, processScan.uid, dbPaths, true,processScan.humanUidMin ?? (processScan.platform==='linux'?1000:501));
-      return { rows: processScan.rows, ...coverage, cwdUnknown:processScan.platform==='darwin' && Object.keys(coverage.otherUids).length>0,
+      return { rows: processScan.rows, ...coverage, cwdUnknown:!!processScan.platform && Object.keys(coverage.otherUids).length>0,
         unknown:processScan.unknown || !!processScan.lockFallback && !sources.holders };
     };
     const shared = (): {heldPaths:string[];otherHuman:boolean;incomplete?:boolean;linux?:boolean} => {
@@ -231,15 +238,19 @@ export function createRetireHolderPort(sources: RetireHolderSources): RetireHold
         if (!heldPaths.length) throw error;
         return {heldPaths,otherHuman:false,incomplete:true,linux:true};
       }
-      return {heldPaths:[...new Set(files.filter(file=>(scan.get(file)?.length ?? 0)>0).map(file=>selectedFiles.get(file)!))].sort(),otherHuman:scan.otherHuman ?? false,linux:scan.linux};
+      const heldPaths=[...new Set(files.filter(file=>(scan.get(file)?.length ?? 0)>0).map(file=>selectedFiles.get(file)!))].sort();
+      if (scan.fallbackProcesses && !heldPaths.length) throw Error('holder-unknown');
+      return {heldPaths,otherHuman:scan.otherHuman ?? false,incomplete:!!scan.fallbackProcesses,linux:scan.linux};
     };
     const firstShared=shared();
     const incompleteHold=(found:typeof firstShared) => ({ sessions:[] as string[], cwds:[] as string[], heldPaths:found.heldPaths,
       otherHuman:found.otherHuman, ...(candidates?.length ? {unknownPaths:[...new Set(candidates)]} : {}) });
     if (firstShared.incomplete) return incompleteHold(firstShared);
+    let known=firstShared;
+    try {
     let firstRaw:Awaited<ReturnType<RetireHolderSources['scan']>>, firstScan:RetireScan;
     try { firstRaw=await sources.scan(candidates, dbPaths, sessionIds, transcriptPaths); firstScan=await normalize(firstRaw); }
-    catch (error) {if (firstShared.linux && firstShared.heldPaths.length) return incompleteHold(firstShared);throw error;}
+    catch (error) {if (firstShared.heldPaths.length) return incompleteHold(firstShared);throw error;}
     if (firstScan.unknown) {if (firstShared.heldPaths.length) return incompleteHold(firstShared);throw Error('holder-unknown');}
     for (const item of firstScan.unknownPaths ?? []) markUnknown(item);
     for (const item of firstScan.sidecarAliases ?? []) sidecarAliases.add(item);
@@ -251,9 +262,11 @@ export function createRetireHolderPort(sources: RetireHolderSources): RetireHold
     }
     let lastRaw:Awaited<ReturnType<RetireHolderSources['scan']>>, lastScan:RetireScan;
     try { lastRaw=await sources.scan(candidates, dbPaths, sessionIds, transcriptPaths); lastScan=await normalize(lastRaw); }
-    catch (error) {if (firstShared.linux && firstShared.heldPaths.length) return incompleteHold(firstShared);throw error;}
+    catch (error) {if (firstShared.heldPaths.length) return incompleteHold(firstShared);throw error;}
     const lastShared=shared();
-    if (lastShared.incomplete) return incompleteHold(lastShared);
+    known={...lastShared,heldPaths:[...new Set([...firstShared.heldPaths,...lastShared.heldPaths])],
+      otherHuman:firstShared.otherHuman || lastShared.otherHuman};
+    if (lastShared.incomplete) return incompleteHold(known);
     if (lastScan.unknown) {
       const heldPaths=[...new Set([...firstShared.heldPaths,...lastShared.heldPaths])];
       if (heldPaths.length) return incompleteHold({heldPaths,otherHuman:firstShared.otherHuman || lastShared.otherHuman});
@@ -276,6 +289,10 @@ export function createRetireHolderPort(sources: RetireHolderSources): RetireHold
       ...(!Array.isArray(lastRaw) || sources.holders?{otherHuman:firstView.otherHuman}:{})};
     return { ...result, ...(!Array.isArray(lastRaw) ? { trustedUids: lastScan.trustedUids, otherUids: lastScan.otherUids } : {}),
       ...(unknownPaths.size ? { unknownPaths: [...unknownPaths].sort() } : {}), ...(sidecarAliases.size ? { sidecarAliases: [...sidecarAliases].sort() } : {}) };
+    } catch(error) {
+      if(known.heldPaths.length) return incompleteHold(known);
+      throw error;
+    }
     } catch (error) {
       if (error instanceof Error && /^holder-[a-z-]+$/.test(error.message)) throw error;
       if (["EPERM", "EACCES"].includes((error as NodeJS.ErrnoException).code ?? "")) throw Error("holder-unknown");
@@ -718,8 +735,11 @@ async function disposableRows(root:string,catalog:Record<string,Table>,prefixes:
   for (const item of candidates) {
     try {
       if (!item.entry.paths.every(matches)) throw Error("shared-registration");
+      const itemPaths=[...item.entry.paths,...item.files];
+      if (itemPaths.some(p=>live.heldPaths?.includes(p))) throw Error("store-held");
+      if (itemPaths.some(p=>live.unknownPaths?.includes(p))) throw Error("holder-unknown");
       if (live.cwdUnknown) throw Error("cwd-unknown");
-      for (const p of [...item.entry.paths,...item.files]) {
+      for (const p of itemPaths) {
         if (!matches(p) || canonicalCandidate(p).canonical!==p) throw Error("disposable-path-invalid");
         if (protectedPaths.some(protectedPath=>protectedPath.overlaps(p))) throw Error("protected-path");
         const stat=lstatSync(p,{bigint:true,throwIfNoEntry:false});
@@ -880,10 +900,10 @@ async function plan(root: string, source: CatalogSource, requested: RetireEntry[
     ? await holders.inspect(bindingEntries.map(e => e.sessionId), projectEntries.map(e => e.dbPath), entries.flatMap(entryPaths), transcriptPaths)
     : {sessions:[],cwds:[]};
   validateHolders(live,projectEntries.map(e=>e.dbPath),entries.flatMap(entryPaths));
-  if (live.cwdUnknown && entries.length) throw Error("cwd-unknown");
   if (live.heldPaths?.length) throw Error("store-held");
   if (live.sidecarAliases?.length) throw Error("sidecar-alias");
   if (live.unknownPaths?.length) throw Error("holder-unknown");
+  if (live.cwdUnknown && entries.length) throw Error("cwd-unknown");
   const guarded = entries.flatMap(entryPaths).map(pathRelations);
   if (live.cwds.some(cwd => guarded.some(candidate => candidate.contains(cwd)))) throw Error("live-cwd-protected");
   const locked = await Promise.all(bindingEntries.map(async e => {

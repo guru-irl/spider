@@ -1,3 +1,4 @@
+import {restorationPermit} from './deploy-ledger-pause';
 import {managerTransition} from './deploy-manager-transition';
 import {lstatSync} from 'node:fs';
 import {localBootId} from '@spider/herdr/sessions/id-lock';
@@ -5,7 +6,7 @@ import {readAdmission,findBoundLaunch,readCompletedLaunch} from './deploy-admiss
 import {parseLaunchEvidence} from './deploy-health';
 import {verifyRestartPin} from './deploy-supervisor';
 import {stoppedTranscript} from './deploy-roster';
-import {captureLegacyShim} from './deploy-legacy-shim';
+import {captureLegacyShim,existingLegacyFence,verifyHeldLegacyRecovery,type ShimSnapshot} from './deploy-legacy-shim';
 import {approvedWrapper} from './deploy-site-wrapper';
 import {observeLedgerWriters,writerIO} from './deploy-ledger-writers';
 import {observeRestarters,type LedgerSources} from './deploy-ledger-managers';
@@ -14,7 +15,7 @@ import {recoveryRoster} from './deploy-recovery-roster';
 import {stoppedCensus} from './deploy-recovery-census';
 import {readSiteArtifact,reserveObservation} from './deploy-site-fence';
 import {requireSite,sha} from './deploy-site-physical';
-import {artifactPath,canonicalJson,parseSession,strictFleetJson,type Request,type Session,type Site} from './deploy-wire';
+import {artifactPath,canonicalJson,encodeRequest,parseRequest,parseSession,strictFleetJson,type Request,type Session,type Site} from './deploy-wire';
 import {privateBytes,publishEvidence} from './fleet-observe';
 import type {RetainedSite} from './deploy-site-record';
 import type {PreStopScope} from './deploy-stop-types';
@@ -80,17 +81,22 @@ export function siteObservations(record:RetainedSite,site:Site,basis:PreStopScop
     requireSite(root.intent.target===machine && root.intent.step==='restore' && root.generation===generation &&
       a.state==='valid' && a.run===run && (a.mode==='roster'||a.mode==='normal') && a.generation===generation,'observation-admission');
     const prior=readMigrationRoster(state,site),scope=await recoveryRoster(state,site,prior.roster.sessions,observeProcesses);
-    const proof=state.proofs.find(p=>p.pin.machine===machine && p.kind==='permit');
     const settled=approved.cut.mode==='trial' ? trialSettled(state) && state.children.every(c=>c.result?.outcome==='success' ||
       !state.progress.plan && c.result?.outcome==='failed') : applyRestoreSettled(state);
-    requireSite(proof && settled && changedTrialSites(state).includes(machine) && !state.pendingInputs.length &&
+    requireSite(settled && changedTrialSites(state).includes(machine) && !state.pendingInputs.length &&
       !state.progress.converted && state.events.some(e=>e.kind==='revoke-permits'),'restoration-unsettled');
-    const permit=proof.pin.ref,capability=prior.inputs.proof;
-    const {journal}=strictFleetJson(readSiteArtifact(site,permit)) as {journal:Pin['ref']};
-    const {shim,wrapper}=strictFleetJson(readSiteArtifact(site,capability)) as {shim:{mode:number;sha256:string;path:string};wrapper:string};
+    const pause=prior.recovery?{pauseHold:prior.recovery.ref}:{permit:restorationPermit(state,site,prior.pause)};
+    const capability=prior.inputs.proof;
+    const {journal}=strictFleetJson(readSiteArtifact(site,pause.permit??pause.pauseHold)) as {journal:Pin['ref']};
+    const {shim,wrapper}=strictFleetJson(readSiteArtifact(site,capability)) as {shim:Omit<ShimSnapshot,'bytes'>;wrapper:string};
     const actual=captureLegacyShim(snapshot.loader);
-    requireSite(shim.path===actual.path && shim.sha256===snapshot.loaderSha256 && actual.sha256===wrapper &&
-      wrapper===approvedWrapper(record.stage,record.manifest,approval.manifestSha256).sha256,'wrapper-readback');
+    requireSite(shim.path===actual.path && shim.sha256===snapshot.loaderSha256,'shim-readback');
+    let shimRecovery:Pin['ref']|null=null;
+    if(prior.recovery){
+      const from={run,action:prior.recovery.shimAction,slot:'act'},journal=existingLegacyFence(site,from,shim);
+      requireSite(journal && actual.sha256===shim.sha256 && actual.mode===shim.mode,'shim-recovery-unproven');
+      shimRecovery={from,artifact:verifyHeldLegacyRecovery(site,from,journal,shim,prior.recovery.ref)};
+    } else requireSite(actual.sha256===wrapper && wrapper===approvedWrapper(record.stage,record.manifest,approval.manifestSha256).sha256,'wrapper-readback');
     const jobs=await createManagerJobs(sources.manager).observeJobs(site.root),view=sameJobs(prior.roster.jobs,jobs);
     requireSite(!view.drift && !view.pending.length && boot===await localBootId(),'service-drift');
     const services=prior.roster.jobs.map(({label,active,definitionSha256})=>({label,active,definitionSha256}));
@@ -103,7 +109,7 @@ export function siteObservations(record:RetainedSite,site:Site,basis:PreStopScop
     }
     const base={run,machine,generation,cut:sha(encode(approved.cut)),build:observed.treeSha256,install:false,firstApply:null,
       syncRevoked:true,launchesRevoked:true,delivery,unknown:0};
-    return {base,boot,prior,scope,capability,journal,permit,shim:{mode:shim.mode,sha256:shim.sha256},services,jobs,actual,mode:a.mode};
+    return {base,boot,prior,scope,capability,journal,pause,shimRecovery,shim:{mode:shim.mode,sha256:shim.sha256},services,jobs,actual,mode:a.mode};
   }
   async function observedOwner(row:Session,bound:Session["home"]["owner"]){
     const sample=await observeProcesses(site,[row]);
@@ -129,20 +135,21 @@ export function siteObservations(record:RetainedSite,site:Site,basis:PreStopScop
     return {bound,owner:await observedOwner(row,{pid:bound.pid,birth:bound.birth})};
   }
   async function sample(root:Root,op:RestoreOperation,q:Request,replay?:{recovered:ReadonlyMap<string,Pin>;completed:Pin|null}){
-    const {base,boot,prior,scope,capability,journal,permit,shim,services,actual,mode}=await baseline(root);
+    const {base,boot,prior,scope,capability,journal,pause,shimRecovery,shim,services,actual,mode}=await baseline(root);
     const at=reserveObservation(site,{run,action:root.intent.action,slot:'act'});
     if(op.step==='resume'){
       requireSite(mode==='roster' || mode==='normal' && replay?.completed,'arm-mode');
       const parent=restoreParent(state);
       for(const row of scope.unchanged)await original(row);
-      const wrapper=publishSitePin(site,at,'wrapper.mjs',actual.bytes).ref;
+      const loader=shimRecovery ? {shimRecovery} : {wrapper:{wrapper:publishSitePin(site,at,'wrapper.mjs',actual.bytes).ref,
+        wrapperSha256:actual.sha256,originalShimSha256:shim.sha256}};
       const owners=prior.roster.sessions.map(saved=>{
         const stopped=scope.stopped.some(s=>s.home.sessionId===saved.home.sessionId);
         const recovered=replay?.recovered.get(saved.home.sessionId)??null;
         return {saved,transcript:transcript(saved,stopped,!!recovered),stopped,recovered};
       });
       return publishSitePin(site,at,'arm.json',encode({...base,approval,core:sources.route.coreId,at:{run,action:parent,slot:'act'},plan:state.progress.plan,
-        shim,wrapper:{wrapper,wrapperSha256:actual.sha256,originalShimSha256:shim.sha256},capability,journal,permit,completed:replay?.completed??null,clean:!!state.progress.plan,armed:actual.sha256,
+        shim,...loader,capability,journal,...pause,completed:replay?.completed??null,clean:!!state.progress.plan,armed:actual.sha256,
         services,admission:'roster',owners}));
     }
     if(op.step==='restart'){
@@ -200,7 +207,8 @@ export function siteObservations(record:RetainedSite,site:Site,basis:PreStopScop
     const old=strictFleetJson(readSiteArtifact(site,prior.inputs.external)) as {inventory:RestarterInventory};
     requireSite(!current.inventory.unknown.length && current.inventory.boot===boot && same(current.inventory.core,old.inventory.core) &&
       current.inventory.entries.length===old.inventory.entries.length && old.inventory.entries.every(r=>current.inventory.entries.some(t=>
-      t.id===r.id && t.identity===r.identity && !t.queued && t.enabled===(mode==='normal'||r.kind==='service'?r.enabled:false))),'trigger-drift');
+      t.id===r.id && t.identity===r.identity && !t.queued && (r.kind!=='timer'||t.active===(mode==='normal' && r.active)) &&
+      t.enabled===(mode==='normal'||r.kind==='service'?r.enabled:false))),'trigger-drift');
     return census;
   }
   async function migration(root:Root,q:Request,preparing=false){
@@ -238,8 +246,36 @@ export function siteObservations(record:RetainedSite,site:Site,basis:PreStopScop
     requireSite(new Set(rows.map(s=>s.home.sessionId)).size===rows.length,'owner-duplicate');
     const census=await inspect({prior,scope,boot,jobs,mode,journal},rows,owners.map(r=>r.owner),0);
     const brokers=census.brokers.map(b=>({...b,boot,build:base.build}));
+    let admissionRecovery:{closed:Pin['ref'];receipt:Pin['ref']}|undefined;
+    if(prior.recovery && mode==='normal'){
+      try {
+        const grants=record.document<{root:string;request:Request}[]>('launches');
+        const request=(step:'resume'|'finish')=>{
+          const matches=grants.filter(g=>g.root===root.intent.action && g.request.step===step && !g.request.session);
+          requireSite(matches.length===1,'admission-recovery-unproven');
+          const q=parseRequest(encode(matches[0].request));
+          requireSite(q.run===run && q.target===machine && q.parent===run && q.step===step && q.verb===step &&
+            q.role==='act' && q.specSha256===state.specSha256 && q.workerSha256===approved.workers[machine] &&
+            privateBytes(artifactPath(site,run,q.action,'act','request.json'),65536).equals(encodeRequest(q)),'admission-recovery-unproven');
+          return q;
+        };
+        const resume=request('resume'),finish=request('finish');
+        const ref=(q:Request,name:string)=>{
+          const from={run,action:q.action,slot:'act'},data=privateBytes(artifactPath(site,run,q.action,'act',name),1048576);
+          return {data,ref:{from,artifact:{name,bytes:data.length,sha256:sha(data)}}};
+        };
+        const closed=ref(resume,'closed-pause.json'),receipt=ref(finish,'admission-restored.json');
+        const document=strictFleetJson(closed.data) as {version:number;request:Request;pause:Request;observation:{run:string;generation:number;journal:Pin['ref']}};
+        requireSite(closed.data.equals(encode(document)) && document.version===1 && same(document.request,resume) && same(document.pause,prior.pause) &&
+          document.observation.run===run && document.observation.generation===generation && same(document.observation.journal,journal) &&
+          receipt.data.equals(encode({version:1,run,machine,generation,mode:'normal',previous:closed.ref.artifact.sha256,journal:journal.artifact.sha256})),
+          'admission-recovery-unproven');
+        admissionRecovery={closed:closed.ref,receipt:receipt.ref};
+      } catch {throw Error('admission-recovery-unproven');}
+    }
     await record.current();
-    return encode({...base,services,shim,launches,owners:verifiedOwners,brokers,admission:mode,triggersRestored:mode==='normal'});
+    return encode({...base,services,shim,launches,owners:verifiedOwners,brokers,admission:mode,triggersRestored:mode==='normal',
+      ...(admissionRecovery?{admissionRecovery}:{})});
   }
   return {sample,migration,async observe(root:Root,launches:readonly Pin[]){
     const data=await verify(root,launches);

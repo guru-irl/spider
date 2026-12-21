@@ -10,7 +10,7 @@ import * as parse from '@spider/herdr/client/parse';
 import * as identity from '../local-identity';
 import * as config from '../host-config';
 import {expect,it,vi} from 'vitest';
-import {mkdirSync,writeFileSync,mkdtempSync,readFileSync,realpathSync,rmSync,statSync} from 'node:fs';
+import {existsSync,mkdirSync,writeFileSync,mkdtempSync,readFileSync,realpathSync,rmSync,statSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {main} from '../cli';
@@ -42,6 +42,11 @@ it('round-trips the reviewed single-machine draft and cannot replace an output',
   onTestFinished(()=>observe.mockRestore());
   const out=vi.fn(),err=vi.fn(),args=['roam','deploy-policy','draft','--machine',id,'--out'];
   expect(await main([...args,'relative'],{out,err})).toBe(2);
+  for(const flags of [
+    ['--restarter-unit','../bad.timer'],['--restarter-unit','bad'],['--restarter-unit','bad*.timer'],
+    ['--restarter-unit','-bad.timer'],['--restarter-unit','bad\\x2dtimer.timer'],['--restarter-unit'],
+    ['--restarter-unit','a.timer','--restarter-unit','a.timer'],
+  ]) expect(await main([...args,file,...flags],{out,err}),JSON.stringify(flags)).toBe(2);
   expect(observe).not.toHaveBeenCalled();
   expect(await main([...args,file],{out,err})).toBe(0);
   const bytes=readFileSync(file);
@@ -76,7 +81,8 @@ it('drafts from native definition bytes, private terminal evidence and bounded r
   const nativePolicy=writeNativeFixture(tree,nativeClosureRelPaths('linux',process.arch));
   vi.spyOn(published,'readPublishedRecord').mockResolvedValue({path:join(root,'record','active.json'),sha:'a'.repeat(64),manifestSha256:'b'.repeat(64),bytes:Buffer.from('old')});
   const label='spider-roam-supervisor-v0.service',file=join(root,'draft.json');
-  writeFileSync(join(root,label),'[Service]\nRestart=on-failure\n',{mode:0o600});
+  const explicit=['fixture-autostart.timer','fixture-watchdog.timer'];
+  for(const unit of [label,...explicit]) writeFileSync(join(root,unit),'[Service]\nRestart=on-failure\n',{mode:0o600});
   writeFileSync(join(root,'.profile'),'# startup\n',{mode:0o600});
   writeFileSync(join(root,'terminals.json'),'{"terminals":{}}',{mode:0o600});
   writeFileSync(join(agentDirectory,'extensions/spider.ts'),'// shim',{mode:0o600});
@@ -91,13 +97,16 @@ it('drafts from native definition bytes, private terminal evidence and bounded r
   vi.spyOn(manager,'createDeployManagerPorts').mockReturnValue({platform:'linux',directory:root,uid:process.getuid!(),async run(argv,stdin,timeout){
     if(stdin || !timeout || timeout>15000)throw Error('unbounded');
     commands.push([...argv]);
+    const unit=argv[3];
     const output=argv[0]==='/usr/bin/crontab'?'* * * * * some-task\n':argv[2]==='show'?
-      `Id=${label}\nLoadState=loaded\nActiveState=inactive\nMainPID=0\nFragmentPath=${join(root,label)}\nUnitFileState=disabled\n`:`${label} disabled\n`;
+      `Id=${unit}\nLoadState=loaded\nActiveState=inactive\nMainPID=0\nFragmentPath=${join(root,unit)}\nUnitFileState=${unit===label?'disabled':'enabled'}\n`:
+      [label,...explicit,'unrelated-awake.timer'].map(name=>`${name} enabled`).join('\n')+'\n';
     return {code:0,stdout:Buffer.from(output),stderr:Buffer.alloc(0)};
   }});
   vi.spyOn(manager,'createManagerJobs').mockReturnValue({observeJobs:async()=>[{label}]} as unknown as ReturnType<typeof manager.createManagerJobs>);
   const out=vi.fn(),err=vi.fn();
-  expect(await main(['roam','deploy-policy','draft','--machine',id,'--out',file],{out,err}),JSON.stringify(err.mock.calls)).toBe(0);
+  expect(await main(['roam','deploy-policy','draft','--machine',id,'--out',file,
+    '--restarter-unit',explicit[0],'--restarter-unit',explicit[1]],{out,err}),JSON.stringify(err.mock.calls)).toBe(0);
   const section=parseDeployPolicy(readFileSync(file)).machines[id];
   expect(section.native).toEqual(nativePolicy);
   expect(section.native.files.some(row=>row.relPath.endsWith('better_sqlite3.node'))).toBe(true);
@@ -105,10 +114,16 @@ it('drafts from native definition bytes, private terminal evidence and bounded r
   expect(JSON.parse(out.mock.calls[0][0]).native).toEqual(nativePolicy);
   expect(section.roots.approved).toEqual([root,agentDirectory]);
   expect(section.restarters.channels.login[0].id).toBe(label);
+  expect(section.managers.map(manager=>manager.id).sort()).toEqual([label,...explicit].sort());
+  expect(section.restarters.channels.timer.map(pin=>[pin.id,pin.action])).toEqual(explicit.map(unit=>[unit,'inhibit']));
+  expect(commands.filter(argv=>argv[2]==='show').map(argv=>argv[3])).not.toContain('unrelated-awake.timer');
   expect(section.restarters.channels.shell[0].id).toBe('shell-profile');
   expect(section.restarters.channels.cron).toHaveLength(1);
   expect(out.mock.calls[0][0]).not.toContain('some-task');
-  expect(commands.map(argv=>argv[2]??argv[1])).toEqual(['list-unit-files','list-units','show','list-unit-files','list-units','show','-l']);
+  expect(commands.map(argv=>argv[2]??argv[1])).toEqual(['list-unit-files','list-units','show','show','show','list-unit-files','list-units','show','show','show','-l']);
+  const missing=join(root,'missing-unit.json');
+  expect(await main(['roam','deploy-policy','draft','--machine',id,'--out',missing,'--restarter-unit','not-listed.timer'],{out,err})).toBe(1);
+  expect(existsSync(missing)).toBe(false);
 });
 
 it('requires both an explicit leave action and a disabled baseline for the hub exception',()=>{

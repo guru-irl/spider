@@ -127,6 +127,20 @@ test("a trial attempt cannot authorize conversion or be consumed twice", async (
   expect(starts).toBe(1);
 });
 
+test('refuses a short remaining migration window without consuming the approval', async ({onTestFinished}) => {
+  const root=mkdtempSync(join(tmpdir(),'deploy-window-'));onTestFinished(()=>rmSync(root,{recursive:true,force:true}));
+  const now=Date.now(), windowed={...migration,window:{start:now-1000,end:now+5000}};
+  const peers=Array.from({length:7},(_,i)=>({uuid:`00000000-0000-4000-8000-${String(i+10).padStart(12,'0')}`,core:`core-${i}`}));
+  const input={archiveSha256:'c'.repeat(64),releaseSha256:scope.releaseSha256,manifestSha256:'d'.repeat(64),platformsSha256:'e'.repeat(64),hub:session,peers,controller:session,cohort:scope.cohort,operation:'trial' as const,migration:windowed};
+  const approval=await saveDeployApproval(root,input,()=>"00000000-0000-4000-8000-000000000003");
+  const clock=vi.spyOn(Date,'now').mockReturnValue(now);onTestFinished(()=>clock.mockRestore());
+  const release={archiveSha256:input.archiveSha256,releaseSha256:input.releaseSha256,build:'fixture',pi:'fixture',lockSha256:'a'.repeat(64),readyAt:1,schema:14};
+  let starts=0;const launch=async()=>++starts;
+  await expect(useDeployApproval(root,approval,release,'trial',scope.cohort,launch,windowed)).rejects.toThrow('approval-window');
+  expect(starts).toBe(0);
+  expect(await withMigrationApproval(root,approval,async binding=>binding.used)).toBe(false);
+});
+
 test("migration approval binds static scope, context, environment, window and mode", async ({onTestFinished}) => {
   const root=mkdtempSync(join(tmpdir(),"deploy-migration-binding-"));onTestFinished(()=>rmSync(root,{recursive:true,force:true}));
   const migration={scopeSha256:"1".repeat(64),contextSha256:"2".repeat(64),environment:"isolated" as const,window:{start:0,end:Number.MAX_SAFE_INTEGER},mode:"trial" as const};

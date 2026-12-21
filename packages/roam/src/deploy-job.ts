@@ -1,3 +1,4 @@
+import {confirmedPauseHold} from './deploy-pause-hold';
 import {checkNativePolicy} from './deploy-native-policy';
 import {observeRestarterPolicy} from './deploy-policy-observe';
 import {checkRestarters} from './deploy-restarter-policy';
@@ -196,9 +197,12 @@ export async function runDeployJob(site:Site,args:readonly string[],stdin:Buffer
     const result = restore ? await withRestoreInputs({...restore,verdict},work) : await work();
     receipt = receiptBound(site,q,boot,writer.success(site,q,result,boot),"success");
     if (canonicalJson(receipt.artifacts) !== canonicalJson(result.artifacts)) throw Error("receipt-conflict");
-  } catch {
-    try {receipt = receiptBound(site,q,boot,writer.hold(site,q,boot),"unknown");}
-    catch {return jobExit.unknown;}
+  } catch (error) {
+    try {
+      receipt=await confirmedPauseHold(site,q,boot,error)
+        ? receiptBound(site,q,boot,writer.failure(site,q,boot),"failed")
+        : receiptBound(site,q,boot,writer.hold(site,q,boot),"unknown");
+    } catch {return jobExit.unknown;}
   }
   try {
     const bytes = encodeReceipt(receipt);

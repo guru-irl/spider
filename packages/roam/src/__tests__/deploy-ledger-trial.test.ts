@@ -464,6 +464,7 @@ test('eight-site journal replays stops, settlement, backup and lost restore repl
 test('approved eight-site trial settles a lost child reply and restores once through the composed journal',async()=>{
   const f=fixture('isolated'), {root,roster,approval}=f, {sites,cut}=f.driver, {directory,spec:initial}=f.driver.run;
   const {run,hub}=initial, {peers,controller,archiveSha256,manifestSha256,platformsSha256}=approval;
+  cut.window.end=20000;
   onTestFinished(()=>{vi.restoreAllMocks();});
   vi.spyOn(Date,'now').mockReturnValue(1500);
   vi.spyOn(recordIO,'sample').mockResolvedValue({at:1500,mono:1500,up:1500,boot:id(100)});
@@ -479,7 +480,7 @@ test('approved eight-site trial settles a lost child reply and restores once thr
     retire:{[hub]:{expectSha256:digest(entries),protectSha256:hash(protect),counts}}};
   writeFileSync(source,bytes(scope),{mode:0o600});
   const {scopeSha256,contextSha256}=describeCutScope(scope,cut.window);
-  const args=['--scope-sha256',scopeSha256,'--context-sha256',contextSha256,'--environment','isolated','--window-start','1','--window-end','2000'];
+  const args=['--scope-sha256',scopeSha256,'--context-sha256',contextSha256,'--environment','isolated','--window-start','1','--window-end','20000'];
   const release={archiveSha256,releaseSha256:cut.release,build:fixtureBuild.join('\n'),schema:15,pi:'1.2.3',readyAt:1,lockSha256:hash('lock')};
 const fixtureOwner={async checkLaunch(){},async ownerOperation(){return 'trial' as const;},trial:{
   async bindings():Promise<never>{throw Error('not launched');},async pipeline():Promise<never>{throw Error('not launched');},
@@ -579,7 +580,7 @@ const fixtureOwner={async checkLaunch(){},async ownerOperation(){return 'trial' 
     async stopProof(state,machine,role){
       const action=state.targets.find(t=>t.target===machine)!.history.at(-1)!.intent.action;
       const pin={machine,ref:{from:{run,action,slot:'act'},artifact:{name:'proof.json',sha256:digest([action,'act']),bytes:1}}};
-      return {kind:'proof',role,pin,observation:{...pin.ref,from:{run,action,slot:`observe-${'2'.repeat(32)}`}},expiresAt:2000};
+      return {kind:'proof',role,pin,observation:{...pin.ref,from:{run,action,slot:`observe-${'2'.repeat(32)}`}},expiresAt:20000};
     },
     retirement:{scope:()=>retained.scope,read:(spec,m,ref)=>evidence.get(canonicalJson({machine:m,ref}))??uploads.authority.read(spec,m,ref)},
     async target(state,member){
@@ -603,7 +604,7 @@ const fixtureOwner={async checkLaunch(){},async ownerOperation(){return 'trial' 
           }
         },
         attest:(root,receipt,data)=>attestTrialRoot({site,action:root.intent.action,receipt,data,run,specSha256:state.specSha256,
-          cut,generation:2,expiresAt:2000},pin=>f.driver.read(m,pin.ref)),
+          cut,generation:2,expiresAt:20000},pin=>f.driver.read(m,pin.ref)),
       };
     },
   };
@@ -614,7 +615,7 @@ const fixtureOwner={async checkLaunch(){},async ownerOperation(){return 'trial' 
   const saveLog=()=>{
     for (const row of log.journal) {
       row.at=row.mono=row.up=1500;
-      if (row.event.kind==='proof') row.event.expiresAt=2000;
+      if (row.event.kind==='proof') row.event.expiresAt=20000;
     }
     put(join(directory,'fleet.json'),bytes(log));
   };

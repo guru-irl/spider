@@ -14,7 +14,7 @@ import {writerDocument} from '../deploy-writer-enrollment';
 import * as authority from '../deploy-trial-authority';
 import {withTrialRecord} from '../deploy-ledger-grant';
 import {join} from 'node:path';
-import {readdirSync,chmodSync,mkdirSync,mkdtempSync,realpathSync,renameSync,rmSync,writeFileSync,readFileSync,symlinkSync,unlinkSync} from 'node:fs';
+import {existsSync,readdirSync,chmodSync,mkdirSync,mkdtempSync,realpathSync,renameSync,rmSync,writeFileSync,readFileSync,symlinkSync,unlinkSync} from 'node:fs';
 import {expect,it,onTestFinished,vi} from 'vitest';
 import {localBootId,claimIdLock} from '@spider/herdr/sessions/id-lock';
 import {createSessionLeases} from '@spider/herdr/sessions/lease';
@@ -29,8 +29,8 @@ import {restartSelectionSha256,type RestartInputs,type RestartPorts} from '../de
 import {driveTrial,type TrialOwnerIO} from '../deploy-trial-compose';
 import {fixtureBuild} from './deploy-fakes';
 import {trialJournal} from './deploy-ledger-journal-fixture';
-import {actionId,artifactPath,canonicalJson,encodeReceipt,type Site,type Request} from '../deploy-wire';
-import {replayMigration,type MigrationSpec,type MigrationPorts,type Pin} from '../fleet-migration';
+import {actionId,artifactPath,canonicalJson,encodeReceipt,encodeRequest,type Site,type Request} from '../deploy-wire';
+import {changedTrialSites,replayMigration,type MigrationSpec,type MigrationPorts,type Pin} from '../fleet-migration';
 import {presenceBuild,workerPins} from '../fleet-record';
 import {inertNotice,captureLegacyShim,saveLegacyFence,installLegacyFence} from '../deploy-legacy-shim';
 import {setAdmission,readAdmission,bindLaunch,takeLaunchFile,readBoundLaunch,readCompletedLaunch} from '../deploy-admission';
@@ -43,6 +43,8 @@ import {productionWriterExclusion} from '../deploy-ledger-production';
 import {journalWriterEnrollment} from '../deploy-ledger-site-evidence';
 import {stoppedCensus} from '../deploy-recovery-census';
 import {restoreTrial,type RestorePorts} from '../deploy-ledger-trial';
+import {recordPauseHold} from '../deploy-pause-hold';
+import * as managerRecovery from '../deploy-site-manager-recovery';
 import type {Driver} from '../deploy-migration';
 import {localCheckpoint,reserveObservation} from '../deploy-site-fence';
 import {withTrialWorker} from '../deploy-trial-worker';
@@ -768,6 +770,109 @@ it.each(['trial','apply'] as const)('recovers a receipt-backed partial %s roster
   expect(simulation.launches).toEqual(expected);
   expect(simulation.servicesRestored()).toBe(true);
 });
+it.each(['available','unavailable','missing-admission','conflicting-admission','before-root'] as const)('handles a closed pause failure with recovery %s',async keep=>{
+  const keepJoin=vi.spyOn(managerRecovery,'requireKeepRecoveryJoin').mockImplementation(()=>{if(keep==='unavailable' || keep==='before-root')throw Error('keep-recovery-unavailable');});
+  onTestFinished(()=>keepJoin.mockRestore());
+  const f=await fixture('partial','trial',hub), log=f.scenario.log;
+  const completion=log.journal.findIndex(row=>row.event.kind==='success' && row.event.step==='pause' && row.event.target===hub);
+  expect(completion).toBeGreaterThan(0);
+  log.journal.splice(completion+1);
+  log.journal[completion].event={kind:'failed',step:'pause',target:hub,action:(log.journal[completion].event as {action:string}).action,reason:'explicit-failure'};
+  log.revision=log.journal.length;
+  expect(()=>f.replay()).not.toThrow();
+  f.ports.confirmedRevocations=(_spec,revoked)=>revoked.sites.map(site=>site.machine);
+  const root=f.ports.actionId(run,hub,'restore',hash(f.spec),3);
+  if(keep!=='before-root'){
+    f.scenario.add({kind:'revoke-permits'});
+    expect(()=>f.replay()).not.toThrow();
+    f.scenario.add({kind:'begin',step:'restore',target:hub,action:root});
+  }
+  const state=f.replay(), entry=state.targets.find(target=>target.target===hub)!.history.at(-1)!;
+  expect(entry.result).toMatchObject({kind:'failed',reason:'explicit-failure'});
+  expect(changedTrialSites(state)).toEqual([hub]);
+  const request:Request={version:1,run,step:'pause',verb:'pause',role:'act',action:entry.intent.action,nonce:entry.nonce,revision:entry.revision,
+    intentAt:entry.intentAt,parent:run,ordinal:entry.ordinal,target:hub,workerSha256:f.spec.workers[hub],specSha256:state.specSha256,
+    inputsSha256:entry.inputsSha256??null,input:{name:'spec.json',sha256:state.specSha256,bytes:encoded(f.spec).length}};
+  const actionDir=join(f.site.runDir,run,request.action,'act'),writeAction=(name:string,value:unknown)=>f.write(join(actionDir,name),value);
+  rmSync(join(actionDir,'ledger-permit.json'));
+  writeAction('request.json',encodeRequest(request));
+  writeAction('receipt.json',encodeReceipt({version:1,run,action:request.action,machine:hub,role:'act',nonce:request.nonce,
+    workerSha256:request.workerSha256,boot:fake.boot,outcome:'failed',artifacts:[]}));
+  writeAction('stop-revoked.json',{run,machine:hub,generation:2,specSha256:state.specSha256});
+  const fence=JSON.parse(readFileSync(join(actionDir,'site-fence.json'),'utf8'));
+  const checkpoint={generation:fence.generation,boot:fence.boot,startedAt:fence.startedAt};
+  const journal=JSON.parse(readFileSync(join(actionDir,'site-inhibition.json'),'utf8'));
+  recordPauseHold(f.site,request,{binding:hash(['cut',hub]),fence:checkpoint,journal,shimAction:actionId(request.action,hub,'pause',state.specSha256,0)});
+  f.documents.launches=(['resume','finish'] as const).map((step,i)=>({root,request:{version:1,run,step,verb:step,role:'act',action:actionId(run,hub,step,hash(f.spec),90+i),
+    nonce:id(600+i),revision:state.revision,intentAt:Date.now(),parent:run,ordinal:90+i,target:hub,workerSha256:f.spec.workers[hub],
+    specSha256:state.specSha256,inputsSha256:hash({}),input:{name:'spec.json',sha256:state.specSha256,bytes:encoded(f.spec).length}},inputs:{}}));
+  const writerAuthority=writerDocument({machine:hub,specSha256:state.specSha256,revision:state.revision,snapshot:f.spec.snapshots![hub],
+    rosterSha256:fake.snapshot.rosterSha256,writers:fake.snapshot.writers});
+  const approved={spec:f.spec,documents:f.documents},body={approvedSha256:hash(approved),seq:0,prev:null,log,documents:{'writer-authority':writerAuthority}};
+  f.head=hash(body);
+  for(const [name,value] of [['approved.json',approved],['log.json',{...body,digest:f.head}]] as const){
+    const path=join(f.retained,name),next=`${path}.next`;writeFileSync(next,encoded(value),{mode:0o600,flag:'wx'});renameSync(next,path);
+  }
+  const rows=f.documents.sessions as Session[],boot=rows[0].boot,uid=rows[0].uid;
+  fake.processOverride=async(_site,requested)=>({boot,uid,jobs:[],busy:[],details:[],auxiliaries:[],holders:[],unknown:0,unknownWriters:[],rosterProblems:[],absent:[],
+    rows:requested.map(row=>({presence:{version:1,sessionId:row.home.sessionId,pid:row.home.owner!.pid,startIdentity:row.home.owner!.birth,sessionFile:row.file,
+      sessionName:null,kind:'top-level',mode:'tui',extensionArguments:[],hcAddress:row.terminal,selection:{provider:row.provider,model:row.model,thinking:row.thinking},
+      build:{sha:'dd8901f',builtAt:'2026-01-01T00:00:00.000Z',version:'1.2.3',dirty:false},turn:{active:true,since:1,seq:1,renewedAt:1}},
+      lock:{identity:{pid:row.home.owner!.pid,startIdentity:row.home.owner!.birth},bootId:boot,pendingOperationId:null,pendingFile:null,pendingCoreId:null,operationId:'old'},
+      process:{kind:'live',pid:row.home.owner!.pid,birth:row.home.owner!.birth,uid,pi:true,executable:'/fixture/pi'},
+      terminal:{id:row.terminal,address:row.terminal,core:row.core,placement:row.placement,createdAt:row.createdAt,pid:row.home.owner!.pid,birth:row.home.owner!.birth,cwd:row.cwd,members:[]},home:row.home}))}) as unknown as ProcessSnapshot;
+  const live=await fake.processOverride(f.site,rows);
+  fake.scan={...fake.scan,boot,uid,rows:live.rows,brokers:[{pid:9901,birth:'broker-birth',clients:rows.map(row=>row.home.sessionId)}]};
+  f.write(join(f.site.agentDir,'intercom','broker-build.json'),{version:1,pid:9901,birth:'broker-birth',boot,sha256:sha('broker')});
+  let managerCalls=0;
+  f.bindings.launch.exited=async()=>true;
+  fake.managerRestore=jobs=>{managerCalls++;fake.jobs=jobs.map(job=>job.active?{...job,pid:902,birth:'new-service'}:job);};
+  expect(fake.jobs.every(job=>!job.active)).toBe(true);
+  expect(readFileSync(f.loader,'utf8')).not.toBe('original');
+  if(keep==='before-root'){
+    expect(state.outcome).toBe('blocked');
+    expect(state.roots).toEqual([]);
+    await expect(f.handlers['recover-manager'](f.site,f.q('recover-manager'),{head:f.head,nonce:id(700)}))
+      .resolves.toEqual({status:'held',reason:'keep-recovery-unavailable'});
+    expect(managerCalls).toBe(0);
+    return;
+  }
+  await f.handlers.revoke(f.site,f.q('revoke'),{head:f.head});
+  const aggregate=partialAggregate(f,state,root);
+  if(keep==='unavailable'){
+    await expect(restoreTrial(aggregate.driver,null,rows,aggregate.ports)).rejects.toThrow('keep-recovery-unavailable');
+    expect(managerCalls).toBe(0);
+    expect(readFileSync(f.loader,'utf8')).not.toBe('original');
+    expect(await readAdmission(f.site.root)).not.toMatchObject({mode:'normal'});
+    return;
+  }
+  if(keep==='missing-admission' || keep==='conflicting-admission'){
+    const normal=aggregate.ports.normal;
+    aggregate.ports.normal=async(...args)=>{
+      await normal(...args);
+      const file=artifactPath(f.site,run,actionId(run,hub,'finish',state.specSha256,91),'act','admission-restored.json');
+      if(keep==='missing-admission')unlinkSync(file);else writeFileSync(file,encoded({version:1,mode:'normal',previous:d}),{mode:0o600});
+    };
+    await expect(restoreTrial(aggregate.driver,null,rows,aggregate.ports)).rejects.toThrow('admission-recovery-unproven');
+    return;
+  }
+  const receipt=await restoreTrial(aggregate.driver,null,rows,aggregate.ports);
+  expect(receipt.artifact.name).toBe('trial.json');
+  expect(await readAdmission(f.site.root)).toMatchObject({mode:'normal'});
+  expect(readFileSync(f.loader,'utf8')).toBe('original');
+  expect(fake.jobs.map(job=>job.active)).toEqual([true,false]);
+  expect(managerCalls).toBe(1);
+  expect(await restoreTrial(aggregate.driver,null,rows,aggregate.ports)).toEqual(receipt);
+  expect(managerCalls).toBe(1);
+  expect(existsSync(join(actionDir,'ledger-permit.json'))).toBe(false);
+  const shimAction=actionId(request.action,hub,'pause',state.specSha256,0);
+  expect(existsSync(artifactPath(f.site,run,shimAction,'act','shim-recovered.json'))).toBe(true);
+  const finishAction=actionId(run,hub,'finish',state.specSha256,91);
+  expect(existsSync(artifactPath(f.site,run,finishAction,'act','admission-restored.json'))).toBe(true);
+  const proof=f.scenario.proof('restored',hub,root);f.scenario.add({kind:'finish',action:root,pin:proof});f.scenario.add({kind:'close',outcome:'trial-restored',effects:[]});
+  expect(f.replay().outcome).toBe('trial-restored');
+});
+
 it.each(['writer','restarter'])('holds before a protected launch when the fresh %s census fails',async problem=>{
   const f=await fixture('partial','apply',hub),state=f.replay();
   const root=state.roots.find(r=>r.intent.target===hub && r.intent.step==='restore')!.intent.action;
@@ -785,7 +890,7 @@ function partialAggregate(f:Awaited<ReturnType<typeof fixture>>,state:ReturnType
     const pin={machine,ref:{from,artifact:{name,bytes:data.length,sha256:sha(data)}}};stored.set(canonicalJson(pin),data);return pin;
   };
   const read=async(machine:string,ref:Pin['ref'])=>stored.get(canonicalJson({machine,ref}))??readFileSync(artifactPath(f.site,run,ref.from.action,ref.from.slot,ref.artifact.name));
-  const driver={run:state,cut:f.spec.cut,sites:all,check:async()=>{},read,effect:die,transfer:die} as unknown as Driver;
+  const driver={run:state,cut:f.spec.cut,sites:changedTrialSites(state),check:async()=>{},read,effect:die,transfer:die} as unknown as Driver;
   const dispatch=(operation:import('../deploy-ledger-restore').RestoreOperation)=>f.handlers.dispatch(f.site,f.q('dispatch'),{head:f.head,root,operation});
   let hubArm:Record<string,unknown>|undefined;
   const peerArm=new Map<string,Record<string,unknown>>();

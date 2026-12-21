@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { registryId } from './deploy-inhibit-compatible';
 import { managers, type Managed } from './deploy-inhibit-managers';
+import { relevantManager } from './deploy-manager-relevance';
 import type { PinnedCoreRoute, RestarterInventory, RestarterRecord } from './deploy-inhibit';
 import { canonicalJson, type Site } from './deploy-wire';
 import type { ManagerCommandPorts } from './maintenance-jobs';
@@ -48,7 +49,9 @@ const id = (p: Pin) => `${p.channel}:${p.label}`;
 const positive = (n: number) => Number.isSafeInteger(n) && n > 0;
 
 async function reconcile(backend: ReturnType<typeof managers>, frame: LedgerObservation, linux: boolean) {
-  const listed = await backend.inventory(frame.owner?.label ?? null);
+  const managerChannels=['timer','target','router','watchdog','side'];
+  const policy=new Set(frame.expected.filter(pin=>managerChannels.includes(pin.channel)).map(pin=>pin.label));
+  const listed = await backend.inventory(frame.owner?.label ?? null,policy);
   const jobs = new Set<string>();
   for (const trigger of frame.triggers) {
     if (['timer', 'target', 'router', 'watchdog', 'side'].includes(trigger.channel)) {
@@ -56,7 +59,9 @@ async function reconcile(backend: ReturnType<typeof managers>, frame: LedgerObse
       jobs.add(trigger.label);
     }
   }
-  requireProof(listed.jobs.every(label => jobs.has(label)));
+  for(const label of listed.jobs) {
+    if(relevantManager(linux?'linux':'darwin',label,policy) && !jobs.has(label)) throw Error(`manager-trigger-missing:${label}`);
+  }
   const cron = frame.triggers.filter(t => t.channel === 'cron' && 'unrelated' in t).map(t => t.definition).sort();
   requireProof(canonicalJson(cron) === canonicalJson(listed.cron));
   for (const t of frame.triggers) {

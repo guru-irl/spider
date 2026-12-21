@@ -298,6 +298,14 @@ test("manager inventory holds on missing, masked, mismatched and extra units",as
   expect(producers.matchManagerInventory(expected,{...forged,units:[{...forged.units[0],unexpected:true}]} as unknown as typeof forged)).toBe(false);
 });
 
+test('ignores unrelated escaped systemd units before validating their names',async()=>{
+  const expected=section.managers as DeployMachinePolicy['managers'],route={coreId:'core',socket:'/fixture/core.sock'};
+  const run=async(argv:readonly string[])=>({code:0,stderr:Buffer.alloc(0),stdout:Buffer.from(argv[2]==='show'
+    ? `Id=${expected[0].id}\nLoadState=loaded\nActiveState=inactive\nMainPID=0\nFragmentPath=/fixture/unit\nUnitFileState=enabled\n`
+    : `app-at\\x2dspi.service enabled\n${expected[0].id} enabled\n`)});
+  expect(producers.matchManagerInventory(expected,await producers.observeManagerInventory('linux',501,expected,route,run))).toBe(true);
+});
+
 test("an active systemd timer does not require a process ID",async()=>{
   const expected:DeployMachinePolicy["managers"]=[{kind:"systemd",id:"spider-retry.timer",owner:501,route:{coreId:"core",socket:"/fixture/core.sock"}}];
   const run=async(argv:readonly string[])=>({code:0,stderr:Buffer.alloc(0),stdout:Buffer.from(argv[2]==="show" ?
@@ -330,6 +338,22 @@ test("launchd observations use the exact domain and detect additional spider job
   expect(producers.matchManagerInventory(expected,await producers.observeManagerInventory("darwin",501,expected,route,run(true),"/fixture"))).toBe(false);
 });
 
+test('ignores malformed unrelated launchd rows without probing their definitions',async()=>{
+  const expected:DeployMachinePolicy['managers']=[{kind:'launchd',id:'com.spider.roam.hub',owner:501,route:{coreId:'core',socket:'/fixture/core.sock'}}];
+  const calls:string[][]=[];
+  const observe=async(extra:string,disabled:string)=>producers.observeManagerInventory('darwin',501,expected,expected[0].route,async argv=>{
+    calls.push([...argv]);
+    const output=argv[1]==='list'?`PID Status Label\n- 0 ${expected[0].id}\n${extra}\n`:
+      argv[1]==='print-disabled'?`disabled services = {\n${disabled}\n}\n`:
+      `gui/501/${expected[0].id} = {\n path = /fixture/job.plist\n state = waiting\n}\n`;
+    return {code:0,stdout:Buffer.from(output),stderr:Buffer.alloc(0)};
+  },'/fixture');
+  expect(producers.matchManagerInventory(expected,await observe('- 0 org.example.agent extra','"org.example.agent" => malformed'))).toBe(true);
+  expect(calls.some(argv=>argv.some(value=>value.includes('org.example.agent')))).toBe(false);
+  await expect(observe('- 0 com.spider.unknown extra','')).rejects.toThrow('snapshot-managers');
+  await expect(observe('', '"com.spider.unknown => malformed')).rejects.toThrow('snapshot-managers');
+});
+
 test("disabled launchd registrations cannot hide an extra or expected manager",async()=>{
   const expected:DeployMachinePolicy["managers"]=[{kind:"launchd",id:"com.spider.roam.hub",owner:501,route:{coreId:"core",socket:"/fixture/core.sock"}}];
   const route=expected[0].route;
@@ -358,11 +382,12 @@ test("missing and symlinked approved roots cannot produce identities",({onTestFi
   expect(()=>producers.observeApprovedRoots([link])).toThrow();
 });
 
-test("launchd inventory uses the plist Label even for an unregistered job",async({onTestFinished})=>{
+test("launchd inventory parses only matching Spider plists and requires the exact Label",async({onTestFinished})=>{
   const home=realpathSync(mkdtempSync(join(tmpdir(),"dormant-")));
   onTestFinished(()=>rmSync(home,{recursive:true,force:true}));
-  const dir=join(home,"Library/LaunchAgents"),file=join(dir,"other.plist");
+  const dir=join(home,"Library/LaunchAgents"),file=join(dir,"com.spider.dormant.plist");
   mkdirSync(dir,{recursive:true});writeFileSync(file,"binary plist",{mode:0o600});
+  writeFileSync(join(dir,'other.plist'),'not a plist',{mode:0o600});
   const route={coreId:"core",socket:"/fixture/core.sock"};
   const expected:DeployMachinePolicy["managers"]=[{kind:"launchd",id:"com.spider.dormant",owner:501,route}];
   const observe=(label:string)=>producers.observeManagerInventory("darwin",501,expected,route,async argv=>{
@@ -373,7 +398,19 @@ test("launchd inventory uses the plist Label even for an unregistered job",async
   const actual=await observe(expected[0].id);
   expect(actual.units[0]).toMatchObject({loaded:false,active:false,fragment:file,unitFileState:"dormant"});
   expect(producers.matchManagerInventory(expected,actual)).toBe(true);
-  expect(producers.matchManagerInventory(expected,await observe("com.spider.extra"))).toBe(false);
+  await expect(observe('com.spider.extra')).rejects.toThrow('snapshot-managers');
+  await expect(observe('')).rejects.toThrow('snapshot-managers');
+  const original=fs.lstatSync.bind(fs);
+  const spy=vi.spyOn(fs,'lstatSync').mockImplementation(((path:fs.PathLike,...args:unknown[])=>{
+    const info=Reflect.apply(original,fs,[path,...args]) as object;
+    return String(path)===file && (args[0] as {bigint?:boolean})?.bigint
+      ? Object.assign(Object.create(info),{uid:0n}) : info;
+  }) as typeof fs.lstatSync);
+  syncBuiltinESMExports();
+  try {await expect(observe(expected[0].id)).rejects.toThrow('snapshot-managers');}
+  finally {spy.mockRestore();syncBuiltinESMExports();}
+  const target=join(dir,'target');renameSync(file,target);symlinkSync(target,file);
+  await expect(observe(expected[0].id)).rejects.toThrow('snapshot-managers');
 });
 
 test("the site rechecks the old tree pin and static inspection without executing the CLI",async ctx=>{

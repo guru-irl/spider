@@ -189,6 +189,16 @@ test('restricted release and empty finish return complete, independently observe
   expect((await readSavedPause(f.root,f.run)).phase).toBe('restored');
 });
 
+test('pre-write recovery receipts name the reopened admission and its closed pause',async()=>{
+  const f=await fixture(0,true),old=f.ports.abortProof;
+  f.plan.strict='migration';f.plan.release={kind:'trial',publicationIntent:false};
+  f.ports.abortProof=async(site,q)=>{const proof=await old(site,q);return proof && {...proof,kind:'trial'};};
+  await f.runJob(f.resume);const finish=f.finish(),receipt=await f.runJob(finish);
+  const admission=receipt.artifacts.find(a=>a.name==='admission-restored.json');expect(admission).toBeDefined();
+  const data=privateBytes(artifactPath({ ...deployFakes().site,root:f.root,runDir:join(f.root,'roam/deploy/runs') },f.run,finish.action,'act','admission-restored.json'),4096);
+  expect(JSON.parse(data.toString())).toMatchObject({run:f.run,generation:2,mode:'normal',previous:f.plan.closed!.artifact.sha256,journal:f.plan.journal.artifact.sha256});
+});
+
 test('the empty restart opens roster admission only after health, without a launch',async()=>{
   const f=await fixture(); await f.runJob(f.resume);
   const q=f.request('restart');

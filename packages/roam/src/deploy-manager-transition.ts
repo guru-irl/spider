@@ -6,6 +6,7 @@ import {serviceMode} from './deploy-inhibit-managers';
 import {observeRestarters,sources} from './deploy-ledger-managers';
 import {artifactPath,canonicalJson,strictFleetJson,type Site} from './deploy-wire';
 import {privateBytes,publishEvidence} from './fleet-observe';
+export {recoverJournaledManager} from './deploy-manager-recovery';
 
 type At=Ref['from'];
 function check(ok:unknown):asserts ok {if(!ok)throw Error('manager-transition');}
@@ -41,7 +42,7 @@ export function managerTransition(site:Site,prior:Ref,at:At,generation:number):{
     check(original);
     verify('journal.json',journal);
     for(const [i,entry] of saved.entries.entries()){
-      if(!entry.enabled)continue;
+      if(!entry.enabled && !(entry.kind==='timer' && entry.active))continue;
       verify(`inhibit-${i}.json`,{version:1,run,generation,id:entry.id,definition:entry.definition});
       if(i!==index)verify(`inhibited-${i}.json`,{version:1,run,generation,id:entry.id});
     }
@@ -57,7 +58,7 @@ export function managerTransition(site:Site,prior:Ref,at:At,generation:number):{
   async function observe(restoring=false){
     const {job,inventory,frame}=await observeRestarters(site,run,route,manager,undefined,restoring?'restore':'pause');
     check(job.id===row.label && job.sha===sha && !job.masked && frame.boot===saved.boot);
-    const expected={...saved,entries:saved.entries.map(e=>({...e,enabled:e===row && job.active,recovery:e===row && job.active}))};
+    const expected={...saved,entries:saved.entries.map(e=>({...e,active:e.kind==='timer'?false:e.active,enabled:e===row && job.active,recovery:e===row && job.active}))};
     const actual={...inventory,entries:[...inventory.entries].sort((a,b)=>a.id<b.id?-1:a.id>b.id?1:0)};
     check(canonicalJson(expected)===canonicalJson(actual));
     return {...job,birth:frame.service.birth};
@@ -80,7 +81,7 @@ export function managerTransition(site:Site,prior:Ref,at:At,generation:number):{
   }
   // Called with the admission lock held, including on recovery.
   async function inhibit(){
-    authority();await fence('closed');
+    authority();check(!exists('manager-enable.json') && !exists('manager-restored.json'));await fence('closed');
     const before=await observe();
     if(!pending()){
       check(before.active && before.enabled===baseline && !exists('manager-receipt.json'));
@@ -106,7 +107,11 @@ export function managerTransition(site:Site,prior:Ref,at:At,generation:number):{
   }
   return {pending,inhibit,
     verifyRestored(pid,birth){
-      proof();check(original && pid!==original.pid && birth!==original.birth);
+      if(!exists('manager-receipt.json')){
+        authority();verify('manager-intent.json',intent);
+        if(exists('manager-stop.json'))verify('manager-stop.json',intent);
+        check(original && pid===original.pid && birth===original.birth);
+      }else {proof();check(original && pid!==original.pid && birth!==original.birth);}
       verify('manager-enable.json',intent);
       verify('manager-enabled.json',{version:1,intentSha256:hash(intent),enabled:baseline==='enabled'});
       verify('manager-restored.json',{version:1,intentSha256:hash(intent),pid,birth});
@@ -122,8 +127,27 @@ export function managerTransition(site:Site,prior:Ref,at:At,generation:number):{
     async checkCold(){proof();await cold();await fence('closed');},
     async restore(start:()=>Promise<void>){
       check(original);
+      let partial=false;
       await withDeployAdmission(site.root,async()=>{
-        proof();await fence('services');
+        await fence('services');
+        if(!exists('manager-receipt.json')){
+          authority();verify('manager-intent.json',intent);
+          if(exists('manager-stop.json'))verify('manager-stop.json',intent);
+          const job=await observe(true);
+          check(job.active && job.pid===original.pid && job.birth===original.birth &&
+            (job.enabled==='disabled' || job.enabled===baseline));
+          save('manager-enable.json',intent);
+          if(baseline==='enabled' && job.enabled==='disabled'){
+            check(!exists('manager-enabled.json'));await effect('enable');
+          }
+          const after=await observe(true);
+          check(after.active && after.pid===original.pid && after.birth===original.birth && after.enabled===baseline);
+          await fence('services');
+          save('manager-enabled.json',{version:1,intentSha256:hash(intent),enabled:baseline==='enabled'});
+          save('manager-restored.json',{version:1,intentSha256:hash(intent),pid:original.pid,birth:original.birth});
+          partial=true;return;
+        }
+        proof();
         const job=await observe(true);
         if(!exists('manager-enable.json')){
           check(!job.active && job.enabled==='disabled');await source.verifyStopped();
@@ -137,6 +161,7 @@ export function managerTransition(site:Site,prior:Ref,at:At,generation:number):{
         check((await observe(true)).enabled===baseline);await fence('services');
         save('manager-enabled.json',{version:1,intentSha256:hash(intent),enabled:baseline==='enabled'});
       });
+      if(partial)return;
       // A21 takes the admission lock itself and checks the service grant before starting.
       if(!(await observe(true)).active){
         check(!exists('manager-restored.json'));await fence('services');await start();

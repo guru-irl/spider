@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, realpathSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 import { canonicalJson, strictFleetJson } from "./deploy-wire";
+import { relevantManager } from './deploy-manager-relevance';
 import type { ManagerCommandPorts } from "./maintenance-jobs";
 
 import { hubServiceLabel } from "./launchd";
@@ -62,7 +63,7 @@ function optionalDefinition(path:string,uid:number,id:string) {
 type ManagerBackend = {
   targets:readonly Spec[];
   tolerated():Promise<(Spec & {path:string;sha:string})[]>;
-  inventory(owner:string|null):Promise<{jobs:string[];count:number;cron:string[];cronCount:number}>;
+  inventory(owner:string|null,policy?:ReadonlySet<string>):Promise<{jobs:string[];count:number;cron:string[];cronCount:number}>;
   read(spec:Spec,deadline?:number,afterStop?:boolean):Promise<Managed>;
   off(spec:Spec,prior:Managed):Promise<void>;
   change(spec:Spec,prior:Managed,restore:boolean,authorize:()=>Promise<void>):Promise<void>;
@@ -81,17 +82,23 @@ export function managers(manager:ManagerCommandPorts, config:Buffer|null, root:s
     check(code === 0 && !stderr.length && !out.includes("\0") && (absent !== "job" || out.trim()));
     return out;
   }
-  async function inventory(owner:string|null) {
-    const ids = new Set<string>();
+  async function inventory(owner:string|null,policy?:ReadonlySet<string>) {
+    const ids = new Set<string>(),platform=mac?'darwin':'linux';
     for (const verb of mac ? ["list"] : ["list-unit-files","list-units"]) {
       const out = await command(mac ? [...ctl,verb] : [...ctl,verb,"--all","--no-legend","--no-pager","--plain","--full"]);
       const lines = out.trim().split(/\r?\n/).filter(Boolean);
       if (mac) check(/^PID\s+Status\s+Label$/.test(lines.shift() ?? ""));
       for (const line of lines) {
         const fields = line.trim().split(/\s+/), id = fields[mac ? 2 : 0];
+        if(policy && (!id || !relevantManager(platform,id,policy))) {
+          check(!fields.some(field=>relevantManager(platform,field,policy)));
+          continue;
+        }
         check(fields.length >= 2 && (!mac || fields.length === 3) && id && id.length<=512 && !/[\x00-\x1f]/.test(id));
         if (id === owner || targets.some(row=>row.id===id) || tolerate.some(row=>row.id===id)) continue;
-        check(!id.startsWith(mac ? "com.spider." : "spider-"));
+        if (policy ? !policy.has(id) : relevantManager(platform,id,new Set())) {
+          check(valid(id));throw Error(`manager-unexpected:${id}`);
+        }
         ids.add(id); check(ids.size <= 4096);
       }
     }

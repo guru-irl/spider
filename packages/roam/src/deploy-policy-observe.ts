@@ -89,18 +89,29 @@ export async function observeRestarterPolicy(site:Site,manager:ManagerCommandPor
   return restarterInventory(manager.uid,{units,shells,cron:lines,panes});
 }
 
-export async function observeDraft(root:string,machine:string):Promise<DeployMachinePolicy>{
+export function validRestarterUnit(value:unknown):value is string {
+  return typeof value==='string' && /^[A-Za-z0-9][A-Za-z0-9_.@:-]{0,254}$/.test(value) &&
+    /\.(?:service|socket|target|timer|path|mount|automount|slice|scope)$/.test(value);
+}
+
+export async function observeDraft(root:string,machine:string,restarterUnits:readonly string[]=[]):Promise<DeployMachinePolicy>{
+  if (!Array.isArray(restarterUnits) || restarterUnits.length>4096 || !restarterUnits.every(validRestarterUnit) ||
+      new Set(restarterUnits).size!==restarterUnits.length) throw Error('draft-units');
   const identity=readLocalRoamIdentity(root),config=loadHerdrConfig(root);
   if(identity.machineId!==machine)throw Error('draft-machine');
   const site:Site={root,machine,role:identity.role,agentDir:config.agentDirectory,runDir:join(root,'roam/deploy/runs')};
   const manager=createDeployManagerPorts(site),{platform,uid}=manager;
   check(platform===(site.role==='hub'?'darwin':'linux'));
+  if (restarterUnits.length && platform!=='linux') throw Error('draft-units');
   const socket=selectedSocket(process.env);
   const {coreId}=await observeCoreIdentity(config.core.binary,{...deployEnv(site),HC_SOCKET:socket},{timeoutMs:5000});
   const route={socket,coreId},row=(id:string):DeployManagerPolicy=>({kind:platform==='darwin'?'launchd':'systemd',id,owner:uid,route});
   const observe=(rows:DeployManagerPolicy[])=>observeManagerInventory(platform,uid,rows,route,(argv,timeout)=>manager.run(argv,undefined,timeout),manager.directory);
   const jobs=await createManagerJobs(manager).observeJobs(root);
-  const first=await observe(jobs.map(j=>row(j.label))),managers=first.listed.map(row),inventory=await observe(managers);
+  const requested=[...new Set([...jobs.map(j=>j.label),...restarterUnits])];
+  const first=await observe(requested.map(row));
+  check(restarterUnits.every(id=>first.listed.includes(id)));
+  const managers=first.listed.map(row),inventory=await observe(managers);
   check(matchManagerInventory(managers,inventory) && canonicalJson(first.listed)===canonicalJson(inventory.listed));
   const restarters=await observeRestarterPolicy(site,manager,inventory);
   const approved=new Set([site.root,site.agentDir]),transcripts=new Set<string>();

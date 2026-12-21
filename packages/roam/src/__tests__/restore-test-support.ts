@@ -53,7 +53,7 @@ export async function settledRestore(initial:FleetRun,failed:Entry,affected:read
 }
 
 /** Give the migration census the same saved terminal definition as a stopped pane. */
-export async function stoppedLaunch(site:Site,run:string,row:Session,socket:string,pi:string) {
+export async function stoppedLaunch(site:Site,run:string,row:Session,socket:string,pi:string):Promise<{launchSha256:string}> {
   const live={...row.home.owner!,pi:true,parent:4,env:{}};
   const captured=await readTerminalLaunch(site,{socket,coreId:row.core},
     {...row.home.owner!,boot:row.boot,session:row.home.sessionId,address:row.terminal,created_ms:row.createdAt,file:row.file,cwd:row.cwd},{
@@ -65,7 +65,7 @@ export async function stoppedLaunch(site:Site,run:string,row:Session,socket:stri
 }
 
 export function fixtureLaunchAdapter({hc,base}:{hc:{run(request:object):Promise<unknown>};base:{env:{SPIDER_GLOBAL_ROOT:string}}}) {
-  return {async launch({sessionId,file,cwd,operationId}:{sessionId:string;file:string;cwd:string;operationId:string}) {
+  return {async launch({sessionId,file,cwd,operationId}:{sessionId:string;file:string;cwd:string;operationId:string}):Promise<unknown> {
     await writeLaunchHandoff(join(base.env.SPIDER_GLOBAL_ROOT,'herdr'),{version:1,operationId,sessionId,sessionFile:file,
       nonce:'a'.repeat(64),leaseToken:'b'.repeat(64)});
     return hc.run({sessionId,sessionFile:file,cwd,terminal:{},argv:['pi'],env:{}});

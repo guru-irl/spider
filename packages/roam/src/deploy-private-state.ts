@@ -49,7 +49,7 @@ export function scanPrivateState(site:Site,registered:ReadonlySet<string>):{
     try {
       for(let item; (item=handle.readSync());){
         check(++entries<=maxEntries && performance.now()<deadline && !item.name.includes('\ufffd'));
-        if(item.name.endsWith('.jsonl')){
+        if(/\.jsonl$/i.test(item.name)){
           if(!item.isFile())throw new UnexplainedPrivateStore('transcript');
           sessions.add(dir);
         }
@@ -57,7 +57,7 @@ export function scanPrivateState(site:Site,registered:ReadonlySet<string>):{
         check(sessions.size+children.size<=100_000);
         const looksLikeStore=/\.db3?(?:-wal|-shm|-mj.*)?$|-journal$|\.sqlite/i.test(item.name);
         if(looksLikeStore){
-          const file=join(dir,item.name),base=file.replace(/-(?:wal|shm|journal|mj[^/]*)$/,'');
+          const file=join(dir,item.name),base=file.replace(/-(?:wal|shm|journal|mj[^/]*)$/i,'');
           if(!item.isFile() || !(registered.has(file) || base!==file && registered.has(base) && lstatSync(base,{throwIfNoEntry:false})?.isFile()))
             throw new UnexplainedPrivateStore();
           selected.add(file);

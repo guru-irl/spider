@@ -61,6 +61,7 @@ test("an unbound installed cohort cannot reach service restoration", async () =>
     async verifyPrior(){throw Error("unused");},async readShim(){throw Error("unused");},async switchCold(){throw Error("unused");},
     async installHistory(){throw Error("unused");},async siteRole(){throw Error("unused");},async installContext(){throw Error("unused");},
     async installCold(){throw Error("unused");},async publicationBinding(){throw Error("unused");},async installed(){throw Error("unused");},
+    async boxRecord(){throw Error("unused");},
   };
   const ready=bindReadyPublication(f.ports,publication);
   await expect(ledgerReady(f.driver,ready)).rejects.toThrow("publication-unbound");

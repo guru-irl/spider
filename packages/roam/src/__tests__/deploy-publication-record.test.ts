@@ -116,7 +116,7 @@ it("verifies a Mac record with the independently pinned inert shim, without chan
     async installReady(){throw Error("unused");},async verifyPrior(){throw Error("unused");},async readShim(){throw Error("unused");},
     async switchCold(){throw Error("unused");},async installHistory(){throw Error("unused");},async siteRole(){throw Error("unused");},
     async installContext(){throw Error("unused");},async installCold(){throw Error("unused");},
-    async publicationBinding(){throw Error("unused");},async installed(){throw Error("unused");},
+    async publicationBinding(){throw Error("unused");},async installed(){throw Error("unused");},async boxRecord(){throw Error("unused");},
   };
   const publication = await createLedgerPublication(ports).ledgerPublication(site,q,cut);
   const expected = {packageDir:pkg,archiveSha256:oldSha,manifestSha256:row.manifestSha256};

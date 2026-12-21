@@ -21,9 +21,9 @@ export function reserveObservation(site:Site,origin:At):At {
   privateDirectory(slot,true);
   return at;
 }
-export function readSiteArtifact(site:Site,ref:Pin['ref']):Buffer {
+export function readSiteArtifact(site:Site,ref:Pin['ref'],limit=1048576):Buffer {
   const {from,artifact}=ref;
-  const bytes=privateBytes(artifactPath(site,from.run,from.action,from.slot,artifact.name),1048576);
+  const bytes=privateBytes(artifactPath(site,from.run,from.action,from.slot,artifact.name),limit);
   requireSite(bytes.length===artifact.bytes && sha(bytes)===artifact.sha256,'artifact-mismatch');
   return bytes;
 }

@@ -29,13 +29,9 @@ import type { Session } from "./deploy-wire";
 
 export type ScopeProjection = {retire?:PlanScope["retire"];cohort:readonly MachineId[];limits:Readonly<Record<MachineId,{partBytes:number;planBytes:number}>>};
 
-// Structurally identical to q-hub's TrialPreparationInput in deploy-wire.ts.
-// The join replaces this declaration with an import of that exported type.
-export type TrialPreparationInput =
-  | {version:1;verb:'db:settle';scope:'global'}
-  | {version:1;verb:'db:list'}
-  | {version:1;verb:'db:settle';scope:'stores';input:Stage['manifest']};
-export type TrialVerb = Exclude<PrepareVerb,"db:distribute"|"db:repeat"|"db:preflight"> | 'db:list';
+import type {TrialPreparationInput} from "./deploy-wire";
+export type {TrialPreparationInput} from "./deploy-wire";
+export type TrialVerb = Exclude<PrepareVerb,"db:distribute"|"db:repeat"|"db:preflight">;
 export type PreparationInput = TrialPreparationInput
   | {version:1;verb:"db:inventory";pass:"before"}
   | {version:1;verb:"db:inventory";pass:"after";delivery:InhibitionJournal}
@@ -167,7 +163,8 @@ export function checkPostSyncSettlement(paths:readonly string[],deps:SettleDeps)
   if (plan.entries.some(entry=>entry.kind!=='clean')) hold();
 }
 
-function journaledPreparationOutput(site:Site,q:Request,state:MigrationState,verb:string,sample:number,name:string,ref?:Stage['manifest']):unknown {
+type PreparationOrigin=Pick<Request,'run'|'parent'|'target'|'specSha256'>;
+function journaledPreparationOutput(site:Site,q:PreparationOrigin,state:MigrationState,verb:string,sample:number,name:string,ref?:Stage['manifest']):unknown {
   if (!state || state.spec.run!==q.run || state.specSha256!==q.specSha256 || hash(canonicalJson(state.spec))!==state.specSha256 || q.target!==site.machine) return hold();
   const children=state.children.filter(child=>child.parent===q.parent && child.target===site.machine && child.verb===verb && child.sample===sample);
   if (children.length!==1) return hold();
@@ -192,7 +189,7 @@ export function readJournaledSettlementList(site:Site,q:Request,ref:Stage['manif
   return value as SettlementStoreList;
 }
 /** Recover the inventory-free writer census pinned by global settlement. */
-export function readJournaledWriterCensus(site:Site,q:Request,state:MigrationState):FormerWriters {
+export function readJournaledWriterCensus(site:Site,q:PreparationOrigin,state:MigrationState):FormerWriters {
   const value=journaledPreparationOutput(site,q,state,'db:settle',0,'settlement.json');
   if (!obj(value) || !obj(value.formerWriters) || !keys(value.formerWriters,['machine','stores','state','transcripts'])) return hold();
   const former=value.formerWriters;
@@ -515,7 +512,7 @@ async function workerCold(p:PrepPorts,site:Site,at:At):Promise<void> {
   requireMigrationRestarters(proof.restarters);
 }
 function providerInput(p:PrepPorts,site:Site,q:Request,verb:TrialVerb,role:"act"|"observe"):PreparationInput {
-  if (site.machine !== q.target || q.role !== role || String(q.verb) !== verb || !digest(q.action)) return hold();
+  if (site.machine !== q.target || q.role !== role || q.verb !== verb || !digest(q.action)) return hold();
   const input = p.readInputs(site,q,parsePreparationInputs);
   if (input.verb !== verb) return hold();
   if (input.verb==='db:list' && q.ordinal!==14 || input.verb==='db:settle' && 'scope' in input &&
@@ -649,8 +646,7 @@ async function runPreparation(original:Driver,p:PrepareBindings):Promise<Inhibit
     if (!p.retire) return hold();
     const listed:Record<MachineId,Pin>={};
     for (const machine of sites) await effect(d,p,machine,'db:settle',0,[]);
-    // The join supplies db:list in PrepareVerb and the matching wire shape.
-    for (const machine of sites) listed[machine]=await effect(d,p,machine,'db:list' as PrepareVerb,0,[]);
+    for (const machine of sites) listed[machine]=await effect(d,p,machine,'db:list',0,[]);
     for (const machine of sites) await effect(d,p,machine,'db:settle',1,[listed[machine]]);
     await coldAll(d,p,sites,true);
     for (const machine of sites) {await d.check(); await p.retire(machine); bound.check();}

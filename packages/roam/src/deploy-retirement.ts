@@ -197,7 +197,7 @@ export function retirementProvider(ports:RetirementProviderPorts):Provider {
     },
   };
 }
-/** Call after the cohort stop and writer exclusion, before database settlement. */
+/** Run after store settlement and before the first inventory. */
 export async function retireStep(site:MachineId,run:Driver,inputs:RetireStepInputs):Promise<Ref> {
   const doc=inputs===null ? {version:1,verb:"catalog:retire",mode:"skip"} :
     {version:1,verb:"catalog:retire",mode:"retire",expect:structuredClone(inputs.expect),protect:structuredClone(inputs.protect)};

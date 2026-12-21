@@ -185,10 +185,12 @@ function fixture(reverseScope = false) {
 
 it("journal trial requires its providers and cannot run in apply mode",async()=>{
   const f=fixture(), provider={act:async()=>({name:'claim.json',sha256:hash('claim'),bytes:1}),observe:async()=>{throw Error('unused');}};
-  const providers=new Map((['db:settle','db:inventory','db:backup-a','db:sync','db:streams','db:backup-b','db:collect','db:plan'] as const).map(verb=>[verb,provider] as const));
+  const providers=new Map((['db:settle','db:list','db:inventory','db:backup-a','db:sync','db:streams','db:backup-b','db:collect','db:plan'] as const).map(verb=>[verb,provider] as const));
   const ports={legacy:{preflight:async()=>provider.act(),fence:async()=>provider.act(),restoreShim:async()=>provider.act()},providers,
     preparation:{...f.control,async inputDocument(){return {};},async verifyPins(){}},delivery:{} as import('../deploy-ledger-delivery').DeliveryPorts};
   expect(()=>bindJournalTrial({...ports,providers:new Map()})).toThrow('trial-bindings-unavailable');
+  const missingList=new Map(providers);missingList.delete('db:list');
+  expect(()=>bindJournalTrial({...ports,providers:missingList})).toThrow('trial-bindings-unavailable');
   const migration=bindJournalTrial(ports), driver={...f.driver,cut:{...f.driver.cut,mode:'apply' as const}} as import('../deploy-driver').Driver;
   await expect(migration.prepare(driver)).rejects.toThrow('trial-only');
   await expect(migration.convert(driver,{} as Pin['ref'])).rejects.toThrow('trial-only');

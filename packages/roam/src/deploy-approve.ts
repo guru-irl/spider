@@ -16,7 +16,7 @@ import { readPlatforms } from "./deploy-stage";
 import { privateBytes, privateDirectory, publishEvidence } from "./fleet-observe";
 import { parseReleaseManifest, readApproval, type Approval, type Release } from "./deploy-release";
 import { readRoute } from "./deploy-owner";
-import { openRun, type CompatibleSpec, type FleetRun } from "./fleet-record";
+import { readFleetRecordAny, type CompatibleSpec, type FleetRun } from "./fleet-record";
 import type { MigrationSpec, MigrationState } from "./fleet-migration";
 import { canonicalJson, strictFleetJson, type IO } from "./deploy-wire";
 import { isMachineId } from "./machine-id";
@@ -110,10 +110,11 @@ export type ApprovalInput = {archiveSha256:string;releaseSha256:string;manifestS
   enrollment?:EnrolledScope["enrollment"];migration?:MigrationApproval;decision?:DecisionUse & {project:string}};
 export type ApprovalFleetRecord = {v:2;spec:CompatibleSpec;outcome:FleetRun["outcome"]} | {v:3;spec:MigrationSpec;outcome:MigrationState["outcome"]};
 export type ReadFleetRecordAny = (directory:string)=>Promise<ApprovalFleetRecord>;
-const readCompatibleRecord:ReadFleetRecordAny=async directory=>{
-  const run=await openRun(directory);
-  if (run.spec.version!==2) throw Error("record-invalid");
-  return {v:2,spec:run.spec,outcome:run.outcome};
+const approvalRecord:ReadFleetRecordAny=async directory=>{
+  const record=await readFleetRecordAny(directory);
+  if (record.v===3) return {v:3,spec:record.run.spec,outcome:record.run.outcome};
+  if (record.run.spec.version!==2) throw Error("record-invalid");
+  return {v:2,spec:record.run.spec,outcome:record.run.outcome};
 };
 export async function saveDeployApproval(root:string,input:ApprovalInput,attempt:()=>string = randomUUID,
   ports:{readFleetRecordAny?:ReadFleetRecordAny} = {}):Promise<Approval> {
@@ -136,7 +137,7 @@ export async function saveDeployApproval(root:string,input:ApprovalInput,attempt
     const decisionPath = input.decision ? join(base,"approval-decisions",`${createHash("sha256").update(canonicalJson({project:input.decision.project,session:input.decision.session,number:input.decision.number})).digest("hex")}.json`) : null;
     if (decisionPath && lstatSync(decisionPath,{throwIfNoEntry:false})) throw Error("decision-used");
     if (lstatSync(approvalPath,{throwIfNoEntry:false})) {
-      await withProcessLock(base,"claim",async () => retireApproval(root,input.archiveSha256,input.operation,migration,ports.readFleetRecordAny ?? readCompatibleRecord));
+      await withProcessLock(base,"claim",async () => retireApproval(root,input.archiveSha256,input.operation,migration,ports.readFleetRecordAny ?? approvalRecord));
     }
     const approval:Approval = {version:1,attempt:id,archiveSha256:input.archiveSha256,manifestSha256:input.manifestSha256,
       platformsSha256:input.platformsSha256,hub:input.hub,peers:input.peers.map(p=>({...p})),controller:input.controller};

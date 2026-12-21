@@ -1,9 +1,9 @@
-import { productionHolders } from './store-holders';
+import { requireDeliveryInputs } from './deploy-trial-authority';
 import { requireColdBeforeBackup } from './deploy-site';
-import { childProvider, type execute } from './deploy-action';
-import { withMigrationRecord } from './deploy-ledger-grant';
+import { childProvider, readInputs, type execute } from './deploy-action';
+import { withMigrationRecord, pendingChild } from './deploy-ledger-grant';
 import { ledgerSources, type LedgerSources } from './deploy-ledger-managers';
-import { bindPreparationPorts, preparationProviders, type PreparationJoinPorts, type SettlementBinding } from './deploy-ledger-prepare';
+import { bindPreparationPorts, parsePreparationInputs, preparationProviders, type PreparationJoinPorts, type SettlementBinding } from './deploy-ledger-prepare';
 import { productionWriterExclusion } from './deploy-ledger-production';
 import { attestTrialRoot, executeTrialActor, type TrialActorIO, type TrialRestoreIO, type RestoreOperation } from './deploy-ledger-restore';
 import { captureTrialStage, journalWriterEnrollment, readTrialRoster, refreshSitePermit, revokeSitePermits, trialFenceProviders, type SiteFenceIO } from './deploy-ledger-site-evidence';
@@ -125,14 +125,33 @@ export function withTrialWorker<T>(local:Site,grant:TrialGrant,work:(worker:Work
           const capability=await io.completeStage(q);
           return {...result,artifacts:[...result.artifacts??[],capability]};
         }};
+        function guarded(verb:Verb,provider:Provider):Provider {
+          async function check(target:Site,q:Request){
+            if (canonicalJson(target)!==canonicalJson(site) || q.target!==m || q.verb!==verb || q.step!=='prepare') throw Error('invalid-input');
+            if(q.run!==spec.run || q.specSha256!==state.specSha256 || state.events.some(e=>e.kind==='revoke-permits'))throw Error('invalid-input');
+            await current();
+            const child=pendingChild(state,q);
+            if (verb==='db:settle'||verb==='db:list'||verb==='db:inventory'||verb==='db:backup-b') {
+              const input=readInputs(site,q,parsePreparationInputs);
+              if (input.verb!==verb || input.verb==='db:settle' && (!('scope' in input) || input.scope!==(child.sample===0?'global':'stores')) ||
+                  input.verb==='db:inventory' && input.pass!==(child.sample===0?'before':'after')) throw Error('invalid-input');
+              if(input.verb==='db:backup-b')requireDeliveryInputs(state,site,q.parent,input.delivery,input.previous);
+              if(input.verb==='db:inventory' && input.pass==='after')requireDeliveryInputs(state,site,q.parent,input.delivery);
+            }
+          }
+          return {
+            async act(target,q){await check(target,q);return provider.act(site,q);},
+            async observe(target,q,nonce){await check(target,q);return provider.observe(site,q,nonce);},
+          };
+        }
         const providers=new Map<Verb,Provider>([['preflight',preflight],['stage',stage],['pause',fenced('pause')],['stop',fenced('stop')]]);
         const cold:TrialWorkerIO['preparation']['cold']=(target,at)=>requireColdBeforeBackup(state,target,route,fence,at,io.preparation.cold);
         const settlement={...io.preparation.settlement,exclusion:productionWriterExclusion(current,enrollment)};
-        for (const [verb,provider] of preparationProviders(bindPreparationPorts({...io.preparation,cold,settlement})))
-          providers.set(verb,childProvider(provider));
-        for (const verb of ['pin:backup-a','pin:backup-b'] as const) providers.set(verb,childProvider(io.pins[verb]));
-        providers.set('catalog:retire',retirementProvider({scope:async()=>io.scope,now:Date.now,
-          exclusion:bindRetirementWriterExclusion(site,settlement.early)}));
+        for (const [verb,provider] of preparationProviders(bindPreparationPorts({...io.preparation,readInputs,cold,settlement})))
+          providers.set(verb,guarded(verb,childProvider(provider)));
+        for (const verb of ['pin:backup-a','pin:backup-b'] as const) providers.set(verb,guarded(verb,childProvider(io.pins[verb])));
+        providers.set('catalog:retire',guarded('catalog:retire',retirementProvider({scope:async()=>io.scope,now:Date.now,
+          exclusion:bindRetirementWriterExclusion(site,settlement.early)})));
         return providers;
       },
     });

@@ -22,7 +22,8 @@ export function siteAuthority(site:Site,run:string,expectedHead:string):{approve
     (body.seq===0?body.prev===null:typeof body.prev==='string' && /^[a-f0-9]{64}$/.test(body.prev) && body.prev!==digest) &&
     typeof body.approvedSha256==='string' && /^[a-f0-9]{64}$/.test(body.approvedSha256),'head-mismatch');
   const approved=readSiteDocument(site,run,'approved',body.approvedSha256) as TrialApproval;
-  requireSite(approved?.documents && body.documents && !Object.keys(body.documents).some(k=>Object.hasOwn(approved.documents,k)),'head-conflict');
+  const fixed=['approval','scope','sessions','manifest','managers','roots','installed','readiness','shim'];
+  requireSite(approved?.documents && body.documents && !Object.keys(body.documents).some(k=>fixed.includes(k)||Object.hasOwn(approved.documents,k)),'head-conflict');
   const documents={...approved.documents,...body.documents};
   function document<T>(name:string):T {
     requireSite(Object.hasOwn(documents,name) && documents[name]!=null,`${name}-missing`);
@@ -52,6 +53,9 @@ export async function retainedSite(site:Site,run:string,authority:SiteAuthority,
     approved.scopeSha256===cut.scope && scope.release===cut.release && scope.helper===cut.helper && scope.policy===cut.policy && same(scope.old,cut.old) &&
     same(scope.window,cut.window) && same(scope.cohort.map(m=>m.id).sort(),[...approved.machines].sort()),'scope-mismatch');
   const snapshot=readSiteSnapshot(site,approved.snapshots[site.machine],approved.cutPin.sha256,approved.workers[site.machine]);
+  requireSite('deployPolicySha256' in snapshot && snapshot.deployPolicySha256===cut.policy,'snapshot-policy');
+  for(const key of ['managers','roots','installed','readiness','shim'] as const)
+    requireSite(snapshot[key] && same(snapshot[key],document(key)),'snapshot-documents');
   const managers=document<ManagerEnrollment>('managers');
   const core=scope.cohort.find(m=>m.id===site.machine)?.core;
   requireSite(managers.route?.coreId===core && !!core && (site.role==='hub' || approval.peers.some(p=>p.uuid===site.machine && p.core===core)),'core-mismatch');

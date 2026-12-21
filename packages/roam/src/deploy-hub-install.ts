@@ -1,4 +1,4 @@
-import {enrollmentReady,retainedSelection,snapshotDocuments,type CurrentDocuments} from './deploy-hub-enrollment';
+import {enrollmentReady,retainedSelection,snapshotDocuments,type CurrentDocuments,type EnrollmentPolicyPort} from './deploy-hub-enrollment';
 import {localChildProbe} from './deploy-action';
 import {randomUUID} from 'node:crypto';
 import {join} from 'node:path';
@@ -23,6 +23,7 @@ export type HubJoin={
   /** Each new worker process independently opens its enrolled local authority. */
   site(site:Site,run:string):SiteBindings;
   currentDocuments:CurrentDocuments;
+  policy:EnrollmentPolicyPort;
   plugin(owner:OwnerDeployment,trial:TrialHeader&ComposedTrial):Promise<Omit<JournalTrialPorts,'preparation'> & {
     preparation:Omit<JournalTrialPorts['preparation'],'verifyPins'>;
     phases:ReadonlyMap<Phase,Provider>;
@@ -34,7 +35,7 @@ export type HubJoin={
 // Registration is process-local. A partial installation must refuse before approval use.
 let joined:HubJoin|undefined;
 export function installHubJoin(ports:HubJoin):void {
-  requireHub(!joined && [ports?.site,ports?.currentDocuments,ports?.plugin,ports?.ready].every(f=>typeof f==='function'),'join-invalid');
+  requireHub(!joined && [ports?.site,ports?.policy?.parse,ports?.policy?.managers,ports?.currentDocuments,ports?.plugin,ports?.ready].every(f=>typeof f==='function'),'join-invalid');
   joined=Object.freeze({...ports});
 }
 export function installedJobSource(site:Site,run:string):TrialJobSource {
@@ -55,24 +56,28 @@ export function installedOwner(root:string):DeployPorts {
   }};
 }
 
+type InputDocument=JournalTrialPorts['preparation']['inputDocument'];
+export function trialInputDocument(other:InputDocument):InputDocument {
+  return async(d,machine,verb,sample,refs,scope)=>{
+    if (verb==='db:list' || verb==='db:settle') {
+      let input:TrialPreparationInput;
+      if (verb==='db:list') {
+        requireHub(sample===0 && !refs.length,'list-input');input={version:1,verb};
+      } else if (sample===0) {
+        requireHub(!refs.length,'global-input');input={version:1,verb,scope:'global'};
+      } else {
+        requireHub(sample===1 && refs.length===1 && refs[0].machine===machine && refs[0].ref.from.run===d.run.spec.run && refs[0].ref.from.slot==='act','stores-input');
+        input={version:1,verb,scope:'stores',input:refs[0].ref};
+      }
+      return input;
+    }
+    return other(d,machine,verb,sample,refs,scope);
+  };
+}
+
 function preparationInputs(plugin:Awaited<ReturnType<HubJoin['plugin']>>,channel:HubChannel):JournalTrialPorts['preparation'] {
   return {...plugin.preparation,verifyPins:physicalPinVerifier(channel),
-    async inputDocument(d,machine,verb,sample,refs,scope) {
-      if (verb==='db:list' || verb==='db:settle') {
-        let input:TrialPreparationInput;
-        if (verb==='db:list') {
-          requireHub(sample===0 && !refs.length,'list-input');input={version:1,verb};
-        } else if (sample===0) {
-          requireHub(!refs.length,'global-input');input={version:1,verb,scope:'global'};
-        } else {
-          requireHub(sample===1 && refs.length===1 && refs[0].machine===machine && refs[0].ref.from.run===d.run.spec.run && refs[0].ref.from.slot==='act','stores-input');
-          input={version:1,verb,scope:'stores',input:refs[0].ref};
-        }
-        return input;
-      }
-      return plugin.preparation.inputDocument(d,machine,verb,sample,refs,scope);
-    },
-  };
+    inputDocument:trialInputDocument(plugin.preparation.inputDocument)};
 }
 
 export function hubOwner(root:string,ports:HubJoin):TrialOwnerIO {
@@ -82,7 +87,7 @@ export function hubOwner(root:string,ports:HubJoin):TrialOwnerIO {
     async bindings(owner,header) {
       const {spec,facts}=header,hub=owner.sites.get(spec.hub)?.ctx.site;
       requireHub(hub && hub.root===root && spec.stages && spec.snapshots && facts,'owner-authority');
-      documents=snapshotDocuments(root,owner,header,ports.currentDocuments);
+      documents=snapshotDocuments(root,owner,header,ports.currentDocuments,ports.policy);
       const connected=hubChannel(owner,spec,facts,documents);
       channel=connected;
       return {...physicalBindings(connected,spec,hub,async()=>{

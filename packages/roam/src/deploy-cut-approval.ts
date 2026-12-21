@@ -15,7 +15,14 @@ import { isMachineId } from "./machine-id";
 export type Window = { start:number; end:number };
 
 export type Limits = Readonly<Record<MachineId,{partBytes:number;planBytes:number}>>;
-export type RetireScope = {expectSha256:Digest;protectSha256:Digest;counts:{absent:number;stub:number;legacy:number;staleBinding:number;orphanBinding:number}};
+export const disposableTables = ["projects","session_bindings","roam_store_links","roam_folder_associations",
+  "roam_workspace_maps","roam_repo_maps","run_routes"] as const;
+export type DisposableTable = typeof disposableTables[number];
+export type StoreCounts = {openTodos:number;todos:number;decisions:number;runs:number;sessions:number};
+type KindCounts = {absent:number;stub:number;legacy:number;staleBinding:number;orphanBinding:number};
+export type DisposableCounts = {disposable:number;tables:Partial<Record<DisposableTable,number>>;content:StoreCounts & {stores:number}};
+export type RetireScope = {expectSha256:Digest;protectSha256:Digest;disposablePrefixes?:readonly string[];
+  counts:KindCounts & (DisposableCounts | {disposable?:never})};
 export type RetireScopes = Readonly<Partial<Record<MachineId,RetireScope>>>;
 export type Scope = {machines:readonly {id:MachineId;core:string;build:Digest}[];controller:string;router:string;command:Digest;helper:Digest;successor:Digest|null;policy:Digest;release:Digest;environment:"live"|"isolated";limits:Limits;retire?:RetireScopes};
 export type ScopeDocument = {cohort:readonly {id:MachineId;core:string}[];limits:Limits;release:Digest;old:Readonly<Record<MachineId,Digest>>;helper:Digest;policy:Digest;window:Window;retire?:RetireScopes};
@@ -49,10 +56,28 @@ function validWindow(w:unknown):w is Window {
 function validContext(c:unknown):c is Context {
   return shape(c,["controller","router","command","successor"]) && isMachineId(c.controller) && isMachineId(c.router) && digest(c.command) && (c.successor === null || digest(c.successor));
 }
+export function validDisposablePrefixes(value:unknown):value is readonly string[] {
+  return Array.isArray(value) && value.length>0 && value.every((p,i)=>typeof p==="string" && p.length<=4096 &&
+    isAbsolute(p) && resolve(p)===p && dirname(p)!==p && !/[\u0000-\u001f\u007f]/.test(p) && (!i || value[i-1]<p));
+}
+export function validRetireCounts(value:unknown):value is RetireScope["counts"] {
+  const kinds=["absent","stub","legacy","staleBinding","orphanBinding"];
+  if (shape(value,kinds)) return Object.values(value).every(uint);
+  if (!shape(value,[...kinds,"disposable","tables","content"]) || !kinds.every(k=>uint(value[k])) ||
+      !uint(value.disposable) || !obj(value.tables) || !shape(value.content,["stores","openTodos","todos","decisions","runs","sessions"])) return false;
+  const sizes=Object.entries(value.tables), content=value.content;
+  return sizes.every(([k,n])=>disposableTables.some(t=>k===t) && uint(n) && n>0) &&
+    sizes.reduce((sum,[,n])=>sum+Number(n),0)===value.disposable && Object.values(content).every(uint) &&
+    Number(content.openTodos)<=Number(content.todos);
+}
 export function validRetireScopes(value:unknown,ids:readonly string[]):value is RetireScopes {
   if (!obj(value) || Object.keys(value).some(id=>!ids.includes(id))) return false;
-  return Object.values(value).every(row=>shape(row,["expectSha256","protectSha256","counts"]) && digest(row.expectSha256) && digest(row.protectSha256) &&
-    shape(row.counts,["absent","stub","legacy","staleBinding","orphanBinding"]) && Object.values(row.counts).every(uint));
+  return Object.values(value).every(row=>{
+    if (!obj(row) || !validRetireCounts(row.counts) || !digest(row.expectSha256) || !digest(row.protectSha256)) return false;
+    const fields=["expectSha256","protectSha256","counts"];
+    return row.counts.disposable===undefined ? shape(row,fields) :
+      shape(row,[...fields,"disposablePrefixes"]) && validDisposablePrefixes(row.disposablePrefixes);
+  });
 }
 function validScope(s:unknown):s is ScopeDocument {
   if (!(shape(s,["cohort","limits","release","old","helper","policy","window"]) || shape(s,["cohort","limits","release","old","helper","policy","window","retire"])) || !Array.isArray(s.cohort) || !s.cohort.length || s.cohort.length > 256 ||

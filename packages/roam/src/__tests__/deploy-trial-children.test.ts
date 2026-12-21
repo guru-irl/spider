@@ -60,8 +60,8 @@ it('matches an enrolled MCP child against the same agent configuration and birth
   await expect(scan(['tool','--unknown'])).rejects.toThrow('child-identity');
   await expect(scan(observed.argv,'second')).rejects.toThrow('child-identity');
   writeFileSync(join(agentDir,'mcp.json'),JSON.stringify({mcpServers:{search:{command:'tool',args:['two words']}}}));
-  const configured=(platform:'darwin'|'linux',bytes:Buffer)=>configuredMcpChild({...observed,argv:decodeProcessArguments(platform,bytes)},agentDir);
-  expect(configured('darwin',Buffer.from('tool two words\n'))).toBeNull();
+  const configured=(platform:'darwin'|'linux',bytes:Buffer)=>configuredMcpChild({...observed,argv:decodeProcessArguments(platform,bytes)},agentDir,platform);
+  expect(()=>configured('darwin',Buffer.from('tool two words\n'))).toThrow('argv-ambiguous');
   expect(configured('linux',Buffer.from('tool\0two words\0'))).toMatchObject({kind:'mcp'});
   writeFileSync(join(agentDir,'mcp.json'),'{}');
   await expect(scan(observed.argv)).rejects.toThrow('child-identity');

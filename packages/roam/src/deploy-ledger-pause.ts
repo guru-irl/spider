@@ -87,9 +87,11 @@ function mcpCommands(agentDir: string): string[][] {
 }
 
 /** A config-derived pin stores only a digest of argv, which can contain secrets. */
-export function configuredMcpChild(observed: ObservedPiChild, agentDir: string): KnownPiChild | null {
+export function configuredMcpChild(observed: ObservedPiChild, agentDir: string, platform?: NodeJS.Platform): KnownPiChild | null {
   if (!Array.isArray(observed.argv) || !observed.argv.length || observed.argv.length > 1024 ||
       !observed.argv.every(arg => typeof arg === 'string' && !arg.includes('\0') && Buffer.byteLength(arg) <= 65536)) return null;
+  if (platform === 'darwin' && mcpCommands(agentDir).some(argv => argv.join(' ') === observed.argv.join(' ') &&
+      argv.some(arg => !arg || /[\s"']/.test(arg)))) throw Error('argv-ambiguous');
   const expected: KnownPiChild = { kind: 'mcp', session: observed.session, pid: observed.pid, birth: observed.birth,
     argv0: observed.argv[0], argvSha256: childArgvHash(observed.argv) };
   return identifyPiChild(observed, expected, agentDir);

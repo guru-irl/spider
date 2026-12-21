@@ -1,7 +1,7 @@
 import type { MachineId } from "@spider/db-core/roam/types";
 import type { Cut, Pin, Ref, Driver as BaseDriver, Migration as BaseMigration, DbVerb } from "./deploy-migration";
 export type { Cut, Pin } from "./deploy-migration";
-import { migrationOrdinal } from "./fleet-migration";
+import { changedTrialSites, migrationOrdinal, type MigrationState } from "./fleet-migration";
 import { requireMigrationRestarters, type InhibitionJournal, type RestarterCheck } from "./deploy-inhibit";
 import type { Release } from "./deploy-release";
 import { requireMigrationQuiet, type CensusResult } from "./deploy-roster";
@@ -209,10 +209,15 @@ export function trialBindings(site: Site, cut: Cut, inputs: Inputs, ports?: Tria
   }
 
   const restore: Restore = async (d, plan, rows, io) => {
-    const { state, phase, rows: saved } = await snapshot(d.run);
+    const { state, phase, rows: saved, run: fresh } = await snapshot(d.run);
     if (phase !== "restore" || canonicalJson(d.cut) !== bound || canonicalJson(saved) !== canonicalJson(rows) ||
         canonicalJson(state.plan?.ref ?? null) !== canonicalJson(plan)) throw Error("trial-restore-refused");
     if (io !== p.restorePorts) throw Error("trial-restore-refused");
+    if (!plan && fresh.spec.version === 3 && 'children' in fresh) {
+      const sites = changedTrialSites(fresh as unknown as MigrationState);
+      if (!sites.length || sites.some(machine => !d.sites.includes(machine))) throw Error("trial-restore-refused");
+      return p.restoreTrial({ ...d, run: fresh, sites }, null, rows.filter(row => sites.includes(row.home.machine)), p.restorePorts);
+    }
     return p.restoreTrial(d, plan, rows, p.restorePorts);
   };
   const refuse = async () => { throw Error("trial-only"); };

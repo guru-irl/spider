@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expect, test } from "vitest";
+import { expect, onTestFinished, test } from "vitest";
 import { trialHost } from "../../../host/src/roam/deploy-ledger-trial";
 import { trialBindings, trialOrdinal, type Cut, type Pin, type TrialPorts } from "../deploy-ledger-trial-bindings";
 import { canonicalJson, type Artifact } from "../deploy-wire";
@@ -198,6 +198,21 @@ test("a configured core outside the approved cohort cannot start v14 sync", asyn
   f.ports.syncPeers = async () => ({ approved: peers, configured: [...peers.slice(1), { ...peers[0]!, core: "changed" }] });
   await expect(f.open().phases.before(f.run)).rejects.toThrow("trial-sync-cohort");
   expect(f.effects).toEqual(["db:inventory", "db:settle", "db:backup-a"]);
+});
+
+test.each([[0,1],[1,0]])("a no-plan restore selects affected site %s, not busy site %s", async (affected,busy) => {
+  const f=fixture(onTestFinished);
+  Object.assign(f.run.spec,{version:3}); Object.assign(f.run,{children:[]});
+  f.run.targets[affected]!.history=[{intent:{step:"pause"},result:{kind:"success"}} as never];
+  f.run.targets[busy]!.history=[{intent:{step:"pause"},result:{kind:"hold",reason:"busy"}} as never];
+  const rows=cohort.slice(0,2).map(machine=>({home:{machine}})) as never;
+  const read=f.ports.read;
+  f.ports.read=async run=>({...await read(run),rows});
+  f.ports.trialBarrier=()=>"restore";
+  let selected:{sites:readonly string[];rows:unknown}|undefined;
+  f.ports.restoreTrial=async (d,_plan,roster)=>{selected={sites:d.sites,rows:roster};return receiptRef;};
+  await f.open().phases.before(f.run);
+  expect(selected).toEqual({sites:[cohort[affected]],rows:[{home:{machine:cohort[affected]}}]});
 });
 
 test("a restored abort cannot produce a receipt or start another plan", async ({ onTestFinished }) => {

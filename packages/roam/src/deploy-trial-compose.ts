@@ -6,6 +6,7 @@ import { drive } from './deploy-driver';
 import { bindSitePorts, deploySite, type SiteAdapters, type SitePins } from './deploy-site';
 import { preparationPlugin, type JournalTrialPorts } from './deploy-ledger-journal-bindings';
 import { stageSite, checkedSiteStage } from './deploy-hub-stage';
+import { enrollmentPolicy, quiesceOrder } from './deploy-hub-enrollment';
 import type { StageMap } from './deploy-snapshot-map';
 import { privateDirectory, publishEvidence } from './fleet-observe';
 import { retainedRunCut } from './deploy-approve';
@@ -65,9 +66,13 @@ export async function snapshotTrial(root:string,owner:OwnerDeployment,priorGener
   const homes=machines.flatMap(m=>facts[m].homes);
   if(!homes.some(h=>h.machine===hub && h.role==='controller' && h.sessionId===approval.controller)) throw Error('snapshot-owner');
   const {schema,archiveSha256,releaseSha256,readyAt}=release;
-  const spec=withSnapshots({version:3,retirement:1,run,hub,cut,cutPin,generations,stages,homes,machines,settings,...pins,
+  const base=withSnapshots({version:3,retirement:1,run,hub,cut,cutPin,generations,stages,homes,machines,settings,...pins,
     build:buildLines(release.build),schema,archiveSha256,releaseSha256,readyAt,runtime:'node',drainBudgetMs:120000,
     scopeSha256:cut.scope,authoritySha256:cut.approval,rosterSha256:digest(roster)},snapshots);
+  // Replaying an older seal must not change any action IDs or prior stop order.
+  const file=join(directory,'spec.json');
+  const prior=lstatSync(file,{throwIfNoEntry:false}) && (await recordIO.readBounded(file)).equals(Buffer.from(canonicalJson(base)));
+  const spec=prior?base:{...base,quiesceFirst:quiesceOrder(enrollmentPolicy(root,hub,retained),machines)};
   requireTrial(validMigrationSpec(spec));
   return {spec,roster,facts};
 }

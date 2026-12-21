@@ -38,7 +38,7 @@ import { snapshotLimit, validSnapshots, type SnapshotMap, type SnapshotRef } fro
 import {trialSuccessors,type TrialSuccessor} from './deploy-ledger-trial';
 import {successorRestarters} from './deploy-restarter-policy';
 import { checkEnrollmentFacts, type EnrollmentFacts } from "./deploy-snapshot-facts";
-import { fitsProbeBudget, parseDeployPolicy, type DeployMachinePolicy } from "./deploy-ledger-policy";
+import { drainBudget, stopReservation, parseDeployPolicy, type DeployMachinePolicy } from "./deploy-ledger-policy";
 import { matchManagerInventory, legacyIdentity, priorPackage } from "./deploy-site-producers";
 export { snapshotLimit, validSnapshots, type SnapshotMap, type SnapshotRef } from "./deploy-snapshot-map";
 const hash=(bytes:Buffer|string)=>createHash("sha256").update(bytes).digest("hex");
@@ -292,7 +292,8 @@ export function checkObservedPolicy(f:Partial<SiteMeasures>,section:DeployMachin
   const roots={roots:section.roots.approved,transcriptRoots:section.roots.transcripts,formerWriters:section.roots.formerWriters,state:section.roots.state};
   if (canonicalJson(f.roots)!==canonicalJson(roots)) throw Error('snapshot-roots');
   const {sessions,restarters}=f as SnapshotFacts;
-  if(!fitsProbeBudget(section.quiesce,sessions?.length??0) || section.quiesce?.some(probe=>!sessions?.some(row=>row.home.sessionId===probe.session)))throw Error('snapshot-policy');
+  if(stopReservation(section.quiesce)>drainBudget)throw Error('snapshot-quiesce-budget');
+  if(section.quiesce?.some(probe=>!sessions?.some(row=>row.home.sessionId===probe.session)))throw Error('snapshot-policy');
   if(successors){
     const expected=successors.map(row=>row.owner).sort((a,b)=>a.home.sessionId.localeCompare(b.home.sessionId));
     if(!sessions || canonicalJson(expected)!==canonicalJson(sessions))throw Error('snapshot-restarters');

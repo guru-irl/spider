@@ -470,7 +470,8 @@ export function holdReceipt(site:Site,q:Request,boot:string):WireReceipt { retur
 
 /** Providers call this before each file, permit or manager change. An
  * interrupted step has no completion record and cannot be replayed. */
-export async function journalStep<T>(site:Site,q:Request,ordinal:number,expectedSha256:string,work:()=>Promise<T>,verdict?:ContinuationVerdict):Promise<T> {
+export async function journalStep<T>(site:Site,q:Request,ordinal:number,expectedSha256:string,work:()=>Promise<T>,
+  verdict?:ContinuationVerdict,beforePublish?:()=>void):Promise<T> {
   q = parseRequest(encodeRequest(q)); site = {...site};
   if (q.role !== "act" || !Number.isSafeInteger(ordinal) || ordinal < 0 || !/^[0-9a-f]{64}$/.test(expectedSha256)) throw Error("invalid-input");
   const owner = started(site,q), boot = await localBootId(), admission = await fence(site,q,verdict);
@@ -482,6 +483,7 @@ export async function journalStep<T>(site:Site,q:Request,ordinal:number,expected
     if (!privateBytes(path(site,q,`done-${ordinal-1}.json`),1024).equals(json({step:hash(prior)}))) throw Error("unknown-effect");
   }
   const intent = json({prepared:hash(prepared),ordinal,expectedSha256});
+  beforePublish?.();
   publishEvidence(path(site,q,`step-${ordinal}.json`),intent);
   if (canonicalJson(await fence(site,q,verdict)) !== canonicalJson(admission)) throw Error("not-authorized");
   instruction(site,q);

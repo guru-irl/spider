@@ -302,9 +302,9 @@ export function productionSiteFence(state:MigrationState,site:Site,route:PinnedC
             requireEvidence(lock && lock.identity.pid===row.home.owner?.pid && lock.identity.startIdentity===row.home.owner.birth &&
               lock.bootId===row.boot && lock.pendingOperationId===null && lock.pendingFile===null && lock.pendingCoreId===null);
           },
-          async intent(row,work){
+          async intent(row,work,beforePublish){
             requireEvidence(row.home.sessionId===q.session && q.role==='act' && q.step==='stop');
-            await journalStep(site,q,0,createHash('sha256').update(canonicalJson(row)).digest('hex'),work);
+            await journalStep(site,q,0,createHash('sha256').update(canonicalJson(row)).digest('hex'),work,undefined,beforePublish);
           },
           async signal(pid,signal){
             const owner=roster.sessions.find(row=>row.home.sessionId===q.session)?.home.owner;

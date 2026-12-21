@@ -80,6 +80,8 @@ export async function retainedSite(site:Site,run:string,authority:SiteAuthority,
   const sessions=document<unknown[]>('sessions').map(parseSession);
   requireSite(sessionDigest(sessions)===snapshot.rosterSha256 && same(sessions.map(s=>s.home),approved.homes.filter(h=>h.machine===site.machine)) &&
     sessions.every(s=>s.core===core) && snapshot.settingsSha256===approved.settings[site.machine],'sessions-mismatch');
+  const localSessions=new Set(sessions.map(s=>s.home.sessionId));
+  requireSite(same(approved.quiesceFirst?.filter(id=>localSessions.has(id))??[],snapshot.quiesce?.map(p=>p.session)??[]),'snapshot-quiesce');
   const discovery=document<DiscoveryScope>('roots');
   requireSite(same(discovery,{...snapshot.roots,rootIdentities:snapshot.rootIdentities}),'snapshot-documents');
   checkDiscoveryScope(discovery);

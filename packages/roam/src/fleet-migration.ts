@@ -21,6 +21,8 @@ export type Cut = {
 };
 export type MigrationSpec = Omit<CompatibleSpec,"version"> & {
   snapshots?:SnapshotMap; stages?:StageMap;
+  // New runs seal policy order separately. Older journals replay in roster order.
+  quiesceFirst?:readonly Home['sessionId'][];
   version:3; cut:Cut; cutPin:{attempt:string;sha256:Digest;bytes:number}; generations:Readonly<Record<MachineId,number>>; retirement?:1;
 };
 type Ref = Stage["manifest"];
@@ -94,8 +96,12 @@ function requireRow(ok:unknown):asserts ok { if (!ok) throw Error("transition-in
 
 export function validMigrationSpec(value:unknown):value is MigrationSpec {
   if (!obj(value) || value.version!==3) return false;
-  const {cut,cutPin,generations,retirement,snapshots,stages,...fields} = value, base = {...fields,version:2};
+  const {cut,cutPin,generations,retirement,snapshots,stages,quiesceFirst,...fields} = value, base = {...fields,version:2};
   if (retirement!==undefined && retirement!==1 || !recordIO.validSpec(base) || base.schema!==15 || base.machines.length!==8) return false;
+  if (Object.hasOwn(value,'quiesceFirst')) {
+    const enrolled = new Set(base.homes.map(h=>h.sessionId));
+    if (!Array.isArray(quiesceFirst) || quiesceFirst.length>enrolled.size || !quiesceFirst.every(id=>enrolled.delete(id))) return false;
+  }
   if (Object.hasOwn(value,"stages") && (!validStages(stages,base.run,base.machines) || !validSnapshots(snapshots,base.run,base.machines))) return false;
   if (Object.hasOwn(value,"snapshots") && !validSnapshots(snapshots,base.run,base.machines)) return false;
   return obj(cut) && exact(cut,["id","mode","attempt","approval","scope","release","old","helper","helperManifestSha256","policy","window","environment"]) &&
@@ -180,7 +186,13 @@ function nextUnit(spec:MigrationSpec,site:TargetState):Unit|"hold"|"observe"|"do
   if (last?.kind==="hold" || last?.kind==="failed" || site.history.slice(-3).filter(e=>e.result?.kind==="unpublished").length===3) return "hold";
   const homes = spec.homes.filter(h=>h.machine===site.target);
   const units:Unit[] = [{step:"preflight"},{step:"stage"},{step:"pause"}];
-  for (const h of homes) units.push({step:"stop",session:h.sessionId});
+  const stops = [...homes];
+  if (spec.quiesceFirst) {
+    const priority = new Map(spec.quiesceFirst.map((id,index)=>[id,index]));
+    const rank = (h:Home) => h.role==='controller' ? priority.size+1 : priority.get(h.sessionId)??priority.size;
+    stops.sort((a,b)=>rank(a)-rank(b));
+  }
+  for (const h of stops) units.push({step:"stop",session:h.sessionId});
   if (spec.cut.mode==="apply") {
     units.push({step:"install"},{step:"verify"},{step:"resume"},{step:"health"});
     for (const {sessionId:session} of homes.sort((a,b)=>Number(a.role==="controller")-Number(b.role==="controller")))
@@ -212,7 +224,10 @@ function eligible(state:MigrationState,site:TargetState,now:number):Unit|undefin
     case "preflight": return unit;
     case "stage": return all("preflight") ? unit : undefined;
     case "pause": return all("stage") ? unit : undefined;
-    case "stop": return all("pause") && allProofs(spec,proofs,events,"permit",now) ? unit : undefined;
+    case "stop":
+      if (spec.quiesceFirst && spec.homes.some(h=>h.sessionId===unit.session && h.role==='controller') &&
+          !targets.every(other=>other===site || other.next==='install' || other.next==='done')) return;
+      return all("pause") && allProofs(spec,proofs,events,"permit",now) ? unit : undefined;
     case "install": return progress.converted && (site.target!==spec.hub || targets.every(t=>t===site || passed(t,"verify"))) ? unit : undefined;
     case "verify": return progress.converted ? unit : undefined;
     case "resume": return progress.ready ? unit : undefined;

@@ -729,6 +729,19 @@ describe("v0 controls", () => {
       expect(await main(["roam", "relocate", "fresh-name", "box-a.invalid", "--json"], sameId.io,
         { v0: { services: sameId.services, catalog: [{ id, name: "fresh-name" }] } })).toBe(0);
       expect(sameId.services.relocate).toHaveBeenCalledExactlyOnceWith({ sessionId: id, destinationMachine: box });
+      const renamed = fixture();
+      expect(await main(["roam", "relocate", "fresh-name", "box-a.invalid", "--json"], renamed.io,
+        { v0: { services: renamed.services, catalog: [{ id, name: "old-name" }] } })).toBe(0);
+      expect(renamed.services.relocate).toHaveBeenCalledExactlyOnceWith({ sessionId: id, destinationMachine: box });
+      const staleName = fixture();
+      expect(await main(["roam", "relocate", "old-name", "box-a.invalid", "--json"], staleName.io,
+        { v0: { services: staleName.services, catalog: [{ id, name: "old-name" }] } })).toBe(1);
+      expect(JSON.parse(staleName.out.join("")).refusal.code).toBe("session-not-found");
+      expect(staleName.services.relocate).not.toHaveBeenCalled();
+      const oldNameReused = fixture();
+      expect(await main(["roam", "relocate", "old-name", "box-a.invalid", "--json"], oldNameReused.io,
+        { v0: { services: oldNameReused.services, catalog: [{ id, name: "old-name" }, { id: other, name: "old-name" }] } })).toBe(0);
+      expect(oldNameReused.services.relocate).toHaveBeenCalledExactlyOnceWith({ sessionId: other, destinationMachine: box });
       writeFileSync(join(sessions, `2020-01-01_${other}.jsonl`), JSON.stringify({ type: "session", version: 3, id: other, cwd }) + "\n" +
         JSON.stringify({ type: "session_info", name: "fresh-name" }) + "\n");
       const second = await claimIdLock(join(root, "herdr"), other, { pid: process.pid, startIdentity }, async () => ({ kind: "absent" }));

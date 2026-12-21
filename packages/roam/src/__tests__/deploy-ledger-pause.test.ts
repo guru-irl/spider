@@ -63,7 +63,7 @@ function fleet(size = 1, { empty = false, scriptedPeers = false } = {}) {
     const owner = { pid: 32 + i, birth: 'pi' };
     const row: Session = {
       home: { sessionId: id(30 + i), machine, owner, epoch: 1, role: i === 7 ? 'controller' : 'ordinary', build: 'old' },
-      boot: clock.boot, uid: 100, terminal: 'pane', core: 'core', createdAt: 1, launcher: 'herdr-shell-child',
+      boot: clock.boot, uid: process.getuid!(), terminal: 'pane', core: 'core', createdAt: 1, launcher: 'herdr-shell-child',
       cwd: '/work', file: '/session', kind: 'managed', provider: 'p', model: 'm', thinking: 'low',
     };
     const session = row.home.sessionId;
@@ -880,4 +880,40 @@ it('recovers an already paused peer from its receipt when another proof fails be
   expect(applyStop.restorationPermit(state,one.site,pause).artifact).toEqual(permit);
   writeFileSync(join(dir,'ledger-permit.json'),'{}');
   expect(()=>applyStop.restorationPermit(state,one.site,pause)).toThrow();
+});
+
+
+it.each([
+  ['idle','exit 0',1,null],
+  ['busy then idle','if [ -f "$2" ]; then exit 0; fi; : > "$2"; exit 75',2,null],
+  ['still busy','exit 75',3,'owner-busy'],
+  ['hash mismatch','exit 0',0,'owner-quiesce-unverified'],
+  ['missing','exit 0',0,'owner-quiesce-unverified'],
+  ['timeout','while :; do :; done',null,'owner-quiesce-unverified'],
+  ['unknown exit','exit 2',1,'owner-quiesce-unverified'],
+  ['output overflow','while :; do echo 1234567890; done',1,'owner-quiesce-unverified'],
+] as const)('owner quiesce: %s',async (kind,body,count,reason)=>{
+  const f=fleet(),n=f.nodes[0],local=n.ports.local!,authorize=local.authorize;
+  const file=join(n.site.agentDir,'probe'),calls=file+'.calls';
+  const script=`#!/bin/sh
+if read line || [ -n "$PROBE_PARENT_ONLY" ] || [ "$(id -u)" != "$3" ]; then exit 3; fi
+echo invoked >> "$1"
+echo sensitive-output; echo sensitive-error >&2
+${body}
+`;
+  vi.stubEnv('PROBE_PARENT_ONLY','not-in-child');onTestFinished(()=>vi.unstubAllEnvs());
+  if(kind!=='missing')writeFileSync(file,script,{mode:0o700});
+  const command={path:file,argv:[calls,file+'.once',String(process.getuid!())],sha256:digest(kind==='hash mismatch'?'other':script)};
+  const probe={session:n.stop.session!,command,timeoutMs:kind==='timeout'?100:3000,deferMs:20,maxDefers:2};
+  local.authorize=async(...args)=>({...await authorize(...args),quiesce:[probe]});
+  await n.pause();
+  expect(existsSync(calls)).toBe(false);
+  if(reason)await expect(n.halt()).rejects.toThrow(reason);else await n.halt();
+  expect(f.signals).toEqual(reason?[]:[32]);
+  expect(f.intents).toEqual(reason?[]:[n.machine]);
+  expect(f.revoked()).toBe(!!reason);
+  if(count!==null)expect(existsSync(calls)?readFileSync(calls,'utf8'):'').toBe('invoked\n'.repeat(count));
+  const text=readFileSync(join(n.slot(n.stop,'act'),'owner-quiesce.json'),'utf8');
+  expect(text).not.toContain('sensitive');expect(text).not.toContain(file);
+  expect(JSON.parse(text)).toMatchObject({session:n.stop.session,outcome:reason??'idle'});
 });

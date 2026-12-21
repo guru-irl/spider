@@ -4,7 +4,7 @@ import {mkdirSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {dirname,join} from 'node:path';
 import {expect,onTestFinished,test} from 'vitest';
-import {applyCensus,readCold} from '../deploy-hub-bindings';
+import {applyCensus,readCold,containConversion} from '../deploy-hub-bindings';
 import {journalParts,planIndex,readPreparationOutput} from '../deploy-preparation-plan';
 import {hubPreparation} from '../deploy-hub-preparation';
 import {physicalDelivery} from '../deploy-hub-delivery';
@@ -242,4 +242,27 @@ test('the conversion seal reopens the closed v14 sync and takes a fresh cold sam
   await seal(driver,machine);
   Object.assign(state,{firstApply:f.sync});await expect(seal(driver,machine)).rejects.toThrow();
   Object.assign(state,{firstApply:null});f.put(f.act('sync-result.json'),encode([]));await expect(seal(driver,machine)).rejects.toThrow('sync-drain');
+});
+
+test('containment targets the latched conversion on all eight sites even when one fails',async()=>{
+  const f=fixture(),{state,driver,channel}=f,{machines}=state.spec;
+  const root=digest(encode('convert')),seen=new Set<string>();
+  Object.assign(state.spec.cut,{mode:'apply'});
+  Object.assign(state,{progress:{converted:false,ready:false},firstApply:f.sync,applyIntent:{child:{parent:root}},
+    roots:[{intent:{step:'convert',action:root},result:null}]});
+  let unavailable=machines[1],advanced='';
+  const contain=containConversion(async()=>state,{...channel,async contain(machine,action,revision){
+    expect(action).toBe(root);expect(revision).toBe(state.revision);seen.add(machine);
+    if(machine===unavailable)throw Error('disconnected');
+    return state.spec.generations[machine]+(machine===advanced?1:0);
+  }});
+  await expect(contain(driver)).rejects.toThrow('ledger-containment-unverified');
+  expect(seen).toEqual(new Set(machines));
+  unavailable='';advanced=machines[3];
+  await expect(contain(driver)).rejects.toThrow('ledger-containment-unverified');
+  advanced='';await expect(contain(driver)).resolves.toBeUndefined();
+  seen.clear();Object.assign(state.progress,{converted:true});
+  await expect(contain(driver)).rejects.toThrow();expect(seen.size).toBe(0);
+  Object.assign(state.progress,{converted:false});Object.assign(state,{firstApply:null});
+  await expect(contain(driver)).rejects.toThrow();expect(seen.size).toBe(0);
 });

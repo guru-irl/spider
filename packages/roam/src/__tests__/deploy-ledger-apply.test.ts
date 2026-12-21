@@ -352,6 +352,13 @@ test("a completed repo with a pending home cannot be treated as resumable",async
   expect(f.effects).toEqual([]);
 });
 
+test("a missing containment response remains an explicit forward-only hold",async()=>{
+  const f=fixture();f.flags.crash="after";
+  f.p.contain=async()=>{throw Error("transport detail");};
+  await expect(f.start()).rejects.toMatchObject({message:"ledger-forward-only",reason:"ledger-containment-unverified"});
+  expect(f.reopen()).not.toBeNull();
+});
+
 test("a lost export reply cannot replay the home conversion",async()=>{
   const f=fixture(), send=f.d.effect;
   let dropped=false;

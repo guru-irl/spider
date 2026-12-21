@@ -13,7 +13,8 @@ import { deployFakes, fixtureBuild } from './deploy-fakes';
 import { trialJournal } from './deploy-ledger-journal-fixture';
 import { migrationJournal, replayMigration, type MigrationPorts, type MigrationSpec, type MigrationState } from '../fleet-migration';
 import { recordIO, workerPins } from '../fleet-record';
-import { failedPause } from '../deploy-pause-hold';
+import { spawnSync } from 'node:child_process';
+import { failedPause, recordPauseSwitches, settleInterruptedPause } from '../deploy-pause-hold';
 import { localCheckpoint } from '../deploy-site-fence';
 import { revokeSitePermits } from '../deploy-ledger-site-evidence';
 import { runDeployJob } from '../deploy-job';
@@ -749,7 +750,7 @@ it('withholds the stop permit on a failed inert shim readback',async()=>{
   await expect(n.pause()).rejects.toThrow();expect(n.state.legacy).toBe(true);expect(n.pin()).toBeUndefined();
 });
 
-it.each(['shim','keep'])('restores a trial after a failed pause %s readback, without issuing a permit or completing the trial',async fault=>{
+it.each(['shim','keep','interrupted'])('restores a trial after a failed pause %s readback, without issuing a permit or completing the trial',async fault=>{
   const {spec,policy,journal,one,ports,pause,getCurrent,inputs}=await applyFleet('trial');
   // Trim the fixture to the actual pause intent before invoking the job.
   journal.log.journal.length=journal.log.revision=getCurrent().revision;
@@ -778,12 +779,40 @@ it.each(['shim','keep'])('restores a trial after a failed pause %s readback, wit
       put('act','journal.json',Buffer.from(bytes));
       return {check:fault==='keep'?{ok:false,reason:'observe',strictness:'migration'}:{ok:true,strictness:'migration'},journal:{from:at,artifact:artifact('journal.json',bytes)}};
     }},spec.settings[one.machine]);
-  const args=jobArgv('/node','/entry',pause,root,'act').slice(4);
-  const code=await withMigrationRecord(journal.log,spec,policy,()=>runDeployJob(site,args,Buffer.alloc(0),
-    {out(){},err(){}},new Map([['pause',fence.pause]])));
-  expect(code).toBe(jobExit.failed);
-  expect(parseReceipt(readFileSync(artifactPath(site,run,pause.action,'act','receipt.json'))).outcome).toBe('failed');
-  expect(one.state.legacy).toBe(fault==='shim');
+  if(fault==='interrupted'){
+    const encode=(v:unknown)=>Buffer.from(canonicalJson(v));
+    const before=await admission.readAdmission(site.root),closed=await checkpoint.close();
+    recordPauseSwitches(site,pause,{binding:digest('switches'),fence:closed,shimAction:actionId(pause.action,one.machine,'pause',pause.specSha256,0)});
+    put('act','journal.json',encode({version:1,source:at,prior:inputs.external,generation:2}));
+    put('act','inhibit-0.json',encode({version:1,run,generation:2,id:'keep:terminal',definition:digest('terminal')}));
+    const owner=(pid:number)=>{
+      const value={pid,birth:'fixture'};
+      for(const [name,data] of [['started.json',value],['prepared.json',{request:pause,owner:value,boot:closed.boot,admission:before}]] as const)
+        writeFileSync(artifactPath(site,run,pause.action,'act',name),encode(data),{mode:0o600});
+    };
+    const recover=()=>settleInterruptedPause(site,getCurrent(),pause.action,()=>revokeSitePermits(getCurrent(),site));
+    owner(process.pid);
+    await expect(recover()).rejects.toThrow();
+    expect(existsSync(artifactPath(site,run,pause.action,'act','stop-revoked.json'))).toBe(false);
+    const child=spawnSync(process.execPath,['-e','process.exit(73)'],{env:{}});
+    expect(child.status).toBe(73);owner(child.pid);
+    await expect(settleInterruptedPause(site,getCurrent(),digest('other'),async()=>{})).rejects.toThrow();
+    const proof=await recover();
+    expect(proof).toMatchObject({action:pause.action,request:digest(encodeRequest(pause).toString()),generation:2});
+    expect(await recover()).toEqual(proof);
+    for(const name of ['receipt.json','claim.json','result.json','inhibited-0.json'])
+      expect(existsSync(artifactPath(site,run,pause.action,'act',name))).toBe(false);
+    put('act','ledger-permit.json',encode({}));
+    await expect(recover()).rejects.toThrow();
+    rmSync(artifactPath(site,run,pause.action,'act','ledger-permit.json'));
+  }else{
+    const args=jobArgv('/node','/entry',pause,root,'act').slice(4);
+    const code=await withMigrationRecord(journal.log,spec,policy,()=>runDeployJob(site,args,Buffer.alloc(0),
+      {out(){},err(){}},new Map([['pause',fence.pause]])));
+    expect(code).toBe(jobExit.failed);
+    expect(parseReceipt(readFileSync(artifactPath(site,run,pause.action,'act','receipt.json'))).outcome).toBe('failed');
+    expect(one.state.legacy).toBe(fault==='shim');
+  }
   const evidence=JSON.parse(readFileSync(artifactPath(one.site,run,pause.action,'act','pause-hold.json'),'utf8'));
   expect(evidence.request).toBe(digest(encodeRequest(pause).toString()));
   expect(evidence.fence.generation).toBe(spec.generations[one.machine]);

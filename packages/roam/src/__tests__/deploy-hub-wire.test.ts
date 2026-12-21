@@ -34,3 +34,10 @@ test.each(['sync-status','handler','cohort'])('requires an exact journal source 
   expect(()=>wire.parseTrialInput('refresh',bytes({...input,source:null}))).toThrow();
   expect(()=>wire.parseTrialInput('refresh',bytes({...input,windows:[]}))).toThrow();
 });
+
+test('interrupted pause settlement accepts an action, not a caller supplied outcome',()=>{
+  const kind='interrupted-pause',input={head,kind,action,nonce:run};
+  expect(wire.parseTrialInput('refresh',bytes(input))).toEqual(input);
+  expect(wire.parseTrialOutput('refresh',bytes({kind,pin}))).toEqual({kind,pin});
+  expect(()=>wire.parseTrialInput('refresh',bytes({...input,outcome:'failed'}))).toThrow();
+});

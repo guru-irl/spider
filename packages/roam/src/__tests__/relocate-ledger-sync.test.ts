@@ -27,6 +27,7 @@ import { confirmedManifest, prepareConfirmedBackups, releaseDigest, runLedgerUpg
 import { assertReleased, upgradePlan } from "../ledger-upgrade-sync";
 import { createStorePort } from "../stores";
 import { createSync } from "../sync";
+import { confirmedHubCuts, readLedgerAck } from "../deploy-ledger";
 import type { Clock, Peer, Transport } from "../contracts";
 import { assertLedgerArrival, createLedgerGate, ledgerMoveCut, withLedgerOperation, type LedgerAccess } from "../relocate/ledger-gate";
 import { setHome } from "../relocate/set-home";
@@ -202,7 +203,8 @@ function connect(base: string, lose = true) {
 const head = (db: Db) => db.prepare("SELECT max(seq) FROM roam_changes").pluck().get();
 const matrix = ["hub", "box"].flatMap(first => modes.map(mode => ({ first, mode })));
 it.each(matrix)("delivers $mode through mapped v0 and replays a lost reply, $first first", async ({ first, mode }) => {
-  const { base, apply, originals } = cohort(mode);
+  const { base, apply, originals, confirmed } = cohort(mode);
+  const cuts = confirmedHubCuts(confirmed(hub), hub);
   for (const machine of first === "hub" ? [hub, box] : [box, hub]) apply(machine);
   const { source, target, sync, steps, imports } = connect(base);
   const through = mode === "empty" ? 3 : 7;
@@ -249,6 +251,12 @@ it.each(matrix)("delivers $mode through mapped v0 and replays a lost reply, $fir
   const released = assertReleased(source.globalDb, key, root);
   expect(readRelease(source.db, key, root)).toEqual(released);
   expect(readRelease(target.db, key, root)).toBeUndefined();
+  for (const holder of readPlan(source.globalDb).holders) {
+    const local = holder.machine === hub ? source : target;
+    const ack = readLedgerAck(source.globalDb, holder.key, holder.machine, cuts);
+    expect(ack).toBeDefined();
+    expect(readLedgerAck(local.stores.openStore(holder.key).db, holder.key, holder.machine, cuts)).toEqual(ack);
+  }
   expect(readAck(source.globalDb, key, hub)).toEqual(readAck(source.db, key, hub));
   expect(readAck(source.globalDb, key, box)).toEqual(receipt);
   expect(readAck(target.db, key, box)).toEqual(receipt);

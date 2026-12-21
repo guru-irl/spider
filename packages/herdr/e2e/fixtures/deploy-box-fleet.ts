@@ -4,7 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { connect, createServer } from 'node:net';
 import { copyFile, cp, lstat, mkdir, readFile, readlink, realpath, writeFile } from 'node:fs/promises';
-import { basename, dirname, join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { expect, vi } from 'vitest';
 import { openDbReadOnly } from '@spider/db-core';
@@ -19,11 +19,13 @@ import { draftInstallation, observeApprovedRoots, observeInstalled, observeShimM
 import { snapshotBirth } from '../../../roam/src/deploy-snapshot.js';
 import { observeProcesses } from '../../../roam/src/deploy-processes.js';
 import { ledgerPlatform } from '../../../roam/src/deploy-ledger-descriptors.js';
-import { parseWriterTable } from '../../../roam/src/deploy-ledger-writers.js';
+import { formerWritersIndependent, parseWriterTable } from '../../../roam/src/deploy-ledger-writers.js';
+import { privateBytes } from '../../../roam/src/fleet-observe.js';
+import { sessionDigest } from '../../../roam/src/deploy-session-digest.js';
 import { processArguments } from '../../../roam/src/deploy-trial-children.js';
 import { readSelection } from '../../../roam/src/deploy-roster.js';
 import { captureWriters, checkWriterSnapshot } from '../../../roam/src/deploy-writer-enrollment.js';
-import { parseSession, type Site } from '../../../roam/src/deploy-wire.js';
+import { canonicalJson, parseSession, type Site } from '../../../roam/src/deploy-wire.js';
 import { observeBrokerFeatures } from '../../../roam/src/intercom-helper.js';
 import { runHc, selectedHcBinary } from '../harness/hc.js';
 import { readObserved } from '../harness/pi.js';
@@ -108,6 +110,7 @@ export interface BoxObservation {
   machine: string; root: string; core: string; session: string; pid: number; birth: string; broker: number;
   pidNamespace: string; mountNamespace: string;
   tree: string; shim: string; native: string; build: string; terminal: string;
+  settingsSha256: string; activeSha256: string;
 }
 
 /** Independent observations, not a signed snapshot. Only the real owner can issue one. */
@@ -151,6 +154,7 @@ export async function observeBox(suite: Suite, packages: BoxPackages, box: Box):
   expect(shim).toMatchObject({ ...facts.shim, mode: 'active', sha256: loaderSha256 });
   return { machine: site.machine, root, core: machine.core.coreId, session, pid, birth, broker: broker.identity.pid,
     pidNamespace: await readlink('/proc/self/ns/pid'), mountNamespace: await readlink('/proc/self/ns/mnt'),
+    settingsSha256: sha(privateBytes(join(agentDir, 'settings.json'), 4 * 1024 * 1024)), activeSha256: inspection.entrySha256,
     tree: pin.treeSha256, shim: shim.sha256, native: pin.legacy!.nativeSha256, build: live.build!.sha, terminal };
 }
 
@@ -199,19 +203,45 @@ export async function observeWriters(suite: Suite, box: Box, before: BoxObservat
     const session = parseSession({ home, boot, uid, file, cwd, kind: home.epoch === null ? 'resident' : 'managed', launcher: 'herdr-pane',
       terminal: terminal.id, core: terminal.core, placement: terminal.placement, createdAt: terminal.createdAt,
       ...readSelection(file, presence.selection as Parameters<typeof readSelection>[1]) });
-    const input = { sessions: [session], jobs, packageDir: pkg };
-    const writers = await captureWriters(site, input, [site.root, site.agentDir, cwd], boot).catch(async error => {
-      const table = parseWriterTable(await ledgerPlatform(process.platform).table());
-      for (const { pid, parent } of table.values()) if (parent === before.pid) {
-        const argv = await processArguments(pid);
-        const configured = selectedHcBinary(), binary = await realpath(configured), exe = await readlink(`/proc/${pid}/exe`);
-        if (argv.length === 3 && argv[0] === configured && argv[1] === 'events' && argv[2] === '--json') {
-          console.log('R26-box: native listener', JSON.stringify({ parent, pid, configured, binary, exe, argv }));
-        } else console.log('R26-box: Pi child', JSON.stringify({ parent, pid, exe: basename(exe), hashes: argv.map(sha) }));
-      }
-      throw error;
-    });
+    const input = { sessions: [session], jobs, packageDir: pkg }, roots = [site.root, site.agentDir, cwd];
+    const former = await formerWritersIndependent(site, roots);
+    expect(former.transcripts).toContain(file);
+    expect(former.stores).toContain(join(site.root, 'spider.db'));
+    const rosterSha256 = sessionDigest(input.sessions);
+    const binary = await realpath(selectedHcBinary());
+    const table = parseWriterTable(await ledgerPlatform(process.platform).table());
+    const children = [...table.values()].filter(row => row.parent === before.pid);
+    const listeners = [];
+    for (const { pid } of children) {
+      if (await readlink(`/proc/${pid}/exe`) !== binary) continue;
+      const argv = await processArguments(pid);
+      expect(argv).toEqual([selectedHcBinary(), 'events', '--json']);
+      listeners.push({ pid, birth: snapshotBirth(pid), argv });
+    }
+    expect(listeners).toHaveLength(1);
+    console.log('R26-box: native listener', JSON.stringify({ owner: before.pid, binary, ...listeners[0] }));
+    await suite.evidence('snapshot-inputs.json', { session, rosterSha256, former, listeners });
+
+    // A second real Pi has no Spider extension, owner lock or roster entry.
+    // Its removal must restore the same raw diagnostics and allow capture.
+    const other = await suite.launchPi({ mode: 'rpc', cwd, args: ['--no-extensions', '--no-session'] });
+    try {
+      if (other.mode !== 'rpc') throw Error('expected RPC Pi');
+      await other.rpc({ type: 'get_state' });
+      const extra = { kind: 'pi', pid: other.pid, birth: snapshotBirth(other.pid) };
+      const held = await observeProcesses(site, input.sessions);
+      expect(held.rows).toHaveLength(1);
+      expect(held.unknown).toBe(unknown + 1);
+      expect(held.unknownWriters).toContainEqual(extra);
+      console.log('R26-box: unowned Pi observed', JSON.stringify(extra));
+      await expect(captureWriters(site, input, roots, boot)).rejects.toThrow(/^snapshot-writer$/);
+    } finally { await other.close(); }
+    const restored = await observeProcesses(site, input.sessions);
+    expect(restored.unknownWriters).toEqual(unknownWriters);
+    expect(restored.unknown).toBe(unknown);
+    const writers = await captureWriters(site, input, roots, boot);
     checkWriterSnapshot(writers, input, boot, uid);
+    expect(writers.formerWritersSha256).toBe(sha(canonicalJson(former)));
     expect(writers.pins.filter(p => p.role === 'owner').map(p => p.pid)).toEqual([before.pid]);
     expect(writers.pins.filter(p => p.role === 'broker').map(p => p.pid)).toEqual([before.broker]);
     // This is the raw view. Only journal-bound reconciliation may clear it.
@@ -221,6 +251,7 @@ export async function observeWriters(suite: Suite, box: Box, before: BoxObservat
       { kind: 'feed', session: before.session, pid: before.pid, birth: before.birth },
       { kind: 'broker', pid: broker.pid, birth: broker.birth }]);
     await suite.evidence('writer-observations.json', { unknown, unknownWriters, rosterProblems, writers });
+    console.log('R26-box: writer capture verified', JSON.stringify({ machine: site.machine, rosterSha256, pins: writers.pins.length }));
   } finally {
     vi.unstubAllEnvs();
     relay.close();

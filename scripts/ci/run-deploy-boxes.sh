@@ -8,6 +8,7 @@ batch=$(mktemp -d "$scratch/deploy-boxes/sites.XXXXXXXX")
 mkdir -p -m 700 "$scratch/e2"
 # Each runner reconciles all ledgers it can see. Never share them across PID
 # namespaces: PID 42 can belong to a different owner in the very next run.
+failed=0
 for n in {1..7}; do
   echo "R26-box: Linux site $n of 7"
   mkdir -m 700 "$batch/$n" "$batch/$n/manager"
@@ -27,9 +28,9 @@ for n in {1..7}; do
       umask 022
       test "$(/bin/ps -o pgid= -p $$ | tr -d " ")" = "$$"
       exec node scripts/herdr-e2e.mjs --built --tier headless --story R26-box
-    '
+    ' || failed=1
 done
-node --input-type=module - "$batch" <<'JS'
+node --input-type=module - "$batch" "$failed" <<'JS'
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 const rows = Array.from({length: 7}, (_, i) => {
@@ -42,5 +43,6 @@ for (const field of ['machine', 'root', 'core', 'session', 'pidNamespace', 'moun
   assert(rows.every(row => row[field]));
   assert.equal(new Set(rows.map(row => row[field])).size, 7, field);
 }
+assert.equal(process.argv[3], '0', 'at least one isolated site failed');
 console.log('R26-box: 7 isolated Linux stages, changed workers refused, 7 unchanged v14 owners and brokers. No fleet trial.');
 JS

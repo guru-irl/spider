@@ -1,7 +1,9 @@
+import childProcess from 'node:child_process';
+import {syncBuiltinESMExports} from 'node:module';
 import {mkdirSync,mkdtempSync,realpathSync,rmSync,symlinkSync,writeFileSync} from 'node:fs';
-import {join,resolve} from 'node:path';
-import {tmpdir} from 'node:os';
-import {expect,it,onTestFinished} from 'vitest';
+import {delimiter,dirname,join,resolve} from 'node:path';
+import {tmpdir,userInfo} from 'node:os';
+import {expect,it,onTestFinished,vi} from 'vitest';
 import {deployFakes} from './deploy-fakes';
 import {assertLegacyLoaderEvidence} from '../deploy-ledger-bootstrap';
 import {resolveSiteLoaders} from '../deploy-site-loaders';
@@ -45,4 +47,32 @@ it.each(['global','project','package','recovery','drift'] as const)('holds a sec
   }else if(kind==='recovery')mapping.extensionArguments.push('-e',alias);
   else writeFileSync(loader,'changed');
   expect(()=>resolveSiteLoaders(input)).toThrow('legacy-loader-unverified');
+},30000);
+
+it.each(['npmCommand','shellCommandPrefix','shellPath','externalEditor'])('refuses project %s before starting the Pi resolver',key=>{
+  const {input,cwd}=fixture();
+  const command='/no-such-project-command';
+  writeFileSync(join(cwd,'.pi/settings.json'),JSON.stringify({[key]:key==='npmCommand'?[command]:command}),{mode:0o600});
+  const child=vi.spyOn(childProcess,'spawnSync');
+  syncBuiltinESMExports();
+  try{
+    expect(()=>resolveSiteLoaders(input)).toThrow('legacy-loader-project-command');
+    expect(child).not.toHaveBeenCalled();
+  }finally{child.mockRestore();syncBuiltinESMExports();}
+});
+
+it('keeps project extension overrides but does not send unrelated settings or caller paths to Pi',()=>{
+  const {input,cwd}=fixture();
+  writeFileSync(join(cwd,'.pi/settings.json'),JSON.stringify({extensions:[],packages:[],unrelated:'private-project-value'}),{mode:0o600});
+  const child=vi.spyOn(childProcess,'spawnSync');
+  syncBuiltinESMExports();
+  vi.stubEnv('HOME',cwd);vi.stubEnv('PATH',cwd);
+  try{
+    expect(resolveSiteLoaders(input).active).toEqual([input.shim.path]);
+    const options=child.mock.calls[0][2]!;
+    expect(options.env).toMatchObject({HOME:userInfo().homedir,PI_OFFLINE:'1',PI_CODING_AGENT_DIR:input.site.agentDir});
+    expect(options.env?.PATH?.split(delimiter)).toEqual([...new Set([dirname(process.execPath),'/usr/bin','/bin',...(process.platform==='darwin'?['/usr/sbin','/sbin']:[])])]);
+    expect(String(options.input)).not.toContain('private-project-value');
+    expect(JSON.parse(JSON.parse(String(options.input)).projects[0].project)).toEqual({extensions:[],packages:[]});
+  }finally{vi.unstubAllEnvs();child.mockRestore();syncBuiltinESMExports();}
 },30000);

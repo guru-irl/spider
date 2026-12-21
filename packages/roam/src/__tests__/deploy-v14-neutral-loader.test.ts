@@ -1,10 +1,13 @@
+import nodeFs from 'node:fs';
+import {syncBuiltinESMExports} from 'node:module';
+import {checkPinnedHandler} from '../deploy-sync-process';
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { expect, it, onTestFinished } from "vitest";
+import { expect, it, onTestFinished, vi } from "vitest";
 import { hashNativeClosure, nativeClosureRelPaths } from "../deploy-v14-native-closure";
 // @ts-expect-error The release script is an untyped JavaScript module.
 import { buildV14Helper } from "../../../../scripts/release/build-v14-sync.mjs";
@@ -188,3 +191,22 @@ it("rejects an unapproved transitive module even inside the installed tree", asy
   await expect(helper.runV14Sync(f.root, [PEER], join(f.root, "outcome.json"))).rejects.toThrow("v14-dependency-escape");
   expect(existsSync(marker)).toBe(false);
 });
+
+it('rejects an unsafe Node ancestor in both the parent and the bundled neutral loader',async()=>{
+  const f=fixture(),entry=await built(f),nodeParent=dirname(dirname(f.nodePath));
+  const grant={file:f.out,sha256:sha(readFileSync(f.out)),options:options(f)};
+  const stat=nodeFs.lstatSync;
+  const probe=vi.spyOn(nodeFs,'lstatSync').mockImplementation(((path:nodeFs.PathLike,opts?:nodeFs.StatOptions)=>{
+    const row=stat(path,opts);
+    if(path===nodeParent && row){
+      if(typeof row.mode==='bigint')row.mode|=0o020n;
+      else row.mode|=0o020;
+    }
+    return row;
+  }) as typeof nodeFs.lstatSync);
+  syncBuiltinESMExports();
+  try{
+    expect.soft(()=>checkPinnedHandler(grant,join(f.root,'journal.db'))).toThrow('sync-helper-node');
+    expect(()=>entry.loadV14Helper(options(f))).toThrow('node-pin-mismatch');
+  }finally{probe.mockRestore();syncBuiltinESMExports();}
+},30000);

@@ -1,8 +1,9 @@
-import {spawnSync} from 'node:child_process';
-import {join,resolve} from 'node:path';
+import {syncBuiltinESMExports} from 'node:module';
+import childProcess,{spawnSync} from 'node:child_process';
+import {dirname,delimiter,join,resolve} from 'node:path';
 import {existsSync,realpathSync,mkdirSync,mkdtempSync,rmSync,writeFileSync,readFileSync} from 'node:fs';
-import {tmpdir} from 'node:os';
-import {it,expect,onTestFinished} from 'vitest';
+import {tmpdir,userInfo} from 'node:os';
+import {it,expect,onTestFinished,vi} from 'vitest';
 import {openSqliteRaw} from '@spider/db-core';
 import {deployFakes} from './deploy-fakes';
 import {physicalLaunch} from '../deploy-launch-system';
@@ -57,4 +58,16 @@ it('asks the pinned offline Pi runtime for the selected model only',async()=>{
   expect(await launch.restart.modelAvailable(site,{...session,model:'missing'},pi)).toBe(false);
   expect(await launch.restart.modelAvailable(site,session,{...pi,sha256:'0'.repeat(64)})).toBe(false);
   expect(existsSync(join(site.agentDir,'auth.json'))).toBe(false);
+},30000);
+
+it('uses the fixed deploy environment for offline model inspection',async()=>{
+  const {site,launch,session}=fixture(),path=realpathSync(resolve('node_modules/.bin/pi'));
+  const child=vi.spyOn(childProcess,'spawnSync');syncBuiltinESMExports();
+  vi.stubEnv('HOME',site.root);vi.stubEnv('PATH',site.root);
+  try{
+    await launch.restart.modelAvailable(site,session,{path,sha256:sha(readFileSync(path))});
+    const options=child.mock.calls[0][2]!;
+    expect(options.env).toMatchObject({HOME:userInfo().homedir,PI_OFFLINE:'1',PI_CODING_AGENT_DIR:site.agentDir});
+    expect(options.env?.PATH?.split(delimiter)).toEqual([...new Set([dirname(process.execPath),'/usr/bin','/bin',...(process.platform==='darwin'?['/usr/sbin','/sbin']:[])])]);
+  }finally{vi.unstubAllEnvs();child.mockRestore();syncBuiltinESMExports();}
 },30000);

@@ -113,7 +113,7 @@ async function fixture(options: { armed?:boolean; running?: boolean; cold?: bool
     return { check: result.check, journal: result.journal };
   }
   const check = (journal: InhibitionJournal, key = 'c') => checkLedgerInhibition(site, prior, journal, route, at(key));
-  const restore = (journal: InhibitionJournal, key: string, verified = true, map = terminals) =>
+  const restore = (journal: InhibitionJournal, key: string, verified = true, map:Record<string,string> = terminals) =>
     undoLedgerInhibition(site, prior, journal, verified, map, at(key));
   return { root, state, changes, attempt, inhibit, check, restore };
 }

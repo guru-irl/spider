@@ -100,6 +100,44 @@ function store(directory:string,s:ReturnType<typeof trialJournal>,ports:Migratio
   };
 }
 
+export function preparedJournal(spec:MigrationSpec,ports:MigrationPorts,scope:import('../deploy-cut-approval').ScopeDocument,
+  pin:(machine:string,action:string,name:string,value:unknown,location?:string)=>Pin){
+  const {hub,run,machines,releaseSha256:sha}=spec;
+  const map=<T>(f:(m:string)=>T)=>Object.fromEntries(machines.map(m=>[m,f(m)]));
+  let plan:LedgerPlan;
+  const s=trialJournal(spec,ports);s.stop();const parent=s.begin('prepare');
+  function child(machine:string,verb:ChildVerb,sample=0,doc?:object){
+    const input=doc && pin(machine,hash([machine,verb,sample]),'inputs.json',doc,'inputs');
+    if(input)s.add({kind:'inputs',parent,verb,pin:input});
+    const action=s.child(parent,machine,verb,sample);
+    const reserve=s.log.journal.at(-3)!.event,result=s.log.journal.at(-1)!.event;
+    if(reserve.kind!=='reserve'||result.kind!=='result'||!result.pin)throw Error('missing result');
+    if(input){reserve.input=input;reserve.inputsSha256=input.ref.artifact.sha256;}
+    const value=verb==='db:plan'?plan:{machine,verb,sample};
+    const name=verb==='catalog:retire'?'retirement.json':verb==='db:plan'?'summary.json':'result.json';
+    result.pin=pin(machine,action,name,value);
+    if(verb==='db:distribute')result.pin.ref.artifact=plan.plan;
+    if(verb==='db:plan' && spec.cut.mode==='apply')Object.assign(result,{summary:plan});
+    return result.pin;
+  }
+  for(const m of machines)child(m,'db:settle',0,{version:1,verb:'db:settle',scope:'global'});
+  const lists=map(m=>child(m,'db:list',0,{version:1,verb:'db:list'}).ref);
+  for(const m of machines)child(m,'db:settle',1,{version:1,verb:'db:settle',scope:'stores',input:lists[m]});
+  for(const m of machines)child(m,'catalog:retire',0,{version:1,verb:'catalog:retire',mode:'skip'});
+  const all=(v:ChildVerb,n=0)=>map(m=>child(m,v,n).ref);
+  all('db:inventory');const a=all('db:backup-a');child(hub,'pin:backup-a');child(hub,'db:sync');
+  all('db:streams');all('db:streams',1);all('db:inventory',1);const b=all('db:backup-b');child(hub,'pin:backup-b');
+  const parts=all('db:collect');
+  plan={cohort:`ledger-${run}`,manifest:pin(hub,sha,'manifest.json','manifest').ref.artifact,plan:pin(hub,sha,'plan.json','plan').ref.artifact,
+    confirm:sha,release:sha,limit:2000,parts:machines.map(m=>parts[m].artifact),backups:map(m=>({a:a[m].artifact.sha256,b:b[m].artifact.sha256})),
+    scopeSha256:planScopeSha256({cohort:machines,limits:scope.limits,backups:map(m=>({a:a[m],b:b[m]}))})};
+  const summary=child(hub,'db:plan');if(spec.cut.mode==='apply')all('db:distribute');
+  const proof=s.proof('plan',hub,summary.ref.from.action);proof.ref=summary.ref;
+  s.add({kind:'finish',action:parent,pin:summary});
+  for(const {event} of s.log.journal)if(event.kind==='proof')event.expiresAt=120000;
+  return {seed:s,plan};
+}
+
 export async function exerciseApplyJoin(setup:Setup):Promise<void>{
   const {hub,run,controller,root,dir,base,peers,sha,machines,os,put}=setup;
   const window={start:500,end:setup.window.end};
@@ -157,40 +195,6 @@ export async function exerciseApplyJoin(setup:Setup):Promise<void>{
   const writes:string[]=[],events:string[]=[],extra:Pin[]=[];
   let record:MigrationJournal,seed:ReturnType<typeof trialJournal>,plan:LedgerPlan;
   const read=(p:Pin)=>os.inputs.get(p.ref.artifact.sha256)??unused();
-  function prepare(spec:MigrationSpec,ports:MigrationPorts){
-    const s=trialJournal(spec,ports);s.stop();const parent=s.begin('prepare');
-    function child(machine:string,verb:ChildVerb,sample=0,doc?:object){
-      const input=doc && pin(machine,hash([machine,verb,sample]),'inputs.json',doc,'inputs');
-      if(input)s.add({kind:'inputs',parent,verb,pin:input});
-      const action=s.child(parent,machine,verb,sample);
-      const reserve=s.log.journal.at(-3)!.event,result=s.log.journal.at(-1)!.event;
-      if(reserve.kind!=='reserve'||result.kind!=='result'||!result.pin)throw Error('missing result');
-      if(input){reserve.input=input;reserve.inputsSha256=input.ref.artifact.sha256;}
-      const value=verb==='db:plan'?plan:{machine,verb,sample};
-      const name=verb==='catalog:retire'?'retirement.json':verb==='db:plan'?'summary.json':'result.json';
-      result.pin=pin(machine,action,name,value);
-      if(verb==='db:distribute')result.pin.ref.artifact=plan.plan;
-      if(verb==='db:plan')Object.assign(result,{summary:plan});
-      return result.pin;
-    }
-    for(const m of machines)child(m,'db:settle',0,{version:1,verb:'db:settle',scope:'global'});
-    const lists=map(m=>child(m,'db:list',0,{version:1,verb:'db:list'}).ref);
-    for(const m of machines)child(m,'db:settle',1,{version:1,verb:'db:settle',scope:'stores',input:lists[m]});
-    for(const m of machines)child(m,'catalog:retire',0,{version:1,verb:'catalog:retire',mode:'skip'});
-    const all=(v:ChildVerb,n=0)=>map(m=>child(m,v,n).ref);
-    all('db:inventory');const a=all('db:backup-a');child(hub,'pin:backup-a');child(hub,'db:sync');
-    all('db:streams');all('db:streams',1);all('db:inventory',1);const b=all('db:backup-b');child(hub,'pin:backup-b');
-    const parts=all('db:collect');
-    plan={cohort:`ledger-${run}`,manifest:pin(hub,sha,'manifest.json','manifest').ref.artifact,plan:pin(hub,sha,'plan.json','plan').ref.artifact,
-      confirm:sha,release:sha,limit:2000,parts:machines.map(m=>parts[m].artifact),backups:map(m=>({a:a[m].artifact.sha256,b:b[m].artifact.sha256})),
-      scopeSha256:planScopeSha256({cohort:machines,limits:scope.limits,backups:map(m=>({a:a[m],b:b[m]}))})};
-    const summary=child(hub,'db:plan');all('db:distribute');
-    const proof=s.proof('plan',hub,summary.ref.from.action);proof.ref=summary.ref;
-    s.add({kind:'finish',action:parent,pin:summary});
-    for(const {event} of s.log.journal)if(event.kind==='proof')event.expiresAt=120000;
-    return s;
-  }
-
   const observed=(state:MigrationState,m:string,verb:ChildVerb,step='prepare')=>{
     const row=state.children.find(c=>c.step===step && c.target===m && c.verb===verb)?.result;
     if(row?.outcome!=='success')throw Error(`missing ${verb}`);return row.pin.ref;
@@ -205,8 +209,8 @@ export async function exerciseApplyJoin(setup:Setup):Promise<void>{
   });
   vi.spyOn(enrollment,'snapshotDocuments').mockImplementation((_,__,header)=>{
     for(const facts of Object.values(header.facts!))Object.assign(facts,{priorGeneration:0});
-    return async site=>({approved:{managers:{expected:[],owner:null,route:site.machine===hub?await readRoute(root,run):
-      {coreId:owner.sites.get(site.machine)!.core,socket:'/fixture'}},roots:{},installed:{},readiness:{}},current:{}});
+    return async site=>({approved:{managers:{platform:site.machine===hub?'darwin':'linux',uid:501,listed:[],units:[],route:site.machine===hub?await readRoute(root,run):
+      {coreId:owner.sites.get(site.machine)!.core,socket:'/fixture'}},roots:{},installed:{},readiness:{},staticInspection:{},shim:{}},current:{}});
   });
   vi.spyOn(channels,'hubChannel').mockImplementation((_,spec)=>{
     const refresh:channels.HubChannel['refresh']=async(machine,request,revision)=>{
@@ -230,7 +234,8 @@ export async function exerciseApplyJoin(setup:Setup):Promise<void>{
   });
   vi.spyOn(migration,'migrationJournal').mockImplementation((directory,spec,ports)=>{
     const authority={...ports,retirement:{scope:()=>scope,read:(_:unknown,__:string,ref:Pin['ref'])=>read({machine:hub,ref})}};
-    seed??=prepare(spec,authority);expect(seed.log.spec).toEqual(spec);
+    if(!seed)({seed,plan}=preparedJournal(spec,authority,scope,pin));
+    expect(seed.log.spec).toEqual(spec);
     return record=store(directory,seed,authority,extra);
   });
   const quiet=(state:MigrationState,machine:string,writers:Pin['ref']['artifact'])=>{

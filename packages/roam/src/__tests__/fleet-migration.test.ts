@@ -759,7 +759,7 @@ test("replay supplies earlier same-site stops to receipt verification",()=>{
   replayMigration(s.log,spec,{...ports,verify(...args){
     const e=args[1].event;
     if(e.kind==="success" && e.step==="stop" && e.target===hub && e.session===uuid(31)) {
-      const history:import("../fleet-record").TargetState["history"] = Reflect.get(args,3) ?? [];
+      const history:import("../fleet-record").TargetState["history"] = args[4] ?? [];
       previous=history.some(entry=>entry.intent.step==="stop" && entry.intent.session===uuid(30) && entry.result?.kind==="success");
     }
     return true;

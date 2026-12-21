@@ -2,7 +2,7 @@ import {nativeFixture} from './deploy-native-fixture';
 import {helperPins} from './deploy-helper-fixture';
 import {idleRestarters} from './deploy-restarter-fixture';
 import * as composition from '../deploy-compose';
-import {exerciseApplyJoin} from './deploy-apply-join-fixture';
+import {exerciseApplyJoin,preparedJournal} from './deploy-apply-join-fixture';
 import {installHubJoin,hubOwner,installedOwner,type HubJoin} from '../deploy-hub-install';
 import {decisionFiles,verifyDecision,waitingForPlan} from '../deploy-apply-decision';
 import {createCutDecision,encodePlanAnswer,fileCutDecisionPorts} from '../deploy-cut-decision';
@@ -43,6 +43,7 @@ import {trialJournal} from './deploy-ledger-journal-fixture';
 import {fixtureBuild} from './deploy-fakes';
 
 const os=vi.hoisted(()=>({running:false,peerHomes:false,entry:'',socket:'',steps:[] as string[],facts:(_machine:string):object=>({}),start:async()=>{},inputs:new Map<string,Buffer>()}));
+vi.mock('../../../subagents/src/process-identity',async orig=>({...await orig<typeof import('../../../subagents/src/process-identity')>(),processStartTime:(pid:number)=>pid===process.pid || pid===2147483600?'synthetic':null}));
 vi.mock('../package-layout',()=>({roamingCliEntry:()=>os.entry}));
 vi.mock('../service-manager',()=>({launchctlBinary:()=>'/fake-manager'}));
 vi.mock('../host-config',()=>({loadHerdrConfig:(root:string)=>({agentDirectory:root,core:{binary:'/fake-core'}})}));
@@ -54,7 +55,7 @@ vi.mock('node:child_process',async orig=>{
     if(file!=='/fake-manager')throw Error('unexpected manager');
     if(args[0]==='bootstrap')await os.start();
     else if(args[0]==='print' && os.steps.includes('trial-start'))return {stdout:`${args[1]} = { state = running pid = ${process.pid} }`,stderr:''};
-    else if(args[0]==='print')return {stdout:`${args[1]} = { state = ${os.running?'running pid = 2147483600':'exited'} }`,stderr:''};
+    else if(args[0]==='print')return {stdout:`${args[1]} = {\n state = ${os.running?'running\n pid = 2147483600':'exited'}\n}`,stderr:''};
     else if(args[0]!=='bootout')throw Error('unexpected operation');
     return {stdout:'',stderr:''};
   }});
@@ -115,7 +116,7 @@ async function setupLaunch(){
   return {checkout,root,base,dir,put,peers,cohort,sha,window};
 }
 
-test.for(['start','missing','mismatch','restore'])('launch through the enrolled owner: %s',async scenario=>{
+test.for(['start','missing','mismatch','restore','complete'])('launch through the enrolled owner: %s',async scenario=>{
   const {checkout,root,base,dir,put,peers,cohort,sha,window}=await setupLaunch();
   const roots={approved:[root],transcripts:[root],formerWriters:[],state:[]};
   const core=(m:string)=>m===hub?'local':peers.find(p=>p.uuid===m)!.core;
@@ -162,7 +163,7 @@ test.for(['start','missing','mismatch','restore'])('launch through the enrolled 
         activeBuild:release.build,activeCli:entry,activeSha256:sha,configSha256:sha,policySha256:sha,deployPolicySha256:hash(policy),
         freeBytes:100,safetyBytes:10,priorGeneration:0,detachedPath:'/fixture',jobs:[{mode:m===hub?'hub-v0':'supervisor-v0',label:label(m),definitionSha256:sha,node:'/fixture/node',path:'/bin',active:true,pid:12,birth:'linux:123'}]};
     };
-    if(scenario!=='restore'){
+    if(scenario!=='restore' && scenario!=='complete'){
       vi.spyOn(composition,'openDeployment').mockResolvedValue(owner);
       const work=driveTrial(root,run,dir,installedOwner(root).trial!);
       if(scenario==='start')await work.catch(error=>{if(error.message!=='end-synthetic-trial')throw error;});
@@ -173,70 +174,86 @@ test.for(['start','missing','mismatch','restore'])('launch through the enrolled 
     const documents=(facts:SnapshotFacts)=>snapshotDocuments(root,owner,{...header,facts:{...header.facts,[hub]:facts}},async()=>({}));
     const ports:MigrationPorts={actionId:(parent,machine,verb,inputSha256,ordinal)=>hash({parent,machine,verb,inputSha256,ordinal}),verify:()=>true,beforeIntent:async(_,e)=>e.kind==='begin' && e.step==='restore',
       confirmedRevocations:(_,r)=>r.sites.map(s=>s.machine),retirement:{scope:()=>retained.scope,read:(_,__,ref)=>os.inputs.get(ref.artifact.sha256)!}};
-    const s=trialJournal(spec,ports);
-    const read=documents(f);
-    const delivery=await read(site,s.log);
-    expect(delivery.approved).toEqual({managers,roots:{...f.roots,rootIdentities:f.rootIdentities},installed:f.installed,readiness:spec.stages![hub].receipt,staticInspection:f.staticInspection,shim:f.shim});
-    expect(delivery.current['writer-authority']).toMatchObject({name:'writer-authority.json',frame:{machine:hub,revision:s.log.revision,specSha256:s.log.specSha256,pins:f.writers.pins}});
-    delivery.approved.managers.route.socket='/substitute';
-    expect((await read(site,s.log)).approved.managers.route.socket).toBe(os.socket);
-    for(const change of [{loader:'/other',shim:{...f.shim,path:'/other'}},{deployPolicySha256:sha},{priorGeneration:1},{shim:{...f.shim,sha256:hash('other')}},
-      {installed:{...f.installed,treeSha256:sha}},{managerInventory:{...managers,route:{...managers.route,socket:'/other'}}},
-      {roots:{...f.roots,roots:['/other']}}]){
-      await expect(async()=>documents({...f,...change})(site,s.log)).rejects.toThrow();
+    const complete=scenario==='complete';
+    const s=complete?preparedJournal(spec,ports,retained.scope,(machine,action,name,value,slot='act')=>{
+      const data=Buffer.from(canonicalJson(value));os.inputs.set(hash(value),data);
+      return {machine,ref:{from:{run,action,slot},artifact:{name,bytes:data.length,sha256:hash(value)}}};
+    }).seed:trialJournal(spec,ports);
+    if(!complete){
+      const read=documents(f);
+      const delivery=await read(site,s.log);
+      expect(delivery.approved).toEqual({managers,roots:{...f.roots,rootIdentities:f.rootIdentities},installed:f.installed,readiness:spec.stages![hub].receipt,staticInspection:f.staticInspection,shim:f.shim});
+      expect(delivery.current['writer-authority']).toMatchObject({name:'writer-authority.json',frame:{machine:hub,revision:s.log.revision,specSha256:s.log.specSha256,pins:f.writers.pins}});
+      delivery.approved.managers.route.socket='/substitute';
+      expect((await read(site,s.log)).approved.managers.route.socket).toBe(os.socket);
+      for(const change of [{loader:'/other',shim:{...f.shim,path:'/other'}},{deployPolicySha256:sha},{priorGeneration:1},{shim:{...f.shim,sha256:hash('other')}},
+        {installed:{...f.installed,treeSha256:sha}},{managerInventory:{...managers,route:{...managers.route,socket:'/other'}}},
+        {roots:{...f.roots,roots:['/other']}}]){
+        await expect(async()=>documents({...f,...change})(site,s.log)).rejects.toThrow();
+      }
+      s.stop();const parent=s.begin('prepare');
+      const sequence:string[]=[];
+      const d:driver.Driver={run:{...replayMigration(s.log,spec,ports),outcome:'active'},cut:spec.cut,sites:machines,
+        check:async()=>{},read:unused,transfer:unused,hubAct:unused,observe:unused,
+        async cold(){return {census:{valid:true,strictness:'migration',unknown:0,homes:[],turns:[],busy:[],writers:artifact('writers.json')},restarters:{strictness:'migration',ok:true}};},
+        async inputs(target,verb,doc){
+          const data=Buffer.from(canonicalJson(doc)),input={machine:target,ref:{from:{run,action:hash([target,verb,doc]),slot:'inputs'},artifact:{name:'inputs.json',bytes:data.length,sha256:hash(doc)}}};
+          os.inputs.set(hash(doc),data);s.add({kind:'inputs',parent,verb,pin:input});return input.ref;
+        },
+        async effect(target,verb,ref,sample=0){
+          sequence.push(`${verb}:${sample}`);
+          const action=s.child(parent,target,verb,sample);
+          const reserve=s.log.journal.at(-3)!.event,result=s.log.journal.at(-1)!.event;
+          if(reserve.kind!=='reserve'||result.kind!=='result'||!result.pin)throw Error('missing-result');
+          reserve.input={machine:target,ref};reserve.inputsSha256=ref.artifact.sha256;
+          if(verb!=='db:inventory'){
+            result.pin.ref.artifact.name=verb==='db:list'?'store-list.json':verb==='catalog:retire'?'retirement.json':'settlement.json';
+            return result.pin.ref;
+          }
+          s.log.journal.pop();s.log.revision--;
+          let reads=0;
+          const deadline=Date.now()+120000;
+          const failed=await driver.settleDispatchedChild(action,async()=>{effects++;throw Error('lost reply');},async()=>{
+            expect(replayMigration(s.log,spec,ports).children.at(-1)?.result).toBeNull();
+            const result=await observeChild(action,async()=>++reads===1?{kind:'pending',phase:'act',reason:'dispatch-pending'}:
+              {kind:'failed',reason:'explicit-failure',result:{kind:'result',action,outcome:'failed',pin:null,observation:null}},Date.now(),deadline);
+            if(!result)throw new ChildPending(action,deadline);
+            return result;
+          });
+          expect(reads).toBe(2);
+          s.add(failed!);throw Error('inventory-failed');
+        },
+      };
+      const preparation=bindJournalPreparation(d,{
+        retirement:async()=>null,completed:async()=>null,recover:async()=>{},scopeDocument:async()=>Buffer.from(canonicalJson(retained.scope)),
+        projectScope(raw){const value=parseScopeDocument(raw);return {cohort:value.cohort.map(r=>r.id),limits:value.limits};},
+        inputDocument:trialInputDocument(async()=>({version:1,verb:'db:inventory',pass:'before'})),
+        verifyPins:unused,verifyPlan:unused,syncIntent:unused,delivery:unused,compareInventory:unused,compareBackups:unused,planScope:unused,
+      });
+      await expect(prepareLedger(d,preparation)).rejects.toThrow('inventory-failed');
+      expect(sequence).toEqual([...['db:settle:0','db:list:0','db:settle:1','catalog:retire:0'].flatMap(v=>Array(8).fill(v)),'db:inventory:0']);
     }
-    s.stop();const parent=s.begin('prepare');
-    const sequence:string[]=[];
-    const d:driver.Driver={run:{...replayMigration(s.log,spec,ports),outcome:'active'},cut:spec.cut,sites:machines,
-      check:async()=>{},read:unused,transfer:unused,hubAct:unused,observe:unused,
-      async cold(){return {census:{valid:true,strictness:'migration',unknown:0,homes:[],turns:[],busy:[],writers:artifact('writers.json')},restarters:{strictness:'migration',ok:true}};},
-      async inputs(target,verb,doc){
-        const data=Buffer.from(canonicalJson(doc)),input={machine:target,ref:{from:{run,action:hash([target,verb,doc]),slot:'inputs'},artifact:{name:'inputs.json',bytes:data.length,sha256:hash(doc)}}};
-        os.inputs.set(hash(doc),data);s.add({kind:'inputs',parent,verb,pin:input});return input.ref;
-      },
-      async effect(target,verb,ref,sample=0){
-        sequence.push(`${verb}:${sample}`);
-        const action=s.child(parent,target,verb,sample);
-        const reserve=s.log.journal.at(-3)!.event,result=s.log.journal.at(-1)!.event;
-        if(reserve.kind!=='reserve'||result.kind!=='result'||!result.pin)throw Error('missing-result');
-        reserve.input={machine:target,ref};reserve.inputsSha256=ref.artifact.sha256;
-        if(verb!=='db:inventory'){
-          result.pin.ref.artifact.name=verb==='db:list'?'store-list.json':verb==='catalog:retire'?'retirement.json':'settlement.json';
-          return result.pin.ref;
-        }
-        s.log.journal.pop();s.log.revision--;
-        let reads=0;
-        const deadline=Date.now()+120000;
-        const failed=await driver.settleDispatchedChild(action,async()=>{effects++;throw Error('lost reply');},async()=>{
-          expect(replayMigration(s.log,spec,ports).children.at(-1)?.result).toBeNull();
-          const result=await observeChild(action,async()=>++reads===1?{kind:'pending',phase:'act',reason:'dispatch-pending'}:
-            {kind:'failed',reason:'explicit-failure',result:{kind:'result',action,outcome:'failed',pin:null,observation:null}},Date.now(),deadline);
-          if(!result)throw new ChildPending(action,deadline);
-          return result;
-        });
-        expect(reads).toBe(2);
-        s.add(failed!);throw Error('inventory-failed');
-      },
-    };
-    const preparation=bindJournalPreparation(d,{
-      retirement:async()=>null,completed:async()=>null,recover:async()=>{},scopeDocument:async()=>Buffer.from(canonicalJson(retained.scope)),
-      projectScope(raw){const value=parseScopeDocument(raw);return {cohort:value.cohort.map(r=>r.id),limits:value.limits};},
-      inputDocument:trialInputDocument(async()=>({version:1,verb:'db:inventory',pass:'before'})),
-      verifyPins:unused,verifyPlan:unused,syncIntent:unused,delivery:unused,compareInventory:unused,compareBackups:unused,planScope:unused,
-    });
-    await expect(prepareLedger(d,preparation)).rejects.toThrow('inventory-failed');
-    expect(sequence).toEqual([...['db:settle:0','db:list:0','db:settle:1','catalog:retire:0'].flatMap(v=>Array(8).fill(v)),'db:inventory:0']);
     put(join(dir,'spec.json'),spec);put(join(dir,'fleet.json'),s.log);
     const record=migrationJournal(dir,spec,ports);
-    const journal=driverJournal(record,{check:unused,read:unused,plan:unused,copy:unused,inputs:unused,cold:unused,observe:unused,dispatch:unused,settle:unused,
+    const journal=driverJournal(record,{check:async()=>{},read:unused,plan:unused,copy:unused,inputs:unused,cold:unused,observe:unused,dispatch:unused,settle:unused,
       revoke:async()=>{},async restore(state,plan){
-        expect(plan).toBeNull();
+        if(complete)expect(plan?.ref.artifact.name).toBe('summary.json');else expect(plan).toBeNull();
         return state.roots.filter(r=>r.intent.step==='restore').map(({intent:{target,action}})=>{
           const pin={machine:target,ref:{from:{run,action,slot:'act'},artifact:artifact('proof.json')}};
           return {kind:'proof',role:'restored',pin,observation:{...pin.ref,from:{run,action,slot:slot(action)}},expiresAt:2000};
         });
       },
     });
+    if(complete){
+      const sites=new Map([...owner.sites].map(([m,member])=>[m,{...member,cut:spec.cut,ctx:{...member.ctx,local:m===hub?{}:null}}]));
+      const providers=new Map(['preflight','stage','pause','stop'].map(step=>[step,{act:unused,observe:unused}]));
+      const done=await driver.drive(dir,{sites,providers,cut:spec.cut,journal,migration:{id:spec.cut.id},
+        report:async()=>{},preconditions:unused,checkIn:unused} as unknown as driver.DriverPorts);
+      expect(done.outcome).toBe('trial-complete');
+      const finished=await record.read();
+      expect(finished.events.filter(e=>e.kind==='restored')).toHaveLength(8);
+      expect(finished.firstApply).toBeNull();return;
+    }
     expect(await journal.recoverTrial!(await journal.fleet.openRun(dir),new Map())).toBe('trial-restored');
     expect((await record.read()).outcome).toBe('trial-restored');
   };
@@ -245,11 +262,16 @@ test.for(['start','missing','mismatch','restore'])('launch through the enrolled 
   const invoke=(args:string[])=>runDeploy(root,args,{out:s=>out.push(s),err:s=>errors.push(s)},{...installedOwner(root),async launchDeploy(r,input){try{return await launchDeploy(r,input);}catch(e){errors.push(String((e as Error).stack));throw e;}},async checkLaunch(r,input,route){try{await checkLaunch(r,input,route);}catch(e){errors.push(String((e as Error).stack));throw e;}},async enrollment(){return {hub,peers,cohort};},async readRelease(){return release;},async cacheInputs(){return root;}});
   expect(await invoke(['--release',file,'--migration','ledger-v15','--trial',...flags]),errors.join('')).toBe(3);
   expect(os.steps).toEqual(['ready',...Array(8).fill('stage'),...Array(8).fill('snapshot'),...(scenario==='start'?['trial-start']:[])]);
+  if(scenario==='complete'){
+    expect(await invoke(['--status',run]),errors.join('')).toBe(0);
+    expect(JSON.parse(out.at(-1)!)).toMatchObject({run,outcome:'trial-complete'});
+    expect({launches,effects}).toEqual({launches:1,effects:0});return;
+  }
   if(scenario==='start'){
     expect(await invoke(['--status',run])).toBe(3);
     expect(JSON.parse(out.at(-1)!)).toMatchObject({run,outcome:'active',revision:0});return;
   }
-  if(scenario!=='restore'){
+  if(scenario!=='restore' && scenario!=='complete'){
     for(const operation of ['--status','--resume']){
       expect(await invoke([operation,run])).toBe(1);
       expect(JSON.parse(out.at(-1)!)).toMatchObject({run,outcome:'blocked',reason:scenario==='missing'?'snapshot-inspection':'trial-enrollment-tree',newApprovalRequired:true});
@@ -314,7 +336,7 @@ test('launchDeploy resumes eight sites forward after losing the first write and 
     const crash=count++===0;
     if(crash){put(join(dir,'spec.json'),spec);put(join(dir,'fleet.json'),s.log);}
     const record=migrationJournal(dir,spec,ports);
-    const journal=driverJournal(record,{check:unused,read:unused,plan:unused,copy:unused,inputs:unused,cold:unused,observe:unused,revoke:unused,restore:unused,
+    const journal=driverJournal(record,{check:async()=>{},read:unused,plan:unused,copy:unused,inputs:unused,cold:unused,observe:unused,revoke:unused,restore:unused,
       async dispatch(child){
         const latched=await record.read();
         expect(latched.firstApply).toEqual(first);expect(latched.applyIntent?.unit).toBe(child.target);

@@ -236,7 +236,7 @@ async function fixture(phase:'paused'|'settle'|'restore'|'busy'|'unpublished'|'f
   const head=hash(body);write(join(retained,'log.json'),{...body,digest:head});
   const bindings={ports:()=>ports,triggers:{sample:die,setKeep:die,setTrigger:die},probe:{syncHelper:helper,exclusion:die},
     launch:{restart:{},syncRevoked:async()=>true,health:async()=>({machine,run,boot,backlog:0,connected:[]}),exited:die},barrier:die,
-    preparation:()=>({preparation:{readInputs,readInventory:async()=>fake.inventory,backupPorts:{},settlement:{get deps(){throw Error('outside holder decision');}}},pins:{}})} as unknown as SiteBindings;
+    preparation:()=>({preparation:{readInputs,planIO:{},readInventory:async()=>fake.inventory,backupPorts:{},settlement:{get deps(){throw Error('outside holder decision');}}},pins:{}})} as unknown as SiteBindings;
   const q=(verb:TrialRequest['verb']):TrialRequest=>({run,action:d,slot:'act',verb,inputsSha256:d});
   const handlers=boundJobSource(site,run,bindings).handlers;
   return {site,head,bindings,handlers,q,permit,from,replay,loader,directory,retained,documents,scope,scenario,approval,spec,write,ports};
@@ -523,14 +523,14 @@ it('settles a paused site before planning even when the original owner did not s
   expect(await handlers.settle(site,q('settle'),{head,root})).toEqual({pending:0,syncRevoked:true,launchesRevoked:true});
 });
 it('drops only the absent owner whose exact identity has an authenticated stop',async()=>{
-  const {site,write,replay,from}=await fixture('stopped'),state=replay();
+  const {site,replay,spec}=await fixture('stopped'),state=replay();
   const platform=descriptors.ledgerPlatform(process.platform);
   const spy=vi.spyOn(descriptors,'ledgerPlatform').mockReturnValue({...platform,probe:async()=>null});
   onTestFinished(()=>spy.mockRestore());
   async function pins(birth:string){
-    const frame={machine,specSha256:state.specSha256,revision:state.revision,inventory:d,pins:[{pid:42,uid:1,role:'owner',birth,boot:fake.boot,path:'/node',executable:d}]};
-    const name='writer-authority.json';write(artifactPath(site,run,from.action,from.slot,name),frame);
-    const enrollment=journalWriterEnrollment([site.root],async()=>({machine,ref:{from,artifact:{name,sha256:hash(frame),bytes:encoded(frame).length}}}));
+    const enrollment=journalWriterEnrollment([site.root],async()=>({machine,specSha256:state.specSha256,revision:state.revision,
+      authority:{rosterSha256:fake.snapshot.rosterSha256,formerWritersSha256:fake.snapshot.writers.formerWritersSha256,snapshot:spec.snapshots![machine]},
+      pins:[{pid:42,uid:1,role:'owner',birth,boot:fake.boot,path:'/node',executable:d,argvSha256:d}]}));
     return enrollment.pins(state,site,fake.inventory);
   }
   await expect(pins('other')).rejects.toThrow();

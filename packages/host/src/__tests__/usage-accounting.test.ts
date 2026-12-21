@@ -1,5 +1,7 @@
 import { withPiEvents, hostUnitPorts } from './fixtures/pi-events';
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
@@ -71,6 +73,118 @@ it("a first worktree write creates both native stores and the owning session", a
   expect(stores(cwd)).toEqual({ project: true, repo: true, registrations: [cwd] });
   const db = openDbAt(join(cwd, ".spider", "project.db"), "worktree");
   try { expect(db.prepare("SELECT name FROM sessions WHERE id=?").pluck().get(f.session.getSessionId())).toBe("First writer"); }
+  finally { db.close(); }
+});
+
+it.each(["fresh", "legacy", "registered", "binding-change", "file-change", "fence-change"] as const)("keeps the catalog writable while a %s project store is locked", async shape => {
+  const cwd = root(), other = join(cwd, "other");
+  mkdirSync(other);
+  if (shape === "fence-change") {
+    openGlobal();
+    mkdirSync(join(cwd, "global", "roam"), { recursive: true });
+    writeFileSync(join(cwd, "global", "roam", "config.json"), "{}");
+  }
+  const project = resolveProject(cwd, { mode: "read-only" });
+  if (shape === "legacy" || shape === "registered") resolveProject(cwd);
+  openDbAt(project.dbPath, "worktree").close();
+  if (shape === "registered") openDbAt(project.repoDbPath, "repo").close();
+  const holder = spawn(process.execPath, ["-e", `
+    const D = require('better-sqlite3');
+    const db = new D(process.argv[1]); db.exec('BEGIN IMMEDIATE');
+    const finish = () => {
+      if (process.argv[2] === 'fence-change') db.prepare('INSERT INTO roam_cursors(peer_machine,peer_stream,last_seq) VALUES (?, ?, 0)').run('', 'mapping-fence');
+      db.exec('COMMIT'); db.close(); process.exit(0);
+    };
+    process.on('SIGUSR1', finish);
+    setTimeout(() => process.exit(2), 10000); // Fail-safe only, not the synchronization signal.
+    process.stdout.write('held\\n');
+  `, project.dbPath, shape], { cwd: process.cwd(), stdio: ["ignore", "pipe", "pipe"] });
+  const holderDone = once(holder, "close");
+  let probe: ReturnType<typeof spawn> | undefined, probeDone: Promise<unknown[]> | undefined;
+  try {
+    await once(holder.stdout!, "data");
+    probe = spawn(process.execPath, ["-e", `
+      const D = require('better-sqlite3');
+      process.once('message', () => {
+        let locked = false, written = false, error = '';
+        try {
+          const project = new D(process.argv[1], { timeout: 0 });
+          try { project.exec('BEGIN IMMEDIATE'); project.exec('ROLLBACK'); }
+          catch (e) { if (e.code === 'SQLITE_BUSY') locked = true; else throw e; }
+          finally { project.close(); }
+          const catalog = new D(process.argv[2], { timeout: 0 });
+          try { catalog.prepare('INSERT INTO session_bindings(session_id, worktree_root, bound_at) VALUES (?, ?, ?)').run(process.argv[4], process.argv[5], 1); written = true; }
+          finally { catalog.close(); }
+          if (process.argv[6] === 'file-change') {
+            const fs = require('node:fs');
+            fs.renameSync(process.argv[1], process.argv[1] + '.old');
+            fs.copyFileSync(process.argv[1] + '.old', process.argv[1]);
+          }
+        } catch (e) { error = String(e); }
+        process.stdout.write(JSON.stringify({ locked, written, error }));
+        process.kill(Number(process.argv[3]), 'SIGUSR1');
+        process.disconnect();
+      });
+      process.send('ready');
+      setTimeout(() => process.exit(2), 10000).unref(); // Fail-safe only, not the synchronization signal.
+    `, project.dbPath, openGlobal().raw.name, String(holder.pid), shape === "binding-change" ? "second-session" : "independent",
+      shape === "binding-change" ? other : "/independent", shape], { cwd: process.cwd(), stdio: ["ignore", "pipe", "pipe", "ipc"] });
+    let output = ""; probe.stdout!.on("data", chunk => { output += String(chunk); });
+    probeDone = once(probe, "close");
+    await once(probe, "message");
+    const catalog = openGlobal(), prepare = catalog.prepare.bind(catalog);
+    let signaled = false;
+    const spy = vi.spyOn(catalog, "prepare").mockImplementation(((sql: string) => {
+      if (!signaled && sql === "SELECT db_path FROM projects WHERE project_key=?") { signaled = true; probe!.send!("go"); }
+      return prepare(sql);
+    }) as typeof catalog.prepare);
+    let failure: unknown;
+    try { openForWrite(project, "worktree", "second-session", undefined, "Second").close(); }
+    catch (error) { failure = error; }
+    finally { spy.mockRestore(); }
+    expect(signaled).toBe(true);
+    expect((await probeDone)[0]).toBe(0);
+    expect((await holderDone)[0]).toBe(0);
+    expect(JSON.parse(output)).toEqual({ locked: true, written: true, error: "" });
+    if (shape === "binding-change") {
+      expect(failure).toMatchObject({ message: "Project changed since resolution" });
+      expect(openGlobal().prepare("SELECT project_key FROM projects").all()).toEqual([]);
+      expect(openGlobal().prepare("SELECT worktree_root FROM session_bindings WHERE session_id='second-session'").pluck().get()).toBe(other);
+    } else if (shape === "file-change" || shape === "fence-change") {
+      expect(failure).toBeInstanceOf(Error);
+      expect(openGlobal().prepare("SELECT project_key FROM projects").all()).toEqual([]);
+      if (shape === "fence-change") {
+        const db = openDbAt(project.dbPath, "worktree");
+        try { expect(db.prepare("SELECT id FROM sessions WHERE id='second-session'").get()).toBeUndefined(); }
+        finally { db.close(); }
+      }
+    } else {
+      expect(failure).toBeUndefined();
+      expect(openGlobal().prepare("SELECT worktree_root FROM session_bindings WHERE session_id='independent'").pluck().get()).toBe("/independent");
+      const db = openDbAt(project.dbPath, "worktree");
+      try { expect(db.prepare("SELECT name FROM sessions WHERE id='second-session'").pluck().get()).toBe("Second"); }
+      finally { db.close(); }
+    }
+  } finally {
+    if (probe && probe.exitCode === null && probe.signalCode === null) probe.kill();
+    if (holder.exitCode === null && holder.signalCode === null) holder.kill("SIGUSR1");
+    if (probeDone) await probeDone;
+    await holderDone;
+  }
+});
+
+it("retries registration after a failed publication without duplicating the session", () => {
+  const cwd = root(), project = resolveProject(cwd, { mode: "read-only" }), catalog = openGlobal();
+  catalog.exec("CREATE TRIGGER reject_project BEFORE INSERT ON projects BEGIN SELECT RAISE(ABORT, 'registration refused'); END");
+  expect(() => openForWrite(project, "worktree", "retry-session", undefined, "Retry")).toThrow("registration refused");
+  expect(stores(cwd)).toEqual({ project: true, repo: true, registrations: [] });
+  expect(catalog.prepare("SELECT count(*) FROM session_bindings WHERE session_id='retry-session'").pluck().get()).toBe(0);
+  catalog.exec("DROP TRIGGER reject_project");
+  openForWrite(project, "worktree", "retry-session", undefined, "Retry").close();
+  openForWrite(project, "worktree", "retry-session", undefined, "Retry").close();
+  expect(stores(cwd)).toEqual({ project: true, repo: true, registrations: [cwd] });
+  const db = openDbAt(project.dbPath, "worktree");
+  try { expect(db.prepare("SELECT id, name FROM sessions WHERE id='retry-session'").all()).toEqual([{ id: "retry-session", name: "Retry" }]); }
   finally { db.close(); }
 });
 

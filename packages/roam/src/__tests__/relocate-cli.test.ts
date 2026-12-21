@@ -764,6 +764,38 @@ describe("v0 controls", () => {
     expect((await readSessionMetadata(file, 256)).name).toBe("new");
   });
 
+  it.each([false, true])("uses the catalog when a 64 MiB live transcript has an early name=%s", async earlyName => {
+    const root = mkdtempSync(join(resolve(".spider/scratch"), "catalog-live-name-")); roots.push(root);
+    const agent = join(root, "agent"), sessions = join(agent, "sessions", "checkout"), cwd = join(root, "checkout");
+    mkdirSync(sessions, { recursive: true }); mkdirSync(cwd); mkdirSync(join(root, "roam"), { mode: 0o700 });
+    writeFileSync(join(root, "roam", "config.json"), JSON.stringify(config), { mode: 0o600 });
+    writeFileSync(join(root, "roam", "machine.json"), JSON.stringify({ machineId: mac }), { mode: 0o600 });
+    vi.stubEnv("SPIDER_GLOBAL_ROOT", root); vi.stubEnv("PI_CODING_AGENT_DIR", agent);
+    const target = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", other = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    writeFileSync(join(sessions, `2020-01-01_${target}.jsonl`), JSON.stringify({ type: "session", version: 3, id: target, cwd }) + "\n" +
+      JSON.stringify({ type: "session_info", name: "healthy" }) + "\n");
+    const file = join(sessions, `2020-01-01_${other}.jsonl`);
+    writeFileSync(file, JSON.stringify({ type: "session", version: 3, id: other, cwd }) + "\n" +
+      (earlyName ? JSON.stringify({ type: "session_info", name: "unrelated" }) + "\n" : ""));
+    truncateSync(file, 64 * 1024 * 1024);
+    const startIdentity = processStartIdentity(process.pid);
+    if (!startIdentity) throw new Error("Current process identity is unavailable");
+    const locks: IdLockHandle[] = [];
+    try {
+      for (const id of [target, other]) locks.push(await claimIdLock(join(root, "herdr"), id, { pid: process.pid, startIdentity }, async () => ({ kind: "absent" })));
+      for (const selector of ["healthy", "aaaaaaaa"]) {
+        const f = fixture();
+        expect(await main(["roam", "relocate", selector, "box-a.invalid", "--json"], f.io,
+          { v0: { services: f.services, catalog: [{ id: other, name: "unrelated" }] } }), f.out.join("")).toBe(0);
+        expect(f.services.relocate).toHaveBeenCalledExactlyOnceWith({ sessionId: target, destinationMachine: box });
+      }
+      const prefix = fixture();
+      expect(await main(["roam", "relocate", "aaaaaaaa", "box-a.invalid", "--json"], prefix.io,
+        { v0: { services: prefix.services, catalog: [] } }), prefix.out.join("")).toBe(0);
+      expect(prefix.services.relocate).toHaveBeenCalledExactlyOnceWith({ sessionId: target, destinationMachine: box });
+    } finally { for (const lock of locks) await lock.release(); }
+  });
+
   it("does not guess a name when another live name is outside the scan limit", async () => {
     const root = mkdtempSync(join(resolve(".spider/scratch"), "unknown-live-name-")); roots.push(root);
     const agent = join(root, "agent"), sessions = join(agent, "sessions", "checkout"), cwd = join(root, "checkout");
@@ -784,11 +816,45 @@ describe("v0 controls", () => {
       expect(await main(["roam", "relocate", "same-name", "box-a.invalid", "--json"], ambiguous.io,
         { v0: { services: ambiguous.services, catalog: [] } })).toBe(1);
       expect(ambiguous.services.relocate).not.toHaveBeenCalled();
+      for (const id of [first, second]) writeFileSync(join(sessions, `2020-01-01_${id}.jsonl`),
+        JSON.stringify({ type: "session", version: 3, id, cwd }) + "\n" + JSON.stringify({ type: "session_info", name: "aaaaaaaa" }) + "\n");
+      truncateSync(join(sessions, `2020-01-01_${second}.jsonl`), 5 * 1024 * 1024);
+      const nameAndPrefix = fixture();
+      expect(await main(["roam", "relocate", "aaaaaaaa", "box-a.invalid", "--json"], nameAndPrefix.io,
+        { v0: { services: nameAndPrefix.services, catalog: [] } })).toBe(1);
+      expect(JSON.parse(nameAndPrefix.out.join("")).refusal.code).toBe("ambiguous-session");
+      expect(nameAndPrefix.services.relocate).not.toHaveBeenCalled();
       const exact = fixture();
       expect(await main(["roam", "relocate", first, "box-a.invalid", "--json"], exact.io,
         { v0: { services: exact.services, catalog: [] } })).toBe(0);
       expect(exact.services.relocate).toHaveBeenCalledExactlyOnceWith({ sessionId: first, destinationMachine: box });
     } finally { for (const lock of locks) await lock.release(); }
+  });
+
+  it("refuses a name shared by a catalog session and an unreadable live session", async () => {
+    const root = mkdtempSync(join(resolve(".spider/scratch"), "broken-collision-")); roots.push(root);
+    const agent = join(root, "agent"), sessions = join(agent, "sessions", "checkout");
+    mkdirSync(sessions, { recursive: true }); mkdirSync(join(root, "roam"), { mode: 0o700 });
+    writeFileSync(join(root, "roam", "config.json"), JSON.stringify(config), { mode: 0o600 });
+    writeFileSync(join(root, "roam", "machine.json"), JSON.stringify({ machineId: mac }), { mode: 0o600 });
+    vi.stubEnv("SPIDER_GLOBAL_ROOT", root); vi.stubEnv("PI_CODING_AGENT_DIR", agent);
+    const broken = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", other = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const file = join(sessions, `2020-01-01_${broken}.jsonl`);
+    writeFileSync(file, JSON.stringify({ type: "session", version: 3, id: broken, cwd: root }) + "\n" +
+      JSON.stringify({ type: "session_info", name: "secret" }) + "\n");
+    chmodSync(file, 0o000);
+    const startIdentity = processStartIdentity(process.pid);
+    if (!startIdentity) throw new Error("Current process identity is unavailable");
+    const lock = await claimIdLock(join(root, "herdr"), broken, { pid: process.pid, startIdentity }, async () => ({ kind: "absent" }));
+    try {
+      for (const catalog of [[{ id: other, name: "secret" }], [{ id: other, name: "secret" }, { id: broken, name: "secret" }]]) {
+        const f = fixture();
+        expect(await main(["roam", "relocate", "secret", "box-a.invalid", "--json"], f.io,
+          { v0: { services: f.services, catalog } })).toBe(1);
+        expect(JSON.parse(f.out.join(""))).toMatchObject({ ok: false, refusal: { code: "ambiguous-session" } });
+        expect(f.services.relocate).not.toHaveBeenCalled();
+      }
+    } finally { chmodSync(file, 0o600); await lock.release(); }
   });
 
   it("isolates broken live sessions without selecting a broken target", async () => {
@@ -811,7 +877,8 @@ describe("v0 controls", () => {
       for (const id of [good, missing, large]) locks.push(await claimIdLock(join(root, "herdr"), id, { pid: process.pid, startIdentity }, async () => ({ kind: "absent" })));
       for (const selector of [good, "healthy", "aaaaaaaa"]) {
         const f = fixture();
-        expect(await main(["roam", "relocate", selector, "box-a.invalid", "--json"], f.io, { v0: { services: f.services, catalog: [] } })).toBe(0);
+        expect(await main(["roam", "relocate", selector, "box-a.invalid", "--json"], f.io,
+          { v0: { services: f.services, catalog: [{ id: large, name: "oversize" }] } })).toBe(0);
         expect(f.services.relocate).toHaveBeenCalledExactlyOnceWith({ sessionId: good, destinationMachine: box });
       }
       for (const selector of [missing, "bbbbbbbb", large, "cccccccc"]) {

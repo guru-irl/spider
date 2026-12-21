@@ -382,7 +382,10 @@ it.each(['db:backup-a','db:backup-b'] as const)('requires the matching inventory
   await expect(read(pin)).resolves.toMatchObject({stores});
   await expect(read({...pin,from:{...pin.from,action:d}})).rejects.toThrow('trial-inventory-origin');
   const more={...body,stores:[...stores,join(site.root,'other.db')]};
-  await expect(read(publish('inventory.json','db:inventory',sample,{...more,digest:hash(more)}))).rejects.toThrow('trial-uncovered-store');
+  const added=publish('inventory.json','db:inventory',sample,{...more,digest:hash(more)});
+  await expect(read(added)).rejects.toThrow('trial-uncovered-store');
+  const listed={...body,stores:[...stores,join(site.root,'private.db')]};
+  await expect(read(publish('inventory.json','db:inventory',sample,{...listed,digest:hash(listed)}))).resolves.toMatchObject({stores:listed.stores});
 });
 
 it('opens the retained grant without opening the catalog before the list child',async()=>{

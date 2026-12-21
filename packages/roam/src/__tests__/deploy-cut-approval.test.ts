@@ -137,6 +137,8 @@ test("unanswered or reused decision never starts",async ({onTestFinished})=>{
 test("approved release, identity, limits, window and context cannot drift",async ({onTestFinished})=>{
   const root=setup(onTestFinished),f=fixture(root);
   const drift:Scope[]=[
+    {...f.scope,helperManifestSha256:h("9")},
+    {...f.scope,helper:{...f.scope.helper,[machines[1].id]:{...f.scope.helper[machines[1].id],nodePath:'/other/node'}}},
     {...f.scope,release:h("9")}, {...f.scope,helperManifestSha256:'a'.repeat(64),helper:helperPins(machines.map(m=>m.id),h("9"))}, {...f.scope,policy:h("9")},
     {...f.scope,machines:f.scope.machines.map((m,i)=>i === 1 ? {...m,core:"other-core"} : m)},
     {...f.scope,machines:f.scope.machines.map((m,i)=>i === 1 ? {...m,build:h("9")} : m)},

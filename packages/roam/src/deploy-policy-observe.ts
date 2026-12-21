@@ -1,5 +1,5 @@
 import {readPublishedRecord} from './deploy-publication-record';
-import {nativeClosureRelPaths,hashNativeClosure} from './deploy-native-policy';
+import {nativeClosureRelPaths,hashNativeClosure} from './deploy-v14-native-closure';
 import {createHash} from 'node:crypto';
 import {lstatSync,realpathSync} from 'node:fs';
 import {dirname,join} from 'node:path';

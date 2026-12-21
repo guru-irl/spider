@@ -1,40 +1,29 @@
-import {lstatSync,realpathSync} from 'node:fs';
-import {basename,join} from 'node:path';
-import {strictFleetJson} from './deploy-wire';
+import {realpathSync} from 'node:fs';
+import {join} from 'node:path';
 import {verifiedHelperEntries,type SyncHelpers} from './deploy-sync-helpers';
 import {installedBytes,sha} from './deploy-site-physical';
-import {privateBytes,privateDirectory,publishEvidence} from './fleet-observe';
+import {checkNativePolicy,type NativePolicy} from './deploy-native-policy';
 
-/** Restore package resolution only inside this run. The staged archive never carries node_modules paths. */
-export function provisionSyncHelper(runDirectory:string,stage:string,machine:string,cohort:readonly string[],helpers:SyncHelpers,
-  manifest:Buffer,manifestSha256:string,helperManifestSha256:string):string {
-  const pin=verifiedHelperEntries(helpers,cohort,manifest,manifestSha256,helperManifestSha256,file=>installedBytes(join(stage,file),1048576))[machine];
-  if(!pin || pin.platform!==process.platform || pin.arch!==process.arch || pin.nodePath!==realpathSync(process.execPath) || pin.nodeSha256!==sha(installedBytes(pin.nodePath,512*1024*1024)))throw Error('sync-helper-node');
-  const path=pin.file,prefix=`${path}.closure/`;
-  const {entries}=strictFleetJson(manifest) as {entries:{path:string;size:number;sha256:string}[]};
-  const selected=entries.filter(row=>row.path.startsWith(prefix));
-  if(!selected.some(row=>row.path===`${prefix}core.mjs`) || selected.length>20000)throw Error('sync-helper-closure');
-  const root=join(runDirectory,`sync-${pin.sha256}`),name=basename(path);
-  const files=new Map<string,Buffer>();
-  let total=0;
-  for(const row of [...selected,...entries.filter(row=>row.path===path)]){
-    const segments=row.path.split('/');
-    if(segments.some(part=>!part || part==='.' || part==='..' || part==='node_modules' || /[\x00-\x1f\x7f\\]/.test(part)))throw Error('sync-helper-path');
-    const file=segments.slice(path.split('/').length-1).map(part=>part==='_native_modules'?'node_modules':part).join('/');
-    const bytes=installedBytes(join(stage,row.path),64*1024*1024);
-    total+=bytes.length;
-    if(files.has(file) || total>256*1024*1024 || bytes.length!==row.size || sha(bytes)!==row.sha256)throw Error('sync-helper-drift');
-    files.set(file,bytes);
-  }
-  privateDirectory(root);
-  for(const [file,bytes] of files){
-    let dir=root;
-    for(const part of file.split('/').slice(0,-1)){
-      dir=join(dir,part);privateDirectory(dir);
-    }
-    const dest=join(root,file);
-    if(!lstatSync(dest,{throwIfNoEntry:false}))publishEvidence(dest,bytes);
-    if(!privateBytes(dest,bytes.length).equals(bytes))throw Error('sync-helper-conflict');
-  }
-  return join(root,name);
+export type InstalledBuild={machine:string;core:string;tree:string;handler:string;
+  node:{sha256:string;version:string;abi:string;platform:string;arch:string}};
+export type SyncGrant={file:string;sha256:string;options:{machine:string;nodePath:string;nodeSha256:string;
+  native:NativePolicy;installedBuilds:readonly InstalledBuild[]}};
+type Provision={stage:string;machine:string;cohort:readonly string[];helpers:SyncHelpers;manifest:Buffer;
+  manifestSha256:string;helperManifestSha256:string;packageDir:string;nodeSha256:string;native:NativePolicy;installedBuilds:readonly InstalledBuild[]};
+
+/** Only a fresh sync process may import the neutral module. The staged release
+ * supplies JavaScript; the authenticated installed package supplies native files. */
+export function provisionSyncHelper(input:Provision):SyncGrant{
+  const {stage,machine,cohort,helpers,manifest,manifestSha256,helperManifestSha256,packageDir,nodeSha256,native,installedBuilds}=input;
+  const pin=verifiedHelperEntries(helpers,cohort,manifest,manifestSha256,helperManifestSha256,file=>installedBytes(join(stage,file)))[machine];
+  if(!pin || pin.platform!==process.platform || pin.arch!==process.arch || pin.nodePath!==realpathSync(process.execPath) ||
+      nodeSha256!==sha(installedBytes(pin.nodePath,512*1024*1024)))throw Error('sync-helper-node');
+  if(!Array.isArray(installedBuilds) || installedBuilds.length!==cohort.length || cohort.some(id=>{
+    const rows=installedBuilds.filter(row=>row.machine===id),node=rows[0]?.node;
+    return rows.length!==1 || !node || node.platform!==helpers[id].platform || node.arch!==helpers[id].arch ||
+      id===machine && (node.sha256!==nodeSha256 || node.version!==process.versions.node || node.abi!==process.versions.modules);
+  }))throw Error('sync-helper-fleet');
+  checkNativePolicy(native,packageDir,pin.platform,pin.arch,machine);
+  return {file:join(stage,pin.file),sha256:pin.sha256,options:{machine,nodePath:pin.nodePath,nodeSha256,
+    native:structuredClone(native),installedBuilds:structuredClone(installedBuilds)}};
 }

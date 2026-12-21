@@ -1,7 +1,8 @@
 import {createHash} from 'node:crypto';
 import {mkdirSync,writeFileSync} from 'node:fs';
 import {dirname,join} from 'node:path';
-import {nativeClosureRelPaths,type NativePolicy} from '../deploy-native-policy';
+import {nativeClosureRelPaths} from '../deploy-v14-native-closure';
+import type {NativePolicy} from '../deploy-native-policy';
 
 export function nativeFixture(mac=false):NativePolicy{
   return pinned('/fixture/pkg',nativeClosureRelPaths(mac?'darwin':'linux',mac?'arm64':'x64'));

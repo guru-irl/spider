@@ -147,7 +147,8 @@ test.for(['start','missing','mismatch','restore','complete'])('launch through th
     put(join(dir,'owner.json'),{version:1,run,launch:active.launch,pid:process.pid,birth:'synthetic'});
     const retained=retainedRunCut(root,approval);
     const site:Site={machine:hub,role:'hub',root,agentDir:root,runDir:join(base,'runs')};
-    const owner={approval,retained,release,pins:workerPins(run,map(hash)),sites:new Map(machines.map(m=>[m,{core:core(m),route:m===hub?null:{},
+    const index={platforms:[{os:'darwin',arch:'arm64'},{os:'linux',arch:'x64'}].map(platform=>({...platform,node:'22.19.0',nodeSha256:sha,abi:'127'}))};
+    const owner={approval,retained,release,index,pins:workerPins(run,map(hash)),sites:new Map(machines.map(m=>[m,{core:core(m),route:m===hub?null:{},
       ctx:{site:{...site,machine:m,role:m===hub?'hub':'box'},local:{},stage:{manifest:{from:workerPins(run,map(hash)).bootstrap[m],artifact:artifact('tree.json')},node:{path:'/fixture/node',sha256:sha},workerSha256:hash(m),archiveSha256:sha}}}]))} as unknown as OwnerDeployment;
     const entry='/fixture/pkg/dist/roam/cli.mjs';
     os.facts=m=>{
@@ -182,7 +183,9 @@ test.for(['start','missing','mismatch','restore','complete'])('launch through th
     if(!complete){
       const read=documents(f);
       const delivery=await read(site,s.log);
-      expect(delivery.approved).toEqual({managers,roots:{...f.roots,rootIdentities:f.rootIdentities},installed:f.installed,readiness:spec.stages![hub].receipt,staticInspection:f.staticInspection,shim:f.shim});
+      const installedBuilds=machines.map(machine=>({machine,core:core(machine),tree:hash(machine),handler:sha,
+        node:{sha256:sha,version:'22.19.0',abi:'127',platform:machine===hub?'darwin':'linux',arch:machine===hub?'arm64':'x64'}}));
+      expect(delivery.approved).toEqual({installedBuilds,managers,roots:{...f.roots,rootIdentities:f.rootIdentities},installed:f.installed,readiness:spec.stages![hub].receipt,staticInspection:f.staticInspection,shim:f.shim});
       expect(delivery.current['writer-authority']).toMatchObject({name:'writer-authority.json',frame:{machine:hub,revision:s.log.revision,specSha256:s.log.specSha256,pins:f.writers.pins}});
       delivery.approved.managers.route.socket='/substitute';
       expect((await read(site,s.log)).approved.managers.route.socket).toBe(os.socket);

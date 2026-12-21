@@ -1,5 +1,6 @@
 import {checkNativePolicy} from './deploy-native-policy';
 import {realpathSync} from 'node:fs';
+import {provisionSyncHelper,type InstalledBuild,type SyncGrant} from './deploy-sync-provision';
 import {verifiedHelperEntries} from './deploy-sync-helpers';
 import {join} from 'node:path';
 import {randomUUID} from 'node:crypto';
@@ -23,8 +24,6 @@ import {ledgerPlatform} from './deploy-ledger-descriptors';
 import {parseReleaseManifest} from './deploy-release';
 
 export type ProbeIO={
-  /** The sync companion has a separate cut pin, not the staged wrapper helper. */
-  syncHelper:string;
   exclusion():Promise<Pick<LegacyProbe,'loaders'|'space'|'reservations'>>;
 };
 export function siteBootstrap(record:RetainedSite,site:Site,source:LedgerSources,basis:PreStopScope,io:ProbeIO):SiteBootstrap{
@@ -34,12 +33,14 @@ export function siteBootstrap(record:RetainedSite,site:Site,source:LedgerSources
   requireSite(release.archiveSha256===approved.archiveSha256 && release.releaseSha256===cut.release && release.schema===15,'release-mismatch');
   const wrapper=()=>approvedWrapper(stage,manifest,approval.manifestSha256);
   const sync=verifiedHelperEntries(cut.helper,approved.machines,manifest,approval.manifestSha256,cut.helperManifestSha256,
-    path=>installedBytes(join(stage,path),1048576))[site.machine];
+    path=>installedBytes(join(stage,path)))[site.machine];
+  const syncHelper=join(stage,sync.file);
   const helper=()=>approvedHelper(stage,manifest,approval.manifestSha256);
   function checkSync(){
-    checkNativePolicy(snapshot.native,install.packageDir,sync.platform,sync.arch);
+    checkNativePolicy(snapshot.native,install.packageDir,sync.platform,sync.arch,site.machine);
     requireSite(sync.platform===process.platform && sync.arch===process.arch && sync.nodePath===realpathSync(process.execPath) &&
-      sync.nodeSha256===snapshot.staticInspection.nodeSha256 && io.syncHelper===join(stage,sync.file) && sha(installedBytes(io.syncHelper))===sync.sha256,'sync-helper');
+      sync.nodePath===snapshot.staticInspection.node && install.handler.nodeSha256===snapshot.staticInspection.nodeSha256 &&
+      sha(installedBytes(syncHelper))===sync.sha256,'sync-helper');
   }
   checkSync();
   async function installed(){
@@ -95,7 +96,7 @@ export function siteBootstrap(record:RetainedSite,site:Site,source:LedgerSources
     return {revision:observed.build[1].slice('SPIDER_BUILD_COMMIT='.length),build:observed.build.join('\n'),tree:observed.treeSha256,loaders:[snapshot.loader]};
   },async blocked(){await blocked();return {ok:true};},async probe(){
     const evidence=await blocked(),active=await ports.active(site),request=stageRequest(),readiness=stageReceipt();
-    const guard=wrapper(),observedHelper=sha(installedBytes(io.syncHelper));
+    const guard=wrapper(),observedHelper=sha(installedBytes(syncHelper));
     const identity={tree:install.treeSha256,marker:snapshot.activeBuild,revision:snapshot.activeBuild.split('SPIDER_BUILD_COMMIT=')[1],bundle:install.bundleSha256,helper:sync.sha256};
     return {...evidence,scope:cut.scope,policy:cut.policy,oldSchema:14,newSchema:release.schema,stageRequest:request,stage:await verify(site,request),readiness,
       wrapper:{approved:guard.sha256,observed:captureLegacyShim(guard.path).sha256},
@@ -128,7 +129,18 @@ export function siteBootstrap(record:RetainedSite,site:Site,source:LedgerSources
       scopeSha256:cut.scope,at:Date.now(),revision:state.revision,stage:stageProof,homes,busy:sample.busy,compatible:!sample.rosterProblems?.length,
       reserved,inhibited:evidence.loaders.blocked.automatic,routerHandoff:evidence.loaders.blocked.input,reloadDrain:evidence.loaders.blocked.reload};
   }
-  return {hooks,inspect,installed,release,readiness,async arm(q:Request,grant:Pick<WrapperGrant,'capability'|'journal'|'authorize'>){
+  async function provision(){
+    const {observed}=await installed();
+    const installedBuilds=record.document<InstalledBuild[]>('installedBuilds');
+    requireSite(installedBuilds.length===approved.machines.length && installedBuilds.every(row=>
+      row.tree===cut.old[row.machine] && record.scope.cohort.some(m=>m.id===row.machine && m.core===row.core) &&
+      (row.machine!==site.machine || row.handler===install.handler.entrySha256 && row.tree===observed.treeSha256)),'sync-fleet');
+    const grant=provisionSyncHelper({stage,machine:site.machine,cohort:approved.machines,helpers:cut.helper,manifest,
+      manifestSha256:approval.manifestSha256,helperManifestSha256:cut.helperManifestSha256,packageDir:install.packageDir,
+      nodeSha256:install.handler.nodeSha256,native:snapshot.native,installedBuilds});
+    await record.current();return grant;
+  }
+  return {hooks,inspect,installed,release,readiness,provision,async arm(q:Request,grant:Pick<WrapperGrant,'capability'|'journal'|'authorize'>){
     return legacyHooks({...ports,async wrapper(){return {...grant,stage,manifest,manifestSha256:approval.manifestSha256,
       binding:{run,root:site.root,generation:approved.generations[site.machine],wrapper:wrapper().sha256,bundle:join(install.packageDir,'dist/extension.js'),
         sha256:install.bundleSha256,node:install.handler.nodeSha256,...helper(),sessions:sessions.map(s=>({id:s.home.sessionId,file:s.file,cwd:s.cwd}))}};}}).restoreShim(site,q);
@@ -138,5 +150,6 @@ export type SiteBootstrap={
   hooks:ReturnType<typeof legacyHooks>;inspect:TrialInspection;release:ReturnType<typeof parseReleaseManifest>;
   installed():Promise<{boot:string;observed:Awaited<ReturnType<typeof inspectLegacyInstall>>;publication:'not-started'}>;
   readiness():Promise<SiteReadiness>;
+  provision():Promise<SyncGrant>;
   arm(q:Request,grant:Pick<WrapperGrant,'capability'|'journal'|'authorize'>):ReturnType<ReturnType<typeof legacyHooks>['restoreShim']>;
 };

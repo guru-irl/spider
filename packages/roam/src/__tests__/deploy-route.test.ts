@@ -640,8 +640,8 @@ test("only the enrolled box route can settle a pre-spec snapshot",async({onTestF
   const hubSection={...section,platform:'darwin',arch:'arm64',native:nativeFixture(true),managers:[{kind:"launchd",id:"com.spider.roam.hub-v0",owner:501,route:{coreId:"hub-core",socket:"/fixture/hub.sock"}}]};
   const policy=canonicalJson({v:2,machines:{[target]:section,[other]:hubSection}});
   const helper={
-    [target]:{sha256:sha,nodePath:section.nodePath,platform:section.platform,arch:section.arch},
-    [other]:{sha256:hash('hub-helper'),nodePath:hubSection.nodePath,platform:hubSection.platform,arch:hubSection.arch},
+    [target]:{nativeFrom:'policy',sha256:sha,nodePath:section.nodePath,platform:section.platform,arch:section.arch},
+    [other]:{nativeFrom:'policy',sha256:sha,nodePath:hubSection.nodePath,platform:hubSection.platform,arch:hubSection.arch},
   };
   const cut={mode:"trial",helper,helperManifestSha256:sha,policy:hash(policy),old:{[target]:sha,[other]:sha},attempt:run,approval:hash(canonicalJson(approval)),window:{start:0,end:Number.MAX_SAFE_INTEGER}};
   const retained={cut,archive:sha,scope:{cohort:[{id:target,core:"box-core"},{id:other,core:"hub-core"}]},context:{router:run}};

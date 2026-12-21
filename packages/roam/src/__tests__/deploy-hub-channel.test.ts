@@ -49,7 +49,7 @@ test('eight site deliveries survive a lost ack without trusting a substituted cu
   save(join(dir,'spec.json'),spec);save(join(dir,'fleet.json'),log);
   const owner={archive,sites,retained:{scope:{}},approval:{manifestSha256:digest(encode(manifest))}} as unknown as OwnerDeployment;
   const facts=Object.fromEntries(machines.map(m=>[m,{sessions:[],rosterSha256:sessionDigest([])}])) as unknown as Record<string,SnapshotFacts>;
-  const docs:EnrollmentReader=async site=>({approved:{managers:{route:{coreId:site.machine,socket:'/fixture'},platform:'linux',uid:501,listed:[],units:[]},roots:{},installed:{treeSha256:'a'.repeat(64)},readiness:{},staticInspection:{},shim:{}},current:{}});
+  const docs:EnrollmentReader=async site=>({approved:{installedBuilds:[],managers:{route:{coreId:site.machine,socket:'/fixture'},platform:'linux',uid:501,listed:[],units:[]},roots:{},installed:{treeSha256:'a'.repeat(64)},readiness:{},staticInspection:{},shim:{}},current:{}});
   let lost=true;
   const send=(async (_:OwnerDeployment,m:string,verb:string,input:TrialInputs['deliver'])=>{
     expect(verb).toBe('deliver');

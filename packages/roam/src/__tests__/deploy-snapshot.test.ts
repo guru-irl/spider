@@ -90,7 +90,7 @@ function fixture({onTestFinished}:TestContext,fixedProbes=true) {
     managers:[{kind:"launchd",id:"fixture.service",owner:501,route:{coreId:"local",socket:"/fixture/core.sock"}},
       {kind:"launchd",id:"com.spider.roam.hub-v0",owner:501,route:{coreId:"local",socket:"/fixture/core.sock"}}],
     shim:{path:"/loader",sha256:sha}}}};
-  const cut={attempt:run,mode:'trial',helperManifestSha256:sha,helper:{[hub]:{sha256:sha,platform:'darwin',arch:'arm64',nodePath:stage.node.path}},policy:digest(reserves),approval:digest(approval),old:{[hub]:sha},window:{start:0,end:Number.MAX_SAFE_INTEGER}};
+  const cut={attempt:run,mode:'trial',helperManifestSha256:sha,helper:{[hub]:{nativeFrom:'policy',sha256:sha,platform:'darwin',arch:'arm64',nodePath:stage.node.path}},policy:digest(reserves),approval:digest(approval),old:{[hub]:sha},window:{start:0,end:Number.MAX_SAFE_INTEGER}};
   const retained={cut,context:{router:run},archive:sha,scope:{cohort:[{id:hub,core:"local"}]}};
   const doc={approval,cut};
   const save=(name:string,value:unknown)=>writeFileSync(join(dir,name),canonicalJson(value),{mode:0o600});

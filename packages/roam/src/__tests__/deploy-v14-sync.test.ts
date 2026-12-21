@@ -590,32 +590,29 @@ it("holds an unrelated table's sequence drift", async () => {
     .toMatchObject({ allowed: false, changed: true });
 });
 
-it('provisions a native helper from the approved inventory and refuses a changed closure',async()=>{
+it('provisions the shared helper with the installed policy, not a bundled native tree',async()=>{
   const {source,out,revision,root}=sourceFixture(14,false,'normal',[PEER],true);
-  const nodePath=nodeFs.realpathSync(process.execPath),platform=process.platform as 'darwin'|'linux',arch=process.arch as 'arm64'|'x64';
-  const file=`v14-${createHash('sha256').update(JSON.stringify([platform,arch,nodePath])).digest('hex')}.mjs`;
-  const loader=join(out,'..',file),sha256=await buildV14Sync(source,loader,revision);
-  const pin={sha256,platform,arch,nodePath},pins={[HUB]:pin,[PEER]:pin};
   const target=join(root,'release');mkdirSync(target,{mode:0o700});
-  const closure=`${loader}.closure`;
-  mkdirSync(join(target,`${file}.closure`),{mode:0o700});
-  copyFileSync(loader,join(target,file));
-  for(const path of nodeFs.readdirSync(closure,{recursive:true,encoding:'utf8'})){
-    const dest=join(target,`${file}.closure`,...path.split('/').map(part=>part==='node_modules'?'_native_modules':part));
-    if(nodeFs.lstatSync(join(closure,path)).isDirectory())mkdirSync(dest,{recursive:true,mode:0o700});
-    else copyFileSync(join(closure,path),dest);
-  }
-  const index=Buffer.from(JSON.stringify({v:1,source:{revision,treeSha256:'a'.repeat(64)},helpers:[{...pin,nodeSha256:fixtureNode.sha256,file,size:nodeFs.statSync(loader).size}]}));
+  const file='v14-sync.mjs',loader=join(target,file),{sha256,size,treeSha256}=await buildV14Helper(source,loader,revision);
+  const options=runtimeOptions(out),nodePath=nodeFs.realpathSync(process.execPath);
+  const row={platform:process.platform as 'darwin'|'linux',arch:process.arch as 'arm64'|'x64',nodePath,nativeFrom:'policy' as const};
+  const pins={[HUB]:{...row,sha256},[PEER]:{...row,sha256}};
+  const index=Buffer.from(JSON.stringify({v:2,source:{revision,treeSha256},js:{file,sha256,size},helpers:[row]}));
+  const helperManifestSha256=createHash('sha256').update(index).digest('hex');
   writeFileSync(join(target,'v14-helpers.json'),index,{mode:0o600});
-  const paths=nodeFs.readdirSync(target,{recursive:true,encoding:'utf8'}).filter(path=>nodeFs.lstatSync(join(target,path)).isFile());
-  expect(paths.every(path=>!path.split('/').includes('node_modules'))).toBe(true);
-  const manifest=Buffer.from(JSON.stringify({entries:paths.map(path=>{
-    const data=readFileSync(join(target,path));return {path,size:data.length,sha256:createHash('sha256').update(data).digest('hex')};
-  })}));
-  const expected=createHash('sha256').update(manifest).digest('hex');
-  const provision=()=>provisionSyncHelper(root,target,HUB,[HUB,PEER],pins,manifest,expected,createHash('sha256').update(index).digest('hex'));
-  const local=provision();expect(provision()).toBe(local);
-  expect(typeof (await import(pathToFileURL(local).href)).runV14Sync).toBe('function');
-  writeFileSync(join(target,paths.find(p=>p.endsWith('core.mjs'))!),'changed');
-  expect(provision).toThrow('sync-helper');
+  const manifest=Buffer.from(JSON.stringify({entries:[{path:file,sha256,size},{path:'v14-helpers.json',size:index.length,sha256:helperManifestSha256}]}));
+  const manifestSha256=createHash('sha256').update(manifest).digest('hex');
+  const provision=()=>provisionSyncHelper({stage:target,machine:HUB,cohort:[HUB,PEER],helpers:pins,manifest,manifestSha256,helperManifestSha256,
+    packageDir:options.native.tree,nodeSha256:options.nodeSha256,native:options.native,installedBuilds:options.installedBuilds});
+  const local=provision();expect(provision()).toEqual(local);
+  expect(local.file).toBe(loader);
+  expect(nodeFs.readdirSync(target).sort()).toEqual(['v14-helpers.json','v14-sync.mjs']);
+  const script=`import {pathToFileURL} from 'node:url';import {readFileSync} from 'node:fs';
+    const {file,options}=JSON.parse(readFileSync(0,'utf8'));
+    const entry=await import(pathToFileURL(file));
+    process.stdout.write(typeof entry.loadV14Helper(options).runV14Sync)`;
+  const result=spawnSync(nodePath,['--input-type=module','-e',script],{input:JSON.stringify(local),
+    env:{},encoding:'utf8',timeout:10000});
+  expect(result.status,result.stderr).toBe(0);expect(result.stdout).toBe('function');
+  writeFileSync(loader,'changed');expect(provision).toThrow('sync-helper');
 });

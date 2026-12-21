@@ -1,7 +1,7 @@
 import {hubServiceLabel} from '../launchd';
 import {writeNativeFixture} from './deploy-native-fixture';
-import {nativeClosureRelPaths} from '../deploy-native-policy';
-import {syncHelperPath,type SyncHelpers} from '../deploy-sync-helpers';
+import {nativeClosureRelPaths} from '../deploy-v14-native-closure';
+import {type SyncHelpers} from '../deploy-sync-helpers';
 import {observeApprovedRoots} from "../deploy-site-producers";
 import * as descriptors from '../deploy-ledger-descriptors';
 import {sitePreparation} from '../deploy-site-preparation';
@@ -133,11 +133,10 @@ async function fixture(phase:'paused'|'settle'|'restore'|'busy'|'unpublished'|'f
   const entries=['dist/roam/legacy-binding.mjs','scripts/release/legacy-wrapper.mjs'].map(path=>{
     write(join(stageDir,path),Buffer.from(path));return {path,size:path.length,sha256:sha(path),exec:false};
   });
-  const local={platform:process.platform as 'linux'|'darwin',arch:process.arch as 'x64'|'arm64',nodePath:realpathSync(process.execPath),sha256:sha('helper')};
-  const helpers:SyncHelpers=map(()=>local),helperFile=syncHelperPath(local);
-  write(join(stageDir,`${helperFile}.closure/core.mjs`),Buffer.from('core'));
-  entries.push({path:`${helperFile}.closure/core.mjs`,size:4,sha256:sha('core'),exec:false});
-  const index=Buffer.from(canonicalJson({v:1,source:{revision:'1'.repeat(40),treeSha256:d},helpers:[{...local,file:helperFile,nodeSha256:d,size:6}]}));
+  const targetRow={platform:process.platform as 'linux'|'darwin',arch:process.arch as 'x64'|'arm64',nodePath:realpathSync(process.execPath),nativeFrom:'policy' as const};
+  const local={...targetRow,sha256:sha('helper')},helperFile='v14-sync.mjs';
+  const helpers:SyncHelpers=map(()=>local);
+  const index=Buffer.from(canonicalJson({v:2,source:{revision:'1'.repeat(40),treeSha256:d},js:{file:helperFile,sha256:local.sha256,size:6},helpers:[targetRow]}));
   write(join(stageDir,'v14-helpers.json'),index);
   entries.push({path:'v14-helpers.json',size:index.length,sha256:sha(index),exec:false});
   entries.push({path:helperFile,size:6,sha256:local.sha256,exec:false});entries.sort((a,b)=>a.path<b.path?-1:1);
@@ -214,7 +213,7 @@ async function fixture(phase:'paused'|'settle'|'restore'|'busy'|'unpublished'|'f
   const delivery={machine,ref:save('delivery.json',{})};
   const documents:Record<string,unknown>={manifest,approval,scope,sessions,managers:{route,uid:process.getuid!(),platform:site.role==='hub'?'darwin':'linux',units:[{id:site.role==='hub'?hubServiceLabel(root,'v0'):'spider-roam-supervisor-v0.service',unitFileState:'disabled',active:false}]},roots:{rootIdentities:observeApprovedRoots([root]),roots:[root],formerWriters:[],state:[],transcriptRoots:disposable?[]:[root]},
     installed:{treeSha256:workers[machine],packageDir:root,bundleSha256:d,handler:{nodeSha256:d}},delivery,health:[]};
-  Object.assign(documents,{readiness:spec.stages![machine].receipt,staticInspection:{version:'1.2.3',nodeSha256:d},shim:{...shim,mode:'active'}});
+  Object.assign(documents,{readiness:spec.stages![machine].receipt,staticInspection:{version:'1.2.3',node:local.nodePath,nodeSha256:d},shim:{...shim,mode:'active'}});
   fake.snapshot={...structuredClone(documents),native:writeNativeFixture(root,nativeClosureRelPaths(local.platform,local.arch)),writers:{formerWritersSha256:authority.formerWritersSha256,pins:[]},managerInventory:documents.managers,rootIdentities:observeApprovedRoots([root]),roots:{roots:[root],formerWriters:[],state:[],transcriptRoots:disposable?[]:[root]},deployPolicySha256:scope.policy,activeBuild:fixtureBuild.join('\n'),activeCli:'/cli',activeSha256:d,loader,loaderSha256:shim.sha256,homes:sessions.map(s=>s.home),rosterSha256:sessionDigest(sessions),settingsSha256:settings[machine],policySha256:d,configSha256:d,jobs:priorJobs} as unknown as SnapshotFacts;
   if(phase==='partial'){
     for(const [index,row] of sessions.slice(0,2).entries()){
@@ -319,7 +318,7 @@ async function fixture(phase:'paused'|'settle'|'restore'|'busy'|'unpublished'|'f
   const doc=writerDocument({machine,specSha256:hash(spec),revision:log.revision,snapshot:authority.snapshot,rosterSha256:authority.rosterSha256,writers:fake.snapshot.writers});
   const body={approvedSha256:hash(approved),seq:0,prev:null,log,documents:{'writer-authority':doc}};
   const head=hash(body);write(join(retained,'log.json'),{...body,digest:head});
-  const bindings={apply:()=>new Map(),ports:()=>ports,triggers:{sample:die,setKeep:die,setTrigger:die},probe:{syncHelper:helper,exclusion:die},
+  const bindings={apply:()=>new Map(),ports:()=>ports,triggers:{sample:die,setKeep:die,setTrigger:die},probe:{exclusion:die},
     launch:{restart:{},syncRevoked:async()=>true,health:async()=>({machine,run,boot,backlog:0,connected:[]}),exited:die},barrier:die,
     preparation:()=>({preparation:{readInputs,planIO:{},readInventory:async()=>fake.inventory,backupPorts:{},settlement:{get deps(){throw Error('outside holder decision');}}},pins:{}})} as unknown as SiteBindings;
   const q=(verb:TrialRequest['verb']):TrialRequest=>({run,action:d,slot:'act',verb,inputsSha256:d});
@@ -939,8 +938,8 @@ it('replays a settled restore without repeating the actor, and holds while its o
 
 it('rejects a foreign staged sync companion before granting site work',async()=>{
   const {site,bindings,head}=await fixture('paused');
-  writeFileSync(bindings.probe.syncHelper,'foreign helper');
-  await expect(physicalTrialGrant(site,run,head,bindings)).rejects.toThrow('trial-sync-helper');
+  writeFileSync(join(site.root,'roam/deploy/staged',d,'package/v14-sync.mjs'),'foreign helper');
+  await expect(physicalTrialGrant(site,run,head,bindings)).rejects.toThrow('sync-helper');
 });
 
 it('refuses a helper when the installed native dependency no longer matches the approved policy',async()=>{

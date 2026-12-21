@@ -8,7 +8,7 @@ import type {CheckedFile,Sha} from '@spider/db-core/roam/upgrade-contracts';
 import {canonicalJson,encodeRequest,deployPhases,type DbVerb,type Site} from '../deploy-wire';
 import {launchDeploy,readRoute} from '../deploy-owner';
 import {decisionFiles,waitingForPlan} from '../deploy-apply-decision';
-import {encodePlanAnswer} from '../deploy-cut-decision';
+import {encodePlanAnswer,parseCutRequest} from '../deploy-cut-decision';
 import {describeCutScope} from '../deploy-cut-approval';
 import type {HubJoin} from '../deploy-hub-install';
 import {planScopeSha256,type LedgerPlan} from '../deploy-ledger-plan';
@@ -209,7 +209,7 @@ export async function exerciseApplyJoin(setup:Setup):Promise<void>{
   });
   vi.spyOn(enrollment,'snapshotDocuments').mockImplementation((_,__,header)=>{
     for(const facts of Object.values(header.facts!))Object.assign(facts,{priorGeneration:0});
-    return async site=>({approved:{managers:{platform:site.machine===hub?'darwin':'linux',uid:501,listed:[],units:[],route:site.machine===hub?await readRoute(root,run):
+    return async site=>({approved:{installedBuilds:[],managers:{platform:site.machine===hub?'darwin':'linux',uid:501,listed:[],units:[],route:site.machine===hub?await readRoute(root,run):
       {coreId:owner.sites.get(site.machine)!.core,socket:'/fixture'}},roots:{},installed:{},readiness:{},staticInspection:{},shim:{}},current:{}});
   });
   vi.spyOn(channels,'hubChannel').mockImplementation((_,spec)=>{
@@ -331,6 +331,9 @@ export async function exerciseApplyJoin(setup:Setup):Promise<void>{
   };
   await expect(launchDeploy(root,{approval,release})).rejects.toThrow('waiting-for-plan-decision');
   const state=await record!.read(),location=decisionFiles(state);
+  const decision=parseCutRequest(readFileSync(location.request));
+  expect(decision.binding.scopeDocument.helperManifestSha256).toBe(state.spec.cut.helperManifestSha256);
+  expect(decision.binding.scopeDocument.helper).toEqual(state.spec.cut.helper);
   expect(waitingForPlan(state)).toBe(sha);expect(writes).toEqual([]);
   writeFileSync(location.answer,encodePlanAnswer(readFileSync(location.request),'approve'),{flag:'wx',mode:0o600});
   await launchDeploy(root,{resume:run});

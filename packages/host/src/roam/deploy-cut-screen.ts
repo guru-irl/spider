@@ -46,7 +46,7 @@ export function createApprovePlan(p:CutScreenPorts):(root:string,id:string,io:IO
       let finish:() => void = () => {};
       const finished = new Promise<void>(resolve => {finish = resolve;});
       const b = cut.binding, scope = b.scopeDocument;
-      const machines = scope.machines.map(m => `Site: ${m.id}\nCore: ${m.core}\nOld build: ${m.build}\nHelper: ${scope.helper[m.id].sha256} (${scope.helper[m.id].platform}/${scope.helper[m.id].arch} ${scope.helper[m.id].nodePath})`).join("\n");
+      const machines = scope.machines.map(m => `Site: ${m.id}\nCore: ${m.core}\nOld build: ${m.build}\nHelper: ${scope.helper[m.id].sha256} (${scope.helper[m.id].platform}/${scope.helper[m.id].arch} ${scope.helper[m.id].nodePath}, native: ${scope.helper[m.id].nativeFrom})`).join("\n");
       const row:DecisionView = {
         id:"D1", title:"Approve Ledger conversion", revision:b.revision, seenRevision:0, multiSelect:false,
         why:`Cohort: ${b.cohort}\nPlan digest: ${b.plan}\nScope digest: ${b.scope}\nRelease: ${b.release}\nBackup proof: ${b.backup}\nHolds: 0\nExpires: ${new Date(b.expires).toISOString()}\nConversion is irreversible after the first apply intent.\nEnvironment: ${scope.environment}\nHelper manifest: ${scope.helperManifestSha256}\n${machines}\nCommand: ${scope.command}\nPolicy: ${scope.policy}\nSuccessor: ${scope.successor ?? "none"}\nSaved session: ${scope.controller}\nRouter: ${scope.router}`,

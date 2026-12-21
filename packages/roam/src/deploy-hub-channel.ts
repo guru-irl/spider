@@ -21,7 +21,7 @@ import {enrollmentReader} from './deploy-hub-enrollment';
 
 export type Machine=Site['machine'];
 export type SiteDocuments={
-  approved:{managers:SnapshotFacts['managerInventory'];roots:unknown;installed:unknown;readiness:unknown;staticInspection:unknown;shim:unknown};
+  approved:{installedBuilds:readonly import('./deploy-sync-provision').InstalledBuild[];managers:SnapshotFacts['managerInventory'];roots:unknown;installed:unknown;readiness:unknown;staticInspection:unknown;shim:unknown};
   current:Readonly<Record<string,unknown>>;
 };
 export type EnrollmentReader=(site:Site,log:MigrationLog)=>Promise<SiteDocuments>;

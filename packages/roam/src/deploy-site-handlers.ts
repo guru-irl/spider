@@ -29,9 +29,12 @@ import {readSiteArtifact,reserveObservation,siteFence} from './deploy-site-fence
 import {publishSitePin,siteObservations} from './deploy-site-observe';
 import {launchBindings,type LaunchIO} from './deploy-site-launch';
 import {requireSite,sha} from './deploy-site-physical';
-import type {TrialHandlers,TrialRequest,TrialInputs} from './deploy-wire';
+import type {SyncGrant} from './deploy-sync-provision';
+import type {Artifact,TrialHandlers,TrialRequest,TrialInputs} from './deploy-wire';
 
-type Preparation=Omit<TrialWorkerIO['preparation'],'approvedScope'|'cold'|'readInventory'|'settlement'|'retirementProof'>;
+type Preparation=Omit<TrialWorkerIO['preparation'],'approvedScope'|'cold'|'readInventory'|'settlement'|'retirementProof'|'syncAction'> & {
+  syncAction(...args:[...Parameters<TrialWorkerIO['preparation']['syncAction']>,SyncGrant]):Promise<Artifact>;
+};
 export type SiteBindings={
   publishedReadiness?(record:RetainedSite,installAction:string):Promise<SiteReadiness>;
   apply?(record:RetainedSite):NonNullable<TrialWorkerIO['apply']>['phases'];
@@ -79,7 +82,11 @@ async function physicalGrant(local:Site,run:string,expectedHead:string,bindings:
   if (apply && !apply.phases) throw Error('apply-site-phases-missing');
   const grant:TrialGrant={approved,raw,ports,io:{apply:apply?.phases?{phases:apply.phases,document:record.document}:undefined,sources,scope,current,roots:discovery.roots,authority,fence,inspect:legacy.inspect,enrolled,
     completeStage:q=>legacy.hooks.preflight(site,legacy.release,{run,action:q.action,slot:'act'}),
-    preparation:{...preparation,...sitePreparation(record,cold),cold,backupPorts:{...preparation.backupPorts,cold},approvedScope:async()=>{await current();return structuredClone({...discovery,disposablePrefixes:scope.retire?.[site.machine]?.disposablePrefixes ?? []});}},pins,
+    preparation:{...preparation,...sitePreparation(record,cold),cold,
+      async syncAction(target,q,index){
+        requireSite(q.verb==='db:sync' && q.run===run && q.target===site.machine && site.machine===approved.hub && target.machine===site.machine,'sync-target');
+        return preparation.syncAction(target,q,index,await legacy.provision());
+      },backupPorts:{...preparation.backupPorts,cold},approvedScope:async()=>{await current();return structuredClone({...discovery,disposablePrefixes:scope.retire?.[site.machine]?.disposablePrefixes ?? []});}},pins,
     ...launch,observe:observations.observe,readFresh:observations.readFresh}};
   return {grant,record,site,legacy};
 }

@@ -1,5 +1,5 @@
 import * as published from '../deploy-publication-record';
-import {nativeClosureRelPaths} from '../deploy-native-policy';
+import {nativeClosureRelPaths} from '../deploy-v14-native-closure';
 import {nativeFixture,writeNativeFixture} from './deploy-native-fixture';
 import {canonicalJson} from '../deploy-wire';
 import * as manager from '../maintenance-jobs';

@@ -1,4 +1,4 @@
-import {selectSyncHelpers,verifySyncHelpers} from './deploy-sync-helpers';
+import {verifySyncHelpers} from './deploy-sync-helpers';
 import {parseDeployPolicy} from './deploy-ledger-policy';
 import { readTrialEvidence, trialCertificate } from "./deploy-ledger-trial";
 import { retainedEvidence } from "./deploy-hub-evidence";
@@ -498,14 +498,16 @@ export async function cacheDeployInputs(tgz:string,root:string,approval:Approval
     const policyBytes=privateBytes(join(root,'roam/deploy/cut-inputs',`${cut.policy}.json`),65536);
     if(createHash('sha256').update(policyBytes).digest('hex')!==cut.policy)throw Error('sync-helper-policy');
     const policy=parseDeployPolicy(policyBytes);
+    for(const id of members){
+      const pin=cut.helper[id],section=policy.machines[id];
+      if(!pin || !section || pin.arch!==section.arch || pin.platform!==section.platform || pin.nodePath!==section.nodePath)throw Error('sync-helper-policy');
+    }
+    const archive=readBounded(tgz,256*1024*1024);
+    if(createHash('sha256').update(archive).digest('hex')!==approval.archiveSha256)throw Error('sync-helper');
+    const {files}=inspectArchive(archive);
     verifySyncHelpers(cut.helper,members,readBounded(`${tgz}.deploy.json`,4*1048576),approval.manifestSha256,
       cut.helperManifestSha256,path=>{
-        const archive=readBounded(tgz,256*1024*1024);
-        if(createHash('sha256').update(archive).digest('hex')!==approval.archiveSha256)throw Error('sync-helper');
-        const bytes=inspectArchive(archive).files.get(path);if(!bytes)throw Error('sync-helper');
-        const selected=selectSyncHelpers(bytes,policy.machines,members);
-        if(selected.helperManifestSha256!==cut.helperManifestSha256 || canonicalJson(selected.helper)!==canonicalJson(cut.helper))throw Error('sync-helper-policy');
-        return bytes;
+        const bytes=files.get(path);if(!bytes)throw Error('sync-helper');return bytes;
       });
   }
   const sha = (bytes:Buffer) => createHash("sha256").update(bytes).digest("hex");

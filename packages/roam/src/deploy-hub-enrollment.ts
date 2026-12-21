@@ -81,9 +81,17 @@ export function snapshotDocuments(root:string,owner:OwnerDeployment,header:Trial
     requireEnrollment(site && site.machine===machine,'member');
     validate(site);
   }
+  const installedBuilds=machines.map(machine=>{
+    const {installed,staticInspection,managerInventory}=observed[machine],{platform,arch}=cut.helper[machine];
+    const matches=owner.index.platforms.filter(p=>p.os===platform && p.arch===arch && p.nodeSha256===installed.handler.nodeSha256);
+    requireEnrollment(matches.length===1 && `v${matches[0].node}`===staticInspection.nodeVersion,'sync-runtime');
+    const {node:version,abi,nodeSha256:sha256}=matches[0];
+    return {machine,core:managerInventory.route.coreId,tree:installed.treeSha256,handler:installed.handler.entrySha256,
+      node:{platform,arch,sha256,version,abi}};
+  });
   return async (site,log)=>{
     requireEnrollment(log.specSha256===specSha256 && same(log.spec,spec),'member');
-    const fixed=validate(site);
+    const fixed={...validate(site),installedBuilds};
     const mutable=await current(structuredClone(site),structuredClone(log));
     requireEnrollment(!Object.keys(mutable).some(key=>Object.hasOwn(fixed,key)||['approval','scope','sessions','manifest'].includes(key)),'shadow');
     requireEnrollment(!Object.hasOwn(mutable,'writer-authority'),'shadow');

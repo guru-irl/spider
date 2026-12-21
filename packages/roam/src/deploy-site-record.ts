@@ -22,7 +22,7 @@ export function siteAuthority(site:Site,run:string,expectedHead:string):{approve
     (body.seq===0?body.prev===null:typeof body.prev==='string' && /^[a-f0-9]{64}$/.test(body.prev) && body.prev!==digest) &&
     typeof body.approvedSha256==='string' && /^[a-f0-9]{64}$/.test(body.approvedSha256),'head-mismatch');
   const approved=readSiteDocument(site,run,'approved',body.approvedSha256) as TrialApproval;
-  const fixed=['apply','approval','scope','sessions','manifest','managers','roots','installed','staticInspection','readiness','shim'];
+  const fixed=['apply','approval','scope','sessions','manifest','managers','roots','installed','installedBuilds','staticInspection','readiness','shim'];
   requireSite(approved?.documents && body.documents && !Object.keys(body.documents).some(k=>fixed.includes(k)||Object.hasOwn(approved.documents,k)),'head-conflict');
   const documents={...approved.documents,...body.documents};
   function document<T>(name:string):T {

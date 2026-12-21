@@ -1,4 +1,5 @@
-import {nativeClosureRelPaths,type NativePolicy} from './deploy-native-policy';
+import {nativeClosureRelPaths} from './deploy-v14-native-closure';
+import type {NativePolicy} from './deploy-native-policy';
 import { allowApplyStop, applyRestoreSettled, changedTrialSites, requireApplyUnlatched, trialSettled, trialView, type MigrationState, type Pin } from './fleet-migration';
 import { canonicalJson, strictFleetJson, type Site } from './deploy-wire';
 import { isAbsolute, relative, resolve, sep } from 'node:path';

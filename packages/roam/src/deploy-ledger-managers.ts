@@ -67,7 +67,7 @@ async function reconcile(backend: ReturnType<typeof managers>, frame: LedgerObse
     } else requireProof(t.label.endsWith('.service'));
     const unit = await backend.read(timer ? { kind: 'systemd-timer', id: t.label, drain: t.target } :
       { kind: 'systemd-service', id: t.label });
-    requireProof(unit.sha === t.definition && unit.loaded && !unit.active &&
+    requireProof(unit.sha === t.definition && unit.loaded && (!unit.active || timer && t.enabled) &&
       (t.enabled ? unit.enabled === 'enabled' : ['static', 'disabled'].includes(unit.enabled)));
   }
 }
@@ -139,7 +139,7 @@ export async function observeRestarters(site: Site, run: string, route: PinnedCo
       requireProof(original.address === t.label && positive(original.createdAt) && positive(original.pid) && original.birth);
       if (terminals) requireProof(t.authorized === true);
       if (h && target === t.label) requireProof(canonicalJson(h) === canonicalJson(original));
-      if (h === null) requireProof(!terminals && !t.enabled && t.finished === true);
+      if (h === null) requireProof(target === t.label && !t.enabled && t.finished === true);
       else requireProof(t.finished === false && h.address === target && positive(h.createdAt) && positive(h.pid) && typeof h.birth === 'string' && h.birth.length);
       entries.push(record(t.label, id(t), canonicalJson({ sha: t.definition, original }), t.enabled, 'terminal', t.session));
     } else {

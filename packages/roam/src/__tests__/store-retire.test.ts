@@ -1853,7 +1853,11 @@ it("keeps typeless pathname descriptors as unknown and ignores non-file records"
   const prefix = "p12\0fcwd\0tDIR\0n/project\0\n";
   expect(parseRetireLsof(`${prefix}f8u\0nprotocol unavailable\0\n`)).toEqual([{ pid: 12, fd: "cwd", path: "/project" }]);
   expect(parseRetireLsof(`${prefix}f8u\0n/project/unknown\0\n`)).toEqual([{ pid: 12, fd: "cwd", path: "/project" }, { pid: 12, fd: "8u", path: "/project/unknown", kind: "unknown" }]);
-  expect(() => parseRetireLsof(`${prefix}f8u\0D0x7b\0i456\0nprotocol unavailable\0\n`)).toThrow("holder-output-invalid");
+  expect(parseRetireLsof(`${prefix}f8u\0D0x7b\0i456\0nprotocol unavailable\0\n`)).toEqual([{ pid: 12, fd: "cwd", path: "/project" }]);
+  expect(parseRetireLsof(`${prefix}f8u\0f9u\0D0x7b\0i456\0n/project/db\0\n`)).toEqual([
+    { pid: 12, fd: "cwd", path: "/project" },
+    { pid: 12, fd: "9u", path: "/project/db", dev: "123", ino: "456" },
+  ]);
 });
 
 it("reports a typeless descriptor only for its relevant candidate", async () => {
@@ -2183,13 +2187,22 @@ it('reports a definite store holder when the supplemental scan fails', async () 
   await expect(retireStores({ ...f, holders: port })).rejects.toThrow('store-held');
 });
 
-it('keeps the existing non-Linux response when the supplemental scan fails', async () => {
+it('reports a definite macOS store holder when the supplemental scan fails', async () => {
   const f = fixture('stub-store');
   const port = createRetireHolderPort({
     holders: () => new Map([[f.dbPath, [202]]]),
     scan: async () => { throw Error('holder-unavailable'); }, birth: async () => 'birth',
   });
-  await expect(retireStores({ ...f, holders: port })).rejects.toThrow('holder-unavailable');
+  await expect(retireStores({ ...f, holders: port })).rejects.toThrow('store-held');
+});
+
+it('holds when the shared holder scan is incomplete even if the supplemental scan is clear', async () => {
+  const f = fixture('stub-store');
+  const port = createRetireHolderPort({
+    holders: () => Object.assign(new Map<string, readonly number[]>(), { fallbackProcesses: 1 }),
+    scan: async () => [], birth: async () => 'birth',
+  });
+  await expect(retireStores({ ...f, holders: port })).rejects.toThrow('holder-unknown');
 });
 
 it('skips an inaccessible trusted system account', async () => {

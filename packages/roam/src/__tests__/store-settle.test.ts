@@ -641,20 +641,94 @@ it('finds macOS selected files in typeless lsof records and ignores unrelated ty
   expect(productionAllHolders([path],{platform:'darwin'}).get(path)).toEqual([101]);
   output=Buffer.from('p101\0fcwd\0tDIR\0n/\0f3r\0nkqueue\0f4r\0');
   expect(productionAllHolders([path],{platform:'darwin'}).has(path)).toBe(false);
+  output=Buffer.from(`p101\0fcwd\0tDIR\0n/\0f3r\0D0x${info.dev.toString(16)}\0i${info.ino}\0f4r\0Dbad\0ibad\0`);
+  const nameless=productionAllHolders([path],{platform:'darwin'});
+  expect(nameless.has(path)).toBe(false);expect(nameless.fallbackProcesses).toBe(0);
+});
+
+it('checks a late same-user macOS holder directly when other processes keep starting',()=>{
+  const path=fixture();leftover(path);const uid=process.getuid!();
+  const row=(pid:number)=>`${pid} ${uid} S Thu Dec 20 12:00:00 2026\n`;let calls=0;
+  const spy=vi.spyOn(childProcess,'spawnSync').mockImplementation(((command:string,args:string[])=>command==='/bin/ps'
+    ? args.includes('ucomm=') ? {pid:199,status:0,signal:null,stdout:'fixture\n',stderr:''}
+      : args.includes('-p') ? {pid:199,status:0,signal:null,stdout:row(102),stderr:''}
+        : {pid:199,status:0,signal:null,stdout:row(101)+(++calls%2===0?row(102):''),stderr:''}
+    : {status:0,signal:null,stdout:Buffer.from(args.includes('-p')
+      ? `p102\0fcwd\0tDIR\0n/\0f3r\0n${path}\0`
+      : 'p101\0fcwd\0tDIR\0n/\0'),stderr:Buffer.alloc(0)}) as typeof childProcess.spawnSync);
+  syncBuiltinESMExports();onTestFinished(()=>{spy.mockRestore();syncBuiltinESMExports();});
+  expect(planSettle([path],{holders:paths=>productionAllHolders(paths,{platform:'darwin'})}))
+    .toEqual([{path,kind:'hold',reason:'held:1'}]);
+});
+
+it('finds a macOS holder that appears during lsof',()=>{
+  const path=fixture();leftover(path);const uid=process.getuid!();
+  const row=(pid:number)=>`${pid} ${uid} S Thu Dec 20 12:00:00 2026\n`;
+  let psCalls=0,lsofCalls=0;
+  const spy=vi.spyOn(childProcess,'spawnSync').mockImplementation(((command:string,args:string[])=>command==='/bin/ps'
+    ? {pid:199,status:0,signal:null,stdout:args.includes('-p')?row(102):row(101)+(++psCalls===1?'':row(102)),stderr:''}
+    : {status:0,signal:null,stdout:Buffer.from(++lsofCalls===1
+      ? 'p101\0fcwd\0tDIR\0n/\0'
+      : `p102\0fcwd\0tDIR\0n/\0f3r\0n${path}\0`),stderr:Buffer.alloc(0)}) as typeof childProcess.spawnSync);
+  syncBuiltinESMExports();onTestFinished(()=>{spy.mockRestore();syncBuiltinESMExports();});
+  const holders=(paths:readonly string[])=>productionAllHolders(paths,{platform:'darwin'});
+  expect(planSettle([path],{holders})).toEqual([{path,kind:'hold',reason:'held:1'}]);
+});
+
+it('rescans a macOS process whose reported birth is after scan start',()=>{
+  const path=fixture();writeFileSync(path,'data',{mode:0o600});const uid=process.getuid!();
+  const table=`101 ${uid} S Thu Dec 20 12:00:00 2026\n`;
+  const start=Date.parse('Thu Dec 20 11:59:59 2026 UTC');let lsofCalls=0;
+  const clock=vi.spyOn(Date,'now').mockReturnValueOnce(start).mockReturnValue(start+3000);
+  const spy=vi.spyOn(childProcess,'spawnSync').mockImplementation(((command:string)=>command==='/bin/ps'
+    ? {pid:199,status:0,signal:null,stdout:table,stderr:''}
+    : {status:0,signal:null,stdout:Buffer.from(++lsofCalls===1?'p101\0fcwd\0tDIR\0n/\0':`p101\0fcwd\0tDIR\0n/\0f3r\0n${path}\0`),stderr:Buffer.alloc(0)}) as typeof childProcess.spawnSync);
+  syncBuiltinESMExports();onTestFinished(()=>{clock.mockRestore();spy.mockRestore();syncBuiltinESMExports();});
+  expect(productionAllHolders([path],{platform:'darwin'}).get(path)).toEqual([101]);
+});
+
+it('keeps a definite holder found before a macOS retry',()=>{
+  const path=fixture();writeFileSync(path,'data',{mode:0o600});const uid=process.getuid!();
+  const row=(pid:number)=>`${pid} ${uid} S Thu Dec 20 12:00:00 2026\n`;let psCalls=0,lsofCalls=0;
+  const spy=vi.spyOn(childProcess,'spawnSync').mockImplementation(((command:string,args:string[])=>command==='/bin/ps'
+    ? {pid:199,status:0,signal:null,stdout:args.includes('-p')?row(102):row(101)+(++psCalls===1?'':row(102)),stderr:''}
+    : {status:0,signal:null,stdout:Buffer.from(++lsofCalls===1
+      ? `p101\0fcwd\0tDIR\0n/\0f3r\0n${path}\0`
+      : 'p102\0fcwd\0tDIR\0n/\0'),stderr:Buffer.alloc(0)}) as typeof childProcess.spawnSync);
+  syncBuiltinESMExports();onTestFinished(()=>{spy.mockRestore();syncBuiltinESMExports();});
+  expect(productionAllHolders([path],{platform:'darwin'}).get(path)).toEqual([101]);
+});
+
+it.each(['same birth','vanished','new birth'] as const)('handles a late macOS process missing from targeted lsof: %s',state=>{
+  const path=fixture();writeFileSync(path,'data',{mode:0o600});const uid=process.getuid!();let calls=0;
+  const row=(pid:number,birth='00')=>`${pid} ${uid} S Thu Dec 20 12:00:${birth} 2026\n`;
+  const spy=vi.spyOn(childProcess,'spawnSync').mockImplementation(((command:string,args:string[])=>command==='/bin/ps'
+    ? args.includes('ucomm=') ? {pid:199,status:0,signal:null,stdout:'fixture\n',stderr:''}
+      : args.includes('-p') ? {pid:199,status:state==='vanished'?1:0,signal:null,stdout:state==='vanished'?'':row(102,state==='new birth'?'01':'00'),stderr:''}
+        : {pid:199,status:0,signal:null,stdout:row(101)+(++calls===1?'':row(102)),stderr:''}
+    : args.includes('-p') ? {status:1,signal:null,stdout:Buffer.alloc(0),stderr:Buffer.alloc(0)}
+      : {status:0,signal:null,stdout:Buffer.from('p101\0fcwd\0tDIR\0n/\0'),stderr:Buffer.alloc(0)}) as typeof childProcess.spawnSync);
+  syncBuiltinESMExports();onTestFinished(()=>{spy.mockRestore();syncBuiltinESMExports();});
+  if (state==='vanished') expect(()=>productionAllHolders([path],{platform:'darwin'})).not.toThrow();
+  else expect(()=>productionAllHolders([path],{platform:'darwin'})).toThrow(state==='new birth'?'target-birth-changed':'target-missing-lsof');
 });
 
 it('rechecks missing macOS same-user processes and reports the names of those still alive',()=>{
   const path=fixture(),uid=process.getuid!();writeFileSync(path,'data',{mode:0o600});
   const row=(pid:number,birth='00')=>`${pid} ${uid} S Thu Dec 20 12:00:${birth} 2026\n`;
-  let after=row(101),calls=0;
+  const old=row(101)+row(102), replacement=row(101)+row(102,'01')+row(104);
+  let tables=[old,row(101)], outputs=['p101\0fcwd\0tDIR\0n/\0'];
   const spy=vi.spyOn(childProcess,'spawnSync').mockImplementation(((command:string,args:string[])=>command==='/bin/ps'
-    ? args.includes('-p') ? {pid:105,status:0,signal:null,stdout:'/usr/sbin/sshd\n',stderr:''}
-      : {pid:103,status:0,signal:null,stdout:++calls%2?row(101)+row(102):after,stderr:''}
-    : {status:0,signal:null,stdout:Buffer.from('p101\0fcwd\0tDIR\0n/\0'),stderr:Buffer.alloc(0)}) as typeof childProcess.spawnSync);
+    ? args.includes('ucomm=') ? {pid:105,status:0,signal:null,stdout:'/usr/sbin/sshd\n',stderr:''}
+      : {pid:103,status:0,signal:null,stdout:tables.shift() ?? '',stderr:''}
+    : {status:0,signal:null,stdout:Buffer.from(outputs.shift() ?? ''),stderr:Buffer.alloc(0)}) as typeof childProcess.spawnSync);
   syncBuiltinESMExports();onTestFinished(()=>{spy.mockRestore();syncBuiltinESMExports();});
   expect(()=>productionAllHolders([path],{platform:'darwin'})).not.toThrow();
-  after=row(101)+row(102,'01')+row(104);expect(()=>productionAllHolders([path],{platform:'darwin'})).not.toThrow();
-  after=row(101)+row(102);expect(()=>productionAllHolders([path],{platform:'darwin'})).toThrow(/holder-scan-failed.*102.*sshd/);
+  tables=[old,replacement,row(102,'01')+row(104)];
+  outputs=['p101\0fcwd\0tDIR\0n/\0','p102\0fcwd\0tDIR\0n/\0p104\0fcwd\0tDIR\0n/\0'];
+  expect(()=>productionAllHolders([path],{platform:'darwin'})).not.toThrow();
+  tables=[old,old];outputs=['p101\0fcwd\0tDIR\0n/\0'];
+  expect(()=>productionAllHolders([path],{platform:'darwin'})).toThrow(/holder-scan-failed.*102:sshd:missing-lsof/);
 });
 
 it('preserves a definite macOS holder even when another same-user process is missing',()=>{
@@ -725,8 +799,8 @@ it('trusts inaccessible Linux system processes but holds unreadable same-user wr
 it('requires complete macOS same-user coverage and reports other humans',()=>{
   const path=fixture(),uid=process.getuid!(),other=uid===601?602:601;writeFileSync(path,'data',{mode:0o600});const info=statSync(path,{bigint:true});
   let table=`101 ${uid} S Thu Dec 20 12:00:00 2026\n`,later:string|undefined,psCalls=0,output=Buffer.from(`p101\0fcwd\0tDIR\0n/\0f3r\0tREG\0D0x${info.dev.toString(16)}\0i${info.ino}\0n${path}\0`);
-  const spy=vi.spyOn(childProcess,'spawnSync').mockImplementation(((command:string)=>command==='/bin/ps'
-    ? {pid:103,status:0,signal:null,stdout:(++psCalls%2===0 && later?later:table)+`103 ${uid} S Thu Dec 20 12:00:01 2026\n`,stderr:''}
+  const spy=vi.spyOn(childProcess,'spawnSync').mockImplementation(((command:string,args:string[])=>command==='/bin/ps'
+    ? {pid:103,status:0,signal:null,stdout:(args.includes('-p') && later ? later : ++psCalls%2===0 && later?later:table)+(args.includes('-p')?'':`103 ${uid} S Thu Dec 20 12:00:01 2026\n`),stderr:''}
     : {status:0,signal:null,stdout:output,stderr:Buffer.alloc(0)}) as typeof childProcess.spawnSync);
   syncBuiltinESMExports();onTestFinished(()=>{spy.mockRestore();syncBuiltinESMExports();});
   expect(productionAllHolders([path],{platform:'darwin'}).get(path)).toEqual([101]);

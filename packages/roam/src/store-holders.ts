@@ -220,15 +220,14 @@ export function parseRetireLsof(output: string|Buffer): RetireOpenFile[] {
     if (pid === undefined) throw Error("holder-output-invalid");
     if (pid > 0 && (fd === "cwd" || fd === "mem" || /^[0-9]+[rwu]?$/.test(fd))) {
       if (!type) {
-        if (/^[0-9]+[rwu]?$/.test(fd) && name && !dev && !ino) {
-          if (isAbsolute(name)) {
-            if (/[\u0000-\u001f\u007f]/.test(name)) throw Error("holder-output-invalid");
-            result.push({ pid, fd, path: name, kind: "unknown" });
-          }
-          fd = type = name = dev = ino = undefined;
-          return;
+        if (fd === "cwd" && name) throw Error("holder-output-invalid");
+        if (name && isAbsolute(name)) {
+          if (dev && ino && /^0x[0-9a-f]+$/i.test(dev) && /^[0-9]+$/.test(ino)) {
+            result.push({ pid, fd, path: name, dev: String(BigInt(dev)), ino: String(BigInt(ino)) });
+          } else result.push({ pid, fd, path: name, kind: "unknown" });
         }
-        throw Error("holder-output-invalid");
+        fd = type = name = dev = ino = undefined;
+        return;
       }
       if (fd === "cwd" || type === "REG" || type === "DIR") {
         if (!name || !isAbsolute(name) || /[\u0000-\u001f\u007f]/.test(name)) throw Error("holder-output-invalid");
@@ -288,51 +287,91 @@ export function productionAllHolders(paths:readonly string[],options:{platform?:
   const platform=options.platform ?? process.platform;
   if (platform==='linux') return productionHolders(paths,{...options,platform,allProcesses:true});
   if (platform!=='darwin') throw Error('holder-scan-unsupported');
-  const ps=()=>{
-    const result=spawnSync('/bin/ps',['-axo','pid=,uid=,stat=,lstart='],{encoding:'utf8',maxBuffer:16*1024*1024,env:{PATH:'/usr/bin:/bin',LC_ALL:'C',TZ:'UTC'}});
-    if (result.error || result.signal || result.status!==0 || result.stderr) throw Error('holder-scan-failed');
+  const ps=(pids?:readonly number[])=>{
+    const args=pids ? ['-p',pids.join(','),'-o','pid=,uid=,stat=,lstart='] : ['-axo','pid=,uid=,stat=,lstart='];
+    const result=spawnSync('/bin/ps',args,{encoding:'utf8',maxBuffer:16*1024*1024,env:{PATH:'/usr/bin:/bin',LC_ALL:'C',TZ:'UTC'}});
+    if (result.error || result.signal || result.stderr || result.status!==0 && !(pids && result.status===1)) throw Error('holder-scan-failed');
     const rows:{pid:number;uid:number;birth:string}[]=[],seen=new Set<number>();
     for (const line of result.stdout.split('\n')) {
       if (!line.trim()) continue;
       const match=/^\s*(\d+)\s+(\d+)\s+(\S+)\s+(\w{3}\s+\w{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s*$/.exec(line);
       if (!match) throw Error('holder-scan-failed');
       const pid=Number(match[1]),uid=Number(match[2]);
-      if (!Number.isSafeInteger(pid) || !Number.isSafeInteger(uid) || seen.has(pid)) throw Error('holder-scan-failed');
+      if (!Number.isSafeInteger(pid) || !Number.isSafeInteger(uid) || seen.has(pid) || pids && !pids.includes(pid)) throw Error('holder-scan-failed');
       seen.add(pid);if (pid>0 && pid!==result.pid && !/^Z[A-Za-z+<>]*$/.test(match[3])) rows.push({pid,uid,birth:match[4].replace(/\s+/g,' ')});
     }
-    if (!rows.length) throw Error('holder-scan-failed');
+    if (!pids && !rows.length) throw Error('holder-scan-failed');
     return rows;
   };
   const uid=process.getuid?.();
   if (uid===undefined) throw Error('holder-scan-failed');
-  const before=ps(), result=spawnSync('/usr/sbin/lsof',['-nP','-u',String(uid),'-F0pftnDi'],{maxBuffer:64*1024*1024,env:{PATH:'/usr/bin:/bin',LC_ALL:'C',HOME:'/dev/null'}});
+  const started=Date.now(),before=ps();
+  const result=spawnSync('/usr/sbin/lsof',['-nP','-u',String(uid),'-F0pftnDi'],{maxBuffer:64*1024*1024,env:{PATH:'/usr/bin:/bin',LC_ALL:'C',HOME:'/dev/null'}});
   if (result.error || result.signal || result.status!==0 || result.stderr.length || !result.stdout.length) throw Error('holder-scan-failed');
-  if (!/\0\n*$/.test(result.stdout.toString('latin1'))) throw Error('holder-scan-failed');
-  const fields=result.stdout.toString('latin1').split('\0').map(field=>field.replace(/^\n+/,''));
+  const parseFields=(output:Buffer)=>{
+    if (!/\0\n*$/.test(output.toString('latin1'))) throw Error('holder-scan-failed');
+    return output.toString('latin1').split('\0').map(field=>field.replace(/^\n+/,''));
+  };
+  const fields=parseFields(result.stdout);
   const observed=new Set(fields.filter(field=>/^p[1-9][0-9]*$/.test(field)).map(field=>Number(field.slice(1))));
-  const after=ps(), afterByPid=new Map(after.map(row=>[row.pid,row]));
-  const missing=before.filter(row=>row.uid===uid && !observed.has(row.pid) && afterByPid.get(row.pid)?.birth===row.birth);
+  const after=ps(), prior=new Map(before.map(row=>[row.pid,row]));
+  const late=after.filter(row=>{
+    if (row.uid!==uid) return false;
+    const birth=Date.parse(`${row.birth} UTC`);
+    if (!Number.isFinite(birth)) throw Error('holder-scan-failed');
+    const old=prior.get(row.pid);
+    return old?.uid!==uid || old.birth!==row.birth || birth>=Math.floor(started/1000)*1000;
+  });
+  const afterByPid=new Map(after.map(row=>[row.pid,row])), lateIds=new Set(late.map(row=>row.pid));
+  const missing=before.filter(row=>row.uid===uid && !lateIds.has(row.pid) && !observed.has(row.pid) && afterByPid.get(row.pid)?.birth===row.birth);
+  const unresolved=new Map<number,string>();
+  const seenHuman:{uid:number}[]=[...before,...after];
+  for (let offset=0;offset<late.length;offset+=128) {
+    const batch=late.slice(offset,offset+128), ids=batch.map(row=>row.pid);
+    const targeted=spawnSync('/usr/sbin/lsof',['-nP','-w','-a','-u',String(uid),'-p',ids.join(','),'-F0pftnDi'],{maxBuffer:64*1024*1024,env:{PATH:'/usr/bin:/bin',LC_ALL:'C',HOME:'/dev/null'}});
+    const failed=!!targeted.error || !!targeted.signal || ![0,1].includes(targeted.status ?? -1) || !!targeted.stderr.length;
+    let checked=new Set<number>();
+    if (targeted.stdout.length) {
+      const extra=parseFields(targeted.stdout);
+      checked=new Set(extra.filter(field=>/^p[1-9][0-9]*$/.test(field)).map(field=>Number(field.slice(1))));
+      if ([...checked].some(pid=>!ids.includes(pid))) throw Error('holder-scan-failed');
+      fields.push(...extra);
+    }
+    const current=ps(ids), currentByPid=new Map(current.map(row=>[row.pid,row]));
+    seenHuman.push(...current);
+    for (const row of batch) {
+      const now=currentByPid.get(row.pid);
+      if (!now) continue;
+      if (now.uid!==uid || now.birth!==row.birth) unresolved.set(row.pid,'target-birth-changed');
+      else if (failed || !checked.has(row.pid)) unresolved.set(row.pid,failed?'target-lsof-error':'target-missing-lsof');
+    }
+  }
   const skippedUids:Record<string,number>={};
   for (const row of after) if (row.uid!==uid) skippedUids[row.uid]=(skippedUids[row.uid] ?? 0)+1;
-  const otherHuman=[...before,...after].some(row=>row.uid!==uid && row.uid>=501);
+  const otherHuman=seenHuman.some(row=>row.uid!==uid && row.uid>=501);
   const files=[...new Set(paths)], wanted=new Set(files), identities=new Map<string,string[]>();
   for (const file of files) {
     const info=lstatSync(file,{bigint:true});if (!info.isFile() || info.isSymbolicLink()) throw Error('holder-scan-failed');
     const key=`${info.dev}:${info.ino}`;identities.set(key,[...(identities.get(key) ?? []),file]);
   }
-  const found=new Map<string,Set<number>>(), incomplete=new Set(missing.map(row=>row.pid));
+  const found=new Map<string,Set<number>>(), incomplete=new Map<number,Set<string>>();
+  const markIncomplete=(pid:number,reason:string)=>{const reasons=incomplete.get(pid) ?? new Set<string>();reasons.add(reason);incomplete.set(pid,reasons);};
+  for (const [pid,reason] of unresolved) markIncomplete(pid,reason);
+  for (const row of missing) markIncomplete(row.pid,'missing-lsof');
   let pid=0,fd:string|undefined,type:string|undefined,name:string|undefined,dev:string|undefined,ino:string|undefined;
   const finish=()=>{
     if (fd===undefined) return;
     if (!pid) throw Error('holder-scan-failed');
+    if (!type && !name && fd!=='NOFD') {fd=type=name=dev=ino=undefined;return;}
     let decoded:string|undefined;
-    if (name!==undefined) try {decoded=decodeLsofName(Buffer.from(name,'latin1'));} catch {incomplete.add(pid);}
+    if (name!==undefined) try {decoded=decodeLsofName(Buffer.from(name,'latin1'));} catch {markIncomplete(pid,'invalid-name');}
     const validDev=dev===undefined || /^0x[0-9a-f]+$/i.test(dev), validIno=ino===undefined || /^[0-9]+$/.test(ino);
-    if (!validDev || !validIno) incomplete.add(pid);
+    if (!validDev || !validIno) markIncomplete(pid,'invalid-identity');
     const key=validDev && validIno && dev!==undefined && ino!==undefined?`${BigInt(dev)}:${BigInt(ino)}`:undefined;
     const matches=new Set([...(decoded && wanted.has(decoded)?[decoded]:[]),...(key?identities.get(key) ?? []:[])]);
     for (const file of matches) {const pids=found.get(file) ?? new Set<number>();pids.add(pid);found.set(file,pids);}
-    if (fd==='NOFD' || type==='REG' && decoded===undefined && !key) incomplete.add(pid);
+    if (fd==='NOFD') markIncomplete(pid,'no-fd');
+    if (type==='REG' && !decoded && !key) markIncomplete(pid,'unnamed-regular');
     fd=type=name=dev=ino=undefined;
   };
   for (const field of fields) {
@@ -349,14 +388,14 @@ export function productionAllHolders(paths:readonly string[],options:{platform?:
   }
   finish();
   if (incomplete.size) {
-    const details=[...incomplete].map(id=>{
-      const command=spawnSync('/bin/ps',['-p',String(id),'-o','comm='],{encoding:'utf8',maxBuffer:4096,env:{PATH:'/usr/bin:/bin',LC_ALL:'C'}});
+    const details=[...incomplete].map(([id,reasons])=>{
+      const command=spawnSync('/bin/ps',['-p',String(id),'-o','ucomm='],{encoding:'utf8',maxBuffer:4096,env:{PATH:'/usr/bin:/bin',LC_ALL:'C'}});
       const text=!command.error && command.status===0 && !command.signal ? command.stdout.trim() : '';
       const comm=text && !/[\u0000-\u001f\u007f]/.test(text) ? basename(text).slice(0,128) : 'unknown';
-      return `${id}:${comm}`;
+      return `${id}:${comm}:${[...reasons].sort().join('+')}`;
     }).join(',');
-    if (!found.size) throw Error(`holder-scan-failed:pid:comm=${details}`);
-    console.error(`holder-scan-incomplete:pid:comm=${details}`);
+    console.error(`holder-scan-incomplete:pid:comm:reason=${details}`);
+    if (!found.size) throw Error(`holder-scan-failed:pid:comm:reason=${details}`);
   }
   return Object.assign(new Map([...found].map(([file,pids])=>[file,[...pids].sort((a,b)=>a-b)])),{fallbackProcesses:incomplete.size,skippedUids,otherHuman,requiresPrivate:otherHuman});
 }

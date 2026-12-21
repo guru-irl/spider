@@ -238,7 +238,9 @@ export function createRetireHolderPort(sources: RetireHolderSources): RetireHold
         if (!heldPaths.length) throw error;
         return {heldPaths,otherHuman:false,incomplete:true,linux:true};
       }
-      return {heldPaths:[...new Set(files.filter(file=>(scan.get(file)?.length ?? 0)>0).map(file=>selectedFiles.get(file)!))].sort(),otherHuman:scan.otherHuman ?? false,linux:scan.linux};
+      const heldPaths=[...new Set(files.filter(file=>(scan.get(file)?.length ?? 0)>0).map(file=>selectedFiles.get(file)!))].sort();
+      if (scan.fallbackProcesses && !heldPaths.length) throw Error('holder-unknown');
+      return {heldPaths,otherHuman:scan.otherHuman ?? false,incomplete:!!scan.fallbackProcesses,linux:scan.linux};
     };
     const firstShared=shared();
     const incompleteHold=(found:typeof firstShared) => ({ sessions:[] as string[], cwds:[] as string[], heldPaths:found.heldPaths,
@@ -246,7 +248,7 @@ export function createRetireHolderPort(sources: RetireHolderSources): RetireHold
     if (firstShared.incomplete) return incompleteHold(firstShared);
     let firstRaw:Awaited<ReturnType<RetireHolderSources['scan']>>, firstScan:RetireScan;
     try { firstRaw=await sources.scan(candidates, dbPaths, sessionIds, transcriptPaths); firstScan=await normalize(firstRaw); }
-    catch (error) {if (firstShared.linux && firstShared.heldPaths.length) return incompleteHold(firstShared);throw error;}
+    catch (error) {if (firstShared.heldPaths.length) return incompleteHold(firstShared);throw error;}
     if (firstScan.unknown) {if (firstShared.heldPaths.length) return incompleteHold(firstShared);throw Error('holder-unknown');}
     for (const item of firstScan.unknownPaths ?? []) markUnknown(item);
     for (const item of firstScan.sidecarAliases ?? []) sidecarAliases.add(item);
@@ -258,7 +260,7 @@ export function createRetireHolderPort(sources: RetireHolderSources): RetireHold
     }
     let lastRaw:Awaited<ReturnType<RetireHolderSources['scan']>>, lastScan:RetireScan;
     try { lastRaw=await sources.scan(candidates, dbPaths, sessionIds, transcriptPaths); lastScan=await normalize(lastRaw); }
-    catch (error) {if (firstShared.linux && firstShared.heldPaths.length) return incompleteHold(firstShared);throw error;}
+    catch (error) {if (firstShared.heldPaths.length) return incompleteHold(firstShared);throw error;}
     const lastShared=shared();
     if (lastShared.incomplete) return incompleteHold(lastShared);
     if (lastScan.unknown) {

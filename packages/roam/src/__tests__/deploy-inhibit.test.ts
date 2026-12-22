@@ -4,7 +4,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { createHash, randomUUID } from "node:crypto";
 import nodeFs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
-import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -416,6 +416,27 @@ it("binds a core's state directory to its pinned socket and open lock", async ()
   await expect(proveCoreDirectory(route,ports)).rejects.toThrow();
   inode = stat.ino;
   replaceFixtureFile(join(state,"core.json"),JSON.stringify({id:"other-core",name:"synthetic"}));
+  await expect(proveCoreDirectory(route,ports)).rejects.toThrow();
+});
+
+it("accepts Herdr's own core file modes inside the private state directory", async () => {
+  const f = fixture(), state = join(f.site.root,"core-state"), lock = join(state,"core.lock"), identity = join(state,"core.json"), route = {socket:join(f.site.root,"core.sock"),coreId:"core-1"};
+  mkdirSync(state,{mode:0o700});
+  writeFileSync(lock,route.socket);writeFileSync(identity,JSON.stringify({id:route.coreId,name:"synthetic"}));
+  const stat = lstatSync(lock,{bigint:true});
+  const ports = {async status() {return {core:{id:route.coreId},pid:123};},async birth() {return "birth-core";},
+    async descriptors() {return [{path:lock,dev:stat.dev,ino:stat.ino}];}};
+  for (const mode of [0o644,0o664]) {
+    chmodSync(lock,mode);chmodSync(identity,mode);
+    expect(await proveCoreDirectory(route,ports)).toBe(state);
+  }
+  chmodSync(identity,0o4644);
+  await expect(proveCoreDirectory(route,ports)).rejects.toThrow();
+  chmodSync(identity,0o644);chmodSync(lock,0o2644);
+  await expect(proveCoreDirectory(route,ports)).rejects.toThrow("core-unverified");
+  chmodSync(lock,0o644);chmodSync(state,0o755);
+  await expect(proveCoreDirectory(route,ports)).rejects.toThrow();
+  chmodSync(state,0o700);linkSync(identity,join(f.site.root,"core-copy.json"));
   await expect(proveCoreDirectory(route,ports)).rejects.toThrow();
 });
 

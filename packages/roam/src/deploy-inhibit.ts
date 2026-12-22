@@ -299,19 +299,21 @@ export async function proveCoreDirectory(route:{socket:string;coreId:string}, po
     const fd = openSync(held.path,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
     try {
       const before = fstatSync(fd,{bigint:true});
-      if (!before.isFile() || before.uid !== BigInt(process.getuid?.() ?? -1) || before.nlink !== 1n || (before.mode & 0o022n) !== 0n || before.size > 4096n || before.dev !== held.dev || before.ino !== held.ino) throw Error("core-unverified");
+      if (!before.isFile() || before.uid !== BigInt(process.getuid?.() ?? -1) || before.nlink !== 1n || (before.mode & 0o7000n) !== 0n || before.size > 4096n || before.dev !== held.dev || before.ino !== held.ino) throw Error("core-unverified");
       const bytes = readFileSync(fd), after = fstatSync(fd,{bigint:true}), named = lstatSync(held.path,{bigint:true});
       if (before.dev !== after.dev || before.ino !== after.ino || before.size !== after.size || before.mtimeNs !== after.mtimeNs ||
           named.dev !== before.dev || named.ino !== before.ino || named.uid !== before.uid || named.nlink !== 1n || bytes.toString("utf8") !== route.socket) throw Error("core-unverified");
       return bytes;
     } finally { closeSync(fd); }
   };
-  const lock = readLock(), identityFile = join(stateDir,"core.json"), identity = privateJsonBytes(identityFile,65536);
+  // Herdr creates core.json 0644 (0664 under a 002 umask). The verified 0700
+  // state directory keeps other users out, so require owner and one link only.
+  const lock = readLock(), identityFile = join(stateDir,"core.json"), identity = privateJsonBytes(identityFile,65536,true);
   const core = strictFleetJson(identity) as {id?:unknown};
   if (!core || core.id !== route.coreId) throw Error("core-unverified");
   const later = await ports.status() as {core?:{id?:unknown};pid?:unknown}, again = select(await ports.descriptors(pid));
   if (!later || later.core?.id !== route.coreId || later.pid !== pid || await ports.birth(pid) !== birth || again.path !== held.path || again.dev !== held.dev || again.ino !== held.ino ||
-      !readLock().equals(lock) || !privateJsonBytes(identityFile,65536).equals(identity)) throw Error("core-unverified");
+      !readLock().equals(lock) || !privateJsonBytes(identityFile,65536,true).equals(identity)) throw Error("core-unverified");
   return stateDir;
 }
 export function syncTerminalKeep(stateDir:string, address:string, createdAt:number, keep:boolean):void {
@@ -803,12 +805,13 @@ function privateDirectory(path:string):void {
   const st = lstatSync(path);
   if (!st.isDirectory() || st.isSymbolicLink() || st.uid !== process.getuid?.() || (st.mode & 0o7777) !== 0o700 || realpathSync(path) !== path) throw Error("unsafe-artifact");
 }
-function privateJsonBytes(path:string, maximum:number):Buffer {
+function privateJsonBytes(path:string, maximum:number, parentGuards = false):Buffer {
   privateDirectory(dirname(path));
   const fd = openSync(path,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
   try {
     const before = fstatSync(fd,{bigint:true});
-    if (!before.isFile() || before.uid !== BigInt(process.getuid?.() ?? -1) || before.nlink !== 1n || (before.mode & 0o7777n) !== 0o600n || before.size > BigInt(maximum)) throw Error("unsafe-private-file");
+    if (!before.isFile() || before.uid !== BigInt(process.getuid?.() ?? -1) || before.nlink !== 1n ||
+        (parentGuards ? (before.mode & 0o7000n) !== 0n : (before.mode & 0o7777n) !== 0o600n) || before.size > BigInt(maximum)) throw Error("unsafe-private-file");
     const bytes = readFileSync(fd), after = fstatSync(fd,{bigint:true}), named = lstatSync(path,{bigint:true});
     if (BigInt(bytes.length) !== before.size || before.dev !== after.dev || before.ino !== after.ino || before.size !== after.size || before.mtimeNs !== after.mtimeNs || before.ctimeNs !== after.ctimeNs ||
         named.dev !== before.dev || named.ino !== before.ino || named.nlink !== 1n || named.mode !== before.mode || named.uid !== before.uid) throw Error("unsafe-private-file");

@@ -408,6 +408,19 @@ test("launchd observations use the exact domain and detect additional spider job
   expect(producers.matchManagerInventory(expected,await producers.observeManagerInventory("darwin",501,expected,route,run(true),"/fixture"))).toBe(false);
 });
 
+test('reads only the top-level fields of real launchctl print output',async()=>{
+  const expected:DeployMachinePolicy['managers']=[{kind:'launchd',id:'com.spider.roam.hub',owner:501,route:{coreId:'core',socket:'/fixture/core.sock'}}];
+  const print=(top:string)=>`gui/501/${expected[0].id} = {\n\tactive count = 1\n\tpath = /fixture/job.plist\n\ttype = LaunchAgent\n${top}\n\tendpoints = {\n\t\t"com.spider.x" = {\n\t\t\tport = 0x1\n\t\t\tstate = active\n\t\t}\n\t}\n\tevent channels = {\n\t\t"com.apple.fsevents.matching" = {\n\t\t\tstate = active\n\t\t\tpath = /elsewhere\n\t\t}\n\t}\n}\n`;
+  const observe=(top:string)=>producers.observeManagerInventory('darwin',501,expected,expected[0].route,async argv=>{
+    const output=argv[1]==='list'?`PID\tStatus\tLabel\n12\t0\t${expected[0].id}\n`:argv[1]==='print-disabled'?'\tdisabled services = {\n\t}\n':print(top);
+    return {code:0,stdout:Buffer.from(output),stderr:Buffer.alloc(0)};
+  },'/fixture');
+  const seen=await observe('\tstate = running\n\tpid = 12');
+  expect(seen.units).toEqual([{id:expected[0].id,loaded:true,active:true,pid:12,fragment:'/fixture/job.plist',unitFileState:'loaded'}]);
+  await expect(observe('\tstate = running\n\tpid = 12\n\tstate = waiting')).rejects.toThrow('snapshot-managers');
+  await expect(observe('\tstate = running')).rejects.toThrow('snapshot-managers');
+});
+
 test('ignores malformed unrelated launchd rows without probing their definitions',async()=>{
   const expected:DeployMachinePolicy['managers']=[{kind:'launchd',id:'com.spider.roam.hub',owner:501,route:{coreId:'core',socket:'/fixture/core.sock'}}];
   const calls:string[][]=[];

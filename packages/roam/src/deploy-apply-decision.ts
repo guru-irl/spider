@@ -1,16 +1,17 @@
 import {PlanDecisionPending} from './deploy-ledger-intent';
 import {createHash} from 'node:crypto';
 import {lstatSync} from 'node:fs';
-import {dirname,join} from 'node:path';
+import {dirname,isAbsolute,join,resolve} from 'node:path';
 import {spawnSync} from 'node:child_process';
 import {controllingTerminal} from './deploy-approve';
 import {ownerOperation,readSpentRun,requireSavedOperator} from './deploy-owner';
-import {createCutDecision,encodePlanAnswer,fileCutDecisionPorts,parseCutRequest,type CutBinding} from './deploy-cut-decision';
+import {createCutDecision,encodePlanAnswer,fileCutDecisionPorts,openPlanDecision,parseCutRequest,type CutBinding} from './deploy-cut-decision';
 import type {RetainedCut} from './deploy-cut-approval';
 import {privateBytes,privateDirectory} from './fleet-observe';
 import {readFleetRecordAny,recordIO,type FleetRun} from './fleet-record';
 import {requireApplyState,type MigrationSpec,type MigrationState} from './fleet-migration';
 import {artifactPath,canonicalJson,type IO,type Site} from './deploy-wire';
+import {readRecoveryHold} from './deploy-recovery-hold';
 import {retainedEvidence} from './deploy-hub-evidence';
 import {readBound} from './deploy-ledger-receipts';
 import type {LedgerPlan} from './deploy-ledger-plan';
@@ -75,7 +76,16 @@ async function binding(state:MigrationState):Promise<CutBinding> {
     approval:cut.approval,sites:spec.machines,cohort:plan.cohort,release:cut.release,plan:plan.confirm,windowStart:cut.window.start,
     expires:cut.window.end,repeat:digest(repeat.pin),backup:digest(plan.backups),holds:0,firstApply:null,committed:null};
 }
-export async function approvePlan(root:string,run:string,io:IO):Promise<number> {
+export async function approvePlan(root:string,run:string,io:IO,planSha256?:string):Promise<number> {
+  if (planSha256!==undefined) {
+    try {
+      const files=await resolvePlan(root,run,'cli');
+      const decision=await openPlanDecision(files,Date.now);
+      check(decision.binding.plan===planSha256);
+      await decision.save('approve');
+      return 0;
+    } catch {io.err('Plan approval was not recorded.\n');return 1;}
+  }
   if (!controllingTerminal()) {io.err('An independent terminal is required.\n');return 1;}
   await requireSavedOperator(root,run);
   const screen=join(root,'roam/deploy/runs',run,'operator/dist/herdr/deploy-cut-screen.mjs');
@@ -83,11 +93,20 @@ export async function approvePlan(root:string,run:string,io:IO):Promise<number> 
   return result.status===0?0:1;
 }
 export async function resolveScreen(root:string,run:string):Promise<{request:string;answer:string;current():Promise<CutBinding>}> {
+  return resolvePlan(root,run,'screen');
+}
+async function resolvePlan(root:string,run:string,entry:'cli'|'screen') {
+  check(isAbsolute(root) && resolve(root)===root);
   const directory=join(root,'roam/deploy/runs',run);
-  await requireSavedOperator(root,run,'screen');
+  await requireSavedOperator(root,run,entry);
   check(await ownerOperation(root,run)==='migration');
-  const {request,answer}=decisionFiles(await current(directory));
-  return {request,answer,current:async()=>binding(await current(directory))};
+  const {request,answer,used}=decisionFiles(await current(directory));
+  return {request,answer,current:async()=>{
+    const state=await current(directory);
+    check(waitingForPlan(state) && !readRecoveryHold(state) && !lstatSync(used,{throwIfNoEntry:false}) &&
+      !lstatSync(join(directory,`apply-hold-${state.revision}.json`),{throwIfNoEntry:false}));
+    return binding(state);
+  }};
 }
 export function verifyAnswer(state:MigrationState,plan:string,request:Buffer,raw:Buffer,used:Buffer):void {
   requireApplyState(state);

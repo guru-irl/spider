@@ -1,6 +1,6 @@
 import {type SyncHelpers, validHelpers} from './deploy-sync-helpers';
 import { createHash, randomUUID } from "node:crypto";
-import { join } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import type { MachineId } from "@spider/db-core/roam/types";
 import type { Digest, FleetRun } from "./fleet-record";
 import { artifactPath, canonicalJson, strictFleetJson, type Artifact, type Site, type Stage } from "./deploy-wire";
@@ -121,6 +121,29 @@ export function encodePlanAnswer(request:Buffer,choice:"approve"|"decline"):Buff
   if (choice !== "approve" && choice !== "decline") throw Error("invalid-decision");
   return Buffer.from(canonicalJson({version:1,kind:"ledger-final-plan-answer",challenge:parsed.challenge,
     revision:parsed.binding.revision,requestSha256:hash(request),choice}));
+}
+export type PlanDecisionFiles = {request:string;answer:string;current():CutBinding|Promise<CutBinding>};
+/** Both entry points verify the same request before presenting it and immediately before publishing an answer. */
+export async function openPlanDecision(files:PlanDecisionFiles,now:()=>number):Promise<{
+  binding:CutBinding;
+  save(choice:"approve"|"decline",closed?:()=>boolean):Promise<boolean>;
+}> {
+  if (!isAbsolute(files.request) || resolve(files.request) !== files.request ||
+      !isAbsolute(files.answer) || resolve(files.answer) !== files.answer ||
+      dirname(files.request) !== dirname(files.answer) || files.request === files.answer) throw Error("invalid-input");
+  const request = privateBytes(files.request,CUT_REQUEST_LIMIT), {binding} = parseCutRequest(request);
+  const verify = async () => {
+    const current = await files.current(), at = now();
+    if (!privateBytes(files.request,CUT_REQUEST_LIMIT).equals(request) || canonicalJson(current) !== canonicalJson(binding) ||
+        !Number.isSafeInteger(at) || at < current.windowStart || at >= current.expires) throw Error("stale-decision");
+  };
+  await verify();
+  return {binding, async save(choice:"approve"|"decline",closed?:()=>boolean) {
+    await verify();
+    if (closed?.()) return false;
+    publishEvidence(files.answer,encodePlanAnswer(request,choice));
+    return true;
+  }};
 }
 function requireCurrent(run:FleetRun,plan:Digest,current:CutBinding,now:number):void {
   if (!binding(current) || !uint(now) || !digest(plan) || run.spec.schema !== 15 || current.run !== run.spec.run || current.revision !== run.revision ||

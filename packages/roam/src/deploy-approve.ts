@@ -40,6 +40,16 @@ export type DecisionScope = {archivePrefix:string;releaseSha256:string;operation
 export type DecisionUse = {session:string;number:number;revision:number;answerSeq:number};
 export type MigrationApprovalBinding = {approval:Approval;release:string;operation:"trial"|"migration";scope:string;context:string;
   environment:"isolated"|"live";window:{start:number;end:number};mode:"trial"|"apply";used:boolean};
+// Keep the launch record unchanged: the approval source belongs with the decision in the attempt binding.
+function approvalBinding(bytes:Buffer) {
+  const binding = strictFleetJson(bytes) as {version:unknown;approval:unknown;releaseSha256:unknown;operation:unknown;cohort:unknown;
+    migration:unknown;decision:unknown;approvedBy?:unknown};
+  const keys = ["approval","cohort","decision","migration","operation","releaseSha256","version"];
+  if (binding?.approvedBy === "agent" && binding.decision === null) keys.push("approvedBy");
+  if (!binding || binding.version !== 1 || Object.keys(binding).sort().join() !== keys.sort().join())
+    throw Error("approval-scope-mismatch");
+  return binding;
+}
 export async function withMigrationApproval<T>(root:string,approval:Approval,work:(binding:MigrationApprovalBinding)=>Promise<T>):Promise<T> {
   const base = join(root,"roam","deploy");
   if (!isMachineId(approval.attempt)) throw Error("approval-invalid");
@@ -47,9 +57,8 @@ export async function withMigrationApproval<T>(root:string,approval:Approval,wor
     const saved = await readApproval(root,approval.archiveSha256);
     if (canonicalJson(saved) !== canonicalJson(approval)) throw Error("approval-changed");
     const file = join(base,"approval-bindings",`${approval.attempt}.json`), bytes = privateBytes(file,1048576);
-    const binding = strictFleetJson(bytes) as {version:unknown;approval:unknown;releaseSha256:unknown;operation:unknown;cohort:unknown;migration:unknown;decision:unknown};
-    if (!binding || Object.keys(binding).sort().join() !== "approval,cohort,decision,migration,operation,releaseSha256,version" || binding.version !== 1 ||
-        !bytes.equals(Buffer.from(canonicalJson(binding))) || canonicalJson(binding.approval) !== canonicalJson(approval) ||
+    const binding = approvalBinding(bytes);
+    if (!bytes.equals(Buffer.from(canonicalJson(binding))) || canonicalJson(binding.approval) !== canonicalJson(approval) ||
         typeof binding.releaseSha256 !== "string" || !/^[a-f0-9]{64}$/.test(binding.releaseSha256) ||
         (binding.operation !== "trial" && binding.operation !== "migration") || !Array.isArray(binding.cohort)) throw Error("approval-scope-mismatch");
     const migration = migrationScope(binding.operation,binding.migration as MigrationApproval);
@@ -126,7 +135,7 @@ export function readDeployDecision(db:Pick<Db,"prepare">,session:string,id:strin
 
 export type ApprovalInput = {archiveSha256:string;releaseSha256:string;manifestSha256:string;platformsSha256:string;
   hub:string;peers:readonly {uuid:string;core:string}[];controller:string;cohort:readonly string[];operation:DeployOperation;
-  enrollment?:EnrolledScope["enrollment"];migration?:MigrationApproval;decision?:DecisionUse & {project:string}};
+  enrollment?:EnrolledScope["enrollment"];migration?:MigrationApproval;decision?:DecisionUse & {project:string};approvedBy?:"agent"};
 export type ApprovalFleetRecord = {v:2;spec:CompatibleSpec;outcome:FleetRun["outcome"]} | {v:3;spec:MigrationSpec;outcome:MigrationState["outcome"]};
 export type ReadFleetRecordAny = (directory:string)=>Promise<ApprovalFleetRecord>;
 const approvalRecord:ReadFleetRecordAny=async directory=>{
@@ -143,6 +152,7 @@ export async function saveDeployApproval(root:string,input:ApprovalInput,attempt
       new Set(input.peers.map(p=>p.uuid)).size !== input.peers.length) throw Error("approval-invalid");
   const migration = migrationScope(input.operation,input.migration);
   decisionApprovalText({archivePrefix:input.archiveSha256.slice(0,12),releaseSha256:input.releaseSha256,operation:input.operation,cohort:input.cohort,migration:input.migration});
+  if (input.approvedBy !== undefined && (input.approvedBy !== "agent" || input.decision)) throw Error("approval-invalid");
   if (input.decision && (!isSessionId(input.decision.session) || !Number.isSafeInteger(input.decision.number) || input.decision.number < 1 ||
       !Number.isSafeInteger(input.decision.revision) || input.decision.revision < 1 || !Number.isSafeInteger(input.decision.answerSeq) || input.decision.answerSeq < 1 ||
       typeof input.decision.project !== "string" || !input.decision.project || input.decision.project.length > 4096 || /[\u0000-\u001f\u007f]/.test(input.decision.project))) throw Error("decision-invalid");
@@ -161,7 +171,8 @@ export async function saveDeployApproval(root:string,input:ApprovalInput,attempt
     }
     const approval:Approval = {version:1,attempt:id,archiveSha256:input.archiveSha256,manifestSha256:input.manifestSha256,
       platformsSha256:input.platformsSha256,hub:input.hub,peers:input.peers.map(p=>({...p})),controller:input.controller};
-    const scope = {version:1,approval,releaseSha256:input.releaseSha256,operation:input.operation,cohort:[...input.cohort].sort(),migration,decision:input.decision ?? null};
+    const scope = {version:1,approval,releaseSha256:input.releaseSha256,operation:input.operation,cohort:[...input.cohort].sort(),migration,decision:input.decision ?? null,
+      ...(input.approvedBy ? {approvedBy:input.approvedBy} : {})};
     if (input.enrollment) {
       const file = join(base,"approval-bindings",`${id}.enrollment.json`);
       publishEvidence(file,Buffer.from(canonicalJson({approval,enrollment:input.enrollment})));
@@ -394,9 +405,8 @@ export async function useDeployApproval<T>(root:string,approval:Approval,release
     const saved = await readApproval(root,approval.archiveSha256);
     if (canonicalJson(saved) !== canonicalJson(approval)) throw Error("approval-changed");
     const bytes = privateBytes(join(base,"approval-bindings",`${approval.attempt}.json`),1048576);
-    const binding = strictFleetJson(bytes) as {version:unknown;approval:unknown;releaseSha256:unknown;operation:unknown;cohort:unknown;migration:unknown;decision:unknown};
-    if (!binding || Object.keys(binding).sort().join() !== "approval,cohort,decision,migration,operation,releaseSha256,version" || binding.version !== 1 ||
-        canonicalJson(binding.approval) !== canonicalJson(approval) || binding.releaseSha256 !== release.releaseSha256 ||
+    const binding = approvalBinding(bytes);
+    if (canonicalJson(binding.approval) !== canonicalJson(approval) || binding.releaseSha256 !== release.releaseSha256 ||
         release.archiveSha256 !== approval.archiveSha256 || binding.operation !== operation || canonicalJson(binding.migration) !== canonicalJson(allowed) ||
         canonicalJson(binding.cohort) !== canonicalJson([...cohort].sort())) throw Error("approval-scope-mismatch");
     decisionApprovalText({archivePrefix:approval.archiveSha256.slice(0,12),releaseSha256:release.releaseSha256,operation,cohort,migration});
@@ -469,8 +479,14 @@ export type ApprovalPorts = {
   readFleetRecordAny?:ReadFleetRecordAny;
 };
 
+export type ApprovalOptions = {migration?:MigrationApproval} & (
+  {decision?:string;agent?:never} | {decision?:never;agent:{controller:string;archiveCode:string}}
+);
+function piSession():string|undefined {
+  return process.env.PI_SPIDER_TOP_SESSION_ID || process.env.PI_SPIDER_SESSION_ID || process.env.PI_SESSION_ID;
+}
 async function decisionFromStore(_root:string,id:string,scope:DecisionScope):Promise<DecisionUse & {project:string}> {
-  const session = process.env.PI_SPIDER_TOP_SESSION_ID || process.env.PI_SPIDER_SESSION_ID || process.env.PI_SESSION_ID;
+  const session = piSession();
   if (!isSessionId(session)) throw Error("decision-session-unavailable");
   const project = resolveDecisionProject(process.cwd(),session);
   if (project.catalogUnavailable) throw Error("decision-unavailable");
@@ -519,8 +535,9 @@ async function interactiveApproval(candidate:ReleaseCandidate,scope:EnrolledScop
 }
 
 export async function approveRelease(tgz:string,root:string,io:IO = {out:text=>process.stdout.write(text),err:text=>process.stderr.write(text)},
-  options:{decision?:string;migration?:MigrationApproval;ports?:ApprovalPorts} = {}):Promise<Approval> {
+  options:ApprovalOptions & {ports?:ApprovalPorts} = {}):Promise<Approval> {
   if (!isAbsolute(tgz) || resolve(tgz) !== tgz || !isAbsolute(root) || resolve(root) !== root) throw Error("approval-invalid");
+  if (options.agent && options.decision !== undefined) throw Error("approval-invalid");
   const ports = options.ports ?? {}, candidate = ports.candidate ?? readReleaseCandidate;
   const enrollment = ports.enrollment ?? (async (path:string)=>(await import("./deploy-cli")).enrolledScope(path));
   const first = await candidate(tgz,root), scope = await enrollment(root);
@@ -529,7 +546,13 @@ export async function approveRelease(tgz:string,root:string,io:IO = {out:text=>p
   const migration=options.migration, file=migration && scopeFile(root,migration);
   const retire=migration && file && lstatSync(file,{throwIfNoEntry:false}) ? retirementCounts(checkedScope(privateBytes(file,1048576),migration)) : undefined;
   let controller:string,decision:(DecisionUse & {project:string})|undefined;
-  if (options.decision !== undefined) {
+  if (retire && options.decision === undefined) io.out(`${retirementText(retire).trim()}\n`);
+  if (options.agent) {
+    const session = piSession();
+    controller = options.agent.controller;
+    if (!isSessionId(controller) || (session && controller !== session) || options.agent.archiveCode !== first.release.archiveSha256.slice(0,12))
+      throw Error("approval-cancelled");
+  } else if (options.decision !== undefined) {
     const requested:DecisionScope = {archivePrefix:first.release.archiveSha256.slice(0,12),releaseSha256:first.release.releaseSha256,
       operation,cohort:scope.cohort,migration:options.migration,...(retire?{retire}:{})};
     try {decision = await (ports.decision ?? decisionFromStore)(root,options.decision,requested);}
@@ -540,7 +563,6 @@ export async function approveRelease(tgz:string,root:string,io:IO = {out:text=>p
     }
     controller = decision.session;
   } else {
-    if (retire) io.out(`${retirementText(retire).trim()}\n`);
     const chosen = await (ports.interactive ?? interactiveApproval)(first,scope,io,options.migration);
     if (chosen.operation !== operation) throw Error("approval-scope-mismatch");
     controller = chosen.controller;
@@ -549,7 +571,8 @@ export async function approveRelease(tgz:string,root:string,io:IO = {out:text=>p
   if (canonicalJson(first) !== canonicalJson(second) || canonicalJson(scope) !== canonicalJson(current)) throw Error("approval-scope-changed");
   const {release,manifestSha256,platformsSha256} = first;
   return saveDeployApproval(root,{archiveSha256:release.archiveSha256,releaseSha256:release.releaseSha256,manifestSha256,platformsSha256,
-    hub:scope.hub,peers:scope.peers,cohort:scope.cohort,enrollment:scope.enrollment,controller,operation,migration:options.migration,decision},randomUUID,
+    hub:scope.hub,peers:scope.peers,cohort:scope.cohort,enrollment:scope.enrollment,controller,operation,migration:options.migration,decision,
+    approvedBy:options.agent ? "agent" : undefined},randomUUID,
     {readFleetRecordAny:ports.readFleetRecordAny});
 }
 export async function cacheDeployInputs(tgz:string,root:string,approval:Approval,reader:typeof readPlatforms = readPlatforms,operation:DeployOperation='compatible'):Promise<string> {

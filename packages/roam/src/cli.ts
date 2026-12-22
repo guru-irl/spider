@@ -74,8 +74,9 @@ const HELP = `Usage: spider <command>
   spider roam maintenance pause|resume --run <uuid> --record <file>
   spider roam maintenance status --run <uuid>
   spider roam deploy-policy draft --machine <id> --out <absolute path> [--restarter-unit <name>]...
-  spider roam deploy --approve <tarball> [--decision D<number>]
-    [--migration ledger-v15 --mode trial|apply <migration scope flags>]
+  spider roam deploy --approve <tarball> [--decision D<number> | --controller <session-uuid> --archive-code <first-12-sha256-hex>]
+    [--migration ledger-v15 --mode trial|apply --scope <absolute path> <migration scope flags>]
+  spider roam deploy --approve-plan <uuid> [--plan-sha256 <digest>] (use the saved CLI)
   spider roam deploy --release <tarball> [--migration ledger-v15 [--trial] <migration scope flags>]
   spider roam deploy --status <uuid> | --resume <uuid>
     Migration scope flags: --scope-sha256 <digest> --context-sha256 <digest>

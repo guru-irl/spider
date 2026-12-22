@@ -20,7 +20,7 @@ import { settle, type SettleContext } from "./deploy-action";
 import type { DeployRoute } from "./deploy-route";
 import { readApproval, readRelease, type Approval, type Release } from "./deploy-release";
 import { observedScope, type EnrolledMachine } from "./deploy-compose";
-import { retainedRunCut, approveRelease, saveCutInput, cacheDeployInputs, requireMigrationWindow, useDeployApproval, type DeployOperation, type MigrationApproval } from "./deploy-approve";
+import { retainedRunCut, approveRelease, saveCutInput, cacheDeployInputs, requireMigrationWindow, useDeployApproval, type ApprovalOptions, type DeployOperation, type MigrationApproval } from "./deploy-approve";
 import { serviceHold, brokerHold, canonicalJson, encodeRequest, parseRequest, strictFleetJson, type IO, type Request } from "./deploy-wire";
 
 export type EnrolledScope = {hub:string;peers:readonly {uuid:string;core:string}[];cohort:readonly string[]; enrollment?:readonly EnrolledMachine[]};
@@ -38,7 +38,7 @@ export type DeployPorts = {
   launchDeploy?:typeof launchDeploy;
   migrationAvailable?:()=>boolean;
   driverAvailable?:()=>boolean;
-  approveRelease?:(tgz:string,root:string,io:IO,options:{decision?:string;migration?:MigrationApproval})=>Promise<Approval>;
+  approveRelease?:(tgz:string,root:string,io:IO,options:ApprovalOptions)=>Promise<Approval>;
   cacheInputs?:typeof cacheDeployInputs;
 };
 
@@ -172,19 +172,25 @@ function startArgs(args:readonly string[]):{file:string;operation:DeployOperatio
   const trial = values.has("--trial"), migration = migrationArgs(values,trial ? "trial" : "apply");
   return migration ? {file:args[1],operation:trial ? "trial" : "migration",migration} : null;
 }
-function approvalArgs(args:readonly string[]):{file:string;decision?:string;scope?:string;migration?:MigrationApproval}|null {
+function approvalArgs(args:readonly string[]):({file:string;scope?:string} & ApprovalOptions)|null {
   if (args[0] !== "--approve" || !args[1] || !isAbsolute(args[1]) || resolve(args[1]) !== args[1]) return null;
-  const values = flagValues(args.slice(2),[...migrationKeys,"--mode","--scope","--decision"],false);
+  const methods = ["--decision","--controller","--archive-code"];
+  const values = flagValues(args.slice(2),[...migrationKeys,"--mode","--scope",...methods],false);
   if (!values) return null;
   const decision = values.get("--decision");
   if (decision && (!/^D[1-9][0-9]*$/.test(decision) || !Number.isSafeInteger(Number(decision.slice(1))))) return null;
-  if (!values.has("--migration")) return [...values.keys()].every(key=>key === "--decision") ? {file:args[1],decision} : null;
+  const controller = values.get("--controller"), archiveCode = values.get("--archive-code");
+  if (!!controller !== !!archiveCode || (controller && decision)) return null;
+  const method:ApprovalOptions = controller && archiveCode ? {agent:{controller,archiveCode}} : {decision};
+  if (!values.has("--migration")) {
+    return [...values.keys()].every(key=>methods.includes(key)) ? {file:args[1],...method} : null;
+  }
   const scope = values.get("--scope");
   if (!scope || !isAbsolute(scope) || resolve(scope) !== scope) return null;
   const mode = values.get("--mode");
   if (mode !== "trial" && mode !== "apply") return null;
   const migration = migrationArgs(values,mode);
-  return migration ? {file:args[1],decision,scope,migration} : null;
+  return migration ? {file:args[1],...method,scope,migration} : null;
 }
 function peersEqual(a:EnrolledScope["peers"],b:EnrolledScope["peers"]):boolean {
   const sort = (v:EnrolledScope["peers"]) => [...v].sort((x,y)=>x.uuid.localeCompare(y.uuid));
@@ -247,7 +253,11 @@ export async function runDeploy(root:string,args:readonly string[],io:IO,ports:D
     }
     return runSelectRetire({root,protectFile,outDir,disposablePrefixes},io);
   }
-  if (args.length===2 && args[0]==='--approve-plan' && isMachineId(args[1])) return approvePlan(root,args[1],io);
+  if (args[0]==='--approve-plan' && isMachineId(args[1])) {
+    const flags=flagValues(args.slice(2),['--plan-sha256'],false);
+    if (!flags) {io.err('Invalid deploy arguments.\n');return 2;}
+    return approvePlan(root,args[1],io,flags.get('--plan-sha256'));
+  }
   if (args.length === 2 && args[0] === "--status" && isMachineId(args[1])) {
     const id = args[1], dir = join(root,"roam","deploy","runs",id);
     let hasFleet:boolean;
@@ -327,9 +337,9 @@ export async function runDeploy(root:string,args:readonly string[],io:IO,ports:D
     const request = approvalArgs(args);
     if (!request) {io.err("Invalid deploy arguments.\n"); return 2;}
     try {
-      if (request.migration && request.scope) saveCutInput(root,request.scope,request.migration);
-      const approval = await (ports.approveRelease ?? approveRelease)(request.file,root,io,
-        {decision:request.decision,...(request.migration ? {migration:request.migration} : {})});
+      const {file,scope,...options} = request;
+      if (options.migration && scope) saveCutInput(root,scope,options.migration);
+      const approval = await (ports.approveRelease ?? approveRelease)(file,root,io,options);
       io.out(`${JSON.stringify({outcome:"approved",archiveSha256:approval.archiveSha256,attempt:approval.attempt})}\n`);
       return 0;
     } catch (error) {io.err(error instanceof Error && error.message==='new-trial-required'?'A new trial is required for this scope.\n':'Approval refused.\n');return 1;}

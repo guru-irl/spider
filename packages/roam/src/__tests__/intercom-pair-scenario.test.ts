@@ -1,7 +1,8 @@
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import Database from "better-sqlite3";
 import { readFileSync, writeFileSync } from "node:fs";
 import { createProductionIntercomEnrollmentPorts } from "../intercom-production";
-import { basename, join } from "node:path";
+import { join } from "node:path";
 import { createIntercomRegistry } from "../intercom-registry";
 import { provisionIntercomEnrollment, revokeIntercomPair } from "../intercom-enrollment";
 import { scenario, cleanupPairScenarios, pairScenarioOwnsPath } from "./intercom-pair-fixture";
@@ -23,26 +24,34 @@ vi.mock("node:fs/promises", async importOriginal => {
 
 vi.mock("node:fs", async importOriginal => {
   const fs = await importOriginal<typeof import("node:fs")>();
-  const fixtureRegistryDirs = new Set<number>();
+  const fixtureFiles = new Set<number>();
   return {
     ...fs,
     openSync(...args: Parameters<typeof fs.openSync>) {
       const fd = fs.openSync(...args);
       const [file] = args;
-      if (typeof file === "string" && basename(file) === "enrollments" && pairScenarioOwnsPath(file)) {
-        fixtureRegistryDirs.add(fd);
-      }
+      if (typeof file === "string" && pairScenarioOwnsPath(file)) fixtureFiles.add(fd);
       return fd;
     },
     fsyncSync(fd: number) {
-      // The registry syncs this directory again after publishing the JSON.
-      if (!fixtureRegistryDirs.has(fd)) fs.fsyncSync(fd);
+      if (!fixtureFiles.has(fd)) fs.fsyncSync(fd);
     },
     closeSync(fd: number) {
-      fixtureRegistryDirs.delete(fd);
+      fixtureFiles.delete(fd);
       fs.closeSync(fd);
     },
   };
+});
+
+// The journal reopens its database for each operation. Keep real commits, but
+// these scenarios never restart a peer or test recovery after power loss.
+beforeEach(({ onTestFinished }) => {
+  const pragma = Database.prototype.pragma;
+  const spy = vi.spyOn(Database.prototype, "pragma").mockImplementation(function (this: Database.Database, source, options) {
+    if (pairScenarioOwnsPath(this.name) && /^synchronous\s*=/.test(source)) source = "synchronous = OFF";
+    return pragma.call(this, source, options);
+  });
+  onTestFinished(() => { spy.mockRestore(); });
 });
 
 const B = "00000000-0000-4000-8000-000000000003";

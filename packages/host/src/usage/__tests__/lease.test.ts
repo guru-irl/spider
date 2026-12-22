@@ -75,14 +75,21 @@ it("one owner wins across processes", async () => {
   const contender = (owner: string) => child(`
     const db = openUsageLedger(${JSON.stringify(file)});
     process.stdin.once('data', () => {
-      console.log(String(!!acquireUsageLease(db, 'counter', '${owner}', 1000, 100)));
+      let won;
+      try { won = String(!!acquireUsageLease(db, 'counter', '${owner}', 1000, 100)); }
+      catch (error) { if (error?.code !== 'lease-busy') throw error; won = 'busy'; }
+      console.log(won);
       setInterval(() => {}, 1000);
     });
     console.log('ready');`, "pipe");
   const contenders = [contender("a"), contender("b")];
   expect(await Promise.all(contenders.map(c => c.line()))).toEqual(["ready", "ready"]);
   for (const c of contenders) c.proc.stdin!.end("go");
-  expect((await Promise.all(contenders.map(c => c.line()))).sort()).toEqual(["false", "true"]);
+  // The loser either sees the live lease (false) or hits the short busy
+  // timeout (lease-busy); exactly one contender must win.
+  const results = (await Promise.all(contenders.map(c => c.line()))).sort();
+  expect(results.filter(x => x === "true")).toHaveLength(1);
+  expect([["false", "true"], ["busy", "true"]]).toContainEqual(results);
 });
 it("atomic snapshot save fences expired tokens, including identical owner names (C1)", () => {
   const { ledger } = store();

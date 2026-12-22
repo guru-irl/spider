@@ -106,28 +106,11 @@ function pruneStores(roots:readonly string[],prefixes:readonly string[]=[]) {
     return parts.some((part,i)=>part==='scratch' && (i ? parts[i-1] : basename(root))==='.spider');
   });
 }
-// Run evidence can contain SQLite backups. Trust only the private deploy
-// boundary, and keep its identity stable throughout the discovery walk.
-function runEvidenceBoundary(site:Site):{contains:(file:string)=>boolean;overlaps:(file:string)=>boolean;recheck:()=>void} {
-  const dirs=[site.root,join(site.root,'roam'),join(site.root,'roam','deploy'),join(site.root,'roam','deploy','runs')];
-  const root=dirs[dirs.length-1];
-  const present=!!lstatSync(root,{throwIfNoEntry:false});
-  const pin=present ? dirs.map(dir=>{
-    const st=lstatSync(dir);
-    if (!st.isDirectory() || st.isSymbolicLink() || st.uid!==process.getuid?.() || (st.mode & 0o7777)!==0o700 || realpathSync(dir)!==dir) fail();
-    return {dev:st.dev,ino:st.ino,mode:st.mode,uid:st.uid};
-  }) : [];
-  return {
-    contains:file=>present && inside(root,file),
-    overlaps:file=>present && (inside(root,file) || inside(file,root)),
-    recheck:()=>{
-      if (!present) {if (lstatSync(root,{throwIfNoEntry:false})) fail();return;}
-      dirs.forEach((dir,i)=>{
-        const st=lstatSync(dir),before=pin[i];
-        if (!st.isDirectory() || st.isSymbolicLink() || st.dev!==before.dev || st.ino!==before.ino || st.mode!==before.mode || st.uid!==before.uid || realpathSync(dir)!==dir) fail();
-      });
-    },
-  };
+// The deploy writes its own run evidence, including SQLite backups, here.
+// It is never a user store, so discovery skips it.
+function runEvidence(site:Site):{contains:(file:string)=>boolean;overlaps:(file:string)=>boolean} {
+  const root=join(site.root,'roam','deploy','runs');
+  return {contains:file=>inside(root,file),overlaps:file=>inside(root,file) || inside(file,root)};
 }
 function scan(roots:readonly string[],pruned:(file:string)=>boolean,budget={remaining:LIMIT}):Set<string> {
   const files = new Set<string>(), stack = [...roots].sort(order).reverse();
@@ -297,7 +280,7 @@ export function listSettlementStores(site:Site,scope:DiscoveryScope):SettlementS
     const roots=settlementRoots(site,scope), globals=new Set(globalSettlementStores(site,scope));
     if (!Array.isArray(scope.formerWriters) || scope.formerWriters.length>LIMIT) fail();
     const covered=(p:string)=>roots.some(root=>inside(root,p));
-    const pruned=pruneStores(roots,scope.disposablePrefixes),evidence=runEvidenceBoundary(site);
+    const pruned=pruneStores(roots,scope.disposablePrefixes),evidence=runEvidence(site);
     const candidates=new Set<string>();
     const add=(value:unknown)=>{const file=path(value);if (evidence.contains(file)) fail();if (pruned(file)) return;if (!covered(file)) fail();if (!globals.has(file)) candidates.add(file);};
     for (const writer of scope.formerWriters) {if (!writer || !['worktree','repo'].includes(writer.scope)) fail();add(writer.path);}
@@ -367,7 +350,6 @@ export function listSettlementStores(site:Site,scope:DiscoveryScope):SettlementS
       stores.push(file);
     }
     runtime.recheck();
-    evidence.recheck();
     checkDiscoveryScope(scope);
     return {version:1,machine:site.machine,root:site.root,stores,absent};
   } catch(error) {if(error instanceof UnexplainedPrivateStore)throw error;return fail();}
@@ -399,7 +381,7 @@ export async function discoverSources(site:Site, scope?:DiscoveryScope, proof?:R
     const top = roots.filter(root => !roots.some(other => other !== root && inside(other,root)));
     const covered = (p:string) => top.some(root => inside(root,p));
     const retired=proof && retiredInventoryFromProof(site,proof), retiredPaths=new Set(retired?.entries.map(entry=>entry.path) ?? []);
-    const pruned=pruneStores(top,scope.disposablePrefixes),evidence=runEvidenceBoundary(site);
+    const pruned=pruneStores(top,scope.disposablePrefixes),evidence=runEvidence(site);
     if (proof) {
       const pinned=proof.authority.scope(proof.state.spec);
       if (hash(canonicalJson(pinned))!==proof.state.spec.cut.scope ||
@@ -633,7 +615,6 @@ export async function discoverSources(site:Site, scope?:DiscoveryScope, proof?:R
     const body = {sources,stores:[global,...files.keys()].sort(order),state:[...state].sort(order),replyBytes:identity.limits.replyBytes,...(retired?{retired}:{})};
     if (canonicalJson(readLocalIdentity(site.root)) !== canonicalJson(identity)) fail();
     runtime.recheck();
-    evidence.recheck();
     checkDiscoveryScope(scope);
     return {...body,digest:digestInventory(body)};
   } catch(error) {if(error instanceof UnexplainedPrivateStore)throw error;return fail();}

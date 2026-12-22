@@ -644,7 +644,8 @@ it('provisions the shared helper with the installed policy, not a bundled native
     changesSha256:empty,receiptsSha256:empty,originsSha256:empty,historySha256:expect.stringMatching(/^[0-9a-f]{64}$/),
     cursorsSha256:createHash('sha256').update(JSON.stringify(cursors)).digest('hex'),
   }}]);
-  const status=()=>readPinnedStatuses(local,[store],[{machine:PEER,startedAt:100,finishedAt:120,code:0,reason:'complete'}]);
+  const window={machine:PEER,startedAt:100,finishedAt:120,code:0,reason:'complete',common:['global']};
+  const status=()=>readPinnedStatuses(local,[store],[window]);
   expect(status()).toEqual([{machine:PEER,lastSyncAt:115,connected:true,backlog:0,observedAt:expect.any(Number)}]);
   expect(readFileSync(store)).toEqual(before);
   const change=(sql:string,...values:unknown[])=>{const copy=new Database(store);try{copy.prepare(sql).run(...values);}finally{copy.close();}};
@@ -668,6 +669,11 @@ it('provisions the shared helper with the installed policy, not a bundled native
   } finally {operations.close();}
   change('INSERT INTO roam_changes VALUES (?)',1);
   expect(status()[0].backlog).toBe(1);
+  const repo=join(root,'repo.db');writeFileSync(repo,before,{mode:0o600});
+  const repoDb=new Database(repo);
+  try {repoDb.exec(`UPDATE roam_meta SET store_key='repo:main',stream_id='${PEER2}'; DELETE FROM roam_cursors; INSERT INTO roam_changes VALUES (3)`);}
+  finally {repoDb.close();}
+  expect(readPinnedStatuses(local,[store,repo],[window])[0].backlog).toBe(1);
   for(const row of [{...cached,observedAt:90},{...cached,connected:false},{...cached,lastSyncAt:130},{...cached,cursors:[]},
     {...cached,cursors:[...cached.cursors,...cached.cursors]},{...cached,cursors:[{...cached.cursors[0],through:2}]}]){
     change("UPDATE roam_cursors SET peer_stream=? WHERE peer_machine='' AND peer_stream LIKE 'spider-local:sync-peer:%'",localValue(row));

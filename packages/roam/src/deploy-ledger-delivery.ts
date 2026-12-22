@@ -20,6 +20,7 @@ import { requireMigrationQuiet, type CensusResult } from "./deploy-roster";
 export type SyncRow = {machine:string;startedAt:number;finishedAt:number;code:number;reason:string};
 export type StreamSample = {version:1;machine:MachineId;inventory:Digest;capturedAt:number;unassigned:readonly string[];stores:readonly {digests:StreamDigests;key:string;stream:string;head:number;changes:Record<string,unknown>[];receipts:Record<string,unknown>[];cursors:readonly {sender:MachineId;stream:string;through:number}[]}[]};
 export type DeliverySite = {machine:MachineId;core:string;old:Digest;inventory:Pin;inventoryDigest:Digest;backup:Pin;backupObservation:Pin;ageLimitMs:number;common:readonly string[]};
+export type StatusWindow = SyncRow & Pick<DeliverySite,'common'>;
 export type DeliveryContext = {hub:MachineId;scope:Digest;backupA:Ref;sites:readonly DeliverySite[];configured:readonly {machine:MachineId;core:string}[];pending:{map:number;launch:number;operation:number;move:number};grant:{helper:Digest;peers:readonly MachineId[];exclusive:boolean}};
 export type ExitProof = {drained:boolean;revoked:boolean;hubGone:boolean;peersGone:readonly MachineId[]};
 export type SyncStatus = {machine:MachineId;connected:boolean;lastSyncAt:number;observedAt:number;backlog:number|null};
@@ -331,12 +332,13 @@ async function privateCopies<T>(site:Site,inventory:Inventory,at:At,cold:Cold,re
       return value;
     } finally { rmSync(temp,{recursive:true}); }
 }
-export async function observeStatuses(site:Site,inventory:Inventory,at:At,cold:Cold,windows:readonly SyncRow[],peers:readonly string[],
-  read:(copies:readonly string[],windows:readonly SyncRow[])=>SyncStatus[]):Promise<SyncStatus[]>{
-  const checked=parseWindows(windows,peers),input=parseInventory(inventory,site.machine,at.run);
+export async function observeStatuses(site:Site,inventory:Inventory,at:At,cold:Cold,windows:readonly SyncRow[],peers:readonly Pick<DeliverySite,'machine'|'common'>[],
+  read:(copies:readonly string[],windows:readonly StatusWindow[])=>SyncStatus[]):Promise<SyncStatus[]>{
+  const machines=peers.map(p=>p.machine),checked=parseWindows(windows,machines),input=parseInventory(inventory,site.machine,at.run);
   hold(site.role==='hub' && peers.length>0);
-  const rows=await privateCopies(site,input,at,cold,files=>read(files,checked));
-  hold(sameSet(rows.map(r=>r.machine),peers));
+  const scoped=checked.map(w=>({...w,common:peers.find(p=>p.machine===w.machine)!.common}));
+  const rows=await privateCopies(site,input,at,cold,files=>read(files,scoped));
+  hold(sameSet(rows.map(r=>r.machine),machines));
   for(const w of checked){
     const row=rows.find(r=>r.machine===w.machine);
     hold(row && row.connected===true && natural(row.backlog) && natural(row.lastSyncAt) && row.lastSyncAt>=w.startedAt &&

@@ -163,7 +163,7 @@ describe("cold stream observation",() => {
     const observe=(origin:typeof at)=>observeStreams(site,inventory,origin,f.ports.cold,files=>files.map(file=>readV14Stream(file,hub)));
     const windows=[{machine:one,startedAt:1,finishedAt:4,code:0,reason:'done'}];
     const status={machine:one,connected:true,lastSyncAt:3,observedAt:5,backlog:0};
-    const statuses=()=>observeStatuses(site,inventory,at,f.ports.cold,windows,[one],copies=>{
+    const statuses=()=>observeStatuses(site,inventory,at,f.ports.cold,windows,[{machine:one,common:["global"]}],copies=>{
       expect(copies[0]).not.toBe(file);
       expect(readFileSync(copies[0])).toEqual(original);
       return [status];

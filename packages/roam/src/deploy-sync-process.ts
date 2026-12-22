@@ -1,5 +1,5 @@
 import type {V14Readiness} from './deploy-v14-streams';
-import type {SyncRow,SyncStatus} from './deploy-ledger-delivery';
+import type {StatusWindow,SyncStatus} from './deploy-ledger-delivery';
 import type {MigrationState,Pin} from './fleet-migration';
 import { spawnSync } from "node:child_process";
 import {artifactPath,type Site} from './deploy-wire';
@@ -48,7 +48,7 @@ const reader = `
 
 export type CohortEvidence={root:string;catalog:string;journal:string;configSha256:string};
 type Pair={before:string;after:string};
-type Task={kind:'health';root:string;hub:string}|{kind:'changes';pairs:readonly Pair[]}|{kind:'readiness';copies:readonly string[];journal:string}|{kind:'statuses';copies:readonly string[];windows:readonly SyncRow[]}|{kind:'streams';copies:readonly string[]}|{kind:'handler';journal:string}|
+type Task={kind:'health';root:string;hub:string}|{kind:'changes';pairs:readonly Pair[]}|{kind:'readiness';copies:readonly string[];journal:string}|{kind:'statuses';copies:readonly string[];windows:readonly StatusWindow[]}|{kind:'streams';copies:readonly string[]}|{kind:'handler';journal:string}|
   {kind:'cohort';evidence:CohortEvidence}|{kind:'sync';evidence:CohortEvidence;output:string};
 function invoke(grant:SyncGrant,task:Task):unknown {
   const {nodePath,nodeSha256}=grant.options;
@@ -86,7 +86,7 @@ export function readPinnedReadiness(grant:SyncGrant,copies:readonly string[],jou
     [row.pending.map,row.pending.operation,row.pending.move].some(n=>!Number.isSafeInteger(n) || n<0))throw Error('sync-readiness-invalid');
   return row;
 }
-export function readPinnedStatuses(grant:SyncGrant,copies:readonly string[],windows:readonly SyncRow[]):SyncStatus[]{
+export function readPinnedStatuses(grant:SyncGrant,copies:readonly string[],windows:readonly StatusWindow[]):SyncStatus[]{
   const rows=invoke(grant,{kind:'statuses',copies,windows});
   if(!Array.isArray(rows) || rows.length!==windows.length || rows.some((row,i)=>row?.machine!==windows[i].machine ||
       row.connected!==true || !Number.isSafeInteger(row.observedAt) || !Number.isSafeInteger(row.lastSyncAt) ||

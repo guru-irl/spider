@@ -65,15 +65,16 @@ it('projects all twelve channels from manager, core, shell and cron evidence wit
   const restarters=native.restarterInventory(501,{
     units:['spider-roam-supervisor-v0.service','daily.timer','daily.service','spider-router.service','spider-watchdog.service','com.spider.backup'].map(id=>({id,sha:definition})),
     cron:[definition],shells:[{id:'shell-zprofile',sha:definition}],
-    panes:[{address:'t1',session:piSessionId(),createdAt:10,pid:42,birth:'test-birth',keep:true,resume:{argv:['not-published']}}],
+    panes:[{address:'t1',session:piSessionId(),createdAt:10,pid:42,birth:'test-birth',keep:true}],
   });
   expect(Object.keys(restarters.channels).sort()).toEqual(['cron','keep','login','recovery','resume','retry','router','shell','side','target','timer','watchdog']);
-  const leave=['resume','side'];
-  for(const [channel,pins] of Object.entries(restarters.channels))expect(pins).toEqual([{id:expect.any(String),owner:501,definitionSha256:expect.stringMatching(/^[0-9a-f]{64}$/),action:leave.includes(channel)?'leave':'inhibit'}]);
+  // Keep and recovery pins cover a pane's saved resume record, so it has no pin of its own.
+  expect(restarters.channels.resume).toEqual([]);
+  const leave=['side'];
+  for(const [channel,pins] of Object.entries(restarters.channels))if(channel!=='resume')expect(pins).toEqual([{id:expect.any(String),owner:501,definitionSha256:expect.stringMatching(/^[0-9a-f]{64}$/),action:leave.includes(channel)?'leave':'inhibit'}]);
   expect(()=>checkTriggerSupport(restarters,'linux')).toThrow('unsupported-restarter:target:daily.service');
   for(const channel of ['cron','router','target','watchdog'] as const)restarters.channels[channel]=[];
   expect(()=>checkTriggerSupport(restarters,'linux')).not.toThrow();
-  expect(JSON.stringify(restarters)).not.toContain('not-published');
 });
 
 it('drafts from native definition bytes, private terminal evidence and bounded read-only commands',async({onTestFinished})=>{

@@ -470,6 +470,7 @@
       "packages/roam/src/__tests__/bootstrap-script.test.ts",
       "packages/roam/src/__tests__/cli-package.test.ts",
       "packages/roam/src/__tests__/deploy-approve.test.ts",
+      "packages/roam/src/__tests__/deploy-apply-join-fixture.ts",
       "packages/roam/src/__tests__/deploy-box-driver.test.ts",
       "packages/roam/src/__tests__/deploy-conversion-join-fixture.ts",
       "packages/roam/src/__tests__/deploy-installed.test.ts",

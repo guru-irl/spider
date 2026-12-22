@@ -50,7 +50,7 @@ export function restarterInventory(owner:number,input:TriggerInputs):RestarterPo
     else if(id.includes('watchdog'))add('watchdog',id,sha);
     else if(id.includes('router'))add('router',id,sha);
     else if(id.endsWith('.service'))add('target',id,sha);
-    else add('side',id,sha);
+    else add('side',id,sha,'leave');
   }
   for(const {id,sha} of input.shells)add('shell',id,sha);
   for(const [index,sha] of input.cron.entries())add('cron',`cron-${index}`,sha);
@@ -58,7 +58,7 @@ export function restarterInventory(owner:number,input:TriggerInputs):RestarterPo
     const holder={address,session,createdAt,pid,birth};
     add('keep',address,digest(holder));
     if(keep)add('recovery',address,digest({holder,keep}));
-    if(resume!==null)add('resume',address,digest({holder,resume}));
+    if(resume!==null)add('resume',address,digest({holder,resume}),'leave');
   }
   for(const pins of Object.values(channels))pins.sort((a,b)=>a.id<b.id?-1:a.id>b.id?1:0);
   return {channels};

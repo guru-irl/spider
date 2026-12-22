@@ -17,6 +17,7 @@ import {main} from '../cli';
 import {parseDeployPolicy} from '../deploy-ledger-policy';
 import * as native from '../deploy-policy-observe';
 import {checkRestarters} from '../deploy-restarter-policy';
+import {checkTriggerSupport} from '../deploy-site-triggers';
 import {idleRestarters} from './deploy-restarter-fixture';
 
 const id='00000000-0000-4000-8000-000000000002';
@@ -67,7 +68,11 @@ it('projects all twelve channels from manager, core, shell and cron evidence wit
     panes:[{address:'t1',session:piSessionId(),createdAt:10,pid:42,birth:'test-birth',keep:true,resume:{argv:['not-published']}}],
   });
   expect(Object.keys(restarters.channels).sort()).toEqual(['cron','keep','login','recovery','resume','retry','router','shell','side','target','timer','watchdog']);
-  for(const pins of Object.values(restarters.channels))expect(pins).toEqual([{id:expect.any(String),owner:501,definitionSha256:expect.stringMatching(/^[0-9a-f]{64}$/),action:'inhibit'}]);
+  const leave=['resume','side'];
+  for(const [channel,pins] of Object.entries(restarters.channels))expect(pins).toEqual([{id:expect.any(String),owner:501,definitionSha256:expect.stringMatching(/^[0-9a-f]{64}$/),action:leave.includes(channel)?'leave':'inhibit'}]);
+  expect(()=>checkTriggerSupport(restarters,'linux')).toThrow('unsupported-restarter:target:daily.service');
+  for(const channel of ['cron','router','target','watchdog'] as const)restarters.channels[channel]=[];
+  expect(()=>checkTriggerSupport(restarters,'linux')).not.toThrow();
   expect(JSON.stringify(restarters)).not.toContain('not-published');
 });
 

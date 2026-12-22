@@ -609,7 +609,7 @@ async function joinedApply(fault?:ScanFault){
   }},fault);
 }
 
-test('the injected HubJoin carries a saved apply from launch through the plan wait to all eight adoptions',async()=>{
+test('the saved CLI approves only the current repeated plan before all eight adoptions',async()=>{
   await joinedApply();
 });
 

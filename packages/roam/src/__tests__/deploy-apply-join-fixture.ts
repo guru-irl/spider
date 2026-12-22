@@ -13,6 +13,7 @@ import {basename,dirname,join} from 'node:path';
 import {expect,onTestFinished,vi} from 'vitest';
 import type {Sha} from '@spider/db-core/roam/upgrade-contracts';
 import {canonicalJson,encodeReceipt,encodeRequest,deployPhases,type DbVerb,type Site} from '../deploy-wire';
+import {runDeploy} from '../deploy-cli';
 import {launchDeploy,readRoute} from '../deploy-owner';
 import {decisionFiles,waitingForPlan} from '../deploy-apply-decision';
 import {encodePlanAnswer,parseCutRequest} from '../deploy-cut-decision';
@@ -452,7 +453,28 @@ async function exercisePrepared(setup:Setup,disk:ConversionDisks,fault?:ScanFaul
   expect(decision.binding.scopeDocument.helperManifestSha256).toBe(state.spec.cut.helperManifestSha256);
   expect(decision.binding.scopeDocument.helper).toEqual(state.spec.cut.helper);
   expect(waitingForPlan(state)).toBe(plan!.confirm);expect(writes).toEqual([]);
-  writeFileSync(location.answer,encodePlanAnswer(readFileSync(location.request),'approve'),{flag:'wx',mode:0o600});
+  const request=readFileSync(location.request),argv=process.argv;
+  const approve=(digest:string)=>runDeploy(root,['--approve-plan',run,'--plan-sha256',digest],{out(){},err(){}});
+  try {
+    if(!fault)expect(await approve(plan!.confirm)).toBe(1); // Not the saved CLI.
+    process.argv=[process.execPath,join(dir,'operator/dist/roam/cli.mjs')];
+    if(!fault){
+      expect(await approve(hash('wrong plan'))).toBe(1);
+      const clock=vi.spyOn(Date,'now').mockReturnValue(window.end);
+      try {expect(await approve(plan!.confirm)).toBe(1);} finally {clock.mockRestore();}
+      const stale={...decision,binding:{...decision.binding,revision:state.revision-1}};
+      put(`${location.request}.stale`,stale);
+      fs.renameSync(`${location.request}.stale`,location.request);
+      expect(await approve(plan!.confirm)).toBe(1);
+      put(`${location.request}.fresh`,decision);
+      fs.renameSync(`${location.request}.fresh`,location.request);
+      expect(fs.existsSync(location.answer)).toBe(false);
+    }
+    expect(await approve(plan!.confirm)).toBe(0);
+    expect(readFileSync(location.answer)).toEqual(encodePlanAnswer(request,'approve'));
+    expect(waitingForPlan(state)).toBeUndefined();
+    if(!fault)expect(await approve(plan!.confirm)).toBe(1);
+  } finally {process.argv=argv;}
   answered=true;
   if(fault){
     const before=disk.storeDigests();

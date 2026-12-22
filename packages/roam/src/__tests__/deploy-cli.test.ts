@@ -8,11 +8,12 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "nod
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { expect, test, vi } from "vitest";
+import { expect, onTestFinished, test, vi } from "vitest";
 import { main } from "../cli";
 import { installedOwner } from '../deploy-hub-install';
-import { drive, runDeploy } from "../deploy-cli";
-import { saveDeployApproval, type MigrationApproval } from "../deploy-approve";
+import { drive, runDeploy, type DeployPorts } from "../deploy-cli";
+import { readApproval } from "../deploy-release";
+import { approveRelease, saveDeployApproval, type MigrationApproval } from "../deploy-approve";
 import { openRun, workerPins, type FleetSpec } from "../fleet-record";
 import { fixtureBuild } from "./deploy-fakes";
 import { canonicalJson } from "../deploy-wire";
@@ -147,23 +148,57 @@ test("a trial refuses before approval consumption without a migration provider",
   expect(err.join("")).toBe("Migration provider unavailable.\n");
 });
 
-test("a trial start consumes its approved attempt and rejects changed or repeated inputs", async ({ onTestFinished }) => {
+test.each(["PI_SPIDER_TOP_SESSION_ID","PI_SPIDER_SESSION_ID","PI_SESSION_ID"])("agent approval requires the exact code and %s",async key=>{
+  const root=mkdtempSync(join(tmpdir(),"deploy-agent-"));
+  onTestFinished(()=>{vi.unstubAllEnvs();rmSync(root,{recursive:true,force:true});});
+  for(const name of ["PI_SPIDER_TOP_SESSION_ID","PI_SPIDER_SESSION_ID","PI_SESSION_ID"])vi.stubEnv(name,undefined);
+  const controller=piSessionId(1),file=join(root,"release.tgz"),code="0123456789ab";
+  vi.stubEnv(key,controller);
+  const release={archiveSha256:code+"b".repeat(52),releaseSha256:sha,build:fixtureBuild.join("\n"),pi:"1.2.3",lockSha256:sha,readyAt:1,schema:14};
+  const peers=Array.from({length:7},(_,i)=>({uuid:`00000000-0000-4000-8000-${String(i+10).padStart(12,"0")}`,core:`core-${i}`}));
+  const ports={candidate:async()=>({release,manifestSha256:sha,platformsSha256:sha}),enrollment:async()=>({hub,peers,cohort:["a","b","c","d","e","f","g","h"]})};
+  const io={out:()=>{},err:()=>{}};
+  const call=(...flags:string[])=>runDeploy(root,["--approve",file,...flags],io,{
+    approveRelease:(tgz,r,io,options)=>approveRelease(tgz,r,io,{...options,ports}),
+  });
+  const flags=["--controller",controller,"--archive-code",code];
+  expect(await call(...flags,"--decision","D1")).toBe(2);
+  expect(await call(...flags.slice(0,2))).toBe(2);
+  expect(await call(...flags.slice(2))).toBe(2);
+  expect(await call(...flags,"--archive-code",code)).toBe(2);
+  expect(await call("--controller",piSessionId(2),"--archive-code",code)).toBe(1);
+  expect(await call("--controller",controller,"--archive-code","0123456789ac")).toBe(1);
+  await expect(readApproval(root,release.archiveSha256)).rejects.toThrow("approval-missing");
+  expect(await call(...flags)).toBe(0);
+  expect(await readApproval(root,release.archiveSha256)).toMatchObject({controller});
+});
+
+test("an agent-approved trial consumes its exact attempt and rejects changed or repeated inputs", async ({ onTestFinished }) => {
   const root = mkdtempSync(join(tmpdir(), "deploy-start-cli-"));
-  onTestFinished(() => rmSync(root,{recursive:true,force:true}));
+  onTestFinished(() => {vi.unstubAllEnvs();rmSync(root,{recursive:true,force:true});});
+  vi.stubEnv("PI_SPIDER_TOP_SESSION_ID",piSessionId(1));
   const cohort = ["alpha","beta","delta","epsilon","eta","gamma","theta","zeta"];
   const peers = Array.from({length:7},(_,i) => ({uuid:`00000000-0000-4000-8000-${String(i+10).padStart(12,"0")}`,core:`core-${i}`}));
   const migration=trialInput(root,peers);
-  const input = {archiveSha256:sha,releaseSha256:sha,manifestSha256:sha,platformsSha256:sha,hub,peers,controller:piSessionId(1),cohort,operation:"trial" as const,migration};
-  const approval = await saveDeployApproval(root,input,()=>"00000000-0000-4000-8000-000000000005");
   const release = {archiveSha256:sha,releaseSha256:sha,build:fixtureBuild.join("\n"),pi:"1.2.3",lockSha256:sha,readyAt:1,schema:14};
   let starts = 0, cached = 0; const out:string[] = [], err:string[] = [];
   const io = {out:(s:string)=>out.push(s),err:(s:string)=>err.push(s)};
-  const ports = {...fixtureOwner,async readRelease(){return release;},async enrollment(){return {hub,peers,cohort};},
+  const enrollment=async()=>({hub,peers,cohort});
+  const ports = {...fixtureOwner,async readRelease(){return release;},enrollment,
+    approveRelease:(tgz,r,io,options)=>approveRelease(tgz,r,io,{...options,ports:{enrollment,
+      candidate:async()=>({release,manifestSha256:"b".repeat(64),platformsSha256:"c".repeat(64)})}}),
     async cacheInputs(){cached++;return join(root,"cached.tgz");},
     async launchDeploy(_root:string,chosen:unknown){expect(cached).toBe(1);expect(chosen).toEqual({release,approval});starts++;return {run,cli:"saved resume"};},
-    };
+    } satisfies DeployPorts;
   const file = join(root,"release.tgz"),pins=["--scope-sha256",migration.scopeSha256,"--context-sha256",migration.contextSha256,
     "--environment",migration.environment,"--window-start","0","--window-end",String(migration.window.end)];
+  const source=join(root,"roam/deploy/cut-inputs",`${migration.scopeSha256}.json`);
+  expect(await runDeploy(root,["--approve",file,"--controller",piSessionId(1),"--archive-code","aaaaaaaaaaaa",
+    "--migration","ledger-v15","--mode","trial","--scope",source,...pins],io,ports)).toBe(0);
+  const approval=await readApproval(root,sha);
+  const binding=JSON.parse(readFileSync(join(root,"roam/deploy/approval-bindings",`${approval.attempt}.json`),"utf8"));
+  expect(binding).toMatchObject({approvedBy:"agent",decision:null,operation:"trial",migration,cohort,releaseSha256:sha,
+    approval:{controller:piSessionId(1),archiveSha256:sha,manifestSha256:"b".repeat(64),platformsSha256:"c".repeat(64)}});
   const trial=["--release",file,"--migration","ledger-v15","--trial",...pins];
   expect(await runDeploy(root,["--release",file,"--migration","ledger-v15",...pins],io,ports)).toBe(1);
   expect(await runDeploy(root,["--release",file,"--migration","ledger-v15","--trial",...pins.slice(0,3),"3".repeat(64),...pins.slice(4)],io,ports)).toBe(1);

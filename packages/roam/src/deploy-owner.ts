@@ -7,7 +7,6 @@ import { createHash, randomUUID } from "node:crypto";
 import { constants, lstatSync, realpathSync } from "node:fs";
 import { copyFile, link, lstat, mkdir, open, readdir, realpath, rename, unlink } from "node:fs/promises";
 import { promisify } from "node:util";
-import { createRequire } from "node:module";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { userInfo } from "node:os";
 import { assertTestConfigPath } from "@spider/db-core";
@@ -368,9 +367,9 @@ async function dependencyRoot(from:string,name:string):Promise<string|null> {
     if (basename(dir) !== "node_modules") ancestors.add(join(dir,"node_modules"));
     const parent = dirname(dir); if (parent === dir) break; dir = parent;
   }
-  const paths = createRequire(join(from,"package.json")).resolve.paths(name) ?? [];
-  for (const base of paths) {
-    if (!ancestors.has(base)) continue;
+  // Walk the ancestor node_modules directories in order. require.resolve.paths
+  // returns null for names that are also Node builtins, such as "buffer".
+  for (const base of ancestors) {
     const candidate = join(base,...name.split("/"));
     let stat;
     try {stat = await lstat(candidate);} catch (error) {if ((error as NodeJS.ErrnoException).code === "ENOENT") continue; throw error;}

@@ -104,13 +104,13 @@ export function recheckApprovedRoots(roots:readonly RootObservation[]):void {
   if (!matchApprovedRoots(paths,roots) || canonicalJson(observeApprovedRoots(paths))!==canonicalJson(roots)) throw Error("snapshot-roots");
 }
 
-export function observedFile(path:string,limit:number):Buffer {
+export function observedFile(path:string,limit:number,refusedBits=0o7022n):Buffer {
   if (!canonicalPath(path) || realpathSync(path)!==path) throw Error("snapshot-installed");
   const fd=openSync(path,constants.O_RDONLY|constants.O_NONBLOCK|constants.O_NOFOLLOW);
   try {
     const before=fstatSync(fd,{bigint:true});
     if (!before.isFile() || before.nlink!==1n || (before.uid!==0n && before.uid!==BigInt(process.getuid!())) ||
-        (before.mode&0o7022n)!==0n || before.size<=0n || before.size>BigInt(limit)) throw Error("snapshot-installed");
+        (before.mode&refusedBits)!==0n || before.size<=0n || before.size>BigInt(limit)) throw Error("snapshot-installed");
     const bytes=readFileSync(fd),after=fstatSync(fd,{bigint:true}),named=lstatSync(path,{bigint:true});
     if (BigInt(bytes.length)!==before.size || before.dev!==after.dev || before.ino!==after.ino || before.ctimeNs!==after.ctimeNs ||
         before.mtimeNs!==after.mtimeNs || before.dev!==named.dev || before.ino!==named.ino || before.ctimeNs!==named.ctimeNs)
@@ -354,9 +354,19 @@ export async function observeManagerInventory(platform:"darwin"|"linux",uid:numb
       const target=`gui/${uid}/${row.id}`,text=await command([...ctl,"print",target]);
       if (!text.startsWith(`${target} = {`)) throw Error("snapshot-managers");
       const fields:Record<string,string>={};
-      for(const [,key,value] of text.matchAll(/^\s*(path|state|pid) = (.+)$/gm)) {
-        if (Object.hasOwn(fields,key)) throw Error("snapshot-managers");fields[key]=value.trim();
+      // launchctl print repeats state and path inside nested blocks such as
+      // endpoints and event channels; only the job's own top-level keys count.
+      let depth=0;
+      for(const line of text.split(/\r?\n/)) {
+        const trimmed=line.trim();
+        const field=depth===1 ? /^(path|state|pid) = (.+)$/.exec(trimmed) : null;
+        if (field) {
+          if (Object.hasOwn(fields,field[1])) throw Error("snapshot-managers");fields[field[1]]=field[2].trim();
+        }
+        if (trimmed.endsWith("{")) depth++;
+        else if (trimmed==="}" && --depth<0) throw Error("snapshot-managers");
       }
+      if (depth!==0) throw Error("snapshot-managers");
       if (!["running","waiting","not running"].includes(fields.state) || !canonicalPath(fields.path) || file && fields.path!==file) throw Error("snapshot-managers");
       const pid=fields.pid===undefined?null:Number(fields.pid),active=fields.state==="running";
       if (active ? !Number.isSafeInteger(pid) || Number(pid)<1 : pid!==null) throw Error("snapshot-managers");

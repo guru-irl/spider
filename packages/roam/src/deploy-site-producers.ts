@@ -104,13 +104,13 @@ export function recheckApprovedRoots(roots:readonly RootObservation[]):void {
   if (!matchApprovedRoots(paths,roots) || canonicalJson(observeApprovedRoots(paths))!==canonicalJson(roots)) throw Error("snapshot-roots");
 }
 
-export function observedFile(path:string,limit:number):Buffer {
+export function observedFile(path:string,limit:number,refusedBits=0o7022n):Buffer {
   if (!canonicalPath(path) || realpathSync(path)!==path) throw Error("snapshot-installed");
   const fd=openSync(path,constants.O_RDONLY|constants.O_NONBLOCK|constants.O_NOFOLLOW);
   try {
     const before=fstatSync(fd,{bigint:true});
     if (!before.isFile() || before.nlink!==1n || (before.uid!==0n && before.uid!==BigInt(process.getuid!())) ||
-        (before.mode&0o7022n)!==0n || before.size<=0n || before.size>BigInt(limit)) throw Error("snapshot-installed");
+        (before.mode&refusedBits)!==0n || before.size<=0n || before.size>BigInt(limit)) throw Error("snapshot-installed");
     const bytes=readFileSync(fd),after=fstatSync(fd,{bigint:true}),named=lstatSync(path,{bigint:true});
     if (BigInt(bytes.length)!==before.size || before.dev!==after.dev || before.ino!==after.ino || before.ctimeNs!==after.ctimeNs ||
         before.mtimeNs!==after.mtimeNs || before.dev!==named.dev || before.ino!==named.ino || before.ctimeNs!==named.ctimeNs)

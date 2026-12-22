@@ -271,7 +271,9 @@ export function createCoreProbe(route:{socket:string;coreId:string}, manager:imp
       if (names.length > 4096 || names.some(name => !/^[0-9]+$/.test(name))) throw Error("core-unverified");
       const rows:{path:string;dev:bigint;ino:bigint}[] = [];
       for (const name of names) {
-        const fd = join(directory,name), path = readlinkSync(fd);
+        const fd = join(directory,name);
+        let path:string;
+        try { path = readlinkSync(fd); } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") continue; throw error; }
         if (!path.endsWith("/core.lock")) continue;
         const st = statSync(fd,{bigint:true});
         if (!st.isFile() || st.uid !== BigInt(manager.uid)) throw Error("core-unverified");
@@ -320,7 +322,7 @@ export function syncTerminalKeep(stateDir:string, address:string, createdAt:numb
   const id = registryId(address);
   if (!isAbsolute(stateDir) || resolve(stateDir) !== stateDir || !Number.isSafeInteger(createdAt) || createdAt < 1 || typeof keep !== "boolean") throw Error("terminal-unverified");
   privateDirectory(stateDir);
-  const file = join(stateDir,"terminals.json"), before = privateJsonBytes(file,8*1024*1024);
+  const file = join(stateDir,"terminals.json"), before = privateJsonBytes(file,8*1024*1024,true);
   const value = strictFleetJson(before) as {next_id?:unknown;terminals?:unknown};
   if (!value || !Number.isSafeInteger(value.next_id) || (value.next_id as number) <= id || !value.terminals || typeof value.terminals !== "object" || Array.isArray(value.terminals) ||
       !Object.hasOwn(value.terminals,id)) throw Error("terminal-unverified");
@@ -329,7 +331,7 @@ export function syncTerminalKeep(stateDir:string, address:string, createdAt:numb
   const registry = openSync(file,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
   try {
     const opened = fstatSync(registry,{bigint:true}), named = lstatSync(file,{bigint:true});
-    if (!opened.isFile() || opened.uid !== BigInt(process.getuid?.() ?? -1) || opened.nlink !== 1n || (opened.mode & 0o7777n) !== 0o600n ||
+    if (!opened.isFile() || opened.uid !== BigInt(process.getuid?.() ?? -1) || opened.nlink !== 1n || (opened.mode & 0o7000n) !== 0n ||
         opened.dev !== named.dev || opened.ino !== named.ino || !readFileSync(registry).equals(before)) throw Error("terminal-drift");
     fsyncSync(registry);
     const after = fstatSync(registry,{bigint:true}), path = lstatSync(file,{bigint:true});
@@ -342,7 +344,7 @@ export function syncTerminalKeep(stateDir:string, address:string, createdAt:numb
     if (!opened.isDirectory() || opened.uid !== process.getuid?.() || opened.dev !== named.dev || opened.ino !== named.ino || (opened.mode & 0o7777) !== 0o700) throw Error("terminal-unverified");
     fsyncSync(directory);
   } finally { closeSync(directory); }
-  if (!privateJsonBytes(file,8*1024*1024).equals(before)) throw Error("terminal-drift");
+  if (!privateJsonBytes(file,8*1024*1024,true).equals(before)) throw Error("terminal-drift");
 }
 export async function inspectManagerRestarters(root:string, jobs:readonly import("./maintenance-jobs").Job[], manager:import("./maintenance-jobs").ManagerCommandPorts):Promise<RestarterRecord[]> {
   if (!isAbsolute(root) || resolve(root) !== root || realpathSync(root) !== root || !isAbsolute(manager.directory) || resolve(manager.directory) !== manager.directory ||
@@ -574,7 +576,7 @@ export async function inspectCrontab(manager:import("./maintenance-jobs").Manage
 }
 export function pinnedPanes(site:Site,route:PinnedCoreRoute,boot:()=>Promise<string>,
   client:ReturnType<typeof pinnedKeepClient>,probe:ReturnType<typeof createCoreProbe>):TerminalPorts {
-  const registryAt = (dir:string) => strictFleetJson(privateJsonBytes(join(dir,"terminals.json"),8*1024*1024)) as {
+  const registryAt = (dir:string) => strictFleetJson(privateJsonBytes(join(dir,"terminals.json"),8*1024*1024,true)) as {
     terminals:Record<string,Record<string,unknown>>;holder_pids:Record<string,number>;
   };
   const attached = async (instance:string,pid:number) => {
@@ -630,7 +632,7 @@ export function pinnedPanes(site:Site,route:PinnedCoreRoute,boot:()=>Promise<str
             row.pid!==null && typeof row.pid!=="number") throw Error("terminal-unverified");
         const saved = registry.terminals[registryId(id)], key = saved?.holder;
         if (!saved || saved.address!==id || saved.created_ms!==row.created_ms || saved.pid!==row.pid || saved.state!==row.state || saved.keep!==row.keep) throw Error("terminal-drift");
-        if (typeof key==="string" && !holders.has(key)) holders.set(key,await attached(key,registry.holder_pids[key]));
+        if (typeof key==="string" && !holders.has(key)) holders.set(key,await attached(key,registry.holder_pids?.[key] as number));
         rows.push({address:id,createdAt:row.created_ms,pid:row.pid,live:row.state==="live",keep:row.keep,holder:typeof key==="string" && holders.get(key)===true && !row.reason});
       }
       if (Object.values(registry.terminals).some(t=>t.state==="live" && !rows.some(r=>r.address===t.address))) throw Error("terminal-drift");

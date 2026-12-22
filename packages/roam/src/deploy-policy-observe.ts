@@ -16,7 +16,6 @@ import {loadHerdrConfig} from './host-config';
 import {createDeployManagerPorts,createManagerJobs,type ManagerCommandPorts} from './maintenance-jobs';
 import {deployEnv} from './deploy-owner';
 import {captureLegacyShim} from './deploy-legacy-shim';
-import {privateBytes} from './fleet-observe';
 import {createCoreProbe,createPinnedTerminalKeepClient,pinnedPanes,proveCoreDirectory} from './deploy-inhibit';
 import {registryId} from './deploy-inhibit-compatible';
 import {draftInstallation,observeApprovedRoots,observedFile,observeManagerInventory,matchManagerInventory,type ManagerInventoryObservation} from './deploy-site-producers';
@@ -80,7 +79,7 @@ export async function observeRestarterPolicy(site:Site,manager:ManagerCommandPor
     }
     launches.sort((a,b)=>a.session.localeCompare(b.session));
   }
-  const registry=strictFleetJson(privateBytes(join(dir,'terminals.json'),8*1048576)) as {terminals:Record<string,Record<string,unknown>>};
+  const registry=strictFleetJson(observedFile(join(dir,'terminals.json'),8*1048576,0o7002n)) as {terminals:Record<string,Record<string,unknown>>};
   const panes=roster.map(({address,session,createdAt,pid,birth})=>{
     const row=live.find(t=>t.address===address),saved=registry.terminals[registryId(address)];
     check(row?.live && row.holder && row.pid===pid && row.createdAt===createdAt && saved?.address===address &&
@@ -95,13 +94,13 @@ export async function observeRestarterPolicy(site:Site,manager:ManagerCommandPor
 export async function observeStaticTriggers(site:Site,manager:ManagerCommandPorts,inventory:ManagerInventoryObservation):Promise<Omit<TriggerInputs,'panes'>>{
   const units=inventory.units.map(unit=>{
     check(/\.(?:plist|service|socket|target|timer|path|mount|automount|slice|scope)$/.test(unit.fragment));
-    return {id:unit.id,sha:hash(observedFile(unit.fragment,1048576))};
+    return {id:unit.id,sha:hash(observedFile(unit.fragment,1048576,0o7002n))};
   });
   const home=deployEnv(site).HOME,shells=[];
   check(home);
   for(const name of ['.profile','.bash_profile','.bash_login','.bashrc','.zshenv','.zprofile','.zshrc','.zlogin','.config/fish/config.fish']){
     const file=join(home,name);
-    if(lstatSync(file,{throwIfNoEntry:false}))shells.push({id:`shell-${name.slice(1).replaceAll('/','-')}`,sha:hash(observedFile(file,1048576))});
+    if(lstatSync(file,{throwIfNoEntry:false}))shells.push({id:`shell-${name.slice(1).replaceAll('/','-')}`,sha:hash(observedFile(file,1048576,0o7002n))});
   }
   const lines=await cron(manager);
   return {units,shells,cron:lines};

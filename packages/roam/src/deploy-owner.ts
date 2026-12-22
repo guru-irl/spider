@@ -582,6 +582,20 @@ export async function blockTrial(root:string,approval:Approval,error:unknown):Pr
 }
 
 type Terminal = "blocked"|"apply-restored"|"trial-restored"|"trial-complete"|"completed"|"restored"|"cancelled";
+/** A reservation never started an owner if its launch lock is free and it
+ * never wrote fleet.json. A failed operator copy leaves exactly this state, and
+ * a fresh attempt may replace it. A live launcher holds the lock, so it waits. */
+async function abandoned(root:string,a:Active):Promise<boolean> {
+  if (a.phase !== "reserved") return false;
+  try {
+    return await withProcessLock(join(root,"roam","deploy"),`launch:${a.run}`,async () => {
+      const now = await readActive(root);
+      if (!now || now.run !== a.run || now.phase !== "reserved") return false;
+      try {await lstat(join(runPath(root,a.run),"fleet.json")); return false;}
+      catch (error) {if ((error as NodeJS.ErrnoException).code === "ENOENT") return true; throw error;}
+    },lockOptions(deployEnv(localSite(root)),1000));
+  } catch (error) {if ((error as {code?:string}).code === "lock-occupied") return false; throw error;}
+}
 async function terminalOutcome(root:string,a:Active):Promise<Terminal|null> {
   if(await blockedTrial(root,a.run,a.input.approval)) return "blocked";
   const fleet = join(runPath(root,a.run),"fleet.json");
@@ -603,7 +617,7 @@ export async function unclaimedLaunch(root:string,attempt:string):Promise<boolea
   if(names.some(name=>name.startsWith('active.json.')))return false;
   if(names.includes('active.json')){
     const active=activeValue(await pointer(join(base,'active.json'),ACTIVE_BYTES));
-    if(active.run===attempt || active.input.approval.attempt!==active.run || !await terminalOutcome(root,active))return false;
+    if(active.run===attempt || active.input.approval.attempt!==active.run || !await terminalOutcome(root,active) && !await abandoned(root,active))return false;
   }
   return (await readdir(dir)).sort().join() === 'cut-pin.json,cut.json';
 }
@@ -631,7 +645,7 @@ async function launchRoute(root:string,input:Start) {
 /** Called under the approval lock after caching and before writing the one-use marker. */
 export async function checkLaunch(root:string,input:Start,expected?:Route):Promise<void> {
   const active=await readActive(root);
-  if (active && !(await terminalOutcome(root,active))) throw Error('active-run-exists');
+  if (active && !(await terminalOutcome(root,active)) && !(await abandoned(root,active))) throw Error('active-run-exists');
   const route=await launchRoute(root,input);
   if(expected && canonicalJson(route)!==canonicalJson(expected))throw Error("route-unavailable");
 }
@@ -663,7 +677,7 @@ export async function launchDeploy(root:string,input:{release:Release;approval:A
       if (a && a.inputSha256 === inputSha256 && outcome === "completed") return {a,terminal:true};
       if (a && a.inputSha256 === inputSha256 && outcome) throw Error("approval-consumed");
       if (a && a.inputSha256 !== inputSha256) {
-        if (!outcome || a.input.approval.attempt === input.approval.attempt) throw Error("active-run-exists");
+        if (!outcome && !(await abandoned(root,a)) || a.input.approval.attempt === input.approval.attempt) throw Error("active-run-exists");
         a = null;
       }
       if (!a) {

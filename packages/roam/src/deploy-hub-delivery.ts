@@ -1,6 +1,7 @@
 import {randomUUID} from 'node:crypto';
 import {lstatSync} from 'node:fs';
 import type {ScopeDocument} from './deploy-cut-approval';
+import {retainedEvidence} from './deploy-hub-evidence';
 import {publish,readCold} from './deploy-hub-bindings';
 import {digest,encode,requireHub,same,type HubChannel,type Machine} from './deploy-hub-channel';
 import type {DeliveryContext,DeliveryPorts,Driver,SyncRow,SyncStatus} from './deploy-ledger-delivery';
@@ -25,9 +26,8 @@ function result(state:MigrationState,target:Machine,verb:'db:inventory'|'db:back
 
 /** Reopen the sealed A set, including each independent site observation. The
  * shared store keys are fixed before sync and compared with both later passes. */
-async function context(channel:HubChannel,state:MigrationState,cohort:ScopeDocument['cohort']):Promise<DeliveryContext>{
+async function context(fresh:(pin:Pin)=>Buffer|Promise<Buffer>,state:MigrationState,cohort:ScopeDocument['cohort']):Promise<DeliveryContext>{
   const {spec}=state,{hub,run,cut,machines}=spec,parent=prepare(state),source=result(state,hub,'pin:backup-a');
-  const {fresh}=channel;
   requireHub(machines.length===8 && cohort.length===machines.length && machines.every(m=>cohort.some(row=>row.id===m)),'sync-cohort');
   const backups=machines.map(m=>result(state,m,'db:backup-a'));
   requireHub(source.ref.artifact.name==='backup-index.json' && (await fresh(source)).equals(encode({version:1,generation:'A',run,parent,backups})),'sync-index');
@@ -65,6 +65,14 @@ async function context(channel:HubChannel,state:MigrationState,cohort:ScopeDocum
   const configured=sites.filter(s=>s.machine!==hub).map(({machine,core})=>({machine,core}));
   return {hub,scope:cut.scope,backupA:source.ref,sites,configured,pending,
     grant:{helper:cut.helper[hub].sha256,peers:configured.map(p=>p.machine),exclusive:true}};
+}
+
+/** The hub already retained the pinned A observations. Reopen them here so
+ * neither the refresh request nor the sync cache can choose the shared keys. */
+export async function statusPeers(site:Site,state:MigrationState,cohort:ScopeDocument['cohort']):Promise<DeliveryContext['sites']>{
+  requireHub(site.role==='hub' && site.machine===state.spec.hub,'sync-hub');
+  const {sites,hub}=await context(retainedEvidence(state.spec,site).read,state,cohort);
+  return sites.filter(s=>s.machine!==hub);
 }
 
 /** The pinned helper writes sync-result only after drain and close. The job
@@ -163,7 +171,7 @@ export function physicalDelivery(channel:HubChannel,spec:MigrationSpec,site:Site
     return {...local,peersGone:spec.machines.filter(m=>m!==hub)};
   }
   return {
-    now:Date.now,context:async d=>context(channel,await current(d),cohort),
+    now:Date.now,context:async d=>context(channel.fresh,await current(d),cohort),
     fresh:(d,machine)=>cold(machine,d),cold:target=>cold(target.machine),readPin:(_,pin)=>channel.fresh(pin),
     cohort:d=>observation(d,hub,'cohort'),provision:(d,machine)=>observation(d,machine,'handler'),
     async prior(d){

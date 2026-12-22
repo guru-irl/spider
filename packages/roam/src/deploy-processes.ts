@@ -32,8 +32,9 @@ export type RosterProcess = {
   home:Home|null;
 };
 export type ProcessCandidate = {pid:number;birth:string|null;uid:number|null;kind:"pi"|"broker"|"supervisor"};
-export function parseProcessCandidates(output:string):{pid:number;kind:ProcessCandidate["kind"]}[] {
-  const result:{pid:number;kind:ProcessCandidate["kind"]}[] = [], seen = new Set<number>();
+type CandidateRow = Pick<ProcessCandidate,"pid"|"kind">;
+export function parseProcessCandidates(output:string):CandidateRow[] {
+  const result:CandidateRow[] = [], seen = new Set<number>();
   const lines = output.split("\n").filter(line => line.trim());
   if (!lines.length) throw Error("process-table-unavailable");
   for (const line of lines) {
@@ -52,21 +53,53 @@ export function parseProcessCandidates(output:string):{pid:number;kind:ProcessCa
   }
   return result;
 }
-export type CandidateSources = {table(uid:number):Promise<string>;probe:OwnerProbe;uidOf(pid:number):Promise<number|null>};
-export async function readRelevantProcesses(uid:number,ports:CandidateSources):Promise<ProcessCandidate[]> {
-  const first = parseProcessCandidates(await ports.table(uid)).sort((a,b) => a.pid-b.pid);
-  const candidates:ProcessCandidate[] = [];
-  for (const item of first) {
-    try {
-      const [before,owner] = await Promise.all([ports.probe(item.pid),ports.uidOf(item.pid)]);
-      const after = await ports.probe(item.pid);
-      const birth = before.kind === "live" && after.kind === "live" && before.startIdentity === after.startIdentity ? before.startIdentity : null;
-      candidates.push({...item,birth,uid:owner});
-    } catch { candidates.push({...item,birth:null,uid:null}); }
+function candidateDifference(rows:CandidateRow[],other:CandidateRow[]) {
+  const kinds = new Map(other.map(row => [row.pid,row.kind]));
+  const sample:CandidateRow[] = [];
+  let count = 0;
+  for (const {pid,kind} of rows) {
+    if (kinds.get(pid) === kind) continue;
+    count++;
+    if (sample.length < 8) sample.push({pid,kind});
   }
-  const last = parseProcessCandidates(await ports.table(uid)).sort((a,b) => a.pid-b.pid);
-  if (!isDeepStrictEqual(first,last)) throw Error("process-table-changed");
-  return candidates;
+  return {count,sample};
+}
+export type CandidateSources = {table(uid:number):Promise<string>;probe:OwnerProbe;uidOf(pid:number):Promise<number|null>;now?():number};
+export async function readRelevantProcesses(uid:number,ports:CandidateSources):Promise<ProcessCandidate[]> {
+  const now = ports.now ?? (() => performance.now()), deadline = now()+2000;
+  const readTable = async () => parseProcessCandidates(await ports.table(uid)).sort((a,b) => a.pid-b.pid);
+  // Charge the first scan to the retry budget, but never time out a stable first scan.
+  let changed:Error|undefined;
+  const checkBudget = () => { if (changed && now() >= deadline) throw changed; };
+  for (let attempt = 1; ; attempt++) {
+    checkBudget();
+    const first = await readTable();
+    const candidates:ProcessCandidate[] = [];
+    for (const item of first) {
+      checkBudget();
+      try {
+        const [before,owner] = await Promise.all([ports.probe(item.pid),ports.uidOf(item.pid)]);
+        checkBudget();
+        const after = await ports.probe(item.pid);
+        const birth = before.kind === "live" && after.kind === "live" && before.startIdentity === after.startIdentity ? before.startIdentity : null;
+        candidates.push({...item,birth,uid:owner});
+      } catch (error) {
+        if (changed && error === changed) throw error;
+        candidates.push({...item,birth:null,uid:null});
+      }
+    }
+    checkBudget();
+    const last = await readTable();
+    if (isDeepStrictEqual(first,last)) {
+      checkBudget();
+      return candidates;
+    }
+    const diagnostics = {added:candidateDifference(last,first),removed:candidateDifference(first,last)};
+    // Reporters that omit custom fields still print the cause.
+    const cause = Error(JSON.stringify(diagnostics));
+    changed = Object.assign(Error("process-table-changed",{cause}),{diagnostics});
+    if (attempt === 3) throw changed;
+  }
 }
 export function parseLsofHolders(output:string):{pid:number;path:string}[] {
   if (output && !/\0\n*$/.test(output)) throw Error("holder-output-invalid");

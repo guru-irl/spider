@@ -6,6 +6,7 @@ import {recloseAdmission} from './deploy-admission';
 import {coldOrigin,containmentRoot} from './deploy-migration-install';
 import {settleInterruptedPause} from './deploy-pause-hold';
 import {publicationPins,readSuccessor,retainSuccessor,successorSource} from './deploy-publication-pins';
+import {statusPeers} from './deploy-hub-delivery';
 import {observeStreams,observeStatuses,type SyncRow,type Inventory} from './deploy-ledger-delivery';
 import {listPendingIdLocks} from '@spider/herdr/sessions/id-lock';
 import {inspectIntentReservations} from './intent';
@@ -209,7 +210,8 @@ async function refresh(ctx:Awaited<ReturnType<typeof physicalTrialGrant>>,worker
       const inventory=state.children.find(c=>c.parent===child.parent && c.verb==='db:inventory' && c.sample===0 && c.target===machine)?.result;
       requireSite(inventory?.outcome==='success' && source.ref.artifact.name==='sync.json','delivery-inventory');
       const stores=strictFleetJson(readSiteArtifact(site,inventory.pin.ref,64*1048576)) as Inventory;
-      result=await observeStatuses(site,stores,at,cold,strictFleetJson(data) as SyncRow[],approved.machines.filter(m=>m!==machine),
+      const peers=await statusPeers(site,state,record.scope.cohort);
+      result=await observeStatuses(site,stores,at,cold,strictFleetJson(data) as SyncRow[],peers,
         (copies,windows)=>readPinnedStatuses(grantSync,copies,windows));
     }else{
       const copies=verifiedSyncCopies(site,source.ref);

@@ -106,6 +106,29 @@ function pruneStores(roots:readonly string[],prefixes:readonly string[]=[]) {
     return parts.some((part,i)=>part==='scratch' && (i ? parts[i-1] : basename(root))==='.spider');
   });
 }
+// Run evidence can contain SQLite backups. Trust only the private deploy
+// boundary, and keep its identity stable throughout the discovery walk.
+function runEvidenceBoundary(site:Site):{contains:(file:string)=>boolean;overlaps:(file:string)=>boolean;recheck:()=>void} {
+  const dirs=[site.root,join(site.root,'roam'),join(site.root,'roam','deploy'),join(site.root,'roam','deploy','runs')];
+  const root=dirs[dirs.length-1];
+  const present=!!lstatSync(root,{throwIfNoEntry:false});
+  const pin=present ? dirs.map(dir=>{
+    const st=lstatSync(dir);
+    if (!st.isDirectory() || st.isSymbolicLink() || st.uid!==process.getuid?.() || (st.mode & 0o7777)!==0o700 || realpathSync(dir)!==dir) fail();
+    return {dev:st.dev,ino:st.ino,mode:st.mode,uid:st.uid};
+  }) : [];
+  return {
+    contains:file=>present && inside(root,file),
+    overlaps:file=>present && (inside(root,file) || inside(file,root)),
+    recheck:()=>{
+      if (!present) {if (lstatSync(root,{throwIfNoEntry:false})) fail();return;}
+      dirs.forEach((dir,i)=>{
+        const st=lstatSync(dir),before=pin[i];
+        if (!st.isDirectory() || st.isSymbolicLink() || st.dev!==before.dev || st.ino!==before.ino || st.mode!==before.mode || st.uid!==before.uid || realpathSync(dir)!==dir) fail();
+      });
+    },
+  };
+}
 function scan(roots:readonly string[],pruned:(file:string)=>boolean,budget={remaining:LIMIT}):Set<string> {
   const files = new Set<string>(), stack = [...roots].sort(order).reverse();
   while (stack.length) {
@@ -274,9 +297,9 @@ export function listSettlementStores(site:Site,scope:DiscoveryScope):SettlementS
     const roots=settlementRoots(site,scope), globals=new Set(globalSettlementStores(site,scope));
     if (!Array.isArray(scope.formerWriters) || scope.formerWriters.length>LIMIT) fail();
     const covered=(p:string)=>roots.some(root=>inside(root,p));
-    const pruned=pruneStores(roots,scope.disposablePrefixes);
+    const pruned=pruneStores(roots,scope.disposablePrefixes),evidence=runEvidenceBoundary(site);
     const candidates=new Set<string>();
-    const add=(value:unknown)=>{const file=path(value);if (pruned(file)) return;if (!covered(file)) fail();if (!globals.has(file)) candidates.add(file);};
+    const add=(value:unknown)=>{const file=path(value);if (evidence.contains(file)) fail();if (pruned(file)) return;if (!covered(file)) fail();if (!globals.has(file)) candidates.add(file);};
     for (const writer of scope.formerWriters) {if (!writer || !['worktree','repo'].includes(writer.scope)) fail();add(writer.path);}
     const catalog=join(site.root,'spider.db');
     withSnapshot(catalog,false,db=>{
@@ -329,7 +352,7 @@ export function listSettlementStores(site:Site,scope:DiscoveryScope):SettlementS
       }
     });
     const runtime=scanPrivateState(site,candidates);
-    const walked=scan(roots,file=>file===runtime.root || pruned(file),{remaining:LIMIT-runtime.selected.size});
+    const walked=scan(roots,file=>file===runtime.root || evidence.contains(file) || pruned(file),{remaining:LIMIT-runtime.selected.size});
     for(const file of runtime.selected)walked.add(file);
     for (const file of walked) {
       if (/\.(?:db|sqlite|sqlite3)$/i.test(file)) add(file);
@@ -344,6 +367,7 @@ export function listSettlementStores(site:Site,scope:DiscoveryScope):SettlementS
       stores.push(file);
     }
     runtime.recheck();
+    evidence.recheck();
     checkDiscoveryScope(scope);
     return {version:1,machine:site.machine,root:site.root,stores,absent};
   } catch(error) {if(error instanceof UnexplainedPrivateStore)throw error;return fail();}
@@ -375,7 +399,7 @@ export async function discoverSources(site:Site, scope?:DiscoveryScope, proof?:R
     const top = roots.filter(root => !roots.some(other => other !== root && inside(other,root)));
     const covered = (p:string) => top.some(root => inside(root,p));
     const retired=proof && retiredInventoryFromProof(site,proof), retiredPaths=new Set(retired?.entries.map(entry=>entry.path) ?? []);
-    const pruned=pruneStores(top,scope.disposablePrefixes);
+    const pruned=pruneStores(top,scope.disposablePrefixes),evidence=runEvidenceBoundary(site);
     if (proof) {
       const pinned=proof.authority.scope(proof.state.spec);
       if (hash(canonicalJson(pinned))!==proof.state.spec.cut.scope ||
@@ -393,7 +417,7 @@ export async function discoverSources(site:Site, scope?:DiscoveryScope, proof?:R
     const global = join(site.root,"spider.db"), files = new Map<string,Entry>();
     const add = (file:unknown, scope:Scope, project?:unknown) => {
       const p = path(file), owner = project === undefined || project === null ? undefined : path(project);
-      if (!covered(p) || pruned(p) || owner && (!covered(owner) || pruned(owner)) || p === global) fail();
+      if (!covered(p) || pruned(p) || evidence.contains(p) || owner && (!covered(owner) || pruned(owner) || evidence.contains(owner)) || p === global) fail();
       let entry = files.get(p);
       if (!entry) {entry = {scope,owners:new Set()}; files.set(p,entry);}
       if (entry.scope !== scope || scope === "worktree" && owner && entry.owners.size && !entry.owners.has(owner)) fail();
@@ -424,10 +448,11 @@ export async function discoverSources(site:Site, scope?:DiscoveryScope, proof?:R
       const folders = rows(db,"roam_folder_associations","path,worktree_key,repo_key");
       const workspaces = rows(db,"roam_workspace_maps","repo_key,workspace_id,path");
       const repos = rows(db,"roam_repo_maps","repo_key,path");
-      for (const r of rows(db,"session_bindings","worktree_root")) if (pruned(path(r.worktree_root))) fail();
-      for (const r of rows(db,"run_routes","db_path")) if (pruned(path(r.db_path))) fail();
-      for (const r of [...folders,...workspaces,...repos]) if (pruned(path(r.path))) fail();
-      for (const r of projects) if (pruned(path(r.real_path))) fail();
+      const hidden=(value:unknown)=>{const file=path(value);return pruned(file) || evidence.contains(file);};
+      for (const r of rows(db,"session_bindings","worktree_root")) if (hidden(r.worktree_root)) fail();
+      for (const r of rows(db,"run_routes","db_path")) if (hidden(r.db_path)) fail();
+      for (const r of [...folders,...workspaces,...repos]) if (hidden(r.path)) fail();
+      for (const r of projects) if (hidden(r.real_path)) fail();
       const cursors = rows(db,"roam_cursors","peer_machine,peer_stream");
       const locations = rows(db,"roam_locations","session_id,file");
       const byKey = new Map<string,Row>();
@@ -501,7 +526,7 @@ export async function discoverSources(site:Site, scope?:DiscoveryScope, proof?:R
     });
     const runtime=scanPrivateState(site,new Set([...files.keys(),...retiredPaths]));
     const budget={remaining:LIMIT-runtime.selected.size};
-    const walked=scan(top,file=>file===runtime.root || pruned(file),budget);
+    const walked=scan(top,file=>file===runtime.root || evidence.contains(file) || pruned(file),budget);
     for(const file of runtime.selected){
       walked.add(file);
       // Keep each selected sidecar under its actual name, including mixed case.
@@ -551,6 +576,7 @@ export async function discoverSources(site:Site, scope?:DiscoveryScope, proof?:R
     // select the runtime tree itself (or an ancestor) as a backup input.
     const selectedDirs:string[]=[];
     for(const file of new Set([...state,...transcriptRoots])){
+      if(evidence.overlaps(file))fail();
       if(inside(file,runtime.root))fail();
       if(!inside(runtime.root,file))continue;
       if(lstatSync(file).isDirectory())selectedDirs.push(file);
@@ -607,6 +633,7 @@ export async function discoverSources(site:Site, scope?:DiscoveryScope, proof?:R
     const body = {sources,stores:[global,...files.keys()].sort(order),state:[...state].sort(order),replyBytes:identity.limits.replyBytes,...(retired?{retired}:{})};
     if (canonicalJson(readLocalIdentity(site.root)) !== canonicalJson(identity)) fail();
     runtime.recheck();
+    evidence.recheck();
     checkDiscoveryScope(scope);
     return {...body,digest:digestInventory(body)};
   } catch(error) {if(error instanceof UnexplainedPrivateStore)throw error;return fail();}

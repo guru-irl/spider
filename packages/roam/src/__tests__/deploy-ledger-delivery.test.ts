@@ -1,3 +1,9 @@
+import {prepareLedger,type PrepareBindings} from '../deploy-ledger-prepare';
+import {physicalBindings} from '../deploy-hub-bindings';
+import {artifactPath} from '../deploy-wire';
+import {syncBackup} from '../deploy-sync-process';
+import { readV14Stream,streamDigests } from "../deploy-v14-streams";
+import {helperPins} from './deploy-helper-fixture';
 import { createHash } from "node:crypto";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -6,7 +12,7 @@ import { openSqliteRaw } from "@spider/db-core";
 import { describe, expect, it, onTestFinished } from "vitest";
 import { canonicalJson, type Artifact } from "../deploy-wire";
 import { deployFakes } from "./deploy-fakes";
-import { finalSync, observeStreams, withDeliveryPorts, type DeliveryContext, type DeliveryPorts, type Driver, type Inventory, type Pin, type StreamSample, type SyncRow } from "../deploy-ledger-delivery";
+import { finalSync, observeStatuses, observeStreams, withDeliveryPorts, type DeliveryContext, type DeliveryPorts, type Driver, type Inventory, type Pin, type StreamSample, type SyncRow } from "../deploy-ledger-delivery";
 
 const hub = "00000000-0000-4000-8000-000000000001";
 const one = "00000000-0000-4000-8000-000000000002";
@@ -18,6 +24,18 @@ const run = "20000000-0000-4000-8000-000000000001";
 const hash = (bytes:Buffer|string) => createHash("sha256").update(bytes).digest("hex");
 const bytes = (value:unknown) => Buffer.from(canonicalJson(value));
 function artifact(value:Buffer,name = "evidence.json"):Artifact { return {name,sha256:hash(value),bytes:value.length}; }
+
+// One relayed change, with independent v14 batch receipts in each direction.
+const change={seq:1,change_id:"saved-edit",entity:"global_memory",row_key:"memo",op:"delete",hlc_ms:1,hlc_count:0,
+  origin_machine:hub,origin_stream:streamHub,writer_session:null,writer_epoch:null,schema_version:14,body_json:null,wire_json:null};
+function receipt(peer_machine:string,peer_stream:string) {
+  const batch_id=`from-${peer_machine}`;
+  const header={protocol:1,schema:14,batchId:batch_id,senderMachine:peer_machine,senderStream:peer_stream,storeKey:"global",after:0,through:1,count:1};
+  const record={seq:1,changeId:"saved-edit",entity:"global_memory",rowKey:"memo",op:"delete",clock:{ms:1,count:0,machine:hub,stream:streamHub},
+    writerSession:null,writerEpoch:null,schema:14,body:null};
+  const sha256=hash(`${JSON.stringify(header)}\n${JSON.stringify(record)}\n`);
+  return {peer_machine,peer_stream,batch_id,after_seq:0,through_seq:1,sha256,applied_at:150};
+}
 
 function fixture() {
   const f = deployFakes();
@@ -56,22 +74,34 @@ function fixture() {
     {machine:two,startedAt:130,finishedAt:150,code:0,reason:"ok"},
   ];
   const old=Object.fromEntries(machines.map((machine,i) => [machine,String(i+1).repeat(64)]));
-  const context:DeliveryContext = {hub,scope:"c".repeat(64),backupA,sites:machines.map((machine,i) => ({machine,core:`core-${i}`,old:old[machine],inventory:inventory[machine],inventoryDigest:digests[machine],backup:backups[machine],backupObservation:backupObservations[machine],ageLimitMs:100,common:["global"],expectedOperations:machine===hub ? [] : ["pull","push"]})),
+  const context:DeliveryContext = {hub,scope:"c".repeat(64),backupA,sites:machines.map((machine,i) => ({machine,core:`core-${i}`,old:old[machine],inventory:inventory[machine],inventoryDigest:digests[machine],backup:backups[machine],backupObservation:backupObservations[machine],ageLimitMs:100,common:["global"]})),
     configured:[{machine:one,core:"core-1"},{machine:two,core:"core-2"}],pending:{map:0,launch:0,operation:0,move:0},grant:{helper:"a".repeat(64),peers:[one,two],exclusive:true}};
-  const state = {missing:false,wrongStream:false,staleSecond:false,hubCursorOne:7,headOne:3,lost:false,alive:false,closed:0,started:0,statusBad:"",provisionBad:"",cohortDrift:false};
+  const state = {missing:false,wrongStream:false,staleSecond:false,hubCursorOne:1,headOne:1,historyBad:"",lost:false,alive:false,closed:0,started:0,statusBad:"",provisionBad:"",cohortDrift:false};
   let round = 0, cohortCount=0;
   const sampleCounts:Record<string,number>={};
   const makeSample = (machine:string):StreamSample => {
     const pass = Math.floor(round++ / 3);
     const cursors = machine === hub
-      ? [{sender:one,stream:streamOne,through:3},{sender:two,stream:streamTwo,through:4}]
-      : [{sender:hub,stream:state.wrongStream && machine === one ? streamTwo : streamHub,through:machine === one ? state.hubCursorOne : 7}];
-    return {version:1,machine,inventory:digests[machine],capturedAt:state.staleSecond && pass === 1 ? 159 : 160+pass,unassigned:[],
-      stores:[{key:"global",stream:machine === hub ? streamHub : machine === one ? streamOne : streamTwo,head:machine === hub ? 7 : machine === one ? state.headOne : 4,
-        cursors:state.missing && machine === hub ? cursors.filter(c => c.sender !== one) : cursors}]};
+      ? [{sender:one,stream:streamOne,through:state.headOne},{sender:two,stream:streamTwo,through:1}]
+      : [{sender:hub,stream:state.wrongStream && machine === one ? streamTwo : streamHub,through:machine === one ? state.hubCursorOne : 1}];
+    // A hub receipt and matching cursor are insufficient if the peer skipped the change.
+    const missing=state.historyBad==='absent';
+    if(missing && machine===hub)cursors[0].through=0;
+    const receipts=machine===hub ? [receipt(one,streamOne),receipt(two,streamTwo)] : [receipt(hub,streamHub)];
+    if (machine===hub && (missing || state.historyBad==="missing-return")) receipts.shift();
+    if (machine===one && state.historyBad==="missing-forward") receipts.pop();
+    if (machine===one && state.historyBad==="forged") receipts[0].sha256="a".repeat(64);
+    const changes=machine===one && missing?[]:machine===one && state.historyBad==="skip" ? [{...change,row_key:"different"}] : [change];
+    const store={key:'global',stream:machine===hub?streamHub:machine===one?streamOne:streamTwo,
+      head:machine===one?(missing?0:state.headOne):1,changes,receipts,
+      cursors:state.missing && machine===hub?cursors.filter(c=>c.sender!==one):cursors};
+    const stamps=streamDigests(machine,store);
+    if(machine===one && state.historyBad==='digest')stamps.historySha256=hash('wrong');
+    return {version:1,machine,inventory:digests[machine],capturedAt:state.staleSecond && pass===1?159:160+pass,unassigned:[],
+      stores:[{...store,digests:stamps}]};
   };
   const d = {
-    run:{spec:{run}},cut:{helper:"a".repeat(64),scope:"c".repeat(64),old},sites:machines,
+    run:{spec:{run}},cut:{helperManifestSha256:'a'.repeat(64),helper:helperPins(machines,"a".repeat(64)),scope:"c".repeat(64),old},sites:machines,
     async effect(machine:string,verb:string,input:Pin["ref"],ordinal:number) {
       if (verb === "db:sync") {
         if (machine!==hub || canonicalJson(input)!==canonicalJson(backupA) || ordinal!==0) throw Error("invalid-sync");
@@ -98,8 +128,7 @@ function fixture() {
     async readPin(_d,pin) {const data=records.get(originKey(pin));if (!data) throw Error("missing");return data;},
     async statuses() {
       const rows=[one,two].map(machine => ({machine,connected:machine!==one || state.statusBad!=="disconnected",lastSyncAt:machine === one ? state.statusBad==="outside-window" ? 121 : 119 : 149,
-        observedAt:machine===one && state.statusBad==="stale" ? 0 : machine===one && state.statusBad==="early" ? 125 : 155,backlog:machine===one && state.statusBad==="backlog" ? null : 0,
-        operations:machine===one && ["missing-operation","omit-both"].includes(state.statusBad) ? [{id:"pull",code:0}] : [{id:"pull",code:0},{id:"push",code:0}],expectedOperations:machine===one && state.statusBad==="omit-both" ? ["pull"] : ["pull","push"]}));
+        observedAt:machine===one && state.statusBad==="stale" ? 0 : machine===one && state.statusBad==="early" ? 125 : 155,backlog:machine===one && state.statusBad==="backlog" ? null : 0}));
       return {rows,ref:observation(rows,"status.json")};
     },
     async syncRows() {return windows;},async prior() {return state.started ? "existing" : "unpublished";},async settle() {return state.alive ? "in-flight" : "gone";},async close() {state.closed++;},
@@ -115,9 +144,11 @@ describe("cold stream observation",() => {
     onTestFinished(() => rmSync(root,{recursive:true,force:true}));
     const file=join(root,"store.db"), db=openSqliteRaw(file);
     try {
-      db.exec("CREATE TABLE roam_meta (id INTEGER, machine_id TEXT, stream_id TEXT, store_key TEXT); CREATE TABLE roam_changes (seq INTEGER); CREATE TABLE roam_cursors (peer_machine TEXT, peer_stream TEXT, last_seq INTEGER)");
+      db.exec("CREATE TABLE roam_meta (id INTEGER, machine_id TEXT, stream_id TEXT, store_key TEXT); PRAGMA user_version=14; CREATE TABLE roam_receipts (peer_machine TEXT,peer_stream TEXT,after_seq INTEGER,batch_id TEXT); CREATE TABLE roam_cursors (peer_machine TEXT, peer_stream TEXT, last_seq INTEGER)");
       db.prepare("INSERT INTO roam_meta VALUES (1,?,?,?)").run(hub,streamHub,"global");
-      db.prepare("INSERT INTO roam_changes VALUES (7)").run();
+      db.exec(`CREATE TABLE roam_changes (${Object.keys(change).join(",")})`);
+      const insert=db.prepare(`INSERT INTO roam_changes VALUES (${Object.keys(change).map(()=>"?").join(",")})`);
+      for (let seq=1;seq<=7;seq++) insert.run(...Object.values({...change,seq,change_id:`change-${seq}`}));
       db.prepare("INSERT INTO roam_cursors VALUES (?,?,?)").run(one,streamOne,3);
     } finally {db.close();}
     chmodSync(file,0o600);
@@ -129,19 +160,29 @@ describe("cold stream observation",() => {
       retired:{run,action:"a".repeat(64),auditSha256:"b".repeat(64),entries:[],counts:{absent:0,legacy:0,orphanBinding:0,staleBinding:0,stub:0}}};
     const inventory:Inventory={...data,digest:hash(canonicalJson(data))};
     const f=fixture();
-    const result=await withDeliveryPorts(f.ports,() => observeStreams(site,inventory,at));
+    const observe=(origin:typeof at)=>observeStreams(site,inventory,origin,f.ports.cold,files=>files.map(file=>readV14Stream(file,hub)));
+    const windows=[{machine:one,startedAt:1,finishedAt:4,code:0,reason:'done'}];
+    const status={machine:one,connected:true,lastSyncAt:3,observedAt:5,backlog:0};
+    const statuses=()=>observeStatuses(site,inventory,at,f.ports.cold,windows,[{machine:one,common:["global"]}],copies=>{
+      expect(copies[0]).not.toBe(file);
+      expect(readFileSync(copies[0])).toEqual(original);
+      return [status];
+    });
+    expect(await statuses()).toEqual([status]);
+    status.lastSyncAt=6;await expect(statuses()).rejects.toThrow();
+    const result=await observe(at);
     const raw=readFileSync(join(site.runDir,run,at.action,at.slot,result.name));
     expect(hash(raw)).toBe(result.sha256);
     expect(JSON.parse(raw.toString())).toMatchObject({machine:hub,stores:[{key:"global",stream:streamHub,head:7,cursors:[{sender:one,stream:streamOne,through:3}]}]});
     expect(readFileSync(file)).toEqual(original);
-    await expect(withDeliveryPorts(f.ports,() => observeStreams(site,inventory,at))).rejects.toThrow();
+    await expect(observe(at)).rejects.toThrow();
     expect(readFileSync(join(site.runDir,run,at.action,at.slot,result.name))).toEqual(raw);
     mkdirSync(join(site.runDir,run,at.action,"in"),{mode:0o700});
-    await expect(withDeliveryPorts(f.ports,() => observeStreams(site,inventory,{...at,slot:"in"}))).rejects.toThrow();
+    await expect(observe({...at,slot:"in"})).rejects.toThrow();
     writeFileSync(`${file}-wal`,"unaccounted",{mode:0o600});
     const later={...at,action:"c".repeat(64)};
     mkdirSync(join(site.runDir,run,later.action,later.slot),{recursive:true,mode:0o700});
-    await expect(withDeliveryPorts(f.ports,() => observeStreams(site,inventory,later))).rejects.toThrow();
+    await expect(observe(later)).rejects.toThrow();
     expect(readFileSync(file)).toEqual(original);
   });
 });
@@ -203,7 +244,7 @@ describe("final delivery",() => {
     try {expect(read.prepare("SELECT value FROM edits").all()).toEqual([{value:"saved-edit"}]);} finally {read.close();}
   });
   it("later peer advances hub head",async () => {
-    const lagged=fixture();lagged.state.hubCursorOne=6;
+    const lagged=fixture();lagged.state.hubCursorOne=0;
     await expect(withDeliveryPorts(lagged.ports,() => finalSync(lagged.d,lagged.backupA))).rejects.toThrow();
     const complete=fixture();
     const proof=await withDeliveryPorts(complete.ports,() => finalSync(complete.d,complete.backupA));
@@ -211,6 +252,17 @@ describe("final delivery",() => {
     expect(proof.from).toMatchObject({run,slot:"act"});
     const saved=JSON.parse((await complete.d.read(hub,proof)).toString());
     expect(saved.sync.ref.artifact.name).toBe("sync.json");
+    expect(saved.verdicts.map((v:{peer:string})=>v.peer)).toEqual([one,two]);
+    for(const verdict of saved.verdicts){
+      expect(verdict).toMatchObject({cutSha256:hash(bytes(complete.d.cut)),delivered:true,stores:[{key:'global',gaps:[]}]});
+      for(const [name,machine] of [['hub',hub],['peer',verdict.peer]]){
+        const side=verdict.stores[0][name];
+        expect(side.machine).toBe(machine);
+        expect(side.changesSha256).toBe(hash(bytes([change])));
+        expect(side.originsSha256).toBe(hash(bytes([['saved-edit',hub,streamHub]])));
+        for(const field of ['cursorsSha256','receiptsSha256','historySha256','originalsSha256'])expect(side[field]).toMatch(/^[0-9a-f]{64}$/);
+      }
+    }
     expect(saved.cohortChecks).toHaveLength(2);
     expect(saved.provisions).toHaveLength(3);
     expect(saved.samples.map((sample:unknown[]) => sample.length)).toEqual([3,3]);
@@ -219,9 +271,14 @@ describe("final delivery",() => {
     const f=fixture();f.state.missing=true;f.state.headOne=0;
     await expect(withDeliveryPorts(f.ports,() => finalSync(f.d,f.backupA))).rejects.toThrow();
   });
-  it.each(["disconnected","stale","early","outside-window","backlog","missing-operation","omit-both"] as const)("rejects %s status",async kind => {
+  it.each(["disconnected","stale","early","outside-window","backlog"] as const)("rejects %s status",async kind => {
     const f=fixture();f.state.statusBad=kind;
     await expect(withDeliveryPorts(f.ports,() => finalSync(f.d,f.backupA))).rejects.toThrow();
+  });
+  it.each(["missing-return","missing-forward","forged","skip","digest"])("blocks backup B with matching heads but %s evidence",async fault=>{
+    const f=fixture();f.state.historyBad=fault;
+    await expect(withDeliveryPorts(f.ports,()=>finalSync(f.d,f.backupA))).rejects.toThrow("delivery-held");
+    expect(f.state.started).toBe(1);
   });
   it.each(["wrongStream","staleSecond"] as const)("rejects %s evidence",async kind => {
     const f=fixture();f.state[kind]=true;
@@ -308,4 +365,95 @@ describe("final delivery",() => {
     expect(f.state.alive).toBe(true);
     expect(f.state.started).toBe(1);
   });
+});
+
+
+it('requires a complete observed A set for the same preparation before sync',()=>{
+  const parent=hash('prepare'),machines=[hub,one,two];
+  function pin(machine:string,name:string,slot='act'):Pin {
+    return {machine,ref:{artifact:artifact(bytes(machine),name),from:{run,action:hash(machine+name),slot}}};
+  }
+  const backups=machines.map(machine=>pin(machine,'backup.json'));
+  const publication=pin(hub,'backup-set.json'),observed=pin(hub,'backup-reads.json',`observe-${'a'.repeat(32)}`);
+  observed.ref.from.action=publication.ref.from.action;
+  const results=[...backups,publication].map((pin,i)=>({parent,target:pin.machine,verb:i===machines.length?'pin:backup-a':'db:backup-a',
+    result:{outcome:'success',pin}}));
+  const readback={generation:'A',source:publication,readings:machines.map(m=>pin(m,'backup-read.json',observed.ref.from.slot))};
+  const state={spec:{run,machines,hub},children:results,producers:[observed]} as unknown as import('../fleet-migration').MigrationState;
+  const select=()=>syncBackup(state,parent,publication.ref,()=>bytes(readback));
+  expect(select()).toEqual(backups[0].ref);
+  results[1].parent=hash('elsewhere');expect(select).toThrow();results[1].parent=parent;
+  readback.readings[1]=readback.readings[2];expect(select).toThrow();
+  readback.readings[1]=pin(one,'backup-read.json',observed.ref.from.slot);
+  observed.ref.from.action=hash('substitute');expect(select).toThrow();
+});
+
+
+it('publishes only the completed sync and its two exact journaled stream passes',async()=>{
+  const f=fixture(),parent=hash('parent'),site={...deployFakes().site,role:'hub' as const,machine:hub};
+  site.runDir=mkdtempSync(join(tmpdir(),'sync-journal-'));
+  onTestFinished(()=>rmSync(site.runDir,{recursive:true,force:true}));
+  const nonce='30000000-0000-4000-8000-000000000001';
+  const spec={hub,machines:f.d.sites,run,cut:f.d.cut} as import('../fleet-migration').MigrationSpec;
+  let published:Pin|undefined;
+  f.ports.publish=async(_,proof)=>{
+    const child=(verb:string,sample:number,pin:Pin,input:Pin)=>({verb,sample,parent,step:'prepare',action:pin.ref.from.action,
+      target:pin.machine,input,result:{outcome:'success',pin}});
+    const children=[child('db:sync',0,proof.sync,{machine:hub,ref:f.backupA}),
+      ...proof.samples.flatMap((group,i)=>group.map(pin=>child('db:streams',i,pin,proof.context.sites.find(s=>s.machine===pin.machine)!.inventory)))];
+    const state={spec,children,producers:[],roots:[{intent:{step:'prepare',action:parent},result:null}]} as unknown as import('../fleet-migration').MigrationState;
+    const channel={fresh:(pin:Pin)=>f.ports.readPin(f.d,pin),evidence:{},revoked:{}} as unknown as import('../deploy-hub-channel').HubChannel;
+    const bindings=physicalBindings(channel,spec,site,async()=>state);
+    const observe=()=>bindings.observe(parent,proof.sync,nonce,{} as never,proof);
+    const last=children.pop()!;
+    await expect(observe()).rejects.toThrow('delivery');children.push(last);
+    const sample=last.sample;last.sample=0;
+    await expect(observe()).rejects.toThrow('delivery');last.sample=sample;
+    const verdict=proof.verdicts[0],cut=verdict.cutSha256;
+    verdict.cutSha256=hash('other-cut');await expect(observe()).rejects.toThrow('delivery');verdict.cutSha256=cut;
+    const digests=verdict.stores[0].peer,history=digests.historySha256;
+    digests.historySha256=hash('wrong-history');await expect(observe()).rejects.toThrow('delivery');digests.historySha256=history;
+    published=await observe();
+    expect(published.ref.from).toEqual({run,action:proof.sync.ref.from.action,slot:`observe-${nonce.replaceAll('-','')}`});
+    const {from,artifact}=published.ref;
+    const data=readFileSync(artifactPath(site,run,from.action,from.slot,artifact.name));
+    expect(data).toEqual(bytes(proof));
+    const read=f.d.read;f.d.read=async(m,ref)=>ref===published?.ref?data:read(m,ref);
+    return published.ref;
+  };
+  const result=await withDeliveryPorts(f.ports,()=>finalSync(f.d,f.backupA));
+  expect(result).toEqual(published?.ref);
+});
+
+
+it.each([true,false])('zero-exit sync reaches backup B only if the peer installed the change (missing=%s)',async missing=>{
+  const {d,ports,context,backupA,state,windows}=fixture();
+  const scope={cohort:d.sites,limits:Object.fromEntries(d.sites.map(m=>[m,{partBytes:1024,planBytes:1024}]))};
+  context.scope=hash(bytes(scope));Object.assign(d.cut,{id:'ledger-v15',mode:'trial',release:hash('release'),scope:context.scope});
+  Object.assign(d.run.spec,{hub,machines:d.sites});
+  if(missing)state.historyBad='absent';
+  const effect=d.effect,actions:string[]=[];
+  d.effect=async(target,verb,input,sample)=>{
+    actions.push(verb);
+    const site=context.sites.find(s=>s.machine===target)!;
+    if(verb==='db:backup-b')throw Error('reached-backup-B');
+    if(verb==='db:inventory'||verb==='db:settle')return site.inventory.ref;
+    if(verb==='db:backup-a')return site.backup.ref;
+    return effect(target,verb,input,sample);
+  };
+  const observation={machine:hub,ref:{...backupA,from:{...backupA.from,slot:`observe-${'e'.repeat(32)}`}}};
+  const preparation:Partial<PrepareBindings>={scopeDocument:async()=>bytes(scope),projectScope:()=>scope,completed:async()=>null,
+    cold:m=>ports.fresh(d,m),input:async()=>backupA,pinBackups:async()=>({machine:hub,ref:backupA}),observePins:async()=>observation,
+    syncIntent:async()=>null,compareInventory:async()=>{},recover:async()=>{},
+    delivery:async driver=>({machine:hub,ref:await withDeliveryPorts(ports,()=>finalSync(driver,backupA))})};
+  const read=d.read;
+  ports.publish=async(_,proof)=>{
+    const body=bytes(proof),ref={...observation.ref,artifact:artifact(body,'delivery.json')};
+    d.read=async(machine,pin)=>pin===ref?body:read(machine,pin);return ref;
+  };
+  await expect(prepareLedger(d,preparation as PrepareBindings)).rejects.toThrow(missing?'delivery-held':'reached-backup-B');
+  expect(state.started).toBe(1);
+  expect(windows.every(w=>w.code===0)).toBe(true);
+  expect(actions.filter(verb=>verb==='db:streams')).toHaveLength(2*d.sites.length);
+  expect(actions.includes('db:backup-b')).toBe(!missing);
 });

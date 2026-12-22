@@ -1,3 +1,4 @@
+import {helperPins} from './deploy-helper-fixture';
 import { createHash } from "node:crypto";
 import { expect, test } from "vitest";
 import { canonicalJson } from "../deploy-wire";
@@ -12,7 +13,7 @@ const expectBytes=bytes([{kind:"absent-registration"},{kind:"legacy-store"}]);
 const protectBytes=Buffer.from("/protected\n");
 const retire={expectSha256:hash(expectBytes),protectSha256:hash(protectBytes),counts:{absent:1,stub:0,legacy:1,staleBinding:0,orphanBinding:0}};
 const scope={cohort:[{id:machine,core:"one"},{id:other,core:"two"}],limits:{[machine]:{partBytes:1,planBytes:1},[other]:{partBytes:1,planBytes:1}},
-  release:h("1"),old:{[machine]:h("2"),[other]:h("3")},helper:h("4"),policy:h("5"),window:{start:1,end:10},retire:{[machine]:retire}};
+  release:h("1"),old:{[machine]:h("2"),[other]:h("3")},helperManifestSha256:'a'.repeat(64),helper:helperPins([machine,other],h("4")),policy:h("5"),window:{start:1,end:10},retire:{[machine]:retire}};
 const spec={run,machines:[machine,other],cut:{scope:hash(bytes(scope))}};
 const ref=(name:string,content:Buffer,slot:string,action:string)=>({artifact:{name,sha256:hash(content),bytes:content.length},from:{run,action,slot}});
 const expectRef=ref("expect.json",expectBytes,"in",h("a")), protectRef=ref("protect.txt",protectBytes,"in",h("b"));
@@ -57,4 +58,24 @@ test("an absent per-site retirement is an explicit authenticated skip",()=>{
   expect(()=>verifyRetirementInputs(spec,machine,f.document,f.auth)).toThrow();
   const wrong={...scope,retire:{}};
   expect(()=>verifyRetirementInputs(spec,other,f.document,{...f.auth,scope:()=>wrong})).toThrow();
+});
+
+test("replay recomputes disposable table and content totals from pinned entries",()=>{
+  const content={openTodos:1,todos:2,decisions:3,runs:4,sessions:5};
+  const entry={kind:"disposable-registration",table:"projects",id:1,rowDigest:h("e"),paths:["/trees/a","/trees/a/store.db"],
+    stores:[{path:"/trees/a/store.db",sha256:h("f"),counts:content}]};
+  const expected=bytes([entry]),expectRef=ref("expect.json",expected,"in",h("a"));
+  const doc=ref("inputs.json",bytes({version:1,verb:"catalog:retire",mode:"retire",expect:expectRef,protect:protectRef}),"inputs",h("c"));
+  const files=new Map([[canonicalJson(doc),bytes({version:1,verb:"catalog:retire",mode:"retire",expect:expectRef,protect:protectRef})],
+    [canonicalJson(expectRef),expected],[canonicalJson(protectRef),protectBytes]]);
+  const verify=(runs:number,prefix:string)=>{
+    const approved={...retire,expectSha256:hash(expected),disposablePrefixes:[prefix],counts:{...retire.counts,absent:0,legacy:0,
+      disposable:1,tables:{projects:1},content:{...content,stores:1,runs}}};
+    const scoped={...scope,retire:{[machine]:approved}};
+    return verifyRetirementInputs({...spec,cut:{scope:hash(bytes(scoped))}},machine,doc,
+      {scope:()=>scoped,read:(_spec,_target,pin)=>files.get(canonicalJson(pin))!});
+  };
+  expect(verify(4,"/trees")).toMatchObject({mode:"retire"});
+  expect(()=>verify(5,"/trees")).toThrow();
+  expect(()=>verify(4,"/tree")).toThrow();
 });

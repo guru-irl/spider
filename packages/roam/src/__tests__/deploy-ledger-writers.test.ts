@@ -1,3 +1,9 @@
+import { piSessionId } from "./deploy-session-fixture";
+import {requireRecoveryCensus} from '../deploy-recovery-roster';
+import {recoveryCensus} from '../deploy-roster';
+import {claimIdLock} from '@spider/herdr/sessions/id-lock';
+import {helperPins} from './deploy-helper-fixture';
+import { withStartedWorker } from '../deploy-started-worker';
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { processStartIdentity } from '@spider/herdr/jobs/handoff';
@@ -39,7 +45,7 @@ function fixture() {
   processRow(2, 'excluded');
   function owner(pid: number) {
     processRow(pid, 'owner');
-    const sessionId = `s${pid}` as SessionId, birth = `p${pid}`, identity = { pid, startIdentity: birth };
+    const sessionId = piSessionId(pid) as SessionId, birth = `p${pid}`, identity = { pid, startIdentity: birth };
     const home = { sessionId, owner: { pid, birth }, machine: site.machine, role: 'ordinary' as const, epoch: 1, build: 'build' };
     const session: Session = { home, uid, boot, core: 'core', terminal: `t${pid}`, cwd: '/work', file: `/sessions/${sessionId}`, kind: 'managed', launcher: 'herdr-pane', createdAt: 1, provider: 'p', model: 'm', thinking: 'off' };
     saved.push(session);
@@ -62,8 +68,18 @@ function fixture() {
     snap.auxiliaries = [{ pid: 30, birth: 'p30', kind: 'broker', uid }];
     evidence.sockets.push({ pid: 30, path: endpoint, clients });
   }
-  return { site, evidence, io, owner, broker, processRow, handles, snap, inventory, scan: () => observeLedgerWriters(site, saved, inventory, io) };
+  return { site, evidence, io, owner, broker, processRow, handles, snap, inventory, saved, scan: () => observeLedgerWriters(site, saved, inventory, io) };
 }
+
+it('accepts a specifically authorized busy unchanged owner only during recovery observation',async()=>{
+  const f=fixture(),session=f.owner(11);
+  f.snap.rows[0].presence.turn={active:true,since:1,seq:1,renewedAt:2};
+  expect((await f.scan()).unknown).toBeGreaterThan(0);
+  const scan=observeLedgerWriters as unknown as (site:typeof f.site,saved:typeof f.saved,inventory:typeof f.inventory,io:typeof f.io,
+    options:{busyOwners:ReadonlySet<string>})=>ReturnType<typeof observeLedgerWriters>;
+  expect((await scan(f.site,f.saved,f.inventory,f.io,{busyOwners:new Set([session.home.sessionId])})).unknown).toBe(0);
+  expect((await scan(f.site,f.saved,f.inventory,f.io,{busyOwners:new Set(['other'])})).unknown).toBeGreaterThan(0);
+});
 
 it('discovers former writers without opening even an unsettled catalog',async()=>{
   const f=fixture(),root=mkdtempSync(join(tmpdir(),'independent-writers-'));onTestFinished(()=>rmSync(root,{recursive:true,force:true}));
@@ -84,11 +100,11 @@ it('excludes stray holders and uninhibited restarters before settlement, then cl
   for (const file of [global,journal,stray]) writeFileSync(file,'fixture',{mode:0o600});
   const site={...f.site,root,agentDir:agent},q={run:'run',action:digest,role:'act',verb:'db:settle',step:'prepare',target:site.machine} as Request;
   const former={machine:site.machine,stores:[global,stray],state:[journal],transcripts:[]};
-  let held=false,inhibited=true,incomplete=false,ownerBirth:string|null=null,holderPid=555;const scanned:string[][]=[];
+  let held=false,inhibited=true,incomplete=false,otherHuman=false,ownerBirth:string|null=null,holderPid=555;const scanned:string[][]=[];
   const io={async former(){return former;},async roster(){return {owners:[{session:'saved',pid:71,birth:'old'}],stopped:['saved']};},
     async probe(pid:number){return pid===71?(ownerBirth?{birth:ownerBirth}:null):{birth:'step'};},async step(){return {pid:99,birth:'step'};},
     async restarters(){return inhibited?{strictness:'migration' as const,ok:true as const}:{strictness:'migration' as const,ok:false as const,reason:'unsafe'};},
-    holders(paths:readonly string[]){scanned.push([...paths]);return Object.assign(new Map(held?[[stray,[holderPid]]]:[]),{fallbackProcesses:incomplete?1:0});}};
+    holders(paths:readonly string[]){scanned.push([...paths]);return Object.assign(new Map(held?[[stray,[holderPid]]]:[]),{fallbackProcesses:incomplete?1:0,otherHuman,requiresPrivate:otherHuman});}};
   expect(await excludePreSettlementWriters(site,q,[root],[],io)).toEqual(former);
   expect(scanned[0]).toContain(stray);
   held=true;await expect(excludePreSettlementWriters(site,q,[root],[],io)).rejects.toThrow('ledger-writer-incomplete');
@@ -97,6 +113,23 @@ it('excludes stray holders and uninhibited restarters before settlement, then cl
   ownerBirth='old';await expect(excludePreSettlementWriters(site,q,[root],[],io)).rejects.toThrow('ledger-writer-incomplete');
   ownerBirth='reused';await expect(excludePreSettlementWriters(site,q,[root],[],io)).resolves.toEqual(former);ownerBirth=null;
   incomplete=true;await expect(excludePreSettlementWriters(site,q,[root],[],io)).rejects.toThrow('ledger-writer-incomplete');incomplete=false;
+  otherHuman=true;
+  for (const dirPath of [root,roam,agent,join(root,'work'),dir]) chmodSync(dirPath,0o700);
+  await expect(excludePreSettlementWriters(site,q,[root],[],io)).resolves.toEqual(former);
+  chmodSync(stray,0o644);chmodSync(dir,0o755);
+  await expect(excludePreSettlementWriters(site,q,[root],[],io)).resolves.toEqual(former);
+  for(const [target,mode,restore] of [[stray,0o664,0o644],[stray,0o666,0o644],[dir,0o775,0o755],[dir,0o777,0o755]] as const){
+    // Change only after the final scan so the initial inventory cannot catch it.
+    let passes=0;
+    const drift={...io,holders(paths:readonly string[]){
+      const result=io.holders(paths);
+      if(++passes===2)chmodSync(target,mode);
+      return result;
+    }};
+    await expect(excludePreSettlementWriters(site,q,[root],[],drift)).rejects.toThrow('ledger-writer-incomplete');
+    expect(passes).toBe(2);chmodSync(target,restore);
+  }
+  otherHuman=false;
   inhibited=false;await expect(excludePreSettlementWriters(site,q,[root],[],io)).rejects.toThrow('migration-restarters-required');
   const inventory={...f.inventory,sources:{...f.inventory.sources,machine:site.machine,globalRoot:root,transcriptRoots:[]},stores:[global],state:[journal]};
   expect(()=>requireWriterCoverage(site,inventory,former)).toThrow('ledger-writer-incomplete');
@@ -122,12 +155,12 @@ function retirementGrant(f:ReturnType<typeof fixture>) {
   const workers=Object.fromEntries(machines.map(id=>[id,sha(id)])), d=sha('release');
   const expected=bytes([{kind:'absent-registration'}]), protect=Buffer.alloc(0);
   const scope={cohort:machines.map((id,i)=>({id,core:`core-${i}`})),limits:Object.fromEntries(machines.map(id=>[id,{partBytes:1,planBytes:1}])),
-    release:d,old:workers,helper:d,policy:d,window:{start:1000,end:Number.MAX_SAFE_INTEGER},retire:{[target]:{expectSha256:hash(expected),protectSha256:hash(protect),
+    release:d,old:workers,helperManifestSha256:'a'.repeat(64),helper:helperPins(Object.keys(workers),d),policy:d,window:{start:1000,end:Number.MAX_SAFE_INTEGER},retire:{[target]:{expectSha256:hash(expected),protectSha256:hash(protect),
       counts:{absent:1,stub:0,legacy:0,staleBinding:0,orphanBinding:0}}}};
   const base:FleetSpec={version:2,run,hub,machines,readyAt:1000,archiveSha256:d,releaseSha256:d,schema:15,runtime:'node',...workerPins(run,workers),
     build:fixtureBuild,homes:[],rosterSha256:d,scopeSha256:d,authoritySha256:d,settings:workers,drainBudgetMs:120000};
   const spec:MigrationSpec={...base,version:3,generations:Object.fromEntries(machines.map(id=>[id,1])),cutPin:{attempt,sha256:d,bytes:42},
-    cut:{id:'ledger-v15',mode:'trial',attempt,approval:d,scope:sha(scope),release:d,old:workers,helper:d,policy:d,window:scope.window,environment:'isolated'}};
+    cut:{id:'ledger-v15',mode:'trial',attempt,approval:d,scope:sha(scope),release:d,old:workers,helperManifestSha256:'a'.repeat(64),helper:helperPins(Object.keys(workers),d),policy:d,window:scope.window,environment:'isolated'}};
   const files=new Map<string,Buffer>();
   const ref=(name:string,content:Buffer,slot:string,action:string)=>({artifact:{name,sha256:hash(content),bytes:content.length},from:{run,action,slot}});
   const er=ref('expect.json',expected,'in',sha('expect')),pr=ref('protect.txt',protect,'in',sha('protect'));
@@ -194,12 +227,12 @@ it('a complete stopped scan resolves only the inventory gap', async () => {
 it('attributes a shared listener to exactly its connected owners', async () => {
   const f = fixture(); f.owner(10); f.owner(11); f.owner(12); f.broker(12, 10);
   f.snap.unknown = 2; f.snap.unknownWriters = [{ kind: 'inventory-incomplete' }, { kind: 'broker', pid: 30, birth: 'p30' }];
-  expect(await f.scan()).toMatchObject({ unknown: 0, brokers: [{ pid: 30, birth: 'p30', clients: ['s10', 's12'] }] });
+  expect(await f.scan()).toMatchObject({ unknown: 0, brokers: [{ pid: 30, birth: 'p30', clients: [piSessionId(10), piSessionId(12)] }] });
 });
 
 it('requires a matching authoritative resident and local binding', async () => {
   const f = fixture(), session = f.owner(10); session.kind = 'resident'; session.home.epoch = null; f.evidence.homes = [];
-  f.evidence.residents.push({ session: 's10', machine: f.site.machine, root: '/work', file: '/sessions/s10' });
+  f.evidence.residents.push({ session: piSessionId(10), machine: f.site.machine, root: '/work', file: `/sessions/${piSessionId(10)}` });
   expect((await f.scan()).unknown).toBe(0);
   f.evidence.bindings = [];
   expect((await f.scan()).unknown).toBeGreaterThan(0);
@@ -270,6 +303,41 @@ function temporary() {
   onTestFinished(() => rmSync(root, { recursive: true, force: true }));
   return root;
 }
+it('a verified live writer cannot stand in for a missing or invalid turn observation', async()=>{
+  const f=fixture(),site={...f.site,runDir:temporary()};f.owner(11);
+  const at={run:'00000000-0000-4000-8000-000000000001',action:digest,slot:'act'};
+  mkdirSync(join(site.runDir,at.run,at.action,at.slot),{recursive:true,mode:0o700});
+  async function sample(){
+    const snapshot=await f.scan();expect(snapshot.unknown).toBe(0);
+    return recoveryCensus(site,at,f.saved,new Set(),snapshot);
+  }
+  await expect(sample()).rejects.toThrow('invalid-session');
+  const idle={active:false,seq:1,since:1,renewedAt:2};
+  f.snap.rows[0].presence.turn={...idle,renewedAt:-1};
+  await expect(sample()).rejects.toThrow('invalid-session');
+  f.snap.rows[0].presence.turn=idle;
+  await expect(sample()).resolves.toMatchObject({valid:true,unknown:0,turns:[{state:'idle'}]});
+});
+it('keeps the v14 successor turn unproven and requires its exact lock and verified tree',async()=>{
+  const f=fixture(),site={...f.site,runDir:temporary()};f.owner(11);
+  const at={run:'00000000-0000-4000-8000-000000000001',action:digest,slot:'act'};
+  mkdirSync(join(site.runDir,at.run,at.action,at.slot),{recursive:true,mode:0o700});
+  const tree={treeSha256:digest,build:fixtureBuild[0].slice('SPIDER_BUILD_ID='.length)};
+  f.saved[0].home.build=tree.build;
+  f.snap.rows[0].presence.build={sha:'dd8901f',builtAt:'2026-01-01T00:00:00.000Z',version:'1.2.3',dirty:false};
+  const snapshot=await f.scan();expect(snapshot.unknown).toBe(0);
+  const row=snapshot.rows[0],lock=row.lock!;
+  const census=()=>recoveryCensus(site,at,f.saved,new Set(),snapshot,tree);
+  row.lock={...lock,identity:{...lock.identity,startIdentity:'reused'}};
+  expect(census).toThrow('invalid-session');row.lock=lock;
+  row.presence.turn={active:false,seq:0,since:0,renewedAt:-1};
+  expect(census).toThrow('invalid-session');delete row.presence.turn;
+  const proof=census(),home=f.saved[0].home;
+  expect(proof).toMatchObject({valid:false,unknown:1,turns:[{state:'unproven',reason:'v14-no-turn-renewal',seq:null,since:null,renewedAt:null,owner:home.owner}]});
+  expect(()=>requireRecoveryCensus(proof,[home],home.sessionId,[],true)).toThrow('recovery-writer-unverified');
+  expect(()=>requireRecoveryCensus(proof,[home],home.sessionId,[],true,tree)).not.toThrow();
+  expect(()=>requireRecoveryCensus({...proof,unknown:2},[home],home.sessionId,[],true,tree)).toThrow('recovery-writer-unverified');
+});
 it('reads non-roster runs from a disposable v14 diagnostic copy', async () => {
   const f = fixture(), root = temporary(), file = join(root, 'spider.db'), config = join(root, 'config');
   const store = openSqliteRaw(file);
@@ -398,4 +466,106 @@ it('rejects an owner holding a previously unseen store outside the enrolled root
   const f = fixture(); f.owner(10);
   f.handles.set(10, [{ path: '/retired/project.db-wal', dev: 7n, ino: 50n, deleted: false }]);
   expect((await f.scan()).unknown).toBeGreaterThan(0);
+});
+
+it('checks fresh same-user processes against protected files, ancestry and executable identity',async()=>{
+  const f=fixture(),former=await f.io.former!();
+  f.evidence.pins=[];f.evidence.files=f.evidence.files.filter(x=>x.path!=='/synthetic/config');
+  const run='00000000-0000-4000-8000-000000000020';
+  const basis={former,roots:[f.site.root],transcriptRoots:[],sessions:[],reobserve:f.io.former!,authority:{
+    rosterSha256:digest,formerWritersSha256:digest,snapshot:{artifact:{name:'snapshot.json',bytes:1,sha256:digest},from:{run,action:'snapshot' as const,slot:'act'}}}};
+  let command='editor',path='/bin/editor',held=false;
+  f.io.holders=async()=>new Map(held?[[db,[2]]]:[]);
+  f.io.table=async()=>`2 1 2 501 ${command}`;
+  f.io.argv=async()=>[command];
+  f.io.probe=async()=>({uid:501,boot:f.snap.boot,birth:'p2',executable:digest,path});
+  const scan=async()=>(await observeLedgerWriters(f.site,[],basis,f.io)).unknown;
+  expect(await scan()).toBe(0);
+  f.handles.set(2,[{dev:1n,ino:2n,path:db,deleted:false}]);
+  expect(await scan()).toBe(1);
+  f.handles.clear();held=true;expect(await scan()).toBe(1);
+  held=false;command='pi';expect(await scan()).toBe(1);
+  command='editor';path='/bin/spider';expect(await scan()).toBe(1);
+  path='/bin/editor';command='node /pkg/dist/roam/cli.mjs roam deploy-job';expect(await scan()).toBe(1);
+  const dir=mkdtempSync(join(tmpdir(),'worker-'));
+  onTestFinished(()=>rmSync(dir,{recursive:true,force:true}));
+  f.site.runDir=dir;
+  const slot='act',action=digest,pid=process.pid,birth='worker-birth';
+  const q={run,action,slot,verb:'refresh' as const,inputsSha256:digest} as const;
+  const file=(name:string)=>artifactPath(f.site,run,action,slot,name);
+  mkdirSync(join(dir,run,action,slot),{recursive:true,mode:0o700});
+  writeFileSync(file('request.json'),canonicalJson(q),{mode:0o600});
+  f.io.table=async()=>`${pid} 1 ${pid} 501 ${command}`;
+  f.io.probe=async()=>({uid:501,boot:f.snap.boot,birth,executable:digest,path:'/bin/node'});
+  const worker=()=>withStartedWorker(q,slot,scan);
+  expect(await worker()).toBe(1);
+  writeFileSync(file('started.json'),canonicalJson({pid,birth}),{mode:0o600});
+  expect(await scan()).toBe(1);
+  expect(await worker()).toBe(0);
+  writeFileSync(file('started.json'),canonicalJson({pid,birth:'reused'}));
+  expect(await worker()).toBe(1);
+});
+
+it('recognizes only the started worker’s exact pending handoff at the second restart census',async()=>{
+  const f=fixture(),root=mkdtempSync(join(tmpdir(),'restart-writers-'));
+  onTestFinished(()=>rmSync(root,{recursive:true,force:true}));
+  const site={...f.site,root,runDir:join(root,'runs')},row=f.owner(10),session=row.home.sessionId;
+  const run='00000000-0000-4000-8000-000000000020',slot='act',action=digest,pid=process.pid,birth='worker-birth',boot=f.snap.boot;
+  const q={run,action,slot,verb:'dispatch',inputsSha256:digest} as const;
+  mkdirSync(join(site.runDir,run,action,slot),{recursive:true,mode:0o700});
+  for(const [name,value] of [['request.json',q],['started.json',{pid,birth}]] as const)
+    writeFileSync(artifactPath(site,run,action,slot,name),canonicalJson(value),{mode:0o600});
+  const lock=await claimIdLock(join(root,'herdr'),session,{pid,startIdentity:birth},async()=>({kind:'absent'}),{bootId:async()=>boot});
+  await lock.prepareHandoff(action,row.file,row.core);
+  const stores=[join(root,'spider.db')],state=[join(root,'roam','journal.db')],former={machine:site.machine,stores,state,transcripts:[row.file]};
+  const scope={roots:[root],transcriptRoots:['/sessions'],former,sessions:[row],reobserve:async()=>former,authority:{rosterSha256:digest,
+    formerWritersSha256:digest,snapshot:{artifact:{name:'snapshot.json',bytes:1,sha256:digest},from:{run,action:'snapshot' as const,slot:'act'}}}};
+  f.io.former=scope.reobserve;f.io.argv=async()=>['node'];f.io.holders=async()=>new Map();
+  f.io.table=async()=>`${pid} 1 ${pid} 501 node /pkg/dist/roam/cli.mjs roam deploy-job`;
+  f.io.probe=async id=>id===pid?{uid:501,boot,birth,executable:digest,path:'/bin/node'}:null;
+  f.evidence.files=[...stores,...state,row.file].map((path,index)=>({path,dev:1n,ino:BigInt(index+1)}));
+  f.evidence.pins=[];f.evidence.claims=[{session,pid,birth,boot}];
+  const pending={kind:'pending',session,id:action},held={kind:'lock',session,pid,birth};
+  Object.assign(f.snap,{rows:[],absent:[row.home.owner],unknown:2,unknownWriters:[pending,held]});
+  const scan=(id:string)=>observeLedgerWriters(site,[row],scope,f.io,{preparing:{session,action:id}});
+  expect((await scan(action)).unknown).toBeGreaterThan(0);
+  await withStartedWorker(q,slot,async()=>{
+    expect((await scan(action)).unknown).toBe(0);
+    expect((await scan('b'.repeat(64))).unknown).toBeGreaterThan(0);
+    f.snap.unknownWriters=[pending,{...held,birth:'other'}];expect((await scan(action)).unknown).toBeGreaterThan(0);
+  });
+});
+
+it('preserves a named legacy broker refusal without leaking arbitrary census errors',async()=>{
+  const f=fixture();
+  f.io.evidence=async()=>{throw Error('v14-broker-silent');};
+  await expect(f.scan()).rejects.toThrow('v14-broker-silent');
+  f.io.evidence=async()=>{throw Error('v14-broker-not-a-code');};
+  expect((await f.scan()).unknown).toBeGreaterThan(0);
+});
+
+it.each(['', '-wal', '-shm', '-journal'])('never excludes a Herdr events listener holding a store%s', async suffix => {
+  const f=fixture(),owner=f.owner(11),client=join(temporary(),'hc');
+  writeFileSync(client,'client',{mode:0o755});
+  f.evidence.pins.shift();
+  const child={session:owner.home.sessionId,pid:12,birth:'p12',kind:'herdr-events' as const,argv0:client,
+    argvPrefix:['events','--json'],clientSha256:createHash('sha256').update('client').digest('hex')};
+  f.evidence.pins.push({pid:12,uid:f.snap.uid,boot:f.snap.boot,birth:'p12',role:'child',executable:digest,child});
+  const former={machine:f.site.machine,stores:[db],state:['/synthetic/config','/synthetic/roam/journal.db'],transcripts:[owner.file]};
+  const basis={authority:{},sessions:f.saved,roots:['/synthetic'],transcriptRoots:['/sessions'],former,reobserve:async()=>former} as unknown as import('../deploy-trial-authority').PreStopScope;
+  f.io.former=basis.reobserve;
+  f.io.table=async()=>`11 1 11 ${f.snap.uid} pi\n12 11 11 ${f.snap.uid} hc events --json`;
+  f.io.probe=async pid=>({uid:f.snap.uid,boot:f.snap.boot,birth:`p${pid}`,executable:digest});
+  f.io.argv=async()=>[client,'events','--json'];
+  const scan=()=>observeLedgerWriters(f.site,f.saved,basis,f.io);
+  f.io.holders=async()=>new Map();
+  expect((await scan()).unknown).toBe(0);
+  f.io.holders=async()=>new Map([[db+suffix,[12]]]);
+  expect((await scan()).unknown).toBeGreaterThan(0);
+  f.io.holders=async()=>new Map();
+  const file={path:db+suffix,dev:1n,ino:suffix?77n:2n};
+  if(suffix)f.evidence.files.push(file);
+  expect((await scan()).unknown).toBe(0);
+  f.handles.set(12,[{...file,deleted:false}]);
+  expect((await scan()).unknown).toBeGreaterThan(0);
 });

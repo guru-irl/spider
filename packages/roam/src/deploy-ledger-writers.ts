@@ -2,6 +2,8 @@ import type { StrictSnapshot } from "./deploy-snapshot-types";
 export type { StrictSnapshot } from "./deploy-snapshot-types";
 import type { FormerWriters } from "./deploy-writer-types";
 export type { FormerWriters } from "./deploy-writer-types";
+import { userDataDirectory, userDataFile } from "./user-data-integrity";
+import {startedWorker} from './deploy-started-worker';
 import {identifyDescendants,processArguments} from './deploy-trial-children';
 import type {KnownPiChild,ObservedPiChild} from './deploy-ledger-pause';
 import type {PreStopScope} from './deploy-stop-types';
@@ -11,7 +13,7 @@ import { createHash } from 'node:crypto';
 import { lstat, readdir, realpath } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { listIdLockOwners } from '@spider/herdr/sessions/id-lock';
+import { inspectIdLock, listIdLockOwners } from '@spider/herdr/sessions/id-lock';
 import { createSessionLeases } from '@spider/herdr/sessions/lease';
 import { parseJournalJson } from '@spider/db-core/roam/codec';
 import { createProcessPresence } from '@spider/herdr/sessions/presence';
@@ -21,7 +23,7 @@ import type { SessionId as JournalSessionId } from '@spider/herdr/contracts';
 import { inspectIntentViews } from './intent';
 import { validJob } from './fleet-observe';
 import type { Digest } from './fleet-record';
-import { artifactPath, canonicalJson, encodeRequest, strictFleetJson, type Request, type Session, type Site } from './deploy-wire';
+import { artifactPath, brokerHold, canonicalJson, encodeRequest, strictFleetJson, type Request, type Session, type Site } from './deploy-wire';
 import { processStartIdentity } from '@spider/herdr/jobs/handoff';
 import { privateBytes } from './fleet-observe';
 import { requireChildIntent } from './deploy-ledger-grant';
@@ -48,6 +50,7 @@ export type LedgerEvidence = {
   pins: Pin[]; residents: Resident[]; sockets: Listener[];
 };
 export type WriterIO = {
+  holders?(scope:PreStopScope):Promise<HolderScan>;
   argv?(pid:number):Promise<readonly string[]>;
   table(): Promise<string>;
   descriptors(pid: number): Promise<readonly Descriptor[]>;
@@ -95,7 +98,7 @@ export async function formerWriters(site: Site, roots: readonly string[],retired
     check(roots.length && roots.every(canonical) && retired.every(path=>canonical(path) && roots.some(root=>path===root || path.startsWith(root+'/'))));
     const retiredPaths=new Set(retired);
     const stores = new Set<string>(), state = new Set<string>(), transcripts = new Set<string>();
-    for (const root of roots) check((await lstat(root)).isDirectory() && await realpath(root) === root);
+    for (const root of roots) check(userDataDirectory(await lstat(root)) && await realpath(root) === root);
     const enrolled = (path: string) => roots.some(root => path === root || path.startsWith(root + '/'));
     const add = (paths: Set<string>, value: unknown) => {
       check(typeof value === 'string' && canonical(value) && enrolled(value));
@@ -104,15 +107,14 @@ export async function formerWriters(site: Site, roots: readonly string[],retired
     const global = join(site.root, 'spider.db'), history = journal(site), herdr = join(site.root, 'herdr');
     add(stores, global); add(state, history);
     check(enrolled(site.agentDir));
-    const privateInfo = async (path: string) => {
+    const dataInfo = async (path: string) => {
       const info = await lstat(path);
-      check(info.uid === process.getuid!() && await realpath(path) === path);
-      check(info.isDirectory() ? (info.mode & 0o7777) === 0o700 : info.isFile() && info.nlink === 1 && (info.mode & 0o7777) === 0o600);
+      check((userDataDirectory(info) || userDataFile(info)) && await realpath(path) === path);
       return info;
     };
     const walk = async (directory: string, depth: number) => {
       check(depth >= 0 && enrolled(directory));
-      const info = await privateInfo(directory);
+      const info = await dataInfo(directory);
       if (!info.isDirectory()) {
         if (options.independent && /\.db-(?:wal|shm|journal|mj[^/]*)$/.test(directory)) return;
         if (directory.endsWith('.jsonl')) add(transcripts, directory);
@@ -128,6 +130,7 @@ export async function formerWriters(site: Site, roots: readonly string[],retired
       check(enrolled(path));
       try { await lstat(path); }
       catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return; throw error; }
+      check(userDataDirectory(await lstat(dirname(path))));
       await walk(path, 12);
     };
     for (const name of ['processes', 'terminals', 'leases', 'resume-starts', 'id-locks', 'handoffs', 'feed-writers', 'jobs', 'launch-environments']) await ifPresent(join(herdr, name));
@@ -148,7 +151,7 @@ export async function formerWriters(site: Site, roots: readonly string[],retired
       if (mapping.launchRecorded) check(await readRecordedLaunch(mapping));
       add(transcripts, mapping.owner.sessionFile);visit(mapping);
     }
-    for (const { intent } of await inspectIntentViews(site.root)) {add(transcripts, intent.file);visit(intent);}
+    for (const { intent } of await inspectIntentViews(site.root, "discovery")) {add(transcripts, intent.file);visit(intent);}
     const jobPrefix = join(jobJournalRoot(site.root), 'sessions') + '/';
     for (const path of state) {
       if (dirname(path) === join(herdr, 'leases')) {
@@ -171,12 +174,22 @@ export async function formerWriters(site: Site, roots: readonly string[],retired
         } else visit(item);
       }
     }
+    // Check unsettled database inputs without opening SQLite or adding transient
+    // sidecars to the set of paths that must remain identical after a stop.
+    for (const file of [history, ...stores]) {
+      for (const path of [file, `${file}-wal`, `${file}-shm`, `${file}-journal`]) {
+        const info = await lstat(path).catch(error => {
+          if (error.code !== 'ENOENT') throw error;
+        });
+        if (info) check(userDataFile(info) && await realpath(path) === path && userDataDirectory(await lstat(dirname(path))));
+      }
+    }
     if (options.independent) return {machine:site.machine,stores:[...stores].sort(),state:[...state].sort(),transcripts:[...transcripts].sort()};
     // The later inventory coverage pass follows routes in the settled copies.
     const queue = new Set([history, ...stores]);
     for (const file of queue) {
       if (retiredPaths.has(file)) continue;
-      check((await privateInfo(file)).isFile());
+      check((await dataInfo(file)).isFile());
       const db = openDiagnosticSnapshot(file); check(db);
       try {
         const has = (name: string) => !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name);
@@ -221,7 +234,7 @@ export type PreSettlementWriterIO = {
   /** Authenticated action and started record, including this process's birth. */
   step(site:Site,q:Request):Promise<{pid:number;birth:string}>;
   restarters(site:Site,q:Request):Promise<RestarterCheck>;
-  /** An all-process shared holder scan. Any inaccessible process must be reported. */
+  /** A shared holder scan with complete same-user coverage and UID trust evidence. */
   holders(paths:readonly string[]):HolderScan;
 };
 
@@ -254,20 +267,21 @@ async function preSettlementDatabasePaths(roots:readonly string[],known:readonly
     const before=await lstat(path,{bigint:true});
     check(!before.isSymbolicLink() && await realpath(path)===path && before.uid===BigInt(process.getuid!()));
     if (before.isDirectory()) {
+      check(userDataDirectory(before));
       const names=(await readdir(path)).sort(order);entries+=names.length;check(entries<=100000);
       for (const name of names) {check(!/[\x00-\x1f\x7f]/.test(name));stack.push(join(path,name));}
       const after=await lstat(path,{bigint:true});
       check(before.dev===after.dev && before.ino===after.ino && before.mtimeNs===after.mtimeNs && before.ctimeNs===after.ctimeNs);
     } else {
       check(before.isFile());
-      if (/\.(?:db|sqlite|sqlite3)(?:-wal|-shm)?$/i.test(path) || /-journal$/.test(path) || /\.db-mj[^/]*$/.test(path)) files.add(path);
+      if (/\.(?:db|sqlite|sqlite3)(?:-wal|-shm)?$/i.test(path) || /-journal$/.test(path) || /\.db-mj[^/]*$/.test(path)) {check(userDataFile(before));files.add(path);}
     }
   }
   for (const file of known) {
     check(canonical(file) && roots.some(root=>file===root || file.startsWith(root+'/')));
     for (const name of [file,`${file}-wal`,`${file}-shm`,`${file}-journal`]) {
       const info=await lstat(name,{bigint:true}).catch(error=>{if (error.code==='ENOENT') return null;throw error;});
-      if (info) {check(info.isFile() && !info.isSymbolicLink() && info.nlink===1n && await realpath(name)===name);files.add(name);}
+      if (info) {check(userDataFile(info) && await realpath(name)===name);files.add(name);}
     }
   }
   return [...files].sort(order);
@@ -303,6 +317,11 @@ export async function excludePreSettlementWriters(site:Site,q:Request,roots:read
           check(file===catalog || file===`${catalog}-journal` || file===`${catalog}-wal` || file===`${catalog}-shm` || file.startsWith(`${catalog}-mj`));
         }
       }
+    }
+    if (holders.requiresPrivate || holders.otherHuman) for (const file of paths) {
+      const info=await lstat(file), directory=dirname(file), parent=await lstat(directory);
+      check(userDataFile(info) && userDataDirectory(parent) &&
+        await realpath(file)===file && await realpath(directory)===directory);
     }
     check((await io.probe(own.pid))?.birth===own.birth && canonicalJson({site,q,roots,known})===seal);
     return {former,roster,paths};
@@ -390,16 +409,22 @@ function records(site: Site, input: Inventory, data: LedgerEvidence) {
   check(routes.every(route => runs.has(route)));
   return sessions;
 }
-async function claims(site: Site, input: Pick<Inventory,'state'>, data: LedgerEvidence) {
+async function claims(site: Site, input: Pick<Inventory,'state'>, data: LedgerEvidence, scope?: PreStopScope) {
   const root = join(site.root, 'herdr');
-  for (const lock of await listIdLockOwners(root)) {
+  const locks = await listIdLockOwners(root);
+  for (const lock of locks) {
     data.claims.push({ session: lock.sessionId, pid: lock.identity.pid, birth: lock.identity.startIdentity, boot: lock.bootId });
   }
   const mappings = await createTerminalRegistry(root).list(), leases = createSessionLeases(root);
-  for (const { owner } of mappings) {
+  // A new terminal can leave its predecessor registered. Its files and
+  // process claims stay in the scan, but it cannot own the current lease.
+  const prior = scope?.priorTerminals && new Set(mappings.map(m => m.owner.sessionId)).size !== mappings.length
+    ? await scope.priorTerminals(scope.former, mappings) : new Set<string>();
+  const active = mappings.filter(m => !prior.has(terminalIdentityKey(m.owner.terminal)));
+  for (const { owner } of active) {
     data.panes.push({ session: owner.sessionId, core: owner.terminal.coreId, terminal: owner.terminal.terminalId, file: owner.sessionFile, cwd: owner.cwd });
   }
-  for (const { intent, supervision } of await inspectIntentViews(site.root)) {
+  for (const { intent, supervision } of await inspectIntentViews(site.root, "discovery")) {
     check(supervision.kind !== 'launching');
     if (supervision.kind === 'live') {
       const { pid, startTime, bootId } = supervision.identity;
@@ -409,11 +434,17 @@ async function claims(site: Site, input: Pick<Inventory,'state'>, data: LedgerEv
   const prefix = join(jobJournalRoot(site.root), 'sessions') + '/';
   for (const path of input.state) {
     if (dirname(path) === join(root, 'leases')) {
-      const match = mappings.filter(({ owner }) => owner.sessionFile && basename(path) === `${registryHash(owner.sessionFile)}.json`);
+      const match = active.filter(({ owner }) => owner.sessionFile && basename(path) === `${registryHash(owner.sessionFile)}.json`);
       check(match.length === 1 && match[0].owner.sessionFile);
-      const lease = await leases.get(match[0].owner.sessionFile);
-      check(lease?.bootId);
-      data.claims.push({ session: match[0].owner.sessionId, pid: lease.pid, birth: lease.startIdentity, boot: lease.bootId });
+      const session = match[0].owner.sessionId, lease = await leases.get(match[0].owner.sessionFile);
+      check(lease);
+      // Switch and bookkeeping leases omit the boot. Only the ID lock for
+      // this exact session and process can independently establish it.
+      const owners = locks.filter(lock => lock.sessionId === session), lock = owners[0];
+      check(owners.length === 1 && lock.bootId && lock.identity.pid === lease.pid &&
+        lock.identity.startIdentity === lease.startIdentity && (lease.bootId === undefined || lease.bootId === lock.bootId));
+      check(!scope || scope.sessions.some(row => row.home.sessionId === session && row.boot === lock.bootId));
+      data.claims.push({ session, pid: lease.pid, birth: lease.startIdentity, boot: lock.bootId });
     }
     if (path.startsWith(join(root, 'resume-starts') + '/')) {
       const match = mappings.filter(({ owner }) => dirname(path) === join(root, 'resume-starts', terminalIdentityKey(owner.terminal)));
@@ -446,6 +477,7 @@ export async function readLedgerEvidence(site: Site, input: Basis, authority: Wr
     feeds: [...await readFeedWriterRecords(join(site.root, 'herdr'), uid)], sockets: await sockets(endpoint(site))
   };
   const sidecars = [...databases(site, input)].flatMap(file => ['-shm', '-wal', '-journal'].map(suffix => file + suffix));
+  const parents = new Set<string>();
   for (const path of new Set([...paths, ...sidecars])) {
     const info = await lstat(path, { bigint: true }).catch(error => {
       if (error.code === 'ENOENT' && !required.has(path)) return null;
@@ -454,24 +486,24 @@ export async function readLedgerEvidence(site: Site, input: Basis, authority: Wr
     if (!info) continue;
     const directory = !('authority' in input) && (input.sources.transcriptRoots.includes(path) ||
       ['locks','v0-locks','move-folder-locks'].some(name=>path===join(site.root,'roam',name)));
-    check(info.uid === BigInt(uid) && await realpath(path) === path && (directory
-      ? info.isDirectory() && (info.mode & 0o7777n) === 0o700n
-      : info.isFile() && info.nlink === 1n && (info.mode & 0o7777n) === 0o600n));
+    check(await realpath(path) === path && (directory ? userDataDirectory(info, uid) : userDataFile(info, uid)));
+    if (!directory) parents.add(dirname(path));
     data.files.push({ path, dev: info.dev, ino: info.ino });
   }
-  for (const path of ('authority' in input?input.transcriptRoots:input.sources.transcriptRoots)) {
+  for (const path of ('authority' in input ? input.transcriptRoots : input.sources.transcriptRoots)) parents.add(path);
+  for (const path of parents) {
     const info = await lstat(path);
-    check(info.isDirectory() && info.uid === uid && (info.mode & 0o7777) === 0o700 && await realpath(path) === path);
+    check(userDataDirectory(info, uid) && await realpath(path) === path);
   }
   const early='authority' in input;
-  await claims(site,early?input.former:input,data);
+  await claims(site,early?input.former:input,data,early?input:undefined);
   if(early){
     for(const {home,cwd} of input.sessions){
       data.bindings.push({session:home.sessionId,root:cwd});
       if(home.epoch!==null)data.homes.push({session:home.sessionId,machine:home.machine,epoch:home.epoch});
     }
   } else data.openSessions = [...records(site, input, data)];
-  const roots = new Set([...(early?[join(site.root,'scratch')]:readScratchRoots(site)), ...(early?input.former.stores:input.stores).map(file => join(dirname(file), 'scratch'))]);
+  const roots = early ? readScratchRoots(site,input.former.stores) : new Set([...readScratchRoots(site), ...input.stores.map(file => join(dirname(file), 'scratch'))]);
   for (const root of roots) {
     const scan = await scanBackgroundScratch('' as SessionId, root, { strict: true, inventoryOnly: true });
     check(scan.complete);
@@ -485,7 +517,11 @@ export async function readLedgerEvidence(site: Site, input: Basis, authority: Wr
 export function writerIO(site: Site, authority?: WriterAuthority, roots: readonly string[] = [],basis?:PreStopScope): WriterIO {
   const platform = ledgerPlatform(process.platform);
   return {
-    ...platform, argv:processArguments, former: () => basis?basis.reobserve():formerWriters(site, roots), async snapshot(target, saved) {
+    ...platform, argv:processArguments,
+    async holders(scope){
+      const paths=await preSettlementDatabasePaths(scope.roots,[...scope.former.stores,journal(site)]);
+      return productionAllHolders(paths);
+    }, former: () => basis?basis.reobserve():formerWriters(site, roots), async snapshot(target, saved) {
       check(isDeepStrictEqual(site, target));
       return basis?observeTrialProcesses(site,saved,basis):observeProcesses(site,saved);
     }, async evidence(input) {
@@ -495,7 +531,31 @@ export function writerIO(site: Site, authority?: WriterAuthority, roots: readonl
 }
 
 type ProcessRow = { pid: number; parent: number; group: number; uid: number; command: string };
-function parseTable(text: string) {
+export function deployExecutable(value:string):boolean {
+  return /(?:^|[\s/])(pi(?:-coding-agent)?|spider(?:[.-][\w.-]+)?|deploy-job)(?=\s|$)|\/(?:dist\/roam\/cli|intercom\/broker|subagent-supervisor)\.mjs(?=\s|$)/i.test(value);
+}
+
+async function freshExclusions(site:Site,input:PreStopScope,table:Map<number,ProcessRow>,pins:Map<number,Pin>,io:WriterIO){
+  const enrolled=new Set(pins.keys());
+  check(io.holders);
+  const held=await io.holders(input);
+  check(held instanceof Map && !held.fallbackProcesses && !held.otherHuman);
+  for(const pids of held.values())for(const pid of pids)check(enrolled.has(pid) && pins.get(pid)?.child?.kind!=='herdr-events');
+  for(const row of table.values()){
+    if(enrolled.has(row.pid))continue;
+    const seen=new Set([row.pid]);
+    for(let p=row.parent;table.has(p);p=table.get(p)!.parent){
+      check(!seen.has(p) && !enrolled.has(p));seen.add(p);
+    }
+    const live=await io.probe(row.pid);
+    check(live?.path);
+    if(row.pid===process.pid || deployExecutable(row.command) || deployExecutable(live.path))
+      check(startedWorker(site,input.authority.snapshot.from.run,row.pid,live.birth));
+    pins.set(row.pid,{pid:row.pid,role:'excluded',uid:live.uid,boot:live.boot,birth:live.birth,executable:live.executable,path:live.path});
+  }
+}
+
+export function parseWriterTable(text: string):Map<number,ProcessRow> {
   const table = new Map<number, ProcessRow>();
   for (const line of text.split('\n').filter(line => line.trim())) {
     const match = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\S.*)$/.exec(line);
@@ -506,7 +566,7 @@ function parseTable(text: string) {
   }
   check(table.size); return table;
 }
-function ownerMap(site: Site, saved: readonly Session[], snapshot: ProcessSnapshot, data: LedgerEvidence) {
+function ownerMap(site: Site, saved: readonly Session[], snapshot: ProcessSnapshot, data: LedgerEvidence, busyOwners:ReadonlySet<string>) {
   const owners = new Map<number, string>();
   check(new Set(saved.map(s => s.home.sessionId)).size === saved.length);
   check(new Set(saved.map(s => s.home.owner?.pid)).size === saved.length);
@@ -516,7 +576,7 @@ function ownerMap(site: Site, saved: readonly Session[], snapshot: ProcessSnapsh
     check(session && expected && home && terminal && lock && process.kind === 'live' && process.pi);
     const { pid, birth } = process;
     check(!owners.has(pid) && ![...owners.values()].includes(session) && process.uid === snapshot.uid && canonical(process.executable));
-    check(!!presence.hcAddress && presence.hcAddress === terminal.address && !presence.turn?.active);
+    check(!!presence.hcAddress && presence.hcAddress === terminal.address && (!presence.turn?.active || busyOwners.has(session)) );
     check(presence.kind === 'top-level' && presence.pid === pid && presence.startIdentity === birth && presence.sessionFile === expected.file);
     check(lock.identity.pid === pid && lock.identity.startIdentity === birth && lock.bootId === snapshot.boot && lock.pendingOperationId === null && lock.pendingFile === null && lock.pendingCoreId === null);
     check(isDeepStrictEqual(expected.home, { ...home, role: expected.home.role }) && home.owner?.pid === pid && home.owner.birth === birth && home.machine === site.machine);
@@ -586,7 +646,20 @@ function brokerProof(site: Site, snapshot: ProcessSnapshot, data: LedgerEvidence
     return { pid: socket.pid, birth: broker.birth, clients };
   });
 }
-function checkLegacy(snapshot: ProcessSnapshot, data: LedgerEvidence, brokers: StrictSnapshot['brokers'], children:readonly KnownPiChild[]) {
+type Preparing={session:string;action:string};
+/** The launcher holds the target's ID lock for exactly one handoff while
+ * checking the full roster a second time, immediately before terminal.run. */
+async function preparedWorker(site:Site,input:Basis,saved:readonly Session[],snapshot:ProcessSnapshot,handoff?:Preparing){
+  if(!handoff)return;
+  const {session,action}=handoff,row=saved.find(s=>s.home.sessionId===session);
+  check('authority' in input && row?.home.owner && snapshot.absent.some(item=>isDeepStrictEqual(item,row.home.owner)));
+  const lock=await inspectIdLock(join(site.root,'herdr'),session),pid=process.pid;
+  check(lock && lock.identity.pid===pid && lock.bootId===snapshot.boot && lock.pendingOperationId===action &&
+    lock.pendingFile===row.file && lock.pendingCoreId===row.core && startedWorker(site,input.authority.snapshot.from.run,pid,lock.identity.startIdentity));
+  return {session,action,pid,birth:lock.identity.startIdentity};
+}
+type Prepared=Awaited<ReturnType<typeof preparedWorker>>;
+function checkLegacy(snapshot: ProcessSnapshot, data: LedgerEvidence, brokers: StrictSnapshot['brokers'], children:readonly KnownPiChild[],prepared:Prepared) {
   const issues = snapshot.unknownWriters ?? [];
   check(snapshot.jobs.every(validJob));
   check(snapshot.unknown === issues.length && !snapshot.rosterProblems?.length && snapshot.busy.length === snapshot.details.length);
@@ -601,6 +674,12 @@ function checkLegacy(snapshot: ProcessSnapshot, data: LedgerEvidence, brokers: S
   const accounted: UnknownWriter[] = [{ kind: 'inventory-incomplete' },
   ...brokers.map(({ pid, birth }) => ({ kind: 'broker', pid, birth })),
   ...data.feeds.map(({ session, pid, birth }) => ({ kind: 'feed', session, pid, birth }))];
+  if(prepared){
+    const {session,action,pid,birth}=prepared;
+    const expected=[{kind:'pending',session,id:action},{kind:'lock',session,pid,birth}];
+    check(expected.every(item=>issues.some(issue=>isDeepStrictEqual(item,issue))));
+    accounted.push(...expected);
+  }
   for (const issue of issues) {
     const index = accounted.findIndex(expected => isDeepStrictEqual(expected, issue));
     check(index >= 0); accounted.splice(index, 1);
@@ -614,14 +693,15 @@ function stableSnapshot(snapshot: ProcessSnapshot) {
     })
   };
 }
-async function classify(site: Site, saved: readonly Session[], input: Basis, io: WriterIO, snapshot: ProcessSnapshot): Promise<StrictSnapshot> {
+async function classify(site: Site, saved: readonly Session[], input: Basis, io: WriterIO, snapshot: ProcessSnapshot, busyOwners:ReadonlySet<string>,handoff?:Preparing): Promise<StrictSnapshot> {
   check(io.former && io.evidence && snapshot.boot && Number.isSafeInteger(snapshot.uid) && snapshot.uid >= 0);
   const former = structuredClone(await io.former());
   if('authority' in input) check(isDeepStrictEqual(input.former,former));
   else requireWriterCoverage(site, input, former);
-  const table = parseTable(await io.table()), data = structuredClone(await io.evidence(input));
+  const table = parseWriterTable(await io.table()), data = structuredClone(await io.evidence(input));
   check(saved.every(s => ('authority' in input?input.transcriptRoots:input.sources.transcriptRoots).some(root => s.file.startsWith(`${root}/`))));
-  const owners = ownerMap(site, saved, snapshot, data);
+  check([...busyOwners].every(id=>saved.some(row=>row.home.sessionId===id)));
+  const owners = ownerMap(site, saved, snapshot, data, busyOwners);
   const brokers = brokerProof(site, snapshot, data, owners);
   const watched = watch(site, input, data);
   async function descendants(){
@@ -635,9 +715,15 @@ async function classify(site: Site, saved: readonly Session[], input: Basis, io:
     return identifyDescendants(site,owners,table,children,io.argv,io.probe);
   }
   const children=await descendants();
-  checkLegacy(snapshot, data, brokers, children.saved);
+  const prepared=await preparedWorker(site,input,saved,snapshot,handoff);
+  checkLegacy(snapshot, data, brokers, children.saved,prepared);
   const pins = new Map(data.pins.map(pin => [pin.pid, pin]));
-  check(pins.size === data.pins.length && pins.size === table.size);
+  check(pins.size === data.pins.length);
+  if('authority' in input){
+    check(data.pins.every(pin=>pin.role!=='excluded'));
+    await freshExclusions(site,input,table,pins,io);
+  }
+  check(pins.size === table.size);
   for (const row of snapshot.rows) {
     const owner = pins.get(row.presence.pid), terminal = row.terminal;
     check(owner?.role === 'owner' && owner.birth === row.presence.startIdentity && terminal && pins.get(terminal.pid)?.birth === terminal.birth);
@@ -649,6 +735,8 @@ async function classify(site: Site, saved: readonly Session[], input: Basis, io:
   for (const claim of data.claims) {
     check(positive(claim.pid) && claim.birth && claim.session);
     if (!table.has(claim.pid)) stopped.add(claim.pid);
+    else if(prepared && claim.session===prepared.session && claim.pid===prepared.pid)
+      check(claim.birth===prepared.birth && claim.boot===snapshot.boot && pins.get(claim.pid)?.birth===claim.birth);
     else check(owners.get(claim.pid) === claim.session && pins.get(claim.pid)?.birth === claim.birth && (claim.boot === undefined || claim.boot === snapshot.boot));
   }
   for (const item of snapshot.absent) {
@@ -688,7 +776,7 @@ async function classify(site: Site, saved: readonly Session[], input: Basis, io:
     }
     const fds = structuredClone(await io.descriptors(pid));
     for (const fd of fds) if (watched(fd, pin.role)) {
-      check(pin.role === 'owner' || pin.role === 'service' || pin.role === 'broker' || pin.role==='child');
+      check(pin.role === 'owner' || pin.role === 'service' || pin.role === 'broker' || pin.role==='child' && pin.child?.kind!=='herdr-events');
       holders.push({ pid, birth: before.birth, path: fd.path });
     }
     check(isDeepStrictEqual(before, await io.probe(pid)));
@@ -699,23 +787,31 @@ async function classify(site: Site, saved: readonly Session[], input: Basis, io:
   check(isDeepStrictEqual(data, await io.evidence(input)));
   check(isDeepStrictEqual(former, await io.former()));
   const final = await io.snapshot(site, saved);
-  checkLegacy(final, data, brokers,children.saved);
+  check(isDeepStrictEqual(prepared,await preparedWorker(site,input,saved,final,handoff)));
+  checkLegacy(final, data, brokers,children.saved,prepared);
   check(isDeepStrictEqual(children,await descendants()));
   check(isDeepStrictEqual(stableSnapshot(snapshot), stableSnapshot(final)));
   for (const { pid, before, fds } of readings) {
     check(isDeepStrictEqual(fds, await io.descriptors(pid)) && isDeepStrictEqual(before, await io.probe(pid)));
   }
-  check(isDeepStrictEqual(table, parseTable(await io.table())));
+  if('authority' in input){
+    const checked=new Map(data.pins.map(pin=>[pin.pid,pin]));
+    await freshExclusions(site,input,table,checked,io);
+    check(isDeepStrictEqual(pins,checked));
+  }
+  check(isDeepStrictEqual(table, parseWriterTable(await io.table())));
   const coverage = hash({ machine: site.machine, digest: 'authority' in input?input.authority:input.digest, former, saved, table: [...table.values()], readings, children:children.saved, data, owners: [...owners], brokers, holders });
   return { ...final, ...('authority' in input?{childPins:children.saved,children:children.observed}:{}), unknown: 0, unknownWriters: [], holders, brokers, coverage };
 }
 
-export async function observeLedgerWriters(site: Site, saved: readonly Session[], inventory: Basis, io: WriterIO): Promise<StrictSnapshot> {
+export async function observeLedgerWriters(site: Site, saved: readonly Session[], inventory: Basis, io: WriterIO,
+    options:{busyOwners?:ReadonlySet<string>;preparing?:Preparing}={}): Promise<StrictSnapshot> {
   let snapshot: ProcessSnapshot;
   try { snapshot = structuredClone(await io.snapshot(site, saved)); }
   catch { throw Error('ledger-snapshot-unavailable'); }
-  try { return await classify(site, saved, inventory, io, snapshot); }
-  catch {
+  try { return await classify(site, saved, inventory, io, snapshot, new Set(options.busyOwners??[]),options.preparing); }
+  catch (error) {
+    if(error instanceof Error && brokerHold(error.message))throw error;
     return {
       ...snapshot, unknown: positive(snapshot.unknown) ? snapshot.unknown : 1,
       unknownWriters: [...snapshot.unknownWriters ?? [], { kind: 'ledger-writer-incomplete' }], brokers: [],

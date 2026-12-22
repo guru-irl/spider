@@ -44,6 +44,17 @@ export async function observeCoreIdentity(binary: string, env: Readonly<NodeJS.P
   guardTestSocket({ binary, env });
   return parseCore(await invokeCli(binary, ['server', 'status', '--json'], env, undefined, undefined, options), env);
 }
+/** Keep private restart fields out of ordinary terminal summaries and event streams. */
+export async function getTerminalRecord(binary:string, env:Readonly<NodeJS.ProcessEnv>, coreId:string, address:string):Promise<unknown> {
+  const options={timeoutMs:5000};
+  const before=await observeCoreIdentity(binary,env,options);
+  if (before.coreId!==coreId || !/^[A-Za-z0-9_-]{1,64}$/.test(address)) throw new HerdrError('core-mismatch','Terminal core changed');
+  const record=object(await invokeCli(binary,['get',address,'--json'],env,1048576,undefined,options));
+  const after=await observeCoreIdentity(binary,env,options);
+  if (after.coreId!==coreId || after.socket!==before.socket || after.sessionNamespace!==before.sessionNamespace || record.address!==address)
+    throw new HerdrError('core-mismatch','Terminal identity changed');
+  return record;
+}
 export function machineAliases(m: Record<string, unknown>): string[] {
   const name = text(m.name);
   const target = m.via ? (typeof m.target === 'string' && /^(?:[\w.-]+@)?[\w.-]+$/.test(m.target) ? m.target : '') : text(m.target);

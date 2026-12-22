@@ -1,3 +1,10 @@
+import { piSessionId } from "./deploy-session-fixture";
+import {supervisorPublication} from '../deploy-box-driver';
+import type {ManagerCommandPorts} from '../maintenance-jobs';
+import {installedService} from '../deploy-service-replacement';
+import {legacyBoxTree} from '../deploy-mac';
+import {activateMigrationShim} from '../deploy-migration-adoption';
+import {applyFixture} from './deploy-migration-install-fixture';
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -16,7 +23,7 @@ function approved(archiveSha256: string, machine: string) {
   const manifest = enc({ version: 1, archiveSha256, entries: [] });
   const platforms = enc({ version: 1, archiveSha256, manifestSha256: hash(manifest), platforms: [] });
   const approval = enc({ version: 1, attempt: run, archiveSha256, manifestSha256: hash(manifest),
-    platformsSha256: hash(platforms), hub: machine, peers: [], controller: "controller" });
+    platformsSha256: hash(platforms), hub: machine, peers: [], controller: piSessionId(1) });
   return publicationRecordBytes(run, archiveSha256, approval, manifest, platforms);
 }
 function fileRef(name: string, sha256 = worker): InstallRef {
@@ -25,7 +32,7 @@ function fileRef(name: string, sha256 = worker): InstallRef {
 function shim(bundle: string) {
   return Buffer.from(`// spider STABLE shim, generated from scripts/extension-shim.mjs.\n// spider sqlite-addon-guard:v2\n  const bundle = ${JSON.stringify(bundle)};\n`);
 }
-async function fixture(crashOrdinal: number) {
+async function fixture(crashOrdinal: number,legacy=false) {
   const outer = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, "box-publication-")), root = join(outer, "site"), fake = deployFakes();
   mkdirSync(root, { mode: 0o700 });
   const site: Site = { ...fake.site, role: "box", root, agentDir: join(root, "agent"), runDir: join(root, "roam/deploy/runs") };
@@ -34,10 +41,12 @@ async function fixture(crashOrdinal: number) {
     newPkg = join(newRoot, "node_modules/@guru-irl/spider"), managerDirectory = join(root, "manager");
   for (const dir of [oldPkg, managerDirectory, join(home, "bin"), join(prefix, "bin"), join(site.agentDir, "extensions"), join(root, "roam/deploy")]) mkdirSync(dir, { recursive: true, mode: 0o700 });
   const oldFile = Buffer.from("old package"), file = join(oldPkg, "package.json"); writeFileSync(file, oldFile, { mode: 0o600 });
-  const priorTree = { version: 1, entries: [{ path: "package.json", kind: "file", sha256: hash(oldFile), mode: 0o600, exec: false }] };
+  const priorTree = legacy?legacyBoxTree(oldPkg):{ version: 1, entries: [{ path: "package.json", kind: "file", sha256: hash(oldFile), mode: 0o600, exec: false }] };
   const treeSha = hash(enc(priorTree)), oldRecord = approved(oldSha, site.machine), newRecord = approved(nextSha, site.machine);
-  const recordIO = localPublicationRecord("record", oldRoot, oldRecord), oldRecordStep = await recordIO.prepare("record", null, hash(oldRecord));
-  try { oldRecordStep.commit(); } finally { oldRecordStep.abort(); }
+  if(!legacy){
+    const recordIO = localPublicationRecord("record", oldRoot, oldRecord), oldRecordStep = await recordIO.prepare("record", null, hash(oldRecord));
+    try { oldRecordStep.commit(); } finally { oldRecordStep.abort(); }
+  }
   onTestFinished(() => {
     for (const path of [join(oldRoot, ".spider-deploy"), join(newRoot, ".spider-deploy")]) if (existsSync(path)) chmodSync(path, 0o700);
     rmSync(outer, { recursive: true, force: true });
@@ -84,7 +93,7 @@ async function fixture(crashOrdinal: number) {
   };
   const real = createBoxDriver(deps), driver: PublicationDriver = { ...real,
     async prepare(...args) { const result = await real.prepare(...args); observed = result.replacements; return result; } };
-  return { site, root, outer, inputs, first, second, observerNonce, oldPkg, newPkg, newRoot, pointer, shimPath, newShim, launcher, unitPath, driver,
+  return { deps, site, root, outer, job, inputs, first, second, observerNonce, oldPkg, newPkg, newRoot, pointer, shimPath, newShim, launcher, unitPath, driver,
     observed: () => observed!, setInputs: (value: InstallInputs) => { bound = value; }, setRunning: () => { running = true; },
     gates: () => gates, reloads: () => reloads, starts: () => starts };
 }
@@ -170,4 +179,137 @@ it.each([2, 4, 5])("continues a real box publication after replacement ordinal %
   expect(claim.name).toBe("publication.json"); expect(JSON.parse(readFileSync(f.pointer, "utf8"))).toBe(f.newPkg);
   expect(readFileSync(f.shimPath)).toEqual(f.newShim); expect(readFileSync(f.unitPath, "utf8")).toContain(join(f.newPkg, "dist/roam/supervisor.mjs"));
   expect(f.gates()).toBe(1); expect(f.reloads()).toBe(1); expect(f.starts()).toBe(0);
+});
+
+it('requires a site conversion latch and publishes the migration with the run notice still inert',async()=>{
+  const f=await fixture(99),m=applyFixture(f.site,f.first,f.inputs,f.newShim);
+  f.setInputs(m.inputs);
+  const driver=createBoxDriver({...f.deps,migration:m.migration});
+  const publish=()=>publishBox(f.site,f.first,driver);
+  const latch=m.state.firstApply;
+  m.state.firstApply=null;
+  await expect(publish()).rejects.toThrow('migration-install-latch');
+  m.state.firstApply=latch;m.state.progress.converted=false;
+  await expect(publish()).rejects.toThrow('migration-install-latch');
+  m.state.progress.converted=true;
+  expect(m.calls()).toBe(0);
+  expect((await publish()).name).toBe('publication.json');
+  expect(m.calls()).toBe(1);
+  expect(readFileSync(m.shim)).toEqual(m.bytes);
+});
+
+it.each([false,true])('activates after cohort verification and aborts for a newly appearing Pi: %s',async appeared=>{
+  const f=await fixture(99),m=applyFixture(f.site,f.first,f.inputs,f.newShim);
+  f.setInputs(m.inputs);
+  await publishBox(f.site,f.first,createBoxDriver({...f.deps,migration:m.migration}));
+  const request={run,slot:'act' as const,verb:'activate' as const,action:'c'.repeat(64),inputsSha256:worker},root='9'.repeat(64);
+  mkdirSync(join(f.site.runDir,run,request.action,'act'),{recursive:true,mode:0o700});
+  const history=m.state.targets[0].history;
+  history[0].result={kind:'success'};
+  history.push({...history[0],intent:{target:f.site.machine,action:'7'.repeat(64),step:'verify'},revision:2,result:{kind:'success'}});
+  m.state.revision=2;
+  let samples=0;
+  const activate=()=>activateMigrationShim(m.migration.record,request,root,async()=>f.newShim,async()=>{
+    samples++;
+    if(appeared && samples===2)throw Error('loader-exclusion');
+    return {admissionGeneration:3,stopReceiptsSha256:worker,censusSha256:worker,restartersSha256:worker};
+  });
+  await expect(activate()).rejects.toThrow('migration-adoption');
+  expect(readFileSync(m.shim)).toEqual(m.bytes);
+  m.state.roots.push({intent:{step:'ready',target:f.site.machine,action:root},result:null});
+  if(appeared){
+    await expect(activate()).rejects.toThrow('loader-exclusion');
+    expect(readFileSync(m.shim)).toEqual(m.bytes);return;
+  }
+  const proof=await activate();expect(proof.name).toBe('loader-exclusion.json');
+  expect(readFileSync(m.shim)).toEqual(f.newShim);
+  expect(await activate()).toEqual(proof);
+  writeFileSync(m.shim,'unexpected');
+  await expect(activate()).rejects.toThrow('migration-adoption');
+  expect(readFileSync(m.shim,'utf8')).toBe('unexpected');
+});
+
+
+it('a box upgrades an approved legacy tree without requiring a previous publication record',async()=>{
+  const f=await fixture(99,true),m=applyFixture(f.site,f.first,f.inputs,f.newShim);
+  f.setInputs(m.inputs);
+  Object.assign(m.migration.record.snapshot,{installed:{packageDir:f.oldPkg,treeSha256:f.inputs.before.tree,legacy:{nativeRoot:f.oldPkg}}});
+  const driver=createBoxDriver({...f.deps,migration:m.migration});
+  expect((await publishBox(f.site,f.first,driver)).name).toBe('publication.json');
+  expect(JSON.parse(readFileSync(f.pointer,'utf8'))).toBe(f.newPkg);
+  expect(readFileSync(join(f.oldPkg,'package.json'),'utf8')).toBe('old package');
+  expect(existsSync(join(f.newRoot,'.spider-deploy/published.json'))).toBe(true);
+});
+
+it('binds the replacement service to its own converted install and rechecks the journal on replay',async()=>{
+  const f=await fixture(99,true),m=applyFixture(f.site,f.first,f.inputs,f.newShim);
+  f.setInputs(m.inputs);
+  const {record}=m.migration;
+  const planned=hash(Buffer.from(renderSupervisorUnit({node:f.job.node,supervisor:join(f.newPkg,'dist/roam/supervisor.mjs'),
+    coreUnit:'spider-core.service',globalRoot:f.site.root,mode:'v0'})));
+  Object.assign(record.snapshot,{installed:{packageDir:f.oldPkg,treeSha256:f.inputs.before.tree,legacy:{nativeRoot:f.oldPkg}},jobs:[f.job],publication:{serviceSha256:planned}});
+  expect(installedService(record)).toBeUndefined();
+  await publishBox(f.site,f.first,createBoxDriver({...f.deps,migration:m.migration}));
+  expect(hash(readFileSync(f.unitPath))).toBe(planned);
+  expect(installedService(record)).toEqual({label:f.job.label,prior:f.job.definitionSha256,successor:planned});
+  // Keep the entire receipt chain intact. Only the approved successor differs.
+  const changed={...record,snapshot:{...record.snapshot,publication:{...record.snapshot.publication!,serviceSha256:oldSha}}};
+  expect(()=>installedService(changed)).toThrow('trial-manager-replacement');
+  const latch=m.state.firstApply;m.state.firstApply=null;
+  expect(()=>installedService(record)).toThrow();m.state.firstApply=latch;
+  const entry=m.state.targets[0].history[0],before=entry.inputsSha256;
+  entry.inputsSha256=worker;expect(()=>installedService(record)).toThrow();entry.inputsSha256=before;
+  const at=join(f.site.runDir,run,f.first.action,'act');
+  const receipt=join(at,'replacements.json'),raw=readFileSync(receipt);
+  const stale=JSON.parse(raw.toString());stale.replacements[0].newSha256=oldSha;
+  writeFileSync(receipt,enc(stale));expect(()=>installedService(record)).toThrow();writeFileSync(receipt,raw);
+  writeFileSync(join(at,'publication.json'),'{}');expect(()=>installedService(record)).toThrow();
+});
+
+it('reloads the pinned disabled supervisor only after the new unit is present and waits for its clean readback',async()=>{
+  const f=await fixture(99,true),m=applyFixture(f.site,f.first,f.inputs,f.newShim);
+  f.setInputs(m.inputs);
+  const {record}=m.migration;
+  const planned=hash(Buffer.from(renderSupervisorUnit({node:f.job.node,supervisor:join(f.newPkg,'dist/roam/supervisor.mjs'),
+    coreUnit:'spider-core.service',globalRoot:f.site.root,mode:'v0'})));
+  Object.assign(record.snapshot,{installed:{packageDir:f.oldPkg,treeSha256:f.inputs.before.tree,legacy:{nativeRoot:f.oldPkg}},
+    jobs:[f.job],publication:{directory:f.deps.managerDirectory,serviceSha256:planned,home:f.deps.home}});
+  const original=readFileSync(f.unitPath);
+  const mutations:string[]=[];
+  let fault='',reloaded=false,dirtyPrior=false,revertUnit=false;
+  const manager:ManagerCommandPorts={platform:'linux',directory:f.deps.managerDirectory,uid:process.getuid!(),async run(argv){
+    const reply=(text:string)=>({code:0,stdout:Buffer.from(text),stderr:Buffer.alloc(0)});
+    expect(argv.slice(0,2)).toEqual(['/usr/bin/systemctl','--user']);
+    const changed=hash(readFileSync(f.unitPath))===planned;
+    if(argv[2]==='daemon-reload'){
+      expect(argv).toHaveLength(3);expect(changed).toBe(true);expect(fault).toBe('');
+      mutations.push('reload');await new Promise<void>(resolve=>setImmediate(resolve));
+      if(revertUnit)writeFileSync(f.unitPath,original);
+      reloaded=true;return reply('');
+    }
+    expect(argv.slice(2,4)).toEqual(['show',f.job.label]);
+    const fields:Record<string,string>={Id:f.job.label,LoadState:'loaded',ActiveState:'inactive',MainPID:'0',Job:'',UnitFileState:'disabled',
+      FragmentPath:f.unitPath,DropInPaths:'',Transient:'no',NeedDaemonReload:dirtyPrior || changed && !reloaded?'yes':'no'};
+    if(fault)fields[fault]='unexpected';
+    return reply(Object.entries(fields).map(([key,value])=>`${key}=${value}\n`).join(''));
+  }};
+  const commands=supervisorPublication(record,manager);
+  dirtyPrior=true;
+  await expect(commands.inactiveRaw(f.site)).rejects.toThrow('publication-manager');
+  dirtyPrior=false;
+  await expect(commands.reload()).rejects.toThrow('publication-manager');
+  for(fault of ['Id','LoadState','MainPID','ActiveState','Job','Transient','DropInPaths','UnitFileState','FragmentPath','NeedDaemonReload']){
+    await expect(commands.inactiveRaw(f.site)).rejects.toThrow('publication-manager');
+  }
+  fault='';expect(mutations).toEqual([]);
+  const driver=createBoxDriver({...f.deps,...commands,migration:m.migration});
+  expect((await publishBox(f.site,f.first,driver)).name).toBe('publication.json');
+  expect(reloaded).toBe(true);expect(mutations).toEqual(['reload']);
+  await expect(commands.reload()).rejects.toThrow('publication-manager');
+  expect(mutations).toEqual(['reload']);
+  // The manager reports clean, but it restored the old, valid unit.
+  reloaded=false;revertUnit=true;
+  await expect(commands.reload()).rejects.toThrow('publication-manager');
+  expect(mutations).toEqual(['reload','reload']);
+  expect(readFileSync(f.unitPath)).toEqual(original);
 });

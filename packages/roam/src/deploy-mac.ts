@@ -1,3 +1,5 @@
+import {legacyMacRoot,type MacIdentity} from './deploy-mac-pointer';
+export {legacyMacRoot,legacyMacDestination,restoreMacPointer} from './deploy-mac-pointer';
 import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, type BigIntStats } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
@@ -87,6 +89,123 @@ export function verifyInstalledTree(root: string, tree: PriorTree, expectedSha25
   }
   walk(root, ""); dirs.delete("");
   if (expected.size || dirs.size || observed.some(({ path, stat }) => !same(stat, lstatSync(path, { bigint: true })))) return fail();
+  return expectedSha256;
+}
+
+/** Keep the v14 proof small even for a source checkout with a full dependency tree. */
+export type LegacyMacTree = {version:14;packageDir:string;identity:MacIdentity;entries:{name:string;sha256:string}[]};
+const hashTree=(value:unknown)=>createHash('sha256').update(canonicalJson(value)).digest('hex');
+function rejectEntry(name:string):never {throw Error(`installed-tree-unverified:${JSON.stringify(name)}`);}
+
+/** Never resolve links on disk: a link can lead into an opaque directory, even via another link. */
+export function legacyMacTree(root:string):LegacyMacTree {
+  if(root!==legacyMacRoot())throw Error('installed-tree-unverified');
+  return legacyTree(root,true);
+}
+
+/** Include hoisted native dependencies. No machine-state exceptions on boxes. */
+function legacyBoxRoot(pkg:string):string {
+  if(!/^\/.*\/spider-releases\/[a-f0-9]{64}\/node_modules\/@guru-irl\/spider$/.test(pkg) ||
+      realpathSync(pkg)!==pkg || !lstatSync(pkg).isDirectory())throw Error('installed-tree-unverified');
+  return dirname(dirname(dirname(pkg)));
+}
+export function legacyBoxTree(pkg:string):LegacyMacTree {
+  return legacyTree(legacyBoxRoot(pkg),false);
+}
+/** Read the broker leaf during the same walk whose directory hashes were approved.
+ * Do not take a second, unbound sample as the expected script digest. */
+export function legacyBrokerHash(role:Site['role'],pkg:string,approved:string):string {
+  const mac=role==='hub',root=mac?legacyMacRoot():legacyBoxRoot(pkg);
+  if(mac && pkg!==root)throw Error('installed-tree-unverified');
+  const script=join(pkg,'dist/intercom/broker.mjs');
+  let broker:string|undefined;
+  const tree=legacyTree(root,mac,(file,hash)=>{if(file===script)broker=hash;});
+  if(!broker || hashTree(tree)!==approved)throw Error('installed-tree-unverified');
+  return broker;
+}
+function legacyTree(root:string,mac:boolean,leaf?:(file:string,hash:string)=>void):LegacyMacTree {
+  if(realpathSync(root)!==root)throw Error('installed-tree-unverified');
+  const uid=BigInt(process.getuid!()),entries:LegacyMacTree['entries']=[];
+  const seen=new Map<string,BigIntStats>(),links=new Map<string,string>();
+  let total=0;
+  function walk(rel:string):string {
+    const path=join(root,rel),stat=lstatSync(path,{bigint:true});
+    if(stat.uid!==uid || seen.size>=50000 || rel.split('/').length>128)rejectEntry(rel);
+    seen.set(rel,stat);
+    if(stat.isSymbolicLink()){
+      const target=readlinkSync(path);
+      if(stat.nlink!==1n || !target || isAbsolute(target) || /[\x00-\x1f\x7f]/.test(target))rejectEntry(rel);
+      links.set(rel,target);
+      return hashTree({target});
+    }
+    if(stat.mode&0o7022n)rejectEntry(rel);
+    const mode=Number(stat.mode&0o777n);
+    if(stat.isDirectory()){
+      const children:LegacyMacTree['entries']=[];
+      for(const name of readdirSync(path).sort()){
+        const child=rel?`${rel}/${name}`:name;
+        if(mac && !rel && (name==='.git' || name==='.spider')){
+          const opaque=lstatSync(join(root,name),{bigint:true});
+          if(!opaque.isDirectory() || opaque.uid!==uid)rejectEntry(name);
+          continue;
+        }
+        if(/^(?:\.git|\.spider|\.spider-deploy)$/i.test(name) || !rel && /^(?:\.pi|sessions|settings\.json)$/.test(name) ||
+           /[\\\x00-\x1f\x7f]/.test(name) || /\.(?:db|sqlite|sqlite3)(?:-(?:wal|shm|journal))?$/i.test(name))rejectEntry(child);
+        children.push({name,sha256:walk(child)});
+      }
+      if(!rel)entries.push(...children);
+      return hashTree({mode,children});
+    }
+    if(!stat.isFile() || stat.nlink!==1n || stat.size>256n*1024n*1024n || (total+=Number(stat.size))>1024*1024*1024)rejectEntry(rel);
+    const fd=openSync(path,constants.O_RDONLY|constants.O_NONBLOCK|constants.O_NOFOLLOW);
+    try {
+      const opened=fstatSync(fd,{bigint:true});
+      if(opened.dev!==stat.dev || opened.ino!==stat.ino || opened.ctimeNs!==stat.ctimeNs)rejectEntry(rel);
+      const bytes=readFileSync(fd);
+      if(BigInt(bytes.length)!==stat.size || bytes.subarray(0,16).equals(Buffer.from('SQLite format 3\0')))rejectEntry(rel);
+      const sha256=createHash('sha256').update(bytes).digest('hex');
+      leaf?.(path,sha256);
+      return hashTree({mode,sha256});
+    } finally {closeSync(fd);}
+  }
+  walk('');
+  for(const [rel,target] of links){
+    const stack=rel.split('/').slice(0,-1),pending=target.split('/');
+    let hops=0;
+    while(pending.length){
+      const segment=pending.shift()!;
+      if(!segment || segment==='.')continue;
+      if(segment==='..'){if(!stack.pop())rejectEntry(rel);continue;}
+      stack.push(segment);
+      const key=stack.join('/'),stat=seen.get(key);
+      if(!stat)rejectEntry(rel);
+      if(stat.isSymbolicLink()){
+        if(++hops>40)rejectEntry(rel);
+        stack.pop();pending.unshift(...links.get(key)!.split('/'));
+      }else if(pending.length && !stat.isDirectory())rejectEntry(rel);
+    }
+    if(!stack.length)rejectEntry(rel);
+  }
+  for(const [rel,before] of seen){
+    const after=lstatSync(join(root,rel),{bigint:true});
+    if(before.dev!==after.dev || before.ino!==after.ino || before.ctimeNs!==after.ctimeNs || before.mtimeNs!==after.mtimeNs ||
+       before.size!==after.size || before.mode!==after.mode || before.uid!==after.uid || before.nlink!==after.nlink)rejectEntry(rel);
+  }
+  if(!entries.length)throw Error('installed-tree-unverified');
+  const {dev,ino}=seen.get('')!;
+  return {version:14,packageDir:root,identity:{dev:String(dev),ino:String(ino)},entries};
+}
+export function verifyLegacyMacTree(root:string,tree:LegacyMacTree,expectedSha256:string):string {
+  if(tree?.version!==14 || tree.packageDir!==root || hashTree(tree)!==expectedSha256)throw Error('installed-tree-unverified');
+  const actual=legacyMacTree(root);
+  if(hashTree(actual)!==expectedSha256){
+    const expected=new Map(tree.entries.map(row=>[row.name,row.sha256]));
+    for(const row of actual.entries){
+      if(expected.get(row.name)!==row.sha256)rejectEntry(row.name);
+      expected.delete(row.name);
+    }
+    rejectEntry([...expected.keys()][0]??'manifest');
+  }
   return expectedSha256;
 }
 

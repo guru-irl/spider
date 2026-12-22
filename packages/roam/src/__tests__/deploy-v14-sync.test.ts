@@ -1,15 +1,18 @@
+import { readPinnedHealth, checkPinnedChanges, readPinnedReadiness, readPinnedStatuses, readPinnedStreams, checkPinnedCohort, checkPinnedHandler, runPinnedSync } from "../deploy-sync-process";
+import {provisionSyncHelper} from '../deploy-sync-provision';
 import Database from "better-sqlite3";
 import { getLoadablePath } from "sqlite-vec";
 import nodeFs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { expect, it, onTestFinished, vi } from "vitest";
 // @ts-expect-error The release script is an untyped JavaScript module.
-import { buildV14Sync } from "../../../../scripts/release/build-v14-sync.mjs";
+import { buildV14Helper } from "../../../../scripts/release/build-v14-sync.mjs";
+import { hashNativeClosure, nativeClosureRelPaths } from "../deploy-v14-native-closure";
 import { verifyV14Archive } from "../../../db-core/src/__tests__/fixtures/v14-archive";
 
 // This archive supplies test stores only; it is not the deployed runtime revision.
@@ -56,6 +59,11 @@ function sourceFixture(schema = 14, fail = false, mode: "normal" | "empty" | "ma
   writeFileSync(join(source, "packages/db-core/src/index.ts"), `export const SCHEMA_VERSION = ${schema};\n${lazy ? "export { openFake } from './db';" : ""}`);
   if (lazy) writeFileSync(join(source, "packages/db-core/src/db.ts"), `import {createRequire} from 'node:module'; const r=createRequire(import.meta.url); export function openFake(){return r('sqlite-vec');}\n`);
   writeFileSync(join(source, "packages/db-core/package.json"), '{"name":"@spider/db-core","type":"module","exports":"./src/index.ts"}');
+  writeFileSync(join(source, "packages/roam/src/local-diagnostics.ts"), `
+    import {readFileSync} from 'node:fs';
+    import {join} from 'node:path';
+    export function runLocalStatus({root}) { return JSON.parse(readFileSync(join(root,'health.json'),'utf8')); }
+  `);
   writeFileSync(join(source, "packages/roam/src/local-identity.ts"), `
     import {readFileSync} from 'node:fs'; import {join} from 'node:path';
     export function readLocalRoamIdentity(root) {
@@ -74,8 +82,9 @@ function sourceFixture(schema = 14, fail = false, mode: "normal" | "empty" | "ma
     import { readFileSync, writeFileSync, renameSync } from 'node:fs';
     import { join } from 'node:path';
     import { SCHEMA_VERSION${lazy ? ", openFake" : ""} } from '@spider/db-core';
-    ${native ? "import nativeMarker from 'better-sqlite3';" : ""}
+    ${native ? "import {createRequire} from 'node:module'; const nativeRequire=createRequire(import.meta.url);" : ""}
     export function createV0Runtime(root) {
+      ${native ? "const nativeMarker=nativeRequire('better-sqlite3');" : ""}
       function event(name) { const p=join(root,'events.json'); const v=JSON.parse(readFileSync(p,'utf8')); v[name]++; const t=p+'.new'; writeFileSync(t,JSON.stringify(v),{mode:0o600,flag:'wx'}); renameSync(t,p); }
       event('opened');
       return { options:{ config:{ peers:${JSON.stringify(configured.map(machineId => ({ machineId })))} }, globalDb:{pragma:()=>${lazy ? "openFake()" : native ? "nativeMarker" : "SCHEMA_VERSION"}} },
@@ -107,14 +116,13 @@ function sourceFixture(schema = 14, fail = false, mode: "normal" | "empty" | "ma
   const revision = commitFixture(source);
   mkdirSync(join(source, "node_modules/@spider"), { recursive: true, mode: 0o700 });
   symlinkSync("../../packages/db-core", join(source, "node_modules/@spider/db-core"));
-  if (native || lazy) {
-    for (const name of ["better-sqlite3", "binding-adapter", "sqlite-vec"]) mkdirSync(join(source, "node_modules", name));
-    writeFileSync(join(source, "node_modules/better-sqlite3/package.json"), '{"name":"better-sqlite3","version":"1.0.0","main":"index.cjs","dependencies":{"binding-adapter":"1.0.0"}}');
-    writeFileSync(join(source, "node_modules/better-sqlite3/index.cjs"), "module.exports = require('binding-adapter');\n");
-    writeFileSync(join(source, "node_modules/binding-adapter/package.json"), '{"name":"binding-adapter","version":"1.0.0","main":"index.cjs"}');
-    writeFileSync(join(source, "node_modules/binding-adapter/index.cjs"), "module.exports = 14;\n");
-    writeFileSync(join(source, "node_modules/sqlite-vec/package.json"), '{"name":"sqlite-vec","version":"1.0.0","main":"index.cjs"}');
-    writeFileSync(join(source, "node_modules/sqlite-vec/index.cjs"), "module.exports = 14;\n");
+  const tree = join(dir, "installed"); mkdirSync(tree, { mode: 0o700 });
+  for (const path of nativeClosureRelPaths(process.platform, process.arch)) {
+    const file = join(tree, path); mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+    const contents = path === "node_modules/better-sqlite3/lib/index.js" ? "module.exports = require('bindings');\n" :
+      path === "node_modules/bindings/bindings.js" || path === "node_modules/sqlite-vec/index.cjs" ? "module.exports = 14;\n" :
+      path.endsWith("/package.json") ? "{}" : "";
+    writeFileSync(file, contents, { mode: 0o600 });
   }
   copyFileSync(join(peer, "handler.mjs"), join(root, "peer-handler.mjs"));
   const handler = createHash("sha256").update(readFileSync(join(peer, "handler.mjs"))).digest("hex");
@@ -124,9 +132,24 @@ function sourceFixture(schema = 14, fail = false, mode: "normal" | "empty" | "ma
   writeFileSync(join(dir, "v14-fleet-pins.json"), JSON.stringify({ version: 1, revision, protocol: 1, installedBuilds }), { mode: 0o600 });
   writeFileSync(join(root, "events.json"), JSON.stringify({ opened: 0, drained: 0, closed: 0, hub: 0, moves: 0, metadata: 0 }), { mode: 0o600 });
   writeFileSync(join(root, "peer.json"), JSON.stringify({ requests: 0, row: null, launches: 0, moves: 0, hosting: 0, recovery: 0, fail }), { mode: 0o600 });
-  return { source, root, out, revision };
+  return { source, root, out, revision, tree };
 }
 
+async function buildFixture(source: string, out: string, revision: string) {
+  return (await buildV14Helper(source, out, revision)).sha256;
+}
+function runtimeOptions(out: string) {
+  const dir = dirname(out), tree = join(dir, "installed");
+  const pins = JSON.parse(readFileSync(join(dir, "v14-fleet-pins.json"), "utf8"));
+  return { machine: HUB, nodePath: process.execPath, nodeSha256: fixtureNode.sha256,
+    native: { tree, files: hashNativeClosure(tree, nativeClosureRelPaths(process.platform, process.arch)) },
+    installedBuilds: pins.installedBuilds };
+}
+async function loadEntry(out: string) {
+  // The generated bundle's loader is the boundary under test.
+  const entry = await import(pathToFileURL(out).href);
+  return entry.loadV14Helper(runtimeOptions(out));
+}
 
 it("old sync cannot start hosting and transfers a committed row", async () => {
   const { source, root, out, revision } = sourceFixture(14, false, "roundtrip");
@@ -141,18 +164,12 @@ it("old sync cannot start hosting and transfers a committed row", async () => {
   hub.prepare("INSERT INTO global_memory(uuid,category,content,created_at) VALUES (?,?,?,?)")
     .run("old-row-1", "preference", "committed-v14-row", 123);
   hub.close();
-  const digest = await buildV14Sync(source, out, revision);
+  const digest = await buildFixture(source, out, revision);
   expect(digest).toMatch(/^[a-f0-9]{64}$/);
   expect(createHash("sha256").update(readFileSync(out)).digest("hex")).toBe(digest);
-  const manifest = JSON.parse(readFileSync(`${out}.pins.json`, "utf8"));
-  expect(manifest).toMatchObject({ revision, protocol: 1, schema: 14, bundleSha256: digest,
-    qualification: "external-verification-required", node: fixtureNode });
-  expect(manifest.tree).toMatch(/^[a-f0-9]{40}$/);
-  expect(manifest.installedBuilds.map((site: { machine: string }) => site.machine)).toEqual([HUB, PEER]);
-  expect(manifest.installedBuilds.every((site: { handler: string; tree: string }) =>
-    /^[a-f0-9]{64}$/.test(site.handler) && /^[a-f0-9]{64}$/.test(site.tree))).toBe(true);
-  // The generated bundle's loader is the boundary under test.
-  const entry = await import(pathToFileURL(out).href);
+  expect(existsSync(`${out}.closure`)).toBe(false);
+  expect(runtimeOptions(out).installedBuilds.map((site: { machine: string }) => site.machine)).toEqual([HUB, PEER]);
+  const entry = await loadEntry(out);
   const rows = await entry.runV14Sync(root, [PEER], join(root, "outcome.json"));
   expect(rows).toEqual([expect.objectContaining({ machine: PEER, code: 0 })]);
   expect(JSON.parse(readFileSync(join(root, "outcome.json"), "utf8"))).toEqual(rows);
@@ -169,9 +186,8 @@ it("old sync cannot start hosting and transfers a committed row", async () => {
 
 it("does not resume recovery when the synthetic peer exits with an error", async () => {
   const { source, root, out, revision } = sourceFixture(14, true);
-  await buildV14Sync(source, out, revision);
-  // The generated bundle's loader is the boundary under test.
-  const entry = await import(pathToFileURL(out).href);
+  await buildFixture(source, out, revision);
+  const entry = await loadEntry(out);
   const rows = await entry.runV14Sync(root, [PEER], join(root, "outcome.json"));
   expect(rows).toEqual([expect.objectContaining({ machine: PEER, code: 3 })]);
   expect(JSON.parse(readFileSync(join(root, "peer.json"), "utf8")))
@@ -182,27 +198,24 @@ it("does not resume recovery when the synthetic peer exits with an error", async
 
 it("reports a completed empty round without inventing receipts", async () => {
   const { source, root, out, revision } = sourceFixture(14, false, "empty");
-  await buildV14Sync(source, out, revision);
-  // The generated bundle's loader is the boundary under test.
-  const entry = await import(pathToFileURL(out).href);
+  await buildFixture(source, out, revision);
+  const entry = await loadEntry(out);
   const rows = await entry.runV14Sync(root, [PEER], join(root, "outcome.json"));
   expect(rows).toEqual([expect.objectContaining({ machine: PEER, code: 0 })]);
 });
 
 it("classifies a malformed success receipt as unknown", async () => {
   const { source, root, out, revision } = sourceFixture(14, false, "malformed");
-  await buildV14Sync(source, out, revision);
-  // The generated bundle's loader is the boundary under test.
-  const entry = await import(pathToFileURL(out).href);
+  await buildFixture(source, out, revision);
+  const entry = await loadEntry(out);
   const rows = await entry.runV14Sync(root, [PEER], join(root, "outcome.json"));
   expect(rows).toEqual([expect.objectContaining({ machine: PEER, code: 3 })]);
 });
 
 it("syncs each peer in the approved whole roster", async () => {
   const { source, root, out, revision } = sourceFixture(14, false, "normal", [PEER, PEER2]);
-  await buildV14Sync(source, out, revision);
-  // The generated bundle's loader is the boundary under test.
-  const entry = await import(pathToFileURL(out).href);
+  await buildFixture(source, out, revision);
+  const entry = await loadEntry(out);
   const rows = await entry.runV14Sync(root, [PEER, PEER2], join(root, "outcome.json"));
   expect(rows.map((row: { machine: string; code: number }) => [row.machine, row.code])).toEqual([[PEER, 0], [PEER2, 0]]);
   expect(JSON.parse(readFileSync(join(root, "peer.json"), "utf8")).requests).toBe(2);
@@ -212,9 +225,8 @@ it("gates the complete cohort against read-only identity and reservations", asyn
   const { source, root, out, revision } = sourceFixture();
   const { catalog, journal, approved } = cohortFiles(root);
   const before = [catalog, journal].map(path => createHash("sha256").update(readFileSync(path)).digest("hex"));
-  await buildV14Sync(source, out, revision);
-  // The generated bundle's loader is the boundary under test.
-  const entry = await import(pathToFileURL(out).href);
+  await buildFixture(source, out, revision);
+  const entry = await loadEntry(out);
   expect(entry.checkV14Cohort(root, catalog, journal, approved)).toMatchObject({ ok: true });
   expect([catalog, journal].map(path => createHash("sha256").update(readFileSync(path)).digest("hex"))).toEqual(before);
 });
@@ -241,61 +253,58 @@ it.each([
     else db.prepare("DELETE FROM roam_peer_reservations").run();
     db.close();
   }
-  await buildV14Sync(source, out, revision);
-  // The generated bundle's loader is the boundary under test.
-  const entry = await import(pathToFileURL(out).href);
+  await buildFixture(source, out, revision);
+  const entry = await loadEntry(out);
   expect(entry.checkV14Cohort(root, catalog, journal, approved)).toMatchObject({ ok: false, reason });
 });
 
-it("packages a complete offline runtime dependency closure", async () => {
+it("uses native dependencies from the approved installed tree", async () => {
   const { source, root, out, revision } = sourceFixture(14, false, "normal", [PEER], true);
-  await buildV14Sync(source, out, revision);
-  expect(readFileSync(`${out}.closure/node_modules/binding-adapter/index.cjs`, "utf8")).toBe("module.exports = 14;\n");
-  // The generated bundle's loader is the boundary under test.
-  const entry = await import(pathToFileURL(out).href);
+  await buildFixture(source, out, revision);
+  expect(existsSync(`${out}.closure`)).toBe(false);
+  const entry = await loadEntry(out);
   const rows = await entry.runV14Sync(root, [PEER], join(root, "outcome.json"));
   expect(rows).toEqual([expect.objectContaining({ machine: PEER, code: 0 })]);
 });
 
-it("packages the old database runtime's lazy native dependencies", async () => {
+it("resolves the old database runtime's lazy native dependency from the approved tree", async () => {
   const { source, root, out, revision } = sourceFixture(14, false, "normal", [PEER], false, true);
-  await buildV14Sync(source, out, revision);
-  expect(readFileSync(`${out}.closure/node_modules/sqlite-vec/index.cjs`, "utf8")).toBe("module.exports = 14;\n");
-  expect(readFileSync(`${out}.closure/node_modules/better-sqlite3/index.cjs`, "utf8")).toContain("binding-adapter");
-  // The generated bundle's loader is the boundary under test.
-  const entry = await import(pathToFileURL(out).href);
+  await buildFixture(source, out, revision);
+  expect(existsSync(`${out}.closure`)).toBe(false);
+  const entry = await loadEntry(out);
   const rows = await entry.runV14Sync(root, [PEER], join(root, "outcome.json"));
   expect(rows).toEqual([expect.objectContaining({ machine: PEER, code: 0 })]);
 });
 
 it("refuses a changed dependency before loading the old runtime", async () => {
-  const { source, root, out, revision } = sourceFixture(14, false, "normal", [PEER], true);
-  await buildV14Sync(source, out, revision);
-  writeFileSync(`${out}.closure/node_modules/binding-adapter/index.cjs`, "module.exports = 15;\n");
+  const { source, root, out, revision, tree } = sourceFixture(14, false, "normal", [PEER], true);
+  await buildFixture(source, out, revision);
+  const approved = runtimeOptions(out);
+  writeFileSync(join(tree, "node_modules/bindings/bindings.js"), "module.exports = 15;\n");
   // The generated bundle's loader is the boundary under test.
-  await expect(import(pathToFileURL(out).href)).rejects.toThrow("v14-closure-mismatch");
+  const entry = await import(pathToFileURL(out).href);
+  expect(() => entry.loadV14Helper(approved)).toThrow("native-closure-mismatch");
   expect(JSON.parse(readFileSync(join(root, "events.json"), "utf8")).opened).toBe(0);
 });
 
 it("rechecks the dependency closure immediately before sync", async () => {
-  const { source, root, out, revision } = sourceFixture(14, false, "normal", [PEER], true);
-  await buildV14Sync(source, out, revision);
-  // The generated bundle's loader is the boundary under test.
-  const entry = await import(pathToFileURL(out).href);
-  writeFileSync(`${out}.closure/node_modules/binding-adapter/index.cjs`, "module.exports = 15;\n");
-  await expect(entry.runV14Sync(root, [PEER], join(root, "outcome.json"))).rejects.toThrow("v14-closure-mismatch");
+  const { source, root, out, revision, tree } = sourceFixture(14, false, "normal", [PEER], true);
+  await buildFixture(source, out, revision);
+  const entry = await loadEntry(out);
+  writeFileSync(join(tree, "node_modules/bindings/bindings.js"), "module.exports = 15;\n");
+  await expect(entry.runV14Sync(root, [PEER], join(root, "outcome.json"))).rejects.toThrow("native-closure-mismatch");
   expect(JSON.parse(readFileSync(join(root, "events.json"), "utf8")).opened).toBe(0);
 });
 
 it("refuses an ambient dependency outside the pinned closure", async () => {
-  const { source, root, out, revision } = sourceFixture(14, false, "normal", [PEER], true);
-  writeFileSync(join(source, "node_modules/better-sqlite3/index.cjs"), "module.exports = require('ambient-fixture');\n");
+  const { source, root, out, revision, tree } = sourceFixture(14, false, "normal", [PEER], true);
+  writeFileSync(join(tree, "node_modules/better-sqlite3/lib/index.js"), "module.exports = require('ambient-fixture');\n");
   const ambient = join(source, "..", "node_modules/ambient-fixture"); mkdirSync(ambient, { recursive: true, mode: 0o700 });
   writeFileSync(join(ambient, "package.json"), '{"name":"ambient-fixture","version":"1.0.0","main":"index.cjs"}');
   writeFileSync(join(ambient, "index.cjs"), "module.exports = 14;\n");
-  await buildV14Sync(source, out, revision);
-  // The generated bundle's loader is the boundary under test.
-  await expect(import(pathToFileURL(out).href)).rejects.toThrow("v14-dependency-escape");
+  await buildFixture(source, out, revision);
+  const entry = await loadEntry(out);
+  await expect(entry.runV14Sync(root, [PEER], join(root, "outcome.json"))).rejects.toThrow("v14-dependency-escape");
   expect(JSON.parse(readFileSync(join(root, "events.json"), "utf8")).opened).toBe(0);
 });
 
@@ -305,7 +314,7 @@ it("rejects v15 from a different source closure", async () => {
   writeFileSync(join(other, "package.json"), '{"name":"@spider/db-core","type":"module","exports":"./index.js"}');
   writeFileSync(join(other, "index.js"), "export const SCHEMA_VERSION = 15;\n");
   const link = join(source, "node_modules/@spider/db-core"); unlinkSync(link); symlinkSync(other, link);
-  await expect(buildV14Sync(source, out, revision)).rejects.toThrow();
+  await expect(buildFixture(source, out, revision)).rejects.toThrow();
 });
 
 it("holds an agent whose journal would resume recovery even on an error", async () => {
@@ -316,9 +325,8 @@ it("holds an agent whose journal would resume recovery even on an error", async 
   db.prepare("INSERT INTO roam_operation_actions(operation_id,action,result_json) VALUES (?,?,?)")
     .run("old-provision", "provision-completed", "{}");
   db.close();
-  await buildV14Sync(source, out, revision);
-  // The generated bundle's loader is the boundary under test.
-  const entry = await import(pathToFileURL(out).href);
+  await buildFixture(source, out, revision);
+  const entry = await loadEntry(out);
   expect(entry.checkV14Handler(journal)).toMatchObject({ ok: false, reason: "handler-recovery-pending" });
   expect(JSON.parse(readFileSync(join(root, "events.json"), "utf8")).opened).toBe(0);
   expect(JSON.parse(readFileSync(join(root, "peer.json"), "utf8")).requests).toBe(0);
@@ -331,9 +339,8 @@ it("holds an agent with an unexpected operation journal trigger", async () => {
   db.exec(`CREATE TABLE unrelated (value TEXT);
     CREATE TRIGGER unexpected AFTER INSERT ON roam_operation_actions BEGIN INSERT INTO unrelated VALUES ('drift'); END;`);
   db.close();
-  await buildV14Sync(source, out, revision);
-  // The generated bundle's loader is the boundary under test.
-  const entry = await import(pathToFileURL(out).href);
+  await buildFixture(source, out, revision);
+  const entry = await loadEntry(out);
   expect(entry.checkV14Handler(journal)).toMatchObject({ ok: false, reason: "handler-journal-unqualified" });
 });
 
@@ -346,9 +353,8 @@ it("inspects checkpointed WAL-mode evidence without creating sidecars", async ()
     expect(existsSync(`${file}-wal`)).toBe(false);
     expect(existsSync(`${file}-shm`)).toBe(false);
   }
-  await buildV14Sync(source, out, revision);
-  // The generated bundle's loader is the boundary under test.
-  const entry = await import(pathToFileURL(out).href);
+  await buildFixture(source, out, revision);
+  const entry = await loadEntry(out);
   expect(entry.checkV14Cohort(root, catalog, journal, approved)).toMatchObject({ ok: true });
   expect(entry.checkV14Handler(journal)).toMatchObject({ ok: true });
   expect(entry.classifyV14Changes(before, after)).toMatchObject({ ok: true });
@@ -363,20 +369,16 @@ it("ships the cold-copy classifier with the pinned helper", async () => {
   const { before, after } = stores();
   const db = new Database(after); db.pragma("synchronous=OFF");
   db.prepare("UPDATE private_state SET value='drift' WHERE id=1").run(); db.close();
-  await buildV14Sync(source, out, revision);
-  // The generated bundle's loader is the boundary under test.
-  const entry = await import(pathToFileURL(out).href);
+  await buildFixture(source, out, revision);
+  const entry = await loadEntry(out);
   expect(typeof entry.classifyV14Changes).toBe("function");
   expect(entry.classifyV14Changes(before, after)).toMatchObject({ ok: false, reason: "unapproved-table-change" });
 });
 
 it("classifies vector index changes using the pinned synthetic extension", async () => {
-  const { source, out, revision } = sourceFixture(14, false, "normal", [PEER], false, true);
-  const vec = join(source, "node_modules/sqlite-vec");
-  rmSync(vec, { recursive: true });
-  cpSync(join(process.cwd(), "node_modules/sqlite-vec"), vec, { recursive: true });
-  const platform = `sqlite-vec-${process.platform === "win32" ? "windows" : process.platform}-${process.arch}`;
-  cpSync(join(process.cwd(), "node_modules", platform), join(source, "node_modules", platform), { recursive: true });
+  const { source, out, revision, tree } = sourceFixture(14, false, "normal", [PEER], false, true);
+  for (const path of nativeClosureRelPaths(process.platform, process.arch).filter(path => path.startsWith("node_modules/sqlite-vec")))
+    copyFileSync(join(process.cwd(), path), join(tree, path));
   const { before, after } = stores();
   let db = new Database(before); db.pragma("synchronous=OFF"); db.loadExtension(getLoadablePath());
   db.exec("CREATE VIRTUAL TABLE vectors USING vec0(embedding float[384])");
@@ -384,9 +386,8 @@ it("classifies vector index changes using the pinned synthetic extension", async
   const staged = `${after}.new`; copyFileSync(before, staged); renameSync(staged, after);
   db = new Database(after); db.pragma("synchronous=OFF"); db.loadExtension(getLoadablePath());
   db.prepare("DELETE FROM vectors WHERE rowid=1").run(); db.close();
-  await buildV14Sync(source, out, revision);
-  // The generated bundle's loader is the boundary under test.
-  const entry = await import(pathToFileURL(out).href);
+  await buildFixture(source, out, revision);
+  const entry = await loadEntry(out);
   const result = entry.classifyV14Changes(before, after);
   expect(result.ok).toBe(true);
   expect(result.tables.find((table: { name: string }) => table.name === "vectors"))
@@ -414,11 +415,13 @@ it("classifies v14 FTS index changes without masking unrelated tables", async ()
     .toMatchObject({ allowed: false, changed: false });
 });
 
-it("refuses packaging when installed builds and handler pins are absent", async () => {
+it("refuses use when installed builds and handler pins are absent", async () => {
   const { source, out, revision } = sourceFixture();
-  unlinkSync(join(source, "..", "v14-fleet-pins.json"));
-  await expect(buildV14Sync(source, out, revision)).rejects.toThrow("fleet-pins-required");
-  expect(existsSync(out)).toBe(false);
+  await buildFixture(source, out, revision);
+  const options = runtimeOptions(out);
+  // The generated bundle's loader is the boundary under test.
+  const entry = await import(pathToFileURL(out).href);
+  expect(() => entry.loadV14Helper({ ...options, installedBuilds: undefined })).toThrow("fleet-pins-required");
 });
 
 it("refuses an incomplete peer handler pin", async () => {
@@ -426,8 +429,8 @@ it("refuses an incomplete peer handler pin", async () => {
   const file = join(source, "..", "v14-fleet-pins.json"), pins = JSON.parse(readFileSync(file, "utf8"));
   pins.installedBuilds[1].handler = null;
   writeFileSync(file, JSON.stringify(pins));
-  await expect(buildV14Sync(source, out, revision)).rejects.toThrow("fleet-pins-required");
-  expect(existsSync(out)).toBe(false);
+  await buildFixture(source, out, revision);
+  await expect(loadEntry(out)).rejects.toThrow("fleet-pins-required");
 });
 
 it("holds when the approved core differs from the fleet pin", async () => {
@@ -436,31 +439,29 @@ it("holds when the approved core differs from the fleet pin", async () => {
   const file = join(source, "..", "v14-fleet-pins.json"), pins = JSON.parse(readFileSync(file, "utf8"));
   pins.installedBuilds[1].core = "different-core";
   writeFileSync(file, JSON.stringify(pins));
-  await buildV14Sync(source, out, revision);
-  // The generated bundle's loader is the boundary under test.
-  const entry = await import(pathToFileURL(out).href);
+  await buildFixture(source, out, revision);
+  const entry = await loadEntry(out);
   expect(entry.checkV14Cohort(root, catalog, journal, approved)).toMatchObject({ ok: false, reason: "fleet-pin-mismatch" });
 });
 
 it("rejects an unpinned peer before opening the old runtime", async () => {
   const { source, root, out, revision } = sourceFixture();
-  await buildV14Sync(source, out, revision);
-  // The generated bundle's loader is the boundary under test.
-  const entry = await import(pathToFileURL(out).href);
+  await buildFixture(source, out, revision);
+  const entry = await loadEntry(out);
   await expect(entry.runV14Sync(root, [PEER2], join(root, "outcome.json"))).rejects.toThrow("v14-peer-pin-required");
   expect(JSON.parse(readFileSync(join(root, "events.json"), "utf8")).opened).toBe(0);
 });
 
 it("rejects a wrong full revision before producing a package", async () => {
   const { source, out } = sourceFixture();
-  await expect(buildV14Sync(source, out, "0".repeat(40))).rejects.toThrow("revision");
+  await expect(buildFixture(source, out, "0".repeat(40))).rejects.toThrow("revision");
 });
 
 it("rejects v15 resolution before opening the runtime", async () => {
   const { source, root, out, revision } = sourceFixture(15);
-  await buildV14Sync(source, out, revision);
+  await buildFixture(source, out, revision);
   // Loading the freshly built bundle must not open the fixture's runtime.
-  const entry = await import(pathToFileURL(out).href);
+  const entry = await loadEntry(out);
   await expect(entry.runV14Sync(root, [PEER], join(root, "outcome.json"))).rejects.toThrow("v14-schema-required");
   expect(JSON.parse(readFileSync(join(root, "events.json"), "utf8")).opened).toBe(0);
 });
@@ -514,9 +515,8 @@ function stores() {
 
 async function packagedClassifier() {
   const { source, out, revision } = sourceFixture();
-  await buildV14Sync(source, out, revision);
-  // The generated bundle's loader is the boundary under test.
-  const entry = await import(pathToFileURL(out).href);
+  await buildFixture(source, out, revision);
+  const entry = await loadEntry(out);
   return entry.classifyV14Changes;
 }
 
@@ -594,4 +594,138 @@ it("holds an unrelated table's sequence drift", async () => {
   expect(result.ok).toBe(false);
   expect(result.tables.find((table: { name: string }) => table.name === "sqlite_sequence/private_state"))
     .toMatchObject({ allowed: false, changed: true });
+});
+
+it('provisions the shared helper with the installed policy, not a bundled native tree',async()=>{
+  const {source,out,revision,root}=sourceFixture(14,false,'normal',[PEER],true);
+  const target=join(root,'release');mkdirSync(target,{mode:0o700});
+  const file='v14-sync.mjs',loader=join(target,file),{sha256,size,treeSha256}=await buildV14Helper(source,loader,revision);
+  const options=runtimeOptions(out),nodePath=nodeFs.realpathSync(process.execPath);
+  const row={platform:process.platform as 'darwin'|'linux',arch:process.arch as 'arm64'|'x64',nodePath,nativeFrom:'policy' as const};
+  const pins={[HUB]:{...row,sha256},[PEER]:{...row,sha256}};
+  const index=Buffer.from(JSON.stringify({v:2,source:{revision,treeSha256},js:{file,sha256,size},helpers:[row]}));
+  const helperManifestSha256=createHash('sha256').update(index).digest('hex');
+  writeFileSync(join(target,'v14-helpers.json'),index,{mode:0o600});
+  const manifest=Buffer.from(JSON.stringify({entries:[{path:file,sha256,size},{path:'v14-helpers.json',size:index.length,sha256:helperManifestSha256}]}));
+  const manifestSha256=createHash('sha256').update(manifest).digest('hex');
+  const provision=()=>provisionSyncHelper({stage:target,machine:HUB,cohort:[HUB,PEER],helpers:pins,manifest,manifestSha256,helperManifestSha256,
+    packageDir:options.native.tree,nodeSha256:options.nodeSha256,native:options.native,installedBuilds:options.installedBuilds});
+  const local=provision();expect(provision()).toEqual(local);
+  expect(local.file).toBe(loader);
+  expect(nodeFs.readdirSync(target).sort()).toEqual(['v14-helpers.json','v14-sync.mjs']);
+  const script=`import {pathToFileURL} from 'node:url';import {readFileSync} from 'node:fs';
+    const {file,options}=JSON.parse(readFileSync(0,'utf8'));
+    const entry=await import(pathToFileURL(file));
+    process.stdout.write(typeof entry.loadV14Helper(options).runV14Sync)`;
+  const result=spawnSync(nodePath,['--input-type=module','-e',script],{input:JSON.stringify(local),
+    env:{},encoding:'utf8',timeout:10000});
+  expect(result.status,result.stderr).toBe(0);expect(result.stdout).toBe('function');
+  const store=join(root,'stream.db'),db=new Database(store);
+  const cached={machineId:PEER,observedAt:101,connected:true,lastSyncAt:115,failure:null,
+    cursors:[{storeKey:'global',stream:PEER,through:0}]};
+  const localValue=(observation:unknown)=>`spider-local:sync-peer:${JSON.stringify([PEER,{observation}])}`;
+  try {
+    db.exec(`PRAGMA user_version=14;
+      CREATE TABLE roam_meta(id INTEGER, machine_id TEXT, stream_id TEXT, store_key TEXT);
+      CREATE TABLE roam_cursors(peer_machine TEXT,peer_stream TEXT,last_seq INTEGER);
+      CREATE TABLE roam_changes(seq INTEGER);
+      CREATE TABLE roam_receipts(peer_machine TEXT,peer_stream TEXT,after_seq INTEGER,batch_id TEXT);`);
+    db.prepare('INSERT INTO roam_meta VALUES (1,?,?,?)').run(HUB,PEER,'global');
+    db.prepare('INSERT INTO roam_cursors VALUES (?,?,?)').run(PEER,HUB,0);
+    db.prepare('INSERT INTO roam_cursors VALUES (?,?,?)').run('',localValue(cached),0);
+    db.prepare('INSERT INTO roam_cursors VALUES (?,?,?)').run('','spider-local:other:["private",42]',0);
+  } finally {db.close();}
+  chmodSync(store,0o600);
+  const before=readFileSync(store);
+  const child=()=>readPinnedStreams(local,[store]);
+  const cursors=[{sender:PEER,stream:HUB,through:0}];
+  const empty=createHash('sha256').update('[]').digest('hex');
+  expect(child()).toEqual([{key:'global',stream:PEER,head:0,cursors,changes:[],receipts:[],digests:{
+    changesSha256:empty,receiptsSha256:empty,originsSha256:empty,historySha256:expect.stringMatching(/^[0-9a-f]{64}$/),
+    cursorsSha256:createHash('sha256').update(JSON.stringify(cursors)).digest('hex'),
+  }}]);
+  const window={machine:PEER,startedAt:100,finishedAt:120,code:0,reason:'complete',common:['global']};
+  const status=()=>readPinnedStatuses(local,[store],[window]);
+  expect(status()).toEqual([{machine:PEER,lastSyncAt:115,connected:true,backlog:0,observedAt:expect.any(Number)}]);
+  expect(readFileSync(store)).toEqual(before);
+  const change=(sql:string,...values:unknown[])=>{const copy=new Database(store);try{copy.prepare(sql).run(...values);}finally{copy.close();}};
+  const other=join(root,'after.db');writeFileSync(other,before,{mode:0o600});
+  const changes=()=>checkPinnedChanges(local,[{before:store,after:other}]);
+  expect(changes()).toEqual(expect.stringMatching(/^[a-f0-9]{64}$/));
+  const altered=new Database(other);altered.exec('CREATE TABLE unauthorized (id TEXT)');altered.close();
+  expect(changes).toThrow('sync-changes-unverified');
+  const journal=join(root,'private-journal.db'),operations=new Database(journal);
+  operations.exec(`CREATE TABLE roam_operations(operation_id TEXT,kind TEXT,result_json TEXT,completed_at INTEGER);
+    CREATE TABLE roam_operation_actions(operation_id TEXT,result_json TEXT);
+    CREATE TABLE freeze_journal(state TEXT);`);
+  chmodSync(journal,0o600);
+  const ready=()=>readPinnedReadiness(local,[store],journal);
+  try {
+    expect(ready()).toEqual({keys:['global'],pending:{map:0,operation:0,move:0}});
+    change('INSERT INTO roam_cursors VALUES (?,?,?)','','spider-local:mapping-intent:["a",{}]',0);
+    operations.exec(`INSERT INTO roam_operations VALUES ('x','move',NULL,NULL);INSERT INTO freeze_journal VALUES ('frozen')`);
+    expect(ready()).toEqual({keys:['global'],pending:{map:1,operation:1,move:2}});
+    operations.exec('DROP TABLE roam_operations');expect(ready).toThrow();
+  } finally {operations.close();}
+  change('INSERT INTO roam_changes VALUES (?)',1);
+  expect(status()[0].backlog).toBe(1);
+  const repo=join(root,'repo.db');writeFileSync(repo,before,{mode:0o600});
+  const repoDb=new Database(repo);
+  try {repoDb.exec(`UPDATE roam_meta SET store_key='repo:main',stream_id='${PEER2}'; DELETE FROM roam_cursors; INSERT INTO roam_changes VALUES (3)`);}
+  finally {repoDb.close();}
+  expect(readPinnedStatuses(local,[store,repo],[window])[0].backlog).toBe(1);
+  for(const row of [{...cached,observedAt:90},{...cached,connected:false},{...cached,lastSyncAt:130},{...cached,cursors:[]},
+    {...cached,cursors:[...cached.cursors,...cached.cursors]},{...cached,cursors:[{...cached.cursors[0],through:2}]}]){
+    change("UPDATE roam_cursors SET peer_stream=? WHERE peer_machine='' AND peer_stream LIKE 'spider-local:sync-peer:%'",localValue(row));
+    expect(status).toThrow('delivery-reader-failed');
+  }
+  change('INSERT INTO roam_cursors VALUES (?,?,?)','','not-local',0);
+  expect(child).toThrow('delivery-reader-failed');
+  writeFileSync(`${store}-wal`,'unsettled',{mode:0o600});
+  expect(child).toThrow();
+  unlinkSync(`${store}-wal`);
+  writeFileSync(loader,'changed');expect(provision).toThrow('sync-helper');
+  expect(child).toThrow();
+});
+
+
+it('the pinned sync child rechecks the cohort before its single scoped write',async()=>{
+  const {source,root,out,revision}=sourceFixture(14,false,'normal',[PEER],true);
+  const {catalog,journal}=cohortFiles(root);
+  const grant={file:out,sha256:await buildFixture(source,out,revision),options:runtimeOptions(out)};
+  const config=join(root,'roam/config.json'),original=readFileSync(config);
+  const evidence={root,catalog,journal,configSha256:createHash('sha256').update(original).digest('hex')};
+  const output=join(root,'sync-result.json');
+  const requests=()=>JSON.parse(readFileSync(join(root,'peer.json'),'utf8')).requests;
+  checkPinnedHandler(grant,journal);
+  expect(checkPinnedCohort(grant,evidence)).toBe(evidence.configSha256);
+  writeFileSync(config,Buffer.concat([original,Buffer.from(' ')]));
+  expect(()=>runPinnedSync(grant,evidence,output)).toThrow();
+  expect(existsSync(output)).toBe(false);
+  expect(requests()).toBe(0);
+  writeFileSync(config,original);
+  const rows=runPinnedSync(grant,evidence,output);
+  expect(rows).toEqual([expect.objectContaining({machine:PEER,code:0})]);
+  expect(JSON.parse(readFileSync(output,'utf8'))).toEqual(rows);
+  expect(()=>runPinnedSync(grant,evidence,output)).toThrow();
+  expect(requests()).toBe(1);
+  expect(JSON.parse(readFileSync(join(root,'events.json'),'utf8'))).toMatchObject({opened:1,drained:1,closed:1});
+});
+
+it('reopens v14 health without starting the runtime or accepting stale or incomplete peers',async()=>{
+  const {source,root,out,revision}=sourceFixture(14,false,'normal',[PEER],true);
+  cohortFiles(root);
+  const grant={file:out,sha256:await buildFixture(source,out,revision),options:runtimeOptions(out)};
+  const now=Date.now(),peer={machineId:PEER,lastSyncAt:now,observationAgeMs:1,connected:true,failure:null,backlog:0};
+  const status={enabled:true,cached:true,available:true,complete:true,homeConflicts:[],diagnostics:[],peers:[peer]};
+  const read=(sample:unknown)=>{
+    writeFileSync(join(root,'health.json'),JSON.stringify(sample),{mode:0o600});
+    return readPinnedHealth(grant,root,HUB);
+  };
+  expect(read(status)).toEqual({machine:HUB,connected:[PEER],backlog:0});
+  for(const change of [{connected:false},{backlog:1},{backlog:null},{observationAgeMs:120001},{lastSyncAt:null},{machineId:HUB}])
+    expect(()=>read({...status,peers:[{...peer,...change}]})).toThrow();
+  for(const change of [{complete:false},{peers:[]},{peers:[peer,peer]},{diagnostics:[{severity:'block'}]}])
+    expect(()=>read({...status,...change})).toThrow();
+  expect(JSON.parse(readFileSync(join(root,'events.json'),'utf8')).opened).toBe(0);
 });

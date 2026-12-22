@@ -328,15 +328,23 @@ it("the intercom store and codec subpaths bundle without pi or inlined SQLite", 
   expect(loaded.encodeFrame).toBeTypeOf("function");
 }, 5000);
 
-it("the standalone hub subpath bundles without pi in the roaming and fixture builders", async () => {
+it("the standalone hub subpath bundles and loads without pi", async () => {
   const root = fixture(), entry = join(root, "entry.ts"), outDir = join(root, "dist/roam");
   writeFileSync(entry, 'export { runStandaloneHub } from "@spider/roam/hub";\n');
   const factory = (await import(new URL("../../../../vite.roam.config.mjs", import.meta.url).href)).default as
     (env: { mode: string; command: string }) => import("vite").UserConfig;
   const settings = factory({ mode: "cli", command: "build" });
-  await build({ ...settings, configFile: false, logLevel: "silent", build: { ...settings.build, ssr: entry, outDir, emptyOutDir: true } });
+  const result = await build({ ...settings, configFile: false, logLevel: "silent", build: { ...settings.build, ssr: entry, outDir, emptyOutDir: true } });
+  if (Array.isArray(result) || "close" in result) throw new Error("Expected one roaming bundle");
+  expect(result.output.some(chunk => chunk.type === "chunk" && Object.keys(chunk.modules).some(path => path.endsWith("packages/roam/src/hub.ts")))).toBe(true);
   writeFileSync(join(outDir, "supervisor.mjs"), "#!/usr/bin/env node\nexport {};\n");
   expect(() => assertRoamBundle(root)).not.toThrow();
+  expect(typeof (await import(pathToFileURL(join(outDir, "cli.mjs")).href)).runStandaloneHub).toBe("function");
+}, 5000);
+
+it("the standalone hub subpath bundles without pi in the fixture builder", async () => {
+  const root = fixture(), entry = join(root, "entry.ts");
+  writeFileSync(entry, 'export { runStandaloneHub } from "@spider/roam/hub";\n');
   const fixtureBundle = join(root, "fixture-hub.mjs");
   const result = await buildFixture({ entryPoints: [entry], outfile: fixtureBundle, external: ["better-sqlite3", "sqlite-vec"] });
   expect(Object.keys(result.metafile.inputs).some(path => path.endsWith("packages/roam/src/hub.ts"))).toBe(true);

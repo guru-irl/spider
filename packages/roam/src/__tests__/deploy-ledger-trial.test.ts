@@ -1,3 +1,8 @@
+import { piSessionId } from "./deploy-session-fixture";
+import {nativeFixture} from './deploy-native-fixture';
+import {scopePolicy} from '../deploy-hub-enrollment';
+import {helperPins} from './deploy-helper-fixture';
+import {idleRestarters} from './deploy-restarter-fixture';
 import * as hubStages from '../deploy-hub-stage';
 import { dirname } from 'node:path';
 import { runDeploy } from '../deploy-cli';
@@ -8,7 +13,7 @@ import { recordIO } from '../fleet-record';
 import * as routes from '../deploy-route';
 import { bindRetirement, composeTrial, snapshotTrial, type TrialCompositionIO } from '../deploy-trial-compose';
 import type { ComposedSite } from '../deploy-compose';
-import { artifactPath, type WireReceipt, type Site } from '../deploy-wire';
+import { actionId, artifactPath, type WireReceipt, type Site } from '../deploy-wire';
 import { retireStep } from '../deploy-retirement';
 import type { Driver as JournalDriver } from '../deploy-driver';
 import { createHash } from 'node:crypto';
@@ -19,11 +24,11 @@ import { expect, onTestFinished, test, vi } from 'vitest';
 import { deployFakes, fixtureBuild } from './deploy-fakes';
 import { workerPins } from '../fleet-record';
 import { canonicalJson, type Artifact, type Session } from '../deploy-wire';
-import { readTrialEvidence, requireTrial, restoreTrial, type RestorePorts } from '../deploy-ledger-trial';
+import { trialSuccessors, readTrialEvidence, requireTrial, restoreTrial, type RestorePorts } from '../deploy-ledger-trial';
 import { trialJournal } from './deploy-ledger-journal-fixture';
 import type { TrialPolicyIO } from '../deploy-ledger-policy';
 import { productionJournalBindings } from '../deploy-ledger-production';
-import { migrationOrdinal, replayMigration, type MigrationSpec, type MigrationPorts } from '../fleet-migration';
+import { migrationActions, migrationOrdinal, replayMigration, type MigrationSpec, type MigrationPorts } from '../fleet-migration';
 import { attestTrialRoot } from '../deploy-ledger-restore';
 import { bindTrialRestore } from '../deploy-ledger-journal-bindings';
 import type { Approval } from '../deploy-release';
@@ -51,19 +56,19 @@ function fixture(environment:'live'|'isolated'='live', count=8) {
   });
   const old = Object.fromEntries(sites.map(machine=>[machine,hash(machine)]));
   const roster:Session[] = sites.map((machine,i)=>({
-    home:{machine,sessionId:id(i+20),epoch:3,role:i?'ordinary':'controller',owner:{pid:71,birth:'old'},build:`abc1234@2025-05-01T00:00:00.000Z v1.2.${i}`},
+    home:{machine,sessionId:piSessionId(i+20),epoch:3,role:i?'ordinary':'controller',owner:{pid:71,birth:'old'},build:`abc1234@2025-05-01T00:00:00.000Z v1.2.${i}`},
     kind:'managed',launcher:'herdr-pane',uid:1,createdAt:100,boot:'boot-1',core:`core${i}`,terminal:`old${i}`,
     cwd:'/work',file:`/private/${i}.jsonl`,provider:'p',model:'m',thinking:'high',
   }));
-  const approval:Approval = {version:1,attempt:id(51),archiveSha256:hash('tgz'),manifestSha256:hash('manifest'),
+  const approval:Approval = {version:1,attempt:run,archiveSha256:hash('tgz'),manifestSha256:hash('manifest'),
     platformsSha256:hash('platforms'),hub,controller:roster[0].home.sessionId,peers:sites.slice(1).map((uuid,i)=>({uuid,core:roster[i+1].core}))};
   const scope:ScopeDocument = {cohort:sites.map((id,i)=>({id,core:roster[i].core})),
     limits:Object.fromEntries(sites.map(id=>[id,{partBytes:1048576,planBytes:1048576}])),release:hash('candidate'),old,
-    helper:hash('helper'),policy:hash('policy'),window:{start:1,end:2000}};
+    helperManifestSha256:'a'.repeat(64),helper:helperPins(sites,hash('helper')),policy:hash('policy'),window:{start:1,end:2000}};
   const context:Context = {controller:approval.controller,router:roster[0].home.sessionId,command:hash('cli'),successor:null};
   const requestedContext = {...context};
   const cut:Driver['cut'] = {id:'ledger-v15',mode:'trial',attempt:approval.attempt,approval:digest(approval),old,
-    scope:digest(scope),release:hash('candidate'),helper:hash('helper'),policy:hash('policy'),environment,window:{start:1,end:2000}};
+    scope:digest(scope),release:hash('candidate'),helperManifestSha256:'a'.repeat(64),helper:helperPins(sites,hash('helper')),policy:hash('policy'),environment,window:{start:1,end:2000}};
   const next = {...approval,attempt:id(52)};
   const requested = {...scope,window:{start:3000,end:4000}};
   const apply:Driver['cut'] = {...cut,mode:'apply',attempt:next.attempt,approval:digest(next),window:requested.window,scope:digest(requested)};
@@ -107,7 +112,8 @@ function fixture(environment:'live'|'isolated'='live', count=8) {
   const transcript = {leaf:'leaf',bytes:42,sha256:hash('file')};
   const wrapper = hash('wrapper');
   function evidence(i:number,name:string) {
-    return {artifact:{name,sha256:name==='wrapper.js'?wrapper:hash(name+i),bytes:123},from:{run,action:hash(name+i),slot:'act'}};
+    return {artifact:{name,sha256:name==='wrapper.js'?wrapper:hash(name+i),bytes:123},from:{run,action:hash(name+i),
+      slot:name==='wrapper.js' && fault.drift==='wrapper-origin'?`observe-${'a'.repeat(32)}`:'act'}};
   }
   const base = (i:number) => ({run,machine:sites[i],generation:2,cut:digest(cut),build:old[sites[i]],install:false,firstApply:fault.drift==='intent'?hash('apply'):null,
     syncRevoked:true,launchesRevoked:true,delivery:hash([...delivered].join()),unknown:0});
@@ -133,8 +139,10 @@ function fixture(environment:'live'|'isolated'='live', count=8) {
       if (launched.has(i)) throw Error('duplicate');
       const session = row.home.sessionId, owner = live(i), from = {run,action:hash(session),slot:'act'};
       const ref = (name:string) => ({from,artifact:{name,sha256:hash(name+session),bytes:123}});
-      const launch = pin(i,'launch',{...base(i),owner,transcript,argv:[fault.drift==='argv'?'--resume':'--session',row.file,'--provider',row.provider,'--model',row.model,'--thinking',row.thinking],
-        bound:{launch:ref('launch-0.json'),binding:fault.drift==='binding'?{...ref('binding.json'),from:{...from,action:hash('other')}}:ref('binding.json'),run,generation:2,session,pid:71,birth:'new',boot:row.boot,wrapperSha256:wrapper},
+      const replay={originalSha256:hash(session),launchSha256:hash('stop'+session),address:owner.terminal,created_ms:owner.createdAt,
+        added:{SPIDER_DEPLOY_LAUNCH_FILE:join(directory,from.action,'act',`launch-${'1'.repeat(32)}.token`),SPIDER_HERDR_HANDOFF_FILE:join(directory,from.action,'act','handoff.json')}};
+      const launch = pin(i,'launch',{...base(i),owner,transcript,originalSha256:fault.drift==='argv'?hash('changed'):replay.originalSha256,
+        bound:{replay,launch:ref('launch-0.json'),binding:fault.drift==='binding'?{...ref('binding.json'),from:{...from,action:hash('other')}}:ref('binding.json'),run,generation:2,session,pid:71,birth:'new',boot:row.boot,wrapperSha256:wrapper},
         selection:{run,session,pid:71,birth:'new',boot:row.boot,file:row.file,leaf:transcript.leaf,provider:row.provider,model:fault.drift==='selection'?'different':row.model,
           thinking:row.thinking,loadedBuild:fault.drift==='build'?'changed':owner.home.build,wrapperSha256:wrapper},beforeLoad:fault.drift!=='wrapper',summary:'read-only'});
       launched.set(i,launch); once(`launch${i}`); return launch;
@@ -204,8 +212,43 @@ test('trial stops at first plan and restores the controller last',async()=>{
   await expect(f.checkTrial()).resolves.toEqual(artifact);
   const evidence = await readTrialEvidence(f.root,f.next,f.apply,f.scopeBindings);
   expect(evidence.receipt).toEqual(artifact);
+  expect(trialSuccessors(f.root,evidence.receipt,f.next.hub,evidence.cut.policy)).toMatchObject([
+    {saved:{terminal:'old0'},owner:{terminal:'new0',home:{owner:{pid:71,birth:'new'}}}},
+  ]);
+  const forged={...artifact,artifact:{...artifact.artifact,sha256:hash('substitute')}};
+  expect(()=>trialSuccessors(f.root,forged,f.next.hub,evidence.cut.policy)).toThrow();
   expect(evidence.cut.mode).toBe('trial');
   expect(evidence.scope.window).toEqual({start:1,end:2000});
+});
+
+test('unlatched apply recovery shares partial restoration but cannot issue a trial certificate',async()=>{
+  const f=fixture(),cut=f.driver.cut;
+  cut.mode='apply';
+  const header:MigrationSpec={...f.driver.run.spec,version:3,cut,cutPin:{attempt:cut.attempt,sha256:hash('cut'),bytes:1},
+    generations:Object.fromEntries(f.driver.sites.map(site=>[site,2]))};
+  const ports:MigrationPorts={actionId:(parent,machine,verb,inputSha256,ordinal)=>digest({parent,machine,verb,inputSha256,ordinal}),
+    verify:()=>true,beforeIntent:async()=>true,confirmedRevocations:()=>f.driver.sites};
+  const journal=trialJournal(header,ports);journal.pause();
+  const stopped=f.roster[2].home,action=actionId(header.run,stopped.machine,'stop',digest(header),3),effect={target:stopped.machine,step:'stop' as const,session:stopped.sessionId,action};
+  journal.add({kind:'intent',...effect,inputsSha256:header.releaseSha256});journal.add({kind:'success',...effect,digest:header.releaseSha256});
+  journal.add({kind:'revoke-permits'});
+  const state=replayMigration(journal.log,header,ports,f.driver.run.directory);
+  f.driver.run=state as unknown as typeof f.driver.run;f.stopped.clear();f.stopped.add(2);
+  const ref=await f.restore(false);
+  expect(ref.artifact.name).toBe('apply-restore.json');
+  expect([...f.launched.keys()]).toEqual([2]);
+  const body=JSON.parse(readFileSync(join(f.driver.run.directory,f.at.action,'act','apply-restore.json'),'utf8'));
+  expect(body.recovery.outcome).toBe('apply-restored');
+  f.select(ref);await expect(f.checkTrial()).rejects.toThrow();
+});
+
+test('replay rejects changing the kind of wrapper evidence',async()=>{
+  const f=fixture(),first=await f.restore();
+  f.fault.drift='wrapper-origin';
+  await expect(f.restore()).rejects.toThrow('trial-evidence-invalid');
+  f.fault.drift='';
+  expect(await f.restore()).toEqual(first);
+  expect(f.launched.size).toBe(8);
 });
 
 test('lost launch reply never creates a duplicate',async()=>{
@@ -252,7 +295,7 @@ test('requires a separate matching approval, scope and window',async()=>{
   const f = fixture(); f.select(await f.restore());
   const a = f.apply;
   for (const cut of [{...a,mode:'trial' as const},{...a,window:{start:1,end:2000}},
-    {...a,scope:hash('changed command')},{...a,helper:hash('changed helper')},{...a,policy:hash('different policy')},
+    {...a,scope:hash('changed command')},{...a,helperManifestSha256:'a'.repeat(64),helper:helperPins(Object.keys(a.old),hash('changed helper'))},{...a,policy:hash('different policy')},
     {...a,release:hash('different release')},{...a,old:{...a.old,[f.next.hub]:hash('different build')}}]) {
     await expect(f.checkTrial(cut)).rejects.toThrow();
   }
@@ -427,21 +470,55 @@ test('eight-site journal replays stops, settlement, backup and lost restore repl
 });
 
 
+test('replay stops probes in policy order, preserves ordinary order and waits for peers before the controller',()=>{
+  const f=fixture(),{sites,cut}=f.driver,{spec:initial}=f.driver.run;
+  const [controller,peer]=initial.homes;
+  const homes=[controller,...[31,32,33,34].map(pid=>({...peer,machine:initial.hub,sessionId:piSessionId(pid),owner:{pid,birth:'old'}})),peer];
+  const spec:MigrationSpec={...initial,version:3,cut,homes,quiesceFirst:[piSessionId(34),piSessionId(32)],
+    cutPin:{attempt:cut.attempt,sha256:digest(cut),bytes:bytes(cut).length},generations:Object.fromEntries(sites.map(m=>[m,2]))};
+  const ports:MigrationPorts={actionId:(...args)=>digest(args),verify:()=>true,beforeIntent:async()=>true};
+  const journal=trialJournal(spec,ports);journal.pause();
+  const observed=structuredClone(homes);
+  function actions(){
+    const state=replayMigration(journal.log,spec,ports);
+    return migrationActions(state,observed,state.lastAt);
+  }
+  function stop(session:string){
+    const next=actions().find(a=>a.session===session)!;
+    expect(next).toMatchObject({step:'stop',session});
+    const effect={step:'stop' as const,session,target:next.target,action:next.operationId};
+    journal.add({kind:'intent',...effect,inputsSha256:spec.releaseSha256});
+    journal.add({kind:'success',...effect,digest:spec.releaseSha256});
+    observed.find(h=>h.sessionId===session)!.owner=null;
+  }
+  for(const n of [34,32,31,33])stop(piSessionId(n));
+  expect(actions().map(a=>a.session)).toEqual([peer.sessionId]);
+  stop(peer.sessionId);
+  expect(actions().map(a=>a.session)).toEqual([controller.sessionId]);
+});
+
 test('approved eight-site trial settles a lost child reply and restores once through the composed journal',async()=>{
   const f=fixture('isolated'), {root,roster,approval}=f, {sites,cut}=f.driver, {directory,spec:initial}=f.driver.run;
   const {run,hub}=initial, {peers,controller,archiveSha256,manifestSha256,platformsSha256}=approval;
+  cut.window.end=90_000; // Leave the full startup reserve at the fixed approval clock.
   onTestFinished(()=>{vi.restoreAllMocks();});
   vi.spyOn(Date,'now').mockReturnValue(1500);
   vi.spyOn(recordIO,'sample').mockResolvedValue({at:1500,mono:1500,up:1500,boot:id(100)});
   const file=join(root,'release.tgz'), source=join(root,'scope.json'), cohort=sites.map((_,i)=>`site-${i}`);
   const entries=[{kind:'absent-registration'}], protect=bytes([]), counts={absent:1,stub:0,legacy:0,staleBinding:0,orphanBinding:0};
-  const scope={machines:sites.map((id,i)=>({id,core:roster[i].core,build:cut.old[id]})),controller,router:id(31),command:hash('command'),
-    successor:null,helper:cut.helper,policy:cut.policy,release:cut.release,environment:cut.environment,
+  const probe={session:roster[1].home.sessionId,command:{path:'/opt/bin/idle',argv:[],sha256:hash('probe')},timeoutMs:5000,deferMs:20000,maxDefers:2};
+  const policy={v:2,machines:Object.fromEntries(sites.map((m,i)=>[m,{platform:!i?'darwin':'linux',arch:!i?'arm64':'x64',native:nativeFixture(!i),nodePath:'/node',restarters:idleRestarters(),reserveBytes:1,roots:{approved:[root],transcripts:[],state:[],formerWriters:[]},
+    ...(i===1?{quiesce:[probe]}:{}),
+    managers:[{kind:i?'systemd':'launchd',id:i?'spider-roam-supervisor-v0.service':'com.spider.roam.hub-v0',owner:501,route:{coreId:roster[i].core,socket:'/fixture/core.sock'}}]}]))};
+  const policyFile=join(root,'roam/deploy/cut-inputs',`${digest(policy)}.json`);
+  mkdirSync(dirname(policyFile),{mode:0o700,recursive:true});writeFileSync(policyFile,bytes(policy),{mode:0o600});
+  const scope={machines:sites.map((id,i)=>({id,core:roster[i].core,build:cut.old[id]})),controller,router:piSessionId(31),command:hash('command'),
+    successor:null,helperManifestSha256:cut.helperManifestSha256,helper:cut.helper,policy:digest(policy),release:cut.release,environment:cut.environment,
     limits:Object.fromEntries(sites.map(m=>[m,{partBytes:1000,planBytes:2000}])),
     retire:{[hub]:{expectSha256:digest(entries),protectSha256:hash(protect),counts}}};
   writeFileSync(source,bytes(scope),{mode:0o600});
   const {scopeSha256,contextSha256}=describeCutScope(scope,cut.window);
-  const args=['--scope-sha256',scopeSha256,'--context-sha256',contextSha256,'--environment','isolated','--window-start','1','--window-end','2000'];
+  const args=['--scope-sha256',scopeSha256,'--context-sha256',contextSha256,'--environment','isolated','--window-start','1','--window-end',String(cut.window.end)];
   const release={archiveSha256,releaseSha256:cut.release,build:fixtureBuild.join('\n'),schema:15,pi:'1.2.3',readyAt:1,lockSha256:hash('lock')};
 const fixtureOwner={async checkLaunch(){},async ownerOperation(){return 'trial' as const;},trial:{
   async bindings():Promise<never>{throw Error('not launched');},async pipeline():Promise<never>{throw Error('not launched');},
@@ -465,6 +542,10 @@ const fixtureOwner={async checkLaunch(){},async ownerOperation(){return 'trial' 
   const pins=workerPins(run,initial.workers), members=new Map<string,ComposedSite>();
   const evidence=new Map<string,Buffer>(), receipts=new Map<string,WireReceipt>();
   const put=(name:string,data:Buffer)=>{mkdirSync(dirname(name),{recursive:true,mode:0o700});writeFileSync(name,data,{mode:0o600});};
+  const over=structuredClone(policy);
+  over.machines[sites[1]].quiesce![0].maxDefers=4;
+  put(join(dirname(policyFile),`${digest(over)}.json`),bytes(over));
+  expect(()=>scopePolicy(root,hub,{...retained.scope,policy:digest(over)})).toThrow(/quiesce/);
   const launched:string[]=[],refresh:string[]=[],revoked:string[]=[];
   for (const [i,machine] of sites.entries()) {
     const base=i?join(root,machine):root;
@@ -503,15 +584,18 @@ const fixtureOwner={async checkLaunch(){},async ownerOperation(){return 'trial' 
     members.set(machine,{core:roster[i].core,peer:null,route:i?route:null,ctx:{site,stage,verify:async()=>({ok:true}),local:i?null:route}});
   }
   const snapshots=map(m=>({from:{run,action:'snapshot' as const,slot:`observe-${m.replaceAll('-','')}`},artifact:{name:'snapshot.json',bytes:1,sha256:hash(m)}}));
-  const facts:Record<string,import('../deploy-snapshot').SnapshotFacts>=map((m,i)=>({homes:[roster[i].home],settingsSha256:hash(m),rosterSha256:sessionDigest([roster[i]]),policySha256:cut.policy,
+  const facts:Record<string,import('../deploy-snapshot').SnapshotFacts>=map((m,i)=>({restarters:idleRestarters(),writers:{formerWritersSha256:hash(m),pins:[]},homes:[roster[i].home],settingsSha256:hash(m),rosterSha256:sessionDigest([roster[i]]),policySha256:cut.policy,deployPolicySha256:cut.policy,
     configSha256:hash('config'),loader:'/loader',loaderSha256:hash('loader'),activeBuild:release.build,activeCli:'/fixture/pkg/dist/roam/cli.mjs',activeSha256:hash('cli'),
     jobs:[i ? {mode:'supervisor-v0' as const,label:'spider-roam-supervisor-v0.service',definitionSha256:hash('unit'),node:'/fixture/node',path:'/bin',active:false as const,pid:null,birth:null}
       : {mode:'hub-v0' as const,label:'com.spider.roam.hub-v0',definitionSha256:hash('unit'),node:'/fixture/node',path:'/bin',active:true as const,pid:12,birth:'birth'}],
-    managers:{route:{coreId:roster[i].core,socket:'/fixture/core.sock'},owner:i?null:{label:`com.spider.deploy.${run}`,pid:12,birth:'birth'},expected:[]},
+    managerInventory:{platform:i?'linux':'darwin',uid:501,route:{coreId:roster[i].core,socket:'/fixture/core.sock'},
+      listed:[i?'spider-roam-supervisor-v0.service':'com.spider.roam.hub-v0'],units:[]},
     roots:{roots:['/fixture','/private'],formerWriters:[],transcriptRoots:['/private'],state:[]},
+    rootIdentities:[{path:'/fixture',dev:'1',ino:'2'},{path:'/private',dev:'1',ino:'3'}],
     installed:{packageDir:'/fixture/pkg',treeSha256:cut.old[m],archiveSha256:hash('old'),bundleSha256:hash('bundle'),publishedSha256:hash('publication'),
-      handler:{node:'/fixture/node',entry:'/fixture/handler',nodeSha256:hash('node'),entrySha256:hash('handler')}},
-    readiness:{fixture:'/fixture/input',sha256:hash('input'),inspection:hash('inspection'),candidate:'/fixture/candidate',newShim:'/fixture/shim',newShimSha256:hash('shim')},
+      handler:{node:'/fixture/node',entry:'/fixture/pkg/dist/roam/cli.mjs',nodeSha256:hash('node'),entrySha256:hash('cli')}},
+    staticInspection:{version:'1.2.3',entry:'/fixture/pkg/dist/roam/cli.mjs',entrySha256:hash('cli'),node:'/fixture/node',nodeSha256:hash('node'),
+      nodeVersion:'v22.19.0',exit:0,stdoutSha256:hash('v22.19.0\n')},
     shim:{mode:'active',path:'/loader',dev:'1',ino:'2',fileMode:0o600,sha256:hash('loader')},
   }));
   const stages=map(m=>({from:{run,action:'stage' as const,slot:`observe-${hash(m).slice(0,32)}`},artifact:{name:'stage.json',bytes:1,sha256:hash(m)},receipt:{name:'receipt.json',bytes:2,sha256:hash(m+'receipt')}}));
@@ -527,6 +611,8 @@ const fixtureOwner={async checkLaunch(){},async ownerOperation(){return 'trial' 
     index:{version:1 as const,archiveSha256,manifestSha256,lockSha256:release.lockSha256,platforms:[],compatibility:[]}};
   await expect(snapshotTrial(root,owner,map(()=>2))).rejects.toThrow('lost snapshot');
   const header=await snapshotTrial(root,owner,map(()=>2)), {spec}=header;
+  expect(spec.quiesceFirst).toEqual([probe.session]);
+  expect(spec.homes).toEqual(roster.map(row=>row.home));
   expect(start).toHaveBeenCalledTimes(8);
   const uploads=bindRetirement(owner,async machine=>{
     expect(machine).toBe(hub);
@@ -538,7 +624,7 @@ const fixtureOwner={async checkLaunch(){},async ownerOperation(){return 'trial' 
     async stopProof(state,machine,role){
       const action=state.targets.find(t=>t.target===machine)!.history.at(-1)!.intent.action;
       const pin={machine,ref:{from:{run,action,slot:'act'},artifact:{name:'proof.json',sha256:digest([action,'act']),bytes:1}}};
-      return {kind:'proof',role,pin,observation:{...pin.ref,from:{run,action,slot:`observe-${'2'.repeat(32)}`}},expiresAt:2000};
+      return {kind:'proof',role,pin,observation:{...pin.ref,from:{run,action,slot:`observe-${'2'.repeat(32)}`}},expiresAt:20000};
     },
     retirement:{scope:()=>retained.scope,read:(spec,m,ref)=>evidence.get(canonicalJson({machine:m,ref}))??uploads.authority.read(spec,m,ref)},
     async target(state,member){
@@ -562,7 +648,7 @@ const fixtureOwner={async checkLaunch(){},async ownerOperation(){return 'trial' 
           }
         },
         attest:(root,receipt,data)=>attestTrialRoot({site,action:root.intent.action,receipt,data,run,specSha256:state.specSha256,
-          cut,generation:2,expiresAt:2000},pin=>f.driver.read(m,pin.ref)),
+          cut,generation:2,expiresAt:20000},pin=>f.driver.read(m,pin.ref)),
       };
     },
   };
@@ -573,7 +659,7 @@ const fixtureOwner={async checkLaunch(){},async ownerOperation(){return 'trial' 
   const saveLog=()=>{
     for (const row of log.journal) {
       row.at=row.mono=row.up=1500;
-      if (row.event.kind==='proof') row.event.expiresAt=2000;
+      if (row.event.kind==='proof') row.event.expiresAt=row.event.role==='permit'?cut.window.end:2000;
     }
     put(join(directory,'fleet.json'),bytes(log));
   };

@@ -1,3 +1,4 @@
+import { piSessionId } from "./deploy-session-fixture";
 import { expect, it } from "vitest";
 import { deployFakes } from "./deploy-fakes";
 import { drainRoster, type DrainPorts } from "../deploy-drain";
@@ -6,7 +7,7 @@ import type { Session, Roster } from "../deploy-wire";
 function fixture() {
   const f = deployFakes(), signals: [number,string][] = [];
   const session = (pid:number): Session => ({
-    home:{sessionId:`00000000-0000-4000-8000-0000000000${pid}`, machine:f.site.machine, role:"ordinary", epoch:2,
+    home:{sessionId:piSessionId(pid), machine:f.site.machine, role:"ordinary", epoch:2,
       owner:{pid,birth:`birth-${pid}`},build:"old"},kind:"managed",launcher:pid===41?"herdr-pane":"herdr-shell-child",
     uid:100,createdAt:1,boot:f.clock.boot,core:"core",terminal:`term-${pid}`,cwd:"/project",file:`/log/${pid}`,
     provider:"provider",model:"model",thinking:"low",

@@ -1,3 +1,4 @@
+import { isSessionId } from './session-id';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readSync, readdirSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -61,6 +62,21 @@ function state(root: string): State | null {
   if (s.version !== 1 || !uuid.test(s.run) || !Number.isSafeInteger(s.generation) || s.generation < 0 || !['closed', 'services', 'roster', 'normal'].includes(s.mode)) throw Error('admission-invalid');
   return s;
 }
+/** A conversion hold may only narrow admission for its own generation. Do
+ * not adopt a foreign run, reset a generation or invalidate a later grant. */
+export async function recloseAdmission(root:string,run:string,expected:number):Promise<number>{
+  if(!uuid.test(run) || !deployEnrolled(root) || !Number.isSafeInteger(expected) || expected<0)throw Error('containment-conflict');
+  return withMaintenanceLock(root,async()=>{
+    const current=await readAdmission(root);
+    if(current.state!=='valid' || current.run!==run)throw Error('containment-conflict');
+    if(current.mode==='closed' && (current.generation===expected || current.generation===expected+1))return current.generation;
+    if(current.generation!==expected || state(root)?.generation!==expected)throw Error('containment-conflict');
+    await publishNextMaintenanceGeneration(root,generation=>writePrivateJson(stateFile(root),{version:1,run,generation,mode:'closed'}));
+    const after=await readAdmission(root);
+    if(after.state!=='valid' || after.mode!=='closed' || after.run!==run || after.generation!==expected+1)throw Error('containment-conflict');
+    return after.generation;
+  });
+}
 export async function setAdmission(root: string, run: string, mode: Mode): Promise<void> {
   if (!deployEnrolled(root)) throw Error('admission-not-enrolled');
   if (!uuid.test(run) || !['closed', 'services', 'roster', 'normal'].includes(mode)) throw Error('admission-invalid');
@@ -91,7 +107,7 @@ export function admitDeploy(root: string, kind: 'service' | 'session' | 'work' |
     if (!s || s.mode === 'normal') return true;
     if (s.generation !== generation || !id) return false;
     if (kind === 'service') return readServicePermit(root, id) !== null;
-    if (s.mode !== 'roster' || !uuid.test(id)) return false;
+    if (s.mode !== 'roster' || !isSessionId(id)) return false;
     if (kind === 'resume') return false;
     if (kind === 'session') {
       const birth = processStartTime(process.pid);
@@ -113,7 +129,7 @@ const permitName = (session: string) => createHash('sha256').update(session).dig
 function parsePermit(value: unknown): LaunchPermit {
   if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).sort().join(',') !== 'action,generation,run,session') throw Error('permit-invalid');
   const p = value as LaunchPermit;
-  if (!uuid.test(p.run) || !uuid.test(p.session) || !digest.test(p.action) || !Number.isSafeInteger(p.generation) || p.generation < 0) throw Error('permit-invalid');
+  if (!uuid.test(p.run) || !isSessionId(p.session) || !digest.test(p.action) || !Number.isSafeInteger(p.generation) || p.generation < 0) throw Error('permit-invalid');
   return p;
 }
 function parseGrant(value: unknown): LaunchGrant {
@@ -234,6 +250,19 @@ export function readBoundLaunch(root: string, action: string, purpose:"launch"|"
     return bound.permit.action === action && bound.permit.run === s.run && bound.permit.generation === generation ? bound : null;
   } catch { return null; }
 }
+
+/** Read identity evidence after release; this does not authorize a launch. */
+export function readCompletedLaunch(root:string,run:string,generation:number,session:string,action:string):Pick<BoundLaunch,'pid'|'birth'|'permit'|'session'>|null {
+  try {
+    if (!uuid.test(run) || !isSessionId(session) || !digest.test(action) || !Number.isSafeInteger(generation) || generation<0 || readPause(root)!==null) return null;
+    const first=state(root);
+    if (!first || first.mode!=='normal' || first.run!==run || first.generation!==generation || readPauseGeneration(root)!==generation) return null;
+    const bound=parseBound(readPrivate(join(checkedPermitDirs(root).bound,action+'.json')));
+    if (bound.session!==session || bound.permit.run!==run || bound.permit.generation!==generation || bound.permit.action!==action ||
+        JSON.stringify(state(root))!==JSON.stringify(first) || readPauseGeneration(root)!==generation || readPause(root)!==null) return null;
+    return {pid:bound.pid,birth:bound.birth,session:bound.session,permit:bound.permit};
+  } catch {return null;}
+}
 function launchDirectory(root: string, run: string, action: string): string {
   if (resolve(root) !== root || realpathSync(root) !== root || !uuid.test(run) || !digest.test(action)) throw Error('launch-file-invalid');
   const dirs = [root, join(root, 'roam'), join(root, 'roam', 'deploy'), join(root, 'roam', 'deploy', 'runs'),
@@ -261,8 +290,23 @@ function removeLaunchFiles(root: string, run: string, action: string): void {
     try { fsyncSync(fd); } finally { closeSync(fd); }
   }
 }
+// Persist only an operation-scoped reference in Herdr. The lease itself stays in the
+// existing private handoff file and follows the normal adoption and removal checks.
+function handoffReference(root:string,action:string) {
+  const file=join(root,'herdr','handoffs',`${action}.json`),record=readPrivate(file) as {operationId?:unknown};
+  if(!record || record.operationId!==action)throw Error('launch-file-invalid');
+  return {file,digest:createHash('sha256').update(JSON.stringify(record)).digest('hex')};
+}
+export function publishDeployHandoff(root:string,permit:LaunchPermit):string {
+  const {run,action}=parsePermit(permit),dir=launchDirectory(root,run,action),file=join(dir,'handoff.json');
+  const reference=handoffReference(root,action);
+  const fd=openSync(file,constants.O_WRONLY|constants.O_EXCL|constants.O_CREAT|constants.O_NOFOLLOW,0o600);
+  try{writeFileSync(fd,JSON.stringify(reference.digest));fsyncSync(fd);}finally{closeSync(fd);}
+  if(readPrivate(file)!==reference.digest)throw Error('launch-file-invalid');
+  return file;
+}
 /** Remove the one-use file durably before any credential can be bound. */
-export function takeLaunchFile(root: string, file: string): string {
+export function takeLaunchFile(root: string, file: string, env?:NodeJS.ProcessEnv): string {
   const parts = relative(join(root, 'roam', 'deploy', 'runs'), file).split('/');
   if (resolve(file) !== file || parts.length !== 4 || parts[2] !== 'act' || !/^launch-[a-f0-9]{32}\.token$/.test(parts[3])) throw Error('launch-file-invalid');
   const [run, action] = parts, dir = launchDirectory(root, run, action);
@@ -278,6 +322,12 @@ export function takeLaunchFile(root: string, file: string): string {
         named.dev !== before.dev || named.ino !== before.ino || named.mode !== before.mode || named.uid !== before.uid || named.nlink !== 1n) throw Error('launch-file-invalid');
     const value = bytes.subarray(0, used).toString('utf8');
     if (!/^[0-9a-f]{64}\.[0-9a-f]{64}$/.test(value) || value.slice(0, 64) !== action) throw Error('launch-file-invalid');
+    if(env?.SPIDER_HERDR_HANDOFF_FILE!==undefined){
+      const handoff=env.SPIDER_HERDR_HANDOFF_FILE,reference=handoffReference(root,action);
+      if(handoff!==join(dir,'handoff.json') || readPrivate(handoff)!==reference.digest)throw Error('launch-file-invalid');
+      unlinkSync(handoff);
+      env.SPIDER_HERDR_HANDOFF_FILE=reference.file;
+    }
     unlinkSync(file);
     const directory = openSync(dirname(file), constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
     try { fsyncSync(directory); } finally { closeSync(directory); }
@@ -286,7 +336,7 @@ export function takeLaunchFile(root: string, file: string): string {
 }
 export function findBoundLaunch(root:string, run:string, generation:number, session:string):BoundLaunch | null {
   try {
-    if (!uuid.test(run) || !uuid.test(session) || !Number.isSafeInteger(generation) || generation < 0 || readPause(root) !== null) return null;
+    if (!uuid.test(run) || !isSessionId(session) || !Number.isSafeInteger(generation) || generation < 0 || readPause(root) !== null) return null;
     const s = state(root);
     if (!s || s.mode !== 'roster' || s.run !== run || s.generation !== generation || readPauseGeneration(root) !== generation) return null;
     const dirs = checkedPermitDirs(root), names = readdirSync(dirs.bound);
@@ -305,7 +355,7 @@ export function findBoundLaunch(root:string, run:string, generation:number, sess
   } catch { return null; }
 }
 export async function bindLaunch(root: string, session: string, credential: string, identity: { pid: number; birth: string }): Promise<BoundLaunch | null> {
-  if (!deployEnrolled(root) || !uuid.test(session) || typeof credential !== 'string' || !/^[0-9a-f]{64}\.[0-9a-f]{64}$/.test(credential)) return null;
+  if (!deployEnrolled(root) || !isSessionId(session) || typeof credential !== 'string' || !/^[0-9a-f]{64}\.[0-9a-f]{64}$/.test(credential)) return null;
   const [action, token] = credential.split('.');
   return withMaintenanceLock(root, async () => {
     const s = state(root), generation = readPauseGeneration(root);
@@ -378,7 +428,7 @@ async function consumeLocked(root: string, session: string, secret: Buffer): Pro
   return { permit, token };
 }
 export async function consumeLaunch(root: string, session: string, secret: Buffer): Promise<LaunchClaim | null> {
-  if (!deployEnrolled(root) || !uuid.test(session) || !Buffer.isBuffer(secret) || secret.length !== 32) return null;
+  if (!deployEnrolled(root) || !isSessionId(session) || !Buffer.isBuffer(secret) || secret.length !== 32) return null;
   const held = spawnLock.getStore();
   return held?.active && held.root === root ? consumeLocked(root, session, secret) : withMaintenanceLock(root, () => consumeLocked(root, session, secret));
 }

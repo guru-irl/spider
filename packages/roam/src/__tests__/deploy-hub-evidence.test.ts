@@ -1,3 +1,6 @@
+import {readinessForHead} from '../deploy-site-handlers';
+import type {RetainedSite} from '../deploy-site-record';
+import type {SiteReadiness} from '../deploy-preflight';
 import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -62,4 +65,40 @@ test('a successful revoke RPC cannot replace any of the eight immutable markers'
   expect(confirmations.confirmedRevocations(spec,{...request,sites:sites.map(s=>({...s,generation:10}))})).toEqual([]);
   writeFileSync(join(dir,sites[0].pause,'act','stop-revoked.json'),'{}');
   expect(confirmations.confirmedRevocations(spec,request)).not.toContain(hub);
+});
+
+
+test('an apply boundary label without replayed completion evidence cannot release the cohort',({onTestFinished})=>{
+  const root=mkdtempSync(join(tmpdir(),'boundary-'));
+  onTestFinished(()=>rmSync(root,{recursive:true,force:true}));
+  const machines=Array.from({length:8},(_,i)=>`11111111-1111-4111-8111-${String(i).padStart(12,'0')}` as MachineId);
+  const hub=machines[0],run='22222222-2222-4222-8222-222222222222';
+  const spec={run,hub,machines,cut:{mode:'apply'}} as unknown as MigrationSpec;
+  const specSha256=createHash('sha256').update(canonicalJson(spec)).digest('hex');
+  const {verify}=hubEvidence.retainedEvidence(spec,{machine:hub,role:'hub',root,agentDir:root,runDir:root});
+  for(const [i,step] of ['convert','ready'].entries()){
+    const action=String(i).repeat(64),plan='1'.repeat(64),name=`${step}.json`;
+    const bytes=Buffer.from(canonicalJson({run,specSha256,action,step,sites:machines,plan}));
+    const dir=join(root,run,action,'act');mkdirSync(dir,{mode:0o700,recursive:true});
+    writeFileSync(join(dir,name),bytes,{mode:0o600});
+    const pin={machine:hub,ref:{from:{run,action,slot:'act'},artifact:{name,bytes:bytes.length,sha256:createHash('sha256').update(bytes).digest('hex')}}};
+    const row={at:1,up:1,boot:run,mono:1,event:{kind:'finish' as const,action,pin}};
+    const source={intent:{action,step}} as Parameters<typeof verify>[2];
+    expect(verify(spec,row,source)).toBe(false);
+  }
+});
+
+
+test('published sites must read the installed release, never the old handler',async()=>{
+  const machine='11111111-1111-4111-8111-111111111111',digest='a'.repeat(64);
+  const sample:SiteReadiness={machine,specSha256:digest,workerSha256:digest,settingsSha256:digest,authoritySha256:digest,scopeSha256:digest,
+    at:1000,revision:12,stage:null,homes:[],busy:[],compatible:true,reserved:true,inhibited:true,routerHandoff:true,reloadDrain:true};
+  const installed={intent:{step:'install',action:digest},result:{kind:'success',digest}};
+  const record={site:{machine},current:async()=>{},state:{revision:12,specSha256:digest,progress:{converted:true},firstApply:{},applyIntent:{},
+    spec:{cut:{mode:'apply'},workers:{[machine]:digest},settings:{[machine]:digest},scopeSha256:digest,authoritySha256:digest},
+    targets:[{target:machine,history:[installed]}]}} as unknown as RetainedSite;
+  const old=async():Promise<never>=>{throw Error('old-handler');};
+  await expect(readinessForHead(record,old,undefined)).rejects.toThrow('apply-readiness-missing');
+  await expect(readinessForHead(record,old,async()=>({...sample,revision:11}))).rejects.toThrow('apply-readiness-mismatch');
+  await expect(readinessForHead(record,old,async(_,action)=>{expect(action).toBe(digest);return sample;})).resolves.toEqual(sample);
 });

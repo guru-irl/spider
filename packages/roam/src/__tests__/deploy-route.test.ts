@@ -1,10 +1,13 @@
+import { piSessionId } from "./deploy-session-fixture";
+import {nativeFixture} from './deploy-native-fixture';
+import {idleRestarters} from './deploy-restarter-fixture';
 import { ddFlags, syncVersion } from "../transport";
 import { createHash } from "node:crypto";
 import { mkdtempSync, realpathSync } from "node:fs";
 import { mkdir, open, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { createServer } from "node:net";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { expect, test, vi } from "vitest";
 import * as owner from "../deploy-owner";
 import { actionId, canonicalJson, encodeReceipt, encodeRequest, jobArgv, type Request, type Stage } from "../deploy-wire";
@@ -47,7 +50,7 @@ test("reads only the route bound to the active run", async ({ onTestFinished }) 
   const input = {
     release: { archiveSha256: sha, releaseSha256: sha, build: fixtureBuild.join("\n"), pi: "fixture", lockSha256: sha, readyAt: 1, schema: 14 },
     approval: { version: 1, attempt: other, archiveSha256: sha, manifestSha256: sha, platformsSha256: sha,
-      hub: "00000000-0000-4000-8000-000000000001", peers: [], controller: "fixture" },
+      hub: "00000000-0000-4000-8000-000000000001", peers: [], controller: piSessionId(1) },
   };
   const route = { socket: join(root, "fixture.sock"), coreId: "core-one" };
   const active = { version: 1, run, inputSha256: createHash("sha256").update(canonicalJson({ input, route })).digest("hex"),
@@ -74,7 +77,7 @@ test.for(["/box/$(touch harmless)","/box/a=b"])("the enrolled channel enforces t
   await new Promise<void>((done,reject) => {server.once("error",reject); server.listen(socket,done);});
   await mkdir(join(root,"roam","deploy"),{recursive:true,mode:0o700});
   const input = {release:{archiveSha256:sha,releaseSha256:sha,build:fixtureBuild.join("\n"),pi:"fixture",lockSha256:sha,readyAt:1,schema:14},
-    approval:{version:1,attempt:other,archiveSha256:sha,manifestSha256:sha,platformsSha256:sha,hub:"00000000-0000-4000-8000-000000000001",peers:[],controller:"fixture"}};
+    approval:{version:1,attempt:other,archiveSha256:sha,manifestSha256:sha,platformsSha256:sha,hub:"00000000-0000-4000-8000-000000000001",peers:[],controller:piSessionId(1)}};
   const pinned = {socket,coreId:"hub-core"}, active = {version:1,run,inputSha256:createHash("sha256").update(canonicalJson({input,route:pinned})).digest("hex"),
     input,route:pinned,phase:"reserved",startedAt:1};
   await writeFile(join(root,"roam","deploy","active.json"),canonicalJson(active),{mode:0o600});
@@ -631,15 +634,24 @@ test("only the enrolled box route can settle a pre-spec snapshot",async({onTestF
   const pins=workerPins(run,{[target]:sha}), hash=(bytes:string|Buffer)=>createHash("sha256").update(bytes).digest("hex");
   const stage={...f.stage,manifest:{artifact:{name:"tree.json",sha256:sha,bytes:100},from:pins.bootstrap[target]}};
   const hub={root,agentDir:join(root,"agent"),machine:other,role:"hub",runDir:join(root,"roam/deploy/runs")};
-  const approval={attempt:run,hub:other,controller:other,archiveSha256:sha,platformsSha256:sha};
-  const policy=canonicalJson({[target]:1024,[other]:1024});
-  const cut={mode:"trial",policy:hash(policy),attempt:run,approval:hash(canonicalJson(approval)),window:{start:0,end:Number.MAX_SAFE_INTEGER}};
-  const retained={cut,archive:sha,scope:{cohort:[{id:target,core:"box-core"},{id:other,core:"hub-core"}]},context:{router:run}};
+  const approval={attempt:run,hub:other,controller:piSessionId(1),archiveSha256:sha,platformsSha256:sha};
+  const managerRoute={coreId:"box-core",socket:"/fixture/core.sock"},label="spider-roam-supervisor-v0.service";
+  const section={platform:'linux' as const,arch:'x64' as const,native:nativeFixture(),nodePath:stage.node.path,restarters:idleRestarters(),reserveBytes:10,roots:{approved:["/fixture"],transcripts:[],formerWriters:[],state:[]},
+    managers:[{kind:"systemd",id:label,owner:501,route:managerRoute}],shim:{path:"/loader",sha256:sha}};
+  const hubSection={...section,platform:'darwin',arch:'arm64',native:nativeFixture(true),managers:[{kind:"launchd",id:"com.spider.roam.hub-v0",owner:501,route:{coreId:"hub-core",socket:"/fixture/hub.sock"}}]};
+  const policy=canonicalJson({v:2,machines:{[target]:section,[other]:hubSection}});
+  const helper={
+    [target]:{nativeFrom:'policy',sha256:sha,nodePath:section.nodePath,platform:section.platform,arch:section.arch},
+    [other]:{nativeFrom:'policy',sha256:sha,nodePath:hubSection.nodePath,platform:hubSection.platform,arch:hubSection.arch},
+  };
+  const cut={mode:"trial",release:sha,helper,helperManifestSha256:sha,policy:hash(policy),old:{[target]:sha,[other]:sha},attempt:run,approval:hash(canonicalJson(approval)),window:{start:0,end:Number.MAX_SAFE_INTEGER}};
+  const retained={cut,archive:sha,scope:{cohort:[{id:target,core:"box-core"},{id:other,core:"hub-core"}]},context:{router:piSessionId(2)}};
   const doc=canonicalJson({approval,cut});
   await writeFile(join(dir,"cut.json"),doc,{mode:0o600});
   await writeFile(join(dir,"cut-pin.json"),canonicalJson({pin:{attempt:run,sha256:hash(doc),bytes:doc.length},cut}),{mode:0o600});
   const used=join(root,"roam/deploy/approval-attempts");await mkdir(used,{mode:0o700});
-  await writeFile(join(used,`${run}.json`),canonicalJson({version:1,attempt:run,archiveSha256:sha}),{mode:0o600});
+  await writeFile(join(used,`${run}.json`),canonicalJson({version:2,attempt:run,archiveSha256:sha,releaseSha256:sha,operation:'trial',
+    approvalSha256:cut.approval,cutSha256:hash(canonicalJson({version:1,approval,cut,scope:retained.scope,context:retained.context})),cohortSha256:hash(canonicalJson(retained.scope.cohort)),aliasesSha256:sha,enrollmentSha256:sha}),{mode:0o600});
   const inputs=join(root,"roam/deploy/cut-inputs");
   await mkdir(inputs,{mode:0o700});
   await writeFile(join(inputs,`${cut.policy}.json`),policy,{mode:0o600});
@@ -656,7 +668,7 @@ test("only the enrolled box route can settle a pre-spec snapshot",async({onTestF
   const member={ctx:{site:f.site,stage,verify:stages.verifyStage},core:"box-core",route:f.route,peer:f.peer};
   const sites=new Map<string,unknown>([[target,member],[other,{core:"hub-core",ctx:{site:hub}}]]);
   vi.spyOn(compose,"openDeployment").mockResolvedValue({approval,pins,retained,sites,
-    platforms:new Map([[target,"linux-x64"]]),release:{archiveSha256:sha,pi:f.peer.pi}} as unknown as compose.OwnerDeployment);
+    platforms:new Map([[target,"linux-x64-127"]]),release:{archiveSha256:sha,pi:f.peer.pi}} as unknown as compose.OwnerDeployment);
   member.core="different";
   await expect(snapshotSite(root,run,target,"start")).rejects.toThrow();expect(f.launches).toBe(0);
   member.core="box-core";
@@ -665,15 +677,14 @@ test("only the enrolled box route can settle a pre-spec snapshot",async({onTestF
   expect(verify).toHaveBeenCalledWith(f.route,f.peer,f.site,stage);
   const request=[...f.files.keys()].find(file=>file.endsWith("/request.json"))!,q=parseSnapshot(f.files.get(request)!);
   const slot=request.slice(0,-"request.json".length);
-  const facts={sessions:[],homes:[],rosterSha256:hash("[]"),settingsSha256:sha,policySha256:cut.policy,loader:"/loader",loaderSha256:sha,
-    freeBytes:4096,safetyBytes:1024,priorGeneration:0,detachedPath:"/bin",activeCli:"/fixture/pkg/dist/roam/cli.mjs",
-    activeSha256:sha,activeBuild:fixtureBuild.join("\n"),configSha256:sha,jobs:[{mode:"supervisor",label:"spider-roam-supervisor.service",
-      definitionSha256:sha,node:f.peer.node,path:"/bin",active:false,pid:null,birth:null}],
-    managers:{route:{coreId:member.core,socket:"/fixture/core.sock"},owner:null,expected:[]},
-    roots:{roots:["/fixture"],formerWriters:[],transcriptRoots:["/fixture/sessions"],state:["/fixture/state"]},
-    installed:{packageDir:"/fixture/pkg",treeSha256:sha,archiveSha256:sha,bundleSha256:sha,
-      handler:{node:f.peer.node,entry:"/fixture/pkg/dist/roam/cli.mjs",nodeSha256:stage.node.sha256,entrySha256:sha}},
-    readiness:{fixture:"/fixture/inspection.json",sha256:sha,inspection:sha,candidate:"/fixture/candidate",newShim:"/fixture/shim",newShimSha256:sha},
+  const facts={restarters:idleRestarters(),writers:{formerWritersSha256:sha,pins:[]},homes:[],sessions:[],rosterSha256:hash("[]"),settingsSha256:sha,policySha256:sha,deployPolicySha256:cut.policy,loader:"/loader",loaderSha256:sha,
+    activeCli:"/fixture/pkg/dist/roam/cli.mjs",activeSha256:sha,activeBuild:fixtureBuild.join("\n"),configSha256:sha,
+    freeBytes:1000,safetyBytes:10,priorGeneration:0,detachedPath:`${dirname(stage.node.path)}:/bin`,
+    jobs:[{mode:"supervisor-v0",label,definitionSha256:sha,node:"/fixture/node",path:"/bin",active:false,pid:null,birth:null}],
+    managerInventory:{platform:"linux",uid:501,route:managerRoute,listed:[label],units:[{id:label,loaded:true,active:false,pid:null,fragment:"/fixture/unit",unitFileState:"enabled"}]},
+    roots:{roots:["/fixture"],transcriptRoots:[],formerWriters:[],state:[]},rootIdentities:[{path:"/fixture",dev:"1",ino:"2"}],
+    installed:{packageDir:"/fixture/pkg",treeSha256:sha,archiveSha256:sha,bundleSha256:sha,handler:{node:stage.node.path,entry:"/fixture/pkg/dist/roam/cli.mjs",nodeSha256:stage.node.sha256,entrySha256:sha}},
+    staticInspection:{version:"1.2.3",entry:"/fixture/pkg/dist/roam/cli.mjs",entrySha256:sha,node:stage.node.path,nodeSha256:stage.node.sha256,nodeVersion:"v22.19.0",exit:0,stdoutSha256:hash("v22.19.0\n")},
     shim:{mode:"active",path:"/loader",dev:"1",ino:"2",fileMode:0o600,sha256:sha}};
   const bytes=Buffer.from(canonicalJson({request:q,boot:other,facts})),artifact={name:"snapshot.json",bytes:bytes.length,sha256:hash(bytes)};
   f.files.set(`${slot}started.json`,Buffer.from(canonicalJson({pid:123,birth:"linux:42"})));

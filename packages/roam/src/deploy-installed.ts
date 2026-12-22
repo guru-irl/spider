@@ -1,3 +1,5 @@
+import { isSessionId } from './session-id';
+import {macLaunchRoot} from './deploy-mac-pointer';
 import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
@@ -9,7 +11,7 @@ import { releaseDigest } from "./ledger-upgrade";
 import type { Home } from "./fleet-record";
 import { readInputs } from "./deploy-action";
 import { phaseFence } from "./deploy-phase-fence";
-import { publishedMarkerPath, readPublishedRecord } from "./deploy-publication-record";
+import { publishedMarkerPath, readPublishedRecord, type ShimExpectation } from "./deploy-publication-record";
 import { verifyLocalApprovedCopy, verifyLocalPublishedStage } from "./deploy-stage";
 import { parseReleaseManifest } from "./deploy-release";
 
@@ -47,7 +49,7 @@ function ref(v:unknown):v is Reference {
     typeof v.from.slot === "string" && /^(?:in|inputs|act|observe-[a-f0-9]{32})$/.test(v.from.slot);
 }
 function validHome(v:unknown):v is Home {
-  return object(v) && keys(v,"sessionId machine epoch owner role build") && typeof v.sessionId === "string" && /^[a-f0-9-]{36}$/.test(v.sessionId) &&
+  return object(v) && keys(v,"sessionId machine epoch owner role build") && isSessionId(v.sessionId) &&
     typeof v.machine === "string" && /^[a-f0-9-]{36}$/.test(v.machine) && (v.epoch === null || uint(v.epoch)) &&
     object(v.owner) && keys(v.owner,"pid birth") && uint(v.owner.pid) && v.owner.pid > 0 && typeof v.owner.birth === "string" && !!v.owner.birth &&
     (v.role === "ordinary" || v.role === "router" || v.role === "controller") && (v.build === null || typeof v.build === "string" && !!v.build);
@@ -109,10 +111,11 @@ async function sample(site:Site,q:Request,ports:InstalledPorts) {
   assert((await ports.verifyReleaseTree(site,stage,input.installedRoot)).ok && await ports.verifyLaunchBinding(site,input));
   const shim = pinnedFile(input.shim), launcher = pinnedFile(input.launcher), service = pinnedFile(input.service), settings = pinnedFile(input.settings);
   const expectedCli = join(input.installedRoot,"dist/roam/cli.mjs");
+  const launchCli=site.role==='hub'?join(macLaunchRoot(input.installedRoot),'dist/roam/cli.mjs'):expectedCli;
   const cliMatches = () => {
     const cli = lstatSync(input.cli.path);
     return realpathSync(input.cli.path) === expectedCli && (cli.isSymbolicLink()
-      ? resolve(dirname(input.cli.path),readlinkSync(input.cli.path)) === expectedCli
+      ? resolve(dirname(input.cli.path),readlinkSync(input.cli.path)) === launchCli
       : input.cli.path === expectedCli && cli.isFile() && cli.nlink === 1 && !(cli.mode & 0o022));
   };
   assert(cliMatches());
@@ -139,22 +142,22 @@ async function sample(site:Site,q:Request,ports:InstalledPorts) {
     filesSha256:input.workerSha256,pointerSha256:sha(pointer),shimSha256:sha(shim),launchSha256,releaseSha256:input.releaseSha256,
     native:{ok:true,launchSha256},homes:offline.homes,censusAt:offline.censusAt};
 }
-export async function verifyMacPublication(site:Site,input:InstalledInputs,marker:Buffer):Promise<boolean> {
+export async function verifyMacPublication(site:Site,input:InstalledInputs,marker:Buffer,expected?:ShimExpectation):Promise<boolean> {
   try {
     if (site.role !== "hub" || input.pointer.path !== publishedMarkerPath(site) || !privateBytes(input.pointer.path,16384).equals(marker) || sha(marker) !== input.pointer.sha256) return false;
-    return await verifyPublication(site,input);
+    return await verifyPublication(site,input,expected);
   } catch { return false; }
 }
-export async function verifyPublication(site:Site,input:InstalledInputs):Promise<boolean> {
+export async function verifyPublication(site:Site,input:InstalledInputs,expected?:ShimExpectation):Promise<boolean> {
   try {
-    const record = await readPublishedRecord(site), root = dirname(dirname(record.path));
+    const record = await readPublishedRecord(site,expected), root = dirname(dirname(record.path));
     const pkg = site.role === "hub" ? root : join(root,"node_modules/@guru-irl/spider");
     return record.sha === input.archiveSha256 && record.manifestSha256 === input.releaseManifest.artifact.sha256 && pkg === input.installedRoot;
   } catch { return false; }
 }
-export async function verifyPublishedTree(site:Site,stage:Stage,pkg:string):Promise<Check> {
+export async function verifyPublishedTree(site:Site,stage:Stage,pkg:string,expected?:ShimExpectation):Promise<Check> {
   try {
-    const record = await readPublishedRecord(site);
+    const record = await readPublishedRecord(site,expected);
     if (record.sha !== stage.archiveSha256) return {ok:false,reason:"stage-unverified"};
     return site.role === "hub" ? verifyLocalPublishedStage(site,stage,pkg,sha(record.bytes)) : verifyLocalApprovedCopy(site,stage,pkg,record.bytes);
   } catch { return {ok:false,reason:"stage-unverified"}; }
@@ -179,9 +182,15 @@ export function createInstalledVerifier(ports:InstalledPorts):{observeInstalled(
 }
 
 export type InstalledDependencies = Pick<InstalledPorts,"verifyLaunchBinding"|"offline"|"native">;
-export function createProductionInstalledVerifier(deps:InstalledDependencies):ReturnType<typeof createInstalledVerifier> {
-  return createInstalledVerifier({...deps,readInputs,fence:phaseFence,parseManifest:parseReleaseManifest,verifyReleaseTree:verifyPublishedTree,
-    verifyHubBinding:verifyMacPublication,verifyPublication});
+export function publicationChecks(run?:string):Pick<InstalledPorts,'verifyReleaseTree'|'verifyHubBinding'|'verifyPublication'> {
+  if(!run)return {verifyReleaseTree:verifyPublishedTree,verifyHubBinding:verifyMacPublication,verifyPublication};
+  const expected:ShimExpectation={mode:'inert',run};
+  return {verifyReleaseTree:(site,stage,pkg)=>verifyPublishedTree(site,stage,pkg,expected),
+    verifyHubBinding:(site,input,marker)=>verifyMacPublication(site,input,marker,expected),
+    verifyPublication:(site,input)=>verifyPublication(site,input,expected)};
+}
+export function createProductionInstalledVerifier(deps:InstalledDependencies,run?:string):ReturnType<typeof createInstalledVerifier> {
+  return createInstalledVerifier({...deps,readInputs,fence:phaseFence,parseManifest:parseReleaseManifest,...publicationChecks(run)});
 }
 
 const unavailable:InstalledPorts = {

@@ -1,3 +1,4 @@
+import { piSessionId } from "./deploy-session-fixture";
 import { syncBuiltinESMExports } from "node:module";
 import childProcess, { spawnSync, type SpawnSyncOptions } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -375,6 +376,11 @@ it("stages the hub under its root and rechecks the local tree before publication
   const { site, at, prepare } = local();
   const staged = await prepare();
   const expected = join(site.root, "roam/deploy/staged", staged.worker.archiveSha256, "package");
+  const files = readdirSync(expected, {recursive:true, encoding:'utf8'}).map(name => lstatSync(join(expected, name)));
+  const actual = files.reduce((total, info) => total + (info.isFile() ? info.size : 0), 0);
+  const {manifest, archiveSha256, workerSha256} = staged.worker;
+  expect(stageModule.stagedBytes(site, manifest.from, workerSha256, archiveSha256)).toBe(actual);
+  expect(() => stageModule.stagedBytes(site, manifest.from, '0'.repeat(64), archiveSha256)).toThrow('stage-unverified');
   expect(staged.packageDir).toBe(expected);
   const verify = (stageModule as typeof stageModule & { verifyLocalStage?: (site: Site, stage: typeof staged.worker) => Promise<{ok: boolean}> }).verifyLocalStage;
   expect(await verify?.(site, staged.worker)).toEqual({ ok: true });
@@ -488,14 +494,14 @@ it("verifies a Mac release copy containing exactly its approved read-only record
   await stageModule.copyLocalStage(site, staged.worker, copy);
   const archive = staged.worker.archiveSha256, platforms = readFileSync(tgz + ".deploy.platforms.json");
   const approval = Buffer.from(canonicalJson({ version: 1, attempt: run, archiveSha256: archive, manifestSha256: hash(manifest),
-    platformsSha256: hash(platforms), hub: site.machine, peers: [], controller: "controller" }));
+    platformsSha256: hash(platforms), hub: site.machine, peers: [], controller: piSessionId(1) }));
   const record = publicationRecordBytes(run, archive, approval, manifest, platforms), meta = localPublicationRecord("record", copy, record);
   expect(await stageModule.verifyLocalApprovedCopy(site, staged.worker, copy, record)).toEqual({ ok: true });
   const changedManifest = JSON.parse(manifest.toString()); changedManifest.entries[0].exec = !changedManifest.entries[0].exec;
   const changed = Buffer.from(JSON.stringify(changedManifest)), changedIndex = JSON.parse(platforms.toString());
   changedIndex.manifestSha256 = hash(changed); const changedPlatforms = Buffer.from(JSON.stringify(changedIndex));
   const changedApproval = Buffer.from(canonicalJson({ version: 1, attempt: run, archiveSha256: archive, manifestSha256: hash(changed),
-    platformsSha256: hash(changedPlatforms), hub: site.machine, peers: [], controller: "controller" }));
+    platformsSha256: hash(changedPlatforms), hub: site.machine, peers: [], controller: piSessionId(1) }));
   const mismatchedRecord = publicationRecordBytes(run, archive, changedApproval, changed, changedPlatforms);
   expect(await stageModule.verifyLocalApprovedCopy(site, staged.worker, copy, mismatchedRecord)).toEqual({ ok: false, reason: "stage-unverified" });
   const op = await meta.prepare("record", null, hash(record)); try { op.commit(); } finally { op.abort(); }
@@ -811,7 +817,7 @@ it("assembles both build records on the hub without replacing the base handoff",
 it("pins distinct Darwin and Linux trees from the approved sidecars before staging",async()=>{
   const {tgz,release,index,at,site} = local(), hub = site.machine, box = "00000000-0000-4000-8000-000000000003";
   const approval = {version:1 as const,attempt:run,archiveSha256:release.archiveSha256,manifestSha256:index.manifestSha256,
-    platformsSha256:at.platformsSha256,hub,peers:[{uuid:box,core:"peer"}],controller:run};
+    platformsSha256:at.platformsSha256,hub,peers:[{uuid:box,core:"peer"}],controller:piSessionId(1)};
   const platforms = new Map([[hub,at.platform],[box,"linux-x64-127"]]);
   const pins = await approvedWorkers(run,release,approval,tgz,platforms);
   expect(pins.workers[hub]).not.toBe(pins.workers[box]);

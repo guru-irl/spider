@@ -1,5 +1,7 @@
-import type { Driver, Migration } from "./deploy-driver-types";
-export type { Driver, Migration } from "./deploy-driver-types";
+import type { Driver, Migration, OwnerMigration } from "./deploy-driver-types";
+export type { Driver, Migration, OwnerMigration } from "./deploy-driver-types";
+import {PlanDecisionPending} from './deploy-ledger-intent';
+import {validHelpers} from './deploy-sync-helpers';
 import type { MachineId } from "@spider/db-core/roam/types";
 import { createHash, randomUUID } from "node:crypto";
 import { requireMigrationQuiet, type CensusResult } from "./deploy-roster";
@@ -17,7 +19,7 @@ import { migrationPin, readMigrationPin, type Ref } from "./deploy-site";
 import type { DeployRoute } from "./deploy-route";
 import { canonicalJson, type Artifact, type Site, deployPhases, parseRequest, encodeRequest, type Phase, type Provider, type Request } from "./deploy-wire";
 import { nextActions, type Action } from "./fleet-order";
-import { advance, foldReceipt, pinnedRequest, type AdvancePorts, type Preconditions, type PreconditionSource } from "./fleet-step";
+import { advance, foldReceipt, pinnedRequest, siteRefusal, type AdvancePorts, type Preconditions, type PreconditionSource } from "./fleet-step";
 import { openRun, transition, closeRun, type Digest, type Entry, type FleetRun, type FleetEvent } from "./fleet-record";
 import { createRestoreBeforePublication, type AbortAnswer } from "./deploy-abort-driver";
 import { verifyRetirementDocument, verifyRetirementInputs } from "./deploy-retirement";
@@ -33,7 +35,7 @@ type Boundary = Exclude<Extra, "seal"> | "restore";
 type ChildIntent = import("./fleet-migration").ChildRequest;
 type Child = ChildIntent & { ordinal: number };
 export type MigrationJournal = DriverJournal;
-export type DriveResult = FleetRun | (Omit<FleetRun, "outcome"> & { outcome: "trial-complete" | "trial-restored" });
+export type DriveResult = FleetRun | (Omit<FleetRun, "outcome"> & { outcome: "trial-complete" | "trial-restored" | "apply-restored" });
 
 export type SitePipeline = {
   cut?: Cut;
@@ -46,11 +48,12 @@ export type SitePipeline = {
   authorizeAbort?(run: FleetRun, failed: Entry, request: Request | null): Promise<import("./deploy-abort-driver").AbortGuard | null>;
   restoreInputs?(run: FleetRun, failed: Entry, action: Action): Promise<string>;
 };
-type MigrationBinding = { migration: Migration; cut: Cut; journal: MigrationJournal };
+type MigrationBinding = { migration: OwnerMigration; cut: Cut; journal: MigrationJournal };
 export type DriverPorts = (MigrationBinding | { migration?: never; cut?: never; journal?: never }) & {
   providers: ReadonlyMap<Phase, Provider>;
   sites: ReadonlyMap<MachineId, SitePipeline>;
   preconditions: PreconditionSource;
+  settlePause?(run:FleetRun,q:Request):Promise<void>;
   checkIn(run: FleetRun, q: Request): Promise<"changed" | "pending" | "unprovable">;
   report(run: DriveResult, unavailable?: readonly MachineId[]): Promise<void>;
   // Additional durable barriers can narrow the schedule, never authorize a skipped step.
@@ -73,11 +76,9 @@ function request(run: FleetRun, entry: Entry, fresh: boolean): Request {
 }
 
 // Upload can outlive the proof that authorized the outbox entry.
-function current(proof: Preconditions, target: MachineId, at: number): boolean {
-  const local = proof.sites.get(target);
-  const fresh = (value: object) => !("expiresAt" in value) || typeof value.expiresAt === "number" && value.expiresAt > at;
-  return !!local && local.at <= at && at - local.at <= 120000 && fresh(proof) && fresh(local) &&
-    [proof.reservation, proof.authority, proof.compatibility, local.inhibition, local.routerHandoff, local.reloadDrain].every(c => c.ok === true);
+function current(run:FleetRun,proof: Preconditions, target: MachineId, at: number): boolean {
+  return (proof.expiresAt===undefined || proof.expiresAt>at) && !siteRefusal(run,at,proof,target) &&
+    [proof.reservation,proof.authority,proof.compatibility].every(c=>c.ok===true);
 }
 
 async function reconcile(run: FleetRun, entry: Entry, fresh: boolean, ports: DriverPorts): Promise<FleetEvent> {
@@ -91,7 +92,7 @@ async function reconcile(run: FleetRun, entry: Entry, fresh: boolean, ports: Dri
     try {
       await site.upload(run, q);
       const proof = await ports.preconditions(run, Date.now());
-      if (current(proof, q.target, Date.now()) && !revoked()) await (route ?? ctx.local!).startJob(ctx.site, q, ctx.stage, ctx.verify);
+      if (current(run, proof, q.target, Date.now()) && !revoked()) await (route ?? ctx.local!).startJob(ctx.site, q, ctx.stage, ctx.verify);
     } catch { /* Only the target can prove non-publication. */ }
   }
   for (; ;) {
@@ -102,7 +103,17 @@ async function reconcile(run: FleetRun, entry: Entry, fresh: boolean, ports: Dri
       if (state === "changed") continue;
       if (state === "unprovable") event = route ? { ...entry.intent, kind: "hold", reason: "unknown-effect" } : await recoverOutcome(run, q, ctx);
     }
-    if (event.kind === "failed" && q.step === "pause" && await site.cancelled?.(run, q)) event = { ...event, reason: "busy" };
+    if (q.step==='pause' && ports.cut && ports.settlePause && event.kind==='hold' &&
+        (event.reason==='unknown-effect' || event.reason==='receipt-invalid') && !revoked() &&
+        (await (route??ctx.local!).readReceipt(ctx.site,q,'act')).state==='unknown') {
+      // Only the target can prove that the actor died after closing admission
+      // and before granting a stop. Do not convert a missing reply into busy.
+      try {
+        verified(privateBytes(join(run.directory,'outbox',`${q.action}.json`),65536).equals(encodeRequest(q)));
+        await ports.settlePause(run,q);
+        event={...entry.intent,kind:'failed',reason:'explicit-failure'};
+      } catch {return {...entry.intent,kind:'observe',reason:'unknown-effect'};}
+    } else if (event.kind === "failed" && q.step === "pause" && await site.cancelled?.(run, q)) event = { ...event, reason: "busy" };
     if (event.kind !== "unpublished" && await site.capture(run, q, event) === "hold") return hold;
     return event;
   }
@@ -256,10 +267,10 @@ function pluginDriver(run: FleetRun, ports: DriverPorts & MigrationBinding, phas
       authorized(verb === "pin:backup-a" || verb === "pin:backup-b");
       return effect(hub, verb, input);
     },
-    async observe(target, ref) {
+    async observe(target, ref, delivery) {
       await check();
       const source = locate(target, ref), nonce = randomUUID();
-      const pin = await journal.observe(parent, source, nonce, site(target));
+      const pin = await journal.observe(parent, source, nonce, site(target), delivery);
       return output(pin, target, `observe-${nonce.replaceAll("-", "")}`, source.ref.from.action);
     },
     async read(target, ref) {
@@ -306,7 +317,7 @@ async function boundary(run: FleetRun, ports: DriverPorts & MigrationBinding, ph
       await plugin.convert(driver, plan.ref);
       authorized(await journal.firstApply(run));
     } else await plugin.ready(driver);
-    await journal.finish(parent, phase);
+    await journal.finish(parent, phase,phase==='restore'?undefined:await plugin.completion?.(phase,parent));
   } finally { end(); }
 }
 
@@ -316,7 +327,7 @@ async function migrationGate(run: FleetRun, ports: DriverPorts & MigrationBindin
   const { cut, migration, journal } = ports;
   if (run.spec.version === 3) authorized(run.spec.retirement === 1 && journal.retirement);
   authorized(cut.id === "ledger-v15" && cut.id === migration.id && (cut.mode === "trial" || cut.mode === "apply"));
-  verified([cut.approval, cut.scope, cut.release, cut.helper, cut.policy].every(value => typeof value === "string" && /^[a-f0-9]{64}$/.test(value)) &&
+  verified(validHelpers(cut.helper,run.spec.machines) && [cut.approval, cut.scope, cut.release, cut.policy, cut.helperManifestSha256].every(value => typeof value === "string" && /^[a-f0-9]{64}$/.test(value)) &&
     cut.release === run.spec.releaseSha256 && (cut.environment === "isolated" || cut.environment === "live") &&
     !!cut.window && Number.isSafeInteger(cut.window.start) && Number.isSafeInteger(cut.window.end) && cut.window.start >= 0 && cut.window.start < cut.window.end);
   const state = journal.progress(run), machines = new Set(run.spec.machines);
@@ -335,7 +346,7 @@ async function migrationGate(run: FleetRun, ports: DriverPorts & MigrationBindin
   if (!state.converted) authorized(!deployPhases.slice(deployPhases.indexOf("install")).some(started));
   if (!state.ready) authorized(!deployPhases.slice(deployPhases.indexOf("resume")).some(started));
   if (run.outcome !== "active" || run.next.includes("hold") || run.next.includes("observe")) return null;
-  if (trial && !state.plan && passed("pause") && await journal.stopProofs?.(run)) return "again";
+  if (!state.plan && passed("pause") && await journal.stopProofs?.(run)) return "again";
   for (const step of beforeMigration) if (!(step === "stop" ? journal.stopped(run, Date.now()) : passed(step))) return step;
   if (!state.plan) {
     await boundary(run, ports, "prepare", null);
@@ -358,6 +369,10 @@ async function migrationGate(run: FleetRun, ports: DriverPorts & MigrationBindin
 
 function allowedStep(run: FleetRun, action: Action, gate?: Phase) {
   if (!gate) return true;
+  if (gate === "health" && action.target === run.spec.hub) {
+    return action.step === "health" && run.targets.every(t => t.target === run.spec.hub ||
+      t.history.some(e => e.intent.step === "health" && e.result?.kind === "success"));
+  }
   if (gate === "install") {
     // The hub publishes against verified peers, not restarted peers.
     if (action.step === "verify") return true;
@@ -397,10 +412,15 @@ export async function drive(directory: string, ports: DriverPorts): Promise<Driv
       }
     }
     const affected=()=>run.targets.some(t=>t.history.some(e=>e.intent.step==='pause'));
+    const canRecover=async()=>{
+      if (!journal || !ports.cut || !affected()) return false;
+      if (ports.cut.mode==='trial') return !!journal.recoverTrial && !journal.progress(run).plan;
+      return !!journal.recoverApply && !!journal.canRecoverApply && await journal.canRecoverApply(run);
+    };
     const recover=async ():Promise<DriveResult>=>{
-      if (!journal?.recoverTrial || ports.cut?.mode!=='trial' || !affected() || journal.progress(run).plan) throw Error('trial-recovery-unavailable');
-      if (active.size || run.next.includes('observe')) throw Error('trial-writer-unsettled');
-      const outcome=await journal.recoverTrial(run,ports.sites);
+      if (!journal || !ports.cut || !await canRecover()) throw Error('recovery-unavailable');
+      if (active.size) throw Error('recovery-writer-unsettled');
+      const outcome=ports.cut.mode==='trial' ? await journal.recoverTrial!(run,ports.sites) : await journal.recoverApply!(run,ports.sites);
       const done={...await fleet.openRun(directory),outcome};
       await ports.report(done);
       return done;
@@ -422,9 +442,11 @@ export async function drive(directory: string, ports: DriverPorts): Promise<Driv
           if (event?.kind==="abort") run = await transition(directory, run.revision, event);
         }
         if (!journal || !active.size) {
-          if (ports.cut?.mode==='trial' && journal?.recoverTrial && affected() && !journal.progress(run).plan &&
-              (run.outcome==='blocked' || Date.now()>ports.cut.window.end || journal.trial(run).trial.events.some(e=>e.kind==='revoke-permits') ||
-               journal.trial(run).children.some(child=>!child.result))) {
+          if (await canRecover() && ports.cut &&
+              (run.outcome==='blocked' || run.next.includes('hold') || Date.now()>ports.cut.window.end ||
+               ports.cut.mode==='trial' && (journal!.trial(run).trial.events.some(e=>e.kind==='revoke-permits') ||
+                 journal!.trial(run).children.some(child=>!child.result)) ||
+               ports.cut.mode==='apply' && journal!.progress(run).complete)) {
             recovering=true;return await recover();
           }
           const gate = ports.journal ? await migrationGate(run, ports) : undefined;
@@ -454,7 +476,7 @@ export async function drive(directory: string, ports: DriverPorts): Promise<Driv
                 const at = Date.now(), actions = eligible(state, proof.census.homes, at);
                 await Promise.all(actions.map(async action => {
                   const { target, operationId } = action;
-                  if (unavailable.has(target) || allowed && !allowed.has(target) || !current(proof, target, at)) return;
+                  if (unavailable.has(target) || allowed && !allowed.has(target) || !current(state, proof, target, at)) return;
                   try { plans.set(operationId, await ports.sites.get(target)!.inputsSha256(state, action)); }
                   catch { unavailable.add(target); }
                 }));
@@ -481,7 +503,7 @@ export async function drive(directory: string, ports: DriverPorts): Promise<Driv
         if (event.kind === "observe" && entry.result?.kind === "observe") continue;
         run = journal || event.kind === "unpublished" ? await fleet.transition(directory, run.revision, event) : await foldReceipt(run, event);
       }
-      if (ports.cut?.mode==='trial' && journal?.recoverTrial && affected() && !journal.progress(run).plan) {
+      if (await canRecover()) {
         recovering=true;return await recover();
       }
       if (run.targets.every(t => ["done", "cancelled", "restored"].includes(t.next))) {
@@ -494,9 +516,9 @@ export async function drive(directory: string, ports: DriverPorts): Promise<Driv
       await ports.report(run, [...unavailable]);
       return run;
     } catch (error) {
-      if (recovering || ports.cut?.mode!=='trial' || !journal?.recoverTrial || active.size) throw error;
+      if (error instanceof PlanDecisionPending || recovering || !journal || !ports.cut || active.size) throw error;
       run=await fleet.openRun(directory);
-      if (!affected() || journal.progress(run).plan) throw error;
+      if (!await canRecover()) throw error;
       return await recover();
     } finally {
       // Do not release the driver lock while another publication is still possible.

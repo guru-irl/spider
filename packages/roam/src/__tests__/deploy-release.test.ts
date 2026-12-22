@@ -1,6 +1,16 @@
+import { piSessionId } from "./deploy-session-fixture";
+import { checkLoaderCapabilities, loaderProofFor } from "../deploy-loader-capability";
+import { inertNotice } from "../deploy-legacy-shim";
+import { parseDeployPolicy } from "../deploy-ledger-policy";
+import { canonicalJson } from "../deploy-wire";
+import { saveDeployApproval, saveCutInput } from "../deploy-approve";
+import { describeCutScope } from "../deploy-cut-approval";
+import { nativeFixture } from "./deploy-native-fixture";
+import { helperPins } from "./deploy-helper-fixture";
+import { idleRestarters } from "./deploy-restarter-fixture";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { expect, it, onTestFinished } from "vitest";
@@ -27,6 +37,7 @@ function fixture(options: { builtAt?: string; dirty?: boolean; ready?: string; c
   const files: Record<string, string> = {
     "package.json": options.packageJson ?? JSON.stringify({ name: "@guru-irl/spider", version: "1.2.3" }),
     "npm-shrinkwrap.json": JSON.stringify({ name: "@guru-irl/spider", version: "1.2.3", lockfileVersion: 3, packages: {} }),
+    "scripts/release/legacy-inert.mjs": readFileSync("scripts/release/legacy-inert.mjs", "utf8"),
     "scripts/release/legacy-wrapper.mjs": "export default function guarded() {}\n",
     "dist/roam/legacy-binding.mjs": "export async function bindLegacyFile() {}\n",
     "dist/extension.js": `// ${marker}\n// SPIDER_BUILD_COMMIT=${commit}\n`,
@@ -54,7 +65,7 @@ function approve(root: string, tgz: string, archiveSha: string) {
   writeFileSync(join(dir, `${archiveSha}.json`), JSON.stringify({ version: 1, attempt: "00000000-0000-4000-8000-000000000003", archiveSha256: archiveSha,
     manifestSha256: digest(readFileSync(`${tgz}.deploy.json`)), platformsSha256: digest(platforms),
     hub: "00000000-0000-4000-8000-000000000001", peers: [{ uuid: "00000000-0000-4000-8000-000000000002", core: "core-2" }],
-    controller: "session-1",
+    controller: piSessionId(1),
   }), { mode: 0o600 });
 }
 async function attempt(tgz: string, root: string): Promise<string> {
@@ -111,7 +122,7 @@ it("accepts the minimal approval and preserves its pinned scope", async () => {
   const path = join(root, "roam", "deploy", "approvals", `${archiveSha}.json`);
   const approval = { version: 1, attempt: "00000000-0000-4000-8000-000000000003", archiveSha256: archiveSha,
     manifestSha256: digest(readFileSync(`${tgz}.deploy.json`)), platformsSha256: "a".repeat(64),
-    hub: "00000000-0000-4000-8000-000000000001", peers: [{ uuid: "00000000-0000-4000-8000-000000000002", core: "core.example:42" }], controller: "session-1" };
+    hub: "00000000-0000-4000-8000-000000000001", peers: [{ uuid: "00000000-0000-4000-8000-000000000002", core: "core.example:42" }], controller: piSessionId(1) };
   writeFileSync(path, JSON.stringify(approval), { mode: 0o600 });
   expect(await readApproval(root, archiveSha)).toEqual(approval);
 });
@@ -153,7 +164,7 @@ it("binds the packed legacy wrapper to the approved manifest", async () => {
 
 it("refuses a deployment archive missing any Ledger utility", () => {
   const {tgz} = fixture(), files = inspectArchive(readFileSync(tgz)).files;
-  const paths = ["scripts/release/legacy-selection-probe.mjs", "scripts/release/ledger-readiness.mjs", "scripts/release/legacy-wrapper.mjs", "dist/roam/legacy-binding.mjs"];
+  const paths = ["scripts/release/legacy-selection-probe.mjs", "scripts/release/ledger-readiness.mjs", "scripts/release/legacy-inert.mjs", "scripts/release/legacy-wrapper.mjs", "dist/roam/legacy-binding.mjs"];
   expect(() => checkLegacyTools(files)).toThrow("release-entry-missing");
   for (const path of paths) files.set(path,Buffer.from("fixture"));
   expect(() => checkLegacyTools(files)).not.toThrow();
@@ -521,4 +532,72 @@ it("ignores non-UTF-8 padding after a tar header name", async () => {
   tar.write(checksum.toString(8).padStart(6, "0") + "\0 ", 148, 8, "ascii");
   writeFileSync(tgz, gzipSync(tar));
   await expect(writeDeployManifest(tgz, 123)).resolves.toBeUndefined();
+});
+
+it.each(["complete","missing shim","missing channel","missing launch","unlisted Mac reference"])("the packaged CLI checks the production hub before consuming an eight-site approval (%s)", async scenario => {
+  const {root,tgz}=fixture();
+  await writeDeployManifest(tgz,123);
+  const manifest=readFileSync(`${tgz}.deploy.json`), release=parseReleaseManifest(manifest);
+  const archive=release.archiveSha256, base=join(root,"roam/deploy");
+  approve(root,tgz,archive);
+  unlinkSync(join(base,"approvals",`${archive}.json`));
+  const machines=Array.from({length:8},(_,i)=>({id:`00000000-0000-4000-8000-${String(i+1).padStart(12,"0")}`,core:`core-${i}`,build:"1".repeat(64)}));
+  const hub=machines[0].id, peers=machines.slice(1).map(({id:uuid,core})=>({uuid,core}));
+  const restarters=idleRestarters();
+  if(scenario==="missing channel") Reflect.deleteProperty(restarters.channels,"keep");
+  const policy=Buffer.from(canonicalJson({v:2,machines:Object.fromEntries(machines.map(({id,core},i)=>[id,{
+    ...(scenario==='unlisted Mac reference' && !i ? {legacy:{treeSha256:'1'.repeat(64),version:'1.0.0',nodeVersion:'v22.0.0',
+      nodeSha256:'1'.repeat(64),entrySha256:'1'.repeat(64)}}:{}),
+    platform:i?"linux":"darwin",arch:i?"x64":"arm64",nodePath:"/node",native:nativeFixture(!i),reserveBytes:1024,
+    ...(scenario!=="missing launch" || i!==7 ? {launches:i<2?[{session:piSessionId(i),sha256:digest(Buffer.from(id)),router:i===1}]:[]} : {}),
+    ...(scenario!=="missing shim" || i!==7 ? {shim:{path:join(root,"extensions/spider.ts"),sha256:digest(Buffer.from(id))}} : {}),
+    roots:{approved:[root],transcripts:[],formerWriters:[],state:[]},restarters:i<2 && scenario!=="missing channel"?
+      {channels:{...restarters.channels,keep:[{id:`pane-${i}`,owner:501,definitionSha256:digest(Buffer.from(id)),action:"inhibit"}]}}:restarters,
+    managers:[{kind:i?"systemd":"launchd",id:i?"spider-roam-supervisor.service":"com.spider.roam.hub",owner:501,route:{coreId:core,socket:"/fixture/socket"}}],
+  }]))}));
+  const scope={machines,controller:piSessionId(0),router:piSessionId(1),command:"2".repeat(64),successor:null,policy:digest(policy),
+    release:release.releaseSha256,helperManifestSha256:"3".repeat(64),helper:helperPins(machines.map(m=>m.id),"4".repeat(64)),environment:"isolated" as const,
+    limits:Object.fromEntries(machines.map(({id})=>[id,{partBytes:1234,planBytes:5678}]))};
+  const window={start:0,end:Number.MAX_SAFE_INTEGER};
+  const {scopeSha256,contextSha256,environment}=describeCutScope(scope,window);
+  const migration={scopeSha256,contextSha256,environment,window,mode:"trial" as const};
+  const source=join(root,"scope.json");writeFileSync(source,canonicalJson(scope),{mode:0o600});
+  saveCutInput(root,source,migration);
+  const approval=await saveDeployApproval(root,{hub,peers,controller:piSessionId(0),operation:"trial",migration,cohort:machines.map(m=>m.core),
+    archiveSha256:archive,manifestSha256:digest(manifest),releaseSha256:release.releaseSha256,platformsSha256:digest(readFileSync(`${tgz}.deploy.platforms.json`))});
+  const used=join(base,"approval-attempts",`${approval.attempt}.json`);
+  function run(reason:string|RegExp) {
+    const result=spawnSync(process.execPath,["dist/roam/cli.mjs","roam","deploy","--release",tgz,"--migration","ledger-v15","--trial",
+      "--scope-sha256",scopeSha256,"--context-sha256",contextSha256,"--environment",environment,"--window-start","0","--window-end",String(window.end)],
+      {encoding:"utf8",timeout:5000,env:{HOME:root,SPIDER_GLOBAL_ROOT:root}});
+    expect(result.status,result.stderr).toBe(1);
+    if(typeof reason==="string")expect(result.stderr.trim()).toBe(reason);else expect(result.stderr.trim()).toMatch(reason);
+    expect(result.stdout).toBe("");
+    expect(existsSync(used)).toBe(false);
+    expect(existsSync(join(base,"active.json"))).toBe(false);
+  }
+  run("trial-policy-invalid");
+  writeFileSync(join(base,"cut-inputs",`${scope.policy}.json`),policy,{flag:"wx",mode:0o600});
+  if(scenario==='unlisted Mac reference'){
+    writeFileSync(join(root,'.zshrc'),'source resume.sh "$HOME/.local/share/spider.legacy-123456789abc/dist/herdr/cli.mjs"',{mode:0o600});
+    run(/^mac-switch-unverified: .*\.zshrc/);return;
+  }
+  if (scenario==="missing shim") {run("trial-shim-missing");return;}
+  if (scenario==="missing channel") {run("trial-restarters-missing");return;}
+  if (scenario==="missing launch") {run("trial-launch-unavailable");return;}
+  // This phase does not read a site, close admission or ask for a stop receipt.
+  const parsed=parseDeployPolicy(policy), ids=machines.map(m=>m.id);
+  const template=inspectArchive(readFileSync(tgz)).files.get("scripts/release/legacy-inert.mjs")!;
+  const verify=(candidate=parsed,bytes=template,provider:typeof loaderProofFor=loaderProofFor)=>
+    checkLoaderCapabilities(ids,candidate,"trial",provider,approval,manifest,bytes);
+  expect(verify()).toEqual(digest(inertNotice(approval.attempt)));
+  expect(()=>checkLoaderCapabilities(ids,parsed,"trial",loaderProofFor,approval,manifest,undefined)).toThrow("trial-inert-shim-missing");
+  expect(()=>verify(parsed,template,id=>id===ids[7]?undefined:loaderProofFor(id))).toThrow("trial-loader-provider-missing");
+  expect(()=>verify(parsed,Buffer.from("wrong"))).toThrow("trial-inert-shim-invalid");
+  const channels=structuredClone(parsed);
+  Reflect.deleteProperty(channels.machines[hub].restarters.channels,"keep");
+  expect(()=>verify(channels)).toThrow("trial-restarters-missing");
+  run("trial-admission-unavailable");
+  writeFileSync(join(root,"roam/config.json"),"{}",{flag:"wx",mode:0o600});
+  run("trial-hub-identity-unverified");
 });

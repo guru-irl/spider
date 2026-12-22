@@ -1,3 +1,4 @@
+import { piSessionId } from "./deploy-session-fixture";
 import { workerPins, openRun, transition, type FleetSpec } from "../fleet-record";
 import { deployFakes, fixtureBuild } from "./deploy-fakes";
 import { actionId, type Request, canonicalJson } from "../deploy-wire";
@@ -121,7 +122,7 @@ describe("independent observation", () => {
   });
   it("keeps nested structured facts and rejects unknown nested fields", async () => {
     const f = await fixture("verify"), {action} = f;
-    const home = { sessionId: "s", machine: target, epoch: 2, owner: { pid: 3, birth: "b" }, role: "ordinary", build: "build" };
+    const home = { sessionId: piSessionId(), machine: target, epoch: 2, owner: { pid: 3, birth: "b" }, role: "ordinary", build: "build" };
     const job = { mode: "hub", label: "test", definitionSha256: digest, node: "/node", path: "/path", active: false, pid: null, birth: null };
     f.record(f.encode({ run, step: "verify", revision: 1, homes: [home], jobs: [job] }));
     const observed = await observeAction(target, action, 1, managedReadback(f.root));

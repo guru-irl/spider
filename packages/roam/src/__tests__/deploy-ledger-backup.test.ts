@@ -6,9 +6,11 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import Database from "better-sqlite3";
 import { expect, it, onTestFinished, vi } from "vitest";
-import { artifactPath, type Artifact, type Site, type Stage } from "../deploy-wire";
+import * as ledger from '../deploy-ledger-backup';
+import type {MigrationState,Pin} from '../fleet-migration';
+import { canonicalJson,artifactPath, type Artifact, type Site, type Stage } from "../deploy-wire";
 import { deployFakes } from "./deploy-fakes";
-import { backup, verifyBackupSet, type BackupPorts, type Inventory } from "../deploy-ledger-backup";
+import { backup, verifiedSyncChanges, verifiedSyncCopies, verifyBackupSet, type BackupPorts, type Inventory } from "../deploy-ledger-backup";
 
 type At = Stage["manifest"]["from"];
 const run = "00000000-0000-4000-8000-000000000001";
@@ -324,4 +326,123 @@ it("does not publish when the source changes while its pin is recorded", async (
   await expect(backup(f.site, f.inventory, "A", p, at)).rejects.toThrow();
   expect(readFileSync(f.transcript, "utf8")).toBe("two\n");
   expect(readdirSync(dirname(artifactPath(f.site, at.run, at.action, at.slot, "backup.json")))).not.toContain("backup.json");
+});
+
+
+it('sync reads the exact A copies, never a replacement file or the live catalog',async()=>{
+  const f=fixture(),at=f.action('a');
+  const catalog=join(f.root,'spider.db'),journal=join(f.root,'roam/journal.db'),config=join(f.root,'roam/config.json');
+  mkdirSync(dirname(journal),{mode:0o700});
+  for(const file of [catalog,journal]){
+    const db=new Database(file);db.exec('CREATE TABLE item (id INTEGER)');db.close();chmodSync(file,0o600);
+  }
+  writeFileSync(config,'{}',{mode:0o600});
+  const inventory={...f.inventory,stores:[catalog,journal],state:[...f.inventory.state,config]};
+  const ref={from:at,artifact:await backup(f.site,inventory,'A',f.p,at)};
+  const copies=verifiedSyncCopies(f.site,ref);
+  expect(copies.catalog).not.toBe(catalog);
+  expect(copies.journal).not.toBe(journal);
+  expect([...copies.stores()].sort()).toEqual([copies.catalog,copies.journal].sort());
+  expect(readFileSync(copies.catalog)).toEqual(readFileSync(catalog));
+  expect(readFileSync(copies.journal)).toEqual(readFileSync(journal));
+  expect(copies.configSha256).toBe(hash(Buffer.from('{}')));
+  writeFileSync(copies.journal,'changed');
+  expect(()=>verifiedSyncCopies(f.site,ref)).toThrow('backup-held');
+});
+
+it('pins the candidate once, verifies it after worker restart and never recreates a missing pin',async()=>{
+  const f=fixture(),from=f.action('a'),read=f.action('b');
+  const db=new Database(f.file);db.exec('CREATE TABLE items(id INTEGER)');db.close();
+  const at=(name:string)=>artifactPath(f.site,run,from.action,'act',name);
+  const write=ledger.candidatePorts(f.site,from,'A',f.p.cold,'capture');
+  const artifact=await backup(f.site,f.inventory,'A',write,from),ref={artifact,from};
+  expect(JSON.parse(readFileSync(at('backup-pin.json'),'utf8'))).toEqual({machine:f.site.machine,from,generation:'A',sha256:artifact.sha256});
+  const reopen=()=>ledger.candidatePorts(f.site,from,'A',f.p.cold,'readback');
+  await verifyBackupSet(f.site,ref,[f.file],reopen(),read);
+  await expect(write.pin(f.site,'A',artifact.sha256)).rejects.toThrow();
+  await expect(reopen().pin(f.site,'B',artifact.sha256)).rejects.toThrow();
+  unlinkSync(at('backup-pin.json'));
+  await expect(verifyBackupSet(f.site,ref,[f.file],reopen(),read)).rejects.toThrow('backup-held');
+  expect(()=>readFileSync(at('backup-pin.json'))).toThrow();
+});
+
+it.each(['A','B'] as const)('checks all eight original %s manifests and the exact transferred bytes before hub publication',async generation=>{
+  const f=fixture(),from=f.action('a'),parent='9'.repeat(64),hub=f.site.machine;
+  f.site.role='hub';
+  const db=new Database(f.file);db.exec('CREATE TABLE items(id INTEGER)');db.close();
+  const artifact=await backup(f.site,f.inventory,generation,f.p,from);
+  const base=manifest(f.site,from,artifact);
+  const backups:Pin[]=[{machine:hub,ref:{from,artifact}}],source=[...backups];
+  const transfers:{kind:'transfer';parent:string;source:Pin;pin:Pin}[]=[];
+  for(let i=1;i<=7;i++){
+    const machine=`11111111-1111-4111-8111-00000000000${i}`,origin={...from,action:hash(Buffer.from(machine))};
+    const local={run,action:String(i).repeat(64),slot:'in'};
+    const path=artifactPath(f.site,run,local.action,local.slot,'backup.json');
+    mkdirSync(dirname(path),{recursive:true,mode:0o700});
+    const data=Buffer.from(canonicalJson({...base,machine,from:origin}));writeFileSync(path,data,{mode:0o600});
+    const file={name:'backup.json',bytes:data.length,sha256:hash(data)};
+    backups.push({machine,ref:{from:local,artifact:file}});source.push({machine,ref:{from:origin,artifact:file}});
+    transfers.push({kind:'transfer',parent,source:source[i],pin:{machine:hub,ref:backups[i].ref}});
+  }
+  const machines=source.map(p=>p.machine),verb=generation==='A'?'db:backup-a':'db:backup-b';
+  const children=source.map(pin=>({target:pin.machine,parent,action:pin.ref.from.action,verb,result:{outcome:'success',pin}}));
+  const state={spec:{machines,hub,run},children,transfers} as unknown as MigrationState;
+  const check=()=>ledger.backupIndex(f.site,state,parent,generation,{version:1,generation,backups});
+  expect(check()).toEqual({version:1,generation,run,parent,backups:source});
+  transfers[2].parent='1'.repeat(64);expect(check).toThrow();transfers[2].parent=parent;
+  const copy=backups[2];backups[2]=backups[3];expect(check).toThrow();backups[2]=copy;
+  const last=backups[7].ref;writeFileSync(artifactPath(f.site,run,last.from.action,'in','backup.json'),'{}');
+  expect(check).toThrow();
+});
+
+
+it.each([false,true])('selects only changed stores for table validation, transcript drift %s',async drift=>{
+  const f=fixture(),db=new Database(f.file);
+  db.exec('CREATE TABLE items (id INTEGER)');db.close();
+  const a=f.action('a'),b=f.action('b');
+  const before={from:a,artifact:await backup(f.site,f.inventory,'A',f.p,a)};
+  const next=new Database(f.file);next.exec('INSERT INTO items VALUES (1)');next.close();
+  if(drift)writeFileSync(f.transcript,'changed');
+  const after={from:b,artifact:await backup(f.site,f.inventory,'B',f.p,b)};
+  const changed=()=>verifiedSyncChanges(f.site,before,after);
+  if(drift){expect(changed).toThrow('backup-held');return;}
+  const pairs=changed();expect(pairs).toHaveLength(1);
+  expect(pairs[0].before).not.toBe(f.file);expect(pairs[0].after).not.toBe(f.file);
+  expect(readFileSync(pairs[0].after)).toEqual(readFileSync(f.file));
+  expect(()=>verifiedSyncChanges(f.site,after,before)).toThrow();
+  writeFileSync(pairs[0].before,'substitution');expect(changed).toThrow();
+});
+
+
+it.each(['copy','slot'])('rejects a readable but non-private backup %s',async kind=>{
+  const f=fixture(),db=new Database(f.file);db.exec('CREATE TABLE item(id INTEGER)');db.close();
+  const at=f.action('a'),artifact=await backup(f.site,f.inventory,'A',f.p,at);
+  const row=manifest(f.site,at,artifact).files.find(entry=>entry.source===f.transcript)!;
+  const copy=artifactPath(f.site,at.run,at.action,at.slot,row.name);
+  await verifyBackupSet(f.site,{artifact,from:at},[f.state],f.p,f.action('b'));
+  if(kind==='copy')chmodSync(copy,0o644);else chmodSync(dirname(copy),0o755);
+  await expect(verifyBackupSet(f.site,{artifact,from:at},[f.state],f.p,f.action('c'))).rejects.toThrow('backup-held');
+});
+
+
+// The temporary validation copy is not a wire artifact. It needs the same
+// output protection even without the independent artifact path check.
+it.each(['file','directory'])('holds a non-private validation %s before pinning',async kind=>{
+  const f=fixture(),db=new Database(f.file);db.exec('CREATE TABLE item(id INTEGER)');db.close();
+  const at=f.action('a'),make=fs.mkdtempSync,chmod=fs.fchmodSync;
+  let validation:string|undefined;
+  const directory=vi.spyOn(fs,'mkdtempSync').mockImplementation(((prefix:string)=>{
+    const dir=make(prefix);
+    if(prefix.endsWith('.validate-')){
+      validation=dir;
+      if(kind==='directory')chmodSync(dir,0o755);
+    }
+    return dir;
+  }) as typeof fs.mkdtempSync);
+  const file=vi.spyOn(fs,'fchmodSync').mockImplementation((fd,mode)=>{
+    if(validation && kind==='file'){validation=undefined;chmod(fd,0o644);}else chmod(fd,mode);
+  });
+  onTestFinished(()=>{directory.mockRestore();file.mockRestore();syncBuiltinESMExports();});syncBuiltinESMExports();
+  await expect(backup(f.site,f.inventory,'A',f.p,at)).rejects.toThrow('backup-held');
+  expect(f.pins.size).toBe(0);
 });

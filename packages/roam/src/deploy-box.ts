@@ -1,5 +1,6 @@
 import type { InstallRef, BeforePublish, ReplacementPorts } from "./deploy-replacement-types";
 export type { InstallRef, PreparedReplacement, BeforePublish, ReplacementPorts } from "./deploy-replacement-types";
+import {migrationShim} from './deploy-migration-install';
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, constants, fchmodSync, fstatSync, fsyncSync, linkSync, lstatSync, openSync, readFileSync, readlinkSync, realpathSync, renameSync, symlinkSync, unlinkSync, writeFileSync, type BigIntStats } from "node:fs";
@@ -147,8 +148,10 @@ export async function readPublicationMaterials(site: Site, q: Request, raw: Inst
     return bytes;
   };
   const priorBytes = read(inputs.priorTree, 4 * 1024 * 1024), priorTree = strictFleetJson(priorBytes);
-  if (!object(priorTree) || !keys(priorTree, ["version", "entries"]) || priorTree.version !== 1 ||
-      !Array.isArray(priorTree.entries) || !priorBytes.equals(bytesOf(priorTree))) throw Error("evidence-conflict");
+  if (!object(priorTree) || !Array.isArray(priorTree.entries) || !priorBytes.equals(bytesOf(priorTree)) ||
+      !(priorTree.version === 1 && keys(priorTree, ["version", "entries"]) ||
+        priorTree.version === 14 && inputs.strictness==='migration' && (site.role==='hub' ? inputs.before.pointer===null : inputs.before.pointer!==null) &&
+        keys(priorTree,['version','entries','packageDir','identity']) && typeof priorTree.packageDir==='string' && absolutePath(priorTree.packageDir))) throw Error("evidence-conflict");
   const rosterBytes = read(inputs.roster, 1024 * 1024), roster = strictFleetJson(rosterBytes);
   if (!object(roster) || !Array.isArray(roster.jobs) || roster.jobs.length > 64 || !rosterBytes.equals(bytesOf(roster))) throw Error("evidence-conflict");
   const labels = new Set<string>();
@@ -284,7 +287,10 @@ export async function executePublicationArtifacts(site: Site, q: Request, driver
     async beforePublish(...args) {
       if (!(await driver.verifyStage(site, stage)).ok) throw Error("stage-unverified");
       await prepared.verifyTarget();
-      await driver.beforePublish(...args);
+      if(inputs.strictness==='migration') {
+        if(!source.migration)throw Error('migration-install-latch');
+        await source.migration.publication.beforePublish(...args);
+      }else await driver.beforePublish(...args);
     },
   };
   const journal = await publishReplacements(site, q, inputs, plan, ports);
@@ -555,6 +561,12 @@ async function saved(q: Request, name: string, value: unknown, ports: Pick<Repla
 export async function publishReplacements(site: Site, q: Request, raw: InstallInputs, plan: readonly Replacement[], ports: ReplacementPorts): Promise<InstallRef> {
   installRequest(site, q, "act");
   const inputs = parseInstallInputs(structuredClone(raw)); checkOrigins(inputs, q.run); plan = structuredClone(plan); planCheck(plan);
+  const migration=await migrationShim(site,q,inputs,ports.migration);
+  if(migration){
+    const shim=plan.find(row=>row.name==='shim');
+    if(!shim || shim.before!==migration.inert.toString('base64') || shim.after!==shim.before || shim.between!==undefined || !plan.some(row=>row.publication))
+      throw Error('migration-install-shim');
+  }
   const binding = bindingOf(inputs);
   await ports.gate();
   let states = await statesOf(plan, ports);
@@ -589,7 +601,8 @@ export async function publishReplacements(site: Site, q: Request, raw: InstallIn
       try {
         if (row.publication && prepared.wait) throw Error("install-input-invalid");
         if (row.publication && !publicationChecked) {
-          if (inputs.strictness !== "compatible" || !inputs.inhibition.journal || !ports.beforePublish) throw Error("inhibition-unverified");
+          if (!inputs.inhibition.journal || !ports.beforePublish) throw Error("inhibition-unverified");
+          if (migration) await migrationShim(site,q,inputs,ports.migration);
           await ports.beforePublish(site, inputs.inhibition.prior.artifact, inputs.inhibition.prior.from, inputs.inhibition.journal,
             inputs.route, { run: q.run, action: q.action, slot: "act" });
           publicationChecked = true;

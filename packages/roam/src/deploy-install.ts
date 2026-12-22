@@ -1,11 +1,15 @@
+import type {MigrationInstall} from './deploy-migration-install';
+import {inertNotice} from './deploy-legacy-shim';
+import {createHash} from 'node:crypto';
 import { journalStep, readInputs } from "./deploy-action";
 import { observePublicationReplacements, parseInstallInputs, publishBoxArtifacts, readInstallStage, type InstallInputs, type PublicationDriver } from "./deploy-box";
-import { createBoxDriver, type BoxDriverPorts } from "./deploy-box-driver";
+import {createDeployManagerPorts} from "./maintenance-jobs";
+import { createBoxDriver, supervisorPublication, type BoxDriverPorts } from "./deploy-box-driver";
 import { publishMacArtifacts } from "./deploy-mac";
 import { createMacDriver, type MacDriverPorts } from "./deploy-mac-driver";
 import { beforePublish, requireInactiveSupervisor } from "./deploy-preflight";
 import { phaseFence } from "./deploy-phase-fence";
-import { createInstalledVerifier, parseInstalledInputs, verifyMacPublication, verifyPublication, verifyPublishedTree,
+import { createInstalledVerifier, parseInstalledInputs, publicationChecks,
   type InstalledDependencies, type InstalledInputs } from "./deploy-installed";
 import { parseReleaseManifest } from "./deploy-release";
 import { canonicalJson, type Provider, type Request, type Site } from "./deploy-wire";
@@ -54,17 +58,23 @@ export function joinInstallProvider(ports:JoinedInstallPorts):Provider {
 
 type BoxDependencies = Pick<BoxDriverPorts,"managerDirectory"|"home"|"guard"|"inactive"|"inactiveRaw"|"launcherState"|"reloadState"|"reload">;
 type MacDependencies = Pick<MacDriverPorts,"managerDirectory"|"cliLink"|"guard"|"unloaded"|"stableConfig"|"readPeer"|"verifyPeer"|"publishPeer"|"beginPeerOperation">;
-export type ProductionInstallDependencies = {box:BoxDependencies;mac:MacDependencies;verification:InstalledDependencies};
+export type ProductionInstallDependencies = {migration?:MigrationInstall;box:BoxDependencies;mac:MacDependencies;verification:InstalledDependencies};
+type LocalInstallDependencies = {verification:InstalledDependencies} & (
+  {migration:MigrationInstall;box:BoxDependencies;mac?:never} |
+  {migration:MigrationInstall;mac:MacDependencies;box?:never});
 
 /** Callers supply manager, native and live-census adapters, not proof or stage overrides. */
-export function createProductionInstallProvider(deps:ProductionInstallDependencies):Provider {
+export function createProductionInstallProvider(deps:ProductionInstallDependencies|LocalInstallDependencies):Provider {
   const verifier = createInstalledVerifier({...deps.verification,
     readInputs:(site,q,parse)=>part(site,q,"verification",parse), fence:phaseFence, parseManifest:parseReleaseManifest,
-    verifyReleaseTree:verifyPublishedTree, verifyHubBinding:verifyMacPublication, verifyPublication}).verifyProvider;
+    ...publicationChecks(deps.migration?.record.run)}).verifyProvider;
   const publicationInputs:BoxDriverPorts["readInputs"] = (site,q,parse)=>part(site,q,"publication",parse);
   return joinInstallProvider({verifier,
     async authenticate(site,q) {
       const inputs = readInputs(site,q,parseInstallActionInputs);
+      if (inputs.publication.strictness==='migration') {
+        if (!deps.migration || deps.migration.record.run!==q.run || inputs.verification.shim.sha256!==createHash('sha256').update(inertNotice(q.run)).digest('hex')) throw Error('migration-install-latch');
+      } else if (deps.migration) throw Error('migration-install-latch');
       if (inputs.verification.workerSha256 !== q.workerSha256 || !(await phaseFence(site,q,inputs.verification.generation))) throw Error("install-unverified");
       const stage = await readInstallStage(site,q,inputs.publication);
       if (canonicalJson(stage.node) !== canonicalJson(inputs.verification.node)) throw Error("evidence-conflict");
@@ -76,11 +86,19 @@ export function createProductionInstallProvider(deps:ProductionInstallDependenci
         if (!(await phaseFence(site,q,inputs.verification.generation))) throw Error("install-unverified");
         await additional();
       };
-      if (site.role === "box") return createBoxDriver({...deps.box, readInputs:publicationInputs, beforePublish, step,
-        guard:()=>guard(deps.box.guard),
-        async inactive(actual) {await requireInactiveSupervisor(actual); await deps.box.inactive(actual);},
-        async inactiveRaw(actual) {await requireInactiveSupervisor(actual); await deps.box.inactiveRaw(actual);}});
-      return createMacDriver({...deps.mac,readInputs:publicationInputs,beforePublish,step,guard:()=>guard(deps.mac.guard)});
+      if(site.role==='box'){
+        const {box}=deps;if(!box)throw Error('publication-role');
+        const manager=deps.migration?supervisorPublication(deps.migration.record,createDeployManagerPorts(site)):undefined;
+        return createBoxDriver({...box,...manager,migration:deps.migration,readInputs:publicationInputs,beforePublish,step,
+          guard:()=>guard(box.guard),
+          async inactive(actual){await requireInactiveSupervisor(actual);await box.inactive(actual);},
+          async inactiveRaw(actual){
+            if(manager)return manager.inactiveRaw(actual);
+            await requireInactiveSupervisor(actual);await box.inactiveRaw(actual);
+          }});
+      }
+      const {mac}=deps;if(!mac)throw Error('publication-role');
+      return createMacDriver({...mac,migration:deps.migration,readInputs:publicationInputs,beforePublish,step,guard:()=>guard(mac.guard)});
     },
   });
 }

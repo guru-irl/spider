@@ -1,3 +1,4 @@
+import { piSessionId } from "./deploy-session-fixture";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -29,7 +30,7 @@ function fixture() {
     return {artifact:{name,bytes:bytes.length,sha256:createHash("sha256").update(bytes).digest("hex")},from};
   }
   const external=save("external.json",{strictness:"compatible"});
-  const owner={pid:42,birth:"pi-birth"}, session=randomUUID();
+  const owner={pid:42,birth:"pi-birth"}, session=piSessionId();
   const writers=save("writers.json",{strictness:"compatible",sessions:[{session,terminalPid:10,terminalBirth:"shell"}]});
   const row:Session={home:{machine:site.machine,sessionId:session,epoch:null,role:"ordinary",build:"old",owner},kind:"resident",
     launcher:"herdr-shell-child",uid:10,createdAt:10,boot:f.clock.boot,core:"core",terminal:"term",cwd:"/work",file:"/log",
@@ -47,7 +48,7 @@ function fixture() {
   const proofBytes=Buffer.from(canonicalJson({run,action:stageQ.action,workerSha256:sha,proof}));
   writeFileSync(join(stageDir,"proof.json"),proofBytes,{mode:0o600});
   const stage={artifact:{name:"proof.json",bytes:proofBytes.length,sha256:createHash("sha256").update(proofBytes).digest("hex")},from:stageFrom};
-  const state={turn:"busy" as TurnObservation["state"],seq:1,renew:()=>f.clock.now(),newTurns:0,reads:0,reparented:false,signals:[] as number[],locked:true,valid:true};
+  const state={turn:"busy" as Exclude<TurnObservation["state"],"unproven">,seq:1,renew:()=>f.clock.now(),newTurns:0,reads:0,reparented:false,signals:[] as number[],locked:true,valid:true};
   const document={roster,external,writers,proof:stage,stage,pauseAction:q.action};
   q.inputsSha256=createHash("sha256").update(canonicalJson(document)).digest("hex");
   const inputs:PauseBindings={readInputs:(_site,_q,parse)=>parse(document),route:{socket:"/core",coreId:"core"},

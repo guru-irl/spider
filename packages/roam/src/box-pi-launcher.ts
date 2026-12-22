@@ -76,6 +76,17 @@ export function installBoxPiLauncher(home: string, paths: { agentDir: string; gl
 }
 
 /** Inspect the real PATH lookup without running any candidate or honoring SPIDER_ROAM_PI. */
+/** Deploy invokes the absolute managed launcher. A login shell's PATH is
+ * a separate diagnostic and must not be inferred from the worker PATH. */
+export function boxPiLauncherState(home:string):'ok'|'missing'|'unsafe' {
+  if(launcherDirectory(home)!=='safe')return 'unsafe';
+  const bin=launcherPath.join(home,'bin'),directory=launcherDirectory(bin);
+  if(directory!=='safe')return directory;
+  const file=readPiLauncher(launcherPath.join(bin,'pi'));
+  if(file.kind==='missing')return 'missing';
+  return file.kind==='managed' && (file.info.mode&0o100)!==0?'ok':'unsafe';
+}
+
 export function boxPiLauncherDiagnostics(home: string = launcherHome(), path: string | undefined = process.env.PATH, loginShell = false): Diagnostic[] {
   const bin = launcherPath.join(home, "bin"), file = launcherPath.join(bin, "pi");
   const warning = (reason: string) => [{ severity: "warning" as const, reason, repairCommand: null }];

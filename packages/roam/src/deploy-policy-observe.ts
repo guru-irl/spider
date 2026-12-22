@@ -142,7 +142,7 @@ export async function observeDraft(root:string,machine:string,restarterUnits:rea
     check(environment.agentDirectory===site.agentDir);
     if(!lstatSync(owner.cwd,{throwIfNoEntry:false}))continue;
     approved.add(owner.cwd);
-    if(owner.sessionFile)transcripts.add(dirname(owner.sessionFile));
+    if(owner.sessionFile && lstatSync(dirname(owner.sessionFile),{throwIfNoEntry:false}))transcripts.add(dirname(owner.sessionFile));
   }
   for(const path of transcripts)if(![...approved].some(root=>path===root || path.startsWith(`${root}/`)))approved.add(path);
   observeApprovedRoots([...new Set([...approved,...transcripts])]);

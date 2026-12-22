@@ -26,7 +26,7 @@ type Capture={epoch?:CoreEpoch;owner:TerminalIdentity;record:TerminalDefinition;
 export type TerminalLaunch=Capture & {sha256:string};
 export type LaunchSource={
   get(address:string):Promise<unknown>;
-  holder(instance:string):Promise<Holder>;
+  holder(instance:string|null,parent:number):Promise<Holder>;
   process(pid:number):Promise<{pid:number;birth:string;parent:number;pi:boolean;env:Values|null}>;
 };
 export type SpentReceipt={originalSha256:string;launchSha256:string;address:string;created_ms:number;added:AdmissionPaths};
@@ -87,10 +87,16 @@ export function completedTrialLaunch(site:Site,trial:TrialEvidence,session:strin
   }catch{throw Error('trial-launch-unauthenticated');}
 }
 function checkedEnv(site:Site,owner:TerminalIdentity,record:TerminalDefinition,actual:Values|null){
-  const {argv,restart_env}=record,env={...restart_env};
-  reservedKeys(argv,env);
+  const {restart_env}=record,env={...restart_env};
+  reservedKeys(record.argv,env);
+  // Real terminals start pi in several plain ways: directly, through env, or
+  // through a login shell that execs it. A shell form is accepted only when its
+  // one command is `exec` followed by plain words, so splitting on spaces is exact.
+  let argv=record.argv;
+  if(argv.length===3 && /^\/bin\/(?:zsh|bash|sh)$/.test(argv[0]) && /^-l?i?c$/.test(argv[1]) && /^exec [A-Za-z0-9_\/.:=@+,-]+(?: [A-Za-z0-9_\/.:=@+,-]+)*$/.test(argv[2]))
+    argv=argv[2].split(' ').slice(1);
   let i=0;
-  if(argv[0]==='/usr/bin/env'){
+  if(argv[0]==='/usr/bin/env' || argv[0]==='env'){
     i++;
     const seen=new Set<string>();
     while(i<argv.length && /^[A-Za-z_][A-Za-z_0-9]*=/.test(argv[i])){
@@ -99,9 +105,10 @@ function checkedEnv(site:Site,owner:TerminalIdentity,record:TerminalDefinition,a
       env[key]=value;seen.add(key);
     }
   }
-  const program=argv[i++];
-  check(program && isAbsolute(program) && basename(program)==='pi' && record.cwd===owner.cwd && argv.indexOf('--session',i)>=i &&
-    argv.lastIndexOf('--session')===argv.indexOf('--session',i) && argv[argv.indexOf('--session',i)+1]===owner.file && !argv.some(a=>a.startsWith('--session=')));
+  if(argv[i] && isAbsolute(argv[i]) && basename(argv[i])==='node' && argv[i+1] && basename(argv[i+1])==='pi') i++;
+  const program=argv[i++],at=argv.indexOf('--session',i);
+  check(program && isAbsolute(program) && basename(program)==='pi' && record.cwd===owner.cwd && at>=i &&
+    argv.lastIndexOf('--session')===at && (argv[at+1]===owner.file || argv[at+1]===owner.session) && !argv.some(a=>a.startsWith('--session=')));
   const pi=realpathSync(program);
   for(const key of launchEnvironmentKeys)if(actual!==null)check(actual[key]===env[key],'environment');
   check((!env.SPIDER_GLOBAL_ROOT || env.SPIDER_GLOBAL_ROOT===site.root) && (!env.PI_CODING_AGENT_DIR || env.PI_CODING_AGENT_DIR===site.agentDir) &&
@@ -123,10 +130,12 @@ export async function readTerminalLaunch(site:Site,route:{coreId:string;socket:s
     const live=await source.process(owner.pid);
     const raw=await source.get(owner.address) as TerminalIdentity & {holder:string};
     const record=definition(raw);
-    check(raw.address===owner.address && raw.pid===owner.pid && raw.created_ms===owner.created_ms && raw.holder &&
+    check(raw.address===owner.address && raw.pid===owner.pid && raw.created_ms===owner.created_ms &&
       live.pi && live.pid===owner.pid && live.birth===owner.birth,'owner');
-    const holder=await source.holder(raw.holder);
-    check(holder.instance===raw.holder && holder.pid===live.parent && holder.birth && same(live,await source.process(owner.pid)),'holder');
+    // Herdr core 0.1.23 omits the holder from terminal records; the holder is
+    // then the one that hosts the Pi's parent process.
+    const holder=await source.holder(raw.holder ?? null,live.parent);
+    check((raw.holder==null || holder.instance===raw.holder) && holder.pid===live.parent && holder.birth && same(live,await source.process(owner.pid)),'holder');
     // At stop the live switch is off. Only the authenticated pre-pause inventory
     // supplies the original setting for replay and comparison with the trial.
     if(inhibited){
@@ -145,7 +154,7 @@ export async function readTerminalLaunch(site:Site,route:{coreId:string;socket:s
     const capture={...(inhibited?{epoch:inhibited.epoch}:{}),owner,holder,record,...checkedEnv(site,owner,record,live.env)};
     const again=await source.get(owner.address) as TerminalIdentity & {holder:string};
     check(again.address===raw.address && again.created_ms===raw.created_ms && again.pid===raw.pid && again.holder===raw.holder &&
-      same(holder,await source.holder(raw.holder)) && same(definition(raw),definition(again)),'stale');
+      same(holder,await source.holder(raw.holder ?? null,live.parent)) && same(definition(raw),definition(again)),'stale');
     return {...capture,sha256:digest(capture)};
   }catch(e){
     if(e instanceof Error && /^trial-launch-(unavailable|environment|owner|holder|reserved|stale|unspent)$/.test(e.message))throw e;

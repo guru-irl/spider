@@ -34,9 +34,9 @@ export function terminalSource(site:Site,route:PinnedCoreRoute):LaunchSource {
   const {binary,env}=localHerdrConnection(site.root);
   return {
     get:address=>getTerminalRecord(binary,{...env,HC_SOCKET:route.socket},route.coreId,address),
-    async holder(instance){
+    async holder(instance,parent){
       const status=await callPinnedCore(route.socket,route.coreId,'server.status',{}) as {core:{id:string};holders:{pid:number;instance:string;terminals:number}[]};
-      const rows=status.holders.filter(h=>h.instance===instance && h.terminals>0);
+      const rows=status.holders.filter(h=>(instance===null ? h.pid===parent : h.instance===instance) && h.terminals>0);
       if(status.core.id!==route.coreId || rows.length!==1)throw Error('trial-launch-holder');
       const {pid}=rows[0],birth=processStartIdentity(pid);
       if(!birth)throw Error('trial-launch-holder');

@@ -19,6 +19,7 @@ export type LocalCut = {site:Site;plan:LedgerPlan;proof?:InhibitionJournal;at:At
 export type LocalPorts = {
   /** Materialize the exact producer-bound artifacts through the deployment driver. */
   materialize(site:Site,plan:LedgerPlan):Promise<{manifest:string;plan:string}>;
+  priorHomes?:readonly HomeProof[];
   order(manifest:Manifest,confirm:string):readonly Unit[];
   /** Reopen the recorded proof for an already committed sibling, never the selected write. */
   committedProof?(cut:LocalCut,unit:Unit):Promise<InhibitionJournal>;
@@ -122,12 +123,17 @@ export function createLocal(ports:LocalPorts): {
       for (const unit of units) selectLocalUnit(files,unit,ordered);
     }
     if (ordered.some(unit => !machines.has(unit.machine))) throw new Error("Unexpected cohort unit");
+    const homes=new Map<string,HomeProof>();
+    for(const home of [...ports.priorHomes??[],...proof.homes]) {
+      const key=homeProofKey(checked,home),prior=homes.get(key);
+      if (prior && canonicalJson(prior)!==canonicalJson(home)) throw Error('ledger-home-conflict');
+      homes.set(key,home);
+    }
     const files = checked.filter(file => file.machine === c.site.machine);
     if (!files.length || files.some(file => file.globalRoot !== c.site.root)) throw new Error("Wrong local machine");
     const selected = chosen ? selectLocalUnit(files,chosen,ordered) : files;
     // Preflight verifies every committed file. Authenticate sibling proofs
     // separately so none can authorize the selected unit's writes.
-    const homes = new Map(proof.homes.map(home=>[homeProofKey(checked,home),home]));
     for (const unit of ordered) {
       if (unit.machine!==c.site.machine || unit===chosen || !unit.proofs.length ||
           !unit.files.some(path=>coldVersion(path)===15) || unit.proofs.every(key=>homes.has(key))) continue;

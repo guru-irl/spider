@@ -14,6 +14,7 @@ import type { PlatformIndex } from "./deploy-stage";
 import type { DriverPorts, SitePipeline } from "./deploy-driver";
 import { workerFor, type FleetRun } from "./fleet-record";
 import { selectedSocket } from "@spider/herdr/client/parse";
+import { localMachineLabel } from "../../herdr/src/machine-label";
 import { loadHerdrConfig } from "./host-config";
 import { readLocalRoamIdentity } from "./local-identity";
 import { deployEnv, readRoute, readOwnerInput } from "./deploy-owner";
@@ -22,10 +23,10 @@ import { readPeerRevocation } from "./revocation";
 import { observeProvisionRoute } from "./transport";
 import { openStagingRoute } from "./deploy-route";
 import { privateBytes } from "./fleet-observe";
-import { readApproval, readRelease } from "./deploy-release";
+import { readOwnerRelease } from "./deploy-release";
 import { approvedWorkers } from "./deploy-preflight";
 import { readPlatforms, stageInput } from "./deploy-stage";
-import { retainedRunCut } from "./deploy-approve";
+import { applyTrial } from "./deploy-approve";
 import { strictFleetJson } from "./deploy-wire";
 import { createHash } from "node:crypto";
 import { isAbsolute, join, resolve } from "node:path";
@@ -118,8 +119,13 @@ export async function observedScope(root:string,socket:string=selectedSocket(pro
   const config=readLocalRoamIdentity(root), herdr=loadHerdrConfig(root), hub=config.machineId;
   requireSite(hub,config.enabled && config.role==="hub" && config.hubMachineId===hub && config.peers.length===7);
   const local=herdr.machines.filter(m=>m.globalRoot===root);
-  const alias=config.intercom.machineAlias ?? (local.length===1 ? String(local[0].name) : null);
+  const alias=config.intercom.machineAlias ?? (local.length===1 ? String(local[0].name) : localMachineLabel().replace(/[\p{C}\u2028\u2029]/gu,"?").slice(0,128));
   requireSite(hub,alias && absolute(herdr.agentDirectory));
+  if (config.peers.some(peer=>peer.alias.toLowerCase()===alias.toLowerCase())) {
+    const hold=new SiteHold(hub);
+    hold.message+=` duplicate alias ${JSON.stringify(alias.replace(/[\p{C}\u2028\u2029]/gu,"?").slice(0,128))}`;
+    throw hold;
+  }
   const eligible=dispatchPeers(config);
   for (const peer of config.peers) requireSite(peer.machineId,eligible.includes(peer) && !readPeerRevocation(root,peer.machineId));
   const options={binary:herdr.core.binary,env:{...process.env,HC_SOCKET:socket}};
@@ -134,7 +140,7 @@ export async function observedScope(root:string,socket:string=selectedSocket(pro
   return {hub,cohort,peers:rows.map(({id:uuid,core})=>({uuid,core})),enrollment};
 }
 
-type DriverServices = Pick<DriverPorts,"providers"|"checkIn"|"report"|"preconditions"|"phases">;
+type DriverServices = Pick<DriverPorts,"providers"|"settlePause"|"checkIn"|"report"|"preconditions"|"phases">;
 type SiteOperations = Omit<SitePipeline,"ctx"|"route"|"cut">;
 export function composeDriver(run:FleetRun,members:ReadonlyMap<MachineId,ComposedSite>,services:DriverServices,
   operations:(member:ComposedSite)=>SiteOperations,migration?:Pick<Extract<DriverPorts,{cut:unknown}>,"cut"|"journal"|"migration">):DriverPorts {
@@ -151,7 +157,9 @@ export function composeDriver(run:FleetRun,members:ReadonlyMap<MachineId,Compose
   return migration ? {...migration,...services,sites} : {...services,sites};
 }
 
+export type ApplyAuthority={trial:Awaited<ReturnType<typeof applyTrial>>;operation:'migration';migration:import('./deploy-approve').MigrationApproval;marker:unknown};
 export type OwnerDeployment = {
+  apply?:ApplyAuthority;
   approval:Approval; release:Release; archive:string; index:PlatformIndex; retained:RetainedCut|null;
   platforms:ReadonlyMap<MachineId,string>; sites:ReadonlyMap<MachineId,ComposedSite>; pins:SiteMaterial["pins"];
 };
@@ -173,27 +181,21 @@ async function nodeDigest(peer:Peer|null,route:DeployRoute|null):Promise<string>
 export async function openDeployment(root:string,run:string):Promise<OwnerDeployment> {
   const active=await readOwnerInput(root,run), {hub,archiveSha256}=active.approval;
   const base=join(root,"roam/deploy"), archive=join(base,"releases",archiveSha256,"package.tgz");
-  const approval=await readApproval(root,archiveSha256), release=await readRelease(archive,root);
-  requireSite(hub,same(active,{approval,release}) && approval.attempt===run && approval.peers.length===7);
-  const marker=privateBytes(join(base,"approval-attempts",`${run}.json`),4096);
-  requireSite(hub,marker.equals(Buffer.from(canonicalJson({version:1,attempt:run,archiveSha256}))));
-  const binding=strictFleetJson(privateBytes(join(base,"approval-bindings",`${run}.json`),1048576)) as {
-    version:number;approval:Approval;releaseSha256:string;operation:string;cohort:string[];migration:import("./deploy-approve").MigrationApproval|null};
-  requireSite(hub,binding.version===1 && same(binding.approval,approval) && binding.releaseSha256===release.releaseSha256 &&
-    (binding.operation==="compatible" && binding.migration===null || binding.operation==="trial" && binding.migration?.mode==="trial"));
-  const retained=binding.migration ? retainedRunCut(root,approval) : null;
-  if (retained && binding.migration) {
-    const {cut,context}=retained, m=binding.migration;
-    requireSite(hub,cut.attempt===run && cut.release===release.releaseSha256 && cut.mode===m.mode && cut.scope===m.scopeSha256 &&
-      same(cut.window,m.window) && cut.environment===m.environment && hash(canonicalJson(context))===m.contextSha256 && context.successor===null);
-  }
+  const {approval,spent}=active,release=await readOwnerRelease(archive,root,approval);
+  requireSite(hub,same(active.release,release) && approval.attempt===run && approval.peers.length===7);
+  const {retained}=active,{cut,context}=retained;
+  requireSite(hub,cut.attempt===run && cut.release===release.releaseSha256 && context.successor===null);
+  const apply:ApplyAuthority|undefined=cut.mode==='apply'?{
+    trial:await applyTrial(root,approval),operation:'migration',marker:spent,
+    migration:{mode:cut.mode,scopeSha256:cut.scope,contextSha256:hash(canonicalJson(context)),environment:cut.environment,window:cut.window},
+  }:undefined;
   const route=await readRoute(root,run), current=await observedScope(root,route.socket);
   const snapshot=strictFleetJson(privateBytes(join(base,"approval-bindings",`${run}.enrollment.json`),1048576)) as {approval:Approval;enrollment:EnrolledMachine[]};
   requireSite(hub,same(snapshot.approval,approval) && snapshot.enrollment.length===8 && current.hub===hub && current.enrollment[0].core===route.coreId &&
-    same(current.cohort,binding.cohort));
+    hash(canonicalJson(current.cohort))===spent.aliasesSha256 && hash(canonicalJson(snapshot.enrollment))===spent.enrollmentSha256);
   for (const row of snapshot.enrollment) {
     requireSite(row.id,current.enrollment.some(m=>same(m,row)) && (row.id===hub || approval.peers.some(p=>p.uuid===row.id && p.core===row.core)) &&
-      (!retained || retained.scope.cohort.some(m=>m.id===row.id && m.core===row.core)));
+      retained.scope.cohort.some(m=>m.id===row.id && m.core===row.core));
   }
   const config=readLocalRoamIdentity(root), herdr=loadHerdrConfig(root);
   const local:Site={machine:hub,root,role:"hub",agentDir:herdr.agentDirectory,runDir:join(base,"runs")};
@@ -226,7 +228,7 @@ export async function openDeployment(root:string,run:string):Promise<OwnerDeploy
   const sites=await composeSites({approval,hub:{root,agentDir:local.agentDir,core:route.coreId},peers:config.peers,
     enrollment:snapshot.enrollment,pins,workers},async peer=>routes.get(peer.machineId)!);
   requireSite(hub,same(await readRoute(root,run),route) && same(await readOwnerInput(root,run),active));
-  return {approval,release,archive,index,retained,platforms,sites,pins};
+  return {approval,release,archive,index,retained,platforms,sites,pins,apply};
 }
 
 type Child = Parameters<DriverEffects["dispatch"]>[0];
@@ -327,7 +329,13 @@ export function migrationTransport(approved:MigrationSpec,members:ReadonlyMap<Ma
       if (result.outcome==="success") {
         requireSite(q.target,result.pin.machine===q.target && result.pin.ref.from.action===child.action && result.pin.ref.from.slot==="act" &&
           result.observation.from.action===child.action && /^observe-[a-f0-9]{32}$/.test(result.observation.from.slot));
-        await read(result.pin);await read({machine:q.target,ref:result.observation});
+        const output=await read(result.pin);await read({machine:q.target,ref:result.observation});
+        if (spec.cut.mode==='apply' && child.verb==='db:plan') {
+          const summary=strictFleetJson(output) as import('./deploy-ledger-plan').LedgerPlan;
+          requireSite(q.target,q.target===hub && output.equals(Buffer.from(canonicalJson(summary))));
+          for (const artifact of [summary.plan,summary.manifest]) await read({machine:hub,ref:{from:result.pin.ref.from,artifact}});
+          return {...result,summary};
+        }
       }
       return result;
     },
@@ -342,11 +350,11 @@ export function composeJournal(spec:MigrationSpec,members:ReadonlyMap<MachineId,
   const ports:MigrationPorts={
     retirement:bindings.retirement,confirmedRevocations:bindings.confirmedRevocations,
     actionId(parent,machine,verb,inputSha256,ordinal){return hash(canonicalJson({parent,machine,verb,inputSha256,ordinal}));},
-    verify(saved,row,source){
+    verify(saved,row,source,boundary,history){
       if (!isDeepStrictEqual(saved,spec)) return false;
       const event=row.event;
       if (event.kind==="proof" && (event.expiresAt<row.at || event.expiresAt>row.at+120000)) return false;
-      return bindings.verify(saved,row,source)===true;
+      return bindings.verify(saved,row,source,boundary,history)===true;
     },
     async beforeIntent(state,event,at) {
       return same(state.spec,spec) && at>=spec.cut.window.start && at<spec.cut.window.end && await bindings.beforeIntent(state,event,at)===true;

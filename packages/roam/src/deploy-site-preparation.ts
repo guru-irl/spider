@@ -1,7 +1,7 @@
 import {privateBytes} from './fleet-observe';
 import {artifactPath,canonicalJson,parseRequest,strictFleetJson,type Request,type Site,type Artifact} from './deploy-wire';
 import {requireChildIntent} from './deploy-ledger-grant';
-import {readTrialRoster} from './deploy-ledger-site-evidence';
+import {readMigrationRoster} from './deploy-ledger-site-evidence';
 import {bindPreSettlementWriterExclusion} from './deploy-ledger-writers';
 import {readJournaledSettlementList,readJournaledWriterCensus,type PreparationJoinPorts} from './deploy-ledger-prepare';
 import {productionHolders} from './store-holders';
@@ -19,15 +19,21 @@ type SitePreparation={
 };
 export function sitePreparation(record:RetainedSite,cold:PreparationJoinPorts['cold']):SitePreparation {
   const {site,state,current,discovery,run}=record;
+  function preparationParent(q:Request) {
+    if(q.step==='prepare') return q.parent;
+    const root=state.roots.find(r=>r.intent.step==='prepare' && r.result?.kind==='success');
+    requireSite(state.spec.cut.mode==='apply' && q.step==='convert' && q.verb==='db:inventory' && !state.firstApply && root,'repeat-inventory-origin');
+    return root.intent.action;
+  }
   async function authorized(target:Site,q:Request){
-    requireSite(canonicalJson(target)===canonicalJson(site) && q.target===site.machine && q.step==='prepare','preparation-target');
+    requireSite(canonicalJson(target)===canonicalJson(site) && q.target===site.machine && !!preparationParent(q),'preparation-target');
     await current();requireChildIntent(q);
   }
   const exclude=bindPreSettlementWriterExclusion({
     async roots(target,q){await authorized(target,q);return discovery.roots;},
     async roster(target,q){
       await authorized(target,q);
-      const {roster,stopped}=readTrialRoster(state,site);
+      const {roster,stopped}=readMigrationRoster(state,site);
       requireSite(canonicalJson(roster.sessions)===canonicalJson(record.sessions),'early-roster');
       const owners=roster.sessions.map(({home})=>{
         requireSite(home.owner,'stop-owner-missing');
@@ -40,8 +46,8 @@ export function sitePreparation(record:RetainedSite,cold:PreparationJoinPorts['c
       return (await cold(target,reserveObservation(target,{run,action:q.action,slot:'act'}))).restarters;
     },
   });
-  function inventory(sample:number,ref?:Pin['ref']){
-    const matches=state.children.filter(c=>c.target===site.machine && c.verb==='db:inventory' && c.sample===sample);
+  function inventory(sample:number,ref?:Pin['ref'],step='prepare'){
+    const matches=state.children.filter(c=>c.target===site.machine && c.verb==='db:inventory' && c.step===step && c.sample===sample);
     const child=matches[0],done=child?.result;
     requireSite(matches.length===1 && done?.outcome==='success' && done.pin.machine===site.machine &&
       done.pin.ref.from.run===run && done.pin.ref.from.action===child.action && done.pin.ref.from.slot==='act' &&
@@ -51,17 +57,19 @@ export function sitePreparation(record:RetainedSite,cold:PreparationJoinPorts['c
   const readInventory:PreparationJoinPorts['readInventory']=async(target,ref)=>{
     await current();requireSite(canonicalJson(target)===canonicalJson(site),'inventory-target');
     const child=state.children.find(c=>c.target===site.machine && !c.result);
-    requireSite(child && (child.verb==='db:backup-a'||child.verb==='db:backup-b'||child.verb==='db:streams'||child.verb==='db:collect'||child.verb==='db:inventory'),'inventory-consumer');
+    requireSite(child && (child.verb==='db:backup-a'||child.verb==='db:backup-b'||child.verb==='db:streams'||child.verb==='db:collect'||child.verb==='db:inventory'||child.verb==='db:repeat' && child.step==='convert' && child.sample===0),'inventory-consumer');
     const sample=child.verb==='db:backup-b'||child.verb==='db:collect'?1:0;
-    const pin=inventory(sample,ref);
+    const pin=inventory(sample,ref,child.step);
     const data=readSiteArtifact(site,pin,64*1024*1024);
     const value=strictFleetJson(data) as Awaited<ReturnType<PreparationJoinPorts['readInventory']>>;
     const {digest,...body}=value;
     requireSite(sha(canonicalJson(body))===digest && data.equals(Buffer.from(canonicalJson(value))),'inventory-invalid');
-    const former=readJournaledWriterCensus(site,{run,target:site.machine,specSha256:state.specSha256,parent:child.parent},state);
-    const list=state.children.find(c=>c.target===site.machine && c.parent===child.parent && c.verb==='db:list');
+    const parent=state.roots.find(r=>r.intent.step==='prepare')?.intent.action;
+    requireSite(parent && (parent===child.parent || child.step==='convert' && !state.firstApply),'inventory-parent');
+    const former=readJournaledWriterCensus(site,{run,target:site.machine,specSha256:state.specSha256,parent},state);
+    const list=state.children.find(c=>c.target===site.machine && c.parent===parent && c.verb==='db:list');
     requireSite(list?.result?.outcome==='success','list-missing');
-    const {stores}=readJournaledSettlementList(site,{run,target:site.machine,specSha256:state.specSha256,parent:child.parent},list.result.pin.ref,state);
+    const {stores}=readJournaledSettlementList(site,{run,target:site.machine,specSha256:state.specSha256,parent},list.result.pin.ref,state);
     requireStoppedCoverage(site,value,former,stores);
     return value;
   };
@@ -79,13 +87,19 @@ export function sitePreparation(record:RetainedSite,cold:PreparationJoinPorts['c
       requireSite(grant.kind==='stores' && canonicalJson(grant.ref)===canonicalJson(ref),'list-origin');
       return readJournaledSettlementList(site,q,ref,state);
     },
-    async readPreSettlementWriters(target,q){await authorized(target,q);return readJournaledWriterCensus(site,q,state);},
+    async readPreSettlementWriters(target,q){await authorized(target,q);return readJournaledWriterCensus(site,{...q,parent:preparationParent(q)},state);},
     async readFirstInventory(target,q){await authorized(target,q);return readInventory(target,inventory(0));},
   };
   const retirementProof:NonNullable<PreparationJoinPorts['retirementProof']>=async(target,q)=>{
     await authorized(target,q);
-    requireSite(preparationGrant(record,state,q).kind==='inventory','inventory-grant');
-    const matches=state.children.filter(c=>c.target===site.machine && c.parent===q.parent && c.verb==='catalog:retire');
+    const parent=preparationParent(q);
+    if (q.step==='prepare') requireSite(preparationGrant(record,state,q).kind==='inventory','inventory-grant');
+    else {
+      const list=state.children.find(c=>c.target===site.machine && c.parent===parent && c.verb==='db:list')?.result;
+      requireSite(list?.outcome==='success','repeat-list-missing');
+      readJournaledSettlementList(site,{...q,parent},list.pin.ref,state);
+    }
+    const matches=state.children.filter(c=>c.target===site.machine && c.parent===parent && c.verb==='catalog:retire');
     const child=matches[0],done=child?.result;
     requireSite(matches.length===1 && child.document && done?.outcome==='success','retirement-origin');
     const read=(name:string,limit:number)=>privateBytes(artifactPath(site,run,child.action,'act',name),limit);

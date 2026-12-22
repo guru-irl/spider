@@ -1,7 +1,9 @@
+import {writeLaunchHandoff} from '@spider/herdr/sessions/launch-handoff';
+import {readTerminalLaunch,saveTerminalLaunch} from '../deploy-terminal-record';
 import { createHash } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { actionId, artifactPath, canonicalJson, encodeReceipt, encodeRequest, type JobState, type Request, type Site, type WireReceipt } from '../deploy-wire';
+import { actionId, artifactPath, canonicalJson, encodeReceipt, encodeRequest, type JobState, type Request, type Session, type Site, type WireReceipt } from '../deploy-wire';
 import { settle, type SettleContext } from '../deploy-action';
 import { pinExpected } from '../fleet-evidence';
 import { pinnedRequest } from '../fleet-step';
@@ -48,4 +50,24 @@ export async function settledRestore(initial:FleetRun,failed:Entry,affected:read
   if (failed.result?.kind!=='failed' || (failed.result.reason!=='busy' && failed.result.reason!=='explicit-failure')) throw Error('not failed');
   const event:Extract<FleetEvent,{kind:'abort'}>={...failed.intent,kind:'abort',reason:failed.result.reason,affected,digest:result.digest,restore:{action,receiptSha256}};
   return {run,event};
+}
+
+/** Give the migration census the same saved terminal definition as a stopped pane. */
+export async function stoppedLaunch(site:Site,run:string,row:Session,socket:string,pi:string):Promise<{launchSha256:string}> {
+  const live={...row.home.owner!,pi:true,parent:4,env:{}};
+  const captured=await readTerminalLaunch(site,{socket,coreId:row.core},
+    {...row.home.owner!,boot:row.boot,session:row.home.sessionId,address:row.terminal,created_ms:row.createdAt,file:row.file,cwd:row.cwd},{
+      process:async()=>live,holder:async()=>({instance:'holder',pid:4,birth:'holder-birth'}),
+      get:async()=>({keep:false,pid:live.pid,address:row.terminal,created_ms:row.createdAt,state:'live',holder:'holder',cwd:row.cwd,
+        labels:{},argv:[pi,'--session',row.file]})});
+  mkdirSync(join(site.runDir,run),{recursive:true,mode:0o700});
+  return {launchSha256:saveTerminalLaunch(site,run,captured,captured.sha256)};
+}
+
+export function fixtureLaunchAdapter({hc,base}:{hc:{run(request:object):Promise<unknown>};base:{env:{SPIDER_GLOBAL_ROOT:string}}}) {
+  return {async launch({sessionId,file,cwd,operationId}:{sessionId:string;file:string;cwd:string;operationId:string}):Promise<unknown> {
+    await writeLaunchHandoff(join(base.env.SPIDER_GLOBAL_ROOT,'herdr'),{version:1,operationId,sessionId,sessionFile:file,
+      nonce:'a'.repeat(64),leaseToken:'b'.repeat(64)});
+    return hc.run({sessionId,sessionFile:file,cwd,terminal:{},argv:['pi'],env:{}});
+  }};
 }

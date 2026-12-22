@@ -1,10 +1,11 @@
+import { checkedHubCut } from '@spider/db-core/roam/upgrade-evidence';
 import type { At, Pin, Cut, PrepareVerb, WriteVerb, DbVerb, Driver, Hook, Migration } from './deploy-migration';
 export type { At, Pin, Cut, PrepareVerb, WriteVerb, DbVerb, Driver, Hook, Migration } from './deploy-migration';
 import { isDeepStrictEqual } from "node:util";
 import type { Db } from "@spider/db-core";
 import { readAck, readBinding } from "@spider/db-core/roam/upgrade-state";
 import type { MachineId, StoreKey } from "@spider/db-core/roam/types";
-import type { Plan, Release as LedgerRelease, Sha, StoreAck } from "@spider/db-core/roam/upgrade-contracts";
+import type { Plan, Release as LedgerRelease, Sha, StoreAck, Cut as StoreCut, CheckedFile } from "@spider/db-core/roam/upgrade-contracts";
 import { requireMigrationQuiet, type CensusResult } from "./deploy-roster";
 import { requireMigrationRestarters, type RestarterCheck } from "./deploy-inhibit";
 import { assertReleased, upgradePlan } from "./ledger-upgrade-sync";
@@ -30,6 +31,8 @@ export type ReadyPorts = {
   installed(d:Driver):Promise<readonly Pin[]>;
   verifyCohortInstall(d:Driver,installed:readonly Pin[]):Promise<void>;
   cold(d:Driver,machine:MachineId):Promise<ColdObservation>;
+  activated?(d:Driver,installed:readonly Pin[]):Promise<boolean>;
+  activateLoaders(d:Driver,installed:readonly Pin[]):Promise<void>;
   resumeServices(d:Driver):Promise<void>;
   verifyRestrictedServices(d:Driver):Promise<void>;
   health(d:Driver):Promise<void>;
@@ -110,13 +113,45 @@ export function verifyLedgerReleases(expected:LedgerExpectations,readers:LedgerR
   requireReady(verified);
 }
 
+type StorePrefixes = { hub: StoreCut; homes: readonly StoreCut[] };
+export type HubCuts = ReadonlyMap<StoreKey, StorePrefixes>;
+export function confirmedHomePrefixes(key: StoreKey, roots: CheckedFile['roots']): StoreCut[] {
+  const homes = new Map<MachineId, StoreCut>();
+  for (const root of roots) {
+    requireReady(root.kind !== "native" && root.home.key === key);
+    const prior = homes.get(root.home.machine);
+    requireReady(!prior || isDeepStrictEqual(prior, root.home));
+    homes.set(root.home.machine, root.home);
+  }
+  return [...homes.values()].sort((a, b) => a.machine < b.machine ? -1 : a.machine > b.machine ? 1 : 0);
+}
+
+export function confirmedHubCuts(files: readonly CheckedFile[], hub: MachineId): HubCuts {
+  const cuts = new Map<StoreKey, StorePrefixes>();
+  for (const file of files) if (file.machine === hub) {
+    const cut = checkedHubCut(file, hub);
+    requireReady(!cuts.has(cut.key));
+    cuts.set(cut.key, { hub: cut, homes: confirmedHomePrefixes(cut.key, file.roots) });
+  }
+  return cuts;
+}
+
+/** The hub receives each original home stream once. A box receives only
+ * the hub stream, even for an empty store or its own original home. */
+export function readLedgerAck(db: Db, key: StoreKey, machine: MachineId, cuts: HubCuts): StoreAck | undefined {
+  const expected = cuts.get(key), ack = readAck(db, key, machine);
+  if (!expected || expected.hub.key !== key || ack && !isDeepStrictEqual(ack.cuts,
+      machine === expected.hub.machine ? expected.homes : [expected.hub])) throw Error("ledger-ack-cut");
+  return ack;
+}
+
 /** Real readback; this adapter neither starts sync nor opens a remote path. */
-export function ledgerReaders(db:Db):LedgerReaders {
+export function ledgerReaders(db:Db,cuts:HubCuts):LedgerReaders {
   return {
     snapshot:read=>{db.raw.transaction(read).deferred();},
     upgradePlan:()=>upgradePlan(db),
     generation:()=>readBinding(db)?.generation,
-    readAck:(key,machine)=>readAck(db,key,machine),
+    readAck:(key,machine)=>readLedgerAck(db,key,machine,cuts),
     assertReleased:(key,root)=>assertReleased(db,key,root),
   };
 }
@@ -149,20 +184,25 @@ export async function ledgerReady(d:Driver,p?:ReadyPorts):Promise<void> {
   await step(()=>p.requireCommitted(d,expected));
   const installed = await step(()=>p.installed(d));
   requireReady(sameSet(d.sites,installed.map(pin=>pin.machine)));
-  await step(()=>p.verifyCohortInstall(d,installed));
-  for (const machine of d.sites) {
-    const cold = await step(()=>p.cold(d,machine));
-    requireMigrationQuiet(cold.census);
-    requireMigrationRestarters(cold.restarters);
-    const saved = d.run.spec.homes.filter(home=>home.machine === machine);
-    requireReady(sameSet(saved.map(home=>home.sessionId),cold.census.homes.map(home=>home.sessionId)) &&
-      sameSet(saved.map(home=>home.sessionId),cold.census.turns.map(turn=>turn.session)));
-    for (const prior of saved) {
-      const home = cold.census.homes.find(item=>item.sessionId === prior.sessionId)!;
-      const turn = cold.census.turns.find(item=>item.session === prior.sessionId)!;
-      requireReady(home.machine === machine && home.epoch === prior.epoch && home.role === prior.role &&
-        turn.state === "stopped" && isDeepStrictEqual(turn.owner,prior.owner));
+  // A resumed ready boundary can already have restricted writers. Only the
+  // durable all-site activation grant can replace the original cold barrier.
+  if(!p.activated || !await step(()=>p.activated!(d,installed))){
+    await step(()=>p.verifyCohortInstall(d,installed));
+    for (const machine of d.sites) {
+      const cold = await step(()=>p.cold(d,machine));
+      requireMigrationQuiet(cold.census);
+      requireMigrationRestarters(cold.restarters);
+      const saved = d.run.spec.homes.filter(home=>home.machine === machine);
+      requireReady(sameSet(saved.map(home=>home.sessionId),cold.census.homes.map(home=>home.sessionId)) &&
+        sameSet(saved.map(home=>home.sessionId),cold.census.turns.map(turn=>turn.session)));
+      for (const prior of saved) {
+        const home = cold.census.homes.find(item=>item.sessionId === prior.sessionId)!;
+        const turn = cold.census.turns.find(item=>item.session === prior.sessionId)!;
+        requireReady(home.machine === machine && home.epoch === prior.epoch && home.role === prior.role &&
+          turn.state === "stopped" && isDeepStrictEqual(turn.owner,prior.owner));
+      }
     }
+    await step(()=>p.activateLoaders(d,installed));
   }
   await step(()=>p.resumeServices(d));
   await step(()=>p.verifyRestrictedServices(d));
@@ -266,7 +306,7 @@ export function createLedgerMigration(bindings:LedgerBindings):Migration {
   const p = bindings.ready;
   requireReady(p && typeof p.confirmed === "function" && typeof p.requireCommitted === "function" && typeof p.installed === "function" &&
     typeof p.verifyCohortInstall === "function" && typeof p.cold === "function" &&
-    typeof p.resumeServices === "function" && typeof p.verifyRestrictedServices === "function" && typeof p.health === "function" && typeof p.awaitSync === "function" &&
+    typeof p.activateLoaders === "function" && typeof p.resumeServices === "function" && typeof p.verifyRestrictedServices === "function" && typeof p.health === "function" && typeof p.awaitSync === "function" &&
     typeof p.readSite === "function" && typeof p.withHub === "function" && typeof p.verifyDelivery === "function");
   const providers = new Map<DbVerb,Provider>([...bindings.preparation,...bindings.repeat,...bindings.apply]);
   return {id:"ledger-v15",preflight:bindings.preflight,fence:bindings.fence,restoreShim:bindings.restoreShim,

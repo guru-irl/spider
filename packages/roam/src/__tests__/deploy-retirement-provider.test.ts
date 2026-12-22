@@ -1,3 +1,5 @@
+import {helperPins} from './deploy-helper-fixture';
+import { observeApprovedRoots } from "../deploy-site-producers";
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
@@ -42,12 +44,12 @@ async function fixture(aware=true,interruptAfterCommit=false,selected=true,inter
   const counts={absent:Number(kind==='absent-registration'),stub:Number(kind==='stub-store'),legacy:Number(kind==='legacy-store'),staleBinding:0,orphanBinding:0};
   const approved={expectSha256:hash(expectBytes),protectSha256:hash(protectBytes),counts};
   const scope={cohort:machines.map(id=>({id,core:`core-${id}`})),limits:Object.fromEntries(machines.map(id=>[id,{partBytes:1000,planBytes:1000}])),
-    release:h("3"),old:settings,helper:h("4"),policy:h("5"),window:{start:1,end:Number.MAX_SAFE_INTEGER},
+    release:h("3"),old:settings,helperManifestSha256:'a'.repeat(64),helper:helperPins(Object.keys(settings),h("4")),policy:h("5"),window:{start:1,end:Number.MAX_SAFE_INTEGER},
     ...(selected?{retire:{[machine]:approved}}:{})};
   const base:FleetSpec={version:2,run,hub:machine,machines,readyAt:1,archiveSha256:h("6"),releaseSha256:scope.release,schema:15,runtime:"node",
     ...workerPins(run,workers),build:fixtureBuild,homes:[],rosterSha256:h("7"),scopeSha256:h("8"),authoritySha256:h("9"),settings,drainBudgetMs:120000};
   const spec:MigrationSpec={...base,version:3,...(aware?{retirement:1 as const}:{}),generations:Object.fromEntries(machines.map(id=>[id,admission.generation])),cutPin:{attempt,sha256:h("a"),bytes:10},
-    cut:{id:"ledger-v15",mode:"trial",attempt,approval:h("b"),scope:hash(bytes(scope)),release:scope.release,old:settings,helper:scope.helper,policy:scope.policy,window:scope.window,environment:"isolated"}};
+    cut:{id:"ledger-v15",mode:"trial",attempt,approval:h("b"),scope:hash(bytes(scope)),release:scope.release,old:settings,helperManifestSha256:scope.helperManifestSha256,helper:scope.helper,policy:scope.policy,window:scope.window,environment:"isolated"}};
   expect(validMigrationSpec(spec)).toBe(true);
   const specBytes=bytes(spec),specSha256=hash(specBytes),parent=h("c"),action=actionId(parent,machine,"catalog:retire",specSha256,13);
   const site:Site={root,agentDir:root,machine,role:"hub",runDir:join(root,"runs")};
@@ -73,7 +75,7 @@ function prepareInventory(f:Awaited<ReturnType<typeof fixture>>) {
   const journal=openSqliteRaw(join(f.root,'roam','journal.db'));
   journal.exec('CREATE TABLE roam_operations(result_json TEXT);CREATE TABLE roam_operation_actions(result_json TEXT)');journal.close();
   chmodSync(join(f.root,'roam','journal.db'),0o600);chmodSync(join(f.root,'spider.db'),0o600);
-  return {roots:[f.root],formerWriters:[{path:f.dbPath,scope:'worktree' as const,project:f.project}],transcriptRoots:[],state:[]};
+  return {roots:[f.root],rootIdentities:observeApprovedRoots([f.root]),formerWriters:[{path:f.dbPath,scope:'worktree' as const,project:f.project}],transcriptRoots:[],state:[]};
 }
 
 test('settles catalog sidecars and listed stores before catalog retirement',async()=>{
@@ -202,11 +204,14 @@ test('a retirement skip holds if catalog sidecars reappear',async()=>{
   expect(existsSync(artifactPath(f.site,run,f.q.action,'act','retirement.json'))).toBe(false);
 });
 
-test("a failed final writer exclusion rolls back before commit",async()=>{
+test("a failed final writer exclusion stops before opening a transaction",async()=>{
   const f=await fixture(true,false,true,true);
   await expect(f.provider.act(f.site,f.q)).rejects.toThrow("before-commit");
   expect(projects(f.root)).toHaveLength(1);
-  expect(verifyRetireAudit(f.root,{site:f.site,run,action:f.q.action,inputsSha256:f.q.inputsSha256!,...f.approved})).toBe("not-committed");
+  expect(f.phases.at(-1)).toBe('commit');
+  expect(existsSync(join(f.site.runDir,run,f.q.action,'act','retire-audit.rolled-back.json'))).toBe(true);
+  expect(verifyRetireAudit(f.root,{site:f.site,run,action:f.q.action,inputsSha256:f.q.inputsSha256!,...f.approved})).toBe('not-committed');
+  expect(existsSync(artifactPath(f.site,run,f.q.action,'act','retirement.json'))).toBe(false);
 });
 
 test("a lost reply after commit holds and never repeats retirement",async()=>{
@@ -225,15 +230,29 @@ test.each(["before","after"] as const)("a real worker crash %s commit cannot aut
   const f=await fixture();
   const script=String.raw`
     import {createServer} from 'vite';
+    import fs from 'node:fs';
+    import {join} from 'node:path';
+    import {syncBuiltinESMExports} from 'node:module';
     const chunks=[]; for await (const chunk of process.stdin) chunks.push(chunk);
     const {site,q,scope,phase}=JSON.parse(Buffer.concat(chunks).toString());
+    const prepared=join(site.runDir,q.run,q.action,'act','retire-audit.json'),flush=fs.fsyncSync;
+    if(phase==='before'){
+      // Interrupt after the prepared record reaches disk, before the cold census and BEGIN.
+      fs.fsyncSync=fd=>{
+        flush(fd);
+        if(!fs.existsSync(prepared))return;
+        const file=fs.statSync(prepared),opened=fs.fstatSync(fd);
+        if(file.ino===opened.ino && file.dev===opened.dev)process.kill(process.pid,'SIGKILL');
+      };
+      syncBuiltinESMExports();
+    }
     const server=await createServer({configFile:false,logLevel:'silent',server:{middlewareMode:true,watch:null},ssr:{noExternal:['@spider/db-core','@spider/herdr']}});
     try {
       const {retirementProvider}=await server.ssrLoadModule('/packages/roam/src/deploy-retirement.ts'); let checks=0;
-      const provider=retirementProvider({scope:async()=>scope,holders:{inspect:async()=>({sessions:[],cwds:[]})},exclusion:async()=>{if(++checks===(phase==='before'?3:4)) process.kill(process.pid,'SIGKILL');},now:()=>100});
+      const provider=retirementProvider({scope:async()=>scope,holders:{inspect:async()=>({sessions:[],cwds:[]})},exclusion:async()=>{if(phase==='after' && ++checks===4) process.kill(process.pid,'SIGKILL');},now:()=>100});
       await provider.act(site,q); process.exitCode=30;
     } catch (error) { console.error(String(error)); process.exitCode=31; }
-    finally {await server.close();}
+    finally {fs.fsyncSync=flush;syncBuiltinESMExports();await server.close();}
   `;
   const child=spawn(process.execPath,["--input-type=module","-e",script],{cwd:process.cwd(),stdio:["pipe","ignore","pipe"]});
   onTestFinished(async()=>{if(child.exitCode===null && child.signalCode===null){child.kill("SIGKILL");await once(child,"exit");}});

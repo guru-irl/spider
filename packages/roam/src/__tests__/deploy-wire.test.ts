@@ -1,9 +1,10 @@
+import { piSessionId } from "./deploy-session-fixture";
 import { createHash } from "node:crypto";
 import { chmodSync, linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test, vi } from "vitest";
-import { canonicalJson, actionId, artifactPath, encodeReceipt, encodeRequest, jobArgv, jobExit, parseReceipt, parseRequest, parseSession, type Request, type WireReceipt } from "../deploy-wire";
+import { parseTrialInput, parseTrialResponse, canonicalJson, actionId, artifactPath, encodeReceipt, encodeRequest, jobArgv, jobExit, parseReceipt, parseRequest, parseSession, type Request, type WireReceipt } from "../deploy-wire";
 import { deployFakes } from "./deploy-fakes";
 
 const parent = "00000000-0000-4000-8000-000000000001", machine = "00000000-0000-4000-8000-000000000002";
@@ -56,9 +57,17 @@ test("pins migration child verbs to their parent phase", () => {
 });
 
 test("accepts only a pinned restart row", () => {
-  const home = {sessionId:nonce,machine,epoch:0,role:"ordinary",owner:{pid:1,birth:"x"},build:"old"};
+  const home = {sessionId:piSessionId(),machine,epoch:0,role:"ordinary",owner:{pid:1,birth:"x"},build:"old"};
   const row = {home,kind:"managed",launcher:"herdr-pane",uid:1,createdAt:0,boot:"b",core:"a",terminal:"t",cwd:"/a",file:"/a/f",provider:"a",model:"m",thinking:"high"};
   expect(parseSession(row)).toEqual(row);
+  expect(parseSession({...row,home:{...home,sessionId:nonce}}).home.sessionId).toBe(nonce); // Older Pi sessions use v4.
+  expect(() => parseSession({...row,home:{...home,machine:home.sessionId}})).toThrow();
+  const id = "019f9857-13b4-7729-8aca-f113e62a5c53";
+  for (const sessionId of [...[1, 3, 5, 6].map(version => id.replace("-7", `-${version}`)),
+    id.toUpperCase(), id.slice(1), id.replace("-8", "-c"), id + "\n", [id], null]) {
+    expect(() => parseSession({...row,home:{...home,sessionId}})).toThrow();
+    expect(() => encodeRequest({...q,session:sessionId} as Request)).toThrow();
+  }
   expect(parseSession({...row,kind:"resident",home:{...home,epoch:null}}).home.epoch).toBeNull();
   expect(() => parseSession({...row,kind:"resident"})).toThrow();
   expect(() => parseSession({...row,home:{...home,owner:{pid:0,birth:"x"}}})).toThrow();
@@ -218,4 +227,46 @@ test("a shared route launch stays in flight until the provider finishes", async 
 
 test.each([["/a=b","/entry"],["/node","/a=b"]])("rejects assignment operands %s and %s", (node,entry) => {
   expect(() => jobArgv(node,entry,q,"/root","act")).toThrow();
+});
+
+test('conversion containment binds an independent nonce to the current journal and conversion root',()=>{
+  const encode=(v:unknown)=>Buffer.from(canonicalJson(v));
+  const request={head:zero,root:action,nonce},response={...request,run:parent,machine,generation:7};
+  expect(parseTrialInput('contain',encode(request))).toEqual(request);
+  expect(parseTrialResponse('contain',encode(response))).toEqual(response);
+  for(const bad of [{...request,root:parent},{head:zero,root:action},{...request,mode:'normal'}])
+    expect(()=>parseTrialInput('contain',encode(bad))).toThrow();
+  for(const bad of [{...response,generation:-1},{...response,head:parent},{...response,machine:zero}])
+    expect(()=>parseTrialResponse('contain',encode(bad))).toThrow();
+});
+
+
+test('restricted services bind a fresh probe to one ready root and reject a partial process identity',()=>{
+  const encode=(v:unknown)=>Buffer.from(canonicalJson(v));
+  const request={head:zero,root:action,nonce,operation:'start'};
+  const response={...request,run:parent,machine,generation:7,start:{version:1,pid:301,birth:'linux:23',grantSha256:zero}};
+  expect(parseTrialInput('services',encode(request))).toEqual(request);
+  expect(parseTrialInput('services',encode({...request,operation:'verify'}))).toMatchObject({operation:'verify'});
+  expect(parseTrialResponse('services',encode(response))).toEqual(response);
+  for(const bad of [{...request,root:parent},{...request,operation:'restart'},{...request,pid:42}])
+    expect(()=>parseTrialInput('services',encode(bad))).toThrow();
+  for(const bad of [{...response.start,birth:''},{...response.start,pid:0},{...response.start,grantSha256:parent}])
+    expect(()=>parseTrialResponse('services',encode({...response,start:bad}))).toThrow();
+  const hold={kind:'service-hold',reason:'restricted-service-exited'};
+  expect(parseTrialResponse('services',encode(hold))).toEqual(hold);
+  expect(()=>parseTrialResponse('services',encode({...hold,reason:'opaque'}))).toThrow();
+  expect(()=>parseTrialResponse('activate',encode(hold))).toThrow();
+});
+
+test('a ledger readback asks for an independent sample, never a supplied schema or holder list',()=>{
+  const nonce='00000000-0000-4000-8000-000000000009',head='1'.repeat(64),kind='ledger';
+  const data={kind,nonce,head};
+  const bytes=(v:unknown)=>Buffer.from(canonicalJson(v));
+  expect(parseTrialInput('refresh',bytes(data))).toEqual(data);
+  for(const bad of [{...data,schema:15},{...data,holders:[]},{...data,nonce:head}])
+    expect(()=>parseTrialInput('refresh',bytes(bad))).toThrow('invalid-input');
+  const pin={machine:nonce,ref:{from:{run:nonce,action:head,slot:`observe-${nonce.replaceAll('-','')}`},
+    artifact:{name:'ledger.json',sha256:head,bytes:1}}};
+  expect(parseTrialResponse('refresh',bytes({kind,pin}))).toEqual({kind,pin});
+  expect(()=>parseTrialResponse('refresh',bytes({kind,pin,healthy:true}))).toThrow('invalid-input');
 });

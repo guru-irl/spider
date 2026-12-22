@@ -1,3 +1,5 @@
+import {fixtureLaunchAdapter,stoppedLaunch} from './restore-test-support';
+import { piSessionId } from "./deploy-session-fixture";
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -17,9 +19,7 @@ import { finishProvider, restoreBeforePublication, resumeProvider, withRestoreIn
 
 const owner = vi.hoisted(()=>({birth:'writer',stop:''}));
 vi.mock('../../../subagents/src/process-identity',()=>({processStartTime:()=> 'current'}));
-vi.mock('../launcher',()=>({createExactLaunchAdapter:({hc}:{hc:{run(request:object):Promise<unknown>}})=>({
-  launch:()=>hc.run({argv:['pi'],env:{}}),
-})}));
+vi.mock('../launcher',()=>({createExactLaunchAdapter:(args:Parameters<typeof fixtureLaunchAdapter>[0])=>fixtureLaunchAdapter(args)}));
 vi.mock(import('../maintenance'),async original=>{
   const actual=await original();
   return {...actual,async endPause(root:string,run:string) {
@@ -51,8 +51,8 @@ async function fixture(count=0,abort=false) {
   const site:Site={...deployFakes().site,root,agentDir:join(root,'agent'),runDir:join(root,'roam/deploy/runs')};
   const run=randomUUID(),target=site.machine,workerSha256=hash('worker');
   const sessions:Session[]=Array.from({length:count},(_,i)=>({uid:process.getuid!(),boot:'boot',createdAt:1,kind:'resident',launcher:'herdr-pane',
-    core:'core',terminal:`p${i}`,file:join(root,`session${i}.jsonl`),cwd:root,provider:'provider',model:'model',thinking:'high',
-    home:{sessionId:randomUUID(),role:'ordinary',machine:target,epoch:null,owner:{pid:11+i,birth:`old${i}`},build:presenceBuild(fixtureBuild)}}));
+    core:'core',terminal:`p${i}`,file:join(root,`session${i}.jsonl`),cwd:root,provider:'provider',model:'model',thinking:'high',placement:{space:null,tab:null},
+    home:{sessionId:piSessionId(),role:'ordinary',machine:target,epoch:null,owner:{pid:11+i,birth:`old${i}`},build:presenceBuild(fixtureBuild)}}));
   const spec=canonicalJson({version:2,run,hub:randomUUID(),machines:[target],workers:{[target]:workerSha256},settings:{[target]:hash('{}')},
     homes:sessions.map(s=>s.home),build:fixtureBuild});
   const specSha256=hash(spec),input={name:'spec.json',sha256:specSha256,bytes:spec.length};
@@ -151,7 +151,7 @@ async function fixture(count=0,abort=false) {
       jobs:observed(),settledAt:old.intentAt+1,requestedAt:old.intentAt+2,receivedAt:old.intentAt+3,checkedAt:q.intentAt+1})});
     return {q,verdict:await verify(site,q,prior)};
   }
-  function oldRestart() {
+  async function oldRestart() {
     const session=sessions[0],{home,provider,model,thinking,cwd}=session,id=home.sessionId,selection={provider,model,thinking};
     const transcript=[{type:'session',id,version:3,cwd},{type:'model_change',id:'a',parentId:null,provider,modelId:model},
       {type:'thinking_level_change',id:'b',parentId:'a',thinkingLevel:thinking}]
@@ -160,7 +160,8 @@ async function fixture(count=0,abort=false) {
     const pi={path:join(root,'pi'),sha256:hash('pi')};writeFileSync(pi.path,'pi',{mode:0o700,flag:'wx'});
     const census=store(hash('stop'),'act','census-0123456789abcdef.json',{version:1,strictness:plan.strict,unknown:0,unknownSessions:[],unknownWriters:[],
       homes:[{...home,owner:null}],turns:[{session:id,owner:home.owner,state:'stopped',boot:'boot'}],busy:[],details:[],auxiliaries:[],holders:[],tiedBrokers:[],
-      final:[{session:id,leaf:'b',bytes:transcript.length,sha256:hash(transcript)}],writers:{name:'writers.json',sha256:hash('writers'),bytes:2}});
+      final:[{session:id,leaf:'b',bytes:transcript.length,sha256:hash(transcript),
+        ...plan.strict==='migration'?await stoppedLaunch(site,run,session,plan.route.socket,pi.path):{}}],writers:{name:'writers.json',sha256:hash('writers'),bytes:2}});
     const inputs:RestartInputs={version:1,generation:2,sessions:[session],selection,census,pi,core:plan.route,expectedBuild:home.build!,
       settingsSha256:hash('{}'),selectionSha256:restartSelectionSha256(id,selection),strict:plan.strict};
     ports.restart={expectedWorker:()=>workerSha256,verifyCore:async()=>true,verifyHome:async()=>true,modelAvailable:async()=>true,
@@ -187,6 +188,16 @@ test('restricted release and empty finish return complete, independently observe
   expect((await f.observe(finish)).receipt.effectSha256).toBe(done.effectSha256);
   expect(f.effects).toEqual(['pause','definitions','start','keep']);
   expect((await readSavedPause(f.root,f.run)).phase).toBe('restored');
+});
+
+test('pre-write recovery receipts name the reopened admission and its closed pause',async()=>{
+  const f=await fixture(0,true),old=f.ports.abortProof;
+  f.plan.strict='migration';f.plan.release={kind:'trial',publicationIntent:false};
+  f.ports.abortProof=async(site,q)=>{const proof=await old(site,q);return proof && {...proof,kind:'trial'};};
+  await f.runJob(f.resume);const finish=f.finish(),receipt=await f.runJob(finish);
+  const admission=receipt.artifacts.find(a=>a.name==='admission-restored.json');expect(admission).toBeDefined();
+  const data=privateBytes(artifactPath({ ...deployFakes().site,root:f.root,runDir:join(f.root,'roam/deploy/runs') },f.run,finish.action,'act','admission-restored.json'),4096);
+  expect(JSON.parse(data.toString())).toMatchObject({run:f.run,generation:2,mode:'normal',previous:f.plan.closed!.artifact.sha256,journal:f.plan.journal.artifact.sha256});
 });
 
 test('the empty restart opens roster admission only after health, without a launch',async()=>{
@@ -258,6 +269,27 @@ test('owner drift holds before normal admission and keep',async()=>{
   expect(await readAdmission(f.root)).toMatchObject({mode:'roster'});
   expect(f.effects).not.toContain('keep');
 });
+test('finish reports a successor placement mismatch by name',async()=>{
+  const f=await fixture(1);
+  await f.runJob(f.resume);
+  await setAdmission(f.root,f.run,'roster');
+  f.ports.adapters!.checkAdoption=async()=>({ok:false,reason:'placement-mismatch'});
+  await expect(f.runJob(f.finish())).rejects.toThrow('placement-mismatch');
+});
+
+test.each(['returned','thrown'] as const)('a %s changed-core hold keeps its name after successor verification',async kind=>{
+  const f=await fixture(1);await f.runJob(f.resume);await setAdmission(f.root,f.run,'roster');
+  f.ports.adapters!.restoreExternal=async()=>{
+    if(kind==='thrown')throw Error('herdr-core-restarted');
+    return {ok:false,strictness:'compatible',reason:'herdr-core-restarted'};
+  };
+  await expect(f.runJob(f.finish())).rejects.toThrow('herdr-core-restarted');
+  expect(f.effects).toContain('adopt:p0');
+  expect(f.effects).not.toContain('keep');
+  expect(await readAdmission(f.root)).toMatchObject({mode:'normal'});
+  expect((await readSavedPause(f.root,f.run)).phase).toBe('resuming');
+});
+
 test('a warning from keep never becomes a successful finish receipt',async()=>{
   const f=await fixture(); await f.runJob(f.resume);
   f.ports.adapters!.restoreExternal=async()=>({ok:true,strictness:'compatible',warnings:['keep not restored: terminal replaced']});
@@ -295,7 +327,7 @@ for (const denyAt of [2,3,4]) {
     const f=await fixture(1,true);await f.runJob(f.resume);
     const old=f.ports.abortProof; let checks=0;
     f.ports.abortProof=async(s,q)=>++checks===denyAt?null:old(s,q);
-    const q=f.oldRestart();
+    const q=await f.oldRestart();
     await expect(f.runJob(q)).rejects.toThrow();
     expect(checks).toBe(Math.min(3,denyAt));
     expect(f.effects.filter(e=>e==='spawn')).toHaveLength(denyAt===4?1:0);
@@ -369,6 +401,41 @@ test('trial restores the prior pin without authorizing replacements',async()=>{
   };
   await f.runJob(f.resume);await f.runJob(f.finish());
   expect(f.effects).toEqual(['pause','definitions','start','keep']);
+});
+
+test.each(['trial','apply-restore'] as const)('%s protected restart allows a verified busy unchanged owner',async kind=>{
+  const f=await fixture(2,true),prior=f.ports.abortProof;
+  f.plan.strict='migration';f.plan.release={kind,publicationIntent:false};
+  f.ports.abortProof=async(s,q)=>{
+    const proof=await prior(s,q);return proof && {...proof,kind,affected:[f.plan.sessions[0].home.sessionId],unaffected:[f.plan.sessions[1].home]};
+  };
+  await f.runJob(f.resume);await setAdmission(f.root,f.run,'roster');
+  const q=await f.oldRestart(),[stopped,live]=f.plan.sessions;
+  f.ports.restart!.migration=async()=>({restarters:{ok:true,strictness:'migration'},census:{strictness:'migration',valid:true,unknown:0,
+    writers:{name:'writers.json',sha256:hash('writers'),bytes:2},homes:[{...stopped.home,owner:null},live.home],
+    turns:[{session:stopped.home.sessionId,state:'stopped',ageMs:null,seq:null,since:null,renewedAt:null,observedAt:100,boot:stopped.boot,owner:stopped.home.owner!},
+      {session:live.home.sessionId,state:'busy',ageMs:1,seq:1,since:99,renewedAt:100,observedAt:100,boot:live.boot,owner:live.home.owner!}],
+    busy:[{session:live.home.sessionId,kind:'turn',ageMs:1}]}});
+  await expect(f.runJob(q)).rejects.toThrow('restart-unbound-unknown');
+  expect(f.effects.filter(effect=>effect==='spawn')).toHaveLength(1);
+  await expect(f.runJob(q)).rejects.toThrow();
+  expect(f.effects.filter(effect=>effect==='spawn')).toHaveLength(1);
+});
+
+test.each(['trial','apply-restore'] as const)('%s protected restart holds on an unknown writer',async kind=>{
+  const f=await fixture(2,true),prior=f.ports.abortProof;
+  f.plan.strict='migration';f.plan.release={kind,publicationIntent:false};
+  f.ports.abortProof=async(s,q)=>{
+    const proof=await prior(s,q);return proof && {...proof,kind,affected:[f.plan.sessions[0].home.sessionId],unaffected:[f.plan.sessions[1].home]};
+  };
+  await f.runJob(f.resume);await setAdmission(f.root,f.run,'roster');
+  const q=await f.oldRestart(),[stopped,live]=f.plan.sessions;
+  f.ports.restart!.migration=async()=>({restarters:{ok:true,strictness:'migration'},census:{strictness:'migration',valid:true,unknown:1,
+    writers:{name:'writers.json',sha256:hash('writers'),bytes:2},homes:[{...stopped.home,owner:null},live.home],
+    turns:[{session:stopped.home.sessionId,state:'stopped',ageMs:null,seq:null,since:null,renewedAt:null,observedAt:100,boot:stopped.boot,owner:stopped.home.owner!},
+      {session:live.home.sessionId,state:'busy',ageMs:1,seq:1,since:99,renewedAt:100,observedAt:100,boot:live.boot,owner:live.home.owner!}],busy:[]}});
+  await expect(f.runJob(q)).rejects.toThrow(stopped.home.sessionId);
+  expect(f.effects).not.toContain('spawn');
 });
 
 test('a finish interrupted during adoption stays restricted and cannot continue there',async()=>{

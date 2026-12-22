@@ -1,3 +1,6 @@
+import { piSessionId } from "./deploy-session-fixture";
+import { helperPins } from "./deploy-helper-fixture";
+import { inertNotice } from "../deploy-legacy-shim";
 import * as launch from "../preflight-launch";
 import * as manager from "../maintenance-jobs";
 import * as launchd from "../launchd";
@@ -170,7 +173,7 @@ test("the private status snapshot retains busy ages, and newer checks cannot be 
   const {run,proofs} = cohort();
   run.directory = mkdtempSync(join(realpathSync(tmpdir()),"site-checks-"));
   onTestFinished(()=>rmSync(run.directory,{recursive:true,force:true}));
-  const row = {...proofs.get(machines[1])!,busy:[{session:id,kind:"turn" as const,ageMs:321}]};
+  const row = {...proofs.get(machines[1])!,busy:[{session:piSessionId(),kind:"turn" as const,ageMs:321}]};
   recordReadiness(run,row);
   expect(()=>recordReadiness(run,{...row,busy:[]})).toThrow();
   const file = join(run.directory,"checks",String(run.revision),row.machine,`${now}.json`);
@@ -255,7 +258,7 @@ function stageFixture() {
   });
   vi.spyOn(roster,"captureRoster").mockImplementation(async (_site,_external,_from,at)=>{
     save(artifactPath(site,at.run,at.action,at.slot,writers.name),"writers");
-    return {sessions:[],jobs:[job],external,writers,turns:[],busy:[{session:id,kind:"turn",ageMs:345}],strictness:"compatible"};
+    return {sessions:[],jobs:[job],external,writers,turns:[],busy:[{session:piSessionId(),kind:"turn",ageMs:345}],strictness:"compatible"};
   });
   save(path("act","started.json"),canonicalJson({pid:process.pid,birth:"fixture"}));
   const launchProbe = vi.spyOn(launch,"probeLaunch").mockImplementation(async input=>{
@@ -326,7 +329,7 @@ test("a full publish volume stops the box before the first byte of transfer",asy
 
 test("a missing session in a fresh peer census still holds the entire first pause",async()=>{
   const f = cohort();
-  f.run.spec.homes = [{sessionId:id,machine:machines[7],role:"ordinary",epoch:2,owner:{pid:10,birth:"a"},build:"old"}];
+  f.run.spec.homes = [{sessionId:piSessionId(),machine:machines[7],role:"ordinary",epoch:2,owner:{pid:10,birth:"a"},build:"old"}];
   expect(await f.plan()).toEqual([]);
 });
 test("one site's expired stage cannot block another site's drain after pause",async()=>{
@@ -369,4 +372,23 @@ test("an unavailable service Node remains a specific refusal before pause",async
     {...f.proofs.get(machine)!,compatible:false,reason:"node-unavailable"} : f.proofs.get(machine));
   expect(p.compatibility).toEqual({ok:false,reason:"node-unavailable"});
   expect(p.sites.size).toBe(0);
+});
+
+test("a migration loader capability admits pause, never a stop or a compatible action",async()=>{
+  const {run,proofs}=cohort(),base=run.spec;
+  const rows=async(machine:string)=>{
+    const {inhibited,routerHandoff,reloadDrain,...row}=proofs.get(machine)!;
+    return {...row,loaderCapability:hash(inertNotice(id).toString())};
+  };
+  const collect=()=>collectPreconditions(run,now,rows);
+  expect((await collect()).sites.size).toBe(0);
+  run.spec={...base,version:3,cutPin:{attempt:id,sha256:digest,bytes:1},generations:Object.fromEntries(machines.map(m=>[m,2])),
+    cut:{id:"ledger-v15",mode:"trial",attempt:id,approval:digest,scope:digest,release:digest,old:base.workers,helper:helperPins(machines,digest),
+      helperManifestSha256:digest,policy:digest,window:{start:0,end:now+100},environment:"isolated"}};
+  expect((await collect()).sites.size).toBe(8);
+  const wrong=await collectPreconditions(run,now,async machine=>({...await rows(machine),loaderCapability:hash("another run")}));
+  expect(wrong.sites.size).toBe(0);
+  const target=run.targets[0],intent={step:"pause" as const,target:target.target,action:digest};
+  run.targets=run.targets.map(t=>t!==target?t:{...t,next:"stop",history:[...t.history,{intent,ordinal:2,nonce:id,revision:3,intentAt:now-2,resultAt:now-1,result:{...intent,kind:"success",digest}}]});
+  expect((await collect()).sites.has(target.target)).toBe(false);
 });

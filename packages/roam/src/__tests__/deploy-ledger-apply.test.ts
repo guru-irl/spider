@@ -1,3 +1,4 @@
+import {helperPins} from './deploy-helper-fixture';
 import { closeSync, fsyncSync, mkdtempSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -84,7 +85,7 @@ function fixture(record?:ReturnType<typeof durableRecord>,pathMode:"legacy"|"abs
     }
   }
   const d:Driver = {run:base,sites,cut:{id:"ledger-v15",mode:"apply",attempt:run,approval:sha,scope:sha,release:sha,
-    old:{[hub]:sha,[box]:sha},helper:sha,policy:sha,window:{start:1000,end:2000},environment:"isolated"},
+    old:{[hub]:sha,[box]:sha},helperManifestSha256:'a'.repeat(64),helper:helperPins([hub,box],sha),policy:sha,window:{start:1000,end:2000},environment:"isolated"},
     async check(){ if (flags.stale) throw Error("stage"); },
     async read(){ return bytes; },async transfer(from,to,a){ copies.push(`${from}:${to}`); return a; },
     async effect(_,verb,input){
@@ -146,6 +147,16 @@ test("applies path-based units without conflating equal paths on different machi
   const shared = fixture(undefined,"shared");
   await shared.start();
   expect(shared.converted).toEqual(["/synthetic/shared","/synthetic/other","/synthetic/shared"]);
+});
+
+test('a home with no later consumer still supplies the committed result for readiness',async()=>{
+  const f=fixture();
+  f.p.repeatLedger=async()=>({plan,units:[
+    {id:'base',machine:box,pass:'base',files:['home','other'],requires:[],proofs:[],exports:[f.homeKey]},
+    {id:'repo',machine:hub,pass:'repo',files:['repo'],requires:[],proofs:[],exports:[]},
+  ]});
+  await f.start();
+  expect(f.effects.filter(v=>v.startsWith('db:export'))).toEqual(['db:export:base']);
 });
 
 test("ordered predecessor IDs use their independently verified home proof",async()=>{
@@ -349,6 +360,13 @@ test("a completed repo with a pending home cannot be treated as resumable",async
   f.converted.push("repo"); f.flags.crash="";
   await expect(f.start()).rejects.toThrow("ledger-forward-only");
   expect(f.effects).toEqual([]);
+});
+
+test("a missing containment response remains an explicit forward-only hold",async()=>{
+  const f=fixture();f.flags.crash="after";
+  f.p.contain=async()=>{throw Error("transport detail");};
+  await expect(f.start()).rejects.toMatchObject({message:"ledger-forward-only",reason:"ledger-containment-unverified"});
+  expect(f.reopen()).not.toBeNull();
 });
 
 test("a lost export reply cannot replay the home conversion",async()=>{

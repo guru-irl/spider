@@ -1,3 +1,4 @@
+import { piSessionId } from "./deploy-session-fixture";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -19,7 +20,7 @@ function fixture() {
   const root = mkdtempSync(join(tmpdir(), "adoption-"));
   onTestFinished(() => { source.observe.mockReset(); source.bound.mockReset(); rmSync(root, { recursive: true, force: true }); });
   const site = { ...deployFakes().site, root, agentDir: root, runDir: join(root, "runs") };
-  const sessionId = "00000000-0000-4000-8000-000000000001", file = join(root, "session.jsonl");
+  const sessionId = piSessionId(1), file = join(root, "session.jsonl");
   const lines = [
     {type:"session",version:3,id:sessionId,timestamp:"2026-01-01T00:00:00.000Z",cwd:root},
     {type:"model_change",id:"a",parentId:null,timestamp:"2026-01-01T00:00:01.000Z",provider:"fixture",modelId:"router"},
@@ -29,13 +30,13 @@ function fixture() {
   writeFileSync(file, lines.map(line => JSON.stringify(line)).join("\n") + "\n", { mode: 0o600 });
   const uid = process.getuid!(), build = "abcdef0@2026-01-01T00:00:03.000Z v1.0.0";
   const home = {sessionId,machine:site.machine,epoch:1,owner:{pid:11,birth:"old-birth"},role:"ordinary" as const,build:"abcdef0@2026-01-01T00:00:00.000Z v1.0.0"};
-  const row:Session = {home,kind:"managed",launcher:"herdr-pane",uid,createdAt:100,boot:"boot",core:"core",terminal:"old",cwd:root,file,provider:"fixture",model:"router",thinking:"high"};
+  const row:Session = {home,kind:"managed",launcher:"herdr-pane",uid,createdAt:100,boot:"boot",core:"core",terminal:"old",cwd:root,file,provider:"fixture",model:"router",thinking:"high",placement:{space:null,tab:null}};
   const liveHome = {...home,owner:{pid:11,birth:"new-birth"},build};
   const live = {
     presence:{version:1,sessionId,pid:11,startIdentity:"new-birth",sessionFile:file,sessionName:null,kind:"top-level",hcAddress:"core:new",mode:"tui",extensionArguments:[],build:{sha:"abcdef0",builtAt:"2026-01-01T00:00:03.000Z",version:"1.0.0",dirty:false},selection:{provider:"fixture",model:"router",thinking:"high"}},
     lock:{identity:{pid:11,startIdentity:"new-birth"},bootId:"boot",pendingOperationId:null,pendingFile:null,pendingCoreId:null,operationId:null},
     process:{kind:"live",pid:11,birth:"new-birth",uid,pi:true,executable:"/fixture/node"},
-    terminal:{id:"new",address:"core:new",core:"core",createdAt:101,pid:11,birth:"new-birth",cwd:root,members:[]},home:liveHome,
+    terminal:{id:"new",address:"core:new",core:"core",createdAt:101,pid:11,birth:"new-birth",cwd:root,placement:{space:null as string|null,tab:null as string|null},members:[]},home:liveHome,
   };
   mkdirSync(join(root,"intercom"),{mode:0o700});
   writeFileSync(join(root,"intercom","broker-build.json"),JSON.stringify({version:1,pid:51,birth:"new-broker",boot:"boot",sha256:"a".repeat(64)}),{mode:0o600});
@@ -168,7 +169,7 @@ function adoptionFixture() {
 }
 
 function addSecond(f:ReturnType<typeof adoptionFixture>, live:boolean) {
-  const sessionId = "00000000-0000-4000-8000-000000000009", action = "e".repeat(64), row = structuredClone(f.row);
+  const sessionId = piSessionId(9), action = "e".repeat(64), row = structuredClone(f.row);
   row.home = {...row.home,sessionId,owner:{pid:22,birth:"other-old"}}; row.terminal = "other-old-terminal"; row.file = join(f.site.root,"other.jsonl");
   writeFileSync(row.file,readFileSync(f.row.file,"utf8").replaceAll(f.row.home.sessionId,sessionId),{mode:0o600});
   f.snapshot.absent.push({pid:22,birth:"other-old"});
@@ -288,7 +289,7 @@ test("the controller cannot adopt before the other saved sessions", async () => 
   const f = adoptionFixture(), hub = {...f.site,role:"hub" as const};
   f.row.home.role = "controller";
   const other = structuredClone(f.row);
-  other.home = {...other.home,sessionId:"00000000-0000-4000-8000-000000000009",owner:{pid:12,birth:"other-old"},role:"ordinary"};
+  other.home = {...other.home,sessionId:piSessionId(9),owner:{pid:12,birth:"other-old"},role:"ordinary"};
   f.snapshot.absent.push({pid:12,birth:"other-old"});
   const bytes = Buffer.from(canonicalJson({sessions:[f.row,other],jobs:[],external:{name:"external.json",sha256:"d".repeat(64),bytes:0},writers:f.writers.artifact,busy:[]}));
   const ref = f.roster;
@@ -339,7 +340,7 @@ test("adoption act returns its census result artifact", async () => {
 test("compatible adoption records an unknown non-roster process without blocking", async () => {
   const f = adoptionFixture();
   f.snapshot.unknown = 1; f.snapshot.unknownWriters.push({kind:"inventory-incomplete"});
-  const extra = structuredClone(f.live); extra.presence.sessionId = "00000000-0000-4000-8000-000000000009";
+  const extra = structuredClone(f.live); extra.presence.sessionId = piSessionId(9);
   extra.presence.pid = 44; extra.presence.startIdentity = "unrelated-birth"; extra.process.pid = 44; extra.process.birth = "unrelated-birth";
   f.snapshot.rows.push(extra);
   const result = await f.observe();
@@ -350,6 +351,27 @@ test("compatible adoption records an unknown non-roster process without blocking
   expect(evidence).toMatchObject({strictness:"compatible",census:"compatible",unknown:2});
   expect(evidence.unknownWriters).toContainEqual({kind:"inventory-incomplete"});
   expect(evidence.extraOwners).toContainEqual({session:extra.presence.sessionId,pid:extra.presence.pid,birth:extra.presence.startIdentity});
+});
+
+test("adoption reports a placement mismatch in either census sample", async () => {
+  const f = adoptionFixture();
+  Object.assign(f.row,{placement:{space:'space-1',tab:'tab-2'}});
+  Object.assign(f.live.terminal,{placement:{space:'space-1',tab:'tab-2'}});
+  const bytes = Buffer.from(canonicalJson({sessions:[f.row],jobs:[],external:{name:'external.json',sha256:'d'.repeat(64),bytes:0},writers:f.writers.artifact,busy:[]}));
+  replace(artifactPath(f.site,f.roster.from.run,f.roster.from.action,f.roster.from.slot,f.roster.artifact.name),bytes);
+  f.roster.artifact.bytes = bytes.length; f.roster.artifact.sha256 = createHash('sha256').update(bytes).digest('hex');
+  await expect(f.observe()).resolves.toBeDefined();
+  Object.assign(f.live.terminal,{placement:{space:'space-1',tab:null}});
+  await expect(f.observe()).rejects.toThrow('placement-mismatch');
+  Object.assign(f.live.terminal,{placement:{space:'space-1',tab:'tab-2'}});
+  let calls = 0;
+  f.ports.census = async () => {
+    calls++;
+    const sample = structuredClone(f.snapshot);
+    if (calls === 2) Object.assign(sample.rows[0].terminal,{placement:{space:'space-1',tab:'wrong'}});
+    return sample as unknown as import('../deploy-processes').ProcessSnapshot;
+  };
+  await expect(f.observe()).rejects.toThrow('placement-mismatch');
 });
 
 test("adoption rejects two live owners for a saved session", async () => {
@@ -429,6 +451,29 @@ test.each([
   expect(await checkAdoption(site,row,build,restart)).toEqual({ok:false,reason:"owner-drift"});
 });
 
+test("adoption refuses a legacy record with no captured placement evidence", async () => {
+  const {site,row,build,restart} = fixture();
+  const {placement:_,...legacy} = row;
+  expect(await checkAdoption(site,legacy,build,restart)).toEqual({ok:false,reason:'placement-unverified'});
+});
+
+test("adoption requires the saved space and tab labels on the successor", async () => {
+  const {site,row,build,live,restart} = fixture();
+  const placed = {...row,placement:{space:'space-1',tab:'tab-2'}};
+  Object.assign(live.terminal,{placement:{space:'space-1',tab:'tab-2'}});
+  expect(await checkAdoption(site,placed,build,restart)).toEqual({ok:true});
+  Object.assign(live.terminal,{placement:{space:'space-1',tab:null}});
+  expect(await checkAdoption(site,placed,build,restart)).toEqual({ok:false,reason:'placement-mismatch'});
+  Object.assign(live.terminal,{placement:{space:'space-1',tab:'tab-3'}});
+  expect(await checkAdoption(site,placed,build,restart)).toEqual({ok:false,reason:'placement-mismatch'});
+});
+
+test("adoption accepts an originally unplaced session", async () => {
+  const {site,row,build,live,restart} = fixture();
+  Object.assign(live.terminal,{placement:{space:null,tab:null}});
+  expect(await checkAdoption(site,{...row,placement:{space:null,tab:null}},build,restart)).toEqual({ok:true});
+});
+
 test("a successor in a different working directory cannot be adopted", async () => {
   const {site,row,build,live,restart} = fixture();
   live.terminal.cwd = "/different";
@@ -469,4 +514,14 @@ test("same commit is not the same build, even with a reused PID", async () => {
   expect(await checkAdoption(site,row,build,restart)).toEqual({ok:true});
   live.presence.build.builtAt = "2026-01-01T00:00:00.000Z";
   expect(await checkAdoption(site,row,build,restart)).toEqual({ok:false,reason:"build-mismatch"});
+});
+
+test('a v15 receipt cannot stand in for duplicate v14 listeners during adoption',async()=>{
+  const {site,row,build,restart,snapshot}=fixture();
+  const {brokerSha256:_,...rest}=restart;
+  const legacy={...rest,legacyBroker:{packageDir:site.root,treeSha256:'a'.repeat(64),after:1}};
+  snapshot.auxiliaries.push({...snapshot.auxiliaries[0],pid:52});
+  expect(await checkAdoption(site,row,build,legacy,'final')).toEqual({ok:false,reason:'v14-broker-duplicate'});
+  snapshot.auxiliaries.pop();
+  expect(await checkAdoption(site,row,build,restart,'final')).toEqual({ok:true});
 });

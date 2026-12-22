@@ -8,7 +8,7 @@ import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { captureBuildId, formatBuildId } from "./scripts/build-id.mjs";
+import { captureBuildId, formatBuildId, pruneOrphanChunksPlugin } from "./scripts/build-id.mjs";
 import MagicString from "magic-string";
 
 const version = process.env.SPIDER_RELEASE_VERSION ?? JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8")).version;
@@ -65,7 +65,7 @@ const isExternal = (id) =>
 
 export default defineConfig({
   define: { __SPIDER_BUILD__: "__SPIDER_BUILD_ID_PLACEHOLDER__", 'import.meta.spiderHerdrRuntimeEntry': 'false', 'import.meta.spiderPaneEndpointEntry': 'false', 'import.meta.spiderIntercomBrokerRelative': JSON.stringify('./intercom/broker.mjs') },
-  plugins: [buildIdPlugin(), ...(maps?.archiveMaps() ?? [])],
+  plugins: [buildIdPlugin(), pruneOrphanChunksPlugin(), ...(maps?.archiveMaps() ?? [])],
   // SSR build: bundle every dep EXCEPT our explicit externals, using node conditions.
   ssr: {
     target: "node",

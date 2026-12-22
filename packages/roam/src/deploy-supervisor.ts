@@ -1,3 +1,7 @@
+import { isSessionId } from "./session-id";
+import { userDataDirectory, userDataFile } from "./user-data-integrity";
+import {loadTerminalLaunch,terminalReplay,spentReceipt,verifySpentReceipt,validReplay,type ReplayRequest,type SpentReceipt} from './deploy-terminal-record';
+import {terminalSource} from './deploy-terminal-source';
 import { trustedDirectory } from "./trusted-directory";
 import { isThinkingLevel } from "@spider/db-core/thinking";
 import type { RestartSelection, RestartReference, RestartInputs } from "./deploy-restart-types";
@@ -10,12 +14,16 @@ import { createConnection } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import type { PiSpawnRequest } from '@spider/herdr/sessions/launcher';
+import type { HcClient, TerminalAddress } from '@spider/herdr';
+import { createHcClient } from '@spider/herdr/client/hc';
+import { localHerdrConnection } from './relocate/local';
 import { exactLaunchArgv } from '@spider/herdr/sessions/launch-limits';
 import { launchHandoffPath } from '@spider/herdr/sessions/launch-handoff';
 import { artifactPath, canonicalJson, encodeRequest, parseRequest, parseSession, strictFleetJson, type Artifact, type Check, type Roster, type Request, type Session, type Site } from './deploy-wire';
 import { restartScope, type AbortAuthorizer } from './deploy-continue';
+import { requireRecoveryCensus } from './deploy-recovery-roster';
 import { privateBytes, publishEvidence } from './fleet-observe';
-import { findBoundLaunch, grantLaunch, publishLaunchFile, readAdmission, withDeploySpawn } from './deploy-admission';
+import { findBoundLaunch, grantLaunch, publishLaunchFile, publishDeployHandoff, readAdmission, withDeploySpawn } from './deploy-admission';
 import { createExactLaunchAdapter } from './launcher';
 import { requireMigrationQuiet, type CensusResult } from './deploy-roster';
 import { requireMigrationRestarters, type RestarterCheck } from './deploy-inhibit';
@@ -26,10 +34,10 @@ import { readSelection } from './deploy-roster';
 import { inspectSessionSync } from './session-file';
 
 /** A lost reply is ambiguous; this function never retries a terminal start. */
-export async function deployCoreRun(pin: { socket:string; coreId:string }, request:PiSpawnRequest): Promise<{terminal:string}> {
+export async function deployCoreRun(pin: { socket:string; coreId:string }, request:ReplayRequest): Promise<{terminal:string}> {
   const {socket,coreId} = pin, terminal = request.terminal, file = request.env.SPIDER_DEPLOY_LAUNCH_FILE;
   if (!isAbsolute(socket) || resolve(socket) !== socket || realpathSync(socket) !== socket || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$/.test(coreId) ||
-      !terminal || !terminal.background || !terminal.noNotify || !terminal.outliveParent || terminal.parent !== null ||
+      request.replay && (typeof request.keep!=='boolean' || !request.epoch) || !terminal || !terminal.background || !terminal.noNotify || !terminal.outliveParent || terminal.parent !== null ||
       !file || !isAbsolute(file) || resolve(file) !== file || !isAbsolute(request.cwd) || resolve(request.cwd) !== request.cwd ||
       !request.argv.length || request.argv.some(arg => typeof arg !== 'string' || /[\u0000-\u001f\u007f]/.test(arg))) throw Error('launch-unverified');
   const parent = lstatSync(dirname(socket)), before = lstatSync(socket);
@@ -73,11 +81,27 @@ export async function deployCoreRun(pin: { socket:string; coreId:string }, reque
           if (!reply || reply.jsonrpc !== '2.0' || reply.id !== stage+1 || Object.hasOwn(reply,'error') || !Object.hasOwn(reply,'result')) return finish(Error('launch-pending'));
           if (stage === 0) {
             const hello = reply.result as {generation?:unknown;framed?:unknown;core?:{id?:unknown};methods?:unknown};
+            if (request.replay && hello?.core?.id!==coreId) return finish(Error('herdr-core-restarted'));
             if (!hello || hello.generation !== 1 || hello.framed !== false || hello.core?.id !== coreId || !Array.isArray(hello.methods) ||
                 !hello.methods.includes('terminal.run') || !sameSocket() || !checkFile()) return finish(Error('launch-pending'));
-            stage = 1;
-            connection.write(JSON.stringify({jsonrpc:'2.0',id:2,method:'terminal.run',params:{argv:request.argv,cwd:request.cwd,
-              env:{SPIDER_DEPLOY_LAUNCH_FILE:file},labels:terminal.labels,no_parent:true,no_notify:true,outlive_parent:true,keep:false}}) + '\n');
+            if(request.replay){
+              if(!hello.methods.includes('server.status'))return finish(Error('core-epoch-unavailable'));
+              stage=1;
+              connection.write(JSON.stringify({jsonrpc:'2.0',id:2,method:'server.status',params:{}})+'\n');
+              continue;
+            }
+          }
+          if(stage===(request.replay?1:0)){
+            // Check the process serving this very connection, after hello and
+            // immediately before dispatch. A socket path or core ID can survive a restart.
+            if(request.replay){
+              const status=reply.result as {core?:{id?:unknown};pid?:number},epoch=request.epoch;
+              if(!epoch || status?.core?.id!==coreId || status.pid!==epoch.pid || processStartTime(epoch.pid)!==epoch.birth ||
+                  !sameSocket() || !checkFile())return finish(Error('herdr-core-restarted'));
+            }
+            stage++;
+            connection.write(JSON.stringify({jsonrpc:'2.0',id:stage+1,method:'terminal.run',params:{argv:request.argv,cwd:request.cwd,
+              env:request.replay?request.env:{SPIDER_DEPLOY_LAUNCH_FILE:file},labels:terminal.labels,no_parent:true,no_notify:true,outlive_parent:true,keep:request.replay?request.keep:false}}) + '\n');
           } else {
             const address = (reply.result as {address?:unknown})?.address;
             if (!sameSocket() || typeof address !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(address)) return finish(Error('launch-pending'));
@@ -123,7 +147,7 @@ export function parseRestartInputs(value:unknown):RestartInputs {
   return structuredClone({...value,sessions}) as RestartInputs;
 }
 
-export type RestartPin = {session:string;leaf:string;bytes:number;sha256:string};
+export type RestartPin = {session:string;leaf:string;bytes:number;sha256:string;launchSha256?:string};
 export function verifyRestartPin(input:Session, pin:RestartPin, selection:RestartSelection):void {
   const session = parseSession(input);
   if (!validSelection(selection) || pin.session !== session.home.sessionId || typeof pin.leaf !== 'string' || !pin.leaf ||
@@ -131,7 +155,7 @@ export function verifyRestartPin(input:Session, pin:RestartPin, selection:Restar
       session.provider !== selection.provider || session.model !== selection.model || session.thinking !== selection.thinking ||
       realpathSync(session.cwd) !== session.cwd || realpathSync(session.file) !== session.file) throw Error('restart-drift');
   const st = lstatSync(session.file);
-  if (!st.isFile() || st.isSymbolicLink() || st.nlink !== 1 || st.uid !== session.uid || (st.mode & 0o7777) !== 0o600) throw Error('restart-drift');
+  if (!userDataFile(st) || st.uid !== session.uid || !userDataDirectory(lstatSync(dirname(session.file)))) throw Error('restart-drift');
   const first = inspectSessionSync(session.file, session.home.sessionId), actual = readSelection(session.file,selection);
   const last = inspectSessionSync(session.file, session.home.sessionId);
   if (first.leaf !== pin.leaf || first.size !== pin.bytes || first.sha256 !== pin.sha256 || first.cwd !== session.cwd ||
@@ -139,7 +163,7 @@ export function verifyRestartPin(input:Session, pin:RestartPin, selection:Restar
       actual.provider !== selection.provider || actual.model !== selection.model || actual.thinking !== selection.thinking) throw Error('restart-drift');
 }
 
-export function readRestartCensus(site:Site, ref:RestartReference, saved:readonly Session[], strict:'compatible'|'migration'):RestartPin[] {
+export function readRestartCensus(site:Site, ref:RestartReference, saved:readonly Session[], strict:'compatible'|'migration',target?:string):RestartPin[] {
   if (!validReference(ref) || !/^census-[0-9a-f]{16}\.json$/.test(ref.artifact.name)) throw Error('restart-census-invalid');
   const bytes = privateBytes(artifactPath(site,ref.from.run,ref.from.action,ref.from.slot,ref.artifact.name),1048576);
   if (bytes.length !== ref.artifact.bytes || createHash('sha256').update(bytes).digest('hex') !== ref.artifact.sha256) throw Error('restart-census-invalid');
@@ -147,9 +171,11 @@ export function readRestartCensus(site:Site, ref:RestartReference, saved:readonl
   if (!shape(census,['version','strictness','unknown','unknownSessions','unknownWriters','homes','turns','busy','details','auxiliaries','holders','tiedBrokers','final','writers']) ||
       census.version !== 1 || census.strictness !== strict || !Number.isSafeInteger(census.unknown) || (census.unknown as number) < 0 ||
       !Array.isArray(census.homes) || !Array.isArray(census.turns) || !Array.isArray(census.busy) || !Array.isArray(census.tiedBrokers) || census.tiedBrokers.length ||
-      !Array.isArray(census.final) || census.homes.length !== saved.length || census.final.length !== saved.length || census.turns.length !== saved.length ||
-      strict === 'migration' && (census.unknown !== 0 || census.busy.length !== 0)) throw Error('restart-census-invalid');
-  const sessions = saved.map(parseSession), pins:RestartPin[] = [];
+      !Array.isArray(census.final) || strict === 'migration' && (census.unknown !== 0 || census.busy.length !== 0)) throw Error('restart-census-invalid');
+  const all=saved.map(parseSession), scoped=target && census.homes.length===1 ? all.filter(s=>s.home.sessionId===target) : all;
+  if ((target && !all.some(s=>s.home.sessionId===target)) || census.homes.length!==scoped.length ||
+      census.final.length!==scoped.length || census.turns.length!==scoped.length) throw Error('restart-census-invalid');
+  const sessions = scoped, pins:RestartPin[] = [];
   if (new Set(sessions.map(s => s.home.sessionId)).size !== sessions.length) throw Error('restart-census-invalid');
   for (const session of sessions) {
     if (session.home.machine !== site.machine) throw Error('restart-census-invalid');
@@ -159,7 +185,8 @@ export function readRestartCensus(site:Site, ref:RestartReference, saved:readonl
     if (homes.length !== 1 || !isDeepStrictEqual(homes[0],{...session.home,owner:null}) || turns.length !== 1 || matches.length !== 1) throw Error('restart-census-invalid');
     const turn = turns[0] as Record<string,unknown>, pin = matches[0];
     if (turn.state !== 'stopped' || turn.boot !== session.boot || !isDeepStrictEqual(turn.owner,session.home.owner) ||
-        !shape(pin,['session','leaf','bytes','sha256']) || pin.session !== session.home.sessionId || typeof pin.leaf !== 'string' || !pin.leaf ||
+        !shape(pin,strict==='migration'?['session','leaf','bytes','sha256','launchSha256']:['session','leaf','bytes','sha256']) ||
+        strict==='migration' && (typeof pin.launchSha256!=='string' || !digest.test(pin.launchSha256)) || pin.session !== session.home.sessionId || typeof pin.leaf !== 'string' || !pin.leaf ||
         !Number.isSafeInteger(pin.bytes) || (pin.bytes as number) <= 0 || typeof pin.sha256 !== 'string' || !digest.test(pin.sha256)) throw Error('restart-census-invalid');
     pins.push(pin as RestartPin);
   }
@@ -200,14 +227,16 @@ export type RestartPorts = {
   expectedWorker(site:Site,q:Request):string;
   verifyCore(site:Site,q:Request,core:RestartInputs['core']):Promise<boolean>;
   verifyHome(site:Site,session:Session):Promise<boolean>;
-  modelAvailable(site:Site,selection:RestartSelection):Promise<boolean>;
+  modelAvailable(site:Site,selection:RestartSelection,pi:RestartInputs['pi']):Promise<boolean>;
   snapshot(site:Site,sessions:readonly Session[]):Promise<ProcessSnapshot>;
-  exact(site:Site,inputs:RestartInputs):Promise<Parameters<typeof createExactLaunchAdapter>[0]>;
+  exact(site:Site,inputs:RestartInputs,q:Request):Promise<Parameters<typeof createExactLaunchAdapter>[0] & {dispose?():Promise<void>}>;
+  replayInfo?(site:Site,core:RestartInputs['core'],terminal:string):Promise<unknown>;
   terminalInfo(site:Site,core:RestartInputs['core'],terminal:string):Promise<RestartTerminal>;
+  setLabels?(site:Site,core:RestartInputs['core'],terminal:string,labels:Readonly<Record<string,string|null>>,session:string,action:string):Promise<void>;
   /** Return absent only after independently proving no labelled terminal or successor process. */
   observeUnbound(site:Site,q:Request,session:Session,core:RestartInputs['core']):Promise<'absent'|'present'|'unknown'>;
   terminalRun?(core:RestartInputs['core'],request:PiSpawnRequest):Promise<{terminal:string}>;
-  migration?(site:Site,q:Request):Promise<{census:CensusResult;restarters:RestarterCheck}>;
+  migration?(site:Site,q:Request,preparing?:boolean):Promise<{census:CensusResult;legacyTree?:import('./deploy-site-physical').VerifiedLegacyTree;restarters:RestarterCheck}>;
   clock:{now():number;wait(ms:number):Promise<void>};
 };
 export type AbortAuthorizationPorts = {
@@ -215,7 +244,7 @@ export type AbortAuthorizationPorts = {
 };
 export type RestartResult = {owner:RestartedOwner;homes:Home[];terminalMap:Record<string,string>;artifacts:Artifact[]};
 export function restartSelectionSha256(session:string,selection:RestartSelection):string {
-  if (!uuid.test(session) || !validSelection(selection)) throw Error('restart-input-invalid');
+  if (!isSessionId(session) || !validSelection(selection)) throw Error('restart-input-invalid');
   return createHash('sha256').update(canonicalJson({session,...selection})).digest('hex');
 }
 function verifyPi(input:RestartInputs['pi']):void {
@@ -296,6 +325,46 @@ function verifyTerminal(info:RestartTerminal,site:Site,session:Session,owner:Res
       info.session !== session.home.sessionId || info.operation !== q.action) throw Error('restart-unverified');
   verifyRestartArgv(site,session,q,info.argv,pi);
 }
+async function launchReadback(ports:RestartPorts,site:Site,q:Request,inputs:RestartInputs,session:Session,owner:RestartedOwner,pin:RestartPin):
+    Promise<{argv:readonly string[];evidence:{argv:readonly string[]}|{replay:SpentReceipt}}> {
+  if(pin.launchSha256){
+    const launch=loadTerminalLaunch(site,q.run,pin.launchSha256,session.home.sessionId,inputs.pi.path);
+    const raw=await (ports.replayInfo?ports.replayInfo(site,inputs.core,owner.terminal):terminalSource(site,inputs.core).get(owner.terminal));
+    const replay=spentReceipt(site,q.run,q.action,launch,raw);
+    const intent=privateBytes(artifactPath(site,q.run,q.action,'act','replay-intent.json'),16384);
+    if(replay.address!==owner.terminal || (raw as {pid:number}).pid!==owner.pid ||
+      !intent.equals(Buffer.from(canonicalJson({launchSha256:pin.launchSha256,added:replay.added}))))throw Error('restart-unverified');
+    return {argv:launch.record.argv,evidence:{replay}};
+  }
+  const terminal=await ports.terminalInfo(site,inputs.core,owner.terminal);
+  verifyTerminal(terminal,site,session,owner,q,inputs.pi.path);
+  return {argv:terminal.argv,evidence:{argv:terminal.argv}};
+}
+export async function setVerifiedPlacementLabels(client:Pick<HcClient,'identity'|'get'|'setLabels'>,core:RestartInputs['core'],terminal:string,session:string,action:string,labels:Readonly<Record<string,string|null>>):Promise<void> {
+  const verifyCore = async () => {
+    const identity = await client.identity();
+    if (identity.coreId !== core.coreId || identity.socket !== core.socket) throw Error('restart-unverified');
+  };
+  const address = terminal as TerminalAddress;
+  const verifyTerminal = async () => {
+    const current = await client.get(address);
+    if (current.address !== address || current.state !== 'live' || current.labels['spider.session'] !== session || current.labels['spider.roam.operation'] !== action) throw Error('restart-unverified');
+    return current;
+  };
+  await verifyCore();
+  const before = await verifyTerminal();
+  if (Object.entries(labels).some(([key,value]) => before.labels[key] !== undefined && before.labels[key] !== value)) throw Error('placement-mismatch');
+  await client.setLabels(address,labels);
+  await verifyCore();
+  const after = await verifyTerminal();
+  if (Object.entries(labels).some(([key,value]) => (after.labels[key] ?? null) !== value)) throw Error('placement-mismatch');
+}
+async function setPlacementLabels(site:Site,core:RestartInputs['core'],terminal:string,labels:Readonly<Record<string,string|null>>,session:string,action:string):Promise<void> {
+  const {binary,env} = localHerdrConnection(site.root);
+  const client = createHcClient({binary,env:{...env,HC_SOCKET:core.socket,PI_CODING_AGENT_DIR:site.agentDir}});
+  try { await setVerifiedPlacementLabels(client,core,terminal,session,action,labels); }
+  finally { await client.dispose(); }
+}
 function publishRestartArtifact(site:Site,q:Request,name:string,value:unknown):Artifact {
   const bytes = Buffer.from(canonicalJson(value)), path = artifactPath(site,q.run,q.action,'act',name);
   if (lstatSync(path,{throwIfNoEntry:false})) {
@@ -310,31 +379,40 @@ export async function restoreRoster(site:Site, roster:Pick<Roster,'sessions'>, c
   if (q.role !== 'act' || !isDeepStrictEqual(roster.sessions,inputs.sessions) || ports.expectedWorker(site,q) !== q.workerSha256) throw Error('restart-input-invalid');
   const scope = verifySpec(site,q,inputs,ports);
   const session = inputs.sessions.find(item => item.home.sessionId === q.session)!;
-  const pins = readRestartCensus(site,inputs.census,inputs.sessions,inputs.strict), pin = pins.find(item => item.session === q.session);
+  if (!session.placement) throw Error('placement-unverified');
+  const pins = readRestartCensus(site,inputs.census,inputs.sessions,inputs.strict,scope.recovery?q.session:undefined), pin = pins.find(item => item.session === q.session);
   if (!pin) throw Error('restart-census-invalid');
-  if (inputs.strict === 'migration') {
-    if (!ports.migration) throw Error('migration-quiet-required');
-    const proof = await ports.migration(site,q); requireMigrationQuiet(proof.census); requireMigrationRestarters(proof.restarters);
-  }
   const admission = await readAdmission(site.root);
   if (admission.state !== 'valid' || admission.mode !== 'roster' || admission.run !== q.run || admission.generation !== inputs.generation) throw Error('admission-refused');
   const checkEnvironment = async () => {
     const agent = lstatSync(site.agentDir), cwd = lstatSync(session.cwd);
     if (session.uid !== process.getuid?.() || !agent.isDirectory() || agent.isSymbolicLink() || agent.uid !== session.uid || (agent.mode & 0o022) !== 0 || realpathSync(site.agentDir) !== site.agentDir ||
         !cwd.isDirectory() || cwd.isSymbolicLink() || cwd.uid !== session.uid || realpathSync(session.cwd) !== session.cwd ||
-        !await ports.verifyCore(site,q,inputs.core) || !await ports.verifyHome(site,session) || !await ports.modelAvailable(site,inputs.selection)) throw Error('restart-unverified');
+        !await ports.verifyCore(site,q,inputs.core) || !await ports.verifyHome(site,session) || !await ports.modelAvailable(site,inputs.selection,inputs.pi)) throw Error('restart-unverified');
     verifyPi(inputs.pi);
   };
   let view = await rosterView(site,q,inputs,ports), captured:readonly string[]|undefined, replyTerminal:string|undefined;
+  const migration=async(current:typeof view,preparing=false)=>{
+    if(inputs.strict!=='migration')return;
+    if(!ports.migration)throw Error('migration-quiet-required');
+    const proof=await ports.migration(site,q,preparing);
+    // Each earlier published owner is already bound to this run. The
+    // target must still be stopped unless this is a readback of its launch.
+    if(scope.recovery || current.homes.some(home=>home.owner))requireRecoveryCensus(proof.census,[...current.homes,...scope.unchanged],q.session!,scope.unchanged.map(home=>home.sessionId),!!current.owner,scope.recovery?proof.legacyTree:undefined);
+    else requireMigrationQuiet(proof.census);
+    requireMigrationRestarters(proof.restarters);
+  };
+  if(scope.recovery)await scope.check();
+  await migration(view);
   if (!view.owner) {
     await checkEnvironment(); verifyRestartPin(session,pin,inputs.selection);
-    const exact = await ports.exact(site,inputs), base = exact.base;
-    if (base.env.SPIDER_GLOBAL_ROOT !== site.root || base.env.PI_CODING_AGENT_DIR !== site.agentDir || base.machineId !== site.machine ||
-        base.core.coreId !== inputs.core.coreId || base.core.socket !== inputs.core.socket || base.processIdentity.pid !== process.pid ||
-        base.processIdentity.startIdentity !== processStartTime(process.pid)) throw Error('restart-unverified');
+    const exact = await ports.exact(site,inputs,q), base = exact.base;
     const secret = randomBytes(32);
-    let invokedAt:number|undefined, invocationSettled = false;
     try {
+      if (base.env.SPIDER_GLOBAL_ROOT !== site.root || base.env.PI_CODING_AGENT_DIR !== site.agentDir || base.machineId !== site.machine ||
+          base.core.coreId !== inputs.core.coreId || base.core.socket !== inputs.core.socket || base.processIdentity.pid !== process.pid ||
+          base.processIdentity.startIdentity !== processStartTime(process.pid)) throw Error('restart-unverified');
+      let invokedAt:number|undefined, invocationSettled = false;
       await scope.check();
       await grantLaunch(site.root,{run:q.run,generation:inputs.generation,session:session.home.sessionId,action:q.action},createHash('sha256').update(secret).digest('hex'));
       const hc = {...exact.hc,run:async (request:PiSpawnRequest) => withDeploySpawn(site.root,session.home.sessionId,inputs.generation,async claim => {
@@ -342,18 +420,30 @@ export async function restoreRoster(site:Site, roster:Pick<Roster,'sessions'>, c
         await checkEnvironment(); verifyRestartPin(session,pin,inputs.selection);
         const last = await rosterView(site,q,inputs,ports,'prepared');
         if (last.owner) throw Error('restart-unverified');
-        await scope.check();
+        await scope.check();await migration(last,true);
         verifyPi(inputs.pi);
+        const original=pin.launchSha256?loadTerminalLaunch(site,q.run,pin.launchSha256,session.home.sessionId,inputs.pi.path):null;
         const path = publishLaunchFile(site.root,claim);
-        captured = [...request.argv];
+        let outgoing:ReplayRequest;
+        if(original){
+          const added={SPIDER_DEPLOY_LAUNCH_FILE:path,SPIDER_HERDR_HANDOFF_FILE:publishDeployHandoff(site.root,claim.permit)};
+          outgoing=terminalReplay(request,original,added);
+          publishEvidence(artifactPath(site,q.run,q.action,'act','replay-intent.json'),Buffer.from(canonicalJson({launchSha256:original.sha256,added})));
+        }else outgoing={...request,env:{...request.env,SPIDER_DEPLOY_LAUNCH_FILE:path}};
+        captured = [...outgoing.argv];
         invokedAt = (base.now ?? Date.now)();
         try {
-          const result = await (ports.terminalRun ?? deployCoreRun)(inputs.core,{...request,env:{...request.env,SPIDER_DEPLOY_LAUNCH_FILE:path}});
+          const result = await (ports.terminalRun ?? deployCoreRun)(inputs.core,outgoing);
           replyTerminal = result.terminal;
           return result;
         } finally { invocationSettled = true; }
       },secret)};
-      const adapter = createExactLaunchAdapter({...exact,hc});
+      // Never rediscover labels from an unrelated or later terminal during a deploy.
+      const placement = session.placement;
+      const labels:Record<string,string> = {};
+      if (placement?.space !== null && placement?.space !== undefined) labels['herdr.space'] = placement.space;
+      if (placement?.tab !== null && placement?.tab !== undefined) labels['herdr.tab'] = placement.tab;
+      const adapter = createExactLaunchAdapter({...exact,hc,base:{...base,placementLabels:async()=>labels,placementFallback:()=>labels}});
       let launched:Awaited<ReturnType<typeof adapter.launch>>;
       try {
         launched = await adapter.launch({sessionId:session.home.sessionId,file:session.file,cwd:session.cwd,sha256:pin.sha256,
@@ -379,18 +469,34 @@ export async function restoreRoster(site:Site, roster:Pick<Roster,'sessions'>, c
         await ports.clock.wait(250);
       }
       if (!view.owner || view.owner.pid !== launched.pid || view.owner.birth !== launched.startIdentity) throw Error('restart-unverified');
-    } finally { secret.fill(0); }
+    } finally { secret.fill(0); await exact.dispose?.(); }
   }
   if (!view.owner) throw Error('restart-unverified');
   const current = await readAdmission(site.root);
   if (current.state !== 'valid' || current.mode !== 'roster' || current.run !== q.run || current.generation !== inputs.generation) throw Error('admission-refused');
   await scope.check();
-  const terminal = await ports.terminalInfo(site,inputs.core,view.owner.terminal);
-  verifyTerminal(terminal,site,session,view.owner,q,inputs.pi.path);
+  const terminal=await launchReadback(ports,site,q,inputs,session,view.owner,pin);
   if (captured && !isDeepStrictEqual(captured,terminal.argv) || replyTerminal && replyTerminal !== view.owner.terminal) throw Error('restart-unverified');
+  // A newly launched final successor has no later sibling's preflight.
+  if (scope.recovery && captured) await migration(view);
   const index = inputs.sessions.findIndex(item => item.home.sessionId === q.session), terminalMap = {[session.terminal]:view.owner.terminal};
+  if (session.placement) {
+    const readPlacement = async () => {
+      const fresh = await ports.snapshot(site,inputs.sessions);
+      const owner = verifyRestartedOwner(session,fresh,findBoundLaunch(site.root,q.run,inputs.generation,session.home.sessionId),inputs.expectedBuild,q.run,q.action,inputs.generation);
+      if (owner.terminal !== view.owner!.terminal) throw Error('restart-unverified');
+      return fresh.rows.find(row => row.presence.sessionId === session.home.sessionId)?.terminal?.placement;
+    };
+    const before = await readPlacement();
+    const artifact = artifactPath(site,q.run,q.action,'act',`launch-${index}.json`);
+    if (!pin.launchSha256 && !lstatSync(artifact,{throwIfNoEntry:false}) && (session.placement.space !== null || session.placement.tab !== null)) {
+      if (!before || (before.space !== null && before.space !== session.placement.space) || (before.tab !== null && before.tab !== session.placement.tab)) throw Error('placement-mismatch');
+      await (ports.setLabels ?? setPlacementLabels)(site,inputs.core,view.owner.terminal,{'herdr.space':session.placement.space,'herdr.tab':session.placement.tab},session.home.sessionId,q.action);
+    }
+    if (!isDeepStrictEqual(await readPlacement(),session.placement)) throw Error('placement-mismatch');
+  }
   const bound = {pid:view.owner.pid,birth:view.owner.birth,boot:view.owner.boot};
-  const launch = publishRestartArtifact(site,q,`launch-${index}.json`,{run:q.run,action:q.action,session:q.session,argv:terminal.argv,cwd:session.cwd,
+  const launch = publishRestartArtifact(site,q,`launch-${index}.json`,{run:q.run,action:q.action,session:q.session,...terminal.evidence,cwd:session.cwd,
     selection:inputs.selection,terminal:{prior:session.terminal,new:view.owner.terminal},bound});
   const mapping = publishRestartArtifact(site,q,'terminals.json',{version:1,run:q.run,action:q.action,terminals:terminalMap});
   return {owner:view.owner,homes:[...view.homes,...scope.unchanged],terminalMap,artifacts:[launch,mapping]};
@@ -423,22 +529,34 @@ export function restartProvider(ports:RestartPorts):import('./deploy-wire').Prov
       if (q.role !== 'observe' || nonce !== q.nonce || ports.expectedWorker(site,q) !== q.workerSha256) throw Error('restart-input-invalid');
       const inputs = ports.readInputs(site,q,parseRestartInputs);
       const scope = verifySpec(site,q,inputs,ports);
-      readRestartCensus(site,inputs.census,inputs.sessions,inputs.strict);
+      if (!inputs.sessions.find(item => item.home.sessionId === q.session)?.placement) throw Error('placement-unverified');
+      const pin=readRestartCensus(site,inputs.census,inputs.sessions,inputs.strict,scope.recovery?q.session:undefined).find(item=>item.session===q.session);
+      if(!pin)throw Error('restart-census-invalid');
       const admission = await readAdmission(site.root);
       if (admission.state !== 'valid' || admission.mode !== 'roster' || admission.run !== q.run || admission.generation !== inputs.generation ||
           !await ports.verifyCore(site,q,inputs.core)) throw Error('admission-refused');
       const view = await rosterView(site,q,inputs,ports), session = inputs.sessions.find(item => item.home.sessionId === q.session)!;
-      if (!view.owner || !await ports.verifyHome(site,session) || !await ports.modelAvailable(site,inputs.selection)) throw Error('restart-unverified');
-      const terminal = await ports.terminalInfo(site,inputs.core,view.owner.terminal);
-      verifyTerminal(terminal,site,session,view.owner,q,inputs.pi.path);
+      if (!view.owner || !await ports.verifyHome(site,session) || !await ports.modelAvailable(site,inputs.selection,inputs.pi)) throw Error('restart-unverified');
+      const terminal=await launchReadback(ports,site,q,inputs,session,view.owner,pin);
+      if (session.placement) {
+        const snapshot = await ports.snapshot(site,inputs.sessions);
+        const owner = verifyRestartedOwner(session,snapshot,findBoundLaunch(site.root,q.run,inputs.generation,session.home.sessionId),inputs.expectedBuild,q.run,q.action,inputs.generation);
+        if (owner.terminal !== view.owner.terminal || !isDeepStrictEqual(snapshot.rows.find(row => row.presence.sessionId === session.home.sessionId)?.terminal?.placement,session.placement)) throw Error('placement-mismatch');
+      }
       const index = inputs.sessions.findIndex(item => item.home.sessionId === q.session), terminals = {[session.terminal]:view.owner.terminal};
       const bound = {pid:view.owner.pid,birth:view.owner.birth,boot:view.owner.boot};
-      const expected = {run:q.run,action:q.action,session:q.session,argv:terminal.argv,cwd:session.cwd,
+      const expected = {run:q.run,action:q.action,session:q.session,...terminal.evidence,cwd:session.cwd,
         selection:inputs.selection,terminal:{prior:session.terminal,new:view.owner.terminal},bound};
       const launch = privateBytes(artifactPath(site,q.run,q.action,'act',`launch-${index}.json`),1048576);
       const map = privateBytes(artifactPath(site,q.run,q.action,'act','terminals.json'),1048576);
       if (!launch.equals(Buffer.from(canonicalJson(expected))) || !map.equals(Buffer.from(canonicalJson({version:1,run:q.run,action:q.action,terminals})))) throw Error('restart-evidence-conflict');
       await scope.check();
+      if(inputs.strict==='migration'){
+        if(!ports.migration)throw Error('migration-quiet-required');
+        const proof=await ports.migration(site,q);
+        requireRecoveryCensus(proof.census,[...view.homes,...scope.unchanged],q.session!,scope.unchanged.map(home=>home.sessionId),true,scope.recovery?proof.legacyTree:undefined);
+        requireMigrationRestarters(proof.restarters);
+      }
       const stable = restartFacts(q,inputs,[...view.homes,...scope.unchanged]);
       if (!privateBytes(artifactPath(site,q.run,q.action,'act','claim.json'),1048576).equals(Buffer.from(canonicalJson(stable)+'\n'))) throw Error('restart-evidence-conflict');
       const facts = {...stable,censusAt:Date.now()}, at = Date.now();
@@ -456,15 +574,19 @@ export function restartArtifacts(site:Site,request:Request,saved:readonly Sessio
   if (!session) throw Error('restart-input-invalid');
   const read = (name:string) => privateBytes(artifactPath(site,q.run,q.action,'act',name),1048576);
   const name = `launch-${index}.json`, bytes = read(name), raw = strictFleetJson(bytes);
-  if (!shape(raw,['run','action','session','argv','cwd','selection','terminal','bound']) || raw.run !== q.run || raw.action !== q.action || raw.session !== q.session ||
+  if (!(shape(raw,['run','action','session','argv','cwd','selection','terminal','bound']) || shape(raw,['run','action','session','replay','cwd','selection','terminal','bound'])) || raw.run !== q.run || raw.action !== q.action || raw.session !== q.session ||
       raw.cwd !== session.cwd || !isDeepStrictEqual(raw.selection,{provider:session.provider,model:session.model,thinking:session.thinking}) ||
       !shape(raw.terminal,['prior','new']) || raw.terminal.prior !== session.terminal || typeof raw.terminal.new !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(raw.terminal.new) ||
       !shape(raw.bound,['pid','birth','boot']) || !Number.isSafeInteger(raw.bound.pid) || (raw.bound.pid as number) <= 0 || typeof raw.bound.birth !== 'string' || !raw.bound.birth ||
       raw.bound.birth.length > 256 || /[\u0000-\u001f\u007f-\u009f]/.test(raw.bound.birth) || raw.bound.birth === session.home.owner?.birth || raw.bound.boot !== session.boot ||
-      !Array.isArray(raw.argv) || !bytes.equals(Buffer.from(canonicalJson(raw)))) throw Error('restart-evidence-conflict');
-  const pi = raw.argv.at(-9);
-  if (!absolute(pi)) throw Error('restart-evidence-conflict');
-  verifyRestartArgv(site,session,q,raw.argv as string[],pi);
+      !bytes.equals(Buffer.from(canonicalJson(raw)))) throw Error('restart-evidence-conflict');
+  if(validReplay(raw.replay))verifySpentReceipt(site,q.run,q.action,q.session,session.terminal,raw.terminal.new,raw.replay);
+  else {
+    if(!Array.isArray(raw.argv))throw Error('restart-evidence-conflict');
+    const pi = raw.argv.at(-9);
+    if (!absolute(pi)) throw Error('restart-evidence-conflict');
+    verifyRestartArgv(site,session,q,raw.argv as string[],pi);
+  }
   const mappingName = 'terminals.json', mapping = read(mappingName);
   if (!mapping.equals(Buffer.from(canonicalJson({version:1,run:q.run,action:q.action,terminals:{[session.terminal]:raw.terminal.new}})))) throw Error('restart-evidence-conflict');
   return [{name,bytes:bytes.length,sha256:createHash('sha256').update(bytes).digest('hex')},

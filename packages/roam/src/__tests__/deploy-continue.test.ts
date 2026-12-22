@@ -1,3 +1,5 @@
+import { piSessionId } from "./deploy-session-fixture";
+import {fixtureLaunchAdapter,stoppedLaunch} from './restore-test-support';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -27,8 +29,8 @@ function fixture() {
   put(join(root,'roam/config.json'),'{}');
   const site:Site = {...deployFakes().site,root,agentDir:join(root,'agent'),runDir:join(root,'roam/deploy/runs')};
   const run = randomUUID(), target = site.machine, workerSha256 = hash('worker'), settings = hash('settings');
-  const home = {machine:target,role:'ordinary' as const,sessionId:randomUUID(),epoch:null,owner:{pid:11,birth:'saved'},build:presenceBuild(fixtureBuild)};
-  const other = {...home,sessionId:randomUUID(),owner:{pid:12,birth:'other'}};
+  const home = {machine:target,role:'ordinary' as const,sessionId:piSessionId(),epoch:null,owner:{pid:11,birth:'saved'},build:presenceBuild(fixtureBuild)};
+  const other = {...home,sessionId:piSessionId(),owner:{pid:12,birth:'other'}};
   const build = ['SPIDER_BUILD_ID=abcdef0@2026-01-01T00:00:00.000Z v1.0.0',`SPIDER_BUILD_COMMIT=abcdef0${'0'.repeat(33)}`];
   const spec = canonicalJson({version:2,run,hub:randomUUID(),machines:[target],workers:{[target]:workerSha256},settings:{[target]:settings},homes:[home,other],build});
   const specSha256 = hash(spec), input = {name:'spec.json',sha256:specSha256,bytes:spec.length};
@@ -176,15 +178,13 @@ test.each(['in flight','unknown','stale','early read','late read','foreign obser
 });
 
 vi.mock('../../../subagents/src/process-identity',()=>({processStartTime:()=> 'current'}));
-vi.mock('../launcher',()=>({createExactLaunchAdapter:({hc}:{hc:{run(request:object):Promise<unknown>}})=>({
-  launch:()=>hc.run({argv:['pi'],env:{}}),
-})}));
+vi.mock('../launcher',()=>({createExactLaunchAdapter:(args:Parameters<typeof fixtureLaunchAdapter>[0])=>fixtureLaunchAdapter(args)}));
 async function restart(kind:'abort'|'trial'='abort') {
   const {site,home,other,run,settings,store,request} = fixture();
   await setAdmission(site.root,run,'roster');
   const id = home.sessionId, cwd = site.root, file = join(cwd,'session.jsonl');
   const selection = {provider:'local',model:'model',thinking:'high' as const};
-  const session:Session = {home,uid:process.getuid!(),boot:'boot',createdAt:1,kind:'resident',launcher:'herdr-pane',core:'core',terminal:'t1',file,cwd,...selection};
+  const session:Session = {home,uid:process.getuid!(),boot:'boot',createdAt:1,kind:'resident',launcher:'herdr-pane',core:'core',terminal:'t1',file,cwd,...selection,placement:{space:null,tab:null}};
   const text = [
     {type:'session',id,version:3,cwd},
     {type:'model_change',id:'a',parentId:null,provider:'local',modelId:'model'},
@@ -196,7 +196,8 @@ async function restart(kind:'abort'|'trial'='abort') {
   const strict = kind==='trial'?'migration':'compatible';
   const census = store(hash('stop'),'act','census-0123456789abcdef.json',{version:1,strictness:strict,unknown:0,unknownSessions:[],unknownWriters:[],
     homes:[{...home,owner:null}],turns:[{session:id,owner:home.owner,state:'stopped',boot:'boot'}],busy:[],details:[],auxiliaries:[],holders:[],tiedBrokers:[],
-    final:[{session:id,leaf:'b',bytes:text.length,sha256:hash(text)}],writers:{name:'writers.json',sha256:hash('writers'),bytes:2}});
+    final:[{session:id,leaf:'b',bytes:text.length,sha256:hash(text),
+      ...strict==='migration'?await stoppedLaunch(site,run,session,join(cwd,'core.sock'),pi.path):{}}],writers:{name:'writers.json',sha256:hash('writers'),bytes:2}});
   const inputs:RestartInputs = {version:1,generation:0,sessions:[session],selection,census,pi,core:{coreId:'core',socket:join(cwd,'core.sock')},
     expectedBuild:home.build,settingsSha256:settings,selectionSha256:restartSelectionSha256(id,selection),strict};
   const q = request('restart',3,inputs);
@@ -205,7 +206,8 @@ async function restart(kind:'abort'|'trial'='abort') {
   const authorize = createAbortAuthorizer(async()=>proof);
   let launches = 0;
   const ports = {readInputs,expectedWorker:()=>q.workerSha256,verifyCore:async()=>true,verifyHome:async()=>true,modelAvailable:async()=>true,
-    migration:async()=>({census:{valid:true,strictness:'migration',unknown:0,busy:[],homes:[{...home,owner:null}],turns:[{state:'stopped'}]},restarters:{strictness:'migration',ok:true}}),
+    migration:async()=>({census:{valid:true,strictness:'migration',unknown:0,busy:[],writers:{name:'writers.json',sha256:hash('writers'),bytes:2},
+      homes:[{...home,owner:null},other],turns:[{session:id,state:'stopped'},{session:other.sessionId,state:'idle'}]},restarters:{strictness:'migration',ok:true}}),
     snapshot:async()=>({boot:'boot',uid:session.uid,rows:[],absent:[home.owner]}),
     exact:async()=>({base:{env:{SPIDER_GLOBAL_ROOT:site.root,PI_CODING_AGENT_DIR:site.agentDir},machineId:site.machine,
       core:inputs.core,processIdentity:{pid:process.pid,startIdentity:'current'},launchMs:0},hc:{}}),

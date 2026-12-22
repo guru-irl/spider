@@ -1,3 +1,4 @@
+import { piSessionId } from "./deploy-session-fixture";
 import { createHash } from "node:crypto";
 import { expect, onTestFinished, test } from "vitest";
 import { createReplica } from "@spider/db-core/testutil";
@@ -41,6 +42,7 @@ function fixture() {
     async installed(){return installed;},
     async verifyCohortInstall(){events.push("install");},
     async cold(_d,machine){events.push(`cold:${machine}`);return {census:quiet(),restarters:{strictness:"migration",ok:true}};},
+    async activateLoaders(){events.push("activate");},
     async resumeServices(){events.push("services");},
     async verifyRestrictedServices(){events.push("parked");},
     async health(){events.push("health");},
@@ -85,7 +87,7 @@ test("commit is not release", async () => {
   expect(success.launches()).toBe(1);
   expect(success.sites.map(site=>site.files[0].schema)).toEqual([15,15,15]);
   expect(success.events.filter(event=>event!=="check")).toEqual([
-    "committed","install",...machines.map(machine=>`cold:${machine}`),"services","parked","health","sync","delivery:global","delivery:repo:empty",
+    "committed","install",...machines.map(machine=>`cold:${machine}`),"activate","services","parked","health","sync","delivery:global","delivery:repo:empty",
   ]);
 });
 
@@ -155,11 +157,12 @@ test("a real empty store needs its persisted proof-round receipt", async () => {
   db.prepare("INSERT OR REPLACE INTO roam_ledger_upgrade VALUES (?,?)").run(canonicalScopedJson(["store"]),canonicalScopedJson({...readUpgrade(db),...local,kind:"upgrade",manifest:manifestDigest,release:sha("release"),inventory:sha("inventory"),backup:sha("backup"),dispositions:[],roots:sha("[]"),cut}));
   db.raw.transaction(()=>{saveBinding(db,{generation,hub:machines[0]});putPlan(db,plan);}).immediate();
   const expected:LedgerExpectations={plan,generation,manifest:manifestDigest,stores:[{key:"global",roots:[]}],sites:[{machine:machines[0],files:["7".repeat(64)]}]};
-  expect(()=>verifyLedgerReleases(expected,ledgerReaders(db))).toThrow();
+  const cuts=new Map([[local.key,{hub:cut,homes:[]}]]);
+  expect(()=>verifyLedgerReleases(expected,ledgerReaders(db,cuts))).toThrow();
   await proveStore({globalDb:db,open:()=>db,async exchange(){throw Error("unexpected exchange");},async transfer(){throw Error("unexpected transfer");}},plan,"global");
-  expect(()=>verifyLedgerReleases(expected,ledgerReaders(db))).not.toThrow();
+  expect(()=>verifyLedgerReleases(expected,ledgerReaders(db,cuts))).not.toThrow();
   db.prepare("DELETE FROM roam_ledger_upgrade WHERE k=?").run(canonicalScopedJson(["ack","global",machines[0]]));
-  expect(()=>verifyLedgerReleases(expected,ledgerReaders(db))).toThrow();
+  expect(()=>verifyLedgerReleases(expected,ledgerReaders(db,cuts))).toThrow();
 });
 
 test("trial cannot enter conversion or release readiness", async () => {
@@ -201,49 +204,50 @@ test("migration selection requires exactly the three disjoint provider sets", ()
   expect(()=>createLedgerMigration({...bindings,apply:makeMap(["db:apply","db:export","db:proof"])})).toThrow();
 });
 
+const firstId = piSessionId(1), secondId = piSessionId(2);
 function session(id:string, role:"ordinary"|"controller"="ordinary"):Session {
-  return {home:{sessionId:id,machine:machines[0],epoch:1,owner:{pid:id==="one"?11:12,birth:`old-${id}`},role,build:"old"},kind:"managed",launcher:"herdr-pane",uid:501,createdAt:1,boot:"boot",core:"core",terminal:id,cwd:"/synthetic",file:`/synthetic/${id}`,provider:"test",model:"test",thinking:"low"};
+  return {home:{sessionId:id,machine:machines[0],epoch:1,owner:{pid:id===firstId?11:12,birth:`old-${id}`},role,build:"old"},kind:"managed",launcher:"herdr-pane",uid:501,createdAt:1,boot:"boot",core:"core",terminal:id,cwd:"/synthetic",file:`/synthetic/${id}`,provider:"test",model:"test",thinking:"low"};
 }
 function rosterRun(sessions:readonly Session[]) {
   const run=fixture().driver.run;
   run.spec.homes=sessions.map(row=>row.home);
   return run;
 }
-function turn(id:string,state:TurnObservation["state"],owner:{pid:number;birth:string}):TurnObservation {
+function turn(id:string,state:Exclude<TurnObservation["state"],"unproven">,owner:{pid:number;birth:string}):TurnObservation {
   return {session:id,state,owner,boot:"boot",ageMs:null,seq:null,since:null,renewedAt:null,observedAt:1};
 }
 
 test("second restart sees first live successor", async () => {
-  const one=session("one"),two=session("two"),successor={session:"one",owner:{pid:21,birth:"new-one"},boot:"boot"};
-  const census:CensusResult={...quiet(),homes:[{...one.home,owner:successor.owner},{...two.home,owner:null}],turns:[turn("one","idle",successor.owner),turn("two","stopped",two.home.owner!)]};
+  const one=session(firstId),two=session(secondId),successor={session:firstId,owner:{pid:21,birth:"new-one"},boot:"boot"};
+  const census:CensusResult={...quiet(),homes:[{...one.home,owner:successor.owner},{...two.home,owner:null}],turns:[turn(firstId,"idle",successor.owner),turn(secondId,"stopped",two.home.owner!)]};
   const verified:string[]=[];
-  const input={run:rosterRun([one,two]),machine:machines[0],target:"two",sessions:[one,two],census,restarters:{strictness:"migration" as const,ok:true as const},successors:[successor],async verifySuccessor(row:Session){verified.push(row.home.sessionId);},async verifyControllerLast(){}};
+  const input={run:rosterRun([one,two]),machine:machines[0],target:secondId,sessions:[one,two],census,restarters:{strictness:"migration" as const,ok:true as const},successors:[successor],async verifySuccessor(row:Session){verified.push(row.home.sessionId);},async verifyControllerLast(){}};
   await requireRestartReadiness(input);
-  expect(verified).toEqual(["one"]);
+  expect(verified).toEqual([firstId]);
   await expect(requireRestartReadiness({...input,census:{...census,unknown:1}})).rejects.toThrow();
   await expect(requireRestartReadiness({...input,successors:[]})).rejects.toThrow();
   await expect(requireRestartReadiness({...input,successors:[{...successor,owner:{pid:21,birth:"wrong"}}]})).rejects.toThrow();
 });
 
 test("final adoption requires every exact successor and the final site observation", async () => {
-  const one=session("one"),two=session("two"),a={session:"one",owner:{pid:21,birth:"new-one"},boot:"boot"},b={session:"two",owner:{pid:22,birth:"new-two"},boot:"boot"};
-  const census:CensusResult={...quiet(),homes:[{...one.home,owner:a.owner},{...two.home,owner:b.owner}],turns:[turn("one","idle",a.owner),turn("two","idle",b.owner)]};
+  const one=session(firstId),two=session(secondId),a={session:firstId,owner:{pid:21,birth:"new-one"},boot:"boot"},b={session:secondId,owner:{pid:22,birth:"new-two"},boot:"boot"};
+  const census:CensusResult={...quiet(),homes:[{...one.home,owner:a.owner},{...two.home,owner:b.owner}],turns:[turn(firstId,"idle",a.owner),turn(secondId,"idle",b.owner)]};
   const verified:string[]=[];
   const input={run:rosterRun([one,two]),machine:machines[0],sessions:[one,two],census,restarters:{strictness:"migration" as const,ok:true as const},successors:[a,b],async verifySuccessor(row:Session){verified.push(row.home.sessionId);},async verifyFinalSite(){verified.push("site");}};
   await requireFinalAdoption(input);
-  expect(verified).toEqual(["one","two","site"]);
+  expect(verified).toEqual([firstId,secondId,"site"]);
   await expect(requireFinalAdoption({...input,successors:[a]})).rejects.toThrow();
   await expect(requireFinalAdoption({...input,census:{...census,unknown:1}})).rejects.toThrow();
   await expect(requireFinalAdoption({...input,async verifyFinalSite(){throw Error("missing adoption");}})).rejects.toThrow();
 });
 
 test("adoption cannot omit an owner from the approved run", async () => {
-  const one=session("one"),two=session("two"),live={session:"one",owner:{pid:21,birth:"new-one"},boot:"boot"};
+  const one=session(firstId),two=session(secondId),live={session:firstId,owner:{pid:21,birth:"new-one"},boot:"boot"};
   const fullRun=rosterRun([one,two]);
-  const partial:CensusResult={...quiet(),homes:[{...one.home,owner:live.owner}],turns:[turn("one","idle",live.owner)]};
+  const partial:CensusResult={...quiet(),homes:[{...one.home,owner:live.owner}],turns:[turn(firstId,"idle",live.owner)]};
   await expect(requireFinalAdoption({run:fullRun,machine:machines[0],sessions:[one],census:partial,restarters:{strictness:"migration",ok:true},successors:[live],async verifySuccessor(){},async verifyFinalSite(){}})).rejects.toThrow();
-  const stopped:CensusResult={...quiet(),homes:[{...two.home,owner:null}],turns:[turn("two","stopped",two.home.owner!)]};
-  await expect(requireRestartReadiness({run:fullRun,machine:machines[0],target:"two",sessions:[two],census:stopped,restarters:{strictness:"migration",ok:true},successors:[],async verifySuccessor(){},async verifyControllerLast(){}})).rejects.toThrow();
+  const stopped:CensusResult={...quiet(),homes:[{...two.home,owner:null}],turns:[turn(secondId,"stopped",two.home.owner!)]};
+  await expect(requireRestartReadiness({run:fullRun,machine:machines[0],target:secondId,sessions:[two],census:stopped,restarters:{strictness:"migration",ok:true},successors:[],async verifySuccessor(){},async verifyControllerLast(){}})).rejects.toThrow();
 });
 
 test("an uncommitted file blocks installation checks and services", async () => {
@@ -271,7 +275,7 @@ test("a site without saved sessions still needs a final adoption observation", a
 });
 
 test("a cold census cannot omit an enrolled owner", async () => {
-  const f=fixture(), row=session("one");
+  const f=fixture(), row=session(firstId);
   f.driver.run.spec.homes=[row.home];
   await expect(f.tryLaunch()).rejects.toThrow();
   expect(f.launches()).toBe(0);
@@ -279,22 +283,22 @@ test("a cold census cannot omit an enrolled owner", async () => {
 });
 
 test("an unexpected writer or old owner blocks the next restart", async () => {
-  const one=session("one"),two=session("two"),successor={session:"one",owner:{pid:21,birth:"new-one"},boot:"boot"};
-  const census:CensusResult={...quiet(),homes:[{...one.home,owner:successor.owner},{...two.home,owner:null}],turns:[turn("one","idle",successor.owner),turn("two","stopped",two.home.owner!)]};
-  const input={run:rosterRun([one,two]),machine:machines[0],target:"two",sessions:[one,two],census,restarters:{strictness:"migration" as const,ok:true as const},successors:[successor],async verifySuccessor(){},async verifyControllerLast(){}};
+  const one=session(firstId),two=session(secondId),successor={session:firstId,owner:{pid:21,birth:"new-one"},boot:"boot"};
+  const census:CensusResult={...quiet(),homes:[{...one.home,owner:successor.owner},{...two.home,owner:null}],turns:[turn(firstId,"idle",successor.owner),turn(secondId,"stopped",two.home.owner!)]};
+  const input={run:rosterRun([one,two]),machine:machines[0],target:secondId,sessions:[one,two],census,restarters:{strictness:"migration" as const,ok:true as const},successors:[successor],async verifySuccessor(){},async verifyControllerLast(){}};
   await expect(requireRestartReadiness({...input,census:{...census,busy:[{session:"unknown",kind:"write",ageMs:0}]}})).rejects.toThrow();
   const old=one.home.owner!;
-  await expect(requireRestartReadiness({...input,census:{...census,homes:[{...one.home,owner:old},{...two.home,owner:null}],turns:[turn("one","idle",old),turn("two","stopped",two.home.owner!)]},successors:[{...successor,owner:old}]})).rejects.toThrow();
+  await expect(requireRestartReadiness({...input,census:{...census,homes:[{...one.home,owner:old},{...two.home,owner:null}],turns:[turn(firstId,"idle",old),turn(secondId,"stopped",two.home.owner!)]},successors:[{...successor,owner:old}]})).rejects.toThrow();
 });
 
 test("a changed PID alone does not prove a new owner", async () => {
-  const one=session("one"),two=session("two"),old=one.home.owner!;
-  const invalid={session:"one",owner:{pid:99,birth:old.birth},boot:"boot"};
-  const census:CensusResult={...quiet(),homes:[{...one.home,owner:invalid.owner},{...two.home,owner:null}],turns:[turn("one","idle",invalid.owner),turn("two","stopped",two.home.owner!)]};
-  const input={run:rosterRun([one,two]),machine:machines[0],target:"two",sessions:[one,two],census,restarters:{strictness:"migration" as const,ok:true as const},successors:[invalid],async verifySuccessor(){},async verifyControllerLast(){}};
+  const one=session(firstId),two=session(secondId),old=one.home.owner!;
+  const invalid={session:firstId,owner:{pid:99,birth:old.birth},boot:"boot"};
+  const census:CensusResult={...quiet(),homes:[{...one.home,owner:invalid.owner},{...two.home,owner:null}],turns:[turn(firstId,"idle",invalid.owner),turn(secondId,"stopped",two.home.owner!)]};
+  const input={run:rosterRun([one,two]),machine:machines[0],target:secondId,sessions:[one,two],census,restarters:{strictness:"migration" as const,ok:true as const},successors:[invalid],async verifySuccessor(){},async verifyControllerLast(){}};
   await expect(requireRestartReadiness(input)).rejects.toThrow();
   const reused={...invalid,owner:{pid:old.pid,birth:"new-birth"}};
-  await expect(requireRestartReadiness({...input,successors:[reused],census:{...census,homes:[{...one.home,owner:reused.owner},{...two.home,owner:null}],turns:[turn("one","idle",reused.owner),turn("two","stopped",two.home.owner!)]}})).resolves.toBeUndefined();
+  await expect(requireRestartReadiness({...input,successors:[reused],census:{...census,homes:[{...one.home,owner:reused.owner},{...two.home,owner:null}],turns:[turn(firstId,"idle",reused.owner),turn(secondId,"stopped",two.home.owner!)]}})).resolves.toBeUndefined();
 });
 
 test("a stale file generation holds the whole cohort", async () => {
@@ -305,13 +309,28 @@ test("a stale file generation holds the whole cohort", async () => {
 });
 
 test("stopped owners require their original boot and birth", async () => {
-  const row=session("one");
-  const census:CensusResult={...quiet(),homes:[{...row.home,owner:null}],turns:[turn("one","stopped",{pid:11,birth:"different"})]};
-  await expect(requireRestartReadiness({run:rosterRun([row]),machine:machines[0],target:"one",sessions:[row],census,restarters:{strictness:"migration",ok:true},successors:[],async verifySuccessor(){},async verifyControllerLast(){}})).rejects.toThrow();
+  const row=session(firstId);
+  const census:CensusResult={...quiet(),homes:[{...row.home,owner:null}],turns:[turn(firstId,"stopped",{pid:11,birth:"different"})]};
+  await expect(requireRestartReadiness({run:rosterRun([row]),machine:machines[0],target:firstId,sessions:[row],census,restarters:{strictness:"migration",ok:true},successors:[],async verifySuccessor(){},async verifyControllerLast(){}})).rejects.toThrow();
 });
 
 test("the controller cannot restart before the fleet has adopted", async () => {
-  const row=session("one","controller");
-  const census:CensusResult={...quiet(),homes:[{...row.home,owner:null}],turns:[turn("one","stopped",row.home.owner!)]};
-  await expect(requireRestartReadiness({run:rosterRun([row]),machine:machines[0],target:"one",sessions:[row],census,restarters:{strictness:"migration",ok:true},successors:[],async verifySuccessor(){},async verifyControllerLast(){throw Error("other site pending");}})).rejects.toThrow();
+  const row=session(firstId,"controller");
+  const census:CensusResult={...quiet(),homes:[{...row.home,owner:null}],turns:[turn(firstId,"stopped",row.home.owner!)]};
+  await expect(requireRestartReadiness({run:rosterRun([row]),machine:machines[0],target:firstId,sessions:[row],census,restarters:{strictness:"migration",ok:true},successors:[],async verifySuccessor(){},async verifyControllerLast(){throw Error("other site pending");}})).rejects.toThrow();
+});
+
+
+test('an authenticated ready replay verifies restricted starts instead of requiring cold services or activating twice',async()=>{
+  const f=fixture();let granted=false;
+  f.ports.activated=async()=>granted;
+  f.ports.activateLoaders=async()=>{granted=true;f.events.push('activate');};
+  f.ports.health=async()=>{throw Error('health-pending');};
+  await expect(f.tryLaunch()).rejects.toThrow('health-pending');
+  f.ports.health=async()=>{f.events.push('health');};
+  await f.tryLaunch();
+  expect(f.events.filter(e=>e==='activate')).toHaveLength(1);
+  expect(f.events.filter(e=>e==='parked')).toHaveLength(2);
+  expect(f.events.filter(e=>e.startsWith('cold:'))).toHaveLength(f.driver.sites.length);
+  expect(f.launches()).toBe(1);
 });

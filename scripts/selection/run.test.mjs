@@ -107,6 +107,17 @@ test('passes test variables to Vitest before initialization', t => {
   assert.deepEqual(read(root, 'vitest-env.json'), { TEST: 'true', VITEST: 'true', NODE_ENV: 'test' });
 });
 
+test('runs trusted-parent checks without sibling fixture churn', t => {
+  const { root, head } = setup(t, simplePass);
+  const pinned = ['native-policy', 'policy-draft', 'site-producers', 'site-worker',
+    'v14-native-closure', 'v14-neutral-loader', 'v14-sync'].map(name => `packages/roam/src/__tests__/deploy-${name}.test.ts`);
+  for (const file of pinned) putTest(root, file, simplePass);
+  const result = invoke(root, manifest(head, [testFile, ...pinned]));
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.deepEqual(read(root, 'ordinary-report.json').testResults.map(row => relative(root, row.name)), [testFile]);
+  assert.deepEqual(read(root, 'serial-report.json').testResults.map(row => relative(root, row.name)).sort(), pinned.sort());
+});
+
 test('runs only the assigned files and closes the ordinary process before the serial phase', t => {
   const { root, head } = setup(t, `import { it } from 'vitest';
     import { writeFileSync } from 'node:fs';

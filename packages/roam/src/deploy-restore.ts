@@ -1,12 +1,13 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
+import { lstatSync } from 'node:fs';
 import { join } from 'node:path';
 import { isDeepStrictEqual as same } from 'node:util';
 import { journalStep, readInputs } from './deploy-action';
 import { grantService, readAdmission, readServicePermit, revokePermits, setAdmission } from './deploy-admission';
 import { createAbortAuthorizer, pinClosedPause, pinContinuation, type AbortProof, type ContinuationVerdict, type Ref } from './deploy-continue';
 import { adoptionSelectionDigest, checkAdoption, parseLaunchEvidence, type RestartEvidence } from './deploy-health';
-import { restoreExternal, type PinnedCoreRoute, type RestarterStrictness } from './deploy-inhibit';
+import { namedRestarterHold, restoreExternal, type PinnedCoreRoute, type RestarterStrictness } from './deploy-inhibit';
 import { parseRestartInputs, restartProvider, type RestartPorts } from './deploy-supervisor';
 import { observePause, withPauseInputs, type PauseBindings } from './deploy-pause';
 import { parseReplacements } from './deploy-replacements';
@@ -26,7 +27,7 @@ export type RestorePlan = {
   pause:Request; generation:number; external:Ref; journal:Ref; closed?:Ref;
   route:PinnedCoreRoute; strict:RestarterStrictness; sessions:readonly Session[]; successors:readonly RestartEvidence[];
   release:{kind:'published'; publication:'success'; install:string; replacements:Ref; jobs:readonly Job[]} |
-    {kind:'abort'|'trial'; publicationIntent:false};
+    {kind:'abort'|'trial'|'apply-restore'; publicationIntent:false};
 };
 type Adapters = Pick<ReturnType<typeof createManagerJobs>,'observeJobs'|'restoreJobs'> & {
   observePause:typeof observePause; restoreExternal:typeof restoreExternal; checkAdoption:typeof checkAdoption;
@@ -100,7 +101,8 @@ async function authority(site:Site,q:Request,abort:boolean) {
   if (plan.release.kind!=='published') {
     const proof=await ports.abortProof(site,q);
     requireState(plan.release.publicationIntent===false && proof && same(proof.request,q) && proof.publication==='not-started' &&
-      proof.generation===plan.generation && proof.kind===plan.release.kind && proof.kind===(plan.strict==='migration'?'trial':'abort') &&
+      proof.generation===plan.generation && proof.kind===plan.release.kind &&
+      (plan.strict==='migration' ? proof.kind==='trial' || proof.kind==='apply-restore' : proof.kind==='abort') &&
       same(proof.pin,proof.observed) && /^[a-f0-9]{64}$/.test(proof.pin.treeSha256) && proof.boot);
     oldPin=structuredClone(proof.pin);
     build=presenceBuild(proof.pin.build);
@@ -172,7 +174,9 @@ async function successors(c:Context) {
     const session=affected.find(s=>s.home.sessionId===launch.session);
     requireState(session && !seen.has(launch.session) && evidence.run===q.run && evidence.generation===plan.generation &&
       launch.run===q.run && launch.action===evidence.launch.from.action && launch.terminal.prior===session.terminal &&
-      !Object.hasOwn(terminals,session.terminal) && (await io.checkAdoption(site,session,build,evidence,"final")).ok,'owner-drift');
+      !Object.hasOwn(terminals,session.terminal),'owner-drift');
+    const adopted=await io.checkAdoption(site,session,build,evidence,"final");
+    requireState(adopted.ok,adopted.ok ? 'owner-drift' : adopted.reason);
     seen.add(launch.session);
     terminals[session.terminal]=launch.terminal.new;
     const {pid,birth}=launch.bound;
@@ -191,6 +195,7 @@ async function external(c:Context,terminals:Record<string,string>,artifacts:Arti
   await c.fence(verified?'normal':'services');
   const result=await io.restoreExternal(site,plan.external.artifact,plan.external.from,plan.journal,verified,plan.route,at,plan.strict,
     terminals,plan.release.kind==='published'?plan.release.replacements:null,verified?'deferred':'services');
+  if(!result.ok && namedRestarterHold(result.reason))throw Error(result.reason);
   requireState(result.ok && result.strictness===plan.strict && !result.warnings?.length && await inspect()==='after','unknown-effect');
   const data=privateBytes(artifactPath(site,q.run,q.action,'act','restore.json'),1048576);
   const row=strictFleetJson(data) as Record<string,unknown>;
@@ -269,8 +274,21 @@ async function finish(c:Context,artifacts:Artifact[]) {
     await setAdmission(site.root,q.run,'normal');
   }
   await c.fence('normal');
+  if(c.plan.strict==='migration' && c.plan.release.kind!=='published'){
+    const closed=c.plan.closed;
+    requireState(closed && !readPause(site.root),'admission-recovery-unproven');
+    const name='admission-restored.json',file=artifactPath(site,q.run,q.action,'act',name);
+    const data=Buffer.from(canonicalJson({version:1,run:q.run,machine:site.machine,generation:c.plan.generation,mode:'normal',
+      previous:closed.artifact.sha256,journal:c.plan.journal.artifact.sha256}));
+    if(!lstatSync(file,{throwIfNoEntry:false}))publishEvidence(file,data);
+    requireState(privateBytes(file,4096).equals(data),'admission-recovery-unproven');
+    artifacts.push({name,bytes:data.length,sha256:hash(data)});
+  }
   try { await external(c,terminals,artifacts); }
-  catch { throw Error('keep not restored'); }
+  catch (error) {
+    if (error instanceof Error && namedRestarterHold(error.message)) throw error;
+    throw Error('keep not restored');
+  }
 }
 async function facts(c:Context,acting:boolean) {
   const {q,site,plan,base}=c,done=q.step==='finish',mode=done?'normal':'services';

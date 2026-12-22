@@ -7,6 +7,7 @@ import { isAbsolute, join, resolve } from "node:path";
 import type { MachineId } from "@spider/db-core/roam/types";
 import { withProcessLock, writePrivateJson } from "@spider/herdr/sessions/registry";
 import { isMachineId } from "./machine-id";
+import { isSessionId } from "./session-id";
 import { localBootId } from "@spider/herdr/sessions/id-lock";
 import { uptime } from "node:os";
 import type { MigrationSpec } from "./fleet-migration";
@@ -102,7 +103,7 @@ function validSpec(s:unknown):s is CompatibleSpec {
   const ids = new Set<string>(), owners = new Set<string>();
   let saved = false;
   for (const h of s.homes) {
-    if (!object(h) || !keys(h,"sessionId","machine","epoch","owner","role","build") || !uuid(h.sessionId) || ids.has(h.sessionId) ||
+    if (!object(h) || !keys(h,"sessionId","machine","epoch","owner","role","build") || !isSessionId(h.sessionId) || ids.has(h.sessionId) ||
       !isMachineId(h.machine) || !s.machines.includes(h.machine) || !(h.epoch === null || uint(h.epoch)) ||
       !(h.build === null || text(h.build)) || !object(h.owner) || !keys(h.owner,"pid","birth") || !uint(h.owner.pid) || !h.owner.pid || !text(h.owner.birth)) return false;
     if (h.role === "controller") {
@@ -122,7 +123,7 @@ function validSpec(s:unknown):s is CompatibleSpec {
 function validEvent(e:unknown):e is FleetEvent {
   if (!object(e) || !isMachineId(e.target) || !digest(e.action) || !isPhase(e.step)) return false;
   const base = ["kind","target","action","step"];
-  if (Object.hasOwn(e,"session")) { if (!uuid(e.session)) return false; base.push("session"); }
+  if (Object.hasOwn(e,"session")) { if (!isSessionId(e.session)) return false; base.push("session"); }
   switch (e.kind) {
     case "intent": return keys(e,...base) || keys(e,...base,"inputsSha256") && (e.inputsSha256 === null || digest(e.inputsSha256));
     case "restore-intent": return e.step === "resume" && !Object.hasOwn(e,"session") && keys(e,...base,"failed","inputsSha256") && digest(e.failed) && digest(e.inputsSha256);
@@ -130,7 +131,7 @@ function validEvent(e:unknown):e is FleetEvent {
     case "success": return (keys(e,...base,"digest") || keys(e,...base,"digest","receiptSha256") && digest(e.receiptSha256)) && digest(e.digest);
     case "abort": return keys(e,...base,"reason","affected","digest","restore") && (e.reason === "busy" || e.reason === "explicit-failure") &&
       object(e.restore) && keys(e.restore,"action","receiptSha256") && digest(e.restore.action) && digest(e.restore.receiptSha256) &&
-      digest(e.digest) && Array.isArray(e.affected) && e.affected.every(uuid) && new Set(e.affected).size === e.affected.length;
+      digest(e.digest) && Array.isArray(e.affected) && e.affected.every(isSessionId) && new Set(e.affected).size === e.affected.length;
     case "failed": return keys(e,...base,"reason") && (e.reason === "explicit-failure" || (e.step === "pause" && e.reason === "busy"));
     case "hold": case "observe": return keys(e,...base,"reason") && reasons.includes(e.reason as Reason);
     default: return false;

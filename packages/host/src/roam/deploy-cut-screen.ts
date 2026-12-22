@@ -1,12 +1,11 @@
-import { dirname, isAbsolute, resolve as resolvePath } from "node:path";
+import { isAbsolute, resolve as resolvePath } from "node:path";
 import { ProcessTerminal, TuiAltScreen } from "@earendil-works/pi-tui";
-import { DecisionScreen, type DecisionView } from "@spider/ui";
-import { canonicalJson, type IO } from "@spider/roam/deploy-wire";
-import { privateBytes, publishEvidence } from "@spider/roam/fleet-observe";
-import { CUT_REQUEST_LIMIT, encodePlanAnswer, parseCutRequest, type CutBinding } from "@spider/roam/deploy-cut-decision";
+import { DecisionScreen, type DecisionView } from "../../../ui/src/decisions/decision-screen";
+import type { IO } from "@spider/roam/deploy-wire";
+import { openPlanDecision, type PlanDecisionFiles } from "@spider/roam/deploy-cut-decision";
 
 export type CutScreenControls = {closed:Promise<void>;setViewport(height:()=>number,redraw:()=>void):void};
-export type CutScreenFiles = {request:string;answer:string;current():CutBinding|Promise<CutBinding>};
+export type CutScreenFiles = PlanDecisionFiles;
 export type CutScreenPorts = {
   // The binding must prove this is an independent local Mac terminal using
   // the saved CLI, and resolve the current run's recorded challenge only.
@@ -30,26 +29,16 @@ export function createApprovePlan(p:CutScreenPorts):(root:string,id:string,io:IO
     if (!p.terminal()) {io.err("An independent terminal is required.\n"); return 1;}
     try {
       if (!isAbsolute(root) || resolvePath(root) !== root || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(id)) throw Error("invalid-input");
-      const files = await p.resolve(root,id);
-      if (!isAbsolute(files.request) || resolvePath(files.request) !== files.request ||
-          !isAbsolute(files.answer) || resolvePath(files.answer) !== files.answer ||
-          dirname(files.request) !== dirname(files.answer) || files.request === files.answer) throw Error("invalid-input");
-      const request = privateBytes(files.request,CUT_REQUEST_LIMIT), cut = parseCutRequest(request);
-      const verify = async () => {
-        const current = await files.current(), now = p.now();
-        if (!privateBytes(files.request,CUT_REQUEST_LIMIT).equals(request) || canonicalJson(current) !== canonicalJson(cut.binding) ||
-            !Number.isSafeInteger(now) || now < current.windowStart || now >= current.expires) throw Error("stale-decision");
-      };
-      await verify();
+      const cut = await openPlanDecision(await p.resolve(root,id),() => p.now());
       const state:{saved:null|"approve"|"decline";closed:boolean;pending?:Promise<void>} = {saved:null,closed:false};
       let height = () => 24, redraw = () => {};
       let finish:() => void = () => {};
       const finished = new Promise<void>(resolve => {finish = resolve;});
       const b = cut.binding, scope = b.scopeDocument;
-      const machines = scope.machines.map(m => `Site: ${m.id}\nCore: ${m.core}\nOld build: ${m.build}`).join("\n");
+      const machines = scope.machines.map(m => `Site: ${m.id}\nCore: ${m.core}\nOld build: ${m.build}\nHelper: ${scope.helper[m.id].sha256} (${scope.helper[m.id].platform}/${scope.helper[m.id].arch} ${scope.helper[m.id].nodePath}, native: ${scope.helper[m.id].nativeFrom})`).join("\n");
       const row:DecisionView = {
         id:"D1", title:"Approve Ledger conversion", revision:b.revision, seenRevision:0, multiSelect:false,
-        why:`Cohort: ${b.cohort}\nPlan digest: ${b.plan}\nScope digest: ${b.scope}\nRelease: ${b.release}\nBackup proof: ${b.backup}\nHolds: 0\nExpires: ${new Date(b.expires).toISOString()}\nConversion is irreversible after the first apply intent.\nEnvironment: ${scope.environment}\nHelper: ${scope.helper}\n${machines}\nCommand: ${scope.command}\nPolicy: ${scope.policy}\nSuccessor: ${scope.successor ?? "none"}\nSaved session: ${scope.controller}\nRouter: ${scope.router}`,
+        why:`Cohort: ${b.cohort}\nPlan digest: ${b.plan}\nScope digest: ${b.scope}\nRelease: ${b.release}\nBackup proof: ${b.backup}\nHolds: 0\nExpires: ${new Date(b.expires).toISOString()}\nConversion is irreversible after the first apply intent.\nEnvironment: ${scope.environment}\nHelper manifest: ${scope.helperManifestSha256}\n${machines}\nCommand: ${scope.command}\nPolicy: ${scope.policy}\nSuccessor: ${scope.successor ?? "none"}\nSaved session: ${scope.controller}\nRouter: ${scope.router}`,
         question:"Approve this exact repeated plan?",
         options:[{label:decline,effect:"Do not authorize the conversion."},{label:approve,effect:"Authorize the irreversible conversion of this exact plan."}],
       };
@@ -65,10 +54,7 @@ export function createApprovePlan(p:CutScreenPorts):(root:string,id:string,io:IO
           const choice = draft.answer.labels[0] === approve ? "approve" : "decline";
           state.pending = (async () => {
             try {
-              await verify();
-              if (state.closed) return;
-              publishEvidence(files.answer,encodePlanAnswer(request,choice));
-              state.saved = choice;
+              if (await cut.save(choice,() => state.closed)) state.saved = choice;
             } finally {finish();}
           })().catch(() => {});
         },

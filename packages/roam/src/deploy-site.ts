@@ -1,5 +1,6 @@
 import type { Ref } from "./deploy-site-ref";
 export type { Ref } from "./deploy-site-ref";
+import {inertNotice} from './deploy-legacy-shim';
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, constants, fsyncSync, lstatSync, openSync, readdirSync, realpathSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
@@ -35,7 +36,7 @@ import type { MigrationState } from "./fleet-migration";
 export async function requireColdBeforeBackup(state: MigrationState, site: Site, route: PinnedCoreRoute,
   fence: SiteFenceIO, at: Ref["from"], port: Cold): ReturnType<Cold> {
   const seal = canonicalJson({ site, route, at });
-  const fixed = productionSiteFence(state, site, route, fence);
+  const fixed = productionSiteFence(state, site, route, fence, state.spec.cut.mode);
   const used = new Set([at.slot]);
   const read = async () => {
     const fresh = await fence.readback(at);
@@ -203,9 +204,14 @@ export type SitePorts = {
   authorizeAbort?(run: FleetRun, failed: import("./fleet-record").Entry, request: Request | null): Promise<import("./deploy-abort-driver").AbortGuard | null>;
 };
 export type SitePlan = { inputs: unknown; expected: ExpectedEffect | null };
-export type SiteAdapters = Omit<SitePorts, "workerFor" | "presenceBuild" | "sessionDigest" | "restartSelectionSha256" |
+type CommonSitePorts = Pick<SitePorts, "workerFor" | "presenceBuild" | "sessionDigest" | "restartSelectionSha256" |
   "adoptionSelectionDigest" | "parseLaunchEvidence" | "stageProofRef" | "pauseProof" | "parseReplacements" | "checkPeerBindings">;
-export function bindSitePorts(adapters: SiteAdapters): SitePorts {
+// Ledger owns pause settlement and restoration in its root journal. A trial
+// has no compatible abort path, publication, activation or service grants.
+type LedgerAdapters = {cut?:Cut} & ({ledger:'trial'} | ({ledger:'apply'} & Pick<SitePorts,'peerBindings'|'eligiblePeers'|'serviceInputs'>));
+export type SiteAdapters = Omit<SitePorts,keyof CommonSitePorts> | LedgerAdapters;
+type BoundPorts = CommonSitePorts & SiteAdapters;
+export function bindSitePorts(adapters: SiteAdapters): BoundPorts {
   return { ...adapters, workerFor, presenceBuild, sessionDigest, restartSelectionSha256, adoptionSelectionDigest,
     parseLaunchEvidence, parseReplacements, checkPeerBindings, pauseProof,
     async stageProofRef(run, q, stage) {
@@ -230,7 +236,8 @@ export function migrationPin(run: FleetRun, journal: MigrationJournal, machine: 
   check(digest.test(artifact.sha256) && Number.isSafeInteger(artifact.bytes) && artifact.bytes >= 0 &&
     /^[a-z0-9-]{1,32}(\.[a-z0-9]{1,8})?$/.test(artifact.name) && from.run === run.spec.run && digest.test(from.action) &&
     (["act", "in", "inputs"].includes(from.slot) || /^observe-[a-f0-9]{32}$/.test(from.slot)));
-  const matches = journal.producers(run).filter(p => p.machine === machine && same(p.ref, ref));
+  const matches = journal.producers(run).filter(p => p.machine === machine && p.ref.from.action === from.action &&
+    p.ref.from.slot === from.slot && p.ref.artifact.name === artifact.name && same(p.ref, ref));
   check(matches.length === 1);
   return structuredClone(matches[0]);
 }
@@ -255,7 +262,7 @@ function adoptedRows(run: FleetRun, target: MachineId, record: SiteRecord): Adop
     return [{ session, ...proof.owner, launch: proof.ref }];
   });
 }
-function installedJobs(run: FleetRun, record: SiteRecord, ports: SitePorts, site: Site, node: Pin) {
+function installedJobs(run: FleetRun, record: SiteRecord, ports: BoundPorts, site: Site, node: Pin) {
   const ref = record.replacements;
   check(ref);
   const { replacements } = ports.parseReplacements(savedBytes(run, ref), run.spec.run, ref.from.action);
@@ -270,7 +277,7 @@ function installedJobs(run: FleetRun, record: SiteRecord, ports: SitePorts, site
 }
 
 /** Build both sides of a grant from saved pins, never the resulting installation. */
-export async function planSite(run: FleetRun, action: Action, site: Site, pins: SitePins, record: SiteRecord | null, ports: SitePorts): Promise<SitePlan> {
+export async function planSite(run: FleetRun, action: Action, site: Site, pins: SitePins, record: SiteRecord | null, ports: BoundPorts): Promise<SitePlan> {
   const { spec } = run, { target, step, session } = action, { stage, preflight } = pins;
   check(site.machine === target && (site.role === "hub") === (target === spec.hub) && stage.archiveSha256 === spec.archiveSha256 &&
     stage.workerSha256 === ports.workerFor(run, target) && stage.manifest.artifact.sha256 === stage.workerSha256 && stage.manifest.from.run === spec.run &&
@@ -294,23 +301,25 @@ export async function planSite(run: FleetRun, action: Action, site: Site, pins: 
   const abort = run.targets.find(t => t.target === target)?.abort;
   check(!ports.cut || ports.cut.mode === "apply" && !abort);
   if (abort) {
+    check(!("ledger" in ports));
     const inputs = await ports.serviceInputs(run, action, record);
     check(inputs);
     return { inputs, expected: await ports.restoreExpected(run, action, record) };
   }
-  check(journal && census);
+  check(journal && census && "serviceInputs" in ports);
   if (step === "install" || step === "verify") {
     const build = releaseBuild(spec.build);
     const observe: InstalledInputs = {
       ...pins.installed, version: 1, generation: closed, archiveSha256: spec.archiveSha256, workerSha256: stage.workerSha256,
       releaseSha256: spec.releaseSha256, build, homes, manifest: stage.manifest, releaseManifest: pins.manifest, settings, node: stage.node
     };
+    if (ports.cut) observe.shim = { ...observe.shim, sha256: hash(inertNotice(spec.run)) };
     const launchSha256 = hash(json({ launcher: observe.launcher.sha256, service: observe.service.sha256, node: stage.node.sha256, cli: join(observe.installedRoot, "dist/roam/cli.mjs") }));
     const expected = { generation: closed, filesSha256: stage.workerSha256, pointerSha256: observe.pointer.sha256, shimSha256: observe.shim.sha256, launchSha256 };
     const act: InstallInputs = {
       version: 1, archiveSha256: spec.archiveSha256, stage: stage.manifest, node: pins.node, priorTree, approval: pins.approval,
       manifest: pins.manifest, platforms: pins.platforms, roster, inhibition: { prior: external, journal }, strictness, route: preflight.route,
-      shimSha256: observe.shim.sha256, before: pins.before
+      shimSha256: pins.installed.shim.sha256, before: pins.before
     };
     check(priorTree.artifact.sha256 === pins.before.tree);
     if (site.role === "hub") {
@@ -431,7 +440,7 @@ function storeDelta(run: FleetRun, q: Request, delta: Delta) {
   immutable(deltaFile(run, q.action), data);
 }
 function authenticateDelta(run: FleetRun, delta: Delta, receipt: WireReceipt) {
-  const refs = [delta.stage, delta.roster, delta.writers, delta.external, delta.priorTree, delta.journal, delta.census, delta.replacements];
+  const refs = [delta.stage, delta.proof, delta.roster, delta.writers, delta.external, delta.priorTree, delta.journal, delta.census, delta.replacements];
   for (const ref of refs) if (ref) {
     check(ref.from.run === receipt.run && ref.from.action === receipt.action && ref.from.slot === "act" && receipt.artifacts.some(a => same(a, ref.artifact)));
   }
@@ -474,6 +483,8 @@ export function readSiteRecord(run: FleetRun, machine: MachineId): SiteRecord | 
     }
     if (intent.step === "stage") {
       check(!record && delta.roster && delta.external && delta.writers && delta.proof && delta.stage && delta.priorTree && delta.sessions && delta.jobs);
+      if (run.spec.version === 3) check(delta.proof.artifact.name === "legacy-capability.json" &&
+        delta.stage.artifact.name === "proof.json" && same(delta.proof.from, delta.stage.from));
       record = {
         roster: delta.roster, external: delta.external, writers: delta.writers, proof: delta.proof, stage: delta.stage, priorTree: delta.priorTree,
         sessions: delta.sessions.map(parseSession), jobs: delta.jobs, launches: {}, terminals: {}
@@ -512,7 +523,7 @@ function stoppedCensus(run: FleetRun, q: Request, refs: Ref[], cut?: Cut): Ref {
   check(selected);
   return selected;
 }
-async function project(run: FleetRun, q: Request, refs: Ref[], ports: SitePorts): Promise<Delta> {
+async function project(run: FleetRun, q: Request, refs: Ref[], ports: BoundPorts): Promise<Delta> {
   function find(name: string): Ref {
     const ref = refs.find(r => r.artifact.name === name);
     check(ref);
@@ -524,8 +535,10 @@ async function project(run: FleetRun, q: Request, refs: Ref[], ports: SitePorts)
       const value = strictFleetJson(savedBytes(run, roster)) as Roster;
       const external = find(value.external.name), writers = find(value.writers.name);
       check(same(external.artifact, value.external) && same(writers.artifact, value.writers) && value.jobs.every(validJob));
-      const proof = await ports.stageProofRef(run, q, stage);
-      check(proof.from.run === q.run);
+      const launch = await ports.stageProofRef(run, q, stage);
+      check(same(launch, stage));
+      const proof = ports.cut ? find("legacy-capability.json") : launch;
+      check(same(proof.from, stage.from));
       return { stage, proof, roster, priorTree, external, writers, jobs: value.jobs, sessions: value.sessions.map(parseSession) };
     }
     case "pause": return { journal: find("journal.json") };
@@ -568,10 +581,11 @@ async function project(run: FleetRun, q: Request, refs: Ref[], ports: SitePorts)
 }
 
 /** The join supplies the request codec that includes inputsSha256. Older grants fail closed. */
-export function deploySite(initial: FleetRun, channel: Pick<SitePipeline, "ctx" | "route">, approved: SitePins, ports: SitePorts): SitePipeline {
+export function deploySite(initial: FleetRun, channel: Pick<SitePipeline, "ctx" | "route">, approved: SitePins, ports: BoundPorts): SitePipeline {
   const { ctx, route } = channel, { site } = ctx, pins = structuredClone(approved);
   const machine = site.machine, spec = json(initial.spec), cut = structuredClone(ports.cut);
   check(initial.spec.machines.includes(machine) && initial.specSha256 === hash(spec) && same(pins.stage, ctx.stage));
+  if ("ledger" in ports) check(ports.ledger === cut?.mode && initial.spec.version === 3 && same(initial.spec.cut,cut));
   function bound(run: FleetRun, target: MachineId) {
     check(same(cut ?? null, ports.cut ?? null) && target === machine && run.directory === initial.directory && run.specSha256 === initial.specSha256 && same(pins.stage, ctx.stage));
     immutable(join(run.directory, `${machine}.pins`), json({ specSha256: run.specSha256, machine, pins }));
@@ -582,17 +596,17 @@ export function deploySite(initial: FleetRun, channel: Pick<SitePipeline, "ctx" 
   }
   return {
     ...channel, cut,
-    cancelled: (run, q) => ports.cancelled(run, q),
+    ...("ledger" in ports ? {} : {cancelled: ports.cancelled}),
     async authorizeAbort(run, failed, request) {
       bound(run, machine);
-      if (!ports.authorizeAbort || ports.cut || failed.intent.target!==machine ||
+      if ("ledger" in ports || !ports.authorizeAbort || ports.cut || failed.intent.target!==machine ||
           !run.targets.find(target=>target.target===machine)?.history.some(entry=>same(entry,failed))) return null;
       return ports.authorizeAbort(run,failed,request);
     },
     async restoreInputs(run, failed, action) {
       bound(run, action.target);
       const target=run.targets.find(row=>row.target===machine), record=readSiteRecord(run,machine);
-      check(!ports.cut && record && target && failed.intent.target===machine && target.history.some(entry=>same(entry,failed)) &&
+      check(!("ledger" in ports) && !ports.cut && record && target && failed.intent.target===machine && target.history.some(entry=>same(entry,failed)) &&
         failed.result?.kind==="failed" && ["pause","stop"].includes(failed.intent.step) && action.step==="resume");
       const input=await ports.serviceInputs(run,action,record), effect=await ports.restoreExpected(run,action,record);
       check(input && effect);
@@ -644,7 +658,7 @@ export function deploySite(initial: FleetRun, channel: Pick<SitePipeline, "ctx" 
       bound(run, q.target);
       check(q.action === event.action && event.target === machine && q.run === run.spec.run);
       if (event.kind !== "success") {
-        if (q.step === "pause" && event.kind !== "unpublished") {
+        if (!("ledger" in ports) && q.step === "pause" && event.kind !== "unpublished") {
           const journal = await ports.pauseJournal(run, q);
           if (journal) {
             check(journal.from.action === q.action && journal.from.run === q.run && journal.from.slot === "act" && journal.artifact.name === "journal.json");
@@ -658,7 +672,7 @@ export function deploySite(initial: FleetRun, channel: Pick<SitePipeline, "ctx" 
         await captureResults(run, { ...q, role: "observe", nonce: job }, channel, event.digest);
         const refs = await captureResults(run, q, channel, event.digest);
         if (recorded.has(q.step)) storeDelta(run, q, await project(run, q, refs, ports));
-        if (q.step === "stage") {
+        if (!("ledger" in ports) && q.step === "stage") {
           if (route) await ports.cleanup(run, ctx.site);
           else cleanupStage(ctx.site, q.run);
         }
@@ -724,7 +738,8 @@ export type ProductionProviderDependencies = {
   migrationStop?: Provider;
 };
 export function productionProviders(deps: ProductionProviderDependencies): ReadonlyMap<Phase, Provider> {
-  const verifier = createProductionInstalledVerifier(deps.install.verification).verifyProvider;
+  const migration=deps.install.migration;
+  const verifier = createProductionInstalledVerifier(deps.install.verification,migration?.record.run).verifyProvider;
   const registry = new Map(providers({
     preflightProvider, pauseProvider, stopProvider, withPauseInputs,
     pauseBindings(site, q) {

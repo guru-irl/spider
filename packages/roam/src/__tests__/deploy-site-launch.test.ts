@@ -1,5 +1,7 @@
+import {recoveryBroker,recoveryGrant} from '../deploy-recovery-grants';
+import type {RetainedSite} from '../deploy-site-record';
 import {randomUUID} from 'node:crypto';
-import {mkdirSync,mkdtempSync,realpathSync,rmSync} from 'node:fs';
+import {mkdirSync,mkdtempSync,realpathSync,rmSync,lstatSync} from 'node:fs';
 import {join} from 'node:path';
 import {expect,it,onTestFinished} from 'vitest';
 import {actionId,artifactPath,canonicalJson,encodeRequest,type Request,type Site} from '../deploy-wire';
@@ -32,4 +34,23 @@ it('does not reserve a launch for altered inputs',()=>{
   const {site,q,spec,inputs}=fixture();
   expect(()=>reserveLaunch(site,q,spec,Buffer.from('{}'))).toThrow('trial-launch-mismatch');
   expect(()=>reserveLaunch(site,q,spec,inputs)).not.toThrow();
+});
+
+it.each(['trial','apply'])('selects the broker check from the restored tree and the local resume start in %s',mode=>{
+  const {site,q}=fixture(),machine=site.machine,run=q.run,treeSha256='b'.repeat(64);
+  const install={packageDir:site.root,treeSha256,legacy:{nativeRoot:site.root,nativeSha256:'a'.repeat(64)}};
+  const approved={run,cut:{mode,old:{[machine]:treeSha256}},workers:{[machine]:q.workerSha256}};
+  const spec=Buffer.from(canonicalJson(approved));
+  const root={intent:{step:'restore',target:machine,action:'d'.repeat(64)},intentAt:10,worker:q.workerSha256,nonce:q.nonce,ordinal:5,revision:7,result:null};
+  const state={spec:approved,specSha256:sha(spec),roots:[root],revision:8,progress:{converted:false},firstApply:null,applyIntent:null};
+  const record={site,run,approved,state,install,snapshot:{installed:structuredClone(install)},document(){throw Error('unexpected broker document');}} as unknown as RetainedSite;
+  const {request}=recoveryGrant(record,record.state.roots[0],'resume');
+  reserveLaunch(site,request,spec,Buffer.from('{}'));
+  const after=lstatSync(artifactPath(site,run,request.action,'act','started.json')).ctimeMs;
+  expect(recoveryBroker(record)).toEqual({legacyBroker:{treeSha256,packageDir:site.root,after}});
+  Object.assign(state,{firstApply:{}});
+  expect(()=>recoveryBroker(record)).toThrow('trial-launch-grant');
+  Object.assign(state,{firstApply:null});
+  delete (install as {legacy?:unknown}).legacy;
+  expect(()=>recoveryBroker(record)).toThrow('trial-tree-mismatch');
 });

@@ -6,7 +6,8 @@ import type { CensusResult } from "./deploy-roster";
 import type { DeployRoute } from "./deploy-route-types";
 import { canonicalJson } from "./deploy-wire";
 import type { Digest, FleetRun } from "./fleet-record";
-import { changedTrialSites, trialRestoreTargets, trialSettled, migrationJournal, type ChildRequest, type ChildVerb, type MigrationEvent, type MigrationJournal, type MigrationState, type Pin, type MigrationSpec, type MigrationPorts } from "./fleet-migration";
+import { applyRestoreSettled, changedTrialSites, requireApplyUnlatched, trialRestoreTargets, trialSettled, migrationJournal, type ChildRequest, type ChildVerb, type MigrationEvent, type MigrationJournal, type MigrationState, type Pin, type MigrationSpec, type MigrationPorts } from "./fleet-migration";
+import { requireSettledStops } from './deploy-recovery-roster';
 
 type Site = {ctx:SettleContext;route:DeployRoute|null};
 type Cold = {census:CensusResult;restarters:RestarterCheck};
@@ -54,17 +55,19 @@ export type DriverEffects = {
   copy(source:Pin,to:MachineId,parent:Digest):Promise<Pin>;
   inputs(parent:Digest,target:MachineId,verb:ChildVerb,bytes:Buffer):Promise<Pin>;
   cold(parent:Digest,site:Site,nonce:string):Promise<{cold:Cold;proof:Proof}>;
-  observe(parent:Digest,source:Pin,nonce:string,site:Site):Promise<Pin>;
+  observe(parent:Digest,source:Pin,nonce:string,site:Site,delivery?:import('./deploy-ledger-delivery').DeliveryProof):Promise<Pin>;
   dispatch(child:Saved,site:Site):Promise<void>;
   settle(child:Saved,route:DeployRoute|null,ctx:SettleContext):Promise<Result>;
 };
 export type DriverJournal = Pick<MigrationJournal,"retirement"|"fleet"|"progress"|"stopped"|"trial"|"begin"|"finish"|"close"|"firstApply"|"pending"|"producers"> &
   Pick<DriverEffects,"check"|"read"|"copy"|"inputs"|"observe"> & {
     recoverTrial?(run:FleetRun,sites:ReadonlyMap<MachineId,Site>):Promise<'trial-restored'>;
+    recoverApply?(run:FleetRun,sites:ReadonlyMap<MachineId,Site>):Promise<'apply-restored'>;
+    canRecoverApply?(run:FleetRun):Promise<boolean>;
     stopProofs?(run:FleetRun):Promise<boolean>;
     cold(parent:Digest,site:Site,nonce:string):Promise<Cold & {writers:Pin["ref"]}>;
     restore(run:FleetRun,plan:Pin,parent:Digest):Promise<readonly Pin[]>;
-    intent(child:DriverChild):Promise<{action:Digest;fresh:boolean;ordinal:number}>;
+    intent:MigrationJournal['intent'];
     dispatch(child:DriverChild,action:Digest,site:Site):Promise<void>;
     settle(child:DriverChild,action:Digest,route:DeployRoute|null,ctx:SettleContext):Promise<Pin>;
   };
@@ -91,6 +94,72 @@ export function driverJournal(record:MigrationJournal,effects:DriverEffects):Dri
     check(c && c.parent===expected.parent && c.step===expected.step && c.verb===expected.verb && c.sample===expected.sample &&
       c.target===expected.target && c.inputsSha256===expected.inputsSha256 && same(c.input,expected.input));
     return {state,c};
+  }
+  async function recover(run:FleetRun,sites:ReadonlyMap<MachineId,Site>,mode:'trial'|'apply') {
+    let state=await record.read();
+    const outcome=mode==='trial'?'trial-restored':'apply-restored';
+    check(state.specSha256===run.specSha256 && state.spec.cut.mode===mode);
+    if (state.outcome===outcome) return outcome;
+    if (mode==='apply') requireApplyUnlatched(state);
+    else check(!state.firstApply && !state.progress.plan);
+    try {requireSettledStops(state);}
+    catch(error){
+      if(!state.events.some(e=>e.kind==='revoke-permits'))state=await record.revoke(state);
+      await effects.revoke(state);
+      throw error;
+    }
+    const targets=changedTrialSites(state);
+    check(trialRestoreTargets(state).length>0);
+    for(const child of state.children) {
+      if (child.result) continue;
+      try {
+        const member=sites.get(child.target);check(member);
+        const result=await terminalChild(effects,state,child,member.route,member.ctx);
+        if (result.outcome==='unknown' || result.outcome==='unpublished') throw Error('recovery-child-unsettled');
+        state=await record.append(state.revision,result);
+      } catch(error) {
+        if(error instanceof ChildPending)throw error;
+        if(!state.events.some(e=>e.kind==='revoke-permits'))state=await record.revoke(state);
+        await effects.revoke(state);
+        throw error;
+      }
+    }
+    if(mode==='apply' && (state.pendingInputs.length || state.planned.length!==state.children.length)){
+      if(!state.events.some(e=>e.kind==='revoke-permits'))state=await record.revoke(state);
+      const reservation=state.planned.length===state.children.length+1?state.planned.at(-1)?.action??null:null;
+      state=await record.append(state.revision,{kind:'discard-prewrite',reservation,inputs:state.pendingInputs});
+    }
+    if (!(mode==='trial'?trialSettled(state):applyRestoreSettled(state))) {
+      if(!state.events.some(e=>e.kind==='revoke-permits'))state=await record.revoke(state);
+      await effects.revoke(state);
+      throw Error('recovery-writer-unsettled');
+    }
+    if (!state.events.some(e=>e.kind==='revoke-permits')) state=await record.revoke(state);
+    if (!state.roots.some(r=>r.intent.step==='restore')) await effects.revoke(state);
+    if (!targets.length) {
+      await record.close(state,outcome);
+      check((await record.read()).outcome===outcome);
+      return outcome;
+    }
+    const parentSite=targets.includes(state.spec.hub)?state.spec.hub:targets[0];
+    const parent=await record.begin(state,'restore',parentSite);
+    for (const m of targets) await record.begin(state,'restore',m);
+    state=await record.read();
+    const remaining=state.roots.filter(r=>r.intent.step==='restore' && !r.result);
+    if (remaining.some(r=>!state.proofs.some(p=>p.kind==='restored' && p.pin.ref.from.action===r.intent.action))) {
+      for(const proof of await effects.restore(state,state.progress.plan,parent)) {
+        check(proof.role==='restored' && targets.includes(proof.pin.machine));
+        state=await record.append(state.revision,proof);
+      }
+    }
+    for (const root of remaining) {
+      const proof=state.proofs.findLast(p=>p.kind==='restored' && p.pin.ref.from.action===root.intent.action);
+      check(proof);await record.finish(root.intent.action,'restore',proof.pin);
+    }
+    state=await record.read();check(state.progress.restored);
+    await record.close(state,outcome);
+    check((await record.read()).outcome===outcome);
+    return outcome;
   }
   return {
     retirement:record.retirement,fleet:record.fleet,progress:record.progress,stopped:record.stopped,trial:record.trial,close:record.close,firstApply:record.firstApply,
@@ -120,46 +189,12 @@ export function driverJournal(record:MigrationJournal,effects:DriverEffects):Dri
       }
       await record.finish(parent,phase,plan);
     },
-    async recoverTrial(run,sites) {
-      let state=await record.read();
-      check(state.specSha256===run.specSha256 && state.spec.cut.mode==='trial' && !state.firstApply && !state.progress.plan);
-      if (state.outcome==='trial-restored') return 'trial-restored';
-      const targets=changedTrialSites(state);
-      check(trialRestoreTargets(state).length>0);
-      for(const child of state.children) {
-        if (child.result) continue;
-        const member=sites.get(child.target);check(member);
-        const result=await terminalChild(effects,state,child,member.route,member.ctx);
-        if (result.outcome==='unknown') throw Error('trial-child-unsettled');
-        state=await record.append(state.revision,result);
-      }
-      if (!trialSettled(state)) throw Error('trial-writer-unsettled');
-      if (!state.events.some(e=>e.kind==='revoke-permits')) state=await record.revoke(state);
-      if (!state.roots.some(r=>r.intent.step==='restore')) await effects.revoke(state);
-      if (!targets.length) {
-        await record.close(state,'trial-restored');
-        check((await record.read()).outcome==='trial-restored');
-        return 'trial-restored';
-      }
-      const parentSite=targets.includes(state.spec.hub)?state.spec.hub:targets[0];
-      const parent=await record.begin(state,'restore',parentSite);
-      for (const m of targets) await record.begin(state,'restore',m);
-      state=await record.read();
-      const remaining=state.roots.filter(r=>r.intent.step==='restore' && !r.result);
-      if (remaining.some(r=>!state.proofs.some(p=>p.kind==='restored' && p.pin.ref.from.action===r.intent.action))) {
-        for(const proof of await effects.restore(state,null,parent)) {
-          check(proof.role==='restored' && targets.includes(proof.pin.machine));
-          state=await record.append(state.revision,proof);
-        }
-      }
-      for (const root of remaining) {
-        const proof=state.proofs.findLast(p=>p.kind==='restored' && p.pin.ref.from.action===root.intent.action);
-        check(proof);await record.finish(root.intent.action,'restore',proof.pin);
-      }
-      state=await record.read();check(state.progress.restored);
-      await record.close(state,'trial-restored');
-      check((await record.read()).outcome==='trial-restored');
-      return 'trial-restored';
+    async recoverTrial(run,sites) {return await recover(run,sites,'trial') as 'trial-restored';},
+    async recoverApply(run,sites) {return await recover(run,sites,'apply') as 'apply-restored';},
+    async canRecoverApply(run) {
+      const state=await record.read();
+      check(state.specSha256===run.specSha256 && state.revision>=run.revision);
+      try {requireApplyUnlatched(state);return true;} catch {return false;}
     },
     async restore(run,plan,parent) {
       let state = await record.read();
@@ -209,9 +244,9 @@ export function driverJournal(record:MigrationJournal,effects:DriverEffects):Dri
       await record.append(state.revision,{kind:"transfer",parent,source,pin});
       return pin;
     },
-    async observe(parent,source,nonce,site) {
+    async observe(parent,source,nonce,site,delivery) {
       const state = await record.read();
-      const pin = await effects.observe(parent,source,nonce,site);
+      const pin = await effects.observe(parent,source,nonce,site,delivery);
       check(pin.ref.from.slot===slot(nonce));
       await record.append(state.revision,{kind:"observation",parent,source,pin});
       return pin;
@@ -224,7 +259,7 @@ export function driverJournal(record:MigrationJournal,effects:DriverEffects):Dri
       await record.append(state.revision,proof);
       return {...cold,writers:proof.writers??proof.observation};
     },
-    async intent(child) {
+    async intent(child,latch) {
       const id = key(child.parent,child.target), prior = selected.get(id);
       if (prior) {
         check(prior.verb===child.verb && prior.pin.ref.artifact.sha256===child.inputsSha256);
@@ -237,7 +272,7 @@ export function driverJournal(record:MigrationJournal,effects:DriverEffects):Dri
           await record.append(state.revision,{kind:"inputs",parent:child.parent,verb:child.verb,pin:prior.pin});
         }
       }
-      const grant = await record.intent(child);
+      const grant = await record.intent(child,latch);
       selected.delete(id);
       if (grant.fresh) fresh.add(grant.action);
       return grant;

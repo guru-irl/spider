@@ -1,6 +1,4 @@
 import { gzipSync } from "node:zlib";
-// @ts-expect-error The release shim is an executable JavaScript build helper.
-import { SQLITE_SHIM_GUARD_MARKER } from "../../../scripts/extension-shim.mjs";
 import { selectedRemoteSource } from "./selected-remote-source";
 import authSource from "./auth.ts?raw";
 import receiptSource from "./release-receipt.ts?raw";
@@ -100,7 +98,9 @@ export function formatTargetSetupLoadFailure(cause: ProvisionCause | undefined):
 export const isProvisionFailureDiagnostic = (reason: string): boolean =>
   provisionFailureDiagnostic.test(reason) || targetSetupLoadDiagnostic.test(reason);
 
-const sqliteGuardMarkerPrefix = SQLITE_SHIM_GUARD_MARKER.replace(/[0-9]+$/, "");
+// Match the wire prefix across release versions. Importing the generator
+// here would bundle the Pi extension template into the standalone supervisor.
+const sqliteGuardMarkerPrefix = "// spider sqlite-addon-guard:v";
 
 const provisionSource: string = selectedRemoteSource + "\n" + authForRemote + "\n" + receiptSource + "\n" + releaseRequestSource + "\n" + enrollmentConfigForRemote + enrollmentForRemote + "\n" + enrollmentSocketForRemote + intercomForRemote + "\n" + lookSource + "\n" +
   boxPiLauncherSource.replace('import { atomicWrite } from "./selected-files";', "") + String.raw`

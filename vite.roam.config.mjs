@@ -1,7 +1,7 @@
 import { defineConfig } from "vite";
 import { builtinModules } from "node:module";
 import entries from "./scripts/roam-entries.json" with { type: "json" };
-import { isExactBoxPiPin } from "./scripts/build-id.mjs";
+import { isExactBoxPiPin, pruneOrphanChunksPlugin } from "./scripts/build-id.mjs";
 import { forbiddenRoamDependency } from "./scripts/check-roam-bundle.mjs";
 import manifest from "./package.json" with { type: "json" };
 import { archiveMaps, sourcemap } from "./scripts/selection/build-maps.mjs";
@@ -26,7 +26,7 @@ export default defineConfig(({ mode }) => {
         if (source.startsWith("@earendil-works/pi-")) throw new Error(`Roaming cannot import pi packages: ${source} from ${importer}`);
         if (forbiddenRoamDependency(source)) throw new Error(`Roaming cannot import ${source} from ${importer}`);
       },
-    }, ...archiveMaps('roam')],
+    }, pruneOrphanChunksPlugin(), ...archiveMaps('roam')],
     ssr: { target: "node", noExternal: true },
     build: {
       target: "node22", outDir: "dist/roam", emptyOutDir: mode === "cli",

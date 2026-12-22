@@ -6,6 +6,7 @@ import { closeSync, fsyncSync, mkdirSync, readdirSync, writeFileSync, constants,
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import type { MachineId } from "@spider/db-core/roam/types";
 import { isMachineId } from "./machine-id";
+import { isSessionId } from "./session-id";
 
 export type Observation = { action: string; target: MachineId; at: number; job: string; digest: string; facts: Readonly<Record<string, unknown>> };
 export type ManagedReadback = { read(target: MachineId, id: string, intentAt: number): Promise<{job: string; bytes: Buffer; sha256: string; spec: {sha256: string; releaseSha256: string; roster: readonly MachineId[]}}> };
@@ -64,7 +65,7 @@ export function managedReadback(directoryPath: string): ManagedReadback {
 const fields = ["releaseSha256", "settingsSha256", "filesSha256", "shimSha256", "pointerSha256", "launchSha256", "archiveSha256", "workerSha256", "rosterSha256", "selectionSha256"];
 function validOwner(x: unknown): boolean { return x === null || (shape(x, ["pid", "birth"]) && integer(x.pid) && x.pid > 0 && text(x.birth)); }
 function validHome(x: unknown, machines: readonly MachineId[]): boolean {
-  return shape(x, ["sessionId", "machine", "epoch", "owner", "role", "build"]) && text(x.sessionId) &&
+  return shape(x, ["sessionId", "machine", "epoch", "owner", "role", "build"]) && isSessionId(x.sessionId) &&
     typeof x.machine === "string" && machines.includes(x.machine) && (x.epoch === null || integer(x.epoch)) && validOwner(x.owner) &&
     ["ordinary", "router", "controller"].includes(x.role as string) && (x.build === null || text(x.build));
 }

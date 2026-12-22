@@ -1,3 +1,6 @@
+import { scanPrivateState, UnexplainedPrivateStore } from "./deploy-private-state";
+import { userDataDirectory, userDataFile } from "./user-data-integrity";
+import { matchApprovedRoots, recheckApprovedRoots, type RootObservation } from "./deploy-site-producers";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, readdirSync, realpathSync, writeFileSync, type Stats } from "node:fs";
@@ -11,13 +14,20 @@ import { openDiagnosticSnapshot } from "./diagnostic-snapshot";
 import { parsePlacement } from "./relocate/journal";
 import { artifactPath, canonicalJson, strictFleetJson, type Artifact, type Site, type Stage, type Request } from "./deploy-wire";
 import { verifyRetirementEvidence, type RetirementAuthority } from './deploy-retirement';
-import { verifyRetirementInputs } from './deploy-retirement-inputs';
+import { validDisposablePrefixes, validRetireCounts, type RetireScope } from './deploy-cut-approval';
+import { verifyRetirementInputs, withinDisposable } from './deploy-retirement-inputs';
 import type { MigrationState } from './fleet-migration';
 import type { Digest } from "./fleet-record";
 import { formerWriters, requireWriterCoverage, type FormerWriters } from "./deploy-ledger-writers";
 
 // The caller binds this to the approved, independently obtained site scope.
+export function checkDiscoveryScope(scope:DiscoveryScope):void {
+  if (!scope || !matchApprovedRoots(scope.roots,scope.rootIdentities)) throw Error('snapshot-roots');
+  recheckApprovedRoots(scope.rootIdentities);
+}
 export type DiscoveryScope = {
+  rootIdentities: readonly RootObservation[];
+  disposablePrefixes?: readonly string[];
   roots: readonly string[];
   formerWriters: readonly {path:string;scope:"worktree"|"repo";project?:string}[];
   transcriptRoots: readonly string[];
@@ -25,7 +35,7 @@ export type DiscoveryScope = {
 };
 export type RetiredInventoryEntry = {kind:'absent-registration';path:string} |
   {kind:'stub-store'|'legacy-store';path:string;dev:string;ino:string;sha256:string};
-export type RetiredInventory = {run:string;action:string;auditSha256:string;counts:{absent:number;stub:number;legacy:number;staleBinding:number;orphanBinding:number};entries:RetiredInventoryEntry[]};
+export type RetiredInventory = {run:string;action:string;auditSha256:string;counts:RetireScope["counts"];entries:RetiredInventoryEntry[]};
 /** State must be produced by authenticated migration replay, not reconstructed from request data. */
 export type RetirementInventoryProof = {state:MigrationState;request:Request;document:Stage['manifest'];authority:RetirementAuthority;
   claim:Buffer;resultBytes:Buffer;parts:readonly {artifact:Artifact;bytes:Buffer}[];facts:Readonly<Record<string,unknown>>};
@@ -45,11 +55,11 @@ const inside = (root:string,path:string) => {const r = relative(root,path); retu
 function path(value:unknown):string {return absolute(value) ? value : fail();}
 function directory(value:string):void {
   const s = lstatSync(value);
-  if (!s.isDirectory() || s.isSymbolicLink() || realpathSync(value) !== value || process.getuid && s.uid !== process.getuid()) fail();
+  if (!userDataDirectory(s) || realpathSync(value) !== value) fail();
 }
 function regular(value:string):void {
   const s = lstatSync(value);
-  if (!s.isFile() || s.isSymbolicLink() || s.nlink !== 1 || realpathSync(value) !== value || process.getuid && s.uid !== process.getuid()) fail();
+  if (!userDataFile(s) || realpathSync(value) !== value) fail();
 }
 function withSnapshot<T>(file:string, scratchSafe:boolean, fn:(db:Database.Database)=>T):T {
   const names = readdirSync(dirname(file)), name = basename(file);
@@ -88,18 +98,28 @@ function storeScope(value:unknown):Scope {
   if (typeof value === "string" && value.startsWith("repo:")) return "repo";
   return fail();
 }
-function scan(roots:readonly string[]):Set<string> {
+function pruneStores(roots:readonly string[],prefixes:readonly string[]=[]) {
+  if (!Array.isArray(prefixes) || prefixes.length && !validDisposablePrefixes(prefixes)) fail();
+  return (file:string)=>withinDisposable(prefixes,file) || roots.some(root=>{
+    if (!inside(root,file)) return false;
+    const parts=relative(root,file).split(sep);
+    return parts.some((part,i)=>part==='scratch' && (i ? parts[i-1] : basename(root))==='.spider');
+  });
+}
+function scan(roots:readonly string[],pruned:(file:string)=>boolean,budget={remaining:LIMIT}):Set<string> {
   const files = new Set<string>(), stack = [...roots].sort(order).reverse();
-  let count = 0;
   while (stack.length) {
     const dir = stack.pop()!;
+    if (pruned(dir)) continue;
     directory(dir);
     const before = lstatSync(dir);
     const names = readdirSync(dir).sort(order);
-    count += names.length;
-    if (count > LIMIT) fail();
+    budget.remaining -= names.length;
+    if (budget.remaining < 0) fail();
     for (const name of names) {
-      const file = join(dir,name), st = lstatSync(file);
+      const file = join(dir,name);
+      if (pruned(file)) continue;
+      const st = lstatSync(file);
       if (st.isSymbolicLink()) fail();
       if (st.isDirectory()) stack.push(file);
       else if (st.isFile()) files.add(file);
@@ -119,7 +139,7 @@ const same = (a,b) => a.dev === b.dev && a.ino === b.ino && a.size === b.size &&
   a.uid === b.uid && a.nlink === 1n && b.nlink === 1n && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
 for (const file of files) {
   const first = fs.lstatSync(file,{bigint:true});
-  if (!first.isFile() || first.nlink !== 1n || (process.getuid && first.uid !== BigInt(process.getuid())) || fs.realpathSync(file) !== file) process.exit(2);
+  if (!first.isFile() || first.nlink !== 1n || (first.mode & 0o7022n) || (process.getuid && first.uid !== BigInt(process.getuid())) || fs.realpathSync(file) !== file) process.exit(2);
   const fd = fs.openSync(file,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK);
   try {
     const before = fs.fstatSync(fd,{bigint:true});
@@ -190,6 +210,7 @@ export function retiredInventoryFromProof(site:Site,proof:RetirementInventoryPro
     if (!object(audit) || !object(audit.plan) || !Array.isArray(audit.plan.observations) || !Array.isArray(expected)) fail();
     const entries:RetiredInventoryEntry[]=[];
     for (const raw of expected) {
+      if (object(raw) && raw.kind==='disposable-registration') continue;
       if (!object(raw) || !['absent-registration','stub-store','legacy-store','stale-binding','orphan-binding'].includes(String(raw.kind))) fail();
       if (raw.kind==='stale-binding' || raw.kind==='orphan-binding') continue;
       const file=path(raw.dbPath);
@@ -213,8 +234,7 @@ export function verifyRetiredInventoryFiles(retired:RetiredInventory|undefined,c
       if (!absolute(entry.path) || !covered(entry.path)) fail();
       const before=lstatSync(entry.path,{bigint:true,throwIfNoEntry:false});
       if (entry.kind==='absent-registration') {if (before) fail();continue;}
-      if (!before || !before.isFile() || before.nlink!==1n || String(before.dev)!==entry.dev || String(before.ino)!==entry.ino ||
-          process.getuid && before.uid!==BigInt(process.getuid()) || realpathSync(entry.path)!==entry.path) fail();
+      if (!before || !userDataFile(before) || String(before.dev)!==entry.dev || String(before.ino)!==entry.ino || realpathSync(entry.path)!==entry.path) fail();
       const bytes=databaseBytes(entry.path,CATALOG_BYTES),after=lstatSync(entry.path,{bigint:true});
       if (hash(bytes)!==entry.sha256 || before.dev!==after.dev || before.ino!==after.ino || before.mode!==after.mode ||
           before.uid!==after.uid || before.nlink!==after.nlink || before.size!==after.size || before.mtimeNs!==after.mtimeNs || before.ctimeNs!==after.ctimeNs) fail();
@@ -235,6 +255,7 @@ function settlementRoots(site:Site,scope:DiscoveryScope):string[] {
 
 /** Fixed global databases are settled before reading the catalog. */
 export function globalSettlementStores(site:Site,scope:DiscoveryScope):string[] {
+  checkDiscoveryScope(scope);
   try {
     const roots=settlementRoots(site,scope), covered=(p:string)=>roots.some(root=>inside(root,p));
     const required=[join(site.root,'spider.db'),join(site.root,'roam','journal.db')];
@@ -248,12 +269,14 @@ export function globalSettlementStores(site:Site,scope:DiscoveryScope):string[] 
 
 /** Read the settled catalog immutably, then lstat candidates; absent registrations are evidence, not an error. */
 export function listSettlementStores(site:Site,scope:DiscoveryScope):SettlementStoreList {
+  checkDiscoveryScope(scope);
   try {
     const roots=settlementRoots(site,scope), globals=new Set(globalSettlementStores(site,scope));
     if (!Array.isArray(scope.formerWriters) || scope.formerWriters.length>LIMIT) fail();
     const covered=(p:string)=>roots.some(root=>inside(root,p));
+    const pruned=pruneStores(roots,scope.disposablePrefixes);
     const candidates=new Set<string>();
-    const add=(value:unknown)=>{const file=path(value);if (!covered(file)) fail();if (!globals.has(file)) candidates.add(file);};
+    const add=(value:unknown)=>{const file=path(value);if (pruned(file)) return;if (!covered(file)) fail();if (!globals.has(file)) candidates.add(file);};
     for (const writer of scope.formerWriters) {if (!writer || !['worktree','repo'].includes(writer.scope)) fail();add(writer.path);}
     const catalog=join(site.root,'spider.db');
     withSnapshot(catalog,false,db=>{
@@ -266,6 +289,7 @@ export function listSettlementStores(site:Site,scope:DiscoveryScope):SettlementS
       for (const link of links) {if (typeof link.store_key!=='string' || byKey.has(link.store_key)) fail();storeScope(link.store_key);byKey.set(link.store_key,link);add(link.file);}
       for (const row of projects) {
         const project=path(row.project_key), real=path(row.real_path), dbPath=path(row.db_path);
+        if (pruned(project) || pruned(real) || pruned(dbPath)) continue;
         if (!inside(project,real) || !covered(project)) fail();add(dbPath);
         const matches=folders.filter(folder=>folder.path===project && folder.repo_key===`repo:${row.repo_key}`);
         const work=matches.length===1 ? byKey.get(String(matches[0].worktree_key)):undefined;
@@ -277,6 +301,7 @@ export function listSettlementStores(site:Site,scope:DiscoveryScope):SettlementS
         }
       }
       for (const folder of folders) {
+        if (pruned(path(folder.path))) continue;
         const work=byKey.get(String(folder.worktree_key)),repo=byKey.get(String(folder.repo_key));
         if (!work || !repo || storeScope(folder.worktree_key)!=='worktree' || storeScope(folder.repo_key)!=='repo' || work.storage!==repo.storage) fail();
         add(work.file);add(repo.file);
@@ -286,6 +311,7 @@ export function listSettlementStores(site:Site,scope:DiscoveryScope):SettlementS
         if (!byKey.has(`worktree:${row.repo_key}:${row.workspace_id}`)) add(join(path(row.path),'.spider','project.db'));
       }
       for (const row of repos) {
+        if (pruned(path(row.path))) continue;
         if (typeof row.repo_key!=='string') fail();
         if (byKey.has(`repo:${row.repo_key}`)) continue;
         const project=path(row.path),registration=projects.find(p=>(p.project_key===project || p.real_path===project) && p.git_common_dir!=null);
@@ -302,7 +328,9 @@ export function listSettlementStores(site:Site,scope:DiscoveryScope):SettlementS
         }
       }
     });
-    const walked=scan(roots);
+    const runtime=scanPrivateState(site,candidates);
+    const walked=scan(roots,file=>file===runtime.root || pruned(file),{remaining:LIMIT-runtime.selected.size});
+    for(const file of runtime.selected)walked.add(file);
     for (const file of walked) {
       if (/\.(?:db|sqlite|sqlite3)$/i.test(file)) add(file);
       const sidecar=/^(.*?)(?:-wal|-shm|-journal|-mj.*)$/.exec(file);
@@ -312,14 +340,17 @@ export function listSettlementStores(site:Site,scope:DiscoveryScope):SettlementS
     for (const file of [...candidates].sort(order)) {
       const st=lstatSync(file,{throwIfNoEntry:false});
       if (!st) {absent.push(file);continue;}
-      if (!st.isFile() || st.isSymbolicLink() || st.nlink!==1 || process.getuid && st.uid!==process.getuid() || realpathSync(file)!==file) fail();
+      if (!userDataFile(st) || realpathSync(file)!==file) fail();
       stores.push(file);
     }
+    runtime.recheck();
+    checkDiscoveryScope(scope);
     return {version:1,machine:site.machine,root:site.root,stores,absent};
-  } catch {return fail();}
+  } catch(error) {if(error instanceof UnexplainedPrivateStore)throw error;return fail();}
 }
 
 export async function discoverEnrolledSources(site:Site, scope:DiscoveryScope, proof?:RetirementInventoryProof, preSettlement?:FormerWriters):Promise<Inventory> {
+  checkDiscoveryScope(scope);
   if (!scope) return fail();
   const target = structuredClone(site), approved = structuredClone(scope), retired=proof && retiredInventoryFromProof(target,proof);
   const unchanged = () => canonicalJson(site) === canonicalJson(target) && canonicalJson(scope) === canonicalJson(approved) &&
@@ -338,11 +369,18 @@ export async function discoverSources(site:Site, scope?:DiscoveryScope, proof?:R
     if (!scope || !Array.isArray(scope.roots) || !scope.roots.length || !Array.isArray(scope.formerWriters) ||
         !Array.isArray(scope.transcriptRoots) || !Array.isArray(scope.state) ||
         [scope.roots,scope.formerWriters,scope.transcriptRoots,scope.state].some(v => v.length > LIMIT)) fail();
+    checkDiscoveryScope(scope);
     const roots = [...new Set(scope.roots.map(path))].sort(order);
     for (const root of roots) directory(root);
     const top = roots.filter(root => !roots.some(other => other !== root && inside(other,root)));
     const covered = (p:string) => top.some(root => inside(root,p));
     const retired=proof && retiredInventoryFromProof(site,proof), retiredPaths=new Set(retired?.entries.map(entry=>entry.path) ?? []);
+    const pruned=pruneStores(top,scope.disposablePrefixes);
+    if (proof) {
+      const pinned=proof.authority.scope(proof.state.spec);
+      if (hash(canonicalJson(pinned))!==proof.state.spec.cut.scope ||
+          canonicalJson(pinned.retire?.[site.machine]?.disposablePrefixes ?? [])!==canonicalJson(scope.disposablePrefixes ?? [])) fail();
+    }
     const checkRetired=()=>verifyRetiredInventoryFiles(retired,covered);
     checkRetired();
     const temporary = path(tmpdir());
@@ -355,7 +393,7 @@ export async function discoverSources(site:Site, scope?:DiscoveryScope, proof?:R
     const global = join(site.root,"spider.db"), files = new Map<string,Entry>();
     const add = (file:unknown, scope:Scope, project?:unknown) => {
       const p = path(file), owner = project === undefined || project === null ? undefined : path(project);
-      if (!covered(p) || owner && !covered(owner) || p === global) fail();
+      if (!covered(p) || pruned(p) || owner && (!covered(owner) || pruned(owner)) || p === global) fail();
       let entry = files.get(p);
       if (!entry) {entry = {scope,owners:new Set()}; files.set(p,entry);}
       if (entry.scope !== scope || scope === "worktree" && owner && entry.owners.size && !entry.owners.has(owner)) fail();
@@ -386,6 +424,10 @@ export async function discoverSources(site:Site, scope?:DiscoveryScope, proof?:R
       const folders = rows(db,"roam_folder_associations","path,worktree_key,repo_key");
       const workspaces = rows(db,"roam_workspace_maps","repo_key,workspace_id,path");
       const repos = rows(db,"roam_repo_maps","repo_key,path");
+      for (const r of rows(db,"session_bindings","worktree_root")) if (pruned(path(r.worktree_root))) fail();
+      for (const r of rows(db,"run_routes","db_path")) if (pruned(path(r.db_path))) fail();
+      for (const r of [...folders,...workspaces,...repos]) if (pruned(path(r.path))) fail();
+      for (const r of projects) if (pruned(path(r.real_path))) fail();
       const cursors = rows(db,"roam_cursors","peer_machine,peer_stream");
       const locations = rows(db,"roam_locations","session_id,file");
       const byKey = new Map<string,Row>();
@@ -457,7 +499,14 @@ export async function discoverSources(site:Site, scope?:DiscoveryScope, proof?:R
       if (has("roam_operations") && db.prepare("SELECT 1 FROM roam_operations WHERE result_json IS NULL OR typeof(result_json) <> 'text' OR json_valid(result_json) = 0 OR json_type(result_json) <> 'object' LIMIT 1").get()) fail();
       if (has("freeze_journal") && db.prepare("SELECT 1 FROM freeze_journal WHERE state IS NULL OR state NOT IN ('complete','aborted') LIMIT 1").get()) fail();
     });
-    const walked = scan(top);
+    const runtime=scanPrivateState(site,new Set([...files.keys(),...retiredPaths]));
+    const budget={remaining:LIMIT-runtime.selected.size};
+    const walked=scan(top,file=>file===runtime.root || pruned(file),budget);
+    for(const file of runtime.selected){
+      walked.add(file);
+      // Keep each selected sidecar under its actual name, including mixed case.
+      if(!files.has(file) && !retiredPaths.has(file))state.add(file);
+    }
     const auxiliary = [join(site.root,"usage.db"),join(roam,"intercom","queue.db")];
     for (const file of auxiliary) if (walked.has(file)) {if (files.has(file)) fail(); state.add(file);}
     for (const name of ["locks","v0-locks","move-folder-locks"]) {
@@ -497,6 +546,17 @@ export async function discoverSources(site:Site, scope?:DiscoveryScope, proof?:R
         }
       });
     }
+    runtime.checkTranscripts(transcriptRoots);
+    // Explicit references still receive normal coverage. Never recursively
+    // select the runtime tree itself (or an ancestor) as a backup input.
+    const selectedDirs:string[]=[];
+    for(const file of new Set([...state,...transcriptRoots])){
+      if(inside(file,runtime.root))fail();
+      if(!inside(runtime.root,file))continue;
+      if(lstatSync(file).isDirectory())selectedDirs.push(file);
+      else walked.add(file);
+    }
+    for(const file of scan(selectedDirs,pruned,budget))walked.add(file);
     if (!walked.has(global)) fail();
     for (const entry of retired?.entries ?? []) if (entry.kind!=='absent-registration') {
       if (!walked.has(entry.path) || files.has(entry.path)) fail();state.add(entry.path);
@@ -524,7 +584,7 @@ export async function discoverSources(site:Site, scope?:DiscoveryScope, proof?:R
       directory(r);
       if ([...transcriptRoots].some(other => other !== r && inside(other,r))) fail();
       state.add(r);
-      for (const file of walked) if (inside(r,file) && file.endsWith(".jsonl")) state.add(file);
+      for (const file of walked) if (inside(r,file) && /\.jsonl$/i.test(file)) state.add(file);
     }
     for (const file of state) {
       if (!covered(file)) fail();
@@ -546,8 +606,10 @@ export async function discoverSources(site:Site, scope?:DiscoveryScope, proof?:R
     checkRetired();
     const body = {sources,stores:[global,...files.keys()].sort(order),state:[...state].sort(order),replyBytes:identity.limits.replyBytes,...(retired?{retired}:{})};
     if (canonicalJson(readLocalIdentity(site.root)) !== canonicalJson(identity)) fail();
+    runtime.recheck();
+    checkDiscoveryScope(scope);
     return {...body,digest:digestInventory(body)};
-  } catch {return fail();}
+  } catch(error) {if(error instanceof UnexplainedPrivateStore)throw error;return fail();}
 }
 
 export function checkRetiredInventory(input:Inventory,run:string):void {
@@ -555,9 +617,8 @@ export function checkRetiredInventory(input:Inventory,run:string):void {
   if (input.retired) {
     const retired=input.retired, keys=Object.keys(retired).sort().join(',');
     if (keys!=='action,auditSha256,counts,entries,run' || retired.run!==run || !/^[a-f0-9]{64}$/.test(retired.action) ||
-        !/^[a-f0-9]{64}$/.test(retired.auditSha256) || !Array.isArray(retired.entries) || !object(retired.counts) ||
-        Object.keys(retired.counts).sort().join(',')!=='absent,legacy,orphanBinding,staleBinding,stub' ||
-        Object.values(retired.counts).some(n=>!Number.isSafeInteger(n) || n<0) || retired.counts.orphanBinding!==0) fail();
+        !/^[a-f0-9]{64}$/.test(retired.auditSha256) || !Array.isArray(retired.entries) || !validRetireCounts(retired.counts) ||
+        retired.counts.orphanBinding!==0) fail();
     const seen=new Set<string>(),counts={absent:0,stub:0,legacy:0};
     for (const entry of retired.entries) {
       if (!entry || !absolute(entry.path) || seen.has(entry.path) || input.stores.includes(entry.path)) fail();seen.add(entry.path);

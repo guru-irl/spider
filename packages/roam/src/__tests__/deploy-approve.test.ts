@@ -1,3 +1,6 @@
+import { resolveDecisionProject } from "../../../host/src/decisions/project";
+import { piSessionId } from "./deploy-session-fixture";
+import {helperPins} from './deploy-helper-fixture';
 import Database from "better-sqlite3";
 import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { gzipSync } from "node:zlib";
@@ -30,7 +33,8 @@ function archive(files:Record<string,string>):Buffer {
   }
   return gzipSync(Buffer.concat([...chunks,Buffer.alloc(1024)]));
 }
-const session = "00000000-0000-4000-8000-000000000001";
+const session = piSessionId();
+const hub = "00000000-0000-4000-8000-000000000001";
 const migration:MigrationApproval = {scopeSha256:"1".repeat(64),contextSha256:"2".repeat(64),environment:"isolated",window:{start:0,end:Number.MAX_SAFE_INTEGER},mode:"trial"};
 const scope:DecisionScope = { archivePrefix:"0123456789ab", releaseSha256:"a".repeat(64), operation:"trial",migration,
   cohort:["alpha","beta","delta","epsilon","eta","gamma","theta","zeta"] };
@@ -39,9 +43,9 @@ test("retains a scope with stale-binding counts for explicit approval", ({onTest
   const root=mkdtempSync(join(tmpdir(),"deploy-cut-input-"));
   onTestFinished(()=>rmSync(root,{recursive:true,force:true}));
   const machines=Array.from({length:8},(_,n)=>({id:`00000000-0000-4000-8000-${String(n+1).padStart(12,"0")}`,core:`core-${n}`,build:"a".repeat(64)}));
-  const input:Scope={machines,controller:session,router:session,command:"c".repeat(64),successor:null,helper:"d".repeat(64),policy:"e".repeat(64),release:"f".repeat(64),environment:"isolated",
+  const input:Scope={machines,controller:session,router:session,command:"c".repeat(64),successor:null,helperManifestSha256:'a'.repeat(64),helper:helperPins(machines.map(m=>m.id),"d".repeat(64)),policy:"e".repeat(64),release:"f".repeat(64),environment:"isolated",
     limits:Object.fromEntries(machines.map(m=>[m.id,{partBytes:1234,planBytes:5678}])),
-    retire:{[session]:{expectSha256:"a".repeat(64),protectSha256:"b".repeat(64),counts:{absent:1,stub:0,legacy:0,staleBinding:2,orphanBinding:0}}}};
+    retire:{[hub]:{expectSha256:"a".repeat(64),protectSha256:"b".repeat(64),counts:{absent:1,stub:0,legacy:0,staleBinding:2,orphanBinding:0}}}};
   const described=describeCutScope(input,migration.window), file=join(root,"scope.json");
   writeFileSync(file,canonicalJson(input),{mode:0o600});
   const approval={...migration,scopeSha256:described.scopeSha256,contextSha256:described.contextSha256};
@@ -65,9 +69,13 @@ test("only the selected answered option authorizes the exact release and cohort"
   const effect = `Approve trial release ${"a".repeat(64)} archive 0123456789ab cohort alpha,beta,delta,epsilon,eta,gamma,theta,zeta ledger-v15 mode trial scope ${migration.scopeSha256} context ${migration.contextSha256} environment isolated window 0-${Number.MAX_SAFE_INTEGER}.`;
   expect(decisionApprovalText(scope)).toBe(effect);
   const counts={absent:1,stub:2,legacy:3,staleBinding:0,orphanBinding:0};
-  const retirement=decisionApprovalText({...scope,retire:{[session]:counts}});
-  expect(retirement).toContain(`${session}: absent 1, stub 2, legacy 3, stale binding 0, orphan binding 0`);
+  const retirement=decisionApprovalText({...scope,retire:{[hub]:counts}});
+  expect(retirement).toContain(`${hub}: absent 1, stub 2, legacy 3, stale binding 0, orphan binding 0`);
   expect(retirement).toContain("The trial does not undo retirement.");
+  const disposable=decisionApprovalText({...scope,retire:{[hub]:{...counts,disposablePrefixes:["/trees","/work"],
+    disposable:3,tables:{projects:2,run_routes:1},content:{stores:2,openTodos:1,todos:4,decisions:5,runs:6,sessions:7}}}});
+  for(const detail of ['"/trees"','"/work"','disposable 3','projects 2','run_routes 1','stores 2','open todos 1','all todos 4','decisions 5','runs 6','sessions 7'])
+    expect(disposable).toContain(detail);
   expect(()=>decisionApprovalText({...scope,cohort:scope.cohort.slice(1)})).toThrow();
   const options = [{label:"Approve",effect},{label:"Decline",effect:"Do not start this deployment."}];
   writer.prepare("INSERT INTO decisions VALUES (?,?,?,?,?,?,?,?)").run(session,173,"answered",2,4,123,JSON.stringify(options),JSON.stringify({kind:"options",labels:["Approve"]}));
@@ -75,7 +83,7 @@ test("only the selected answered option authorizes the exact release and cohort"
   onTestFinished(() => db.close());
   const before = writer.prepare("SELECT * FROM decisions").get();
   expect(readDeployDecision(db,session,"D173",scope)).toEqual({session,number:173,revision:2,answerSeq:4});
-  expect(() => readDeployDecision(db,session,"D173",{...scope,retire:{[session]:counts}})).toThrow();
+  expect(() => readDeployDecision(db,session,"D173",{...scope,retire:{[hub]:counts}})).toThrow();
   expect(() => readDeployDecision(db,session,"D173",{...scope,operation:"migration"})).toThrow();
   expect(() => readDeployDecision(db,session,"D173",{...scope,archivePrefix:"0123456789ac"})).toThrow();
   expect(() => readDeployDecision(db,session,"D173",{...scope,cohort:scope.cohort.slice(1)})).toThrow();
@@ -96,11 +104,13 @@ test("a saved approval has a fresh attempt and consumes the decision once", asyn
   onTestFinished(() => rmSync(root,{recursive:true,force:true}));
   const decision = {project:"project-fixture",session,number:173,revision:2,answerSeq:4};
   const input = {archiveSha256:"c".repeat(64),releaseSha256:scope.releaseSha256,manifestSha256:"d".repeat(64),
-    platformsSha256:"e".repeat(64),hub:session,peers:Array.from({length:7},(_,i) => ({uuid:`00000000-0000-4000-8000-${String(i+2).padStart(12,"0")}`,core:`core-${i+2}`})),
+    platformsSha256:"e".repeat(64),hub,peers:Array.from({length:7},(_,i) => ({uuid:`00000000-0000-4000-8000-${String(i+2).padStart(12,"0")}`,core:`core-${i+2}`})),
     controller:session,cohort:scope.cohort,operation:"trial" as const,migration,decision};
+  await expect(saveDeployApproval(root,{...input,hub:session})).rejects.toThrow("approval-invalid");
+  await expect(saveDeployApproval(root,input,()=>session)).rejects.toThrow("approval-attempt-invalid");
   const approval = await saveDeployApproval(root,input,()=>"00000000-0000-4000-8000-000000000003");
   expect(approval).toEqual({version:1,attempt:"00000000-0000-4000-8000-000000000003",archiveSha256:input.archiveSha256,
-    manifestSha256:input.manifestSha256,platformsSha256:input.platformsSha256,hub:session,peers:input.peers,controller:session});
+    manifestSha256:input.manifestSha256,platformsSha256:input.platformsSha256,hub,peers:input.peers,controller:session});
   expect(await readApproval(root,input.archiveSha256)).toEqual(approval);
   await expect(saveDeployApproval(root,{...input,archiveSha256:"f".repeat(64)},()=>"00000000-0000-4000-8000-000000000004")).rejects.toThrow();
   await expect(saveDeployApproval(root,{...input,archiveSha256:"f".repeat(64),decision:{...decision,number:174}},()=>"00000000-0000-4000-8000-000000000003")).rejects.toThrow();
@@ -110,7 +120,7 @@ test("a trial attempt cannot authorize conversion or be consumed twice", async (
   const root = mkdtempSync(join(tmpdir(),"deploy-attempt-"));
   onTestFinished(() => rmSync(root,{recursive:true,force:true}));
   const input = {archiveSha256:"c".repeat(64),releaseSha256:scope.releaseSha256,manifestSha256:"d".repeat(64),
-    platformsSha256:"e".repeat(64),hub:session,peers:Array.from({length:7},(_,i) => ({uuid:`00000000-0000-4000-8000-${String(i+2).padStart(12,"0")}`,core:`core-${i+2}`})),
+    platformsSha256:"e".repeat(64),hub,peers:Array.from({length:7},(_,i) => ({uuid:`00000000-0000-4000-8000-${String(i+2).padStart(12,"0")}`,core:`core-${i+2}`})),
     controller:session,cohort:scope.cohort,operation:"trial" as const,migration};
   const approval = await saveDeployApproval(root,input,()=>"00000000-0000-4000-8000-000000000003");
   const release = {archiveSha256:input.archiveSha256,releaseSha256:input.releaseSha256,build:"fixture",pi:"fixture",lockSha256:"a".repeat(64),readyAt:1,schema:14};
@@ -122,11 +132,25 @@ test("a trial attempt cannot authorize conversion or be consumed twice", async (
   expect(starts).toBe(1);
 });
 
+test('refuses a short remaining migration window without consuming the approval', async ({onTestFinished}) => {
+  const root=mkdtempSync(join(tmpdir(),'deploy-window-'));onTestFinished(()=>rmSync(root,{recursive:true,force:true}));
+  const now=Date.now(), windowed={...migration,window:{start:now-1000,end:now+5000}};
+  const peers=Array.from({length:7},(_,i)=>({uuid:`00000000-0000-4000-8000-${String(i+10).padStart(12,'0')}`,core:`core-${i}`}));
+  const input={archiveSha256:'c'.repeat(64),releaseSha256:scope.releaseSha256,manifestSha256:'d'.repeat(64),platformsSha256:'e'.repeat(64),hub,peers,controller:session,cohort:scope.cohort,operation:'trial' as const,migration:windowed};
+  const approval=await saveDeployApproval(root,input,()=>"00000000-0000-4000-8000-000000000003");
+  const clock=vi.spyOn(Date,'now').mockReturnValue(now);onTestFinished(()=>clock.mockRestore());
+  const release={archiveSha256:input.archiveSha256,releaseSha256:input.releaseSha256,build:'fixture',pi:'fixture',lockSha256:'a'.repeat(64),readyAt:1,schema:14};
+  let starts=0;const launch=async()=>++starts;
+  await expect(useDeployApproval(root,approval,release,'trial',scope.cohort,launch,windowed)).rejects.toThrow('approval-window');
+  expect(starts).toBe(0);
+  expect(await withMigrationApproval(root,approval,async binding=>binding.used)).toBe(false);
+});
+
 test("migration approval binds static scope, context, environment, window and mode", async ({onTestFinished}) => {
   const root=mkdtempSync(join(tmpdir(),"deploy-migration-binding-"));onTestFinished(()=>rmSync(root,{recursive:true,force:true}));
   const migration={scopeSha256:"1".repeat(64),contextSha256:"2".repeat(64),environment:"isolated" as const,window:{start:0,end:Number.MAX_SAFE_INTEGER},mode:"trial" as const};
   const peers=Array.from({length:7},(_,i)=>({uuid:`00000000-0000-4000-8000-${String(i+10).padStart(12,"0")}`,core:`core-${i}`}));
-  const input={archiveSha256:"c".repeat(64),releaseSha256:scope.releaseSha256,manifestSha256:"d".repeat(64),platformsSha256:"e".repeat(64),hub:session,peers,controller:session,cohort:scope.cohort,operation:"trial" as const,migration};
+  const input={archiveSha256:"c".repeat(64),releaseSha256:scope.releaseSha256,manifestSha256:"d".repeat(64),platformsSha256:"e".repeat(64),hub,peers,controller:session,cohort:scope.cohort,operation:"trial" as const,migration};
   const text=decisionApprovalText({...scope,migration});
   for(const value of ["trial",migration.scopeSha256,migration.contextSha256,migration.environment,String(migration.window.start),String(migration.window.end)])expect(text).toContain(value);
   await expect(saveDeployApproval(root,{...input,migration:undefined},()=>"00000000-0000-4000-8000-000000000003")).rejects.toThrow();
@@ -148,14 +172,9 @@ test("apply needs its own live migration approval and decision wording", async (
   const root=mkdtempSync(join(tmpdir(),"deploy-apply-binding-"));onTestFinished(()=>rmSync(root,{recursive:true,force:true}));
   const apply={...migration,environment:"live" as const,mode:"apply" as const};
   const peers=Array.from({length:7},(_,i)=>({uuid:`00000000-0000-4000-8000-${String(i+10).padStart(12,"0")}`,core:`core-${i}`}));
-  const input={archiveSha256:"c".repeat(64),releaseSha256:scope.releaseSha256,manifestSha256:"d".repeat(64),platformsSha256:"e".repeat(64),hub:session,peers,controller:session,cohort:scope.cohort,operation:"migration" as const,migration:apply};
+  const input={archiveSha256:"c".repeat(64),releaseSha256:scope.releaseSha256,manifestSha256:"d".repeat(64),platformsSha256:"e".repeat(64),hub,peers,controller:session,cohort:scope.cohort,operation:"migration" as const,migration:apply};
   expect(decisionApprovalText({...scope,operation:"migration",migration:apply})).toContain("mode apply");
-  const approval=await saveDeployApproval(root,input,()=>"00000000-0000-4000-8000-000000000003");
-  const release={archiveSha256:input.archiveSha256,releaseSha256:input.releaseSha256,build:"fixture",pi:"fixture",lockSha256:"a".repeat(64),readyAt:1,schema:14};
-  let starts=0;
-  await expect(useDeployApproval(root,approval,release,"trial",scope.cohort,async()=>++starts,migration)).rejects.toThrow();
-  expect(starts).toBe(0);
-  expect(await useDeployApproval(root,approval,release,"migration",scope.cohort,async()=>++starts,apply)).toBe(1);
+  await expect(saveDeployApproval(root,input)).rejects.toThrow("new-trial-required");
 });
 
 test("approval inspection binds the archive, sidecars and original readiness", async ({onTestFinished}) => {
@@ -189,8 +208,8 @@ test("approval inspection binds the archive, sidecars and original readiness", a
   writeFileSync(readiness,JSON.stringify({version:1,archiveSha256:parsed.archiveSha256,readyAt:123,entriesSha256:"0".repeat(64)}));
   await expect(readReleaseCandidate(tgz,root,async()=>index)).rejects.toThrow();
   writeFileSync(readiness,JSON.stringify({version:1,archiveSha256:parsed.archiveSha256,readyAt:123,entriesSha256:manifestInventorySha256(entries)}));
-  const approval={version:1 as const,attempt:session,archiveSha256:parsed.archiveSha256,manifestSha256:candidate.manifestSha256,
-    platformsSha256:candidate.platformsSha256,hub:session,peers:[],controller:session};
+  const approval={version:1 as const,attempt:hub,archiveSha256:parsed.archiveSha256,manifestSha256:candidate.manifestSha256,
+    platformsSha256:candidate.platformsSha256,hub,peers:[],controller:session};
   const cached=await cacheDeployInputs(tgz,root,approval,async()=>index);
   expect(readFileSync(`${cached}.darwin-arm64-127.deps`)).toEqual(pack);
   expect(readFileSync(`${cached}.deploy.json`)).toEqual(manifest);
@@ -200,20 +219,26 @@ test("approval inspection binds the archive, sidecars and original readiness", a
   await expect(readReleaseCandidate(tgz,root,async()=>index)).rejects.toThrow();
 });
 
-test("the approval command binds an answered decision to its one trial attempt", async ({onTestFinished}) => {
+test("the approval command reads the v7 controller decision and binds it to one trial attempt", async ({onTestFinished}) => {
   const root=mkdtempSync(join(tmpdir(),"deploy-authorize-"));
   onTestFinished(()=>rmSync(root,{recursive:true,force:true}));
-  const file=join(root,"decision.db"), writer=new Database(file);
+  const cwd=process.cwd();
+  onTestFinished(()=>{process.chdir(cwd);vi.unstubAllEnvs();});
+  vi.stubEnv("PI_SPIDER_TOP_SESSION_ID",session);
+  vi.stubEnv("GIT_CEILING_DIRECTORIES",tmpdir());
+  process.chdir(root);
+  const project=resolveDecisionProject(root,session);
+  expect(project.worktreeRoot).toBe(process.cwd());
+  mkdirSync(project.stateRoot,{recursive:true});
+  const writer=new Database(project.dbPath);
   onTestFinished(()=>{if(writer.open)writer.close();});
   writer.exec("CREATE TABLE decisions (session_id TEXT, number INTEGER, state TEXT, revision INTEGER, answer_seq INTEGER, answered_at INTEGER, options_json TEXT, answer_json TEXT)");
   writer.prepare("INSERT INTO decisions VALUES (?,?,?,?,?,?,?,?)").run(session,173,"answered",1,1,1,JSON.stringify([{label:"Approve",effect:decisionApprovalText(scope)},{label:"Decline",effect:"No deployment should start."}]),JSON.stringify({kind:"options",labels:["Approve"]}));
-  const db=openDbReadOnly(file)!;onTestFinished(()=>db.close());
   const archiveSha256=scope.archivePrefix+"c".repeat(52), release={archiveSha256,releaseSha256:scope.releaseSha256,
     build:fixtureBuild.join("\n"),pi:"1.6.0",lockSha256:"a".repeat(64),readyAt:123,schema:14};
   const peers=Array.from({length:7},(_,i)=>({uuid:`00000000-0000-4000-8000-${String(i+10).padStart(12,"0")}`,core:`core-${i}`}));
   const candidate={release,manifestSha256:"d".repeat(64),platformsSha256:"e".repeat(64)};
-  const ports={candidate:async()=>candidate,enrollment:async()=>({hub:session,peers,cohort:scope.cohort}),
-    decision:async(_root:string,id:string,value:DecisionScope)=>({...readDeployDecision(db,session,id,value),project:"fixture"})};
+  const ports={candidate:async()=>candidate,enrollment:async()=>({hub,peers,cohort:scope.cohort})};
   const io={out:(_s:string)=>{},err:(_s:string)=>{}};
   const approval=await approveRelease(join(root,"release.tgz"),root,io,{decision:"D173",ports,migration});
   expect(approval.archiveSha256).toBe(archiveSha256);
@@ -233,7 +258,7 @@ test("deploy decision lookup leaves an absent project and catalog untouched", as
   vi.stubEnv("PI_SPIDER_TOP_SESSION_ID",session); vi.stubEnv("GIT_CEILING_DIRECTORIES",root);
   onTestFinished(()=>{cwd.mockRestore(); paths.globalRoot=oldRoot; setGlobalDbPathForTests(null); vi.unstubAllEnvs(); rmSync(root,{recursive:true,force:true});});
   const release={archiveSha256:"c".repeat(64),releaseSha256:scope.releaseSha256,build:fixtureBuild.join("\n"),pi:"1.6.0",lockSha256:"a".repeat(64),readyAt:123,schema:14};
-  const ports={candidate:async()=>({release,manifestSha256:"d".repeat(64),platformsSha256:"e".repeat(64)}),enrollment:async()=>({hub:session,peers:[],cohort:scope.cohort})};
+  const ports={candidate:async()=>({release,manifestSha256:"d".repeat(64),platformsSha256:"e".repeat(64)}),enrollment:async()=>({hub,peers:[],cohort:scope.cohort})};
   await expect(approveRelease(join(root,"release.tgz"),root,{out:()=>{},err:()=>{}},{decision:"D173",ports})).rejects.toThrow("decision-unavailable");
   expect(existsSync(join(project,".spider"))).toBe(false);
   expect(existsSync(global)).toBe(false);
@@ -249,7 +274,7 @@ test("TTY approval rejects noninteractive and agent environments", async ({onTes
   });
   const release={archiveSha256:"c".repeat(64),releaseSha256:scope.releaseSha256,build:fixtureBuild.join("\n"),pi:"1.6.0",lockSha256:"a".repeat(64),readyAt:123,schema:14};
   const peers=Array.from({length:7},(_,i)=>({uuid:`00000000-0000-4000-8000-${String(i+10).padStart(12,"0")}`,core:`core-${i}`}));
-  const ports={candidate:async()=>({release,manifestSha256:"d".repeat(64),platformsSha256:"e".repeat(64)}),enrollment:async()=>({hub:session,peers,cohort:scope.cohort})};
+  const ports={candidate:async()=>({release,manifestSha256:"d".repeat(64),platformsSha256:"e".repeat(64)}),enrollment:async()=>({hub,peers,cohort:scope.cohort})};
   const attempt=()=>approveRelease(join(root,"release.tgz"),root,{out:()=>{},err:()=>{}},{ports});
   Object.defineProperty(process.stdin,"isTTY",{configurable:true,value:false});Object.defineProperty(process.stdout,"isTTY",{configurable:true,value:false});
   await expect(attempt()).rejects.toThrow("terminal-required");
@@ -265,7 +290,7 @@ test("a mismatched decision explains the exact approval text", async ({onTestFin
   const archiveSha256=scope.archivePrefix+"c".repeat(52),release={archiveSha256,releaseSha256:scope.releaseSha256,build:fixtureBuild.join("\n"),pi:"1.6.0",lockSha256:"a".repeat(64),readyAt:123,schema:14};
   const peers=Array.from({length:7},(_,i)=>({uuid:`00000000-0000-4000-8000-${String(i+10).padStart(12,"0")}`,core:`core-${i}`}));
   const err:string[]=[],ports={candidate:async()=>({release,manifestSha256:"d".repeat(64),platformsSha256:"e".repeat(64)}),
-    enrollment:async()=>({hub:session,peers,cohort:scope.cohort}),decision:async()=>{throw Error("decision-scope-mismatch");}};
+    enrollment:async()=>({hub,peers,cohort:scope.cohort}),decision:async()=>{throw Error("decision-scope-mismatch");}};
   await expect(approveRelease(join(root,"release.tgz"),root,{out:()=>{},err:s=>err.push(s)},{decision:"D173",ports,migration})).rejects.toThrow();
   expect(err.join("")).toContain(decisionApprovalText(scope));
 });
@@ -275,26 +300,26 @@ test("interactive scope includes the archive and both sidecar digests", async ({
   onTestFinished(()=>rmSync(root,{recursive:true,force:true}));
   const release={archiveSha256:"c".repeat(64),releaseSha256:scope.releaseSha256,build:fixtureBuild.join("\n"),pi:"1.6.0",lockSha256:"a".repeat(64),readyAt:123,schema:14};
   const peers=Array.from({length:7},(_,i)=>({uuid:`00000000-0000-4000-8000-${String(i+10).padStart(12,"0")}`,core:`core-${i}`}));
-  const candidate={release,manifestSha256:"d".repeat(64),platformsSha256:"e".repeat(64)},cohort={hub:session,peers,cohort:scope.cohort};
+  const candidate={release,manifestSha256:"d".repeat(64),platformsSha256:"e".repeat(64)},cohort={hub,peers,cohort:scope.cohort};
   const interactive=vi.fn(async (value:ReleaseCandidate,seen:EnrolledScope)=>{expect(value).toEqual(candidate);expect(seen).toEqual(cohort);return {operation:"compatible" as const,controller:session};});
   const approval=await approveRelease(join(root,"release.tgz"),root,{out:()=>{},err:()=>{}},{ports:{candidate:async()=>candidate,enrollment:async()=>cohort,interactive}});
   expect(interactive).toHaveBeenCalledOnce();expect(approval).toMatchObject({archiveSha256:release.archiveSha256,manifestSha256:candidate.manifestSha256,platformsSha256:candidate.platformsSha256});
 });
 
-for (const terminal of ["trial-complete","trial-restored"] as const) test(`a matching v3 ${terminal} permits a fresh approval`, async ({onTestFinished}) => {
+for (const terminal of ["trial-complete","trial-restored"] as const) test(`${terminal} permits a trial retry but never replaces the proof for apply`, async ({onTestFinished}) => {
   const root=mkdtempSync(join(tmpdir(),"deploy-v3-reapprove-"));onTestFinished(()=>rmSync(root,{recursive:true,force:true}));
   const peers=Array.from({length:7},(_,i)=>({uuid:`00000000-0000-4000-8000-${String(i+10).padStart(12,"0")}`,core:`core-${i}`}));
   const input={archiveSha256:"c".repeat(64),releaseSha256:scope.releaseSha256,manifestSha256:"d".repeat(64),platformsSha256:"e".repeat(64),
-    hub:session,peers,controller:session,cohort:scope.cohort,operation:"trial" as const,migration};
+    hub,peers,controller:session,cohort:scope.cohort,operation:"trial" as const,migration};
   const first=await saveDeployApproval(root,input,()=>"00000000-0000-4000-8000-000000000003"), id=first.attempt;
   const release={archiveSha256:input.archiveSha256,releaseSha256:input.releaseSha256,build:fixtureBuild.join("\n"),pi:"1.6.0",lockSha256:"a".repeat(64),readyAt:1,schema:15};
-  const machines=[session,...peers.map(p=>p.uuid)], pins=Object.fromEntries(machines.map(m=>[m,"a".repeat(64)]));
-  const base:FleetSpec={version:2,run:id,hub:session,archiveSha256:input.archiveSha256,releaseSha256:input.releaseSha256,schema:15,
+  const machines=[hub,...peers.map(p=>p.uuid)], pins=Object.fromEntries(machines.map(m=>[m,"a".repeat(64)]));
+  const base:FleetSpec={version:2,run:id,hub,archiveSha256:input.archiveSha256,releaseSha256:input.releaseSha256,schema:15,
     build:fixtureBuild,readyAt:1,runtime:"node",...workerPins(id,pins),machines,homes:[],rosterSha256:"a".repeat(64),scopeSha256:"a".repeat(64),
     authoritySha256:"a".repeat(64),settings:pins,drainBudgetMs:120000};
   const spec:MigrationSpec={...base,version:3,generations:Object.fromEntries(machines.map(m=>[m,1])),cutPin:{attempt:id,sha256:"b".repeat(64),bytes:42},
     cut:{id:"ledger-v15",mode:"trial",attempt:id,approval:"a".repeat(64),scope:"b".repeat(64),release:release.releaseSha256,old:pins,
-      helper:"c".repeat(64),policy:"d".repeat(64),window:migration.window,environment:"isolated"}};
+      helperManifestSha256:'a'.repeat(64),helper:helperPins(machines,"c".repeat(64)),policy:"d".repeat(64),window:migration.window,environment:"isolated"}};
   const route={socket:join(root,"core.sock"),coreId:"core"}, start={release,approval:first};
   const inputSha256=createHash("sha256").update(canonicalJson({input:start,route})).digest("hex");
   writeFileSync(join(root,"roam/deploy/active.json"),canonicalJson({version:1,run:id,inputSha256,input:start,route,phase:"reserved",startedAt:1}),{mode:0o600});
@@ -304,6 +329,12 @@ for (const terminal of ["trial-complete","trial-restored"] as const) test(`a mat
   const port={readFleetRecordAny:async(path:string)=>{expect(path).toBe(join(root,"roam/deploy/runs",id));return {v:3 as const,spec,outcome};}};
   await expect(saveDeployApproval(root,next,()=>"00000000-0000-4000-8000-000000000004",port)).rejects.toThrow();
   expect(await readApproval(root,input.archiveSha256)).toEqual(first);
+  if (terminal==="trial-complete") {
+    outcome="trial-complete";
+    await expect(saveDeployApproval(root,next,()=>"00000000-0000-4000-8000-000000000004",port)).rejects.toThrow("new-trial-required");
+    expect(await readApproval(root,input.archiveSha256)).toEqual(first);
+    return;
+  }
   outcome=terminal;
   const fresh=await saveDeployApproval(root,next,()=>"00000000-0000-4000-8000-000000000004",port);
   expect(fresh.attempt).not.toBe(first.attempt);
@@ -315,14 +346,14 @@ test("reapproval archives a consumed approval only after its run terminates", as
   onTestFinished(()=>rmSync(root,{recursive:true,force:true}));
   const peers=Array.from({length:7},(_,i)=>({uuid:`00000000-0000-4000-8000-${String(i+10).padStart(12,"0")}`,core:`core-${i}`}));
   const input={archiveSha256:"c".repeat(64),releaseSha256:scope.releaseSha256,manifestSha256:"d".repeat(64),platformsSha256:"e".repeat(64),
-    hub:session,peers,controller:session,cohort:scope.cohort,operation:"trial" as const,migration,
+    hub,peers,controller:session,cohort:scope.cohort,operation:"trial" as const,migration,
     decision:{project:"fixture",session,number:173,revision:1,answerSeq:1}};
   const first=await saveDeployApproval(root,input,()=>"00000000-0000-4000-8000-000000000003");
   const release={archiveSha256:input.archiveSha256,releaseSha256:input.releaseSha256,build:fixtureBuild.join("\n"),pi:"1.6.0",lockSha256:"a".repeat(64),readyAt:1,schema:14};
   const id="00000000-0000-4000-8000-000000000005",dir=join(root,"roam/deploy/runs",id);
   mkdirSync(dir,{recursive:true,mode:0o700});
-  const machines=[session,...peers.map(p=>p.uuid)], pins=Object.fromEntries(machines.map(m=>[m,"a".repeat(64)]));
-  const spec:FleetSpec={version:2,run:id,hub:session,archiveSha256:input.archiveSha256,releaseSha256:input.releaseSha256,schema:14,
+  const machines=[hub,...peers.map(p=>p.uuid)], pins=Object.fromEntries(machines.map(m=>[m,"a".repeat(64)]));
+  const spec:FleetSpec={version:2,run:id,hub,archiveSha256:input.archiveSha256,releaseSha256:input.releaseSha256,schema:14,
     build:fixtureBuild,readyAt:1,runtime:"node",...workerPins(id,pins),machines,homes:[],rosterSha256:"a".repeat(64),scopeSha256:"a".repeat(64),
     authoritySha256:"a".repeat(64),settings:pins,drainBudgetMs:120000};
   let fleet=await openRun(dir,spec);

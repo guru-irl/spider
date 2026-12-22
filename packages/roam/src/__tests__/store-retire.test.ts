@@ -29,7 +29,7 @@ it('uses Linux UID_MIN instead of the Darwin human-account threshold',async()=>{
   expect(parseLinuxUidMin('# no setting\n')).toBe(1000);
   expect(()=>parseLinuxUidMin('UID_MIN nope\n')).toThrow();
   const rows=[{pid:1,uid:600},{pid:2,uid:1200}],probe=async()=> 'absent' as const;
-  const result=await verifyRetireCoverage(rows,[],probe,501,[],true,1200);
+  const result=await verifyRetireCoverage(rows,[],probe,501,[],1200);
   expect(result.trustedUids).toEqual({'600':1});expect(result.otherUids).toEqual({'1200':1});
 });
 
@@ -102,12 +102,15 @@ it("rechecks absence after the commit callback",async()=>{
   await expect(retireStores({...f,confirm:preview.digest,beforeCommit:async()=>{mkdirSync(f.project);}})).rejects.toThrow("path-present");
   expect(f.rows("SELECT project_key FROM projects")).toHaveLength(1);
 });
-it("requires private stores with other Linux users present",async()=>{
+it("allows read-only access but not writes from other Linux users",async()=>{
   const f=fixture("stub-store"),uid=process.getuid!(); chmodSync(f.dbPath,0o644);
   const holders=createRetireHolderPort({
     scan:async()=>({platform:"linux",uid,processes:[{pid:10,uid},{pid:11,uid:uid+2000}],observed:[10],rows:[{pid:10,fd:"cwd",path:f.anchor}]}),
     probe:async()=>"live",birth:async()=>"birth",
   });
+  chmodSync(dirname(f.dbPath),0o755);
+  await expect(retireStores({...f,holders})).rejects.toThrow("cwd-unknown");
+  chmodSync(f.dbPath,0o664);
   await expect(retireStores({...f,holders})).rejects.toThrow("holder-unknown");
 });
 
@@ -141,7 +144,8 @@ it("records an unlocated transcript only after proving the stale binding root ab
 });
 
 it.each(['absent-registration','stub-store'] as const)('holds %s cwd-dependent retirement for another macOS human',async kind=>{
-  const f=fixture(kind),uid=501,foreign=502;
+  const f=fixture(kind),uid=process.getuid!(),foreign=uid===501?502:501;
+  if (kind==='stub-store') {chmodSync(f.dbPath,0o600);chmodSync(dirname(f.dbPath),0o700);}
   if (kind==='absent-registration') {
     f.edit('INSERT INTO session_bindings VALUES (?,?,1)','session',f.project);
     writeFileSync(f.expectFile,canonicalJson([f.entry,bindingEntry(f)]),{mode:0o600});
@@ -1911,7 +1915,11 @@ it("keeps typeless pathname descriptors as unknown and ignores non-file records"
   const prefix = "p12\0fcwd\0tDIR\0n/project\0\n";
   expect(parseRetireLsof(`${prefix}f8u\0nprotocol unavailable\0\n`)).toEqual([{ pid: 12, fd: "cwd", path: "/project" }]);
   expect(parseRetireLsof(`${prefix}f8u\0n/project/unknown\0\n`)).toEqual([{ pid: 12, fd: "cwd", path: "/project" }, { pid: 12, fd: "8u", path: "/project/unknown", kind: "unknown" }]);
-  expect(() => parseRetireLsof(`${prefix}f8u\0D0x7b\0i456\0nprotocol unavailable\0\n`)).toThrow("holder-output-invalid");
+  expect(parseRetireLsof(`${prefix}f8u\0D0x7b\0i456\0nprotocol unavailable\0\n`)).toEqual([{ pid: 12, fd: "cwd", path: "/project" }]);
+  expect(parseRetireLsof(`${prefix}f8u\0f9u\0D0x7b\0i456\0n/project/db\0\n`)).toEqual([
+    { pid: 12, fd: "cwd", path: "/project" },
+    { pid: 12, fd: "9u", path: "/project/db", dev: "123", ino: "456" },
+  ]);
 });
 
 it("reports a typeless descriptor only for its relevant candidate", async () => {
@@ -1926,9 +1934,9 @@ it("ignores irrelevant lsof types and nameless pipes", () => {
   expect(parseRetireLsof(output)).toEqual([{ pid: 12, fd: "cwd", path: "/project" }, { pid: 12, fd: "7", path: "/project/db", dev: "123", ino: "456" }, { pid: 12, fd: "8r", path: "/project/dir", kind: "directory" }]);
 });
 
-it("requires same-user coverage and applies modes only for another human UID", async () => {
+it("requires same-user coverage and verifies stores and sidecars independently of other UIDs", async () => {
   const f = fixture("stub-store"), uid = process.getuid!(), foreign = uid === 999 ? 998 : 999;
-  chmodSync(f.dbPath, 0o600); chmodSync(f.anchor, 0o770);
+  chmodSync(f.dbPath, 0o600); chmodSync(dirname(f.dbPath), 0o700); chmodSync(f.anchor, 0o770);
   const rows = [{ pid: 1, uid: 0 }, { pid: 2, uid: 499 }, { pid: 3, uid: 500 }].filter(row => row.uid !== uid);
   rows.push({ pid: 12, uid }, { pid: 13, uid: foreign });
   const trustedUids = Object.fromEntries(rows.filter(row => row.uid !== uid && row.uid < 501).map(row => [String(row.uid), 1]));
@@ -1936,13 +1944,16 @@ it("requires same-user coverage and applies modes only for another human UID", a
   const unknown = async () => "unknown" as const;
   await expect(verifyRetireCoverage(rows, [12], unknown, uid, [f.dbPath])).resolves.toEqual({ trustedUids, otherUids, unknownPaths: [], sidecarAliases: [] });
   await expect(verifyRetireCoverage(rows, [], unknown, uid, [f.dbPath])).rejects.toThrow("holder-unavailable");
-  chmodSync(f.dbPath, 0o640);
-  await expect(verifyRetireCoverage(rows, [12], unknown, uid, [f.dbPath])).resolves.toMatchObject({ unknownPaths: [f.dbPath] });
+  chmodSync(f.dbPath, 0o644);
+  await expect(verifyRetireCoverage(rows, [12], unknown, uid, [f.dbPath])).resolves.toMatchObject({ unknownPaths: [] });
   await expect(verifyRetireCoverage(rows.filter(row => row.uid !== foreign && row.uid !== 500), [12], unknown, uid, [f.dbPath])).resolves.toMatchObject({ unknownPaths: [] });
   if (uid!==500) await expect(verifyRetireCoverage([{pid:12,uid},{pid:14,uid:500}], [12], unknown, uid, [f.dbPath])).resolves.toMatchObject({unknownPaths:[]});
-  if (uid!==501) await expect(verifyRetireCoverage([{pid:12,uid},{pid:14,uid:501}], [12], unknown, uid, [f.dbPath])).resolves.toMatchObject({unknownPaths:[f.dbPath]});
+  if (uid!==501) await expect(verifyRetireCoverage([{pid:12,uid},{pid:14,uid:501}], [12], unknown, uid, [f.dbPath])).resolves.toMatchObject({unknownPaths:[]});
   chmodSync(f.dbPath, 0o600); writeFileSync(`${f.dbPath}-wal`, "", { mode: 0o644 });
+  await expect(verifyRetireCoverage(rows, [12], unknown, uid, [f.dbPath])).resolves.toMatchObject({ unknownPaths: [] });
+  chmodSync(`${f.dbPath}-wal`, 0o664);
   await expect(verifyRetireCoverage(rows, [12], unknown, uid, [f.dbPath])).resolves.toMatchObject({ unknownPaths: [f.dbPath] });
+  await expect(verifyRetireCoverage([{ pid: 12, uid }], [12], unknown, uid, [f.dbPath])).resolves.toMatchObject({ unknownPaths: [f.dbPath] });
 });
 
 it.each(["wal", "shm", "journal", "normalization", "master-journal"] as const)("reports a %s sidecar alias even without another human UID", async kind => {
@@ -2145,7 +2156,7 @@ function deniedLinuxRetireFixture() {
     mkdirSync(join(dir, 'fd'), { recursive: true });
     writeFileSync(join(dir, 'stat'), `${pid} (fixture) S 1 1\n`);
     writeFileSync(join(dir, 'status'), `Uid:\t${account}\t${account}\t${account}\t${account}\n`);
-    if (argv) writeFileSync(join(dir, 'cmdline'), `${argv.join('\0')}\0`);
+    if (argv) {writeFileSync(join(dir, 'cmdline'), `${argv.join('\0')}\0`);writeFileSync(join(dir,'comm'),`${basename(argv[0])}\n`);}
     symlinkSync(f.anchor, join(dir, 'cwd'));
     if (options.held) symlinkSync(options.held, join(dir, 'fd', '3'));
     if (options.cwd) denied.add(join(dir, 'cwd'));
@@ -2192,6 +2203,22 @@ it('holds a process with an explicitly unreadable cmdline', async () => {
   await expect(retireStores({ ...f, holders: port })).rejects.toThrow('holder-unknown');
 });
 
+it('reports store-held when a non-dumpable process only has a selected shm DMS lock', async () => {
+  const {f,proc,addProcess,lock}=deniedLinuxRetireFixture(),shm=`${f.dbPath}-shm`,wal=`${f.dbPath}-wal`;
+  writeFileSync(shm,'shm');writeFileSync(wal,'');
+  addProcess(101,['/usr/bin/systemd','--user'],{cwd:true,fd:true});
+  lock(shm,101);
+  writeFileSync(join(proc,'locks'),readFileSync(join(proc,'locks'),'utf8').replace(' 0 EOF',' 128 128'));
+  let scanned:readonly string[]=[];
+  const port=createRetireHolderPort({
+    scan:async(_candidates,_dbPaths,ids=[],locations=[])=>linuxRetireScan(proc,ids,locations,join(f.root,'login.defs')),
+    holders:paths=>{scanned=[...paths];return productionHolders(paths,{platform:'linux',procRoot:proc,loginDefs:join(f.root,'login.defs')});},
+    probe:async()=> 'live',birth:async()=> 'birth',
+  });
+  await expect(retireStores({...f,holders:port})).rejects.toThrow('store-held');
+  expect(scanned).toEqual(expect.arrayContaining([f.dbPath,wal,shm]));
+});
+
 it('holds an inaccessible same-uid non-Pi process with a selected sidecar lock', async () => {
   const { f, addProcess, lock, port } = deniedLinuxRetireFixture();
   const shm = `${f.dbPath}-shm`; writeFileSync(shm, 'sidecar');
@@ -2209,6 +2236,25 @@ it.each(([
   const { f, addProcess, port } = deniedLinuxRetireFixture();
   addProcess(101, argv ? [...argv] : null, { [kind]: true });
   await expect(retireStores({ ...f, holders: port })).rejects.toThrow('holder-unknown');
+});
+
+it('keeps a definite store holder when another observed process disappears before its birth is read',async()=>{
+  const f=fixture('stub-store');
+  const port=createRetireHolderPort({
+    holders:()=>new Map([[f.dbPath,[202]]]),
+    scan:async()=>[{pid:101,fd:'cwd',path:f.project}],
+    birth:async()=>null,
+  });
+  await expect(retireStores({...f,holders:port})).rejects.toThrow('store-held');
+});
+
+it('keeps a definite store holder discovered on the second scan despite drift',async()=>{
+  const f=fixture('stub-store');let calls=0;
+  const port=createRetireHolderPort({
+    holders:()=>++calls===1?new Map():new Map([[f.dbPath,[202]]]),
+    scan:async()=>[],birth:async()=> 'birth',
+  });
+  await expect(retireStores({...f,holders:port})).rejects.toThrow('store-held');
 });
 
 it('reports a definite store holder before an inaccessible Pi process', async () => {
@@ -2241,13 +2287,22 @@ it('reports a definite store holder when the supplemental scan fails', async () 
   await expect(retireStores({ ...f, holders: port })).rejects.toThrow('store-held');
 });
 
-it('keeps the existing non-Linux response when the supplemental scan fails', async () => {
+it('reports a definite macOS store holder when the supplemental scan fails', async () => {
   const f = fixture('stub-store');
   const port = createRetireHolderPort({
     holders: () => new Map([[f.dbPath, [202]]]),
     scan: async () => { throw Error('holder-unavailable'); }, birth: async () => 'birth',
   });
-  await expect(retireStores({ ...f, holders: port })).rejects.toThrow('holder-unavailable');
+  await expect(retireStores({ ...f, holders: port })).rejects.toThrow('store-held');
+});
+
+it('holds when the shared holder scan is incomplete even if the supplemental scan is clear', async () => {
+  const f = fixture('stub-store');
+  const port = createRetireHolderPort({
+    holders: () => Object.assign(new Map<string, readonly number[]>(), { fallbackProcesses: 1 }),
+    scan: async () => [], birth: async () => 'birth',
+  });
+  await expect(retireStores({ ...f, holders: port })).rejects.toThrow('holder-unknown');
 });
 
 it('skips an inaccessible trusted system account', async () => {
@@ -2256,9 +2311,31 @@ it('skips an inaccessible trusted system account', async () => {
   await expect(retireStores({ ...f, holders: port })).resolves.toMatchObject({ entries: [expect.objectContaining({ kind: 'stub-store' })] });
 });
 
+it('reports a private store with an inaccessible other human as cwd-unknown, unless a holder is known', async () => {
+  const { f, addProcess, port } = deniedLinuxRetireFixture();
+  addProcess(101, ['/usr/bin/editor'], { uid: 60000, cwd: true, fd: true });
+  chmodSync(dirname(f.dbPath),0o700);chmodSync(f.dbPath,0o600);
+  await expect(retireStores({ ...f, holders: port })).rejects.toThrow('cwd-unknown');
+  chmodSync(f.dbPath,0o644);chmodSync(dirname(f.dbPath),0o755);
+  await expect(retireStores({ ...f, holders: port })).rejects.toThrow('cwd-unknown');
+  for(const mode of [0o664,0o666]){
+    chmodSync(f.dbPath,mode);
+    await expect(retireStores({ ...f, holders: port })).rejects.toThrow('holder-unknown');
+  }
+  chmodSync(f.dbPath,0o644);
+  for(const mode of [0o775,0o777]){
+    chmodSync(dirname(f.dbPath),mode);
+    await expect(retireStores({ ...f, holders: port })).rejects.toThrow('holder-unknown');
+  }
+  addProcess(202, ['/usr/bin/editor'], { held: f.dbPath });
+  await expect(retireStores({ ...f, holders: port })).rejects.toThrow('store-held');
+});
+
 it('holds an inaccessible other-human process even when its command is not Pi', async () => {
   const { f, addProcess, port } = deniedLinuxRetireFixture();
   addProcess(101, ['/usr/bin/systemd', '--user'], { uid: 60000, cwd: true, fd: true });
+  await expect(retireStores({ ...f, holders: port })).rejects.toThrow('cwd-unknown');
+  chmodSync(f.dbPath,0o664);
   await expect(retireStores({ ...f, holders: port })).rejects.toThrow('holder-unknown');
 });
 
@@ -2295,4 +2372,133 @@ it("dispatches retire through the CLI and rejects duplicate flags", async () => 
   expect(JSON.parse(out).digest).toBe(preview.digest);
   expect(err).toBe("");
   expect(f.rows("SELECT project_key FROM projects")).toEqual([]);
+});
+
+function populatedDisposable() {
+  const f=fixture('stub-store'),store=openSqliteRaw(f.dbPath,{fileMustExist:true});
+  try {
+    store.exec(`PRAGMA user_version=14; INSERT INTO sessions VALUES ('private-session');
+      INSERT INTO todos VALUES(1,0),(2,1); CREATE TABLE decisions(body TEXT);
+      INSERT INTO decisions VALUES ('private-decision'); CREATE TABLE runs(id INTEGER); INSERT INTO runs VALUES (1),(2),(3);`);
+  } finally {store.close();}
+  return f;
+}
+
+it('retires populated disposable registrations across all seven tables without touching store bytes',async()=>{
+  const f=populatedDisposable(),prefix=join(f.root,'example','.spider','scratch'),other=join(prefix,'nested');
+  const repo=join(f.project,'.spider','repo.db'),store=join(other,'project.db');
+  mkdirSync(other,{recursive:true});copyFileSync(f.dbPath,store);
+  f.edit('INSERT INTO projects(project_key,real_path,db_path,created_at,last_seen_at) VALUES (?,?,?,2,2)',other,other,store);
+  f.edit('INSERT INTO session_bindings VALUES (?,?,1)','session',f.project);
+  f.edit('INSERT INTO run_routes VALUES (?,?,?)','r','session',f.dbPath);
+  f.edit('INSERT INTO roam_store_links VALUES (?,?,?,?,?,?,?)','worktree:a:b',f.dbPath,'native',machine,run,'1','11');
+  f.edit('INSERT INTO roam_store_links VALUES (?,?,?,?,?,?,?)','repo:a',repo,'native',machine,run,'1','12');
+  f.edit('INSERT INTO roam_folder_associations VALUES (?,?,?,?,?,?)',f.project,'1','13',null,'worktree:a:b','repo:a');
+  f.edit('INSERT INTO roam_workspace_maps(repo_key,workspace_id,path) VALUES (?,?,?)','a','b',f.project);
+  f.edit('INSERT INTO roam_repo_maps(repo_key,path) VALUES (?,?)','a',f.project);
+  const tables={projects:2,session_bindings:1,run_routes:1,roam_store_links:2,roam_folder_associations:1,roam_workspace_maps:1,roam_repo_maps:1};
+  const old=Object.entries(tables).map(([table])=>[table,f.rows(`SELECT * FROM ${table} ORDER BY rowid`)] as const);
+  const before=readFileSync(f.dbPath),disposablePrefixes=[f.anchor,prefix].sort();
+  const result=await selectRetireCandidates(f.root,f.protectFile,noHolders,disposablePrefixes);
+  expect(result.counts).toMatchObject({disposable:9,tables,content:{stores:2,openTodos:2,todos:4,decisions:2,runs:6,sessions:2}});
+  expect(result.entries.every(e=>e.kind==='disposable-registration')).toBe(true);
+  expect(canonicalJson(result)).not.toContain('private-decision');
+  const expectFile=join(f.root,'selected.json');writeFileSync(expectFile,canonicalJson(result.entries),{mode:0o600});
+  await setAdmission(f.root,run,'closed');
+  await expect(retireStores({...f,expectFile})).rejects.toThrow();
+  const options={...f,expectFile,disposablePrefixes},preview=await retireStores(options);
+  const done=await retireStores({...options,confirm:preview.digest});
+  const removed=JSON.parse(readFileSync(done.audit!,'utf8')).plan.removed;
+  for(const [table,rows] of old){
+    expect(f.rows(`SELECT * FROM ${table}`)).toEqual([]);
+    expect(removed[table].map((saved:{row:unknown})=>saved.row)).toEqual(rows);
+  }
+  expect(readFileSync(f.dbPath)).toEqual(before);expect(readFileSync(store)).toEqual(before);
+});
+
+it.each(['protected-path','store-held','live-cwd-protected','cwd-unknown','shared-registration'])('holds a disposable group for %s but selects an independent row',async reason=>{
+  const f=populatedDisposable(),other=join(f.anchor,'independent');
+  f.edit('INSERT INTO session_bindings VALUES (?,?,1)','independent',other);
+  f.edit('INSERT INTO run_routes VALUES (?,?,?)','run','session',f.dbPath);
+  if(reason==='protected-path') writeFileSync(f.protectFile,f.project);
+  if(reason==='shared-registration') {
+    f.edit('INSERT INTO roam_store_links VALUES (?,?,?,?,?,?,?)','worktree:a:b',f.dbPath,'native',machine,run,'1','11');
+    f.edit('INSERT INTO roam_workspace_maps(repo_key,workspace_id,path) VALUES (?,?,?)','a','b',join(f.root,'real'));
+  }
+  const port=reason==='store-held'?createRetireHolderPort({scan:async()=>[],birth:async()=>'birth',
+    holders:files=>new Map(files.filter(file=>file===`${f.dbPath}-shm`).map(file=>[file,[25]]))}):
+    {inspect:async()=>({sessions:[],cwds:reason==='live-cwd-protected'?[join(f.project,'sub')]:[],cwdUnknown:reason==='cwd-unknown'})};
+  if(reason==='store-held') writeFileSync(`${f.dbPath}-shm`,'');
+  const selected=await selectRetireCandidates(f.root,f.protectFile,port,[f.anchor]);
+  expect(selected.held.map(item=>item.reason)).toEqual(Array(reason==='shared-registration'||reason==='cwd-unknown'?3:2).fill(reason));
+  expect(selected.entries.map(e=>e.kind)).toEqual(reason==='cwd-unknown'?[]:['disposable-registration']);
+  expect(f.rows('SELECT * FROM projects')).toHaveLength(1);
+});
+
+it('rechecks disposable store counts and holder status inside the transaction',async()=>{
+  const f=populatedDisposable(),disposablePrefixes=[f.anchor];
+  const selection=await selectRetireCandidates(f.root,f.protectFile,noHolders,disposablePrefixes);
+  expect(selection.entries).toHaveLength(1);
+  const expectFile=join(f.root,'selected.json');writeFileSync(expectFile,canonicalJson(selection.entries),{mode:0o600});
+  await setAdmission(f.root,run,'closed');
+  const options={...f,expectFile,disposablePrefixes},preview=await retireStores(options);
+  const holders={inspect:async()=>({sessions:[],cwds:[],heldPaths:[f.dbPath]})};
+  await expect(retireStores({...options,holders,confirm:preview.digest})).rejects.toThrow();
+  const db=openSqliteRaw(f.dbPath,{fileMustExist:true});try{db.exec('UPDATE todos SET done=1');}finally{db.close();}
+  await expect(retireStores({...options,confirm:preview.digest})).rejects.toThrow();
+  expect(f.rows('SELECT * FROM projects')).toHaveLength(1);
+});
+
+it('counts a cold disposable store without settling an empty WAL or deleting its SHM',async()=>{
+  const f=populatedDisposable();
+  writeFileSync(`${f.dbPath}-wal`,'');writeFileSync(`${f.dbPath}-shm`,'index');
+  const result=await selectRetireCandidates(f.root,f.protectFile,noHolders,[f.anchor]);
+  expect(result.counts).toMatchObject({disposable:1,content:{stores:1,openTodos:1,todos:2,decisions:1,runs:3,sessions:1}});
+  expect(readFileSync(`${f.dbPath}-wal`)).toHaveLength(0);
+  expect(readFileSync(`${f.dbPath}-shm`,'utf8')).toBe('index');
+  const next=join(f.anchor,'next');writeFileSync(next,'unsettled');renameSync(next,`${f.dbPath}-wal`);
+  expect((await selectRetireCandidates(f.root,f.protectFile,noHolders,[f.anchor])).entries).toEqual([]);
+});
+
+it('checks the native store of a disposable binding without a project row',async()=>{
+  const f=populatedDisposable();
+  f.edit('DELETE FROM projects');f.edit('INSERT INTO session_bindings VALUES (?,?,1)','alone',f.project);
+  const port=createRetireHolderPort({scan:async()=>[],birth:async()=>'birth',
+    holders:files=>new Map(files.filter(file=>file===f.dbPath).map(file=>[file,[72]]))});
+  const held=await selectRetireCandidates(f.root,f.protectFile,port,[f.anchor]);
+  expect(held.entries).toEqual([]);expect(held.held.map(row=>row.reason)).toEqual(['store-held']);
+  const selected=await selectRetireCandidates(f.root,f.protectFile,noHolders,[f.anchor]);
+  expect(selected.counts).toMatchObject({disposable:1,content:{stores:1,todos:2}});
+});
+
+it('holds a disposable registration whose store identity is retained by a real link',async()=>{
+  const f=populatedDisposable(),st=statSync(f.dbPath,{bigint:true});
+  f.edit('INSERT INTO roam_store_links VALUES (?,?,?,?,?,?,?)','worktree:a:b',join(f.root,'real.db'),'native',machine,run,String(st.dev),String(st.ino));
+  const result=await selectRetireCandidates(f.root,f.protectFile,noHolders,[f.anchor]);
+  expect(result.entries).toEqual([]);
+  expect(result.held.map(item=>item.reason)).toEqual(['shared-registration']);
+});
+
+it('holds a disposable store referenced through a retained route alias',async()=>{
+  const f=populatedDisposable(),alias=join(f.root,'retained');
+  symlinkSync(f.project,alias);
+  f.edit('INSERT INTO run_routes VALUES (?,?,?)','run','external',join(alias,'.spider','project.db'));
+  const result=await selectRetireCandidates(f.root,f.protectFile,noHolders,[f.anchor]);
+  expect(result.entries).toEqual([]);
+  expect(result.held.map(item=>item.reason)).toEqual(['shared-registration']);
+});
+
+it('refuses an unmapped holder observation for a disposable store',async()=>{
+  const f=populatedDisposable(),port={inspect:async()=>({sessions:[],cwds:[],heldPaths:[join(f.root,'unmapped.db')]})};
+  await expect(selectRetireCandidates(f.root,f.protectFile,port,[f.anchor])).rejects.toThrow('holder-unavailable');
+});
+
+
+it.each(['','-wal'])('marks a hard-linked retirement candidate or sidecar unknown: %s',async suffix=>{
+  const f=fixture('stub-store'),uid=process.getuid!(),file=f.dbPath+suffix;
+  if(suffix)writeFileSync(file,'sidecar',{mode:0o600});
+  const coverage=()=>verifyRetireCoverage([{pid:12,uid}],[12],async()=>'unknown',uid,[f.dbPath]);
+  expect((await coverage()).unknownPaths).toEqual([]);
+  linkSync(file,join(f.root,'other-name'));
+  expect((await coverage()).unknownPaths).toEqual([f.dbPath]);
 });

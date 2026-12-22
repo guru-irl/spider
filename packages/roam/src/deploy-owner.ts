@@ -1,3 +1,6 @@
+import { isSessionId } from './session-id';
+import type {RetainedCut} from './deploy-cut-approval';
+import {readSpent,requireLaunchable,spentDigest,type SpentApproval} from './deploy-spent';
 import { trustedDirectory } from "./trusted-directory";
 import { execFile, execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
@@ -17,7 +20,7 @@ import { roamingCliEntry } from "./package-layout";
 import { launchctlBinary } from "./service-manager";
 import { loadHerdrConfig } from "./host-config";
 import { readLocalRoamIdentity } from "./local-identity";
-import { canonicalJson, strictFleetJson, type Site } from "./deploy-wire";
+import { serviceHold, brokerHold, canonicalJson, strictFleetJson, type Site } from "./deploy-wire";
 import type { Approval, Release } from "./deploy-release";
 
 const fixtureKeys = ["SPIDER_TEST_FIXTURE_CHECKOUT", "SPIDER_TEST_ROAM_LAUNCHCTL", "SPIDER_TEST_ROAM_SYSTEMCTL"] as const;
@@ -49,11 +52,16 @@ export function deployEnv(site:Site):Readonly<NodeJS.ProcessEnv> {
   }
   const local = readLocalRoamIdentity(root,assertTestConfigPath);
   if (site.machine !== local.machineId || site.role !== local.role) throw Error("site-not-local");
+  return Object.freeze({...fixedDeployEnv(),...overrides});
+}
+
+/** Offline Pi inspections get the deploy search path, never caller overrides. */
+export function fixedDeployEnv():Readonly<NodeJS.ProcessEnv> {
   const home = existing(userInfo().homedir), nodeDir = dirname(process.execPath);
   if (!isAbsolute(nodeDir) || nodeDir.includes(delimiter) || /[\u0000-\u001f\u007f]/.test(nodeDir) || /[\u0000-\u001f\u007f]/.test(home)) throw Error("unsafe-deploy-environment");
   if (!trustedNode(process.execPath)) throw Error("unsafe-deploy-environment");
   const paths = [nodeDir,"/usr/bin","/bin",...(process.platform === "darwin" ? ["/usr/sbin","/sbin"] : [])];
-  return Object.freeze({HOME:home,PATH:[...new Set(paths)].join(delimiter),LANG:process.platform === "darwin" ? "en_US.UTF-8" : "C.UTF-8",...overrides});
+  return Object.freeze({HOME:home,PATH:[...new Set(paths)].join(delimiter),LANG:process.platform === "darwin" ? "en_US.UTF-8" : "C.UTF-8"});
 }
 
 const uuid = (value:unknown):value is string => typeof value === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value);
@@ -68,17 +76,24 @@ async function directory(path:string):Promise<void> {
 }
 
 async function privateBytes(path:string,maximum = 65536):Promise<Buffer> {
-  await directory(dirname(path));
-  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  try {
-    const before = await file.stat();
-    if (!before.isFile() || before.nlink !== 1 || before.uid !== process.getuid?.() || (before.mode & 0o7777) !== 0o600 || before.size > maximum) throw Error("unsafe-deploy-pointer");
-    const bytes = await file.readFile();
-    const after = await file.stat(), current = await lstat(path);
-    if (bytes.length !== before.size || before.ino !== after.ino || before.dev !== after.dev || before.size !== after.size || before.mtimeMs !== after.mtimeMs || before.ino !== current.ino || before.dev !== current.dev) throw Error("deploy-pointer-changed");
+  for (let attempt = 0; attempt < 3; attempt++) {
     await directory(dirname(path));
-    return bytes;
-  } finally { await file.close(); }
+    const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const before = await file.stat();
+      if (!before.isFile() || before.nlink > 1 || before.uid !== process.getuid?.() || (before.mode & 0o7777) !== 0o600 || before.size > maximum) throw Error("unsafe-deploy-pointer");
+      // Atomic publication can retire the previous pointer between open and fstat.
+      // Close that descriptor without reading it. Never retry a changed read.
+      if (before.nlink === 0) continue;
+      const bytes = await file.readFile();
+      const after = await file.stat(), current = await lstat(path);
+      if (bytes.length !== before.size || before.ino !== after.ino || before.dev !== after.dev || before.size !== after.size || before.mtimeMs !== after.mtimeMs || before.ino !== current.ino || before.dev !== current.dev ||
+          after.nlink !== 1 || current.nlink !== 1 || after.mode !== before.mode || current.mode !== before.mode || after.uid !== before.uid || current.uid !== before.uid) throw Error("deploy-pointer-changed");
+      await directory(dirname(path));
+      return bytes;
+    } finally { await file.close(); }
+  }
+  throw Error("deploy-pointer-replaced");
 }
 async function pointer(path:string,maximum = 65536):Promise<unknown> {
   return strictFleetJson(await privateBytes(path,maximum));
@@ -96,7 +111,7 @@ export async function bindOwner(root:string, run:string):Promise<void> {
 
 type Start = {release:Release;approval:Approval};
 type Route = {socket:string;coreId:string};
-type Active = {version:1;run:string;inputSha256:string;input:Start;route:Route;phase:"reserved"|"starting";startedAt:number;launch?:string};
+type Active = {version:1;run:string;spentSha256?:string;inputSha256:string;input:Start;route:Route;phase:"reserved"|"starting";startedAt:number;launch?:string};
 type Ack = {version:1;run:string;launch:string;pid:number;birth:string};
 type RouteHold = {version:1;run:string;launch:string;reason:"route-unavailable"};
 const hash = (bytes:string|Buffer) => createHash("sha256").update(bytes).digest("hex");
@@ -160,7 +175,7 @@ function validInput(input:unknown):input is Start {
       !keys(a,["version","attempt","archiveSha256","manifestSha256","platformsSha256","hub","peers","controller"]) ||
       ![r.archiveSha256,r.releaseSha256,r.lockSha256,a.archiveSha256,a.manifestSha256,a.platformsSha256].every(digest) ||
       a.version !== 1 || !uuid(a.attempt) || !uuid(a.hub) || r.archiveSha256 !== a.archiveSha256 ||
-      !uint(r.readyAt) || !uint(r.schema) || !isReleaseBuild(r.build) || !text(r.pi) || !text(a.controller) || !Array.isArray(a.peers) || a.peers.length > 255) return false;
+      !uint(r.readyAt) || !uint(r.schema) || !isReleaseBuild(r.build) || !text(r.pi) || !isSessionId(a.controller) || !Array.isArray(a.peers) || a.peers.length > 255) return false;
   const seen = new Set<string>();
   for (const peer of a.peers) {
     if (!object(peer) || !keys(peer,["uuid","core"]) || !uuid(peer.uuid) || peer.uuid === a.hub || seen.has(peer.uuid) ||
@@ -170,11 +185,12 @@ function validInput(input:unknown):input is Start {
   return true;
 }
 function activeValue(raw:unknown):Active {
-  if (!object(raw) || !keys(raw,["version","run","inputSha256","input","route","phase","startedAt"],["launch"])) throw Error("active-invalid");
+  if (!object(raw) || !keys(raw,["version","run","inputSha256","input","route","phase","startedAt"],["launch","spentSha256"])) throw Error("active-invalid");
   const a = raw as Active;
   if (a.version !== 1 || !uuid(a.run) || !validInput(a.input) || !object(a.route) || !keys(a.route,["socket","coreId"]) || typeof a.route.socket !== "string" || !isAbsolute(a.route.socket) ||
       resolve(a.route.socket) !== a.route.socket || !text(a.route.coreId) || typeof a.inputSha256 !== "string" || !/^[a-f0-9]{64}$/.test(a.inputSha256) ||
-      hash(canonicalJson({input:a.input,route:a.route})) !== a.inputSha256 || !["reserved","starting"].includes(a.phase) ||
+      (a.spentSha256!==undefined && (typeof a.spentSha256!=="string" || !/^[a-f0-9]{64}$/.test(a.spentSha256))) ||
+      hash(canonicalJson({input:a.input,route:a.route,...(a.spentSha256?{spentSha256:a.spentSha256}:{})})) !== a.inputSha256 || !["reserved","starting"].includes(a.phase) ||
       (a.launch !== undefined && !uuid(a.launch)) || (a.phase === "starting" && !uuid(a.launch)) || !uint(a.startedAt)) throw Error("active-invalid");
   return a;
 }
@@ -182,11 +198,29 @@ async function readActive(root:string):Promise<Active|null> {
   try { return activeValue(await pointer(join(root,"roam","deploy","active.json"),ACTIVE_BYTES)); }
   catch (error) {if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error;}
 }
-export async function readOwnerInput(root:string,run:string):Promise<Start> {
+type SpentRun=Start & {spent:SpentApproval;retained:RetainedCut};
+/** Never take the launcher's approval lock or consult a pending approval.
+ * Its exclusive spend and the retained cut are already durable before spawn. */
+async function ownerSpend(root:string,active:Active):Promise<SpentRun> {
+  const {approval,release}=active.input;
+  if(!active.spentSha256 || active.run!==approval.attempt)throw Error('approval-required');
+  requireLaunchable(root,active.run);
+  const {retainedRunCut}=await import('./deploy-approve');
+  const retained=retainedRunCut(root,approval),spent=readSpent(root,approval,retained);
+  if(spentDigest(spent)!==active.spentSha256 || spent.releaseSha256!==release.releaseSha256 ||
+      !retained.scope.cohort.some(row=>row.id===approval.hub && row.core===active.route.coreId))throw Error('approval-scope-mismatch');
+  return {approval,release,spent,retained};
+}
+export async function readSpentRun(root:string,run:string):Promise<SpentRun> {
+  const active=await readActive(root);
+  if(!active || active.run!==run || active.input.approval.attempt!==run)throw Error('owner-binding-invalid');
+  return ownerSpend(root,active);
+}
+export async function readOwnerInput(root:string,run:string):Promise<SpentRun> {
   await bindOwner(root,run);
   const active=await readActive(root);
   if (!active || active.phase!=="starting" || active.run!==run || active.input.approval.attempt!==run) throw Error("owner-binding-invalid");
-  return active.input;
+  return ownerSpend(root,active);
 }
 export async function readRoute(root:string,run:string):Promise<{socket:string;coreId:string}> {
   if (!isAbsolute(root) || resolve(root) !== root || !uuid(run) || await realpath(root) !== root) throw Error("route-unavailable");
@@ -374,6 +408,16 @@ async function copyDependencies(source:string,staging:string):Promise<void> {
       await copy(dependency,src,target,next,Object.hasOwn(optionalDeps,dependency));
     }
   }
+  const binding=join(dirname(dirname(dirname(staging))),"approval-bindings",`${basename(dirname(staging))}.json`);
+  if (lstatSync(binding,{throwIfNoEntry:false})) {
+    const saved=await pointer(binding,1048576);
+    if (object(saved) && saved.operation==='migration') {
+      const peers=root.peerDependencies,names=root.deployScreenPeers;
+      if (!object(peers) || !Array.isArray(names) || names.length!==1 || typeof names[0]!=="string" || !Object.hasOwn(peers,names[0]))
+        throw Error('operator-screen-missing');
+      await copy(names[0],source,staging,new Map(),false);
+    }
+  }
   for (const name of ["better-sqlite3","sqlite-vec"]) if (Object.hasOwn(declared,name)) await copy(name,source,staging,new Map(),false);
 }
 async function copyOperator(dir:string):Promise<void> {
@@ -464,8 +508,9 @@ async function retireExitedOwner(root:string,a:Active):Promise<void> {
   }
   if (registered) await manager(root,a,["bootout",target]);
 }
+export const ownerStartupTimeoutMs = 15_000;
 async function awaitOwner(root:string,a:Active):Promise<void> {
-  const end = Date.now()+15000;
+  const end = Date.now()+ownerStartupTimeoutMs;
   while (Date.now() < end) {
     if (await verifyOwner(root,a)) return;
     const ack = await getAck(runPath(root,a.run));
@@ -509,8 +554,37 @@ async function prepare(root:string,a:Active):Promise<void> {
   }
   try {await exclusive(join(dir,"owner.log"),Buffer.alloc(0));} catch (error) {if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;}
 }
-type Terminal = "trial-restored"|"trial-complete"|"completed"|"restored"|"cancelled";
+// A rejected observation is terminal only before the first spec or journal.
+// Pending work, including a lost reply, must still settle on the original run.
+const refusal=/^(?:snapshot-(?!pending$)[a-zA-Z-]{1,48}|trial-enrollment-[a-z-]+|trial-policy-invalid|stage-(?:receipt|conflict|invalid|unverified|worker|path|checks-conflict)|build-incompatible|space-unavailable)$/;
+function preSpec(dir:string):boolean {
+  return ['spec.json','fleet.json'].every(name=>!lstatSync(join(dir,name),{throwIfNoEntry:false}));
+}
+export async function blockedTrial(root:string,run:string,approval?:Approval):Promise<string|null>{
+  if(!uuid(run)) throw Error('run-unavailable');
+  const dir=runPath(root,run),file=join(dir,'blocked.json');
+  if(!lstatSync(file,{throwIfNoEntry:false})) return null;
+  const active=await readActive(root),record=await pointer(file,4096);
+  if(!preSpec(dir) || !active || active.run!==run || (await ownerSpend(root,active)).spent.operation!=='trial' ||
+     approval && canonicalJson(active.input.approval)!==canonicalJson(approval) ||
+     !object(record) || !keys(record,['version','run','approvalSha256','reason']) || record.version!==1 || record.run!==run ||
+     record.approvalSha256!==hash(canonicalJson(active.input.approval)) || typeof record.reason!=='string' || !refusal.test(record.reason))
+    throw Error('trial-block-invalid');
+  return record.reason;
+}
+export async function blockTrial(root:string,approval:Approval,error:unknown):Promise<void>{
+  const run=approval.attempt,dir=runPath(root,run);
+  if(!(error instanceof Error) || !refusal.test(error.message) || !preSpec(dir)) throw error;
+  const active=await readActive(root);
+  if(!active || active.run!==run || active.phase!=='starting' || canonicalJson(active.input.approval)!==canonicalJson(approval) ||
+      await ownerOperation(root,run)!=='trial') throw error;
+  await exclusive(join(dir,'blocked.json'),Buffer.from(canonicalJson({version:1,run,approvalSha256:hash(canonicalJson(approval)),reason:error.message})));
+  if(await blockedTrial(root,run,approval)!==error.message) throw error;
+}
+
+type Terminal = "blocked"|"apply-restored"|"trial-restored"|"trial-complete"|"completed"|"restored"|"cancelled";
 async function terminalOutcome(root:string,a:Active):Promise<Terminal|null> {
+  if(await blockedTrial(root,a.run,a.input.approval)) return "blocked";
   const fleet = join(runPath(root,a.run),"fleet.json");
   try {await lstat(fleet);} catch (error) {if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error;}
   const {run:state} = await readFleetRecordAny(runPath(root,a.run)), spec = state.spec, release = a.input.release, approval = a.input.approval;
@@ -519,29 +593,50 @@ async function terminalOutcome(root:string,a:Active):Promise<Terminal|null> {
       spec.releaseSha256 !== release.releaseSha256 || spec.schema !== release.schema || spec.build.join("\n") !== release.build ||
       spec.machines.length !== machines.size || spec.machines.some(machine => !machines.has(machine))) throw Error("active-invalid");
   if (spec.version===3 && (spec.cut.approval!==hash(canonicalJson(approval)) || spec.cut.attempt!==a.run)) throw Error('active-invalid');
-  return state.outcome === 'trial-restored' || state.outcome === 'trial-complete' || state.outcome === "completed" || state.outcome === "restored" || state.outcome === "cancelled" ? state.outcome : null;
+  return state.outcome === 'apply-restored' || state.outcome === 'trial-restored' || state.outcome === 'trial-complete' || state.outcome === "completed" || state.outcome === "restored" || state.outcome === "cancelled" ? state.outcome : null;
 }
-export async function ownerOperation(root:string,run:string):Promise<'trial'|'compatible'> {
-  const active=await readActive(root);
-  if (!active || active.run!==run || active.input.approval.attempt!==run) throw Error('owner-binding-invalid');
-  const binding=await pointer(join(root,'roam/deploy/approval-bindings',`${run}.json`),1048576);
-  if (!object(binding) || binding.version!==1 || canonicalJson(binding.approval)!==canonicalJson(active.input.approval) ||
-      binding.releaseSha256!==active.input.release.releaseSha256 || (binding.operation!=='trial' && binding.operation!=='compatible')) throw Error('approval-scope-mismatch');
-  return binding.operation;
+/** Called only while holding claim, after authenticating both retained cut
+ * files. Any additional state, even an incomplete owner setup, needs recovery. */
+export async function unclaimedLaunch(root:string,attempt:string):Promise<boolean> {
+  const base=join(root,'roam/deploy'),dir=runPath(root,attempt);
+  await directory(base);await directory(dir);
+  const names=await readdir(base);
+  if(names.some(name=>name.startsWith('active.json.')))return false;
+  if(names.includes('active.json')){
+    const active=activeValue(await pointer(join(base,'active.json'),ACTIVE_BYTES));
+    if(active.run===attempt || active.input.approval.attempt!==active.run || !await terminalOutcome(root,active))return false;
+  }
+  return (await readdir(dir)).sort().join() === 'cut-pin.json,cut.json';
+}
+export async function planCommand(root:string,run:string):Promise<string> {
+  if (!uuid(run)) throw Error('operator-unverified');
+  const {node}=await verifyOperator(runPath(root,run));
+  return [node,cliPath(root,run),'roam','deploy','--approve-plan',run].map(quote).join(' ');
+}
+export async function requireSavedOperator(root:string,run:string,entry:'cli'|'screen'='cli'):Promise<void> {
+  const expected=entry==='cli'?cliPath(root,run):join(runPath(root,run),'operator/dist/herdr/deploy-cut-screen.mjs');
+  if (!uuid(run) || process.argv[1]!==expected) throw Error('operator-unverified');
+  const pin=await verifyOperator(runPath(root,run));
+  if (await realpath(process.execPath)!==pin.node) throw Error('node-changed');
+}
+export async function ownerOperation(root:string,run:string):Promise<'trial'|'compatible'|'migration'> {
+  return (await readSpentRun(root,run)).spent.operation;
 }
 async function launchRoute(root:string,input:Start) {
   if (!validInput(input)) throw Error('input-invalid');
   const socket=selectedSocket(process.env);
   if (process.env.HC_TERMINAL_SOCKET && process.env.HC_TERMINAL_SOCKET!==socket) throw Error('route-unavailable');
-  return coreAt(root,siteFor(root,{input}),socket);
+  try{return await coreAt(root,siteFor(root,{input}),socket);}
+  catch{throw Error('route-unavailable');}
 }
 /** Called under the approval lock after caching and before writing the one-use marker. */
-export async function checkLaunch(root:string,input:Start):Promise<void> {
+export async function checkLaunch(root:string,input:Start,expected?:Route):Promise<void> {
   const active=await readActive(root);
   if (active && !(await terminalOutcome(root,active))) throw Error('active-run-exists');
-  await launchRoute(root,input);
+  const route=await launchRoute(root,input);
+  if(expected && canonicalJson(route)!==canonicalJson(expected))throw Error("route-unavailable");
 }
-export async function launchDeploy(root:string,input:{release:Release;approval:Approval}|{resume:string}):Promise<{run:string;cli:string}> {
+export async function launchDeploy(root:string,input:{release:Release;approval:Approval}|{resume:string},spentSha256?:string):Promise<{run:string;cli:string}> {
   if (!isAbsolute(root) || resolve(root) !== root || await realpath(root) !== root) throw Error("unsafe-deploy-directory");
   await directory(root);
   const base = join(root,"roam","deploy");
@@ -553,6 +648,7 @@ export async function launchDeploy(root:string,input:{release:Release;approval:A
   }
   const lockEnv = deployEnv(localSite(root));
   const selected = await withProcessLock(base,"claim",async () => {
+    requireLaunchable(root,'resume' in input?input.resume:input.approval.attempt);
     await repairExclusive(join(base,"active.json"));
     let a = await readActive(root);
     if (a && a.run !== a.input.approval.attempt) throw Error("approval-run-conflict");
@@ -563,7 +659,8 @@ export async function launchDeploy(root:string,input:{release:Release;approval:A
     } else {
       if (!validInput(input)) throw Error("input-invalid");
       const route = requested!;
-      const inputSha256 = hash(canonicalJson({input,route}));
+      const spend=spentSha256===undefined?{}:{spentSha256};
+      const inputSha256 = hash(canonicalJson({input,route,...spend}));
       if (a && a.inputSha256 === inputSha256 && outcome === "completed") return {a,terminal:true};
       if (a && a.inputSha256 === inputSha256 && outcome) throw Error("approval-consumed");
       if (a && a.inputSha256 !== inputSha256) {
@@ -571,7 +668,7 @@ export async function launchDeploy(root:string,input:{release:Release;approval:A
         a = null;
       }
       if (!a) {
-        a = {version:1,run:input.approval.attempt,inputSha256,input:structuredClone(input),route,phase:"reserved",startedAt:Date.now()};
+        a = {version:1,run:input.approval.attempt,...spend,inputSha256,input:structuredClone(input),route,phase:"reserved",startedAt:Date.now()};
         const file = join(base,"active.json");
         try {await exclusive(file,Buffer.from(canonicalJson(a)));}
         catch (error) {if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; await writePrivateJson(file,a);}
@@ -621,6 +718,7 @@ export async function ownDeploy(root:string,run:string,drive:(dir:string)=>Promi
     await bindOwner(root,run);
     const a = await readActive(root);
     if (!a || a.run !== run || a.phase !== "starting") throw Error("owner-binding-invalid");
+    if(await blockedTrial(root,run,a.input.approval)) return;
     const pin = await verifyOperator(dir);
     if (await realpath(process.execPath) !== pin.node) throw Error("node-changed");
     const birth = ownerBirth(process.pid,env);
@@ -633,9 +731,10 @@ export async function ownDeploy(root:string,run:string,drive:(dir:string)=>Promi
       await logOwner(dir,"route held\n");
       return;
     }
+    if(a.spentSha256)await ownerSpend(root,a);
     await logOwner(dir,"owner started\n");
     await writePrivateJson(join(dir,"owner.json"),{version:1,run,launch:a.launch!,pid:process.pid,birth} satisfies Ack);
     try { await drive(dir); await logOwner(dir,"owner finished\n"); }
-    catch (error) {await logOwner(dir,"owner stopped\n"); throw error;}
+    catch (error) {await logOwner(dir,error instanceof Error && (brokerHold(error.message)||serviceHold(error.message))?`owner stopped: ${error.message}\n`:"owner stopped\n"); throw error;}
   },lockOptions(env,600000));
 }

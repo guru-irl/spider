@@ -1,3 +1,6 @@
+import { piSessionId } from "./deploy-session-fixture";
+import {helperPins} from './deploy-helper-fixture';
+import {inertNotice} from '../deploy-legacy-shim';
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -30,7 +33,7 @@ function put(file: string, data: Buffer) {
   writeFileSync(file, data, { flag: "wx", mode: 0o600 });
 }
 function fixture(trial = false, second?: string | string[], mode: "trial" | "apply" = "trial") {
-  const fake = deployFakes(), machine = fake.site.machine, id = randomUUID(), session = randomUUID();
+  const fake = deployFakes(), machine = fake.site.machine, id = randomUUID(), session = piSessionId();
   const root = mkdtempSync(join(realpathSync(tmpdir()), "site-"));
   onTestFinished(() => rmSync(root, { recursive: true, force: true }));
   const site = { ...fake.site, root, role: "hub" as const, runDir: join(root, "roam/deploy/runs") }, directory = join(site.runDir, id);
@@ -66,7 +69,7 @@ function fixture(trial = false, second?: string | string[], mode: "trial" | "app
     const machines = [machine, ...Array.from({ length: 7 }, () => randomUUID())];
     const rows = Object.fromEntries(machines.map(m => [m, d]));
     ports.cut = { id: "ledger-v15", mode, attempt: id, approval: d, scope: d, release: d,
-      old: rows, helper: d, policy: d, window: { start: 0, end: 5000 }, environment: "isolated" };
+      old: rows, helperManifestSha256:'a'.repeat(64),helper:helperPins(machines,d), policy: d, window: { start: 0, end: 5000 }, environment: "isolated" };
     if (second) spec.homes = [saved.home, ...(Array.isArray(second) ? second : [second]).map((sessionId, index) =>
       ({ ...saved.home, sessionId, role: "ordinary" as const, owner: { pid: index + 2, birth: `live-${index}` } }))];
     run.spec = { ...spec, schema: 15, version: 3, machines, ...workerPins(id, rows), settings: rows, cut: ports.cut,
@@ -407,9 +410,10 @@ test("migration plans never downgrade installation or successor evidence to comp
   const f = fixture();
   f.ports.cut = {
     id: "ledger-v15", mode: "apply", attempt: randomUUID(), approval: d, scope: d, release: d, old: { [f.machine]: d },
-    helper: d, policy: d, window: { start: 1, end: 2 }, environment: "isolated"
+    helperManifestSha256:'a'.repeat(64),helper:helperPins([f.machine],d), policy: d, window: { start: 1, end: 2 }, environment: "isolated"
   };
-  expect((await f.plan("install")).inputs).toMatchObject({ publication: { strictness: "migration" } });
+  const inert=createHash('sha256').update(inertNotice(f.run.spec.run)).digest('hex');
+  expect((await f.plan("install")).inputs).toMatchObject({ publication: { strictness: "migration",shimSha256:d },verification:{shim:{sha256:inert}} });
   expect((await f.plan("restart", f.session)).inputs).toMatchObject({ strict: "migration" });
   f.record.launches[f.session] = { ref: f.record.roster, owner: { pid: 2, birth: "new" } };
   expect((await f.plan("adoption", f.session)).inputs).toMatchObject({ strictness: "migration" });
@@ -443,7 +447,7 @@ test.each([true, false])("a migration stop needs fresh strict evidence, restarte
 test("apply stops three sessions independently and checks cold only on the last", async () => {
   const f = fixture(true, undefined, "apply"), { ports } = boundProviders(f);
   const sessions = [f.record.sessions[0], ...[2, 3].map(pid => ({ ...f.record.sessions[0],
-    home: { ...f.record.sessions[0].home, sessionId: randomUUID(), role: "ordinary" as const, owner: { pid, birth: `b${pid}` } } }))];
+    home: { ...f.record.sessions[0].home, sessionId: piSessionId(), role: "ordinary" as const, owner: { pid, birth: `b${pid}` } } }))];
   f.record.sessions = sessions;
   const roster = bytes({ sessions, jobs: [], external: f.record.external.artifact, writers: f.record.writers.artifact, busy: [] });
   f.record.roster.artifact = ref("roster.json", roster);
@@ -493,7 +497,7 @@ test("migration stop refuses a missing bound provider and an incorrect live-owne
 });
 
 test("apply projects each partial stop and the final full census", async () => {
-  const second = randomUUID(), third = randomUUID(), f = fixture(true, [second, third], "apply");
+  const second = piSessionId(), third = piSessionId(), f = fixture(true, [second, third], "apply");
   const [first, next, last] = f.run.spec.homes;
   await f.capture("stop", {"ledger-live.json":{kind:"live",reading:{owners:[{session:next.sessionId},{session:last.sessionId}]}}},first.sessionId);
   await f.capture("stop", {"ledger-live.json":{kind:"live",reading:{owners:[{session:last.sessionId}]}}},next.sessionId,false,1);
@@ -503,13 +507,13 @@ test("apply projects each partial stop and the final full census", async () => {
   expect(f.run.targets[0].history.map(entry=>entry.result?.kind)).toEqual(["success","success","success"]);
 });
 
-test("backup checks the fixed fence as well as the installer port", async () => {
+test.each(["trial", "apply"] as const)("%s backup checks the fixed fence as well as the installer port", async mode => {
   const f = fixture(), at = { run: f.id, action: hash("backup"), slot: "act" };
   const cold = { census: { strictness: "migration" as const, homes: [], writers: f.record.census!.artifact,
     unknown: 0, valid: true, busy: [], turns: [] }, restarters: { strictness: "migration" as const, ok: true as const } };
   let serial = 0;
   const fence = { readback: async () => ({ ...at, slot: `observe-${String(++serial).padStart(32, "0")}` }) } as unknown as SiteFenceIO;
-  const state = {} as MigrationState, route = { socket: "/socket", coreId: "core" };
+  const state = {spec:{cut:{mode}}} as MigrationState, route = { socket: "/socket", coreId: "core" };
   let extra = 0;
   const port = async () => { extra++; return cold; };
   fixedCold.mockReset().mockResolvedValue(cold);
@@ -530,7 +534,7 @@ test("migration publication recognizes a verified peer before any restart", asyn
   const f = fixture(), machine = randomUUID(), action = hash("verify");
   f.ports.cut = {
     id: "ledger-v15", mode: "apply", attempt: randomUUID(), approval: d, scope: d, release: d, old: { [f.machine]: d, [machine]: d },
-    helper: d, policy: d, window: { start: 1, end: 2 }, environment: "isolated"
+    helperManifestSha256:'a'.repeat(64),helper:helperPins([f.machine,machine],d), policy: d, window: { start: 1, end: 2 }, environment: "isolated"
   };
   const intent = { target: machine, step: "verify" as const, action };
   const peer = { target: machine, next: "resume" as const, history: [{ intent, revision: 1, nonce: randomUUID(), ordinal: 0, intentAt: 1,
@@ -546,7 +550,7 @@ test("migration publication recognizes a verified peer before any restart", asyn
 
 
 test("only a partial trial stop may report the exact remaining live owners instead of a cold census", async () => {
-  const other = randomUUID();
+  const other = piSessionId();
   const partial = fixture(true, other);
   await partial.capture("stop", { "ledger-live.json": { kind: "live", reading: { owners: [{ session: partial.session }] } } }, other);
   const drift = fixture(true, other);
@@ -556,4 +560,15 @@ test("only a partial trial stop may report the exact remaining live owners inste
   const cold = fixture(true);
   await cold.capture("stop", { "census-1234567890abcdef.json": { version: 1, strictness: "migration", unknown: 0, busy: [],
     tiedBrokers: [], homes: [{ ...cold.run.spec.homes[0], owner: null }], final: [{ session: cold.session }] } }, cold.session);
+});
+
+test.each(['trial','apply'] as const)('keeps the %s launch proof separate from the capability sent to pause',async mode=>{
+  const f=fixture(true,undefined,mode),r=f.record,writers={sessions:[]},external={entries:[]};
+  const roster={sessions:r.sessions,jobs:[],external:ref('external.json',bytes(external)),writers:ref(r.writers.artifact.name,bytes(writers)),busy:[]};
+  const launch={run:f.id},capability={stage:ref('proof.json',bytes(launch))};
+  await f.capture('stage',{'roster.json':roster,'external.json':external,[r.writers.artifact.name]:writers,
+    'proof.json':launch,'legacy-capability.json':capability,'prior-tree.json':{}});
+  const record=readSiteRecord(f.run,f.machine)!;
+  const plan=await planSite(f.run,f.action('pause'),f.site,f.pins,record,f.ports);
+  expect(plan.inputs).toMatchObject({stage:{artifact:capability.stage},proof:{from:record.stage.from,artifact:ref('legacy-capability.json',bytes(capability))}});
 });

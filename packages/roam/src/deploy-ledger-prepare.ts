@@ -1,3 +1,4 @@
+import {journalScope} from './deploy-preparation-plan';
 import type { Pin, PrepareVerb, DbVerb, Cut, Driver, At, Cold, Inputs } from './deploy-migration';
 export type { Pin, PrepareVerb, DbVerb, Cut, Driver, At, Cold, Inputs } from './deploy-migration';
 import type { Inventory } from './deploy-ledger-sources';
@@ -39,7 +40,7 @@ export type PreparationInput = TrialPreparationInput
   | {version:1;verb:"db:backup-b";inventory:InhibitionJournal;previous:InhibitionJournal;delivery:InhibitionJournal}
   | {version:1;verb:"db:sync";index:InhibitionJournal}
   | {version:1;verb:"db:collect";inventory:InhibitionJournal;cohort:string}
-  | {version:1;verb:"db:plan";parts:InhibitionJournal;limit:number};
+  | {version:1;verb:"db:plan";partsSha256:string;limit:number};
 export type PrepPorts = {
   readInputs:Inputs;cold:Cold;
   discover(site:Site,q?:Request):Promise<Inventory>;
@@ -60,7 +61,7 @@ export type PrepPorts = {
   plan(site:Site,parts:readonly Pin[],limit:number,p:PlanIO,at:At,scope:PlanScope):Promise<LedgerPlan>;
   planIO:PlanIO;
   planScope(site:Site,q:Request):Promise<PlanScope>;
-  readParts(site:Site,ref:InhibitionJournal):Promise<readonly Pin[]>;
+  readParts(site:Site,partsSha256:string):Promise<readonly Pin[]>;
   writePlan(site:Site,plan:LedgerPlan,at:At):Promise<Artifact>;
   observe(site:Site,q:Request,nonce:string,input:PreparationInput):Promise<Observation>;
 };
@@ -85,16 +86,16 @@ export type PreparationJoinPorts = Omit<PrepPorts,"discover"|"inventoryEvidence"
   approvedScope(site:Site):Promise<DiscoveryScope>;
   /** Returns evidence from authenticated replay, with the retirement input and independent observation. */
   retirementProof?(site:Site,q:Request):Promise<RetirementInventoryProof>;
-  planBinding(site:Site,q:Request):Promise<{approval:Approval;pin:CutPin;cut:Cut;ports:PlanPorts}>;
+  planBinding(site:Site,q:Request):Promise<{approval:Approval;pin:CutPin;cut:Cut;ports:PlanPorts}|{state:MigrationState;scope:import('./deploy-cut-approval').ScopeDocument}>;
 };
 
-export function bindColdCollector(cold:Cold):PrepPorts["collect"] {
+export function bindColdCollector(cold:Cold,staged?:PlanIO["staged"]):PrepPorts["collect"] {
   return async (site,inventory,cohort,pass,at,scope) => {
     const original = canonicalJson({site,inventory,cohort,pass,at,scope});
     const proof = await cold(site,at);
     requireMigrationQuiet(proof.census); requireMigrationRestarters(proof.restarters);
     if (canonicalJson({site,inventory,cohort,pass,at,scope}) !== original) return hold();
-    return collectPart(site,inventory,cohort,pass,at,scope);
+    return collectPart(site,inventory,cohort,pass,at,scope,staged);
   };
 }
 
@@ -116,7 +117,7 @@ export function bindRetainedPlanScope(planBinding:PreparationJoinPorts["planBind
     if (site.machine !== q.target) return hold();
     const binding = await planBinding(site,q);
     if (canonicalJson({site,q}) !== original) return hold();
-    const scope = await retainedPlanScope(site.root,binding.approval,binding.pin,q.run,binding.cut,binding.ports);
+    const scope = 'state' in binding ? journalScope(binding.state,binding.scope) : await retainedPlanScope(site.root,binding.approval,binding.pin,q.run,binding.cut,binding.ports);
     if (canonicalJson({site,q}) !== original) return hold();
     return scope;
   };
@@ -304,7 +305,7 @@ export function bindPreparationPorts(input:PreparationJoinPorts):PrepPorts {
       return discoverEnrolledSources(site,scope,proof,preSettlement);
     },
     inventoryEvidence,
-    collect:bindColdCollector(ports.cold),
+    collect:bindColdCollector(ports.cold,ports.planIO.staged),
     plan:bindColdPlanner(ports.cold),
     planScope:bindRetainedPlanScope(planBinding),
   };
@@ -512,8 +513,8 @@ export function parsePreparationInputs(value:unknown):PreparationInput {
         return {version:1,verb:"db:collect",inventory:value.inventory,cohort:value.cohort};
       break;
     case "db:plan":
-      if (keys(value,["version","verb","parts","limit"]) && reference(value.parts) && uint(value.limit) && value.limit > 0)
-        return {version:1,verb:"db:plan",parts:value.parts,limit:value.limit};
+      if (keys(value,["version","verb","partsSha256","limit"]) && digest(value.partsSha256) && uint(value.limit) && value.limit > 0)
+        return {version:1,verb:"db:plan",partsSha256:value.partsSha256,limit:value.limit};
   }
   return hold();
 }
@@ -587,7 +588,7 @@ export function preparationProviders(p:PrepPorts):ReadonlyMap<TrialVerb,Provider
           if (site.role !== "hub") return hold();
           const scope = await workerScope(p,site,q), sites = [...scope.cohort].sort(), scopeSeal = canonicalJson(scope);
           if (input.limit !== Math.min(...sites.map(machine=>scope.limits[machine].planBytes))) return hold();
-          const parts = await p.readParts(site,input.parts);
+          const parts = await p.readParts(site,input.partsSha256);
           if (canonicalJson(scope) !== scopeSeal || parts.length !== sites.length) return hold();
           for (let i=0;i<sites.length;i++) {
             const part = parts[i];

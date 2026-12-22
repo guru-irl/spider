@@ -11,6 +11,9 @@
     "R24": 3, "R24-homed": 3, "R24-policy": 3, "R24-old-box": 3, "R24-old-hub": 3,
     "R24-fence": 3, "R24-origin": 3, "R24-route": 3, "R24-latency": 5
   },
+  "fleetV14": {
+    "revision": "2bf41f91bdd99b2626f97c312308ff2e0ac6a6e5"
+  },
   "legacyIntercom": {
     "revision": "a5d68483b1953210f5d91ebeb51e9dd273511b2d",
     "stories": ["R19", "R22", "H-relay-poll", "R24-old-box", "R24-old-hub"]

@@ -1,3 +1,4 @@
+import { beforeLoaderFence } from "./deploy-legacy-shim";
 import type { MachineId } from "@spider/db-core/roam/types";
 import type { Check } from "./maintenance-jobs";
 export type { Check } from "./maintenance-jobs";
@@ -12,7 +13,8 @@ import { workerFor, openRun, transition, reasons, type FleetRun, type FleetEvent
 import { nextActions, type Action } from "./fleet-order";
 import { observeAction, managedReadback, type Observation, type ManagedReadback } from "./fleet-observe";
 import { verifyReceipt } from "./fleet-evidence";
-export type SitePreconditions = { at:number; expiresAt?:number; inhibition:Check; routerHandoff:Check; reloadDrain:Check };
+export type SitePreconditions = { at:number; expiresAt?:number } &
+  ({loaderCapability:string} | {inhibition:Check; routerHandoff:Check; reloadDrain:Check});
 export type Preconditions = {
   expiresAt?:number;
   census: { homes: readonly Home[] };
@@ -56,14 +58,17 @@ function refusal(run: FleetRun, now: number, p: Preconditions): Reason | undefin
   if (!p.census || !Array.isArray(p.census.homes)) return "observation-missing";
   return undefined;
 }
-function siteRefusal(run:FleetRun, now:number, p:Preconditions, target:MachineId):Reason|undefined {
+export function siteRefusal(run:FleetRun, now:number, p:Preconditions, target:MachineId):Reason|undefined {
   const site = p.sites?.get(target);
   if (!site) return "observation-missing";
   if (site.expiresAt !== undefined && (!Number.isSafeInteger(site.expiresAt) || now >= site.expiresAt)) return "stale";
-  for (const check of [site.inhibition,site.routerHandoff,site.reloadDrain]) {
+  const state=run.targets.find(t=>t.target===target);
+  if ("loaderCapability" in site) {
+    if (!state || !beforeLoaderFence(run.spec,state,site.loaderCapability)) return "observation-missing";
+  } else for (const check of [site.inhibition,site.routerHandoff,site.reloadDrain]) {
     if (check?.ok !== true) return check?.ok === false && reasons.includes(check.reason as Reason) ? check.reason as Reason : "observation-missing";
   }
-  const entry = run.targets.find(t => t.target === target)?.history.at(-1);
+  const entry = state?.history.at(-1);
   const latest = entry?.resultAt ?? entry?.intentAt ?? run.spec.readyAt;
   if (!Number.isSafeInteger(site.at) || site.at < latest || site.at > now || now-site.at > 120000) return "stale";
   return undefined;

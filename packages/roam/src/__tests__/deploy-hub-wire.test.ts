@@ -26,3 +26,33 @@ test.each(Object.keys(cases) as (keyof typeof cases)[])('strict %s request, inpu
   expect(()=>wire.parseTrialInput(verb,bytes({...input,extra:0}))).toThrow();
   expect(()=>wire.parseTrialOutput(verb,bytes({...output,extra:0}))).toThrow();
 });
+
+test.each(['sync-status','handler','cohort'])('requires an exact journal source for %s readback',kind=>{
+  const input={head,kind,source:pin,nonce:run},output={kind,pin};
+  expect(wire.parseTrialInput('refresh',bytes(input))).toEqual(input);
+  expect(wire.parseTrialOutput('refresh',bytes(output))).toEqual(output);
+  expect(()=>wire.parseTrialInput('refresh',bytes({...input,source:null}))).toThrow();
+  expect(()=>wire.parseTrialInput('refresh',bytes({...input,windows:[]}))).toThrow();
+});
+
+test('interrupted pause settlement accepts an action, not a caller supplied outcome',()=>{
+  const kind='interrupted-pause',input={head,kind,action,nonce:run};
+  expect(wire.parseTrialInput('refresh',bytes(input))).toEqual(input);
+  expect(wire.parseTrialOutput('refresh',bytes({kind,pin}))).toEqual({kind,pin});
+  expect(()=>wire.parseTrialInput('refresh',bytes({...input,outcome:'failed'}))).toThrow();
+});
+
+test('a core restart is a typed refusal, never a cold proof or free-form worker text',()=>{
+  const hold={kind:'cold-hold',reason:'herdr-core-restarted'};
+  expect(wire.parseTrialOutput('refresh',bytes(hold))).toEqual(hold);
+  expect(()=>wire.parseTrialOutput('refresh',bytes({...hold,pin}))).toThrow();
+  expect(()=>wire.parseTrialOutput('refresh',bytes({...hold,reason:'untrusted'}))).toThrow();
+});
+
+test('a broker refusal crosses restore dispatch by name and never counts as a launch pin',()=>{
+  const hold={kind:'broker-hold',reason:'v14-broker-silent'};
+  expect(()=>wire.parseTrialOutput('dispatch',bytes(hold))).toThrow('v14-broker-silent');
+  expect(()=>wire.parseTrialOutput('dispatch',bytes({...hold,pin}))).toThrow('invalid-input');
+  expect(()=>wire.parseTrialOutput('dispatch',bytes({...hold,reason:'untrusted'}))).toThrow('invalid-input');
+  expect(()=>wire.parseTrialOutput('roster',bytes(hold))).toThrow('invalid-input');
+});

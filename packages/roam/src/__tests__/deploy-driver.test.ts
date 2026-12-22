@@ -1,3 +1,5 @@
+import { piSessionId } from "./deploy-session-fixture";
+import {helperPins} from './deploy-helper-fixture';
 import { createHash, randomUUID } from "node:crypto";
 import { syncBuiltinESMExports } from "node:module";
 import fsPromises from "node:fs/promises";
@@ -10,12 +12,12 @@ import { settledRestore } from "./restore-test-support";
 import type { Cut, DbVerb, Migration, MigrationJournal, MigrationPin, MigrationProgress } from "../deploy-driver";
 import type { ChildVerb } from "../fleet-migration";
 import { drive, type DriverPorts, type SitePipeline } from "../deploy-driver";
-import { actionId, artifactPath, canonicalJson, deployPhases, encodeReceipt, parseReceipt, type JobState, type Request, type WireReceipt, type Phase } from "../deploy-wire";
+import { actionId, encodeRequest, artifactPath, canonicalJson, deployPhases, encodeReceipt, parseReceipt, type JobState, type Request, type WireReceipt, type Phase } from "../deploy-wire";
 import { openRun, workerPins, presenceBuild, type FleetEvent, type FleetRun, type FleetSpec, type Home, type TargetState } from "../fleet-record";
 import { privateBytes } from "../fleet-observe";
 import { writePrivateJson } from "@spider/herdr/sessions/registry";
 import { pinExpected } from "../fleet-evidence";
-import { advance } from "../fleet-step";
+import { advance, pinnedRequest } from "../fleet-step";
 import type { LocalJobs } from "../deploy-action";
 import { retireStep } from "../deploy-retirement";
 
@@ -63,7 +65,7 @@ async function fleet(count = 1, durable = false) {
   onTestFinished(() => rmSync(root, { recursive: true, force: true }));
   if (!durable) skipFixtureFlushes(root);
   const id = randomUUID(), machines: FleetSpec["machines"] = Array.from({ length: count }, () => randomUUID()), hub = machines[0];
-  const homes: Home[] = [hub, ...machines].map((machine, i) => ({ machine, sessionId: randomUUID(), epoch: 1, role: i ? "ordinary" : "controller", build: "old", owner: { pid: i + 1, birth: "old" } }));
+  const homes: Home[] = [hub, ...machines].map((machine, i) => ({ machine, sessionId: piSessionId(), epoch: 1, role: i ? "ordinary" : "controller", build: "old", owner: { pid: i + 1, birth: "old" } }));
   const spec: FleetSpec = {
     version: 2, run: id, hub, archiveSha256: d, ...workerPins(id, Object.fromEntries(machines.map(m => [m, d]))), rosterSha256: d, drainBudgetMs: 120000,
     readyAt: Date.now() - 700000, releaseSha256: d, schema: 1, runtime: "node", build: fixtureBuild, machines, homes, scopeSha256: d, authoritySha256: d, settings: Object.fromEntries(machines.map(m => [m, d]))
@@ -376,7 +378,7 @@ async function migrationFleet(mode: Cut["mode"] = "trial", stopped = 8) {
   const f = await fleet(8, true), [hub, peer] = f.machines;
   const cut: Cut = {
     id: "ledger-v15", mode, attempt: randomUUID(), approval: d, scope: d, release: d, old: f.initial.spec.settings,
-    helper: d, policy: d, window: { start: 1, end: 2 }, environment: "isolated"
+    helperManifestSha256:'a'.repeat(64),helper:helperPins(f.machines,d), policy: d, window: { start: 1, end: 2 }, environment: "isolated"
   };
   const trace: string[] = [], fault = { after: "", corrupt: false, latch: false };
   const hit = (step: string) => {
@@ -532,12 +534,12 @@ async function migrationFleet(mode: Cut["mode"] = "trial", stopped = 8) {
   };
   for (const site of f.ports.sites.values()) site.cut = structuredClone(cut);
   const ports: DriverPorts = { ...f.ports, cut, migration, journal };
-  function publishedThrough(step: "install" | "verify" | "health", count = 8) {
+  function publishedThrough(step: "install" | "verify" | "health", count = 8, start = 0) {
     fault.latch = true;
     progress.plan = pins[0];
     progress.converted = true;
     progress.ready = step === "health";
-    for (const t of run.targets.slice(0, count)) {
+    for (const t of run.targets.slice(start, start+count)) {
       for (const phase of deployPhases.slice(t.history.length, deployPhases.indexOf(step) + 1)) {
         const ordinal = t.history.length;
         const intent = { step: phase, target: t.target, action: actionId(run.spec.run, t.target, phase, run.specSha256, ordinal) };
@@ -547,7 +549,15 @@ async function migrationFleet(mode: Cut["mode"] = "trial", stopped = 8) {
     }
     save();
   }
-  return { ...f, pins, progress, journal, migration, ports, fault, trace, artifact, publishedThrough, run: () => drive(run.directory, ports) };
+  function interruptPause(machine:string){
+    const t=run.targets.find(row=>row.target===machine)!,entry=t.history.at(-1)!;
+    expect(entry.intent.step).toBe('pause');
+    entry.result=null;t.next='observe';save();
+    const q=pinnedRequest(run,{target:machine,step:'pause',operationId:entry.intent.action});
+    put(join(run.directory,'outbox',`${q.action}.json`),encodeRequest(q));
+    return q;
+  }
+  return { ...f, interruptPause, pins, progress, journal, migration, ports, fault, trace, artifact, publishedThrough, run: () => drive(run.directory, ports) };
 }
 
 test('pending trial children are queried through journal recovery before preparation',async()=>{
@@ -561,6 +571,20 @@ test('pending trial children are queried through journal recovery before prepara
   f.journal.dispatch=async ()=>{calls.push('dispatch');throw Error('must-not-dispatch');};
   expect((await f.run()).outcome).toBe('trial-restored');
   expect(calls).toEqual(['recover']);
+});
+
+test.each([0,1])('settles a missing pause receipt on site %i without replaying the actor',async index=>{
+  const f=await migrationFleet('trial',0),target=f.machines[index],q=f.interruptPause(target);
+  const member=f.ports.sites.get(target)!;
+  (member.route??member.ctx.local!).readReceipt=async()=>({state:'unknown',reason:'unavailable'});
+  f.ports.checkIn=async()=> 'unprovable';
+  const calls:Request[]=[];
+  f.ports.settlePause=async(_,request)=>{calls.push(request);};
+  f.journal.recoverTrial=async()=> 'trial-restored';
+  const result=await f.run();
+  expect(calls).toEqual([q]);
+  expect(result.targets[index].history.at(-1)?.result).toMatchObject({kind:'failed',reason:'explicit-failure'});
+  expect(f.effects).toEqual([]);
 });
 
 test("a v3 migration cannot prepare without the retirement protocol and authority",async()=>{
@@ -658,15 +682,16 @@ test("migration resumes a successor only after ready", async () => {
   expect(f.trace).toEqual(["restart"]);
 });
 
-test("migration fails closed when publication fails after the latch", async () => {
+test.each([0,1])("migration holds without restarting when publication fails after the latch on site %i", async index => {
   const f = await migrationFleet("apply");
-  f.ports.phases = { async before() { return new Set([f.machines[1]]); } };
+  if(index===0)f.publishedThrough("verify",7,1);
+  f.ports.phases = { async before() { return new Set([f.machines[index]]); } };
   f.ports.restoreBeforePublication = async () => { throw Error("rollback"); };
-  f.faults.fail = f.machines[1];
+  f.faults.fail = f.machines[index];
   f.fault.after = "db:apply";
   expect((await f.run()).outcome).toBe("blocked");
   expect((await f.run()).outcome).toBe("blocked");
-  expect(f.trace).toEqual(["prepare", "prepare-saved", "convert", "copy", "db:apply", "convert-saved"]);
+  expect(f.trace).toEqual(index===0?[]:["prepare", "prepare-saved", "convert", "copy", "db:apply", "convert-saved"]);
   expect(f.effects.map(q => q.step)).toEqual(["install"]);
 });
 
@@ -686,7 +711,7 @@ test.each(["machine", "slot", "ambiguity", "bytes", "cut", "latch"])("migration 
 test("the driver grants only an authenticated retirement skip",async()=>{
   const f=await migrationFleet(),hub=f.machines[0],root=f.ports.cut!;
   const machines=[...f.machines].sort(),scope={cohort:machines.map(id=>({id,core:`core-${id}`})),limits:Object.fromEntries(machines.map(id=>[id,{partBytes:1,planBytes:1}])),
-    release:d,old:root.old,helper:d,policy:d,window:root.window};
+    release:d,old:root.old,helperManifestSha256:'a'.repeat(64),helper:helperPins(Object.keys(root.old),d),policy:d,window:root.window};
   root.scope=sha(canonicalJson(scope));f.progress.cut.scope=root.scope;
   for(const site of f.ports.sites.values()) site.cut=structuredClone(root);
   const docs=new Map<string,Buffer>(),input=f.journal.inputs;
@@ -887,4 +912,14 @@ test("migration refuses preparation if a latched apply loses its saved plan", as
   f.ports.phases = { async before() { return new Set(); } };
   await expect(f.run()).rejects.toThrow("evidence-conflict");
   expect(f.trace).toEqual([]);
+});
+
+test('migration health does not sample the hub until every box has verified its own health',async()=>{
+  const f=await migrationFleet('apply'),[hub,...boxes]=f.machines;
+  f.publishedThrough('verify');
+  f.ports.phases={async before(run){return new Set(run.next.includes('restart') && run.targets.every(t=>t.next==='restart')?[]:f.machines);}};
+  await f.run();
+  const checked=f.effects.filter(q=>q.step==='health').map(q=>q.target);
+  expect(checked.at(-1)).toBe(hub);
+  expect(checked.slice(0,-1).sort()).toEqual([...boxes].sort());
 });

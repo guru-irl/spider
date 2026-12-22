@@ -1,3 +1,4 @@
+import { inertNotice } from "../deploy-legacy-shim";
 import { createHash } from "node:crypto";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -5,7 +6,7 @@ import { dirname, join } from "node:path";
 import { expect, onTestFinished, test } from "vitest";
 import { deployFakes } from "./deploy-fakes";
 import { artifactPath, canonicalJson, type Site } from "../deploy-wire";
-import { capturePriorTree } from "../deploy-prior-tree";
+import { capturePriorTree, verifyPriorTree } from "../deploy-prior-tree";
 
 const hash = (value:string|Buffer) => createHash("sha256").update(value).digest("hex");
 const run = "00000000-0000-4000-8000-000000000001", oldSha = "a".repeat(64), action = "b".repeat(64);
@@ -53,4 +54,14 @@ test.each(["changed","extra","mode"] as const)("holds on %s bytes in the previou
   else if (kind==="extra") writeFileSync(join(f.pkg,"unmanaged"),"extra",{mode:0o600});
   else chmodSync(file,0o600);
   await expect(capturePriorTree(f.site,f.at)).rejects.toThrow();
+});
+
+test("trial stage captures and rechecks an inert hub without accepting it in compatible mode",async()=>{
+  const {site,at}=fixture('hub');
+  writeFileSync(join(site.agentDir,'extensions/spider.ts'),inertNotice(run));
+  const expected={mode:'inert' as const,run};
+  await expect(capturePriorTree(site,at)).rejects.toThrow();
+  const proof=await capturePriorTree(site,at,expected);
+  await verifyPriorTree(site,at,proof,expected);
+  await expect(verifyPriorTree(site,at,proof,{mode:'inert',run:'00000000-0000-4000-8000-000000000002'})).rejects.toThrow();
 });

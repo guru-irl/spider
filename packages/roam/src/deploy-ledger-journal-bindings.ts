@@ -1,13 +1,13 @@
 import { retireStep, type RetireStepInputs } from "./deploy-retirement";
 import { childProvider } from './deploy-action';
 import { canonicalJson } from './deploy-wire';
-import type { Driver, Migration } from './deploy-driver-types';
+import type { Driver, OwnerMigration } from './deploy-driver-types';
 import type { DbVerb, Provider } from './deploy-wire';
 import { prepareLedger, type BackupProof } from './deploy-ledger-prepare';
 import { finalSync, withDeliveryPorts, type DeliveryPorts } from './deploy-ledger-delivery';
 import { restoreTrial, type RestorePorts } from './deploy-ledger-trial';
 import type { DriverEffects } from './fleet-driver-journal';
-import { changedTrialSites, trialView, type MigrationPorts, type MigrationState } from './fleet-migration';
+import { allowApplyStop, applyRestoreSettled, changedTrialSites, requireApplyUnlatched, trialView, type MigrationPorts, type MigrationState } from './fleet-migration';
 import { replayTrial, allowTrialChild, allowTrialStop } from './deploy-migration-record';
 import { checkStopSet, type StopDriver } from './deploy-ledger-pause';
 import type { Session } from './deploy-wire';
@@ -34,7 +34,17 @@ export function bindJournalPreparation(d:Driver,ports:JournalPreparationPorts):P
     },
     async input(target,verb,sample,refs,scope) {
       const seal=canonicalJson({refs,scope:scope??null});
-      const document=await inputDocument(d,target,verb,sample,refs,scope);
+      let document:unknown;
+      if(verb==='db:inventory' && sample===1 || verb==='db:backup-b'){
+        const source=refs.at(-1);
+        if(!source || source.machine!==hub || source.ref.artifact.name!=='delivery.json' ||
+          !/^observe-[a-f0-9]{32}$/.test(source.ref.from.slot) || refs.length!==(verb==='db:inventory'?1:3) ||
+          refs.slice(0,-1).some(p=>p.machine!==target))throw Error('trial-delivery-origin');
+        // journal.copy reuses the first transfer for backup B and on resume.
+        const delivery=target===hub?source.ref:await d.transfer(hub,target,source.ref);
+        document=verb==='db:inventory'?{version:1,verb,pass:'after',delivery}:
+          {version:1,verb,inventory:refs[0].ref,previous:refs[1].ref,delivery};
+      }else document=await inputDocument(d,target,verb,sample,refs,scope);
       if (canonicalJson({refs,scope:scope??null})!==seal) throw Error('evidence-conflict');
       return d.inputs(target,verb,document);
     },
@@ -99,6 +109,30 @@ export function bindTrialPolicy(base:Omit<MigrationPorts,'beforeIntent'>,p:Trial
   }};
 }
 
+/** Wrap the apply owner’s existing policy; conversion and approvals remain its responsibility. */
+export function bindApplyStopPolicy(base:MigrationPorts,p:TrialPolicyBindings):MigrationPorts {
+  return {...base,async beforeIntent(state,event,at){
+    if(state.spec.cut.mode!=='apply')return base.beforeIntent(state,event,at);
+    if(event.kind==='intent' && event.step==='stop'){
+      if(!event.session)return false;
+      try {
+        const driver=await p.stopDriver(state),permits=state.events.flatMap(e=>e.kind==='permit'?[e.pin]:[]);
+        await checkStopSet(driver,permits);
+        try {
+          allowApplyStop(state,event.target,event.session,at);
+          if(await p.authorize(state,event,at)===true)return true;
+        } catch { /* Revoke before refusing a stale grant. */ }
+        await driver.stopSet!.revoke();
+      } catch {return false;}
+      return false;
+    }
+    if(event.kind==='begin' && event.step==='restore'){
+      try {requireApplyUnlatched(state);return await p.authorize(state,event,at)===true;} catch {return false;}
+    }
+    return base.beforeIntent(state,event,at);
+  }};
+}
+
 export type TrialRestoreBindings = {
   driver: (state:Parameters<DriverEffects['restore']>[0],parent:string)=>Promise<Driver>;
   roster: (state:Parameters<DriverEffects['restore']>[0])=>Promise<readonly Session[]>;
@@ -109,10 +143,14 @@ export type TrialRestoreBindings = {
 /** A verified trial receipt precedes each independently authenticated site proof. */
 export function bindTrialRestore(p:TrialRestoreBindings):DriverEffects['restore'] {
   return async (state,plan,parent)=>{
-    if (state.spec.cut.mode!=='trial' || canonicalJson(state.progress.plan)!==canonicalJson(plan) ||
+    if (state.spec.cut.mode==='apply') {
+      requireApplyUnlatched(state);
+      if (!applyRestoreSettled(state) || !state.events.some(e=>e.kind==='revoke-permits')) throw Error('not-authorized');
+    }
+    if (canonicalJson(state.progress.plan)!==canonicalJson(plan) ||
         !state.roots.some(root=>root.intent.action===parent && root.intent.step==='restore' && (!plan || root.intent.target===state.spec.hub))) throw Error('not-authorized');
     const roots=state.roots.filter(root=>root.intent.step==='restore');
-    const affected=plan?state.spec.machines:changedTrialSites(state);
+    const affected=plan && state.spec.cut.mode==='trial'?state.spec.machines:changedTrialSites(state);
     if (!affected.length || roots.length!==affected.length || affected.some(machine=>roots.filter(root=>root.intent.target===machine).length!==1)) throw Error('evidence-conflict');
     const [driver,roster,bindings]=await Promise.all([p.driver(state,parent),p.roster(state),p.ports(state,parent)]);
     if (driver.run.specSha256!==state.specSha256 || canonicalJson(driver.cut)!==canonicalJson(state.spec.cut)) throw Error('evidence-conflict');
@@ -128,16 +166,16 @@ export function bindTrialRestore(p:TrialRestoreBindings):DriverEffects['restore'
 }
 
 export type JournalTrialPorts = {
-  legacy: Pick<Migration,'preflight'|'fence'|'restoreShim'>;
   providers: ReadonlyMap<DbVerb,Provider>;
   preparation: Omit<JournalPreparationPorts,'delivery'>;
-  delivery: DeliveryPorts;
+  delivery: Omit<DeliveryPorts,'publish'>;
 };
 
 /** A28 owns the root and restoration; this plugin only executes the first plan. */
-export function bindJournalTrial(ports:JournalTrialPorts):Migration {
+export function bindJournalTrial(ports:JournalTrialPorts):OwnerMigration {return preparationPlugin(ports,'trial');}
+export function preparationPlugin(ports:JournalTrialPorts,mode:'apply'|'trial'):OwnerMigration {
   const required:readonly DbVerb[]=['db:settle','db:list','db:inventory','db:backup-a','db:sync','db:streams','db:backup-b','db:collect','db:plan'];
-  if (!ports || !ports.legacy || required.some(verb=>typeof ports.providers.get(verb)?.act!=='function' || typeof ports.providers.get(verb)?.observe!=='function'))
+  if (!ports || required.some(verb=>typeof ports.providers.get(verb)?.act!=='function' || typeof ports.providers.get(verb)?.observe!=='function'))
     throw Error('trial-bindings-unavailable');
   const providers=new Map<DbVerb,Provider>(required.map(verb=>[verb,childProvider(ports.providers.get(verb)!)]));
   const retirement=ports.providers.get('catalog:retire');
@@ -145,9 +183,9 @@ export function bindJournalTrial(ports:JournalTrialPorts):Migration {
     if (!retirement?.act || !retirement.observe) throw Error('retirement-provider-unavailable');
     providers.set('catalog:retire',retirement);
   }
-  return {...ports.legacy,id:'ledger-v15',providers,
+  return {id:'ledger-v15',providers,
     async prepare(d) {
-      if (d.cut.mode!=='trial') throw Error('trial-only');
+      if (d.cut.mode!==mode) throw Error('migration-mode-mismatch');
       const bindings=bindJournalPreparation(d,{...ports.preparation,
         async delivery(driver,backups:readonly BackupProof[]) {
           if (driver.run.specSha256!==d.run.specSha256 || canonicalJson(driver.cut)!==canonicalJson(d.cut) || canonicalJson(driver.sites)!==canonicalJson(d.sites) ||
@@ -159,7 +197,9 @@ export function bindJournalTrial(ports:JournalTrialPorts):Migration {
             await d.inputs(target,verb,document);
             return driver.effect(target,verb,input,sample);
           }};
-          const ref=await withDeliveryPorts(ports.delivery,()=>finalSync(deliveryDriver,backups[0].publication.ref));
+          const ref=await withDeliveryPorts({...ports.delivery,
+            publish:(_,proof)=>d.observe(d.run.spec.hub,proof.sync.ref,proof),
+          },()=>finalSync(deliveryDriver,backups[0].publication.ref));
           return {machine:d.run.spec.hub,ref};
         }});
       return prepareLedger(d,bindings);

@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import { main } from "../cli";
 import { DEFAULT_LIMITS } from "../contracts";
 import { getProvisionRemoteScript } from "../provision-remote-script";
-import { boxPiLauncherDiagnostics } from "../box-pi-launcher";
+import { boxPiLauncherDiagnostics, boxPiLauncherState } from "../box-pi-launcher";
 
 const machineId = "00000000-0000-4000-8000-000000000002", hubMachineId = "00000000-0000-4000-8000-000000000001";
 const marker = "# Installed by spider roam: `pi` on this box starts the roaming Pi with";
@@ -158,4 +158,16 @@ it("warns when another executable shadows the managed launcher on PATH", async (
   expect(await f.doctor(`${dirname(f.pi)}:${f.bin}`)).toEqual([
     expect.objectContaining({ severity: "warning", reason: expect.stringMatching(/^pi-launcher-path:/) }),
   ]);
+});
+
+it('checks the exact box launcher without relying on the detached worker PATH',()=>{
+  const {home,launcher,bin}=fixture();
+  expect(boxPiLauncherState(home)).toBe('missing');
+  mkdirSync(bin,{recursive:true,mode:0o700});
+  writeFileSync(launcher,`#!/bin/sh\n${marker}\n`,{mode:0o700});
+  expect(boxPiLauncherState(home)).toBe('ok');
+  chmodSync(launcher,0o600);
+  expect(boxPiLauncherState(home)).toBe('unsafe');
+  chmodSync(launcher,0o700);chmodSync(bin,0o777);
+  expect(boxPiLauncherState(home)).toBe('unsafe');
 });

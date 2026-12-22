@@ -1,3 +1,6 @@
+import {scanPrivateState} from '../deploy-private-state';
+import { readScratchActivities, readScratchRoots } from "../deploy-processes";
+import { observeApprovedRoots } from "../deploy-site-producers";
 import { createHash } from "node:crypto";
 import nodeFs, { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
@@ -32,9 +35,19 @@ function fixture(registerCleanup:(close:()=>void)=>void = onTestFinished) {
   const journal = openSqliteRaw(join(root,"roam","journal.db"));
   journal.exec("CREATE TABLE fixture(id INTEGER)"); journal.close();
   const site = {...deployFakes().site,root,agentDir,runDir};
-  const scope:DiscoveryScope = {roots:[base],formerWriters:[],transcriptRoots:[],state:[]};
+  const scope:DiscoveryScope = {roots:[base],rootIdentities:observeApprovedRoots([base]),formerWriters:[],transcriptRoots:[],state:[]};
   return {base,root,agentDir,catalog,site,scope};
 }
+
+it('checks the catalog and unregistered data files before listing them for settlement',()=>{
+  const f=fixture(), orphan=join(f.base,'unregistered.db');
+  writeFileSync(orphan,'not opened');chmodSync(orphan,0o644);chmodSync(f.catalog,0o644);
+  expect(listSettlementStores(f.site,f.scope).stores).toContain(orphan);
+  chmodSync(orphan,0o664);
+  expect(()=>listSettlementStores(f.site,f.scope)).toThrow();
+  chmodSync(orphan,0o644);chmodSync(f.catalog,0o666);
+  expect(()=>globalSettlementStores(f.site,f.scope)).toThrow();
+});
 
 it('lists present candidates and reports absent registrations without opening candidates',()=>{
   const f=fixture(), missing=join(f.base,'missing','project.db'), orphan=join(f.base,'unregistered.db');
@@ -64,7 +77,8 @@ it('settles only the retained producer-bound list without opening the catalog',a
     early:{exclusion:async()=>former,readList:async(site,request,pin)=>readJournaledSettlementList(site,request,pin,state),
       readPreSettlementWriters:async()=>former,readFirstInventory:async()=>{throw Error('unused');}},
     publish:async(_site,_at,result)=>{clean=result.clean;return {name:'settlement.json',bytes:0,sha256:'0'.repeat(64)};}};
-  const joined=bindPreparationPorts({approvedScope:async()=>{throw Error('scope-must-not-be-read');},settlement} as unknown as PreparationJoinPorts);
+  const joined=bindPreparationPorts({approvedScope:async()=>{throw Error('scope-must-not-be-read');},
+    planIO:{staged:async()=>{throw Error('planning-must-not-run');}},settlement} as unknown as PreparationJoinPorts);
   const original=nodeFs.openSync;let catalogOpens=0;
   const spy=vi.spyOn(nodeFs,'openSync').mockImplementation(((path:nodeFs.PathLike,flags:unknown,mode?:unknown)=>{
     if (String(path)===f.catalog) {catalogOpens++;throw Error('catalog-opened');}
@@ -295,9 +309,9 @@ it("refuses a configured discovery root outside the approved walk", async () => 
   const config = join(f.root,"roam","config.json"), next = `${config}.next`;
   const value = JSON.parse(readFileSync(config,"utf8")) as Record<string,unknown>;
   writeFileSync(next,JSON.stringify({...value,discoveryRoots:[extra]}),{mode:0o600}); renameSync(next,config);
-  const scope:DiscoveryScope = {...f.scope,roots:[f.root,f.agentDir]};
+  const scope:DiscoveryScope = {...f.scope,roots:[f.root,f.agentDir],rootIdentities:observeApprovedRoots([f.root,f.agentDir])};
   await expect(discoverSources(f.site,scope)).rejects.toThrow("inventory-incomplete");
-  expect((await discoverSources(f.site,{...scope,roots:[...scope.roots,extra]})).stores).toEqual([f.catalog]);
+  expect((await discoverSources(f.site,{...scope,roots:[...scope.roots,extra],rootIdentities:observeApprovedRoots([...scope.roots,extra])})).stores).toEqual([f.catalog]);
 });
 
 it("does not accept an invalid linked repository as an observed source", async () => {
@@ -375,4 +389,175 @@ it("writes and reads a digest-bound private inventory artifact", async () => {
   await expect(inventoryEvidence(f.site,inventory,{run,action,slot})).rejects.toThrow("inventory-incomplete");
   await expect(inventoryEvidence(f.site,{...inventory,replyBytes:1},{run,action,slot})).rejects.toThrow("inventory-incomplete");
   await expect(discoverSources(f.site)).rejects.toThrow("inventory-incomplete");
+});
+
+it('rejects a replaced approved directory before listing, settlement or inventory',async()=>{
+  const f=fixture(),root=join(f.base,'extra');mkdirSync(root);
+  const roots=[f.base,root],scope={...f.scope,roots,rootIdentities:observeApprovedRoots(roots)};
+  expect(globalSettlementStores(f.site,scope)).toContain(f.catalog);
+  renameSync(root,join(f.base,'prior'));mkdirSync(root);
+  expect(()=>globalSettlementStores(f.site,scope)).toThrow('snapshot-roots');
+  expect(()=>listSettlementStores(f.site,scope)).toThrow('snapshot-roots');
+  await expect(discoverSources(f.site,scope)).rejects.toThrow();
+});
+
+it('prunes nested .spider/scratch and approved disposable trees before inspecting any files',async()=>{
+  const f=fixture(),prefix=join(f.base,'trees');
+  const scope={...f.scope,disposablePrefixes:[prefix]};
+  for(const dir of [join(f.base,'project','.spider','scratch','nested'),join(prefix,'work')]) {
+    mkdirSync(dir,{recursive:true});writeFileSync(join(dir,'project.db'),'unreadable database');
+  }
+  expect(listSettlementStores(f.site,scope).stores).toEqual([]);
+  symlinkSync(f.catalog,join(prefix,'link'));
+  await expect(discoverSources(f.site,scope)).resolves.toMatchObject({stores:[f.catalog]});
+  mkdirSync(`${prefix}-real`);writeFileSync(join(`${prefix}-real`,'project.db'),'unregistered');
+  await expect(discoverSources(f.site,scope)).rejects.toThrow('inventory-incomplete');
+});
+
+it.each(['session_bindings','run_routes','roam_workspace_maps','roam_store_links','projects'])('holds a remaining disposable %s registration at inventory',async table=>{
+  const f=fixture(),prefix=join(f.base,'trees'),project=join(prefix,'missing'),file=join(project,'project.db');
+  const scope={...f.scope,disposablePrefixes:[prefix]};
+  const db=openSqliteRaw(f.catalog);
+  try {
+    db.exec('CREATE TABLE session_bindings(worktree_root TEXT); CREATE TABLE run_routes(db_path TEXT)');
+    if(table==='session_bindings') db.prepare('INSERT INTO session_bindings VALUES (?)').run(project);
+    if(table==='run_routes') db.prepare('INSERT INTO run_routes VALUES (?)').run(file);
+    if(table==='roam_workspace_maps') db.prepare('INSERT INTO roam_workspace_maps VALUES (?,?,?)').run('r','w',project);
+    if(table==='roam_store_links') db.prepare('INSERT INTO roam_store_links VALUES (?,?,?)').run('worktree:r:w',file,'native');
+    if(table==='projects') db.prepare('INSERT INTO projects VALUES (?,?,NULL,NULL,?)').run(project,project,file);
+  } finally {db.close();}
+  expect(listSettlementStores(f.site,scope).absent).toEqual([]);
+  await expect(discoverSources(f.site,scope)).rejects.toThrow('inventory-incomplete');
+});
+
+function runtimeFixture(cleanup?: Parameters<typeof fixture>[0]) {
+  const f=fixture(cleanup), runtime=join(f.root,'roam','state');
+  mkdirSync(runtime,{mode:0o700});
+  const roots=[f.base,runtime];
+  return {...f,runtime,scope:{...f.scope,roots,rootIdentities:observeApprovedRoots(roots)}};
+}
+
+it('keeps 101000 runtime entries outside the settlement and backup budgets and checks the last name',async()=>{
+  const f=runtimeFixture(),dir=join(f.runtime,'nested'),file=join(dir,'writable');
+  mkdirSync(dir);writeFileSync(file,'');chmodSync(dir,0o775);chmodSync(file,0o664);
+  // Stream synthetic directory entries instead of creating and removing 101000 files on every run.
+  const open=nodeFs.opendirSync;
+  let planted=false;
+  const spy=vi.spyOn(nodeFs,'opendirSync').mockImplementation((...args)=>{
+    const handle=open(...args);
+    if(handle.path===dir){
+      const sample=handle.readSync()!;
+      let count=0;
+      handle.readSync=()=>{
+        if(++count>101000)return null;
+        sample.name=planted && count===101000?'planted.db':String(count);
+        return sample;
+      };
+    }
+    return handle;
+  });
+  onTestFinished(()=>{spy.mockRestore();syncBuiltinESMExports();});syncBuiltinESMExports();
+  expect(listSettlementStores(f.site,f.scope).stores).toEqual([]);
+  const found=await discoverSources(f.site,f.scope);
+  expect(found.stores).toEqual([f.catalog]);
+  expect(found.state).toEqual([join(f.agentDir,'sessions'),...['config.json','machine.json','journal.db'].map(n=>join(f.root,'roam',n))].sort());
+  planted=true;
+  expect(()=>listSettlementStores(f.site,f.scope)).toThrow('private-state-store-unexplained');
+  await expect(discoverSources(f.site,f.scope)).rejects.toThrow('private-state-store-unexplained');
+});
+
+it.each(['hidden.db','temp.db3','temp.db3-wal','hidden.sqlite-wal','copy.DB-WAL','temp.db-shm','temp.Db3-ShM','upper.DB','mixed.Db3','copy.SqLite','cache.SQLITE-JOURNAL','copy.DB3-MJ123','pending-journal','archive.sqlite3.old'])('holds an unexplained runtime name %s',async name=>{
+  const f=runtimeFixture(),dir=join(f.runtime,'nested');mkdirSync(dir);writeFileSync(join(dir,name),'');
+  expect(()=>listSettlementStores(f.site,f.scope)).toThrow('private-state-store-unexplained');
+  await expect(discoverSources(f.site,f.scope)).rejects.toThrow('private-state-store-unexplained');
+});
+
+it.each(['public','symlink','replaced','other'])('requires an intact private runtime boundary: %s',async kind=>{
+  const f=runtimeFixture();
+  if(kind==='public')chmodSync(f.runtime,0o755);
+  if(kind==='symlink'||kind==='replaced'){
+    renameSync(f.runtime,f.runtime+'-old');
+    if(kind==='symlink')symlinkSync(f.runtime+'-old',f.runtime);else mkdirSync(f.runtime,{mode:0o700});
+  }
+  if(kind==='other'){
+    const dir=join(f.root,'roam','other','state');mkdirSync(dir,{recursive:true,mode:0o700});
+    const unsafe=join(dir,'project.db');writeFileSync(unsafe,'');chmodSync(unsafe,0o664);
+  }
+  expect(()=>listSettlementStores(f.site,f.scope)).toThrow();
+  await expect(discoverSources(f.site,f.scope)).rejects.toThrow();
+});
+
+it('retains registered runtime stores, selected transcripts and writer coverage',async()=>{
+  const f=runtimeFixture(),file=join(f.runtime,'linked.db'),sessionDir=join(f.runtime,'history');
+  mkdirSync(sessionDir);const session=join(sessionDir,'session.jsonl');writeFileSync(session,'{}');
+  const db=openSqliteRaw(file);db.exec('CREATE TABLE fixture(id)');db.close();
+  const catalog=openSqliteRaw(f.catalog);
+  catalog.prepare('INSERT INTO roam_store_links VALUES (?,?,?)').run('repo:registered',file,'private');
+  catalog.prepare('INSERT INTO roam_locations VALUES (?,?)').run('s',session);catalog.close();
+  const former=join(f.runtime,'former.db');copyFileSync(file,former);
+  const scope={...f.scope,formerWriters:[{path:former,scope:'repo' as const}]};
+  expect(listSettlementStores(f.site,scope).stores).toEqual([former,file]);
+  const found=await discoverSources(f.site,scope);
+  expect(found.stores).toEqual([former,file,f.catalog].sort());
+  expect(found.state).toEqual(expect.arrayContaining([sessionDir,session]));
+  chmodSync(file,0o664);await expect(discoverSources(f.site,scope)).rejects.toThrow();
+});
+
+it('keeps private agent-tmp activity visible before catalog access',async()=>{
+  const f=runtimeFixture(),key=createHash('sha256').update('worktree:repo:checkout').digest('hex');
+  const store=join(f.root,'roam','stores',key+'.db'),active=join(f.runtime,key,'agent-tmp');
+  const catalog=openSqliteRaw(f.catalog);
+  for(const col of ['machine_id','stream_id','dev','ino'])catalog.exec(`ALTER TABLE roam_store_links ADD COLUMN ${col} TEXT`);
+  catalog.close();
+  const roots=readScratchRoots(f.site,[store]);
+  expect(await readScratchActivities('s',roots,{now:()=>10000,mtime:async()=>9000,
+    scan:async(_session,dir)=>({complete:true,blockers:dir===active?[{id:'running'}]:[]})})).toMatchObject({busy:[{session:'s',kind:'write'}],unknown:0});
+});
+
+it.each(['orphan.jsonl','ORPHAN.JSONL','Mixed.JsOnL','subagent-sessions/run/run.jsonl','empty subagent-sessions'])('holds an unexplained runtime transcript: %s',async name=>{
+  const f=runtimeFixture(),base=join(f.runtime,'key','agent-tmp');
+  mkdirSync(name.includes('subagent-sessions')?join(base,'subagent-sessions','run'):base,{recursive:true,mode:0o700});
+  if(!name.startsWith('empty '))writeFileSync(join(base,name),'{}');
+  await expect(discoverSources(f.site,f.scope)).rejects.toThrow('private-state-transcript-unexplained');
+});
+
+it('includes mixed-case sidecars and transcripts under registered runtime paths',async()=>{
+  const f=runtimeFixture(),store=join(f.runtime,'linked.Db3'),sidecar=store+'-Mj123';
+  const dir=join(f.runtime,'history'),session=join(dir,'session.JSONL');
+  mkdirSync(dir);writeFileSync(session,'{}');
+  const db=openSqliteRaw(store);db.exec('CREATE TABLE fixture(id)');db.close();
+  writeFileSync(sidecar,'');
+  const scope={...f.scope,formerWriters:[{path:store,scope:'repo' as const}],transcriptRoots:[...f.scope.transcriptRoots,dir]};
+  const found=await discoverSources(f.site,scope);
+  expect(found.stores).toContain(store);
+  expect(found.state).toEqual(expect.arrayContaining([sidecar,session]));
+});
+
+it('rechecks the runtime inode after the directory handles close',()=>{
+  const f=runtimeFixture(),observed=scanPrivateState(f.site,new Set());
+  renameSync(f.runtime,f.runtime+'-before');mkdirSync(f.runtime,{mode:0o700});
+  expect(observed.recheck).toThrow('private-state-unverified');
+});
+
+it.each(['depth','elapsed','entries','directory changed'] as const)('bounds private discovery: %s',limit=>{
+  const f=runtimeFixture();
+  if(limit==='depth')mkdirSync(join(f.runtime,'d/'.repeat(129)),{recursive:true});
+  if(limit==='elapsed'){
+    const clock=vi.spyOn(performance,'now').mockReturnValueOnce(0).mockReturnValue(60001);
+    onTestFinished(()=>clock.mockRestore());
+  }
+  if(limit==='entries'||limit==='directory changed'){
+    const open=nodeFs.opendirSync;
+    writeFileSync(join(f.runtime,'entry'),'');
+    const spy=vi.spyOn(nodeFs,'opendirSync').mockImplementation((...args)=>{
+      const handle=open(...args);
+      if(handle.path===f.runtime){
+        if(limit==='directory changed')writeFileSync(join(f.runtime,'new'),'');
+        else {const entry=handle.readSync()!;let left=5_000_001;handle.readSync=()=>left-->0?entry:null;}
+      }
+      return handle;
+    });
+    onTestFinished(()=>{spy.mockRestore();syncBuiltinESMExports();});syncBuiltinESMExports();
+  }
+  expect(()=>scanPrivateState(f.site,new Set())).toThrow('private-state-unverified');
 });

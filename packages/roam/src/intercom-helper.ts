@@ -185,7 +185,11 @@ export async function requestHelperFence(root: string, value: unknown): Promise<
   return output as unknown as { machineId: string; peer: string; fence: { edgeEpoch: string; fenceId: string } | null };
 }
 export async function observeHelperFeatures(root: string): Promise<readonly string[]> {
-  const route = readRoute(root), socket = net.connect(getBrokerSocketPath(process.platform, route.agentDir)), id = randomUUID();
+  return observeBrokerFeatures(readRoute(root).agentDir);
+}
+/** Health only: the caller has already authenticated the private socket. */
+export async function observeBrokerFeatures(agentDir: string): Promise<readonly string[]> {
+  const socket = net.connect(getBrokerSocketPath(process.platform, agentDir)), id = randomUUID();
   return new Promise((resolvePromise, reject) => {
     let done = false;
     const finish = (error: Error | null, value: string[] = []) => { if (done) return; done = true; clearTimeout(timer); socket.destroy(); error ? reject(error) : resolvePromise(value); };

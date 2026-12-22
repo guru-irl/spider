@@ -1,14 +1,18 @@
+import {managerTransition} from './deploy-manager-transition';
 import { createHash } from 'node:crypto';
 import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { readAdmission, withDeployAdmission } from './deploy-admission';
-import { createRestarterControl, type InhibitionJournal as Ref, type PinnedCoreRoute, type RestarterCheck, type RestarterPorts, type RestarterRecord } from './deploy-inhibit';
+import { ledgerTimer, namedRestarterHold, createRestarterControl, type InhibitionJournal as Ref, type PinnedCoreRoute, type RestarterCheck, type RestarterPorts, type RestarterRecord } from './deploy-inhibit';
 import { changeRestarter, observeRestarters, sources } from './deploy-ledger-managers';
 import { artifactPath, canonicalJson, type Site, type Stage } from './deploy-wire';
 import type { ManagerCommandPorts } from './maintenance-jobs';
 
 type At = Stage['manifest']['from'];
 const held: RestarterCheck = { strictness: 'migration', ok: false, reason: 'restarter-unverified' };
+function failure(error:unknown):RestarterCheck {
+  return error instanceof Error && namedRestarterHold(error.message)?{strictness:'migration',ok:false,reason:error.message}:held;
+}
 function check(value: unknown): asserts value {
   if (!value) throw Error('restarter-unverified');
 }
@@ -49,7 +53,7 @@ async function unchanged(site: Site, prior: Ref, at: At): Promise<Ref> {
 }
 
 type Restore = { journal: Ref; terminals: Readonly<Record<string, string>> };
-function strictPorts(site: Site, route: PinnedCoreRoute, manager: ManagerCommandPorts, restore?: Restore): RestarterPorts {
+function strictPorts(site: Site, route: PinnedCoreRoute, manager: ManagerCommandPorts, restore?: Restore, pause?:{prior:Ref;at:At}): RestarterPorts {
   let last: Awaited<ReturnType<typeof observeRestarters>> | undefined;
   async function observe(run: string) {
     return observeRestarters(site, run, route, manager, restore?.terminals);
@@ -62,13 +66,18 @@ function strictPorts(site: Site, route: PinnedCoreRoute, manager: ManagerCommand
     const ordered = [...fresh.inventory.entries].sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
     const index = ordered.findIndex(r => r.id === row.id);
     const before = ordered[index];
-    check(before && canonicalJson(before) === canonicalJson(undo ? { ...row, enabled: false, recovery: false, active: row.kind === 'timer' ? false : row.active } : row));
+    // A10 checks this action's restore intent before resuming after enable.
+    const enabled=undo && ledgerTimer(row) && row.enabled && row.active && before?.enabled;
+    check(before && canonicalJson(before) === canonicalJson(undo ? { ...row, enabled, recovery:enabled, active: row.kind === 'timer' ? false : row.active } : row));
     const fence = await readAdmission(site.root);
     check(fence.state === 'valid' && fence.run === run && fence.mode === (undo ? 'normal' : 'closed'));
     if (restore) requireFile(site, restore.journal.from, `inhibit-${index}.json`, {
       version: 1, run, generation: fence.generation, id: row.id, definition: row.definition,
     });
-    await changeRestarter(sources(site), fresh, row, undo);
+    if(row.kind==='service'){
+      check(!undo && pause && pause.at.run===run);
+      await managerTransition(site,pause.prior,pause.at,fence.generation).inhibit();
+    }else await changeRestarter(sources(site), fresh, row, undo);
     const after = await observe(run);
     // Reject collateral changes, including a second automatic switch being
     // cleared as a side effect. A10 then independently reads the inventory.
@@ -103,21 +112,26 @@ export function ledgerRestarterPorts(site: Site, route: PinnedCoreRoute, manager
 
 export async function inhibitLedger(site: Site, prior: Ref, route: PinnedCoreRoute, at: At): Promise<{ check: RestarterCheck; journal: Ref | null }> {
   try {
-    const control = createRestarterControl(ledgerRestarterPorts(site, route, sources(site).manager));
+    const fence=await readAdmission(site.root),source=sources(site);
+    check(fence.state==='valid' && fence.mode==='closed' && fence.run===at.run && canonicalJson(source.route)===canonicalJson(route));
+    const transition=managerTransition(site,prior,at,fence.generation);
+    if(transition.pending())return {check:{strictness:'migration',ok:true},journal:await transition.resume()};
+    const control = createRestarterControl(strictPorts(site,route,source.manager,undefined,{prior,at}));
     const result = await control.inhibit(site, prior.artifact, prior.from, at, 'migration');
     const journal = result.journal ? { artifact: result.journal, from: at } : result.check.ok ? await unchanged(site, prior, at) : null;
     return { check: { ...result.check, strictness: 'migration' }, journal };
-  } catch { return { check: held, journal: null }; }
+  } catch (error) { return { check: failure(error), journal: null }; }
 }
 
 export async function checkLedgerInhibition(site: Site, prior: Ref, journal: Ref, route: PinnedCoreRoute, at: At): Promise<RestarterCheck> {
   try {
     const fence = await readAdmission(site.root);
     check(fence.state === 'valid' && fence.run === at.run && fence.mode === 'closed');
+    await managerTransition(site,prior,journal.from,fence.generation).checkCold();
     requireFile(site, journal.from, 'inhibit.json', { version: 1, run: at.run, generation: fence.generation, prior: prior.artifact.sha256 });
     const control = createRestarterControl(ledgerRestarterPorts(site, route, sources(site).manager));
     return await control.inhibited(site, prior.artifact, prior.from, journal, at, 'migration');
-  } catch { return held; }
+  } catch (error) { return failure(error); }
 }
 
 export async function undoLedgerInhibition(site: Site, prior: Ref, journal: Ref, verified: boolean, terminals: Readonly<Record<string, string>>, at: At): Promise<RestarterCheck> {
@@ -127,5 +141,5 @@ export async function undoLedgerInhibition(site: Site, prior: Ref, journal: Ref,
     const { route, manager } = sources(site);
     const control = createRestarterControl(strictPorts(site, route, manager, { journal, terminals: { ...terminals } }));
     return await control.restoreExternal(site, prior.artifact, prior.from, journal, verified, at, 'migration');
-  } catch { return held; }
+  } catch (error) { return failure(error); }
 }

@@ -21,7 +21,8 @@ import type { InventoryBundle, Manifest } from "./ledger-upgrade-contracts";
 
 export type LedgerPlan = { cohort: string; manifest: Artifact; plan: Artifact; confirm: Digest; parts: readonly Artifact[]; release: Digest; limit: number;
   scopeSha256: Digest; backups: Readonly<Record<MachineId, { a: Digest; b: Digest }>> };
-export type PlanIO = { materialize(pin: Pin): Promise<string>; verifyB(machine: MachineId, backups: {a: Ref; b: Ref}): Promise<void>;
+export type StagedLedger = (argv:readonly string[])=>Promise<string>;
+export type PlanIO = { staged?:StagedLedger; materialize(pin: Pin): Promise<string>; verifyB(machine: MachineId, backups: {a: Ref; b: Ref}): Promise<void>;
   plan(argv: readonly string[], io: IO): number; confirm(manifest: string, plan: string): Manifest };
 
 const digest = (bytes: Buffer | string): Digest => createHash("sha256").update(bytes).digest("hex");
@@ -123,7 +124,7 @@ function checkedPart(bytes: Buffer, expected: Artifact, cohort: string, machine:
   return part;
 }
 
-export async function collectPart(site: Site, inventory: Inventory, cohort: string, pass: "first" | "repeat", at: At, scope: PlanScope): Promise<Artifact> {
+export async function collectPart(site: Site, inventory: Inventory, cohort: string, pass: "first" | "repeat", at: At, scope: PlanScope, staged?:StagedLedger): Promise<Artifact> {
   const checked = scopeData(scope, at.run);
   insist(checked.cohort.includes(site.machine) && inventory.sources.machine === site.machine &&
     cohort === `ledger-${at.run}` && (pass === "first" || pass === "repeat") &&
@@ -134,10 +135,12 @@ export async function collectPart(site: Site, inventory: Inventory, cohort: stri
   const source = join(temp,"sources.json"), collected = join(temp,name);
   try {
     writeExclusive(source, encode(inventory.sources));
-    const result = collectToFile(cohort, source, collected, 2);
+    const result = staged ? await staged(["collect","--cohort",cohort,"--sources",source,"--out",collected,"--format","2"]) : collectToFile(cohort,source,collected,2);
     const bytes = privateBytes(collected, Math.min(EVIDENCE_PART_LIMIT, checked.limits[site.machine].partBytes));
     const ref = artifact(name, bytes), part = checkedPart(bytes, ref, cohort, site.machine);
-    insist(result.holds === 0 && result.sha256 === ref.sha256 && result.files === part.files.length &&
+    insist(typeof result==="string" ? result===`Collected ${part.files.length} files with 0 holds. SHA256 ${ref.sha256}\n` :
+      result.holds === 0 && result.sha256 === ref.sha256 && result.files === part.files.length);
+    insist(
       new Set(inventory.stores).size === inventory.stores.length &&
       canonicalScopedJson([...inventory.stores].sort(order)) === canonicalScopedJson(part.files.map(file => file.path).sort(order)));
     writeExclusive(out,bytes);
@@ -189,6 +192,7 @@ export async function makePlan(site: Site, parts: readonly Pin[], limit: number,
   insist(manifestBytes.length <= EVIDENCE_COMPACT_BUNDLE_LIMIT);
   writeExclusive(manifestPath, manifestBytes);
   const inspected = inspectBundleFile(manifestPath);
+  if (p.staged && await p.staged(["inspect","--manifest",manifestPath])!==`${JSON.stringify(inspected)}\n`) throw Error("ledger-inspect-mismatch");
   insist(privateBytes(manifestPath, EVIDENCE_COMPACT_BUNDLE_LIMIT).equals(manifestBytes) &&
     inspected.sha256 === digest(canonicalScopedJson(bundle)) && inspected.impacts.length === refs.length);
   const impactMap = new Map(inspected.impacts.map(impact => [canonicalScopedJson([impact.machine, impact.file]), impact]));
@@ -200,8 +204,9 @@ export async function makePlan(site: Site, parts: readonly Pin[], limit: number,
       (impact.status !== "context" || file.scope !== "worktree" || inspected.verdicts.some(v =>
         v.machine === part.content.machine && v.file === file.path && v.impact.retired === true)));
   }
-  const rc = p.plan(["plan", "--manifest", manifestPath, "--limit", String(limit), "--out", planPath], { out() {}, err() {} });
-  insist(rc === 0);
+  const argv=["plan", "--manifest", manifestPath, "--limit", String(limit), "--out", planPath];
+  if (p.staged) await p.staged(argv);
+  else insist(p.plan(argv,{out(){},err(){}})===0);
   const planLimit = Math.min(limit, ...checked.cohort.map(machine => checked.limits[machine].planBytes));
   const planBytes = privateBytes(planPath, planLimit), value = parse(planBytes);
   const confirmed = p.confirm(manifestPath, planPath), plan = confirmed.evidence?.plan;

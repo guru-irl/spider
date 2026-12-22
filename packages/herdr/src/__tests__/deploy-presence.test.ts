@@ -1,3 +1,4 @@
+import { piSessionId } from '../../../roam/src/__tests__/deploy-session-fixture.js';
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { mkdtemp, mkdir, rename, rm, writeFile } from 'node:fs/promises';
@@ -86,7 +87,7 @@ it('router selection survives a physical model response and an older delayed upd
   let thinking = 'low';
   const pi = { on: (name: string, handler: (event: unknown, ctx: ExtensionContext) => Promise<unknown>) => { handlers.set(name, handler); return () => handlers.delete(name); }, getThinkingLevel: () => thinking } as unknown as ExtensionAPI;
   const fire = (name: string, event: unknown, ctx: ExtensionContext) => handlers.get(name)?.(event, ctx) ?? Promise.resolve();
-  const context = (model: string, sessionId = 'session') => ({ mode: 'rpc', model: { provider: 'fixture', id: model }, sessionManager: { getSessionId: () => sessionId, getSessionFile: () => undefined } }) as unknown as ExtensionContext;
+  const context = (model: string, sessionId = piSessionId(1)) => ({ mode: 'rpc', model: { provider: 'fixture', id: model }, sessionManager: { getSessionId: () => sessionId, getSessionFile: () => undefined } }) as unknown as ExtensionContext;
   const identity = { pid: 300, startIdentity: 'birth' };
   const registration = registerHerdrSessions(pi, { presence, leases: createSessionLeases(root), processes: async () => [], probe: async () => ({ kind: 'absent' }), registry: createTerminalRegistry(root), processIdentity: identity, currentSession: () => ({ ...identity, sessionFile: null, sessionName: null, kind: 'top-level', hcAddress: null }), owner: () => null, coreStartedAt: () => 1, launchEnvironment: { agentDirectory: root, extensionArguments: [] } });
   onTestFinished(async () => { release(); await registration.dispose(); });
@@ -102,10 +103,10 @@ it('router selection survives a physical model response and an older delayed upd
   release(); await Promise.all([earlier, later]);
   const [live] = await store.list();
   expect(live.selection).toEqual({ provider: 'fixture', model: 'router', thinking: 'high' });
-  await fire('session_tree', {}, context('tree-model', 'tree-session'));
-  expect((await store.list())[0]).toMatchObject({ sessionId: 'tree-session', selection: { provider: 'fixture', model: 'tree-model', thinking: 'high' } });
-  await fire('session_info_changed', {}, context('router', 'new-session'));
-  expect((await store.list())[0]).toMatchObject({ sessionId: 'new-session', selection: { provider: 'fixture', model: 'router', thinking: 'high' } });
+  await fire('session_tree', {}, context('tree-model', piSessionId(2)));
+  expect((await store.list())[0]).toMatchObject({ sessionId: piSessionId(2), selection: { provider: 'fixture', model: 'tree-model', thinking: 'high' } });
+  await fire('session_info_changed', {}, context('router', piSessionId(3)));
+  expect((await store.list())[0]).toMatchObject({ sessionId: piSessionId(3), selection: { provider: 'fixture', model: 'router', thinking: 'high' } });
 });
 
 it('publishes sequenced turn activity until Pi settles without pending work', async () => {
@@ -115,7 +116,7 @@ it('publishes sequenced turn activity until Pi settles without pending work', as
   const handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => Promise<unknown>>();
   const pi = { on: (name: string, handler: (event: unknown, ctx: ExtensionContext) => Promise<unknown>) => { handlers.set(name, handler); return () => handlers.delete(name); }, getThinkingLevel: () => 'high' } as unknown as ExtensionAPI;
   let idle = true, pending = false;
-  const ctx = { mode: 'rpc', model: { provider: 'fixture', id: 'router' }, isIdle: () => idle, hasPendingMessages: () => pending, sessionManager: { getSessionId: () => 'session', getSessionFile: () => undefined } } as unknown as ExtensionContext;
+  const ctx = { mode: 'rpc', model: { provider: 'fixture', id: 'router' }, isIdle: () => idle, hasPendingMessages: () => pending, sessionManager: { getSessionId: () => piSessionId(1), getSessionFile: () => undefined } } as unknown as ExtensionContext;
   const identity = { pid: 306, startIdentity: 'birth' };
   const registration = registerHerdrSessions(pi, { presence: store, registry: createTerminalRegistry(root), leases: createSessionLeases(root), processes: async () => [], probe: async () => ({ kind: 'absent' }), processIdentity: identity, currentSession: () => ({ ...identity, sessionFile: null, sessionName: null, kind: 'top-level', hcAddress: null }), owner: () => null, coreStartedAt: () => 1, launchEnvironment: { agentDirectory: root, extensionArguments: [] } });
   onTestFinished(async () => { await registration.dispose(); });
@@ -149,7 +150,7 @@ async function turnFixture(manager?: ReturnType<typeof createHostSessionFixture>
   await writeFile(join(root, 'roam', 'config.json'), '{}', { mode: 0o600 });
   vi.stubEnv('PI_SUBAGENT_CHILD', '0');
   vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
-  const host = createHostSessionFixture({ cwd: root, sessionId: 'session', hasUI: false });
+  const host = createHostSessionFixture({ cwd: root, sessionId: piSessionId(1), hasUI: false });
   if (manager) host.ctx.sessionManager = manager;
   const pi = Object.assign(host.pi, { getThinkingLevel: () => 'high' }) as unknown as ExtensionAPI;
   let pending = false;
@@ -263,7 +264,7 @@ it('does not renew the idle proof when publishing busy fails', async () => {
   const handlers = new Map<string,(event:unknown,ctx:ExtensionContext)=>Promise<unknown>>();
   const pi = {on:(name:string,handler:(event:unknown,ctx:ExtensionContext)=>Promise<unknown>)=>{handlers.set(name,handler);return()=>handlers.delete(name);},getThinkingLevel:()=> 'high'} as unknown as ExtensionAPI;
   let idle = true, pending = false;
-  const ctx = {mode:'rpc',model:{provider:'fixture',id:'router'},isIdle:()=>idle,hasPendingMessages:()=>pending,sessionManager:{getSessionId:()=> 'session',getSessionFile:()=>undefined}} as unknown as ExtensionContext;
+  const ctx = {mode:'rpc',model:{provider:'fixture',id:'router'},isIdle:()=>idle,hasPendingMessages:()=>pending,sessionManager:{getSessionId:()=> piSessionId(1),getSessionFile:()=>undefined}} as unknown as ExtensionContext;
   const identity = {pid:309,startIdentity:'birth'};
   vi.useFakeTimers({toFake:['setInterval','clearInterval','Date']}); vi.setSystemTime(100000);
   const registration = registerHerdrSessions(pi,{presence,registry:createTerminalRegistry(herdr),leases:createSessionLeases(herdr),processes:async()=>[],probe:async()=>({kind:'absent'}),processIdentity:identity,currentSession:()=>({...identity,sessionFile:null,sessionName:null,kind:'top-level',hcAddress:null}),owner:()=>null,coreStartedAt:()=>1,launchEnvironment:{agentDirectory:root,extensionArguments:[]}});
@@ -326,7 +327,7 @@ it('keeps delayed turn updates ordered by their events', async () => {
   }};
   const handlers = new Map<string,(event:unknown,ctx:ExtensionContext)=>Promise<unknown>>();
   const pi = {on:(name:string,handler:(event:unknown,ctx:ExtensionContext)=>Promise<unknown>)=>{handlers.set(name,handler);return()=>handlers.delete(name);},getThinkingLevel:()=> 'high'} as unknown as ExtensionAPI;
-  const ctx = {mode:'rpc',model:{provider:'fixture',id:'router'},isIdle:()=>true,hasPendingMessages:()=>false,sessionManager:{getSessionId:()=> 'session',getSessionFile:()=>undefined}} as unknown as ExtensionContext;
+  const ctx = {mode:'rpc',model:{provider:'fixture',id:'router'},isIdle:()=>true,hasPendingMessages:()=>false,sessionManager:{getSessionId:()=> piSessionId(1),getSessionFile:()=>undefined}} as unknown as ExtensionContext;
   const identity = {pid:307,startIdentity:'birth'};
   const registration = registerHerdrSessions(pi,{presence,registry:createTerminalRegistry(root),leases:createSessionLeases(root),processes:async()=>[],probe:async()=>({kind:'absent'}),processIdentity:identity,currentSession:()=>({...identity,sessionFile:null,sessionName:null,kind:'top-level',hcAddress:null}),owner:()=>null,coreStartedAt:()=>1,launchEnvironment:{agentDirectory:root,extensionArguments:[]}});
   onTestFinished(async () => { release(); await registration.dispose(); });
@@ -350,7 +351,7 @@ it('shutdown drains pending presence updates before removal', async () => {
   const presence = { ...store, record: async (value: Parameters<typeof store.record>[0]) => { entered(); await gate; await store.record(value); }, remove: async (identity: Parameters<typeof store.remove>[0]) => { removed = true; await store.remove(identity); } };
   const handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => Promise<unknown>>();
   const pi = { on: (name: string, handler: (event: unknown, ctx: ExtensionContext) => Promise<unknown>) => { handlers.set(name, handler); return () => handlers.delete(name); }, getThinkingLevel: () => 'high' } as unknown as ExtensionAPI;
-  const ctx = { mode: 'rpc', model: { provider: 'fixture', id: 'router' }, sessionManager: { getSessionId: () => 'session', getSessionFile: () => undefined } } as unknown as ExtensionContext;
+  const ctx = { mode: 'rpc', model: { provider: 'fixture', id: 'router' }, sessionManager: { getSessionId: () => piSessionId(1), getSessionFile: () => undefined } } as unknown as ExtensionContext;
   const identity = { pid: 303, startIdentity: 'birth' };
   const registration = registerHerdrSessions(pi, { presence, leases: createSessionLeases(root), processes: async () => [], probe: async () => ({ kind: 'absent' }), registry: createTerminalRegistry(root), processIdentity: identity, currentSession: () => ({ ...identity, sessionFile: null, sessionName: null, kind: 'top-level', hcAddress: null }), owner: () => null, coreStartedAt: () => 1, launchEnvironment: { agentDirectory: root, extensionArguments: [] } });
   onTestFinished(async () => { release(); await registration.dispose(); });
@@ -374,9 +375,9 @@ it('refreshes model and thinking without rewriting the terminal registry', async
   const handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => Promise<unknown>>();
   let thinking = 'low';
   const pi = { on: (name: string, handler: (event: unknown, ctx: ExtensionContext) => Promise<unknown>) => { handlers.set(name, handler); return () => handlers.delete(name); }, getThinkingLevel: () => thinking } as unknown as ExtensionAPI;
-  const ctx = (model: string | undefined) => ({ mode: 'tui', ...(model ? { model: { provider: 'fixture', id: model } } : {}), sessionManager: { getSessionId: () => 'session', getSessionFile: () => undefined } }) as unknown as ExtensionContext;
+  const ctx = (model: string | undefined) => ({ mode: 'tui', ...(model ? { model: { provider: 'fixture', id: model } } : {}), sessionManager: { getSessionId: () => piSessionId(1), getSessionFile: () => undefined } }) as unknown as ExtensionContext;
   const identity = { pid: 304, startIdentity: 'birth' };
-  const owner = { sessionId: 'session', generation: 'g1', terminal: { coreId: 'core', socket: '/socket', sessionNamespace: 'ns', terminalId: 'terminal', address: 'core:terminal' }, cwd: root, sessionFile: null, name: null } as unknown as NonNullable<ReturnType<Parameters<typeof registerHerdrSessions>[1]['owner']>>;
+  const owner = { sessionId: piSessionId(1), generation: 'g1', terminal: { coreId: 'core', socket: '/socket', sessionNamespace: 'ns', terminalId: 'terminal', address: 'core:terminal' }, cwd: root, sessionFile: null, name: null } as unknown as NonNullable<ReturnType<Parameters<typeof registerHerdrSessions>[1]['owner']>>;
   const registration = registerHerdrSessions(pi, { presence: store, registry, leases: createSessionLeases(root), processes: async () => [], probe: async () => ({ kind: 'absent' }), processIdentity: identity, currentSession: () => ({ ...identity, sessionFile: null, sessionName: null, kind: 'top-level', hcAddress: null }), owner: () => owner, coreStartedAt: () => 1, launchEnvironment: { agentDirectory: root, extensionArguments: [] }, metadata: () => ({ selection: { provider: 'wrong', model: 'wrong', thinking: 'high' } }) });
   onTestFinished(async () => { await registration.dispose(); });
   await handlers.get('session_start')!({ reason: 'startup' }, ctx('initial'));
@@ -402,15 +403,15 @@ it('reserves the session ID captured before a delayed presence write', async () 
   const leases = { ...baseLeases, claim: async (...args: Parameters<typeof baseLeases.claim>) => { claimed = args[3]?.mode === 'switch' ? args[3].sessionId : undefined; return baseLeases.claim(...args); } };
   const handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => Promise<unknown>>();
   const pi = { on: (name: string, handler: (event: unknown, ctx: ExtensionContext) => Promise<unknown>) => { handlers.set(name, handler); return () => handlers.delete(name); }, getThinkingLevel: () => 'high' } as unknown as ExtensionAPI;
-  let sessionId = 'before';
+  let sessionId = piSessionId(4);
   const ctx = { mode: 'rpc', model: { provider: 'fixture', id: 'router' }, sessionManager: { getSessionId: () => sessionId, getSessionFile: () => undefined } } as unknown as ExtensionContext;
   const identity = { pid: 305, startIdentity: 'birth' }, sessionFile = join(root, 'session.jsonl');
   const registration = registerHerdrSessions(pi, { presence, leases, registry: createTerminalRegistry(root), processes: async () => [], probe: async () => ({ kind: 'absent' }), processIdentity: identity, currentSession: () => ({ ...identity, sessionFile, sessionName: null, kind: 'top-level', hcAddress: null }), owner: () => null, active: () => true, coreStartedAt: () => 1, launchEnvironment: { agentDirectory: root, extensionArguments: [] } });
   onTestFinished(async () => { release(); await registration.dispose(); });
   const pending = handlers.get('session_start')!({ reason: 'startup' }, ctx);
   await blocked;
-  sessionId = 'after';
+  sessionId = piSessionId(5);
   release(); await pending;
-  expect((await store.list())[0].sessionId).toBe('before');
-  expect(claimed).toBe('before');
+  expect((await store.list())[0].sessionId).toBe(piSessionId(4));
+  expect(claimed).toBe(piSessionId(4));
 });

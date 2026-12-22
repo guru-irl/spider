@@ -21,7 +21,7 @@ import {enrollmentReader} from './deploy-hub-enrollment';
 
 export type Machine=Site['machine'];
 export type SiteDocuments={
-  approved:{managers:{route:{coreId:string;socket:string};expected:unknown;owner:unknown};roots:unknown;installed:unknown;readiness:unknown;shim?:unknown};
+  approved:{installedBuilds:readonly import('./deploy-sync-provision').InstalledBuild[];managers:SnapshotFacts['managerInventory'];roots:unknown;installed:unknown;readiness:unknown;staticInspection:unknown;shim:unknown};
   current:Readonly<Record<string,unknown>>;
 };
 export type EnrollmentReader=(site:Site,log:MigrationLog)=>Promise<SiteDocuments>;
@@ -82,10 +82,24 @@ export function hubChannel(owner:OwnerDeployment,spec:MigrationSpec,facts:Record
         requireHub(sessions && sessionDigest(sessions)===facts[machine].rosterSha256 && supplied.approved.managers.route.coreId===member.core,'delivery-identity');
         const manifest=privateBytes(`${owner.archive}.deploy.json`,4*trialLimit);
         requireHub(digest(manifest)===owner.approval.manifestSha256,'manifest-mismatch');
-        const fixed={...supplied.approved,approval:owner.approval,scope:owner.retained!.scope,sessions,manifest:manifest.toString('utf8')};
+        const platforms=spec.cut.mode==='apply'?privateBytes(`${owner.archive}.deploy.platforms.json`,4*trialLimit):null;
+        requireHub(!platforms || digest(platforms)===owner.approval.platformsSha256,'platforms-mismatch');
+        const fixed={...supplied.approved,...(platforms?{apply:owner.apply,platforms:platforms.toString('utf8')}:{}),
+          approval:owner.approval,scope:owner.retained!.scope,sessions,manifest:manifest.toString('utf8')};
         const approved=canonicalJson({spec,documents:fixed});
         requireHub(!Object.keys(supplied.current).some(key=>Object.hasOwn(fixed,key)),'delivery-conflict');
-        const body={seq,prev,approvedSha256:digest(Buffer.from(approved)),log:raw,documents:supplied.current};
+        const current={...supplied.current};
+        if (spec.cut.mode==='apply') {
+          requireHub(owner.apply && !Object.hasOwn(current,'applyPlan') && !Object.hasOwn(current,'applyDecision'),'apply-authority');
+          for (const {event} of raw.journal) {
+            if (event.kind==='child' && event.first) {
+              const {answer}=event.first;
+              const text=(name:string)=>privateBytes(join(dir,answer.from.action,'act',name),1048576).toString('utf8');
+              current.applyDecision={request:text('cut-request.json'),answer:text('cut-answer.json'),used:text('cut-used.json')};
+            }
+          }
+        }
+        const body={seq,prev,approvedSha256:digest(Buffer.from(approved)),log:raw,documents:current};
         const head={seq,prev,digest:digest(encode(body))};
         publishEvidence(file,encode({approved,head,log:canonicalJson({...body,digest:head.digest})}));
       }
@@ -100,10 +114,10 @@ export function hubChannel(owner:OwnerDeployment,spec:MigrationSpec,facts:Record
       return ack.head;
     });
   }
-  async function refresh(machine:Machine,request:Omit<Extract<TrialInputs['refresh'],{kind:'permit'}>,'head'>|
-    {kind:'cold';nonce:string;action:string}|{kind:'backup';nonce:string;source:Pin}|{kind:'readiness';nonce:string},revision?:number) {
+  async function refresh(machine:Machine,request:RefreshRequest,revision?:number) {
     const head=await deliver(machine,revision);
     const response=await invoke(machine,'refresh',{...request,head});
+    if(response.kind==='cold-hold')throw Error(response.reason);
     requireHub(response.kind===request.kind && response.pin.machine===machine && response.pin.ref.from.run===spec.run,'refresh-origin');
     if (request.kind!=='permit' && request.kind!=='cold') requireHub(response.pin.ref.from.slot===slot(request.nonce),'refresh-slot');
     return response;
@@ -114,6 +128,11 @@ export function hubChannel(owner:OwnerDeployment,spec:MigrationSpec,facts:Record
     requireHub(state.specSha256===sha && owner.sites.has(m),'target');
     const head=await deliver(m,state.revision);
     return {
+      async recoverManager(){
+        const result=await invoke(m,'recover-manager',{head,nonce:randomUUID()});
+        if(result.status==='held')throw Error(result.reason);
+        return result.status;
+      },
       async refresh(pin){
         const reply=await invoke(m,'refresh',{head,kind:'permit',pin});
         requireHub(reply.kind==='permit' && same(reply.pin,pin),'permit-mismatch');
@@ -153,7 +172,7 @@ export function hubChannel(owner:OwnerDeployment,spec:MigrationSpec,facts:Record
     const startJob:typeof jobs.startJob=async(...args)=>{
       await before(...args);
       const [site,q]=args;
-      if(q.step!=='prepare' || q.parent===q.run) return jobs.startJob(...args);
+      if((q.step!=='prepare' && q.step!=='convert') || q.parent===q.run) return jobs.startJob(...args);
       // localJobs invokes verification only after it has exclusively published this exact request.
       const launch=childLaunch(hub.root,q);
       return localJobs(async(s,stage)=>{
@@ -166,10 +185,40 @@ export function hubChannel(owner:OwnerDeployment,spec:MigrationSpec,facts:Record
     };
     return route?{...member,route:beforeTrialJob(route,before)}:{...member,ctx:{...ctx,local:{...jobs,startJob}}};
   }
-  return {evidence,revoked,log,deliver,target,refresh,fresh,wrap};
+  const services:HubChannel['services']=async(machine,root,operation,revision)=>{
+    const head=await deliver(machine,revision),nonce=randomUUID();
+    const result=await invoke(machine,'services',{head,root,operation,nonce});
+    requireHub(result.head===head && result.nonce===nonce && result.root===root && result.operation===operation &&
+      result.machine===machine && result.run===spec.run && result.generation===spec.generations[machine],'restricted-service-conflict');
+    return result.start;
+  };
+  async function contain(machine:Machine,root:string,revision:number){
+    const head=await deliver(machine,revision),nonce=randomUUID();
+    const row=await invoke(machine,'contain',{head,root,nonce});
+    requireHub(row.machine===machine && row.run===spec.run && row.head===head && row.root===root && row.nonce===nonce,'containment-receipt');
+    return row.generation;
+  }
+  async function activateLoaders(state:MigrationState){
+    const root=state.roots.find(r=>r.intent.step==='ready' && !r.result);
+    requireHub(root && state.spec.cut.mode==='apply' && state.progress.converted && !state.progress.ready && state.specSha256===sha,'activation-root');
+    for(const machine of spec.machines){
+      const head=await deliver(machine,state.revision),pin=await invoke(machine,'activate',{head,root:root.intent.action});
+      requireHub(pin.machine===machine && pin.ref.from.run===spec.run && pin.ref.from.slot==='act' && pin.ref.artifact.name==='loader-exclusion.json','activation-receipt');
+      const proof=strictFleetJson(await fresh(pin)) as {run:string;root:string;machine:string;action:string;revision:number;specSha256:string;
+        loaderExclusion:import('./deploy-loader-exclusion').LoaderExclusion};
+      const data=proof.loaderExclusion;
+      requireHub(proof.machine===machine && proof.action===pin.ref.from.action && proof.run===spec.run && proof.root===root.intent.action &&
+        proof.revision===state.revision && proof.specSha256===sha && data.admissionGeneration===spec.generations[machine] &&
+        [data.stopReceiptsSha256,data.censusSha256,data.restartersSha256].every(h=>/^[a-f0-9]{64}$/.test(h)),'activation-proof');
+    }
+  }
+  return {evidence,revoked,log,deliver,target,refresh,fresh,wrap,activateLoaders,contain,services};
 }
 type RefreshRequest=TrialInputs['refresh'] extends infer R?R extends {head:string}?Omit<R,'head'>:never:never;
 export type HubChannel={
+  services(machine:Machine,root:string,operation:'start'|'verify',revision:number):Promise<import('./deploy-manager-transition').RestrictedStart>;
+  contain(machine:Machine,root:string,revision:number):Promise<number>;
+  activateLoaders(state:MigrationState):Promise<void>;
   evidence:ReturnType<typeof retainedEvidence>;revoked:ReturnType<typeof revocations>;
   log():Promise<MigrationLog>;deliver(machine:Machine,revision?:number):Promise<string>;
   target(state:MigrationState,member:ComposedSite):Promise<TargetTrial>;

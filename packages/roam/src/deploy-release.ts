@@ -1,3 +1,4 @@
+import { inertTemplatePath } from "./deploy-legacy-shim";
 import { randomBytes } from "node:crypto";
 import { closeSync, constants, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -7,6 +8,7 @@ import { withProcessLock } from "@spider/herdr/sessions/registry";
 import { inspectArchive, manifestInventorySha256, readBounded, sha256, validateManifestEntries } from "../../../scripts/release/deploy-manifest.mjs";
 import { releaseDigest } from "./ledger-upgrade";
 import { isMachineId } from "./machine-id";
+import { isSessionId } from "./session-id";
 import { recordParsedRelease } from "./release-record";
 import { syncStagingDirectory } from "./staging";
 import { isReleaseBuild } from "./fleet-record";
@@ -80,7 +82,7 @@ export async function readApproval(root: string, sha: string): Promise<Approval>
 export function parseApproval(raw: unknown, sha: string): Approval {
   if (!digest(sha) || !obj(raw) || !keys(raw, ["version", "attempt", "archiveSha256", "manifestSha256", "platformsSha256", "hub", "peers", "controller"]) ||
       raw.version !== 1 || !isMachineId(raw.attempt) || raw.archiveSha256 !== sha || !digest(raw.manifestSha256) ||
-      !digest(raw.platformsSha256) || !isMachineId(raw.hub) || !text(raw.controller) ||
+      !digest(raw.platformsSha256) || !isMachineId(raw.hub) || !isSessionId(raw.controller) ||
       !Array.isArray(raw.peers) || !raw.peers.every(peer => obj(peer) && keys(peer, ["uuid", "core"]) && isMachineId(peer.uuid) && peer.uuid !== raw.hub && typeof peer.core === "string" && /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$/.test(peer.core)) ||
       new Set(raw.peers.map(peer => peer.uuid)).size !== raw.peers.length) throw new Error("approval-invalid");
   return raw as Approval;
@@ -106,6 +108,10 @@ export function parseReleaseManifest(bytes:Buffer):Release {
 }
 
 export async function readRelease(tgz: string, root: string): Promise<Release> {
+  return (await readApprovedPackage(tgz, root)).release;
+}
+
+export async function readApprovedPackage(tgz:string, root:string):Promise<{release:Release;approval:Approval;manifest:Buffer;template:Buffer|undefined}> {
   try { return await readApprovedRelease(tgz, root); }
   catch (error) {
     const reasons = ["unsafe-input", "unsafe-state-path", "input-changed", "manifest-invalid", "manifest-mismatch",
@@ -117,7 +123,12 @@ export async function readRelease(tgz: string, root: string): Promise<Release> {
   }
 }
 
-async function readApprovedRelease(tgz: string, root: string): Promise<Release> {
+/** The owner has no authority to substitute a pending approval for the
+ * immutable one the launcher bound to this run. */
+export async function readOwnerRelease(tgz:string,root:string,spent:Approval):Promise<Release> {
+  return (await readApprovedRelease(tgz,root,spent)).release;
+}
+async function readApprovedRelease(tgz: string, root: string,spent?:Approval) {
   let manifestBytes: Buffer;
   try { manifestBytes = readBounded(`${tgz}.deploy.json`, 4 * 1024 * 1024); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new Error("manifest-missing"); throw error; }
@@ -128,7 +139,7 @@ async function readApprovedRelease(tgz: string, root: string): Promise<Release> 
       !text(manifest.pi) || !digest(manifest.lockSha256) || !integer(manifest.readyAt) || !integer(manifest.schema)) throw new Error("manifest-invalid");
   const archive = readBounded(tgz, 256 * 1024 * 1024);
   if (sha256(archive) !== manifest.archiveSha256) throw new Error("archive-mismatch");
-  const approval = await readApproval(root, manifest.archiveSha256);
+  const approval = spent ? parseApproval(spent,manifest.archiveSha256) : await readApproval(root, manifest.archiveSha256);
   if (sha256(manifestBytes) !== approval.manifestSha256) throw new Error("manifest-mismatch");
   let platforms: Buffer;
   try { platforms = readBounded(`${tgz}.deploy.platforms.json`, 4 * 1024 * 1024); }
@@ -164,6 +175,7 @@ async function readApprovedRelease(tgz: string, root: string): Promise<Release> 
     saveImmutable(root, join(directory, "readiness.json"), identity, "readiness-conflict");
     await recordParsedRelease(root, manifest.archiveSha256 as string, parsed.header);
   });
-  return { archiveSha256: manifest.archiveSha256, releaseSha256: manifest.releaseSha256, build: manifest.build,
+  const release:Release = { archiveSha256: manifest.archiveSha256, releaseSha256: manifest.releaseSha256, build: manifest.build,
     pi: manifest.pi, lockSha256: manifest.lockSha256, readyAt: manifest.readyAt, schema: manifest.schema };
+  return {release,approval,manifest:manifestBytes,template:parsed.files.get(inertTemplatePath)};
 }

@@ -6,6 +6,7 @@ export type PreparedReplacement = { commit(): void; abort(): void; wait?(): Prom
 export type BeforePublish = (site: Site, prior: Artifact, from: Stage["manifest"]["from"], journal: InhibitionJournal,
   route: PinnedCoreRoute, at: Stage["manifest"]["from"]) => Promise<void>;
 export type ReplacementPorts = {
+  migration?: import('./deploy-migration-install').MigrationInstall;
   read(name: string): Promise<string | null>;
   prepare(name: string, before: string | null, after: string | null): Promise<PreparedReplacement>;
   beforePublish?: BeforePublish;

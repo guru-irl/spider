@@ -1,8 +1,10 @@
+import {namedRestarterHold,timerHold,type RestarterHold,type TimerHold} from './deploy-restarter-check';
 import { isThinkingLevel, type ThinkingLevel } from "@spider/db-core/thinking";
 import { createHash } from "node:crypto";
 import { lstatSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { isMachineId } from "./machine-id";
+import { isSessionId } from "./session-id";
 import type { MachineId } from "@spider/db-core/roam/types";
 import type { Digest, Home } from "./fleet-record";
 import type { Observation } from "./fleet-observe";
@@ -13,10 +15,12 @@ export type { Job, Check } from "./maintenance-jobs";
 export type IO = { out(text:string):void; err(text:string):void };
 export type Site = { root:string; agentDir:string; machine:MachineId; role:"hub"|"box"; runDir:string };
 export type Artifact = { name:string; sha256:Digest; bytes:number };
+export type Placement = {space:string|null;tab:string|null};
 export type Session = {
   home:Home; kind:"managed"|"resident"; launcher:"herdr-pane"|"herdr-shell-child";
   uid:number; createdAt:number; boot:string; core:string; terminal:string; cwd:string; file:string;
   provider:string; model:string; thinking:ThinkingLevel;
+  placement?:Placement;
 };
 export type Roster = { sessions:readonly Session[]; jobs:readonly Job[]; external:Artifact; writers:Artifact;
   busy:readonly {session:string;kind:"turn"|"child"|"write";ageMs:number}[] };
@@ -71,9 +75,11 @@ export function isArtifact(v:unknown):v is Artifact {
   return shape(v,"name sha256 bytes") && filename(v.name) && digest(v.sha256) && uint(v.bytes);
 }
 export function parseSession(value:unknown):Session {
-  check(shape(value,"home kind launcher uid createdAt boot core terminal cwd file provider model thinking"));
+  check(shape(value,"home kind launcher uid createdAt boot core terminal cwd file provider model thinking","placement"));
+  if (Object.hasOwn(value,"placement")) check(shape(value.placement,"space tab") &&
+    [value.placement.space,value.placement.tab].every(v => v === null || text(v,256)));
   const {home:h,kind,launcher,uid,createdAt,boot,core,terminal,cwd,file,provider,model,thinking} = value;
-  check(shape(h,"sessionId machine epoch owner role build") && uuid(h.sessionId) && isMachineId(h.machine) &&
+  check(shape(h,"sessionId machine epoch owner role build") && isSessionId(h.sessionId) && isMachineId(h.machine) &&
     (h.role === "ordinary" || h.role === "router" || h.role === "controller") && (h.build === null || text(h.build)) &&
     shape(h.owner,"pid birth") && uint(h.owner.pid) && h.owner.pid > 0 && text(h.owner.birth));
   check(kind === "managed" ? uint(h.epoch) : kind === "resident" && h.epoch === null);
@@ -105,7 +111,7 @@ function request(v:unknown):Request {
   const child = v.parent !== v.run && !Object.hasOwn(v,"session") && (v.step === "prepare"
     ? [...prepareVerbs,...pinVerbs].some(verb => verb === v.verb)
     : v.step === "convert" && convertVerbs.some(verb => verb === v.verb));
-  check((compatible || child) && isVerb(v.verb) && digest(v.specSha256) && (v.inputsSha256 === null || digest(v.inputsSha256)) && isArtifact(v.input) && (!Object.hasOwn(v,"session") || uuid(v.session)));
+  check((compatible || child) && isVerb(v.verb) && digest(v.specSha256) && (v.inputsSha256 === null || digest(v.inputsSha256)) && isArtifact(v.input) && (!Object.hasOwn(v,"session") || isSessionId(v.session)));
   check(v.action === actionId(v.parent,v.target,v.verb,v.input.sha256,v.ordinal));
   return v as Request;
 }
@@ -199,7 +205,7 @@ export function strictFleetJson(bytes: Buffer): unknown {
 
 // A snapshot uses the observation transport but never enters the spec-authorized provider registry.
 export type SnapshotRequest = Pick<Request,"version"|"run"|"target"|"action"|"nonce"|"workerSha256"> & {
-  stageReceiptSha256:Digest; policySha256:Digest; policy:Record<MachineId,number>;
+  stageReceiptSha256:Digest; policySha256:Digest; policy:string; trial?:TrialRef;
   role:"observe"; kind:"snapshot"; cutSha256:Digest; approvalSha256:Digest; stage:Stage; controller:string; core:string;
 };
 export function snapshotAction(run:string,target:MachineId):Digest {
@@ -207,11 +213,10 @@ export function snapshotAction(run:string,target:MachineId):Digest {
   return createHash("sha256").update(canonicalJson({run,target,action:"snapshot"})).digest("hex");
 }
 export function encodeSnapshot(q:SnapshotRequest):Buffer {
-  check(shape(q,"version run target action nonce workerSha256 role kind cutSha256 approvalSha256 stage controller core stageReceiptSha256 policySha256 policy") && envelope(q) &&
-    digest(q.stageReceiptSha256) && digest(q.policySha256) && q.policy && typeof q.policy==='object' && !Array.isArray(q.policy) &&
-    Object.hasOwn(q.policy,q.target) && Object.entries(q.policy).every(([m,n])=>isMachineId(m) && Number.isSafeInteger(n) && n>0) &&
-    createHash('sha256').update(canonicalJson(q.policy)).digest('hex')===q.policySha256 &&
-    q.kind==="snapshot" && q.role==="observe" && isMachineId(q.controller) && typeof q.core==="string" && /^[a-z0-9][a-z0-9_.:-]{0,255}$/i.test(q.core) && digest(q.cutSha256) && digest(q.approvalSha256) &&
+  check(shape(q,"version run target action nonce workerSha256 role kind cutSha256 approvalSha256 stage controller core stageReceiptSha256 policySha256 policy","trial") && envelope(q) &&
+    (!Object.hasOwn(q,'trial') || trialRef(q.trial) && q.trial.from.run!==q.run && q.trial.from.slot==='act' && q.trial.artifact.name==='trial.json') &&
+    digest(q.stageReceiptSha256) && digest(q.policySha256) && typeof q.policy==='string' && Buffer.byteLength(q.policy)>0 && Buffer.byteLength(q.policy)<=65536 &&
+    q.kind==="snapshot" && q.role==="observe" && isSessionId(q.controller) && typeof q.core==="string" && /^[a-z0-9][a-z0-9_.:-]{0,255}$/i.test(q.core) && digest(q.cutSha256) && digest(q.approvalSha256) &&
     q.action===snapshotAction(q.run,q.target));
   const s=q.stage;
   check(shape(s,"archiveSha256 workerSha256 node manifest") && digest(s.archiveSha256) && s.workerSha256===q.workerSha256 &&
@@ -237,29 +242,37 @@ export function snapshotArgv(root:string,q:SnapshotRequest):readonly string[] {
     "roam","deploy-job","--role","observe","--run",q.run,"--action",q.action,"--root",root,"--request",sha,"--slot",`observe-${q.nonce.replaceAll("-","")}`];
 }
 
-export const trialVerbs=['refresh','revoke','roster','settle','dispatch','attest','deliver'] as const;
+export const trialVerbs=['activate','services','contain','refresh','revoke','roster','settle','dispatch','attest','deliver','recover-manager'] as const;
 export type TrialVerb=typeof trialVerbs[number];
 export type TrialRequest={run:string;action:Digest;slot:'act';verb:TrialVerb;inputsSha256:Digest};
 export type TrialHead={seq:number;prev:Digest|null;digest:Digest};
 type TrialPin=import('./fleet-pin-types').Pin;
 type TrialRef=TrialPin['ref'];
 export type TrialInputs={
+  activate:{head:Digest;root:Digest};
+  services:{head:Digest;root:Digest;operation:'start'|'verify';nonce:string};
+  contain:{head:Digest;root:Digest;nonce:string};
   deliver:{head:TrialHead;approved:string;log:string};
-  refresh:{head:Digest} & ({kind:'permit';pin:TrialPin}|{kind:'cold';action:Digest;nonce:string}|{kind:'readiness';nonce:string}|{kind:'backup';source:TrialPin;nonce:string});
+  refresh:{head:Digest} & ({kind:'permit';pin:TrialPin}|{kind:'cold'|'interrupted-pause';action:Digest;nonce:string}|{kind:'readiness';nonce:string}|{kind:'conversion';nonce:string}|{kind:'ledger';nonce:string}|{kind:'backup'|'handler'|'cohort'|'sync-status';source:TrialPin;nonce:string});
   revoke:{head:Digest;unchanged?:Digest};
   roster:{head:Digest};
   settle:{head:Digest;root:Digest};
   dispatch:{head:Digest;root:Digest;operation:import('./deploy-restore-operation').RestoreOperation};
   attest:{head:Digest;root:Digest;receipt:TrialRef;data:string};
+  'recover-manager':{head:Digest;nonce:string};
 };
 export type TrialOutputs={
+  activate:TrialPin;
+  services:TrialInputs['services'] & {run:string;machine:MachineId;generation:number;start:import('./deploy-manager-transition').RestrictedStart};
+  contain:TrialInputs['contain'] & {run:string;machine:MachineId;generation:number};
   deliver:{head:Digest};
-  refresh:{kind:'permit'|'readiness'|'backup';pin:TrialPin}|{kind:'cold';pin:TrialPin;observation:TrialRef;expiresAt:number};
+  refresh:{kind:'cold-hold';reason:RestarterHold}|{kind:'permit'|'readiness'|'backup'|'conversion'|'ledger'|'handler'|'cohort'|'sync-status'|'interrupted-pause';pin:TrialPin}|{kind:'cold';pin:TrialPin;observation:TrialRef;expiresAt:number};
   revoke:{revoked:true};
   roster:{sessions:readonly Session[]};
   settle:{pending:number;syncRevoked:boolean;launchesRevoked:boolean};
   dispatch:TrialPin;
   attest:{kind:'proof';role:'restored';pin:TrialPin;observation:TrialRef;expiresAt:number};
+  'recover-manager':{status:'none'|'pending'|'recovered'}|{status:'held';reason:'manager-recovery-after-latch'|'manager-recovery-unproven'|'keep-recovery-unavailable'|TimerHold};
 };
 export type TrialHandlers={ [V in TrialVerb]:(site:Site,q:TrialRequest,input:TrialInputs[V])=>Promise<TrialOutputs[V]> };
 export const trialLimit=1048576;
@@ -297,32 +310,58 @@ export function parseTrialInput<V extends TrialVerb>(verb:V,bytes:Buffer):TrialI
     case 'deliver':check(shape(v,'head approved log') && isTrialHead(v.head) && typeof v.approved==='string' && Buffer.byteLength(v.approved)<=trialLimit &&
       typeof v.log==='string' && Buffer.byteLength(v.log)<=8*trialLimit);break;
     case 'refresh':check(shape(v,'head kind pin') && v.kind==='permit' && trialPin(v.pin) ||
-      shape(v,'head kind nonce') && v.kind==='readiness' && isMachineId(v.nonce) ||
-      shape(v,'head kind action nonce') && v.kind==='cold' && digest(v.action) && isMachineId(v.nonce) ||
-      shape(v,'head kind source nonce') && v.kind==='backup' && trialPin(v.source) && isMachineId(v.nonce));break;
+      shape(v,'head kind nonce') && (v.kind==='readiness'||v.kind==='conversion'||v.kind==='ledger') && isMachineId(v.nonce) ||
+      shape(v,'head kind action nonce') && (v.kind==='cold'||v.kind==='interrupted-pause') && digest(v.action) && isMachineId(v.nonce) ||
+      shape(v,'head kind source nonce') && (v.kind==='backup'||v.kind==='handler'||v.kind==='cohort'||v.kind==='sync-status') && trialPin(v.source) && isMachineId(v.nonce));break;
     case 'revoke':check(shape(v,'head','unchanged') && (!Object.hasOwn(v,'unchanged') || digest(v.unchanged)));break;
     case 'roster':check(shape(v,'head'));break;
-    case 'settle':check(shape(v,'head root') && digest(v.root));break;
+    case 'recover-manager':check(shape(v,'head nonce') && isMachineId(v.nonce));break;
+    case 'services':check(shape(v,'head root operation nonce') && digest(v.root) && (v.operation==='start'||v.operation==='verify') && isMachineId(v.nonce));break;
+    case 'contain':check(shape(v,'head root nonce') && digest(v.root) && isMachineId(v.nonce));break;
+    case 'activate':case 'settle':check(shape(v,'head root') && digest(v.root));break;
     case 'dispatch':check(shape(v,'head root operation') && digest(v.root) && trialOperation(v.operation));break;
     case 'attest':check(shape(v,'head root receipt data') && digest(v.root) && trialRef(v.receipt) && typeof v.data==='string' && Buffer.byteLength(v.data)===v.receipt.artifact.bytes);break;
     default:throw Error('invalid-input');
   }
   return v as TrialInputs[V];
 }
-export function parseTrialOutput<V extends TrialVerb>(verb:V,bytes:Buffer):TrialOutputs[V] {
+const brokerHolds=['v14-broker-birth','v14-broker-duplicate','v14-broker-hash','v14-broker-outside-tree','v14-broker-owner',
+  'v14-broker-protocol','v14-broker-silent','v14-broker-socket','v14-broker-unverified'] as const;
+export function brokerHold(reason:unknown):reason is typeof brokerHolds[number]{return brokerHolds.some(r=>r===reason);}
+const serviceHolds=['restricted-service-exited','restricted-service-replaced','restricted-service-conflict','restricted-service-unsettled',
+  'restricted-service-start-failed','restricted-service-unverified'] as const;
+export function serviceHold(reason:unknown):reason is typeof serviceHolds[number]|RestarterHold{return namedRestarterHold(reason)||serviceHolds.some(r=>r===reason);}
+export function parseTrialResponse<V extends TrialVerb>(verb:V,bytes:Buffer):TrialOutputs[V]|{kind:'broker-hold';reason:typeof brokerHolds[number]}|{kind:'service-hold';reason:typeof serviceHolds[number]|RestarterHold} {
   const v=trialObject(bytes,trialLimit);
+  if(verb==='services' && shape(v,'kind reason') && v.kind==='service-hold' && serviceHold(v.reason))return {kind:'service-hold',reason:v.reason};
+  if((verb==='dispatch'||verb==='attest') && shape(v,'kind reason') && v.kind==='broker-hold' && brokerHold(v.reason))
+    return {kind:'broker-hold',reason:v.reason};
   switch(verb) {
     case 'deliver':check(shape(v,'head') && digest(v.head));break;
-    case 'refresh':check(shape(v,'kind pin') && (v.kind==='permit'||v.kind==='backup'||v.kind==='readiness') && trialPin(v.pin) ||
+    case 'refresh':check(shape(v,'kind reason') && v.kind==='cold-hold' && namedRestarterHold(v.reason) ||
+      shape(v,'kind pin') && (v.kind==='permit'||v.kind==='backup'||v.kind==='readiness'||v.kind==='conversion'||v.kind==='ledger'||v.kind==='handler'||v.kind==='cohort'||v.kind==='sync-status'||v.kind==='interrupted-pause') && trialPin(v.pin) ||
       shape(v,'kind pin observation expiresAt') && v.kind==='cold' && trialPin(v.pin) && trialRef(v.observation) && uint(v.expiresAt));break;
     case 'revoke':check(shape(v,'revoked') && v.revoked===true);break;
     case 'roster':check(shape(v,'sessions') && Array.isArray(v.sessions) && v.sessions.length<=1024 && v.sessions.every(s=>!!parseSession(s)));break;
+    case 'recover-manager':check(shape(v,'status') && (v.status==='none'||v.status==='pending'||v.status==='recovered') ||
+      shape(v,'status reason') && v.status==='held' && (v.reason==='manager-recovery-after-latch'||v.reason==='manager-recovery-unproven'||v.reason==='keep-recovery-unavailable'||timerHold(v.reason)));break;
     case 'settle':check(shape(v,'pending syncRevoked launchesRevoked') && uint(v.pending) && typeof v.syncRevoked==='boolean' && typeof v.launchesRevoked==='boolean');break;
-    case 'dispatch':check(trialPin(v));break;
+    case 'services':check(shape(v,'head root operation nonce run machine generation start') && digest(v.head) && digest(v.root) &&
+      (v.operation==='start'||v.operation==='verify') && isMachineId(v.nonce) && isMachineId(v.run) && isMachineId(v.machine) && uint(v.generation) &&
+      shape(v.start,'version grantSha256 pid birth') && v.start.version===1 && digest(v.start.grantSha256) && uint(v.start.pid) && v.start.pid>0 &&
+      typeof v.start.birth==='string' && v.start.birth.length>0 && v.start.birth.length<=256 && !/[\x00-\x1f\x7f]/.test(v.start.birth));break;
+    case 'contain':check(shape(v,'head root nonce run machine generation') && digest(v.head) && digest(v.root) &&
+      isMachineId(v.nonce) && isMachineId(v.run) && isMachineId(v.machine) && uint(v.generation));break;
+    case 'activate':case 'dispatch':check(trialPin(v));break;
     case 'attest':check(shape(v,'kind role pin observation expiresAt') && v.kind==='proof' && v.role==='restored' && trialPin(v.pin) && trialRef(v.observation) && uint(v.expiresAt));break;
     default:throw Error('invalid-input');
   }
   return v as TrialOutputs[V];
+}
+export function parseTrialOutput<V extends TrialVerb>(verb:V,bytes:Buffer):TrialOutputs[V] {
+  const value=parseTrialResponse(verb,bytes);
+  if('kind' in value && (value.kind==='broker-hold'||value.kind==='service-hold'))throw Error(value.reason);
+  return value as TrialOutputs[V];
 }
 export function trialNonce(q:TrialRequest):string {
   const h=createHash('sha256').update(canonicalJson(q)).digest('hex');

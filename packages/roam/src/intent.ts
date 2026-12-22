@@ -1,3 +1,4 @@
+import { userDataDirectory, userDataFile } from "./user-data-integrity";
 import { constants } from "node:fs";
 import { chmod, lstat, open, realpath } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
@@ -79,8 +80,26 @@ async function readIntentJson(path: string, repairMode: boolean): Promise<{ reco
   }
 }
 
+/** Discovery may only observe an owned, stable input. It never repairs it. */
+async function discoveredIntent(path: string): Promise<unknown> {
+  if (await realpath(path) !== path) throw new Error("Unsafe hosting state file");
+  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const before = await file.stat({ bigint: true });
+    if (!userDataFile(before) || before.size > 1024n * 1024n) throw new Error("Unsafe hosting state file");
+    const bytes = await file.readFile();
+    for (const info of [await file.stat({ bigint: true }), await lstat(path, { bigint: true })]) {
+      if (!userDataFile(info) || info.dev !== before.dev || info.ino !== before.ino || info.ctimeNs !== before.ctimeNs ||
+          info.mtimeNs !== before.mtimeNs || info.size !== before.size || info.size !== BigInt(bytes.length))
+        throw new Error("Hosting state file replaced during read");
+    }
+    if (await realpath(path) !== path) throw new Error("Unsafe hosting state file");
+    return JSON.parse(bytes.toString('utf8'));
+  } finally { await file.close(); }
+}
+
 /** Read local hosting views without repairing modes or acquiring locks. */
-export async function inspectIntentViews(globalRoot: string): Promise<IntentState[]> {
+export async function inspectIntentViews(globalRoot: string, mode: "private" | "discovery" = "private"): Promise<IntentState[]> {
   if (!isAbsolute(globalRoot)) throw new Error("Hosting state root must be absolute");
   const root = resolve(globalRoot), roam = join(root, "roam"), base = join(roam, "intents");
   assertTestConfigPath(base);
@@ -88,14 +107,15 @@ export async function inspectIntentViews(globalRoot: string): Promise<IntentStat
     if (await realpath(root) !== root) throw new Error("Unsafe hosting state root");
     for (const [path, privateMode] of [[root, false], [roam, true], [base, true]] as const) {
       const info = await lstat(path);
-      if (!info.isDirectory() || info.isSymbolicLink() || !owned(info) || privateMode && process.platform !== "win32" && (info.mode & 0o7777) !== 0o700) {
+      if (mode === "discovery" ? !userDataDirectory(info) || await realpath(path) !== path :
+          !info.isDirectory() || info.isSymbolicLink() || !owned(info) || privateMode && process.platform !== "win32" && (info.mode & 0o7777) !== 0o700) {
         throw new Error("Unsafe hosting state directory");
       }
     }
   } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return []; throw error; }
   const result: IntentState[] = [];
   for (const path of await jsonFiles(base)) {
-    const record = (await readIntentJson(path, false))?.record as VersionedIntent | null;
+    const record = (mode === "discovery" ? await discoveredIntent(path) : (await readIntentJson(path, false))?.record) as VersionedIntent | null;
     if (!record || !Number.isSafeInteger(record.version) || record.version < 1 || !text(record.value?.intent?.sessionId) ||
         path !== join(base, `${hash(record.value.intent.sessionId)}.json`)) throw new Error("Invalid hosting intent file");
     const id = record.value.intent.sessionId;
@@ -106,8 +126,8 @@ export async function inspectIntentViews(globalRoot: string): Promise<IntentStat
 }
 
 /** Read local reservations without exposing their file contents. */
-export async function inspectIntentReservations(globalRoot: string): Promise<Array<{ sessionId: string; file: string; operationId: string; phase: "reserved" | "invoking" }>> {
-  return (await inspectIntentViews(globalRoot)).flatMap(({ intent, supervision }) => supervision.kind === "launching"
+export async function inspectIntentReservations(globalRoot: string, mode: "private" | "discovery" = "private"): Promise<Array<{ sessionId: string; file: string; operationId: string; phase: "reserved" | "invoking" }>> {
+  return (await inspectIntentViews(globalRoot, mode)).flatMap(({ intent, supervision }) => supervision.kind === "launching"
     ? [{ sessionId: intent.sessionId, file: intent.file, operationId: supervision.operationId, phase: supervision.phase }] : []);
 }
 

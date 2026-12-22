@@ -65,6 +65,7 @@ const childSource = `
   const { transformSync } = createRequire(import.meta.resolve('vite'))('rolldown/experimental');
   registerHooks({
     resolve(specifier, context, next) {
+      if (specifier.endsWith('?raw')) return next(specifier, context);
       if (specifier.startsWith('.') && context.parentURL?.startsWith('file:')) {
         const candidate = new URL(specifier.endsWith('.js') ? specifier.slice(0, -3) + '.ts' : specifier + '.ts', context.parentURL);
         if (existsSync(candidate)) return next(candidate.href, context);
@@ -72,6 +73,7 @@ const childSource = `
       return next(specifier, context);
     },
     load(url, context, next) {
+      if (url.endsWith('?raw')) return { format: 'module', shortCircuit: true, source: 'export default ' + JSON.stringify(readFileSync(new URL(url), 'utf8')) };
       if (url.endsWith('.ts')) return { format: 'module', shortCircuit: true, source: transformSync(url, readFileSync(new URL(url), 'utf8')).code };
       return next(url, context);
     }

@@ -1,7 +1,7 @@
 import type { MigrationState, Pin } from "./fleet-migration";
 import type { LedgerSources } from "./deploy-ledger-managers";
 import type { ScopeDocument } from "./deploy-cut-approval";
-import type { Site, Request, Session, Provider } from "./deploy-wire";
+import type { Site, Request, Session, Provider, Verb } from "./deploy-wire";
 import type { journalWriterEnrollment, SiteFenceIO } from "./deploy-ledger-site-evidence";
 import type { TrialInspection } from "./deploy-inspection-types";
 import type { PreparationJoinPorts } from "./deploy-ledger-prepare";
@@ -11,6 +11,7 @@ import type { execute } from "./deploy-action";
 export type Root=MigrationState['roots'][number];
 /** Installed locally by the enrolled route, never deserialized from a job request. */
 export type TrialWorkerIO = {
+  apply?:{phases:ReadonlyMap<Verb,Provider>;document<T>(name:string):T};
   sources:LedgerSources;
   scope:ScopeDocument;
   current(site:Site):Promise<MigrationState>;

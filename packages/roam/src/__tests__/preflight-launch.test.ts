@@ -6,6 +6,7 @@ import { createRequire, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { performance } from "node:perf_hooks";
+import { createInterface } from "node:readline";
 import { probeLaunch, type DependencyDigest, type LaunchInput } from "../preflight-launch.js";
 const require = createRequire(import.meta.url);
 const moduleRoot = dirname(dirname(dirname(require.resolve("better-sqlite3"))));
@@ -98,19 +99,44 @@ function repack(input: LaunchInput): LaunchInput {
   cpSync(input.stageDir, source, { recursive: true });
   return { ...input, archiveSha256: pack(source, input.archivePath!) };
 }
-it("kills a help child that ignores SIGTERM and fails within the deadline", async () => {
-  const { root, input } = fixture(), marker = join(root, "ready");
-  writeFileSync(input.activeCli, `import {writeFileSync} from 'node:fs'; process.on('SIGTERM',()=>{}); writeFileSync(${JSON.stringify(marker)},'ready'); setTimeout(()=>process.exit(0),1800)`);
+it("kills a help child that outlives the deadline", async () => {
+  const { root, input } = fixture(), marker = join(root, "ready"), pending = `${marker}.tmp`;
+  writeFileSync(input.activeCli, `import {writeFileSync,renameSync} from 'node:fs'; writeFileSync(${JSON.stringify(pending)},'ready'); renameSync(${JSON.stringify(pending)},${JSON.stringify(marker)}); setInterval(()=>{},1000)`);
   const spawn = childProcess.spawnSync, spy = vi.spyOn(childProcess, "spawnSync");
+  let helpResult: ReturnType<typeof spawn> | undefined;
   onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
-  spy.mockImplementation(((command: string, args: readonly string[], options: SpawnSyncOptions) =>
-    spawn(command, args, args[0] === input.activeCli ? { ...options, timeout: 400 } : options)) as typeof spawn);
+  spy.mockImplementation(((command: string, args: readonly string[], options: SpawnSyncOptions) => {
+    const result = spawn(command, args, args[0] === input.activeCli ? { ...options, timeout: 400 } : options);
+    if (args[0] === input.activeCli) helpResult = result;
+    return result;
+  }) as typeof spawn);
   syncBuiltinESMExports();
   const start = performance.now(), result = await probeLaunch(input), elapsed = performance.now() - start;
-  expect(readFileSync(marker, "utf8")).toBe("ready");
+  expect(helpResult).toMatchObject({ status: null, signal: "SIGKILL", error: { code: "ETIMEDOUT" } });
+  expect(helpResult?.pid ?? 0).toBeGreaterThan(0);
+  if (existsSync(marker)) expect(readFileSync(marker, "utf8")).toBe("ready");
   // test-lessons-allow T6: real elapsed time is the timeout contract; a fake clock cannot bound spawnSync.
   expect.soft(elapsed).toBeLessThan(1200);
   expect.soft(result).toEqual({ ok: false, reason: "cli" });
+});
+
+it("receives SIGTERM in the help child after it is ready", async () => {
+  const child = childProcess.spawn(fixtureNode, ["-e", `process.on('SIGTERM',()=>process.stdout.write('SIGTERM '+process.pid+'\\n')); process.stdout.write('ready '+process.pid+'\\n'); setInterval(()=>{},1000)`], {
+    stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, NODE_OPTIONS: "", NODE_PATH: "" },
+  });
+  const closed = new Promise<void>(resolve => child.once("close", () => resolve()));
+  const lines = createInterface({ input: child.stdout }), output = lines[Symbol.asyncIterator]();
+  child.on("error", () => { /* An early spawn failure closes stdout and fails the readiness assertion. */ });
+  onTestFinished(async () => {
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    await closed;
+    lines.close();
+  });
+  expect(child.pid ?? 0).toBeGreaterThan(0);
+  expect(await output.next()).toEqual({ value: `ready ${child.pid}`, done: false });
+  const signal = output.next();
+  expect(child.kill("SIGTERM")).toBe(true);
+  expect(await signal).toEqual({ value: `SIGTERM ${child.pid}`, done: false });
 });
 
 it.each([

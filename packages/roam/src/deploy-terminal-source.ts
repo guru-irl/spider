@@ -40,7 +40,7 @@ export function terminalSource(site:Site,route:PinnedCoreRoute):LaunchSource {
       if(status.core.id!==route.coreId || rows.length!==1)throw Error('trial-launch-holder');
       const {pid}=rows[0],birth=processStartIdentity(pid);
       if(!birth)throw Error('trial-launch-holder');
-      return {pid,birth,instance};
+      return {pid,birth,instance:rows[0].instance};
     },
     async process(pid){
       const row=parseWriterTable(await ledgerPlatform(process.platform).table()).get(pid);

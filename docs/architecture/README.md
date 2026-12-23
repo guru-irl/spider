@@ -73,9 +73,7 @@ write snapshots. Successful interval ticks derive from their anchor without writ
 `@spider/db-core` owns all three database tiers. Which tier holds a table
 depends on what the data must outlive:
 
-- The **global** registry is at `~/.pi/agent/spider/spider.db`. It tracks every
-  project spider has seen, plus session bindings, the message queue, insights,
-  and model stats.
+- The **global** registry is at `~/.pi/agent/spider/spider.db`. It tracks every project spider has seen, plus session bindings, the message queue, and model stats.
 - The **repo** database is at `<git-common-dir>/spider/repo.db`. It holds `memory`,
   skills, and curator state. Every worktree of the same repository shares it,
   so a convention learned in one worktree is known in the others.

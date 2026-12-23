@@ -22,15 +22,15 @@ vi.mock('node:child_process', async importOriginal => {
   return { ...actual, execFileSync: (...args: Parameters<typeof actual.execFileSync>) => args[0] === 'ps' && args[1]?.[0] === '-U' ? '' : actual.execFileSync(...args) };
 });
 
-const fixture = process.env.SPIDER_HERDR_MOD_FIXTURE;
-if (!fixture) console.info('SKIP installed sidebar tests: set SPIDER_HERDR_MOD_FIXTURE to the upstream Herdr mods');
-describe.skipIf(!fixture)('production-installed sidebar', () => {
+const fixture = resolve('packages/herdr/src/__tests__/fixtures/herdr-0.1.21/mods');
+describe('production-installed sidebar', () => {
 let harness: HerdrHarness | undefined;
 let ports: ReturnType<typeof createProductionHerdrCliPorts> | undefined;
 let source: string;
 let children: Record<string, unknown>;
 let sharedFeed: Record<string, unknown>;
 let sharedLook: Record<string, unknown>;
+const agentParts: Record<string, unknown> = {};
 let doctorFailures: unknown;
 let upgradeEvidence: { previousLayout: any; previousAgents: string; previousIcon: string; oldJournalHash: string | null; oldIconHash: string; oldChevronAbsent: boolean; refusedEdit: boolean; editPreserved: boolean; writes: readonly string[]; probes: readonly unknown[] };
 
@@ -49,24 +49,18 @@ beforeAll(async () => {
   await writeFile(join(root, 'dist/herdr/remote-runtime.mjs'), await buildRuntimeArtifact());
   await writeFixturePaneEndpoint(root);
   await mkdir(join(h.directories.agent, 'sessions'), { recursive: true });
-  for (const kind of ['agents', 'spaces', 'pane', 'tabs', 'workspace-chrome']) {
+  for (const kind of ['agents', 'menu', 'new-menu', 'pane', 'picker', 'spaces', 'tabs', 'toast', 'workspace-chrome']) {
     const dir = join(h.directories.app, 'mods', kind);
-    await cp(join(fixture!, kind), dir, { recursive: true });
+    await cp(join(fixture, kind), dir, { recursive: true });
   }
   await mkdir(join(h.directories.app, 'layouts'), { recursive: true });
-  await writeFile(join(h.directories.app, 'layouts/main.json'), JSON.stringify({ children: [
-    { id: 'brand', content: { mod: 'workspace-chrome' } }, { id: 'sidebar', content: { mod: 'agents' } }, { id: 'spaces', content: { mod: 'spaces' } },
-    { id: 'work', type: 'column', children: [{ id: 'tabs', content: { mod: 'tabs' } },
-      { id: 'work-body', children: [{ id: 'main', content: { tab: 'active', pane: { header: { content: { mod: 'pane' } } } } },
-        { id: 'panel', children: [{ id: 'panel-body', type: 'stack', children: [{ id: 'files' }, { id: 'changes' }] }] }] }] },
-    { id: 'status', type: 'block', size: { px: 28 }, content: { mod: 'workspace-status' } },
-  ] }));
+  await cp(join(fixture, '../layouts/main.json'), join(h.directories.app, 'layouts/main.json'));
   await writeFile(join(h.directories.app, 'settings.json'), '{"theme":"stock"}');
   await writeFile(join(h.directories.agent, 'settings.json'), '{"theme":"stock"}');
   const script = join(h.root, 'app-selection.mjs');
   await writeFile(script, `import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 const args = process.argv.slice(2);
-if (args[0] === '--version') console.log('herdr-app 0.1.12');
+if (args[0] === '--version') console.log('herdr-app 0.1.21');
 else if (args[0] === 'do') {
   const layout = args[1] === 'layout.switch';
   if (layout || args[1] === 'app.theme') {
@@ -137,6 +131,8 @@ else console.log('{"spaces":[]}');\n`);
   children = await import(pathToFileURL(join(agentDir, 'spider-children.js')).href);
   sharedFeed = await import(pathToFileURL(join(agentDir, 'shared/feed.js')).href);
   sharedLook = await import(pathToFileURL(join(agentDir, 'shared/look.js')).href);
+  for (const file of ['quick-exit', 'grouping', 'connections', 'console-groups', 'move', 'shared/navigation', 'shared/move-progress', 'shared/pane-service-state', 'shared/open-failure'])
+    Object.assign(agentParts, await import(pathToFileURL(join(agentDir, `${file}.js`)).href));
 }, 120_000);
 
 afterAll(async () => {
@@ -168,8 +164,8 @@ function elements(root: Element): Element[] {
   return [value, ...value.children.filter(x => typeof x === 'object' && x !== null).flatMap(x => elements(x as Element))];
 }
 function loadView(supplied: Record<string, unknown>): any {
-  const dependencies = { ...children, ...sharedLook, italicName, SpiderItalicTextView: { html: (_id: string, html: string) => { const view = ui(); (view as any).child(html.replace(/^<i>|<\/i>$/g, '')); return view; } }, machines: () => [], Scrollbar: { vertical: () => ui() }, ...supplied };
-  const code = source.replace(/^(?:\/\* spider-look:[a-z0-9-]+ \*\/)?import .*;\s*$/gm, '').replace('export default class ', 'class ').replaceAll('export function ', 'function ');
+  const dependencies = { ...children, ...sharedLook, ...sharedFeed, ...agentParts, initMoveMenu() {}, renderMoveMenu: () => ui(), createFeedReader: () => ({ read: async () => ({ feeds: [], errors: [] }), close: async () => {} }), italicName, SpiderItalicTextView: { html: (_id: string, html: string) => { const view = ui(); (view as any).child(html.replace(/^<i>|<\/i>$/g, '')); return view; } }, machines: () => [], herdr: { checking: () => false, notify: () => {} }, spiderPostToast: () => {}, spiderPlaySound: () => {}, TextView: { html: () => ui() }, window: () => ({ active: true, platform: 'macos' }), Scrollbar: { vertical: () => ui() }, ...supplied };
+  const code = source.replace(/^(?:\/\* spider-look:[a-z0-9-]+ \*\/)*import .*;\s*$/gm, '').replace('export default class ', 'class ').replaceAll('export function ', 'function ');
   const name = /class (\w+) extends View/.exec(code)![1];
   return new Function('dependencies', `const { ${Object.keys(dependencies).join(', ')} } = dependencies; ${code}; return ${name};`)(dependencies);
 }
@@ -257,7 +253,7 @@ describe('installed agents sidebar', () => {
     const installed = JSON.parse(await readFile(join(appHome, 'layouts/Spider.json'), 'utf8'));
     expect(find(installed, 'main').border).toEqual({ width: 0.5, color: '#58585b' });
     expect(find(installed, 'main').content.pane.border).toEqual({ width: 0.5, color: '#58585b' });
-    expect(find(installed, 'panel')).toMatchObject({ radius: 0, border: { width: 1, color: '#58585b' }, padding: 5, background: '#161618f0' });
+    expect(find(installed, 'panel')).toMatchObject({ radius: 0, border: { width: 1, color: '#58585b' }, padding: 5, background: '#16161833' });
     expect(find(installed, 'status')).toBeUndefined();
     expect(await readFile(join(appHome, 'mods/spider-agents/main.js'), 'utf8')).not.toContain('filterControls');
     expect(await readFile(join(appHome, 'mods/spider-tabs/spider.svg'), 'utf8')).toContain('viewBox="0 0 56 56"');
@@ -266,43 +262,21 @@ describe('installed agents sidebar', () => {
     expect((await setupHerdr(request, await ports!.setupParts(request))).writes).toEqual([]);
   }, 120_000);
 
-  test('setup refuses relabelled sources and unlisted releases before changing installed files', async () => {
+  test('setup refuses other app releases before changing installed files', async () => {
     const h = harness!, app = join(h.root, 'app-selection');
     const original = await readFile(app, 'utf8');
     const layout = join(h.directories.app, 'layouts/Spider.json');
     const before = await readFile(layout);
-    await writeFile(app, `#!/bin/sh\nif [ "$1" = "--version" ]; then echo 'herdr-app 0.1.13'; else exec '${process.execPath}' '${join(h.root, 'app-selection.mjs')}' "$@"; fi\n`);
+    const report = (text: string) => writeFile(app, `#!/bin/sh\nif [ "$1" = "--version" ]; then echo '${text}'; else exec '${process.execPath}' '${join(h.root, 'app-selection.mjs')}' "$@"; fi\n`);
     try {
       const request = await ports!.request(join(h.root, 'config.json'));
-      await expect(setupHerdr(request, await ports!.setupParts(request))).rejects.toMatchObject({ code: 'upstream-source-unknown' });
-      expect(await readFile(layout)).toEqual(before);
-      await writeFile(app, `#!/bin/sh\nif [ "$1" = "--version" ]; then echo 'herdr-app 0.1.17'; else exec '${process.execPath}' '${join(h.root, 'app-selection.mjs')}' "$@"; fi\n`);
-      await expect(setupHerdr(request, await ports!.setupParts(request))).rejects.toMatchObject({ code: 'upstream-version-mismatch' });
-      expect(await readFile(layout)).toEqual(before);
-      await writeFile(app, `#!/bin/sh\nif [ "$1" = "--version" ]; then echo unknown; else exec '${process.execPath}' '${join(h.root, 'app-selection.mjs')}' "$@"; fi\n`);
-      await expect(setupHerdr(request, await ports!.setupParts(request))).rejects.toMatchObject({ code: 'upstream-version-unavailable' });
-      expect(await readFile(layout)).toEqual(before);
+      for (const [text, code] of [['herdr-app 0.1.13', 'upstream-version-mismatch'], ['herdr-app 0.1.22', 'upstream-version-mismatch'], ['unknown', 'upstream-version-unavailable']]) {
+        await report(text);
+        await expect(setupHerdr(request, await ports!.setupParts(request))).rejects.toMatchObject({ code });
+        expect(await readFile(layout)).toEqual(before);
+      }
     } finally { await writeFile(app, original); }
   }, 120_000);
-
-  test('setup and doctor accept Herdr 0.1.12, using the rebased built-in mods', async () => {
-    const h = harness!, app = join(h.root, 'app-selection');
-    const original = await readFile(app, 'utf8');
-    const request = await ports!.request(join(h.root, 'config.json'));
-    await writeFile(app, `#!/bin/sh\nif [ "$1" = "--version" ]; then echo 'herdr-app 0.1.12'; else exec '${process.execPath}' '${join(h.root, 'app-selection.mjs')}' "$@"; fi\n`);
-    try {
-      await setupHerdr(request, await ports!.setupParts(request));
-      const manifest = JSON.parse(await readFile(join(h.directories.app, 'mods/spider-agents/mod.json'), 'utf8'));
-      expect(manifest.clonedFrom).toEqual({ name: 'agents', version: '0.1.12' });
-      expect((await (await ports!.doctorParts(request)).inspect('patch-version', request)).failures).toEqual([]);
-    } finally {
-      await writeFile(app, original);
-      await setupHerdr(request, await ports!.setupParts(request));
-    }
-  }, 120_000);
-
-
-
 
   test('doctor reports stale installed sidebar props after configuration changes', async () => {
     const h = harness!, configPath = join(h.root, 'config.json');

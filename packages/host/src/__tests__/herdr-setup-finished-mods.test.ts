@@ -6,7 +6,7 @@ import { useStaticSetupApp } from './herdr-setup-focused-fixture.js';
 
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); });
 
-test('stages finished mods without reading stock mod sources', async () => {
+test('stages finished mods after checking the stock mod sources', async () => {
   const f = await fixture('fake', false, { startCores: false, localOnly: true });
   await cp(resolve('packages/herdr/src/__tests__/fixtures/herdr-0.1.21/layouts/main.json'), join(f.h.directories.app, 'layouts/main.json'));
   await useStaticSetupApp(f, '0.1.21');

@@ -18,7 +18,7 @@ function queueMemory(id: string, text: string): void {
 }
 
 describe("embed queue", () => {
-  it("refuses unsafe complete queue inputs and fails old unsafe jobs without sending them", async () => {
+  it("cleans old unsafe jobs for inference while rejecting new unsafe inputs", async () => {
     ctx = makeMemDb();
     const secret = ["pass", "word"].join("") + "=" + "madeup12".repeat(4);
     const unsafe = "plain ".repeat(11_000) + "\n" + secret;
@@ -29,11 +29,12 @@ describe("embed queue", () => {
     queueMemory("good", "ordinary safe text");
     const seen: string[] = [];
     const embedder = { ...fakeEmbedder, async embed(texts: string[]) { seen.push(...texts); return texts.map(() => new Float32Array(384)); } };
-    expect(await drainEmbedQueue(ctx.db, embedder)).toBe(1);
-    expect(seen).toEqual(["ordinary safe text"]);
-    const row = ctx.db.prepare("SELECT text,tries FROM embed_queue WHERE owner_id='old'").get();
-    expect(row).toEqual({ text: "[omitted: unable to inspect text]", tries: 5 });
-    expect(JSON.stringify(row)).not.toContain(secret);
+    expect(await drainEmbedQueue(ctx.db, embedder)).toBe(2);
+    expect(seen).toHaveLength(2);
+    expect(seen.join("\n")).not.toContain(secret);
+    expect(seen.some(text => text.includes("[REDACTED:"))).toBe(true);
+    expect(seen).toContain("ordinary safe text");
+    expect(ctx.db.prepare("SELECT text FROM embed_queue WHERE owner_id='old'").get()).toBeUndefined();
     expect(ctx.db.prepare("SELECT count(*) n FROM memory_fts WHERE memory_fts MATCH ?").get("madeup12")).toEqual({ n: 0 });
   });
   it("refuses inputs that cannot be completely inspected", async () => {
@@ -42,10 +43,11 @@ describe("embed queue", () => {
     expect(() => enqueueEmbed(ctx.db, "memory", "old", oversized)).toThrow(/shorten/i);
     ctx.db.prepare("INSERT INTO memory(uuid, category, content, status, created_at) VALUES ('old', 'insight', 'ordinary fact', 'active', 1)").run();
     ctx.db.prepare("INSERT INTO embed_queue(owner_kind,owner_id,text,enqueued_at,tries) VALUES('memory','old',?,1,0)").run(oversized);
+    queueMemory("good", "ordinary safe text");
     const seen: string[] = [];
-    await drainEmbedQueue(ctx.db, { ...fakeEmbedder, async embed(texts) { seen.push(...texts); return texts.map(() => new Float32Array(384)); } });
-    expect(seen).toEqual([]);
-    expect(ctx.db.prepare("SELECT text,tries FROM embed_queue").get()).toEqual({ text: "[omitted: unable to inspect text]", tries: 5 });
+    expect(await drainEmbedQueue(ctx.db, { ...fakeEmbedder, async embed(texts) { seen.push(...texts); return texts.map(() => new Float32Array(384)); } })).toBe(1);
+    expect(seen).toEqual(["ordinary safe text"]);
+    expect(ctx.db.prepare("SELECT text = ? AS original, tries FROM embed_queue WHERE owner_id='old'").get(oversized)).toEqual({ original: 1, tries: 5 });
   });
   it("does not commit an old embedding when the queued text is replaced during inference", async () => {
     ctx = makeMemDb();
@@ -58,10 +60,48 @@ describe("embed queue", () => {
     expect(await pending).toBe(0);
     expect(ctx.db.prepare("SELECT count(*) n FROM vector_map").get()).toEqual({ n: 0 });
     const seen: string[] = [];
-    await drainEmbedQueue(ctx.db, { ...fakeEmbedder, async embed(texts) { seen.push(...texts); return texts.map(() => new Float32Array(384)); } });
-    expect(seen).toEqual([]);
-    expect(ctx.db.prepare("SELECT text,tries FROM embed_queue").get()).toEqual({ text: "[omitted: unable to inspect text]", tries: 5 });
+    expect(await drainEmbedQueue(ctx.db, { ...fakeEmbedder, async embed(texts) { seen.push(...texts); return texts.map(() => new Float32Array(384)); } })).toBe(1);
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).not.toContain(unsafe.slice(-32));
+    expect(seen[0]).toContain("[REDACTED:");
+    expect(ctx.db.prepare("SELECT count(*) n FROM embed_queue").get()).toEqual({ n: 0 });
   });
+  it("embeds cleaned legacy notes without changing their source memories", async () => {
+    ctx = makeMemDb();
+    const notes = ["Use --password-store=basic for the browser.", "npm publish --token $NPM_TOKEN", "Compaction reserve tokens: reserve enough room."];
+    for (const [i, text] of notes.entries()) {
+      ctx.db.prepare("INSERT INTO memory(uuid,category,content,status,created_at) VALUES (?, 'insight', ?, 'active', 1)").run(String(i), text);
+      ctx.db.prepare("INSERT INTO embed_queue(owner_kind,owner_id,text,enqueued_at,tries) VALUES('memory',?,?,1,0)").run(String(i), text);
+    }
+    const seen: string[] = [];
+    const count = await drainEmbedQueue(ctx.db, { ...fakeEmbedder, async embed(texts) { seen.push(...texts); return texts.map(() => new Float32Array(384)); } });
+    expect(count).toBe(3);
+    expect(seen).toHaveLength(3);
+    expect(ctx.db.prepare("SELECT content FROM memory ORDER BY uuid").all()).toEqual(notes.map(content => ({ content })));
+    expect(ctx.db.prepare("SELECT count(*) n FROM vector_map WHERE owner_kind='memory'").get()).toEqual({ n: 3 });
+    expect(ctx.db.prepare("SELECT count(*) n FROM embed_queue").get()).toEqual({ n: 0 });
+  });
+
+  it("cleans individual retries and preserves original text if inference fails", async () => {
+    ctx = makeMemDb();
+    const secret = "ghp_" + "z".repeat(24);
+    const notes = [`old credential ${secret}`, "Use --password-store=basic."];
+    for (const [i, text] of notes.entries()) {
+      ctx.db.prepare("INSERT INTO memory(uuid,category,content,status,created_at) VALUES (?, 'insight', 'fixture', 'active', 1)").run(String(i));
+      ctx.db.prepare("INSERT INTO embed_queue(owner_kind,owner_id,text,enqueued_at,tries) VALUES('memory',?,?,1,0)").run(String(i), text);
+    }
+    const calls: string[][] = [];
+    const failing = { ...fakeEmbedder, async embed(texts: string[]) { calls.push(texts); throw Error("fixture inference failure"); } };
+    expect(await drainEmbedQueue(ctx.db, failing)).toBe(0);
+    expect(calls.map(texts => texts.length)).toEqual([2, 1, 1]);
+    expect(JSON.stringify(calls)).not.toContain(secret);
+    expect(ctx.db.prepare("SELECT text,tries FROM embed_queue ORDER BY owner_id").all()).toEqual(notes.map(text => ({ text, tries: 1 })));
+    const received: string[] = [];
+    expect(await drainEmbedQueue(ctx.db, { ...fakeEmbedder, async embed(texts) { received.push(...texts); return texts.map(() => new Float32Array(384)); } })).toBe(2);
+    expect(JSON.stringify(received)).not.toContain(secret);
+    expect(ctx.db.prepare("SELECT count(*) n FROM vector_map").get()).toEqual({ n: 2 });
+  });
+
   it("repairs missing native rows in bounded idempotent batches without an embedder", async () => {
     ctx = makeMemDb();
     ctx.db.loadVec();

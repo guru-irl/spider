@@ -2,6 +2,7 @@ import { describe, it, expect, afterEach } from "vitest";
 import { makeMemDb, makeGlobalMemDb } from "./helpers/tmpdb";
 import { stageWrite, listPending, approvePending, rejectPending } from "../staging";
 import { addMemory, getMemory, searchMemoryFts, listActive } from "../store";
+import { drainEmbedQueue } from "../embeddings/queue";
 
 let ctx: ReturnType<typeof makeMemDb>;
 afterEach(() => ctx?.cleanup());
@@ -27,6 +28,102 @@ describe("write-approval staging (fail-closed)", () => {
       expect(ctx.db.prepare("SELECT count(*) n FROM embed_queue").get()).toEqual({ n: 0 });
     }
   });
+  it.each(["repo", "global"] as const)("accepts and approves harmless credential-related notes in %s", scope => {
+    ctx = scope === "repo" ? makeMemDb() : makeGlobalMemDb();
+    const notes = [
+      "Always pass --password-store=basic for the browser.",
+      "GH_TOKEN=$(gh auth token -u someone) gh pr view",
+      "npm publish --token $NPM_TOKEN",
+      "Compaction reserve tokens: reserve enough room for a summary.",
+      "The GITHUB_TOKEN variable is supplied by the environment.",
+    ];
+    for (const content of notes) {
+      const result = stageWrite(ctx.db, scope, { category: "tool-quirk", content, source: "user" }, { autoStage: true });
+      expect(result, content).toMatchObject({ status: "staged" });
+      expect(approvePending(ctx.db, scope, result.uuid!, "user")?.content).toBe(content);
+    }
+    expect(listActive(ctx.db, scope).map(row => row.content).sort()).toEqual(notes.sort());
+  });
+
+  it("embeds accepted notes whose harmless wording is cleaned for the queue", async () => {
+    ctx = makeMemDb();
+    const notes = ["Use --password-store=basic for the browser.", "npm publish --token $NPM_TOKEN", "Compaction reserve tokens: reserve enough room."];
+    for (const content of notes) {
+      expect(stageWrite(ctx.db, "repo", { category: "tool-quirk", content, source: "user" }).status).toBe("active");
+    }
+    const seen: string[] = [];
+    const count = await drainEmbedQueue(ctx.db, { model: "fixture", dim: 384, async embed(texts) {
+      seen.push(...texts); return texts.map(() => new Float32Array(384).fill(0.1));
+    } });
+    expect(count).toBe(3);
+    expect(seen).toHaveLength(3);
+    expect(ctx.db.prepare("SELECT count(*) n FROM vector_map WHERE owner_kind='memory'").get()).toEqual({ n: 3 });
+    expect(listActive(ctx.db, "repo").map(row => row.content).sort()).toEqual(notes.sort());
+  });
+
+  it.each(["repo", "global"] as const)("names real credential kinds without exposing their values in %s", scope => {
+    ctx = scope === "repo" ? makeMemDb() : makeGlobalMemDb();
+    const examples = [
+      { value: "ghp_" + "z".repeat(24), kind: /github.*token/i },
+      { value: ["pass", "word"].join("") + "=" + "madeup12".repeat(4), kind: /assignment|password/i },
+      { value: ["-----BEGIN", "PRIVATE KEY-----\nfakefixture\n-----END", "PRIVATE KEY-----"].join(" "), kind: /private.key/i },
+      { value: "npm publish --token " + "madeup12".repeat(4), kind: /cli|token/i },
+    ];
+    for (const { value, kind } of examples) {
+      const result = stageWrite(ctx.db, scope, { category: "insight", content: value, source: "user" });
+      expect(result.status).toBe("rejected");
+      expect(result.reason).toMatch(kind);
+      expect(result.reason).not.toContain(value);
+      expect(result.reason).not.toContain("madeup12");
+    }
+  });
+
+  it("rejects a credential flag nested inside another option", () => {
+    ctx = makeGlobalMemDb();
+    const value = "madeup12".repeat(4);
+    const result = stageWrite(ctx.db, "global", { category: "insight", content: `--option \"--token ${value}\"`, source: "user" });
+    expect(result.status).toBe("rejected");
+    expect(result.reason).toMatch(/token/i);
+    expect(result.reason).not.toContain(value);
+  });
+
+  it("rejects a credential nested inside another quoted field", () => {
+    ctx = makeGlobalMemDb();
+    const value = "madeup12".repeat(4);
+    const content = `message=\"password=${value}\"`;
+    const result = stageWrite(ctx.db, "global", { category: "insight", content, source: "user" });
+    expect(result.status).toBe("rejected");
+    expect(result.reason).toMatch(/password/i);
+    expect(result.reason).not.toContain(value);
+  });
+
+  it("rejects a quoted literal even when it ends in parentheses", () => {
+    ctx = makeGlobalMemDb();
+    const value = "fictional-value()";
+    const result = stageWrite(ctx.db, "global", { category: "insight", content: `password="${value}"`, source: "user" });
+    expect(result.status).toBe("rejected");
+    expect(result.reason).toMatch(/password/i);
+    expect(result.reason).not.toContain(value);
+  });
+
+  it("rejects inline literal credentials without disclosing them", () => {
+    ctx = makeGlobalMemDb();
+    const value = "madeup12".repeat(4);
+    const result = stageWrite(ctx.db, "global", { category: "insight", content: `Example password: ${value}`, source: "user" });
+    expect(result.status).toBe("rejected");
+    expect(result.reason).toMatch(/password/i);
+    expect(result.reason).not.toContain(value);
+  });
+
+  it("rejects a known token after a prose label without exposing it", () => {
+    ctx = makeGlobalMemDb();
+    const value = "ghp_" + "z".repeat(24);
+    const result = stageWrite(ctx.db, "global", { category: "insight", content: `Document token: ${value}`, source: "user" });
+    expect(result.status).toBe("rejected");
+    expect(result.reason).toMatch(/github.*token/i);
+    expect(result.reason).not.toContain(value);
+  });
+
   it("lists global staged rows without a repo-only session_id column", () => {
     ctx = makeGlobalMemDb();
     ctx.db.prepare("INSERT INTO global_memory (uuid, category, content, scope, status, source, created_at) VALUES ('pending-global', 'insight', 'global proposal', 'global', 'staged', 'auto', 1)").run();

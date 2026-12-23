@@ -59,6 +59,11 @@ describe("documented tool arguments", () => {
     }
     expect(checked).toBeGreaterThan(0);
   });
+  it("tells callers that meaning matches can change repo recall ordering", () => {
+    const description = SPIDER_PARAMETERS.properties.query.description;
+    expect(description).toMatch(/meaning.*reorder/i);
+    expect(description).not.toMatch(/ranks all-word matches first/i);
+  });
   it("covers each action in the registered schema", () => {
     expect(Object.keys(examples).sort()).toEqual([...SPIDER_PARAMETERS.properties.action.enum].sort());
   });

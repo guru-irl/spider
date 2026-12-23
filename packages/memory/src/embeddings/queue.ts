@@ -1,4 +1,4 @@
-import { scrubSecrets, SCRUB_OMITTED, type Db } from "@spider/db-core";
+import { scrubSecrets, type Db } from "@spider/db-core";
 import { upsertVector, repairMissingVectors, repairStaleVectors, invalidOwnerSql, hasEmbeddingTable, hasEmbeddingWork, type OwnerKind } from "./vectors";
 import { EMBED_DIM, type Embedder } from "./embedder";
 import { abortableEmbeddingTask, markEmbedDrainAttempt, markEmbedDrained, recordEmbedDrainError } from "./drain-state";
@@ -8,7 +8,7 @@ import { isEmbeddingWorkerUnavailable } from "./worker";
 const isolateTransportRetries = new Set<string>();
 const enqueued = new Set<(dbPath: string) => void>();
 export function onEmbedEnqueued(listener: (dbPath: string) => void): () => void { enqueued.add(listener); return () => enqueued.delete(listener); }
-function safeEmbeddingText(text: string): boolean {
+export function safeEmbeddingText(text: string): boolean {
   try { return scrubSecrets(text).text === text; } catch { return false; }
 }
 
@@ -20,6 +20,7 @@ export function enqueueEmbed(db: Db, ownerKind: OwnerKind, ownerId: string, text
 }
 
 interface EmbedQueueRow { id: number; owner_kind: OwnerKind; owner_id: string; text: string; enqueued_at: number }
+type InspectedQueueRow = EmbedQueueRow & { embeddingText: string };
 export function isEmbeddingBusy(error: unknown): boolean { return /^SQLITE_BUSY/.test(String((error as { code?: string })?.code)); }
 function validate(vectors: Float32Array[], count: number): void {
   if (!Array.isArray(vectors) || vectors.length !== count) throw new Error("invalid embedding output count");
@@ -52,17 +53,21 @@ export async function drainEmbedQueue(db: Db, embedder: Embedder | null, batch =
       WHERE COALESCE(tries, 0) < 5 AND NOT (${invalidOwnerSql(db, "q")})
       ORDER BY COALESCE(tries, 0), enqueued_at, id LIMIT ?`).all(batch) as EmbedQueueRow[];
     if (!selected.length || opts?.signal?.aborted) return 0;
-    const checked = selected.map(row => ({ row, safe: safeEmbeddingText(row.text) }));
+    const checked = selected.map(row => {
+      try { return { row, embeddingText: scrubSecrets(row.text).text }; }
+      catch { return { row, embeddingText: undefined }; }
+    });
     const rows = db.raw.transaction(() => {
       const attempt = db.prepare(`UPDATE embed_queue AS q SET tries = COALESCE(tries, 0) + 1
         WHERE id = ? AND owner_kind = ? AND owner_id = ? AND text = ? AND enqueued_at = ? AND COALESCE(tries, 0) < 5 AND NOT (${invalidOwnerSql(db, "q")})`);
-      const fail = db.prepare(`UPDATE embed_queue SET text = ?, tries = 5
+      const skip = db.prepare(`UPDATE embed_queue SET tries = 5
         WHERE id = ? AND owner_kind = ? AND owner_id = ? AND text = ? AND enqueued_at = ? AND COALESCE(tries, 0) < 5`);
-      const admitted: EmbedQueueRow[] = [];
-      for (const { row, safe } of checked) {
+      const admitted: InspectedQueueRow[] = [];
+      for (const { row, embeddingText } of checked) {
         const identity = [row.id, row.owner_kind, row.owner_id, row.text, row.enqueued_at] as const;
-        if (safe) { if (attempt.run(...identity).changes) admitted.push(row); }
-        else fail.run(SCRUB_OMITTED, ...identity);
+        if (embeddingText !== undefined) {
+          if (attempt.run(...identity).changes) admitted.push({ ...row, embeddingText });
+        } else skip.run(...identity);
       }
       return admitted;
     }).immediate();
@@ -74,7 +79,7 @@ export async function drainEmbedQueue(db: Db, embedder: Embedder | null, batch =
     }).immediate();
     const results: Array<{ row: EmbedQueueRow; vector: Float32Array }> = [];
     try {
-      const vectors = await abortableEmbeddingTask(embedder.embed(rows.map(r => r.text)), opts?.signal);
+      const vectors = await abortableEmbeddingTask(embedder.embed(rows.map(r => r.embeddingText)), opts?.signal);
       validate(vectors, rows.length);
       rows.forEach((row, i) => results.push({ row, vector: vectors[i] }));
       isolateTransportRetries.delete(db.raw.name);
@@ -92,7 +97,7 @@ export async function drainEmbedQueue(db: Db, embedder: Embedder | null, batch =
       else for (const [index, row] of rows.entries()) {
         if (opts?.signal?.aborted) { refund(rows); return 0; }
         try {
-          const vectors = await abortableEmbeddingTask(embedder.embed([row.text]), opts?.signal);
+          const vectors = await abortableEmbeddingTask(embedder.embed([row.embeddingText]), opts?.signal);
           validate(vectors, 1); results.push({ row, vector: vectors[0] });
           isolateTransportRetries.delete(db.raw.name);
         } catch (itemError) {

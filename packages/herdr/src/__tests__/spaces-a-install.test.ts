@@ -133,7 +133,8 @@ test('refuses a symlinked navigation source before writing files', async () => {
 test('rejects a relative path in generated picker props', async () => {
   const f = await pickerFixture(), directory = join(f.h.directories.app, 'mods/spider-picker');
   const props = { ...f.context.modProps[0].props, modId: 'spider-picker', configPath: 'relative.json' };
-  const context = { ...f.context, modProps: [...f.context.modProps, { directory, props }] };
+  const others = f.context.modProps.filter(copy => copy.props.modId !== 'spider-picker');
+  const context = { ...f.context, modProps: [...others, { directory, props }] };
   await expect(f.parts.stageLook(f.request, context, 'export')).rejects.toMatchObject({ code: 'invalid-mod-path' });
   expect(await exists(join(directory, 'config.json'))).toBe(false);
 });

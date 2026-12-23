@@ -295,7 +295,7 @@ type SpiderParameters = Readonly<{
     on: Parameter<"string", "Destination machine name for exec, exec_file and batch. Remote execution never falls back to local execution.">;
     scope: Choice<readonly ["global", "repo", "worktree", "project"], "config set/unset: global writes global config; repo or omitted writes worktree-local config; other scopes reject. Memory defaults to repo. \"Is this true in every repo?\" → **global**; otherwise → **repo**. Worktree/project memory is removed; use repo.">;
     cwd: Parameter<"string", "Working-directory override. For run it selects child cwd and project model defaults; the run stays in this session's database (or /bind target), so kill/message need no cwd. Other actions use the override's project database.">;
-    query: Parameter<"string", "Search matches any sanitized term. Repo recall ranks all-word matches first (AND), then any-word matches (OR); FTS operators are ignored, and common words are removed unless all are common. Global recall matches the whole query as a substring.">;
+    query: Parameter<"string", "Search matches any sanitized term. Repo recall's word list puts all-word matches before any-word matches; meaning matches can reorder results when the model is ready. FTS operators are ignored, and common words are removed unless all are common. Global recall matches the whole query as a substring.">;
     category: Parameter<"string", "Memory category (remember) or filter (recall); optional skill category for action='skill' op=add.">;
     limit: Parameter<"number", "Max results for search/recall or Ledger. Ledger and scoped search default to 5, capped at 20 per page.">;
     kinds: Readonly<{ type: "array"; items: Readonly<{ type: "string"; enum: readonly ["memory", "content", "session", "ledger", "status", "run", "conversation"] }>; description: "search: filter kinds; run is session-scoped; conversation searches earlier messages in this repository." }>;
@@ -477,7 +477,7 @@ export const SPIDER_PARAMETERS: SpiderParameters = {
     cwd: { type: "string", description: "Working-directory override. For run it selects child cwd and project model defaults; the run stays in this session's database (or /bind target), so kill/message need no cwd. Other actions use the override's project database." },
     ...ledgerProperties,
     // search / recall
-    query: { type: "string", description: "Search matches any sanitized term. Repo recall ranks all-word matches first (AND), then any-word matches (OR); FTS operators are ignored, and common words are removed unless all are common. Global recall matches the whole query as a substring." },
+    query: { type: "string", description: "Search matches any sanitized term. Repo recall's word list puts all-word matches before any-word matches; meaning matches can reorder results when the model is ready. FTS operators are ignored, and common words are removed unless all are common. Global recall matches the whole query as a substring." },
     category: { type: "string", description: "Memory category (remember) or filter (recall); optional skill category for action='skill' op=add." },
     limit: { type: "number", description: "Max results for search/recall or Ledger. Ledger and scoped search default to 5, capped at 20 per page." },
     kinds: { type: "array", items: { type: "string", enum: ["memory", "content", "session", "ledger", "status", "run", "conversation"] }, description: "search: filter kinds; run is session-scoped; conversation searches earlier messages in this repository." },
@@ -891,6 +891,7 @@ async function handleControl(args: SpiderArgs, ctx?: DoctorActionCtx, doctorSnap
       return { details: result };
     }
     default:
+      if (command === "insights") return { error: "control insights was removed; use control stats for current counts." };
       return { error: `control command '${command}' is not yet implemented (Phase 0)` };
   }
 }

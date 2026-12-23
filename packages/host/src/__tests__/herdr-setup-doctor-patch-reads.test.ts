@@ -21,7 +21,7 @@ vi.mock('node:child_process', async importOriginal => {
 afterEach(async () => { tracker.active = false; tracker.paths.length = 0; for (const close of cleanup.splice(0).reverse()) await close(); vi.restoreAllMocks(); });
 
 test('doctor reads each installed clone body once when verifying patch versions', async () => {
-  const f = await releaseFixture('0.1.16');
+  const f = await releaseFixture('0.1.21');
   await setupHerdr(f.request, f.parts);
   const doctor = await f.ports.doctorParts(f.request);
   tracker.paths.length = 0; tracker.active = true;

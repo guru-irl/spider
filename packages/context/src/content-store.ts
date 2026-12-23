@@ -39,14 +39,14 @@ export function readContentFile(path: string): Buffer {
   try {
     const st = fstatSync(fd);
     if (!st.isFile()) throw new Error("Content source is not a regular file");
-    if (st.size > MAX_SCRUB_BYTES) throw new RangeError("Content exceeds 4 MiB");
+    if (st.size > MAX_SCRUB_BYTES) throw new RangeError("Content exceeds 4 MiB; split it into smaller files.");
     let buffer = Buffer.allocUnsafe(Math.min(st.size + 1, MAX_SCRUB_BYTES + 1));
     let size = 0;
     while (true) {
       const n = readSync(fd, buffer, size, buffer.length - size, null);
       if (!n) break;
       size += n;
-      if (size > MAX_SCRUB_BYTES) throw new RangeError("Content exceeds 4 MiB");
+      if (size > MAX_SCRUB_BYTES) throw new RangeError("Content exceeds 4 MiB; split it into smaller files.");
       if (size === buffer.length) {
         const grown = Buffer.allocUnsafe(MAX_SCRUB_BYTES + 1);
         buffer.copy(grown);
@@ -74,9 +74,10 @@ export class ContentStore {
 
     const source = opts.source ?? opts.path ?? "untitled";
     for (const identity of [source, opts.path]) {
-      if (identity !== undefined && scrubSecrets(identity).text !== identity) throw new Error("Unsafe content identity");
+      if (identity !== undefined && scrubSecrets(identity).text !== identity) throw new Error("Content name or path contains a credential; remove it and try again.");
     }
     const original = hasContent ? opts.content! : readContentFile(opts.path!);
+    if (Buffer.byteLength(original) > MAX_SCRUB_BYTES) throw new RangeError("Content exceeds 4 MiB; split it into smaller files.");
     const text = scrubSecrets(typeof original === "string" ? original : original.toString("utf8")).text;
     const hash = createHash("sha256").update(original).digest("hex");
     const chunks = chunkMarkdown(text);

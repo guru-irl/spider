@@ -1,9 +1,9 @@
-import { sanitizeQuery, type Db } from "@spider/db-core";
+import { sanitizeQuery, scrubSecrets, type Db } from "@spider/db-core";
 import { randomUUID } from "node:crypto";
 import type { MemoryCategory, MemoryScope, MemoryStatus, MemoryRecord, AddMemoryInput } from "./types";
 import { assertWithinCap, DEFAULT_MEMORY_CHAR_CAP, memoryCharLength } from "./overflow";
 import { mapRow, tableFor } from "./internal";
-import { enqueueEmbed } from "./embeddings/queue";
+import { enqueueEmbed, safeEmbeddingText } from "./embeddings/queue";
 import { deleteOwnerVectors } from "./embeddings/vectors";
 import { memoryCredentialsThreat } from "./scanner";
 
@@ -67,7 +67,10 @@ function insertMemory(db: Db, scope: MemoryScope, input: AddMemoryInput, cap: nu
       };
     })();
 
-    if (status === "active" || status === "staged") enqueueEmbed(db, "memory", uuid, input.content);
+    if (status === "active" || status === "staged") {
+      const text = scrubSecrets(input.content).text;
+      if (safeEmbeddingText(text)) enqueueEmbed(db, "memory", uuid, text);
+    }
 
     return insertRecord;
   } else {

@@ -111,7 +111,7 @@ describe("host mounts the organism manual action surface", () => {
     expect(pi._commands).not.toHaveProperty("insights");
     const control = getAction("control");
     const result = await control!({ action: "control", command: "insights" } as never, ctx) as { error?: string };
-    expect(result.error).toContain("not yet implemented");
+    expect(result.error).toMatch(/insights.*removed/i);
   });
   it("routes the `skill` action (list → array details; distill → /learn prompt)", async () => {
     const { ctx } = setup("skill");

@@ -88,7 +88,7 @@ test('owns native sound with app selection while preserving custom sounds and st
   const original = { zoom: 1.25, theme: 'stock', layout: 'main', sounds: { enabled: true, done: 'custom-done.mp3', blocked: 'custom-blocked.mp3' } };
   await writeFile(settingsPath, JSON.stringify(original));
   const stock = join(f.h.directories.app, 'mods/toast'); await mkdir(stock, { recursive: true });
-  await cp(resolve('packages/herdr/src/__tests__/fixtures/herdr-0.1.13/mods/toast/main.js'), join(stock, 'main.js'));
+  await cp(resolve('packages/herdr/src/__tests__/fixtures/herdr-0.1.21/mods/toast/main.js'), join(stock, 'main.js'));
   const stockBefore = await readFile(join(stock, 'main.js'));
   await setupHerdr(f.request, f.parts);
   expect(JSON.parse(await readFile(settingsPath, 'utf8'))).toMatchObject({ theme: 'spider-glass', layout: 'main', sounds: { ...original.sounds, enabled: false } });

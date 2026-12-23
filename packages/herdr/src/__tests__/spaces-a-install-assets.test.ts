@@ -52,7 +52,7 @@ test('installs the pickers with resolvable imports and checks their files in doc
 }, 90_000);
 
 test('doctor verifies native key commands or reports that inspection is unavailable', async () => {
-  const f = await releaseFixture('0.1.13'), keysPath = join(f.h.directories.app, 'keys.json');
+  const f = await releaseFixture('0.1.21'), keysPath = join(f.h.directories.app, 'keys.json');
   const native = JSON.parse(await readFile(keysPath, 'utf8')) as Record<string, Record<string, unknown>>;
   const desired = JSON.parse(await readFile(join(f.root, 'packages/herdr/assets/keys.json'), 'utf8')) as Record<string, Record<string, unknown>>;
   for (const [section, bindings] of Object.entries(desired)) native[section] = { ...native[section], ...bindings };
@@ -96,8 +96,6 @@ test('all installed shipped mod JavaScript imports resolve inside their own mod'
 }, 60_000);
 
 test.each([
-  ['0.1.16', 'toast/main.js'],
-  ['0.1.18', 'toast/main.js'],
   ['0.1.21', 'toast/main.js'],
 ] as const)('%s stages every applicable mod asset with in-root imports', async (version, toast) => {
   const f = await releaseFixture(version), app = f.h.directories.app, assets = join(f.root, 'packages/herdr/assets');

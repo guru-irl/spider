@@ -13,11 +13,11 @@ vi.mock('node:child_process', async importOriginal => {
 });
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); vi.restoreAllMocks(); });
 
-test.each(['0.1.13', '0.1.16'] as const)('%s production setup wires arrival sounds and selects the supported toast', async version => {
-  const f = await releaseFixture(version);
+test('production setup wires arrival sounds and the toast, and doctor notices a changed file', async () => {
+  const f = await releaseFixture('0.1.21');
   try { await setupHerdr(f.request, f.parts); } catch (error: any) { throw new Error(JSON.stringify(error.details ?? error.message)); }
   const layout = JSON.parse(await readFile(join(f.h.directories.app, 'layouts/Spider.json'), 'utf8'));
-  expect(layout.toast).toBe(version === '0.1.16' ? 'spider-toast' : undefined);
+  expect(layout.toast).toBe('spider-toast');
   const agents = await readFile(join(f.h.directories.app, 'mods/spider-agents/main.js'), 'utf8');
   expect(agents).toContain('spider-look:a-notification-arrival');
   const sound = await readFile(join(f.h.directories.app, 'mods/spider-agents/sound.js'), 'utf8');
@@ -28,8 +28,8 @@ test.each(['0.1.13', '0.1.16'] as const)('%s production setup wires arrival soun
   const agentsPath = join(f.h.directories.app, 'mods/spider-agents/main.js');
   await writeFile(agentsPath, agents.replace('spider-look:a-notification-arrival', 'spider-look:changed'));
   const patchReport = await (await f.ports.doctorParts(f.request)).inspect('patch-version', f.request);
-  expect(patchReport.failures).toContainEqual(expect.objectContaining({ code: 'patch-marker-mismatch' }));
-});
+  expect(patchReport.failures).toContainEqual(expect.objectContaining({ code: 'patch-marker-mismatch', message: expect.stringContaining(agentsPath) }));
+}, 120000);
 
 test('setup forwards an explicit sound opt-out to Agents and the panel', async () => {
   const f = await fixture(); f.request.config.notifications = { sound: false };
@@ -41,4 +41,4 @@ test('setup forwards an explicit sound opt-out to Agents and the panel', async (
   expect(contents.find(item => item.mod === 'spider-agents')?.props.notifications).toEqual({ sound: false });
   expect(contents.find(item => item.mod === 'spider-panel')?.props.notifications).toEqual({ sound: false });
   expect((await (await f.ports.doctorParts(f.request)).inspect('layout-theme', f.request)).failures).toEqual([]);
-});
+}, 120000);

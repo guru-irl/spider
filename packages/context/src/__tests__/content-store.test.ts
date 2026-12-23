@@ -52,16 +52,29 @@ describe("ContentStore", () => {
       fts: db.prepare("SELECT rowid, * FROM content_fts").all(),
       queue: db.prepare("SELECT * FROM embed_queue").all(),
     });
-    expect(() => store.indexContent({ content: "new", source: secret })).toThrow();
-    expect(() => store.indexContent({ content: "new", source: "doc", path: secret })).toThrow();
-    expect(() => store.indexContent({ content: "x".repeat(MAX_SCRUB_BYTES + 1), source: "doc" })).toThrow();
-    const incomplete = JSON.stringify({ accessToken: ["x".repeat(5000)] });
-    expect(() => store.indexContent({ content: incomplete, source: "doc" })).toThrow(/inspect/i);
+    expect(() => store.indexContent({ content: "new", source: secret })).toThrow(/name.*credential/i);
+    expect(() => store.indexContent({ content: "new", source: "doc", path: secret })).toThrow(/path.*credential/i);
+    expect(() => store.indexContent({ content: "x".repeat(MAX_SCRUB_BYTES + 1), source: "doc" })).toThrow(/split/i);
     expect(JSON.stringify({
       rows: db.prepare("SELECT * FROM content").all(),
       fts: db.prepare("SELECT rowid, * FROM content_fts").all(),
       queue: db.prepare("SELECT * FROM embed_queue").all(),
     })).toBe(before);
+  });
+
+  it("cleans a large nested credential before storage, word indexing, or queueing", () => {
+    const { db, cleanup } = makeContentDb();
+    cleanups.push(cleanup);
+    const value = "x".repeat(5000);
+    const store = new ContentStore(db);
+    store.indexContent({ content: JSON.stringify({ accessToken: [value] }), source: "doc" });
+    const stored = JSON.stringify({
+      content: db.prepare("SELECT chunk FROM content").all(),
+      words: db.prepare("SELECT chunk FROM content_fts").all(),
+      queue: db.prepare("SELECT text FROM embed_queue").all(),
+    });
+    expect(stored).not.toContain(value.slice(0, 100));
+    expect(stored).toContain("[REDACTED:");
   });
 
   it("rolls back replacement when queue insertion fails", () => {
@@ -99,7 +112,7 @@ describe("ContentStore", () => {
     expect((db.prepare("SELECT hash FROM content WHERE source = 'bytes'").get() as any).hash)
       .toBe(createHash("sha256").update(bytes).digest("hex"));
     writeFileSync(file, Buffer.alloc(MAX_SCRUB_BYTES + 1, 0x61));
-    expect(() => store.indexContent({ path: file, source: "bytes" })).toThrow();
+    expect(() => store.indexContent({ path: file, source: "bytes" })).toThrow(/split/i);
     expect((db.prepare("SELECT hash FROM content WHERE source = 'bytes'").get() as any).hash)
       .toBe(createHash("sha256").update(bytes).digest("hex"));
   });

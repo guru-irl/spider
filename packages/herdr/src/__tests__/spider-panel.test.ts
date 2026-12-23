@@ -141,8 +141,8 @@ describe('Spider panel', () => {
       initView(panel,cx);await tasks[0];samples.push(reads);
       api.exec=async()=>{reads++;active++;maxActive=Math.max(maxActive,active);await new Promise(resolve=>release=resolve);active--;return {code:0,stdout:JSON.stringify({feeds:files,errors:[]}),stderr:''};};
       const loading=panel.reload(cx);await Promise.resolve();samples.push(reads);
-      const overlapping=[panel.reload(cx),panel.reload(cx),panel.reload(cx)];now+=1001;timers[0].f(cx);await Promise.resolve();samples.push(reads);
-      release();await Promise.all([loading,...overlapping]);
+      const queued=Promise.all([panel.reload(cx),panel.reload(cx),panel.reload(cx)]);now+=1001;timers[0].f(cx);await Promise.resolve();samples.push(reads);
+      release();await loading;await queued;
       api.exec=async()=>{reads++;active++;maxActive=Math.max(maxActive,active);active--;return {code:0,stdout:JSON.stringify({feeds:files,errors:[]}),stderr:''};};
       timers[0].f(cx);await drain();samples.push(reads);now+=2000;timers[0].f(cx);await drain();samples.push(reads);
       console.log(JSON.stringify({reads:samples,maxActive}));`);
@@ -240,6 +240,7 @@ describe('Spider panel', () => {
     const output=await scene<{commands: unknown[]; stalePresent: boolean; staleClickable: boolean}>(`const f=JSON.parse(files[0]);f.updatedAt=Date.now();files[0]=JSON.stringify(f);initView(panel,cx);await tasks[0];
       const tree=panel.render(cx);const focus=byId(tree,'focus-fixture');focus.events.on_click({},cx);
       f.updatedAt=1;files[0]=JSON.stringify(f);await panel.reload(cx);const stale=byId(panel.render(cx),'focus-fixture');
+      stale?.events?.on_click?.({},cx);
       console.log(JSON.stringify({commands,stalePresent:!!stale,staleClickable:typeof stale?.events?.on_click==='function'}));`);
     expect(output.commands).toEqual([{name:'pane.focus',args:{terminal:'fixture'}}]);
     expect(output.stalePresent).toBe(true); expect(output.staleClickable).toBe(false);

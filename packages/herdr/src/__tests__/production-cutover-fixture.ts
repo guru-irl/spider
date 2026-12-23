@@ -38,7 +38,7 @@ export async function recordSelectedOwner(globalRoot: string, sessionFile: strin
 }
 
 export function cutoverAppScript(node: string, cli: string, layout: string): string {
-  return `#!/bin/sh\ncase "$1" in\n  --version) printf '%s\\n' 'herdr-app 0.1.12' ;;\n  ls) exec /bin/cat ${shellQuote(layout)} ;;\n  *) exec ${shellQuote(node)} ${shellQuote(cli)} app "$@" ;;\nesac\n`;
+  return `#!/bin/sh\ncase "$1" in\n  --version) printf '%s\\n' 'herdr-app 0.1.21' ;;\n  ls) exec /bin/cat ${shellQuote(layout)} ;;\n  *) exec ${shellQuote(node)} ${shellQuote(cli)} app "$@" ;;\nesac\n`;
 }
 // Each test file builds once, but every case gets its own runtime files and core.
 let fixturePrograms: Promise<string> | undefined;
@@ -127,7 +127,7 @@ if(a[0]==='terminal-shell') {
   while(!(await settings()).exit)await delay(25);
   clearInterval(timer); await registration.dispose(); await hc.dispose();
 } else if(a[0]==='app') {
-  if(a[1]==='--version'){console.log('herdr-app 0.1.12');process.exit(0);}
+  if(a[1]==='--version'){console.log('herdr-app 0.1.21');process.exit(0);}
   const docPath=join(fixtureRoot,'layout.json'), doc=JSON.parse(await readFile(docPath,'utf8'));
   const command=a[2], flag=k=>a[a.indexOf('--'+k)+1];
   if(a[1]==='ls'){console.log(JSON.stringify(doc));process.exit(0);}

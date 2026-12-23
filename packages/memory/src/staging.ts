@@ -2,7 +2,7 @@ import type { Db } from "@spider/db-core";
 import { compareHlc } from "@spider/db-core/roam/hlc";
 import type { Hlc } from "@spider/db-core/roam/types";
 import type { MemoryScope, MemoryRecord, AddMemoryInput } from "./types";
-import { memoryCredentialsThreat, memoryFieldsThreat } from "./scanner";
+import { MemoryCredentialError, memoryCredentialsThreat, memoryFieldsThreat } from "./scanner";
 import { assertWithinCap, DEFAULT_MEMORY_CHAR_CAP, memoryCharLength } from "./overflow";
 import { addMemory, setStatus, isDuplicate, getMemory, removeMemory } from "./store";
 import { tableFor, mapRow } from "./internal";
@@ -148,7 +148,7 @@ export function approvePending(db: Db, scope: MemoryScope, uuid: string, request
       if (origin !== "local") throw new PeerMemoryApprovalError(origin);
     }
     const threat = memoryCredentialsThreat([rec.content, rec.link, rec.justification, rec.evidence]);
-    if (threat) throw Error(threat);
+    if (threat) throw new MemoryCredentialError(threat);
     // Re-run cap check; MemoryOverflowError propagates ("curate then retry").
     assertWithinCap(db, scope, memoryCharLength(rec.content), DEFAULT_MEMORY_CHAR_CAP, uuid);
     setStatus(db, scope, uuid, "active");

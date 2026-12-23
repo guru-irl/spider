@@ -11,6 +11,9 @@ import { withMoveLock } from "./move";
 import { isRevoked, revokeMachine } from "./revocation";
 import { inspectRestoredSession, verifyFrozenSession } from "./session-file";
 
+export function destroyedMachineWarning(machineId: MachineId): string {
+  return `Confirm that UUID ${machineId} is destroyed by typing destroyed ${machineId}. If it is still alive, two copies can run until reconnection. Conversation after the last mirror and unsent workspace edits will be lost.`;
+}
 const json = (value: unknown): JsonObject => JSON.parse(JSON.stringify(value)) as JsonObject;
 const same = (a: Home | null | "unknown", b: Home): boolean => !!a && a !== "unknown" && a.sessionId === b.sessionId && a.machineId === b.machineId && a.epoch === b.epoch && a.moveId === b.moveId;
 const operationId = (machine: MachineId) => `forget-machine-${machine}`;

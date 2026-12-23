@@ -31,6 +31,10 @@ it("forget requires typed destroyed-machine confirmation", async () => {
     expect(sessionHome(f.global.db, "session-a")).toEqual(f.oldHome);
     expect(f.events).toEqual([]);
   }
+  expect(forget.destroyedMachineWarning(BOX)).toContain(BOX);
+  expect(forget.destroyedMachineWarning(BOX)).toContain("two copies");
+  expect(forget.destroyedMachineWarning(BOX)).toContain("last mirror");
+  expect(forget.destroyedMachineWarning(BOX)).toContain("workspace edits");
 }, 5000);
 
 it("revocation survives hub restart and refuses sync forever", async () => {

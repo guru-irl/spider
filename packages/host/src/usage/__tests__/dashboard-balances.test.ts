@@ -54,6 +54,21 @@ it("uses pi's combined estimate when an older account has no reading this month"
   expect(data.pace).toMatchObject({ used: 12, usedSource: "pi", counterAvailable: false });
 });
 
+it("marks the total incomplete until every enrolled machine has delivered", () => {
+  const f = createDashboardFixture(false); closers.push(f.close);
+  const now = M + 3 * D;
+  for (const [accountLogin, creditsUsed] of [["synthetic-a", 10], ["synthetic-b", 20]] as const)
+    f.ledger.insertCounter({ ts: now - 1000, accountLogin, creditsUsed, resetDate: "2026-11-01", raw: {} });
+  let sharing = false;
+  const reader = openDashboardReader(f.file, { instanceId: "fixture", serverBuild: "fixture", now: () => now, calibrationMode: () => "off",
+    accountPolicy: () => ({ agents: sharing ? [{ peer: "missing.invalid", source: "synthetic-source", generation: "synthetic-generation" }] : [], aliases: new Map() }) })!;
+  closers.push(() => reader.close());
+  const balances = () => reader.snapshot(ctx => (OVERVIEW_V4_ROUTES[0]!.handle(ctx, new URLSearchParams()) as OverviewDataV4).balances);
+  expect(balances()).toMatchObject({ total: 30, complete: true });
+  sharing = true;
+  expect(balances()).toMatchObject({ total: 30, complete: false });
+});
+
 it("marks the total incomplete when the account directory reaches its display limit", () => {
   const f = createDashboardFixture(false); closers.push(f.close);
   const now = M + 15 * D;

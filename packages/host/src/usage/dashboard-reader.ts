@@ -130,6 +130,7 @@ export function openDashboardReader(file: string, options: ReaderOptions): Dashb
               !!resolved.sources.accountKey(binding.latest.accountLogin ?? null);
             const until = peers.length ? image?.coveredUntil ?? null : undefined;
             const ctx: DashboardQueryContext = { db, instanceId, ...resolved, now: () => now, rates, collectionThrough: until,
+              accountBalancesComplete: () => resolved.accountBalancesComplete() && (!peers.length || !!image?.ready && image.complete),
               singleLocal: single, calibration: single || selectedLegacy ? calibration : publishedOnly, calibrationMode,
               monthlyBudget: single ? options.monthlyBudget : resolved.scope.kind === "account" && options.monthlyBudget ? () => {
                 const binding = terminalBinding(db, now);

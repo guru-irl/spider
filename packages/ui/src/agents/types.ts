@@ -26,12 +26,8 @@ export interface AgentSnapshot {
   runId: string; parentRunId?: string; name: string; agent: string; role?: string;
   status: AgentStatus; phase?: string; model?: string; thinking?: string; task?: string;
   startedAt?: number; endedAt?: number;
-  // isError is undefined for non-tool activity, false for successful tool results.
-  activity?: string; activityTool?: string; activityIsError?: boolean;
-  stepCount: number; tokenCount: number; cost?: number; usageCosts?: RunUsageCosts; costText?: string; compactionCount?: number; recentActivity: string[]; recentActivityErrors?: (boolean | undefined)[];
+  stepCount: number; tokenCount: number; cost?: number; usageCosts?: RunUsageCosts; costText?: string; compactionCount?: number;
 }
-
-export interface HandoffEdge { from: string; to: string; phase?: string; ts: number; }
 
 export interface RunSource {
   listActive(): RunRow[];
@@ -75,9 +71,6 @@ export function renderRoleLabel(theme: ThemeAdapter, role: string, text: string 
 export function agentGlyph(theme: ThemeAdapter): string {
   return icon(theme.iconStyle, "agent");
 }
-
-export interface LineChange { index: number; line: string; }
-export interface LineDiff { changed: LineChange[]; removedFrom?: number; lengthChanged: boolean; }
 
 export const STATUS_GLYPH: Record<AgentStatus, string> = {
   queued: icon("text", "queued"), running: icon("text", "active"), paused: icon("text", "paused"), waiting: icon("text", "question"), done: icon("text", "success"), failed: icon("text", "failure"), cancelled: icon("text", "warning"),

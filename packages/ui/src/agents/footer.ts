@@ -1,7 +1,6 @@
 import { truncateToWidth, visibleWidth, type TuiMouseEvent, type TuiMouseEventResult } from "@earendil-works/pi-tui";
 import { DecisionLinks, type DockLink } from "../decisions/links.js";
 import type { Component } from "../component";
-import { diffLines, hasChanges } from "./diff";
 import { agentGlyph, isAgentActive, renderAgentStatus, renderRoleAccent, renderRoleLabel } from "./types";
 import type { AgentSnapshot, ThemeAdapter } from "./types";
 import type { AgentStore } from "./store";
@@ -98,8 +97,6 @@ type FooterOptions = {
 export class AgentFooter implements Component {
   private readonly now: () => number;
   private readonly links: DecisionLinks;
-  private cachedWidth?: number;
-  private cachedLines: string[] = [];
   private linkRow = 0;
   private agentStart = 0;
   private agentEnd = 0;
@@ -127,7 +124,7 @@ export class AgentFooter implements Component {
     return;
   }
 
-  private build(width: number): string[] {
+  render(width: number): string[] {
     this.linkRow = 0;
     this.agentStart = this.agentEnd = 0;
     const agents = this.opts.showAgents === false ? [] : this.store.snapshot().filter(agent => isAgentActive(agent.status));
@@ -163,23 +160,7 @@ export class AgentFooter implements Component {
     return [left, " ".repeat(link.x) + link.text];
   }
 
-  hasVisibleChange(width: number): boolean {
-    const next = this.build(width);
-    const changed = this.cachedWidth !== width || hasChanges(diffLines(this.cachedLines, next));
-    this.cachedLines = next;
-    this.cachedWidth = width;
-    return changed;
-  }
-
-  render(width: number): string[] {
-    this.cachedLines = this.build(width);
-    this.cachedWidth = width;
-    return this.cachedLines;
-  }
-
   invalidate(): void {
-    this.cachedWidth = undefined;
-    this.cachedLines = [];
     this.agentStart = this.agentEnd = 0;
     this.pressed = false;
     this.links.invalidate();

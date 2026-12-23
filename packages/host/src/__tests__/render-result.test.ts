@@ -630,6 +630,8 @@ describe("exec: command shown on the call, output on the result", () => {
       false,
     );
     expect(out).not.toContain("×");
+    expect(out).not.toContain("✓");
+    expect(out).not.toMatch(/exit 0\b/);
     expect(out).toMatch(/unknown/i);
   });
 

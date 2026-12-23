@@ -63,7 +63,6 @@ import { registerUsageDashboardCommand } from "./usage/dashboard-command.js";
 import { backgroundWarning, registerWarningsCommand } from "./warnings/index.js";
 import { RETIRED_NOTIFY, dispatch, registerAction as registerGlobalAction, clearActions, type ActionHandler, type ActionCtx, type SpiderArgs } from "./dispatch";
 import { registerSlashCommands } from "./slash";
-import { removeLegacyTools } from "./legacy-removal";
 import { openApprovalSnapshot } from './herdr/memory-review';
 import { listPendingWithOrigin, memoryOriginLabels } from './pending-memory';
 import { registerHooks } from "./hooks";
@@ -1708,12 +1707,6 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
     },
   };
   pi.registerTool(spiderTool);
-
-  try {
-    removeLegacyTools(pi as any);
-  } catch {
-    /* best-effort cutover; never break load */
-  }
 
   pi.registerMessageRenderer?.("spider.job_done", withClickExpansion((message, options, theme) =>
     renderJobDone(message, options, theme, iconStyle()),

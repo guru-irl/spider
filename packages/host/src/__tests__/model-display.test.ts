@@ -11,7 +11,7 @@ const resolve = (model: string) => model === "github-copilot/claude-opus-5.5" ? 
 const theme = { fg: (_: string, s: string) => s, bg: (_: string, s: string) => s,
   bold: (s: string) => s, italic: (s: string) => s, glyph: "◇", modelName: resolve } as ThemeAdapter;
 const agent: AgentSnapshot = { runId: "r1", name: "review", agent: "reviewer", role: "reviewer", status: "running",
-  model: "github-copilot/claude-opus-5.5", thinking: "xhigh", stepCount: 2, tokenCount: 0, recentActivity: [] };
+  model: "github-copilot/claude-opus-5.5", thinking: "xhigh", stepCount: 2, tokenCount: 0 };
 const footer: FooterInput = { cwd: "~/src/demo", branch: "main", sessionName: "my session", modelId: "claude-opus-5.5",
   modelName: "Claude Opus 5.5", thinking: "xhigh", context: null, subscription: true,
   totals: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, piCost: 0, aic: 0, unpricedEntries: 0, aggregateEntries: 0, estimated: false, latestCacheHitRate: null },

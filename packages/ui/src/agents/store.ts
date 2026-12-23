@@ -1,9 +1,7 @@
-import type { AgentSnapshot, HandoffEdge, RunEvent, RunRow, RunSource, RunCostFormatter } from "./types";
+import type { AgentSnapshot, RunEvent, RunRow, RunSource, RunCostFormatter } from "./types";
 import { isAgentActive } from "./types";
 
 const RETENTION_MS = 10_000;
-const TAIL_CAP = 20;
-const MAX_HANDOFFS = 64;
 
 export function projectRow(row: RunRow): AgentSnapshot {
   return {
@@ -25,41 +23,13 @@ export function projectRow(row: RunRow): AgentSnapshot {
     usageCosts: row.usageCosts,
     costText: row.costText,
     compactionCount: row.compactionCount,
-    recentActivity: [],
-    recentActivityErrors: [],
   };
-}
-
-export function applyEvent(snap: AgentSnapshot, e: RunEvent): AgentSnapshot {
-  const next = { ...snap, recentActivity: [...snap.recentActivity], recentActivityErrors: snap.recentActivity.map((_, i) => snap.recentActivityErrors?.[i]) };
-  let feedLine: string | undefined;
-  const isError = e.type === "tool_result" ? (e.payload as { isError?: unknown } | undefined)?.isError === true : undefined;
-  if (e.type === "tool_intent") {
-    next.activityTool = e.tool ?? next.activityTool;
-    feedLine = e.summary ?? e.tool;
-    if (feedLine) next.activity = feedLine;
-  } else if ((e.type === "tool_result" || e.type === "log") && e.summary) {
-    feedLine = e.summary;
-    next.activity = e.summary;
-  }
-  // NOTE: status/handoff events deliberately do NOT feed the activity tail. They
-  // carry the run *name* as their summary, which previously flooded recentActivity
-  // (and the footer's activity column) with the agent name repeated over and over.
-  if (feedLine) {
-    next.activityIsError = isError;
-    next.recentActivity.push(feedLine);
-    next.recentActivityErrors.push(isError);
-    if (next.recentActivity.length > TAIL_CAP) { next.recentActivity.shift(); next.recentActivityErrors.shift(); }
-  }
-  return next;
 }
 
 type Listener = () => void;
 
 export class AgentStore {
   private agents = new Map<string, AgentSnapshot>();
-  private pins = new Set<string>();
-  private handoffs: HandoffEdge[] = [];
   private listeners = new Set<Listener>();
   private off?: () => void;
   private now: () => number;
@@ -77,16 +47,8 @@ export class AgentStore {
 
   snapshot(): AgentSnapshot[] {
     this.expireFinished();
-    // Pinned agents float to the top in lists that use snapshot order.
-    const all = [...this.agents.values()];
-    return all.sort((a, b) => (this.pins.has(b.runId) ? 1 : 0) - (this.pins.has(a.runId) ? 1 : 0));
+    return [...this.agents.values()];
   }
-
-  /** Pin state is session-lived (survives grid close/reopen) and exempts a run from
-   *  retention eviction, so a pinned agent stays in the session's lists after it finishes. */
-  togglePin(id: string): boolean { if (this.pins.has(id)) { this.pins.delete(id); this.emit(); return false; } this.pins.add(id); this.emit(); return true; }
-  isPinned(id: string): boolean { return this.pins.has(id); }
-  pinnedIds(): string[] { return [...this.pins]; }
 
   /** Look up one run even if it has been evicted from the live snapshot (reads the row).
    *  The run view can read a finished run after it leaves the table. */
@@ -98,43 +60,16 @@ export class AgentStore {
       ? { ...snap, costText: this.formatRunCost(snap.usageCosts) } : snap;
   }
 
-  edges(): HandoffEdge[] { return this.handoffs; }
-
   hasActive(): boolean {
     for (const agent of this.agents.values()) if (isAgentActive(agent.status)) return true;
     return false;
   }
 
   private ingest(e: RunEvent): void {
-    if (e.type === "handoff" && e.payload && typeof e.payload === "object") {
-      const p = e.payload as { from?: string; to?: string; phase?: string };
-      if (p.from && p.to) {
-        this.handoffs.push({ from: p.from, to: p.to, phase: p.phase, ts: e.ts });
-        // Cap to the last MAX_HANDOFFS to prevent unbounded growth
-        if (this.handoffs.length > MAX_HANDOFFS) {
-          this.handoffs.shift();
-        }
-      }
-    }
     const id = e.runId;
     if (id) {
-      const existing = this.agents.get(id);
       const row = this.src.getRun(id);
-      if (row) {
-        // Fold the event even on first sight (when existing is undefined)
-        const merged = applyEvent(existing ?? projectRow(row), e);
-        const base = projectRow(row);
-        base.activity = merged.activity ?? base.activity;
-        base.activityTool = merged.activityTool ?? base.activityTool;
-        base.activityIsError = merged.activityIsError;
-        base.recentActivity = merged.recentActivity;
-        base.recentActivityErrors = merged.recentActivityErrors;
-        this.agents.set(id, base);
-      } else if (existing) {
-        // Row deleted but we have a cached snapshot; apply event to it
-        const merged = applyEvent(existing, e);
-        this.agents.set(id, merged);
-      }
+      if (row) this.agents.set(id, projectRow(row));
     }
     this.emit();
   }
@@ -144,7 +79,6 @@ export class AgentStore {
     const before = this.agents.size;
     const cutoff = this.now() - RETENTION_MS;
     for (const [id, a] of this.agents) {
-      if (this.pins.has(id)) continue; // pinned runs are never evicted
       if (!isAgentActive(a.status) && a.endedAt !== undefined && a.endedAt < cutoff) this.agents.delete(id);
     }
     return this.agents.size !== before;

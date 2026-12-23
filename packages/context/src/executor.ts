@@ -510,20 +510,10 @@ function killTree(proc: ReturnType<typeof spawn>): "group-only" | undefined {
  * Exported for unit testing (pure given a path — no process/timing dependency).
  */
 export function readCappedFile(path: string, maxBytes: number): { text: string; truncated: boolean } {
-  let size: number;
   try {
-    size = statSync(path).size;
-  } catch {
-    return { text: "", truncated: false };
-  }
-  if (size <= maxBytes) {
-    try {
+    if (statSync(path).size <= maxBytes) {
       return { text: readFileSync(path, "utf-8"), truncated: false };
-    } catch {
-      return { text: "", truncated: false };
     }
-  }
-  try {
     const fd = openSync(path, "r");
     try {
       const buf = Buffer.alloc(maxBytes);
@@ -654,10 +644,6 @@ export class PolyglotExecutor {
 
   get #projectRoot(): string {
     return this.#projectRootResolver();
-  }
-
-  get runtimes(): RuntimeMap {
-    return { ...this.#runtimes };
   }
 
   async execute(opts: ExecuteOptions): Promise<ExecResult> {
@@ -1174,27 +1160,21 @@ export class PolyglotExecutor {
           childExit = { code, signal: exitSignal };
           startOutputDrain();
         });
-        proc.stdout!.on("data", (chunk: Buffer) => {
-          totalBytes += chunk.length;
-          if (totalBytes <= this.#hardCapBytes) {
-            stdoutChunks.push(chunk);
-            onData?.(stdoutDecoder.write(chunk));
-          } else if (!capExceeded) {
-            capExceeded = true;
-            stopCommand();
-          }
-        });
-
-        proc.stderr!.on("data", (chunk: Buffer) => {
-          totalBytes += chunk.length;
-          if (totalBytes <= this.#hardCapBytes) {
-            stderrChunks.push(chunk);
-            onData?.(stderrDecoder.write(chunk));
-          } else if (!capExceeded) {
-            capExceeded = true;
-            stopCommand();
-          }
-        });
+        for (const [stream, chunks, decoder] of [
+          [proc.stdout!, stdoutChunks, stdoutDecoder],
+          [proc.stderr!, stderrChunks, stderrDecoder],
+        ] as const) {
+          stream.on("data", (chunk: Buffer) => {
+            totalBytes += chunk.length;
+            if (totalBytes <= this.#hardCapBytes) {
+              chunks.push(chunk);
+              onData?.(decoder.write(chunk));
+            } else if (!capExceeded) {
+              capExceeded = true;
+              stopCommand();
+            }
+          });
+        }
       }
 
       const finish = (exitCode: number | null, signal: NodeJS.Signals | null) => {

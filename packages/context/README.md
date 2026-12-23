@@ -65,7 +65,7 @@ These are the main names exported from `index.ts`, which re-exports every module
 - `PolyglotExecutor` is a class with `execute()` and `executeFile()`.
 - `detectRuntimes()`, `RuntimeMap`, and `Language` report what is installed on the machine and define the language union that the executor supports.
 - `buildCommand(runtimes, language, filePath)` returns the argv for a given language and script file.
-- Doctor-style diagnostics use `getRuntimeSummary(runtimes)`, `getAvailableLanguages(runtimes)`, and `hasBunRuntime()`.
+- `getAvailableLanguages(runtimes)` lists languages based on the detected runtimes.
 - Several smaller helpers are exported mainly for their own unit tests: `buildScriptFilename`, `buildSpawnOptions`, `buildShellScriptContent`, `buildPowerShellScriptContent`, `rewriteWindowsBuildTools`, `isAllowlistedShell`.
 
 **Content store and search**

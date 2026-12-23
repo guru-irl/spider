@@ -11,8 +11,7 @@ export { formatRunUsage, formatCompactionCount } from "./agents/usage";
 
 // ---- Phase 5: subagents footer + live grid ----
 export * from "./agents/types";
-export { AgentStore, projectRow, applyEvent } from "./agents/store";
-export { diffLines, hasChanges } from "./agents/diff";
+export { AgentStore, projectRow } from "./agents/store";
 export { AgentFooter, formatDuration, formatAgentLine, shortModel } from "./agents/footer";
 export { DockItems } from "./agents/dock-items";
 export { AgentsTable } from "./agents/agents-table";

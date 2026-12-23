@@ -7,7 +7,6 @@ import { renderKillResult } from "../renderers/kill.js";
 import { renderIndexResult } from "../renderers/index-fetch.js";
 import { renderMessageResult } from "../renderers/message.js";
 import { renderExecCall, renderExecResult } from "../renderers/exec.js";
-import { applyEvent } from "../agents/store.js";
 import { renderModels } from "../screens/models-view.js";
 import { renderConfig } from "../screens/config-view.js";
 import type { AgentSnapshot, ThemeAdapter } from "../agents/types.js";
@@ -17,7 +16,7 @@ const theme = (iconStyle: "text" | "nerd"): ThemeAdapter & { iconStyle: "text" |
 });
 const agent: AgentSnapshot = {
   runId: "one", name: "scribe", agent: "worker", status: "running",
-  stepCount: 1, tokenCount: 0, recentActivity: [],
+  stepCount: 1, tokenCount: 0,
 };
 
 describe("icon styles in rendered rows", () => {
@@ -119,21 +118,6 @@ describe("icon styles in rendered rows", () => {
       expect(nerd.join("\n")).toContain(`${nerdIcon}  worker`);
       expect(visibleWidth(nerd[0])).toBe(visibleWidth(text[0]) + 1);
     }
-  });
-
-  it("keeps failed-tool provenance aligned when the activity tail rolls over", () => {
-    let snapshot = agent;
-    for (let i = 0; i < 21; i++) {
-      snapshot = applyEvent(snapshot, { runId: "one", sessionId: "s", ts: i, type: "log", summary: `line ${i}` });
-    }
-    snapshot = applyEvent(snapshot, { runId: "one", sessionId: "s", ts: 22, type: "tool_result", summary: "✗ read", payload: { isError: true } });
-    expect(snapshot.recentActivity).toHaveLength(20);
-    expect(snapshot.recentActivityErrors).toHaveLength(20);
-    expect(snapshot.recentActivityErrors?.slice(0, -1).every(value => value === undefined)).toBe(true);
-    expect(snapshot.recentActivityErrors?.at(-1)).toBe(true);
-    snapshot = applyEvent(snapshot, { runId: "one", sessionId: "s", ts: 23, type: "log", summary: "✗ user text" });
-    expect(snapshot.recentActivityErrors?.at(-2)).toBe(true);
-    expect(snapshot.recentActivityErrors?.at(-1)).toBeUndefined();
   });
 
   it("aligns expanded command output in both icon styles", () => {

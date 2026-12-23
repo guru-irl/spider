@@ -75,12 +75,11 @@ This package does not do the following, by design:
 
 | File | What it does |
 | --- | --- |
-| `types.ts` | Shared types: `AgentStatus`, `RunRow`, `AgentSnapshot`, `HandoffEdge`, `RunSource`, `ThemeAdapter`, `LineChange`/`LineDiff`, `STATUS_GLYPH`, `statusToken`. |
-| `store.ts` | `AgentStore` subscribes to a `RunSource`, tracks pin state, and removes finished agents after a retention window. |
+| `types.ts` | Shared types: `AgentStatus`, `RunRow`, `AgentSnapshot`, `RunSource`, `ThemeAdapter`, `STATUS_GLYPH`, `statusToken`. |
+| `store.ts` | `AgentStore` subscribes to a `RunSource`, refreshes agent rows, and removes finished agents after a retention window. |
 | `footer-model.ts` | `orderFooterAgents` sorts the Agents table by status and recency. |
 | `footer.ts` | `AgentFooter` renders the active agent summary and right-aligned dock links. The module also exports time and model labels for other agent views. |
 | `agents-table.ts` | `AgentsTable` renders the covering table and gives the host the selected run ID. It keeps the selected row when the host returns from the run view. |
-| `diff.ts` | `diffLines`/`hasChanges` diff lines by index, so a repaint can be skipped when nothing changed. |
 
 **`components/` (generic building blocks)**
 
@@ -104,9 +103,8 @@ The exports below come from `packages/ui/src/index.ts`.
 
 | Export | Purpose |
 | --- | --- |
-| `AgentStatus`, `RunRow`, `AgentSnapshot`, `HandoffEdge`, `RunSource`, `ThemeAdapter`, `LineChange`, `LineDiff`, `RunEvent` (types), `STATUS_GLYPH`, `statusToken` | The shared agent data model. `@spider/host` implements `RunSource` to read the session's database. |
-| `AgentStore`, `projectRow`, `applyEvent` | The client-side store. `projectRow` turns a DB row into a snapshot. `applyEvent` adds one `run_events` row to a snapshot's activity tail. `AgentStore` handles subscription, pinning, selection, and removal. |
-| `diffLines`, `hasChanges` | A line-level diff that tells whether a repaint is needed. |
+| `AgentStatus`, `RunRow`, `AgentSnapshot`, `RunSource`, `ThemeAdapter`, `RunEvent` (types), `STATUS_GLYPH`, `statusToken` | The shared agent data model. `@spider/host` implements `RunSource` to read the session's database. |
+| `AgentStore`, `projectRow` | The client-side store. `projectRow` turns a DB row into a snapshot. `AgentStore` handles subscription and retention. |
 | `AgentsTable` | The covering, selectable table of active and retained runs. |
 | `AgentFooter`, `formatDuration`, `formatAgentLine` | The live footer widget and its formatting helpers. |
 | `ReaderPane` | A scrollable rectangle. The host uses it for the child transcript in the run view. |
@@ -178,9 +176,7 @@ In a request, this package comes last. An action handler in `@spider/context`, `
 - `package.json` also lists `@spider/ui` as a dependency of `@spider/organism`,
   `@spider/subagents`, and `@spider/superpowers`. No source file in those three packages
   imports it today.
-- `AgentStore` keeps a finished agent for 10 seconds after it ends, unless it is pinned, so
-  that it does not vanish from the footer or grid while the user is looking. Pinned agents are
-  never removed, and they sort to the top of `snapshot()`.
+- `AgentStore` keeps a finished agent for 10 seconds after it ends so that it does not vanish from the table while the user is looking. The run view can still read it by ID afterward.
 - Width safety relies on convention, not on a type. Every renderer should pass each output line
   through `truncateToWidth`. The tests under `src/__tests__/` and `src/screens/__tests__/`
   check this with an identity `ThemeAdapter`, one whose `fg`/`bold` return their input

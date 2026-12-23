@@ -39,14 +39,13 @@ describe("agent summary", () => {
     expect(footer.render(76)).toEqual([expected]);
   });
 
-  it("counts queued and paused runs by role fallback and excludes every finished status, including pins", () => {
-    const { footer, store } = summary([
+  it("counts queued and paused runs by role fallback and excludes every finished status", () => {
+    const { footer } = summary([
       { agent: "worker", status: "queued" }, { agent: "worker", status: "paused" },
       { role: "reviewer", status: "failed", ended_at: 3000 },
       { role: "worker", status: "done", ended_at: 4000 },
       { role: "scout", status: "cancelled", ended_at: 4500 },
     ]);
-    store.togglePin("run-2");
     expect(footer.render(76)).toEqual(["◇ 2 workers"]);
     const finished = summary([{ status: "done", ended_at: 4999 }]).footer;
     expect(finished.render(76)).toEqual([]);
@@ -174,15 +173,15 @@ describe("dock extension items", () => {
     expect(open).toHaveBeenCalledTimes(1);
   });
 
-  it("has no visible change when a re-send cleans to the same item", () => {
+  it("renders cleaned dock updates without retaining an old value", () => {
     const dockItems = new DockItems();
     dockItems.update({ key: "mail", text: "mail" });
     const { footer } = summary([], id, { dockItems });
-    expect(footer.hasVisibleChange(60)).toBe(true);
+    expect(footer.render(60)).toEqual(["mail"]);
     dockItems.update({ key: "mail", text: "  mail  " });
-    expect(footer.hasVisibleChange(60)).toBe(false);
+    expect(footer.render(60)).toEqual(["mail"]);
     dockItems.update({ key: "mail", text: "new mail" });
-    expect(footer.hasVisibleChange(60)).toBe(true);
+    expect(footer.render(60)).toEqual(["new mail"]);
   });
 });
 
@@ -191,9 +190,4 @@ describe("AgentFooter", () => {
     expect(summary([]).footer.render(40)).toEqual([]);
   });
 
-  it("hasVisibleChange is false when nothing changed between frames", () => {
-    const { footer } = summary([{ name: "scribe" }]);
-    expect(footer.hasVisibleChange(60)).toBe(true);
-    expect(footer.hasVisibleChange(60)).toBe(false);
-  });
 });

@@ -85,7 +85,7 @@ export class UsageAccounting {
     const candidates = (db.prepare(`SELECT id, session_id, status, name, agent,
       EXISTS (SELECT 1 FROM run_events WHERE run_id=r.id AND type='spider_usage') AS has_usage FROM runs r
       WHERE session_id=? AND status IN ('done','failed','cancelled')
-        AND NOT EXISTS (SELECT 1 FROM run_events WHERE run_id=r.id AND type='spider_usage_reported') AND ${local}`)
+        AND (SELECT id FROM run_events WHERE run_id=r.id AND type='spider_usage_reported' ORDER BY id DESC LIMIT 1) IS NULL AND ${local}`)
       .all(sessionId) as Array<RunRow & { has_usage: number }>).filter(row => !getShared(row.id));
     const legacy = candidates.filter(row => !row.has_usage);
     if (legacy.length) {

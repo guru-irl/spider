@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { spawn } from 'node:child_process';
+import { isDeepStrictEqual } from 'node:util';
 import { requireCoreAvailable } from './liveness.js';
 import { createChildTerminator } from './child-termination.js';
 import { SINGLE_REPLY_BYTES, TERMINAL_LIST_BYTES } from './limits.js';
@@ -107,8 +108,10 @@ export function createHcEventStream(options: HcClientOptions): HcEventStream {
             else if (event.type === 'removed') terminals.delete(event.terminal);
             else if (event.type === 'status' || event.type === 'finished' || event.type === 'lost') {
               const t = terminals.get(event.terminal);
-              if (t && event.type === 'status') terminals.set(event.terminal, { ...t, status: event.data.status });
-              else if (t && event.type === 'finished') terminals.set(event.terminal, { ...t, state: 'finished', ...event.data });
+              if (t && event.type === 'status') {
+                if (isDeepStrictEqual(t.status, event.data.status)) event.unchanged = true;
+                else terminals.set(event.terminal, { ...t, status: event.data.status });
+              } else if (t && event.type === 'finished') terminals.set(event.terminal, { ...t, state: 'finished', ...event.data });
               else if (t && event.type === 'lost') terminals.set(event.terminal, { ...t, ...event.data });
               // Loss retains metadata, but does not complete the original command.
             }

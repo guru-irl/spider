@@ -19,7 +19,7 @@ import type { IntentionalNotification, PaceLabels, SessionMonthCost } from '../.
 import { decisionNoticeTitle } from '../decisions/notifications';
 import { notificationAuthor } from '../notifications/presentation';
 import type { NeedsStamp } from '../decisions/store.js';
-import { readNotifications, type StoredNotification } from '../notifications/store.js';
+import { readNotificationState, type StoredNotification } from '../notifications/store.js';
 export interface HostDataSourceOptions {
   /** Each opener transfers fresh handles for one synchronous read. The host supplies
    * the confirmed home for roaming sessions, or null if it cannot verify one.
@@ -234,12 +234,11 @@ export function createHerdrDataSource(options: HostDataSourceOptions): HostSessi
       const facts = readRunFacts(db, owner, runAt, limits), projected = projectRuns(owner, facts, cache.runPreviews);
       const { ledger, nextDue, publication } = readLedgerFeed(db, owner.sessionId, grant, runAt,
         (key, text) => cachedPreview(cache.runPreviews, projected.previews, key, text, 4096), empty);
-      const noticeAt = options.clock(), notifications = readNotifications(db, owner.sessionId, noticeAt);
-      const future = db.prepare("SELECT MIN(ts) FROM events WHERE session_id=? AND phase='after' AND tool='notify' AND ts>?").pluck().get(owner.sessionId, noticeAt) as number | null;
+      const noticeAt = options.clock(), { notifications, nextFuture } = readNotificationState(db, owner.sessionId, noticeAt);
       // Notifications remain visible for seven days, including the boundary millisecond.
       const noticeExpiry = notifications.reduce((at, note) => Math.min(at, note.createdAt + 7 * 24 * 3600000 + 1), Infinity);
       return { projected, ledger, publication, notifications, readAt: Math.max(runAt, noticeAt),
-        nextChange: Math.min(facts.nextExpiry, noticeExpiry, future ?? Infinity, nextDue) };
+        nextChange: Math.min(facts.nextExpiry, noticeExpiry, nextFuture ?? Infinity, nextDue) };
     };
     const value = db.raw.readonly ? db.raw.transaction(read)() : db.transaction(read)();
     cache.runPreviews = value.projected.previews;

@@ -10,8 +10,8 @@ import { bootUsageWorker, type UsageWorkerDependencies } from '../worker-entry.j
 import { UsageRuntime, type UsageWorker } from '../runtime.js';
 import { createPanelUsageReader } from '../panel-usage.js';
 import { openUsageLedger, type UsageLedger } from '../ledger.js';
-import { USAGE_MIGRATIONS } from '../migrate.js';
-import { USAGE_LEASE_SCHEMA } from '../schema.js';
+import { USAGE_MIGRATIONS, upgradeUsage } from '../migrate.js';
+import { USAGE_LEASE_SCHEMA, USAGE_SCHEMA_VERSION } from '../schema.js';
 import { acquireUsageLease, type Lease } from '../lease.js';
 import type { UsageWorkerCommand, UsageWorkerEvent } from '../protocol.js';
 import { createDashboardFixture, dashboardBatch, dashboardCall, DASHBOARD_DAY as DAY, DASHBOARD_MONTH as START, type DashboardFixture } from './fixtures/dashboard-ledger.js';
@@ -705,7 +705,7 @@ it('closes a failed connection and retries the next panel request', async () => 
   expect(panel()?.monthCost.credits).toBe(5);
   expect(work.opened).toBe(2);
 });
-it('replaces its retained connection and cached identity after a schema upgrade', () => {
+it('recovers its panel reading after an explicit schema upgrade', () => {
   const file = join(f.root, 'upgraded.db'), db = openDb(file);
   try {
     for (const migration of USAGE_MIGRATIONS.filter(migration => migration.version <= 6)) {
@@ -716,7 +716,8 @@ it('replaces its retained connection and cached identity after a schema upgrade'
   } finally { db.close(); }
   const reader = createPanelUsageReader(file);
   try {
-    expect(reader.read(now, 'new-session', undefined, 'off')?.monthCost.credits).toBe(0);
+    expect(reader.read(now, 'new-session', undefined, 'off')).toBeNull();
+    expect(upgradeUsage(file)).toMatchObject({ status: 'upgraded', from: 6, to: USAGE_SCHEMA_VERSION });
     const ledger = openUsageLedger(file);
     try { ledger.apply(dashboardBatch([dashboardCall('upgraded-first', { sessionId: 'new-session', ts: START + 3 * DAY + 2 })])); }
     finally { ledger.close(); }

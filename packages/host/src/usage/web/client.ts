@@ -1,7 +1,7 @@
 import { supportedDetailId } from "./detail-id.js";
 import type { ApiEnvelope, ApiErrorCode } from "../dashboard-contract.js";
 import type { SessionQuery } from "../dashboard-v4-contract.js";
-import { USAGE_UPGRADE_MESSAGE } from "../upgrade-instructions.js";
+import { USAGE_UPGRADE_MESSAGE } from "./upgrade-instructions.js";
 export function sessionRequestParams(query: SessionQuery): URLSearchParams {
   const params = new URLSearchParams({ tz: query.tz });
   if (query.range) { params.set("from", String(query.range.from)); params.set("to", String(query.range.to)); }

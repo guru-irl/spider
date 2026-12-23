@@ -10,7 +10,7 @@ import { equalCredential, hasMintBearer, hasSafeBrowserMetadata, isBrowserMint, 
 
 import { loadDashboardAssets } from "./dashboard-assets.js";
 import { USAGE_HTTP_DRAIN_MS } from "./server-lifecycle.js";
-import { USAGE_UPGRADE_MESSAGE } from "./upgrade-instructions.js";
+import { USAGE_UPGRADE_MESSAGE } from "./web/upgrade-instructions.js";
 
 function consumeAccount(query: URLSearchParams): string | undefined {
   const values = query.getAll("account");

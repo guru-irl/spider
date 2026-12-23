@@ -12,7 +12,7 @@ import { USAGE_SCHEMA_V9, USAGE_EXPORT_TRIGGERS_V9 } from "./schema-v9.js";
 import { USAGE_IMPORT_SCHEMA } from "./usage-import-schema.js";
 import { USAGE_PROJECTION_SCHEMA } from "./usage-projection-schema.js";
 import { USAGE_V10_QUERY_INDEXES } from "./schema-v10-query-indexes.js";
-import { USAGE_UPGRADE_MESSAGE } from "./upgrade-instructions.js";
+import { USAGE_UPGRADE_MESSAGE } from "./web/upgrade-instructions.js";
 
 // Never rewrite shipped migration SQL. Append additive versions here.
 export const USAGE_MIGRATIONS: readonly { version: number; sql: string; apply?: typeof upgradeReportedCostSchema }[] = [

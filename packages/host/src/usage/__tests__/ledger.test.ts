@@ -173,15 +173,13 @@ describe("usage ledger", () => {
 
   // M33: a failed migration must release its actual native handle, not wait for GC.
   it("closes the writable handle on migration failure", () => {
-    const db = track(openDb(file));
-    db.exec("CREATE TABLE counter_snapshots (fixture TEXT)");
     const exec = Database.prototype.exec;
     let failedHandle: Database.Database | undefined;
     vi.spyOn(Database.prototype, "exec").mockImplementation(function (this: Database.Database, sql: string) {
-      if (sql.includes("CREATE TABLE calls")) { failedHandle = this; track(this); }
+      if (sql.includes("CREATE TABLE calls")) { failedHandle = this; track(this); throw new Error("fixture migration failure"); }
       return exec.call(this, sql);
     });
-    expect(() => openUsageLedger(file)).toThrow(/already exists/i);
+    expect(() => openUsageLedger(file)).toThrow(/fixture migration failure/i);
     expect(failedHandle).toBeDefined();
     expect(failedHandle!.open).toBe(false);
   });

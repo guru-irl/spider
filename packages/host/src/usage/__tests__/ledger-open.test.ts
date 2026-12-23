@@ -92,7 +92,11 @@ describe("usage ledger opening", () => {
   // Catches the WAL journal-mode switch failing before the migration busy handler.
   it.each([false, true])("retries opening and migrating until a short competing lock is released (existing WAL: %s)", async (existingWal) => {
     const file = join(root, "usage.db");
-    if (existingWal) openUsageLedger(file).close();
+    openUsageLedger(file).close();
+    if (!existingWal) {
+      const existing = new Database(file);
+      try { existing.pragma("journal_mode = DELETE"); } finally { existing.close(); }
+    }
     const holder = opener(file, "holder");
     await holder.ready;
     holder.child.send("go");

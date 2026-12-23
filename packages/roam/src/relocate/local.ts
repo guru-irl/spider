@@ -4,7 +4,8 @@ import { basename, dirname, join, relative, isAbsolute, sep } from "node:path";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { lstat, realpath, stat } from "node:fs/promises";
-import { getBinding, openDbReadOnly, projectRoot } from "@spider/db-core";
+import { getBinding, openDbReadOnly, projectRoot, type Db } from "@spider/db-core";
+import type { StoreKey } from "@spider/db-core/roam/types";
 import { realpathSync, watch } from "node:fs";
 import { openLinkedStore } from "@spider/db-core/roam/store-links";
 import { assertPinnedMoveLinks, contextStoreLinks, localContextPlacement } from "./context-placement";
@@ -620,6 +621,20 @@ export class SessionSeedBusy extends Error {
 export function seedBusyRefusal<T = never>(error: SessionSeedBusy): V0Result<T> {
   return refusal(error.code,error.message,"Close running subagents, then rerun relocate.");
 }
+export async function seedLocalWorktree(db: Db, key: StoreKey, sessionId: SessionId, epoch: number,
+  options: RelocateAdapterOptions, checkHome?: () => Promise<void>): Promise<void> {
+  if (epoch > 1 && isUnprovedSeed(db, key, sessionId)) { assertSeeded(db, sessionId); return; }
+  let through = -1;
+  for (let batch = 1; ; batch++) {
+    if (batch > 1 && checkHome) await checkHome();
+    const seeded = seedSession(db, sessionId, epoch, key, options.limits.hardBatchBytes, options.globalDb);
+    if (seeded.complete) return;
+    if (seeded.retryable || seeded.through <= through) throw new SessionSeedBusy("The session is too busy to prepare its capture rows.");
+    if (batch === MAX_SEED_BATCHES) throw new SessionSeedBusy("The session has more capture rows to prepare.");
+    through = seeded.through;
+    await yieldTurn();
+  }
+}
 export async function seedLocalPlacement(placement: SessionPlacement, epoch: number, options: RelocateAdapterOptions, checkHome?: () => Promise<void>): Promise<void> {
   const stores = createStorePort(options.config,options.globalDb);
   try {
@@ -627,17 +642,7 @@ export async function seedLocalPlacement(placement: SessionPlacement, epoch: num
       if (checkHome) await checkHome();
       const db=stores.openStore(key).db;
       if (!key.startsWith("worktree:")) { enableMemoryCapture(db,key); continue; }
-      if (epoch > 1 && isUnprovedSeed(db, key, placement.sessionId)) { assertSeeded(db, placement.sessionId); continue; }
-      let through = -1;
-      for (let batch = 1; ; batch++) {
-        if (batch > 1 && checkHome) await checkHome();
-        const seeded = seedSession(db,placement.sessionId,epoch,key,options.limits.hardBatchBytes,options.globalDb);
-        if (seeded.complete) break;
-        if (seeded.retryable || seeded.through <= through) throw new SessionSeedBusy("The session is too busy to prepare its capture rows.");
-        if (batch === MAX_SEED_BATCHES) throw new SessionSeedBusy("The session has more capture rows to prepare.");
-        through = seeded.through;
-        await yieldTurn();
-      }
+      await seedLocalWorktree(db, key, placement.sessionId, epoch, options, checkHome);
     }
   } finally {stores.close();}
 }

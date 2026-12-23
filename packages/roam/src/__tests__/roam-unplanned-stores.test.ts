@@ -122,16 +122,38 @@ it('can create and publish a new unplanned private store on the converted hub', 
   } finally { hub.close(); }
 });
 
-it('opens a new unplanned replica through the store port without leaving it unlinked', () => {
+it('refuses to open an unplanned hub replica without a verified link', () => {
   const f = convertedFleet(), hub = openDb(join(f.hub, 'spider.db'));
   const adapter = createStorePort({ enabled: true, role: 'hub', machineId: HUB, hubMachineId: HUB, peers: [],
     discoveryRoots: [], coreUnit: 'fixture', syncMs: 10000, limits: DEFAULT_LIMITS, intercom: disabledIntercom() }, hub);
   try {
     const key = 'repo:another-new-store' as const;
-    const db = adapter.openStore(key).db;
-    expect(() => upgrade.assertPlannedStore(hub, key, db)).not.toThrow();
-    expect(hub.prepare('SELECT file FROM roam_store_links WHERE store_key=?').get(key)).toEqual({ file: db.raw.name });
+    expect(() => adapter.openStore(key)).toThrow();
+    expect(hub.prepare('SELECT file FROM roam_store_links WHERE store_key=?').get(key)).toBeUndefined();
   } finally { adapter.close(); hub.close(); }
+});
+
+it('does not link an empty replica in place of a registered unlinked repository', () => {
+  const f = convertedFleet(), hub = openDb(join(f.hub, 'spider.db'));
+  const project = join(f.hub, 'unlinked-project'), state = join(project, '.spider');
+  mkdirSync(state, { recursive: true });
+  const work = openDb(join(state, 'project.db')), repo = openDb(join(state, 'repo.db'));
+  const key = 'repo:unlinked-repository' as const;
+  try {
+    migrate(work, 'worktree', { machineId: HUB, globalRoot: f.hub });
+    migrate(repo, 'repo', { machineId: HUB, globalRoot: f.hub });
+    assignStoreKey(repo, key);
+    repo.prepare("INSERT INTO memory(uuid,category,content,created_at) VALUES ('keep','convention','existing memory',1)").run();
+    hub.prepare('INSERT INTO projects(project_key,real_path,git_common_dir,db_path,created_at,last_seen_at) VALUES (?,?,NULL,?,1,1)')
+      .run(project, project, work.raw.name);
+    const adapter = createStorePort({ enabled: true, role: 'hub', machineId: HUB, hubMachineId: HUB, peers: [],
+      discoveryRoots: [], coreUnit: 'fixture', syncMs: 10000, limits: DEFAULT_LIMITS, intercom: disabledIntercom() }, hub);
+    try {
+      expect(() => adapter.openStore(key)).toThrow();
+      expect(hub.prepare('SELECT file FROM roam_store_links WHERE store_key=?').get(key)).toBeUndefined();
+      expect(repo.prepare("SELECT content FROM memory WHERE uuid='keep'").get()).toEqual({ content: 'existing memory' });
+    } finally { adapter.close(); }
+  } finally { repo.close(); work.close(); hub.close(); }
 });
 
 it('keeps the existing proof checks for a planned pair on the hub and box', () => {

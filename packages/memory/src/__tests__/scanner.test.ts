@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { scanForThreats, firstThreatMessage, memoryCredentialsThreat, memoryFieldsThreat } from "../scanner";
+import { SECRET_PATTERNS, scanForThreats, firstThreatMessage, memoryCredentialsThreat, memoryFieldsThreat } from "../scanner";
 
 describe("memory credential admission", () => {
   const password = ["pass", "word"].join("");
@@ -13,68 +13,49 @@ describe("memory credential admission", () => {
   const githubName = ["GIT", "HUB", "_TO", "KEN"].join("");
 
   it.each([
-    ["next-line value", `${password}:\n  ${literal}`, password],
-    ["quoted dollar literal", `${password}="${"$" + literal}-suffix"`, password],
-    ["parenthesized suffix", `${password}=${literal}(abc)`, password],
-    ["literal immediately after a marker", `${password}=${marker("assignment")}${literal}`, password],
-    ["literal after an old assignment marker", `${token}=${marker("token_assignment")}${literal}`, token],
-    ["literal joined to a variable", `${password}=${"$NAME"}-${literal}`, password],
-    ["literal joined to a braced variable", `${password}=${"${NAME}"}${literal}`, password],
-    ["literal joined to a command", `${password}=${"$(command)"}${literal}`, password],
-    ["literal joined to a placeholder", `${token}=<your ${token}>${literal}`, token],
-    ["bare initializer", `const ${token} = ${literal};`, token],
-    ["live standalone key shape", keyLikePattern, "openai"],
-    ["key inside a placeholder", `${token}=<${keyLikeName}>`, "github"],
-    ["key inside brackets in prose", `Use <${keyLikeName}> here`, "github"],
-    ["quoted value on a joined name", `access${token}="${literal.repeat(3)}"`, token],
-    ["single-dash flag", `-${password}=${literal}`, password],
-    ["value after a no-break space", `${password}:\u00a0${literal}`, password],
-    ["value starting with a comma", `${password}=,${literal}`, password],
-    ["switch word joined to a literal", `${token}: true || "${literal}"`, token],
-    ["short word with digits", `pass: ${literal}`, "pass"],
-    ["npm login setting", `npm_config_//registry.example/:_auth${"Token"}=${literal}`, token],
-    ["inheritance with a literal suffix", `${secret}s: inherit ${literal}`, secret],
-    ["counting label followed by a literal", `Plan reserve ${token}s: ${literal} extra`, token],
-    ["reference followed by a YAML scalar suffix", `${password}: ${"$NAME"} ${literal}`, password],
-    ["marker followed by a YAML scalar suffix", `${password}: ${marker("assignment")} ${literal}`, password],
-    ["placeholder followed by a YAML scalar suffix", `${password}: <example> ${literal}`, password],
-    ["environment reference with an or fallback", `const ${token} = process.env.NAME || "${literal}";`, token],
-    ["environment reference with a nullish fallback", `const ${token} = process.env.NAME ?? "${literal}";`, token],
-    ["environment reference with a joined literal", `const ${token} = process.env.NAME + "${literal}";`, token],
-    ["marker with an or fallback", `${token}=${marker("token_assignment")} || "${literal}"`, token],
-  ])("rejects %s without exposing its value", (_label, content, kind) => {
+    ["next-line value", `${password}:\n  ${literal}`],
+    ["quoted dollar literal", `${password}="${"$" + literal}-suffix"`],
+    ["parenthesized suffix", `${password}=${literal}(abc)`],
+    ["literal immediately after a marker", `${password}=${marker("assignment")}${literal}`],
+    ["literal after an old assignment marker", `${token}=${marker("token_assignment")}${literal}`],
+    ["literal joined to a variable", `${password}=${"$NAME"}-${literal}`],
+    ["literal joined to a braced variable", `${password}=${"${NAME}"}${literal}`],
+    ["literal joined to a command", `${password}=${"$(command)"}${literal}`],
+    ["literal joined to a placeholder", `${token}=<your ${token}>${literal}`],
+    ["bare initializer", `const ${token} = ${literal};`],
+    ["live standalone key shape", keyLikePattern],
+    ["key inside a placeholder", `${token}=<${keyLikeName}>`],
+    ["key inside brackets in prose", `Use <${keyLikeName}> here`],
+    ["quoted value on a joined name", `access${token}="${literal.repeat(3)}"`],
+    ["single-dash flag", `-${password}=${literal}`],
+    ["value after a no-break space", `${password}:\u00a0${literal}`],
+    ["value starting with a comma", `${password}=,${literal}`],
+    ["switch word joined to a literal", `${token}: true || "${literal}"`],
+    ["short word with digits", `pass: ${literal}`],
+    ["typed variable", `const ${token}: string | undefined = "${literal}"`],
+    ["name after a colon", `note:db_${password}=${literal}`],
+    ["npm login setting", `npm_config_//registry.example/:_auth${"Token"}=${literal}`],
+    ["inheritance with a literal suffix", `${secret}s: inherit ${literal}`],
+    ["counting label followed by a literal", `Plan reserve ${token}s: ${literal} extra`],
+    ["reference followed by a YAML scalar suffix", `${password}: ${"$NAME"} ${literal}`],
+    ["marker followed by a YAML scalar suffix", `${password}: ${marker("assignment")} ${literal}`],
+    ["placeholder followed by a YAML scalar suffix", `${password}: <example> ${literal}`],
+    ["environment reference with an or fallback", `const ${token} = process.env.NAME || "${literal}";`],
+    ["environment reference with a nullish fallback", `const ${token} = process.env.NAME ?? "${literal}";`],
+    ["environment reference with a joined literal", `const ${token} = process.env.NAME + "${literal}";`],
+    ["marker with an or fallback", `${token}=${marker("token_assignment")} || "${literal}"`],
+  ])("rejects %s without exposing its value", (_label, content) => {
     const result = memoryFieldsThreat([content]);
-    expect(result).not.toBeNull();
-    expect(result ?? "").toMatch(new RegExp(kind, "i"));
+    expect(result).toContain("Blocked");
     expect(result).not.toContain(literal);
   });
 
   it.each([
-    ["variable", `${password}=${"$NAME"}`],
-    ["braced variable", `${password}=${"${NAME}"}`],
-    ["command", `${password}=${"$(command)"}`],
-    ["command with arguments", `${password}=${"$(command --argument)"}`],
-    ["environment reference", `${password}=process.env.NAME`],
-    ["known environment variable", `${password}=$${envName}`],
-    ["known environment property", `${password}=process.env.${envName}`],
-    ["redaction marker", `${password}=${marker("assignment")}`],
-    ["bearer redaction marker", `Bearer ${marker("bearer_auth_token")}`],
-    ["placeholder", `${token}=<your ${token}>`],
-    ["reference in an object", `{"${password}": "${"$NAME"}", "enabled": true}`],
-    ["placeholder flag", `--${token} <${token}>`],
-    ["workflow inheritance", `${secret}s: inherit`],
-    ["store option", `--${password}-store=basic`],
-    ["existing marker and command", `GH_${token.toUpperCase()}=${marker("env_secret_value")}(gh auth ${token} -u someone)`],
-    ["publish variable", `npm publish --${token} ${"$NPM_TOKEN"}`],
-    ["command reference in Markdown code", `Run \`GH_${token.toUpperCase()}=${"$(gh auth " + token + " --user NAME)"}\` first`],
-    ["reference at the end of a sentence", `Set ${password}=${"$NAME"}.`],
-    ["count", `The reply used ${token}s: 120 in total`],
+    ["variable", `Set the key from $${["DEPLOY", "KEY"].join("_")} first`],
+    ["placeholder", `Use <your-${token}> or <API_KEY>`],
     ["type word", `The field is ${token}: string and api${"Key"}: string`],
-    ["switch", `${secret}Scrub: true in the config`],
-    ["test result", "All 12 tests pass: see the log"],
-    ["owner note", "Auth: handled by the hub"],
-    ["npm setting", "Set npm_config_offline=true before the build"],
-    ["counting prose", "Compaction reserve " + token + "s: reserve enough room"],
+    ["npm settings", "Set npm_config_offline=true, or `npm_config_cache` and npm_package_version"],
+    ["plain advice", `Never print the ${password}. The sign-in uses OAuth, and all 68 tests pass.`],
   ])("accepts %s", (_label, content) => {
     expect(memoryFieldsThreat([content])).toBeNull();
   });
@@ -98,15 +79,24 @@ describe("memory credential admission", () => {
       expect(memoryFieldsThreat([text])).toContain("Blocked");
   });
 
-  it.each([
-    ["Markdown reference", `Use \`$${githubName}\` here`],
-    ["sentence ending", `Use $${githubName}.`],
-    ["pass counts", "pass: 12, fail: 0"],
-    ["a test count", "tests pass: 68"],
-    ["a sign-in method", "auth: oauth"],
-  ])("accepts %s without accepting an assigned value", (_label, content) => {
-    expect(memoryCredentialsThreat([content])).toBeNull();
-    expect(memoryCredentialsThreat([`${githubName}=${literal}`])).not.toBeNull();
+  const around: ReadonlyArray<[string, (text: string) => string]> = [
+    ["alone", text => text], ["in Markdown code", text => `Run \`${text}\` first`], ["in brackets", text => `Use <${text}> here`],
+    ["in a table", text => `| ${text} | ${literal} |`], ["in a command", text => `$(run ${text})`], ["in a sentence", text => `Use ${text}.`],
+    ["like a variable", text => `Use $${text} here`], ["after a reference", text => `$NAME ${text}`], ["on the next line", text => `Note\n${text}`],
+  ];
+  // The rules get no exception for references: each one let a real value through.
+  it.each(around)("refuses everything a shared rule matches: %s", (_label, wrap) => {
+    const long = "A".repeat(40);
+    const samples: Record<string, string> = {
+      anthropic_api_key: `sk-ant-api${long}`, openrouter_api_key: `sk-or-v1-${long}`, openai_api_key: `sk-${long}`, aws_access_key: `AKIA${"A".repeat(16)}`,
+      github_personal_token: keyLikeName, github_user_token: ["g", "hu_"].join("") + long, slack_bot_token: `xoxb-${long}`, slack_app_token: `xapp-${long}`,
+      notion_token: `ntn_${long}`, bearer_auth_token: ["Bear", "er "].join("") + long, private_key_block: ["-----BEGIN PRIVATE", " KEY-----"].join(""),
+      env_anthropic_key: ["ANTHROPIC", "_API_KEY"].join(""), env_openai_key: ["OPENAI", "_API_KEY"].join(""), env_openrouter_key: ["OPENROUTER", "_API_KEY"].join(""),
+      env_github_token: githubName, env_aws_secret: ["AWS", "_SEC", "RET_ACCESS", "_KEY"].join(""), env_database_url: envName,
+      password_assignment: `${password}=${"$NAME_OF"}`, secret_assignment: `${secret}=<${literal}>`, token_assignment: `${token}: ${"$(echo "}${literal})`,
+    };
+    expect(Object.keys(samples).sort()).toEqual(SECRET_PATTERNS.map(({ id }) => id).sort());
+    for (const [id, sample] of Object.entries(samples)) for (const check of [memoryFieldsThreat, memoryCredentialsThreat]) expect(check([wrap(sample)]), id).toContain("Blocked");
   });
 
   it.each([
@@ -118,12 +108,11 @@ describe("memory credential admission", () => {
     expect(memoryCredentialsThreat([`Use <${value}> here`])).not.toBeNull();
   });
 
-  it("inspects long bracket sequences while preserving placeholders", () => {
+  it("inspects long bracket sequences promptly", () => {
     const value = ["npm", "_", "A".repeat(24)].join("");
     const content = "<".repeat(100_000) + ` <${value}> ` + "<".repeat(100_000);
     const start = performance.now();
     expect(memoryCredentialsThreat([content])).not.toBeNull();
-    expect(memoryCredentialsThreat([`Use <your-${token}> or <API_KEY>`])).toBeNull();
     expect(performance.now() - start).toBeLessThan(5_000);
   }, 10_000);
 
@@ -141,44 +130,17 @@ describe("memory credential admission", () => {
 
   it.each([
     ["password", `${password}=${["12", "3"].join("")}`],
-    ["pin", `${["p", "in"].join("")}: ${["12", "3"].join("")}`],
-    ["pin flag", `--${["p", "in"].join("")}=${["12", "3"].join("")}`],
-    ["quoted pin", `user_${["p", "in"].join("")}="${["12", "3"].join("")}"`],
     ["secret token", `${secret}_${token}s=${["12", "3"].join("")}`],
     ["password per pass", `${password}PerPass=${["12", "3"].join("")}`],
     ["auth per pass", `auth_per_pass=${["12", "3"].join("")}`],
-    ["pin per pass", `${["p", "in"].join("")}_per_pass=${["12", "3"].join("")}`],
     ["pwd token count", `pwd_${token}s=${["12", "3"].join("")}`],
     ["secret", `${secret}: ${["12", "3"].join("")}`],
     ["auth", `auth: ${["12", "3"].join("")}`],
     ["single token", `${token}: ${["12", "3"].join("")}`],
     ["single pass word", `pass: ${["can", "dle"].join("")}`],
     ["single auth word", `auth: ${["can", "dle"].join("")}`],
-  ])("rejects %s without exempting ordinary prose and counts", (_label, content) => {
+  ])("rejects a short value: %s", (_label, content) => {
     expect(memoryCredentialsThreat([content])).not.toBeNull();
-    expect(memoryCredentialsThreat([`The reply used ${token}s: ${["12", "3"].join("")} in total`])).toBeNull();
-    expect(memoryCredentialsThreat(["All tests pass: see the log"])).toBeNull();
-  });
-
-  it.each([
-    ["token reservation", `reserve${token[0]!.toUpperCase() + token.slice(1)}s: ${["12", "3"].join("")}`],
-    ["tokens before", `${token}sBefore: ${["12", "3"].join("")}`],
-    ["token rate", `${token}sPerSecond: ${["1", "2"].join("")}`],
-    ["token total", `${token}s.total = ${["0", "1"].join("")};`],
-    ["tokens saved", `est${token[0]!.toUpperCase() + token.slice(1)}sSaved: ${["1", "2"].join("")}`],
-    ["per-pass count", `BYTES_PER_PASS: ${["1", "2"].join("")}`],
-    ["camel-case per-pass count", `responseMetadataBytesPerPass: ${["1", "2"].join("")}`],
-    ["pass timestamp", `nextPassAt = ${["0", "1"].join("")};`],
-    ["version pin", `box-pi-pin:${["2", ".", "3", ".", "4"].join("")}`],
-    ["pass counter", `for (let pass = ${["0", "1"].join("")}; pass < 3; pass++)`],
-  ])("accepts %s but not a numeric password", (_label, content) => {
-    expect(memoryCredentialsThreat([content])).toBeNull();
-    expect(memoryCredentialsThreat([`${password}=${["12", "3"].join("")}`])).not.toBeNull();
-  });
-
-  it("accepts pin identifiers while refusing numeric PINs", () => {
-    expect(memoryCredentialsThreat(["pin: ReleasePin; identity: CoreIdentity"])).toBeNull();
-    expect(memoryCredentialsThreat([`pin: ${["12", "3"].join("")}`])).not.toBeNull();
   });
 
   it("inspects deeply nested command values promptly", () => {
@@ -186,16 +148,7 @@ describe("memory credential admission", () => {
     const start = performance.now();
     const prefix = "auth=$(cmd ".repeat(depth);
     expect(memoryCredentialsThreat([prefix + `auth=${literal}` + ")".repeat(depth)])).not.toBeNull();
-    expect(memoryCredentialsThreat([prefix + "auth=$NAME" + ")".repeat(depth)])).toBeNull();
     expect(performance.now() - start).toBeLessThan(5_000);
-  }, 10_000);
-
-  it("bounds nested command references with sentence punctuation", () => {
-    const depth = 16_000;
-    const content = "auth=$(x ".repeat(depth) + "auth=$NAME" + ").".repeat(depth);
-    const start = performance.now();
-    expect(memoryCredentialsThreat([content])).toBeNull();
-    expect(performance.now() - start).toBeLessThan(2_500);
   }, 10_000);
 
   it("inspects a 1 MiB line with a credential-looking prefix promptly", () => {

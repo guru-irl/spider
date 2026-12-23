@@ -56,12 +56,9 @@ describe("write-approval staging (fail-closed)", () => {
     ctx = scope === "repo" ? makeMemDb() : makeGlobalMemDb();
     const notes = [
       "Always pass --password-store=basic for the browser.",
-      "GH_TOKEN=$(gh auth token -u someone) gh pr view",
-      "npm publish --token $NPM_TOKEN",
-      "Compaction reserve tokens: reserve enough room for a summary.",
-      `The $${["GITHUB", "TOKEN"].join("_")} variable is supplied by the environment.`,
-      `const ${["to", "ken"].join("")} = process.env.NAME;`,
-      `const ${["to", "ken"].join("")}: string = process.env.NAME;`,
+      "Set npm_config_offline=true, then run the build.",
+      "Leave enough room for a summary: compaction reserves tokens for it.",
+      "The browser asks for a password; the hub handles sign-in.",
     ];
     for (const content of notes) {
       const result = stageWrite(ctx.db, scope, { category: "tool-quirk", content, source: "user" }, { autoStage: true });
@@ -71,9 +68,9 @@ describe("write-approval staging (fail-closed)", () => {
     expect(listActive(ctx.db, scope).map(row => row.content).sort()).toEqual(notes.sort());
   });
 
-  it("embeds accepted notes whose harmless wording is cleaned for the queue", async () => {
+  it("embeds accepted notes unchanged", async () => {
     ctx = makeMemDb();
-    const notes = ["Use --password-store=basic for the browser.", "npm publish --token $NPM_TOKEN", "Compaction reserve tokens: reserve enough room."];
+    const notes = ["Use --password-store=basic for the browser.", `The review of commit ${"ab12".repeat(10)} covers password handling.`];
     for (const content of notes) {
       expect(stageWrite(ctx.db, "repo", { category: "tool-quirk", content, source: "user" }).status).toBe("active");
     }
@@ -81,9 +78,9 @@ describe("write-approval staging (fail-closed)", () => {
     const count = await drainEmbedQueue(ctx.db, { model: "fixture", dim: 384, async embed(texts) {
       seen.push(...texts); return texts.map(() => new Float32Array(384).fill(0.1));
     } });
-    expect(count).toBe(3);
-    expect(seen).toHaveLength(3);
-    expect(ctx.db.prepare("SELECT count(*) n FROM vector_map WHERE owner_kind='memory'").get()).toEqual({ n: 3 });
+    expect(count).toBe(2);
+    expect(seen.sort()).toEqual([...notes].sort());
+    expect(ctx.db.prepare("SELECT count(*) n FROM vector_map WHERE owner_kind='memory'").get()).toEqual({ n: 2 });
     expect(listActive(ctx.db, "repo").map(row => row.content).sort()).toEqual(notes.sort());
   });
 
@@ -118,7 +115,7 @@ describe("write-approval staging (fail-closed)", () => {
     const value = "madeup12".repeat(4);
     const result = stageWrite(ctx.db, "global", { category: "insight", content: `--option \"--token ${value}\"`, source: "user" });
     expect(result.status).toBe("rejected");
-    expect(result.reason).toMatch(/token/i);
+    expect(result.reason).toMatch(/cli secret/i);
     expect(result.reason).not.toContain(value);
   });
 

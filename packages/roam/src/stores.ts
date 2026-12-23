@@ -4,7 +4,6 @@ import { dirname, join, relative, sep } from "node:path";
 import { SCHEMA_VERSION, migrate, openDb, openDbReadOnly, readRoamMachineRole, type Db } from "@spider/db-core";
 import { MappingFenceError, PEER_ORIGIN_CONFLICT, applyBatch, applyBulkBatch } from "@spider/db-core/roam/apply";
 import { catalogReplica, replicaPath } from "@spider/db-core/roam/catalog";
-import { ensurePrivateStoreLink } from "@spider/db-core/roam/repo-map";
 import { isRoamUuid, storeScope, validateBatch } from "@spider/db-core/roam/codec";
 import { createReplicaEffects } from "@spider/db-core/roam/effects";
 import { createExportPolicy } from "@spider/db-core/roam/event-policy";
@@ -14,7 +13,7 @@ import { localEntries, writeLocal } from "@spider/db-core/roam/local-state";
 import { openRoamPathReadOnly, openRoamStoreReadOnly, roamStorePath } from "@spider/db-core/roam/reads";
 import { listStoreLinks, openLinkedStore, readStoreLink, withStoreLinkFence, type StoreLink } from "@spider/db-core/roam/store-links";
 import { enforcePrivateSqliteMode, reserveSqliteFile } from "@spider/db-core/roam/sqlite-file";
-import { assertPlannedStore, assertStartupUpgradeSafe, assertStoreMayCreate, readUpgrade } from "@spider/db-core/roam/upgrade-state";
+import { assertPlannedStore, assertStartupUpgradeSafe, assertStoreMayCreate } from "@spider/db-core/roam/upgrade-state";
 import type { ApplyReceipt, BatchArtifact, ReplicationHome, StoreKey } from "@spider/db-core/roam/types";
 import type { AgentPorts, RoamConfig, StorePort } from "./contracts";
 import { enableMemoryCapture } from "@spider/db-core/roam/seed";
@@ -156,14 +155,7 @@ export function createStorePort(config: RoamConfig, globalDb: Db, options: { all
       assertStartupUpgradeSafe(cached, SCHEMA_VERSION, config.machineId, scope);
       assertPlannedStore(globalDb, key, cached);
     }
-    if (!existsSync(file)) {
-      assertStoreMayCreate(globalDb, key);
-      const proof = readUpgrade(globalDb);
-      if (config.role === "hub" && file === replicaPath(globalDb, key) && (proof.kind === "native" || proof.kind === "upgrade")) {
-        ensurePrivateStoreLink(globalDb, key, config.machineId);
-        return openStore(key).db;
-      }
-    }
+    if (!existsSync(file)) assertStoreMayCreate(globalDb, key);
     privateDirectory(dirname(file));
     for (const suffix of ["-wal", "-shm"]) if (existsSync(file + suffix) && lstatSync(file + suffix).isSymbolicLink()) throw new Error("Unsafe store sidecar");
     const policy = { canonical: true, unsafe: () => new Error("Unsafe store destination") };

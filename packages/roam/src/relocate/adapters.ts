@@ -13,7 +13,8 @@ import { isMachineId } from "../machine-id";
 import { loadHerdrConfig } from "../host-config";
 import { sameIntercomRoute } from "./intercom-routes";
 import { writeLocal } from "@spider/db-core/roam/local-state";
-import { readRelease, readUpgrade } from "@spider/db-core/roam/upgrade-state";
+import { isUnprovedSeed, readPlan, readRelease, readUpgrade } from "@spider/db-core/roam/upgrade-state";
+import { listStoreLinks } from "@spider/db-core/roam/store-links";
 import type { MachineId } from "@spider/db-core/roam/types";
 import { resolveParticipantPi } from "../launcher";
 import { pullArtifact, retryMoveArtifact, stageArtifact, transferArtifact } from "../artifacts";
@@ -24,7 +25,7 @@ import type { CallOptions, Peer } from "../contracts";
 import { resolveControlMachine } from "../commands";
 import { createRelocateJournal, errorDiagnostic, json, parseMoveStoreLinks, parseContextCapture, parseContextInstall, parseContextPlan, parseHome, parsePreparedCapture, preparedDeltaLimit, preparedHeaderLimit, parsePlacement, parsePlacementV1, parseStartupRowsProof, text, object } from "./journal";
 import { callV0, createV0ArtifactTransport, decodeStopObservation, handleRelocateAgent, refusal, reviewLocalCheckout } from "./remote";
-import { createLocalRuntime, exactHome, requestLocalStop, SessionSeedBusy, seedBusyRefusal } from "./local";
+import { createLocalRuntime, exactHome, requestLocalStop, SessionSeedBusy, seedBusyRefusal, seedLocalWorktree } from "./local";
 import { captureContextSession, installContextArrival, rebuildContextReturn, stageContextArrival, stagingRoot, stopContextSource } from "./transfer";
 import { inspectNativeMoveSource, prepareNativeMoveSource, bindNativeMoveSource, nativeReturnLogicalPath, verifiedHubProjectPath } from "./ordinary-source";
 import { assertContextMoving, assertPinnedMoveLinks, contextMovingHome, authorizeContextDestination, inspectContextSource, localContextPlacement, moveMachineRole, nativeReturnPlacement, wireContextPlan } from "./context-placement";
@@ -264,9 +265,9 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
         if (destination.machineId !== request.destinationMachine || destination.nativeOrigin !== null)
           return refusal("home-conflict", "The destination returned a different placement.");
       }
-      // Release verification requires a contiguous cursor through the stopped cut.
-      // Sparse startup rows cannot advance that cursor, so use the full transfer.
-      const startupRows = source.machineId === hubMachineId && !release ? destinationAvailable.value.startupRows : undefined;
+      // Released moves need a contiguous cursor. Compared moves need every row.
+      // Sparse startup rows provide neither guarantee.
+      const startupRows = source.machineId === hubMachineId && !release && !compareRows ? destinationAvailable.value.startupRows : undefined;
       if (startupRows) prepareStartupIndex(placement, options);
       const plan = parseContextPlan({ version: 1, moveId, source, sourcePlacement: placement, destinationPlacement: destination,
         startedAt: options.clock.now(), ...(startupRows && { startupRows }), ...(compareRows && { compareRows: true }) });
@@ -431,6 +432,33 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
     if(!hub)throw new Error("Only the hub may mutate a v0 home");return withProcessLock(join(options.root,"roam","v0-locks"),id,() => withLedgerOperation(run),{timeoutMs:options.limits.controlMs});
   },...machines};
   const ports:ExactRelocatePorts={...shared,journal,initialSource,check,contextOnlyMove:true,
+    async prepareFirstMove(request, home) {
+      if (!hub || !options.config.enabled || !options.ledger || request.destinationMachine === sourceMachine ||
+          home && (home.machineId !== sourceMachine || home.state !== "running" || home.epoch !== 1 || home.moveId))
+        return { ok: true, value: undefined };
+      try {
+        if (!("manifest" in readUpgrade(options.globalDb))) return { ok: true, value: undefined };
+        const plan = readPlan(options.globalDb), root = request.sessionId;
+        if (plan.holders.some(pin => pin.machine === plan.hub && pin.key.startsWith("worktree:") && readRelease(options.globalDb, pin.key, root)))
+          return { ok: true, value: undefined };
+        const candidates = listStoreLinks(options.globalDb).filter(link => link.key.startsWith("worktree:")).flatMap(link => {
+          const db = options.ledger!.open(link.key);
+          return db.prepare("SELECT 1 FROM sessions WHERE id=?").get(root) ? [{ key: link.key, db }] : [];
+        });
+        if (candidates.length !== 1 || !isUnprovedSeed(candidates[0].db, candidates[0].key, root))
+          return { ok: true, value: undefined };
+        const checkHome = async () => {
+          if (!isDeepStrictEqual(await options.homes.read(root), home)) throw new Error("Session home changed during preparation");
+        };
+        await checkHome();
+        await seedLocalWorktree(candidates[0].db, candidates[0].key, root, 1, options, checkHome);
+        await checkHome();
+        return await sync(request.destinationMachine);
+      } catch (error) {
+        return error instanceof SessionSeedBusy ? seedBusyRefusal(error) : refusal("home-unavailable",
+          "The session could not be prepared for its first move.", "Run spider roam doctor on the hub before retrying.");
+      }
+    },
     publishHome: (home, machine) => machines.publishHome(home, machine, true, true),
     activate: (home, placement) => machines.activate(home, placement, placement.version === 1),
     async readExactHome(id) { return readExactHome(options.globalDb, id); },

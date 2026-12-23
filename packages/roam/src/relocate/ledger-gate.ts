@@ -6,6 +6,7 @@ import { openDbReadOnly, type Db } from "@spider/db-core";
 import { compareHlc } from "@spider/db-core/roam/hlc";
 import { LEDGER_DESCRIPTORS, LEDGER_ENTITIES, ledgerOwnerSql } from "@spider/db-core/roam/ledger-descriptors";
 import { DESCRIPTORS } from "@spider/db-core/roam/descriptors";
+import { EVENT_POLICIES } from "@spider/db-core/roam/event-policy";
 import { assertLedgerLoser, isLedgerChange } from "@spider/db-core/roam/ledger-import";
 import { ledgerImportOwner } from "@spider/db-core/roam/row-authority";
 import { canonicalScopedJson, portableEnvelope, readScopedStoreIdentity, scopedChangeDigest, scopedHomeDigest,
@@ -155,7 +156,14 @@ export function moveRows(db: Db, key: StoreKey, root: string): MoveRows {
     const rows = db.prepare(`SELECT ${d.columns.map(column => `source.${column}`).join(",")} FROM ${d.table} source
       WHERE ${owner} ORDER BY source.${d.key}`).iterate(...(ledger ? [key, root] : [root]));
     const hash = createHash("sha256").update("["); let count = 0;
-    for (const row of rows) { if (count++) hash.update(","); hash.update(canonicalScopedJson(row)); }
+    for (const row of rows) {
+      if (count++) hash.update(",");
+      const event = row as Record<string, unknown>;
+      if (kind === "run_events" && typeof event.type === "string" && Object.hasOwn(EVENT_POLICIES, event.type) && EVENT_POLICIES[event.type] !== "inert") {
+        const { tool: _tool, summary: _summary, payload: _payload, ...identity } = event;
+        hash.update(canonicalScopedJson(identity));
+      } else hash.update(canonicalScopedJson(row));
+    }
     return [kind, { count, digest: hash.update("]").digest("hex") }];
   })) as MoveRows;
   return db.raw.inTransaction ? read() : db.raw.transaction(read).deferred();
@@ -340,7 +348,7 @@ function inspect(db: Db, access: LedgerAccess | undefined, request: RelocateRequ
       (current?.state !== "moving" || access.movement(current.moveId).compareRows === true));
     return { kind: "unreleased" as const, unreleased: candidates[0] };
     } catch { throw new LedgerRefusal({ code: "home-unavailable", message: "This session can't move yet.",
-      nextStep: "Its folder or session wasn't set up for moves before the 22 December upgrade. Nothing is damaged." }); }
+      nextStep: "Its move preparation or store proof is incomplete or changed. Run spider roam doctor on the hub before retrying." }); }
   }
   const matches = [];
   for (const sender of plan.holders) {
@@ -401,7 +409,7 @@ function inspect(db: Db, access: LedgerAccess | undefined, request: RelocateRequ
     matches.push({ kind: "released" as const, sender, release, participants, value, cut, frozen, movement, planDigest: plan.digest, current: current ?? null });
   }
   if (!matches.length) throw new LedgerRefusal({ code: "home-unavailable", message: "This session can't move yet.",
-    nextStep: "Its folder or session wasn't set up for moves before the 22 December upgrade. Nothing is damaged." });
+    nextStep: "Its move preparation or store proof is incomplete or changed. Run spider roam doctor on the hub before retrying." });
   requireProof(matches.length === 1);
   return matches[0];
 }

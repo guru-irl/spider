@@ -218,9 +218,10 @@ describe("hub Ledger readback", () => {
     expect(result.ok).toBe(false);
     if (result.ok) throw Error("Expected a move refusal");
     expect(result.refusal.code).toBe("home-unavailable");
-    expect(`${result.refusal.message} ${result.refusal.nextStep}`).toBe(
-      "This session can't move yet. Its folder or session wasn't set up for moves before the 22 December upgrade. Nothing is damaged.",
-    );
+    expect(result.refusal.message).toBe("This session can't move yet.");
+    expect(result.refusal.nextStep).toContain("store proof");
+    expect(result.refusal.nextStep).toContain("spider roam doctor");
+    expect(result.refusal.nextStep).not.toContain("upgrade");
     expect(open).not.toHaveBeenCalled();
   });
 

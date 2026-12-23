@@ -307,6 +307,7 @@ try {
   ]);
   const stops: { id: string; machine: string }[] = [], launches: { id: string; machine: string }[] = [];
   let onStop: ((id: string) => void) | undefined, onInstall: (() => void) | undefined, onCall: ((kind: string) => void) | undefined;
+  let onReply: ((kind: string, reply: unknown) => void) | undefined;
   const processStart = (pid: number) => pid === process.pid || [...owners.values()].flat().some(owner => owner.pid === pid)
     ? "converted-fixture-process" : null;
   vi.spyOn(processIdentity, "processStartTime").mockImplementation(processStart);
@@ -348,6 +349,7 @@ try {
     });
   });
   const calls: string[] = [], runtimes = new Map<string, ReturnType<typeof createV0Runtime>>();
+  let dispatchQueue = Promise.resolve();
   const originalGlobal = paths.globalRoot;
   paths.globalRoot = f.sources[0].globalRoot;
   onTestFinished(() => { paths.globalRoot = originalGlobal; setGlobalDbPathForTests(null); });
@@ -356,6 +358,11 @@ try {
     async run() { throw new Error("Unexpected process"); }, async write() { throw new Error("Unexpected write"); },
     async read(_peer, file) { return readFileSync(file); },
     async exec(peer, argv, options) {
+      const previous = dispatchQueue;
+      let release!: () => void;
+      dispatchQueue = new Promise<void>(resolve => { release = resolve; });
+      await previous;
+      try {
       calls.push(peer.machineId);
       const input = JSON.parse(options.stdin!.toString());
       if (argv[3] === "resident-fence") return Buffer.from(JSON.stringify({ ...input, ok: true }));
@@ -370,11 +377,15 @@ try {
       process.env.PI_CODING_AGENT_DIR = join(f.root, peer.machineId, "agent");
       paths.globalRoot = target.options.root;
       setGlobalDbPathForTests(target.options.globalDb.raw.name);
-      try { return Buffer.from(JSON.stringify(await handleRelocateAgent(input, target.options))); }
-      finally {
+      try {
+        const reply = await handleRelocateAgent(input, target.options);
+        onReply?.(input.kind, reply);
+        return Buffer.from(JSON.stringify(reply));
+      } finally {
         process.env.SPIDER_GLOBAL_ROOT = prior.root; process.env.HOME = prior.home; process.env.PI_CODING_AGENT_DIR = prior.agent;
         paths.globalRoot = f.sources[0].globalRoot; setGlobalDbPathForTests(runtimes.get(HUB)!.options.globalDb.raw.name);
       }
+      } finally { release(); }
     },
   };
   for (const source of f.sources) {
@@ -431,11 +442,12 @@ try {
   }
   return { f, hub, runtimes, calls, stores, owners, stops, launches, nativeHub, nativeBox, oldTranscript, addOldWork, addSibling, freshFolder,
     onStop: (hook: (id: string) => void) => { onStop = hook; }, onInstall: (hook: () => void) => { onInstall = hook; },
-    onCall: (hook: (kind: string) => void) => { onCall = hook; } };
+    onCall: (hook: (kind: string) => void) => { onCall = hook; },
+    onReply: (hook: (kind: string, reply: unknown) => void) => { onReply = hook; } };
 }
 
 type Fixture = Awaited<ReturnType<typeof convertedFixture>>;
-type Case = "A" | "B" | "C" | "D" | "E";
+type Case = "A" | "C" | "D" | "E";
 
 // Snapshot the actual rows, not SQLite WAL bytes, which can be checkpointed by a reader.
 function databaseRows(path: string): unknown {
@@ -499,7 +511,6 @@ async function runCase(which: Case) {
   const planned = f.f.sources[0].projects[0].path;
   let id: SessionId, source: string, destination: string, file: string, transcript: string;
   if (which === "A") ({ projectFile: file, transcript } = f.nativeHub), id = LOCAL, source = HUB, destination = BOX;
-  else if (which === "B") { f.addOldWork(); id = OLD; source = HUB; destination = BOX; file = planned; transcript = f.oldTranscript; }
   else if (which === "C") { id = PARENT; source = HUB; destination = OTHER; file = planned;
     transcript = join(f.f.root, "sessions", "project", "2026-01-01T00-00-00-000Z_parent.jsonl"); }
   else if (which === "D") { const fresh = f.freshFolder(); id = fresh.id; source = HUB; destination = BOX;
@@ -524,10 +535,6 @@ async function runCase(which: Case) {
       expect(db.prepare("SELECT store_key FROM roam_meta").pluck().get()).toBeNull();
       expect(held(file)).toEqual([expect.objectContaining({ session_id: "orphan", text: "held original" })]);
     }
-    if (which === "B") {
-      expect(held(file)).toContainEqual(expect.objectContaining({ session_id: OLD, text: "unmoved work" }));
-      expect(readRelease(f.hub.options.globalDb, WORK_KEY, id)).toBeUndefined();
-    }
     if (which === "D") expect(readUpgrade(db).kind).toBe("fresh");
   } finally { db.close(); }
   const expected = sessionData(file, id);
@@ -540,31 +547,17 @@ async function runCase(which: Case) {
   const filesBefore = nonDatabaseFiles(f.f.root), transcriptBefore = readFileSync(transcript, "utf8");
   expect(f.owners.get(id)?.map(owner => owner.machine)).toEqual([source]);
   const result = await f.hub.services.relocate({ sessionId: id, destinationMachine: destination });
-  if (!result.ok) {
-    expect(result).toMatchObject({ ok: false, step: "check", moveId: null, refusal: { code: "home-unavailable" } });
-    if (which === "C" || which === "E") expect(result.home).toMatchObject({ sessionId: id, machineId: source, epoch: 1, state: "running" });
-    else expect(result.home).toBeNull();
-    expect(f.owners.get(id)?.map(owner => owner.machine)).toEqual([source]);
-    expect(f.stops).toEqual([]); expect(f.launches).toEqual([]); expect(f.calls).toEqual([]);
-    expect(dbFiles.map(path => [path, databaseRows(path)] as const)).toEqual(before);
-    expect(nonDatabaseFiles(f.f.root)).toEqual(filesBefore);
-    expect(readFileSync(transcript, "utf8")).toBe(transcriptBefore);
-    return;
-  }
-  if (!("placement" in result.value)) throw new Error("The running agent was not relocated");
-  expect(result.value).toMatchObject({ disposition: "relocated", home: { sessionId: id, machineId: destination, state: "running" } });
-  expect(f.owners.get(id)?.map(owner => owner.machine)).toEqual([destination]);
-  expect(readFileSync(result.value.placement.file, "utf8")).toContain(body);
-  const destinationDb = f.runtimes.get(destination)!.options.ledger!.open(result.value.placement.stores[0]);
-  expect(sessionData(destinationDb.raw.name, id)).toEqual(expected);
-  const returned = await f.hub.services.relocate({ sessionId: id, destinationMachine: source });
-  expect(returned).toMatchObject({ ok: true, value: { disposition: "relocated", home: { sessionId: id, machineId: source, state: "running" } } });
+  // Unplanned stores are not joined in this branch, so these moves must refuse.
+  expect(result).toMatchObject({ ok: false, step: "check", moveId: null, refusal: { code: "home-unavailable" } });
+  if (result.ok) throw new Error("Unplanned store unexpectedly moved");
+  if (which === "C" || which === "E") expect(result.home).toMatchObject({ sessionId: id, machineId: source, epoch: 1, state: "running" });
+  else expect(result.home).toBeNull();
   expect(f.owners.get(id)?.map(owner => owner.machine)).toEqual([source]);
-  expect(sessionData(file, id)).toEqual(expected);
-  expect(sessionData(destinationDb.raw.name, id)).toEqual(expected);
+  expect(f.stops).toEqual([]); expect(f.launches).toEqual([]); expect(f.calls).toEqual([]);
+  expect(dbFiles.map(path => [path, databaseRows(path)] as const)).toEqual(before);
   expect(dbFiles.map(path => [path, held(path)] as const)).toEqual(heldBefore);
-  expect(f.calls.every(machine => machine === source || machine === destination)).toBe(true);
-  expect.fail("The move now works. Replace the pinned refusal with this round-trip assertion.");
+  expect(nonDatabaseFiles(f.f.root)).toEqual(filesBefore);
+  expect(readFileSync(transcript, "utf8")).toBe(transcriptBefore);
 }
 
 it("refuses a planned receiver with a lagging cursor before stopping the source", async () => {
@@ -609,7 +602,212 @@ it("a converted agent moves to a lagging planned holder and straight back", asyn
 }, 90_000);
 
 it("A: moves an unplanned hub folder to a box and back", () => runCase("A"), 60_000);
-it("B: moves an old, never-moved session from a planned folder", () => runCase("B"), 60_000);
+it("B: moves an unseeded old session to a planned box and returns its new work", async () => {
+  const f = await convertedFixture();
+  f.addOldWork();
+  const source = f.hub.options.ledger!.open(WORK_KEY), target = f.runtimes.get(BOX)!.options.ledger!.open(WORK_KEY);
+  const original = sessionData(source.raw.name, OLD);
+  const heldSource = held(source.raw.name), heldTarget = held(target.raw.name);
+  expect(readRelease(f.hub.options.globalDb, WORK_KEY, OLD)).toBeUndefined();
+  expect(sessionData(target.raw.name, OLD).session).toEqual([]);
+  let syncedWhileRunning = false;
+  f.onCall(() => { if (!f.stops.length && f.owners.get(OLD)?.[0]?.machine === HUB) syncedWhileRunning = true; });
+  const outward = await f.hub.services.relocate({ sessionId: OLD, destinationMachine: BOX });
+  expect(outward, JSON.stringify(outward)).toMatchObject({ ok: true, value: { disposition: "relocated", home: { machineId: BOX, state: "running" } } });
+  if (!outward.ok || !("placement" in outward.value)) throw new Error("Agent did not move to box");
+  expect(syncedWhileRunning).toBe(true);
+  expect(f.owners.get(OLD)?.map(owner => owner.machine)).toEqual([BOX]);
+  expect(readFileSync(outward.value.placement.file, "utf8")).toContain(body);
+  expect(sessionData(target.raw.name, OLD)).toEqual(original);
+  commitChange(target, { project: WORK_KEY, sessionId: OLD }, { op: "add", operationId: "work-on-box",
+    goal: "work on box", doneWhen: "Verified", next: "Check" });
+  const withBoxWork = sessionData(target.raw.name, OLD);
+  expect(withBoxWork.ledger.ledger_work).toHaveLength(original.ledger.ledger_work.length + 1);
+  expect((await f.hub.sync.sync(BOX)).filter(row => row.code !== 0)).toEqual([]);
+  process.env.HOME = join(f.f.root, HUB); process.env.PI_CODING_AGENT_DIR = f.f.root;
+  const returned = await f.hub.services.relocate({ sessionId: OLD, destinationMachine: HUB });
+  expect(returned, JSON.stringify(returned)).toMatchObject({ ok: true, value: { disposition: "relocated", home: { machineId: HUB, state: "running" } } });
+  expect(f.owners.get(OLD)?.map(owner => owner.machine)).toEqual([HUB]);
+  expect(sessionData(source.raw.name, OLD)).toEqual(withBoxWork);
+  expect(held(source.raw.name)).toEqual(heldSource); expect(held(target.raw.name)).toEqual(heldTarget);
+}, 90_000);
+it.each(["child_supervisor", "child_transcript", "chain_steps"] as const)(
+  "moves a session with a rewritten %s event", async type => {
+    const f = await convertedFixture();
+    const source = f.hub.options.ledger!.open(WORK_KEY), target = f.runtimes.get(BOX)!.options.ledger!.open(WORK_KEY);
+    source.prepare("INSERT INTO runs(id,session_id,agent,status,origin_machine) VALUES ('child-run',?,'worker','done',?)").run(OLD, HUB);
+    const payload = JSON.stringify({ version: 1, directory: "/fixture/private", remaining: ["continue"] });
+    source.prepare("INSERT INTO run_events(uuid,run_id,session_id,ts,type,tool,summary,payload) VALUES ('child-event','child-run',?,1,?,'local tool','local summary',?)")
+      .run(OLD, type, payload);
+    const result = await f.hub.services.relocate({ sessionId: OLD, destinationMachine: BOX });
+    expect(result, JSON.stringify(result)).toMatchObject({ ok: true, value: { home: { machineId: BOX, state: "running" } } });
+    expect(f.owners.get(OLD)?.map(owner => owner.machine)).toEqual([BOX]);
+    const event = target.prepare("SELECT uuid,run_id,session_id,ts,type,tool,summary,payload FROM run_events WHERE uuid='child-event'").get() as Record<string, unknown>;
+    expect(event).toMatchObject({ uuid: "child-event", run_id: "child-run", session_id: OLD, ts: 1, type, tool: null, summary: null });
+    expect(event.payload).not.toBe(payload);
+  }, 90_000);
+
+it.each([
+  ["log", "tool", "changed tool"], ["log", "summary", "changed summary"], ["log", "payload", "changed payload"],
+  ["constructor", "payload", "changed payload"], ["child_supervisor", "ts", 2],
+] as const)("refuses a changed %s event %s", async (type, column, changed) => {
+  const f = await convertedFixture();
+  const source = f.hub.options.ledger!.open(WORK_KEY), target = f.runtimes.get(BOX)!.options.ledger!.open(WORK_KEY);
+  source.prepare("INSERT INTO runs(id,session_id,agent,status,origin_machine) VALUES ('child-run',?,'worker','done',?)").run(OLD, HUB);
+  source.prepare("INSERT INTO run_events(uuid,run_id,session_id,ts,type,tool,summary,payload) VALUES ('child-event','child-run',?,1,?,'tool','summary','{}')")
+    .run(OLD, type);
+  let damaged = false;
+  f.onInstall(() => {
+    if (damaged) return;
+    target.exec("UPDATE roam_meta SET importing=1");
+    try { target.prepare(`UPDATE run_events SET ${column}=? WHERE uuid='child-event'`).run(changed); }
+    finally { target.exec("UPDATE roam_meta SET importing=0"); }
+    damaged = true;
+  });
+  const result = await f.hub.services.relocate({ sessionId: OLD, destinationMachine: BOX });
+  expect(damaged).toBe(true);
+  expect(result).toMatchObject({ ok: false, refusal: { message: expect.stringContaining("run_events") } });
+  expect(f.owners.get(OLD)?.map(owner => owner.machine)).toEqual([HUB]);
+  expect(f.launches.filter(item => item.id === OLD && item.machine === BOX)).toEqual([]);
+}, 90_000);
+
+it("moves a run event written while the source stops", async () => {
+  const f = await convertedFixture();
+  const source = f.hub.options.ledger!.open(WORK_KEY), target = f.runtimes.get(BOX)!.options.ledger!.open(WORK_KEY);
+  source.prepare("INSERT INTO runs(id,session_id,agent,status,origin_machine) VALUES ('late-run',?,'worker','running',?)").run(OLD, HUB);
+  f.onStop(id => {
+    if (id === OLD) source.prepare("INSERT INTO run_events(uuid,run_id,session_id,ts,type,summary) VALUES ('late-event','late-run',?,1,'log','at stop')").run(OLD);
+  });
+  const result = await f.hub.services.relocate({ sessionId: OLD, destinationMachine: BOX });
+  expect(result, JSON.stringify(result)).toMatchObject({ ok: true, value: { home: { machineId: BOX, state: "running" } } });
+  expect(f.owners.get(OLD)?.map(owner => owner.machine)).toEqual([BOX]);
+  expect(target.prepare("SELECT uuid,run_id,session_id,type,summary FROM run_events WHERE uuid='late-event'").get())
+    .toEqual({ uuid: "late-event", run_id: "late-run", session_id: OLD, type: "log", summary: "at stop" });
+}, 90_000);
+
+it.each([["unreleased", OLD], ["released", PARENT]] as const)(
+  "moves a %s session that writes Ledger work while stopping", async (_kind, id) => {
+    const f = await convertedFixture();
+    const source = f.hub.options.ledger!.open(WORK_KEY), target = f.runtimes.get(BOX)!.options.ledger!.open(WORK_KEY);
+    f.onStop(stopped => {
+      if (stopped === id) commitChange(source, { project: WORK_KEY, sessionId: id }, { op: "add", operationId: "work-at-stop",
+        goal: "work at stop", doneWhen: "Verified", next: "Check" });
+    });
+    const result = await f.hub.services.relocate({ sessionId: id, destinationMachine: BOX });
+    expect(result, JSON.stringify(result)).toMatchObject({ ok: true, value: { home: { machineId: BOX, state: "running" } } });
+    expect(f.owners.get(id)?.map(owner => owner.machine)).toEqual([BOX]);
+    expect(target.prepare("SELECT goal FROM ledger_work WHERE session_id=? AND goal='work at stop'").get(id)).toEqual({ goal: "work at stop" });
+  }, 90_000);
+
+it("refuses a move-scoped operation addressed to the global store", async () => {
+  const f = await convertedFixture();
+  const options = f.runtimes.get(BOX)!.options;
+  const operation = { id: "global-cursor", machineId: BOX, expectedEpoch: null, kind: "cursor",
+    args: { storeKey: "global", sourceMachine: HUB, stream: HUB } };
+  const move = { hubMachineId: HUB, moveId: "v0-11111111-1111-4111-8111-111111111111", movingEpoch: 2 };
+  const direct = await handleRelocateAgent({ version: 1, kind: "data", operation, move: { ...move, storeKey: "global" } }, options);
+  expect(direct).toMatchObject({ ok: false, refusal: { code: "invalid-arguments" } });
+  const mismatched = await handleRelocateAgent({ version: 1, kind: "data", operation, move: { ...move, storeKey: WORK_KEY } }, options);
+  expect(mismatched).toMatchObject({ ok: false, refusal: { code: "home-conflict" } });
+}, 90_000);
+
+it("lets the hub reject a receiving row mismatch before committing the home", async () => {
+  const f = await convertedFixture();
+  f.addOldWork();
+  const target = f.runtimes.get(BOX)!.options.ledger!.open(WORK_KEY);
+  let damaged = false;
+  const replies: unknown[] = [];
+  f.onInstall(() => {
+    if (damaged) return;
+    target.exec("UPDATE roam_meta SET importing=1");
+    try { target.prepare("UPDATE ledger_work SET goal='different goal' WHERE session_id=?").run(OLD); }
+    finally { target.exec("UPDATE roam_meta SET importing=0"); }
+    damaged = true;
+  });
+  f.onReply((kind, reply) => { if (kind === "install") replies.push(reply); });
+  const result = await f.hub.services.relocate({ sessionId: OLD, destinationMachine: BOX });
+  expect(damaged).toBe(true);
+  expect(replies).toHaveLength(1);
+  expect(replies[0]).toMatchObject({ ok: true, value: { installed: { proof: { rows: { ledger_work: { count: 1 } } } } } });
+  expect(result).toMatchObject({ ok: false, step: "install-destination", refusal: { message: expect.stringContaining("ledger_work") } });
+  expect(f.owners.get(OLD)?.map(owner => owner.machine)).toEqual([HUB]);
+  expect(f.launches.filter(item => item.id === OLD && item.machine === BOX)).toEqual([]);
+}, 90_000);
+
+it("moves the same agent four times with new rows on both machines", async () => {
+  const f = await convertedFixture();
+  const hubStore = f.hub.options.ledger!.open(WORK_KEY), boxStore = f.runtimes.get(BOX)!.options.ledger!.open(WORK_KEY);
+  for (let trip = 0; trip < 4; trip++) {
+    const from = trip % 2 === 0 ? HUB : BOX, to = trip % 2 === 0 ? BOX : HUB;
+    const current = from === HUB ? hubStore : boxStore;
+    current.prepare("INSERT INTO runs(id,session_id,agent,status,origin_machine) VALUES (?,?, 'worker','done',?)")
+      .run(`trip-run-${trip}`, OLD, from);
+    current.prepare("INSERT INTO run_events(uuid,run_id,session_id,ts,type,payload) VALUES (?,?,?,?,?,?)")
+      .run(`trip-event-${trip}`, `trip-run-${trip}`, OLD, trip + 1, trip % 2 ? "child_supervisor" : "log",
+        JSON.stringify({ version: 1, directory: "/fixture/private" }));
+    commitChange(current, { project: WORK_KEY, sessionId: OLD }, { op: "add", operationId: `trip-work-${trip}`,
+      goal: `trip work ${trip}`, doneWhen: "Verified", next: "Check" });
+    expect((await f.hub.sync.sync(BOX)).filter(row => row.code !== 0)).toEqual([]);
+    process.env.HOME = join(f.f.root, HUB); process.env.PI_CODING_AGENT_DIR = f.f.root;
+    const result = await f.hub.services.relocate({ sessionId: OLD, destinationMachine: to });
+    expect(result, JSON.stringify({ trip, result })).toMatchObject({ ok: true, value: { home: { machineId: to, state: "running" } } });
+    expect(f.owners.get(OLD)?.map(owner => owner.machine)).toEqual([to]);
+    expect((await f.hub.sync.sync(BOX)).filter(row => row.code !== 0)).toEqual([]);
+    for (const store of [hubStore, boxStore]) {
+      expect(store.prepare("SELECT count(*) FROM runs WHERE session_id=?").pluck().get(OLD)).toBe(trip + 1);
+      expect(store.prepare("SELECT count(*) FROM run_events WHERE session_id=?").pluck().get(OLD)).toBe(trip + 1);
+      expect(store.prepare("SELECT count(*) FROM ledger_work WHERE session_id=?").pluck().get(OLD)).toBe(trip + 1);
+      expect(store.prepare("SELECT id FROM runs WHERE id=?").get(`trip-run-${trip}`)).toBeDefined();
+      expect(store.prepare("SELECT uuid FROM run_events WHERE uuid=?").get(`trip-event-${trip}`)).toBeDefined();
+      expect(store.prepare("SELECT goal FROM ledger_work WHERE session_id=? AND goal=?").get(OLD, `trip work ${trip}`)).toBeDefined();
+    }
+  }
+}, 120_000);
+
+it.each([["before commit", "stage-transcript"], ["after commit", "finalize-arrival"]] as const)(
+  "recovers one retry after a lost link %s", async (point, trigger) => {
+    const f = await convertedFixture();
+    f.addOldWork();
+    let online = true, fired = false;
+    f.onCall(kind => {
+      if (!fired && kind === trigger) { fired = true; online = false; }
+      if (!online) throw new Error("fixture link lost");
+    });
+    const failed = await f.hub.services.relocate({ sessionId: OLD, destinationMachine: BOX });
+    expect(fired).toBe(true);
+    expect(failed.ok).toBe(false);
+    expect((f.owners.get(OLD) ?? []).length).toBeLessThanOrEqual(1);
+    if (point === "after commit") expect(await f.hub.homes.read(OLD)).toMatchObject({ machineId: BOX, state: "running" });
+    else expect(await f.hub.homes.read(OLD)).toMatchObject({ machineId: HUB });
+    online = true;
+    expect((await f.hub.sync.sync(BOX)).filter(row => row.code !== 0)).toEqual([]);
+    process.env.HOME = join(f.f.root, HUB); process.env.PI_CODING_AGENT_DIR = f.f.root;
+    const retried = await f.hub.services.relocate({ sessionId: OLD, destinationMachine: BOX });
+    expect(retried, JSON.stringify(retried)).toMatchObject({ ok: true, value: { home: { machineId: BOX, state: "running" } } });
+    expect(f.owners.get(OLD)?.map(owner => owner.machine)).toEqual([BOX]);
+  }, 90_000);
+
+it("refuses an unavailable first sync while the source keeps running", async () => {
+  const f = await convertedFixture();
+  f.addOldWork();
+  vi.spyOn(f.hub.sync, "sync").mockRejectedValueOnce(new Error("fixture link unavailable"));
+  const result = await f.hub.services.relocate({ sessionId: OLD, destinationMachine: BOX });
+  expect(result).toMatchObject({ ok: false, step: "check", refusal: { code: "sync-failed" } });
+  expect(f.owners.get(OLD)?.map(owner => owner.machine)).toEqual([HUB]);
+  expect(f.stops).toEqual([]); expect(f.launches).toEqual([]);
+}, 90_000);
+
+it("refuses foreign rows during first-move preparation without stopping", async () => {
+  const f = await convertedFixture();
+  f.addOldWork();
+  const source = f.hub.options.ledger!.open(WORK_KEY);
+  source.prepare("INSERT INTO runs(id,session_id,agent,status,origin_machine) VALUES ('foreign',?,'worker','done',?)").run(OLD, BOX);
+  const result = await f.hub.services.relocate({ sessionId: OLD, destinationMachine: BOX });
+  expect(result).toMatchObject({ ok: false, step: "check" });
+  expect(f.owners.get(OLD)?.map(owner => owner.machine)).toEqual([HUB]);
+  expect(f.stops).toEqual([]); expect(f.launches).toEqual([]);
+}, 90_000);
+
 it("C: moves a planned folder to a box that never held it", () => runCase("C"), 60_000);
 it("D: moves a folder created after conversion", () => runCase("D"), 60_000);
 it("E: moves a box-only folder to the hub and back", () => runCase("E"), 60_000);
@@ -635,30 +833,16 @@ it("F: a second agent can use a native store after its first agent", async () =>
   } finally { db.close(); }
 }, 60_000);
 
-// The current gate refuses the first move, before the second can be tried.
-// This acceptance case turns red once both moves and the round trip work.
-it.fails("F: moves a second agent after the first left the same folder", async () => {
+it("F: refuses the first agent in an unplanned folder before trying its sibling", async () => {
   const f = await convertedFixture();
-  const transcript = f.addSibling(), expected = sessionData(f.nativeHub.projectFile, SIBLING);
+  f.addSibling();
   const originalHeld = held(f.nativeHub.projectFile);
   const first = await f.hub.services.relocate({ sessionId: LOCAL, destinationMachine: BOX });
-  if (!first.ok || !("placement" in first.value)) throw new Error(`First agent did not move: ${JSON.stringify(first)}`);
-  expect(f.owners.get(LOCAL)?.map(owner => owner.machine)).toEqual([BOX]);
+  expect(first).toMatchObject({ ok: false, step: "check", refusal: { code: "home-unavailable" } });
+  expect(f.owners.get(LOCAL)?.map(owner => owner.machine)).toEqual([HUB]);
   expect(f.owners.get(SIBLING)?.map(owner => owner.machine)).toEqual([HUB]);
-  const second = await f.hub.services.relocate({ sessionId: SIBLING, destinationMachine: BOX });
-  if (!second.ok || !("placement" in second.value)) throw new Error(`Second agent did not move: ${JSON.stringify(second)}`);
-  expect(f.owners.get(SIBLING)?.map(owner => owner.machine)).toEqual([BOX]);
-  expect(readFileSync(second.value.placement.file, "utf8")).toContain(body);
-  const destination = f.runtimes.get(BOX)!.options.ledger!.open(second.value.placement.stores[0]);
-  expect(sessionData(destination.raw.name, SIBLING)).toEqual(expected);
-  const returned = await f.hub.services.relocate({ sessionId: SIBLING, destinationMachine: HUB });
-  expect(returned).toMatchObject({ ok: true, value: { disposition: "relocated", home: { machineId: HUB, state: "running" } } });
-  expect(f.owners.get(SIBLING)?.map(owner => owner.machine)).toEqual([HUB]);
-  expect(readFileSync(transcript, "utf8")).toContain(body);
-  expect(sessionData(f.nativeHub.projectFile, SIBLING)).toEqual(expected);
-  expect(sessionData(destination.raw.name, SIBLING)).toEqual(expected);
+  expect(f.stops).toEqual([]); expect(f.launches).toEqual([]);
   expect(held(f.nativeHub.projectFile)).toEqual(originalHeld);
-  expect(f.calls.every(machine => machine === BOX)).toBe(true);
 }, 90_000);
 
 it("refuses a converted session when its saved upgrade release is lost", async () => {
@@ -756,7 +940,7 @@ it("moves a seeded agent that has no upgrade release", async () => {
   expect(stopped).toMatchObject({ kind: "applied", home: { machineId: HUB, state: "stopped" } });
 }, 90_000);
 
-it.each(["seed", "source link", "source root proof", "destination link", "destination root proof", "prior home", "prior move", "destination"] as const)("refuses %s before stopping an unreleased agent", async fault => {
+it("completes an unfinished seed before allowing an unreleased move", async () => {
   const f = await convertedFixture();
   f.addOldWork();
   const source = f.hub.options.ledger!.open(WORK_KEY);
@@ -764,7 +948,22 @@ it.each(["seed", "source link", "source root proof", "destination link", "destin
   do { seeded = seedSession(source, OLD, 1, WORK_KEY, 65_536, f.hub.options.globalDb); } while (!seeded.complete && !seeded.retryable);
   expect(seeded.complete).toBe(true);
   expect((await f.hub.sync.sync(BOX)).filter(row => row.code !== 0)).toEqual([]);
-  if (fault === "seed") source.prepare("UPDATE roam_seed_progress SET complete=0 WHERE session_id=? AND entity='run_events'").run(OLD);
+  source.prepare("UPDATE roam_seed_progress SET complete=0 WHERE session_id=? AND entity='run_events'").run(OLD);
+  expect(await f.hub.adapters.ports.verifyLedger({ sessionId: OLD, destinationMachine: BOX }, null, "enter")).toMatchObject({ ok: false });
+  expect(f.stops).toEqual([]);
+  const moved = await f.hub.services.relocate({ sessionId: OLD, destinationMachine: BOX });
+  expect(moved, JSON.stringify(moved)).toMatchObject({ ok: true, value: { home: { machineId: BOX, state: "running" } } });
+  expect(f.owners.get(OLD)?.map(owner => owner.machine)).toEqual([BOX]);
+}, 90_000);
+
+it.each(["source link", "source root proof", "destination link", "destination root proof", "prior home", "prior move", "destination"] as const)("refuses %s before stopping an unreleased agent", async fault => {
+  const f = await convertedFixture();
+  f.addOldWork();
+  const source = f.hub.options.ledger!.open(WORK_KEY);
+  let seeded;
+  do { seeded = seedSession(source, OLD, 1, WORK_KEY, 65_536, f.hub.options.globalDb); } while (!seeded.complete && !seeded.retryable);
+  expect(seeded.complete).toBe(true);
+  expect((await f.hub.sync.sync(BOX)).filter(row => row.code !== 0)).toEqual([]);
   if (fault === "source root proof") source.prepare("UPDATE roam_ledger_upgrade SET proof=json_set(proof,'$.roots',?) WHERE k='[\"store\"]'").run("0".repeat(64));
   if (fault === "prior home") {
     f.hub.options.globalDb.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,updated_at,state) VALUES (?,?,1,1,'running')").run(OLD, HUB);
@@ -782,6 +981,7 @@ it.each(["seed", "source link", "source root proof", "destination link", "destin
   const before = await f.hub.homes.read(OLD);
   const result = await f.hub.services.relocate({ sessionId: OLD, destinationMachine: fault === "destination" ? "44444444-4444-4444-8444-444444444444" : BOX });
   expect(result).toMatchObject({ ok: false, step: "check" });
+  if (fault === "prior move" && !result.ok) expect(result.refusal.nextStep).not.toContain("upgrade");
   expect(await f.hub.homes.read(OLD)).toEqual(before);
   expect(f.owners.get(OLD)?.map(owner => owner.machine)).toEqual([HUB]);
   expect(f.stops).toEqual([]); expect(f.launches).toEqual([]);
@@ -837,7 +1037,8 @@ it.each(["sessions", "runs", "run_events", "ledger_owners", "ledger_work", "ledg
   process.env.HOME = join(f.f.root, HUB); process.env.PI_CODING_AGENT_DIR = f.f.root;
   const result = await f.hub.services.relocate({ sessionId: OLD, destinationMachine: BOX });
   expect(damaged).toBe(true);
-  expect(result).toMatchObject({ ok: false, refusal: { message: expect.stringContaining(kind) } });
+  expect(result).toMatchObject({ ok: false, refusal: { message: kind === "sessions"
+    ? "The receiving stores or exact transcript could not be proved before home commit." : expect.stringContaining(kind) } });
   expect(await f.hub.homes.read(OLD)).toMatchObject({ machineId: HUB, state: "running" });
   expect(f.launches.filter(item => item.id === OLD && item.machine === BOX)).toEqual([]);
   expect(f.owners.get(OLD)?.map(owner => owner.machine)).toEqual([HUB]);

@@ -250,6 +250,7 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
       const checkTiming = beginTiming("check");
       entered = true;
       home = await ports.homes.read(request.sessionId);
+      if (ports.prepareFirstMove) value(await ports.prepareFirstMove(request, home));
       value(await ports.verifyLedger(request, home, "enter"));
       if (home?.moveId) value(await ports.verifyLedger(request, home, "resume"));
       let checkedFirst: RelocateCheckpoint | undefined;

@@ -31,7 +31,7 @@ import { readinessDeadline, type ReadinessDeadline } from "./local-stop";
 import { assertParkedGeneration, assertParkedRoute, capturePreparedDelta, parkedGeneration, rebuildPreparedArtifact, recordParkedDeparture } from "./prepared-transcript";
 import type { PreparedCaptureV1 } from "./types";
 import { verifyStartupArrival } from "./startup-rows";
-import { moveRowKinds, moveRows } from "./ledger-gate";
+import { moveRows } from "./ledger-gate";
 import type { ArrivalNote, ArrivalStoreProof, ContextCapturedSession, ContextInstalledSession, ContextRelocatePlan, LegacyRelocatePlan,
   RelocateAdapterOptions, SettledHome, StartupRowsProof, V0RefusalCode, V0Result } from "./types";
 
@@ -264,7 +264,7 @@ export function readArrivalThrough(db: Db, cut: StoreCut): number | undefined {
 
 /** Prove the exact admitted startup rows or the two real contiguous cursors. */
 export function verifyArrivalStores(plan: ContextRelocatePlan, cuts: readonly StoreCut[], options: RelocateAdapterOptions,
-  busyTimeoutMs = 1_000, startupRows?: StartupRowsProof, committedHome?: SettledHome, sourceRows?: ContextCapturedSession["rows"]): ArrivalStoreProof {
+  busyTimeoutMs = 1_000, startupRows?: StartupRowsProof, committedHome?: SettledHome): ArrivalStoreProof {
   const placement = plan.destinationPlacement;
   parseStoreCuts(cuts, placement, plan.source.machineId);
   assertPinnedMoveLinks(plan, "destination", options);
@@ -273,8 +273,6 @@ export function verifyArrivalStores(plan: ContextRelocatePlan, cuts: readonly St
     const db = openLinkedStore(options.globalDb, links[0], file => openDbReadOnly(file, { busyTimeoutMs }));
     try { return moveRows(db, links[0].key, placement.sessionId); } finally { db.close(); }
   })() : undefined;
-  if (sourceRows && rows) for (const kind of moveRowKinds) if (!isDeepStrictEqual(sourceRows[kind], rows[kind]))
-    throw new MoveRefusal("install-failed", `The ${kind} rows differ between the source and destination.`);
   const session = { sessionId: placement.sessionId, originMachine: placement.historyMachine, ...(rows && { rows }) };
   if (plan.startupRows || startupRows) verifyStartupArrival(plan, cuts, startupRows, links, options, busyTimeoutMs, committedHome);
   if (startupRows) return { ...session, stores: links, startupRows: { ...startupRows, cuts } };
@@ -395,7 +393,7 @@ export async function installContextArrival(plan: ContextRelocatePlan, captured:
         assertParkedRoute(plan, options.config.peers);
         // This is the placement Pi will consume. Roll its publication back if either store cannot be proved.
         writeLocalRecord(options.globalDb, "relocate-managed", placement.sessionId, placement);
-        const proof = verifyArrivalStores(plan, cuts, options, 1_000, startupRows, undefined, captured.rows);
+        const proof = verifyArrivalStores(plan, cuts, options, 1_000, startupRows);
         recordLocation(options.globalDb, { sessionId: placement.sessionId, stores: placement.stores, file: placement.file, cwd: placement.cwd, home });
         if (home.state === "stopped") {
           const stores = createStorePort(options.config, options.globalDb);

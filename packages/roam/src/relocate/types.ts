@@ -230,6 +230,7 @@ export interface SessionMachinePorts {
 }
 export interface RelocatePorts extends SessionMachinePorts, Partial<ArrivalFinalizer> {
   verifyLedger: import("../ledger-upgrade-contracts").VerifyLedger;
+  prepareFirstMove?(request: RelocateRequest, home: RelocateHome | null): Promise<V0Result<void>>;
   homes: HomeStore;
   journal: RelocateJournal;
   relocateMachineTarget?(machineId: MachineId): string;

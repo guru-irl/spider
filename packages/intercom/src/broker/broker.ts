@@ -2413,15 +2413,6 @@ class IntercomBroker {
     }
   }
 
-  private clearAskEdgesForSession(sessionKey: string): void {
-    for (const [messageId, edge] of this.askEdges) {
-      if (edge.from === sessionKey || edge.to === sessionKey) {
-        this.askEdges.delete(messageId);
-        this.removePendingAskRecord(messageId, edge.scopeId);
-      }
-    }
-  }
-
   private writePendingAskRecord(message: Message, from: ConnectedSession, target: SessionInfo, createdAt: number): void {
     ensurePendingAskRecordDir();
     const record: PendingAskRecord = {

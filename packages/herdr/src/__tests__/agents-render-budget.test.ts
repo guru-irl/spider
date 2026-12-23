@@ -134,7 +134,7 @@ function fixture(version: SpacesAVersion, count: number, finished: number, prese
   return {
     state, config, view, cx, timers, flush, step, render, text,
     pollFeeds() { timers.find(timer => timer.ms === 1000)!.callback(cx); }, storage, storageWrites, sharedState, execCalls, runCalls, openPopups,
-    find: findRow,
+    find,
     get feedReads() { return feedReads; },
     get sharedWrites() { return sharedWrites; },
     sharedWritesFor(key: string) { return sharedWriteKeys.filter(written => written === key).length; },
@@ -489,8 +489,8 @@ function localInventory(count = 1) {
   return { ...h, start, clock, snapshot, idle, refresh, parent, children, toggle };
 }
 
-function findRow(node: any, id: string): any {
-  return node?.styles?.id?.[0] === id ? node : node?.items?.map((item: any) => findRow(item, id)).find(Boolean);
+function find(node: any, id: string): any {
+  return node?.styles?.id?.[0] === id ? node : node?.items?.map((item: any) => find(item, id)).find(Boolean);
 }
 
 function selectedAgents(h: ReturnType<typeof fixture>, addresses: string[]) {
@@ -1042,7 +1042,6 @@ it('0.1.18 sidebar insets Agents and draws a square child branch', async () => {
 for (const version of ['0.1.21'] as const) {
   it(`${version}: bounds saved expansions and prunes only after a complete feed load`, async () => {
     const h = closingFixture(version, 1, 0), first = h.state.feeds[0].runs.rows[0];
-    const find = (node: any, id: string): any => node?.styles?.id?.[0] === id ? node : node?.items?.map((item: any) => find(item, id)).find(Boolean);
     for (let i = 0; i < 250; i++) {
       const id = `saved-${i}`, viewer = `viewer-${i}`;
       h.state.feeds[0].runs.rows.push({ ...first, id, viewer });
@@ -1085,7 +1084,6 @@ for (const version of ['0.1.21'] as const) {
 
   it(`${version}: one truncated feed protects keys across every feed`, async () => {
     const h = closingFixture(version, 2, 0);
-    const find = (node: any, id: string): any => node?.styles?.id?.[0] === id ? node : node?.items?.map((item: any) => find(item, id)).find(Boolean);
     for (let i = 0; i < 2; i++) h.state.terminals.push({ address: `native-${i}`, parent: `v${i}`, state: 'live', status: 'idle', labels: {} });
     const refresh = async () => {
       h.state.feeds[0].revision++; h.state.feeds[1].revision++; h.view.spiderReloadAt = -Infinity;
@@ -1105,7 +1103,6 @@ for (const version of ['0.1.21'] as const) {
 
   it(`${version}: retains saved keys through feed errors and prunes them after recovery`, async () => {
     const h = closingFixture(version, 1, 0), first = h.state.feeds[0].runs.rows[0];
-    const find = (node: any, id: string): any => node?.styles?.id?.[0] === id ? node : node?.items?.map((item: any) => find(item, id)).find(Boolean);
     h.state.terminals.push({ address: 'child', parent: 'v0', state: 'live', status: 'idle', labels: {} });
     const refresh = async () => {
       h.state.feeds[0].revision++; h.view.spiderReloadAt = -Infinity;
@@ -1145,7 +1142,6 @@ for (const version of ['0.1.21'] as const) {
 
   it(`${version}: finished count follows subagent expansion`, async () => {
     const h = closingFixture(version, 1, 0), first = h.state.feeds[0].runs.rows[0], now = Date.now();
-    const find = (node: any, id: string): any => node?.styles?.id?.[0] === id ? node : node?.items?.map((item: any) => find(item, id)).find(Boolean);
     h.state.feeds[0].runs.rows.push({ ...first, id: 'nested-done', name: 'Nested done', status: 'done', finishedAt: now - 1000, viewer: 'nested-viewer' },
       { ...first, id: 'root-done', name: 'Root done', status: 'done', finishedAt: now - 1000, viewer: null });
     h.state.terminals.push({ address: 'nested-viewer', parent: 'v0', state: 'finished', status: 'idle', finishedAt: now - 1000, exitCode: 0, reason: 'exited',
@@ -1164,7 +1160,6 @@ for (const version of ['0.1.21'] as const) {
 
   it(`${version}: a leaf has no chevron, stays aligned, and gains and loses one with a child`, async () => {
     const h = closingFixture(version, 1, 0), first = h.state.feeds[0].runs.rows[0];
-    const find = (node: any, id: string): any => node?.styles?.id?.[0] === id ? node : node?.items?.map((item: any) => find(item, id)).find(Boolean);
     h.state.feeds[0].runs.rows.push({ ...first, id: 'peer', name: 'Peer', viewer: 'peer-viewer' });
     h.state.terminals.push({ address: 'peer-viewer', parent: 't0', state: 'live', status: 'working',
       labels: { 'spider.kind': 'subagent-viewer', 'spider.session': 's0', 'spider.run': 'peer' } },
@@ -1187,7 +1182,6 @@ for (const version of ['0.1.21'] as const) {
 
   it.each(['run', 'console'] as const)(`${version}: a projected %s can be revealed from its parent`, async kind => {
     const h = closingFixture(version, 1, 0), first = h.state.feeds[0].runs.rows[0];
-    const find = (node: any, id: string): any => node?.styles?.id?.[0] === id ? node : node?.items?.map((item: any) => find(item, id)).find(Boolean);
     await h.ready(); expect(find(h.render(), 'child-fold-live0')).toBeUndefined();
     if (kind === 'run') {
       h.state.feeds[0].runs.rows.push({ ...first, id: 'nested-live', name: 'Nested live', viewer: 'nested-live-viewer' });
@@ -1214,7 +1208,6 @@ for (const version of ['0.1.21'] as const) {
 
   it(`${version}: an unavailable hidden console alone does not make a subagent expandable`, async () => {
     const h = closingFixture(version, 1, 0);
-    const find = (node: any, id: string): any => node?.styles?.id?.[0] === id ? node : node?.items?.map((item: any) => find(item, id)).find(Boolean);
     await h.ready();
     h.state.terminals.push({ address: 'box-1.invalid/console', parent: 't0', state: 'live', status: 'idle',
       labels: { 'spider.kind': 'remote-console', 'spider.session': 's0', 'spider.run': 'live0', 'spider.machine': 'box-1.invalid' } });
@@ -1237,7 +1230,6 @@ for (const version of ['0.1.21'] as const) {
 
   it(`${version}: a retained console makes its parent expandable through finished history`, async () => {
     const h = closingFixture(version, 1, 0), now = Date.now();
-    const find = (node: any, id: string): any => node?.styles?.id?.[0] === id ? node : node?.items?.map((item: any) => find(item, id)).find(Boolean);
     h.state.terminals.push({ address: 'old-console', parent: 't0', state: 'finished', status: 'idle', finishedAt: now - 1000, exitCode: 0, reason: 'exited',
       labels: { 'spider.kind': 'remote-console', 'spider.session': 's0', 'spider.run': 'live0' } });
     await h.ready(); let root = h.render();
@@ -1253,7 +1245,6 @@ for (const version of ['0.1.21'] as const) {
 
   it(`${version}: showing finished history exposes an otherwise hidden console group`, async () => {
     const h = closingFixture(version, 1, 0), first = h.state.feeds[0].runs.rows[0];
-    const find = (node: any, id: string): any => node?.styles?.id?.[0] === id ? node : node?.items?.map((item: any) => find(item, id)).find(Boolean);
     h.state.feeds[0].runs.rows.push({ ...first, id: 'root-done', status: 'done', finishedAt: Date.now() - 1000, viewer: null });
     h.state.terminals.push({ address: 'box-1.invalid/console', parent: 't0', state: 'live', status: 'idle',
       labels: { 'spider.kind': 'remote-console', 'spider.session': 's0', 'spider.run': 'live0', 'spider.machine': 'box-1.invalid' } });
@@ -1268,7 +1259,6 @@ for (const version of ['0.1.21'] as const) {
 
   it(`${version}: the chevron follows which finished run retention selects`, async () => {
     const h = closingFixture(version, 1, 0), first = h.state.feeds[0].runs.rows[0], now = Date.now();
-    const find = (node: any, id: string): any => node?.styles?.id?.[0] === id ? node : node?.items?.map((item: any) => find(item, id)).find(Boolean);
     const rootDone = { ...first, id: 'root-done', status: 'done', finishedAt: now - 1000, viewer: null };
     const nestedDone = { ...first, id: 'nested-done', status: 'done', finishedAt: now - 2000, viewer: 'nested-viewer' };
     const nestedViewer = { address: 'nested-viewer', parent: 'v0', state: 'finished', status: 'idle', finishedAt: now - 2000, exitCode: 0, reason: 'exited',
@@ -1289,7 +1279,6 @@ for (const version of ['0.1.21'] as const) {
   it(`${version}: the last summarized child's chevron expires with retention`, async () => {
     const now = Date.now(), clock = vi.spyOn(Date, 'now').mockReturnValue(now);
     const h = fixture(version, 1, 0), first = h.state.feeds[0].runs.rows[0];
-    const find = (node: any, id: string): any => node?.styles?.id?.[0] === id ? node : node?.items?.map((item: any) => find(item, id)).find(Boolean);
     h.config.retention.completedHours = 0.001;
     h.state.feeds[0].runs.rows.push({ ...first, id: 'nested-done', status: 'done', finishedAt: now - 1000, viewer: 'nested-viewer' });
     h.state.terminals.push({ address: 'nested-viewer', parent: 'v0', state: 'finished', status: 'idle', finishedAt: now - 1000, exitCode: 0, reason: 'exited',
@@ -1303,7 +1292,6 @@ for (const version of ['0.1.21'] as const) {
 
   it(`${version}: a summarized descendant makes its parent expandable until it is removed`, async () => {
     const h = closingFixture(version, 1, 0), first = h.state.feeds[0].runs.rows[0];
-    const find = (node: any, id: string): any => node?.styles?.id?.[0] === id ? node : node?.items?.map((item: any) => find(item, id)).find(Boolean);
     const refresh = async () => {
       h.state.feeds[0].revision++; h.view.spiderReloadAt = -Infinity;
       await h.view.reloadSpiderFeeds(); h.view.spiderRequestRefresh(); await h.flush();
@@ -1328,7 +1316,6 @@ for (const version of ['0.1.21'] as const) {
 
   it(`${version}: a folded native descendant can reveal summarized runs`, async () => {
     const h = closingFixture(version, 1, 0), first = h.state.feeds[0].runs.rows[0], now = Date.now();
-    const find = (node: any, id: string): any => node?.styles?.id?.[0] === id ? node : node?.items?.map((item: any) => find(item, id)).find(Boolean);
     h.state.feeds[0].runs.rows.push({ ...first, id: 'nested-done', status: 'done', finishedAt: now - 1000, viewer: 'nested-viewer' });
     h.state.terminals.push({ address: 'native', parent: 'v0', state: 'live', status: 'idle', labels: {} },
       { address: 'nested-viewer', parent: 'native', state: 'finished', status: 'idle', finishedAt: now - 1000, exitCode: 0, reason: 'exited',
@@ -1345,7 +1332,6 @@ for (const version of ['0.1.21'] as const) {
 
   it(`${version}: subagent folding survives command activity and a reload`, async () => {
     const h = fixture(version, 1, 0);
-    const find = (node: any, id: string): any => node?.styles?.id?.[0] === id ? node : node?.items?.map((item: any) => find(item, id)).find(Boolean);
     const ids = (node: any): string[] => node && typeof node === 'object'
       ? [...(node.styles?.id?.[0] ? [node.styles.id[0]] : []), ...(node.items ?? []).flatMap(ids)] : [];
     const command = { address: 'job-terminal', parent: 't0', state: 'live', status: 'working',
@@ -1410,7 +1396,6 @@ for (const version of ['0.1.21'] as const) {
 
   it.each(['blocked', 'error'])(`${version}: collapsed subagents signal a live %s descendant`, async status => {
     const h = closingFixture(version, 1, 0);
-    const find = (node: any, id: string): any => node?.styles?.id?.[0] === id ? node : node?.items?.map((item: any) => find(item, id)).find(Boolean);
     h.state.terminals.push({ address: 'native', parent: 'v0', state: 'live', status, labels: {} },
       { address: 'command', parent: 't0', state: 'live', status: 'working',
         labels: { 'spider.kind': 'exec', 'spider.session': 's0', 'spider.job': 'job', 'spider.run': 'live0' } });
@@ -1427,7 +1412,6 @@ for (const version of ['0.1.21'] as const) {
 
   it(`${version}: hidden attention follows a native agent's listed status`, async () => {
     const h = closingFixture(version, 1, 0);
-    const find = (node: any, id: string): any => node?.styles?.id?.[0] === id ? node : node?.items?.map((item: any) => find(item, id)).find(Boolean);
     h.state.terminals.push({ address: 'native', parent: 'v0', state: 'live', status: 'working', labels: {} });
     h.state.agents.push({ ...h.state.agents[0], address: 'native', status: 'blocked', seq: 2 });
     await h.ready(); let root = h.render();
@@ -1439,7 +1423,6 @@ for (const version of ['0.1.21'] as const) {
 
   it(`${version}: real nested viewers require each ancestor to be expanded`, async () => {
     const h = closingFixture(version, 1, 0), first = h.state.feeds[0].runs.rows[0];
-    const find = (node: any, id: string): any => node?.styles?.id?.[0] === id ? node : node?.items?.map((item: any) => find(item, id)).find(Boolean);
     h.state.feeds[0].runs.rows.push({ ...first, id: 'nested', viewer: 'nested-viewer', name: 'Nested' });
     h.state.terminals.push({ address: 'nested-viewer', parent: 'v0', state: 'live', status: 'working',
       labels: { 'spider.kind': 'subagent-viewer', 'spider.session': 's0', 'spider.run': 'nested' } },
@@ -1458,7 +1441,6 @@ for (const version of ['0.1.21'] as const) {
 
   it(`${version}: a retained subagent with a live command stays collapsed and shows activity`, async () => {
     const h = fixture(version, 1, 0), now = Date.now();
-    const find = (node: any, id: string): any => node?.styles?.id?.[0] === id ? node : node?.items?.map((item: any) => find(item, id)).find(Boolean);
     h.state.feeds[0].runs.rows[0].status = 'done'; h.state.feeds[0].runs.rows[0].finishedAt = now - 1000;
     h.state.terminals[1].state = 'finished'; h.state.terminals[1].finishedAt = now - 1000;
     h.state.terminals.push({ address: 'job-terminal', parent: 't0', state: 'live', status: 'working',
@@ -1477,7 +1459,6 @@ for (const version of ['0.1.21'] as const) {
 
   it(`${version}: collapsed subagents keep console groups and their commands out of rendered rows`, async () => {
     const h = fixture(version, 1, 0);
-    const find = (node: any, id: string): any => node?.styles?.id?.[0] === id ? node : node?.items?.map((item: any) => find(item, id)).find(Boolean);
     for (let i = 0; i < 80; i++) h.state.terminals.push({ address: `console${i}`, parent: 't0', state: 'live', status: 'idle',
       labels: { 'spider.kind': 'remote-console', 'spider.session': 's0', 'spider.run': 'live0' } });
     let drawing = false, reads = 0;
@@ -1575,7 +1556,6 @@ for (const version of ['0.1.21'] as const) {
           { consoleId: `console-saved-${i}`, machineKey: 'box-1.invalid', name: `Saved console ${i}`, target: null },
         ] };
     });
-    const find = (node: any, id: string): any => node?.styles?.id?.[0] === id ? node : node?.items?.map((item: any) => find(item, id)).find(Boolean);
     const hasStyle = (node: any, name: string, value: unknown): boolean => node?.styles?.[name]?.[0] === value || Boolean(node?.items?.some((item: any) => hasStyle(item, name, value)));
     const hasMoon = (node: any): boolean => node?.styles?.frames?.[1] === 1000 / 14 || Boolean(node?.items?.some(hasMoon));
     const render = () => { drawing = true; try { return h.render(); } finally { drawing = false; } };
@@ -1694,7 +1674,6 @@ for (const version of ['0.1.21'] as const) {
       machineKey: 'core', unavailableReason: null, children: [{ runId: 'live0', name: 'Active 0', status: 'working' }], consoles: [] };
     const service = { version: 1, kind: 'snapshot', complete: true, omittedRows: 0, revision: 1,
       machines: [], presentations: [presentation], rows: [row], targetFacts: {} };
-    const find = (node: any, id: string): any => node?.styles?.id?.[0] === id ? node : node?.items?.map((item: any) => find(item, id)).find(Boolean);
     try {
       h.state.paneSnapshot = service; await h.ready();
       h.view.spiderReloadAt = -Infinity;
@@ -1728,7 +1707,6 @@ for (const version of ['0.1.21'] as const) {
   it(`${version}: builds finished rows only when their history is expanded`, async () => {
     const h = closingFixture(version, 20, 48);
     h.view.spiderFeeds = h.state.feeds;
-    const find = (node: any, id: string): any => node?.styles?.id?.[0] === id ? node : node?.items?.map((item: any) => find(item, id)).find(Boolean);
     const first = h.render();
     expect(h.text(first).filter(value => value === '48 finished')).toHaveLength(20);
     expect(h.projectedFinished).toBe(0);
@@ -1759,7 +1737,6 @@ for (const version of ['0.1.21'] as const) {
 
   it(`${version}: revalidates a visible child without building collapsed history`, async () => {
     const h = fixture(version, 1, 48); h.view.spiderFeeds = h.state.feeds;
-    const find = (node: any, id: string): any => node?.styles?.id?.[0] === id ? node : node?.items?.map((item: any) => find(item, id)).find(Boolean);
     // Close while the initial feed read is still pending.
     try {
       const row = find(h.render(), 'sub-live0');
@@ -1805,7 +1782,6 @@ for (const version of ['0.1.21'] as const) {
       return proxy;
     };
     const render = () => { rendering = true; try { return h.render(); } finally { rendering = false; } };
-    const find = (node: any, id: string): any => node?.styles?.id?.[0] === id ? node : node?.items?.map((item: any) => find(item, id)).find(Boolean);
     await h.ready();
     const first = render();
     expect(h.text(first)).toContain('48 finished');
@@ -1881,7 +1857,6 @@ for (const version of ['0.1.21'] as const) {
 
   it(`${version}: preserves an expansion made while an update is in flight`, async () => {
     const h = closingFixture(version, 20, 8);
-    const find = (node: any, id: string): any => node?.styles?.id?.[0] === id ? node : node?.items?.map((item: any) => find(item, id)).find(Boolean);
     await h.ready(); const first = h.render(); await h.flush();
     h.state.agents[0].status = 'blocked'; h.render(); await h.step();
     find(first, 'finished-toggle-t0').events.on_click({}, h.cx);
@@ -1904,7 +1879,6 @@ for (const version of ['0.1.21'] as const) {
 
   it(`${version}: notifies only when a pin hover changes the visible state`, async () => {
     const h = closingFixture(version, 1, 0);
-    const find = (node: any, id: string): any => node?.styles?.id?.[0] === id ? node : node?.items?.map((item: any) => find(item, id)).find(Boolean);
     await h.ready(); const pin = find(h.render(), 'agent-pin-t0'); await h.flush();
     const before = h.notifications;
     pin.events.on_hover(true, h.cx); pin.events.on_hover(true, h.cx);
@@ -1940,7 +1914,6 @@ for (const version of ['0.1.21'] as const) {
   it(`${version}: revalidates child actions against newer snapshots before dispatch`, async () => {
     let now = 1000000000; vi.spyOn(Date, 'now').mockImplementation(() => now);
     const h = fixture(version, 1, 0);
-    const find = (node: any, id: string): any => node?.styles?.id?.[0] === id ? node : node?.items?.map((item: any) => find(item, id)).find(Boolean);
     try {
       await h.ready(); const row = find(h.render(), 'sub-live0'); await h.flush();
       expect(row.events.on_click).toBeTypeOf('function');

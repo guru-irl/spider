@@ -666,6 +666,19 @@ it.each(["exception", "storage"])("an ingest %s failure after ledger open report
   try { expect(check.getBackfillState()).toBe("failed"); } finally { check.close(); }
 });
 
+it("publishes the last fresh balance even when the latest poll failed", async () => {
+  const c = command(false, true), p = port(), store = openUsageLedger(c.roots.ledgerFile);
+  store.insertCounter({ ...seat, ts: at, creditsUsed: 49, entitlement: 100, raw: {} });
+  const counter = acquireUsageLease(store, "counter", "fixture-owner", () => at, 120000)!;
+  expect(counter.claimPoll(at, 600000)).toBe(true);
+  expect(counter.recordError(at, "http-500")).toBe(true);
+  try {
+    await bootUsageWorker(p as unknown as MessagePort, c, { now: () => at, discover: async () => ({ sources: [], runs: [], errors: [] }) });
+    const result = await snapshotWhen(p, value => value.counter.errorCode === "http-500");
+    expect(result.counter).toMatchObject({ availability: "unavailable", budgetBound: true, latest: { creditsUsed: 49, entitlement: 100 } });
+  } finally { counter.release(); store.close(); }
+});
+
 it("a follower fences the prior publication even when the next login reports identical numbers", async () => {
   const c = command(), owner = port(), follower = port(), store = openUsageLedger(c.roots.ledgerFile);
   const reading = { ...seat, ts: at, creditsUsed: 500, entitlement: 900, raw: { login: "opaque.invalid" } };

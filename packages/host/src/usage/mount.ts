@@ -149,8 +149,7 @@ export function mountUsage(pi: ExtensionAPI, ctx: ExtensionContext, runtime: Usa
     const runtimeSnapshot = runtime.snapshot();
     const snapshot = runtimeSnapshot.counter;
     const now = Date.now();
-    const latest = snapshot && !runtimeSnapshot.errorCode && (snapshot.availability === "available" || snapshot.availability === "disabled")
-      && counterSnapshotIsFresh(snapshot.latest, now, snapshot.nextPollAt) ? snapshot.latest : null;
+    const latest = snapshot && !runtimeSnapshot.errorCode && counterSnapshotIsFresh(snapshot.latest, now, snapshot.nextPollAt) ? snapshot.latest : null;
     const period = billingPeriod(now, latest ?? undefined);
     const budget = latest && snapshot && "budgetBound" in snapshot && snapshot.budgetBound === true ? settings.monthlyBudget : undefined;
     const sameMonth = runtimeSnapshot.monthPeriod?.start === period.start && runtimeSnapshot.monthPeriod.end === period.end;
@@ -169,7 +168,7 @@ export function mountUsage(pi: ExtensionAPI, ctx: ExtensionContext, runtime: Usa
       // The physical transcript has no reliable payer or reset partition.
       // A month calibration cannot be applied to its accumulated total.
       subscription, totals: totals.snapshot(), monthlyBudget: budget, monthUsed: pace.used, monthPeriodStart: pace.period.start,
-      counter: { availability: snapshot?.availability === "available" ? "available" : snapshot?.availability === "disabled" ? "disabled" : "unavailable", snapshot: latest },
+      counter: { availability: snapshot?.availability === "disabled" ? "disabled" : latest ? "available" : "unavailable", snapshot: latest },
     };
     if (footerOwnership === "unclaimed") {
       if (workingSince === undefined && current.isIdle?.() === false) workingSince = now;

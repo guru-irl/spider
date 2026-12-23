@@ -534,6 +534,17 @@ it("requires a fresh budget binding and otherwise uses only the current allowanc
   expect(f.render()[1]).not.toContain("OCT ");
 });
 
+it("keeps a fresh bound balance in the footer after a poll error", () => {
+  vi.setSystemTime(stamp);
+  const f = fixture(); f.counter(49);
+  Object.assign(f.runtime.snapshot().counter!, { budgetBound: true, availability: "unavailable", errorCode: "http-500" });
+  mount(f); mounted!.configure({ ...config, monthlyBudget: 200 });
+  expect(f.render()[1]).toContain("OCT 25%");
+  f.runtime.snapshot().counter!.latest!.ts -= 86400000;
+  mounted!.refresh();
+  expect(f.render()[1]).not.toContain("OCT ");
+});
+
 it("omits the month item when the worker published a previous billing period",()=>{
  const f=fixture();f.month(48,1);mount(f);mounted!.configure({...config,monthlyBudget:200});
  expect(f.render()[1]).not.toMatch(/\b[A-Z]{3} \d+%/);

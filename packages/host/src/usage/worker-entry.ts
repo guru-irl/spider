@@ -158,12 +158,13 @@ export async function bootUsageWorker(
     if (stopped || !ledger || !poller) return;
     const state = poller.state(), at = now();
     const binding = ledger.terminalBinding(at);
-    const active = state.availability === "available" || state.availability === "disabled" ? binding.latest : undefined;
+    const display = binding.latest;
+    const active = state.availability === "available" || state.availability === "disabled" ? display : undefined;
     const { terminalEpoch, budgetBound } = observer.observe(binding);
-    const counterState = { ...state, terminalEpoch, budgetBound: !!active && budgetBound,
-      availability: !active && state.availability === "available" ? "unavailable" as const : state.availability,
-      latest: active ? { ts: active.ts, creditsUsed: active.creditsUsed, entitlement: active.entitlement,
-        remaining: active.remaining, resetDate: active.resetDate, raw: {} } : null };
+    const counterState = { ...state, terminalEpoch, budgetBound: !!display && budgetBound,
+      availability: !display && state.availability === "available" ? "unavailable" as const : state.availability,
+      latest: display ? { ts: display.ts, creditsUsed: display.creditsUsed, entitlement: display.entitlement,
+        remaining: display.remaining, resetDate: display.resetDate, raw: {} } : null };
     const monthPeriod = billingPeriod(at, active);
     const legacy = !!active && binding.kind === "legacy";
     const fallback = legacy || binding.kind === "local";

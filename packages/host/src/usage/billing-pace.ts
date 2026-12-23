@@ -62,6 +62,9 @@ export function counterRate(snapshots: readonly CounterSnapshot[], window: Perio
   if (prior && valid(prior) && prior.ts >= period.start && prior.accountLogin === latest.accountLogin && resetInstant(prior.resetDate) === reset) {
     while (rows.length && valid(rows[0]!) && rows[0]!.creditsUsed < prior.creditsUsed) rows.shift();
   }
+  const knownZero = ordered.some(s => valid(s) && s.ts >= period.start && s.ts <= period.start + DAY_MS &&
+    s.ts < window.start && s.accountLogin === latest.accountLogin && resetInstant(s.resetDate) === reset && s.creditsUsed === 0);
+  while (rows.length && rows[0]!.creditsUsed === 0 && rows[0]!.ts > period.start + DAY_MS && !knownZero) rows.shift();
   const first = rows[0];
   if (!first || rows.length < 2 || first.ts > coverageStart + DAY_MS) return null;
   const span = latest.ts - first.ts;

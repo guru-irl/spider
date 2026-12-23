@@ -31,6 +31,15 @@ it("merges staggered readings before differencing, independently of source order
   expect(readSeries(rows, a, { start: start + 11, end: end - 1 })).toEqual([]);
 });
 
+it("does not turn a first-seen zero late in the month into usage", () => {
+  const late = start + 3 * day, window = { start: late, end: late + 20 };
+  const rows: SeriesEvidence = { polls: [poll(late, 0, 1), poll(late + 10, 100, 2), poll(late + 20, 105, 3)],
+    calls: [], complete: [{ start, end: a.resetEnd }] };
+  expect(readSeries(rows, a, window).map(span => span.counterDelta)).toEqual([5]);
+  const near: SeriesEvidence = { ...rows, polls: [poll(start, 0, 1), poll(start + 10, 5, 2)] };
+  expect(readSeries(near, a, { start, end: start + 10 }).map(span => span.counterDelta)).toEqual([5]);
+});
+
 it("requires a real UTC reset and a known account without a calendar fallback", () => {
   expect(seriesKey(" A ", "2025-02-01T12:00:00Z")).toEqual(a);
   for (const login of [null, " ", "[redacted]"]) expect(seriesKey(login, "2025-02-01")).toBeNull();
@@ -157,7 +166,7 @@ it("combines only complete matching counter windows, counting time once and neve
 it("agrees with a per-account calculation on cold and warm reads, even after a prior period changes", () => {
   const prior = { ...a, resetEnd: start };
   for (const old of [400, 700]) {
-    const polls = [poll(start - day * 2, 0, 1, "prior", prior), poll(start - day, old, 2, "prior", prior)];
+    const polls = [poll(start - day * 2, 100, 1, "prior", prior), poll(start - day, 100 + old, 2, "prior", prior)];
     const calls = [call(500, start - day - 1, prior)];
     for (const key of [a, b]) {
       let credits = 0;

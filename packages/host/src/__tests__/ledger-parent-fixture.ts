@@ -121,7 +121,7 @@ export function fixture(version = 15, child = false, human = false, freshParent 
     vi.useFakeTimers({ toFake: ["setInterval", "clearInterval", "setTimeout", "clearTimeout"] });
     const custom: ExtensionUIContext["custom"] = factory => new Promise(resolve => {
       const tui = { terminal: { rows: 40, columns: 120 }, requestRender() {} } as unknown as TUI;
-      const theme = { fg: (_: string, text: string) => text, bold: (text: string) => text } as Theme;
+      const theme = { fg: (_: string, text: string) => text, bg: (_: string, text: string) => text, bold: (text: string) => text } as Theme;
       overlay = factory(tui, theme, {} as never, value => { overlay = undefined; resolve(value); }) as Component;
     });
     Object.assign(ctx.ui, { custom });

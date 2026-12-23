@@ -174,8 +174,12 @@ export function makeStatusAction(
         if (!direct && latest && !reportIsStale(db, owner)) return latest;
         return undefined;
       };
-      const result = db.transaction(checkCoverage)() ?? db.transaction(() =>
-        checkCoverage() ?? flow.request({ kind: "status-request", eventId }, direct), "immediate")();
+      let result = db.transaction(checkCoverage)();
+      if (result === undefined) {
+        db.openForWrite?.();
+        result = db.transaction(() =>
+          checkCoverage() ?? flow.request({ kind: "status-request", eventId }, direct), "immediate")();
+      }
       const text = typeof result === "object" ? `Report v${result.version} is current. Use status view to read it.`
         : result ? "Report requested. Use status view to check the result." : "No new report requested.";
       return { text, details: { rows: [], requested: result === true,

@@ -196,7 +196,6 @@ describe("session foreground sleep guard", () => {
     const routes = [
       { tool: "spider", input: { action: "exec", language, code } },
       { tool: "spider", input: { action: "batch", commands: [{ language: "shell", code: "echo ready" }, { language, code }] } },
-      { tool: "spider_exec", input: { language, code } },
       ...(language === "shell" ? [{ tool: "spider", input: { action: "exec_file", language, code, path: "fixture.txt" } }] : []),
     ];
     for (const route of routes) expect(call(route.input, undefined, route.tool)).toBeUndefined();
@@ -227,12 +226,6 @@ describe("session foreground sleep guard", () => {
   ])("allows ordinary or sub-threshold %s code: %s", (language, code) => {
     child();
     expect(call({ action: "exec", language, code })).toBeUndefined();
-    expect(call({ language, code }, undefined, "spider_exec")).toBeUndefined();
-  });
-
-  it.each(["spider_search", "spider_recall"])("does not interpret %s input as an execution request", toolName => {
-    child();
-    expect(call(sleep, undefined, toolName)).toBeUndefined();
   });
 
   it("does not apply this guard to another tool", () => {
@@ -240,10 +233,10 @@ describe("session foreground sleep guard", () => {
     expect(call(sleep, undefined, "different-tool")).toBeUndefined();
   });
 
-  it.each(["spider", "spider_exec", "spider_search", "spider_recall"])("skips command inspection and database access for idle %s", toolName => {
+  it("skips command inspection and database access while idle", () => {
     vi.spyOn(db, "prepare").mockImplementation(() => { throw new Error("guard must not query the database"); });
     const input = { action: "exec", get language(): string { throw new Error("guard must not inspect idle commands"); } };
-    expect(call(input, undefined, toolName)).toBeUndefined();
+    expect(call(input, undefined, "spider")).toBeUndefined();
   });
 
   it("checks running handles without reading the database", () => {

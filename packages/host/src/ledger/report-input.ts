@@ -27,7 +27,7 @@ function* rows(snapshot: Snapshot, check: () => void): Generator<Row> {
   do {
     check();
     if (++pages > 256) throw Error("Too many report pages");
-    const page = readSnapshotPage(snapshot, cursor);
+    const page = readSnapshotPage(snapshot, cursor, true);
     const { details } = page;
     if (page.isError || details.incomplete || (!details.rows.length && details.cursor !== undefined)) {
       throw Error("Incomplete report page");
@@ -130,7 +130,7 @@ export function collectInputs(snapshot: Snapshot, check: () => void): SectionInp
     if (!info) throw Error("Unbound report row");
     const { kind, workId, sourceRevision, state, changed } = info;
     if (kind === "work") {
-      if (info.complete !== true || workId !== id || groups.has(id) || groups.size >= snapshot.requiredWorkCount ||
+      if (info.complete !== true || workId !== id || groups.has(id) || groups.size >= snapshot.proseWorkCount ||
           typeof sourceRevision !== "number" || value.revision !== sourceRevision || value.kind !== kind ||
           typeof state !== "string" || value.state !== state || typeof changed !== "boolean" ||
           typeof value.goal !== "string" || typeof value.doneWhen !== "string") throw Error("Invalid report work");
@@ -151,7 +151,7 @@ export function collectInputs(snapshot: Snapshot, check: () => void): SectionInp
       facts.push({ id, ...value });
     } else throw Error("Invalid report fact");
   }
-  if (groups.size !== snapshot.requiredWorkCount) throw Error("Missing report work");
+  if (groups.size !== snapshot.proseWorkCount) throw Error("Missing report work");
   return Array.from(groups.values(), group => {
     const { input, ...binding } = group;
     let prompt = JSON.stringify(input);

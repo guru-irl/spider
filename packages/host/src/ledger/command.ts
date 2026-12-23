@@ -1,7 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { Db } from "@spider/db-core";
-import { assertOwner, makeLedgerCommand, type LedgerCommand as LedgerReads } from "@spider/ledger";
+import { makeLedgerCommand } from "@spider/ledger";
 import { icon, type IconStyle } from "@spider/ui";
 import type { LedgerGrant } from "./authority";
 import { reportIsStale } from "./summary";
@@ -17,7 +16,7 @@ export interface LedgerCommandOptions {
   /** One host-lifetime resolver. It must return only the trusted live parent grant. */
   current(ctx: ExtensionContext): LedgerGrant | undefined;
   /** Signal committed data, publication, due-time, selection, permission and shutdown changes. */
-  subscribe(refresh: () => void, ctx: ExtensionContext): () => void;
+  subscribe(refresh: () => false | void, ctx: ExtensionContext, repaint: () => void): () => void;
   iconStyle?: IconStyle;
 }
 
@@ -31,42 +30,27 @@ export interface LedgerCommandOptions {
  */
 export function registerLedgerCommand(pi: Pick<ExtensionAPI, "registerCommand">, options: LedgerCommandOptions): LedgerCommand {
   async function open(ctx: ExtensionContext, initialWork?: string, signal?: AbortSignal): Promise<void> {
-    let bound: { db: Db; scope: string; reads: LedgerReads } | undefined;
     function authorize(): LedgerSelection | undefined {
       try {
-        if (ctx.mode !== "tui" || !ctx.hasUI || process.env.PI_SUBAGENT_CHILD === "1") {
-          bound = undefined;
-          return;
-        }
+        if (ctx.mode !== "tui" || !ctx.hasUI || process.env.PI_SUBAGENT_CHILD === "1") return;
         const sessionId = ctx.sessionManager.getSessionId();
         const grant = options.current(ctx);
         if (!sessionId || !grant || grant.owner.sessionId !== sessionId ||
-            grant.reader.kind !== "parent" || !isDeepStrictEqual(grant.reader.owner, grant.owner)) {
-          bound = undefined;
-          return;
-        }
+            grant.reader.kind !== "parent" || !isDeepStrictEqual(grant.reader.owner, grant.owner)) return;
         const { db, owner, reader } = grant;
-        const scope = JSON.stringify([owner.project, owner.sessionId, reader.cursorAuthority, reader.indexRevision, !!reader.incomplete]);
-        if (!bound || bound.db !== db || bound.scope !== scope) {
-          bound = { db, scope, reads: makeLedgerCommand({ db, reader }) };
-        } else {
-          assertOwner(db, owner);
-        }
+        const { historyLink } = makeLedgerCommand({ db, reader });
         return {
           db, ownerLabel: "Parent", assertCurrent: grant.assertCanWrite,
           // Read coverage inside the screen's work snapshot.
           get staleReport() { return reportIsStale(db, owner); },
           reader: { kind: "human", readerId: `human:${sessionId}`, project: owner.project, sessionId,
-            indexRevision: reader.indexRevision, incomplete: reader.incomplete },
-          historyLink: bound.reads.historyLink,
+            cursorAuthority: reader.cursorAuthority, indexRevision: reader.indexRevision, incomplete: reader.incomplete },
+          historyLink,
         };
-      } catch {
-        bound = undefined;
-        return;
-      }
+      } catch { return; }
     }
     if (!authorize()) return;
-    await mountLedgerScreen(ctx.ui, { authorize, subscribe: refresh => options.subscribe(refresh, ctx),
+    await mountLedgerScreen(ctx.ui, { authorize, subscribe: (refresh, repaint) => options.subscribe(refresh, ctx, repaint),
       iconStyle: options.iconStyle, initialWork, signal });
   }
   const command: LedgerCommand = {

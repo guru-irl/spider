@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { mkdir, mkdtemp, rm, writeFile, readdir } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { paths } from '@spider/db-core';
@@ -8,6 +8,66 @@ import { runPanelScene } from './acceptance/i.js';
 import type { Owner, SessionFeed } from '../contracts.js';
 import { createFeedReader } from '../../assets/shared/feed.js';
 import { createSnapshots } from '../feed/reader.js';
+import { indexPaneNavigation, sidebarActivity, sidebarActivitySources } from '../../assets/shared/navigation.js';
+
+const openFault = vi.hoisted(() => ({ path: '', remaining: 0 }));
+vi.mock('node:fs/promises', async importOriginal => {
+  const real = await importOriginal<typeof import('node:fs/promises')>();
+  return { ...real, open: (...args: Parameters<typeof real.open>) => {
+    if (args[0] === openFault.path && openFault.remaining > 0) {
+      openFault.remaining--; return Promise.reject(Object.assign(new Error('transient read'), { code: 'EIO' }));
+    }
+    return real.open(...args);
+  } };
+});
+
+it('retries one failed feed read without disconnecting either row, but isolates two failures', async ({ onTestFinished }) => {
+  const scratch = paths.scratch('worktree', process.cwd()); await mkdir(scratch, { recursive: true });
+  const root = await mkdtemp(join(scratch, 'reader-transient-'));
+  onTestFinished(() => rm(root, { recursive: true, force: true }));
+  const now = Date.now();
+  const feeds = ['planner', 'worker'].map(id => {
+    const owner: Owner = { sessionId: id as Owner['sessionId'], generation: 'g' as Owner['generation'], terminal: { coreId: 'core' as Owner['terminal']['coreId'], terminalId: id as Owner['terminal']['terminalId'], address: id as Owner['terminal']['address'], socket: join(root, 'socket'), sessionNamespace: 'fixture' }, cwd: root, sessionFile: null, name: id };
+    const feed: SessionFeed = { version: 2, sessionId: owner.sessionId, generation: owner.generation, revision: 1, updatedAt: now, owner, placement: null, lifecycle: 'live', status: { native: 'idle', effective: 'idle', message: null },
+      runs: { rows: [], total: 0, truncated: false }, ledger: { ready: false }, triggers: [], pace: { scope: 'shared', used: null, budget: null, projected: null, remaining: null, periodStart: null, periodEnd: null, updatedAt: null, unavailableReason: null }, approvals: [], notifications: [], ipc: null, errors: [] };
+    return feed;
+  });
+  const writeFeeds = async (revision: number) => {
+    for (const feed of feeds) {
+      const directory = join(root, 'sessions', feed.sessionId); await mkdir(directory, { recursive: true });
+      await writeFile(join(directory, 'session.json'), JSON.stringify({ ...feed, revision }), { mode: 0o600 });
+    }
+  };
+  await writeFeeds(1);
+  const snapshots = createSnapshots(root);
+  const reader = createFeedReader({ nodePath: '/fixture/node', cliPath: '/fixture/cli.mjs', feedRoot: root }, {
+    timer: { every: (ms, callback) => { const handle = setTimeout(callback, ms); return { cancel: () => clearTimeout(handle) }; } },
+    exec: async () => ({ code: 0, stdout: JSON.stringify({ version: 1, port: 32000, pid: 1, token: 'a'.repeat(64) }), stderr: '' }),
+    fetch: async (url, options) => ({ ok: true, json: async () => url.endsWith('/close') ? {} : snapshots(JSON.parse(options.body).known) }),
+  });
+  onTestFinished(() => reader.close());
+  const rows = feeds.map(feed => ({ sessionId: feed.sessionId, generation: feed.generation, owner: feed.owner, updatedAt: now - 30_000,
+    target: { ...feed.owner.terminal, alias: null, kind: 'session', sessionId: feed.sessionId, generation: feed.generation, machineId: null, createdMs: now - 60_000, identityLabels: {} },
+    machineKey: 'core', children: [], consoles: [], unavailableReason: null }));
+  const index = indexPaneNavigation({ rows, presentations: [] } as any);
+  const status = (result: { feeds: SessionFeed[] }) => {
+    const input = { feeds: result.feeds, terminals: feeds.map(feed => ({ address: feed.sessionId, state: 'live', labels: { session: feed.sessionId } })),
+      contract: { labels: { session: 'session', kind: 'kind', ownerCore: 'ownerCore', ownerTerminal: 'ownerTerminal', ownerGeneration: 'ownerGeneration' } } };
+    const check = sidebarActivitySources(index, input as any, 'core', now, reader.contentTimes(), null, null)!;
+    return Object.fromEntries([...sidebarActivity(check.choices, result.feeds)].map(([id, activity]) => [id, activity.status]));
+  };
+  expect(status(await reader.read())).toEqual({ planner: 'idle', worker: 'idle' });
+  openFault.path = join(root, 'sessions', 'planner', 'session.json'); openFault.remaining = 1;
+  onTestFinished(() => { openFault.path = ''; openFault.remaining = 0; });
+  await writeFeeds(2);
+  const once = await reader.read();
+  expect(once.errors).toEqual([]);
+  expect(status(once)).toEqual({ planner: 'idle', worker: 'idle' });
+  openFault.remaining = 2; await writeFeeds(3);
+  const twice = await reader.read();
+  expect(twice.errors).toEqual([{ source: 'planner', message: 'EIO' }]);
+  expect(status(twice)).toEqual({ planner: 'disconnected', worker: 'idle' });
+});
 it('reader snapshots keep legacy run statuses and omit retired notices', async ({ onTestFinished }) => {
   const scratch = paths.scratch('worktree', process.cwd()); await mkdir(scratch, { recursive: true });
   const root = await mkdtemp(join(scratch, 'intentional-reader-'));
@@ -53,19 +113,23 @@ it('does not wait for an earlier launch during close and closes a late acknowled
   expect(await reading).toBe('Feed reader closed');
   expect(requests).toEqual(['http://127.0.0.1:34567/close']);
 });
-it('releases the panel refresh when a reader request hangs', async () => {
+it('refreshes the panel after the first reader request hangs', async () => {
   const owner: Owner = { sessionId: 'planner' as Owner['sessionId'], generation: 'g' as Owner['generation'], terminal: { coreId: 'core' as Owner['terminal']['coreId'], terminalId: 't1' as Owner['terminal']['terminalId'], address: 't1' as Owner['terminal']['address'], socket: '/fixture/core.sock', sessionNamespace: 'fixture' }, cwd: '/fixture', sessionFile: null, name: null };
   const feed: SessionFeed = { version: 2, sessionId: owner.sessionId, generation: owner.generation, revision: 1, updatedAt: 1, owner, placement: null, lifecycle: 'live', status: { native: null, effective: null, message: null }, runs: { rows: [], total: 0, truncated: false }, ledger: { ready: true, active: 0, paused: 0, ended: 0, due: 0, review: 0, total: 0, staleReport: false, rows: [], truncated: false }, triggers: [], pace: { scope: 'shared', used: null, budget: null, projected: null, remaining: null, periodStart: null, periodEnd: null, updatedAt: null, unavailableReason: 'fixture' }, approvals: [], notifications: [], ipc: null, errors: [] };
-  const output = await runPanelScene<{ loading: boolean; message: string | null }>(`
-    context.fetch=async url=>String(url).endsWith('/close')?{ok:true,json:async()=>({})}:new Promise(()=>{});
+  const output = await runPanelScene<{ loading: boolean; sessions: string[] }>(`
+    const request=context.fetch;let hang=true, signal;
+    const reached=new Promise(resolve=>{signal=resolve;});
+    context.fetch=(url,options)=>{
+      if(hang&&url.endsWith('/snapshot')) {hang=false;signal();return new Promise(()=>{});}
+      return request(url,options);
+    };
     initView(panel,cx);
-    for(let i=0;i<30;i++)await Promise.resolve();
-    const deadline=timers.find(timer=>timer.n===5000);if(deadline)deadline.f(cx);
-    for(let i=0;i<40;i++)await Promise.resolve();
-    const result={loading:panel.reloading,message:panel.errors[0]?.message??null};
+    await reached;
+    timers.filter(timer=>!timer.cancelled).at(-1).f(cx);
+    await tasks[0];
+    const result={loading:panel.reloading,sessions:panel.feeds.map(feed=>feed.sessionId)};
     await panel.close();console.log(JSON.stringify(result));`, feed);
-  expect(output.loading).toBe(false);
-  expect(output.message).toContain('timed out');
+  expect(output).toEqual({ loading: false, sessions: ['planner'] });
 });
 
 it('starts one reader for repeated panel reloads and stops it when the panel closes', async () => {

@@ -144,7 +144,7 @@ it('publishes only the active preview and keeps independent totals in both panel
   onTestFinished(() => reader.close());
   expect((await reader.read()).feeds[0].ledger).toEqual(ledger);
   snapshot.changes[0].feed = { ...fixture(), ledger: { ...summary, rows: [work, work] } };
-  await expect(reader.read()).rejects.toThrow('Invalid feed snapshot');
+  await expect(reader.read()).resolves.toEqual({ feeds: [], errors: [{ source: sessionId, message: 'Unavailable: invalid feed' }] });
 });
 
 it('fits escaped multibyte previews without splitting a character or losing the ID', () => {

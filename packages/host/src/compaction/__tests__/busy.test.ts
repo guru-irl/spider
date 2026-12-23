@@ -441,3 +441,27 @@ test('Pi retains the latest tool result across two high-usage cycles and indexes
   await f.start();
   expect(f.postMessage).toHaveBeenCalledOnce();
 });
+
+// Break: the busy card omits the model and thinking that write the summary.
+test('busy card names the configured model and thinking at summary start', async () => {
+  const f = widgetSession();
+  f.config['compaction.summaryThinking'] = 'high';
+  const pending = f.suspend(50);
+  await pending.waiting;
+  const text = f.rows().join('\n');
+  pending.resume(); await pending.draft;
+  expect(text).toContain('Summary · high');
+  expect(text).toContain('50.0% of context');
+});
+
+// Break: an unconfigured busy summary claims a separate model.
+test('busy card names the session model when no summary model is configured', async () => {
+  const f = widgetSession();
+  delete f.config['compaction.summaryModel'];
+  const pending = f.suspend(50);
+  await pending.waiting;
+  const text = f.rows().join('\n');
+  pending.resume(); await pending.draft;
+  expect(text).toContain('session-model');
+  expect(text).not.toContain('Summary · high');
+});

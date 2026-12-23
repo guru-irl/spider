@@ -5,6 +5,7 @@ import type { Reader } from "../query";
 import { assertOwner } from "../store";
 import type { Owner } from "../types";
 import type { PreviousReport } from "./snapshot";
+import { reportScope } from "./scope";
 
 const bind = createCursors();
 const chunk = 2048;
@@ -30,6 +31,17 @@ export function previousRow(db: Db, owner: Owner, version: number, index: number
     WHERE p.project=? AND p.session_id=? AND p.version=? AND s.position=?`)
     .get(offset + 1, chunk + 1, owner.project, owner.sessionId, version, index) as { text: string } | undefined;
   return row ? fragment(row.text) : null;
+}
+
+/** Next previous section for work that still needs prose; positions remain stable within a publication. */
+export function nextPreviousPosition(db: Db, owner: Owner, version: number,
+  scope: { lease: string; since: number; now: number }, index: number): number | null {
+  assertOwner(db, owner);
+  return db.prepare(`${reportScope} SELECT ps.position FROM ledger_publications p
+    JOIN ledger_report_sections ps USING(publication_id) JOIN report_scope s ON s.work_id=ps.section_id
+    WHERE p.project=@project AND p.session_id=@session AND p.version=@version AND ps.position>=@index
+      AND s.inclusion='section' AND NOT s.fold_pause AND ps.payload->>'kind'='section'
+    ORDER BY ps.position LIMIT 1`).pluck().get({ ...scope, project: owner.project, session: owner.sessionId, version, index }) as number | undefined ?? null;
 }
 
 export type ReportSelector = number | { reportId: string; sectionId?: string };
@@ -94,7 +106,9 @@ function page(db: Db, reader: Reader, selector: ReportSelector | "history" | und
     const key = history ? "p.version" : "s.position";
     const after = position ? `AND ${key} ${history ? "<" : ">"}${offset ? "=" : ""} @last` : "";
     const results = db.prepare(`SELECT p.version, p.publication_id AS publicationId, p.published_at AS publishedAt,
-      p.covered_revision AS coveredRevision, p.unresolved AS unresolvedReviewCount, p.paused_count AS pausedCount,
+      p.covered_revision AS coveredRevision, p.unresolved AS unresolvedReviewCount,
+      (SELECT count(*) FROM ledger_report_sections ps WHERE ps.publication_id=p.publication_id AND
+        (ps.payload->>'kind'='paused' OR (ps.payload->>'kind'='section' AND ps.payload->>'state'='paused'))) AS pausedCount,
       p.corrects, ${key} AS position, ${history ? "p.publication_id" : "s.section_id"} AS id,
       ${table && !history ? tableColumns : ""}
       substr(${history ? "p.headline" : "s.payload"}, CASE WHEN ${key}=@last THEN @start ELSE 1 END, @size) AS text

@@ -4,11 +4,10 @@ import { italicName } from "./shared/italic.js";
 
 /* spider-look:children-imports *//* spider-look:a-agents-imports */import { indexAgentChildren, projectAgentChildren, filterTopLevelAgents, selectAgentChildren, agentRenderInputs, agentChildRows, agentModelInputKey, agentModelRowKey, agentModelOutputKey, agentModelChildStats, agentModelTreeStates } from "./spider-children.js";
 import { View, div, image, svg } from "gpui-kit";
-/* spider-look:b-move-imports */import { FEED_REFRESH_MS, createFeedReader, panelIpcArgv, parseSessionIpcReply } from "./shared/feed.js";
+import { FEED_DISCONNECT_MS, FEED_REFRESH_MS, createFeedReader, panelIpcArgv, parseFeed, parseSessionIpcReply, requestPaneService } from "./shared/feed.js";
 import { createMoveDisplays, movePopupBounds, selectMoveRows } from "./shared/move-progress.js";
 import { renderMoveRow, renderMoveStatus, withMoveDetail } from "./move-rows.js";
 const MOVE_REFRESH_MS = 1000;
-const moveFeedDue = view => Date.now() - (view.spiderReloadAt ?? -Infinity) >= (view.spiderMoveDisplays?.hasLive() ? MOVE_REFRESH_MS : FEED_REFRESH_MS);
 import { assignSpaceIdentities, spaceIconPath, threadKeylines } from "./shared/look.js";
 function spiderProps() { return props() ?? {}; }
 /* spider-look:move-menu-import */import { initMoveMenu, renderMoveMenu } from "./move-menu.js";
@@ -20,7 +19,6 @@ import { groupAgentsByMachine, machineGroupCounts } from "./grouping.js";
 import { createMachineConnections, machineConnection, machineRebuilt } from "./connections.js";
 import { projectConsoleGroups, toggleConsoleGroup } from "./console-groups.js";
 /* spider-look:b-navigation-imports */import { projectNavigation, orderSpaceAgents, navigationAgents, indexPaneNavigation, sidebarActivitySources, sidebarActivity, sidebarActivityChildren } from "./shared/navigation.js";
-import { FEED_DISCONNECT_MS, parseFeed, requestPaneService } from "./shared/feed.js";
 import { createAgentExitVisibility, watchAgentExits } from "./quick-exit.js";
 import { createPaneServiceState, createSubagentOpenState, disableUnavailableRemoteActions } from "./shared/pane-service-state.js";
 import { beginPresentationDrag } from "./move.js";
@@ -113,7 +111,7 @@ export default class Agents extends View {
     this.spiderFeedTimer = cx.timer;
     if (spiderProps().moveMenu) { initMoveMenu(this, cx); return; }
     if (props()?.sortMenu) return;
-/* spider-look:feed-lifecycle */    this.folded = new Set();
+    this.folded = new Set();
     this.spiderFeeds = [];
     this.expandedConsoles = new Set();
     let expandedSubagents;
@@ -121,46 +119,23 @@ export default class Agents extends View {
     const savedSubagents = Array.isArray(expandedSubagents) ? expandedSubagents.filter(key => typeof key === "string") : [];
     this.expandedSubagents = new Set(savedSubagents.slice(-200));
     if (savedSubagents.length > 200) try { localStorage.setItem("spider.subagents.expanded", JSON.stringify([...this.expandedSubagents])); } catch {}
-    const reload = async () => {
-      const previous = this.spiderReloadAt;
-      await this.reloadSpiderFeeds();
-      if (!this.spiderClosed && this.spiderReloadAt !== previous) this.spiderRequestRefresh();
-    };
     const root = spiderProps().feedRoot;
     if (root) {
-      const watchFeeds = cx => {
-        if (this.spiderWatching) return;
-        this.spiderWatching = true; this.spiderWatchFailed = false;
-        cx.spawn(async cx => {
-          try {
-            let next = watchFolder(root + "/sessions"); this.spiderWatch = next; next.catch(() => {});
-            void reload();
-            for (;;) {
-              const paths = await next;
-              if (this.spiderClosed) { next.cancel?.(); return; }
-              next.cancel?.();
-              next = watchFolder(root + "/sessions"); this.spiderWatch = next; next.catch(() => {});
-              this.spiderWatchAgentExits?.(root, paths);
-              void reload();
-            }
-          } catch { this.spiderWatchFailed = true; this.spiderFeedError = "Feed watch unavailable; retrying"; this.spiderRequestRefresh(); }
-          finally { this.spiderWatching = false; }
-        });
-      };
-      /* spider-look:b-navigation-tick */this.spiderMoveDisplays = createMoveDisplays({ shared, setShared, openOverlay, closeOverlay, sessionStorage: globalThis.window.sessionStorage,
+      this.spiderMoveDisplays = createMoveDisplays({ shared, setShared, openOverlay, closeOverlay, sessionStorage: globalThis.window.sessionStorage,
         getLeftoverHomes: () => this.spiderModel ? this.spiderModel.snapshot.paneNavigation?.leftoverHomes ?? null : undefined,
         getBounds: () => movePopupBounds(globalThis.window.viewport_size(), layout(), herdr.settings().zoom), platform: () => window()?.platform });
-      this.spiderMoveDisplays.tick();
-      watchFeeds(cx);
-      this.spiderMoveFeedTimer = cx.timer.every(MOVE_REFRESH_MS, cx => {
+      const poll = cx => {
         if (this.spiderClosed) return;
         this.spiderMoveDisplays.tick();
-        void this.spiderRefreshPaneService();
-        const reloadStalled = this.spiderLoading && Date.now() - (this.spiderLoadingAt ?? -Infinity) > FEED_DISCONNECT_MS;
-        if (window()?.visible === false || (this.spiderLoading ? !reloadStalled : !moveFeedDue(this))) return;
-        if (this.spiderWatchFailed) watchFeeds(cx);
-        else cx.spawn(async () => { await reload(); });
-      });
+        const elapsed = Date.now() - (this.spiderReloadAt ?? -Infinity);
+        const interval = this.spiderMoveDisplays.hasLive() && window()?.visible !== false ? MOVE_REFRESH_MS : FEED_REFRESH_MS;
+        if (!this.spiderFeedLoad && (elapsed < 0 || elapsed >= interval)) {
+          cx.spawn(() => this.reloadSpiderFeeds());
+        } else void this.spiderRefreshPaneService();
+        this.spiderWatchExits(root, cx);
+      };
+      poll(cx);
+      this.spiderFeedPoll = cx.timer.every(MOVE_REFRESH_MS, poll);
     }
     // Each agent's last state and when it changed (ms), kept across restarts.
     try { this.changed = JSON.parse(localStorage.getItem("changed") ?? "{}"); } catch { this.changed = {}; }
@@ -314,15 +289,27 @@ export default class Agents extends View {
     return this.spiderPaneService.refresh();
   }
 
-  spiderWatchAgentExits(root, paths) {
-    if (!spiderProps().paneServiceConfigured) return;
+  // The watch only handles quick exits. Snapshot refresh never waits for it.
+  spiderWatchExits(root, cx) {
+    if (this.spiderWatch || !spiderProps().paneServiceConfigured) return;
     this.spiderExitVisibility ??= createAgentExitVisibility();
     this.spiderExitReads ??= watchAgentExits(root, readTextFile, parseFeed, feed => {
+      if (this.spiderClosed) return;
       const labels = spiderProps().labelContract?.labels;
       if (labels && this.spiderExitVisibility.observe(feed, this.spiderPaneSnapshot, this.spiderConnections?.coreId,
         this.spiderExitMoves, () => ({ agents: this.spiderRows("agent", agents), terminals: this.spiderRows("terminal", terminals) }), labels)) this.spiderInvalidateExitModel();
     });
-    this.spiderExitReads.changed(paths);
+    cx.spawn(async () => {
+      try {
+        while (!this.spiderClosed) {
+          const watch = this.spiderWatch = watchFolder(root + "/sessions");
+          const paths = await watch;
+          watch.cancel?.();
+          if (!this.spiderClosed) this.spiderExitReads.changed(paths);
+        }
+      } catch { /* The next tick can re-arm the watch. */ }
+      finally { this.spiderWatch = null; }
+    });
   }
 
   spiderSyncAgentExits() {
@@ -419,50 +406,52 @@ export default class Agents extends View {
     return rows;
   }
 
-  async reloadSpiderFeeds() {
-    if (this.spiderClosed) return;
-/* spider-look:b-navigation-reload-guard */    const now = Date.now();
-    if (this.spiderLoading) {
-      if (now - (this.spiderLoadingAt ?? -Infinity) <= FEED_DISCONNECT_MS) return;
-      const stalled = this.spiderReader;
-      this.spiderReader = null;
-      void stalled?.close?.().catch(() => {});
-    } else if (/* spider-look:b-move-feed-interval */!moveFeedDue(this)) return;
-    const loadId = this.spiderLoadId = (this.spiderLoadId ?? 0) + 1;
-    this.spiderLoading = true;
-    this.spiderLoadingAt = now;
-    this.spiderReloadAt = now;
-    try {
-      const p = spiderProps();
-      if (!p.feedRoot || !p.nodePath) { this.spiderFeeds = []; this.spiderFeedError = "Session feeds not configured; run doctor"; return; }
-      this.spiderReader ??= createFeedReader(p, { exec, fetch: (url, options) => fetch(url, options), timer: this.spiderFeedTimer });
-      /* spider-look:b-navigation-refresh */void this.spiderRefreshPaneService(p);
-      const loaded = await this.spiderReader.read();
-      if (p.moveMenu) {
-        if (this.spiderClosed || loadId !== this.spiderLoadId) return;
-        await this.spiderRefreshPaneService(p);
+  reloadSpiderFeeds() {
+    if (this.spiderClosed || this.spiderFeedLoad) return this.spiderFeedLoad;
+    this.spiderReloadAt = Date.now();
+    return this.spiderFeedLoad = (async () => {
+      try {
+        const p = spiderProps();
+        if (!p.feedRoot || !p.nodePath) { this.spiderFeeds = []; this.spiderFeedError = "Session feeds not configured; run doctor"; return; }
+        this.spiderReader ??= createFeedReader(p, { exec, fetch: (url, options) => fetch(url, options), timer: this.spiderFeedTimer });
+        const pane = this.spiderRefreshPaneService(p);
+        const loaded = await this.spiderReader.read();
+        if (p.moveMenu) await pane;
+        if (this.spiderClosed) return;
+        this.spiderFeeds = loaded.feeds;
+        this.spiderMoveDisplays?.observe(loaded.moves, loaded.feeds);
+        this.spiderFeedComplete = loaded.errors.length === 0;
+        this.spiderFeedStamps = this.spiderReader.stamps?.() ?? null;
+        this.spiderContentTimes = this.spiderReader.contentTimes?.();
+        this.spiderExitMoves = loaded.moves ?? this.spiderExitMoves;
+        this.spiderSyncAgentExits();
+        this.spiderFeedError = loaded.errors[0]?.message ?? (this.spiderPaneUnavailable ? "Pane service unavailable; run doctor" : null);
+        this.spiderNotificationSound ??= createNotificationSound({ shared, setShared, playSound: spiderPlaySound, props: spiderProps, report: message => { this.spiderFeedError = message; } });
+        this.spiderNotificationSound.observe(loaded);
+        this.spiderDecisionToasts ??= createDecisionToasts({ shared, setShared, notify: spiderPostToast, report: message => { this.spiderFeedError = message; } });
+        this.spiderDecisionToasts.observe(loaded);
+      } catch {
+        if (this.spiderClosed) return;
+        this.spiderFeedComplete = false;
+        this.spiderFeedError = "Session feeds unavailable; run doctor";
       }
-      const paneError = this.spiderPaneUnavailable ? "Pane service unavailable; run doctor" : null;
-      if (this.spiderClosed || loadId !== this.spiderLoadId) return;
-      /* spider-look:a-agents-model-feed-stamps *//* spider-look:b-move-feed-observe */this.spiderFeeds = loaded.feeds;
-      this.spiderMoveDisplays?.observe(loaded.moves, loaded.feeds);
-      this.spiderFeedComplete = loaded.errors.length === 0;
-      this.spiderFeedStamps = this.spiderReader?.stamps?.() ?? null;
-      this.spiderFeedsLoaded = true;
-      /* spider-look:b-navigation-feed-error */this.spiderContentTimes = this.spiderReader.contentTimes?.();
-      this.spiderReadErrors = new Set(loaded.errors.map(error => error.source));
-      this.spiderExitMoves = loaded.moves ?? this.spiderExitMoves;
-      this.spiderSyncAgentExits();
-      this.spiderFeedError = loaded.errors[0]?.message ?? paneError;
-    /* spider-look:a-notification-arrival */      this.spiderNotificationSound ??= createNotificationSound({ shared, setShared, playSound: spiderPlaySound, props: spiderProps, report: message => { this.spiderFeedError = message; } });
-      this.spiderNotificationSound.observe(loaded);
-      this.spiderDecisionToasts ??= createDecisionToasts({ shared, setShared, notify: spiderPostToast, report: message => { this.spiderFeedError = message; } });
-      this.spiderDecisionToasts.observe(loaded);
-    /* spider-look:a-agents-model-feed-failure */} catch { if (loadId !== this.spiderLoadId) return; this.spiderReadErrors = null; this.spiderFeedComplete = false; this.spiderFeedError = "Session feeds unavailable; run doctor"; }
-    finally { if (loadId === this.spiderLoadId) this.spiderLoading = false; }
+    })().finally(() => {
+      this.spiderFeedLoad = null;
+      this.spiderRequestRefresh();
+    });
   }
 
-  /* spider-look:a-agents-close */async close() { /* spider-look:b-pane-service-close */this.spiderClosed = true; this.spiderMoveFeedTimer?.cancel?.(); this.spiderMoveDisplays?.close(); this.spiderPaneService?.close(); this.spiderSubagentOpens?.close(); this.spiderRefreshTimer?.cancel?.(); this.spiderConnections?.close(); this.spiderWatch?.cancel?.(); await this.spiderReader?.close(); }
+  async close() {
+    this.spiderClosed = true;
+    this.spiderFeedPoll?.cancel();
+    this.spiderMoveDisplays?.close();
+    this.spiderPaneService?.close();
+    this.spiderSubagentOpens?.close();
+    this.spiderRefreshTimer?.cancel?.();
+    this.spiderConnections?.close();
+    this.spiderWatch?.cancel?.();
+    await this.spiderReader?.close();
+  }
 
   spiderQueueModelTask(callback) {
     this.spiderRefreshTimer = this.spiderFeedTimer.after(0, cx => {
@@ -502,9 +491,10 @@ export default class Agents extends View {
     } finally { this.spiderRowDiagnostics = previousDiagnostics; }
     input.diagnostics = [...diagnostics].sort();
     const now = Date.now(), key = agentModelInputKey(input, now, p.retention?.completedHours ?? 24, this.spiderFeedKeys ??= new Map());
-    /* spider-look:b-navigation-model-key */const check = sidebarActivitySources(this.spiderPaneIndex, input, this.spiderConnections?.coreId, now, this.spiderContentTimes, key, this.spiderActivityCheck, !this.spiderPaneUnavailable, this.spiderReadErrors);
+    const check = sidebarActivitySources(this.spiderPaneIndex, input, this.spiderConnections?.coreId, now, this.spiderContentTimes, key, this.spiderActivityCheck);
     this.spiderActivityCheck = check;
-    const inputKey = key === null ? null : JSON.stringify([key, check?.signature, Boolean(this.spiderFeedsLoaded), Boolean(this.spiderLoading), Boolean(this.spiderFeedComplete)]);
+    const completeFeed = Boolean(this.spiderFeedComplete && !this.spiderFeedLoad);
+    const inputKey = key === null ? null : JSON.stringify([key, check?.signature, completeFeed]);
     const paneIndex = this.spiderPaneIndex, paneRevision = this.spiderPaneRevision ?? 0;
     /* spider-look:b-navigation-model-unchanged */if (inputKey !== null && inputKey === this.spiderModel?.inputKey && paneRevision === this.spiderModel?.paneRevision) {
       this.spiderRefreshing = false;
@@ -513,7 +503,7 @@ export default class Agents extends View {
       return;
     }
     const snapshot = agentRenderInputs(input, kind => diagnostics.add(kind));
-    if (!immediate && this.spiderFeedsLoaded && this.spiderFeedComplete && !this.spiderLoading && !input.error
+    if (!immediate && completeFeed && !input.error
       && !diagnostics.has("feed") && !diagnostics.has("run") && snapshot.feeds.every(feed => feed.runs.truncated === false && feed.runs.total === feed.runs.rows.length)) {
       const available = new Set();
       for (const feed of snapshot.feeds) for (const run of feed.runs.rows) available.add(run.id);
@@ -552,7 +542,7 @@ export default class Agents extends View {
       connections: input.connections, error: input.error, contract: input.contract, owners, index: 0, treeIndex: 0, stats: new Map(),
       rowKeys: new Map(), trees, childOwners: new Map(), groupOwners: new Map(), hiddenFinished: new Map(), subagentKeys: new Map(), subagentStates: new Map(),
       childIndex: indexAgentChildren(snapshot.terminals, snapshot.feeds, p.labelContract) };
-    if (immediate && this.spiderFeedsLoaded && this.expandedSubagents.size) job.inputKey = null;
+    if (immediate && this.spiderFeedComplete && this.expandedSubagents.size) job.inputKey = null;
     this.spiderBuildChunk(job, cx, immediate);
   }
 
@@ -619,7 +609,7 @@ export default class Agents extends View {
     this.spiderRefreshing = false;
     this.spiderRefreshBuilding = false;
     if (!immediate && (!previous || job.outputKey === null || previous.outputKey !== job.outputKey)) cx.notify();
-    if (immediate && this.spiderFeedsLoaded && this.expandedSubagents.size) this.spiderRefreshDirty = true;
+    if (immediate && this.spiderFeedComplete && this.expandedSubagents.size) this.spiderRefreshDirty = true;
     if (this.spiderRefreshDirty) { this.spiderRefreshDirty = false; this.spiderRequestRefresh(); }
   }
 
@@ -954,7 +944,7 @@ export default class Agents extends View {
         if (sidebar) this.sidebarPaneUnavailable();
         return;
       }
-      try { await requestPaneService(spiderProps(), exec, target.action.request); this.spiderReloadAt = null; await this.reloadSpiderFeeds(); }
+      try { await requestPaneService(spiderProps(), exec, target.action.request); await this.reloadSpiderFeeds(); }
       catch (error) { this.spiderFeedError = String(error?.message ?? "Pane unavailable"); }
       return;
     }

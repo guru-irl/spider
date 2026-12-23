@@ -70,12 +70,15 @@ function screenLedger(cwd: string, sessionId: string) {
     SELECT ?,?,machine_id FROM roam_meta WHERE id=1`);
   addSession.run(sessionId, Date.now());
   const register = human.registerHumanLedger;
+  let reconcile = () => {};
   const registration = vi.spyOn(human, "registerHumanLedger").mockImplementation((pi, _, active, icons) => {
     const current = createLedgerAuthority(() => {
       const native = active();
       if (native?.sessionId === sessionId) return { kind: "parent", ctx: native.ctx, db, project: projectInfo };
     });
-    return register(pi, ctx => ctx.cwd === cwd && ctx.sessionManager.getSessionId() === sessionId ? current() : undefined, active, icons);
+    const registered = register(pi, ctx => ctx.cwd === cwd && ctx.sessionManager.getSessionId() === sessionId ? current() : undefined, active, icons);
+    reconcile = registered.reconcile;
+    return registered;
   });
   function publish(version = 1, headline = report.headline, ownerId = sessionId) {
     if (ownerId !== sessionId) addSession.run(ownerId, Date.now());
@@ -93,7 +96,7 @@ function screenLedger(cwd: string, sessionId: string) {
     expect(publication.version).toBe(version);
     return publication;
   }
-  return { db, registration, publish, store: openDecisionStore(db, sessionId) };
+  return { db, registration, publish, reconcile: () => reconcile(), store: openDecisionStore(db, sessionId) };
 }
 
 type Tool = { name: string; description: string; execute(id: string, args: Record<string, unknown>, signal: undefined, update: undefined, ctx: unknown): Promise<{ details: unknown; isError: boolean }> };
@@ -434,13 +437,14 @@ it("opens identical Status frames via the dock, /status, and Option+Shift+S CSI-
   expect(dock?.trimEnd()).toMatch(/1 open decision +\u{EDA6} {2}status · 12m ago$/u);
   await click(app, "status ·");
   const status = app.screen();
-  expect(status[0]).toContain("Status · v1 · 2026-01-01T12:00:00.000Z");
-  expect(status.slice(1, 3).map(row => row.trim())).toEqual(["Parent", "0 unresolved at publication"]);
+  expect(status[1]).toMatch(/Status\s+12 minutes ago/);
+  expect(status.join("\n")).not.toMatch(/Parent|unresolved at publication|2026-01-01T/);
   expect(status.join("\n")).toContain(report.headline);
   expect(status.join("\n")).toContain("Counts may be stale.");
-  expect(status.join("\n")).toContain("Next: Finish stock alerts.");
-  expect(status.find(row => row.includes("Esc close"))?.trim()).toBe("Esc close   h history   b blockers   l earlier reports   p current PRs");
-  expect(status.at(-1)?.trim()).toBe("↑↓ select   PgUp/PgDn scroll");
+  expect(status.join("\n")).toMatch(/Next\s+Finish stock alerts\./);
+  for (const hint of ["Esc close", "h history", "b blockers", "l earlier reports", "p PRs"]) {
+    expect(status.join("\n")).toContain(hint);
+  }
   app.send("\x1b");
   expect(app.keys.has("alt+shift+s")).toBe(true);
   expect(matchesKey("\x1bS", "alt+shift+s")).toBe(false);
@@ -461,12 +465,12 @@ it("refocuses the replacement Status without stacking or resetting its history",
   const open = app.commands.get("status")!;
   void open();
   await Promise.resolve();
-  expect(app.screen()[0]).toContain("Status · v1");
+  expect(app.screen()[1]).toContain("Status");
   app.send("\x1b");
   void open();
   void open(); // The replacement is still mounting.
   await setImmediate(); // Drain the first overlay's completion after reopening.
-  expect(app.screen()[0]).toContain("Status · v1");
+  expect(app.screen()[1]).toContain("Status");
   app.send("h");
   const history = app.screen();
   expect(history.join("\n")).toContain("Esc back");
@@ -476,7 +480,7 @@ it("refocuses the replacement Status without stacking or resetting its history",
   expect(app.overlays).toHaveLength(2);
   expect(app.screen()).toEqual(history);
   app.send("\x1b");
-  expect(app.screen()[0]).toContain("Status · v1");
+  expect(app.screen()[1]).toContain("Status");
   app.send("\x1b");
   expect(app.screen().join("\n")).toContain("unfinished reply");
 });
@@ -509,6 +513,7 @@ it("answers a waiting item in Decisions without changing the published report", 
   await Promise.resolve();
   const status = app.screen();
   expect(status.join("\n")).toContain(report.headline);
+  expect(status.join("\n")).toContain("2 decisions waiting for you");
   expect(status.join("\n")).not.toMatch(/Waiting on you|Cache strategy|Release timing/u);
   expect(app.store.list().map(row => row.seenRevision)).toEqual([0, 0]);
   void app.commands.get("decisions")!();
@@ -524,7 +529,9 @@ it("answers a waiting item in Decisions without changing the published report", 
   app.send("\x1b");
   app.send("\x1b[115:83;4u");
   await Promise.resolve();
-  expect(app.screen()).toEqual(status);
+  const after = app.screen();
+  expect(after.join("\n")).toContain("1 decision waiting for you");
+  expect(after.filter(row => !row.includes("decision waiting for you"))).toEqual(status.filter(row => !row.includes("decisions waiting for you")));
   app.send("\x1b");
   expect({ text: app.editor.getText(), cursor: app.editor.getCursor().col }).toEqual({ text: "unfinished reply", cursor: 4 });
 });
@@ -578,7 +585,8 @@ it("keeps current PRs and retained reports separate without writes, notices or e
   app.send("p");
   expect(app.screen().join("\n")).toMatch(/Current pull requests[\s\S]*#123 example\/stock/u);
   app.send("\x1b"); app.send("l");
-  expect(app.screen().join("\n")).toMatch(/Earlier status reports · read only[\s\S]*v7 · 1970-01-01T01:00:00.000Z[\s\S]*Retained release/u);
+  expect(app.screen().join("\n")).toMatch(/Earlier status reports · read only[\s\S]*[A-Z][a-z]{2} \d{1,2}, \d{2}:\d{2}[\s\S]*Retained release/u);
+  expect(app.screen().join("\n")).not.toContain("1970-01-01T01:00:00.000Z");
   expect(app.screen().join("\n")).not.toMatch(/Foreign release|#123/u);
   app.send("\x1b");
   expect(app.screen()).toEqual(status);
@@ -604,28 +612,32 @@ it("pages back to the first publication after reload and refreshes the latest vi
   void reloaded.commands.get("status")!();
   await Promise.resolve();
   const lines = reloaded.screen();
-  expect(lines[0]).toContain("Status · v8");
+  expect(lines[1]).toContain("Status");
   expect(lines.join("\n")).toContain("Review batch 8.");
   expect(lines.join("\n")).not.toContain("Review batch 7.");
   reloaded.send("h");
   expect(reloaded.screen().join("\n")).toMatch(/Milestones[\s\S]*Review batch 8\.[\s\S]*Review batch 4\./u);
   expect(reloaded.screen().join("\n")).not.toContain(report.headline);
   reloaded.send("\x1b[C"); reloaded.send("\x1b[B"); reloaded.send("\x1b[B"); reloaded.send("\r");
-  expect(reloaded.screen()[0]).toContain("Status · v1");
+  expect(reloaded.screen()[1]).toMatch(/Status.*earlier report/);
   expect(reloaded.screen().join("\n")).toContain(report.headline);
   reloaded.send("\x1b"); reloaded.send("\x1b");
   expect(reloaded.screen()).toEqual(lines);
   reloaded.publish(9, "A live update after reload.");
+  const prepare = vi.spyOn(reloaded.db, "prepare");
+  expect(reloaded.screen().join("\n")).toContain("Review batch 8.");
+  expect(prepare.mock.calls.some(([sql]) => sql.includes("substr(s.payload, CASE WHEN") || sql.includes("SELECT s.section_id AS id"))).toBe(false);
+  reloaded.ledger!.reconcile();
   expect(reloaded.screen().join("\n")).toContain("A live update after reload.");
   await reloaded.stop();
-  expect(reloaded.screen().join("\n")).not.toContain("Status · v");
+  expect(reloaded.screen().join("\n")).not.toContain("A live update after reload.");
   expect(reloaded.screen().join("\n")).toContain("unfinished reply");
 });
 
 it("shows only the current session's report and age when a peer in the project has a newer report", async () => {
   statusClock();
   const app = await mountStatus();
-  const own = app.publish();
+  app.publish();
   const peerHeadline = "The peer's tests are ready.";
   vi.setSystemTime(Date.now() + 30 * 60_000);
   app.publish(1, peerHeadline, "peer-id");
@@ -636,7 +648,7 @@ it("shows only the current session's report and age when a peer in the project h
   expect(dock?.trimEnd()).toMatch(/status · 35m ago$/u);
   await click(reloaded, "status ·");
   const lines = reloaded.screen();
-  expect(lines[0]).toContain(`Status · v1 · ${own.publishedAt}`);
+  expect(lines[1]).toMatch(/Status\s+35 minutes ago/);
   expect(lines.join("\n")).toContain(report.headline);
   expect(lines.join("\n")).not.toContain(peerHeadline);
   reloaded.send("h");
@@ -645,17 +657,16 @@ it("shows only the current session's report and age when a peer in the project h
   expect(reloaded.session.getEntries().filter(row => row.type === "custom" && row.customType === "spider.status-seen")).toEqual([]);
 });
 
-it("ages the dock while keeping the publication timestamp fixed and retires the dock on shutdown", async () => {
+it("ages the dock and Status report and retires the dock on shutdown", async () => {
   statusClock();
   const app = await mountStatus();
   publishBeforeDockRefresh(app);
   expect(app.screen().join("\n")).toContain("status · just now");
   void app.commands.get("status")!();
   await Promise.resolve();
-  const title = "Status · v1 · 2026-01-01T12:00:59.000Z";
-  expect(app.screen()[0]).toContain(title);
+  expect(app.screen()[1]).toMatch(/Status\s+just now/);
   vi.advanceTimersByTime(59_000);
-  expect(app.screen()[0]).toContain(title);
+  expect(app.screen()[1]).toMatch(/Status\s+1 minute ago/);
   app.send("\x1b");
   expect(app.screen().join("\n")).toContain("status · 1m ago");
   await app.stop();
@@ -699,12 +710,12 @@ it("keeps Decisions on a colliding chord and leaves both Status fallbacks usable
   const dock = app.screen().find(row => row.includes("status ·"));
   expect(dock?.trimEnd()).toMatch(/status · just now$/u);
   await click(app, "status ·");
-  expect(app.screen()[0]).toContain("Status · v1");
+  expect(app.screen()[1]).toContain("Status");
   app.send("\x1b");
   await setImmediate();
   void app.commands.get("status")!();
   await Promise.resolve();
-  expect(app.screen()[0]).toContain("Status · v1");
+  expect(app.screen()[1]).toContain("Status");
 });
 
 it.each(["alt+k", "off"])("keeps Status available with decisions.statusKey set to %s", async statusKey => {
@@ -719,9 +730,11 @@ it.each(["alt+k", "off"])("keeps Status available with decisions.statusKey set t
   else app.send("\x1b[107;3u");
   await Promise.resolve();
   const screen = app.screen();
-  expect(screen[0]).toContain("Status · v1");
+  expect(screen[1]).toContain("Status");
   expect(screen.join("\n")).toContain(report.headline);
-  expect(screen.find(row => row.includes("Esc close"))?.trim()).toBe("Esc close   h history   b blockers   l earlier reports   p current PRs");
+  for (const hint of ["Esc close", "h history", "b blockers", "l earlier reports", "p PRs"]) {
+    expect(screen.join("\n")).toContain(hint);
+  }
 });
 
 it("highlights fenced Markdown previews without printing the fences", async () => {

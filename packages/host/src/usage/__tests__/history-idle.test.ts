@@ -9,7 +9,7 @@ import { expect, it, onTestFinished, vi } from "vitest";
 import { mountUsage } from "../mount.js";
 import type { UsageRuntime } from "../runtime.js";
 
-const config = { footer: true, calibration: "off" as const, counterPoll: false, alertsSessionCredits: 0, alertsRunCredits: 0 };
+const config = { footer: true, calibration: "off" as const, counterPoll: false };
 const model = { api: "openai-responses", provider: "fixture", id: "model-a", name: "Model A", contextWindow: 100_000, reasoning: true } as Model<"openai-responses">;
 function assistant(tokens: number): AssistantMessage {
   return { role: "assistant", content: [{ type: "text", text: "answer" }], api: "openai-responses", provider: "fixture", model: "model-a",

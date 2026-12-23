@@ -191,12 +191,13 @@ async function renderFrames(paneColumns = { herdr: [43, 26], roaming: [46, 46], 
   const load = path => vite.ssrLoadModule(`/${path}`);
   let unmount;
   try {
-    const [cards, bands, editor, footer, viewer, agentFooter, agentStore, agentTheme, decisionUI, statusUI, introUI, tableUI, accents, palette] = await Promise.all([
+    const [cards, bands, editor, footer, viewer, agentFooter, agentStore, agentTheme, decisionUI, statusUI, ageUI, highlight, introUI, tableUI, accents, palette] = await Promise.all([
       load('packages/host/src/render-result.ts'), load('packages/host/src/input-band/transcript.ts'),
       load('packages/host/src/input-band/editor.ts'), load('packages/host/src/usage/footer.ts'),
       load('packages/herdr/src/viewers/pi-app.ts'), load('packages/ui/src/agents/footer.ts'),
       load('packages/ui/src/agents/store.ts'), load('packages/host/src/agents/theme-adapter.ts'),
-      load('packages/ui/src/decisions/decision-screen.ts'), load('packages/ui/src/decisions/status-screen.ts'),
+      load('packages/ui/src/decisions/decision-screen.ts'), load('packages/ui/src/screens/ledger-status.ts'),
+      load('packages/ui/src/screens/age.ts'), load('packages/ui/src/highlight.ts'),
       load('packages/ui/src/components/intro-header.ts'), hasAgentTable ? load(agentTablePath) : null,
       load('packages/host/src/accent/theme.ts'), load('packages/host/src/accent/palette.ts'),
     ]);
@@ -440,24 +441,26 @@ async function renderFrames(paneColumns = { herdr: [43, 26], roaming: [46, 46], 
         revision: 2, seenRevision: 1, multiSelect: false, options: [{ label: 'Today', effect: 'Release after the checks pass.' }] },
     ];
     const nowStatus = 72 * 60_000;
-    const reports = [
-      { sessionId: owner, sessionName: owner, createdAt: nowStatus - 12 * 60_000,
-        report: { headline: 'Stock API changes are underway; release is on hold.', done: ['Profiled the endpoint.'],
-          now: ['Check the release path.', 'Compare cache reads.'], next: ['Finish stock alerts.'], risks: ['Counts may be stale.'] } },
-      { sessionId: 'alerts', sessionName: 'stock alerts', createdAt: nowStatus - 13 * 60_000,
-        report: { headline: 'The alert tests are ready.', done: [], now: ['Review alert coverage.'], next: ['Send the draft.'] } },
-    ];
+    const briefing = {
+      title: 'Status', at: nowStatus - 12 * 60_000, overview: 'Stock API changes are underway; release is on hold.',
+      openDecisions: decisions.length, warnings: [], items: [
+        { lines: ['The endpoint profile is ready.'], work: { state: 'Blocked', goal: 'Release the stock API',
+          blocker: 'Release window', next: 'Compare cache reads.', links: 1 } },
+        { lines: ['The alert tests are ready.'], work: { state: 'Ongoing', goal: 'Finish stock alerts', next: 'Review alert coverage.' } },
+      ],
+      hints: [['↑↓', 'move'], ['Enter', 'open in Ledger'], ['v', 'links'], ['h', 'history'], ['b', 'blockers'], ['r', 'refresh'], ['Esc', 'close']],
+    };
     const screenPorts = { theme: agentTheme.piTheme(theme, 'nerd'), projectPath: cwd, sessionName: owner,
       close() {}, requestRender() {} };
     const decisionScreen = new decisionUI.DecisionScreen({ ...screenPorts, height: () => 28, shortcutHint: 'Option+Shift+D',
       readOpen: () => decisions, markSeen() {}, submit() {}, takeWithdrawal() {}, drafts: new Map(),
       renderMarkdown: (text, width) => decisionUI.renderDecisionPreview(text, width, markdown) });
-    const statusScreen = new statusUI.StatusScreen({ ...screenPorts, height: () => 38, shortcutHint: 'Option+Shift+S',
-      currentSessionId: owner, readStatus: () => reports, readOpen: () => decisions, openDecision() {}, now: () => nowStatus });
-    const decisionsRows = { decisions: decisionScreen.render(120), status: statusScreen.render(120) };
-    decisionScreen.dispose(); statusScreen.dispose();
+    const status = statusUI.renderLedgerStatus(briefing, 0, 0, 120, 38, screenPorts.theme, nowStatus,
+      label => highlight.renderOpaquePill(theme, label, { fg: theme.colors.text, bg: theme.colors.selectedBg }));
+    const decisionsRows = { decisions: decisionScreen.render(120), status: status.lines };
+    decisionScreen.dispose();
     assert.match(plain(decisionsRows.decisions), /Decisions · 2 open/);
-    assert.match(plain(decisionsRows.status), /Waiting on you/);
+    assert.match(plain(decisionsRows.status), /2 decisions waiting for you/);
     function sessionFrame(columns, children, { age, paint = theme, showWorker = false, cursor = false, usageSample = {} }) {
       const store = makeStore(showWorker ? runs.filter(run => run.name === worker.name) : []);
       store.start();
@@ -465,7 +468,7 @@ async function renderFrames(paneColumns = { herdr: [43, 26], roaming: [46, 46], 
       try {
         const statusAt = nowStatus - age * 60_000;
         widget = new agentFooter.AgentFooter(store, agentTheme.piTheme(paint, 'nerd', true), {
-          now, decisionLinks: () => [{ id: 'status', label: `status · ${statusUI.statusAge(statusAt, nowStatus).label}`, open() {} }],
+          now, decisionLinks: () => [{ id: 'status', label: `status · ${ageUI.statusAge(statusAt, nowStatus).label}`, open() {} }],
         }).render(columns);
       } finally { store.stop(); }
       assert.match(plain(widget), new RegExp(`status · ${age}m ago$`));

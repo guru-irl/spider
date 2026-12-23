@@ -46,7 +46,7 @@ function fixture() {
   dispose = human.dispose;
   let component!: Component;
   const tui = { terminal: { rows: 48, columns: 110 }, requestRender() {} } as unknown as TUI;
-  const theme = { fg: (_: string, text: string) => text, bold: (text: string) => text } as Theme;
+  const theme = { fg: (_: string, text: string) => text, bg: (_: string, text: string) => text, bold: (text: string) => text } as Theme;
   const ui: Pick<ExtensionUIContext, "custom"> = {
     custom: factory => new Promise(resolve => {
       component = factory(tui, theme, {} as never, value => resolve(value)) as Component;
@@ -67,7 +67,7 @@ function fixture() {
     const text = screen();
     expect(text).toContain(`Active ${active}`);
     expect(text).toContain(`Paused ${paused}`);
-    expect(text.includes("Report stale")).toBe(staleReport);
+    expect(text.includes("report is out of date")).toBe(staleReport);
     expect(Number(text.match(/(\d+) due/)?.[1] ?? 0)).toBe(due);
     expect.soft(header()).toEqual({ counts, nextDue });
     expect.soft(feed()).toMatchObject({ ledger: { ready: true, ...counts }, nextDue: nextDue ?? Infinity });
@@ -136,13 +136,13 @@ it("refreshes dated pauses at midnight and at an offset timestamp without resumi
   f.key("p");
   vi.advanceTimersByTime(999);
   f.compare(0, 4, true, 0, midnight);
-  expect(f.screen()).not.toContain("Resume due");
+  expect(f.screen()).not.toContain("due to resume");
   vi.advanceTimersByTime(1);
   f.compare(0, 4, true, 1, midnight + 1000);
-  expect(f.screen().match(/Resume due/g)).toHaveLength(1);
+  expect(f.screen()).toContain("1 due to resume");
   vi.advanceTimersByTime(1000);
   f.compare(0, 4, true, 2);
-  expect(f.screen().match(/Resume due/g)).toHaveLength(2);
+  expect(f.screen()).toContain("2 due to resume");
   f.key("\x1b");
   f.key("\x1b");
   await done;
@@ -180,7 +180,7 @@ it("shows newer facts in Status without claiming a draft until this owner reques
   commitChange(f.db, owner, { op: "update", operationId: "revise", id, expectedRevision: 1, next: "Ship", reason: "Ready" });
   const before = f.changes();
   const done = f.openStatus();
-  expect(f.screen()).toContain("Newer facts");
+  expect(f.screen()).toContain("facts changed since");
   expect(f.screen()).not.toContain("Draft pending");
   expect(f.changes()).toBe(before);
   requestReport(f.db, owner, { eventId: "refresh-newer-facts", ready: false });

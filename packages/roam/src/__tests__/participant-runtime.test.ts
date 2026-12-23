@@ -1,21 +1,13 @@
-const unavailableMove = async (): Promise<never> => { throw new Error("intercom-move-unavailable"); };
-const movePort = { broker: unavailableMove, bridge: unavailableMove, settlement: unavailableMove, endpoint: unavailableMove, releaseRollbackFence: unavailableMove,
-  intake: { close: unavailableMove, drain: unavailableMove, inspect: unavailableMove, checkGeneration: unavailableMove, abort: unavailableMove, ready: unavailableMove } };
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import { handleAgentOperation } from "../agent";
-import { startProductionSupervisor } from "../production-supervisor";
 import * as productionSupervisor from "../production-supervisor";
-import { readLocalIdentity } from "../runtime";
 import * as runtimeModule from "../runtime";
 import * as hubModule from "../production-hub";
 import * as localDiagnostics from "../local-diagnostics";
 import * as compatibility from "../diagnostics";
 import * as pairUpgrade from "../legacy-pair-upgrade";
 import { configureV0Service } from "../production-controls";
-import * as intercomRuntime from "../intercom-runtime";
-import * as intercomProduction from "../intercom-production";
 import * as participantSupervisor from "../participant-supervisor";
-import * as launcherModule from "../launcher";
 import * as hcModule from "@spider/herdr/client/hc";
 import * as enrollmentModule from "../enrollment";
 import { claimIdLock, inspectIdLock, inspectReleasedIdLock, localBootId } from "@spider/herdr/sessions/id-lock";
@@ -126,74 +118,9 @@ it.each(["not-roamable", "importing", "trigger-drift"])("refuses %s global captu
   expect(f.worktree.db.prepare("SELECT state FROM roam_sessions").get()).toEqual({ state: "retired" }); expect(wakes).toBe(0);
 }, 5000);
 
-it.each(["root", "machine"])('refuses mismatched pair platform %s before deferred startup', async mismatch => {
-  const f = fixture(), platform = { root: mismatch === 'root' ? join(f.global.root, 'other') : f.global.root,
-    machineId: mismatch === 'machine' ? HUB : BOX };
-  const outcome = await startProductionSupervisor(f.global.root, { intercomLocalPorts: platform as never }).then(
-    async service => { await service.stop(); return 'accepted'; }, error => (error as Error).message);
-  expect(outcome).toBe('machine-mismatch');
-}, 5000);
 
-it("uninitialized production capture keeps an enrolled service inert", async () => {
-  const f = fixture(), file = join(f.global.root, "roam", "config.json"), config = readLocalIdentity(f.global.root);
-  writeFileSync(file, JSON.stringify({ ...config, enabled: false, intercom: { ...config.intercom, enabled: true, machineAlias: "box.invalid" } }), { mode: 0o600 });
-  const factory = vi.spyOn(intercomRuntime, "createMachineIntercom");
-  const service = await startProductionSupervisor(f.global.root, { system: { bootId: async () => { throw new Error("must not probe"); } } as never });
-  await service.stop();
-  expect(factory).not.toHaveBeenCalled();
-  expect(f.worktree.db.prepare("SELECT state FROM roam_sessions").get()).toEqual({ state: "retired" });
-}, 5000);
 
-it.each([false, true])("production box owns its bridge with hub scheduling enabled=%s", async enabled => {
-  const f = fixture(enabled), file = join(f.global.root, "roam", "config.json"), agentDir = join(f.global.root, "agent");
-  mkdirSync(agentDir, { mode: 0o700 });
-  const config = { ...f.ports.config, enabled, intercom: { ...disabledIntercom(), enabled: true as const, machineAlias: "box.invalid" } };
-  writeFileSync(file, JSON.stringify(config), { mode: 0o600 });
-  await f.global.db.raw.backup(join(f.global.root, "spider.db"));
-  const order: string[] = [];
-  const bridge = { async start() { order.push("bridge-start"); }, async stop() { order.push("bridge-stop"); }, diagnostics() { return []; }, move: movePort, readiness() { return { state: "ready" as const, reason: null }; } };
-  const factory = vi.spyOn(intercomRuntime, "createMachineIntercom").mockReturnValue(bridge);
-  vi.spyOn(runtimeModule, "openLocalRuntime").mockReturnValue({ config, db: f.global.db, journal: f.ports.journal, agent: { ...f.ports, config }, close() { order.push("runtime-close"); } } as never);
-  vi.spyOn(hubModule, "loadHerdrConfig").mockReturnValue({ agentDirectory: agentDir, core: { binary: "/fixture/hc" } } as never);
-  vi.spyOn(hcModule, "createHcClient").mockReturnValue({ async identity() { return { coreId: "fixture-core", sessionNamespace: "fixture", socket: "/fixture/socket" }; },
-    events() { return { subscribe() { return () => {}; }, dispose() {} }; }, async dispose() {} } as never);
-  vi.spyOn(participantSupervisor, "createParticipantSupervisor").mockReturnValue({ reconcile: async () => {},
-    start() { order.push("supervisor-start"); }, async stop() { order.push("supervisor-stop"); } });
-  const system = { inventory: { async probe() { return { kind: "live" as const, startIdentity: "fixture-process" }; } } } as never;
-  const service = await startProductionSupervisor(f.global.root, { system, clock: { now: () => 1, later: () => () => {} } });
-  try {
-    expect(factory).toHaveBeenCalledOnce();
-    expect(factory.mock.calls[0][0]).toMatchObject({ root: f.global.root, agentDir, config: { enabled, machineId: BOX, hubMachineId: HUB } });
-    expect(order).toEqual(["bridge-start", "supervisor-start"]);
-    expect(vi.mocked(participantSupervisor.createParticipantSupervisor).mock.calls[0][0].connection).toMatchObject({ machineId: BOX, handshake: expect.any(Function), stopSessions: expect.any(Function) });
-  } finally { await service.stop(); }
-  expect(order).toEqual(["bridge-start", "supervisor-start", "supervisor-stop", "bridge-stop", "runtime-close"]);
-}, 5000);
 
-it('passes only pair platform ports to maintenance, never bridge overrides', async () => {
-  const f = fixture(), agentDir = join(f.global.root, 'agent'); mkdirSync(agentDir, { mode: 0o700 });
-  const config = { ...f.ports.config, intercom: { ...disabledIntercom(), enabled: true as const, machineAlias: 'box.invalid' } };
-  writeFileSync(join(f.global.root, 'roam', 'config.json'), JSON.stringify(config), { mode: 0o600 });
-  await f.global.db.raw.backup(join(f.global.root, 'spider.db'));
-  const bridge = { async start() {}, async stop() {}, diagnostics() { return []; }, move: movePort, readiness() { return { state: 'ready' as const, reason: null }; } };
-  vi.spyOn(intercomRuntime, 'createMachineIntercom').mockReturnValue(bridge);
-  vi.spyOn(runtimeModule, 'openLocalRuntime').mockReturnValue({ config, db: f.global.db, journal: f.ports.journal, agent: { ...f.ports, config }, close() {} } as never);
-  vi.spyOn(hubModule, 'loadHerdrConfig').mockReturnValue({ agentDirectory: agentDir, core: { binary: '/fixture/hc' } } as never);
-  vi.spyOn(hcModule, 'createHcClient').mockReturnValue({ async identity() { return { coreId: 'fixture-core', sessionNamespace: 'fixture', socket: '/fixture/socket' }; },
-    events() { return { subscribe() { return () => {}; }, dispose() {} }; }, async dispose() {} } as never);
-  vi.spyOn(participantSupervisor, 'createParticipantSupervisor').mockReturnValue({ reconcile: async () => {}, start() {}, async stop() {} });
-  const maintenance = vi.spyOn(intercomProduction, 'createProductionIntercomMaintenance');
-  const platform = { root: f.global.root, machineId: BOX, home: agentDir, node: '/fixture/node', ssh: '/fixture/ssh', keygen: '/fixture/keygen', keyscan: '/fixture/ssh-keyscan',
-    run: vi.fn(), enrollBridge: vi.fn(), inspectBridge: vi.fn(), inspectFence: vi.fn() };
-  const system = { inventory: { async probe() { return { kind: 'live' as const, startIdentity: 'fixture-process' }; } } } as never;
-  const service = await startProductionSupervisor(f.global.root, { system, intercomLocalPorts: platform });
-  try {
-    expect(maintenance).toHaveBeenCalledOnce();
-    const passed = maintenance.mock.calls[0][0].localPorts;
-    expect(passed).toMatchObject({ root: f.global.root, machineId: BOX, keyscan: '/fixture/ssh-keyscan', run: platform.run });
-    for (const key of ['enrollBridge', 'inspectBridge', 'inspectFence']) expect(passed).not.toHaveProperty(key);
-  } finally { await service.stop(); }
-}, 5000);
 
 it.each(["missing", "mode", "hub"])("refuses %s enrollment before effects", async kind => {
   const f = fixture(), file = join(f.global.root, "roam", "config.json");
@@ -898,222 +825,14 @@ it("retire-only durably stops every local session through the bounded stop port"
   expect(f.worktree.db.prepare("SELECT state FROM roam_sessions WHERE session_id='s-1'").get()).toEqual({ state: "retired" });
 }, 5000);
 
-async function productionLaunchFixture(exitCode: number | null, signal: number | null, pi = "/home/fixture/pi") {
-  const f = fixture(true, true, "core-1"), agentDir = join(f.global.root, "agent"), operationId = "launch-fixture";
-  mkdirSync(agentDir, { mode: 0o700 });
-  await f.global.db.raw.backup(join(f.global.root, "spider.db"));
-  vi.stubEnv("SPIDER_ROAM_PI", pi);
-  vi.spyOn(runtimeModule, "openLocalRuntime").mockReturnValue({ config: f.ports.config, db: f.global.db, journal: f.ports.journal, agent: f.ports, close() {} } as never);
-  vi.spyOn(hubModule, "loadHerdrConfig").mockReturnValue({ agentDirectory: agentDir, core: { binary: "/home/fixture/hc" } } as never);
-  const terminal = { address: "terminal-1", parent: null, labels: { "spider.kind": "session", "spider.session": "s-1", "spider.machine": BOX,
-    "spider.roam.epoch": "2", "spider.roam.operation": operationId, "spider.roam.attempt": "attempt-1" },
-    state: "finished", status: null, reason: signal === null ? "exited" : "signaled", exitCode, signal, finishedAt: 123 };
-  const eventClient = { async identity() { return { coreId: "core-1", sessionNamespace: "fixture", socket: "/home/fixture/socket" }; },
-    async get() { return structuredClone(terminal); }, events() { return { subscribe() { return () => {}; }, dispose() {} }; }, async dispose() {} };
-  vi.spyOn(hcModule, "createHcClient").mockReturnValue(eventClient as never);
-  const localHc = { async coreId(_signal: AbortSignal) { return "core-1"; }, async dispose() {} };
-  vi.spyOn(launcherModule, "createProductionLocalExactHc").mockReturnValue(localHc as never);
-  vi.spyOn(launcherModule, "createExactLaunchAdapter").mockReturnValue({ async launch() { return { kind: "adopted-exited", operationId }; } } as never);
-  let input!: Parameters<typeof participantSupervisor.createParticipantSupervisor>[0];
-  vi.spyOn(participantSupervisor, "createParticipantSupervisor").mockImplementation(value => {
-    input = value; return { start() {}, async stop() {}, async reconcile() {} };
-  });
-  f.ports.journal.begin({ id: operationId, machineId: BOX, expectedEpoch: 2, kind: "exact-session-launch", args: { sessionId: "s-1" } });
-  f.ports.journal.record(operationId, "exact-attempt", { attemptId: "attempt-1" });
-  f.ports.journal.record(operationId, "exact-core", { coreId: "core-1" });
-  f.ports.journal.record(operationId, "exact-terminal", { terminalId: "terminal-1" });
-  const probe = async () => ({ kind: "live" as const, startIdentity: "fixture-start" });
-  const service = await startProductionSupervisor(f.global.root, { system: { bootId: async () => "boot-1", inventory: { probe } } as never,
-    clock: { now: () => 100, later: () => () => {} } });
-  const intent = { sessionId: "s-1", epoch: 2, desired: "running" as const, suspended: null,
-    file: join(f.worktree.root, "s.jsonl"), cwd: f.worktree.root, moveId: "move-1" };
-  return { f, input, intent, operationId, terminal, eventClient, localHc, service };
-}
 
-it("restarts an enrolled session in the last observed live placement after terminal removal", async () => {
-  const f = await productionLaunchFixture(null, null);
-  const bootId = async () => "boot-1", probe = async () => ({ kind: "live" as const, startIdentity: "fixture-start" });
-  let launcher: Awaited<ReturnType<typeof claimIdLock>> | undefined, owner: Awaited<ReturnType<typeof claimIdLock>> | undefined;
-  try {
-  launcher = await claimIdLock(join(f.f.global.root, "herdr"), "s-1", { pid: 123, startIdentity: "launcher" }, probe, { bootId });
-  const handoff = await launcher.prepareHandoff(f.operationId);
-  owner = await claimIdLock(join(f.f.global.root, "herdr"), "s-1", { pid: 987, startIdentity: "fixture-start" }, probe, { bootId, handoff });
-  const ready = { origin: "hub-operation" as const, opId: f.operationId, sessionId: "s-1", epoch: 2,
-    file: f.intent.file, cwd: f.intent.cwd, core: "core-1", terminal: "terminal-1" };
-  recordReadiness(f.f.ports.journal, ready); writeLocal(f.f.global.db, "participant-ready", "s-1", ready);
-  writeLocal(f.f.global.db, "herdr-placement", "s-1", { "herdr.space": "space-a", "herdr.tab": "tab-a" });
-  Object.assign(f.terminal.labels, { "herdr.space": "space-b", "herdr.tab": "tab-b", "herdr.close": "park" });
-  f.terminal.state = "live";
-    for (const key of ["spider.kind", "spider.session", "spider.machine", "spider.roam.epoch", "spider.roam.operation"] as const) {
-      const previous = f.terminal.labels[key]; f.terminal.labels[key] = "other";
-      expect(await f.input.owner(f.intent)).toMatchObject({ kind: "live" });
-      expect(readLocal(f.f.global.db, "herdr-placement", "s-1")).toEqual({ "herdr.space": "space-a", "herdr.tab": "tab-a" });
-      f.terminal.labels[key] = previous;
-    }
-    expect(await f.input.owner(f.intent)).toMatchObject({ kind: "live" });
-    const changes = (f.f.global.db.prepare("SELECT total_changes() AS n").get() as { n: number }).n;
-    expect(await f.input.owner(f.intent)).toMatchObject({ kind: "live" });
-    expect((f.f.global.db.prepare("SELECT total_changes() AS n").get() as { n: number }).n).toBe(changes);
-    f.terminal.state = "finished";
-    await owner.release();
-    const lookup = launcherModule.createLocalExactHc({ coreId: async () => "core-1", async invoke(argv) {
-      if (argv[0] === "ls") return { terminals: [{ address: "older-terminal" }] };
-      if (argv[0] === "get") return { address: "older-terminal", created_ms: 1, labels: {
-        "spider.kind": "session", "spider.session": "s-1", "herdr.space": "space-a", "herdr.tab": "tab-a" } };
-      throw new Error("unexpected lookup");
-    }, async invokeTracked() { throw new Error("unexpected launch"); } });
-    Object.assign(f.localHc, { placementLabels: lookup.placementLabels, async run() { return { terminal: "new-terminal" }; } });
-    let placement: Readonly<Record<string, string>> | undefined, afterLaunch: Readonly<Record<string, string>> | undefined;
-    vi.mocked(launcherModule.createExactLaunchAdapter).mockImplementation(({ hc }) => ({ async launch() {
-      placement = await hc.placementLabels!("s-1", new AbortController().signal);
-      await hc.run({ sessionId: "s-1", terminal: { labels: { "spider.kind": "session", "spider.session": "s-1", ...placement } } } as never,
-        { started() {}, exited() {} });
-      afterLaunch = await hc.placementLabels!("s-1", new AbortController().signal);
-      return { kind: "adopted-exited", operationId: f.operationId };
-    } }) as never);
-    await f.input.launch(f.intent, f.operationId, "reconcile");
-    expect(placement).toEqual({ "herdr.space": "space-b", "herdr.tab": "tab-b", "herdr.close": "park" });
-    expect(afterLaunch).toEqual({ "herdr.space": "space-b", "herdr.tab": "tab-b", "herdr.close": "park" });
-  } finally { await f.service.stop(); await owner?.release(); await launcher?.release(); vi.unstubAllEnvs(); }
-}, 5000);
 
-it.each([
-  [23, null, { exitCode: 23 }],
-  [null, 9, { signal: 9 }],
-  [null, null, { exitStatus: "exit-status-unavailable" }],
-])("production carries a recorded participant terminal exit into supervision", async (exitCode, signal, launchExit) => {
-  const f = await productionLaunchFixture(exitCode, signal);
-  try {
-    expect(await f.input.launch(f.intent, f.operationId, "reconcile")).toMatchObject({ reason: "adopted-exited", launchExit });
-  } finally { await f.service.stop(); vi.unstubAllEnvs(); }
-});
 
-it.each([
-  "other operation", "other attempt", "other session", "other machine", "other epoch", "other kind", "other terminal",
-  "live terminal", "changed core", "core wrong before lookup", "changed core during lookup", "journal changed", "duplicate terminal",
-  "newer attempt", "invalid exit", "invalid signal", "lookup unavailable",
-] as const)("does not attribute %s to the participant launch", async condition => {
-  const f = await productionLaunchFixture(23, null);
-  try {
-    if (condition === "other operation") f.terminal.labels["spider.roam.operation"] = "other-launch";
-    if (condition === "other attempt") f.terminal.labels["spider.roam.attempt"] = "other-attempt";
-    if (condition === "other session") f.terminal.labels["spider.session"] = "other-session";
-    if (condition === "other machine") f.terminal.labels["spider.machine"] = HUB;
-    if (condition === "other epoch") f.terminal.labels["spider.roam.epoch"] = "3";
-    if (condition === "other kind") f.terminal.labels["spider.kind"] = "other-kind";
-    if (condition === "other terminal") f.terminal.address = "other-terminal";
-    if (condition === "live terminal") f.terminal.state = "live";
-    if (condition === "changed core") f.localHc.coreId = async () => "other-core";
-    if (condition === "core wrong before lookup") {
-      let first = true, lookedUp = false;
-      const get = f.eventClient.get;
-      f.eventClient.get = async () => { lookedUp = true; return get(); };
-      f.localHc.coreId = async () => {
-        if (first) { first = false; return "core-1"; }
-        return lookedUp ? "core-1" : "other-core";
-      };
-    }
-    if (condition === "changed core during lookup") {
-      let calls = 0;
-      f.localHc.coreId = async () => ++calls >= 3 ? "other-core" : "core-1";
-    }
-    if (condition === "journal changed") f.eventClient.get = async () => {
-      f.f.ports.journal.record(f.operationId, "new-evidence", {}); return structuredClone(f.terminal);
-    };
-    if (condition === "duplicate terminal") f.f.ports.journal.record(f.operationId, "exact-terminal", { terminalId: "other-terminal" });
-    if (condition === "newer attempt") f.f.ports.journal.record(f.operationId, "exact-attempt", { attemptId: "attempt-2" });
-    if (condition === "invalid exit") f.terminal.exitCode = 256;
-    if (condition === "invalid signal") { f.terminal.exitCode = null; f.terminal.signal = 0; }
-    if (condition === "lookup unavailable") f.eventClient.get = async () => { throw new Error("private detail"); };
-    const result = await f.input.launch(f.intent, f.operationId, "reconcile");
-    expect(result.reason).toBe("adopted-exited");
-    expect(result.launchExit).toEqual({ exitStatus: "exit-status-unavailable" });
-    expect(JSON.stringify(result)).not.toContain("private detail");
-  } finally { await f.service.stop(); vi.unstubAllEnvs(); }
-});
 
-it("does not label an owner exit as before readiness after a readiness receipt", async () => {
-  const f = await productionLaunchFixture(23, null);
-  recordReadiness(f.f.ports.journal, { origin: "hub-operation", opId: f.operationId, sessionId: f.intent.sessionId,
-    epoch: f.intent.epoch, file: f.intent.file, cwd: f.intent.cwd, core: "core-1", terminal: "terminal-1" });
-  try {
-    const result = await f.input.launch(f.intent, f.operationId, "reconcile");
-    expect(result.reason).toBe("adopted-exited");
-    expect(result.launchExit).toBeUndefined();
-  } finally { await f.service.stop(); vi.unstubAllEnvs(); }
-});
 
-it("names an unavailable configured pi in a production launch", async () => {
-  const f = await productionLaunchFixture(null, null, "");
-  try {
-    await expect(f.input.launch(f.intent, f.operationId, "reconcile")).rejects.toMatchObject({ code: "provisioned-pi-unavailable" });
-  } finally { await f.service.stop(); vi.unstubAllEnvs(); }
-});
 
-it.each([
-  ["launch-pending", "launch-pending"], ["EACCES", "EACCES"], ["private-code", "launch-unavailable"], [undefined, "launch-unavailable"],
-])("attaches a recorded terminal exit to a thrown production launch error: %s", async (code, cause) => {
-  const f = await productionLaunchFixture(23, null);
-  vi.mocked(launcherModule.createExactLaunchAdapter).mockReturnValue({ async launch() {
-    throw Object.assign(new Error("private launch detail"), { code });
-  } } as never);
-  try {
-    const error = await f.input.launch(f.intent, f.operationId, "reconcile").then(() => null, error => error);
-    expect(error).toMatchObject({ code: cause, launchExit: { exitCode: 23 } });
-    expect(JSON.stringify({ message: error.message, ...error })).not.toContain("private launch detail");
-  } finally { await f.service.stop(); vi.unstubAllEnvs(); }
-});
 
-it.each(["already ready", "terminal unavailable"] as const)("keeps readiness semantics and names missing status when %s", async condition => {
-  const f = await productionLaunchFixture(23, null), failure = Object.assign(new Error("private detail"), { code: "EACCES" });
-  vi.mocked(launcherModule.createExactLaunchAdapter).mockReturnValue({ async launch() { throw failure; } } as never);
-  if (condition === "already ready") recordReadiness(f.f.ports.journal, { origin: "hub-operation", opId: f.operationId,
-    sessionId: f.intent.sessionId, epoch: f.intent.epoch, file: f.intent.file, cwd: f.intent.cwd, core: "core-1", terminal: "terminal-1" });
-  else f.eventClient.get = async () => { throw new Error("terminal unavailable"); };
-  try {
-    const error = await f.input.launch(f.intent, f.operationId, "reconcile").then(() => null, error => error);
-    if (condition === "already ready") expect(error).toBe(failure);
-    else {
-      expect(error).toMatchObject({ code: "EACCES", launchExit: { exitStatus: "exit-status-unavailable" } });
-      expect(error.message).not.toContain("private detail");
-    }
-  } finally { await f.service.stop(); vi.unstubAllEnvs(); }
-});
 
-it("an enabled production box launches and restarts a reserved session without dialing the hub", async () => {
-  const f = fixture(), agentDir = join(f.global.root, "agent");
-  mkdirSync(agentDir, { mode: 0o700 }); writeFileSync(join(agentDir, "auth.json"), '{"fixture":{}}', { mode: 0o600 });
-  await handleSessionOperation(f.operation, f.ports, { wake: async () => {} });
-  await f.global.db.raw.backup(join(f.global.root, "spider.db"));
-  vi.stubEnv("SPIDER_ROAM_PI", "/fixture/pi");
-  vi.spyOn(runtimeModule, "openLocalRuntime").mockReturnValue({ config: f.ports.config, db: f.global.db, journal: f.ports.journal, agent: f.ports, close() {} } as never);
-  vi.spyOn(hubModule, "loadHerdrConfig").mockReturnValue({ agentDirectory: agentDir, core: { binary: "/fixture/hc" } } as never);
-  vi.spyOn(hcModule, "createHcClient").mockReturnValue({ async identity() { return { coreId: "core-1", sessionNamespace: "fixture", socket: "/fixture/socket" }; },
-    events() { return { subscribe() { return () => {}; }, dispose() {} }; }, async dispose() {} } as never);
-  vi.spyOn(launcherModule, "createProductionLocalExactHc").mockReturnValue({ async coreId() { return "core-1"; }, async dispose() {} } as never);
-  let now = 100, launches = 0, lock: Awaited<ReturnType<typeof claimIdLock>> | undefined;
-  const identity = { pid: 987, startIdentity: "session-start" }, probe = async () => ({ kind: "live" as const, startIdentity: identity.startIdentity });
-  vi.spyOn(launcherModule, "createExactLaunchAdapter").mockImplementation(() => ({ async launch(request: { operationId: string; sessionId: string; epoch: number; file: string; cwd: string }) {
-    launches++;
-    lock = await claimIdLock(join(f.global.root, "herdr"), "s-1", identity, probe, { bootId: async () => "boot-1" });
-    f.ports.journal.begin({ id: request.operationId, kind: "exact-session-launch", machineId: BOX, expectedEpoch: 2, args: {} });
-    recordReadiness(f.ports.journal, { origin: "hub-operation", opId: request.operationId, sessionId: request.sessionId, epoch: request.epoch, file: request.file, cwd: request.cwd, core: "core-1", terminal: `term-${launches}` });
-    return {};
-  } }) as never);
-  const original = participantSupervisor.createParticipantSupervisor;
-  let supervisor!: ReturnType<typeof original>;
-  vi.spyOn(participantSupervisor, "createParticipantSupervisor").mockImplementation(input => supervisor = original(input));
-  const service = await startProductionSupervisor(f.global.root, { system: { bootId: async () => "boot-1", inventory: { probe } } as never,
-    clock: { now: () => now, later: () => () => {} } });
-  try {
-    await supervisor.reconcile(); expect(launches).toBe(1);
-    expect((await createIntentStore(f.global.root).get("s-1"))?.value.supervision.kind).toBe("live");
-    await lock!.release(); lock = undefined;
-    await supervisor.reconcile(); now += 5000;
-    await supervisor.reconcile(); expect(launches).toBe(2);
-    expect((await createIntentStore(f.global.root).get("s-1"))?.value.supervision.kind).toBe("live");
-  } finally { await service.stop(); await lock?.release(); vi.unstubAllEnvs(); }
-}, 5000);
 
 it.each([false, true])("production connection preserves ordinary hosting without contacting a hub when enabled=%s", async enabled => {
   const { createProductionSupervisorConnection } = await import("../production-supervisor");

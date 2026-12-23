@@ -1,24 +1,25 @@
 import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { matchesKey, truncateToWidth } from "@earendil-works/pi-tui";
-import { coverTranscript, FULLSCREEN_READER_OVERLAY, ledgerScreen, type IconStyle, type LedgerPage, type LedgerView } from "@spider/ui";
+import { coverTranscript, FULLSCREEN_READER_OVERLAY, ledgerScreen, type IconStyle, type LedgerView } from "@spider/ui";
 import { piTheme } from "../agents/theme-adapter";
-import { readLedgerScreen, type LedgerSelection, type Location } from "./screen-read";
+import { readOwned } from "./owner-read";
+import { readLedgerBookmark, type Anchor, type LedgerSelection, type Location, type ScreenBookmark } from "./screen-read";
 
 export type { LedgerSelection } from "./screen-read";
 
 export interface LedgerScreenPorts {
   /** Resolve from the host's current human session, never a command argument. */
   authorize(): LedgerSelection | undefined;
-  /** Notify on data, coverage, selection or permission changes, including shutdown. */
-  subscribe(refresh: () => void): () => void;
+  /** Refresh on data, coverage, selection or permission changes, including shutdown; repaint each minute for ages. */
+  subscribe(refresh: () => false | void, repaint: () => void): () => void;
   iconStyle?: IconStyle;
   initialWork?: string;
   signal?: AbortSignal;
 }
 
-type Bookmark = { cursor?: string; selected?: string };
-type Frame = Bookmark & { location: Location; previous: Bookmark[]; changed?: boolean };
-const active = (): Frame => ({ location: { kind: "active" }, previous: [] });
+type Bookmark = ScreenBookmark & { scroll: number };
+type Frame = Bookmark & { location: Location; previous: Bookmark[] };
+const active = (): Frame => ({ location: { kind: "active" }, previous: [], scroll: 0 });
 
 /** Resolves when Pi closes the overlay. No report publication, tool response or transcript entry. */
 export async function mountLedgerScreen(ui: Pick<ExtensionUIContext, "custom">, ports: LedgerScreenPorts): Promise<void> {
@@ -27,50 +28,71 @@ export async function mountLedgerScreen(ui: Pick<ExtensionUIContext, "custom">, 
   try {
     await ui.custom<void>((tui, theme, _keys, done) => {
       const colors = piTheme(theme, ports.iconStyle);
-      const back: Frame[] = [];
+      let back: Frame[] = [];
       let frame = active();
       let scope: string | undefined;
-      let page: LedgerPage | undefined;
-      let view: LedgerView | undefined;
-      let offset = 0;
+      let database: LedgerSelection["db"] | undefined;
+      let current: { view: LedgerView; next?: Anchor } | undefined;
       let maxOffset = 0;
+      let initial = true;
       let closed = false;
 
-      function reset() {
-        frame = active();
-        back.length = 0;
+      function clear() {
+        frame = active(); back = []; scope = undefined; database = undefined;
+        current = undefined; maxOffset = 0; initial = false;
       }
-      function show(next: LedgerPage, selected?: string) {
-        page = next;
-        view = ledgerScreen(next, selected);
-        frame.selected = view.selectedId;
-        offset = maxOffset = 0;
+      function identity(selection: LedgerSelection) {
+        const { project, sessionId, readerId, cursorAuthority, kind } = selection.reader;
+        if (kind !== "human" || !project || !sessionId || !readerId) throw new Error("Invalid selection");
+        return JSON.stringify([project, sessionId, readerId, cursorAuthority]);
       }
-      function load(refresh = false) {
+      function verify() {
+        try {
+          const selection = ports.authorize();
+          if (!selection || !scope || selection.db !== database || identity(selection) !== scope) throw new Error("Selection unavailable");
+          readOwned(selection.db, { project: selection.reader.project, sessionId: selection.reader.sessionId }, () => {}, selection.assertCurrent);
+          return true;
+        } catch { clear(); return false; }
+      }
+      function load(next = frame, parents = back): false | void {
         if (closed) return;
         try {
           const selection = ports.authorize();
           if (!selection) throw new Error("Selection unavailable");
-          const { project, sessionId, readerId } = selection.reader;
-          const identity = JSON.stringify([project, sessionId, readerId]);
-          if (scope === undefined && ports.initialWork) frame = { location: { kind: "details", id: ports.initialWork }, previous: [] };
-          else if (scope !== identity) reset();
-          scope = identity;
-          if (refresh) for (const parent of back) parent.changed = true;
-          const { location, selected } = frame;
-          const changed = refresh || frame.changed;
-          if (changed) {
-            frame.cursor = undefined;
-            frame.previous = [];
-            frame.changed = false;
+          const binding = identity(selection);
+          if (scope !== undefined && (binding !== scope || selection.db !== database)) {
+            clear(); next = active(); parents = [];
           }
-          const next = readLedgerScreen(selection, location, frame.cursor, selected);
-          show(frame.previous.length ? { ...next, previousCursor: "back" } : next, selected);
+          if (scope === undefined) {
+            if (initial && ports.initialWork) {
+              next = { location: { kind: "details", id: ports.initialWork }, previous: [], scroll: 0 };
+              frame = next;
+            }
+            initial = false;
+            scope = binding; database = selection.db;
+          }
+          for (;;) {
+            const result = readLedgerBookmark(selection, next.location, next);
+            if (result === false) { if (!current) tui.requestRender(); return false; }
+            if (!result) {
+              current = undefined;
+              next = parents.at(-1) ?? active(); parents = parents.slice(0, -1);
+              continue;
+            }
+            const page = next.previous.length ? { ...result.page, hasPrevious: true } : result.page;
+            const candidate = ledgerScreen(page, next.selected);
+            const rows = page.kind === "details" ? [] : page.rows;
+            frame = { ...next, direction: undefined, selected: candidate.selectedId,
+              index: Math.max(0, rows.findIndex(row => row.id === candidate.selectedId)),
+              anchor: !("id" in next.location) && !page.hasPrevious ? undefined : result.anchor };
+            back = parents; current = { view: candidate, next: result.next };
+            tui.requestRender();
+            return;
+          }
         } catch {
-          reset();
-          page = view = undefined;
+          clear();
+          tui.requestRender();
         }
-        tui.requestRender();
       }
       function close() {
         if (closed) return;
@@ -79,66 +101,63 @@ export async function mountLedgerScreen(ui: Pick<ExtensionUIContext, "custom">, 
       }
       function handleInput(data: string) {
         if (closed) return;
-        if (!view || !page) {
+        if (!current) {
           if (matchesKey(data, "escape")) close();
           else if (matchesKey(data, "enter")) load();
           return;
         }
-        const action = view.key(data);
+        if (!verify()) { tui.requestRender(); return; }
+        const action = current!.view.key(data);
         if (!action) return;
+        let next = { ...frame, previous: [...frame.previous] };
+        let parents = [...back];
         switch (action.type) {
           case "close": return close();
-          case "back": frame = back.pop() ?? active(); break;
-          case "focus": show(page, action.id); return tui.requestRender();
+          case "back": next = parents.pop() ?? active(); break;
+          case "focus": next.selected = action.id; next.scroll = 0; break;
           case "scroll":
-            offset = Math.max(0, Math.min(maxOffset, offset + action.delta));
+            frame.scroll = Math.max(0, Math.min(maxOffset, frame.scroll + action.delta));
             return tui.requestRender();
           case "open":
             if ("id" in action) {
-              back.push(frame);
-              frame = { location: { kind: action.kind, id: action.id }, previous: [] };
+              parents.push(frame);
+              next = { location: { kind: action.kind, id: action.id }, previous: [], scroll: 0 };
             } else {
-              reset();
-              frame.location = { kind: action.kind };
+              parents = [];
+              next = { location: { kind: action.kind }, previous: [], scroll: 0 };
             }
             break;
           case "page":
-            if (page.kind === "active" || page.kind === "paused" || page.kind === "ended") {
-              frame.cursor = action.cursor;
-              frame.selected = undefined;
-            } else if (matchesKey(data, "left")) {
-              const last = frame.previous.pop();
-              frame.cursor = last?.cursor;
-              frame.selected = last?.selected;
+            if ("id" in next.location && action.direction === "previous") {
+              const previous = next.previous.pop();
+              next = { ...next, ...previous };
             } else {
-              frame.previous.push({ cursor: frame.cursor, selected: frame.selected });
-              frame.cursor = action.cursor;
-              frame.selected = undefined;
+              if ("id" in next.location) {
+                const { anchor, selected, index, scroll } = next;
+                next.previous.push({ anchor, selected, index, scroll });
+              }
+              next.anchor = action.direction === "previous" ? next.anchor : current!.next;
+              next.direction = action.direction; next.selected = undefined; next.index = 0; next.scroll = 0;
             }
             break;
         }
-        load();
+        load(next, parents);
       }
       if (ports.signal?.aborted) close();
       ports.signal?.addEventListener("abort", close, { once: true });
       detach = () => ports.signal?.removeEventListener("abort", close);
-      unsubscribe = ports.subscribe(() => load(true));
+      unsubscribe = ports.subscribe(() => load(), () => tui.requestRender());
       load();
       return coverTranscript(tui, {
         handleInput, invalidate() {},
         render(width: number) {
           if (closed) return [];
           // A repaint can precede the grant-change notification.
-          if (view) {
-            try {
-              const reader = ports.authorize()?.reader;
-              if (!reader || JSON.stringify([reader.project, reader.sessionId, reader.readerId]) !== scope) view = page = undefined;
-            } catch { view = page = undefined; }
-          }
-          if (!view) return [truncateToWidth("Ledger unavailable. Enter refresh · Esc close", width)];
-          const result = view.render(width, tui.terminal.rows, colors, offset);
+          if (current) verify();
+          if (!current) return [truncateToWidth("Ledger unavailable. Enter refresh · Esc close", width)];
+          const result = current.view.render(width, tui.terminal.rows, colors, frame.scroll, Date.now());
           maxOffset = result.maxOffset;
-          offset = Math.min(offset, maxOffset);
+          frame.scroll = Math.min(frame.scroll, maxOffset);
           return result.lines;
         },
       });

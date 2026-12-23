@@ -33,9 +33,7 @@ The Herdr space icon picker includes 200 outline icons from [Lucide Icons 1.81.0
 
 ### Herdr built-in mod excerpts
 
-Portions of `packages/herdr/assets/look/patches.json` are derived from the
-built-in mods of Herdr 0.1.12 by the Herdr authors, licensed under the Apache
-License, Version 2.0, and were modified for spider.
+Portions of `packages/herdr/assets/mods` are derived from the built-in mods of Herdr 0.1.21 by the Herdr authors, licensed under the Apache License, Version 2.0, and were modified for spider.
 
 The complete licence is shipped at [licenses/herdr-apache-2.0.txt](licenses/herdr-apache-2.0.txt).
 The adjacent `packages/herdr/assets/look/NOTICE` identifies the modified portions.

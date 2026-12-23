@@ -101,7 +101,7 @@ function fixture() {
   const { pi, hooks, ctx, sent } = createHostSessionFixture({ cwd, sessionId });
   const requestRender = vi.fn();
   const tui = { terminal: { rows: 40, columns: 160 }, requestRender } as unknown as TUI;
-  const theme = { fg: (_: string, text: string) => text, bold: (text: string) => text, style: (text: string) => text,
+  const theme = { fg: (_: string, text: string) => text, bg: (_: string, text: string) => text, bold: (text: string) => text, style: (text: string) => text,
     colors: { customMessageBg: parseColor("#202022") } } as unknown as Theme;
   let header: Component | undefined, overlay: Component | undefined;
   const custom: ExtensionUIContext["custom"] = factory => new Promise(resolve => {
@@ -173,9 +173,16 @@ it("shares one clock with the Ledger overlay and ignores unrelated commits in th
   await nextTurn();
   expect(f.panel()).toContain("Ship");
   expect(f.render()).toMatch(/Ledger\s+1 active/);
+  const second = 59 - new Date().getSeconds();
+  vi.advanceTimersByTime(second * 1000);
+  f.requestRender.mockClear();
+  vi.advanceTimersByTime(1000);
+  expect(f.requestRender).toHaveBeenCalledTimes(1);
+  vi.advanceTimersByTime(30_000);
+  expect(f.requestRender).toHaveBeenCalledTimes(1);
   f.close();
   await opened;
-  expect(f.needsStamp).toHaveBeenCalled();
+  expect(f.needsStamp).not.toHaveBeenCalled();
   f.needsStamp.mockClear();
   f.historyReads.mockClear();
   f.db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES ('other',1,?)").run(machine);

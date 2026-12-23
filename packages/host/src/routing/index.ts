@@ -4,6 +4,7 @@ import { recordIntent, recordResult, correlateResult, isExempt, REMOTE_ACTIVITY_
 import { guardForegroundSleep } from "./sleep-guard";
 import { processToolContent, sanitizeIntentPayload, scrubToolData } from "./safety";
 import { ContentStore } from "@spider/context";
+import { capBytes } from "../../../context/src/truncate.js";
 import { registerEditWriteOverrides, registerReadOverride, type FileRenderTracking, type OverrideDeps } from "./overrides";
 import { hasRemoteFileTarget, isFileTool } from "../herdr/file-tools.js";
 import { packExecMessage } from "../exec-session-storage";
@@ -93,11 +94,18 @@ export function registerRouting(pi: ExtensionAPI, deps: RoutingDeps): void {
     // Even if local configuration is unavailable, scrub the remote reply.
     const safety = config ?? DEFAULT_ROUTING_CONFIG;
     const text = textOf(event.content);
-    const safe = processToolContent(text, isExempt(tool) ? { ...safety, injectionScan: false } : safety);
+    const scan = !isExempt(tool) || (tool === "spider" && ["search", "recall", "exec"].includes(event.input?.action));
+    const safe = processToolContent(text, scan ? safety : { ...safety, injectionScan: false });
+    let cleanText = safe.content;
+    if (tool === "spider" && event.input?.action === "exec" && Buffer.byteLength(cleanText) > 10_000) {
+      const at = cleanText.lastIndexOf("\n\n… [output truncated at 10KB");
+      const suffix = capBytes(at < 0 ? "\n[output truncated at 10KB]" : cleanText.slice(at), 3000);
+      cleanText = capBytes(at < 0 ? cleanText : cleanText.slice(0, at), 10_000 - Buffer.byteLength(suffix)) + suffix;
+    }
     const details = scrubToolData(event.details, safety.secretScrub);
     const structured = scrubToolData(event.structuredContent, safety.secretScrub);
     if (isExempt(tool)) {
-      if (safe.changed || details.changed || structured.changed) return { content: [{ type: "text", text: safe.content }], details: details.value, structuredContent: structured.value };
+      if (cleanText !== text || details.changed || structured.changed) return { content: [{ type: "text", text: cleanText }], details: details.value, structuredContent: structured.value };
       return;
     }
     // Storage checks are independent of display-scrubbing settings.

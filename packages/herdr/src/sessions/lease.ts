@@ -101,8 +101,12 @@ export function createSessionLeases(root: string): SessionLeases {
       probe: async pid => {
         const startIdentity = processStartTime(pid);
         if (pid === process.pid) return startIdentity ? { kind: 'live', startIdentity } : { kind: 'unknown' };
+        if (!startIdentity) {
+          try { process.kill(pid, 0); } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ESRCH') return { kind: 'absent' }; }
+          return { kind: 'unknown' };
+        }
         const records = await (inventory?.presence ?? createProcessPresence(root)).list();
-        return startIdentity && records.some(record => record.pid === pid && record.startIdentity === startIdentity) ? { kind: 'live', startIdentity } : { kind: 'absent' };
+        return records.some(record => record.pid === pid && record.startIdentity === startIdentity) ? { kind: 'live', startIdentity } : { kind: 'absent' };
       },
     } : policy?.mode === 'cutover' ? { reclaimReusedOwner: true } : {}); }
     catch (error) { if (error instanceof HerdrError && (error.code === 'lock-occupied' || error.code === 'lock-owner-uncertain')) throw new HerdrError('session-may-be-live', error.message); throw error; }

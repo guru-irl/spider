@@ -65,7 +65,8 @@ it("uses the configured style for registered tool and notice renderers", () => {
   mkdirSync(global); mkdirSync(cwd);
   execFileSync("git", ["init", "-q", cwd]);
   paths.globalRoot = global;
-  writeFileSync(join(global, "config.json"), JSON.stringify({ "ui.icons": "nerd", "ui.inputBand": false }));
+  writeFileSync(join(global, "config.json"), JSON.stringify({ "ui.icons": "nerd", "ui.inputBand": false,
+    "compaction.summaryModel": "demo/summary", "compaction.summaryThinking": "low" }));
   process.chdir(cwd);
   let tool: any;
   const messages = new Map<string, (...args: any[]) => any>();
@@ -84,7 +85,8 @@ it("uses the configured style for registered tool and notice renderers", () => {
     const readConfig = registerBand.mock.calls[0]![2]; // The session_start handler's config read.
     const resolveRoot = vi.spyOn(paths, "projectRoot");
     try {
-      expect(readConfig(cwd)).toMatchObject({ "ui.inputBand": false, "ui.icons": "nerd" });
+      expect(readConfig(cwd)).toMatchObject({ "ui.inputBand": false, "ui.icons": "nerd",
+        "compaction.summaryModel": "demo/summary", "compaction.summaryThinking": "low" });
       expect(resolveRoot).toHaveBeenCalledExactlyOnceWith(cwd);
     } finally { resolveRoot.mockRestore(); }
   } finally { registerBand.mockRestore(); }

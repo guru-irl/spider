@@ -19,7 +19,7 @@ export function canRetry(error: unknown): boolean {
 export function shouldStopPolling(error: unknown): boolean {
   return !canRetry(error) || (error instanceof DashboardClientError && ["server-unavailable", "unauthorized"].includes(error.code));
 }
-const paths = new Set(["/api/status", "/api/overview", "/api/sessions", "/api/calibration"]);
+const paths = new Set(["/api/accounts", "/api/status", "/api/overview", "/api/sessions", "/api/calibration"]);
 function allowed(path: string): boolean {
   if (paths.has(path)) return true;
   if (!path.startsWith("/api/session/")) return false;

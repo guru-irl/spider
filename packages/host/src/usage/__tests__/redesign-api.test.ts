@@ -142,12 +142,18 @@ it("two opener cookies on one server classify the live collector independently a
   expect((await reply(server.port, "/local/bootstrap-nonce", { "X-Spider-Opener-Session": viewer })).status).toBe(401);
 });
 
-it("budget callback is evaluated live for the next Overview response", async () => {
+it("evaluates the budget live for the bound local account, never All", async () => {
   seed(); let budget: number | undefined;
+  f.ledger.insertCounter({ ts: NOW - 1000, accountLogin: "fixture", resetDate: "2026-11-01", creditsUsed: 5, raw: {} });
   const server = await start({}, () => budget), Cookie = await server.cookie();
+  const [account] = data(await reply(server.port, "/api/accounts", { Cookie })).data;
+  const path = `/api/overview?account=${account.id}`;
+  expect(data(await reply(server.port, path, { Cookie })).data.pace.budget).toBeNull();
+  budget = 250;
+  expect(data(await reply(server.port, path, { Cookie })).data.pace.budget).toBe(250);
   expect(data(await reply(server.port, "/api/overview", { Cookie })).data.pace.budget).toBeNull();
-  budget = 250; expect(data(await reply(server.port, "/api/overview", { Cookie })).data.pace.budget).toBe(250);
-  budget = undefined; expect(data(await reply(server.port, "/api/overview", { Cookie })).data.pace.budget).toBeNull();
+  budget = undefined;
+  expect(data(await reply(server.port, path, { Cookie })).data.pace.budget).toBeNull();
 });
 
 it("status is complete without a ledger and invalid queries still fail", async () => {

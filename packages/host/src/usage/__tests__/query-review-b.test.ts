@@ -1,3 +1,4 @@
+import { legacyCalibration } from "./fixtures/query-correction.js";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { openDashboardReader } from "../dashboard-reader.js";
 import type { DashboardReader } from "../dashboard-contract.js";
@@ -23,7 +24,8 @@ function changingFit() {
 }
 it("daily factors reconcile every replacement rollup instead of applying one period factor", () => {
   changingFit(); f.db.exec("UPDATE calls SET actor='warmer'");
-  reader.snapshot(ctx => {
+  reader.snapshot(snapshot => {
+    const ctx = legacyCalibration(snapshot);
     const range = customRange(M, M + 3 * D + 1), cube = readUsageCube(ctx, range);
     expect(cube.buckets.slice(0, 3).map(b => b.total.credits)).toEqual([500, 500, 750]);
     expect(cube.total.credits).toBe(1750);
@@ -35,7 +37,8 @@ it("daily factors reconcile every replacement rollup instead of applying one per
 it("past partial-day correction shares the full UTC-day fit", () => {
   f.ledger.apply(dashboardBatch([priced("first", M + D / 2, 1000), priced("partial", M + 1.25 * D, 1000)]));
   counter(M, 0); counter(M + D, 500); counter(M + 1.75 * D, 1500);
-  reader.snapshot(ctx => {
+  reader.snapshot(snapshot => {
+    const ctx = legacyCalibration(snapshot);
     expect(ctx.calibration.at(M + 2 * D - 1, "auto").factor).toBe(0.75);
     const cube = readUsageCube(ctx, customRange(M + D, M + 1.5 * D));
     expect(cube.total).toMatchObject({ credits: 750, calls: 1 });
@@ -46,14 +49,16 @@ it("past partial-day correction shares the full UTC-day fit", () => {
 it("future bounds never admit a calibration snapshot at now", () => {
   f.ledger.apply(dashboardBatch([priced("first", M + D / 2, 1000), priced("last", M + 1.5 * D, 500)]));
   counter(M, 0); counter(M + D, 500); counter(M + 2 * D, 1500);
-  reader.snapshot(ctx => {
+  reader.snapshot(snapshot => {
+    const ctx = legacyCalibration(snapshot);
     expect(ctx.calibration.at(M + 3 * D - 1, "auto").factor).toBe(1);
     expect(readUsageCube({ ...ctx, now: () => M + 2 * D }, customRange(M + D, M + 3 * D)).total.credits).toBe(250);
   });
 });
 it("observed intervals omit invalid gaps without inventing monthly counter apportionment", () => {
   changingFit(); counter(M + 11 * D, 2600); counter(M + 12 * D, 3100);
-  reader.snapshot(ctx => {
+  reader.snapshot(snapshot => {
+    const ctx = legacyCalibration(snapshot);
     const intervals = readCounterIntervals(ctx, { start: M, end: M + 13 * D });
     expect(intervals.map(row => row.counterDelta)).toEqual([500, 900, 1000, 500]);
     expect(intervals.some(row => row.start === M + 3 * D && row.end === M + 11 * D)).toBe(false);
@@ -63,7 +68,8 @@ it("fractional credits stay unrounded across Overview, Sessions and whole-sessio
   const amount = 1.123456789;
   f.ledger.apply(dashboardBatch([priced("fit", M - D / 2, 1000), priced("fractional", M + D / 2, amount)]));
   counter(M - D, 0); counter(M, 500); counter(M + D, 500 + amount * 0.5);
-  reader.snapshot(ctx => {
+  reader.snapshot(snapshot => {
+    const ctx = legacyCalibration(snapshot);
     const range = customRange(M, M + 2 * D), overview = queryOverviewV4(ctx, range);
     expect(overview.total.credits).toBe(amount * 0.5);
     expect(overview.sessions.rows[0]!.value.credits).toBe(amount * 0.5);
@@ -78,7 +84,8 @@ it("paged Sessions cover long custom ranges once and endpoint batches remain bou
   f.ledger.apply(dashboardBatch(Array.from({ length: 75 }, (_, day) => dashboardCall(`day-${day}`, { ts: M + day * D + 1, sessionId: `human-${day}` }))));
   const range = customRange(M, M + 75 * D), ids: (string | null)[] = [];
   for (let offset = 0; offset < 75; offset += 7) {
-    const { page, many, again } = reader.snapshot(ctx => {
+    const { page, many, again } = reader.snapshot(snapshot => {
+      const ctx = legacyCalibration(snapshot);
       const many = vi.spyOn(ctx.calibration, "atMany");
       const page = querySessions(ctx, { ...range, sort: "credits", offset, limit: 7 });
       return { page, many, again: querySessions(ctx, { ...range, sort: "credits", offset, limit: 7 }) };

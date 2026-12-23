@@ -1,3 +1,4 @@
+import { EventEmitter } from "node:events";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ExtensionAPI, ExtensionContext, ReadonlyFooterDataProvider, SessionEntry, Theme } from "@earendil-works/pi-coding-agent";
 import { Container, VStack, type Component, type TUI, type TuiMouseEvent } from "@earendil-works/pi-tui";
@@ -8,7 +9,7 @@ import { paths } from "@spider/db-core";
 import { controlConfig } from "../../control.js";
 import { UsageRuntime as RealUsageRuntime } from "../runtime.js";
 import { mountUsage, registerUsage } from "../mount.js";
-import type { UsageRuntime } from "../runtime.js";
+import type { UsageRuntime, UsageRuntimeOptions, UsageWorker } from "../runtime.js";
 import type { UsageRuntimeSnapshot } from "../protocol.js";
 import { calibrationFallback } from "../calibration.js";
 import { FooterAccumulator } from "../footer-state.js";
@@ -493,10 +494,10 @@ describe("public usage footer mount", () => {
   });
 });
 
-it("calibration reload changes footer without repricing tokens", () => {
+it("a month fit never reprices an unpartitioned physical history", () => {
   const f = fixture(); f.replace([assistant("a", 1000000)]); f.calibrate();
   const price = vi.spyOn(pricing, "priceCall"); mount(f);
-  expect(f.render()[1]).toContain("200 AIC");
+  expect(f.render()[1]).toContain("400 AIC");
   mounted!.configure({ ...config, calibration: "off" });
   expect(f.runtime.configure).toHaveBeenLastCalledWith(true, "off");
   expect(f.render()[1]).toContain("400 AIC");
@@ -518,14 +519,19 @@ it("labels a mid-month reset period by its UTC start month", () => {
   expect(f.render()[1]).toContain("NOV 69%");
 });
 
-it("live budget changes and worker corrected fallback refresh month without repricing or ledger reads",()=>{
- // Yesterday's stale counter must still belong to the current billing period.
- vi.setSystemTime(stamp);
- const f=fixture();f.month(48);const price=vi.spyOn(pricing,"priceCall");mount(f);
- mounted!.configure({...config,monthlyBudget:200});expect(f.render()[1]).toContain("OCT 24%");
- mounted!.configure({...config,monthlyBudget:400});expect(f.render()[1]).toContain("OCT 12%");
- f.counter(49,Date.now()-86400000);mounted!.refresh();mounted!.configure({...config,monthlyBudget:200});expect(f.render()[1]).toContain("OCT 25%");
- expect(price).toHaveBeenCalledTimes(1);expect(f.runtime.refresh).not.toHaveBeenCalled();
+it("requires a fresh budget binding and otherwise uses only the current allowance", () => {
+  vi.setSystemTime(stamp);
+  const f = fixture(); f.month(48); mount(f);
+  mounted!.configure({ ...config, monthlyBudget: 200 });
+  expect(f.render()[1]).not.toContain("OCT ");
+  f.counter(49); mounted!.refresh();
+  expect(f.render()[1]).toContain("OCT 49%");
+  Object.assign(f.runtime.snapshot().counter!, { budgetBound: true }); mounted!.refresh();
+  expect(f.render()[1]).toContain("OCT 25%");
+  mounted!.configure({ ...config, monthlyBudget: 400 });
+  expect(f.render()[1]).toContain("OCT 12%");
+  f.counter(49, Date.now() - 86400000); mounted!.refresh();
+  expect(f.render()[1]).not.toContain("OCT ");
 });
 
 it("omits the month item when the worker published a previous billing period",()=>{
@@ -534,7 +540,93 @@ it("omits the month item when the worker published a previous billing period",()
 });
 
 
+it("discards a pending or cached panel reply from an earlier binding at the same time", async () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const f = fixture("print"); f.counter(20);
+  const callbacks = new Map<string, (event: unknown, ctx: ExtensionContext) => unknown>();
+  const pi = { ...f.pi, on: (name: string, callback: (event: unknown, ctx: ExtensionContext) => unknown) => { callbacks.set(name, callback); } } as unknown as ExtensionAPI;
+  const port = Object.assign(new EventEmitter(), {
+    unref() {}, async terminate() { return 0; },
+    postMessage(command: { type: string; requestId?: number }) {
+      if (command.type === "stop") port.emit("message", { type: "stopped" });
+      if (command.type === "panel-usage") port.emit("message", { type: "panel-usage", requestId: command.requestId,
+        data: { terminalEpoch: 1, pace: { used: 20, period: { start: 0, end: Date.now() + 10000 } } } });
+    },
+  });
+  const start = RealUsageRuntime.prototype.start;
+  vi.spyOn(RealUsageRuntime.prototype, "start").mockImplementation(function(this: RealUsageRuntime, ...args: Parameters<RealUsageRuntime["start"]>) {
+    const { options } = this as unknown as { options: UsageRuntimeOptions };
+    options.workerFactory = () => port as unknown as UsageWorker;
+    options.supportsWorkers = () => true;
+    start.apply(this, args);
+  });
+  const usage = registerUsage(pi, "file:///fixture/worker.mjs");
+  const publish = (terminalEpoch: number) => port.emit("message", { type: "snapshot", ...f.runtime.snapshot(),
+    counter: { ...f.runtime.snapshot().counter, terminalEpoch } });
+  try {
+    await callbacks.get("session_start")!({}, f.ctx);
+    await vi.advanceTimersByTimeAsync(0);
+    publish(1);
+    expect((await usage.readPanel(Date.now(), "fixture"))?.pace.used).toBe(20);
+    const pending = usage.readPanel(Date.now(), "fixture");
+    publish(2);
+    expect(await pending).toBeNull();
+    expect(await usage.readPanel(Date.now(), "fixture")).toBeNull();
+  } finally { await callbacks.get("session_shutdown")!({}, f.ctx); }
+});
+
+it("publishes fresh panel amounts and private binding evidence across switches", async () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const f = fixture("print"); f.counter(20);
+  const callbacks = new Map<string, (event: unknown, ctx: ExtensionContext) => unknown>();
+  const pi = { ...f.pi, on: (name: string, callback: (event: unknown, ctx: ExtensionContext) => unknown) => { callbacks.set(name, callback); } } as unknown as ExtensionAPI;
+  let epoch = 1, used = 20;
+  const budgets: (number | undefined)[] = [];
+  const port = Object.assign(new EventEmitter(), {
+    unref() {}, async terminate() { return 0; },
+    postMessage(command: { type: string; requestId?: number; budget?: number }) {
+      if (command.type === "stop") port.emit("message", { type: "stopped" });
+      if (command.type === "panel-usage") {
+        budgets.push(command.budget);
+        port.emit("message", { type: "panel-usage", requestId: command.requestId, data: {
+          terminalEpoch: epoch, monthCost: { credits: used, label: String(used) }, updatedAt: null,
+          pace: { used, budget: command.budget ?? null, period: { start: 0, end: Date.now() + 10000 } },
+        } });
+      }
+    },
+  });
+  const start = RealUsageRuntime.prototype.start;
+  vi.spyOn(RealUsageRuntime.prototype, "start").mockImplementation(function(this: RealUsageRuntime, ...args: Parameters<RealUsageRuntime["start"]>) {
+    const { options } = this as unknown as { options: UsageRuntimeOptions };
+    options.workerFactory = () => port as unknown as UsageWorker; options.supportsWorkers = () => true;
+    start.apply(this, args);
+  });
+  const service = registerUsage(pi, "file:///fixture/worker.mjs");
+  const publish = (next: number, bound: boolean, credits: number) => {
+    epoch = next; used = credits;
+    port.emit("message", { type: "snapshot", ...f.runtime.snapshot(), counter: { ...f.runtime.snapshot().counter, terminalEpoch: epoch, budgetBound: bound } });
+  };
+  const marker = Symbol.for('spider.usage.panel.binding');
+  try {
+    await callbacks.get("session_start")!({}, f.ctx); await vi.advanceTimersByTimeAsync(0);
+    publish(1, true, 20);
+    const first = await service.readPanel(Date.now(), "fixture", 5000);
+    expect(first).toMatchObject({ monthCost: { credits: 20 }, pace: { used: 20, budget: 5000 } });
+    const evidence = (first as unknown as Record<symbol, { epoch: number; current(): number | undefined }>)[marker];
+    expect(evidence?.epoch).toBe(1);
+    expect(evidence?.current()).toBe(1);
+    expect(JSON.stringify(first)).not.toContain('terminalEpoch');
+    publish(2, false, 60);
+    expect(evidence.current()).toBe(2);
+    expect(await service.readPanel(Date.now(), "fixture", 5000)).toMatchObject({ monthCost: { credits: 60 }, pace: { used: 60, budget: null } });
+    publish(3, false, 25);
+    expect(await service.readPanel(Date.now(), "fixture", 5000)).toMatchObject({ monthCost: { credits: 25 }, pace: { used: 25, budget: null } });
+    expect(budgets).toEqual([5000, undefined, undefined]);
+  } finally { await callbacks.get("session_shutdown")!({}, f.ctx); }
+});
+
 it("session registration passes the pi identity to the runtime that owns the worker", async () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
   const f = fixture("print"), id = "fixture-pi-session";
   f.ctx.sessionManager.getSessionId = () => id;
   let captured: string | null | undefined;
@@ -547,5 +639,42 @@ it("session registration passes the pi identity to the runtime that owns the wor
   try {
     await callbacks.get("session_start")!({}, f.ctx);
     expect(captured).toBe(id);
+  } finally { await callbacks.get("session_shutdown")!({}, f.ctx); }
+});
+
+it("sends only completed assistant entry IDs outside the footer for the active parent", async () => {
+  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+  const f = fixture("print"), commands: unknown[] = [];
+  const port = Object.assign(new EventEmitter(), {
+    unref() {}, async terminate() { return 0; },
+    postMessage(command: { type: string }) {
+      if (command.type === "stop") port.emit("message", { type: "stopped" });
+      else commands.push(command);
+    },
+  });
+  const start = RealUsageRuntime.prototype.start;
+  vi.spyOn(RealUsageRuntime.prototype, "start").mockImplementation(function(this: RealUsageRuntime, ...args: Parameters<RealUsageRuntime["start"]>) {
+    const { options } = this as unknown as { options: UsageRuntimeOptions };
+    options.workerFactory = () => port as unknown as UsageWorker;
+    options.supportsWorkers = () => true;
+    start.apply(this, args);
+  });
+  const callbacks = new Map<string, (event: unknown, ctx: ExtensionContext) => unknown>();
+  const pi = { ...f.pi, on: (name: string, callback: (event: unknown, ctx: ExtensionContext) => unknown) => { callbacks.set(name, callback); } } as unknown as ExtensionAPI;
+  registerUsage(pi, "file:///fixture/worker.mjs");
+  try {
+    await callbacks.get("session_start")!({}, f.ctx);
+    await vi.advanceTimersByTimeAsync(0);
+    const turn = callbacks.get("turn_end");
+    const status = vi.fn(() => ({ configured: true, source: "stored" }));
+    Object.assign(f.registry, { getProviderAuthStatus: status });
+    const begin = (turnIndex: number) => callbacks.get("turn_start")!({ turnIndex, timestamp: Date.parse(stamp) }, f.ctx);
+    const end = (turnIndex: number, id: string) => turn?.({ turnIndex, messageEntryId: id, message: assistant(id, 1).message }, f.ctx);
+    begin(0); end(0, " ");
+    begin(1); turn?.({ turnIndex: 1, messageEntryId: "tool", message: { role: "toolResult" } }, f.ctx);
+    begin(2); status.mockReturnValue({ configured: true, source: "runtime" }); end(2, "override");
+    begin(3); status.mockReturnValue({ configured: true, source: "stored" }); end(3, "switched");
+    begin(4); end(4, "entry");
+    expect(commands).toEqual([{ type: "live-entry", entryId: "entry" }]);
   } finally { await callbacks.get("session_shutdown")!({}, f.ctx); }
 });

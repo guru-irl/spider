@@ -1,6 +1,6 @@
 import { USAGE_SCHEMA_VERSION } from "../schema.js";
 import { createHash } from "node:crypto";
-import { withV6Metadata, withV7Metadata } from "./fixtures/usage-v6-expectations.js";
+import { legacyUsageFacts, withV6Metadata, withV7Metadata } from "./fixtures/usage-v6-expectations.js";
 import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it } from "vitest";
@@ -136,7 +136,9 @@ it("historical pricing rejects mixed, foreign, absent and other-session evidence
 // Mutants: suppress summary updates/revision or retain worker-snapshot after pricing.
 it("recomputes calibration, month totals, Compaction credits and doctor unpriced diagnostics", () => {
   ledger.apply(dashboardBatch([dashboardCall("evidence", { ts: at - 3 * day, sessionId: "summary-session", provider: "github-copilot", price: { status: "priced", aic: 0, components: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, rateVersion: "fixture", tier: "fixture", confidence: "estimated" } }), legacy("summary", { piCost: 10 })]));
-  ledger.insertCounter({ ts: at - 2 * day, creditsUsed: 0, raw: {} }); ledger.insertCounter({ ts: at, creditsUsed: 500, raw: {} });
+  const reading = { accountLogin: "fixture", resetDate: "2026-11-01", raw: {} };
+  ledger.insertCounter({ ...reading, ts: at - 2 * day, creditsUsed: 0 });
+  ledger.insertCounter({ ...reading, ts: at, creditsUsed: 500 });
   const reader = openDashboardReader(file, { instanceId: "fixture", serverBuild: "fixture", now: () => at, calibrationMode: () => "auto" })!;
   const overview = () => reader.snapshot(ctx => queryOverviewV4(ctx, { range: "month", from: at - 15 * day, to: at, tz: "UTC", unit: "credits", buckets: [] }));
   try {
@@ -199,7 +201,8 @@ it("upgrades a v4 fixture preserving every earlier row, rowid, index and metadat
     const before = allRows(), rowids = old.prepare("SELECT rowid,id FROM calls ORDER BY rowid").all();
     const objects = old.prepare("SELECT type,name,sql FROM sqlite_master WHERE type IN ('index','trigger','view') ORDER BY type,name").all();
     migrateUsageLedger(old);
-    expect(old.pragma("user_version")).toBe(USAGE_SCHEMA_VERSION); expect(allRows()).toEqual({ ...withV7Metadata(withV6Metadata(before)), response_metadata_import: [] });
+    expect(old.pragma("user_version")).toBe(USAGE_SCHEMA_VERSION); expect(allRows()).toEqual({ ...withV7Metadata(withV6Metadata(before)), response_metadata_import: [],
+    ...legacyUsageFacts(old) });
     expect(old.prepare("SELECT rowid,id FROM calls ORDER BY rowid").all()).toEqual(rowids);
     const afterObjects = old.prepare("SELECT type,name,sql FROM sqlite_master WHERE type IN ('index','trigger','view') ORDER BY type,name").all() as { name: string }[];
     expect(afterObjects.filter(row => (objects as { name: string }[]).some(old => old.name === row.name))).toEqual(objects);

@@ -3,10 +3,10 @@ import type { FlowRole, ModelRow, OverviewDataV4, RangeQuery, SessionRow, Sessio
   SessionsQuery, SessionSort, Value } from "./dashboard-v4-contract.js";
 import type { CounterSnapshot } from "./ledger.js";
 import { billingPeriod, computePace } from "./billing-pace.js";
-import { COUNTER_COLUMNS, counterSnapshot, latestValidCounter, type StoredCounter } from "./latest-valid-counter.js";
+import { latestPaceCounter, projectAccountPace, readPaceHistoryFromDb } from "./pace-history.js";
 import { DAY_MS, invalidQuery, safeTimestamp, validateParams } from "./dashboard-selection.js";
 import { flowFromCube, modelRows, readUsageCube, sessionRows, type UsageCube } from "./query-redesign-shared.js";
-import { countedUsageSql, storedSelection } from "./schema.js";
+import { sourcesFor } from "./account-scope.js";
 import { resolveRange, timeBuckets } from "./time-buckets.js";
 
 const RANGE_PARAMS = ["range", "from", "to", "tz", "unit", "buckets"];
@@ -14,13 +14,13 @@ const SESSION_PARAMS = [...RANGE_PARAMS, "sort", "offset", "limit"];
 const bucketSize = (query: RangeQuery): "hour" | "day" => query.to - query.from <= 2 * DAY_MS ? "hour" : "day";
 
 function paceSnapshots(ctx: DashboardQueryContext, now: number): readonly CounterSnapshot[] {
-  const latest = latestValidCounter(ctx.db, now), period = billingPeriod(now, latest);
-  // Keep invalid observations in the rate chain. Seven days before the period
-  // also retains the possible bracketing anchor without scanning all history.
-  const start = Math.max(0, period.start - 7 * DAY_MS);
-  const rows = ctx.db.prepare(`SELECT ${COUNTER_COLUMNS} FROM counter_snapshots INDEXED BY counter_snapshots_ts
-    WHERE ts>=? AND ts<=? ORDER BY ts,rowid`).all(start, now) as StoredCounter[];
-  return [...(latest && latest.ts < start ? [latest] : []), ...rows.map(counterSnapshot)];
+  // With a merged service, the local reading supplies only a balance. Never
+  // compute a second rate from a filtered sequence of local observations.
+  if (ctx.accountIntervals) {
+    const latest = latestPaceCounter(ctx, now);
+    return latest ? [latest] : [];
+  }
+  return readPaceHistoryFromDb(ctx.db, now, sourcesFor(ctx));
 }
 
 function parseRange(params: URLSearchParams, now: number, month: ReturnType<typeof billingPeriod>): RangeQuery {
@@ -111,7 +111,7 @@ function unpricedReasons(ctx: DashboardQueryContext, cube: UsageCube, query: Ran
   if (cube.selectedTotal.unpricedCalls === 0) return [];
   const selected = new Set(query.buckets), pieces = cube.buckets.filter(bucket => !selected.size || selected.has(bucket.key))
     .map(({ start, end }) => ({ start, end }));
-  const selection = countedUsageSql("c.ts>=? AND c.ts<?", "c.ts,c.price_status,c.unpriced_reason,c.run_id,c.is_report,c.source_file", "calls_period_read", storedSelection(ctx.db));
+  const selection = sourcesFor(ctx).countedUsageSql("c.ts>=? AND c.ts<?", "c.ts,c.price_status,c.unpriced_reason,c.run_id,c.is_report,c.source_file", "calls_period_read");
   return ctx.db.prepare(`WITH counted AS MATERIALIZED (${selection}),
     pieces AS (SELECT json_extract(value,'$.start') AS start,json_extract(value,'$.end') AS end FROM json_each(?))
     SELECT CASE WHEN c.unpriced_reason IN ('unknown-model','unsupported-provider','missing-attribution','no-rate-at-time','invalid-usage','reported-cost-zero')
@@ -126,8 +126,9 @@ function overview(ctx: DashboardQueryContext, query: RangeQuery, now: number, sn
   const monthCube = readUsageCube(ctx, month);
   const window = { ...month, from: Math.max(billing.start, now - 7 * DAY_MS) };
   const windowCube = window.from === month.from ? monthCube : readUsageCube(ctx, window);
-  const pace = computePace({ now, snapshots, budget: ctx.monthlyBudget?.(),
+  const base = computePace({ now, snapshots, budget: !ctx.sources || ctx.scope?.kind === "account" ? ctx.monthlyBudget?.() : undefined,
     correctedMonth: monthCube.total.credits, correctedWindow: windowCube.total.credits });
+  const pace = projectAccountPace(ctx, base, { start: window.from, end: now });
   return { range: query, bucketSize: bucketSize(query), pace, total: cube.total, buckets: cube.buckets,
     selectedTotal: cube.selectedTotal, models, unpriced: unpricedReasons(ctx, cube, query),
     sessions: pageSessions(cube, { sort: "credits", offset: 0, limit: 10 }), flow: { ...flowFromCube(cube), models } };
@@ -146,7 +147,7 @@ export function querySessions(ctx: DashboardQueryContext, query: SessionsQuery):
 function sessions(ctx: DashboardQueryContext, params: URLSearchParams): SessionsData {
   validateParams(params, SESSION_PARAMS);
   const now = ctx.now(), page = parsePaging(params);
-  const month = billingPeriod(now, params.get("range") === "month" ? latestValidCounter(ctx.db, now) : undefined);
+  const month = billingPeriod(now, params.get("range") === "month" ? latestPaceCounter(ctx, now) : undefined);
   return pageSessions(readUsageCube(ctx, parseRange(params, now, month)), page);
 }
 
@@ -161,7 +162,7 @@ export const OVERVIEW_V4_ROUTES: readonly DashboardRoute[] = [
     return { start: from, end: to };
   } },
   { path: "/api/sessions", handle: sessions, responsePeriod(ctx, params) {
-    const now = ctx.now(), month = billingPeriod(now, params.get("range") === "month" ? latestValidCounter(ctx.db, now) : undefined);
+    const now = ctx.now(), month = billingPeriod(now, params.get("range") === "month" ? latestPaceCounter(ctx, now) : undefined);
     const { from, to } = parseRange(params, now, month);
     return { start: from, end: to };
   } },

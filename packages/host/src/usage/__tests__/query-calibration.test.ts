@@ -1,3 +1,4 @@
+import { legacyCalibration } from "./fixtures/query-correction.js";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { openDashboardReader } from "../dashboard-reader.js";
 import type { DashboardQueryContext, DashboardReader, Period } from "../dashboard-contract.js";
@@ -13,7 +14,7 @@ const period: Period = { start: S, end: now };
 function context(rates?: readonly RateVersion[], clock = now): DashboardQueryContext {
   reader?.close();
   reader = openDashboardReader(f.file, { instanceId: "fixture", serverBuild: "fixture-build", now: () => clock, calibrationMode: () => "auto", rates })!;
-  return reader.snapshot(ctx => ctx);
+  return reader.snapshot(legacyCalibration);
 }
 function call(id: string, ts: number, aic: number, extra: Parameters<typeof dashboardCall>[1] = {}) {
   return dashboardCall(id, { ts, price: { status: "priced", aic, components: { input: aic, cacheRead: 0, cacheWrite: 0, output: 0 },

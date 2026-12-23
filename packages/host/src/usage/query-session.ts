@@ -1,13 +1,14 @@
 import { DashboardQueryError, type DashboardQueryContext, type DashboardRoute, type Period } from "./dashboard-contract.js";
 import { RESPONSE_CAPS_V4, type OwnCallBin, type SessionData, type SessionRun, type SessionRange, type Value } from "./dashboard-v4-contract.js";
 import { billingPeriod } from "./billing-pace.js";
-import { latestValidCounter } from "./latest-valid-counter.js";
+import { sourcesFor } from "./account-scope.js";
+import { latestPaceCounter } from "./pace-history.js";
 import { dayKey, keyAt, localDayStart, ordinal } from "./web/session-day.js";
 import { runRoleGroup, fourRoleGroup } from "./run-role.js";
 import { shortSessionName } from "./session-name.js";
 import { dashboardLabel, supportedDetailId } from "./dashboard-identities.js";
 import { DAY_MS, invalidQuery, safeTimestamp, validateParams } from "./dashboard-selection.js";
-import { flowFromCube, modelRows, readSessionCorrectedComponents, readCorrectionFactors, readSessionUsageCube, sessionCandidatesSql, sessionModelStyles, sessionOwnerResolver, sumValues, UNATTRIBUTED_SESSION_ID, type SessionUsageScope } from "./query-redesign-shared.js";
+import { localAll, flowFromCube, modelRows, readSessionCorrectedComponents, chargeFactors, splitCharges, readSessionUsageCube, sessionCandidatesSql, sessionModelStyles, sessionOwnerResolver, sumValues, UNATTRIBUTED_SESSION_ID, type SessionUsageScope } from "./query-redesign-shared.js";
 
 type Session = { id: string; name: string; project: string | null };
 type Run = { id: string; sessionId: string | null; parentRunId: string | null; name: string | null; role: string | null; agent: string | null; model: string | null; thinking: string | null; start: number | null; end: number | null; status: string | null };
@@ -20,10 +21,15 @@ const candidateColumns = ["id", "ts", "session_id", "run_id", "actor", "model", 
 export function scopeFor(ctx: DashboardQueryContext, id: string): Scope {
   if (!supportedDetailId(id)) throw new DashboardQueryError("not-found");
   const unattributed = id === UNATTRIBUTED_SESSION_ID;
-  const sessions = ctx.db.prepare("SELECT id,name,project FROM sessions").all() as Session[];
+  const sources = sourcesFor(ctx);
+  const sessions = ctx.db.prepare(`SELECT id,name,project FROM ${sources.sessions}`).all() as Session[];
   const runs = ctx.db.prepare(`SELECT id,session_id AS sessionId,parent_run_id AS parentRunId,name,role,agent,model,thinking,
-    started_at AS start,ended_at AS end,status FROM runs_meta`).all() as Run[];
-  const dictionary = ctx.db.prepare("SELECT dimension,value FROM dimension_values WHERE dimension IN ('session','run') AND has_value=1").all() as { dimension: string; value: string }[];
+    started_at AS start,ended_at AS end,status FROM ${sources.runs}`).all() as Run[];
+  const dictionary = ctx.db.prepare(localAll(sources)
+    ? "SELECT dimension,value FROM dimension_values WHERE dimension IN ('session','run') AND has_value=1"
+    : `WITH visible AS MATERIALIZED (SELECT session_id,run_id FROM ${sources.calls})
+      SELECT 'session' AS dimension,session_id AS value FROM visible WHERE session_id IS NOT NULL
+      UNION SELECT 'run',run_id FROM visible WHERE run_id IS NOT NULL`).all() as { dimension: string; value: string }[];
   const resolveOwner = sessionOwnerResolver(ctx, [...new Set([...sessions.map(s => s.id), ...dictionary.filter(row => row.dimension === "session").map(row => row.value), id])]);
   if (!unattributed && resolveOwner(id, null) !== id) throw new DashboardQueryError("not-found");
   const matches = (owner: string | null) => unattributed ? owner === null : owner === id;
@@ -57,16 +63,16 @@ export function sessionPeriod(ctx: DashboardQueryContext, id: string): Period | 
   return periodFor(ctx, scopeFor(ctx, id));
 }
 
-type Aggregate = Identity & { ts: number; endpoint: number; credits: number | null; calls: number; unpricedCalls: number;
+type Aggregate = Identity & { id: string | null; ts: number; endpoint: number; credits: number | null; calls: number; unpricedCalls: number;
   input: number; cacheRead: number; cacheWrite: number; output: number; cacheWrite1h: number | null; reasoning: number | null };
 const measures = `SUM(c.aic) AS credits,COUNT(*) AS calls,SUM(c.price_status='unpriced') AS unpricedCalls,
   SUM(c.input) AS input,SUM(c.cache_read) AS cacheRead,SUM(c.cache_write) AS cacheWrite,SUM(c.output) AS output,
   SUM(c.cache_write_1h) AS cacheWrite1h,SUM(c.reasoning) AS reasoning`;
 function correctedValues(ctx: DashboardQueryContext, span: Period, rows: readonly Aggregate[]): Value[] {
-  const correction = readCorrectionFactors(ctx, rows.map(row => row.endpoint));
+  const correction = chargeFactors(ctx, rows);
   return rows.map(row => {
     const prompt = row.input + row.cacheRead + row.cacheWrite;
-    return { credits: row.credits === null ? null : row.credits * correction.get(row.endpoint)!, calls: row.calls, unpricedCalls: row.unpricedCalls,
+    return { credits: row.credits === null ? null : row.credits * correction(row), calls: row.calls, unpricedCalls: row.unpricedCalls,
       tokens: { input: row.input, cacheRead: row.cacheRead, cacheWrite: row.cacheWrite, output: row.output, cacheWrite1h: row.cacheWrite1h, reasoning: row.reasoning, prompt, total: prompt + row.output } };
   });
 }
@@ -84,9 +90,10 @@ function ownBins(ctx: DashboardQueryContext, span: Period, own: readonly Aggrega
 }
 
 function compactions(ctx: DashboardQueryContext, scope: Scope, span: Period): SessionData["compaction"] {
-  const rows = (ctx.db.prepare(`${scope.sql} SELECT c.ts,c.session_id AS sessionId,c.run_id AS runId,
+  const split = splitCharges(ctx);
+  const rows = (ctx.db.prepare(`${scope.sql} SELECT ${split ? "c.id" : "NULL AS id"},c.ts,c.session_id AS sessionId,c.run_id AS runId,
     (CAST(c.ts/${DAY_MS} AS INTEGER)+1)*${DAY_MS} AS endpoint,${measures}
-    FROM session_candidates c WHERE c.actor='compaction' GROUP BY c.ts,c.session_id,c.run_id`).all(scope.bindings) as Aggregate[]).filter(scope.owns);
+    FROM session_candidates c WHERE c.actor='compaction' GROUP BY c.ts,c.session_id,c.run_id${split ? ",c.id" : ""}`).all(scope.bindings) as Aggregate[]).filter(scope.owns);
   const values = correctedValues(ctx, span, rows), byTime = new Map<number, Value[]>();
   rows.forEach((row, i) => { const events = byTime.get(row.ts) ?? []; events.push(values[i]!); byTime.set(row.ts, events); });
   return [...byTime].sort(([a], [b]) => a - b).map(([ts, parts]) => ({ ts, value: sumValues(parts) }));
@@ -228,7 +235,8 @@ function defaultSessionRange(ctx: DashboardQueryContext, scope: Scope, span: Per
 export function querySession(ctx: DashboardQueryContext, id: string, tz: string, requested?: SessionRange): SessionData {
   try { dayKey(ctx.now(), tz); } catch { invalidQuery(); }
   if (requested && (!safeTimestamp(requested.from) || !safeTimestamp(requested.to) || requested.from >= requested.to)) invalidQuery();
-  const whole = scopeFor(ctx, id), period = periodFor(ctx, whole), month = billingPeriod(ctx.now(), latestValidCounter(ctx.db, ctx.now()));
+  const whole = scopeFor(ctx, id), period = periodFor(ctx, whole), month = billingPeriod(ctx.now(), latestPaceCounter(ctx, ctx.now()));
+  if (!period && id !== UNATTRIBUTED_SESSION_ID && !localAll(sourcesFor(ctx))) throw new DashboardQueryError("not-found");
   const billingMonth = { from: localDayStart(keyAt(month.start), tz), to: localDayStart(keyAt(month.end - 1), tz, 1) };
   const range = requested ?? defaultSessionRange(ctx, whole, period, billingMonth, tz);
   const span = period ? { ...period, first: period.start, last: period.end - 1 } : null;
@@ -249,7 +257,7 @@ export function querySession(ctx: DashboardQueryContext, id: string, tz: string,
   const total = cube?.total ?? empty, flow = cube ? flowFromCube(cube) : { total, edges: [], models: [] };
   // Default bounds use local days; correction endpoints and scoped grouping stay UTC.
   const components = span ? readSessionCorrectedComponents(ctx, selected, gaps.map(gap => gap.next)) : new Map();
-  const includeMetadata = period !== null && range.from <= period.start && range.to >= period.end;
+  const includeMetadata = localAll(sourcesFor(ctx)) && period !== null && range.from <= period.start && range.to >= period.end;
   const runs = sessionRuns(ctx, scope, cube?.rows ?? [], cube ? sessionModelStyles(cube) : new Map(), includeMetadata), compaction = span ? compactions(ctx, scope, selected) : [];
   return boundResponse(ctx, { id, name: dashboardLabel("runName", scope.session.name)!, project: dashboardLabel("project", scope.session.project), span, range, billingMonth, total,
     stats: { runs: runs.length, ownCalls: own.length, compaction: compaction.reduce((n, event) => n + event.value.calls, 0), idleGaps: gaps.length }, runs,

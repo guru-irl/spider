@@ -3,13 +3,12 @@ import { randomUUID } from "node:crypto";
 import { calibrationFallback } from "./calibration.js";
 import { Worker, type WorkerOptions } from "node:worker_threads";
 import type { UsageRoots } from "./discovery.js";
-import { PANEL_USAGE_INTERVAL_MS, type PanelUsage, type SourceErrorDiagnostics, type UsageRuntimeSnapshot, type UsageWorkerCommand, type UsageWorkerEvent } from "./protocol.js";
+import { PANEL_USAGE_INTERVAL_MS, type WorkerPanelUsage, type SourceErrorDiagnostics, type UsageRuntimeSnapshot, type UsageWorkerCommand, type UsageWorkerEvent } from "./protocol.js";
 
 type PanelRead = {
-  sessionId: string; budget: number | undefined; at: number; startedAt: number; month: number; mode: 'auto' | 'off';
-  period?: PanelUsage['pace']['period']; promise: Promise<PanelUsage | null>; settled: boolean; subscribers: number;
+  sessionId: string; budget: number | undefined; at: number; startedAt: number; month: number; mode: 'auto' | 'off'; epoch: number | undefined;
+  period?: WorkerPanelUsage['pace']['period']; promise: Promise<WorkerPanelUsage | null>; settled: boolean; subscribers: number;
 };
-const copyPanel = (value: PanelUsage | null): PanelUsage | null => value === null ? null : structuredClone(value);
 
 export const USAGE_WORKER_RESOURCE_LIMITS: Readonly<NonNullable<WorkerOptions["resourceLimits"]>> = Object.freeze({ maxOldGenerationSizeMb: 256, maxYoungGenerationSizeMb: 16, stackSizeMb: 4 });
 export type UsageWorker = Pick<Worker, "on" | "off" | "postMessage" | "terminate" | "unref">;
@@ -64,7 +63,7 @@ export class UsageRuntime {
   private stoppedAck: (() => void) | undefined;
   private nextReadRequest = 0;
   private panelRead: PanelRead | undefined;
-  private readonly panelRequests = new Map<number, { reading: PanelRead; settle(value: PanelUsage | null): void }>();
+  private readonly panelRequests = new Map<number, { reading: PanelRead; settle(value: WorkerPanelUsage | null): void }>();
   private current: UsageRuntimeSnapshot = { health: null, counter: null, backfill: "pending", reconciliation: null, errorCode: null };
   constructor(private readonly options: UsageRuntimeOptions) {}
 
@@ -101,13 +100,17 @@ export class UsageRuntime {
     }, 0);
     this.startup.unref?.();
   }
-  readPanel(now: number, sessionId: string, budget?: number): Promise<PanelUsage | null> {
+  private copyCurrentPanel(value: WorkerPanelUsage | null): WorkerPanelUsage | null {
+    const epoch = this.current.counter?.terminalEpoch;
+    return value === null || epoch !== undefined && value.terminalEpoch !== epoch ? null : structuredClone(value);
+  }
+  readPanel(now: number, sessionId: string, budget?: number): Promise<WorkerPanelUsage | null> {
     if (!this.worker || this.stopped || this.workerFailed) return Promise.resolve(null);
     const date = new Date(now), month = date.getUTCFullYear() * 12 + date.getUTCMonth();
-    const previous = this.panelRead, startedAt = Date.now();
+    const previous = this.panelRead, startedAt = Date.now(), epoch = this.current.counter?.terminalEpoch;
     // Shared-ledger writes can invalidate every follower's query caches. Sample
     // display values at the same cadence as the client, including pending reads.
-    if (previous && previous.sessionId === sessionId && previous.budget === budget && previous.month === month
+    if (previous && previous.epoch === epoch && previous.sessionId === sessionId && previous.budget === budget && previous.month === month
       && now >= previous.at && now - previous.at < PANEL_USAGE_INTERVAL_MS
       && startedAt >= previous.startedAt && startedAt - previous.startedAt < PANEL_USAGE_INTERVAL_MS
       && (!previous.period || now >= previous.period.start && now < previous.period.end)) {
@@ -115,28 +118,28 @@ export class UsageRuntime {
         if (previous.subscribers >= 8) return Promise.resolve(null);
         previous.subscribers++;
       }
-      return previous.promise.then(copyPanel);
+      return previous.promise.then(value => this.copyCurrentPanel(value));
     }
     // A caller timeout does not cancel a synchronous worker read. Keep its
     // slot until the worker replies so later ticks cannot queue the same work.
     const inFlight = [...this.panelRequests.values()].find(({ reading }) => reading.sessionId === sessionId
-      && reading.budget === budget && reading.month === month && reading.mode === (this.calibrationMode ?? 'auto')
+      && reading.epoch === epoch && reading.budget === budget && reading.month === month && reading.mode === (this.calibrationMode ?? 'auto')
       && now >= reading.at);
     if (inFlight) {
       const reading = inFlight.reading;
       if (reading.settled || reading.subscribers >= 8) return Promise.resolve(null);
       reading.subscribers++;
-      return reading.promise.then(copyPanel);
+      return reading.promise.then(value => this.copyCurrentPanel(value));
     }
     if (this.panelRequests.size >= 8) return Promise.resolve(null);
     const requestId = ++this.nextReadRequest;
-    let resolve!: (value: PanelUsage | null) => void;
-    const promise = new Promise<PanelUsage | null>(done => { resolve = done; });
-    const reading: PanelRead = { sessionId, budget, at: now, startedAt, month, mode: this.calibrationMode ?? 'auto', promise, settled: false, subscribers: 1 };
+    let resolve!: (value: WorkerPanelUsage | null) => void;
+    const promise = new Promise<WorkerPanelUsage | null>(done => { resolve = done; });
+    const reading: PanelRead = { sessionId, budget, at: now, startedAt, month, epoch, mode: this.calibrationMode ?? 'auto', promise, settled: false, subscribers: 1 };
     this.panelRead = reading;
     const timer = setTimeout(() => { reading.settled = true; resolve(null); }, 10000);
     timer.unref?.();
-    const settle = (value: PanelUsage | null) => {
+    const settle = (value: WorkerPanelUsage | null) => {
       clearTimeout(timer); this.panelRequests.delete(requestId);
       if (reading.settled) return;
       reading.settled = true;
@@ -145,11 +148,16 @@ export class UsageRuntime {
     };
     this.panelRequests.set(requestId, { reading, settle });
     this.send({ type: 'panel-usage', requestId, now, sessionId, budget });
-    return promise.then(copyPanel);
+    return promise.then(value => this.copyCurrentPanel(value));
   }
   private clearReadRequests(): void {
     this.panelRead = undefined;
     for (const request of this.panelRequests.values()) request.settle(null);
+  }
+  liveEntry(sessionId: string, entryId: string): void {
+    if (!this.worker || this.stopped || this.options.dashboardMode || this.options.admitted?.() === false
+      || sessionId !== this.options.sessionId || !sessionId.trim() || !entryId.trim()) return;
+    this.send({ type: "live-entry", entryId });
   }
   refresh(): void {
     if (!this.worker || this.stopped || this.refreshPending) return;
@@ -178,6 +186,14 @@ export class UsageRuntime {
     if (this.stopped) return;
     if (event?.type === 'panel-usage') { this.panelRequests.get(event.requestId)?.settle(event.data); return; }
     if (event?.type === "snapshot") {
+      // Initial publication is not a switch. Later changes invalidate sharing.
+      const previousEpoch = this.current.counter?.terminalEpoch, epoch = event.counter.terminalEpoch;
+      if (previousEpoch !== epoch) {
+        if (previousEpoch === undefined && epoch !== undefined) {
+          for (const { reading } of this.panelRequests.values()) if (reading.epoch === undefined) reading.epoch = epoch;
+        }
+        if (this.panelRead?.epoch !== epoch) this.panelRead = undefined;
+      }
       this.refreshPending = false;
       const diagnostics = validSourceDiagnostics(event.sourceErrorDiagnostics) ? event.sourceErrorDiagnostics : undefined;
       this.current = { ...(diagnostics ? { sourceErrorDiagnostics: { rows: diagnostics.rows.slice(0, 20),

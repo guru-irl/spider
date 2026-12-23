@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { openDashboardReader } from "../dashboard-reader.js";
-import { calibrationFallback } from "../calibration.js";
+import { withChargeFactor } from "./fixtures/query-correction.js";
 import type { DashboardQueryContext, DashboardReader } from "../dashboard-contract.js";
 import type { OverviewDataV4, RangeQuery } from "../dashboard-v4-contract.js";
 import type { RunMeta, SessionMeta } from "../ledger.js";
@@ -71,7 +71,7 @@ it("noncontiguous selection changes only downstream measures", () => {
 it("corrected totals reconcile range bars models sessions and flow across UTC days", () => {
   f.ledger.apply(dashboardBatch([call("a", S + 23 * H, 10), call("b", S + D + H, 20)], { sessions: [human()] }));
   refresh();
-  ctx.calibration.atMany = ends => ends.map(end => ({ ...calibrationFallback(), status: "calibrated", factor: end < S + D ? 0.5 : 1, windowEnd: end }));
+  ctx = withChargeFactor(ctx, end => end < S + D ? 0.5 : 1);
   const data = queryOverviewV4(ctx, q({ tz: "Asia/Kathmandu" }));
   expect(data.total.credits).toBe(25);
   for (const values of [data.buckets.map(b => b.total), data.models.map(m => m.value), data.sessions.rows.map(s => s.value), data.flow.edges.map(e => e.value)])
@@ -232,7 +232,7 @@ it("pace uses the current reset month and account counter independently of histo
   refresh();
   const history = queryOverviewV4(ctx, q({ buckets: [S] })), recent = route("range=24h&unit=tokens"), month = route("range=month");
   expect(history.pace).toEqual(recent.pace);
-  expect(history.pace).toMatchObject({ period: { start: Date.UTC(2026, 9, 14), end: Date.UTC(2026, 10, 14) }, used: 100, usedSource: "counter", budget: 200, allowance: 400, scale: 200 });
+  expect(history.pace).toMatchObject({ period: { start: Date.UTC(2026, 9, 14), end: Date.UTC(2026, 10, 14) }, used: 100, usedSource: "counter", budget: null, allowance: 400, scale: 400 });
   expect(month.range).toMatchObject({ from: Date.UTC(2026, 9, 14), to: now });
   expect(JSON.stringify(history)).not.toContain("synthetic-account");
   expect(JSON.stringify(history)).not.toContain("never-return-this");

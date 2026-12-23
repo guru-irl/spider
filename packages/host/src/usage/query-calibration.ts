@@ -1,6 +1,6 @@
 import type { CalibrationResult, DashboardQueryContext, DashboardRoute, Period } from "./dashboard-contract.js";
 import type { CalibrationData, RateRowV4 } from "./dashboard-v4-contract.js";
-import { latestValidCounter } from "./latest-valid-counter.js";
+import { latestPaceCounter } from "./pace-history.js";
 import type { RateVersion } from "./types.js";
 import { unpricedReasonSql } from "./unpriced-reasons.js";
 import { billingPeriod } from "./billing-pace.js";
@@ -9,11 +9,12 @@ import { queryStatusV4, readIngestionStatus } from "./ingestion-status.js";
 import { readSourceErrorDiagnostics } from "./source-error-diagnostics.js";
 import { DAY_MS, validateParams } from "./dashboard-selection.js";
 import { dashboardLabel } from "./dashboard-identities.js";
-import { readCorrectionDays } from "./query-redesign-shared.js";
-import { countedUsageSql, storedSelection } from "./schema.js";
+import { localAll, readCorrectionDays } from "./query-redesign-shared.js";
+import { readDashboardCounter } from "./dashboard-reader.js";
+import { sourcesFor } from "./account-scope.js";
 
 function evidencePeriod(ctx: DashboardQueryContext): Period {
-  const period = billingPeriod(ctx.now(), latestValidCounter(ctx.db, ctx.now()));
+  const period = billingPeriod(ctx.now(), latestPaceCounter(ctx, ctx.now()));
   return { start: period.start, end: Math.min(period.end, ctx.now()) };
 }
 function accepted(fit: CalibrationResult): boolean {
@@ -42,6 +43,14 @@ function lastAccepted(ctx: DashboardQueryContext): CalibrationResult | null {
 function correctionBasis(ctx: DashboardQueryContext, period: Period): Pick<CalibrationData["correction"], "factor" | "status"> {
   const unavailable = ctx.status().counter.availability === "unavailable";
   if (ctx.calibrationMode === "off") return { factor: null, status: unavailable ? "counter-unavailable" : "published-only" };
+  if (ctx.sources) {
+    if (unavailable) return { factor: null, status: "counter-unavailable" };
+    if (sourcesFor(ctx).scope.kind === "account" && ctx.accountIntervals) {
+      const fit = ctx.calibration.at(Math.max(0, ctx.now() - 1), ctx.calibrationMode);
+      if (accepted(fit)) return { factor: fit.factor, status: "calibrated" };
+    }
+    return { factor: null, status: "published-only" };
+  }
   // The shared credit projector evaluates the half-open endpoint at now - 1.
   const point = Math.max(0, ctx.now() - 1);
   const fit = ctx.calibration.at(point, ctx.calibrationMode);
@@ -80,8 +89,8 @@ function publishedRates(ctx: DashboardQueryContext): readonly RateRowV4[] {
 export function queryCalibration(ctx: DashboardQueryContext): CalibrationData {
   const period = evidencePeriod(ctx), intervals = readCounterIntervals(ctx, period);
   type Daily = { day: number; publishedEstimate: number | null; unpriced: number; compactionWithoutModel: number };
-  const selection = countedUsageSql("c.ts>=? AND c.ts<?",
-    "c.ts,c.aic,c.actor,c.model,c.price_status,c.unpriced_reason,c.run_id,c.is_report,c.source_file", "calls_period_read", storedSelection(ctx.db));
+  const selection = sourcesFor(ctx).countedUsageSql("c.ts>=? AND c.ts<?",
+    "c.ts,c.aic,c.actor,c.model,c.price_status,c.unpriced_reason,c.run_id,c.is_report,c.source_file", "calls_period_read");
   const days = ctx.db.prepare(`WITH counted AS MATERIALIZED (${selection})
     SELECT CAST(ts/? AS INTEGER)*? AS day,SUM(aic) AS publishedEstimate,SUM(price_status='unpriced') AS unpriced,
       SUM(actor='compaction' AND model IS NULL) AS compactionWithoutModel FROM counted GROUP BY day ORDER BY day`)
@@ -110,19 +119,26 @@ export function queryCalibration(ctx: DashboardQueryContext): CalibrationData {
     GROUP BY model,reason ORDER BY calls DESC,model,reason`).all(period.start, period.end) as
     { model: string | null; reason: string; calls: number }[];
   const basis = correctionBasis(ctx, period);
+  const ingestion = readIngestionStatus(ctx);
   return {
     source: basis.factor !== null ? "account counter" : "published rates",
     correction: { ...basis, publishedEstimate: sumKnown(intervals.map(row => row.publishedEstimate)),
-      accountCounter: sumKnown(intervals.map(row => row.counterDelta)), coveredHours: intervals.reduce((sum, row) => sum + (row.end - row.start) / 3600000, 0) },
+      accountCounter: sumKnown(intervals.map(row => row.counterDelta)), coveredHours: intervals.reduce((sum, row) => row.publishedEstimate === null ? sum : sum + (row.end - row.start) / 3600000, 0) },
     daily, intervals, rates: publishedRates(ctx),
     unpricedModels: unpriced.map(row => ({ model: dashboardLabel("model", row.model), reason: row.reason, calls: row.calls })),
-    ingestion: readIngestionStatus(ctx),
+    ingestion,
     errors: readSourceErrorDiagnostics(ctx.db, 200).rows.map(row => ({ pathLabel: row.sourceLabel, code: row.code, count: row.count, lastCheckedAt: row.lastCheckedAt })),
     gaps: { unpricedCalls: days.reduce((sum, row) => sum + row.unpriced, 0), compactionWithoutModel: days.reduce((sum, row) => sum + row.compactionWithoutModel, 0),
       daysWithoutCounter: daily.filter(row => row.counterDelta === null).map(row => row.day) },
   };
 }
 export const CALIBRATION_V4_ROUTES: readonly DashboardRoute[] = [
-  { path: "/api/status", handle(ctx, query) { validateParams(query, []); return queryStatusV4(ctx); } },
+  { path: "/api/status", handle(ctx, query) {
+    validateParams(query, []);
+    const sources = sourcesFor(ctx), status = queryStatusV4(ctx);
+    if (sources.multipleAccounts) status.latestCounterAt = null;
+    else if (!localAll(sources)) status.latestCounterAt = readDashboardCounter(ctx.db, ctx.now(), sources).ts;
+    return status;
+  } },
   { path: "/api/calibration", handle(ctx, query) { validateParams(query, []); return queryCalibration(ctx); }, responsePeriod: evidencePeriod },
 ];

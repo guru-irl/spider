@@ -11,6 +11,17 @@ import { equalCredential, hasMintBearer, hasSafeBrowserMetadata, isBrowserMint, 
 import { loadDashboardAssets } from "./dashboard-assets.js";
 import { USAGE_HTTP_DRAIN_MS } from "./server-lifecycle.js";
 
+function consumeAccount(query: URLSearchParams): string | undefined {
+  const values = query.getAll("account");
+  if (!values.length) return;
+  const account = values[0]!;
+  if (values.length !== 1 || (account !== "unknown" && !/^[a-f0-9]{64}$/.test(account))) {
+    throw new DashboardQueryError("invalid-query");
+  }
+  query.delete("account");
+  return account;
+}
+
 function responseModels(path: string, data: unknown): string[] {
   if (path === "/api/overview") {
     const overview = data as OverviewDataV4;
@@ -75,16 +86,16 @@ export async function startUsageHttpServerWithAssets(options: HttpOptions, asset
   let reader = options.reader;
   let lastOpenAt = -Infinity;
   let unavailableCode: keyof typeof errors = "ledger-unavailable";
-  const fallbackStatus = (): StatusData => {
-    const last = options.ingestStatus?.().lastIngestAt;
+  const fallbackStatus = (scoped: boolean): StatusData => {
+    const last = scoped ? null : options.ingestStatus?.().lastIngestAt;
     return { lastIngestAt: typeof last === "number" && Number.isSafeInteger(last) && last >= 0 ? last : null,
       collector: "none", latestCounterAt: null, serverBuild: options.serverBuild,
       rateVersions: COPILOT_RATE_VERSIONS.map(rate => rate.id) };
   };
-  const statusEnvelope = () => {
+  const statusEnvelope = (scoped: boolean) => {
     const timestamp = now(), date = new Date(timestamp);
     return { apiVersion: 1, revision: `${options.instanceId}:unavailable`, generatedAt: timestamp,
-      period: { start: Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1), end: timestamp }, data: fallbackStatus() };
+      period: { start: Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1), end: timestamp }, data: fallbackStatus(scoped) };
   };
   const nonces = new Map<string, { value: string; issuedAt: number; openerSessionId?: string }>();
   const sessions = new Map<string, { value: string; lastUsedAt: number; openerSessionId?: string }>();
@@ -234,7 +245,9 @@ export async function startUsageHttpServerWithAssets(options: HttpOptions, asset
       (dynamicId ? options.routes.find(route => route.path === "/api/session/<id>") : undefined);
     if (route) {
       const maximum = RESPONSE_CAPS_V4[route.path as keyof typeof RESPONSE_CAPS_V4] ?? route.responseCap ?? 1024 * 1024;
+      let account: string | undefined;
       try {
+        account = consumeAccount(target.searchParams);
         let sessionId: string | undefined;
         if (dynamicId) {
           try { sessionId = decodeURIComponent(dynamicId); } catch { throw new DashboardQueryError("invalid-query"); }
@@ -247,12 +260,17 @@ export async function startUsageHttpServerWithAssets(options: HttpOptions, asset
           catch (error) { unavailableCode = error instanceof DashboardQueryError ? error.code : "internal"; }
         }
         if (!reader) {
-          if (target.pathname === "/api/status") send(res, JSON.stringify(statusEnvelope()), maximum);
+          if (target.pathname === "/api/status") send(res, JSON.stringify(statusEnvelope(account !== undefined)), maximum);
           else fail(res, unavailableCode);
           return;
         }
         const envelope = reader.snapshot(snapshot => {
-          const ctx = { ...snapshot, viewerSessionId: session.openerSessionId };
+          // A legacy reader that ignores the selector must not serve All.
+          if (account !== undefined && (account === "unknown" ? snapshot.scope?.kind !== "unknown"
+            : snapshot.scope?.kind !== "account" || snapshot.scope.id !== account)) {
+            throw new DashboardQueryError("ledger-unavailable");
+          }
+          const ctx = Object.freeze({ ...snapshot, viewerSessionId: session.openerSessionId });
           const timestamp = ctx.now();
           const date = new Date(timestamp);
           const data = route.handle(ctx, target.searchParams, sessionId);
@@ -261,7 +279,7 @@ export async function startUsageHttpServerWithAssets(options: HttpOptions, asset
           return { apiVersion: 1, revision: ctx.revision, generatedAt: timestamp,
             period: route.responsePeriod?.(ctx, target.searchParams, data) ?? { start: Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1), end: timestamp },
             ...(Object.keys(names).length ? { modelNames: names } : {}), data };
-        });
+        }, account);
         let body = JSON.stringify(envelope);
         if (Buffer.byteLength(body) > maximum && "modelNames" in envelope) {
           const { modelNames: _names, ...withoutNames } = envelope;
@@ -272,7 +290,7 @@ export async function startUsageHttpServerWithAssets(options: HttpOptions, asset
       } catch (error) {
         const code = error instanceof DashboardQueryError && Object.hasOwn(errors, error.code) ? error.code as keyof typeof errors : "internal";
         if (target.pathname === "/api/status" && code === "ledger-unavailable") {
-          try { send(res, JSON.stringify(statusEnvelope()), maximum); } catch { fail(res, "internal"); }
+          try { send(res, JSON.stringify(statusEnvelope(account !== undefined)), maximum); } catch { fail(res, "internal"); }
         } else fail(res, code, undefined, route.path === "/api/session/<id>" && code === "not-found");
         return;
       }

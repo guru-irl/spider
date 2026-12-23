@@ -132,6 +132,9 @@ export function calibrationFixture(overrides: Partial<CalibrationData> = {}): Ca
     gaps: { unpricedCalls: 0, compactionWithoutModel: 0, daysWithoutCounter: [Date.UTC(2030, 3, 12)] }, ...overrides,
   } satisfies CalibrationData);
 }
+export function accountsFixture(): { id: string; label: string }[] {
+  return [{ id: "a".repeat(64), label: "Work" }, { id: "b".repeat(64), label: "Personal" }];
+}
 export function envelope<T>(data: T, period: Period = { start: FROM, end: NOW }): ApiEnvelope<T> {
   return structuredClone({ apiVersion: 1, revision: "synthetic-revision", period, generatedAt: NOW, data });
 }
@@ -194,6 +197,7 @@ function stateCase(page: FixtureStateCase["page"], scenario: FixtureScenario): F
     calibration.ingestion.lastIngestAt = status.lastIngestAt;
   }
   const responses: Responses = {
+    "/api/accounts": { status: 200, body: envelope(accountsFixture()) },
     "/api/status": { status: 200, body: envelope(status) },
     "/api/overview": { status: 200, body: envelope(overview) },
     "/api/sessions": { status: 200, body: envelope(list) },

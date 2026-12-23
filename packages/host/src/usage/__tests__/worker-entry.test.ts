@@ -43,6 +43,7 @@ class Port extends EventEmitter {
 }
 let root: string, ports: Port[];
 const metadataBudget = 64 * 1024;
+const seat = { accountLogin: "fixture-seat", resetDate: "2026-11-01" };
 const at = Date.parse("2026-10-04T12:00:00Z");
 beforeEach(() => { root = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, "worker-entry-")); ports = []; reads.followers = []; reads.month=0; reads.failMonth=false; reads.failPublish=false; vi.stubGlobal("fetch", vi.fn(() => { throw new Error("network forbidden"); })); });
 afterEach(async () => {
@@ -86,6 +87,91 @@ function ownerPasses(p: Port) {
   });
   return () => completed.length ? Promise.resolve(completed.shift()!) : new Promise<Snapshot>(resolve => waiting.push(resolve));
 }
+it("publishes canonical usage only when this collector is configured as a hub", async () => {
+  const c = command(), p = port(), finished = ownerPasses(p);
+  const ledger = openUsageLedger(c.roots.ledgerFile);
+  try { ledger.apply(dashboardBatch([dashboardCall("local")])); } finally { ledger.close(); }
+  let enabled = false;
+  await bootUsageWorker(p as unknown as MessagePort, c, { now: () => at,
+    usagePeers: () => enabled ? [{ peer: "remote", source: "a".repeat(32), generation: "b".repeat(32) }] : [],
+    discover: async () => ({ sources: [], runs: [], errors: [] }) });
+  await finished();
+  const db = openDb(c.roots.ledgerFile);
+  try {
+    const counted = db.prepare("SELECT input FROM usage_projected_calls").pluck();
+    expect(counted.all()).toEqual([]);
+    enabled = true;
+    p.emit("message", { type: "refresh" }); await finished();
+    expect(counted.all()).toEqual([10]);
+    expect(db.prepare("SELECT count(*) FROM calls").pluck().get()).toBe(1);
+    expect(JSON.stringify(p.events)).not.toContain("a".repeat(32));
+  } finally { db.close(); }
+});
+it("the ingest owner materializes pending account history without a changed transcript", async () => {
+  const c = command(), p = port(), finished = ownerPasses(p);
+  const ledger = openUsageLedger(c.roots.ledgerFile);
+  try { ledger.apply(dashboardBatch([dashboardCall("fixture")])); } finally { ledger.close(); }
+  await bootUsageWorker(p as unknown as MessagePort, c, { now: () => at,
+    discover: async () => ({ sources: [], runs: [], errors: [] }) });
+  await finished();
+  const db = openDb(c.roots.ledgerFile);
+  try { expect(db.prepare("SELECT call_id,kind FROM account_history").all()).toEqual([{ call_id: "fixture", kind: "unknown" }]); }
+  finally { db.close(); }
+});
+it("requires both polls to enclose the request, not just the saved reply, through worker replay", async () => {
+  vi.useFakeTimers({ now: at, toFake: ["Date", "performance", "hrtime", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+  const c = { ...command(false, true), sessionId: "parent" }, p = port();
+  const path = join(root, "parent.jsonl");
+  writeFileSync(c.roots.authPath, JSON.stringify({ "github-copilot": { type: "oauth", refresh: "synthetic-refresh", access: "x", expires: 0 } }));
+  const sources: { path: string; project: null; repo: null; run: null }[] = [];
+  await bootUsageWorker(p as unknown as MessagePort, c, {
+    discover: async () => ({ sources, runs: [], errors: [] }),
+    fetch: async () => new Response(JSON.stringify({ login: "fixture-seat", quota_reset_date: "2026-11-01",
+      quota_snapshots: { premium_interactions: { credits_used: 4, token_based_billing: true } } })),
+  });
+  await vi.advanceTimersByTimeAsync(200000);
+  const timestamp = new Date(at + 190000).toISOString();
+  const starts = { before: at - 1000, duration: at + 10000, good: at + 10000, missing: undefined, reversed: at + 195000 };
+  writeFileSync(path, [{ type: "session", id: "parent", cwd: "fixture", version: 3, timestamp: new Date(at).toISOString() },
+    ...Object.entries(starts).map(([id, start]) => ({ type: "message", id, timestamp, message: { role: "assistant",
+      provider: "github-copilot", model: "fixture", timestamp: start, durationMs: id === "duration" ? 300000 : 100,
+      content: [{ type: "text", text: "private-content" }],
+      usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 } } }))].map(x => JSON.stringify(x)).join("\n") + "\n");
+  for (const entryId of Object.keys(starts)) p.emit("message", { type: "live-entry", entryId });
+  await vi.advanceTimersByTimeAsync(410000);
+  const db = openDb(c.roots.ledgerFile);
+  try {
+    expect(db.prepare("SELECT state FROM poll_attempts").all()).toEqual([{ state: "ok" }, { state: "ok" }]);
+    const finished = ownerPasses(p);
+    sources.push({ path, project: null, repo: null, run: null });
+    const assignments = db.prepare(`SELECT entry_id,ts,kind,account FROM account_history JOIN calls ON call_id=id ORDER BY entry_id`);
+    for (const replay of [false, true]) {
+      if (replay) db.exec("DELETE FROM account_assignments; UPDATE call_occurrences SET at=at");
+      p.emit("message", { type: "refresh" }); await finished();
+      expect(assignments.all()).toEqual(Object.keys(starts).map(entry_id => ({ entry_id, ts: at + 190000,
+        kind: entry_id === "good" ? "inferred" : "unknown", account: entry_id === "good" ? "fixture-seat" : null })));
+    }
+    expect(JSON.stringify(db.prepare("SELECT * FROM call_occurrences").all())).not.toContain("private-content");
+    expect(JSON.stringify(p.events)).not.toContain("fixture-seat");
+  } finally { db.close(); }
+});
+it("continues repricing when history replay is busy", async () => {
+  const c = command(), p = port();
+  let repriced = false;
+  const outcome = new Promise<void>(resolve => p.on("fixture-event", (event: UsageWorkerEvent) => {
+    if (event.type === "error" || repriced) resolve();
+  }));
+  await bootUsageWorker(p as unknown as MessagePort, c, { now: () => at,
+    discover: async () => ({ sources: [], runs: [], errors: [] }),
+    ingest: async (...args) => {
+      const result = await ingestOnce(...args), ledger = args[0], reprice = ledger.repriceUnpriced.bind(ledger);
+      vi.spyOn(ledger, "reconcileHistory").mockImplementation(() => { throw Object.assign(new Error("busy"), { code: "SQLITE_BUSY" }); });
+      vi.spyOn(ledger, "repriceUnpriced").mockImplementation((...params) => { repriced = true; return reprice(...params); });
+      return result;
+    },
+  });
+  await outcome; expect(repriced).toBe(true);
+});
 it("child boot opens nothing and stops immediately", async () => {
   const p = port(); await bootUsageWorker(p as unknown as MessagePort, command(true));
   expect(p.events).toEqual([{ type: "stopped" }]); expect(p.closed).toBe(true);
@@ -125,7 +211,7 @@ it("reconciliation stops at the counter timestamp in its UTC month and exposes t
   const entry = (id: string, ts: number) => ({ type: "message", id, timestamp: new Date(ts).toISOString(), message: { role: "assistant", provider: "github-copilot", model: "gpt-6.1-sol", usage: { input: 1000, output: 0, cacheRead: 0, cacheWrite: 0 } } });
   writeFileSync(source.path, [entry("before", at - 1), entry("after", at + 1)].map(e => JSON.stringify(e)).join("\n") + "\n");
   const d = { sources: [source], runs: [], errors: [] };
-  const ledger = openUsageLedger(c.roots.ledgerFile); await ingestOnce(ledger, d, at, new AbortController().signal); ledger.insertCounter({ ts: at, creditsUsed: 4, raw: {} }); ledger.close();
+  const ledger = openUsageLedger(c.roots.ledgerFile); await ingestOnce(ledger, d, at, new AbortController().signal); ledger.insertCounter({ ...seat, ts: at, creditsUsed: 4, raw: {} }); ledger.close();
   const p = port(); await bootUsageWorker(p as unknown as MessagePort, c, { discover: async () => d, now: () => at + 100 });
   await vi.waitFor(() => expect(snapshots(p).at(-1)?.backfill).toBe("complete"));
   expect(snapshots(p).at(-1)?.reconciliation).toMatchObject({ windowStart: Date.parse("2026-10-01T00:00:00Z"), windowEnd: at, computedAIC: 0.2, counterAIC: 4, gap: 3.8, ratio: 0.05, estimated: true });
@@ -148,7 +234,7 @@ it.each([false, true])("publishes a saved counter before the next ingest cycle, 
   try {
     if (retried) writer.exec("BEGIN IMMEDIATE");
     clock += 1;
-    respond(new Response(JSON.stringify({ quota_reset_date: "2026-10-28", quota_snapshots: {
+    respond(new Response(JSON.stringify({ login: "fixture-login", quota_reset_date: "2026-10-28", quota_snapshots: {
       premium_interactions: { credits_used: 80, entitlement: 100, remaining: 20, token_based_billing: true },
     } })));
     await vi.advanceTimersByTimeAsync(0);
@@ -165,6 +251,10 @@ it.each([false, true])("publishes a saved counter before the next ingest cycle, 
       reconciliation: { windowEnd: retried ? clock - 40000 : clock, counterAIC: 80, gap: 80 },
     });
     expect(writer.prepare("SELECT COUNT(*) AS n FROM counter_snapshots").get()).toEqual({ n: 1 });
+    expect(writer.prepare("SELECT account_login FROM counter_snapshots").get()).toEqual({ account_login: "fixture-login" });
+    expect(JSON.stringify(p.events)).not.toContain("fixture-login");
+    const published = writer.prepare("SELECT value FROM ledger_metadata WHERE key='worker-snapshot'").get() as { value: string };
+    expect(published.value).not.toContain("fixture-login");
   } finally {
     if (writer.raw.inTransaction) writer.exec("ROLLBACK"); writer.close();
     p.emit("message", { type: "stop" }); await vi.advanceTimersByTimeAsync(0);
@@ -183,7 +273,7 @@ it.each([false, true])("startup counter publication preserves a complete ledger 
     discover: async () => { entered = true; await blocked; finished = true; return { sources: [], runs: [], errors: [] }; } });
   try {
     if (!early) await vi.advanceTimersByTimeAsync(0);
-    respond(new Response(JSON.stringify({ quota_snapshots: { premium_interactions: { credits_used: 9 } } })));
+    respond(new Response(JSON.stringify({ login: seat.accountLogin, quota_reset_date: seat.resetDate, quota_snapshots: { premium_interactions: { credits_used: 9 } } })));
     if (early) for (let i = 0; i < 20; i++) await Promise.resolve();
     await snapshotWhen(p, snapshot => snapshot.counter.latest?.creditsUsed === 9);
     expect(snapshots(p).at(-1)?.counter.latest?.creditsUsed).toBe(9);
@@ -192,7 +282,7 @@ it.each([false, true])("startup counter publication preserves a complete ledger 
     const check = openUsageLedger(c.roots.ledgerFile);
     try {
       expect(check.getBackfillState()).toBe("complete");
-      expect(check.getPublishedSnapshot()).toMatchObject({ backfill: "complete", counter: { latest: { creditsUsed: 9 } } });
+      expect(check.getPublishedSnapshot()).toMatchObject({ backfill: "complete", counter: { latest: null } });
     } finally { check.close(); }
     await vi.advanceTimersByTimeAsync(0); expect(entered).toBe(true);
   } finally { release(); await vi.advanceTimersByTimeAsync(0); }
@@ -209,7 +299,7 @@ it("a failed counter publication leaves a committed save and completed backfill 
   await snapshotWhen(p, snapshot => snapshot.backfill === "complete");
   expect(snapshots(p).at(-1)?.backfill).toBe("complete");
   reads.failPublish = true;
-  respond(new Response(JSON.stringify({ quota_snapshots: { premium_interactions: { credits_used: 9 } } })));
+  respond(new Response(JSON.stringify({ login: seat.accountLogin, quota_reset_date: seat.resetDate, quota_snapshots: { premium_interactions: { credits_used: 9 } } })));
   await vi.advanceTimersByTimeAsync(0);
   const check = openUsageLedger(c.roots.ledgerFile);
   try {
@@ -258,7 +348,7 @@ it("stop aborts an outstanding counter fetch releases both leases closes handles
 });
 
 it("multi-source cycles pay shared work once, publish bounded progress, and skip unchanged batches", async () => {
-  const c = command(), p = port(); let clock = at;
+  const c = command(), p = port(), finished = ownerPasses(p); let clock = at;
   const sources = Array.from({ length: 40 }, (_, i) => {
     const path = join(root, `source-${i}.jsonl`);
     writeFileSync(path, JSON.stringify({ type: "session", id: `s${i}` }) + "\n");
@@ -277,7 +367,7 @@ it("multi-source cycles pay shared work once, publish bounded progress, and skip
     return ingestOnce(...args);
   };
   await bootUsageWorker(p as unknown as MessagePort, c, { discover: async () => d, ingest, now: () => clock });
-  await vi.waitFor(() => expect(snapshots(p).at(-1)).toMatchObject({ backfill: "complete", metadataBackfill: "complete" }));
+  expect(await finished()).toMatchObject({ backfill: "complete", metadataBackfill: "complete" });
   expect(sharedWrites).toBe(1); expect(healthCalls).toBeLessThanOrEqual(2);
   const progress = snapshots(p).filter(s => s.backfill === "running" && (s as any).progress?.sourcesCompleted > 0);
   expect(progress.length).toBeGreaterThan(0);
@@ -286,8 +376,8 @@ it("multi-source cycles pay shared work once, publish bounded progress, and skip
   const before = calls, complete = () => snapshots(p).filter(s => s.backfill === "complete").length, completeBefore = complete();
   p.emit("message", { type: "refresh" });
   // The refresh pass must run and publish exactly once: nothing changed, metadata is complete.
-  await vi.waitFor(() => expect(complete()).toBe(completeBefore + 1));
-  await new Promise(resolve => setTimeout(resolve, 200)); expect(complete()).toBe(completeBefore + 1);
+  await finished();
+  expect(complete()).toBe(completeBefore + 1);
   expect(calls - before).toBeLessThanOrEqual(1); expect(sharedWrites).toBe(1);
 });
 it("multi-MiB sources do not pay fixed work once per tiny slice", async () => {
@@ -371,7 +461,7 @@ it("publishes independent response metadata catch-up and continues bounded passe
 it.each(["stale", "unavailable", "disabled"])("%s counter cannot reconcile against an old stored snapshot", async mode => {
   const c = command(false, mode !== "disabled");
   const ledger = openUsageLedger(c.roots.ledgerFile);
-  ledger.insertCounter({ ts: mode === "unavailable" ? at : at - 3600000, creditsUsed: 4, raw: {} });
+  ledger.insertCounter({ ...seat, ts: mode === "unavailable" ? at : at - 3600000, creditsUsed: 4, raw: {} });
   if (mode === "stale") { const lease = acquireUsageLease(ledger, "counter", "fixture-counter", () => at, 120000)!; lease.release(); }
   if (mode === "unavailable") {
     writeFileSync(c.roots.authPath, JSON.stringify({ "github-copilot": { type: "oauth", refresh: "synthetic-token", access: "synthetic-access", expires: 0 } }));
@@ -470,7 +560,7 @@ it("worker reparses an unchanged EOF source when its persisted context is missin
 });
 it.each(["fresh", "stale"])("disabled polling gives owner and follower the same %s reconciliation", async freshness => {
   const c = command(), owner = port(), follower = port(), ledger = openUsageLedger(c.roots.ledgerFile);
-  ledger.insertCounter({ ts: freshness === "fresh" ? at : at - 3600000, creditsUsed: 4, raw: {} }); ledger.close();
+  ledger.insertCounter({ ...seat, ts: freshness === "fresh" ? at : at - 3600000, creditsUsed: 4, raw: {} }); ledger.close();
   await bootUsageWorker(owner as unknown as MessagePort, c, { now: () => at, discover: async () => ({ sources: [], runs: [], errors: [] }) });
   await vi.waitFor(() => expect(snapshots(owner).at(-1)?.backfill).toBe("complete"));
   await bootUsageWorker(follower as unknown as MessagePort, { ...c, owner: `${process.pid}:follower` }, { now: () => at });
@@ -576,12 +666,67 @@ it.each(["exception", "storage"])("an ingest %s failure after ledger open report
   try { expect(check.getBackfillState()).toBe("failed"); } finally { check.close(); }
 });
 
+it("a follower fences the prior publication even when the next login reports identical numbers", async () => {
+  const c = command(), owner = port(), follower = port(), store = openUsageLedger(c.roots.ledgerFile);
+  const reading = { ...seat, ts: at, creditsUsed: 500, entitlement: 900, raw: { login: "opaque.invalid" } };
+  try {
+    store.apply(dashboardBatch([dashboardCall("mixed", { ts: at - 1000, price: { status: "priced", aic: 1000,
+      components: { input: 1000, output: 0, cacheRead: 0, cacheWrite: 0 }, rateVersion: "fixture", tier: "base", confidence: "estimated" } })]));
+    store.insertCounter({ ...seat, ts: at - 86400000, creditsUsed: 0, raw: {} });
+    store.insertCounter(reading);
+    await bootUsageWorker(owner as unknown as MessagePort, c, { now: () => at, discover: async () => ({ sources: [], runs: [], errors: [] }) });
+    await snapshotWhen(owner, value => value.responseMetadataBackfill === "complete");
+    expect(snapshots(owner).at(-1)).toMatchObject({ monthUsed: 500, calibration: { factor: 0.5 } });
+    await bootUsageWorker(follower as unknown as MessagePort, { ...c, owner: `${process.pid}:follower` }, { now: () => at });
+    const first = await snapshotWhen(follower, value => value.ingestRole === "follower");
+    expect(first.calibration?.factor).toBe(0.5);
+    expect(first.reconciliation).toMatchObject({ computedAIC: 1000, counterAIC: 500, gap: -500 });
+    expect(store.getPublishedSnapshot()?.reconciliation).toMatchObject({ counterAIC: null, gap: null, ratio: null });
+    const refresh = async (target: Port) => {
+      const previous = snapshots(target).at(-1);
+      target.emit("message", { type: "refresh" });
+      return snapshotWhen(target, value => value !== previous);
+    };
+    store.insertCounter({ ...reading, accountLogin: "second.invalid" });
+    for (const target of [follower, owner]) {
+      const result = await refresh(target);
+      expect(result).toMatchObject({ monthUsed: null, calibration: { factor: null },
+        reconciliation: { counterAIC: null, gap: null, ratio: null }, counter: { budgetBound: false, latest: { creditsUsed: 500 } } });
+      if (target === follower) expect(result.reconciliation).toMatchObject({ windowEnd: 0, computedAIC: 0 });
+      expect(JSON.stringify(result)).not.toMatch(/fixture-seat|second\.invalid|opaque\.invalid|accountLogin/);
+    }
+    store.insertCounter({ ...reading, accountLogin: "second.invalid", resetDate: "2026-10-28", creditsUsed: 3 });
+    expect(await refresh(follower)).toMatchObject({ monthUsed: null, monthPeriod: { end: Date.parse("2026-10-28") },
+      counter: { latest: { creditsUsed: 3 } }, reconciliation: { gap: null } });
+    expect(JSON.stringify(store.getPublishedSnapshot())).not.toMatch(/fixture-seat|second\.invalid|opaque\.invalid|accountLogin/);
+  } finally { store.close(); }
+});
+
+it("replaces the owner fit when another legacy login replaces the same numeric endpoints", async () => {
+  const c = command(), owner = port(), store = openUsageLedger(c.roots.ledgerFile);
+  const writer = openDb(c.roots.ledgerFile);
+  try {
+    store.apply(dashboardBatch([dashboardCall("corrected", { ts: at - 1000, price: { status: "priced", aic: 1000,
+      components: { input: 1000, output: 0, cacheRead: 0, cacheWrite: 0 }, rateVersion: "fixture", tier: "base", confidence: "estimated" } })]));
+    store.insertCounter({ ...seat, ts: at - 86400000, creditsUsed: 0, raw: {} });
+    store.insertCounter({ ...seat, ts: at, creditsUsed: 500, raw: {} });
+    await bootUsageWorker(owner as unknown as MessagePort, c, { now: () => at, discover: async () => ({ sources: [], runs: [], errors: [] }) });
+    const first = await snapshotWhen(owner, value => value.responseMetadataBackfill === "complete");
+    expect(first.calibration?.factor).toBe(0.5);
+    writer.exec("UPDATE counter_snapshots SET account_login='replacement.invalid', credits_used=credits_used*2");
+    owner.emit("message", { type: "refresh" });
+    const second = await snapshotWhen(owner, value => value !== first);
+    expect(second.calibration?.factor).toBe(1);
+    expect(second.monthUsed).toBe(1000);
+  } finally { writer.close(); store.close(); }
+});
+
 it("calibration DTO preserves old snapshots and reloads", async () => {
   const { dashboardBatch, dashboardCall } = await import("./fixtures/dashboard-ledger.js");
   const c = command(), owner = port();
   const ledger = openUsageLedger(c.roots.ledgerFile);
   ledger.apply(dashboardBatch([dashboardCall("calibration-call", { ts: at - 86400000, price: { status: "priced", aic: 1000, components: { input: 1000, output: 0, cacheRead: 0, cacheWrite: 0 }, rateVersion: "fixture", tier: "fixture", confidence: "estimated" } })]));
-  ledger.insertCounter({ ts: at - 86400000, creditsUsed: 0, raw: {} }); ledger.insertCounter({ ts: at, creditsUsed: 560, raw: {} });
+  ledger.insertCounter({ ...seat, ts: at - 86400000, creditsUsed: 0, raw: {} }); ledger.insertCounter({ ...seat, ts: at, creditsUsed: 560, raw: {} });
   ledger.close();
   const Database = (await import("better-sqlite3")).default, check = new Database(c.roots.ledgerFile);
   const revision = () => check.prepare("SELECT value FROM ledger_metadata WHERE key='call-selection-revision'").get();
@@ -618,8 +763,8 @@ it("dashboard standby and handback retain calibration DTOs without follower scan
   const ledger = openUsageLedger(c.roots.ledgerFile);
   ledger.apply(dashboardBatch([dashboardCall("server-calibration", { ts: at - 86400000,
     price: { status: "priced", aic: 1000, components: { input: 1000, output: 0, cacheRead: 0, cacheWrite: 0 }, rateVersion: "fixture", tier: "fixture", confidence: "estimated" } })]));
-  ledger.insertCounter({ ts: at - 86400000, creditsUsed: 0, raw: {} });
-  ledger.insertCounter({ ts: at, creditsUsed: 560, raw: {} }); ledger.close();
+  ledger.insertCounter({ ...seat, ts: at - 86400000, creditsUsed: 0, raw: {} });
+  ledger.insertCounter({ ...seat, ts: at, creditsUsed: 560, raw: {} }); ledger.close();
   const discover = async () => ({ sources: [], runs: [], errors: [] });
   await bootUsageWorker(server as unknown as MessagePort, { ...c, dashboardMode: true, calibration: "auto" }, { now: () => clock, discover });
   await vi.advanceTimersByTimeAsync(0);
@@ -652,7 +797,7 @@ it("owner publishes corrected billing-month fallback and follower reuses it",asy
  const priced=(id:string,ts:number)=>dashboardCall(id,{ts,price:{status:"priced",aic:600,components:{input:600,cacheRead:0,cacheWrite:0,output:0},rateVersion:"synthetic",tier:"base",confidence:"estimated"}});
  ledger.apply(dashboardBatch([priced("fit",start+1.5*day),priced("later",start+3.25*day)]));
  ledger.insertCounter({ts:start+day,creditsUsed:0,accountLogin:"synthetic",resetDate:"2026-11-01",raw:{}});
- ledger.insertCounter({ts:start+2*day,creditsUsed:300,accountLogin:"synthetic",resetDate:"2026-11-01",raw:{}});ledger.close();
+ ledger.insertCounter({ts:at-1,creditsUsed:600,accountLogin:"synthetic",resetDate:"2026-11-01",raw:{}});ledger.close();
  const owner=port();await bootUsageWorker(owner as unknown as MessagePort,c,{now:()=>at,discover:async()=>({sources:[],runs:[],errors:[]})});
  await vi.waitFor(()=>expect(snapshots(owner).at(-1)?.backfill).toBe("complete"));
  expect(snapshots(owner).at(-1)).toMatchObject({monthUsed:600,monthPeriod:{start,end:Date.parse("2026-11-01")}});
@@ -737,8 +882,8 @@ it("footer month recomputes when calibration mode changes without new calls", as
   const c = command(), ledger = openUsageLedger(c.roots.ledgerFile);
   ledger.apply(dashboardBatch([dashboardCall("mode-fit", { ts: at - 86400000,
     price: { status: "priced", aic: 1000, components: { input: 1000, output: 0, cacheRead: 0, cacheWrite: 0 }, rateVersion: "fixture", tier: "base", confidence: "estimated" } })]));
-  ledger.insertCounter({ ts: at - 86400000, creditsUsed: 0, raw: {} });
-  ledger.insertCounter({ ts: at, creditsUsed: 500, raw: {} }); ledger.close();
+  ledger.insertCounter({ ...seat, ts: at - 86400000, creditsUsed: 0, raw: {} });
+  ledger.insertCounter({ ...seat, ts: at, creditsUsed: 500, raw: {} }); ledger.close();
   const p = port();
   await bootUsageWorker(p as unknown as MessagePort, { ...c, calibration: "auto" }, { now: () => at, discover: async () => ({ sources: [], runs: [], errors: [] }) });
   await vi.waitFor(() => expect(snapshots(p).at(-1)?.backfill).toBe("complete"));
@@ -756,8 +901,8 @@ it.each([false, true])("footer month recomputes when the latest counter changes 
   const c = command(), ledger = openUsageLedger(c.roots.ledgerFile);
   ledger.apply(dashboardBatch([dashboardCall("counter-fit", { ts: at - 3600000,
     price: { status: "priced", aic: 1000, components: { input: 1000, output: 0, cacheRead: 0, cacheWrite: 0 }, rateVersion: "fixture", tier: "base", confidence: "estimated" } })]));
-  ledger.insertCounter({ ts: at - 2 * 86400000, creditsUsed: 0, raw: {} });
-  ledger.insertCounter({ ts: at - 1, creditsUsed: 500, raw: {} });
+  ledger.insertCounter({ ...seat, ts: at - 2 * 86400000, creditsUsed: 0, raw: {} });
+  ledger.insertCounter({ ...seat, ts: at - 1, creditsUsed: 500, raw: {} });
   let clock = at;
   const p = port();
   try {
@@ -765,7 +910,7 @@ it.each([false, true])("footer month recomputes when the latest counter changes 
     await vi.waitFor(() => expect(snapshots(p).at(-1)?.backfill).toBe("complete"));
     expect(snapshots(p).at(-1)?.monthUsed).toBe(500);
     clock += 60000;
-    ledger.insertCounter({ ts: duplicateTimestamp ? at - 1 : clock - 1, creditsUsed: 750, raw: {} });
+    ledger.insertCounter({ ...seat, ts: duplicateTimestamp ? at - 1 : clock - 1, creditsUsed: 750, raw: {} });
     const before = snapshots(p).length; p.emit("message", { type: "refresh" });
     await vi.waitFor(() => expect(snapshots(p).length).toBeGreaterThan(before));
     expect(snapshots(p).at(-1)?.monthUsed).toBe(750);
@@ -778,8 +923,8 @@ it("persistent non-parse metadata errors finish status progress while keeping th
   const c = command(), p = port(), missing = join(root, "missing-session.jsonl");
   await bootUsageWorker(p as unknown as MessagePort, c, { now: () => at,
     discover: async () => ({ sources: [{ path: missing, project: null, repo: null, run: null }], runs: [], errors: [] }) });
-  await vi.waitFor(() => expect(snapshots(p).at(-1)?.backfill).toBe("complete"));
-  expect(snapshots(p).at(-1)).toMatchObject({ metadataBackfill: "complete", metadataProgress: { sourcesCompleted: 1, sourcesTotal: 1 } });
+  await snapshotWhen(p, value => value.backfill === "complete" && value.metadataBackfill === "complete");
+  expect(snapshots(p).at(-1)).toMatchObject({ metadataBackfill: "complete", metadataProgress: { sourcesCompleted: 1, sourcesTotal: 1, sourcesUnavailable: 1 } });
   const check = openUsageLedger(c.roots.ledgerFile);
   try {
     expect(check.getSourceErrors()).toContainEqual({ path: `metadata:source:${missing}`, code: "metadata-missing-source" });

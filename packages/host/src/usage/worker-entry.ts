@@ -1,4 +1,8 @@
+import { dirname } from "node:path";
+import { readUsagePolicy, type UsagePeer } from "./usage-policy.js";
+import { createLiveEntryRecorder } from "./account-evidence.js";
 import { statSync } from "node:fs";
+import { createTerminalObserver } from "./terminal-binding.js";
 import { createPanelUsageReader } from "./panel-usage.js";
 import { openDashboardReader } from "./dashboard-reader.js";
 import type { DashboardReader } from "./dashboard-contract.js";
@@ -12,7 +16,7 @@ import { backfillSessionMetadata, METADATA_BACKFILL_BYTES_PER_PASS } from "./ses
 import { backfillResponseMetadata, RESPONSE_METADATA_BYTES_PER_PASS } from "./response-backfill.js";
 import { openUsageLedger, openUsageLedgerReadOnly, type UsageLedger, type ImportBatch } from "./ledger.js";
 import { acquireUsageLease, UsageLeaseError, type Lease } from "./lease.js";
-import { CounterPoller, counterSnapshotIsFresh } from "./counter.js";
+import { CounterPoller } from "./counter.js";
 import { selectFixtureCounterTransport } from "./fixture-counter-transport.js";
 import type { BackfillState, ReconciliationView, UsageWorkerCommand, UsageWorkerEvent } from "./protocol.js";
 
@@ -23,6 +27,7 @@ export type UsageWorkerDependencies = {
   monotonicNow?: () => number;
   fetch?: typeof globalThis.fetch;
   repriceBatchSize?: number;
+  usagePeers?: () => readonly UsagePeer[];
 };
 const TTL_MS = 120000;
 export const CYCLE_MS = 60000;
@@ -38,12 +43,14 @@ export async function bootUsageWorker(
   const post = (event: UsageWorkerEvent) => { try { port.postMessage(event); } catch { /* parent gone */ } };
   if (command.child) { post({ type: "stopped" }); port.close(); return; }
   const now = dependencies.now ?? Date.now;
+  const witnesses = createLiveEntryRecorder(command.roots.ledgerFile);
   const monotonicNow = dependencies.monotonicNow ?? (() => performance.now());
   const discover = dependencies.discover ?? discoverUsageSources;
   const ingest = dependencies.ingest ?? ingestOnce;
   let ledger: UsageLedger | undefined, lease: Lease | undefined, poller: CounterPoller | undefined;
   let monthReader: DashboardReader | undefined;
-  const panelReader = createPanelUsageReader(command.roots.ledgerFile);
+  const observer = createTerminalObserver();
+  const panelReader = createPanelUsageReader(command.roots.ledgerFile, observer);
   let stopped = false, pending = false, task: Promise<void> | undefined, stopping: Promise<void> | undefined;
   let poll = !command.dashboardMode && command.poll;
   let calibrationMode = command.calibration ?? "auto";
@@ -62,10 +69,11 @@ export async function bootUsageWorker(
   let metadataBackfill: BackfillState = "pending", monthDirty = true;
   let responseMetadataBackfill: BackfillState = "pending";
   let responseMetadataProgress = { sourcesCompleted: 0, sourcesUnavailable: 0, sourcesTotal: 0 };
-  let repriceIncomplete = false;
-  const passDelay = () => backfill === "running" || metadataBackfill === "running" || responseMetadataBackfill === "running" || repriceIncomplete ? SNAPSHOT_MS : CYCLE_MS;
+  const historyPage = 256;
+  let historyIncomplete = false, repriceIncomplete = false, exportIncomplete = false;
+  const passDelay = () => backfill === "running" || metadataBackfill === "running" || responseMetadataBackfill === "running" || repriceIncomplete || historyIncomplete || exportIncomplete ? SNAPSHOT_MS : CYCLE_MS;
   let progress = { sourcesCompleted: 0, sourcesUnavailable: 0, sourcesTotal: 0 };
-  let metadataProgress = { sourcesCompleted: 0, sourcesTotal: 0 };
+  let metadataProgress = { sourcesCompleted: 0, sourcesUnavailable: 0, sourcesTotal: 0 };
   let monthCounterKey: string | undefined;
   let cachedSnapshot: Extract<UsageWorkerEvent, { type: "snapshot" }> | undefined;
   let version = -1, lastPublish = -Infinity;
@@ -137,66 +145,82 @@ export async function bootUsageWorker(
     if (!ledger) throw new Error("ledger unavailable");
     counter();
   }
-  function comparisonCounter(counterState: ReturnType<CounterPoller["state"]>) {
-    const candidate = counterState.availability === "disabled" ? ledger!.latestCounter() : counterState.latest;
-    return (counterState.availability === "available" || counterState.availability === "disabled")
-      && counterSnapshotIsFresh(candidate, now(), counterState.nextPollAt) ? candidate : null;
+  function compare(summary: Pick<ReconciliationView, "windowStart" | "windowEnd" | "computedAIC" | "unpricedCalls">,
+    credits: number | null): ReconciliationView {
+    return { ...summary, counterAIC: credits, gap: credits === null ? null : credits - summary.computedAIC,
+      ratio: !credits ? null : summary.computedAIC / credits, estimated: true };
   }
-  function reconciliation(): ReconciliationView {
-    const latest = comparisonCounter(poller!.state());
-    const end = latest?.ts ?? now();
-    const date = new Date(end);
-    const start = Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1);
+  function reconciliation(start: number, end: number, credits: number | null): ReconciliationView {
     const summary = ledger!.summarize(start, end);
-    const credits = latest?.creditsUsed ?? null;
-    return { windowStart: start, windowEnd: end, computedAIC: summary.aic, counterAIC: credits, gap: credits === null ? null : credits - summary.aic, ratio: credits === null || credits === 0 ? null : summary.aic / credits, unpricedCalls: summary.unpricedCalls, estimated: true };
+    return compare({ windowStart: start, windowEnd: end, computedAIC: summary.aic, unpricedCalls: summary.unpricedCalls }, credits);
   }
   function publish(full = true): void {
     if (stopped || !ledger || !poller) return;
-    const counterState = poller.state();
-    // No opaque endpoint body/account identifiers cross to pi or the shared row.
-    if (counterState.latest) {
-      const { raw: _raw, accountLogin: _login, ...fields } = counterState.latest;
-      counterState.latest = { ...fields, raw: {} };
+    const state = poller.state(), at = now();
+    const binding = ledger.terminalBinding(at);
+    const active = state.availability === "available" || state.availability === "disabled" ? binding.latest : undefined;
+    const { terminalEpoch, budgetBound } = observer.observe(binding);
+    const counterState = { ...state, terminalEpoch, budgetBound: !!active && budgetBound,
+      availability: !active && state.availability === "available" ? "unavailable" as const : state.availability,
+      latest: active ? { ts: active.ts, creditsUsed: active.creditsUsed, entitlement: active.entitlement,
+        remaining: active.remaining, resetDate: active.resetDate, raw: {} } : null };
+    const monthPeriod = billingPeriod(at, active);
+    const legacy = !!active && binding.kind === "legacy";
+    const fallback = legacy || binding.kind === "local";
+    const counterKey = active || fallback ? binding.revision : "unavailable";
+    const changed = counterKey !== monthCounterKey;
+    if (changed) {
+      monthDirty = true; monthCounterKey = counterKey;
+      monthReader?.close(); monthReader = undefined;
     }
     if (!lease) {
       const currentVersion = ledger.dataVersion();
-      if (version !== currentVersion) { cachedSnapshot = ledger.getPublishedSnapshot(); version = currentVersion; }
-      const snapshot = cachedSnapshot ?? { type: "snapshot" as const, calibration: calibrationFallback(), health: { schemaVersion: 1, ...ledger.getProgress(), aggregateCalls: 0 }, backfill, reconciliation: { windowStart: 0, windowEnd: 0, computedAIC: 0, counterAIC: null, gap: null, ratio: null, unpricedCalls: 0, estimated: true } };
-      const comparison = { ...snapshot.reconciliation };
-      // Until the owner publishes the matching window, do not compare a new
-      // counter to a summary of a different interval. No follower ledger scan.
-      const latest = comparisonCounter(counterState);
-      if (!latest || latest.ts !== comparison.windowEnd) {
-        comparison.counterAIC = comparison.gap = comparison.ratio = null;
+      if (changed || version !== currentVersion) {
+        cachedSnapshot = ledger.getPublishedSnapshot(counterKey);
+        version = currentVersion;
       }
-      const calibration = calibrationMode === "off" ? calibrationFallback("off")
+      const snapshot = cachedSnapshot ?? { type: "snapshot" as const, calibration: calibrationFallback(), health: { schemaVersion: 1, ...ledger.getProgress(), aggregateCalls: 0 }, backfill, reconciliation: { windowStart: 0, windowEnd: 0, computedAIC: 0, counterAIC: null, gap: null, ratio: null, unpricedCalls: 0, estimated: true } };
+      // Only the local binding supplies a counter. A missing or stale witness
+      // has no comparison window, even if its timestamp matched the new poll.
+      const summary = snapshot.reconciliation;
+      const comparison = compare(summary, active && binding.budgetBound && active.ts === summary.windowEnd
+        && monthPeriod.start === summary.windowStart ? active.creditsUsed : null);
+      const calibration = !legacy || calibrationMode === "off" ? calibrationFallback(calibrationMode)
         : snapshot.calibration?.status === "off" ? calibrationFallback() : snapshot.calibration ?? calibrationFallback();
-      const ingestRole = command.dashboardMode && ledger.leases.inspect("ingest", now(), command.owner).role !== "follower"
+      const ingestRole = command.dashboardMode && ledger.leases.inspect("ingest", at, command.owner).role !== "follower"
         ? "standby" : "follower";
-      post({ ...snapshot, calibration, ingestRole, counter: counterState, reconciliation: comparison });
+      const monthUsed = fallback && cachedSnapshot?.monthPeriod?.start === monthPeriod.start && cachedSnapshot.monthPeriod.end === monthPeriod.end
+        ? cachedSnapshot.monthUsed ?? null : null;
+      post({ ...snapshot, monthUsed, monthPeriod, calibration, ingestRole, counter: counterState, reconciliation: comparison });
       return;
     }
-    const health = full || !cachedSnapshot ? ledger.health(now()) : { ...cachedSnapshot.health, ...ledger.getProgress() };
-    const comparison = full || !cachedSnapshot ? reconciliation() : cachedSnapshot.reconciliation;
-    const latestCounter = ledger.latestCounter();
-    const counterKey = JSON.stringify(latestCounter ? { ts: latestCounter.ts, creditsUsed: latestCounter.creditsUsed,
-      accountLogin: latestCounter.accountLogin, resetDate: latestCounter.resetDate,
-      entitlement: latestCounter.entitlement, remaining: latestCounter.remaining } : null);
-    if (counterKey !== monthCounterKey) { monthDirty = true; monthCounterKey = counterKey; }
-    const monthPeriod = billingPeriod(now(), latestCounter);
+    const health = full || changed || !cachedSnapshot ? ledger.health(at, monthPeriod) : { ...cachedSnapshot.health, ...ledger.getProgress() };
+    const comparable = binding.budgetBound ? active : undefined;
     const sameMonth = cachedSnapshot?.monthPeriod?.start === monthPeriod.start && cachedSnapshot.monthPeriod.end === monthPeriod.end;
-    let monthUsed = sameMonth ? cachedSnapshot?.monthUsed ?? null : null;
-    if (monthDirty || !sameMonth) {
+    const comparison = full || changed || !sameMonth || !cachedSnapshot
+      ? reconciliation(monthPeriod.start, comparable?.ts ?? at, comparable?.creditsUsed ?? null) : cachedSnapshot.reconciliation;
+    let monthUsed = sameMonth && fallback ? cachedSnapshot?.monthUsed ?? null : null;
+    if (fallback && (monthDirty || !sameMonth)) {
       try {
-      monthReader ??= openDashboardReader(command.roots.ledgerFile, { instanceId: "usage-footer", serverBuild: "worker", now,
-        calibrationMode: () => calibrationMode });
-      monthUsed = monthReader?.snapshot(ctx => readCorrectedTotal(ctx, { start: monthPeriod.start, end: now() })) ?? null;
+        monthReader ??= openDashboardReader(command.roots.ledgerFile, { instanceId: "usage-footer", serverBuild: "worker", now,
+          calibrationMode: () => legacy ? calibrationMode : "off" });
+        monthUsed = monthReader?.snapshot(ctx => readCorrectedTotal(ctx, { start: monthPeriod.start, end: at })) ?? null;
       } catch { monthUsed = null; /* Footer data must never fail ingestion. */ }
       monthDirty = false;
     }
-    const snapshot: Extract<UsageWorkerEvent, { type: "snapshot" }> = { type: "snapshot", responseMetadataBackfill, responseMetadataProgress: { ...responseMetadataProgress }, metadataBackfill, metadataProgress: { ...metadataProgress }, monthUsed, monthPeriod, collector: { kind: command.dashboardMode ? "dashboard" : "pi", sessionId: command.dashboardMode ? null : command.sessionId ?? null, owner: command.owner }, sourceErrorDiagnostics: ledger.getSourceErrorDiagnostics(20), calibration: ledger.getCalibration(calibrationMode), ingestRole: "owner", health, counter: counterState, backfill, reconciliation: comparison, progress: { ...progress } };
-    if (!ledger.apply({ ...stateBatch(backfill), publishedSnapshot: snapshot })) return;
+    const snapshot: Extract<UsageWorkerEvent, { type: "snapshot" }> = {
+      type: "snapshot", responseMetadataBackfill, responseMetadataProgress: { ...responseMetadataProgress },
+      metadataBackfill, metadataProgress: { ...metadataProgress }, monthUsed, monthPeriod,
+      collector: { kind: command.dashboardMode ? "dashboard" : "pi", sessionId: command.dashboardMode ? null : command.sessionId ?? null, owner: command.owner },
+      sourceErrorDiagnostics: ledger.getSourceErrorDiagnostics(20),
+      calibration: legacy ? ledger.getCalibration(calibrationMode, binding.revision) : calibrationFallback(calibrationMode),
+      ingestRole: "owner", health, counter: counterState, backfill, reconciliation: comparison, progress: { ...progress },
+    };
+    // The shared row carries ingest progress, never a reusable endpoint body.
+    // Recheck under the write fence in case a separate poll owner just saved.
+    const publishedSnapshot = { ...snapshot, counter: { ...state, latest: null }, reconciliation: compare(comparison, null) };
+    if (!ledger.apply({ ...stateBatch(backfill), publishedSnapshot, terminalRevision: counterKey,
+      commitGuard: () => guard() && ledger!.terminalBinding(at).revision === binding.revision })) return;
     cachedSnapshot = snapshot; lastPublish = performance.now(); post(snapshot);
   }
   async function standby(): Promise<void> {
@@ -230,6 +254,7 @@ export async function bootUsageWorker(
       controller = new AbortController(); reopen = false;
     } else if (leaseBusy) controller = new AbortController();
     if (!ledger) open();
+    witnesses.flush();
     // Capture a recovery acquisition before its first fallible renewal.
     if (command.dashboardMode && lease) { dashboardPass = true; dashboardLease = lease; }
     if (lease && !lease.renew(now)) {
@@ -299,6 +324,13 @@ export async function bootUsageWorker(
     backfill = progress.sourcesCompleted + progress.sourcesUnavailable === progress.sourcesTotal ? "complete" : "running";
     if (metadataBackfill !== "complete") publish();
     if (!guard()) return;
+    try { historyIncomplete = ledger!.reconcileHistory(guard, historyPage) === historyPage; }
+    catch (failure) {
+      const code = (failure as { code?: unknown } | null)?.code;
+      if (typeof code !== "string" || !code.startsWith("SQLITE_BUSY")) throw failure;
+      historyIncomplete = true;
+    }
+    if (!guard()) return;
     const reprice = ledger!.repriceUnpriced(guard, dependencies.repriceBatchSize);
     repriceIncomplete = reprice.state !== "complete";
     if (reprice.changed) {
@@ -313,7 +345,8 @@ export async function bootUsageWorker(
     const metadataErrors = new Set(ledger!.getSourceErrors().filter(error =>
       ["metadata-missing-source", "metadata-read-error", "metadata-source-changed"].includes(error.code))
       .map(error => error.path.startsWith("metadata:source:") ? error.path.slice("metadata:source:".length) : error.path));
-    metadataProgress = { sourcesTotal: discovery.sources.length, sourcesCompleted: metadata.complete ? discovery.sources.length
+    metadataProgress = { sourcesTotal: discovery.sources.length, sourcesUnavailable: discovery.sources.filter(source => metadataErrors.has(source.path)).length,
+      sourcesCompleted: metadata.complete ? discovery.sources.length
       : discovery.sources.filter(source => {
         const checkpoint = ledger!.getMetadataCheckpoint(source.path), imported = ledger!.getImportState(source.path);
         return metadataErrors.has(source.path) || !!(checkpoint?.complete && imported &&
@@ -327,6 +360,18 @@ export async function bootUsageWorker(
       sourcesTotal: discovery.sources.length };
     responseMetadataBackfill = response.complete ? "complete" : "running";
     publish();
+    if (!guard()) return;
+    const complete = backfill === "complete" && !progress.sourcesUnavailable && !discovery.errors.length
+      && metadataBackfill === "complete" && !metadataProgress.sourcesUnavailable && response.complete && !response.sourcesUnavailable;
+    try {
+      const peers = dependencies.usagePeers?.() ?? readUsagePolicy(dirname(command.roots.ledgerFile)).agents;
+      exportIncomplete = !ledger!.maintainExport(guard, 512, { at: now(), complete }, peers);
+    } catch (failure) {
+      // An unavailable export must not turn a successful local pass into a
+      // failed collection. Retry contention promptly, other failures next cycle.
+      const code = (failure as { code?: unknown } | null)?.code;
+      exportIncomplete = typeof code === "string" && code.startsWith("SQLITE_BUSY");
+    }
   }
   function schedule(): void {
     if (stopped) return;
@@ -386,8 +431,20 @@ export async function bootUsageWorker(
   function onMessage(message: UsageWorkerCommand): void {
     if (message?.type === "stop") { void stop(); return; }
     if (stopped) return;
+    if (message?.type === "live-entry") {
+      if (!command.dashboardMode && command.sessionId && typeof message.entryId === "string") {
+        witnesses.record(command.sessionId, message.entryId, now());
+      }
+      return;
+    }
     if (message?.type === "panel-usage") {
-      post({ type: "panel-usage", requestId: message.requestId, data: panelReader.read(message.now, message.sessionId, message.budget, calibrationMode) });
+      const before = observer.epoch;
+      const data = panelReader.read(message.now, message.sessionId, message.budget, calibrationMode);
+      if (observer.epoch !== before) {
+        // Publish the new generation before a reply from the new binding.
+        try { publish(false); } catch { request(); }
+      }
+      post({ type: "panel-usage", requestId: message.requestId, data });
       return;
     }
     if (message?.type === "refresh") request();

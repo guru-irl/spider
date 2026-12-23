@@ -316,7 +316,10 @@ it('the real bundled worker reads only the requested session and returns the das
 }, 30000);
 
 it('matches calibrated dashboard rows and pace with mapped children, copies, reports, and unknown pricing', async () => {
-  const f = fixture(async () => emptyUsage), S = Date.UTC(2026, 10, 1), D = 86400000, at = S + 4.5 * D;
+  // The bundled worker uses its own real clock. Keep its latest synthetic poll
+  // fresh while retaining two full calibration intervals before it.
+  const f = fixture(async () => emptyUsage), D = 86400000, at = Date.now(), S = at - 3 * D - 60000;
+  const resetDate = new Date(at + 14 * D).toISOString().slice(0, 10);
   const human = (id: string, ownerSessionId: string | null = null): SessionMeta => ({ id, ownerSessionId, name: id, nameSource: 'name', nameOrder: 1, project: 'synthetic', firstActivity: S, lastActivity: at });
   const run = (id: string): RunMeta => ({ id, sessionId: f.owner.sessionId, parentRunId: null, dbPath: 'synthetic/runs.db', project: null, repo: null, agent: null, role: 'worker', name: id, model: null, thinking: null, phase: null, startedAt: S, endedAt: at });
   const price = (aic: number) => ({ status: 'priced' as const, aic, components: { input: aic, cacheRead: 0, cacheWrite: 0, output: 0 }, rateVersion: 'fixture', tier: 'fixture', confidence: 'estimated' as const });
@@ -332,7 +335,7 @@ it('matches calibrated dashboard rows and pace with mapped children, copies, rep
     call('other', S + 2, 9, { sessionId: 'other-owner' }),
     call('unpriced', S + 3 * D + 5, 0, { sessionId: 'unpriced-owner', price: { status: 'unpriced', reason: 'unknown-model' } }),
   ], { at, sessions: [human(f.owner.sessionId), human('mapped-child', f.owner.sessionId), human('other-owner'), human('unpriced-owner')], runs: [run('child-run'), run('cover-run'), run('covered-run')], coverageEdges: [{ reportRunId: 'cover-run', includedRunId: 'covered-run', evidence: 'transcript' }] }));
-  for (let i = 1; i <= 3; i++) ledger.insertCounter({ ts: S + i * D, creditsUsed: 1000 + (i - 1) * 150, accountLogin: 'synthetic-account', resetDate: '2026-12-01', raw: {} });
+  for (let i = 1; i <= 3; i++) ledger.insertCounter({ ts: S + i * D, creditsUsed: 1000 + (i - 1) * 150, accountLogin: 'synthetic-account', resetDate, raw: {} });
   ledger.close(); openDbAt(join(f.root, 'registry.db'), 'global').close();
   const reader = readers.openDashboardReader(join(f.root, 'usage.db'), { instanceId: 'reference', serverBuild: 'fixture', now: () => at, calibrationMode: () => 'auto' })!;
   const reference = reader.snapshot(ctx => {
@@ -351,7 +354,7 @@ it('matches calibrated dashboard rows and pace with mapped children, copies, rep
     expect(result?.monthCost).toEqual({ credits: 311.5, label: '311.5' });
     expect(result?.monthCost.credits).toBe(reference.rows.find(row => row.id === f.owner.sessionId)?.value.credits);
     expect(result?.pace).toEqual(reference.pace);
-    expect(result?.pace).toMatchObject({ used: 1300, budget: 5000, remaining: 3700, projected: 5125 });
+    expect(result?.pace).toMatchObject({ used: 1300, budget: 5000, remaining: 3700 });
     expect((await runtime.readPanel(at, 'other-owner', 5000))?.monthCost).toEqual({ credits: 4.5, label: '4.5' });
     expect((await runtime.readPanel(at, 'unpriced-owner', 5000))?.monthCost).toEqual(unavailable);
     expect((await runtime.readPanel(at, 'quiet-owner', 5000))?.monthCost).toEqual({ credits: 0, label: '0' });

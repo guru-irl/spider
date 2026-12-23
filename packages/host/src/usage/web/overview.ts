@@ -30,7 +30,7 @@ function bucketLabel(ts: number, tz: string, hourly: boolean): string {
   try { offset = new Intl.DateTimeFormat("en-US", { timeZone: tz, timeZoneName: "longOffset" }).formatToParts(ts).find(p => p.type === "timeZoneName")!.value.replace("GMT", "UTC"); } catch { offset = "UTC"; }
   return `${label} ${offset === "UTC" ? "UTC+00:00" : offset}`;
 }
-export function mountOverview(ctx: DashboardPageContext): DashboardPage {
+export function mountOverview(ctx: DashboardPageContext, showBudgetHint = false): DashboardPage {
   const { document, root } = ctx;
   const originalClass = root.className; root.className = `${originalClass} overview-page`.trim();
   const modelColors = observedModelColors.get(document) ?? new Map<string, string>(); observedModelColors.set(document, modelColors);
@@ -299,7 +299,7 @@ export function mountOverview(ctx: DashboardPageContext): DashboardPage {
     const scrolls = new Map(nodes(root).filter(n => n.hasAttribute("data-scroll")).map(n => [n.getAttribute("data-scroll"), [(n as HTMLElement).scrollTop, (n as HTMLElement).scrollLeft]]));
     disposeViews();
     const key = focusKey(), paceOpen = paceNode?.getAttribute("data-open") === "true"; if (paceNode) disposePace(paceNode);
-    paceNode = renderPace(document, data.pace, ctx.now(), paceOpen); keyed(paceNode.children[0]!, "pace");
+    paceNode = renderPace(document, data.pace, ctx.now(), paceOpen, showBudgetHint); keyed(paceNode.children[0]!, "pace");
     const grid = element(document, "div", undefined, "overview-grid"); grid.append(daily(data), models(data));
     root.replaceChildren(paceNode, controls(), grid, sessions(sessionData ?? data.sessions), flow(data)); root.setAttribute("aria-busy", "false"); positionDaily?.(); restoreFocus(key);
     for (const n of nodes(root).filter(n => n.hasAttribute("data-scroll"))) {

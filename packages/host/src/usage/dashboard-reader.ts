@@ -1,16 +1,31 @@
 import { randomUUID } from "node:crypto";
 import { openDbReadOnly, type Db } from "@spider/db-core";
 import { assertUsageSchemaVersion } from "./migrate.js";
-import { counterSnapshotIsFresh } from "./counter.js";
-import { createCalibrationService } from "./calibration.js";
+import { counterSnapshotIsFresh } from "./counter-freshness.js";
+import { calibrationFallback, createCalibrationService, type InternalCalibrationService } from "./calibration.js";
+import { resolveAccount, type DashboardSources } from "./account-scope.js";
+import { usageProjectionState } from "./usage-projection.js";
+import { createTerminalObserver, terminalBinding } from "./terminal-binding.js";
+import { createDashboardFit } from "./account-fit.js";
 import { safeTimestamp } from "./dashboard-selection.js";
 import { COPILOT_RATE_VERSIONS } from "./rates.js";
 import { DashboardQueryError, type DashboardReader, type ReaderOptions, type DashboardQueryContext, type DashboardCounter, type DashboardStatus, type DashboardIngestState } from "./dashboard-contract.js";
 
-export function readDashboardCounter(db: Db, now: number): DashboardCounter {
-  const row = db.prepare(`SELECT ts, credits_used AS creditsUsed, entitlement, remaining, reset_date AS resetDate,
-    (SELECT next_due_at FROM leases WHERE name='counter') AS nextPollAt
-    FROM counter_snapshots ORDER BY ts DESC, rowid DESC LIMIT 1`).get() as
+// Never consult the global fitter for a scoped request, including its caches.
+const publishedOnly = Object.freeze<InternalCalibrationService>({
+  current: calibrationFallback,
+  at: (_end, mode) => calibrationFallback(mode),
+  earliest: calibrationFallback,
+  atMany: (ends, mode) => ends.map(() => calibrationFallback(mode)),
+  history: () => ({ rows: [], nextCursor: null }),
+  windows: () => [],
+});
+
+export function readDashboardCounter(db: Db, now: number, sources?: DashboardSources): DashboardCounter {
+  const nextPoll = sources && (sources.scope.kind !== "all" || sources.projected) ? "NULL" : "(SELECT next_due_at FROM leases WHERE name='counter')";
+  const row = sources?.multipleAccounts ? undefined : db.prepare(`SELECT ts, credits_used AS creditsUsed, entitlement, remaining, reset_date AS resetDate,
+    ${nextPoll} AS nextPollAt
+    FROM ${sources?.counters ?? "counter_snapshots"} ORDER BY ts DESC, rowid DESC LIMIT 1`).get() as
     { ts: number; creditsUsed: number; entitlement: number | null; remaining: number | null; resetDate: string | null; nextPollAt: number | null } | undefined;
   const nonnegative = (value: number | null) => value !== null && Number.isFinite(value) && value >= 0 ? value : null;
   if (!row || !safeTimestamp(row.ts) || nonnegative(row.creditsUsed) === null) {
@@ -63,8 +78,9 @@ export function openDashboardReader(file: string, options: ReaderOptions): Dashb
       return `${instanceId}:${row.value}`;
     };
     const calibration = createCalibrationService(db, { revision });
+    const budgetOwner = createTerminalObserver();
     const rates = options.rates ?? COPILOT_RATE_VERSIONS;
-    const readStatus = (now: number): DashboardStatus => {
+    const readStatus = (now: number, sources: DashboardSources): DashboardStatus => {
       const metadata = db.prepare("SELECT key,value FROM ledger_metadata WHERE key IN ('worker-snapshot','backfill-state')").all() as { key: string; value: string }[];
       let published: { health?: { lastIngestAt?: number }; backfill?: DashboardIngestState["backfill"]; ingestRole?: DashboardIngestState["role"] } = {};
       try { published = JSON.parse(metadata.find(row => row.key === "worker-snapshot")?.value ?? "{}"); } catch { /* unavailable publication */ }
@@ -85,23 +101,64 @@ export function openDashboardReader(file: string, options: ReaderOptions): Dashb
       return { serverBuild: options.serverBuild, schemaVersion: db.pragma("user_version") as number, rateVersions: rates.map(rate => rate.id),
         ingest: { ...ingest, ageMs: lastIngestAt === null ? null : Math.max(0, now - lastIngestAt),
           stale: lastIngestAt === null || now < lastIngestAt || now - lastIngestAt > 120000 },
-        counter: readDashboardCounter(db, now) };
+        counter: readDashboardCounter(db, now, sources) };
     };
     const mapped = <T>(read: () => T): T => {
       try { return read(); } catch (error) { throw sqliteQueryError(error, schemaVersion) ?? new DashboardQueryError("internal"); }
     };
     const reader: DashboardReader = {
       revision: () => mapped(() => upgradedReader()?.revision() ?? revision()),
-      snapshot<T>(read: (ctx: DashboardQueryContext) => T): T {
+      snapshot<T>(read: (ctx: DashboardQueryContext) => T, account?: string): T {
         return mapped(() => {
           const upgraded = upgradedReader();
-          if (upgraded) return upgraded.snapshot(read);
+          if (upgraded) return upgraded.snapshot(read, account);
           const now = options.now();
           const calibrationMode = options.calibrationMode();
           if (calibrationMode !== "auto" && calibrationMode !== "off") throw new TypeError("calibrationMode must return auto or off");
-          return db.raw.transaction(() => read({ db, instanceId, revision: revision(), now: () => now, rates,
-          calibration,
-          calibrationMode, monthlyBudget: options.monthlyBudget, participantActive: options.participantActive, status: () => readStatus(now) })).deferred();
+          return db.raw.transaction(() => {
+            const localRevision = revision();
+            const policy = options.accountPolicy?.();
+            const peers = policy?.agents ?? [];
+            const image = peers.length && schemaVersion >= 10 ? usageProjectionState(db, peers, now - 120000, now) : undefined;
+            const currentRevision = image ? `${localRevision}:${image.revision}` : localRevision;
+            const resolved = resolveAccount(db, schemaVersion, currentRevision, account, policy?.aliases ?? options.accountAliases, image?.ready);
+            // The terminal reader has no dashboard policy. Preserve its local
+            // path; never take its budget or global fit into an account view.
+            // One current balance does not make a mixed history a single series.
+            const single = !policy && resolved.scope.kind === "all" && !db.prepare(`SELECT DISTINCT lower(trim(account_login))
+              FROM counter_snapshots LIMIT 1 OFFSET 1`).get();
+            const until = peers.length ? image?.coveredUntil ?? null : undefined;
+            const ctx: DashboardQueryContext = { db, instanceId, ...resolved, now: () => now, rates, collectionThrough: until,
+              calibration: single ? calibration : publishedOnly, calibrationMode,
+              monthlyBudget: resolved.scope.kind === "account" && options.monthlyBudget ? () => {
+                const binding = terminalBinding(db, now);
+                if (!budgetOwner.observe(binding).budgetBound || !binding.latest) return;
+                const { accountLogin, resetDate } = binding.latest;
+                if (!resolved.sources.counterKey(accountLogin ?? null, resetDate ?? null)) return;
+                const counter = readDashboardCounter(db, now, resolved.sources);
+                if (counter.availability === "available" && counter.resetDate?.slice(0, 10) === resetDate) return options.monthlyBudget?.();
+              } : undefined,
+              participantActive: options.participantActive,
+              status: () => {
+                const status = readStatus(now, resolved.sources);
+                if (until !== undefined) {
+                  status.ingest.lastIngestAt = until;
+                  status.ingest.ageMs = until === null ? null : now - until;
+                  status.ingest.stale = !image?.complete;
+                }
+                return status;
+              } };
+            if (single) return read({ ...ctx,
+              legacyTerminal: schemaVersion >= 8 && calibrationMode === "auto" && terminalBinding(db, now).kind === "legacy" });
+            const fit = createDashboardFit(ctx, peers.length ? {
+              all: resolveAccount(db, schemaVersion, currentRevision, undefined, policy?.aliases, image?.ready).sources,
+              projected: image?.ready,
+              complete: (_key, period) => until == null || until <= period.start ? []
+                : [{ start: period.start, end: Math.min(until, period.end) }],
+            } : {});
+            return read(Object.freeze({ ...ctx, calibration: fit.calibration,
+              chargeFactor: fit.chargeFactor, accountIntervals: fit.intervals }));
+          }).deferred();
         });
       },
       close() { if (replacement) replacement.close(); else db.close(); },

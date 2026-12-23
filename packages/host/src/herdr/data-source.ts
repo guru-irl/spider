@@ -13,7 +13,7 @@ import { isReplyableRunPhase } from '../../../herdr/src/contracts.js';
 import type { Owner, SessionDataSource, SessionFeed, SessionNeeds, HerdrConfig, PaceSummary, LedgerSummary } from '../../../herdr/src/contracts.js';
 import type { SessionScheduler } from '../loop/index.js';
 import { computePace } from '../usage/billing-pace.js';
-import { PANEL_USAGE_INTERVAL_MS, type PanelUsage } from '../usage/protocol.js';
+import { PANEL_USAGE_BINDING, PANEL_USAGE_INTERVAL_MS, type PanelBinding, type PanelUsage } from '../usage/protocol.js';
 import { formatCompact, formatExact, formatMonthTitle, formatLocalTime } from '../usage/web/format.js';
 import type { IntentionalNotification, PaceLabels, SessionMonthCost } from '../../../herdr/src/contracts.js';
 import { decisionNoticeTitle } from '../decisions/notifications';
@@ -62,14 +62,15 @@ interface ApprovalCache {
   global: CachedStore<ApprovalData>; repo: (CachedStore<ApprovalData> & { key: string }) | null;
   repoPath?: string | null; repoPathStamp?: string; aliasStamp: string; rows: SessionFeed['approvals'];
 }
-interface UsageCache { at: number; period?: ReturnType<typeof computePace>['period']; valueAt?: number; pending: boolean; publishedPending?: boolean; pace?: PaceSummary; monthCost?: SessionMonthCost }
+interface UsageCache { at: number; period?: ReturnType<typeof computePace>['period']; valueAt?: number; pending: boolean; publishedPending?: boolean; pace?: PaceSummary; monthCost?: SessionMonthCost; binding?: PanelBinding; bindingEpoch?: number }
+const usageCurrent = (usage: UsageCache) => !usage.binding || usage.bindingEpoch !== undefined && usage.binding.current() === usage.bindingEpoch;
 interface OwnerCache {
   sessionId: string; cwd: string; revision: number; locationStamp?: string;
   runs?: CachedStore<RunData>; approvals?: ApprovalCache;
   runPreviews: PreviewCache; needs?: { stamp: NeedsStamp; value: SessionNeeds };
   notifications?: { notes: StoredNotification[]; key: string; value: SessionFeed['notifications'] };
   triggers?: { revision: number; at: number; nextChange: number; value: SessionFeed['triggers'] };
-  lastSnapshot?: { feed: SessionFeed; ledgerCurrent?(): boolean }; lastReadyLedger?: LedgerSummary; usage?: UsageCache;
+  lastSnapshot?: { feed: SessionFeed; ledgerCurrent?(): boolean; usage: UsageCache }; lastReadyLedger?: LedgerSummary; usage?: UsageCache;
 }
 
 // An idle tick must not pin a SQLite file (legacy cutover needs it closed).
@@ -169,14 +170,19 @@ export function createHerdrDataSource(options: HostDataSourceOptions): HostSessi
   const accountUsage = async (owner: Owner, cache: OwnerCache, now: number): Promise<UsageCache> => {
     const period = cache.usage?.period;
     const periodChanged = period !== undefined && (now < period.start || now >= period.end);
-    if (!cache.usage || periodChanged || !cache.usage.pending && (now - cache.usage.at >= PANEL_USAGE_INTERVAL_MS || now < cache.usage.at)) {
-      const previous = periodChanged ? undefined : cache.usage;
-      const reading: UsageCache = { at: now, period: previous?.period, pending: true, valueAt: previous?.valueAt, pace: previous?.pace, monthCost: previous?.monthCost };
+    const bindingChanged = cache.usage !== undefined && !usageCurrent(cache.usage);
+    if (!cache.usage || periodChanged || bindingChanged || !cache.usage.pending && (now - cache.usage.at >= PANEL_USAGE_INTERVAL_MS || now < cache.usage.at)) {
+      const binding = cache.usage?.binding;
+      const previous = periodChanged || bindingChanged ? undefined : cache.usage;
+      const reading: UsageCache = { at: now, period: previous?.period, pending: true, valueAt: previous?.valueAt, pace: previous?.pace, monthCost: previous?.monthCost, binding, bindingEpoch: binding?.current() };
       cache.usage = reading;
       void (async () => {
         try {
           const usage = await options.readUsage(now, owner);
           if (disposed || cache.usage !== reading) return;
+          const binding = 'pace' in usage ? usage[PANEL_USAGE_BINDING] : undefined;
+          if (binding && binding.current() !== binding.epoch) { cache.usage = undefined; return; }
+          reading.binding = binding; reading.bindingEpoch = binding?.epoch;
           const calculated = 'pace' in usage ? usage.pace : computePace({ ...usage, now });
           reading.pace = { scope: 'shared', used: calculated.used, budget: calculated.budget, projected: calculated.projected, remaining: calculated.remaining, periodStart: calculated.period.start, periodEnd: calculated.period.end, updatedAt: usage.updatedAt, unavailableReason: calculated.used === null ? 'usage-counter-unavailable' : null };
           reading.pace.labels = paceLabels(reading.pace);
@@ -193,13 +199,14 @@ export function createHerdrDataSource(options: HostDataSourceOptions): HostSessi
     }
     // Already-resolved adapters may populate this turn. Never await native work.
     await Promise.resolve();
-    if (cache.usage.pending) cache.usage.publishedPending = true;
+    const usage: UsageCache = cache.usage ?? { at: now, pending: false };
+    if (usage.pending) usage.publishedPending = true;
     // Neither a late subscriber nor a slow replacement may renew a sample's age.
-    if (cache.usage.valueAt === undefined ? cache.usage.pending : now < cache.usage.valueAt || now - cache.usage.valueAt >= PANEL_USAGE_INTERVAL_MS) {
-      cache.usage.pace = undefined;
-      cache.usage.monthCost = undefined;
+    if (usage.valueAt === undefined ? usage.pending : now < usage.valueAt || now - usage.valueAt >= PANEL_USAGE_INTERVAL_MS) {
+      usage.pace = undefined;
+      usage.monthCost = undefined;
     }
-    return cache.usage;
+    return usage;
   };
   const readRunDb = <T>(owner: Owner, read: (db: Db) => T): T => {
     const { db } = options.resolveRunDb(owner);
@@ -391,7 +398,7 @@ export function createHerdrDataSource(options: HostDataSourceOptions): HostSessi
       if (!cache) { cache = { sessionId: owner.sessionId, cwd: owner.cwd, revision: 0, runPreviews: new Map() }; caches.set(key, cache); }
       if (lifecycle === 'closed') {
         if (!cache.lastSnapshot) throw new Error('No live snapshot to close');
-        const { feed, ledgerCurrent } = cache.lastSnapshot;
+        const { feed, ledgerCurrent, usage } = cache.lastSnapshot;
         let runs = feed.runs;
         // Child teardown can commit after the last live update.
         try { runs = projectRuns(owner, readRunDb(owner, db => {
@@ -401,6 +408,7 @@ export function createHerdrDataSource(options: HostDataSourceOptions): HostSessi
         catch { /* A failed run read must not leave the feed live. */ }
         const ledger = cache.lastReadyLedger ?? feed.ledger;
         const closed: SessionFeed = { ...feed, runs, ledger, lifecycle, ipc: null, revision: ++cache.revision, updatedAt: now };
+        if (!usageCurrent(usage)) { closed.pace = unavailablePace(); closed.monthCost = { ...UNAVAILABLE_COST }; }
         if (closed.needs?.status && ledgerCurrent?.() === false) {
           const { status: _status, ...decisions } = closed.needs;
           closed.needs = decisions;
@@ -410,11 +418,14 @@ export function createHerdrDataSource(options: HostDataSourceOptions): HostSessi
       refreshFacts(owner, cache, options.readConfig(owner).limits);
       const facts = cache.runs!.data;
       const usage = await accountUsage(owner, cache, now);
-      const account = { ...(usage.pace ?? unavailablePace()), ...(usage.pace?.labels ? { labels: { ...usage.pace.labels } } : {}) };
       const errors: SessionFeed['errors'] = [];
       let live: Awaited<ReturnType<NonNullable<HostDataSourceOptions['readOwnerFacts']>>> | undefined;
       try { live = await options.readOwnerFacts?.(owner); } catch { errors.push({ source: 'placement', message: 'Observed owner placement is unavailable.' }); }
       if (disposed) throw new Error('data-source-disposed');
+      // A switch can arrive while awaiting placement after the cache read.
+      const currentUsage = usageCurrent(usage);
+      if (!currentUsage && cache.usage === usage) cache.usage = undefined;
+      const account = currentUsage ? { ...(usage.pace ?? unavailablePace()), ...(usage.pace?.labels ? { labels: { ...usage.pace.labels } } : {}) } : unavailablePace();
       // The grant can expire while awaiting usage or placement, even on a cache hit.
       const authorized = facts.ledgerCurrent?.() !== false;
       if (!authorized && cache.runs?.data === facts) cache.runs = undefined;
@@ -425,13 +436,13 @@ export function createHerdrDataSource(options: HostDataSourceOptions): HostSessi
         placement: live?.placement ? { ...live.placement } : null, lifecycle: 'live',
         status: live?.status ? { ...live.status } : { native: null, effective: null, message: null },
         runs: facts.runs, ledger: authorized ? facts.ledger : { ready: false }, triggers: readTriggers(cache),
-        pace: account, approvals: cache.approvals!.rows, notifications, ipc: live?.ipc ? { ...live.ipc } : null, errors, monthCost: { ...(usage.monthCost ?? UNAVAILABLE_COST) },
+        pace: account, approvals: cache.approvals!.rows, notifications, ipc: live?.ipc ? { ...live.ipc } : null, errors, monthCost: { ...(currentUsage ? usage.monthCost ?? UNAVAILABLE_COST : UNAVAILABLE_COST) },
         ...(needs ? { needs: { openDecisions: needs.openDecisions, waiting: needs.waiting,
           ...(needs.decision ? { decision: { ...needs.decision } } : {}),
           ...(authorized && facts.publication ? { status: { ...facts.publication } } : {}) } } : {}) };
       // A failed Ledger read must not roll back newer notifications on close.
       if (feed.ledger.ready) cache.lastReadyLedger = feed.ledger;
-      cache.lastSnapshot = { feed, ledgerCurrent: facts.ledgerCurrent };
+      cache.lastSnapshot = { feed, ledgerCurrent: facts.ledgerCurrent, usage };
       return feed;
     },
   };

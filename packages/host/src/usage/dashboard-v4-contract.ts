@@ -8,6 +8,8 @@ export type { DashboardClient } from "./web/client.js";
  * Public strings are redacted, never database/source/config paths, account identities,
  * lease owners/tokens or prompt bodies. Correction basis belongs only in Calibration.
  */
+/** Only this endpoint may carry a configured display name. Never a counter login. */
+export type AccountOption = Readonly<{ id: string; label: string }>;
 export type Unit = "credits" | "tokens";
 export type RangePreset = "24h" | "7d" | "30d" | "month" | "custom";
 export type RangeQuery = {
@@ -103,6 +105,7 @@ export type CalibrationData = {
 
 /** Shared byte limits for query sizing and authenticated HTTP transport. */
 export const RESPONSE_CAPS_V4: Readonly<Record<keyof DashboardApiResponsesV4, number>> = Object.freeze({
+  "/api/accounts": 16 * 1024,
   "/api/status": 8 * 1024,
   "/api/overview": 1024 * 1024,
   "/api/sessions": 512 * 1024,
@@ -111,6 +114,7 @@ export const RESPONSE_CAPS_V4: Readonly<Record<keyof DashboardApiResponsesV4, nu
 });
 /** Success bodies, plus the Session route's HTTP 404. Other failures retain ApiErrorBody. */
 export type DashboardApiResponsesV4 = {
+  "/api/accounts": ApiEnvelope<readonly AccountOption[]>;
   "/api/status": ApiEnvelope<StatusData>;
   "/api/overview": ApiEnvelope<OverviewDataV4>;
   "/api/sessions": ApiEnvelope<SessionsData>;

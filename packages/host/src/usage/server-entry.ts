@@ -5,6 +5,7 @@ import { isMainThread } from "node:worker_threads";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { openDashboardReader } from "./dashboard-reader.js";
+import { readUsagePolicy } from "./usage-policy.js";
 import { DASHBOARD_ROUTES } from "./api-routes.js";
 import type { ServerIngestOptions } from "./server-ingest.js";
 import { loadDashboardAssets, DashboardAssetsError } from "./dashboard-assets.js";
@@ -48,6 +49,7 @@ export async function bootUsageServer(options: UsageServerBootOptions, testHook:
   const ingestStatus = participant ? () => participant.snapshot() : undefined;
   const readerOptions = { instanceId: options.instanceId, now: testHook.now ?? Date.now, serverBuild,
     ingestStatus, participantActive: participant?.participantActive, calibrationMode: getCalibrationMode,
+    accountPolicy: () => readUsagePolicy(dirname(options.roots.ledgerFile)),
     monthlyBudget: () => options.calibrationConfigFile
       ? readUsageConfig(readLayer(options.calibrationConfigFile).config, {}).value.monthlyBudget : undefined };
   const openReader = () => openDashboardReader(options.roots.ledgerFile, readerOptions);

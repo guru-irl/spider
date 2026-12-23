@@ -1,0 +1,219 @@
+import { join } from "node:path";
+import { openDb } from "@spider/db-core";
+import { afterEach, expect, it } from "vitest";
+import { DASHBOARD_ROUTES } from "../api-routes.js";
+import { sourcesFor } from "../account-scope.js";
+import type { DashboardQueryContext, DashboardReader, ReaderOptions } from "../dashboard-contract.js";
+import type { AccountOption } from "../dashboard-v4-contract.js";
+import { openDashboardReader } from "../dashboard-reader.js";
+import { USAGE_MIGRATIONS } from "../migrate.js";
+import { USAGE_LEASE_SCHEMA } from "../schema.js";
+import { createDashboardFixture, dashboardBatch, dashboardCall, DASHBOARD_NOW } from "./fixtures/dashboard-ledger.js";
+
+const close: (() => void)[] = [];
+afterEach(() => { for (const done of close.splice(0).reverse()) done(); });
+const aliases = new Map([["seat-a", "Office"], ["seat-b", "Home"], ["seat-c", "Other"]]);
+function open(file: string, accountAliases: ReaderOptions["accountAliases"] = aliases) {
+  const reader = openDashboardReader(file, { instanceId: "fixture", serverBuild: "fixture", now: () => DASHBOARD_NOW,
+    calibrationMode: () => "auto", monthlyBudget: () => 250, accountAliases })!;
+  close.push(() => reader.close());
+  return reader;
+}
+function accounts(reader: DashboardReader, account?: string) {
+  return reader.snapshot(ctx => DASHBOARD_ROUTES.find(r => r.path === "/api/accounts")!.handle(ctx, new URLSearchParams()) as AccountOption[], account);
+}
+function seed() {
+  const f = createDashboardFixture(false); close.push(f.close);
+  f.ledger.apply(dashboardBatch([
+    dashboardCall("one", { sessionId: "shared", runId: "worker" }),
+    dashboardCall("two", { sessionId: "shared" }),
+    dashboardCall("three", { sessionId: "only-b" }),
+    dashboardCall("four", { sessionId: "unknown" }),
+    dashboardCall("copy", { sessionId: "copy", copied: true, responseId: "same" }),
+    dashboardCall("original", { sessionId: "only-b", responseId: "same" }),
+  ]));
+  f.db.exec(`INSERT INTO sessions(id,owner_session_id,name,name_source,name_order) VALUES
+    ('shared','owner','Shared','name',1),('owner',NULL,'Owner','name',1),('only-b',NULL,'Private','name',1);
+    INSERT INTO runs_meta(id,db_path,session_id,role,status) VALUES
+    ('worker','fixture','shared','worker','running'),('other','fixture','only-b','worker','done');
+    INSERT INTO runs_meta(id,db_path,session_id,name) VALUES('ancestor','fixture','owner','Not a selected run');
+    UPDATE runs_meta SET parent_run_id='ancestor' WHERE id='worker';
+    INSERT INTO counter_snapshots VALUES(10,' Seat-A ',2,100,98,'2026-11-01','{}'),(20,'seat-b',8,100,92,'2026-11-01','{}');
+    INSERT INTO poll_attempts(attempt_id,state,source_sequence,finished_at,sampled_at,login,reset_date) VALUES
+    ('left','ok',1,10,10,'seat-a','2026-11-01'),('right','ok',2,11,11,'seat-a','2026-11-01T00:00:00Z'),
+    ('other','ok',3,20,20,'seat-b','2026-11-01');
+    DELETE FROM history_dirty;
+    INSERT INTO account_assignments(occurrence,at,revision,kind,account,left_id,right_id)
+      SELECT occurrence,at,1,'inferred',CASE WHEN call_id IN ('one','copy') THEN 'seat-a' ELSE 'seat-b' END,'left','right'
+      FROM call_occurrences WHERE call_id!='four'`);
+  const reader = open(f.file), options = accounts(reader);
+  const id = (label: string) => options.find(row => row.label === label)!.id;
+  return { f, reader, a: id("Office"), b: id("Home"), empty: id("Other") };
+}
+function ids(ctx: DashboardQueryContext) {
+  return ctx.db.prepare(`SELECT id FROM ${sourcesFor(ctx).calls} ORDER BY id`).pluck().all();
+}
+
+it("selects canonical calls before payer, not whole sessions or copies", () => {
+  const { reader, a, b, empty } = seed();
+  expect(reader.snapshot(ids, a)).toEqual(["one"]);
+  expect(reader.snapshot(ids, b)).toEqual(["original", "three", "two"]);
+  expect(reader.snapshot(ids, "unknown")).toEqual(["four"]);
+  expect(reader.snapshot(ids, empty)).toEqual([]);
+  expect(reader.snapshot(ids)).toEqual(["four", "one", "original", "three", "two"]);
+  const observed = reader.snapshot(ctx => {
+    const source = sourcesFor(ctx);
+    const selected = source.countedUsageSql("c.ts>=? AND c.ts<?", "c.id,c.run_id,c.is_report,c.source_file", "calls_period_read");
+    return {
+      transaction: ctx.db.raw.inTransaction, sameScope: source.scope === ctx.scope,
+      frozen: Object.isFrozen(ctx.scope) && Object.isFrozen(source),
+      ids: ctx.db.prepare(`SELECT id FROM (${selected})`).all(0, DASHBOARD_NOW),
+      sessions: ctx.db.prepare(`SELECT id FROM ${source.sessions} ORDER BY id`).pluck().all(),
+      runs: ctx.db.prepare(`SELECT id,role,status FROM ${source.runs}`).all(),
+      links: ctx.db.prepare(`SELECT id,parent_run_id FROM ${source.ownerRuns} ORDER BY id`).all(),
+      readings: ctx.db.prepare(`SELECT rowid,ts FROM ${source.counters}`).all(),
+      sequence: ctx.db.prepare(`SELECT source_sequence FROM ${source.attempts} ORDER BY source_sequence`).pluck().all(),
+      keys: [...source.chargeKeys(["one", "two", "copy", "four"])],
+      counterKey: source.counterKey(" Seat-A ", "2026-11-01"), other: source.counterKey("seat-b", "2026-11-01"),
+      invalid: source.counterKey("seat-a", "2026-02-30"), sql: selected + source.counters + source.attempts,
+    };
+  }, a);
+  expect(observed).toMatchObject({
+    transaction: true, sameScope: true, frozen: true, ids: [{ id: "one" }], sessions: ["owner", "shared"],
+    runs: [{ id: "worker", role: "worker", status: "running" }],
+    links: [{ id: "ancestor", parent_run_id: null }, { id: "worker", parent_run_id: "ancestor" }],
+    readings: [{ rowid: 1, ts: 10 }], sequence: [1, 2],
+    keys: [["one", { accountId: a, resetKey: "2026-11-01" }]],
+    counterKey: { accountId: a, resetKey: "2026-11-01" }, other: undefined, invalid: undefined,
+  });
+  expect(observed.sql).not.toContain("seat-a");
+  expect(() => reader.snapshot(ctx => sourcesFor(ctx).callPredicate("not an alias"), a)).toThrow("internal");
+});
+
+it("never picks one account's balance or monthly budget to represent two accounts", () => {
+  const { reader, a, b } = seed();
+  const current = (account?: string) => reader.snapshot(ctx => ({
+    used: ctx.status().counter.creditsUsed, remaining: ctx.status().counter.remaining, budget: ctx.monthlyBudget?.(),
+  }), account);
+  expect(current()).toEqual({ used: null, remaining: null, budget: undefined });
+  expect(current(a)).toEqual({ used: 2, remaining: 98, budget: undefined });
+  expect(current(b)).toEqual({ used: 8, remaining: 92, budget: undefined });
+  expect(current("unknown")).toEqual({ used: null, remaining: null, budget: undefined });
+});
+
+it("shows the configured budget only for the bound local account", () => {
+  const f = createDashboardFixture(false); close.push(f.close);
+  f.ledger.insertCounter({ ts: DASHBOARD_NOW - 1000, creditsUsed: 7, entitlement: 120, accountLogin: "seat-a", resetDate: "2026-11-01", raw: {} });
+  const reader = openDashboardReader(f.file, { instanceId: "policy", serverBuild: "fixture", now: () => DASHBOARD_NOW,
+    calibrationMode: () => "off", monthlyBudget: () => 250, accountPolicy: () => ({ aliases, agents: [] }) })!;
+  close.push(() => reader.close());
+  const options = accounts(reader), a = options.find(o => o.label === "Office")!.id, b = options.find(o => o.label === "Home")!.id;
+  const page = (id?: string) => reader.snapshot(ctx => DASHBOARD_ROUTES.find(r => r.path === "/api/overview")!.handle(ctx, new URLSearchParams()), id);
+  expect(page(a)).toMatchObject({ pace: { budget: 250, scale: 250, used: 7 } });
+  expect(page()).toMatchObject({ pace: { budget: null, allowance: 120 } });
+  expect(page(b)).toMatchObject({ pace: { budget: null, allowance: null } });
+  expect(page("unknown")).toMatchObject({ pace: { budget: null } });
+  f.db.exec("UPDATE counter_snapshots SET account_login='seat-b'");
+  expect(page(b)).toMatchObject({ pace: { budget: null, scale: 120 } });
+});
+
+it("keeps account paging revisions through lease renewals but invalidates them before evidence replay", () => {
+  const { f, reader, a } = seed();
+  const lease = f.ledger.leases.acquire("ingest", "fixture", DASHBOARD_NOW, 120000)!;
+  const revisions = () => [a, "unknown"].map(id => reader.snapshot(ctx => ctx.revision, id));
+  const before = revisions();
+  expect(lease.renew(DASHBOARD_NOW + 40000)).toBe(true);
+  expect(revisions()).toEqual(before);
+  f.db.exec("INSERT INTO history_dirty(lo,hi) VALUES(0,8640000000000000)");
+  expect(revisions()).not.toEqual(before);
+  const invalidated = revisions();
+  expect(lease.renew(DASHBOARD_NOW + 80000)).toBe(true);
+  expect(revisions()).toEqual(invalidated);
+  lease.release();
+});
+
+it("uses one active balance after another account's reset expires", () => {
+  const f = createDashboardFixture(false); close.push(f.close);
+  const previous = { ts: Date.UTC(2026, 8, 30), creditsUsed: 900, accountLogin: "seat-b", resetDate: "2026-10-01", raw: {} };
+  f.ledger.insertCounter(previous);
+  f.ledger.insertCounter({ ...previous, accountLogin: undefined, ts: DASHBOARD_NOW - 2000, resetDate: "2026-11-01" });
+  f.ledger.insertCounter({ ts: DASHBOARD_NOW - 1000, creditsUsed: 7, entitlement: 120, accountLogin: "seat-a", resetDate: "2026-11-01", raw: {} });
+  const reader = open(f.file);
+  const overview = () => reader.snapshot(ctx => DASHBOARD_ROUTES.find(r => r.path === "/api/overview")!.handle(ctx, new URLSearchParams()));
+  expect(overview()).toMatchObject({ pace: { used: 7, allowance: 120, budget: null } });
+  expect(reader.snapshot(ctx => ctx.status().counter.creditsUsed)).toBe(7);
+  f.ledger.insertCounter({ ...previous, ts: DASHBOARD_NOW, resetDate: "2026-11-01" });
+  expect(reader.snapshot(ctx => ctx.status().counter.creditsUsed)).toBeNull();
+});
+
+it("keeps scope, revision and readings together across a concurrent history change", () => {
+  const { f, reader, a, b, empty } = seed();
+  const revisions = [a, b, "unknown", undefined].map(account => reader.snapshot(ctx => ctx.revision, account));
+  expect(new Set(revisions).size).toBe(4);
+  expect(revisions.join()).not.toContain(a);
+  expect([a, b, "unknown", empty, undefined].map(account => reader.snapshot(ctx => ctx.status().counter.ts, account))).toEqual([10, 20, null, null, null]);
+  expect(reader.snapshot(ctx => {
+    f.db.exec("INSERT INTO history_dirty(lo,hi) VALUES(0,8640000000000000)");
+    return { ids: ids(ctx), changed: Reflect.set(ctx, "scope", { kind: "all" }),
+      factor: ctx.calibration.current("auto").factor, budget: ctx.monthlyBudget?.() };
+  }, a)).toEqual({ ids: ["one"], changed: false, factor: null, budget: undefined });
+  expect(reader.snapshot(ids, a)).toEqual([]);
+  expect(reader.snapshot(ctx => ctx.revision, a)).not.toBe(revisions[0]);
+  expect(reader.snapshot(ids, "unknown")).toEqual(reader.snapshot(ids));
+});
+
+it("does not expose counter logins and keeps configured options stable across order and reader changes", () => {
+  const { f, reader, a } = seed();
+  f.db.prepare("INSERT INTO counter_snapshots VALUES(30,?,3,100,97,NULL,'{}')").run("https://private.invalid/path");
+  const options = accounts(reader);
+  expect(accounts(reader, a)).toEqual(options);
+  expect(accounts(open(f.file, new Map([...aliases].reverse())))).toEqual(options);
+  expect(JSON.stringify(options)).not.toMatch(/seat-|private|https/);
+  for (const option of options) expect(Object.keys(option).sort()).toEqual(["id", "label"]);
+  for (const bad of ["", "all", "seat-a", "https://private.invalid/path", "0".repeat(64)]) {
+    expect(() => reader.snapshot(() => true, bad)).toThrow("invalid-query");
+  }
+  f.db.exec("UPDATE usage_source SET generation='new'");
+  expect(accounts(reader).map(option => option.id)).not.toContain(a);
+  expect(() => reader.snapshot(() => true, a)).toThrow("invalid-query");
+});
+
+it("keeps the picker bounded and stable even when the alias map is larger than the cap", () => {
+  const f = createDashboardFixture(false); close.push(f.close);
+  const many = Array.from({ length: 70 }, (_, i) => [`seat-${i}`, '"'.repeat(96)] as const);
+  const options = accounts(open(f.file, new Map(many)));
+  expect(options).toHaveLength(64);
+  expect(Buffer.byteLength(JSON.stringify(options))).toBeLessThan(16 * 1024 - 512);
+  expect(accounts(open(f.file, new Map(many.reverse())))).toEqual(options);
+});
+
+it("can still select inferred charges without counters and refuses conflicting reset evidence", () => {
+  const { f, reader, a } = seed();
+  f.db.exec(`DELETE FROM counter_snapshots;
+    UPDATE poll_attempts SET reset_date='2026-12-01' WHERE attempt_id='right';
+    DELETE FROM history_dirty`);
+  const withoutAliases = open(f.file, new Map());
+  expect(accounts(withoutAliases).map(row => row.id)).toContain(a);
+  expect(withoutAliases.snapshot(ids, a)).toEqual(["one"]);
+  expect(reader.snapshot(ctx => ctx.status().counter.ts, a)).toBeNull();
+  expect(reader.snapshot(ctx => sourcesFor(ctx).chargeKeys(["one"]).size, a)).toBe(0);
+});
+
+it("treats legacy calls as unattributed without upgrading the file or claiming a counter", () => {
+  const f = createDashboardFixture(false); close.push(f.close);
+  const file = join(f.root, "legacy.db"), db = openDb(file); close.push(() => db.close());
+  for (const migration of USAGE_MIGRATIONS.filter(m => m.version <= 7)) { db.exec(migration.sql); migration.apply?.(db.raw); }
+  db.exec(USAGE_LEASE_SCHEMA);
+  db.pragma("user_version=7");
+  f.ledger.apply(dashboardBatch([dashboardCall("old")]));
+  const row = f.db.prepare("SELECT * FROM calls").get() as Record<string, unknown>;
+  const columns = (db.prepare("PRAGMA table_info(calls)").all() as { name: string }[]).map(column => column.name);
+  db.prepare(`INSERT INTO calls VALUES (${columns.map(() => "?").join(",")})`).run(...columns.map(name => row[name]));
+  db.exec("INSERT INTO counter_snapshots VALUES (1,'seat-a',1,100,99,NULL,'{}')");
+  const reader = open(file);
+  expect(reader.snapshot(ids, "unknown")).toEqual(["old"]);
+  expect(reader.snapshot(ctx => ctx.status().counter.ts, "unknown")).toBeNull();
+  expect(reader.snapshot(ctx => ctx.status().counter.ts)).toBe(1);
+  expect(accounts(reader)).toEqual([]);
+  expect(db.pragma("user_version")).toBe(7);
+});

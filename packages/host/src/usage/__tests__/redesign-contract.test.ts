@@ -74,7 +74,7 @@ function sessions(data: SessionsData): void {
 
 // These tests pin DTO fields and fixture-exercised nullability, private output and shared fixture state.
 describe("usage dashboard v4 contract", () => {
-  it("five routes have complete finite fixture DTOs", () => {
+  it("six routes have complete finite fixture DTOs", () => {
     const status = statusFixture() satisfies StatusData;
     const overview = overviewFixture() satisfies OverviewDataV4;
     const list = sessionsFixture() satisfies SessionsData;
@@ -134,6 +134,7 @@ describe("usage dashboard v4 contract", () => {
     for (const rate of calibration.rates) keys(rate, "model tier abovePromptTokens input cacheRead cacheWrite output sourceDate");
     for (const error of calibration.errors) keys(error, "pathLabel code count lastCheckedAt");
     const responses = {
+      "/api/accounts": envelope([{ id: "opaque", label: "Office" }]),
       "/api/status": envelope(status), "/api/overview": envelope(overview),
       "/api/sessions": envelope(list), "/api/session/<id>": envelope(session),
       "/api/calibration": envelope(calibration),
@@ -145,7 +146,7 @@ describe("usage dashboard v4 contract", () => {
     }
     expect(Object.isFrozen(RESPONSE_CAPS_V4)).toBe(true);
     expect(RESPONSE_CAPS_V4).toEqual({
-      "/api/status": 8192, "/api/overview": 1048576, "/api/sessions": 524288,
+      "/api/accounts": 16384, "/api/status": 8192, "/api/overview": 1048576, "/api/sessions": 524288,
       "/api/session/<id>": 2097152, "/api/calibration": 1048576,
     });
   });
@@ -200,6 +201,9 @@ describe("usage dashboard v4 contract", () => {
     for (const state of cases) {
       safeFinite(state);
       expect(Object.keys(state.responses)).toContain("/api/status");
+      expect(state.responses["/api/accounts"]).toMatchObject({
+        status: 200, body: { data: [{ label: "Work" }, { label: "Personal" }] },
+      });
       for (const response of Object.values(state.responses)) {
         expect(response.status === 200 ? "data" in response.body : "error" in response.body).toBe(true);
       }

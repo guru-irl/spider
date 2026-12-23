@@ -1,3 +1,8 @@
+import type { AccountScope, DashboardSources } from "./account-scope.js";
+import type { DashboardFit } from "./account-fit.js";
+import type { UsagePolicy } from "./usage-policy.js";
+import type { AccountOption } from "./dashboard-v4-contract.js";
+export type { AccountScope, DashboardSources } from "./account-scope.js";
 import type { Db } from "@spider/db-core";
 import type { UsageRoots } from "./discovery.js";
 import type { RateVersion } from "./types.js";
@@ -76,6 +81,15 @@ export type DashboardStatus = {
 };
 export type SourceErrorRow = { sourceLabel: string; projectLabel: string; code: string; count: number; lastCheckedAt: number };
 export type DashboardQueryContext = {
+  /** The reader always supplies these. Older query fixtures without either mean All. */
+  readonly scope?: AccountScope;
+  readonly sources?: DashboardSources;
+  readonly accountOptions?: () => readonly AccountOption[];
+  /** Undefined on a local-only read, null if the enrolled collectors lack a common watermark. */
+  readonly collectionThrough?: number | null;
+  readonly legacyTerminal?: boolean;
+  readonly chargeFactor?: DashboardFit["chargeFactor"];
+  readonly accountIntervals?: DashboardFit["intervals"];
   db: Db; instanceId: string; revision: string; now: () => number;
   rates: readonly RateVersion[]; status: () => DashboardStatus;
   calibration: CalibrationService; calibrationMode: "auto" | "off";
@@ -89,10 +103,13 @@ export type DashboardRoute = { path: string; handle(ctx: DashboardQueryContext, 
 };
 export interface DashboardReader {
   revision(): string;
-  snapshot<T>(read: (ctx: DashboardQueryContext) => T): T;
+  snapshot<T>(read: (ctx: DashboardQueryContext) => T, account?: string): T;
   close(): void;
 }
 export type ReaderOptions = {
+  /** Private local login to explicit picker label. Never included in wire DTOs. */
+  accountAliases?: ReadonlyMap<string, string>;
+  accountPolicy?(): Pick<UsagePolicy, "agents" | "aliases">;
   instanceId: string; now: () => number; serverBuild: string; rates?: readonly RateVersion[];
   ingestStatus?: () => DashboardIngestState; calibrationMode: () => "auto" | "off";
   monthlyBudget?(): number | undefined;

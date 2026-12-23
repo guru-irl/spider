@@ -47,6 +47,48 @@ it('reports the original sample time to pending and late subscribers', async () 
   reply(f.worker, 1, panelValue(at + 30000));
   expect(await next).toMatchObject({ sampledAt: at + 30000 });
 });
+it('requests a fresh panel immediately on each account switch, including the return', async () => {
+  vi.setSystemTime(Date.UTC(2026, 10, 15, 12));
+  const f = await panelFixture(), at = Date.now();
+  const publish = (terminalEpoch: number, budgetBound: boolean) => f.worker.emit('message', {
+    ...snapshot, counter: { ...snapshot.counter, terminalEpoch, budgetBound },
+  });
+  const value = (terminalEpoch: number, used: number, budget: number | undefined) => ({
+    ...panelValue(at), terminalEpoch, monthCost: { credits: used, label: String(used) },
+    pace: computePace({ now: at, snapshots: [{ ts: at, creditsUsed: used, accountLogin: 'fixture.invalid', resetDate: '2026-12-01', raw: {} }], budget, correctedMonth: null, correctedWindow: null }),
+  });
+  publish(1, true);
+  const initial = f.runtime.readPanel(at, 'human', 5000);
+  reply(f.worker, 0, value(1, 20, 5000));
+  expect(await initial).toMatchObject({ monthCost: { credits: 20 }, pace: { used: 20, budget: 5000 } });
+  publish(2, false);
+  const next = f.runtime.readPanel(at, 'human', 5000);
+  expect(panelCommands(f.worker)).toHaveLength(2);
+  reply(f.worker, 1, value(2, 60, undefined));
+  expect(await next).toMatchObject({ monthCost: { credits: 60 }, pace: { used: 60, budget: null } });
+  publish(3, false);
+  const returned = f.runtime.readPanel(at, 'human', 5000);
+  expect(panelCommands(f.worker)).toHaveLength(3);
+  reply(f.worker, 2, value(3, 25, undefined));
+  expect(await returned).toMatchObject({ monthCost: { credits: 25 }, pace: { used: 25, budget: null } });
+});
+
+it('does not join a pending panel from a previous binding or deliver its late reply', async () => {
+  const f = await panelFixture(), at = Date.now();
+  const publish = (terminalEpoch: number) => f.worker.emit('message', {
+    ...snapshot, counter: { ...snapshot.counter, terminalEpoch, budgetBound: true },
+  });
+  publish(1);
+  const old = f.runtime.readPanel(at, 'human');
+  publish(2);
+  const fresh = f.runtime.readPanel(at, 'human');
+  expect(panelCommands(f.worker)).toHaveLength(2);
+  reply(f.worker, 0, { ...panelValue(at), terminalEpoch: 1 } as PanelUsage);
+  reply(f.worker, 1, { ...panelValue(at), terminalEpoch: 2, monthCost: { credits: 60, label: '60' } } as PanelUsage);
+  expect(await old).toBeNull();
+  expect(await fresh).toMatchObject({ monthCost: { credits: 60 } });
+});
+
 it('shares pending and completed panel work without sharing mutable results', async () => {
   const f = await panelFixture(), at = Date.now();
   const first = f.runtime.readPanel(at, 'human'), second = f.runtime.readPanel(at + 1, 'human');

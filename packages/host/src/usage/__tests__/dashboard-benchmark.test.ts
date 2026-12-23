@@ -18,7 +18,7 @@ afterEach(() => { for (const close of closers.splice(0).reverse()) close(); });
 
 test("Node imports the real routes from built dist without esbuild", () => {
   const run = spawnSync(process.execPath, ["--input-type=module", "-e", `import { loadBenchmarkModules } from './scripts/usage-dashboard-benchmark.mjs'; const m = await loadBenchmarkModules(process.cwd()); console.log(m.DASHBOARD_ROUTES.length);`], { encoding: "utf8", env: process.env });
-  expect(run.status, run.stderr).toBe(0); expect(run.stdout.trim()).toBe("5");
+  expect(run.status, run.stderr).toBe(0); expect(run.stdout.trim()).toBe("6");
 });
 
 test("benchmark rejects output outside checkout scratch, including symlink escapes", () => {

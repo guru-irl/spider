@@ -174,6 +174,25 @@ function fixture(second?: "online" | "offline") {
 
 const smallPages = { limits: { replyBytes: 550, chunkBytes: 100, manifestBytes: 100 } };
 
+it("continues to another peer when saving a reply meets a database write lock", async () => {
+  const f = fixture("online");
+  let locked = false;
+  onTestFinished(() => { if (locked) f.db.exec("ROLLBACK"); });
+  await f.pull(f.config, { ...f.transport, async exec(...args) {
+    const bytes = await f.transport.exec(...args);
+    if (args[0].machineId === boxId) { f.db.exec("BEGIN IMMEDIATE"); locked = true; }
+    return bytes;
+  } }, peer => {
+    if (peer.machineId === otherId && locked) { f.db.exec("ROLLBACK"); locked = false; }
+    return true;
+  });
+  expect(f.calls).toEqual([boxId, otherId]);
+  expect(f.sessions()).toEqual([]);
+  expect(importedUsageFacts(f.db, [f.otherAgent], "session")).toHaveLength(1);
+  await f.cycle();
+  expect(f.sessions()).toHaveLength(1);
+});
+
 it("pulls each peer before continuing either snapshot and publishes both in one serial cycle", async () => {
   const f = fixture("online");
   f.box.config(smallPages);

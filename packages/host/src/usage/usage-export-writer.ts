@@ -45,13 +45,25 @@ export function maintainUsageExport(db: Db, limit: number, guard: () => boolean 
           AND NOT EXISTS (SELECT 1 FROM import_state WHERE offset<size OR parse_errors>0 OR source_error_code IS NOT NULL)
           AND NOT EXISTS (SELECT 1 FROM runs_meta r INDEXED BY runs_meta_nonterminal WHERE r.ended_at IS NULL
             AND EXISTS (SELECT 1 FROM calls c WHERE c.run_id=r.id AND c.is_report=0))
-          AND NOT EXISTS (SELECT 1 FROM pending_reports) AND NOT EXISTS (SELECT 1 FROM incomplete_reports))`)
+          AND NOT EXISTS (SELECT 1 FROM pending_reports) AND NOT EXISTS (SELECT 1 FROM incomplete_reports)
+          AND NOT EXISTS (SELECT 1 FROM usage_export_invalid))`)
           .run(collection.at, Number(collection.complete));
       }
       const insert = db.prepare("INSERT INTO usage_export_versions(generation,revision,kind,key,fact) VALUES (?,?,?,?,?)");
       let revision = db.prepare("SELECT coalesce(max(revision),0) FROM usage_export_versions WHERE generation=?").pluck().get(state.generation) as number;
       function append(row: CaptureRow) {
-        const change = normalizeUsage(row, state!, ++revision);
+        let change;
+        try {
+          change = normalizeUsage(row, state!, ++revision);
+          db.prepare("DELETE FROM usage_export_invalid WHERE kind=? AND identity=?").run(row.kind, row.identity);
+        } catch (error) {
+          // Only a contract validation failure is an invalid row. SQL and
+          // programming errors still abort the transaction.
+          if (!(error instanceof Error) || error.message !== "Invalid local usage evidence") throw error;
+          change = normalizeUsage({ ...row, data: null }, state!, revision);
+          db.prepare("INSERT OR IGNORE INTO usage_export_invalid VALUES (?,?)").run(row.kind, row.identity);
+          db.prepare("UPDATE usage_export_health SET complete=0 WHERE complete=1").run();
+        }
         insert.run(state!.generation, revision, change.kind, change.key, change.fact === null ? null : JSON.stringify(change.fact));
       }
       const pending = db.prepare("SELECT 1 FROM usage_export_queue WHERE kind=? AND identity=? LIMIT 1");

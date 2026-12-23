@@ -60,16 +60,22 @@ export function exportUsage(root: string, input: unknown, explicitRoot: boolean)
 }
 
 function withImport<T>(root: string, machineId: string, source: string, work: (db: Db) => T): T | undefined {
-  const file = usageFile(root);
-  if (!file) return;
-  const snapshot = openDbReadOnly(file, { busyTimeoutMs: 0 });
-  if (!snapshot) return;
-  try { if (!ready(snapshot, machineId, "hub")) return; } finally { snapshot.close(); }
-  const db = openDb(file, { fileMustExist: true, busyTimeoutMs: 0, checkpointOnClose: false });
   try {
-    if (ready(db, machineId, "hub") && db.prepare("SELECT collector FROM usage_source WHERE id=1").pluck().get() !== source)
-      return work(db);
-  } finally { db.close(); }
+    const file = usageFile(root);
+    if (!file) return;
+    const snapshot = openDbReadOnly(file, { busyTimeoutMs: 250 });
+    if (!snapshot) return;
+    try { if (!ready(snapshot, machineId, "hub")) return; } finally { snapshot.close(); }
+    const db = openDb(file, { fileMustExist: true, busyTimeoutMs: 250, checkpointOnClose: false });
+    try {
+      if (ready(db, machineId, "hub") && db.prepare("SELECT collector FROM usage_source WHERE id=1").pluck().get() !== source)
+        return work(db);
+    } finally { db.close(); }
+  } catch (error) {
+    const code = (error as { code?: unknown } | null)?.code;
+    if (typeof code !== "string" || !code.startsWith("SQLITE_BUSY")) throw error;
+    return;
+  }
 }
 
 // Leave room for several slow peers in a default control window. Resolve and

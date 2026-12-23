@@ -63,6 +63,7 @@ CREATE TABLE usage_export_state(
 );
 INSERT INTO usage_export_state(id,collector,generation) SELECT id,collector,generation FROM usage_source;
 CREATE TABLE usage_export_queue(seq INTEGER PRIMARY KEY,kind TEXT NOT NULL,identity TEXT NOT NULL,data TEXT);
+CREATE TABLE usage_export_invalid(kind TEXT NOT NULL,identity TEXT NOT NULL,PRIMARY KEY(kind,identity)) WITHOUT ROWID;
 CREATE INDEX export_pending ON usage_export_queue(kind,identity);
 CREATE TABLE usage_export_versions(
   generation TEXT NOT NULL, revision INTEGER NOT NULL, kind TEXT NOT NULL, key TEXT NOT NULL, fact TEXT,

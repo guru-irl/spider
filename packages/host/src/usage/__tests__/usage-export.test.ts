@@ -69,6 +69,23 @@ function replay(changes: UsageChange[]) {
   return result;
 }
 
+it("omits an invalid call without blocking later calls and restores coverage after repair", () => {
+  const db = fixture();
+  db.exec(`DELETE FROM incomplete_reports; INSERT INTO ledger_metadata VALUES ('backfill-state','complete');
+    UPDATE calls SET input=1.5 WHERE ts=20`);
+  for (let i = 0; i < 100; i++) if (maintainUsageExport(db, 3, () => true, { at: 100, complete: true })) break;
+  const firstPage = success(read(db));
+  expect(firstPage.changes.filter(c => c.kind === "call").map(c => c.fact?.ts).sort()).toEqual([10, 30, 40]);
+  expect(firstPage.changes.find(c => c.kind === "source")?.fact).toMatchObject({ completeCoverage: false });
+  db.exec("UPDATE calls SET input=2 WHERE ts=20");
+  for (let i = 0; i < 100; i++) if (maintainUsageExport(db, 3, () => true, { at: 101, complete: true })) break;
+  // The next health pass can now confirm that all retained facts are valid.
+  for (let i = 0; i < 100; i++) if (maintainUsageExport(db, 3, () => true, { at: 102, complete: true })) break;
+  const repaired = success(read(db));
+  expect(repaired.changes.filter(c => c.kind === "call").map(c => c.fact?.ts).sort()).toEqual([10, 20, 30, 40]);
+  expect(repaired.changes.find(c => c.kind === "source")?.fact).toMatchObject({ completeCoverage: true });
+});
+
 it("seeds v7 candidates in bounded writer passes and exposes no partial cut", () => {
   const db = fixture();
   expect(read(db)).toEqual({ ok: false, version: 1, error: "not-ready" });

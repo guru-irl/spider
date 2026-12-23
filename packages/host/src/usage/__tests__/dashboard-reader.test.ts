@@ -4,6 +4,7 @@ import * as dbCore from "@spider/db-core";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { openDb } from "@spider/db-core";
+import { upgradeUsage } from "../migrate.js";
 import type { DashboardQueryContext } from "../dashboard-contract.js";
 import { createDashboardFixture, dashboardBatch, dashboardCall, DASHBOARD_NOW } from "./fixtures/dashboard-ledger.js";
 
@@ -128,7 +129,6 @@ it("status becomes available after an explicit offline migration", async () => {
   const { openDashboardReader } = await import("../dashboard-reader.js");
   const options = { instanceId: "fixture", now: () => DASHBOARD_NOW, calibrationMode: () => "auto" as const, serverBuild: "fixture" };
   expect(() => openDashboardReader(file, options)).toThrow("upgrade-required");
-  const { upgradeUsage } = await import("../migrate.js");
   expect(upgradeUsage(file)).toMatchObject({ status: "upgraded", from: 1, to: USAGE_SCHEMA_VERSION });
   const reader = openDashboardReader(file, options)!;
   readers.push(reader);

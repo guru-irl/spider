@@ -3149,36 +3149,12 @@ ${link ? '  intercom({ action: "list", to: "machine" })     → List sessions on
                     id: target.from.address?.sessionId ?? target.from.id },
                   ...(target.message.linkAsk ? { replyPeer: { remote: true } } : {}), ...route } };
             }
-            let replySource: { sessionId: string; epoch: number } | undefined;
-            if (v0 && target.from.remote) {
-              const ownSessionId = currentSessionId;
-              const sessions = await connectedClient.listSessions();
-              const from = sessions.find((session): session is LocalSessionInfo => !session.remote && session.id === connectedClient.sessionId && session.address?.sessionId === ownSessionId);
-              if (!ownSessionId || !from || from.v0HomeEpoch === undefined || v0.homeEpoch(ownSessionId) !== from.v0HomeEpoch ||
-                  !getLiveContext(ctx, generation) || client !== connectedClient || !connectedClient.isConnected()) {
-                return { content: [{ type: "text", text: V0_REFUSAL_TEXT.changed }], details: { error: true, code: "changed" } };
-              }
-              replySource = { sessionId: ownSessionId, epoch: from.v0HomeEpoch };
-            } else await resolveSessionTarget(connectedClient, target.from.id);
-            let result: Awaited<ReturnType<IntercomClient["send"]>>;
-            try {
-              result = await connectedClient.send(target.from.id, {
-                text: message,
-                ...(replySource && attachments?.length === 0 ? {} : { attachments }),
-                replyTo: target.message.id,
-              });
-            } catch (error) {
-              if (!replySource) throw error;
-              return {
-                content: [{ type: "text", text: "The reply may have arrived. Check with the asker before replying again." }],
-                details: { error: true, delivered: false, delivery: "unknown", outcomeKnown: false, retryable: false, replyTo: target.message.id },
-              };
-            }
-            if (replySource && (!getLiveContext(ctx, generation) || client !== connectedClient || !connectedClient.isConnected() ||
-                v0?.homeEpoch(replySource.sessionId) !== replySource.epoch)) {
-              return { content: [{ type: "text", text: `Delivery could not be confirmed (ID ${result.id}). Check the recipient before sending again.` }],
-                details: { error: true, delivered: false, delivery: "unknown", messageId: result.id, outcomeKnown: false, retryable: false } };
-            }
+            await resolveSessionTarget(connectedClient, target.from.id);
+            const result = await connectedClient.send(target.from.id, {
+              text: message,
+              attachments,
+              replyTo: target.message.id,
+            });
             const replyPeer = target.from.remote ? { remote: true } : { remote: false, accent: target.from.accent };
             if (!result.delivered) {
               const errorText = result.reason ?? "Session may not exist or has disconnected.";
@@ -3194,20 +3170,14 @@ ${link ? '  intercom({ action: "list", to: "machine" })     → List sessions on
               };
             }
             dismissIncomingAsk(target.message.id);
-            let transcriptWarning = "";
-            try {
-              pi.appendEntry("intercom_sent", {
-                to: target.from.name || target.from.id,
-                message: { text: message, attachments, replyTo: target.message.id },
-                messageId: result.id,
-                timestamp: Date.now(),
-              });
-            } catch (error) {
-              if (!replySource) throw error;
-              transcriptWarning = V0_TRANSCRIPT_SAVE_FAILURE;
-            }
+            pi.appendEntry("intercom_sent", {
+              to: target.from.name || target.from.id,
+              message: { text: message, attachments, replyTo: target.message.id },
+              messageId: result.id,
+              timestamp: Date.now(),
+            });
             return {
-              content: [{ type: "text", text: `Reply sent to ${stripIntercomInvisibleCharacters(target.from.name || target.from.id)}${transcriptWarning}` }],
+              content: [{ type: "text", text: `Reply sent to ${stripIntercomInvisibleCharacters(target.from.name || target.from.id)}` }],
               details: { ...deliveryDetails(result), replyTo: target.message.id, replyPeer,
                 target: resolvedToolTarget(target.from.id, result) ?? {
                   machine: target.from.remote ? target.from.machineAlias : null,

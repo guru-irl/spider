@@ -10,6 +10,7 @@ describe("memory credential admission", () => {
   const keyLikePattern = ["s", "k", "-"].join("") + "[A-Za-z0-9_-]{20,}|other)";
   const keyLikeName = ["g", "hp_"].join("") + "A".repeat(24);
   const envName = ["DATA", "BASE", "_URL"].join("");
+  const githubName = ["GIT", "HUB", "_TO", "KEN"].join("");
 
   it.each([
     ["next-line value", `${password}:\n  ${literal}`, password],
@@ -41,7 +42,6 @@ describe("memory credential admission", () => {
     ["environment reference with a nullish fallback", `const ${token} = process.env.NAME ?? "${literal}";`, token],
     ["environment reference with a joined literal", `const ${token} = process.env.NAME + "${literal}";`, token],
     ["marker with an or fallback", `${token}=${marker("token_assignment")} || "${literal}"`, token],
-    ["bare environment name", `The ${envName} is configured elsewhere.`, "database"],
   ])("rejects %s without exposing its value", (_label, content, kind) => {
     const result = memoryFieldsThreat([content]);
     expect(result).not.toBeNull();
@@ -55,7 +55,6 @@ describe("memory credential admission", () => {
     ["command", `${password}=${"$(command)"}`],
     ["command with arguments", `${password}=${"$(command --argument)"}`],
     ["environment reference", `${password}=process.env.NAME`],
-    ["key-shaped variable", `${token}=$${keyLikeName}`],
     ["known environment variable", `${password}=$${envName}`],
     ["known environment property", `${password}=process.env.${envName}`],
     ["redaction marker", `${password}=${marker("assignment")}`],
@@ -79,6 +78,125 @@ describe("memory credential admission", () => {
   ])("accepts %s", (_label, content) => {
     expect(memoryFieldsThreat([content])).toBeNull();
   });
+
+  // Nothing else catches a key without its own prefix, so its variable name alone is refused.
+  it.each([
+    ["name", (name: string) => `Use \`${name}\` here`],
+    ["same line", (name: string) => `${name} ${literal}`],
+    ["next line", (name: string) => `${name}\n${literal}`],
+    ["prose", (name: string) => `${name} is ${literal}`],
+    ["arrow", (name: string) => `${name} -> ${literal}`],
+    ["table", (name: string) => `| ${name} | ${literal} |`],
+    ["Markdown", (name: string) => `\`${name}\` \`${literal}\``],
+    ["command", (name: string) => `docker run -e ${name} ${literal}`],
+  ])("refuses a known variable name with a value beside it: %s", (_label, write) => {
+    for (const name of [githubName, envName, ["AWS", "_SEC", "RET_ACCESS", "_KEY"].join("")]) expect(memoryFieldsThreat([write(name)])).toContain("Blocked");
+  });
+
+  it("refuses a known key written like a variable", () => {
+    for (const text of [`Use \`$${keyLikeName}\` here`, `Use $${keyLikeName}.`, `Use $${keyLikeName} here`, `Use process.env.${keyLikeName}.`, `${token}=$${keyLikeName}`])
+      expect(memoryFieldsThreat([text])).toContain("Blocked");
+  });
+
+  it.each([
+    ["Markdown reference", `Use \`$${githubName}\` here`],
+    ["sentence ending", `Use $${githubName}.`],
+    ["pass counts", "pass: 12, fail: 0"],
+    ["a test count", "tests pass: 68"],
+    ["a sign-in method", "auth: oauth"],
+  ])("accepts %s without accepting an assigned value", (_label, content) => {
+    expect(memoryCredentialsThreat([content])).toBeNull();
+    expect(memoryCredentialsThreat([`${githubName}=${literal}`])).not.toBeNull();
+  });
+
+  it.each([
+    ["npm", ["npm", "_", "A".repeat(24)].join("")],
+    ["GitLab", ["gl", "pat-", "B".repeat(24)].join("")],
+    ["JWT", ["ey", "Jabc", ".", "def", ".", "ghi"].join("")],
+    ["URL password", ["https", "://", "user", ":", "some", "Value", "@example.invalid"].join("")],
+  ])("rejects %s inside angle brackets", (_label, value) => {
+    expect(memoryCredentialsThreat([`Use <${value}> here`])).not.toBeNull();
+  });
+
+  it("inspects long bracket sequences while preserving placeholders", () => {
+    const value = ["npm", "_", "A".repeat(24)].join("");
+    const content = "<".repeat(100_000) + ` <${value}> ` + "<".repeat(100_000);
+    const start = performance.now();
+    expect(memoryCredentialsThreat([content])).not.toBeNull();
+    expect(memoryCredentialsThreat([`Use <your-${token}> or <API_KEY>`])).toBeNull();
+    expect(performance.now() - start).toBeLessThan(5_000);
+  }, 10_000);
+
+  it.each([
+    ["assignment", `auth=$(cmd auth=${literal})`],
+    ["nested assignment", `auth=$(cmd $(inner auth=${literal}))`],
+    ["nested assignment values", `auth=$(cmd auth=$(inner auth=${literal}))`],
+    ["quoted substitution", `auth="$(cmd auth=${literal})"`],
+    ["flag in flag substitution", `--auth=$(cmd --auth=${literal})`],
+    ["nested flag", `--auth=$(cmd $(inner --auth=${literal}))`],
+    ["nested flag values", `--auth=$(cmd --auth=$(inner --auth=${literal}))`],
+  ])("rejects %s inside a command reference", (_label, content) => {
+    expect(memoryCredentialsThreat([content])).not.toBeNull();
+  });
+
+  it.each([
+    ["password", `${password}=${["12", "3"].join("")}`],
+    ["pin", `${["p", "in"].join("")}: ${["12", "3"].join("")}`],
+    ["pin flag", `--${["p", "in"].join("")}=${["12", "3"].join("")}`],
+    ["quoted pin", `user_${["p", "in"].join("")}="${["12", "3"].join("")}"`],
+    ["secret token", `${secret}_${token}s=${["12", "3"].join("")}`],
+    ["password per pass", `${password}PerPass=${["12", "3"].join("")}`],
+    ["auth per pass", `auth_per_pass=${["12", "3"].join("")}`],
+    ["pin per pass", `${["p", "in"].join("")}_per_pass=${["12", "3"].join("")}`],
+    ["pwd token count", `pwd_${token}s=${["12", "3"].join("")}`],
+    ["secret", `${secret}: ${["12", "3"].join("")}`],
+    ["auth", `auth: ${["12", "3"].join("")}`],
+    ["single token", `${token}: ${["12", "3"].join("")}`],
+    ["single pass word", `pass: ${["can", "dle"].join("")}`],
+    ["single auth word", `auth: ${["can", "dle"].join("")}`],
+  ])("rejects %s without exempting ordinary prose and counts", (_label, content) => {
+    expect(memoryCredentialsThreat([content])).not.toBeNull();
+    expect(memoryCredentialsThreat([`The reply used ${token}s: ${["12", "3"].join("")} in total`])).toBeNull();
+    expect(memoryCredentialsThreat(["All tests pass: see the log"])).toBeNull();
+  });
+
+  it.each([
+    ["token reservation", `reserve${token[0]!.toUpperCase() + token.slice(1)}s: ${["12", "3"].join("")}`],
+    ["tokens before", `${token}sBefore: ${["12", "3"].join("")}`],
+    ["token rate", `${token}sPerSecond: ${["1", "2"].join("")}`],
+    ["token total", `${token}s.total = ${["0", "1"].join("")};`],
+    ["tokens saved", `est${token[0]!.toUpperCase() + token.slice(1)}sSaved: ${["1", "2"].join("")}`],
+    ["per-pass count", `BYTES_PER_PASS: ${["1", "2"].join("")}`],
+    ["camel-case per-pass count", `responseMetadataBytesPerPass: ${["1", "2"].join("")}`],
+    ["pass timestamp", `nextPassAt = ${["0", "1"].join("")};`],
+    ["version pin", `box-pi-pin:${["2", ".", "3", ".", "4"].join("")}`],
+    ["pass counter", `for (let pass = ${["0", "1"].join("")}; pass < 3; pass++)`],
+  ])("accepts %s but not a numeric password", (_label, content) => {
+    expect(memoryCredentialsThreat([content])).toBeNull();
+    expect(memoryCredentialsThreat([`${password}=${["12", "3"].join("")}`])).not.toBeNull();
+  });
+
+  it("accepts pin identifiers while refusing numeric PINs", () => {
+    expect(memoryCredentialsThreat(["pin: ReleasePin; identity: CoreIdentity"])).toBeNull();
+    expect(memoryCredentialsThreat([`pin: ${["12", "3"].join("")}`])).not.toBeNull();
+  });
+
+  it("inspects deeply nested command values promptly", () => {
+    const depth = 1_000;
+    const start = performance.now();
+    const prefix = "auth=$(cmd ".repeat(depth);
+    expect(memoryCredentialsThreat([prefix + `auth=${literal}` + ")".repeat(depth)])).not.toBeNull();
+    expect(memoryCredentialsThreat([prefix + "auth=$NAME" + ")".repeat(depth)])).toBeNull();
+    expect(performance.now() - start).toBeLessThan(5_000);
+  }, 10_000);
+
+  it("bounds nested command references with sentence punctuation", () => {
+    const depth = 16_000;
+    const content = "auth=$(x ".repeat(depth) + "auth=$NAME" + ").".repeat(depth);
+    const start = performance.now();
+    expect(memoryCredentialsThreat([content])).toBeNull();
+    expect(performance.now() - start).toBeLessThan(2_500);
+  }, 10_000);
 
   it("inspects a 1 MiB line with a credential-looking prefix promptly", () => {
     const start = performance.now();

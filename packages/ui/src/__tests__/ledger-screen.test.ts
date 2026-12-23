@@ -29,6 +29,13 @@ describe("Ledger", () => {
     for (const hint of ["PgDn more", "Esc close"]) expect(output.join("\n").replace(/ +/g, " ")).toContain(hint);
   });
 
+  it("keeps a row and the way out in a tiny pane", () => {
+    const output = ledgerScreen({ ...active, hasPrevious: true }).render(20, 7, theme).lines;
+    expect(output.length).toBeLessThanOrEqual(7);
+    expect(output.join("\n")).toContain("Esc close");
+    expect(output.join("\n")).toContain("Publish");
+  });
+
   it("retains the selected detail after a fresh page and uses its new counts", () => {
     const view = ledgerScreen(active);
     expect(view.selectedId).toBe("alpha");

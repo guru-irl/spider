@@ -6,6 +6,7 @@ import { describe, expect, it } from "vitest";
 import { openDb, openDbReadOnly } from "@spider/db-core";
 import { commitChange } from "@spider/ledger";
 import { recall } from "../../../memory/src/recall";
+import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import { associateFolder, linkVerifiedStore, readStoreLink } from "@spider/db-core/roam/store-links";
 import { assignStoreKey } from "@spider/db-core/roam/ledger-seed";
 import { enableMemoryCapture, seedSession } from "@spider/db-core/roam/seed";
@@ -110,14 +111,22 @@ describe("fresh store safety", () => {
       const damaged = await f.hub.services.relocate({ sessionId: fresh.id, destinationMachine: OTHER });
       expect(damaged).toMatchObject({ ok: false, step: "check" });
       expect(f.stops).toEqual([]);
-      expect(f.joinCalls.filter(call => call.key === sent.key)).toEqual([sent]);
+      expect(f.joinCalls.filter(call => call.key === sent.key)).toEqual([sent, sent]);
       const target = openDbReadOnly(link.file)!;
       try { expect(target.prepare("SELECT count(*) FROM sessions").pluck().get()).toBe(0); } finally { target.close(); }
       catalog.prepare("UPDATE roam_store_links SET ino=? WHERE store_key=?").run(link.ino, sent.key);
       process.env.HOME = join(f.f.root, HUB); process.env.PI_CODING_AGENT_DIR = f.f.root;
+      // Without the hub's own join record, the box's claim to hold the store is refused.
+      const hubDb = f.hub.options.globalDb, record = JSON.stringify([OTHER, sent.key]);
+      const saved = readLocal(hubDb, "unplanned-join-operation", record);
+      writeLocal(hubDb, "unplanned-join-operation", record, undefined);
+      expect(await f.hub.services.relocate({ sessionId: fresh.id, destinationMachine: OTHER })).toMatchObject({ ok: false, step: "check" });
+      expect(f.stops).toEqual([]);
+      writeLocal(hubDb, "unplanned-join-operation", record, saved);
+      process.env.HOME = join(f.f.root, HUB); process.env.PI_CODING_AGENT_DIR = f.f.root;
       const retry = await f.hub.services.relocate({ sessionId: fresh.id, destinationMachine: OTHER });
       expect(retry, JSON.stringify(retry)).toMatchObject({ ok: true, value: { home: { machineId: OTHER, state: "running" } } });
-      expect(f.joinCalls.filter(call => call.key === sent.key)).toEqual([sent, sent]);
+      expect(f.joinCalls.filter(call => call.key === sent.key)).toEqual([sent, sent, sent]);
       expect(f.owners.get(fresh.id)?.map(owner => owner.machine)).toEqual([OTHER]);
     } finally { work.close(); repo.close(); }
   }, 60_000);

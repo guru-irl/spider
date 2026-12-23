@@ -244,7 +244,7 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
     for (const key of keys) {
       const recordKey = JSON.stringify([machineId, key]);
       const saved = readLocal<{ id: string }>(options.globalDb, "unplanned-join-operation", recordKey);
-      if (Object.hasOwn(linked, key) && saved === undefined) continue;
+      if (Object.hasOwn(linked, key) && saved === undefined) throw new Error("Destination claims a store the hub never joined");
       if (!Object.hasOwn(linked, key) && inventory.stores.includes(key)) throw new Error("Destination store exists without a verified link");
       const operationId = options.globalDb.raw.transaction(() => {
         const saved = readLocal<{ id: string }>(options.globalDb, "unplanned-join-operation", recordKey);

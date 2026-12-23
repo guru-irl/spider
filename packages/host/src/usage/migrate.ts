@@ -9,6 +9,7 @@ import { USAGE_SCHEMA_V8 } from "./schema-v8.js";
 import { USAGE_SCHEMA_V9 } from "./schema-v9.js";
 import { USAGE_IMPORT_SCHEMA } from "./usage-import-schema.js";
 import { USAGE_PROJECTION_SCHEMA } from "./usage-projection-schema.js";
+import { USAGE_V10_QUERY_INDEXES } from "./schema-v10-query-indexes.js";
 
 // Never rewrite shipped migration SQL. Append additive versions here.
 export const USAGE_MIGRATIONS: readonly { version: number; sql: string; apply?: typeof upgradeReportedCostSchema }[] = [
@@ -21,7 +22,7 @@ export const USAGE_MIGRATIONS: readonly { version: number; sql: string; apply?: 
   { version: 7, sql: USAGE_SCHEMA_V7 },
   { version: 8, sql: USAGE_SCHEMA_V8 },
   { version: 9, sql: USAGE_SCHEMA_V9 },
-  { version: 10, sql: USAGE_IMPORT_SCHEMA + USAGE_PROJECTION_SCHEMA },
+  { version: 10, sql: USAGE_IMPORT_SCHEMA + USAGE_PROJECTION_SCHEMA + USAGE_V10_QUERY_INDEXES },
 ];
 
 const normalizedDdl = (sql: string) => sql

@@ -26,6 +26,13 @@ it("keeps the previous budget, warning and correction for a single local login w
   const correction = () => reader.snapshot(ctx => CALIBRATION_V4_ROUTES.find(r => r.path === "/api/calibration")!.handle(ctx, new URLSearchParams()) as CalibrationData);
   expect(overview()).toMatchObject({ total: { credits: 300 }, pace: { used: 1300, budget: 1200, overBudget: true, rateSource: "counter" } });
   expect(correction().correction.factor).toBe(0.5);
+  const account = reader.snapshot(ctx => ctx.accountOptions!()[0]!.id);
+  const selected = reader.snapshot(ctx => OVERVIEW_V4_ROUTES[0]!.handle(ctx, new URLSearchParams("range=month")) as OverviewDataV4, account);
+  expect(selected.total.calls).toBe(0);
+  expect(selected.pace).toMatchObject({ used: 1300, rateSource: "counter", ratePerDay: 150 });
+  expect(selected.pace.projected).not.toBeNull();
+  expect(selected.showUnknownAccountHint).toBe(true);
+  expect(overview().showUnknownAccountHint).toBeFalsy();
   f.ledger.insertCounter({ ts: now, creditsUsed: 2, accountLogin: "synthetic-b", resetDate: "2026-11-01", raw: {} });
   expect(overview()).toMatchObject({ total: { credits: 600 }, pace: { budget: null } });
   expect(correction().correction.factor).toBeNull();

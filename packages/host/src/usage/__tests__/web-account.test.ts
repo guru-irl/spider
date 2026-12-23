@@ -379,6 +379,24 @@ it("clears old freshness while the new account status is pending", async () => {
   } finally { app.dispose(); }
 });
 
+it("explains where older calls may be when a selected balance has no calls", async () => {
+  const doc = new PlainDocument();
+  const client: DashboardClient = { get(path, params) {
+    if (path === "/api/accounts") return Promise.resolve(envelope(accounts)) as never;
+    if (path === "/api/status") return Promise.resolve(envelope(statusFixture())) as never;
+    return Promise.resolve(envelope({ ...overviewFixture(), showUnknownAccountHint: params.get("account") === accounts[0]!.id })) as never;
+  } };
+  const app = startDashboard({ document: doc.asDocument(), history: false, now: () => now, client });
+  try {
+    await settle(); expect(doc.body.textContent).not.toContain("Calls from before this version");
+    pick(doc, "Account A"); await settle();
+    expect(doc.body.textContent).toContain("Calls from before this version");
+    expect(doc.body.textContent).toContain("Unattributed");
+    pick(doc, "Account B"); await settle();
+    expect(doc.body.textContent).not.toContain("Calls from before this version");
+  } finally { app.dispose(); }
+});
+
 it("shows the budget setup hint only for a specific account without a budget, including after slow replies", async () => {
   const doc = new PlainDocument(), pending: Pending[] = []; let delayA = false;
   const withoutBudget = () => { const data = overviewFixture(); data.pace.budget = null; data.pace.evenPace = null; return data; };

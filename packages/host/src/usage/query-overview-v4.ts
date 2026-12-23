@@ -140,7 +140,8 @@ function overview(ctx: DashboardQueryContext, query: RangeQuery, now: number, sn
   const pace = projectAccountPace(ctx, base, { start: window.from, end: now });
   const balances = readAccountBalances(ctx, now);
   return { range: query, bucketSize: bucketSize(query), pace, total: cube.total,
-    showBudgetHint: !ctx.sources || !!ctx.singleLocal || ctx.scope?.kind === "account", ...(balances ? { balances } : {}), buckets: cube.buckets,
+    showBudgetHint: !ctx.sources || !!ctx.singleLocal || ctx.scope?.kind === "account", ...(balances ? { balances } : {}),
+    ...(ctx.scope?.kind === "account" && pace.counterAvailable && cube.total.calls === 0 ? { showUnknownAccountHint: true } : {}), buckets: cube.buckets,
     selectedTotal: cube.selectedTotal, models, unpriced: unpricedReasons(ctx, cube, query),
     sessions: pageSessions(cube, { sort: "credits", offset: 0, limit: 10 }), flow: { ...flowFromCube(cube), models } };
 }

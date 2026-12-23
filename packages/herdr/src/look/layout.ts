@@ -4,7 +4,10 @@ import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import edits from '../../assets/look/layout-edits.json' with { type: 'json' };
 import { HerdrError, object } from '../client/parse.js';
-import { hasNativeLookFeatures, isSpacesALookVersion, type SpacesALookVersion } from './patches.js';
+export const spacesALookVersions = ['0.1.13', '0.1.16', '0.1.18', '0.1.21'] as const;
+export type SpacesALookVersion = typeof spacesALookVersions[number];
+export const isSpacesALookVersion = (version: string | undefined): version is SpacesALookVersion => spacesALookVersions.some(release => release === version);
+export const hasNativeLookFeatures = (version: string | undefined): version is Exclude<SpacesALookVersion, '0.1.13'> => isSpacesALookVersion(version) && version !== '0.1.13';
 import { isRailEntryId, railEntryBlock, railEntryButton, type RailEntry } from './rail-entries.js';
 export interface CloneNames { release?: string; menu?: string; windowBlur?: boolean; agents: string; spaces: string; pane: string; tabs: string; spider: string; chrome: string; rail?: string; railEntries?: readonly RailEntry[]; toast?: string; bodyFont?: string; autoHideTabs?: boolean; props?: Partial<Record<'agents' | 'spaces' | 'pane' | 'tabs' | 'spider' | 'chrome' | 'rail' | 'reports', Readonly<Record<string, unknown>>>> }
 export interface GlassLayout { [key: string]: unknown }

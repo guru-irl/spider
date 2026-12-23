@@ -27,7 +27,7 @@ import * as runHistory from '../session-run-db.js';
 import { previous, previousRow, publishReport, unresolved, requestReport, leaseSnapshot, submitDraft } from '@spider/ledger';
 import { reportNotices } from '../ledger/notices.js';
 import { afterEach, expect, it, vi } from 'vitest';
-import { projectSpaceNotifications } from '../../../herdr/assets/mods/spider/data.js';
+import { projectSpaceNotifications } from '../../../herdr/assets/mods/spider-panel/data.js';
 import { parseFeed } from '../../../herdr/assets/shared/feed.js';
 import type { Owner } from '../../../herdr/src/contracts.js';
 import { coalesceFeedWrites, publishSessionFeed } from '../../../herdr/src/feed/publisher.js';

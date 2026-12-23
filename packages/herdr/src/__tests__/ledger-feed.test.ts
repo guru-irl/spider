@@ -12,7 +12,7 @@ import { atomicPrivateWrite, ledgerFeed, publishSessionFeed, publishSessionHeart
 import { createSnapshots } from '../feed/reader.js';
 import { HERDR_SHORTCUTS } from '../shortcuts/register.js';
 import { applyFeedHeartbeat, createFeedReader, parseFeed, parseSessionIpcRequest } from '../../assets/shared/feed.js';
-import { ledgerOpenRequest, projectSessionFacts, projectSessionView } from '../../assets/mods/spider/data.js';
+import { ledgerOpenRequest, projectSessionFacts, projectSessionView } from '../../assets/mods/spider-panel/data.js';
 
 // Keep real file locks, but give their sole writer a stable identity without probing the machine.
 vi.mock('../../../subagents/src/process-identity.js', () => ({ processStartTime: () => 'feed-writer' }));

@@ -9,15 +9,14 @@ import { HerdrLabelContract, type IntentionalNotification, type SessionFeed } fr
 import { indexPaneNavigation, projectNavigation } from '../../assets/shared/navigation.js';
 import * as children from '../../assets/agents/children.js';
 import { projectPanePresentations } from '../../assets/shared/presentations.js';
-import { applyModPatches, hasNativeLookFeatures } from '../look/patches.js';
 import { describeOpenFailure } from '../../assets/shared/open-failure.js';
 import { italicName } from '../../assets/shared/italic.js';
 import { identityPill } from '../../assets/shared/look.js';
 import { agentDisplayName, createFeedReader as createSharedFeedReader, FEED_DISCONNECT_MS, FEED_REFRESH_MS, panelIpcArgv, parseSessionIpcReply, requestPaneService } from '../../assets/shared/feed.js';
 import { createSnapshots } from '../feed/reader.js';
 import { runHerdrCli } from '../setup/cli.js';
-import * as data from '../../assets/mods/spider/data.js';
-import * as sound from '../../assets/mods/spider/sound.js';
+import * as data from '../../assets/mods/spider-panel/data.js';
+import * as sound from '../../assets/mods/spider-panel/sound.js';
 import * as paneServiceState from '../../assets/shared/pane-service-state.js';
 
 const now = Date.UTC(2026, 10, 15, 12), day = 86400000;
@@ -153,7 +152,7 @@ function panelHost(options: { checking?: boolean; hidden?: boolean; parked?: boo
     for (const feed of state.feeds) for (const notice of feed.notifications) feed.updatedAt = Math.max(feed.updatedAt, notice.createdAt);
     return { feeds: structuredClone(state.feeds), liveOwners: new Set(state.liveOwners), errors: structuredClone(state.snapshotErrors ?? []) }; }, close: async () => { calls.push(['closeReader']); } });
   const api = { ...kit, ...base, ...data, ...sound, ...herdr, ...paneServiceState, herdr, createFeedReader, projectNavigation: options.navigation ?? projectNavigation, indexPaneNavigation, validatePaneSnapshot: indexPaneNavigation, describeOpenFailure, italicName, identityPill, FEED_DISCONNECT_MS, FEED_REFRESH_MS, panelIpcArgv, parseSessionIpcReply, requestPaneService: options.paneService ?? requestPaneService };
-  const text = (options.panelSource ?? readFileSync(resolve('packages/herdr/assets/mods/spider/main.js'), 'utf8')).replace(/^(?:\/\* spider-look:[a-z0-9-]+ \*\/)*import .*;\s*$/gm, '').replace('export default class SpiderPanel', 'class SpiderPanel');
+  const text = (options.panelSource ?? readFileSync(resolve('packages/herdr/assets/mods/spider-panel/main.js'), 'utf8')).replace(/^(?:\/\* spider-look:[a-z0-9-]+ \*\/)*import .*;\s*$/gm, '').replace('export default class SpiderPanel', 'class SpiderPanel');
   const Panel = new Function('api', `const { ${Object.keys(api).join(', ')} } = api; ${text}; return SpiderPanel;`)(api);
   const view = new Panel(); view.init({}, cx);
   const drain = async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); await Promise.all(tasks.filter(task => task !== view.watchTask && task !== view.commandTask && task !== view.refreshTask)); };
@@ -521,23 +520,14 @@ it('0.1.16 opens a notification clicked during a feed reload', async () => {
   await h.view.close();
 });
 
-function patchedPanelSource(version = '0.1.16') {
-  let main = readFileSync(resolve('packages/herdr/assets/mods/spider/main.js'), 'utf8');
-  for (const path of [hasNativeLookFeatures(version) ? 'packages/herdr/assets/look/native-panel-0.1.16.json' : '', 'packages/herdr/assets/look/pane-panel-b.json']) {
-    if (path && existsSync(resolve(path))) main = applyModPatches({ 'main.js': main }, JSON.parse(readFileSync(resolve(path), 'utf8')), 'panel')['main.js'];
-  }
-  return main;
+function patchedPanelSource(_version = '0.1.21') {
+  return readFileSync(resolve('packages/herdr/assets/mods/spider-panel/main.js'), 'utf8');
 }
-
-function patchedNavigation() {
-  const navSource = applyModPatches({ 'navigation.js': readFileSync(resolve('packages/herdr/assets/shared/navigation.js'), 'utf8') }, JSON.parse(readFileSync(resolve('packages/herdr/assets/look/native-navigation-0.1.16.json'), 'utf8')), 'navigation')['navigation.js']
-    .replace(/^import .*;\s*$/gm, '').replaceAll('export function ', 'function ');
-  return new Function('filterTopLevelAgents', 'projectAgentChildren', 'agentDisplayName', 'FEED_DISCONNECT_MS', 'projectPanePresentations', `${navSource}; return projectNavigation;`)(children.filterTopLevelAgents, children.projectAgentChildren, agentDisplayName, FEED_DISCONNECT_MS, projectPanePresentations);
-}
+function patchedNavigation() { return projectNavigation; }
 
 it('retries startup core discovery so a qualified local owner is usable during a pane service outage', async () => {
   let coreReady = false;
-  const h = panelHost({ configured: true, panelSource: patchedPanelSource('0.1.18'),
+  const h = panelHost({ configured: true, panelSource: patchedPanelSource('0.1.21'),
     hc: async () => coreReady ? { code: 0, stdout: '{"core":{"id":"core"}}' } : { code: 1, stdout: '' } });
   h.state.feeds[0].owner.terminal.address = 'core/owner';
   const row = () => byId(h.view.render(h.cx), 'need-intentional:owner:notice-1');
@@ -553,7 +543,7 @@ it('retries startup core discovery so a qualified local owner is usable during a
   } finally { await h.view.close(); }
 });
 
-it.each(['0.1.13', '0.1.16', '0.1.18'])('%s restores remote actions on snapshot recovery without showing health warnings', async version => {
+it.each(['0.1.21'])('%s restores remote actions on snapshot recovery without showing health warnings', async version => {
   const navigation = patchedNavigation();
   const clock = vi.spyOn(Date, 'now').mockReturnValue(100000);
   const requests: any[] = []; let snapshot: any = null;
@@ -604,7 +594,7 @@ it.each(['0.1.13', '0.1.16', '0.1.18'])('%s restores remote actions on snapshot 
   } finally { clock.mockRestore(); await h.view.close(); }
 });
 
-it.each(['0.1.13', '0.1.16'])('%s routes remote session and viewer actions through the pane service', async version => {
+it.each(['0.1.21'])('%s routes remote session and viewer actions through the pane service', async version => {
   const clock = vi.spyOn(Date, 'now').mockReturnValue(100000), requests: any[] = [];
   const address = 'box-1.invalid/owner';
   const target = { coreId: 'remote-core', terminalId: 'owner', address, createdMs: 42, identityLabels: {}, alias: 'box-1.invalid', machineId: 'm', kind: 'session', sessionId: 'owner', generation: 'g', homeEpoch: 1, runId: null, consoleId: null, name: 'owner', cwd: '/home/fixture' };
@@ -634,7 +624,7 @@ it.each(['0.1.13', '0.1.16'])('%s routes remote session and viewer actions throu
   } finally { clock.mockRestore(); await h.view.close(); }
 });
 
-it.each(['0.1.13', '0.1.16'])('%s keeps core-qualified local session focus when the service is down', async version => {
+it.each(['0.1.21'])('%s keeps core-qualified local session focus when the service is down', async version => {
   const h = panelHost({ configured: true, panelSource: patchedPanelSource(version), paneService: async () => { throw new Error('offline'); } });
   h.state.feeds[0].owner.terminal.address = 'core/owner';
   try {
@@ -662,7 +652,7 @@ it('an unconfigured remote notification focuses its visible pane', async () => {
   } finally { await h.view.close(); }
 });
 
-it.each(['0.1.13', '0.1.16'])('%s panel snapshots are throttled and retry failures with backoff', async version => {
+it.each(['0.1.21'])('%s panel snapshots are throttled and retry failures with backoff', async version => {
   const clock = vi.spyOn(Date, 'now').mockReturnValue(100000), requests: any[] = [];
   const paneService: any = async (_config: unknown, _exec: unknown, request: any) => { requests.push(request); throw Error('offline'); };
   const h = panelHost({ configured: true, panelSource: patchedPanelSource(version), paneService });
@@ -678,7 +668,7 @@ it.each(['0.1.13', '0.1.16'])('%s panel snapshots are throttled and retry failur
   } finally { clock.mockRestore(); await h.view.close(); }
 });
 
-it.each(['0.1.13', '0.1.16'])('%s updates feeds and badge while the pane snapshot request is hung', async version => {
+it.each(['0.1.21'])('%s updates feeds and badge while the pane snapshot request is hung', async version => {
   let release!: () => void, starts = 0;
   const gate = new Promise<void>(resolve => { release = resolve; });
   const paneService: any = async () => { starts++; await gate; throw Error('offline'); };
@@ -892,10 +882,9 @@ it.each([['matching', 'remote-core', true], ['replaced', 'new-core', false], ['m
   byId(h.view.render(h.cx), 'need-intentional:owner:notice-1').events.on_click({}, h.cx); await h.drain();
   expect(h.calls.filter(call => call[0] === 'hc')).toEqual([['hc', ['server', 'status', '--json']], ['hc', ['machine', 'ls', '--json']]]);
   if (enabled) {
-    expect(h.calls.filter(call => call[0] === 'run')).toEqual([]);
-    const request = h.calls.find(call => call[0] === 'exec' && call[2].includes('panes'));
-    expect(request).toBeDefined();
-    expect(JSON.parse(request![2].at(-1))).toMatchObject({ op: 'open-existing', sessionId: 'owner', generation: remote.generation });
+    // With no pane service configured, the installed panel focuses the native remote pane after identity verification.
+    expect(h.calls.filter(call => call[0] === 'run')).toEqual([['run', 'pane.focus', { pane: 'box-1.invalid/pane' }]]);
+    expect(h.calls.filter(call => call[0] === 'exec' && call[2].includes('panes'))).toEqual([]);
   }
   else {
     expect(h.calls.filter(call => call[0] === 'run')).toEqual([]);

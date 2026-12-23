@@ -36,6 +36,16 @@ function lines(text: string) { return text.split("\n").slice(1); }
 afterEach(() => vi.unstubAllEnvs());
 
 describe("conversation search", () => {
+  it("keeps equally ranked content and memory ahead of sessions and conversations", async () => {
+    const ctx = setup(1);
+    new ContentStore(ctx.worktreeDb).indexContent({ content: "needle content", source: "note:fixture" });
+    ctx.repoDb.prepare("INSERT INTO memory (uuid, category, content, status, source, created_at) VALUES ('m1', 'insight', 'needle memory', 'active', 'user', 1)").run();
+    ctx.repoDb.prepare("INSERT INTO memory_fts (uuid, category, content) VALUES ('m1', 'insight', 'needle memory')").run();
+    ctx.worktreeDb.prepare("INSERT INTO sessions_fts (id, name, summary) VALUES ('s1', 'session', 'needle session')").run();
+    const hits = await unifiedSearch(ctx, { query: "needle", limit: 4 });
+    expect(hits.map(hit => hit.kind)).toEqual(["content", "memory", "session", "conversation"]);
+  });
+
   it("caps conversation hits at three in a default search", async () => {
     const ctx = setup();
     const hits = (await unifiedSearch(ctx, { query: "needle" })).filter(row => row.kind === "conversation");

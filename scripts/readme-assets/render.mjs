@@ -13,8 +13,8 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { chromium } from 'playwright';
 import { createServer } from 'vite';
-import * as panelData from '../../packages/herdr/assets/mods/spider/data.js';
-import { cleanModule, loadSidebar, modExport, stockSource } from './herdr-look.mjs';
+import * as panelData from '../../packages/herdr/assets/mods/spider-panel/data.js';
+import { cleanModule, loadSidebar, modExport } from './herdr-look.mjs';
 import { duskWallpaper } from './wallpaper.mjs';
 import { createUiModules } from '../../packages/herdr/src/__tests__/strict-mod-api.mjs';
 import { assignSpaceIdentities, identityPill } from '../../packages/herdr/assets/shared/look.js';
@@ -75,7 +75,7 @@ const [css, bannerTemplate, windowTemplate, mark, herdrTheme, look, mono, displa
   readFile(values['display-font']).then(bytes => `url(data:font/woff2;base64,${bytes.toString('base64')}) format('woff2')`),
 ]);
 const color = { ...herdrTheme.colors, ...Object.fromEntries(herdrTheme.ansi.map((value, i) => [`ansi${i}`, value])) };
-const herdrVersion = '0.1.18';
+const herdrVersion = '0.1.21';
 const { root: { background: gradient }, paneBackground, workBody } = look.spacesA[herdrVersion];
 const sidebarWidth = 232, roamingSidebarWidth = 284;
 const vars = {
@@ -513,10 +513,9 @@ const frameHtml = ({ rows, widget, editor, footer }, glass = false) => rowsHtml(
 // Project the real Herdr mod render trees to HTML. Geometry comes from the same
 // layout and mod constants used by the app; the transcript rows above are Pi's.
 const source = path => readText(join(assets, path));
-const stock = stockSource(root, herdrVersion);
-const [railSource, machineSource, menuSource, actionsSource, panelSource, patches] = await Promise.all([
+const [railSource, machineSource, menuSource, actionsSource, panelSource, paneSource, chromeSource] = await Promise.all([
   source('mods/spider-rail/main.js'), source('pane/machine.js'), source('agent-machine/main.js'),
-  source('agent-machine/roam-actions.js'), source('mods/spider/main.js'), readJson(join(assets, 'look/patches.json')),
+  source('agent-machine/roam-actions.js'), source('mods/spider-panel/main.js'), source('mods/spider-pane/main.js'), source('mods/spider-chrome/main.js'),
 ]);
 const number = (text, name) => {
   const match = new RegExp(`\\b${name} = ([0-9]+)\\b`).exec(text);
@@ -525,7 +524,7 @@ const number = (text, name) => {
 };
 const geometry = { rail: number(railSource, 'RAIL_WIDTH'), panel: Math.min(look.dock.size.px, 352), panelPadding: look.dock.padding };
 assert.equal(look.pane.radius, 0);
-const sessionPatch = patches.mods.pane.find(patch => patch.id === 'spider-header-name').replacement;
+const sessionPatch = paneSource.split('/* spider-look:spider-header-name */')[1];
 const sessionShape = sessionPatch.match(/\.px\((\d+)\)\.h\((\d+)\).*?\.rounded\((\d+)\)/s).slice(1).map(Number);
 assert.equal(sessionShape[2], 0);
 const geometryStyle = `<style>:root{${Object.entries(geometry).map(([name, value]) => `--geo-${name}:${value}px`).join(';')};
@@ -548,7 +547,7 @@ const modIcons = await Promise.all([
 ]);
 const icons = Object.fromEntries(modIcons);
 const paneIcons = Object.fromEntries(await Promise.all(['split-right', 'split-down', 'zoom']
-  .map(async name => [name, await stock(`pane/${name}.svg`)])));
+  .map(async name => [name, await source(`mods/spider-pane/${name}.svg`)])));
 const icon = markup => `<span class="icon" aria-hidden="true">${markup}</span>`;
 
 // Translate the native mod tree rather than reproducing its menu or notice rows.
@@ -614,7 +613,7 @@ function modHtml(node) {
   const animationFrame = s.frames ? escape(s.frames[0][5]) : ''; // A fixed half-moon for still captures.
   return `<div${attrs}${classes} style="${escape(css.join(';'))}">${svgMarkup ?? ''}${animationFrame}${node.richHtml ?? node.items.map(modHtml).join('')}</div>`;
 }
-const chromePatch = patches.mods['workspace-chrome'].find(patch => patch.id === 'square-sidebar-chrome').replacement;
+const chromePatch = chromeSource.split('/* spider-look:square-sidebar-chrome */')[1];
 const chromeClass = new Function('View', 'div', 'svg', 'image', 'h_flex', 'v_flex', 'theme', 'narrow', 'props', 'updates', 'run', 'toggleSidebar',
   `${chromePatch.replace('export default class WorkspaceChrome', 'class WorkspaceChrome').replaceAll('mods/workspace-chrome/', 'mods/spider-chrome/')};return WorkspaceChrome;`);
 function workspaceChrome(footer) {
@@ -713,16 +712,10 @@ const sidebarVite = await createServer({ root, cacheDir: join(work, 'vite'), con
   server: { middlewareMode: true, hmr: false }, appType: 'custom' });
 let renderSidebar, labelContract;
 try {
-  const [lookPatches, crossMachine, sharp, notifications, contracts, crossRecipe] = await Promise.all([
-    ...['look/patches.ts', 'look/cross-machine.ts', 'look/sharp-icons.ts', 'look/notification-patches.ts', 'contracts.ts']
-      .map(path => sidebarVite.ssrLoadModule(`/packages/herdr/src/${path}`)),
-    readJson(join(assets, 'look/cross-machine-patches.json')),
-  ]);
+  const contracts = await sidebarVite.ssrLoadModule('/packages/herdr/src/contracts.ts');
   labelContract = contracts.HerdrLabelContract;
-  renderSidebar = await loadSidebar({ source, stock, recipe: lookPatches.selectLookPatches(patches, herdrVersion),
-    ui: { View, div, svg, image, v_flex, h_flex, Scrollbar: ui['gpui-base'].Scrollbar, TextView: ui['gpui-base'].TextView },
-    applyModPatches: lookPatches.applyModPatches, crossMachine: crossMachine.selectCrossMachinePatches(crossRecipe, herdrVersion),
-    italicizeClone: sharp.italicizeClone, notifications: notifications.notificationAgentPatches });
+  renderSidebar = await loadSidebar({ source,
+    ui: { View, div, svg, image, v_flex, h_flex, Scrollbar: ui['gpui-base'].Scrollbar, TextView: ui['gpui-base'].TextView } });
 } finally { await sidebarVite.close(); }
 
 const spacePanes = { pane: 'pane-1', tab: 'work' };

@@ -4,7 +4,7 @@ import { describe, expect, test } from 'vitest';
 import { HerdrLabelContract } from '../contracts.js';
 import type { SessionFeed, CoreId, TerminalId, TerminalAddress, SpaceId, RunSummary, ApprovalSummary } from '../contracts.js';
 import { runPanelScene } from './acceptance/i.js';
-import { projectNotifications, visibleNotifications, pruneDismissed, projectMemoryReview, projectSessionView, projectSpacePanel, notificationText } from '../../assets/mods/spider/data.js';
+import { projectNotifications, visibleNotifications, pruneDismissed, projectMemoryReview, projectSessionView, projectSpacePanel, notificationText } from '../../assets/mods/spider-panel/data.js';
 
 const NOW = Date.UTC(2026, 10, 15, 12, 0, 0);
 function feed(id: string, patch: Partial<SessionFeed> = {}): SessionFeed {

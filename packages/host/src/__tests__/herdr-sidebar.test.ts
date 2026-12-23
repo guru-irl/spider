@@ -13,7 +13,6 @@ import { configFixtureCwd } from './herdr-config-fixture.js';
 import { createHerdrHarness, type HerdrHarness } from '../../../herdr/src/__tests__/testutil.js';
 import { setupHerdr } from '../../../herdr/src/setup/installer.js';
 import { HerdrLabelContract } from '../../../herdr/src/contracts.js';
-import { applyLookPatches, type HerdrClones, type LookPatchSet } from '../../../herdr/src/look/patches.js';
 import { readJournal, digest } from '../../../herdr/src/setup/backup.js';
 import { italicName } from '../../../herdr/assets/shared/italic.js';
 
@@ -88,14 +87,8 @@ else console.log('{"spaces":[]}');\n`);
   ports = configFixtureCwd(createProductionHerdrCliPorts(root, { ...h.localEnv, SPIDER_GLOBAL_ROOT: h.directories.global }), h.directories.local);
   const request = await ports.request(configPath);
   const previous = resolve('packages/host/src/__tests__/fixtures/herdr-look-previous');
-  const oldPatches = JSON.parse(await readFile(join(previous, 'patches.json'), 'utf8')) as LookPatchSet;
+  const oldClones = JSON.parse(await readFile(join(previous, 'old-clones.json'), 'utf8'));
   const oldEdits = JSON.parse(await readFile(join(previous, 'layout-edits.json'), 'utf8'));
-  const clones = {} as HerdrClones;
-  for (const kind of ['agents', 'spaces', 'pane', 'tabs', 'workspace-chrome'] as const) clones[kind] = {
-    name: `spider-${kind}`, clonedFrom: { name: kind, version: '0.1.12' },
-    files: { 'main.js': await readFile(join(fixture!, kind, 'main.js'), 'utf8'), 'mod.json': await readFile(join(fixture!, kind, 'mod.json'), 'utf8') },
-  };
-  const oldClones = await applyLookPatches(clones, { ...oldPatches, upstreamVersion: '0.1.12' });
   const parts = await ports.setupParts(request), stage = parts.stageLook;
   const oldParts = { ...parts, verify: async () => ({ failures: [], warnings: [], probes: [] }), stageLook: async (...args: Parameters<typeof stage>) => {
     const plans = (await stage(...args)).filter(plan => plan.path !== join(request.config.app.home, 'mods/spider-agents/chevron-up.svg'));

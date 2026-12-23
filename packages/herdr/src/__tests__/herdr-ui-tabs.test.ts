@@ -1,30 +1,25 @@
 // SPDX-License-Identifier: MIT
 import { readFile } from 'node:fs/promises';
 import { afterEach, expect, test, vi } from 'vitest';
-import patches from '../../assets/look/patches.json' with { type: 'json' };
-import { applyLookPatches, type HerdrClones, type LookPatchSet } from '../look/patches.js';
-import { loadPublishedSpacesARecipe, loadSpacesAFiles, replaySpacesARecipe } from './spaces-a-fixture.js';
+import { italicName } from '../../assets/shared/italic.js';
+import { dropPresentation } from '../../assets/agents/move.js';
+import { requestPaneService } from '../../assets/shared/feed.js';
 import { createUiModules, createHostModule, initView } from './strict-mod-api.mjs';
 
-const fixture = new URL('./fixtures/herdr-0.1.12/mods/', import.meta.url);
 const colors = { chrome: '#00000000', raised: '#ffffff1c', selected: '#ffffff14', foreground: '#eeeeee', muted: '#aaaaaa', dim: '#777777', hover: '#ffffff12', border: '#00000000', popover: '#161618f0', input: '#ffffff0f', accent: '#dddddd', working: '#aaaaaa', blocked: '#ee9988', done: '#88ccaa', background: '#161618' };
 function nodes(root: any): any[] {
   if (!root || typeof root !== 'object') return [];
   return [root, ...(root.items ?? []).flatMap(nodes), ...['content', 'trigger'].flatMap(key => nodes(root.styles?.[key]?.[0]))];
 }
 function compile(source: string, ports: Record<string, unknown>, result: string) {
-  const code = source.replace(/^(?:\/\* spider-look:[a-z0-9-]+ \*\/)?import .*;\s*$/gm, '').replaceAll('export default class ', 'class ').replaceAll('export function ', 'function ').replaceAll('export const ', 'const ');
+  const code = source.replace(/^(?:\/\* spider-look:[a-z0-9-]+ \*\/)*import .*;\s*$/gm, '').replaceAll('export default class ', 'class ').replaceAll('export function ', 'function ').replaceAll('export const ', 'const ');
   return new Function('api', `const { ${Object.keys(ports).join(',')} } = api; ${code}; return ${result};`)(ports);
 }
-async function baseTabsSource() {
-  const clones = {} as HerdrClones;
-  for (const kind of ['agents', 'spaces', 'pane', 'tabs', 'workspace-chrome'] as const) clones[kind] = { name: `spider-${kind}`, clonedFrom: { name: kind, version: '0.1.12' }, files: { 'main.js': await readFile(new URL(`${kind}/main.js`, fixture), 'utf8'), 'mod.json': await readFile(new URL(`${kind}/mod.json`, fixture), 'utf8') } };
-  return (await applyLookPatches(clones, patches as LookPatchSet)).tabs.files['main.js'];
-}
+async function baseTabsSource() { return readFile(new URL('../../assets/mods/spider-tabs/main.js', import.meta.url), 'utf8'); }
 async function scene(autoHideTabs = true, buttons = false, options: { deferLayout?: boolean; savedHeight?: number; zoom?: number; source?: string; blockId?: string; edge?: boolean } = {}) {
   const source = options.source ?? await baseTabsSource();
   const ui = createUiModules(), kit = ui['gpui-kit'], base = ui['gpui-base'];
-  const space: { id: string; name: string; active: boolean; machine?: string; tabs: { id: string; name: string; active: boolean; status?: string }[] } = { id: 'one', name: 'Example', active: true, tabs: [{ id: 'a', name: 'First', active: true }, { id: 'b', name: 'Second', active: false }] };
+  const space: { id: string; name: string; active: boolean; machine: string | null; tabs: { id: string; name: string; active: boolean; status?: string }[] } = { id: 'one', name: 'Example', active: true, machine: null, tabs: [{ id: 'a', name: 'First', active: true }, { id: 'b', name: 'Second', active: false }] };
   const calls: unknown[] = [], overlays: unknown[] = [], storage = new Map<string, string>(), sharedValues = new Map<string, unknown>();
   let agentSource = async (): Promise<any[]> => [];
   const id = options.blockId ?? 'tabs';
@@ -34,7 +29,7 @@ async function scene(autoHideTabs = true, buttons = false, options: { deferLayou
   const queue: number[] = [];
   const applyLayout = () => { const px = queue.shift(); if (px !== undefined) tabBlock.size = { px }; };
   let windowActive = true;
-  const ports: Record<string, any> = { ...kit, ...base, globalThis: { window: { viewport_size: () => ({ width: 1200, height: 800 }), is_window_active: () => windowActive } },
+  const ports: Record<string, any> = { ...kit, ...base, italicName, SpiderItalicTextView: base.TextView, dropPresentation, requestPaneService, globalThis: { window: { viewport_size: () => ({ width: 1200, height: 800 }), is_window_active: () => windowActive } },
     Popup: { new: (id: string, trigger: any) => kit.div().id(id).child(trigger) }, Popover: { new: (id: string) => kit.div().id(id) },
     ScrollHandle: { new: () => ({ scroll_to_item() {} }) },
     InputState: { new: ({ value }: { value: string }) => ({ text: value, handlers: {} as Record<string, Function>, value() { return this.text; }, on(name: string, handler: Function) { this.handlers[name] = handler; }, focus() {}, set_selected_range() {} }) }, Input: { new: (input: unknown) => Object.assign(kit.div(), { input }) },
@@ -54,6 +49,7 @@ async function scene(autoHideTabs = true, buttons = false, options: { deferLayou
     el.on_window_mouse_up = (button: string, handler: Function) => { el.mouseEvents ??= {}; el.mouseEvents[`on_window_mouse_up:${button}`] = handler; return el; };
     return el;
   };
+  ports.presentationHost = ports;
   delete ports.Tabs;
   try { Object.assign(ports, compile(await readFile(new URL('../../assets/tabs/autohide.js', import.meta.url), 'utf8'), ports, '({ initTabAutoHide, renderTabAutoHide, closeTabAutoHide, TAB_BAR_HEIGHT })')); } catch (error: any) { if (error.code !== 'ENOENT') throw error; }
   const cx: any = { notify: vi.fn(), stop_propagation() {}, focus_handle: () => ({ focus() {} }), spawn: (fn: Function) => fn(cx), timer: { after: (ms: number, fn: Function) => { const id = setTimeout(() => fn(cx), ms); return { cancel: () => clearTimeout(id) }; } } };
@@ -231,10 +227,8 @@ test('a late open acknowledgement cannot put the bar back after the pointer leav
   expect(s.tabBlock.size.px).toBe(6);
   expect(s.resizeCalls).toEqual([{ id: 'tabs', px: 34 }, { id: 'tabs', px: 6 }]);
 });
-test.each(['0.1.13', '0.1.16', '0.1.18'] as const)('the composed Herdr %s mod resizes its configured block', async version => {
-  const recipe = loadPublishedSpacesARecipe(version);
-  const source = replaySpacesARecipe(version, loadSpacesAFiles(version), recipe.aFragments, recipe).tabs['main.js'];
-  const s = await scene(true, false, { source, blockId: 'custom-tabs' }); s.enter();
+test('the finished tabs mod resizes its configured block', async () => {
+  const s = await scene(true, false, { blockId: 'custom-tabs' }); s.enter();
   expect(s.full()).toBe(true);
   expect(s.resizeCalls).toEqual([{ id: 'custom-tabs', px: 34 }]);
 });
@@ -275,10 +269,8 @@ test('the bar fades in at a fixed native offset with square full-height controls
   expect(s.byId('tabs-strip')?.styles.bg).toBeUndefined();
   for (const id of ['panel-files', 'panel-changes', 'panel-spider']) expect(s.byId(id)).toBeUndefined();
 });
-test.each(['0.1.12', '0.1.13', '0.1.16', '0.1.18'] as const)('Herdr %s renders compact, square, borderless tabs over the window glass', async version => {
-  const recipe = version === '0.1.12' ? undefined : loadPublishedSpacesARecipe(version);
-  const source = version === '0.1.12' || !recipe ? undefined : replaySpacesARecipe(version, loadSpacesAFiles(version), recipe.aFragments, recipe).tabs['main.js'];
-  const s = await scene(false, true, { source });
+test('finished tabs render compact, square, borderless tabs over the window glass', async () => {
+  const s = await scene(false, true);
   const first = s.byId('tab-a'), last = s.byId('tab-b'), add = s.byId('tab-new'), scroll = s.byId('tab-scroll');
   const chip = { h: [20], px: [10], rounded: [0], text_size: [12], items_center: [] };
   expect.soft(first?.styles).toMatchObject({ ...chip, bg: ['#ffffff1f'], text_color: [colors.foreground] });
@@ -405,6 +397,8 @@ test('the plus menu reads the stock cache for the active machine only', async ()
   s.sharedValues.set('new-menu.agents', { '': [{ ...agent, key: 'local' }], 'remote.invalid': [agent] });
   s.space.machine = 'remote.invalid'; s.setAgentSource(() => new Promise(() => {}));
   s.enter(); s.event('tab-new', 'on_click', {});
+  expect(s.overlays).toEqual([{ mod: 'spider-new-menu', kind: 'popup', width: 250, height: 512 }]);
+  s.view.tabAuto.newMenu(s.cx);
   expect(s.byId('tabs-agent-remote')).toBeDefined(); expect(s.byId('tabs-agent-local')).toBeUndefined();
 });
 test('a reopened plus menu ignores results from an older request', async () => {
@@ -473,7 +467,7 @@ test.each(['entrance', 'hide delay', 'fade-out'])('close cancels callbacks durin
   expect(s.cx.notify.mock.calls.length).toBe(notifications);
   expect(vi.getTimerCount()).toBe(0);
 });
-test('the opt-out keeps the original row, stock menus and window buttons', async () => {
+test('the opt-out keeps the original row, menus and window buttons', async () => {
   const on = await scene(), off = await scene(false, true);
   expect(Boolean(on.byId('tab-a'))).not.toBe(Boolean(off.byId('tab-a')));
   expect(off.byId('tabs-strip')).toBeUndefined();
@@ -482,7 +476,7 @@ test('the opt-out keeps the original row, stock menus and window buttons', async
   expect(off.overlays).toContainEqual({ mod: 'menu', kind: 'popup', width: 200, props: { tab: 'tab', target: { id: 'a', space: 'one' } } });
   off.overlays.length = 0;
   off.event('tab-new', 'on_click', {});
-  expect(off.overlays).toEqual([{ mod: 'new-menu', kind: 'popup', width: 250, height: 512 }]);
+  expect(off.overlays).toEqual([{ mod: 'spider-new-menu', kind: 'popup', width: 250, height: 512 }]);
   for (const [id, command] of [['minimize', 'window.minimize'], ['maximize', 'window.maximize'], ['close-window', 'window.close']] as const) {
     expect(off.byId(id)).toBeDefined();
     off.event(id, 'on_click', {});

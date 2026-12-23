@@ -3,4 +3,4 @@ All files are unmodified except layouts/Spider.json, which spider derived from l
 Licensed under the Apache License, Version 2.0.
 The complete license is at licenses/herdr-apache-2.0.txt in the repository root.
 
-SHA-256 digests for the built-in files are in packages/herdr/assets/look/patches.json.
+These files are retained as upstream compatibility fixtures.

@@ -237,6 +237,16 @@ it("unknown session search does not fall back", async () => {
   } finally { f.remote.close(); }
 }, 5000);
 
+it("does not include global memory in ordinary search", async () => {
+  const f = setup();
+  try {
+    addMemory(f.global.db, "global", { category: "insight", content: "needle global sentinel" });
+    const result = await runSearch({ query: "needle" }, f.ctx);
+    expect(JSON.stringify(result.details)).toContain("needle memory");
+    expect(JSON.stringify(result.details)).not.toContain("needle global sentinel");
+  } finally { f.remote.close(); }
+}, 5000);
+
 it("default search retains current worktree scope", async () => {
   const f = setup();
   try {

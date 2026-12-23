@@ -43,8 +43,7 @@ A command's full output, a fetched page, or a large file does not need to sit in
 | `runtime.ts` | Detects which language runtimes are actually installed (node/bun/deno, python3/python/py, ruby, go, rustc, php, perl, Rscript, elixir, dotnet-script, and the shell) and builds the argv for each, including Windows-specific handling. |
 | `content-store.ts` | `ContentStore` chunks text and inserts it into `content` and `content_fts`, replacing any earlier chunks for the same source. It also runs the two-layer FTS lookup described in Notes. |
 | `chunker.ts` | `chunkMarkdown` splits markdown into chunks scoped to headings and keeps code fences intact. It caps each chunk at 4096 bytes by default and splits further at paragraph boundaries when needed. |
-| `fts-query.ts` | Builds a safe FTS5 `MATCH` string from a raw query, holds the stopword list, and provides the position and proximity math that the reranker uses. |
-| `fusion.ts` | `rrfFuse` applies reciprocal rank fusion across ranked lists. `proximityRerank` reorders fused hits by title match and by term proximity or repetition. |
+| `fts-query.ts` | Re-exports safe FTS5 query builders and the shared stopword list. |
 | `search.ts` | `unifiedSearch` is the FTS-plus-vector pipeline behind the `search` action. |
 | `freshness.ts` | `refreshStaleContent` re-hashes the file-backed sources already in the content store and re-chunks any whose file changed on disk. |
 | `fetch.ts` | `fetchAndConvert` fetches a URL, converts HTML to markdown with `turndown`, and caches the markdown on disk. The cache key is a hash of the source and URL. |
@@ -73,7 +72,7 @@ These are the main names exported from `index.ts`, which re-exports every module
 - `ContentStore` is a class with `indexContent()`, `ftsSearch()`, `deleteBySource()`, and `listStaleSources()`.
 - `chunkMarkdown(text)` and `detectContentType(chunk)` prepare content for indexing.
 - `unifiedSearch(db, opts)` is the pipeline behind the `search` action.
-- `rrfFuse(lists, opts?)` and `proximityRerank(items, query)` are the fusion and rerank functions that `unifiedSearch` combines.
+- `unifiedSearch` uses the memory package rank fusion for word and meaning results.
 - `sanitizeQuery(query, mode?)`, `sanitizeTrigramQuery(query, mode?)`, and `STOPWORDS` build FTS5 queries.
 - `refreshStaleContent(store, opts?)` re-indexes file-backed sources whose hash changed.
 

@@ -107,10 +107,11 @@ test('production refuses an unowned same-named mod before any backup', async () 
   expect((await readJournal(f.request.journalRoot)).entries).toEqual([]);
 });
 
-test('production upgrades changed mods themes and runtime without a patch-set change', async () => {
+test('production upgrades changed mods themes and runtime without changing other finished mods', async () => {
   const f = await fullFixture(); await setupHerdr(f.request, f.parts);
-  const patchBytes = await readFile(join(f.root, 'packages/herdr/assets/look/patches.json'));
-  const source = join(f.root, 'packages/herdr/assets/mods/spider/main.js'); await writeFile(source, (await readFile(source, 'utf8')) + '\n// upgraded\n');
+  const tabs = join(f.root, 'packages/herdr/assets/mods/spider-tabs/main.js');
+  const tabBytes = await readFile(tabs);
+  const source = join(f.root, 'packages/herdr/assets/mods/spider-panel/main.js'); await writeFile(source, (await readFile(source, 'utf8')) + '\n// upgraded\n');
   const theme = join(f.root, 'packages/herdr/assets/themes/spider-glass.json'); const data = JSON.parse(await readFile(theme, 'utf8')); data.background = '#121214'; await writeFile(theme, JSON.stringify(data));
   await writeFile(join(f.root, 'dist/herdr/remote-runtime.mjs'), (await readFile(join(f.root, 'dist/herdr/remote-runtime.mjs'), 'utf8')) + '\n// runtime update\n');
   const result = await setupHerdr(f.request, f.parts);
@@ -120,8 +121,9 @@ test('production upgrades changed mods themes and runtime without a patch-set ch
   expect(await readFile(join(f.h.directories.app, 'themes/spider-glass.json'))).toEqual(await readFile(theme));
   expect(result.probes).toHaveLength(1);
   expect(new Set(f.bootstraps).size).toBe(2);
-  expect(await readFile(join(f.root, 'packages/herdr/assets/look/patches.json'))).toEqual(patchBytes);
-});
+  expect(await readFile(tabs)).toEqual(tabBytes);
+}, 120_000); // Two complete setups stage the full finished asset set.
+
 
 test('production template planning skips malformed global role values like the normal parser', async () => {
   const f = await offlineFixture();

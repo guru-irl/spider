@@ -138,9 +138,9 @@ describe("OrganismWorker.runDrain", () => {
     seed(ctx.db);
     for (let i = 0; i < 3; i++) {
       const row = addMemory(ctx.repoDb, "repo", { category: "insight", content: `cluster seed ${i}` });
-      upsertVector(ctx.repoDb, "memory", row.uuid, new Float32Array(8).fill(1), "test-model");
+      upsertVector(ctx.repoDb, "memory", row.uuid, new Float32Array(384).fill(1), "test-model");
     }
-    const embedder: Embedder = { model: "test", dim: 8, embed: async texts => texts.map(() => new Float32Array(8)) };
+    const embedder: Embedder = { model: "test", dim: 384, embed: async texts => texts.map(() => new Float32Array(384)) };
     const filename = join(paths.scratch("worktree", process.cwd()), `reflection-global-${crypto.randomUUID()}.db`);
     const globalDb = openDbAt(filename, "global");
     try {

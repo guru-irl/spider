@@ -2,8 +2,8 @@
 // Copyright (c) 2026 Gurupungav Narayanan
 import { describe, expect, test } from 'vitest';
 import type { SessionFeed, CoreId, TerminalId, TerminalAddress, SpaceId, RunSummary } from '../contracts.js';
-import * as data from '../../assets/mods/spider/data.js';
-import { projectNotifications, projectPace, projectSessionFacts, projectSpacePanel, notificationText } from '../../assets/mods/spider/data.js';
+import * as data from '../../assets/mods/spider-panel/data.js';
+import { projectNotifications, projectPace, projectSessionFacts, projectSpacePanel, notificationText } from '../../assets/mods/spider-panel/data.js';
 
 const NOW = Date.UTC(2026, 10, 15, 12, 0, 0);
 function feed(id: string, patch: Partial<SessionFeed> = {}): SessionFeed {

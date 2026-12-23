@@ -9,7 +9,7 @@ import { build } from 'vite';
 import { checkSpiderPanel } from './panel-app-check.mjs';
 import { runPanelScene } from './acceptance/i.js';
 import type { SessionFeed, CoreId, TerminalId, TerminalAddress, SpaceId } from '../contracts.js';
-import { projectSpiderPanel, panelSessionState, PANEL_DISCONNECT_MS } from '../../assets/mods/spider/data.js';
+import { projectSpiderPanel, panelSessionState, PANEL_DISCONNECT_MS } from '../../assets/mods/spider-panel/data.js';
 import { FEED_DISCONNECT_MS } from '../../assets/shared/feed.js';
 
 function feed(id: string): SessionFeed {

@@ -49,7 +49,7 @@ it('rollback keeps a later rc edit after setup with a missing newline and an upg
   await writeFile(f.request.config.shellRc, 'export BEFORE=1');
   await setupHerdr(f.request, f.parts);
   await writeFile(f.request.config.shellRc, (await readFile(f.request.config.shellRc, 'utf8')) + 'export AFTER=2\n');
-  const mod = join(f.root, 'packages/herdr/assets/mods/spider/main.js');
+  const mod = join(f.root, 'packages/herdr/assets/mods/spider-panel/main.js');
   await writeFile(mod, (await readFile(mod, 'utf8')) + '\n// upgraded asset\n');
   await setupHerdr(f.request, f.parts);
   await rollbackHerdr(f.request, f.parts);

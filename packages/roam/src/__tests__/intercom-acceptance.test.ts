@@ -4,8 +4,8 @@ import { pathToFileURL } from "node:url";
 // @ts-ignore The executable runner is exercised through its public functions.
 import { buildMatrix, complete, parseOptions, profileIds, storyWorkers } from "../../../../scripts/herdr-e2e.mjs";
 
-it("selects every packaged intercom story serially and never counts missing results as passed", () => {
-  const ids = ["R11", "R12", "R13"];
+it("selects the retained packaged R11 story serially and never counts missing results as passed", () => {
+  const ids = ["R11"];
   expect(parseOptions(["--tier", "headless", "--story", ids.join(",")], {}).ids).toEqual(ids);
   for (const id of ids) {
     expect(profileIds.headless).toContain(id);
@@ -15,7 +15,7 @@ it("selects every packaged intercom story serially and never counts missing resu
   }
   expect(storyWorkers({ tier: "headless", ids })).toBe(1);
   const missing = buildMatrix("headless", ids, []);
-  expect(missing.filter((row: { id: string }) => ids.includes(row.id)).map((row: { result: string }) => row.result)).toEqual(["failed", "failed", "failed"]);
+  expect(missing.filter((row: { id: string }) => ids.includes(row.id)).map((row: { result: string }) => row.result)).toEqual(["failed"]);
   expect(complete(missing, ids)).toBe(false);
 }, 5000);
 

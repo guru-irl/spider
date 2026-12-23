@@ -6,7 +6,7 @@ import { expect, it } from 'vitest';
 import { createUiModules, initView } from './strict-mod-api.mjs';
 import { planReportModFiles } from '../setup/report-assets.js';
 import { createReportClient, type Report } from '../../assets/mods/spider-reports/backend.js';
-import { panelIsShown, selectedSpace } from '../../assets/mods/spider/data.js';
+import { panelIsShown, selectedSpace } from '../../assets/mods/spider-panel/data.js';
 import { identityPill } from '../../assets/shared/look.js';
 import { italicName } from '../../assets/shared/italic.js';
 

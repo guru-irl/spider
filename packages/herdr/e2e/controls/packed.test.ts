@@ -18,14 +18,10 @@ function fixture(): { root: string; packed: string } {
   return { root, packed };
 }
 const spacesAssets = [
-  'spaces/local.js', 'look/spaces-a-sidebar/agents-mod.json', 'agents/grouping.js', 'agents/connections.js', 'agents/console-groups.js',
+  'spaces/local.js', 'spaces/sidebar.js', 'agents/grouping.js', 'agents/connections.js', 'agents/console-groups.js',
   'shared/navigation.js', 'picker/model.js', 'pane/park.js',
-  'picker/main.js', 'picker/mod.json', 'picker/NOTICE', 'mods/spider/sound.js',
-  'toast/main.js', 'toast/mod.json', 'toast/filter.js', 'toast/NOTICE',
-  'look/spaces-a-sidebar/agents-0.1.13.json', 'look/spaces-a-sidebar/agents-0.1.16.json',
-  'look/spaces-a-sidebar/spaces-0.1.13.json', 'look/spaces-a-sidebar/spaces-0.1.16.json',
-  'look/native-navigation-0.1.16.json', 'look/native-panel-0.1.16.json', 'look/native-picker-0.1.16.json',
-  'look/pane-navigation-b.json', 'look/pane-panel-b.json', 'look/pane-picker-b.json', 'shared/pane-service-state.js',
+  'picker/main.js', 'picker/mod.json', 'picker/NOTICE', 'mods/spider-panel/sound.js',
+  'toast/main.js', 'toast/mod.json', 'toast/filter.js', 'toast/NOTICE', 'shared/pane-service-state.js',
 ];
 
 describe('Spaces packed inventories', () => {
@@ -33,7 +29,8 @@ describe('Spaces packed inventories', () => {
     const manifest = JSON.parse(readFileSync('package.json', 'utf8')) as { files: string[] };
     const guard = readFileSync('scripts/assert-bundle-herdr.mjs', 'utf8');
     for (const asset of spacesAssets) {
-      expect(manifest.files).toContain(`packages/herdr/assets/${asset}`);
+      const path = `packages/herdr/assets/${asset}`;
+      expect(manifest.files.some(entry => path === entry || path.startsWith(entry + '/'))).toBe(true);
       expect(guard).toContain(`'${asset}'`);
     }
   });

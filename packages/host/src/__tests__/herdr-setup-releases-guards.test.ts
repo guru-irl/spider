@@ -9,8 +9,6 @@ import { runHerdrCli, type HerdrCliPorts } from '../../../herdr/src/setup/cli.js
 import * as upgradeCheckpoint from '../../../herdr/src/setup/checkpoint.js';
 import type { DoctorItem } from '../../../herdr/src/setup/doctor.js';
 import { setupHerdr, type SetupParts } from '../../../herdr/src/setup/installer.js';
-import { loadSpacesAFiles } from '../../../herdr/src/__tests__/spaces-a-fixture.js';
-import { replaySpacesBRecipe } from '../../../herdr/src/__tests__/spaces-b-fixture.js';
 import { cleanup } from './herdr-setup-fixture.js';
 import { localRelease, fastRelease, lookRelease, verifyItem, nativeKeysFixture, seedUnboundNativeKeys } from './herdr-setup-release-speed-fixture.js';
 
@@ -23,27 +21,15 @@ afterEach(async () => {
   finally { vi.restoreAllMocks(); vi.unstubAllEnvs(); }
 });
 for (const version of ['0.1.13', '0.1.16'] as const) {
-  test(`${version} stages additional records only after the verified A result and replays them in doctor`, async () => {
+  test(`${version} doctor checks the finished mods, reports tampering, and accepts a repeat`, async () => {
     const f = await lookRelease(version), home = f.h.directories.app;
-    const records = { [version]: {
-      agents: [{ id: 'b-arrival-proof', anchor: 'this.spiderNotificationSound.observe(loaded);', replacement: 'this.spiderNotificationSound.observe(loaded); /* additional arrival */' }],
-      picker: [{ id: 'b-picker-proof', anchor: 'export default Picker;', replacement: '/* "$&" */\nexport default Picker;' }],
-      'new-menu': [{ id: 'b-new-menu-proof', anchor: 'export default class NewMenu extends View {', replacement: '/* additional menu */\nexport default class NewMenu extends View {' }],
-    } };
-    const ports = createProductionHerdrCliPorts(f.root, { ...f.h.localEnv, SPIDER_GLOBAL_ROOT: f.h.directories.global }, records);
-    cleanup.push(() => ports.dispose());
-    const parts = { ...await ports.setupParts(f.request), verify: verifyItem(ports, 'clones') };
-    const preflight = await parts.preflight(f.request);
-    expect(preflight.fingerprint).not.toBe((await f.parts.preflight(f.request)).fingerprint);
+    const preflight = await f.parts.preflight(f.request);
     const names = preflight.mods.map(copy => basename(copy.directory));
     expect(names.filter(name => name === 'spider-menu')).toHaveLength(1);
     expect(names.filter(name => name === 'spider-new-menu')).toHaveLength(1);
+    const parts = { ...f.parts, verify: verifyItem(f.ports, 'clones') };
     await setupHerdr(f.request, parts);
-    expect(await readFile(join(home, 'mods/spider-agents/main.js'), 'utf8')).toContain('spider-look:b-arrival-proof');
-    expect(await readFile(join(home, 'mods/spider-picker/main.js'), 'utf8')).toContain('/* "$&" */');
-    expect(await readFile(join(home, 'mods/spider-new-menu/main.js'), 'utf8')).toContain('spider-look:b-new-menu-proof');
-    expect(JSON.parse(await readFile(join(home, 'mods/spider-new-menu/mod.json'), 'utf8')).clonedFrom).toEqual({ name: 'new-menu', version });
-    const doctor = await ports.doctorParts(f.request);
+    const doctor = await f.ports.doctorParts(f.request);
     for (const item of ['mods', 'clones', 'patch-version', 'layout-theme'] as const) expect((await doctor.inspect(item, f.request)).failures).toEqual([]);
     const warnings = (await doctor.inspect('clones', f.request)).warnings ?? [];
     for (const name of ['spider-menu', 'spider-new-menu', 'spider-picker']) expect(warnings).toContainEqual(expect.objectContaining({ code: 'inspection-unavailable', message: expect.stringContaining(name) }));
@@ -69,20 +55,6 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
     await expect(readFile(path)).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
-  test(`${version} additional records cannot bypass guards or write partial clones`, async () => {
-    const f = await fastRelease(version);
-    for (const agents of [
-      [{ id: 'b-empty', anchor: 'this.spiderNotificationSound.observe(loaded);', replacement: '' }],
-      [{ id: 'b-missing', anchor: 'not-an-A-anchor', replacement: 'unused' }],
-      [{ id: 'b-repeat', anchor: 'unused', replacement: 'unused' }, { id: 'b-repeat', anchor: 'unused', replacement: 'unused' }],
-    ]) {
-      const ports = createProductionHerdrCliPorts(f.root, { ...f.h.localEnv, SPIDER_GLOBAL_ROOT: f.h.directories.global }, { [version]: { agents } });
-      try { await expect(setupHerdr(f.request, await ports.setupParts(f.request))).rejects.toMatchObject({ code: expect.stringMatching(/invalid-look-patches|patch-anchor-mismatch/) }); }
-      finally { await ports.dispose(); }
-      await expect(readFile(join(f.h.directories.app, 'mods/spider-agents/main.js'))).rejects.toMatchObject({ code: 'ENOENT' });
-    }
-  });
-
   test(`${version} absent supported native keys remain optional until accepted`, async () => {
     const f = await localRelease(version, 'offline'), path = join(f.h.directories.app, 'keys.json');
     const keys = JSON.parse(await readFile(path, 'utf8'));
@@ -102,24 +74,10 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
     expect(JSON.parse(await readFile(path, 'utf8'))).toEqual(keys);
   });
 
-  test(`${version} production refuses a missing built-in auxiliary asset before writing`, async () => {
+  test(`${version} refuses a missing finished auxiliary asset before writing`, async () => {
     const f = await fastRelease(version);
-    await rm(join(f.h.directories.app, 'mods/pane/close.svg'));
+    await rm(join(f.root, 'packages/herdr/assets/pane/park.js'));
     await expect(setupHerdr(f.request, f.parts)).rejects.toThrow();
-    await expect(readFile(join(f.h.directories.app, 'mods/spider-menu/main.js'))).rejects.toMatchObject({ code: 'ENOENT' });
-  });
-
-  test(`${version} reports a missing built-in directory before installing`, async () => {
-    const f = await fastRelease(version);
-    await rm(join(f.h.directories.app, 'mods/new-menu'), { recursive: true });
-    await expect(setupHerdr(f.request, f.parts)).rejects.toMatchObject({ code: 'upstream-source-unknown', message: expect.stringContaining('new-menu') });
-    await expect(readFile(join(f.h.directories.app, 'mods/spider-menu/main.js'))).rejects.toMatchObject({ code: 'ENOENT' });
-  });
-
-  test(`${version} rejects changes to the stock new-menu before cloning it`, async () => {
-    const f = await fastRelease(version), manifest = join(f.h.directories.app, 'mods/new-menu/mod.json');
-    await writeFile(manifest, (await readFile(manifest, 'utf8')) + '\n');
-    await expect(setupHerdr(f.request, f.parts)).rejects.toMatchObject({ code: 'upstream-source-unknown', message: expect.stringContaining('new-menu') });
     await expect(readFile(join(f.h.directories.app, 'mods/spider-menu/main.js'))).rejects.toMatchObject({ code: 'ENOENT' });
   });
 }

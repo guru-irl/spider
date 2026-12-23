@@ -9,8 +9,6 @@ import { runHerdrCli, type HerdrCliPorts } from '../../../herdr/src/setup/cli.js
 import * as upgradeCheckpoint from '../../../herdr/src/setup/checkpoint.js';
 import type { DoctorItem } from '../../../herdr/src/setup/doctor.js';
 import { setupHerdr, type SetupParts } from '../../../herdr/src/setup/installer.js';
-import { loadSpacesAFiles } from '../../../herdr/src/__tests__/spaces-a-fixture.js';
-import { replaySpacesBRecipe } from '../../../herdr/src/__tests__/spaces-b-fixture.js';
 import { cleanup } from './herdr-setup-fixture.js';
 import { localRelease, fastRelease, lookRelease, verifyItem, nativeKeysFixture, seedUnboundNativeKeys } from './herdr-setup-release-speed-fixture.js';
 

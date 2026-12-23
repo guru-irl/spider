@@ -101,7 +101,7 @@ it('rejects a Herdr offer generated before a completed pause', async () => {
   const hc = vi.spyOn(hcApi, 'createHcClient').mockReturnValue({ caller: async () => terminal, dispose: async () => {} } as never);
   const offer = vi.spyOn(resumeApi, 'offerResume').mockResolvedValue({ terminal, sessionId: session, sessionFile: join(root, 'session.jsonl'), cwd: root, name: null, argv: [], environment: { agentDirectory: root, extensionArguments: [] } } as never);
   const isolated = { processInventory: () => ({} as ReturnType<typeof import('../herdr/process-inventory').createProcessInventory>) };
-  const original = createProductionHerdrCliPorts(root, { ...process.env, SPIDER_GLOBAL_ROOT: root }, {}, {}, isolated);
+  const original = createProductionHerdrCliPorts(root, { ...process.env, SPIDER_GLOBAL_ROOT: root }, {}, isolated);
   let stale: ReturnType<typeof createProductionHerdrCliPorts> | undefined;
   onTestFinished(async () => { await original.dispose(); await stale?.dispose(); hc.mockRestore(); offer.mockRestore(); });
   const request = { config: { globalRoot: root, agentDirectory: root, core: { binary: '/fixture/hc' }, resume: 'offer' }, configPath: join(root, 'config.json') } as never;
@@ -112,7 +112,7 @@ it('rejects a Herdr offer generated before a completed pause', async () => {
   expect(await original.resumeOffer!(request)).toBe(resumeApi.resumeWatchShell(join(root, 'herdr'), terminal as never));
   await setAdmission(root, run, 'normal');
   await beginPause(root, run); await endPause(root, run);
-  stale = createProductionHerdrCliPorts(root, { ...process.env, SPIDER_GLOBAL_ROOT: root, SPIDER_HERDR_RESUME_GENERATION: captured }, {}, {}, isolated);
+  stale = createProductionHerdrCliPorts(root, { ...process.env, SPIDER_GLOBAL_ROOT: root, SPIDER_HERDR_RESUME_GENERATION: captured }, {}, isolated);
   await expect(stale.resume!(request, { sessionId: session, file: join(root, 'session.jsonl'), cwd: root } as never)).rejects.toThrow(/maintenance|resume/i);
 });
 it('resumes once through normal admission with the selected model and cwd', async () => {
@@ -141,7 +141,7 @@ it('refuses ordinary shell resume during roster admission', async () => {
   const root = fixture(), file = join(root, 'session.jsonl');
   writeFileSync(file, 'fixture', { mode: 0o600 });
   await setAdmission(root, run, 'roster');
-  const production = createProductionHerdrCliPorts(root, { SPIDER_GLOBAL_ROOT: root, SPIDER_HERDR_RESUME_GENERATION: '0' }, {}, {}, {
+  const production = createProductionHerdrCliPorts(root, { SPIDER_GLOBAL_ROOT: root, SPIDER_HERDR_RESUME_GENERATION: '0' }, {}, {
     processInventory: () => { throw new Error('unexpected fixture inventory access'); },
   });
   onTestFinished(() => production.dispose());

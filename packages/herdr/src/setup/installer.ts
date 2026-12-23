@@ -200,7 +200,6 @@ export interface SetupParts {
   preflight(request: SetupRequest): Promise<SetupPreflight>;
   stageLook(request: SetupRequest, context: SetupContext, mode: 'export'): Promise<readonly InstallFile[]>;
   installFiles(request: SetupRequest, context: SetupContext): Promise<readonly InstallFile[]>;
-  finalizeLook?(request: SetupRequest, context: SetupContext, staged: readonly InstallFile[]): Promise<readonly InstallFile[]>;
   generateTemplates(request: SetupRequest, context: SetupContext): Promise<readonly InstallFile[]>;
   installResume(request: SetupRequest, context: SetupContext): Promise<readonly InstallFile[]>;
   probeMachineNode(target: ProbeTarget, launch: HcRunRequest): Promise<string>;
@@ -363,10 +362,9 @@ export async function setupHerdr(request: SetupRequest, parts: SetupParts): Prom
     const globalConfigFiles: InstallFile[] = recordConfigPath || previouslyManagedConfig ? [{ path: globalConfigPath, expected: globalConfig.hash, bytes: Buffer.from(JSON.stringify(globalJson, null, 2) + '\n'), managed: { kind: 'json', fields: ['herdr.config'] } }] : [];
     const stagedLook = await parts.stageLook(request, context, 'export');
     const installedFiles = await parts.installFiles(request, context);
-    const finalLook = parts.finalizeLook ? await parts.finalizeLook(request, context, stagedLook) : stagedLook;
     const plans = [
       ...globalConfigFiles,
-      ...finalLook,
+      ...stagedLook,
       ...installedFiles, settingsFile,
       ...await parts.generateTemplates(request, context), notesFile,
       ...await parts.installResume(request, context),

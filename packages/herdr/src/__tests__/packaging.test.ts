@@ -102,24 +102,20 @@ describe.sequential('published Herdr artifact', () => {
       'packages/herdr/assets/themes/spider-glass.json',
       'packages/herdr/assets/shared/feed.js', 'packages/herdr/assets/shared/open-failure.js',
       'packages/herdr/assets/shared/move-progress.js', 'packages/herdr/assets/agents/move-rows.js', 'packages/herdr/assets/toast/move-progress.js',
-      'packages/herdr/assets/spaces/local.js', 'packages/herdr/assets/look/spaces-a-sidebar/agents-mod.json', 'packages/herdr/assets/agents/grouping.js',
+      'packages/herdr/assets/spaces/local.js', 'packages/herdr/assets/agents/grouping.js',
       'packages/herdr/assets/agents/connections.js', 'packages/herdr/assets/agents/console-groups.js',
       'packages/herdr/assets/shared/navigation.js', 'packages/herdr/assets/shared/presentations.js', 'packages/herdr/assets/picker/model.js', 'packages/herdr/assets/pane/park.js', 'packages/herdr/assets/pane/machine.js', 'packages/herdr/assets/pane/actions.js',
       'packages/herdr/assets/machines/picker.js', 'packages/herdr/assets/machines/actions.js',
-      'packages/herdr/assets/picker/main.js', 'packages/herdr/assets/picker/mod.json', 'packages/herdr/assets/picker/NOTICE', 'packages/herdr/assets/mods/spider/sound.js', 'packages/herdr/assets/toast/main.js', 'packages/herdr/assets/toast/mod.json', 'packages/herdr/assets/toast/filter.js', 'packages/herdr/assets/toast/NOTICE',
+      'packages/herdr/assets/picker/main.js', 'packages/herdr/assets/picker/mod.json', 'packages/herdr/assets/picker/NOTICE', 'packages/herdr/assets/mods/spider-panel/sound.js', 'packages/herdr/assets/toast/main.js', 'packages/herdr/assets/toast/mod.json', 'packages/herdr/assets/toast/filter.js', 'packages/herdr/assets/toast/NOTICE',
       ...['main.js', 'model.js', 'catalog.js', 'mod.json', 'LICENSE-LUCIDE.txt', 'icons/rocket.svg']
         .map(file => `packages/herdr/assets/space-icons/${file}`),
-      'packages/herdr/assets/look/spaces-a-sidebar/agents-0.1.13.json', 'packages/herdr/assets/look/spaces-a-sidebar/agents-0.1.16.json',
-      'packages/herdr/assets/look/spaces-a-sidebar/spaces-0.1.13.json', 'packages/herdr/assets/look/spaces-a-sidebar/spaces-0.1.16.json',
-      'packages/herdr/assets/look/spaces-a-goto/menu-0.1.13.json', 'packages/herdr/assets/look/spaces-a-goto/menu-0.1.16.json',
       'packages/herdr/assets/tabs/spider.svg', 'packages/herdr/assets/tabs/autohide.js',
-      'packages/herdr/assets/mods/spider/main.js',
+      'packages/herdr/assets/mods/spider-panel/main.js',
       ...['main.js', 'backend.js', 'mod.json'].map(name => `packages/herdr/assets/mods/spider-reports/${name}`),
       'packages/herdr/assets/mods/spider-rail/main.js', 'packages/herdr/assets/mods/spider-rail/mod.json',
       'packages/herdr/assets/agents/children.js', 'packages/herdr/assets/agents/move.js', 'packages/herdr/assets/agents/move-menu.js', 'packages/herdr/assets/agents/bot.svg', 'packages/herdr/assets/agents/list.svg', 'packages/herdr/assets/agents/bell.svg', 'packages/herdr/assets/agents/chevron-up.svg',
-      'packages/herdr/assets/look/patches.json', 'packages/herdr/assets/look/cross-machine-patches.json', 'packages/herdr/assets/look/layout-edits.json',
-      'packages/herdr/assets/look/native-navigation-0.1.16.json', 'packages/herdr/assets/look/native-panel-0.1.16.json', 'packages/herdr/assets/look/native-picker-0.1.16.json',
-      'packages/herdr/assets/look/pane-navigation-b.json', 'packages/herdr/assets/look/pane-panel-b.json', 'packages/herdr/assets/look/pane-picker-b.json', 'packages/herdr/assets/shared/pane-service-state.js',
+      'packages/herdr/assets/look/layout-edits.json', 'packages/herdr/assets/shared/pane-service-state.js',
+      ...['agents', 'spaces', 'pane', 'tabs', 'chrome', 'menu', 'new-menu'].flatMap(name => [`packages/herdr/assets/mods/spider-${name}/main.js`, `packages/herdr/assets/mods/spider-${name}/mod.json`]),
       'packages/herdr/assets/keys.json', 'packages/herdr/assets/templates/role.md',
       'packages/herdr/assets/templates/role-instructions.md', 'packages/herdr/assets/shell/resume.sh',
       'packages/herdr/LICENSE', 'NOTICE.md', 'LICENSE',
@@ -346,13 +342,13 @@ console.log(JSON.stringify([Object.keys(file).sort(),Object.keys(data).sort()]))
       if (kind === 'truncated licence') replacePackageFile(join(copy, 'licenses/herdr-apache-2.0.txt'), 'Apache License\n');
       if (kind === 'missing asset') rmSync(join(copy, 'packages/herdr/assets/shared/feed.js'));
       if (kind === 'missing parent icon') rmSync(join(copy, 'packages/herdr/assets/agents/corner-up-left.svg'), { force: true });
-      if (kind === 'Node mod global') replacePackageFile(join(copy, 'packages/herdr/assets/mods/spider/data.js'), 'export const bad = globalThis["process"];\n');
+      if (kind === 'Node mod global') replacePackageFile(join(copy, 'packages/herdr/assets/mods/spider-panel/data.js'), 'export const bad = globalThis["process"];\n');
       if (kind === 'invalid runtime syntax') replacePackageFile(join(copy, 'dist/herdr/remote-runtime.mjs'), 'export {\n');
       if (kind === 'frozen built-in mod') {
         mkdirSync(join(copy, 'packages/herdr/assets/mods/agents'), { recursive: true });
         replacePackageFile(join(copy, 'packages/herdr/assets/mods/agents/main.js'), 'export {};\n');
       }
-      if (kind === 'Node mod API') replacePackageFile(join(copy, 'packages/herdr/assets/mods/spider/data.js'), 'import fs from "node:fs";\nexport const bad = fs;\n');
+      if (kind === 'Node mod API') replacePackageFile(join(copy, 'packages/herdr/assets/mods/spider-panel/data.js'), 'import fs from "node:fs";\nexport const bad = fs;\n');
       if (kind === 'external remote import') replacePackageFile(join(copy, 'dist/herdr/remote-runtime.mjs'), 'import "@spider/context";\n');
       if (kind === 'extra runtime') replacePackageFile(join(copy, 'dist/herdr/metrics-runtime.mjs'), 'export {};\n');
       await expect(runAsync(['scripts/assert-bundle.mjs', '--root', copy])).rejects.toThrow(new RegExp(kind.startsWith('Node mod') ? 'Node API' : kind === 'external remote import' ? 'non-builtin' : kind === 'missing asset' ? 'feed.js' : kind === 'missing parent icon' ? 'corner-up-left.svg' : 'Herdr'));

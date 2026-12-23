@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: MIT
 import { expect, test, vi } from 'vitest';
 import { readFile } from 'node:fs/promises';
-import { join } from 'node:path';
-import shippedPatches from '../../assets/look/patches.json' with { type: 'json' };
-import { applyLookPatches, type HerdrClones, type LookPatchSet } from '../look/patches.js';
+import * as connections from '../../assets/agents/connections.js';
+import * as paneState from '../../assets/shared/pane-service-state.js';
+import * as navigation from '../../assets/shared/navigation.js';
+import * as quickExit from '../../assets/agents/quick-exit.js';
+// @ts-expect-error Herdr loads this asset directly.
+import * as moveProgress from '../../assets/shared/move-progress.js';
+import * as sound from '../../assets/mods/spider-panel/sound.js';
 import * as children from '../../assets/agents/children.js';
 import * as sharedFeed from '../../assets/shared/feed.js';
 import { HerdrLabelContract } from '../contracts.js';
@@ -72,32 +76,27 @@ test('a failed panel watch polls at a bounded cadence, re-arms and resumes event
 });
 
 
-test.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('the production sidebar re-arms a failed watch after its bounded fallback and receives later events', async () => {
-  const clones = {} as HerdrClones;
-  for (const name of ['agents', 'spaces', 'pane', 'tabs', 'workspace-chrome'] as const) clones[name] = { name: `spider-${name}`, clonedFrom: { name, version: '0.1.12' }, files: {
-    'main.js': await readFile(join(process.env.SPIDER_HERDR_MOD_FIXTURE!, name, 'main.js'), 'utf8'),
-    'mod.json': await readFile(join(process.env.SPIDER_HERDR_MOD_FIXTURE!, name, 'mod.json'), 'utf8'),
-  } };
-  const patched = await applyLookPatches(clones, shippedPatches as LookPatchSet);
+test('the production sidebar re-arms a failed watch after its bounded fallback and receives later events', async () => {
+  const source = await readFile(new URL('../../assets/mods/spider-agents/main.js', import.meta.url), 'utf8');
   let now = 10000, revision = 1, wake: (() => void) | undefined;
   const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
   const listings: number[] = [], watched: string[] = [], timers: { ms: number; tick(cx: unknown): void }[] = [];
-  const ports = { ...children, ...sharedFeed, View: class {},
+  const ports = { ...children, ...sharedFeed, ...connections, ...paneState, ...navigation, ...quickExit, ...moveProgress, ...sound, View: class {}, herdr: { checking: () => false, settings: () => ({ zoom: 1 }) }, hc: async () => ({ code: 0, stdout: '{"machines":[]}' }), shared: () => null, setShared() {}, openOverlay() {}, closeOverlay() {}, spiderPlaySound() {}, spiderPostToast() {}, window: () => ({}), layout: () => ({}), globalThis: { window: { sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} }, viewport_size: () => ({ width: 900, height: 600 }) } }, nextCommand: async () => { throw new Error('fixture command stream closed'); },
     props: () => ({ labelContract: HerdrLabelContract, feedRoot: '/fixture/feeds', nodePath: '/fixture/node', cliPath: '/fixture/cli.mjs' }),
     createFeedReader: () => ({ read: async () => { listings.push(now); return { feeds: [{ ...panelFeed(), revision }], errors: [] }; } }),
     exec: async () => { throw new Error('Unexpected reader process'); },
     watchFolder: (path: string) => { watched.push(path); return watched.length === 1 ? Promise.reject(new Error('ENOENT')) : new Promise<void>(resolve => { wake = resolve; }); },
     localStorage: { removeItem: () => {}, getItem: () => null, setItem() {} },
   };
-  const code = patched.agents.files['main.js'].replace(/^(?:\/\* spider-look:[a-z0-9-]+ \*\/)?import .*;\s*$/gm, '').replace('export default class ', 'class ').replaceAll('export function ', 'function ');
+  const code = source.replace(/^(?:\/\* spider-look:[a-z0-9-]+ \*\/)*import .*;\s*$/gm, '').replace('export default class ', 'class ').replaceAll('export function ', 'function ');
   const name = /class (\w+) extends View/.exec(code)![1];
   const Agents = new Function('ports', `const { ${Object.keys(ports).join(', ')} } = ports; ${code}; return ${name};`)(ports);
-  const cx: any = { notify() {}, spawn: (fn: (cx: any) => Promise<unknown>) => fn(cx), timer: { every: (ms: number, tick: (cx: unknown) => void) => timers.push({ ms, tick }) } };
+  const cx: any = { notify() {}, spawn: (fn: (cx: any) => Promise<unknown>) => fn(cx), timer: { after: () => ({ cancel() {} }), every: (ms: number, tick: (cx: unknown) => void) => timers.push({ ms, tick }) } };
   const settle = async () => { for (let i = 0; i < 30; i++) await Promise.resolve(); };
   try {
     const view = new Agents(); view.init({}, cx); await settle();
-    for (let i = 0; i < 6; i++) { now += 5000; revision++; timers.filter(t => t.ms === 5000).forEach(t => t.tick(cx)); await settle(); }
-    now += 5000; revision++; wake?.(); await settle(); timers.filter(t => t.ms === 5000).forEach(t => t.tick(cx)); await settle();
+    for (let i = 0; i < 6; i++) { now += 5000; revision++; timers.filter(t => t.ms === 1000).forEach(t => t.tick(cx)); await settle(); }
+    now += 5000; revision++; wake?.(); await settle(); timers.filter(t => t.ms === 1000).forEach(t => t.tick(cx)); await settle();
     expect(listings).toEqual([10000, 15000, 20000, 25000, 30000, 35000, 40000, 45000]);
     expect(watched).toEqual(Array(3).fill('/fixture/feeds/sessions'));
     expect(view.spiderFeeds[0].revision).toBe(8);

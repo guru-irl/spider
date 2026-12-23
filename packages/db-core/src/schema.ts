@@ -136,7 +136,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(uuid UNINDEXED, categor
 CREATE TABLE IF NOT EXISTS vector_map (
   rowid INTEGER PRIMARY KEY, owner_kind TEXT NOT NULL,
   owner_id TEXT NOT NULL, model TEXT NOT NULL, dim INTEGER NOT NULL,
-  embedding BLOB   -- raw little-endian float32[dim]; brute-force cosine + reembed source
+  embedding BLOB   -- raw little-endian float32[dim]; native index repair source
 );
 CREATE TABLE IF NOT EXISTS embed_queue (
   id INTEGER PRIMARY KEY, owner_kind TEXT NOT NULL, owner_id TEXT NOT NULL,
@@ -289,7 +289,7 @@ CREATE TABLE IF NOT EXISTS events (
 CREATE TABLE IF NOT EXISTS vector_map (
   rowid INTEGER PRIMARY KEY, owner_kind TEXT NOT NULL,
   owner_id TEXT NOT NULL, model TEXT NOT NULL, dim INTEGER NOT NULL,
-  embedding BLOB   -- raw little-endian float32[dim]; brute-force cosine + reembed source
+  embedding BLOB   -- raw little-endian float32[dim]; native index repair source
 );
 CREATE TABLE IF NOT EXISTS embed_queue (
   id INTEGER PRIMARY KEY, owner_kind TEXT NOT NULL, owner_id TEXT NOT NULL,

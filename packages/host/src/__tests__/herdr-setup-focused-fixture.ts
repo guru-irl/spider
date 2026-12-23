@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { readFile, writeFile } from 'node:fs/promises';
-import type { SpacesALookVersion } from '@spider/herdr/look/patches';
+import type { SpacesALookVersion } from '@spider/herdr/look/layout';
 import { fixture, type FixtureOptions, type SetupFixture } from './herdr-setup-fixture.js';
 
 // Keep actual app subprocess calls. Static reads need no Node startup, while

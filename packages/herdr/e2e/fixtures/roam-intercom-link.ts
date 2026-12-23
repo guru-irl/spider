@@ -249,7 +249,14 @@ exec ${quote(process.execPath)} "$@"
     return startFixtureBroker(suite, env, machine.agent, `${side}-broker-${brokers.length + 1}`, brokers,
       build[side].intercomBroker, options.timing ? ['--import', timingPreload] : []);
   };
-  const broker = { hub: await startBroker('hub'), box: await startBroker('box') };
+  // Staging homes and starting Pi can exceed a broker's five-second empty-session lifetime.
+  // Hold a real registration until teardown; the proof still uses the Pi endpoints below.
+  const keepBrokers = options.hub === 'deployed' || options.box === 'deployed';
+  const hubBroker = await startBroker('hub');
+  if (keepBrokers) await socketPeer(hub);
+  const boxBroker = await startBroker('box');
+  if (keepBrokers) await socketPeer(box);
+  const broker = { hub: hubBroker, box: boxBroker };
   async function launch(machine: V0FixtureMachine, session: { id: string; file: string; cwd: string }, name: string): Promise<LinkEndpoint> {
     const { id, file, cwd } = session;
     const pi = await launchFixturePi(suite, machine.env, cwd, file, name, id, `${name}-${sessions.length + 1}`, sessions);

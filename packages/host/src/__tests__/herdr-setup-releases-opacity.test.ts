@@ -10,8 +10,6 @@ import * as upgradeCheckpoint from '../../../herdr/src/setup/checkpoint.js';
 import type { DoctorItem } from '../../../herdr/src/setup/doctor.js';
 import { setupHerdr, undoHerdrUpgrade, type SetupParts } from '../../../herdr/src/setup/installer.js';
 import { applyFiles, prepareBackups, readJournal, snapshot } from '../../../herdr/src/setup/backup.js';
-import { loadSpacesAFiles } from '../../../herdr/src/__tests__/spaces-a-fixture.js';
-import { replaySpacesBRecipe } from '../../../herdr/src/__tests__/spaces-b-fixture.js';
 import { cleanup } from './herdr-setup-fixture.js';
 import { localRelease, fastRelease, lookRelease, verifyItem, nativeKeysFixture, seedUnboundNativeKeys } from './herdr-setup-release-speed-fixture.js';
 
@@ -93,9 +91,10 @@ test('0.1.18 refuses to replace a legacy layout edited after reading the user op
   const edit = JSON.stringify({ cell_background_opacity: 0.4 });
   await expect(setupHerdr(request, {
     ...parts,
-    finalizeLook: async (request, context, staged) => {
+    installFiles: async (request, context) => {
+      const files = await parts.installFiles(request, context);
       await writeFile(path, edit);
-      return await parts.finalizeLook?.(request, context, staged) ?? staged;
+      return files;
     },
   })).rejects.toMatchObject({ code: 'concurrent-settings-edit' });
   expect(await readFile(path, 'utf8')).toBe(edit);

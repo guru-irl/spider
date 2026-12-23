@@ -68,27 +68,14 @@ test('generated picker mods have isolated private configuration and entry points
   const f = await createClientFixture();
   try {
     const { planPaneModFiles } = await import('../setup/pane-assets.js');
-    const files = await planPaneModFiles({ assetsRoot: new URL('../../assets/', import.meta.url).pathname, appHome: f.root, nodePath: process.execPath, cliPath: join(f.root, 'cli.mjs'), fonts: {}, modIds: ['spider-machine-picker', 'spider-machine-picker-right', 'spider-machine-picker-down'] });
+    const files = await planPaneModFiles({ appHome: f.root, nodePath: process.execPath, cliPath: join(f.root, 'cli.mjs'), roamCliPath: join(f.root, 'roam.mjs'), fonts: {} });
     for (const [suffix, place] of [['', 'tab'], ['-right', 'right'], ['-down', 'down']]) {
       const directory = join(f.root, 'mods', 'spider-machine-picker' + suffix);
-      expect(files.find(file => file.path === join(directory, 'main.js'))!.bytes.toString()).toContain(`machinePickerView(${JSON.stringify(place)})`);
+      const main = await readFile(new URL(`../../assets/mods/spider-machine-picker${suffix}/main.js`, import.meta.url), 'utf8');
+      expect(main).toContain(`machinePickerView(${JSON.stringify(place)})`);
       const config = files.find(file => file.path === join(directory, 'config.json'))!; expect(config.mode).toBe(0o600); expect(JSON.parse(config.bytes.toString())).toMatchObject({ version: 1, checkMode: false, nodePath: process.execPath });
-      expect(files.some(file => file.path === join(directory, 'picker.js'))).toBe(true); expect(files.some(file => file.path === join(directory, 'actions.js'))).toBe(true);
     }
-    expect(files.some(file => file.path.endsWith('spider-pane-waiting/main.js'))).toBe(true);
-  } finally { await f.close(); }
-});
-
-test('menu action files are staged only for admitted menu mods', async () => {
-  const f = await createClientFixture();
-  try {
-    const { planPaneModFiles } = await import('../setup/pane-assets.js');
-    for (const names of [[], ['spider-menu'], ['spider-new-menu'], ['spider-menu', 'spider-new-menu']]) {
-      const files = await planPaneModFiles({ assetsRoot: new URL('../../assets/', import.meta.url).pathname, appHome: f.root, nodePath: process.execPath, cliPath: join(f.root, 'cli.mjs'), fonts: {}, modIds: names });
-      for (const name of ['spider-menu', 'spider-new-menu']) {
-        expect(files.some(file => file.path === join(f.root, 'mods', name, 'machines/actions.js')), name).toBe(names.includes(name));
-      }
-    }
+    expect(files.map(file => file.path)).toHaveLength(4);
   } finally { await f.close(); }
 });
 
@@ -148,7 +135,7 @@ test('setup refuses an existing nonprivate picker config without rewriting it', 
   try {
     const { planPaneModFiles } = await import('../setup/pane-assets.js'), directory = join(f.root, 'mods/spider-machine-picker'), config = join(directory, 'config.json');
     await mkdir(directory, { recursive: true }); await writeFile(config, '{"private":"unchanged"}', { mode: 0o600 }); await chmod(config, 0o644);
-    await expect(planPaneModFiles({ assetsRoot: new URL('../../assets/', import.meta.url).pathname, appHome: f.root, nodePath: process.execPath, cliPath: join(f.root, 'cli.mjs'), fonts: {}, modIds: ['spider-machine-picker'] })).rejects.toMatchObject({ code: 'picker-config-insecure', message: expect.stringContaining(`chmod 600 '${config}'`) });
+    await expect(planPaneModFiles({ appHome: f.root, nodePath: process.execPath, cliPath: join(f.root, 'cli.mjs'), roamCliPath: join(f.root, 'roam.mjs'), fonts: {} })).rejects.toMatchObject({ code: 'picker-config-insecure', message: expect.stringContaining(`chmod 600 '${config}'`) });
     expect(await readFile(config, 'utf8')).toBe('{"private":"unchanged"}');
   } finally { await f.close(); }
 });

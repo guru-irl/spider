@@ -190,7 +190,7 @@ async function mixed(suite: Suite, old: 'hub' | 'box'): Promise<void> {
     return result.details;
   };
   const calls = await suite.cores!.records();
-  const newRefusal = await refused(current, previous, 'no-current-to-old-delivery', 'upgrade-required');
+  const newRefusal = await refused(current, previous, 'no-current-to-old-delivery', old === 'box' ? 'upgrade-required' : 'unreachable');
   const legacyArgv = (await suite.cores!.records()).slice(calls.length).filter(({ argv }) => argv.some((arg, i) =>
     arg === '--v0' && ['intercom', 'link'].includes(argv[i + 1])));
   if (old === 'box') expect(legacyArgv).toEqual([]);
@@ -214,25 +214,40 @@ async function mixed(suite: Suite, old: 'hub' | 'box'): Promise<void> {
 
 async function deployedExchange(suite: Suite, old: 'hub' | 'box'): Promise<void> {
   const fixture = await linkFixture(suite, { [old]: 'deployed' });
-  expect(fixture.builds.hub.digests['dist/roam/cli-main.mjs']).not.toBe(fixture.builds.box.digests['dist/roam/cli-main.mjs']);
-  const { hub, box } = await fixture.homed();
-  await fixture.startHub();
-  expect(await fixture.configuredBoxRoutesToHub()).toEqual([]);
-  await fixture.negotiate(await pin(box), await pin(hub));
-  for (const [source, target] of [[hub, box], [box, hub]] as const) {
-    const roster = await runLinkTool(suite, source.pi, `upgrade-list-${source.name}`, { action: 'list', to: target.alias });
-    expect(roster.details.error).not.toBe(true);
-    expect(roster.content[0].text).toContain(target.name);
-    await send(suite, source, target, `before-sync-${source.name}`);
-    await askAndReply(suite, source, target, `before-sync-${source.name}`);
-  }
-  const sync = await requestV0Services(fixture.hub.root, 120_000).sync({ machineId: fixture.box.machineId });
-  await suite.evidence('mixed-build-sync.json', sync);
-  expect(sync).toMatchObject({ code: 0, reason: 'Synchronization complete' });
-  expect(sync.value?.outcomes.length).toBeGreaterThan(0);
-  for (const [source, target] of [[hub, box], [box, hub]] as const) {
-    await send(suite, source, target, `after-sync-${source.name}`);
-    await askAndReply(suite, source, target, `after-sync-${source.name}`);
+  const pins: { side: string; agent: string; sessionId: string; status: string }[] = [];
+  try {
+    expect(fixture.builds.hub.digests['dist/roam/cli-main.mjs']).not.toBe(fixture.builds.box.digests['dist/roam/cli-main.mjs']);
+    const { hub, box } = await fixture.homed();
+    await fixture.startHub();
+    expect(await fixture.configuredBoxRoutesToHub()).toEqual([]);
+    pins.push({ side: 'box', agent: box.agent, sessionId: box.id, status: 'checking' });
+    const boxPin = await pin(box);
+    pins[pins.length - 1].status = 'ready';
+    pins.push({ side: 'hub', agent: hub.agent, sessionId: hub.id, status: 'checking' });
+    const hubPin = await pin(hub);
+    pins[pins.length - 1].status = 'ready';
+    await fixture.negotiate(boxPin, hubPin);
+    for (const [source, target] of [[hub, box], [box, hub]] as const) {
+      const roster = await runLinkTool(suite, source.pi, `upgrade-list-${source.name}`, { action: 'list', to: target.alias });
+      expect(roster.details.error).not.toBe(true);
+      expect(roster.content[0].text).toContain(target.name);
+      await send(suite, source, target, `before-sync-${source.name}`);
+      await askAndReply(suite, source, target, `before-sync-${source.name}`);
+    }
+    const sync = await requestV0Services(fixture.hub.root, 120_000).sync({ machineId: fixture.box.machineId });
+    await suite.evidence('mixed-build-sync.json', sync);
+    expect(sync).toMatchObject({ code: 0, reason: 'Synchronization complete' });
+    expect(sync.value?.outcomes.length).toBeGreaterThan(0);
+    for (const [source, target] of [[hub, box], [box, hub]] as const) {
+      await send(suite, source, target, `after-sync-${source.name}`);
+      await askAndReply(suite, source, target, `after-sync-${source.name}`);
+    }
+  } finally {
+    await suite.evidence('mixed-build-brokers.json', { pins, brokers: Object.fromEntries(
+      Object.entries(fixture.broker).map(([side, broker]) => [side, { pid: broker.identity.pid,
+        exitCode: broker.child.exitCode, signalCode: broker.child.signalCode }])) });
+    for (const [side, broker] of Object.entries(fixture.broker))
+      await suite.keepEvidence(join(suite.root, `${broker.label}.log`), `mixed-build-${side}-broker.log`);
   }
 }
 

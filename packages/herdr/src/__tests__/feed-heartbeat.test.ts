@@ -10,7 +10,7 @@ import * as publisher from '../feed/publisher.js';
 import * as writer from '../feed/writer.js';
 import * as codec from '../../assets/shared/feed.js';
 import { createSnapshots } from '../feed/reader.js';
-import { panelSessionState, projectSpaceNotifications } from '../../assets/mods/spider/data.js';
+import { panelSessionState, projectSpaceNotifications } from '../../assets/mods/spider-panel/data.js';
 import type { Owner, SessionFeed } from '../contracts.js';
 let root: string | undefined;
 afterEach(async () => { vi.restoreAllMocks(); if (root) await rm(root, { recursive: true, force: true }); root = undefined; });

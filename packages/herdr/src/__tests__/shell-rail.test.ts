@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { describe, expect, it } from 'vitest';
-import * as data from '../../assets/mods/spider/data.js';
-import type { DockButton } from '../../assets/mods/spider/data.js';
+import * as data from '../../assets/mods/spider-panel/data.js';
+import type { DockButton } from '../../assets/mods/spider-panel/data.js';
 
 function scene(active = 'reports', hidden = true) {
   const body = { id: 'panel-body', type: 'stack', active, children: ['reports', 'spider', 'ext-notes-panel'].map(id => ({ id })) };

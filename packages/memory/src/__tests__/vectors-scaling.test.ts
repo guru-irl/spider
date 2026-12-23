@@ -2,19 +2,18 @@ import { afterEach, expect, it, vi } from "vitest";
 import { mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
-import { performance } from "node:perf_hooks";
 import { openDbAt, paths, type Db } from "@spider/db-core";
 import { hasEmbeddingWork, invalidOwnerSql, repairStaleVectors, repairMissingVectors, upsertVector } from "../embeddings/vectors";
 
 let root: string, db: Db;
 afterEach(() => { vi.restoreAllMocks(); db?.close(); if (root) rmSync(root, { recursive: true, force: true }); });
-it("keeps idle probes and stale repair bounded at 6000 fully vectorized content chunks", () => {
+it("keeps idle probe and stale repair growth near the growth in content chunks", () => {
   root = join(paths.globalRoot, `vector-scaling-${randomUUID()}`); mkdirSync(root);
   db = openDbAt(join(root, "fixture.db"), "worktree");
   const insert = db.prepare("INSERT INTO content(id, source, chunk, created_at) VALUES (?, 'fixture', 'fixture chunk', 1)");
   const vector = new Float32Array(384); vector[0] = 1;
   let inserted = 0;
-  const samples: Array<{ chunks: number; probeMs: number; repairMs: number }> = [];
+  const samples: Array<{ chunks: number; probeUs: number; repairUs: number }> = [];
   for (const chunks of [1000, 3000, 6000]) {
     db.raw.transaction(() => {
       for (; inserted < chunks; inserted++) {
@@ -25,19 +24,19 @@ it("keeps idle probes and stale repair bounded at 6000 fully vectorized content 
     const measure = (scan: () => unknown) => {
       const times: number[] = [];
       for (let i = 0; i < 5; i++) {
-        const start = performance.now(); scan(); times.push(performance.now() - start);
+        const start = process.cpuUsage(); scan();
+        const elapsed = process.cpuUsage(start); times.push(elapsed.user + elapsed.system);
       }
       return times.sort((a, b) => a - b)[2];
     };
-    samples.push({ chunks, probeMs: measure(() => expect(hasEmbeddingWork(db)).toBe(false)),
-      repairMs: measure(() => expect(db.raw.transaction(() => repairStaleVectors(db)).immediate()).toBe(0)) });
+    samples.push({ chunks, probeUs: measure(() => expect(hasEmbeddingWork(db)).toBe(false)),
+      repairUs: measure(() => expect(db.raw.transaction(() => repairStaleVectors(db)).immediate()).toBe(0)) });
   }
-  console.log("content scan timings (median of five, ms)", JSON.stringify(samples));
-  if (!process.env.CI) {
-    // Wall-clock bounds are local evidence; shared CI runners are too noisy, so CI keeps the plan assertion below.
-    expect(samples[2].probeMs).toBeLessThan(60);
-    expect(samples[2].repairMs).toBeLessThan(60);
-  }
+  console.log("content scan CPU time (median of five, microseconds)", JSON.stringify(samples));
+  // Allow twice the ideal linear growth for noise; a quadratic scan grows 36x.
+  const growthLimit = 2 * samples[2].chunks / samples[0].chunks;
+  expect(samples[2].probeUs / samples[0].probeUs).toBeLessThan(growthLimit);
+  expect(samples[2].repairUs / samples[0].repairUs).toBeLessThan(growthLimit);
   const plan = db.prepare(`EXPLAIN QUERY PLAN SELECT 1 FROM vector_map m WHERE ${invalidOwnerSql(db, "m")}`).all() as { detail: string }[];
   expect(plan.some(row => /SEARCH x USING INTEGER PRIMARY KEY/.test(row.detail))).toBe(true);
 });

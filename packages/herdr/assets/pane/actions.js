@@ -118,7 +118,7 @@ export function capturePaneAction(host, paneId, snapshot) {
     unknownProxy: candidates.length > 0 && !verified };
 }
 
-// The pane header's closePane (look/patches.json) asks before it ends a pi session; the menu asks the same way.
+// The pane header's closePane asks before it ends a pi session; the menu asks the same way.
 function closeFromMenu(host, ctx) {
   const pane = host.panes().find(row => row.pane === ctx.pane.pane), args = { pane: ctx.pane.pane };
   const session = Boolean(pane?.terminal && (pane.app === 'pi' || pane.program?.key === 'pi' || ctx.header.labels['spider.kind'] === 'session'));

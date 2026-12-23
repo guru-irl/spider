@@ -36,7 +36,7 @@ test('semantic pi and app saves preserve bytes and journal without another cutov
 test('an artifact-only upgrade does not repeat a settled cutover', async () => {
   const f = await fastFixture(); const cutover = vi.spyOn(f.parts, 'cutover');
   await setupHerdr(f.request, f.parts);
-  const source = join(f.root, 'packages/herdr/assets/mods/spider/main.js');
+  const source = join(f.root, 'packages/herdr/assets/mods/spider-panel/main.js');
   await writeFile(source, (await readFile(source, 'utf8')) + '\n// updated panel\n');
   expect((await setupHerdr(f.request, f.parts)).writes).toContain(join(f.h.directories.app, 'mods/spider-panel/main.js'));
   expect(cutover).toHaveBeenCalledTimes(1);

@@ -3,7 +3,7 @@
 import { readFileSync } from 'node:fs';
 import { createUiModules, initView } from './strict-mod-api.mjs';
 import { describe, expect, it } from 'vitest';
-import * as data from '../../assets/mods/spider/data.js';
+import * as data from '../../assets/mods/spider-panel/data.js';
 import { italicName } from '../../assets/shared/italic.js';
 import { identityPill } from '../../assets/shared/look.js';
 import { panelIpcArgv, parseFeed, parsePanelIpcArgv, parseSessionIpcReply } from '../../assets/shared/feed.js';

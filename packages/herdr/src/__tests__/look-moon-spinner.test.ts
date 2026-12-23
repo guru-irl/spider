@@ -3,43 +3,19 @@
 import { readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { expect, test } from 'vitest';
-import patches from '../../assets/look/patches.json' with { type: 'json' };
-import crossMachine from '../../assets/look/cross-machine-patches.json' with { type: 'json' };
 import { ACTIVITY_FRAMES } from '../../../ui/src/icons.js';
 import { cleanDisplayName, middlePath } from '../../assets/shared/feed.js';
 import { identityPill } from '../../assets/shared/look.js';
-import { applyLookPatches, selectLookPatches, type HerdrClones, type LookPatchSet } from '../look/patches.js';
-import { applyCrossMachinePatches, selectCrossMachinePatches } from '../look/cross-machine.js';
-import { loadSpacesAFiles, type SpacesAVersion } from './spaces-a-fixture.js';
+import { italicName } from '../../assets/shared/italic.js';
 import { createUiModules, tabBarHeight } from './strict-mod-api.mjs';
 
 type Element = { items: (Element | string)[]; styles: Record<string, unknown[]>; asset?: string };
 function all(root: Element): Element[] {
   return [root, ...root.items.filter((item): item is Element => typeof item !== 'string').flatMap(all)];
 }
-async function sources(version: '0.1.12' | SpacesAVersion): Promise<Record<string, string>> {
-  if (version === '0.1.12') {
-    const clones = {} as HerdrClones;
-    for (const kind of ['agents', 'spaces', 'pane', 'tabs', 'workspace-chrome'] as const) clones[kind] = {
-      name: `spider-${kind}`, clonedFrom: { name: kind, version },
-      files: Object.fromEntries(await Promise.all(['main.js', 'mod.json'].map(async file => [file, await readFile(new URL(`./fixtures/herdr-${version}/mods/${kind}/${file}`, import.meta.url), 'utf8')]))),
-    };
-    const result = await applyLookPatches(clones, patches as LookPatchSet);
-    return Object.fromEntries(Object.entries(result).map(([kind, clone]) => [kind, clone.files['main.js']]));
-  }
-  const files = loadSpacesAFiles(version);
-  const kinds = ['agents', 'spaces', 'pane', 'tabs', 'workspace-chrome', 'menu', 'new-menu'] as const;
-  const clones = Object.fromEntries(kinds.map(kind => [kind, {
-    name: `spider-${kind}`, clonedFrom: { name: kind, version }, files: files[kind],
-  }])) as unknown as HerdrClones;
-  const recipe = selectLookPatches(patches as LookPatchSet, version);
-  const staged = await applyLookPatches(clones, { ...recipe, mods: { ...recipe.mods, 'new-menu': [] } }, { requireCompleteSources: true });
-  for (const derived of recipe.recipe!.derivedFiles) {
-    const clone = staged[derived.mod as keyof HerdrClones];
-    if (clone) clone.files = { ...clone.files, [derived.file]: readFileSync(new URL(`../../assets/${derived.asset}`, import.meta.url), 'utf8') };
-  }
-  const result = applyCrossMachinePatches(Object.fromEntries(kinds.map(kind => [kind, staged[kind]!.files])), selectCrossMachinePatches(crossMachine, version));
-  return Object.fromEntries(Object.entries(result).map(([kind, files]) => [kind, files['main.js']]));
+async function sources(): Promise<Record<string, string>> {
+  const kinds = ['agents', 'spaces', 'pane', 'tabs', 'chrome', 'menu', 'new-menu'];
+  return Object.fromEntries(await Promise.all(kinds.map(async kind => [kind, await readFile(new URL(`../../assets/mods/spider-${kind}/main.js`, import.meta.url), 'utf8')])));
 }
 function render(source: string, mod: 'agents' | 'tabs' | 'pane', status: string, tab?: { program: { key?: string; name: string; icon: string }; sidebarWidth: number; trafficLightsX?: number; terminalLabels?: Record<string, string> }): Element {
   const ui = createUiModules();
@@ -49,7 +25,7 @@ function render(source: string, mod: 'agents' | 'tabs' | 'pane', status: string,
     .replace(/^import .*;\s*$/gm, '').replace(/export /g, '');
   const machine = new Function('div', `${machineCode}; return { panePresentation, paneTargetFacts, resolvePaneHeaderFacts, renderMachinePill, initPaneHeaderProjection, closePaneHeaderProjection };`)(ui['gpui-kit'].div);
   const ports: Record<string, unknown> = {
-    View: ui['gpui-kit'].View, div: ui['gpui-kit'].div, h_flex: ui['gpui-base'].h_flex, v_flex: ui['gpui-base'].v_flex, cleanDisplayName, middlePath, identityPill, ...machine,
+    italicName, SpiderItalicTextView: ui['gpui-base'].TextView, View: ui['gpui-kit'].View, div: ui['gpui-kit'].div, h_flex: ui['gpui-base'].h_flex, v_flex: ui['gpui-base'].v_flex, cleanDisplayName, middlePath, identityPill, ...machine,
     svg: (asset: string) => Object.assign(ui['gpui-kit'].svg(), { asset }),
     image: (asset: string) => Object.assign(ui['gpui-kit'].image(), { asset }),
     props: () => ({ pane: 'p1' }),
@@ -73,8 +49,8 @@ function render(source: string, mod: 'agents' | 'tabs' | 'pane', status: string,
   return view.render({ notify() {} });
 }
 
-test('0.1.18 tab labels do not show program icons', async () => {
-  const source = (await sources('0.1.18')).tabs!;
+test('finished tab labels do not show program icons', async () => {
+  const source = (await sources()).tabs!;
   const assets = (program: { key?: string; name: string; icon: string }) => {
     const row = render(source, 'tabs', 'working', { program, sidebarWidth: 268 });
     return all(all(row).find(node => node.styles.id?.[0] === 'tab-tab')!).flatMap(node => node.asset ? [node.asset] : []);
@@ -84,8 +60,8 @@ test('0.1.18 tab labels do not show program icons', async () => {
   expect(assets({ key: 'shell', name: 'Shell', icon: 'shell.svg' })).toEqual([]);
 });
 
-test('0.1.18 keeps tabs flush unless the traffic lights need room', async () => {
-  const source = (await sources('0.1.18')).tabs!;
+test('finished tabs stay flush unless the traffic lights need room', async () => {
+  const source = (await sources()).tabs!;
   const program = { name: 'Shell', icon: 'shell.svg' };
   expect.soft(render(source, 'tabs', 'idle', { program, sidebarWidth: 268 }).styles.pl).toEqual([0]);
   expect(render(source, 'tabs', 'idle', { program, sidebarWidth: 8, trafficLightsX: -40 }).styles.pl).toEqual([16]);
@@ -96,9 +72,10 @@ const flippedMoon = [
   '\uE3D5', '\uE3D3', '\uE3D1', '\uE3CF', '\uE3CD', '\uE3CB', '\uE3C9',
 ];
 
-for (const version of ['0.1.12', '0.1.13', '0.1.16', '0.1.18'] as const) {
+{
+  const version = 'finished';
   test(`${version} keeps the non-pi animation but hides it in a working pi pane`, async () => {
-    const source = (await sources(version)).pane;
+    const source = (await sources()).pane;
     const animations = (program: { key?: string; name: string; icon: string }) =>
       all(render(source, 'pane', 'working', { program, sidebarWidth: 268 })).filter(node => node.styles.frames);
     expect(animations({ key: 'pi', name: 'Pi', icon: 'pi.svg' })).toHaveLength(0);
@@ -106,7 +83,7 @@ for (const version of ['0.1.12', '0.1.13', '0.1.16', '0.1.18'] as const) {
     expect(animations({ key: 'shell', name: 'Shell', icon: 'shell.svg' })).toHaveLength(1);
   });
   test(`${version} hides the working viewer header moon but keeps other auxiliary pane moons`, async () => {
-    const source = (await sources(version)).pane;
+    const source = (await sources()).pane;
     const animations = (kind: string) => all(render(source, 'pane', 'working', {
       program: { key: 'shell', name: 'Shell', icon: 'shell.svg' },
       sidebarWidth: 268,
@@ -118,7 +95,7 @@ for (const version of ['0.1.12', '0.1.13', '0.1.16', '0.1.18'] as const) {
   });
   for (const mod of ['agents', 'tabs', 'pane'] as const) {
     test(`${version} ${mod} shows Spider's moon only while working`, async () => {
-      const source = (await sources(version))[mod];
+      const source = (await sources())[mod];
       const working = all(render(source, mod, 'working'));
       const animation = working.filter(node => node.styles.frames);
       expect(animation).toHaveLength(1);

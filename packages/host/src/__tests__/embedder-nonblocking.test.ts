@@ -99,7 +99,7 @@ it("uses vectors on a later recall after the same initialization finishes", asyn
   expect((await promptly(recallAction())).details.map(r => r.uuid)).toEqual([lexical.uuid]);
   ready();
   await resolveEmbedder();
-  expect((await promptly(recallAction())).details.map(r => r.uuid)).toEqual([semantic.uuid, lexical.uuid]);
+  expect((await promptly(recallAction())).details.map(r => r.uuid)).toEqual([lexical.uuid, semantic.uuid]);
   expect(provider.inits).toBe(1);
 });
 

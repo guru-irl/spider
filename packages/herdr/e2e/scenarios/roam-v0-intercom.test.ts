@@ -10,7 +10,7 @@ import { stageMachine, startFixtureBroker } from '../fixtures/roam-relays.js';
 import { HarnessError } from '../harness/environment.js';
 import type { HcResult } from '../harness/hc.js';
 import type { IntercomBuild } from '../harness/pack.js';
-import { writeScript, type RpcDriver } from '../harness/pi.js';
+import { after, writeScript, type RpcDriver } from '../harness/pi.js';
 import type { OwnedProcess } from '../harness/processes.js';
 import { storyId, type ScenarioDefinition } from '../harness/scenario.js';
 import type { Suite } from '../harness/suite.js';
@@ -43,8 +43,14 @@ function messageId(result: ToolResult): string {
 async function tool(suite: Suite, pi: RpcDriver, marker: string, args: Record<string, string>): Promise<ToolResult> {
   await writeScript(suite.pi.scriptPath, { story: suite.story,
     scripts: { [marker]: parentTurns({ steps: [{ tool: { id: marker, name: 'intercom', arguments: args } }] }) } });
-  expect((await pi.prompt(mark(marker))).type).toBe('agent_settled');
-  const result = (await pi.toolResult(marker, deadline(30_000))).result as ToolResult;
+  // Reopening a recipient may already be processing its queued message.
+  // Queue our instruction and correlate settlement with this tool call, not the preceding turn.
+  const limit = deadline(60_000);
+  await pi.rpc({ type: 'prompt', message: mark(marker), streamingBehavior: 'followUp' }, limit);
+  const event = await pi.toolResult(marker, limit);
+  if (typeof event.seq !== 'number') throw new Error(`unsequenced ${marker} tool result`);
+  await pi.waitEvent('agent_settled', settled => after(settled, event.seq!), limit);
+  const result = event.result as ToolResult;
   if (!result?.details || typeof result.content?.[0]?.text !== 'string') throw new Error(`missing ${marker} tool result`);
   await suite.evidence(`R22-${marker}.json`, result);
   return result;

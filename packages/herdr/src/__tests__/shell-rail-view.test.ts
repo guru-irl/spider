@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { expect, it } from 'vitest';
 import { createUiModules } from './strict-mod-api.mjs';
 import { HerdrLabelContract } from '../contracts.js';
-import * as data from '../../assets/mods/spider/data.js';
+import * as data from '../../assets/mods/spider-panel/data.js';
 
 const entries = [
   { id: 'ext-notes-panel', name: 'Notes', icon: 'mods/notes-panel/notes.svg', badge: '~/notes.json' },

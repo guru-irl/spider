@@ -54,17 +54,8 @@ it("drops a window-leading false zero using the preceding same-period reading",(
  const zero=snap("2026-10-23",0), recovered=snap("2026-10-23T00:10:00Z",101);
  const last=snap("2026-10-30",171);
  expect(counterRate([prior,zero,recovered,last],window)).toBeCloseTo(70/((last.ts-recovered.ts)/D),10);
- const low={...zero,creditsUsed:1};
- expect(counterRate([{...prior,accountLogin:"other"},low,recovered,last],window)).toBeCloseTo(170/7,10);
- expect(counterRate([{...prior,resetDate:"2026-10-01"},low,recovered,last],window)).toBeCloseTo(170/7,10);
-});
-it("does not calculate pace from a first zero late in the billing period",()=>{
- const window={start:ts("2026-10-23"),end:ts("2026-10-30")};
- const zero=snap("2026-10-23",0), recovered=snap("2026-10-23T00:10:00Z",101), last=snap("2026-10-30",171);
- expect(counterRate([zero,recovered,last],window)).toBeCloseTo(70/((last.ts-recovered.ts)/D),10);
- expect(counterRate([snap("2026-10-01",0),zero,recovered,last],window)).toBeCloseTo(171/7,10);
- const earlier=snap("2026-10-22T23:40:00Z",90), other=snap("2026-10-22T23:50:00Z",5,{accountLogin:"other"});
- expect(counterRate([snap("2026-10-01",0),earlier,other,zero,recovered,last],window)).toBeCloseTo(70/((last.ts-recovered.ts)/D),10);
+ expect(counterRate([{...prior,accountLogin:"other"},zero,recovered,last],window)).toBeCloseTo(171/7,10);
+ expect(counterRate([{...prior,resetDate:"2026-10-01"},zero,recovered,last],window)).toBeCloseTo(171/7,10);
 });
 it("invalid observations inside the chain are honest gaps",()=>{
  expect(counterRate([snap("2026-10-23",30),snap("2026-10-26",NaN),snap("2026-10-30",100)],{start:ts("2026-10-23"),end:base.now})).toBeNull();

@@ -77,11 +77,6 @@ it("normalizes login spelling when rejecting a recovery", () => {
   expect(readCounterIntervals(context(), period).map(row => row.counterDelta)).toEqual([5]);
 });
 
-it("does not charge a first-seen zero late in a period", () => {
-  snapshot(S + 2 * D, 0); snapshot(S + 2 * D + 1000, 100); snapshot(S + 2 * D + 2000, 105);
-  expect(readCounterIntervals(context(), period).map(row => row.counterDelta)).toEqual([5]);
-});
-
 it("accepts a new baseline after a valid billing reset", () => {
   snapshot(S - 1000, 120, { accountLogin: "a", resetDate: "2026-10-01" });
   snapshot(S, 0, { accountLogin: "a", resetDate: "2026-11-01" });

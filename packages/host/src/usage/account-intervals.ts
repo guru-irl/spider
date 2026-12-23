@@ -86,17 +86,15 @@ function points(polls: readonly AccountPoll[], key: SeriesKey, period: Period): 
     }
   }
   const ordered = [...merged.values()].sort((a, b) => a.at - b.at);
-  let blocked = -1, highwater = 0, latest = -1, seen = false;
+  let blocked = -1, highwater = 0, latest = -1;
   for (const point of ordered) {
     // A regressing or ambiguously ordered point cannot serve as a new
     // baseline. Otherwise a recovery could charge the same increase twice.
-    if (blocked >= point.at || point.at - point.uncertainty <= latest ||
-      (!seen && point.credits === 0 && point.at > period.start + DAY_MS) ||
-      (point.credits !== null && point.credits < highwater)) {
+    if (blocked >= point.at || point.at - point.uncertainty <= latest || (point.credits !== null && point.credits < highwater)) {
       point.credits = null;
     }
     latest = Math.max(latest, point.at + point.uncertainty);
-    if (point.credits !== null) { highwater = point.credits; seen = true; }
+    if (point.credits !== null) highwater = point.credits;
     const through = gaps.get(point.at);
     if (through !== undefined) {
       blocked = Math.max(blocked, through);

@@ -35,7 +35,7 @@ export const spaceIconIds = [
 ];
 // END generated space icon IDs
 
-export const entries = ['cli.mjs', 'deploy-cut-screen.mjs', 'feed-reader.mjs', 'pane-endpoint.mjs', 'remote-runtime.mjs', 'subagent-supervisor.mjs', 'viewer-pi.mjs', 'viewer.mjs'];
+export const entries = ['cli.mjs', 'feed-reader.mjs', 'pane-endpoint.mjs', 'remote-runtime.mjs', 'subagent-supervisor.mjs', 'viewer-pi.mjs', 'viewer.mjs'];
 export const assets = [
   'look/brand/spider-mark.svg', 'look/brand/spider-mark-light.svg', 'look/brand/spider-wordmark.svg',
   'spaces/local.js', 'spaces/sidebar.js', 'look/spaces-a-sidebar/agents-mod.json', 'agents/grouping.js', 'agents/connections.js', 'agents/console-groups.js',

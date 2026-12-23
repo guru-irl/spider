@@ -22,7 +22,6 @@ import { hostTurnAllowed, hostWorkAllowed, protectAdmissionApi, registerAdmissio
 import { registerHooks } from '../hooks';
 import { SessionScheduler } from '../loop/index';
 import { createTimeMath } from '../loop/time-math';
-import { deployFakes } from '../../../roam/src/__tests__/deploy-fakes';
 import * as maintenance from '@spider/roam/maintenance';
 import { beginPause, endPause, readPauseGeneration } from '@spider/roam/maintenance';
 import * as deployAdmissionApi from '@spider/roam/deploy-admission';
@@ -578,7 +577,6 @@ it('fails closed on duplicate fields in persisted admission state', async () => 
 });
 it('refuses a session grant while admission is closed', async () => {
   const root = fixture();
-  expect(deployFakes().effects).toEqual([]);
   await beginPause(root, run);
   await setAdmission(root, run, 'closed');
   const generation = readPauseGeneration(root);

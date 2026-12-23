@@ -5,10 +5,9 @@ import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, readSy
 import { link, mkdir, readdir, rename, unlink } from 'node:fs/promises';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { syncStateDirectory, writePrivateJson } from '@spider/herdr/sessions/registry';
-import { strictFleetJson } from './deploy-wire';
+import { strictFleetJson } from './strict-json';
 import { maintenanceEnrolled as deployEnrolled, publishNextMaintenanceGeneration, readPause, readPauseGeneration, withMaintenanceLock } from './maintenance';
 export { maintenanceEnrolled as deployEnrolled } from './maintenance';
-import type { Job } from './maintenance-jobs';
 import { processStartTime } from '../../subagents/src/process-identity';
 
 export type LaunchPermit = { run: string; generation: number; session: string; action: string };
@@ -16,7 +15,7 @@ export type LaunchClaim = { permit: LaunchPermit; token: string };
 type LaunchGrant = { permit: LaunchPermit; secretSha256: string };
 type ConsumedLaunch = { permit: LaunchPermit; tokenSha256: string; revoked?: true };
 export type BoundLaunch = { permit: LaunchPermit; tokenSha256: string; pid: number; birth: string; session: string };
-export type ServicePermit = { run: string; generation: number; mode: Job['mode']; label: string; definitionSha256: string };
+export type ServicePermit = { run: string; generation: number; mode: 'hub' | 'hub-v0' | 'supervisor' | 'supervisor-v0'; label: string; definitionSha256: string };
 type Mode = 'closed' | 'services' | 'roster' | 'normal';
 type State = { version: 1; run: string; generation: number; mode: Mode };
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;

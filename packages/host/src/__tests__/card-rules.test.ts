@@ -162,7 +162,7 @@ test.each([
   ["remember with message", "Staged; see memory entry", "staged"],
   ["saved todo view", "Release checklist", "No open items"],
   ["ledger incomplete", "Incomplete results.", "No results in available coverage."],
-  ["ledger list", "L935 · revision 2 · ongoing", "L936 · revision 1 · next"],
+  ["ledger list", "L935 · ongoing", "L936 · next"],
   ["ledger view", "Done when: Manifest matches", "Latest: Build finished"],
   ["ledger deliver", "✓", "L935, revision 3"],
   ["search ledger and status", "Work: work-935", "Report: publication-2"],

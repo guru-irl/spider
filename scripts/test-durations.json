@@ -201,7 +201,6 @@
   "packages/host/src/__tests__/roam-admission-ports.test.ts": 8770.278564453125,
   "packages/host/src/__tests__/roam-move-activation.test.ts": 6551.862548828125,
   "packages/host/src/__tests__/roam-private-project.test.ts": 10189.884521484375,
-  "packages/host/src/__tests__/selection.test.ts": 48234.924072265625,
   "packages/host/src/__tests__/sync-copilot-models.test.ts": 7071.971435546875,
   "packages/host/src/__tests__/usage-accounting.test.ts": 5746.072265625,
   "packages/host/src/decisions/screens.test.ts": 6093.44580078125,

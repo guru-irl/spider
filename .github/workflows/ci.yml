@@ -36,38 +36,10 @@ env:
   NPM_CONFIG_FUND: 'false'
 
 jobs:
-  changes:
-    name: classify changes
-    runs-on: ubuntu-latest
-    timeout-minutes: 2
-    outputs:
-      docs_only: ${{ steps.classify.outputs.docs_only }}
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          fetch-depth: 2
-          persist-credentials: false
-      - name: Classify changes
-        id: classify
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-        run: |
-          set -euo pipefail
-          if [ "$EVENT_NAME" != pull_request ]; then
-            echo 'docs_only=false' >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          git diff --name-only --no-renames -z HEAD^1 HEAD | node -e '
-            const fs = require("node:fs");
-            const paths = fs.readFileSync(0, "utf8").split("\0").filter(Boolean);
-            const docs = paths.length > 0 && paths.every(p => p.startsWith("docs/") || /^(?:[^/]+\/)*README\.md$/i.test(p) || /^[^/]+\.md$/i.test(p));
-            fs.appendFileSync(process.env.GITHUB_OUTPUT, `docs_only=${docs}\n`);
-          '
-
   checks:
     # Branch protection matches these exact middle-dot characters.
     name: typecheck · test · build
-    needs: [changes, compile, test, herdr-acceptance, chrome, stories]
+    needs: [compile, test, herdr-acceptance, chrome, stories]
     if: ${{ always() && !inputs.package_only }}
     runs-on: ubuntu-latest
     timeout-minutes: 2
@@ -76,12 +48,9 @@ jobs:
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
         run: |
-          jq -e '(.changes.result == "success") and (.compile.result == "success") and
-            ((.changes.outputs.docs_only == "false" and all(.test, .["herdr-acceptance"], .chrome, .stories; .result == "success")) or
-             (.changes.outputs.docs_only == "true" and all(.test, .["herdr-acceptance"], .chrome, .stories; .result == "skipped")))' <<< "$NEEDS_JSON"
+          jq -e 'all(.compile, .test, .["herdr-acceptance"], .chrome, .stories; .result == "success")' <<< "$NEEDS_JSON"
 
   compile:
-    needs: changes
     name: compile
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -129,11 +98,9 @@ jobs:
         run: node scripts/assert-bundle.mjs
 
       - name: Test bundle cache
-        if: ${{ needs.changes.outputs.docs_only == 'false' }}
         run: node --test scripts/test-bundle-cache.test.mjs
 
       - name: Test release scripts
-        if: ${{ needs.changes.outputs.docs_only == 'false' }}
         run: node --test scripts/release/release.test.mjs
 
       - name: Verify package contents
@@ -161,8 +128,7 @@ jobs:
           if-no-files-found: error
 
   test:
-    needs: changes
-    if: ${{ needs.changes.outputs.docs_only == 'false' && !inputs.package_only }}
+    if: ${{ !inputs.package_only }}
     name: test shard
     strategy:
       fail-fast: false
@@ -234,6 +200,7 @@ jobs:
         env:
           SPIDER_TEST_BUNDLE_LOG: ${{ runner.temp }}/test-bundle-builds.jsonl
         run: |
+          export PATH="$PWD/node_modules/.bin:$PATH"
           echo '::notice::Real hc, app, and SSH tests are disabled in CI.'
           # Roaming tests run in a separate serial phase: deploy checks pin
           # ancestor directory times, which concurrent tests can change.
@@ -260,13 +227,11 @@ jobs:
           if-no-files-found: warn
 
   stories:
-    needs: changes
-    if: ${{ needs.changes.outputs.docs_only == 'false' && !inputs.package_only }}
+    if: ${{ !inputs.package_only }}
     uses: ./.github/workflows/herdr-stories.yml
 
   herdr-acceptance:
-    needs: changes
-    if: ${{ needs.changes.outputs.docs_only == 'false' && !inputs.package_only }}
+    if: ${{ !inputs.package_only }}
     name: herdr acceptance
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -311,6 +276,7 @@ jobs:
       - name: Herdr harness tests (pinned core, no app or SSH)
         timeout-minutes: 8
         run: |
+          export PATH="$PWD/node_modules/.bin:$PATH"
           mkdir -p "$PWD/.spider/scratch/e2"
           set -o pipefail
           env -u PI_SUBAGENT_CHILD -u PI_SUBAGENT_RUN_ID -u PI_SPIDER_DB_PATH -u PI_SPIDER_SESSION_ID -u SPIDER_HERDR_E2E -u SPIDER_HERDR_APP_TESTS -u SPIDER_HERDR_APP_E2E -u SPIDER_HERDR_E2E_RUN_ROOT -u SPIDER_HERDR_E2E_OPTIONS -u SPIDER_HERDR_REAL_MACHINE -u SPIDER_HERDR_TEST_DISPLAY_UUID -u XDG_RUNTIME_DIR TMPDIR="$PWD/.spider/scratch/tmp" SPIDER_HERDR_HARNESS_CI=1 SPIDER_HERDR_E2E_HC="$PWD/.spider/scratch/herdr-ci/hc" node node_modules/vitest/vitest.mjs run --config packages/herdr/e2e/vitest.config.ts --maxWorkers 3 2>&1 | tee .spider/scratch/e2/ci-utilities.log
@@ -331,8 +297,7 @@ jobs:
           if-no-files-found: ignore
 
   chrome:
-    needs: changes
-    if: ${{ needs.changes.outputs.docs_only == 'false' && !inputs.package_only }}
+    if: ${{ !inputs.package_only }}
     # Run the three states-gallery widths together, and the other tests separately.
     # playwright-config.test.ts checks the filters and gallery widths.
     name: chrome

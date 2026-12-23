@@ -43,7 +43,7 @@ The public [v0.13.0 release](https://github.com/nicobailon/pi-intercom/releases/
 
 ## Public source inputs
 
-These URLs were fetched as text without conversion. The package and licence match the installed payload. The seven broker tests also match the installed payload. All 15 test files named in the upstream test script are retained.
+These URLs were fetched as text without conversion. The package and licence match the installed payload. The seven broker tests also match the installed payload.
 
 | URL | SHA-256 |
 | --- | --- |

@@ -57,7 +57,7 @@ import { planToastFiles } from '@spider/herdr/setup/toast';
 import { reportCatalog, type ReportAdapters } from '../reports.js';
 import { observeReportSpaces } from './report-spaces.js';
 import { localReportPreview } from './report-preview.js';
-import type { HerdrCliPorts } from '@spider/herdr/setup/cli';
+import { createMachineStatusPorts, type HerdrCliPorts } from '@spider/herdr/setup/cli';
 import type { CoreId, CoreIdentity, TerminalHandle, TerminalIdentity, TerminalAddress, TerminalPlacement, MachineName, HcRunRequest } from '@spider/herdr';
 import type { PaneService } from '../../../herdr/src/panes/service.js';
 import type { AuxiliaryPaneActor } from '../../../herdr/src/jobs/placement.js';
@@ -1284,6 +1284,7 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
           timeoutMs => readAppLayout(app.binary, { ...env, HERDR_APP_HOME: app.home }, timeoutMs));
       },
     }),
+    machines: createMachineStatusPorts(globalRoot, { env, hcBinary: async () => (await readRequest()).config.core.binary }),
     spacePorts,
     async roamPresentations() {
       const selected = await readRequest();

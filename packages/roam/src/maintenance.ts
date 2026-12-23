@@ -5,7 +5,6 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import { assertTestConfigPath } from "@spider/db-core";
 import { syncStateDirectory, withProcessLock, writePrivateJson } from "@spider/herdr/sessions/registry";
 import { readPrivateProvisionJson } from "./provision-input";
-import { assertNotPlantable } from "./preflight-launch.js";
 
 export type Pause = { version: 1; run: string };
 const runId = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -176,4 +175,21 @@ export async function withAdmission<T>(root: string, start: () => Promise<T>): P
     if (readPauseGeneration(root) === null) throw new Error("Maintenance generation unavailable");
     return { admitted: true, value: await start() };
   });
+}
+
+/** Refuse a directory whose parents another user could replace. */
+function assertNotPlantable(paths: readonly { path: string; kind: "source-dir" }[]): void {
+  if (typeof process.getuid !== "function") throw new Error();
+  const uid = process.getuid();
+  for (const { path: root } of paths) {
+    if (!isAbsolute(root)) throw new Error();
+    let child = lstatSync(root);
+    if (!child.isDirectory() || child.isSymbolicLink() || child.uid !== uid || (child.mode & 0o022) !== 0) throw new Error();
+    for (let dir = dirname(root);;) {
+      const stat = lstatSync(dir), sticky = (stat.mode & 0o1000) !== 0 && child.uid === uid;
+      if (!stat.isDirectory() || stat.uid !== 0 && stat.uid !== uid || (stat.mode & 0o022) !== 0 && !sticky) throw new Error();
+      const parent = dirname(dir); if (parent === dir) break;
+      child = stat; dir = parent;
+    }
+  }
 }

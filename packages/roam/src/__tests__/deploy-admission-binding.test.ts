@@ -6,10 +6,7 @@ import {syncBuiltinESMExports} from "node:module";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {expect,it,onTestFinished,vi} from "vitest";
-import {deployFakes} from "./deploy-fakes";
 import {bindLaunch,consumeLaunch,grantLaunch,readBoundLaunch,revokePermits,setAdmission,readAdmission,recloseAdmission} from "../deploy-admission";
-import {phaseFence} from "../deploy-phase-fence";
-import type {Request} from "../deploy-wire";
 
 async function fixture(){
   const root=mkdtempSync(join(tmpdir(),"admission-")),run=randomUUID(),action="a".repeat(64),session=piSessionId();
@@ -43,15 +40,6 @@ it("allows final checks of a bound successor after normal admission without new 
   expect(readBoundLaunch(f.root,f.action,"final")).toEqual(bound);
   expect(await f.bind()).toBeNull();
 });
-it("admits empty restart evidence only at the roster fence",async()=>{
-  const f=await fixture(),site={...deployFakes().site,root:f.root};
-  const q={run:f.run,target:site.machine,step:"restart",verb:"restart"} as Request;
-  expect(await phaseFence(site,q,0)).toBe(true);
-  expect(await phaseFence(site,{...q,session:f.session},0)).toBe(false);
-  await setAdmission(f.root,f.run,"normal");
-  expect(await phaseFence(site,q,0)).toBe(false);
-});
-
 it("conversion containment closes only its own generation once and fences the previous launch claim",async()=>{
   const f=await fixture(),before=await readAdmission(f.root);
   expect(before).toEqual({state:'valid',mode:'roster',generation:0,run:f.run});

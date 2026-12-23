@@ -3,7 +3,12 @@
 import { encodePaneServiceReply, encodeRemotePaneReply, paneId, parsePaneServiceRequest, parseRemotePaneRequest, PANE_REPLY_LIMIT } from '../panes/codec.js';
 import type { PaneServiceRequest, PaneServiceReply, RemotePaneRequest, RemotePaneReply } from '../panes/types.js';
 import type { PaneProxyInput } from '../panes/proxy.js';
-import { isAbsolute } from 'node:path';
+import { delimiter, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { constants } from 'node:fs';
+import { access, readdir, readFile, realpath, stat } from 'node:fs/promises';
+import { hostname } from 'node:os';
+import { isCoreAvailable } from '../client/liveness.js';
 import { LEGACY_SPIDER_LAYOUT, layoutSelectionPath, legacySpiderLayoutPath } from '../look/names.js';
 import { setupHerdr, rollbackHerdr, undoHerdrUpgrade, assertPlainShell, CoreOnlySetupError, type SetupParts, type SetupRequest } from './installer.js';
 import { readJournal } from './backup.js';
@@ -14,6 +19,156 @@ import { HerdrError } from '../client/parse.js';
 import { changedSetupFilesNotice, VIEW_ON_MAC_MESSAGE } from '../notices.js';
 import { ipcFailureReply } from '../feed/ipc-client.js';
 import { runAdminCli, ADMIN_USAGE } from '../ssh/admin-cli.js';
+import { collectMachineStatus, SshUnavailableError, type MachineStatusPorts } from '../machines/status.js';
+import { checkProcessIdentity } from '../../../subagents/src/process-identity.js';
+type ReadCommand = (file: string, args: readonly string[], timeout: number) => Promise<string>;
+
+/** Real adapters only read local data; ssh resolves configuration without connecting. */
+export function createMachineStatusPorts(root: string, options: { env?: Readonly<NodeJS.ProcessEnv>; runFile?: ReadCommand; coreAvailable?: () => Promise<boolean>; hcBinary?: string | (() => Promise<string>) } = {}): MachineStatusPorts {
+  const env = options.env ?? process.env;
+  const children = new Map<ChildProcess, () => void>();
+  let disposed = false;
+  const stop = (child: ChildProcess) => {
+    try {
+      if (process.platform !== 'win32' && child.pid) process.kill(-child.pid, 'SIGKILL');
+      else child.kill?.('SIGKILL');
+    } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error; }
+  };
+  const execute: ReadCommand = options.runFile ?? ((file, args, timeout) => new Promise((resolve, reject) => {
+    const child = spawn(file, [...args], { env: { ...env }, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'] });
+    child.unref();
+    const output: Buffer[] = [];
+    let stdoutBytes = 0, stderrBytes = 0, finished = false;
+    const finish = (error?: Error) => {
+      if (finished) return;
+      finished = true; clearTimeout(timer); children.delete(child); stop(child);
+      child.stdout?.destroy(); child.stderr?.destroy();
+      if (error) reject(error); else resolve(Buffer.concat(output).toString('utf8'));
+    };
+    const timer = setTimeout(() => finish(new Error('deadline')), timeout);
+    children.set(child, () => finish(new Error('Machine status disposed')));
+    child.stdout?.on('data', (chunk: Buffer) => {
+      stdoutBytes += chunk.length;
+      if (stdoutBytes > 1024 * 1024) finish(new Error('Command output too large')); else output.push(chunk);
+    });
+    child.stderr?.on('data', (chunk: Buffer) => {
+      stderrBytes += chunk.length;
+      if (stderrBytes > 1024 * 1024) finish(new Error('Command output too large'));
+    });
+    child.once('error', error => finish(error));
+    child.once('close', (code, signal) => finish(code === 0 && signal === null ? undefined : new Error('Command failed')));
+  }));
+  const runFile: ReadCommand = (file, args, timeout) => disposed ? Promise.reject(new Error('Machine status disposed')) : execute(file, args, timeout);
+  const available = options.coreAvailable ?? (() => isCoreAvailable(env));
+  let sshPath: Promise<string> | undefined;
+  const findSsh = () => sshPath ??= (async () => {
+    const guard = resolve(root, 'herdr', 'ssh');
+    const realGuard = await realpath(guard).catch(() => guard);
+    const within = (base: string, dir: string) => { const part = relative(base, dir); return part === '' || (!part.startsWith(`..${sep}`) && part !== '..' && !isAbsolute(part)); };
+    for (const entry of (env.PATH ?? '').split(delimiter)) {
+      const dir = resolve(entry || '.');
+      if (within(guard, dir)) continue;
+      try {
+        const realDir = await realpath(dir);
+        if (within(realGuard, realDir)) continue;
+        const candidate = join(dir, 'ssh');
+        if (!(await stat(candidate)).isFile()) continue;
+        await access(candidate, constants.X_OK);
+        return candidate;
+      } catch { /* Continue searching PATH. */ }
+    }
+    throw new SshUnavailableError('SSH executable unavailable');
+  })();
+  const json = async (path: string): Promise<unknown> => {
+    try {
+      const info = await stat(path);
+      if (!info.isFile() || info.size > 1024 * 1024) throw new Error('Invalid local status file');
+      return JSON.parse(await readFile(path, 'utf8'));
+    } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null; throw error; }
+  };
+  let binary: Promise<string> | undefined;
+  const hcBinary = () => binary ??= Promise.resolve(typeof options.hcBinary === 'function' ? options.hcBinary() : options.hcBinary ?? 'hc');
+  return {
+    async runHc(ms) {
+      const started = Date.now();
+      if (!await available()) throw new Error('Herdr core is not running');
+      const executable = await hcBinary();
+      const left = ms - (Date.now() - started);
+      if (left <= 0) throw new Error('deadline');
+      return runFile(executable, ['machine', 'ls', '--json'], left);
+    },
+    sshConfig: async (target, ms) => runFile(await findSsh(), ['-G', '--', target], ms),
+    async localHerdrVersion(ms) {
+      const started = Date.now();
+      if (!await available()) throw new Error('Herdr core is not running');
+      const executable = await hcBinary();
+      const left = ms - (Date.now() - started);
+      if (left <= 0) throw new Error('deadline');
+      const value: unknown = JSON.parse(await runFile(executable, ['server', 'status', '--json'], left));
+      return value && typeof value === 'object' && 'version' in value && typeof value.version === 'string' ? value.version : null;
+    },
+    async listeners(ms) {
+      const output = await runFile('netstat', ['-an', '-p', 'tcp'], Math.min(ms, 1000));
+      if (!/^Proto/m.test(output) && !/^\s*tcp\S*(?:\s|$)/im.test(output)) return null;
+      const listeners = new Set<string>();
+      for (const line of output.split('\n')) {
+        const fields = line.trim().split(/\s+/);
+        if (!/^tcp/i.test(fields[0] ?? '') || !fields.includes('LISTEN')) continue;
+        const match = /^(127\.0\.0\.1|::1|\*|0\.0\.0\.0|::)[.:](\d+)$/.exec(fields[3] ?? '');
+        if (match) {
+          const address = match[1] === '*' ? (fields[0]?.toLowerCase() === 'tcp6' ? '::' : '0.0.0.0') : match[1];
+          listeners.add(`${address}:${Number(match[2])}`);
+        }
+      }
+      return (host: string, port: number, family: 'inet' | 'inet6' | 'any') => {
+        if (!['localhost', '127.0.0.1', '::1'].includes(host) || !Number.isInteger(port) || port < 1 || port > 65535) return false;
+        const v4 = family !== 'inet6' && host !== '::1' && (listeners.has(`127.0.0.1:${port}`) || listeners.has(`0.0.0.0:${port}`));
+        const v6 = family !== 'inet' && host !== '127.0.0.1' && (listeners.has(`::1:${port}`) || listeners.has(`:::${port}`));
+        return v4 || v6;
+      };
+    },
+    readRoamConfig: () => json(join(root, 'roam', 'config.json')),
+    async readRecordedReleases() {
+      const value = await json(join(root, 'roam', 'releases.json'));
+      if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+      const data = value as { version?: unknown; releases?: unknown };
+      if (data.version !== 1 || !data.releases || typeof data.releases !== 'object' || Array.isArray(data.releases)) return null;
+      const map: Record<string, { commit: string; builtAt: string }> = {};
+      for (const [digest, record] of Object.entries(data.releases)) {
+        if (!/^[a-f0-9]{64}$/i.test(digest) || !record || typeof record !== 'object' || Array.isArray(record)) continue;
+        const entry = record as { commit?: unknown; builtAt?: unknown; recordedAt?: unknown };
+        if (typeof entry.commit === 'string' && /^[a-f0-9]{7,40}$/i.test(entry.commit) && typeof entry.builtAt === 'string' && Number.isFinite(Date.parse(entry.builtAt)) && typeof entry.recordedAt === 'string' && Number.isFinite(Date.parse(entry.recordedAt))) map[digest.toLowerCase()] = { commit: entry.commit.toLowerCase(), builtAt: entry.builtAt };
+      }
+      return map;
+    },
+    async macBuild() {
+      const directory = join(root, 'herdr', 'processes');
+      let names: string[];
+      try { names = await readdir(directory); } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null; throw error; }
+      let best: { sha: string; mtime: number } | null = null;
+      for (const name of names) {
+        if (!name.endsWith('.json')) continue;
+        const file = join(directory, name);
+        try {
+          const info = await stat(file);
+          if (!info.isFile() || info.size > 1024 * 1024 || (best && info.mtimeMs <= best.mtime)) continue;
+          const value = await json(file);
+          if (!value || typeof value !== 'object' || !('pid' in value) || !Number.isSafeInteger(value.pid) || (value.pid as number) <= 0 || !('build' in value) || !value.build || typeof value.build !== 'object' || !('sha' in value.build) || typeof value.build.sha !== 'string' || !/^[a-f0-9]{7,40}$/i.test(value.build.sha)) continue;
+          const pid = value.pid as number;
+          try { process.kill(pid, 0); } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EPERM') continue; }
+          if ('startIdentity' in value && (typeof value.startIdentity !== 'string' || !value.startIdentity || !checkProcessIdentity(pid, value.startIdentity).matches)) continue;
+          best = { sha: value.build.sha, mtime: info.mtimeMs };
+        } catch (error) { if (!(error instanceof SyntaxError) && (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+      }
+      return best ? { sha: best.sha } : null;
+    },
+    localName: () => hostname().replace(/\.local$/i, ''), now: () => Date.now(),
+    dispose() {
+      disposed = true;
+      for (const cancel of children.values()) cancel();
+    },
+  };
+}
 export interface MemoryReviewTarget { scope: 'global' | 'repo'; repoKey: string | null; uuid: string }
 export type MemoryReviewReply = { ok: true; [key: string]: unknown } | { ok: false; code: string; message: string };
 export interface ReportSummary {
@@ -31,6 +186,7 @@ export interface HerdrCliPorts {
     list(): Promise<ReportSummary[]>;
     open(id: string): Promise<'opened' | 'preview-unavailable'>;
   };
+  machines?: MachineStatusPorts;
   panes?(request: PaneServiceRequest): Promise<PaneServiceReply>;
   servePanes?(): Promise<void>;
   proxyPane?(input: PaneProxyInput): Promise<number>;
@@ -56,7 +212,7 @@ async function readCoreRequest(ports: HerdrCliPorts, path?: string): Promise<Set
   try { return await ports.request(path); }
   catch (error) { if (error instanceof CoreOnlySetupError) return error.request; throw error; }
 }
-const USAGE = 'usage: node <installed-package>/dist/herdr/cli.mjs <command>\nCommands:\n  reports list\n  reports open <id>\n  panes request|remote --json <request>\n  panes serve\n  panes proxy --id <id> --binding-root <absolute-path> --hc <absolute-path>\n  setup [--dry-run] [--replace-changed] [--config <absolute-user-file>] [--overwrite-unowned-keys] [--merge-native-keys | --decline-native-keys] [--adopt-existing-space <name>]\n  doctor [--config <absolute-user-file>]\n  rollback [--undo-upgrade [--replace-changed]] [--config <absolute-user-file>]\n  resume-offer --config <absolute-user-file>\n  resume --config <absolute-user-file> --file <absolute-session-file> --session-id <id> --cwd <absolute-directory>\n  ipc --descriptor <json> --request <json>\n  memory pending [--repo <absolute-repo-key>]...\n  memory approve|reject --scope global|repo [--repo <absolute-repo-key>] --uuid <uuid>\n  --ssh-shim <ssh-arguments>\n  --remote-observer --observe <address> --hc <absolute-binary> --nonce <nonce> --exit-file <absolute-file>\n  --help, -h' + `\n  ${ADMIN_USAGE}\n    Approve {path, sha256} in admin.wrappers. Reason: nonblank, at most 2048 characters, no controls.\n    Wrapper argv: destination first, then argv after --. Stdio and exit code pass through.\n    Audit: <globalRoot>/herdr/admin/audit.jsonl before launch. Children may use PI_SPIDER_SESSION_ID.\nSetup/doctor/rollback exit codes: 0 success; 1 failure; 2 usage error; 3 incomplete rollback.`;
+const USAGE = 'usage: node <installed-package>/dist/herdr/cli.mjs <command>\nCommands:\n  reports list\n  reports open <id>\n  machines --json\n  panes request|remote --json <request>\n  panes serve\n  panes proxy --id <id> --binding-root <absolute-path> --hc <absolute-path>\n  setup [--dry-run] [--replace-changed] [--config <absolute-user-file>] [--overwrite-unowned-keys] [--merge-native-keys | --decline-native-keys] [--adopt-existing-space <name>]\n  doctor [--config <absolute-user-file>]\n  rollback [--undo-upgrade [--replace-changed]] [--config <absolute-user-file>]\n  resume-offer --config <absolute-user-file>\n  resume --config <absolute-user-file> --file <absolute-session-file> --session-id <id> --cwd <absolute-directory>\n  ipc --descriptor <json> --request <json>\n  memory pending [--repo <absolute-repo-key>]...\n  memory approve|reject --scope global|repo [--repo <absolute-repo-key>] --uuid <uuid>\n  --ssh-shim <ssh-arguments>\n  --remote-observer --observe <address> --hc <absolute-binary> --nonce <nonce> --exit-file <absolute-file>\n  --help, -h' + `\n  ${ADMIN_USAGE}\n    Approve {path, sha256} in admin.wrappers. Reason: nonblank, at most 2048 characters, no controls.\n    Wrapper argv: destination first, then argv after --. Stdio and exit code pass through.\n    Audit: <globalRoot>/herdr/admin/audit.jsonl before launch. Children may use PI_SPIDER_SESSION_ID.\nSetup/doctor/rollback exit codes: 0 success; 1 failure; 2 usage error; 3 incomplete rollback.`;
 function verificationFailures(details: unknown): readonly DoctorFailure[] {
   if (!details || typeof details !== 'object' || !('failures' in details) || !Array.isArray(details.failures)) return [];
   return details.failures.filter((issue): issue is DoctorFailure => issue !== null && typeof issue === 'object'
@@ -104,6 +260,13 @@ export async function runHerdrCli(argv: readonly string[], ports?: HerdrCliPorts
         stderr(list ? 'Could not read reports.\n' : 'Could not open report. Refresh the list and try again.\n');
         return 1;
       }
+      return 0;
+    }
+    if (argv[0] === 'machines') {
+      if (argv.length !== 2 || argv[1] !== '--json') throw new HerdrError('cli-usage', 'usage: machines --json');
+      if (!ports?.machines) throw new HerdrError('setup-composition-unavailable', 'Machine status composition is required');
+      try { stdout(JSON.stringify(await collectMachineStatus(ports.machines)) + '\n'); }
+      finally { ports.machines.dispose?.(); }
       return 0;
     }
     if (argv[0] === 'panes') {

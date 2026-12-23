@@ -148,7 +148,9 @@ it('reports cleanup failures from every site', async () => {
 });
 
 it.each([
-  ['quiet', [0], 1],
+  // A quiet first round may have started before the agents wrote their last rows.
+  ['quiet', [0, 0], 2],
+  ['quiet then changed', [0, 1, 0], 3],
   ['changed then quiet', [1, 0], 2],
   ['three changing rounds', [1, 1, 1], 3],
 ] as const)('ends deploy sync after a %s round', async (_label, changes, expected) => {
@@ -165,7 +167,7 @@ it.each([
   expect(calls).toBe(expected);
 });
 
-it('ends a quiet round even when optional peer timing is truncated', async () => {
+it('ends after a second quiet round even when optional peer timing is truncated', async () => {
   let calls = 0;
   const request = vi.spyOn(service, 'requestV0Services').mockReturnValue({ sync: async () => {
     calls++;
@@ -177,7 +179,7 @@ it('ends a quiet round even when optional peer timing is truncated', async () =>
   const dir = process.env.SPIDER_GLOBAL_ROOT!;
   const site: Site = { root: dir, dir, machine: 'fixture.invalid', alias: 'hub', agentDir: dir, pkg: dir, trial: true, controller: '', run: 'fixture' };
   await runDeploySite(site, 'sync');
-  expect(calls).toBe(1);
+  expect(calls).toBe(2);
 });
 
 it('logs safe sync operation details without exposing untrusted fields', async () => {

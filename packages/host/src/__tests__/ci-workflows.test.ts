@@ -1,5 +1,5 @@
-import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { readFileSync, readdirSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
 import { parse } from 'yaml';
@@ -27,59 +27,45 @@ it('pins each GitHub Actions Node install to a version Roam has tested', () => {
   expect(seen).toContain('ci.yml');
 });
 
-it('runs tests except on docs-only pull requests', () => {
+it('runs every CI job for pull requests and pushes, including docs changes', () => {
   const ci = parse(readFileSync('.github/workflows/ci.yml', 'utf8'));
-  const script = ci.jobs.changes.steps.find((step: { name?: string }) => step.name === 'Classify changes').run;
-  const root = mkdtempSync(join(process.cwd(), '.spider/scratch/ci-changes-'));
-  const git = (...args: string[]) => execFileSync('git', ['-c', 'user.name=CI Test', '-c', 'user.email=ci@example.invalid', ...args], { cwd: root, stdio: 'pipe' });
-  const output = join(root, 'output');
-  const run = (event: string) => {
-    writeFileSync(output, '');
-    const result = spawnSync('bash', ['-e', '-o', 'pipefail', '-c', script], { cwd: root, env: { ...process.env, EVENT_NAME: event, GITHUB_OUTPUT: output }, encoding: 'utf8' });
-    expect(result.status, result.stderr).toBe(0);
-    return readFileSync(output, 'utf8').trim();
-  };
-  try {
-    git('init', '-q');
-    mkdirSync(join(root, 'docs'));
-    writeFileSync(join(root, 'docs/readme.md'), 'before');
-    writeFileSync(join(root, 'code.ts'), 'before');
-    git('add', '.'); git('commit', '-qm', 'base');
-    writeFileSync(join(root, 'docs/readme.md'), 'after');
-    git('add', '.'); git('commit', '-qm', 'docs');
-    expect(run('pull_request')).toBe('docs_only=true');
-    expect(run('push')).toBe('docs_only=false');
-    expect(run('workflow_dispatch')).toBe('docs_only=false');
-    writeFileSync(join(root, 'code.ts'), 'after');
-    git('add', '.'); git('commit', '-qm', 'code');
-    expect(run('pull_request')).toBe('docs_only=false');
-    git('mv', 'docs/readme.md', 'moved.ts'); git('commit', '-qm', 'rename');
-    expect(run('pull_request')).toBe('docs_only=false');
-    git('commit', '--allow-empty', '-qm', 'empty');
-    expect(run('pull_request')).toBe('docs_only=false');
-  } finally { rmSync(root, { recursive: true, force: true }); }
+  expect(ci.on).toHaveProperty('pull_request');
+  expect(ci.on).toHaveProperty('push');
+  expect(ci.jobs.changes).toBeUndefined();
+  for (const name of ['compile', 'test', 'herdr-acceptance', 'chrome', 'stories']) {
+    const job = ci.jobs[name];
+    expect(job.needs).toBeUndefined();
+    expect([undefined, '${{ !inputs.package_only }}']).toContain(job.if);
+    for (const step of job.steps ?? []) expect(step.if ?? '').not.toContain('docs_only');
+  }
+});
+
+it('adds local executables to PATH before direct Vitest runs', () => {
+  const ci = parse(readFileSync('.github/workflows/ci.yml', 'utf8'));
+  for (const [job, name] of [['test', 'Test shard'], ['herdr-acceptance', 'Herdr harness tests (pinned core, no app or SSH)']]) {
+    const script = ci.jobs[job].steps.find((step: { name?: string }) => step.name === name).run;
+    expect(script.indexOf('export PATH="$PWD/node_modules/.bin:$PATH"')).toBeGreaterThanOrEqual(0);
+    expect(script.indexOf('export PATH=')).toBeLessThan(script.indexOf('node node_modules/vitest/vitest.mjs'));
+  }
 });
 
 it('requires every intended CI job to complete successfully', () => {
   const ci = parse(readFileSync('.github/workflows/ci.yml', 'utf8'));
   const checks = ci.jobs.checks;
   expect(checks.name).toBe('typecheck · test · build');
+  expect(checks.needs.slice().sort()).toEqual(Object.keys(ci.jobs).filter(name => name !== 'checks').sort());
   const script = checks.steps[0].run;
-  const statuses = ['success', 'failure', 'cancelled', 'skipped'];
-  const run = (docsOnly: string, changes: string, compile: string, test: string, acceptance: string, chrome: string, stories: string) => {
-    const result = (value: string) => ({ result: value });
-    const needs = { changes: { result: changes, outputs: { docs_only: docsOnly } }, compile: result(compile), test: result(test), 'herdr-acceptance': result(acceptance), chrome: result(chrome), stories: result(stories) };
-    return spawnSync('bash', ['-e', '-o', 'pipefail', '-c', script], { env: { ...process.env, NEEDS_JSON: JSON.stringify(needs) }, encoding: 'utf8' }).status;
-  };
-  expect(run('false', 'success', 'success', 'success', 'success', 'success', 'success')).toBe(0);
-  expect(run('true', 'success', 'success', 'skipped', 'skipped', 'skipped', 'skipped')).toBe(0);
-  for (const bad of statuses.slice(1)) {
-    for (let i = 1; i < 7; i++) {
-      const args = ['false', 'success', 'success', 'success', 'success', 'success', 'success'];
-      args[i] = bad;
-      expect(run(...args as [string, string, string, string, string, string, string]), `${i}: ${bad}`).not.toBe(0);
+  const names = ['compile', 'test', 'herdr-acceptance', 'chrome', 'stories'];
+  const run = (needs: Record<string, { result: string }>) => spawnSync('bash', ['-e', '-o', 'pipefail', '-c', script], {
+    env: { ...process.env, NEEDS_JSON: JSON.stringify(needs) }, encoding: 'utf8',
+  }).status;
+  const successful = Object.fromEntries(names.map(name => [name, { result: 'success' }]));
+  expect(run(successful)).toBe(0);
+  for (const name of names) {
+    for (const result of ['failure', 'cancelled', 'skipped']) {
+      expect(run({ ...successful, [name]: { result } }), `${name}: ${result}`).not.toBe(0);
     }
+    const missing = { ...successful }; delete missing[name];
+    expect(run(missing), `${name}: missing`).not.toBe(0);
   }
-  expect(run('', 'success', 'success', 'skipped', 'skipped', 'skipped', 'skipped')).not.toBe(0);
-  expect(run('true', 'success', 'success', 'success', 'skipped', 'skipped', 'skipped')).not.toBe(0);
 });

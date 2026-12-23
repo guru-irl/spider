@@ -18,14 +18,16 @@ async function host(converted: boolean, count = 1) {
   return f;
 }
 
-it.each([false, true])("shows the work number and revision in list and view text (converted=%s)", async converted => {
+it.each([false, true])("gives agents the revision in list and view text, and people only in the view card (converted=%s)", async converted => {
   const f = await host(converted);
   if (!converted) expect((await f.execute(add, "add")).isError).not.toBe(true);
   for (const op of ["list", "view"] as const) {
     const result = await f.execute({ action: "ledger", op, ...(op === "view" ? { id: "L1" } : {}) }, op);
     expect(result.isError, result.content[0].text).not.toBe(true);
     const card = renderLedgerResult(result, op, false, true, { fg: (_token, text) => text });
-    expect(card?.render(120).join("\n")).toMatch(/revision\s+1\b/i);
+    const shown = card?.render(120).join("\n");
+    expect(shown).toMatch(/L1\b/);
+    expect(/revision\s+1\b/i.test(shown ?? "")).toBe(op === "view");
     expect(result.content[0].text).toMatch(/L1\b/);
     expect(result.content[0].text).toMatch(/revision\s+1\b/i);
   }

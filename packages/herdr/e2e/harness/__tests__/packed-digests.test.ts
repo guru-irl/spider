@@ -25,13 +25,10 @@ describe('packed roaming output evidence', () => {
       const digest = createHash('sha256').update(`bytes of ${entry}`).digest('hex');
       expect(packed.digests[entry]).toBe(digest);
     }
-    rmSync(join(root, 'dist/roam/legacy-binding.mjs'));
-    expect(() => verifyPackedRoot(root)).toThrow(/packed-entry-missing.*legacy-binding/);
     const previous = verifyPreviousIntercomRoot(root);
-    expect(Object.keys(previous.digests).sort()).toEqual([...other, ...roaming.filter(entry => entry !== 'dist/roam/legacy-binding.mjs')].sort());
+    expect(Object.keys(previous.digests).sort()).toEqual([...other, ...roaming].sort());
     rmSync(join(root, 'dist/roam/cli-main.mjs'));
     expect(() => verifyPreviousIntercomRoot(root)).toThrow(/packed-entry-missing.*cli-main/);
-    writeFileSync(join(root, 'dist/roam/legacy-binding.mjs'), 'restored');
     expect(() => verifyPackedRoot(root)).toThrow(/packed-entry-missing.*dist\/roam\/cli-main\.mjs/);
   });
 });

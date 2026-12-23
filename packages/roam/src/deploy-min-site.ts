@@ -204,8 +204,9 @@ async function syncDeploy(root: string): Promise<void> {
       console.log(`${prefix} Synchronization needs attention code=${safe.code}${failure ? `. ${failure}` : ''}${causes.length ? `. Causes: ${causes.join(', ')}` : ''}${operations.length ? `. Operations: ${operations.join(', ')}` : ''}`);
     }
     if (status !== 'ok') throw Error(status === 'failed' ? 'Synchronization needs attention' : 'The roaming hub is unavailable');
-    // Each successful transfer has an outcome, even on hubs without timing.
-    if (result?.value?.outcomes.length === 0) break;
+    // The first request can join a round that began before the writers stopped,
+    // so only a later round without transfers proves that everything arrived.
+    if (round > 1 && result?.value?.outcomes.length === 0) break;
   }
 }
 

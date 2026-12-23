@@ -14,7 +14,7 @@ export async function main(argv: readonly string[], io: { out(text: string): voi
   if(argv.length===1 && argv[0]==="--v0") {
     const root=process.env.SPIDER_GLOBAL_ROOT || join(homedir(),".pi","agent","spider");
     try {
-      await runV0Service(() => startServiceOrPark(root,"supervisor",() => (options?.startV0 ?? startV0Supervisor)(root)));
+      await runV0Service(() => startServiceOrPark(root, () => (options?.startV0 ?? startV0Supervisor)(root)));
       return 0;
     } catch (error) {
       io.err("The v0 home supervisor could not start. Check the local roaming configuration.\n"); return 1;
@@ -30,7 +30,7 @@ export async function main(argv: readonly string[], io: { out(text: string): voi
   }
   try {
     const root = process.env.SPIDER_GLOBAL_ROOT || join(homedir(), ".pi", "agent", "spider");
-    const service = await startServiceOrPark(root,"supervisor",() => startProductionSupervisor(root));
+    const service = await startServiceOrPark(root, () => startProductionSupervisor(root));
     let unbind = () => {};
     try {
       const signal = new Promise<undefined>(done => {

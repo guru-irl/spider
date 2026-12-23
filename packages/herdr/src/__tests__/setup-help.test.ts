@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { expect, test } from 'vitest';
-import { readFile } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { readFile, readdir } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
 import { runHerdrCli } from '../setup/cli.js';
 
 test('CLI help marks doctor and rollback configuration paths optional', async () => {
@@ -16,6 +16,32 @@ test('CLI help marks doctor and rollback configuration paths optional', async ()
   })).toBe(0);
   expect(output).toContain('doctor [--config <absolute-user-file>]');
   expect(output).toContain('rollback [--undo-upgrade [--replace-changed]] [--config <absolute-user-file>]');
+});
+
+test('commands called by shipped mods remain in the CLI list', async () => {
+  const commands = new Set<string>();
+  async function collect(dir: string): Promise<void> {
+    for (const entry of await readdir(dir, { withFileTypes: true })) {
+      const path = join(dir, entry.name);
+      if (entry.isDirectory()) await collect(path);
+      else if (entry.name.endsWith('.js')) {
+        const source = await readFile(path, 'utf8');
+        for (const match of source.matchAll(/\bcliPath\s*,\s*['"]([a-z-]+)['"]/g)) commands.add(match[1]);
+      }
+    }
+  }
+  await collect(resolve('packages/herdr/assets/mods'));
+  await collect(resolve('packages/herdr/assets/shared'));
+  expect(commands).toContain('machines');
+  let help = '';
+  expect(await runHerdrCli(['--help'], {
+    stdout: text => help += text, stderr: () => {},
+    request: async () => { throw new Error('unexpected request'); },
+    setupParts: async () => { throw new Error('unexpected setup'); },
+    doctorParts: async () => { throw new Error('unexpected doctor'); },
+  })).toBe(0);
+  const listed = new Set([...help.matchAll(/^  ([a-z-]+)(?:\s|$)/gm)].map(match => match[1]));
+  expect([...commands].filter(command => !listed.has(command))).toEqual([]);
 });
 
 test('an unknown command returns usage without opening configuration', async () => {

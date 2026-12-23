@@ -304,8 +304,8 @@ describe("usage ledger", () => {
     const ledger = track(openUsageLedger(file));
     expect(reader().prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").all()).toEqual([
       { name: "account_assignments" }, { name: "call_ancestry_edges" }, { name: "call_conflicts" }, { name: "call_occurrences" }, { name: "calls" }, { name: "counter_snapshots" }, { name: "coverage_edges" }, { name: "dimension_values" }, { name: "history_dirty" }, { name: "import_state" }, { name: "incomplete_reports" }, { name: "leases" }, { name: "ledger_metadata" }, { name: "ledger_totals" }, { name: "live_witnesses" }, { name: "pending_reports" }, { name: "poll_attempts" }, { name: "response_metadata_import" }, { name: "runs_meta" }, { name: "session_metadata_import" }, { name: "sessions" }, { name: "source_context" }, { name: "source_entries" },
-      { name: "usage_export_cuts" }, { name: "usage_export_health" }, { name: "usage_export_queue" }, { name: "usage_export_state" }, { name: "usage_export_versions" },
-      { name: "usage_import_head" }, { name: "usage_import_peer" }, { name: "usage_import_receipt" }, { name: "usage_import_retired" }, { name: "usage_import_version" },
+      { name: "usage_export_cuts" }, { name: "usage_export_health" }, { name: "usage_export_invalid" }, { name: "usage_export_queue" }, { name: "usage_export_state" }, { name: "usage_export_versions" },
+      { name: "usage_import_head" }, { name: "usage_import_peer" }, { name: "usage_import_receipt" }, { name: "usage_import_retired" }, { name: "usage_import_storage" }, { name: "usage_import_version" },
       { name: "usage_projection_dirty" }, { name: "usage_projection_edge" }, { name: "usage_projection_fact" },
       { name: "usage_projection_identity" }, { name: "usage_projection_keys" }, { name: "usage_projection_midpoint" },
       { name: "usage_projection_output" }, { name: "usage_projection_ranges" }, { name: "usage_projection_state" }, { name: "usage_source" },

@@ -100,7 +100,7 @@ it("global budget reload reaches initial and retry readers without ledger writes
     const path = `/api/overview?account=${options[0].id}`;
     const first = await h.reply(running.port, path, headers);
     expect(first.status).toBe(200); expect(JSON.parse(first.body).data.pace.budget).toBe(250);
-    expect(JSON.parse((await h.reply(running.port, "/api/overview", headers)).body).data.pace.budget).toBeNull();
+    expect(JSON.parse((await h.reply(running.port, "/api/overview", headers)).body).data.pace.budget).toBe(250);
     await writeFile(configFile, JSON.stringify({ "usage.monthlyBudget": 500 }));
     expect(JSON.parse((await h.reply(running.port, path, headers)).body).data.pace.budget).toBe(500);
     for (const contents of ["{}", '{"usage.monthlyBudget":0}', "broken", null]) {

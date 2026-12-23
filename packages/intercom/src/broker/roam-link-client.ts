@@ -7,7 +7,7 @@ import { decodeBoxToHubLinkOperation, decodeHubToBoxLinkOperation, decodeHubLink
 import { V0_ASK_MAX_MS, V0_INTERCOM_BYTES, V0_INTERCOM_MS, v0TextFits } from "../roam-v0.js";
 import { correlatesSubmission } from "./relay-links.js";
 import { createMessageReader, writeMessage } from "./framing.js";
-import { isPrivateBrokerHealth, privateBroker, samePrivateBroker } from "./roam-v0-client.js";
+import { isPrivateBrokerHealth, privateBroker, samePrivateBroker } from "./private-broker.js";
 import {
   isLinkIdentifier, isPinnedEndpoint, LINK_BROKER_MS, parseLinkBrokerReply, parseLinkBrokerRequest,
   type LinkBrokerFrame as DiscoveryFrame, type LinkBrokerReply as DiscoveryReply, type LinkBrokerRequest as DiscoveryRequest,

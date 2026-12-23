@@ -10,7 +10,6 @@ import { IntercomClient } from "../../../intercom/src/broker/client.js";
 import { getAgentDirPath, getIntercomDirPath } from "../../../intercom/src/broker/paths.js";
 import { requestLinkBroker } from "../../../intercom/src/broker/roam-link-client.js";
 import { writeManagedLinkObservation } from "../../../intercom/src/broker/relay-observations.js";
-import { requestV0Broker } from "../../../intercom/src/broker/roam-v0-client.js";
 import type { LocalSessionInfo, RemoteSessionInfo } from "../../../intercom/src/types.js";
 import { INTERCOM_HOST_EVENT } from "../../../intercom/src/host-api.js";
 import { registerIntercomOnce } from "../../../intercom/src/single-instance.js";
@@ -131,7 +130,7 @@ const hubSessionId = "hub-session";
 type RunBoxTool = (action: "send" | "ask" | "reply", to: string | undefined, message: string) => ReturnType<ToolDefinition["execute"]>;
 
 async function withConfiguredBoxHost(run: (execute: RunBoxTool, sessionId: string, host: ReturnType<typeof createHostSessionFixture>, localObserver: IntercomClient) => Promise<void>, admitted = true,
-  fault?: "route-config" | "link-down", role: "box" | "hub" = "box") {
+  fault?: "route-config" | "link-down", role: "box" | "hub" = "box", ownBroker = false) {
   const cwd = mkdtempSync(join(testTmpDir(), "host-box-"));
   const previousRoot = paths.globalRoot;
   const previousRootEnv = process.env.SPIDER_GLOBAL_ROOT;
@@ -177,7 +176,7 @@ async function withConfiguredBoxHost(run: (execute: RunBoxTool, sessionId: strin
     const localId = role === "hub" ? hubMachineId : boxMachineId;
     const config = { enabled: true, role, machineId: localId, hubMachineId,
       peers: role === "hub" ? [peer] : [], discoveryRoots: [], coreUnit: "core.service" };
-    if (role === "hub") {
+    if (role === "hub" || ownBroker) {
       const agentDir = join(cwd, "agent");
       mkdirSync(agentDir, { mode: 0o700 });
       process.env.PI_CODING_AGENT_DIR = agentDir;
@@ -198,8 +197,8 @@ async function withConfiguredBoxHost(run: (execute: RunBoxTool, sessionId: strin
       if (role === "hub") insert.run("already-homed", boxMachineId, 5);
       if (admitted) insert.run(sessionId, localId, 7);
     } finally { db.close(); }
-    // Hub waiter and grant cases need the broker to open this case's catalog.
-    if (role === "hub") {
+    // Link lookup, hub waiter and grant cases need this case's catalog.
+    if (role === "hub" || ownBroker) {
       caseBroker = startFixtureBroker(root, "test");
       caseObserver = new IntercomClient();
       await observeBroker(caseBroker, caseObserver);
@@ -241,12 +240,12 @@ async function withConfiguredBoxHost(run: (execute: RunBoxTool, sessionId: strin
   }
 }
 
-it("advertises the admitted session to private lookup with the production host factory", async () => {
+it("advertises the admitted session to link lookup with the production host factory", async () => {
   await withConfiguredBoxHost(async (_execute, sessionId) => {
-    const found = await requestV0Broker(getAgentDirPath(), { kind: "lookup", scopeId: null, selector: { by: "id", value: sessionId } });
-    expect(found).toEqual({ kind: "matches", targets: [{ address: { sessionId, scopeId: null },
-      name: "host-box", homeEpoch: 7, endpointEpoch: expect.any(String) }] });
-  });
+    const found = await requestLinkBroker(getAgentDirPath(), { kind: "lookup", scopeId: null, selector: { by: "id", value: sessionId } });
+    expect(found).toMatchObject({ kind: "matches", rows: [{ sessionId,
+      name: "host-box", pin: { kind: "homed", homeEpoch: 7 }, endpointEpoch: expect.any(String) }] });
+  }, true, undefined, "box", true);
 });
 
 it("starts a box host without removing a previous case's roam directory", async () => {

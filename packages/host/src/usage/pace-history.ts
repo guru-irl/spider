@@ -94,7 +94,7 @@ export function readAccountBalances(ctx: DashboardQueryContext, now: number): Ac
   const present = rows.filter(row => row.used !== null);
   const sum = present.reduce((total, row) => total + row.used!, 0);
   return { rows, total: present.length && Number.isFinite(sum) ? sum : null,
-    complete: present.length === rows.length && Number.isFinite(sum),
+    complete: present.length === rows.length && Number.isFinite(sum) && (ctx.accountBalancesComplete?.() ?? true),
     asOf: present.length ? Math.min(...present.map(row => row.readAt!)) : null };
 }
 

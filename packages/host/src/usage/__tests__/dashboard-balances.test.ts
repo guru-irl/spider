@@ -38,6 +38,23 @@ it("lists each current-period balance and marks a partial sum incomplete", () =>
   expect(selected.pace.counterRead).toEqual({ at: old, old: true });
 });
 
+it("marks the total incomplete when the account directory reaches its display limit", () => {
+  const f = createDashboardFixture(false); closers.push(f.close);
+  const now = M + 15 * D;
+  for (let i = 0; i < 65; i++) f.ledger.insertCounter({ ts: now - 1000, accountLogin: `synthetic-${String(i).padStart(3, "0")}`,
+    creditsUsed: 1, resetDate: "2026-11-01", raw: {} });
+  const reader = openDashboardReader(f.file, { instanceId: "fixture", serverBuild: "fixture", now: () => now, calibrationMode: () => "off" })!;
+  closers.push(() => reader.close());
+  const balances = () => reader.snapshot(ctx => (OVERVIEW_V4_ROUTES[0]!.handle(ctx, new URLSearchParams()) as OverviewDataV4).balances!);
+  expect(reader.snapshot(ctx => ctx.accountOptions!())).toHaveLength(64);
+  expect(balances()).toMatchObject({ total: 65, complete: true });
+  for (let i = 65; i < 512; i++) f.ledger.insertCounter({ ts: now - 1000, accountLogin: `synthetic-${String(i).padStart(3, "0")}`,
+    creditsUsed: 1, resetDate: "2026-11-01", raw: {} });
+  expect(balances()).toMatchObject({ total: 512, complete: true });
+  f.ledger.insertCounter({ ts: now - 1000, accountLogin: "synthetic-512", creditsUsed: 1, resetDate: "2026-11-01", raw: {} });
+  expect(balances()).toMatchObject({ total: 512, complete: false });
+});
+
 it("does not borrow an earlier balance when the latest reset is invalid", () => {
   const f = createDashboardFixture(false); closers.push(f.close);
   const now = M + 15 * D;

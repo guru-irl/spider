@@ -163,19 +163,20 @@ function normalizedLogin(value: string | null) {
   if (login && login !== "[redacted]" && Buffer.byteLength(login) <= 256) return login;
 }
 
-const optionLimit = 64;
+const optionLimit = 64, balanceLimit = 512;
 type Account = { option: AccountOption; balanceOption: AccountOption; loginSql?: string };
 
 /** Resolve an opaque id to a local row *inside* the read transaction. Only a
  * checked SQLite row number enters the SQL, never a login or request value. */
 function directory(db: Db, stream: Stream, aliases?: ReadonlyMap<string, string>, projected = false) {
   const accounts = new Map<string, Account>();
+  let truncated = false;
   const add = (name: string, alias?: string, loginSql?: string) => {
     const login = normalizedLogin(name);
     if (!login) return;
     const id = accountId(stream, login), prior = accounts.get(id);
     if (prior) { prior.loginSql ??= loginSql; return; }
-    if (accounts.size >= optionLimit) return;
+    if (accounts.size >= balanceLimit) { truncated = true; return; }
     const label = alias?.trim();
     const safe = (value: string | undefined) => value && Buffer.byteLength(JSON.stringify(value)) <= 98 && !/[\p{C}<>\\/:]/u.test(value);
     const fallback = `Account ${id.slice(0, 8)}`;
@@ -185,20 +186,20 @@ function directory(db: Db, stream: Stream, aliases?: ReadonlyMap<string, string>
   for (const [login, label] of [...aliases ?? []].sort(([a], [b]) => a.localeCompare(b))) add(login, label);
   if (projected) {
     const entries = db.prepare(`SELECT account,rowid AS anchor FROM usage_projected_accounts ORDER BY id LIMIT ?`)
-      .all(optionLimit) as { account: string; anchor: number }[];
+      .all(balanceLimit + 1) as { account: string; anchor: number }[];
     for (const { account, anchor } of entries) {
       if (Number.isSafeInteger(anchor)) add(account, undefined, `(SELECT account FROM usage_projected_accounts WHERE rowid=${anchor})`);
     }
-    return { get: (id: string) => accounts.get(id), list: sortedOptions, balances: sortedBalances };
+    return { get: (id: string) => accounts.get(id), list: sortedOptions, balances: sortedBalances, complete: () => !truncated };
   }
   function sortedOptions() {
-    return [...accounts.values()].map(entry => entry.option).sort((a, b) => a.id.localeCompare(b.id));
+    return [...accounts.values()].slice(0, optionLimit).map(entry => entry.option).sort((a, b) => a.id.localeCompare(b.id));
   }
   function sortedBalances() {
     return [...accounts.values()].map(entry => entry.balanceOption).sort((a, b) => a.id.localeCompare(b.id));
   }
   const rows = db.prepare(`SELECT lower(trim(account_login)) AS login,min(rowid) AS anchor FROM counter_snapshots
-    WHERE account_login IS NOT NULL AND length(account_login) BETWEEN 1 AND 256 GROUP BY 1 ORDER BY 1 LIMIT ?`).all(optionLimit) as
+    WHERE account_login IS NOT NULL AND length(account_login) BETWEEN 1 AND 256 GROUP BY 1 ORDER BY 1 LIMIT ?`).all(balanceLimit + 1) as
     { login: string; anchor: number }[];
   for (const { login, anchor } of rows) {
     if (!Number.isSafeInteger(anchor)) continue;
@@ -211,7 +212,7 @@ function directory(db: Db, stream: Stream, aliases?: ReadonlyMap<string, string>
     if (loaded) return;
     const history = db.prepare(`SELECT a.account AS login,min(a.rowid) AS anchor FROM account_assignments a
       JOIN account_history h ON h.occurrence=a.occurrence WHERE h.kind='inferred' AND length(a.account) BETWEEN 1 AND 256
-      GROUP BY 1 ORDER BY 1 LIMIT ?`).all(optionLimit) as { login: string; anchor: number }[];
+      GROUP BY 1 ORDER BY 1 LIMIT ?`).all(balanceLimit + 1) as { login: string; anchor: number }[];
     for (const { login, anchor } of history) {
       if (Number.isSafeInteger(anchor)) add(login, undefined, `(SELECT account FROM account_assignments WHERE rowid=${anchor})`);
     }
@@ -230,10 +231,14 @@ function directory(db: Db, stream: Stream, aliases?: ReadonlyMap<string, string>
       loadHistory();
       return sortedBalances();
     },
+    complete() {
+      loadHistory();
+      return !truncated;
+    },
   };
 }
 
-type AccountSnapshot = Required<Pick<DashboardQueryContext, "scope" | "sources" | "revision" | "accountOptions" | "accountBalanceOptions">>;
+type AccountSnapshot = Required<Pick<DashboardQueryContext, "scope" | "sources" | "revision" | "accountOptions" | "accountBalanceOptions" | "accountBalancesComplete">>;
 
 /** Called after the reader has pinned the SQLite snapshot with a revision read. */
 export function resolveAccount(db: Db, version: number, revision: string, account?: string, aliases?: ReadonlyMap<string, string>, projected = false, localLogin?: () => string | undefined): AccountSnapshot {
@@ -256,5 +261,6 @@ export function resolveAccount(db: Db, version: number, revision: string, accoun
       const local = login && stream ? accountId(stream, login) : undefined;
       return Object.freeze(local ? list.map(option => option.id === local ? Object.freeze({ ...option, local: true }) : option) : list);
     },
-    accountBalanceOptions: () => Object.freeze(options()?.balances() ?? []) };
+    accountBalanceOptions: () => Object.freeze(options()?.balances() ?? []),
+    accountBalancesComplete: () => options()?.complete() ?? true };
 }

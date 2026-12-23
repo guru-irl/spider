@@ -346,7 +346,22 @@ it.each(["stock", "windowed"] as const)("keeps the exact ID, billing and details
   expect(app.buildContextEntries).not.toHaveBeenCalled();
   expect(app.getBranch).not.toHaveBeenCalled();
   if (mode === "windowed") expect(bodies).toEqual(["compacted", "live", "compacted"]);
-  else expect(app.getEntry.mock.calls).toEqual(Array.from({ length: 5 }, () => ["compacted"]));
+  else expect(app.getEntry.mock.calls).toEqual([["compacted"], ["compacted"]]);
+});
+
+it.each([undefined, { messageId: "compacted" }])("redraws a priced card without reading the session again (%o)", options => {
+  const priced = { ...entry, timestamp: "2026-11-20T12:15:00Z", details: { summaryModel: "github-copilot/gpt-5.3-codex" } };
+  const { getEntry, buildContextEntries } = activate(priced);
+  const { chat, mode } = transcript();
+  mode.addMessageToChat(message, options as { messageId: string });
+  mode.addCompactionCostNotice(billing);
+  const first = render(chat);
+  expect(first).toContain("26k tokens billed · ~5.2 AIC");
+  const reads = getEntry.mock.calls.length + buildContextEntries.mock.calls.length;
+  // A streamed word or a key press redraws every card in the chat.
+  for (const cols of [width, width - 1, width - 2, width]) chat.render(cols);
+  expect(render(chat)).toBe(first);
+  expect(getEntry.mock.calls.length + buildContextEntries.mock.calls.length).toBe(reads);
 });
 
 it("attributes a windowed live card without rebuilding context on render", () => {

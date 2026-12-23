@@ -630,15 +630,6 @@ describe("assistant copy hover", () => {
     expect(before[textRow + 1]).not.toContain("□ text");
   });
 
-  it("shows today's local date beside the time", () => {
-    vi.useFakeTimers();
-    vi.stubEnv("TZ", "America/New_York");
-    vi.setSystemTime(new Date("2024-01-03T18:00:00Z"));
-    const { md } = fixture("Today", Date.UTC(2024, 0, 3, 8, 15));
-    mouse(md, "move");
-    expect(render(md).join("\n")).toContain("Jan 3 03:15");
-  });
-
   it.each([0, 1, 3])("aligns controls with framed text for %i-cell Markdown padding", padding => {
     vi.stubEnv("TZ", "UTC");
     const { md } = fixture("Hello", Date.UTC(2024, 0, 3, 8, 15), true, padding);

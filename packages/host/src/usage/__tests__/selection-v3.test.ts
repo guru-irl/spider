@@ -1,9 +1,7 @@
-import { queryOverview as referenceOverview } from "./fixtures/overview-v2-frozen.js";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createDashboardFixture, dashboardBatch, dashboardCall, DASHBOARD_MONTH, DASHBOARD_NOW } from "./fixtures/dashboard-ledger.js";
 import { countedUsageSql } from "../schema.js";
 import { openDashboardReader } from "../dashboard-reader.js";
-import { readMeasure } from "../dashboard-selection.js";
 import { readUsageCube } from "../query-redesign-shared.js";
 import { customRange } from "./fixtures/redesign-range.js";
 
@@ -55,10 +53,9 @@ it(`stored selection matches dynamic selection through ledger mutations (seed=${
       }
       reader.snapshot(ctx => {
         const slice = { start: DASHBOARD_MONTH, end: DASHBOARD_NOW, filters: [] };
-        compareOverview(readMeasure(ctx, slice), referenceOverview(ctx, slice).totals);
         const cube = readUsageCube(ctx, customRange(slice.start, slice.end));
-        expect(cube.total.calls).toBe(referenceOverview(ctx, slice).totals.calls);
-        expect(cube.total.tokens).toEqual(referenceOverview(ctx, slice).totals.tokens);
+        const result = fixture.db.prepare(`SELECT COUNT(*) AS n FROM (${countedUsageSql("c.ts>=? AND c.ts<?", "c.*", "calls_period_read", false)})`).get(slice.start, slice.end) as { n: number };
+        expect(cube.total.calls).toBe(result.n);
         comparisons++;
       });
     };
@@ -94,13 +91,3 @@ it("v3 bounded selection has no per-call fingerprint or completeness probes", ()
   expect(plan.some(row => /prior.*calls_fingerprint/.test(row.detail)), JSON.stringify(plan)).toBe(false);
   expect(plan.some(row => /sqlite_autoindex_(import_state|incomplete_reports)_1|runs_meta_nonterminal/.test(row.detail)), JSON.stringify(plan)).toBe(false);
 });
-
-/** Counts/tokens and shape stay exact; only Overview AIC sum order is relaxed. */
-function compareOverview(actual: unknown, expected: unknown, path = ""): void {
-  if (typeof actual === "number" && typeof expected === "number" && /aic|\.comparison\.(gap|ratio)$/i.test(path)) {
-    expect(Math.abs(actual - expected), path).toBeLessThanOrEqual(1e-6);
-  } else if (actual !== null && expected !== null && typeof actual === "object" && typeof expected === "object") {
-    expect(Object.keys(actual), path).toEqual(Object.keys(expected));
-    for (const key of Object.keys(actual)) compareOverview((actual as Record<string, unknown>)[key], (expected as Record<string, unknown>)[key], `${path}.${key}`);
-  } else expect(actual, path).toEqual(expected);
-}

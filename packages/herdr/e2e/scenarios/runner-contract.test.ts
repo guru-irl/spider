@@ -542,13 +542,13 @@ describe('runner boundary and report', () => {
     expect(storyRunBudgetMs({ ids: ['S55'], harness: true })).toBe(960_000);
     expect(storyRunBudgetMs({ ids: ['S08'], harness: false })).toBe(660_000);
   });
-  it('selects and reports harness IDs separately from the 56 product stories', () => {
+  it('selects and reports harness IDs separately from product stories', () => {
     const id = 'H-tier2-smoke';
     expect(parseOptions(['--tier', 'remote', '--story', id], { SPIDER_HERDR_REAL_MACHINE: 'fixture.invalid' }).ids).toEqual([id]);
     expect(selectScenarios([{ id, title: 'smoke', tiers: ['remote'] }], { tier: 'remote', ids: [id] })).toHaveLength(1);
     expect(() => selectScenarios([], { tier: 'remote', ids: [id] })).toThrow(/missing selected story/);
     const matrix = buildMatrix('remote', [id], [{ id, tier: 'remote', result: 'passed', evidence: 'smoke.json' }]);
-    expect(matrix.filter((row: { id: string }) => row.id.startsWith('S'))).toHaveLength(56);
+    expect(matrix.filter((row: { id: string }) => row.id.startsWith('S'))).toHaveLength(48);
     expect(matrix.filter((row: { id: string }) => row.id.startsWith('S')).every((row: { result: string }) => row.result === 'not exercised')).toBe(true);
     expect(renderMatrix(matrix)).toContain('## Harness stories\n');
     expect(renderMatrix(matrix).split('## Harness stories\n')[0]).not.toContain(id);
@@ -621,7 +621,7 @@ describe('runner boundary and report', () => {
     ]);
     const linkStories = ['R24', 'R24-homed', 'R24-policy', 'R24-old-box', 'R24-old-hub',
       'R24-fence', 'R24-origin', 'R24-route', 'R24-latency'];
-    expect(matrix).toHaveLength(78 + linkStories.length);
+    expect(matrix).toHaveLength(70 + linkStories.length);
     for (const id of linkStories) {
       expect(matrix.find((row: { id: string }) => row.id === id)).toMatchObject({ result: 'not exercised' });
     }

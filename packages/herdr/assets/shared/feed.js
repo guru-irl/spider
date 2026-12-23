@@ -137,11 +137,11 @@ const moveCollection = value => {
   const rows = Object.entries(value);
   return rows.length <= MOVE_PROGRESS_LIMIT && rows.every(([id, row]) => isMoveProgress(row) && row.sessionId === id) ? value : null;
 };
-const needs = optional(v => exactShape(v, {
+const needs = optional(v => shape(v, {
   openDecisions: n => count(n) && n <= 9999,
   waiting: bool,
-  decision: optional(v => exactShape(v, { id: boundedLine(128), at: count, preview: boundedLine(320) })),
-  status: optional(v => exactShape(v, { at: count, headline: boundedLine(240) })),
+  decision: optional(v => shape(v, { id: boundedLine(128), at: count, preview: boundedLine(320) })),
+  status: optional(v => shape(v, { at: count, headline: boundedLine(240) })),
 }));
 
 // Older readers reject unknown statuses but ignore extra run fields.
@@ -158,37 +158,42 @@ export const LEDGER_ROWS = 5;
 export const LEDGER_BYTES = 8192;
 export const LEDGER_FIELD_BYTES = 320;
 const previewLine = boundedLine(LEDGER_FIELD_BYTES + 3); // A trailing ellipsis takes three bytes.
-const ledgerRow = v => exactShape(v, {
+const ledgerRow = v => shape(v, {
   sessionId: str, id: boundedLine(256), state: one(['Next', 'Ongoing', 'Blocked']),
   goal: previewLine, next: previewLine, latest: previewLine, skippedReview: optional(bool),
 });
-const ledger = v => exactShape(v, { ready: value => value === false }) || (exactShape(v, {
+const pick = (value, names) => Object.fromEntries(names.filter(name => Object.hasOwn(value, name)).map(name => [name, value[name]]));
+const ledgerRowFields = ['sessionId', 'id', 'state', 'goal', 'next', 'latest', 'skippedReview'];
+const ledgerFields = ['ready', 'active', 'paused', 'ended', 'due', 'review', 'total', 'staleReport', 'truncated', 'rows'];
+const cleanLedger = value => value.ready ? { ...pick(value, ledgerFields), rows: value.rows.map(row => pick(row, ledgerRowFields)) } : { ready: false };
+const ledger = v => shape(v, { ready: value => value === false }) || (shape(v, {
   ready: value => value === true, active: count, paused: count, ended: count, due: count, review: count,
   total: count, staleReport: bool, truncated: bool, rows: value => Array.isArray(value) && value.length <= LEDGER_ROWS && value.every(ledgerRow),
 }) && v.total === v.active + v.paused + v.ended && v.due <= v.paused && v.active >= v.rows.length
   && v.truncated === (v.active > v.rows.length) && new Set(v.rows.map(row => row.id)).size === v.rows.length
-  && utf8Size(JSON.stringify(v)) <= LEDGER_BYTES);
+  && utf8Size(JSON.stringify(cleanLedger(v))) <= LEDGER_BYTES);
 
-// Decode historical runs, usage and notices without treating an old checklist as Ledger data.
-const retainedRows = rows(v => shape(v, { seq: count, sessionId: str, text: string, done: bool }));
-function decodeFeed(feed, allowRetained) {
-  const retained = allowRetained && feed?.version === 1;
-  if (!exactShape(feed, { version: v => v === 2 || retained, sessionId: str, generation: str, revision: count, updatedAt: count, owner,
+// Strip fields this version does not understand before sharing a feed with mods.
+function decodeFeed(feed) {
+  const fields = { version: v => v === 2, sessionId: str, generation: str, revision: count, updatedAt: count, owner,
     placement: nullable(placement), lifecycle: one(['live', 'closed']), closeReason: optional(one(['quit', 'handoff', 'replaced'])),
     status: v => shape(v, { native: state, effective: state, message: nullable(string) }),
     runs: rows(v => run(v) && (v.waiting === undefined || (v.waiting === true && v.status === 'running'))),
-    ...(retained ? { todos: retainedRows } : { ledger }), triggers: array(trigger), pace, approvals: array(approval), notifications: array(notification),
-    ipc: nullable(v => shape(v, { address: str, capabilityFile: str })), errors: array(v => shape(v, { source: str, message: string })), monthCost, needs })) return null;
+    ledger, triggers: array(trigger), pace, approvals: array(approval), notifications: array(notification),
+    ipc: nullable(v => shape(v, { address: str, capabilityFile: str })), errors: array(v => shape(v, { source: str, message: string })), monthCost, needs };
+  if (!shape(feed, fields)) return null;
   if (Object.hasOwn(feed, 'closeReason') && feed.lifecycle !== 'closed') return null;
   if (feed.owner.sessionId !== feed.sessionId || feed.owner.generation !== feed.generation) return null;
   if (feed.runs.rows.some(r => r.ownerSessionId !== feed.sessionId)) return null;
-  if (retained) {
-    if (feed.todos.rows.some(row => row.sessionId !== feed.sessionId)) return null;
-    delete feed.todos;
-    feed.version = 2;
-    feed.ledger = { ready: false };
-  } else if (feed.ledger.ready && feed.ledger.rows.some(row => row.sessionId !== feed.sessionId)) return null;
+  if (feed.ledger.ready && feed.ledger.rows.some(row => row.sessionId !== feed.sessionId)) return null;
   if (feed.notifications.some(n => n.kind === 'intentional' && (n.sessionId !== feed.sessionId || n.ownerAddress !== feed.owner.terminal.address))) return null;
+  feed = pick(feed, Object.keys(fields));
+  feed.ledger = cleanLedger(feed.ledger);
+  if (feed.needs) {
+    feed.needs = pick(feed.needs, ['openDecisions', 'waiting', 'decision', 'status']);
+    if (feed.needs.decision) feed.needs.decision = pick(feed.needs.decision, ['id', 'at', 'preview']);
+    if (feed.needs.status) feed.needs.status = pick(feed.needs.status, ['at', 'headline']);
+  }
   if (feed.owner.name !== null) feed.owner.name = cleanDisplayName(feed.owner.name);
   feed.runs.rows = feed.runs.rows.map(row => {
     const run = runFromFeedWire(row);
@@ -198,18 +203,9 @@ function decodeFeed(feed, allowRetained) {
   return feed;
 }
 
-function parseFeedText(text, allowRetained) {
-  if (typeof text !== 'string' || utf8Size(text) > 1024 * 1024) return null;
-  try { return decodeFeed(JSON.parse(text), allowRetained); } catch { return null; }
-}
-
 export function parseFeed(text) {
-  return parseFeedText(text, true);
-}
-
-/** Check the wire version before normalization. A current writer can lack Ledger access. */
-export function parseCurrentFeed(text) {
-  return parseFeedText(text, false);
+  if (typeof text !== 'string' || utf8Size(text) > 1024 * 1024) return null;
+  try { return decodeFeed(JSON.parse(text)); } catch { return null; }
 }
 
 /** Older writers have no sidecar. Bad or stale-generation data cannot renew them. */
@@ -286,7 +282,7 @@ export function createFeedReader(config, ports) {
         if (snapshot?.version !== 1 || !Array.isArray(snapshot.entries) || snapshot.entries.length > 4096 || !Array.isArray(snapshot.changes) || snapshot.changes.length > 4096 || !Array.isArray(snapshot.errors) || snapshot.errors.length > 256) throw new Error('Invalid feed snapshot');
         const values = new Map(cache), next = new Map(), feeds = [], liveOwners = new Set();
         for (const change of snapshot.changes) {
-          const feed = decodeFeed(change?.feed, false);
+          const feed = decodeFeed(change?.feed);
           if (!feed || typeof change.stamp !== 'string' || feed.sessionId !== change.source) throw new Error('Invalid feed snapshot');
           values.set(change.source, { stamp: change.stamp, feed });
         }

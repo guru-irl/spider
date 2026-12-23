@@ -75,12 +75,17 @@ async function writeRetainedFeed() {
   await writeFile(file('old.part'), JSON.stringify(retained), { mode: 0o600 });
   await rename(file('old.part'), file());
 }
-it('accepts old feeds and only uses a bounded heartbeat for the matching generation', async () => {
+it('rejects old feeds', async () => {
   await writeRetainedFeed();
   await start();
   const snapshot = (await request('snapshot', { known: {} })).data;
+  expect(snapshot.entries).toEqual([]);
+});
+it('only uses a bounded heartbeat for the matching generation', async () => {
+  await start();
+  const snapshot = (await request('snapshot', { known: {} })).data;
   expect(snapshot.entries[0].updatedAt).toBe(1000);
-  expect(snapshot.changes[0].feed).toMatchObject({ version: 2, ledger: { ready: false } });
+  expect(snapshot.changes[0].feed).toMatchObject({ version: 2, ledger: { ready: true } });
   for (const [heartbeat, at] of [
     [{ version: 1, sessionId: 'planner', generation: 'g', updatedAt: 9000 }, 9000],
     [{ version: 1, sessionId: 'planner', generation: 'old', updatedAt: 9000 }, 1000],
@@ -93,8 +98,7 @@ it('accepts old feeds and only uses a bounded heartbeat for the matching generat
   }
   expect(feed.updatedAt).toBe(1000);
 });
-it.each(['public-mode', 'hard-link', 'malformed-utf8'] as const)('does not renew an old feed from a %s sidecar', async kind => {
-  await writeRetainedFeed();
+it.each(['public-mode', 'hard-link', 'malformed-utf8'] as const)('does not renew a feed from a %s sidecar', async kind => {
   const sidecar = file('heartbeat.json');
   await writeFile(sidecar, JSON.stringify({ version: 1, sessionId: 'planner', generation: 'g', updatedAt: 9000 }), { mode: 0o600 });
   await start();

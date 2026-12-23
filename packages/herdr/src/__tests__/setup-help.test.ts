@@ -18,6 +18,17 @@ test('CLI help marks doctor and rollback configuration paths optional', async ()
   expect(output).toContain('rollback [--undo-upgrade [--replace-changed]] [--config <absolute-user-file>]');
 });
 
+test('an unknown command returns usage without opening configuration', async () => {
+  let error = '';
+  expect(await runHerdrCli(['not-a-command'], {
+    stdout: () => {}, stderr: text => { error += text; },
+    request: async () => { throw new Error('unexpected request'); },
+    setupParts: async () => { throw new Error('unexpected setup'); },
+    doctorParts: async () => { throw new Error('unexpected doctor'); },
+  })).toBe(2);
+  expect(error).toContain('usage:');
+});
+
 test('Herdr NOTICE names the published spider package root licence', async () => {
   const notice = await readFile(resolve('packages/herdr/assets/look/NOTICE'), 'utf8');
   expect(notice).toContain('The complete licence is shipped at licenses/herdr-apache-2.0.txt at the root of the spider package.');

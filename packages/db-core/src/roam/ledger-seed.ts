@@ -1,8 +1,8 @@
 import { nativeSeedProject } from "./upgrade-state";
 import { createHash } from "node:crypto";
 import { isAbsolute } from "node:path";
-import { GENERATED_LEDGER_LAYOUT, GENERATED_V15_TRIGGERS } from "./generated-v15";
-import { inspectRoamLayoutV15 } from "./ledger-layout";
+import { GENERATED_V15_TRIGGERS } from "./generate";
+import { GENERATED_LEDGER_LAYOUT, inspectRoamLayoutV15 } from "./ledger-layout";
 import type { Db } from "../db";
 import { HARD_BATCH_BYTES, storeScope } from "./codec";
 import { validUnicode } from "./hlc";

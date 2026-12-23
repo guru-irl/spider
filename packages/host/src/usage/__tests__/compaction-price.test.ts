@@ -13,7 +13,6 @@ import { queryOverviewV4 } from "../query-overview-v4.js";
 import { usageDoctorLines } from "../doctor.js";
 import { readUsageConfig } from "../config.js";
 import { readCorrectedComponents } from "../query-redesign-shared.js";
-import { readMeasure } from "../dashboard-selection.js";
 import { assertUsageSchemaVersion, migrateUsageLedger } from "../migrate.js";
 import { USAGE_SCHEMA_V4 } from "../schema-v4.js";
 import { readFileSync } from "node:fs";
@@ -221,12 +220,11 @@ it.each(["mixed", "reported", "rates"])("keeps %s component totals honest at the
   ledger.apply(dashboardBatch(mode === "mixed" ? [rate, reported] : mode === "rates" ? [rate] : [reported]));
   const reader = openDashboardReader(file, { instanceId: "fixture", serverBuild: "fixture", now: () => at, calibrationMode: () => "off" })!;
   try {
-    const measure = reader.snapshot(ctx => readMeasure(ctx, { start: at - day, end: at, filters: [] }));
-    expect(measure.aic).toBe(mode === "mixed" ? 20 : 10);
-    expect(measure.aicComponents).toEqual(mode === "rates" ? { input: 1, output: 2, cacheRead: 3, cacheWrite: 4 } : { input: null, output: null, cacheRead: null, cacheWrite: null });
-    if (mode !== "rates") expect(reader.snapshot(ctx => readCorrectedComponents(ctx, ["reported"]).get("reported"))).toEqual({ cacheWriteCredits: null });
+    const components = reader.snapshot(ctx => readCorrectedComponents(ctx, mode === "rates" ? ["rate"] : ["reported"]));
+    const cacheWriteCredits = components.get(mode === "rates" ? "rate" : "reported")!.cacheWriteCredits;
+    expect(cacheWriteCredits).toBe(mode === "rates" ? 4 : null);
     const data = sessionFixture(), doc = new PlainDocument(); data.activePeriods = [{ ...data.span! }];
-    data.idleGaps = [{ start: data.span!.start + 60000, end: data.span!.start + 61 * 60000, cacheWriteCredits: measure.aicComponents.cacheWrite }];
+    data.idleGaps = [{ start: data.span!.start + 60000, end: data.span!.start + 61 * 60000, cacheWriteCredits }];
     const route = renderSessionRoute(doc.asDocument(), data, "credits", () => {}); doc.body.append(route as never);
     descendants(doc.body).find(node => node.getAttribute("data-event") === "idle")!.dispatchEvent(new Event("focus"));
     const card = descendants(doc.body).find(node => node.className === "route-card")!;

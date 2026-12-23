@@ -31,7 +31,7 @@ export function registerIntercomSessionNames(events: ExtensionAPI["events"]): {
     loading?.set(id, session);
   };
   const registration: IntercomExtensionRegistration = {
-    namespace: "spider/card-session-names", ownerEligible: false,
+    namespace: "spider/card-session-names",
     onReady: ready => { channel = ready; },
     onEvent(event) {
       switch (event.type) {

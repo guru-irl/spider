@@ -74,21 +74,19 @@ test('an unowned clone and unavailable role refuse before writes without replaci
   expect(g.cutovers()).toBe(0);
 });
 
-test('read-only export is preferred; a fallback warns before an explicitly fenced staging clone', async () => {
+test('setup rejects the retired staging-window option before loading configuration', async () => {
+  const f = await fixture();
+  let requested = false;
+  const result = await runHerdrCli(['setup', '--allow-staging-app'], { request: async () => { requested = true; return f.request; }, setupParts: async () => f.parts, doctorParts: async () => f.doctorParts, stdout() {}, stderr() {} });
+  expect(result).toBe(2);
+  expect(requested).toBe(false);
+});
+
+test('setup stages the exported layout without opening an app', async () => {
   const f = await fixture();
   await setupHerdr(f.request, f.parts);
   expect(f.modes).toEqual(['export']);
   expect(f.warnings).toEqual([]);
-  const g = await fixture();
-  const original = g.parts.preflight;
-  g.parts.preflight = async (r) => ({ ...await original(r), layoutExport: false, stagingProof: { appHome: join(g.h.root, 'staging-app'), coreSocket: g.h.remoteSocket, coreId: g.h.remoteCoreId! } });
-  await expect(setupHerdr(g.request, g.parts)).rejects.toMatchObject({ code: 'staging-app-not-authorized' });
-  expect(g.modes).toEqual([]);
-  expect(g.warnings[0]).toContain('second app window');
-  const stage = g.parts.stageLook;
-  g.parts.stageLook = async (...args) => { expect(g.warnings.length).toBeGreaterThan(0); return stage(...args); };
-  await setupHerdr({ ...g.request, allowStagingApp: true }, g.parts);
-  expect(g.modes).toEqual(['isolated-clone']);
 });
 
 test('setup requires a plain shell and cannot use a headless child as cutover authority', async () => {
@@ -161,21 +159,6 @@ test.skipIf(process.env.SPIDER_HERDR_E2E !== '1')('isolated hc visibly probes de
   expect(await f.h.remainingOwnedResources()).toEqual([]);
   expect(f.h.cleanupProof).toMatchObject({ mode: 'hc', defaultCoreUnchanged: true, remaining: [] });
 }, 30000);
-
-test('an isolated staging app cannot share the selected target core or nest inside its app home', async () => {
-  for (const kind of ['same-core', 'nested-home']) {
-    const f = await fixture();
-    const original = f.parts.preflight;
-    f.parts.preflight = async (r) => ({ ...await original(r), layoutExport: false, stagingProof: {
-        appHome: kind === 'nested-home' ? join(f.request.config.app.home, 'staging') : join(f.h.root, 'staging'),
-        coreSocket: kind === 'same-core' ? f.h.localSocket : f.h.remoteSocket,
-        coreId: kind === 'same-core' ? f.h.localCoreId! : f.h.remoteCoreId!,
-      } });
-    await expect(setupHerdr({ ...f.request, allowStagingApp: true }, f.parts)).rejects.toMatchObject({ code: 'staging-isolation-unproved' });
-    expect(f.modes).toEqual([]);
-    expect(JSON.parse(await readFile(f.settings, 'utf8')).theme).toBe('stock');
-  }
-});
 
 test('setup replaces and verifies a corrupt runtime and warns', async () => {
   const f = await fixture();

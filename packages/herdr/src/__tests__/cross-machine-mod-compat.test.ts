@@ -65,7 +65,7 @@ test.each(['{', 'null', '[]'])('0.1.18 tabs render and switch tabs with invalid 
   expect(h.calls).toContainEqual(['run', 'tab.next']);
 });
 
-for (const version of ['0.1.13', '0.1.16', '0.1.18'] as const) {
+for (const version of ['0.1.13', '0.1.16', '0.1.18', '0.1.21'] as const) {
   test(`${version}: B replay verifies A, exact anchors and repeated output`, () => {
     const clean = loadSpacesAFiles(version), recipe = loadPublishedSpacesARecipe(version), b = fragments(version);
     const afterA = replaySpacesARecipe(version, clean, recipe.aFragments, recipe);
@@ -179,7 +179,7 @@ for (const version of ['0.1.13', '0.1.16', '0.1.18'] as const) {
     await vi.waitFor(() => expect(byId(menu.render(), 'pi')).toBeDefined());
     if (program === 'agent key') menu.render().events.on_key_down({ key: '1', modifiers: {} });
     else byId(menu.render(), program === 'terminal' ? 'terminal' : 'pi').events.on_click();
-    const args = program === 'terminal' ? { space: 's1' } : { name: 'Pi', space: 's1', argv: ['pi', '--local'] };
+    const args = program === 'terminal' ? { space: 's1' } : { ...(version === '0.1.21' ? {} : { name: 'Pi' }), space: 's1', argv: ['pi', '--local'] };
     expect(h.calls).toEqual([['knownAgents', { on: null }], ['close', 'menu'], ['run', 'tab.new', args]]);
   });
 

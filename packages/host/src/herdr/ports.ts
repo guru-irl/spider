@@ -57,7 +57,7 @@ import { planToastFiles } from '@spider/herdr/setup/toast';
 import { reportCatalog, type ReportAdapters } from '../reports.js';
 import { observeReportSpaces } from './report-spaces.js';
 import { localReportPreview } from './report-preview.js';
-import { createMachineStatusPorts, type HerdrCliPorts } from '@spider/herdr/setup/cli';
+import type { HerdrCliPorts } from '@spider/herdr/setup/cli';
 import type { CoreId, CoreIdentity, TerminalHandle, TerminalIdentity, TerminalAddress, TerminalPlacement, MachineName, HcRunRequest } from '@spider/herdr';
 import type { PaneService } from '../../../herdr/src/panes/service.js';
 import type { AuxiliaryPaneActor } from '../../../herdr/src/jobs/placement.js';
@@ -432,7 +432,7 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
   ];
   const filesFor = async (files: readonly StagedFile[], context: SetupContext): Promise<InstallFile[]> => Promise.all(files.map(async file => ({ ...file, expected: file.terminalKeys || file.keys ? (await snapshot(file.path)).hash : context.installed[file.path] ?? null, collision: file.terminalKeys || file.keys ? 'key' as const : 'clone' as const })));
   const moveSidebarFiles = async (appHome: string, release?: string): Promise<StagedFile[]> => {
-    if (release !== '0.1.18') return [];
+    if (release !== '0.1.18' && release !== '0.1.21') return [];
     const assets = join(packageRoot, 'packages/herdr/assets'), directory = join(appHome, 'mods/spider-agents');
     const copies = [['agents/move-rows.js', 'move-rows.js'], ['shared/move-progress.js', 'shared/move-progress.js']] as const;
     return Promise.all(copies.map(async ([asset, path]) => ({
@@ -1284,7 +1284,6 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
           timeoutMs => readAppLayout(app.binary, { ...env, HERDR_APP_HOME: app.home }, timeoutMs));
       },
     }),
-    machines: createMachineStatusPorts(globalRoot, { env, hcBinary: async () => (await readRequest()).config.core.binary }),
     spacePorts,
     async roamPresentations() {
       const selected = await readRequest();

@@ -14,8 +14,9 @@ import { batchRecord, HARD_BATCH_BYTES, validateBatch } from "../roam/codec";
 import { createExportPolicy } from "../roam/event-policy";
 import { ensureScopedStartupIndex, exportBatch, exportScopedExchange } from "../roam/export";
 import { seedSession } from "../roam/seed";
+import { installInitialUpgrade } from "../roam/upgrade-state";
 import { SESSION_ROW_ENTITIES, sessionRowKeyIndex } from "../session-row-keys";
-import { GENERATED_V15_SESSION_ROW_TRIGGERS, GENERATED_V15_TRIGGERS } from "../roam/generated-v15";
+import { GENERATED_V15_SESSION_ROW_TRIGGERS, GENERATED_V15_TRIGGERS } from "../roam/generate";
 import { GENERATED_TRIGGERS } from "../roam/generated";
 import { inspectRoamLayoutV15 } from "../roam/ledger-layout";
 import { addRoamSchema, addRoamSchemaV15 } from "../roam/schema";
@@ -68,6 +69,7 @@ function fixture(schema: 14 | 15): Db {
   installLedgerSnapshotSchema(db);
   installLedgerPublicationSchema(db);
   for (const trigger of GENERATED_V15_TRIGGERS.worktree) db.exec(trigger.sql);
+  db.raw.transaction(() => installInitialUpgrade(db!, "worktree", "fresh"))();
   db.exec("PRAGMA user_version=15");
   return db;
 }

@@ -29,14 +29,14 @@ it("shares a validated port between command env base URL and readiness URL", asy
   vi.resetModules(); vi.stubEnv("SPIDER_PLAYWRIGHT_PORT", "4277");
   try { const config = (await import("../../../../../playwright.config.js")).default; expect(config.use?.baseURL).toBe("http://127.0.0.1:4277"); expect(config.webServer).toMatchObject({ url: "http://127.0.0.1:4277/ready", env: { SPIDER_PLAYWRIGHT_PORT: "4277" } }); } finally { vi.unstubAllEnvs(); vi.resetModules(); }
 });
-it("Vitest stays disjoint, root config is typechecked and CI always runs Chrome", () => {
+it("Vitest stays disjoint, root config is typechecked and CI runs Chrome", () => {
   expect(read("vitest.config.ts")).toContain('include: ["packages/**/src/**/*.test.ts"]'); expect(read("vitest.config.ts")).toContain('"packages/host/src/usage/e2e/**"'); expect(JSON.parse(read("tsconfig.json")).include).toContain("playwright.config.ts");
   const workflow = read(".github/workflows/ci.yml");
   const chrome = parse(workflow).jobs.chrome;
   const smoke = chrome.steps.find((step: { name?: string }) => step.name === "Installed Chrome smoke");
   const artifacts = chrome.steps.find((step: { name?: string }) => step.name === "Browser failure artifacts");
-  expect(smoke.run).toContain("command -v google-chrome"); expect(smoke.run).toContain("google-chrome --version"); expect(smoke.run).toContain("CI=true npm run -s test:e2e"); expect(workflow).not.toMatch(/npx\s+(?:--no-install\s+)?playwright test/); expect(smoke.run.indexOf("export TMPDIR=")).toBeLessThan(smoke.run.indexOf("npm run -s test:e2e")); expect(chrome["timeout-minutes"]).toBe(10); expect(smoke["timeout-minutes"]).toBe(10); expect(artifacts.if).toBe("failure()"); expect(artifacts.uses).toBe("actions/upload-artifact@v4");
-  expect(chrome.needs).toBeUndefined();
+  expect(smoke.run).toContain("command -v google-chrome"); expect(smoke.run).toContain("google-chrome --version"); expect(smoke.run).toContain("CI=true npm run -s test:e2e"); expect(workflow).not.toMatch(/npx\s+(?:--no-install\s+)?playwright test/); expect(smoke.run.indexOf("export TMPDIR=")).toBeLessThan(smoke.run.indexOf("npm run -s test:e2e")); expect(chrome["timeout-minutes"]).toBe(10); expect(smoke["timeout-minutes"]).toBe(10); expect(artifacts.if).toBe("failure()"); expect(artifacts.uses).toBe("actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02");
+  expect(chrome.needs).toBe("changes");
   expect(smoke.run).toContain('export npm_config_cache="$PWD/.spider/scratch/playwright/npm-cache"');
   expect(smoke.run).toContain('export npm_config_logs_dir="$PWD/.spider/scratch/playwright/npm-logs"');
   expect(artifacts.with.path.trim().split("\n")).toEqual(["playwright-results/", "playwright-report/"]);

@@ -6,7 +6,7 @@ Run headless stories on GitHub Actions, not on a developer Mac. The commands bel
 | --- | --- |
 | `npm run test:herdr:e2e` | Linux workflow: packed extension, real pi, owned local hc cores, strict fake app boundary. No native window or real SSH. |
 | `npm run test:herdr:e2e:ci` | Explicit no-hc, no-app, no-SSH subset. Active-core and native stories are **not exercised**. |
-| `npm run typecheck:herdr:e2e` | Acceptance TypeScript, including fixtures and configuration, with repo strictness and isolated declarations. Runs in both CI workflows. |
+| `npm run typecheck:herdr:e2e` | Acceptance TypeScript, including fixtures and configuration, with repo strictness and isolated declarations. Runs in CI. |
 | `SPIDER_HERDR_REAL_MACHINE=<explicit-alias> npm run test:herdr:e2e:remote` | Opted-in Linux destination with owned namespaces and independent cleanup. |
 | `SPIDER_HERDR_APP_TESTS=1 SPIDER_HERDR_TEST_DISPLAY_UUID=<chosen-display> SPIDER_HERDR_E2E_APP=<owned-clone-executable> npm run test:herdr:e2e:app` | An owned native copy for each serial story. Missing ownership or interaction capabilities are **blocked**. |
 
@@ -14,7 +14,7 @@ The runner builds once, packs once, and supplies `SPIDER_HERDR_E2E_PACKED_ROOT` 
 
 ## Run a headless story on GitHub Actions
 
-The `Herdr headless stories` workflow accepts a `stories` input for manual runs. Pull requests run R24 when they change paths in `controls/roam-story-gate.json`. Once the workflow is on the default branch, use the Actions page or run:
+The `Herdr headless stories` workflow accepts a `stories` input for manual runs. Pull requests run the default stories unless they change only documentation. Once the workflow is on the default branch, use the Actions page or run:
 
 ```sh
 gh workflow run herdr-stories.yml --ref <branch> -f stories=R04
@@ -28,7 +28,7 @@ The first job step records the start time, before checkout. Each story's runner 
 
 The workflow exercises the packed extension and real, isolated local cores without a display. It does not certify the native app, native windows, SSH, or real remote machines. R14local needs separately supplied local fixtures.
 
-R24 checks negotiated delivery between the current hub and box packages. It runs in the default CI matrix and in gated pull requests. R19 is a Linux-only compatibility story for relay delivery, refusal, failover, and recovery using the pinned pre-link package. Run it alone with `-f stories=R19`. It uses one worker and a three-minute timeout. R19 runs in the default CI matrix but not the pull request gate. It remains excluded from the headless profile and `--task roam`.
+R24 checks negotiated delivery between the current hub and box packages. It runs in the default CI matrix. R19 is a Linux-only compatibility story for relay delivery, refusal, failover, and recovery using the pinned pre-link package. Run it alone with `-f stories=R19`. It uses one worker and a three-minute timeout. R19 runs in the default CI matrix. It remains excluded from the headless profile and `--task roam`.
 
 To run R19, R22, H-relay-poll, or the mixed-release R24 stories on a Linux checkout outside CI, use Node 26.4.0 and an owned `hc` executable matching `controls/ci-stories.json`. Keep `hc` and its sibling `herdr-core` under the checkout's owned temporary files. With the absolute path to `hc` in `PINNED_HC`, run:
 

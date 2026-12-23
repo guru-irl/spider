@@ -99,12 +99,13 @@ Spider ships its own skills and two collections adapted to pi and the `spider` t
 - [superpowers](https://github.com/obra/superpowers) by Jesse Vincent: 14 workflow skills, including brainstorming, writing plans, test-driven development, systematic debugging, and requesting and receiving code review. See the [skill list](packages/superpowers/README.md).
 - [pstack](https://github.com/cursor/plugins/tree/main/pstack) by Lauren Tan: 33 skills from the official plugin. `how`, `why`, and `teach` explain code and the decisions behind it, `unslop` and `technical-writing` tighten prose, `ketchup` catches you up on a long chat, and 24 short engineering principles guide everyday choices. See the [skill list](packages/pstack/README.md).
 
-Both collections use `spider run` for subagents and `spider exec` for shell commands. See [the pstack source record](packages/pstack/UPSTREAM.md) for the changes needed to run these skills in Pi. `spider control upstream-watch` checks both upstreams. For pstack it reports only changes under `pstack/` in `cursor/plugins`. It does not create Ledger work or merge anything.
+Both collections use `spider run` for subagents and `spider exec` for shell commands. See [the pstack source record](packages/pstack/UPSTREAM.md) for the changes needed to run these skills in Pi. Use the [upstream-watch skill](packages/superpowers/skills/upstream-watch/SKILL.md) to compare upstream changes before porting them.
 
-Spider also ships two skills under the [MIT license](LICENSE):
+Spider also ships three skills under the [MIT license](LICENSE):
 
 - Run [`/skill:release-notes`](packages/superpowers/spider-skills/release-notes/SKILL.md) to prepare a changelog or review a release draft.
 - Run [`/skill:security-review`](packages/superpowers/spider-skills/security-review/SKILL.md) to review a change or component for security risks.
+- Run [`/skill:simplify-code`](packages/superpowers/spider-skills/simplify-code/SKILL.md) to find and remove needless complexity.
 
 Spider loads `.spider/skills` only when Pi trusts the project. If Pi does not protect any resources in the folder, Spider requires a saved trust decision, `--approve`, or a global `defaultProjectTrust` of `"always"`. A saved refusal takes precedence over that default. If Spider skips the folder, it shows a notice once per session. Use Pi's `/trust` command to save a decision.
 

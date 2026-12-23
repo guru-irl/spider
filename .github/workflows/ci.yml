@@ -18,9 +18,10 @@ on:
         default: 'true'
   push:
     branches: [main]
+  pull_request:
+    branches: [main]
 
 concurrency:
-  # Main's full-suite audit must run for each push, even during map recording.
   group: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'ci-CI-refs/heads/main' || format('ci-{0}', github.run_id) }}
   cancel-in-progress: false
   queue: max
@@ -35,29 +36,61 @@ env:
   NPM_CONFIG_FUND: 'false'
 
 jobs:
+  changes:
+    name: classify changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    outputs:
+      docs_only: ${{ steps.classify.outputs.docs_only }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Classify changes
+        id: classify
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" != pull_request ]; then
+            echo 'docs_only=false' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git diff --name-only --no-renames -z HEAD^1 HEAD | node -e '
+            const fs = require("node:fs");
+            const paths = fs.readFileSync(0, "utf8").split("\0").filter(Boolean);
+            const docs = paths.length > 0 && paths.every(p => p.startsWith("docs/") || /^(?:[^/]+\/)*README\.md$/i.test(p) || /^[^/]+\.md$/i.test(p));
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `docs_only=${docs}\n`);
+          '
+
   checks:
     # Branch protection matches these exact middle-dot characters.
     name: typecheck · test · build
-    needs: [compile, test, herdr-acceptance, chrome, stories]
+    needs: [changes, compile, test, herdr-acceptance, chrome, stories]
     if: ${{ always() && !inputs.package_only }}
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
-      - name: Require full CI jobs to pass
+      - name: Require CI jobs to pass
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
         run: |
-          jq -e 'length == 5 and all(.[]; .result == "success")' <<< "$NEEDS_JSON"
+          jq -e '(.changes.result == "success") and (.compile.result == "success") and
+            ((.changes.outputs.docs_only == "false" and all(.test, .["herdr-acceptance"], .chrome, .stories; .result == "success")) or
+             (.changes.outputs.docs_only == "true" and all(.test, .["herdr-acceptance"], .chrome, .stories; .result == "skipped")))' <<< "$NEEDS_JSON"
 
   compile:
+    needs: changes
     name: compile
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           fetch-depth: 0
-      - uses: actions/setup-node@v4
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: '26.4.0'
           cache: npm
@@ -83,10 +116,6 @@ jobs:
       - name: Install
         run: npm ci
 
-      - name: Check named test inputs
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        run: node scripts/selection/sweep.mjs
-
       - name: Check generated roaming SQL
         run: npm run check:roam-sql
 
@@ -99,13 +128,12 @@ jobs:
       - name: Verify bundle shape
         run: node scripts/assert-bundle.mjs
 
-      - name: Test bundle cache and recording
-        run: |
-          node --test scripts/selection/test-bundle-cache.test.mjs
-          node --test scripts/selection/test-bundles.test.mjs
-          node --test scripts/selection/generated-fixture-source.test.mjs
+      - name: Test bundle cache
+        if: ${{ needs.changes.outputs.docs_only == 'false' }}
+        run: node --test scripts/test-bundle-cache.test.mjs
 
       - name: Test release scripts
+        if: ${{ needs.changes.outputs.docs_only == 'false' }}
         run: node --test scripts/release/release.test.mjs
 
       - name: Verify package contents
@@ -125,7 +153,7 @@ jobs:
 
       - name: Save release package
         if: inputs.release_tag != ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: release-package
           path: .spider/scratch/packaging/*.tgz
@@ -133,7 +161,8 @@ jobs:
           if-no-files-found: error
 
   test:
-    if: ${{ !inputs.package_only }}
+    needs: changes
+    if: ${{ needs.changes.outputs.docs_only == 'false' && !inputs.package_only }}
     name: test shard
     strategy:
       fail-fast: false
@@ -144,8 +173,10 @@ jobs:
     env:
       ROAM_V14_REQUIRED: '1'
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: '26.4.0'
           cache: npm
@@ -153,7 +184,6 @@ jobs:
       - name: Prepare isolated scratch
         run: |
           mkdir -p "$PWD/.spider/scratch/tmp" "$PWD/.spider/scratch/test-results"
-          printf '%s\n' '${{ strategy.job-total }}' > .spider/scratch/test-results/shard-${{ matrix.shard }}.count
 
       - name: Install SQLite CLI
         run: command -v sqlite3 || { sudo apt-get update && sudo apt-get install -y sqlite3; }
@@ -204,43 +234,47 @@ jobs:
         env:
           SPIDER_TEST_BUNDLE_LOG: ${{ runner.temp }}/test-bundle-builds.jsonl
         run: |
-          echo '::notice::Real hc tests require SPIDER_HERDR_E2E=1 and hc; app tests require the separately approved app opt-in. Both are disabled in CI.'
+          echo '::notice::Real hc, app, and SSH tests are disabled in CI.'
+          # Roaming tests run in a separate serial phase: deploy checks pin
+          # ancestor directory times, which concurrent tests can change.
           env -u PI_SUBAGENT_CHILD -u PI_SUBAGENT_RUN_ID -u PI_SPIDER_DB_PATH -u PI_SPIDER_SESSION_ID -u SPIDER_HERDR_E2E -u SPIDER_HERDR_APP_TESTS -u SPIDER_HERDR_APP_E2E -u XDG_RUNTIME_DIR TMPDIR="$PWD/.spider/scratch/tmp" \
-            node scripts/selection/run-root-shard.mjs "${{ matrix.shard }}/5" .spider/scratch/test-results/shard-${{ matrix.shard }}.json 4
+            node node_modules/vitest/vitest.mjs run --shard=${{ matrix.shard }}/5 --maxWorkers=4 --exclude 'packages/roam/src/**' --reporter=default --reporter=json --outputFile.json=.spider/scratch/test-results/ordinary.json
+          env -u PI_SUBAGENT_CHILD -u PI_SUBAGENT_RUN_ID -u PI_SPIDER_DB_PATH -u PI_SPIDER_SESSION_ID -u SPIDER_HERDR_E2E -u SPIDER_HERDR_APP_TESTS -u SPIDER_HERDR_APP_E2E -u XDG_RUNTIME_DIR TMPDIR="$PWD/.spider/scratch/tmp" \
+            node node_modules/vitest/vitest.mjs run packages/roam/src/ --shard=${{ matrix.shard }}/5 --maxWorkers=1 --reporter=default --reporter=json --outputFile.json=.spider/scratch/test-results/serial.json
 
       - name: Shard timing report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: test-results-${{ matrix.shard }}
-          path: |
-            .spider/scratch/test-results/shard-${{ matrix.shard }}.json
-            .spider/scratch/test-results/shard-${{ matrix.shard }}.count
-            .spider/scratch/test-results/ordinary-shard-${{ matrix.shard }}.json
-            .spider/scratch/test-results/serial-shard-${{ matrix.shard }}.json
+          path: .spider/scratch/test-results/*.json
           include-hidden-files: true
           if-no-files-found: warn
 
       - name: Test bundle build counts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: test-build-counts-${{ matrix.shard }}
           path: ${{ runner.temp }}/test-bundle-builds.jsonl
           if-no-files-found: warn
 
   stories:
-    if: ${{ !inputs.package_only }}
+    needs: changes
+    if: ${{ needs.changes.outputs.docs_only == 'false' && !inputs.package_only }}
     uses: ./.github/workflows/herdr-stories.yml
 
   herdr-acceptance:
-    if: ${{ !inputs.package_only }}
+    needs: changes
+    if: ${{ needs.changes.outputs.docs_only == 'false' && !inputs.package_only }}
     name: herdr acceptance
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: '26.4.0'
           cache: npm
@@ -266,7 +300,7 @@ jobs:
         run: sha=$(bash scripts/ci/install-herdr-core.sh --archive-sha256) && echo "sha256=$sha" >> "$GITHUB_OUTPUT"
 
       - name: Cache pinned core archive
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: .spider/scratch/herdr-ci/core.tar.gz
           key: herdr-core-linux-x64-${{ steps.herdr-core.outputs.sha256 }}
@@ -289,7 +323,7 @@ jobs:
 
       - name: Herdr acceptance failure artifacts
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: herdr-e2e-failures
           path: .spider/scratch/e2/
@@ -297,7 +331,8 @@ jobs:
           if-no-files-found: ignore
 
   chrome:
-    if: ${{ !inputs.package_only }}
+    needs: changes
+    if: ${{ needs.changes.outputs.docs_only == 'false' && !inputs.package_only }}
     # Run the three states-gallery widths together, and the other tests separately.
     # playwright-config.test.ts checks the filters and gallery widths.
     name: chrome
@@ -312,8 +347,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: '26.4.0'
           cache: npm
@@ -334,37 +371,10 @@ jobs:
 
       - name: Browser failure artifacts
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: playwright-failures-${{ strategy.job-index }}
           path: |
             playwright-results/
             playwright-report/
           if-no-files-found: ignore
-
-  audit:
-    name: selection audit
-    needs: [test]
-    if: ${{ !cancelled() && !inputs.package_only }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: read
-      actions: read
-      pull-requests: read
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '26.4.0'
-      - name: Download full CI test reports
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: actions/download-artifact@v4
-        with:
-          pattern: test-results-*
-          path: .spider/scratch/test-results
-          merge-multiple: true
-      - name: Look for selection misses
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: node scripts/selection/audit.mjs .spider/scratch/test-results

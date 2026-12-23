@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { cardTitleIcon, icon, type IconRole } from "../icons.js";
-import { Panel, SectionRule, StatusLine } from "../index.js";
+import { Panel, SectionRule } from "../index.js";
 import { formatAgentLine } from "../agents/footer.js";
 import { card, fitResultLines, statusIcon } from "../renderers/types.js";
 import { renderKillResult } from "../renderers/kill.js";
@@ -97,7 +97,6 @@ describe("icon styles in rendered rows", () => {
       expect(visibleWidth(line)).toBe(40);
     }
     expect(visibleWidth(Panel({ body: ["色".repeat(12)], iconStyle: style }).render(10)[0])).toBeLessThanOrEqual(10);
-    expect(visibleWidth(StatusLine({ left: "色", right: "値" }).render(10)[0])).toBeLessThanOrEqual(10);
   });
 
   it("uses the web in the exec title and the ASCII prompt on the command row", () => {

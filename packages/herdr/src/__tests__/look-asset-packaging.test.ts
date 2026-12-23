@@ -19,7 +19,7 @@ it.each([
   expect(mark).toContain(`fill="${tile}"`);
 });
 
-it('packs the native, pane-enabled, and 0.1.18 look assets and the space icons', () => {
+it('packs the native, pane-enabled, and 0.1.18/0.1.21 look assets and the space icons', () => {
   const [pack] = JSON.parse(execFileSync('npm', ['pack', '--dry-run', '--json', '--ignore-scripts'], { encoding: 'utf8' }));
   const files: string[] = pack.files.map((file: { path: string }) => file.path);
   const spaceIcons = 'packages/herdr/assets/space-icons/';
@@ -33,9 +33,13 @@ it('packs the native, pane-enabled, and 0.1.18 look assets and the space icons',
     ...['main.js', 'model.js', 'catalog.js', 'mod.json', 'LICENSE-LUCIDE.txt', 'icons/rocket.svg']
       .map(file => spaceIcons + file),
     'packages/herdr/assets/look/spaces-a-sidebar/agents-0.1.18.json',
+    'packages/herdr/assets/look/spaces-a-sidebar/agents-0.1.21.json',
     'packages/herdr/assets/look/spaces-a-sidebar/spaces-0.1.18.json',
+    'packages/herdr/assets/look/spaces-a-sidebar/spaces-0.1.21.json',
     'packages/herdr/assets/look/spaces-a-goto/menu-0.1.18.json',
+    'packages/herdr/assets/look/spaces-a-goto/menu-0.1.21.json',
     'packages/herdr/assets/toast/main-0.1.18.js',
+    'packages/herdr/assets/toast/main-0.1.21.js',
     'packages/herdr/assets/look/native-navigation-0.1.16.json',
     'packages/herdr/assets/look/native-panel-0.1.16.json',
     'packages/herdr/assets/look/native-picker-0.1.16.json',

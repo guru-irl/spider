@@ -8,7 +8,7 @@ import { randomUUID } from 'node:crypto';
 import { createConnection } from 'node:net';
 import * as adoption from '../durable-adoption';
 import { connectDurableChild } from '../durable-child';
-import { buildViteFixture as build } from '../../../../scripts/test-fixture-build.js';
+import { build } from 'vite';
 import { freshDb, testScratchPath } from './helpers/testutil';
 import { openDbAt, openForWrite, openGlobal, resolveProject, setGlobalDbPathForTests, type Db } from '@spider/db-core';
 import { RunStore } from '../run-store';

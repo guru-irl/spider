@@ -147,6 +147,39 @@ it('reports cleanup failures from every site', async () => {
   await expect(run).rejects.toThrow(/hub cleanup failed.*box cleanup failed/);
 });
 
+it.each([
+  ['quiet', [0], 1],
+  ['changed then quiet', [1, 0], 2],
+  ['three changing rounds', [1, 1, 1], 3],
+] as const)('ends deploy sync after a %s round', async (_label, changes, expected) => {
+  const receipt = { code: 0 as const, reason: 'pushed', operationId: 'batch', home: null, epoch: null, repairCommand: null,
+    value: { batchId: 'batch', stream: HUB, through: 1, sha256: 'a'.repeat(64), applyMs: null } };
+  let calls = 0;
+  const request = vi.spyOn(service, 'requestV0Services').mockReturnValue({ sync: async () => ({ code: 0, reason: 'Synchronization complete',
+    operationId: '', home: null, epoch: null, repairCommand: null, value: { outcomes: changes[calls++] ? [receipt] : [] } }) } as unknown as ReturnType<typeof service.requestV0Services>);
+  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+  onTestFinished(() => { request.mockRestore(); log.mockRestore(); });
+  const dir = process.env.SPIDER_GLOBAL_ROOT!;
+  const site: Site = { root: dir, dir, machine: 'fixture.invalid', alias: 'hub', agentDir: dir, pkg: dir, trial: true, controller: '', run: 'fixture' };
+  await runDeploySite(site, 'sync');
+  expect(calls).toBe(expected);
+});
+
+it('ends a quiet round even when optional peer timing is truncated', async () => {
+  let calls = 0;
+  const request = vi.spyOn(service, 'requestV0Services').mockReturnValue({ sync: async () => {
+    calls++;
+    return { code: 0, reason: 'Synchronization complete', operationId: '', home: null, epoch: null, repairCommand: null,
+      value: { outcomes: [] }, timing: { peers: [], omitted: 1 } };
+  } } as unknown as ReturnType<typeof service.requestV0Services>);
+  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+  onTestFinished(() => { request.mockRestore(); log.mockRestore(); });
+  const dir = process.env.SPIDER_GLOBAL_ROOT!;
+  const site: Site = { root: dir, dir, machine: 'fixture.invalid', alias: 'hub', agentDir: dir, pkg: dir, trial: true, controller: '', run: 'fixture' };
+  await runDeploySite(site, 'sync');
+  expect(calls).toBe(1);
+});
+
 it('logs safe sync operation details without exposing untrusted fields', async () => {
   const row = { code: 1 as const, reason: 'agent-operation-failed', operationId: 'op-a', operationKind: 'stores',
     causeCode: 'ENOENT', home: null, epoch: null, repairCommand: null, value: null };

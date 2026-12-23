@@ -95,7 +95,7 @@ export function renderLedgerResult(result: { details?: unknown; content?: unknow
           const state = inline(info.state);
           const revision = number(info.revision);
           const goal = clean(row.text);
-          const heading = `${display ? `L${display}` : "Work"}${revision ? ` · revision ${revision}` : ""}${state ? ` · ${state}` : ""}`;
+          const heading = `${display ? `L${display}` : "Work"}${operation === "view" && revision ? ` · revision ${revision}` : ""}${state ? ` · ${state}` : ""}`;
           const goalLines = goal.split("\n");
           lines.push(detail(`${heading} · ${goalLines[0] ?? ""}${!expanded && goalLines.length > 1 ? " …" : ""}`));
           if (expanded) for (const line of goalLines.slice(1)) lines.push(detail(line));

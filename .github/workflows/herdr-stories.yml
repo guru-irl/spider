@@ -42,8 +42,10 @@ jobs:
       matrix: ${{ steps.selection.outputs.matrix }}
       hc: ${{ steps.bundle.outputs.hc }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: '26.4.0'
           cache: npm
@@ -92,7 +94,7 @@ jobs:
 
       - name: Check out the pre-link revision
         if: steps.selection.outputs.legacy != ''
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           ref: ${{ steps.selection.outputs.legacy }}
           path: .spider/scratch/pre-link-source
@@ -164,7 +166,7 @@ jobs:
           (cd "$RUNNER_TEMP" && sha256sum compat-intercom.tar.gz > compat-intercom.sha256)
 
       - name: Upload shared build
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: herdr-headless-build
           path: |
@@ -176,7 +178,7 @@ jobs:
 
       - name: Upload compatibility build
         if: steps.selection.outputs.legacy != ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: herdr-compat-intercom
           path: |
@@ -199,14 +201,16 @@ jobs:
       - name: Record story job start
         run: echo "JOB_STARTED_AT=$(date +%s%3N)" >> "$GITHUB_ENV"
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         id: checkout
-      - uses: actions/setup-node@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: '26.4.0'
 
       - name: Download shared build
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: herdr-headless-build
           path: ${{ runner.temp }}
@@ -232,7 +236,7 @@ jobs:
 
       - name: Download compatibility build
         if: matrix.legacy
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: herdr-compat-intercom
           path: ${{ runner.temp }}

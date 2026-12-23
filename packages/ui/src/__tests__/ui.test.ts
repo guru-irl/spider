@@ -1,6 +1,6 @@
 // packages/ui/src/__tests__/ui.test.ts
 import { describe, it, expect } from "vitest";
-import { theme, Panel, SectionRule, StatusLine, LiveWidget } from "../index";
+import { theme, Panel, SectionRule } from "../index";
 
 describe("@spider/ui skeleton", () => {
   it("theme exposes the monochrome logo and a token() lookup", () => {
@@ -21,21 +21,4 @@ describe("@spider/ui skeleton", () => {
     for (const l of lines) expect(l.length).toBeLessThanOrEqual(20);
   });
 
-  it("StatusLine packs left/right into one line", () => {
-    const lines = StatusLine({ left: "L", right: "R" }).render(20);
-    expect(lines).toHaveLength(1);
-    expect(lines[0]).toContain("L");
-    expect(lines[0]).toContain("R");
-  });
-
-  it("LiveWidget subscribes and repaints on notify", () => {
-    let notify: () => void = () => {};
-    const source = { subscribe(fn: () => void) { notify = fn; return () => {}; } };
-    let renders = 0;
-    const w = LiveWidget(source, () => { renders++; return ["x"]; });
-    w.render(10);
-    notify();
-    expect(w.render(10)).toEqual(["x"]);
-    expect(renders).toBeGreaterThanOrEqual(1);
-  });
 });

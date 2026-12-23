@@ -156,13 +156,14 @@ export function createHomeSupervisor(ports: StopSupervisorPorts, warn: (line: st
         await stopSession(sessionId);
         continue;
       }
-      if (home.state !== "running" || ports.paused?.() || settling) continue;
+      if (home.state !== "running" || ports.paused?.()) continue;
       const generation = ports.pauseGeneration?.();
       if (generation === null) continue;
       if (placementRefusal) { report(sessionId,placementRefusal); continue; }
+      if (!placement) { report(sessionId, { code: "destination-copy-missing", message: "The local session copy is missing.", nextStep: "Restore a local copy before starting this session." }); continue; }
+      if (settling) continue;
       let starting = false;
       try {
-        if (!placement) { report(sessionId, { code: "destination-copy-missing", message: "The local session copy is missing.", nextStep: "Restore a local copy before starting this session." }); continue; }
         const owner = await ports.owner(sessionId);
         if (ports.paused?.()) continue;
         if (owner.kind === "unknown") {

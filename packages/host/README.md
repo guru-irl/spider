@@ -18,7 +18,7 @@ the rest of the monorepo. That boundary has these parts:
 - The code that turns handler return values into pi's tool result shape, and
   the map from each action to a themed renderer.
 - The `control` command router (doctor, config, memory, stats, models, insights,
-  migrate, skill curate, upstream-watch).
+  migrate, and skill curate).
 - Slash commands, pi lifecycle hooks, the routing and safety layer over tool
   calls, and the live agents UI.
 

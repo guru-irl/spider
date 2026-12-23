@@ -15,7 +15,7 @@ import { createExportPolicy } from "../roam/event-policy";
 import { ensureScopedStartupIndex, exportBatch, exportScopedExchange } from "../roam/export";
 import { seedSession } from "../roam/seed";
 import { createReplicaEffects } from "../roam/effects";
-import { GENERATED_V15_TRIGGERS } from "../roam/generated-v15";
+import { GENERATED_V15_TRIGGERS } from "../roam/generate";
 import { addRoamSchemaV15 } from "../roam/schema";
 import { installInitialUpgrade } from "../roam/upgrade-state";
 import { encodeScopedFrame, validateScopedFrame } from "../roam/scoped-codec";

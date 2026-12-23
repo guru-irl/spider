@@ -10,7 +10,7 @@ const ciRoot = '.spider/scratch/herdr-ci';
 const notCancelled = '${{ !cancelled() }}';
 const upload = (kind, id, path, ifMissing, retention) => ({
   name: `Upload ${id} ${kind}`,
-  uses: 'actions/upload-artifact@v4',
+  uses: 'actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02',
   with: {
     name: `herdr-headless-${kind}-${id}`, path, 'include-hidden-files': true,
     'if-no-files-found': ifMissing, ...(retention ? { 'retention-days': retention } : {}),

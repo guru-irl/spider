@@ -69,7 +69,6 @@ export interface SetupRequest<T extends HerdrConfig = FullHerdrConfig> {
   nativeKeys?: 'accept' | 'decline';
   replaceChanged?: boolean;
   dryRun?: boolean;
-  allowStagingApp?: boolean;
   adoptExistingSpaces?: readonly string[];
 }
 function plannedAppSettings(request: SetupRequest) {
@@ -148,11 +147,6 @@ export interface SetupPreflight {
   layoutExport: boolean;
   recoveredCutover?: CutoverResult;
   cutoverProvedAbsent?: boolean;
-  stagingProof?: {
-    appHome: string;
-    coreSocket: string;
-    coreId: string;
-  };
 }
 export interface SetupContext {
   labelContract: HerdrLabelContract;
@@ -204,7 +198,7 @@ export interface SetupParts {
   validateSelections?(request: SetupRequest): Promise<void>;
   pendingNativeKeys?(request: SetupRequest): Promise<KeySections>;
   preflight(request: SetupRequest): Promise<SetupPreflight>;
-  stageLook(request: SetupRequest, context: SetupContext, mode: 'export' | 'isolated-clone'): Promise<readonly InstallFile[]>;
+  stageLook(request: SetupRequest, context: SetupContext, mode: 'export'): Promise<readonly InstallFile[]>;
   installFiles(request: SetupRequest, context: SetupContext): Promise<readonly InstallFile[]>;
   finalizeLook?(request: SetupRequest, context: SetupContext, staged: readonly InstallFile[]): Promise<readonly InstallFile[]>;
   generateTemplates(request: SetupRequest, context: SetupContext): Promise<readonly InstallFile[]>;
@@ -359,18 +353,6 @@ export async function setupHerdr(request: SetupRequest, parts: SetupParts): Prom
     const notes = await snapshot(request.config.core.config);
     const settingsFile: InstallFile = { path: settingsPath, expected: settings.hash, bytes: mergeTheme(settings.bytes), managed: { kind: 'json', fields: ['theme'] } };
     const notesFile: InstallFile = { path: request.config.core.config, expected: notes.hash, bytes: disableRootNotes(notes.bytes), managed: { kind: 'notes' } };
-    if (!preflight.layoutExport) {
-      if (request.dryRun) throw new HerdrError('setup-plan-unavailable', 'Plan mode needs read-only layout export and cannot open a staging app');
-      parts.warn('A second app window will open for isolated staging; it can change focus.');
-      const proof = preflight.stagingProof;
-      if (!request.allowStagingApp || !proof)
-        throw new HerdrError('staging-app-not-authorized', 'Use read-only layout export, or explicitly authorize a proved isolated staging window');
-      const home = resolve(proof.appHome), targetHome = resolve(request.config.app.home);
-      if (!isAbsolute(proof.appHome) || !isAbsolute(proof.coreSocket) || home === targetHome || home.startsWith(targetHome + '/') || targetHome.startsWith(home + '/') || !proof.coreId || proof.coreId === preflight.coreIdentity.coreId || proof.coreSocket === preflight.coreIdentity.socket || proof.coreSocket.includes('/default/default.sock'))
-        throw new HerdrError('staging-isolation-unproved', 'Staging must have a separate app home and a proved distinct core and socket');
-      await rejectSymlinks(proof.appHome);
-      await rejectSymlinks(proof.coreSocket);
-    }
     const globalConfigPath = join(request.config.globalRoot, 'config.json');
     const globalConfig = await snapshot(globalConfigPath);
     const recordConfigPath = resolve(request.configPath) !== resolve(standardHerdrConfigPath(request.config.globalRoot));
@@ -379,7 +361,7 @@ export async function setupHerdr(request: SetupRequest, parts: SetupParts): Prom
     if (recordConfigPath) globalJson['herdr.config'] = resolve(request.configPath);
     else if (previouslyManagedConfig) delete globalJson['herdr.config'];
     const globalConfigFiles: InstallFile[] = recordConfigPath || previouslyManagedConfig ? [{ path: globalConfigPath, expected: globalConfig.hash, bytes: Buffer.from(JSON.stringify(globalJson, null, 2) + '\n'), managed: { kind: 'json', fields: ['herdr.config'] } }] : [];
-    const stagedLook = await parts.stageLook(request, context, preflight.layoutExport ? 'export' : 'isolated-clone');
+    const stagedLook = await parts.stageLook(request, context, 'export');
     const installedFiles = await parts.installFiles(request, context);
     const finalLook = parts.finalizeLook ? await parts.finalizeLook(request, context, stagedLook) : stagedLook;
     const plans = [

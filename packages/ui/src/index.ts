@@ -55,42 +55,9 @@ export function Panel(opts: { title?: string; body: string[]; expanded?: boolean
   };
 }
 
-export function StatusLine(opts: { left?: string; right?: string }): Component {
-  return {
-    render(width: number): string[] {
-      const left = opts.left ?? "";
-      const right = opts.right ?? "";
-      const gap = Math.max(1, width - visibleWidth(left) - visibleWidth(right));
-      return [clamp(left + " ".repeat(gap) + right, width)];
-    },
-  };
-}
-
-export function LiveWidget(
-  source: { subscribe(fn: () => void): () => void },
-  render: (width: number) => string[],
-): Component {
-  let dirty = true;
-  let last: string[] = [];
-  let lastWidth = 0;
-  source.subscribe(() => { dirty = true; });
-  return {
-    render(width: number): string[] {
-      if (dirty || width !== lastWidth) {
-        last = render(width);
-        lastWidth = width;
-        dirty = false;
-      }
-      return last;
-    },
-    invalidate() { dirty = true; },
-  };
-}
-
 // ---- Phase 5: subagents footer + live grid ----
 export * from "./agents/types";
 export { AgentStore, projectRow, applyEvent } from "./agents/store";
-export { FrameScheduler } from "./agents/coalesce";
 export { diffLines, hasChanges } from "./agents/diff";
 export { AgentFooter, formatDuration, formatAgentLine, shortModel } from "./agents/footer";
 export { DockItems } from "./agents/dock-items";
@@ -105,7 +72,6 @@ export { DecisionScreen, renderDecisionPreview, type DecisionScreenPorts, type D
 export { StatusScreen, statusAge, type StatusSeenSnapshot, type StatusView } from "./decisions/status-screen.js";
 export { renderStatusPullRequest, type StatusPullRequest } from "./decisions/status-pull-request.js";
 export type { DockLink } from "./decisions/links.js";
-export { renderDiffView } from "./components/diff-view";
 export { renderTable } from "./components/table";
 export { StartupHeader, type IntroTheme, type StartupFacts, type StartupResourceCounts, type StartupSessionStats } from "./components/intro-header.js";
 export type { StartupUpdateNotice } from "./components/intro-updates.js";

@@ -15,7 +15,6 @@ import { ComposeOverlay, type ComposeResult } from "./ui/compose.js";
 import { InlineMessageComponent } from "./ui/inline-message.js";
 import { intercomTerminalText, stripIntercomInvisibleCharacters } from "./terminal-text.js";
 import { getAskTimeoutMs, loadConfig, type IntercomConfig } from "./config.js";
-import { EXTENSION_BUS_FEATURE } from "./types.js";
 import type { Attachment, BrokerMessage, IntercomTarget, LocalSessionInfo, Message, MessageControl, MessageReceipt, MessageReceiptStatus, SessionInfo, SessionRegistration } from "./types.js";
 import { v0TextFits, V0_ASK_MAX_MS, V0_TEXT_BYTES, type V0Code, type V0RouteDetails, type V0RouteResult as LegacyRouteResult, type V0SendPlan, type V0Text } from "./roam-v0.js";
 import { identifier, type LinkRefusalCode } from "./roam-link.js";
@@ -28,9 +27,7 @@ import {
   INTERCOM_OUTBOX_RESULT_EVENT,
   type IntercomExtensionChannel,
   type IntercomExtensionEvent,
-  type IntercomExtensionOwner,
   type IntercomExtensionRegistration,
-  type IntercomExtensionState,
   type IntercomOutboxRequestV1,
   type IntercomOutboxResultCode,
   type IntercomOutboxResultStatus,
@@ -733,8 +730,6 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
   const localExtensions = new Map<string, {
     registration: IntercomExtensionRegistration;
     channel: IntercomExtensionChannel;
-    owner?: IntercomExtensionOwner;
-    state?: IntercomExtensionState;
   }>();
   let runtimeContext: ExtensionContext | null = null;
   let currentSessionId: string | null = null;
@@ -1078,58 +1073,13 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
   function createExtensionChannel(namespace: string): IntercomExtensionChannel {
     return {
       namespace,
-      snapshot() {
-        const extension = localExtensions.get(namespace);
-        return {
-          connected: Boolean(client?.isConnected()),
-          supported: Boolean(client?.supportsFeature(EXTENSION_BUS_FEATURE)),
-          ...(extension?.owner ? { owner: extension.owner } : {}),
-          ...(extension?.state ? { state: extension.state } : {}),
-        };
-      },
-      publish(payload, options = {}) {
-        const activeClient = client;
-        if (!activeClient?.isConnected()) throw new Error("Intercom is not connected");
-        const extension = localExtensions.get(namespace);
-        const ownerOnly = options.ownerOnly ?? false;
-        const ownerEpoch = ownerOnly ? extension?.owner?.epoch : undefined;
-        if (ownerOnly && !ownerEpoch) throw new Error(`No owner is available for ${namespace}`);
-        activeClient.sendExtensionMessage({
-          type: "extension_publish",
-          namespace,
-          audience: options.audience ?? "owner",
-          ...(ownerOnly ? { ownerOnly: true, ownerEpoch } : {}),
-          payload,
-        });
-      },
-      commitState(payload, expectedRevision) {
-        const activeClient = client;
-        if (!activeClient?.isConnected()) throw new Error("Intercom is not connected");
-        const extension = localExtensions.get(namespace);
-        const ownerEpoch = extension?.owner?.epoch;
-        if (!ownerEpoch || extension.owner?.sessionId !== activeClient.sessionId) {
-          throw new Error(`Current session is not the owner of ${namespace}`);
-        }
-        activeClient.sendExtensionMessage({
-          type: "extension_state_commit",
-          namespace,
-          ownerEpoch,
-          expectedRevision: expectedRevision ?? extension.state?.revision ?? 0,
-          payload,
-        });
-      },
+      snapshot() { return { connected: Boolean(client?.isConnected()) }; },
       async listSessions() {
         const activeClient = client;
         if (!activeClient?.isConnected()) throw new Error("Intercom is not connected");
         return activeClient.listSessions();
       },
     };
-  }
-  function currentExtensionCapabilities() {
-    return [...localExtensions.values()].map(({ registration }) => ({
-      namespace: registration.namespace,
-      ownerEligible: registration.ownerEligible,
-    }));
   }
   function registerLocalExtension(registration: IntercomExtensionRegistration): void {
     if (!/^[a-z0-9][a-z0-9._/-]{0,63}$/.test(registration.namespace)) {
@@ -1142,15 +1092,9 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
     localExtensions.set(registration.namespace, { registration, channel });
     const activeClient = client;
     const connected = Boolean(activeClient?.isConnected());
-    const supported = Boolean(activeClient?.supportsFeature(EXTENSION_BUS_FEATURE));
-    // Write the capability update before exposing a connected channel. Socket
-    // framing preserves this order if onReady publishes synchronously.
-    if (activeClient && connected && supported) {
-      activeClient.updateExtensionCapabilities(currentExtensionCapabilities());
-    }
     registration.onReady(channel);
     if (connected) {
-      emitLocalExtensionEvent(registration.namespace, { type: "connection", connected: true, supported });
+      emitLocalExtensionEvent(registration.namespace, { type: "connection", connected: true });
     }
   }
   function buildRegistration(): SessionRegistration {
@@ -1177,11 +1121,6 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
       lastActivity: Date.now(),
       status: currentStatus(),
       ...(tmuxPane ? { tmuxPane } : {}),
-      ...(localExtensions.size > 0
-        ? {
-            extensions: currentExtensionCapabilities(),
-          }
-        : {}),
     };
   }
   // Snapshot the live session's context-window usage for presence. getContextUsage()
@@ -1811,52 +1750,11 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
           break;
         }
         case "registered": {
-          const supported = message.features?.includes(EXTENSION_BUS_FEATURE) ?? false;
-          if (supported && localExtensions.size > 0) {
-            nextClient.updateExtensionCapabilities(currentExtensionCapabilities());
-          }
           for (const namespace of localExtensions.keys()) {
-            emitLocalExtensionEvent(namespace, { type: "connection", connected: true, supported });
+            emitLocalExtensionEvent(namespace, { type: "connection", connected: true });
           }
           break;
         }
-        case "extension_owner": {
-          const extension = localExtensions.get(message.namespace);
-          if (!extension) break;
-          extension.owner = message.ownerId && message.ownerEpoch
-            ? { sessionId: message.ownerId, epoch: message.ownerEpoch }
-            : undefined;
-          emitLocalExtensionEvent(message.namespace, { type: "owner", ...(extension.owner ? { owner: extension.owner } : {}) });
-          break;
-        }
-        case "extension_message": {
-          const extension = localExtensions.get(message.namespace);
-          if (!extension) break;
-          emitLocalExtensionEvent(message.namespace, {
-            type: "message",
-            fromSessionId: message.fromSessionId,
-            ...(message.ownerId && message.ownerEpoch
-              ? { owner: { sessionId: message.ownerId, epoch: message.ownerEpoch } }
-              : {}),
-            payload: message.payload,
-          });
-          break;
-        }
-        case "extension_state": {
-          const extension = localExtensions.get(message.namespace);
-          if (!extension) break;
-          extension.state = { revision: message.revision, payload: message.payload };
-          emitLocalExtensionEvent(message.namespace, { type: "state", state: extension.state });
-          break;
-        }
-        case "extension_state_result":
-          emitLocalExtensionEvent(message.namespace, {
-            type: "state_result",
-            committed: message.committed,
-            revision: message.revision,
-            ...(message.reason ? { reason: message.reason } : {}),
-          });
-          break;
         case "message_receipt":
           accentOptions?.onPeerSession?.(message.from);
           if (message.receipt.status === "injected" && message.receipt.detail === "asker-no-longer-waiting" && !notifiedOrphanReplies.has(message.receipt.messageId)) {
@@ -1913,10 +1811,8 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
         return;
       }
       if (!replyWaiter?.remote) rejectReplyWaiter(new Error(`Disconnected while waiting for reply: ${error.message}`, { cause: error }));
-      for (const [namespace, extension] of localExtensions) {
-        extension.owner = undefined;
-        emitLocalExtensionEvent(namespace, { type: "connection", connected: false, supported: false });
-        emitLocalExtensionEvent(namespace, { type: "owner" });
+      for (const namespace of localExtensions.keys()) {
+        emitLocalExtensionEvent(namespace, { type: "connection", connected: false });
       }
       client = null;
       if (!shuttingDown && !disposed) {
@@ -2455,7 +2351,6 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
     const registration = payload as Partial<IntercomExtensionRegistration>;
     if (
       typeof registration.namespace !== "string"
-      || typeof registration.ownerEligible !== "boolean"
       || typeof registration.onEvent !== "function"
       || typeof registration.onReady !== "function"
     ) {

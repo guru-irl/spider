@@ -37,8 +37,7 @@ Prefer \`spider\` verbs over raw built-ins:
 - \`spider message\` — wake a specific peer/reviewer session directly.
 - \`spider status\`: view and history are passive.
 - \`spider control <command>\` — admin: \`doctor\`, \`stats\`, \`insights\`,
-  \`models\`, \`config\` (get/set), \`memory\`, \`migrate\`, \`bind\`, \`unbind\`,
-  \`upstream-watch\`. Results are themed cards, never raw JSON.
+  \`models\`, \`config\` (get/set), \`memory\`, \`migrate\`, \`bind\` and \`unbind\`. Results are themed cards, never raw JSON.
 
 ## Escalation
 

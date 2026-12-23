@@ -131,6 +131,21 @@ it("accepts an exact hub echo at an active unhomed writer", async () => {
   expect(root.db.prepare("SELECT count(*) FROM ledger_owners").pluck().get()).toBe(1);
 });
 
+it("rejects an unhomed echo after the local membership advanced", async () => {
+  const root = receiver();
+  const key = root.storeKey as `worktree:${string}:${string}`;
+  const base = session(clock(999, 0, B, SB), "unhomed-session");
+  const parent: OrdinaryChange = { ...base, rowKey: "held", writerSession: "held",
+    body: { ...base.body!, id: "held", origin_machine: B } };
+  const row = owner(key, "unhomed-owner");
+  const options = { hubMachine: A, now: NOW, sessionHome: () => null, effects: effects().effects };
+  applyBatch(root.db, await batch(root, [parent, row], { sender: B, stream: SB }), options);
+  root.db.prepare("UPDATE roam_sessions SET epoch=3, state='active' WHERE session_id='held'").run();
+  const echoed = await batch(root, [row], { sender: A, stream: SA });
+  expect(() => applyBatch(root.db, echoed, options)).toThrow(/Ledger writer/);
+  expect(root.db.prepare("SELECT count(*) FROM roam_cursors WHERE peer_machine=?").pluck().get(A)).toBe(0);
+});
+
 it.each(["other author", "later epoch"] as const)("rejects an unhomed Ledger row with %s", async fault => {
   const root = receiver();
   const key = root.storeKey as `worktree:${string}:${string}`;

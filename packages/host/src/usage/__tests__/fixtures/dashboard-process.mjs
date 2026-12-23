@@ -38,7 +38,7 @@ export async function processFixtures() {
   const { cacheFixture, testBundleOptions } = await import(/* @vite-ignore */ new URL("../../../../../../scripts/test-bundle-fixtures.mjs", import.meta.url).href);
   const options = await testBundleOptions('usage-ssr', buildId);
   const cached = await cacheFixture({ ...options, build: async out => {
-    const { buildViteFixture: build } = await import("../../../../../../scripts/test-fixture-build.ts");
+    const { build } = await import('vite');
     await build({ configFile: false, logLevel: "silent", define: { __SPIDER_BUILD__: JSON.stringify({ sha: buildId.split("@")[0], builtAt: buildId.split("@")[1], dirty: false, version: "test" }) }, ssr: { noExternal: true }, build: {
       ssr: fileURLToPath(new URL(import.meta.url)), target: "node22", minify: false, outDir: out, emptyOutDir: false,
       rollupOptions: { external: id => id.startsWith("node:") || ["better-sqlite3", "sqlite-vec", "vite"].includes(id),

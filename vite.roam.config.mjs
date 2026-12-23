@@ -4,7 +4,6 @@ import entries from "./scripts/roam-entries.json" with { type: "json" };
 import { isExactBoxPiPin, pruneOrphanChunksPlugin } from "./scripts/build-id.mjs";
 import { forbiddenRoamDependency } from "./scripts/check-roam-bundle.mjs";
 import manifest from "./package.json" with { type: "json" };
-import { archiveMaps, sourcemap } from "./scripts/selection/build-maps.mjs";
 
 const builtins = new Set(builtinModules.flatMap(name => [name, `node:${name}`]));
 const native = ["better-sqlite3", "sqlite-vec"];
@@ -26,11 +25,11 @@ export default defineConfig(({ mode }) => {
         if (source.startsWith("@earendil-works/pi-")) throw new Error(`Roaming cannot import pi packages: ${source} from ${importer}`);
         if (forbiddenRoamDependency(source)) throw new Error(`Roaming cannot import ${source} from ${importer}`);
       },
-    }, pruneOrphanChunksPlugin(), ...archiveMaps('roam')],
+    }, pruneOrphanChunksPlugin()],
     ssr: { target: "node", noExternal: true },
     build: {
       target: "node22", outDir: "dist/roam", emptyOutDir: mode === "cli",
-      minify: false, sourcemap, ssr: entry,
+      minify: false, sourcemap: false, ssr: entry,
       rollupOptions: {
         external: id => builtins.has(id) || native.some(name => id === name || id.startsWith(`${name}/`)) ||
           mode === "cli" && (id === "./cli-main.mjs" || id === "./intercom-helper.mjs"),

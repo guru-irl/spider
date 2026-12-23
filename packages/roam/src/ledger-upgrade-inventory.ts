@@ -10,7 +10,7 @@ import { CONVERSATIONS_SCHEMA, DECISIONS_SCHEMA, openSqliteRaw, type Db } from "
 import { isRoamUuid, parseJournalJson, parseRoamJson } from "@spider/db-core/roam/codec";
 import { canonicalScopedJson } from "@spider/db-core/roam/scoped-prefix";
 import { LEDGER_ENTITIES } from "@spider/db-core/roam/ledger-descriptors";
-import { GENERATED_LEDGER_LAYOUT } from "@spider/db-core/roam/generated-v15";
+import { GENERATED_LEDGER_LAYOUT } from "@spider/db-core/roam/ledger-layout";
 import { parseLocationStores } from "@spider/db-core/roam/catalog";
 import { matchesSavedInodeAtSamePath } from "@spider/db-core/roam/store-links";
 import { validUnicode } from "@spider/db-core/roam/hlc";

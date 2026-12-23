@@ -100,7 +100,7 @@ it("paints calls, lists, and receipts from the live roster, then drops the tint 
   try {
     events.emit(INTERCOM_EXTENSION_REGISTRY_READY_EVENT);
     registration.onReady({ listSessions: async () => [{ ...local, accent }, remote] } as IntercomExtensionChannel);
-    registration.onEvent({ type: "connection", connected: true, supported: true });
+    registration.onEvent({ type: "connection", connected: true });
     await Promise.resolve();
     let tool!: ToolDefinition;
     const pi = withIntercomCards({ registerTool(value: ToolDefinition) { tool = value; } } as ExtensionAPI,

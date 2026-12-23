@@ -3,9 +3,7 @@ import Database from "better-sqlite3";
 import { createDashboardFixture, dashboardBatch, dashboardCall, DASHBOARD_MONTH, DASHBOARD_DAY } from "./fixtures/dashboard-ledger.js";
 import { readUsageCube, sumValues } from "../query-redesign-shared.js";
 import { customRange } from "./fixtures/redesign-range.js";
-import { queryOverview as referenceOverview } from "./fixtures/overview-v2-frozen.js";
 import { openDashboardReader } from "../dashboard-reader.js";
-import { readMeasure } from "../dashboard-selection.js";
 import { openUsageLedger } from "../ledger.js";
 import { countedUsageSql } from "../schema.js";
 import type { DashboardQueryContext, Dimension } from "../dashboard-contract.js";
@@ -31,7 +29,6 @@ it("shared measure retains mixed complete and open-run undercount", () => {
   ], { runs: [{ id: "open", dbPath: "fixture", project: null, repo: null, sessionId: null, parentRunId: null,
     agent: null, role: null, name: null, model: null, thinking: null, phase: null, startedAt: null, endedAt: null }] }));
   overview(DASHBOARD_MONTH + 3 * DASHBOARD_DAY, ctx => {
-    expect(readMeasure(ctx, { start: DASHBOARD_MONTH, end: ctx.now(), filters: [] })).toMatchObject({ pendingData: false, possibleUndercount: true });
     const cube = readUsageCube(ctx, customRange(DASHBOARD_MONTH, ctx.now()));
     expect(cube.total.calls).toBe(2); expect(sumValues(cube.rows.map(row => row.value))).toEqual(cube.total);
   });
@@ -57,23 +54,7 @@ it("registry rejects dimensions outside the frozen v3 list", () => {
   expect(() => readDimensionValues(fixture.db, "futureDimension" as Dimension)).toThrow(/invalid dimension registry query/);
 });
 
-it("frozen Overview comparison computes independently with dynamic selection", () => {
-  const now = DASHBOARD_MONTH + 3 * DASHBOARD_DAY;
-  fixture.ledger.apply(dashboardBatch([dashboardCall("reference")]));
-  fixture.ledger.insertCounter({ ts: now - 100, creditsUsed: 10, raw: {} });
-  overview(now, ctx => {
-    const queries: string[] = [], original = fixture.db.prepare.bind(fixture.db);
-    vi.spyOn(fixture.db, "prepare").mockImplementation(sql => { queries.push(sql); return original(sql); });
-    const result = referenceOverview({ ...ctx, db: fixture.db }, { start: DASHBOARD_MONTH, end: now, filters: [] });
-    expect(result.comparison.computed!.calls).toBe(1);
-    const comparison = queries.filter(sql => sql.startsWith("SELECT") && sql.includes("FROM calls c"));
-    expect(comparison).toHaveLength(1);
-    expect(comparison[0]).not.toContain("c.selection_shadowed = 0");
-    expect(comparison[0]).toContain("prior.fingerprint = c.fingerprint");
-  });
-});
-
-it("readMeasure, ledger period/health and both calibration readers use stored selection on v3", () => {
+it("ledger period/health and both calibration readers use stored selection on v3", () => {
   fixture.ledger.apply(dashboardBatch([dashboardCall("plan")]));
   fixture.ledger.insertCounter({ ts: DASHBOARD_MONTH, creditsUsed: 0, raw: {} });
   fixture.ledger.insertCounter({ ts: DASHBOARD_MONTH + 2 * DASHBOARD_DAY, creditsUsed: 100, raw: {} });
@@ -89,7 +70,6 @@ it("readMeasure, ledger period/health and both calibration readers use stored se
     for (const sql of selected) expect(sql, sql).toContain("c.selection_shadowed = 0");
   };
   overview(DASHBOARD_MONTH + 3 * DASHBOARD_DAY, ctx => {
-    assertStored(() => readMeasure(ctx, { start: DASHBOARD_MONTH, end: ctx.now(), filters: [] }), sql => sql.includes("FROM calls c"));
     assertStored(() => ctx.calibration.at(ctx.now() - 1, "auto"), sql => sql.includes("AS calibration_totals"));
     assertStored(() => ctx.calibration.earliest("auto"), sql => sql.includes("interval_calls AS MATERIALIZED"));
   });

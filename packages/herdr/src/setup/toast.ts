@@ -7,6 +7,7 @@ import { snapshot } from './backup.js';
 
 const sources = {
   '0.1.16': { hash: '6722e17c44e9e1af7f50f2862c4ed71660ff1c0c340a5eebb475dd66c70291dd', asset: 'main.js' },
+  '0.1.21': { hash: '73563cbdc706351860e0126b25cc001f50d977493f0633f795cf2d87da6ea08e', asset: 'main-0.1.21.js' },
   '0.1.18': { hash: '4be29bedfe89622626f16284e93c8cc1323c8aef0ca648f23a5b6ace128267c6', asset: 'main-0.1.18.js' },
 };
 const manifestHash = 'e8e0a91d23a0addf19f9f4dab48f597f252a1d44e5063e4d6ae884a88cbf735d';
@@ -18,7 +19,7 @@ export async function planToastFiles(version: string, appHome: string, assets: s
   const stock = await snapshot(join(appHome, 'mods/toast/main.js'));
   const manifest = await snapshot(join(appHome, 'mods/toast/mod.json'));
   if (!stock.bytes || stock.hash !== hash || manifest.hash !== manifestHash) throw new HerdrError('upstream-source-mismatch', `The ${version} stock toast differs from the verified source`);
-  const moveProgress = version === '0.1.18';
+  const moveProgress = version !== '0.1.16';
   const names = ['NOTICE', 'filter.js', 'main.js', 'mod.json', ...(moveProgress ? ['move-progress.js', 'shared/move-progress.js', 'shared/feed.js'] : [])];
   const files = await Promise.all(names.map(async name => {
     const source = await snapshot(join(assets, name === 'main.js' ? asset : name.startsWith('shared/') ? `../${name}` : name));

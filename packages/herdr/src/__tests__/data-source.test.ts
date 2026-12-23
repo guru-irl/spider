@@ -23,7 +23,7 @@ import { emitEscalation, emitStatus } from '../../../subagents/src/run-events.js
 import { registerChild, unregisterChild } from '../../../subagents/src/coordinators.js';
 import { RunStore } from '../../../subagents/src/run-store.js';
 import { commitChange, commitReviewedAdd } from '@spider/ledger';
-import { parseCurrentFeed } from '../../assets/shared/feed.js';
+import { parseFeed } from '../../assets/shared/feed.js';
 import { stageWrite } from '../../../memory/src/staging.js';
 import { storeNotification } from '../../../host/src/notifications/store.js';
 import { SessionScheduler } from '../../../host/src/loop/index.js';
@@ -116,7 +116,7 @@ it('does not attribute global approvals or account budget to a session', async (
     expect(feed).not.toHaveProperty('todos');
     expect(feed.ledger).toMatchObject({ ready: true, total: 1, active: 1, truncated: false,
       rows: [{ sessionId: owner.sessionId, id: ownedId, goal: 'Owned work', state: 'Next', next: 'Check results' }] });
-    expect(parseCurrentFeed(JSON.stringify(feed))?.ledger).toEqual(feed.ledger);
+    expect(parseFeed(JSON.stringify(feed))?.ledger).toEqual(feed.ledger);
     expect(feed.triggers[0]).toMatchObject({ name: 'morning', nextAt, tz: 'UTC' });
   } finally { source.dispose(); }
 });

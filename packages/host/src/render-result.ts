@@ -17,7 +17,6 @@ import {
   type MemoryRecord,
 } from "@spider/memory";
 import { renderImportResult, isKnownFailureOutcome, foregroundTimedOut, isExecError, parseCopyProgressUpdate } from "@spider/context";
-import type { UpstreamWatchReport } from "@spider/superpowers";
 import type { ModelEntry } from "@spider/models";
 import { renderSkillList, renderSkillView, renderDistill, renderCurateResult, type DrainReport, type SkillRow } from "@spider/organism";
 import { UI_CONFIG_SCHEMA, modelThinkingDisplay } from "./ui-thinking";
@@ -568,30 +567,6 @@ function renderControlMemory(t: T, details: any, expanded: boolean): Component {
   };
 }
 
-export function upstreamSummary(packages: UpstreamWatchReport["packages"], separator: string): string {
-  const count = packages.reduce((total, pkg) => total + (Array.isArray(pkg.candidates) ? pkg.candidates.length : 0), 0);
-  return `${packages.length} package${packages.length === 1 ? "" : "s"} checked${separator}${count} candidate${count === 1 ? "" : "s"}`;
-}
-
-function renderUpstreamWatch(t: T, details: any, expanded: boolean): Component {
-  if (details?.marked) {
-    const { package: name, ref, sha } = details.marked;
-    return { render: w => fitResultLines([`${cardMarker(statusIcon(adaptTheme(t), "ok"))}Marked ${name} reviewed at ${sha ?? ref}`], w, expanded, CARD_TEXT_COLUMN), invalidate() {} };
-  }
-  const packages: any[] = Array.isArray(details?.packages) ? details.packages : [];
-  const rows = [`${cardDetailIndent()}${upstreamSummary(packages, " · ")}`];
-  for (const [i, pkg] of packages.entries()) {
-    if (i > 0) rows.push("");
-    const candidates: any[] = Array.isArray(pkg.candidates) ? pkg.candidates : [];
-    const state = pkg.state === "up-to-date" ? "up to date" : pkg.state === "candidates" ? `${candidates.length} candidate${candidates.length === 1 ? "" : "s"}` : String(pkg.state).replaceAll("-", " ");
-    const glyph = statusIcon(adaptTheme(t), pkg.state === "up-to-date" ? "ok" : pkg.state === "candidates" ? "off" : "warn");
-    rows.push(`${cardMarker(glyph)}${pkg.package} · ${state}`);
-    if (pkg.reason) rows.push(detailRow(t, String(pkg.reason).split("\n")[0]));
-    for (const candidate of candidates) rows.push(detailRow(t, `${String(candidate.commit).slice(0, 7)} ${candidate.subject}`));
-  }
-  return { render: (w: number) => fitResultLines(rows, w, expanded, CARD_TEXT_COLUMN), invalidate() {} };
-}
-
 /** Match pi's truncateTail defaults and reverse byte accounting (core/tools/truncate.js).
  *  The stderr label is presentation only, so it does not consume the output cap. */
 function expandedExecTail(action: string, details: any): NonNullable<ExecDetails["expandedOutput"]> {
@@ -1068,7 +1043,6 @@ function renderSpiderResultBody(
       if (context?.args?.command === "memory" && sub === "reject") return {
         render: w => fitResultLines([`${cardMarker(statusIcon(adaptTheme(t), "ok"))}Rejected pending memory`], w, expanded, CARD_TEXT_COLUMN), invalidate() {},
       };
-      if (sub === "upstream-watch") return renderUpstreamWatch(t, details, expanded);
       if (context?.args?.command === "skill" && sub === "curate") return plainBody(renderCurateResult(details), expanded);
       return textComponent(result, expanded);
     default:

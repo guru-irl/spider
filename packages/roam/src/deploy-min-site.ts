@@ -204,6 +204,8 @@ async function syncDeploy(root: string): Promise<void> {
       console.log(`${prefix} Synchronization needs attention code=${safe.code}${failure ? `. ${failure}` : ''}${causes.length ? `. Causes: ${causes.join(', ')}` : ''}${operations.length ? `. Operations: ${operations.join(', ')}` : ''}`);
     }
     if (status !== 'ok') throw Error(status === 'failed' ? 'Synchronization needs attention' : 'The roaming hub is unavailable');
+    // Each successful transfer has an outcome, even on hubs without timing.
+    if (result?.value?.outcomes.length === 0) break;
   }
 }
 
@@ -216,11 +218,7 @@ async function runStep(site: Site, step: Step): Promise<void> {
   const output = (name: string, value: unknown) => writeFileSync(join(dir, name), encode(value));
   switch (step) {
     case 'stop': return launch.stop();
-    case 'sync':
-      // One hub round delivers rows in peer order: later peers' rows reach
-      // earlier peers next round, and relayed rows are acknowledged the round
-      // after. Three rounds leave every site with the same history.
-      return syncDeploy(root);
+    case 'sync': return syncDeploy(root);
     case 'quiet': return launch.quiet();
     case 'backup': writeFileSync(stores, JSON.stringify(backupStores(root, dir, trial))); return;
     case 'install': return switchPackage(site, false);

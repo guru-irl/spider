@@ -230,7 +230,6 @@ The global-only `conversations.enabled` setting defaults to `true`. To turn it o
 | `skill` | Use `sub:"curate"` to run curation, with optional `force` and `consolidate`. |
 | `migrate` | Preview legacy data migration. `apply:true` backs up the data and applies the migration. |
 | `bind`, `unbind` | Set or remove a session's worktree binding. |
-| `upstream-watch` | Inspect vendored upstream changes or mark a reviewed baseline. |
 
 ### Slash commands and overlays
 

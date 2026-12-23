@@ -13,7 +13,7 @@ const args = process.argv.slice(2);
 const check = args.includes('--check');
 const through = args.filter(arg => arg !== '--check')[0] ?? 'full';
 if (!['agents', 'spaces', 'full'].includes(through)) throw new Error('Expected agents, spaces, or full');
-for (const version of ['0.1.13', '0.1.16', '0.1.18']) {
+for (const version of ['0.1.13', '0.1.16', '0.1.18', '0.1.21']) {
   const fragments = {};
   for (const mod of through === 'agents' ? ['agents'] : ['agents', 'spaces']) {
     fragments[mod] = JSON.parse(readFileSync(new URL(`../packages/herdr/assets/look/spaces-a-sidebar/${mod}-${version}.json`, import.meta.url), 'utf8'));
@@ -33,7 +33,7 @@ for (const version of ['0.1.13', '0.1.16', '0.1.18']) {
   if (through === 'full') {
     for (const [mod, asset, sourceMod] of [['spider-picker', 'picker', 'picker'], ...(version !== '0.1.13' ? [['spider-toast', 'toast', 'toast']] : [])]) {
       for (const file of ['main.js', 'mod.json']) {
-        const assetFile = `${asset}/${version === '0.1.18' && asset === 'toast' && file === 'main.js' ? 'main-0.1.18.js' : file}`;
+        const assetFile = `${asset}/${(version === '0.1.18' || version === '0.1.21') && asset === 'toast' && file === 'main.js' ? `main-${version}.js` : file}`;
         const contents = readFileSync(new URL(`../packages/herdr/assets/${assetFile}`, import.meta.url), 'utf8');
         const hashes = JSON.parse(readFileSync(new URL(`../packages/herdr/src/__tests__/fixtures/herdr-${version}/source-hashes.json`, import.meta.url), 'utf8'));
         const { createHash } = await import('node:crypto');

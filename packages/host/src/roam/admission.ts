@@ -812,7 +812,7 @@ export function hostTurnAllowed(gate: AdmissionGate, root: string = paths.global
 /** Intercom startup is one-shot. Other protected events must not be replayed. */
 function retryIntercomStartup(pi: ExtensionAPI, gate: AdmissionGate, handler: (event: SessionStartEvent, ctx: ExtensionContext) => unknown) {
   let cancel: (() => void) | undefined;
-  pi.on('session_shutdown', () => { cancel?.(); });
+  pi.on('session_shutdown', () => { cancel?.(); cancel = undefined; });
   return pi.on('session_start', async (event, ctx) => {
     cancel?.();
     const root = paths.globalRoot, manager = ctx?.sessionManager, id = manager?.getSessionId?.() ?? '';

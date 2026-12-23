@@ -1,7 +1,7 @@
 import { openDb, type Db } from "@spider/db-core";
 import { openUsageLedger } from "../../ledger.js";
 import { DASHBOARD_ROUTES } from "../../api-routes.js";
-import type { DashboardQueryContext, DashboardRoute, Period, Filter } from "../../dashboard-contract.js";
+import type { DashboardQueryContext, DashboardRoute, Period } from "../../dashboard-contract.js";
 import { dashboardBatch, dashboardCall, DASHBOARD_NOW, DASHBOARD_MONTH, DASHBOARD_DAY } from "./dashboard-ledger.js";
 
 export const PLAN_START: number = Date.UTC(2024, 10, 1);
@@ -195,7 +195,7 @@ export function assertRoutePlans(request: PlanRequest, queries: readonly Capture
   if (expected && !routeRows.some(p => expected.test(p.detail))) throw new Error(`${request.name}: access path missing`);
 
 }
-export function planRequests(period: Period, sessionId: string, _runId: string, _filters?: readonly Filter[]): PlanRequest[] {
+export function planRequests(period: Period, sessionId: string, _runId: string): PlanRequest[] {
   // Overview's public custom range is capped at 93 days. Whole-session is not.
   const params = new URLSearchParams({ range: "custom", from: String(Math.max(period.start, period.end - 93 * DASHBOARD_DAY)), to: String(period.end), tz: "UTC" });
   const entries: PlanRequest[] = [

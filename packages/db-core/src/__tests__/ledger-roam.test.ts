@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { expect, it, onTestFinished } from "vitest";
@@ -7,10 +8,11 @@ import { installLedgerPublicationSchema } from "../ledger-publication-schema";
 import { installLedgerReviewSchema } from "../ledger-review-schema";
 import { installLedgerSnapshotSchema } from "../ledger-snapshot-schema";
 import { SESSION_ROW_ENTITIES, sessionRowKeyIndex } from "../session-row-keys";
-import { GENERATED_V15_TRIGGERS, GENERATED_V15_SESSION_ROW_TRIGGERS } from "../roam/generated-v15";
+import { GENERATED_V15_TRIGGERS, GENERATED_V15_SESSION_ROW_TRIGGERS } from "../roam/generate";
 import { LEDGER_DESCRIPTORS, LEDGER_ENTITIES, ledgerOwnerSql } from "../roam/ledger-descriptors";
 import { inspectRoamLayoutV15 } from "../roam/ledger-layout";
 import { captureSql, sessionRowsCaptureSql } from "../roam/generate";
+import * as runtimeTriggers from "../roam/generate";
 import { GENERATED_CAPTURE_SQL } from "../roam/generated";
 import { validateRoamLayout } from "../roam/layout";
 import { addRoamSchema, addRoamSchemaV15 } from "../roam/schema";
@@ -185,6 +187,23 @@ it("refuses to stamp a registered writer's change with another project's identit
   expect(() => db.exec("UPDATE ledger_assignments SET ended_at='now'")).toThrow(/project/);
   expect(() => db.exec("DELETE FROM ledger_notice_intents")).toThrow(/project/);
   expect(db.prepare("SELECT count(*) FROM roam_changes").pluck().get()).toBe(13);
+});
+
+it("pins the schema 15 trigger bytes already installed on disk", () => {
+  expect(runtimeTriggers.GENERATED_V15_TRIGGERS).toBeDefined();
+  const hash = (value: string) => createHash("sha256").update(value).digest("hex");
+  const expected = {
+    global: "a519071ade06829047a3b1ac895cbfc73e224d336124ed707a8c92695e519eb4",
+    repo: "5a6a755ff5ba539d6a710203e7ca642dcad1a7d152a245639437c1b03bca5524",
+    worktree: "8daeffab0fc13a7e27ff1ab250532a8d1046de34631abde6bcb8021d45d7b9af",
+  };
+  for (const scope of ["global", "repo", "worktree"] as const) {
+    expect(hash(runtimeTriggers.GENERATED_V15_TRIGGERS[scope].map(trigger => trigger.sql).join("\n"))).toBe(expected[scope]);
+  }
+  expect(hash(runtimeTriggers.GENERATED_V15_SESSION_ROW_TRIGGERS.map(trigger => trigger.sql).join("\n")))
+    .toBe("23d1e0254b497a3278ab2460b49cf4878ff9d22216e1f1e3cc57ea3b75be151f");
+  expect(hash(JSON.stringify(runtimeTriggers.GENERATED_V15_TRIGGERS)))
+    .toBe("a5bb676c4ae40dedbab43edb898d191b56dac6d8d02c5df126030880866e2973");
 });
 
 it("generates one consistent v15 stream across scopes and the optional session rows", () => {

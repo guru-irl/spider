@@ -78,7 +78,7 @@ it("uses a live roster snapshot for names without querying the broker during ren
   });
   bus.emit(INTERCOM_EXTENSION_REGISTRY_READY_EVENT);
   registration.onReady({ listSessions } as unknown as IntercomExtensionChannel);
-  registration.onEvent({ type: "connection", connected: true, supported: true });
+  registration.onEvent({ type: "connection", connected: true });
   registration.onEvent({ type: "presence_update", session: { ...named, name: "review lead" } });
   await Promise.resolve();
   expect(lookup("0190aa01")).toBe("review lead");

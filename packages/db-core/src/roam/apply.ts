@@ -398,7 +398,10 @@ function mergeChanges(db: Db, records: readonly RecordChange[], meta: Meta, opti
     if (isLedgerChange(change)) {
       const home = options.sessionHome(change.writerSession);
       if (mode.kind === "normal" && match === "exact" &&
-          (home === null && sender === options.hubMachine || peer !== null && canReceiptPeerReplay(change, home))) continue;
+          (home === null && sender === options.hubMachine && change.writerEpoch === 1 && db.prepare(`SELECT 1 FROM sessions s
+            JOIN roam_sessions r ON r.session_id=s.id WHERE s.id=? AND s.parent_session_id IS NULL
+              AND s.origin_machine=? AND r.epoch=1 AND r.state IN ('active','retired')`).get(change.writerSession, change.clock.machine) ||
+            peer !== null && canReceiptPeerReplay(change, home))) continue;
       const current = home && typeof home === "object" ? home : undefined;
       // Undo can restore the source two epochs later before the hub pulls its last writes.
       const restoredSource = peer !== null && current?.machineId === peer && change.clock.machine === peer &&

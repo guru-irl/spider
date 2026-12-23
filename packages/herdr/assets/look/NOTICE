@@ -2,7 +2,7 @@ This directory's patches.json contains modified portions of Herdr's built-in
 mods under Apache-2.0.
 
 Portions of patches.json are derived from the built-in mods of Herdr 0.1.12,
-0.1.13, 0.1.16, and 0.1.18 by the Herdr authors, licensed under the Apache
+0.1.13, 0.1.16, 0.1.18, and 0.1.21 by the Herdr authors, licensed under the Apache
 License, Version 2.0, and were modified for spider.
 
 packages/herdr/assets/tabs/autohide.js also adapts menu choices and shortcut
@@ -12,7 +12,8 @@ The complete licence is shipped at licenses/herdr-apache-2.0.txt at the root of 
 
 cross-machine-patches.json and the versioned records in spaces-a-sidebar
 and spaces-a-goto contain modified portions of the built-in mods of Herdr
-0.1.13, 0.1.16, and 0.1.18 under the same Apache-2.0 licence.
+0.1.13, 0.1.16, 0.1.18, and 0.1.21 under the same Apache-2.0 licence.
 Herdr 0.1.18 source: https://github.com/herdrdev/herdr-app/tree/v0.1.18/defaults/mods
+Herdr 0.1.21 base: https://github.com/herdrdev/herdr-app/tree/v0.1.21/defaults/mods (square-corner build)
 
 The SVGs in packages/herdr/assets/sharp are Material Symbols Sharp by Google, licensed under Apache License 2.0: https://github.com/google/material-design-icons/tree/10ecc14790612ca8fd164e3f4ffe9c16fc50d5b7/symbols/web. The Apache 2.0 license is shipped at licenses/herdr-apache-2.0.txt.

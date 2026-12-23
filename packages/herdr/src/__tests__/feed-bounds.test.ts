@@ -133,29 +133,19 @@ it('accepts absent close reasons and known reasons only on closed feeds', async 
   }
 });
 
-it('accepts legacy feeds without needs and the bounded phase 4 payload', async () => {
+it('accepts a current feed with or without bounded needs', async () => {
   const feed = await fixture();
-  const { ledger, ...fields } = feed;
-  const retained = { ...fields, version: 1, todos: { rows: [{ seq: 1, sessionId: feed.sessionId, text: 'Earlier work', done: false }], total: 1, truncated: false } };
-  const history = parseFeed(JSON.stringify(retained));
-  expect(history).toMatchObject({ version: 2, ledger: { ready: false } });
-  expect(history).not.toHaveProperty('todos');
-  expect(history).not.toHaveProperty('needs');
-  expect(parseFeed(JSON.stringify({ ...retained, ledger }))).toBeNull();
   expect(parseFeed(JSON.stringify(feed))).not.toHaveProperty('needs');
   for (const needs of [
     { openDecisions: 0, waiting: false },
     { openDecisions: 9999, waiting: true, decision: { id: 'd'.repeat(128), at: 1000, preview: '界'.repeat(106) + 'ab' }, status: { at: 2000, headline: '界'.repeat(80) } },
-  ]) {
-    expect(parseFeed(JSON.stringify({ ...retained, needs }))?.needs).toEqual(needs);
-    expect(parseFeed(JSON.stringify({ ...feed, needs }))?.needs).toEqual(needs);
-  }
+  ]) expect(parseFeed(JSON.stringify({ ...feed, needs }))?.needs).toEqual(needs);
 });
 
 it('rejects oversized or malformed needs data rather than reporting a fresh zero', async () => {
   const feed = await fixture(), base = { openDecisions: 2, waiting: true };
   for (const needs of [null, [], {}, { ...base, openDecisions: 10000 }, { ...base, openDecisions: -1 }, { ...base, openDecisions: 1.5 },
-    { ...base, waiting: 'true' }, { ...base, unexpected: [] }, { ...base, decision: { id: 'd'.repeat(129), at: 1, preview: 'Preview' } },
+    { ...base, waiting: 'true' }, { ...base, decision: { id: 'd'.repeat(129), at: 1, preview: 'Preview' } },
     { ...base, decision: { id: 'd', at: 1, preview: '界'.repeat(107) } }, { ...base, decision: { id: 'd', at: 1, preview: 'line\nbreak' } },
     { ...base, decision: { id: '', at: 1, preview: 'Preview' } }, { ...base, decision: { id: 'd', at: 'now', preview: 'Preview' } },
     { ...base, status: { at: 1, headline: '界'.repeat(81) } }, { ...base, status: { at: -1, headline: 'Headline' } }, { ...base, status: null },

@@ -1257,6 +1257,8 @@ describe("v0 local runtime",()=>{
  });
  it("reports one malformed placement and still restarts the healthy session", async () => {
   const f = runtimeFixture(), local = createLocalRuntime(f.options,f.io);
+  let now = 0;
+  vi.spyOn(f.options.clock,"now").mockImplementation(() => now);
   writeLocal(f.options.globalDb,"relocate-managed",id,f.placement);
   const report = vi.fn(), stop = vi.fn(local.stop);
   const loop = createHomeSupervisor({...local,stopStopped:local.enforceStopped,stop,machineId:box,clock:f.options.clock,report}, () => {});
@@ -1265,12 +1267,16 @@ describe("v0 local runtime",()=>{
   const broken = "old-placement" as SessionId;
   writeLocal(f.options.globalDb,"relocate-managed",broken,{sessionId:broken,file:"/old/s.jsonl"});
   f.options.homes.list = async () => [f.home,{...f.home,sessionId:broken}];
-  // The home of the healthy session still authorizes a restart. The malformed
-  // other placement must neither put that session in the stop path nor start it.
+  // Report the bad placement without waiting for the healthy launch to settle.
+  await loop.tick();
+  expect(f.launches.map(request => request.home.sessionId)).toEqual([id]);
+  expect(report).toHaveBeenCalledExactlyOnceWith(broken,expect.objectContaining({code:"destination-copy-missing",nextStep:expect.stringContaining("Restore")}));
+  // If the launch never takes its lock, it is retried after the settle timeout.
+  now = 45_000;
   await loop.tick();
   expect(f.launches.map(request => request.home.sessionId)).toEqual([id,id]);
   expect(stop).not.toHaveBeenCalled();
-  expect(report).toHaveBeenCalledExactlyOnceWith(broken,expect.objectContaining({code:"destination-copy-missing",nextStep:expect.stringContaining("Restore")}));
+  expect(report).toHaveBeenCalledTimes(1);
  });
  it("an unattributable placement does not mark another session's placement invalid", async () => {
   const f = runtimeFixture();

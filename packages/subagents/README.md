@@ -71,7 +71,6 @@ This package does not own:
 | `completion-output.ts` | `latestRunOutput` returns the child's most recent assistant message for a run, for the completion report. Only `actions/run.ts` uses it, and `index.ts` does not re-export it. |
 | `schemas.ts` | `MessageParams` (the message argument schema) and the `PipelineStage` and `RunPipelineArgs` types. The registered spider tool schema is `SPIDER_PARAMETERS` in `packages/host/src/extension.ts`. |
 | `modes-index.ts` | Re-exports `runSingle`, `runChain`, and `runParallel` together. |
-| `mcp-direct-tool-allowlist.ts` | `resolveMcpDirectToolNames` decides which MCP direct-tool names a child receives, from cached MCP metadata and config files. It is vendored from pi-subagents. Only `pi-args.ts` uses it, and `index.ts` does not re-export it. |
 
 ## Public surface
 
@@ -103,9 +102,7 @@ separately, and defines `registerSubagentActions`.
 | `sendIntercom`, `mirrorMessage`, `SUBAGENT_RESULT_INTERCOM_EVENT`, `SUBAGENT_RESULT_INTERCOM_DELIVERY_EVENT` | The intercom message function and its event names. |
 | `MessageParams`, `PipelineStage`, `RunPipelineArgs` | The message argument schema and the pipeline stage types. The registered run fields are in `SPIDER_PARAMETERS` (`packages/host/src/extension.ts`). Top-level `profile`, `model` and `thinking` apply to single runs. Tasks, chain and pipeline use per-item fields. |
 
-`index.ts` does not export `latestRunOutput` (`completion-output.ts`),
-`resolveMcpDirectToolNames` or `computeMcpServerHash`
-(`mcp-direct-tool-allowlist.ts`). Only code inside this package uses them.
+`index.ts` does not export `latestRunOutput` (`completion-output.ts`). Only code inside this package uses it.
 
 ## How it fits
 

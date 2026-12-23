@@ -48,10 +48,10 @@ function expectReportsRestored(source: string) {
   expect(s.body.active).toBe('reports'); expect(s.panel.hidden).toBe(false);
 }
 
-test.each(['0.1.13', '0.1.16', '0.1.18'] as const)('Herdr %s restores Reports after both verified setup stages', async version => {
+test.each(['0.1.13', '0.1.16', '0.1.18', '0.1.21'] as const)('Herdr %s restores Reports after both verified setup stages', async version => {
+  const selected = selectLookPatches(patches as LookPatchSet, version);
   const stock = loadSpacesAFiles(version);
   const inputs = {} as HerdrClones;
-  const selected = selectLookPatches(patches as LookPatchSet, version);
   const mods = { ...selected.mods, 'new-menu': [] };
   for (const name of Object.keys(mods) as (keyof HerdrClones)[]) {
     inputs[name] = { name: `spider-${name}`, clonedFrom: { name, version }, files: stock[name]! };
@@ -66,6 +66,17 @@ test.each(['0.1.13', '0.1.16', '0.1.18'] as const)('Herdr %s restores Reports af
   const final = applyCrossMachinePatches(files, selectCrossMachinePatches(cross, version));
   expectReportsRestored(tabs);
   expectReportsRestored(final.tabs['main.js']!);
+});
+
+test('0.1.21 converts the stock Sheet slots to Spider and refuses an unknown layout', async () => {
+  const source = JSON.parse(await readFile(new URL('./fixtures/herdr-0.1.21/layouts/main.json', import.meta.url), 'utf8'));
+  const names = { agents: 'spider-agents', spaces: 'spider-spaces', pane: 'spider-pane', tabs: 'spider-tabs', spider: 'spider-panel', chrome: 'spider-chrome', rail: 'spider-rail' };
+  const options = { ...names, release: '0.1.21' };
+  const result = JSON.stringify(buildGlassLayout(source, options));
+  for (const mod of [...Object.values(names), 'spider-reports']) expect(result).toContain(`"mod":"${mod}"`);
+  expect(result).not.toContain('sheet-');
+  expect(result).toContain('"autoHideTabsEdge":true');
+  expect(() => buildGlassLayout({ ...source, children: [] }, options)).toThrow(/layout/i);
 });
 
 describe('Spider tabs against shipped Herdr 0.1.12', () => {
@@ -116,7 +127,7 @@ describe('Spider tabs against shipped Herdr 0.1.12', () => {
     }
   });
 
-  test.each(['0.1.13', '0.1.16', '0.1.18'])('Herdr %s refuses a changed stock tab shape before writing anything', async version => {
+  test.each(['0.1.13', '0.1.16', '0.1.18', '0.1.21'])('Herdr %s refuses a changed stock tab shape before writing anything', async version => {
     const stock = await readFile(new URL(`./fixtures/herdr-${version}/mods/tabs/main.js`, import.meta.url), 'utf8');
     const recipe = selectLookPatches(patches as LookPatchSet, version);
     expect(applyModPatches({ 'main.js': stock }, recipe.mods.tabs)['main.js']).toContain('spider-look:tab-chip-fill');

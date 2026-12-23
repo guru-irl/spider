@@ -6,7 +6,7 @@ import { LEDGER_REVIEW_SQL } from "./ledger-review-schema";
 import { LEDGER_SNAPSHOT_SQL } from "./ledger-snapshot-schema";
 import { LEDGER_PUBLICATION_SQL } from "./ledger-publication-schema";
 import { GENERATED_SESSION_ROW_TRIGGERS, GENERATED_TRIGGERS } from "./roam/generated";
-import { GENERATED_V15_SESSION_ROW_TRIGGERS, GENERATED_V15_TRIGGERS } from "./roam/generated-v15";
+import { GENERATED_V15_SESSION_ROW_TRIGGERS, GENERATED_V15_TRIGGERS } from "./roam/generate";
 import { migrateHomeV0 } from "./roam/home-v0-migration";
 import { checkRoamStructure, validateRoamLayout } from "./roam/layout";
 import { assertLedgerLayoutSafe, putRoot } from "./roam/upgrade-state";

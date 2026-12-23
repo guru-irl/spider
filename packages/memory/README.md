@@ -17,7 +17,7 @@
 | `reviewed-write.ts` | `reviewedWrite`, `parseVerdict`, `reviewerContext`. These run the deterministic checks, validate the model verdict, apply scope redirects and do atomic same-scope supersession. |
 | `staging.ts`, `overflow.ts` | `stageWrite`, `listPending`, `approvePending`, `rejectPending`, `forgetMemory`. Also `DEFAULT_MEMORY_CHAR_CAP`, `assertWithinCap` and `MemoryOverflowError`. |
 | `scanner.ts`, `guardrails.ts` | `scanForThreats`, `firstThreatMessage` and `shouldCapture`, which check for threats and gate background writes. |
-| `snapshot.ts`, `scrubber.ts` | `assembleSnapshotFromRecords`, `assembleSnapshotWithStats`, `assembleSnapshot`. Also `buildMemoryContextBlock`, `sanitizeContext` and `StreamingContextScrubber`. |
+| `snapshot.ts`, `scrubber.ts` | `assembleSnapshotFromRecords`, `assembleSnapshotWithStats`, `assembleSnapshot`. Also `buildMemoryContextBlock` and `sanitizeContext`. |
 | `recall.ts` | `recall` uses repo vector KNN when it is available and falls back to FTS. A global query uses `LIKE`. |
 | `embeddings/embedder.ts`, `embeddings/vectors.ts`, `embeddings/queue.ts` | Embedder resolution, vector lookup and storage, enqueue and drain operations, and an optional background worker. |
 | `renderers.ts`, `aux.ts` | Output panels for remember, recall and pending entries. Auxiliary model configuration and the conversation digest. |
@@ -47,7 +47,7 @@ By default there is no snapshot character cap. If `memory.snapshotCharCap` is se
 - The block is rebuilt when the session ID or file changes, the working directory changes, a fresh extension instance starts after reload, or the memory binding target changes. Each subagent session freezes its own block.
 - Pi saves the global and repo snapshot in the local session file. An unchanged section produces one patch. A changed section appends new patches, and compaction checkpoints can copy the current section. Old values stay in the file. Session files and HTML or JSONL exports can contain this memory, so review them before you share them.
 - Recall and doctor still read the current active rows. Doctor uses the current config, not the frozen snapshot of the existing session.
-- `sanitizeContext` and `StreamingContextScrubber` remove the injected fence from output. The host's tool-output routing also calls the scanner and the secret scrubber, separately from memory writes.
+- `sanitizeContext` removes forged memory fences before wrapping recalled context. The host's tool-output routing also calls the scanner and the secret scrubber, separately from memory writes.
 
 ## See also
 

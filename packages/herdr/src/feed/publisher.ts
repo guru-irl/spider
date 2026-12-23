@@ -5,7 +5,7 @@ import { chmod, lstat, mkdir, open, rename, rm, rmdir, unlink } from 'node:fs/pr
 import { createHash, randomUUID } from 'node:crypto';
 import { basename, dirname, isAbsolute, join, parse, resolve } from 'node:path';
 import type { LedgerCounts, LedgerRow, LedgerSummary, Owner, SessionFeed } from '../contracts.js';
-import { applyFeedHeartbeat, cleanDisplayName, LEDGER_BYTES, LEDGER_FIELD_BYTES, LEDGER_ROWS, parseCurrentFeed, parseFeed, runForFeedWire } from '../../assets/shared/feed.js';
+import { applyFeedHeartbeat, cleanDisplayName, LEDGER_BYTES, LEDGER_FIELD_BYTES, LEDGER_ROWS, parseFeed, runForFeedWire } from '../../assets/shared/feed.js';
 import { ensureFeedWriter, releaseFeedWriter, withFeedWriterLock, feedWriterLiveness, removeDeadFeedWriter } from './writer.js';
 import { boundedEntries, socketPresence } from './cleanup.js';
 import { HerdrError } from '../client/parse.js';
@@ -141,7 +141,7 @@ async function currentPublication(root: string, owner: Pick<Owner, 'sessionId' |
   try {
     const info = await privateMetadata(file, MAX_FEED_BYTES), known = published.get(key);
     if (known?.stamp === stamp(info)) return known;
-    const feed = parseCurrentFeed(await readPrivateText(file, MAX_FEED_BYTES));
+    const feed = parseFeed(await readPrivateText(file, MAX_FEED_BYTES));
     if (!feed || feed.sessionId !== owner.sessionId) throw feedError('invalid-feed');
     const value: Published = { stamp: stamp(info), generation: feed.generation, lifecycle: feed.lifecycle };
     remember(key, value); return value;
@@ -247,13 +247,16 @@ async function writeSessionFeed(root: string, feed: SessionFeed): Promise<symbol
     size -= runSizes.pop()! + (runSizes.length ? 1 : 0);
     bounded.runs.rows.pop(); bounded.runs.truncated = true;
   }
-  const text = JSON.stringify(bounded);
+  const parsed = parseFeed(JSON.stringify(bounded));
+  if (!parsed) throw feedError('invalid-feed');
+  // Older installed mods reject unknown fields. Publish only understood fields.
+  const wire = { ...parsed, runs: { ...parsed.runs, rows: parsed.runs.rows.map(runForFeedWire) } };
+  const text = JSON.stringify(wire);
   if (Buffer.byteLength(text) > MAX_FEED_BYTES) throw feedError('feed-too-large');
-  if (!parseCurrentFeed(text)) throw feedError('invalid-feed');
   if (!/^[A-Za-z0-9_-]{1,160}$/.test(feed.sessionId)) throw feedError('invalid-session-id');
   await privateDirectory(root); await privateDirectory(join(root, 'sessions'));
   const key = cacheKey(root, feed.sessionId), file = join(root, 'sessions', feed.sessionId, 'session.json');
-  const contentHash = createHash('sha256').update(JSON.stringify({ ...bounded, revision: 0, updatedAt: 0 })).digest('hex');
+  const contentHash = createHash('sha256').update(JSON.stringify({ ...wire, revision: 0, updatedAt: 0 })).digest('hex');
   const known = published.get(key);
   if (feed.lifecycle === 'live' && known?.generation === feed.generation && known.lifecycle === 'live' && known.contentHash === contentHash && await unchanged(file, known.stamp, MAX_FEED_BYTES)) {
     await publishHeartbeat(root, feed, feed.updatedAt); return known.receipt;

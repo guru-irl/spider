@@ -7,7 +7,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import { runHerdrCli } from '@spider/herdr/setup/cli';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { buildViteFixture as build } from '../../../../scripts/test-fixture-build.js';
+import { build } from 'vite';
 import { paths } from '@spider/db-core';
 import { globalConfigFixture, type GlobalConfigFixture } from '../../../db-core/src/__tests__/global-config.testutil.js';
 import { configValues, controlConfig } from '../control.js';

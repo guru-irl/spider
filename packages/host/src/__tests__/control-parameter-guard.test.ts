@@ -29,12 +29,6 @@ const handlers: Array<[string, string, string]> = [
 ];
 
 describe("model-facing control and run parameters", () => {
-  it("declares mark as a string with its required package and ref", () => {
-    const mark = (SPIDER_PARAMETERS.properties as unknown as Record<string, { type?: string; description?: string }>).mark;
-    expect(mark?.type).toBe("string");
-    expect(mark?.description).toMatch(/upstream-watch.*package.*ref/i);
-  });
-
   it("declares handoff and describes the actual pipeline continuation", () => {
     const handoff = (SPIDER_PARAMETERS.properties as unknown as Record<string, { type?: string; description?: string }>).handoff;
     expect(handoff?.type).toBe("string");

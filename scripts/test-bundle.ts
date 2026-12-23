@@ -1,6 +1,6 @@
 import { builtinModules } from "node:module";
 import { dirname, resolve } from "node:path";
-import { buildViteFixture } from "./test-fixture-build.js";
+import { build as buildViteFixture } from "vite";
 
 /** Test-only Node bundles. Do not depend on pi's private build dependencies. */
 export async function buildFixture(options: {

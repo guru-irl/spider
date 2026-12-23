@@ -7,7 +7,7 @@ import { registerLinkedFolder } from '../../../db-core/src/__tests__/fixtures/st
 import { createHerdrHarness, type HerdrHarness } from '../../../herdr/src/__tests__/isolated';
 import type { TerminalAddress, TerminalHandle } from '../../../herdr/src/contracts';
 import { openProjectPane, type HerdrClient } from '../../../intercom/src/project-agent';
-import { buildViteFixture } from '../../../../scripts/test-fixture-build';
+import { build as buildViteFixture } from 'vite';
 import { piLaunchArgv } from '../relocate/launch-environment';
 
 const runRealCore = process.platform === 'linux' && process.env.SPIDER_HERDR_E2E === '1';

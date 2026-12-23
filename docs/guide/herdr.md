@@ -26,7 +26,7 @@ Setup also writes `hc` templates that start visible worker, reviewer, and watche
 
 - Node.js `>=22.19.0` on the local machine, and Node.js `>=22.18.0` on every remote machine you use with `on`.
 - On the hub, use pi `1.2.0` or later. Roaming enrollment and upgrades install the exact pi version pinned in the root [`package.json`](../../package.json) on the box.
-- `hc` `0.1.16` and `0.1.17`, with `herdr-app` `0.1.12`, `0.1.13`, `0.1.16`, or `0.1.18`. Setup verifies the complete built-in mod sources against that release's inventory. A matching version string alone does not admit an edited or relabelled app.
+- `hc` `0.1.16` and `0.1.17`, with `herdr-app` `0.1.12`, `0.1.13`, `0.1.16`, `0.1.18`, or the square-corner build of `0.1.21`. Setup verifies the complete built-in mod sources against that release's inventory. A matching version string alone does not admit an edited or relabelled app.
 - macOS or Linux. A Linux machine reached from macOS is supported. On other platforms, the doctor reports a failure instead of falling back to local execution.
 
 The automated app stories use `hc` 0.1.16. Compatibility tests cover the 0.1.17 event snapshot and notification policy.
@@ -130,9 +130,8 @@ Setup accepts these flags:
 | --- | --- |
 | `--config <absolute-file>` | The configuration file. The path must be absolute. Without it, setup uses the standard location. |
 | `--overwrite-unowned-keys` | Replaces Herdr key bindings that spider does not own, after a backup. Without it, a conflicting key stops setup with `key-binding-conflict`. |
-| `--merge-native-keys` | Accepts a pending native-key offer. Herdr 0.1.13 supports Cmd-F search and Cmd-M minimize. Herdr 0.1.16 and 0.1.18 also support Cmd-A select all. Setup skips a key bound in any section. |
+| `--merge-native-keys` | Accepts a pending native-key offer. Herdr 0.1.13 supports Cmd-F search and Cmd-M minimize. Herdr 0.1.16, 0.1.18, and 0.1.21 also support Cmd-A select all. Setup skips a key bound in any section. |
 | `--decline-native-keys` | Declines the offer. This is the default when neither flag is passed. It does not remove keys accepted earlier. |
-| `--allow-staging-app` | Allows setup to open a second app window when it has to clone Herdr's built-in layout and mods in a separate staging home. Setup says so before it opens the window. |
 | `--adopt-existing-space <name>` | Lets setup add tabs to an existing space with this name that spider does not own. Repeat it for each space. Without it, the name conflict stops setup with `space-name-conflict`. |
 
 Stock Herdr 0.1.13 already binds Cmd-F, and stock 0.1.16 and 0.1.18 bind all three keys. Setup prints no offer when no supported key is missing. Herdr 0.1.12 has no optional key offer.
@@ -144,7 +143,7 @@ When setup installs cross-machine pane support, a custom Cmd-Shift-W binding in 
 Setup backs up every file it replaces before the first write and records each step in a journal under `<globalRoot>/herdr/setup`. It changes these things:
 
 1. The `herdr.config` entry in spider's global settings, only when you pass a configuration file outside the standard location.
-2. The spider panel mod and picker, plus clones of Herdr's current `agents`, `spaces`, `pane`, `tabs`, and `workspace-chrome` mods with spider's patches applied. On Herdr 0.1.13, 0.1.16, and 0.1.18, setup also installs Spaces B's cross-machine picker, `spider-menu`, and `spider-new-menu`. On Herdr 0.1.16 and 0.1.18, the layout selects a release-specific `spider-toast`. Herdr 0.1.13 uses the stock toast.
+2. The spider panel mod and picker, plus clones of Herdr's current `agents`, `spaces`, `pane`, `tabs`, and `workspace-chrome` mods with spider's patches applied. On Herdr 0.1.13, 0.1.16, 0.1.18, and 0.1.21, setup also installs Spaces B's cross-machine picker, `spider-menu`, and `spider-new-menu`. On Herdr 0.1.16, 0.1.18, and 0.1.21, the layout selects a release-specific `spider-toast`. Herdr 0.1.13 uses the stock toast.
 3. The `Spider` layout and its `spider-glass` theme. The layout places macOS traffic lights off-window and uses the `spider-chrome` clone for the brand row. The sidebar footer keeps `workspace-chrome`. It changes Herdr's base terminal padding from `[14, 12]` to `[13, 13]` pixels, uses square pane frames with equal focused and unfocused borders, and keeps custom padding. On a fresh install, setup selects `Spider` in Herdr. Herdr saves the selected name under `layout` in `<app-home>/shared.json`. Setup disables native sounds in `settings.json` without changing custom sound paths. A later sound opt-in releases that preference from setup ownership.
 4. Five terminal sequences, Cmd-P for **Go to**, Cmd-N for a local space, and the layout-scoped Cmd-Shift-E **Send back** action. In a local space, Cmd-T opens a tab, Cmd-D splits right, and Cmd-Shift-D splits down on this computer. In a native remote space, those stock shortcuts act on that space's machine. In `Spider`, Cmd-Shift-W uses spider's close confirmation for cross-machine panes. Other layouts keep native close, and Ctrl-V image paste stays unchanged. Setup offers supported optional native keys only when they are absent. Herdr 0.1.12 does not install the machine picker entry mods.
 5. The `dracula-plus-glass` pi theme. Only the `theme` field of the agent directory's settings file changes.
@@ -156,7 +155,7 @@ Setup backs up every file it replaces before the first write and records each st
 11. A private `herdr/sessions` folder under `<globalRoot>`, where each session publishes the state that the panel and the sidebar read. Rollback leaves this folder in place.
 12. A private pane endpoint in `<globalRoot>/herdr/endpoints/`. Setup names the file by its SHA-256 digest and records it in `<globalRoot>/herdr/installation.json`. Rebuilding `dist/` does not remove this copy.
 
-On Herdr 0.1.13, 0.1.16, and 0.1.18, setup verifies the release's complete Spaces A result, applies all B records, and then adds notification hooks. It checks B's input, output, and record digests before writing any files or keys. A stale source, changed output, or missing record stops setup rather than installing a partial picker.
+On Herdr 0.1.13, 0.1.16, 0.1.18, and 0.1.21, setup verifies the release's complete Spaces A result, applies all B records, and then adds notification hooks. It checks B's input, output, and record digests before writing any files or keys. A stale source, changed output, or missing record stops setup rather than installing a partial picker.
 
 On the Mac hub, click a managed agent pane's machine pill to move the session to another configured machine. With roaming enabled, a running session also offers **Stop** and **Stop now**. A confirmed stopped session on a box offers **Start**. If Herdr removes the pane after a confirmed box Stop, you can still choose **Start** in the open menu. These actions change the session, not just its terminal pane. If the pill reports an unknown outcome, run `spider roam doctor` before trying again. Plain terminal panes keep the existing machine picker.
 
@@ -294,7 +293,7 @@ The file is JSON. Every path must be absolute. Keep the configuration outside an
 | `machines` | Required | Remote machines. See [Machines](#machines). |
 | `paneSource` | `true` | Whether the local machine supplies sessions and terminals to the pane service. A Mac can still display panes from other sources when this is `false`. |
 | `look.autoHideTabs` | `true` | Hide the tab bar until you hover over its top strip. Set to `false` to keep the full bar visible. |
-| `look.windowBlur` | `true` | Window blur on verified Herdr 0.1.16 and 0.1.18. Set to `false` to turn off blur without changing the paints. Older releases never receive `window_blur`. |
+| `look.windowBlur` | `true` | Window blur on verified Herdr 0.1.16, 0.1.18, and 0.1.21. Set to `false` to turn off blur without changing the paints. Older releases never receive `window_blur`. |
 | `fonts.body`, `fonts.label`, `fonts.paths` | CaskaydiaCove Nerd Font | Optional replacement fonts. Each has a `path` and a `license` file. |
 | `limits.auxiliaryPanes` | `2` | Auxiliary pane slots shared by all sessions in a tab, from 1 to 6. |
 | `automaticSubagentPanes` | `false` | Let new subagent viewers open in free auxiliary slots automatically. Otherwise they stay parked until you open them. |
@@ -455,9 +454,9 @@ A child finds the configuration file the same way as its session. See [Where the
 
 ## The tab bar
 
-Hover at the top of the window above the panes to show the 26 px tab bar and move the terminals down. On Herdr 0.1.18, the hidden bar takes no space. Older releases keep a 6 px hover strip. When you leave, the bar waits 300 ms before fading out, then the terminals move back. A tab menu, rename field, or drag holds the bar open. Switching tabs with the keyboard or switching spaces does not reveal the bar. Drag the sidebar's brand row or the revealed strip to move the window.
+Hover at the top of the window above the panes to show the 26 px tab bar and move the terminals down. On Herdr 0.1.18 and 0.1.21, the hidden bar takes no space. Older releases keep a 6 px hover strip. When you leave, the bar waits 300 ms before fading out, then the terminals move back. A tab menu, rename field, or drag holds the bar open. Switching tabs with the keyboard or switching spaces does not reveal the bar. Drag the sidebar's brand row or the revealed strip to move the window.
 
-Tabs show labels without program icons; pi pane headers keep the Spider web mark. Hover over a square tab to show its close button in place of its status. On Herdr 0.1.18, the pane grid leaves 1 px of glass above and below by default, so the focus ring stays distinct from the window edge. The side edges, pane outlines, and gaps between panes stay the same. The right notification rail does not add a vertical line beside the pane outline.
+Tabs show labels without program icons; pi pane headers keep the Spider web mark. Hover over a square tab to show its close button in place of its status. On Herdr 0.1.18 and 0.1.21, the pane grid leaves 1 px of glass above and below by default, so the focus ring stays distinct from the window edge. The side edges, pane outlines, and gaps between panes stay the same. The right notification rail does not add a vertical line beside the pane outline.
 
 To keep the full bar visible, add `"look": { "autoHideTabs": false }` to your Herdr configuration file and rerun setup. The default is `true`. Turning it off keeps the bar and its stock menus in place.
 
@@ -494,7 +493,7 @@ When several agents share a tab, each spider session uses its session name, and 
 
 ### Change a space icon
 
-On Herdr 0.1.13, 0.1.16, and 0.1.18, click a space's icon in the expanded sidebar to open the picker without switching spaces. For a local space, you can also right-click the row and choose **Change icon**. In the collapsed sidebar, clicking the icon still switches spaces.
+On Herdr 0.1.13, 0.1.16, 0.1.18, and 0.1.21, click a space's icon in the expanded sidebar to open the picker without switching spaces. For a local space, you can also right-click the row and choose **Change icon**. In the collapsed sidebar, clicking the icon still switches spaces.
 
 Search the 200 icons by name or tag. Click an icon to save it, or move with the arrow keys and press Enter. Choose **Auto shape** to restore the geometric icon, or press Esc to close without saving. Your choice survives a restart and appears in Spaces, Agents, and **Go to**.
 
@@ -754,9 +753,9 @@ Herdr 0.1.13 uses an opaque window with a 176-degree gradient from `#18181a` to 
 
 Herdr 0.1.16 uses a clear root and canvas, 60 percent chrome, and 98 percent pane, sidebar, tab, and panel fills. Its popovers use 94 percent neutral black.
 
-Herdr 0.1.18 uses a 176-degree gradient from `#18181ab3` to `#22201eb3`, about 70 percent opacity. The sidebar, chrome, and tab strip are clear over that gradient. The pane and panel frames use `#16161833`, and pane headers are clear even when focused. The focus outline and coloured pills stay. Settings and other framed overlays use opaque `#161618` through the shared popover color. The revealed tab bar uses the same color and has one bottom rule. The 36-point bar overlays the work area when you hover at the top. It does not move the panes.
+Herdr 0.1.18 and 0.1.21 use a 176-degree gradient from `#18181ab3` to `#22201eb3`, about 70 percent opacity. The sidebar, chrome, and tab strip are clear over that gradient. The pane and panel frames use `#16161833`, and pane headers are clear even when focused. The focus outline and coloured pills stay. Settings and other framed overlays use opaque `#161618` through the shared popover color. The revealed tab bar uses the same color and has one bottom rule. The 36-point bar overlays the work area when you hover at the top. It does not move the panes.
 
-Setup enables window blur by default on Herdr 0.1.16 and 0.1.18. Set `"look": { "windowBlur": false }` to turn off blur without changing the paints.
+Setup enables window blur by default on Herdr 0.1.16, 0.1.18, and 0.1.21. Set `"look": { "windowBlur": false }` to turn off blur without changing the paints.
 
 The layout defaults `cell_background_opacity` to `0.6`. Setup keeps a numeric value from the previous layout, including an old `spider-glass.json` on upgrade. Patched Herdr builds use the key for explicit terminal cell backgrounds. Stock Herdr 0.1.18 ignores it.
 

@@ -45,7 +45,7 @@ import { RemoteRuntimeError } from '@spider/herdr/remote/runtime';
 import { reviewerThinkingDiagnostic } from "./reviewer-thinking";
 import { skillReviewOptions, piLoadedSkills } from "./skill-reviewer";
 import { persistReviewError, scrubSecrets } from "@spider/memory";
-import { commandEnv, preflightNativeReload, THINKING_LEVELS } from "@spider/db-core";
+import { preflightNativeReload, THINKING_LEVELS } from "@spider/db-core";
 import { flushLeft, isAbsolutePathList, isToolSelectorList } from "@spider/ui";
 // packages/host/src/extension.ts
 // THE single spider pi extension entry. Composes the whole surface:
@@ -122,7 +122,7 @@ import {
   type SkillActionArgs,
   type DrainReport,
 } from "@spider/organism";
-import { runUpstreamWatch, type UpstreamWatchReport, markReviewed, prepareManagedGuidance, registerSuperpowers } from "@spider/superpowers";
+import { prepareManagedGuidance, registerSuperpowers } from "@spider/superpowers";
 import { execFile } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
 import * as path from "node:path";
@@ -132,7 +132,7 @@ export { openSessionRunDb } from "./session-run-db";
 import { mountAgentsUI, registerDockItems } from "./agents/mount";
 import { registerAgentsUI, type RunViewHost } from "./agents/agents-ui";
 import { STALE_SHIM_NOTICE } from "./shim-version";
-import { upstreamSummary, renderSpiderResult, renderSpiderCall, renderJobDone, renderSubagentDone, renderCommandOutput, renderEscalationMessage, renderOrganismEntry } from "./render-result";
+import { renderSpiderResult, renderSpiderCall, renderJobDone, renderSubagentDone, renderCommandOutput, renderEscalationMessage, renderOrganismEntry } from "./render-result";
 import { memoryReviewerSettings, modelReviewer } from "./memory-reviewer";
 import { executeLedger } from "./ledger/action";
 import { completedWorkReader } from "./ledger/completed-work";
@@ -285,7 +285,7 @@ interface PiToolAPI {
 
 const workerProfile: { type: "string"; enum: typeof WORKER_PROFILES; description: string } = {
   type: "string", enum: WORKER_PROFILES,
-  description: "Worker only. For eligible sessions with automatic routing enabled, omit profile, model and thinking even for harder work. Explicit regular or complex profiles and model or thinking overrides bypass automatic routing. Use complex for deliberate manual selection or legacy operation; honor explicit overrides. Set profiles on each item for grouped runs.",
+  description: "Worker only. Omit profile, model and thinking for automatic routing, unless explicitly overridden. Set overrides on each grouped item.",
 };
 
 type Parameter<T extends string, D extends string> = Readonly<{ type: T; description: D }>;
@@ -295,7 +295,7 @@ type RunFields = Readonly<{
   ledger: typeof RunLedgerParams;
   profile: typeof workerProfile;
   agent: Readonly<{ type: "string" }>;
-  name: Parameter<"string", "Display name surfaced in the UI. Use one or two words that describe the job (e.g. fresh-weights), or a creative name (e.g. spiderman); never cryptic abbreviations (e.g. whst).">;
+  name: Parameter<"string", "Display name: one or two clear words, not cryptic abbreviations.">;
 }>;
 
 type SpiderParameters = Readonly<{
@@ -305,7 +305,6 @@ type SpiderParameters = Readonly<{
     action: Choice<readonly ["context", "search", "remember", "recall", "exec", "exec_file", "batch", "index", "fetch", "run", "kill", "ledger", "skill", "import", "message", "notify", "control", "loop", "schedule", "ask", "status", "report"], "The spider verb to run. The old notify verb is retired; use ask post or status set.">;
     command: Parameter<"string", "Sub-command when action='control' (e.g. 'doctor','config','memory','bind','unbind','move-self').">;
     apply: Parameter<"boolean", "control migrate: apply changes (default is a dry-run).">;
-    mark: Parameter<"string", "control upstream-watch: mark a reviewed baseline as '<package> <ref>' (run the watch first to fetch the mirror).">;
     force: Parameter<"boolean", "control skill sub=curate: run even when the organism is disabled, the curator is paused, or the minimum interval has not elapsed (decay can mark skills stale/archived). fetch: skip the cache TTL and refetch.">;
     consolidate: Parameter<"boolean", "control skill sub=curate: request aux-model consolidation of eligible agent-created skills when a model and candidates are available; absorbed skills are archived.">;
     op: Choice<readonly ["get", "set", "unset", ...typeof ledgerOperations, "distill", "approve", "reject", "post", "withdraw", "pr", "refresh", "preferences"], `Sub-op. control config: get/set/unset. Ledger: ${string}. ask: post/update/withdraw/list. status: set/view/history/refresh/preferences/pr. report: post. skill: list/view/distill/add/approve/reject; op=add requires final-format SKILL.md with exactly name and a Use when description; STAGES a candidate for review (name+text; never activates); approval/rejection are explicit; an unrecognized op is a host-visible error, never a silent listing.`>;
@@ -333,7 +332,7 @@ type SpiderParameters = Readonly<{
     task: Parameter<"string", "SINGLE-mode task text for action 'run'.">;
     tasks: Readonly<{
       type: "array";
-      description: "PARALLEL-mode: subagents to run concurrently. Give each a `name`. Use one or two words that describe the job (e.g. fresh-weights), or a creative name (e.g. spiderman); never cryptic abbreviations (e.g. whst).";
+      description: "Parallel tasks. Give each a short, clear name.";
       items: Readonly<{
         type: "object";
         properties: RunFields & Readonly<{
@@ -485,7 +484,6 @@ export const SPIDER_PARAMETERS: SpiderParameters = {
     // control
     command: { type: "string", description: "Sub-command when action='control' (e.g. 'doctor','config','memory','bind','unbind','move-self')." },
     apply: { type: "boolean", description: "control migrate: apply changes (default is a dry-run)." },
-    mark: { type: "string", description: "control upstream-watch: mark a reviewed baseline as '<package> <ref>' (run the watch first to fetch the mirror)." },
     force: { type: "boolean", description: "control skill sub=curate: run even when the organism is disabled, the curator is paused, or the minimum interval has not elapsed (decay can mark skills stale/archived). fetch: skip the cache TTL and refetch." },
     consolidate: { type: "boolean", description: "control skill sub=curate: request aux-model consolidation of eligible agent-created skills when a model and candidates are available; absorbed skills are archived." },
     op: { type: "string", enum: ["get", "set", "unset", ...ledgerOperations, "distill", "approve", "reject", "post", "withdraw", "pr", "refresh", "preferences"], description: `Sub-op. control config: get/set/unset. Ledger: ${ledgerOperations.join("/")}. ask: post/update/withdraw/list. status: set/view/history/refresh/preferences/pr. report: post. skill: list/view/distill/add/approve/reject; op=add requires final-format SKILL.md with exactly name and a Use when description; STAGES a candidate for review (name+text; never activates); approval/rejection are explicit; an unrecognized op is a host-visible error, never a silent listing.` },
@@ -518,14 +516,14 @@ export const SPIDER_PARAMETERS: SpiderParameters = {
     task: { type: "string", description: "SINGLE-mode task text for action 'run'." },
     tasks: {
       type: "array",
-      description: "PARALLEL-mode: subagents to run concurrently. Give each a `name`. Use one or two words that describe the job (e.g. fresh-weights), or a creative name (e.g. spiderman); never cryptic abbreviations (e.g. whst).",
+      description: "Parallel tasks. Give each a short, clear name.",
       items: {
         type: "object",
         properties: {
           ledger: RunLedgerParams as typeof RunLedgerParams,
           profile: workerProfile as typeof workerProfile,
           agent: { type: "string" },
-          name: { type: "string", description: "Display name surfaced in the UI. Use one or two words that describe the job (e.g. fresh-weights), or a creative name (e.g. spiderman); never cryptic abbreviations (e.g. whst)." },
+          name: { type: "string", description: "Display name: one or two clear words, not cryptic abbreviations." },
           task: { type: "string" },
           count: { type: "integer", minimum: 1 },
           model: { type: "string", description: "Per-item model override for this task." },
@@ -544,7 +542,7 @@ export const SPIDER_PARAMETERS: SpiderParameters = {
           ledger: RunLedgerParams as typeof RunLedgerParams,
           profile: workerProfile as typeof workerProfile,
           agent: { type: "string" },
-          name: { type: "string", description: "Display name surfaced in the UI. Use one or two words that describe the job (e.g. fresh-weights), or a creative name (e.g. spiderman); never cryptic abbreviations (e.g. whst)." },
+          name: { type: "string", description: "Display name: one or two clear words, not cryptic abbreviations." },
           task: { type: "string" },
           model: { type: "string", description: "Per-item model override for this chain step." },
           thinking: { type: "string", enum: THINKING_LEVELS as readonly string[], description: "Per-item reasoning/thinking level for this chain step; overrides the resolved model suffix." },
@@ -558,7 +556,7 @@ export const SPIDER_PARAMETERS: SpiderParameters = {
       items: { type: "object", properties: {
         ledger: RunLedgerParams as typeof RunLedgerParams,
         profile: workerProfile as typeof workerProfile,
-        agent: { type: "string" }, name: { type: "string", description: "Display name surfaced in the UI. Use one or two words that describe the job (e.g. fresh-weights), or a creative name (e.g. spiderman); never cryptic abbreviations (e.g. whst)." }, role: { type: "string" }, phase: { type: "string" },
+        agent: { type: "string" }, name: { type: "string", description: "Display name: one or two clear words, not cryptic abbreviations." }, role: { type: "string" }, phase: { type: "string" },
         task: { type: "string", description: "Template: {task}, {previous}, {handoff}, {outputs.<as>}." },
         as: { type: "string" }, model: { type: "string", description: "Per-stage model override for this pipeline stage." }, thinking: { type: "string", enum: THINKING_LEVELS as readonly string[], description: "Per-stage reasoning/thinking level for this pipeline stage; overrides the resolved model suffix." },
         skill: { type: "string" }, context: { type: "string", enum: ["fresh", "fork"] },
@@ -676,38 +674,6 @@ function buildOrganismDeps(ctx: ActionCtx): OrganismActionDeps {
     organismRuntimes.set(api, runtime);
   }
   return runtime.resolve(ctx);
-}
-
-// Test hosts can supply local watch sources without exposing them to JSON tool calls.
-export const UPSTREAM_REPOS_FOR_TESTS: unique symbol = Symbol("upstream-repos-for-tests");
-
-/** control routing lives in-host (doctor/config work in Phase 0; memory in Phase 1). */
-/** Render a control upstream-watch report as a compact panel string. */
-function renderUpstreamReport(report: UpstreamWatchReport): string {
-  const lines = [`upstream-watch: ${upstreamSummary(report.packages, ", ")}`];
-  for (const p of report.packages) {
-    const head = p.head ? ` @ ${p.head.slice(0, 7)}` : "";
-    const reason = (p.reason ?? "unknown reason").split("\n")[0];
-    if (p.state === "no-baseline") {
-      lines.push(`  ${p.package}${head}: NO BASELINE — ${reason}`);
-      continue;
-    }
-    if (p.state === "fetch-failed") {
-      lines.push(`  ${p.package}: FETCH FAILED / UNREACHABLE — ${reason}`);
-      continue;
-    }
-    if (p.state === "unreachable") {
-      lines.push(`  ${p.package}${head}: UNREACHABLE — ${reason}`);
-      continue;
-    }
-    if (p.state === "up-to-date") {
-      lines.push(`  ${p.package}${head}: up to date`);
-      continue;
-    }
-    lines.push(`  ${p.package}${head}: ${p.candidates.length} candidate${p.candidates.length === 1 ? "" : "s"}`);
-    for (const candidate of p.candidates) lines.push(`    • ${candidate.commit.slice(0, 7)} ${candidate.subject}`);
-  }
-  return lines.join("\n");
 }
 
 type DoctorActionCtx = Omit<ActionCtx, "db" | "globalDb" | "repoDb"> & { db?: Db; globalDb?: Db; repoDb?: Db };
@@ -935,53 +901,6 @@ async function handleControl(args: SpiderArgs, ctx?: DoctorActionCtx, doctorSnap
         return { details: { ...r, role: args.key } };
       }
       return { details: assignedModels(configProject, ctx.modelRegistry, ctx.parentModel) };
-    }
-    case "upstream-watch": {
-      if (!fullCtx) return { error: "control upstream-watch requires an action context" };
-      const git = (
-        repo: string,
-        gitArgs: string[],
-        options: { timeoutMs: number; env: Readonly<Record<string, string>> },
-      ): Promise<string> => new Promise((resolve, reject) => {
-        execFile("git", gitArgs, {
-          cwd: repo,
-          encoding: "utf8",
-          timeout: options.timeoutMs,
-          env: commandEnv({ ...process.env, ...options.env }),
-        }, (error, stdout, stderr) => {
-          if (error) {
-            Object.assign(error, { stderr });
-            reject(error);
-          } else {
-            resolve(stdout);
-          }
-        });
-      });
-      const mirrorRoot = path.join(paths.globalRoot, "upstream");
-      const mark = (args as { mark?: unknown }).mark;
-      const parts = Array.isArray(mark) ? mark.map(value => String(value).trim())
-        : mark == null || mark === false ? [] : String(mark).trim().split(/\s+/).filter(Boolean);
-      if (parts.some(Boolean)) {
-        const [pkg, ref] = parts;
-        if (!pkg || !ref || parts.length !== 2) return { error: "control upstream-watch --mark needs <package> <ref>" };
-        try {
-          const sha = await markReviewed(fullCtx.globalDb, pkg, ref, { git, mirrorRoot });
-          return {
-            display: `upstream-watch: marked ${pkg} reviewed @ ${sha}`,
-            details: { ok: true, marked: { package: pkg, ref, sha } },
-          };
-        } catch (error) {
-          return { error: error instanceof Error ? error.message : String(error) };
-        }
-      }
-      const upstreamRepos = (fullCtx.pi as { [UPSTREAM_REPOS_FOR_TESTS]?: Record<string, string> })[UPSTREAM_REPOS_FOR_TESTS];
-      const report = await runUpstreamWatch(fullCtx.globalDb, {
-        git,
-        mirrorRoot,
-        upstreamRepos,
-        packages: upstreamRepos ? Object.keys(upstreamRepos) : undefined,
-      });
-      return { display: renderUpstreamReport(report), details: report };
     }
     case "bind": {
       if (!ctx?.globalDb) return { error: "control bind requires an action context" };
@@ -1857,8 +1776,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
     ...SPIDER_TOOL_INPUT,
     label: "spider",
     description:
-      "spider: unified memory, context/search, Ledger, and subagents on one shared DB. Set `action` to the verb. Key params by action: context→no arguments, read live tokens, contextWindow, percent used (null if unknown), thresholds and stage. On a warning, checkpoint progress, open tasks and next step. Pi resumes the tool run after compaction without a timer; search/recall→query; exec→{on,copy:{direction,local,remote}} for file transfer; remember→content+category+required justification, optional supersedes:[uuid or unique prefix] for atomic same-scope replacement with cap credit (foreground only; reviewer still checks durability, usefulness and scope and may skip storage, change scope or archive replaced entries); run→ SINGLE {agent,task} · PARALLEL {tasks:[{agent,task}]} · CHAIN {chain:[{agent,task}]}; for eligible workers with automatic routing enabled omit profile, model and thinking, even for harder work. Explicit profiles or model and thinking overrides bypass routing; use complex for deliberate manual selection or legacy operation and honor explicit overrides. For a standalone plan use planner with fresh context and writing-plans; never copy remembered model pins. Subagents ALWAYS run in the background and report back when done; a supervised child can wait for its parent instead of completing. Reply to its run ID with message→{to,message} (owned RPC run: delivered only after observed conversation entry, otherwise accepted but not confirmed, no reply yet with delivery unknown, or refused; slash-prefixed steers are refused); ask list reads decisions. Where the Decisions screen is available, use ask post. Post a decision instead of asking the same question in chat. Write why and each effect so the user can decide without scrolling. Keep working if you can; otherwise set waiting and end your turn with one line saying what you are waiting on. report post {title,path} publishes locally or queues a remote snapshot without opening it. Queued is not published until acknowledged. HTML needs a confirmed preview. status view/history read published reports, at most five rows by default; history is newest first. Repeat the operation and selector with each cursor and never auto-page. A history row ID is a report ID; a view row ID is a section ID. Keep details.rows[].text fragments intact and join them by section before parsing JSON. Reports show UTC publication dates and newer facts. status preferences reads settings for this session. Supply instructions for future automatic drafts or table for full views, or both. Empty instructions and table:false reset them without requesting a report. status refresh requests an update; each intent uses a fresh host call ID, and retries reuse it. status set requests publication of a complete structured draft with ownerRevision and parts, plus optional corrects. It must include one overview and every required work ID with its revision and explicit evidence IDs, or an unchanged paused part; each part fits 8192 encoded bytes. details.requested is a request receipt, not proof of publication. Check status view for the result. Add pull requests when you open them with status op:\"pr\" add:[…]; remove them with remove:[…]. Spider drops merged or closed requests. Request a status update when work starts, reaches a milestone, or when asked for progress. Answer progress questions from the published report. Use plain words without hashes or jargon. A decision post notifies the user; a status notice follows a successful publication, not a request; kill→{id} for an owned remote job or subagent; loop→{name?,interval?|cron?,tz?,prompt} (no definition lists all triggers), schedule→{name?,delaySeconds|at,prompt,reason?,noop?}; independent names replace only themselves (defaults loop and wakeup); stop:true affects only the named kind; exact named self-paced re-arms retain origin; loop/schedule wait on external work (CI, deploys, timers), not for polling subagents or remote spider jobs whose completion notices arrive automatically; top-level persistent sessions only; triggers survive /reload and same-session resume, new and fork start empty; cron uses a captured IANA zone and has no immediate first prompt; nothing fires while closed or asleep; ledger→add with goal, doneWhen and next. Other work changes need id and expectedRevision. Record a checkpoint with record. Deliver only after checking outcome and verification. Use list for active work, id for view/history/steps/evidence/field. Bind a run with ledger:{id,stepId,expectedRevision} on a single run or on each assigned item in tasks, chain or pipeline; control→command('doctor'|'config'|'models'|'memory'|'bind'|'unbind'). Every `run` needs a concrete `task` string; never call run without one."
-      + " To move only the calling session after its turn, use control with command='move-self' and to=<machine>. Works on the Mac, not on a box or while subagents or background jobs run. A first self-move requires interactive Pi as the program Herdr started in the pane, not Pi started from a shell in that pane. Otherwise, close Pi and run spider roam relocate <session> <machine> from the Mac.",
+      "spider: unified memory, search, Ledger, reports and agents. Set action to the verb. context reads current usage; on a warning, checkpoint progress and next steps. search and recall use query. exec copies files with on and copy. Remote execution never falls back to local execution. remember needs content and justification; supersedes replaces active entries in the same scope. run accepts a single agent and task, tasks for parallel work, chain or pipeline for sequential work. Give every run a concrete task. For eligible workers omit profile, model and thinking unless explicitly overridden. Subagents run in the background and report when done. Never poll children or remote jobs. Use message with to and message to reach a child. ask post sends a decision; give the reason and effects. If blocked, set waiting. report post takes title and path; a queued report is not published until acknowledged. HTML needs a confirmed preview. status view and history read published reports. Repeat the selector with each cursor; never auto-page. A history row ID is a report ID; a view row ID is a section ID. Join details.rows[].text fragments by section before parsing JSON. status preferences reads or changes draft instructions and table display. status refresh requests an update. status set requests publication of a complete structured draft with ownerRevision and parts, plus optional corrects. It must include one overview and every required work ID with its revision and explicit evidence IDs, or an unchanged paused part; each part fits 8192 encoded bytes. details.requested is a request receipt, not proof of publication. Check status view for the result. Add or remove pull requests with status pr. ask post notifies the user automatically; status set sends a notice automatically only after successful publication, not on request. kill uses an owned job or run ID. loop and schedule are for external work, not for polling subagents or remote jobs. Independent names replace only themselves; stop affects only the named kind. Triggers survive reload and same-session resume, but not a new or forked session, and do not fire while closed or asleep. ledger add needs goal, doneWhen and next; other writes need id and expectedRevision. Check outcomes and verification before delivery. Bind a run with ledger id, stepId and expectedRevision. control selects an admin command. move-self moves the calling session after its turn, only on the Mac and without running children or jobs. The first move needs an interactive session launched directly in a managed terminal, not from its shell; otherwise close it and use spider roam relocate. Keep private data and secrets private. Use one writer per worktree. Never force-push.",
     renderCall: (args: any, theme: any, context: any) => flushLeft(renderSpiderCall(args, theme, { ...context, iconStyle: iconStyle() })),
     renderResult: (result: any, options: any, theme: any, context: any) => flushLeft(renderSpiderResult(result, options, theme,
       { ...context, iconStyle: iconStyle(), modelName: displayModel, sessionTargetName, formatRunCost: makeRunCostFormatter(() => usageServices.get(pi)?.snapshot()) }), context?.args?.action === "run"),

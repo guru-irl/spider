@@ -7,23 +7,6 @@ export type Period = { start: number; end: number };
 export type Dimension = "project" | "repo" | "session" | "actor" | "role" | "agent" | "provider"
   | "model" | "requestedModel" | "thinking" | "run" | "runName" | "phase"
   | "parentRun" | "auxPurpose" | "api" | "day";
-/** Discovery keys are dimension-scoped opaque ids, except safe stored session/run ids.
- * Unsupported session/run ids carry no key but still count. Their count is informational:
- * a null id with a non-null label has no filter action. A row with null id and null
- * label is a missing value, shown as Unknown and selectable with { field, kind: "missing" }.
- * Never submit a null id or raw null filter.
- * Labels are presentation only,
- * clamped to 160 code points. Paths use ~/ inside home, …/ plus two segments outside.
- * Labels must never become filesystem inputs.
- */
-export type FilterValue = { id: string | null; label: string | null; count?: number };
-/** Omitted kind is a raw stored-value filter for compatibility. Public discovery consumers
- * must send kind: "id" explicitly, including safe stored session/run ids. Never infer by shape.
- * Missing filters have no value, select SQL NULL (not the literal "Unknown"), and count
- * against the 16-filter cap. Raw null and null-id filters are rejected. */
-export type Filter = { field: Dimension; value: string; kind?: "raw" | "id" }
-  | { field: Dimension; kind: "missing"; value?: never };
-export type Slice = Period & { filters: readonly Filter[] };
 export type Page<T> = { rows: readonly T[]; nextCursor: string | null };
 export type ApiEnvelope<T> = {
   apiVersion: 1;

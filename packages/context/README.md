@@ -67,11 +67,11 @@ These are the main names exported from `index.ts`, which re-exports every module
 - `detectRuntimes()`, `RuntimeMap`, and `Language` report what is installed on the machine and define the language union that the executor supports.
 - `buildCommand(runtimes, language, filePath)` returns the argv for a given language and script file.
 - Doctor-style diagnostics use `getRuntimeSummary(runtimes)`, `getAvailableLanguages(runtimes)`, and `hasBunRuntime()`.
-- Several smaller helpers are exported mainly for their own unit tests: `buildScriptFilename`, `buildSpawnOptions`, `buildShellScriptContent`, `buildPowerShellScriptContent`, `rewriteWindowsBuildTools`, `isAllowlistedShell`, `resolveHookRuntime`, `resetHookRuntimeCache`.
+- Several smaller helpers are exported mainly for their own unit tests: `buildScriptFilename`, `buildSpawnOptions`, `buildShellScriptContent`, `buildPowerShellScriptContent`, `rewriteWindowsBuildTools`, `isAllowlistedShell`.
 
 **Content store and search**
 - `ContentStore` is a class with `indexContent()`, `ftsSearch()`, `deleteBySource()`, and `listStaleSources()`.
-- `chunkMarkdown(text)`, `chunkPlainText(text, linesPerChunk)`, and `detectContentType(chunk)` are chunking strategies. `ContentStore` currently calls only `chunkMarkdown`. `chunkPlainText` is a different strategy that splits on blank lines or a fixed window. It is exported, but no caller uses it yet.
+- `chunkMarkdown(text)` and `detectContentType(chunk)` prepare content for indexing.
 - `unifiedSearch(db, opts)` is the pipeline behind the `search` action.
 - `rrfFuse(lists, opts?)` and `proximityRerank(items, query)` are the fusion and rerank functions that `unifiedSearch` combines.
 - `sanitizeQuery(query, mode?)`, `sanitizeTrigramQuery(query, mode?)`, and `STOPWORDS` build FTS5 queries.
@@ -84,7 +84,7 @@ These are the main names exported from `index.ts`, which re-exports every module
 - `defaultDigest` is a `SessionDigest` placeholder that calls no model.
 
 **Shared helpers**
-- `capBytes(str, maxBytes)`, `truncateJSON(value, maxBytes)`, `charSafePrefix(str, maxChars)`, and `escapeXML(str)` truncate and escape strings. This package and the host's rendering code use them.
+- `capBytes(str, maxBytes)` and `charSafePrefix(str, maxChars)` truncate strings. This package and the host's rendering code use them.
 
 **Rendering**
 - `renderSearchResult(rows)` and `renderImportResult(summary)` build the `@spider/ui` panels for the two actions that this package renders itself.

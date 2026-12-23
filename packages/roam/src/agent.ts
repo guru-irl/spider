@@ -1,4 +1,5 @@
 import { checkPrefixReady, HistoryRequired, proofFrameBytes, receiveProof, sealedThrough } from "./ledger-upgrade-sync";
+import { receiveUnplannedJoin } from "./unplanned-receive";
 import { SCHEMA_VERSION, openDbReadOnly } from "@spider/db-core";
 import { BULK_REJECTED_CAUSE, causeCode } from "./cause-codes";
 import { InvalidBulkPayload } from "@spider/db-core/roam/bulk-codec";
@@ -617,6 +618,9 @@ async function dispatchAgentOperation(operation: Operation, ports: AgentPorts): 
     if (["session-start", "session-stop", "session-resume"].includes(operation.kind)) {
       const { handleSessionOperation } = await import("./participant-runtime");
       return await handleSessionOperation(operation, ports);
+    }
+    if (operation.kind === "join-unplanned") {
+      return outcome(0, "complete", id, receiveUnplannedJoin(ports.openStore("global").db, ports.config, operation));
     }
     if (operation.kind === "ledger-proof") {
       if (proofFrameBytes(operation) > ports.config.limits.replyBytes) return outcome(2, "Invalid agent operation", id);

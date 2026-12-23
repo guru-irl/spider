@@ -78,7 +78,8 @@ export function ledgerSeedPage(db: Db, owner: LedgerSeedOwner, limit: number, ma
   rows: LedgerSeedCandidate[]; complete: boolean;
 } {
   checkOwner(db, owner);
-  if (!Number.isSafeInteger(limit) || limit < 1 || !Number.isSafeInteger(maxRows) || maxRows < 1 || maxRows > PAGE_ROWS) throw new Error("Invalid Ledger seed page limit");
+  if (!Number.isSafeInteger(limit) || limit < 1) throw new Error("Invalid Ledger seed byte limit");
+  if (!Number.isSafeInteger(maxRows) || maxRows < 1 || maxRows > PAGE_ROWS) throw new Error("Invalid Ledger seed page limit");
   const target = Math.min(limit, HARD_BATCH_BYTES);
   const rows: LedgerSeedCandidate[] = [];
   let bytes = 0;

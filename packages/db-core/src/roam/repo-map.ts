@@ -24,7 +24,7 @@ import { readRoamMachineRole } from "./machine-role";
 import { associateFolder, isPrivateStorePath, linkVerifiedStore, matchesSavedInodeAtSamePath, openLinkedStore, readStoreLink, verifyAssociatedFolder, verifyStoreLink, withStoreLinkFence, type StoreLink } from "./store-links";
 import { enforcePrivateSqliteMode, reserveSqliteFile } from "./sqlite-file";
 import { canonicalScopedJson, scopedFileIdentity } from "./scoped-prefix";
-import { assertPlannedStore, assertStartupUpgradeSafe, assertStoreMayCreate, bindNewPrivateStore, readUpgrade } from "./upgrade-state";
+import { assertPlannedStore, assertStartupUpgradeSafe, assertStoreMayCreate, bindNewPrivateStore, readPendingUnplannedStore, readUpgrade, type PrivateUnplannedJoin } from "./upgrade-state";
 import type { Home, MachineId, Scope, StoreKey } from "./types";
 
 interface Intent { kind: string; identity: string; target_path: string; store_key: StoreKey; command_json: string | null; attempt_id?: string }
@@ -478,7 +478,7 @@ function privateStoreDirectory(catalog: Db): string {
   return directory;
 }
 
-export function ensurePrivateStoreLink(catalog: Db, key: StoreKey, machineId: MachineId): StoreLink {
+export function ensurePrivateStoreLink(catalog: Db, key: StoreKey, machineId: MachineId, unplanned?: PrivateUnplannedJoin): StoreLink {
   const scope = storeScope(key);
   if (scope === "global" || catalogMachineId(catalog) !== machineId) throw new Error("Invalid private store identity");
   return withStoreLinkFence(catalog, () => {
@@ -490,7 +490,8 @@ export function ensurePrivateStoreLink(catalog: Db, key: StoreKey, machineId: Ma
     }
     const file = replicaPath(catalog, key);
     checkLegacyLocator(catalog, key, file);
-    if (!exists(file)) assertStoreMayCreate(catalog, key);
+    if (unplanned) assertStoreMayCreate(catalog, key, { hubSaysUnplanned: true, ...(exists(file) && { resume: unplanned }) });
+    else if (!exists(file)) assertStoreMayCreate(catalog, key);
     const directory = privateStoreDirectory(catalog);
     if (!exists(file)) {
       const temp = join(directory, `.store-${randomUUID()}.db`);
@@ -501,7 +502,16 @@ export function ensurePrivateStoreLink(catalog: Db, key: StoreKey, machineId: Ma
           migrate(store, scope, { machineId, globalRoot: dirname(catalog.raw.name) });
           // Commit the creation identity on the inode before either name
           // can be observed at the public path. The catalog fence owns it.
-          writeLocal(store, "private-publication", key, scopedFileIdentity(temp));
+          store.raw.transaction(() => {
+            writeLocal(store, "private-publication", key, scopedFileIdentity(temp));
+            if (unplanned) {
+              assignStoreKey(store, key);
+              store.prepare("INSERT INTO roam_cursors(peer_machine,peer_stream,last_seq) VALUES (?,?,?)")
+                .run(unplanned.join.sourceMachine, unplanned.join.stream, unplanned.join.through);
+              store.exec("UPDATE roam_meta SET capture_enabled=1");
+              writeLocal(store, "unplanned-join", key, unplanned);
+            }
+          }).immediate();
           if (Number(store.pragma("wal_checkpoint(TRUNCATE)")) !== 0) throw new Error("Could not checkpoint private store");
         } finally { store.close(); }
         syncStorePath(temp);
@@ -511,11 +521,13 @@ export function ensurePrivateStoreLink(catalog: Db, key: StoreKey, machineId: Ma
     }
     const checked = openDb(file, { fileMustExist: true, maxCoreSchemaVersion: SCHEMA_VERSION });
     try {
+      if (unplanned && !isDeepStrictEqual(readPendingUnplannedStore(checked, key), unplanned)) throw new Error("Unproved pending receiver");
       const previous = readLocal<ReturnType<typeof scopedFileIdentity>>(checked, "private-publication", key);
       if (previous) {
-        assertStoreMayCreate(catalog, key);
+        assertStoreMayCreate(catalog, key, unplanned ? { hubSaysUnplanned: true, resume: unplanned } : undefined);
         const proof = readUpgrade(checked), stat = lstatSync(file);
-        if (proof.kind !== "fresh" || proof.machine !== machineId || proof.scope !== scope || proof.instance !== previous.instance ||
+        if (proof.kind !== "fresh" || proof.machine !== machineId || proof.scope !== scope ||
+            (proof.instance !== previous.instance && !(unplanned && proof.instance === scopedFileIdentity(file).instance)) ||
             !stat.isFile() || realpathSync(file) !== file) throw new Error("Invalid pending private publication");
         // A crash immediately after linkSync can leave both names. Only
         // finish the unlink of this exact temporary inode in this directory.
@@ -524,8 +536,8 @@ export function ensurePrivateStoreLink(catalog: Db, key: StoreKey, machineId: Ma
           unlinkSync(previous.path);
         }
         checked.raw.transaction(() => {
-          bindNewPrivateStore(checked, previous);
-          writeLocal(checked, "private-publication", key, undefined);
+          if (proof.instance === previous.instance) bindNewPrivateStore(checked, previous);
+          if (!unplanned) writeLocal(checked, "private-publication", key, undefined);
         }).immediate();
       }
       previous ? assertStartupUpgradeSafe(checked, SCHEMA_VERSION, machineId, scope) : assertPlannedStore(catalog, key, checked);

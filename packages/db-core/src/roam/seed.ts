@@ -138,7 +138,7 @@ export function seedSession(db: Db, sessionId: string, epoch: number, key: Store
     const page = () => db.raw.transaction(() => {
       const problem = checkLayout(db, "worktree");
       if (problem) return { error: problem } as const;
-      if (isUnprovedSeed(db, key, sessionId) !== unproved) throw new Error("Seed authority changed");
+      if (unproved && !isUnprovedSeed(db, key, sessionId)) throw new Error("Seed authority changed");
       if (unproved) assertUnprovedSeed(db, global!, sessionId, epoch);
       const project = nativeSeedProject(db);
       if (project && nested) throw new Error("Native enrollment requires its own commit");
@@ -161,7 +161,9 @@ export function seedSession(db: Db, sessionId: string, epoch: number, key: Store
         for (const row of seedCandidates(db, entity, sessionId, recentSince)) {
           if (!started && (bytes + row.bytes > (unproved ? SEED_PAGE_BYTES : HARD_BATCH_BYTES) ||
               unproved && candidates.length >= SEED_PAGE_ROWS)) throw new SessionTooBusy();
-          if (row.bytes > (unproved ? SEED_PAGE_BYTES : HARD_BATCH_BYTES)) throw new Error(`Roaming row ${entity}/${row.row_key} exceeds the seed limit`);
+          if (row.bytes > (unproved ? SEED_PAGE_BYTES : HARD_BATCH_BYTES)) {
+            throw new Error(`Roaming row ${entity}/${row.row_key} exceeds the ${unproved ? "seed" : "hard seed"} limit`);
+          }
           if (started && candidates.length && (bytes + row.bytes > target || unproved && candidates.length >= SEED_PAGE_ROWS)) break select;
           candidates.push({ entity, row_key: row.row_key });
           bytes += row.bytes;

@@ -7,6 +7,8 @@ import { ensurePrivateStoreLink } from "@spider/db-core/roam/repo-map";
 import { associateFolder, containsPath, openLinkedStore, readFolderAssociation, readStoreLink, verifyAssociatedFolder, verifyStoreLink,
   type StoreLink } from "@spider/db-core/roam/store-links";
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
+import { isUnprovedSeed, readRelease, readUpgrade } from "@spider/db-core/roam/upgrade-state";
+import { assertSeeded } from "./ledger-gate";
 import type { MachineId, StoreKey } from "@spider/db-core/roam/types";
 import { inspectSession } from "../session-file";
 import { loadHerdrConfig } from "../host-config";
@@ -155,6 +157,13 @@ function saveDecision(options: RelocateAdapterOptions, decision: BoxDecision): v
 export async function selectBoxDestination(hubMachineId: MachineId, request: MoveTargetRequest, options: RelocateAdapterOptions): Promise<PlacementV1> {
   assertBoxHub(hubMachineId, options);
   if (request.sourceMachine !== hubMachineId) throw conflict("A native move to this box must begin on the enrolled hub.");
+  if (request.requireLinks) {
+    for (const key of request.stores) verifyStoreLink(options.globalDb, key);
+    const link = verifyStoreLink(options.globalDb, request.stores[0]);
+    const db = openLinkedStore(options.globalDb, link, openDbReadOnly);
+    try { if (!isUnprovedSeed(db, link.key, request.sessionId)) throw conflict("The receiver cannot prove this session had no upgrade root."); }
+    finally { db.close(); }
+  }
   const observed = await options.homes.read(request.sessionId);
   if (observed && (observed.epoch > request.expectedEpoch || observed.epoch === request.expectedEpoch &&
       (observed.machineId !== request.sourceMachine || observed.state === "moving"))) throw conflict("The box has a newer or different home.");
@@ -217,6 +226,13 @@ export async function selectBoxSource(hubMachineId: MachineId, moveId: RelocateI
     logicalPath: placement.logicalPath, stores: placement.stores };
   const decision = { hubMachineId, request, placement, folder, sourceFile };
   await inspectContextSource(placement, source, options);
+  const link = verifyStoreLink(options.globalDb, placement.stores[0]);
+  const db = openLinkedStore(options.globalDb, link, openDbReadOnly);
+  try { const proof = readUpgrade(db); if (proof.kind !== "fresh" && proof.kind !== "noLegacy" && !readRelease(db, link.key, source.sessionId)) {
+    if (!isUnprovedSeed(db, link.key, source.sessionId)) throw conflict("The source cannot prove this session had no upgrade root.");
+    assertSeeded(db, source.sessionId);
+  } }
+  finally { db.close(); }
   proveBoxDeparture(decision, options);
   saveDecision(options, decision);
   return placement;

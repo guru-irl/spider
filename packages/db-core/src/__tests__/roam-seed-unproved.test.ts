@@ -120,6 +120,21 @@ it("keeps a local legacy row without an epoch and does not seed it twice", () =>
   expect(db.prepare("SELECT count(*) FROM roam_changes WHERE entity='run_events' AND row_key='legacy'").pluck().get()).toBe(1);
 });
 
+it("rechecks the frozen root digest under the unproved seed transaction", () => {
+  const { db, global } = converted();
+  db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES ('new',1,?)").run(HUB);
+  const proof = readUpgrade(db);
+  const transaction = db.raw.transaction.bind(db.raw);
+  const spy = vi.spyOn(db.raw, "transaction").mockImplementationOnce(callback => {
+    db.prepare("UPDATE roam_ledger_upgrade SET proof=? WHERE k='[\"store\"]'")
+      .run(canonicalScopedJson({ ...proof, roots: "0".repeat(64) }));
+    return transaction(callback);
+  });
+  onTestFinished(() => spy.mockRestore());
+  expect(() => seedSession(db, "new", 1, KEY, 65536, global)).toThrow("Seed authority changed");
+  expect(db.prepare("SELECT 1 FROM roam_sessions WHERE session_id='new'").get()).toBeUndefined();
+});
+
 it("resumes an unproved seed after reopening the store", () => {
   const { db, global } = converted();
   db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES ('new',1,?)").run(HUB);

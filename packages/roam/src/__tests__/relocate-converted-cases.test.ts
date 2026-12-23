@@ -8,10 +8,10 @@ import { commitChange } from "@spider/ledger";
 import { replicaPath } from "@spider/db-core/roam/catalog";
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import { ensureStoreLinkSchema } from "@spider/db-core/roam/schema";
-import { associateFolder } from "@spider/db-core/roam/store-links";
+import { associateFolder, linkVerifiedStore } from "@spider/db-core/roam/store-links";
 import { seedSession } from "@spider/db-core/roam/seed";
 import { LEDGER_DESCRIPTORS, LEDGER_ENTITIES, ledgerOwnerSql } from "@spider/db-core/roam/ledger-descriptors";
-import { readPlan, readRelease, readUpgrade } from "@spider/db-core/roam/upgrade-state";
+import { isUnprovedSeed, readPlan, readRelease, readUpgrade } from "@spider/db-core/roam/upgrade-state";
 import { createReplica as legacyReplica } from "../../../db-core/src/__tests__/roam-v14-replica";
 import { HUB, BOX, WORK_KEY, roamingInput } from "../../../db-core/src/__tests__/fixtures/upgrade-plan";
 import { backupStores, collectStores, convertStores } from "../deploy-min-data";
@@ -306,6 +306,7 @@ try {
     [REMOTE, [{ machine: BOX, pid: 83004, cwd: nativeBox.project, epoch: 1, file: nativeBox.transcript }]],
   ]);
   const stops: { id: string; machine: string }[] = [], launches: { id: string; machine: string }[] = [];
+  let onStop: ((id: string) => void) | undefined, onInstall: (() => void) | undefined, onCall: ((kind: string) => void) | undefined;
   const processStart = (pid: number) => pid === process.pid || [...owners.values()].flat().some(owner => owner.pid === pid)
     ? "converted-fixture-process" : null;
   vi.spyOn(processIdentity, "processStartTime").mockImplementation(processStart);
@@ -332,11 +333,13 @@ try {
         const id = operation.args.sessionId as string;
         stops.push({ id, machine });
         owners.set(id, (owners.get(id) ?? []).filter(row => row.machine !== machine));
+        onStop?.(id);
         return { delivered: true };
       },
       async launch({ home, placement }, guard) {
         await guard?.();
         const id = home.sessionId;
+        expect(owners.get(id) ?? []).toEqual([]);
         owners.set(id, [...owners.get(id) ?? [], { machine, pid: 83010 + launches.length, file: placement.file,
           cwd: placement.cwd, epoch: home.epoch }]);
         launches.push({ id, machine });
@@ -356,6 +359,8 @@ try {
       calls.push(peer.machineId);
       const input = JSON.parse(options.stdin!.toString());
       if (argv[3] === "resident-fence") return Buffer.from(JSON.stringify({ ...input, ok: true }));
+      onCall?.(input.kind);
+      if (input.kind === "install") onInstall?.();
       expect(argv).toEqual(["roam", "agent", "--v0"]);
       const target = runtimes.get(peer.machineId);
       if (!target) throw new Error("Unknown fixture machine");
@@ -424,7 +429,9 @@ try {
     owners.set(id, [{ machine: HUB, pid: 83005, cwd: project, file, epoch: 1 }]);
     return { id, project, projectFile, transcript: file };
   }
-  return { f, hub, runtimes, calls, stores, owners, stops, launches, nativeHub, nativeBox, oldTranscript, addOldWork, addSibling, freshFolder };
+  return { f, hub, runtimes, calls, stores, owners, stops, launches, nativeHub, nativeBox, oldTranscript, addOldWork, addSibling, freshFolder,
+    onStop: (hook: (id: string) => void) => { onStop = hook; }, onInstall: (hook: () => void) => { onInstall = hook; },
+    onCall: (hook: (kind: string) => void) => { onCall = hook; } };
 }
 
 type Fixture = Awaited<ReturnType<typeof convertedFixture>>;
@@ -534,7 +541,7 @@ async function runCase(which: Case) {
   expect(f.owners.get(id)?.map(owner => owner.machine)).toEqual([source]);
   const result = await f.hub.services.relocate({ sessionId: id, destinationMachine: destination });
   if (!result.ok) {
-    expect(result).toMatchObject({ ok: false, step: "check", moveId: null, refusal });
+    expect(result).toMatchObject({ ok: false, step: "check", moveId: null, refusal: { code: "home-unavailable" } });
     if (which === "C" || which === "E") expect(result.home).toMatchObject({ sessionId: id, machineId: source, epoch: 1, state: "running" });
     else expect(result.home).toBeNull();
     expect(f.owners.get(id)?.map(owner => owner.machine)).toEqual([source]);
@@ -560,33 +567,45 @@ async function runCase(which: Case) {
   expect.fail("The move now works. Replace the pinned refusal with this round-trip assertion.");
 }
 
-// A known holder is the control for the converted fleet. The sparse startup
-// transfer currently leaves its ordinary cursor behind the commit proof cut.
-it("a converted agent moves to its existing planned holder", async () => {
+it("refuses a planned receiver with a lagging cursor before stopping the source", async () => {
+  const f = await convertedFixture();
+  f.addOldWork();
+  const source = f.hub.options.ledger!.open(WORK_KEY), target = f.runtimes.get(BOX)!.options.ledger!.open(WORK_KEY);
+  let seeded;
+  do { seeded = seedSession(source, OLD, 1, WORK_KEY, 65_536, f.hub.options.globalDb); } while (!seeded.complete && !seeded.retryable);
+  expect(seeded.complete).toBe(true);
+  const stream = source.prepare("SELECT stream_id FROM roam_meta").pluck().get();
+  const through = source.prepare("SELECT max(seq) FROM roam_changes").pluck().get() as number;
+  const cursor = target.prepare("SELECT last_seq FROM roam_cursors WHERE peer_machine=? AND peer_stream=?").pluck().get(HUB, stream) as number;
+  expect(cursor).toBeLessThan(through);
+  const before = await f.hub.homes.read(PARENT);
+  const result = await f.hub.services.relocate({ sessionId: PARENT, destinationMachine: BOX });
+  expect(result).toMatchObject({ ok: false, step: "check", refusal: { code: "home-unavailable" } });
+  expect(await f.hub.homes.read(PARENT)).toEqual(before);
+  expect(f.owners.get(PARENT)?.map(owner => owner.machine)).toEqual([HUB]);
+  expect(f.stops).toEqual([]); expect(f.launches).toEqual([]);
+}, 60_000);
+
+// The real hello advertises sparse startup rows. The last source write at Stop
+// leaves the receiver's full-sync cursor behind unless the move catches it up.
+it("a converted agent moves to a lagging planned holder and straight back", async () => {
   const f = await convertedFixture();
   const source = f.hub.options.ledger!.open(WORK_KEY), target = f.runtimes.get(BOX)!.options.ledger!.open(WORK_KEY);
   const expected = sessionData(source.raw.name, PARENT), sourceHeld = held(source.raw.name), targetHeld = held(target.raw.name);
   const result = await f.hub.services.relocate({ sessionId: PARENT, destinationMachine: BOX });
-  if (!result.ok) {
-    expect(result).toMatchObject({ ok: false, step: "commit-home", home: { sessionId: PARENT, machineId: HUB,
-      state: "moving", destination: BOX }, refusal });
-    const stream = source.prepare("SELECT stream_id FROM roam_meta").pluck().get();
-    const through = source.prepare("SELECT max(seq) FROM roam_changes").pluck().get() as number;
-    const cursor = target.prepare("SELECT last_seq FROM roam_cursors WHERE peer_machine=? AND peer_stream=?").pluck().get(HUB, stream) as number;
-    expect(cursor).toBeLessThan(through);
-    expect(f.owners.get(PARENT)).toEqual([]);
-    expect(f.stops).toEqual([{ id: PARENT, machine: HUB }]); expect(f.launches).toEqual([]);
-    expect(f.calls.every(machine => machine === BOX)).toBe(true);
-    expect(sessionData(target.raw.name, PARENT)).toEqual(expected);
-    expect(held(source.raw.name)).toEqual(sourceHeld); expect(held(target.raw.name)).toEqual(targetHeld);
-    return;
-  }
-  if (!("placement" in result.value)) throw new Error("The running agent was not relocated");
+  expect(result, JSON.stringify(result)).toMatchObject({ ok: true, value: { home: { machineId: BOX, state: "running" } } });
+  if (!result.ok || !("placement" in result.value)) throw new Error("The running agent was not relocated");
   expect(f.owners.get(PARENT)?.map(owner => owner.machine)).toEqual([BOX]);
   expect(readFileSync(result.value.placement.file, "utf8")).toContain(body);
   expect(sessionData(target.raw.name, PARENT)).toEqual(expected);
+  // The fake transport shares process.env across machines; real peers do not.
+  process.env.HOME = join(f.f.root, HUB);
+  const returned = await f.hub.services.relocate({ sessionId: PARENT, destinationMachine: HUB });
+  expect(returned, JSON.stringify(returned)).toMatchObject({ ok: true, value: { home: { machineId: HUB, state: "running" } } });
+  expect(f.owners.get(PARENT)?.map(owner => owner.machine)).toEqual([HUB]);
+  expect(sessionData(source.raw.name, PARENT)).toEqual(expected);
+  expect(held(source.raw.name)).toEqual(sourceHeld); expect(held(target.raw.name)).toEqual(targetHeld);
   expect(f.calls.every(machine => machine === BOX)).toBe(true);
-  expect.fail("The planned move now works. Replace the pinned refusal with this acceptance assertion.");
 }, 90_000);
 
 it("A: moves an unplanned hub folder to a box and back", () => runCase("A"), 60_000);
@@ -601,12 +620,14 @@ it("F: a second agent can use a native store after its first agent", async () =>
   const db = openDb(f.nativeHub.projectFile, { fileMustExist: true });
   try {
     let first;
-    do { first = seedSession(db, LOCAL, 1, NATIVE_KEY, 65_536); } while (!first.complete && !first.retryable);
+    do { first = seedSession(db, LOCAL, 1, NATIVE_KEY, 65_536, f.hub.options.globalDb); } while (!first.complete && !first.retryable);
     expect(first.complete).toBe(true);
     expect(db.prepare("SELECT store_key FROM roam_meta").pluck().get()).toBe(NATIVE_KEY);
-    const before = databaseRows(db.raw.name), heldBefore = held(db.raw.name), text = readFileSync(transcript, "utf8");
-    expect(() => seedSession(db, SIBLING, 1, NATIVE_KEY, 65_536)).toThrow("Missing root proof");
-    expect(databaseRows(db.raw.name)).toEqual(before);
+    const before = sessionData(db.raw.name, SIBLING), heldBefore = held(db.raw.name), text = readFileSync(transcript, "utf8");
+    let second;
+    do { second = seedSession(db, SIBLING, 1, NATIVE_KEY, 65_536, f.hub.options.globalDb); } while (!second.complete && !second.retryable);
+    expect(second.complete).toBe(true);
+    expect(sessionData(db.raw.name, SIBLING)).toEqual(before);
     expect(held(db.raw.name)).toEqual(heldBefore);
     expect(readFileSync(transcript, "utf8")).toBe(text);
     expect(f.owners.get(SIBLING)?.map(owner => owner.machine)).toEqual([HUB]);
@@ -640,6 +661,260 @@ it.fails("F: moves a second agent after the first left the same folder", async (
   expect(f.calls.every(machine => machine === BOX)).toBe(true);
 }, 90_000);
 
+it("refuses a converted session when its saved upgrade release is lost", async () => {
+  const f = await convertedFixture();
+  const db = f.hub.options.globalDb;
+  expect(readRelease(db, WORK_KEY, PARENT)).toBeDefined();
+  db.prepare("DELETE FROM roam_ledger_upgrade WHERE k=?").run(JSON.stringify(["release", WORK_KEY, PARENT]));
+  const before = await f.hub.homes.read(PARENT);
+  process.env.HOME = join(f.f.root, HUB); process.env.PI_CODING_AGENT_DIR = f.f.root;
+  const result = await f.hub.services.relocate({ sessionId: PARENT, destinationMachine: BOX });
+  expect(result).toMatchObject({ ok: false, step: "check" });
+  expect(await f.hub.homes.read(PARENT)).toEqual(before);
+  expect(f.owners.get(PARENT)?.map(owner => owner.machine)).toEqual([HUB]);
+  expect(f.stops).toEqual([]); expect(f.launches).toEqual([]);
+}, 90_000);
+
+it.each(["session", "link"] as const)("refuses a frozen root when its old %s and release are missing", async missing => {
+  const f = await convertedFixture();
+  const native = openDb(f.nativeHub.projectFile, { fileMustExist: true });
+  try {
+    let seeded;
+    do { seeded = seedSession(native, LOCAL, 1, NATIVE_KEY, 65_536, f.hub.options.globalDb); } while (!seeded.complete && !seeded.retryable);
+    expect(seeded.complete).toBe(true);
+    native.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES (?,1,?)").run(PARENT, HUB);
+    do { seeded = seedSession(native, PARENT, 1, NATIVE_KEY, 65_536, f.hub.options.globalDb); } while (!seeded.complete && !seeded.retryable);
+    expect(seeded.complete).toBe(true);
+    const streamId = native.prepare("SELECT stream_id FROM roam_meta").pluck().get() as string, stat = lstatSync(native.raw.name, { bigint: true });
+    linkVerifiedStore(f.hub.options.globalDb, { key: NATIVE_KEY, file: native.raw.name, storage: "native", machineId: HUB,
+      streamId, dev: String(stat.dev), ino: String(stat.ino) });
+  } finally { native.close(); }
+  const original = f.hub.options.ledger!.open(WORK_KEY), global = f.hub.options.globalDb;
+  if (missing === "session") {
+    original.pragma("foreign_keys=OFF"); original.exec("UPDATE roam_meta SET importing=1");
+    original.prepare("DELETE FROM sessions WHERE id=?").run(PARENT);
+    original.exec("UPDATE roam_meta SET importing=0"); original.pragma("foreign_keys=ON");
+  } else {
+    global.prepare("DELETE FROM roam_folder_associations WHERE worktree_key=?").run(WORK_KEY);
+    global.prepare("DELETE FROM roam_store_links WHERE store_key=?").run(WORK_KEY);
+  }
+  global.exec("UPDATE roam_meta SET capture_enabled=0");
+  global.prepare("DELETE FROM session_homes WHERE session_id=?").run(PARENT);
+  global.prepare("DELETE FROM roam_changes WHERE entity='session_homes' AND row_key=?").run(PARENT);
+  global.prepare("DELETE FROM roam_versions WHERE entity='session_homes' AND row_key=?").run(PARENT);
+  global.prepare("DELETE FROM roam_ledger_upgrade WHERE k=?").run(JSON.stringify(["release", WORK_KEY, PARENT]));
+  global.exec("UPDATE roam_meta SET capture_enabled=1");
+  expect(await f.hub.adapters.ports.verifyLedger({ sessionId: PARENT, destinationMachine: BOX }, null, "enter")).toMatchObject({ ok: false });
+  expect(f.stops).toEqual([]); expect(f.launches).toEqual([]);
+}, 90_000);
+
+it("refuses an unreleased native session that is in the frozen roots", async () => {
+  const f = await convertedFixture();
+  const db = openDb(f.nativeHub.projectFile, { fileMustExist: true });
+  try {
+    let seeded;
+    do { seeded = seedSession(db, LOCAL, 1, NATIVE_KEY, 65_536, f.hub.options.globalDb); } while (!seeded.complete && !seeded.retryable);
+    expect(seeded.complete).toBe(true);
+    const streamId = db.prepare("SELECT stream_id FROM roam_meta").pluck().get() as string;
+    const stat = lstatSync(db.raw.name, { bigint: true });
+    linkVerifiedStore(f.hub.options.globalDb, { key: NATIVE_KEY, file: db.raw.name, storage: "native", machineId: HUB,
+      streamId, dev: String(stat.dev), ino: String(stat.ino) });
+    expect(readRelease(f.hub.options.globalDb, NATIVE_KEY, LOCAL)).toBeUndefined();
+    expect(await f.hub.adapters.ports.verifyLedger({ sessionId: LOCAL, destinationMachine: BOX }, null, "enter")).toMatchObject({ ok: false });
+    expect(f.owners.get(LOCAL)?.map(owner => owner.machine)).toEqual([HUB]);
+    expect(f.stops).toEqual([]);
+  } finally { db.close(); }
+}, 90_000);
+
+it("moves a seeded agent that has no upgrade release", async () => {
+  const f = await convertedFixture();
+  f.addOldWork();
+  const source = f.hub.options.ledger!.open(WORK_KEY);
+  let seeded;
+  do { seeded = seedSession(source, OLD, 1, WORK_KEY, 65_536, f.hub.options.globalDb); } while (!seeded.complete && !seeded.retryable);
+  expect(seeded.complete).toBe(true);
+  expect((await f.hub.sync.sync(BOX)).filter(row => row.code !== 0)).toEqual([]);
+  expect(readRelease(f.hub.options.globalDb, WORK_KEY, OLD)).toBeUndefined();
+  expect(isUnprovedSeed(source, WORK_KEY, OLD)).toBe(true);
+  expect(isUnprovedSeed(f.runtimes.get(BOX)!.options.ledger!.open(WORK_KEY), WORK_KEY, OLD)).toBe(true);
+  const expected = sessionData(source.raw.name, OLD);
+  process.env.HOME = join(f.f.root, HUB);
+  process.env.PI_CODING_AGENT_DIR = f.f.root;
+  const result = await f.hub.services.relocate({ sessionId: OLD, destinationMachine: BOX });
+  expect(result, JSON.stringify(result)).toMatchObject({ ok: true, value: { home: { machineId: BOX, state: "running" } } });
+  expect(f.owners.get(OLD)?.map(owner => owner.machine)).toEqual([BOX]);
+  const target = f.runtimes.get(BOX)!.options.ledger!.open(WORK_KEY);
+  expect(sessionData(target.raw.name, OLD)).toEqual(expected);
+  process.env.HOME = join(f.f.root, HUB);
+  const returned = await f.hub.services.relocate({ sessionId: OLD, destinationMachine: HUB });
+  expect(returned, JSON.stringify(returned)).toMatchObject({ ok: true, value: { home: { machineId: HUB, state: "running" } } });
+  expect(f.owners.get(OLD)?.map(owner => owner.machine)).toEqual([HUB]);
+  expect(sessionData(source.raw.name, OLD)).toEqual(expected);
+  const running = await f.hub.homes.read(OLD);
+  if (!running || running.state !== "running") throw new Error("Returned home is not running");
+  const stopped = await f.hub.homes.compareAndSwap(running, { ...running, epoch: running.epoch + 1, state: "stopped" });
+  expect(stopped).toMatchObject({ kind: "applied", home: { machineId: HUB, state: "stopped" } });
+}, 90_000);
+
+it.each(["seed", "source link", "source root proof", "destination link", "destination root proof", "prior home", "prior move", "destination"] as const)("refuses %s before stopping an unreleased agent", async fault => {
+  const f = await convertedFixture();
+  f.addOldWork();
+  const source = f.hub.options.ledger!.open(WORK_KEY);
+  let seeded;
+  do { seeded = seedSession(source, OLD, 1, WORK_KEY, 65_536, f.hub.options.globalDb); } while (!seeded.complete && !seeded.retryable);
+  expect(seeded.complete).toBe(true);
+  expect((await f.hub.sync.sync(BOX)).filter(row => row.code !== 0)).toEqual([]);
+  if (fault === "seed") source.prepare("UPDATE roam_seed_progress SET complete=0 WHERE session_id=? AND entity='run_events'").run(OLD);
+  if (fault === "source root proof") source.prepare("UPDATE roam_ledger_upgrade SET proof=json_set(proof,'$.roots',?) WHERE k='[\"store\"]'").run("0".repeat(64));
+  if (fault === "prior home") {
+    f.hub.options.globalDb.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,updated_at,state) VALUES (?,?,1,1,'running')").run(OLD, HUB);
+    f.hub.options.globalDb.prepare("UPDATE roam_changes SET schema_version=14 WHERE entity='session_homes' AND row_key=?").run(OLD);
+  }
+  if (fault === "prior move") f.hub.options.globalDb.prepare("INSERT INTO roam_home_actions(move_id,session_id,expected_epoch,args_digest) VALUES ('old',?,1,'digest')").run(OLD);
+  if (fault === "destination root proof") f.runtimes.get(BOX)!.options.ledger!.open(WORK_KEY).prepare(
+    "UPDATE roam_ledger_upgrade SET proof=json_set(proof,'$.roots',?) WHERE k='[\"store\"]'").run("0".repeat(64));
+  if (fault === "source link" || fault === "destination link") {
+    const db = fault === "source link" ? f.hub.options.globalDb : f.runtimes.get(BOX)!.options.globalDb;
+    db.prepare("DELETE FROM roam_folder_associations WHERE worktree_key=?").run(WORK_KEY);
+    db.prepare("DELETE FROM roam_store_links WHERE store_key=?").run(WORK_KEY);
+  }
+  process.env.HOME = join(f.f.root, HUB); process.env.PI_CODING_AGENT_DIR = f.f.root;
+  const before = await f.hub.homes.read(OLD);
+  const result = await f.hub.services.relocate({ sessionId: OLD, destinationMachine: fault === "destination" ? "44444444-4444-4444-8444-444444444444" : BOX });
+  expect(result).toMatchObject({ ok: false, step: "check" });
+  expect(await f.hub.homes.read(OLD)).toEqual(before);
+  expect(f.owners.get(OLD)?.map(owner => owner.machine)).toEqual([HUB]);
+  expect(f.stops).toEqual([]); expect(f.launches).toEqual([]);
+}, 90_000);
+
+it("does not compare a sibling's writes with the moving agent", async () => {
+  const f = await convertedFixture();
+  f.addOldWork();
+  const source = f.hub.options.ledger!.open(WORK_KEY);
+  let seeded;
+  do { seeded = seedSession(source, OLD, 1, WORK_KEY, 65_536, f.hub.options.globalDb); } while (!seeded.complete && !seeded.retryable);
+  expect(seeded.complete).toBe(true);
+  expect((await f.hub.sync.sync(BOX)).filter(row => row.code !== 0)).toEqual([]);
+  f.onStop(id => {
+    if (id === OLD) commitChange(source, { project: WORK_KEY, sessionId: PARENT }, { op: "add", operationId: "sibling-during-move",
+      goal: "Sibling writes while moving", doneWhen: "Recorded", next: "Check" });
+  });
+  process.env.HOME = join(f.f.root, HUB); process.env.PI_CODING_AGENT_DIR = f.f.root;
+  const result = await f.hub.services.relocate({ sessionId: OLD, destinationMachine: BOX });
+  expect(result, JSON.stringify(result)).toMatchObject({ ok: true, value: { home: { machineId: BOX, state: "running" } } });
+  expect(f.owners.get(OLD)?.map(owner => owner.machine)).toEqual([BOX]);
+  expect(f.owners.get(PARENT)?.map(owner => owner.machine)).toEqual([HUB]);
+  expect(source.prepare("SELECT 1 FROM ledger_work WHERE session_id=? AND goal=?").get(PARENT, "Sibling writes while moving")).toBeDefined();
+}, 90_000);
+
+it.each(["sessions", "runs", "run_events", "ledger_owners", "ledger_work", "ledger_steps", "ledger_events", "ledger_references", "ledger_operations"] as const)("refuses a receiver missing %s without launching it", async kind => {
+  const f = await convertedFixture();
+  f.addOldWork();
+  const source = f.hub.options.ledger!.open(WORK_KEY), target = f.runtimes.get(BOX)!.options.ledger!.open(WORK_KEY);
+  source.prepare("INSERT INTO runs(id,session_id,agent,status,origin_machine) VALUES ('old-run',?,'worker','done',?)").run(OLD, HUB);
+  source.prepare("INSERT INTO run_events(uuid,run_id,session_id,ts,type) VALUES ('old-event','old-run',?,1,'finished')").run(OLD);
+  let seeded;
+  do { seeded = seedSession(source, OLD, 1, WORK_KEY, 65_536, f.hub.options.globalDb); } while (!seeded.complete && !seeded.retryable);
+  expect(seeded.complete).toBe(true);
+  expect((await f.hub.sync.sync(BOX)).filter(row => row.code !== 0)).toEqual([]);
+  let damaged = false;
+  f.onInstall(() => {
+    if (damaged) return;
+    target.pragma("foreign_keys=OFF");
+    try {
+      target.raw.transaction(() => {
+        target.exec("UPDATE roam_meta SET importing=1");
+        const ledger = kind.startsWith("ledger_");
+        const descriptor = ledger ? LEDGER_DESCRIPTORS[kind as typeof LEDGER_ENTITIES[number]] : null;
+        const predicate = kind === "sessions" ? "id='never-moved'" : kind === "runs" ? "id='old-run'" :
+          kind === "run_events" ? "uuid='old-event'" : `${descriptor!.key} IN (SELECT source.${descriptor!.key} FROM ${kind} source WHERE ${ledgerOwnerSql(descriptor!.owner, "source", "session_id")}=? LIMIT 1)`;
+        expect(target.prepare(`DELETE FROM ${kind} WHERE ${predicate}`).run(...(ledger ? [OLD] : [])).changes).toBe(1);
+        target.exec("UPDATE roam_meta SET importing=0");
+      }).immediate();
+    } finally { target.pragma("foreign_keys=ON"); }
+    damaged = true;
+  });
+  process.env.HOME = join(f.f.root, HUB); process.env.PI_CODING_AGENT_DIR = f.f.root;
+  const result = await f.hub.services.relocate({ sessionId: OLD, destinationMachine: BOX });
+  expect(damaged).toBe(true);
+  expect(result).toMatchObject({ ok: false, refusal: { message: expect.stringContaining(kind) } });
+  expect(await f.hub.homes.read(OLD)).toMatchObject({ machineId: HUB, state: "running" });
+  expect(f.launches.filter(item => item.id === OLD && item.machine === BOX)).toEqual([]);
+  expect(f.owners.get(OLD)?.map(owner => owner.machine)).toEqual([HUB]);
+  expect(f.launches.filter(item => item.id === OLD && item.machine === HUB)).toHaveLength(1);
+}, 90_000);
+
+it.each(["stop-source", "pull-source", "push-destination", "install-destination", "commit-home"] as const)(
+  "recovers the source after %s refuses", async fault => {
+    const f = await convertedFixture();
+    f.addOldWork();
+    const source = f.hub.options.ledger!.open(WORK_KEY);
+    let seeded;
+    do { seeded = seedSession(source, OLD, 1, WORK_KEY, 65_536, f.hub.options.globalDb); } while (!seeded.complete && !seeded.retryable);
+    expect(seeded.complete).toBe(true);
+    expect((await f.hub.sync.sync(BOX)).filter(row => row.code !== 0)).toEqual([]);
+    let fired = false;
+    const hidden = `${f.oldTranscript}.hidden`;
+    f.onStop(id => {
+      if (id !== OLD || fired) return;
+      if (fault === "stop-source") { fired = true; throw new Error("fixture stop reply lost"); }
+      if (fault === "pull-source") { fired = true; renameSync(f.oldTranscript, hidden); }
+    });
+    f.onCall(kind => {
+      if (!fired && (fault === "push-destination" && kind === "stage-transcript" || fault === "install-destination" && kind === "install")) {
+        fired = true; throw new Error("fixture peer refused");
+      }
+    });
+    const cas = f.hub.homes.compareAndSwap.bind(f.hub.homes);
+    vi.spyOn(f.hub.homes, "compareAndSwap").mockImplementation(async (expected, next, ...rest) => {
+      if (!fired && fault === "commit-home" && next.state === "running" && next.machineId === BOX) {
+        fired = true; throw new Error("fixture CAS unavailable");
+      }
+      return cas(expected, next, ...rest);
+    });
+    process.env.HOME = join(f.f.root, HUB); process.env.PI_CODING_AGENT_DIR = f.f.root;
+    const result = await f.hub.services.relocate({ sessionId: OLD, destinationMachine: BOX });
+    expect(fired).toBe(true);
+    if (fault === "pull-source") {
+      expect(result).toMatchObject({ ok: false, step: fault, home: { machineId: HUB, state: "moving" },
+        refusal: { nextStep: expect.stringContaining("finish restoring the source") } });
+      expect(f.owners.get(OLD) ?? []).toEqual([]);
+      renameSync(hidden, f.oldTranscript);
+      process.env.HOME = join(f.f.root, HUB); process.env.PI_CODING_AGENT_DIR = f.f.root;
+      const undo = await f.hub.services.relocate({ sessionId: OLD, destinationMachine: HUB });
+      expect(undo, JSON.stringify(undo)).toMatchObject({ ok: true, value: { disposition: "undone" } });
+    } else expect(result).toMatchObject({ ok: false, step: fault, home: { machineId: HUB, state: "running" } });
+    expect(f.owners.get(OLD)?.map(owner => owner.machine)).toEqual([HUB]);
+    expect(f.launches.filter(item => item.id === OLD && item.machine === HUB)).toHaveLength(1);
+  }, 90_000);
+
+it("recovers a lost reply after home commit without launching two copies", async () => {
+  const f = await convertedFixture();
+  f.addOldWork();
+  const source = f.hub.options.ledger!.open(WORK_KEY);
+  let seeded;
+  do { seeded = seedSession(source, OLD, 1, WORK_KEY, 65_536, f.hub.options.globalDb); } while (!seeded.complete && !seeded.retryable);
+  expect(seeded.complete).toBe(true);
+  expect((await f.hub.sync.sync(BOX)).filter(row => row.code !== 0)).toEqual([]);
+  const cas = f.hub.homes.compareAndSwap.bind(f.hub.homes);
+  let fired = false;
+  vi.spyOn(f.hub.homes, "compareAndSwap").mockImplementation(async (expected, next, ...rest) => {
+    const result = await cas(expected, next, ...rest);
+    if (!fired && next.state === "running" && next.machineId === BOX) { fired = true; throw new Error("fixture reply lost"); }
+    return result;
+  });
+  process.env.HOME = join(f.f.root, HUB); process.env.PI_CODING_AGENT_DIR = f.f.root;
+  const first = await f.hub.services.relocate({ sessionId: OLD, destinationMachine: BOX });
+  expect(fired).toBe(true);
+  expect(first).toMatchObject({ ok: false, step: "commit-home", home: { machineId: BOX, state: "running" } });
+  expect(f.owners.get(OLD) ?? []).toEqual([]);
+  process.env.HOME = join(f.f.root, HUB); process.env.PI_CODING_AGENT_DIR = f.f.root;
+  const retry = await f.hub.services.relocate({ sessionId: OLD, destinationMachine: BOX });
+  expect(retry, JSON.stringify(retry)).toMatchObject({ ok: true, value: { home: { machineId: BOX, state: "running" } } });
+  expect(f.owners.get(OLD)?.map(owner => owner.machine)).toEqual([BOX]);
+  expect(f.launches.filter(item => item.id === OLD)).toHaveLength(1);
+}, 90_000);
+
 it("G: syncs a seeded never-moved owner over an existing planned pair", async () => {
   const f = await convertedFixture();
   f.addOldWork();
@@ -647,7 +922,7 @@ it("G: syncs a seeded never-moved owner over an existing planned pair", async ()
   const source = openDb(sourceFile, { fileMustExist: true });
   try {
     let seeded;
-    do { seeded = seedSession(source, OLD, 1, WORK_KEY, 65_536); } while (!seeded.complete && !seeded.retryable);
+    do { seeded = seedSession(source, OLD, 1, WORK_KEY, 65_536, f.hub.options.globalDb); } while (!seeded.complete && !seeded.retryable);
     expect(seeded.complete).toBe(true);
   } finally { source.close(); }
   const target = f.runtimes.get(BOX)!.options.ledger!.open(WORK_KEY);

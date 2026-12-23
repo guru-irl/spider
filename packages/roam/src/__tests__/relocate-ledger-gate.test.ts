@@ -505,6 +505,14 @@ it("keeps a local stop available and links its exact home history", async () => 
   expect(readRelease(f.db, f.key, sessionId)).toEqual({ ...f.release, tip: { count: 2, sha256: expect.any(String) } });
 });
 
+it("does not advance an existing released home after its release record is lost", async () => {
+  const f = admitted();
+  const homes = createHomeStore({ db: f.db, hubMachineId: hub, localMachineId: hub });
+  remove(f.db, "release", f.key, sessionId);
+  await expect(homes.compareAndSwap(f.home, { ...f.home, epoch: 2, state: "stopped" })).rejects.toThrow();
+  expect(await homes.read(sessionId)).toEqual(f.home);
+});
+
 it("requires the new home to accept the advanced tip before activation, then permits the next move", async () => {
   const f = admitted();
   const { db, home, gate, move, access } = f;

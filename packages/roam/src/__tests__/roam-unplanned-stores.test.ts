@@ -145,7 +145,6 @@ it('keeps the existing proof checks for a planned pair on the hub and box', () =
     expect(() => upgrade.assertStoreMayCreate(box, REPO, { hubSaysUnplanned: true })).toThrow();
     local.prepare('UPDATE roam_meta SET stream_id=?').run(OTHER);
     expect(() => upgrade.assertPlannedStore(hub, REPO, local)).toThrow();
-    expect(() => upgrade.assertPlannedStore(hub, REPO, local, { hubSaysUnplanned: true })).toThrow();
   } finally { boxRepo.close(); box.close(); local.close(); hub.close(); }
 });
 
@@ -160,13 +159,43 @@ it('only opens a new linked box store when the hub has authorized that pair', ()
       assignStoreKey(local, REPO);
       const meta = local.prepare('SELECT stream_id FROM roam_meta WHERE id=1').get() as { stream_id: string };
       const stat = statSync(file, { bigint: true });
-      linkVerifiedStore(box, { key: REPO, file, storage: 'private', machineId: OTHER,
-        streamId: meta.stream_id, dev: String(stat.dev), ino: String(stat.ino) });
+      const permission = { hub: HUB, instance: upgrade.readUpgrade(local).instance, stream: meta.stream_id, file };
+      const save = (values = permission, key: StoreKey = REPO) => box.raw.transaction(() => upgrade.recordHubUnplanned(box, key, values)).immediate();
+      expect(() => upgrade.recordHubUnplanned(box, REPO, permission)).toThrow(/transaction/);
+      expect(() => save({ ...permission, hub: BOX })).toThrow();
+      expect(() => save(permission, 'global')).toThrow();
+      writeLocal(box, 'mapping-intent', 'pending', { store_key: REPO });
+      expect(() => save()).toThrow();
+      writeLocal(box, 'mapping-intent', 'pending', undefined);
+      const frozen = canonicalScopedJson(['root', REPO, 'pinned']);
+      box.prepare('INSERT INTO roam_ledger_upgrade VALUES (?,?)').run(frozen, '{}');
+      expect(() => save()).toThrow();
+      box.prepare('DELETE FROM roam_ledger_upgrade WHERE k=?').run(frozen);
+      const link = { key: REPO, file, storage: 'private' as const, machineId: OTHER,
+        streamId: meta.stream_id, dev: String(stat.dev), ino: String(stat.ino) };
+      expect(() => box.raw.transaction(() => {
+        linkVerifiedStore(box, link);
+        upgrade.recordHubUnplanned(box, REPO, permission);
+        throw new Error('cancel publication');
+      }).immediate()).toThrow('cancel publication');
+      expect(box.prepare('SELECT 1 FROM roam_store_links WHERE store_key=?').get(REPO)).toBeUndefined();
+      expect(box.prepare('SELECT 1 FROM roam_ledger_upgrade WHERE k=?').get(canonicalScopedJson(['hub-unplanned', REPO]))).toBeUndefined();
+      linkVerifiedStore(box, link);
+      expect(() => upgrade.assertPlannedStore(box, REPO, local)).toThrow('Missing planned store binding');
+      save(); save();
+      expect(() => save({ ...permission, file: `${file}.different` })).toThrow();
+      expect(() => upgrade.assertPlannedStore(box, REPO, local)).not.toThrow();
+      const encodedKey = canonicalScopedJson(['hub-unplanned', REPO]);
+      for (const mismatch of [{ hub: BOX }, { machine: BOX }, { instance: '0'.repeat(64) }, { stream: BOX }, { file: `${file}.wrong` }]) {
+        box.prepare('UPDATE roam_ledger_upgrade SET proof=? WHERE k=?').run(canonicalScopedJson({ ...permission, machine: OTHER, ...mismatch }), encodedKey);
+        expect(() => upgrade.assertPlannedStore(box, REPO, local)).toThrow();
+      }
+      box.prepare('UPDATE roam_ledger_upgrade SET proof=? WHERE k=?').run(canonicalScopedJson({ ...permission, machine: OTHER }), encodedKey);
+      box.prepare('DELETE FROM roam_store_links WHERE store_key=?').run(REPO);
       expect(() => upgrade.assertPlannedStore(box, REPO, local)).toThrow();
-      expect(() => upgrade.assertPlannedStore(box, REPO, local, { hubSaysUnplanned: false })).toThrow();
-      expect(() => upgrade.assertPlannedStore(box, REPO, local, { hubSaysUnplanned: true })).not.toThrow();
+      linkVerifiedStore(box, link);
       local.prepare('UPDATE roam_meta SET stream_id=?').run(BOX);
-      expect(() => upgrade.assertPlannedStore(box, REPO, local, { hubSaysUnplanned: true })).toThrow();
+      expect(() => upgrade.assertPlannedStore(box, REPO, local)).toThrow();
     } finally { local.close(); }
   } finally { box.close(); }
 });

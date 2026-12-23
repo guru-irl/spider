@@ -1,4 +1,4 @@
-import { assertLedgerArrival, LedgerRefusal } from "./ledger-gate";
+import { assertLedgerArrival, assertSeeded, LedgerRefusal } from "./ledger-gate";
 import { execFileSync } from "node:child_process";
 import { basename, dirname, join, relative, isAbsolute, sep } from "node:path";
 import { createHash } from "node:crypto";
@@ -19,6 +19,7 @@ import { inspectSession, SessionNoteError } from "../session-file";
 import { readPause, readPauseGeneration, withAdmission } from "../maintenance";
 import { readAdmission } from "../deploy-admission";
 import { seedSession, enableMemoryCapture } from "@spider/db-core/roam/seed";
+import { isUnprovedSeed } from "@spider/db-core/roam/upgrade-state";
 import { createStorePort } from "../stores";
 import { parseLegacyPlacement, parsePlacement, readLocalArrival, object, text, readInstalledPlacement, recordStartupSpawn, errorDiagnostic, type Diagnostic } from "./journal";
 import { homedir } from "node:os";
@@ -626,6 +627,7 @@ export async function seedLocalPlacement(placement: SessionPlacement, epoch: num
       if (checkHome) await checkHome();
       const db=stores.openStore(key).db;
       if (!key.startsWith("worktree:")) { enableMemoryCapture(db,key); continue; }
+      if (epoch > 1 && isUnprovedSeed(db, key, placement.sessionId)) { assertSeeded(db, placement.sessionId); continue; }
       let through = -1;
       for (let batch = 1; ; batch++) {
         if (batch > 1 && checkHome) await checkHome();

@@ -115,6 +115,7 @@ export interface LegacyRelocatePlan {
 export interface ContextRelocatePlan {
   version: 1;
   startupRows?: 1 | 2;
+  compareRows?: true;
   preparedBase?: PreparedRefV1;
   moveId: RelocateId;
   source: SettledHome;
@@ -149,13 +150,14 @@ export interface ContextCapturedSession {
   session: SessionManifest;
   transcriptArtifact: ArtifactManifest & { kind: "session" };
   sourceCuts: readonly StoreCut[];
+  rows?: import("./ledger-gate").MoveRows;
 }
 export type MoveCapture = CapturedSession | ContextCapturedSession;
 export interface StartupRowsProof {
   capture: string;
   digests: readonly [string, string];
 }
-export type ArrivalStoreProof = { sessionId: SessionId; originMachine: MachineId } & (
+export type ArrivalStoreProof = { sessionId: SessionId; originMachine: MachineId; rows?: import("./ledger-gate").MoveRows } & (
   | { stores: readonly [StoreLink & { cursor: StoreCut }, StoreLink & { cursor: StoreCut }]; startupRows?: never }
   | { stores: readonly [StoreLink, StoreLink]; startupRows: StartupRowsProof & { cuts: readonly StoreCut[] } }
 );

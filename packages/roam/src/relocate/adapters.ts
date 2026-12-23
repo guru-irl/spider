@@ -13,6 +13,7 @@ import { isMachineId } from "../machine-id";
 import { loadHerdrConfig } from "../host-config";
 import { sameIntercomRoute } from "./intercom-routes";
 import { writeLocal } from "@spider/db-core/roam/local-state";
+import { readRelease, readUpgrade } from "@spider/db-core/roam/upgrade-state";
 import type { MachineId } from "@spider/db-core/roam/types";
 import { resolveParticipantPi } from "../launcher";
 import { pullArtifact, retryMoveArtifact, stageArtifact, transferArtifact } from "../artifacts";
@@ -248,21 +249,27 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
           return refusal("home-conflict", "The box source placement has a different identity.");
       }
       if (!placement.logicalPath) return cannotMoveLegacy();
+      const release = readRelease(options.globalDb, placement.stores[0], source.sessionId);
+      const upgrade = readUpgrade(options.globalDb);
+      const compareRows = !release && upgrade.kind !== "fresh" && upgrade.kind !== "noLegacy";
       let destination: PlacementV1;
       if (request.destinationMachine === hubMachineId) {
         destination = nativeReturnPlacement(placement, options);
       } else {
         const target: MoveTargetRequest = { moveId, sessionId: source.sessionId, sourceMachine: source.machineId,
-          expectedEpoch: source.epoch, logicalPath: placement.logicalPath, stores: placement.stores, ...(verifiedHubProject && { verifiedHubProject }) };
+          expectedEpoch: source.epoch, logicalPath: placement.logicalPath, stores: placement.stores, ...(verifiedHubProject && { verifiedHubProject }),
+          ...(compareRows && { requireLinks: true }) };
         const reply = await rpc(request.destinationMachine, { version: 1, kind: "destination", hubMachineId, target }); if (!reply.ok) return reply;
         destination = parsePlacementV1(reply.value.placement);
         if (destination.machineId !== request.destinationMachine || destination.nativeOrigin !== null)
           return refusal("home-conflict", "The destination returned a different placement.");
       }
-      const startupRows = source.machineId === hubMachineId ? destinationAvailable.value.startupRows : undefined;
+      // Release verification requires a contiguous cursor through the stopped cut.
+      // Sparse startup rows cannot advance that cursor, so use the full transfer.
+      const startupRows = source.machineId === hubMachineId && !release ? destinationAvailable.value.startupRows : undefined;
       if (startupRows) prepareStartupIndex(placement, options);
       const plan = parseContextPlan({ version: 1, moveId, source, sourcePlacement: placement, destinationPlacement: destination,
-        startedAt: options.clock.now(), ...(startupRows && { startupRows }) });
+        startedAt: options.clock.now(), ...(startupRows && { startupRows }), ...(compareRows && { compareRows: true }) });
       const handle = sourceAvailable.value.peer;
       if (sourceAvailable.value.preparedTail === 1 && handle && preparedSource && dispatchPeers(options.config).some(p => sameIntercomRoute(p, handle))) {
         const hint = object(preparedSource), { size, headerBytes } = hint;

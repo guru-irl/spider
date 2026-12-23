@@ -2,10 +2,10 @@ import "./overview.css";
 import type { DashboardPage, DashboardPageContext, OverviewDataV4, RangeQuery, Role, SessionRow, SessionsData, SessionSort, Unit, Value } from "../dashboard-v4-contract.js";
 import { action, element, sectionState } from "./dom.js";
 import { chartPair, niceAxis } from "./charts.js";
-import { renderTable } from "./tables.js";
+import { renderTable, tableRegion } from "./tables.js";
 import { modelDisplay, modelLabel, renderModelMarker, type ModelNames } from "./model-style.js";
 import { renderFlow } from "./flow.js";
-import { formatLocalTime, formatValue } from "./format.js";
+import { formatExact, formatLocalTime, formatValue } from "./format.js";
 import { canRetry, errorCopy } from "./client.js";
 import { renderPace, disposePace } from "./pace.js";
 const NS = "http://www.w3.org/2000/svg", DAY = 86400000;
@@ -299,9 +299,21 @@ export function mountOverview(ctx: DashboardPageContext, showBudgetHint = false)
     const scrolls = new Map(nodes(root).filter(n => n.hasAttribute("data-scroll")).map(n => [n.getAttribute("data-scroll"), [(n as HTMLElement).scrollTop, (n as HTMLElement).scrollLeft]]));
     disposeViews();
     const key = focusKey(), paceOpen = paceNode?.getAttribute("data-open") === "true"; if (paceNode) disposePace(paceNode);
-    paceNode = renderPace(document, data.pace, ctx.now(), paceOpen, data.showBudgetHint ?? showBudgetHint); keyed(paceNode.children[0]!, "pace");
+    paceNode = renderPace(document, data.pace, ctx.now(), paceOpen, data.showBudgetHint ?? showBudgetHint, !!data.balances); keyed(paceNode.children[0]!, "pace");
+    const balances = data.balances;
+    const balanceSection = balances && element(document, "section", undefined, "overview-panel balances-panel");
+    if (balances && balanceSection) {
+      balanceSection.setAttribute("data-panel", "balances");
+      balanceSection.append(element(document, "h2", "Account balances"), tableRegion(document, renderTable(document, { caption: "Account balances",
+        columns: ["Account", "Used", "Allowance", "Read"], rows: [
+          ...balances.rows.map(row => [row.label, formatExact(row.used), formatExact(row.allowance), row.readAt === null ? "No reading this period"
+            : `${formatLocalTime(row.readAt, query.tz)}${row.availability === "stale" ? " (old)" : ""}`]),
+          [balances.complete ? "Total" : "Total (incomplete)", formatExact(balances.total), "",
+            balances.asOf === null ? "No readings this period" : `as of ${formatLocalTime(balances.asOf, query.tz)}`],
+        ] })));
+    }
     const grid = element(document, "div", undefined, "overview-grid"); grid.append(daily(data), models(data));
-    root.replaceChildren(paceNode, controls(), grid, sessions(sessionData ?? data.sessions), flow(data)); root.setAttribute("aria-busy", "false"); positionDaily?.(); restoreFocus(key);
+    root.replaceChildren(paceNode, ...(balanceSection ? [balanceSection] : []), controls(), grid, sessions(sessionData ?? data.sessions), flow(data)); root.setAttribute("aria-busy", "false"); positionDaily?.(); restoreFocus(key);
     for (const n of nodes(root).filter(n => n.hasAttribute("data-scroll"))) {
       const saved = scrolls.get(n.getAttribute("data-scroll")); if (saved) { (n as HTMLElement).scrollTop = saved[0]!; (n as HTMLElement).scrollLeft = saved[1]!; }
     }

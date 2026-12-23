@@ -7,7 +7,7 @@ const cleanups = new WeakMap<HTMLElement, () => void>();
 let sequence = 0;
 const months = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"];
 export function disposePace(root: HTMLElement): void { cleanups.get(root)?.(); cleanups.delete(root); }
-export function renderPace(document: Document, pace: Pace, _now: number, initiallyOpen = false, showBudgetHint = true): HTMLElement {
+export function renderPace(document: Document, pace: Pace, _now: number, initiallyOpen = false, showBudgetHint = true, multipleAccounts = false): HTMLElement {
   const root = element(document, "div", undefined, "month-pace");
   root.setAttribute("data-danger", String(pace.overBudget || (pace.scale !== null && ((pace.used ?? 0) > pace.scale || (pace.projected ?? 0) > pace.scale))));
   const id = `pace-details-${++sequence}`, patternId = `pace-hatch-${sequence}`;
@@ -53,7 +53,8 @@ export function renderPace(document: Document, pace: Pace, _now: number, initial
   rows.push(["Days left", exact(pace.daysLeft)]);
   popover.append(renderTable(document, { caption: "Billing month pace in credits", columns: ["Measure", "Credits / days"], rows }));
   if (pace.overAtPace !== null && pace.overAtPace > 0) popover.append(element(document, "p", `${exact(pace.overAtPace)} over at this pace`, "pace-danger-note"));
-  popover.append(element(document, "p", pace.usedSource === "counter" ? "Account-wide use, including use outside pi." : pace.counterAvailable ? "Used comes from pi's credits." : "Counter unavailable. Used comes from pi's credits.", "pace-detail-note"));
+  popover.append(element(document, "p", multipleAccounts ? "Several accounts. Pi's estimate is shown above."
+    : pace.usedSource === "counter" ? "Account-wide use, including use outside pi." : pace.counterAvailable ? "Used comes from pi's credits." : "Counter unavailable. Used comes from pi's credits.", "pace-detail-note"));
   if (pace.rateSource === "pi") popover.append(element(document, "p", "Projection uses pi's daily credits.", "pace-detail-note"));
   if (showBudgetHint && pace.budget === null) popover.append(element(document, "p", "/spider config set usage.monthlyBudget <credits> --global", "pace-budget-hint"));
   foreign.append(popover); overlay.append(pointer, foreign); root.append(trigger, overlay);

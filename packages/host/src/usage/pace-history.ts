@@ -1,7 +1,9 @@
 import { openDbReadOnly, type Db } from "@spider/db-core";
 import { sourcesFor, type DashboardSources } from "./account-scope.js";
 import type { DashboardQueryContext, Period } from "./dashboard-contract.js";
-import type { Pace } from "./dashboard-v4-contract.js";
+import type { AccountBalances, Pace } from "./dashboard-v4-contract.js";
+import { counterSnapshotIsFresh } from "./counter-freshness.js";
+import { seriesKey, seriesPeriod } from "./account-intervals.js";
 import { billingPeriod } from "./billing-pace.js";
 import { DAY_MS } from "./dashboard-selection.js";
 import { COUNTER_COLUMNS, counterSnapshot, latestValidCounter, type StoredCounter } from "./latest-valid-counter.js";
@@ -61,6 +63,39 @@ export function readPaceHistoryFromDb(db: Db, now: number, sources?: DashboardSo
     if (snapshot.resetDate?.slice(0, 10) !== anchor?.resetDate?.slice(0, 10)) snapshot.entitlement = undefined;
     return snapshot;
   });
+}
+
+/** The All view sums the latest in-period reading per account, not per machine. */
+export function readAccountBalances(ctx: DashboardQueryContext, now: number): AccountBalances | undefined {
+  const sources = sourcesFor(ctx);
+  if (sources.scope.kind !== "all" || ctx.singleLocal) return;
+  const options = ctx.accountBalanceOptions?.() ?? ctx.accountOptions?.() ?? [];
+  if (options.length < 2) return;
+  const rows: AccountBalances["rows"][number][] = options.map(option => ({ label: option.label, used: null,
+    allowance: null, readAt: null, availability: "unavailable" }));
+  const indexes = new Map(options.map((option, i) => [option.id, i]));
+  const seen = new Set<string>();
+  const readings = ctx.db.prepare(`SELECT ${COUNTER_COLUMNS} FROM ${sources.counters}
+    WHERE ts>=? AND ts<=? ORDER BY ts DESC,rowid DESC`).iterate(Math.max(0, now - 32 * DAY_MS), now) as Iterable<StoredCounter>;
+  for (const reading of readings) {
+    const id = sources.accountKey(reading.accountLogin);
+    if (!id || seen.has(id)) continue;
+    const index = indexes.get(id);
+    if (index === undefined) continue;
+    seen.add(id);
+    const key = seriesKey(reading.accountLogin, reading.resetDate), period = key && seriesPeriod(key);
+    if (!period || now < period.start || now >= period.end || reading.ts < period.start ||
+      !Number.isSafeInteger(reading.ts) || !Number.isFinite(reading.creditsUsed) || reading.creditsUsed < 0) continue;
+    const allowance = reading.entitlement !== null && Number.isFinite(reading.entitlement) && reading.entitlement >= 0 ? reading.entitlement : null;
+    rows[index] = { label: rows[index]!.label, used: reading.creditsUsed, allowance, readAt: reading.ts,
+      availability: counterSnapshotIsFresh(counterSnapshot(reading), now, null) ? "available" : "stale" };
+    if (seen.size === options.length) break;
+  }
+  const present = rows.filter(row => row.used !== null);
+  const sum = present.reduce((total, row) => total + row.used!, 0);
+  return { rows, total: present.length && Number.isFinite(sum) ? sum : null,
+    complete: present.length === rows.length && Number.isFinite(sum),
+    asOf: present.length ? Math.min(...present.map(row => row.readAt!)) : null };
 }
 
 /** An account service owns the chronology, including gaps between polls.

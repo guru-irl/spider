@@ -85,6 +85,7 @@ export type DashboardQueryContext = {
   readonly scope?: AccountScope;
   readonly sources?: DashboardSources;
   readonly accountOptions?: () => readonly AccountOption[];
+  readonly accountBalanceOptions?: () => readonly AccountOption[];
   /** Undefined on a local-only read, null if the enrolled collectors lack a common watermark. */
   readonly collectionThrough?: number | null;
   readonly singleLocal?: boolean;

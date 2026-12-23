@@ -8,8 +8,14 @@ export type { DashboardClient } from "./web/client.js";
  * Public strings are redacted, never database/source/config paths, account identities,
  * lease owners/tokens or prompt bodies. Correction basis belongs only in Calibration.
  */
-/** Only this endpoint may carry a configured display name. Never a counter login. */
+/** Picker labels may carry a configured display name, but never a counter login. */
 export type AccountOption = Readonly<{ id: string; label: string }>;
+/** The local All overview may show safe stored login names. */
+export type AccountBalances = {
+  rows: readonly { label: string; used: number | null; allowance: number | null; readAt: number | null;
+    availability: "available" | "stale" | "unavailable" }[];
+  total: number | null; complete: boolean; asOf: number | null;
+};
 export type Unit = "credits" | "tokens";
 export type RangePreset = "24h" | "7d" | "30d" | "month" | "custom";
 export type RangeQuery = {
@@ -49,7 +55,7 @@ export type SessionsData = {
   summary: { runs: number; top3Share: number };
 };
 export type OverviewDataV4 = {
-  range: RangeQuery; bucketSize: "hour" | "day"; pace: Pace; total: Value; showBudgetHint?: boolean;
+  range: RangeQuery; bucketSize: "hour" | "day"; pace: Pace; total: Value; showBudgetHint?: boolean; balances?: AccountBalances;
   buckets: readonly Bucket[]; selectedTotal: Value; models: readonly ModelRow[];
   unpriced: readonly { reason: string; calls: number }[]; sessions: SessionsData; flow: FlowData;
 };

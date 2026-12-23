@@ -3,7 +3,7 @@ import type { FlowRole, ModelRow, OverviewDataV4, RangeQuery, SessionRow, Sessio
   SessionsQuery, SessionSort, Value } from "./dashboard-v4-contract.js";
 import type { CounterSnapshot } from "./ledger.js";
 import { billingPeriod, computePace } from "./billing-pace.js";
-import { latestPaceCounter, projectAccountPace, readPaceHistoryFromDb } from "./pace-history.js";
+import { latestPaceCounter, projectAccountPace, readAccountBalances, readPaceHistoryFromDb } from "./pace-history.js";
 import { DAY_MS, invalidQuery, safeTimestamp, validateParams } from "./dashboard-selection.js";
 import { flowFromCube, modelRows, readCorrectedTotal, readUsageCube, sessionRows, type UsageCube } from "./query-redesign-shared.js";
 import { sourcesFor } from "./account-scope.js";
@@ -138,8 +138,9 @@ function overview(ctx: DashboardQueryContext, query: RangeQuery, now: number, sn
   const base = computePace({ now, snapshots, budget: !ctx.sources || ctx.singleLocal || ctx.scope?.kind === "account" ? ctx.monthlyBudget?.() : undefined,
     correctedMonth: monthCredits, correctedWindow: windowCredits });
   const pace = projectAccountPace(ctx, base, { start: window.from, end: now });
+  const balances = readAccountBalances(ctx, now);
   return { range: query, bucketSize: bucketSize(query), pace, total: cube.total,
-    showBudgetHint: !ctx.sources || !!ctx.singleLocal || ctx.scope?.kind === "account", buckets: cube.buckets,
+    showBudgetHint: !ctx.sources || !!ctx.singleLocal || ctx.scope?.kind === "account", ...(balances ? { balances } : {}), buckets: cube.buckets,
     selectedTotal: cube.selectedTotal, models, unpriced: unpricedReasons(ctx, cube, query),
     sessions: pageSessions(cube, { sort: "credits", offset: 0, limit: 10 }), flow: { ...flowFromCube(cube), models } };
 }

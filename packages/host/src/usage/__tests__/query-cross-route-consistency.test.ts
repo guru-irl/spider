@@ -158,7 +158,8 @@ it("partitions canonical charges, agents, sessions and unsupported tokens across
     const sessions = route("/api/sessions").handle(ctx, new URLSearchParams("range=month")) as SessionsData;
     expect(sessions).toEqual(results[i]!.sessions);
     for (const row of sessions.rows) expect(detail(ctx, row.id!).total).toEqual(row.value);
-    for (const privateValue of [a, b, "seat-", "Secondary"]) expect(JSON.stringify(results[i])).not.toContain(privateValue);
+    for (const privateValue of [a, b, "seat-", ...(i === 3 ? [] : ["Secondary"])]) expect(JSON.stringify(results[i])).not.toContain(privateValue);
+    if (i === 3) expect(results[i]!.balances?.rows.map(row => row.label)).toContain("Secondary");
   }
   expect(route("/api/sessions").handle(contexts[0]!, new URLSearchParams("offset=1"))).toMatchObject({ total: 1, rows: [] });
 });

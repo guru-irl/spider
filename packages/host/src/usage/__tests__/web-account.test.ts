@@ -410,6 +410,35 @@ it("shows the budget setup hint only for a specific account without a budget, in
   } finally { app.dispose(); for (const request of pending) request.resolve(envelope([])); }
 });
 
+it("shows account balances and an incomplete total without changing the picker", async () => {
+  const doc = new PlainDocument();
+  const client: DashboardClient = { get(path) {
+    if (path === "/api/accounts") return Promise.resolve(envelope(accounts)) as never;
+    if (path === "/api/status") return Promise.resolve(envelope(statusFixture())) as never;
+    const data = overviewFixture(); data.pace.usedSource = "pi"; data.pace.counterAvailable = false;
+    const balances = { rows: [
+      { label: "Synthetic A", used: 125, allowance: 1000, readAt: now - 86400000, availability: "stale" },
+      { label: "Synthetic B", used: 210, allowance: 2000, readAt: now, availability: "available" },
+      { label: "Synthetic C", used: null, allowance: null, readAt: null, availability: "unavailable" },
+    ], total: 335, complete: false, asOf: now - 86400000 };
+    return Promise.resolve(envelope({ ...data, balances })) as never;
+  } };
+  const app = startDashboard({ document: doc.asDocument(), history: false, now: () => now, client });
+  try {
+    await settle();
+    const section = descendants(doc.body).find(n => n.getAttribute("data-panel") === "balances")!;
+    expect(section).toBeDefined();
+    expect(section.hidden).toBe(false);
+    expect(section.textContent).toContain("Synthetic A"); expect(section.textContent).toContain("125");
+    expect(section.textContent).toContain("1,000"); expect(section.textContent).toContain("old");
+    expect(section.textContent).toContain("Synthetic B"); expect(section.textContent).toContain("210");
+    expect(section.textContent).toContain("Synthetic C"); expect(section.textContent).toContain("No reading this period");
+    expect(section.textContent).toContain("335"); expect(section.textContent).toContain("incomplete");
+    descendants(doc.body).find(n => n.className === "pace-trigger")!.click();
+    expect(descendants(doc.body).find(n => n.className === "pace-popover")!.textContent).not.toContain("Counter unavailable");
+  } finally { app.dispose(); }
+});
+
 it("shows the budget hint on All only when the server says it is applicable", async () => {
   const doc = new PlainDocument(); let single = true;
   const client: DashboardClient = { get(path) {

@@ -25,6 +25,8 @@ export type DashboardSources = Readonly<{
   /** Use only on canonical candidates carrying the original call id. */
   callPredicate(alias: string): string;
   countedUsageSql(predicate: string, projection: string, index?: "calls_period_read" | "calls_session_read"): string;
+  /** Match an internal reading to the same opaque ID as the picker. */
+  accountKey(login: string | null): string | undefined;
   /** Match an internal reading to the same key used by selected charges. */
   counterKey(login: string | null, reset: string | null): ChargeKey | undefined;
   /** Only selected charges with unambiguous account and UTC reset date. */
@@ -99,12 +101,16 @@ function makeSources(db: Db, version: number, scope: AccountScope, stream?: Stre
         LIMIT 1 OFFSET 1`).get());
     },
     hasAssignedCalls() { return hasAssigned; },
-    counterKey(login, reset) {
+    accountKey(login) {
       if (!stream || scope.kind === "unknown") return;
-      const name = normalizedLogin(login), resetKey = resetDate(reset);
-      if (!name || !resetKey) return;
+      const name = normalizedLogin(login);
+      if (!name) return;
       const id = accountId(stream, name);
-      if (scope.kind === "all" || scope.id === id) return { accountId: id, resetKey };
+      if (scope.kind === "all" || scope.id === id) return id;
+    },
+    counterKey(login, reset) {
+      const id = sources.accountKey(login), resetKey = resetDate(reset);
+      if (id && resetKey) return { accountId: id, resetKey };
     },
     countedUsageSql(predicate, projection, index) {
       if (index !== undefined && index !== "calls_period_read" && index !== "calls_session_read") throw new DashboardQueryError("internal");
@@ -158,7 +164,7 @@ function normalizedLogin(value: string | null) {
 }
 
 const optionLimit = 64;
-type Account = { option: AccountOption; loginSql?: string };
+type Account = { option: AccountOption; balanceOption: AccountOption; loginSql?: string };
 
 /** Resolve an opaque id to a local row *inside* the read transaction. Only a
  * checked SQLite row number enters the SQL, never a login or request value. */
@@ -171,8 +177,10 @@ function directory(db: Db, stream: Stream, aliases?: ReadonlyMap<string, string>
     if (prior) { prior.loginSql ??= loginSql; return; }
     if (accounts.size >= optionLimit) return;
     const label = alias?.trim();
-    const safe = label && Buffer.byteLength(JSON.stringify(label)) <= 98 && !/[\p{C}<>\\/:]/u.test(label);
-    accounts.set(id, { option: Object.freeze({ id, label: safe ? label : `Account ${id.slice(0, 8)}` }), loginSql });
+    const safe = (value: string | undefined) => value && Buffer.byteLength(JSON.stringify(value)) <= 98 && !/[\p{C}<>\\/:]/u.test(value);
+    const fallback = `Account ${id.slice(0, 8)}`;
+    accounts.set(id, { option: Object.freeze({ id, label: safe(label) ? label! : fallback }),
+      balanceOption: Object.freeze({ id, label: safe(label) ? label! : safe(login) ? login : fallback }), loginSql });
   };
   for (const [login, label] of [...aliases ?? []].sort(([a], [b]) => a.localeCompare(b))) add(login, label);
   if (projected) {
@@ -181,10 +189,13 @@ function directory(db: Db, stream: Stream, aliases?: ReadonlyMap<string, string>
     for (const { account, anchor } of entries) {
       if (Number.isSafeInteger(anchor)) add(account, undefined, `(SELECT account FROM usage_projected_accounts WHERE rowid=${anchor})`);
     }
-    return { get: (id: string) => accounts.get(id), list: sortedOptions };
+    return { get: (id: string) => accounts.get(id), list: sortedOptions, balances: sortedBalances };
   }
   function sortedOptions() {
     return [...accounts.values()].map(entry => entry.option).sort((a, b) => a.id.localeCompare(b.id));
+  }
+  function sortedBalances() {
+    return [...accounts.values()].map(entry => entry.balanceOption).sort((a, b) => a.id.localeCompare(b.id));
   }
   const rows = db.prepare(`SELECT lower(trim(account_login)) AS login,min(rowid) AS anchor FROM counter_snapshots
     WHERE account_login IS NOT NULL AND length(account_login) BETWEEN 1 AND 256 GROUP BY 1 ORDER BY 1 LIMIT ?`).all(optionLimit) as
@@ -215,10 +226,14 @@ function directory(db: Db, stream: Stream, aliases?: ReadonlyMap<string, string>
       loadHistory();
       return sortedOptions();
     },
+    balances() {
+      loadHistory();
+      return sortedBalances();
+    },
   };
 }
 
-type AccountSnapshot = Required<Pick<DashboardQueryContext, "scope" | "sources" | "revision" | "accountOptions">>;
+type AccountSnapshot = Required<Pick<DashboardQueryContext, "scope" | "sources" | "revision" | "accountOptions" | "accountBalanceOptions">>;
 
 /** Called after the reader has pinned the SQLite snapshot with a revision read. */
 export function resolveAccount(db: Db, version: number, revision: string, account?: string, aliases?: ReadonlyMap<string, string>, projected = false): AccountSnapshot {
@@ -236,5 +251,6 @@ export function resolveAccount(db: Db, version: number, revision: string, accoun
     revision, scope, projected ? null : stream?.history_revision,
   ])).digest("hex");
   return { scope, sources: makeSources(db, version, scope, stream, chosen?.loginSql, projected), revision: scopedRevision,
-    accountOptions: () => Object.freeze(options()?.list() ?? []) };
+    accountOptions: () => Object.freeze(options()?.list() ?? []),
+    accountBalanceOptions: () => Object.freeze(options()?.balances() ?? []) };
 }

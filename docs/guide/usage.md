@@ -12,7 +12,7 @@ A session can span machines and accounts. Spider counts each response once befor
 
 An account assignment is an estimate. Spider needs evidence of where the call ran and matching account readings before and after the request on that machine. A login switch, failed poll, uncertain clock or conflicting copy can leave a call unattributed. New evidence can revise an estimate. Your current sign-in does not determine who paid for old calls. Earlier versions did not record the request and polling evidence needed for this check. Their calls can remain Unattributed after an upgrade.
 
-Two machines that share an account can report the same balance. Spider combines their readings in time order rather than adding overlapping changes. All accounts does not display one account's balance as the total for several accounts. GitHub's counter can include work outside pi, such as Copilot code review. A difference from Spider's estimate does not identify the cost of those reviews or the agent responsible.
+Two machines that share an account can report the same balance. Spider combines their readings in time order rather than adding overlapping changes. In All accounts, the monthly area lists each account's latest reading in its current billing period and totals the available readings. The total is incomplete when an account has no reading in its current period; its time is the oldest included reading, so the sum is not a live bill. GitHub's counter can include work outside pi, such as Copilot code review. A difference from Spider's estimate does not identify the cost of those reviews or the agent responsible.
 
 ## Overview
 

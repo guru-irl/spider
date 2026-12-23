@@ -7,7 +7,7 @@ import type { Completion, Cut, HomeHistory, Origin, Pin, Plan, Release, Sha, Sto
 import { homeHistory } from "@spider/db-core/roam/upgrade-history";
 import { ledgerMoveCut } from "./relocate/ledger-gate";
 import { acknowledgeStore, describeNativeEnrollment, readSeedConflict, verifySeedHistory } from "@spider/db-core/roam/upgrade-readback";
-import { assertMoveBinding, assertPlannedStore, assertStartupUpgradeSafe, expectRoot, nativeSeedProject, pinLocalRoots, putRoot, readAck, readPlan, readBinding, readRelease, readRoot, readUpgrade, saveAck, saveRelease } from "@spider/db-core/roam/upgrade-state";
+import { assertMoveBinding, assertPlannedStore, assertStartupUpgradeSafe, expectRoot, isPlanned, nativeSeedProject, pinLocalRoots, putRoot, readAck, readPlan, readBinding, readRelease, readRoot, readUpgrade, saveAck, saveRelease } from "@spider/db-core/roam/upgrade-state";
 import type { JsonObject, MachineId, StoreKey } from "@spider/db-core/roam/types";
 import type { AgentPorts, Operation } from "./contracts";
 import type { ProofContext, ProofReply, ProofStep } from "./ledger-upgrade-contracts";
@@ -154,7 +154,7 @@ export function upgradePlan(globalDb: Db): Plan | undefined {
 }
 export function assertPeerAdmitted(globalDb: Db, machine: MachineId): void {
   const plan = upgradePlan(globalDb);
-  if (plan) requireProof(plan.holders.some(p => p.machine === machine && p.key === "global"));
+  if (plan) requireProof(isPlanned(plan, machine, "global"));
 }
 function checkLocal(globalDb: Db, db: Db, local: Pin, ctx: ProofContext): void {
   assertPlannedStore(globalDb, local.key, db);
@@ -347,7 +347,7 @@ function releaseHome(globalDb: Db, db: Db, local: Pin, ctx: ProofContext, decisi
 }
 function holdersFor(plan: Plan, key: StoreKey): Pin[] {
   const holders = plan.holders.filter(p => p.key === key).sort((a, b) => a.machine < b.machine ? -1 : a.machine > b.machine ? 1 : 0);
-  requireProof(holders.some(p => p.machine === plan.hub) && new Set(holders.map(p => p.machine)).size === holders.length);
+  requireProof(isPlanned(plan, plan.hub, key) && new Set(holders.map(p => p.machine)).size === holders.length);
   return holders;
 }
 function receiptsFor(globalDb: Db, holders: Pin[], root: string, result: Sha, generation: Sha): Sha {

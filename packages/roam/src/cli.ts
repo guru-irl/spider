@@ -8,7 +8,7 @@ import { RELAY_POLL_MAX_BYTES } from "@spider/intercom/relay-protocol";
 import { V0_INTERCOM_BYTES } from "@spider/intercom/roam-v0";
 import { readPeerRevocation } from "./revocation";
 import { skippedProjectDbNotice, v0SessionCatalog } from "./relocate/session-catalog";
-import { hasNativeSessionTranscript, liveNativeSessions } from "./relocate/ordinary-source";
+import { hasNativeSessionTranscript, liveNativeSessions, oversizedTranscript } from "./relocate/ordinary-source";
 import { requestV0Services, runV0Service, type V0PlacementControlServices } from "./relocate/service";
 import { startV0Hub, runV0Agent, V0HubLockRefusal, recoverMacHomeWithoutHub } from "./relocate/runtime";
 import { startMaintenanceHub } from "./maintenance-hub";
@@ -301,7 +301,7 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { l
   }
   if (argv[0] === "roam" && ["relocate", "set-home"].includes(argv[1])) {
     const control = parseV0Control(argv), json = argv.at(-1) === "--json";
-    const refusal = (code: "invalid-arguments" | "home-unavailable", message: string, nextStep: string, exit: number) => {
+    const refusal = (code: "invalid-arguments" | "home-unavailable" | "source-binding-unproved", message: string, nextStep: string, exit: number) => {
       const result = { ok: false, refusal: { code, message, nextStep } };
       if (json) io.out(`${JSON.stringify(result)}\n`); else io.err(`${message}\n${nextStep}\n`); return exit;
     };
@@ -309,6 +309,12 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { l
     let config: ReturnType<typeof readLocalIdentity>;
     try { config = readLocalIdentity(root); }
     catch { return refusal("home-unavailable", "The local roaming configuration could not be read.", "Run spider roam doctor to check the local configuration, then retry.", 1); }
+    if (control.kind === "relocate" && config.enabled && config.role === "hub" && config.machineId === config.hubMachineId &&
+        /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(control.session)) {
+      const live = await liveNativeSessions(root, config.limits.sessionBytes, control.session).catch(() => []);
+      const size = live.find(row => row.id === control.session)?.oversized;
+      if (size !== undefined) { const r = oversizedTranscript(size, config.limits.sessionBytes).refusal; return refusal("source-binding-unproved", r.message, r.nextStep, 1); }
+    }
     let catalog = options?.v0?.catalog ?? [];
     if (!options?.v0?.catalog && config.role === "hub" && (config.enabled || control.kind === "set-home")) {
       try {

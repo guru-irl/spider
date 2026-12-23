@@ -83,7 +83,7 @@ it("keeps distinct deliberate goals and visible reasons during an outage", async
   const receipts = await Promise.all([add(db, input, { reviewer }), add(open(), similar, { reviewer })]);
   expect(receipts[0].id).not.toBe(receipts[1].id);
   for (const { id, warning } of receipts) {
-    expect(warning).toBe("Duplicate review skipped: reviewer unavailable");
+    expect(warning).toBe("Duplicate review skipped: reviewer request failed");
     expect(readWork(db, owner, id).warning).toBe(warning);
   }
 });

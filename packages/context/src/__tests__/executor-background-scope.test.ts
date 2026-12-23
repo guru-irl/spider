@@ -47,7 +47,7 @@ describe("background jobs and the owning terminal scope", () => {
       const foreground = await exec.execute({ language: "javascript", code: "console.log('foreground')" });
       expect(foreground.exitCode).toBe(0);
       expect(foreground.stdout).toContain("foreground");
-      expect(launches[0].args).toEqual([exec.runtimes.javascript, expect.stringMatching(/[/\\]script\.cjs$/)]);
+      expect(launches[0].args).toEqual([process.execPath, expect.stringMatching(/[/\\]script\.cjs$/)]);
       expect(launches[0].env).toMatchObject({ HC_SCOPE: ownerScope, HC_TERMINAL_ID: "owner-terminal", HC_TERMINAL_SOCKET: "/owned/core.sock", SCOPE_TEST_SENTINEL: "retained" });
 
       const result = await exec.execute({

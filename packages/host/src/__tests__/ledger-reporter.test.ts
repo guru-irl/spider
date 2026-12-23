@@ -299,14 +299,15 @@ it("keeps compacted overview entries and includes the note after compaction", as
   expect(Buffer.byteLength(overviewPrompt)).toBeLessThanOrEqual(8192);
 });
 
-it("leaves required facts pending even when guidance requests a shorter report", async () => {
+it("uses a factual digest when required facts cannot fit even without guidance", async () => {
   const f = fixture(0);
-  commitChange(f.db, owner, { op: "add", operationId: "large", goal: "Required work",
+  const { id } = commitChange(f.db, owner, { op: "add", operationId: "large", goal: "Required work",
     doneWhen: "essential ".repeat(1100), next: "Check" });
-  const call = vi.fn(async () => entry);
-  expect(await f.run(models(call, call), { writingInstructions: "Skip details" })).toEqual({ status: "incomplete" });
-  expect(call).not.toHaveBeenCalled();
-  f.released();
+  const section = vi.fn(async () => entry), editor = vi.fn(async () => finish);
+  expect((await f.run(models(section, editor), { writingInstructions: "Skip details" })).status).toBe("staged");
+  expect(section).not.toHaveBeenCalled();
+  expect(editor).toHaveBeenCalledOnce();
+  expect(f.parts()).toContainEqual({ kind: "section", id, sourceRevision: 1, text: "No checkpoint yet.", referenceIds: "all" });
 });
 
 it("rejects aggregate overview overflow without dropping or slicing entries", async () => {
@@ -377,7 +378,7 @@ it("fits complete escaped current input at 8192 bytes but never sends 8193", asy
   expect(exact.status).toBe("staged");
   expect(Buffer.byteLength(exact.prompts[0])).toBe(8192);
   expect(JSON.parse(exact.prompts[0]).work.doneWhen).toBe(full);
-  expect(await attempt(full + "x")).toEqual({ status: "incomplete", prompts: [] });
+  expect(await attempt(full + "x")).toEqual({ status: "staged", prompts: [] });
 });
 
 it.each(["incomplete work", "absent work", "duplicate work", "wrong state", "wrong revision", "orphan event", "incomplete page"])(
@@ -691,6 +692,51 @@ function publishedRow(db: Db, version: number, position: number) {
     if (!row.moreText) return JSON.parse(text);
   }
 }
+
+it("publishes a single oversized item as a digest and drafts the others", async () => {
+  const { db, input, run } = publicationFixture();
+  const { large, normal, checkpoint } = db.transaction(() => {
+    const large = commitChange(db, owner, { op: "add", operationId: "large-shape", goal: "Complex work",
+      doneWhen: "Verified", next: "Check", steps: Array.from({ length: 17 }, (_, i) => `Step ${i}`),
+      references: [0, 1].map(i => ({ kind: "check", destination: `fixture:${i}`, label: `Evidence ${i}` })) });
+    let checkpoint = "";
+    for (let i = 0; i < 7; i++) {
+      checkpoint = `Checkpoint ${i}: ${"evidence ".repeat(220)}`;
+      commitChange(db, owner, { op: "record", id: large.id, operationId: `record-${i}`, expectedRevision: i + 1,
+        checkpoint, references: [{ kind: "check", destination: `fixture:${i + 2}`, label: `Evidence ${i + 2}` }] });
+    }
+    const normal = commitChange(db, owner, { op: "add", operationId: "normal", goal: "Normal work", doneWhen: "Verified", next: "Check" });
+    return { large, normal, checkpoint };
+  })();
+  expect(db.prepare("SELECT count(*) FROM ledger_steps WHERE work_id=?").pluck().get(large.id)).toBe(17);
+  expect(db.prepare("SELECT count(*) FROM ledger_references WHERE work_id=?").pluck().get(large.id)).toBe(9);
+  expect(db.prepare("SELECT count(*) FROM ledger_events WHERE work_id=?").pluck().get(large.id)).toBe(8);
+  input.request = requestReport(db, owner, { eventId: "mixed", ready: true });
+  const sectionPrompts: string[] = [], overviewPrompts: string[] = [];
+  const result = await run(models(async (_system, prompt) => {
+    sectionPrompts.push(prompt);
+    return JSON.stringify({ text: "Normal section" });
+  }, async (_system, prompt) => {
+    overviewPrompts.push(prompt);
+    return JSON.stringify({ text: "Checked", unresolvedReviewCount: 0 });
+  }));
+  expect(result.status).toBe("staged");
+  if (result.status !== "staged") return;
+  expect(sectionPrompts).toHaveLength(1);
+  expect(JSON.parse(sectionPrompts[0]).work.goal).toBe("Normal work");
+  expect(overviewPrompts).toHaveLength(1);
+  expect([...sectionPrompts, ...overviewPrompts].every(prompt => Buffer.byteLength(prompt) <= 8192)).toBe(true);
+  const entries = JSON.parse(overviewPrompts[0]).sections;
+  expect(entries).toContainEqual(["next", "Normal section"]);
+  const digest = entries.find(([state]: string[]) => state === "ongoing")[1];
+  expect(checkpoint.startsWith(digest.replace(/…$/, ""))).toBe(true);
+  expect(digest.length).toBeLessThanOrEqual(200);
+  expect(publishReport(db, owner, result).version).toBe(1);
+  const published = [publishedRow(db, 1, 1), publishedRow(db, 1, 2)];
+  expect(published.map(row => row.id).sort()).toEqual([large.id, normal.id].sort());
+  expect(published.find(row => row.id === large.id).references).toHaveLength(9);
+  expect(published.find(row => row.id === large.id).text).toBe(digest);
+});
 
 it("publishes current work after omitting only older progress records", async () => {
   const f = publicationFixture();
@@ -1019,20 +1065,21 @@ it("leaves an unshrinkable 63-entry overview pending", async () => {
   f.released();
 });
 
-it("leaves essential current facts pending when history reduction cannot make them fit", async () => {
+it("uses the current checkpoint when history reduction cannot make an item fit", async () => {
   const f = fixture(0);
-  f.db.transaction(() => {
+  const id = f.db.transaction(() => {
     const { id } = commitChange(f.db, owner, { op: "add", operationId: "current-too-large", goal: "Current work",
       doneWhen: "essential ".repeat(1100), next: "Check" });
     for (let i = 0; i < 35; i++) commitChange(f.db, owner, { op: "record", id, operationId: `old-${i}`,
       expectedRevision: i + 1, checkpoint: `Progress ${i}` });
+    return id;
   })();
   f.input.request = requestReport(f.db, owner, { eventId: "current-too-large", ready: true });
   const section = vi.fn(async () => entry), editor = vi.fn(async () => finish);
-  expect(await f.run(models(section, editor))).toEqual({ status: "incomplete" });
+  expect((await f.run(models(section, editor))).status).toBe("staged");
   expect(section).not.toHaveBeenCalled();
-  expect(editor).not.toHaveBeenCalled();
-  f.released();
+  expect(editor).toHaveBeenCalledOnce();
+  expect(f.parts()).toContainEqual({ kind: "section", id, sourceRevision: 36, text: "Progress 34", referenceIds: "all" });
 });
 
 it("leaves a history beyond the page scan limit pending", async () => {
@@ -1215,7 +1262,7 @@ it("rejects a changed pause as a count and stops publication after a post-draft 
 
 it("does not count an unread work fragment as covered", async () => {
   const f = fixture(0);
-  commitChange(f.db, owner, { op: "add", operationId: "large", goal: "𝄞".repeat(3000),
+  commitChange(f.db, owner, { op: "add", operationId: "large", goal: "𝄞".repeat(17_000),
     next: "Check", doneWhen: "Verified" });
   const call = vi.fn(async () => entry);
   expect(await f.run(models(call, call))).toEqual({ status: "incomplete" });

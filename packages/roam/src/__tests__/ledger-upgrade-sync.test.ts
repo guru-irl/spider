@@ -460,6 +460,32 @@ it("rejects wrong directional cuts, forged receipts and stale journal identities
   await expect(verify(request)).rejects.toThrow();
 });
 
+it.each(["old proof", "changed roots", "wrong file"])(
+  "keeps legacy seeding separate from absent-root authority with %s", damage => {
+    const { f, db, key } = fixture();
+    const proof = readUpgrade(db);
+    if (!("manifest" in proof)) throw new Error("Expected upgraded store");
+    put(db, ["store"], damage === "old proof" ? proof : {
+      ...proof, sessions: [], ...(damage === "wrong file" ? { instance: sha("other file") } : { roots: sha("different roots") }),
+    });
+    expect(() => readRoot(db, key, "ordinary")).toThrow();
+    f.seed(BOX, "ordinary");
+    expect(db.prepare("SELECT name FROM sessions WHERE id='ordinary'").pluck().get()).toBe("portable");
+    expect(() => readRoot(db, key, "ordinary")).toThrow();
+  });
+
+it("keeps the original path when absence proof appears before the seed transaction", () => {
+  const { f, db } = fixture();
+  const proof = readUpgrade(db);
+  const transaction = db.raw.transaction.bind(db.raw);
+  vi.spyOn(db.raw, "transaction").mockImplementationOnce(callback => {
+    put(db, ["store"], { ...proof, sessions: [], roots: sha(canonicalScopedJson({ roots: [], sessions: [] })) });
+    return transaction(callback);
+  });
+  f.seed(BOX, "ordinary");
+  expect(db.prepare("SELECT name FROM sessions WHERE id='ordinary'").pluck().get()).toBe("portable");
+});
+
 it("lost reply and equal heads: returns the committed zero ack without exporting an empty batch", async () => {
   const { f, db, project, key, receiver, sync, globalDb } = fixture();
   const value = completion(receiver, "closed");
@@ -788,7 +814,7 @@ it('a plan change during global verification is one shared global failure, not a
 });
 
 
-it("reports stores outside the hub plan without failing sync", async () => {
+it("quietly skips a remote store outside the plan with no matching link", async () => {
   const { f, sync } = fixture();
   const key = "worktree:fixture-repo:workspace-9";
   f.replyHook((_peer, op, bytes) => {
@@ -800,5 +826,5 @@ it("reports stores outside the hub plan without failing sync", async () => {
   let timing: any;
   const result = await sync().sync(undefined, value => { timing = value; });
   expect(result.every(row => row.code === 0)).toBe(true);
-  expect(timing.skipped).toContainEqual({ machineId: BOX, stores: [{ key, reason: "not-in-plan" }] });
+  expect(timing.skipped?.flatMap((peer: { stores: { key: string }[] }) => peer.stores.map(store => store.key)) ?? []).not.toContain(key);
 });

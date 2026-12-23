@@ -62,6 +62,9 @@ it("lists the requested machine through the link without changing the local list
   const local = await f.execute({ action: "list" });
   expect(local.content[0].text).toContain("**Current session:**");
   expect(local.content[0].text).not.toContain("/work (model)");
+  const cwdList = await f.execute({ action: "list-cwd", to: "peer.invalid" });
+  expect(cwdList.content[0].text).toContain("Other sessions (cwd: /workspace)");
+  expect(cwdList.content[0].text).not.toContain("12345678-abcd");
   const remoteList = await f.execute({ action: "list", to: "peer.invalid" });
   expect(remoteList.content[0].text).toContain("helper");
   expect(remoteList.content[0].text).toContain("12345678");
@@ -342,6 +345,15 @@ it("cleans the remote sender name in the legacy reply confirmation", async () =>
   f.client.emit("message", uncleanSender, received(uncleanAskId, true));
   const result = await f.execute({ action: "reply", replyTo: uncleanAskId, message: "Fixture answer" });
   expect(result.content[0].text).toBe("Reply sent to helper");
+});
+
+it("reports a failed ordinary broker reply", async () => {
+  const f = await fixture();
+  f.client.emit("message", uncleanSender, received(uncleanAskId, true));
+  f.client.send = async () => { throw new Error("offline"); };
+  const result = await f.execute({ action: "reply", replyTo: uncleanAskId, message: "Fixture answer" });
+  expect(result.details.error).toBe(true);
+  expect(result.content[0].text).toBe("Failed to reply: offline");
 });
 
 it("cleans the remote sender name in the negotiated reply confirmation", async () => {

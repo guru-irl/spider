@@ -6,7 +6,7 @@ import { readSessionMetadata } from "@spider/herdr/spaces/discovery";
 import { claimIdLock, type IdLockHandle } from "@spider/herdr/sessions/id-lock";
 import { createConnection, createServer } from "node:net";
 import { PassThrough } from "node:stream";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, truncateSync, unlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { testTmpDir } from "@spider/intercom/test-support";
 import { DEFAULT_LIMITS, disabledIntercom, type RoamConfig } from "../contracts";
@@ -681,6 +681,53 @@ describe("v0 controls", () => {
     const duplicate = fixture();
     expect(await main(["roam", "relocate", id, "box-a.invalid", "--json"], duplicate.io, { v0: { services: duplicate.services, catalog: [] } })).toBe(1);
     expect(duplicate.services.relocate).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])("names the oversized live transcript and limit before relocation (json=%s)", async json => {
+    const root = mkdtempSync(join(resolve(".spider/scratch"), "oversized-cli-")); roots.push(root);
+    const agent = join(root, "agent"), sessions = join(agent, "sessions", "checkout");
+    mkdirSync(sessions, { recursive: true }); mkdirSync(join(root, "roam"), { mode: 0o700 });
+    writeFileSync(join(root, "roam", "config.json"), JSON.stringify(config), { mode: 0o600 });
+    writeFileSync(join(root, "roam", "machine.json"), JSON.stringify({ machineId: mac }), { mode: 0o600 });
+    vi.stubEnv("SPIDER_GLOBAL_ROOT", root); vi.stubEnv("PI_CODING_AGENT_DIR", agent);
+    const id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", file = join(sessions, `2020-01-01_${id}.jsonl`);
+    writeFileSync(file, "header\n");
+    truncateSync(file, 1024 * 1024 * 1024 + 1);
+    const startIdentity = processStartIdentity(process.pid);
+    if (!startIdentity) throw new Error("Current process identity is unavailable");
+    const lock = await claimIdLock(join(root, "herdr"), id, { pid: process.pid, startIdentity }, async () => ({ kind: "absent" }));
+    try {
+      const f = fixture();
+      const args = ["roam", "relocate", id, "box-a.invalid", ...(json ? ["--json"] : [])];
+      expect(await main(args, f.io, { v0: { services: f.services, catalog: [] } })).toBe(1);
+      const text = json ? JSON.stringify(JSON.parse(f.out.join("")).refusal) : f.err.join("");
+      expect(text).toContain("1073741825");
+      expect(text).toContain("1073741824");
+      expect(text).toMatch(/can't move yet/i);
+      expect(f.services.relocate).not.toHaveBeenCalled();
+      expect(existsSync(join(root, "spider.db"))).toBe(false);
+      const normal = fixture();
+      expect(await main(args, normal.io, { v0: { services: normal.services } })).toBe(1);
+      const normalText = json ? JSON.stringify(JSON.parse(normal.out.join("")).refusal) : normal.err.join("");
+      expect(normalText).toContain("1073741825");
+      expect(normalText).toContain("1073741824");
+      expect(normalText).toMatch(/can't move yet/i);
+      expect(normal.services.relocate).not.toHaveBeenCalled();
+      expect(existsSync(join(root, "spider.db"))).toBe(false);
+      const duplicateDir = join(agent, "sessions", "other"); mkdirSync(duplicateDir);
+      writeFileSync(join(duplicateDir, `2020-01-01_${id}.jsonl`), "duplicate");
+      const duplicate = fixture();
+      expect(await main(["roam", "relocate", id, "box-a.invalid", "--json"], duplicate.io,
+        { v0: { services: duplicate.services, catalog: [] } })).toBe(1);
+      expect(JSON.parse(duplicate.out.join("")).refusal.code).toBe("ambiguous-session");
+      expect(duplicate.services.relocate).not.toHaveBeenCalled();
+      unlinkSync(file); unlinkSync(join(duplicateDir, `2020-01-01_${id}.jsonl`));
+      const missing = fixture();
+      expect(await main(["roam", "relocate", id, "box-a.invalid", "--json"], missing.io,
+        { v0: { services: missing.services, catalog: [] } })).toBe(1);
+      expect(JSON.parse(missing.out.join("")).refusal.code).toBe("session-not-found");
+      expect(missing.services.relocate).not.toHaveBeenCalled();
+    } finally { await lock.release(); }
   });
 
   it("resolves a live fresh session by name or prefix and refuses catalog collisions", async () => {

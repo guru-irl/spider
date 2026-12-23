@@ -1,8 +1,10 @@
 import type { ReviewCandidate } from "./review-context";
 import { parseReviewVerdict, type ReviewProposal, type ReviewVerdict } from "./review-verdict";
 
-export type ReviewSkipped = "reviewer disabled" | "reviewer unavailable" | "invalid reviewer verdict" |
-  "candidate too long to review" | "review context too large" | `timeout after ${number} ms`;
+export type ReviewSkipped = "reviewer disabled" | "reviewer unavailable" | "project unavailable" |
+  "model registry unavailable" | "reviewer model setting is invalid" | "reviewer model not found" |
+  "reviewer settings could not be read" | "model registry could not be read" | "reviewer setup failed" | "reviewer request failed" |
+  "invalid reviewer verdict" | "candidate too long to review" | "review context too large" | `timeout after ${number} ms`;
 
 export type ReviewRequest =
   | { kind: "ready"; system: string; payload: string; candidates: ReviewCandidate[] }
@@ -16,9 +18,10 @@ export type ReviewResult =
 export type Reviewer = (payload: string, signal: AbortSignal, system: string) => Promise<unknown>;
 export type ReviewOptions = {
   reviewer?: Reviewer;
-  skipReason?: "reviewer disabled" | "reviewer unavailable";
+  skipReason?: ReviewSkipped;
   timeoutMs?: unknown;
   signal?: AbortSignal;
+  onError?: (error: unknown) => void;
 };
 
 // Adapted from the explicit-add branch of the todo reviewer; there is no learner path.
@@ -83,16 +86,22 @@ export async function reviewCandidates(
     interrupt({ kind: "skipped", reason: `timeout after ${ms} ms` });
     controller.abort();
   }, ms);
+  const log = (error: unknown) => {
+    if (!controller.signal.aborted) try { options.onError?.(error); } catch { /* Diagnostics cannot stop the add. */ }
+  };
   const invoke = async (): Promise<Reply> => {
     try { return { kind: "reply", raw: await reviewer(request.payload, controller.signal, request.system) }; }
-    catch { return { kind: "skipped", reason: "reviewer unavailable" }; }
+    catch (error) {
+      log(error);
+      return { kind: "skipped", reason: "reviewer request failed" };
+    }
   };
   try {
     const result = await Promise.race([interrupted, invoke()]);
     if (signal?.aborted) return { kind: "cancelled" };
     if (result.kind !== "reply") return result;
     try { return { kind: "reviewed", verdict: parseReviewVerdict(result.raw, observedProposal, request.candidates) }; }
-    catch { return { kind: "skipped", reason: "invalid reviewer verdict" }; }
+    catch (error) { log(error); return { kind: "skipped", reason: "invalid reviewer verdict" }; }
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener("abort", cancel);

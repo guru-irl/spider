@@ -31,6 +31,7 @@ import { readinessDeadline, type ReadinessDeadline } from "./local-stop";
 import { assertParkedGeneration, assertParkedRoute, capturePreparedDelta, parkedGeneration, rebuildPreparedArtifact, recordParkedDeparture } from "./prepared-transcript";
 import type { PreparedCaptureV1 } from "./types";
 import { verifyStartupArrival } from "./startup-rows";
+import { moveRows } from "./ledger-gate";
 import type { ArrivalNote, ArrivalStoreProof, ContextCapturedSession, ContextInstalledSession, ContextRelocatePlan, LegacyRelocatePlan,
   RelocateAdapterOptions, SettledHome, StartupRowsProof, V0RefusalCode, V0Result } from "./types";
 
@@ -100,7 +101,7 @@ export async function stopContextSource(plan: ContextRelocatePlan, options: Relo
           await checkMoveSpace(plan, options, 0n);
           assertPinnedMoveLinks(plan, "source", options);
         },
-        seedStopped: plan.source.state === "running" ? async () => {
+        seedStopped: plan.source.state === "running" && !plan.compareRows ? async () => {
           const check = async () => {
             await checkMoveSpace(plan, options, BigInt(options.limits.hardBatchBytes));
             if (expired()) throw new MoveRefusal("stop-timeout", "The source ran out of readiness time before freezing.");
@@ -151,8 +152,16 @@ export async function captureContextSession(plan: ContextRelocatePlan, options: 
             return { key: link.key, sender: link.machineId, streamId: link.streamId, through };
           } finally { db.close(); }
         });
+        const rows = plan.compareRows ? (() => {
+          const db = openLinkedStore(options.globalDb, links[0], readOnlyStore);
+          try { return moveRows(db, links[0].key, placement.sessionId); } finally { db.close(); }
+        })() : undefined;
         const prior = options.journal.read(plan.moveId).find(row => row.action === "relocate-capture");
-        if (prior) return { ok: true, value: parseContextCapture(prior.result.captured, plan) };
+        if (prior) {
+          const saved = parseContextCapture(prior.result.captured, plan);
+          if (!isDeepStrictEqual(saved.rows, rows)) throw new Error("The frozen source rows changed");
+          return { ok: true, value: saved };
+        }
         // Old departures need no new record. New native departures save only a proof, never a copy.
         const native = placement.nativeOrigin !== null;
         let observed: string | undefined;
@@ -161,7 +170,8 @@ export async function captureContextSession(plan: ContextRelocatePlan, options: 
         await checkMoveSpace(plan, options, BigInt(session.size));
         const transcriptArtifact = await stageArtifact(session.file, "session", options.limits,
           { root: stagingRoot(options), artifactId: sessionArtifactForMove(plan.moveId) });
-        const captured = parseContextCapture({ session: { ...session, artifactId: transcriptArtifact.id }, transcriptArtifact, sourceCuts }, plan);
+        const captured = parseContextCapture({ session: { ...session, artifactId: transcriptArtifact.id }, transcriptArtifact, sourceCuts,
+          ...(rows && { rows }) }, plan);
         let prepared: PreparedCaptureV1 | undefined;
         if (plan.preparedBase) {
           await checkMoveSpace(plan, options, BigInt(session.size - Math.min(session.size, plan.preparedBase.bodyBytes)));
@@ -259,7 +269,11 @@ export function verifyArrivalStores(plan: ContextRelocatePlan, cuts: readonly St
   parseStoreCuts(cuts, placement, plan.source.machineId);
   assertPinnedMoveLinks(plan, "destination", options);
   const { links } = contextStoreLinks(placement, options, busyTimeoutMs);
-  const session = { sessionId: placement.sessionId, originMachine: placement.historyMachine };
+  const rows = plan.compareRows ? (() => {
+    const db = openLinkedStore(options.globalDb, links[0], file => openDbReadOnly(file, { busyTimeoutMs }));
+    try { return moveRows(db, links[0].key, placement.sessionId); } finally { db.close(); }
+  })() : undefined;
+  const session = { sessionId: placement.sessionId, originMachine: placement.historyMachine, ...(rows && { rows }) };
   if (plan.startupRows || startupRows) verifyStartupArrival(plan, cuts, startupRows, links, options, busyTimeoutMs, committedHome);
   if (startupRows) return { ...session, stores: links, startupRows: { ...startupRows, cuts } };
   const stores = links.map((link, i) => {
@@ -286,7 +300,7 @@ export function isBusyArrivalRead(error: unknown): boolean {
   return typeof code === "string" && (code.startsWith("SQLITE_BUSY") || code.startsWith("SQLITE_LOCKED"));
 }
 
-export function verifyInstalledArrivalStores(plan: ContextRelocatePlan, installed: ContextInstalledSession, home: SettledHome, options: RelocateAdapterOptions): void {
+export function verifyInstalledArrivalStores(plan: ContextRelocatePlan, installed: ContextInstalledSession, home: SettledHome, options: RelocateAdapterOptions, compareOwnerRows = true): void {
   try {
     const { proof } = installed;
     const locators = (value: ArrivalStoreProof) => value.startupRows ? value.stores : value.stores.map(({ cursor: _cursor, ...link }) => link);
@@ -298,7 +312,8 @@ export function verifyInstalledArrivalStores(plan: ContextRelocatePlan, installe
       observed = verifyArrivalStores(plan, proof.stores.map(store => store.cursor), options, 0);
     }
     // Cursor progress can advance. The files, streams, and origins cannot change.
-    if (!isDeepStrictEqual(locators(proof), locators(observed))) throw new Error("Receiving locators changed");
+    if (!isDeepStrictEqual(locators(proof), locators(observed)) || compareOwnerRows && !isDeepStrictEqual(proof.rows, observed.rows))
+      throw new Error("Receiving locators or owner rows changed");
   } catch (error) {
     if (isBusyArrivalRead(error)) throw error;
     throw new MoveRefusal("home-conflict", "The installed stores, row proof, or session origin no longer match the arrival.");

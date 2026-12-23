@@ -17,7 +17,10 @@ interface Group {
     omittedOlderProgressRecords?: number;
   };
 }
-type SectionInput = Omit<Group, "input"> & { prompt: string; olderProgressOmitted: boolean };
+type SectionInput = Omit<Group, "input"> & (
+  | { prompt: string; olderProgressOmitted: boolean }
+  | { checkpoint: string | null }
+);
 
 // A projection may span several pages. Only the last work fragment is complete.
 function* rows(snapshot: Snapshot, check: () => void): Generator<Row> {
@@ -162,7 +165,12 @@ export function collectInputs(snapshot: Snapshot, check: () => void): SectionInp
     }
     if (Buffer.byteLength(prompt) > 8192) {
       omitOldProgress(group);
-      prompt = encodePrompt(input);
+      prompt = JSON.stringify(input);
+      if (Buffer.byteLength(prompt) > 8192) {
+        const checkpoint = input.work.checkpoint;
+        if (checkpoint !== undefined && typeof checkpoint !== "string") throw Error("Invalid report checkpoint");
+        return { ...binding, checkpoint: checkpoint ?? null };
+      }
     }
     return { ...binding, prompt, olderProgressOmitted: input.omittedOlderProgressRecords !== undefined };
   });

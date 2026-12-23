@@ -2579,9 +2579,10 @@ ${link ? '  intercom({ action: "list", to: "machine" })     → List sessions on
       const messageId = params.messageId?.trim() || undefined;
 
       switch (action) {
-        case "list": {
+        case "list":
+        case "list-cwd": {
           try {
-            if (to !== undefined) {
+            if (action === "list" && to !== undefined) {
               if (!to.trim() || !link) return { content: [{ type: "text", text: "Remote machine list is unavailable or the machine name is empty." }], details: { error: true } };
               const sessions = await connectedClient.listSessions();
               const from = sessions.find((session): session is LocalSessionInfo => !session.remote && session.id === connectedClient.sessionId && session.address?.sessionId === currentSessionId);
@@ -2605,8 +2606,6 @@ ${link ? '  intercom({ action: "list", to: "machine" })     → List sessions on
             const listed = await connectedClient.listSessions();
             const sessions = v0 ? listed.filter(session => !session.remote) : listed;
             const currentSession = sessions.find(s => s.id === mySessionId);
-            const otherSessions = sessions.filter(s => s.id !== mySessionId);
-
             if (!currentSession) {
               return {
                 content: [{ type: "text", text: "Current session is missing from intercom session list." }],
@@ -2614,74 +2613,30 @@ ${link ? '  intercom({ action: "list", to: "machine" })     → List sessions on
               };
             }
 
+            const filterCwd = action === "list-cwd"
+              ? cwd && cwd !== "." ? resolvePath(currentSession.cwd, cwd) : currentSession.cwd
+              : undefined;
+            const otherSessions = sessions.filter(s => s.id !== mySessionId &&
+              (filterCwd === undefined || sameCwd(s.cwd, filterCwd)));
+            let emptyNote = filterCwd === undefined ? "No other sessions connected." : "No other sessions in this directory.";
+            if (filterCwd !== undefined && otherSessions.length === 0 && !sameCwd(filterCwd, currentSession.cwd)) {
+              const here = sessions.filter(s => s.id !== mySessionId && sameCwd(s.cwd, currentSession.cwd)).length;
+              if (here > 0) {
+                emptyNote += ` Your session's cwd is ${currentSession.cwd} (${here} peer${here === 1 ? "" : "s"} there) \u2014 call list-cwd without a cwd argument to list them.`;
+              }
+            }
             const prefixes = sessionIdPrefixes(sessions);
             const currentSection = `**Current session:**\n${formatSessionListRow(currentSession, currentSession.cwd, true, prefixes.get(currentSession.id)!)}`;
-            const otherSection = otherSessions.length === 0
-              ? "**Other sessions:**\nNo other sessions connected."
-              : `**Other sessions:**\n${otherSessions.map((session) => formatSessionListRow(session, currentSession.cwd, false, prefixes.get(session.id)!)).join("\n")}`;
+            const heading = filterCwd === undefined ? "**Other sessions:**" : `**Other sessions (cwd: ${filterCwd}):**`;
+            const otherSection = `${heading}\n${otherSessions.length === 0 ? emptyNote : otherSessions.map((session) => formatSessionListRow(session, currentSession.cwd, false, prefixes.get(session.id)!)).join("\n")}`;
 
             let remoteSection = "";
-            if (linkRoster && currentSession.address && link?.registerLink(currentSession.address.sessionId)) {
+            if (action === "list" && linkRoster && currentSession.address && link?.registerLink(currentSession.address.sessionId)) {
               try { remoteSection = `\n\n${formatLinkRoster(await linkRoster(_signal), link.machineLabels?.())}`; }
               catch { remoteSection = "\n\nRemote sessions are unavailable."; }
             }
             return {
               content: [{ type: "text", text: `${currentSection}\n\n${otherSection}${remoteSection}` }],
-              details: {},
-            };
-          } catch (error) {
-            return {
-              content: [{ type: "text", text: `Failed to list sessions: ${getErrorMessage(error)}` }],
-              details: { error: true },
-            };
-          }
-        }
-
-        case "list-cwd": {
-          try {
-            const mySessionId = connectedClient.sessionId;
-            const listed = await connectedClient.listSessions();
-            const sessions = v0 ? listed.filter(session => !session.remote) : listed;
-            const currentSession = sessions.find(s => s.id === mySessionId);
-
-            if (!currentSession) {
-              return {
-                content: [{ type: "text", text: "Current session is missing from intercom session list." }],
-                details: { error: true },
-              };
-            }
-
-            // Default to the current session's cwd; an explicit `cwd` overrides
-            // (relative paths resolved against it, "." meaning the current cwd).
-            const filterCwd = cwd && cwd !== "."
-              ? resolvePath(currentSession.cwd, cwd)
-              : currentSession.cwd;
-
-            const otherSessions = sessions.filter(
-              s => s.id !== mySessionId && sameCwd(s.cwd, filterCwd),
-            );
-
-            // Fail loud: filtering by a directory with no peers while the
-            // session's OWN cwd has some otherwise reads as a misleading empty
-            // result (common when a caller passes a guessed parent cwd).
-            let emptyNote = "No other sessions in this directory.";
-            if (otherSessions.length === 0 && !sameCwd(filterCwd, currentSession.cwd)) {
-              const here = sessions.filter(
-                s => s.id !== mySessionId && sameCwd(s.cwd, currentSession.cwd),
-              ).length;
-              if (here > 0) {
-                emptyNote += ` Your session's cwd is ${currentSession.cwd} (${here} peer${here === 1 ? "" : "s"} there) \u2014 call list-cwd without a cwd argument to list them.`;
-              }
-            }
-
-            const prefixes = sessionIdPrefixes(sessions);
-            const currentSection = `**Current session:**\n${formatSessionListRow(currentSession, currentSession.cwd, true, prefixes.get(currentSession.id)!)}`;
-            const otherSection = otherSessions.length === 0
-              ? `**Other sessions (cwd: ${filterCwd}):**\n${emptyNote}`
-              : `**Other sessions (cwd: ${filterCwd}):**\n${otherSessions.map((session) => formatSessionListRow(session, currentSession.cwd, false, prefixes.get(session.id)!)).join("\n")}`;
-
-            return {
-              content: [{ type: "text", text: `${currentSection}\n\n${otherSection}` }],
               details: {},
             };
           } catch (error) {
@@ -3149,36 +3104,12 @@ ${link ? '  intercom({ action: "list", to: "machine" })     → List sessions on
                     id: target.from.address?.sessionId ?? target.from.id },
                   ...(target.message.linkAsk ? { replyPeer: { remote: true } } : {}), ...route } };
             }
-            let replySource: { sessionId: string; epoch: number } | undefined;
-            if (v0 && target.from.remote) {
-              const ownSessionId = currentSessionId;
-              const sessions = await connectedClient.listSessions();
-              const from = sessions.find((session): session is LocalSessionInfo => !session.remote && session.id === connectedClient.sessionId && session.address?.sessionId === ownSessionId);
-              if (!ownSessionId || !from || from.v0HomeEpoch === undefined || v0.homeEpoch(ownSessionId) !== from.v0HomeEpoch ||
-                  !getLiveContext(ctx, generation) || client !== connectedClient || !connectedClient.isConnected()) {
-                return { content: [{ type: "text", text: V0_REFUSAL_TEXT.changed }], details: { error: true, code: "changed" } };
-              }
-              replySource = { sessionId: ownSessionId, epoch: from.v0HomeEpoch };
-            } else await resolveSessionTarget(connectedClient, target.from.id);
-            let result: Awaited<ReturnType<IntercomClient["send"]>>;
-            try {
-              result = await connectedClient.send(target.from.id, {
-                text: message,
-                ...(replySource && attachments?.length === 0 ? {} : { attachments }),
-                replyTo: target.message.id,
-              });
-            } catch (error) {
-              if (!replySource) throw error;
-              return {
-                content: [{ type: "text", text: "The reply may have arrived. Check with the asker before replying again." }],
-                details: { error: true, delivered: false, delivery: "unknown", outcomeKnown: false, retryable: false, replyTo: target.message.id },
-              };
-            }
-            if (replySource && (!getLiveContext(ctx, generation) || client !== connectedClient || !connectedClient.isConnected() ||
-                v0?.homeEpoch(replySource.sessionId) !== replySource.epoch)) {
-              return { content: [{ type: "text", text: `Delivery could not be confirmed (ID ${result.id}). Check the recipient before sending again.` }],
-                details: { error: true, delivered: false, delivery: "unknown", messageId: result.id, outcomeKnown: false, retryable: false } };
-            }
+            await resolveSessionTarget(connectedClient, target.from.id);
+            const result = await connectedClient.send(target.from.id, {
+              text: message,
+              attachments,
+              replyTo: target.message.id,
+            });
             const replyPeer = target.from.remote ? { remote: true } : { remote: false, accent: target.from.accent };
             if (!result.delivered) {
               const errorText = result.reason ?? "Session may not exist or has disconnected.";
@@ -3194,20 +3125,14 @@ ${link ? '  intercom({ action: "list", to: "machine" })     → List sessions on
               };
             }
             dismissIncomingAsk(target.message.id);
-            let transcriptWarning = "";
-            try {
-              pi.appendEntry("intercom_sent", {
-                to: target.from.name || target.from.id,
-                message: { text: message, attachments, replyTo: target.message.id },
-                messageId: result.id,
-                timestamp: Date.now(),
-              });
-            } catch (error) {
-              if (!replySource) throw error;
-              transcriptWarning = V0_TRANSCRIPT_SAVE_FAILURE;
-            }
+            pi.appendEntry("intercom_sent", {
+              to: target.from.name || target.from.id,
+              message: { text: message, attachments, replyTo: target.message.id },
+              messageId: result.id,
+              timestamp: Date.now(),
+            });
             return {
-              content: [{ type: "text", text: `Reply sent to ${stripIntercomInvisibleCharacters(target.from.name || target.from.id)}${transcriptWarning}` }],
+              content: [{ type: "text", text: `Reply sent to ${stripIntercomInvisibleCharacters(target.from.name || target.from.id)}` }],
               details: { ...deliveryDetails(result), replyTo: target.message.id, replyPeer,
                 target: resolvedToolTarget(target.from.id, result) ?? {
                   machine: target.from.remote ? target.from.machineAlias : null,

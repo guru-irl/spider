@@ -64,6 +64,7 @@ export function createPaneService<Arrival extends PaneMoveArrival>(ports: PaneSe
     catch { return undefined; }
   })();
   let stopped = false;
+  let stopping: Promise<void> | undefined;
   let machines: readonly MachineChoice[] = [];
   let sourceSelection: PaneSourceSelection | undefined;
   let facts: Readonly<Record<string, PaneTerminalFacts>> = {};
@@ -526,13 +527,15 @@ export function createPaneService<Arrival extends PaneMoveArrival>(ports: PaneSe
       void reply.then(() => { entry.settledAt = ports.clock(); }, () => { entry.settledAt = ports.clock(); });
       return response(reply);
     }, reconcile,
-    async stop() {
-      if (stopped) return;
+    stop() {
+      if (stopping) return stopping;
       stopped = true;
-      nextReconcile?.reject(new HerdrError('service-stopped', 'Presentation service stopped'));
-      nextReconcile = null;
-      abort.abort(); unsubscribe(); cancelTimer(); cancelLeaseTimer();
-      await queue; await refreshing?.catch(() => {}); await loading?.done.catch(() => {}); await renewalSweep; await Promise.all(renewing.values());
+      return stopping = Promise.resolve().then(async () => {
+        nextReconcile?.reject(new HerdrError('service-stopped', 'Presentation service stopped'));
+        nextReconcile = null;
+        abort.abort(); unsubscribe(); cancelTimer(); cancelLeaseTimer();
+        await queue; await refreshing?.catch(() => {}); await loading?.done.catch(() => {}); await renewalSweep; await Promise.all(renewing.values());
+      });
     },
   };
 }

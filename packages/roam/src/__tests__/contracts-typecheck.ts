@@ -70,7 +70,7 @@ type _StorePort = Assert<Equal<StorePort, {
   export(key: StoreKey, after: number, targetBytes: number, batchId: string, bulkBytes?: number): Promise<StoreBatchArtifact>;
 }>>;
 type _SyncService = Assert<Equal<SyncService, {
-  start(): void; stop(): void; sync(peer?: MachineId): Promise<readonly Outcome<ApplyReceipt>[]>;
+  start(): void; stop(): void; sync(peer?: MachineId): Promise<readonly (Outcome<ApplyReceipt> & { storeKey?: StoreKey })[]>;
   barriers(peer: MachineId, required: readonly StoreBarrier[]): Promise<boolean>;
   syncMoveCuts?(peer: Peer, direction: "pull" | "push", cuts: readonly StoreCut[], move?: MoveSyncOptions): Promise<readonly StoreCut[]>;
   syncGlobal?(peer: Peer): Promise<void>;

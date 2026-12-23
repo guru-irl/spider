@@ -2,19 +2,24 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 import { readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
-import type { Db } from "@spider/db-core";
+import { openDbReadOnly, type Db } from "@spider/db-core";
 import { compareHlc } from "@spider/db-core/roam/hlc";
 import { LEDGER_DESCRIPTORS, LEDGER_ENTITIES, ledgerOwnerSql } from "@spider/db-core/roam/ledger-descriptors";
+import { DESCRIPTORS } from "@spider/db-core/roam/descriptors";
+import { EVENT_POLICIES } from "@spider/db-core/roam/event-policy";
 import { assertLedgerLoser, isLedgerChange } from "@spider/db-core/roam/ledger-import";
 import { ledgerImportOwner } from "@spider/db-core/roam/row-authority";
 import { canonicalScopedJson, portableEnvelope, readScopedStoreIdentity, scopedChangeDigest, scopedHomeDigest,
   type ScopedLedgerRow } from "@spider/db-core/roam/scoped-prefix";
 import { assertHomeHistory } from "@spider/db-core/roam/upgrade-history";
 import { localEntries } from "@spider/db-core/roam/local-state";
+import { listStoreLinks, openLinkedStore, verifyStoreLink } from "@spider/db-core/roam/store-links";
+import { SESSION_ROW_ENTITIES } from "../../../db-core/src/session-row-keys";
+import { sessionRowsActive } from "@spider/db-core/roam/layout";
 import { readSeedConflict, unresolvedDependencies, verifySeedHistory } from "@spider/db-core/roam/upgrade-readback";
-import { assertMoveBinding, assertPlannedStore, readAck, readPlan, readRelease, readRoot, readUpgrade, saveRelease } from "@spider/db-core/roam/upgrade-state";
+import { assertMoveBinding, assertPlannedStore, isPlanned, isUnprovedSeed, readAck, readPlan, readRelease, readRoot, readUpgrade, saveRelease } from "@spider/db-core/roam/upgrade-state";
 import type { Completion, Cut, HomeHistory, Pin, RootProof, Sha, StoreAck } from "@spider/db-core/roam/upgrade-contracts";
-import { assertPeerAdmitted, assertReleased, releaseNativeHolder } from "../ledger-upgrade-sync";
+import { assertPeerAdmitted, assertReleased, releaseNativeHolder, sealedThrough } from "../ledger-upgrade-sync";
 import type { ExchangeSeed, GateStage, VerifyLedger } from "../ledger-upgrade-contracts";
 import { readPeerReservationDatabase } from "../journal";
 import type { Journal, Peer } from "../contracts";
@@ -27,10 +32,17 @@ export class LedgerRefusal extends Error {
     nextStep: "Run spider roam doctor on the hub and restore the verified stores before retrying." }) { super(); }
 }
 
+class OldUnplannedSession extends LedgerRefusal {
+  constructor(history = false) { super({ code: "home-unavailable",
+    message: history ? "This session has changes from before the upgrade that this machine cannot receive."
+      : "This session was in an unplanned folder before the upgrade.",
+    nextStep: "Keep the session on its current machine; moving this history to an unplanned store is not supported yet." }); }
+}
+
 export interface LedgerAccess {
   journal: Pick<Journal, "read" | "record">;
   movement(id: RelocateId): { source: SettledHome; destination: string; startedAt: number; installed: boolean;
-    capture?: readonly StoreCut[] };
+    capture?: readonly StoreCut[]; compareRows?: true };
   syncGlobal(peer: Peer): Promise<void>;
   open(key: StoreKey): Db;
   peer(machine: string): Peer;
@@ -135,6 +147,35 @@ function verifyContents(globalDb: Db, db: Db, hub: string, key: StoreKey, result
   return { through, digest };
 }
 
+export const moveRowKinds: readonly ("sessions" | "runs" | "run_events" | typeof LEDGER_ENTITIES[number])[] =
+  ["sessions", "runs", "run_events", ...LEDGER_ENTITIES];
+export type MoveRows = Record<typeof moveRowKinds[number], { count: number; digest: string }>;
+
+/** Snapshot only the moving owner's portable rows, not a sibling's writes. */
+export function moveRows(db: Db, key: StoreKey, root: string): MoveRows {
+  requireProof(isUnprovedSeed(db, key, root));
+  const read = () => Object.fromEntries(moveRowKinds.map(kind => {
+    const ledger = kind.startsWith("ledger_");
+    const d = ledger ? LEDGER_DESCRIPTORS[kind as typeof LEDGER_ENTITIES[number]] : DESCRIPTORS[kind as "sessions" | "runs" | "run_events"];
+    const owner = ledger ? `${ledgerOwnerSql(LEDGER_DESCRIPTORS[kind as typeof LEDGER_ENTITIES[number]].owner, "source", "project")}=? AND
+      ${ledgerOwnerSql(LEDGER_DESCRIPTORS[kind as typeof LEDGER_ENTITIES[number]].owner, "source", "session_id")}=?`
+      : `source.${kind === "sessions" ? "id" : "session_id"}=?`;
+    const rows = db.prepare(`SELECT ${d.columns.map(column => `source.${column}`).join(",")} FROM ${d.table} source
+      WHERE ${owner} ORDER BY source.${d.key}`).iterate(...(ledger ? [key, root] : [root]));
+    const hash = createHash("sha256").update("["); let count = 0;
+    for (const row of rows) {
+      if (count++) hash.update(",");
+      const event = row as Record<string, unknown>;
+      if (kind === "run_events" && typeof event.type === "string" && Object.hasOwn(EVENT_POLICIES, event.type) && EVENT_POLICIES[event.type] !== "inert") {
+        const { tool: _tool, summary: _summary, payload: _payload, ...identity } = event;
+        hash.update(canonicalScopedJson(identity));
+      } else hash.update(canonicalScopedJson(row));
+    }
+    return [kind, { count, digest: hash.update("]").digest("hex") }];
+  })) as MoveRows;
+  return db.raw.inTransaction ? read() : db.raw.transaction(read).deferred();
+}
+
 function completion(proof: RootProof) {
   return proof.kind === "native" ? proof.enrollment : proof.kind === "waiting" ? proof.expected : proof.value;
 }
@@ -151,14 +192,24 @@ export function assertLedgerArrival(globalDb: Db, local: Db, hub: string, home: 
     const key = receiver.store.storeKey;
     assertPlannedStore(globalDb, key, local);
     const store = readUpgrade(local);
-    if (store.kind === "fresh" || store.kind === "noLegacy") {
-      const global = readUpgrade(globalDb);
+    const global = readUpgrade(globalDb);
+    if ((store.kind === "fresh" || store.kind === "noLegacy") && (global.kind === "fresh" || global.kind === "noLegacy")) {
       assertNoUpgradeEvidence(globalDb);
-      requireProof((global.kind === "fresh" || global.kind === "noLegacy") &&
-        receiver.store.machineId === home.machineId && home.state !== "moving");
+      requireProof(receiver.store.machineId === home.machineId && home.state !== "moving");
       // Legacy membership can precede import or the first local startup upsert.
       const parent = local.prepare("SELECT parent_session_id FROM sessions WHERE id=?").pluck().get(root);
       requireProof(parent === null || (parent === undefined && stage === "legacy-activation"));
+      return;
+    }
+    if (!readRelease(home.machineId === hub ? globalDb : local, key, root)) {
+      requireProof(isUnprovedSeed(local, key, root));
+      requireUnreleasedHistory(globalDb, root);
+      requireProof(receiver.store.machineId === home.machineId && home.state !== "moving" &&
+        same(readScopedStoreIdentity(local), readScopedStoreIdentity(accessLinked(globalDb, key, local))) &&
+        same(homeChain(globalDb, root).at(-1)?.body, recordedHome(home)) &&
+        same(globalDb.prepare(`SELECT machine_id AS machineId,session_id AS sessionId,epoch,state,destination,
+          move_id AS moveId,updated_at AS updatedAt FROM session_homes WHERE session_id=?`).get(root), home) &&
+        local.prepare("SELECT 1 FROM sessions WHERE id=? AND parent_session_id IS NULL").get(root));
       return;
     }
     assertMoveBinding(globalDb, local, root);
@@ -242,6 +293,28 @@ function checkMovement(db: Db, local: Db, access: LedgerAccess, home: MovingHome
   return { ...movement, uninstalled: undo && !installed ? home.destination : null };
 }
 
+export function assertSeeded(local: Db, root: string, imported = false): void {
+  requireProof(local.prepare("SELECT 1 FROM roam_meta WHERE id=1 AND capture_enabled=1 AND roamable=1 AND importing=0 AND problem IS NULL").get());
+  const progress = local.prepare("SELECT entity,complete FROM roam_seed_progress WHERE session_id=?").all(root) as { entity: string; complete: number }[];
+  const required = ["sessions", "runs", "run_events", ...LEDGER_ENTITIES, ...(sessionRowsActive(local) ? SESSION_ROW_ENTITIES : [])];
+  const complete = required.every(entity => progress.some(entry => entry.entity === entity && entry.complete === 1));
+  requireProof(complete || (imported || local.prepare("SELECT 1 FROM roam_sessions WHERE session_id=? AND epoch>1").get(root)) && !progress.length);
+  for (const entity of required) {
+    const ledger = entity.startsWith("ledger_");
+    const d = ledger ? LEDGER_DESCRIPTORS[entity as typeof LEDGER_ENTITIES[number]] : DESCRIPTORS[entity as keyof typeof DESCRIPTORS];
+    const owner = ledger ? ledgerOwnerSql(LEDGER_DESCRIPTORS[entity as typeof LEDGER_ENTITIES[number]].owner, "source", "session_id")
+      : `source.${entity === "sessions" ? "id" : "session_id"}`;
+    requireProof(!local.prepare(`SELECT 1 FROM ${d.table} source WHERE ${owner}=? AND NOT EXISTS
+      (SELECT 1 FROM roam_versions v WHERE v.entity=? AND v.row_key=source.${d.key} AND v.deleted=0) LIMIT 1`).get(root, entity));
+  }
+  requireProof(local.prepare("SELECT 1 FROM sessions WHERE id=? AND parent_session_id IS NULL").get(root));
+}
+
+function accessLinked(globalDb: Db, key: StoreKey, local: Db): Db {
+  requireProof(verifyStoreLink(globalDb, key).file === local.raw.name);
+  return local;
+}
+
 function inspect(db: Db, access: LedgerAccess | undefined, request: RelocateRequest, home: RelocateHome | null, stage: GateStage) {
   const store = readUpgrade(db);
   if (store.kind === "fresh" || store.kind === "noLegacy") {
@@ -257,6 +330,42 @@ function inspect(db: Db, access: LedgerAccess | undefined, request: RelocateRequ
     move_id AS moveId, updated_at AS updatedAt FROM session_homes WHERE session_id=?`).get(root) as RelocateHome | (Omit<SettledHome, "state"> & { state: null }) | undefined;
   if (current?.state != null) requireProof(same(home, current) && same(homeChain(db, root).at(-1)?.body, recordedHome(current)));
   else requireProof(!home || stage === "initialize" && home.sessionId === root);
+  const released = plan.holders.some(pin => pin.machine === plan.hub && pin.key.startsWith("worktree:") && readRelease(db, pin.key, root));
+  if (!released) {
+    try {
+    requireUnreleasedHistory(db, root);
+    if (request.destinationMachine !== plan.hub) requireProof(access.peer(request.destinationMachine).machineId === request.destinationMachine);
+    const links = listStoreLinks(db).filter(link => link.key.startsWith("worktree:"));
+    requireProof(plan.holders.filter(pin => pin.machine === plan.hub && pin.key.startsWith("worktree:")).every(pin => links.some(link => link.key === pin.key && same(identity(pin), readScopedStoreIdentity(access.open(pin.key))))));
+    const candidates = links.flatMap(link => {
+      const local = access.open(link.key);
+      accessLinked(db, link.key, local);
+      const row = local.prepare("SELECT parent_session_id,origin_machine FROM sessions WHERE id=?").get(root) as
+        { parent_session_id: string | null; origin_machine: string } | undefined;
+      const proof = readUpgrade(local);
+      if (!row) { if ("manifest" in proof) requireProof(isUnprovedSeed(local, link.key, root)); return []; }
+      if (!isPlanned(plan, plan.hub, link.key) && "manifest" in proof && proof.sessions?.includes(root)) throw new OldUnplannedSession();
+      requireProof(row.parent_session_id === null);
+      requireProof(isUnprovedSeed(local, link.key, root));
+      if (request.destinationMachine !== plan.hub && !isPlanned(plan, request.destinationMachine, link.key) &&
+          local.prepare(`SELECT 1 FROM roam_versions v JOIN roam_changes c ON c.change_id=v.change_id
+            AND c.entity=v.entity AND c.row_key=v.row_key WHERE c.seq<=? AND (c.writer_session=? OR
+              (c.entity='sessions' AND c.row_key=?) OR json_extract(coalesce(c.wire_json,c.body_json),'$.session_id')=?) LIMIT 1`)
+            .get(sealedThrough(local), root, root, root)) throw new OldUnplannedSession(true);
+      assertSeeded(local, root, row.origin_machine !== plan.hub);
+      const gaps = unresolvedDependencies(local, link.key);
+      requireProof(!gaps.all && !gaps.roots.has(root) && !localEntries(local, "bulk-apply").length);
+      return [{ key: link.key, receiver: readScopedStoreIdentity(local), origin: row.origin_machine }];
+    });
+    requireProof(candidates.length === 1 && (current || !home || home.machineId === candidates[0].origin) &&
+      (current?.state !== "moving" || access.movement(current.moveId).compareRows === true));
+    return { kind: "unreleased" as const, unreleased: candidates[0] };
+    } catch (error) {
+      if (error instanceof OldUnplannedSession) throw error;
+      throw new LedgerRefusal({ code: "home-unavailable", message: "This session can't move yet.",
+        nextStep: "Its move preparation or store proof is incomplete or changed. Run spider roam doctor on the hub before retrying." });
+    }
+  }
   const matches = [];
   for (const sender of plan.holders) {
     if (sender.machine !== plan.hub || !sender.key.startsWith("worktree:")) continue;
@@ -298,9 +407,9 @@ function inspect(db: Db, access: LedgerAccess | undefined, request: RelocateRequ
     })();
     requireProof(new Set(pins.map(pin => pin.machine)).size === pins.length);
     requireProof(pins.some(pin => pin.machine === value.home.machine && pin.stream === value.home.stream && pin.instance === value.home.instance));
-    if (home) requireProof(pins.some(pin => pin.machine === home.machineId));
+    if (home) requireProof(isPlanned(plan, home.machineId, key));
     if (stage !== "initialize" && (stage !== "enter" || current)) {
-      requireProof(pins.some(pin => pin.machine === request.destinationMachine));
+      requireProof(isPlanned(plan, request.destinationMachine, key));
     }
     const participants = pins.map(receiver => {
       const ack = readAck(db, key, receiver.machine);
@@ -313,17 +422,17 @@ function inspect(db: Db, access: LedgerAccess | undefined, request: RelocateRequ
       if (remote) requireProof(peer?.machineId === receiver.machine);
       return { receiver, ack: { ...ack, entries }, peer };
     });
-    matches.push({ sender, release, participants, value, cut, frozen, movement, planDigest: plan.digest, current: current ?? null });
+    matches.push({ kind: "released" as const, sender, release, participants, value, cut, frozen, movement, planDigest: plan.digest, current: current ?? null });
   }
   if (!matches.length) throw new LedgerRefusal({ code: "home-unavailable", message: "This session can't move yet.",
-    nextStep: "Its folder or session wasn't set up for moves before the 22 December upgrade. Nothing is damaged." });
+    nextStep: "Its move preparation or store proof is incomplete or changed. Run spider roam doctor on the hub before retrying." });
   requireProof(matches.length === 1);
   return matches[0];
 }
 
 // A verification lives for one locked operation only. A retry must observe
 // the files again, even when the previous command reached the same stage.
-type WriteCheck = { db: Db; request: RelocateRequest; home: RelocateHome | null; stage: GateStage; recheck(): void };
+type WriteCheck = { db: Db; request: RelocateRequest; home: RelocateHome | null; stage: GateStage; unreleased?: boolean; recheck(): void };
 const operation = new AsyncLocalStorage<{ check?: WriteCheck }>();
 export function withLedgerOperation<T>(run: () => Promise<T>): Promise<T> {
   const scope: { check?: WriteCheck } = {};
@@ -407,7 +516,7 @@ export function createLedgerGate(db: Db, access?: LedgerAccess): VerifyLedger {
       const evidence = read();
       const pinned = canonicalScopedJson([request, home, evidence]);
       const unchanged = () => canonicalScopedJson([request, home, read()]) === pinned;
-      if (evidence) {
+      if (evidence?.kind === "released") {
         requireProof(access && !db.raw.inTransaction);
         const { sender, participants, value, cut } = evidence;
         for (const { receiver, ack, peer } of participants) {
@@ -446,10 +555,10 @@ export function createLedgerGate(db: Db, access?: LedgerAccess): VerifyLedger {
         }
       }
       if (scope) {
-        scope.check = { db, request, home, stage, recheck() {
+        scope.check = { db, request, home, stage, unreleased: evidence?.kind === "unreleased", recheck() {
           try {
             requireProof(unchanged());
-            if (evidence?.frozen && home?.state === "moving") {
+            if (evidence?.kind === "released" && evidence.frozen && home?.state === "moving") {
               const records = access?.journal.read(home.moveId).filter(row => row.action === frozenAction);
               requireProof(records?.length === 1 && same(records[0].result, evidence.frozen));
             }
@@ -468,6 +577,29 @@ function homeChain(db: Db, root: string) {
   const rows = db.prepare(`SELECT ${projection} FROM roam_changes
     WHERE entity='session_homes' AND row_key=? ORDER BY seq`).all(root) as ScopedLedgerRow[];
   return rows.map(row => portableEnvelope(row, "global"));
+}
+
+function requireUnreleasedHistory(db: Db, root: string): void {
+  requireProof(!db.prepare("SELECT 1 FROM roam_home_actions WHERE session_id=?").get(root) &&
+    homeChain(db, root).every(change => change.schema === 15));
+}
+
+function unscopedStopIsUnreleased(db: Db, root: string): boolean {
+  requireUnreleasedHistory(db, root);
+  let matches = 0;
+  const plan = readPlan(db), links = listStoreLinks(db).filter(item => item.key.startsWith("worktree:"));
+  requireProof(plan.holders.filter(pin => pin.machine === plan.hub && pin.key.startsWith("worktree:")).every(pin => links.some(link => link.key === pin.key)));
+  for (const link of links) {
+    const local = openLinkedStore(db, link, file => openDbReadOnly(file, { busyTimeoutMs: 0 }));
+    try {
+      const pin = plan.holders.find(item => item.machine === plan.hub && item.key === link.key);
+      if (pin) requireProof(same(identity(pin), readScopedStoreIdentity(local)));
+      const unproved = isUnprovedSeed(local, link.key, root);
+      if ("manifest" in readUpgrade(local)) requireProof(unproved);
+      if (local.prepare("SELECT 1 FROM sessions WHERE id=?").get(root) && unproved) matches++;
+    } finally { local.close(); }
+  }
+  return matches === 1;
 }
 
 function recordedHome(home: RelocateHome) {
@@ -495,7 +627,10 @@ function appendTip(db: Db, expected: RelocateHome | null, next: RelocateHome): v
     saveRelease(db, pin.key, { ...release, tip });
     linked = true;
   }
-  requireProof(linked);
+  // Stop has no relocation operation scope, so check the same frozen-root proof locally.
+  requireProof(linked || operation.getStore()?.check?.unreleased || expected?.state === "running" &&
+    next.state === "stopped" && next.machineId === expected.machineId && next.moveId === expected.moveId &&
+    unscopedStopIsUnreleased(db, root));
 }
 
 export function advanceInitialLineage(db: Db, next: RelocateHome): void {

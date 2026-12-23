@@ -86,6 +86,15 @@ for (const style of ["text", "nerd"] as const) {
   });
 }
 
+it("shows the run name and role in both launch cards and completion notices", () => {
+  const launch = result({ run: { name: "build", agent: "reviewer", status: "done" } }).join("\n");
+  const notice = plain(renderSubagentDone({ details: { name: "build", agent: "reviewer", status: "done" } }, {}, theme, "text").render(80)).join("\n");
+  expect(launch).toContain("build · reviewer");
+  expect(notice).toContain("build · reviewer");
+  const unnamed = result({ run: { status: "running" } }).join("\n");
+  expect(unnamed).toContain("worker");
+});
+
 it("keeps Ledger field paragraphs inside the card and reveals the rest on expansion", () => {
   const args = { action: "ledger", op: "field", id: "L1", field: "goal" };
   const details = { rows: [{ id: "work-one", text: "Check the manifest\n\nThen read the logs" }] } satisfies ToolReply["details"];

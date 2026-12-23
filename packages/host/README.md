@@ -60,7 +60,6 @@ Other actions live in sibling packages, including search, exec, memory, Ledger w
 | `run-view/` | Draws the child transcript, composer and usage footer. Reads the same verified transcript source as the Herdr viewer and sends steers through the owned-run action. |
 | `agents/run-source.ts` | Reads `runs` and `run_events` for the current session from the DB and subscribes to the `run_events` bus. |
 | `agents/actions.ts` | Agent interaction stubs for the UI (message, interrupt, resume, follow). Failures are ignored. |
-| `legacy-removal.ts` | Tries to unregister the deprecated legacy tool names so that `spider` replaces them. Failures are ignored. |
 | `config-reload.ts` | A config reloader that re-reads the merged config and applies the live toggles again. |
 | `embeddings.ts` | Loads fastembed on first use, and holds the embedding config defaults. |
 | `herdr/data-source.ts` | `createHerdrDataSource` builds each session's Herdr feed rows from the run store, bounded Ledger preview, triggers, usage pace, and pending approvals. `budgetNotifications` turns a pace summary into the 80 percent, 100 percent, and projected budget notices. |
@@ -148,9 +147,6 @@ Slash commands use the same `dispatch` path. They render through the same
   the organism action deps to run curate on demand.
 - Registration does not start the background embed worker. If no vectors exist,
   `recall` falls back to full-text search.
-- `legacy-removal.ts` does nothing on the current pi build, because that build
-  has no `unregisterTool` API. The file stays as a tested manifest, and it
-  still works if pi adds such an API.
 
 ## See also
 

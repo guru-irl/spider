@@ -674,7 +674,7 @@ describe('sidebar look on the finished mods', () => {
     expect(order.at(-1)).toEqual(['t1', 't9']);
   });
 
-  it('places a centred fold chevron before the agent icon without shifting childless icons', async () => {
+  async function checkedFoldFixture() {
     const clones = await readFinishedMods();
     const now = Date.now(), program = { name: 'pi', icon: 'mods/pi.svg', tint: true, agent: true };
     const mains = [{ address: 't1', pane: 'p1', status: 'idle', seq: 1, program }, { address: 't9', pane: 'p9', status: 'idle', seq: 2, program }];
@@ -685,7 +685,7 @@ describe('sidebar look on the finished mods', () => {
       shared: () => null, setShared: () => {}, setAgentOrder: () => {}, props: () => props, layout: () => ({ id: 'sidebar', size: { px: 268 } }), run: () => {}, localStorage: { removeItem: () => {}, getItem: () => null, setItem: () => {} } });
     const view = new Agents(); view.folded = new Set(); view.changed = {}; view.pendingPins = []; view.migratingPins = new Set(); view.spiderFeeds = [feed]; view.listed = new Map();
     const cx = { notify() {}, stop_propagation() {} };
-    let root = view.render({});
+    const root = view.render({});
     for (const id of ['t1']) {
       const slot = all(root).find(node => node.id === `fold-slot-${id}`)!;
       expect(slot).toBeDefined();
@@ -702,6 +702,12 @@ describe('sidebar look on the finished mods', () => {
     expect(rowNodes.findIndex(node => node.id === 'fold-slot-t1')).toBeLessThan(rowNodes.findIndex(node => node.id === 'agent-pin-t1'));
     expect(call(all(root).find(node => node.id === 'sub-t2')!, 'pl')).toEqual([66]);
     expect(call(all(root).find(node => node.id === 'finished-toggle-t1')!, 'pl')).toEqual([45]);
+    return { view, cx, root, chevron };
+  }
+
+  it('places a centred fold chevron before the agent icon without shifting childless icons', async () => {
+    const { view, cx, root: initial, chevron } = await checkedFoldFixture();
+    let root = initial;
     chevron.click!({}, cx); root = view.render({});
     expect(all(root).map(node => node.id)).not.toContain('sub-t2');
     all(root).find(node => node.id === 'fold-left-t1')!.click!({}, cx); root = view.render({});
@@ -709,33 +715,8 @@ describe('sidebar look on the finished mods', () => {
   });
 
   it('puts a fixed fold slot before parent icons and a running-only pill on folded rows', async () => {
-    const clones = await readFinishedMods();
-    const now = Date.now(), program = { name: 'pi', icon: 'mods/pi.svg', tint: true, agent: true };
-    const mains = [{ address: 't1', pane: 'p1', status: 'idle', seq: 1, program }, { address: 't9', pane: 'p9', status: 'idle', seq: 2, program }];
-    const child = { address: 't2', parent: 't1', state: 'live', status: 'blocked', labels: {}, name: 'live child' };
-    const feed = { sessionId: 'session-one', generation: 'generation', updatedAt: now, lifecycle: 'live', owner: { sessionId: 'session-one', name: 'planner', terminal: ownerTerminal('t1') }, ipc: null,
-      runs: { rows: [{ id: 'finished', ownerSessionId: 'session-one', name: 'finished', status: 'done', viewer: null, finishedAt: now - 1000 }] } };
-    const Agents = loadView(clones.agents, { agents: () => mains, terminals: () => [child], panes: () => [], focused: () => null, spaces: () => [], theme: () => palette,
-      shared: () => null, setShared: () => {}, setAgentOrder: () => {}, props: () => props, layout: () => ({ id: 'sidebar', size: { px: 268 } }), run: () => {}, localStorage: { removeItem: () => {}, getItem: () => null, setItem: () => {} } });
-    const view = new Agents(); view.folded = new Set(); view.changed = {}; view.pendingPins = []; view.migratingPins = new Set(); view.spiderFeeds = [feed]; view.listed = new Map();
-    const cx = { notify() {}, stop_propagation() {} };
-    let root = view.render({});
-    for (const id of ['t1']) {
-      const slot = all(root).find(node => node.id === `fold-slot-${id}`)!;
-      expect(slot).toBeDefined();
-      expect(call(slot, 'size')).toEqual([11]);
-    }
-    expect(all(root).find(node => node.id === 'fold-left-t9')).toBeUndefined();
-    expect(all(root).find(node => node.id === 'fold-slot-t9')).toBeUndefined();
-    expect(call(all(root).find(node => node.id === 'agent-pin-t1')!, 'left')).toEqual(call(all(root).find(node => node.id === 'agent-pin-t9')!, 'left'));
-    const chevron = all(root).find(node => node.id === 'fold-left-t1')!;
-    for (const method of ['flex', 'items_center', 'justify_center', 'flex_none']) expect(call(chevron, method)).toEqual([]);
-    expect(all(root).find(node => node.id === 'finished-toggle-t9')).toBeUndefined();
-    const row = all(root).find(node => node.id === 'ag-t1')!;
-    const rowNodes = [row, ...row.children.flatMap(all)];
-    expect(rowNodes.findIndex(node => node.id === 'fold-slot-t1')).toBeLessThan(rowNodes.findIndex(node => node.id === 'agent-pin-t1'));
-    expect(call(all(root).find(node => node.id === 'sub-t2')!, 'pl')).toEqual([66]);
-    expect(call(all(root).find(node => node.id === 'finished-toggle-t1')!, 'pl')).toEqual([45]);
+    const { view, cx, root: initial } = await checkedFoldFixture();
+    let root = initial;
     all(root).find(node => node.id === 'finished-toggle-t1')!.click!({}, cx); root = view.render({});
     expect(all(root).map(node => node.id)).toContain('sub-finished');
     all(root).find(node => node.id === 'fold-left-t1')!.click!({}, cx); root = view.render({});

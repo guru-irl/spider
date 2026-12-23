@@ -274,6 +274,13 @@ export function stageFoldedPauses(snapshot: Snapshot): void {
   }, "immediate")();
 }
 
+/** The same factual text is used for bulk and individual digest sections. */
+export function digestSectionText(checkpoint: string | null, excerpt: (text: string, width: number) => string): string {
+  const cleaned = checkpoint === null ? "No checkpoint yet." : stripVTControlCharacters(excerpt(checkpoint, 200))
+    .replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, " ").replace(/\s+/gu, " ").trim() || "…";
+  return cleaned.length <= 200 ? cleaned : cleaned.slice(0, 199).replace(/[\uD800-\uDBFF]$/u, "") + "…";
+}
+
 /** For backlogs larger than the model budget, use current facts rather than
  * paging through every historical event. Publication still binds the full
  * goals, next actions, blockers and evidence and checks every revision. */
@@ -304,10 +311,7 @@ export function stageLedgerDigest(snapshot: Snapshot, excerpt: (text: string, wi
       if (unchanged) {
         submitDraft(snapshot, { kind: "paused", id, sourceRevision });
       } else {
-        const cleaned = checkpoint === null ? "No checkpoint yet." : stripVTControlCharacters(excerpt(checkpoint, 200))
-          .replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, " ").replace(/\s+/gu, " ").trim() || "…";
-        const text = cleaned.length <= 200 ? cleaned : cleaned.slice(0, 199).replace(/[\uD800-\uDBFF]$/u, "") + "…";
-        submitDraft(snapshot, { kind: "section", id, sourceRevision, text, referenceIds: "all" });
+        submitDraft(snapshot, { kind: "section", id, sourceRevision, text: digestSectionText(checkpoint, excerpt), referenceIds: "all" });
       }
     }
     const totals: string[] = [], topics: string[] = [];

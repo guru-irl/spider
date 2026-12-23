@@ -19,6 +19,7 @@ import {
   type SnapshotPorts,
 } from "@spider/ledger";
 import type { LedgerGrant } from "./authority";
+import { logLedgerError } from "./error-log";
 import { reportNotices, type LocalHistory, type ReportNotices } from "./notices";
 import { runReporter, type ReporterRun } from "./reporter";
 
@@ -82,7 +83,8 @@ export function createReportFlow(grant: LedgerGrant, host: ReportHost): ReportFl
   async function draft(request: RequestId, controller: AbortController, direct?: ParentDraft): Promise<ReportOutcome> {
     let snapshot: Snapshot | undefined;
     let deadline = Infinity;
-    const fail = (reason: string): ReportOutcome => {
+    const fail = (reason: string, error: unknown = new Error(reason)): ReportOutcome => {
+      if (active === controller && !controller.signal.aborted && !host.signal.aborted) logLedgerError("status", error);
       update(controller, { kind: "failed", reason, at: Date.now() });
       return { status: "pending" };
     };
@@ -109,11 +111,12 @@ export function createReportFlow(grant: LedgerGrant, host: ReportHost): ReportFl
         const model = host.resolveModel();
         if (!model) return fail("No report model is available.");
         const writingInstructions = host.writingInstructions?.();
+        let error: unknown;
         const result = await runReporter({ db, owner, request, runId, ports, model, signal,
-          skills: host.skills, maxTurns: host.maxTurns, writingInstructions,
+          skills: host.skills, maxTurns: host.maxTurns, writingInstructions, onError: cause => { error = cause; },
           warnInstructionsOmitted: () => host.warnInstructionsOmitted?.() });
         if (result.status === "incomplete") return fail(performance.now() >= deadline
-          ? "The report took too long." : "The model did not finish the report.");
+          ? "The report took too long." : "The model did not finish the report.", error);
         snapshot = result.snapshot;
       }
       // publishReport checks the original run and grant again inside its transaction.
@@ -121,11 +124,11 @@ export function createReportFlow(grant: LedgerGrant, host: ReportHost): ReportFl
       update(controller, { kind: "published" });
       const delivery = await notices.deliverNotice(publication.publicationId).catch(() => "pending" as const);
       return { status: "published", publication, delivery };
-    } catch {
+    } catch (error) {
       if (snapshot) {
         try { cancelSnapshot(snapshot); } catch { /* Frozen homes cannot clean up locally. */ }
       }
-      return fail(performance.now() >= deadline ? "The report took too long." : "The report could not be saved.");
+      return fail(performance.now() >= deadline ? "The report took too long." : "The report could not be saved.", error);
     } finally {
       if (active === controller) active = undefined;
     }

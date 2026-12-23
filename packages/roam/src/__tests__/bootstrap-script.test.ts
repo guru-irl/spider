@@ -454,6 +454,22 @@ it("reports an expired explicit unit as absent when systemd returns unloaded pro
   expect(system.run(bootstrap.BOOTSTRAP_SCRIPT)).toMatchObject({ value: { core: { unit: null, unitExists: false, unitOwned: false, transient: null, socketOwned: true } } });
 });
 
+it.each([
+  ["punctuation", "core/one+two="],
+  ["maximum length", "a".repeat(4096)],
+])("accepts a transport-valid core ID with %s", (_label, coreId) => {
+  const system = fakeSystem();
+  system.setInput({ pi: bootstrapPeer.pi, cli: bootstrapPeer.cli, checks: [], coreUnit: null, coreId });
+  system.commands.set(`${bootstrapPeer.core} server status --json`, { status: 0, stdout: JSON.stringify({ core: { id: coreId }, pid: 4321 }) });
+  expect(system.run(bootstrap.BOOTSTRAP_SCRIPT)).toMatchObject({ value: { core: { unit: "herdr-core.service", unitOwned: true } } });
+});
+
+it.each([["empty", ""], ["too long", "a".repeat(4097)], ["control", "core\nother"], ["delete", "core\u007fother"]])("rejects a transport-invalid core ID: %s", (_label, coreId) => {
+  const system = fakeSystem();
+  system.setInput({ pi: bootstrapPeer.pi, cli: bootstrapPeer.cli, checks: [], coreUnit: null, coreId });
+  expect(system.run(bootstrap.BOOTSTRAP_SCRIPT)).toEqual({ version: 1, kind: "inventory", error: "bootstrap-probe-failed" });
+});
+
 it("discovers only the hc service whose main PID is the configured core", () => {
   const system = fakeSystem(), dir = "/home/fixture/.config/systemd/user";
   system.entries.delete(`${dir}/herdr-core.service`);

@@ -7,22 +7,6 @@ import { parseCandidates } from "../aux-model.js";
 /** Total system prompt cap includes the full rubric, catalog, instructions and memory data. */
 export const LEARNER_PROMPT_BYTE_CAP = 180000;
 
-// ---------------------------------------------------------------------------
-// Review-prompt strings initially ported from Hermes background_review.py.
-// The combined prompt uses a stricter zero-default memory policy; skill
-// proposals also default to zero and receive the bundled authoring rubric.
-// ---------------------------------------------------------------------------
-
-export const MEMORY_REVIEW_PROMPT: string =
-  "Review the conversation above and consider saving to memory if appropriate.\n\n" +
-  "Focus on:\n" +
-  "1. Has the user revealed things about themselves — their persona, desires, " +
-  "preferences, or personal details worth remembering?\n" +
-  "2. Has the user expressed expectations about how you should behave, their work " +
-  "style, or ways they want you to operate?\n\n" +
-  "If something stands out, save it using the memory tool. " +
-  "If nothing is worth saving, just say 'Nothing to save.' and stop.";
-
 export const SKILL_REVIEW_PROMPT: string =
   "Most sessions produce no skill. Propose one only when the session revealed a reusable technique that future sessions in different tasks would need.\n" +
   "Propose NEW skills only. If an existing skill covers the technique or seems wrong, stay silent; this staging format cannot patch existing skills.\n" +

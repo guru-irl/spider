@@ -141,9 +141,10 @@ export interface StorePort {
   accept(key: StoreKey, artifact: StoreBatchArtifact, beforeApply?: () => void, movePriority?: boolean): Promise<ApplyReceipt>;
   export(key: StoreKey, after: number, targetBytes: number, batchId: string, bulkBytes?: number): Promise<StoreBatchArtifact>;
 }
+export type SyncOutcome = Outcome<ApplyReceipt> & { storeKey?: StoreKey };
 export interface SyncService {
   start(): void; stop(): void;
-  sync(peer?: MachineId): Promise<readonly Outcome<ApplyReceipt>[]>;
+  sync(peer?: MachineId): Promise<readonly SyncOutcome[]>;
   barriers(peer: MachineId, required: readonly StoreBarrier[]): Promise<boolean>;
   syncMoveCuts?(peer: Peer, direction: "pull" | "push", cuts: readonly StoreCut[], move?: MoveSyncOptions): Promise<readonly StoreCut[]>;
   /** Home publication is ordinary global replication, not a move-store operation. */

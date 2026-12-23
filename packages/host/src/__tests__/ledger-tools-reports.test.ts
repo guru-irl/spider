@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, linkSync, mkdirSync, readFileSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { paths } from "@spider/db-core";
 import { expect, it, vi } from "vitest";
@@ -19,6 +19,8 @@ async function setup(converted: boolean) {
   await f.start();
   const result = converted ? await f.execute({ action: "ledger", op: "list" }) : await f.execute(add, "add");
   expect(result.isError, result.content[0].text).not.toBe(true);
+  // The initial add can launch a failed report; these tests inspect later diagnostics.
+  rmSync(join(paths.globalRoot, "logs", "ledger"), { recursive: true, force: true });
   return { f, id: result.details.rows[0].id };
 }
 

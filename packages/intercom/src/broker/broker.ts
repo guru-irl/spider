@@ -2174,54 +2174,25 @@ class IntercomBroker {
               changed = true;
             }
           }
-          if (clientMessage.status !== undefined) {
-            if (typeof clientMessage.status !== "string") {
-              throw new Error("Invalid presence status");
-            }
-            if (session.info.status !== clientMessage.status) {
-              session.info.status = clientMessage.status;
+          for (const key of ["status", "model"] as const) {
+            const value = clientMessage[key];
+            if (value === undefined) continue;
+            if (typeof value !== "string") throw new Error(`Invalid presence ${key}`);
+            if (session.info[key] !== value) {
+              session.info[key] = value;
               changed = true;
             }
           }
-          if (clientMessage.model !== undefined) {
-            if (typeof clientMessage.model !== "string") {
-              throw new Error("Invalid presence model");
-            }
-            if (session.info.model !== clientMessage.model) {
-              session.info.model = clientMessage.model;
-              changed = true;
-            }
-          }
-          // Context-usage fields: a number updates, an explicit null CLEARS (the
-          // value is unknown right after a compaction, so delete rather than carry
-          // the stale-high value forward), undefined leaves the field untouched.
-          if (clientMessage.contextPct !== undefined) {
-            if (clientMessage.contextPct === null) {
-              if (session.info.contextPct !== undefined) { delete session.info.contextPct; changed = true; }
-            } else if (typeof clientMessage.contextPct !== "number") {
-              throw new Error("Invalid presence contextPct");
-            } else if (session.info.contextPct !== clientMessage.contextPct) {
-              session.info.contextPct = clientMessage.contextPct;
-              changed = true;
-            }
-          }
-          if (clientMessage.contextTokens !== undefined) {
-            if (clientMessage.contextTokens === null) {
-              if (session.info.contextTokens !== undefined) { delete session.info.contextTokens; changed = true; }
-            } else if (typeof clientMessage.contextTokens !== "number") {
-              throw new Error("Invalid presence contextTokens");
-            } else if (session.info.contextTokens !== clientMessage.contextTokens) {
-              session.info.contextTokens = clientMessage.contextTokens;
-              changed = true;
-            }
-          }
-          if (clientMessage.contextWindow !== undefined) {
-            if (clientMessage.contextWindow === null) {
-              if (session.info.contextWindow !== undefined) { delete session.info.contextWindow; changed = true; }
-            } else if (typeof clientMessage.contextWindow !== "number") {
-              throw new Error("Invalid presence contextWindow");
-            } else if (session.info.contextWindow !== clientMessage.contextWindow) {
-              session.info.contextWindow = clientMessage.contextWindow;
+          // Context fields: null clears, undefined leaves the old value untouched.
+          for (const key of ["contextPct", "contextTokens", "contextWindow"] as const) {
+            const value = clientMessage[key];
+            if (value === undefined) continue;
+            if (value === null) {
+              if (session.info[key] !== undefined) { delete session.info[key]; changed = true; }
+            } else if (typeof value !== "number") {
+              throw new Error(`Invalid presence ${key}`);
+            } else if (session.info[key] !== value) {
+              session.info[key] = value;
               changed = true;
             }
           }
@@ -2436,15 +2407,6 @@ class IntercomBroker {
     this.prunePendingAskRecords(now);
     for (const [messageId, edge] of this.askEdges) {
       if (now - edge.createdAt > this.askTimeoutMs) {
-        this.askEdges.delete(messageId);
-        this.removePendingAskRecord(messageId, edge.scopeId);
-      }
-    }
-  }
-
-  private clearAskEdgesForSession(sessionKey: string): void {
-    for (const [messageId, edge] of this.askEdges) {
-      if (edge.from === sessionKey || edge.to === sessionKey) {
         this.askEdges.delete(messageId);
         this.removePendingAskRecord(messageId, edge.scopeId);
       }

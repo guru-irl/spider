@@ -30,6 +30,12 @@ describe("readCappedFile", () => {
     }
   });
 
+  it.skipIf(process.platform === "freebsd")("returns empty when the path is a directory", () => {
+    const dir = paths.scratch("project", process.cwd());
+    expect(readCappedFile(dir, Number.MAX_SAFE_INTEGER)).toEqual({ text: "", truncated: false });
+    expect(readCappedFile(dir, 1)).toEqual({ text: "", truncated: false });
+  });
+
   it("returns empty, non-truncated content for a file that doesn't exist", () => {
     const r = readCappedFile("/no/such/path/ever", 1000);
     expect(r).toEqual({ text: "", truncated: false });

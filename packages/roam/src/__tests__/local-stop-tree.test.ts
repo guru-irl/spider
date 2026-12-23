@@ -10,6 +10,20 @@ vi.mock("node:child_process", async (original) => {
   return { ...childProcess, execFile };
 });
 
+it("accepts a negative system UID without hiding an owned process", async () => {
+  const owner = 83001, child = 83002, uid = process.getuid!();
+  list.mockResolvedValueOnce({ stdout: `7 1 7 -2 S system\n${owner} 1 ${owner} ${uid} S shell\n${child} ${owner} ${owner} ${uid} S pi` });
+  const probe = vi.spyOn(identities, "processStartIdentity").mockReturnValue("current-birth");
+  try {
+    expect((await localProcessTree(owner)).descendants).toEqual([{ pid: child, startIdentity: "current-birth", command: "pi" }]);
+  } finally { probe.mockRestore(); }
+});
+
+it("refuses an unreadable process inventory", async () => {
+  list.mockResolvedValueOnce({ stdout: "7 1 7 unknown S system" });
+  await expect(localProcessTree(83001)).rejects.toThrow("Local process inventory could not be read");
+});
+
 it("can verify the calling process when explicitly targeted under a pane", async () => {
   const owner = 83001, uid = process.getuid!();
   const rows = { stdout: `${owner} 1 ${owner} ${uid} S shell\n${process.pid} ${owner} ${owner} ${uid} S pi` };

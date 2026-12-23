@@ -29,7 +29,7 @@ export function insideDirectory(root: string, path: string): boolean {
 async function processes(): Promise<ProcessRow[]> {
   const { stdout } = await execute("/bin/ps", ["-ww", "-A", "-o", "pid=,ppid=,pgid=,uid=,stat=,comm="], runOptions);
   return stdout.trimEnd().split("\n").flatMap(line => {
-    const match = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(.+?)\s*$/.exec(line);
+    const match = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(-?\d+)\s+(\S+)\s+(.+?)\s*$/.exec(line);
     if (!match) throw new Error("Local process inventory could not be read");
     return match[5].startsWith("Z") ? [] : [{pid: Number(match[1]), parent: Number(match[2]), group: Number(match[3]), uid: Number(match[4]), command: match[6]}];
   });

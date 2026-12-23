@@ -1,4 +1,5 @@
 import { dispatchPeers } from "../peer-policy";
+import { liveNativeSessions, oversizedTranscript } from "./ordinary-source";
 import { createInterface } from "node:readline/promises";
 import { randomUUID } from "node:crypto";
 import type { Db } from "@spider/db-core";
@@ -16,6 +17,8 @@ import type { WorkspaceConfigHold } from "./project-config";
 import { managedSessionCatalog } from "./session-catalog";
 import type { SessionOutcome, SessionStatus, StopMode } from "./session-stop-types";
 import type { RelocateSuccess, SessionId, SettledHome, V0CommandIO, V0PublicControl, V0Refusal, V0RefusalCode, V0Result } from "./types";
+
+type LiveSession = Awaited<ReturnType<typeof liveNativeSessions>>[number];
 
 type SessionLevelCode = "home-changed" | "home-superseded" | "operation-reused" | "waiting-for-move" |
   "waiting-for-session-operation" | "session-commit-unknown" | "session-commit-failed" | "hub-closing" |
@@ -199,7 +202,7 @@ export function parseV0Control(argv: readonly string[]): V0PublicControl | null 
 export async function runV0Control(control: V0PublicControl, config: RoamConfig,
   catalog: readonly { id: string; name: string | null }[], services: V0PlacementControlServices,
   io: V0CommandIO, options: { json?: boolean; isForgotten?: (machineId: string) => boolean; hasNativeSession?: (id: SessionId) => Promise<boolean>;
-    liveSessions?: (selector: string) => Promise<readonly { id: string; name: string | null; broken?: true; nameIncomplete?: true }[]> } = {}): Promise<number> {
+    liveSessions?: (selector: string) => Promise<readonly LiveSession[]> } = {}): Promise<number> {
   const emit = (result: V0Result<RelocateSuccess | StoppedRelocateSuccess | SettledHome>): number => {
     const nextStep = !config.intercom.enabled && result.ok && "disposition" in result.value && result.value.disposition === "already-home" &&
       "firstHomeAssigned" in result.value && result.value.firstHomeAssigned === true &&
@@ -237,7 +240,7 @@ export async function runV0Control(control: V0PublicControl, config: RoamConfig,
   const refuse = (refusal: V0Refusal) => emit({ ok: false, refusal });
   if (config.role !== "hub" || config.machineId !== config.hubMachineId) return refuse({ code: "mac-required", message: "Relocation and home reassignment must run on the Mac.", nextStep: "Run this command on the Mac." });
   if (control.kind === "relocate" && !config.enabled) return refuse({ code: "replication-disabled", message: "Relocation needs replication enabled.", nextStep: "Enable replication on the Mac, then retry relocation." });
-  let live: readonly { id: string; name: string | null; broken?: true; nameIncomplete?: true }[] = [];
+  let live: readonly LiveSession[] = [];
   if (control.kind === "relocate" && options.liveSessions) {
     try { live = await options.liveSessions(control.session); }
     catch { return refuse({ code: "home-unavailable", message: "The local session catalog could not be read safely.", nextStep: "Run spider roam doctor to check the local sessions, then retry." }); }
@@ -272,6 +275,10 @@ export async function runV0Control(control: V0PublicControl, config: RoamConfig,
     code: "ambiguous-session", message: "A live session name could not be verified within the lookup limit.",
     nextStep: "Retry with the full session ID.",
   });
+  const selectedLive = live.find(row => row.id === resolved.sessionId);
+  if (selectedLive?.transcriptProblem) return refuse({ code: selectedLive.transcriptProblem,
+    message: "The session needs exactly one native transcript.", nextStep: "Restore a single transcript, then retry." });
+  if (selectedLive?.oversized !== undefined) return refuse(oversizedTranscript(selectedLive.oversized, config.limits.sessionBytes).refusal);
   if (live.some(row => row.id === resolved.sessionId && row.broken)) return refuse({
     code: "source-binding-unproved", message: "The selected live session could not be verified.",
     nextStep: "Restore the session transcript and its folder, then retry.",

@@ -15,7 +15,7 @@ function theme(mode: "truecolor" | "256color" = "truecolor", accent = "#82aaff")
 }
 function snapshot(role: string, status: AgentSnapshot["status"] = "running"): AgentSnapshot {
   return { runId: "robot-7854", name: "raven", agent: "worker", role, status, model: "vendor/fixture", thinking: "high",
-    stepCount: 27, tokenCount: 0, startedAt: 0, activity: "spider exec: private output", recentActivity: [] };
+    stepCount: 27, tokenCount: 0, startedAt: 0 };
 }
 function storeFor(a: AgentSnapshot): AgentStore {
   const row: RunRow = { id: a.runId, session_id: "s", name: a.name, agent: a.agent, role: a.role, status: a.status,
@@ -23,7 +23,7 @@ function storeFor(a: AgentSnapshot): AgentStore {
   let notify: ((event: RunEvent) => void) | undefined;
   const store = new AgentStore({ listActive: () => [row], getRun: () => row, subscribe: fn => { notify = fn; return () => {}; } }, () => 301000);
   store.start();
-  notify?.({ runId: row.id, type: "tool_intent", summary: a.activity, ts: 1 } as RunEvent);
+  notify?.({ runId: row.id, type: "tool_intent", summary: "spider exec: private output", ts: 1 } as RunEvent);
   return store;
 }
 function views(a: AgentSnapshot, mode: "truecolor" | "256color" = "truecolor", accent = "#82aaff") {

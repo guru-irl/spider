@@ -1,4 +1,4 @@
-import { LedgerRefusal } from "./ledger-gate";
+import { LedgerRefusal, moveRowKinds } from "./ledger-gate";
 import { randomUUID } from "node:crypto";
 import type { Clock } from "../contracts";
 import type { StoreCut } from "../move-store-cuts";
@@ -250,6 +250,7 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
       const checkTiming = beginTiming("check");
       entered = true;
       home = await ports.homes.read(request.sessionId);
+      if (ports.prepareFirstMove) value(await ports.prepareFirstMove(request, home));
       value(await ports.verifyLedger(request, home, "enter"));
       if (home?.moveId) value(await ports.verifyLedger(request, home, "resume"));
       let checkedFirst: RelocateCheckpoint | undefined;
@@ -508,6 +509,12 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
           : ports.installDestination(plan, captured, committed, cuts)));
       }
       if (plan.version === 1 && (!installed.proof || !installed.arrival)) refuse("install-failed", "The receiving-store or arrival note proof is missing.");
+      if (plan.version === 1 && plan.compareRows) {
+        if (!("sourceCuts" in captured) || !captured.rows || !installed.proof?.rows) refuse("install-failed", "The owner row comparison is missing.");
+        for (const kind of moveRowKinds) if (captured.rows[kind].count !== installed.proof.rows[kind].count ||
+            captured.rows[kind].digest !== installed.proof.rows[kind].digest)
+          refuse("install-failed", `The ${kind} rows differ between the source and destination.`);
+      }
       const changes = installConfigChanges(installed);
       if (ports.requireWorkspaceConfigCheck && changes === undefined)
         refuse("install-failed", "The destination did not report its project config check.");
@@ -561,7 +568,20 @@ export async function relocate(request: RelocateRequest, ports: RelocatePorts & 
     return await ports.withSession(request.sessionId, async () => {
       try { return await run(); }
       catch (error) {
-        const refusal = refusalForError(error);
+        let refusal = refusalForError(error);
+        const failedStep = step, original = request;
+        if (home?.state === "moving" && request.destinationMachine !== home.machineId &&
+            ["stop-source", "pull-source", "push-destination", "install-destination", "commit-home"].includes(step)) {
+          const pending = await loadCheckpoint(home);
+          if (pending?.plan.version === 1 && pending.plan.compareRows) {
+            const source = ports.relocateMachineTarget?.(home.machineId) ?? home.machineId;
+            request = { ...request, destinationMachine: home.machineId };
+            try { await run(); } catch {
+              refusal = { ...refusal, nextStep: `Run spider roam relocate ${request.sessionId} ${source} to finish restoring the source.` };
+            }
+            request = original; step = failedStep;
+          }
+        }
         if (unstartedMove && !firstHomeFencePending) {
           try { await ports.journal.finishRefusal(unstartedMove, refusal); }
           catch { /* Preserve the original refusal if the journal write fails. */ }

@@ -1014,33 +1014,16 @@ describe("automatic reload", () => {
     expect(harness.reload).toHaveBeenCalledOnce();
   });
 
-  it("waits 20 seconds after a turn ends", async () => {
+  it.each([
+    ["a turn ends", "turn_end"],
+    ["a message finishes", "message_end"],
+    ["terminal activity with an empty editor", "terminal"],
+  ] as const)("waits 20 seconds after %s", async (_description, activity) => {
     installReadyBuild(harness.file, updated);
     await harness.emit("session_start", { type: "session_start", reason: "startup" });
     await vi.advanceTimersByTimeAsync(55_000);
-    await harness.emit("turn_end");
-    await vi.advanceTimersByTimeAsync(5_000);
-    expect(harness.reload).not.toHaveBeenCalled();
-    await vi.advanceTimersByTimeAsync(30_000);
-    expect(harness.reload).toHaveBeenCalledOnce();
-  });
-
-  it("waits 20 seconds after a message finishes", async () => {
-    installReadyBuild(harness.file, updated);
-    await harness.emit("session_start", { type: "session_start", reason: "startup" });
-    await vi.advanceTimersByTimeAsync(55_000);
-    await harness.emit("message_end");
-    await vi.advanceTimersByTimeAsync(5_000);
-    expect(harness.reload).not.toHaveBeenCalled();
-    await vi.advanceTimersByTimeAsync(30_000);
-    expect(harness.reload).toHaveBeenCalledOnce();
-  });
-
-  it("waits 20 seconds after terminal activity even if the editor is empty", async () => {
-    installReadyBuild(harness.file, updated);
-    await harness.emit("session_start", { type: "session_start", reason: "startup" });
-    await vi.advanceTimersByTimeAsync(55_000);
-    for (const listener of harness.listeners) listener("x");
+    if (activity === "terminal") for (const listener of harness.listeners) listener("x");
+    else await harness.emit(activity);
     await vi.advanceTimersByTimeAsync(5_000);
     expect(harness.reload).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(30_000);

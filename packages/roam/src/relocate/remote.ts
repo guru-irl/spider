@@ -35,7 +35,7 @@ import type { ContextCapturedSession, ContextRelocatePlan, RelocateId, V0Refusal
 
 import { v0RefusalCodes } from "./types";
 
-export const dataKinds: ReadonlySet<string> = new Set(["ledger-proof", "stores", "inventory", "enable-capture", "export", "release-export", "split", "assemble", "cursor", "receipt", "import", "recheck-store"]);
+export const dataKinds: ReadonlySet<string> = new Set(["ledger-proof", "join-unplanned", "stores", "inventory", "enable-capture", "export", "release-export", "split", "assemble", "cursor", "receipt", "import", "recheck-store"]);
 export function refusal<T = never>(code: V0RefusalCode, message: string, nextStep = "Retry spider roam relocate with the same session and target."): Extract<V0Result<T>, { ok: false }> {
   return {ok:false,refusal:{code,message,nextStep}};
 }
@@ -336,7 +336,8 @@ export async function dispatchRelocateAgent(r: RelocateAgentRequest, options: Re
           outcome: { code, reason, operationId, home: null, epoch: null, repairCommand: null, value: null } satisfies Outcome<JsonObject>,
         } });
         if (op.machineId !== options.config.machineId ||
-            ["assemble", "cursor", "receipt", "import"].includes(op.kind) && !enrolledSender(op.args.sourceMachine))
+            ["assemble", "cursor", "receipt", "import", "join-unplanned"].includes(op.kind) && !enrolledSender(op.args.sourceMachine) ||
+            op.kind === "join-unplanned" && options.config.role !== "box")
           return dataRefusal(2, "Invalid agent operation");
         const key = op.args.storeKey as StoreKey | undefined;
         if (key !== undefined) storeScope(key);
@@ -356,7 +357,7 @@ export async function dispatchRelocateAgent(r: RelocateAgentRequest, options: Re
             if (!saved || object(object(saved.result.value).header).storeKey !== scoped.storeKey)
               return refusal("home-conflict", "The export artifact does not belong to this move store.");
           }
-        } else if (key !== undefined && !mappedKey(key, options)) {
+        } else if (key !== undefined && op.kind !== "join-unplanned" && !mappedKey(key, options)) {
           return refusal("repo-unmapped", "The requested store has no verified local link or legacy map.");
         }
         const rawBytes = scoped && op.kind === "import" && "bulk" in op.args
@@ -367,6 +368,8 @@ export async function dispatchRelocateAgent(r: RelocateAgentRequest, options: Re
           try {
             const agent = createAgentPorts({ config: options.config, journal: options.journal, root: stagingRoot(options),
               openStore(requested) {
+                // A scoped import reads global only to authorize Ledger row owners.
+                if (scoped && op.kind === "import" && requested === "global") return stores.openStore(requested);
                 if (scoped ? requested !== scoped.storeKey : !mappedKey(requested, options)) throw new Error("Unproved v0 store refused");
                 return stores.openStore(requested);
               },

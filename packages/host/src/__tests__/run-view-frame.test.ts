@@ -13,7 +13,7 @@ afterEach(() => { for (const off of dispose.splice(0).reverse()) off(); vi.useRe
 const id = '335bf2e6-f10c-4c12-8d0b-a570c1900898' as RunId;
 const cursor = 'demo' as RunCursor;
 const initial: AgentSnapshot = { runId: id, name: 'catalog-check', agent: 'worker', status: 'running', task: 'Check the catalog filters.', startedAt: 0,
-  stepCount: 2, tokenCount: 425, costText: '$0.02', compactionCount: 1, recentActivity: [] };
+  stepCount: 2, tokenCount: 425, costText: '$0.02', compactionCount: 1 };
 const t = 150_000;
 const user = (text: string, timestamp: number) => ({ type: 'message', message: { role: 'user', content: text, timestamp } });
 const assistant = (text: string, timestamp: number) => ({ type: 'message', message: { role: 'assistant', content: [{ type: 'text', text }], timestamp,

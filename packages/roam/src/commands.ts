@@ -162,8 +162,10 @@ function safeReason(value: unknown): string {
     isPeerFailureReason(reason) || isAgentModeRefusal(reason) || isProvisionFailureDiagnostic(reason) ||
     /^Mapping fenced replica (?:global|(?:repo|worktree):[A-Za-z0-9._:-]{1,250})\. Re-resolve placement and retry\.$/.test(reason);
   if (valid(value)) return value;
-  if (value.length <= 2200 && value.endsWith(")")) for (let at = value.indexOf(" ("); at >= 0; at = value.indexOf(" (", at + 2)) {
-    const reason = value.slice(0, at), key = value.slice(at + 2, -1);
+  const machineAt = value.lastIndexOf(") on ");
+  const detail = machineAt >= 0 && isMachineId(value.slice(machineAt + 5)) ? value.slice(0, machineAt + 1) : value;
+  if (detail.length <= 2200 && detail.endsWith(")")) for (let at = detail.indexOf(" ("); at >= 0; at = detail.indexOf(" (", at + 2)) {
+    const reason = detail.slice(0, at), key = detail.slice(at + 2, -1);
     const dynamic = /^sync (?:pull|push|gather) (.+) (?:TypeError|RangeError|SqliteError|Error|Unknown)$/.exec(reason);
     if (isSyncStoreLabel(key) && valid(reason) && (!dynamic || dynamic[1] === key)) return value;
   }

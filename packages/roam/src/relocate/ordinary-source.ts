@@ -20,6 +20,11 @@ import { MoveRefusal, nativeLogicalPath } from "./logical-path";
 import { parseMoveStores, verifyNativeReturn, type NativeOrigin } from "./folder-registry";
 import type { PlacementV1, RelocateAdapterOptions, SessionId, SettledHome, V0RefusalCode, V0Result } from "./types";
 
+export function oversizedTranscript(size: number, limit: number): Extract<V0Result<never>, { ok: false }> {
+  return refusal("source-binding-unproved", `The transcript is ${size} bytes; the limit is ${limit} bytes. This session can't move yet.`,
+    "This session can't move yet.");
+}
+
 /** Ordinary Mac startup registers a project but does not enable box capture. */
 export async function discoverOrdinarySource(id: SessionId, options: RelocateAdapterOptions): Promise<V0Result<LocalSource>> {
   if (options.config.role !== "hub" || options.config.machineId !== options.config.hubMachineId || !options.config.enabled) return refusal("session-not-found", "The session has no local location.");
@@ -46,6 +51,8 @@ export async function discoverOrdinarySource(id: SessionId, options: RelocateAda
   if (projects.length !== 1) return refusal(projects.length ? "ambiguous-session" : "session-not-found", "The session needs exactly one registered local project.");
   const files = await nativeTranscripts(id);
   if (files.length !== 1) return refusal(files.length ? "ambiguous-session" : "session-not-found", "The session needs exactly one native transcript.");
+  const size = (await lstat(files[0])).size;
+  if (size > options.limits.sessionBytes) return oversizedTranscript(size, options.limits.sessionBytes);
   const transcript = await inspectSession(files[0], id, undefined, options.limits), cwd = await realpath(transcript.cwd);
   const root = await realpath((await options.git.run(cwd, ["git", "rev-parse", "--show-toplevel"])).toString().trim());
   const relativeCwd = relative(root, cwd);
@@ -75,15 +82,15 @@ async function nativeTranscripts(id: SessionId): Promise<string[]> {
 }
 
 /** Read running IDs without registering projects or scanning full transcripts. */
-export async function liveNativeSessions(root: string, sessionBytes: number, selector?: string): Promise<Array<{ id: string; name: string | null; broken?: true; nameIncomplete?: true }>> {
+export async function liveNativeSessions(root: string, sessionBytes: number, selector?: string): Promise<Array<{ id: string; name: string | null; broken?: true; nameIncomplete?: true; oversized?: number; transcriptProblem?: "ambiguous-session" | "session-not-found" }>> {
   const lockRoot = join(root, "herdr"), owners = await listIdLockOwners(lockRoot);
   if (!owners.length) return [];
   const boot = await localBootId();
   if (!boot) throw new Error("Session owner boot identity unavailable");
-  const sessions: Array<{ id: string; name: string | null; broken?: true; nameIncomplete?: true }> = [];
+  const sessions: Array<{ id: string; name: string | null; broken?: true; nameIncomplete?: true; oversized?: number; transcriptProblem?: "ambiguous-session" | "session-not-found" }> = [];
   const exactId = selector && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(selector);
   for (const owner of owners) {
-    const entry: { id: string; name: string | null; broken?: true; nameIncomplete?: true } = { id: owner.sessionId, name: null };
+    const entry: (typeof sessions)[number] = { id: owner.sessionId, name: null };
     try {
       const lock = await inspectIdLock(lockRoot, owner.sessionId);
       if (!lock || processStartIdentity(lock.identity.pid) !== lock.identity.startIdentity) continue;
@@ -92,9 +99,10 @@ export async function liveNativeSessions(root: string, sessionBytes: number, sel
       // An exact ID cannot collide with another session's name or prefix.
       if (exactId && owner.sessionId !== selector) { sessions.push(entry); continue; }
       const files = await nativeTranscripts(owner.sessionId as SessionId);
-      if (files.length !== 1) throw new Error("Invalid native session transcript count");
+      if (files.length !== 1) { entry.transcriptProblem = files.length ? "ambiguous-session" : "session-not-found"; throw new Error("Invalid native session transcript count"); }
       const file = files[0], stat = await lstat(file);
-      if (!stat.isFile() || stat.isSymbolicLink() || stat.size > sessionBytes || await realpath(file) !== file) throw new Error("Invalid native session transcript");
+      if (!stat.isFile() || stat.isSymbolicLink() || await realpath(file) !== file) throw new Error("Invalid native session transcript");
+      if (stat.size > sessionBytes) { entry.oversized = stat.size; throw new Error("Oversized native session transcript"); }
       // A suffix gives the latest name when it is present without reading long histories.
       const metadata = await readSessionMetadata(file, 4 * 1024 * 1024);
       entry.name = metadata.name;
@@ -157,6 +165,8 @@ async function nativeCandidate(id: SessionId, options: RelocateAdapterOptions): 
     if (files.length !== 1) return refusal(files.length ? "ambiguous-session" : "session-not-found", "The session needs exactly one native transcript.");
     const file = files[0];
     if (await realpath(file) !== file) return bindingUnproved();
+    const stat = await lstat(file);
+    if (stat.isFile() && stat.size > options.limits.sessionBytes) return oversizedTranscript(stat.size, options.limits.sessionBytes);
     const { session, name } = inspectSessionWithName(file, id, options.limits);
     const cwd = await realpath(session.cwd);
     const folder = await lstat(cwd, { bigint: true });

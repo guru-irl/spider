@@ -183,7 +183,7 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
         if (destinationCuts?.length && !isDeepStrictEqual(destinationCuts, capture))
           throw new Error("Destination cuts differ from the frozen source");
         return { source: plan.source, destination: plan.destinationPlacement.machineId,
-          startedAt: plan.startedAt, installed: installed !== null, capture };
+          startedAt: plan.startedAt, installed: installed !== null, capture, compareRows: plan.compareRows };
       },
       open: key => localStores.openStore(key).db,
       peer(machine) {

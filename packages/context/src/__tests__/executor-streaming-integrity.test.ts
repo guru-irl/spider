@@ -208,13 +208,16 @@ describe("I-1: foreground rows get the SAME truthful discriminator as background
     expect(typeof r.signal).toBe("string");
   }, 10_000);
 
-  it("the executor's own foreground hardCapBytes kill is a real signal death, never a fabricated outcome:'exited'", async () => {
+  it("the shared stdout/stderr byte cap kills the foreground command with a real signal", async () => {
     const exec = new PolyglotExecutor({ projectRoot: () => process.cwd(), hardCapBytes: 1024 });
     const r = await exec.execute({
       language: "javascript",
-      // Never exits on its own or on a closed pipe. Only the executor can stop it.
-      code: "process.stdout.on('error', () => {}); setInterval(() => process.stdout.write('A'.repeat(8192)), 1);",
+      // Each stream stays below the cap; only their combined output exceeds it.
+      code: "process.stdout.write('a'.repeat(700)); process.stderr.write('b'.repeat(700)); setInterval(() => {}, 1000);",
+      timeout: 3000,
     });
+    expect(r.stderr).toContain("output capped");
+    expect(r.timedOut).toBe(false);
     expect(r.outcome).not.toBe("exited");
     expect(r.outcome).toBe("signal");
     expect(r.exitCode).toBeNull();

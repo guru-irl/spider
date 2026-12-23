@@ -150,84 +150,86 @@ function fixture(version: SpacesAVersion, count: number, finished: number, prese
   };
 }
 
+function closingFixture(...args: Parameters<typeof fixture>) {
+  const h = fixture(...args);
+  onTestFinished(() => h.view.close());
+  return h;
+}
+
 for (const version of ['0.1.21'] as const) {
   for (const presented of [false, true]) {
     it(`${version} ${presented ? 'B' : 'A'}: updates space reading order without detaching children or pins`, async () => {
-      const h = fixture(version, 6, 1, presented);
-      try {
-        const { agents, panes, spaces } = h.state;
-        spaces[0].tabs = [{ id: 'tab0', index: 1 }, { id: 'tab4', index: 2 }, { id: 'tab5', index: 3 }];
-        for (let i = 0; i < 4; i++) agents[i].tab = panes[i].tab = 'tab0';
-        agents[5].pinned = true;
-        const childId = presented ? 'sub-run:s0:live0' : 'sub-live0';
-        if (presented) {
-          const rows = h.state.feeds.map(({ owner }: { owner: any }, i: number) => ({
-            sessionId: owner.sessionId, generation: owner.generation, owner, name: owner.name, status: 'working', updatedAt: 1,
-            target: { ...owner.terminal, createdMs: i + 1, identityLabels: {}, alias: null, machineId: null,
-              kind: 'session', sessionId: owner.sessionId, generation: owner.generation, homeEpoch: null,
-              runId: null, consoleId: null, name: owner.name, cwd: owner.cwd },
-            machineKey: 'core', unavailableReason: null, consoles: [],
-            children: [{ runId: `live${i}`, name: `Active ${i}`, status: 'running' }, { runId: `run${i}-0`, name: `Finished ${i}`, status: 'done' }],
-          })).reverse();
-          h.state.paneSnapshot = { version: 1, kind: 'snapshot', complete: true, omittedRows: 0, revision: 1,
-            machines: [], presentations: [], rows, targetFacts: {} };
-        }
-        await h.ready();
-        await h.send('sort-space');
+      const h = closingFixture(version, 6, 1, presented);
+      const { agents, panes, spaces } = h.state;
+      spaces[0].tabs = [{ id: 'tab0', index: 1 }, { id: 'tab4', index: 2 }, { id: 'tab5', index: 3 }];
+      for (let i = 0; i < 4; i++) agents[i].tab = panes[i].tab = 'tab0';
+      agents[5].pinned = true;
+      const childId = presented ? 'sub-run:s0:live0' : 'sub-live0';
+      if (presented) {
+        const rows = h.state.feeds.map(({ owner }: { owner: any }, i: number) => ({
+          sessionId: owner.sessionId, generation: owner.generation, owner, name: owner.name, status: 'working', updatedAt: 1,
+          target: { ...owner.terminal, createdMs: i + 1, identityLabels: {}, alias: null, machineId: null,
+            kind: 'session', sessionId: owner.sessionId, generation: owner.generation, homeEpoch: null,
+            runId: null, consoleId: null, name: owner.name, cwd: owner.cwd },
+          machineKey: 'core', unavailableReason: null, consoles: [],
+          children: [{ runId: `live${i}`, name: `Active ${i}`, status: 'running' }, { runId: `run${i}-0`, name: `Finished ${i}`, status: 'done' }],
+        })).reverse();
+        h.state.paneSnapshot = { version: 1, kind: 'snapshot', complete: true, omittedRows: 0, revision: 1,
+          machines: [], presentations: [], rows, targetFacts: {} };
+      }
+      await h.ready();
+      await h.send('sort-space');
 
-        const ids = (node: any): (string | undefined)[] => [node?.styles?.id?.[0], ...(node?.items ?? []).flatMap(ids)];
-        const visible = new Set(['pinned', 'sp-space', 'ag-t0', 'ag-t1', 'ag-t2', 'ag-t3', 'ag-t4', 'ag-t5', childId, 'finished-toggle-t0']);
-        const rows = () => ids(h.render()).filter((id): id is string => id !== undefined && visible.has(id));
-        const refresh = async (change: () => void) => {
-          await h.flush();
-          const before = h.notifications;
-          change(); h.render(); await h.flush();
-          return h.notifications - before;
-        };
-        expect.soft(rows()).toEqual(['pinned', 'ag-t5', 'sp-space', 'ag-t0', childId, 'finished-toggle-t0', 'ag-t1', 'ag-t2', 'ag-t3', 'ag-t4']);
+      const ids = (node: any): (string | undefined)[] => [node?.styles?.id?.[0], ...(node?.items ?? []).flatMap(ids)];
+      const visible = new Set(['pinned', 'sp-space', 'ag-t0', 'ag-t1', 'ag-t2', 'ag-t3', 'ag-t4', 'ag-t5', childId, 'finished-toggle-t0']);
+      const rows = () => ids(h.render()).filter((id): id is string => id !== undefined && visible.has(id));
+      const refresh = async (change: () => void) => {
+        await h.flush();
+        const before = h.notifications;
+        change(); h.render(); await h.flush();
+        return h.notifications - before;
+      };
+      expect.soft(rows()).toEqual(['pinned', 'ag-t5', 'sp-space', 'ag-t0', childId, 'finished-toggle-t0', 'ag-t1', 'ag-t2', 'ag-t3', 'ag-t4']);
 
-        expect.soft(await refresh(() => {
-          for (let i = 0; i < 4; i++) panes[i].rect = { left: i < 2 ? 0 : 0.5, top: i % 2 ? 0.5 : 0, width: 0.5, height: 0.5 };
-        })).toBe(1);
-        expect.soft(rows()).toEqual(['pinned', 'ag-t5', 'sp-space', 'ag-t0', childId, 'finished-toggle-t0', 'ag-t2', 'ag-t1', 'ag-t3', 'ag-t4']);
+      expect.soft(await refresh(() => {
+        for (let i = 0; i < 4; i++) panes[i].rect = { left: i < 2 ? 0 : 0.5, top: i % 2 ? 0.5 : 0, width: 0.5, height: 0.5 };
+      })).toBe(1);
+      expect.soft(rows()).toEqual(['pinned', 'ag-t5', 'sp-space', 'ag-t0', childId, 'finished-toggle-t0', 'ag-t2', 'ag-t1', 'ag-t3', 'ag-t4']);
 
-        expect.soft(await refresh(() => { panes[1].scroll = { total: 24, offset: 1, len: 20, from_bottom: 3 }; })).toBe(0);
-        expect.soft(await refresh(() => {
-          spaces[0].tabs[0].index = 2;
-          spaces[0].tabs[1].index = 1;
-        })).toBe(1);
-        expect(rows()).toEqual(['pinned', 'ag-t5', 'sp-space', 'ag-t4', 'ag-t0', childId, 'finished-toggle-t0', 'ag-t2', 'ag-t1', 'ag-t3']);
-      } finally { await h.view.close(); }
+      expect.soft(await refresh(() => { panes[1].scroll = { total: 24, offset: 1, len: 20, from_bottom: 3 }; })).toBe(0);
+      expect.soft(await refresh(() => {
+        spaces[0].tabs[0].index = 2;
+        spaces[0].tabs[1].index = 1;
+      })).toBe(1);
+      expect(rows()).toEqual(['pinned', 'ag-t5', 'sp-space', 'ag-t4', 'ag-t0', childId, 'finished-toggle-t0', 'ag-t2', 'ag-t1', 'ag-t3']);
     });
   }
 }
 
 it('keeps one move row in the composed sidebar when the terminal exits or the sidebar narrows', async () => {
-  const h = fixture('0.1.21', 1, 0, true), now = Date.now();
-  try {
-    h.state.feeds[0].owner.name = 'spiderman';
-    h.state.terminals[0].labels['spider.kind'] = 'session';
-    const move = moveRecord({ sessionId: 's0', updatedAt: now, startedAt: now - 12_300, phase: 'starting', phaseStartedAt: now - 9000,
-      step: 'commit-home', stepStartedAt: now - 8000, elapsedMs: 12_300 });
-    await h.ready();
-    h.state.moves = (await moveReader([{ moves: { s0: move } }]).read()).moves;
-    h.view.spiderReloadAt = null;
-    await h.view.reloadSpiderFeeds();
-    h.view.spiderRequestRefresh(); await h.flush();
-    const currentText = () => h.text(h.render());
-    expect(currentText().filter(value => value === 'Starting · 12 s')).toHaveLength(1);
-    expect(currentText()).toEqual(expect.arrayContaining(['spiderman', 'Saving the new session location']));
-    h.state.agents = []; h.state.terminals = []; h.state.feeds = []; h.state.panes = [];
-    h.view.spiderReloadAt = null;
-    await h.view.reloadSpiderFeeds();
-    h.view.spiderRequestRefresh(); await h.flush();
-    expect(currentText().filter(value => value === 'Starting · 12 s')).toHaveLength(1);
-    expect(currentText()).toEqual(expect.arrayContaining(['spiderman', 'Saving the new session location']));
-    expect(currentText().join(' ')).not.toContain('No agent status yet.');
-    h.state.sidebarWidth = 120;
-    expect(currentText()).toEqual(expect.arrayContaining(['spiderman', '◆', 'Starting · 12 s']));
-    expect(currentText()).not.toContain('Saving the new session location');
-  } finally { await h.view.close(); }
+  const h = closingFixture('0.1.21', 1, 0, true), now = Date.now();
+  h.state.feeds[0].owner.name = 'spiderman';
+  h.state.terminals[0].labels['spider.kind'] = 'session';
+  const move = moveRecord({ sessionId: 's0', updatedAt: now, startedAt: now - 12_300, phase: 'starting', phaseStartedAt: now - 9000,
+    step: 'commit-home', stepStartedAt: now - 8000, elapsedMs: 12_300 });
+  await h.ready();
+  h.state.moves = (await moveReader([{ moves: { s0: move } }]).read()).moves;
+  h.view.spiderReloadAt = null;
+  await h.view.reloadSpiderFeeds();
+  h.view.spiderRequestRefresh(); await h.flush();
+  const currentText = () => h.text(h.render());
+  expect(currentText().filter(value => value === 'Starting · 12 s')).toHaveLength(1);
+  expect(currentText()).toEqual(expect.arrayContaining(['spiderman', 'Saving the new session location']));
+  h.state.agents = []; h.state.terminals = []; h.state.feeds = []; h.state.panes = [];
+  h.view.spiderReloadAt = null;
+  await h.view.reloadSpiderFeeds();
+  h.view.spiderRequestRefresh(); await h.flush();
+  expect(currentText().filter(value => value === 'Starting · 12 s')).toHaveLength(1);
+  expect(currentText()).toEqual(expect.arrayContaining(['spiderman', 'Saving the new session location']));
+  expect(currentText().join(' ')).not.toContain('No agent status yet.');
+  h.state.sidebarWidth = 120;
+  expect(currentText()).toEqual(expect.arrayContaining(['spiderman', '◆', 'Starting · 12 s']));
+  expect(currentText()).not.toContain('Saving the new session location');
 });
 
 it('polls the helper every five seconds when moves is empty and every second while a move is live', async () => {
@@ -1020,28 +1022,26 @@ it('can resolve parked owners without projecting their children', () => {
 });
 
 it('0.1.18 sidebar insets Agents and draws a square child branch', async () => {
-  const h = fixture('0.1.21', 1, 0);
+  const h = closingFixture('0.1.21', 1, 0);
   const nodes = (node: any): any[] => node && typeof node === 'object' ? [node, ...(node.items ?? []).flatMap(nodes)] : [];
-  try {
-    await h.ready();
-    const root = h.render();
-    expect(root.styles.pt).toEqual([8]);
-    expect(root.styles.border_t).toBeUndefined();
-    const child = nodes(root).find(node => node.styles.id?.[0] === 'sub-live0');
-    expect(child).toBeDefined();
-    const parts = nodes(child).filter(node => node.styles.bg?.[0] === '#3a3a3d');
-    const horizontal = parts.find(node => node.styles.h?.[0] === 1);
-    const vertical = parts.find(node => node.styles.w?.[0] === 1);
-    expect(horizontal).toBeDefined();
-    expect(vertical).toBeDefined();
-    expect(horizontal.styles.left).toEqual(vertical.styles.left);
-    expect(horizontal.styles.rounded_bl).toBeUndefined();
-  } finally { await h.view.close(); }
+  await h.ready();
+  const root = h.render();
+  expect(root.styles.pt).toEqual([8]);
+  expect(root.styles.border_t).toBeUndefined();
+  const child = nodes(root).find(node => node.styles.id?.[0] === 'sub-live0');
+  expect(child).toBeDefined();
+  const parts = nodes(child).filter(node => node.styles.bg?.[0] === '#3a3a3d');
+  const horizontal = parts.find(node => node.styles.h?.[0] === 1);
+  const vertical = parts.find(node => node.styles.w?.[0] === 1);
+  expect(horizontal).toBeDefined();
+  expect(vertical).toBeDefined();
+  expect(horizontal.styles.left).toEqual(vertical.styles.left);
+  expect(horizontal.styles.rounded_bl).toBeUndefined();
 });
 
 for (const version of ['0.1.21'] as const) {
   it(`${version}: bounds saved expansions and prunes only after a complete feed load`, async () => {
-    const h = fixture(version, 1, 0), first = h.state.feeds[0].runs.rows[0];
+    const h = closingFixture(version, 1, 0), first = h.state.feeds[0].runs.rows[0];
     const find = (node: any, id: string): any => node?.styles?.id?.[0] === id ? node : node?.items?.map((item: any) => find(item, id)).find(Boolean);
     for (let i = 0; i < 250; i++) {
       const id = `saved-${i}`, viewer = `viewer-${i}`;
@@ -1051,25 +1051,23 @@ for (const version of ['0.1.21'] as const) {
       { address: `native-${i}`, parent: viewer, state: 'live', status: 'idle', labels: {} });
     }
     h.state.feeds[0].runs.total = h.state.feeds[0].runs.rows.length;
-    try {
-      await h.ready();
-      for (let i = 0; i < 250; i++) find(h.render(), `child-fold-saved-${i}`).events.on_click({}, h.cx);
-      const saved = () => JSON.parse(h.storage.get('spider.subagents.expanded')!);
-      expect(saved()).toEqual(Array.from({ length: 200 }, (_, i) => `saved-${i + 50}`));
-      // Finished runs remain in the feed and still preserve their expansion.
-      for (const run of h.state.feeds[0].runs.rows.slice(1)) { run.status = 'done'; run.finishedAt = Date.now(); }
-      h.state.feeds[0].revision++; h.view.spiderReloadAt = -Infinity;
-      await h.view.reloadSpiderFeeds(); h.view.spiderRequestRefresh(); await h.flush();
-      expect(saved()).toHaveLength(200);
-      // One incomplete run list must not remove keys from the other feeds either.
-      h.state.feeds[0].runs.rows = [first]; h.state.feeds[0].runs.total = 1; h.state.feeds[0].runs.truncated = true;
-      h.state.feeds[0].revision++; h.view.spiderReloadAt = -Infinity;
-      await h.view.reloadSpiderFeeds(); h.view.spiderRequestRefresh(); await h.flush();
-      expect(saved()).toHaveLength(200);
-      h.state.feeds[0].runs.truncated = false; h.state.feeds[0].revision++;
-      h.view.spiderReloadAt = -Infinity; await h.view.reloadSpiderFeeds(); h.view.spiderRequestRefresh(); await h.flush();
-      expect(saved()).toEqual([]);
-    } finally { await h.view.close(); }
+    await h.ready();
+    for (let i = 0; i < 250; i++) find(h.render(), `child-fold-saved-${i}`).events.on_click({}, h.cx);
+    const saved = () => JSON.parse(h.storage.get('spider.subagents.expanded')!);
+    expect(saved()).toEqual(Array.from({ length: 200 }, (_, i) => `saved-${i + 50}`));
+    // Finished runs remain in the feed and still preserve their expansion.
+    for (const run of h.state.feeds[0].runs.rows.slice(1)) { run.status = 'done'; run.finishedAt = Date.now(); }
+    h.state.feeds[0].revision++; h.view.spiderReloadAt = -Infinity;
+    await h.view.reloadSpiderFeeds(); h.view.spiderRequestRefresh(); await h.flush();
+    expect(saved()).toHaveLength(200);
+    // One incomplete run list must not remove keys from the other feeds either.
+    h.state.feeds[0].runs.rows = [first]; h.state.feeds[0].runs.total = 1; h.state.feeds[0].runs.truncated = true;
+    h.state.feeds[0].revision++; h.view.spiderReloadAt = -Infinity;
+    await h.view.reloadSpiderFeeds(); h.view.spiderRequestRefresh(); await h.flush();
+    expect(saved()).toHaveLength(200);
+    h.state.feeds[0].runs.truncated = false; h.state.feeds[0].revision++;
+    h.view.spiderReloadAt = -Infinity; await h.view.reloadSpiderFeeds(); h.view.spiderRequestRefresh(); await h.flush();
+    expect(saved()).toEqual([]);
   });
 
   it(`${version}: limits an oversized saved list when the view loads`, async () => {
@@ -1086,52 +1084,48 @@ for (const version of ['0.1.21'] as const) {
   });
 
   it(`${version}: one truncated feed protects keys across every feed`, async () => {
-    const h = fixture(version, 2, 0);
+    const h = closingFixture(version, 2, 0);
     const find = (node: any, id: string): any => node?.styles?.id?.[0] === id ? node : node?.items?.map((item: any) => find(item, id)).find(Boolean);
     for (let i = 0; i < 2; i++) h.state.terminals.push({ address: `native-${i}`, parent: `v${i}`, state: 'live', status: 'idle', labels: {} });
     const refresh = async () => {
       h.state.feeds[0].revision++; h.state.feeds[1].revision++; h.view.spiderReloadAt = -Infinity;
       await h.view.reloadSpiderFeeds(); h.view.spiderRequestRefresh(); await h.flush();
     };
-    try {
-      await h.ready();
-      for (let i = 0; i < 2; i++) find(h.render(), `child-fold-live${i}`).events.on_click({}, h.cx);
-      expect(JSON.parse(h.storage.get('spider.subagents.expanded')!)).toEqual(['live0', 'live1']);
-      h.state.feeds[0].runs.rows = []; h.state.feeds[0].runs.total = 0; h.state.feeds[1].runs.truncated = true;
-      await refresh();
-      expect(JSON.parse(h.storage.get('spider.subagents.expanded')!)).toEqual(['live0', 'live1']);
-      h.state.feeds[1].runs.truncated = false; h.state.feeds[1].runs.total = 2; await refresh();
-      expect(JSON.parse(h.storage.get('spider.subagents.expanded')!)).toEqual(['live0', 'live1']);
-      h.state.feeds[1].runs.total = 1; await refresh();
-      expect(JSON.parse(h.storage.get('spider.subagents.expanded')!)).toEqual(['live1']);
-    } finally { await h.view.close(); }
+    await h.ready();
+    for (let i = 0; i < 2; i++) find(h.render(), `child-fold-live${i}`).events.on_click({}, h.cx);
+    expect(JSON.parse(h.storage.get('spider.subagents.expanded')!)).toEqual(['live0', 'live1']);
+    h.state.feeds[0].runs.rows = []; h.state.feeds[0].runs.total = 0; h.state.feeds[1].runs.truncated = true;
+    await refresh();
+    expect(JSON.parse(h.storage.get('spider.subagents.expanded')!)).toEqual(['live0', 'live1']);
+    h.state.feeds[1].runs.truncated = false; h.state.feeds[1].runs.total = 2; await refresh();
+    expect(JSON.parse(h.storage.get('spider.subagents.expanded')!)).toEqual(['live0', 'live1']);
+    h.state.feeds[1].runs.total = 1; await refresh();
+    expect(JSON.parse(h.storage.get('spider.subagents.expanded')!)).toEqual(['live1']);
   });
 
   it(`${version}: retains saved keys through feed errors and prunes them after recovery`, async () => {
-    const h = fixture(version, 1, 0), first = h.state.feeds[0].runs.rows[0];
+    const h = closingFixture(version, 1, 0), first = h.state.feeds[0].runs.rows[0];
     const find = (node: any, id: string): any => node?.styles?.id?.[0] === id ? node : node?.items?.map((item: any) => find(item, id)).find(Boolean);
     h.state.terminals.push({ address: 'child', parent: 'v0', state: 'live', status: 'idle', labels: {} });
     const refresh = async () => {
       h.state.feeds[0].revision++; h.view.spiderReloadAt = -Infinity;
       await h.view.reloadSpiderFeeds(); h.view.spiderRequestRefresh(); await h.flush();
     };
-    try {
-      await h.ready(); find(h.render(), 'child-fold-live0').events.on_click({}, h.cx);
-      const writes = () => h.storageWrites.filter(([key]) => key === 'spider.subagents.expanded').length;
-      expect(writes()).toBe(1);
-      await refresh(); expect(writes()).toBe(1);
-      h.state.feeds[0].runs.rows = []; h.state.feeds[0].runs.total = 0; h.state.errors = [{ source: 's0', message: 'read failed' }];
-      await refresh(); expect(h.storage.get('spider.subagents.expanded')).toBe('["live0"]');
-      expect(writes()).toBe(1);
-      h.state.errors = []; h.state.feeds[0].runs.rows = [first]; h.state.feeds[0].runs.total = 1; await refresh();
-      h.state.feeds[0].runs.rows = []; h.state.feeds[0].runs.total = 0; h.state.throwFeed = true; await refresh();
-      h.view.spiderFeedError = null; h.view.spiderModel.inputKey = null;
-      h.view.spiderRequestRefresh(); await h.flush();
-      expect(h.storage.get('spider.subagents.expanded')).toBe('["live0"]');
-      h.state.throwFeed = false; await refresh();
-      expect(h.storage.get('spider.subagents.expanded')).toBe('[]');
-      expect(writes()).toBe(2);
-    } finally { await h.view.close(); }
+    await h.ready(); find(h.render(), 'child-fold-live0').events.on_click({}, h.cx);
+    const writes = () => h.storageWrites.filter(([key]) => key === 'spider.subagents.expanded').length;
+    expect(writes()).toBe(1);
+    await refresh(); expect(writes()).toBe(1);
+    h.state.feeds[0].runs.rows = []; h.state.feeds[0].runs.total = 0; h.state.errors = [{ source: 's0', message: 'read failed' }];
+    await refresh(); expect(h.storage.get('spider.subagents.expanded')).toBe('["live0"]');
+    expect(writes()).toBe(1);
+    h.state.errors = []; h.state.feeds[0].runs.rows = [first]; h.state.feeds[0].runs.total = 1; await refresh();
+    h.state.feeds[0].runs.rows = []; h.state.feeds[0].runs.total = 0; h.state.throwFeed = true; await refresh();
+    h.view.spiderFeedError = null; h.view.spiderModel.inputKey = null;
+    h.view.spiderRequestRefresh(); await h.flush();
+    expect(h.storage.get('spider.subagents.expanded')).toBe('["live0"]');
+    h.state.throwFeed = false; await refresh();
+    expect(h.storage.get('spider.subagents.expanded')).toBe('[]');
+    expect(writes()).toBe(2);
   });
 
   it(`${version}: defers saved-key pruning until after the first render`, async () => {
@@ -1150,142 +1144,130 @@ for (const version of ['0.1.21'] as const) {
   });
 
   it(`${version}: finished count follows subagent expansion`, async () => {
-    const h = fixture(version, 1, 0), first = h.state.feeds[0].runs.rows[0], now = Date.now();
+    const h = closingFixture(version, 1, 0), first = h.state.feeds[0].runs.rows[0], now = Date.now();
     const find = (node: any, id: string): any => node?.styles?.id?.[0] === id ? node : node?.items?.map((item: any) => find(item, id)).find(Boolean);
     h.state.feeds[0].runs.rows.push({ ...first, id: 'nested-done', name: 'Nested done', status: 'done', finishedAt: now - 1000, viewer: 'nested-viewer' },
       { ...first, id: 'root-done', name: 'Root done', status: 'done', finishedAt: now - 1000, viewer: null });
     h.state.terminals.push({ address: 'nested-viewer', parent: 'v0', state: 'finished', status: 'idle', finishedAt: now - 1000, exitCode: 0, reason: 'exited',
       labels: { 'spider.kind': 'subagent-viewer', 'spider.session': 's0', 'spider.run': 'nested-done' } });
-    try {
-      await h.ready(); let root = h.render();
-      expect(h.text(root)).toContain('1 finished');
-      find(root, 'child-fold-live0').events.on_click({}, h.cx); await h.flush(); root = h.render();
-      expect(h.text(root)).toContain('2 finished');
-      find(root, 'finished-toggle-t0').events.on_click({}, h.cx); root = h.render();
-      expect(find(root, 'sub-root-done')).toBeDefined();
-      expect(find(root, 'sub-nested-done')).toBeDefined();
-      find(root, 'finished-toggle-t0').events.on_click({}, h.cx); await h.flush(); root = h.render();
-      find(root, 'child-fold-live0').events.on_click({}, h.cx); await h.flush(); root = h.render();
-      expect(h.text(root)).toContain('1 finished');
-    } finally { await h.view.close(); }
+    await h.ready(); let root = h.render();
+    expect(h.text(root)).toContain('1 finished');
+    find(root, 'child-fold-live0').events.on_click({}, h.cx); await h.flush(); root = h.render();
+    expect(h.text(root)).toContain('2 finished');
+    find(root, 'finished-toggle-t0').events.on_click({}, h.cx); root = h.render();
+    expect(find(root, 'sub-root-done')).toBeDefined();
+    expect(find(root, 'sub-nested-done')).toBeDefined();
+    find(root, 'finished-toggle-t0').events.on_click({}, h.cx); await h.flush(); root = h.render();
+    find(root, 'child-fold-live0').events.on_click({}, h.cx); await h.flush(); root = h.render();
+    expect(h.text(root)).toContain('1 finished');
   });
 
   it(`${version}: a leaf has no chevron, stays aligned, and gains and loses one with a child`, async () => {
-    const h = fixture(version, 1, 0), first = h.state.feeds[0].runs.rows[0];
+    const h = closingFixture(version, 1, 0), first = h.state.feeds[0].runs.rows[0];
     const find = (node: any, id: string): any => node?.styles?.id?.[0] === id ? node : node?.items?.map((item: any) => find(item, id)).find(Boolean);
     h.state.feeds[0].runs.rows.push({ ...first, id: 'peer', name: 'Peer', viewer: 'peer-viewer' });
     h.state.terminals.push({ address: 'peer-viewer', parent: 't0', state: 'live', status: 'working',
       labels: { 'spider.kind': 'subagent-viewer', 'spider.session': 's0', 'spider.run': 'peer' } },
     { address: 'peer-child', parent: 'peer-viewer', state: 'live', status: 'idle', labels: {} });
     const child = { address: 'new-child', parent: 'v0', state: 'live', status: 'idle', labels: {} };
-    try {
-      await h.ready(); let root = h.render();
-      expect(find(root, 'child-fold-live0')).toBeUndefined();
-      expect(find(root, 'child-fold-peer')).toBeDefined();
-      expect(find(root, 'sub-live0').styles.pl?.[0]).toEqual(expect.any(Number));
-      expect(find(root, 'sub-live0').styles.pl).toEqual(find(root, 'sub-peer').styles.pl);
-      h.state.terminals.push(child); h.render(); await h.flush(); root = h.render();
-      expect(find(root, 'child-fold-live0')?.styles.tooltip?.[0]).toBe('Show children');
-      find(root, 'child-fold-live0').events.on_click({}, h.cx); root = h.render();
-      expect(find(root, 'sub-new-child')).toBeDefined();
-      find(root, 'child-fold-live0').events.on_click({}, h.cx); await h.flush();
-      h.state.terminals = h.state.terminals.filter((terminal: any) => terminal !== child);
-      h.render(); await h.flush(); root = h.render();
-      expect(find(root, 'child-fold-live0')).toBeUndefined();
-    } finally { await h.view.close(); }
+    await h.ready(); let root = h.render();
+    expect(find(root, 'child-fold-live0')).toBeUndefined();
+    expect(find(root, 'child-fold-peer')).toBeDefined();
+    expect(find(root, 'sub-live0').styles.pl?.[0]).toEqual(expect.any(Number));
+    expect(find(root, 'sub-live0').styles.pl).toEqual(find(root, 'sub-peer').styles.pl);
+    h.state.terminals.push(child); h.render(); await h.flush(); root = h.render();
+    expect(find(root, 'child-fold-live0')?.styles.tooltip?.[0]).toBe('Show children');
+    find(root, 'child-fold-live0').events.on_click({}, h.cx); root = h.render();
+    expect(find(root, 'sub-new-child')).toBeDefined();
+    find(root, 'child-fold-live0').events.on_click({}, h.cx); await h.flush();
+    h.state.terminals = h.state.terminals.filter((terminal: any) => terminal !== child);
+    h.render(); await h.flush(); root = h.render();
+    expect(find(root, 'child-fold-live0')).toBeUndefined();
   });
 
   it.each(['run', 'console'] as const)(`${version}: a projected %s can be revealed from its parent`, async kind => {
-    const h = fixture(version, 1, 0), first = h.state.feeds[0].runs.rows[0];
+    const h = closingFixture(version, 1, 0), first = h.state.feeds[0].runs.rows[0];
     const find = (node: any, id: string): any => node?.styles?.id?.[0] === id ? node : node?.items?.map((item: any) => find(item, id)).find(Boolean);
-    try {
-      await h.ready(); expect(find(h.render(), 'child-fold-live0')).toBeUndefined();
-      if (kind === 'run') {
-        h.state.feeds[0].runs.rows.push({ ...first, id: 'nested-live', name: 'Nested live', viewer: 'nested-live-viewer' });
-        h.state.terminals.push({ address: 'nested-live-viewer', parent: 'v0', state: 'live', status: 'working',
-          labels: { 'spider.kind': 'subagent-viewer', 'spider.session': 's0', 'spider.run': 'nested-live' } });
-        h.state.feeds[0].revision++; h.view.spiderReloadAt = -Infinity;
-        await h.view.reloadSpiderFeeds(); h.view.spiderRequestRefresh(); await h.flush();
-      } else {
-        h.state.terminals.push({ address: 'local-console', parent: 't0', state: 'live', status: 'idle',
-          labels: { 'spider.kind': 'remote-console', 'spider.session': 's0', 'spider.run': 'live0' } });
-        h.render(); await h.flush();
-      }
-      let root = h.render();
-      expect(find(root, 'child-fold-live0')).toBeDefined();
-      find(root, 'child-fold-live0').events.on_click({}, h.cx); await h.flush(); root = h.render();
-      if (kind === 'run') expect(find(root, 'sub-nested-live')).toBeDefined();
-      else {
-        const group = `console-group:${encodeURIComponent(`console-group:${JSON.stringify(['t0', 'live0'])}`)}`;
-        expect(find(root, group)).toBeDefined();
-        find(root, group).events.on_click({}, h.cx); root = h.render();
-        expect(find(root, 'sub-console:local-console')).toBeDefined();
-      }
-    } finally { await h.view.close(); }
-  });
-
-  it(`${version}: an unavailable hidden console alone does not make a subagent expandable`, async () => {
-    const h = fixture(version, 1, 0);
-    const find = (node: any, id: string): any => node?.styles?.id?.[0] === id ? node : node?.items?.map((item: any) => find(item, id)).find(Boolean);
-    try {
-      await h.ready();
-      h.state.terminals.push({ address: 'box-1.invalid/console', parent: 't0', state: 'live', status: 'idle',
-        labels: { 'spider.kind': 'remote-console', 'spider.session': 's0', 'spider.run': 'live0', 'spider.machine': 'box-1.invalid' } });
+    await h.ready(); expect(find(h.render(), 'child-fold-live0')).toBeUndefined();
+    if (kind === 'run') {
+      h.state.feeds[0].runs.rows.push({ ...first, id: 'nested-live', name: 'Nested live', viewer: 'nested-live-viewer' });
+      h.state.terminals.push({ address: 'nested-live-viewer', parent: 'v0', state: 'live', status: 'working',
+        labels: { 'spider.kind': 'subagent-viewer', 'spider.session': 's0', 'spider.run': 'nested-live' } });
+      h.state.feeds[0].revision++; h.view.spiderReloadAt = -Infinity;
+      await h.view.reloadSpiderFeeds(); h.view.spiderRequestRefresh(); await h.flush();
+    } else {
+      h.state.terminals.push({ address: 'local-console', parent: 't0', state: 'live', status: 'idle',
+        labels: { 'spider.kind': 'remote-console', 'spider.session': 's0', 'spider.run': 'live0' } });
       h.render(); await h.flush();
-      expect(find(h.render(), 'child-fold-live0')).toBeUndefined();
-      const available = { address: 'local-console', parent: 't0', state: 'live', status: 'idle',
-        labels: { 'spider.kind': 'remote-console', 'spider.session': 's0', 'spider.run': 'live0' } };
-      h.state.terminals.push(available); h.render(); await h.flush(); let root = h.render();
-      find(root, 'child-fold-live0').events.on_click({}, h.cx); await h.flush(); root = h.render();
+    }
+    let root = h.render();
+    expect(find(root, 'child-fold-live0')).toBeDefined();
+    find(root, 'child-fold-live0').events.on_click({}, h.cx); await h.flush(); root = h.render();
+    if (kind === 'run') expect(find(root, 'sub-nested-live')).toBeDefined();
+    else {
       const group = `console-group:${encodeURIComponent(`console-group:${JSON.stringify(['t0', 'live0'])}`)}`;
       expect(find(root, group)).toBeDefined();
       find(root, group).events.on_click({}, h.cx); root = h.render();
       expect(find(root, 'sub-console:local-console')).toBeDefined();
-      expect(find(root, 'sub-console:box-1.invalid/console')).toBeDefined();
-      find(root, 'child-fold-live0').events.on_click({}, h.cx); await h.flush();
-      h.state.terminals = h.state.terminals.filter((terminal: any) => terminal !== available);
-      h.render(); await h.flush();
-      expect(find(h.render(), 'child-fold-live0')).toBeUndefined();
-    } finally { await h.view.close(); }
+    }
+  });
+
+  it(`${version}: an unavailable hidden console alone does not make a subagent expandable`, async () => {
+    const h = closingFixture(version, 1, 0);
+    const find = (node: any, id: string): any => node?.styles?.id?.[0] === id ? node : node?.items?.map((item: any) => find(item, id)).find(Boolean);
+    await h.ready();
+    h.state.terminals.push({ address: 'box-1.invalid/console', parent: 't0', state: 'live', status: 'idle',
+      labels: { 'spider.kind': 'remote-console', 'spider.session': 's0', 'spider.run': 'live0', 'spider.machine': 'box-1.invalid' } });
+    h.render(); await h.flush();
+    expect(find(h.render(), 'child-fold-live0')).toBeUndefined();
+    const available = { address: 'local-console', parent: 't0', state: 'live', status: 'idle',
+      labels: { 'spider.kind': 'remote-console', 'spider.session': 's0', 'spider.run': 'live0' } };
+    h.state.terminals.push(available); h.render(); await h.flush(); let root = h.render();
+    find(root, 'child-fold-live0').events.on_click({}, h.cx); await h.flush(); root = h.render();
+    const group = `console-group:${encodeURIComponent(`console-group:${JSON.stringify(['t0', 'live0'])}`)}`;
+    expect(find(root, group)).toBeDefined();
+    find(root, group).events.on_click({}, h.cx); root = h.render();
+    expect(find(root, 'sub-console:local-console')).toBeDefined();
+    expect(find(root, 'sub-console:box-1.invalid/console')).toBeDefined();
+    find(root, 'child-fold-live0').events.on_click({}, h.cx); await h.flush();
+    h.state.terminals = h.state.terminals.filter((terminal: any) => terminal !== available);
+    h.render(); await h.flush();
+    expect(find(h.render(), 'child-fold-live0')).toBeUndefined();
   });
 
   it(`${version}: a retained console makes its parent expandable through finished history`, async () => {
-    const h = fixture(version, 1, 0), now = Date.now();
+    const h = closingFixture(version, 1, 0), now = Date.now();
     const find = (node: any, id: string): any => node?.styles?.id?.[0] === id ? node : node?.items?.map((item: any) => find(item, id)).find(Boolean);
     h.state.terminals.push({ address: 'old-console', parent: 't0', state: 'finished', status: 'idle', finishedAt: now - 1000, exitCode: 0, reason: 'exited',
       labels: { 'spider.kind': 'remote-console', 'spider.session': 's0', 'spider.run': 'live0' } });
-    try {
-      await h.ready(); let root = h.render();
-      expect(find(root, 'child-fold-live0')).toBeDefined();
-      find(root, 'child-fold-live0').events.on_click({}, h.cx); await h.flush(); root = h.render();
-      expect(h.text(root)).toContain('1 finished');
-      find(root, 'finished-toggle-t0').events.on_click({}, h.cx); await h.flush(); root = h.render();
-      const group = `console-group:${encodeURIComponent(`console-group:${JSON.stringify(['t0', 'live0'])}`)}`;
-      expect(find(root, group)).toBeDefined();
-      find(root, group).events.on_click({}, h.cx); root = h.render();
-      expect(find(root, 'sub-console:old-console')).toBeDefined();
-    } finally { await h.view.close(); }
+    await h.ready(); let root = h.render();
+    expect(find(root, 'child-fold-live0')).toBeDefined();
+    find(root, 'child-fold-live0').events.on_click({}, h.cx); await h.flush(); root = h.render();
+    expect(h.text(root)).toContain('1 finished');
+    find(root, 'finished-toggle-t0').events.on_click({}, h.cx); await h.flush(); root = h.render();
+    const group = `console-group:${encodeURIComponent(`console-group:${JSON.stringify(['t0', 'live0'])}`)}`;
+    expect(find(root, group)).toBeDefined();
+    find(root, group).events.on_click({}, h.cx); root = h.render();
+    expect(find(root, 'sub-console:old-console')).toBeDefined();
   });
 
   it(`${version}: showing finished history exposes an otherwise hidden console group`, async () => {
-    const h = fixture(version, 1, 0), first = h.state.feeds[0].runs.rows[0];
+    const h = closingFixture(version, 1, 0), first = h.state.feeds[0].runs.rows[0];
     const find = (node: any, id: string): any => node?.styles?.id?.[0] === id ? node : node?.items?.map((item: any) => find(item, id)).find(Boolean);
     h.state.feeds[0].runs.rows.push({ ...first, id: 'root-done', status: 'done', finishedAt: Date.now() - 1000, viewer: null });
     h.state.terminals.push({ address: 'box-1.invalid/console', parent: 't0', state: 'live', status: 'idle',
       labels: { 'spider.kind': 'remote-console', 'spider.session': 's0', 'spider.run': 'live0', 'spider.machine': 'box-1.invalid' } });
-    try {
-      await h.ready(); let root = h.render();
-      expect(find(root, 'child-fold-live0')).toBeUndefined();
-      find(root, 'finished-toggle-t0').events.on_click({}, h.cx); await h.flush(); root = h.render();
-      expect(find(root, 'child-fold-live0')).toBeDefined();
-      find(root, 'child-fold-live0').events.on_click({}, h.cx); await h.flush(); root = h.render();
-      const group = `console-group:${encodeURIComponent(`console-group:${JSON.stringify(['t0', 'live0'])}`)}`;
-      expect(find(root, group)).toBeDefined();
-    } finally { await h.view.close(); }
+    await h.ready(); let root = h.render();
+    expect(find(root, 'child-fold-live0')).toBeUndefined();
+    find(root, 'finished-toggle-t0').events.on_click({}, h.cx); await h.flush(); root = h.render();
+    expect(find(root, 'child-fold-live0')).toBeDefined();
+    find(root, 'child-fold-live0').events.on_click({}, h.cx); await h.flush(); root = h.render();
+    const group = `console-group:${encodeURIComponent(`console-group:${JSON.stringify(['t0', 'live0'])}`)}`;
+    expect(find(root, group)).toBeDefined();
   });
 
   it(`${version}: the chevron follows which finished run retention selects`, async () => {
-    const h = fixture(version, 1, 0), first = h.state.feeds[0].runs.rows[0], now = Date.now();
+    const h = closingFixture(version, 1, 0), first = h.state.feeds[0].runs.rows[0], now = Date.now();
     const find = (node: any, id: string): any => node?.styles?.id?.[0] === id ? node : node?.items?.map((item: any) => find(item, id)).find(Boolean);
     const rootDone = { ...first, id: 'root-done', status: 'done', finishedAt: now - 1000, viewer: null };
     const nestedDone = { ...first, id: 'nested-done', status: 'done', finishedAt: now - 2000, viewer: 'nested-viewer' };
@@ -1297,13 +1279,11 @@ for (const version of ['0.1.21'] as const) {
       h.state.feeds[0].revision++; h.view.spiderReloadAt = -Infinity;
       await h.view.reloadSpiderFeeds(); h.view.spiderRequestRefresh(); await h.flush();
     };
-    try {
-      await h.ready(); expect(find(h.render(), 'child-fold-live0')).toBeUndefined();
-      nestedDone.finishedAt = now - 500; nestedViewer.finishedAt = nestedDone.finishedAt;
-      await refresh(); expect(find(h.render(), 'child-fold-live0')).toBeDefined();
-      rootDone.finishedAt = now - 100; await refresh();
-      expect(find(h.render(), 'child-fold-live0')).toBeUndefined();
-    } finally { await h.view.close(); }
+    await h.ready(); expect(find(h.render(), 'child-fold-live0')).toBeUndefined();
+    nestedDone.finishedAt = now - 500; nestedViewer.finishedAt = nestedDone.finishedAt;
+    await refresh(); expect(find(h.render(), 'child-fold-live0')).toBeDefined();
+    rootDone.finishedAt = now - 100; await refresh();
+    expect(find(h.render(), 'child-fold-live0')).toBeUndefined();
   });
 
   it(`${version}: the last summarized child's chevron expires with retention`, async () => {
@@ -1322,49 +1302,45 @@ for (const version of ['0.1.21'] as const) {
   });
 
   it(`${version}: a summarized descendant makes its parent expandable until it is removed`, async () => {
-    const h = fixture(version, 1, 0), first = h.state.feeds[0].runs.rows[0];
+    const h = closingFixture(version, 1, 0), first = h.state.feeds[0].runs.rows[0];
     const find = (node: any, id: string): any => node?.styles?.id?.[0] === id ? node : node?.items?.map((item: any) => find(item, id)).find(Boolean);
     const refresh = async () => {
       h.state.feeds[0].revision++; h.view.spiderReloadAt = -Infinity;
       await h.view.reloadSpiderFeeds(); h.view.spiderRequestRefresh(); await h.flush();
     };
-    try {
-      await h.ready(); expect(find(h.render(), 'child-fold-live0')).toBeUndefined();
-      h.state.feeds[0].runs.rows.push({ ...first, id: 'nested-done', name: 'Nested done', status: 'done', finishedAt: Date.now() - 1000, viewer: 'nested-viewer' });
-      h.state.terminals.push({ address: 'nested-viewer', parent: 'v0', state: 'finished', status: 'idle', finishedAt: Date.now() - 1000, exitCode: 0, reason: 'exited',
-        labels: { 'spider.kind': 'subagent-viewer', 'spider.session': 's0', 'spider.run': 'nested-done' } });
-      await refresh(); let root = h.render();
-      expect(find(root, 'child-fold-live0')).toBeDefined();
-      find(root, 'child-fold-live0').events.on_click({}, h.cx); await h.flush(); root = h.render();
-      expect(h.text(root)).toContain('1 finished');
-      find(root, 'finished-toggle-t0').events.on_click({}, h.cx); root = h.render();
-      expect(find(root, 'sub-nested-done')).toBeDefined();
-      find(root, 'finished-toggle-t0').events.on_click({}, h.cx); await h.flush(); root = h.render();
-      find(root, 'child-fold-live0').events.on_click({}, h.cx); await h.flush();
-      h.state.feeds[0].runs.rows = [first];
-      h.state.terminals = h.state.terminals.filter((terminal: any) => terminal.address !== 'nested-viewer');
-      await refresh(); root = h.render();
-      expect(find(root, 'child-fold-live0')).toBeUndefined();
-    } finally { await h.view.close(); }
+    await h.ready(); expect(find(h.render(), 'child-fold-live0')).toBeUndefined();
+    h.state.feeds[0].runs.rows.push({ ...first, id: 'nested-done', name: 'Nested done', status: 'done', finishedAt: Date.now() - 1000, viewer: 'nested-viewer' });
+    h.state.terminals.push({ address: 'nested-viewer', parent: 'v0', state: 'finished', status: 'idle', finishedAt: Date.now() - 1000, exitCode: 0, reason: 'exited',
+      labels: { 'spider.kind': 'subagent-viewer', 'spider.session': 's0', 'spider.run': 'nested-done' } });
+    await refresh(); let root = h.render();
+    expect(find(root, 'child-fold-live0')).toBeDefined();
+    find(root, 'child-fold-live0').events.on_click({}, h.cx); await h.flush(); root = h.render();
+    expect(h.text(root)).toContain('1 finished');
+    find(root, 'finished-toggle-t0').events.on_click({}, h.cx); root = h.render();
+    expect(find(root, 'sub-nested-done')).toBeDefined();
+    find(root, 'finished-toggle-t0').events.on_click({}, h.cx); await h.flush(); root = h.render();
+    find(root, 'child-fold-live0').events.on_click({}, h.cx); await h.flush();
+    h.state.feeds[0].runs.rows = [first];
+    h.state.terminals = h.state.terminals.filter((terminal: any) => terminal.address !== 'nested-viewer');
+    await refresh(); root = h.render();
+    expect(find(root, 'child-fold-live0')).toBeUndefined();
   });
 
   it(`${version}: a folded native descendant can reveal summarized runs`, async () => {
-    const h = fixture(version, 1, 0), first = h.state.feeds[0].runs.rows[0], now = Date.now();
+    const h = closingFixture(version, 1, 0), first = h.state.feeds[0].runs.rows[0], now = Date.now();
     const find = (node: any, id: string): any => node?.styles?.id?.[0] === id ? node : node?.items?.map((item: any) => find(item, id)).find(Boolean);
     h.state.feeds[0].runs.rows.push({ ...first, id: 'nested-done', status: 'done', finishedAt: now - 1000, viewer: 'nested-viewer' });
     h.state.terminals.push({ address: 'native', parent: 'v0', state: 'live', status: 'idle', labels: {} },
       { address: 'nested-viewer', parent: 'native', state: 'finished', status: 'idle', finishedAt: now - 1000, exitCode: 0, reason: 'exited',
         labels: { 'spider.kind': 'subagent-viewer', 'spider.session': 's0', 'spider.run': 'nested-done' } });
     h.view.folded.add('native');
-    try {
-      await h.ready(); let root = h.render();
-      find(root, 'child-fold-live0').events.on_click({}, h.cx); await h.flush(); root = h.render();
-      expect(find(root, 'child-fold-native')).toBeDefined();
-      find(root, 'child-fold-native').events.on_click({}, h.cx); await h.flush(); root = h.render();
-      expect(h.text(root)).toContain('1 finished');
-      find(root, 'finished-toggle-t0').events.on_click({}, h.cx); root = h.render();
-      expect(find(root, 'sub-nested-done')).toBeDefined();
-    } finally { await h.view.close(); }
+    await h.ready(); let root = h.render();
+    find(root, 'child-fold-live0').events.on_click({}, h.cx); await h.flush(); root = h.render();
+    expect(find(root, 'child-fold-native')).toBeDefined();
+    find(root, 'child-fold-native').events.on_click({}, h.cx); await h.flush(); root = h.render();
+    expect(h.text(root)).toContain('1 finished');
+    find(root, 'finished-toggle-t0').events.on_click({}, h.cx); root = h.render();
+    expect(find(root, 'sub-nested-done')).toBeDefined();
   });
 
   it(`${version}: subagent folding survives command activity and a reload`, async () => {
@@ -1433,57 +1409,51 @@ for (const version of ['0.1.21'] as const) {
   });
 
   it.each(['blocked', 'error'])(`${version}: collapsed subagents signal a live %s descendant`, async status => {
-    const h = fixture(version, 1, 0);
+    const h = closingFixture(version, 1, 0);
     const find = (node: any, id: string): any => node?.styles?.id?.[0] === id ? node : node?.items?.map((item: any) => find(item, id)).find(Boolean);
     h.state.terminals.push({ address: 'native', parent: 'v0', state: 'live', status, labels: {} },
       { address: 'command', parent: 't0', state: 'live', status: 'working',
         labels: { 'spider.kind': 'exec', 'spider.session': 's0', 'spider.job': 'job', 'spider.run': 'live0' } });
-    try {
-      await h.ready(); let root = h.render();
-      const attention = find(root, 'child-busy-live0');
-      expect(attention?.styles.tooltip?.[0]).toBe('Needs attention');
-      expect(attention?.styles.accessibility_label?.[0]).toBe('Needs attention');
-      expect(h.text(attention)).toContain('!');
-      expect(find(root, 'sub-native')).toBeUndefined();
-      find(root, 'child-fold-live0').events.on_click({}, h.cx); root = h.render();
-      expect(find(root, 'sub-native')).toBeDefined();
-      expect(find(root, 'child-busy-live0')).toBeUndefined();
-    } finally { await h.view.close(); }
+    await h.ready(); let root = h.render();
+    const attention = find(root, 'child-busy-live0');
+    expect(attention?.styles.tooltip?.[0]).toBe('Needs attention');
+    expect(attention?.styles.accessibility_label?.[0]).toBe('Needs attention');
+    expect(h.text(attention)).toContain('!');
+    expect(find(root, 'sub-native')).toBeUndefined();
+    find(root, 'child-fold-live0').events.on_click({}, h.cx); root = h.render();
+    expect(find(root, 'sub-native')).toBeDefined();
+    expect(find(root, 'child-busy-live0')).toBeUndefined();
   });
 
   it(`${version}: hidden attention follows a native agent's listed status`, async () => {
-    const h = fixture(version, 1, 0);
+    const h = closingFixture(version, 1, 0);
     const find = (node: any, id: string): any => node?.styles?.id?.[0] === id ? node : node?.items?.map((item: any) => find(item, id)).find(Boolean);
     h.state.terminals.push({ address: 'native', parent: 'v0', state: 'live', status: 'working', labels: {} });
     h.state.agents.push({ ...h.state.agents[0], address: 'native', status: 'blocked', seq: 2 });
-    try {
-      await h.ready(); let root = h.render();
-      expect(find(root, 'child-busy-live0')?.styles.tooltip?.[0]).toBe('Needs attention');
-      h.state.agents[1].status = 'working';
-      h.render(); await h.flush(); root = h.render();
-      expect(find(root, 'child-busy-live0')).toBeUndefined();
-    } finally { await h.view.close(); }
+    await h.ready(); let root = h.render();
+    expect(find(root, 'child-busy-live0')?.styles.tooltip?.[0]).toBe('Needs attention');
+    h.state.agents[1].status = 'working';
+    h.render(); await h.flush(); root = h.render();
+    expect(find(root, 'child-busy-live0')).toBeUndefined();
   });
 
   it(`${version}: real nested viewers require each ancestor to be expanded`, async () => {
-    const h = fixture(version, 1, 0), first = h.state.feeds[0].runs.rows[0];
+    const h = closingFixture(version, 1, 0), first = h.state.feeds[0].runs.rows[0];
     const find = (node: any, id: string): any => node?.styles?.id?.[0] === id ? node : node?.items?.map((item: any) => find(item, id)).find(Boolean);
     h.state.feeds[0].runs.rows.push({ ...first, id: 'nested', viewer: 'nested-viewer', name: 'Nested' });
     h.state.terminals.push({ address: 'nested-viewer', parent: 'v0', state: 'live', status: 'working',
       labels: { 'spider.kind': 'subagent-viewer', 'spider.session': 's0', 'spider.run': 'nested' } },
     { address: 'job-terminal', parent: 't0', state: 'live', status: 'working',
       labels: { 'spider.kind': 'exec', 'spider.session': 's0', 'spider.job': 'job', 'spider.run': 'nested' } });
-    try {
-      await h.ready(); let root = h.render();
-      expect(find(root, 'sub-live0')).toBeDefined();
-      expect(find(root, 'sub-nested')).toBeUndefined();
-      expect(find(root, 'sub-job')).toBeUndefined();
-      find(root, 'child-fold-live0').events.on_click({}, h.cx); root = h.render();
-      expect(find(root, 'sub-nested')).toBeDefined();
-      expect(find(root, 'sub-job')).toBeUndefined();
-      find(root, 'child-fold-nested').events.on_click({}, h.cx);
-      expect(find(h.render(), 'sub-job')).toBeDefined();
-    } finally { await h.view.close(); }
+    await h.ready(); let root = h.render();
+    expect(find(root, 'sub-live0')).toBeDefined();
+    expect(find(root, 'sub-nested')).toBeUndefined();
+    expect(find(root, 'sub-job')).toBeUndefined();
+    find(root, 'child-fold-live0').events.on_click({}, h.cx); root = h.render();
+    expect(find(root, 'sub-nested')).toBeDefined();
+    expect(find(root, 'sub-job')).toBeUndefined();
+    find(root, 'child-fold-nested').events.on_click({}, h.cx);
+    expect(find(h.render(), 'sub-job')).toBeDefined();
   });
 
   it(`${version}: a retained subagent with a live command stays collapsed and shows activity`, async () => {
@@ -1746,40 +1716,36 @@ for (const version of ['0.1.21'] as const) {
   });
 
   it(`${version}: renders actual rows in the first frame`, async () => {
-    const h = fixture(version, 2, 4);
+    const h = closingFixture(version, 2, 4);
     h.view.spiderFeeds = h.state.feeds;
-    try {
-      const first = h.text(h.render());
-      expect(first).toContain('Owner 0');
-      expect(first).toContain('Active 0');
-      expect(first).toContain('4 finished');
-      expect(first).not.toContain('Loading agent status…');
-    } finally { await h.view.close(); }
+    const first = h.text(h.render());
+    expect(first).toContain('Owner 0');
+    expect(first).toContain('Active 0');
+    expect(first).toContain('4 finished');
+    expect(first).not.toContain('Loading agent status…');
   });
 
   it(`${version}: builds finished rows only when their history is expanded`, async () => {
-    const h = fixture(version, 20, 48);
+    const h = closingFixture(version, 20, 48);
     h.view.spiderFeeds = h.state.feeds;
     const find = (node: any, id: string): any => node?.styles?.id?.[0] === id ? node : node?.items?.map((item: any) => find(item, id)).find(Boolean);
-    try {
-      const first = h.render();
-      expect(h.text(first).filter(value => value === '48 finished')).toHaveLength(20);
-      expect(h.projectedFinished).toBe(0);
-      const button = find(first, 'finished-toggle-t0');
-      button.events.on_click({}, h.cx);
-      const expanded = h.text(h.render());
-      expect(expanded).toContain('Finished 0-0');
-      expect(expanded.filter(value => value === '48 finished')).toHaveLength(19);
-      expect(h.projectedFinished).toBe(48);
-      await h.flush();
-      const before = h.projections;
-      h.render(); await h.flush(); h.render(); await h.flush();
-      expect(h.projections).toBe(before);
-    } finally { await h.view.close(); }
+    const first = h.render();
+    expect(h.text(first).filter(value => value === '48 finished')).toHaveLength(20);
+    expect(h.projectedFinished).toBe(0);
+    const button = find(first, 'finished-toggle-t0');
+    button.events.on_click({}, h.cx);
+    const expanded = h.text(h.render());
+    expect(expanded).toContain('Finished 0-0');
+    expect(expanded.filter(value => value === '48 finished')).toHaveLength(19);
+    expect(h.projectedFinished).toBe(48);
+    await h.flush();
+    const before = h.projections;
+    h.render(); await h.flush(); h.render(); await h.flush();
+    expect(h.projections).toBe(before);
   });
 
   it(`${version}: does not read hidden run names again to build row objects`, async () => {
-    const h = fixture(version, 1, 48); let nameReads = 0;
+    const h = closingFixture(version, 1, 48); let nameReads = 0;
     const runs = h.state.feeds[0].runs.rows;
     for (let i = 1; i < runs.length; i++) runs[i] = new Proxy(runs[i], { get(target, key, receiver) {
       if (key === 'name') nameReads++;
@@ -1787,15 +1753,14 @@ for (const version of ['0.1.21'] as const) {
     } });
     h.view.spiderFeeds = h.state.feeds;
     h.view.spiderFeedStamps = new Map([['s0', 'content']]);
-    try {
-      expect(h.text(h.render())).toContain('48 finished');
-      expect(nameReads).toBe(48);
-    } finally { await h.view.close(); }
+    expect(h.text(h.render())).toContain('48 finished');
+    expect(nameReads).toBe(48);
   });
 
   it(`${version}: revalidates a visible child without building collapsed history`, async () => {
     const h = fixture(version, 1, 48); h.view.spiderFeeds = h.state.feeds;
     const find = (node: any, id: string): any => node?.styles?.id?.[0] === id ? node : node?.items?.map((item: any) => find(item, id)).find(Boolean);
+    // Close while the initial feed read is still pending.
     try {
       const row = find(h.render(), 'sub-live0');
       expect(h.projectedFinished).toBe(0);
@@ -1806,26 +1771,24 @@ for (const version of ['0.1.21'] as const) {
   });
 
   it(`${version}: renders a large unchanged snapshot without traversing finished history`, async () => {
-    const h = fixture(version, 100, 48);
-    try {
-      await h.ready();
-      const first = h.text(h.render());
-      await h.flush();
-      const before = h.historyReads;
-      const next = h.text(h.render());
-      expect(first).toContain('Owner 99');
-      expect(next).toContain('Active 99');
-      expect(next.filter(value => value === '48 finished')).toHaveLength(100);
-      expect(h.historyReads - before).toBeLessThan(500);
-      await h.flush();
-      const historyBeforeInvalidations = h.allHistoryReads;
-      for (let i = 0; i < 3; i++) { h.render(); await h.flush(); }
-      expect(h.allHistoryReads - historyBeforeInvalidations).toBeLessThan(500);
-    } finally { await h.view.close(); }
+    const h = closingFixture(version, 100, 48);
+    await h.ready();
+    const first = h.text(h.render());
+    await h.flush();
+    const before = h.historyReads;
+    const next = h.text(h.render());
+    expect(first).toContain('Owner 99');
+    expect(next).toContain('Active 99');
+    expect(next.filter(value => value === '48 finished')).toHaveLength(100);
+    expect(h.historyReads - before).toBeLessThan(500);
+    await h.flush();
+    const historyBeforeInvalidations = h.allHistoryReads;
+    for (let i = 0; i < 3; i++) { h.render(); await h.flush(); }
+    expect(h.allHistoryReads - historyBeforeInvalidations).toBeLessThan(500);
   });
 
   it(`${version}: keeps hidden history out of render and prepares expanded rows on demand`, async () => {
-    const h = fixture(version, 100, 48);
+    const h = closingFixture(version, 100, 48);
     let rendering = false, reads = 0;
     const wrapped = new WeakMap<object, any>(), project = h.view.projectChildren.bind(h.view);
     h.view.projectChildren = (all: unknown, owner: string) => {
@@ -1843,128 +1806,110 @@ for (const version of ['0.1.21'] as const) {
     };
     const render = () => { rendering = true; try { return h.render(); } finally { rendering = false; } };
     const find = (node: any, id: string): any => node?.styles?.id?.[0] === id ? node : node?.items?.map((item: any) => find(item, id)).find(Boolean);
-    try {
-      await h.ready();
-      const first = render();
-      expect(h.text(first)).toContain('48 finished');
-      expect(reads).toBeLessThan(500);
-      find(first, 'finished-toggle-t0').events.on_click({}, h.cx);
-      reads = 0;
-      const expanded = render();
-      expect(h.text(expanded)).toContain('Finished 0-0');
-      expect(h.text(expanded)).toContain('Hide finished');
-      expect(reads).toBeLessThan(500);
-    } finally { await h.view.close(); }
+    await h.ready();
+    const first = render();
+    expect(h.text(first)).toContain('48 finished');
+    expect(reads).toBeLessThan(500);
+    find(first, 'finished-toggle-t0').events.on_click({}, h.cx);
+    reads = 0;
+    const expanded = render();
+    expect(h.text(expanded)).toContain('Finished 0-0');
+    expect(h.text(expanded)).toContain('Hide finished');
+    expect(reads).toBeLessThan(500);
   });
 
   it(`${version}: coalesces host invalidations and no-op commands`, async () => {
-    const h = fixture(version, 4, 2);
-    try {
-      await h.ready(); h.render(); await h.flush();
-      const notices = h.notifications, reads = h.agentReads;
-      for (let i = 0; i < 5; i++) h.render();
-      await h.flush();
-      expect(h.agentReads - reads).toBe(1);
-      expect(h.notifications).toBe(notices);
-      await h.send('sort-priority');
-      expect(h.sharedState.get('agents.sort')).toBe('priority');
-      await h.send('activate-session:missing');
-      await h.send('console-group-toggle:%E0%A4%A');
-      await h.send('unrecognized');
-      await h.send('toString');
-      expect(h.notifications).toBe(notices);
-      await h.send('sort-machine');
-      expect(h.notifications).toBe(notices + 1);
-    } finally { await h.view.close(); }
+    const h = closingFixture(version, 4, 2);
+    await h.ready(); h.render(); await h.flush();
+    const notices = h.notifications, reads = h.agentReads;
+    for (let i = 0; i < 5; i++) h.render();
+    await h.flush();
+    expect(h.agentReads - reads).toBe(1);
+    expect(h.notifications).toBe(notices);
+    await h.send('sort-priority');
+    expect(h.sharedState.get('agents.sort')).toBe('priority');
+    await h.send('activate-session:missing');
+    await h.send('console-group-toggle:%E0%A4%A');
+    await h.send('unrecognized');
+    await h.send('toString');
+    expect(h.notifications).toBe(notices);
+    await h.send('sort-machine');
+    expect(h.notifications).toBe(notices + 1);
   });
 
   it(`${version}: does not notify for an unrelated native terminal label`, async () => {
-    const h = fixture(version, 1, 0);
-    try {
-      await h.ready(); h.render(); await h.flush();
-      const before = h.notifications;
-      h.state.terminals[0].labels['unrelated.label'] = 'updated';
-      h.render(); await h.flush();
-      expect(h.notifications).toBe(before);
-    } finally { await h.view.close(); }
+    const h = closingFixture(version, 1, 0);
+    await h.ready(); h.render(); await h.flush();
+    const before = h.notifications;
+    h.state.terminals[0].labels['unrelated.label'] = 'updated';
+    h.render(); await h.flush();
+    expect(h.notifications).toBe(before);
   });
 
   it(`${version}: can retry after a projection task fails`, async () => {
-    const h = fixture(version, 1, 0);
-    try {
-      await h.ready(); h.render(); await h.flush();
-      h.state.agents[0].status = 'idle'; h.state.throwNavigation = true;
-      h.render();
-      await expect(h.step()).rejects.toThrow('projection failed');
-      expect(h.view.spiderRefreshing).toBe(false);
-      h.render(); await h.flush();
-      expect(h.view.spiderModel.list[0].status).toBe('idle');
-    } finally { await h.view.close(); }
+    const h = closingFixture(version, 1, 0);
+    await h.ready(); h.render(); await h.flush();
+    h.state.agents[0].status = 'idle'; h.state.throwNavigation = true;
+    h.render();
+    await expect(h.step()).rejects.toThrow('projection failed');
+    expect(h.view.spiderRefreshing).toBe(false);
+    h.render(); await h.flush();
+    expect(h.view.spiderModel.list[0].status).toBe('idle');
   });
 
   it(`${version}: displays native rows before asynchronous feeds are available`, async () => {
-    const h = fixture(version, 1, 4);
-    try {
-      const first = h.text(h.render());
-      expect(first).toContain('Task 0');
-      expect(first).not.toContain('Loading agent status…');
-      await h.flush();
-      expect(h.text(h.render())).toContain('Owner 0');
-    } finally { await h.view.close(); }
+    const h = closingFixture(version, 1, 4);
+    const first = h.text(h.render());
+    expect(first).toContain('Task 0');
+    expect(first).not.toContain('Loading agent status…');
+    await h.flush();
+    expect(h.text(h.render())).toContain('Owner 0');
   });
 
   it(`${version}: keeps the previous visible model while an update is built`, async () => {
-    const h = fixture(version, 20, 8);
-    try {
-      await h.ready(); const before = h.text(h.render()); await h.flush();
-      const feed = h.state.feeds[0];
-      h.state.feeds[0] = { ...feed, revision: 2, owner: { ...feed.owner, name: 'Updated owner' } };
-      h.view.spiderReloadAt = -Infinity; h.pollFeeds();
-      for (let i = 0; i < 10; i++) await Promise.resolve();
-      await h.step();
-      expect(h.text(h.render())).toEqual(before);
-      await h.flush();
-      expect(h.text(h.render())).toContain('Updated owner');
-    } finally { await h.view.close(); }
+    const h = closingFixture(version, 20, 8);
+    await h.ready(); const before = h.text(h.render()); await h.flush();
+    const feed = h.state.feeds[0];
+    h.state.feeds[0] = { ...feed, revision: 2, owner: { ...feed.owner, name: 'Updated owner' } };
+    h.view.spiderReloadAt = -Infinity; h.pollFeeds();
+    for (let i = 0; i < 10; i++) await Promise.resolve();
+    await h.step();
+    expect(h.text(h.render())).toEqual(before);
+    await h.flush();
+    expect(h.text(h.render())).toContain('Updated owner');
   });
 
   it(`${version}: preserves an expansion made while an update is in flight`, async () => {
-    const h = fixture(version, 20, 8);
+    const h = closingFixture(version, 20, 8);
     const find = (node: any, id: string): any => node?.styles?.id?.[0] === id ? node : node?.items?.map((item: any) => find(item, id)).find(Boolean);
-    try {
-      await h.ready(); const first = h.render(); await h.flush();
-      h.state.agents[0].status = 'blocked'; h.render(); await h.step();
-      find(first, 'finished-toggle-t0').events.on_click({}, h.cx);
-      expect(h.text(h.render())).toContain('Finished 0-0');
-      await h.flush();
-      expect(h.text(h.render())).toContain('Finished 0-0');
-      expect(h.view.spiderModel.list[0].status).toBe('blocked');
-    } finally { await h.view.close(); }
+    await h.ready(); const first = h.render(); await h.flush();
+    h.state.agents[0].status = 'blocked'; h.render(); await h.step();
+    find(first, 'finished-toggle-t0').events.on_click({}, h.cx);
+    expect(h.text(h.render())).toContain('Finished 0-0');
+    await h.flush();
+    expect(h.text(h.render())).toContain('Finished 0-0');
+    expect(h.view.spiderModel.list[0].status).toBe('blocked');
   });
 
   it(`${version}: catches changes arriving while a projection is in progress`, async () => {
-    const h = fixture(version, 20, 8);
-    try {
-      await h.ready(); h.render(); await h.flush();
-      h.state.agents[0].status = 'idle';
-      h.render(); await h.step();
-      h.state.agents[1].status = 'blocked';
-      h.render(); await h.flush();
-      expect(h.view.spiderModel.list[0].status).toBe('idle');
-      expect(h.view.spiderModel.list[1].status).toBe('blocked');
-    } finally { await h.view.close(); }
+    const h = closingFixture(version, 20, 8);
+    await h.ready(); h.render(); await h.flush();
+    h.state.agents[0].status = 'idle';
+    h.render(); await h.step();
+    h.state.agents[1].status = 'blocked';
+    h.render(); await h.flush();
+    expect(h.view.spiderModel.list[0].status).toBe('idle');
+    expect(h.view.spiderModel.list[1].status).toBe('blocked');
   });
 
   it(`${version}: notifies only when a pin hover changes the visible state`, async () => {
-    const h = fixture(version, 1, 0);
+    const h = closingFixture(version, 1, 0);
     const find = (node: any, id: string): any => node?.styles?.id?.[0] === id ? node : node?.items?.map((item: any) => find(item, id)).find(Boolean);
-    try {
-      await h.ready(); const pin = find(h.render(), 'agent-pin-t0'); await h.flush();
-      const before = h.notifications;
-      pin.events.on_hover(true, h.cx); pin.events.on_hover(true, h.cx);
-      pin.events.on_hover(false, h.cx); pin.events.on_hover(false, h.cx);
-      expect(h.notifications).toBe(before + 2);
-    } finally { await h.view.close(); }
+    await h.ready(); const pin = find(h.render(), 'agent-pin-t0'); await h.flush();
+    const before = h.notifications;
+    pin.events.on_hover(true, h.cx); pin.events.on_hover(true, h.cx);
+    pin.events.on_hover(false, h.cx); pin.events.on_hover(false, h.cx);
+    expect(h.notifications).toBe(before + 2);
   });
 
   it(`${version}: updates changed native and feed rows while reusing unaffected owners`, async () => {
@@ -2051,19 +1996,17 @@ for (const version of ['0.1.21'] as const) {
   });
 
   it(`${version}: notifies for machine changes but not repeated identical polls`, async () => {
-    const h = fixture(version, 1, 0);
-    try {
-      await h.ready(); h.render(); await h.flush();
-      const before = h.notifications;
-      h.state.inventory = [{ name: 'remote.invalid', id: 'remote-core', state: 'needs_login', target: 'ssh-remote.invalid' }];
-      await h.timers.find(timer => timer.ms === 15000)!.callback(h.cx); await h.flush();
-      expect(h.notifications).toBe(before + 1);
-      await h.timers.find(timer => timer.ms === 15000)!.callback(h.cx); await h.flush();
-      expect(h.notifications).toBe(before + 1);
-      await h.send('sort-machine');
-      expect(h.text(h.render())).toContain('remote.invalid');
-      expect(h.text(h.render())).toContain('needs a login: run');
-    } finally { await h.view.close(); }
+    const h = closingFixture(version, 1, 0);
+    await h.ready(); h.render(); await h.flush();
+    const before = h.notifications;
+    h.state.inventory = [{ name: 'remote.invalid', id: 'remote-core', state: 'needs_login', target: 'ssh-remote.invalid' }];
+    await h.timers.find(timer => timer.ms === 15000)!.callback(h.cx); await h.flush();
+    expect(h.notifications).toBe(before + 1);
+    await h.timers.find(timer => timer.ms === 15000)!.callback(h.cx); await h.flush();
+    expect(h.notifications).toBe(before + 1);
+    await h.send('sort-machine');
+    expect(h.text(h.render())).toContain('remote.invalid');
+    expect(h.text(h.render())).toContain('needs a login: run');
   });
 
   it(`${version}: updates parked status when its feed changes`, async () => {

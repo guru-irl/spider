@@ -62,6 +62,9 @@ it("lists the requested machine through the link without changing the local list
   const local = await f.execute({ action: "list" });
   expect(local.content[0].text).toContain("**Current session:**");
   expect(local.content[0].text).not.toContain("/work (model)");
+  const cwdList = await f.execute({ action: "list-cwd", to: "peer.invalid" });
+  expect(cwdList.content[0].text).toContain("Other sessions (cwd: /workspace)");
+  expect(cwdList.content[0].text).not.toContain("12345678-abcd");
   const remoteList = await f.execute({ action: "list", to: "peer.invalid" });
   expect(remoteList.content[0].text).toContain("helper");
   expect(remoteList.content[0].text).toContain("12345678");

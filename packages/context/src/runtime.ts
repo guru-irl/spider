@@ -301,18 +301,14 @@ export function resolveJavascriptRuntime(
   return null;
 }
 
-export function detectRuntimes(): RuntimeMap {
-  const hasBun = bunExists();
-  const bun = hasBun ? bunCommand() : null;
+function detectBun(): string | null { return bunExists() ? bunCommand() : null; }
+function detectTypescript(bun: string | null): string | null {
+  return bun ?? (commandExists("tsx") ? "tsx" : commandExists("ts-node") ? "ts-node" : null);
+}
 
-  // Honor SHELL env var when it points at a real binary AND the basename is
-  // an allowlisted shell. Lets users with non-standard setups (custom bash,
-  // msys2, pwsh) pin context-mode to their preferred shell.
-  //
-  // Allowlist (PR #401 ops review): basename must match
-  // /^(bash|sh|zsh|dash|pwsh|powershell|cmd)(\.exe)?$/. Without this guard, an attacker
-  // who controls SHELL (e.g., supply-chain compromise of a profile script)
-  // could redirect the executor to /usr/bin/python or any arbitrary binary.
+function detectShell(): string {
+  // Honor only real allowlisted shells; never treat Windows WSL bash or an
+  // OpenSSH-injected system cmd as an explicit override for Git Bash.
   const userShell = process.env.SHELL;
   const isWin = process.platform === "win32";
   const windowsBash = isWin ? resolveWindowsBash() : null;
@@ -320,44 +316,37 @@ export function detectRuntimes(): RuntimeMap {
     existsSync(userShell) &&
     isAllowlistedShell(userShell) &&
     !(isWin && isWindowsWslBash(userShell)) &&
-    // Windows OpenSSH can inject the system cmd.exe as ambient SHELL. When
-    // Git Bash is installed, treating that as an explicit override breaks the
-    // POSIX shell executor path restored by #36/#384/#791.
     !(isWin && windowsBash && isWindowsSystemCmd(userShell))
     ? userShell
     : null;
+  return shellOverride ?? (isWin ? resolveWindowsShell(windowsBash) : commandExists("bash") ? "bash" : "sh");
+}
 
+/** Resolve only the language a command will actually run. */
+export function detectRuntime(language: Language): string | null {
+  switch (language) {
+    case "javascript": return resolveJavascriptRuntime(detectBun());
+    case "typescript": return detectTypescript(detectBun());
+    case "python": return runnableExists("python3") ? "python3" : runnableExists("python") ? "python" : runnableExists("py") ? "py" : null;
+    case "shell": return detectShell();
+    case "ruby": return commandExists("ruby") ? "ruby" : null;
+    case "go": return commandExists("go") ? "go" : null;
+    case "rust": return commandExists("rustc") ? "rustc" : null;
+    case "php": return commandExists("php") ? "php" : null;
+    case "perl": return commandExists("perl") ? "perl" : null;
+    case "r": return commandExists("Rscript") ? "Rscript" : commandExists("r") ? "r" : null;
+    case "elixir": return commandExists("elixir") ? "elixir" : null;
+    case "csharp": return commandExists("dotnet-script") ? "dotnet-script" : null;
+  }
+}
+
+export function detectRuntimes(): RuntimeMap {
+  const bun = detectBun();
   return {
-    javascript: resolveJavascriptRuntime(bun),
-    typescript: bun
-      ? bun
-      : commandExists("tsx")
-        ? "tsx"
-        : commandExists("ts-node")
-          ? "ts-node"
-          : null,
-    python: runnableExists("python3")
-      ? "python3"
-      : runnableExists("python")
-        ? "python"
-        : runnableExists("py")
-          ? "py"
-          : null,
-    shell: shellOverride ?? (isWin
-      ? resolveWindowsShell(windowsBash)
-      : commandExists("bash") ? "bash" : "sh"),
-    ruby: commandExists("ruby") ? "ruby" : null,
-    go: commandExists("go") ? "go" : null,
-    rust: commandExists("rustc") ? "rustc" : null,
-    php: commandExists("php") ? "php" : null,
-    perl: commandExists("perl") ? "perl" : null,
-    r: commandExists("Rscript")
-      ? "Rscript"
-      : commandExists("r")
-        ? "r"
-        : null,
-    elixir: commandExists("elixir") ? "elixir" : null,
-    csharp: commandExists("dotnet-script") ? "dotnet-script" : null,
+    javascript: resolveJavascriptRuntime(bun), typescript: detectTypescript(bun),
+    python: detectRuntime("python"), shell: detectShell(), ruby: detectRuntime("ruby"),
+    go: detectRuntime("go"), rust: detectRuntime("rust"), php: detectRuntime("php"),
+    perl: detectRuntime("perl"), r: detectRuntime("r"), elixir: detectRuntime("elixir"), csharp: detectRuntime("csharp"),
   };
 }
 
@@ -377,7 +366,7 @@ export function getAvailableLanguages(runtimes: RuntimeMap): Language[] {
 }
 
 export function buildCommand(
-  runtimes: RuntimeMap,
+  runtimes: Partial<RuntimeMap>,
   language: Language,
   filePath: string,
 ): string[] {
@@ -413,11 +402,13 @@ export function buildCommand(
       return [runtimes.python, filePath];
 
     case "shell": {
+      const shell = runtimes.shell;
+      if (!shell) throw new Error("No shell runtime available.");
       // Re-evaluate platform per call so detection-time and command-build-time
       // can be tested independently (and to allow tests to stub process.platform).
       const winNow = process.platform === "win32";
       if (winNow) {
-        const shellName = runtimes.shell.toLowerCase();
+        const shellName = shell.toLowerCase();
         if (shellName.includes("bash") || shellName.endsWith("/sh") || shellName.endsWith("\\sh.exe")) {
           // bash -c "source 'path'" — avoids MSYS2 path mangling on non-C:
           // drives. When bash.exe receives a script as a direct argument,
@@ -425,21 +416,21 @@ export function buildCommand(
           // breaks. The -c flag prevents MSYS from touching the file arg.
           // Single-quote escape: ' → '\''
           const escaped = filePath.replace(/'/g, "'\\''");
-          return [runtimes.shell, "-c", `source '${escaped}'`];
+          return [shell, "-c", `source '${escaped}'`];
         }
         if (shellName.includes("powershell") || shellName.includes("pwsh")) {
           // Windows PowerShell defaults to Restricted when no execution policy
           // is configured. Use process-scoped Bypass so generated temp scripts
           // run without changing machine/user policy.
-          return [runtimes.shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", filePath];
+          return [shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", filePath];
         }
         const shellBase = shellName.split(/[\\/]/).pop() ?? shellName;
         if (shellBase === "cmd" || shellBase === "cmd.exe") {
-          return [runtimes.shell, "/d", "/s", "/c", filePath];
+          return [shell, "/d", "/s", "/c", filePath];
         }
         // Other Windows shells: direct file.
       }
-      return [runtimes.shell, filePath];
+      return [shell, filePath];
     }
 
     case "ruby":

@@ -48,7 +48,8 @@ export interface MachineSummary {
 export type HcEvent =
   | { type: 'snapshot' | 'missed'; seq: number; terminals: readonly TerminalSummary[]; generation?: string }
   | { type: 'created' | 'restarted'; seq: number; terminal: TerminalAddress; data: TerminalSummary; generation?: string }
-  | { type: 'status'; seq: number; terminal: TerminalAddress; data: { status: ProgramStatus | null }; generation?: string }
+  // Only the status is unchanged; other pane facts may still have changed.
+  | { type: 'status'; seq: number; terminal: TerminalAddress; data: { status: ProgramStatus | null }; generation?: string; unchanged?: true }
   | { type: 'finished'; seq: number; terminal: TerminalAddress; data: TerminalFinish; generation?: string }
   | { type: 'lost'; seq: number; terminal: TerminalAddress; data: Omit<TerminalFinish, 'finishedAt'> & { finishedAt: number | null }; generation?: string }
   | { type: 'removed'; seq: number; terminal: TerminalAddress; generation?: string }

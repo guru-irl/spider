@@ -26,6 +26,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import {
   detectRuntimes,
+  detectRuntime,
   buildCommand,
   type RuntimeMap,
   type Language,
@@ -601,13 +602,24 @@ export class PolyglotExecutor {
    */
   #projectRootResolver: () => string;
   #project?: ProjectInfo;
-  #runtimeMap: RuntimeMap | undefined;
+  #runtimeMap: Partial<RuntimeMap>;
+  #allRuntimes: boolean;
   #remote?: RemoteExecutionPort;
   #remoteUnavailableReason?: string;
   #owner?: Owner;
   #ownerSessionId?: string;
   #environmentPolicy?: ExecutionEnvironmentPolicy;
-  get #runtimes(): RuntimeMap { return this.#runtimeMap ??= detectRuntimes(); }
+  get #runtimes(): RuntimeMap {
+    if (!this.#allRuntimes) {
+      this.#runtimeMap = { ...detectRuntimes(), ...this.#runtimeMap };
+      this.#allRuntimes = true;
+    }
+    return this.#runtimeMap as RuntimeMap;
+  }
+  #runtime(language: Language): string | null {
+    if (!Object.hasOwn(this.#runtimeMap, language)) Object.assign(this.#runtimeMap, { [language]: detectRuntime(language) });
+    return this.#runtimeMap[language] ?? null;
+  }
   /** Injectable only for deterministic process-launch tests. */
   #spawnProcess: typeof spawn;
 
@@ -633,7 +645,8 @@ export class PolyglotExecutor {
       this.#projectRootResolver = () => process.cwd();
     }
     this.#project = opts?.project;
-    this.#runtimeMap = opts?.runtimes;
+    this.#runtimeMap = opts?.runtimes ?? {};
+    this.#allRuntimes = opts?.runtimes !== undefined;
     this.#remote = opts?.remote;
     this.#remoteUnavailableReason = opts?.remoteUnavailableReason;
     this.#owner = opts?.owner;
@@ -708,7 +721,8 @@ export class PolyglotExecutor {
         const environment = this.#buildSafeEnv(job?.tmpDir ?? dir);
         const writeScript = () => this.#writeScript(dir, code, language, environment.PATH);
         const filePath = job ? writeJobFile(job, writeScript) : writeScript();
-        const cmd = buildCommand(this.#runtimes, language, filePath);
+        this.#runtime(language);
+        const cmd = buildCommand(this.#runtimeMap, language, filePath);
 
         // Rust: compile then run.
         if (cmd[0] === "__rust_compile_run__") return await this.#compileAndRun(filePath, dir, timeout);
@@ -768,11 +782,11 @@ export class PolyglotExecutor {
       buildScriptFilename(
         language,
         process.platform,
-        language === "shell" ? this.#runtimes.shell : null,
+        language === "shell" ? this.#runtime("shell") : null,
       ),
     );
     if (language === "shell") {
-      const shellPath = this.#runtimes.shell;
+      const shellPath = this.#runtime("shell")!;
       // #782 — on Windows Git Bash, rewrite bare `mvn` → `mvn.cmd` so Maven
       // uses its native Windows launcher (correct path handling) instead of
       // the broken mingw shell branch. No-op on non-Windows.
@@ -803,7 +817,7 @@ export class PolyglotExecutor {
     // overall timeout (a hung compile shouldn't run forever even if the
     // caller is fine with a long-running binary afterwards).
     try {
-      execFileSync(this.#runtimes.rust!, [srcPath, "-o", binPath], {
+      execFileSync(this.#runtime("rust")!, [srcPath, "-o", binPath], {
         env: this.#buildSafeEnv(cwd),
         cwd,
         timeout: timeout === undefined ? 60_000 : Math.min(timeout, 60_000),

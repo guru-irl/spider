@@ -84,6 +84,7 @@ export function createPaneService<Arrival extends PaneMoveArrival>(ports: PaneSe
   let queuedRequests = 0;
   let initialized = false;
   let reconciliationStarted = false;
+  let lastReconciliationAt = Number.NEGATIVE_INFINITY;
   let refreshRequested = false;
   let nextReconcile: { done: Promise<void>; resolve(pass: Promise<void>): void; reject(error: HerdrError): void } | null = null;
   const leaseTicks = new Map<string, number>();
@@ -271,6 +272,7 @@ export function createPaneService<Arrival extends PaneMoveArrival>(ports: PaneSe
     refreshRequested = false;
     initialized = true;
     reconciliationStarted = true;
+    lastReconciliationAt = ports.clock();
     refreshing = withHcOperation(async () => {
       await live();
       const moves = await ports.moveProgress?.(abort.signal).catch(() => null);
@@ -453,6 +455,8 @@ export function createPaneService<Arrival extends PaneMoveArrival>(ports: PaneSe
     } finally { clearTimeout(timer); }
   }
   const unsubscribe = ports.subscribe(event => {
+    // Repeated statuses can still signal other pane changes, so admit them once per second.
+    if (event.type === 'status' && event.unchanged && ports.clock() - lastReconciliationAt < 1000) return;
     if (event.type !== 'heartbeat' && initialized) requestRefresh();
   });
   // Feed writes, app placement and hub move arrivals need not emit a core event.

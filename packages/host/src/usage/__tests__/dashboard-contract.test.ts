@@ -11,7 +11,7 @@ afterEach(() => { fixture?.close(); fixture = undefined; });
 
 it("wire errors expose all fixed codes and the versioned body", () => {
   expectTypeOf<ApiErrorCode>().toEqualTypeOf<"invalid-query" | "ledger-changed" | "ledger-unavailable" | "unsupported-schema" | "busy" | "not-found"
-    | "identity-unavailable" | "unknown-filter-id" | "unauthorized" | "forbidden" | "method-not-allowed" | "response-limit" | "rate-limited" | "internal">();
+    | "unauthorized" | "forbidden" | "method-not-allowed" | "response-limit" | "rate-limited" | "internal">();
   expectTypeOf<ApiErrorBody>().toEqualTypeOf<{ apiVersion: 1; error: { code: ApiErrorCode; message: string } }>();
 });
 

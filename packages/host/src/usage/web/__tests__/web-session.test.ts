@@ -1,11 +1,11 @@
 import { expect, it, vi } from "vitest";
-import { mountSession } from "../web/session.js";
-import { sessionStateCases, mountSessionStates } from "../web/states-session.js";
-import { renderSessionRoute, layoutSessionRoute } from "../web/session-route.js";
-import { DashboardClientError } from "../web/client.js";
-import { PlainDocument, PlainElement, descendants, elements, button, settle, cellText } from "./fixtures/plain-dom.js";
-import { sessionSpan, sessionFixture, envelope, overviewFixture, fixtureStateCases } from "./fixtures/redesign-contract.js";
-import type { DashboardPageContext, SessionData } from "../dashboard-v4-contract.js";
+import { mountSession } from "../session.js";
+import { sessionStateCases, mountSessionStates } from "./gallery/states-session.js";
+import { renderSessionRoute, layoutSessionRoute } from "../session-route.js";
+import { DashboardClientError } from "../client.js";
+import { PlainDocument, PlainElement, descendants, elements, button, settle, cellText } from "../../__tests__/fixtures/plain-dom.js";
+import { sessionSpan, sessionFixture, envelope, overviewFixture, fixtureStateCases } from "../../__tests__/fixtures/redesign-contract.js";
+import type { DashboardPageContext, SessionData } from "../../dashboard-v4-contract.js";
 class SessionDocument extends PlainDocument {
   override createElement(tag: string): PlainElement { return tag === "strong" ? new PlainElement(this, "STRONG") : super.createElement(tag); }
 }

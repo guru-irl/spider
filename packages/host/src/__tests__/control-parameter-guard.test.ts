@@ -49,7 +49,7 @@ describe("model-facing control and run parameters", () => {
   it("declares reads from all action handlers and argument-receiving helpers", () => {
     const declared = new Set(Object.keys(SPIDER_PARAMETERS.properties));
     // context receives only Pi's live context, never an action argument object.
-    expect(["context", "ledger", ...handlers.map(([action]) => action)].sort()).toEqual(SPIDER_PARAMETERS.properties.action.enum.filter(action => action !== "notify").sort());
+    expect(["context", "ledger", ...handlers.map(([action]) => action)].sort()).toEqual((SPIDER_PARAMETERS.properties.action.enum ?? []).filter(action => action !== "notify").sort());
     const missing: string[] = [];
     for (const [action, path, handler] of handlers) {
       const file = fileURLToPath(new URL(path, root));

@@ -103,6 +103,7 @@ import type { LedgerGrant } from "./ledger/authority";
 import { publicationPreview, registerHumanLedger } from "./ledger/human";
 import { parsePreferencePatch } from "./ledger/report-preferences";
 import { ledgerConstraints, ledgerOperations, ledgerProperties, statusConstraints, statusProperties } from "./ledger/schema";
+import type { LedgerArgs } from "@spider/ledger";
 import { RunLedgerParams, parseWorkerPolicy, WORKER_PROFILES, registerSubagentActions, adoptReloadedChildren, activeChildCount, reloadWouldInterrupt } from "@spider/subagents";
 import {
   registerOrganism,
@@ -267,188 +268,24 @@ const workerProfile: { type: "string"; enum: typeof WORKER_PROFILES; description
   description: "Worker only. Omit profile, model and thinking for automatic routing even for harder work unless explicitly overridden; set grouped overrides per item.",
 };
 
-type Parameter<T extends string, D extends string> = Readonly<{ type: T; description: D }>;
-type Choice<Values extends readonly string[], D extends string> = Parameter<"string", D> & { readonly enum: Values };
-type StringList<D extends string> = Parameter<"array", D> & { readonly items: { readonly type: "string" } };
-type RunFields = Readonly<{
-  ledger: typeof RunLedgerParams;
-  profile: typeof workerProfile;
-  agent: Readonly<{ type: "string" }>;
-  name: Parameter<"string", "Display name: one or two clear words, not cryptic abbreviations.">;
+type JsonSchema = Readonly<{
+  type?: string; description?: string; enum?: readonly string[]; const?: unknown;
+  properties?: Readonly<Record<string, JsonSchema>>; required?: readonly string[];
+  items?: JsonSchema; contains?: JsonSchema; additionalProperties?: boolean | JsonSchema;
+  anyOf?: readonly JsonSchema[]; allOf?: readonly JsonSchema[]; oneOf?: readonly JsonSchema[];
+  if?: JsonSchema; then?: JsonSchema; else?: JsonSchema; not?: JsonSchema; propertyNames?: JsonSchema;
+  minimum?: number; maximum?: number; minLength?: number; maxLength?: number; pattern?: string;
+  minItems?: number; maxItems?: number; minContains?: number; maxContains?: number;
 }>;
+type Keys<T> = T extends unknown ? keyof T : never;
 
-type SpiderParameters = Readonly<{
+export const SPIDER_PARAMETERS: Readonly<{
   type: "object";
   allOf: readonly [typeof ledgerConstraints, typeof statusConstraints];
-  properties: typeof ledgerProperties & typeof statusProperties & Readonly<{
-    action: Choice<readonly ["context", "search", "remember", "recall", "exec", "exec_file", "batch", "index", "fetch", "run", "kill", "ledger", "skill", "import", "message", "notify", "control", "loop", "schedule", "ask", "status", "report"], "The spider verb to run. The old notify verb is retired; use ask post or status set.">;
-    command: Parameter<"string", "control command: doctor, stats, models, config, memory, migrate, skill, bind, unbind or move-self.">;
-    apply: Parameter<"boolean", "control migrate: apply changes (default is a dry-run).">;
-    force: Parameter<"boolean", "control skill sub=curate: run despite disabled organism, paused curator or minimum interval (decay may mark skills stale/archived). fetch: bypass cache TTL.">;
-    consolidate: Parameter<"boolean", "control skill sub=curate: request aux-model consolidation of eligible agent-created skills when a model and candidates are available; absorbed skills are archived.">;
-    op: Choice<readonly ["get", "set", "unset", "clear", ...typeof ledgerOperations, "distill", "approve", "reject", "post", "withdraw", "pr", "refresh", "preferences"], `Sub-op. control config: get/set/unset; control models: set/clear (clear removes a local role override). Ledger: ${string}. ask: post/update/withdraw/list. status: set/view/history/refresh/preferences/pr. Preferences with no values reads settings; set must cover every required work ID. Leave out abandoned work and all but the ten newest deliveries since the last report. report: post. skill: list/view/distill/add/approve/reject; op=add requires final-format SKILL.md with exactly name and a Use when description; STAGES a candidate for review (name+text; never activates); approval/rejection are explicit; an unrecognized op is a host-visible error, never a silent listing.`>;
-    key: Parameter<"string", "control config key.">;
-    value: Readonly<{ description: "control config value (for op='set')." }>;
-    sub: Parameter<"string", "control memory sub-command (pending|approve|reject|status|forget; consolidate is deprecated -> status + forget).">;
-    uuid: Parameter<"string", "memory uuid for approve/reject/forget.">;
-    on: Parameter<"string", "Destination machine name for exec, exec_file and batch. Remote execution never falls back to local execution.">;
-    scope: Choice<readonly ["global", "repo", "worktree", "project"], "config set/unset: global writes global config; repo or omitted writes worktree-local config; other scopes reject. Memory defaults to repo. \"Is this true in every repo?\" → **global**; otherwise → **repo**. Worktree/project memory is removed; use repo.">;
-    cwd: Parameter<"string", "Working-directory override. For run it selects child cwd and project model defaults; the run stays in this session's database (or /bind target), so kill/message need no cwd. Other actions use the override's project database.">;
-    query: Parameter<"string", "Search matches any sanitized term. Repo recall's word list puts all-word matches before any-word matches; meaning matches can reorder results when the model is ready. FTS operators are ignored, and common words are removed unless all are common. Global recall matches the whole query as a substring.">;
-    category: Parameter<"string", "Memory category (remember) or filter (recall); optional skill category for action='skill' op=add.">;
-    limit: Parameter<"number", "Max results for search/recall or Ledger. Ledger and scoped search default to 5, capped at 20 per page.">;
-    kinds: Readonly<{ type: "array"; items: Readonly<{ type: "string"; enum: readonly ["memory", "content", "session", "ledger", "status", "run", "conversation"] }>; description: "search: filter kinds; run is session-scoped; conversation searches earlier messages in this repository." }>;
-    around: Parameter<"string", "search: a conversation hit ID; returns the messages around it. limit sets how many (11 by default, 41 at most).">;
-    content: Parameter<"string", "remember text (or index/fetch body). Remember checks durability, overlap and scope; on review failure it stores as requested.">;
-    justification: Parameter<"string", "remember requires why the fact is durable and useful after this task, helps other agents, and fits its scope: global only if true in every repo; otherwise repo.">;
-    link: Parameter<"string", "Optional link/url to attach to a remembered item.">;
-    auto: Parameter<"boolean", "Mark a remembered item as auto-captured.">;
-    supersedes: StringList<"remember: active UUIDs or unique prefixes in the write scope to replace atomically, with cap credit, even if review is unavailable. Unknown, ambiguous, inactive or cross-scope targets reject without a write; staged/auto writes cannot use supersedes.">;
-    ledger: typeof RunLedgerParams;
-    profile: typeof workerProfile;
-    agent: Parameter<"string", "run single: agent/role, e.g. scout, worker or reviewer. For a standalone plan use planner, fresh context and writing-plans; give a concrete task and plan path.">;
-    name: Parameter<"string", "SINGLE-mode display name for the spawned subagent (surfaced in the UI; defaults to a slug of the task). Use one or two words that describe the job (e.g. fresh-weights), or a creative name (e.g. spiderman); never cryptic abbreviations (e.g. whst). loop/schedule: case-sensitive trigger name (1 to 40 letters, digits, dots, underscores or hyphens; start with a letter or digit). Defaults: loop and wakeup. Replaces only that independent name; also the skill name for action='skill' (op add/view/approve/reject).">;
-    task: Parameter<"string", "SINGLE-mode task text for action 'run'.">;
-    tasks: Readonly<{
-      type: "array";
-      description: "Parallel tasks. Give each a short, clear `name`.";
-      items: Readonly<{
-        type: "object";
-        properties: RunFields & Readonly<{
-          task: Readonly<{ type: "string" }>;
-          count: Readonly<{ type: "integer"; minimum: 1 }>;
-          model: Parameter<"string", "Per-item model override for this task.">;
-          thinking: Choice<readonly string[], "Per-item task thinking; overrides the resolved model suffix.">;
-          context: Readonly<{ type: "string"; enum: readonly ["fresh", "fork"] }>;
-        }>;
-        required: readonly ["agent", "task"];
-      }>;
-    }>;
-    chain: Readonly<{
-      type: "array";
-      description: "chain: sequential steps, passing {previous}. Returns the first run ID; later steps are pending. Name a step to message or kill it after start, or use its notice ID.";
-      items: Readonly<{
-        type: "object";
-        properties: RunFields & Readonly<{
-          task: Readonly<{ type: "string" }>;
-          model: Parameter<"string", "Per-item model override for this chain step.">;
-          thinking: Choice<readonly string[], "Per-item step thinking; overrides the resolved model suffix.">;
-          context: Readonly<{ type: "string"; enum: readonly ["fresh", "fork"] }>;
-        }>;
-      }>;
-    }>;
-    handoff: Choice<readonly ["intercom", "wait"], "No effect; accepted for compatibility. Pipeline starts a fresh child after done or failed, with the previous result as {previous}/{handoff}; cancellation ends it. Neither value sends a message or waits synchronously.">;
-    pipeline: Readonly<{
-      type: "array";
-      description: "PIPELINE-mode stages (advanced push-based auto-wake).";
-      items: Readonly<{
-        type: "object";
-        properties: RunFields & Readonly<{
-          role: Readonly<{ type: "string" }>;
-          phase: Readonly<{ type: "string" }>;
-          task: Parameter<"string", "Template: {task}, {previous}, {handoff}, {outputs.<as>}.">;
-          as: Readonly<{ type: "string" }>;
-          model: Parameter<"string", "Per-stage model override for this pipeline stage.">;
-          thinking: Choice<readonly string[], "Stage thinking level; overrides the resolved model suffix.">;
-          skill: Readonly<{ type: "string" }>;
-          context: Readonly<{ type: "string"; enum: readonly ["fresh", "fork"] }>;
-          count: Readonly<{ type: "integer"; minimum: 1 }>;
-          wakeOn: Readonly<{ type: "string"; enum: readonly ["done", "accepted"] }>;
-        }>;
-        required: readonly ["agent"];
-      }>;
-    }>;
-    concurrency: Readonly<{ type: "integer"; minimum: 1; description: "PARALLEL max concurrent (default 4)." }>;
-    model: Parameter<"string", "SINGLE-mode model override; tasks, chain and pipeline use per-item model fields.">;
-    thinking: Choice<readonly string[], "run single thinking; overrides the resolved model suffix. Tasks, chain and pipeline use per-item thinking.">;
-    skill: Parameter<"string", "Skill the spawned subagent should follow.">;
-    context: Choice<readonly ["fresh", "fork"], "Child context: fresh, or fork from this session.">;
-    id: Parameter<"string", "Ledger: view/history/steps/evidence/field require an ID; list defaults to active. ID is stable or a session number (L42). Run ID/prefix. ask update/withdraw: open ID (D1). kill: owned remote job ID/prefix, subagent ID/name, or 'all' for active subagents. Remote cancellation reports through spider.job_done.">;
-    title: Parameter<"string", "ask: one line, up to 60 characters after trimming. report: one line up to 200 characters, no URLs.">;
-    why: Parameter<"string", "ask: at least 40 characters. Explain what depends on the answer and what you found.">;
-    question: Parameter<"string", "ask: the nonblank question the user needs to answer.">;
-    options: Readonly<{
-      type: "array";
-      description: "ask: 2 to 4 options with unique labels. Other, Type something., and Next are reserved.";
-      items: Readonly<{
-        type: "object";
-        required: readonly ["label", "effect"];
-        additionalProperties: false;
-        properties: Readonly<{
-          label: Parameter<"string", "One line, up to 60 characters.">;
-          effect: Parameter<"string", "At least 20 characters explaining what happens and what it costs.">;
-          preview: Parameter<"string", "Optional Markdown preview.">;
-        }>;
-      }>;
-    }>;
-    recommended: Readonly<{
-      description: "ask: give an exact option label and a nonblank reason. Use null in an update to clear it.";
-      anyOf: readonly [
-        Readonly<{
-          type: "object";
-          required: readonly ["label", "reason"];
-          additionalProperties: false;
-          properties: Readonly<{ label: Readonly<{ type: "string" }>; reason: Readonly<{ type: "string" }> }>;
-        }>,
-        Readonly<{ type: "null" }>,
-      ];
-    }>;
-    multiSelect: Parameter<"boolean", "ask: allow multiple choices. Defaults to false.">;
-    waiting: Parameter<"boolean", "ask: true when work has stopped for this decision. Defaults to false.">;
-    remove: StringList<"status pr: remove PRs using the same reference forms as add.">;
-    timeoutMs: Readonly<{ type: "integer"; minimum: 1; description: "Give up after N ms (message)." }>;
-    interval: Parameter<"string", "loop: fixed interval (5m, 1h; 60 seconds to 24 days), exclusive with cron. Runs immediately, then keeps one busy occurrence due until idle. Omit both for self-paced.">;
-    at: Parameter<"string", "schedule: strictly future YYYY-MM-DDTHH:mm[:ss[.fff]] with Z or ±HH:MM; exactly one of at/delaySeconds. Also accepts a matching named self-paced re-arm.">;
-    cron: Parameter<"string", "loop: five numeric cron fields (minute hour day-of-month month weekday), exclusive with interval. Starts at next occurrence, not immediately; supports stars, ranges, lists, steps.">;
-    tz: Parameter<"string", "cron: IANA time zone; defaults to captured machine zone. Only for cron; spelling persists across reload/resume.">;
-    delaySeconds: Parameter<"number", "schedule: seconds until one-shot wakeup, rounded and clamped to 60–3600; waits for idle. Exactly one of delaySeconds/at. Replaces only same name (default wakeup).">;
-    prompt: Parameter<"string", "loop/schedule: follow-up user message. Loop without prompt/interval/cron lists triggers; timing needs a prompt. No leading / except exact self-paced /loop <prompt> re-arm with same name (name:\"loop\" for default). External work only, never poll children or remote jobs; completion notices arrive automatically.">;
-    reason: Parameter<"string", "Ledger: reason for a change. schedule: why this delay, in one short sentence. ask withdraw: why the decision no longer matters.">;
-    noop: Parameter<"boolean", "schedule: label a routine check; the wakeup is still scheduled.">;
-    stop: Parameter<"boolean", "loop: stop named loop and re-arm, not one-shot. schedule: cancel named one-shot. Defaults loop/wakeup; no other fields needed. Persistent top-level sessions only. Triggers survive reload and same-session resume, not new/fork; nothing fires while closed or asleep.">;
-    to: Parameter<"string", "Target session name or ID for message, or destination machine alias or ID for control move-self.">;
-    message: Parameter<"string", "Message body for action 'message'.">;
-    kind: Parameter<"string", "message: optional intercom message kind; defaults to 'message'.">;
-    text: Parameter<"string", "skill add: final SKILL.md with exactly name and a Use when description in YAML frontmatter, then concise body (agent limit 1500 words/16 KB). skill distill: free-form request.">;
-    session: Parameter<"string", "search: exact session ID for session-owned results. import: single transcript file path, taking precedence over sessions and select.">;
-    copy: Readonly<{
-      type: "object";
-      description: "exec: copy to/from the on machine. Use absolute paths; preserves mode and never overwrites existing files.";
-      properties: Readonly<{ direction: Readonly<{ type: "string"; enum: readonly ["to", "from"] }>; local: Readonly<{ type: "string" }>; remote: Readonly<{ type: "string" }> }>;
-      required: readonly ["direction", "local", "remote"];
-    }>;
-    code: Parameter<"string", "Code to run for action 'exec'/'exec_file'.">;
-    language: Parameter<"string", "Language for action 'exec' (javascript, shell, python, ruby, go, rust, php, perl, r, elixir, csharp, typescript).">;
-    timeout: Parameter<"number", "Max execution time in ms for action 'exec'/'exec_file'.">;
-    background: Parameter<"boolean", "Capture stdout/stderr in durable files from launch. If still running at timeout, detach with exitCode:null and log/receipt paths; without timeout wait for exit. Remote jobs send spider.job_done on completion; do not poll. Local jobs send no notice. Stopping foreground execution (Escape, timeout or output cap) stops descendants even in a new session; use background:true for long-lived servers.">;
-    commands: Readonly<{
-      type: "array";
-      description: "batch: sequential commands, each {language, code} with optional timeout.";
-      items: Readonly<{
-        type: "object";
-        properties: Readonly<{ language: Readonly<{ type: "string" }>; code: Readonly<{ type: "string" }>; timeout: Readonly<{ type: "number" }> }>;
-        required: readonly ["language", "code"];
-      }>;
-    }>;
-    url: Parameter<"string", "URL for action 'fetch'.">;
-    requests: Readonly<{ type: "array"; items: Readonly<{ type: "object"; properties: Readonly<{ url: Readonly<{ type: "string" }>; source: Readonly<{ type: "string" }> }>; required: readonly ["url"] }>; description: "fetch: {url, source?} batch replaces single url/source." }>;
-    ttl: Parameter<"number", "fetch: cache lifetime in milliseconds (24 h default); force bypasses this TTL.">;
-    source: Parameter<"string", "Source label for action 'index'/'fetch'.">;
-    path: Parameter<"string", "File/dir path for action 'index'/'exec_file'. report post: regular .md/.txt file up to 8 MiB, or UTF-8 .html/.htm file up to 2 MiB, relative to the session or absolute.">;
-    sessions: StringList<"import: session transcript file paths; used when session is absent.">;
-    select: Readonly<{
-      type: "object";
-      properties: Readonly<{ project: Readonly<{ type: "string" }>; all: Readonly<{ type: "boolean" }>; since: Readonly<{ type: "number" }>; glob: Readonly<{ type: "string" }> }>;
-      description: "import: select local pi transcripts when session/sessions absent. project defaults to cwd; all replaces project and searches all projects. since is an epoch timestamp in milliseconds: files modified at or after it; glob is a path substring. Filters combine (AND).";
-    }>;
-    commit: Parameter<"boolean", "import: approve staged memory/skill candidates immediately; default leaves them staged.">;
-    sourceMode: Choice<readonly ["pi", "hermes-db", "context-db"], "import: only 'pi' session transcripts are implemented; other modes return an error.">;
-  }>;
+  properties: typeof ledgerProperties & typeof statusProperties & Readonly<Record<Keys<LedgerArgs>, JsonSchema>> & Readonly<Record<string, JsonSchema>>;
   required: readonly ["action"];
   additionalProperties: true;
-}>;
-
-export const SPIDER_PARAMETERS: SpiderParameters = {
+}> = {
   type: "object",
   allOf: [ledgerConstraints, statusConstraints],
   properties: {

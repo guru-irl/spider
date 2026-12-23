@@ -4,7 +4,7 @@ import { createFixtureRoam } from "./fixtures/roam-assets.js";
 import { afterEach, expect, it, vi } from "vitest";
 import { build } from 'vite';
 import { createServer, resolveConfig } from "vite";
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, symlinkSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync, symlinkSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { execFileSync } from "node:child_process";
 const roots: string[] = [];
@@ -66,6 +66,17 @@ it("dev and e2e states never ship and e2e output must be owned scratch", async (
   await expect(config("e2e")).rejects.toThrow(/scratch/);
   const e2e = await config("e2e", join(scratch(), "output")); expect(Object.keys(e2e.build.rollupOptions.input as object).sort()).toEqual(["index", "states"]);
 });
+it("builds the test-only states gallery with its browser assets", async () => {
+  const site = join(scratch(), "site");
+  await build({ configFile: resolve("vite.dashboard.config.mjs"), mode: "e2e", logLevel: "silent", build: { outDir: site } });
+  const path = join(site, "__tests__/gallery/states.html");
+  expect(existsSync(path)).toBe(true);
+  const html = readFileSync(path, "utf8");
+  expect(html).toContain('id="states-root"');
+  const script = html.match(/src="\/(assets\/states-[^"]+\.js)"/u)?.[1];
+  expect(script).toBeDefined();
+  expect(existsSync(join(site, script!))).toBe(true);
+});
 it("production refuses redirected dashboard output", async () => {
   const config = (mode: string, outDir: string) => resolveConfig({ configFile: resolve("vite.dashboard.config.mjs"), mode, build: { outDir } }, "build");
   for (const output of [resolve("dist"), resolve(".spider/scratch"), resolve("dist/dashboard/nested")]) {
@@ -88,7 +99,7 @@ it("states catalogue renders page-specific component examples and terminal error
   const doc = new PlainDocument(), root = doc.createElement("div"); root.id = "states-root"; doc.body.append(root);
   const fetch = vi.fn(async () => new Response(JSON.stringify(fixtureStateCases())));
   vi.stubGlobal("document", doc.asDocument()); vi.stubGlobal("fetch", fetch);
-  const states = await import("../web/states.js");
+  const states = await import("../web/__tests__/gallery/states.js");
   await settle(); expect(fetch).toHaveBeenCalledOnce(); expect(fetch).toHaveBeenCalledWith("/api/fixture-states");
   states.renderFixtureStates(doc.asDocument(), root as unknown as HTMLElement, fixtureStateCases());
   expect(root.children.map(section => section.firstElementChild!.textContent)).toEqual(fixtureStateCases().filter(c => c.page === "overview").map(c => c.name));

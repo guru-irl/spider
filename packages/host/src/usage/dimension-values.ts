@@ -2,8 +2,6 @@ import type { Db } from "@spider/db-core";
 import { USAGE_V3_DIMENSION_COLUMNS } from "./schema-v3.js";
 import type { Dimension } from "./dashboard-contract.js";
 
-// Runtime map is type-checked against the contract, but cannot regenerate v3 SQL.
-export const DIMENSION_COLUMNS: Readonly<Record<Dimension, string>> = USAGE_V3_DIMENSION_COLUMNS;
 export type DimensionValue = { value: string | null; firstSeen: number; lastSeen: number };
 
 /** Historical non-null raw values, not display labels or id resolution.
@@ -12,7 +10,7 @@ export type DimensionValue = { value: string | null; firstSeen: number; lastSeen
  * resolution still uses selected-period values; this registry does not resolve ids. */
 export function readDimensionValues(db: Db, dimension: Dimension, page: { limit?: number; after?: string | null } = {}): readonly DimensionValue[] {
   const limit = page.limit ?? 200;
-  if (!Object.hasOwn(USAGE_V3_DIMENSION_COLUMNS, dimension) || !Number.isSafeInteger(limit) || limit < 1 || limit > 1000 ||
+  if (!Object.hasOwn(USAGE_V3_DIMENSION_COLUMNS satisfies Readonly<Record<Dimension, string>>, dimension) || !Number.isSafeInteger(limit) || limit < 1 || limit > 1000 ||
     (page.after !== undefined && page.after !== null && typeof page.after !== "string")) throw new TypeError("invalid dimension registry query");
   // v3 skips nulls on every registry write, so has_value is always 1.
   // The null cursor/result branches below are retained for the registry API shape.

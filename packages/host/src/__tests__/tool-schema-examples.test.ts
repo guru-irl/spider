@@ -65,7 +65,7 @@ describe("documented tool arguments", () => {
     expect(description).not.toMatch(/ranks all-word matches first/i);
   });
   it("covers each action in the registered schema", () => {
-    expect(Object.keys(examples).sort()).toEqual([...SPIDER_PARAMETERS.properties.action.enum].sort());
+    expect(Object.keys(examples).sort()).toEqual([...(SPIDER_PARAMETERS.properties.action.enum ?? [])].sort());
   });
   for (const [action, cases] of Object.entries(examples)) {
     it.each(cases.map((args, index) => [index ? "full" : "minimal", args] as const))("validates %s " + action, (_kind, args) => {

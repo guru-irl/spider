@@ -266,7 +266,7 @@ restarting it.
 - `/color` applies the accent immediately and saves it in the current session. Spider reapplies it when the session starts or reloads. A hand-set global `ui.accent` supplies the default for new and reset sessions.
 - `ui.inputBand` and `copyButtons.enabled` changes need `/reload`.
 - `reload.auto` applies live. Set it to `false` to stop automatic reloads.
-- `usage.footer`, `usage.counter.poll`, `usage.calibration` and `usage.monthlyBudget` apply live. The usage alert thresholds are registered but do nothing yet.
+- `usage.footer`, `usage.counter.poll`, `usage.calibration` and `usage.monthlyBudget` apply live.
 - `subagents.childMode`, `subagents.extensions` and `subagents.profiles.reviewer.excludeTools` apply to new dispatches. Existing runs keep the settings they launched with.
 - Reviewer settings apply to new reviews. They do not restart a review that is already running.
 - Spider captures `memory.snapshotCharCap` with the frozen memory block at the first agent start. A change applies next session, after an extension reload, or when the memory binding target changes. Doctor uses the current value.

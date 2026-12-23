@@ -1,15 +1,15 @@
 import { expect, it, vi } from "vitest";
-import { PlainDocument, elements, button, descendants } from "./fixtures/plain-dom.js";
-import { formatValue, formatLocalTime, formatUtcTime } from "../web/format.js";
-import { chartPair } from "../web/charts.js";
-import { sectionState, updateEvidence, chip } from "../web/dom.js";
-import { renderTable } from "../web/tables.js";
-import { renderModelMarker } from "../web/model-style.js";
-import { loadFonts } from "../web/fonts.js";
-import { renderFlow } from "../web/flow.js";
-import { renderStateExamples } from "../web/state-examples.js";
-import { fixtureStateCases } from "./fixtures/redesign-contract.js";
-import { overviewFixture } from "./fixtures/redesign-contract.js";
+import { PlainDocument, elements, button, descendants } from "../../__tests__/fixtures/plain-dom.js";
+import { formatValue, formatLocalTime, formatUtcTime } from "../format.js";
+import { chartPair } from "../charts.js";
+import { sectionState, updateEvidence, chip } from "../dom.js";
+import { renderTable } from "../tables.js";
+import { renderModelMarker } from "../model-style.js";
+import { loadFonts } from "../fonts.js";
+import { renderFlow } from "../flow.js";
+import { renderStateExamples } from "./gallery/state-examples.js";
+import { fixtureStateCases } from "../../__tests__/fixtures/redesign-contract.js";
+import { overviewFixture } from "../../__tests__/fixtures/redesign-contract.js";
 it("fixture state examples are isolated, settled, disposed and do not change the browser URL", async () => {
   const doc = new PlainDocument(), location = { hash: "#/calibration" }, history = { replaceState: vi.fn(), pushState: vi.fn() };
   Object.defineProperty(doc, "defaultView", { value: Object.assign(new EventTarget(), { location, history }) });

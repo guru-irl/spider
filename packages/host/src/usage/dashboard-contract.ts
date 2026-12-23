@@ -20,7 +20,7 @@ export type ApiEnvelope<T> = {
   modelNames?: Readonly<Record<string, string>>;
 };
 export type ApiErrorCode = "invalid-query" | "ledger-changed" | "ledger-unavailable" | "unsupported-schema" | "busy" | "not-found"
-  | "identity-unavailable" | "unknown-filter-id" | "unauthorized" | "forbidden" | "method-not-allowed" | "response-limit" | "rate-limited" | "internal";
+  | "unauthorized" | "forbidden" | "method-not-allowed" | "response-limit" | "rate-limited" | "internal";
 export type ApiErrorBody = { apiVersion: 1; error: { code: ApiErrorCode; message: string } };
 export type CalibrationResult = {
   status: "calibrated" | "uncalibrated" | "implausible" | "off";

@@ -1,4 +1,5 @@
 import { checkPrefixReady, HistoryRequired, proofFrameBytes, receiveProof, sealedThrough } from "./ledger-upgrade-sync";
+import { receiveUnplannedJoin } from "./unplanned-receive";
 import { SCHEMA_VERSION, openDbReadOnly } from "@spider/db-core";
 import { BULK_REJECTED_CAUSE, causeCode } from "./cause-codes";
 import { InvalidBulkPayload } from "@spider/db-core/roam/bulk-codec";
@@ -25,6 +26,8 @@ import { ARTIFACT_PEER_SLOT_BUSY, createManifestPages, handleArtifactRequest, st
 import { isMachineId } from "./machine-id";
 import { readOnlyOperation, releaseJournalArtifact } from "./journal";
 import { listStoreKeys } from "./store-inventory";
+import { listStoreLinks } from "@spider/db-core/roam/store-links";
+import { readLocal } from "@spider/db-core/roam/local-state";
 import { recheckWorktree } from "./recheck";
 import { removeOutgoing, replicationHome } from "./stores";
 import { acquireBulkArtifactLease, acquireTransferLease, artifactId, defaultStagingRoot, hash, manifestDigest, MissingStagedArtifactError, openOutgoingStaging, openStaging, readPrivate, sourceChunk, StagingFullError, verifyStagedFile } from "./staging";
@@ -34,7 +37,7 @@ type ImportRequest = { kind: "import"; key: StoreKey; sourceMachine: string; tra
   artifact: string; sha256: string; header: BatchHeader; bulk?: BulkEncoding };
 type ExportRequest = { kind: "export"; key: StoreKey; after: number; targetBytes: number; batchId: string; relayRefs?: true; bulkBytes?: number; memoryReplayBefore?: number };
 type AssembleRequest = { kind: "assemble"; sourceMachine: string; transferId: string; artifact: string; sha256: string };
-type Request = { kind: "release-export"; exportId: string; sha256: string } | { kind: "stores" } | { kind: "inventory"; key: StoreKey } | { kind: "enable-capture"; key: StoreKey } | { kind: "recheck-store"; key: StoreKey } | ImportRequest | ExportRequest | AssembleRequest
+type Request = { kind: "release-export"; exportId: string; sha256: string } | { kind: "stores"; links?: Record<string, string> } | { kind: "inventory"; key: StoreKey } | { kind: "enable-capture"; key: StoreKey } | { kind: "recheck-store"; key: StoreKey } | ImportRequest | ExportRequest | AssembleRequest
   | { kind: "split"; artifact: string; digest: string; head: string; pageBytes: number; index: number }
   | { kind: "cursor"; key: StoreKey; sourceMachine: string; stream: string }
   | { kind: "receipt"; key: StoreKey; sourceMachine: string; batchId: string };
@@ -71,6 +74,12 @@ function parseRequest(operation: Operation, ports: AgentPorts): Request {
     fields(args, ["exportId", "sha256"]);
     if (typeof args.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(args.sha256)) throw new Error("Invalid export acknowledgment");
     return { kind: "release-export", exportId: artifactId(args.exportId), sha256: args.sha256 };
+  }
+  if (operation.kind === "stores" && args.links !== undefined) {
+    fields(args, ["links"]);
+    if (!plainObject(args.links) || Object.entries(args.links).some(([key, stream]) => storeScope(key) === "global" || !isMachineId(stream)))
+      throw new Error("Invalid linked store inventory request");
+    return { kind: "stores", links: args.links as Record<string, string> };
   }
   if (operation.kind === "stores" || operation.kind === "inventory" && Object.keys(args).length === 0) { fields(args, []); return { kind: "stores" }; }
   if (operation.kind === "inventory" || operation.kind === "enable-capture" || operation.kind === "recheck-store") {
@@ -618,6 +627,9 @@ async function dispatchAgentOperation(operation: Operation, ports: AgentPorts): 
       const { handleSessionOperation } = await import("./participant-runtime");
       return await handleSessionOperation(operation, ports);
     }
+    if (operation.kind === "join-unplanned") {
+      return outcome(0, "complete", id, receiveUnplannedJoin(ports.openStore("global").db, ports.config, operation));
+    }
     if (operation.kind === "ledger-proof") {
       if (proofFrameBytes(operation) > ports.config.limits.replyBytes) return outcome(2, "Invalid agent operation", id);
       const result = outcome(0, "complete", id, receiveProof(ports, operation));
@@ -698,9 +710,30 @@ async function dispatchParsedOperation(operation: Operation, request: Request, p
     }
     if (request.kind === "stores") {
       const problems: JsonObject[] = [], ungathered: JsonObject[] = [];
-      const stores = listStoreKeys(openStore(ports, "global", true).db, { onUngathered: store => { ungathered.push({ ...store }); },
+      const global = openStore(ports, "global", true).db;
+      const stores = listStoreKeys(global, { onUngathered: store => { ungathered.push({ ...store }); },
         onProblem: entry => { problems.push({ entry, reason: "Unsafe or unreadable store skipped" }); } });
       value = { protocol: 1, schema: SCHEMA_VERSION, machineId: ports.config.machineId, stores, problems, ungathered };
+      if (request.links) {
+        const linked: JsonObject = {};
+        for (const { key } of listStoreLinks(global)) {
+          if (!Object.hasOwn(request.links, key)) continue;
+          linked[key] = null;
+          if (!stores.includes(key)) continue;
+          try {
+            const { db } = openStore(ports, key);
+            const worktree = storeScope(key) === "worktree", source = request.links[key];
+            const tip = db.prepare(`SELECT stream_id AS stream, (SELECT coalesce(max(seq),0) FROM roam_changes) AS head,
+              coalesce((SELECT last_seq FROM roam_cursors WHERE peer_machine=? AND peer_stream=?),0) AS cursor
+              FROM roam_meta WHERE id=1 AND roamable=1 AND problem IS NULL AND (capture_enabled=1 OR ?)`)
+              .get(ports.config.hubMachineId, source, Number(worktree)) as { stream: string; head: number; cursor: number } | undefined;
+            // An ordinary repo export can enqueue replay even at the current head.
+            if (tip && (worktree || readLocal(db, "memory-replay-v1", tip.stream) === true))
+              linked[key] = [tip.stream, tip.head, source, tip.cursor];
+          } catch { /* The ordinary transfer reports the store failure. */ }
+        }
+        value.linked = linked;
+      }
     } else if (request.kind === "inventory") value = inventory(ports, request.key);
     else if (request.kind === "enable-capture") {
       enableMemoryCapture(openStore(ports, request.key, true).db, request.key);

@@ -21,6 +21,16 @@ import { BOX, HUB } from '../../../db-core/src/__tests__/fixtures/upgrade-plan';
 import { supervisorOwnsHome } from '../relocate/supervisor';
 import type { RelocateHome } from '../relocate/types';
 
+it('writes a restart failure report when the exited-agent list is incomplete', async () => {
+  const root = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, 'exited-agents-'));
+  onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(join(root, 'exited-agents.json'), '[');
+  await expect(agents(root, root, 'fixture', '', 'fixture').restart(false)).rejects.toThrow();
+  expect(JSON.parse(readFileSync(join(root, 'restart-failures.json'), 'utf8'))).toMatchObject([
+    { session: 'site', reason: expect.any(String) },
+  ]);
+});
+
 it('assigns only a locally running home to the supervisor', () => {
   const local = { sessionId: 's', machineId: 'box', epoch: 1, moveId: null,
     updatedAt: 1, state: 'running', destination: null } as RelocateHome;

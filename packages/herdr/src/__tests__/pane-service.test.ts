@@ -243,6 +243,27 @@ test('scheduled reconciliation waits for placement acknowledgement before regist
     expect((await f.ports.store.read()).presentations[0]).toMatchObject({ slot: { pane: 'proxy-pane' }, target: { name: 'Registered agent' } });
   } finally { release(); await service.stop(); }
 });
+test('concurrent shutdown callers both wait for in-flight work to drain', async ({ onTestFinished }) => {
+  const f = await fixture();
+  let entered!: () => void, release!: () => void;
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  const progress = new Promise<void>(resolve => { release = resolve; });
+  const order: string[] = [];
+  f.ports.moveProgress = async () => { entered(); await progress; return []; };
+  f.ports.reconcileInventory = async () => { order.push('reconciled'); };
+  const service = createPaneService(f.ports), refreshing = service.reconcile();
+  onTestFinished(async () => { release(); await refreshing; await service.stop(); });
+  await started;
+  const first = service.stop().then(() => { order.push('first stopped'); });
+  const second = service.stop().then(() => { order.push('second stopped'); });
+  await new Promise<void>(resolve => setImmediate(resolve));
+  expect(order).toEqual([]);
+  release();
+  await Promise.all([first, second]);
+  expect(order[0]).toBe('reconciled');
+  expect(order.slice(1).sort()).toEqual(['first stopped', 'second stopped']);
+});
+
 test('shutdown drains a refresh already waiting on hub progress', async () => {
   const f = await fixture();
   let entered!: () => void, release!: () => void;

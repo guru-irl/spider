@@ -676,14 +676,14 @@ export function agents(root: string, dir: string, alias: string, controller: str
     const failures: RestartFailure[] = [], warnings: string[] = [];
     if (trial && !hub && !last) warnings.push('supervisor from installed release; launches not serialized');
     const note = (message: string) => warnings.push(message);
-    const exited = join(dir, 'exited-agents.json');
-    if (!last && existsSync(exited)) for (const session of JSON.parse(readFileSync(exited, 'utf8')) as string[])
-      note(`${session}: exited before the deploy stopped it; not restarted`);
     const failure = (session: string, error: unknown) => failures.push({ session, reason: error instanceof Error ? error.message : String(error) });
     const stem = last ? 'controller' : 'restart';
     let client: ReturnType<typeof createHcClient> | undefined;
     let selected: Agent[] = [], items: RestartItem[] = [];
     try {
+      const exited = join(dir, 'exited-agents.json');
+      if (!last && existsSync(exited)) for (const session of JSON.parse(readFileSync(exited, 'utf8')) as string[])
+        note(`${session}: exited before the deploy stopped it; not restarted`);
       const saved: Agent[] = existsSync(roster) ? JSON.parse(readFileSync(roster, 'utf8')) : [];
       selected = saved.filter(a => (hub && a.address === controller) === last);
       const units = !last ? savedTimers(committed) : [];

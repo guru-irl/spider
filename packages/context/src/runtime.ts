@@ -59,13 +59,6 @@ export type Language =
   | "elixir"
   | "csharp";
 
-export interface RuntimeInfo {
-  command: string;
-  available: boolean;
-  version: string;
-  preferred: boolean;
-}
-
 export interface RuntimeMap {
   javascript: string | null;
   typescript: string | null;
@@ -244,37 +237,6 @@ function resolveWindowsShell(windowsBash: string | null = resolveWindowsBash()):
           : "cmd.exe");
 }
 
-function getVersion(cmd: string, args: string[] = ["--version"]): string {
-  try {
-    // DEP0190 fix: avoid args array with shell:true on Windows.
-    if (process.platform === "win32") {
-      // Hardening (PR #537 review): quote any cmd.exe metacharacter, not just
-      // whitespace. Current arg sources are internally controlled, but cheap
-      // defense-in-depth for future call sites.
-      const cmdStr = [cmd, ...args]
-        .map(a => /[\s"&|<>^()%!]/.test(a) ? JSON.stringify(a) : a)
-        .join(" ");
-      return execSync(cmdStr, { env: commandEnv(),
-        encoding: "utf-8",
-        stdio: ["pipe", "pipe", "pipe"],
-        timeout: 5000,
-      })
-        .trim()
-        .split(/\r?\n/)[0];
-    } else {
-      return execFileSync(cmd, args, { env: commandEnv(),
-        encoding: "utf-8",
-        stdio: ["pipe", "pipe", "pipe"],
-        timeout: 5000,
-      })
-        .trim()
-        .split(/\r?\n/)[0];
-    }
-  } catch {
-    return "unknown";
-  }
-}
-
 /**
  * Resolve the JavaScript runtime used by PolyglotExecutor.
  *
@@ -335,7 +297,7 @@ export function resolveJavascriptRuntime(
   // Host binary (opencode/kilo/etc.) — fall back to node on PATH.
   if (cmdExists("node")) return "node";
 
-  // No usable runtime — doctor + summary must handle null gracefully.
+  // No usable runtime — callers must handle null gracefully.
   return null;
 }
 
@@ -386,88 +348,6 @@ export function detectRuntimes(): RuntimeMap {
     go: detectRuntime("go"), rust: detectRuntime("rust"), php: detectRuntime("php"),
     perl: detectRuntime("perl"), r: detectRuntime("r"), elixir: detectRuntime("elixir"), csharp: detectRuntime("csharp"),
   };
-}
-
-export function hasBunRuntime(): boolean {
-  return bunExists();
-}
-
-export function getRuntimeSummary(runtimes: RuntimeMap): string {
-  const lines: string[] = [];
-  const bunPreferred = runtimes.javascript?.endsWith("bun") ?? false;
-
-  if (runtimes.javascript) {
-    lines.push(
-      `  JavaScript: ${runtimes.javascript} (${getVersion(runtimes.javascript)})${bunPreferred ? " (preferred)" : ""}`,
-    );
-  } else {
-    // #731: host binary (opencode/kilo) AND no PATH-resolvable node.
-    // Surface actionable guidance instead of rendering literal `null`.
-    lines.push(
-      `  JavaScript: not available (install node or bun — host process is not a JS runtime)`,
-    );
-  }
-
-  if (runtimes.typescript) {
-    lines.push(
-      `  TypeScript: ${runtimes.typescript} (${getVersion(runtimes.typescript)})`,
-    );
-  } else {
-    lines.push(
-      `  TypeScript: not available (install bun, tsx, or ts-node)`,
-    );
-  }
-
-  if (runtimes.python) {
-    lines.push(
-      `  Python:     ${runtimes.python} (${getVersion(runtimes.python)})`,
-    );
-  } else {
-    lines.push(`  Python:     not available`);
-  }
-
-  lines.push(
-    `  Shell:      ${runtimes.shell} (${getVersion(runtimes.shell)})`,
-  );
-
-  // Optional runtimes — only show if available
-  if (runtimes.ruby)
-    lines.push(
-      `  Ruby:       ${runtimes.ruby} (${getVersion(runtimes.ruby)})`,
-    );
-  if (runtimes.go)
-    lines.push(`  Go:         ${runtimes.go} (${getVersion(runtimes.go, ["version"])})`);
-  if (runtimes.rust)
-    lines.push(
-      `  Rust:       ${runtimes.rust} (${getVersion(runtimes.rust)})`,
-    );
-  if (runtimes.php)
-    lines.push(
-      `  PHP:        ${runtimes.php} (${getVersion(runtimes.php)})`,
-    );
-  if (runtimes.perl)
-    lines.push(
-      `  Perl:       ${runtimes.perl} (${getVersion(runtimes.perl)})`,
-    );
-  if (runtimes.r)
-    lines.push(`  R:          ${runtimes.r} (${getVersion(runtimes.r)})`);
-  if (runtimes.elixir)
-    lines.push(
-      `  Elixir:     ${runtimes.elixir} (${getVersion(runtimes.elixir)})`,
-    );
-  if (runtimes.csharp)
-    lines.push(
-      `  C#:         ${runtimes.csharp} (${getVersion(runtimes.csharp)})`,
-    );
-
-  if (!bunPreferred) {
-    lines.push("");
-    lines.push(
-      "  Tip: Install Bun for 3-5x faster JS/TS execution → https://bun.sh",
-    );
-  }
-
-  return lines.join("\n");
 }
 
 export function getAvailableLanguages(runtimes: RuntimeMap): Language[] {

@@ -1,10 +1,11 @@
 import { createHash } from "node:crypto";
 import { lstatSync, readdirSync, realpathSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { openDbReadOnly, SCHEMA_VERSION, validateRoamLayout, type Db } from "@spider/db-core";
 import { isRoamUuid, storeScope } from "@spider/db-core/roam/codec";
 import { catalogPath, openRoamPathReadOnly, openRoamStoreReadOnly, pendingSnapshots, roamStorePath, type ReadStoreOptions, type RoamCatalogSource } from "@spider/db-core/roam/reads";
 import { listStoreLinks, StoreProofError } from "@spider/db-core/roam/store-links";
+import { readPendingUnplannedStore } from "@spider/db-core/roam/upgrade-state";
 import type { StoreKey } from "@spider/db-core/roam/types";
 import type { Diagnostic } from "./contracts";
 
@@ -106,6 +107,11 @@ function keyAt(file: string, machine: string, open: (file: string) => Db | undef
       return null;
     }
     storeScope(row.store_key);
+    if (replica && basename(file) === `${createHash("sha256").update(row.store_key).digest("hex")}.db`) {
+      const db = open(file);
+      try { if (db && readPendingUnplannedStore(db, row.store_key)) return null; }
+      finally { db?.close(); }
+    }
     return row.store_key;
   } catch (error) { problem(error, (error as NodeJS.ErrnoException).code !== "STORE_PATH_SYMLINK"); return null; }
 }

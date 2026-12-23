@@ -194,7 +194,7 @@ function chainNameIndent(t: T, total: number): string {
   return " ".repeat(visibleWidth(chainMarker(t, total, total, "dim")));
 }
 
-function runBlock(t: T, r: RunLike, width: number, expanded: boolean, formatRunCost: RunCostFormatter, includeSubject: boolean, chain?: ChainStep): string[] {
+function runBlock(t: T, r: RunLike, width: number, expanded: boolean, formatRunCost: RunCostFormatter, chain?: ChainStep): string[] {
   const status = r.status ?? (chain ? "unknown" : "running");
   const glyph = t.fg(status === "failed" ? "error" : status === "cancelled" || status === "waiting" ? "warning" : status === "done" ? "success" : "toolTitle",
     status === "failed" ? icon(t.iconStyle, "failure")
@@ -203,10 +203,8 @@ function runBlock(t: T, r: RunLike, width: number, expanded: boolean, formatRunC
   const agent = r.agent ?? "worker";
   const sep = ` ${t.fg("dim", "·")} `;
   const subjects: string[] = [];
-  if (includeSubject) {
-    if (r.name && r.name !== agent) subjects.push(t.bold(r.name));
-    subjects.push(t.italic(renderRoleAccent(adaptTheme(t), agent, agent)));
-  }
+  if (r.name && r.name !== agent) subjects.push(t.bold(r.name));
+  subjects.push(t.italic(renderRoleAccent(adaptTheme(t), agent, agent)));
   if (status === "waiting" || (chain && ["queued", "paused", "cancelled"].includes(status))) subjects.push(t.fg("muted", status));
   const color = chain?.color ?? (status === "done" ? "success" : status === "failed" || status === "error" ? "error"
     : ["cancelled", "waiting", "paused"].includes(status) ? "warning" : status === "running" || status === "queued" ? "toolTitle" : "dim");
@@ -214,11 +212,11 @@ function runBlock(t: T, r: RunLike, width: number, expanded: boolean, formatRunC
   const subjectIndent = chain ? " ".repeat(visibleWidth(marker)) : "";
   const indent = chain ? subjectIndent + "   " : cardDetailIndent();
   const detailMarker = (glyph: string) => chain ? subjectIndent + glyph + " ".repeat(Math.max(0, 3 - visibleWidth(glyph))) : cardMarker(glyph);
-  const base = subjects.length ? marker + subjects.join(sep) : marker.trimEnd();
+  const base = marker + subjects.join(sep);
   const costText = r.costText ?? (r.usageCosts ? formatRunCost(r.usageCosts)
     : r.model?.startsWith("github-copilot/") ? "" : undefined);
   const usage = ["done", "failed", "cancelled"].includes(status) && ((r.token_count ?? 0) > 0 || (r.compactionCount ?? 0) > 0)
-    ? (subjects.length ? sep : " ") + t.fg("dim", formatRunUsage(r.token_count ?? 0, r.cost, r.compactionCount, costText))
+    ? sep + t.fg("dim", formatRunUsage(r.token_count ?? 0, r.cost, r.compactionCount, costText))
     : "";
   const model = t.fg("muted", shortModel(r.model, t.modelName));
   let left = base + usage;
@@ -280,7 +278,7 @@ function routeNoticeLines(t: T, details: any, indent: string): string[] {
   return [...Array.from(fallbacks, line => indent + t.fg("warning", line)), ...choices.map(line => indent + t.fg("muted", line))];
 }
 
-function renderRun(t: T, details: any, expanded: boolean, formatRunCost: RunCostFormatter = makeRunCostFormatter(() => undefined), includeSubject = true, chain?: Omit<ChainStep, "step"> & { step?: number }): Component {
+function renderRun(t: T, details: any, expanded: boolean, formatRunCost: RunCostFormatter = makeRunCostFormatter(() => undefined), chain?: Omit<ChainStep, "step"> & { step?: number }): Component {
   const runs: RunLike[] = Array.isArray(details?.runs) ? details.runs : details?.run ? [details.run] : [];
   return {
     render(width: number): string[] {
@@ -290,7 +288,7 @@ function renderRun(t: T, details: any, expanded: boolean, formatRunCost: RunCost
       for (const [i, run] of runs.entries()) {
         if (i > 0) lines.push("");
         const step = chain ? { ...chain, step: chain.step ?? i + 1 } : undefined;
-        lines.push(...runBlock(t, run, width, expanded, formatRunCost, includeSubject, step));
+        lines.push(...runBlock(t, run, width, expanded, formatRunCost, step));
       }
       lines.push(...thinkingNoticeLines(t, details, width, expanded, indent));
       return fitResultLines(lines, width, expanded, CARD_TEXT_COLUMN);
@@ -677,25 +675,23 @@ function toExecDetails(action: string, args: any, details: any, partialText?: st
         : `exit ${r?.exitCode ?? "unknown"}`;
       return foregroundTimedOut(r) ? `timed out · ${label}` : label;
     };
-    const anyNumericFail = arr.some(isNumericFail);
+    const failEntries = arr.filter((r) => isNumericFail(r) || isKnownFailOutcome(r) || isTimeoutFailure(r));
     const anyKnownFailOutcome = arr.some(isKnownFailOutcome);
-    const anyFail = anyNumericFail || anyKnownFailOutcome || arr.some(isTimeoutFailure);
-    const anyUnknown = arr.some(isUnknownEntry);
+    const anyFail = failEntries.length > 0;
     const unknownCount = arr.filter(isUnknownEntry).length;
     // M-b: an EMPTY batch (no commands at all) is neutral/no-results, never the
     // self-contradictory "✗ exit 0" the old `ok=false, exitCode=0` combination
     // rendered. Routing it through `exitCode: null` reuses the same neutral
     // "unknown" rendering as any other indeterminate outcome.
     const empty = arr.length === 0;
-    const ok = empty ? true : (!anyFail && !anyUnknown);
-    const failEntries = arr.filter((r) => isNumericFail(r) || isKnownFailOutcome(r) || isTimeoutFailure(r));
+    const ok = !anyFail && unknownCount === 0;
     // C-H2: EVERY distinct failure kind present, in first-seen order, deduplicated —
     // never just the first. A numeric fail + a signal death used to collapse into one
     // fabricated "exit 1" that named neither honestly; a second/third distinct signal
     // used to vanish entirely once the first was found.
     const distinctFailures = Array.from(new Set(failEntries.map(failLabel)));
     // C-H2: NEVER fabricate a number the batch did not produce (the old
-    // `anyNumericFail ? 1 : …` did exactly that, even for a single-command batch with
+    // Always reporting 1 did exactly that, even for a single-command batch with
     // no aggregation to do at all — a lone entry exiting 127 rendered "exit 1").
     //  - Empty batch: nothing to report.
     //  - Exactly one command: no aggregation needed at all — forward its own real
@@ -712,7 +708,7 @@ function toExecDetails(action: string, args: any, details: any, partialText?: st
       : arr.length === 1
         ? (arr[0]?.exitCode ?? null)
         : !anyFail
-          ? (anyUnknown ? null : 0)
+          ? (unknownCount > 0 ? null : 0)
           : allNumericFailuresAgree
             ? failEntries[0].exitCode
             : null;
@@ -828,7 +824,7 @@ function toIndexDetails(args: any, details: any): IndexDetails {
 }
 
 /** Map the runFetch result → IndexDetails (kind:"fetch") for renderIndexResult. */
-function toFetchDetails(_args: any, details: any): IndexDetails {
+function toFetchDetails(details: any): IndexDetails {
   const sources: string[] = Array.isArray(details?.sources) ? details.sources.map(String) : [];
   const urls: string[] = Array.isArray(details?.urls) ? details.urls.map(String) : [];
   const source = sources.length === 1 ? sources[0] : `${details?.count ?? sources.length} source(s)`;
@@ -927,7 +923,7 @@ function renderSpiderResultBody(
       const args = context?.args;
       const chain = !Array.isArray(args?.pipeline) && Array.isArray(args?.chain) && args.chain.length > 0
         && (!Array.isArray(details?.runs) || details.runs.length <= args.chain.length) ? { total: args.chain.length } : undefined;
-      return renderRun(t, details, expanded, context?.formatRunCost, true, chain);
+      return renderRun(t, details, expanded, context?.formatRunCost, chain);
     }
     case "exec":
     case "exec_file":
@@ -965,13 +961,9 @@ function renderSpiderResultBody(
       const th = adaptTheme(t);
       return { render: (w: number) => renderExecResult(d, { theme: th, width: w, expanded }), invalidate() {} };
     }
-    case "index": {
-      const d = toIndexDetails(context?.args, details);
-      const th = adaptTheme(t);
-      return { render: (w: number) => renderIndexResult(d, { theme: th, width: w, expanded }), invalidate() {} };
-    }
+    case "index":
     case "fetch": {
-      const d = toFetchDetails(context?.args, details);
+      const d = action === "index" ? toIndexDetails(context?.args, details) : toFetchDetails(details);
       const th = adaptTheme(t);
       return { render: (w: number) => renderIndexResult(d, { theme: th, width: w, expanded }), invalidate() {} };
     }
@@ -1299,7 +1291,7 @@ export function renderSubagentDone(message: any, options: NotificationOptions, t
   const expanded = options?.expanded === true;
   const t = { ...mkTheme(theme, iconStyle, background), modelName };
   const run: RunLike = { name: d.name, agent: d.agent, model: d.model, thinking: d.thinking, status, result: d.output, token_count: d.tokenCount, cost: d.cost, costText: d.costText, compactionCount: d.compactionCount };
-  const detail = renderRun(t, { run }, expanded, undefined, true,
+  const detail = renderRun(t, { run }, expanded, undefined,
     knownChain ? { step: info.step, total: info.total, compactOutput: true, ...(stopped && !cancelledChain ? { color: "error" as const } : {}) } : undefined);
   const barColor = cancelledChain ? "warning" : status === "failed" || status === "error" || stopped ? "error"
     : status === "done" && (!info || info.outcome === "complete" || (knownChain && info.outcome === "running")) ? "success" : "dim";

@@ -187,9 +187,9 @@ export function requestMilestone(db: Db, owner: Owner, revision: number, urgent:
     .run(owner.project, owner.sessionId, randomUUID(), revision, revision, urgent ? 1 : 0);
 }
 
-function receipt(work: Work): Receipt {
+function receipt(work: Work, showWarning: boolean): Receipt {
   const { id, displayNumber, revision, ownerRevision, warning } = work;
-  return { id, displayNumber, revision, ownerRevision, ...(warning ? { warning } : {}) };
+  return { id, displayNumber, revision, ownerRevision, ...(showWarning && warning ? { warning } : {}) };
 }
 
 function commit(db: Db, owner: Owner, command: Change, review?: AddReview): Receipt {
@@ -198,7 +198,11 @@ function commit(db: Db, owner: Owner, command: Change, review?: AddReview): Rece
     const operation = required(command.operationId, "operation ID");
     const hash = digest(command);
     const replay = lookup(db, owner, operation, hash);
-    if (replay) return replay;
+    if (replay) {
+      if (command.op === "add") return replay;
+      const { warning: _warning, ...transitionReceipt } = replay;
+      return transitionReceipt;
+    }
 
     let previous: Work | undefined;
     let work: Work;
@@ -241,7 +245,7 @@ function commit(db: Db, owner: Owner, command: Change, review?: AddReview): Rece
           .run(work.ownerRevision, owner.project, owner.sessionId);
       }
     }
-    const result = receipt(work);
+    const result = receipt(work, command.op === "add" && previous === undefined);
     db.prepare(`INSERT INTO ledger_operations(project, session_id, operation_id, digest, receipt_json, review_json)
       VALUES (?,?,?,?,?,?)`).run(owner.project, owner.sessionId, operation, hash, JSON.stringify(result),
         verdict ? JSON.stringify(verdict) : null);

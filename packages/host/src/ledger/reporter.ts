@@ -3,6 +3,7 @@ import type { Db } from "@spider/db-core";
 import {
   type RequestId,
   cancelSnapshot,
+  digestSectionText,
   leaseSnapshot,
   assertSnapshotCurrent,
   stageFoldedPauses,
@@ -34,6 +35,7 @@ export interface ReporterRun {
   maxTurns: number;
   writingInstructions?: string;
   warnInstructionsOmitted?: () => void;
+  onError?: (error: unknown) => void;
 }
 
 export type ReporterResult = { status: "incomplete" } | { status: "staged"; snapshot: Snapshot };
@@ -115,10 +117,14 @@ async function draftSections(run: ReporterRun, snapshot: Snapshot, guides: strin
         const index = next++;
         check();
         const input = inputs[index];
-        const call = withPreference(system + (input.olderProgressOmitted ? omissionTask : ""), input.prompt);
-        const raw = await complete(model.section, call.system, call.prompt, signal);
-        check();
-        entries[index] = prose(raw);
+        if ("checkpoint" in input) {
+          entries[index] = digestSectionText(input.checkpoint, digestExcerpt);
+        } else {
+          const call = withPreference(system + (input.olderProgressOmitted ? omissionTask : ""), input.prompt);
+          const raw = await complete(model.section, call.system, call.prompt, signal);
+          check();
+          entries[index] = prose(raw);
+        }
       }
     } catch (error) {
       // Stop siblings before Promise.all observes this rejection, even if their providers ignore abort.
@@ -136,7 +142,7 @@ async function draftSections(run: ReporterRun, snapshot: Snapshot, guides: strin
   const { unresolvedReviewCount } = snapshot;
   let prompt = JSON.stringify({ sections, unresolvedReviewCount });
   let overviewSystem = guides + overviewTask;
-  if (inputs.some(input => input.olderProgressOmitted)) {
+  if (inputs.some(input => "olderProgressOmitted" in input && input.olderProgressOmitted)) {
     overviewSystem += "\nSome section inputs omitted older unlinked progress-only records. Use current facts and retained evidence; do not infer the absence of earlier decisions or milestones.";
   }
   if (Buffer.byteLength(prompt) > 8192) {
@@ -161,7 +167,7 @@ export async function runReporter(run: ReporterRun): Promise<ReporterResult> {
   try {
     signal.throwIfAborted();
     if (db.raw.inTransaction || !Number.isSafeInteger(maxTurns) || maxTurns < 1 ||
-        typeof model?.section !== "function" || typeof model.overview !== "function") return { status: "incomplete" };
+        typeof model?.section !== "function" || typeof model.overview !== "function") throw new Error("Invalid reporter run");
     const guides = instructions(run.skills);
     snapshot = leaseSnapshot(db, owner, request, runId, {
       isCurrentRun: (...args) => !signal.aborted && ports.isCurrentRun(...args),
@@ -174,11 +180,12 @@ export async function runReporter(run: ReporterRun): Promise<ReporterResult> {
     await draftSections(run, snapshot, guides, halt, signal);
     signal.throwIfAborted();
     return { status: "staged", snapshot };
-  } catch {
+  } catch (error) {
     halt.abort();
     if (snapshot) {
       try { cancelSnapshot(snapshot); } catch { /* A retired activation cannot clean up locally. */ }
     }
+    run.onError?.(error);
     return { status: "incomplete" };
   }
 }

@@ -9,7 +9,7 @@ import { isMoveProgress, type MoveProgress } from "../../../herdr/assets/shared/
 import { assertTestConfigPath } from "@spider/db-core";
 import type { ApplyReceipt, MachineId } from "@spider/db-core/roam/types";
 import { validUnicode } from "@spider/db-core/roam/hlc";
-import type { Outcome } from "../contracts";
+import type { Outcome, SyncOutcome } from "../contracts";
 import { isMachineId } from "../machine-id";
 import { privateDirectory } from "../staging";
 import { decodeManagedHome } from "./home";
@@ -69,10 +69,11 @@ export class V0SessionCallError extends Error {
 function syncCode(outcomes: readonly Pick<Outcome<ApplyReceipt>, "code">[]): V0SyncOutcome["code"] {
   return outcomes.some(row => row.code === 3) ? 3 : outcomes.some(row => row.code === 1) ? 1 : outcomes.some(row => row.code === 2) ? 2 : 0;
 }
-export function summarizeSync(outcomes: readonly Outcome<ApplyReceipt>[]): V0SyncOutcome {
+export function summarizeSync(outcomes: readonly SyncOutcome[]): V0SyncOutcome {
   const code = syncCode(outcomes);
+  const publicOutcomes = outcomes.map(({ storeKey: _storeKey, ...outcome }) => outcome);
   return { code, reason: code === 0 ? "Synchronization complete" : "Synchronization needs attention", operationId: "", home: null,
-    epoch: null, repairCommand: null, value: { outcomes } };
+    epoch: null, repairCommand: null, value: { outcomes: publicOutcomes } };
 }
 
 const text = (value: unknown): value is string => validUnicode(value) && value.length > 0 && value.length <= 4096 && !/[\u0000-\u001f\u007f]/.test(value);

@@ -324,7 +324,8 @@ describe("roaming seeding", () => {
         .run(SESSION, "x".repeat(16 * 1024 * 1024));
       expect(seedSession(db, SESSION, 1, storeKey, 4096).complete).toBe(false);
       const before = db.prepare("SELECT seq, entity, row_key FROM roam_changes ORDER BY seq").all();
-      expect(() => seedSession(db, SESSION, 1, storeKey, 4096)).toThrow(/large-run.*(large|limit)/i);
+      expect(() => seedSession(db, SESSION, 1, storeKey, 4096))
+        .toThrow("Roaming row runs/large-run exceeds the hard seed limit");
       expect(db.prepare("SELECT seq, entity, row_key FROM roam_changes ORDER BY seq").all()).toEqual(before);
       expect(readSessionState(db, SESSION)).toMatchObject({ state: "active" });
       expect(db.prepare("SELECT capture_enabled FROM roam_meta").get()).toEqual({ capture_enabled: 1 });
@@ -577,6 +578,17 @@ describe("roaming seeding", () => {
       expect(db.prepare("SELECT count(*) AS n FROM roam_changes").get()).toEqual({ n: 0 });
     } finally { close(); }
   }, 5000);
+
+  it("diagnoses trigger drift before a missing store proof", () => {
+    const { db, storeKey, close } = createReplica("worktree", MACHINE);
+    try {
+      db.exec(`DELETE FROM roam_ledger_upgrade WHERE k='["store"]'; DROP TRIGGER roam_meta_clock_bu`);
+      expect(() => seedSession(db, SESSION, 1, storeKey, 1)).toThrow(/drift/i);
+      expect(db.prepare("SELECT capture_enabled, problem FROM roam_meta").get()).toEqual({
+        capture_enabled: 0, problem: expect.stringContaining("roam_meta_clock_bu"),
+      });
+    } finally { close(); }
+  });
 
   it.each(["global", "repo"] as const)("memory enable rolls back sequence overflow (%s)", scope => {
     const { db, storeKey, close } = createReplica(scope, MACHINE);

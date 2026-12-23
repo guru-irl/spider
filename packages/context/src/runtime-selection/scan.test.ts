@@ -59,5 +59,5 @@ it('honours an explicitly unavailable injected runtime', async ({ onTestFinished
     php: null, perl: null, r: null, elixir: null, csharp: null };
   const executor = new PolyglotExecutor({ ...projectFixture(onTestFinished), runtimes });
   await expect(executor.execute({ language: 'javascript', code: 'console.log(1)' })).rejects.toThrow('No JavaScript runtime available');
-  expect(executor.runtimes).toEqual(runtimes);
+  await expect(executor.execute({ language: 'python', code: 'print(1)' })).rejects.toThrow('No Python runtime available');
 });

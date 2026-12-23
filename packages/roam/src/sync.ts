@@ -1,11 +1,13 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { beginPhase, SyncTimings, type PeerSyncTiming, type SyncTiming } from "./sync-timing";
-import { readUpgrade } from "@spider/db-core/roam/upgrade-state";
+import { isPlanned, readUpgrade } from "@spider/db-core/roam/upgrade-state";
 import { assertDispatch, dispatchPeers } from "./peer-policy";
+import { isJoinedPair } from "./unplanned-join";
 import { assertPeerAdmitted, checkHub, checkReply, checkStep, checkDelivery, checkPrefixReady, GlobalProofFailures, HistoryRequired, proofFrameBytes, proveStore, sealedThrough, upgradePlan } from "./ledger-upgrade-sync";
 import type { Pin, Plan } from "@spider/db-core/roam/upgrade-contracts";
 import type { ExchangeSeed } from "./ledger-upgrade-contracts";
 import { listStoreKeys, parseUngathered, type UngatheredStore } from "./store-inventory";
+import { listStoreLinks, readStoreLink } from "@spider/db-core/roam/store-links";
 import { BULK_REJECTED_CAUSE, causeCode, safeCauseCode, type AgentOperationKind } from "./cause-codes";
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
@@ -20,7 +22,7 @@ import type { ApplyReceipt, Home, JsonObject, StoreBarrier, StoreKey } from "@sp
 import { BULK_SLICE_PENDING, pullArtifact, readManifestPages, retryMoveArtifact, stageArtifact, transferArtifact } from "./artifacts";
 import { BULK_MANIFEST_BYTES, bulkOffer, bulkStagingCap, bulkWireLimit, parseBulkEncoding, storeArtifactKind, type BulkEncoding } from "./bulk-format";
 import { barrierWatermarks } from "./barriers";
-import type { ArtifactManifest, Clock, Journal, Limits, Operation, Outcome, Peer, RoamConfig, StorePort, SyncService, Transport } from "./contracts";
+import type { ArtifactManifest, Clock, Journal, Limits, Operation, Outcome, Peer, RoamConfig, StorePort, SyncOutcome, SyncService, Transport } from "./contracts";
 import { appendMirror, type MirrorSource } from "./mirrors";
 import { isRevoked, syncHandshake, type SyncHandshake } from "./revocation";
 import { assignInitialHomeIfAbsent, markInitialConflict } from "./homes";
@@ -54,10 +56,10 @@ export interface SyncPorts {
 }
 export interface SyncAdapter extends SyncService {
   exchangeSeed: ExchangeSeed;
-  sync(machine?: string, reportTiming?: (timing: SyncTiming) => void): Promise<readonly Outcome<ApplyReceipt>[]>;
+  sync(machine?: string, reportTiming?: (timing: SyncTiming) => void): Promise<readonly SyncOutcome[]>;
   drain(): Promise<void>;
   /** The public sync command may schedule index work; the move-facing sync method never does. */
-  syncBackground(machine?: string, reportTiming?: (timing: SyncTiming) => void): Promise<readonly Outcome<ApplyReceipt>[]>;
+  syncBackground(machine?: string, reportTiming?: (timing: SyncTiming) => void): Promise<readonly SyncOutcome[]>;
   /** Exchange the saved streams until the receiving cursors cover their cuts. */
   syncMoveCuts(peer: Peer, direction: "pull" | "push", cuts: readonly StoreCut[], move?: MoveSyncOptions): Promise<readonly StoreCut[]>;
   syncGlobal(peer: Peer): Promise<void>;
@@ -85,21 +87,25 @@ function object(value: unknown): value is JsonObject { return !!value && typeof 
 function outcome(code: 0 | 1 | 2 | 3, reason: string, operationId: string, value: ApplyReceipt | null = null): Outcome<ApplyReceipt> {
   return { code, reason, operationId, home: null, epoch: null, repairCommand: null, value };
 }
-function failure(error: unknown, id: string, phase: SyncPhase = "gather", key?: StoreKey): Outcome<ApplyReceipt> {
+function failure(error: unknown, id: string, phase: SyncPhase = "gather", key?: StoreKey): SyncOutcome {
   if (error instanceof AttributedFailure) { phase = error.phase; key = error.key; error = error.error; }
-  if (error instanceof HistoryRequired) return outcome(1, error.message, id);
+  const cause = error instanceof Error ? error.cause : undefined;
+  const unreachable = [error, cause].some(value => isPeerConnectivityError(value) || value instanceof Error && value.name === "HerdrError" &&
+    "code" in value && ["machine-not-found", "connection-refused", "connection-closed", "cli-timeout", "peer-invalidated", "core-changed", "missing-hc", "spawn-error", "spawn_failed", "core-unavailable"].includes(String(value.code)));
+  const tagged = (result: Outcome<ApplyReceipt>): SyncOutcome => key && !unreachable ? { ...result, storeKey: key } : result;
+  if (error instanceof HistoryRequired) return tagged(outcome(1, error.message, id));
   const peerFailure = peerFailureReason(error);
-  if (peerFailure) return outcome(1, peerFailure, id);
+  if (peerFailure) return tagged(outcome(1, peerFailure, id));
   if (isPeerConnectivityError(error) || error instanceof Error && error.name === "HerdrError")
     return outcome(3, "Peer operation is pending reconciliation", id);
-  if (error instanceof RecoveryArtifactError) return outcome(error.code, error.message, id);
-  if (error instanceof RecoveryResponseError) return { ...outcome(error.code, error.reason, error.operationId), operationKind: error.operationKind,
-    ...(error.causeCode ? { causeCode: error.causeCode } : {}) };
-  const cause = error instanceof SyncFailure ? error.causeCode : syncCauseCode(error);
-  return { ...outcome(error instanceof SyncFailure ? error.code : error && typeof error === "object" && "retryable" in error && error.retryable ? 3 : 1,
+  if (error instanceof RecoveryArtifactError) return tagged(outcome(error.code, error.message, id));
+  if (error instanceof RecoveryResponseError) return tagged({ ...outcome(error.code, error.reason, error.operationId), operationKind: error.operationKind,
+    ...(error.causeCode ? { causeCode: error.causeCode } : {}) });
+  const causeCode = error instanceof SyncFailure ? error.causeCode : syncCauseCode(error);
+  return tagged({ ...outcome(error instanceof SyncFailure ? error.code : error && typeof error === "object" && "retryable" in error && error.retryable ? 3 : 1,
     error instanceof SyncFailure ? error.message : syncReason(error, phase, key), error instanceof SyncFailure ? error.operationId ?? id : id),
-    ...(cause ? { causeCode: cause } : {}),
-    ...(error instanceof SyncFailure && error.operationKind ? { operationKind: error.operationKind } : {}) };
+    ...(causeCode ? { causeCode } : {}),
+    ...(error instanceof SyncFailure && error.operationKind ? { operationKind: error.operationKind } : {}) });
 }
 
 /** Convert only sync work failures; control transport failures remain visible to callers. */
@@ -753,6 +759,8 @@ export function createSync(ports: SyncPorts): SyncAdapter {
     const results: Outcome<ApplyReceipt>[] = [];
     const observedAt = clock.now(), cursors: Array<{ storeKey: StoreKey; stream: string; through: number }> = [];
     let connected: boolean | null = null, completed = false;
+    const failedPairs = new Map<Outcome<ApplyReceipt>, StoreKey>();
+    const plannedKey = (key: StoreKey) => !plan || isPlanned(plan, peer.machineId, key);
     const observe = (storeKey: StoreKey, stream: string, through: number) => {
       if (storeKey === "global") round.cursor = { storeKey, stream, through };
       const index = cursors.findIndex(row => row.storeKey === storeKey && row.stream === stream);
@@ -765,9 +773,10 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       if (discovery instanceof Error) throw discovery;
       handshake(discovery, peer); connected = true;
       if (!Array.isArray(discovery.stores)) throw new SyncFailure(1, "Invalid peer store list");
-      const keys = [...new Set(discovery.stores.map(key => { storeScope(key); return key as StoreKey; }))].sort();
+      const keys = [...new Set(discovery.stores.map(key => { storeScope(key); return key as StoreKey; }))].filter(plannedKey).sort();
       if (!keys.includes("global")) throw new SyncFailure(1, "Peer global store is missing");
-      const ungathered = parseUngathered(discovery.ungathered);
+      const remoteUngathered = parseUngathered(discovery.ungathered);
+      const ungathered = remoteUngathered.filter(store => !store.key || plannedKey(store.key));
       // Retain failed peers' cached evidence for home safety, but do not use it to block this round's transfers.
       const currentPeers = config.peers.filter(other => {
         const peerInventory = inventory.get(other.machineId);
@@ -783,8 +792,6 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       }
       for (const key of keys) {
         if (blocked(key)) { gathered[key] = false; timings.skip(peer.machineId, key, "unreadable"); continue; }
-        if (planned && plan && !plan.holders.some(holder => holder.machine === peer.machineId && holder.key === key))
-          timings.skip(peer.machineId, key, "not-in-plan");
         if (key !== "global" && !globalReady) { pulled = false; continue; }
         try {
           if (planned) {
@@ -829,6 +836,35 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       }
       await mirrorHomes(peer);
       await flushJoinedGlobal(peer, round, results, observe);
+      if (plan && globalReady && object(discovery.linked)) {
+        const pending = loadPeerState(globalDb, peer.machineId, config.limits.targetBatchBytes).pending;
+        for (const { key, streamId } of listStoreLinks(globalDb)) {
+          if (plannedKey(key) || !Object.hasOwn(discovery.linked, key) || !isJoinedPair(globalDb, peer.machineId, key, streamId)) continue;
+          let phase: SyncPhase = "pull";
+          try {
+            assertNotRevoked(peer);
+            const problem = [...localUngathered, ...remoteUngathered].find(store => store.key === key);
+            if (problem) throw new SyncFailure(1, `store-${problem.code}`);
+            const remoteHead = discovery.linked[key], local = stores.head(key);
+            // Honor pending cleanup even when both streams have reached their heads.
+            if (Array.isArray(remoteHead) && isRoamUuid(remoteHead[0]) && remoteHead[1] === stores.cursor(key, peer.machineId, remoteHead[0]) &&
+                remoteHead[2] === local.stream && remoteHead[3] === local.through && !pending[`pull:${key}`] && !pending[`push:${key}`]) {
+              observe(key, local.stream, local.through);
+              continue;
+            }
+            await pull(peer, key, results);
+            phase = "push";
+            if (!readStoreLink(globalDb, key)) continue;
+            const beforePush = results.length;
+            await push(peer, key, results, observe);
+            // A box records imports in its stream. Consume those relay positions now.
+            if (results.length !== beforePush) { phase = "pull"; await pull(peer, key, results); }
+          } catch (error) {
+            const result = failure(error, peer.machineId, phase, key);
+            results.push(result); failedPairs.set(result, key);
+          }
+        }
+      }
       completed = pulled && globalReady && inventoryUnchanged && ungathered.length === 0 && !keys.some(blocked) && results.every(result => result.code === 0);
     } catch (error) { results.push(failure(error, peer.machineId)); }
     const uncertain = results.some(result => result.code === 3);
@@ -843,6 +879,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
         lastSyncAt: completed ? clock.now() : Number.isSafeInteger(previousSync) && previousSync! >= 0 ? previousSync! : null,
         cursors: uncertain ? [] : cursors, failure: results.find(result => result.code === 1 && isPeerFailureReason(result.reason))?.reason ?? null };
     });
+    for (const [result, key] of failedPairs) result.reason = `${result.reason} (${syncStoreLabel(key)}) on ${peer.machineId}`;
     return results;
   }
   function schedule(peer: Peer, ms: number) {
@@ -970,19 +1007,21 @@ export function createSync(ports: SyncPorts): SyncAdapter {
   let plannedRound: Promise<PlannedRound> | undefined;
   let inventoryRound: Promise<Map<string, JsonObject | Error>> | undefined;
   let localUngathered: UngatheredStore[] = [];
-  function gatherInventories(): Promise<Map<string, JsonObject | Error>> {
+  function gatherInventories(plan?: Plan): Promise<Map<string, JsonObject | Error>> {
     if (inventoryRound) return inventoryRound;
     try { globalDb.raw.transaction(() => {
       for (const entry of localEntries(globalDb, "first-home-withheld")) writeLocal(globalDb, "first-home-withheld", entry.key, undefined);
     }).immediate(); } catch { /* Missing diagnostic cleanup never blocks synchronization. */ }
     localUngathered = [];
     listStoreKeys(globalDb, { onUngathered: store => localUngathered.push(store) });
+    const links = plan ? listStoreLinks(globalDb) : [];
     const timings = roundTiming = new SyncTimings();
     const round = Promise.all(dispatchPeers(config).filter(admitted).map(peer => queuePeer(timings.peer(peer.machineId), async () => {
       if (ports.revocationDb && syncHandshake(ports.revocationDb, peer.machineId).kind === "retire-only") return [peer.machineId, new Error("peer-revoked")] as const;
       try {
-        const discovery = await remote(peer, "stores", {}); handshake(discovery, peer);
-        const ungathered = parseUngathered(discovery.ungathered);
+        const candidates = Object.fromEntries(links.filter(link => !isPlanned(plan!, peer.machineId, link.key) && isJoinedPair(globalDb, peer.machineId, link.key, link.streamId)).map(link => [link.key, link.streamId]));
+        const discovery = await remote(peer, "stores", Object.keys(candidates).length ? { links: candidates } : {}); handshake(discovery, peer);
+        const ungathered = parseUngathered(discovery.ungathered).filter(store => !plan || !store.key || isPlanned(plan, peer.machineId, store.key));
         updatePeerState(peer, state => { state.ungathered = ungathered; state.pulled = false; state.readablePulled = false; });
         return [peer.machineId, discovery] as const;
       } catch (error) {
@@ -1009,10 +1048,10 @@ export function createSync(ports: SyncPorts): SyncAdapter {
     let round: PeerRound = { changedStream: false, globalPushed: false, globalFailed: false };
     let timing: PeerSyncTiming | undefined;
     try {
-      const inventories = gatherInventories();
+      const plan = upgradePlan(globalDb);
+      const inventories = gatherInventories(plan);
       const timings = roundTiming!;
       timing = timings.peer(peer.machineId);
-      const plan = upgradePlan(globalDb);
       // A shared planned exchange can have pushed this peer before its own run starts.
       round = { required: plan ? stores.head("global") : undefined,
         changedStream: false, globalPushed: false, globalFailed: false,
@@ -1040,8 +1079,10 @@ export function createSync(ports: SyncPorts): SyncAdapter {
         schedule(peer, refresh || moreBulk ? 0 : state.failures ? [30_000, 60_000, 120_000][Math.min(2, state.failures - 1)] : config.syncMs);
       }
     };
+    const bulkPending = (result: Outcome<ApplyReceipt>) => result.code === 3 &&
+      (result.reason === BULK_SLICE_PENDING || result.reason.startsWith(`${BULK_SLICE_PENDING} (`));
     task = work.then(async results => {
-      moreBulk = results.some(result => result.code === 3 && result.reason === BULK_SLICE_PENDING);
+      moreBulk = results.some(bulkPending);
       await ports.onPeerSync?.(peer, results);
       // Joins can also arrive while the observation callback is running.
       while (!round.globalFailed && needsJoinedGlobal(round)) {
@@ -1068,7 +1109,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
           });
         }, peer.machineId);
       }
-      moreBulk = results.some(result => result.code === 3 && result.reason === BULK_SLICE_PENDING);
+      moreBulk = results.some(bulkPending);
       // Close synchronously with the last watermark check, before another caller can join.
       finish();
       return results;
@@ -1141,13 +1182,13 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       else {
         try {
           plan = upgradePlan(globalDb);
-          peers = plan ? dispatchPeers(config).filter(peer => plan!.holders.some(p => p.key === "global" && p.machine === peer.machineId)) : dispatchPeers(config);
+          peers = plan ? dispatchPeers(config).filter(peer => isPlanned(plan!, peer.machineId, "global")) : dispatchPeers(config);
         } catch { return [outcome(1, ledgerAdmissionUnavailable, "")]; }
       }
       if (machine && peers.length !== 1) return [outcome(2, "Machine is not enrolled", "")];
       const runs = Promise.all(peers.map(run));
       if (plan && !plannedRound) {
-        const inventories = gatherInventories(), timings = roundTiming!;
+        const inventories = gatherInventories(plan), timings = roundTiming!;
         plannedRound = inventories.then(inventory => syncPlanned(plan!, inventory, timings));
       }
       const round = plan && plannedRound;

@@ -1,11 +1,11 @@
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
-import { openDb, resolveProjectReadOnlyIn, type Db } from "@spider/db-core";
+import { openDb, paths, resolveProjectReadOnlyIn, type Db } from "@spider/db-core";
 import { installLedgerDb } from "./fixtures/ledger-db";
 import { scratchDbPath } from "@spider/db-core/testutil";
 import type { SessionId } from "../../../herdr/src/contracts.js";
-import { type DraftPart, commitChange, previousRow, type Receipt } from "@spider/ledger";
+import { bindReportMilestones, type DraftPart, commitChange, previousRow, type Receipt } from "@spider/ledger";
 import { createLedgerAuthority, type LedgerHostSession } from "../ledger/authority";
 import { createReportFlow, type ReportOutcome } from "../ledger/report-flow";
 import type { ReporterModel, ReporterModels } from "../ledger/reporter";
@@ -21,7 +21,15 @@ const section = (work: Receipt): DraftPart => ({ kind: "section", id: work.id, s
 const summary = (text = overview.text) => JSON.stringify({ text, unresolvedReviewCount: 0 });
 const models = (editor: ReporterModel): ReporterModels => ({ section: async () => "{}", overview: editor });
 
-function fixture(timeoutMs = 30_000) {
+function reportDiagnostics() {
+  const file = join(paths.globalRoot, "logs", "ledger", "host.log");
+  const size = () => statSync(file, { throwIfNoEntry: false })?.size ?? 0;
+  const offset = size();
+  return () => size() === offset ? [] : readFileSync(file).subarray(offset).toString().trim().split("\n")
+    .map(line => JSON.parse(line));
+}
+
+function fixture(timeoutMs = 30_000, maxTurns = 12) {
   const root = realpathSync(mkdtempSync(join(dirname(scratchDbPath("ledger")), "report-flow-")));
   const handles: Db[] = [];
   const lifetime = new AbortController();
@@ -51,7 +59,7 @@ function fixture(timeoutMs = 30_000) {
   const jobs: Promise<ReportOutcome>[] = [];
   const model: { resolve(): ReporterModels | undefined } = { resolve: () => undefined };
   const flow = createReportFlow(grant, {
-    historyDbPath: dbPath, noticeAuthor: () => "Quill", signal: lifetime.signal, maxTurns: 12, timeoutMs,
+    historyDbPath: dbPath, noticeAuthor: () => "Quill", signal: lifetime.signal, maxTurns, timeoutMs,
     skills: { "status-report": "Report", "show-me-your-work": "Evidence", unslop: "Edit", bro: "Plain" },
     resolveModel: () => model.resolve(), track: job => jobs.push(job),
   });
@@ -89,6 +97,125 @@ it("groups committed causes on the store request and delivers just one local occ
   expect(flow.request(refresh)).toBe(false);
   expect(flow.request({ kind: "started", eventId: "parent:add" })).toBe(false);
   expect(pending()).toBeUndefined();
+});
+
+function addBacklog({ db, grant }: ReturnType<typeof fixture>): Receipt[] {
+  return db.transaction(() => Array.from({ length: 98 }, (_, i) => commitChange(db, grant.owner, {
+    op: "add", operationId: `add-${i}`, goal: `Verify sample ${i} ${"description ".repeat(12 + i % 53).trim()}`,
+    doneWhen: "Checks pass", next: "Run the checks",
+  })))();
+}
+
+function seedBulkClosure(f: ReturnType<typeof fixture>): void {
+  const { db, grant, flow } = f;
+  const works = addBacklog(f);
+  const legacy = db.prepare(`INSERT INTO status_reports(session_id,version,report_json,created_at)
+    VALUES ('parent',?,'{"headline":"Earlier status"}',1)`);
+  for (let version = 100; version <= 104; version++) legacy.run(version);
+  // Start retaining causes at revision 98, then coalesce one bulk cleanup.
+  db.prepare("DELETE FROM ledger_pending").run();
+  const unbind = bindReportMilestones(db, grant.owner, flow.request);
+  db.transaction(() => {
+    for (let i = 0; i < 30; i++) flow.request({ ...refresh, eventId: `earlier-refresh-${i}` });
+    works.forEach(({ id }, i) => {
+      let expectedRevision = 1;
+      if (i < 75) {
+        commitChange(db, grant.owner, { op: "update", id, expectedRevision, operationId: `update-${i}`,
+          next: "Check whether to keep this item", reason: "Preparing a cleanup" });
+        expectedRevision++;
+      }
+      if (i < 76) {
+        commitChange(db, grant.owner, { op: "abandon", id, expectedRevision, operationId: `close-${i}`,
+          reason: "Superseded by the current plan" });
+      } else if (i < 84) {
+        commitChange(db, grant.owner, { op: "record", id, expectedRevision, operationId: `start-${i}`,
+          checkpoint: "Checked the current result" });
+        if (i < 82) commitChange(db, grant.owner, { op: "deliver", id, expectedRevision: expectedRevision + 1,
+          operationId: `finish-${i}`, outcome: "Checks passed", verification: { kind: "test", label: "Fixture check", destination: "fixture.txt" } });
+      } else if (i < 95) {
+        commitChange(db, grant.owner, { op: "pause", id, expectedRevision, operationId: `pause-${i}`,
+          reason: "Waiting for samples", resumeWhen: "When samples arrive" });
+      }
+    });
+  })();
+  unbind();
+}
+
+it("publishes a dormant bulk closure on the first new request", async () => {
+  const f = fixture(120_000, 64);
+  const { db, flow, model, jobs, notices } = f;
+  seedBulkClosure(f);
+  // An unavailable provider leaves a committed report request without a lease.
+  expect(await jobs[0]).toEqual({ status: "pending" });
+  expect(db.prepare("SELECT state,count(*) AS count FROM ledger_work GROUP BY state ORDER BY state").all()).toEqual([
+    { state: "abandoned", count: 76 }, { state: "delivered", count: 6 }, { state: "next", count: 3 },
+    { state: "ongoing", count: 2 }, { state: "paused", count: 11 },
+  ]);
+  expect(db.prepare("SELECT count(*) FROM ledger_events").pluck().get()).toBe(274);
+  const requiredIds = db.prepare("SELECT id FROM ledger_work WHERE state<>'abandoned' ORDER BY id").pluck().all();
+  const pending = db.prepare("SELECT group_id,first_revision,requested_revision,urgent,lease_id FROM ledger_pending").get() as { group_id: string };
+  expect(pending).toEqual({ group_id: expect.any(String), first_revision: 98, requested_revision: 274, urgent: 1, lease_id: null });
+  expect(db.prepare("SELECT count(*) FROM ledger_report_causes WHERE group_id=(SELECT group_id FROM ledger_pending)").pluck().get()).toBe(131);
+  expect(db.prepare("SELECT count(*) FROM ledger_publications").pluck().get()).toBe(0);
+
+  const sectionModel = vi.fn(async () => JSON.stringify({ text: "Checked the result" }));
+  const overviewModel = vi.fn(async () => summary("Work is ready to check"));
+  model.resolve = () => ({ section: sectionModel, overview: overviewModel });
+  expect(flow.request(refresh)).toBe(true);
+  expect(await jobs[1]).toMatchObject({ status: "published", publication: { version: 1, coveredRevision: 274 } });
+  expect(sectionModel).toHaveBeenCalledTimes(22);
+  expect(overviewModel).toHaveBeenCalledOnce();
+  expect(db.prepare("SELECT group_id FROM ledger_publications").get()).toMatchObject({ group_id: pending.group_id });
+  expect(db.prepare("SELECT section_id FROM ledger_report_sections WHERE position>0 ORDER BY section_id").pluck().all()).toEqual(requiredIds);
+  expect(notices()).toMatchObject([{ message: expect.stringContaining("76 items were closed.") }]);
+  expect(f.pending()).toBeUndefined();
+});
+
+it("publishes every live item in a large backlog without model calls", async () => {
+  const f = fixture(120_000, 64);
+  const works = addBacklog(f);
+  const complete = vi.fn(async () => summary());
+  f.model.resolve = () => ({ section: complete, overview: complete });
+  expect(f.flow.request(refresh)).toBe(true);
+  expect(await f.jobs[0]).toMatchObject({ status: "published", publication: { version: 1, coveredRevision: 98 } });
+  expect(f.db.prepare("SELECT section_id FROM ledger_report_sections WHERE position>0 ORDER BY section_id").pluck().all())
+    .toEqual(works.map(work => work.id).sort());
+  expect(complete).not.toHaveBeenCalled();
+  expect(f.pending()).toBeUndefined();
+});
+
+it("writes current work after a legacy publication full of closed sections", async () => {
+  const { db, grant, add, flow, model, jobs } = fixture(120_000, 64);
+  db.transaction(() => {
+    let revision = 0;
+    for (let i = 0; i < 270; i++) {
+      const work = commitChange(db, grant.owner, { op: "add", operationId: `legacy-add-${i}`,
+        goal: `Old item ${i}`, doneWhen: "Checks pass", next: "Check" });
+      revision = commitChange(db, grant.owner, { op: "abandon", operationId: `legacy-close-${i}`,
+        id: work.id, expectedRevision: work.revision, reason: "Superseded" }).ownerRevision;
+    }
+    // Older builds stored a section for every closure in the first report.
+    const { project, sessionId } = grant.owner;
+    db.prepare(`INSERT INTO ledger_publications(publication_id,project,session_id,version,group_id,covered_revision,
+      published_at,headline,unresolved,paused_count) VALUES ('legacy',?,?,1,'legacy-group',?,?,'Old overview',0,0)`)
+      .run(project, sessionId, revision, new Date().toISOString());
+    db.exec(`INSERT INTO ledger_report_sections(publication_id,position,section_id,payload)
+      VALUES ('legacy',0,'overview','{"kind":"overview","text":"Old overview"}')`);
+    db.prepare(`INSERT INTO ledger_report_sections(publication_id,position,section_id,payload)
+      SELECT 'legacy',display_number,id,json_object('kind','section','id',id,'state',state,'text',?)
+      FROM ledger_work WHERE project=? AND session_id=?`).run("Old facts. ".repeat(390), project, sessionId);
+    db.prepare("DELETE FROM ledger_pending WHERE project=? AND session_id=?").run(project, sessionId);
+  })();
+  const work = add();
+  const sectionModel = vi.fn(async () => JSON.stringify({ text: "Checked" }));
+  model.resolve = () => ({ section: sectionModel, overview: async () => summary() });
+  expect(flow.request(refresh)).toBe(true);
+  const outcome = await jobs[0];
+  expect(outcome).toMatchObject({ status: "published", publication: { version: 2, coveredRevision: work.ownerRevision } });
+  if (outcome.status !== "published") return;
+  expect(sectionModel).toHaveBeenCalledOnce();
+  expect(db.prepare("SELECT section_id FROM ledger_report_sections WHERE publication_id=? ORDER BY position").pluck()
+    .all(outcome.publication.publicationId)).toEqual(["overview", work.id]);
 });
 
 it("captures one note per draft and bypasses guidance for direct drafts", async () => {
@@ -206,17 +333,31 @@ it("does not wake dormant work on lifecycle, reads, immaterial checks or rollbac
   expect(jobs).toEqual([]);
 });
 
-it("leaves facts pending without a model and accepts a later explicit refresh", async () => {
+it("logs an unavailable model once and accepts a later explicit refresh", async () => {
   const { db, flow, model, jobs, pending, notices } = fixture();
+  const diagnostics = reportDiagnostics();
   flow.request(refresh);
   expect(await jobs[0]).toEqual({ status: "pending" });
+  expect(diagnostics()).toEqual([expect.objectContaining({ area: "status", frames: expect.arrayContaining([
+    expect.stringMatching(/^report-flow\.ts:\d+:\d+$/),
+  ]) })]);
   expect(pending()).toMatchObject({ urgent: 1, lease_id: null });
   expect(db.prepare("SELECT * FROM ledger_publications").all()).toEqual([]);
   expect(notices()).toEqual([]);
+  for (let i = 0; i < 3; i++) {
+    expect(flow.request({ kind: "observation", eventId: `idle-${i}` })).toBe(false);
+    expect(flow.request({ kind: "status-view", eventId: `view-${i}` })).toBe(false);
+    expect(flow.request(refresh)).toBe(false);
+  }
+  expect(jobs).toHaveLength(1);
+  expect(diagnostics()).toHaveLength(1);
+  expect(flow.request({ ...refresh, eventId: "refresh:2" })).toBe(true);
+  expect(await jobs[1]).toEqual({ status: "pending" });
+  expect(diagnostics()).toHaveLength(2);
   model.resolve = () => models(async () => summary());
-  expect(flow.request(refresh)).toBe(false);
-  flow.request({ ...refresh, eventId: "refresh:2" });
-  expect(await jobs[1]).toMatchObject({ status: "published", delivery: "acknowledged" });
+  expect(flow.request({ ...refresh, eventId: "refresh:3" })).toBe(true);
+  expect(await jobs[2]).toMatchObject({ status: "published", delivery: "acknowledged" });
+  expect(diagnostics()).toHaveLength(2);
   expect(notices()).toHaveLength(1);
 });
 
@@ -266,6 +407,7 @@ it("does not let a lost and restored parent grant publish a late answer", async 
 
 it("cancels a stalled provider and refuses its late answer", async () => {
   const { lifetime, started, finish, jobs, pending, notices } = holdModel();
+  const diagnostics = reportDiagnostics();
   const signal = await started;
   const lease = (pending() as { lease_id: string }).lease_id;
   expect(lease).toEqual(expect.any(String));
@@ -275,10 +417,12 @@ it("cancels a stalled provider and refuses its late answer", async () => {
   finish(summary());
   expect(pending()).toMatchObject({ lease_id: lease });
   expect(notices()).toEqual([]);
+  expect(diagnostics()).toEqual([]);
 });
 
 it("lets a new milestone replace a stalled run without holding a write lock", async () => {
   const { db, started, finish, flow, jobs, add, notices } = holdModel();
+  const diagnostics = reportDiagnostics();
   const signal = await started;
   expect(db.raw.inTransaction).toBe(false);
   const work = add();
@@ -289,6 +433,7 @@ it("lets a new milestone replace a stalled run without holding a write lock", as
   await jobs[0];
   expect(db.prepare("SELECT headline FROM ledger_publications").pluck().all()).toEqual([overview.text]);
   expect(notices()).toHaveLength(1);
+  expect(diagnostics()).toEqual([]);
 });
 
 it("keeps a committed version and reconciles its receipt without rerunning the reporter", async () => {
@@ -317,7 +462,10 @@ it("preserves the last publication and the new work when the leased revision cha
   expect(await jobs[1]).toEqual({ status: "pending" });
   expect(db.prepare("SELECT headline FROM ledger_publications").pluck().all()).toEqual([overview.text]);
   expect(db.prepare("SELECT goal FROM ledger_work").pluck().all()).toEqual(["Ship"]);
-  expect(pending()).toMatchObject({ lease_id: null });
+  expect(pending()).toMatchObject({ urgent: 1, lease_id: null });
+  expect(db.prepare("SELECT first_revision,requested_revision FROM ledger_pending").get()).toEqual({
+    first_revision: 1, requested_revision: 2,
+  });
   expect(notices()).toHaveLength(1);
 });
 
@@ -330,12 +478,28 @@ it("drains on one invalid entry even when three siblings ignore cancellation", a
   const held = new Promise<string>(resolve => { finish = resolve; });
   onTestFinished(() => finish("{}"));
   const editor = vi.fn(async () => summary());
-  model.resolve = () => ({ section: async (_, __, signal) => {
+  const diagnostics = reportDiagnostics();
+  const privateText = "private model response, never log this";
+  const invalidSection = vi.fn<ReporterModel>(async (_, __, signal) => {
     signals.push(signal);
-    return signals.length === 2 ? "not JSON" : held;
-  }, overview: editor });
+    return signals.length === 2 ? privateText : held;
+  });
+  model.resolve = () => ({ section: invalidSection, overview: editor });
   flow.request(refresh);
   expect(await jobs[0]).toEqual({ status: "pending" });
+  expect(diagnostics()).toEqual([expect.objectContaining({ area: "status", type: "SyntaxError", frames: expect.arrayContaining([
+    expect.stringMatching(/^reporter\.ts:\d+:\d+$/),
+  ]) })]);
+  expect(JSON.stringify(diagnostics())).not.toContain(privateText);
+  for (let i = 0; i < 3; i++) {
+    expect(flow.request({ kind: "observation", eventId: `observation-${i}` })).toBe(false);
+    expect(flow.request({ kind: "status-view", eventId: `view-${i}` })).toBe(false);
+    expect(flow.request(refresh)).toBe(false);
+    await Promise.all(jobs);
+  }
+  expect(jobs).toHaveLength(1);
+  expect(invalidSection).toHaveBeenCalledTimes(4);
+  expect(diagnostics()).toHaveLength(1);
   expect(signals).toHaveLength(4);
   expect(signals.every(signal => signal.aborted)).toBe(true);
   expect(pending()).toMatchObject({ lease_id: null });
@@ -371,13 +535,25 @@ it.each([30_000, 180_000])("shares a capped deadline across both roles (host %i)
   expect(notices()).toEqual([]);
 });
 
-it.each([29_999, 30_001])("reports the right reason when resolution throws at time %i", async elapsed => {
+it.each([29_999, 30_001])("logs thrown errors and reports the right reason at time %i", async elapsed => {
   const { flow, model, jobs } = fixture();
+  const diagnostics = reportDiagnostics();
   const clock = vi.spyOn(performance, "now").mockReturnValue(0);
+  const privateText = "private resolution error, never log this";
   onTestFinished(() => clock.mockRestore());
-  model.resolve = () => { clock.mockReturnValue(elapsed); throw Error("Resolution failed"); };
+  model.resolve = () => {
+    clock.mockReturnValue(elapsed);
+    const error = Error(privateText);
+    error.stack += "\n    at file:///private-install/dist/extension.js?build=private-build-key:1234:56";
+    throw error;
+  };
   flow.request(refresh);
   expect(await jobs[0]).toEqual({ status: "pending" });
+  const records = diagnostics();
+  expect(records).toEqual([expect.objectContaining({ area: "status", frames: expect.arrayContaining([
+    expect.stringMatching(/^report-flow\.ts:\d+:\d+$/), "extension.js:1234:56",
+  ]) })]);
+  expect(JSON.stringify(records)).not.toMatch(/private resolution|private-install|private-build-key/);
   expect(flow.progress()).toMatchObject({ kind: "failed", reason: elapsed >= 30_000
     ? "The report took too long." : "The report could not be saved." });
 });

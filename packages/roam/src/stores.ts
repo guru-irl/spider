@@ -13,7 +13,7 @@ import { localEntries, writeLocal } from "@spider/db-core/roam/local-state";
 import { openRoamPathReadOnly, openRoamStoreReadOnly, roamStorePath } from "@spider/db-core/roam/reads";
 import { listStoreLinks, openLinkedStore, readStoreLink, withStoreLinkFence, type StoreLink } from "@spider/db-core/roam/store-links";
 import { enforcePrivateSqliteMode, reserveSqliteFile } from "@spider/db-core/roam/sqlite-file";
-import { assertPlannedStore, assertStartupUpgradeSafe, assertStoreMayCreate } from "@spider/db-core/roam/upgrade-state";
+import { assertPlannedStore, assertStartupUpgradeSafe, assertStoreMayCreate, readUpgrade } from "@spider/db-core/roam/upgrade-state";
 import type { ApplyReceipt, BatchArtifact, ReplicationHome, StoreKey } from "@spider/db-core/roam/types";
 import type { AgentPorts, RoamConfig, StorePort } from "./contracts";
 import { enableMemoryCapture } from "@spider/db-core/roam/seed";
@@ -147,6 +147,8 @@ export function createStorePort(config: RoamConfig, globalDb: Db, options: { all
     // An empty repository has no replicated rows to create its database first.
     if (!file && scope === "repo" && globalDb.prepare("SELECT 1 FROM roam_repo_maps WHERE repo_key=?").get(key.slice(5))) file = roamStorePath(globalDb, key);
     if (!file) {
+      const proof = readUpgrade(globalDb);
+      if (config.role === "hub" && proof.kind !== "fresh" && proof.kind !== "noLegacy") throw new Error("Store has no verified local mapping");
       if (config.role !== "hub" && !(scope === "worktree" && key === options.unmappedWorktree)) throw new Error("Store has no local mapping");
       file = replicaPath(globalDb, key);
     }
@@ -164,8 +166,10 @@ export function createStorePort(config: RoamConfig, globalDb: Db, options: { all
     if (!db) {
       db = openDb(file, { fileMustExist: true });
       try {
-        if (Number(db.pragma("user_version")) === SCHEMA_VERSION) assertPlannedStore(globalDb, key, db);
-        else assertStoreMayCreate(globalDb, key);
+        if (Number(db.pragma("user_version")) === SCHEMA_VERSION) {
+          assertStartupUpgradeSafe(db, SCHEMA_VERSION, config.machineId, scope);
+          assertPlannedStore(globalDb, key, db);
+        } else assertStoreMayCreate(globalDb, key);
         migrate(db, scope, { machineId: config.machineId, globalRoot: dirname(globalDb.raw.name) });
         const meta = db.prepare("SELECT machine_id,store_key FROM roam_meta WHERE id=1").get() as { machine_id: string; store_key: string | null };
         if (meta.machine_id !== config.machineId || meta.store_key !== null && meta.store_key !== key) throw new Error("Store identity does not match");

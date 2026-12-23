@@ -3,7 +3,7 @@ import { orderFooterAgents } from "../agents/footer-model";
 import type { AgentSnapshot, AgentStatus } from "../agents/types";
 
 function run(runId: string, status: AgentStatus, startedAt: number, endedAt?: number): AgentSnapshot {
-  return { runId, name: runId, agent: "worker", status, stepCount: 0, tokenCount: 0, recentActivity: [], startedAt, endedAt };
+  return { runId, name: runId, agent: "worker", status, stepCount: 0, tokenCount: 0, startedAt, endedAt };
 }
 
 it("sorts active agents before finished agents and shows the most recent of each status first", () => {

@@ -24,12 +24,15 @@ function deferred<T>() {
 
 function seedHistory(f: Fixture, childOrigin = mac) {
   const { worktree } = ensureNativeStoreLinks(f.hub.db, resolveProjectReadOnlyIn(f.hub.db, f.cwd, id), mac);
-  f.project.prepare(`INSERT INTO runs(id,session_id,parent_run_id,agent,status,ended_at,origin_machine)
-    VALUES('parent',?,NULL,'fixture','done',1,?),('child',?,'parent','fixture','done',2,?)`).run(id, mac, id, childOrigin);
+  const insertRun = f.project.prepare(`INSERT INTO runs(id,session_id,parent_run_id,agent,status,ended_at,origin_machine)
+    VALUES(?,?,?,'fixture','done',?,?)`);
+  insertRun.run("parent", id, null, 1, mac);
+  if (childOrigin === mac) insertRun.run("child", id, "parent", 2, childOrigin);
   const seed = (session: string) => seedSession(f.project, session, 1, worktree, f.config.limits.hardBatchBytes);
   expect(seed("unrelated").complete).toBe(true);
   expect(seed(id).complete).toBe(false); // The first pass leaves old terminal runs for the next batch.
   expect(seed(id).complete).toBe(true);
+  if (childOrigin !== mac) insertRun.run("child", id, "parent", 2, childOrigin);
   f.project.raw.transaction(() => {
     f.project.prepare(`INSERT INTO runs(id,session_id,started_at,task,agent,status)
       VALUES('obsolete',?,2,'remove this','worker','done')`).run(id);

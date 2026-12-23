@@ -5,7 +5,6 @@ describe("@spider/ui Phase 5 surface", () => {
   it("re-exports agent UI symbols", () => {
     for (const name of [
       "AgentStore", "AgentFooter", "AgentsTable",
-      "diffLines", "hasChanges",
       "renderProgressBar", "renderTable", "moonFrame",
       "STATUS_GLYPH", "statusToken", "formatDuration",
     ]) {

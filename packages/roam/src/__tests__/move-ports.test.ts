@@ -82,7 +82,8 @@ async function fixture(worktreeMachine = HUB, homeless = false) {
   writeFileSync(file, JSON.stringify({ type: "session", version: 3, id: SESSION, cwd: repo, timestamp: "2026-01-01T00:00:00Z" }) + "\n" +
     JSON.stringify({ type: "message", id: "leaf-a", parentId: null, timestamp: "2026-01-01T00:00:00Z", message: { role: "user", content: "fixture", timestamp: 1 } }) + "\n", { mode: 0o600 });
   worktree.db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES(?,?,?)").run(SESSION, 1, HUB);
-  if (!homeless) seedSession(worktree.db, SESSION, 1, WT, 100);
+  // The hub's rows reach another machine only with the move's next epoch.
+  if (!homeless) seedSession(worktree.db, SESSION, worktreeMachine === HUB ? 1 : 2, WT, 100);
   enableMemoryCapture(global.db, "global"); enableMemoryCapture(repository.db, REPO);
   const home: Home = homeless ? { sessionId: SESSION, machineId: HUB, epoch: 1, moveId: null, updatedAt: 0 } : assignInitialHome(global.db, SESSION, HUB, HUB) as Home;
   recordLocation(global.db, { sessionId: SESSION, stores: ["global", REPO, WT], home: homeless ? null : home, file, cwd: repo });

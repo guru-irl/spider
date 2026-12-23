@@ -294,7 +294,7 @@ try {
   const input = JSON.parse(request);
   const validPath = value => typeof value === 'string' && value.length <= 4096 && path.isAbsolute(value) && !/[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/.test(value);
   if (!input || typeof input !== 'object' || Array.isArray(input) ||
-      !['checks,cli,core,coreId,coreUnit,globalRoot,pi', 'agentDir,checks,cli,core,coreId,coreUnit,globalRoot,pi'].includes(Object.keys(input).sort().join(',')) || !validPath(input.core) || typeof input.coreId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$/.test(input.coreId) || !validPath(input.pi) || !validPath(input.cli) || !validPath(input.globalRoot) || input.agentDir !== undefined && !validPath(input.agentDir) ||
+      !['checks,cli,core,coreId,coreUnit,globalRoot,pi', 'agentDir,checks,cli,core,coreId,coreUnit,globalRoot,pi'].includes(Object.keys(input).sort().join(',')) || !validPath(input.core) || typeof input.coreId !== 'string' || !input.coreId || input.coreId.length > 4096 || /[\u0000-\u001f\u007f]/.test(input.coreId) || !validPath(input.pi) || !validPath(input.cli) || !validPath(input.globalRoot) || input.agentDir !== undefined && !validPath(input.agentDir) ||
       !(input.coreUnit === null || typeof input.coreUnit === 'string' && input.coreUnit.length <= 255 && /^[a-zA-Z0-9][a-zA-Z0-9_.@:-]*\.service$/.test(input.coreUnit)) ||
       !Array.isArray(input.checks) || input.checks.length > 32 || input.checks.some(check => !check || typeof check !== 'object' ||
         Array.isArray(check) || Object.keys(check).sort().join(',') !== 'authFile,executable' ||

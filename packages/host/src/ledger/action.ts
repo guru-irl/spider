@@ -25,8 +25,9 @@ export interface LedgerActionHost {
 function reviewPolicy(host: LedgerActionHost): ReturnType<typeof ledgerReviewOptions> {
   try {
     return ledgerReviewOptions(host.project, host.registry, host.usage);
-  } catch {
-    return { skipReason: "reviewer unavailable" };
+  } catch (error) {
+    logLedgerError("ledger", error);
+    return { skipReason: "reviewer setup failed" };
   }
 }
 

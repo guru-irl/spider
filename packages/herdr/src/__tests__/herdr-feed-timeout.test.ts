@@ -33,33 +33,21 @@ test.each(['launch', 'request', 'body'] as const)('recovers within 10 seconds wh
   await reading;
 });
 
-test('fits a slow launch and a hung request plus repair into one five-second refresh', async ({ onTestFinished }) => {
+test.for([
+  ['fits a slow launch and a hung request plus repair into one five-second refresh', 'slow'],
+  ['bounds a hung request when the clock moves back during launch', 'clock'],
+] as const)('%s', async ([_name, mode], { onTestFinished }) => {
   vi.useFakeTimers();
-  let requests = 0, loaded = false;
-  const reader = createFeedReader(config, {
-    timer,
-    exec: () => new Promise(resolve => setTimeout(() => resolve({ code: 0, stdout: JSON.stringify(acknowledgement), stderr: '' }), 2000)),
-    fetch: async url => {
-      if (url.endsWith('/close')) return { ok: true, json: async () => ({}) };
-      if (++requests === 1) return new Promise(() => {});
-      return { ok: true, json: async () => empty };
-    },
-  });
-  onTestFinished(() => reader.close());
-  void reader.read().then(() => { loaded = true; }, () => {});
-  await vi.advanceTimersByTimeAsync(5000);
-  expect(loaded).toBe(true);
-});
-
-test('bounds a hung request when the clock moves back during launch', async ({ onTestFinished }) => {
-  vi.useFakeTimers(); vi.setSystemTime(4_000_000);
+  if (mode === 'clock') vi.setSystemTime(4_000_000);
   let starts = 0, requests = 0, loaded = false;
   const reader = createFeedReader(config, {
     timer,
-    exec: async () => {
-      if (++starts === 1) vi.setSystemTime(Date.now() - 3_600_000);
-      return { code: 0, stdout: JSON.stringify(acknowledgement), stderr: '' };
-    },
+    exec: mode === 'slow'
+      ? () => new Promise(resolve => setTimeout(() => resolve({ code: 0, stdout: JSON.stringify(acknowledgement), stderr: '' }), 2000))
+      : async () => {
+        if (++starts === 1) vi.setSystemTime(Date.now() - 3_600_000);
+        return { code: 0, stdout: JSON.stringify(acknowledgement), stderr: '' };
+      },
     fetch: async url => {
       if (url.endsWith('/close')) return { ok: true, json: async () => ({}) };
       if (++requests === 1) return new Promise(() => {});

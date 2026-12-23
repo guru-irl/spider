@@ -5,28 +5,13 @@ import { execFileSync } from "node:child_process";
 import { commitBatch } from "@spider/context";
 import * as dbCore from "@spider/db-core";
 import { paths } from "@spider/db-core";
-import { Value } from "typebox/value";
 import spiderExtension, { buildActionCtx, SPIDER_PARAMETERS } from "../extension.js";
 import { controlConfig } from "../control.js";
-import { registerStructuredTools, type AdapterTool } from "../structured-results.js";
 import { hostUnitPorts, withPiEvents } from "./fixtures/pi-events.js";
 
 it("offers conversation and around in the spider tool schema", () => {
-  expect(SPIDER_PARAMETERS.properties.kinds.items.enum).toContain("conversation");
+  expect(SPIDER_PARAMETERS.properties.kinds.items?.enum).toContain("conversation");
   expect(SPIDER_PARAMETERS.properties.around.type).toBe("string");
-});
-
-it("accepts conversation hits in structured search results", async () => {
-  const tools = new Map<string, AdapterTool>();
-  const hit = { id: "conv:fixture:1", kind: "conversation", title: "A session", snippet: "The result" };
-  registerStructuredTools({ registerTool: tool => tools.set(tool.name, tool) }, {
-    name: "spider", description: "", parameters: SPIDER_PARAMETERS,
-    execute: async () => ({ content: [{ type: "text", text: "The result" }], details: [hit] }),
-  }, () => ({ secretScrub: true, injectionScan: true }));
-  const tool = tools.get("spider_search")!;
-  const result = await tool.execute("fixture", { action: "search", query: "result" }, undefined, undefined, {}) as any;
-  expect(result.structuredContent).toMatchObject({ outcome: "ok", hits: [hit] });
-  expect(Value.Check(tool.outputSchema as any, result.structuredContent)).toBe(true);
 });
 
 const roots: string[] = [];

@@ -21,7 +21,7 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
     expect(paths.filter(path => path.startsWith(`${spaceIcons}icons/`))).toHaveLength(200);
     expect(staged.files.map(file => file.path)).toContain('mods/spider-panel/sound.js');
     expect(staged.files.map(file => file.path)).toContain('mods/spider-agents/sound.js');
-    expect(readFileSync(join(root, 'mods/spider-agents/main.js'), 'utf8')).toContain('spider-look:a-notification-arrival');
+    expect(readFileSync(join(root, 'mods/spider-agents/main.js'), 'utf8')).toContain('this.spiderNotificationSound ??= createNotificationSound(');
     expect(staged.files.map(file => file.path)).toContain('mods/spider-menu/main.js');
     expect(staged.files.map(file => file.path)).not.toContain('mods/spider-agents/unreachable.svg');
     const menu = readFileSync(join(root, 'mods/spider-menu/main.js'), 'utf8');

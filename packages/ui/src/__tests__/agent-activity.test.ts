@@ -1,18 +1,19 @@
 import { describe, expect, it } from "vitest";
-import { AgentList } from "../agents/agent-list.js";
+import { stripTerminalSequences } from "@earendil-works/pi-tui";
 import { AgentFooter } from "../agents/footer.js";
-import { renderGridCell } from "../agents/grid-cell.js";
+import { AgentsTable } from "../agents/agents-table.js";
 import { AgentStore } from "../agents/store.js";
 import type { RunRow, ThemeAdapter } from "../agents/types.js";
 
+const colors: Record<string, string> = { accent: "34", success: "32", error: "31", warning: "33" };
 const theme: ThemeAdapter & { spiderGlyphs: boolean; activityTint(text: string, strength: number): string } = {
-  fg: (token, text) => `[${token}]${text}`,
+  fg: (token, text) => `\x1b[${colors[token] ?? "39"}m${text}\x1b[0m`,
   bg: (_token, text) => text,
   bold: text => text,
   glyph: "◆",
   iconStyle: "nerd",
   spiderGlyphs: true,
-  activityTint: (text, strength) => `[${strength.toFixed(2)}]${text}`,
+  activityTint: (text, strength) => `\x1b[38;5;${Math.round(strength * 100)}m${text}\x1b[0m`,
 };
 
 function surfaces(runId: string, status: RunRow["status"], now: number, style = theme): string[] {
@@ -20,12 +21,13 @@ function surfaces(runId: string, status: RunRow["status"], now: number, style = 
   const store = new AgentStore({ listActive: () => [row], getRun: () => row, subscribe: () => () => {} });
   store.start();
   try {
-    const [agent] = store.snapshot();
     const width = 100;
     const dock = new AgentFooter(store, style, { now: () => now }).render(width);
+    const table = new AgentsTable(store, { theme: style, height: () => 10, now: () => now, drill() {}, close() {}, requestRender() {} });
+    const row = table.render(width).find(line => line.includes("scribe"));
     expect(dock).toHaveLength(status === "running" ? 1 : 0);
-    return [...dock, new AgentList(store, style, { now: () => now }).render(width)[0],
-      renderGridCell(style, { agent, width, height: 2, pinned: false, focused: false, now })[0]];
+    expect(row).toBeDefined();
+    return [...dock, row!];
   } finally { store.stop(); }
 }
 const privateGlyphs = (row: string) => row.match(/\p{Co}/gu) ?? [];
@@ -40,7 +42,7 @@ describe("agent activity marks", () => {
     for (const [first, last, frame] of beats) for (const time of [first, last]) {
       for (const line of surfaces(id, "running", time)) {
         expect(privateGlyphs(line), `at ${time} ms: ${line}`).toEqual([frame]);
-        expect(line).toMatch(new RegExp(`^(?: {2}|\\[accent\\]▸ )?\\[accent\\]${frame} {2}`));
+        expect(line).toContain(`\x1b[34m${frame}`);
       }
     }
   });
@@ -52,10 +54,10 @@ describe("agent activity marks", () => {
 
   it("uses the stock robot only, pulsing from dim to accent and back in 1.8 s", () => {
     const style = { ...theme, spiderGlyphs: false };
-    for (const [ms, tint] of [[0, "0.00"], [450, "0.50"], [900, "1.00"], [1350, "0.50"], [1800, "0.00"]] as const) {
+    for (const [ms, tint] of [[0, 0], [450, 50], [900, 100], [1350, 50], [1800, 0]] as const) {
       for (const line of surfaces("stock-3023", "running", ms, style)) {
         expect(privateGlyphs(line)).toEqual(["\u{F167A}"]);
-        expect(line).toMatch(new RegExp(`^(?: {2}|\\[accent\\]▸ )?\\[${tint}\\]\u{F167A} {2}`, "u"));
+        expect(line).toContain(`\x1b[38;5;${tint}m\u{F167A}`);
       }
     }
   });
@@ -64,14 +66,14 @@ describe("agent activity marks", () => {
     ("replaces the robot with the %s status icon and keeps its color", (status, token, glyph) => {
       for (const line of surfaces("robot-7854", status, 700)) {
         expect(privateGlyphs(line)).toEqual([glyph]);
-        expect(line).toMatch(new RegExp(`\\[${token}\\]${glyph} {2}`));
+        expect(line).toContain(`\x1b[${colors[token]}m${glyph}`);
       }
     });
 
   it("uses one plain marker and never a private glyph in text mode, even with the patch enabled", () => {
     for (const line of surfaces("robot-7854", "running", 700, { ...theme, iconStyle: "text" })) {
       expect(line).not.toMatch(/\p{Co}|\p{Extended_Pictographic}/u);
-      expect(line).toMatch(/\]◇ (?:(?:\[accent\])?worker )?(?:\[toolTitle\])?scribe/u);
+      expect(stripTerminalSequences(line)).toMatch(/◇\s+worker\s+scribe/u);
     }
   });
 });

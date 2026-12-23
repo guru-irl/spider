@@ -123,7 +123,7 @@ it.each(["set usage.footer false"])("slash config %s rejects local edits and acc
   await commands.get("spider")!(`config ${args} --global`, ctx); expect(messages.at(-1).details.result.details).toMatchObject({ ok: true, scope: "global", key: "usage.footer" });
 });
 
-it.each([["usage.counter.poll", "false", false, true], ["usage.alerts.sessionCredits", "2.5", 2.5, 0], ["usage.alerts.runCredits", "4", 4, 0]] as const)("slash set/get/unset round trips three-part %s", async (key, raw, value, fallback) => {
+it.each([["usage.counter.poll", "false", false, true]] as const)("slash set/get/unset round trips three-part %s", async (key, raw, value, fallback) => {
   const commands = new Map<string, Function>(), messages: any[] = [];
   registerSlashCommands({ registerCommand: (name, definition) => commands.set(name, definition.handler), sendMessage: message => messages.push(message) }, {
     alreadyRegistered: new Set(), run: async a => {

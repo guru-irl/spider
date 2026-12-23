@@ -438,43 +438,29 @@ describe('finished mods (no app window)', () => {
     expect(parsePanelIpcArgv([ipcCall[0], ...ipcCall[1]])).toMatchObject({ request: { op: 'openRun', runId: 'run-one', generation: 'generation-one' } });
     expect(calls.some(c => Array.isArray(c) && c[0] === 'terminal.peek')).toBe(false);
   });
-  it('feed watch bursts request at most one snapshot every five seconds and retain the latest update', async () => {
+  it('loads the latest feed on the five-second schedule', async ({ onTestFinished }) => {
     const patched = await readFinishedMods();
     let now = 10000, revision = 1;
     vi.spyOn(Date, 'now').mockImplementation(() => now);
-    const listings: number[] = [], reads: number[] = [], watches: (() => void)[] = [], timers: { ms: number; tick: (cx: any) => void }[] = [];
+    const listings: number[] = [], reads: number[] = [];
+    let poll!: (cx: any) => void;
     const Agents = loadView(patched.agents, { View: class {}, props: () => ({ labelContract: contract, feedRoot: '/fixture', nodePath: '/fixture/node' }),
-      createFeedReader: () => ({ read: async () => { listings.push(now); reads.push(revision); return { feeds: [{ ...feed(), revision }], errors: [] }; } }),
-      watchFolder: () => new Promise<void>(resolve => watches.push(resolve)), localStorage: { removeItem: () => {}, getItem: () => null, setItem: () => {} } });
-    const cx: any = { notify: () => {}, spawn: (fn: (cx: any) => Promise<unknown>) => fn(cx), timer: { every: (ms: number, tick: (cx: any) => void) => timers.push({ ms, tick }) } };
-    const settle = async () => { for (let i = 0; i < 30; i++) await Promise.resolve(); };
-    const view = new Agents(); view.init({}, cx); await settle();
+      createFeedReader: () => ({ read: async () => { listings.push(now); reads.push(revision); return { feeds: [{ ...feed(), revision }], errors: [] }; }, close: async () => {} }),
+      localStorage: { removeItem: () => {}, getItem: () => null, setItem: () => {} } });
+    const cx: any = { notify() {}, spawn: (fn: (cx: any) => Promise<unknown>) => fn(cx), timer: { every(ms: number, tick: (cx: any) => void) {
+      if (ms === 1000) poll = tick;
+      return { cancel() {} };
+    } } };
+    const view = new Agents();
+    onTestFinished(() => view.close());
+    view.init({}, cx); await view.spiderFeedLoad;
     expect(listings).toEqual([10000]);
-    const reloadTick = () => timers.filter(t => t.ms < 30000).forEach(t => t.tick(cx));
-    for (let i = 0; i < 12; i++) { revision++; watches.shift()!(); await settle(); }
+    revision = 6;
+    now += 4999; poll(cx);
     expect(listings).toEqual([10000]);
-    now += 4999; reloadTick(); await settle(); expect(listings).toEqual([10000]);
-    now++; reloadTick(); await settle();
-    expect(listings).toEqual([10000, 15000]); expect(reads).toEqual([1, revision]);
-    expect(view.spiderFeeds[0].revision).toBe(revision);
-    now += 5000; reloadTick(); await settle(); expect(listings).toEqual([10000, 15000, 20000]);
-    expect(timers.map(t => t.ms).sort((a, b) => a - b)).toEqual([1000, 15000, 30000]);
-  });
-  it('a failed feed watch still refreshes heartbeat snapshots every five seconds', async () => {
-    const patched = await readFinishedMods();
-    let now = 10000; vi.spyOn(Date, 'now').mockImplementation(() => now);
-    const listings: number[] = [], timers: { ms: number; tick: (cx: any) => void }[] = [];
-    const Agents = loadView(patched.agents, { View: class {}, props: () => ({ labelContract: contract, feedRoot: '/fixture', nodePath: '/fixture/node' }),
-      createFeedReader: () => ({ read: async () => { listings.push(now); return { feeds: [feed()], errors: [] }; } }),
-      watchFolder: async () => { throw new Error('watch unavailable'); }, localStorage: { removeItem: () => {}, getItem: () => null, setItem: () => {} } });
-    const cx: any = { notify: () => {}, spawn: (fn: (cx: any) => Promise<unknown>) => fn(cx), timer: { every: (ms: number, tick: (cx: any) => void) => timers.push({ ms, tick }) } };
-    const settle = async () => { for (let i = 0; i < 30; i++) await Promise.resolve(); };
-    const view = new Agents(); view.init({}, cx); await settle(); expect(listings).toEqual([10000]);
-    const expected = [10000];
-    for (const elapsed of [5000, 10000, 25000, 30000]) {
-      now = 10000 + elapsed; expected.push(now); timers.forEach(t => t.tick(cx)); await settle();
-      expect(listings).toEqual(expected);
-    }
+    now++; poll(cx); await view.spiderFeedLoad;
+    expect(listings).toEqual([10000, 15000]); expect(reads).toEqual([1, 6]);
+    expect(view.spiderFeeds[0].revision).toBe(6);
   });
   it('refreshes heartbeat-only snapshots every five seconds so a busy owner never flashes disconnected', async () => {
     const patched = await readFinishedMods();
@@ -495,15 +481,11 @@ describe('finished mods (no app window)', () => {
       const entry = { ms, tick, cancelled: false }; timers.push(entry); return { cancel: () => { entry.cancelled = true; } };
     } } };
     const view = new Agents();
-    const settle = async () => {
-      for (let i = 0; i < 1000; i++) { if (!view.spiderLoading && view.spiderWatchFailed) return; await Promise.resolve(); }
-      throw new Error('Sidebar refresh did not settle');
-    };
-    view.init({}, cx); await settle();
+    view.init({}, cx); await view.spiderFeedLoad;
     const statuses: string[] = [];
     for (now = 15000; now <= 70000; now += 5000) {
       heartbeat = Math.floor(now / 2000) * 2000;
-      for (const timer of [...timers]) if (!timer.cancelled) timer.tick(cx); await settle();
+      for (const timer of [...timers]) if (!timer.cancelled) timer.tick(cx); await view.spiderFeedLoad;
       statuses.push(view.tree([], 't1').find((row: any) => row.t.key === 'run-one')?.t.status ?? 'missing');
     }
     await view.close();
@@ -528,8 +510,8 @@ describe('finished mods (no app window)', () => {
     try {
       view.init({}, cx);
       await vi.advanceTimersByTimeAsync(5000);
-      expect(view.spiderLoading).toBe(false);
       expect(view.spiderFeedError).toBe('Session feeds unavailable; run doctor');
+      expect(view.spiderFeedLoad).toBeNull();
     } finally { await view.close(); vi.useRealTimers(); }
   });
 

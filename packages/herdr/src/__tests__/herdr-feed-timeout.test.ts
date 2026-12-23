@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-import { afterEach, expect, test, vi } from 'vitest';
+import { afterEach, expect, onTestFinished, test, vi } from 'vitest';
 import { createFeedReader } from '../../assets/shared/feed.js';
 
 const config = { nodePath: '/fixture/node', cliPath: '/fixture/cli.mjs', feedRoot: '/fixture/feeds' };
@@ -11,27 +11,65 @@ const timer = { every(ms: number, callback: () => void) {
 } };
 afterEach(() => vi.useRealTimers());
 
-test.each(['fetch', 'body'] as const)('a hung snapshot %s does not prevent later refreshes', async hung => {
-  vi.useFakeTimers(); let starts = 0, calls = 0, outcome = 'pending';
+test.each(['launch', 'request', 'body'] as const)('recovers within 10 seconds when the first %s hangs', async hang => {
+  vi.useFakeTimers();
+  let starts = 0, requests = 0, loaded = false, cleaningUp = false;
   const reader = createFeedReader(config, {
     timer,
-    exec: async () => { starts++; return { code: 0, stdout: JSON.stringify(acknowledgement), stderr: '' }; },
+    exec: async () => ++starts === 1 && hang === 'launch' ? new Promise(() => {})
+      : { code: 0, stdout: JSON.stringify({ ...acknowledgement, port: 34567 + starts }), stderr: '' },
     fetch: async url => {
-      if (url.endsWith('/close')) return { ok: true, json: async () => ({}) };
-      if (++calls === 1 && hung === 'fetch') return new Promise(() => {});
-      if (calls === 1 && hung === 'body') return { ok: true, json: () => new Promise(() => {}) };
+      // A broken transport can hang on lease release as well as on snapshot.
+      if (url.endsWith('/close')) return !cleaningUp && url.includes(':34568/') ? new Promise(() => {}) : { ok: true, json: async () => ({}) };
+      if (++requests === 1 && hang === 'request') return new Promise(() => {});
+      if (requests === 1 && hang === 'body') return { ok: true, json: () => new Promise(() => {}) };
       return { ok: true, json: async () => empty };
     },
   });
-  const first = reader.read().then(() => { outcome = 'success'; }, () => { outcome = 'timeout'; });
-  try {
-    await vi.advanceTimersByTimeAsync(15000);
-    expect(outcome).toBe('timeout');
-    await vi.advanceTimersByTimeAsync(60000);
-    await expect(reader.read()).resolves.toEqual({ feeds: [], errors: [] });
-    expect(starts).toBe(2); expect(calls).toBe(2);
-    await first;
-  } finally { await reader.close(); }
+  onTestFinished(() => { cleaningUp = true; return reader.close(); });
+  const reading = reader.read().then(() => { loaded = true; }, () => {});
+  await vi.advanceTimersByTimeAsync(10_000);
+  expect(loaded).toBe(true);
+  await reading;
+});
+
+test('fits a slow launch and a hung request plus repair into one five-second refresh', async ({ onTestFinished }) => {
+  vi.useFakeTimers();
+  let requests = 0, loaded = false;
+  const reader = createFeedReader(config, {
+    timer,
+    exec: () => new Promise(resolve => setTimeout(() => resolve({ code: 0, stdout: JSON.stringify(acknowledgement), stderr: '' }), 2000)),
+    fetch: async url => {
+      if (url.endsWith('/close')) return { ok: true, json: async () => ({}) };
+      if (++requests === 1) return new Promise(() => {});
+      return { ok: true, json: async () => empty };
+    },
+  });
+  onTestFinished(() => reader.close());
+  void reader.read().then(() => { loaded = true; }, () => {});
+  await vi.advanceTimersByTimeAsync(5000);
+  expect(loaded).toBe(true);
+});
+
+test('bounds a hung request when the clock moves back during launch', async ({ onTestFinished }) => {
+  vi.useFakeTimers(); vi.setSystemTime(4_000_000);
+  let starts = 0, requests = 0, loaded = false;
+  const reader = createFeedReader(config, {
+    timer,
+    exec: async () => {
+      if (++starts === 1) vi.setSystemTime(Date.now() - 3_600_000);
+      return { code: 0, stdout: JSON.stringify(acknowledgement), stderr: '' };
+    },
+    fetch: async url => {
+      if (url.endsWith('/close')) return { ok: true, json: async () => ({}) };
+      if (++requests === 1) return new Promise(() => {});
+      return { ok: true, json: async () => empty };
+    },
+  });
+  onTestFinished(() => reader.close());
+  void reader.read().then(() => { loaded = true; }, () => {});
+  await vi.advanceTimersByTimeAsync(5000);
+  expect(loaded).toBe(true);
 });
 
 test('closing a reader also times out if the close request hangs', async () => {
@@ -49,44 +87,45 @@ test('closing a reader also times out if the close request hangs', async () => {
   await expect(reader.read()).rejects.toThrow('Feed reader closed');
 });
 
-test('failed reader starts retry with exponential backoff capped at one minute', async () => {
-  vi.useFakeTimers(); vi.setSystemTime(0); let starts = 0;
+test('a failed refresh makes one repair attempt and does not delay a later refresh', async ({ onTestFinished }) => {
+  vi.useFakeTimers();
+  let starts = 0;
   const reader = createFeedReader(config, {
     timer,
-    exec: async () => { starts++; return { code: 1, stdout: '', stderr: '' }; },
-    fetch: async () => { throw new Error('Unexpected request'); },
+    exec: async () => ++starts <= 2 ? { code: 1, stdout: '', stderr: '' }
+      : { code: 0, stdout: JSON.stringify(acknowledgement), stderr: '' },
+    fetch: async url => ({ ok: true, json: async () => url.endsWith('/close') ? {} : empty }),
   });
-  try {
-    await expect(reader.read()).rejects.toThrow();
-    for (const wait of [5000, 10000, 20000, 40000, 60000, 60000]) {
-      const previous = starts;
-      await vi.advanceTimersByTimeAsync(wait - 1);
-      await expect(reader.read()).rejects.toThrow(); expect(starts).toBe(previous);
-      await vi.advanceTimersByTimeAsync(1);
-      await expect(reader.read()).rejects.toThrow(); expect(starts).toBe(previous + 1);
-    }
-    expect(starts).toBe(7);
-  } finally { await reader.close(); }
+  onTestFinished(() => reader.close());
+  await expect(reader.read()).rejects.toThrow();
+  expect(starts).toBe(2);
+  await expect(reader.read()).resolves.toEqual({ feeds: [], errors: [] });
 });
 
-test('a timed-out launch closes a reader that acknowledges late', async () => {
-  vi.useFakeTimers(); let resolveLaunch!: (reply: { code: number; stdout: string; stderr: string }) => void;
-  let outcome = 'pending', closes = 0;
+test('a late launch is used on the next read and another late launch is closed', async () => {
+  vi.useFakeTimers(); const late: ((reply: { code: number; stdout: string; stderr: string }) => void)[] = [];
+  const requests: string[] = [];
   const reader = createFeedReader(config, {
     timer,
-    exec: () => new Promise(resolve => { resolveLaunch = resolve; }),
-    fetch: async url => { if (url.endsWith('/close')) closes++; return { ok: true, json: async () => ({}) }; },
+    exec: () => new Promise(resolve => { late.push(resolve); }),
+    fetch: async url => { requests.push(url); return { ok: true, json: async () => url.endsWith('/snapshot') ? empty : {} }; },
   });
-  const reading = reader.read().then(() => { outcome = 'success'; }, () => { outcome = 'timeout'; });
+  const reading = reader.read().then(() => 'success', () => 'timeout');
   try {
-    await vi.advanceTimersByTimeAsync(15000);
-    expect(outcome).toBe('timeout');
-    resolveLaunch({ code: 0, stdout: JSON.stringify(acknowledgement), stderr: '' });
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(await reading).toBe('timeout');
+    expect(late).toHaveLength(2);
+    late[0]({ code: 0, stdout: JSON.stringify(acknowledgement), stderr: '' });
     await vi.advanceTimersByTimeAsync(0);
-    expect(closes).toBe(1);
-    await reading;
+    expect(requests).not.toContain('http://127.0.0.1:34567/close');
+    await expect(reader.read()).resolves.toEqual({ feeds: [], errors: [] });
+    expect(requests).toContain('http://127.0.0.1:34567/snapshot');
+    late[1]({ code: 0, stdout: JSON.stringify({ ...acknowledgement, port: 34568 }), stderr: '' });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(requests).toContain('http://127.0.0.1:34568/close');
+    expect(requests).not.toContain('http://127.0.0.1:34567/close');
   } finally {
-    resolveLaunch({ code: 0, stdout: JSON.stringify(acknowledgement), stderr: '' });
+    for (const resolve of late) resolve({ code: 1, stdout: '', stderr: '' });
     await reader.close();
   }
 });

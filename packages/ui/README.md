@@ -46,7 +46,7 @@ This package does not do the following, by design:
 | File | What it does |
 | --- | --- |
 | `component.ts` | Defines `Component`. |
-| `index.ts` | Barrel export. Also defines an earlier Component-builder API that is still in use (`theme`, `SectionRule`, `Panel`). It is older than the per-action renderers (see Notes). |
+| `index.ts` | Barrel export for components, renderers, screens, and shared types. |
 
 **`renderers/` (tool-result bodies, one per action)**
 
@@ -71,17 +71,15 @@ This package does not do the following, by design:
 | `config-model.ts` | Exports `buildConfigModel` and `readPath`. The module resolves each field's current value against a config object. It checks the flat dotted key first, then falls back to walking the nested object. |
 | `config-view.ts` | `renderConfig` and `ConfigView` show one section per group and one status row per field (default or overridden), with a restart marker where it applies. |
 
-**`agents/` (agent dock, table, and grid)**
+**`agents/` (agent dock and table)**
 
 | File | What it does |
 | --- | --- |
-| `types.ts` | Shared types: `AgentStatus`, `RunRow`, `AgentSnapshot`, `HandoffEdge`, `RunSource`, `ThemeAdapter`, `GridLayout`, `LineChange`/`LineDiff`, `STATUS_GLYPH`, `statusToken`. |
+| `types.ts` | Shared types: `AgentStatus`, `RunRow`, `AgentSnapshot`, `HandoffEdge`, `RunSource`, `ThemeAdapter`, `LineChange`/`LineDiff`, `STATUS_GLYPH`, `statusToken`. |
 | `store.ts` | `AgentStore` subscribes to a `RunSource`, tracks pin state, and removes finished agents after a retention window. |
 | `footer-model.ts` | `orderFooterAgents` sorts the Agents table by status and recency. |
 | `footer.ts` | `AgentFooter` renders the active agent summary and right-aligned dock links. The module also exports time and model labels for other agent views. |
 | `agents-table.ts` | `AgentsTable` renders the covering table and gives the host the selected run ID. It keeps the selected row when the host returns from the run view. |
-| `agent-list.ts` | `AgentList` is an agent selector with no frame, driven by the arrow keys. Enter opens an agent and Escape closes the list. |
-| `grid-cell.ts` | `renderGridCell` and `wrapText` draw one multi-line cell of the live agents grid (header, meta line, task, and the tail of recent activity). |
 | `diff.ts` | `diffLines`/`hasChanges` diff lines by index, so a repaint can be skipped when nothing changed. |
 
 **`components/` (generic building blocks)**
@@ -101,21 +99,16 @@ The exports below come from `packages/ui/src/index.ts`.
 | Export | Purpose |
 | --- | --- |
 | `Component` (type) | The interface every widget below implements. |
-| `theme` | The original token lookup (`glyph: "◆"`, `token("rule") === "─"`, and `""` for everything else). Only `SectionRule` uses it. |
-| `SectionRule(title?)` | A full-width rule Component with the selected logo in its title: `◆ title ──────` in text style. For overlays only (see Notes). |
-| `Panel(opts)` | An optional `SectionRule` header plus body lines clamped to the width. `@spider/memory` and `@spider/context` use it for their own result bodies. |
 
-**Subagents footer and live grid**
+**Subagents footer and table**
 
 | Export | Purpose |
 | --- | --- |
-| `AgentStatus`, `RunRow`, `AgentSnapshot`, `HandoffEdge`, `RunSource`, `ThemeAdapter`, `GridLayout`, `LineChange`, `LineDiff`, `RunEvent` (types), `STATUS_GLYPH`, `statusToken` | The shared agent data model. `@spider/host` implements `RunSource` to read the session's database. |
+| `AgentStatus`, `RunRow`, `AgentSnapshot`, `HandoffEdge`, `RunSource`, `ThemeAdapter`, `LineChange`, `LineDiff`, `RunEvent` (types), `STATUS_GLYPH`, `statusToken` | The shared agent data model. `@spider/host` implements `RunSource` to read the session's database. |
 | `AgentStore`, `projectRow`, `applyEvent` | The client-side store. `projectRow` turns a DB row into a snapshot. `applyEvent` adds one `run_events` row to a snapshot's activity tail. `AgentStore` handles subscription, pinning, selection, and removal. |
 | `diffLines`, `hasChanges` | A line-level diff that tells whether a repaint is needed. |
 | `AgentsTable` | The covering, selectable table of active and retained runs. |
 | `AgentFooter`, `formatDuration`, `formatAgentLine` | The live footer widget and its formatting helpers. |
-| `AgentList` | The agent selector driven by the arrow keys. |
-| `renderGridCell` | One cell of the live grid of agents. |
 | `ReaderPane` | A scrollable rectangle. The host uses it for the child transcript in the run view. |
 | `moonFrame`, `MOON_CYCLE_MS` | The activity frame and cycle for the usage footer. |
 | `renderProgressBar` | A progress bar of filled and empty characters. |
@@ -176,7 +169,6 @@ In a request, this package comes last. An action handler in `@spider/context`, `
 
 ## Notes
 
-- This package has two generations of Component builders. `@spider/memory` and `@spider/context` use the original builders (`theme`, `SectionRule`, `Panel` in `index.ts`). `@spider/host` also calls the newer pure renderers and screens.
 - `card()` (with the glyph in its title) and `sectionRule()` (with no glyph) look alike, but
   they belong in different places. `card()` is for standalone overlays that have no outer tool
   frame (mounted through `ctx.ui.custom`). Inside a tool-result renderer it would repeat pi's

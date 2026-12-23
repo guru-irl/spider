@@ -1,5 +1,5 @@
 import * as processApi from "node:child_process";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import { afterEach, expect, it, vi } from "vitest";
@@ -71,7 +71,9 @@ const observationReply = (observation: StopObservation): V0Result<unknown> => ({
 const unsupported = { ok: false, refusal: { code: "invalid-arguments", message: "Unsupported v0 request", nextStep: "Update agent" } } as const;
 
 function fixture({ online = true, old = false, ownerLive = false, boxEnabled = true, syncMs = 120_000 } = {}) {
-  const local = createReplica("global", mac), replica = createReplica("global", box);
+  // The local hub opens a Unix socket, so keep its fixture root short.
+  const root = mkdtempSync(join(process.cwd(), ".spider", "scratch", "stop-"));
+  const local = createReplica("global", mac, { root }), replica = createReplica("global", box);
   const time = manualClock();
   const calls: RelocateAgentRequest[] = [], resolutions: number[] = [], effects: string[] = [], refusedStores: string[] = [];
   const callListeners = new Set<() => void>();

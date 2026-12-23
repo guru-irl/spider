@@ -250,7 +250,7 @@ it("waits for the real /ledger overlay until the user closes it", async () => {
   let overlay!: { render(width: number): string[]; handleInput(key: string): void };
   const custom = vi.fn((factory: (...args: any[]) => typeof overlay) => new Promise<void>(resolve => {
     overlay = factory({ requestRender() {}, terminal: { rows: 24 } },
-      { fg: (_name: string, value: string) => value, bold: (value: string) => value }, {}, resolve);
+      { fg: (_name: string, value: string) => value, bg: (_name: string, value: string) => value, bold: (value: string) => value }, {}, resolve);
   }));
   const context = { mode: "tui", hasUI: true, cwd: f.cwd, isIdle: () => true, hasPendingMessages: () => false,
     sessionManager: { getSessionId: () => "ledger-overlay", getEntries: () => [] },
@@ -315,7 +315,7 @@ it("releases reload after the real /ledger overlay throws", async () => {
   let mountedTimers: number | undefined;
   const custom = vi.fn(async (factory: (...args: any[]) => unknown) => {
     factory({ requestRender() {}, terminal: { rows: 24 } },
-      { fg: (_name: string, value: string) => value, bold: (value: string) => value }, {}, () => {});
+      { fg: (_name: string, value: string) => value, bg: (_name: string, value: string) => value, bold: (value: string) => value }, {}, () => {});
     mountedTimers = vi.getTimerCount();
     throw new Error("overlay failed");
   });

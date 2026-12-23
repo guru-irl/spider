@@ -556,6 +556,8 @@ it.each([
   Object.assign(row, { file, address: 'old', session: 'saved', registeredBefore: false });
   row.record.keep = false;
   writeFileSync(join(root, 'agents.json'), JSON.stringify([row]));
+  const homes = createReplica('global', BOX); homes.db.close();
+  renameSync(join(homes.root, 'store.db'), join(root, 'spider.db'));
   held = await claimIdLock(lockRoot, 'saved', { pid, startIdentity: 'birth' },
     async () => ({ kind: 'absent' }), { bootId: async () => 'fixture-boot' });
   vi.stubEnv('HC_SESSION', 'fixture');
@@ -574,7 +576,13 @@ it.each([
   vi.spyOn(performance, 'now').mockImplementation(() => time += 4_000);
   vi.spyOn(timers, 'setTimeout').mockImplementation(async () => undefined);
   syncBuiltinESMExports();
-  const restart = agents(root, root, 'fixture', last ? 'old' : '', 'fixture').restart(last);
+  // The hub restarts its controller last; a box reads the home catalog first.
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+  Object.defineProperty(process, 'platform', { ...platform, value: last ? 'darwin' : 'linux' });
+  let site: ReturnType<typeof agents>;
+  try { site = agents(root, root, 'fixture', last ? 'old' : '', 'fixture'); }
+  finally { Object.defineProperty(process, 'platform', platform); }
+  const restart = site.restart(last);
   if (recovers) await expect(restart).resolves.toBeUndefined();
   else await expect(restart).rejects.toThrow('Pi did not acquire its session ID lock');
   expect(reads).toBeGreaterThan(1);

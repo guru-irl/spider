@@ -30,7 +30,6 @@ function responseModels(path: string, data: unknown): string[] {
 const errors = {
   unauthorized: [401, "Unauthorized"], forbidden: [403, "Forbidden"], "invalid-query": [400, "Invalid query"],
   "ledger-changed": [409, "Ledger changed"], "ledger-unavailable": [503, "Ledger unavailable"],
-  "identity-unavailable": [503, "Dashboard identity unavailable"], "unknown-filter-id": [400, "Unknown filter id"],
   "unsupported-schema": [503, "Unsupported schema"], busy: [503, "Busy"], internal: [500, "Internal error"],
   "rate-limited": [429, "Rate limited"], "response-limit": [413, "Response limit"],
   "method-not-allowed": [405, "Method not allowed"], "not-found": [404, "Not found"],

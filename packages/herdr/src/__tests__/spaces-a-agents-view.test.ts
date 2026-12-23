@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { execFile, spawnSync } from 'node:child_process';
 import { join, resolve } from 'node:path';
 import { createSnapshots } from '../feed/reader.js';
+import { buildFeedReaderArtifact } from './feed-reader-artifact.js';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import * as children from '../../assets/agents/children.js';
 import * as quickExit from '../../assets/agents/quick-exit.js';
@@ -19,7 +20,10 @@ import { createMoveDisplays, movePopupBounds, selectMoveRows } from '../../asset
 import * as grouping from '../../assets/agents/grouping.js';
 import * as connections from '../../assets/agents/connections.js';
 import * as consoleGroups from '../../assets/agents/console-groups.js';
-import { HerdrLabelContract, type CoreId } from '../contracts.js';
+import { HerdrLabelContract, type CoreId, type HcClient } from '../contracts.js';
+import { createPaneService } from '../panes/service.js';
+import { parseMachineChoice, parsePaneInventoryPage } from '../panes/codec.js';
+import type { PlacementState } from '../panes/types.js';
 import { modApi } from './strict-mod-api.mjs';
 import { italicName } from '../../assets/shared/italic.js';
 import * as sound from '../../assets/mods/spider-panel/sound.js';
@@ -621,6 +625,7 @@ function exitFixture(version: SpacesAVersion = '0.1.21') {
     get reloads() { return reloads; }, get requests() { return requests; },
     setRead(fn: typeof read) { read = fn; },
     setVisible(value: boolean) { visible = value; },
+    advance(ms: number) { clock.mockReturnValue(Date.now() + ms); },
     async initial() { await test.ready(); await microtasks(); test.flushTasks(); },
     async change(...paths: string[]) {
       await test.waitForWatches(watchNumber + 1);
@@ -636,6 +641,30 @@ function exitFixture(version: SpacesAVersion = '0.1.21') {
     async close() { clock.mockRestore(); await test.view.close(); },
   };
 }
+
+it('refreshes the pane list after the clock moves back an hour', async ({ onTestFinished }) => {
+  const h = exitFixture();
+  onTestFinished(() => h.close());
+  await h.initial();
+  await h.reply([h.row], [h.binding]);
+  expect(h.test.view.spiderPaneSnapshot.rows.map((row: any) => row.sessionId)).toEqual(['example']);
+  h.advance(-3_600_000);
+  await h.reply([], []);
+  expect(h.test.view.spiderPaneSnapshot.rows).toEqual([]);
+});
+
+it('checks exits on file notifications but reads snapshots on the refresh tick', async ({ onTestFinished }) => {
+  const h = exitFixture();
+  onTestFinished(() => h.close());
+  await h.initial();
+  h.advance(5000);
+  await h.change(exitPath);
+  expect(h.pathsRead).toEqual([exitPath]);
+  expect(h.reloads).toBe(1);
+  h.test.timers.find(timer => timer.delay === 1000 && !timer.cancelled)!.callback(h.test.cx);
+  await microtasks();
+  expect(h.reloads).toBe(2);
+});
 
 it.each(['0.1.21'] as const)('%s: hides a closed owner before the next pane snapshot', async version => {
   const h = exitFixture(version);
@@ -2038,7 +2067,7 @@ for (const version of ['0.1.21'] as const) {
   });
 
   it(`${version}: cancels the owned feed watch before re-arming and on close`, async () => {
-    const test = fixture(version, { feedRoot: true });
+    const test = fixture(version, { feedRoot: true, paneServiceConfigured: true });
     await test.waitForWatches(1);
     const rearmed = test.waitForWatches(2);
     test.watches[0].finish(['/fixture/feeds/sessions/changed']);
@@ -2560,7 +2589,7 @@ it.each(['0.1.21'] as const)('%s: B pane service keeps refreshing when a feed re
     createMoveDisplays: () => ({ tick() {}, observe() {}, hasLive: () => false, value: () => null, close() {} }),
   } });
   const settle = async () => {
-    for (let i = 0; i < 64 && h.view.spiderLoading; i++) await Promise.resolve();
+    await h.view.spiderFeedLoad;
     await microtasks();
     h.flushTasks();
   };
@@ -2572,7 +2601,7 @@ it.each(['0.1.21'] as const)('%s: B pane service keeps refreshing when a feed re
     // but the initial pane snapshot succeeded.
     expect(launchCalls).toBe(1);
     expect(paneCalls).toBe(1);
-    expect(h.view.spiderLoading).toBe(true);
+    expect(h.view.spiderFeedLoad).toBeInstanceOf(Promise);
     let root = h.view.render(h.cx);
     expect(byId(root, `ag-${address}`)?.events.on_click).toBeDefined();
 
@@ -2580,26 +2609,24 @@ it.each(['0.1.21'] as const)('%s: B pane service keeps refreshing when a feed re
     const feedTick = h.timers.find(timer => !timer.cancelled && timer.delay === tickDelay)!;
     expect(feedTick).toBeDefined();
 
-    // At +6s (while launch #1 is still within the stall window), pane service refreshes independently,
-    // and forcing spiderReloadAt = null (as peek() does) must NOT start a concurrent feed read.
+    // Deliver a pane tick before the delayed reader deadline. Pane refresh
+    // must not wait for the pending session feed.
     clock.mockReturnValue(106000);
     feedTick.callback(h.cx);
     await microtasks();
     h.flushTasks();
     expect(paneCalls).toBe(2);
     expect(launchCalls).toBe(1);
-    h.view.spiderReloadAt = null;
-    await h.view.reloadSpiderFeeds();
+    const joined = h.view.reloadSpiderFeeds();
     expect(launchCalls).toBe(1);
 
-    // At +35s (past FEED_DISCONNECT_MS), the stalled reader is retired and a fresh real reader connects.
-    clock.mockReturnValue(135000);
-    feedTick.callback(h.cx);
-    await settle();
-    expect(paneCalls).toBe(3);
+    const deadline = h.timers.find(timer => !timer.cancelled && timer.delay > 1000 && timer.delay < feed.FEED_REFRESH_MS)!;
+    deadline.callback(h.cx);
+    await joined; await settle();
+    expect(paneCalls).toBe(2);
     expect(launchCalls).toBe(2);
     expect(snapshotFetchCalls).toBe(1);
-    expect(h.view.spiderLoading).toBe(false);
+    expect(h.view.spiderFeedLoad).toBeNull();
     expect(h.view.spiderFeedError).toBeNull();
     root = h.view.render(h.cx);
     expect(byId(root, `ag-${address}`)?.events.on_click).toBeDefined();
@@ -2641,12 +2668,175 @@ it('Agents view reads ten old feeds alongside seven complete live feeds without 
   h.nativeAgents.splice(0, h.nativeAgents.length, ...Array.from({ length: 7 }, (_, i) => agent(`live-${i + 10}`, `pane-${i}`)));
   h.nativeTerminals.splice(0, h.nativeTerminals.length, ...Array.from({ length: 7 }, (_, i) => terminal(`live-${i + 10}`)));
   await h.ready();
-  for (let i = 0; i < 100 && h.view.spiderLoading; i++) await Promise.resolve();
+  await h.view.spiderFeedLoad;
   expect(h.view.spiderFeedError).toBeNull();
   expect(h.view.spiderFeeds).toHaveLength(17);
   for (const original of current as any[]) expect(h.view.spiderFeeds.find((row: any) => row.sessionId === original.sessionId)).toEqual(original);
   const tree = h.view.render(h.cx);
   for (let i = 10; i < 17; i++) expect(byId(tree, `ag-live-${i}`)).toBeDefined();
+});
+
+it.each(['replacement', 'disk error', 'wire error', 'window show', 'watch error', 'hung snapshot'] as const)('shows newer runs with a private reader after %s', async fault => {
+  const artifact = await buildFeedReaderArtifact();
+  const scratch = resolve('.spider/scratch'); mkdirSync(scratch, { recursive: true });
+  const root = mkdtempSync(join(scratch, 'agents-reader-'));
+  const start = 1_000_000, now = vi.spyOn(Date, 'now').mockReturnValue(start);
+  const leases: { port: number; pid: number; token: string }[] = [];
+  const readerPath = join(root, 'feed-reader.mjs'), cliPath = join(root, 'cli.mjs');
+  const launch = (program = process.execPath, args = [readerPath, '--root', root]) => new Promise<{ code: number; stdout: string; stderr: string }>((finish, reject) => {
+    execFile(program, args, { env: { ...process.env, TMPDIR: root } }, (error, stdout, stderr) => {
+      if (error) { reject(new Error('Private reader launch failed', { cause: error })); return; }
+      leases.push(JSON.parse(stdout)); finish({ code: 0, stdout, stderr });
+    });
+  });
+  const release = ({ port, token }: typeof leases[number]) => fetch(`http://127.0.0.1:${port}/close`, {
+    method: 'POST', headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(2000),
+  }).then(response => response.json());
+  let teardown: (() => Promise<void>) | undefined;
+  let paneService: ReturnType<typeof createPaneService> | undefined;
+  onTestFinished(async () => {
+    try { await teardown?.(); await paneService?.stop(); await Promise.allSettled(leases.map(release)); }
+    finally { now.mockRestore(); rmSync(root, { recursive: true, force: true }); }
+  });
+  writeFileSync(readerPath, artifact);
+  const publish = (id: string, address: string, name: string | null, revision: number) => {
+    const dir = join(root, 'sessions', id); mkdirSync(dir, { recursive: true });
+    const template = structuredClone(emptyRunName);
+    const updated = { ...template, sessionId: id, revision, updatedAt: Date.now(),
+      owner: { ...template.owner, sessionId: id, terminal: { ...template.owner.terminal, coreId: 'local-core', terminalId: address, address } },
+      runs: { ...template.runs, rows: [{ ...template.runs.rows[0], id: `${id}-run`, ownerSessionId: id, name }] } };
+    writeFileSync(join(dir, '.next'), name === null ? '{invalid' : JSON.stringify(updated), { mode: 0o600 });
+    renameSync(join(dir, '.next'), join(dir, 'session.json'));
+  };
+  publish('left', 'local', 'Initial run', 1);
+  publish('right', 'second', 'Other run', 1);
+  if (fault === 'replacement' || fault === 'watch error') {
+    const state: PlacementState = { version: 2, revision: 0, slots: [], attempts: [], presentations: [], choices: [], launches: [] };
+    paneService = createPaneService({
+      root: join(root, 'panes'), store: { read: async () => state, update: async () => { throw new Error('Unexpected placement write'); } },
+      hc: { identity: async () => ({ coreId: 'local-core', socket: '/fixture/core.sock', sessionNamespace: 'fixture' }) } as HcClient,
+      app: null, clock: Date.now, coreAvailable: async () => true,
+      machines: async () => [parseMachineChoice({ key: 'local-core', alias: null, label: 'Desk', coreId: 'local-core', machineId: null, state: 'connected' })],
+      inventory: async () => {
+        // Observe the same files the endpoint reads, independently of the HTTP reader.
+        const rows = ['left', 'right'].map(id => {
+          const source = feed.parseFeed(readFileSync(join(root, 'sessions', id, 'session.json'), 'utf8'))!;
+          const { terminal, sessionId, generation } = source.owner;
+          return { sessionId, generation, owner: source.owner, name: source.owner.name, status: source.status.effective, updatedAt: source.updatedAt,
+            target: { coreId: terminal.coreId, terminalId: terminal.terminalId, address: `${terminal.coreId}/${terminal.terminalId}`, createdMs: 1,
+              identityLabels: {}, alias: null, machineId: null, kind: 'session', sessionId, generation, homeEpoch: null, runId: null, consoleId: null, name: null, cwd: source.owner.cwd },
+            machineKey: 'local-core', unavailableReason: null, consoles: [], children: source.runs.rows.map(run => ({ runId: run.id, name: run.name, status: run.status })) };
+        });
+        return parsePaneInventoryPage({ version: 1, rows, next: null, complete: true });
+      },
+      validateTarget: async target => target, closeSession: async () => 'ended', targetFacts: async () => ({}), renewLeases: async () => {},
+      appCapabilities: async () => ({ backgroundTabCreation: false, explicitTargetSwap: false, noFocusConversion: false, commandDigest: 'a'.repeat(64) }),
+      subscribe: () => () => {}, schedule: () => () => {}, dispatch: async () => { throw new Error('Unexpected pane action'); },
+    });
+    await paneService.reconcile();
+  }
+  let paneReads = 0;
+  const paneSnapshot = () => paneService?.request({ version: 1, op: 'snapshot', operationId: `reader-test-${++paneReads}` });
+  let visible = true, incompatible = false, watchWorks = true, wakeWatch: ((paths: string[]) => void) | undefined;
+  let pendingRead: Promise<unknown> | undefined;
+  let holdNextReply = false, replyHeld!: () => void, releaseReply!: () => void;
+  const reachedReply = new Promise<void>(resolve => { replyHeld = resolve; });
+  const heldReply = new Promise<void>(resolve => { releaseReply = resolve; });
+  onTestFinished(releaseReply);
+  const mount = () => fixture('0.1.21', { feedRoot: true, scheduledModel: true, ports: {
+    props: () => ({ feedRoot: root, nodePath: process.execPath, cliPath, labelContract: HerdrLabelContract, paneServiceConfigured: Boolean(paneService) }),
+    window: () => ({ visible, platform: 'macos' }),
+    exec: launch,
+    requestPaneService: paneSnapshot,
+    projectNavigation: navigation.projectNavigation,
+    createFeedReader: (...args: Parameters<typeof feed.createFeedReader>) => {
+      const reader = feed.createFeedReader(...args);
+      return { ...reader, read: () => (pendingRead = reader.read()) };
+    },
+    fetch: async (url: string, init: RequestInit) => {
+      const response = await fetch(url, { ...init, signal: AbortSignal.timeout(2000) });
+      if (!url.endsWith('/snapshot')) return response;
+      if (holdNextReply) {
+        holdNextReply = false;
+        await response.json(); replyHeld();
+        await heldReply;
+        return { ok: true, json: async () => ({ version: 1, entries: [], changes: [], errors: [] }) };
+      }
+      if (!incompatible) return response;
+      return { ok: response.ok, json: async () => {
+        const snapshot = await response.json();
+        // A mixed-version daemon can emit a feed that this mod's decoder rejects.
+        for (const change of snapshot.changes) if (change.source === 'right') change.feed.status.effective = 'future-status';
+        return snapshot;
+      } };
+    },
+    watchFolder: () => {
+      if (!watchWorks) throw new Error('Watch unavailable');
+      const pending = new Promise<string[]>(resolve => { wakeWatch = resolve; });
+      return Object.assign(pending, { cancel() {} });
+    },
+  } });
+  const open = () => {
+    const view = mount();
+    teardown = () => view.view.close();
+    view.nativeAgents.splice(0, view.nativeAgents.length, agent('local', 'p1'), agent('second', 'p2'));
+    view.nativeTerminals.splice(0, view.nativeTerminals.length, terminal('local', { 'spider.session': 'left' }), terminal('second', { 'spider.session': 'right' }));
+    return view;
+  };
+  const h = open();
+  const settle = async () => { await pendingRead?.catch(() => {}); await microtasks(); h.flushTasks(); };
+  const tick = (ms: number) => {
+    now.mockReturnValue(start + ms);
+    h.timers.find(timer => timer.delay === 1000 && !timer.cancelled)!.callback(h.cx);
+  };
+  const advance = async (ms: number) => { tick(ms); await settle(); };
+  await h.ready(); await settle();
+  expect(texts(h.view.render(h.cx))).toEqual(expect.arrayContaining(['Initial run', 'Other run']));
+
+  if (fault === 'window show') { visible = false; await advance(25_000); }
+  if (fault === 'replacement' || fault === 'window show') {
+    const original = leases[0];
+    expect(await release(original)).toEqual({ ok: true });
+    await launch();
+    expect(leases.at(-1)?.pid).not.toBe(original.pid);
+  }
+  const changedAt = fault === 'window show' ? 30_000 : 5000;
+  now.mockReturnValue(start + changedAt);
+  publish('left', 'local', 'Current run', 2);
+  publish('right', 'second', fault === 'disk error' ? null : 'New sibling', 2);
+  incompatible = fault === 'wire error';
+  if (fault === 'watch error') { watchWorks = false; wakeWatch?.([]); await microtasks(); }
+  if (fault === 'hung snapshot') {
+    holdNextReply = true;
+    tick(changedAt);
+    await reachedReply;
+    const deadline = h.timers.find(timer => !timer.cancelled && timer.delay > 1000 && timer.delay < feed.FEED_REFRESH_MS)!;
+    now.mockReturnValue(start + changedAt + deadline.delay);
+    deadline.callback(h.cx);
+    await settle();
+    releaseReply(); await microtasks();
+  } else await advance(changedAt);
+  // The host can report the window shown after its last refresh tick.
+  visible = true;
+  expect(texts(h.view.render(h.cx))).toContain('Current run');
+  expect(texts(h.view.render(h.cx))).not.toContain('Initial run');
+  if (fault === 'replacement' && paneService) {
+    expect(await paneSnapshot()).toMatchObject({ rows: [expect.objectContaining({ sessionId: 'left', children: [expect.objectContaining({ name: 'Initial run' })] }), expect.anything()] });
+    const survivor = leases.at(-1)?.pid;
+    await h.view.close();
+    const rebuilt = open();
+    await rebuilt.ready(); await rebuilt.view.spiderFeedLoad; await microtasks(); rebuilt.flushTasks();
+    expect(leases.at(-1)?.pid).toBe(survivor);
+    expect(texts(rebuilt.view.render(rebuilt.cx))).toContain('Current run');
+    await paneService.reconcile();
+    expect(await paneSnapshot()).toMatchObject({ rows: [expect.objectContaining({ sessionId: 'left', children: [expect.objectContaining({ name: 'Current run' })] }), expect.anything()] });
+  }
+  if (fault === 'wire error' || fault === 'disk error') {
+    incompatible = false;
+    if (fault === 'disk error') publish('right', 'second', 'New sibling', 3);
+    await advance(changedAt + 5000);
+    expect(texts(h.view.render(h.cx))).toContain('New sibling');
+  }
 });
 
 it('0.1.18: B stalled snapshot fetch on real feed reader retires old reader so late reply cannot corrupt new cache', async () => {
@@ -2656,7 +2846,7 @@ it('0.1.18: B stalled snapshot fetch on real feed reader retires old reader so l
   const snap = { version: 1, kind: 'snapshot', complete: true, omittedRows: 0, revision: 1, machines: [], targetFacts: {}, rows: [{ sessionId: 'remote-session', generation: 'remote-gen', owner: { terminal: { address } }, target, name: 'Remote worker', status: 'working', machineKey: 'box-1.invalid', children: [], consoles: [], unavailableReason: null }], presentations: [] };
   const sessionFeed = { ...emptyRunName, sessionId: 'fresh-session', runs: { ...emptyRunName.runs,
     rows: emptyRunName.runs.rows.map(row => ({ ...row, ownerSessionId: 'fresh-session' })) } };
-  const freshFeed = { ...sessionFeed, generation: 'g2', updatedAt: 135000, owner: { ...emptyRunName.owner, sessionId: 'fresh-session', generation: 'g2', name: 'Fresh' } };
+  const freshFeed = { ...sessionFeed, generation: 'g2', updatedAt: 102500, owner: { ...emptyRunName.owner, sessionId: 'fresh-session', generation: 'g2', name: 'Fresh' } };
   const staleFeed = { ...sessionFeed, generation: 'g1', updatedAt: 100000, owner: { ...emptyRunName.owner, sessionId: 'fresh-session', generation: 'g1', name: 'Stale' } };
   let launchCalls = 0, snapshotCalls = 0;
   const closePorts: number[] = [];
@@ -2683,7 +2873,7 @@ it('0.1.18: B stalled snapshot fetch on real feed reader retires old reader so l
         ok: true,
         json: async () => ({
           version: 1,
-          entries: [{ source: 'fresh-session', stamp: 'stamp-2', updatedAt: 135000 }],
+          entries: [{ source: 'fresh-session', stamp: 'stamp-2', updatedAt: freshFeed.updatedAt }],
           changes: knownStamp === 'stamp-2' ? [] : [{ source: 'fresh-session', stamp: 'stamp-2', feed: freshFeed }],
           errors: [],
         }),
@@ -2695,7 +2885,7 @@ it('0.1.18: B stalled snapshot fetch on real feed reader retires old reader so l
     createMoveDisplays: () => ({ tick() {}, observe() {}, hasLive: () => false, value: () => null, close() {} }),
   } });
   const settle = async () => {
-    for (let i = 0; i < 64 && h.view.spiderLoading; i++) await Promise.resolve();
+    await h.view.spiderFeedLoad;
     await microtasks();
     h.flushTasks();
   };
@@ -2705,12 +2895,12 @@ it('0.1.18: B stalled snapshot fetch on real feed reader retires old reader so l
     h.flushTasks();
     expect(launchCalls).toBe(1);
     expect(snapshotCalls).toBe(1);
-    expect(h.view.spiderLoading).toBe(true);
+    expect(h.view.spiderFeedLoad).toBeInstanceOf(Promise);
 
     const feedTick = h.timers.find(timer => !timer.cancelled && timer.delay === 1000)!;
-    // Past FEED_DISCONNECT_MS, the stalled reader (41001) is retired and reader 41002 fetches fresh state.
-    clock.mockReturnValue(135000);
-    feedTick.callback(h.cx);
+    const deadline = h.timers.find(timer => !timer.cancelled && timer.delay > 1000 && timer.delay < feed.FEED_REFRESH_MS)!;
+    clock.mockReturnValue(100000 + deadline.delay);
+    deadline.callback(h.cx);
     await settle();
     expect(launchCalls).toBe(2);
     expect(closePorts).toContain(41001);
@@ -2733,7 +2923,7 @@ it('0.1.18: B stalled snapshot fetch on real feed reader retires old reader so l
     expect(h.view.spiderFeeds[0].owner.name).toBe('Fresh');
 
     // A subsequent delta read on reader 41002 still validates cleanly with stamp-2.
-    clock.mockReturnValue(141000);
+    clock.mockReturnValue(105000);
     feedTick.callback(h.cx);
     await settle();
     expect(launchCalls).toBe(2);

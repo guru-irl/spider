@@ -82,16 +82,17 @@ test('the production sidebar re-arms a failed watch after its bounded fallback a
   const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
   const listings: number[] = [], watched: string[] = [], timers: { ms: number; tick(cx: unknown): void }[] = [];
   const ports = { ...children, ...sharedFeed, ...connections, ...paneState, ...navigation, ...quickExit, ...moveProgress, ...sound, View: class {}, herdr: { checking: () => false, settings: () => ({ zoom: 1 }) }, hc: async () => ({ code: 0, stdout: '{"machines":[]}' }), shared: () => null, setShared() {}, openOverlay() {}, closeOverlay() {}, spiderPlaySound() {}, spiderPostToast() {}, window: () => ({}), layout: () => ({}), globalThis: { window: { sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} }, viewport_size: () => ({ width: 900, height: 600 }) } }, nextCommand: async () => { throw new Error('fixture command stream closed'); },
-    props: () => ({ labelContract: HerdrLabelContract, feedRoot: '/fixture/feeds', nodePath: '/fixture/node', cliPath: '/fixture/cli.mjs' }),
+    props: () => ({ labelContract: HerdrLabelContract, feedRoot: '/fixture/feeds', nodePath: '/fixture/node', cliPath: '/fixture/cli.mjs', paneServiceConfigured: true }),
     createFeedReader: () => ({ read: async () => { listings.push(now); return { feeds: [{ ...panelFeed(), revision }], errors: [] }; } }),
     exec: async () => { throw new Error('Unexpected reader process'); },
-    watchFolder: (path: string) => { watched.push(path); return watched.length === 1 ? Promise.reject(new Error('ENOENT')) : new Promise<void>(resolve => { wake = resolve; }); },
+    watchFolder: (path: string) => { watched.push(path); const next: any = watched.length === 1 ? Promise.reject(new Error('ENOENT')) : new Promise<void>(resolve => { wake = resolve; }); next.cancel = () => {}; return next; },
+    readTextFile: async () => { throw new Error('ENOENT'); },
     localStorage: { removeItem: () => {}, getItem: () => null, setItem() {} },
   };
   const code = source.replace(/^(?:\/\* spider-look:[a-z0-9-]+ \*\/)*import .*;\s*$/gm, '').replace('export default class ', 'class ').replaceAll('export function ', 'function ');
   const name = /class (\w+) extends View/.exec(code)![1];
   const Agents = new Function('ports', `const { ${Object.keys(ports).join(', ')} } = ports; ${code}; return ${name};`)(ports);
-  const cx: any = { notify() {}, spawn: (fn: (cx: any) => Promise<unknown>) => fn(cx), timer: { after: () => ({ cancel() {} }), every: (ms: number, tick: (cx: unknown) => void) => timers.push({ ms, tick }) } };
+  const cx: any = { notify() {}, spawn: (fn: (cx: any) => Promise<unknown>) => fn(cx), timer: { after: () => ({ cancel() {} }), every: (ms: number, tick: (cx: unknown) => void) => { const timer = { ms, tick }; timers.push(timer); return { cancel() { const at = timers.indexOf(timer); if (at >= 0) timers.splice(at, 1); } }; } } };
   const settle = async () => { for (let i = 0; i < 30; i++) await Promise.resolve(); };
   try {
     const view = new Agents(); view.init({}, cx); await settle();
@@ -100,7 +101,8 @@ test('the production sidebar re-arms a failed watch after its bounded fallback a
     expect(listings).toEqual([10000, 15000, 20000, 25000, 30000, 35000, 40000, 45000]);
     expect(watched).toEqual(Array(3).fill('/fixture/feeds/sessions'));
     expect(view.spiderFeeds[0].revision).toBe(8);
-    expect(view.spiderFeedError).toBeNull();
+    // This fixture has no pane service, so only a feed error would be wrong here.
+    expect(view.spiderFeedError).toBe('Pane service unavailable; run doctor');
   } finally { clock.mockRestore(); }
 });
 

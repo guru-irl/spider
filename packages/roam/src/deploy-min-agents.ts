@@ -631,6 +631,7 @@ export function agents(root: string, dir: string, alias: string, controller: str
       saved.push({ address, file, record, session: header.id, name: (raw as { name?: unknown }).name === 'steamer' ? 'steamer' : undefined });
       captures.push({ agent: saved[saved.length - 1], session: header.id, pid: p.pid, birth: p.startIdentity });
     }
+    if (!again) writeFileSync(join(dir, 'exited-agents.json'), JSON.stringify(gone.map(p => p.sessionId ?? `PID ${p.pid}`)), { mode: 0o600 });
     if (!again && !existsSync(roster)) writeFileSync(roster, JSON.stringify(await captureRegistrations(captures)), { mode: 0o600 });
     // Guru's Steamer rule: never stop the router while it is answering or owes
     // a reply. The reviewed probe exits 0 when idle; anything else means wait.
@@ -675,6 +676,9 @@ export function agents(root: string, dir: string, alias: string, controller: str
     const failures: RestartFailure[] = [], warnings: string[] = [];
     if (trial && !hub && !last) warnings.push('supervisor from installed release; launches not serialized');
     const note = (message: string) => warnings.push(message);
+    const exited = join(dir, 'exited-agents.json');
+    if (!last && existsSync(exited)) for (const session of JSON.parse(readFileSync(exited, 'utf8')) as string[])
+      note(`${session}: exited before the deploy stopped it; not restarted`);
     const failure = (session: string, error: unknown) => failures.push({ session, reason: error instanceof Error ? error.message : String(error) });
     const stem = last ? 'controller' : 'restart';
     let client: ReturnType<typeof createHcClient> | undefined;

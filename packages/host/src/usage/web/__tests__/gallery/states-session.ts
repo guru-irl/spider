@@ -1,7 +1,7 @@
-import type { FixtureStateCase } from "../__tests__/fixtures/redesign-contract.js";
-import type { SessionData } from "../dashboard-v4-contract.js";
+import type { FixtureStateCase } from "../../../__tests__/fixtures/redesign-contract.js";
+import type { SessionData } from "../../../dashboard-v4-contract.js";
 import { renderStateExamples } from "./state-examples.js";
-import { mountSession } from "./session.js";
+import { mountSession } from "../../session.js";
 export { mountSession as pageMount };
 export const page = "session";
 export function sessionStateCases(cases: readonly FixtureStateCase[]): readonly FixtureStateCase[] {

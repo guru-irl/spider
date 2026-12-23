@@ -1,9 +1,5 @@
 // Shared Spider UI. Glyphs come from the selected icon style; colours use pi theme tokens.
 
-import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
-import type { Component } from "./component";
-import { fitResultLines } from "./renderers/types";
-import { cardTitleIcon, icon, type IconStyle } from "./icons.js";
 export type { Component } from "./component";
 export { cachedLines } from "./component";
 export { paintedChildHeights, joinToolCards } from "./tool-card-join.js";
@@ -13,48 +9,6 @@ export { renderOpaquePill } from "./highlight.js";
 export { ICON_STYLES, ACTIVITY_FRAMES, BAND_GLYPHS, REPLY_FRAME, cardTitleIcon, icon, isIconStyle, type IconStyle, type IconRole } from "./icons.js";
 export { formatRunUsage, formatCompactionCount } from "./agents/usage";
 
-// Phase 0 kept a static ANSI token table; that is gone. Colour is NEVER hardcoded here —
-// all spider colouring flows through pi's live theme tokens via the ThemeAdapter (piTheme).
-// The only "token" left is the box-drawing rule char used by SectionRule (not a colour).
-const DEFAULT_TOKENS: Record<string, string> = {
-  rule: "─",
-};
-
-export const theme: { glyph: string; token(name: string): string } = {
-  glyph: icon("text", "spider"),
-  token(name: string): string {
-    return DEFAULT_TOKENS[name] ?? "";
-  },
-};
-
-function clamp(s: string, width: number): string {
-  return truncateToWidth(s, width, "…");
-}
-
-export function SectionRule(title?: string, iconStyle?: IconStyle, tool?: string): Component {
-  return {
-    render(width: number): string[] {
-      const glyph = tool === undefined ? icon(iconStyle, "spider") : cardTitleIcon(iconStyle, tool);
-      const label = title ? ` ${glyph} ${title} ` : ` ${glyph} `;
-      const fill = theme.token("rule");
-      const remaining = Math.max(0, width - visibleWidth(label));
-      return [clamp(label + fill.repeat(remaining), width)];
-    },
-  };
-}
-
-export function Panel(opts: { title?: string; body: string[]; expanded?: boolean; iconStyle?: IconStyle; tool?: string }): Component {
-  return {
-    render(width: number): string[] {
-      const out: string[] = [];
-      if (opts.title) out.push(...SectionRule(opts.title, opts.iconStyle, opts.tool).render(width));
-      if (opts.expanded) out.push(...fitResultLines(opts.body, width, true));
-      else for (const line of opts.body) out.push(clamp(line, width));
-      return out;
-    },
-  };
-}
-
 // ---- Phase 5: subagents footer + live grid ----
 export * from "./agents/types";
 export { AgentStore, projectRow, applyEvent } from "./agents/store";
@@ -62,8 +16,6 @@ export { diffLines, hasChanges } from "./agents/diff";
 export { AgentFooter, formatDuration, formatAgentLine, shortModel } from "./agents/footer";
 export { DockItems } from "./agents/dock-items";
 export { AgentsTable } from "./agents/agents-table";
-export { AgentList } from "./agents/agent-list";
-export { renderGridCell } from "./agents/grid-cell";
 export { MOON_CYCLE_MS, moonFrame } from "./components/spinner";
 export { renderProgressBar } from "./components/progress-bar";
 export { FULLSCREEN_READER_OVERLAY, ReaderPane, TabbedReader, type ReaderAnchor, type ReaderDocument, type ReaderEnvironment, type ReaderTab } from "./components/reader.js";

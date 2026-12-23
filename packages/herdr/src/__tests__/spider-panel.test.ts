@@ -5,7 +5,7 @@ import { mkdir, mkdtemp, writeFile, rm, symlink, stat } from 'node:fs/promises';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { join, resolve } from 'node:path';
-import { build } from 'vite';
+import { buildFeedReaderArtifact } from './feed-reader-artifact.js';
 import { checkSpiderPanel } from './panel-app-check.mjs';
 import { runPanelScene } from './acceptance/i.js';
 import type { SessionFeed, CoreId, TerminalId, TerminalAddress, SpaceId } from '../contracts.js';
@@ -28,23 +28,9 @@ function feed(id: string): SessionFeed {
 
 const scene = <T = string[]>(body: string) => runPanelScene<T>(body, feed('fixture'));
 
-let readerArtifact: Promise<string> | undefined;
-function buildReader(): Promise<string> {
-  return readerArtifact ??= (async () => {
-    const built = await build({ configFile: resolve('vite.herdr.config.mjs'), mode: 'feed-reader', logLevel: 'error',
-      build: { write: false, emptyOutDir: false } });
-    for (const output of Array.isArray(built) ? built : [built]) {
-      if (!('output' in output)) throw new Error('Feed reader build returned no output');
-      const entry = output.output.find(chunk => chunk.type === 'chunk' && chunk.isEntry);
-      if (entry?.type === 'chunk') return entry.code;
-    }
-    throw new Error('Feed reader build returned no entry');
-  })();
-}
-
 const nativeScene = async <T>(body: string): Promise<T> => scene<T>(`api.nativeReader=true;
   props.cliPath=path.join(path.dirname(m.identifier),'cli.mjs');props.nodePath=process.execPath;
-  await fs.writeFile(path.join(path.dirname(m.identifier),'feed-reader.mjs'),${JSON.stringify(await buildReader())});
+  await fs.writeFile(path.join(path.dirname(m.identifier),'feed-reader.mjs'),${JSON.stringify(await buildFeedReaderArtifact())});
   ${body}`);
 
 const fileScene = (setup: string) => nativeScene<{ids: string[]; errors: {message: string}[]}>(`props.feedRoot=path.join(path.dirname(m.identifier),'feeds');
@@ -121,9 +107,9 @@ describe('Spider panel', () => {
     expect(output.mono).toEqual(['none', 'CaskaydiaCove Nerd Font']);
   });
   test('close cancels the mod-owned clock timer as well as watch and commands', async () => {
-    const output = await scene(`const canceled=[];cx.timer.every=(n,f)=>{timers.push({n,f});return {cancel:()=>canceled.push(n)};};
+    const output = await scene(`Date.now=()=>10000;const canceled=[];cx.timer.every=(n,f)=>{timers.push({n,f});return {cancel:()=>canceled.push(n)};};
       initView(panel,cx);await tasks[0];await panel.close();console.log(JSON.stringify(canceled));`);
-    expect(output).toEqual([10000,5000,5000,2000,5000]);
+    expect(output).toEqual([2500,2500,2500,2000,2500]);
   });
   test('watch bursts coalesce into at most one reload per second without another timer', async () => {
     const output = await scene<{ reads: number[]; timers: number[]; deadlines: number[] }>(`let now=10000;Date.now=()=>now;let reads=0;const samples=[],release=[];let registered;
@@ -133,16 +119,17 @@ describe('Spider panel', () => {
       for(let i=0;i<3;i++){const ready=new Promise(resolve=>registered=resolve);release.shift()([]);await ready;}samples.push(reads);
       now+=1001;timers[0].f(cx);await drain();samples.push(reads);
       console.log(JSON.stringify({reads:samples,timers:timers.filter(t=>!t.cancelled).map(t=>t.n),deadlines:timers.filter(t=>t.cancelled).map(t=>t.n)}));`);
-    expect(output.reads).toEqual([2,2,3]); expect(output.timers).toEqual([2000]); expect(output.deadlines).toEqual([10000,5000,5000,5000]);
+    expect(output.reads).toEqual([2,2,3]); expect(output.timers).toEqual([2000]); expect(output.deadlines).toEqual([2500,2500,2500,2500]);
   });
   test('overlapping snapshot requests retain exactly one trailing reload and never overlap Node processes', async () => {
     const output = await scene<{ reads: number[]; maxActive: number }>(`let now=10000;Date.now=()=>now;let reads=0,active=0,maxActive=0,release;const samples=[];
       api.exec=async()=>{reads++;active++;maxActive=Math.max(maxActive,active);try{return {code:0,stdout:JSON.stringify({feeds:files,errors:[]}),stderr:''};}finally{active--;}};
       initView(panel,cx);await tasks[0];samples.push(reads);
-      api.exec=async()=>{reads++;active++;maxActive=Math.max(maxActive,active);await new Promise(resolve=>release=resolve);active--;return {code:0,stdout:JSON.stringify({feeds:files,errors:[]}),stderr:''};};
-      const loading=panel.reload(cx);await Promise.resolve();samples.push(reads);
-      const queued=Promise.all([panel.reload(cx),panel.reload(cx),panel.reload(cx)]);now+=1001;timers[0].f(cx);await Promise.resolve();samples.push(reads);
-      release();await loading;await queued;
+      let started;const reading=new Promise(resolve=>started=resolve);
+      api.exec=async()=>{reads++;active++;maxActive=Math.max(maxActive,active);await new Promise(resolve=>{release=resolve;started();});active--;return {code:0,stdout:JSON.stringify({feeds:files,errors:[]}),stderr:''};};
+      const loading=panel.reload(cx);await reading;samples.push(reads);
+      const overlaps=Promise.all([panel.reload(cx),panel.reload(cx),panel.reload(cx)]);now+=1001;timers[0].f(cx);await drain();samples.push(reads);
+      release();await Promise.all([loading,overlaps]);
       api.exec=async()=>{reads++;active++;maxActive=Math.max(maxActive,active);active--;return {code:0,stdout:JSON.stringify({feeds:files,errors:[]}),stderr:''};};
       timers[0].f(cx);await drain();samples.push(reads);now+=2000;timers[0].f(cx);await drain();samples.push(reads);
       console.log(JSON.stringify({reads:samples,maxActive}));`);
@@ -178,10 +165,10 @@ describe('Spider panel', () => {
     expect(output.commands).toEqual([{name:'pane.focus',args:{terminal:'viewer-t1'}}]);
   });
   test('a working session shows no status spinner in the panel (the sidebar shows status), with no extra refresh timers', async () => {
-    const output=await scene<{spinner: boolean; timers: number[]; deadlines: number[]}>(`const f=JSON.parse(files[0]);f.updatedAt=Date.now();f.status.effective='working';files[0]=JSON.stringify(f);initView(panel,cx);await tasks[0];
+    const output=await scene<{spinner: boolean; timers: number[]; deadlines: number[]}>(`Date.now=()=>10000;const f=JSON.parse(files[0]);f.updatedAt=Date.now();f.status.effective='working';files[0]=JSON.stringify(f);initView(panel,cx);await tasks[0];
       const spins=el=>Boolean(el?.styles?.spin||el?.styles?.frames)||(el?.items||[]).some(spins);
       console.log(JSON.stringify({spinner:spins(panel.render(cx)),timers:timers.filter(t=>!t.cancelled).map(t=>t.n),deadlines:timers.filter(t=>t.cancelled).map(t=>t.n)}));`);
-    expect(output.spinner).toBe(false);expect(output.timers).toEqual([2000]);expect(output.deadlines).toEqual([10000,5000,5000]);
+    expect(output.spinner).toBe(false);expect(output.timers).toEqual([2000]);expect(output.deadlines).toEqual([2500,2500,2500]);
   });
   test('missing feeds give the shell doctor command without running it in the panel', async () => {
     const output=await scene<{calls: string[][]; commands: unknown[]; hint: string[]; clickable: boolean}>(`files.splice(0);const calls=[];
@@ -252,10 +239,10 @@ describe('Spider panel', () => {
     expect(output.tabs).toEqual([false, false]); expect(output.text).not.toContain('Machines');
   });
   test('reloads after registering the feed-only watch so startup changes are not lost', async () => {
-    const output=await scene<{watched: string[]; text: string[]; timers: number[]; deadlines: number[]}>(`const watched=[]; api.watchFolder=async root=>{watched.push(root);const f=JSON.parse(files[0]);f.owner.name='Changed';files[0]=JSON.stringify(f);return new Promise(()=>{});};
+    const output=await scene<{watched: string[]; text: string[]; timers: number[]; deadlines: number[]}>(`Date.now=()=>10000;const watched=[]; api.watchFolder=async root=>{watched.push(root);const f=JSON.parse(files[0]);f.owner.name='Changed';files[0]=JSON.stringify(f);return new Promise(()=>{});};
       initView(panel,cx);await tasks[0];console.log(JSON.stringify({watched,text:texts(panel.render(cx)),timers:timers.filter(t=>!t.cancelled).map(t=>t.n),deadlines:timers.filter(t=>t.cancelled).map(t=>t.n)}));`);
     expect(output.watched).toEqual(['/fixture/feeds/sessions']); expect(output.text.join(' ')).toContain('Changed');
-    expect(output.timers).toEqual([2000]); expect(output.deadlines).toEqual([10000,5000,5000]);
+    expect(output.timers).toEqual([2000]); expect(output.deadlines).toEqual([2500,2500,2500]);
   });
   test('reads its layout props from herdr props(), the only place the real app supplies them', async () => {
     const output=await scene<{called: string[]; ids: string[]; text: string[]}>(`const called=[];api.exec=async (cmd,args)=>{called.push(cmd,args[2]);return {code:0,stdout:JSON.stringify({feeds:files,errors:[]}),stderr:''};};

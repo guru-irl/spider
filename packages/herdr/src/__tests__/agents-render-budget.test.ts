@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { readFileSync } from 'node:fs';
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, expect, it, onTestFinished, vi } from 'vitest';
 import * as children from '../../assets/agents/children.js';
 import * as grouping from '../../assets/agents/grouping.js';
 import * as connections from '../../assets/agents/connections.js';
@@ -58,7 +58,7 @@ function fixture(version: SpacesAVersion, count: number, finished: number, prese
     const owner = { sessionId, generation: 'gen', terminal: { coreId: 'core', terminalId: address, address, socket: 'socket', sessionNamespace: 'fixture' }, cwd: 'fixture', sessionFile: null, name: `Owner ${i}` };
     state.feeds.push({ version: 2, sessionId, generation: 'gen', revision: 1, updatedAt: now, owner, placement: null, lifecycle: 'live', status: { native: 'working', effective: 'working', message: null }, runs: { rows, total: rows.length, truncated: false }, ledger: { ready: true, active: 0, paused: 0, ended: 0, due: 0, review: 0, total: 0, staleReport: false, rows: [], truncated: false }, triggers: [], pace: { scope: 'shared', used: null, budget: null, projected: null, remaining: null, periodStart: null, periodEnd: null, updatedAt: null, unavailableReason: 'fixture' }, approvals: [], notifications: [], ipc: { address: 'ipc', capabilityFile: 'capability' }, errors: [] });
   }
-  const watches: { fire: () => void }[] = [], after: { callback: (cx: any) => unknown; cancelled: boolean }[] = [];
+  const after: { callback: (cx: any) => unknown; cancelled: boolean }[] = [];
   const timers: { ms: number; callback: (cx: any) => unknown }[] = [];
   const cx: any = {
     notify() { notifications++; }, stop_propagation() {},
@@ -116,11 +116,7 @@ function fixture(version: SpacesAVersion, count: number, finished: number, prese
       sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
     } },
     run: (...args: unknown[]) => { runCalls.push(args); }, openOverlay(spec: unknown) { const id = `overlay-${++overlaySequence}`; openPopups.set(id, spec); return id; }, closeOverlay(id: string) { openPopups.delete(id); }, nextCommand,
-    watchFolder: () => {
-      let fire!: () => void;
-      const promise = new Promise<void>(resolve => { fire = resolve; });
-      watches.push({ fire }); return Object.assign(promise, { cancel() {} });
-    },
+    watchFolder: () => new Promise(() => {}), readTextFile: async () => null,
     exec: async (...args: unknown[]) => { execCalls.push(args); return { code: 0, stdout: '{}' }; }, hc: async (args: string[]) => ({ code: 0, stdout: JSON.stringify(args[0] === 'server' ? { core: { id: 'core' } } : { machines: state.inventory }) }),
     localStorage: { getItem: (key: string) => storage.get(key) ?? null, setItem: (key: string, value: string) => { storageWrites.push([key, value]); storage.set(key, value); }, removeItem: (key: string) => storage.delete(key) },
   };
@@ -136,7 +132,8 @@ function fixture(version: SpacesAVersion, count: number, finished: number, prese
   const render = () => { rendering = true; try { return view.render(cx); } finally { rendering = false; } };
   const text = (node: any): string[] => typeof node === 'string' ? [node] : node && typeof node === 'object' ? (node.items ?? []).flatMap(text) : [];
   return {
-    state, config, view, cx, watches, timers, flush, step, render, text, storage, storageWrites, sharedState, execCalls, runCalls, openPopups,
+    state, config, view, cx, timers, flush, step, render, text,
+    pollFeeds() { timers.find(timer => timer.ms === 1000)!.callback(cx); }, storage, storageWrites, sharedState, execCalls, runCalls, openPopups,
     find: findRow,
     get feedReads() { return feedReads; },
     get sharedWrites() { return sharedWrites; },
@@ -705,7 +702,7 @@ it('requires one local claim on the native terminal across pane rows and live fe
   } finally { await h.view.close(); }
 });
 
-it.each(['old session label', 'no session file', 'reader failure', 'newer pane content'])('keeps confirmed idle content past the heartbeat deadline: %s', async scenario => {
+it.each(['old session label', 'no session file'])('keeps confirmed idle content past the pane content deadline: %s', async scenario => {
   const h = localInventory();
   const row = h.snapshot.rows[0];
   row.status = 'idle';
@@ -714,21 +711,31 @@ it.each(['old session label', 'no session file', 'reader failure', 'newer pane c
   try {
     await h.ready();
     const elapsed = feed.FEED_DISCONNECT_MS + 5000;
-    if (scenario === 'reader failure') h.state.throwFeed = true;
-    else if (scenario === 'newer pane content') h.state.feeds = [{ ...h.state.feeds[0], updatedAt: h.start - 1 }];
-    else h.state.feeds = [{ ...h.state.feeds[0], contentAt: h.start, updatedAt: h.start + elapsed }];
+    h.state.feeds = [{ ...h.state.feeds[0], contentAt: h.start, updatedAt: h.start + elapsed }];
     await h.refresh(elapsed);
     expect(h.parent()).toBe('idle');
     expect(h.children()).toMatchObject([{ runId: 'live0', status: 'working' }]);
-    if (scenario === 'reader failure') {
-      h.state.paneSnapshot = null;
-      await h.refresh(elapsed * 2);
-      expect(h.parent()).toBe('disconnected');
-      h.state.paneSnapshot = h.snapshot;
-      await h.refresh(elapsed * 3);
-      expect(h.parent()).toBe('idle');
-    }
+
   } finally { await h.view.close(); }
+});
+
+it.each(['reader failure', 'older feed'])('does not count workers from expired pane data with %s', async scenario => {
+  const h = localInventory();
+  onTestFinished(() => h.view.close());
+  await h.ready();
+  h.find(h.render(), 'fold-left-core/t0').events.on_click({}, h.cx);
+  const row = () => h.find(h.render(), 'ag-core/t0');
+  expect(h.text(row())).toContain('1');
+  // The pane service answers, but keeps returning the original row.
+  if (scenario === 'reader failure') h.state.throwFeed = true;
+  else h.state.feeds = [{ ...h.state.feeds[0], updatedAt: h.start - 1 }];
+  await h.refresh(feed.FEED_DISCONNECT_MS + 1000);
+  expect(h.text(row())).toContain('Disconnected');
+  expect(h.text(row())).not.toContain('1');
+  h.state.throwFeed = false;
+  h.state.feeds = [{ ...h.idle, updatedAt: h.start + 26_000 }];
+  await h.refresh(26_000);
+  expect(h.text(row())).not.toContain('Disconnected');
 });
 
 it.each(['missing', 'closed', 'wrong generation', 'expired', 'unrelated error', 'owner read error'])('checks the local heartbeat independently of other owners: %s', async scenario => {
@@ -740,9 +747,8 @@ it.each(['missing', 'closed', 'wrong generation', 'expired', 'unrelated error', 
     if (scenario === 'wrong generation') h.state.feeds = [{ ...h.idle, generation: 'other', owner: { ...h.idle.owner, generation: 'other' } }];
     if (scenario.endsWith('error')) h.state.errors = [{ source: scenario === 'owner read error' ? 's0' : 'other', message: 'Unavailable' }];
     await h.refresh(feed.FEED_DISCONNECT_MS + 1);
-    const status = scenario === 'owner read error' ? 'working' : 'disconnected';
-    expect(h.parent()).toBe(status);
-    expect(h.children()).toMatchObject([{ status, retained: false }]);
+    expect(h.parent()).toBe('disconnected');
+    expect(h.children()).toMatchObject([{ status: 'disconnected', retained: false }]);
     h.state.errors = [];
     h.state.feeds = [{ ...h.idle, updatedAt: h.start + 30000 }];
     await h.refresh(30000);
@@ -1135,7 +1141,7 @@ for (const version of ['0.1.21'] as const) {
       await h.ready();
       h.storage.set('spider.subagents.expanded', '["gone"]');
       reloaded = new h.view.constructor(); reloaded.init({}, h.cx);
-      reloaded.spiderFeeds = h.state.feeds; reloaded.spiderFeedsLoaded = true; reloaded.spiderFeedComplete = true;
+      reloaded.spiderFeeds = h.state.feeds; reloaded.spiderFeedComplete = true;
       reloaded.render(h.cx);
       expect(h.storage.get('spider.subagents.expanded')).toBe('["gone"]');
       await h.flush();
@@ -1913,7 +1919,7 @@ for (const version of ['0.1.21'] as const) {
       await h.ready(); const before = h.text(h.render()); await h.flush();
       const feed = h.state.feeds[0];
       h.state.feeds[0] = { ...feed, revision: 2, owner: { ...feed.owner, name: 'Updated owner' } };
-      h.view.spiderReloadAt = -Infinity; h.watches.at(-1)!.fire();
+      h.view.spiderReloadAt = -Infinity; h.pollFeeds();
       for (let i = 0; i < 10; i++) await Promise.resolve();
       await h.step();
       expect(h.text(h.render())).toEqual(before);
@@ -1979,7 +1985,7 @@ for (const version of ['0.1.21'] as const) {
       const first = h.state.feeds[0];
       h.state.feeds[0] = { ...first, stamp: 'changed-content', updatedAt: now,
         runs: { ...first.runs, rows: first.runs.rows.map((row: any, i: number) => i ? row : { ...row, name: 'Updated child' }) } };
-      h.watches.at(-1)!.fire(); await h.flush();
+      h.pollFeeds(); await h.flush();
       expect(h.text(h.render())).toContain('Updated child');
       expect(h.view.spiderModel.rows.get('t1')).toBe(unaffected);
       expect(h.notifications).toBe(before + 2);
@@ -1996,7 +2002,7 @@ for (const version of ['0.1.21'] as const) {
       now += 5000;
       h.state.feeds[0] = { ...h.state.feeds[0], revision: 2, updatedAt: now, lifecycle: 'closed', ipc: null };
       h.state.terminals[1].state = 'finished';
-      h.watches.at(-1)!.fire();
+      h.pollFeeds();
       for (let i = 0; i < 10; i++) await Promise.resolve();
       expect(h.view.spiderFeeds[0].lifecycle).toBe('closed');
       row.events.on_click({}, h.cx); await Promise.resolve();
@@ -2021,7 +2027,7 @@ for (const version of ['0.1.21'] as const) {
       expect(h.text(h.render())).toContain('Disconnected'); await h.flush();
       expect(h.notifications).toBe(before + 2);
       h.state.feeds[0] = { ...h.state.feeds[0], updatedAt: now };
-      h.watches.at(-1)!.fire(); await h.flush();
+      h.pollFeeds(); await h.flush();
       expect(h.text(h.render())).not.toContain('Disconnected');
       expect(h.notifications).toBe(before + 3);
     } finally { await h.view.close(); }
@@ -2070,7 +2076,7 @@ for (const version of ['0.1.21'] as const) {
       now += 5000;
       h.state.feeds[0] = { ...h.state.feeds[0], revision: 2, updatedAt: now,
         status: { ...h.state.feeds[0].status, effective: 'blocked' } };
-      h.watches.at(-1)!.fire(); await h.flush();
+      h.pollFeeds(); await h.flush();
       expect(h.view.spiderModel.parked[0].status).toBe('blocked');
       expect(h.notifications).toBe(before + 1);
     } finally { await h.view.close(); }
@@ -2084,27 +2090,27 @@ for (const version of ['0.1.21'] as const) {
     expect(h.notifications).toBe(before);
   });
 
-  it(`${version}: does not request renders for unchanged feed-watch bursts`, async () => {
+  it(`${version}: does not request renders on unchanged feed refreshes`, async () => {
     let now = 1000000; vi.spyOn(Date, 'now').mockImplementation(() => now);
     const h = fixture(version, 1, 2);
     try {
       await h.ready(); h.render(); await h.flush();
       const before = h.notifications;
-      for (let i = 0; i < 5; i++) { h.watches.at(-1)!.fire(); await h.flush(); }
+      for (let i = 0; i < 5; i++) { h.pollFeeds(); await h.flush(); }
       expect(h.notifications).toBe(before);
       const rows = h.view.spiderModel.rows.get('t0');
       now += 5000;
       h.state.feeds = [{ ...h.state.feeds[0], updatedAt: now }];
-      h.watches.at(-1)!.fire(); await h.flush();
+      h.pollFeeds(); await h.flush();
       expect(h.notifications).toBe(before);
       expect(h.view.spiderModel.rows.get('t0')).toBe(rows);
       now += 5000;
       h.state.feeds = [{ ...h.state.feeds[0], revision: 2, updatedAt: now, status: { ...h.state.feeds[0].status, message: 'not shown' } }];
-      h.watches.at(-1)!.fire(); await h.flush();
+      h.pollFeeds(); await h.flush();
       expect(h.notifications).toBe(before);
       now += 5000;
       h.state.feeds = [{ ...h.state.feeds[0], revision: 3, updatedAt: now, owner: { ...h.state.feeds[0].owner, name: 'Renamed' } }];
-      h.watches.at(-1)!.fire(); await h.flush();
+      h.pollFeeds(); await h.flush();
       expect(h.notifications).toBe(before + 1);
       expect(h.text(h.render())).toContain('Renamed');
     } finally { await h.view.close(); }

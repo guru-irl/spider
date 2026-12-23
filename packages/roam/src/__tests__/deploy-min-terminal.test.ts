@@ -82,7 +82,8 @@ async function fixture(options: { notPi?: boolean; changedSession?: boolean; cor
     return true;
   });
   return { root, socket, file, requests, kill, identity, terminal, probe, stopped,
-    stop: (again = false) => agents(root, root, 'fixture', '', 'fixture').stop(again) };
+    stop: (again = false) => agents(root, root, 'fixture', '', 'fixture').stop(again),
+    restart: () => agents(root, root, 'fixture', '', 'fixture').restart(false) };
 }
 
 it('stops only the recorded process and replays its saved session and arguments', async () => {
@@ -274,6 +275,9 @@ it('does not invent a restart for an unverified stale record without a current o
   await expect(f.stop()).resolves.toBeUndefined();
   expect(f.kill).not.toHaveBeenCalled();
   expect(JSON.parse(readFileSync(join(f.root, 'agents.json'), 'utf8'))).toEqual([]);
+  expect(JSON.parse(readFileSync(join(f.root, 'exited-agents.json'), 'utf8'))).toHaveLength(1);
+  await f.restart();
+  expect(JSON.parse(readFileSync(join(f.root, 'restart-warnings.json'), 'utf8'))).toEqual([expect.stringMatching(/exited before the deploy stopped it; not restarted/)]);
 });
 
 it('keeps an existing restart roster when an unverified process has gone away', async () => {

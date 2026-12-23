@@ -136,7 +136,7 @@ function renderPage(page: LedgerPage, index: number, width: number, height: numb
     keys = keys.filter(([key]) => key !== optional);
   }
   const hints = keyRows(keys, Math.max(1, width - 2), theme);
-  const footer = hints.slice(0, 2).map(line => truncateToWidth("  " + line, width, ""));
+  const footer = hints.map(line => truncateToWidth("  " + line, width, ""));
   const top = height >= 18 ? [""] : [];
   const heading = header(page, width, theme);
   const bodyHeight = Math.max(0, height - heading.length - top.length - footer.length);

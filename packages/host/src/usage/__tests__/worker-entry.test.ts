@@ -784,7 +784,7 @@ it("keeps the footer correction across billing periods and after a poll", async 
 });
 
 it("keeps footer calibration after the only account's reading becomes stale", async () => {
-  const c = command(), p = port(), store = openUsageLedger(c.roots.ledgerFile);
+  const c = command(), p = port(), follower = port(), store = openUsageLedger(c.roots.ledgerFile), writer = openDb(c.roots.ledgerFile);
   let clock = at;
   try {
     store.apply(dashboardBatch([dashboardCall("corrected", { ts: at - 1000, price: { status: "priced", aic: 1000,
@@ -794,12 +794,21 @@ it("keeps footer calibration after the only account's reading becomes stale", as
     await bootUsageWorker(p as unknown as MessagePort, c, { now: () => clock, discover: async () => ({ sources: [], runs: [], errors: [] }) });
     const first = await snapshotWhen(p, value => value.responseMetadataBackfill === "complete");
     expect(first.calibration?.factor).toBe(0.5);
+    await bootUsageWorker(follower as unknown as MessagePort, { ...c, owner: `${process.pid}:stale-follower` }, { now: () => clock });
+    const initialFollower = await snapshotWhen(follower, value => value.ingestRole === "follower");
+    expect(initialFollower.calibration?.factor).toBe(0.5);
     clock += 3 * 60 * 60 * 1000;
+    writer.prepare("UPDATE leases SET expires_at=? WHERE name='ingest'").run(clock + 120000);
+    follower.emit("message", { type: "refresh" });
+    const staleFollower = await snapshotWhen(follower, value => value !== initialFollower);
+    expect(staleFollower.ingestRole).toBe("follower");
+    expect(staleFollower.calibration?.factor).toBe(0.5);
+    expect(staleFollower.counter.latest).toBeNull();
     p.emit("message", { type: "refresh" });
     const stale = await snapshotWhen(p, value => value !== first);
     expect(stale.calibration?.factor).toBe(0.5);
     expect(stale.counter.latest).toBeNull();
-  } finally { store.close(); }
+  } finally { writer.close(); store.close(); }
 });
 
 it("a follower fences the prior publication even when the next login reports identical numbers", async () => {

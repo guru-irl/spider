@@ -25,10 +25,12 @@ export function terminalBinding(db: Db, now: number): TerminalBinding {
   const attempt = version >= 8 ? db.prepare(`SELECT state,sampled_at AS ts,login,reset_date AS resetDate,
     credits_used AS credits FROM main.poll_attempts WHERE source_sequence IS NOT NULL AND state='ok' ORDER BY source_sequence DESC LIMIT 1`)
     .get() as { state: string; ts: number; login: string | null; resetDate: string | null; credits: number } | undefined : undefined;
+  // Price evidence does not change just because time passes. Include the last
+  // attempt so a changed poll still fences the previous worker publication.
+  const revision = createHash("sha256").update(JSON.stringify([price, row, attempt])).digest("hex");
   const unavailable = (localOnly: boolean): TerminalBinding => {
     const kind = localOnly ? "local" : "unavailable";
     const key = JSON.stringify([kind, price]);
-    const revision = createHash("sha256").update(JSON.stringify([key, row])).digest("hex");
     return { kind, key, revision, budgetBound: false, price };
   };
   if (!row) return unavailable(!attempt && !peer);
@@ -48,7 +50,6 @@ export function terminalBinding(db: Db, now: number): TerminalBinding {
     if (row.accountLogin?.trim()) return unavailable(false);
     latest.accountLogin = undefined;
     const key = JSON.stringify(["unattributed", row.resetDate, price]);
-    const revision = createHash("sha256").update(JSON.stringify([key, row])).digest("hex");
     return { kind: "unattributed", latest, key, revision, budgetBound: false, hasAttempts: !!attempt, price };
   }
   if (row.ts < period.start || now >= period.end) return unavailable(false);
@@ -58,7 +59,6 @@ export function terminalBinding(db: Db, now: number): TerminalBinding {
   // identical timestamp and balance) makes the configured budget ambiguous.
   const budgetBound = price.single && price.login === series.account;
   const key = JSON.stringify([series.account, series.resetEnd, budgetBound, price]);
-  const revision = createHash("sha256").update(JSON.stringify([key, row])).digest("hex");
   return { kind: "active", latest, key, revision, budgetBound, hasAttempts: !!attempt, price };
 }
 

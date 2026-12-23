@@ -429,6 +429,10 @@ test("opt-in TCP broker requires endpoint state for health and registration", { 
   }
 });
 
+function registration(name: string) {
+  return { name, cwd: repoDir, model: "test-model", pid: process.pid, startedAt: Date.now(), lastActivity: Date.now() };
+}
+
 async function setupClients() {
   const broker = startTestBroker(process.execPath, [brokerEntry], {
     cwd: repoDir,
@@ -441,22 +445,8 @@ async function setupClients() {
     const planner = new IntercomClient();
     const orchestrator = new IntercomClient();
 
-    await planner.connect({
-      name: "planner",
-      cwd: repoDir,
-      model: "test-model",
-      pid: process.pid,
-      startedAt: Date.now(),
-      lastActivity: Date.now(),
-    });
-    await orchestrator.connect({
-      name: "orchestrator",
-      cwd: repoDir,
-      model: "test-model",
-      pid: process.pid,
-      startedAt: Date.now(),
-      lastActivity: Date.now(),
-    });
+    await planner.connect(registration("planner"));
+    await orchestrator.connect(registration("orchestrator"));
 
     return {
       planner,
@@ -477,14 +467,7 @@ async function setupClients() {
 }
 
 async function connectClientWithScope(client: InstanceType<typeof IntercomClient>, scopeId: string | undefined, sessionId: string, name: string): Promise<void> {
-  await withIntercomScope(scopeId, () => client.connect({
-    name,
-    cwd: repoDir,
-    model: "test-model",
-    pid: process.pid,
-    startedAt: Date.now(),
-    lastActivity: Date.now(),
-  }, sessionId));
+  await withIntercomScope(scopeId, () => client.connect(registration(name), sessionId));
 }
 
 function waitForReply(client: InstanceType<typeof IntercomClient>, replyTo: string, timeoutMs = 5000): Promise<{ from: SessionInfo; message: Message; }> {
@@ -574,26 +557,6 @@ async function waitForSessionModel(client: InstanceType<typeof IntercomClient>, 
   throw new Error(`Timed out waiting for ${name} model ${model}; saw ${JSON.stringify(sessions.map((session) => ({ name: session.name, model: session.model })))}`);
 }
 
-async function withConfirmSendEnabled<T>(fn: () => T | Promise<T>): Promise<T> {
-  const { getIntercomDirPath } = await import("./broker/paths.js");
-  const { getConfigPath } = await import("./config.js");
-  const { mkdirSync, writeFileSync, existsSync, rmSync: removeSync } = await import("node:fs");
-  const intercomDir = getIntercomDirPath();
-  mkdirSync(intercomDir, { recursive: true });
-  const configPath = getConfigPath(intercomDir);
-  const existed = existsSync(configPath);
-  writeFileSync(configPath, JSON.stringify({ confirmSend: true }), "utf-8");
-  try {
-    return await fn();
-  } finally {
-    if (existed) {
-      writeFileSync(configPath, JSON.stringify({ confirmSend: false }), "utf-8");
-    } else {
-      removeSync(configPath, { force: true });
-    }
-  }
-}
-
 async function withAskTimeoutMs<T>(timeoutMs: number, fn: () => T | Promise<T>): Promise<T> {
   const previous = process.env.PI_INTERCOM_ASK_TIMEOUT_MS;
   process.env.PI_INTERCOM_ASK_TIMEOUT_MS = String(timeoutMs);
@@ -634,28 +597,14 @@ test("broker accepts caller supplied stable IDs across reconnect", { concurrency
   const worker = new IntercomClient();
 
   try {
-    await worker.connect({
-      name: "stable-worker",
-      cwd: repoDir,
-      model: "test-model",
-      pid: process.pid,
-      startedAt: Date.now(),
-      lastActivity: Date.now(),
-    }, "stable-session-id");
+    await worker.connect(registration("stable-worker"), "stable-session-id");
     assert.equal(worker.sessionId, "stable-session-id");
     await waitForSessionId(planner, "stable-session-id");
     await worker.disconnect();
     await waitForNoSessionId(planner, "stable-session-id");
 
     const reconnected = new IntercomClient();
-    await reconnected.connect({
-      name: "stable-worker",
-      cwd: repoDir,
-      model: "test-model",
-      pid: process.pid,
-      startedAt: Date.now(),
-      lastActivity: Date.now(),
-    }, "stable-session-id");
+    await reconnected.connect(registration("stable-worker"), "stable-session-id");
     assert.equal(reconnected.sessionId, "stable-session-id");
     await waitForSessionId(planner, "stable-session-id");
     await reconnected.disconnect();
@@ -763,14 +712,7 @@ test("broker rotates endpoint epochs and replays same message ids without duplic
     await new Promise((resolve) => setTimeout(resolve, 50));
     assert.equal(received.filter((message) => message.id === messageId).length, 1);
 
-    await replacement.connect({
-      name: "orchestrator-replacement",
-      cwd: repoDir,
-      model: "test-model",
-      pid: process.pid,
-      startedAt: Date.now(),
-      lastActivity: Date.now(),
-    }, orchestrator.sessionId!);
+    await replacement.connect(registration("orchestrator-replacement"), orchestrator.sessionId!);
     const replacedEndpoint = await waitForSessionId(planner, orchestrator.sessionId!);
     assert.notEqual(replacedEndpoint.endpointEpoch, firstEndpoint.endpointEpoch);
   } finally {
@@ -787,8 +729,8 @@ test("delivery records keep colon-containing sender and message IDs distinct", {
   orchestrator.on("message", (_from: SessionInfo, message: Message) => received.push(message));
 
   try {
-    await first.connect({ name: "record-key-first", cwd: repoDir, model: "test-model", pid: process.pid, startedAt: Date.now(), lastActivity: Date.now() }, "a:b");
-    await second.connect({ name: "record-key-second", cwd: repoDir, model: "test-model", pid: process.pid, startedAt: Date.now(), lastActivity: Date.now() }, "a");
+    await first.connect(registration("record-key-first"), "a:b");
+    await second.connect(registration("record-key-second"), "a");
 
     assert.equal((await first.send(orchestrator.sessionId!, { messageId: "c", text: "same fingerprint" })).delivered, true);
     assert.equal((await second.send(orchestrator.sessionId!, { messageId: "b:c", text: "same fingerprint" })).delivered, true);
@@ -813,14 +755,7 @@ test("client re-resolves a rebound exact target once with the same message id", 
       const sessions = await listSessions();
       listCalls += 1;
       if (listCalls === 1) {
-        await replacement.connect({
-          name: "orchestrator-replacement",
-          cwd: repoDir,
-          model: "test-model",
-          pid: process.pid,
-          startedAt: Date.now(),
-          lastActivity: Date.now(),
-        }, orchestrator.sessionId!);
+        await replacement.connect(registration("orchestrator-replacement"), orchestrator.sessionId!);
       }
       return sessions;
     };
@@ -880,14 +815,7 @@ test("broker rejects changed message content after a rebound exact-target failur
   try {
     const targetId = orchestrator.sessionId!;
     const oldTarget = await waitForSessionId(planner, targetId);
-    await replacement.connect({
-      name: "rebound-reuse-replacement",
-      cwd: repoDir,
-      model: "test-model",
-      pid: process.pid,
-      startedAt: Date.now(),
-      lastActivity: Date.now(),
-    }, targetId);
+    await replacement.connect(registration("rebound-reuse-replacement"), targetId);
     const receiveDelivery = () => new Promise<Record<string, unknown>>((resolve, reject) => {
       const reader = createMessageReader((received) => {
         if (typeof received === "object" && received !== null && "type" in received && (received.type === "delivered" || received.type === "delivery_failed")) {
@@ -923,15 +851,7 @@ test("broker propagates a session's tmux pane id into the roster", { concurrency
   const worker = new IntercomClient();
 
   try {
-    await worker.connect({
-      name: "tmux-worker",
-      cwd: repoDir,
-      model: "test-model",
-      pid: process.pid,
-      startedAt: Date.now(),
-      lastActivity: Date.now(),
-      tmuxPane: "%212",
-    });
+    await worker.connect({ ...registration("tmux-worker"), tmuxPane: "%212" });
     const session = await waitForSessionByName(planner, "tmux-worker");
     assert.equal(session.tmuxPane, "%212");
   } finally {
@@ -945,14 +865,7 @@ test("broker omits tmux pane id for sessions outside tmux", { concurrency: false
   const worker = new IntercomClient();
 
   try {
-    await worker.connect({
-      name: "paneless-worker",
-      cwd: repoDir,
-      model: "test-model",
-      pid: process.pid,
-      startedAt: Date.now(),
-      lastActivity: Date.now(),
-    });
+    await worker.connect(registration("paneless-worker"));
     const session = await waitForSessionByName(planner, "paneless-worker");
     assert.equal(session.tmuxPane, undefined);
   } finally {
@@ -1064,14 +977,7 @@ test("broker idle raw connections cannot block legitimate registration", { concu
       ]);
     }
 
-    await legitimate.connect({
-      name: "legitimate-after-idle-flood",
-      cwd: repoDir,
-      model: "test-model",
-      pid: process.pid,
-      startedAt: Date.now(),
-      lastActivity: Date.now(),
-    });
+    await legitimate.connect(registration("legitimate-after-idle-flood"));
     assert.equal(legitimate.isConnected(), true);
   } finally {
     for (const socket of sockets) {
@@ -1096,14 +1002,7 @@ test("broker times out sockets that unregister and go idle", { concurrency: fals
     }
     await new Promise((resolve) => setTimeout(resolve, 1200));
 
-    await legitimate.connect({
-      name: "legitimate-after-unregister-idle-flood",
-      cwd: repoDir,
-      model: "test-model",
-      pid: process.pid,
-      startedAt: Date.now(),
-      lastActivity: Date.now(),
-    });
+    await legitimate.connect(registration("legitimate-after-unregister-idle-flood"));
     assert.equal(legitimate.isConnected(), true);
   } finally {
     for (const raw of raws) {
@@ -1152,14 +1051,7 @@ test("broker coalesces no-op presence floods", { concurrency: false }, async () 
   });
 
   try {
-    await worker.connect({
-      name: "presence-worker",
-      cwd: repoDir,
-      model: "test-model",
-      pid: process.pid,
-      startedAt: Date.now(),
-      lastActivity: Date.now(),
-    });
+    await worker.connect(registration("presence-worker"));
     worker.updatePresence({ status: "idle" });
     for (let i = 0; i < 20; i += 1) {
       worker.updatePresence({ status: "idle" });
@@ -1178,14 +1070,7 @@ test("old stable-ID socket cannot mutate the replacement session", { concurrency
   const replacement = new IntercomClient();
 
   try {
-    await replacement.connect({
-      name: "replaceable-worker-new",
-      cwd: repoDir,
-      model: "test-model",
-      pid: process.pid,
-      startedAt: Date.now(),
-      lastActivity: Date.now(),
-    }, "replaceable-session-id");
+    await replacement.connect(registration("replaceable-worker-new"), "replaceable-session-id");
 
     first.writeMessage(first.socket, { type: "presence", name: "stale-name" });
     first.writeMessage(first.socket, { type: "unregister" });
@@ -1218,14 +1103,7 @@ test("stable-ID replacement preserves old ask edges and ignores stale cancels", 
     });
     await new Promise((resolve) => setTimeout(resolve, 50));
 
-    await replacement.connect({
-      name: "replaceable-asker-new",
-      cwd: repoDir,
-      model: "test-model",
-      pid: process.pid,
-      startedAt: Date.now(),
-      lastActivity: Date.now(),
-    }, "replaceable-asker-id");
+    await replacement.connect(registration("replaceable-asker-new"), "replaceable-asker-id");
 
     const oldReply = once(replacement, "message") as Promise<[SessionInfo, Message]>;
     assert.equal((await orchestrator.send("replaceable-asker-id", {
@@ -1275,9 +1153,9 @@ test("broker resolves unique short IDs and rejects ambiguous prefixes", { concur
   const evilPrefix = new IntercomClient();
 
   try {
-    await first.connect({ name: "short-id-one", cwd: repoDir, model: "test-model", pid: process.pid, startedAt: Date.now(), lastActivity: Date.now() }, "abcdef12-session");
-    await second.connect({ name: "short-id-two", cwd: repoDir, model: "test-model", pid: process.pid, startedAt: Date.now(), lastActivity: Date.now() }, "abcdef99-session");
-    await evilPrefix.connect({ name: "evil-prefix", cwd: repoDir, model: "test-model", pid: process.pid, startedAt: Date.now(), lastActivity: Date.now() }, "orchestrator-evil");
+    await first.connect(registration("short-id-one"), "abcdef12-session");
+    await second.connect(registration("short-id-two"), "abcdef99-session");
+    await evilPrefix.connect(registration("evil-prefix"), "orchestrator-evil");
 
     const received = once(first, "message") as Promise<[SessionInfo, Message]>;
     const unique = await planner.send("abcdef12", { text: "prefix works" });
@@ -1309,7 +1187,7 @@ test("intercom tool prefers exact names over ID prefixes", { concurrency: false 
   const harness = createExtensionHarness("exact-name-worker");
 
   try {
-    await evilPrefix.connect({ name: "evil-prefix", cwd: repoDir, model: "test-model", pid: process.pid, startedAt: Date.now(), lastActivity: Date.now() }, "orchestrator-evil");
+    await evilPrefix.connect(registration("evil-prefix"), "orchestrator-evil");
     piIntercomExtension(harness.pi as never);
     await harness.emitLifecycle("session_start");
 
@@ -1327,6 +1205,12 @@ test("intercom tool prefers exact names over ID prefixes", { concurrency: false 
     const received = await exactNameReceived;
     assert.notEqual(received, null);
     assert.equal(received![1].content.text, "exact name wins");
+    assert.partialDeepStrictEqual(result.details, {
+      delivered: true,
+      messageId: received![1].id,
+      delivery: "socket_delivered",
+      target: { machine: null, name: "orchestrator", id: orchestrator.sessionId },
+    });
     await harness.emitLifecycle("session_shutdown");
   } finally {
     await evilPrefix.disconnect().catch(() => undefined);
@@ -1509,8 +1393,8 @@ test("intercom tool shows unique ID prefixes when names collide", { concurrency:
   const harness = createExtensionHarness("collision-sender");
 
   try {
-    await twinA.connect({ name: "twin", cwd: repoDir, model: "test-model", pid: process.pid, startedAt: Date.now(), lastActivity: Date.now() }, "019fc92c-066f-755e-95d8-50ebb030d40d");
-    await twinB.connect({ name: "twin", cwd: `${repoDir}/other`, model: "test-model", pid: process.pid, startedAt: Date.now(), lastActivity: Date.now() }, "019fc92c-b5f7-7536-b715-e41a4a6e9eb5");
+    await twinA.connect(registration("twin"), "019fc92c-066f-755e-95d8-50ebb030d40d");
+    await twinB.connect({ ...registration("twin"), cwd: `${repoDir}/other` }, "019fc92c-b5f7-7536-b715-e41a4a6e9eb5");
     piIntercomExtension(harness.pi as never);
     await harness.emitLifecycle("session_start");
 
@@ -2518,14 +2402,7 @@ test("child supervisor tool uses stable supervisor ID when names are duplicated"
   const duplicate = new IntercomClient();
 
   try {
-    await duplicate.connect({
-      name: "orchestrator",
-      cwd: repoDir,
-      model: "test-model",
-      pid: process.pid,
-      startedAt: Date.now(),
-      lastActivity: Date.now(),
-    }, "duplicate-orchestrator-id");
+    await duplicate.connect(registration("orchestrator"), "duplicate-orchestrator-id");
 
     await withChildOrchestratorEnv({
       orchestratorTarget: "orchestrator",
@@ -3238,14 +3115,7 @@ test("broker queues replies to recently disconnected named senders", { concurren
     });
     assert.equal(reply.delivered, true);
 
-    await replacement.connect({
-      name: "planner",
-      cwd: repoDir,
-      model: "test-model",
-      pid: process.pid,
-      startedAt: Date.now(),
-      lastActivity: Date.now(),
-    });
+    await replacement.connect(registration("planner"));
     const [from, message] = await queuedReply;
     assert.equal(from.id, orchestrator.sessionId);
     assert.equal(message.id, "queued-reply-to-ephemeral");
@@ -3286,14 +3156,7 @@ test("broker never remaps a disconnected mailbox back to the sending session", {
   try {
     const disconnectedId = planner.sessionId!;
     await planner.disconnect();
-    await sender.connect({
-      name: "planner",
-      cwd: repoDir,
-      model: "test-model",
-      pid: process.pid,
-      startedAt: Date.now(),
-      lastActivity: Date.now(),
-    });
+    await sender.connect(registration("planner"));
     const senderId = sender.sessionId!;
 
     const selfDeliveries: Message[] = [];
@@ -3307,26 +3170,12 @@ test("broker never remaps a disconnected mailbox back to the sending session", {
     assert.deepEqual(selfDeliveries, []);
 
     await sender.disconnect();
-    await sender.connect({
-      name: "planner",
-      cwd: repoDir,
-      model: "test-model",
-      pid: process.pid,
-      startedAt: Date.now(),
-      lastActivity: Date.now(),
-    }, senderId);
+    await sender.connect(registration("planner"), senderId);
     await new Promise((resolve) => setTimeout(resolve, 50));
     assert.deepEqual(selfDeliveries, []);
 
     const queuedMessage = once(replacement, "message") as Promise<[SessionInfo, Message]>;
-    await replacement.connect({
-      name: "planner",
-      cwd: repoDir,
-      model: "test-model",
-      pid: process.pid,
-      startedAt: Date.now(),
-      lastActivity: Date.now(),
-    }, disconnectedId);
+    await replacement.connect(registration("planner"), disconnectedId);
     const [, message] = await queuedMessage;
     assert.equal(message.id, "no-self-mailbox-remap");
   } finally {
@@ -3345,28 +3194,12 @@ test("broker does not treat runtime fallback aliases as reconnect identities", {
   const originalId = "runtime-fallback-original";
 
   try {
-    await original.connect({
-      name: fallbackAlias,
-      runtimeFallbackAlias: true,
-      cwd: repoDir,
-      model: "test-model",
-      pid: process.pid,
-      startedAt: Date.now(),
-      lastActivity: Date.now(),
-    }, originalId);
+    await original.connect({ ...registration(fallbackAlias), runtimeFallbackAlias: true }, originalId);
     await original.disconnect();
 
     const unrelatedDeliveries: Message[] = [];
     unrelated.on("message", (_from: SessionInfo, message: Message) => unrelatedDeliveries.push(message));
-    await unrelated.connect({
-      name: fallbackAlias,
-      runtimeFallbackAlias: true,
-      cwd: repoDir,
-      model: "test-model",
-      pid: process.pid,
-      startedAt: Date.now(),
-      lastActivity: Date.now(),
-    });
+    await unrelated.connect({ ...registration(fallbackAlias), runtimeFallbackAlias: true });
 
     assert.equal((await orchestrator.send(originalId, {
       messageId: "fallback-alias-mail",
@@ -3376,15 +3209,7 @@ test("broker does not treat runtime fallback aliases as reconnect identities", {
     assert.deepEqual(unrelatedDeliveries, []);
 
     const queuedMessage = once(replacement, "message") as Promise<[SessionInfo, Message]>;
-    await replacement.connect({
-      name: fallbackAlias,
-      runtimeFallbackAlias: true,
-      cwd: repoDir,
-      model: "test-model",
-      pid: process.pid,
-      startedAt: Date.now(),
-      lastActivity: Date.now(),
-    }, originalId);
+    await replacement.connect({ ...registration(fallbackAlias), runtimeFallbackAlias: true }, originalId);
     const [, message] = await queuedMessage;
     assert.equal(message.id, "fallback-alias-mail");
   } finally {
@@ -3404,28 +3229,12 @@ test("broker does not deliver explicit mailbox mail to a matching fallback alias
   const originalId = "explicit-mailbox-original";
 
   try {
-    await original.connect({
-      name: sharedName,
-      runtimeFallbackAlias: false,
-      cwd: repoDir,
-      model: "test-model",
-      pid: process.pid,
-      startedAt: Date.now(),
-      lastActivity: Date.now(),
-    }, originalId);
+    await original.connect({ ...registration(sharedName), runtimeFallbackAlias: false }, originalId);
     await original.disconnect();
 
     const fallbackDeliveries: Message[] = [];
     fallback.on("message", (_from: SessionInfo, message: Message) => fallbackDeliveries.push(message));
-    await fallback.connect({
-      name: sharedName,
-      runtimeFallbackAlias: true,
-      cwd: repoDir,
-      model: "test-model",
-      pid: process.pid,
-      startedAt: Date.now(),
-      lastActivity: Date.now(),
-    });
+    await fallback.connect({ ...registration(sharedName), runtimeFallbackAlias: true });
 
     assert.equal((await orchestrator.send(originalId, {
       messageId: "explicit-mailbox-not-fallback",
@@ -3435,15 +3244,7 @@ test("broker does not deliver explicit mailbox mail to a matching fallback alias
     assert.deepEqual(fallbackDeliveries, []);
 
     const queuedMessage = once(replacement, "message") as Promise<[SessionInfo, Message]>;
-    await replacement.connect({
-      name: sharedName,
-      runtimeFallbackAlias: false,
-      cwd: repoDir,
-      model: "test-model",
-      pid: process.pid,
-      startedAt: Date.now(),
-      lastActivity: Date.now(),
-    }, originalId);
+    await replacement.connect({ ...registration(sharedName), runtimeFallbackAlias: false }, originalId);
     const [, message] = await queuedMessage;
     assert.equal(message.id, "explicit-mailbox-not-fallback");
   } finally {
@@ -3462,27 +3263,11 @@ test("broker preserves mailbox reconnects for explicit subagent-chat names", { c
   const originalId = "explicit-subagent-chat-original";
 
   try {
-    await original.connect({
-      name: explicitName,
-      runtimeFallbackAlias: false,
-      cwd: repoDir,
-      model: "test-model",
-      pid: process.pid,
-      startedAt: Date.now(),
-      lastActivity: Date.now(),
-    }, originalId);
+    await original.connect({ ...registration(explicitName), runtimeFallbackAlias: false }, originalId);
     await original.disconnect();
 
     const delivered = once(replacement, "message") as Promise<[SessionInfo, Message]>;
-    await replacement.connect({
-      name: explicitName,
-      runtimeFallbackAlias: false,
-      cwd: repoDir,
-      model: "test-model",
-      pid: process.pid,
-      startedAt: Date.now(),
-      lastActivity: Date.now(),
-    });
+    await replacement.connect({ ...registration(explicitName), runtimeFallbackAlias: false });
     assert.equal((await orchestrator.send(originalId, {
       messageId: "explicit-subagent-chat-mail",
       text: "Explicit names keep mailbox reconnect semantics.",
@@ -3507,14 +3292,7 @@ test("broker delivers old-id replies to an already reconnected same-name sender"
     await receivedAsk;
     await planner.disconnect();
 
-    await replacement.connect({
-      name: "planner",
-      cwd: repoDir,
-      model: "test-model",
-      pid: process.pid,
-      startedAt: Date.now(),
-      lastActivity: Date.now(),
-    });
+    await replacement.connect(registration("planner"));
     const deliveredReply = once(replacement, "message") as Promise<[SessionInfo, Message]>;
     const reply = await orchestrator.send(originalPlannerId, {
       messageId: "reply-after-cli-reconnect",
@@ -3551,14 +3329,7 @@ test("broker keeps queued mail away from a same-name session in another cwd", { 
 
     const received: Message[] = [];
     otherProject.on("message", (_from: SessionInfo, message: Message) => received.push(message));
-    await otherProject.connect({
-      name: "planner",
-      cwd: path.join(repoDir, "other-project"),
-      model: "test-model",
-      pid: process.pid,
-      startedAt: Date.now(),
-      lastActivity: Date.now(),
-    });
+    await otherProject.connect({ ...registration("planner"), cwd: path.join(repoDir, "other-project") });
     await new Promise((resolve) => setTimeout(resolve, 200));
 
     assert.deepEqual(received, []);
@@ -3586,17 +3357,7 @@ test("broker delivers queued mail to a relaunch reporting the same cwd different
     })).delivered, true);
 
     const queuedReply = once(replacement, "message") as Promise<[SessionInfo, Message]>;
-    await replacement.connect({
-      name: "planner",
-      // Same directory as setupClients(), spelled with a ".." segment and a
-      // trailing separator. Built by concatenation because path.join would
-      // collapse the ".." before the broker ever sees it.
-      cwd: `${repoDir}${path.sep}ui${path.sep}..${path.sep}`,
-      model: "test-model",
-      pid: process.pid,
-      startedAt: Date.now(),
-      lastActivity: Date.now(),
-    });
+    await replacement.connect({ ...registration("planner"), cwd: `${repoDir}${path.sep}ui${path.sep}..${path.sep}` });
 
     const [, message] = await queuedReply;
     assert.equal(message.id, "cwd-variant-answer");
@@ -3620,14 +3381,7 @@ test("broker does not reroute an id-addressed message to a same-name session in 
 
     const received: Message[] = [];
     otherProject.on("message", (_from: SessionInfo, message: Message) => received.push(message));
-    await otherProject.connect({
-      name: "planner",
-      cwd: path.join(repoDir, "other-project"),
-      model: "test-model",
-      pid: process.pid,
-      startedAt: Date.now(),
-      lastActivity: Date.now(),
-    });
+    await otherProject.connect({ ...registration("planner"), cwd: path.join(repoDir, "other-project") });
 
     assert.equal((await orchestrator.send(originalPlannerId, {
       messageId: "cross-cwd-live-answer",
@@ -3669,14 +3423,7 @@ test("intercom reply queues mail for a disconnected named sender", { concurrency
     assert.match(pending.content[0]?.text ?? "", /No unresolved inbound asks/);
 
     const queuedReply = once(replacement, "message") as Promise<[SessionInfo, Message]>;
-    await replacement.connect({
-      name: "planner",
-      cwd: repoDir,
-      model: "test-model",
-      pid: process.pid,
-      startedAt: Date.now(),
-      lastActivity: Date.now(),
-    });
+    await replacement.connect(registration("planner"));
     const [, message] = await queuedReply;
     assert.equal(message.replyTo, "stale-reply-ask");
     assert.equal(message.content.text, "No sender remains.");
@@ -3825,6 +3572,11 @@ test("presence carries context usage to peers, and an explicit null clears a sta
     assert.equal(p?.contextTokens, undefined);
     // contextWindow (the denominator, not nulled here) is retained.
     assert.equal(p?.contextWindow, 200000);
+    planner.updatePresence({ contextWindow: null });
+    await planner.send(orchestrator.sessionId!, { text: "flush" });
+    sessions = await orchestrator.listSessions();
+    p = sessions.find(s => s.id === planner.sessionId);
+    assert.equal(p?.contextWindow, undefined);
   } finally {
     await cleanup();
   }
@@ -3908,7 +3660,7 @@ test("an intentional unrelated public notification during a sole pending ask is 
 });
 
 test("confirmSend still gates an inferred reply; cancellation preserves the pending ask", { concurrency: false }, async () => {
-  await withConfirmSendEnabled(async () => {
+  await withIntercomConfig({ confirmSend: true }, async () => {
     const { planner, orchestrator, cleanup } = await setupClients();
     const { default: piIntercomExtension } = await import("./local.js");
     const confirmCalls: Array<[string, string]> = [];
@@ -4171,7 +3923,7 @@ test("send falls back to an exact stored ID or name for a disconnected asker but
     assert.match(exactResult.content[0]?.text ?? "", /inferred from pending ask/);
     assert.equal(exactResult.details?.replyTo, askId);
 
-    await replacement.connect({ name: "planner", cwd: repoDir, model: "test-model", pid: process.pid, startedAt: Date.now(), lastActivity: Date.now() });
+    await replacement.connect(registration("planner"));
     const queuedMessage = await queuedReply;
     assert.equal(queuedMessage.message.replyTo, askId);
 
@@ -4201,7 +3953,7 @@ test("failed delivery from an inferred reply preserves the pending ask", { concu
     await new Promise((resolve) => setTimeout(resolve, 50));
     await planner.disconnect();
 
-    await impostor.connect({ name: "planner", cwd: repoDir, model: "test-model", pid: process.pid, startedAt: Date.now(), lastActivity: Date.now() });
+    await impostor.connect(registration("planner"));
     await impostor.disconnect();
 
     const intercomTool = harness.tools.find((tool) => tool.name === "intercom")!;

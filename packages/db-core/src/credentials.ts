@@ -5,7 +5,7 @@ const KEY_QUALIFIERS = new Set([
 const HARMLESS_SUFFIXES = new Set([
   "name", "id", "ids", "file", "path", "dir", "hash", "type", "kind", "url", "uri", "length", "count", "ref", "arn", "mode", "method",
   "scheme", "provider", "endpoint", "host", "domain", "realm", "flow", "strategy", "version", "enabled", "required", "timeout", "ttl",
-  "expiry", "expires", "policy", "format", "field", "prefix", "header", "limit",
+  "expiry", "expires", "policy", "format", "field", "prefix", "header", "limit", "store",
 ]);
 const COUNTING_PREFIXES = new Set(["max", "min", "num", "total", "input", "output", "prompt", "completion", "cached", "reasoning"]);
 
@@ -35,7 +35,8 @@ const TOKEN_RULES = [
   ["ghp_", "[A-Za-z0-9_]{10,}", "github_personal_token"],
   ["ghu_", "[A-Za-z0-9_]{10,}", "github_user_token"],
   ["(?:gh[osr]_|github_pat_)", "[A-Za-z0-9_]{10,}", "github_token"],
-  ["npm_", "[A-Za-z0-9_]{10,}", "npm_token"],
+  // npm's own variables, such as npm_config_offline, share the prefix.
+  ["npm_", "(?!(?:config|package|lifecycle)_[a-z_]+(?![\\w-]))[A-Za-z0-9_]{10,}", "npm_token"],
   ["xoxb-", "[A-Za-z0-9_-]{10,}", "slack_bot_token"],
   ["xapp-", "[A-Za-z0-9_-]{10,}", "slack_app_token"],
   ["ntn_", "[A-Za-z0-9_]{10,}", "notion_token"],

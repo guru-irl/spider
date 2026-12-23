@@ -26,6 +26,12 @@ describe("credential checks", () => {
     expect(result).toContain(kept);
   });
 
+  it("keeps npm's own settings and store options, but not an npm key", () => {
+    const settings = "npm_config_offline=true npm_config_cache npm_package_version --password-store=basic";
+    expect(scrubSecrets(settings).text).toBe(settings);
+    for (const key of ["npm" + "_" + "A1".repeat(18), "npm" + "_config" + "A1".repeat(15), "npm" + "_config_" + "A1".repeat(15)]) expect(scrubSecrets(`Use ${key} here`).text).not.toContain(key);
+  });
+
   it("keeps the prefix when a long bracketed credential is incomplete", () => {
     const result = scrubSecrets("prefix\ntokens = {" + "sensitive".repeat(1_000));
     expect(result.text).toContain("prefix\n");

@@ -32,6 +32,29 @@ it("allows the account options endpoint through the real client without adding a
   expect(urls).toEqual(["/api/accounts"]);
 });
 
+it("shows the account estimate notice only for a selected account", async () => {
+  const doc = new PlainDocument();
+  const client: DashboardClient = { get(path) {
+    if (path === "/api/accounts") return Promise.resolve(envelope(accounts)) as never;
+    if (path === "/api/status") return Promise.resolve(envelope(statusFixture())) as never;
+    if (path === "/api/overview") return Promise.resolve(envelope(overviewFixture())) as never;
+    if (path === "/api/calibration") return Promise.resolve(envelope(calibrationFixture())) as never;
+    throw new Error(`unexpected ${path}`);
+  } };
+  const app = startDashboard({ document: doc.asDocument(), history: false, now: () => now, client });
+  try {
+    await settle();
+    const notice = () => descendants(doc.body).find(n => n.textContent === "Account split is an estimate.");
+    expect(notice()?.hidden ?? true).toBe(true);
+    pick(doc, "Account A"); await settle();
+    expect(notice()?.hidden).toBe(false);
+    button(doc.body, "Calibration & data").click(); await settle();
+    expect(notice()?.hidden).toBe(false);
+    pick(doc, "Unknown account"); await settle(); expect(notice()?.hidden).toBe(true);
+    pick(doc, "All accounts"); await settle(); expect(notice()?.hidden).toBe(true);
+  } finally { app.dispose(); }
+});
+
 it("switches scope and rejects late status, page, errors and model labels even when abort is ignored", async () => {
   const doc = new PlainDocument(), pending: Pending[] = [], requests: { path: string; params: URLSearchParams }[] = [];
   const observers: { callback: IntersectionObserverCallback; root: Element | Document | null | undefined; disconnected: boolean }[] = [];

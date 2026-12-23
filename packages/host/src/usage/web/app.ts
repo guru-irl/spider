@@ -43,7 +43,10 @@ export function startDashboard(options: DashboardOptions = {}): DashboardPage {
   indicator.setAttribute("aria-label", "Last update unavailable"); indicator.setAttribute("tabindex", "0"); dot.setAttribute("aria-hidden", "true"); updated.setAttribute("role", "tooltip"); indicator.append(dot, updated);
   const refreshButton = action(document, "", () => { void refresh(); }); refreshButton.className = "refresh"; refreshButton.setAttribute("aria-busy", "false"); refreshButton.append(svg("M20 10a8 8 0 1 0-2 8M20 4v6h-6", "0 0 24 24", "refresh-icon"), element(document, "span", "Refresh", "sr-only"));
   const accountSelect = element(document, "select", undefined, "account-picker"); accountSelect.setAttribute("aria-label", "Account");
-  freshness.append(indicator, refreshButton); header.append(brand, nav, accountSelect, freshness);
+  const accountGroup = element(document, "div", undefined, "account-picker-group");
+  const accountEstimate = element(document, "span", "Account split is an estimate.", "account-estimate");
+  accountGroup.append(accountSelect, accountEstimate);
+  freshness.append(indicator, refreshButton); header.append(brand, nav, accountGroup, freshness);
   const content = element(document, "main", undefined, "usage-main"); shell.append(header, content); root.replaceChildren(shell);
   function readDepth(): number { const depth: unknown = window?.history.state?.usageDashboardDepth; return typeof depth === "number" && Number.isSafeInteger(depth) && depth >= 0 ? depth : 0; }
   historyIndex = readDepth();
@@ -78,6 +81,7 @@ export function startDashboard(options: DashboardOptions = {}): DashboardPage {
     if (account !== null && account !== "unknown" && !choices.some(item => item.id === account) && retainedAccount?.id === account) choices.push(retainedAccount);
     accountSelect.replaceChildren(option("All accounts", "all"), option("Unknown account", "unattributed"), ...choices.map(item => option(`${item.label}${item.local ? " (this machine)" : ""}`, `id:${item.id}`)));
     accountSelect.value = accountValue();
+    accountEstimate.hidden = account === null || account === "unknown";
   }
   async function loadAccounts(): Promise<void> {
     if (disposed || document.visibilityState !== "visible") return;

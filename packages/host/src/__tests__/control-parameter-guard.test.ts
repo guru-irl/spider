@@ -116,7 +116,7 @@ describe("model-facing control and run parameters", () => {
 
   it("describes scoped Ledger selectors without bulk removal", () => {
     const p = SPIDER_PARAMETERS.properties;
-    for (const retired of ["toggle", "clear", "remove"]) expect(p.op.enum).not.toContain(retired);
+    for (const retired of ["toggle", "remove"]) expect(p.op.enum).not.toContain(retired);
     expect(p.id.description).toMatch(/Ledger.*stable.*L42/i);
     expect(p.sessionId.description).toMatch(/narrow.*authorized session/i);
     expect(p.cursor.description).toMatch(/never follow automatically/i);

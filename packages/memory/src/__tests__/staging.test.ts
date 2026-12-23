@@ -7,6 +7,26 @@ let ctx: ReturnType<typeof makeMemDb>;
 afterEach(() => ctx?.cleanup());
 
 describe("write-approval staging (fail-closed)", () => {
+  it.each(["repo", "global"] as const)("refuses late credentials before staging or approval in %s", scope => {
+    ctx = scope === "repo" ? makeMemDb() : makeGlobalMemDb();
+    const table = scope === "repo" ? "memory" : "global_memory";
+    const secret = ["pass", "word"].join("") + "=" + "madeup12".repeat(4);
+    const unsafe = "plain ".repeat(11_000) + "\n" + secret;
+    for (const field of ["content", "link", "justification", "evidence"] as const) {
+      const result = stageWrite(ctx.db, scope, { category: "insight", content: "An ordinary fact", source: "auto", [field]: unsafe });
+      expect(result.status).toBe("rejected");
+      expect(result.reason).toMatch(/remove.*credential/i);
+      expect(result.reason).not.toContain(secret);
+    }
+    expect(ctx.db.prepare(`SELECT count(*) n FROM ${table}`).get()).toEqual({ n: 0 });
+    ctx.db.prepare(`INSERT INTO ${table} (uuid, category, content, status, created_at) VALUES ('old', 'insight', ?, 'staged', 1)`).run(unsafe);
+    expect(() => approvePending(ctx.db, scope, "old", "user")).toThrow(/remove.*credential/i);
+    expect(ctx.db.prepare(`SELECT status FROM ${table} WHERE uuid='old'`).get()).toEqual({ status: "staged" });
+    if (scope === "repo") {
+      expect(ctx.db.prepare("SELECT count(*) n FROM memory_fts").get()).toEqual({ n: 0 });
+      expect(ctx.db.prepare("SELECT count(*) n FROM embed_queue").get()).toEqual({ n: 0 });
+    }
+  });
   it("lists global staged rows without a repo-only session_id column", () => {
     ctx = makeGlobalMemDb();
     ctx.db.prepare("INSERT INTO global_memory (uuid, category, content, scope, status, source, created_at) VALUES ('pending-global', 'insight', 'global proposal', 'global', 'staged', 'auto', 1)").run();

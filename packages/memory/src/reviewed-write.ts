@@ -1,6 +1,6 @@
 import { sanitizeQuery, STOPWORDS, type Db } from "@spider/db-core";
 import type { AddMemoryInput, MemoryCategory, MemoryScope } from "./types";
-import { firstThreatMessage } from "./scanner";
+import { memoryFieldsThreat } from "./scanner";
 import { shouldCapture } from "./guardrails";
 import { isDuplicate, getMemory, searchMemoryFts } from "./store";
 import { forgetMemory, stageWrite, type StageResult } from "./staging";
@@ -148,8 +148,7 @@ export async function reviewedWrite(
   if (typeof justification !== "string" || !justification.trim()) {
     return rejected("justification required: say why the fact is durable after this task, how it helps other agents, and why the chosen scope is right (global in every repo, otherwise repo)");
   }
-  const threat = [input.content, justification, input.justification, input.evidence, input.link]
-    .map(field => field ? firstThreatMessage(field, "strict") : null).find(Boolean);
+  const threat = memoryFieldsThreat([input.content, justification, input.justification, input.evidence, input.link]);
   if (threat) return rejected(threat);
   if (input.source === "auto" || input.source === "import") {
     const guard = shouldCapture(input.category, input.content);

@@ -1,4 +1,4 @@
-import type { Db } from "@spider/db-core";
+import { scrubSecrets, SCRUB_OMITTED, type Db } from "@spider/db-core";
 import { upsertVector, repairMissingVectors, repairStaleVectors, invalidOwnerSql, hasEmbeddingTable, hasEmbeddingWork, type OwnerKind } from "./vectors";
 import { EMBED_DIM, type Embedder } from "./embedder";
 import { abortableEmbeddingTask, markEmbedDrainAttempt, markEmbedDrained, recordEmbedDrainError } from "./drain-state";
@@ -8,7 +8,12 @@ import { isEmbeddingWorkerUnavailable } from "./worker";
 const isolateTransportRetries = new Set<string>();
 const enqueued = new Set<(dbPath: string) => void>();
 export function onEmbedEnqueued(listener: (dbPath: string) => void): () => void { enqueued.add(listener); return () => enqueued.delete(listener); }
+function safeEmbeddingText(text: string): boolean {
+  try { return scrubSecrets(text).flagged.length === 0; } catch { return false; }
+}
+
 export function enqueueEmbed(db: Db, ownerKind: OwnerKind, ownerId: string, text: string): void {
+  if (!safeEmbeddingText(text)) throw Error("Cannot queue text: remove credentials or shorten the text, then try again.");
   db.prepare("INSERT INTO embed_queue (owner_kind, owner_id, text, enqueued_at, tries) VALUES (?, ?, ?, ?, 0)").run(ownerKind, ownerId, text, Date.now());
   // Queue consumers run later, so raw admission transactions finish before the wake fires.
   for (const listener of enqueued) { try { listener(db.raw.name); } catch { /* optional consumer */ } }
@@ -43,14 +48,26 @@ export async function drainEmbedQueue(db: Db, embedder: Embedder | null, batch =
       if (!hasEmbeddingTable(db, "global_memory") && repairMissingVectors(db, batch, opts?.missingScans) > 0) markEmbedDrained(db);
     }).immediate();
     if (!embedder || !hasEmbeddingTable(db, "embed_queue")) return 0;
-    const rows = db.prepare(`SELECT id, owner_kind, owner_id, text, enqueued_at FROM embed_queue q
+    const selected = db.prepare(`SELECT id, owner_kind, owner_id, text, enqueued_at FROM embed_queue q
       WHERE COALESCE(tries, 0) < 5 AND NOT (${invalidOwnerSql(db, "q")})
       ORDER BY COALESCE(tries, 0), enqueued_at, id LIMIT ?`).all(batch) as EmbedQueueRow[];
-    if (!rows.length || opts?.signal?.aborted) return 0;
-    markEmbedDrainAttempt(db);
-    db.raw.transaction(() => {
-      db.prepare(`UPDATE embed_queue SET tries = COALESCE(tries, 0) + 1 WHERE id IN (${rows.map(() => "?").join(",")})`).run(...rows.map(r => r.id));
+    if (!selected.length || opts?.signal?.aborted) return 0;
+    const checked = selected.map(row => ({ row, safe: safeEmbeddingText(row.text) }));
+    const rows = db.raw.transaction(() => {
+      const attempt = db.prepare(`UPDATE embed_queue AS q SET tries = COALESCE(tries, 0) + 1
+        WHERE id = ? AND owner_kind = ? AND owner_id = ? AND text = ? AND enqueued_at = ? AND COALESCE(tries, 0) < 5 AND NOT (${invalidOwnerSql(db, "q")})`);
+      const fail = db.prepare(`UPDATE embed_queue SET text = ?, tries = 5
+        WHERE id = ? AND owner_kind = ? AND owner_id = ? AND text = ? AND enqueued_at = ? AND COALESCE(tries, 0) < 5`);
+      const admitted: EmbedQueueRow[] = [];
+      for (const { row, safe } of checked) {
+        const identity = [row.id, row.owner_kind, row.owner_id, row.text, row.enqueued_at] as const;
+        if (safe) { if (attempt.run(...identity).changes) admitted.push(row); }
+        else fail.run(SCRUB_OMITTED, ...identity);
+      }
+      return admitted;
     }).immediate();
+    if (!rows.length) return 0;
+    markEmbedDrainAttempt(db);
     const refund = (unattempted: EmbedQueueRow[]) => db.raw.transaction(() => {
       const update = db.prepare("UPDATE embed_queue SET tries = MAX(0, COALESCE(tries, 0) - 1) WHERE id = ? AND text = ? AND enqueued_at = ?");
       for (const row of unattempted) update.run(row.id, row.text, row.enqueued_at);

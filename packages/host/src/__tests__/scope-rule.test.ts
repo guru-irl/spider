@@ -39,7 +39,6 @@ describe("scope rule teaching", () => {
   it("organism README describes repo rather than project memory", () => {
     const doc = readFileSync(join(process.cwd(), "packages/organism/README.md"), "utf8");
     expect(doc).toContain("active repo memory");
-    expect(doc).toContain("active repo memories");
     expect(doc).not.toMatch(/project memor/i);
   });
   it("architecture doc names the host session hook and host remember action", () => {

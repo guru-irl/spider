@@ -108,15 +108,6 @@ function stickyEnd(text: string, pattern: RegExp, start: number): number {
   return pattern.test(text) ? pattern.lastIndex : start;
 }
 
-function tokenEnd(text: string, start: number): number {
-  let end = start;
-  while (end < text.length && !/[\s"']/.test(text[end]!)) {
-    if (text[end] === "\\" && end + 1 < text.length) end++;
-    end++;
-  }
-  return end;
-}
-
 function quoteAt(text: string, start: number): string {
   const char = text[start];
   if (char === '"' || char === "'") return char;
@@ -125,11 +116,11 @@ function quoteAt(text: string, start: number): string {
 
 function quotedSpan(text: string, start: number, quote: string, limit = text.length): ValueSpan {
   let end = start;
-  for (; end < limit; end++) {
+  for (; end < limit && text[end] !== "\r" && text[end] !== "\n"; end++) {
     if (end + quote.length <= limit && text.startsWith(quote, end) && (quote.length === 1 || text[end - 1] !== "\\")) {
       return { start, end, next: end + quote.length };
     }
-    if (text[end] === "\\" && end + 1 < limit) end++;
+    if (text[end] === "\\" && end + 1 < limit && text[end + 1] !== "\r" && text[end + 1] !== "\n") end++;
   }
   return { start, end, next: end };
 }
@@ -322,8 +313,7 @@ function redactBracket(text: string, start: number): Replacement | undefined {
       }
     }
   }
-  // A bounded scan cannot establish where this credential ends.
-  if (closing.length && limit < text.length) throw new Error("Credential structure could not be fully inspected");
+  // The unscanned tail might still be inside the credential. Don't store it.
   if (closing.length) return { start, end: text.length, value: ASSIGNMENT_MARKER };
   if (!parts.length) return undefined;
   parts.push(text.slice(kept, end));
@@ -376,7 +366,7 @@ export function redactToolCredential(name: string, value: unknown): string {
   return scheme ? `${scheme}[REDACTED:authorization]` : ASSIGNMENT_MARKER;
 }
 
-function redactStructured(text: string): string {
+export function redactCredentials(text: string): string {
   if (!CREDENTIAL_TRIGGER.test(text)) return text;
   let out = redactPrivateKeys(text);
   out = redactHeaders(out);
@@ -390,28 +380,18 @@ function redactStructured(text: string): string {
   if (out.includes("machine")) out = redactNetrc(out);
   out = redactCommandValues(out);
   out = redactPairs(out);
-  out = replaceSpans(out, BARE_BEARER, (match, matches) => {
-    const value = match[2]!;
-    if (/^[a-z]+(?:-[a-z]+)+$/.test(value) || !(value.length >= 32 || (value.length >= 16 && /[0-9._~+/=\-]/.test(value)))) return undefined;
-    return { start: match.index + match[1]!.length, end: tokenEnd(out, matches.lastIndex), value: "[REDACTED:bearer_auth_token]" };
-  });
-  out = out.replace(JWT, "[REDACTED:jwt]");
-  return replaceSpans(out, PREFIXED_TOKEN, (match, matches) => {
-    const groups = match.groups!;
-    const kind = TOKEN_RULES.find(([, , id]) => groups[id] !== undefined)![2];
-    let end = tokenEnd(out, matches.lastIndex);
-    // URL passwords have already been hidden; preserve the URL after its username.
-    const offset = out.slice(matches.lastIndex, end).indexOf(":[REDACTED:url_password]@");
-    if (offset !== -1 && /:\/\/[^\s/@]*$/.test(out.slice(Math.max(0, match.index - 256), match.index))) end = matches.lastIndex + offset;
-    return { start: match.index, end, value: `[REDACTED:${kind}]` };
-  });
+  return out
+    .replace(BARE_BEARER, (full, prefix: string, value: string) =>
+      !/^[a-z]+(?:-[a-z]+)+$/.test(value) && (value.length >= 32 || (value.length >= 16 && /[0-9._~+/=\-]/.test(value)))
+        ? `${prefix}[REDACTED:bearer_auth_token]` : full)
+    .replace(JWT, "[REDACTED:jwt]")
+    .replace(PREFIXED_TOKEN, (...args: unknown[]) => {
+      const groups = args.at(-1) as Record<string, string | undefined>;
+      const kind = TOKEN_RULES.find(([, , id]) => groups[id] !== undefined)![2];
+      return `[REDACTED:${kind}]`;
+    });
 }
 
-/**
- * Secret detection patterns — credentials, API keys, tokens, and env-var
- * leaks. Verbatim port of `SECRET_PATTERNS` in
- * pi-hermes-memory/src/store/content-scanner.ts. Run in every scan mode.
- */
 export const SECRET_PATTERNS: Array<{ pattern: RegExp; id: string; severity: "high" | "medium" }> = [
   // API keys
   { pattern: /\bsk-ant-api\S{10,}\b/, id: "anthropic_api_key", severity: "high" },
@@ -447,106 +427,62 @@ const SECRET_WORD = String.raw`(?:[^\s"'\\;&|<>()]+|\\[\s\S]|"(?:\\[\s\S]|[^"\\]
 const ENV_ASSIGNMENT = new RegExp(String.raw`\b([A-Za-z_][A-Za-z0-9_]*)=${SECRET_WORD}`, "g");
 const SECRET_FLAG = new RegExp(String.raw`(^|[\s;&|()])(--(?:password|passwd|token|secret|api-key)(?:=|\s+))${SECRET_WORD}`, "gi");
 
+/**
+ * Redact known secret patterns from `text`, replacing each match with
+ * `[REDACTED:<id>]`. Redaction covers the ENTIRE text (the secret patterns are
+ * bounded / ReDoS-safe) so no secret past MAX_SCAN_CHARS can leak to the model or
+ * the recall corpus. Returns the scrubbed text plus the deduplicated matched ids.
+ */
+function scrubLiveMemory(text: string): { text: string; flagged: string[] } {
+  const flagged = new Set<string>();
+  let out = text.replace(ENV_ASSIGNMENT, (match, name: string) => {
+    if (!/(?:PASSWORD|PASSWD|TOKEN|SECRET|API_KEY)/i.test(name)) return match;
+    flagged.add("env_secret_value");
+    return `${name}=[REDACTED:env_secret_value]`;
+  });
+  out = out.replace(SECRET_FLAG, (_match, boundary: string, flag: string) => {
+    flagged.add("cli_secret_value");
+    return `${boundary}${flag}[REDACTED:cli_secret_value]`;
+  });
+  for (const { pattern, id } of SECRET_PATTERNS) {
+    const g = new RegExp(pattern.source, pattern.flags.includes("g") ? pattern.flags : pattern.flags + "g");
+    // Preserve known credential ids even when a value was already hidden above.
+    if (g.test(text)) flagged.add(id);
+    out = out.replace(new RegExp(pattern.source, g.flags), `[REDACTED:${id}]`);
+  }
+  return { text: out, flagged: [...flagged] };
+}
+
 
 
 /** Maximum UTF-8 bytes accepted or returned by a complete credential check. */
 export const MAX_SCRUB_BYTES: number = 4 * 1024 * 1024;
-/** Use for a derived copy when the full source cannot be inspected. */
 export const SCRUB_OMITTED = "[omitted: unable to inspect text]";
 
-const MARKER = /\[REDACTED:[a-z_]+\]/g;
-function maskMarkers(text: string): string {
-  return text.replace(MARKER, marker => " ".repeat(marker.length));
+const MEMORY_CANDIDATE = /pass|secret|token|key|database_url|sk-|AKIA|ghp_|ghu_|xoxb-|xapp-|ntn_|bearer|private/i;
+
+function bounded(text: string): void {
+  if (Buffer.byteLength(text, "utf8") > MAX_SCRUB_BYTES) throw new RangeError("Credential text exceeds 4 MiB");
 }
 
-/** Mask markers for matching; a match spanning one must hide its entire tail. */
-function replaceUnmarked(text: string, masked: string, pattern: RegExp, replacement: (match: RegExpExecArray, overlapsMarker: boolean) => string): string {
-  const re = new RegExp(pattern.source, pattern.flags.includes("g") ? pattern.flags : pattern.flags + "g");
-  if (!re.test(masked)) return text;
-  re.lastIndex = 0;
-  const parts: string[] = [];
-  const markers = [...text.matchAll(MARKER)].map(match => ({ start: match.index, end: match.index + match[0].length }));
-  let marker = 0;
-  let kept = 0;
-  for (let match = re.exec(masked); match; match = re.exec(masked)) {
-    while (marker < markers.length && markers[marker]!.end <= match.index) marker++;
-    const end = match.index + match[0].length;
-    const overlapsMarker = marker < markers.length && markers[marker]!.start < end;
-    if (overlapsMarker) {
-      let last = marker;
-      while (last + 1 < markers.length && markers[last + 1]!.start < end) last++;
-      const tail = masked.slice(markers[last]!.end, end).trimStart();
-      if (/^["']?[;,}\])]/.test(tail) || !/[A-Za-z0-9_]/.test(tail)) continue;
-    }
-    parts.push(text.slice(kept, match.index), replacement(match, overlapsMarker));
-    kept = match.index + match[0].length;
-  }
-  if (!parts.length) return text;
-  parts.push(text.slice(kept));
-  return parts.join("");
+/** The live memory rules, used for tool output and memory. */
+export function scrubToolText(text: string): { text: string; flagged: string[] } {
+  bounded(text);
+  if (!MEMORY_CANDIDATE.test(text)) return { text, flagged: [] };
+  const result = scrubLiveMemory(text);
+  bounded(result.text);
+  return result;
 }
 
-/**
- * Inspect the complete input, applying structured redaction before remaining
- * memory credential rules. Throws if input or output exceeds 4 MiB UTF-8,
- * or if inspection fails. A caller must reject the input or omit the entire
- * derived copy on any exception; a prefix is never returned.
- */
+/** The live structured rules, used for saved structured text. */
 export function scrubSecrets(text: string): { text: string; flagged: string[] } {
-  if (Buffer.byteLength(text, "utf8") > MAX_SCRUB_BYTES) throw new RangeError("Credential input exceeds 4 MiB");
-  const flagged = new Set<string>();
-  const original = maskMarkers(text);
-  for (const { pattern, id } of SECRET_PATTERNS) if (pattern.test(original)) flagged.add(id);
-  for (const match of original.matchAll(ENV_ASSIGNMENT)) {
-    if (/(?:PASSWORD|PASSWD|TOKEN|SECRET|API_KEY)/i.test(match[1]!)) flagged.add("env_secret_value");
+  bounded(text);
+  const memory = MEMORY_CANDIDATE.test(text) ? scrubLiveMemory(text) : { text, flagged: [] };
+  const checked = redactCredentials(text);
+  bounded(checked);
+  const flagged = new Set(memory.flagged);
+  if (checked !== text) {
+    for (const match of checked.matchAll(/\[REDACTED:([a-z_]+)\]/g)) flagged.add(match[1]!);
   }
-  if (new RegExp(SECRET_FLAG.source, SECRET_FLAG.flags).test(original)) flagged.add("cli_secret_value");
-
-  const untailed = replaceSpans(text, MARKER, (match, matches) => {
-    const next = text[matches.lastIndex];
-    if (!next || /[\s"',;&}\])]/.test(next)) return undefined;
-    const inUrl = /:\/\/[^\s/@]*$/.test(text.slice(Math.max(0, match.index - 256), match.index));
-    if (inUrl && (next === "@" || text.startsWith(":[REDACTED:url_password]@", matches.lastIndex))) return undefined;
-    return { start: match.index, end: tokenEnd(text, matches.lastIndex), value: match[0] };
-  });
-  let out = redactStructured(untailed);
-  if (Buffer.byteLength(out, "utf8") > MAX_SCRUB_BYTES) throw new RangeError("Credential result exceeds 4 MiB");
-  // If structured redaction changed anything, its output markers carry the
-  // finding IDs. This also handles a value that contained an older marker.
-  if (out !== text) for (const match of out.matchAll(MARKER)) flagged.add(match[0].slice(10, -1));
-  let masked = maskMarkers(out);
-  const apply = (pattern: RegExp, replacement: (match: RegExpExecArray, overlapsMarker: boolean) => string): void => {
-    const next = replaceUnmarked(out, masked, pattern, replacement);
-    if (next !== out) { out = next; masked = maskMarkers(out); }
-  };
-  apply(ENV_ASSIGNMENT, (match, overlapsMarker) => {
-    const name = match[1]!;
-    const value = match[0].slice(name.length + 1).replace(/^(["'])(.*)\1$/, "$2");
-    if (!/(?:PASSWORD|PASSWD|TOKEN|SECRET|API_KEY)/i.test(name)) return out.slice(match.index, match.index + match[0].length);
-    if (!overlapsMarker && (VARIABLE_REFERENCE.test(value) || ORDINARY_VALUE.test(value) ||
-        (!isCredentialName(name) && /^\d+$/.test(value)))) return match[0];
-    flagged.add("env_secret_value");
-    return `${name}=[REDACTED:env_secret_value]`;
-  });
-  apply(SECRET_FLAG, match => {
-    flagged.add("cli_secret_value");
-    return `${match[1]}${match[2]}[REDACTED:cli_secret_value]`;
-  });
-  for (const { pattern, id } of SECRET_PATTERNS) {
-    const current = out;
-    apply(pattern, (match, overlapsMarker) => {
-      if (!overlapsMarker && id.endsWith("_assignment")) {
-        const separator = match[0].search(/[=:]/);
-        const start = stickyEnd(current, WHITE_SPACE, match.index + separator + 1);
-        const span = valueSpan(current, start);
-        const value = current.slice(span.start, span.end);
-        if (VARIABLE_REFERENCE.test(value) || ORDINARY_VALUE.test(value) ||
-            (value.endsWith("(") && current[span.next] === ")")) return match[0];
-      }
-      flagged.add(id);
-      return `[REDACTED:${id}]`;
-    });
-  }
-  if (Buffer.byteLength(out, "utf8") > MAX_SCRUB_BYTES) throw new RangeError("Credential result exceeds 4 MiB");
-  return { text: out, flagged: [...flagged] };
+  return { text: checked, flagged: [...flagged] };
 }

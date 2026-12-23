@@ -307,12 +307,11 @@ it.each([";", "&", ")"])("redacts the entire env value across %s", separator => 
   expect(stored).toContain("USER=keep");
 });
 
-it("withholds the remainder after a credential quote without a closing partner", () => {
+it("does not consume the next lines after a quote without a closing partner", () => {
   const prose = "First line\nSecond line\nThird line\nFourth line\nFifth line";
   const input = `Set the secret: 'it is in the vault\n${prose}`;
-  const expected = `Set the secret: '[REDACTED:assignment]`;
-  expect(userText(input)).toBe(expected);
-  expect(toolText(input)).toBe(`bash ${JSON.stringify({ command: expected })}`);
+  expect(userText(input)).toBe(`Set the secret: '[REDACTED:assignment]\n${prose}`);
+  expect(toolText(input)).toBe(`bash ${JSON.stringify({ command: `Set the secret: '[REDACTED:assignment]\n${prose}` })}`);
 });
 
 it("redacts a token-shaped URL username and keeps the host and path", () => {
@@ -409,11 +408,11 @@ it("redacts the full unquoted YAML scalar when a comma is part of the value", ()
   }
 });
 
-it("omits copies whose bracket value cannot be completely inspected", () => {
+it("redacts long bracketed values without omitting the surrounding row", () => {
   const input = `{"token":["${"x".repeat(4096)}${hiddenValue}"]}`;
   for (const stored of [userText(input), toolText(input)]) {
     expect(stored).not.toContain(hiddenValue);
-    expect(stored).toContain("[omitted: unable to inspect text]");
+    expect(stored).toContain("[REDACTED:assignment]");
   }
 });
 

@@ -37,6 +37,7 @@ interface SocketPeer {
   id: string;
   agent: string;
   machineId: string;
+  roster(): Promise<SessionInfo[]>;
   registeredPin(sessionId: string): Promise<PinnedEndpoint>;
   close(): void;
 }
@@ -48,6 +49,7 @@ export interface LinkFixture {
   peer: Peer;
   builds: Record<Side, IntercomBuild>;
   broker: Record<Side, OwnedProcess>;
+  brokerPeers: Partial<Record<Side, SocketPeer>>;
   timingFile: string;
   launch(machine: V0FixtureMachine, session: Pick<LinkEndpoint, 'id' | 'file' | 'cwd'>, name: string): Promise<LinkEndpoint>;
   resident(side: Side, name: string): Promise<LinkEndpoint>;
@@ -129,20 +131,19 @@ export async function socketPeer(machine: V0FixtureMachine): Promise<SocketPeer>
     session: { cwd: machine.root, model: 'fixture', pid: process.pid, startedAt: now, lastActivity: now,
       address: { sessionId: id, scopeId: null } } }));
   await ready;
+  async function roster(): Promise<SessionInfo[]> {
+    const requestId = randomUUID();
+    writeMessage(socket, { type: 'list', requestId });
+    const response = await waitFor('broker session roster', () => frames.find(row => row.requestId === requestId), Boolean, deadline(10_000));
+    frames.splice(frames.indexOf(response!), 1);
+    return response!.sessions as SessionInfo[];
+  }
   async function registeredPin(sessionId: string): Promise<PinnedEndpoint> {
-    const roster = async () => {
-      const requestId = randomUUID();
-      writeMessage(socket, { type: 'list', requestId });
-      const response = await waitFor('broker session roster', () => frames.find(row => row.requestId === requestId), Boolean, deadline(10_000));
-      const found = (response!.sessions as { address?: { sessionId: string }; endpointEpoch?: string }[])
-        .find(row => row.address?.sessionId === sessionId);
-      frames.splice(frames.indexOf(response!), 1);
-      return found?.endpointEpoch;
-    };
-    const endpointEpoch = await waitFor('active recipient registration', roster, Boolean, deadline(15_000));
+    const endpointEpoch = await waitFor('active recipient registration', async () =>
+      (await roster()).find(row => row.address?.sessionId === sessionId)?.endpointEpoch, Boolean, deadline(15_000));
     return { sessionId, endpointEpoch: endpointEpoch!, machineId: machine.machineId, scopeId: null, pin: { kind: 'resident' } };
   }
-  return { id, agent: machine.agent, machineId: machine.machineId, registeredPin, close: () => socket.destroy() };
+  return { id, agent: machine.agent, machineId: machine.machineId, roster, registeredPin, close: () => socket.destroy() };
 }
 
 type TimingPhase = 'admitted' | 'pickedUp' | 'accepted' | 'acknowledged';
@@ -252,10 +253,11 @@ exec ${quote(process.execPath)} "$@"
   // Staging homes and starting Pi can exceed a broker's five-second empty-session lifetime.
   // Hold a real registration until teardown; the proof still uses the Pi endpoints below.
   const keepBrokers = options.hub === 'deployed' || options.box === 'deployed';
+  const brokerPeers: Partial<Record<Side, SocketPeer>> = {};
   const hubBroker = await startBroker('hub');
-  if (keepBrokers) await socketPeer(hub);
+  if (keepBrokers) brokerPeers.hub = await socketPeer(hub);
   const boxBroker = await startBroker('box');
-  if (keepBrokers) await socketPeer(box);
+  if (keepBrokers) brokerPeers.box = await socketPeer(box);
   const broker = { hub: hubBroker, box: boxBroker };
   async function launch(machine: V0FixtureMachine, session: { id: string; file: string; cwd: string }, name: string): Promise<LinkEndpoint> {
     const { id, file, cwd } = session;
@@ -329,5 +331,5 @@ exec ${quote(process.execPath)} "$@"
     return generation!;
   }
   return { hub, box, peer, builds: build, launch, resident, homed, homedBox: async () => (await homedEndpoints(['box']))[0],
-    startHub, startBroker, broker, negotiate, configuredBoxRoutesToHub, timingFile, armPollFault, clearPollFault, legacyBoxCalls, boxHelper, changeRoute };
+    startHub, startBroker, broker, brokerPeers, negotiate, configuredBoxRoutesToHub, timingFile, armPollFault, clearPollFault, legacyBoxCalls, boxHelper, changeRoute };
 }

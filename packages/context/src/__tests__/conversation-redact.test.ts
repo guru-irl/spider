@@ -84,6 +84,8 @@ it.each([
   'bypass: true, maxTokens: 4096, tokenizer: "cl100k"',
   'sortKey: "name", primaryKey: "id", PRIMARY_KEY=id, cacheKey: "a", hotkey: "b", monkey: "c"',
   'secretary: "Ann", sessionId: "abc123"',
+  "Set DATABASE_URL in the env file",
+  "Read OPENAI_API_KEY and GITHUB_TOKEN from the environment",
   "the bearer of bad news",
   "Bearer authentication is described here",
   'password: true, passwd: false, token: null, secret: "", pwd=, pass=$REF; auth=process.env.REF',
@@ -93,12 +95,6 @@ it.each([
   "mysql -p -u root",
   "echo -pkeep-this; mysql -p; ls -pkeep-this",
 ])("leaves %s unchanged", text => expect(storedText(text)).toBe(text));
-
-it("applies the memory scanner's environment-name rules to conversations", () => {
-  expect(storedText("Set DATABASE_URL in the env file")).toBe("Set [REDACTED:env_database_url] in the env file");
-  expect(storedText("Read OPENAI_API_KEY and GITHUB_TOKEN from the environment"))
-    .toBe("Read [REDACTED:env_openai_key] and [REDACTED:env_github_token] from the environment");
-});
 
 const mixedValue = join("Zq9x", "W2pL", "7mN4", "rT8k");
 it.each([
@@ -139,10 +135,10 @@ it.each([
   [`x.authorizationHeader=${sample}`, `x.authorizationHeader=${assignment}`],
   [`_auth=${sample}`, `_auth=${assignment}`],
   [`https://example.com/?sig=${sample}&keep=yes`, `https://example.com/?sig=${assignment}&keep=yes`],
-  [`export GITHUB_TOKEN=${sample}`, `export [REDACTED:env_github_token]=${assignment}`],
+  [`export GITHUB_TOKEN=${sample}`, `export GITHUB_TOKEN=${assignment}`],
   [`{"env":"X_TOKEN=${sample}","other":"keep me"}`, `{"env":"X_TOKEN=${assignment}","other":"keep me"}`],
-  [`DATABASE_URL=${sample}`, `[REDACTED:env_database_url]=${assignment}`],
-  [`OPENAI_API_KEY=${sample}`, `[REDACTED:env_openai_key]=${assignment}`],
+  [`DATABASE_URL=${sample}`, `DATABASE_URL=${assignment}`],
+  [`OPENAI_API_KEY=${sample}`, `OPENAI_API_KEY=${assignment}`],
   [`{token:${sample},secret:${sample};pass:${sample}&pwd:${sample}]auth:${sample})passphrase:${sample}}`,
     `{token:${assignment},secret:${assignment};pass:${assignment}&pwd:${assignment}]auth:${assignment})passphrase:${assignment}}`],
 ])("removes a value in %s without dropping neighboring text", (input, expected) => {

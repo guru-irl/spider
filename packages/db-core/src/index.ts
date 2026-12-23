@@ -30,4 +30,4 @@ export { commandEnv } from "./command-env";
 
 export * from "./thinking";
 
-export { scrubSecrets, SECRET_PATTERNS, MAX_SCRUB_BYTES, SCRUB_OMITTED, isCredentialName, redactToolCredential, redactToolString } from "./credentials";
+export { scrubSecrets, scrubToolText, SECRET_PATTERNS, MAX_SCRUB_BYTES, SCRUB_OMITTED, isCredentialName, redactToolCredential, redactToolString } from "./credentials";

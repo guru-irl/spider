@@ -82,7 +82,7 @@ describe("recall", () => {
     const entries: Array<[string, string]> = [
       ["convention", "Vitest config guard: config reads and writes stay inside test fixtures."],
       ["preference", "Model policy: workers use a fast model; reviews use a stronger model."],
-      ["tool-quirk", "Compaction reserve tokens: reserve enough room for a summary."],
+      ["tool-quirk", "Compaction reserve tokens are required: reserve enough room for a summary."],
       ["insight", "The organism drains on compaction and session shutdown."],
       ["convention", "Test fixtures live under the scratch directory."],
       ["tool-quirk", "vitest needs a non-watch flag in CI."],

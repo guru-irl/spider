@@ -2,7 +2,7 @@ import type { Db } from "@spider/db-core";
 import { compareHlc } from "@spider/db-core/roam/hlc";
 import type { Hlc } from "@spider/db-core/roam/types";
 import type { MemoryScope, MemoryRecord, AddMemoryInput } from "./types";
-import { firstThreatMessage } from "./scanner";
+import { memoryCredentialsThreat, memoryFieldsThreat } from "./scanner";
 import { assertWithinCap, DEFAULT_MEMORY_CHAR_CAP, memoryCharLength } from "./overflow";
 import { addMemory, setStatus, isDuplicate, getMemory, removeMemory } from "./store";
 import { tableFor, mapRow } from "./internal";
@@ -47,8 +47,7 @@ export function stageWrite(
 ): StageResult {
   tableFor(scope);
   // 1. SCAN FIRST — no row inserted on threat.
-  const threat = [input.content, input.justification, input.evidence, input.link]
-    .map(field => field ? firstThreatMessage(field, "strict") : null).find(Boolean);
+  const threat = memoryFieldsThreat([input.content, input.justification, input.evidence, input.link]);
   if (threat) {
     return { status: "rejected", reason: threat };
   }
@@ -148,6 +147,8 @@ export function approvePending(db: Db, scope: MemoryScope, uuid: string, request
       const origin = memoryOrigin(db, scope, uuid);
       if (origin !== "local") throw new PeerMemoryApprovalError(origin);
     }
+    const threat = memoryCredentialsThreat([rec.content, rec.link, rec.justification, rec.evidence]);
+    if (threat) throw Error(threat);
     // Re-run cap check; MemoryOverflowError propagates ("curate then retry").
     assertWithinCap(db, scope, memoryCharLength(rec.content), DEFAULT_MEMORY_CHAR_CAP, uuid);
     setStatus(db, scope, uuid, "active");

@@ -298,7 +298,7 @@ it('updates one goal without rescanning unchanged approvals or previews', async 
   expect(f.feed().approvals.find(row => row.uuid === 'global-1')).toMatchObject({ preview: 'Global first', origin: 'box-a.invalid' });
   expect(f.counts.approvalRows).toBe(before.approvalRows);
   expect(work.origins).toBe(before.origins);
-  expect(work.previews - before.previews).toBe(1);
+  expect(work.previews - before.previews).toBe(2); // the changed goal and its agent name
 });
 
 it('refreshes changed approval text and origin without deriving the other rows again', async ({ onTestFinished }) => {

@@ -20,6 +20,17 @@ describe("scrubToolData", () => {
 });
 
 describe("processToolContent", () => {
+  it.each([
+    "reserveTokens: number,",
+    "if (tokens === null) return;",
+    "failedSummaryTokens = undefined;",
+    'const auth = lstatSync(join(agentDir, "auth.json"));',
+  ])("leaves ordinary source text unchanged: %s", input => {
+    const result = processToolContent(input, { secretScrub: true, injectionScan: false });
+    expect(result.content).toBe(input);
+    expect(result.changed).toBe(false);
+  });
+
   it("withholds tool output that exceeds the inspection limit", () => {
     const value = '🙂'.repeat(1_048_577);
     const result = processToolContent(value, CFG);

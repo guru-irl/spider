@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { randomUUID } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { readFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { expect, onTestFinished, vi } from 'vitest';
 import { openDb } from '@spider/db-core';
@@ -215,9 +215,12 @@ async function mixed(suite: Suite, old: 'hub' | 'box'): Promise<void> {
 async function deployedExchange(suite: Suite, old: 'hub' | 'box'): Promise<void> {
   const fixture = await linkFixture(suite, { [old]: 'deployed' });
   const pins: { side: string; agent: string; sessionId: string; status: string }[] = [];
+  let endpoints: { hub: LinkEndpoint; box: LinkEndpoint } | undefined;
+  let completed = false;
   try {
     expect(fixture.builds.hub.digests['dist/roam/cli-main.mjs']).not.toBe(fixture.builds.box.digests['dist/roam/cli-main.mjs']);
-    const { hub, box } = await fixture.homed();
+    endpoints = await fixture.homed();
+    const { hub, box } = endpoints;
     await fixture.startHub();
     expect(await fixture.configuredBoxRoutesToHub()).toEqual([]);
     pins.push({ side: 'box', agent: box.agent, sessionId: box.id, status: 'checking' });
@@ -242,12 +245,57 @@ async function deployedExchange(suite: Suite, old: 'hub' | 'box'): Promise<void>
       await send(suite, source, target, `after-sync-${source.name}`);
       await askAndReply(suite, source, target, `after-sync-${source.name}`);
     }
+    completed = true;
   } finally {
     await suite.evidence('mixed-build-brokers.json', { pins, brokers: Object.fromEntries(
       Object.entries(fixture.broker).map(([side, broker]) => [side, { pid: broker.identity.pid,
         exitCode: broker.child.exitCode, signalCode: broker.child.signalCode }])) });
     for (const [side, broker] of Object.entries(fixture.broker))
       await suite.keepEvidence(join(suite.root, `${broker.label}.log`), `mixed-build-${side}-broker.log`);
+    if (!completed) {
+      const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
+      await Promise.all((['hub', 'box'] as const).map(async side => {
+        const machine = fixture[side], endpoint = endpoints?.[side], peer = fixture.brokerPeers[side];
+        const capture = async <T>(work: Promise<T>): Promise<T | { error: string }> =>
+          work.catch(error => ({ error: errorText(error) }));
+        const [roster, ready, lookup, state, events] = await Promise.all([
+          peer ? capture(peer.roster()) : null,
+          requestLinkBroker(machine.agent, { kind: 'ready' }, AbortSignal.timeout(1500)),
+          endpoint ? requestLinkBroker(machine.agent, { kind: 'lookup', scopeId: null,
+            selector: { by: 'id', value: endpoint.id } }, AbortSignal.timeout(1500)) : null,
+          endpoint ? capture(endpoint.pi.rpc({ type: 'get_state' }, deadline(1500))) : null,
+          endpoint ? capture(endpoint.pi.events()) : null,
+        ]);
+        let home: unknown;
+        if (endpoint) {
+          try {
+            const db = openDb(join(machine.root, 'spider.db'), { fileMustExist: true, checkpointOnClose: false });
+            try { home = db.prepare('SELECT * FROM session_homes WHERE session_id=?').get(endpoint.id) ?? null; }
+            finally { db.close(); }
+          } catch (error) { home = { error: errorText(error) }; }
+        }
+        const logDir = join(suite.root, 'logs');
+        const logs = (await readdir(logDir).catch(() => []))
+          .filter(name => name.startsWith(`${side}-home-`) && name.endsWith('.err'));
+        const files = [
+          { path: join(machine.agent, 'settings.json'), name: `${side}-settings.json` },
+          { path: join(machine.root, 'logs', 'sqlite-guard.log'), name: `${side}-sqlite-guard.log` },
+          ...logs.map(name => ({ path: join(logDir, name), name })),
+          ...(endpoint ? [{ path: endpoint.file, name: `${side}-session.jsonl` }] : []),
+        ];
+        const retained: string[] = [], missing: string[] = [];
+        for (const file of files) {
+          try { await suite.keepEvidence(file.path, file.name); retained.push(file.name); }
+          catch (error) { missing.push(`${file.name}: ${errorText(error)}`); }
+        }
+        await suite.evidence(`mixed-build-${side}-pi.json`, {
+          agent: machine.agent, globalRoot: machine.root, brokerSocket: join(machine.agent, 'intercom', 'broker.sock'),
+          peerId: peer?.id ?? null, sessionId: endpoint?.id ?? null, sessionFile: endpoint?.file ?? null,
+          cwd: endpoint?.cwd ?? null, pid: endpoint?.pi.pid ?? null, home, state, events,
+          records: endpoint?.pi.records() ?? null, ready, lookup, roster, retained, missing,
+        });
+      }));
+    }
   }
 }
 

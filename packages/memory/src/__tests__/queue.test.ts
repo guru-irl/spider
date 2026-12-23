@@ -18,6 +18,50 @@ function queueMemory(id: string, text: string): void {
 }
 
 describe("embed queue", () => {
+  it("refuses unsafe complete queue inputs and fails old unsafe jobs without sending them", async () => {
+    ctx = makeMemDb();
+    const secret = ["pass", "word"].join("") + "=" + "madeup12".repeat(4);
+    const unsafe = "plain ".repeat(11_000) + "\n" + secret;
+    ctx.db.prepare("INSERT INTO memory(uuid, category, content, status, created_at) VALUES ('old', 'insight', 'ordinary fact', 'active', 1)").run();
+    expect(() => enqueueEmbed(ctx.db, "memory", "old", unsafe)).toThrow(/remove.*credential/i);
+    expect(ctx.db.prepare("SELECT count(*) n FROM embed_queue").get()).toEqual({ n: 0 });
+    ctx.db.prepare("INSERT INTO embed_queue(owner_kind,owner_id,text,enqueued_at,tries) VALUES('memory','old',?,1,0)").run(unsafe);
+    queueMemory("good", "ordinary safe text");
+    const seen: string[] = [];
+    const embedder = { ...fakeEmbedder, async embed(texts: string[]) { seen.push(...texts); return texts.map(() => new Float32Array(384)); } };
+    expect(await drainEmbedQueue(ctx.db, embedder)).toBe(1);
+    expect(seen).toEqual(["ordinary safe text"]);
+    const row = ctx.db.prepare("SELECT text,tries FROM embed_queue WHERE owner_id='old'").get();
+    expect(row).toEqual({ text: "[omitted: unable to inspect text]", tries: 5 });
+    expect(JSON.stringify(row)).not.toContain(secret);
+    expect(ctx.db.prepare("SELECT count(*) n FROM memory_fts WHERE memory_fts MATCH ?").get("madeup12")).toEqual({ n: 0 });
+  });
+  it("refuses inputs that cannot be completely inspected", async () => {
+    ctx = makeMemDb();
+    const oversized = "x".repeat(4 * 1024 * 1024 + 1);
+    expect(() => enqueueEmbed(ctx.db, "memory", "old", oversized)).toThrow(/shorten/i);
+    ctx.db.prepare("INSERT INTO memory(uuid, category, content, status, created_at) VALUES ('old', 'insight', 'ordinary fact', 'active', 1)").run();
+    ctx.db.prepare("INSERT INTO embed_queue(owner_kind,owner_id,text,enqueued_at,tries) VALUES('memory','old',?,1,0)").run(oversized);
+    const seen: string[] = [];
+    await drainEmbedQueue(ctx.db, { ...fakeEmbedder, async embed(texts) { seen.push(...texts); return texts.map(() => new Float32Array(384)); } });
+    expect(seen).toEqual([]);
+    expect(ctx.db.prepare("SELECT text,tries FROM embed_queue").get()).toEqual({ text: "[omitted: unable to inspect text]", tries: 5 });
+  });
+  it("does not commit an old embedding when the queued text is replaced during inference", async () => {
+    ctx = makeMemDb();
+    queueMemory("old", "safe original text");
+    const unsafe = "plain ".repeat(11_000) + "\n" + ["pass", "word"].join("") + "=" + "madeup12".repeat(4);
+    let finish!: (vectors: Float32Array[]) => void;
+    const pending = drainEmbedQueue(ctx.db, { ...fakeEmbedder, embed: () => new Promise(resolve => { finish = resolve; }) });
+    ctx.db.prepare("UPDATE embed_queue SET text = ?, enqueued_at = 99 WHERE owner_id='old'").run(unsafe);
+    finish([new Float32Array(384)]);
+    expect(await pending).toBe(0);
+    expect(ctx.db.prepare("SELECT count(*) n FROM vector_map").get()).toEqual({ n: 0 });
+    const seen: string[] = [];
+    await drainEmbedQueue(ctx.db, { ...fakeEmbedder, async embed(texts) { seen.push(...texts); return texts.map(() => new Float32Array(384)); } });
+    expect(seen).toEqual([]);
+    expect(ctx.db.prepare("SELECT text,tries FROM embed_queue").get()).toEqual({ text: "[omitted: unable to inspect text]", tries: 5 });
+  });
   it("repairs missing native rows in bounded idempotent batches without an embedder", async () => {
     ctx = makeMemDb();
     ctx.db.loadVec();

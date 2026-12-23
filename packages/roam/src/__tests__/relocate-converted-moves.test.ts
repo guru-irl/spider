@@ -1,12 +1,13 @@
 // The converted fixture is shared; each case converts independent physical stores.
-import { OLD, LOCAL, SIBLING, NATIVE_KEY, body, convertedFixture, held, sessionData, runCase } from "./relocate-converted-fixture";
-import { readFileSync } from "node:fs";
+import { OLD, LOCAL, SIBLING, NATIVE_KEY, REPO, body, convertedFixture, held, sessionData, runCase } from "./relocate-converted-fixture";
+import { existsSync, readFileSync, renameSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { openDb, openDbReadOnly } from "@spider/db-core";
 import { commitChange } from "@spider/ledger";
 import { seedSession } from "@spider/db-core/roam/seed";
-import { readUpgrade } from "@spider/db-core/roam/upgrade-state";
+import { canonicalScopedJson } from "@spider/db-core/roam/scoped-prefix";
+import { readPlan, readUpgrade } from "@spider/db-core/roam/upgrade-state";
 import { HUB, BOX, WORK_KEY } from "../../../db-core/src/__tests__/fixtures/upgrade-plan";
 
 it("lets the hub reject a receiving row mismatch before committing the home", async () => {
@@ -157,6 +158,157 @@ it("syncs unsent box work after Stop advances the home epoch", async () => {
   expect(f.hub.options.ledger!.open(WORK_KEY).prepare("SELECT goal FROM ledger_work WHERE session_id=? AND goal=?")
     .get(OLD, "Work before Stop")).toBeDefined();
 }, 90_000);
+
+it("moves a new folder despite an unrelated missing planned store", async () => {
+  const f = await convertedFixture(), fresh = f.freshFolder();
+  const project = f.f.sources[0].projects[0].project;
+  renameSync(project, `${project}-removed`);
+  const result = await f.hub.services.relocate({ sessionId: fresh.id, destinationMachine: BOX });
+  expect(result, JSON.stringify(result)).toMatchObject({ ok: true, value: { home: { machineId: BOX } } });
+  expect(f.owners.get(fresh.id)?.map(owner => owner.machine)).toEqual([BOX]);
+}, 90_000);
+
+it("moves a new folder despite a missing hub-only planned store", async () => {
+  const f = await convertedFixture(), fresh = f.freshFolder();
+  const db = f.hub.options.globalDb, plan = readPlan(db);
+  db.prepare("UPDATE roam_ledger_upgrade SET proof=? WHERE k='[\"plan\"]'").run(canonicalScopedJson({ version: 1,
+    value: { ...plan, holders: plan.holders.filter(pin => pin.key !== WORK_KEY || pin.machine === HUB) } }));
+  const project = f.f.sources[0].projects[0].project;
+  renameSync(project, `${project}-removed`);
+  const result = await f.hub.services.relocate({ sessionId: fresh.id, destinationMachine: BOX });
+  expect(result, JSON.stringify(result)).toMatchObject({ ok: true, value: { home: { machineId: BOX } } });
+}, 120_000);
+
+it("first-moves an unbound agent despite an unrelated missing linked store", async () => {
+  const f = await convertedFixture(), fresh = f.freshFolder();
+  const first = await f.hub.services.relocate({ sessionId: fresh.id, destinationMachine: BOX });
+  expect(first, JSON.stringify(first)).toMatchObject({ ok: true });
+  f.addOldWork();
+  f.hub.options.globalDb.prepare("DELETE FROM session_bindings WHERE session_id=?").run(OLD);
+  renameSync(fresh.project, `${fresh.project}-removed`);
+  process.env.HOME = join(f.f.root, HUB); process.env.PI_CODING_AGENT_DIR = f.f.root;
+  const result = await f.hub.services.relocate({ sessionId: OLD, destinationMachine: BOX });
+  expect(result, JSON.stringify(result)).toMatchObject({ ok: true, value: { home: { machineId: BOX } } });
+}, 120_000);
+
+it("stops another agent despite an unrelated missing linked store", async () => {
+  const f = await convertedFixture({ liveHub: true }), fresh = f.freshFolder();
+  const first = await f.hub.services.relocate({ sessionId: fresh.id, destinationMachine: BOX });
+  expect(first, JSON.stringify(first)).toMatchObject({ ok: true });
+  f.addOldWork();
+  const out = await f.hub.services.relocate({ sessionId: OLD, destinationMachine: BOX });
+  expect(out, JSON.stringify(out)).toMatchObject({ ok: true });
+  if (!out.ok) throw new Error("Move failed");
+  renameSync(fresh.project, `${fresh.project}-removed`);
+  process.env.HOME = join(f.f.root, HUB); process.env.PI_CODING_AGENT_DIR = f.f.root;
+  const stopped = await f.hub.services.stop({ operationId: "stop-with-missing-other", sessionId: OLD, machineId: BOX,
+    homeEpoch: out.value.home.epoch, mode: "graceful" });
+  expect(stopped, JSON.stringify(stopped)).toMatchObject({ outcome: "pending", homeState: "stopped" });
+}, 120_000);
+
+it("returns another running agent despite an unrelated missing linked store", async () => {
+  const f = await convertedFixture(), fresh = f.freshFolder();
+  const first = await f.hub.services.relocate({ sessionId: fresh.id, destinationMachine: BOX });
+  expect(first, JSON.stringify(first)).toMatchObject({ ok: true });
+  f.addOldWork();
+  const out = await f.hub.services.relocate({ sessionId: OLD, destinationMachine: BOX });
+  expect(out, JSON.stringify(out)).toMatchObject({ ok: true });
+  renameSync(fresh.project, `${fresh.project}-removed`);
+  process.env.HOME = join(f.f.root, HUB); process.env.PI_CODING_AGENT_DIR = f.f.root;
+  const returned = await f.hub.services.relocate({ sessionId: OLD, destinationMachine: HUB });
+  expect(returned, JSON.stringify(returned)).toMatchObject({ ok: true, value: { home: { machineId: HUB } } });
+}, 120_000);
+
+it("refuses before Stop when the returning agent's own store is missing", async () => {
+  const f = await convertedFixture(), fresh = f.freshFolder();
+  const out = await f.hub.services.relocate({ sessionId: fresh.id, destinationMachine: BOX });
+  expect(out, JSON.stringify(out)).toMatchObject({ ok: true });
+  const stops = f.stops.length;
+  renameSync(fresh.project, `${fresh.project}-removed`);
+  const result = await f.hub.services.relocate({ sessionId: fresh.id, destinationMachine: HUB });
+  expect(result, JSON.stringify(result)).toMatchObject({ ok: false });
+  expect(f.stops).toHaveLength(stops);
+  expect(f.owners.get(fresh.id)?.map(owner => owner.machine)).toEqual([BOX]);
+  expect(existsSync(fresh.projectFile)).toBe(false);
+}, 90_000);
+
+it("does not stop a moved agent when its missing store has a decoy session elsewhere", async () => {
+  const f = await convertedFixture({ liveHub: true }), fresh = f.freshFolder();
+  const first = await f.hub.services.relocate({ sessionId: fresh.id, destinationMachine: BOX });
+  if (!first.ok || !("placement" in first.value)) throw new Error(`Other move failed: ${JSON.stringify(first)}`);
+  f.addOldWork();
+  const out = await f.hub.services.relocate({ sessionId: OLD, destinationMachine: BOX });
+  expect(out, JSON.stringify(out)).toMatchObject({ ok: true });
+  if (!out.ok) throw new Error("Move failed");
+  const decoy = f.hub.options.ledger!.open(first.value.placement.stores[0]);
+  decoy.exec("UPDATE roam_meta SET capture_enabled=0");
+  try { decoy.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES (?,1,?)").run(OLD, HUB); }
+  finally { decoy.exec("UPDATE roam_meta SET capture_enabled=1"); }
+  process.env.HOME = join(f.f.root, HUB); process.env.PI_CODING_AGENT_DIR = f.f.root;
+  const duplicate = await f.hub.services.stop({ operationId: "stop-with-two-matches", sessionId: OLD, machineId: BOX,
+    homeEpoch: out.value.home.epoch, mode: "graceful" });
+  expect(duplicate, JSON.stringify(duplicate)).toMatchObject({ outcome: "refused" });
+  expect(await f.hub.homes.read(OLD)).toMatchObject({ state: "running", epoch: out.value.home.epoch });
+  f.hub.options.globalDb.prepare("DELETE FROM session_bindings WHERE session_id=?").run(OLD);
+  const project = f.f.sources[0].projects[0].project;
+  renameSync(project, `${project}-removed`);
+  process.env.HOME = join(f.f.root, HUB); process.env.PI_CODING_AGENT_DIR = f.f.root;
+  const stopped = await f.hub.services.stop({ operationId: "stop-missing-with-decoy", sessionId: OLD, machineId: BOX,
+    homeEpoch: out.value.home.epoch, mode: "graceful" });
+  expect(stopped, JSON.stringify(stopped)).toMatchObject({ outcome: "refused" });
+  expect(await f.hub.homes.read(OLD)).toMatchObject({ machineId: BOX, state: "running", epoch: out.value.home.epoch });
+}, 120_000);
+
+it("ignores an unrelated store sync failure on a first move", async () => {
+  const f = await convertedFixture(), fresh = f.freshFolder();
+  const first = await f.hub.services.relocate({ sessionId: fresh.id, destinationMachine: BOX });
+  if (!first.ok || !("placement" in first.value)) throw new Error(`Other move failed: ${JSON.stringify(first)}`);
+  f.addOldWork();
+  const failure = { code: 1 as const, reason: "Fixture failure", operationId: "fixture", home: null, epoch: null,
+    repairCommand: null, value: null, storeKey: first.value.placement.stores[0] };
+  vi.spyOn(f.hub.sync, "sync").mockResolvedValueOnce([failure]);
+  const out = await f.hub.services.relocate({ sessionId: OLD, destinationMachine: BOX });
+  expect(out, JSON.stringify(out)).toMatchObject({ ok: true, value: { home: { machineId: BOX } } });
+  expect(f.owners.get(OLD)?.map(owner => owner.machine)).toEqual([BOX]);
+}, 120_000);
+
+it("keeps first-move failures in the agent's stores and global store blocking", async () => {
+  const f = await convertedFixture();
+  f.addOldWork();
+  const sync = vi.spyOn(f.hub.sync, "sync");
+  const failure = { code: 1 as const, reason: "Fixture failure", operationId: "fixture", home: null, epoch: null,
+    repairCommand: null, value: null };
+  for (const storeKey of [WORK_KEY, REPO, "global", undefined] as const) {
+    sync.mockResolvedValueOnce([{ ...failure, ...(storeKey && { storeKey }) }]);
+    const result = await f.hub.services.relocate({ sessionId: OLD, destinationMachine: BOX });
+    expect(result, JSON.stringify({ storeKey, result })).toMatchObject({ ok: false, step: "check" });
+    expect(f.stops).toEqual([]);
+    expect(f.owners.get(OLD)?.map(owner => owner.machine)).toEqual([HUB]);
+  }
+  sync.mockRestore();
+  const out = await f.hub.services.relocate({ sessionId: OLD, destinationMachine: BOX });
+  expect(out, JSON.stringify(out)).toMatchObject({ ok: true });
+}, 120_000);
+
+it("refuses a failed global sync after joining a new receiver before Stop", async () => {
+  const f = await convertedFixture(), fresh = f.freshFolder();
+  const realSync = f.hub.sync.sync.bind(f.hub.sync);
+  let calls = 0;
+  const sync = vi.spyOn(f.hub.sync, "sync").mockImplementation(async (...args) => {
+    const results = await realSync(...args);
+    if (++calls === 2) return [...results, { code: 1 as const, reason: "Fixture failure", operationId: "fixture", home: null,
+      epoch: null, repairCommand: null, value: null, storeKey: "global" as const }];
+    return results;
+  });
+  const result = await f.hub.services.relocate({ sessionId: fresh.id, destinationMachine: BOX });
+  expect(calls).toBeGreaterThanOrEqual(2);
+  expect(result, JSON.stringify(result)).toMatchObject({ ok: false, step: "check", refusal: { code: "home-unavailable" } });
+  expect(f.stops).toEqual([]);
+  expect(f.owners.get(fresh.id)?.map(owner => owner.machine)).toEqual([HUB]);
+  sync.mockRestore();
+  const moved = await f.hub.services.relocate({ sessionId: fresh.id, destinationMachine: BOX });
+  expect(moved, JSON.stringify(moved)).toMatchObject({ ok: true });
+}, 120_000);
 
 it("admits Stop for a moved agent from a folder created after upgrade", async () => {
   const f = await convertedFixture({ liveHub: true }), fresh = f.freshFolder();

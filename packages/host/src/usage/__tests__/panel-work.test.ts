@@ -145,11 +145,12 @@ it('keeps the last good balance while a poll is pending or failed', async () => 
   expect(panel()).toMatchObject({ pace: { used: null, budget: null }, updatedAt: null });
 });
 
-it('never assigns a modern account discrepancy to a session without payer evidence', async () => {
+it('keeps the single-period panel correction after the first new poll', async () => {
+  await boot();
+  expect(panel()).toMatchObject({ monthCost: { credits: 5 }, pace: { used: 1300, ratePerDay: 150, budget: 5000 } });
   f.db.exec(`INSERT INTO poll_attempts(attempt_id,source_sequence,state,finished_at,sampled_at,login,credits_used,reset_date)
     SELECT 'success-'||rowid,rowid,'ok',ts,ts,account_login,credits_used,reset_date FROM counter_snapshots`);
-  await boot();
-  expect(panel()).toMatchObject({ monthCost: { credits: 10 }, pace: { used: 1300, ratePerDay: 150 } });
+  expect(panel()).toMatchObject({ monthCost: { credits: 5 }, pace: { used: 1300, ratePerDay: 150, budget: 5000 } });
 });
 
 it('does not reuse a fit after an equal-time correction changes the login in place', async () => {

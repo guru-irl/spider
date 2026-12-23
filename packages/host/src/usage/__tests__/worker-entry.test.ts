@@ -679,6 +679,27 @@ it("publishes the last fresh balance even when the latest poll failed", async ()
   } finally { counter.release(); store.close(); }
 });
 
+it("keeps the footer correction after the first poll for one local period", async () => {
+  const c = command(), p = port(), store = openUsageLedger(c.roots.ledgerFile);
+  try {
+    store.apply(dashboardBatch([dashboardCall("corrected", { ts: at - 1000, price: { status: "priced", aic: 1000,
+      components: { input: 1000, output: 0, cacheRead: 0, cacheWrite: 0 }, rateVersion: "fixture", tier: "base", confidence: "estimated" } })]));
+    store.insertCounter({ ...seat, ts: at - 86400000, creditsUsed: 0, raw: {} });
+    store.insertCounter({ ...seat, ts: at, creditsUsed: 500, raw: {} });
+    await bootUsageWorker(p as unknown as MessagePort, c, { now: () => at, discover: async () => ({ sources: [], runs: [], errors: [] }) });
+    const before = await snapshotWhen(p, value => value.responseMetadataBackfill === "complete");
+    expect(before).toMatchObject({ monthUsed: 500, calibration: { factor: 0.5 } });
+    const counter = acquireUsageLease(store, "counter", "fixture-owner", () => at, 120000)!;
+    try {
+      expect(counter.claimPoll(at, 600000)).toBe(true);
+      expect(counter.saveIfCurrent(at, { ...seat, ts: at, creditsUsed: 500, raw: {} })).toBe(true);
+      p.emit("message", { type: "refresh" });
+      const after = await snapshotWhen(p, value => value !== before);
+      expect(after).toMatchObject({ monthUsed: 500, calibration: { factor: 0.5 } });
+    } finally { counter.release(); }
+  } finally { store.close(); }
+});
+
 it("a follower fences the prior publication even when the next login reports identical numbers", async () => {
   const c = command(), owner = port(), follower = port(), store = openUsageLedger(c.roots.ledgerFile);
   const reading = { ...seat, ts: at, creditsUsed: 500, entitlement: 900, raw: { login: "opaque.invalid" } };

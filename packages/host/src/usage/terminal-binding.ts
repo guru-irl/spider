@@ -53,8 +53,8 @@ export function terminalBinding(db: Db, now: number): TerminalBinding {
   // identical timestamp and balance) makes the configured budget ambiguous.
   const budgetBound = !db.prepare("SELECT 1 FROM main.counter_snapshots WHERE lower(trim(account_login)) IS NOT ? LIMIT 1").get(series.account);
   // The old fitter has no payer or period dimension. It is usable only on a
-  // single legacy series, never for new evidence with unknown assignments.
-  const legacy = !peer && !attempt && budgetBound && !db.prepare(`SELECT 1 FROM main.counter_snapshots
+  // single local series and reset period, including after a new successful poll.
+  const legacy = !peer && budgetBound && !db.prepare(`SELECT 1 FROM main.counter_snapshots
     WHERE ts<? OR substr(reset_date,1,10) IS NOT ? LIMIT 1`).get(period.start, latest.resetDate);
   const key = JSON.stringify([series.account, series.resetEnd, budgetBound, legacy]);
   const revision = createHash("sha256").update(JSON.stringify([key, row])).digest("hex");

@@ -988,32 +988,20 @@ it("reports a remote ask's route refusal without a local fallback", async () => 
   } finally { await f.cleanup(); }
 });
 
-it("reports a receiver's refusal of a remote ask", async () => {
+it.each([
+  ["reports a receiver's refusal of a remote ask", "ask", "offline", "Session is not connected. No message was queued."],
+  ["reports a receiver's moving refusal without claiming a send", "send", "moving", "Session is moving. Retry after it settles."],
+] as const)("%s", async (_name, action, code, text) => {
   const prepare: LinkSessionPort["prepareLinkTarget"] = async () => ({
     kind: "remote", label: "b/ben", target: { machine: "box.invalid", machineId: "remote-machine", id: "ben", name: "ben" },
-    async send(message) { return { kind: "socket_delivered", id: message.id }; },
-    async ask(message) { return { kind: "refused", code: "offline", id: message.id }; },
+    async send(message) { return action === "send" ? { kind: "refused", code, id: message.id } : { kind: "socket_delivered", id: message.id }; },
+    async ask(message) { return action === "ask" ? { kind: "refused", code, id: message.id } : { kind: "no_reply", id: message.id }; },
   });
   const f = await fixture({ homeEpoch: () => 7, registerLink: () => true, forSession: () => ({ prepareLinkTarget: prepare, reply: async (_id, message) => ({ kind: "unknown", id: message.id }) }) });
   try {
-    const result = await f.tool.execute("ask", { action: "ask", to: "b/ben", message: "hello" }, new AbortController().signal, undefined, f.ctx);
-    expect(result.content[0].text).toBe("Session is not connected. No message was queued.");
-    expect(result.details).toMatchObject({ error: true, code: "offline" });
-    expect(f.entries.some(entry => entry.type === "intercom_sent")).toBe(false);
-  } finally { await f.cleanup(); }
-});
-
-it("reports a receiver's moving refusal without claiming a send", async () => {
-  const prepare: LinkSessionPort["prepareLinkTarget"] = async () => ({
-    kind: "remote", label: "b/ben", target: { machine: "box.invalid", machineId: "remote-machine", id: "ben", name: "ben" },
-    async send(message) { return { kind: "refused", code: "moving", id: message.id }; },
-    async ask(message) { return { kind: "no_reply", id: message.id }; },
-  });
-  const f = await fixture({ homeEpoch: () => 7, registerLink: () => true, forSession: () => ({ prepareLinkTarget: prepare, reply: async (_id, message) => ({ kind: "unknown", id: message.id }) }) });
-  try {
-    const result = await f.tool.execute("send", { action: "send", to: "b/ben", message: "hello" }, new AbortController().signal, undefined, f.ctx);
-    expect(result.content[0].text).toBe("Session is moving. Retry after it settles.");
-    expect(result.details).toMatchObject({ error: true, code: "moving" });
+    const result = await f.tool.execute(action, { action, to: "b/ben", message: "hello" }, new AbortController().signal, undefined, f.ctx);
+    expect(result.content[0].text).toBe(text);
+    expect(result.details).toMatchObject({ error: true, code });
     expect(f.entries.some(entry => entry.type === "intercom_sent")).toBe(false);
   } finally { await f.cleanup(); }
 });

@@ -12,6 +12,8 @@ export type DashboardSources = Readonly<{
   scope: AccountScope;
   multipleAccounts: boolean;
   projected: boolean;
+  /** With no local assignments a named payer has no visible calls. */
+  emptyCalls: boolean;
   calls: string;
   counters: string;
   attempts: string;
@@ -41,6 +43,9 @@ function accountId(stream: Stream, login: string): string {
  * The global coverage graph must never be built from a payer's subset. */
 function makeSources(db: Db, version: number, scope: AccountScope, stream?: Stream, loginSql?: string, projected = false): DashboardSources {
   const stored = version >= 3, scoped = scope.kind !== "all";
+  const noAssignments = !projected && (version < 8 || !db.prepare("SELECT 1 FROM account_assignments LIMIT 1").get());
+  const emptyCalls = scope.kind === "account" && noAssignments;
+  const allCalls = scope.kind === "all" || (scope.kind === "unknown" && noAssignments);
   const history = projected ? "usage_projected_account_history" : "account_history";
   const sessionTable = projected ? "usage_projected_sessions" : "sessions";
   const runTable = projected ? "usage_projected_runs_meta" : "runs_meta";
@@ -48,8 +53,8 @@ function makeSources(db: Db, version: number, scope: AccountScope, stream?: Stre
   const attemptTable = projected ? "usage_projected_poll_attempts" : "poll_attempts";
   const callPredicate = (alias: string) => {
     if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(alias)) throw new DashboardQueryError("internal");
-    if (!scoped) return "1";
-    if (!stream) return scope.kind === "unknown" ? "1" : "0";
+    if (allCalls) return "1";
+    if (emptyCalls || !stream) return "0";
     const payer = `(SELECT CASE WHEN count(*)=1 AND kind='inferred' THEN nullif(account,'') END
       FROM ${history} WHERE call_id=${alias}.id)`;
     return scope.kind === "unknown" ? `${payer} IS NULL` : loginSql ? `${payer}=${loginSql}` : "0";
@@ -60,12 +65,12 @@ function makeSources(db: Db, version: number, scope: AccountScope, stream?: Stre
   const metadata = `WITH RECURSIVE visible AS MATERIALIZED (SELECT session_id,run_id FROM ${calls}),
     ancestry(id) AS (SELECT run_id FROM visible WHERE run_id IS NOT NULL
       UNION SELECT r.parent_run_id FROM ${runTable} r JOIN ancestry a ON a.id=r.id WHERE r.parent_run_id IS NOT NULL)`;
-  const sessions = !scoped ? sessionTable : `(${metadata},
+  const sessions = allCalls ? sessionTable : emptyCalls ? `(SELECT * FROM ${sessionTable} WHERE 0)` : `(${metadata},
     owners(id) AS (SELECT session_id FROM visible UNION SELECT session_id FROM ${runTable} WHERE id IN ancestry
       UNION SELECT s.owner_session_id FROM ${sessionTable} s JOIN owners o ON o.id=s.id WHERE s.owner_session_id IS NOT NULL)
     SELECT * FROM ${sessionTable} WHERE id IN owners)`;
-  const runs = !scoped ? runTable : `(SELECT * FROM ${runTable} WHERE id IN (SELECT run_id FROM ${calls}))`;
-  const ownerRuns = !scoped ? runTable : `(${metadata}
+  const runs = allCalls ? runTable : emptyCalls ? `(SELECT * FROM ${runTable} WHERE 0)` : `(SELECT * FROM ${runTable} WHERE id IN (SELECT run_id FROM ${calls}))`;
+  const ownerRuns = allCalls ? runTable : emptyCalls ? `(SELECT * FROM ${runTable} WHERE 0)` : `(${metadata}
     SELECT id,session_id,parent_run_id,role,agent FROM ${runTable} WHERE id IN ancestry)`;
   const filter = (column: "account_login" | "login") => !scoped ? "1" : scope.kind === "unknown"
     ? `nullif(trim(${column}),'') IS NULL` : loginSql ? `lower(trim(${column}))=${loginSql}` : "0";
@@ -78,7 +83,7 @@ function makeSources(db: Db, version: number, scope: AccountScope, stream?: Stre
         NULL AS entitlement,NULL AS remaining,NULL AS reset_date WHERE 0)`;
   let mixed: boolean | undefined;
   const sources: DashboardSources = {
-    scope, projected, calls, sessions, runs, ownerRuns, counters, attempts, callPredicate,
+    scope, projected, emptyCalls, calls, sessions, runs, ownerRuns, counters, attempts, callPredicate,
     get multipleAccounts() {
       if (scoped) return false;
       // An older account can still have an overlapping billing period, but

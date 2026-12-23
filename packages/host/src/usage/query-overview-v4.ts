@@ -5,7 +5,7 @@ import type { CounterSnapshot } from "./ledger.js";
 import { billingPeriod, computePace } from "./billing-pace.js";
 import { latestPaceCounter, projectAccountPace, readPaceHistoryFromDb } from "./pace-history.js";
 import { DAY_MS, invalidQuery, safeTimestamp, validateParams } from "./dashboard-selection.js";
-import { flowFromCube, modelRows, readUsageCube, sessionRows, type UsageCube } from "./query-redesign-shared.js";
+import { flowFromCube, modelRows, readUsageCube, sessionRows, utcCubeTotal, type UsageCube } from "./query-redesign-shared.js";
 import { sourcesFor } from "./account-scope.js";
 import { resolveRange, timeBuckets } from "./time-buckets.js";
 
@@ -120,14 +120,17 @@ function unpricedReasons(ctx: DashboardQueryContext, cube: UsageCube, query: Ran
     WHERE c.price_status='unpriced' GROUP BY reason ORDER BY calls DESC,reason`).all(query.from, query.to, JSON.stringify(pieces)) as OverviewDataV4["unpriced"];
 }
 function overview(ctx: DashboardQueryContext, query: RangeQuery, now: number, snapshots: readonly CounterSnapshot[]): OverviewDataV4 {
-  const cube = readUsageCube(ctx, query), models = modelsWithNotes(cube, query);
   const billing = computePace({ now, snapshots, budget: undefined, correctedMonth: null, correctedWindow: null }).period;
   const month: RangeQuery = { range: "custom", from: billing.start, to: now, tz: "UTC", unit: "credits", buckets: [] };
-  const monthCube = readUsageCube(ctx, month);
   const window = { ...month, from: Math.max(billing.start, now - 7 * DAY_MS) };
-  const windowCube = window.from === month.from ? monthCube : readUsageCube(ctx, window);
+  const matches = (period: RangeQuery) => query.from === period.from && query.to === period.to;
+  const cube = readUsageCube(ctx, query, undefined, matches(month) || matches(window)), models = modelsWithNotes(cube, query);
+  const utc = utcCubeTotal(cube);
+  const monthCredits = matches(month) && utc !== undefined ? utc : readUsageCube(ctx, month).total.credits;
+  const windowCredits = window.from === month.from ? monthCredits
+    : matches(window) && utc !== undefined ? utc : readUsageCube(ctx, window).total.credits;
   const base = computePace({ now, snapshots, budget: !ctx.sources || ctx.scope?.kind === "account" ? ctx.monthlyBudget?.() : undefined,
-    correctedMonth: monthCube.total.credits, correctedWindow: windowCube.total.credits });
+    correctedMonth: monthCredits, correctedWindow: windowCredits });
   const pace = projectAccountPace(ctx, base, { start: window.from, end: now });
   return { range: query, bucketSize: bucketSize(query), pace, total: cube.total, buckets: cube.buckets,
     selectedTotal: cube.selectedTotal, models, unpriced: unpricedReasons(ctx, cube, query),

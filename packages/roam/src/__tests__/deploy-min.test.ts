@@ -235,6 +235,33 @@ it('logs skipped stores per peer without failing deploy or leaking paths', async
   expect(lines[0]).not.toContain('repo:fixture-19');
 });
 
+it.each([
+  // The round after a dropped link began after the agents stopped, so a quiet one is proof.
+  ['one dropped link', [3, 0], 2, undefined],
+  ['a dropped link before changes', [3, 'changed', 0], 3, undefined],
+  ['a dropped link after changes', ['changed', 3, 3, 0], 4, undefined],
+  ['a link that stays down', [3, 3, 3, 3, 3, 3], 6, 'Synchronization needs attention'],
+  ['a real failure', [1], 1, 'Synchronization needs attention'],
+  ['a real failure after a dropped link', [3, 1], 2, 'Synchronization needs attention'],
+] as const)('handles %s during deploy sync', async (_label, rounds, expected, message) => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  const base = { operationId: '', home: null, epoch: null, repairCommand: null };
+  let calls = 0;
+  const request = vi.spyOn(service, 'requestV0Services').mockReturnValue({ sync: async () => {
+    const round = rounds[calls++], code = round === 'changed' ? 0 : round;
+    const row = { ...base, code, reason: code ? 'Peer operation is pending reconciliation' : 'pushed', operationId: 'batch', value: null };
+    return { ...base, code, reason: code ? 'Synchronization needs attention' : 'Synchronization complete', value: { outcomes: round === 0 ? [] : [row] } };
+  } } as unknown as ReturnType<typeof service.requestV0Services>);
+  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+  onTestFinished(() => { vi.useRealTimers(); request.mockRestore(); log.mockRestore(); });
+  const dir = process.env.SPIDER_GLOBAL_ROOT!;
+  const site: Site = { root: dir, dir, machine: 'fixture.invalid', alias: 'hub', agentDir: dir, pkg: dir, trial: true, controller: '', run: 'fixture' };
+  const result = runDeploySite(site, 'sync').then(() => undefined, (error: Error) => error.message);
+  await vi.advanceTimersByTimeAsync(10 * 60_000);
+  expect(await result).toBe(message);
+  expect(calls).toBe(expected);
+});
+
 it('logs safe sync operation details without exposing untrusted fields', async () => {
   const row = { code: 1 as const, reason: 'agent-operation-failed', operationId: 'op-a', operationKind: 'stores',
     causeCode: 'ENOENT', home: null, epoch: null, repairCommand: null, value: null };

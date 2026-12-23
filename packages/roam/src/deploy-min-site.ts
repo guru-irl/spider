@@ -163,11 +163,15 @@ export async function waitDetached(files: { done: string; busy: string; failed: 
 const iso = (ms: number) => new Date(ms).toISOString();
 const phase = (timing: PeerSyncTiming['queue']) => timing ? `${iso(timing.start)}/${iso(timing.end)}/${Math.round(timing.ms)}ms` : '-';
 
+// A dropped link fails one round, but its transfers stay pending and the next
+// round finishes them. Give a flaky link a few more rounds before rolling back.
+const LINK_RETRIES = 5, LINK_PAUSE_MS = 30_000;
+
 async function syncDeploy(root: string): Promise<void> {
   // Use the staged deploy's client with the already-installed hub. The same
   // request works against older hubs; they just return no peer timestamps.
   const hub = requestV0Services(root, 600_000);
-  for (let round = 1; round <= 3; round++) {
+  for (let round = 1, complete = 0, dropped = 0; complete < 3; round++) {
     const prefix = `sync round=${round}`, start = Date.now(), started = performance.now();
     console.log(`${prefix} start=${iso(start)}`);
     let result: V0SyncOutcome | undefined;
@@ -206,9 +210,15 @@ async function syncDeploy(root: string): Promise<void> {
       }))].slice(0, 16);
       console.log(`${prefix} Synchronization needs attention code=${safe.code}${failure ? `. ${failure}` : ''}${causes.length ? `. Causes: ${causes.join(', ')}` : ''}${operations.length ? `. Operations: ${operations.join(', ')}` : ''}`);
     }
+    if (result?.code === 3 && dropped < LINK_RETRIES) {
+      console.log(`${prefix} link dropped; retry ${++dropped} of ${LINK_RETRIES}`);
+      await new Promise(done => setTimeout(done, LINK_PAUSE_MS));
+      continue;
+    }
     if (status !== 'ok') throw Error(status === 'failed' ? 'Synchronization needs attention' : 'The roaming hub is unavailable');
     // The first request can join a round that began before the writers stopped,
     // so only a later quiet round proves the stores it attempted had no transfers.
+    complete++;
     if (round > 1 && result?.value?.outcomes.length === 0) break;
   }
 }

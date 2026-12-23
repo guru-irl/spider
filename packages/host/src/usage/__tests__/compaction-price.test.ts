@@ -200,12 +200,21 @@ it("upgrades a v4 fixture preserving every earlier row, rowid, index and metadat
       .map(({ name }) => [name, old.prepare(`SELECT * FROM "${name}"`).all()]));
     const before = allRows(), rowids = old.prepare("SELECT rowid,id FROM calls ORDER BY rowid").all();
     const objects = old.prepare("SELECT type,name,sql FROM sqlite_master WHERE type IN ('index','trigger','view') ORDER BY type,name").all();
+    const widened = ["calls_period_read", "calls_provider_model_ts"];
+    const keys = (name: string) => (old.prepare(`PRAGMA index_xinfo('${name}')`).all() as { key: number }[]).filter(row => row.key === 1);
+    const indexFlags = (name: string) => old.prepare("SELECT name,\"unique\",origin,partial FROM pragma_index_list('calls') WHERE name=?").get(name);
+    const oldKeys = widened.map(keys), oldFlags = widened.map(indexFlags);
     migrateUsageLedger(old);
     expect(old.pragma("user_version")).toBe(USAGE_SCHEMA_VERSION); expect(allRows()).toEqual({ ...withV7Metadata(withV6Metadata(before)), response_metadata_import: [],
     ...legacyUsageFacts(old) });
     expect(old.prepare("SELECT rowid,id FROM calls ORDER BY rowid").all()).toEqual(rowids);
     const afterObjects = old.prepare("SELECT type,name,sql FROM sqlite_master WHERE type IN ('index','trigger','view') ORDER BY type,name").all() as { name: string }[];
-    expect(afterObjects.filter(row => (objects as { name: string }[]).some(old => old.name === row.name))).toEqual(objects);
+    expect(afterObjects.filter(row => !widened.includes(row.name) && (objects as { name: string }[]).some(old => old.name === row.name)))
+      .toEqual((objects as { name: string }[]).filter(row => !widened.includes(row.name)));
+    widened.forEach((name, i) => {
+      expect(indexFlags(name)).toEqual(oldFlags[i]);
+      expect(keys(name).slice(0, oldKeys[i]!.length)).toEqual(oldKeys[i]);
+    });
     expect(() => assertUsageSchemaVersion(old)).not.toThrow();
     old.prepare(`UPDATE calls SET provider='github-copilot',aic=10,price_status='priced',unpriced_reason=NULL,rate_version='pi-reported-cost-v1',tier='reported-cost',confidence='estimated' WHERE id='summary'`).run();
     expect(old.prepare("SELECT aic,aic_input,aic_output,aic_cache_read,aic_cache_write FROM calls WHERE id='summary'").get()).toEqual({ aic: 10, aic_input: null, aic_output: null, aic_cache_read: null, aic_cache_write: null });

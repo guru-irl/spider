@@ -601,16 +601,19 @@ export function agents(root: string, dir: string, alias: string, controller: str
     }
     const children = async () => (await presence.list()).filter(p => p.kind === 'child' && alive(p) !== false);
     const pending = again ? await children() : await drainChildren(children);
-    const live = (await presence.list()).filter(p => p.kind === 'top-level' && alive(p) !== false);
+    const discovered = (await presence.list()).filter(p => p.kind === 'top-level' && alive(p) !== false);
     const core = await observeCoreIdentity(binary, env);
+    const live: PresenceRecord[] = [], gone: PresenceRecord[] = [];
     const saved: Agent[] = [], captures: { agent: Agent; session: string; pid: number; birth: string }[] = [];
-    for (const p of live) {
+    for (const p of discovered) {
       let state = await probeLocalProcess(p.pid);
       for (let attempt = 1; state.kind === 'unknown' && attempt < 3; attempt++) {
         await delay(250);
         state = await probeLocalProcess(p.pid);
       }
-      if (state.kind !== 'live' || !state.pi || state.startIdentity !== p.startIdentity) throw Error(`Cannot identify Pi ${p.sessionId ?? p.pid} (PID ${p.pid})`);
+      if (state.kind === 'absent' || state.kind === 'live' && state.startIdentity !== p.startIdentity) { gone.push(p); continue; }
+      if (state.kind !== 'live' || !state.pi) throw Error(`Cannot identify Pi ${p.sessionId ?? p.pid} (PID ${p.pid})`);
+      live.push(p);
       const address = p.hcAddress, file = p.sessionFile;
       if (!address || !file) throw Error(`Cannot resume Pi ${p.pid}`);
       const header = await readSessionHeader(file);
@@ -639,29 +642,32 @@ export function agents(root: string, dir: string, alias: string, controller: str
     for (const a of saved) if (a.record.keep) await terminalKeep(core.socket, core.coreId, a.address, false);
     const targets = [...pending, ...live];
     let readings: (boolean | undefined)[] = [], retryUntil: number | undefined, unknown: PresenceRecord | undefined;
-    // Recheck the whole set after a retry, before signalling any member.
-    for (let attempt = 0; attempt < 3; attempt++) {
+    // Keep checking every target in each pass, within one shared retry window.
+    for (;;) {
       readings = [];
       for (const p of targets) {
         if (retryUntil !== undefined && performance.now() >= retryUntil) break;
         const reading = alive(p);
         readings.push(reading);
-        if (reading === undefined) { unknown = p; break; }
+        if (reading === undefined) { unknown = p; retryUntil ??= performance.now() + 30_000; }
       }
       if (readings.length === targets.length && !readings.includes(undefined)) break;
-      retryUntil ??= performance.now() + 5_000;
-      if (attempt === 2 || performance.now() >= retryUntil) throw Error(`Cannot verify Pi ${unknown!.sessionId ?? unknown!.pid} (PID ${unknown!.pid})`);
-      await delay(Math.min(250, retryUntil - performance.now()));
+      if (performance.now() >= retryUntil!) throw Error(`Cannot verify Pi ${unknown!.sessionId ?? unknown!.pid} (PID ${unknown!.pid})`);
+      await delay(Math.min(250, retryUntil! - performance.now()));
     }
     const stopped = [];
-    for (const [index, p] of targets.entries()) {
-      if (!readings[index]) continue;
-      try { process.kill(p.pid, 'SIGTERM'); }
-      catch (error) { if ((error as NodeJS.ErrnoException).code === 'ESRCH') continue; throw error; }
-      if (p.kind === 'child') stopped.push({ pid: p.pid, session: p.sessionId, transcript: p.sessionFile });
+    try {
+      for (const [index, p] of targets.entries()) {
+        if (!readings[index]) continue;
+        try { process.kill(p.pid, 'SIGTERM'); }
+        catch (error) { if ((error as NodeJS.ErrnoException).code === 'ESRCH') continue; throw error; }
+        if (p.kind === 'child') stopped.push({ pid: p.pid, session: p.sessionId, transcript: p.sessionFile });
+      }
+    } finally {
+      writeFileSync(join(dir, again ? 'rollback-signalled-children.json' : 'signalled-children.json'), JSON.stringify(stopped), { mode: 0o600 });
     }
     await waitFor(async () => !targets.some(p => alive(p) !== false) &&
-      !(await presence.list()).some(p => alive(p) !== false), 'Pi did not exit');
+      !(await presence.list()).some(p => !gone.some(g => g.pid === p.pid && g.startIdentity === p.startIdentity) && alive(p) !== false), 'Pi did not exit');
     writeFileSync(join(dir, again ? 'rollback-children.json' : 'stopped-children.json'), JSON.stringify(stopped));
     if (again) await quiet();
   }

@@ -11,8 +11,7 @@ import { commitChange, fitReply, readWork, searchLedger } from "@spider/ledger";
 import { readNotifications } from "../notifications/store";
 import { getAction, type SpiderArgs } from "../dispatch";
 import { createLedgerAssignments } from "../ledger/assignments";
-import { readLedgerScreen } from "../ledger/screen-read";
-import { registerStructuredTools, type AdapterTool } from "../structured-results";
+import { readLedgerBookmark } from "../ledger/screen-read";
 import { fixture, sessionId, add, machine } from "./ledger-parent-fixture";
 
 it("reports the store when a conversion is unfinished and accepts work after recovery", async () => {
@@ -84,22 +83,21 @@ it("replays the Pi call ID and continues one bounded field on the admitted conne
   expect(await f.execute(add)).toMatchObject({ isError: true, details: { rows: [] } });
 });
 
-it("searches the admitted parent's work through both tools only while the caller matches", async () => {
+it("searches the admitted parent's work only while the caller matches", async () => {
   const f = fixture();
   await f.start();
   expect((await f.execute(add, "create")).details.rows).toHaveLength(1);
-  const tools = new Map<string, AdapterTool>();
-  registerStructuredTools({ registerTool: tool => tools.set(tool.name, tool) }, f.tool as AdapterTool,
-    () => ({ secretScrub: true, injectionScan: true }));
   const search = { action: "search", query: "Ship", kinds: ["ledger"], limit: 1 } satisfies SpiderArgs;
   const first = await f.executePrepared(search);
   expect(first.details).toMatchObject({ cursor: expect.any(String), rows: [
     { kind: "ledger", snippet: "Ship", info: { source: "event", sessionId } },
   ] });
-  const next = await tools.get("spider_search")!.execute("next", { ...search, cursor: first.details.cursor }, undefined, undefined, f.ctx);
-  expect(next).toMatchObject({ structuredContent: { outcome: "ok", hits: [
+  const cursor = first.details.cursor;
+  if (cursor === undefined) throw Error("Search did not return a continuation");
+  const next = await f.executePrepared({ ...search, action: "search", cursor }, "next");
+  expect(next.details).toMatchObject({ rows: [
     { kind: "ledger", snippet: "Ship", info: { source: "work", sessionId } },
-  ] } });
+  ] });
   const denied = { isError: true, details: { rows: [] } };
   const wrongProject = await f.executePrepared(search, "cwd", undefined, { ...f.ctx, cwd: dirname(f.ctx.cwd) });
   expect(wrongProject).toMatchObject(denied);
@@ -339,7 +337,7 @@ it("rebinds reporting on a new activation, not an unrelated catalog change", asy
   expect(model.requestedIds).toEqual(["gpt-6-luna", "gpt-6-luna"]);
 });
 
-const esc = "\x1b", down = "\x1b[B", right = "\x1b[C";
+const esc = "\x1b", down = "\x1b[B", pageDown = "\x1b[6~";
 
 function historicalStatus(db: Db, session: string, version: number, headline: string, now: string[] = []) {
   db.prepare("INSERT INTO status_reports(session_id,version,report_json,created_at) VALUES(?,?,?,?)")
@@ -375,13 +373,12 @@ it("reads publications, copied evidence, retained reports and current PR pages w
   expect(f.text()).toContain("Released");
   expect(f.text()).not.toContain("Retained");
   expect(f.text("p")).toContain("#1");
-  expect(f.text()).not.toContain("#6");
-  expect(f.text(right)).toContain("#6");
+  expect(f.text()).toContain("#6");
   vi.advanceTimersByTime(2000);
   expect(f.text()).toContain("#6");
   expect(f.text(esc, "l")).toContain("Earlier");
   expect(f.text()).toContain("Retained");
-  expect(f.text(esc, down, "v", "\r")).toContain("https://example.org/then");
+  expect(f.text(esc, "v", "\r")).toContain("https://example.org/then");
   expect(f.text(esc, down, "\r")).toContain("Link unavailable");
   expect(f.text()).not.toContain("private");
   expect(f.fetchPullRequest).not.toHaveBeenCalled();
@@ -397,7 +394,7 @@ it("opens the selected work from a publication and clears content on shutdown", 
   await f.start();
   void f.commands.get("status")!.handler("", f.ctx);
   expect(f.text()).toContain("Released");
-  f.text(down, "\r");
+  f.text("\r");
   await vi.advanceTimersByTimeAsync(0);
   expect(f.text()).toContain("Verified");
   await f.stop();
@@ -425,7 +422,7 @@ it("drops the work transition when the session loses admission while the status 
   const f = published();
   await f.start();
   void f.commands.get("status")!.handler("", f.ctx);
-  f.text(down, "\r");
+  f.text("\r");
   f.gate.kind = "blocked";
   await vi.advanceTimersByTimeAsync(0);
   expect(f.text()).toBe("");
@@ -447,7 +444,7 @@ it("keeps copied evidence selected when a repaint precedes the commit signal", a
   const f = published();
   await f.start();
   void f.commands.get("status")!.handler("", f.ctx);
-  expect(f.text(down, "v")).toContain("Evidence A");
+  expect(f.text("v")).toContain("Evidence A");
   commitChange(f.db, f.owner, { ...add, goal: "New goal", operationId: "new-goal" });
   expect(f.text()).toContain("Evidence A");
   vi.advanceTimersByTime(2000);
@@ -466,7 +463,7 @@ it("pages a long retained report without exposing other sessions or requesting a
   expect(f.text()).toContain("No published report");
   expect(f.text("l")).toContain("First");
   expect(f.text()).not.toMatch(/Foreign|End of report/);
-  expect(f.text(right)).toContain("End of report");
+  expect(f.text(pageDown)).toContain("End of report");
   expect(f.text()).not.toContain("Foreign");
   expect(f.db.prepare("SELECT total_changes()").pluck().get()).toBe(before);
   expect(f.db.prepare("SELECT * FROM ledger_pending").all()).toEqual([]);
@@ -486,15 +483,15 @@ it("reads selected sessions inside screen snapshots without proof readiness", ()
         if (!db.raw.inTransaction) throw Error("Read outside the screen snapshot");
         return db.prepare(sql);
       } };
-      expect(readLedgerScreen({ ...selection, db: observed }, { kind: "active" })).toMatchObject({ rows: [] });
+      expect(readLedgerBookmark({ ...selection, db: observed }, { kind: "active" })).toMatchObject({ page: { rows: [] } });
     }
     selection.reader.sessionId = "sibling";
     for (const db of [f.db, readonly]) {
-      expect(readLedgerScreen({ ...selection, db }, { kind: "active" })).toMatchObject({ rows: [] });
+      expect(readLedgerBookmark({ ...selection, db }, { kind: "active" })).toMatchObject({ page: { rows: [] } });
     }
     home.verifySibling();
     for (const db of [f.db, readonly]) {
-      expect(readLedgerScreen({ ...selection, db }, { kind: "active" })).toMatchObject({ rows: [] });
+      expect(readLedgerBookmark({ ...selection, db }, { kind: "active" })).toMatchObject({ page: { rows: [] } });
     }
   } finally { readonly.close(); }
 });
@@ -510,7 +507,7 @@ it("opens an admitted session without a Ledger proof hold or notification", asyn
   expect(created.isError).not.toBe(true);
   expect((await f.execute({ action: "ledger", op: "list" })).details.rows.map(row => row.text)).toContain("Ship");
   void f.commands.get("ledger")!.handler("", f.ctx);
-  expect(f.text()).toContain("Parent");
+  expect(f.text()).toContain("Ship");
   expect(notices).toEqual([]);
   f.text("\u001b");
 });

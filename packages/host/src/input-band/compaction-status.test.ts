@@ -42,8 +42,10 @@ function session() {
   const api = { on: (name: string, handler: Function) => handlers.set(name, [...(handlers.get(name) ?? []), handler]) } as unknown as ExtensionAPI;
   const shared: { current?: { label: string; percent: number; threshold: number } } = {};
   const notices: { text: string; level: string }[] = [];
+  const config: Record<string, unknown> = {};
   const model = { provider: "demo", id: "opus", name: "Claude Opus 5.5", contextWindow: 200000 };
-  const registry = { find: (provider: string, id: string) => provider === model.provider && id === model.id ? model : undefined, getAll: () => [model], getAvailable: () => [model] };
+  const summary = { ...model, id: "summary", name: "GPT-6.3 Astra" };
+  const registry = { find: (provider: string, id: string) => [model, summary].find(m => m.provider === provider && m.id === id), getAll: () => [model, summary], getAvailable: () => [model, summary] };
   let usage = { percent: 30.2, tokens: 60400, contextWindow: 200000 };
   let pending: { onComplete: (result: unknown) => void; onError: (error: Error) => void } | undefined;
   let started: Promise<void> | undefined;
@@ -62,17 +64,18 @@ function session() {
   const ctx = {
     cwd: "/project", mode: "tui", hasUI: true, model, modelRegistry: registry,
     getContextUsage: () => usage,
-    sessionManager: { buildContextEntries: () => [] },
+    sessionManager: { buildContextEntries: () => [], getBranch: () => [] },
+    isProjectTrusted: () => true,
     ui: { theme, setEditorComponent() {}, getEditorComponent: () => undefined, notify: (text: string, level: string) => notices.push({ text, level }) },
     compact: (options: typeof pending) => { pending = options; started = view.handleEvent({ type: "compaction_start", reason: "manual" }); },
   };
-  registerInputBand(api, { CustomEditor, InteractiveMode, Spacer, Text }, () => ({}), shared);
-  registerCompaction(api, { readConfig: () => ({}), modelsPath, status: shared });
+  registerInputBand(api, { CustomEditor, InteractiveMode, Spacer, Text }, () => config, shared);
+  registerCompaction(api, { readConfig: () => config, modelsPath, status: shared });
   const emit = async (name: string, event: unknown = {}) => { for (const fn of handlers.get(name) ?? []) await fn(event, ctx); };
   const begin = async () => { await emit("agent_end"); await started; };
   const end = async () => { await view.handleEvent({ type: "compaction_end", reason: "manual", aborted: false, willRetry: false }); pending?.onComplete({}); };
   cleanup = () => { view.activeStatusIndicator?.dispose(); void emit("session_shutdown", { reason: "reload" }); };
-  return { ctx, view, editor, notices, emit, begin, end, registry,
+  return { ctx, view, editor, notices, emit, begin, end, registry, config,
     rows: (width: number) => plain(view.statusContainer.render(width)),
     setUsage: (percent: number) => { usage = { ...usage, percent }; },
     // Pi emits compaction_end before the extension compact callback receives the rejection.
@@ -204,4 +207,39 @@ it("leaves Escape wired to Pi's compaction abort and restores the original handl
   await f.view.handleEvent({ type: "compaction_end", reason: "manual", aborted: false, willRetry: false });
   f.editor.handleInput("\x1b");
   expect(f.originalEscape()).toBe(1);
+});
+
+// Break: a changed summary setting is ignored, or a failed model remains on Pi's fallback card.
+it("shows the configured native summary model and switches to the session model on fallback", async () => {
+  const f = session(); await f.emit("session_start", { reason: "startup" });
+  f.config["compaction.summaryModel"] = "demo/summary";
+  f.config["compaction.summaryThinking"] = "high";
+  await f.view.handleEvent({ type: "compaction_start", reason: "manual" });
+  expect(f.rows(100).join("\n")).toContain("GPT-6.3 Astra · high · 30.2% of context");
+  f.registry.getAvailable = () => [];
+  await f.emit("session_before_compact", { reason: "manual", signal: new AbortController().signal, branchEntries: [], preparation: {
+    messagesToSummarize: [], turnPrefixMessages: [], fileOps: { read: new Set(), written: new Set(), edited: new Set() },
+    settings: { reserveTokens: 1000 }, firstKeptEntryId: "kept", tokensBefore: 1000,
+  } });
+  expect(f.notices).toEqual([expect.objectContaining({ text: expect.stringContaining("model not available") })]);
+  const text = f.rows(100).join("\n");
+  expect(text).toContain("Claude Opus 5.5 · 30.2% of context");
+  expect(text).not.toContain("GPT-6.3 Astra");
+});
+
+it("shows the configured model for Pi's automatic compaction", async () => {
+  const f = session(); await f.emit("session_start", { reason: "startup" });
+  f.config["compaction.summaryModel"] = "demo/summary";
+  f.config["compaction.summaryThinking"] = "high";
+  await f.view.handleEvent({ type: "compaction_start", reason: "threshold" });
+  expect(f.rows(100).join("\n")).toContain("GPT-6.3 Astra · high · 30.2% of context");
+});
+
+// Break: an automatic trigger freezes the session model instead of the configured summary model.
+it("shows the configured model for a Spider-triggered native compaction", async () => {
+  const f = session(); await f.emit("session_start", { reason: "startup" });
+  f.config["compaction.summaryModel"] = "demo/summary";
+  f.config["compaction.summaryThinking"] = "high";
+  await f.begin();
+  expect(f.rows(100).join("\n")).toContain("GPT-6.3 Astra · high · 30.2% of context · threshold 30%");
 });

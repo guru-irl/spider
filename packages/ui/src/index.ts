@@ -69,7 +69,8 @@ export { renderProgressBar } from "./components/progress-bar";
 export { FULLSCREEN_READER_OVERLAY, ReaderPane, TabbedReader, type ReaderAnchor, type ReaderDocument, type ReaderEnvironment, type ReaderTab } from "./components/reader.js";
 export { coverTranscript, prepareTranscriptCover } from "./components/cover-transcript.js";
 export { DecisionScreen, renderDecisionPreview, type DecisionScreenPorts, type DecisionView, type ScreenDraft } from "./decisions/decision-screen.js";
-export { StatusScreen, statusAge, type StatusSeenSnapshot, type StatusView } from "./decisions/status-screen.js";
+export { statusAge } from "./screens/age.js";
+export { cutWords } from "./screens/work-rows.js";
 export { renderStatusPullRequest, type StatusPullRequest } from "./decisions/status-pull-request.js";
 export type { DockLink } from "./decisions/links.js";
 export { renderTable } from "./components/table";
@@ -112,4 +113,4 @@ export { buildConfigModel, readPath } from "./screens/config-model";
 export type { ConfigFieldRow, ConfigGroupModel } from "./screens/config-model";
 export { renderConfig, ConfigView } from "./screens/config-view";
 
-export { ledgerScreen, type LedgerPage, type LedgerWork, type LedgerView, type LedgerAction } from "./screens/ledger.js";
+export { ledgerScreen, type LedgerPage, type LedgerWork, type LedgerDetail, type LedgerView, type LedgerAction } from "./screens/ledger.js";

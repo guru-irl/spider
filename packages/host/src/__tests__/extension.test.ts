@@ -593,6 +593,15 @@ describe("spider extension entry", () => {
     }
   });
 
+  it("tells report authors which ended work to leave out in both tool descriptions", () => {
+    const pi = fakePi();
+    spiderExtension(withPiEvents(pi as never), hostUnitPorts);
+    const tool = pi._tools.spider as { description: string; parameters: { properties: Record<string, any> } };
+    const guidance = "Leave out abandoned work and all but the ten newest deliveries since the last report.";
+    expect(tool.description).toContain(guidance);
+    expect(tool.parameters.properties.op.description).toContain(guidance);
+  });
+
   it("registers the 'spider' tool with a plain label alongside the file tool overrides", () => {
     const pi = fakePi();
     spiderExtension(withPiEvents(pi as never), hostUnitPorts);
@@ -839,7 +848,7 @@ describe("spider extension entry", () => {
     const screens: string[] = [];
     const custom: ExtensionUIContext["custom"] = factory => new Promise(resolve => {
       const tui = { terminal: { rows: 40, columns: 120 }, requestRender() {} } as unknown as TUI;
-      const theme = { fg: (_: string, text: string) => text, bold: (text: string) => text } as Theme;
+      const theme = { fg: (_: string, text: string) => text, bg: (_: string, text: string) => text, bold: (text: string) => text } as Theme;
       const overlay = factory(tui, theme, {} as never, resolve) as Component;
       screens.push(stripTerminalSequences(overlay.render(120).join("\n")));
       overlay.handleInput?.("\x1b");

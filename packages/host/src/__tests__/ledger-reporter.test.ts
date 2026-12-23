@@ -8,7 +8,7 @@ import {
 import { addRoamSchema } from "@spider/db-core/roam/schema";
 import { scratchDbPath } from "@spider/db-core/testutil";
 import {
-  assertSnapshotCurrent, attachResult, bindAssignment, commitChange, leaseSnapshot, previous, previousRow,
+  assertSnapshotCurrent, attachResult, bindAssignment, commitChange, leaseSnapshot, nextPreviousPosition, previous, previousRow,
   publishReport, readAssignment, readSnapshotPage, readWork, requestReport, submitDraft, unresolved, type Owner, type SnapshotPorts, type Transition,
 } from "@spider/ledger";
 import * as ledger from "@spider/ledger";
@@ -503,7 +503,7 @@ function publicationFixture() {
   const { db, input, run } = fixture(0);
   installLedgerReviewSchema(db);
   installLedgerPublicationSchema(db);
-  input.ports = { previous, previousRow, unresolved,
+  input.ports = { previous, previousRow, nextPreviousPosition, unresolved,
     isCurrentRun: (who, group, runId) => who.sessionId === owner.sessionId && group === input.request && runId === input.runId };
   input.maxTurns = 64;
   return { db, input, run };
@@ -551,7 +551,7 @@ it("stages and publishes a large digest against a sibling commit", () => {
     goal: `Goal ${i}`, doneWhen: "Verified", next: "Test" });
   const snapshot = leaseSnapshot(db, owner, input.request, input.runId, input.ports);
   expect(snapshot.requiredWorkCount).toBe(64);
-  competeOnce(db, "FROM ledger_snapshot_sources", () => ledger.stageLedgerDigest(snapshot));
+  competeOnce(db, "FROM ledger_snapshot_sources", () => ledger.stageLedgerDigest(snapshot, text => text));
   expect(publishReport(db, owner, { snapshot }).version).toBe(1);
 });
 
@@ -571,6 +571,62 @@ function writer() {
   }, async () => JSON.stringify({ text: "Overview", unresolvedReviewCount: 0 }));
   return { model, prompts };
 }
+
+function addReportWork(db: Db, goal: string) {
+  return commitChange(db, owner, { op: "add", operationId: goal, goal, doneWhen: "Verified", next: "Check" });
+}
+
+it("uses the model for nine live items after closing 1,059", async () => {
+  const { db, input, run } = publicationFixture();
+  const live = db.transaction(() => {
+    for (let i = 0; i < 1059; i++) {
+      const work = addReportWork(db, `Closed ${i}`);
+      commitChange(db, owner, { op: "abandon", id: work.id, operationId: `close-${i}`,
+        expectedRevision: work.revision, reason: "Stopped" });
+    }
+    return Array.from({ length: 9 }, (_, i) => addReportWork(db, `Live ${i}`));
+  })();
+  input.request = requestReport(db, owner, { eventId: "after-cleanup", ready: true });
+  const { model, prompts } = writer();
+  const result = await run(model);
+  expect(prompts).toHaveLength(9);
+  expect(prompts.map(prompt => JSON.parse(prompt).work.goal).sort()).toEqual(live.map((_, i) => `Live ${i}`));
+  expect(result.status).toBe("staged");
+  if (result.status !== "staged") return;
+  expect(result.snapshot.requiredWorkCount).toBe(9);
+  publishReport(db, owner, result);
+  expect(publishedRow(db, 1, 0).text).toBe("Overview\n1059 items were closed.");
+  expect(previousRow(db, owner, 1, 9, 0)).not.toBeNull();
+  expect(previousRow(db, owner, 1, 10, 0)).toBeNull();
+});
+
+it("drafts the ten newest deliveries and counts the other fifteen", async () => {
+  const { db, input, run } = publicationFixture();
+  const works = db.transaction(() => {
+    const works = Array.from({ length: 25 }, (_, i) => addReportWork(db, `Delivery ${i}`));
+    // Deliver in reverse order so display order cannot determine inclusion.
+    for (const work of [...works].reverse()) {
+      const active = commitChange(db, owner, { op: "record", id: work.id, operationId: `check-${work.id}`,
+        expectedRevision: work.revision, checkpoint: "Checked" });
+      commitChange(db, owner, { op: "deliver", id: active.id, operationId: `deliver-${active.id}`,
+        expectedRevision: active.revision, outcome: "Shipped", verification: proof });
+    }
+    const closed = addReportWork(db, "Closed");
+    commitChange(db, owner, { op: "abandon", id: closed.id, operationId: "close-one", expectedRevision: 1, reason: "Stopped" });
+    return works;
+  })();
+  input.request = requestReport(db, owner, { eventId: "after-deliveries", ready: true });
+  const { model, prompts } = writer();
+  const result = await run(model);
+  expect(prompts.map(prompt => JSON.parse(prompt).work.goal).sort()).toEqual(Array.from({ length: 10 }, (_, i) => `Delivery ${i}`));
+  expect(result.status).toBe("staged");
+  if (result.status !== "staged") return;
+  expect(result.snapshot.requiredWorkCount).toBe(10);
+  publishReport(db, owner, result);
+  expect(publishedRow(db, 1, 0).text).toBe("Overview\n1 item was closed and 15 more were finished.");
+  expect(Array.from({ length: 10 }, (_, i) => publishedRow(db, 1, i + 1).id)).toEqual(works.slice(0, 10).map(work => work.id));
+  expect(previousRow(db, owner, 1, 11, 0)).toBeNull();
+});
 
 function mixedWork({ db, input }: ReturnType<typeof publicationFixture>) {
   const ids: string[] = [];
@@ -734,10 +790,184 @@ it("publishes the full Ledger beyond the model budget without dropping evidence 
   if (result.status !== "staged") return;
   expect(publishReport(db, owner, result).coveredRevision).toBe(active.ownerRevision);
   expect(publishedRow(db, 1, 0).text).toContain("1059 next");
-  expect(publishedRow(db, 1, 1)).toMatchObject({ goal: "Queued 0", nextAction: "Inspect" });
-  expect(publishedRow(db, 1, 1060)).toMatchObject({ id: active.id, text: expect.stringContaining("Tests passed"),
+  expect(publishedRow(db, 1, 1)).toMatchObject({ goal: "Queued 0", nextAction: "Inspect", text: "No checkpoint yet." });
+  expect(publishedRow(db, 1, 1060)).toMatchObject({ id: active.id, text: "Tests passed",
     references: [expect.objectContaining(proof)] });
   expect(previousRow(db, owner, 1, 1061, 0)).toBeNull();
+});
+
+it("publishes a blocked-first digest for 64 live items without cutting a word", async () => {
+  const { db, input, run } = publicationFixture();
+  db.transaction(() => {
+    for (let i = 1; i <= 54; i++) addReportWork(db, `Next goal ${i}`);
+    for (let i = 1; i <= 7; i++) {
+      const work = addReportWork(db, `Ongoing goal ${i}`);
+      commitChange(db, owner, { op: "record", id: work.id, operationId: `record-${i}`,
+        expectedRevision: work.revision, checkpoint: `Checked ${i}` });
+    }
+    const goals = ["Review the deployment plan and confirm the remaining release details with the team", "Review access", "x".repeat(80)];
+    for (const goal of goals) {
+      const work = addReportWork(db, goal);
+      const active = commitChange(db, owner, { op: "record", id: work.id, operationId: `start-${work.id}`,
+        expectedRevision: work.revision, checkpoint: "Reviewed the plan" });
+      commitChange(db, owner, { op: "block", id: active.id, operationId: `block-${work.id}`,
+        expectedRevision: active.revision, reason: "Confirmation needed", waitingFor: "Reviewer", next: "Ask" });
+    }
+  })();
+  input.request = requestReport(db, owner, { eventId: "digest", ready: true });
+  const complete = vi.fn(async () => entry);
+  const result = await run(models(complete, complete));
+  expect(complete).not.toHaveBeenCalled();
+  expect(result.status).toBe("staged");
+  if (result.status !== "staged") return;
+  expect(result.snapshot.requiredWorkCount).toBe(64);
+  publishReport(db, owner, result);
+  expect(publishedRow(db, 1, 0).text.split("\n")).toEqual([
+    "64 workstreams: 3 blocked, 7 ongoing and 54 next.",
+    `Blocked: ${"x".repeat(69)}…; Review access; Review the deployment plan and confirm the remaining release details…`,
+    "Ongoing: Ongoing goal 7; Ongoing goal 6; Ongoing goal 5; Ongoing goal 4; Ongoing goal 3; and 2 more.",
+    "Next: Next goal 54; Next goal 53; Next goal 52; Next goal 51; Next goal 50; and 49 more.",
+  ]);
+  expect(publishedRow(db, 1, 1)).toMatchObject({ goal: "Next goal 1", nextAction: "Check", text: "No checkpoint yet." });
+  expect(publishedRow(db, 1, 55)).toMatchObject({ goal: "Ongoing goal 1", text: "Checked 1" });
+  expect(publishedRow(db, 1, 62)).toMatchObject({ blocker: "Confirmation needed", text: "Reviewed the plan" });
+});
+
+it("counts paused items in a digest regardless of how each pause is staged", async () => {
+  const { db, input, run } = publicationFixture();
+  function pause(goal: string) {
+    const work = addReportWork(db, goal);
+    return commitChange(db, owner, { op: "pause", id: work.id, operationId: `pause-${work.id}`,
+      expectedRevision: work.revision, reason: "No capacity", resumeWhen: "Capacity returns" });
+  }
+  const unchanged = pause("Paused earlier");
+  input.request = requestReport(db, owner, { eventId: "prior-pause", ready: true });
+  const first = await run(writer().model);
+  expect(first.status).toBe("staged");
+  if (first.status !== "staged") return;
+  publishReport(db, owner, first);
+  const changed = pause("Paused now");
+  input.request = requestReport(db, owner, { eventId: "paused-digest", ready: true });
+  input.maxTurns = 1;
+  const complete = vi.fn(async () => entry);
+  const result = await run(models(complete, complete));
+  expect(complete).not.toHaveBeenCalled();
+  expect(result.status).toBe("staged");
+  if (result.status !== "staged") return;
+  publishReport(db, owner, result);
+  expect(publishedRow(db, 2, 0).pausedCount).toBe(2);
+  expect(publishedRow(db, 2, 1)).toMatchObject({ kind: "paused", id: unchanged.id });
+  expect(publishedRow(db, 2, 2)).toMatchObject({ kind: "section", id: changed.id, text: "No checkpoint yet." });
+});
+
+it.each(["ordinary", "digest"] as const)("keeps overdue and changed pauses and blockers visible in a %s report", async mode => {
+  const { db, input, run } = publicationFixture();
+  function pause(goal: string, resumeWhen: string) {
+    const work = addReportWork(db, goal);
+    return commitChange(db, owner, { op: "pause", id: work.id, operationId: `pause-${work.id}`,
+      expectedRevision: work.revision, reason: "Waiting", resumeWhen });
+  }
+  const parked = Array.from({ length: 70 }, (_, i) => pause(`Parked ${i}`, "2999-01-01T00:00:00Z"));
+  const overdue = pause("Overdue", "2020-01-01T00:00:00Z");
+  const started = addReportWork(db, "Blocked");
+  const blocked = commitChange(db, owner, { op: "record", id: started.id, operationId: "start-visible", expectedRevision: started.revision, checkpoint: "Started" });
+  commitChange(db, owner, { op: "block", id: blocked.id, operationId: "block-visible", expectedRevision: blocked.revision,
+    reason: "Needs review", waitingFor: "Reviewer", next: "Ask" });
+  input.request = requestReport(db, owner, { eventId: "first-pauses", ready: true });
+  const first = await run(writer().model);
+  expect(first.status).toBe("staged");
+  if (first.status !== "staged") return;
+  publishReport(db, owner, first);
+  const changed = pause("Changed", "2999-01-01T00:00:00Z");
+  input.request = requestReport(db, owner, { eventId: "second-pauses", ready: true });
+  input.maxTurns = mode === "digest" ? 1 : 64;
+  const { model, prompts } = writer();
+  const second = await run(model);
+  expect(second.status).toBe("staged");
+  if (second.status !== "staged") return;
+  expect(prompts.map(prompt => JSON.parse(prompt).work.goal).sort()).toEqual(mode === "ordinary" ? ["Blocked", "Changed", "Overdue"] : []);
+  publishReport(db, owner, second);
+  expect(publishedRow(db, 2, 0).pausedCount).toBe(72);
+  for (let i = 0; i < parked.length; i++) expect(publishedRow(db, 2, i + 1)).toMatchObject({ kind: "paused", id: parked[i].id });
+  expect(publishedRow(db, 2, 71)).toMatchObject({ kind: "section", id: overdue.id });
+  expect(publishedRow(db, 2, 72)).toMatchObject({ kind: "section", id: blocked.id, state: "blocked" });
+  expect(publishedRow(db, 2, 73)).toMatchObject({ kind: "section", id: changed.id });
+});
+
+it("uses the model for live work even with 1,300 unchanged pauses", async () => {
+  const { db, input, run } = publicationFixture();
+  db.transaction(() => {
+    for (let i = 0; i < 1300; i++) {
+      const work = addReportWork(db, `Parked backlog ${i}`);
+      commitChange(db, owner, { op: "pause", id: work.id, operationId: `park-${i}`, expectedRevision: work.revision,
+        reason: "Waiting", resumeWhen: "Later" });
+    }
+    addReportWork(db, "Live work");
+  })();
+  input.request = requestReport(db, owner, { eventId: "backlog-first", ready: true });
+  const first = await run(writer().model);
+  expect(first.status).toBe("staged");
+  if (first.status !== "staged") return;
+  publishReport(db, owner, first);
+  input.request = requestReport(db, owner, { eventId: "backlog-second", ready: true });
+  const { model, prompts } = writer();
+  const second = await run(model);
+  expect(second.status).toBe("staged");
+  expect(prompts).toHaveLength(1);
+  expect(JSON.parse(prompts[0]).work.goal).toBe("Live work");
+  if (second.status !== "staged") return;
+  publishReport(db, owner, second);
+  expect(publishedRow(db, 2, 0).pausedCount).toBe(1300);
+  expect(publishedRow(db, 2, 1301)).toMatchObject({ kind: "section", goal: "Live work" });
+}, 60_000);
+
+it("states the pauses without a model call when nothing else needs text", async () => {
+  const { db, input, run } = publicationFixture();
+  const work = addReportWork(db, "Parked");
+  commitChange(db, owner, { op: "pause", id: work.id, operationId: "park", expectedRevision: work.revision,
+    reason: "Waiting", resumeWhen: "Later" });
+  for (const version of [1, 2]) {
+    input.request = requestReport(db, owner, { eventId: `parked-${version}`, ready: true });
+    const complete = vi.fn(writer().model.section);
+    const result = await run(version === 1 ? writer().model : models(complete, complete));
+    if (version === 2) expect(complete).not.toHaveBeenCalled();
+    if (result.status !== "staged") throw Error(result.status);
+    publishReport(db, owner, result);
+  }
+  expect(publishedRow(db, 2, 0)).toMatchObject({ text: "1 workstream: 1 paused.", pausedCount: 1 });
+});
+
+it("keeps the start of a long checkpoint without spaces in a digest", async () => {
+  const { db, input, run } = publicationFixture();
+  const work = addReportWork(db, "Long word");
+  commitChange(db, owner, { op: "record", id: work.id, operationId: "long", expectedRevision: work.revision, checkpoint: "\u754c".repeat(600) });
+  input.request = requestReport(db, owner, { eventId: "long-word", ready: true });
+  input.maxTurns = 1;
+  const result = await run(writer().model);
+  if (result.status !== "staged") throw Error(result.status);
+  publishReport(db, owner, result);
+  expect(publishedRow(db, 1, 1).text).toMatch(/^\u754c{50,199}…$/u);
+});
+
+it("refuses publication if a folded pause becomes due while writing", async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+  onTestFinished(() => { vi.useRealTimers(); });
+  const { db, input, run } = publicationFixture();
+  const work = addReportWork(db, "Resume soon");
+  commitChange(db, owner, { op: "pause", id: work.id, operationId: "pause-soon", expectedRevision: work.revision,
+    reason: "Waiting", resumeWhen: "2026-01-01T00:05:00Z" });
+  input.request = requestReport(db, owner, { eventId: "before-due", ready: true });
+  const first = await run(writer().model);
+  expect(first.status).toBe("staged");
+  if (first.status !== "staged") return;
+  publishReport(db, owner, first);
+  input.request = requestReport(db, owner, { eventId: "crosses-due", ready: true });
+  const second = await run(writer().model);
+  expect(second.status).toBe("staged");
+  if (second.status !== "staged") return;
+  vi.setSystemTime(new Date("2026-01-01T00:05:00Z"));
+  expect(() => publishReport(db, owner, second)).toThrow(/pause-count/);
 });
 
 it("sends and publishes all 63 complete 120-byte entries", async () => {
@@ -832,6 +1062,7 @@ it.each([30, 40])("publishes all %i bound entries in snapshot order despite out-
     const links = db.prepare("SELECT id FROM ledger_references WHERE work_id=? ORDER BY id").pluck().all(id);
     return { id, state, sourceRevision: revision, goal, checkpoint, next, links };
   });
+  const proseExpected = expected.filter(w => size !== 40 || w.goal !== "Refresh icons");
   const prose = (goal: string) => `${goal}: The latest evidence covers only the recorded checks. Review the outstanding conditions before proceeding.`;
   const prompts: string[] = [], summaries: string[] = [];
   const release: Array<() => void> = [];
@@ -857,15 +1088,15 @@ it.each([30, 40])("publishes all %i bound entries in snapshot order despite out-
   if (result.status !== "staged") return;
   expect(initial).toBe(4);
   expect(peak).toBe(4);
-  expect(completedAtOverview).toBe(size);
-  expect(prompts).toHaveLength(size);
+  expect(completedAtOverview).toBe(proseExpected.length);
+  expect(prompts).toHaveLength(proseExpected.length);
   expect(summaries).toHaveLength(1);
   expect([...prompts, ...summaries].every(p => Buffer.byteLength(p) <= 8192)).toBe(true);
-  expect(JSON.parse(summaries[0])).toEqual({ sections: expected.map(w => [w.state, prose(w.goal)]), unresolvedReviewCount });
+  expect(JSON.parse(summaries[0])).toEqual({ sections: proseExpected.map(w => [w.state, prose(w.goal)]), unresolvedReviewCount });
   for (const [i, prompt] of prompts.entries()) {
     expect(prompt).not.toContain("private transcript");
     const { work, changed, events, steps, references, previous: prior } = JSON.parse(prompt);
-    const w = expected[i];
+    const w = proseExpected[i];
     expect(work).toMatchObject({ goal: w.goal, state: w.state, revision: w.sourceRevision });
     expect(work.checkpoint ?? null).toBe(w.checkpoint);
     expect(work.next ?? null).toBe(w.next);
@@ -876,7 +1107,7 @@ it.each([30, 40])("publishes all %i bound entries in snapshot order despite out-
       expect(references).toHaveLength(2);
       expect(work.recentWorker.result).toBe("done");
     } else {
-      expect(changed).toBe(w.goal !== "Refresh icons");
+      expect(changed).toBe(true);
       if (w.state === "paused") expect(prior.text).toContain(w.goal);
     }
   }
@@ -886,15 +1117,15 @@ it.each([30, 40])("publishes all %i bound entries in snapshot order despite out-
   const actual = Array.from({ length: size }, (_, i) => publishedRow(db, version, i + 1));
   expect(new Map(actual.map(row => [row.id, { state: row.state, sourceRevision: row.sourceRevision, text: row.text,
     links: row.references.map((r: { id: string }) => r.id) }]))).toEqual(new Map(expected.map(w => [w.id, {
-    state: w.state, sourceRevision: w.sourceRevision, text: prose(w.goal), links: w.links,
+    state: w.state, sourceRevision: w.sourceRevision, text: w.goal === "Refresh icons" ? null : prose(w.goal), links: w.links,
   }])));
   expect(previousRow(db, owner, version, size + 1, 0)).toBeNull();
 });
 
-it("scopes follow-up reads to current and changed work, keeping the complete lease and prior version", async () => {
+it("excludes older deliveries even with a late result and counts only newly closed work", async () => {
   const { db, input, run } = publicationFixture();
   const { old, current } = db.transaction(() => {
-    const old = Array.from({ length: 40 }, (_, i) => {
+    const old = Array.from({ length: 10 }, (_, i) => {
       const id = startWork(db, `ended-${i}`);
       const stepId = readWork(db, owner, id).steps[0].id;
       commitChange(db, owner, { op: "record", id, operationId: `verify-${i}`, expectedRevision: 6, checkpoint: "Verified",
@@ -920,15 +1151,15 @@ it("scopes follow-up reads to current and changed work, keeping the complete lea
     VALUES ('late','ended-0','parent',2,'status','private transcript','{"status":"done"}')`);
   const assignment = readAssignment(db, owner, "ended-0")!;
   expect(attachResult(db, { owner, assignment }, { uuid: "late" }).late).toBe(true);
-  const required = [...current, old[0]];
+  const required = current.filter(id => id !== current[2]);
   input.request = requestReport(db, owner, { eventId: "follow-up", ready: true });
   const { model, prompts } = writer();
   const result = await run(model);
   expect(result.status).toBe("staged");
   if (result.status !== "staged") return;
   expect(prompts.join("")).not.toContain("previous:");
-  expect(result.snapshot.unchangedEnded).toBe(39);
-  expect(prompts).toHaveLength(required.length);
+  expect(result.snapshot.requiredWorkCount).toBe(29);
+  expect(prompts).toHaveLength(required.length - 1);
   const work: string[] = [];
   const events: string[] = [];
   let cursor: string | undefined;
@@ -944,18 +1175,18 @@ it("scopes follow-up reads to current and changed work, keeping the complete lea
       if (row.info?.workId) expect(required).toContain(row.info.workId);
       if (row.info?.kind === "work") {
         work.push(row.id);
-        if (row.id === old[0]) expect(JSON.parse(row.text).recentWorker).toMatchObject({ result: "done", late: 1 });
       }
       if (row.info?.kind === "event") events.push(JSON.parse(row.text).phase);
     }
     cursor = page.details.cursor;
   } while (cursor);
   expect(work).toEqual(required.sort());
-  expect(events.sort()).toEqual(["abandon", "pause", "result"]);
+  expect(events).toEqual(["pause"]);
   expect(publishReport(db, owner, result)).toMatchObject({ version: 2 });
-  expect(previousRow(db, owner, 1, 70, 0)).not.toBeNull();
-  expect(previousRow(db, owner, 2, 32, 0)).toBeNull();
-  expect(previousRow(db, owner, 2, 31, 0)).not.toBeNull();
+  expect(publishedRow(db, 2, 0)).toMatchObject({ text: "Overview\n1 item was closed.\n1 late worker update arrived for previously finished work.", pausedCount: 2 });
+  expect(previousRow(db, owner, 1, 40, 0)).not.toBeNull();
+  expect(previousRow(db, owner, 2, 30, 0)).toBeNull();
+  expect(previousRow(db, owner, 2, 29, 0)).not.toBeNull();
 });
 
 it("cannot reuse another section binding to cover missing work", async () => {
@@ -980,38 +1211,6 @@ it("rejects a changed pause as a count and stops publication after a post-draft 
   expect(() => publishReport(db, owner, result)).toThrow();
   expect(previous(db, owner)).toBeNull();
   expect(db.prepare("SELECT lease_id FROM ledger_pending WHERE session_id='parent'").get()).toEqual({ lease_id: null });
-});
-
-it("omits unchanged ended work and still validates direct corrections for ended work", async () => {
-  const { db, input, run } = publicationFixture();
-  const ended = Array.from({ length: 6 }, (_, i) => {
-    const { id } = commitChange(db, owner, { op: "add", operationId: `old-${i}`, goal: `Old ${i}`,
-      doneWhen: "Verified", next: "Check" });
-    return commitChange(db, owner, { op: "abandon", id, operationId: `stop-${i}`, expectedRevision: 1, reason: "Stopped" });
-  });
-  const first = leaseSnapshot(db, owner, input.request, input.runId, input.ports);
-  const header = { kind: "overview", text: "Prior", unresolvedReviewCount: 0 } as const;
-  submitDraft(first, header);
-  for (const { id } of ended) submitDraft(first, { kind: "section", id, text: "Stopped", sourceRevision: 2, referenceIds: [] });
-  const prior = publishReport(db, owner, { snapshot: first });
-  const { id } = commitChange(db, owner, { op: "add", operationId: "new", goal: "New", doneWhen: "Verified", next: "Check" });
-  input.request = requestReport(db, owner, { eventId: "again", ready: true });
-  const part = { kind: "section", id, sourceRevision: 1, text: "Started", referenceIds: "all" } as const;
-  const { model, prompts } = writer();
-  const result = await run(model);
-  expect(prompts).toHaveLength(1);
-  expect(prompts[0]).not.toContain("Old ");
-  expect(result.status).toBe("staged");
-  if (result.status !== "staged") return;
-  publishReport(db, owner, result);
-  input.request = requestReport(db, owner, { eventId: "correction", ready: true });
-  const snapshot = leaseSnapshot(db, owner, input.request, input.runId, input.ports);
-  submitDraft(snapshot, { ...header, text: "Correction" });
-  submitDraft(snapshot, { ...part, id: ended[0].id, sourceRevision: 2, text: "Superseded" });
-  const correction = { snapshot, corrects: prior.publicationId };
-  expect(() => publishReport(db, owner, correction)).toThrow(/coverage/);
-  submitDraft(snapshot, part);
-  expect(publishReport(db, owner, correction)).toMatchObject({ version: 3 });
 });
 
 it("does not count an unread work fragment as covered", async () => {

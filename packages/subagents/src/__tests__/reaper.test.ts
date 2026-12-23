@@ -10,7 +10,7 @@ describe("reapOrphanRuns", () => {
     const { id } = store.create({ sessionId: "s1", agent: "worker", task: "t" });
     store.start(id);
     store.setPid(id, 999, 12345);
-    const res = await reapOrphanRuns({ db, alive: (pid) => pid === 999, kill: vi.fn(async () => {}), selfPid: 1 });
+    const res = await reapOrphanRuns({ db, alive: (pid) => pid === 999, kill: vi.fn(async () => {}), selfPid: 1, probeCommand: () => 'pi --mode json -p' });
     expect(res.reaped).toContain(id);
     expect(store.get(id)!.status).toBe("cancelled");
     const event = db.prepare(
@@ -39,8 +39,8 @@ describe("reapOrphanRuns", () => {
     const kill = vi.fn(async () => {});
     await reapOrphanRuns({ db, alive: pid => pid === 999, kill, selfPid: 1,
       probeCommand: () => `pi --mode rpc --fork /parent.jsonl --session-id ${commandId} --session-dir /p/subagent-sessions/${commandId}` });
-    expect(store.get(id)!.status).toBe("cancelled");
-    expect(store.get(id)!.result).toContain(matching ? "Matching child was terminated" : "no signal sent");
+    expect(store.get(id)!.status).toBe(matching ? "cancelled" : "running");
+    if (matching) expect(store.get(id)!.result).toContain("Matching child was terminated");
     expect(kill.mock.calls).toHaveLength(matching ? 1 : 0);
   });
 
@@ -133,7 +133,7 @@ describe("reapOrphanRuns", () => {
     expect(store.get(id)!.status).toBe("cancelled");
   });
 
-  it("does NOT kill when pid is alive but identity shows it is NOT a subagent (pid reused)", async () => {
+  it("cancels a run whose legacy pid belongs to an unrelated program without signalling it", async () => {
     const db = freshDb();
     const store = new RunStore(db);
     const { id } = store.create({ sessionId: "s1", agent: "worker", task: "t" });
@@ -146,7 +146,7 @@ describe("reapOrphanRuns", () => {
     expect(store.get(id)!.status).toBe("cancelled");
   });
 
-  it("does NOT kill when probe returns null (unknown identity), but still cancels row", async () => {
+  it("leaves the run active and sends no signal when the legacy identity is unknown", async () => {
     const db = freshDb();
     const store = new RunStore(db);
     const { id } = store.create({ sessionId: "s1", agent: "worker", task: "t" });
@@ -156,7 +156,7 @@ describe("reapOrphanRuns", () => {
     const probeCommand = vi.fn(() => null);
     await reapOrphanRuns({ db, alive: (pid) => pid === 999, kill, selfPid: 1, probeCommand });
     expect(kill).not.toHaveBeenCalled();
-    expect(store.get(id)!.status).toBe("cancelled");
+    expect(store.get(id)!.status).toBe("running");
   });
 
 it.each([

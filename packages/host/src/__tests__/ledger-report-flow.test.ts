@@ -371,6 +371,17 @@ it.each([30_000, 180_000])("shares a capped deadline across both roles (host %i)
   expect(notices()).toEqual([]);
 });
 
+it.each([29_999, 30_001])("reports the right reason when resolution throws at time %i", async elapsed => {
+  const { flow, model, jobs } = fixture();
+  const clock = vi.spyOn(performance, "now").mockReturnValue(0);
+  onTestFinished(() => clock.mockRestore());
+  model.resolve = () => { clock.mockReturnValue(elapsed); throw Error("Resolution failed"); };
+  flow.request(refresh);
+  expect(await jobs[0]).toEqual({ status: "pending" });
+  expect(flow.progress()).toMatchObject({ kind: "failed", reason: elapsed >= 30_000
+    ? "The report took too long." : "The report could not be saved." });
+});
+
 it("includes synchronous resolution even if the deadline timer has not fired", async () => {
   const { flow, model, jobs, pending } = fixture();
   const clock = vi.spyOn(performance, "now").mockReturnValue(0);

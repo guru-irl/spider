@@ -3,6 +3,7 @@ import type { Db } from "@spider/db-core";
 import type { Owner, Work } from "../types";
 import { validateCoverage, type CoverageSection, type CoverageWorkstream } from "./coverage";
 import { previous } from "./history";
+import { countReportScope, endedSentence, pauseIsDue, reportScope } from "./scope";
 import { assertSnapshotCurrent, type DraftPart, type Snapshot } from "./snapshot";
 
 /** Only the host can supply the original lease handle and a correction target. */
@@ -31,38 +32,37 @@ interface Source {
   next: string | null;
   reason: string | null;
   resumeWhen: string | null;
-  stateChanged: number;
+  inclusion: string | null;
   sourceRevision: number | null;
   draft: string | null;
+  overdue: number;
 }
 
 // The draft pass keeps only section metadata. The second pass streams the
 // complete owner, including work missing from both the manifest and the draft.
 function* coverageRows(db: Db, owner: Owner, snapshot: Snapshot, staged: boolean):
-    Generator<{ fact: CoverageWorkstream; draft: string | null }> {
+    Generator<{ fact: CoverageWorkstream; draft: string | null; included: boolean }> {
   const since = snapshot.previous?.coveredRevision ?? 0;
-  const work = db.prepare(`SELECT w.id, w.revision, w.owner_revision AS ownerRevision, w.state, w.next, w.reason,
-      w.resume_when AS resumeWhen, s.source_revision AS sourceRevision, ${staged ? "d.part_json" : "NULL"} AS draft,
-      EXISTS(SELECT 1 FROM ledger_events e WHERE e.work_id=w.id AND e.owner_revision>@since AND (
-        e.phase IN ('add','block','pause','resume','reopen','deliver','abandon') OR
-        (e.phase='record' AND NOT EXISTS (SELECT 1 FROM ledger_events prior WHERE prior.work_id=w.id
-          AND prior.owner_revision<=@since AND prior.phase IN ('record','resume','reopen'))))) AS stateChanged
-    FROM ledger_work w LEFT JOIN ledger_snapshot_sources s ON s.lease_id=@lease AND s.work_id=w.id
-    ${staged ? "JOIN ledger_draft_parts d ON d.lease_id=s.lease_id AND d.part_id=w.id" : ""}
+  const work = db.prepare(`${reportScope}
+    SELECT w.id, w.revision, w.owner_revision AS ownerRevision, w.state, w.next, w.reason,
+      w.resume_when AS resumeWhen, s.source_revision AS sourceRevision, s.inclusion,
+      ${pauseIsDue("w")} AS overdue, ${staged ? "d.part_json" : "NULL"} AS draft
+    FROM ledger_work w LEFT JOIN report_scope s ON s.work_id=w.id
+    ${staged ? "JOIN ledger_draft_parts d ON d.lease_id=@lease AND d.part_id=w.id" : ""}
     WHERE w.project=@project AND w.session_id=@session`);
   const refs = db.prepare(`SELECT r.id, r.kind, e.revision FROM ledger_references r
     JOIN ledger_events e ON e.work_id=r.work_id AND e.id=r.event_id WHERE r.work_id=? ORDER BY r.id`);
-  const scope = { since, lease: snapshot.leaseId, project: owner.project, session: owner.sessionId };
+  const scope = { since, now: Date.now(), lease: snapshot.leaseId, project: owner.project, session: owner.sessionId };
   for (const w of work.iterate(scope) as Iterable<Source>) {
     if (w.sourceRevision !== w.revision || w.ownerRevision > snapshot.revision) throw new Error("Stale report source");
     const links = Array.from(refs.iterate(w.id) as Iterable<{ id: string; kind: string; revision: number }>);
     const fact: CoverageWorkstream = {
-      id: w.id, revision: w.revision, state: w.state, changedSinceReport: w.ownerRevision > since,
-      stateChanged: !!w.stateChanged, nextAction: w.next, blocker: w.state === "blocked" ? w.reason : null,
+      id: w.id, revision: w.revision, state: w.state, changedSinceReport: w.ownerRevision > since || Boolean(w.overdue),
+      nextAction: w.next, blocker: w.state === "blocked" ? w.reason : null,
       pause: w.state === "paused" ? { reason: w.reason ?? "", resumeCondition: w.resumeWhen ?? "" } : undefined,
       decisionIds: links.filter(link => link.kind === "decision").map(link => link.id), references: links,
     };
-    yield { fact, draft: w.draft };
+    yield { fact, draft: w.draft, included: w.inclusion === "section" };
   }
 }
 
@@ -98,10 +98,10 @@ function validate(db: Db, owner: Owner, snapshot: Snapshot) {
   let sources = 0;
   let referenceCount = 0;
   function* facts(): Generator<CoverageWorkstream> {
-    for (const { fact } of coverageRows(db, owner, snapshot, false)) {
+    for (const { fact, included } of coverageRows(db, owner, snapshot, false)) {
       sources++;
       referenceCount += fact.references.length;
-      yield fact;
+      if (included) yield fact;
     }
   }
   const result = validateCoverage({ revision, unresolvedReviewCount: count, workstreams: facts() }, {
@@ -114,7 +114,12 @@ function validate(db: Db, owner: Owner, snapshot: Snapshot) {
     { sources: number; parts: number };
   if (sizes.sources !== sources || sizes.parts !== sections.length + paused.length + 1) throw new Error("Unknown report source");
   if (!result.ok) throw new Error(`Invalid report coverage: ${result.issues[0].code}`);
-  return { headline: header.text, pausedCount: paused.length, count, version: (last?.version ?? 0) + 1 };
+  const scope = countReportScope(db, { lease: leaseId, since: last?.coveredRevision ?? 0, now: snapshot.scopeTime });
+  if (scope.requiredWorkCount !== snapshot.requiredWorkCount) throw new Error("Stale report scope");
+  const ended = endedSentence(scope);
+  const late = scope.lateWorkers ? `${scope.lateWorkers} late worker ${scope.lateWorkers === 1 ? "update" : "updates"} arrived for previously finished work.` : "";
+  return { headline: [header.text, ended, late].filter(Boolean).join("\n"),
+    pausedCount: scope.pausedCount, count, version: (last?.version ?? 0) + 1 };
 }
 
 /** No live joins on historical reads. Copy only public fields, including each link's originating revision. */

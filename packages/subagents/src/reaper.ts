@@ -49,12 +49,16 @@ export async function reapOrphanRuns(deps: ReapDeps): Promise<{ reaped: string[]
     if (row.pid !== null && alive(row.pid)) {
       const checked = identity(row);
       reason = checked.reason;
+      if (checked.status === 'unknown') return null;
       if (checked.matches) {
         try {
           if (deps.kill) await deps.kill(row.pid);
           else await killProcessGroup(row.pid, { canSignal: () => identity(row).matches });
           reason = "Matching child was terminated.";
-        } catch (error) { reason = `Termination failed: ${String(error)}`; }
+        } catch (error) {
+          if (alive(row.pid)) return null;
+          reason = `Termination failed: ${String(error)}`;
+        }
       }
     }
     try {

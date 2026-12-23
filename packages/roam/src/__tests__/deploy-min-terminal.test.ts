@@ -2,17 +2,20 @@ import { expect, it, onTestFinished, vi } from 'vitest';
 import { createServer, type Server } from 'node:net';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { performance } from 'node:perf_hooks';
+import timers from 'node:timers/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { IntercomClient } from '@spider/intercom/broker/client';
 import * as hc from '@spider/herdr/client/hc';
 import * as handoff from '@spider/herdr/jobs/handoff';
 import { createProcessPresence, type PresenceRecord } from '@spider/herdr/sessions/presence';
 import * as local from '../relocate/local';
-import { agents, type Agent } from '../deploy-min-agents';
+import { agents, restartSaved, type Agent, type RestartPorts } from '../deploy-min-agents';
 import { replayTerminal, terminalKeep } from '../deploy-min-terminal';
 
-const pid = 987651, stalePid = 987652, secondPid = 987653;
+const pid = 987651, stalePid = 987652, secondPid = 987653, thirdPid = 987654;
 
-async function fixture(options: { changedProcess?: boolean; changedSession?: boolean; coreId?: string; second?: boolean; child?: boolean } = {}) {
+async function fixture(options: { notPi?: boolean; changedSession?: boolean; coreId?: string; second?: boolean; third?: boolean; child?: boolean; sameSession?: boolean } = {}) {
   const base = join(process.cwd(), '.spider/scratch');
   mkdirSync(base, { recursive: true });
   const root = mkdtempSync(join(base, 'terminal-'));
@@ -21,6 +24,7 @@ async function fixture(options: { changedProcess?: boolean; changedSession?: boo
   const stopped = new Set<number>();
   onTestFinished(async () => {
     vi.restoreAllMocks();
+    syncBuiltinESMExports();
     if (server) await new Promise<void>((resolve, reject) => server!.close(error => error ? reject(error) : resolve()));
     rmSync(root, { recursive: true, force: true });
   });
@@ -48,17 +52,23 @@ async function fixture(options: { changedProcess?: boolean; changedSession?: boo
   await presence.record({ sessionId: 'stale' as PresenceRecord['sessionId'], sessionFile: file, pid: stalePid, startIdentity: 'old',
     kind: 'top-level', sessionName: null, hcAddress: 't3' as PresenceRecord['hcAddress'] });
   if (options.second || options.child) {
-    const other = join(root, 'second.jsonl');
-    writeFileSync(other, JSON.stringify({ type: 'session', id: 'second', cwd: '/work', version: 3 }) + '\n');
-    await presence.record({ sessionId: 'second' as PresenceRecord['sessionId'], sessionFile: other, pid: secondPid,
+    const other = options.sameSession ? file : join(root, 'second.jsonl');
+    if (!options.sameSession) writeFileSync(other, JSON.stringify({ type: 'session', id: 'second', cwd: '/work', version: 3 }) + '\n');
+    await presence.record({ sessionId: (options.sameSession ? 'saved' : 'second') as PresenceRecord['sessionId'], sessionFile: other, pid: secondPid,
       startIdentity: 'birth', kind: options.child ? 'child' : 'top-level', sessionName: null, hcAddress: 't2' as PresenceRecord['hcAddress'] });
   }
+  if (options.third) {
+    const other = join(root, 'third.jsonl');
+    writeFileSync(other, JSON.stringify({ type: 'session', id: 'third', cwd: '/work', version: 3 }) + '\n');
+    await presence.record({ sessionId: 'third' as PresenceRecord['sessionId'], sessionFile: other, pid: thirdPid,
+      startIdentity: 'birth', kind: 'top-level', sessionName: null, hcAddress: 't4' as PresenceRecord['hcAddress'] });
+  }
   const identity = vi.spyOn(handoff, 'processStartIdentity').mockImplementation(value =>
-    (value === pid || (options.second || options.child) && value === secondPid) && !stopped.has(value) ? 'birth' : null);
-  const probe = vi.spyOn(local, 'probeLocalProcess').mockResolvedValue({ kind: 'live', pi: true, startIdentity: options.changedProcess ? 'replacement' : 'birth' });
+    (value === pid || (options.second || options.child) && value === secondPid || options.third && value === thirdPid) && !stopped.has(value) ? 'birth' : null);
+  const probe = vi.spyOn(local, 'probeLocalProcess').mockResolvedValue({ kind: 'live', pi: !options.notPi, startIdentity: 'birth' });
   vi.spyOn(hc, 'observeCoreIdentity').mockResolvedValue({ coreId: 'core-a', socket, sessionNamespace: 'fixture' } as Awaited<ReturnType<typeof hc.observeCoreIdentity>>);
   const terminal = vi.spyOn(hc, 'getTerminalRecord').mockImplementation(async (_binary, _env, _core, address) => ({
-    pid: address === 't2' ? secondPid : pid, state: 'live', keep: true,
+    pid: address === 't2' ? secondPid : address === 't4' ? thirdPid : pid, state: 'live', keep: true,
     argv: ['pi', '--model', 'test-model', '--session', '/old/session', '--verbose'], cwd: '/work',
     labels: { 'herdr.tab': 'tab-a' }, restart_env: { FOO: 'bar' } }));
   vi.spyOn(IntercomClient.prototype, 'connect').mockResolvedValue();
@@ -67,12 +77,12 @@ async function fixture(options: { changedProcess?: boolean; changedSession?: boo
     { id: 'saved', pid, cwd: '/work', model: 'test', startedAt: 1, lastActivity: 1 },
   ]);
   const kill = vi.spyOn(process, 'kill').mockImplementation((target, signal) => {
-    if ((target !== pid && (!(options.second || options.child) || target !== secondPid)) || signal !== 'SIGTERM') throw Error('Unexpected signal');
+    if ((target !== pid && (!(options.second || options.child) || target !== secondPid) && (!options.third || target !== thirdPid)) || signal !== 'SIGTERM') throw Error('Unexpected signal');
     stopped.add(target);
     return true;
   });
   return { root, socket, file, requests, kill, identity, terminal, probe, stopped,
-    stop: () => agents(root, root, 'fixture', '', 'fixture').stop() };
+    stop: (again = false) => agents(root, root, 'fixture', '', 'fixture').stop(again) };
 }
 
 it('stops only the recorded process and replays its saved session and arguments', async () => {
@@ -129,7 +139,10 @@ it('does not report an exit when every identity read after the signal fails', as
 
 it.each([true, false])('retries an unreadable identity before signalling any agent (recovers=%s)', async recovers => {
   const f = await fixture({ second: true });
-  let failures = 0;
+  let failures = 0, time = 0;
+  vi.spyOn(performance, 'now').mockImplementation(() => time);
+  vi.spyOn(timers, 'setTimeout').mockImplementation(async ms => { time += Number(ms); });
+  syncBuiltinESMExports();
   f.identity.mockImplementation(value => {
     if (value === stalePid || f.stopped.has(value)) return null;
     if (value === secondPid && f.terminal.mock.calls.some(call => call[3] === 't2') && (!recovers || failures === 0)) {
@@ -161,6 +174,7 @@ it('does not publish a stopped-child report without a confirmed exit', async () 
   expect(f.kill.mock.calls.map(call => call[0])).toEqual([secondPid, pid]);
   expect(afterSignal).toBeGreaterThan(1);
   expect(() => readFileSync(join(f.root, 'stopped-children.json'))).toThrow();
+  expect(JSON.parse(readFileSync(join(f.root, 'signalled-children.json'), 'utf8'))).toMatchObject([{ pid: secondPid, session: 'second' }]);
 });
 
 it('retries an unknown top-level process during discovery', async () => {
@@ -178,8 +192,11 @@ it('retries an unknown top-level process during discovery', async () => {
 
 it.each([true, false])('keeps an unreadable child through grace and never signals an unknown child (recovers=%s)', async recovers => {
   const f = await fixture({ child: true });
-  let clock = Date.now(), failures = 0;
+  let clock = Date.now(), failures = 0, time = 0;
   vi.spyOn(Date, 'now').mockImplementation(() => clock += 120_001);
+  vi.spyOn(performance, 'now').mockImplementation(() => time);
+  vi.spyOn(timers, 'setTimeout').mockImplementation(async ms => { time += Number(ms); });
+  syncBuiltinESMExports();
   f.identity.mockImplementation(value => {
     if (value === stalePid || f.stopped.has(value)) return null;
     if (value === secondPid && (!recovers || failures === 0)) { failures++; throw Error('ps timed out'); }
@@ -197,13 +214,177 @@ it.each([true, false])('keeps an unreadable child through grace and never signal
 });
 
 it.each([
-  ['process', { changedProcess: true }, 'Cannot identify Pi'],
+  ['process', { notPi: true }, 'Cannot identify Pi'],
   ['session', { changedSession: true }, 'Session identity changed'],
 ] as const)('refuses to stop when the recorded %s changed', async (_label, options, message) => {
   const f = await fixture(options);
   await expect(f.stop()).rejects.toThrow(message);
   expect(f.kill).not.toHaveBeenCalled();
   expect(f.requests).toEqual([]);
+});
+
+it.each(['absent', 'reused'] as const)('drops a %s PID but saves and restarts its new session owner once', async state => {
+  const f = await fixture({ second: true, sameSession: true });
+  let first = true, gone = false, time = 0;
+  vi.spyOn(timers, 'setTimeout').mockImplementation(async ms => { time += Number(ms); });
+  vi.spyOn(performance, 'now').mockImplementation(() => time);
+  syncBuiltinESMExports();
+  f.identity.mockImplementation(value => {
+    if (value === stalePid || f.stopped.has(value)) return null;
+    if (value === pid && first) { first = false; throw Error('ps timed out'); }
+    if (value === pid && gone) throw Error('later ps timed out');
+    return 'birth';
+  });
+  let probes = 0;
+  f.probe.mockImplementation(async value => {
+    if (value !== pid) return { kind: 'live', pi: true, startIdentity: 'birth' };
+    if (++probes === 1) return { kind: 'unknown' };
+    gone = true;
+    return state === 'absent' ? { kind: 'absent' } : { kind: 'live', pi: false, startIdentity: 'replacement' };
+  });
+  await expect(f.stop()).resolves.toBeUndefined();
+  expect(f.kill.mock.calls).toEqual([[secondPid, 'SIGTERM']]);
+  const saved = JSON.parse(readFileSync(join(f.root, 'agents.json'), 'utf8')) as Agent[];
+  expect(saved).toHaveLength(1);
+  expect(saved[0]).toMatchObject({ address: 't2', session: 'saved', file: f.file });
+
+  for (const alreadyRunning of [false, true]) {
+    let launches = 0, clock = 0;
+    const ports: RestartPorts = {
+      async observe() { return alreadyRunning || launches ? { kind: 'live', pid: 7, birth: 'new', address: 'new' } : { kind: 'free' }; },
+      async replay() { launches++; return 'new'; },
+      async terminal() { return { state: 'live', pid: 7 }; },
+      async restore() {}, async registered() { return true; }, async locked() { return true; },
+      async servicesActive() { return true; }, now: () => clock, async pause(ms) { clock += ms; }, log() {},
+    };
+    expect(await restartSaved([{ session: 'saved', agent: saved[0], launcher: 'deploy' }], ports)).toEqual([]);
+    expect(launches).toBe(alreadyRunning ? 0 : 1);
+  }
+});
+
+it('does not invent a restart for an unverified stale record without a current owner', async () => {
+  const f = await fixture();
+  let first = true, gone = false;
+  f.identity.mockImplementation(value => {
+    if (value !== pid || gone) return null;
+    if (first) { first = false; throw Error('ps timed out'); }
+    return 'birth';
+  });
+  f.probe.mockImplementation(async () => { gone = true; return { kind: 'absent' }; });
+  await expect(f.stop()).resolves.toBeUndefined();
+  expect(f.kill).not.toHaveBeenCalled();
+  expect(JSON.parse(readFileSync(join(f.root, 'agents.json'), 'utf8'))).toEqual([]);
+});
+
+it('keeps an existing restart roster when an unverified process has gone away', async () => {
+  const f = await fixture();
+  const saved = [{ session: 'already-saved', address: 't5', file: f.file, record: {} }];
+  writeFileSync(join(f.root, 'agents.json'), JSON.stringify(saved));
+  let first = true, gone = false;
+  f.identity.mockImplementation(value => {
+    if (value !== pid || gone) return null;
+    if (first) { first = false; throw Error('ps timed out'); }
+    return 'birth';
+  });
+  f.probe.mockImplementation(async () => { gone = true; return { kind: 'absent' }; });
+  await expect(f.stop()).resolves.toBeUndefined();
+  expect(f.kill).not.toHaveBeenCalled();
+  expect(JSON.parse(readFileSync(join(f.root, 'agents.json'), 'utf8'))).toEqual(saved);
+});
+
+it('allows three different slow identity reads without signalling before all are verified', async () => {
+  const f = await fixture({ second: true, third: true });
+  let time = 0;
+  const failed = new Set<number>(), verified = new Set<number>();
+  vi.spyOn(performance, 'now').mockImplementation(() => time);
+  vi.spyOn(timers, 'setTimeout').mockImplementation(async ms => { time += Number(ms); });
+  syncBuiltinESMExports();
+  f.identity.mockImplementation(value => {
+    if (value === stalePid || f.stopped.has(value)) return null;
+    if (f.terminal.mock.calls.length >= 3 && !failed.has(value)) {
+      failed.add(value); time += 2000; throw Error('ps timed out');
+    }
+    if (f.terminal.mock.calls.length >= 3) verified.add(value);
+    return 'birth';
+  });
+  f.kill.mockImplementation((value, signal) => {
+    expect([...verified].sort()).toEqual([pid, secondPid, thirdPid]);
+    expect(signal).toBe('SIGTERM');
+    f.stopped.add(value); return true;
+  });
+  await expect(f.stop()).resolves.toBeUndefined();
+  expect(failed.size).toBe(3);
+  expect(time).toBeGreaterThanOrEqual(6000);
+  expect(f.kill.mock.calls.map(call => call[0]).sort()).toEqual([pid, secondPid, thirdPid]);
+});
+
+it('uses one bounded retry window even when different agents stay unreadable', async () => {
+  const f = await fixture({ second: true, third: true });
+  let time = 0, failures = 0;
+  vi.spyOn(performance, 'now').mockImplementation(() => time);
+  vi.spyOn(timers, 'setTimeout').mockImplementation(async ms => { time += Number(ms); });
+  syncBuiltinESMExports();
+  f.identity.mockImplementation(value => {
+    if (value === stalePid) return null;
+    if (f.terminal.mock.calls.length >= 3 && value === [pid, secondPid, thirdPid][failures % 3]) {
+      failures++; time += 2000; throw Error('ps timed out');
+    }
+    return 'birth';
+  });
+  await expect(f.stop()).rejects.toThrow(/Cannot verify Pi/);
+  expect(f.kill).not.toHaveBeenCalled();
+  expect(failures).toBeGreaterThan(3);
+  expect(time).toBeGreaterThanOrEqual(30_000);
+  expect(time).toBeLessThanOrEqual(34_000);
+});
+
+it('checks other agents while one identity remains unreadable', async () => {
+  const f = await fixture({ second: true, third: true });
+  let time = 0;
+  const checked = new Set<number>();
+  vi.spyOn(performance, 'now').mockImplementation(() => time);
+  vi.spyOn(timers, 'setTimeout').mockImplementation(async ms => { time += Number(ms); });
+  syncBuiltinESMExports();
+  f.identity.mockImplementation(value => {
+    if (value === stalePid) return null;
+    if (f.terminal.mock.calls.length >= 3) {
+      if (value === pid) { time += 2000; throw Error('ps timed out'); }
+      checked.add(value);
+    }
+    return 'birth';
+  });
+  await expect(f.stop()).rejects.toThrow(/Cannot verify Pi/);
+  expect([...checked].sort()).toEqual([secondPid, thirdPid]);
+  expect(f.kill).not.toHaveBeenCalled();
+  expect(time).toBeGreaterThanOrEqual(30_000);
+});
+
+it.each([false, true])('records signals if a later signal fails (rollback=%s)', async again => {
+  const f = await fixture({ child: true });
+  let clock = Date.now();
+  vi.spyOn(Date, 'now').mockImplementation(() => clock += 120_001);
+  f.kill.mockImplementation((value, signal) => {
+    expect(signal).toBe('SIGTERM');
+    if (value === pid) throw Error('signal failed');
+    expect(value).toBe(secondPid);
+    f.stopped.add(value); return true;
+  });
+  await expect(f.stop(again)).rejects.toThrow('signal failed');
+  const name = again ? 'rollback-signalled-children.json' : 'signalled-children.json';
+  expect(JSON.parse(readFileSync(join(f.root, name), 'utf8'))).toMatchObject([{ pid: secondPid, session: 'second' }]);
+  expect(() => readFileSync(join(f.root, again ? 'rollback-children.json' : 'stopped-children.json'))).toThrow();
+});
+
+it('refuses rather than treating an unknown discovery identity as gone', async () => {
+  const f = await fixture();
+  let time = 0;
+  vi.spyOn(timers, 'setTimeout').mockImplementation(async ms => { time += Number(ms); });
+  syncBuiltinESMExports();
+  f.identity.mockImplementation(value => { if (value === pid) throw Error('ps timed out'); return null; });
+  f.probe.mockResolvedValue({ kind: 'unknown' });
+  await expect(f.stop()).rejects.toThrow('Cannot identify Pi');
+  expect(f.kill).not.toHaveBeenCalled();
+  expect(time).toBe(500);
 });
 
 it('refuses to change a terminal when the core identity changed', async () => {

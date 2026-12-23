@@ -13,7 +13,7 @@ import { compactionBill, compactionModel, openCompactionReader } from "./compact
 import { installMoonStatus, installQuietCompactionQueue } from "./status.js";
 import { installReloadBand } from "./reload.js";
 import type { CompactionStatusState } from "../compaction/index.js";
-import { modelName } from "../model-name.js";
+import { compactionModelLabel } from "../compaction/config.js";
 import { sessionHistory, type HistoryRead } from "../session-history.js";
 
 type Pi = typeof import("@earendil-works/pi-coding-agent");
@@ -134,9 +134,12 @@ export function registerInputBand(pi: Pick<ExtensionAPI, "on">, host: InputBandH
       } : undefined,
     });
     releaseStatus = installMoonStatus(host, theme, iconStyle, () => {
-      const model = ctx.model;
+      if (compactionStatus) compactionStatus.fallback = false;
+      let values: Record<string, unknown> = {};
+      try { values = readConfig(ctx.cwd); } catch { /* Pi keeps its own model on config errors. */ }
       const usage = ctx.getContextUsage();
-      return { label: model ? modelName(ctx.modelRegistry, `${model.provider}/${model.id}`) ?? model.id : undefined,
+      return { label: compactionModelLabel(ctx, values), fallbackLabel: compactionModelLabel(ctx, {}),
+        fallback: () => compactionStatus?.fallback === true,
         percent: usage?.percent ?? undefined, trigger: compactionStatus?.current };
     });
     releaseQueueStatus = installQuietCompactionQueue(host);

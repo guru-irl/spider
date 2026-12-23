@@ -46,7 +46,7 @@ describe("host icon rendering", () => {
 
   it.each([
     ["exec", "\u{F0BCA}"], ["exec_file", "\uF1C9"], ["batch", "\uEEA8"], ["run", "\u{F167A}"],
-    ["search", "\uF002"], ["recall", "\uF002"], ["remember", "\uF02E"], ["ledger", "◆"],
+    ["search", "\uF002"], ["recall", "\uF002"], ["remember", "\uF02E"], ["ledger", "\u{F082E}"],
     ["fetch", "\uF0AC"], ["index", "\uF1C0"], ["message", "\uF1D8"], ["notify", "\uF0F3"],
     ["kill", "\uF04D"], ["loop", "\uF017"], ["schedule", "\uF017"], ["control", "\uF1DE"],
     ["skill", "\uF02D"], ["ask", "\uF24E", "⚖"], ["status", "\uEDA6"], ["import", "\uEE38"],

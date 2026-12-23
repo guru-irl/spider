@@ -7,6 +7,7 @@ import { scratchDbPath } from "@spider/db-core/testutil";
 import type { ModelUsage } from "@spider/models";
 import { commitChange, requestReport, type Owner } from "@spider/ledger";
 import { createReportModelProvider } from "../ledger/report-model";
+import { ledgerProperties } from "../ledger/schema";
 import { runReporter } from "../ledger/reporter";
 
 const usage = { input: 2, output: 3, cacheRead: 0, cacheWrite: 0, totalTokens: 5,
@@ -261,9 +262,27 @@ it("sends only the four packaged guidance texts and the bounded snapshot to the 
     expect(context.messages[0]).toMatchObject({ role: "user" });
     expect(JSON.stringify(context.messages)).not.toMatch(/assigned|private-op/);
   }
+  expect(calls[0].context.systemPrompt).not.toContain("For each individual entry, carry its source revision");
+  expect(calls[0].context.systemPrompt).not.toContain("Reuse a previous section only when");
   expect(calls[0].context.systemPrompt).toContain("exactly ONE workstream");
   expect(calls[1].context.systemPrompt).toContain("You are the final editor");
+  const section = calls[0].context.systemPrompt!.split("The host already read the snapshot")[1];
+  expect(section).toMatch(/one or two short sentences/i);
+  expect(section).toMatch(/do not repeat the goal, state, blocker or next action/i);
+  expect(section).not.toContain("Include the next action for active work");
+  expect(section).toMatch(/request IDs, hashes, run IDs or script names unless the reader needs them to act/i);
+  const overview = calls[1].context.systemPrompt!.split("You are the final editor")[1];
+  expect(overview).toMatch(/one sentence.*about 90 characters/i);
+  expect(overview).toMatch(/second sentence only if something needs the reader/i);
   expect(JSON.parse((calls[1].context.messages[0] as { content: string }).content)).toEqual({
     sections: [["next", "Checking"]], unresolvedReviewCount: 0,
+  });
+});
+
+
+it("describes a short goal without changing the existing input limit", () => {
+  expect(ledgerProperties.goal).toMatchObject({
+    description: expect.stringMatching(/outcome in one line of about 70 characters/i),
+    maxLength: 2000,
   });
 });

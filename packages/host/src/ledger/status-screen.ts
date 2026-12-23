@@ -1,38 +1,43 @@
 import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { matchesKey, truncateToWidth, type OverlayHandle } from "@earendil-works/pi-tui";
-import { coverTranscript, FULLSCREEN_READER_OVERLAY, type IconStyle, type StatusPullRequest } from "@spider/ui";
-import { fitReply, type Owner, type Page, type ToolReply, readPage, readReport, readReportHistory } from "@spider/ledger";
-import { renderLedgerStatus, type StatusPage } from "../../../ui/src/screens/ledger-status";
+import { coverTranscript, FULLSCREEN_READER_OVERLAY, renderOpaquePill, type IconStyle, type StatusPullRequest } from "@spider/ui";
+import { fitReply, type Owner, type Page, readReport, readReportHistory } from "@spider/ledger";
+import { briefingOrder, renderLedgerStatus, type StatusHint, type StatusItem, type StatusPage } from "../../../ui/src/screens/ledger-status";
 import { reportTableRow } from "../../../ui/src/screens/report-table";
 import { piTheme } from "../agents/theme-adapter";
 import type { LedgerSelection } from "./screen-read";
 import { readOwned } from "./owner-read";
+import type { RefreshReceipt, StatusRefresh } from "./report-runtime";
+import type { ReportProgress } from "./report-flow";
 
 export type StatusTarget = { reportId: string; workId: string } & (
   | { kind: "work" }
   | { kind: "reference"; referenceId: string }
 );
 
-export interface StatusSelection extends Pick<LedgerSelection, "db" | "reader" | "ownerLabel"> {
+export interface StatusSelection extends Pick<LedgerSelection, "db" | "reader"> {
   owner: Owner;
   assertCurrent?(): void;
   table?: boolean;
-  draft: "idle" | "pending" | "unavailable";
+  openDecisions?: number;
+  draftPending?: boolean;
+  refresh?: StatusRefresh;
   /** Recheck access to the exact work or copied reference before opening. Never resolve via current PRs. */
   navigate?(target: StatusTarget): void;
   reference?(target: Extract<StatusTarget, { kind: "reference" }>): string | undefined;
-  retained?(cursor?: string): Page;
-  /** Current tracking only. Return at most five authorized summaries and a scope-bound continuation. */
-  pullRequests?(cursor?: string): { rows: readonly StatusPullRequest[]; nextCursor?: string };
+  retained?(): readonly { id: string; at: number; lines: string[] }[] | undefined;
+  /** Current tracking only. */
+  pullRequests?(): readonly StatusPullRequest[];
 }
 export interface StatusLifecycle {
   onHandle(handle: OverlayHandle): void;
   onDismiss(): void;
 }
-export interface StatusScreenPorts {
+interface StatusScreenPorts {
   lifecycle?: StatusLifecycle;
   authorize(): StatusSelection | undefined;
-  subscribe(refresh: () => void): () => void;
+  subscribe(refresh: () => false | void, repaint: () => void): () => void;
+  onPublished?(): void;
   iconStyle?: IconStyle;
   signal?: AbortSignal;
 }
@@ -40,13 +45,49 @@ export interface StatusScreenPorts {
 type Location = { kind: "report"; reportId?: string } | { kind: "history" | "prs" | "blockers" | "retained" }
   | Extract<StatusTarget, { kind: "reference" }>
   | { kind: "evidence"; reportId: string; workId: string };
-type Bookmark = { cursor?: string; selected?: string; fragment?: { id: string; text: string } };
+type Bookmark = { cursor?: string; selected?: string; index?: number; offset?: number };
 type Frame = Bookmark & { location: Location; previous: Bookmark[] };
-type Item = { id: string; lines: string[]; target?: StatusTarget; reportId?: string; evidence?: boolean };
-type View = Pick<StatusPage, "title" | "context" | "table"> & { items: Item[]; next?: Bookmark };
-type Row = ToolReply["details"]["rows"][number];
-type Grant = () => StatusSelection;
+type Item = StatusItem & { id: string; target?: StatusTarget; reportId?: string };
+type View = Omit<StatusPage, "items" | "hints" | "openDecisions"> & { items: Item[]; next?: string };
 const latest = (): Frame => ({ location: { kind: "report" }, previous: [] });
+const workStates = new Map(briefingOrder.map(state => [state.toLowerCase(), state]));
+const SECTION_LIMIT = 60;
+const EXPIRED_PAGE = "Refresh the results and try again.";
+
+class DataReadError extends Error {}
+function dataRead<T>(read: () => T): T {
+  try { return read(); } catch (error) {
+    const code = (error as { code?: unknown })?.code;
+    if (typeof code === "string" && code.startsWith("SQLITE_") && !/^SQLITE_(?:BUSY|LOCKED|IOERR)/u.test(code)) throw error;
+    throw new DataReadError();
+  }
+}
+function snapshot<T>(selection: StatusSelection, read: () => T): T {
+  const { db, owner, assertCurrent } = selection;
+  const result = readOwned(db, owner, () => {
+    try { return { value: read() }; }
+    catch (error) {
+      if (error instanceof DataReadError) return { error };
+      throw error;
+    }
+  }, assertCurrent);
+  if ("error" in result) throw result.error;
+  return result.value;
+}
+
+function readAt<T extends object | undefined>(frame: Bookmark, read: (cursor?: string) => T,
+  expired = (page: T) => !!page && "error" in page && page.error === EXPIRED_PAGE): T {
+  return dataRead(() => {
+    try {
+      const page = read(frame.cursor);
+      if (!frame.cursor || !expired(page)) return page;
+    } catch (error) {
+      if (!frame.cursor || !(error instanceof Error) || !["Refresh this list", EXPIRED_PAGE].includes(error.message)) throw error;
+    }
+    frame.cursor = undefined;
+    return read();
+  });
+}
 
 function fitted(page: Page) {
   const result = fitReply(page);
@@ -54,159 +95,195 @@ function fitted(page: Page) {
   return result.details;
 }
 
-function section(id: string, reportId: string, text: string): Item {
+const listView = (title: string, items: Item[], next?: string, empty?: string): View =>
+  ({ title, warnings: [], items: empty && !items.length ? [{ id: "empty", lines: [empty] }] : items, next });
+
+function timestamp(value: unknown): number | undefined {
+  if (typeof value !== "string") return;
+  const at = Date.parse(value);
+  if (Number.isFinite(at)) return at;
+}
+
+function optional(value: unknown): string | undefined {
+  return typeof value === "string" && value ? value : undefined;
+}
+
+function section(id: string, reportId: string, text: string, view: View) {
   const part = JSON.parse(text);
-  if (id === "overview" && part.kind === "overview" && typeof part.text === "string") return { id, lines: [part.text] };
+  if (id === "overview" && part.kind === "overview" && typeof part.text === "string") {
+    view.overview = part.text;
+    return;
+  }
   if (part.id !== id || (part.kind !== "section" && part.kind !== "paused")) throw new Error("Invalid section");
-  const lines = [`${part.state} · ${part.goal}`];
-  if (part.text) lines.push(part.text);
-  if (part.blocker) lines.push(`Blocked: ${part.blocker}`);
-  if (part.resumeWhen) lines.push(`Resume: ${part.resumeWhen}`);
-  if (part.nextAction) lines.push(`Next: ${part.nextAction}`);
-  if (part.outcome) lines.push(`Outcome: ${part.outcome}`);
-  const count = part.references.length;
-  if (count) lines.push(`Evidence: ${count}`);
-  return { id, lines, target: { kind: "work", reportId, workId: id }, evidence: count > 0 };
+  // The publication keeps these IDs for coverage, but represents them as one count.
+  if (part.kind === "paused") return;
+  const state = workStates.get(part.state);
+  if (!state || typeof part.goal !== "string" || !Array.isArray(part.references)) throw new Error("Invalid work section");
+  view.items.push({ id, lines: optional(part.text) ? [part.text] : [], target: { kind: "work", reportId, workId: id }, work: {
+    state, goal: part.goal, links: part.references.length, blocker: optional(part.blocker), next: optional(part.nextAction),
+    resume: optional(part.resumeWhen), outcome: optional(part.outcome),
+  } });
 }
 
-function stamp(row: Row) {
-  return `v${row.info?.version} · ${row.info?.publishedAt}`;
+function anchorCursor({ db, reader }: Pick<StatusSelection, "db" | "reader">,
+  page: Exclude<Page, { error: string }>, selected: string | undefined, reportId?: string): string | undefined {
+  if (!selected) return;
+  const query = reportId === undefined
+    ? `SELECT version+1 AS anchor FROM ledger_publications WHERE project=? AND session_id=? AND publication_id=?`
+    : `SELECT s.position-1 AS anchor FROM ledger_publications p JOIN ledger_report_sections s USING(publication_id)
+       WHERE p.project=? AND p.session_id=? AND p.publication_id=? AND s.section_id=? AND s.payload->>'kind' IS NOT 'paused'`;
+  const keys = reportId === undefined ? [selected] : [reportId, selected];
+  const row = dataRead(() => db.prepare(query).get(reader.project, reader.sessionId, ...keys)) as { anchor: number } | undefined;
+  if (row) return page.cursors.seal({ sortKey: String(row.anchor), id: selected, offset: 0 });
 }
 
-function reports(grant: Grant, frame: Frame): View {
-  const { location, cursor, fragment, selected } = frame;
-  const history = location.kind === "history";
-  const target = location.kind === "report" && location.reportId ? { reportId: location.reportId } : undefined;
-  function read(at?: string) {
-    const { db, reader, table, assertCurrent } = grant();
-    const page = history ? readReportHistory(db, reader, at) : readReport(db, reader, target, at, table);
-    assertCurrent?.();
-    if ("error" in page) throw new Error("Status unavailable");
-    return { page, result: fitted(page) };
-  }
-  let { page, result } = read(cursor);
-  // Refresh invalidates signed cursors. Seek directly before the selected ID in the new scope,
-  // without following intervening pages or carrying old fragments into a different publication.
-  if (!cursor && selected && result.rows.length && !result.rows.some(row => row.id === selected)) {
-    const { db, reader, owner, assertCurrent } = grant();
-    const query = history
-      ? `SELECT version+1 AS anchor FROM ledger_publications WHERE project=? AND session_id=? AND publication_id=?`
-      : `SELECT s.position-1 AS anchor FROM ledger_publications p JOIN ledger_report_sections s USING(publication_id)
-         WHERE p.project=? AND p.session_id=? AND p.publication_id=? AND s.section_id=?`;
-    const keys = history ? [selected] : [result.rows[0].info!.publicationId, selected];
-    const row = readOwned(db, owner, () => db.prepare(query).get(reader.project, reader.sessionId, ...keys), assertCurrent) as { anchor: number } | undefined;
-    if (row) {
-      frame.previous.push({});
-      frame.cursor = page.cursors.seal({ sortKey: String(row.anchor), id: selected, offset: 0 });
-      ({ page, result } = read(frame.cursor));
+function history(selection: StatusSelection, frame: Frame): View {
+  const { db, reader } = selection;
+  return snapshot(selection, () => {
+    const page = readAt(frame, cursor => readReportHistory(db, reader, cursor));
+    if ("error" in page) throw new Error("History unavailable");
+    let result = fitted(page);
+    if (frame.selected && result.rows.length && !result.rows.some(row => row.id === frame.selected)) {
+      const cursor = anchorCursor({ db, reader }, page, frame.selected);
+      if (cursor) {
+        frame.cursor = cursor;
+        result = fitted(dataRead(() => readReportHistory(db, reader, cursor)));
+      }
     }
-  }
-  const view: View = { title: history ? "Milestones" : "Status", context: [], items: [],
-    next: result.cursor ? { cursor: result.cursor } : undefined };
-  if (!result.rows.length) {
-    view.items.push({ id: "empty", lines: [target || result.incomplete ? "Report unavailable" : "No published report"] });
+    const items = result.rows.map(row => ({ id: row.id, reportId: row.id, at: timestamp(row.info?.publishedAt), lines: [row.text] }));
+    return listView("Milestones", items, result.cursor, "No published reports");
+  });
+}
+
+function report(selection: StatusSelection, frame: Frame): View {
+  const { db, reader, table } = selection;
+  const target = frame.location.kind === "report" && frame.location.reportId ? { reportId: frame.location.reportId } : undefined;
+  return snapshot(selection, () => {
+    function collect() {
+      const view: View = { title: "Status", earlier: !!target, warnings: [], items: [] };
+      const first = readAt(frame, cursor => readReport(db, reader, target, cursor, table));
+      if ("error" in first) throw new Error("Status unavailable");
+      const info = first.rows[0]?.info;
+      const reportId = optional(info?.publicationId);
+      if (!info || !reportId) {
+        view.items.push({ id: "empty", lines: [target || first.incomplete ? "Report unavailable" : "No published report"] });
+        return { first, view, reportId };
+      }
+      view.at = timestamp(info.publishedAt);
+      if (info.newerFacts) view.warnings.push("facts changed since");
+      if (info.corrects) view.warnings.push("corrected");
+      if (typeof info.unresolvedReviewCount === "number" && info.unresolvedReviewCount > 0) {
+        view.warnings.push(`${info.unresolvedReviewCount} to review`);
+      }
+      const scope = { project: reader.project, session: reader.sessionId, report: reportId };
+      const publishedSections = `FROM ledger_publications p JOIN ledger_report_sections s USING(publication_id)
+        WHERE p.project=@project AND p.session_id=@session AND p.publication_id=@report`;
+      const { blocked, ongoing, next, delivered, pausedSections, pausedParts, closedItems } = dataRead(() => db.prepare(`SELECT
+        count(*) FILTER (WHERE s.payload->>'kind'='section' AND s.payload->>'state'='blocked') AS blocked,
+        count(*) FILTER (WHERE s.payload->>'kind'='section' AND s.payload->>'state'='ongoing') AS ongoing,
+        count(*) FILTER (WHERE s.payload->>'kind'='section' AND s.payload->>'state'='next') AS next,
+        count(*) FILTER (WHERE s.payload->>'kind'='section' AND s.payload->>'state'='delivered') AS delivered,
+        count(*) FILTER (WHERE s.payload->>'kind'='section' AND s.payload->>'state'='paused') AS pausedSections,
+        count(*) FILTER (WHERE s.payload->>'kind'='paused') AS pausedParts,
+        count(*) FILTER (WHERE s.payload->>'state'='abandoned') AS closedItems ${publishedSections}`).get(scope)) as
+        { blocked: number; ongoing: number; next: number; delivered: number; pausedSections: number; pausedParts: number; closedItems: number };
+      view.totals = { Blocked: blocked, Ongoing: ongoing, Next: next, Delivered: delivered };
+      // The old pausedCount stored only unchanged parts; newer reports store the total.
+      view.pausedTotal = pausedSections + pausedParts;
+      if (!frame.cursor) view.unchangedPauses = pausedParts;
+      // The tool's fragment budget does not apply to this authorized local snapshot.
+      const rows = dataRead(() => db.prepare(`SELECT s.section_id AS id, s.position, s.payload AS text,
+        substr(s.payload->>'goal',1,121) AS workstream, substr(s.payload->>'state',1,16) AS state,
+        substr(CASE WHEN s.payload->>'state'='paused' THEN s.payload->>'resumeWhen'
+          ELSE s.payload->>'nextAction' END,1,121) AS action ${publishedSections}
+        AND s.position>=@start AND s.payload->>'state' IS NOT 'abandoned' AND s.payload->>'kind' IS NOT 'paused'
+        ORDER BY s.position LIMIT ${SECTION_LIMIT + 1}`).all({ ...scope, start: Number(first.rows[0].sortKey) })) as
+        { id: string; position: number; text: string; workstream: string | null; state: string | null; action: string | null }[];
+      const clip = (value: string) => {
+        const scalars = Array.from(value);
+        return scalars.length > 120 ? scalars.slice(0, 120).join("") + "…" : value;
+      };
+      for (const row of rows.slice(0, SECTION_LIMIT)) {
+        if (table && row.id !== "overview" && row.workstream && row.state) {
+          const cells = reportTableRow({ workstream: clip(row.workstream), state: row.state, action: row.action && clip(row.action) });
+          if (cells) (view.table ??= []).push(cells);
+        }
+        section(row.id, reportId, row.text, view);
+      }
+      if (rows.length > SECTION_LIMIT) {
+        const last = rows[SECTION_LIMIT - 1];
+        view.next = first.cursors.seal({ id: last.id, sortKey: String(last.position), offset: 0 });
+      }
+      if (!view.next && closedItems) view.closedItems = closedItems;
+      const rank = (state: string) => briefingOrder.findIndex(value => value === state);
+      view.items.sort((a, b) => rank(a.work!.state) - rank(b.work!.state));
+      return { first, view, reportId };
+    }
+    const { first, view, reportId } = collect();
+    if (frame.selected && view.next && reportId && !view.items.some(item => item.id === frame.selected)) {
+      const cursor = anchorCursor({ db, reader }, first, frame.selected, reportId);
+      if (cursor) { frame.cursor = cursor; return collect().view; }
+    }
     return view;
-  }
-  const first = result.rows[0];
-  const info = first.info!;
-  if (!history) {
-    view.title += ` · ${stamp(first)}`;
-    view.context.push([info.newerFacts ? "Newer facts" : "", `${info.unresolvedReviewCount} unresolved at publication`,
-      info.pausedCount ? `${info.pausedCount} paused` : "", info.corrects ? "Correction" : ""].filter(Boolean).join(" · "));
-  }
-  for (const [i, row] of result.rows.entries()) {
-    const raw = page.rows[i];
-    const reportId = String(row.info!.publicationId);
-    if (history) {
-      view.items.push({ id: row.id, reportId, lines: [stamp(row), row.text] });
-      continue;
-    }
-    const cells = reportTableRow(row.info);
-    if (cells) {
-      view.table ??= { afterOverview: first.id === "overview", rows: [] };
-      view.table.rows.push(cells);
-    }
-    if (i === 0 && fragment && fragment.id !== row.id) throw new Error("Section changed");
-    const text = (i === 0 && fragment ? fragment.text : "") + row.text;
-    // The storage projection and the encoded reply can both split a single JSON section.
-    if (raw.moreText || raw.text !== row.text) {
-      view.next = { cursor: result.cursor, fragment: { id: row.id, text } };
-      view.items.push({ id: row.id, lines: ["Continue → to read the full section"] });
-    } else view.items.push(section(row.id, reportId, text));
-  }
-  return view;
+  });
 }
 
 /** Page just the copied labels. Paths and destinations never enter the navigation callback. */
-function evidence(grant: Grant, location: Extract<Location, { kind: "evidence" }>, cursor?: string): View {
-  const { db, reader, owner, assertCurrent } = grant();
-  const { reportId, workId } = location;
-  const start = Number(cursor ?? 0);
-  const rows = readOwned(db, owner, () => db.prepare(`SELECT r.value->>'id' AS id, substr(r.value->>'label',1,160) AS label
+function evidence(selection: StatusSelection, frame: Frame, { reportId, workId }: Extract<Location, { kind: "evidence" }>): View {
+  const { db, reader } = selection;
+  const rows = snapshot(selection, () => readAt(frame, cursor => db.prepare(`SELECT r.value->>'id' AS id, substr(r.value->>'label',1,160) AS label
     FROM ledger_publications p JOIN ledger_report_sections s USING(publication_id), json_each(s.payload,'$.references') r
     WHERE p.project=? AND p.session_id=? AND p.publication_id=? AND s.section_id=?
-    ORDER BY r.key LIMIT 6 OFFSET ?`).all(reader.project, reader.sessionId, reportId, workId, start), assertCurrent) as { id: string; label: string }[];
-  return { title: "Published evidence", context: [], items: rows.slice(0, 5).map(({ id, label }) => ({
+    ORDER BY r.key LIMIT 6 OFFSET ?`).all(reader.project, reader.sessionId, reportId, workId, Number(cursor ?? 0)),
+  rows => !rows.length)) as { id: string; label: string }[];
+  return listView("Published evidence", rows.slice(0, 5).map(({ id, label }) => ({
     id, lines: [label], target: { kind: "reference", reportId, workId, referenceId: id },
-  })), next: rows.length > 5 ? { cursor: String(start + 5) } : undefined };
+  })), rows.length > 5 ? String(Number(frame.cursor ?? 0) + 5) : undefined);
 }
 
-function blockers(grant: Grant, cursor?: string): View {
-  const { db, reader } = grant();
-  const result = fitted(readPage(db, reader, { op: "list", state: "blocked", cursor }));
-  const items = result.rows.map(({ id, text }) => {
-    const fresh = grant();
-    const detail = fitted(readPage(fresh.db, fresh.reader, { op: "view", id })).rows[0];
-    return { id, lines: [`Blocked: ${text}`, String(detail.info?.reason), `Next: ${detail.info?.next}`] };
+function blockers(selection: StatusSelection): View {
+  const { db, reader } = selection;
+  return snapshot(selection, () => {
+    const rows = dataRead(() => db.prepare(`SELECT id, goal, reason, next FROM ledger_work
+      WHERE project=? AND session_id=? AND state='blocked' ORDER BY updated_at DESC, id ASC`)
+      .all(reader.project, reader.sessionId)) as { id: string; goal: string; reason: string; next: string }[];
+    return listView("Current blockers", rows.map(({ id, goal, reason, next }) => ({
+      id, lines: [], work: { state: "Blocked", goal, blocker: optional(reason), next: optional(next) },
+    })), undefined, reader.incomplete ? "Blockers unknown" : "No current blockers");
   });
-  if (!items.length) items.push({ id: "empty", lines: [reader.incomplete ? "Blockers unknown" : "No current blockers"] });
-  return { title: "Current blockers", context: [], items, next: result.cursor ? { cursor: result.cursor } : undefined };
 }
 
-function readView(grant: Grant, frame: Frame): View {
+function readView(selection: StatusSelection, frame: Frame): View {
   const { location, cursor } = frame;
   switch (location.kind) {
-    case "evidence": return evidence(grant, location, cursor);
-    case "blockers": return blockers(grant, cursor);
+    case "history": return history(selection, frame);
+    case "evidence": return evidence(selection, frame, location);
+    case "blockers": return blockers(selection);
     case "reference": {
-      const destination = grant().reference?.(location);
-      return { title: "Published link", context: [], items: [{ id: location.referenceId, lines: [destination ?? "Link unavailable"] }] };
+      const destination = selection.reference?.(location);
+      return listView("Published link", [{ id: location.referenceId, lines: [destination ?? "Link unavailable"] }]);
     }
     case "retained": {
-      const title = "Earlier status reports · read only";
-      try {
-        const page = grant().retained?.(cursor);
-        if (!page) throw new Error("History unavailable");
-        const result = fitted(page);
-        const items = result.rows.map(({ id, text }) => ({ id, lines: [id, ...text.split("\n")] }));
-        if (!items.length) items.push({ id: "empty", lines: ["No earlier reports"] });
-        return { title, context: [], items, next: result.cursor ? { cursor: result.cursor } : undefined };
-      } catch {
-        return { title, context: [], items: [{ id: "unavailable", lines: ["Earlier reports unavailable"] }] };
-      }
+      const rows = snapshot(selection, () => dataRead(() => selection.retained?.()));
+      if (!rows) throw new DataReadError();
+      return listView("Earlier status reports · read only", rows.map(({ id, at, lines }) => ({ id, at, lines })), undefined, "No earlier reports");
     }
     case "prs": {
-      const selection = grant();
-      const title = "Current pull requests";
-      try {
-        const page = selection.pullRequests?.(cursor);
-        if (!page || page.rows.length > 5 || Buffer.byteLength(JSON.stringify(page)) > 8192) throw new Error("PRs unavailable");
-        const items = page.rows.map(pr => ({ id: pr.label,
-          lines: [`${pr.label} ${pr.title ?? pr.fallback ?? "Title unavailable"}${pr.draft ? " · draft" : ""}`] }));
-        if (!items.length) items.push({ id: "empty", lines: ["No tracked pull requests"] });
-        return { title, context: [], items, next: page.nextCursor ? { cursor: page.nextCursor } : undefined };
-      } catch {
-        return { title, context: [], items: [{ id: "unavailable", lines: ["Pull requests unavailable"] }] };
-      }
+      const rows = snapshot(selection, () => dataRead(() => selection.pullRequests?.()));
+      if (!rows) throw new DataReadError();
+      return listView("Current pull requests", rows.map(pr => ({ id: pr.label,
+        lines: [`${pr.label} ${pr.title ?? pr.fallback ?? "Title unavailable"}${pr.draft ? " · draft" : ""}`] })), undefined, "No tracked pull requests");
     }
     default: {
-      const view = reports(grant, frame);
+      const view = report(selection, frame);
       if (location.kind === "report" && !location.reportId && !cursor) {
-        const { draft } = grant();
-        if (draft !== "idle" || view.items[0].id === "empty") {
-          const current = blockers(grant);
-          if (draft !== "idle") view.context.unshift(`Draft ${draft} · b current blockers`);
-          view.items[0].lines.push(...current.items[0].lines);
+        const draftPending = snapshot(selection, () => dataRead(() => selection.draftPending));
+        if (draftPending || view.items[0]?.id === "empty") {
+          const current = blockers(selection);
+          if (draftPending) view.warnings.unshift("Draft pending");
+          const first = current.items[0];
+          view.items.push({ id: "current", lines: first.work ? ["Current blockers", first.work.goal,
+            first.work.blocker ?? "", first.work.next ?? ""].filter(Boolean) : first.lines });
         }
       }
       return view;
@@ -221,132 +298,197 @@ export async function mountLedgerStatusScreen(ui: Pick<ExtensionUIContext, "cust
   try {
     await ui.custom<void>((tui, theme, _keys, done) => {
       const colors = piTheme(theme, ports.iconStyle);
-      const back: Frame[] = [];
+      let back: Frame[] = [];
       let frame = latest();
       let view: View | undefined;
-      let scope = "", revision = "";
-      let index = 0, offset = 0, maxOffset = 0;
+      let scope = "";
+      let boundDb: StatusSelection["db"] | undefined;
+      let minOffset = 0, maxOffset = 0, pageSize = 1;
       let closed = false;
-      let canNavigate = false, hasPRs = false, hasRetained = false;
+      let refresh: StatusRefresh | undefined, unwatch: (() => void) | undefined;
+      let receipt: { progress: ReportProgress; result?: RefreshReceipt; attempt?: AbortSignal } | undefined;
+      const atLatest = () => frame.location.kind === "report" && !frame.location.reportId;
+      function watchRefresh(next: StatusRefresh | undefined) {
+        if (next === refresh) return;
+        unwatch?.();
+        refresh = next;
+        receipt = undefined;
+        unwatch = next?.subscribe(() => {
+          if (closed) return;
+          if (next.progress().kind === "published" && ports.onPublished) ports.onPublished();
+          else if (atLatest()) {
+            if (next.progress().kind === "published") update();
+            else tui.requestRender();
+          }
+        });
+      }
       const identity = ({ reader, owner }: StatusSelection) => {
         if (reader.kind !== "human" || !reader.project || !reader.sessionId || !reader.readerId ||
             owner.project !== reader.project || owner.sessionId !== reader.sessionId) throw new Error("No human selection");
-        return JSON.stringify([reader.project, reader.sessionId, reader.readerId]);
+        return JSON.stringify([reader.project, reader.sessionId, reader.readerId, reader.cursorAuthority]);
       };
-      const epoch = ({ reader }: StatusSelection) => JSON.stringify([reader.indexRevision, !!reader.incomplete]);
-      function grant() {
-        const selection = ports.authorize();
-        if (!selection || identity(selection) !== scope || epoch(selection) !== revision) throw new Error("Selection unavailable");
-        selection.assertCurrent?.();
-        return selection;
-      }
       function reset() {
         frame = latest();
-        back.length = 0;
+        back = [];
         view = undefined;
+        scope = "";
+        boundDb = undefined;
+        minOffset = maxOffset = 0;
+        watchRefresh(undefined);
       }
-      function open(location: Location) {
-        back.push(frame);
-        frame = { location, previous: [] };
+      function bound() {
+        const current = ports.authorize();
+        if (!current || identity(current) !== scope || current.db !== boundDb) throw new Error("Selection unavailable");
+        current.assertCurrent?.();
+        return current;
       }
-      function update(data?: string) {
+      function update(data?: string, quiet = false): false | void {
         if (closed) return;
         if (data && matchesKey(data, "escape") && !back.length) {
           close();
-          // Only a root Escape ends the interaction. Abort can hand off to Ledger work.
           ports.lifecycle?.onDismiss();
           return;
         }
         try {
           const selection = ports.authorize();
           if (!selection) throw new Error("No selection");
-          const nextRevision = epoch(selection);
-          canNavigate = !!selection.navigate;
-          hasRetained = !!selection.retained;
-          hasPRs = !!selection.pullRequests;
-          if (identity(selection) !== scope) {
+          selection.assertCurrent?.();
+          const nextScope = identity(selection);
+          if (nextScope !== scope || selection.db !== boundDb) {
             reset();
-            scope = identity(selection);
+            scope = nextScope;
+            boundDb = selection.db;
             data = undefined;
           }
-          if (revision !== nextRevision || !data) {
-            for (const entry of [...back, frame]) {
-              // Evidence offsets belong to the immutable copied array, not the live work revision.
-              if (entry.location.kind === "evidence") continue;
-              entry.cursor = entry.fragment = undefined;
-              entry.previous = [];
+          const item = view?.items[frame.index ?? 0];
+          if (data && item && ((matchesKey(data, "enter") && (item.reportId || (item.target?.kind === "work" ? selection.navigate : item.target && (selection.reference || selection.navigate)))) ||
+              (matchesKey(data, "v") && item.work?.links && item.target))) {
+            if (update(undefined, true) === false) return false;
+            if (!view) return;
+            if (selection.db !== boundDb || identity(selection) !== scope || view.items[frame.index ?? 0]?.id !== item.id) {
+              tui.requestRender();
+              return;
             }
-            revision = nextRevision;
-            data = undefined;
           }
+          let candidate = { ...frame };
+          const parents = [...back];
           if (data && view) {
+            const index = candidate.index ?? 0;
             const item = view.items[index];
-            if (matchesKey(data, "escape")) frame = back.pop()!;
+            if (matchesKey(data, "escape")) candidate = { ...parents.pop()! };
             else if (matchesKey(data, "up") || matchesKey(data, "down")) {
-              index = Math.max(0, Math.min(view.items.length - 1, index + (matchesKey(data, "up") ? -1 : 1)));
-              frame.selected = view.items[index]?.id;
-              offset = 0;
+              candidate.index = Math.max(0, Math.min(view.items.length - 1, index + (matchesKey(data, "up") ? -1 : 1)));
+              candidate.selected = view.items[candidate.index]?.id;
+              candidate.offset = 0;
+              frame = candidate;
+              if (!quiet) tui.requestRender();
               return;
             } else if (matchesKey(data, "pageDown") || matchesKey(data, "pageUp")) {
-              offset = Math.max(0, Math.min(maxOffset, offset + (matchesKey(data, "pageUp") ? -1 : 1)));
+              candidate.offset = Math.max(minOffset, Math.min(maxOffset, (candidate.offset ?? 0) + (matchesKey(data, "pageUp") ? -pageSize : pageSize)));
+              frame = candidate;
+              if (!quiet) tui.requestRender();
               return;
             } else if (matchesKey(data, "right") && view.next) {
-              const { location, previous, ...bookmark } = frame;
-              previous.push(bookmark);
-              frame = { location, previous, ...view.next };
-            } else if (matchesKey(data, "left") && frame.previous.length) {
-              frame = { location: frame.location, previous: frame.previous, ...frame.previous.pop() };
-            } else if (matchesKey(data, "h") && !back.length) open({ kind: "history" });
-            else if (matchesKey(data, "l") && hasRetained && !back.length) open({ kind: "retained" });
-            else if (matchesKey(data, "p") && selection.pullRequests && frame.location.kind === "report") open({ kind: "prs" });
-            else if (matchesKey(data, "b") && !back.length) open({ kind: "blockers" });
-            else if (matchesKey(data, "v") && item?.evidence && item.target) {
-              open({ kind: "evidence", reportId: item.target.reportId, workId: item.target.workId });
-            } else if (matchesKey(data, "enter") && item?.reportId) open({ kind: "report", reportId: item.reportId });
-            else if (matchesKey(data, "enter") && item?.target?.kind === "reference" && selection.reference) open(item.target);
-            else if (matchesKey(data, "enter") && item?.target) return grant().navigate?.(item.target);
-            else return;
+              const { location, previous, ...bookmark } = candidate;
+              candidate = { location, previous: [...previous, bookmark], cursor: view.next };
+            } else if (matchesKey(data, "left") && candidate.previous.length) {
+              const previous = [...candidate.previous];
+              candidate = { location: candidate.location, ...previous.pop(), previous };
+            } else if (matchesKey(data, "r") && atLatest()) {
+              const port = bound().refresh;
+              const progress = port?.progress();
+              if (!port || !progress || progress.kind === "requested" || progress.kind === "writing") return;
+              const result = port.request();
+              receipt = { progress, result, attempt: port.progress().attempt };
+            } else {
+              let location: Location | undefined;
+              if (matchesKey(data, "h") && !parents.length) location = { kind: "history" };
+              else if (matchesKey(data, "l") && selection.retained && !parents.length) location = { kind: "retained" };
+              else if (matchesKey(data, "p") && selection.pullRequests && candidate.location.kind === "report") location = { kind: "prs" };
+              else if (matchesKey(data, "b") && !parents.length) location = { kind: "blockers" };
+              else if (matchesKey(data, "v") && item?.work?.links && item.target) {
+                location = { kind: "evidence", reportId: item.target.reportId, workId: item.target.workId };
+              } else if (matchesKey(data, "enter") && item?.reportId) location = { kind: "report", reportId: item.reportId };
+              else if (matchesKey(data, "enter") && item?.target?.kind === "reference" && selection.reference) location = item.target;
+              else if (matchesKey(data, "enter") && item?.target) return bound().navigate?.(item.target);
+              else return;
+              parents.push(candidate);
+              candidate = { location, previous: [] };
+            }
           }
-          view = readView(grant, frame);
-          view.context.unshift(`${selection.ownerLabel}${selection.reader.incomplete ? " · Incomplete" : ""}`);
-          index = Math.max(0, view.items.findIndex(item => item.id === frame.selected));
-          frame.selected = view.items[index]?.id;
-          offset = 0;
-        } catch { reset(); }
-        finally { tui.requestRender(); }
+          const cursor = candidate.cursor, kind = candidate.location.kind;
+          const next = readView(selection, candidate);
+          bound();
+          if (cursor && !candidate.cursor && kind !== "report" && kind !== "history") {
+            candidate = { ...(candidate.location === frame.location ? frame : candidate), cursor: undefined, previous: [] };
+          }
+          if (selection.reader.incomplete) next.warnings.unshift("incomplete");
+          const found = next.items.findIndex(item => item.id === candidate.selected);
+          candidate.index = found < 0 ? Math.min(candidate.index ?? 0, Math.max(0, next.items.length - 1)) : found;
+          candidate.selected = next.items[candidate.index]?.id;
+          frame = candidate;
+          back = parents;
+          view = next;
+          watchRefresh(selection.refresh);
+          if (!quiet) tui.requestRender();
+        } catch (error) {
+          if (error instanceof DataReadError) {
+            try { bound(); return false; } catch { /* Lost authority takes precedence over a failed read. */ }
+          }
+          reset();
+          tui.requestRender();
+        }
       }
-      const close = () => { if (!closed) { closed = true; done(); } };
+      const close = () => { if (!closed) { closed = true; watchRefresh(undefined); done(); } };
       if (ports.signal?.aborted) close();
       ports.signal?.addEventListener("abort", close, { once: true });
-      detach = () => ports.signal?.removeEventListener("abort", close);
-      unsubscribe = ports.subscribe(() => update());
+      detach = () => { watchRefresh(undefined); ports.signal?.removeEventListener("abort", close); };
+      unsubscribe = ports.subscribe(() => {
+        if (receipt?.result?.kind === "current") receipt = undefined;
+        return update();
+      }, () => tui.requestRender());
       update();
       return coverTranscript(tui, {
         handleInput: update, invalidate() {},
         render(width: number) {
           if (closed || width < 1 || tui.terminal.rows < 1) return [];
           // Pi may repaint a cached page before a change signal reaches the subscription.
-          try {
-            const selection = ports.authorize();
-            if (!selection || identity(selection) !== scope) reset();
-            else if (view && epoch(selection) !== revision) update();
-          } catch { reset(); }
-          if (!view) return [truncateToWidth("Status unavailable. Enter refresh · Esc close", width)];
+          let selection: StatusSelection | undefined;
+          try { selection = bound(); } catch { reset(); }
+          if (!view || !selection) return [truncateToWidth("Status unavailable · Esc close", width)];
+          const index = frame.index ?? 0;
           const item = view.items[index];
-          const hints = [back.length ? "Esc back" : "Esc close"];
-          if (item?.reportId || (canNavigate && item?.target)) hints.push("Enter open");
-          if (item?.evidence) hints.push("v evidence");
-          if (!back.length) hints.push("h history", "b blockers");
-          if (hasRetained && !back.length) hints.push("l earlier reports");
-          if (hasPRs && frame.location.kind === "report") hints.push("p current PRs");
-          if (view.next || frame.previous.length) hints.push("←→ page");
-          if (view.items.length > 1) hints.push("↑↓ select");
-          hints.push("PgUp/PgDn scroll");
-          const { title, context, table } = view;
-          const items = view.items.map(({ lines }) => ({ lines }));
-          const result = renderLedgerStatus({ title, context, table, items, hints }, index, offset, width, tui.terminal.rows, colors);
-          maxOffset = result.maxOffset;
-          offset = Math.min(offset, maxOffset);
+          const hints: StatusHint[] = [];
+          if (view.items.length > 1) hints.push(["↑↓", "move"]);
+          if (item?.reportId) hints.push(["Enter", "open report"]);
+          else if (item?.target?.kind === "work" && selection.navigate) hints.push(["Enter", "open in Ledger"]);
+          else if (item?.target?.kind === "reference" && (selection.reference || selection.navigate)) hints.push(["Enter", "open link"]);
+          if (item?.work?.links) hints.push(["v", "links"]);
+          if (!back.length) hints.push(["h", "history"], ["b", "blockers"]);
+          const progress = atLatest() ? refresh?.progress() : undefined;
+          const busy = progress?.kind === "requested" || progress?.kind === "writing";
+          if (progress && !busy) hints.push(["r", "refresh"]);
+          if (selection.pullRequests && frame.location.kind === "report") hints.push(["p", "PRs"]);
+          if (selection.retained && !back.length) hints.push(["l", "earlier reports"]);
+          if (view.next || frame.previous.length) hints.push([view.next && frame.previous.length ? "←→" : view.next ? "→" : "←", "page"]);
+          hints.push(["Esc", back.length ? "back" : "close"]);
+          const { title, at, earlier, overview, totals, pausedTotal, unchangedPauses, closedItems, table } = view;
+          const openDecisions = atLatest() ? selection.openDecisions : undefined;
+          let status = receipt?.result && receipt.progress === progress ? receipt.result : progress;
+          if (status?.kind === "failed" && status === progress && progress?.kind === "failed" &&
+              (at === undefined ? !progress.attempt || progress.attempt !== receipt?.attempt : progress.at <= at)) {
+            status = undefined;
+          }
+          const stamp = status?.kind === "requested" ? "Report requested" : status?.kind === "writing" ? "Writing a new report"
+            : status?.kind === "current" ? "Already up to date" : undefined;
+          const warnings = stamp || status?.kind === "failed" ? view.warnings.filter(value => value !== "Draft pending") : [...view.warnings];
+          if (status?.kind === "failed") warnings.unshift("Couldn't write the report", status.reason);
+          const items = view.items.map(({ work, lines, at }) => ({ work, lines, at }));
+          const result = renderLedgerStatus({ title, at, earlier, progress: stamp, warnings, overview, openDecisions, totals, pausedTotal,
+            unchangedPauses, closedItems, table, items, hints }, index, frame.offset ?? 0, width, tui.terminal.rows, colors, Date.now(),
+            label => typeof theme.style === "function" ? renderOpaquePill(theme, label, { fg: theme.colors.text, bg: theme.colors.selectedBg }) : colors.bold(label));
+          ({ maxOffset, minOffset, pageSize } = result);
+          frame.offset = Math.max(minOffset, Math.min(frame.offset ?? 0, maxOffset));
           return result.lines;
         },
       });

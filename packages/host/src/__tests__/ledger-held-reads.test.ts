@@ -32,13 +32,14 @@ function setup() {
   const queries: string[] = [];
   const observed: Db = { ...f.db, prepare(sql) { queries.push(sql); return f.db.prepare(sql); } };
   const hold = () => { active = false; current(); };
-  return { f, current, home, grant: { ...grant, db: observed }, observed, queries, hold };
+  const restore = () => { active = true; current(); };
+  return { f, current, home, grant: { ...grant, db: observed }, observed, queries, hold, restore };
 }
 
 function screen(authorize: () => StatusSelection | undefined) {
   let component!: Component;
   const tui = { terminal: { rows: 40, columns: 120 }, requestRender() {} } as unknown as TUI;
-  const theme = { fg: (_: string, text: string) => text, bold: (text: string) => text } as Theme;
+  const theme = { fg: (_: string, text: string) => text, bg: (_: string, text: string) => text, bold: (text: string) => text } as Theme;
   const ui: Pick<ExtensionUIContext, "custom"> = { custom: factory => new Promise(resolve => {
     component = factory(tui, theme, {} as never, resolve) as Component;
   }) };
@@ -56,12 +57,12 @@ it("does not read copied evidence when the activation is retired immediately aft
     const grant = current();
     if (!grant) return;
     if (armed && --armed === 0) hold();
-    return { db: observed, owner: grant.owner, ownerLabel: "Parent", draft: "idle", assertCurrent: grant.assertCanWrite,
+    return { db: observed, owner: grant.owner, assertCurrent: grant.assertCanWrite,
       reader: { kind: "human", readerId: "viewer", project: grant.owner.project,
         sessionId: grant.owner.sessionId, indexRevision: grant.reader.indexRevision } };
   });
   const evidenceReads = () => queries.filter(sql => sql.includes("json_each(s.payload,'$.references')")).length;
-  expect(p.press("\u001b[B", "v")).toContain("Evidence A");
+  expect(p.press("v")).toContain("Evidence A");
   expect(evidenceReads()).toBe(1);
   p.press("\u001b");
   armed = 2; // The update checks once, then the evidence selection is authorized.
@@ -71,38 +72,47 @@ it("does not read copied evidence when the activation is retired immediately aft
   await p.close();
 });
 
-it("does not read a cursor anchor when the activation is retired after authorization", async () => {
-  const { f, current, observed, queries, hold } = setup();
+it("does not reveal a later report page when activation ends during its read", async () => {
+  const { f, current, observed, hold } = setup();
   const insert = f.db.prepare("INSERT INTO ledger_report_sections VALUES('pub',?,?,?)");
-  for (let position = 2; position <= 6; position++) {
+  for (let position = 2; position <= 61; position++) {
     const id = `work-${position}`;
     insert.run(position, id, JSON.stringify({ kind: "section", id, goal: `Task ${position}`, state: "next", references: [] }));
   }
-  let armed = 0;
+  let armed = false, retiredDuringRead = false;
+  const db: Db = { ...observed, prepare(sql) {
+    const statement = observed.prepare(sql);
+    if (!sql.includes("SELECT s.section_id AS id")) return statement;
+    return new Proxy(statement, { get(target, key) {
+      if (key === "all") return (...args: unknown[]) => {
+        const result = target.all(...args);
+        if (armed) { armed = false; retiredDuringRead = true; hold(); }
+        return result;
+      };
+      const value = Reflect.get(target, key, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    } });
+  } };
   const p = screen(() => {
     const grant = current();
     if (!grant) return;
-    if (armed && --armed === 0) hold();
-    return { db: observed, owner: grant.owner, ownerLabel: "Parent", draft: "idle", assertCurrent: grant.assertCanWrite,
+    return { db, owner: grant.owner, assertCurrent: grant.assertCanWrite,
       reader: { kind: "human", readerId: "viewer", project: grant.owner.project,
         sessionId: grant.owner.sessionId, indexRevision: grant.reader.indexRevision } };
   });
-  const anchors = () => queries.filter(sql => sql.includes("AS anchor FROM ledger_publications")).length;
-  expect(p.press("\u001b[C", "\u001b[B")).toContain("Task 6");
+  expect(p.press("\u001b[C")).toContain("Task 60");
+  armed = true;
   p.refresh();
-  expect(p.text()).toContain("Task 6");
-  expect(anchors()).toBe(1);
-  armed = 3; // Update, report page and then cursor anchor authorization.
-  p.refresh();
-  expect(armed).toBe(0);
+  expect(retiredDuringRead).toBe(true);
   expect(p.text()).toContain("unavailable");
-  expect(anchors()).toBe(1);
+  expect(p.text()).not.toMatch(/Task 60|Released|Ship/);
+  expect(p.press("\u001b[D")).not.toMatch(/Task 60|Released|Ship/);
   await p.close();
 });
 
 it("rejects a status selection whose reader and checked owner name different roots", async () => {
   const { grant, observed, queries } = setup();
-  const selection = { db: observed, owner: { ...grant.owner, sessionId: "sibling" }, ownerLabel: "Parent", draft: "idle" as const,
+  const selection = { db: observed, owner: { ...grant.owner, sessionId: "sibling" },
     reader: { kind: "human" as const, readerId: "viewer", project: grant.owner.project,
       sessionId: grant.owner.sessionId, indexRevision: grant.reader.indexRevision } };
   const p = screen(() => selection);
@@ -139,7 +149,7 @@ it("does not read status deadlines or pending drafts from a retired activation",
   const { f, grant, queries, hold } = setup();
   let component!: Component;
   const tui = { terminal: { rows: 40, columns: 120 }, requestRender() {} } as unknown as TUI;
-  const theme = { fg: (_: string, text: string) => text, bold: (text: string) => text } as Theme;
+  const theme = { fg: (_: string, text: string) => text, bg: (_: string, text: string) => text, bold: (text: string) => text } as Theme;
   const custom: ExtensionUIContext["custom"] = factory => new Promise(resolve => {
     component = factory(tui, theme, {} as never, resolve) as Component;
   });
@@ -164,77 +174,101 @@ it("does not read status deadlines or pending drafts from a retired activation",
 });
 
 function humanPanel(s: ReturnType<typeof setup>) {
-  let component!: Component, pendingRead = false, workRead = false, armed = 0, armedWork = false;
+  let component!: Component, workRead = false, armedWork = false;
+  let retireDuring: "link" | "work" | undefined, retiredDuring = false;
   const db: Db = { ...s.observed,
     prepare(sql) {
-      if (sql.includes("SELECT 1 FROM ledger_pending WHERE")) pendingRead = true;
-      if (sql.includes("JOIN ledger_work w ON w.project=p.project")) workRead = true;
-      return s.observed.prepare(sql);
+      const work = sql.includes("JOIN ledger_work w ON w.project=p.project");
+      const link = sql.includes("SELECT r.value->>'destination' FROM ledger_publications");
+      if (work) workRead = true;
+      const statement = s.observed.prepare(sql);
+      if (!(work || link)) return statement;
+      const wrapped = new Proxy(statement, {
+        get(target, property) {
+          if (property === "pluck") return (...args: Parameters<typeof statement.pluck>) => { target.pluck(...args); return wrapped; };
+          if (property === "get") return (...args: unknown[]) => {
+            const result = target.get(...args);
+            if (retireDuring === (work ? "work" : "link")) {
+              retireDuring = undefined;
+              retiredDuring = true;
+              s.hold();
+              s.restore();
+            }
+            return result;
+          };
+          const value = Reflect.get(target, property, target);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+      return wrapped;
     },
     transaction(fn) {
       const run = s.f.db.transaction(fn);
       return () => {
-        pendingRead = workRead = false;
+        workRead = false;
         const result = run();
-        if (pendingRead && armed && --armed === 0 || workRead && armedWork) {
-          armedWork = false;
-          s.hold();
-        }
+        if (workRead && armedWork) { armedWork = false; s.hold(); }
         return result;
       };
     },
   };
   const tui = { terminal: { rows: 40, columns: 120 }, requestRender() {} } as unknown as TUI;
-  const theme = { fg: (_: string, text: string) => text, bold: (text: string) => text } as Theme;
+  const theme = { fg: (_: string, text: string) => text, bg: (_: string, text: string) => text, bold: (text: string) => text } as Theme;
   const custom: ExtensionUIContext["custom"] = factory => new Promise(resolve => {
     component = factory(tui, theme, {} as never, resolve) as Component;
   });
   const ctx = { ...s.f.ctx, hasUI: true, ui: { ...s.f.ctx.ui, custom } } as unknown as ExtensionContext;
   const session = new DecisionSession(sessionId, ctx, { store: s.f.store, close() {} }, () => true, () => {});
-  const human = registerHumanLedger({ registerCommand() {} }, () => ({ ...s.grant, db }), () => session, "text");
+  const human = registerHumanLedger({ registerCommand() {} }, () => {
+    const grant = s.current();
+    return grant && { ...grant, db };
+  }, () => session, "text");
   const controller = new AbortController();
   onTestFinished(() => { controller.abort(); human.dispose(); session.close(); });
   const done = human.status.open(ctx, controller.signal, { onHandle() {}, onDismiss() {} });
   const outcome = done.then(() => undefined, error => error);
   const text = () => stripTerminalSequences(component.render(120).join("\n"));
   const press = (...keys: string[]) => { for (const key of keys) component.handleInput?.(key); return text(); };
-  return { press, text, arm(count: number) { armed = count; }, armWork() { armedWork = true; },
-    remaining: () => armed, outcome: () => outcome, async close() {
+  return { press, text, armRead(kind: "link" | "work") { retireDuring = kind; }, armWork() { armedWork = true; },
+    retiredDuring: () => retiredDuring, outcome: () => outcome, async close() {
     controller.abort();
     await done;
   } };
 }
 
-it("does not read a copied link after an activation is retired between selection and navigation", async () => {
+it("does not show a copied link when activation ends during its read", async () => {
   const s = setup(), panel = humanPanel(s);
   const links = () => s.queries.filter(sql => sql.includes("SELECT r.value->>'destination' FROM ledger_publications")).length;
-  expect(panel.press("\u001b[B", "v", "\r")).toContain("https://example.org/then");
+  expect(panel.press("v", "\r")).toContain("https://example.org/then");
   expect(links()).toBe(1);
   expect(panel.press("\u001b")).toContain("Evidence A");
-  panel.arm(2); // Pending check for the input, then the reference selection.
-  expect(panel.press("\r")).toContain("unavailable");
-  expect(panel.remaining()).toBe(0);
-  expect(links()).toBe(1);
+  panel.armRead("link");
+  const view = panel.press("\r");
+  expect(panel.retiredDuring()).toBe(true);
+  expect(view).toContain("unavailable");
+  expect(view).not.toContain("https://example.org/then");
+  expect(links()).toBe(2); // The row was read, but its final grant check must fail.
   await panel.close();
 });
 
-it("does not read the selected work after an activation is retired between selection and navigation", async () => {
+it("does not navigate to selected work when activation ends during its read", async () => {
   const s = setup(), panel = humanPanel(s);
   const workReads = () => s.queries.filter(sql => sql.includes("JOIN ledger_work w ON w.project=p.project")).length;
-  expect(panel.press("\u001b[B")).toContain("Ship");
+  expect(panel.text()).toContain("Ship");
   expect(workReads()).toBe(0);
-  panel.arm(2); // Pending check for the input, then the work selection.
+  panel.armRead("work");
   const view = panel.press("\r");
-  expect(panel.remaining()).toBe(0);
-  expect(workReads()).toBe(0);
+  expect(panel.retiredDuring()).toBe(true);
   expect(view).toContain("unavailable");
+  expect(view).not.toContain("Ship");
+  expect(workReads()).toBe(1); // The row was read, but its final grant check must fail.
   await panel.close();
 });
 
 it("ends navigation quietly when the activation is retired as the status overlay closes", async () => {
   const s = setup(), panel = humanPanel(s);
   const workReads = () => s.queries.filter(sql => sql.includes("JOIN ledger_work w ON w.project=p.project")).length;
-  panel.press("\u001b[B");
+  expect(panel.text()).toContain("Ship");
   panel.armWork();
   panel.press("\r");
   expect(await panel.outcome()).toBeUndefined();
@@ -253,4 +287,20 @@ it("does not discover result assignments from a grant whose activation is retire
   pages.enqueue(null);
   expect(() => pages.advance()).toThrow(/authority/i);
   expect(reads()).toBe(1);
+});
+
+
+it("counts open decisions from the admitted session's native decision store", async () => {
+  const s = setup();
+  const decision = s.f.store.post({ title: "Choose a time", why: "The next release needs a date so testing can start.",
+    question: "Which day works?", waiting: false, multiSelect: false, options: [
+      { label: "Monday", effect: "Start testing at the beginning of the week." },
+      { label: "Friday", effect: "Start testing at the end of the week." },
+    ] });
+  const panel = humanPanel(s);
+  expect(panel.text()).toContain("1 decision waiting for you");
+  expect(panel.text()).not.toContain("Choose a time");
+  s.f.store.withdraw(decision.id, "The release has been scheduled.");
+  expect(panel.press("\u001b[B")).not.toContain("decision waiting for you");
+  await panel.close();
 });

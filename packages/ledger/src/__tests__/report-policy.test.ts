@@ -1,8 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { decideReportRequest, type ReportEvent } from "../reports/milestones.js";
 import {
-  isReportPageWithinBudget,
-  reportPageLimit,
   validateCoverage,
   type CoverageDraft,
   type CoverageSnapshot,
@@ -11,27 +9,27 @@ import {
 
 const workstreams: CoverageSnapshot["workstreams"] = [
   {
-    id: "active", state: "ongoing", revision: 3, stateChanged: false, changedSinceReport: false,
+    id: "active", state: "ongoing", revision: 3, changedSinceReport: false,
     nextAction: "Verify the installation", blocker: null,
     decisionIds: [], references: [{ id: "pull-request", revision: 2 }],
   },
   {
-    id: "blocked", state: "blocked", revision: 4, stateChanged: true, changedSinceReport: true,
+    id: "blocked", state: "blocked", revision: 4, changedSinceReport: true,
     nextAction: "Wait for an answer", blocker: "Approval needed",
     decisionIds: ["decision"], references: [],
   },
   {
-    id: "changed-pause", state: "paused", revision: 2, stateChanged: true, changedSinceReport: true,
+    id: "changed-pause", state: "paused", revision: 2, changedSinceReport: true,
     nextAction: "Resume after review", blocker: null, decisionIds: [], references: [],
     pause: { reason: "Waiting for review", resumeCondition: "Review complete" },
   },
   {
-    id: "unchanged-pause", state: "paused", revision: 1, stateChanged: false, changedSinceReport: false,
+    id: "unchanged-pause", state: "paused", revision: 1, changedSinceReport: false,
     nextAction: "Resume when ready", blocker: null, decisionIds: [], references: [],
     pause: { reason: "Deferred", resumeCondition: "Capacity available" },
   },
   {
-    id: "finished", state: "delivered", revision: 5, stateChanged: true, changedSinceReport: true,
+    id: "finished", state: "delivered", revision: 5, changedSinceReport: true,
     nextAction: null, blocker: null, decisionIds: [], references: [],
   },
 ];
@@ -105,7 +103,7 @@ describe("coverage validation", () => {
     expect(validateCoverage(current, draft())).toEqual({ ok: true });
   });
 
-  it("rejects omitted active, blocked, changed, and paused work", () => {
+  it("rejects omitted live work, pauses and included deliveries", () => {
     for (const id of ["active", "blocked", "changed-pause", "finished"]) {
       const report = draft();
       report.sections = report.sections.filter((section) => section.id !== id);
@@ -240,22 +238,5 @@ describe("coverage validation", () => {
     const report = draft();
     report.pausedSummary = { count: 2, ids: ["changed-pause", "unchanged-pause"] };
     expect(validateCoverage(snapshot(), report).ok).toBe(false);
-  });
-});
-
-describe("bounded report pages", () => {
-  it("defaults to five items and caps requested page sizes at twenty", () => {
-    expect(reportPageLimit()).toBe(5);
-    expect(reportPageLimit(12)).toBe(12);
-    expect(reportPageLimit(100)).toBe(20);
-    expect(() => reportPageLimit(0)).toThrow();
-  });
-
-  it("counts encoded text and details together, including escaped and multibyte text", () => {
-    expect(isReportPageWithinBudget({ items: ["ok"], text: "hello", details: { note: "ok" } })).toBe(true);
-    expect(isReportPageWithinBudget({ items: ["x"], text: "😀".repeat(1500), details: { note: "é".repeat(1500) } })).toBe(false);
-    expect(isReportPageWithinBudget({ items: ["x"], text: "\n".repeat(4100), details: {} })).toBe(false);
-    expect(isReportPageWithinBudget({ items: Array(6).fill("x"), text: "", details: {} })).toBe(false);
-    expect(isReportPageWithinBudget({ items: Array(6).fill("x"), text: "", details: {} }, 6)).toBe(true);
   });
 });

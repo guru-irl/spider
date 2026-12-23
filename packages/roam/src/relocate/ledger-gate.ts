@@ -594,7 +594,7 @@ function unscopedStopIsUnreleased(db: Db, root: string): boolean {
     try {
       const pin = plan.holders.find(item => item.machine === plan.hub && item.key === link.key);
       if (pin) requireProof(same(identity(pin), readScopedStoreIdentity(local)));
-      const unproved = "manifest" in readUpgrade(local) && isUnprovedSeed(local, link.key, root);
+      const unproved = isUnprovedSeed(local, link.key, root);
       if ("manifest" in readUpgrade(local)) requireProof(unproved);
       if (local.prepare("SELECT 1 FROM sessions WHERE id=?").get(root) && unproved) matches++;
     } finally { local.close(); }

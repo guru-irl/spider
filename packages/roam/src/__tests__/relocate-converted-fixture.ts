@@ -108,7 +108,7 @@ type Fixture = {
 let archivedSeed: readonly ArchiveFile[] | undefined, archiveRoot: string | undefined;
 afterAll(() => { if (archiveRoot) rmSync(archiveRoot, { recursive: true, force: true }); });
 
-async function convertedFixture(options: { orphanBeforeCut?: true | "deleted" } = {}): Promise<Fixture> {
+async function convertedFixture(options: { orphanBeforeCut?: true | "deleted"; liveHub?: boolean } = {}): Promise<Fixture> {
   if (!archivedSeed) {
     archiveRoot = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, "v14-seed-"));
     archivedSeed = archivedGlobalOnlySeed(archiveRoot);
@@ -262,7 +262,7 @@ ${options.orphanBeforeCut ? `{
     chmodSync(join(globalRoot, "roam"), 0o700);
     writeFileSync(join(globalRoot, "roam", "config.json"), JSON.stringify({ enabled: true, machineId: machine, hubMachineId: HUB,
       role: machine === HUB ? "hub" : "box", peers: machine === HUB ? peers : [], coreUnit: "fixture.service",
-      limits: { retryDelaysMs: [] } }), { mode: 0o600 });
+      limits: { retryDelaysMs: [], ...(options.liveHub && { readyMs: 2_000 }) } }), { mode: 0o600 });
     if (!source.projects.length) continue;
     const common = join(source.projects[0].project, ".git");
     mkdirSync(join(common, "spider"), { recursive: true });
@@ -461,7 +461,7 @@ ${options.orphanBeforeCut ? `{
     },
   };
   for (const source of f.sources) {
-    const runtime = createV0Runtime(source.globalRoot, { transport });
+    const runtime = createV0Runtime(source.globalRoot, { transport, liveHub: options.liveHub });
     runtimes.set(source.machine, runtime);
     onTestFinished(() => runtime.close());
   }

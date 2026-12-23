@@ -32,6 +32,19 @@ it("lets the hub reject a receiving row mismatch before committing the home", as
   expect(f.launches.filter(item => item.id === OLD && item.machine === BOX)).toEqual([]);
 }, 90_000);
 
+it("admits Stop for a moved agent from a folder created after upgrade", async () => {
+  const f = await convertedFixture({ liveHub: true }), fresh = f.freshFolder();
+  const moved = await f.hub.services.relocate({ sessionId: fresh.id, destinationMachine: BOX });
+  expect(moved, JSON.stringify(moved)).toMatchObject({ ok: true, value: { home: { machineId: BOX, state: "running" } } });
+  if (!moved.ok) throw new Error("Move failed");
+  process.env.HOME = join(f.f.root, HUB); process.env.PI_CODING_AGENT_DIR = f.f.root;
+  const result = await f.hub.services.stop({ operationId: "stop-new-folder", sessionId: fresh.id, machineId: BOX,
+    homeEpoch: moved.value.home.epoch, mode: "graceful" });
+  // This fixture cannot prove a real process exit, so Stop may remain pending.
+  expect(result, JSON.stringify(result)).toMatchObject({ outcome: "pending", homeState: "stopped", machineId: BOX });
+  expect((await f.hub.homes.read(fresh.id))?.state).toBe("stopped");
+}, 90_000);
+
 it("restarts a first-moved agent after it writes work and Pi exits", async () => {
   const f = await convertedFixture();
   f.addOldWork();

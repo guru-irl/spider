@@ -96,7 +96,7 @@ describe("memory credential admission", () => {
       password_assignment: `${password}=${"$NAME_OF"}`, secret_assignment: `${secret}=<${literal}>`, token_assignment: `${token}: ${"$(echo "}${literal})`,
     };
     expect(Object.keys(samples).sort()).toEqual(SECRET_PATTERNS.map(({ id }) => id).sort());
-    for (const [id, sample] of Object.entries(samples)) expect(memoryFieldsThreat([wrap(sample)]), id).toContain("Blocked");
+    for (const [id, sample] of Object.entries(samples)) for (const check of [memoryFieldsThreat, memoryCredentialsThreat]) expect(check([wrap(sample)]), id).toContain("Blocked");
   });
 
   it.each([

@@ -32,6 +32,11 @@ describe("credential checks", () => {
     for (const key of ["npm" + "_" + "A1".repeat(18), "npm" + "_config" + "A1".repeat(15), "npm" + "_config_" + "A1".repeat(15)]) expect(scrubSecrets(`Use ${key} here`).text).not.toContain(key);
   });
 
+  it("hides a value in a variable or map that ends in store", () => {
+    const value = "fixture" + "Value123";
+    for (const text of [`TOKEN_STORE=${value}`, `token` + `Store = { alice: "${value}" }`, `{"password_store": "${value}"}`]) expect(scrubSecrets(text).text).not.toContain(value);
+  });
+
   it("keeps the prefix when a long bracketed credential is incomplete", () => {
     const result = scrubSecrets("prefix\ntokens = {" + "sensitive".repeat(1_000));
     expect(result.text).toContain("prefix\n");

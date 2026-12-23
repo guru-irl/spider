@@ -5,7 +5,7 @@ const KEY_QUALIFIERS = new Set([
 const HARMLESS_SUFFIXES = new Set([
   "name", "id", "ids", "file", "path", "dir", "hash", "type", "kind", "url", "uri", "length", "count", "ref", "arn", "mode", "method",
   "scheme", "provider", "endpoint", "host", "domain", "realm", "flow", "strategy", "version", "enabled", "required", "timeout", "ttl",
-  "expiry", "expires", "policy", "format", "field", "prefix", "header", "limit", "store",
+  "expiry", "expires", "policy", "format", "field", "prefix", "header", "limit",
 ]);
 const COUNTING_PREFIXES = new Set(["max", "min", "num", "total", "input", "output", "prompt", "completion", "cached", "reasoning"]);
 
@@ -247,7 +247,7 @@ function redactCommandValues(text: string): string {
     const flagName = flag?.toLowerCase();
     const isUser = (curl && client === "curl") || flagName === "user";
     if (!isUser && ((shortPassword && (!client || client === "curl")) || curl ||
-      (flag && (flagName!.startsWith("no-") || !(isCredentialName(flag) || SECRET_FLAG_SUFFIX.test(flag)))))) return undefined;
+      (flag && (/^no-|-store$/.test(flagName!) || !(isCredentialName(flag) || SECRET_FLAG_SUFFIX.test(flag)))))) return undefined;
     const span = valueSpan(text, matches.lastIndex);
     // A following option isn't the password of a flag with a missing argument.
     const followingFlag = /[\t ]$/.test(match[0]) && !match[0].includes("=");

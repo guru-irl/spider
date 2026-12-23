@@ -8,9 +8,9 @@ The dashboard has three pages: Overview, Session, and Calibration & data. It is 
 
 The account picker starts at **All accounts**. Pick an account to filter Overview, Session, and Calibration & data together. A fresh local reading marks an account **(this machine)**; without a fresh reading the marker is absent. Switching accounts resets the page offset, not your sign-in. The terminal footer continues to use the local account.
 
-A session can span machines and accounts. Spider counts each response once before filtering by account. For example, if one part of a session costs 14 credits on one account and another part costs 5 on a second account, each view shows only its own calls. Two credits without enough evidence bring All accounts to 21, not 19. Select **Unattributed** to see those two credits.
+A session can span machines and accounts. Spider counts each response once before filtering by account. For example, if one part of a session costs 14 credits on one account and another part costs 5 on a second account, each view shows only its own calls. Two credits without enough evidence bring All accounts to 21, not 19. Select **Unknown account** to see those two credits.
 
-An account assignment is an estimate. Spider needs evidence of where the call ran and matching account readings before and after the request on that machine. A login switch, failed poll, uncertain clock or conflicting copy can leave a call unattributed. New evidence can revise an estimate. Your current sign-in does not determine who paid for old calls. Earlier versions did not record the request and polling evidence needed for this check. Their calls can remain Unattributed after an upgrade.
+An account assignment is an estimate. Spider needs evidence of where the call ran and matching account readings before and after the request on that machine. A login switch, failed poll, uncertain clock or conflicting copy can leave a call unattributed. New evidence can revise an estimate. Your current sign-in does not determine who paid for old calls. Earlier versions did not record the request and polling evidence needed for this check. Their calls can remain under Unknown account after an upgrade.
 
 Two machines that share an account can report the same balance. Spider combines their readings in time order rather than adding overlapping changes. In All accounts, the monthly area lists each account's latest reading in its current billing period and totals the available readings. The total is incomplete when an account has no reading in its current period; its time is the oldest included reading, so the sum is not a live bill. The dashboard dates balance readings and marks them old when they fall outside the freshness window. GitHub's counter can include work outside pi, such as Copilot code review. A difference from Spider's estimate does not identify the cost of those reviews or the agent responsible.
 
@@ -73,7 +73,7 @@ Remove it with:
 /spider config unset usage.monthlyBudget --global
 ```
 
-Changes apply live. The dashboard does not edit settings. All accounts uses the configured budget when there are no peers and at most one local login. A selected account needs a fresh local reading and an unambiguous login before it uses the budget. If the machine has recorded more than one login, the global setting cannot identify which one it belongs to. Unattributed never uses the budget.
+Changes apply live. The dashboard does not edit settings. All accounts uses the configured budget when there are no peers and at most one local login. A selected account needs a fresh local reading and an unambiguous login before it uses the budget. If the machine has recorded more than one login, the global setting cannot identify which one it belongs to. Unknown account never uses the budget.
 
 With a budget, the pace bar uses the budget as its scale. The popover shows the even pace and any projected overspend. Without a budget, the bar uses the account allowance. If neither is available, the bar shows the used amount without a proportional fill.
 

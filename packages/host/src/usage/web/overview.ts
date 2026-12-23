@@ -313,7 +313,7 @@ export function mountOverview(ctx: DashboardPageContext, showBudgetHint = false)
         ] })));
     }
     const grid = element(document, "div", undefined, "overview-grid"); grid.append(daily(data), models(data));
-    const olderCalls = data.showUnknownAccountHint ? element(document, "p", "No calls in this range. Calls from before this version may be under Unattributed.", "notice") : undefined;
+    const olderCalls = data.showUnknownAccountHint ? element(document, "p", "No calls in this range. Calls from before this version may be under Unknown account.", "notice") : undefined;
     root.replaceChildren(paceNode, ...(balanceSection ? [balanceSection] : []), ...(olderCalls ? [olderCalls] : []), controls(), grid, sessions(sessionData ?? data.sessions), flow(data)); root.setAttribute("aria-busy", "false"); positionDaily?.(); restoreFocus(key);
     for (const n of nodes(root).filter(n => n.hasAttribute("data-scroll"))) {
       const saved = scrolls.get(n.getAttribute("data-scroll")); if (saved) { (n as HTMLElement).scrollTop = saved[0]!; (n as HTMLElement).scrollLeft = saved[1]!; }

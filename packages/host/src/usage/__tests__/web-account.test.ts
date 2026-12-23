@@ -59,7 +59,7 @@ it("switches scope and rejects late status, page, errors and model labels even w
     await settle();
     const selects = elements(doc.body, "select"); expect(selects).toHaveLength(1);
     const select = selects[0]!; expect(select.getAttribute("aria-label")).toBe("Account");
-    expect(select.children.map(option => option.textContent)).toEqual(["All accounts", "Unattributed", "Account A", "Account B", "Empty account"]);
+    expect(select.children.map(option => option.textContent)).toEqual(["All accounts", "Unknown account", "Account A", "Account B", "Empty account"]);
     expect(requests.find(r => r.path === "/api/accounts")!.params.toString()).toBe("");
     expect(requests.find(r => r.path === "/api/overview")!.params.has("account")).toBe(false);
     select.focus(); pick(doc, "Account A"); await settle(); expect(doc.body.textContent).toContain("A session");
@@ -84,7 +84,7 @@ it("switches scope and rejects late status, page, errors and model labels even w
     expect(doc.body.textContent).not.toContain("Old-only"); expect(doc.body.textContent).not.toContain("A session");
     expect(descendants(doc.body).find(n => n.className === "freshness")!.getAttribute("data-state")).toBe("fresh");
     expect(requests.filter(r => r.path === "/api/status").at(-1)!.params.get("account")).toBe(accounts[1]!.id);
-    pick(doc, "Unattributed"); await settle();
+    pick(doc, "Unknown account"); await settle();
     expect(requests.filter(r => r.path === "/api/status").at(-1)!.params.get("account")).toBe("unknown");
     pick(doc, "All accounts"); await settle();
     expect(requests.filter(r => r.path === "/api/status").at(-1)!.params.has("account")).toBe(false);
@@ -390,8 +390,8 @@ it("explains where older calls may be when a selected balance has no calls", asy
   try {
     await settle(); expect(doc.body.textContent).not.toContain("Calls from before this version");
     pick(doc, "Account A"); await settle();
-    expect(doc.body.textContent).toContain("Calls from before this version");
-    expect(doc.body.textContent).toContain("Unattributed");
+    const note = descendants(doc.body).find(node => node.className === "notice" && node.textContent.includes("Calls from before this version"));
+    expect(note?.textContent).toContain("Unknown account");
     pick(doc, "Account B"); await settle();
     expect(doc.body.textContent).not.toContain("Calls from before this version");
   } finally { app.dispose(); }
@@ -417,11 +417,11 @@ it("shows the budget setup hint only for a specific account without a budget, in
   try {
     await settle(); open(); expect(details().textContent).not.toContain(hint);
     await app.refresh(); await settle(); expect(details().hidden).toBe(false); expect(details().textContent).not.toContain(hint);
-    pick(doc, "Unattributed"); await settle(); open(); expect(details().textContent).not.toContain(hint);
+    pick(doc, "Unknown account"); await settle(); open(); expect(details().textContent).not.toContain(hint);
     pick(doc, "Account A"); await settle(); open(); expect(details().textContent).toContain(hint);
     await app.refresh(); await settle(); expect(details().textContent).toContain(hint);
     delayA = true; void app.refresh(); await settle(); const old = pendingFor(pending, "/api/overview", accounts[0]!.id);
-    pick(doc, "Unattributed"); await settle(); open(); old.resolve(envelope(withoutBudget())); await settle();
+    pick(doc, "Unknown account"); await settle(); open(); old.resolve(envelope(withoutBudget())); await settle();
     expect(details().textContent).not.toContain(hint);
     pick(doc, "Account B"); await settle(); open(); expect(details().textContent).not.toContain(hint); expect(details().textContent).toContain("Budget");
     pick(doc, "All accounts"); await settle(); open(); expect(details().textContent).not.toContain(hint);
@@ -524,7 +524,7 @@ it("keeps unchanged option nodes on refresh, updates aliases, and ignores a late
     const beforeHint = details().textContent; expect(beforeHint).toContain("/spider config set usage.monthlyBudget <credits> --global");
     delayOptions = false; options = [{ ...accounts[0]! }, { ...accounts[1]!, label: "Renamed B" }, { ...accounts[2]! }];
     await app.refresh(); await settle();
-    expect(select.children.map(option => option.textContent)).toEqual(["All accounts", "Unattributed", "Account A", "Renamed B", "Empty account"]);
+    expect(select.children.map(option => option.textContent)).toEqual(["All accounts", "Unknown account", "Account A", "Renamed B", "Empty account"]);
     expect(select.value).toBe(`id:${accounts[1]!.id}`); expect(doc.activeElement).toBe(select);
     expect(details().hidden).toBe(false); expect(details().textContent).toBe(beforeHint);
     const later = pending.find(item => item !== old)!; expect(later).toBeDefined();

@@ -76,7 +76,7 @@ export function startDashboard(options: DashboardOptions = {}): DashboardPage {
     const option = (label: string, value: string) => { const node = element(document, "option", label); node.value = value; return node; };
     const choices = [...accountOptions];
     if (account !== null && account !== "unknown" && !choices.some(item => item.id === account) && retainedAccount?.id === account) choices.push(retainedAccount);
-    accountSelect.replaceChildren(option("All accounts", "all"), option("Unattributed", "unattributed"), ...choices.map(item => option(`${item.label}${item.local ? " (this machine)" : ""}`, `id:${item.id}`)));
+    accountSelect.replaceChildren(option("All accounts", "all"), option("Unknown account", "unattributed"), ...choices.map(item => option(`${item.label}${item.local ? " (this machine)" : ""}`, `id:${item.id}`)));
     accountSelect.value = accountValue();
   }
   async function loadAccounts(): Promise<void> {

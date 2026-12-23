@@ -114,12 +114,8 @@ export function registerInputBand(pi: Pick<ExtensionAPI, "on">, host: InputBandH
         const read = compactionEntry(id, message);
         if (read.kind === "unknown") return { billing: () => read };
         const model = compactionModel(ctx, read.value);
-        // Keep the stock reads at their original call sites. A windowed
-        // layout keeps only attribution, not a decoded entry or its details.
-        if (history.kind === "stock") return { model, billing: () => {
-          const current = compactionEntry(id, message);
-          return current.kind === "unknown" ? current : { kind: "known", value: billingDetails(current.value) };
-        } };
+        // Every redraw asks for the bill. A saved checkpoint never changes, so
+        // read it once per layout instead of rebuilding the session each time.
         const bill = billingDetails(read.value);
         return { model, entryId: read.value?.id, billing: () => ({ kind: "known", value: bill }) };
       },

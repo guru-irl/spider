@@ -36,6 +36,8 @@ describe("write-approval staging (fail-closed)", () => {
       "npm publish --token $NPM_TOKEN",
       "Compaction reserve tokens: reserve enough room for a summary.",
       "The GITHUB_TOKEN variable is supplied by the environment.",
+      "const token = reusableToken;",
+      "const token: string = resolveToken();",
     ];
     for (const content of notes) {
       const result = stageWrite(ctx.db, scope, { category: "tool-quirk", content, source: "user" }, { autoStage: true });
@@ -76,6 +78,15 @@ describe("write-approval staging (fail-closed)", () => {
       expect(result.reason).not.toContain(value);
       expect(result.reason).not.toContain("madeup12");
     }
+  });
+
+  it("rejects a literal assigned to a typed credential variable", () => {
+    ctx = makeGlobalMemDb();
+    const value = "fictionaltypedcredential123";
+    const result = stageWrite(ctx.db, "global", { category: "insight", content: `const token: string | undefined = \"${value}\"`, source: "user" });
+    expect(result.status).toBe("rejected");
+    expect(result.reason).toMatch(/token/i);
+    expect(result.reason).not.toContain(value);
   });
 
   it("rejects a credential flag nested inside another option", () => {

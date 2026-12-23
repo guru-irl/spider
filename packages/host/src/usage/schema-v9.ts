@@ -68,7 +68,7 @@ CREATE INDEX export_pending ON usage_export_queue(kind,identity);
 CREATE TABLE usage_export_versions(
   generation TEXT NOT NULL, revision INTEGER NOT NULL, kind TEXT NOT NULL, key TEXT NOT NULL, fact TEXT,
   PRIMARY KEY(generation,revision)
-) WITHOUT ROWID;
+);
 CREATE INDEX export_snapshot ON usage_export_versions(generation,kind,key,revision);
 CREATE TABLE usage_export_cuts(revision INTEGER PRIMARY KEY);
 CREATE TRIGGER export_incomplete_call AFTER UPDATE OF selection_undercount ON calls

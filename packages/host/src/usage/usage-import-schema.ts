@@ -19,7 +19,7 @@ CREATE TABLE usage_import_version (
   kind TEXT NOT NULL, key TEXT NOT NULL, fact TEXT,
   refs INTEGER NOT NULL DEFAULT 1 CHECK (refs>=0),
   PRIMARY KEY (source, generation, revision)
-) WITHOUT ROWID;
+);
 CREATE INDEX usage_import_history ON usage_import_version(source, generation, kind, key, revision);
 
 -- Only revisions displaced from every head enter the projection writer's queue.

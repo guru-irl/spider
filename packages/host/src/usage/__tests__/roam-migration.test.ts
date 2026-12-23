@@ -45,6 +45,16 @@ function duplicate(db: Db) {
     name === "id" ? "'fixture-duplicate'" : name === "source_file" ? "'other.jsonl'" : quote(name)).join(",")} FROM calls LIMIT 1`);
 }
 
+it("uses compact rowid tables for exported and imported usage versions", () => {
+  const db = v6();
+  migrateUsageLedger(db);
+  expect(db.prepare(`SELECT name,wr FROM pragma_table_list
+    WHERE name IN ('usage_export_versions','usage_import_version') ORDER BY name`).all()).toEqual([
+    { name: "usage_export_versions", wr: 0 }, { name: "usage_import_version", wr: 0 },
+  ]);
+  expect(() => assertUsageSchemaVersion(db)).not.toThrow();
+});
+
 // A v7 migration must not change any old call, its price, or its coverage proof.
 it("migration seven preserves call IDs prices and proof", () => {
   const db = v6(), before = facts(db), oldRowsBefore = snapshot(db);

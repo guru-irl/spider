@@ -155,16 +155,14 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
     const sync=createSync({config,globalDb:core.db,transport,journal,clock:localClock,stores,stagingRoot,assignLegacyFirstHomes:false,
       ...(liveHub && {
         onPeerSync(peer) { reconciler?.afterPeerSync(peer.machineId); },
-        async onHubCycle(active) {
-          const admitted = (peer: Peer) => {
+        async onHubCycle() { await catchUpReturns?.(); },
+        async onHubPull(active) {
+          if (!active()) return;
+          await overrides.pullUsage?.(config, raw, peer => {
             if (!active() || !config.enabled || !dispatchPeers(config).some(p => isDeepStrictEqual(p, peer))) return false;
-            assertPeerAdmitted(core.db, peer.machineId);
-            return true;
-          };
-          await Promise.allSettled([
-            Promise.resolve().then(() => catchUpReturns?.()),
-            Promise.resolve().then(() => { if (active()) return overrides.pullUsage?.(config, raw, admitted); }),
-          ]);
+            try { assertPeerAdmitted(core.db, peer.machineId); return true; }
+            catch { return false; }
+          });
         },
         async onBackgroundFeed(peer) { return await syncConversation?.(peer) ?? false; },
       }),

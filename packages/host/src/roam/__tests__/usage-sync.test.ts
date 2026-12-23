@@ -377,7 +377,7 @@ it("keeps one pull in flight and drains a stopped cycle without publishing its l
     journal: { begin: fail, lookupOperation: fail, record: fail, read: fail },
     stores: { head: fail, list: fail, cursor: fail, accept: fail, export: fail },
     clock: { now: () => 0, later(_, fn) { timers.push(fn); return () => {}; } },
-    onHubCycle: active => f.pull(f.config, wire, () => active()),
+    onHubPull: active => f.pull(f.config, wire, () => active()),
   });
   onTestFinished(async () => { release.resolve(); sync.stop(); await sync.drain(); });
   sync.start();
@@ -391,6 +391,37 @@ it("keeps one pull in flight and drains a stopped cycle without publishing its l
   await draining;
   expect(f.calls).toEqual([boxId]);
   expect(f.sessions()).toEqual([]);
+});
+
+it("keeps running the other hub work while a pull hangs", async () => {
+  const f = fixture(), fail = f.unused;
+  let release!: () => void, pulls = 0, cycles = 0;
+  const hung = new Promise<void>(done => { release = done; });
+  const timers: (() => void)[] = [];
+  const sync = createSync({ config: { ...f.config, peers: [] }, globalDb: f.db, transport: f.transport,
+    journal: { begin: fail, lookupOperation: fail, record: fail, read: fail },
+    stores: { head: fail, list: fail, cursor: fail, accept: fail, export: fail },
+    clock: { now: () => 0, later(_, fn) { timers.push(fn); return () => {}; } },
+    async onHubCycle() { cycles++; },
+    async onHubPull() { pulls++; await hung; },
+  });
+  onTestFinished(async () => { release(); sync.stop(); await sync.drain(); });
+  sync.start();
+  for (const expected of [1, 2, 3]) {
+    timers.shift()!();
+    await new Promise(done => setImmediate(done));
+    expect([cycles, pulls]).toEqual([expected, 1]);
+  }
+});
+
+it("skips only a peer whose admission throws from the start", async () => {
+  const f = fixture("online");
+  await f.pull(f.config, f.transport, peer => {
+    if (peer.machineId === boxId) throw new Error("Not admitted");
+    return true;
+  });
+  expect(f.calls).toEqual([otherId]);
+  expect(importedUsageFacts(f.db, [f.otherAgent], "session")).toHaveLength(1);
 });
 
 it("requires the resolved target to remain identical and authorized before executing the command", async () => {

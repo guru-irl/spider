@@ -10,16 +10,16 @@ import { attribute, reconcileHistory, type Observation } from "../account-histor
 import type { CallEvidence } from "../account-evidence.js";
 
 const start = Date.UTC(2026, 0, 10), cadence = 600_000, resetEnd = Date.UTC(2026, 1, 1);
-const mid: CallEvidence = { occurrence: "one", machine: "first", proof: "segment", copied: false, aggregate: false,
+const mid: CallEvidence = { occurrence: "one", machine: "first.invalid", proof: "segment", copied: false, aggregate: false,
   at: start + cadence, uncertaintyMs: 5, directAccount: null };
-const left: Observation = { source: "first", id: "a", sequence: 1, state: "ok", login: " Seat-A ", resetEnd,
+const left: Observation = { source: "first.invalid", id: "a", sequence: 1, state: "ok", login: " Seat-A ", resetEnd,
   at: start, intervalMs: cadence, uncertaintyMs: 0 };
 const right: Observation = { ...left, sequence: 2, id: "b", login: "seat-a", at: start + 2 * cadence };
 
 it("accepts the full two-cadence interval but not one extra millisecond of time or uncertainty", () => {
   expect(attribute(mid, [right, left])).toEqual({ kind: "inferred", account: "seat-a", support: ["a", "b"] });
   for (const change of [{ at: right.at + 1 }, { uncertaintyMs: 1 }, { uncertaintyMs: null }, { at: mid.at + 5 },
-    { intervalMs: null }, { intervalMs: 30 }, { sequence: 3 }, { sequence: 0 }, { source: "second" },
+    { intervalMs: null }, { intervalMs: 30 }, { sequence: 3 }, { sequence: 0 }, { source: "second.invalid" },
     { login: "seat-b" }, { login: null }, { resetEnd: resetEnd + 86400000 }, { resetEnd: null }]) {
     expect(attribute(mid, [left, { ...right, ...change }]).kind).toBe("unknown");
   }
@@ -44,9 +44,9 @@ it("rejects an outside observation whose uncertainty overlaps either supporting 
 });
 
 it("splits moved calls by execution source, never by session", () => {
-  const polls = [left, right, ...[left, right].map(p => ({ ...p, source: "second", login: "seat-b" }))];
+  const polls = [left, right, ...[left, right].map(p => ({ ...p, source: "second.invalid", login: "seat-b" }))];
   expect(attribute(mid, polls)).toMatchObject({ account: "seat-a" });
-  expect(attribute({ ...mid, occurrence: "two", machine: "second" }, polls)).toMatchObject({ account: "seat-b" });
+  expect(attribute({ ...mid, occurrence: "two", machine: "second.invalid" }, polls)).toMatchObject({ account: "seat-b" });
 });
 
 describe("local history", () => {
@@ -305,7 +305,7 @@ describe("local history", () => {
   });
   it("retracts a local segment after an identity conflict or a competing charge", () => {
     poll(); vi.advanceTimersByTime(200000);
-    const call = { ...observe("segment"), executionMachine: "local", executionProof: { machine: "local", proof: "segment" as const } };
+    const call = { ...observe("segment"), executionMachine: "local.invalid", executionProof: { machine: "local.invalid", proof: "segment" as const } };
     f.ledger.apply(dashboardBatch([call])); vi.advanceTimersByTime(400000); poll(); drain();
     expect(results()).toMatchObject([{ kind: "inferred" }]);
     f.db.exec("UPDATE usage_source SET machine='other'"); drain();

@@ -108,7 +108,7 @@ describe("configuration schema truthfulness", () => {
     expect(guard(DEFAULTS, { [file]: without })).toContain("no reader: usage.footer");
   });
 
-  it.each(["usage.counter.poll", "usage.alerts.sessionCredits", "usage.alerts.runCredits"])("catches a removed spec-named reader %s", key => {
+  it.each(["usage.counter.poll"])("catches a removed spec-named reader %s", key => {
     expect(productionReaders(root).has(key)).toBe(true);
     const file = resolve("packages/host/src/usage/config.ts");
     const source = readFileSync(file, "utf8");

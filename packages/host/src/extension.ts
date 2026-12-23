@@ -81,7 +81,6 @@ export { cwdOf, sessionIdOf } from "./session-context";
 import { callerRunScope, registerContextActions, runSessionSearch, type ExecCtx, type LedgerSearchPort } from "@spider/context";
 import { executeLedgerSearch, type SearchHost } from "./ledger/search";
 import { toToolResult, rethrowWithMessage, repairBlankToolResults } from "./result";
-import { registerStructuredTools, type AdapterTool } from "./structured-results";
 import { piSettingsDoctorLines } from "./pi-settings";
 import { processToolContent } from "./routing/safety";
 import { controlDoctor, controlConfig, embeddingDrainEnabled, controlMigrate, configValues, execEnforcement, globalConfigValue, type ConfigProject } from "./control";
@@ -1773,6 +1772,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
       }
       if (action === "search") {
         const page = await executeLedgerSearch(args, {
+          safety: readRoutingConfig(String(args.cwd ?? cwdOf(ctx) ?? process.cwd())),
           empty: ledger?.empty(ctx),
           current: ports.ledgerCurrent ?? (() => ledger?.matches(ctx) ? ledger.current() : undefined),
           get sessionId() { return sessionIdOf(ctx); },
@@ -1871,7 +1871,6 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
     },
   };
   pi.registerTool(spiderTool);
-  let structuredToolsRegistered = false;
 
   try {
     removeLegacyTools(pi as any);
@@ -1917,12 +1916,6 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
     },
   });
   registerHooks(pi, event => isFileTool(event.toolName) ? Promise.resolve(undefined) : herdr?.guard(event) ?? Promise.resolve(undefined), activeTurnAllowed);
-  pi.on("session_start", (_event: unknown, ctx: unknown) => {
-    if (!ordinaryWorkAllowed() || structuredToolsRegistered || controlConfig("get", cwdOf(ctx) ?? process.cwd(), "tools.structured") !== true) return;
-    registerStructuredTools(pi, spiderTool as AdapterTool, (args, callCtx) =>
-      readRoutingConfig(String(args.cwd ?? cwdOf(callCtx) ?? process.cwd())));
-    structuredToolsRegistered = true;
-  });
   // Bind the zero-argument intro ports to the admitted visit, never a cached grant.
   let introContext: ExtensionContext | undefined;
   const introGrant = (): LedgerGrant | undefined => introContext && introContext === activationContext

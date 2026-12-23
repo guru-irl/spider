@@ -154,7 +154,7 @@ const KNOWN_CREDENTIAL_KINDS = new Set([
   "slack_bot_token", "slack_app_token", "slack_token", "notion_token", "stripe_key",
   "google_api_key", "gitlab_token", "huggingface_token", "bearer_auth_token", "jwt", "private_key_block",
 ]);
-const MEMORY_ASSIGNMENT = /(?<![\w.-])(?<quote>["']?)(?<name>[A-Za-z_][\w.-]*)\k<quote>[\t ]*(?<separator>[=:])[\t ]*(?=(?<value>"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;}]+))/g;
+const MEMORY_ASSIGNMENT = /(?<![\w.-])(?<quote>["']?)(?<name>[A-Za-z_][\w.-]*)\k<quote>[\t ]*(?<separator>:[\t ]*[A-Za-z_$][\w.$<>\[\]|&?\t ]{0,127}=|[=:])[\t ]*(?=(?<value>"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;}]+))/g;
 const MEMORY_FLAG = /(?<![\w-])--(?<name>[\w-]+)(?:=|[\t ]+)(?=(?<value>"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;}]+))/g;
 
 function literalCredentialValue(value: string): boolean {
@@ -204,12 +204,14 @@ export function memoryCredentialsThreat(fields: readonly (string | null | undefi
       for (const match of field.matchAll(MEMORY_ASSIGNMENT)) {
         const { name, quote, separator, value } = match.groups!;
         if (!isCredentialName(name) || !literalCredentialValue(value)) continue;
+        const prefix = field.slice(field.lastIndexOf("\n", match.index - 1) + 1, match.index);
+        if (/(?:^|\s)(?:const|let|var)\s+$/.test(prefix) && /^[A-Za-z_$][\w$]*$/.test(value)) continue;
         if (separator === ":" && !quote && /^tokens$/i.test(name)) {
           const before = field.slice(field.lastIndexOf("\n", match.index - 1) + 1, match.index);
           const after = field.slice(match.index + match[0].length + value.length);
           if (before.trim() && /^[\t ]+[A-Za-z]/.test(after)) continue;
         }
-        const assignment = match[0] + value;
+        const assignment = separator.includes(":") && separator.includes("=") ? `${name}=${value}` : match[0] + value;
         if (value[0] === '"' || value[0] === "'" || scrubSecrets(assignment).text !== assignment) {
           return `Blocked: remove the ${credentialLabel(name)} credential from the memory field and try again.`;
         }

@@ -32,7 +32,7 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true });
 });
 
-it.each([["usage.counter.poll", false, true], ["usage.alerts.sessionCredits", 2.5, 0], ["usage.alerts.runCredits", 4, 0]] as const)("registered tool set/get/unset respects global-only %s", async (key, value, fallback) => {
+it.each([["usage.counter.poll", false, true]] as const)("registered tool set/get/unset respects global-only %s", async (key, value, fallback) => {
   expect((await run({ op: "set", key, value, scope: "repo" })).isError).toBe(true);
   expect((await run({ op: "set", key, value, scope: "global" })).details).toMatchObject({ ok: true, key, scope: "global" });
   expect((await run({ op: "get", key })).details).toMatchObject({ value, source: "global" });
@@ -47,13 +47,14 @@ it.each([["usage.counter.poll", false, true], ["usage.alerts.sessionCredits", 2.
 });
 
 it("doctor diagnoses a hand-written ignored local usage key without failing config", async () => {
-  writeFileSync(join(root, ".spider/config.json"), JSON.stringify({ "usage.footer": false }));
+  writeFileSync(join(paths.globalRoot, "config.json"), JSON.stringify({ "usage.alerts.sessionCredits": -1 }));
+  writeFileSync(join(root, ".spider/config.json"), JSON.stringify({ "usage.footer": false, "usage.alerts.runCredits": "invalid" }));
   const config = (await run({ op: "get", key: "usage.footer" })).details;
   expect(config).toMatchObject({ value: true, source: "default" });
   expect(config.errors.join("\n")).toMatch(/usage.footer.*ignored/);
   const report = (await run({ command: "doctor" })).details;
   expect(report.lines.join("\n")).toMatch(/config:.*usage.footer.*ignored.*remove with \/spider config unset usage\.footer/);
-  expect(report.lines.join("\n")).not.toMatch(/config: FAILED/);
+  expect(report.lines.join("\n")).not.toMatch(/config: FAILED|usage\.alerts/);
   expect(controlDoctor(root).ok).toBe(true);
 });
 

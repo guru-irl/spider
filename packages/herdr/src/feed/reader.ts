@@ -109,7 +109,7 @@ export function createSnapshots(root: string, moves?: () => FeedMoves) {
       try {
         let value = cache.get(candidate.source);
         if (!value || value.stamp !== candidate.stamp) {
-          const read = await readBounded(candidate.file, MAX_FILE), feed = parseFeed(read.text);
+          const read = await readBounded(candidate.file, MAX_FILE).catch(() => readBounded(candidate.file, MAX_FILE)), feed = parseFeed(read.text);
           if (!feed) {
             let retained = false;
             try { retained = JSON.parse(read.text)?.version === 1; } catch { /* Invalid current data remains an error. */ }
@@ -292,14 +292,7 @@ async function attach(registrations: string, buildStamp: string): Promise<FeedRe
       const attached: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'));
       if (isConnection(attached) && attached.pid === current.pid && attached.port === current.port) return attached;
       throw new Error('Invalid reader acknowledgement');
-    } catch (error) {
-      // A closing helper removes its registration after stopping its poller.
-      // Otherwise leave a live or uncertain helper as the only reader.
-      if (await lstat(path).then(() => true, err => {
-        if ((err as NodeJS.ErrnoException).code === 'ENOENT') return false;
-        throw err;
-      })) throw error;
-    }
+    } catch { /* Closing or hung. Start another; an unused reader expires with its leases. */ }
   }
   return null;
 }

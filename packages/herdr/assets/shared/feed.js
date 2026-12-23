@@ -228,35 +228,34 @@ export function applyFeedHeartbeat(feed, text) {
   } catch { return feed; }
 }
 
-/** Reuse one helper per mod copy and transfer only changed, validated feeds. */
+// Two attempts fit in one refresh interval, even if both time out.
+const FEED_ATTEMPT_MS = FEED_REFRESH_MS / 2;
+
+/** Hold one lease per mod copy and transfer only changed, validated feeds. */
 export function createFeedReader(config, ports) {
-  let connection = null, starting = null, closed = false, closing = null, cache = new Map();
-  let failures = 0, retryAt = 0, lastFailure = new Error('Feed read failed');
-  const failed = error => {
-    lastFailure = error; retryAt = Date.now() + Math.min(60000, 5000 * 2 ** Math.min(failures++, 4));
-  };
-  const bounded = async (work, ms) => {
+  let connection = null, starting = null, closing = null, cache = new Map();
+  const bounded = async (work, deadline) => {
+    const remaining = Math.min(FEED_ATTEMPT_MS, deadline - Date.now());
+    if (remaining <= 0) throw new Error('Feed reader timed out');
     let timer;
     try {
       return await Promise.race([Promise.resolve().then(work), new Promise((_, reject) => {
-        timer = ports.timer.every(ms, () => reject(new Error('Feed reader timed out')));
+        timer = ports.timer.every(remaining, () => reject(new Error('Feed reader timed out')));
       })]);
     } finally { timer?.cancel(); }
   };
-  const request = (target, operation, value) => bounded(async () => {
+  const request = (target, operation, value, deadline) => bounded(async () => {
     const response = await ports.fetch(`http://127.0.0.1:${target.port}/${operation}`, {
       method: 'POST', headers: { authorization: `Bearer ${target.token}`, 'content-type': 'application/json' }, body: JSON.stringify(value),
     });
     if (!response.ok) throw new Error('Feed reader unavailable');
     return response.json();
-  }, 5000);
-  const connect = async () => {
-    if (closed) throw new Error('Feed reader closed');
+  }, deadline);
+  const release = target => request(target, 'close', {}, Date.now() + FEED_ATTEMPT_MS).catch(() => {});
+  const connect = async deadline => {
+    if (closing) throw new Error('Feed reader closed');
     if (connection) return connection;
-    if (!starting && Date.now() < retryAt) throw lastFailure;
     if (!starting) starting = (async () => {
-      let abandoned = false, closeSent = false;
-      const closeOnce = value => { if (closeSent) return Promise.resolve(); closeSent = true; return request(value, 'close', {}).catch(() => {}); };
       const launch = (async () => {
         const slash = Math.max(config.cliPath.lastIndexOf('/'), config.cliPath.lastIndexOf('\\'));
         const reader = config.cliPath.slice(0, slash + 1) + 'feed-reader.mjs';
@@ -269,14 +268,14 @@ export function createFeedReader(config, ports) {
         if (value?.version !== 1 || !Number.isSafeInteger(value.port) || value.port < 1 || value.port > 65535 || !Number.isSafeInteger(value.pid) || value.pid < 1 || typeof value.token !== 'string' || !/^[a-f0-9]{64}$/.test(value.token)) throw new Error('Invalid feed reader');
         return value;
       })();
-      void launch.then(value => { if (abandoned || closed) void closeOnce(value); }, () => {});
       try {
-        const value = await bounded(() => launch, 10000);
-        if (closed) { await closeOnce(value); throw new Error('Feed reader closed'); }
-        connection = value; return value;
+        const value = await bounded(() => launch, deadline);
+        if (closing) throw new Error('Feed reader closed');
+        if (connection) { void release(value); return connection; }
+        return connection = value;
       } catch (error) {
-        abandoned = true;
-        if (!closed) failed(error);
+        // A slow launcher can still acknowledge. Use its lease next time, or release it.
+        void launch.then(value => { if (closing || connection) void release(value); else connection = value; }, () => {});
         throw error;
       }
     })().finally(() => { starting = null; });
@@ -284,35 +283,27 @@ export function createFeedReader(config, ports) {
   };
   return {
     async read(options = {}) {
-      const target = connection ?? await connect();
-      try {
-        const known = Object.fromEntries([...cache].map(([source, value]) => [source, value.stamp]));
-        const snapshot = await request(target, 'snapshot', { known, ...(options.ownerTerminals ? { ownerTerminals: options.ownerTerminals, ownerPids: options.ownerPids ?? {} } : {}) });
-        if (closed) throw new Error('Feed reader closed');
-        if (snapshot?.version !== 1 || !Array.isArray(snapshot.entries) || snapshot.entries.length > 4096 || !Array.isArray(snapshot.changes) || snapshot.changes.length > 4096 || !Array.isArray(snapshot.errors) || snapshot.errors.length > 256) throw new Error('Invalid feed snapshot');
-        const values = new Map(cache), next = new Map(), feeds = [], liveOwners = new Set();
-        for (const change of snapshot.changes) {
-          const feed = decodeFeed(change?.feed);
-          if (!feed || typeof change.stamp !== 'string' || feed.sessionId !== change.source) throw new Error('Invalid feed snapshot');
-          values.set(change.source, { stamp: change.stamp, feed });
+      // Repair a lost lease within this refresh. If the repair also fails, the
+      // caller's normal refresh tick tries again; no independent backoff clock.
+      for (let attempt = 0; ; attempt++) {
+        let target;
+        const deadline = Date.now() + FEED_ATTEMPT_MS;
+        try {
+          target = await connect(deadline);
+          const known = Object.fromEntries([...cache].map(([source, value]) => [source, value.stamp]));
+          const snapshot = await request(target, 'snapshot', { known, ...(options.ownerTerminals ? { ownerTerminals: options.ownerTerminals, ownerPids: options.ownerPids ?? {} } : {}) }, deadline);
+          if (closing || connection !== target) throw new Error('Feed reader unavailable');
+          const { next, result } = decodeSnapshot(snapshot, cache, options.ownerTerminals !== undefined);
+          cache = next;
+          return result;
+        } catch (error) {
+          if (target && connection === target) {
+            connection = null;
+            // Releasing this lease must not delay reconnection or stop other clients.
+            void release(target);
+          }
+          if (closing || attempt === 1) throw error;
         }
-        for (const entry of snapshot.entries) {
-          const value = values.get(entry?.source);
-          if (!value || value.stamp !== entry.stamp || !Number.isSafeInteger(entry.updatedAt) || entry.updatedAt < 0 || next.has(entry.source) || entry.ownerLive !== undefined && typeof entry.ownerLive !== 'boolean') throw new Error('Invalid feed snapshot');
-          next.set(entry.source, value); feeds.push({ ...value.feed, updatedAt: entry.updatedAt });
-          if (entry.ownerLive === true) liveOwners.add(entry.source);
-        }
-        for (const error of snapshot.errors) if (typeof error?.source !== 'string' || typeof error.message !== 'string') throw new Error('Invalid feed snapshot');
-        const moves = moveCollection(snapshot.moves);
-        cache = next; failures = 0; retryAt = 0;
-        return { feeds, errors: snapshot.errors, ...(options.ownerTerminals ? { liveOwners } : {}), ...(moves ? { moves } : {}) };
-      } catch (error) {
-        if (connection === target) {
-          connection = null;
-          if (!closed) failed(error);
-          await request(target, 'close', {}).catch(() => {});
-        }
-        throw error;
       }
     },
     // Entries include sidecar heartbeats. Only the cached file dates the run content.
@@ -320,15 +311,37 @@ export function createFeedReader(config, ports) {
     stamps() { return new Map([...cache].map(([source, value]) => [source, value.stamp])); },
     close() {
       if (closing) return closing;
-      closed = true; cache.clear();
-      closing = (async () => {
-        starting?.catch(() => {});
-        const target = connection; connection = null;
-        if (target) await request(target, 'close', {}).catch(() => {});
-      })();
-      return closing;
+      cache.clear();
+      const target = connection; connection = null;
+      return closing = target ? release(target) : Promise.resolve();
     },
   };
+}
+
+function decodeSnapshot(snapshot, cache, includeOwners) {
+  if (snapshot?.version !== 1 || !Array.isArray(snapshot.entries) || snapshot.entries.length > 4096 || !Array.isArray(snapshot.changes) || snapshot.changes.length > 4096 || !Array.isArray(snapshot.errors) || snapshot.errors.length > 256 ||
+    snapshot.errors.some(error => typeof error?.source !== 'string' || typeof error.message !== 'string')) throw new Error('Invalid feed snapshot');
+  const values = new Map(cache), invalid = new Set(), entries = new Map();
+  for (const change of snapshot.changes) {
+    const feed = decodeFeed(change?.feed), source = change?.source;
+    if (!feed || feed.sessionId !== source || typeof change.stamp !== 'string') invalid.add(str(source) ? source : 'sessions');
+    else values.set(source, { stamp: change.stamp, feed });
+  }
+  for (const entry of snapshot.entries) {
+    const source = entry?.source, value = values.get(source);
+    if (!value || value.stamp !== entry.stamp || !count(entry.updatedAt) || entries.has(source) || entry.ownerLive !== undefined && !bool(entry.ownerLive)) invalid.add(str(source) ? source : 'sessions');
+    else entries.set(source, entry);
+  }
+  const next = new Map(), feeds = [], liveOwners = new Set();
+  for (const [source, entry] of entries) {
+    if (invalid.has(source)) continue;
+    const value = values.get(source);
+    next.set(source, value); feeds.push({ ...value.feed, updatedAt: entry.updatedAt });
+    if (entry.ownerLive === true) liveOwners.add(source);
+  }
+  const moves = moveCollection(snapshot.moves);
+  const errors = [...snapshot.errors, ...[...invalid].map(source => ({ source, message: 'Unavailable: invalid feed' }))];
+  return { next, result: { feeds, errors, ...(includeOwners ? { liveOwners } : {}), ...(moves ? { moves } : {}) } };
 }
 
 // Herdr runs mods in QuickJS, which has no TextEncoder: count bytes by hand.

@@ -4,7 +4,7 @@
 
 - Store keys as literal dotted JSON properties, not as nested objects.
 - Global config overrides the built-in defaults, and worktree-local config overrides both.
-- `models.workerRouting`, `models.workerPremiumLimit`, `subagents.extensions`, `subagents.profiles.reviewer.excludeTools`, `herdr.config`, `herdr.enabled`, `usage.footer`, `usage.counter.poll`, `usage.calibration`, `usage.monthlyBudget`, `usage.alerts.sessionCredits` and `usage.alerts.runCredits` are global-only. Spider ignores hand-written local usage values and reports them in diagnostics. They are not config failures. A local `herdr.config` or `herdr.enabled` is ignored too, and spider warns once for each key.
+- `models.workerRouting`, `models.workerPremiumLimit`, `subagents.extensions`, `subagents.profiles.reviewer.excludeTools`, `herdr.config`, `herdr.enabled`, `usage.footer`, `usage.counter.poll`, `usage.calibration`, and `usage.monthlyBudget` are global-only. Spider ignores hand-written local usage values and reports them in diagnostics. They are not config failures. A local `herdr.config` or `herdr.enabled` is ignored too, and spider warns once for each key.
 - The global file is `~/.pi/agent/spider/config.json`, or `config.json` under `SPIDER_GLOBAL_ROOT`.
 - The local file is `<worktree>/.spider/config.json`.
 - For config writes, `scope:"repo"` means the local file, not the shared repository database. If you omit the scope, the write goes to the local file. `scope:"global"` selects the global file.
@@ -87,30 +87,6 @@ Every new RPC or print child loads these files after spider's own extensions. Sp
 ### Reviewer tool exclusions
 
 `subagents.profiles.reviewer.excludeTools` defaults to `["edit", "write"]`. Like child extensions, it is global-only and managed by the user. Edit the global file. Spider ignores repository overrides and reports them in diagnostics. An invalid global value blocks new run dispatches. See [Reviewer tool profile](subagents.md#reviewer-tool-profile) for examples and limits. This setting is not a sandbox: `spider exec` can still write files.
-
-## Structured results
-
-`tools.structured` defaults to `false`. Turn it on locally or globally, then run pi's `/reload`:
-
-```text
-spider control command:"config" op:"set" key:"tools.structured" value:true
-```
-
-The setting registers `spider_search`, `spider_recall` and `spider_exec` with output schemas. They run the same actions as `spider`, without an `action` argument. They have pi's `codemode` exposure, so nested callers can use them without declaring them as direct tools. An explicit tool allowlist must allow these names. The normal `spider` declaration and its text stay the same. With the setting off, spider registers none of these adapters.
-
-| Adapter | Arguments | Structured result |
-| --- | --- | --- |
-| `spider_search` | `query`, `limit`, `kinds`, `cwd` | `outcome`, `hits`, `truncated` |
-| `spider_recall` | `query`, `category`, `scope`, `limit`, `cwd` | `outcome`, `hits`, `truncated` |
-| `spider_exec` | `language`, `code`, `timeout`, `background`, `cwd` | `outcome`, `exitCode`, `output`, `truncated` |
-
-Each hit has `id`, `kind`, `source`, `title` and `snippet`. The source reference is the indexed source or the memory link when one exists. Otherwise it is `kind:id`, or `memory:scope:id` for recall. Raw database rows are not part of the contract.
-
-Search and recall return `outcome:"ok"` or `"error"`. If the action data is missing or malformed, they return `"unavailable"` and a native error result. Exec keeps the outcomes `"exited"`, `"signal"`, `"spawn-error"`, `"aborted"`, `"timeout"` and `"unknown"`. It returns `"error"` when the action fails or throws, and `"unavailable"` when data is missing. A command succeeded only if it has `outcome:"exited"` and `exitCode:0`. A null code never means success. Pi can resolve a structured failure to a script, so callers must check these fields.
-
-Structured JSON is limited to 10000 UTF-8 bytes. To stay under the limit, search and recall drop whole hits from the end. Exec cuts its `output` at a complete Unicode character. `truncated:true` means either this limit or the existing exec text limit cut the result. Text, rendering details and structured values all follow the same secret-scrubbing setting. If spider cannot copy some data safely, it withholds the data instead of returning it unchanged.
-
-This setting does not turn on codemode, MCP or extra child tools. It takes effect after `/reload`, and that includes turning it off.
 
 ## Pi settings in doctor
 
@@ -220,8 +196,6 @@ If an excerpt is empty or the classifier is unavailable, times out, fails or giv
 | `usage.counter.poll` | `true` | Global-only. Read-only account polling every ten minutes, in parent sessions only. Changes apply live. |
 | `usage.calibration` | `auto` | Global-only, `auto` or `off`. `auto` uses the trailing seven days of counter evidence when there is enough of it. `off` shows published estimates and turns off factor history. Changes apply live. |
 | `usage.monthlyBudget` | unset | Global-only. Positive finite credits per billing month. A blank field in the config screen clears it. Changes apply live. |
-| `usage.alerts.sessionCredits` | `0` | Global-only. Finite nonnegative session threshold. Reserved: alerts are not implemented. |
-| `usage.alerts.runCredits` | `0` | Global-only. Finite nonnegative run threshold. Reserved: alerts are not implemented. |
 | `subagents.childMode` | `"rpc"` | RPC children. `"print"` selects one-shot children. |
 | `subagents.keepCacheWarm` | `true` | Ask pi to keep the parent cache warm while its subagents start or run, within the limits below. Applies at the next warming decision. |
 | `subagents.keepCacheWarmMaxIdleMinutes` | `60` | Minutes the parent can sit idle before spider stops asking pi to keep its cache warm. A positive number. Past about an hour, rewriting the cache usually costs less than more warming. Applies at the next warming decision. |
@@ -230,7 +204,6 @@ If an excerpt is empty or the classifier is unavailable, times out, fails or giv
 | `herdr.enabled` | `"auto"` | Global-only. `"auto"`, `true`, or `false`. Turns the [Herdr integration](herdr.md#turn-the-integration-on-or-off) on or off. |
 | `herdr.config` | `""` | Global-only. Path of the Herdr configuration file. Empty means the standard location. A relative path resolves against the spider global root. Setup records it when you pass `--config`. |
 | `exec.enforce` | `true` | Block the built-in bash tool. |
-| `tools.structured` | `false` | Register typed search, recall and exec adapters after `/reload`. |
 | `memory.snapshotCharCap` | `"unlimited"` | Inject all active memory. This is not a storage cap. |
 | `models.defaults` | `{}` | Explicit overrides per agent role. Shipped defaults come from the catalog. |
 | `organism.enabled` | `true` | Background work in the parent session. |
@@ -292,7 +265,6 @@ restarting it.
   when they are created.
 - `/color` applies the accent immediately and saves it in the current session. Spider reapplies it when the session starts or reloads. A hand-set global `ui.accent` supplies the default for new and reset sessions.
 - `ui.inputBand` and `copyButtons.enabled` changes need `/reload`.
-- `tools.structured` changes need `/reload`. The setting does not change the interactive `spider` tool.
 - `reload.auto` applies live. Set it to `false` to stop automatic reloads.
 - `usage.footer`, `usage.counter.poll`, `usage.calibration` and `usage.monthlyBudget` apply live. The usage alert thresholds are registered but do nothing yet.
 - `subagents.childMode`, `subagents.extensions` and `subagents.profiles.reviewer.excludeTools` apply to new dispatches. Existing runs keep the settings they launched with.

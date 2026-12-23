@@ -111,12 +111,11 @@ function freshLiveFeed(feed, now) {
 }
 
 /** Key only the winner, not heartbeat times. Never walk run history on a model cache hit. */
-export function sidebarActivitySources(index, input, coreId, now, contentTimes, key, previous, paneAvailable, readErrors) {
+export function sidebarActivitySources(index, input, coreId, now, contentTimes, key, previous) {
   if (!coreId || !index?.snapshot) return null;
   // The model key covers terminal identity and feed expiry. The two reader
   // snapshots can change timestamp order without changing their content keys.
   if (key !== null && previous?.key === key && previous.index === index && previous.contentTimes === contentTimes
-    && previous.paneAvailable === paneAvailable && previous.readErrors === readErrors
     && previous.coreId === coreId && previous.now <= now && now < previous.expires) return previous;
   const choices = new Map();
   let expires = Infinity;
@@ -168,15 +167,11 @@ export function sidebarActivitySources(index, input, coreId, now, contentTimes, 
       choices.set(sessionId, now >= deadline ? 'feed-or-disconnect' : 'feed');
       continue;
     }
-    // The pane retains content time, not its last heartbeat check. A matching
-    // heartbeat keeps it live even when labels prohibit replacing its rows.
-    if (now < deadline || live) continue;
-    // A failed read or lagging local snapshot cannot disprove a healthy pane.
-    const unread = !readErrors || readErrors.has(sessionId) || (!feed && readErrors.has('sessions'));
-    const behind = sameOwner && feed.lifecycle === 'live' && contentAt < row.updatedAt;
-    if (!paneAvailable || !(unread || behind)) choices.set(sessionId, 'disconnected');
+    // A successful pane request can return cached inventory. Only recent
+    // content or a matching heartbeat proves this activity is still current.
+    if (now >= deadline && (!live || contentAt > row.updatedAt)) choices.set(sessionId, 'disconnected');
   }
-  return { key, index, contentTimes, coreId, paneAvailable, readErrors, now, expires, choices, signature: JSON.stringify([...choices]) };
+  return { key, index, contentTimes, coreId, now, expires, choices, signature: JSON.stringify([...choices]) };
 }
 
 /** Display only. The original index and navigation targets remain the authority for actions. */

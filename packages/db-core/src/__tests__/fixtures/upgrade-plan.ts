@@ -18,7 +18,7 @@ const REPO_KEY = "repo:fixture-repo";
 const session = "parent";
 const fixtureScript = fileURLToPath(new URL("./ledger-v14-process.mjs", import.meta.url));
 
-type ArchiveFile = { mode: string; scope: string; machineId: string; file: string; version: number; through?: number; throughs?: number[] };
+export type ArchiveFile = { mode: string; scope: string; machineId: string; file: string; version: number; through?: number; throughs?: number[] };
 export type FixtureInput = { control: string; sources: SourceList[]; workFiles: string[]; root: string; departures?: (number | undefined)[] };
 
 function caseDirectory(): string {
@@ -72,11 +72,21 @@ export function nativeInput(hasTodo: boolean): FixtureInput {
     projects: [{ path: workFile, project }], repos: [{ path: repoFile, project }], transcriptRoots: [join(root, "sessions")], additional: [] }] };
 }
 
+/** Generate a reusable v14 input. Each caller still gets its own files and conversion. */
+export function archivedGlobalOnlySeed(exchange: string): readonly ArchiveFile[] {
+  const archive = process.env.LEDGER_V14_SOURCE;
+  if (!archive) throw new Error("LEDGER_V14_SOURCE is required for the archived fixture");
+  const child = spawnSync(process.execPath, [fixtureScript, archive, exchange, "globalOnlySynced", "presync"], { encoding: "utf8" });
+  if (child.error) throw child.error;
+  assert.equal(child.status, 0, child.stderr);
+  return JSON.parse(child.stdout) as ArchiveFile[];
+}
+
 /** Creates real archived v14 exchange files, then binds them to synthetic local projects. */
 export function roamingInput(mode: "first" | "empty" | "unhomed" | "memory" | "globalOnly" | "globalOnlySynced" | "globalOnlyMemory" | "repoOnly" | "moved" | "mixed-runs" | "boxMove" | "returned" | "undo-return" | "late" | "lateSession" | "mixed" | "undone" | "revisit" | "revisit-return", adopted = false, legacyEpoch = 1, seed?: readonly ArchiveFile[]): FixtureInput {
   const archive = process.env.LEDGER_V14_SOURCE;
   if (!seed && !archive) throw new Error("LEDGER_V14_SOURCE is required for the archived fixture");
-  if (seed && (!(["first", "unhomed"].includes(mode)) || adopted || legacyEpoch !== 1)) throw new Error("Unsupported archived seed");
+  if (seed && (!(["first", "unhomed", "globalOnlySynced"].includes(mode)) || adopted || legacyEpoch !== 1)) throw new Error("Unsupported archived seed");
   const root = caseDirectory(), control = join(root, "control"), exchange = join(root, "exchange");
   mkdirSync(control); mkdirSync(exchange);
   let files: readonly ArchiveFile[];

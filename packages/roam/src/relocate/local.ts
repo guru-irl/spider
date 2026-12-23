@@ -923,7 +923,7 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
           }
           return;
         }
-        verifyInstalledArrivalStores(arrival.plan, arrival.installed, home, options);
+        verifyInstalledArrivalStores(arrival.plan, arrival.installed, home, options, stage !== "spawn");
       }
       if (!stage || !arrival?.installed.proof.startupRows || home.epoch !== firstRunningEpoch) {
         proveContextStoreOrigin(placement, home, pendingRow);

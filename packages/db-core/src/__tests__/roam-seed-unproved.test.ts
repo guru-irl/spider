@@ -1,4 +1,4 @@
-import { chmodSync, readFileSync } from "node:fs";
+import { chmodSync, copyFileSync, readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
@@ -46,6 +46,22 @@ it("uses a fresh store as the absence proof and seeds the local parent", () => {
   expect(isUnprovedSeed(db, KEY, "new")).toBe(true);
   expect(seedSession(db, "new", 1, KEY, 65536, global).complete).toBe(true);
   expect(db.prepare("SELECT row_key FROM roam_changes WHERE entity='sessions'").pluck().all()).toEqual(["new"]);
+});
+
+it("rejects a copied fresh store as proof of absence", () => {
+  const { db, global } = freshPair();
+  db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES ('new',1,?)").run(HUB);
+  expect(isUnprovedSeed(db, KEY, "new")).toBe(true);
+  db.pragma("wal_checkpoint(TRUNCATE)");
+  const copiedFile = join(db.raw.name, "..", "copied.db");
+  copyFileSync(db.raw.name, copiedFile);
+  const copied = openDb(copiedFile, { fileMustExist: true });
+  try {
+    expect(readUpgrade(copied).kind).toBe("fresh");
+    expect(isUnprovedSeed(copied, KEY, "new")).toBe(false);
+    expect(() => seedSession(copied, "new", 1, KEY, 65536, global)).toThrow();
+    expect(copied.prepare("SELECT count(*) FROM roam_changes").pluck().get()).toBe(0);
+  } finally { copied.close(); }
 });
 
 it.each(["root-key", "root-original", "post-key", "post-original"])("refuses fresh absence when %s exists", kind => {

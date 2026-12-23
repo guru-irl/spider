@@ -300,7 +300,7 @@ export function isBusyArrivalRead(error: unknown): boolean {
   return typeof code === "string" && (code.startsWith("SQLITE_BUSY") || code.startsWith("SQLITE_LOCKED"));
 }
 
-export function verifyInstalledArrivalStores(plan: ContextRelocatePlan, installed: ContextInstalledSession, home: SettledHome, options: RelocateAdapterOptions): void {
+export function verifyInstalledArrivalStores(plan: ContextRelocatePlan, installed: ContextInstalledSession, home: SettledHome, options: RelocateAdapterOptions, compareOwnerRows = true): void {
   try {
     const { proof } = installed;
     const locators = (value: ArrivalStoreProof) => value.startupRows ? value.stores : value.stores.map(({ cursor: _cursor, ...link }) => link);
@@ -312,7 +312,7 @@ export function verifyInstalledArrivalStores(plan: ContextRelocatePlan, installe
       observed = verifyArrivalStores(plan, proof.stores.map(store => store.cursor), options, 0);
     }
     // Cursor progress can advance. The files, streams, and origins cannot change.
-    if (!isDeepStrictEqual(locators(proof), locators(observed)) || !isDeepStrictEqual(proof.rows, observed.rows))
+    if (!isDeepStrictEqual(locators(proof), locators(observed)) || compareOwnerRows && !isDeepStrictEqual(proof.rows, observed.rows))
       throw new Error("Receiving locators or owner rows changed");
   } catch (error) {
     if (isBusyArrivalRead(error)) throw error;

@@ -49,7 +49,7 @@ export type SessionsData = {
   summary: { runs: number; top3Share: number };
 };
 export type OverviewDataV4 = {
-  range: RangeQuery; bucketSize: "hour" | "day"; pace: Pace; total: Value;
+  range: RangeQuery; bucketSize: "hour" | "day"; pace: Pace; total: Value; showBudgetHint?: boolean;
   buckets: readonly Bucket[]; selectedTotal: Value; models: readonly ModelRow[];
   unpriced: readonly { reason: string; calls: number }[]; sessions: SessionsData; flow: FlowData;
 };

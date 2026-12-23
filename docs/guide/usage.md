@@ -43,7 +43,7 @@ A session's name is the latest `/name`. If there is none, it is the first line o
 
 ## Credits, tokens and pace
 
-Dashboard account and combined views use published rates. Automatic per-account corrections are not enabled. The terminal can use the existing correction when it has a single compatible local account history. Calibration & data shows the available basis and coverage.
+Dashboard account and combined views use published rates. Automatic per-account corrections are not enabled. All accounts and the terminal can use the existing correction when there is a single compatible local account history. Calibration & data shows the available basis and coverage.
 
 The 2026-10-04 snapshot of published rates applies from June 1, 2026, when GitHub moved Copilot to usage-based billing. These historical prices are estimates. They do not show that every rate stayed the same over that period. Calls before June 1 stay unpriced.
 
@@ -73,7 +73,7 @@ Remove it with:
 /spider config unset usage.monthlyBudget --global
 ```
 
-Changes apply live. The dashboard does not edit settings. Select the local account to see its budget. Spider needs a fresh local reading and an unambiguous login before it uses the configured budget. If the machine has recorded more than one login, the global setting cannot identify which one it belongs to. All accounts and Unattributed never use the budget.
+Changes apply live. The dashboard does not edit settings. All accounts uses the configured budget when there are no peers and at most one local login. A selected account needs a fresh local reading and an unambiguous login before it uses the budget. If the machine has recorded more than one login, the global setting cannot identify which one it belongs to. Unattributed never uses the budget.
 
 With a budget, the pace bar uses the budget as its scale. The popover shows the even pace and any projected overspend. Without a budget, the bar uses the account allowance. If neither is available, the bar shows the used amount without a proportional fill.
 

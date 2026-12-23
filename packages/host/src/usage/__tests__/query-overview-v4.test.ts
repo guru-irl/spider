@@ -31,8 +31,6 @@ function refresh() {
   reader = openDashboardReader(f.file, { instanceId: "synthetic", serverBuild: "fixture",
     now: () => now, calibrationMode: () => "auto", monthlyBudget: () => 200 })!;
   ctx = reader.snapshot(c => c);
-  // Reader propagation is owned by Task 10. Task 7 consumes the context hook.
-  ctx.monthlyBudget = () => 200;
 }
 function route(params = ""): OverviewDataV4 {
   return OVERVIEW_V4_ROUTES.find(r => r.path === "/api/overview")!.handle(ctx, new URLSearchParams(params)) as OverviewDataV4;
@@ -232,7 +230,7 @@ it("pace uses the current reset month and account counter independently of histo
   refresh();
   const history = queryOverviewV4(ctx, q({ buckets: [S] })), recent = route("range=24h&unit=tokens"), month = route("range=month");
   expect(history.pace).toEqual(recent.pace);
-  expect(history.pace).toMatchObject({ period: { start: Date.UTC(2026, 9, 14), end: Date.UTC(2026, 10, 14) }, used: 100, usedSource: "counter", budget: null, allowance: 400, scale: 400 });
+  expect(history.pace).toMatchObject({ period: { start: Date.UTC(2026, 9, 14), end: Date.UTC(2026, 10, 14) }, used: 100, usedSource: "counter", budget: 200, allowance: 400, scale: 200 });
   expect(month.range).toMatchObject({ from: Date.UTC(2026, 9, 14), to: now });
   expect(JSON.stringify(history)).not.toContain("synthetic-account");
   expect(JSON.stringify(history)).not.toContain("never-return-this");

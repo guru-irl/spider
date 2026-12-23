@@ -410,6 +410,25 @@ it("shows the budget setup hint only for a specific account without a budget, in
   } finally { app.dispose(); for (const request of pending) request.resolve(envelope([])); }
 });
 
+it("shows the budget hint on All only when the server says it is applicable", async () => {
+  const doc = new PlainDocument(); let single = true;
+  const client: DashboardClient = { get(path) {
+    if (path === "/api/accounts") return Promise.resolve(envelope(accounts)) as never;
+    if (path === "/api/status") return Promise.resolve(envelope(statusFixture())) as never;
+    const data = overviewFixture(); data.pace.budget = null;
+    return Promise.resolve(envelope({ ...data, showBudgetHint: single })) as never;
+  } };
+  const app = startDashboard({ document: doc.asDocument(), history: false, now: () => now, client });
+  const hint = "/spider config set usage.monthlyBudget <credits> --global";
+  try {
+    await settle(); descendants(doc.body).find(n => n.className === "pace-trigger")!.click();
+    const details = () => descendants(doc.body).find(n => n.className === "pace-popover")!;
+    expect(details().textContent).toContain(hint);
+    single = false; await app.refresh(); await settle();
+    expect(details().textContent).not.toContain(hint);
+  } finally { app.dispose(); }
+});
+
 it("keeps unchanged option nodes on refresh, updates aliases, and ignores a late option list", async () => {
   const doc = new PlainDocument(), pending: Pending[] = []; let delayOptions = false;
   let options = accounts.map(item => ({ ...item }));

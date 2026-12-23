@@ -170,6 +170,7 @@ function stateCase(page: FixtureStateCase["page"], scenario: FixtureScenario): F
       gaps: { unpricedCalls: 0, compactionWithoutModel: 0, daysWithoutCounter: [] },
     });
   }
+  if (scenario === "no-budget" || scenario === "no-budget-or-allowance") overview.showBudgetHint = true;
   if (scenario === "no-budget") {
     overview.pace = { ...overview.pace, budget: null, scale: overview.pace.allowance,
       remaining: 80, evenPace: null, overPace: false, overBudget: false, overAtPace: null };
@@ -197,7 +198,7 @@ function stateCase(page: FixtureStateCase["page"], scenario: FixtureScenario): F
     calibration.ingestion.lastIngestAt = status.lastIngestAt;
   }
   const responses: Responses = {
-    "/api/accounts": { status: 200, body: envelope(accountsFixture()) },
+    "/api/accounts": { status: 200, body: envelope(scenario === "no-budget" || scenario === "no-budget-or-allowance" ? accountsFixture().slice(0, 1) : accountsFixture()) },
     "/api/status": { status: 200, body: envelope(status) },
     "/api/overview": { status: 200, body: envelope(overview) },
     "/api/sessions": { status: 200, body: envelope(list) },

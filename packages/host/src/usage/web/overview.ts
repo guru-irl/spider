@@ -299,7 +299,7 @@ export function mountOverview(ctx: DashboardPageContext, showBudgetHint = false)
     const scrolls = new Map(nodes(root).filter(n => n.hasAttribute("data-scroll")).map(n => [n.getAttribute("data-scroll"), [(n as HTMLElement).scrollTop, (n as HTMLElement).scrollLeft]]));
     disposeViews();
     const key = focusKey(), paceOpen = paceNode?.getAttribute("data-open") === "true"; if (paceNode) disposePace(paceNode);
-    paceNode = renderPace(document, data.pace, ctx.now(), paceOpen, showBudgetHint); keyed(paceNode.children[0]!, "pace");
+    paceNode = renderPace(document, data.pace, ctx.now(), paceOpen, data.showBudgetHint ?? showBudgetHint); keyed(paceNode.children[0]!, "pace");
     const grid = element(document, "div", undefined, "overview-grid"); grid.append(daily(data), models(data));
     root.replaceChildren(paceNode, controls(), grid, sessions(sessionData ?? data.sessions), flow(data)); root.setAttribute("aria-busy", "false"); positionDaily?.(); restoreFocus(key);
     for (const n of nodes(root).filter(n => n.hasAttribute("data-scroll"))) {

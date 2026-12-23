@@ -121,15 +121,14 @@ export function openDashboardReader(file: string, options: ReaderOptions): Dashb
             const image = peers.length && schemaVersion >= 10 ? usageProjectionState(db, peers, now - 120000, now) : undefined;
             const currentRevision = image ? `${localRevision}:${image.revision}` : localRevision;
             const resolved = resolveAccount(db, schemaVersion, currentRevision, account, policy?.aliases ?? options.accountAliases, image?.ready);
-            // The terminal reader has no dashboard policy. Preserve its local
-            // path; never take its budget or global fit into an account view.
-            // One current balance does not make a mixed history a single series.
-            const single = !policy && resolved.scope.kind === "all" && !db.prepare(`SELECT DISTINCT lower(trim(account_login))
+            // An empty policy does not turn a single local history into a mixed view.
+            // Never take the global fit into a selected account or peer view.
+            const single = peers.length === 0 && resolved.scope.kind === "all" && !db.prepare(`SELECT DISTINCT lower(trim(account_login))
               FROM counter_snapshots LIMIT 1 OFFSET 1`).get();
             const until = peers.length ? image?.coveredUntil ?? null : undefined;
             const ctx: DashboardQueryContext = { db, instanceId, ...resolved, now: () => now, rates, collectionThrough: until,
-              calibration: single ? calibration : publishedOnly, calibrationMode,
-              monthlyBudget: resolved.scope.kind === "account" && options.monthlyBudget ? () => {
+              singleLocal: single, calibration: single ? calibration : publishedOnly, calibrationMode,
+              monthlyBudget: single ? options.monthlyBudget : resolved.scope.kind === "account" && options.monthlyBudget ? () => {
                 const binding = terminalBinding(db, now);
                 if (!budgetOwner.observe(binding).budgetBound || !binding.latest) return;
                 const { accountLogin, resetDate } = binding.latest;

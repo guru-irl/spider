@@ -201,8 +201,9 @@ describe("usage dashboard v4 contract", () => {
     for (const state of cases) {
       safeFinite(state);
       expect(Object.keys(state.responses)).toContain("/api/status");
+      const single = state.scenario === "no-budget" || state.scenario === "no-budget-or-allowance";
       expect(state.responses["/api/accounts"]).toMatchObject({
-        status: 200, body: { data: [{ label: "Work" }, { label: "Personal" }] },
+        status: 200, body: { data: single ? [{ label: "Work" }] : [{ label: "Work" }, { label: "Personal" }] },
       });
       for (const response of Object.values(state.responses)) {
         expect(response.status === 200 ? "data" in response.body : "error" in response.body).toBe(true);
@@ -217,6 +218,7 @@ describe("usage dashboard v4 contract", () => {
           expect(data.pace.allowance).toBeGreaterThan(0);
         }
         if (state.scenario === "no-budget") {
+          expect(data.showBudgetHint).toBe(true);
           expect(data.pace.budget).toBeNull(); expect(data.pace.evenPace).toBeNull();
           expect(data.pace.scale).toBe(data.pace.allowance);
         }
@@ -226,6 +228,7 @@ describe("usage dashboard v4 contract", () => {
           expect(data.pace.used).toBeGreaterThan(0);
         }
         if (state.scenario === "no-budget-or-allowance") {
+          expect(data.showBudgetHint).toBe(true);
           expect(data.pace.budget).toBeNull(); expect(data.pace.allowance).toBeNull();
           expect(data.pace.scale).toBeNull(); expect(data.pace.remaining).toBeNull();
           expect(data.pace.evenPace).toBeNull(); expect(data.pace.overAtPace).toBeNull();

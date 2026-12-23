@@ -111,13 +111,11 @@ it("shows an anonymous reading without assigning it to an account", () => {
     counter: ctx.status().counter.creditsUsed,
     pace: DASHBOARD_ROUTES.find(route => route.path === "/api/overview")!.handle(ctx, new URLSearchParams()),
   }), id);
-  for (const id of [undefined, "unknown"]) {
-    expect(reading(id)).toMatchObject({ counter: 7, pace: { pace: { used: null, allowance: 120, budget: null } } });
-  }
+  expect(reading()).toMatchObject({ counter: 7, pace: { pace: { used: null, allowance: 120, budget: 250 } } });
+  expect(reading("unknown")).toMatchObject({ counter: 7, pace: { pace: { used: null, allowance: 120, budget: null } } });
   f.db.exec("UPDATE counter_snapshots SET reset_date='2026-11-01'");
-  for (const id of [undefined, "unknown"]) {
-    expect(reading(id)).toMatchObject({ counter: 7, pace: { pace: { used: 7, allowance: 120, budget: null } } });
-  }
+  expect(reading()).toMatchObject({ counter: 7, pace: { pace: { used: 7, allowance: 120, budget: 250 } } });
+  expect(reading("unknown")).toMatchObject({ counter: 7, pace: { pace: { used: 7, allowance: 120, budget: null } } });
   expect(reading(seat)).toMatchObject({ counter: null, pace: { pace: { used: null, budget: null } } });
   const binding = f.ledger.terminalBinding(DASHBOARD_NOW);
   expect(binding).toMatchObject({ kind: "unattributed", budgetBound: false, latest: { creditsUsed: 7 } });
@@ -133,7 +131,7 @@ it("shows an anonymous reading without assigning it to an account", () => {
   expect(reading("unknown").counter).toBe(9);
 });
 
-it("shows the configured budget only for the bound local account", () => {
+it("shows the configured budget for All with one local login and its bound account", () => {
   const f = createDashboardFixture(false); close.push(f.close);
   f.ledger.insertCounter({ ts: DASHBOARD_NOW - 1000, creditsUsed: 7, entitlement: 120, accountLogin: "seat-a", resetDate: "2026-11-01", raw: {} });
   const reader = openDashboardReader(f.file, { instanceId: "policy", serverBuild: "fixture", now: () => DASHBOARD_NOW,
@@ -142,7 +140,7 @@ it("shows the configured budget only for the bound local account", () => {
   const options = accounts(reader), a = options.find(o => o.label === "Office")!.id, b = options.find(o => o.label === "Home")!.id;
   const page = (id?: string) => reader.snapshot(ctx => DASHBOARD_ROUTES.find(r => r.path === "/api/overview")!.handle(ctx, new URLSearchParams()), id);
   expect(page(a)).toMatchObject({ pace: { budget: 250, scale: 250, used: 7 } });
-  expect(page()).toMatchObject({ pace: { budget: null, allowance: 120 } });
+  expect(page()).toMatchObject({ pace: { budget: 250, allowance: 120 } });
   expect(page(b)).toMatchObject({ pace: { budget: null, allowance: null } });
   expect(page("unknown")).toMatchObject({ pace: { budget: null } });
   f.db.exec("UPDATE counter_snapshots SET account_login='seat-b'");

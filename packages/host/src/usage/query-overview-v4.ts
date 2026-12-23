@@ -129,10 +129,11 @@ function overview(ctx: DashboardQueryContext, query: RangeQuery, now: number, sn
   const monthCredits = matches(month) && utc !== undefined ? utc : readUsageCube(ctx, month).total.credits;
   const windowCredits = window.from === month.from ? monthCredits
     : matches(window) && utc !== undefined ? utc : readUsageCube(ctx, window).total.credits;
-  const base = computePace({ now, snapshots, budget: !ctx.sources || ctx.scope?.kind === "account" ? ctx.monthlyBudget?.() : undefined,
+  const base = computePace({ now, snapshots, budget: !ctx.sources || ctx.singleLocal || ctx.scope?.kind === "account" ? ctx.monthlyBudget?.() : undefined,
     correctedMonth: monthCredits, correctedWindow: windowCredits });
   const pace = projectAccountPace(ctx, base, { start: window.from, end: now });
-  return { range: query, bucketSize: bucketSize(query), pace, total: cube.total, buckets: cube.buckets,
+  return { range: query, bucketSize: bucketSize(query), pace, total: cube.total,
+    showBudgetHint: !ctx.sources || !!ctx.singleLocal || ctx.scope?.kind === "account", buckets: cube.buckets,
     selectedTotal: cube.selectedTotal, models, unpriced: unpricedReasons(ctx, cube, query),
     sessions: pageSessions(cube, { sort: "credits", offset: 0, limit: 10 }), flow: { ...flowFromCube(cube), models } };
 }

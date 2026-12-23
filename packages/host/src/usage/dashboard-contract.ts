@@ -87,6 +87,7 @@ export type DashboardQueryContext = {
   readonly accountOptions?: () => readonly AccountOption[];
   /** Undefined on a local-only read, null if the enrolled collectors lack a common watermark. */
   readonly collectionThrough?: number | null;
+  readonly singleLocal?: boolean;
   readonly legacyTerminal?: boolean;
   readonly counterOnlyPace?: boolean;
   readonly chargeFactor?: DashboardFit["chargeFactor"];

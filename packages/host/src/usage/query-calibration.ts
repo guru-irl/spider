@@ -43,7 +43,7 @@ function lastAccepted(ctx: DashboardQueryContext): CalibrationResult | null {
 function correctionBasis(ctx: DashboardQueryContext, period: Period): Pick<CalibrationData["correction"], "factor" | "status"> {
   const unavailable = ctx.status().counter.availability === "unavailable";
   if (ctx.calibrationMode === "off") return { factor: null, status: unavailable ? "counter-unavailable" : "published-only" };
-  if (ctx.sources) {
+  if (ctx.sources && !ctx.legacyTerminal) {
     if (unavailable) return { factor: null, status: "counter-unavailable" };
     if (sourcesFor(ctx).scope.kind === "account" && ctx.accountIntervals) {
       const fit = ctx.calibration.at(Math.max(0, ctx.now() - 1), ctx.calibrationMode);

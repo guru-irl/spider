@@ -1,0 +1,45 @@
+import { afterEach, expect, it } from "vitest";
+import { openDashboardReader } from "../dashboard-reader.js";
+import { OVERVIEW_V4_ROUTES } from "../query-overview-v4.js";
+import { CALIBRATION_V4_ROUTES } from "../query-calibration.js";
+import type { CalibrationData, OverviewDataV4 } from "../dashboard-v4-contract.js";
+import { createDashboardFixture, dashboardBatch, dashboardCall, DASHBOARD_DAY as D, DASHBOARD_MONTH as M } from "./fixtures/dashboard-ledger.js";
+
+const closers: (() => void)[] = [];
+afterEach(() => { for (const close of closers.splice(0).reverse()) close(); });
+
+it("keeps the previous budget, warning and correction for a single local login with policy", () => {
+  const f = createDashboardFixture(false); closers.push(f.close);
+  const now = M + 3 * D + 1000;
+  const call = (id: string, ts: number) => dashboardCall(id, { ts, price: {
+    status: "priced", aic: 300, components: { input: 300, cacheRead: 0, cacheWrite: 0, output: 0 },
+    rateVersion: "synthetic", tier: "base", confidence: "estimated",
+  } });
+  f.ledger.apply(dashboardBatch([call("one", M + D + 1), call("two", M + 2 * D + 1)]));
+  for (const [ts, creditsUsed] of [[M + D, 1000], [M + 2 * D, 1150], [M + 3 * D, 1300]]) {
+    f.ledger.insertCounter({ ts: ts!, creditsUsed: creditsUsed!, accountLogin: "synthetic-a", resetDate: "2026-11-01", raw: {} });
+  }
+  const reader = openDashboardReader(f.file, { instanceId: "fixture", serverBuild: "fixture", now: () => now,
+    calibrationMode: () => "auto", monthlyBudget: () => 1200, accountPolicy: () => ({ agents: [], aliases: new Map() }) })!;
+  closers.push(() => reader.close());
+  const overview = () => reader.snapshot(ctx => OVERVIEW_V4_ROUTES[0]!.handle(ctx, new URLSearchParams("range=month")) as OverviewDataV4);
+  const correction = () => reader.snapshot(ctx => CALIBRATION_V4_ROUTES.find(r => r.path === "/api/calibration")!.handle(ctx, new URLSearchParams()) as CalibrationData);
+  expect(overview()).toMatchObject({ total: { credits: 300 }, pace: { used: 1300, budget: 1200, overBudget: true, rateSource: "counter" } });
+  expect(correction().correction.factor).toBe(0.5);
+  f.ledger.insertCounter({ ts: now, creditsUsed: 2, accountLogin: "synthetic-b", resetDate: "2026-11-01", raw: {} });
+  expect(overview()).toMatchObject({ total: { credits: 600 }, pace: { budget: null } });
+  expect(correction().correction.factor).toBeNull();
+});
+
+it("signals the budget hint for zero or one login, not a mixed All view", () => {
+  const f = createDashboardFixture(false); closers.push(f.close);
+  const reader = openDashboardReader(f.file, { instanceId: "fixture", serverBuild: "fixture", now: () => M + 2 * D,
+    calibrationMode: () => "off", accountPolicy: () => ({ agents: [], aliases: new Map([["synthetic-a", "First"], ["synthetic-b", "Second"]]) }) })!;
+  closers.push(() => reader.close());
+  const overview = () => reader.snapshot(ctx => OVERVIEW_V4_ROUTES[0]!.handle(ctx, new URLSearchParams()) as OverviewDataV4 & { showBudgetHint?: boolean });
+  expect(overview().showBudgetHint).toBe(true);
+  f.ledger.insertCounter({ ts: M + D, creditsUsed: 3, accountLogin: "synthetic-a", resetDate: "2026-11-01", raw: {} });
+  expect(overview().showBudgetHint).toBe(true);
+  f.ledger.insertCounter({ ts: M + 2 * D, creditsUsed: 4, accountLogin: "synthetic-b", resetDate: "2026-11-01", raw: {} });
+  expect(overview().showBudgetHint).toBe(false);
+});

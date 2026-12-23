@@ -183,7 +183,7 @@ it("calibration duplicate anchors use stable keys and exact span", () => {
 
 it("calibration sparse history bounds its evidence passes", () => {
   const old = START - 600 * DAY;
-  counter(old, 0); counter(old + DAY, 280); counter(START, 0); counter(START + DAY, 280);
+  counter(old, 100); counter(old + DAY, 380); counter(START, 0); counter(START + DAY, 280);
   f.ledger.apply(dashboardBatch([call("old", old, 500), call("new", START, 500)]));
   const plans: string[] = [];
   reader.snapshot(ctx => {

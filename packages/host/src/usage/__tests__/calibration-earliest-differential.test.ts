@@ -30,12 +30,12 @@ test.each(SEEDS.flatMap(seed => ["none", "start", "late"].map(shape => [seed, sh
   "earliest matches the whole-history reference (seed=%s, fit=%s)", (seed, shape) => {
     f = createDashboardFixture(false);
     const r = random(seed), insert = f.db.prepare("INSERT INTO counter_snapshots VALUES (?,?,?,?,?,?,?)");
-    let credits = 0, reset = "a";
+    let credits = 100, reset = "a";
     const calls: ReturnType<typeof dashboardCall>[] = [];
     f.db.raw.transaction(() => {
       for (let i = 0; i < 1500; i++) {
         const ts = M + i * 600000;
-        if (i === 600 || i === 900) { credits = 0; reset += "b"; }
+        if (i === 600 || i === 900) { credits = 100; reset += "b"; }
         else credits += shape === "none" || shape === "late" && i < 1100 ? 0 : 5 + r();
         const invalid = i === 509 || i === 700;
         insert.run(ts, "seat", invalid ? -1 : credits, 100000, 90000, reset, "{}");

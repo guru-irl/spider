@@ -16,7 +16,7 @@ export function createCounterEdgeAcceptor(): (row: CounterPoint, valid?: boolean
     const high = highs.get(key);
     const series = seriesKey(row.accountLogin?.trim() || "unknown", row.resetDate ?? null);
     const date = new Date(row.ts);
-    const start = series ? seriesPeriod(series)?.start : row.resetDate ? undefined : Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1);
+    const start = (series && seriesPeriod(series)?.start) ?? Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1);
     const firstZero = (!high || row.ts - high.ts > COUNTER_PERIOD_CONTEXT_MS) && row.creditsUsed === 0;
     const accepted = valid && safeTimestamp(row.ts) && nonnegative(row.creditsUsed) &&
       (!firstZero || start !== undefined && row.ts >= start && row.ts <= start + DAY_MS) &&

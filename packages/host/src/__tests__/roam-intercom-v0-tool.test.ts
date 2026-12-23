@@ -860,24 +860,30 @@ it("does not dispatch a remote ask when confirmation is refused", async () => {
   } finally { await f.cleanup(); }
 });
 
-it("does not dispatch a remote ask after a session change during confirmation", async () => {
-  const questions: V0Text[] = [];
-  let finish!: (value: boolean) => void, confirmationOpened = false;
+it.each([
+  ["ask", "session"],
+  ["send", "session"],
+  ["send", "home epoch"],
+] as const)("does not dispatch a remote %s after the %s changes during confirmation", async (action, changed) => {
+  const attempted: V0Text[] = [];
+  let epoch = 7, finish!: (value: boolean) => void, confirmationOpened = false;
   const confirm = () => new Promise<boolean>(resolve => { finish = resolve; confirmationOpened = true; });
   const prepare: LinkSessionPort["prepareLinkTarget"] = async () => ({
     kind: "remote", label: "b/ben", target: { machine: "box.invalid", machineId: "remote-machine", id: "ben", name: "ben" },
-    async send(message) { return { kind: "socket_delivered", id: message.id }; },
-    async ask(message) { questions.push(message); return { kind: "no_reply", id: message.id }; },
+    async send(message) { attempted.push(message); return { kind: "socket_delivered", id: message.id }; },
+    async ask(message) { attempted.push(message); return { kind: "no_reply", id: message.id }; },
   });
-  const f = await fixture({ homeEpoch: () => 7, registerLink: () => true, forSession: () => ({ prepareLinkTarget: prepare, reply: async (_id, message) => ({ kind: "unknown", id: message.id }) }) }, { confirm });
+  const f = await fixture({ homeEpoch: () => epoch, registerLink: () => true, forSession: () => ({ prepareLinkTarget: prepare, reply: async (_id, message) => ({ kind: "unknown", id: message.id }) }) }, { confirm });
   try {
-    const pending = f.tool.execute("ask", { action: "ask", to: "b/ben", message: "private text" }, new AbortController().signal, undefined, f.ctx);
+    const pending = f.tool.execute(action, { action, to: "b/ben", message: "private text" }, new AbortController().signal, undefined, f.ctx);
     await vi.waitFor(() => expect(confirmationOpened).toBe(true));
-    f.switchSession("different-session");
+    expect(attempted).toEqual([]);
+    if (changed === "session") f.switchSession("different-session");
+    else epoch = 8;
     finish(true);
     const result = await pending;
+    expect(attempted).toEqual([]);
     expect(result.details).toMatchObject({ error: true, code: "changed" });
-    expect(questions).toEqual([]);
   } finally { finish?.(false); await f.cleanup(); }
 });
 
@@ -904,29 +910,6 @@ it.each(["send", "ask"] as const)("does not dispatch a cancelled remote %s after
   } finally { finish?.(false); await f.cleanup(); }
 });
 
-it("does not send when confirmation finishes in a different session", async () => {
-  const sent: V0Text[] = [];
-  let finish!: (value: boolean) => void;
-  let confirmationOpened = false;
-  const confirm = () => new Promise<boolean>(resolve => { finish = resolve; confirmationOpened = true; });
-  const prepare: LinkSessionPort["prepareLinkTarget"] = async () => ({
-    kind: "remote", label: "b/ben", target: { machine: "box.invalid", machineId: "remote-machine", id: "ben", name: "ben" },
-    async send(message) { sent.push(message); return { kind: "socket_delivered", id: message.id }; },
-    async ask(message) { return { kind: "no_reply", id: message.id }; },
-  });
-  const f = await fixture({ homeEpoch: () => 7, registerLink: () => true, forSession: () => ({ prepareLinkTarget: prepare, reply: async (_id, message) => ({ kind: "unknown", id: message.id }) }) }, { confirm });
-  try {
-    const pending = f.tool.execute("send", { action: "send", to: "b/ben", message: "private text" }, new AbortController().signal, undefined, f.ctx);
-    await vi.waitFor(() => expect(confirmationOpened).toBe(true));
-    expect(sent).toEqual([]);
-    f.switchSession("different-session");
-    finish(true);
-    const result = await pending;
-    expect(result.details).toMatchObject({ error: true });
-    expect(sent).toEqual([]);
-  } finally { finish?.(false); await f.cleanup(); }
-});
-
 it("does not record a completed remote send in a replacement session", async () => {
   let finish!: (result: { kind: "socket_delivered"; id: string }) => void, sent: V0Text | undefined;
   const prepare: LinkSessionPort["prepareLinkTarget"] = async () => ({
@@ -945,27 +928,6 @@ it("does not record a completed remote send in a replacement session", async () 
     expect(result.details).toMatchObject({ delivery: "unknown", messageId: sent!.id, outcomeKnown: false });
     expect(f.entries.some(entry => entry.type === "intercom_sent")).toBe(false);
   } finally { if (sent) finish?.({ kind: "socket_delivered", id: sent.id }); await f.cleanup(); }
-});
-
-it("does not send after the source home epoch changes during confirmation", async () => {
-  const sent: V0Text[] = [];
-  let epoch = 7, finish!: (value: boolean) => void, confirmationOpened = false;
-  const confirm = () => new Promise<boolean>(resolve => { finish = resolve; confirmationOpened = true; });
-  const prepare: LinkSessionPort["prepareLinkTarget"] = async () => ({
-    kind: "remote", label: "b/ben", target: { machine: "box.invalid", machineId: "remote-machine", id: "ben", name: "ben" },
-    async send(message) { sent.push(message); return { kind: "socket_delivered", id: message.id }; },
-    async ask(message) { return { kind: "no_reply", id: message.id }; },
-  });
-  const f = await fixture({ homeEpoch: () => epoch, registerLink: () => true, forSession: () => ({ prepareLinkTarget: prepare, reply: async (_id, message) => ({ kind: "unknown", id: message.id }) }) }, { confirm });
-  try {
-    const pending = f.tool.execute("send", { action: "send", to: "b/ben", message: "private text" }, new AbortController().signal, undefined, f.ctx);
-    await vi.waitFor(() => expect(confirmationOpened).toBe(true));
-    epoch = 8;
-    finish(true);
-    const result = await pending;
-    expect(result.details).toMatchObject({ error: true, code: "changed" });
-    expect(sent).toEqual([]);
-  } finally { finish?.(false); await f.cleanup(); }
 });
 
 it.each(["send", "ask"] as const)("refuses unsupported remote %s options without dispatching", async action => {

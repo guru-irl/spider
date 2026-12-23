@@ -282,7 +282,8 @@ export function memoryCredentialsThreat(fields: readonly (string | null | undefi
   for (const field of fields) {
     if (!field) continue;
     try {
-      const masked = maskMemoryReferences(field);
+      // npm settings share the prefix of npm tokens.
+      const masked = maskMemoryReferences(field).replace(/\bnpm_config_[a-z_]{1,40}(?![\w-])/g, name => " ".repeat(name.length));
       for (const { pattern, id } of SECRET_PATTERNS) {
         if ((KNOWN_CREDENTIAL_KINDS.has(id) || id.startsWith("env_")) && pattern.test(masked)) {
           return `Blocked: remove the ${id.replaceAll("_", " ")} credential from the memory field and try again.`;
@@ -317,6 +318,9 @@ export function memoryCredentialsThreat(fields: readonly (string | null | undefi
         const { value, end } = credentialValue(field, assignments.lastIndex);
         assignments.lastIndex = end;
         const continuation = /^[\t ]*(?:\|\||&&|[+?])/.test(field.slice(end));
+        // Types, switches, counts and prose such as "tests pass: see" are not credentials.
+        if (!continuation && (/^(?:true|false|null|none|string|number|boolean|undefined|\d{1,5})[.,`]?$/i.test(value)
+          || separator === ":" && !quote && /^(?:pass|auth)$/i.test(name) && /^[a-z]+$/.test(value))) continue;
         if (!literalCredentialValue(value) && !continuation) {
           if (separator === ":" && /^[\t ]+[^\s,;}\]]/.test(field.slice(end))) {
             return `Blocked: remove the ${credentialLabel(name)} credential from the memory field and try again.`;
@@ -337,6 +341,7 @@ export function memoryCredentialsThreat(fields: readonly (string | null | undefi
       }
       for (const rule of LIVE_ASSIGNMENTS) for (const match of field.matchAll(rule)) {
         const { value } = credentialValue(field, match.index + match[0].length);
+        if (/^(?:string|number|boolean|undefined)[.,`]?$/i.test(value)) continue;
         if (!value || literalCredentialValue(value)) return `Blocked: remove the ${credentialLabel(match[0])} credential from the memory field and try again.`;
       }
       const flags = new RegExp(MEMORY_FLAG);

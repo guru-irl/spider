@@ -29,6 +29,9 @@ describe("memory credential admission", () => {
     ["single-dash flag", `-${password}=${literal}`, password],
     ["value after a no-break space", `${password}:\u00a0${literal}`, password],
     ["value starting with a comma", `${password}=,${literal}`, password],
+    ["switch word joined to a literal", `${token}: true || "${literal}"`, token],
+    ["short word with digits", `pass: ${literal}`, "pass"],
+    ["npm login setting", `npm_config_//registry.example/:_auth${"Token"}=${literal}`, token],
     ["inheritance with a literal suffix", `${secret}s: inherit ${literal}`, secret],
     ["counting label followed by a literal", `Plan reserve ${token}s: ${literal} extra`, token],
     ["reference followed by a YAML scalar suffix", `${password}: ${"$NAME"} ${literal}`, password],
@@ -66,6 +69,12 @@ describe("memory credential admission", () => {
     ["publish variable", `npm publish --${token} ${"$NPM_TOKEN"}`],
     ["command reference in Markdown code", `Run \`GH_${token.toUpperCase()}=${"$(gh auth " + token + " --user NAME)"}\` first`],
     ["reference at the end of a sentence", `Set ${password}=${"$NAME"}.`],
+    ["count", `The reply used ${token}s: 120 in total`],
+    ["type word", `The field is ${token}: string and api${"Key"}: string`],
+    ["switch", `${secret}Scrub: true in the config`],
+    ["test result", "All 12 tests pass: see the log"],
+    ["owner note", "Auth: handled by the hub"],
+    ["npm setting", "Set npm_config_offline=true before the build"],
     ["counting prose", "Compaction reserve " + token + "s: reserve enough room"],
   ])("accepts %s", (_label, content) => {
     expect(memoryFieldsThreat([content])).toBeNull();

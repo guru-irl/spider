@@ -13,3 +13,6 @@ export async function main(argv: readonly string[], io: Parameters<typeof roamMa
   }
   return roamMain(argv, io, { ...options, moveFactory: options?.moveFactory ?? createHostMoveBindings, placementFactory: options?.placementFactory ?? createHostRoamPlacement });
 }
+
+export { ownMinimal } from "@spider/roam/deploy-min-owner";
+export { runDeploySite } from "@spider/roam/deploy-min-site";

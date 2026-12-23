@@ -23,7 +23,7 @@ import { leaseSnapshot, submitDraft } from "../reports/snapshot";
 import { commitChange } from "../store";
 import type { Add, Owner } from "../types";
 
-const owner: Owner = { project: "example", sessionId: "parent", home: "native" };
+const owner: Owner = { project: "example", sessionId: "parent" };
 const other = { ...owner, sessionId: "other" };
 const parent = { kind: "parent", owner, indexRevision: 1 } as const;
 const add: Add = { op: "add", operationId: "create", goal: "Ship widgets", doneWhen: "Verified", next: "Inspect release" };

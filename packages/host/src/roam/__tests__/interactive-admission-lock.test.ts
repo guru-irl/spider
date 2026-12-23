@@ -54,7 +54,9 @@ function fixture(options: { configured?: boolean; noTranscript?: boolean; mode?:
   const file = join(root, "session.jsonl");
   if (!options.noTranscript) writeFileSync(file, JSON.stringify({ type: "session", version: 3, id: sessionId, cwd: root }) + "\n", { mode: 0o600 });
   const ports = createAdmissionPorts({ identity, probe, bootId, env: {} });
-  const host = createHostSessionFixture({ cwd: root, sessionId, sessionFile: options.noTranscript ? null : file, hasUI: options.hasUI });
+  const notices: string[] = [];
+  const host = createHostSessionFixture({ cwd: root, sessionId, sessionFile: options.noTranscript ? null : file,
+    hasUI: options.hasUI, notify: message => notices.push(message) });
   host.ctx.mode = options.mode ?? "tui";
   const gate = registerAdmission(host.pi as unknown as ExtensionAPI, ports);
   gates.push(gate);
@@ -63,7 +65,7 @@ function fixture(options: { configured?: boolean; noTranscript?: boolean; mode?:
     for (const handler of host.hooks.get(name) ?? []) result = await handler({}, host.ctx);
     return result;
   }
-  return { gate, ports, file, lockRoot, emit, lock: () => inspectIdLock(lockRoot, sessionId),
+  return { gate, ports, file, lockRoot, emit, notices, lock: () => inspectIdLock(lockRoot, sessionId),
     contend: () => claimIdLock(lockRoot, sessionId, contender, probe, { bootId }) };
 }
 
@@ -102,10 +104,22 @@ it("a live ID holder blocks ordinary interactive input even when roaming is unco
   const f = fixture(), owner = await f.contend();
   try {
     await f.emit("session_start");
-    expect(f.gate.inspect()).toMatchObject({ kind: "blocked", blockers: [{ detail: expect.stringMatching(/close.*other.*copy/i) }] });
+    expect(f.gate.inspect()).toMatchObject({ kind: "blocked", blockers: [{ detail: expect.stringMatching(/close.*other.*copy/i) }],
+      setupFailure: { causeCode: "session-id-claim" } });
+    expect(f.notices).toEqual(["Cannot lock this session on this machine. Close any other copy of this session, then reopen it. If none is open, run /spider roam doctor. [session-id-claim]"]);
     expect(await f.emit("input")).toEqual({ action: "handled" });
     expect(await f.lock()).toMatchObject({ identity: contender });
   } finally { await owner.release(); }
+});
+
+it("distinguishes failure to take the machine-wide admission lock from a session ID claim", async () => {
+  const f = fixture({ configured: true });
+  writeFileSync(join(paths.globalRoot, "roam", "locks"), "not a lock directory", { mode: 0o600 });
+  await f.emit("session_start");
+  expect(f.gate.inspect()).toMatchObject({ kind: "blocked", blockers: [{
+    detail: expect.stringContaining("Cannot lock this session on this machine."),
+  }], setupFailure: { causeCode: "admission-lock" } });
+  expect(await f.lock()).toBeNull();
 });
 
 it("failed late roaming readiness releases the file lease but keeps the ordinary ID lock", async () => {

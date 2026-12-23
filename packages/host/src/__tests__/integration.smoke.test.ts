@@ -131,7 +131,7 @@ describe("Phase 1 integration smoke: memory write->approve->snapshot->embed->knn
 
     // --- 6. Add and list a commitment in the same scratch worktree. ---
     installLedgerSchema(db);
-    const owner: Owner = { project: "smoke-project", sessionId: "smoke-sess", home: "native" };
+    const owner: Owner = { project: "smoke-project", sessionId: "smoke-sess" };
     db.prepare("UPDATE roam_meta SET store_key=? WHERE id=1").run(owner.project);
     db.prepare(`INSERT INTO sessions(id, started_at, origin_machine)
       SELECT ?, 1, machine_id FROM roam_meta WHERE id=1`).run(owner.sessionId);

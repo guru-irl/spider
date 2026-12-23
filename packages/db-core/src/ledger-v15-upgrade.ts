@@ -15,6 +15,7 @@ import { checkNativeRows, nativeLedgerDigest } from "./roam/ledger-seed";
 import { describeSeed } from "./roam/upgrade-readback";
 import type { Scope } from "./roam/types";
 import { canonicalScopedJson, scopedFileIdentity } from "./roam/scoped-prefix";
+import { preserveHeldTodos } from "./roam/upgrade-deploy";
 import { validUnicode } from "./roam/hlc";
 import type { CheckedFile, HomeCut, HomeProof, Mapping, RootProof, Selected } from "./roam/upgrade-contracts";
 import type { LegacyInventory } from "./roam/upgrade-input";
@@ -341,9 +342,15 @@ export function upgradeLedgerV15(db: Db, scope: Scope, options: {
     for (const sql of [LEDGER_CORE_SQL, LEDGER_REVIEW_SQL, LEDGER_SNAPSHOT_SQL, LEDGER_PUBLICATION_SQL]) db.exec(sql);
     if (upgrade) commitSelectedRoots(db, upgrade);
   }
+  if (scope === "worktree" && upgrade) preserveHeldTodos(db, upgrade);
   if (scope === "repo" && upgrade) {
     verifyRepoSnapshot(db, upgrade.inventory);
-    verifyRepoDisposition(upgrade.inventory, upgrade.homes);
+    const held = preserveHeldTodos(db, upgrade);
+    const { tables } = upgrade.inventory;
+    if (held.size && tables.todos) {
+      const todos = { ...tables.todos, rows: tables.todos.rows.filter(row => !held.has(String(row.id))) };
+      verifyRepoDisposition({ ...upgrade.inventory, tables: { ...tables, todos } }, upgrade.homes);
+    } else verifyRepoDisposition(upgrade.inventory, upgrade.homes);
   }
   if (old) {
     for (const trigger of GENERATED_TRIGGERS[scope]) db.exec(`DROP TRIGGER IF EXISTS main.${trigger.name}`);

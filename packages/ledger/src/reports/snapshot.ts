@@ -15,6 +15,8 @@ export interface PreviousReport {
 /** Synchronous host and storage lookups. Never take these values from a tool call. */
 export interface SnapshotPorts {
   isCurrentRun(owner: Owner, request: RequestId, runId: string): boolean;
+  /** Cancellation may outlive the run, but never its parent activation. */
+  isCurrentActivation?(owner: Owner): boolean;
   unresolved(db: Db, owner: Owner): number;
   previous(db: Db, owner: Owner): PreviousReport | null;
   /** One immutable public row at a zero-based index and Unicode scalar offset, or null at end. */
@@ -61,8 +63,7 @@ function checkRun(db: Db, owner: Owner, request: RequestId, runId: string, ports
 const reportWork = `(w.state NOT IN ('delivered','abandoned') OR w.owner_revision > @since)`;
 
 export function leaseSnapshot(db: Db, owner: Owner, request: RequestId, runId: string, ports: SnapshotPorts): Snapshot {
-  const home: Owner["home"] = owner.home === "native" ? owner.home : Object.freeze({ ...owner.home });
-  const who = Object.freeze<Owner>({ project: owner.project, sessionId: owner.sessionId, home });
+  const who = Object.freeze<Owner>({ project: owner.project, sessionId: owner.sessionId });
   return db.transaction(() => {
     checkRun(db, who, request, required(runId, "report run"), ports);
     const leaseId = randomUUID();
@@ -78,7 +79,7 @@ export function leaseSnapshot(db: Db, owner: Owner, request: RequestId, runId: s
     if (!Number.isSafeInteger(unresolvedReviewCount) || unresolvedReviewCount < 0) throw new Error("Invalid review count");
     db.prepare(`INSERT INTO ledger_snapshot_leases(lease_id, group_id, run_id, home, covered_revision,
         previous_version, previous_revision, unresolved) VALUES (?,?,?,?,?,?,?,?)`)
-      .run(leaseId, request, runId, JSON.stringify(home), revision, previous?.version ?? null,
+      .run(leaseId, request, runId, "null", revision, previous?.version ?? null,
         previous?.coveredRevision ?? null, unresolvedReviewCount);
     // Capture the complete owner manifest. Publication policy decides which IDs
     // need individual sections, including pauses and intervening state changes.
@@ -93,11 +94,11 @@ export function leaseSnapshot(db: Db, owner: Owner, request: RequestId, runId: s
       FROM ledger_snapshot_sources s JOIN ledger_work w ON w.id=s.work_id WHERE s.lease_id=@lease`)
       .get({ lease: leaseId, since: previous?.coveredRevision ?? 0 }) as Pick<Snapshot, "requiredWorkCount" | "unchangedEnded">;
     const snapshot = Object.freeze({ leaseId, request, runId, revision, previous, unresolvedReviewCount, referenceCount, ...counts });
-    const cursors = bind({ reader: runId, project: who.project, authority: JSON.stringify([who.sessionId, home]),
+    const cursors = bind({ reader: runId, project: who.project, authority: JSON.stringify(who.sessionId),
       filters: JSON.stringify(["snapshot", request, leaseId]), revision });
     bindings.set(snapshot, { db, owner: who, ports, cursors });
     return snapshot;
-  })();
+  }, "immediate")();
 }
 
 /** Call inside the publication transaction, before consuming any staged parts. */
@@ -110,9 +111,9 @@ export function assertSnapshotCurrent(db: Db, target: Owner, snapshot: Snapshot)
   checkRun(db, owner, request, runId, ports);
   const current = db.prepare(`SELECT 1 FROM ledger_pending p JOIN ledger_owners o USING(project, session_id)
     JOIN ledger_snapshot_leases l USING(group_id, lease_id)
-    WHERE p.project=? AND p.session_id=? AND p.group_id=? AND p.lease_id=? AND l.run_id=? AND l.home=?
+    WHERE p.project=? AND p.session_id=? AND p.group_id=? AND p.lease_id=? AND l.run_id=?
       AND o.revision=? AND p.requested_revision=o.revision AND l.covered_revision=o.revision`)
-    .get(owner.project, owner.sessionId, request, leaseId, runId, JSON.stringify(owner.home), revision);
+    .get(owner.project, owner.sessionId, request, leaseId, runId, revision);
   const latest = ports.previous(db, owner);
   if (!current || latest?.version !== previous?.version || latest?.coveredRevision !== previous?.coveredRevision ||
       ports.unresolved(db, owner) !== unresolvedReviewCount) throw new Error("Expired report snapshot");
@@ -120,12 +121,13 @@ export function assertSnapshotCurrent(db: Db, target: Owner, snapshot: Snapshot)
 
 /** An old cancellation must not clear a replacement run's lease. */
 export function cancelSnapshot(snapshot: Snapshot): void {
-  const { db, owner } = binding(snapshot);
+  const { db, owner, ports } = binding(snapshot);
   db.transaction(() => {
+    if (!(ports.isCurrentActivation?.(owner) ?? ports.isCurrentRun(owner, snapshot.request, snapshot.runId))) return;
     assertOwner(db, owner);
     db.prepare(`UPDATE ledger_pending SET lease_id=NULL WHERE project=? AND session_id=? AND group_id=? AND lease_id=?`)
       .run(owner.project, owner.sessionId, snapshot.request, snapshot.leaseId);
-  })();
+  }, "immediate")();
 }
 
 // Explicit public projections only: no command JSON, launch data or archive rows.
@@ -251,6 +253,39 @@ function normalizePart(part: DraftPart): DraftPart {
     referenceIds: part.referenceIds === "all" ? "all" : part.referenceIds.map(ref => required(ref, "reference")) };
 }
 
+/** For backlogs larger than the model budget, use current facts rather than
+ * paging through every historical event. Publication still binds the full
+ * goals, next actions, blockers and evidence and checks every revision. */
+export function stageLedgerDigest(snapshot: Snapshot): void {
+  const { db, owner } = binding(snapshot);
+  db.transaction(() => {
+    assertSnapshotCurrent(db, owner, snapshot);
+    const rows = db.prepare(`SELECT w.id, s.source_revision, w.state, w.goal,
+        CASE w.state WHEN 'delivered' THEN w.outcome WHEN 'ongoing' THEN coalesce(w.checkpoint,w.next)
+          WHEN 'next' THEN w.next ELSE w.reason END AS detail
+      FROM ledger_snapshot_sources s JOIN ledger_work w ON w.id=s.work_id
+      WHERE s.lease_id=@lease AND ${reportWork}
+      ORDER BY w.state='blocked' DESC, w.owner_revision DESC`)
+      .all({ lease: snapshot.leaseId, since: snapshot.previous?.coveredRevision ?? 0 }) as
+      { id: string; source_revision: number; state: string; goal: string; detail: string | null }[];
+    function excerpt(value: string) {
+      const chars = Array.from(value);
+      return chars.length > 200 ? chars.slice(0, 199).join("") + "…" : value;
+    }
+    const counts = new Map<string, number>();
+    let lead = "";
+    for (const row of rows) {
+      counts.set(row.state, (counts.get(row.state) ?? 0) + 1);
+      const text = row.detail ? `${excerpt(row.goal)}: ${excerpt(row.detail)}` : excerpt(row.goal);
+      if (!lead) lead = `${row.state}: ${text}`;
+      submitDraft(snapshot, { kind: "section", id: row.id, sourceRevision: row.source_revision, text, referenceIds: "all" });
+    }
+    const totals = Array.from(counts, ([state, count]) => `${count} ${state}`).join(", ");
+    submitDraft(snapshot, { kind: "overview", text: `Ledger summary: ${lead}\n${totals}.`,
+      unresolvedReviewCount: snapshot.unresolvedReviewCount });
+  }, "immediate")();
+}
+
 /** Staging does not publish or decide coverage. Links and work facts remain authoritative in storage. */
 export function submitDraft(snapshot: Snapshot, input: DraftPart): DraftReceipt {
   const { db, owner } = binding(snapshot);
@@ -275,5 +310,5 @@ export function submitDraft(snapshot: Snapshot, input: DraftPart): DraftReceipt 
     if (prior && prior.part_json !== json) throw new Error("Conflicting draft part");
     if (!prior) db.prepare("INSERT INTO ledger_draft_parts(lease_id, part_id, part_json) VALUES (?,?,?)").run(leaseId, id, json);
     return { accepted: true, id };
-  })();
+  }, "immediate")();
 }

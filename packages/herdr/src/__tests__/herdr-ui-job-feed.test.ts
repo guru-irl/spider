@@ -52,7 +52,7 @@ test('a finished child command retains its journal without a feed notice, card o
   const jobs = h.monitor({ child: { id: run.id as never, pid: process.pid, startIdentity: 'fixture' } });
   const handle = await jobs.start(() => prepareRemoteProgram({ kind: 'code', language: 'shell', code: 'npm test' }, target), h.owner, on, {});
   h.complete(handle.address); await jobs.reconcile(); await handle.finished;
-  const ledgerOwner = { project: 'worktree:fixture:main', sessionId: h.owner.sessionId, home: 'native' } as const;
+  const ledgerOwner = { project: 'worktree:fixture:main', sessionId: h.owner.sessionId } as const;
   const source = createHerdrDataSource({
     resolveRunDb: () => ({ db: openDb(dbPath), dbPath, ledgerOwner }), openApprovalDbs: () => ({ global: openDb(approvalPath), repo: null }),
     runEvents: { on: () => () => {} }, scheduler: { subscribe: () => () => {}, listTriggers: () => [] },

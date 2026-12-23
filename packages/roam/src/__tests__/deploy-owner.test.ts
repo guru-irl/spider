@@ -542,6 +542,27 @@ test("operator dependencies cannot come from NODE_PATH", async ({onTestFinished}
   await expect(f.startFromParent()).rejects.toThrow("operator-dependency-missing");
 });
 
+test("copies an operator dependency whose name is also a Node builtin", async ({onTestFinished}) => {
+  const f = await launchFixture(onTestFinished), packageDir = join(f.modules,"better-sqlite3"), shadow = join(f.modules,"buffer");
+  await mkdir(shadow,{mode:0o700});
+  await writeFile(join(shadow,"package.json"),JSON.stringify({name:"buffer",version:"5.7.1"}),{mode:0o600});
+  const manifest = join(packageDir,"package.json");
+  await writeFile(`${manifest}.next`,JSON.stringify({name:"better-sqlite3",version:"1.0.0",main:"index.cjs",dependencies:{bindings:"1.0.0",buffer:"^5.5.0"}}),{flag:"wx",mode:0o600}); await rename(`${manifest}.next`,manifest);
+  const started = await launchDeploy(f.root,{release:f.release,approval:f.approval}); await f.waitReady();
+  const copied = join(f.root,"roam","deploy","runs",started.run,"operator","node_modules","better-sqlite3","node_modules","buffer","package.json");
+  expect(JSON.parse(await readFile(copied,"utf8"))).toEqual({name:"buffer",version:"5.7.1"});
+});
+
+test("a fresh attempt replaces a reservation whose owner never started", async ({onTestFinished}) => {
+  const f = await launchFixture(onTestFinished), manifest = join(f.modules,"better-sqlite3","package.json"), original = await readFile(manifest);
+  await writeFile(`${manifest}.next`,JSON.stringify({name:"better-sqlite3",version:"1.0.0",main:"index.cjs",dependencies:{bindings:"1.0.0",absent:"1.0.0"}}),{flag:"wx",mode:0o600}); await rename(`${manifest}.next`,manifest);
+  await expect(launchDeploy(f.root,{release:f.release,approval:f.approval})).rejects.toThrow("operator-dependency-missing");
+  await writeFile(`${manifest}.next`,original,{flag:"wx",mode:0o600}); await rename(`${manifest}.next`,manifest);
+  const fresh = {...f.approval,attempt:"00000000-0000-4000-8000-000000000005"};
+  const next = await launchDeploy(f.root,{release:f.release,approval:fresh}); await f.waitReady();
+  expect(next.run).toBe(fresh.attempt);
+});
+
 test("owner identity checks ignore the caller's PATH", async ({onTestFinished}) => {
   const f = await launchFixture(onTestFinished), marker = join(f.bin,"ps-used");
   const spy = vi.spyOn(childProcess,"execFileSync"); syncBuiltinESMExports();

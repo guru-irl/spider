@@ -1,5 +1,6 @@
 import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 import {
+  openDb,
   installLedgerSchema,
   installLedgerPublicationSchema,
   installLedgerReviewSchema,
@@ -42,7 +43,7 @@ function fixture(label = "Build log", goal = "Ship cache") {
   installLedgerReviewSchema(db);
   installLedgerSnapshotSchema(db);
   installLedgerPublicationSchema(db);
-  const owner = { project: tree.storeKey, sessionId: "parent", home: "native" } as const;
+  const owner = { project: tree.storeKey, sessionId: "parent" } as const;
   db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES ('parent',1,?)").run(machine);
   const grant: LedgerGrant = { db, owner, reader: { kind: "parent", owner, indexRevision: 1 }, assertCanWrite: () => assertOwner(db, owner) };
   const flow = createReportFlow(grant, {
@@ -86,6 +87,18 @@ it("shows one dated publication, its overview, work, next action and linked evid
   expect(body).not.toMatch(/"kind"|sourceRevision|referenceIds/);
 });
 
+it("points refresh to the version that already covers the latest changes", async () => {
+  const { call, publish, jobs, grant: { db } } = fixture();
+  await publish("Review complete");
+  const writer = openDb(db.raw.name);
+  onTestFinished(() => writer.close());
+  db.pragma("busy_timeout = 0");
+  const reply = writer.transaction(() => call("refresh"), "immediate")();
+  expect(reply.text).toContain("Report v1 is current. Use status view");
+  expect(plain(card("refresh", reply))).toContain("Report v1 is current.");
+  expect(jobs).toHaveLength(1);
+});
+
 it("distinguishes requests, replays, empty pages, incomplete coverage and errors", () => {
   const { call, grant } = fixture();
   expect(plain(card("refresh", call("refresh")))).toContain("Report requested.");
@@ -94,7 +107,7 @@ it("distinguishes requests, replays, empty pages, incomplete coverage and errors
   grant.reader.incomplete = true;
   expect(plain(card("history", call("history")))).toContain("Incomplete results.");
   const failed = plain(card("view", call("view", { version: 0 })));
-  expect(failed).toContain("Cannot access status");
+  expect(failed).toContain("Invalid status request");
   expect(failed).not.toMatch(/no matching|requested/i);
 });
 

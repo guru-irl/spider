@@ -47,8 +47,11 @@ const owned = (stat: { uid: bigint }) => typeof process.getuid !== "function" ||
 // A macOS volume can get a different st_dev after reboot. Use this only to
 // compare a saved identity at the same verified canonical path, not two stats
 // taken during an open or identities from different paths.
-export function matchesSavedInodeAtSamePath(saved: { dev: string; ino: string }, current: { dev: string | bigint; ino: string | bigint }): boolean {
-  return saved.ino === String(current.ino) && (process.platform === "darwin" || saved.dev === String(current.dev));
+// The platform is the one that owns the file: macOS device numbers change
+// across reboots, so they never count, even when a Linux peer checks them.
+export function matchesSavedInodeAtSamePath(saved: { dev: string; ino: string }, current: { dev: string | bigint; ino: string | bigint },
+  platform: string = process.platform): boolean {
+  return saved.ino === String(current.ino) && (platform === "darwin" || saved.dev === String(current.dev));
 }
 
 export function containsPath(root: string, path: string): boolean {

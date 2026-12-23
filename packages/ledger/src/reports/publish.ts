@@ -159,11 +159,13 @@ export function publishReport(db: Db, owner: Owner, { snapshot, corrects }: Draf
       AND lease_id=? AND requested_revision=?`).run(project, sessionId, request, leaseId, revision);
     if (consumed.changes !== 1) throw new Error("Report request changed");
     return { publicationId, version, coveredRevision: revision, publishedAt };
-  })();
+  }, "immediate")();
 }
 
 export function rebuildStatusIndex(db: Db): void {
-  db.transaction(() => db.exec(`DELETE FROM ledger_status_fts;
-    INSERT INTO ledger_status_fts(rowid,project,session_id,report_id,section_id,headline,body,labels,destinations)
-      SELECT * FROM ledger_status_projection ORDER BY section_row;`))();
+  db.transaction(() => {
+    db.exec(`DELETE FROM ledger_status_fts;
+      INSERT INTO ledger_status_fts(rowid,project,session_id,report_id,section_id,headline,body,labels,destinations)
+        SELECT * FROM ledger_status_projection ORDER BY section_row;`);
+  }, "immediate")();
 }

@@ -39,13 +39,13 @@ export function reportNotices(
   const target = typeof destination === "function" ? destination : { historyDbPath: destination.historyDbPath };
   const { project, sessionId } = owner;
 
-  function authorized<T>(operation: () => T): T {
+  function authorized<T>(operation: () => T, mode: "deferred" | "immediate" = "deferred"): T {
     if (db.raw.inTransaction) throw new Error("Report delivery requires committed state");
     return db.transaction(() => {
       if (isCurrentParent(owner) !== true) throw new Error("Inactive report owner");
       assertOwner(db, owner);
       return operation();
-    })();
+    }, mode)();
   }
 
   async function deliverNotice(publicationId: string): Promise<Delivery> {
@@ -67,7 +67,7 @@ export function reportNotices(
       return authorized(() => {
         const current = pending();
         return current ? receiveNotice(db, owner, target, current) : "skipped";
-      });
+      }, "immediate");
     }
 
     const notice = authorized(pending);
@@ -82,7 +82,7 @@ export function reportNotices(
 
     if (!authorized(pending)) return "skipped";
     db.openForWrite?.();
-    return authorized(() => acknowledgeNotice(db, owner, publicationId) ? "acknowledged" : "skipped");
+    return authorized(() => acknowledgeNotice(db, owner, publicationId) ? "acknowledged" : "skipped", "immediate");
   }
 
   /** Register alongside publishReport. The host observes failures and drains

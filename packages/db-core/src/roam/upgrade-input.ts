@@ -646,7 +646,7 @@ function readHeaderFile(origin: OriginFiles, file: string, run?: string): Header
   }
 }
 
-function readHeader(origin: OriginFiles, directory: string, run: string): Header {
+export function readChildHeader(origin: OriginFiles, directory: string, run: string): Header {
   if (!isAbsolute(directory) || resolve(directory) !== directory || basename(directory) !== run ||
       basename(dirname(directory)) !== "subagent-sessions") hold(origin, "invalid transcript locator", run);
   const root = dirname(dirname(directory));
@@ -743,7 +743,7 @@ export function collectChildBindings(db: Db, origin: OriginFiles, options: { for
       }
     } else {
       if (run.origin_machine !== origin.machine || !validText(locator.directory)) hold(origin, "unknown transcript origin", run.id);
-      const header = readHeader(origin, locator.directory, run.id);
+      const header = readChildHeader(origin, locator.directory, run.id);
       const matchingStores = origin.stores.filter(entry => entry.cwd === header.cwd);
       if (matchingStores.length !== 1) hold(origin, "unknown or ambiguous effective child store", run.id);
       const childStore = matchingStores[0];

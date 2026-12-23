@@ -230,7 +230,7 @@ it("sends only the four packaged guidance texts and the bounded snapshot to the 
   db = openDb(join(root, "fixture.db"));
   db.exec(WORKTREE_SCHEMA);
   addRoamSchema(db, "worktree", "local");
-  const owner: Owner = { project: "worktree:example:main", sessionId: "parent", home: "native" };
+  const owner: Owner = { project: "worktree:example:main", sessionId: "parent" };
   db.prepare("UPDATE roam_meta SET store_key=?").run(owner.project);
   db.exec("INSERT INTO sessions(id, started_at, origin_machine) VALUES ('parent', 1, 'local')");
   installLedgerSchema(db);

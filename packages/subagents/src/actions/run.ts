@@ -251,6 +251,16 @@ export function makeRunHandler(overrides: RunDeps = {}): (args: any, ctx: any) =
     // Authorize and pin before routing can disclose a task to the classifier.
     // The returned binder still rechecks authority and revision at insertion.
     const binder = assigned && overrides.ledger ? overrides.ledger.forDispatch(ctx.db, ctx.sessionId) : overrides.bindLedger;
+    if (binder?.resolveWorkId) {
+      const canonical = new Map<string, number>();
+      for (const { ledger } of items) if (ledger) {
+        const id = binder.resolveWorkId(ctx.db, ctx.sessionId, ledger.id);
+        if (canonical.has(id) && canonical.get(id) !== ledger.expectedRevision) {
+          throw Error("Use one Ledger revision per workstream.");
+        }
+        canonical.set(id, ledger.expectedRevision);
+      }
+    }
     const planning = items.map((_, i) => (pipeline?.[i].skill ?? args.skill) === "writing-plans");
     let onUsage: ((entry: ModelUsage) => void) | undefined;
     if (ctx.workerPolicy?.kind === "on") {

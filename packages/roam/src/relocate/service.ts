@@ -1,3 +1,4 @@
+import { parseSyncTiming, type SyncTiming } from "../sync-timing";
 import { decodeBoxToHubLinkOperation, type LinkResult } from "@spider/intercom/roam-link";
 import { V0_INTERCOM_BYTES, V0_INTERCOM_MS } from "@spider/intercom/roam-v0";
 import type { LinkDispatchOperation } from "./intercom";
@@ -37,7 +38,7 @@ const MAX_REQUEST = 32 * 1024, MAX_REPLY = 1024 * 1024;
 const INTERCOM_PREFIX = Buffer.from('{"version":1,"kind":"intercom-link","request":');
 const CONTROL_TIMEOUT = 30 * 60_000;
 type SyncRequest = { machineId?: MachineId };
-export type V0SyncOutcome = Outcome<{ outcomes: readonly Outcome<ApplyReceipt>[] }>;
+export type V0SyncOutcome = Outcome<{ outcomes: readonly Outcome<ApplyReceipt>[] }> & { timing?: SyncTiming };
 export type V0PlacementControlServices = Omit<V0ControlServices, "relocate" | "setHome"> & {
   relocate(request: RelocateRequest): Promise<SettledRelocateOutcome>;
   setHome(request: SetHomeRequest): Promise<V0Result<SettledHome>>;
@@ -167,7 +168,11 @@ function parseSyncReply(result: unknown): V0SyncOutcome {
     const value = result.value;
     if (value === null && result.code !== 0 || object(value) && Object.keys(value).length === 1 && Array.isArray(value.outcomes) &&
         value.outcomes.every(row => isSyncOutcomeRecord(row) && (row.code === 0 ? isApplyReceipt(row.value) : row.value === null)) &&
-        result.code === syncCode(value.outcomes)) return result as unknown as V0SyncOutcome;
+        result.code === syncCode(value.outcomes)) {
+      const { timing, ...outcome } = result;
+      const safe = parseSyncTiming(timing);
+      return { ...outcome, ...(safe && { timing: safe }) } as V0SyncOutcome;
+    }
   }
   throw new Error("Invalid v0 sync reply");
 }
@@ -250,8 +255,9 @@ export async function serveV0Control(root: string, services: V0HubControlService
       const max = bytes.subarray(0, INTERCOM_PREFIX.length).equals(INTERCOM_PREFIX) ? V0_INTERCOM_BYTES : MAX_REQUEST;
       if (end < 0 && bytes.length < max) return;
       received = true; socket.pause();
-      const send = async (value: unknown) => {
-        const encoded = JSON.stringify(value) + "\n";
+      const send = async (value: unknown, withoutDiagnostics?: () => unknown) => {
+        let encoded = JSON.stringify(value) + "\n";
+        if (Buffer.byteLength(encoded) > MAX_REPLY && withoutDiagnostics) encoded = JSON.stringify(withoutDiagnostics()) + "\n";
         if (socket.destroyed) return;
         // Drain includes flushing the reply, even if it exceeds the socket's write buffer.
         await new Promise<void>(done => {
@@ -301,8 +307,13 @@ export async function serveV0Control(root: string, services: V0HubControlService
           await send({ version: 1, kind: request.kind, result });
           return;
         }
-        const result = request.kind === "sync" ? await services.sync(request.request)
-          : request.kind === "relocate" ? await services.relocate(request.request) : await services.setHome(request.request);
+        if (request.kind === "sync") {
+          const { timing, ...result } = await services.sync(request.request);
+          const reply = { version: 1, kind: request.kind, result };
+          await send(timing ? { ...reply, result: { ...result, timing } } : reply, timing ? () => reply : undefined);
+          return;
+        }
+        const result = request.kind === "relocate" ? await services.relocate(request.request) : await services.setHome(request.request);
         await send({ version: 1, kind: request.kind, result });
       })().catch(() => send({ version: 1, error: "home-unavailable" })).finally(() => requests.delete(task));
       requests.add(task);
@@ -323,7 +334,7 @@ export async function serveV0Control(root: string, services: V0HubControlService
   })(); } };
 }
 type ExistingRequest = Exclude<Request, { kind: typeof MOVE_PROGRESS_KIND | typeof MOVE_PRESENTATION_KIND | "intercom-link" | "intercom-link-generation" }>;
-export function requestV0Services(root: string): V0HubControlServices & V0SessionControlServices & { moveProgress(): Promise<readonly MoveProgress[]> } {
+export function requestV0Services(root: string, syncTimeoutMs: number = CONTROL_TIMEOUT): V0HubControlServices & V0SessionControlServices & { moveProgress(): Promise<readonly MoveProgress[]> } {
   async function call(request: ExistingRequest): Promise<unknown> {
     const submission = { attempted: false };
     try { return await callInner(request, submission); }
@@ -342,7 +353,7 @@ export function requestV0Services(root: string): V0HubControlServices & V0Sessio
       const finish = () => { finished = true; clearTimeout(deadline); };
       const fail = (error: unknown) => { if (!finished) { finish(); socket.destroy(); reject(error); } };
       const timeout = () => fail(new Error("V0 control timed out"));
-      const deadline = request.kind === "sync" ? setTimeout(timeout, CONTROL_TIMEOUT) : undefined;
+      const deadline = request.kind === "sync" ? setTimeout(timeout, syncTimeoutMs) : undefined;
       if (request.kind !== "sync") socket.setTimeout(CONTROL_TIMEOUT, timeout);
       socket.once("error", fail); socket.once("connect", () => {
         submission.attempted = true;

@@ -4,6 +4,7 @@ import {
   cancelSnapshot,
   leaseSnapshot,
   assertSnapshotCurrent,
+  stageLedgerDigest,
   submitDraft,
   type Snapshot,
   type SnapshotPorts,
@@ -77,7 +78,7 @@ function prose(raw: string, reviewCount?: number): string {
 async function draftSections(run: ReporterRun, snapshot: Snapshot, guides: string, halt: AbortController,
   signal: AbortSignal): Promise<void> {
   const { db, owner, model, writingInstructions } = run;
-  if (snapshot.requiredWorkCount + 1 > Math.min(run.maxTurns, 64)) throw Error("Report exceeds call budget");
+  if (snapshot.requiredWorkCount + 1 > Math.min(run.maxTurns, 64)) return stageLedgerDigest(snapshot);
   const inputs = collectInputs(snapshot, () => signal.throwIfAborted());
   const entries = new Array<string>(inputs.length);
   const check = db.transaction(() => assertSnapshotCurrent(db, owner, snapshot));
@@ -153,6 +154,7 @@ export async function runReporter(run: ReporterRun): Promise<ReporterResult> {
     const guides = instructions(run.skills);
     snapshot = leaseSnapshot(db, owner, request, runId, {
       isCurrentRun: (...args) => !signal.aborted && ports.isCurrentRun(...args),
+      isCurrentActivation: target => ports.isCurrentActivation?.(target) ?? ports.isCurrentRun(target, request, runId),
       unresolved: (...args) => ports.unresolved(...args),
       previous: (...args) => ports.previous(...args),
       previousRow: (...args) => ports.previousRow(...args),
@@ -163,7 +165,7 @@ export async function runReporter(run: ReporterRun): Promise<ReporterResult> {
   } catch {
     halt.abort();
     if (snapshot) {
-      try { cancelSnapshot(snapshot); } catch { /* A frozen or moved home cannot clean up locally. */ }
+      try { cancelSnapshot(snapshot); } catch { /* A retired activation cannot clean up locally. */ }
     }
     return { status: "incomplete" };
   }

@@ -34,7 +34,7 @@ async function cron(manager:ManagerCommandPorts):Promise<string[]>{
   return text.split(/\r?\n/).filter(line=>line.trim() && !line.trimStart().startsWith('#')).map(hash);
 }
 
-type PaneDefinition={address:string;session:string;createdAt:number;pid:number;birth:string;keep:boolean;resume:unknown};
+type PaneDefinition={address:string;session:string;createdAt:number;pid:number;birth:string;keep:boolean};
 type TriggerInputs={units:{id:string;sha:string}[];shells:{id:string;sha:string}[];cron:string[];panes:PaneDefinition[]};
 /** Derive every channel from the same immutable observations in draft and snapshot. */
 export function restarterInventory(owner:number,input:TriggerInputs):RestarterPolicy {
@@ -50,15 +50,14 @@ export function restarterInventory(owner:number,input:TriggerInputs):RestarterPo
     else if(id.includes('watchdog'))add('watchdog',id,sha);
     else if(id.includes('router'))add('router',id,sha);
     else if(id.endsWith('.service'))add('target',id,sha);
-    else add('side',id,sha);
+    else add('side',id,sha,'leave');
   }
   for(const {id,sha} of input.shells)add('shell',id,sha);
   for(const [index,sha] of input.cron.entries())add('cron',`cron-${index}`,sha);
-  for(const {address,session,createdAt,pid,birth,keep,resume} of input.panes){
+  for(const {address,session,createdAt,pid,birth,keep} of input.panes){
     const holder={address,session,createdAt,pid,birth};
     add('keep',address,digest(holder));
     if(keep)add('recovery',address,digest({holder,keep}));
-    if(resume!==null)add('resume',address,digest({holder,resume}));
   }
   for(const pins of Object.values(channels))pins.sort((a,b)=>a.id<b.id?-1:a.id>b.id?1:0);
   return {channels};
@@ -84,8 +83,7 @@ export async function observeRestarterPolicy(site:Site,manager:ManagerCommandPor
     const row=live.find(t=>t.address===address),saved=registry.terminals[registryId(address)];
     check(row?.live && row.holder && row.pid===pid && row.createdAt===createdAt && saved?.address===address &&
       saved.pid===pid && saved.created_ms===createdAt && saved.keep===row.keep);
-    const entries=Object.entries(saved).filter(([key,value])=>/resume/i.test(key) && value!=null);
-    return {address,session,createdAt,pid,birth,keep:row.keep,resume:entries.length?Object.fromEntries(entries):null};
+    return {address,session,createdAt,pid,birth,keep:row.keep};
   });
   const input=await observeStaticTriggers(site,manager,inventory);
   check(await proveCoreDirectory(route,probe)===dir);

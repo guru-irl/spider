@@ -481,6 +481,7 @@
       "packages/roam/src/__tests__/deploy-ledger-writers.test.ts",
       "packages/roam/src/__tests__/deploy-legacy-broker.test.ts",
       "packages/roam/src/__tests__/deploy-mac-driver.test.ts",
+      "packages/roam/src/__tests__/deploy-min.test.ts",
       "packages/roam/src/__tests__/deploy-owner.test.ts",
       "packages/roam/src/__tests__/deploy-policy-draft.test.ts",
       "packages/roam/src/__tests__/deploy-preflight.test.ts",

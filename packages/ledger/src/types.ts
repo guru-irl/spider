@@ -2,7 +2,6 @@
 export interface Owner {
   project: string;
   sessionId: string;
-  home: "native" | { machineId: string; generation: number };
 }
 
 export interface Reference {

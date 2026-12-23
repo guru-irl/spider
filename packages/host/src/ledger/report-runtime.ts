@@ -4,10 +4,14 @@ import { createReportFlow, type ReportHost } from "./report-flow";
 import { createReportModelProvider, type ReportModelProviderOptions } from "./report-model";
 import { makeStatusAction } from "./status-action";
 import type { ReportPreferenceStore } from "./report-preferences";
+import type { StatusFile } from "../reports";
+import { statusFile } from "./status-file";
 
 export interface ReportRuntimeOptions extends ReportModelProviderOptions,
   Pick<ReportHost, "signal" | "historyDbPath" | "maxTurns" | "timeoutMs" | "warnInstructionsOmitted"> {
   preferences?: ReportPreferenceStore;
+  share?(file: StatusFile): Promise<void>;
+  warnShareFailed?(): void;
 }
 
 export interface ReportRuntime {
@@ -43,6 +47,16 @@ export function createReportRuntime(
     if (next?.db === grant.db && next.owner === grant.owner) return next;
     revoke();
   };
+  async function share(version: number) {
+    if (!options.share) return;
+    try {
+      const active = live();
+      if (active) await options.share(statusFile(active, version));
+    } catch {
+      // A file delivery failure never rolls back the publication or its notice.
+      if (!lifetime.signal.aborted) options.warnShareFailed?.();
+    }
+  }
   let omissionPending = false;
   const flow = createReportFlow({
     ...grant,
@@ -51,7 +65,10 @@ export function createReportRuntime(
       catch (error) { revoke(); throw error; }
     },
   }, {
-    ...createReportModelProvider(options), track, signal: lifetime.signal,
+    ...createReportModelProvider(options), signal: lifetime.signal,
+    track(job) {
+      track(job.then(result => result.status === "published" ? share(result.publication.version) : undefined));
+    },
     writingInstructions: () => options.preferences?.read().instructions ?? "",
     warnInstructionsOmitted() {
       omissionPending = true;
@@ -81,6 +98,7 @@ export function createReportRuntime(
   return {
     status(args, ctx) {
       const reply = status(args, ctx);
+      if (reply.details.currentVersion) track(share(reply.details.currentVersion));
       if (!omissionPending || args.op !== "view" || reply.isError) return reply;
       omissionPending = false;
       return { ...reply, text: `Part of a recent draft had no room for your writing instructions.\n${reply.text}` };

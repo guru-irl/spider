@@ -126,8 +126,8 @@ export function assignStoreKey(db: Db, key: StoreKey): void {
     if (meta.store_key === key) return;
     if (meta.store_key !== null) throw new Error("Roaming store key cannot change");
     if (key.startsWith("worktree:")) {
-      const native = nativeSeedProject(db), projects = ledgerProjects(db);
-      if (native && projects.some(project => project !== native)) throw new Error("Native project identity changed");
+      nativeSeedProject(db);
+      const projects = ledgerProjects(db);
       if (projects.length > 1) throw new Error("Cannot enroll multiple Ledger projects in one worktree");
       if (projects.length && projects[0] !== key) {
         if (!isAbsolute(projects[0]) || meta.capture_enabled || db.prepare("SELECT 1 FROM roam_changes LIMIT 1").get() ||

@@ -73,6 +73,7 @@ export function createReportFlow(grant: LedgerGrant, host: ReportHost): ReportFl
         previous, previousRow, unresolved,
         isCurrentRun: (target, group, run) => active === controller && !signal.aborted && group === request &&
           run === runId && isDeepStrictEqual(target, owner) && checkParent() && performance.now() < deadline,
+        isCurrentActivation: target => isDeepStrictEqual(target, owner) && checkParent(),
       };
       if (direct) {
         snapshot = leaseSnapshot(db, owner, request, runId, ports);
@@ -132,7 +133,7 @@ export function createReportFlow(grant: LedgerGrant, host: ReportHost): ReportFl
         }));
       });
       return true;
-    })();
+    }, "immediate")();
   }
 
   return { request, reconcile: notices.reconcile };

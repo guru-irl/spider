@@ -7,13 +7,43 @@ import { openDecisionStore } from "../decisions/store";
 import { parsePullRequest } from "../decisions/pull-requests";
 import { emitStatus, RunStore } from "@spider/subagents";
 import type { SessionId } from "../../../herdr/src/contracts.js";
-import { commitChange, readWork } from "@spider/ledger";
+import { commitChange, fitReply, readWork, searchLedger } from "@spider/ledger";
 import { readNotifications } from "../notifications/store";
 import { getAction, type SpiderArgs } from "../dispatch";
 import { createLedgerAssignments } from "../ledger/assignments";
 import { readLedgerScreen } from "../ledger/screen-read";
 import { registerStructuredTools, type AdapterTool } from "../structured-results";
 import { fixture, sessionId, add, machine } from "./ledger-parent-fixture";
+
+it("reports the store when a conversion is unfinished and accepts work after recovery", async () => {
+  const f = fixture();
+  const proof = f.db.prepare("SELECT proof FROM roam_ledger_upgrade WHERE k=?").pluck().get('["store"]');
+  f.db.prepare("UPDATE roam_ledger_upgrade SET proof=? WHERE k=?").run('{"kind":"native"}', '["store"]');
+  await f.start();
+  await expect(f.execute(add)).rejects.toThrow(`Ledger conversion unfinished in ${f.db.raw.name}`);
+  expect(f.db.prepare("SELECT count(*) FROM ledger_work").pluck().get()).toBe(0);
+  f.db.prepare("UPDATE roam_ledger_upgrade SET proof=? WHERE k=?").run(proof, '["store"]');
+  await f.beforeTurn();
+  expect((await f.execute(add)).details.rows).toHaveLength(1);
+});
+
+it.each([false, true])("explains empty Ledger lists without adding rows (fresh parent=%s)", async fresh => {
+  const f = fixture(15, false, false, fresh);
+  await f.start();
+  const reply = await f.execute({ action: "ledger", op: "list", state: "all" });
+  expect(reply.isError).not.toBe(true);
+  expect(reply.details).toEqual({ rows: [] });
+  expect(reply.content).toEqual([{ type: "text", text: "No results for this selection." }]);
+});
+
+it("returns a readable empty Ledger search page", () => {
+  const f = fixture();
+  const reader = { kind: "parent", owner: f.owner, indexRevision: 1 } as const;
+  const reply = fitReply(searchLedger(f.db, reader, { query: "missing", kind: "ledger" }), 128);
+  expect(reply.isError).not.toBe(true);
+  expect(reply.details).toEqual({ rows: [] });
+  expect(reply.content).toEqual([{ type: "text", text: "No results for this selection." }]);
+});
 
 it("registers a new parent on its first add and closes the worktree on shutdown", async () => {
   const f = fixture(15, false, false, true);
@@ -252,11 +282,12 @@ it("aborts a running refresh before closing the borrowed store and denies stale 
   expect(model.signals).toHaveLength(1);
   const lease = () => f.db.prepare("SELECT lease_id FROM ledger_pending").pluck().all();
   expect(lease()).toEqual([expect.any(String)]);
+  const originalLease = lease();
   const open: boolean[] = [];
   model.signals[0].addEventListener("abort", () => open.push(f.opened[0].raw.open));
   await f.stop();
   expect(open).toEqual([true]);
-  expect(lease()).toEqual([null]); // Cancellation cleaned up before the handle closed.
+  expect(lease()).toEqual(originalLease); // A later run can replace this lease.
   expect(f.opened[0].raw.open).toBe(false);
   model.release();
   await nextTurn();
@@ -291,17 +322,18 @@ it("keeps PRs and decisions separate and refuses the old status writer even with
   expect(store.list()[0].recommended).toBeUndefined();
 });
 
-it("rebinds reporting after a temporary loss of the authorized catalog", async () => {
+it("rebinds reporting on a new activation, not an unrelated catalog change", async () => {
   const f = fixture();
   await f.start();
   await f.execute(add);
   const model = reporter(f);
   expect(await f.execute(refresh, "first")).toMatchObject({ details: { requested: true } });
   f.globalDb.exec("UPDATE roam_meta SET importing=1");
-  expect(await f.execute(view)).toMatchObject({ isError: true });
-  expect(model.signals[0].aborted).toBe(true);
+  expect(await f.execute(view)).toMatchObject({ isError: false });
+  expect(model.signals[0].aborted).toBe(false);
   f.globalDb.exec("UPDATE roam_meta SET importing=0");
-  await f.beforeTurn();
+  await f.start();
+  expect(model.signals[0].aborted).toBe(true);
   expect(await f.execute(refresh, "second")).toMatchObject({ details: { requested: true } });
   expect(model.signals).toHaveLength(2);
   expect(model.requestedIds).toEqual(["gpt-6-luna", "gpt-6-luna"]);
@@ -441,7 +473,7 @@ it("pages a long retained report without exposing other sessions or requesting a
   f.text(esc, esc);
 });
 
-it("checks readiness inside each screen snapshot before returning a held replica as empty", () => {
+it("reads selected sessions inside screen snapshots without proof readiness", () => {
   const f = fixture();
   const home = installHome(f.db, f.globalDb, f.ctx.cwd);
   home.release();
@@ -458,7 +490,7 @@ it("checks readiness inside each screen snapshot before returning a held replica
     }
     selection.reader.sessionId = "sibling";
     for (const db of [f.db, readonly]) {
-      expect(() => readLedgerScreen({ ...selection, db }, { kind: "active" })).toThrow(/Ledger migration required/i);
+      expect(readLedgerScreen({ ...selection, db }, { kind: "active" })).toMatchObject({ rows: [] });
     }
     home.verifySibling();
     for (const db of [f.db, readonly]) {
@@ -467,26 +499,19 @@ it("checks readiness inside each screen snapshot before returning a held replica
   } finally { readonly.close(); }
 });
 
-it("warns once for a held replica, answers the command, and clears on rebind", async () => {
+it("opens an admitted session without a Ledger proof hold or notification", async () => {
   const f = fixture(15, false, true);
   const notices: string[] = [];
   f.ctx.ui.notify = message => { notices.push(message); };
   const home = installHome(f.db, f.globalDb, f.ctx.cwd, true);
   f.gate.home = home.admission;
   await f.start();
-  await f.beforeTurn();
-  expect(notices).toHaveLength(1);
-  expect(notices[0]).toMatch(/Ledger.*zero.*spider roam doctor/i);
-  expect(notices[0]).not.toMatch(/private todo|\/private\/path/);
-  await f.commands.get("ledger")!.handler("", f.ctx);
-  expect(notices).toHaveLength(2);
-  expect(notices[1]).toMatch(/zero.*spider roam doctor/i);
-  home.release();
-  await f.beforeTurn();
+  const created = await f.execute(add, "without-proof");
+  expect(created.isError).not.toBe(true);
+  expect((await f.execute({ action: "ledger", op: "list" })).details.rows.map(row => row.text)).toContain("Ship");
   void f.commands.get("ledger")!.handler("", f.ctx);
   expect(f.text()).toContain("Parent");
-  expect(f.text()).not.toContain("zero item receipt");
-  expect(notices).toHaveLength(2);
+  expect(notices).toEqual([]);
   f.text("\u001b");
 });
 

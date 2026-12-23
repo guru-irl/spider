@@ -472,7 +472,7 @@ it("registers an existing unlisted worktree before a startup failure receipt", (
 it("registers an existing unlisted worktree before recovering a status notice", async () => {
   vi.stubEnv("PI_SUBAGENT_CHILD", "0");
   const cwd = root(), file = join(cwd, ".spider", "project.db"), sessionId = "notice-parent";
-  const db = openDbAt(file, "worktree"), owner: Owner = { project: cwd, sessionId, home: "native" };
+  const db = openDbAt(file, "worktree"), owner: Owner = { project: cwd, sessionId };
   db.prepare("INSERT INTO sessions(id,started_at,origin_machine) SELECT ?,1,machine_id FROM roam_meta WHERE id=1").run(sessionId);
   const group = requestReport(db, owner, { eventId: "fixture", ready: true });
   const snapshot = leaseSnapshot(db, owner, group, "reporter", { previous, previousRow, unresolved, isCurrentRun: () => true });

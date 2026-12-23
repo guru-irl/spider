@@ -8,7 +8,7 @@ import { commitPreparedAdd, prepareAdd, type ReviewOptions } from "../reviewed-a
 import { commitChange, readWork } from "../store";
 import type { Add, Owner } from "../types";
 
-const owner: Owner = { project: "worktree:example:main", sessionId: "parent", home: "native" };
+const owner: Owner = { project: "worktree:example:main", sessionId: "parent" };
 const other = { ...owner, sessionId: "other" };
 const input: Add = { op: "add", operationId: "create", goal: "Verify café rollout", doneWhen: "Both sites pass", next: "Check logs" };
 const link = { kind: "check", destination: "https://example.org/1", label: "First site" };
@@ -103,7 +103,7 @@ it("rejects invalid requests and non-parents before review, even for an exact go
   commitChange(db, owner, input);
   const reviewer = vi.fn(approve);
   await expect(add(db, { ...input, operationId: "bad", next: " " }, { reviewer })).rejects.toThrow(/first action/);
-  await expect(prepareAdd(db, { ...owner, sessionId: "worker" }, input, { reviewer })).rejects.toThrow(/home/i);
+  await expect(prepareAdd(db, { ...owner, sessionId: "worker" }, input, { reviewer })).rejects.toThrow(/owner/i);
   const { pending } = db.transaction(() => ({ pending: prepareAdd(db, owner, similar, { reviewer }) }))();
   await expect(pending).rejects.toThrow(/transaction/i);
   expect(reviewer).not.toHaveBeenCalled();
@@ -130,16 +130,16 @@ it("pins authority and nested command facts to preparation and joins the outer t
   expect(await add(db, original)).toEqual(receipt);
 });
 
-it("rejects loss of home while the reviewer is pending even on provider failure", async () => {
-  const { db, open } = fixture();
-  const peer = open();
+it("rejects a retired activation while the reviewer is pending even on provider failure", async () => {
+  const { db } = fixture();
   let inTransaction: boolean | undefined;
-  const pending = add(db, input, { reviewer: async () => {
+  let active = true;
+  const pending = add(db, input, { assertCanWrite() { if (!active) throw Error("retired activation"); }, reviewer: async () => {
     inTransaction = db.raw.inTransaction;
-    peer.exec("INSERT INTO roam_sessions(session_id, epoch, state) VALUES ('parent', 2, 'active')");
+    active = false;
     throw new Error("Unavailable");
   } });
-  await expect(pending).rejects.toThrow(/home/i);
+  await expect(pending).rejects.toThrow(/retired activation/);
   expect(inTransaction).toBe(false);
   expect(db.prepare("SELECT count(*) FROM ledger_work").pluck().get()).toBe(0);
 });

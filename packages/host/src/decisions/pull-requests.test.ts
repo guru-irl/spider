@@ -90,7 +90,7 @@ it("shows current PRs separately from published and earlier reports without fetc
   installLedgerSchema(db);
   installLedgerPublicationSchema(db);
   db.prepare("INSERT INTO sessions(id, started_at, origin_machine) SELECT ?, 1, machine_id FROM roam_meta").run("session");
-  const owner = { project: project.projectKey, sessionId: "session", home: "native" } as const;
+  const owner = { project: project.projectKey, sessionId: "session" } as const;
   db.prepare("INSERT INTO ledger_owners(project, session_id, revision, next_number) VALUES (?, ?, 1, 1)").run(owner.project, owner.sessionId);
   db.prepare("INSERT INTO ledger_publications VALUES (?, ?, ?, 1, ?, 1, ?, ?, 0, 0, NULL)")
     .run("publication", owner.project, owner.sessionId, "group", "2026-01-02T00:00:00.000Z", "Ledger release");
@@ -119,8 +119,7 @@ it("shows current PRs separately from published and earlier reports without fetc
     fetches++;
     return { kind: "unavailable" };
   });
-  const authority = createLedgerAuthority(() => ({ kind: "parent", ctx, db, globalDb,
-    admission: { kind: "ordinary", home: null, blockers: [] } }));
+  const authority = createLedgerAuthority(() => ({ kind: "parent", ctx, db, project }));
   expect(authority()).toMatchObject({ owner });
   const human = registerHumanLedger({ registerCommand() {} }, authority, () => session, "nerd");
   const abort = new AbortController();

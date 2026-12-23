@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import nodeCrypto, { randomUUID } from "node:crypto";
 import nodeFs, { chmodSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { join, sep } from "node:path";
@@ -257,6 +257,7 @@ it("repairs consumed memory changes and republishes them without restamping newe
 
   expect((await f.sync.sync(BOX)).filter(row => row.code !== 0)).toEqual([]);
   hideMemoryReplay(f, BOX2);
+  const bulkCutoffBytes = f.config.limits.bulkCutoffBytes;
   f.config.limits.bulkCutoffBytes = 1;
   const first = f.calls.length;
   expect((await f.sync.sync(BOX2)).filter(row => row.code !== 0)).toEqual([
@@ -269,6 +270,9 @@ it("repairs consumed memory changes and republishes them without restamping newe
   expect((await f.sync.sync(BOX2)).filter(row => row.code !== 0)).toEqual([]);
   const imported = f.calls.slice(first).find(({ operation }) => operation.kind === "import")!.operation;
   expect(imported.args.bulk).toMatchObject({ rawBytes: expect.any(Number) });
+  // Only the compatibility check needs forced bulk. Concurrent bulk pulls may
+  // legitimately report a busy lock stripe, even for different artifacts.
+  f.config.limits.bulkCutoffBytes = bulkCutoffBytes;
   const read = "SELECT uuid,status,content FROM global_memory ORDER BY uuid";
   expect(hub.prepare(read).all()).toEqual([
     { uuid: "accepted", status: "active", content: "Accepted on the box" },
@@ -279,7 +283,42 @@ it("repairs consumed memory changes and republishes them without restamping newe
   for (const remote of [box, other]) expect(remote.global.db.prepare(read).all()).toEqual(hub.prepare(read).all());
   // A further sync has nothing to apply at any of the three stores.
   const heads = [f.stores, box.stores, other.stores].map(stores => stores.head("global"));
-  expect((await f.sync.sync()).filter(row => row.code !== 0)).toEqual([]);
+  // Make both peers' new batch IDs collide on the bulk-lock stripe. This
+  // catches accidentally leaving the forced cutoff enabled for this sync.
+  let counter = 0;
+  const uuid = vi.spyOn(nodeCrypto, "randomUUID").mockImplementation(() => {
+    for (;;) {
+      const id = `00000000-0000-4000-8000-${(counter++).toString(16).padStart(12, "0")}` as ReturnType<typeof randomUUID>;
+      if (staging.hash(Buffer.from(id)).startsWith("00")) return id;
+    }
+  });
+  syncBuiltinESMExports();
+  onTestFinished(() => { uuid.mockRestore(); syncBuiltinESMExports(); });
+  // Hold the first read until the other pull reads or encounters a busy stripe.
+  let unblock!: () => void;
+  const held = new Promise<void>(resolve => { unblock = resolve; });
+  onTestFinished(() => unblock());
+  const acquire = staging.acquireBulkArtifactLease;
+  vi.spyOn(staging, "acquireBulkArtifactLease").mockImplementation((root, id) => {
+    const release = acquire(root, id);
+    if (root === f.root && !release) unblock();
+    return release;
+  });
+  const readChunk = f.transport.read.bind(f.transport);
+  let firstReader: string | undefined, bothReaders = false;
+  f.transport.read = async (peer, file, options) => {
+    if (!firstReader) { firstReader = peer.machineId; await held; }
+    else if (peer.machineId !== firstReader) { bothReaders = true; unblock(); }
+    return readChunk(peer, file, options);
+  };
+  const finalCalls = f.calls.length;
+  const finalRows = await f.sync.sync();
+  const exports = f.calls.slice(finalCalls).filter(({ operation }) => operation.kind === "export" && operation.args.storeKey === "global");
+  const ids = [BOX, BOX2].map(machine => exports.find(call => call.machine === machine)!.operation.id);
+  expect(new Set(ids).size).toBe(2);
+  expect(ids.every(id => staging.hash(Buffer.from(id)).startsWith("00"))).toBe(true);
+  expect(finalRows.filter(row => row.code !== 0)).toEqual([]);
+  expect(bothReaders).toBe(true);
   expect([f.stores, box.stores, other.stores].map(stores => stores.head("global"))).toEqual(heads);
 });
 

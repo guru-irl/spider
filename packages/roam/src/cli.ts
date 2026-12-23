@@ -77,7 +77,8 @@ const HELP = `Usage: spider <command>
   spider roam deploy --approve <tarball> [--decision D<number> | --controller <session-uuid> --archive-code <first-12-sha256-hex>]
     [--migration ledger-v15 --mode trial|apply --scope <absolute path> <migration scope flags>]
   spider roam deploy --approve-plan <uuid> [--plan-sha256 <digest>] (use the saved CLI)
-  spider roam deploy --release <tarball> [--migration ledger-v15 [--trial] <migration scope flags>]
+  spider roam deploy --release <tarball> [--trial]
+  spider roam deploy --release <tarball> --migration ledger-v15 [--trial] <migration scope flags>
   spider roam deploy --status <uuid> | --resume <uuid>
     Migration scope flags: --scope-sha256 <digest> --context-sha256 <digest>
       --environment isolated|live --window-start <epoch-ms> --window-end <epoch-ms>
@@ -240,6 +241,14 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { l
   if (argv[0] === "roam" && argv[1] === "deploy-policy") return (await import("./deploy-policy-draft")).runPolicyDraft(root,argv.slice(2),io);
   if (argv[0] === "roam" && argv[1] === "deploy-job") return (await import("./deploy-job")).runDeployJobEntry(argv.slice(2), io, options?.stdin);
   if (argv[0] === "roam" && argv[1] === "deploy") {
+    if (argv[2] === "--release" && argv[3] && !argv[3].startsWith("-") &&
+        (argv.length === 4 || argv.length === 5 && argv[4] === "--trial")) {
+      try {
+        const { launchMinimal } = await import("./deploy-min-owner");
+        io.out(`Submitted deploy. Log: ${launchMinimal(root, argv[3], argv.length === 5)}\n`);
+        return 0;
+      } catch (error) { io.err(`Cannot launch deploy: ${error}\n`); return 1; }
+    }
     const {installedOwner}=await import('./deploy-hub-install');
     return (await import('./deploy-cli')).runDeploy(root,argv.slice(2),io,installedOwner(root));
   }

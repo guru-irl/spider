@@ -8,7 +8,7 @@ import { commitChange, commitReviewedAdd, readWork } from "../store";
 import { applyTransition } from "../transitions";
 import type { Add, Owner, Transition } from "../types";
 
-const owner: Owner = { project: "worktree:example:main", sessionId: "parent", home: "native" };
+const owner: Owner = { project: "worktree:example:main", sessionId: "parent" };
 const add: Add = { op: "add", operationId: "create", goal: "Ship changes", doneWhen: "Both agents verified", next: "Verify both agents" };
 const link = { kind: "check", destination: "https://example.org/checks/7", label: "Canary", state: "passed" };
 const delivery = { op: "deliver", outcome: "Both agents verified", verification: link } as const;
@@ -112,7 +112,7 @@ it("preserves the trail, dependencies and replacement references without importi
   expect(() => db.exec("UPDATE ledger_events SET reason='changed'")).toThrow();
 });
 
-it("checks current home before replay and exact input before stale revision", () => {
+it("checks ownership and exact input before replaying a stale revision", () => {
   const db = fixture();
   const { id } = commitChange(db, owner, add);
   const record = { op: "record", operationId: "progress", id, expectedRevision: 1, checkpoint: "Started", references: [link] } as const;
@@ -128,16 +128,7 @@ it("checks current home before replay and exact input before stale revision", ()
   }
   db.exec(`UPDATE roam_meta SET capture_enabled=1;
     INSERT INTO roam_sessions(session_id, epoch, state) VALUES ('parent', 2, 'active')`);
-  const home = { machineId: "local", generation: 2 };
-  for (const stale of [owner.home, { ...home, generation: 1 }, { ...home, machineId: "remote" }]) {
-    expect(() => commitChange(db, { ...owner, home: stale }, record)).toThrow(/home/i);
-  }
-  expect(commitChange(db, { ...owner, home }, record)).toEqual(firstReceipt);
-  db.exec("UPDATE roam_meta SET importing=1");
-  expect(() => commitChange(db, { ...owner, home }, record)).toThrow();
-  db.exec("UPDATE roam_meta SET importing=0; UPDATE roam_sessions SET state='frozen'");
-  expect(() => commitChange(db, { ...owner, home }, record)).toThrow(/home/i);
-  expect(() => commitChange(db, { ...owner, home }, { ...record, expectedRevision: 2, operationId: "later" })).toThrow();
+  expect(commitChange(db, owner, record)).toEqual(firstReceipt);
   expect(db.prepare("SELECT revision FROM ledger_owners").all()).toEqual([{ revision: 2 }]);
 });
 
@@ -213,13 +204,13 @@ it("refreshes a pending draft after a small change but does not create a new gro
     .toEqual([{ ...group, first_revision: 1, requested_revision: 2, lease_id: null }]);
 });
 
-it("holds a native session to its authorized project before store registration", () => {
+it("keeps an existing owner in one project regardless of origin", () => {
   const db = fixture();
   db.exec("UPDATE roam_meta SET store_key=NULL");
-  commitChange(db, owner, add);
-  expect(() => commitChange(db, { ...owner, project: "other" }, add)).toThrow(/home/i);
+  const receipt = commitChange(db, owner, add);
+  expect(() => commitChange(db, { ...owner, project: "other" }, add)).toThrow(/owner/i);
   db.exec("UPDATE sessions SET origin_machine='remote' WHERE id='parent'");
-  expect(() => commitChange(db, owner, add)).toThrow(/home/i);
+  expect(commitChange(db, owner, add)).toEqual(receipt);
 });
 
 it("keeps the step result and scope reason searchable after a later checkpoint", () => {

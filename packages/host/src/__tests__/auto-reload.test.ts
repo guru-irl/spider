@@ -129,7 +129,7 @@ function ledgerHostForCommand(sessionId: string) {
   const db = open(project.dbPath);
   installLedgerDb(db, machine);
   db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES (?,1,?)").run(sessionId, machine);
-  const owner = { project: project.projectKey, sessionId, home: "native" } as const;
+  const owner = { project: project.projectKey, sessionId } as const;
   const gate: admissionModule.Admission = { kind: "ordinary", home: null, blockers: [] };
   const admission = vi.spyOn(admissionModule, "registerAdmission").mockImplementation((pi, ports) => {
     pi.on("session_start", (_, ctx) => ports.setContext?.(ctx));

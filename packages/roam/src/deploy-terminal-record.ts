@@ -38,7 +38,7 @@ function reservedKeys(argv:string[],env:Values):void {
 function values(v:unknown):v is Values {
   return !!v && typeof v==='object' && !Array.isArray(v) && Object.entries(v).every(([k,x])=>k && !k.includes('\0') && typeof x==='string' && !x.includes('\0'));
 }
-function definition(raw:unknown):TerminalDefinition {
+export function definition(raw:unknown):TerminalDefinition {
   const t=raw as TerminalDefinition & {state:string;line?:unknown};
   check(t && t.state==='live' && typeof t.keep==='boolean' && t.line==null && Array.isArray(t.argv) && t.argv.length>0 && t.argv.length<=1024 &&
     t.argv.every(arg=>typeof arg==='string' && !arg.includes('\0')) && typeof t.cwd==='string' && isAbsolute(t.cwd) && values(t.labels));

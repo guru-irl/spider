@@ -148,7 +148,7 @@ export function siteTriggers(record:RetainedSite,manager:ManagerCommandPorts):Tr
     const baseline=panes.map(({original,session,enabled,finished})=>{
       const keep=policy.channels.recovery.some(pin=>pin.id===original.address);
       if(!paused)check(!finished && keep===enabled);
-      return {...original,session,keep,resume:null};
+      return {...original,session,keep};
     });
     for(const pin of policy.channels.timer){
       check(units.some(unit=>unit.id===pin.id && unit.sha===pin.definitionSha256),`timer-drift:${pin.id}`);

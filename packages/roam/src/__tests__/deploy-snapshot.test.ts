@@ -569,7 +569,7 @@ test('apply accepts only the completed trial owner for keep and recovery',ctx=>{
     kind:'resident',launcher:'herdr-pane',uid:501,createdAt:15,boot:'boot',core:'local',terminal:'old',cwd:'/repo',file:'/file',provider:'test',model:'small',thinking:'low'};
   const owner={...saved,home:{...saved.home,owner:{pid:32,birth:'after'}},terminal:'new',createdAt:23};
   const observed=(row:typeof saved)=>draftObservation.restarterInventory(501,{units:[],shells:[],cron:[],panes:[{
-    address:row.terminal,session:piSessionId(1),createdAt:row.createdAt,...row.home.owner!,keep:true,resume:null}]});
+    address:row.terminal,session:piSessionId(1),createdAt:row.createdAt,...row.home.owner!,keep:true}]});
   const config=parseDeployPolicy(Buffer.from(canonicalJson(reserves))).machines[hub];
   config.restarters=observed(saved);
   const bound={run,core:'local'},facts={...expected,restarters:observed(owner),sessions:[owner]};

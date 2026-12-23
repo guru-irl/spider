@@ -6,7 +6,7 @@ import { createHostIntercomLink, readHostIntercomLabels } from "./roam/intercom-
 import { fileURLToPath } from "node:url";
 import { registerIntercomOnce, intercomConflict, type IntercomBrokerPort } from "@spider/intercom";
 import { localMachineLabel, withIntercomCards } from "./intercom-cards.js";
-import { createReportOutbox, executeReportPost, type ReportAdapters } from "./reports.js";
+import { createReportOutbox, executeReportPost, postStatusFile, type ReportAdapters } from "./reports.js";
 import { homedir } from "node:os";
 import { registerIntercomSessionNames } from "./intercom-session-names.js";
 import { readOrganismTranscript, registerHistoryDiagnostics, sessionHistory } from "./session-history.js";
@@ -1336,7 +1336,11 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
   const accounting = new UsageAccounting();
   const ledger = process.env.PI_SUBAGENT_CHILD === "1" ? undefined
     : createParentLedger(() => activationContext, admission,
-      { ...ports.ledger, usage: id => accounting.factory(id), appendEntry: (type, data) => pi.appendEntry?.(type, data) },
+      { ...ports.ledger, usage: id => accounting.factory(id), appendEntry: (type, data) => pi.appendEntry?.(type, data),
+        share: ports.ledger?.share ?? (async file => {
+          const remote = process.platform !== "darwin" || machineRole() === "box";
+          await postStatusFile(file, reportDestination(file.sessionId, remote), ports.reports ?? createReportOutbox(homedir()));
+        }) },
       (): void => human.reconcile());
   admissionPorts.lock = async (sessionId, file) => {
     try { return await lockAdmission(sessionId, file); }
@@ -1436,10 +1440,17 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
       },
     } : undefined;
     if (!v0Configured) registerRoamIntercom(pi as unknown as ExtensionAPI, createHostIntercomPorts(admission));
-    const broker: IntercomBrokerPort = connect => withMaintenanceLock(paths.globalRoot, async () => {
-      if (!hostWorkAllowed(admission)) throw Error('maintenance-paused');
-      await (ports.intercomBroker ?? (start => start()))(connect);
-    });
+    const broker: IntercomBrokerPort = async connect => {
+      const root = paths.globalRoot;
+      const allowed = () => paths.globalRoot === root && !admission.sessionEnded?.() && hostWorkAllowed(admission, root);
+      if (!allowed()) throw Error('maintenance-paused');
+      // Broker readiness uses its own spawn lock and does not register a Pi.
+      // Only registration must hold the maintenance lock through the broker ack.
+      await (ports.intercomBroker ?? (start => start()))(() => connect(register => withMaintenanceLock(root, async () => {
+        if (!allowed()) throw Error('maintenance-paused');
+        await register();
+      })));
+    };
     const mailbox = protectAdmissionApi(delivery.pi, admission, 'intercom');
     intercom = registerIntercomOnce(withIntercomCards(mailbox, () => iconStyle(), localMachineLabel(), sessionTargetName, ({ id, name, remote }) => {
       if (remote === true) return undefined;
@@ -1663,7 +1674,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
   const human = registerHumanLedger({
     // Only expose the command to Pi, not the trusted work-navigation port.
     registerCommand: (_, { description, handler }) => pi.registerCommand?.("ledger", { description, handler }),
-  }, currentLedger, decisions.active, initialIconStyle, ctx => ledger?.hold(ctx), () => ledger?.reportTable ?? false);
+  }, currentLedger, decisions.active, initialIconStyle, () => ledger?.reportTable ?? false);
   pi.on("session_shutdown", human.dispose);
   const decisionScreens = registerDecisionScreens(decisionApi, decisions.active, {
     shortcut: decisionKey, statusShortcut: statusKey, iconStyle, status: human.status,
@@ -1687,14 +1698,20 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
   };
   registerAction("ask", decisionHandler);
   registerAction("status", decisionHandler);
+  function machineRole() {
+    const handle = openGlobalReadOnly();
+    try { return readRoamMachineRole(handle, paths.globalRoot); }
+    finally { handle?.close(); }
+  }
+  function reportDestination(sessionId: string, remote: boolean) {
+    const agent = (pi as unknown as ExtensionAPI).getSessionName?.() || sessionTargetName(sessionId);
+    return { root: paths.globalRoot, sessionId, agent, remote, owner: remote ? herdr?.owner() : null,
+      space: async () => herdr?.ownerSpace?.(sessionId) ?? null };
+  }
   registerAction("report", async (args, ctx) => {
-    const agent = (pi as unknown as ExtensionAPI).getSessionName?.() || sessionTargetName(ctx.sessionId);
     const remote = process.platform !== "darwin" || readRoamMachineRole(ctx.globalDb, paths.globalRoot) === "box";
     return executeReportPost(args, {
-      root: paths.globalRoot, sessionId: ctx.sessionId, toolCallId: ctx.toolCallId,
-      cwd: ctx.injectionCwd ?? ctx.cwd, agent,
-      remote, owner: remote ? herdr?.owner() : null,
-      space: async () => herdr?.ownerSpace?.(ctx.sessionId) ?? null,
+      ...reportDestination(ctx.sessionId, remote), toolCallId: ctx.toolCallId, cwd: ctx.injectionCwd ?? ctx.cwd,
     }, ports.reports ?? createReportOutbox(homedir()));
   });
 
@@ -2041,11 +2058,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
   });
   conversations = registerConversations(pi as unknown as ExtensionAPI, {
     bundleUrl: loadedBundle.url, admitted: ordinaryWorkAllowed,
-    machineRole() {
-      const handle = openGlobalReadOnly();
-      try { return readRoamMachineRole(handle, paths.globalRoot); }
-      finally { handle?.close(); }
-    },
+    machineRole,
   });
   setForHost(usageServices, usageService);
   const viewerCreditFactor = () => {

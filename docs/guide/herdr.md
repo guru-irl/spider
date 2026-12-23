@@ -652,6 +652,8 @@ Open **Reports** to see reports from the current Herdr space, newest first. Sele
 
 Reports posted on the Mac stay in the space where the agent posted them. Reports from a roaming agent follow its current space on the Mac. If spider can't verify the agent's placement, those reports appear only under **All**.
 
+Each published Ledger status also gets a text copy for **Reports**. The Mac saves it locally. A box needs a private `~/spider-share/reports` directory and a Mac collector configured for that box. A queued copy isn't visible on the Mac until the collector imports it. If delivery fails, read the original in `/status`. After restoring delivery, `status op:"refresh"` retries the current copy without creating a duplicate version.
+
 An agent can use the `spider` tool with `action: "report"`, `op: "post"`, a title, and a file path. Markdown (`.md`) and text (`.txt`) files can be up to 8 MiB. HTML files (`.html` or `.htm`) must be valid UTF-8 and can be up to 2 MiB. These limits include the stated size.
 
 Click anywhere on a row, or focus it and press Enter or Space, to open the report in the app named on the row. Markdown and text open in Zed. HTML opens in Firefox through a confirmed preview. A successful open marks the report as read.

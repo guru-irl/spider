@@ -1,7 +1,8 @@
 import type { Db } from "@spider/db-core";
 import { watchSupervisorCatalog } from "../supervisor-catalog";
 import type { StopObservation } from "./session-stop-types";
-import type { HomeSupervisor, HomeSupervisorPorts, SessionId, StoppedHome, V0Refusal } from "./types";
+import { START_REPLY_PENDING } from "./types";
+import type { HomeSupervisor, HomeSupervisorPorts, RelocateHome, RunningHome, SessionId, StoppedHome, V0Refusal } from "./types";
 
 export type LocalHomeSupervisorPorts = HomeSupervisorPorts & { clearRefusal?(sessionId: SessionId): void };
 
@@ -13,6 +14,13 @@ export type StopSupervisorPorts = LocalHomeSupervisorPorts & {
 };
 
 const TICK_MS = 10_000;
+const LAUNCH_SETTLE_MS = 45_000;
+const LAUNCH_RECHECK_MS = 1_000;
+
+/** A local running home is launched by this machine's home supervisor. */
+export function supervisorOwnsHome(home: RelocateHome | null, machineId: string): home is RunningHome {
+  return home !== null && home.machineId === machineId && home.state === "running";
+}
 
 export function createHomeSupervisor(ports: StopSupervisorPorts, warn: (line: string) => void = line => { process.stderr.write(`${line}\n`); }): HomeSupervisor {
   const reported = new Map<SessionId | null, string>();
@@ -20,6 +28,10 @@ export function createHomeSupervisor(ports: StopSupervisorPorts, warn: (line: st
   let cancel: (() => void) | null = null;
   let started = false;
   let stopping = false;
+  type Settling = { session: SessionId; terminal: string | null; deadline: number; cancelDeadline?: () => void; cancelPoll?: () => void };
+  let settling: Settling | undefined;
+  const timedOutHomes = new Set<SessionId>();
+  const checks = new Set<Promise<void>>();
   const unavailable = (): V0Refusal => ({
     code: "home-unavailable", message: "The local session home could not be read.",
     nextStep: "Restore the local home database before starting this session.",
@@ -48,7 +60,53 @@ export function createHomeSupervisor(ports: StopSupervisorPorts, warn: (line: st
     }
   }
 
+  function clearSettle(current: Settling, timedOut = false): void {
+    current.cancelDeadline?.();
+    current.cancelPoll?.();
+    if (settling !== current) return;
+    settling = undefined;
+    if (timedOut) timedOutHomes.add(current.session);
+    if (started && !stopping) { fullSweepDue = true; void drain(); }
+  }
+
+  function armSettle(current: Settling): void {
+    if (stopping || settling !== current) return;
+    const left = current.deadline - ports.clock.now();
+    if (left <= 0) { clearSettle(current, true); return; }
+    current.cancelDeadline = ports.clock.later(left, () => clearSettle(current, true));
+    if (!current.terminal) return;
+    const poll = () => {
+      if (stopping || settling !== current) return;
+      const check = (async () => {
+        try {
+          const owner = await ports.owner(current.session);
+          if (settling !== current || stopping) return;
+          if (owner.kind === 'live' && owner.terminal === current.terminal) { clearSettle(current); return; }
+        } catch { /* An unknown owner is not a settled launch. */ }
+        if (settling === current && !stopping) current.cancelPoll = ports.clock.later(LAUNCH_RECHECK_MS, poll);
+      })();
+      checks.add(check);
+      void check.then(() => checks.delete(check), () => checks.delete(check));
+    };
+    current.cancelPoll = ports.clock.later(LAUNCH_RECHECK_MS, poll);
+  }
+
+  function trackLaunch(session: SessionId, terminal: string | null): void {
+    if (stopping) return;
+    timedOutHomes.delete(session);
+    settling = { session, terminal, deadline: ports.clock.now() + LAUNCH_SETTLE_MS };
+    if (started) armSettle(settling);
+  }
+
   async function enforce(stops?: Set<string>): Promise<void> {
+    if (!started && settling && !stops) {
+      const current = settling;
+      try {
+        const owner = current.terminal ? await ports.owner(current.session) : undefined;
+        if (owner?.kind === 'live' && owner.terminal === current.terminal) clearSettle(current);
+        else if (ports.clock.now() >= current.deadline) clearSettle(current, true);
+      } catch { if (ports.clock.now() >= current.deadline) clearSettle(current, true); }
+    }
     let entries;
     try { entries = await ports.entries(); }
     catch {
@@ -56,7 +114,22 @@ export function createHomeSupervisor(ports: StopSupervisorPorts, warn: (line: st
       return;
     }
     reported.delete(null);
+    if (!stops && timedOutHomes.size) {
+      // Move each retry to the tail once, in timeout order, using the latest placement.
+      const queue = new Map(entries.map(entry => [entry.sessionId, entry]));
+      for (const id of timedOutHomes) {
+        const entry = queue.get(id);
+        if (!entry || !supervisorOwnsHome(entry.home, ports.machineId)) {
+          timedOutHomes.delete(id);
+          continue;
+        }
+        queue.delete(id);
+        queue.set(id, entry);
+      }
+      entries = [...queue.values()];
+    }
     for (const { home, placement, sessionId, placementRefusal } of entries) {
+      if (stopping) return;
       if (stops && (home?.state !== "stopped" || !stops.has(sessionId))) continue;
       if (placementRefusal?.code === "legacy-record-unconverted") {
         report(sessionId, placementRefusal);
@@ -83,10 +156,11 @@ export function createHomeSupervisor(ports: StopSupervisorPorts, warn: (line: st
         await stopSession(sessionId);
         continue;
       }
-      if (home.state !== "running" || ports.paused?.()) continue;
+      if (home.state !== "running" || ports.paused?.() || settling) continue;
       const generation = ports.pauseGeneration?.();
       if (generation === null) continue;
       if (placementRefusal) { report(sessionId,placementRefusal); continue; }
+      let starting = false;
       try {
         if (!placement) { report(sessionId, { code: "destination-copy-missing", message: "The local session copy is missing.", nextStep: "Restore a local copy before starting this session." }); continue; }
         const owner = await ports.owner(sessionId);
@@ -104,12 +178,19 @@ export function createHomeSupervisor(ports: StopSupervisorPorts, warn: (line: st
         const activated = await ports.activate(home, placement);
         if (ports.paused?.()) continue;
         if (!activated.ok) { report(sessionId, activated.refusal); continue; }
-        if (owner.kind === "live") { clearRefusal(sessionId); continue; }
+        if (owner.kind === "live") { timedOutHomes.delete(sessionId); clearRefusal(sessionId); continue; }
         if (ports.pauseGeneration?.() !== generation) continue;
+        starting = true;
         const result = await ports.start(home, placement);
+        starting = false;
         if (!result.ok) report(sessionId, result.refusal);
         else clearRefusal(sessionId);
-      } catch { if (!ports.paused?.()) report(sessionId, unavailable()); }
+        const uncertain = !result.ok && result.refusal.code === 'start-pending' && result.refusal.message === START_REPLY_PENDING;
+        if (result.ok || uncertain) trackLaunch(sessionId, result.ok ? result.value.terminal : null);
+      } catch {
+        if (starting) trackLaunch(sessionId, null);
+        if (!ports.paused?.()) report(sessionId, unavailable());
+      }
     }
   }
 
@@ -169,6 +250,7 @@ export function createHomeSupervisor(ports: StopSupervisorPorts, warn: (line: st
       if (started || stopping) return;
       started = true;
       if (ports.catalog) unwatch = subscribe(ports.catalog);
+      if (settling) armSettle(settling);
       arm();
       void tick();
     },
@@ -177,7 +259,9 @@ export function createHomeSupervisor(ports: StopSupervisorPorts, warn: (line: st
       cancel?.();
       cancel = null;
       unwatch?.();
+      if (settling) clearSettle(settling);
       await inFlight;
+      await Promise.allSettled(checks);
     },
   };
 }

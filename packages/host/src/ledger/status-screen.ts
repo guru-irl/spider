@@ -15,6 +15,7 @@ export type StatusTarget = { reportId: string; workId: string } & (
 
 export interface StatusSelection extends Pick<LedgerSelection, "db" | "reader" | "ownerLabel"> {
   owner: Owner;
+  assertCurrent?(): void;
   table?: boolean;
   draft: "idle" | "pending" | "unavailable";
   /** Recheck access to the exact work or copied reference before opening. Never resolve via current PRs. */
@@ -77,8 +78,9 @@ function reports(grant: Grant, frame: Frame): View {
   const history = location.kind === "history";
   const target = location.kind === "report" && location.reportId ? { reportId: location.reportId } : undefined;
   function read(at?: string) {
-    const { db, reader, table } = grant();
+    const { db, reader, table, assertCurrent } = grant();
     const page = history ? readReportHistory(db, reader, at) : readReport(db, reader, target, at, table);
+    assertCurrent?.();
     if ("error" in page) throw new Error("Status unavailable");
     return { page, result: fitted(page) };
   }
@@ -86,13 +88,13 @@ function reports(grant: Grant, frame: Frame): View {
   // Refresh invalidates signed cursors. Seek directly before the selected ID in the new scope,
   // without following intervening pages or carrying old fragments into a different publication.
   if (!cursor && selected && result.rows.length && !result.rows.some(row => row.id === selected)) {
-    const { db, reader, owner } = grant();
+    const { db, reader, owner, assertCurrent } = grant();
     const query = history
       ? `SELECT version+1 AS anchor FROM ledger_publications WHERE project=? AND session_id=? AND publication_id=?`
       : `SELECT s.position-1 AS anchor FROM ledger_publications p JOIN ledger_report_sections s USING(publication_id)
          WHERE p.project=? AND p.session_id=? AND p.publication_id=? AND s.section_id=?`;
     const keys = history ? [selected] : [result.rows[0].info!.publicationId, selected];
-    const row = readOwned(db, owner, () => db.prepare(query).get(reader.project, reader.sessionId, ...keys)) as { anchor: number } | undefined;
+    const row = readOwned(db, owner, () => db.prepare(query).get(reader.project, reader.sessionId, ...keys), assertCurrent) as { anchor: number } | undefined;
     if (row) {
       frame.previous.push({});
       frame.cursor = page.cursors.seal({ sortKey: String(row.anchor), id: selected, offset: 0 });
@@ -137,13 +139,13 @@ function reports(grant: Grant, frame: Frame): View {
 
 /** Page just the copied labels. Paths and destinations never enter the navigation callback. */
 function evidence(grant: Grant, location: Extract<Location, { kind: "evidence" }>, cursor?: string): View {
-  const { db, reader, owner } = grant();
+  const { db, reader, owner, assertCurrent } = grant();
   const { reportId, workId } = location;
   const start = Number(cursor ?? 0);
   const rows = readOwned(db, owner, () => db.prepare(`SELECT r.value->>'id' AS id, substr(r.value->>'label',1,160) AS label
     FROM ledger_publications p JOIN ledger_report_sections s USING(publication_id), json_each(s.payload,'$.references') r
     WHERE p.project=? AND p.session_id=? AND p.publication_id=? AND s.section_id=?
-    ORDER BY r.key LIMIT 6 OFFSET ?`).all(reader.project, reader.sessionId, reportId, workId, start)) as { id: string; label: string }[];
+    ORDER BY r.key LIMIT 6 OFFSET ?`).all(reader.project, reader.sessionId, reportId, workId, start), assertCurrent) as { id: string; label: string }[];
   return { title: "Published evidence", context: [], items: rows.slice(0, 5).map(({ id, label }) => ({
     id, lines: [label], target: { kind: "reference", reportId, workId, referenceId: id },
   })), next: rows.length > 5 ? { cursor: String(start + 5) } : undefined };
@@ -235,6 +237,7 @@ export async function mountLedgerStatusScreen(ui: Pick<ExtensionUIContext, "cust
       function grant() {
         const selection = ports.authorize();
         if (!selection || identity(selection) !== scope || epoch(selection) !== revision) throw new Error("Selection unavailable");
+        selection.assertCurrent?.();
         return selection;
       }
       function reset() {

@@ -10,6 +10,7 @@ import * as handoff from "@spider/herdr/jobs/handoff";
 import * as idLock from "@spider/herdr/sessions/id-lock";
 import { canonicalScopedJson, portableEnvelope, readScopedStoreIdentity, type ScopedLedgerRow } from "@spider/db-core/roam/scoped-prefix";
 import { seedSession } from "@spider/db-core/roam/seed";
+import { assertOwner, commitChange, readWork } from "@spider/ledger";
 import { createReplica as legacyReplica } from "../../../db-core/src/__tests__/roam-v14-replica";
 import { recordUnresolved } from "@spider/db-core/roam/upgrade-readback";
 import { homeHistory } from "@spider/db-core/roam/upgrade-history";
@@ -17,7 +18,7 @@ import { writeLocal } from "@spider/db-core/roam/local-state";
 import { claimMachineIdentity } from "@spider/db-core/roam/machine";
 import { checkDelivery, checkedCut, confirmedCut, evidenceDigest, type ReplayedCut } from "@spider/db-core/roam/upgrade-evidence";
 import { inspectLegacyFile } from "@spider/db-core/roam/upgrade-input";
-import { assertBoundUpgrade, assertLedgerReady, putPlan, readUpgrade, readAck, readBinding, readPlan, readRelease, readRoot } from "@spider/db-core/roam/upgrade-state";
+import { assertMoveBinding, putPlan, readUpgrade, readAck, readBinding, readPlan, readRelease, readRoot } from "@spider/db-core/roam/upgrade-state";
 import { nativeInput, roamingInput } from "../../../db-core/src/__tests__/fixtures/upgrade-plan";
 import { verifyV14Archive } from "../../../db-core/src/__tests__/fixtures/v14-archive";
 import { openJournal } from "../journal";
@@ -233,7 +234,6 @@ it.each(matrix)("delivers $mode through mapped v0 and replays a lost reply, $fir
   expect(proof.mapping).toHaveLength(mode === "empty" ? 0 : 1);
   expect(proof.value).toMatchObject({ after: 3, through, count: proof.mapping.length, history: { count: 1 } });
   expect(readRoot(target.db, key, root)).toMatchObject({ kind: "waiting", expected: null });
-  expect(() => assertLedgerReady(target.db, key, root)).toThrow();
   const lost = await sync.sync();
   expect(steps, JSON.stringify(lost)).toEqual(["expect", "verify"]);
   expect(lost.some(r => r.code)).toBe(true);
@@ -260,9 +260,7 @@ it.each(matrix)("delivers $mode through mapped v0 and replays a lost reply, $fir
   expect(readAck(source.globalDb, key, hub)).toEqual(readAck(source.db, key, hub));
   expect(readAck(source.globalDb, key, box)).toEqual(receipt);
   expect(readAck(target.db, key, box)).toEqual(receipt);
-  expect(() => assertBoundUpgrade(source.globalDb, source.db, root)).not.toThrow();
-  expect(() => assertLedgerReady(source.db, key, root)).not.toThrow();
-  expect(() => assertLedgerReady(target.db, key, root)).not.toThrow();
+  expect(() => assertMoveBinding(source.globalDb, source.db, root)).not.toThrow();
   const expected = mode === "empty" ? [] : [{ goal: mode === "last" ? "A" : "B", display_number: 1 }];
   for (const db of [source.db, target.db]) {
     expect(db.prepare("SELECT goal,display_number FROM ledger_work").all()).toEqual(expected);
@@ -275,6 +273,18 @@ it.each(matrix)("delivers $mode through mapped v0 and replays a lost reply, $fir
       WHERE v.entity LIKE 'ledger_%' AND v.deleted=0 ORDER BY c.seq`).pluck().all()).toEqual(proof.value.ids);
     expect(head(db)).toBe(through);
   }
+});
+
+it("delivers an edit made to converted work before the first sync", async () => {
+  const { base, apply } = cohort("first");
+  apply(hub); apply(box);
+  const { source, target, sync } = connect(base, false);
+  const owner = { project: key, sessionId: root };
+  const id = source.db.prepare("SELECT id FROM ledger_work").pluck().get() as string;
+  commitChange(source.db, owner, { op: "record", id, operationId: "early-edit", expectedRevision: 1, checkpoint: "Checked" });
+  expect((await sync.sync()).filter(r => r.code)).toEqual([]);
+  expect(readWork(target.db, owner, id)).toMatchObject({ revision: 2, checkpoint: "Checked" });
+  expect(() => assertMoveBinding(source.globalDb, source.db, root)).not.toThrow();
 });
 
 const sessionId = root as SessionId;
@@ -318,18 +328,16 @@ it("releases a new hub session after conversion without changing the original re
   source.db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES (?,0,?)").run(id, hub);
   expect(readRoot(source.db, key, id)).toMatchObject({ kind: "home", mapping: [],
     value: { count: 0, ids: [], epoch: 1, history: { count: 0 } } });
-  expect(() => assertLedgerReady(source.db, key, id)).toThrow();
-  // The host checks authority in a transaction. A pending release rolls
-  // the first read back, so sync must discover this root independently.
+  // A failed move check rolls back its transaction. Sync still has to discover this root.
   source.db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES ('unseen',0,?)").run(hub);
-  const inspect = source.db.raw.transaction(() => assertBoundUpgrade(source.globalDb, source.db, "unseen"));
+  const inspect = source.db.raw.transaction(() => assertMoveBinding(source.globalDb, source.db, "unseen"));
   expect(() => inspect()).toThrow();
   expect((await sync.sync()).filter(r => r.code)).toEqual([]);
   expect(assertReleased(source.globalDb, key, "unseen")).toMatchObject({ tip: { count: 0 } });
   expect(assertReleased(source.globalDb, key, root)).toEqual(original);
   expect(assertReleased(source.globalDb, key, id)).toMatchObject({ root: id, tip: { count: 0 } });
   expect(readRoot(target.db, key, id)).toMatchObject({ kind: "waiting", expected: { count: 0 } });
-  expect(() => assertBoundUpgrade(source.globalDb, source.db, id)).not.toThrow();
+  expect(() => assertMoveBinding(source.globalDb, source.db, id)).not.toThrow();
   const proof = readRoot(source.db, key, id);
   if (proof.kind !== "home") throw new Error("Missing new home proof");
   const holders = readPlan(source.globalDb).holders.filter(pin => pin.key === key);
@@ -341,8 +349,77 @@ it("releases a new hub session after conversion without changing the original re
   expect(observed).toMatchObject({ kind: "verify", ack: { cuts: [cut] } });
   expect(source.globalDb.prepare("SELECT * FROM session_homes WHERE session_id=?").get(id)).toBeUndefined();
   expect(seedSession(source.db, id, 1, key, 65536).complete).toBe(true);
-  expect(() => assertLedgerReady(source.db, key, id)).not.toThrow();
   expect((await sync.sync()).filter(r => r.code)).toEqual([]);
+});
+
+it.each([false, true])("moves work written before the first proof round, restart: %s", async restart => {
+  const pair = await releasedPair(true), { base } = pair;
+  let { source, target, sync } = pair;
+  const id = "box-before-proof" as SessionId;
+  target.db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES (?,0,?)").run(id, box);
+  const owner = { project: key, sessionId: id };
+  const receipt = commitChange(target.db, owner, { op: "add", operationId: "before-proof", goal: "own work",
+    doneWhen: "Verified", next: "Check" });
+  expect(target.db.prepare("SELECT count(*) FROM roam_changes WHERE writer_session=? AND entity LIKE 'ledger_%'").pluck().get(id)).toBe(0);
+  expect(seedSession(target.db, id, 1, key, 65536).complete).toBe(true);
+  expect((await sync.sync()).filter(r => r.code)).toEqual([]);
+  expect(source.db.prepare("SELECT id FROM ledger_work WHERE session_id=?").pluck().all(id)).toEqual([receipt.id]);
+  source.globalDb.prepare(`INSERT INTO session_homes(session_id,machine_id,epoch,move_id,updated_at,state,destination)
+    VALUES (?,?,1,NULL,1,'running',NULL)`).run(id, box);
+  expect((await sync.sync()).filter(r => r.code)).toEqual([]);
+  expect((await sync.sync()).filter(r => r.code)).toEqual([]);
+  expect(readWork(target.db, owner, receipt.id).revision).toBe(1);
+  expect(assertReleased(source.globalDb, key, id)).toMatchObject({ root: id });
+
+  const identity = vi.spyOn(handoff, "processStartIdentity").mockReturnValue("ledger-fixture-process");
+  const boot = vi.spyOn(idLock, "localBootId").mockResolvedValue("00000000-0000-4000-8000-000000000003");
+  onTestFinished(() => { identity.mockRestore(); boot.mockRestore(); });
+  let homes = createHomeStore({ db: source.globalDb, hubMachineId: hub, localMachineId: hub });
+  const initial = await homes.read(id);
+  if (initial?.state !== "running") throw new Error("Missing box home");
+  const moveId = `v0-${randomUUID()}` as RelocateId;
+  const moving: MovingHome = { ...initial, moveId, state: "moving", destination: hub, epoch: 2, updatedAt: 2 };
+  const arrival: RunningHome = { ...initial, moveId, machineId: hub, epoch: 3, updatedAt: 3 };
+  const request = { sessionId: id, destinationMachine: hub };
+  const streamId = readScopedStoreIdentity(target.db).store.stream;
+  const through = Number(head(target.db));
+  const makeGate = () => createLedgerGate(source.globalDb, { journal: source.journal, open: k => source.stores.openStore(k).db,
+    peer: () => source.config.peers[0], syncGlobal: sync.syncGlobal, exchange: sync.exchangeSeed,
+    movement: () => ({ source: initial, destination: hub, installed: true, startedAt: 2,
+      capture: [{ key, sender: box, streamId, through }] }) });
+  let gate = makeGate();
+  source.journal.begin({ id: moveId, kind: "relocate-v0", machineId: hub, expectedEpoch: 1, args: {} });
+  await withLedgerOperation(async () => {
+    expect(await gate(request, initial, "mark")).toEqual({ ok: true, value: undefined });
+    expect(await homes.compareAndSwap(initial, moving)).toMatchObject({ kind: "applied" });
+    target.db.prepare("UPDATE roam_sessions SET state='frozen' WHERE session_id=?").run(id);
+    expect(() => commitChange(target.db, owner, { op: "record", id: receipt.id, operationId: "frozen",
+      expectedRevision: 1, checkpoint: "Should fail" })).toThrow(/frozen/i);
+  });
+  if (restart) {
+    for (const side of [source, target]) { side.stores.close(); side.globalDb.close(); }
+    ({ source, target, sync } = connect(base, false));
+    homes = createHomeStore({ db: source.globalDb, hubMachineId: hub, localMachineId: hub });
+    gate = makeGate();
+    expect(() => commitChange(target.db, owner, { op: "record", id: receipt.id, operationId: "still-frozen",
+      expectedRevision: 1, checkpoint: "Should fail" })).toThrow(/frozen/i);
+  }
+  await withLedgerOperation(async () => {
+    expect(await gate(request, moving, "commit")).toEqual({ ok: true, value: undefined });
+    expect(await homes.compareAndSwap(moving, arrival)).toMatchObject({ kind: "applied" });
+    expect(await gate(request, arrival, "resume")).toEqual({ ok: true, value: undefined });
+    expect(await gate(request, arrival, "resume")).toEqual({ ok: true, value: undefined });
+  });
+  expect(() => assertLedgerArrival(source.globalDb, source.db, hub, arrival)).not.toThrow();
+  source.db.prepare(`INSERT INTO roam_sessions(session_id,epoch,state) VALUES (?,3,'active')
+    ON CONFLICT(session_id) DO UPDATE SET epoch=3,state='active'`).run(id);
+  commitChange(source.db, owner, { op: "record", id: receipt.id, operationId: "after-move",
+    expectedRevision: 1, checkpoint: "Arrived" });
+  expect((await sync.sync()).filter(r => r.code)).toEqual([]);
+  for (const db of [source.db, target.db]) {
+    expect(db.prepare("SELECT id FROM ledger_work WHERE session_id=?").pluck().all(id)).toEqual([receipt.id]);
+    expect(readWork(db, owner, receipt.id)).toMatchObject({ revision: 2, checkpoint: "Arrived" });
+  }
 });
 
 it.each(["running", null])("requires the hub's initial box assignment before releasing a new box session, state: %s", async state => {
@@ -351,12 +428,11 @@ it.each(["running", null])("requires the hub's initial box assignment before rel
   const id = "box-parent" as SessionId;
   target.db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES (?,0,?)").run(id, box);
   expect(() => readRoot(target.db, key, id)).toThrow();
-  expect(() => assertBoundUpgrade(target.globalDb, target.db, id)).toThrow();
+  expect(() => assertMoveBinding(target.globalDb, target.db, id)).toThrow();
   expect(readRelease(source.globalDb, key, id)).toBeUndefined();
   source.globalDb.prepare(`INSERT INTO session_homes(session_id,machine_id,epoch,move_id,updated_at,state,destination)
     VALUES (?,?,1,NULL,1,?,NULL)`).run(id, box, state);
   expect(seedSession(target.db, id, 1, key, 65536).complete).toBe(true);
-  expect(() => assertLedgerReady(target.db, key, id)).toThrow();
   expect((await sync.sync()).filter(r => r.code)).toEqual([]);
   const local = readRoot(target.db, key, id);
   expect(local).toMatchObject({ kind: "home", value: { count: 0, epoch: 1, home: { machine: box } } });
@@ -365,9 +441,8 @@ it.each(["running", null])("requires the hub's initial box assignment before rel
   const decision = assertReleased(source.globalDb, key, id);
   expect(decision.tip).toEqual(homeHistory(source.globalDb, hub, id));
   expect(readRelease(target.db, key, id)).toEqual(decision);
-  expect(() => assertBoundUpgrade(target.globalDb, target.db, id)).not.toThrow();
-  expect(() => assertLedgerReady(target.db, key, id)).not.toThrow();
-  expect(() => assertBoundUpgrade(source.globalDb, source.db, id)).not.toThrow();
+  expect(() => assertMoveBinding(target.globalDb, target.db, id)).not.toThrow();
+  expect(() => assertMoveBinding(source.globalDb, source.db, id)).not.toThrow();
   expect(assertReleased(source.globalDb, key, root)).toEqual(original);
   expect((await sync.sync()).filter(r => r.code)).toEqual([]);
   if (state !== null) return;
@@ -391,7 +466,6 @@ it.each(["running", null])("requires the hub's initial box assignment before rel
   await expect(send()).resolves.toMatchObject({ kind: "release", roots: [id] });
   await expect(send()).resolves.toMatchObject({ kind: "release", roots: [id] });
   expect(() => assertLedgerArrival(target.globalDb, target.db, hub, running)).not.toThrow();
-  expect(() => assertLedgerReady(target.db, key, id)).not.toThrow();
 });
 
 function movePorts({ source, sync }: ReturnType<typeof connect>, initial: RunningHome) {
@@ -444,8 +518,10 @@ it("advances an atomic home tip, restarts before commit, and verifies the next m
   const restarted = connect(pair.base, false);
   const { gate, request, moving, arrival, homes: reopened, access } = movePorts(restarted, initial);
   const { source: local, target: remote } = restarted;
-  expect(() => assertBoundUpgrade(local.globalDb, local.db, root)).not.toThrow();
-  expect(() => assertLedgerReady(local.db, key, root)).toThrow();
+  expect(() => assertMoveBinding(local.globalDb, local.db, root)).not.toThrow();
+  const frozenId = local.db.prepare("SELECT id FROM ledger_work WHERE session_id=?").pluck().get(root) as string;
+  expect(() => commitChange(local.db, { project: key, sessionId: root }, { op: "record", id: frozenId,
+    operationId: "frozen-source", expectedRevision: 1, checkpoint: "Rejected" })).toThrow(/frozen/i);
   await withLedgerOperation(async () => {
     expect(await gate(request, moving, "resume")).toEqual({ ok: true, value: undefined });
     expect(await gate(request, moving, "commit")).toEqual({ ok: true, value: undefined });
@@ -456,9 +532,10 @@ it("advances an atomic home tip, restarts before commit, and verifies the next m
   expect(await gate(request, arrival, "resume")).toEqual({ ok: true, value: undefined });
   expect(readRelease(remote.db, key, root)).toEqual(assertReleased(local.globalDb, key, root));
   expect(() => assertLedgerArrival(remote.globalDb, remote.db, hub, arrival)).not.toThrow();
-  expect(() => assertLedgerReady(remote.db, key, root)).toThrow();
+  const inactiveId = remote.db.prepare("SELECT id FROM ledger_work WHERE session_id=?").pluck().get(root) as string;
+  expect(() => commitChange(remote.db, { project: key, sessionId: root }, { op: "record", id: inactiveId,
+    operationId: "inactive-destination", expectedRevision: 1, checkpoint: "Rejected" })).toThrow(/retired|frozen/i);
   remote.db.prepare("UPDATE roam_sessions SET state='active', epoch=3 WHERE session_id=?").run(root);
-  expect(() => assertLedgerReady(remote.db, key, root)).not.toThrow();
   remote.db.prepare("UPDATE ledger_owners SET revision=revision+1 WHERE session_id=?").run(root);
   expect((await restarted.sync.sync()).filter(r => r.code)).toEqual([]);
   expect(local.db.prepare("SELECT revision FROM ledger_owners").pluck().get()).toBe(2);
@@ -491,7 +568,6 @@ it("advances an atomic home tip, restarts before commit, and verifies the next m
     expect(await returning(back, returned, "resume")).toEqual({ ok: true, value: undefined });
     expect(() => assertLedgerArrival(local.globalDb, local.db, hub, returned)).not.toThrow();
     local.db.prepare("UPDATE roam_sessions SET state='active',epoch=5 WHERE session_id=?").run(root);
-    expect(() => assertLedgerReady(local.db, key, root)).not.toThrow();
     const seed = local.db.prepare("SELECT change_id FROM roam_changes WHERE entity='ledger_owners' ORDER BY seq LIMIT 1").pluck().get();
     expect(local.db.prepare("DELETE FROM roam_changes WHERE change_id=?").run(seed).changes).toBe(1);
     expect(() => assertLedgerArrival(local.globalDb, local.db, hub, returned)).toThrow();
@@ -528,7 +604,6 @@ async function movingPair() {
     });
     expect(() => assertLedgerArrival(to.globalDb, to.db, hub, arrival)).not.toThrow();
     to.db.prepare("UPDATE roam_sessions SET state='active',epoch=? WHERE session_id=?").run(arrival.epoch, root);
-    expect(() => assertLedgerReady(to.db, key, root)).not.toThrow();
     return arrival;
   }
   return { pair, source, target, homes, initial, access, request, move };
@@ -619,7 +694,7 @@ function convertedNative(empty: boolean) {
   const options = { machineId: hub, globalRoot: directory }, projectKey = source.projects[0].project;
   migrate(globalDb, "global", options);
   migrate(db, "worktree", { ...options, projectKey });
-  expect(() => assertBoundUpgrade(globalDb, db, root)).not.toThrow();
+  expect(() => assertOwner(db, { project: projectKey, sessionId: root })).not.toThrow();
   return { globalDb, db, directory, projectKey };
 }
 
@@ -649,15 +724,14 @@ it("syncs a native hub with only a global holder without inventing a roaming cut
   expect(readAck(globalDb, "global", hub)).toBeUndefined();
 });
 
-it("admits a new local session after automatic native conversion but never reconstructs a lost cut root", () => {
-  const { db, globalDb, projectKey } = convertedNative(false);
+it("admits a new local session after automatic native conversion without depending on root proof", () => {
+  const { db, projectKey } = convertedNative(false);
   db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES ('new',0,?)").run(hub);
-  expect(() => assertBoundUpgrade(globalDb, db, "new")).not.toThrow();
+  expect(() => assertOwner(db, { project: projectKey, sessionId: "new" })).not.toThrow();
   expect(readRoot(db, projectKey, "new")).toMatchObject({ kind: "native", mapping: [], enrollment: null });
-  expect(() => assertLedgerReady(db, projectKey, "new")).not.toThrow();
   expect(db.prepare("DELETE FROM roam_ledger_upgrade WHERE k=?").run(JSON.stringify(["root", projectKey, root])).changes).toBe(1);
-  expect(() => assertLedgerReady(db, projectKey, root)).toThrow();
-  expect(() => assertLedgerReady(db, projectKey, "new")).toThrow();
+  expect(() => readRoot(db, projectKey, root)).toThrow();
+  expect(() => assertOwner(db, { project: projectKey, sessionId: "new" })).not.toThrow();
 });
 
 function nativeStartup(empty: boolean) {
@@ -710,8 +784,30 @@ it.each(nativeCases)("initializes only the confirmed sole native holder after a 
     const home = await homes.initialize(sessionId, hub);
     expect(assertReleased(globalDb, key, root)).toEqual({ ...before, tip: homeHistory(globalDb, hub, root) });
     expect(() => assertLedgerArrival(globalDb, db, hub, home)).not.toThrow();
-    expect(() => assertLedgerReady(db, key, root)).not.toThrow();
   });
+});
+
+it("enrolls and activates native work edited before its first roaming proof", async () => {
+  const { globalDb, db, directory, projectKey } = convertedNative(false);
+  const id = db.prepare("SELECT id FROM ledger_work WHERE session_id=?").pluck().get(root) as string;
+  const before = { project: projectKey, sessionId: root };
+  const edit = commitChange(db, before, { op: "record", id, operationId: "before-native-enrollment",
+    expectedRevision: 1, checkpoint: "Checked" });
+  expect(edit.revision).toBe(2);
+  expect(db.prepare("SELECT count(*) FROM roam_changes WHERE entity LIKE 'ledger_%'").pluck().get()).toBe(0);
+  const { authorize, homes, gate, request } = enrollNative(globalDb, db, directory, projectKey, false);
+  expect(seedSession(db, root, 1, key, 65536).complete).toBe(true);
+  expect(db.prepare("SELECT id FROM ledger_work WHERE session_id=?").pluck().all(root)).toEqual([id]);
+  expect(readWork(db, { project: key, sessionId: root }, id)).toMatchObject({ revision: 2, checkpoint: "Checked" });
+  authorize();
+  await withLedgerOperation(async () => {
+    expect(await gate(request, null, "enter")).toEqual({ ok: true, value: undefined });
+    const candidate: RunningHome = { sessionId, machineId: hub, state: "running", epoch: 1, moveId: null, destination: null, updatedAt: 0 };
+    expect(await gate(request, candidate, "initialize")).toEqual({ ok: true, value: undefined });
+    const home = await homes.initialize(sessionId, hub);
+    expect(() => assertLedgerArrival(globalDb, db, hub, home)).not.toThrow();
+  });
+  expect(readWork(db, { project: key, sessionId: root }, id)).toMatchObject({ revision: 2, checkpoint: "Checked" });
 });
 
 it("does not issue a sole holder release from a damaged native seed", async () => {

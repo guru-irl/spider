@@ -275,6 +275,46 @@ it("holds unresolved journal operations before producing inventory", async () =>
   expect((await discoverSources(f.site,f.scope)).stores).toEqual([f.catalog]);
 });
 
+it('excludes verified deploy run evidence from settlement and discovery without changing it',async()=>{
+  const f=fixture(),run='00000000-0000-4000-8000-000000000050';
+  const slot=join(f.root,'roam','deploy','runs',run,'a'.repeat(64),'act');
+  mkdirSync(slot,{recursive:true,mode:0o700});
+  const entry=join(slot,'entry-1');copyFileSync(join(f.root,'roam','journal.db'),entry);
+  const before=readFileSync(entry);
+  const found=await discoverSources(f.site,f.scope);
+  expect(found.stores).toEqual([f.catalog]);
+  expect(found.state).not.toContain(entry);
+  const named=join(slot,'copy.db');copyFileSync(entry,named);
+  expect(listSettlementStores(f.site,f.scope).stores).not.toContain(named);
+  expect((await discoverSources(f.site,f.scope)).stores).toEqual([f.catalog]);
+  expect(readFileSync(entry)).toEqual(before);
+});
+
+it.each(['deploy/other/x.db','deploy/other/x.bin','outside.db','outside.bin'])('still refuses unknown SQLite at %s',async location=>{
+  const f=fixture(),runs=join(f.root,'roam','deploy','runs');mkdirSync(runs,{recursive:true,mode:0o700});
+  const file=location.startsWith('outside')?join(f.base,location):join(f.root,'roam',location);
+  mkdirSync(join(file,'..'),{recursive:true,mode:0o700});copyFileSync(join(f.root,'roam','journal.db'),file);
+  await expect(discoverSources(f.site,f.scope)).rejects.toThrow('inventory-incomplete');
+});
+
+it.each(['former writer','route','state','parent state','transcript'])('does not hide an explicit %s under run evidence',async kind=>{
+  const f=fixture(),runs=join(f.root,'roam','deploy','runs'),slot=join(runs,'00000000-0000-4000-8000-000000000050','a'.repeat(64),'act');
+  mkdirSync(slot,{recursive:true,mode:0o700});const file=join(slot,'entry-1');copyFileSync(join(f.root,'roam','journal.db'),file);
+  if(kind==='former writer'){
+    const scope={...f.scope,formerWriters:[{path:file,scope:'repo' as const}]};
+    expect(()=>listSettlementStores(f.site,scope)).toThrow('inventory-incomplete');
+    await expect(discoverSources(f.site,scope)).rejects.toThrow('inventory-incomplete');
+  } else if(kind==='route'){
+    const catalog=openSqliteRaw(f.catalog);
+    catalog.exec('CREATE TABLE run_routes(db_path TEXT)');catalog.prepare('INSERT INTO run_routes VALUES (?)').run(file);catalog.close();
+    expect(()=>listSettlementStores(f.site,f.scope)).toThrow('inventory-incomplete');
+    await expect(discoverSources(f.site,f.scope)).rejects.toThrow('inventory-incomplete');
+  } else {
+    const scope=kind==='transcript'?{...f.scope,transcriptRoots:[slot]}:{...f.scope,state:[kind==='state'?file:join(f.root,'roam')]};
+    await expect(discoverSources(f.site,scope)).rejects.toThrow('inventory-incomplete');
+  }
+});
+
 it("holds an unexplained SQLite file or orphan child transcript", async () => {
   const f = fixture(), stray = join(f.base,"stray.sqlite");
   const db = openSqliteRaw(stray); db.exec("CREATE TABLE fixture(id INTEGER)"); db.close();

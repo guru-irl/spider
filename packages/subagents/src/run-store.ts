@@ -35,6 +35,8 @@ export interface BindRunLedger {
     run: { sessionId: string; runId: string; stageId: RunLedgerBinding["stageId"]; workerName: string },
     target: RunLedgerTarget,
   ): boolean;
+  /** Resolve work aliases before routing or launching any stage. */
+  resolveWorkId?: (db: Db, sessionId: string, id: string) => string;
   /** A fresh binder for one preflighted parallel request, never for deferred stages. */
   forParallel?: () => BindRunLedger;
   /** Pin one chain or pipeline to its own committed observations. */

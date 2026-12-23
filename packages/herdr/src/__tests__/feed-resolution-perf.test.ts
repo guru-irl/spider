@@ -35,7 +35,7 @@ it('takes twenty git-backed feed snapshots without repeating discovery spawns', 
     opened.db.prepare('UPDATE sessions SET origin_machine=(SELECT machine_id FROM roam_meta) WHERE id=? AND parent_session_id IS NULL').run(owner.sessionId);
   } finally { opened.db.close(); }
   let now = Date.now();
-  const ledgerOwner = { project: 'worktree:fixture:main', sessionId: owner.sessionId, home: 'native' } as const;
+  const ledgerOwner = { project: 'worktree:fixture:main', sessionId: owner.sessionId } as const;
   const source = createHerdrDataSource({ resolveRunDb: o => ({ ...openSessionRunDb(o.cwd, o.sessionId, undefined, "existing"), ledgerOwner }),
     openApprovalDbs: o => { const project = resolveProject(o.cwd); return { global: openGlobal(), repo: project.repoKey ? { db: openRepo(project.repoKey), repoKey: project.repoKey } : null }; },
     runEvents: bus, scheduler: { listTriggers: () => [], subscribe: () => () => {} },

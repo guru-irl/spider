@@ -2,11 +2,11 @@ import { sanitizeQuery, type Db } from "@spider/db-core";
 import { createCursors, type Position } from "./cursor.js";
 import { pageLimit, type Page, type PageRow } from "./pages.js";
 import { searchSql, type SearchQuery } from "./search.js";
-import { assertLedgerAccess, assertOwner } from "./store.js";
+import { assertOwner } from "./store.js";
 import type { Owner, Work } from "./types.js";
 
-/** Host grants one selected owner. Advance indexRevision on publication or replica changes outside owner revisions. */
-export type Reader = { kind: "worker" | "reporter" } | ({ indexRevision: number; incomplete?: boolean; unverified?: true } & (
+/** indexRevision tracks search and publication changes; cursorAuthority is stable only for one host binding. */
+export type Reader = { kind: "worker" | "reporter" } | ({ indexRevision: number; cursorAuthority?: string; incomplete?: boolean; unverified?: true } & (
   | { kind: "parent"; owner: Owner }
   | { kind: "human"; project: string; sessionId: string; readerId: string }
 ));
@@ -157,7 +157,7 @@ function rows(db: Db, scope: { project: string; session: string }, request: Read
 }
 
 /** Call fitReply exactly once at the response boundary. Never return the raw page. */
-export function readPage(db: Db, reader: Reader, request: ReadRequest): Page {
+export function readPage(db: Db, reader: Reader, request: ReadRequest, onError?: (error: unknown) => void): Page {
   if (reader.kind !== "parent" && reader.kind !== "human") return denied;
   const { project, sessionId } = reader.kind === "parent" ? reader.owner : reader;
   const plan = projection(request);
@@ -165,16 +165,29 @@ export function readPage(db: Db, reader: Reader, request: ReadRequest): Page {
   const read = (): Page => {
     try {
       if (reader.kind === "parent") assertOwner(db, reader.owner);
-      else assertLedgerAccess(db, project, sessionId);
-    } catch { return denied; }
+    } catch (error) {
+      if (!(error instanceof Error && error.message === "Ledger owner unavailable.")) throw error;
+      try { onError?.(error); } catch { /* Diagnostics cannot change the reply. */ }
+      return denied;
+    }
     const snapshot = db.prepare("SELECT revision FROM ledger_owners WHERE project=? AND session_id=?")
       .get(project, sessionId) as { revision: number } | undefined;
     const { cursor, limit: requested, ...selectors } = request;
     const limit = pageLimit(requested);
+    const workPage = request.op !== "search" && reader.cursorAuthority !== undefined;
+    // Replication can apply an owner revision before later steps, events or
+    // references from that revision. Track winning row changes as well as the
+    // owner revision; unrelated writes and losing replica records are ignored.
+    const ledgerChange = workPage
+      ? db.prepare(`SELECT CAST(coalesce(max(c.seq),0) AS TEXT)
+      FROM roam_changes c JOIN roam_versions v ON v.entity=c.entity AND v.row_key=c.row_key AND v.change_id=c.change_id
+      WHERE c.writer_session=? AND c.entity IN ('ledger_work','ledger_steps','ledger_events','ledger_references')`)
+      .pluck().get(sessionId) : null;
     const cursors = bind({
       project, reader: reader.kind === "parent" ? sessionId : reader.readerId,
-      authority: JSON.stringify([reader.kind, sessionId, reader.kind === "parent" ? reader.owner.home : null,
-        reader.indexRevision, !!reader.incomplete, ...(reader.unverified ? ["unverified"] : [])]),
+      authority: JSON.stringify([reader.kind, sessionId,
+        workPage ? reader.cursorAuthority : reader.indexRevision, ledgerChange,
+        !!reader.incomplete, ...(reader.unverified ? ["unverified"] : [])]),
       filters: JSON.stringify({ ...selectors, limit }, [...Object.keys(selectors).sort(), "limit"]),
       revision: snapshot?.revision ?? 0,
     });

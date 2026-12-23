@@ -687,7 +687,8 @@ function getNamePollMs(): number {
   }
   return 1000;
 }
-export type IntercomBrokerPort = (connect: () => Promise<void>) => Promise<void>;
+type RegistrationFence = (register: () => Promise<void>) => Promise<void>;
+export type IntercomBrokerPort = (connect: (fence?: RegistrationFence) => Promise<void>) => Promise<void>;
 export type BackgroundWarningReporter = (ctx: ExtensionContext, text: string) => void;
 export interface IntercomRegistration {
   hasPendingInboundAsks(): boolean;
@@ -1997,17 +1998,19 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
       try {
         client = nextClient;
         attachClientHandlers(nextClient);
-        await brokerPort(async () => {
+        await brokerPort(async (fence = register => register()) => {
           if (!getLiveContext(undefined, generationAtStart) || client !== nextClient) {
             throw new Error("Intercom runtime no longer active");
           }
           await spawnBrokerIfNeeded(config.brokerCommand, config.brokerArgs);
-          if (!getLiveContext(undefined, generationAtStart) || client !== nextClient) {
-            throw new Error("Intercom runtime no longer active");
-          }
-          const registration = buildRegistration();
-          await nextClient.connect(registration, currentIntercomSessionId ?? currentSessionId!,
-            link?.registerLink(registration.address!.sessionId) ? { intercomLink: true } : undefined);
+          await fence(async () => {
+            if (!getLiveContext(undefined, generationAtStart) || client !== nextClient) {
+              throw new Error("Intercom runtime no longer active");
+            }
+            const registration = buildRegistration();
+            await nextClient.connect(registration, currentIntercomSessionId ?? currentSessionId!,
+              link?.registerLink(registration.address!.sessionId) ? { intercomLink: true } : undefined);
+          });
         });
         if (!getLiveContext(undefined, generationAtStart) || client !== nextClient) {
           throw new Error("Intercom runtime no longer active");

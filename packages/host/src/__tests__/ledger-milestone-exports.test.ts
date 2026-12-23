@@ -9,6 +9,7 @@ import {
   type AddReviewOptions, type LedgerWrites,
 } from "@spider/ledger";
 import { createLedgerAuthority, type LedgerHostSession } from "../ledger/authority";
+import type { Admission } from "../roam/admission";
 
 // The project fixture is not a Git worktree. Keep discovery in process.
 vi.mock("../../../db-core/src/native-paths", async importOriginal => ({
@@ -50,9 +51,9 @@ it("delivers milestones from a real host grant through the workspace entry point
   const db = open(selected.dbPath);
   installLedgerDb(db, "local");
   db.exec("INSERT INTO sessions(id,started_at,origin_machine) VALUES ('parent',1,'local')");
-  const host: LedgerHostSession = { kind: "parent", ctx: { cwd, sessionManager: { getSessionId: () => "parent" } },
-    db, globalDb, admission: { kind: "ordinary", home: null, blockers: [] } };
-  const resolveGrant = createLedgerAuthority(() => host);
+  const host: LedgerHostSession & { admission: Admission; globalDb: Db } = { kind: "parent", ctx: { cwd, sessionManager: { getSessionId: () => "parent" } },
+    db, globalDb, project: selected, admission: { kind: "ordinary", home: null, blockers: [] } };
+  const resolveGrant = createLedgerAuthority(() => host.admission.kind === "ordinary" ? host : undefined);
   const grant = resolveGrant();
   expect(grant).toBeDefined();
   if (!grant) throw new Error("host grant unavailable");

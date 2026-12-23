@@ -119,7 +119,7 @@ function logicalInventory(inventory: LegacyInventory): string {
   return canonicalScopedJson({ version, scope, machine, stream, storeKey, head, schema, tables });
 }
 
-function backupSha(path: string): Sha {
+export function backupSha(path: string): Sha {
   const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
     const stat = fstatSync(fd);
@@ -366,7 +366,7 @@ export function verifyCommittedFile(file: CheckedFile, hub: MachineId, exportHom
 }
 
 /** A receiver with unpinned expectations must wait for the complete proof exchange. */
-function finishCommittedFile(db: Db, file: CheckedFile): void {
+export function finishCommittedFile(db: Db, file: CheckedFile): void {
   if (readUpgrade(db).kind === "native") return confirmNativeReadback(db);
   if (file.inventory.scope !== "worktree" || file.roots.some(cut => cut.kind === "waiting")) return;
   const results: Completion[] = file.roots.map(cut => {

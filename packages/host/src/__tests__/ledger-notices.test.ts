@@ -28,7 +28,7 @@ import type { SessionId } from "../../../herdr/src/contracts.js";
 import { readNotifications, storeNotification } from "../notifications/store";
 import { reportNotices, type ReportNotice, type NoticeSink } from "../ledger/notices";
 
-const parent: Owner = { project: "worktree:example:main", sessionId: "parent", home: "native" };
+const parent: Owner = { project: "worktree:example:main", sessionId: "parent" };
 const other = { ...parent, sessionId: "other" };
 const current = () => true;
 

@@ -242,14 +242,15 @@ function ledgerTools(registered = false, reserveFirst = false, missingBeforeFirs
   setGlobalDbPathForTests(globalDb.raw.name);
   const cwd = join(fixture.root, "selected");
   mkdirSync(cwd);
-  const db = openDbAt(resolveProjectReadOnlyIn(globalDb, cwd, "parent").dbPath, "worktree");
+  const selectedProject = resolveProjectReadOnlyIn(globalDb, cwd, "parent");
+  const db = openDbAt(selectedProject.dbPath, "worktree");
   handles.push(db);
   installLedgerSchema(db);
   installLedgerReviewSchema(db);
   installLedgerSnapshotSchema(db);
   installLedgerPublicationSchema(db);
   const ctx = { cwd, sessionManager: { getSessionId: () => "parent" } };
-  const host: LedgerHostSession = { kind: "parent", db, globalDb, ctx, admission: { kind: "ordinary", home: null, blockers: [] } };
+  const host: LedgerHostSession & { globalDb: Db } = { kind: "parent", db, globalDb, ctx, project: selectedProject };
   const current = createLedgerAuthority(() => host);
   const project = registered ? "worktree:example:main" : cwd;
   if (registered) {
@@ -258,7 +259,7 @@ function ledgerTools(registered = false, reserveFirst = false, missingBeforeFirs
   }
   for (const sessionId of ["parent", "other"]) {
     db.prepare("INSERT INTO sessions(id,started_at,origin_machine) SELECT ?,1,machine_id FROM roam_meta").run(sessionId);
-    const owner = { sessionId, project, home: "native" } as const;
+    const owner = { sessionId, project } as const;
     if (reserveFirst && sessionId === "parent") requestReport(db, owner, { eventId: "before-work", ready: false });
     if (missingBeforeFirst && sessionId === "parent") {
       db.prepare(`INSERT INTO ledger_owners(project,session_id,revision,next_number) VALUES (?,?,?,1)
@@ -377,7 +378,7 @@ it("marks a registered store incomplete when its owner history has a gap", async
   expect(partial.structuredContent.hits).toHaveLength(2);
   expect(partial.structuredContent.incomplete).toBe(true);
   expect(partial.content[0].text).toContain("Incomplete results");
-  commitChange(host.db, { project: "worktree:example:main", sessionId: "parent", home: "native" },
+  commitChange(host.db, { project: "worktree:example:main", sessionId: "parent" },
     { op: "add", operationId: "after-gap", goal: "needle after gap", doneWhen: "Verified", next: "Check" });
   const internalGap = await search(args, true);
   expect(internalGap.structuredContent.hits).toHaveLength(4);
@@ -410,7 +411,7 @@ it("accepts a report reservation before work but still detects later gaps", asyn
 
 it("does not report a gap after publishing a reserved first revision with later work", async () => {
   const { search, host } = ledgerTools(true, true);
-  const owner = { project: "worktree:example:main", sessionId: "parent", home: "native" } as const;
+  const owner = { project: "worktree:example:main", sessionId: "parent" } as const;
   const request = requestReport(host.db, owner, { eventId: "before-work", ready: false });
   const work = host.db.prepare("SELECT id, revision FROM ledger_work WHERE session_id='parent'").get() as { id: string; revision: number };
   const snapshot = leaseSnapshot(host.db, owner, request, "reporter", { previous, previousRow, unresolved, isCurrentRun: () => true });
@@ -446,7 +447,7 @@ it("does not report a missing revision when two events have the same revision", 
 
 it("distinguishes a bounded history check from an observed gap", async () => {
   const { search, host } = ledgerTools(true);
-  const owner = { project: "worktree:example:main", sessionId: "parent", home: "native" } as const;
+  const owner = { project: "worktree:example:main", sessionId: "parent" } as const;
   const id = host.db.prepare("SELECT id FROM ledger_work WHERE session_id='parent'").pluck().get() as string;
   let revision = 1;
   const update = () => {

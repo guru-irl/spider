@@ -1,9 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { parseLedger } from "@spider/ledger";
 import { existsSync } from "node:fs";
-import { SCHEMA_VERSION, openGlobal, type Db, type ProjectInfo } from "@spider/db-core";
-import { upgradeDiagnostic } from "@spider/db-core/roam/upgrade-diagnostic";
-import { LedgerUpgradeHold, type UpgradeHold } from "@spider/db-core/roam/upgrade-state";
+import { assertLedgerConversionComplete, LedgerConversionUnfinished, SCHEMA_VERSION, type Db, type ProjectInfo } from "@spider/db-core";
 import { upsertSession } from "../hooks";
 import type { UsageSinkFactory } from "@spider/models";
 import { controlConfig } from "../control";
@@ -14,11 +12,11 @@ import { cwdOf, sessionIdOf } from "../session-context";
 import { openSessionHistoryDb, openSessionRunDb, preparedForBackgroundWrites } from "../session-run-db";
 import { createLedgerAuthority, type LedgerGrant, type LedgerHostSession } from "./authority";
 import { emptyStatus, startsReport } from "./status-action";
-import { createReportRuntime, type ReportRuntime } from "./report-runtime";
+import { createReportRuntime, type ReportRuntime, type ReportRuntimeOptions } from "./report-runtime";
 import { createReportPreferences, type ReportPreferenceStore } from "./report-preferences";
 import { createLedgerRunRuntime, type LedgerRunRuntime } from "./run-runtime";
 
-interface Stores { db: Db; globalDb: Db; project: ProjectInfo }
+interface Stores { db: Db; project: ProjectInfo }
 interface Activation extends Stores {
   ctx: ExtensionContext;
   sessionId: string;
@@ -33,6 +31,7 @@ export interface ParentLedgerPorts {
   schedule?(task: () => void): void;
   usage?(sessionId: string): UsageSinkFactory;
   appendEntry?: ExtensionAPI["appendEntry"];
+  share?: ReportRuntimeOptions["share"];
 }
 
 export interface ParentLedger {
@@ -43,7 +42,6 @@ export interface ParentLedger {
   matches(ctx: unknown): boolean;
   empty(ctx: unknown): boolean;
   prepare(ctx: unknown, args: SpiderArgs, toolCallId: string): Promise<void>;
-  hold(ctx: unknown): string | undefined;
   status(ctx: unknown, args: SpiderArgs, toolCallId: string): ReturnType<ReportRuntime["status"]> | undefined;
   refresh(): Promise<void>;
   recover(): void | Promise<void>;
@@ -53,14 +51,11 @@ export interface ParentLedger {
 }
 
 function openStores(cwd: string, sessionId: string): Stores {
-  const globalDb = openGlobal();
-  try { return { ...openSessionRunDb(cwd, sessionId, undefined, "deferred"), globalDb }; }
-  catch (error) { globalDb.close(); throw error; }
+  return openSessionRunDb(cwd, sessionId, undefined, "deferred");
 }
 
 function close(stores: Stores | undefined) {
   try { stores?.db.close(); } catch { /* already retired */ }
-  try { stores?.globalDb.close(); } catch { /* borrowed registry */ }
 }
 
 // A missing history destination must leave intents pending, not disable the
@@ -82,38 +77,11 @@ export function createParentLedger(
   // An absent native store is not a grant. Keep its selection only until
   // the first write; activation still has to pass every authority check.
   let missing: Pick<Activation, "ctx" | "sessionId" | "cwd" | "project"> | undefined;
+  let unfinished: { ctx: ExtensionContext; sessionId: string; cwd: string; error: LedgerConversionUnfinished } | undefined;
   let paused = true, disposed = false;
   let startReason: string | null = null;
   let generation = 0;
   let draining: Promise<void> | undefined;
-  let bindingHold: UpgradeHold | undefined;
-  let held: { session: string; cwd: string; message: string; warned: boolean } | undefined;
-
-  function recordHold(ctx: ExtensionContext, source: UpgradeHold, db?: Db) {
-    const session = sessionIdOf(ctx), cwd = cwdOf(ctx);
-    if (!session || !cwd) return;
-    let detail: UpgradeHold | undefined;
-    try { detail = db && upgradeDiagnostic(db, session)[0]; } catch { /* Explain the unavailable evidence below. */ }
-    const safe = (value: string) => /^[a-z0-9_.:-]{1,256}$/i.test(value) ? value : "unknown";
-    const machine = safe(detail?.machine ?? source.machine), store = safe(detail?.store ?? source.store);
-    // Only the diagnostic's fixed descriptions are displayable; an arbitrary
-    // error or database record can contain a path or private work text.
-    const needs = detail?.needs ?? "Verify the local upgrade proof and required receipts.";
-    const message = `Ledger held for parent on ${machine} (${store}). ${needs} Run spider roam doctor.`;
-    const warned = held?.session === session && held.cwd === cwd && held.warned;
-    held = { session, cwd, message, warned };
-    if (ctx.hasUI && !warned) {
-      try { ctx.ui.notify(message, "warning"); held.warned = true; } catch { /* Retry when a UI is available. */ }
-    }
-  }
-  function hold(ctx: unknown): string | undefined {
-    try {
-      const live = context();
-      return held && live && sessionIdOf(ctx) === held.session && cwdOf(ctx) === held.cwd &&
-        sessionIdOf(live) === held.session && cwdOf(live) === held.cwd ? held.message : undefined;
-    } catch { return; }
-  }
-
   function matches(ctx: unknown): boolean {
     try {
       return !!active && active.ctx === context() && active.sessionId === sessionIdOf(ctx) && active.cwd === cwdOf(ctx);
@@ -124,6 +92,11 @@ export function createParentLedger(
       missing.cwd === cwdOf(ctx) && ordinaryWorkAllowed(gate.inspect());
   }
   async function prepare(ctx: unknown, args: SpiderArgs, toolCallId: string) {
+    if (unfinished && (args.action === "ledger" || args.action === "status") && unfinished.ctx === context() &&
+        unfinished.sessionId === sessionIdOf(ctx) && unfinished.cwd === cwdOf(ctx)) {
+      await refresh();
+      if (unfinished) throw unfinished.error;
+    }
     let write = args.action === "status" && startsReport(args, toolCallId);
     if (args.action === "ledger") {
       try { write = !["list", "view", "steps", "history", "evidence", "field", "search"].includes(parseLedger(args, toolCallId).op); }
@@ -147,19 +120,17 @@ export function createParentLedger(
   function liveLedgerSession(): LedgerHostSession | undefined {
     const admission = gate.inspect();
     if (!active || active.lifetime.signal.aborted || !ordinaryWorkAllowed(admission) || !matches(active.ctx)) return;
-    const { ctx, db, globalDb } = active;
-    return { kind: "parent", ctx, admission, db, globalDb };
+    const { ctx, db, project } = active;
+    return { kind: "parent", ctx, db, project };
   }
-  const resolve = createLedgerAuthority(liveLedgerSession, value => { bindingHold = value; });
+  const resolve = createLedgerAuthority(liveLedgerSession);
   // The resolver can issue a new owner after a transient failure. Never let
   // writes resume on a pair whose milestone binding was already revoked.
   function current(): LedgerGrant | undefined {
     const pair = active;
-    bindingHold = undefined;
     const grant = resolve();
     if (!pair) return;
     if (!grant || (pair.owner && pair.owner !== grant.owner)) {
-      if (bindingHold) recordHold(pair.ctx, bindingHold, pair.db);
       pair.lifetime.abort();
       return;
     }
@@ -174,6 +145,7 @@ export function createParentLedger(
   function retire() {
     generation++;
     missing = undefined;
+    unfinished = undefined;
     const previous = active;
     active = undefined;
     current();
@@ -194,34 +166,39 @@ export function createParentLedger(
     const ctx = context();
     if (disposed || paused || !ctx || !ordinaryWorkAllowed(gate.inspect())) return;
     let stores: Stores | undefined;
+    let target: { sessionId: string; cwd: string } | undefined;
     try {
       const sessionId = sessionIdOf(ctx), cwd = cwdOf(ctx);
       if (!sessionId || !cwd) return;
+      target = { sessionId, cwd };
       stores = (ports.open ?? openStores)(cwd, sessionId);
       if (!stores) return;
       if (stores.db.raw.memory) {
-        if (!gate.inspect().home && !stores.project.catalogUnavailable && stores.project.storage === "native" && !stores.project.storeKeys) {
-          missing = { ctx, sessionId, cwd, project: stores.project };
-        }
+        missing = { ctx, sessionId, cwd, project: stores.project };
         return;
       }
       if (Number(stores.db.pragma("user_version")) !== SCHEMA_VERSION) return;
+      assertLedgerConversionComplete(stores.db);
       if (preparedForBackgroundWrites(stores.project)) {
         upsertSession(stores.db, sessionId, ctx, startReason);
       } else if (!stores.db.prepare("SELECT 1 FROM sessions WHERE id=?").get(sessionId)) {
-        if (!gate.inspect().home && !stores.project.catalogUnavailable && stores.project.storage === "native" && !stores.project.storeKeys) {
-          missing = { ctx, sessionId, cwd, project: stores.project };
-        }
+        missing = { ctx, sessionId, cwd, project: stores.project };
         return;
       }
       active = { ...stores, ctx, sessionId, cwd, lifetime: new AbortController() };
       stores = undefined;
       if (!current()) { retire(); return; }
-      held = undefined;
       const { project, lifetime } = active;
       if (ports.appendEntry) active.preferences = createReportPreferences({ appendEntry: ports.appendEntry }, ctx);
+      let warnedShare = false;
       active.reports = createReportRuntime(current, {
-        preferences: active.preferences,
+        preferences: active.preferences, share: ports.share,
+        warnShareFailed() {
+          if (!warnedShare && ctx.hasUI && !lifetime.signal.aborted && matches(ctx)) {
+            warnedShare = true;
+            ctx.ui.notify("Status published in /status. Could not save the Reports copy. Check report delivery, then refresh.", "warning");
+          }
+        },
         warnInstructionsOmitted() {
           if (ctx.hasUI && !lifetime.signal.aborted && matches(ctx)) {
             ctx.ui.notify("Part of this report had no room for your writing instructions. All required facts were kept.", "warning");
@@ -238,8 +215,15 @@ export function createParentLedger(
         onBindingChange();
       }
     } catch (error) {
-      if (error instanceof LedgerUpgradeHold) recordHold(ctx, error.hold, stores?.db);
-      await retire(); // Unavailable storage must not stop ordinary work.
+      // Openers may wrap the conversion error to add their own context.
+      let cause: unknown = error;
+      while (cause instanceof Error && !(cause instanceof LedgerConversionUnfinished) && cause.cause !== cause) cause = cause.cause;
+      const pending = retire();
+      const failedTurn = generation;
+      if (pending) await pending;
+      if (cause instanceof LedgerConversionUnfinished && target && generation === failedTurn && context() === ctx && !paused && !disposed) {
+        unfinished = { ctx, ...target, error: cause };
+      }
     }
     finally { close(stores); }
   }
@@ -248,7 +232,7 @@ export function createParentLedger(
     runs.recover();
   }
   return {
-    current, runs, matches, empty, prepare, hold, refresh, recover,
+    current, runs, matches, empty, prepare, refresh, recover,
     status(ctx, args, toolCallId) {
       if (missing && empty(ctx)) return emptyStatus(args,
         ports.appendEntry && createReportPreferences({ appendEntry: ports.appendEntry }, missing.ctx));
@@ -259,6 +243,6 @@ export function createParentLedger(
     get reportTable() { return active?.preferences?.read().table ?? false; },
     pause() { paused = true; return retire(); },
     resume(reason) { if (reason !== undefined) startReason = reason; paused = false; return refresh(); },
-    dispose() { disposed = true; held = undefined; const pending = retire(); runs.dispose(); return pending; },
+    dispose() { disposed = true; const pending = retire(); runs.dispose(); return pending; },
   };
 }

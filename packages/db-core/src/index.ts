@@ -5,8 +5,8 @@ export { openSqliteRaw, preflightNativeReload, type NativeReloadCheck } from "./
 export { paths, projectRoot, repoRoot, worktreeRoot } from "./paths";
 export { appendPrivateWorktreeLog, assertOwnedDirectoryChain, ensurePrivateWorktreeDirectory } from "./private-worktree-files";
 export type { Scope } from "./paths";
-export { migrate, SCHEMA_VERSION } from "./migrate";
-export { installLedgerSchema } from "./ledger-schema";
+export { migrate, prepareLegacyDeploy, SCHEMA_VERSION } from "./migrate";
+export { assertLedgerConversionComplete, installLedgerSchema, ledgerProject, LedgerConversionUnfinished } from "./ledger-schema";
 export { installLedgerReviewSchema } from "./ledger-review-schema";
 export { installLedgerSnapshotSchema } from "./ledger-snapshot-schema";
 export { installLedgerPublicationSchema } from "./ledger-publication-schema";

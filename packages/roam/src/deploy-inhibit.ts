@@ -35,11 +35,18 @@ export async function callPinnedCore(socket:string, coreId:string, method:"event
   if ((method !== "events.subscribe" && method !== "server.status") || !params || typeof params !== "object" || Array.isArray(params) || Object.keys(params).length !== 0) throw Error("core-unverified");
   return coreRequest(socket,coreId,method,params);
 }
-async function coreRequest(socket:string, coreId:string, method:"events.subscribe"|"server.status"|"terminal.keep", params:Record<string,unknown>, beforeSend?:()=>void):Promise<unknown> {
+export function terminalKeep(socket:string,coreId:string,terminal:string,keep:boolean):Promise<unknown> {
+  return coreRequest(socket,coreId,'terminal.keep',{terminal,keep});
+}
+export function replayTerminal(socket:string,coreId:string,record:import('./deploy-terminal-record').TerminalDefinition):Promise<unknown> {
+  const {argv,cwd,labels,keep,restart_env:env}=record;
+  return coreRequest(socket,coreId,'terminal.run',{argv,cwd,labels,keep,env,no_parent:true,no_notify:true,outlive_parent:true});
+}
+async function coreRequest(socket:string, coreId:string, method:"events.subscribe"|"server.status"|"terminal.keep"|"terminal.run", params:Record<string,unknown>, beforeSend?:()=>void):Promise<unknown> {
   const terminal = method === "terminal.keep";
   if (!isAbsolute(socket) || resolve(socket) !== socket || realpathSync(socket) !== socket || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$/.test(coreId) || !params || typeof params !== "object" || Array.isArray(params) ||
       terminal && (!exactKeys(params,["terminal","keep"]) || typeof params.terminal !== "string" || !registryId(params.terminal) || typeof params.keep !== "boolean") ||
-      !terminal && Object.keys(params).length !== 0) throw Error("core-unverified");
+      !terminal && method!=="terminal.run" && Object.keys(params).length !== 0) throw Error("core-unverified");
   privateDirectory(dirname(socket));
   const before = lstatSync(socket);
   if (!before.isSocket() || before.isSymbolicLink() || before.uid !== process.getuid?.()) throw Error("core-unverified");
@@ -76,7 +83,7 @@ async function coreRequest(socket:string, coreId:string, method:"events.subscrib
           if (end < 0) return;
           const bytes = pending.subarray(0,end); pending = pending.subarray(end+1);
           const reply = strictFleetJson(bytes) as {jsonrpc?:unknown;id?:unknown;result?:unknown;error?:unknown};
-          if (!reply || reply.jsonrpc !== "2.0" || reply.id !== stage+1 || Object.hasOwn(reply,"error") || !Object.hasOwn(reply,"result")) return finish(Error("core-reply-invalid"));
+          if (!reply || reply.jsonrpc !== "2.0" || reply.id !== stage+1 || Object.hasOwn(reply,"error") || !Object.hasOwn(reply,"result")) return finish(Error("core-reply-invalid" + (reply && Object.hasOwn(reply,"error") ? `: ${JSON.stringify(reply.error).slice(0,300)}` : "")));
           if (stage === 0) {
             const hello = reply.result as {generation?:unknown;core?:{id?:unknown};methods?:unknown;framed?:unknown};
             if (!hello || hello.generation !== 1 || hello.core?.id !== coreId || !Array.isArray(hello.methods) || !hello.methods.includes(method) || hello.framed !== false || !sameSocket()) return finish(Error("core-drift"));

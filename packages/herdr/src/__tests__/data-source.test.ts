@@ -35,7 +35,7 @@ import type { Owner, SessionFeed } from '../contracts.js';
 const root = resolve('.spider/scratch/h/ds');
 let dir: string;
 let owner: Owner;
-const parent = { project: 'worktree:fixture:main', sessionId: 'session-a', home: 'native' } as const;
+const parent = { project: 'worktree:fixture:main', sessionId: 'session-a' } as const;
 const add = (goal: string) => ({ op: 'add' as const, operationId: goal, goal, next: 'Check results', doneWhen: 'Verified' });
 let ownedId: string;
 let db: Db; let globalDb: Db; let repoDb: Db; let scheduler: SessionScheduler; let options: HostDataSourceOptions; let ownedRunId: string; let globalApprovalId: string;

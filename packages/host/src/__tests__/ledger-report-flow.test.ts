@@ -38,14 +38,15 @@ function fixture(timeoutMs = 30_000) {
   installLedgerDb(globalDb, machine, "global");
   const cwd = join(root, "selected");
   mkdirSync(cwd);
-  const { dbPath } = resolveProjectReadOnlyIn(globalDb, cwd, "parent");
+  const project = resolveProjectReadOnlyIn(globalDb, cwd, "parent");
+  const { dbPath } = project;
   const db = openDb(dbPath);
   handles.push(db);
   installLedgerDb(db, machine);
   db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES ('parent',1,?)").run(machine);
-  const host: LedgerHostSession = { kind: "parent", db, globalDb, ctx: { cwd, sessionManager: { getSessionId: () => "parent" } },
+  const host: LedgerHostSession & { admission: { kind: string; home: null; blockers: never[] } } = { kind: "parent", db, project, ctx: { cwd, sessionManager: { getSessionId: () => "parent" } },
     admission: { kind: "ordinary", home: null, blockers: [] } };
-  const current = createLedgerAuthority(() => host);
+  const current = createLedgerAuthority(() => host.admission.kind === "ordinary" ? host : undefined);
   const grant = current()!;
   const jobs: Promise<ReportOutcome>[] = [];
   const model: { resolve(): ReporterModels | undefined } = { resolve: () => undefined };
@@ -250,6 +251,8 @@ function holdModel() {
 it("does not let a lost and restored parent grant publish a late answer", async () => {
   const { host, current, started, finish, jobs, flow, pending, notices } = holdModel();
   await started;
+  const lease = (pending() as { lease_id: string }).lease_id;
+  expect(lease).toEqual(expect.any(String));
   host.kind = "worker";
   expect(current()).toBeUndefined();
   host.kind = "parent";
@@ -257,18 +260,20 @@ it("does not let a lost and restored parent grant publish a late answer", async 
   finish(summary());
   expect(await jobs[0]).toEqual({ status: "pending" });
   expect(() => flow.request({ ...refresh, eventId: "old" })).toThrow();
-  expect(pending()).toMatchObject({ lease_id: null });
+  expect(pending()).toMatchObject({ lease_id: lease });
   expect(notices()).toEqual([]);
 });
 
 it("cancels a stalled provider and refuses its late answer", async () => {
   const { lifetime, started, finish, jobs, pending, notices } = holdModel();
   const signal = await started;
+  const lease = (pending() as { lease_id: string }).lease_id;
+  expect(lease).toEqual(expect.any(String));
   lifetime.abort();
   expect(signal.aborted).toBe(true);
   expect(await jobs[0]).toEqual({ status: "pending" });
   finish(summary());
-  expect(pending()).toMatchObject({ lease_id: null });
+  expect(pending()).toMatchObject({ lease_id: lease });
   expect(notices()).toEqual([]);
 });
 

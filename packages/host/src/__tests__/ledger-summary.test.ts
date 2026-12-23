@@ -7,7 +7,7 @@ import { installLedgerDb } from "./fixtures/ledger-db";
 import { scratchDbPath } from "@spider/db-core/testutil";
 import { expect, it, onTestFinished, vi } from "vitest";
 import type { SessionId } from "../../../herdr/src/contracts";
-import { commitChange, requestReport, type Owner } from "@spider/ledger";
+import { assertOwner, commitChange, requestReport, type Owner } from "@spider/ledger";
 import { DecisionSession } from "../decisions/session";
 import { openDecisionStore } from "../decisions/store";
 import { readLedgerFeed } from "../herdr/ledger-feed";
@@ -16,7 +16,7 @@ import type { LedgerGrant } from "../ledger/authority";
 import { registerHumanLedger } from "../ledger/human";
 
 const sessionId = "parent" as SessionId;
-const owner = { project: "example", sessionId, home: "native" } as const;
+const owner = { project: "example", sessionId } as const;
 const other = { ...owner, sessionId: "other" };
 const add = (goal: string) => ({ op: "add", operationId: goal, goal, doneWhen: "Verified", next: "Check" } as const);
 
@@ -38,7 +38,10 @@ function fixture() {
   const changes = () => db.prepare("SELECT total_changes()").pluck().get() as number;
   let admitted = true;
   const current = (): LedgerGrant | undefined => admitted ? { db, owner,
-    reader: { kind: "parent", owner, indexRevision: changes() }, assertCanWrite() { throw Error("Passive view"); } } : undefined;
+    reader: { kind: "parent", owner, indexRevision: changes() }, assertCanWrite() {
+      if (!admitted) throw Error("Session retired");
+      assertOwner(db, owner);
+    } } : undefined;
   const human = registerHumanLedger({ registerCommand() {} }, current, () => session, "text");
   dispose = human.dispose;
   let component!: Component;

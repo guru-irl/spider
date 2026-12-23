@@ -2,13 +2,15 @@ import { createHash } from "node:crypto";
 import { lstatSync } from "node:fs";
 import { basename, dirname, isAbsolute } from "node:path";
 import type { Db } from "../db";
+import { LedgerConversionUnfinished, nativeReadbackPending } from "../ledger-schema";
 import { isRoamUuid, storeScope } from "./codec";
 import { canonicalScopedJson, readScopedStoreIdentity, scopedFileIdentity, scopedHomeDigest } from "./scoped-prefix";
+import { deployCut, recheckDeploy } from "./upgrade-deploy";
 import { confirmedCut } from "./upgrade-evidence";
 import { assertHomeHistory, homeHistory } from "./upgrade-history";
 import { isEventTable, projectRunEvents } from "./upgrade-event-evidence";
 import { EVIDENCE_PART_LIMIT, estimateEvidenceTables } from "./upgrade-budget";
-import { checkNativeRows, nativeLedgerDigest } from "./ledger-seed";
+import { checkNativeRows } from "./ledger-seed";
 import { describeNativeEnrollment, unresolvedDependencies, verifySeedHistory } from "./upgrade-readback";
 import type { CheckedFile, Completion, Cut, Entry, Plan, Release, RootProof, Sha, StoreAck, StoreProof } from "./upgrade-contracts";
 import type { MachineId, Scope, StoreKey } from "./types";
@@ -108,11 +110,9 @@ function validLocalBinding(value: unknown, key: unknown, machine: unknown): valu
     cut.machine === value.hub && cut.machine !== machine && cut.key === key && isRoamUuid(cut.stream);
 }
 
-/** Read the local store record; missing or malformed proof is never fresh proof. */
-export function readUpgrade(db: Db): StoreProof {
-  const row = db.prepare('SELECT proof FROM main.roam_ledger_upgrade WHERE k=?').get('["store"]') as { proof: unknown } | undefined;
-  if (!row || typeof row.proof !== "string") throw new Error("Missing store proof");
-  const value: unknown = JSON.parse(row.proof);
+function decodeStoreProof(encoded: unknown): StoreProof {
+  if (typeof encoded !== "string") throw new Error("Missing store proof");
+  const value: unknown = JSON.parse(encoded);
   if (!object(value)) throw new Error("Malformed store proof");
   const base = ["instance", "key", "kind", "machine", "scope", "stream", "version"];
   const initial = value.kind === "fresh" || value.kind === "noLegacy";
@@ -126,7 +126,7 @@ export function readUpgrade(db: Db): StoreProof {
     ...(hasBinding ? ["binding"] : []), ...(hasSessions ? ["sessions"] : [])]) && validBinding && validSessions &&
     text(value.key) && sha(value.release) && sha(value.manifest) && sha(value.backup) && sha(value.inventory) && sha(value.roots) &&
     (value.cut === null || validCut(value.cut)) && validDispositions(value.dispositions);
-  if (canonicalScopedJson(value) !== row.proof || value.version !== 1 ||
+  if (canonicalScopedJson(value) !== encoded || value.version !== 1 ||
       !(initial && fields(value, base) || validUpgrade) ||
       (value.scope !== "global" && value.scope !== "repo" && value.scope !== "worktree") ||
       !sha(value.instance) || !text(value.machine) || typeof value.key !== "string" || value.key.includes("\0") ||
@@ -134,6 +134,12 @@ export function readUpgrade(db: Db): StoreProof {
     throw new Error("Malformed or unsupported store proof");
   }
   return value as unknown as StoreProof;
+}
+
+/** Read the local store record; missing or malformed proof is never fresh proof. */
+export function readUpgrade(db: Db): StoreProof {
+  const row = db.prepare('SELECT proof FROM main.roam_ledger_upgrade WHERE k=?').get('["store"]') as { proof: unknown } | undefined;
+  return decodeStoreProof(row?.proof);
 }
 
 /** Missing binding is pending; a malformed or replaced local store is an error. */
@@ -524,10 +530,8 @@ export function assertPlannedStore(globalDb: Db, key: StoreKey, db: Db): void {
   }
 }
 
-function holdRoot(db: Db, project: string, root: string): never {
-  const meta = db.prepare("SELECT machine_id FROM roam_meta WHERE id=1").get() as { machine_id?: unknown } | undefined;
-  throw new LedgerUpgradeHold({ code: "root-unavailable", machine: text(meta?.machine_id) ? meta.machine_id : "unknown",
-    store: project, root, needs: "Verify the root result and its release before using Ledger." });
+function refuseMoveBinding(project: string, root: string): never {
+  throw new Error(`Ledger move binding unavailable for ${project}, session ${root}`);
 }
 
 function proofDigest(value: unknown): Sha {
@@ -605,7 +609,8 @@ function postCutRoot(db: Db, project: string, root: string, globalDb?: Db, offer
       AND s.origin_machine=? AND m.id=1 AND m.store_key IS ? AND m.importing=0 AND m.problem IS NULL
       AND NOT EXISTS (SELECT 1 FROM roam_sessions WHERE session_id=s.id AND (m.store_key IS NULL OR state<>'active' OR epoch<>1))`)
       .get(root, proof.machine, proof.kind === "native" ? null : project)) throw new Error("Missing root proof");
-    if (nativeLedgerDigest(db, owner) !== rows) throw new Error("Unexpected existing Ledger rows");
+    // The session was absent from the checked conversion cut; rows written
+    // since that cut are current data, not evidence about the old snapshot.
     db.prepare("INSERT INTO main.roam_ledger_upgrade(k,proof) VALUES (?,?)").run(tuple, encoded);
     return value;
   };
@@ -649,18 +654,18 @@ function nativeReadback(db: Db, proof: StoreProof): boolean {
   return true;
 }
 
-/** Only migration may finish an interrupted native readback. Diagnostic
- * readers and ordinary access checks must not repair missing evidence. */
+/** Finish an interrupted native conversion before the opened store can be used. */
 export function resumeNativeReadback(db: Db, scope: Scope, machine?: MachineId): void {
-  if (db.raw.readonly || db.raw.inTransaction) return;
+  if (!nativeReadbackPending(db)) return;
   try {
     const proof = readUpgrade(db);
-    if (proof.kind !== "native" || proof.scope !== scope || machine && proof.machine !== machine || nativeReadback(db, proof)) return;
+    if (proof.kind !== "native" || proof.scope !== scope || machine && proof.machine !== machine) throw new Error("Native conversion identity changed");
+    if (nativeReadback(db, proof)) return;
+    if (db.raw.readonly || db.raw.inTransaction) throw new Error("Native readback requires a writable store");
     assertRoamMetadata(db);
     confirmNativeReadback(db);
-  } catch {
-    // Preserve the startup hold and its diagnostic for absent or invalid evidence.
-    assertStartupUpgradeSafe(db, 15, machine, scope);
+  } catch (cause) {
+    throw new LedgerConversionUnfinished(db.raw.name, cause);
   }
 }
 
@@ -692,7 +697,7 @@ function verifiedResult(db: Db, key: StoreKey, sessionId: string, proof: StorePr
       ack.generation !== binding.generation || ack.manifest !== proof.manifest ||
       canonicalScopedJson(ack.receiver) !== canonicalScopedJson({ ...readScopedStoreIdentity(db), instance: proof.instance }) ||
       !ack.entries.some(entry => entry.kind === "verified" && entry.root === sessionId && entry.result === value.result &&
-        entry.rows === value.rows)) return holdRoot(db, key, sessionId);
+        entry.rows === value.rows)) return refuseMoveBinding(key, sessionId);
   verifySeedHistory(db, value);
   return value;
 }
@@ -700,7 +705,6 @@ function verifiedResult(db: Db, key: StoreKey, sessionId: string, proof: StorePr
 /** Keep the original project identity intact when its Ledger rows acquire a store key. */
 export function nativeSeedProject(db: Db): string | undefined {
   if (!db.prepare("SELECT 1 FROM main.sqlite_schema WHERE name='roam_ledger_upgrade'").get()) {
-    if (db.prepare("SELECT 1 FROM main.sqlite_schema WHERE name='ledger_standalone'").get()) return;
     throw new Error("Missing store proof before assignment");
   }
   const proof = readUpgrade(db);
@@ -727,79 +731,16 @@ export function closeNativeEnrollment(db: Db, project: string, key: StoreKey, ro
   return enrollment;
 }
 
-/** Read access to a verified replica does not confer membership or edit authority. */
-export function assertLedgerReady(db: Db, project: string, sessionId: string): void {
-  checkLedgerRoot(db, project, sessionId, db.raw.name);
-}
-
-/** Only for a diagnostic reader's verified copy. Never return a Db, grant or mutable binding. */
-export function diagnoseSnapshotRoot(db: Db, sourcePath: string, project: string, session: string): boolean {
-  if (!db.raw.readonly || !isAbsolute(sourcePath)) return false;
-  try {
-    if (Number(db.pragma("user_version")) !== 15) return false;
-    checkLedgerRoot(db, project, session, sourcePath);
-    return true;
-  } catch { return false; }
-}
-
-function checkLedgerRoot(db: Db, project: string, sessionId: string, source: string): void {
-  if (!text(project) || !text(sessionId)) throw new Error("Invalid Ledger owner");
-  try {
-    const proof = checkedFileProof(db, "worktree", undefined, source);
-    const meta = db.prepare("SELECT store_key, capture_enabled, roamable, importing, problem FROM roam_meta WHERE id=1").get() as
-      { store_key: string | null; capture_enabled: number; roamable: number; importing: number; problem: string | null } | undefined;
-    if (!meta || (meta.store_key !== null && meta.store_key !== project)) return holdRoot(db, project, sessionId);
-    if (!("manifest" in proof)) return;
-    const binding = (proof as StoreProof & { binding?: LocalBinding }).binding;
-    const root = readRoot(db, project, sessionId);
-    const owner = db.prepare(`SELECT s.parent_session_id, s.origin_machine, r.state, r.epoch FROM sessions s
-      LEFT JOIN roam_sessions r ON r.session_id=s.id WHERE s.id=?`).get(sessionId) as
-      { parent_session_id: string | null; origin_machine: string; state: string | null; epoch: number | null } | undefined;
-    if (!binding || !owner || owner.parent_session_id !== null || meta.importing !== 0 || meta.problem !== null ||
-        rootDigest(frozenRoots(db, proof.key), proof.sessions) !== proof.roots) return holdRoot(db, project, sessionId);
-    if (proof.kind === "native" && meta.store_key === null) {
-      if (root.kind !== "native" || root.owner.project !== project || proof.key !== project || root.enrollment ||
-          owner.state !== null || owner.origin_machine !== proof.machine || !nativeReadback(db, proof)) return holdRoot(db, project, sessionId);
-      return;
-    }
-    if (meta.store_key !== project || storeScope(project) !== "worktree" || meta.roamable !== 1 ||
-        proof.kind === "upgrade" && proof.key !== project) return holdRoot(db, project, sessionId);
-    const key = project as StoreKey, value = verifiedResult(db, key, sessionId, proof, binding, root);
-    const release = readRelease(db, key, sessionId);
-    if (root.kind === "waiting" && owner.origin_machine !== proof.machine && (owner.state === null ||
-        !release && binding.hub !== proof.machine && owner.state === "retired" && owner.epoch === value.epoch)) return;
-    const initializedBox = root.kind === "home" && proof.machine !== binding.hub && value.count === 0 &&
-      value.epoch === 1 && value.history.count === 1 && release?.tip.count === 2;
-    if (!release || release.result !== value.result || release.generation !== binding.generation ||
-        owner.state !== "active" || owner.epoch === null || owner.epoch < value.epoch || meta.capture_enabled !== 1 ||
-        (owner.epoch === value.epoch && (value.home.machine !== proof.machine || value.home.instance !== proof.instance ||
-          value.home.stream !== proof.stream || !initializedBox && canonicalScopedJson(release.tip) !== canonicalScopedJson(value.history)))) {
-      return holdRoot(db, project, sessionId);
-    }
-  } catch (error) {
-    if (error instanceof LedgerUpgradeHold) throw error;
-    holdRoot(db, project, sessionId);
-  }
-}
-
-/** Validate the store binding before the caller resolves its current home. */
-export function assertBoundUpgrade(globalDb: Db, db: Db, sessionId: string): void {
+/** Validate a keyed store binding for a move. */
+export function assertMoveBinding(globalDb: Db, db: Db, sessionId: string): void {
   const meta = db.prepare("SELECT store_key, capture_enabled, roamable, importing, problem FROM roam_meta WHERE id=1").get() as
     { store_key: string | null; capture_enabled: number; roamable: number; importing: number; problem: string | null } | undefined;
   const project = meta?.store_key ?? db.raw.name;
   try {
-    if (!text(sessionId) || !meta || meta.store_key !== null && storeScope(meta.store_key) !== "worktree") return holdRoot(db, project, sessionId);
+    if (!text(sessionId) || !meta || meta.store_key !== null && storeScope(meta.store_key) !== "worktree") return refuseMoveBinding(project, sessionId);
     const global = checkedFileProof(globalDb, "global"), local = checkedFileProof(db, "worktree");
-    if (global.machine !== local.machine) return holdRoot(db, project, sessionId);
-    if (meta.store_key === null) {
-      if (local.kind === "upgrade" || global.kind === "upgrade" || meta.importing !== 0 || meta.problem !== null ||
-          local.kind !== "native" && local.key !== "" ||
-          !db.prepare(`SELECT 1 FROM sessions s WHERE id=? AND parent_session_id IS NULL AND origin_machine=?
-            AND NOT EXISTS (SELECT 1 FROM roam_sessions r WHERE r.session_id=s.id)`).get(sessionId, local.machine) ||
-          globalDb.prepare("SELECT 1 FROM session_homes WHERE session_id=?").get(sessionId)) return holdRoot(db, project, sessionId);
-      assertLedgerReady(db, local.key || project, sessionId);
-      return;
-    }
+    if (global.machine !== local.machine) return refuseMoveBinding(project, sessionId);
+    if (meta.store_key === null) return refuseMoveBinding(project, sessionId);
     assertPlannedStore(globalDb, meta.store_key as StoreKey, db);
     const root = db.prepare("SELECT parent_session_id FROM sessions WHERE id=?").get(sessionId) as
       { parent_session_id: string | null } | undefined;
@@ -813,19 +754,18 @@ export function assertBoundUpgrade(globalDb: Db, db: Db, sessionId: string): voi
       const binding = readBinding(db), key = meta.store_key as StoreKey;
       if (!binding || !root || root.parent_session_id !== null || !catalog || catalog.importing !== 0 ||
           catalog.roamable !== 1 || catalog.problem !== null || rootDigest(frozenRoots(db, local.key), local.sessions) !== local.roots) {
-        return holdRoot(db, project, sessionId);
+        return refuseMoveBinding(project, sessionId);
       }
       const record = readRoot(db, key, sessionId), value = verifiedResult(db, key, sessionId, local, binding, record);
       const release = readRelease(binding.hub === global.machine ? globalDb : db, key, sessionId);
-      if (!release || release.result !== value.result || release.generation !== binding.generation) return holdRoot(db, project, sessionId);
+      if (!release || release.result !== value.result || release.generation !== binding.generation) return refuseMoveBinding(project, sessionId);
       if (home) assertHomeHistory(globalDb, binding.hub, sessionId, release.tip);
       else if (!(record.kind === "native" || record.kind === "home" && !value.count && value.home.machine === binding.hub) ||
           release.tip.count !== 0 || canonicalScopedJson(value.history) !== canonicalScopedJson(release.tip) ||
           globalDb.prepare("SELECT 1 FROM roam_changes WHERE entity='session_homes' AND row_key=?").get(sessionId)) {
-        return holdRoot(db, project, sessionId);
+        return refuseMoveBinding(project, sessionId);
       }
-      // The move gate also checks the current owner and destination. This predicate
-      // only proves the holder. Local edits still require assertLedgerReady.
+      // The move gate also checks the current owner and destination.
       return;
     }
     if (!root || root.parent_session_id !== null || !catalog || catalog.importing !== 0 || catalog.roamable !== 1 ||
@@ -833,12 +773,11 @@ export function assertBoundUpgrade(globalDb: Db, db: Db, sessionId: string): voi
         (home ? home.machine_id !== local.machine || !Number.isSafeInteger(home.epoch) || home.epoch < 1 ||
           home.state !== null && home.state !== "running" || home.destination !== null ||
           !owner || owner.state !== "active" || owner.epoch !== home.epoch || meta.capture_enabled !== 1 : !!owner)) {
-      return holdRoot(db, project, sessionId);
+      return refuseMoveBinding(project, sessionId);
     }
-    assertLedgerReady(db, project, sessionId);
   } catch (error) {
     if (error instanceof LedgerUpgradeHold) throw error;
-    holdRoot(db, project, sessionId);
+    refuseMoveBinding(project, sessionId);
   }
 }
 
@@ -957,7 +896,7 @@ export function assertInventoryTransaction(db: Db, inventory: LegacyInventory, m
 }
 
 export function assertCheckedTransaction(db: Db, checked: CheckedFile, options: { evidenceBudget?: boolean } = {}): void {
-  assertInventoryTransaction(db, checked.inventory, checked.machine, options);
+  if (!recheckDeploy(db, checked)) assertInventoryTransaction(db, checked.inventory, checked.machine, options);
 }
 
 /** Create storage before the converter pins roots in the version transaction. */
@@ -978,13 +917,22 @@ export function assertConvertibleInput(checked: CheckedFile): void {
     }
     return;
   }
+  const deploying = deployCut(inventory) !== undefined;
   const todos = inventory.tables.todos?.rows ?? [];
+  const converted = new Set<unknown>();
+  const byId = new Map<string, typeof dispositions[number]>();
+  for (const item of dispositions) if (item.instance === inventory.file.instance) {
+    if (byId.has(item.id)) throw new Error("Missing or ambiguous original disposition");
+    byId.set(item.id, item);
+  }
   for (const row of todos) {
+    const digest = proofDigest(row);
+    const match = byId.get(String(row.id));
+    if (!match || match.digest !== digest || !deploying && match.kind === "unresolved") throw new Error("Missing or ambiguous original disposition");
+    if (match.kind === "unresolved") continue;
+    if (match.kind === "convert") converted.add(row.session_id);
     if (!text(row.uuid)) throw new Error("Missing original UUID");
-    const matches = dispositions.filter(d => d.instance === inventory.file.instance && d.id === String(row.id) &&
-      d.digest === proofDigest(row) && d.kind !== "unresolved");
-    if (matches.length !== 1) throw new Error("Missing or ambiguous original disposition");
-    if (inventory.scope === "worktree" && matches[0].kind === "convert" && !roots.some(cut => cut.kind !== "waiting" &&
+    if (inventory.scope === "worktree" && match.kind === "convert" && !roots.some(cut => cut.kind !== "waiting" &&
         cut.rows.some(original => original.instance === inventory.file.instance && original.id === row.id))) {
       throw new Error("Missing selected worktree original");
     }
@@ -997,6 +945,8 @@ export function assertConvertibleInput(checked: CheckedFile): void {
       if (links.length !== 1 || !verified.has(links[0].root) || links[0].root === row.id) throw new Error("Unproved worktree session");
       continue;
     }
+    // A cold deploy leaves unproved sessions without a writable root.
+    if (deploying && !verified.has(String(row.id)) && !converted.has(row.id)) continue;
     if (row.parent_session_id === null && !verified.has(String(row.id)) &&
         !dispositions.some(d => d.kind === "retire" && todos.some(todo => todo.session_id === row.id && String(todo.id) === d.id))) {
       throw new Error("Unproved worktree session");
@@ -1037,7 +987,7 @@ export function installCheckedProof(db: Db, checked: CheckedFile, backup: Sha): 
   const proof: StoreProof = { version: 1, kind: native ? "native" : "upgrade", scope: inventory.scope,
     instance: inventory.file.instance, machine: checked.machine, key, stream: meta.stream_id, release: checked.release,
     manifest: checked.manifest, backup, inventory: inventory.digest as Sha, sessions, roots: rootDigest(roots, sessions),
-    cut: native ? null : confirmedCut(inventory), dispositions };
+    cut: native ? null : deployCut(inventory) ?? confirmedCut(inventory), dispositions };
   db.prepare("INSERT INTO main.roam_ledger_upgrade(k, proof) VALUES (?, ?)").run('["store"]', canonicalScopedJson(proof));
   readUpgrade(db);
   if (native) db.prepare("INSERT INTO main.roam_ledger_upgrade(k,proof) VALUES (?,?)")
@@ -1047,8 +997,10 @@ export function installCheckedProof(db: Db, checked: CheckedFile, backup: Sha): 
 
 /** A verified snapshot of a completed file can stand in for its old input on retry. */
 export function committedUpgrade(db: Db, file: CheckedFile, hub: MachineId): Sha {
-  const proof = checkedFileProof(db, file.inventory.scope, undefined, file.inventory.file.path);
-  const binding = (proof as StoreProof & { binding?: LocalBinding }).binding;
+  const current = checkedFileProof(db, file.inventory.scope, undefined, file.inventory.file.path);
+  if (current.kind === "native" && !nativeReadback(db, current)) throw new Error("Missing native readback");
+  const proof = current;
+  const binding = (current as StoreProof & { binding?: LocalBinding }).binding;
   const key = file.inventory.storeKey ?? file.inventory.nativeProject ?? file.globalRoot;
   if (Number(db.pragma("user_version")) !== 15 || !("inventory" in proof) || !binding ||
       proof.machine !== file.machine || proof.instance !== file.inventory.file.instance || proof.key !== key ||
@@ -1088,11 +1040,11 @@ function assertRoamMetadata(db: Db): void {
 }
 
 /** Refuse an unproved v14 store or older populated legacy table before startup writes. */
-export function assertStartupUpgradeSafe(db: Db, version: number, machine?: string, scope?: Scope): void {
+export function assertStartupUpgradeSafe(db: Db, version: number, machine?: string, scope?: Scope, ordinaryOpen = false): void {
   if (version >= 14 && db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='roam_meta'").get()) {
     assertRoamMetadata(db);
   }
-  if (version === 15) {
+  if (version === 15 && !ordinaryOpen) {
     try {
       const proof = readUpgrade(db);
       const meta = db.prepare("SELECT machine_id, store_key, stream_id FROM roam_meta WHERE id=1").get() as

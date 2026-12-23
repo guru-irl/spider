@@ -9,7 +9,7 @@ import { V13 } from "../../../db-core/src/__tests__/fixtures/historical-schemas"
 import { canonicalScopedJson, readScopedStoreIdentity } from "@spider/db-core/roam/scoped-prefix";
 import { upgradeDiagnostic } from "@spider/db-core/roam/upgrade-diagnostic";
 import { describeSeed } from "@spider/db-core/roam/upgrade-readback";
-import { assertLedgerReady, putRoot, readUpgrade, saveAck, saveBinding, saveRelease } from "@spider/db-core/roam/upgrade-state";
+import { putRoot, readUpgrade, saveAck, saveBinding, saveRelease } from "@spider/db-core/roam/upgrade-state";
 import type { Sha } from "@spider/db-core/roam/upgrade-contracts";
 import { openDiagnosticSnapshot } from "../diagnostic-snapshot";
 import { writeLocal } from "@spider/db-core/roam/local-state";
@@ -111,16 +111,14 @@ it.each(["old repo", "missing zero"] as const)("local doctor explains %s without
       putRoot(db, key, pending.root, { ...waiting, expected });
     }).immediate();
     const unverified = openDiagnosticSnapshot(file)!;
-    try { expect(upgradeDiagnostic(unverified, origin.root, file)).toMatchObject([{ code: "ledger-held" }]); }
+    try { expect(upgradeDiagnostic(unverified, origin.root, file)).toEqual([]); }
     finally { unverified.close(); }
     db.raw.transaction(() => saveAck(db, { receiver: readScopedStoreIdentity(db), generation: digest, manifest: digest,
       cuts: [home], entries: [{ kind: "verified", root: origin.root, result: value.result, rows: value.rows }] })).immediate();
-    expect(() => assertLedgerReady(db, key, origin.root)).not.toThrow();
     const snapshot = openDiagnosticSnapshot(file)!;
     try {
       expect(upgradeDiagnostic(snapshot, origin.root, global.raw.name)).toMatchObject([{ code: "proof-unavailable" }]);
       expect(upgradeDiagnostic(snapshot, origin.root, file)).toEqual([]);
-      expect(() => assertLedgerReady(snapshot, key, origin.root)).toThrow(/migration required/i);
     } finally { snapshot.close(); }
   }
   global.prepare("INSERT INTO projects(project_key,real_path,db_path,git_common_dir,created_at,last_seen_at) VALUES (?,?,?,?,1,1)")
@@ -129,12 +127,25 @@ it.each(["old repo", "missing zero"] as const)("local doctor explains %s without
   const before = readFileSync(file);
   const result = await runLocalDoctor({ root });
   const holds = result.diagnostics.filter(row => row.repairCommand === "spider roam doctor");
-  expect(holds.some(row => scenario === "old repo" ? /legacy|migration/i.test(row.reason)
-    : /parent/i.test(row.reason) && /zero/i.test(row.reason))).toBe(true);
-  if (scenario === "missing zero") expect(holds.some(row => /damaged.*proof/i.test(row.reason))).toBe(true);
+  if (scenario === "old repo") expect(holds.some(row => /legacy|migration/i.test(row.reason))).toBe(true);
+  else expect(holds.some(row => /parent.*ledger-held|zero item result/i.test(row.reason))).toBe(false);
   expect(holds.some(row => /session released/.test(row.reason))).toBe(false);
   expect(holds.map(row => row.reason).join(" ")).not.toMatch(/private todo text|unreadable private proof|\/private\/path|[\u0000-\u001f]/);
   expect(readFileSync(file)).toEqual(before);
+});
+
+it("distinguishes archived originals from rows with invalid session IDs", () => {
+  const replica = createReplica("worktree", HUB);
+  try {
+    replica.db.exec(`CREATE TABLE ledger_held_todos(session_id TEXT, done INTEGER);
+      INSERT INTO ledger_held_todos VALUES
+        ('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',0),('not-a-session',0),(NULL,0),('not-a-session',1)`);
+    expect(upgradeDiagnostic(replica.db)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ code: "ledger-held", root: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa" }),
+      expect.objectContaining({ code: "invalid-session", root: "unknown" }),
+    ]));
+    expect(upgradeDiagnostic(replica.db).filter(row => row.code === "invalid-session")).toHaveLength(2);
+  } finally { replica.close(); }
 });
 
 async function guard() {

@@ -9,7 +9,6 @@ import {
 import { Container, Text, TuiAltScreen, TuiMainScreen, VStack, getCapabilities, getKeybindings, matchesKey, setCapabilities, stripTerminalSequences, visibleWidth, type Component, type KeyId } from "@earendil-works/pi-tui";
 import {
   installLedgerSchema,
-  openGlobal,
   openProject,
   parsePullRequest,
   paths,
@@ -59,10 +58,10 @@ function fixtureFolder(): string {
 // The default opener requires a switched layout. Supply the human registration
 // with a native authority over the fixture project, without starting a reporter.
 function screenLedger(cwd: string, sessionId: string) {
-  const { projectKey: project } = resolveProject(cwd, { explicitCwd: true });
+  const projectInfo = resolveProject(cwd, { explicitCwd: true });
+  const project = projectInfo.projectKey;
   const db = openProject(project);
   cleanups.push(() => db.close());
-  const globalDb = openGlobal();
   installLedgerSchema(db);
   installLedgerReviewSchema(db);
   installLedgerSnapshotSchema(db);
@@ -74,14 +73,13 @@ function screenLedger(cwd: string, sessionId: string) {
   const registration = vi.spyOn(human, "registerHumanLedger").mockImplementation((pi, _, active, icons) => {
     const current = createLedgerAuthority(() => {
       const native = active();
-      if (native?.sessionId === sessionId) return { kind: "parent", ctx: native.ctx, db, globalDb,
-        admission: { kind: "ordinary", home: null, blockers: [] } };
+      if (native?.sessionId === sessionId) return { kind: "parent", ctx: native.ctx, db, project: projectInfo };
     });
     return register(pi, ctx => ctx.cwd === cwd && ctx.sessionManager.getSessionId() === sessionId ? current() : undefined, active, icons);
   });
   function publish(version = 1, headline = report.headline, ownerId = sessionId) {
     if (ownerId !== sessionId) addSession.run(ownerId, Date.now());
-    const owner = { project, sessionId: ownerId, home: "native" } as const;
+    const owner = { project, sessionId: ownerId } as const;
     // Replaying this operation keeps one workstream across publications and reloads.
     const work = commitChange(db, owner, { op: "add", operationId: "stock", goal: "Verify stock counts",
       doneWhen: "Verified", next: report.next[0] });

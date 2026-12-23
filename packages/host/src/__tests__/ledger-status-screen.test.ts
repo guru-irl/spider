@@ -18,7 +18,7 @@ import { expect, it, onTestFinished } from "vitest";
 import { commitChange } from "@spider/ledger";
 import { mountLedgerStatusScreen, type StatusSelection, type StatusTarget } from "../ledger/status-screen";
 
-const owner = { project: "example", sessionId: "parent", home: "native" } as const;
+const owner = { project: "example", sessionId: "parent" } as const;
 const add = (goal: string) => ({ op: "add", operationId: goal, goal, doneWhen: `Verified ${goal}`, next: "Check release" } as const);
 const esc = "\x1b", right = "\x1b[C", left = "\x1b[D", down = "\x1b[B";
 

@@ -177,7 +177,7 @@ export class IntercomClient extends EventEmitter {
     return socket;
   }
 
-  connect(session: SessionRegistration, sessionId?: string, registration?: { intercomLink?: boolean }): Promise<void> {
+  connect(session: SessionRegistration, sessionId?: string, registration?: { intercomLink?: boolean; scopeId?: string; timeoutMs?: number }): Promise<void> {
     if (this.socket) {
       return Promise.reject(new Error("Already connected"));
     }
@@ -205,7 +205,7 @@ export class IntercomClient extends EventEmitter {
           socket.destroy();
           reject(new Error("Connection timeout"));
         }
-      }, 10000);
+      }, registration?.timeoutMs ?? 10000);
 
       let connectionEstablished = false;
 
@@ -305,7 +305,7 @@ export class IntercomClient extends EventEmitter {
       this.once("_registered", onRegistered);
 
       try {
-        const scopeId = getIntercomScopeId();
+        const scopeId = registration?.scopeId ?? getIntercomScopeId();
         writeMessage(socket, {
           type: "register",
           features: [FEDERATION_FEATURE, RECEIPT_EVIDENCE_FEATURE, RECEIPT_ACK_FEATURE,

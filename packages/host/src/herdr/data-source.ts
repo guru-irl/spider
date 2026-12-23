@@ -17,6 +17,7 @@ import { PANEL_USAGE_INTERVAL_MS, type PanelUsage } from '../usage/protocol.js';
 import { formatCompact, formatExact, formatMonthTitle, formatLocalTime } from '../usage/web/format.js';
 import type { IntentionalNotification, PaceLabels, SessionMonthCost } from '../../../herdr/src/contracts.js';
 import { decisionNoticeTitle } from '../decisions/notifications';
+import { notificationAuthor } from '../notifications/presentation';
 import type { NeedsStamp } from '../decisions/store.js';
 import { readNotifications, type StoredNotification } from '../notifications/store.js';
 export interface HostDataSourceOptions {
@@ -359,14 +360,15 @@ export function createHerdrDataSource(options: HostDataSourceOptions): HostSessi
     cache.triggers = { revision: schedulerRevision, at: now, nextChange, value }; return value;
   };
   const readNotices = (owner: Owner, cache: OwnerCache, notes: StoredNotification[], needs: SessionNeeds | undefined): SessionFeed['notifications'] => {
-    const key = JSON.stringify([owner.sessionId, owner.name, owner.terminal.address, needs?.openDecisions]);
+    const key = JSON.stringify([owner.sessionId, owner.name, owner.cwd, owner.terminal.address, needs?.openDecisions]);
     if (cache.notifications?.notes === notes && cache.notifications.key === key) return cache.notifications.value;
+    const author = notificationAuthor(owner.name, owner.cwd);
     const value = notes.flatMap<IntentionalNotification>(note => {
-      let title = note.title ?? owner.name ?? 'Spider';
+      let title = note.title ?? author;
       if (note.source === 'decision') {
         const count = needs?.openDecisions;
         if (count === 0) return [];
-        if (count !== undefined) title = decisionNoticeTitle(owner.name || owner.sessionId, count);
+        if (count !== undefined) title = decisionNoticeTitle(author, count);
       }
       const common = { id: note.id, createdAt: note.createdAt, title, body: note.message, kind: 'intentional' as const,
         ...(note.source ? { source: note.source } : {}), scope: 'session' as const, sessionId: owner.sessionId, ownerAddress: owner.terminal.address, urgency: note.urgency };

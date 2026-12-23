@@ -9,8 +9,8 @@ import { applyConfigEdit, applyConfigUnset } from "../../control/config-cmd.js";
 import { makeConfigReloader } from "../../config-reload.js";
 import { readUsageConfig, isUsageConfigKey } from "../config.js";
 
-const defaults = { calibration: "auto" as "auto" | "off", footer: true, counterPoll: true, alertsSessionCredits: 0, alertsRunCredits: 0 };
-const keys = ["usage.footer", "usage.counter.poll", "usage.alerts.sessionCredits", "usage.alerts.runCredits"];
+const defaults = { calibration: "auto" as "auto" | "off", footer: true, counterPoll: true };
+const keys = ["usage.footer", "usage.counter.poll"];
 let root: string, previous: string;
 beforeEach(() => {
   root = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, "usage-config-"));
@@ -21,32 +21,38 @@ beforeEach(() => {
 afterEach(() => { paths.globalRoot = previous; vi.restoreAllMocks(); vi.unstubAllEnvs(); rmSync(root, { recursive: true, force: true }); });
 
 describe("usage config", () => {
-  it("registers four global-only fields with exact defaults", () => {
+  it("registers global-only footer and poll fields with exact defaults", () => {
     expect(readUsageConfig({}, {}).value).toEqual(defaults);
-    keys.forEach((key, index) => {
+    keys.forEach(key => {
       const field = getField(key, UI_CONFIG_SCHEMA);
-      expect(field).toMatchObject({ scope: "global", default: index < 2 ? true : 0 });
-      expect(DEFAULTS[key]).toBe(index < 2 ? true : 0);
+      expect(field).toMatchObject({ scope: "global", default: true });
+      expect(DEFAULTS[key]).toBe(true);
       expect(isUsageConfigKey(key)).toBe(true);
     });
     expect(isUsageConfigKey("usage.other")).toBe(false);
+    const old = { "usage.alerts.sessionCredits": -1, "usage.alerts.runCredits": "invalid" };
+    expect(readUsageConfig(old, old)).toEqual(readUsageConfig({}, {}));
+    for (const key of Object.keys(old)) {
+      expect(getField(key, UI_CONFIG_SCHEMA)).toBeUndefined();
+      expect(isUsageConfigKey(key)).toBe(false);
+    }
   });
   it.each(keys)("set rejects local scope for %s through direct and command paths", key => {
     expect(() => controlConfig("set", root, key, true)).toThrow(/global/);
-    expect(applyConfigEdit(root, key, key.includes("alerts") ? "1" : "false")).toMatchObject({ ok: false, error: expect.stringMatching(/global/) });
+    expect(applyConfigEdit(root, key, "false")).toMatchObject({ ok: false, error: expect.stringMatching(/global/) });
   });
   it.each(keys)("local unset removes ignored %s without touching global config", key => {
-    controlConfig("set", root, key, key.includes("alerts") ? 2 : false, "global");
+    controlConfig("set", root, key, false, "global");
     const globalBefore = readFileSync(join(paths.globalRoot, "config.json"), "utf8");
     for (const unset of [() => controlConfig("unset", root, key), () => applyConfigUnset(root, key)]) {
       writeFileSync(join(root, ".spider/config.json"), JSON.stringify({ [key]: "hand-written", "ui.footer": false }));
       expect(unset()).toMatchObject({ ok: true, scope: "local", notice: expect.stringMatching(/removed the ignored local value; the global value is unchanged:/) });
       expect(JSON.parse(readFileSync(join(root, ".spider/config.json"), "utf8"))).toEqual({ "ui.footer": false });
       expect(readFileSync(join(paths.globalRoot, "config.json"), "utf8")).toBe(globalBefore);
-      expect(controlConfig("get", root, key)).toBe(key.includes("alerts") ? 2 : false);
+      expect(controlConfig("get", root, key)).toBe(false);
     }
   });
-  it.each([["usage.counter.poll", false, true], ["usage.alerts.sessionCredits", 2.5, 0], ["usage.alerts.runCredits", 4, 0]] as const)("round trips global %s through config consumers", (key, value, fallback) => {
+  it.each([["usage.counter.poll", false, true]] as const)("round trips global %s through config consumers", (key, value, fallback) => {
     expect(applyConfigEdit(root, key, String(value), "global").ok).toBe(true);
     expect(controlConfig("get", root, key)).toBe(value);
     expect(configValues(root).sources[key]).toBe("global");
@@ -62,7 +68,7 @@ describe("usage config", () => {
     expect(got.sources["usage.footer"]).toBe("default");
     expect(got.errors.join("\n")).toMatch(/usage.counter.poll.*ignored/);
   });
-  it.each([["usage.footer", "false"], ["usage.counter.poll", 1], ["usage.alerts.sessionCredits", -1], ["usage.alerts.runCredits", Infinity], ["usage.alerts.runCredits", NaN]])("validates %s", (key, value) => {
+  it.each([["usage.footer", "false"], ["usage.counter.poll", 1]])("validates %s", (key, value) => {
     expect(readUsageConfig({ [key]: value }, {}).errors.length).toBe(1);
     expect(() => controlConfig("set", root, String(key), value, "global")).toThrow(/must|expected/);
   });
@@ -116,7 +122,7 @@ describe("usage config", () => {
 });
 
 it.each(keys)("local unset of absent %s does not claim a removal", key => {
-  const value = key.includes("alerts") ? 2 : false;
+  const value = false;
   controlConfig("set", root, key, value, "global");
   for (const unset of [() => controlConfig("unset", root, key), () => applyConfigUnset(root, key)]) {
     expect(unset()).toMatchObject({ ok: true, scope: "local", notice: "no local value to remove; usage keys are global-only, use --global to reset the global value" });

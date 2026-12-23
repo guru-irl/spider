@@ -20,7 +20,7 @@ function seedCluster(ctx: ReturnType<typeof makeOrgDb>, dim: number): void {
 describe("reflectionPass — strict JSON contract (no raw response dump)", () => {
   it("a wholly malformed (non-JSON) synthesis reply is never folded in as raw insight content", async () => {
     ctx = makeOrgDb();
-    const dim = 8;
+    const dim = 384;
     seedCluster(ctx, dim);
     const stub: Embedder = { model: "test", dim, embed: async (t: string[]) => t.map(() => new Float32Array(dim)) };
     const model: DigestModel = { complete: async () => "Sorry, I can't help with that request." };
@@ -31,7 +31,7 @@ describe("reflectionPass — strict JSON contract (no raw response dump)", () =>
 
   it("still accepts a valid JSON synthesis reply", async () => {
     ctx = makeOrgDb();
-    const dim = 8;
+    const dim = 384;
     seedCluster(ctx, dim);
     const stub: Embedder = { model: "test", dim, embed: async (t: string[]) => t.map(() => new Float32Array(dim)) };
     const model: DigestModel = {
@@ -58,7 +58,7 @@ function seedTwoClusters(ctx: ReturnType<typeof makeOrgDb>, dim: number): void {
 describe("reflectionPass — per-cluster failure accounting (G4a)", () => {
   it("when EVERY cluster fails to parse, onClusterError fires ONCE with failed===total, and no raw content leaks in (never a healthy empty result mistaken for success)", async () => {
     ctx = makeOrgDb();
-    const dim = 8;
+    const dim = 384;
     seedTwoClusters(ctx, dim);
     const stub: Embedder = { model: "test", dim, embed: async (t: string[]) => t.map(() => new Float32Array(dim)) };
     const model: DigestModel = { complete: async () => "Sorry, I can't help with that request." };
@@ -71,7 +71,7 @@ describe("reflectionPass — per-cluster failure accounting (G4a)", () => {
 
   it("a MIXED run (one cluster malformed, one valid) preserves the valid item and reports exactly ONE aggregated cluster error with failed<total", async () => {
     ctx = makeOrgDb();
-    const dim = 8;
+    const dim = 384;
     seedTwoClusters(ctx, dim);
     const stub: Embedder = { model: "test", dim, embed: async (t: string[]) => t.map(() => new Float32Array(dim)) };
     const model: DigestModel = {
@@ -90,7 +90,7 @@ describe("reflectionPass — per-cluster failure accounting (G4a)", () => {
 
   it("a fully healthy run (all clusters valid) never calls onClusterError", async () => {
     ctx = makeOrgDb();
-    const dim = 8;
+    const dim = 384;
     seedTwoClusters(ctx, dim);
     const stub: Embedder = { model: "test", dim, embed: async (t: string[]) => t.map(() => new Float32Array(dim)) };
     const model: DigestModel = {

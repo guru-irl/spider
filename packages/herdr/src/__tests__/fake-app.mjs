@@ -45,6 +45,7 @@ if (step) {
   if (step.exitCode) { if ('reply' in step) console.log(JSON.stringify(step.reply)); process.exit(step.exitCode); }
   if ('reply' in step) { console.log(JSON.stringify(step.reply)); process.exit(0); }
 }
+if (argv[0] === '--version') { console.log('herdr-app 0.1.21'); process.exit(0); }
 const doc = JSON.parse(readFileSync(`${root}/app.json`, 'utf8'));
 const tree = tab => tab.geometry ?? paneTree([...tab.terminals.map(row => row.pane), ...(tab.modPane ? [tab.modPane] : [])]);
 const erase = (tab, pane) => { if (tab.geometry) tab.geometry = removePane(tab.geometry, pane) ?? paneTree([]); };

@@ -78,7 +78,7 @@ it("uses a live roster snapshot for names without querying the broker during ren
   });
   bus.emit(INTERCOM_EXTENSION_REGISTRY_READY_EVENT);
   registration.onReady({ listSessions } as unknown as IntercomExtensionChannel);
-  registration.onEvent({ type: "connection", connected: true, supported: true });
+  registration.onEvent({ type: "connection", connected: true });
   registration.onEvent({ type: "presence_update", session: { ...named, name: "review lead" } });
   await Promise.resolve();
   expect(lookup("0190aa01")).toBe("review lead");
@@ -189,7 +189,7 @@ for (const style of ["text", "nerd"] as const) {
       const page = { rows: [{ id: "work-one", text: "Check the manifest", info: { displayNumber: 1, state: "ongoing", revision: 1, next: "Read the logs" } }] } satisfies ToolReply["details"];
       const rows = spiderCard({ action: "ledger", op: "list", state: "active" }, page, style, 50);
       const title = rows.find(row => row.includes("ledger"))!;
-      expect(titleColumns(title, "ledger", "◆", "dim")).toEqual(grid);
+      expect(titleColumns(title, "ledger", style === "nerd" ? "\u{F082E}" : "◆", "dim")).toEqual(grid);
       expect(stripTerminalSequences(title)).toContain("ledger  list · active");
       expect([column(rows.find(row => row.includes("L1 · ongoing")), "L1"), column(rows.find(row => row.includes("Next:")), "Next:")]).toEqual([5, 5]);
       expect(rows.join("\n")).toContain("Check the manifest");

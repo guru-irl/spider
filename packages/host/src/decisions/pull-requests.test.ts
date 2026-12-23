@@ -1,11 +1,12 @@
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import type { ExtensionContext, ExtensionUIContext, Theme } from "@earendil-works/pi-coding-agent";
+import type { ExtensionContext, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences, type Component, type TUI } from "@earendil-works/pi-tui";
 import { installLedgerSchema, openDbAt, installLedgerPublicationSchema, resolveProjectReadOnlyIn } from "@spider/db-core";
 import { INJECTION_NOTE } from "@spider/memory";
 import { expect, it, onTestFinished, vi } from "vitest";
+import { accentFixtureTheme } from "../__tests__/fixtures/accent-theme";
 import { registerHumanLedger } from "../ledger/human";
 import { createLedgerAuthority } from "../ledger/authority";
 import { executeDecisionAction, type DecisionAccess } from "./actions";
@@ -90,7 +91,7 @@ it("shows current PRs separately from published and earlier reports without fetc
   installLedgerSchema(db);
   installLedgerPublicationSchema(db);
   db.prepare("INSERT INTO sessions(id, started_at, origin_machine) SELECT ?, 1, machine_id FROM roam_meta").run("session");
-  const owner = { project: project.projectKey, sessionId: "session", home: "native" } as const;
+  const owner = { project: project.projectKey, sessionId: "session" } as const;
   db.prepare("INSERT INTO ledger_owners(project, session_id, revision, next_number) VALUES (?, ?, 1, 1)").run(owner.project, owner.sessionId);
   db.prepare("INSERT INTO ledger_publications VALUES (?, ?, ?, 1, ?, 1, ?, ?, 0, 0, NULL)")
     .run("publication", owner.project, owner.sessionId, "group", "2026-01-02T00:00:00.000Z", "Ledger release");
@@ -110,8 +111,7 @@ it("shows current PRs separately from published and earlier reports without fetc
   let component!: Component;
   const custom: ExtensionUIContext["custom"] = factory => new Promise(resolve => {
     const tui = { terminal: { rows: 36, columns: 120 }, requestRender() {} } as unknown as TUI;
-    const theme = { fg: (_: string, text: string) => text, bold: (text: string) => text } as Theme;
-    component = factory(tui, theme, {} as never, resolve) as Component;
+    component = factory(tui, accentFixtureTheme(), {} as never, resolve) as Component;
   });
   const ctx = { cwd: dir, mode: "tui", hasUI: true, ui: { custom }, sessionManager: { getSessionId: () => "session" } } as unknown as ExtensionContext;
   let fetches = 0;
@@ -119,8 +119,7 @@ it("shows current PRs separately from published and earlier reports without fetc
     fetches++;
     return { kind: "unavailable" };
   });
-  const authority = createLedgerAuthority(() => ({ kind: "parent", ctx, db, globalDb,
-    admission: { kind: "ordinary", home: null, blockers: [] } }));
+  const authority = createLedgerAuthority(() => ({ kind: "parent", ctx, db, project }));
   expect(authority()).toMatchObject({ owner });
   const human = registerHumanLedger({ registerCommand() {} }, authority, () => session, "nerd");
   const abort = new AbortController();
@@ -146,7 +145,8 @@ it("shows current PRs separately from published and earlier reports without fetc
   expect(store.retainedStatuses?.()).toEqual([{ version: 7, report: historical, createdAt: 1000 }]);
   const earlier = text("\x1b", "l");
   expect(earlier).toContain("Earlier status reports · read only");
-  expect(earlier).toContain("v7 · 1970-01-01T00:00:01.000Z");
+  expect(earlier).toMatch(/(?:Dec 31|Jan 1), \d{2}:\d{2}/);
+  expect(earlier).not.toMatch(/\bv7\b|1970-01-01T/);
   expect(earlier).toContain("Earlier cache work");
   expect(earlier).toContain("now: Measure writes");
   expect(earlier).not.toMatch(/Foreign report|Fix the cache/);

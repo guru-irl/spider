@@ -32,7 +32,7 @@ function fixture() {
   db.exec("INSERT INTO sessions(id,parent_session_id,started_at,origin_machine) VALUES ('parent',NULL,1,'local')");
   installLedgerSchema(db);
   installLedgerReviewSchema(db);
-  const owner = { project: "example", sessionId: "parent", home: "native" } as const;
+  const owner = { project: "example", sessionId: "parent" } as const;
   const reviewer = vi.spyOn(settings, "memoryReviewerSettings");
   onTestFinished(() => { reviewer.mockRestore(); });
   reviewer.mockReturnValue({ enabled: true, modelRef: "fixture/reviewer", thinking: "off", timeoutMs: 45000 });
@@ -108,7 +108,7 @@ it("keeps authorized reads independent of reviewer settings and stops when the g
   expect((await execute(list, "read")).details.rows[0]?.id).toBe(first.details.rows[0].id);
   expect(await execute(args, "create")).toEqual(first);
   const second = await execute(validate({ action: "ledger", ...add, goal: "Verify release" }), "another");
-  expect(second.content[0].text).toContain("Duplicate review skipped: reviewer unavailable");
+  expect(second.isError).toBeUndefined();
   host.authorize = () => undefined;
   expect(await execute(list, "denied")).toMatchObject({ isError: true, details: { rows: [] } });
 });
@@ -118,7 +118,7 @@ it("checks the current grant for reads, transitions and replay without trusting 
   const create = validate({ action: "ledger", ...add });
   const list = validate({ action: "ledger", op: "list", sessionId: "parent" });
   const change = validate({ action: "ledger", ...edit, op: "record", checkpoint: "Checked" });
-  expect((await execute(create, "call")).details.rows[0].text).not.toContain("skipped");
+  expect((await execute(create, "call")).isError).toBeUndefined();
   const before = db.prepare("SELECT total_changes()").pluck().get();
   scope.current = false;
   for (const input of [create, change]) expect((await execute(input, "call")).isError).toBe(true);
@@ -130,7 +130,7 @@ it("checks the current grant for reads, transitions and replay without trusting 
   scope.reader = { kind: "human", readerId: "reader", project: "example", sessionId: "parent", indexRevision: 1 };
   expect((await execute(list, "read")).details.rows).toHaveLength(1);
   expect((await execute(change, "write")).isError).toBe(true);
-  scope.reader = { kind: "parent", owner: { project: "example", sessionId: "parent", home: "native" }, indexRevision: 1 };
+  scope.reader = { kind: "parent", owner: { project: "example", sessionId: "parent" }, indexRevision: 1 };
   scope.writable = false;
   expect((await execute(list, "read")).details.rows).toHaveLength(1);
   expect((await execute(change, "write")).isError).toBe(true);
@@ -163,11 +163,23 @@ it("returns one bounded field page and redacts host failures within the same byt
   const page = await execute(field, "page");
   expect(page.details.cursor).toBeTruthy();
   expect(page.details.rows[0].text).toContain("界");
+  const continued = await execute(validate({ ...field, cursor: page.details.cursor }), "continued");
+  expect(continued.details.rows[0].text).toContain("界");
   host.authorize = () => { throw new Error(`private ${next}`); };
   const denied = await execute(field, "failed");
   expect(denied).toMatchObject({ isError: true, details: { rows: [] } });
   expect(JSON.stringify(denied)).not.toContain("private");
-  for (const reply of [receipt, page, denied]) expect(Buffer.byteLength(JSON.stringify(reply))).toBeLessThanOrEqual(8192);
+  for (const reply of [receipt, page, continued, denied]) expect(Buffer.byteLength(JSON.stringify(reply))).toBeLessThanOrEqual(8192);
+});
+
+it("reads the full warning advertised by the Ledger card", async () => {
+  const { db, execute } = fixture();
+  await execute(validate({ action: "ledger", ...add }), "create-warning");
+  const warning = "Refinement not applied to work. " + "The facts remain available. ".repeat(12);
+  db.prepare("UPDATE ledger_work SET warning=? WHERE display_number=1").run(warning);
+  const field = validate({ action: "ledger", op: "field", id: "L1", field: "warning" });
+  const result = await execute(field, "read-warning");
+  expect(result.details.rows[0].text).toBe(warning);
 });
 
 it("advertises and passes read filters and transitions to Ledger", () => {

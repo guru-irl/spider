@@ -20,7 +20,7 @@ async function runtimeProbe(suite: Suite, packed: string): Promise<void> {
   if (probe.directory !== directory || probe.mode !== 0o700) throw new Error('runtime-probe: wrong owned directory or mode');
 }
 async function helperImports(suite: Suite, packed: string): Promise<void> {
-  const module = join(packed, 'packages/herdr/assets/mods/spider/data.js');
+  const module = join(packed, 'packages/herdr/assets/mods/spider-panel/data.js');
   const code = `const m=await import(${JSON.stringify(module)}); if(typeof m.projectSpiderPanel!=='function')throw new Error('missing export'); console.log('helper-loaded');`;
   const result = await suite.invoke(process.execPath, ['--input-type=module', '-e', code]);
   if (result.exitCode !== 0 || result.stdout !== 'helper-loaded\n') {
@@ -53,7 +53,7 @@ async function runtimeOutcome(suite: Suite, packed: string): Promise<void> {
 }
 const artifactControls: readonly { kind: ControlKind; mutation: PackedMutation; assert(suite: Suite, packed: string): Promise<void>; failure: RegExp }[] = [
   { kind: 'missing-runtime', mutation: { operation: 'remove', file: 'dist/herdr/remote-runtime.mjs' }, assert: runtimeProbe, failure: /^runtime-probe:.*Cannot find module/ },
-  { kind: 'helper-import', mutation: { operation: 'remove', file: 'packages/herdr/assets/mods/spider/data.js' }, assert: helperImports, failure: /^helper-import: actual packed helper did not load: exit=1 signal=none stdout="" stderr="(?:\\.|[^"\\])*Error \[ERR_MODULE_NOT_FOUND\]: Cannot find module (?:\\.|[^"\\])*data\.js/ },
+  { kind: 'helper-import', mutation: { operation: 'remove', file: 'packages/herdr/assets/mods/spider-panel/data.js' }, assert: helperImports, failure: /^helper-import: actual packed helper did not load: exit=1 signal=none stdout="" stderr="(?:\\.|[^"\\])*Error \[ERR_MODULE_NOT_FOUND\]: Cannot find module (?:\\.|[^"\\])*data\.js/ },
   { kind: 'incorrect-outcome', mutation: { operation: 'replace', file: 'dist/herdr/remote-runtime.mjs', from: '\t\t\toutcome,\n\t\t\texitCode,\n', to: '\t\t\toutcome: "exited",\n\t\t\texitCode: 0,\n' }, assert: runtimeOutcome, failure: /^runtime-outcome:/ },
 ];
 /** CI artifacts: no hc, app, SSH, fabricated receipts or replacement loaders. */

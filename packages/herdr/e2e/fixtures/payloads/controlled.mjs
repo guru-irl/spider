@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
-import { readFileSync, writeFileSync, appendFileSync, lstatSync, realpathSync, watch, existsSync } from 'node:fs';
+import { readFileSync, writeFileSync, renameSync, appendFileSync, lstatSync, realpathSync, watch, existsSync } from 'node:fs';
 import { resolve, dirname, sep } from 'node:path';
 
 function fail(code) { throw new Error(code); }
@@ -30,7 +30,9 @@ try {
   });
   await emit(c.beforeStdout, c.beforeStderr);
   if (c.release) {
-    writeFileSync(own(c.ready), JSON.stringify({ story: c.story, id: c.id, nonce: c.nonce, pid: process.pid, cwd: process.cwd() }), { mode: 0o600 });
+    // The test polls for this file, so it must never see it half written.
+    writeFileSync(own(`${c.ready}.new`), JSON.stringify({ story: c.story, id: c.id, nonce: c.nonce, pid: process.pid, cwd: process.cwd() }), { mode: 0o600 });
+    renameSync(own(`${c.ready}.new`), own(c.ready));
     await new Promise((resolve, reject) => {
       let timer;
       const watcher = watch(dirname(c.release), check);

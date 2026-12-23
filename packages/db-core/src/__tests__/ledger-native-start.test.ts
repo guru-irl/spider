@@ -3,10 +3,11 @@ import { join } from "node:path";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { openDb } from "../db";
 import { seedSession } from "../roam/seed";
+import { assertOwner, commitChange, readWork } from "../../../ledger/src/store";
 import { migrate } from "../migrate";
 import { checkedCut, evidenceDigest, inspectNativeStart } from "../roam/upgrade-evidence";
 import { collectNativeEvidence } from "../roam/upgrade-native";
-import { readAck, assertConvertibleInput, assertBoundUpgrade, assertLedgerReady, readRoot, readUpgrade } from "../roam/upgrade-state";
+import { readAck, assertConvertibleInput, readRoot, readUpgrade } from "../roam/upgrade-state";
 import { V6 } from "./fixtures/historical-schemas";
 import { HUB, nativeInput } from "./fixtures/upgrade-plan";
 
@@ -34,13 +35,26 @@ it.each([true, false])("opens a proved native parent after catalog conversion an
   const current = openDb(work), registry = openDb(global);
   try {
     migrate(current, "worktree", options);
-    assertBoundUpgrade(registry, current, "parent");
-    assertLedgerReady(current, projectKey, "parent");
+    assertOwner(current, { project: projectKey, sessionId: "parent" });
     expect(current.prepare("SELECT goal FROM ledger_work").pluck().all()).toEqual(hasTodo ? ["local work"] : []);
     expect(current.prepare("SELECT count(*) FROM ledger_owners").pluck().get()).toBe(hasTodo ? 1 : 0);
     expect(current.prepare("SELECT count(*) FROM roam_changes").pluck().get()).toBe(0);
     expect(current.prepare("SELECT count(*) FROM roam_sessions").pluck().get()).toBe(0);
   } finally { current.close(); registry.close(); }
+});
+
+it("opens completed native work even if its old proof no longer matches this machine", () => {
+  const { work, projectKey, options } = project(true), db = openDb(work);
+  try {
+    migrate(db, "worktree", options);
+    expect(db.prepare("SELECT 1 FROM roam_ledger_upgrade WHERE k=?").get('["native-readback"]')).toBeDefined();
+    const stored = JSON.parse(db.prepare("SELECT proof FROM roam_ledger_upgrade WHERE k=?").pluck().get('["store"]') as string);
+    stored.machine = "22222222-2222-4222-8222-222222222222";
+    db.prepare("UPDATE roam_ledger_upgrade SET proof=? WHERE k=?").run(JSON.stringify(stored), '["store"]');
+    expect(() => migrate(db, "worktree", options)).not.toThrow();
+    expect(() => assertOwner(db, { project: projectKey, sessionId: "parent" })).not.toThrow();
+    expect(db.prepare("SELECT goal FROM ledger_work").pluck().all()).toEqual(["local work"]);
+  } finally { db.close(); }
 });
 
 it.each([false, true])("rechecks committed native rows after interrupted readback, damaged: %s", damaged => {
@@ -55,19 +69,73 @@ it.each([false, true])("rechecks committed native rows after interrupted readbac
   try {
     expect(() => migrate(db, "worktree", options)).toThrow("interrupted readback");
     expect(db.pragma("user_version")).toBe(15);
-    expect(() => assertLedgerReady(db, projectKey, "parent")).toThrow();
+    expect(() => assertOwner(db, { project: projectKey, sessionId: "parent" })).toThrow(/conversion unfinished/i);
     if (damaged) db.exec("UPDATE ledger_work SET goal='changed'");
   } finally { db.close(); }
   const reopened = openDb(work);
   try {
     if (damaged) {
       expect(() => migrate(reopened, "worktree", options)).toThrow();
-      expect(() => assertLedgerReady(reopened, projectKey, "parent")).toThrow();
+      expect(() => assertOwner(reopened, { project: projectKey, sessionId: "parent" })).toThrow(/conversion unfinished/i);
     } else {
       migrate(reopened, "worktree", options);
-      assertLedgerReady(reopened, projectKey, "parent");
+      assertOwner(reopened, { project: projectKey, sessionId: "parent" });
       expect(reopened.prepare("SELECT goal FROM ledger_work").pluck().all()).toEqual(["local work"]);
     }
+  } finally { reopened.close(); }
+});
+
+it.each(["metadata", "store proof"])("names an unfinished conversion when pending readback finds damaged %s", damage => {
+  const { work, projectKey, options } = project(true), db = openDb(work);
+  const prepare = db.prepare;
+  db.prepare = sql => {
+    if (db.raw.inTransaction && db.pragma("user_version") === 15 && sql.startsWith("INSERT INTO main.roam_ledger_upgrade")) {
+      throw new Error("interrupted readback");
+    }
+    return prepare(sql);
+  };
+  try {
+    expect(() => migrate(db, "worktree", options)).toThrow("interrupted readback");
+    db.prepare = prepare;
+    if (damage === "metadata") db.exec("DELETE FROM roam_meta");
+    else db.prepare("DELETE FROM roam_ledger_upgrade WHERE k=?").run('["store"]');
+  } finally { db.close(); }
+  const reopened = openDb(work);
+  try {
+    expect(() => migrate(reopened, "worktree", options)).toThrow(`Ledger conversion unfinished in ${work}`);
+    expect(() => assertOwner(reopened, { project: projectKey, sessionId: "parent" })).toThrow(/conversion unfinished/i);
+  }
+  finally { reopened.close(); }
+});
+
+it("refuses an edit until interrupted native readback is recovered", () => {
+  const { work, projectKey, options } = project(true), db = openDb(work);
+  const prepare = db.prepare;
+  db.prepare = sql => {
+    if (db.raw.inTransaction && db.pragma("user_version") === 15 && sql.startsWith("INSERT INTO main.roam_ledger_upgrade")) {
+      throw new Error("interrupted readback");
+    }
+    return prepare(sql);
+  };
+  try { expect(() => migrate(db, "worktree", options)).toThrow("interrupted readback"); }
+  finally { db.close(); }
+  const reopened = openDb(work);
+  try {
+    const owner = { project: projectKey, sessionId: "parent" };
+    const id = reopened.prepare("SELECT id FROM ledger_work WHERE session_id='parent'").pluck().get() as string;
+    const edit = { op: "record" as const, id, operationId: "after-interruption", expectedRevision: 1, checkpoint: "Checked" };
+    const originalPrepare = reopened.prepare;
+    reopened.prepare = sql => {
+      if (sql.startsWith("INSERT INTO main.roam_ledger_upgrade")) throw new Error("readback unavailable");
+      return originalPrepare(sql);
+    };
+    expect(() => migrate(reopened, "worktree", options)).toThrow(`Ledger conversion unfinished in ${work}`);
+    expect(() => commitChange(reopened, owner, edit)).toThrow(/conversion unfinished/i);
+    expect(reopened.prepare("SELECT revision FROM ledger_work WHERE id=?").pluck().get(id)).toBe(1);
+    reopened.prepare = originalPrepare;
+    migrate(reopened, "worktree", options);
+    expect(commitChange(reopened, owner, edit).revision).toBe(2);
+    expect(readWork(reopened, owner, id)).toMatchObject({ revision: 2, checkpoint: "Checked" });
   } finally { reopened.close(); }
 });
 
@@ -97,8 +165,8 @@ it("converts a finished child without todos only under its verified parent", () 
       facts, evidenceDigest(facts), []).find(file => file.inventory.scope === "worktree")!;
     expect(() => assertConvertibleInput(replayed)).not.toThrow();
     migrate(db, "worktree", options);
-    assertLedgerReady(db, projectKey, "parent");
-    expect(() => assertLedgerReady(db, projectKey, "child")).toThrow();
+    assertOwner(db, { project: projectKey, sessionId: "parent" });
+    expect(() => readRoot(db, projectKey, "child")).toThrow();
     expect(db.prepare("SELECT id FROM sessions ORDER BY id").pluck().all()).toEqual(["child", "parent"]);
   } finally { db.close(); }
 });
@@ -142,7 +210,7 @@ it("opens a prelink global catalog and its registered native worktree without cr
         migrate(db, scope, options);
         expect(db.pragma("user_version")).toBe(15);
         if (scope === "worktree") {
-          assertBoundUpgrade(catalog, db, "parent");
+          assertOwner(db, { project: projectKey, sessionId: "parent" });
           expect(db.prepare("SELECT goal FROM ledger_work").pluck().all()).toEqual(["local work"]);
         }
       } finally { db.close(); }

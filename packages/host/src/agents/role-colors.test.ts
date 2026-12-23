@@ -1,6 +1,6 @@
 import { Theme } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences } from "@earendil-works/pi-tui";
-import { AgentFooter, AgentList, AgentStore, AgentsTable, DockItems, renderAgentStatus, renderGridCell, type AgentSnapshot, type RunEvent, type RunRow } from "@spider/ui";
+import { AgentFooter, AgentStore, AgentsTable, DockItems, renderAgentStatus, type AgentSnapshot, type RunEvent, type RunRow } from "@spider/ui";
 import { describe, expect, it } from "vitest";
 import glass from "../../../herdr/assets/themes/dracula-plus-glass.json" with { type: "json" };
 import { piTheme } from "./theme-adapter.js";
@@ -30,10 +30,8 @@ function views(a: AgentSnapshot, mode: "truecolor" | "256color" = "truecolor", a
   const t = theme(mode, accent), store = storeFor(a), now = 301000;
   const footer = new AgentFooter(store, t, { now: () => now }).render(180)[0]!;
   const table = new AgentsTable(store, { theme: t, height: () => 10, now: () => now, drill() {}, close() {}, requestRender() {} }).render(180);
-  const list = new AgentList(store, t, { now: () => now }).render(180)[0]!;
-  const grid = renderGridCell(t, { agent: a, width: 180, height: 2, focused: false, pinned: false, now });
   store.stop();
-  return { footer, table, list, grid };
+  return { footer, table };
 }
 
 it.each([
@@ -65,7 +63,7 @@ describe("agent role presentation", () => {
     ["#c792ea", "planner", "130;170;255"],
     ["#ff92df", "watcher", "130;170;255"],
     ["#d6acff", "bespoke", "130;170;255"],
-  ])("renders %s accent for %s across the dock, table, grid, and cards", (accent, role, rgb) => {
+  ])("renders %s accent for %s across the dock, table, and cards", (accent, role, rgb) => {
     const a = snapshot(role);
     const rendered = views(a, "truecolor", accent);
     const cardColors: Record<string, string> = { ...colors, accent };
@@ -74,7 +72,7 @@ describe("agent role presentation", () => {
     const title = renderSpiderCall({ action: "run" }, pi, { titleDetails: [{ text: role, agent: true }] }).render(180);
     const done = renderSubagentDone({ details: { agent: role, name: "raven", status: "done" } }, {}, pi).render(180);
     const label = new RegExp(`\\x1b\\[38;2;${rgb}m(?:\\x1b\\[[0-9;]*m)*${role}`);
-    for (const lines of [[rendered.footer], [rendered.list], rendered.table, rendered.grid, result, title, done]) {
+    for (const lines of [[rendered.footer], rendered.table, result, title, done]) {
       expect(lines.some(line => label.test(line))).toBe(true);
     }
   });
@@ -82,8 +80,8 @@ describe("agent role presentation", () => {
   it("maps the cyan accent to terminal palette colors in 256-color mode", () => {
     const worker = views(snapshot("worker"), "256color", "#8be9fd");
     const scout = views(snapshot("scout"), "256color", "#8be9fd");
-    for (const line of [worker.footer, worker.list, worker.grid[0]]) expect(line).toContain("\x1b[38;5;117m");
-    for (const line of [scout.footer, scout.list, scout.grid[0]]) expect(line).toContain("\x1b[38;5;111m");
+    for (const line of [worker.footer, worker.table.find(row => row.includes("raven"))]) expect(line).toContain("\x1b[38;5;117m");
+    for (const line of [scout.footer, scout.table.find(row => row.includes("raven"))]) expect(line).toContain("\x1b[38;5;111m");
   });
 
   it("recolors already-mounted rows and invalidated cards when the live theme changes and restores", () => {
@@ -108,13 +106,12 @@ describe("agent role presentation", () => {
     store.stop();
   });
   it("puts the italic role before the bold name and removes activity from the footer", () => {
-    const { footer, list } = views(snapshot("reviewer"));
+    const { footer } = views(snapshot("reviewer"));
     const plain = stripTerminalSequences(footer);
     expect(plain).toMatch(/reviewer raven · 27 turns · 5m1s$/);
     expect(plain).not.toContain("private output");
     expect(footer).toMatch(/\x1b\[3m[^]*reviewer[^]*\x1b\[23m/u);
     expect(footer).toMatch(/\x1b\[1m[^]*raven[^]*\x1b\[22m/u);
-    expect(stripTerminalSequences(list)).toContain("reviewer raven · fixture · high · 27 turns · 5m1s");
   });
 
   it.each([
@@ -123,14 +120,12 @@ describe("agent role presentation", () => {
     ["watcher", "255;146;223", 212], ["bespoke", "214;172;255", 183],
     ["researcher", "214;172;255", 183], ["oracle", "214;172;255", 183],
     ["constructor", "214;172;255", 183], ["__proto__", "214;172;255", 183],
-  ])("uses the %s accent in footer, list and grid", (role, rgb, index) => {
+  ])("uses the %s accent in footer and table", (role, rgb, index) => {
     const lines = views(snapshot(role));
     const ansi = `\x1b[38;2;${rgb}m`;
-    for (const row of [lines.footer, lines.list]) expect(row.split(ansi).length - 1).toBeGreaterThanOrEqual(2);
-    expect(lines.grid[0]).toContain(ansi);
-    expect(lines.grid[1]).toContain(ansi);
+    for (const row of [lines.footer, lines.table.find(line => line.includes("raven"))!]) expect(row.split(ansi).length - 1).toBeGreaterThanOrEqual(2);
     const narrow = views(snapshot(role), "256color");
-    for (const row of [narrow.footer, narrow.list, ...narrow.grid]) {
+    for (const row of [narrow.footer, narrow.table.find(line => line.includes("raven"))!]) {
       expect(row).toContain(`\x1b[38;5;${index}m`);
       expect(row).not.toContain("\x1b[38;2;");
     }
@@ -154,9 +149,7 @@ describe("agent role presentation", () => {
       const a = snapshot("reviewer", status);
       const result = views(a);
       expect(result.footer).toBeUndefined();
-      for (const row of [result.table.find(line => line.includes("raven")), result.list, result.grid[0]]) {
-        expect(row).toContain(`\x1b[38;2;${rgb}m`);
-      }
+      expect(result.table.find(line => line.includes("raven"))).toContain(`\x1b[38;2;${rgb}m`);
       expect(result.table.find(line => line.includes("raven"))).toContain("\x1b[38;2;255;184;108m");
     });
 });

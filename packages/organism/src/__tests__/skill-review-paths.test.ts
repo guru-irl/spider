@@ -95,7 +95,7 @@ it("worker queues reviews, forwards the cap and persists queued counts in the dr
         { name: "first-skill", body: body("first-skill") }, { name: "second-skill", body: body("second-skill") },
       ] }); } }),
       skillReview: { reviewer: async () => { throw Error("worker reviewer unavailable"); } },
-      org: { ...ORGANISM_DEFAULTS, maxSkillProposals: 1, passes: { runMemory: false, completedWorkMemory: false, learning: true, consolidation: false, reflection: false, insights: false } },
+      org: { ...ORGANISM_DEFAULTS, maxSkillProposals: 1, passes: { runMemory: false, completedWorkMemory: false, learning: true, consolidation: false, reflection: false } },
       curator: CURATOR_DEFAULTS,
     });
     const summary = await worker.runDrain("s1", "shutdown", { transcript: [{ role: "user", content: "Reusable technique" }] });

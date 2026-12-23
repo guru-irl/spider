@@ -17,6 +17,9 @@ import { IntercomClient } from '../../../intercom/src/broker/client';
 import * as brokerSpawn from '../../../intercom/src/broker/spawn';
 import { startTestBroker, stopTestBroker, testTmpDir } from '../../../intercom/src/test-support';
 import { deployEnrolled, setAdmission } from '@spider/roam/deploy-admission';
+import { withMaintenanceLock } from '@spider/roam/maintenance';
+import * as processLocks from '@spider/herdr/sessions/registry';
+import { createRestartIntercomCheck, type RestartItem } from '@spider/roam/deploy-min-agents';
 
 let root: string;
 beforeEach(async () => {
@@ -24,6 +27,8 @@ beforeEach(async () => {
   const caseRoot = root, previousAgent = process.env.PI_CODING_AGENT_DIR, previousRoot = paths.globalRoot;
   process.env.PI_CODING_AGENT_DIR = root; paths.globalRoot = root;
   vi.stubEnv('SPIDER_GLOBAL_ROOT', root);
+  vi.stubEnv('PI_INTERCOM_SCOPE_ID', undefined);
+  vi.stubEnv('PI_INTERCOM_STABLE_ID', undefined);
   let broker: ReturnType<typeof startTestBroker> | undefined;
   onTestFinished(async () => {
     if (broker) await stopTestBroker(broker);
@@ -53,6 +58,150 @@ function waitForReceipt(client: IntercomClient, id: string, status: string) {
     });
   });
 }
+
+const deployRun = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+
+function deferred<T>() {
+  let resolve!: (value: T) => void, reject!: (error: unknown) => void;
+  const promise = new Promise<T>((done, fail) => { resolve = done; reject = fail; });
+  return { promise, resolve, reject };
+}
+
+async function deployIntercomFixture(intercomBroker?: IntercomBrokerPort) {
+  vi.stubEnv('PI_SUBAGENT_CHILD', '0');
+  mkdirSync(join(root, 'roam'), { mode: 0o700 });
+  writeFileSync(join(root, 'roam', 'config.json'), '{}', { mode: 0o600 });
+  const sessionManager = SessionManager.create(root, join(root, 'sessions'));
+  sessionManager.appendMessage({ role: 'user', content: 'saved conversation', timestamp: 0 });
+  const sessionId = sessionManager.getSessionId();
+  vi.spyOn(admission, 'createAdmissionPorts').mockReturnValue({
+    expectedEpoch: null, knownParticipant: () => false, warnOnce() {}, setContext() {},
+    localMachine: async () => 'local.invalid', lock: async () => async () => {},
+    load: async () => ({ home: null, states: [], origin: null, participating: false, captureSafe: true, unfinishedFreeze: false, initialConflict: false }),
+  });
+  const f = createHostSessionFixture({ cwd: root, sessionId, sessionName: 'restarting', sessionManager });
+  f.ctx.mode = 'rpc';
+  Object.assign(f.ctx.ui, { theme: accentFixtureTheme() });
+  let mailboxStart: ((event: unknown, ctx: unknown) => unknown) | undefined;
+  const realIntercom = intercomApi.registerIntercomOnce;
+  vi.spyOn(intercomApi, 'registerIntercomOnce').mockImplementation((...args) => {
+    const result = realIntercom(...args);
+    mailboxStart = f.hooks.get('session_start')?.at(-1);
+    return result;
+  });
+  const peer = new IntercomClient();
+  const joined = deferred<void>();
+  peer.on('session_joined', row => { if (row.id === sessionId) joined.resolve(); });
+  let closed = false;
+  const shutdown = async () => {
+    if (closed) return;
+    closed = true;
+    for (const handler of f.hooks.get('session_shutdown') ?? []) await handler({ reason: 'quit' }, f.ctx);
+  };
+  onTestFinished(async () => { try { await shutdown(); } finally { await peer.disconnect(); } });
+  await peer.connect({ cwd: root, model: 'fixture', pid: process.pid, startedAt: Date.now(), lastActivity: Date.now() }, 'observer');
+  await spiderExtension(f.pi as never, { intercomBroker });
+  expect(mailboxStart).toBeDefined();
+  return { peer, sessionId, joined: joined.promise, shutdown, tools: (f.pi as unknown as ExtensionAPI).getAllTools,
+    async start(aroundMailbox?: (start: () => Promise<void>) => Promise<void>) {
+    for (const handler of f.hooks.get('session_start') ?? []) {
+      const invoke = async () => { await handler({ reason: 'startup' }, f.ctx); };
+      if (aroundMailbox && handler === mailboxStart) await aroundMailbox(invoke);
+      else await invoke();
+    }
+  } };
+}
+
+it('registers an idle Pi after its initial mailbox lock request times out', async () => {
+  const f = await deployIntercomFixture();
+  await f.start(start => withMaintenanceLock(root, async () => {
+    // Force the actual contended lock's timeout branch without waiting out
+    // its production deadline. Pi does not emit another session_start.
+    const acquire = processLocks.withProcessLock;
+    const timeout = vi.spyOn(processLocks, 'withProcessLock').mockImplementation((dir, key, work, options) =>
+      acquire(dir, key, work, { ...options, timeoutMs: 0 }));
+    try { await start(); } finally { timeout.mockRestore(); }
+    expect((await f.peer.listSessions()).some(row => row.id === f.sessionId)).toBe(false);
+  }));
+  await f.joined;
+  expect((await f.peer.listSessions()).filter(row => row.id === f.sessionId)).toHaveLength(1);
+}, 10_000);
+
+it('registers an idle Pi after deploy admission reopens', async () => {
+  const f = await deployIntercomFixture();
+  await f.start(async start => {
+    // The Pi has passed ownership admission. Close only the deploy gate before
+    // its mailbox callback, then keep the session idle after reopening it.
+    await setAdmission(root, deployRun, 'closed');
+    try {
+      await start();
+      expect((await f.peer.listSessions()).some(row => row.id === f.sessionId)).toBe(false);
+    } finally { await setAdmission(root, deployRun, 'normal'); }
+  });
+  await f.joined;
+  expect((await f.peer.listSessions()).filter(row => row.id === f.sessionId)).toHaveLength(1);
+}, 5000);
+
+it('lets maintenance close during cold broker readiness without registering the Pi', async () => {
+  const readiness = deferred<void>(), probing = deferred<void>();
+  const connection = deferred<'registered' | 'refused'>();
+  const f = await deployIntercomFixture(async connect => {
+    try { await connect(); connection.resolve('registered'); }
+    catch (error) { connection.resolve('refused'); throw error; }
+  });
+  vi.mocked(brokerSpawn.spawnBrokerIfNeeded).mockImplementationOnce(async () => {
+    probing.resolve(); await readiness.promise;
+  });
+  onTestFinished(() => readiness.resolve());
+  const starting = f.start();
+  void starting.catch(probing.reject);
+  try {
+    await probing.promise;
+    await setAdmission(root, deployRun, 'closed');
+    readiness.resolve();
+    expect(await connection.promise).toBe('refused');
+    expect((await f.peer.listSessions()).some(row => row.id === f.sessionId)).toBe(false);
+    await setAdmission(root, deployRun, 'normal');
+    await starting;
+    await f.joined;
+    expect((await f.peer.listSessions()).filter(row => row.id === f.sessionId)).toHaveLength(1);
+  } finally { readiness.resolve(); await starting; }
+}, 10_000);
+
+it('does not initialize the mailbox after shutdown while deploy admission is closed', async () => {
+  const f = await deployIntercomFixture();
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  onTestFinished(() => { vi.useRealTimers(); });
+  try {
+    await f.start(async start => {
+      await setAdmission(root, deployRun, 'closed');
+      await start();
+    });
+    await f.shutdown();
+    await setAdmission(root, deployRun, 'normal');
+    await vi.advanceTimersByTimeAsync(5000);
+    await withMaintenanceLock(root, async () => {
+      expect(f.tools().some(tool => tool.name === 'intercom')).toBe(false);
+    });
+  } finally { vi.useRealTimers(); }
+}, 5000);
+
+it('checks the actual broker roster by Pi session ID and owner PID, not by broker alias', async () => {
+  const pi = new IntercomClient();
+  onTestFinished(() => pi.disconnect());
+  const item: RestartItem = { session: 'saved-pi-session', launcher: 'supervisor', agent: {
+    address: 'fixture', file: join(root, 'session.jsonl'),
+    record: { keep: false, argv: ['pi'], cwd: root, labels: {}, restart_env: {} },
+  } };
+  const now = Date.now(), owner = { kind: 'live' as const, pid: process.pid, birth: 'fixture', address: 'fixture' };
+  const registered = createRestartIntercomCheck();
+  expect(await registered(item, owner)).toBe(false);
+  await pi.connect({ cwd: root, model: 'fixture', pid: owner.pid, startedAt: now, lastActivity: now,
+    address: { sessionId: item.session, scopeId: null } }, 'broker-alias');
+  expect(await registered(item, owner)).toBe(true);
+  expect(await registered({ ...item, session: 'broker-alias' }, owner)).toBe(false);
+  expect(await registered(item, { ...owner, pid: owner.pid + 1 })).toBe(false);
+}, 5000);
 
 it('an admitted session never acknowledges a dropped inbound message as injected', async () => {
   vi.stubEnv('PI_SUBAGENT_CHILD', '0');

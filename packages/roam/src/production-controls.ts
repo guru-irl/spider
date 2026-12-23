@@ -1,41 +1,32 @@
+import { safeCauseCode } from "./cause-codes";
 import { withPeerPolicy } from "./local-identity";
 import { dispatchOptions, dispatchPeers } from "./peer-policy";
 import { launchctlBinary, systemctlBinary } from "./service-manager";
 import { resolveParticipantPi } from "./launcher";
-import { causeCode, safeCauseCode, type CauseStep } from "./cause-codes";
-import { agentFailureCode, AgentResponseError, peerPreflightIssue } from "./peer-errors";
-import { setEnrolledPeerEnabled } from "./peer-enabled";
 import { openJournal } from "./journal";
 import { isRevoked, revokeMachine } from "./revocation";
 import { readPendingMoves } from "./pending-moves";
 import { inspectLegacyUpgrade, legacyUpgradeDiagnostic, type LegacyUpgradeInventory } from "./legacy-upgrade";
 import { inspectLegacyPairServices } from "./legacy-pair-upgrade";
-import { parseDoctorReport, remoteDoctor } from "./remote-observations";
-import { INTERCOM_UNIQUENESS_DESCRIPTION } from "./intercom-readiness";
+import { remoteDoctor } from "./remote-observations";
 import { execFile, spawnSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
 import { accessSync, constants, existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
-import { waitReady } from "./hub-readiness";
-import { SCHEMA_VERSION, assertTestConfigPath, openDb, openDbReadOnly } from "@spider/db-core";
+import { openDb, openDbReadOnly } from "@spider/db-core";
 import { storeScope } from "@spider/db-core/roam/codec";
 import { enableMemoryCapture } from "@spider/db-core/roam/seed";
-import type { JsonObject, StoreKey } from "@spider/db-core/roam/types";
 import { withProcessLock, writePrivateJson } from "@spider/herdr/sessions/registry";
 import { shellQuote } from "@spider/herdr/sessions/launch-environment";
-import type { Diagnostic, Operation, Peer, RoamConfig, Transport } from "./contracts";
-import { requestHubControl } from "./control-socket";
+import type { Diagnostic, Peer, RoamConfig, Transport } from "./contracts";
 import { LEGACY_MOVE_UPGRADE_ADVICE, assertCompatibleConsumers } from "./diagnostics";
-import { hubCoreSelection, hubServiceExists, hubServiceFile, installHubService, removeHubService, type LaunchdPorts } from "./launchd";
+import { hubCoreSelection, hubServiceExists, installHubService, removeHubService, type LaunchdPorts } from "./launchd";
 import { createLocalDiagnosticPorts, isPendingLaunchDiagnostic, localPendingLaunchDiagnostics } from "./local-diagnostics";
-import { homeChangeInProgress, loadHerdrConfig } from "./production-hub";
 import { compatibleConsumerPorts } from "./remote-observations";
-import { recheckWorktree } from "./recheck";
 import { openLocalCore, readLocalIdentity } from "./runtime";
-import { listStoreKeys, parseUngathered } from "./store-inventory";
+import { listStoreKeys } from "./store-inventory";
 import { createStorePort } from "./stores";
-import { createTransport, createProvisionTransport } from "./transport";
+import { createTransport } from "./transport";
 import { renderSupervisorUnit } from "./systemd";
 import { installLocalV0Supervisor, localSupervisorInstallPorts, removeLocalSupervisor, type SupervisorInstallPorts } from "./relocate/service-install";
 import { createHomeStore } from "./relocate/home";
@@ -45,25 +36,6 @@ import { localHerdrConnection } from "./relocate/local";
 export interface ControlResult { code: 0 | 1 | 2 | 3; reason: string; message: string; causeCode?: string; operationId?: string; repairCommand?: string; nextStep?: string; issues?: readonly { reason: string; repairCommand: string; detail?: string; causeCode?: string; severity?: "warning" }[];
   information?: readonly { machine: string; reason: string }[] }
 const clean = (text: string) => text.replace(/[\u0000-\u001f\u007f]/g, "?").slice(0, 1000);
-function preflightCheck(reason: string): string {
-  const detail = reason.replace(/^local machine:\s*/i, "");
-  const named = /^([a-z][a-z0-9-]{0,79})(?::|$)/.exec(detail)?.[1];
-  if (named) return named;
-  if (/^PID [0-9]+ loaded build /.test(detail)) return "consumer-incompatible";
-  if (detail === "Cannot read the process presence inventory. Run spider roam doctor.") return "consumer-inventory-unavailable";
-  if (/^Bundled SQLite\b/i.test(detail)) return "sqlite-bundled";
-  if (/^sqlite3 CLI\b/i.test(detail)) return "sqlite-cli";
-  return detail.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 64) || "doctor-check-unidentified";
-}
-function preflightDetail(reason: string): string | undefined {
-  const detail = reason.replace(/^local machine:\s*/i, "");
-  const pair = /^(intercom-fence-mismatch|intercom-revocation-unconfirmed): Pair ([A-Za-z0-9][A-Za-z0-9._-]{0,127})(?=[:\s])/.exec(detail);
-  if (pair) return pair[1] === "intercom-fence-mismatch" ? `Pair ${pair[2]} does not match the current fence.` : `Pair ${pair[2]} has an unconfirmed revocation.`;
-  const process = /^PID ([0-9]+) loaded build .+ without the required release or roaming schema [0-9]+\. Reload it\.$/.exec(detail);
-  if (process) return `PID ${process[1]} loaded build incompatible with this release. Reload it.`;
-  if (detail === "Cannot read the process presence inventory. Run spider roam doctor.") return detail;
-  return undefined;
-}
 function servicePorts(): LaunchdPorts {
   type ServiceFailure = Error & { code: string; notLoaded: boolean };
   const invoke = (argv: readonly string[]) => new Promise<void>((done, reject) => execFile(launchctlBinary(), [...argv], { timeout: 15_000, maxBuffer: 64 * 1024 }, (error, stdout, stderr) => {
@@ -326,230 +298,4 @@ function prepareV0MemoryCapture(root: string): void {
       for (const key of listStoreKeys(core.db)) if (storeScope(key) !== "worktree") enableMemoryCapture(stores.openStore(key).db, key);
     } finally { stores.close(); }
   } finally { core.close(); }
-}
-
-async function agent(transport: Transport, peer: Peer, config: RoamConfig, kind: Extract<CauseStep, "stores" | "recheck-store" | "enable-capture">, args: JsonObject): Promise<JsonObject> {
-  const operation: Operation = { id: randomUUID(), machineId: peer.machineId, expectedEpoch: null, kind, args };
-  const handle = await transport.resolve(peer);
-  const bytes = await transport.exec(handle, ["roam", "agent", JSON.stringify(operation)],
-    { timeoutMs: config.limits.controlMs, maxBytes: config.limits.replyBytes });
-  const value: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
-  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid peer response");
-  const result = value as { code?: unknown; reason?: unknown; operationId?: unknown; value?: unknown; causeCode?: unknown };
-  if (result.operationId !== operation.id || ![0, 1, 2, 3].includes(result.code as number)) throw new AgentResponseError("peer-response-invalid");
-  if (result.code !== 0) {
-    const check = agentFailureCode(result.reason) ?? "agent-operation-failed";
-    throw new AgentResponseError(check, check === "agent-operation-failed" ? safeCauseCode(result.causeCode) ?? causeCode(null, kind) : undefined);
-  }
-  if (!result.value || typeof result.value !== "object" || Array.isArray(result.value)) throw new AgentResponseError("peer-response-invalid");
-  return result.value as JsonObject;
-}
-async function startPeerBroker(transport: Transport, peer: Peer, config: RoamConfig): Promise<Awaited<ReturnType<typeof remoteDoctor>>> {
-  const handle = await transport.resolve(peer);
-  const bytes = await transport.exec(handle, ["roam", "intercom", "start-broker"], { timeoutMs: config.limits.controlMs, maxBytes: config.limits.replyBytes });
-  const invalid = () => Object.assign(new Error("Invalid broker startup response"), { code: "invalid-reply" });
-  let value: unknown;
-  try { value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)); } catch { throw invalid(); }
-  if (!value || typeof value !== "object" || Array.isArray(value)) throw invalid();
-  const result = value as Record<string, unknown>;
-  if (result.version !== 1 || result.kind !== "intercom-broker-start") throw invalid();
-  if (result.ok === false && Object.keys(result).length === 4) {
-    const cause = safeCauseCode(result.causeCode);
-    if (!cause) throw invalid();
-    throw Object.assign(new Error("Broker startup failed"), { causeCode: cause });
-  }
-  if (Object.keys(result).length !== 5 || result.ok !== true || result.machineId !== peer.machineId) throw invalid();
-  try { return parseDoctorReport(result.doctor); } catch { throw invalid(); }
-}
-export async function enableRoaming(root: string, resolveCli: () => string, bundleUrl?: URL): Promise<ControlResult> {
-  let changed = false, step: CauseStep = "enable";
-  try {
-    const initial = readLocalIdentity(root);
-    if (initial.role !== "hub") return { code: 1, reason: "mac-hub-required", message: "Run this command on the Mac hub." };
-    const cli = resolveCli();
-    const sourceEnv = { ...process.env }, selection = hubCoreSelection(sourceEnv);
-    const env = Object.freeze({ ...sourceEnv, HC_SESSION: selection.session, HC_SOCKET: selection.socket });
-    return await locked(root, initial, async () => {
-      const config = readLocalIdentity(root), herdr = loadHerdrConfig(root);
-      if (config.machineId !== initial.machineId || config.role !== "hub") throw new Error("Roaming configuration changed during the operation");
-      const transport = createTransport(dispatchOptions(config, herdr.core.binary, env));
-      const inventories: Array<{ peer: Peer; keys: StoreKey[] }> = [], failures: Array<{ reason: string; repairCommand: string; detail?: string; causeCode?: string }> = [];
-      const information: Array<{ machine: string; reason: string }> = [];
-      for (const peer of dispatchPeers(config)) {
-        const name = clean(peer.alias), argument = /^[A-Za-z0-9_]/.test(peer.alias) ? name : peer.machineId;
-        let discovery: JsonObject;
-        try { discovery = await agent(transport, peer, config, "stores", {}); }
-        catch (error) { failures.push(peerPreflightIssue(error, name, argument)); continue; }
-        try {
-          if (discovery.protocol !== 1 || discovery.schema !== SCHEMA_VERSION || discovery.machineId !== peer.machineId || !Array.isArray(discovery.stores)) throw new Error();
-          const keys = [...new Set(discovery.stores.map(key => { storeScope(key); return key as StoreKey; }))];
-          if (!keys.includes("global")) throw new Error();
-          for (const store of parseUngathered(discovery.ungathered)) information.push({ machine: name, reason: `${store.code}:${store.key ?? store.scope}: ${clean(store.path).slice(0, 512)}` });
-          inventories.push({ peer, keys });
-        } catch { failures.push({ reason: `preflight-failed:${name}:store-inventory`, repairCommand: `spider roam upgrade ${argument}` }); }
-        const brokerFailure = () => {
-          const reason = `preflight-failed:${name}:intercom-broker`;
-          if (!failures.some(item => item.reason === reason)) failures.push({ reason, repairCommand: `spider roam doctor ${argument}` });
-        };
-        try {
-          const report = await remoteDoctor(transport, peer, config);
-          for (const row of report.diagnostics.filter(item => item.severity === "warning")) {
-            if (row.reason.startsWith("store-") || row.reason === INTERCOM_UNIQUENESS_DESCRIPTION || /^intercom-other-extension: [A-Za-z0-9@._/-]{1,128} \(not classified for intercom\)\.$/.test(row.reason))
-              information.push({ machine: name, reason: row.reason });
-          }
-          for (const row of report.diagnostics.filter(item => item.severity === "block")) {
-            if (row.reason === "intercom-federation: intercom-broker-unavailable." || row.reason.startsWith("intercom-legacy-drained: legacy-drained-offline ")) continue;
-            if (/^(?:intercom-legacy-drained|intercom-federation): (?:intercom-broker-unavailable|intercom-broker-not-spider|intercom-agent-unsafe|intercom-directory-unsafe|intercom-socket-unsafe|federation-feature-missing)/.test(row.reason) ||
-                row.reason.startsWith("intercom-readiness-unavailable:")) brokerFailure();
-            const check = preflightCheck(row.reason), detail = preflightDetail(row.reason);
-            failures.push({ reason: `preflight-failed:${name}:${check}`, repairCommand: isPendingLaunchDiagnostic(row) ? row.repairCommand ?? `spider roam doctor ${argument}` : row.reason.startsWith("intercom-pair-unit-") ? "See docs/guide/roaming-upgrade.md" : row.reason.startsWith("store-") ? `spider roam doctor ${argument}` : `spider roam upgrade ${argument}`, ...(detail ? { detail } : {}) });
-          }
-        } catch (error) { failures.push(peerPreflightIssue(error, name, argument)); }
-      }
-      const infoText = () => information.map(item => `${item.machine}: ${item.reason}`).join("\n");
-      if (failures.length) return { code: 1 as const, reason: failures[0].reason, issues: failures, information,
-        message: [failures.map(item => `${item.reason}${item.detail ? `: ${item.detail}` : ""} (${item.repairCommand})`).join("; "), infoText()].filter(Boolean).join("\n") };
-      const inventory = openLocalCore(root);
-      try {
-        listStoreKeys(inventory.db, { onUngathered: store => information.push({ machine: "local", reason: `${store.code}:${store.key ?? store.scope}: ${clean(store.path).slice(0, 512)}` }) });
-      } finally { inventory.close(); }
-      await assertCompatibleConsumers(config, compatibleConsumerPorts(root, config, transport, bundleUrl));
-      const pi = resolveParticipantPi();
-      if (!pi) return { code: 1 as const, reason: "participant-pi-unavailable", message: "participant-pi-unavailable: Install pi or set SPIDER_ROAM_PI, then rerun spider roam enable." };
-      const ports = servicePorts();
-      // All boxes and the hub have passed read-only preflight. Persistent services
-      // start only after this proceed decision; failures from here are pending.
-      for (const { peer } of inventories) {
-        changed = true;
-        const name = clean(peer.alias), repairCommand = `spider roam doctor ${/^[A-Za-z0-9_]/.test(peer.alias) ? name : peer.machineId}`;
-        try {
-          // Startup resolves settings before starting the broker and returns its
-          // final health observation. Another doctor pass could outlive idle shutdown.
-          const report = await startPeerBroker(transport, peer, config);
-          const issues = report.diagnostics.filter(row => row.severity === "block").map(row => {
-            const evidence = /^(?:intercom-legacy-drained|intercom-federation|intercom-settings-unique): ([a-z][a-z0-9-]+)/.exec(row.reason)?.[1];
-            return { reason: `preflight-failed:${name}:${preflightCheck(row.reason)}`, repairCommand,
-              causeCode: safeCauseCode(evidence) ?? "broker-readiness-unconfirmed" };
-          });
-          if (issues.length) return { code: 3 as const, reason: issues[0].reason, causeCode: issues[0].causeCode, issues, information,
-            message: issues.map(issue => `${issue.reason}: Broker startup readiness failed (${issue.causeCode}); enable needs reconciliation (${repairCommand}).`).join("; ") };
-        } catch (error) {
-          const reason = `preflight-failed:${name}:intercom-broker`, cause = causeCode(error, "enable-broker");
-          return { code: 3 as const, reason, causeCode: cause, issues: [{ reason, repairCommand, causeCode: cause }], information,
-            message: `${reason}: Broker startup failed (${cause}); enable needs reconciliation (${repairCommand}).` };
-        }
-      }
-      for (const { peer, keys } of inventories) {
-        for (const key of keys.filter(key => storeScope(key) === "worktree")) {
-          step = "enable-peer-capture"; changed = true; await agent(transport, peer, config, "recheck-store", { storeKey: key });
-        }
-        for (const key of keys.filter(key => storeScope(key) !== "worktree")) {
-          step = "enable-peer-capture"; changed = true; await agent(transport, peer, config, "enable-capture", { storeKey: key });
-        }
-      }
-      step = "enable-local-capture";
-      const local = openLocalCore(root);
-      try {
-        const keys = listStoreKeys(local.db);
-        const stores = createStorePort(config, local.db, { allowUnassignedGlobal: true });
-        try {
-          for (const key of keys.filter(key => storeScope(key) === "worktree")) {
-            changed = true; recheckWorktree(stores.openStore(key).db);
-          }
-          for (const key of keys.filter(key => storeScope(key) !== "worktree")) {
-            changed = true; enableMemoryCapture(stores.openStore(key).db, key);
-          }
-        } finally { stores.close(); }
-      } finally { local.close(); }
-      if (dispatchPeers(config).length) {
-        const journal = openJournal(join(root, "roam", "journal.db"));
-        const provisioning = createProvisionTransport(dispatchOptions(config, herdr.core.binary, env), journal);
-        step = "enable-peer-flag";
-        for (const peer of dispatchPeers(config)) { changed = true; await setEnrolledPeerEnabled({ config, peer, enabled: true, journal, transport: provisioning }); }
-      }
-      step = "enable-config";
-      if (!config.enabled) { changed = true; await writeEnabled(root, config, true); }
-      step = "enable-service";
-      await installHubService({ node: process.execPath, cli, globalRoot: root, pi, env }, ports);
-      if (!await waitReady(join(root, "roam", "hub.sock"))) return { code: 3, reason: "hub-startup-pending", information, message: ["Hub service startup is pending. Run spider roam doctor.", infoText()].filter(Boolean).join("\n") };
-      return { code: 0, reason: "roaming-enabled", information, message: ["Roaming hub enabled. Reload open pi sessions (/reload) to pick up /move.", infoText()].filter(Boolean).join("\n") };
-    });
-  } catch (error) {
-    const cause = causeCode(error, step);
-    return { code: changed ? 3 : 1, reason: changed ? "enable-pending" : "enable-unavailable",
-      ...(changed ? { causeCode: cause } : {}),
-      message: changed ? `Roaming enable needs reconciliation (${cause}). Resolve the cause, then retry spider roam enable.` : clean(error instanceof Error ? error.message : "Cannot enable roaming.") };
-  }
-}
-
-function pendingPeerDisable(file: string, peer: Peer): string | undefined {
-  const db = openDbReadOnly(file);
-  if (!db) throw new Error("peer-enabled-unconfirmed");
-  try {
-    const row = db.prepare(`SELECT o.operation_id, o.result_json, a.result_json AS consent
-      FROM roam_operations o JOIN roam_operation_actions a ON a.operation_id=o.operation_id
-      WHERE o.kind='explicit-participant-control' AND o.machine_id=? AND a.action='provision-consent'
-      ORDER BY a.seq DESC LIMIT 1`).get(peer.machineId) as { operation_id: string; result_json: string | null; consent: string } | undefined;
-    if (!row || row.result_json !== null) return undefined;
-    const consent = JSON.parse(row.consent) as JsonObject;
-    return consent.approved === true && consent.scope === "roaming-enabled" && consent.target === peer.alias &&
-      consent.machineId === peer.machineId && consent.enabled === false && consent.restoreAutostart !== true ? row.operation_id : undefined;
-  } finally { db.close(); }
-}
-
-export async function disableRoaming(root: string): Promise<ControlResult> {
-  let changed = false, step: CauseStep = "disable";
-  try {
-    const initial = readLocalIdentity(root);
-    if (initial.role !== "hub") return { code: 1, reason: "mac-hub-required", message: "Run this command on the Mac hub." };
-    return await locked(root, initial, async () => {
-      const config = readLocalIdentity(root), socket = join(root, "roam", "hub.sock"), journalFile = join(root, "roam", "journal.db");
-      const pendingMove = readPendingMoves(journalFile)?.[0];
-      if (pendingMove) return { code: 1, reason: `move-in-progress:${pendingMove.operationId}`, operationId: pendingMove.operationId,
-        repairCommand: `spider roam cancel ${pendingMove.operationId}`, message: `Move ${pendingMove.operationId} is pending at ${pendingMove.step}. Run spider roam cancel ${pendingMove.operationId} before disabling roaming.` };
-      const plistDir = join(homedir(), "Library", "LaunchAgents"), plist = hubServiceFile(root, plistDir);
-      assertTestConfigPath(plist);
-      const servicePresent = () => hubServiceExists(root, plistDir);
-      const finish = async (): Promise<ControlResult> => {
-        // Unload KeepAlive before publishing the disabled flag, so a failed unload can be retried.
-        if (servicePresent()) { step = "disable-service"; changed = true; await removeHubService({ globalRoot: root }, servicePorts()); }
-        if (config.enabled) { step = "disable-config"; changed = true; await writeEnabled(root, config, false); }
-        const unconfirmed: string[] = [];
-        if (dispatchPeers(config).length) {
-          try {
-            const herdr = loadHerdrConfig(root), journal = openJournal(journalFile);
-            const provisioning = createProvisionTransport(dispatchOptions(config, herdr.core.binary, process.env), journal);
-            for (const peer of dispatchPeers(config)) {
-              try { await setEnrolledPeerEnabled({ config, peer, enabled: false, operationId: pendingPeerDisable(journalFile, peer), journal, transport: provisioning }); }
-              catch { unconfirmed.push(peer.alias); }
-            }
-          } catch { unconfirmed.push(...config.peers.map(peer => peer.alias)); }
-        }
-        if (unconfirmed.length) return { code: 3, reason: "roaming-disabled-partial",
-          message: `Mac roaming is disabled. Box flags unconfirmed: ${unconfirmed.map(clean).join(", ")}. Captures and homes were retained. Retry spider roam disable. Reload open pi sessions (/reload) to pick up /move.`,
-          issues: unconfirmed.map(name => ({ reason: `peer-enabled-unconfirmed:${clean(name)}`, repairCommand: "spider roam disable" })) };
-        return { code: 0, reason: "roaming-disabled", message: "Roaming hub disabled. Captures and homes were retained. Reload open pi sessions (/reload) to pick up /move.", issues: [] };
-      };
-      let reply;
-      try { reply = await requestHubControl(socket, { op: "disable" }); }
-      catch {
-        // A missing journal proves a no-op only for a disabled hub with no service.
-        return locked(root, config, async () => {
-          const hasJournal = existsSync(journalFile), moving = hasJournal ? homeChangeInProgress(journalFile) : null;
-          if (moving === true) return { code: 1 as const, reason: 'home-change-in-progress', repairCommand: 'spider roam doctor', message: 'A home change is pending. Finish its session action before disabling roaming. Run spider roam doctor.' };
-          if (hasJournal ? moving !== false : config.enabled || servicePresent())
-            return { code: 3 as const, reason: "disable-safety-unverified", repairCommand: "spider roam doctor", message: "Cannot verify the hub is safe to disable. Run spider roam doctor." };
-          return finish();
-        }, "roam-hub", 1000);
-      }
-      if (reply.code !== 0) return { code: reply.code, reason: /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,255}$/.test(reply.reason) ? reply.reason : "disable-refused",
-        operationId: reply.operationId, repairCommand: reply.repairCommand ?? "spider roam doctor",
-        message: clean(reply.reason) || "The hub refused disable. Run spider roam doctor." };
-      return finish();
-    });
-  } catch (error) {
-    const cause = causeCode(error, step);
-    return { code: 3, reason: changed ? "disable-pending" : "disable-safety-unverified", repairCommand: changed ? "spider roam disable" : "spider roam doctor", ...(changed ? { causeCode: cause } : {}),
-      message: changed ? `Hub disable needs reconciliation (${cause}). Resolve the cause, then retry spider roam disable.` : "Cannot verify the hub is safe to disable. Run spider roam doctor." };
-  }
 }

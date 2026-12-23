@@ -91,6 +91,17 @@ describe("pstack skills: shipped set", () => {
     for (const name of SHIPPED_SKILLS) expect(fs.existsSync(path.join(skillsDir, name, "SKILL.md")), name).toBe(true);
   });
 
+  it("asks for short Status prose without repeating structured facts", () => {
+    const text = fs.readFileSync(path.join(skillsDir, "status-report/SKILL.md"), "utf8");
+    expect(text).toMatch(/one sentence.*about 90 characters/i);
+    expect(text).toMatch(/second sentence only if something needs the reader/i);
+    expect(text).toMatch(/one or two short sentences/i);
+    expect(text).toMatch(/do not repeat the goal, state, blocker or next action/i);
+    expect(text).toMatch(/request IDs, hashes, run IDs or script names unless the reader needs them to act/i);
+    expect(text).not.toContain("say who is waiting for whom, why, and the next safe action");
+    expect(text).toContain("Copy `unresolvedReviewCount`");
+  });
+
   it("limits the decision audit to this Pi session, even within a shared workspace", () => {
     const trail = fs.readFileSync(path.join(skillsDir, "show-me-your-work/SKILL.md"), "utf8");
     expect(trail).toMatch(/only (?:this|the current) (?:run's |conversation's )?Pi session/i);

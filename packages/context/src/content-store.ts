@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
-import { openSync, fstatSync, readFileSync, closeSync } from "node:fs";
-import type { Db } from "@spider/db-core";
-import { deleteOwnerVectors } from "@spider/memory";
+import { openSync, fstatSync, readSync, closeSync } from "node:fs";
+import { MAX_SCRUB_BYTES, scrubSecrets, type Db } from "@spider/db-core";
+import { deleteOwnerVectors, enqueueEmbed } from "@spider/memory";
 import { chunkMarkdown, detectContentType } from "./chunker";
 import { sanitizeQuery } from "./fts-query";
 
@@ -33,6 +33,32 @@ interface ContentRow {
   rank: number;
 }
 
+/** Read from one verified descriptor, rejecting growth past the inspection limit. */
+export function readContentFile(path: string): Buffer {
+  const fd = openSync(path, "r");
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) throw new Error("Content source is not a regular file");
+    if (st.size > MAX_SCRUB_BYTES) throw new RangeError("Content exceeds 4 MiB; split it into smaller files.");
+    let buffer = Buffer.allocUnsafe(Math.min(st.size + 1, MAX_SCRUB_BYTES + 1));
+    let size = 0;
+    while (true) {
+      const n = readSync(fd, buffer, size, buffer.length - size, null);
+      if (!n) break;
+      size += n;
+      if (size > MAX_SCRUB_BYTES) throw new RangeError("Content exceeds 4 MiB; split it into smaller files.");
+      if (size === buffer.length) {
+        const grown = Buffer.allocUnsafe(MAX_SCRUB_BYTES + 1);
+        buffer.copy(grown);
+        buffer = grown;
+      }
+    }
+    return buffer.subarray(0, size);
+  } finally {
+    closeSync(fd);
+  }
+}
+
 export class ContentStore {
   #db: Db;
 
@@ -46,24 +72,14 @@ export class ContentStore {
       throw new Error("Either content or path must be provided");
     }
 
-    let text: string;
-    if (hasContent) {
-      text = opts.content!;
-    } else {
-      // TOCTOU-safe read: open first, verify it's a regular file via the
-      // open fd's stat, then read from that same fd.
-      const fd = openSync(opts.path!, "r");
-      try {
-        const st = fstatSync(fd);
-        if (!st.isFile()) throw new Error(`not a regular file: ${opts.path}`);
-        text = readFileSync(fd, "utf-8");
-      } finally {
-        closeSync(fd);
-      }
-    }
-
     const source = opts.source ?? opts.path ?? "untitled";
-    const hash = createHash("sha256").update(text).digest("hex");
+    for (const identity of [source, opts.path]) {
+      if (identity !== undefined && scrubSecrets(identity).text !== identity) throw new Error("Content name or path contains a credential; remove it and try again.");
+    }
+    const original = hasContent ? opts.content! : readContentFile(opts.path!);
+    if (Buffer.byteLength(original) > MAX_SCRUB_BYTES) throw new RangeError("Content exceeds 4 MiB; split it into smaller files.");
+    const text = scrubSecrets(typeof original === "string" ? original : original.toString("utf8")).text;
+    const hash = createHash("sha256").update(original).digest("hex");
     const chunks = chunkMarkdown(text);
     this.#db.openForWrite?.();
 
@@ -85,6 +101,9 @@ export class ContentStore {
         const id = Number(info.lastInsertRowid);
         ids.push(id);
         insF.run(id, source, c.title, c.content);
+        let safe = false;
+        try { safe = scrubSecrets(c.content).text === c.content; } catch { /* keep words without a vector */ }
+        if (safe) enqueueEmbed(this.#db, "content", String(id), c.content);
       }
       return { source, chunkCount: chunks.length, codeChunkCount, ids };
     })();

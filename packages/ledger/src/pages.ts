@@ -42,7 +42,12 @@ function failure(text: string): ToolReply {
 }
 
 function render(rows: Summary[], { incomplete, unverified }: CoverageNotice, cursor?: string): ToolReply {
-  const lines = rows.map(row => `${row.id}: ${row.text}`);
+  const lines = rows.map(row => {
+    const { displayNumber, revision } = row.info ?? {};
+    const work = typeof displayNumber === "number" && typeof revision === "number"
+      ? `L${displayNumber}, revision ${revision}: ` : "";
+    return `${row.id}: ${work}${row.text}`;
+  });
   const details: ToolReply["details"] = { rows };
   if (incomplete) {
     lines.unshift("Incomplete results.");
@@ -57,7 +62,13 @@ function render(rows: Summary[], { incomplete, unverified }: CoverageNotice, cur
     lines.push(`Cursor: ${cursor}`);
     details.cursor = cursor;
   }
+  if (!lines.length) lines.push("No results for this selection.");
   return { content: [{ type: "text", text: lines.join("\n") }], details };
+}
+
+/** A new session may have no store from which to read a page. */
+export function emptyLedgerReply(): ToolReply {
+  return render([], {});
 }
 
 // Every scalar costs at least one encoded byte. Never copy an unbounded field.

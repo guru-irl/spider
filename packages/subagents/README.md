@@ -71,7 +71,6 @@ This package does not own:
 | `completion-output.ts` | `latestRunOutput` returns the child's most recent assistant message for a run, for the completion report. Only `actions/run.ts` uses it, and `index.ts` does not re-export it. |
 | `schemas.ts` | `MessageParams` (the message argument schema) and the `PipelineStage` and `RunPipelineArgs` types. The registered spider tool schema is `SPIDER_PARAMETERS` in `packages/host/src/extension.ts`. |
 | `modes-index.ts` | Re-exports `runSingle`, `runChain`, and `runParallel` together. |
-| `mcp-direct-tool-allowlist.ts` | `resolveMcpDirectToolNames` decides which MCP direct-tool names a child receives, from cached MCP metadata and config files. It is vendored from pi-subagents. Only `pi-args.ts` uses it, and `index.ts` does not re-export it. |
 
 ## Public surface
 
@@ -103,9 +102,7 @@ separately, and defines `registerSubagentActions`.
 | `sendIntercom`, `mirrorMessage`, `SUBAGENT_RESULT_INTERCOM_EVENT`, `SUBAGENT_RESULT_INTERCOM_DELIVERY_EVENT` | The intercom message function and its event names. |
 | `MessageParams`, `PipelineStage`, `RunPipelineArgs` | The message argument schema and the pipeline stage types. The registered run fields are in `SPIDER_PARAMETERS` (`packages/host/src/extension.ts`). Top-level `profile`, `model` and `thinking` apply to single runs. Tasks, chain and pipeline use per-item fields. |
 
-`index.ts` does not export `latestRunOutput` (`completion-output.ts`),
-`resolveMcpDirectToolNames` or `computeMcpServerHash`
-(`mcp-direct-tool-allowlist.ts`). Only code inside this package uses them.
+`index.ts` does not export `latestRunOutput` (`completion-output.ts`). Only code inside this package uses it.
 
 ## How it fits
 
@@ -209,20 +206,7 @@ Child escalations stay on `run_events`, not `contact_supervisor`.
 Spider cancels RPC dialogs immediately and records them as warnings. It
 ignores fire-and-forget UI requests. Spider adds no project trust override.
 Print and RPC modes use Pi's non-interactive trust resolution. The default RPC
-mode requires Pi 0.85.1 or later for `--exclude-tools`, `--name`,
-`agent_settled` and `clear_queue`. These features were first verified in
-0.85.1 and 0.87.0. Spider now requires pi 1.2.0 or later, including in
-children that load its extension. The binary detector still sends older child
-binaries to print mode, without an orchestrator target. That fallback does not
-make older hosts supported. The compatibility reason appears in run tool
-details, run events and completion output. It never appears in the persisted
-result or in a chain or pipeline handoff. Spider reads the metadata from the
-resolved pi CLI, PATH binary, or `PI_SUBAGENT_PI_BINARY`, and caches it by
-resolved path plus file mtime and size. It never launches pi to get the
-metadata. On PATH, spider uses the first executable file and skips
-directories. Upgrades to the CLI or to package metadata invalidate the cache.
-For unknown versions, spider keeps RPC and adds a warning to run events and
-tool details only, not to the completion notification.
+mode requires Pi 1.2.0 or later, including in children that load its extension.
 
 At activation, the child atomically claims its run's pid, and its start time
 when the column exists. Every reporter write requires that this process owns

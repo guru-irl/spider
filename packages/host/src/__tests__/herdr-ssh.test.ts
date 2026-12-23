@@ -13,6 +13,7 @@ import { writeFixturePaneEndpoint } from '../../../herdr/src/__tests__/endpoint-
 import { configFixtureCwd } from './herdr-config-fixture.js';
 import { readJournal } from '../../../herdr/src/setup/backup.js';
 import { mountHerdr, type HerdrMount } from '../herdr/mount.js';
+import { versionedApp } from './herdr-versioned-app.testutil.js';
 
 async function shell(env: Readonly<NodeJS.ProcessEnv>, command: string) {
   return new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
@@ -36,7 +37,8 @@ async function twoSessions(mode: 'fake' | 'hc') {
     // Both sessions use the real global lookup. Their core machine inventories differ.
     const configPath = standardHerdrConfigPath(h.directories.global);
     await mkdir(join(h.directories.global, 'herdr'), { recursive: true });
-    await writeFile(configPath, JSON.stringify({ enabled: true, app: { binary: join(h.root, 'no-app'), home: h.directories.app },
+    const appBinary = await versionedApp(h.root, join(h.root, 'no-app'));
+    await writeFile(configPath, JSON.stringify({ enabled: true, app: { binary: appBinary, home: h.directories.app },
       core: { binary: h.hcBinary, config: join(h.root, 'core.toml') }, agentDirectory: h.directories.agent, globalRoot: h.directories.global,
       shellRc: join(h.root, 'shellrc'), spaces: [], machines: [{ name: 'remote.invalid', aliases: [], nodePath: process.execPath,
         runtime: { cwd: null, directory: join(h.directories.remote, 'programs'), commands: {} } }], admin: { wrappers: [] } }));

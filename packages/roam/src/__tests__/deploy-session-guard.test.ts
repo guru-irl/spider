@@ -55,6 +55,6 @@ test("detects v4-only session checks without flagging adjacent machine checks", 
 test("deploy never validates Pi sessions as machine IDs or v4-only UUIDs", () => {
   const src = fileURLToPath(new URL("../", import.meta.url));
   const files = readdirSync(src).filter(name => /^(deploy|fleet)-.*\.ts$/.test(name) && !name.endsWith(".test.ts"));
-  expect(files).toContain("deploy-approve.ts");
+  expect(files).toContain("deploy-min.ts");
   expect(files.flatMap(name => wrongChecks(name, readFileSync(join(src, name), "utf8")))).toEqual([]);
 });

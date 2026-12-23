@@ -38,14 +38,14 @@ const artifactNames = (steps: Step[]) => steps.flatMap(step => step.with ? [step
 const artifact = (steps: Step[], name: string) => steps.find(step => step.with?.name === `herdr-headless-${name}`);
 
 it('takes each story verdict from its own invocation and uploads failures before evidence and fallbacks', () => {
-  const job = fixture('R11,R19,R24');
-  job.run('R11', '000aaa', 'failed', false, [{ id: 'R19', result: 'failed' }]);
-  job.run('R19', '000bbb', 'passed', true, [{ id: 'R11', result: 'passed' }]);
+  const job = fixture('R11,R22,R24');
+  job.run('R11', '000aaa', 'failed', false, [{ id: 'R22', result: 'failed' }]);
+  job.run('R22', '000bbb', 'passed', true, [{ id: 'R11', result: 'passed' }]);
   job.run('R24', '000ccc', 'failed');
   const steps = job.plan();
   expect(artifactNames(steps)).toEqual([
-    'herdr-headless-failures-R11', 'herdr-headless-failures-R24', 'herdr-headless-evidence-R19',
-    'herdr-headless-evidence-R24', 'herdr-headless-failures-R19',
+    'herdr-headless-failures-R11', 'herdr-headless-failures-R24', 'herdr-headless-evidence-R22',
+    'herdr-headless-evidence-R24', 'herdr-headless-failures-R22',
   ]);
   expect(artifact(steps, 'failures-R11')).toMatchObject({ if: '${{ !cancelled() }}', with: {
     path: '.spider/scratch/herdr-ci/R11/e2.tar.gz', 'include-hidden-files': true, 'if-no-files-found': 'ignore',
@@ -54,37 +54,37 @@ it('takes each story verdict from its own invocation and uploads failures before
   expect(tar?.run).toMatch(/-C \.spider\/scratch e2\/000aaa$/);
   expect(tar?.run).not.toContain('000bbb');
   expect(steps.indexOf(tar!)).toBeLessThan(steps.indexOf(artifact(steps, 'failures-R11')!));
-  const evidence = artifact(steps, 'evidence-R19');
+  const evidence = artifact(steps, 'evidence-R22');
   expect(evidence?.with).toMatchObject({
-    path: '.spider/scratch/e2/000bbb/stories/R19.json\n.spider/scratch/e2/_evidence/R19/',
+    path: '.spider/scratch/e2/000bbb/stories/R22.json\n.spider/scratch/e2/_evidence/R22/',
     'if-no-files-found': 'error', 'retention-days': 7, 'include-hidden-files': true,
   });
   expect(artifact(steps, 'evidence-R24')?.with?.['if-no-files-found']).toBe('warn');
-  expect(artifact(steps, 'failures-R19')?.if).toBe(`\${{ !cancelled() && steps.${evidence?.id}.outcome == 'failure' }}`);
+  expect(artifact(steps, 'failures-R22')?.if).toBe(`\${{ !cancelled() && steps.${evidence?.id}.outcome == 'failure' }}`);
   const annotations: string[] = [];
   writeStorySummary(job.options, (line: string) => annotations.push(line));
   expect(annotations).toEqual(['::error::Failed headless stories: R11, R24']);
-  expect(readFileSync(job.summary, 'utf8')).toContain('| R19 | passed |');
+  expect(readFileSync(job.summary, 'utf8')).toContain('| R22 | passed |');
 });
 
 it('attributes a nonzero runner exit even if every matrix row passed', () => {
-  const job = fixture('R11,R19');
+  const job = fixture('R11,R22');
   job.run('R11', '000aaa', 'passed', false);
-  job.run('R19', '000bbb', 'passed', true);
+  job.run('R22', '000bbb', 'passed', true);
   const steps = job.plan();
   expect(artifact(steps, 'failures-R11')?.if).toBe('${{ !cancelled() }}');
-  expect(artifact(steps, 'evidence-R19')?.with?.['if-no-files-found']).toBe('error');
+  expect(artifact(steps, 'evidence-R22')?.with?.['if-no-files-found']).toBe('error');
 });
 
 it('fails closed if a runner exit cannot be proved even when the report passed', () => {
-  const job = fixture('R19');
-  job.write('e2/000bbb/invocation.json', { options: { ids: ['R19'] } });
-  job.write('e2/000bbb/matrix.json', [{ id: 'R19', result: 'passed' }]);
-  expect(artifactNames(job.plan())).toEqual(['herdr-headless-failures-R19']);
+  const job = fixture('R22');
+  job.write('e2/000bbb/invocation.json', { options: { ids: ['R22'] } });
+  job.write('e2/000bbb/matrix.json', [{ id: 'R22', result: 'passed' }]);
+  expect(artifactNames(job.plan())).toEqual(['herdr-headless-failures-R22']);
   const annotations: string[] = [];
   writeStorySummary(job.options, (line: string) => annotations.push(line));
-  expect(annotations).toEqual(['::error::Failed headless stories: R19']);
-  expect(readFileSync(job.summary, 'utf8')).toContain('| R19 | failed (no runner exit record) |');
+  expect(annotations).toEqual(['::error::Failed headless stories: R22']);
+  expect(readFileSync(job.summary, 'utf8')).toContain('| R22 | failed (no runner exit record) |');
 });
 
 it('does not use a sibling root when a runner dies before writing its own', () => {
@@ -105,21 +105,21 @@ it('preserves the owned archive if the runner dies before writing a matrix', () 
 });
 
 it('names stories not run after failed setup without substituting a failure archive', () => {
-  const job = fixture('R19,R24', 'skipped', 'failure');
+  const job = fixture('R22,R24', 'skipped', 'failure');
   expect(job.plan()).toEqual([]);
   const annotations: string[] = [];
   writeStorySummary(job.options, (line: string) => annotations.push(line));
-  expect(annotations).toEqual(['::error::Failed headless stories: R19, R24']);
+  expect(annotations).toEqual(['::error::Failed headless stories: R22, R24']);
   expect(readFileSync(job.summary, 'utf8')).toContain('| R24 | not run (setup) |');
 });
 
 it('keeps the explicit evidence policies and successful no-upload case', () => {
-  const job = fixture('R23,R22,H-relay-poll,R24-homed,R24-old-box');
-  for (const [index, id] of ['R23', 'R22', 'H-relay-poll', 'R24-homed', 'R24-old-box'].entries()) {
+  const job = fixture('R23,R22,R24-route,R24-homed,R24-old-box');
+  for (const [index, id] of ['R23', 'R22', 'R24-route', 'R24-homed', 'R24-old-box'].entries()) {
     job.run(id, `000aa${index}`, id === 'R24-old-box' ? 'failed' : 'passed');
   }
   const steps = job.plan();
-  for (const [id, days, missing] of [['R23', 3, 'error'], ['R22', 7, 'error'], ['H-relay-poll', 7, 'error'],
+  for (const [id, days, missing] of [['R23', 3, 'error'], ['R22', 7, 'error'], ['R24-route', 7, 'error'],
     ['R24-homed', 7, 'error'], ['R24-old-box', 7, 'warn']]) {
     expect(artifact(steps, `evidence-${id}`)?.with).toMatchObject({ 'retention-days': days, 'if-no-files-found': missing });
   }
@@ -128,7 +128,7 @@ it('keeps the explicit evidence policies and successful no-upload case', () => {
   expect(noUpload.plan()).toEqual([]);
 });
 
-it.each(['R19,../outside', 'R24,R24', 'R24,', ''])('refuses invalid story lists %j without publishing an action', stories => {
+it.each(['R22,../outside', 'R24,R24', 'R24,', ''])('refuses invalid story lists %j without publishing an action', stories => {
   const job = fixture(stories);
   expect(() => job.plan()).toThrow('Invalid CI story list');
   expect(existsSync(job.manifest)).toBe(false);

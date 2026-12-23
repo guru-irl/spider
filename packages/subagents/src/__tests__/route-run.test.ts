@@ -432,7 +432,7 @@ describe("checked launches", () => {
       } finally { release.resolve(); }
       await settled.promise;
       expect(spawn).toHaveBeenCalledTimes(1);
-      const rows = new RunStore(ctx.db).listForSession(ctx.sessionId);
+      const rows = (ctx.db.prepare("SELECT * FROM runs WHERE session_id = ? ORDER BY started_at, id").all(ctx.sessionId) as ReturnType<RunStore["listActive"]>);
       expect(rows).toHaveLength(2);
       const failed = rows.find(row => row.id !== details.runs[0].id)!;
       const reason = drift === "auth" ? /launch failed: .*Copilot.*config/i : /launch failed: .*exact.*max/i;

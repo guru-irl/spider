@@ -10,8 +10,6 @@ import { migrateUsageLedger } from "../migrate.js";
 import { openDashboardReader } from "../dashboard-reader.js";
 import { readUsageCube } from "../query-redesign-shared.js";
 import { customRange } from "./fixtures/redesign-range.js";
-import { countedUsageSql } from "../schema.js";
-import { measureColumns } from "../dashboard-selection.js";
 import { dynamicSelectionDb, seedSelectionBenchmark } from "./fixtures/selection-v3.js";
 
 function statementBreakdown(db: Db, read: (observed: Db) => unknown) {
@@ -55,14 +53,8 @@ it.skipIf(!enabled)("measures sequential Overview and grouped selection at 60000
       const overviewBefore = time(() => reader!.snapshot(ctx => readUsageCube({ ...ctx, db: dynamicSelectionDb(ctx.db) }, slice)));
       const overviewAfter = time(() => reader!.snapshot(ctx => readUsageCube(ctx, slice)));
       reader.snapshot(ctx => expect(JSON.stringify(readUsageCube(ctx, slice)) === JSON.stringify(readUsageCube({ ...ctx, db: dynamicSelectionDb(ctx.db) }, slice))).toBe(true));
-      const groupedSql = (stored: boolean) => `SELECT actor,role,model,${measureColumns} FROM (${countedUsageSql("c.ts>=? AND c.ts<?", "c.*", "calls_period_read", stored)}) GROUP BY actor,role,model LIMIT 51`;
-      const filterSql = (stored: boolean) => `SELECT DISTINCT project FROM (${countedUsageSql("c.ts>=? AND c.ts<?", "c.*", "calls_period_read", stored)}) ORDER BY project LIMIT 201`;
-      const explorerBefore = time(() => db.prepare(groupedSql(false)).all(start, end));
-      const explorerAfter = time(() => db.prepare(groupedSql(true)).all(start, end));
-      const filterBefore = time(() => db.prepare(filterSql(false)).all(start, end));
-      const filterAfter = time(() => db.prepare(filterSql(true)).all(start, end));
       const statements = reader.snapshot(ctx => statementBreakdown(ctx.db, observed => readUsageCube({ ...ctx, db: observed }, slice)));
-      reports.push({ rows, migrationMs, overviewBefore, overviewAfter, explorerBefore, explorerAfter, filterBefore, filterAfter, statements });
+      reports.push({ rows, migrationMs, overviewBefore, overviewAfter, statements });
     } finally { reader?.close(); db.close(); rmSync(root, { recursive: true, force: true }); }
   }
   const out = resolve(process.env.SPIDER_TEST_FIXTURE_CHECKOUT!, ".spider/scratch/usage-ui/t1b");

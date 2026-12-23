@@ -4,11 +4,9 @@ import { builtinModules } from 'node:module';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { captureBuildId, formatBuildId, pruneOrphanChunksPlugin } from './scripts/build-id.mjs';
-import { archiveMaps, sourcemap } from './scripts/selection/build-maps.mjs';
 
 const entries = {
   cli: 'packages/herdr/src/bin/cli.ts',
-  'deploy-cut-screen': 'packages/host/src/roam/deploy-cut-main.ts',
   'pane-endpoint': 'packages/host/src/herdr/bin/pane-endpoint-main.ts',
   'feed-reader': 'packages/host/src/herdr/bin/feed-reader.ts',
   viewer: 'packages/herdr/src/bin/viewer.ts',
@@ -32,11 +30,11 @@ export default defineConfig(({ mode }) => {
   })) : null;
   return {
     define: buildMarker ? { __SPIDER_FEED_READER_BUILD__: JSON.stringify(buildMarker) } : {},
-    plugins: [pruneOrphanChunksPlugin(), ...archiveMaps('herdr')],
+    plugins: [pruneOrphanChunksPlugin()],
     ssr: { target: 'node', noExternal: true },
     build: {
       target: 'node22', outDir: 'dist/herdr', emptyOutDir: mode === 'cli',
-      minify: false, sourcemap, ssr: entry,
+      minify: false, sourcemap: false, ssr: entry,
       rollupOptions: {
         external: id => builtins.has(id) || peers.some(peer => id === peer || id.startsWith(`${peer}/`)),
         // These doctor-only modules have no required import side effects. Without this,

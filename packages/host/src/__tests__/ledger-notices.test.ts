@@ -26,9 +26,9 @@ import {
 } from "@spider/ledger";
 import type { SessionId } from "../../../herdr/src/contracts.js";
 import { readNotifications, storeNotification } from "../notifications/store";
-import { reportNotices, type ReportNotice, type NoticeSink } from "../ledger/notices";
+import { reportNotices, type LocalHistory, type ReportNotice, type NoticeSink } from "../ledger/notices";
 
-const parent: Owner = { project: "worktree:example:main", sessionId: "parent", home: "native" };
+const parent: Owner = { project: "worktree:example:main", sessionId: "parent" };
 const other = { ...parent, sessionId: "other" };
 const current = () => true;
 
@@ -186,7 +186,7 @@ it("pages by version past a pending receipt and keeps later recurrences distinct
 
 const session = parent.sessionId as SessionId;
 function local(db: Db, admitted = current) {
-  return reportNotices(db, parent, admitted, { historyDbPath: db.raw.name });
+  return reportNotices(db, parent, admitted, { historyDbPath: db.raw.name, noticeAuthor: () => "Quill" });
 }
 
 it("commits the status and receipt before the reply, then skips replay on reopen", async () => {
@@ -201,9 +201,18 @@ it("commits the status and receipt before the reply, then skips replay on reopen
   expect(await reply).toBe("acknowledged");
   expect(readNotifications(recovered, session, Date.now())).toEqual([{
     id: `status:${id}`, source: "status", urgency: "low", runId: null,
-    title: "Spider posted a status update", message: "One change", createdAt: expect.any(Number),
+    title: "Quill posted a status update", message: "One change", createdAt: expect.any(Number),
   }]);
   expect(recovered.prepare("SELECT payload FROM events WHERE tool='notify'").pluck().get()).not.toContain("Private");
+});
+
+it("does not acknowledge or deliver a status without an author", async () => {
+  const { db } = fixture();
+  const id = publish(db, "first");
+  const missing = { historyDbPath: db.raw.name } as LocalHistory;
+  await expect(reportNotices(db, parent, current, missing).deliverNotice(id)).rejects.toThrow();
+  expect(ack(db, id)).toBeNull();
+  expect(readNotifications(db, session, Date.now())).toEqual([]);
 });
 
 it("recognizes an expired occurrence when a pending intent is restored, without suppressing recurrence", async () => {
@@ -241,7 +250,7 @@ it("refuses a different history store, stale admission, another session and prem
   const { db } = fixture();
   const id = publish(db, "first");
   const foreign = publish(db, "other", other);
-  const wrong = reportNotices(db, parent, current, { historyDbPath: `${db.raw.name}.other` });
+  const wrong = reportNotices(db, parent, current, { historyDbPath: `${db.raw.name}.other`, noticeAuthor: () => "Quill" });
   await expect(wrong.deliverNotice(id)).rejects.toThrow();
   await expect(local(db, () => false).deliverNotice(id)).rejects.toThrow();
   const notices = local(db);

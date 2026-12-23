@@ -8,7 +8,7 @@ import { applyBatch, readPeerRowSkips } from "../roam/apply";
 import { batchRecord, parseRoamJson, validateBatch, writePrivateBatch } from "../roam/codec";
 import { createReplicaEffects } from "../roam/effects";
 import { ensureScopedStartupIndex, exportBatch, exportBulkRows, exportScopedExchange } from "../roam/export";
-import * as generated from "../roam/generated-v15";
+import * as generated from "../roam/generate";
 import { validateRoamLayout } from "../roam/layout";
 import { readLocal } from "../roam/local-state";
 import { validateScopedFrame } from "../roam/scoped-codec";

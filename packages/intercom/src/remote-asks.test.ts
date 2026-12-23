@@ -186,33 +186,38 @@ it.each(["queued", "unknown"])("queued and unknown retain a live remote waiter (
   expect((await result).content[0].text).toContain("answer");
 }, 5000);
 
+it("keeps cancellation and cwd targeting without unused send options", async () => {
+  const f = await fixture();
+  const properties = f.tool.parameters.properties;
+  expect(properties).toHaveProperty("messageId");
+  expect(properties).toHaveProperty("cwd");
+  for (const name of ["supersedes", "retryOf", "openProjectPaneIfMissing", "focus"]) {
+    expect(properties).not.toHaveProperty(name);
+  }
+});
+
 it("all real send producers use the same authoritative remote target", async () => {
   const f = await fixture(), sent: any[] = [], outbox: any[] = [];
   f.client.on("send", (...args: any[]) => sent.push(args));
   f.events.on("intercom:outbox-result", result => outbox.push(result));
   const result = await f.execute({ action: "send", to: "box-1.invalid/helper", message: "tool", attachments: [{ type: "snippet", name: "sample", content: "synthetic attachment" }] });
   expect(result.details).toMatchObject({ delivery: "queued", delivered: true, acceptance: { accepted: true, durable: true } });
-  f.events.emit("subagent:control-intercom", { to: "box-1.invalid/helper", message: "control" });
   f.events.emit("subagent:result-intercom", { to: "box-1.invalid/helper", message: "result", requestId: "relay" });
   f.events.emit("intercom:outbox-request", { version: 1, requestId: "outbox", extensionId: "fixture", extensionName: "Fixture", to: "box-1.invalid/helper", message: "outbox" });
   await vi.advanceTimersByTimeAsync(0);
-  expect(sent.map(([to, options]) => [to, options.text]).sort((a, b) => a[1].localeCompare(b[1]))).toEqual([["peer", "control"], ["peer", "outbox"], ["peer", "result"], ["peer", "tool"]]);
+  expect(sent.map(([to, options]) => [to, options.text]).sort((a, b) => a[1].localeCompare(b[1]))).toEqual([["peer", "result"], ["peer", "tool"]]);
   expect(sent[0][1].attachments[0].content).toBe("synthetic attachment");
-  expect(sent.find(([, options]) => options.text === "outbox")[1].provenance).toMatchObject({ type: "extension_outbox", requestId: "outbox" });
-  expect(outbox).toEqual([expect.objectContaining({ requestId: "outbox", status: "sent" })]);
+  expect(outbox).toEqual([]);
   expect(f.messages).toEqual([]);
 }, 5000);
 
 it("ambiguous remote names give every producer zero send effects", async () => {
-  const f = await fixture(), sent: any[] = [], outbox: any[] = [];
+  const f = await fixture(), sent: any[] = [];
   state.sessions.push({ ...remote, id: "second", address: { sessionId: "second", scopeId: null } });
-  f.client.on("send", (...args: any[]) => sent.push(args)); f.events.on("intercom:outbox-result", result => outbox.push(result));
+  f.client.on("send", (...args: any[]) => sent.push(args));
   expect((await f.execute({ action: "send", to: "helper", message: "tool" })).details.error).toBe(true);
-  f.events.emit("subagent:control-intercom", { to: "helper", message: "control" });
-  f.events.emit("intercom:outbox-request", { version: 1, requestId: "ambiguous", extensionId: "fixture", extensionName: "Fixture", to: "helper", message: "outbox" });
   await vi.advanceTimersByTimeAsync(0);
   expect(sent).toEqual([]); expect(f.messages).toEqual([]);
-  expect(outbox).toEqual([expect.objectContaining({ status: "blocked", code: "target_ambiguous" })]);
 }, 5000);
 
 it("reply inference accepts encoded machine-qualified names", () => {
@@ -613,8 +618,6 @@ it("remote cwd is a destination guard and never opens a pane", async () => {
   const f = await fixture(), sends: any[] = []; f.client.on("send", (...args: any[]) => sends.push(args));
   expect((await f.execute({ action: "send", to: "box-1.invalid/helper", cwd: "/wrong", message: "synthetic" })).details.error).toBe(true);
   expect(sends).toHaveLength(0);
-  expect((await f.execute({ action: "send", to: "box-1.invalid/helper", cwd: "/workspace", openProjectPaneIfMissing: true, message: "synthetic" })).details.error).toBe(true);
-  expect(sends).toHaveLength(0);
   await f.execute({ action: "send", to: "box-1.invalid/helper", cwd: "/workspace", message: "synthetic" });
   expect(sends[0][0]).toBe("peer");
 }, 5000);
@@ -737,15 +740,6 @@ it("explicit threaded replies remain possible after the live ask duration", () =
   expect(tracker.resolveReplyTarget({ replyTo: "expired-wait" }, 2000).message.id).toBe("expired-wait");
 }, 5000);
 
-it("outbox acknowledgements preserve durable acceptance without claiming consumption", async () => {
-  state.delivery = "unknown"; const f = await fixture(), results: any[] = [];
-  f.events.on("intercom:outbox-result", result => results.push(result));
-  f.events.emit("intercom:outbox-request", { version: 1, requestId: "uncertain-outbox", extensionId: "fixture", extensionName: "Fixture", to: "peer", message: "synthetic" });
-  await vi.advanceTimersByTimeAsync(0);
-  expect(results[0]).toMatchObject({ status: "unknown", messageId: "uncertain-outbox", delivery: "unknown", outcomeKnown: false, acceptance: { accepted: true, durable: true } });
-  expect(results[0].consumption).toBeUndefined();
-}, 5000);
-
 it("an undelivered busy question expires visibly and cannot drain from a stale pi queue", async () => {
   const f = await fixture(); f.ctx.hasUI = true; f.ctx.isIdle = () => false;
   f.client.emit("message", remote, { id: "expired-busy-question", expectsReply: true, remainingMs: 1000, timestamp: 1, content: { text: "question" } });
@@ -805,15 +799,13 @@ it.each([false, true])("replier notice is idempotent including restored notices 
 }, 5000);
 
 it("unsupported brokers cannot turn a remote send into legacy local delivery", async () => {
-  const f = await fixture(), sent: any[] = [], outbox: any[] = [];
+  const f = await fixture(), sent: any[] = [];
   f.client.supportsFeature = () => false; f.client.on("send", (...args: any[]) => sent.push(args));
-  f.events.on("intercom:outbox-result", value => outbox.push(value));
   const result = await f.execute({ action: "send", to: "peer", message: "synthetic" });
   expect(result.content[0].text).toContain("unsupported-broker");
   f.events.emit("subagent:result-intercom", { to: "peer", message: "synthetic", requestId: "unsupported" });
-  f.events.emit("intercom:outbox-request", { version: 1, requestId: "unsupported-outbox", extensionId: "fixture", extensionName: "Fixture", to: "peer", message: "synthetic" });
   await vi.advanceTimersByTimeAsync(0);
-  expect(sent).toEqual([]); expect(outbox[0]).toMatchObject({ status: "failed", detail: "unsupported-broker" });
+  expect(sent).toEqual([]);
 }, 5000);
 
 it("a delivered headless refusal settles plain mail after idle", async () => {
@@ -920,216 +912,40 @@ it("host reconciliation restores only a bounded pending receipt batch", async ()
 }, 5000);
 
 // A fake link supplies fixed transport outcomes; the real host resolver is covered separately.
-const outboxMachineId = "11111111-1111-4111-8111-111111111111";
-const outboxSessionId = "22222222-2222-4222-8222-222222222222";
-async function remoteOutboxFixture(outcome: "socket_delivered" | "unknown" | "refused" | "send-refused" | "send-refused-epoch-changed" | "send-refused-epoch-error" | "pending" | "epoch-error" = "socket_delivered", name: string | null = "helper") {
-  const deliveries: any[] = [];
-  const lookups: string[] = [];
-  let finish: ((result: any) => void) | undefined;
+const remoteMachineId = "11111111-1111-4111-8111-111111111111";
+const remoteSessionId = "22222222-2222-4222-8222-222222222222";
+async function remoteSendFixture(outcome: "send-refused-epoch-changed" | "epoch-error") {
   let epochBroken = false;
   let epoch = 7;
   const link = { homeEpoch: () => { if (epochBroken) throw new Error("epoch unavailable"); return epoch; }, registerLink: () => true, forSession: () => ({
     prepareLinkTarget: async (selector: string) => {
-      lookups.push(selector);
-      if (![ `desk.invalid/${outboxSessionId}`, `${outboxMachineId}/${outboxSessionId}`, "desk.invalid/helper" ].includes(selector)) return { kind: "refused", code: "no-match" };
-      if (outcome === "refused") return { kind: "refused", code: "unreachable" };
-      return { kind: "remote", label: `desk.invalid/${outboxSessionId}`,
-        target: { machine: "desk.invalid", machineId: outboxMachineId, name, id: outboxSessionId },
+      if (![ `desk.invalid/${remoteSessionId}`, `${remoteMachineId}/${remoteSessionId}`, "desk.invalid/helper" ].includes(selector)) return { kind: "refused", code: "no-match" };
+      return { kind: "remote", label: `desk.invalid/${remoteSessionId}`,
+        target: { machine: "desk.invalid", machineId: remoteMachineId, name: "helper", id: remoteSessionId },
         send: async (message: any) => {
-          deliveries.push(message);
           if (outcome === "send-refused-epoch-changed") epoch = 8;
-          if (outcome === "send-refused-epoch-error" || outcome === "epoch-error") epochBroken = true;
-          if (outcome.startsWith("send-refused")) return { kind: "refused", code: "rate-limited", id: message.id };
-          if (outcome === "epoch-error") return { kind: "socket_delivered", id: message.id, path: "direct", targetMachine: "desk.invalid" };
-          if (outcome === "pending") return new Promise(resolve => { finish = resolve; });
-          return { kind: outcome, id: message.id };
+          if (outcome === "epoch-error") epochBroken = true;
+          if (outcome === "send-refused-epoch-changed") return { kind: "refused", code: "rate-limited", id: message.id };
+          return { kind: "socket_delivered", id: message.id, path: "direct", targetMachine: "desk.invalid" };
         },
         ask: async () => ({ kind: "refused", code: "unsupported" }) };
     },
   }) };
   const f = await fixture([], undefined, link);
   state.sessions[0] = { ...state.sessions[0], address: { sessionId: "own", scopeId: null }, v0HomeEpoch: 7 };
-  const request = async (to: string, extra: Record<string, unknown> = {}) => {
-    const result = new Promise<any>(resolve => f.events.once("intercom:outbox-result", resolve));
-    f.events.emit("intercom:outbox-request", { version: 1, requestId: "remote-outbox", extensionId: "fixture", extensionName: "Fixture", to, message: "hello", ...extra });
-    await vi.advanceTimersByTimeAsync(0);
-    return result;
-  };
-  return { request, deliveries, lookups, f, finish: (result: any) => finish?.(result) };
+  return { f };
 }
 
-it.each([`desk.invalid/${outboxSessionId}`, `${outboxMachineId}/${outboxSessionId}`, "desk.invalid/helper"])("outbox delivers to a qualified link target %s", async to => {
-  const f = await remoteOutboxFixture();
-  expect(await f.request(to)).toMatchObject({ status: "sent", delivery: "socket_delivered", outcomeKnown: true, messageId: "remote-outbox", target: { id: outboxSessionId, machineId: outboxMachineId, machineAlias: "desk.invalid" } });
-  expect(f.deliveries).toMatchObject([{ id: "remote-outbox", text: "hello" }]);
-});
-
-it("outbox reports an unconfirmed link delivery as unknown", async () => {
-  const f = await remoteOutboxFixture("unknown");
-  expect(await f.request("desk.invalid/helper")).toMatchObject({ status: "unknown", messageId: "remote-outbox", outcomeKnown: false, target: { id: outboxSessionId, machineId: outboxMachineId, machineAlias: "desk.invalid" } });
-  expect(f.deliveries).toHaveLength(1);
-});
-
-it("outbox reports a link refusal without sending", async () => {
-  const f = await remoteOutboxFixture("refused");
-  expect(await f.request("desk.invalid/helper")).toMatchObject({ status: "blocked", code: "delivery_failed" });
-  expect(f.deliveries).toHaveLength(0);
-});
-
-it("outbox maps a send-step refusal to blocked without a target", async () => {
-  const f = await remoteOutboxFixture("send-refused");
-  const result = await f.request("desk.invalid/helper");
-  expect(result).toMatchObject({ status: "blocked", code: "delivery_failed" });
-  expect(result.detail).toContain("Nothing was queued");
-  expect(result.target).toBeUndefined();
-  expect(f.deliveries).toHaveLength(1);
-});
-
-it("outbox keeps a send refusal when the source epoch changes", async () => {
-  const f = await remoteOutboxFixture("send-refused-epoch-changed");
-  const result = await f.request("desk.invalid/helper");
-  expect(result).toMatchObject({ status: "blocked", code: "delivery_failed" });
-  expect(result.target).toBeUndefined();
-  expect(result.detail).toContain("Nothing was queued");
-});
-
-it("outbox keeps a send refusal when the source epoch cannot be checked", async () => {
-  const f = await remoteOutboxFixture("send-refused-epoch-error");
-  const result = await f.request("desk.invalid/helper");
-  expect(result).toMatchObject({ status: "blocked", code: "delivery_failed" });
-  expect(result.target).toBeUndefined();
-});
-
 it("tool reports unknown when the source epoch cannot be checked after delivery", async () => {
-  const { f } = await remoteOutboxFixture("epoch-error");
+  const { f } = await remoteSendFixture("epoch-error");
   const result = await f.execute({ action: "send", to: "desk.invalid/helper", message: "hello" });
   expect(result.details).toMatchObject({ delivery: "unknown", outcomeKnown: false, path: "direct", targetMachine: "desk.invalid" });
   expect(result.content[0].text).toContain("Delivery could not be confirmed");
 });
 
 it("tool keeps a send refusal when the source epoch changes", async () => {
-  const { f } = await remoteOutboxFixture("send-refused-epoch-changed");
+  const { f } = await remoteSendFixture("send-refused-epoch-changed");
   const result = await f.execute({ action: "send", to: "desk.invalid/helper", message: "hello" });
   expect(result.details).toMatchObject({ error: true, code: "rate-limited" });
   expect(result.content[0].text).toContain("Nothing was queued");
-});
-
-it.each([
-  ["too long", "x".repeat(257)], ["control", "id\x00bad"],
-  ["invisible", "id\u200bbad"], ["line separator", "id\u2028bad"],
-  ["unpaired surrogate", "id\ud800bad"],
-])("outbox rejects a remote request ID with %s before lookup", async (_kind, requestId) => {
-  const f = await remoteOutboxFixture();
-  expect(await f.request("desk.invalid/helper", { requestId })).toMatchObject({ status: "rejected", code: "invalid_request" });
-  expect(f.lookups).toEqual([]);
-  expect(f.deliveries).toEqual([]);
-});
-
-it.each(["", "   "])("outbox rejects a blank remote request ID %j", async requestId => {
-  const f = await remoteOutboxFixture();
-  const results: any[] = [];
-  f.f.events.on("intercom:outbox-result", result => results.push(result));
-  f.f.events.emit("intercom:outbox-request", { version: 1, requestId, extensionId: "fixture", extensionName: "Fixture", to: "desk.invalid/helper", message: "hello" });
-  await vi.advanceTimersByTimeAsync(0);
-  expect(results).toMatchObject([{ requestId, status: "rejected", code: "invalid_request" }]);
-  expect(f.lookups).toEqual([]);
-});
-
-it("outbox rejects an invalid remote ID before checking for a UI", async () => {
-  const root = mkdtempSync(join(testTmpDir(), "outbox-invalid-"));
-  onTestFinished(() => { vi.unstubAllEnvs(); rmSync(root, { recursive: true, force: true }); });
-  mkdirSync(join(root, "intercom"));
-  writeFileSync(join(root, "intercom", "config.json"), JSON.stringify({ confirmSend: true }));
-  vi.stubEnv("PI_CODING_AGENT_DIR", root);
-  const f = await remoteOutboxFixture();
-  expect(await f.request("desk.invalid/helper", { requestId: "x".repeat(257) })).toMatchObject({ status: "rejected", code: "invalid_request" });
-  expect(f.lookups).toEqual([]);
-});
-
-it("outbox accepts a valid 256-unit remote request ID", async () => {
-  const f = await remoteOutboxFixture();
-  const requestId = "x".repeat(256);
-  expect(await f.request("desk.invalid/helper", { requestId })).toMatchObject({ status: "sent", messageId: requestId });
-  expect(f.deliveries).toMatchObject([{ id: requestId }]);
-});
-
-it("outbox uses the roster for a bare name even when a link is available", async () => {
-  const f = await remoteOutboxFixture();
-  const sends: any[] = [];
-  f.f.client.on("send", (...args: any[]) => sends.push(args));
-  const result = await f.request("helper");
-  expect(result).toMatchObject({ status: "sent", delivery: "queued", outcomeKnown: true });
-  expect(result.target).toBeUndefined();
-  expect(sends).toMatchObject([["peer", { text: "hello" }]]);
-  expect(f.lookups).toEqual([]);
-});
-
-it("outbox does not look up a bare missing ID over the link", async () => {
-  const f = await remoteOutboxFixture();
-  expect(await f.request(outboxSessionId)).toMatchObject({ status: "blocked", code: "target_not_found" });
-  expect(f.deliveries).toHaveLength(0);
-  expect(f.lookups).toEqual([]);
-});
-
-it("outbox rejects remote attachments rather than silently dropping them", async () => {
-  const f = await remoteOutboxFixture();
-  expect(await f.request("desk.invalid/helper", { attachments: [{ type: "snippet", name: "note", content: "data" }] })).toMatchObject({ status: "rejected", code: "invalid_request" });
-  expect(f.deliveries).toHaveLength(0);
-});
-
-it("outbox refuses text above the negotiated link limit", async () => {
-  const f = await remoteOutboxFixture();
-  expect(await f.request("desk.invalid/helper", { message: "x".repeat(256 * 1024) })).toMatchObject({ status: "rejected", code: "invalid_request" });
-  expect(f.deliveries).toHaveLength(0);
-});
-
-it("outbox shutdown after dispatch leaves remote delivery unknown", async () => {
-  const { f, deliveries, finish } = await remoteOutboxFixture("pending");
-  const results: any[] = [];
-  f.events.on("intercom:outbox-result", result => results.push(result));
-  f.events.emit("intercom:outbox-request", { version: 1, requestId: "remote-outbox", extensionId: "fixture", extensionName: "Fixture", to: "desk.invalid/helper", message: "hello" });
-  await vi.advanceTimersByTimeAsync(0);
-  expect(deliveries).toHaveLength(1);
-  await f.handlers.get("session_shutdown")({ reason: "reload" }, f.ctx);
-  expect(results).toMatchObject([{ status: "unknown", messageId: "remote-outbox", outcomeKnown: false, target: { id: outboxSessionId, machineId: outboxMachineId, machineAlias: "desk.invalid" } }]);
-  finish({ kind: "socket_delivered", id: "remote-outbox" });
-  await vi.advanceTimersByTimeAsync(0);
-  expect(results).toHaveLength(1);
-});
-
-it("outbox reports unknown if the link state cannot be checked after dispatch", async () => {
-  const f = await remoteOutboxFixture("epoch-error");
-  expect(await f.request("desk.invalid/helper")).toMatchObject({ status: "unknown", messageId: "remote-outbox", outcomeKnown: false, target: { id: outboxSessionId, machineId: outboxMachineId, machineAlias: "desk.invalid" } });
-  expect(f.deliveries).toHaveLength(1);
-});
-
-it.each([[false, "rejected", 0], [true, "sent", 1]] as const)("remote outbox follows confirmation: %s", async (confirmed, status, count) => {
-  const root = mkdtempSync(join(testTmpDir(), "outbox-confirm-"));
-  onTestFinished(() => { vi.unstubAllEnvs(); rmSync(root, { recursive: true, force: true }); });
-  mkdirSync(join(root, "intercom"));
-  writeFileSync(join(root, "intercom", "config.json"), JSON.stringify({ confirmSend: true }));
-  vi.stubEnv("PI_CODING_AGENT_DIR", root);
-  const { f, request, deliveries } = await remoteOutboxFixture();
-  f.ctx.hasUI = true;
-  Object.assign(f.ctx.ui, { confirm: async () => confirmed });
-  expect(await request("desk.invalid/helper")).toMatchObject({ status, ...(confirmed ? {} : { code: "user_cancelled" }) });
-  expect(deliveries).toHaveLength(count);
-});
-
-// Confirmation must identify both the viewer's name and the pinned address.
-it.each([["helper", "desk.invalid/helper"], [null, "desk.invalid/" + outboxSessionId]] as const)("remote outbox confirmation shows the recipient name %s", async (name, viewerLabel) => {
-  const root = mkdtempSync(join(testTmpDir(), "outbox-label-"));
-  onTestFinished(() => { vi.unstubAllEnvs(); rmSync(root, { recursive: true, force: true }); });
-  mkdirSync(join(root, "intercom"));
-  writeFileSync(join(root, "intercom", "config.json"), JSON.stringify({ confirmSend: true }));
-  vi.stubEnv("PI_CODING_AGENT_DIR", root);
-  const { f, request } = await remoteOutboxFixture("socket_delivered", name);
-  f.ctx.hasUI = true;
-  let prompt = "";
-  Object.assign(f.ctx.ui, { confirm: async (_title: string, text: string) => { prompt = text; return true; } });
-  expect(await request("desk.invalid/helper")).toMatchObject({ status: "sent" });
-  expect(prompt).toContain(viewerLabel);
-  expect(prompt).toContain(`${outboxMachineId}/${outboxSessionId}`);
-  expect(prompt.indexOf(viewerLabel)).toBeLessThan(prompt.indexOf(`${outboxMachineId}/${outboxSessionId}`));
-  expect(prompt.endsWith("\n\nhello")).toBe(true);
 });

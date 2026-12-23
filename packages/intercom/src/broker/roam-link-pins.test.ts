@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import { performance } from "node:perf_hooks";
 import { join } from "node:path";
@@ -132,6 +132,29 @@ afterAll(async () => {
   rmSync(root, { recursive: true, force: true });
   rmSync(agentDir, { recursive: true, force: true });
   rmSync(buildDir, { recursive: true, force: true });
+});
+
+it("refuses an unsafe broker directory or socket before sending a link request", async () => {
+  const directory = join(agentDir, "intercom"), socket = join(directory, "broker.sock");
+  try {
+    chmodSync(directory, 0o755);
+    expect(await requestLinkBroker(agentDir, { kind: "ready" })).toEqual({ kind: "refused", code: "unauthorized" });
+    chmodSync(directory, 0o700);
+    chmodSync(socket, 0o666);
+    expect(await requestLinkBroker(agentDir, { kind: "ready" })).toEqual({ kind: "refused", code: "unauthorized" });
+  } finally {
+    chmodSync(directory, 0o700);
+    chmodSync(socket, 0o600);
+  }
+});
+
+it("refuses a symlinked agent directory before sending a link request", async () => {
+  const dir = mkdtempSync(join(testTmpDir(), "link-"));
+  try {
+    const alias = join(dir, "agent");
+    symlinkSync(agentDir, alias);
+    expect(await requestLinkBroker(alias, { kind: "ready" })).toEqual({ kind: "refused", code: "unauthorized" });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 it("negotiates the private broker client before looking up and rechecking an endpoint", async () => {

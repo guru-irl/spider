@@ -28,7 +28,7 @@ import { applyLedgerWinner } from "./ledger-apply";
 import { isLedgerEntity } from "./ledger-codec";
 import { LEDGER_DESCRIPTORS } from "./ledger-descriptors";
 import { assertImportStore, assertLedgerLoser, isLedgerChange } from "./ledger-import";
-import { assertRecordedGap, assessSeedImport, includeGapDependency, recordUnresolved, unresolvedDependencies } from "./upgrade-readback";
+import { assertRecordedGap, recordUnresolved } from "./upgrade-readback";
 
 
 // Match the memory package's default without making replication enforce write limits.
@@ -343,8 +343,7 @@ function assertScopedOwner(db: Db, change: OrdinaryChange, old: Version | undefi
   }
 }
 
-type MergeMode = { kind: "normal"; mapping: boolean; skipped: RowSkipCounts; header: BatchHeader; held: ReadonlySet<number>;
-  dependencies: { all: boolean; roots: Set<string> } }
+type MergeMode = { kind: "normal"; mapping: boolean; skipped: RowSkipCounts; header: BatchHeader }
   | { kind: "scoped"; moving?: ValidatedScopedExchange["header"]["intent"]["expectedHome"] };
 
 /** Shared row merger. The caller owns the transaction and its acknowledgment. */
@@ -398,7 +397,11 @@ function mergeChanges(db: Db, records: readonly RecordChange[], meta: Meta, opti
     let historyEpoch: number | undefined;
     if (isLedgerChange(change)) {
       const home = options.sessionHome(change.writerSession);
-      if (mode.kind === "normal" && peer !== null && match === "exact" && canReceiptPeerReplay(change, home)) continue;
+      if (mode.kind === "normal" && match === "exact" &&
+          (home === null && sender === options.hubMachine && change.writerEpoch === 1 && db.prepare(`SELECT 1 FROM sessions s
+            JOIN roam_sessions r ON r.session_id=s.id WHERE s.id=? AND s.parent_session_id IS NULL
+              AND s.origin_machine=? AND r.epoch=1 AND r.state IN ('active','retired')`).get(change.writerSession, change.clock.machine) ||
+            peer !== null && canReceiptPeerReplay(change, home))) continue;
       const current = home && typeof home === "object" ? home : undefined;
       // Undo can restore the source two epochs later before the hub pulls its last writes.
       const restoredSource = peer !== null && current?.machineId === peer && change.clock.machine === peer &&
@@ -410,16 +413,17 @@ function mergeChanges(db: Db, records: readonly RecordChange[], meta: Meta, opti
         // Only a loser may trail a newer epoch. Winners must prove their own epoch.
         owner = { sessionId: change.writerSession, epoch: change.writerEpoch };
         historyEpoch = current.epoch;
+      } else if (mode.kind === "normal" && home === null && change.writerEpoch === 1 &&
+          (sender === options.hubMachine || sender === change.clock.machine) && db.prepare(`SELECT 1 FROM sessions s
+            JOIN roam_sessions r ON r.session_id=s.id WHERE s.id=? AND s.parent_session_id IS NULL
+              AND s.origin_machine=? AND r.state='retired' AND r.epoch=1`).get(change.writerSession, change.clock.machine)) {
+        // Like other session rows, a first-epoch writer may replicate before a
+        // home is registered. Never infer a later move or override a local writer.
+        owner = { sessionId: change.writerSession, epoch: change.writerEpoch };
       } else {
         const moving = mode.kind === "scoped" ? mode.moving :
           current?.state === "moving" && current.machineId === sender ? current : undefined;
         owner = ledgerImportOwner(change, home, sender, options.hubMachine, moving);
-      }
-      if (mode.kind === "normal" && (mode.held.has(record.seq) || mode.dependencies.all ||
-          mode.dependencies.roots.has(change.writerSession))) {
-        recordUnresolved(db, mode.header, record, "pending-seed");
-        includeGapDependency(db, mode.dependencies, mode.header.storeKey, change.writerSession);
-        continue;
       }
     }
     if (seen) {
@@ -468,7 +472,6 @@ function mergeChanges(db: Db, records: readonly RecordChange[], meta: Meta, opti
     if (peer !== null && !authorizePeerChange(db, change, old, peer, options.hubMachine, options.sessionHome, mode.kind === "normal")) {
       if (mode.kind === "scoped") throw new Error("Scoped row lacks peer authority");
       recordUnresolved(db, mode.header, record, "unauthorized");
-      includeGapDependency(db, mode.dependencies, mode.header.storeKey, change.writerSession);
       mode.skipped.unauthorized++;
       continue;
     }
@@ -861,23 +864,8 @@ function applyRecords(db: Db, batch: IncomingBatch, changes: readonly BatchRecor
       db.prepare("UPDATE roam_meta SET store_key=? WHERE id=1").run(header.storeKey);
       meta.store_key = header.storeKey;
     }
-    // Read the file identity while importing is still zero, under this same
-    // write transaction. Exact stored replays keep the existing merger checks.
-    const held = new Set<number>(), verified = new Set<string>();
-    for (const record of applicable) {
-      if (isLedgerChange(record) && !verified.has(record.writerSession)) {
-        const local = (relayChanges ??= prepareChangeLookup(db)).get(record.changeId) as StoredChange | undefined;
-        const { seq: _seq, ...change } = record;
-        if (!local || matchEnvelope(local, change, options.hubMachine) !== "exact") {
-          const decision = assessSeedImport(db, record, header.senderMachine);
-          if (decision === "hold") held.add(record.seq);
-          else if (decision === "verified") verified.add(record.writerSession);
-        }
-      }
-    }
-    const dependencies = unresolvedDependencies(db, header.storeKey);
     const { changed, changedMemory } = mergeChanges(db, applicable, meta, options, header.senderMachine, peer,
-      { kind: "normal", mapping: unassignedTarget, skipped, header, held, dependencies });
+      { kind: "normal", mapping: unassignedTarget, skipped, header });
     if (staging) db.prepare("UPDATE roam_meta SET store_key=NULL WHERE id=1").run();
     if (rawSha256 !== undefined && through < header.through) {
       writeLocal(db, bulkProgress, bulkKey(header), { ...bulkIdentity(batch, rawSha256), appliedThrough: through });

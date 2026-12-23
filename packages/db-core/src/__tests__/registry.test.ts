@@ -10,7 +10,6 @@ import { claimMachineIdentity } from "../roam/machine";
 import { writeRoamMachineRole } from "../roam/machine-role";
 import { writeLocal } from "../roam/local-state";
 import { verifyStoreLink } from "../roam/store-links";
-import { LedgerUpgradeHold } from "../roam/upgrade-state";
 import { registerLinkedFolder, repoKey, worktreeKey } from "./fixtures/store-links";
 import { SCHEMA_VERSION } from "../migrate";
 import { scratchDbPath, cleanupScratch } from "../testutil";
@@ -914,7 +913,8 @@ it("keeps native paths usable when strict store proof fails after a replacement"
   const after = resolveProject(cwd);
   expect(after).toMatchObject({ storage: "native", dbPath: before.dbPath, repoDbPath: before.repoDbPath, repoKey: join(cwd, ".git") });
   expect(after.storeKeys).toBeUndefined();
-  expect(() => openRepo(after)).toThrow(LedgerUpgradeHold);
+  const writer = openRepo(after);
+  try { expect(writer.raw.name).toBe(repo.file); } finally { writer.close(); }
   const handle = openRepoReadOnly(after)!;
   try { expect(handle.raw.name).toBe(repo.file); } finally { handle.close(); }
 });

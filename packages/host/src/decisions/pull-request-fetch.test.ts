@@ -7,7 +7,7 @@ import { createPullRequestFetcher, PullRequestRefresh, type PullRequestFetcher, 
 import { parsePullRequest, pullRequestView, type PullRequestResult } from "./pull-requests";
 import { openDecisionStore } from "./store";
 import { executeDecisionAction } from "./actions";
-import { StatusScreen } from "@spider/ui";
+import { renderStatusPullRequest } from "@spider/ui";
 import { stripTerminalSequences } from "@earendil-works/pi-tui";
 
 beforeEach(() => {
@@ -245,7 +245,7 @@ it.each([
   expect(calls).toEqual(["pr view", "auth status", "auth token", "pr view"]);
 });
 
-it("sanitizes hostile fetched titles across storage, PR receipts, current projection and screen", async () => {
+it("sanitizes hostile fetched titles across storage, PR receipts, the current projection and the linked card row", async () => {
   const hostile = "a\x1b]8;;https://evil.example\x1b\\b\x07\u202Ec\x9b2J";
   const f = fixture(createPullRequestFetcher({ run: async () => success(JSON.stringify({ number: 42, title: hostile, state: "OPEN" })), request: noHttp }));
   f.store.editPullRequests([gh], []);
@@ -255,12 +255,8 @@ it("sanitizes hostile fetched titles across storage, PR receipts, current projec
   expect(receipt).toHaveProperty("text");
   const current = f.displayed();
   expect(current).toMatchObject([{ label: "#42", url: gh.url, draft: false }]);
-  const screen = new StatusScreen({ height: () => 20, now: () => 0,
-    theme: { fg: (_color, text) => text, bg: (_color, text) => text, bold: text => text, glyph: "*" },
-    projectPath: "", sessionName: "test", currentSessionId: "session", close() {}, openDecision() {}, requestRender() {},
-    readOpen: () => [], readStatus: () => [], readPullRequests: f.displayed });
-  onTestFinished(() => screen.dispose());
-  const row = screen.render(120).find(line => line.includes("#42"))!;
+  const row = renderStatusPullRequest(current[0]!, 120, { fg: (_color, text) => text });
+  expect(stripTerminalSequences(row)).toContain("#42");
   for (const text of [f.store.listPullRequests()[0]!.title!, "text" in receipt ? receipt.text : "", current[0]!.title!, stripTerminalSequences(row)]) {
     expect(text).not.toMatch(/[\x1b\x07\x80-\x9f\u202a-\u202e\u2066-\u2069]/u);
     expect(text).toContain("a");

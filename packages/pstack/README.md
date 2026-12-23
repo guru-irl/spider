@@ -40,7 +40,7 @@ The [file list](UPSTREAM.md#bundled-files) distinguishes upstream files from the
 
 ## Upstream changes
 
-Run `spider control upstream-watch` to find changes under `pstack/` in `cursor/plugins`. Compare the bundled skills against the commit in [UPSTREAM.md](UPSTREAM.md). Follow upstream simplifications and deletions. Translate tool calls for Spider, check the results, and record the new source commit. The watch does not merge changes or create Ledger work.
+Use the [upstream-watch skill](../superpowers/skills/upstream-watch/SKILL.md) to find changes under `pstack/` in `cursor/plugins`. Compare the bundled skills against the commit in [UPSTREAM.md](UPSTREAM.md). Follow upstream simplifications and deletions. Translate tool calls for Spider, check the results, and record the new source commit. The watch does not merge changes or create Ledger work.
 
 ## License
 

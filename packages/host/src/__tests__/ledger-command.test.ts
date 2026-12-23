@@ -9,6 +9,7 @@ import { expect, it, onTestFinished, vi } from "vitest";
 import { commitChange } from "@spider/ledger";
 import { createHerdrViews } from "../herdr/views";
 import { createLedgerAuthority, type LedgerHostSession } from "../ledger/authority";
+import type { Admission } from "../roam/admission";
 import { registerLedgerCommand } from "../ledger/command";
 
 const machine = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
@@ -38,9 +39,9 @@ function fixture() {
   installLedgerDb(db, machine);
   db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES ('parent',1,?),('other',1,?)").run(machine, machine);
   let session = "parent";
-  const host: LedgerHostSession = { kind: "parent", ctx: { cwd, sessionManager: { getSessionId: () => session } }, db, globalDb,
+  const host: LedgerHostSession & { admission: Admission; globalDb: Db } = { kind: "parent", ctx: { cwd, sessionManager: { getSessionId: () => session } }, db, globalDb, project: selected,
     admission: { kind: "ordinary", home: null, blockers: [] } };
-  const current = createLedgerAuthority(() => host);
+  const current = createLedgerAuthority(() => host.admission.kind === "ordinary" ? host : undefined);
   const owner = current()!.owner;
   const foreign = { ...owner, sessionId: "other" };
   return { db, host, current, owner, foreign, select(id: string) { session = id; } };
@@ -52,7 +53,7 @@ function harness(current: ReturnType<typeof createLedgerAuthority>) {
   let mounted = 0, unsubscribed = 0, messages = 0;
   const terminal = { rows: 36, columns: 100 };
   const tui = { terminal, requestRender() {} } as unknown as TUI;
-  const theme = { fg: (_: string, text: string) => text, bold: (text: string) => text } as Theme;
+  const theme = { fg: (_: string, text: string) => text, bg: (_: string, text: string) => text, bold: (text: string) => text } as Theme;
   const ui: Pick<ExtensionUIContext, "custom"> = {
     custom: (factory, options) => new Promise(resolve => {
       mounted++;
@@ -94,7 +95,7 @@ it("registers the command and shows only the current parent's work without writi
   const done = h.open("--session other --project /private");
   expect(h.text()).toContain("Visible");
   expect(h.text()).toContain("Active 1");
-  expect(h.text()).toContain("Report stale");
+  expect(h.text()).toContain("report is out of date");
   expect(h.text()).not.toMatch(/Private work|\/private/);
   h.press(esc);
   await done;
@@ -103,16 +104,16 @@ it("registers the command and shows only the current parent's work without writi
   expect(f.db.prepare("SELECT total_changes() AS n").get()).toEqual(before);
 });
 
-it("shows the owner total while paging at most five active summaries", async () => {
+it("shows the owner total while paging up to 50 active summaries", async () => {
   const f = fixture();
-  for (let n = 1; n <= 6; n++) commitChange(f.db, f.owner, add(`Item ${n}`));
+  for (let n = 1; n <= 51; n++) commitChange(f.db, f.owner, add(`Item ${n}.`));
   const h = harness(f.current);
   const done = h.open();
-  expect(h.text()).toContain("Active 6");
-  for (let n = 2; n <= 6; n++) expect(h.text()).toContain(`Item ${n}`);
-  expect(h.text()).not.toContain("Item 1");
-  expect(h.press(right)).toContain("Item 1");
-  expect(h.text()).not.toContain("Item 2");
+  expect(h.text()).toContain("Active 51");
+  expect(h.text()).toContain("Item 51.");
+  expect(h.text()).not.toContain("Item 1.");
+  expect(h.press(right)).toContain("Item 1.");
+  expect(h.text()).not.toContain("Item 2.");
   h.press(esc);
   await done;
 });
@@ -194,20 +195,20 @@ it("shows pending or newer facts until the latest publication covers them", asyn
   commitChange(f.db, f.owner, add("Freshness"));
   const h = harness(f.current);
   const done = h.open();
-  expect(h.text()).toContain("Report stale");
+  expect(h.text()).toContain("report is out of date");
   f.db.prepare(`INSERT INTO ledger_publications(publication_id,project,session_id,version,group_id,covered_revision,
     published_at,headline,unresolved,paused_count) VALUES ('report',?,?,1,'group',1,'2001-01-01T00:00:00Z','Done',0,0)`)
     .run(f.owner.project, f.owner.sessionId);
   h.refresh();
-  expect(h.text()).toContain("Report stale");
+  expect(h.text()).toContain("report is out of date");
   f.db.exec("DELETE FROM ledger_pending");
   h.refresh();
-  expect(h.text()).not.toContain("Report stale");
+  expect(h.text()).not.toContain("report is out of date");
   commitChange(f.db, f.owner, { op: "record", id: f.db.prepare("SELECT id FROM ledger_work WHERE goal='Freshness'").pluck().get() as string,
     operationId: "later", expectedRevision: 1, checkpoint: "Later" });
   f.db.exec("DELETE FROM ledger_pending");
   h.refresh();
-  expect(h.text()).toContain("Report stale");
+  expect(h.text()).toContain("report is out of date");
   h.press(esc);
   await done;
 });

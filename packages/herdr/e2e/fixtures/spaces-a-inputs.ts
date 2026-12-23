@@ -5,21 +5,14 @@ import { readFile, readdir, mkdir, writeFile, lstat } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
-import { loadPublishedSpacesARecipe, loadSpacesAFiles, replaySpacesARecipe, type SpacesAVersion } from '../../src/__tests__/spaces-a-fixture.js';
-import { applyLookPatches, type HerdrClones } from '../../src/look/patches.js';
-import { notificationAgentPatches } from '../../src/look/notification-patches.js';
 import { rewriteImportPrefix } from '../../../host/src/herdr/imports.js';
 import { ownedPath, scratchRoot } from '../harness/environment.js';
 
+export type SpacesAVersion = '0.1.13' | '0.1.16' | '0.1.18' | '0.1.21';
 export type StagedSpacesA = { files: { path: string; sha256: string; source: string }[]; manifest: string; unresolved: string[] };
 
 export async function stageSpacesAFiles(destination: string, version: SpacesAVersion, assetRoot: string = fileURLToPath(new URL('../../assets/', import.meta.url))): Promise<StagedSpacesA> {
   const root = ownedPath(scratchRoot(), resolve(destination));
-  const recipe = loadPublishedSpacesARecipe(version);
-  const composed = replaySpacesARecipe(version, loadSpacesAFiles(version), recipe.aFragments, recipe);
-  const patchInputs = Object.fromEntries(['agents', 'spaces', 'pane', 'tabs', 'workspace-chrome'].map(kind => [kind, { name: kind, clonedFrom: { name: kind, version }, files: composed[kind] }])) as unknown as HerdrClones;
-  const notified = await applyLookPatches(patchInputs, { version: 1, upstreamVersion: version, mods: { agents: notificationAgentPatches, spaces: [], pane: [], tabs: [] } });
-  composed.agents = { ...notified.agents.files };
   const payload = new Map<string, { bytes: Buffer; source: string }>();
   const put = (path: string, bytes: string | Buffer, source: string) => payload.set(path, { bytes: Buffer.from(bytes), source });
   const layout = JSON.parse(await readFile(new URL(`../../src/__tests__/fixtures/herdr-${version}/layouts/main.json`, import.meta.url), 'utf8'));
@@ -27,10 +20,7 @@ export async function stageSpacesAFiles(destination: string, version: SpacesAVer
   Object.assign(layout, edits.spacesA?.[version]?.root ?? {});
   put('layouts/main.json', JSON.stringify(layout, null, 2) + '\n', `stock:${version}/layouts/main.json+asset:look/layout-edits.json`);
   put('keys.json', await readFile(new URL(`../../src/__tests__/fixtures/herdr-${version}/keys.json`, import.meta.url)), `stock:${version}/keys.json`);
-  const clones = { agents: 'spider-agents', spaces: 'spider-spaces', pane: 'spider-pane', tabs: 'spider-tabs', 'workspace-chrome': 'spider-chrome', menu: 'spider-menu' };
-  for (const [mod, clone] of Object.entries(clones)) {
-    for (const [file, contents] of Object.entries(composed[mod]!)) put(`mods/${clone}/${file}`, contents, `recipe:${version}/${mod}/${file}`);
-  }
+  const clones = ['spider-agents', 'spider-spaces', 'spider-pane', 'spider-tabs', 'spider-chrome', 'spider-menu', 'spider-new-menu'];
   const assets = async (directory: string, target: string, children = false) => {
     for (const entry of await readdir(join(assetRoot, directory), { withFileTypes: true })) {
       if (entry.isSymbolicLink()) throw new Error(`unexpected asset entry ${directory}/${entry.name}`);
@@ -40,23 +30,29 @@ export async function stageSpacesAFiles(destination: string, version: SpacesAVer
       put(`${target}/${children && entry.name === 'children.js' ? 'spider-children.js' : entry.name}`, await readFile(join(assetRoot, directory, entry.name)), `asset:${directory}/${entry.name}`);
     }
   };
+  for (const clone of clones) await assets(`mods/${clone}`, `mods/${clone}`);
   await assets('agents', 'mods/spider-agents', true);
   await assets('spaces', 'mods/spider-spaces');
   await assets('pane', 'mods/spider-pane');
   await assets('tabs', 'mods/spider-tabs');
-  await assets('mods/spider', 'mods/spider-panel');
-  put('mods/spider-agents/sound.js', await readFile(join(assetRoot, 'mods/spider/sound.js')), 'asset:mods/spider/sound.js');
+  const copies = [
+    ['agents/move.js', 'spider-tabs/presentation-move.js'],
+    ...['spider-pane', 'spider-tabs', 'spider-menu', 'spider-new-menu'].map(mod => ['machines/actions.js', `${mod}/machines/actions.js`]),
+    ['pane/actions.js', 'spider-menu/actions.js'], ['pane/machine.js', 'spider-menu/machine.js'],
+    ['toast/move-progress.js', 'spider-toast/move-progress.js'], ['shared/move-progress.js', 'spider-toast/shared/move-progress.js'], ['shared/feed.js', 'spider-toast/shared/feed.js'],
+  ];
+  for (const [source, target] of copies) put(`mods/${target}`, await readFile(join(assetRoot, source!)), `asset:${source}`);
+  await assets('mods/spider-panel', 'mods/spider-panel');
+  put('mods/spider-agents/sound.js', await readFile(join(assetRoot, 'mods/spider-panel/sound.js')), 'asset:mods/spider-panel/sound.js');
   await assets('picker', 'mods/spider-picker');
   await assets('space-icons', 'mods/spider-space-icons');
   for (const file of ['shared/italic.js', 'shared/look.js']) put(`mods/spider-space-icons/${file}`, await readFile(join(assetRoot, file)), `asset:${file}`);
-  if (composed['spider-toast']) for (const file of ['NOTICE', 'filter.js', 'main.js', 'mod.json']) {
-    const asset = `toast/${version === '0.1.18' && file === 'main.js' ? 'main-0.1.18.js' : file}`;
+  for (const file of ['NOTICE', 'filter.js', 'main.js', 'mod.json']) {
+    const asset = `toast/${file}`;
     const bytes = await readFile(join(assetRoot, asset));
-    const expected = composed['spider-toast'][file];
-    if (expected !== undefined && !bytes.equals(Buffer.from(expected))) throw new Error(`unexpected toast asset ${asset}`);
     put(`mods/spider-toast/${file}`, bytes, `asset:${asset}`);
   }
-  for (const clone of [...Object.values(clones), 'spider-panel', 'spider-picker']) {
+  for (const clone of [...clones, 'spider-panel', 'spider-picker']) {
     await assets('shared', `mods/${clone}/shared`);
     if (['spider-agents', 'spider-panel', 'spider-picker'].includes(clone)) {
       put(`mods/${clone}/spider-children.js`, await readFile(join(assetRoot, 'agents/children.js')), 'asset:agents/children.js');

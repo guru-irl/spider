@@ -7,7 +7,36 @@ import type { MemoryScope } from "../types";
 let ctx: ReturnType<typeof makeMemDb>;
 afterEach(() => ctx?.cleanup());
 
+const unsafe = () => "plain ".repeat(11_000) + "\n" + ["pass", "word"].join("") + "=" + "madeup12".repeat(4);
+
 describe("memory store (DB-as-truth)", () => {
+  it.each(["repo", "global"] as const)("refuses unsafe direct %s writes in every text field", scope => {
+    ctx = scope === "repo" ? makeMemDb() : makeGlobalMemDb();
+    const table = scope === "repo" ? "memory" : "global_memory";
+    for (const field of ["content", "link", "justification", "evidence"] as const) {
+      const input = { category: "insight" as const, content: "An ordinary fact", [field]: unsafe() };
+      expect(() => addMemory(ctx.db, scope, input)).toThrow(/remove.*credential/i);
+    }
+    expect(ctx.db.prepare(`SELECT count(*) n FROM ${table}`).get()).toEqual({ n: 0 });
+    if (scope === "repo") {
+      expect(ctx.db.prepare("SELECT count(*) n FROM memory_fts").get()).toEqual({ n: 0 });
+      expect(ctx.db.prepare("SELECT count(*) n FROM embed_queue").get()).toEqual({ n: 0 });
+    }
+  });
+  it.each(["repo", "global"] as const)("does not activate unsafe legacy %s records", scope => {
+    ctx = scope === "repo" ? makeMemDb() : makeGlobalMemDb();
+    const table = scope === "repo" ? "memory" : "global_memory";
+    for (const field of ["content", "link", "justification", "evidence"] as const) {
+      ctx.db.prepare(`INSERT INTO ${table} (uuid, category, content, status, created_at, ${field === "content" ? "link" : field}) VALUES (?, 'insight', ?, 'staged', 1, ?)`)
+        .run(field, field === "content" ? unsafe() : "ordinary fact", field === "content" ? null : unsafe());
+      expect(() => setStatus(ctx.db, scope, field, "active")).toThrow(/remove.*credential/i);
+    }
+    expect(ctx.db.prepare(`SELECT DISTINCT status FROM ${table}`).all()).toEqual([{ status: "staged" }]);
+    if (scope === "repo") {
+      expect(ctx.db.prepare("SELECT count(*) n FROM memory_fts").get()).toEqual({ n: 0 });
+      expect(ctx.db.prepare("SELECT count(*) n FROM embed_queue").get()).toEqual({ n: 0 });
+    }
+  });
   it.each(["worktree", "project"])("rejects removed %s scope even at the internal table boundary", scope => {
     expect(() => tableFor(scope as MemoryScope)).toThrow(/worktree memory was removed.*use repo/i);
   });

@@ -27,7 +27,7 @@ import { shellQuote } from "@spider/herdr/sessions/launch-environment";
 import { inspectRoamPlacement } from "@spider/herdr/roam-placement";
 import { bootIdChanged, inspectIdLock, listPendingIdLocks, localBootId } from "@spider/herdr/sessions/id-lock";
 import { createSessionLeases } from "@spider/herdr/sessions/lease";
-import { readManagedLinkObservation, readRelayObservation } from "@spider/intercom/broker/relay-observations";
+import { readManagedLinkObservation } from "@spider/intercom/broker/relay-observations";
 import type { ProcessProbe } from "@spider/herdr/sessions/lease";
 import { parseBuildId } from "../../../scripts/build-id.mjs";
 import { loadConfig } from "./config";
@@ -50,7 +50,7 @@ import { inspectIntercomReadiness, intercomReadinessDiagnostics, validIntercomRe
 import { readPrivateBytes } from "./selected-files";
 import { PeerRouteJournalError, readWithheldManagedRouteAliases } from "./peer-publication";
 import { linkManagerStartFailed } from "./relocate/relay-service";
-import { readV0Routes, type V0Routes } from "./relocate/intercom-routes";
+import { readV0Routes } from "./relocate/intercom-routes";
 import { readManagedHome } from "./relocate/home";
 import { readConversationCoverage } from "./conversation-feed-status";
 import { invalidStopRecordRows } from "./relocate/local-records";
@@ -639,16 +639,14 @@ export function localRelayDiagnostics(root: string, config: RoamConfig, atMs?: n
   if (config.role === "hub" && linkManagerStartFailed(root, config.machineId, atMs ?? Date.now()))
     return [{ severity: "warning", repairCommand: null,
       reason: "intercom-links-unavailable: The hub could not start the intercom link manager. Check the hub's core selection and restart the roaming hub." }];
-  let routes: V0Routes;
-  const managed: Diagnostic[] = [], reported = new Set<string>();
+  const managed: Diagnostic[] = [];
   try {
-    routes = readV0Routes(root, config);
+    const routes = readV0Routes(root, config);
     // Quarantine limits outbound work, not access to already recorded observations.
     const observedPeers = config.peerPolicySha256 === undefined ? routes.sendTo : config.peers;
     if (config.role === "hub") for (const peer of observedPeers) {
       const state = readManagedLinkObservation(root, peer, atMs ?? Date.now());
       if (!state) continue;
-      reported.add(peer.machineId);
       managed.push({ severity: state.state === "down" ? "warning" : "info", repairCommand: null,
         reason: `intercom-link: ${peer.alias} ${state.failure ?? state.state}` });
       if (state.topologyRefusal) managed.push({ severity: "block", repairCommand: null,
@@ -668,25 +666,7 @@ export function localRelayDiagnostics(root: string, config: RoamConfig, atMs?: n
       ? "intercom-relay-config-missing: No local roam/intercom-v0.json."
       : "intercom-relay-config-invalid: Inspect roam/intercom-v0.json, its configured sendTo routes, and the local agent directory." }];
   }
-  if (routes.version !== 2) return managed;
-  const known = [...routes.sendTo, ...routes.acceptFrom, ...config.peers];
-  function link(direction: "in" | "out", id: string): Diagnostic {
-    const observed = readRelayObservation(root, direction, id);
-    // A snapshot published during the read is not a clock rollback.
-    const nowMs = atMs ?? Date.now();
-    const age = (time: number) => `${Math.max(0, nowMs - time)}ms`;
-    const alias = known.find(peer => peer.machineId === id)?.alias ?? observed?.alias ?? id;
-    const stale = observed?.expiresAtMs != null && (nowMs >= observed.expiresAtMs || nowMs < observed.observedAtMs);
-    const state = stale ? "down" : observed?.state ?? "down";
-    const since = stale ? observed.expiresAtMs! : observed?.sinceMs ?? nowMs;
-    const lastCall = observed?.lastCallMs == null ? "never" : age(observed.lastCallMs);
-    const error = stale ? "poll-expired" : observed ? observed.lastError ?? "none"
-      : direction === "out" ? "service-missing" : "no-poll";
-    return { severity: state === "down" && (direction === "out" || observed !== null) ? "warning" : "info", repairCommand: null,
-      reason: `intercom-link: ${alias} ${state}; state age ${age(since)}; last call age ${lastCall}; last error ${error}; messages carried ${observed?.messagesCarried ?? 0}` };
-  }
-  return [...managed, ...routes.relays.filter(id => id !== config.machineId).map(id => link("in", id)),
-    ...routes.linkTo.filter(id => !reported.has(id)).map(id => link("out", id))];
+  return managed;
 }
 
 const cutoverAdvice: Record<CutoverCause, string> = {

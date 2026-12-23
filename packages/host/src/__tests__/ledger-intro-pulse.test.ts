@@ -89,7 +89,7 @@ function fixture() {
   handles.push(openDbAt(project.repoDbPath, "repo"));
   registerProject(project);
   db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES (?,1,?)").run(sessionId, machine);
-  const owner = { project: project.projectKey, sessionId, home: "native" } as const;
+  const owner = { project: project.projectKey, sessionId } as const;
   const gate: admission.Admission = { kind: "ordinary", home: null, blockers: [] };
   vi.spyOn(admission, "registerAdmission").mockImplementation((pi, ports) => {
     pi.on("session_start", (_, ctx) => ports.setContext?.(ctx));
@@ -101,7 +101,7 @@ function fixture() {
   const { pi, hooks, ctx, sent } = createHostSessionFixture({ cwd, sessionId });
   const requestRender = vi.fn();
   const tui = { terminal: { rows: 40, columns: 160 }, requestRender } as unknown as TUI;
-  const theme = { fg: (_: string, text: string) => text, bold: (text: string) => text, style: (text: string) => text,
+  const theme = { fg: (_: string, text: string) => text, bg: (_: string, text: string) => text, bold: (text: string) => text, style: (text: string) => text,
     colors: { customMessageBg: parseColor("#202022") } } as unknown as Theme;
   let header: Component | undefined, overlay: Component | undefined;
   const custom: ExtensionUIContext["custom"] = factory => new Promise(resolve => {
@@ -130,7 +130,7 @@ function fixture() {
   vi.spyOn(intro, "registerIntro").mockImplementation((...args) => capture(() => register(...args)));
   vi.spyOn(sessions, "registerDecisionSessions").mockImplementation((...args) => capture(() => decisions(...args)));
   spiderExtension(pi, { ...hostUnitPorts, decisions: { openStore: () => ({ store, close() {} }) }, ledger: {
-    open: () => ({ db: open(project.dbPath), project, globalDb: open(globalDb.raw.name) }),
+    open: () => ({ db: open(project.dbPath), project }),
     schedule() {},
   } });
   async function lifecycle(name: string, reason: string) {
@@ -141,7 +141,7 @@ function fixture() {
   }
   stop = async () => { stop = undefined; await lifecycle("session_shutdown", "new"); };
   const text = (component?: Component) => stripTerminalSequences(component?.render(160).join("\n") ?? "");
-  return { db, globalDb, owner, sent, historyReads, requestRender, needsStamp, ctx, ledger: create.mock.results[0].value as runtime.ParentLedger,
+  return { db, globalDb, gate, owner, sent, historyReads, requestRender, needsStamp, ctx, ledger: create.mock.results[0].value as runtime.ParentLedger,
     render: () => text(header), panel: () => text(overlay), show: () => command("", ctx), close: () => overlay?.handleInput?.("\x1b"),
     start: async () => { await lifecycle("session_start", "new"); await nextTurn(); }, stop };
 }
@@ -173,9 +173,16 @@ it("shares one clock with the Ledger overlay and ignores unrelated commits in th
   await nextTurn();
   expect(f.panel()).toContain("Ship");
   expect(f.render()).toMatch(/Ledger\s+1 active/);
+  const second = 59 - new Date().getSeconds();
+  vi.advanceTimersByTime(second * 1000);
+  f.requestRender.mockClear();
+  vi.advanceTimersByTime(1000);
+  expect(f.requestRender).toHaveBeenCalledTimes(1);
+  vi.advanceTimersByTime(30_000);
+  expect(f.requestRender).toHaveBeenCalledTimes(1);
   f.close();
   await opened;
-  expect(f.needsStamp).toHaveBeenCalled();
+  expect(f.needsStamp).not.toHaveBeenCalled();
   f.needsStamp.mockClear();
   f.historyReads.mockClear();
   f.db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES ('other',1,?)").run(machine);
@@ -236,10 +243,10 @@ it("does not revive revoked counts until the admitted session regains a grant", 
   const f = fixture();
   await f.start();
   expect(f.render()).toMatch(/Ledger\s+0 active/);
-  f.globalDb.exec("UPDATE roam_meta SET importing=1");
+  f.gate.kind = "blocked";
   vi.advanceTimersByTime(1000);
   expect(f.render()).toMatch(/Ledger\s+—/);
-  f.globalDb.exec("UPDATE roam_meta SET importing=0");
+  f.gate.kind = "ordinary";
   await nextTurn();
   expect(f.render()).toMatch(/Ledger\s+—/);
   await f.ledger.recover();

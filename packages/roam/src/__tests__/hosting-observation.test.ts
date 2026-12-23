@@ -1,26 +1,18 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { createReplica } from "@spider/db-core/testutil";
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import { recordLocation } from "@spider/db-core/roam/catalog";
 import type { Readiness } from "@spider/db-core/roam/types";
 import type { HcClient, TerminalSummary } from "@spider/herdr";
-import * as hcModule from "@spider/herdr/client/hc";
 import * as hostReadiness from "../../../host/src/roam/readiness";
-import * as runtimeModule from "../runtime";
-import * as hubModule from "../production-hub";
-import * as launcherModule from "../launcher";
-import * as participantModule from "../participant-supervisor";
-import { startProductionSupervisor } from "../production-supervisor";
-import type { Clock } from "../contracts";
 import { createParticipantSupervisor } from "../participant-supervisor";
 import { parseConfig } from "../config";
 import { openJournal } from "../journal";
 import { createIntentStore } from "../intent";
 import { createRunningIntentAuthority, recordReadiness } from "../session-control";
 import { observeHosting } from "../hosting";
-import { enrollFixtureCore } from "./supervisor-core-fixture";
 
 const BOX = "00000000-0000-4000-8000-000000000002", HUB = "00000000-0000-4000-8000-000000000001", OTHER = "00000000-0000-4000-8000-000000000003";
 const roots: ReturnType<typeof createReplica>[] = [];
@@ -82,7 +74,9 @@ it("stopped or unproved owners never advertise an old readiness receipt", async 
 }, 5000);
 
 async function executionFixture(epoch = 2) {
-  const global = createReplica("global", BOX), worktree = createReplica("worktree", BOX);
+  const socketBase = resolve(".spider/scratch/h");
+  mkdirSync(socketBase, { recursive: true, mode: 0o700 });
+  const global = createReplica("global", BOX, { root: mkdtempSync(join(socketBase, "g-")) }), worktree = createReplica("worktree", BOX);
   roots.push(global, worktree);
   const config = parseConfig({ role: "box", machineId: BOX, hubMachineId: HUB, coreUnit: "fixture.service" });
   const file = join(worktree.root, "s.jsonl"), cwd = worktree.root;
@@ -276,80 +270,10 @@ it("a later launch published while a kill is observed keeps running", async () =
   expect(await f.authority.get("s-1")).toMatchObject({ desired: "running", epoch: 2 });
 }, 5000);
 
-async function productionFixture(f: Awaited<ReturnType<typeof executionFixture>>, terminal: TerminalSummary, clock: Clock = { now: () => 1, later: () => () => {} }, events = true) {
-  mkdirSync(join(f.global.root, "roam"), { recursive: true, mode: 0o700 });
-  writeFileSync(join(f.global.root, "roam", "machine.json"), JSON.stringify({ machineId: BOX }), { mode: 0o600 });
-  writeFileSync(join(f.global.root, "roam", "config.json"), JSON.stringify(f.config), { mode: 0o600 });
-  enrollFixtureCore(f.global.root, f.ready.core);
-  await f.global.db.raw.backup(join(f.global.root, "spider.db"));
-  const agentDir = join(f.global.root, "agent"); mkdirSync(agentDir, { mode: 0o700 });
-  writeFileSync(join(agentDir, "auth.json"), '{"fixture":true}', { mode: 0o600 });
-  const hc = { ...fakeHc(f.ready.core, { [f.ready.terminal]: terminal }),
-    events() { return { subscribe() { return () => {}; }, dispose() {} }; }, async dispose() {} };
-  vi.spyOn(runtimeModule, "openLocalRuntime").mockReturnValue({ config: f.config, db: f.global.db, journal: f.journal, agent: f.agent, close() {} } as never);
-  vi.spyOn(hubModule, "loadHerdrConfig").mockReturnValue({ agentDirectory: agentDir, core: { binary: "/fixture/hc" } } as never);
-  vi.spyOn(hcModule, "createHcClient").mockReturnValue(hc as never);
-  const restart = vi.fn(async () => { throw new Error("unexpected restart"); });
-  vi.spyOn(launcherModule, "createProductionLocalExactHc").mockReturnValue({ coreId: restart, async dispose() {} } as never);
-  const system = { inventory: { async probe() { return { kind: "live" as const, startIdentity: "fixture-process" }; } } } as never;
-  let supervisor: ReturnType<typeof createParticipantSupervisor> | undefined;
-  const create = participantModule.createParticipantSupervisor;
-  vi.spyOn(participantModule, "createParticipantSupervisor").mockImplementation(input => supervisor = create(events ? input : { ...input, events: { subscribe: () => () => {} } }));
-  const service = await startProductionSupervisor(f.global.root, { system, clock });
-  if (!supervisor) throw new Error("Supervisor did not start");
-  return { service, supervisor, restart };
-}
 
-it("production supervisor classifies a killed execution before a restart", async () => {
-  const f = await executionFixture(), runtime = await productionFixture(f, executionTerminal(f.ready));
-  try {
-    await runtime.supervisor.reconcile();
-    expect(await f.authority.get("s-1")).toMatchObject({ desired: "stopped", epoch: 2 });
-    expect(runtime.restart).not.toHaveBeenCalled();
-  } finally { await runtime.service.stop(); }
-}, 5000);
 
-it("a killed live execution never schedules a crash retry", async () => {
-  const f = await executionFixture(), delays: number[] = [];
-  await f.intents.update("s-1", null, { intent: f.intent, failures: [], supervision: {
-    kind: "live", identity: { bootId: "boot-1", pid: 123, startTime: "start-1" }, stableSince: 1 } });
-  const runtime = await productionFixture(f, executionTerminal(f.ready), { now: () => 10, later(delay) { delays.push(delay); return () => {}; } });
-  try {
-    await runtime.supervisor.reconcile();
-    expect(await f.authority.get("s-1")).toMatchObject({ desired: "stopped", epoch: 2 });
-    expect(delays).not.toContain(5000);
-    expect(runtime.restart).not.toHaveBeenCalled();
-  } finally { await runtime.service.stop(); }
-}, 5000);
 
-it("a native stop cancels a pending crash retry before another launch", async () => {
-  const f = await executionFixture(), terminal = executionTerminal(f.ready, { reason: "exited" });
-  const timers: { delay: number; cancelled: boolean }[] = [];
-  await f.intents.update("s-1", null, { intent: f.intent, failures: [], supervision: {
-    kind: "live", identity: { bootId: "boot-1", pid: 123, startTime: "start-1" }, stableSince: 1 } });
-  const runtime = await productionFixture(f, terminal, { now: () => 10, later(delay) {
-    const timer = { delay, cancelled: false }; timers.push(timer); return () => { timer.cancelled = true; };
-  } }, false);
-  try {
-    await runtime.supervisor.reconcile();
-    const retry = timers.find(timer => timer.delay === 5000);
-    expect(retry).toMatchObject({ cancelled: false });
-    terminal.reason = "killed";
-    await runtime.supervisor.reconcile();
-    expect(await f.authority.get("s-1")).toMatchObject({ desired: "stopped", epoch: 2 });
-    expect(retry?.cancelled).toBe(true);
-    expect(runtime.restart).not.toHaveBeenCalled();
-  } finally { await runtime.service.stop(); }
-}, 5000);
 
-it.each(["exited", "signaled", "stopped_by_restart", "server_stop", "host_shutdown", "holder_lost", null])("production restart policy is unchanged for %s", async reason => {
-  const f = await executionFixture(), runtime = await productionFixture(f, executionTerminal(f.ready, { reason, signal: reason === "signaled" ? 9 : null }));
-  try {
-    await runtime.supervisor.reconcile();
-    expect(runtime.restart).toHaveBeenCalled();
-    expect(await f.authority.get("s-1")).toMatchObject({ desired: "running", epoch: 2 });
-  } finally { await runtime.service.stop(); }
-}, 5000);
 
 it("roaming is disabled by default and an ordinary session stays unchanged", async () => {
   const f = createReplica("global", BOX); roots.push(f);

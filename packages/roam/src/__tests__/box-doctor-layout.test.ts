@@ -19,8 +19,8 @@ it("inspects the active custom-prefix SDK and destination agent directory", asyn
   const observed: unknown[] = [];
   vi.spyOn(readiness, "inspectIntercomReadiness").mockImplementation(async input => {
     observed.push(input);
-    return { intercomUnique: true, legacyDrained: true, federation: true,
-      intercomEvidence: { settings: "settings-unique", legacy: "legacy-drained-private-agent", federation: "federation-v1", otherExtensions: [] } };
+    return { intercomUnique: true, legacyDrained: true, intercomLink: true,
+      intercomEvidence: { settings: "settings-unique", legacy: "legacy-drained-private-agent", intercomLink: "intercom-link-v1", otherExtensions: [] } };
   });
   const report = await runLocalDoctor({ root: f.root, inspectIntercomDoctor: true });
   expect(observed).toEqual([{ agentDir, release, sdk: join(prefix, "lib", "node_modules", "@earendil-works", "pi-coding-agent", "dist", "index.js"), cwd: expect.any(String) }]);

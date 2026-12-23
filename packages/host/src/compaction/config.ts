@@ -1,3 +1,6 @@
+import type { ExtensionContext } from '@earendil-works/pi-coding-agent';
+import { stripTerminalSequences } from '@earendil-works/pi-tui';
+import { modelName } from '../model-name.js';
 import { isThinkingLevel, THINKING_LEVELS, type ThinkingLevel } from '@spider/db-core';
 
 /** Measurement labels only. These impose no summary instructions or limits. */
@@ -41,4 +44,14 @@ export function readCompactionConfig(values: Record<string, unknown>): Compactio
     fileListCap: effective['compaction.fileListCap'] as number,
     minSummaryOutputTokens: effective['compaction.minSummaryOutputTokens'] as number,
   };
+}
+
+/** Label the model selected for this attempt; percentages still describe the session. */
+export function compactionModelLabel(ctx: ExtensionContext, values: Record<string, unknown>): string | undefined {
+  const config = readCompactionConfig(values);
+  const model = ctx.model;
+  const ref = config.summaryModel ?? (model && `${model.provider}/${model.id}`);
+  if (!ref) return;
+  const label = modelName(ctx.modelRegistry, ref) ?? stripTerminalSequences(config.summaryModel ?? model!.id).replace(/[\x00-\x1f\x7f]/g, ' ');
+  return config.summaryModel ? `${label} · ${config.summaryThinking}` : label;
 }

@@ -7,8 +7,8 @@ import { spawnSync as irSpawn } from "node:child_process";
 export interface IntercomReadiness {
   intercomUnique: boolean;
   legacyDrained: boolean;
-  federation: boolean;
-  intercomEvidence: { settings: string; legacy: string; federation: string; otherExtensions: string[] };
+  intercomLink: boolean;
+  intercomEvidence: { settings: string; legacy: string; intercomLink: string; otherExtensions: string[] };
 }
 
 function irOwned(info: { uid: number; mode: number }): boolean {
@@ -33,18 +33,18 @@ function irObject(value: unknown): value is Record<string, unknown> {
 }
 export const INTERCOM_UNIQUENESS_DESCRIPTION = "settings-unique: spider's intercom is the only known intercom implementation declared (global settings only; project-local settings are not checked; known packages: pi-intercom and its scoped variants; other extensions are not classified).";
 const irSettingsReasons = new Set(["settings-unique", "settings-unavailable", "settings-resolution-unavailable", "legacy-extension-declared", "settings-spider-invalid", "settings-spider-missing", "settings-spider-duplicate"]);
-const irHealthReasons = new Set(["intercom-broker-unavailable", "intercom-broker-not-spider", "intercom-agent-unsafe", "intercom-directory-unsafe", "intercom-socket-unsafe", "federation-feature-missing"]);
+const irHealthReasons = new Set(["intercom-broker-unavailable", "intercom-broker-not-spider", "intercom-agent-unsafe", "intercom-directory-unsafe", "intercom-socket-unsafe", "intercom-link-feature-missing"]);
 /** Reject fabricated or internally inconsistent readiness results. */
 export function validIntercomReadiness(value: unknown): value is IntercomReadiness {
-  if (!irObject(value) || typeof value.intercomUnique !== "boolean" || typeof value.legacyDrained !== "boolean" || typeof value.federation !== "boolean" ||
+  if (!irObject(value) || typeof value.intercomUnique !== "boolean" || typeof value.legacyDrained !== "boolean" || typeof value.intercomLink !== "boolean" ||
       !irObject(value.intercomEvidence) || Object.keys(value.intercomEvidence).length !== 4) return false;
-  const { settings, legacy, federation, otherExtensions } = value.intercomEvidence;
+  const { settings, legacy, intercomLink, otherExtensions } = value.intercomEvidence;
   if (!Array.isArray(otherExtensions) || otherExtensions.length > 256 || otherExtensions.some(name => typeof name !== "string" || !/^[A-Za-z0-9@._/-]{1,128}$/.test(name))) return false;
   return typeof settings === "string" && irSettingsReasons.has(settings) && typeof legacy === "string" &&
     (irHealthReasons.has(legacy) || ["legacy-drained-private-agent", "legacy-drained-offline", "legacy-pending-asks", "legacy-pending-asks-unavailable"].includes(legacy)) &&
-    typeof federation === "string" && (irHealthReasons.has(federation) || federation === "federation-v1") &&
+    typeof intercomLink === "string" && (irHealthReasons.has(intercomLink) || intercomLink === "intercom-link-v1") &&
     value.intercomUnique === (settings === "settings-unique") && value.legacyDrained === (legacy === "legacy-drained-private-agent") &&
-    value.federation === (federation === "federation-v1") && (!value.legacyDrained || value.federation);
+    value.intercomLink === (intercomLink === "intercom-link-v1") && (!value.legacyDrained || value.intercomLink);
 }
 /** Diagnose each prerequisite independently; callers validate the evidence before using it. */
 export function intercomReadinessDiagnostics(value: IntercomReadiness, options?: { allowDrainedOffline?: true }): Array<{ severity: "warning" | "block"; reason: string; repairCommand: null }> {
@@ -53,12 +53,12 @@ export function intercomReadinessDiagnostics(value: IntercomReadiness, options?:
   else result.push({ severity: "warning", reason: INTERCOM_UNIQUENESS_DESCRIPTION, repairCommand: null });
   for (const name of value.intercomEvidence.otherExtensions) result.push({ severity: "warning", reason: `intercom-other-extension: ${name} (not classified for intercom).`, repairCommand: null });
   if (options?.allowDrainedOffline && value.intercomEvidence.settings === "settings-unique" &&
-      value.intercomEvidence.legacy === "legacy-drained-offline" && value.intercomEvidence.federation === "intercom-broker-unavailable") {
+      value.intercomEvidence.legacy === "legacy-drained-offline" && value.intercomEvidence.intercomLink === "intercom-broker-unavailable") {
     result.push({ severity: "warning", reason: "intercom-broker-offline: No active broker; no old pending asks were found.", repairCommand: null });
     return result;
   }
   if (!value.legacyDrained) result.push({ severity: "block", reason: `intercom-legacy-drained: ${value.intercomEvidence.legacy} (protocol-validated within the private agent directory).`, repairCommand: null });
-  if (!value.federation) result.push({ severity: "block", reason: `intercom-federation: ${value.intercomEvidence.federation}.`, repairCommand: null });
+  if (!value.intercomLink) result.push({ severity: "block", reason: `intercom-link: ${value.intercomEvidence.intercomLink}.`, repairCommand: null });
   return result;
 }
 function irLegacyPath(value: string): boolean {
@@ -128,12 +128,12 @@ async function irSettings(agentDir: string, release: string, sdk: string, cwd: s
   } catch { return result(declaredLegacy ? "legacy-extension-declared" : "settings-resolution-unavailable"); }
 }
 
-function irHealth(socketPath: string): Promise<"spider" | "federation-feature-missing" | "intercom-broker-not-spider" | "intercom-broker-unavailable"> {
+function irHealth(socketPath: string): Promise<"spider" | "intercom-link-feature-missing" | "intercom-broker-not-spider" | "intercom-broker-unavailable"> {
   return new Promise(resolve => {
     const id = irUuid(), socket = irConnect(socketPath), payload = Buffer.from(JSON.stringify({ type: "health", requestId: id }));
     const frame = Buffer.alloc(4 + payload.length); frame.writeUInt32BE(payload.length); payload.copy(frame, 4);
     let data = Buffer.alloc(0), done = false;
-    const finish = (result: "spider" | "federation-feature-missing" | "intercom-broker-not-spider" | "intercom-broker-unavailable") => {
+    const finish = (result: "spider" | "intercom-link-feature-missing" | "intercom-broker-not-spider" | "intercom-broker-unavailable") => {
       if (done) return; done = true; clearTimeout(timer); socket.destroy(); resolve(result);
     };
     // A live but unresponsive broker is indistinguishable from an offline one here.
@@ -152,7 +152,7 @@ function irHealth(socketPath: string): Promise<"spider" | "federation-feature-mi
             value.implementation !== "spider" || !Array.isArray(value.features) || !value.features.every(item => typeof item === "string" && item.length <= 128)) {
           return finish("intercom-broker-not-spider");
         }
-        finish(value.features.includes("federation-v1") ? "spider" : "federation-feature-missing");
+        finish(value.features.includes("intercom-link-v1") ? "spider" : "intercom-link-feature-missing");
       } catch { finish("intercom-broker-not-spider"); }
     });
     socket.once("connect", () => socket.write(frame));
@@ -175,37 +175,37 @@ export async function inspectIntercomReadiness(input: { agentDir: string; releas
   // Settings resolution can outlive a sessionless broker. Start only when those
   // checks finish, then prove health before returning the startup observation.
   if (settings === "settings-unique") await input.ensureBroker?.();
-  let legacy = "intercom-broker-unavailable", federation = "intercom-broker-unavailable";
+  let legacy = "intercom-broker-unavailable", intercomLink = "intercom-broker-unavailable";
   try { irDirectory(input.agentDir); }
-  catch { legacy = federation = "intercom-agent-unsafe"; return { intercomUnique: settings === "settings-unique", legacyDrained: false, federation: false, intercomEvidence: { settings, legacy, federation, otherExtensions } }; }
+  catch { legacy = intercomLink = "intercom-agent-unsafe"; return { intercomUnique: settings === "settings-unique", legacyDrained: false, intercomLink: false, intercomEvidence: { settings, legacy, intercomLink, otherExtensions } }; }
   const directory = irJoin(input.agentDir, "intercom"), socket = irJoin(directory, "broker.sock");
   try { irDirectory(directory); }
-  catch (error) { legacy = irOfflineLegacy(directory); federation = (error as NodeJS.ErrnoException).code === "ENOENT" ? "intercom-broker-unavailable" : "intercom-directory-unsafe"; return { intercomUnique: settings === "settings-unique", legacyDrained: false, federation: false, intercomEvidence: { settings, legacy, federation, otherExtensions } }; }
+  catch (error) { legacy = irOfflineLegacy(directory); intercomLink = (error as NodeJS.ErrnoException).code === "ENOENT" ? "intercom-broker-unavailable" : "intercom-directory-unsafe"; return { intercomUnique: settings === "settings-unique", legacyDrained: false, intercomLink: false, intercomEvidence: { settings, legacy, intercomLink, otherExtensions } }; }
   let initial: ReturnType<typeof irLstat>;
   try {
     initial = irLstat(socket);
     if (!initial.isSocket() || initial.isSymbolicLink() || !irOwned(initial)) throw new Error("unsafe-socket");
   } catch (error) {
-    federation = (error as NodeJS.ErrnoException).code === "ENOENT" ? "intercom-broker-unavailable" : "intercom-socket-unsafe";
-    legacy = federation === "intercom-broker-unavailable" ? irOfflineLegacy(directory) : federation;
-    return { intercomUnique: settings === "settings-unique", legacyDrained: false, federation: false, intercomEvidence: { settings, legacy, federation, otherExtensions } };
+    intercomLink = (error as NodeJS.ErrnoException).code === "ENOENT" ? "intercom-broker-unavailable" : "intercom-socket-unsafe";
+    legacy = intercomLink === "intercom-broker-unavailable" ? irOfflineLegacy(directory) : intercomLink;
+    return { intercomUnique: settings === "settings-unique", legacyDrained: false, intercomLink: false, intercomEvidence: { settings, legacy, intercomLink, otherExtensions } };
   }
   const health = await irHealth(socket);
   try {
     irDirectory(input.agentDir); irDirectory(directory);
     const after = irLstat(socket);
     if (!after.isSocket() || !irOwned(after) || after.dev !== initial.dev || after.ino !== initial.ino) throw new Error("socket-changed");
-  } catch { legacy = federation = "intercom-socket-unsafe"; return { intercomUnique: settings === "settings-unique", legacyDrained: false, federation: false, intercomEvidence: { settings, legacy, federation, otherExtensions } }; }
+  } catch { legacy = intercomLink = "intercom-socket-unsafe"; return { intercomUnique: settings === "settings-unique", legacyDrained: false, intercomLink: false, intercomEvidence: { settings, legacy, intercomLink, otherExtensions } }; }
   if (health !== "spider") {
-    federation = health; legacy = health === "intercom-broker-unavailable" ? irOfflineLegacy(directory) : health;
+    intercomLink = health; legacy = health === "intercom-broker-unavailable" ? irOfflineLegacy(directory) : health;
   } else {
-    federation = "federation-v1";
+    intercomLink = "intercom-link-v1";
     try {
       const pending = irJoin(directory, "pending-asks");
       try { irDirectory(pending); legacy = irReaddir(pending).length ? "legacy-pending-asks" : "legacy-drained-private-agent"; }
       catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") legacy = "legacy-drained-private-agent"; else throw error; }
     } catch { legacy = "legacy-pending-asks-unavailable"; }
   }
-  return { intercomUnique: settings === "settings-unique", legacyDrained: legacy === "legacy-drained-private-agent", federation: federation === "federation-v1",
-    intercomEvidence: { settings, legacy, federation, otherExtensions } };
+  return { intercomUnique: settings === "settings-unique", legacyDrained: legacy === "legacy-drained-private-agent", intercomLink: intercomLink === "intercom-link-v1",
+    intercomEvidence: { settings, legacy, intercomLink, otherExtensions } };
 }

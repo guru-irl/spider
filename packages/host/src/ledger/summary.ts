@@ -1,13 +1,11 @@
 import type { Db } from "@spider/db-core";
 import type { LedgerPage } from "@spider/ui";
-import type { Owner } from "@spider/ledger";
+import { pauseDueAt as deadlineSql, pauseIsDue as pauseDueSql, type Owner } from "@spider/ledger";
 
-// SQLite also accepts numbers and time-only strings. Only parse dated conditions.
-const pauseDueAt = `CASE WHEN state='paused' AND resume_when GLOB '????-??-??*'
-  THEN round(unixepoch(resume_when, 'subsec') * 1000) END`;
+const pauseDueAt = deadlineSql();
 const scope = "project=@project AND session_id=@sessionId";
 const due = (deadline: string) => `coalesce(${deadline} <= @now, 0)`;
-export const pauseIsDue: string = due(pauseDueAt);
+export const pauseIsDue: string = pauseDueSql();
 const nextDue = `min(due_at) FILTER (WHERE due_at>@now)`;
 
 export function nextPauseDue(db: Db, { project, sessionId }: Owner, now: number): number | null {

@@ -58,7 +58,7 @@ describe("PipelineCoordinator", () => {
     store.finish(first.firstRunId, { status: "done", result: "example ready" });
     bus.emit({ runId: first.firstRunId, sessionId: "named-pipeline", ts: Date.now(), type: "status", payload: { status: "done" } });
 
-    const rows = store.listForSession("named-pipeline");
+    const rows = (db.prepare("SELECT * FROM runs WHERE session_id = ? ORDER BY started_at, id").all("named-pipeline") as ReturnType<RunStore["listActive"]>);
     expect(rows).toHaveLength(2);
     const worker = rows.find((row) => row.id === first.firstRunId);
     const reviewer = rows.find((row) => row.parent_run_id === first.firstRunId);
@@ -92,7 +92,7 @@ describe("PipelineCoordinator", () => {
     expect(handoffs.length).toBe(1);
     const mirror = globalDb.prepare(`SELECT * FROM message_mirror WHERE kind='handoff'`).all() as any[];
     expect(mirror.length).toBe(0);
-    const reviewer = store.listForSession("s1").find((r) => r.role === "reviewer")!;
+    const reviewer = (db.prepare("SELECT * FROM runs WHERE session_id = ? ORDER BY started_at, id").all("s1") as ReturnType<RunStore["listActive"]>).find((r) => r.role === "reviewer")!;
     expect(reviewer.task).toContain("worker-out");
     expect(reviewer.name).toBe("reviewer:review-worker-out");
     expect(reviewer.phase).toBe("stage-1");

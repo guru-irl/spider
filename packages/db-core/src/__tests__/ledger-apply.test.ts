@@ -8,7 +8,7 @@ import { installLedgerReviewSchema } from "../ledger-review-schema";
 import { installLedgerSnapshotSchema } from "../ledger-snapshot-schema";
 import { applyLedgerWinner, type LedgerChange } from "../roam/ledger-apply";
 import { LEDGER_DESCRIPTORS, LEDGER_ENTITIES, type LedgerEntity } from "../roam/ledger-descriptors";
-import { GENERATED_V15_TRIGGERS } from "../roam/generated-v15";
+import { GENERATED_V15_TRIGGERS } from "../roam/generate";
 import { addRoamSchemaV15 } from "../roam/schema";
 import type { JsonObject } from "../roam/types";
 import { WORKTREE_SCHEMA_V15 } from "../schema";

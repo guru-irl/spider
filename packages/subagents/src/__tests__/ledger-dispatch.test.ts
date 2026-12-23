@@ -337,7 +337,7 @@ it("settles a bound automatic stage once when its exact launch drifts", async ()
     if (started) await f.finished;
   }
 
-  const rows = f.store.listForSession(f.sessionId);
+  const rows = (f.db.prepare("SELECT * FROM runs WHERE session_id = ? ORDER BY started_at, id").all(f.sessionId) as ReturnType<RunStore["listActive"]>);
   expect(rows).toHaveLength(2);
   const failed = rows.find(row => row.id !== firstId)!;
   expect(failed).toMatchObject({ status: "failed", started_at: null, model: "github-copilot/gpt-6.2-sol",

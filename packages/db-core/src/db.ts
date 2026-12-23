@@ -45,7 +45,7 @@ export interface Db {
   /** Queue effects until the outermost Db.transaction commits. Queued callback
    * failures are written to stderr, not thrown: a committed transaction remains
    * successful. Print-mode children discard stderr, so these errors are not visible. */
-  transaction<T>(fn: () => T): () => T;
+  transaction<T>(fn: () => T, mode?: "deferred" | "immediate"): () => T;
   /** Run after the outermost Db.transaction commits, or immediately when no
    * wrapper transaction is open. Rolled-back wrapper/savepoint effects are dropped.
    * Queued callback errors are written to stderr (not visible in print-mode children).
@@ -386,8 +386,10 @@ function configureDb(raw: BetterSqlite3.Database, opts: DbOptions): Db {
   return {
     prepare: (sql) => raw.prepare(sql),
     exec: (sql) => { raw.exec(sql); },
-    transaction: <T>(fn: () => T) => {
-      const transact = raw.transaction(fn);
+    transaction: <T>(fn: () => T, mode: "deferred" | "immediate" = "deferred") => {
+      // Only the outermost transaction chooses the lock mode. Nested calls
+      // remain savepoints and share the same post-commit effect queue.
+      const transact = raw.transaction(fn)[mode];
       return () => {
         const pending: Array<() => void> = [];
         effects.push(pending);

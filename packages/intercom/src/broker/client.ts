@@ -8,7 +8,7 @@ import { writeMessage, createMessageReader } from "./framing.js";
 import { getBrokerConnectTarget, type BrokerConnectTarget } from "./paths.js";
 import { isIntercomTarget, isMessage, isMessageControl, isMessageReceipt, isSessionInfo } from "./protocol.js";
 import { getAskTimeoutMs, getIntercomScopeId } from "../config.js";
-import { EXACT_SEND_FEATURE, EXTENSION_BUS_FEATURE, type DeliveryDetails } from "../types.js";
+import { EXACT_SEND_FEATURE, type DeliveryDetails } from "../types.js";
 import type {
   Attachment,
   BrokerMessage,
@@ -177,7 +177,7 @@ export class IntercomClient extends EventEmitter {
     return socket;
   }
 
-  connect(session: SessionRegistration, sessionId?: string, registration?: { intercomLink?: boolean }): Promise<void> {
+  connect(session: SessionRegistration, sessionId?: string, registration?: { intercomLink?: boolean; scopeId?: string; timeoutMs?: number }): Promise<void> {
     if (this.socket) {
       return Promise.reject(new Error("Already connected"));
     }
@@ -205,7 +205,7 @@ export class IntercomClient extends EventEmitter {
           socket.destroy();
           reject(new Error("Connection timeout"));
         }
-      }, 10000);
+      }, registration?.timeoutMs ?? 10000);
 
       let connectionEstablished = false;
 
@@ -305,7 +305,7 @@ export class IntercomClient extends EventEmitter {
       this.once("_registered", onRegistered);
 
       try {
-        const scopeId = getIntercomScopeId();
+        const scopeId = registration?.scopeId ?? getIntercomScopeId();
         writeMessage(socket, {
           type: "register",
           features: [FEDERATION_FEATURE, RECEIPT_EVIDENCE_FEATURE, RECEIPT_ACK_FEATURE,
@@ -501,67 +501,6 @@ export class IntercomClient extends EventEmitter {
         break;
       }
 
-      case "extension_owner": {
-        const hasOwnerId = typeof brokerMessage.ownerId === "string";
-        const hasOwnerEpoch = typeof brokerMessage.ownerEpoch === "string";
-        if (
-          typeof brokerMessage.namespace !== "string"
-          || hasOwnerId !== hasOwnerEpoch
-          || (brokerMessage.ownerId !== undefined && !hasOwnerId)
-          || (brokerMessage.ownerEpoch !== undefined && !hasOwnerEpoch)
-        ) {
-          throw new Error("Invalid extension_owner message");
-        }
-        this.emit("broker_message", brokerMessage as BrokerMessage);
-        this.emit("extension_owner", brokerMessage);
-        break;
-      }
-
-      case "extension_message": {
-        const hasOwnerId = typeof brokerMessage.ownerId === "string";
-        const hasOwnerEpoch = typeof brokerMessage.ownerEpoch === "string";
-        if (
-          typeof brokerMessage.namespace !== "string"
-          || typeof brokerMessage.fromSessionId !== "string"
-          || hasOwnerId !== hasOwnerEpoch
-          || (brokerMessage.ownerId !== undefined && !hasOwnerId)
-          || (brokerMessage.ownerEpoch !== undefined && !hasOwnerEpoch)
-        ) {
-          throw new Error("Invalid extension_message");
-        }
-        this.emit("broker_message", brokerMessage as BrokerMessage);
-        this.emit("extension_message", brokerMessage);
-        break;
-      }
-
-      case "extension_state": {
-        if (
-          typeof brokerMessage.namespace !== "string"
-          || !Number.isSafeInteger(brokerMessage.revision)
-          || Number(brokerMessage.revision) < 0
-        ) {
-          throw new Error("Invalid extension_state");
-        }
-        this.emit("broker_message", brokerMessage as BrokerMessage);
-        this.emit("extension_state", brokerMessage);
-        break;
-      }
-
-      case "extension_state_result": {
-        if (
-          typeof brokerMessage.namespace !== "string"
-          || typeof brokerMessage.committed !== "boolean"
-          || !Number.isSafeInteger(brokerMessage.revision)
-          || Number(brokerMessage.revision) < 0
-          || (brokerMessage.reason !== undefined && typeof brokerMessage.reason !== "string")
-        ) {
-          throw new Error("Invalid extension_state_result");
-        }
-        this.emit("broker_message", brokerMessage as BrokerMessage);
-        this.emit("extension_state_result", brokerMessage);
-        break;
-      }
-
       default:
         throw new Error(`Unknown broker message type: ${brokerMessage.type}`);
     }
@@ -613,12 +552,6 @@ export class IntercomClient extends EventEmitter {
         socket.destroy();
       }
     });
-  }
-
-  updateExtensionCapabilities(extensions: SessionRegistration["extensions"]): void {
-    if (!this.supportsFeature(EXTENSION_BUS_FEATURE)) return;
-    const socket = this.requireActiveSocket();
-    writeMessage(socket, { type: "extension_capabilities_update", extensions: extensions ?? [] });
   }
 
   listSessions(options: { timeoutMs?: number } = {}): Promise<SessionInfo[]> {
@@ -847,14 +780,6 @@ export class IntercomClient extends EventEmitter {
     }
 
     writeMessage(socket, { type: "presence", ...updates });
-  }
-
-  sendExtensionMessage(message: Extract<ClientMessage, { type: "extension_publish" | "extension_state_commit" }>): void {
-    if (!this.supportsFeature(EXTENSION_BUS_FEATURE)) {
-      throw new Error(`Connected broker does not support ${EXTENSION_BUS_FEATURE}`);
-    }
-    const socket = this.requireActiveSocket();
-    writeMessage(socket, message);
   }
 
   onBrokerMessage(handler: (message: BrokerMessage) => void): () => void {

@@ -6,12 +6,10 @@ import { openDbAt } from '@spider/db-core';
 import { registerLinkedFolder } from '../../../db-core/src/__tests__/fixtures/store-links';
 import { createHerdrHarness, type HerdrHarness } from '../../../herdr/src/__tests__/isolated';
 import type { TerminalAddress, TerminalHandle } from '../../../herdr/src/contracts';
-import { openProjectPane, type HerdrClient } from '../../../intercom/src/project-agent';
-import { buildViteFixture } from '../../../../scripts/test-fixture-build';
+import { build as buildViteFixture } from 'vite';
 import { piLaunchArgv } from '../relocate/launch-environment';
 
 const runRealCore = process.platform === 'linux' && process.env.SPIDER_HERDR_E2E === '1';
-const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
 
 async function waitForReceipt(h: HerdrHarness, receipt: string, launch: () => Promise<TerminalHandle>): Promise<TerminalHandle> {
   const events = h.hc.events();
@@ -45,7 +43,7 @@ async function waitForReceipt(h: HerdrHarness, receipt: string, launch: () => Pr
   } finally { watcher.close(); unsubscribe(); events.dispose(); }
 }
 
-it.skipIf(!runRealCore).each(['omits', 'sets a different', 'project pane'] as const)(
+it.skipIf(!runRealCore).each(['omits', 'sets a different'] as const)(
   'a real hc pane opens both linked stores when the server %s root', async (server) => {
     const h = await createHerdrHarness('hc');
     // The harness removes its own root in close(), so keep the arrival beside
@@ -62,8 +60,8 @@ it.skipIf(!runRealCore).each(['omits', 'sets a different', 'project pane'] as co
       }
     });
     const home = join(h.root, 'home'), wrongRoot = join(h.root, 'other'), wrongAgent = join(h.root, 'other-agent');
-    const agent = server === 'project pane' ? join(home, '.pi', 'agent') : h.directories.agent;
-    const root = server === 'project pane' ? join(agent, 'spider') : h.directories.global;
+    const agent = h.directories.agent;
+    const root = h.directories.global;
     const file = join(agent, 'sessions', 'arrival.jsonl'), receipt = join(h.root, 'resolved.json');
     const extension = resolve('dist/extension.js');
     await Promise.all([arrival, home, wrongRoot, wrongAgent, root, dirname(file)].map(path => mkdir(path, { recursive: true, mode: 0o700 })));
@@ -114,41 +112,12 @@ it.skipIf(!runRealCore).each(['omits', 'sets a different', 'project pane'] as co
     const pi = resolve('node_modules/.bin/pi');
     const flags = ['--session', file, '--mode', 'rpc', '--offline', '--no-extensions', '--no-skills',
       '-e', extension, '-e', join(h.root, 'read-store-handles.mjs')];
-    if (server === 'project pane') {
-      const launchReceipt = join(h.root, 'launch-env.txt'), piProbe = join(h.root, 'pi-probe');
-      // Record the inherited environment before exec replaces the shell with Pi.
-      await writeFile(piProbe, `#!/bin/sh\nprintf '%s\\n%s\\n' "$SPIDER_GLOBAL_ROOT" "$PI_CODING_AGENT_DIR" > ${quote(launchReceipt + '.part')}\nmv ${quote(launchReceipt + '.part')} ${quote(launchReceipt)}\nexec ${quote(pi)} "$@"\n`, { mode: 0o700 });
-      vi.stubEnv('HOME', home);
-      vi.stubEnv('SPIDER_GLOBAL_ROOT', undefined);
-      vi.stubEnv('PI_CODING_AGENT_DIR', undefined);
-      vi.stubEnv('PI_INTERCOM_PI_BIN', piProbe);
-      vi.stubEnv('PI_BIN', undefined);
-      let pane: TerminalHandle | undefined;
-      // The pane adapter receives the same pane run command as Herdr. The real
-      // core executes that command string under its own server environment.
-      const client: HerdrClient = { async run<T>(args: string[]) {
-        if (args[0] === '--version') return { ok: true, data: 'herdr 0.7.5' as T };
-        if (args[0] === 'pane' && args[1] === 'split') return { ok: true, data: { pane: { id: 'pane-1' } } as T };
-        if (args[0] !== 'pane' || args[1] !== 'run' || args[2] !== 'pane-1') throw new Error(`Unexpected pane request: ${args.join(' ')}`);
-        pane = await h.hc.run({ argv: ['/bin/sh', '-c', `${args[3]} ${flags.map(quote).join(' ')}`], cwd: arrival,
-          labels: {}, parent: null, outliveParent: true, background: true, noNotify: true });
-        return { ok: true, data: {} as T };
-      } };
-      const handle = await waitForReceipt(h, launchReceipt, async () => {
-        await openProjectPane({ cwd: arrival, client });
-        if (!pane) throw new Error('Project pane did not start');
-        return pane;
-      });
-      expect((await readFile(launchReceipt, 'utf8')).trimEnd().split('\n')).toEqual([root, agent]);
-      await waitForReceipt(h, receipt, async () => handle);
-    } else {
-      const argv = piLaunchArgv(pi, file, {
-        PATH: [dirname(process.execPath), '/usr/bin', '/bin'].join(delimiter),
-        SPIDER_GLOBAL_ROOT: root, PI_CODING_AGENT_DIR: agent, PI_SUBAGENT_CHILD: '0',
-      });
-      await waitForReceipt(h, receipt, () => h.hc.run({ argv: [...argv, ...flags.slice(2)], cwd: arrival, labels: {},
-        parent: null, outliveParent: true, background: true, noNotify: true }));
-    }
+    const argv = piLaunchArgv(pi, file, {
+      PATH: [dirname(process.execPath), '/usr/bin', '/bin'].join(delimiter),
+      SPIDER_GLOBAL_ROOT: root, PI_CODING_AGENT_DIR: agent, PI_SUBAGENT_CHILD: '0',
+    });
+    await waitForReceipt(h, receipt, () => h.hc.run({ argv: [...argv, ...flags.slice(2)], cwd: arrival, labels: {},
+      parent: null, outliveParent: true, background: true, noNotify: true }));
     expect(JSON.parse(await readFile(receipt, 'utf8'))).toEqual({ project: worktree.file, repo: repo.file, cwd: arrival, agent, root });
     expect(await readdir(arrival)).toEqual([]);
   },

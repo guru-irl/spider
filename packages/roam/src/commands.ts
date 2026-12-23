@@ -277,7 +277,7 @@ export function safeControlOutcome(result: Outcome<unknown> & { refusal?: unknow
     if (Array.isArray(raw.issues)) value.issues = raw.issues.flatMap(item => {
       if (!item || typeof item !== "object" || Array.isArray(item)) return [];
       const issue = item as Record<string, unknown>, reason = token(issue.reason), repairCommand = safeRepair(issue.repairCommand);
-      const hasCause = reason?.endsWith(":agent-operation-failed") || /^preflight-failed:[^:]+:intercom-(?:broker|settings-unique|legacy-drained|federation)$/.test(reason ?? "");
+      const hasCause = reason?.endsWith(":agent-operation-failed") || /^preflight-failed:[^:]+:intercom-(?:broker|settings-unique|legacy-drained|link)$/.test(reason ?? "");
       const cause = hasCause ? safeCauseCode(issue.causeCode) : undefined;
       const pairDetail = typeof issue.detail === "string" && (
         /^preflight-failed:[^:]+:intercom-fence-mismatch$/.test(reason ?? "") && /^Pair [A-Za-z0-9][A-Za-z0-9._-]{0,127} does not match the current fence\.$/.test(issue.detail) ||

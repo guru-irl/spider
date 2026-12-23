@@ -12,7 +12,7 @@ import type { MachineId, Scope } from "../roam/types";
 import { inspectNativeStart, routeRepoRows } from "../roam/upgrade-evidence";
 import { addRoamSchema } from "../roam/schema";
 import { GENERATED_TRIGGERS } from "../roam/generated";
-import { assertLedgerReady } from "../roam/upgrade-state";
+import { assertOwner } from "../../../ledger/src/store";
 import { collectNativeEvidence } from "../roam/upgrade-native";
 import { inspectLegacyFile } from "../roam/upgrade-input";
 import { nativeInput } from "./fixtures/upgrade-plan";
@@ -215,7 +215,7 @@ describe("roaming schema migration", () => {
     try {
       expect(inspectNativeStart(db, "worktree", options.globalRoot).roots).toMatchObject([{ root: "parent", rows: [{ session: "child" }] }]);
       migrate(db, "worktree", options);
-      assertLedgerReady(db, root, "parent");
+      assertOwner(db, { project: root, sessionId: "parent" });
       expect(db.prepare("SELECT session_id,goal FROM ledger_work").all()).toEqual([{ session_id: "parent", goal: "child work" }]);
     } finally { db.close(); }
   });
@@ -263,7 +263,7 @@ describe("roaming schema migration", () => {
       });
       const ids = result.prepare("SELECT uuid FROM todos").pluck().all().map(uuid => `work:${JSON.stringify(["todo", "session-a", uuid])}`);
       migrate(result, "worktree", options);
-      assertLedgerReady(result, root, "session-a");
+      assertOwner(result, { project: root, sessionId: "session-a" });
       expect(result.prepare("SELECT goal FROM ledger_work ORDER BY goal").pluck().all()).toEqual(["first", "second"]);
       expect(result.prepare("SELECT id FROM ledger_work ORDER BY id").pluck().all()).toEqual(ids.sort());
       expect(result.prepare("SELECT roamable,problem FROM roam_meta").get()).toEqual({ roamable: 1, problem: null });

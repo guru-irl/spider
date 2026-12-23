@@ -88,7 +88,7 @@ it("returns the first running row and pending steps before the child finishes", 
   const result = await Promise.race([call, nextTurn().then(() => undefined)]);
   expect(result, "dispatch returns while the real child is still running").toBeDefined();
   if (!result) return;
-  const row = f.store.listForSession(f.sessionId)[0];
+  const row = (f.db.prepare("SELECT * FROM runs WHERE session_id = ? ORDER BY started_at, id").all(f.sessionId) as ReturnType<RunStore["listActive"]>)[0];
   expect(result.details.runs?.[0]?.id, "step 1 ID matches its durable run row").toBe(row.id);
   expect(result.details.runs[0]).toMatchObject({ name: "build", agent: "worker", status: "running" });
   expect(result.details.runs.slice(1)).toMatchObject([
@@ -138,7 +138,6 @@ it("shows an outage before truncation without hiding overrides, warnings or thin
   const chain = [{ task: "First", model: "other/manual", thinking: "high" }, { task: "Review", agent: "reviewer" }, { task: "Finish" }];
   const result = await f.handler({ chain }, { ...f.ctx, parentModel: "github-copilot/parent", modelRegistry,
     workerPolicy: { kind: "on", routes: { routine: "github-copilot/gpt-6.1-terra:xhigh" }, premiumLimit: 8 } });
-  expect(result.details.warning).toMatch(/pi version unknown/i);
   expect(result.details.thinkingDiagnostics[0]).toMatchObject({ requested: "high", effective: "off" });
   expect(result.content.split("\n")[0]).toMatch(/routing fallback.*3.*unavailable/i);
   for (const expanded of [false, true]) {
@@ -233,11 +232,11 @@ it("waits for the first row but not for its completion", async () => {
   const call = handler({ chain: [{ name: "held", task: "work" }] }, f.ctx);
   const returnedBeforeCreate = await Promise.race([call.then(() => true, () => true), nextTurn().then(() => false)]);
   expect(returnedBeforeCreate, "dispatch stays pending until the first row exists").toBe(false);
-  expect(f.store.listForSession(f.sessionId)).toEqual([]);
+  expect((f.db.prepare("SELECT * FROM runs WHERE session_id = ? ORDER BY started_at, id").all(f.sessionId) as ReturnType<RunStore["listActive"]>)).toEqual([]);
   create.resolve();
   const result = await Promise.race([call, nextTurn().then(() => undefined)]);
   expect(result, "dispatch returns without waiting for the child to finish").toBeDefined();
-  expect(result?.details.runs[0]).toMatchObject({ id: f.store.listForSession(f.sessionId)[0].id, status: "running" });
+  expect(result?.details.runs[0]).toMatchObject({ id: (f.db.prepare("SELECT * FROM runs WHERE session_id = ? ORDER BY started_at, id").all(f.sessionId) as ReturnType<RunStore["listActive"]>)[0].id, status: "running" });
 });
 
 // Break: a completed first snapshot incorrectly marks later steps as not started.
@@ -329,7 +328,7 @@ it("returns the failed first row when the child cannot launch", async () => {
   const handler = makeRunHandler({ spawner: () => { throw new Error("fixture launch refused"); } });
   const chain = [{ name: "build", task: "Build" }, { name: "check", task: "Must not start" }, { agent: "scout" }, {}];
   const result = await handler({ chain }, f.ctx);
-  const row = f.store.listForSession(f.sessionId)[0];
+  const row = (f.db.prepare("SELECT * FROM runs WHERE session_id = ? ORDER BY started_at, id").all(f.sessionId) as ReturnType<RunStore["listActive"]>)[0];
   expect(result.details.runs?.[0]).toMatchObject({ id: row.id, name: "build", status: "failed" });
   expect(result.details.runs).toHaveLength(1);
   expect(result.content).toContain("not started");
@@ -339,7 +338,7 @@ it("returns the failed first row when the child cannot launch", async () => {
     { args: { action: "run", chain } }).render(120).join("\n");
   expect(card).not.toContain("check");
   expect(card).not.toContain("pending");
-  expect(f.store.listForSession(f.sessionId)).toHaveLength(1);
+  expect((f.db.prepare("SELECT * FROM runs WHERE session_id = ? ORDER BY started_at, id").all(f.sessionId) as ReturnType<RunStore["listActive"]>)).toHaveLength(1);
 });
 
 // Break: a failed single-step chain reports an empty list of later steps.
@@ -358,7 +357,7 @@ it("reports a first-row creation error and releases chain tracking", async () =>
   await expect(handler({ chain: [{ name: "build", task: "Build" }] }, f.ctx)).rejects.toThrow("fixture row creation failed");
   await nextTurn();
   expect(reloadWouldInterrupt(f.sessionId)).toBe(false);
-  expect(f.store.listForSession(f.sessionId)).toEqual([]);
+  expect((f.db.prepare("SELECT * FROM runs WHERE session_id = ? ORDER BY started_at, id").all(f.sessionId) as ReturnType<RunStore["listActive"]>)).toEqual([]);
 });
 
 // Break: an empty chain waits forever for a first row that cannot exist.
@@ -367,6 +366,6 @@ it("reports an empty chain without starting a run", async () => {
   const result = await f.handler({ chain: [] }, f.ctx);
   expect(result.content).toContain("no steps");
   expect(result.details.runs).toEqual([]);
-  expect(f.store.listForSession(f.sessionId)).toEqual([]);
+  expect((f.db.prepare("SELECT * FROM runs WHERE session_id = ? ORDER BY started_at, id").all(f.sessionId) as ReturnType<RunStore["listActive"]>)).toEqual([]);
   expect(reloadWouldInterrupt(f.sessionId)).toBe(false);
 });

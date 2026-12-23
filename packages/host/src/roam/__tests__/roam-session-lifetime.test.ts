@@ -6,15 +6,10 @@ import { createReplica } from "@spider/db-core/testutil";
 import { appendRunEvent, paths } from "@spider/db-core";
 import { DEFAULT_LIMITS, disabledIntercom, type RoamConfig } from "@spider/roam/contracts";
 import * as runtime from "@spider/roam/runtime";
-import * as transport from "@spider/roam/transport";
 import { RunStore } from "@spider/subagents";
 import { inspectBlockers } from "../blockers.js";
-import * as herdrConfig from "@spider/roam/production-hub";
 import * as jobs from "../evidence.js";
 import * as ownership from "../live-owner.js";
-import * as bindings from "../move-runtime.js";
-import * as readiness from "../move-readiness.js";
-import * as control from "../control.js";
 import * as relocate from "../relocate-admission.js";
 import * as relocateRuntime from "@spider/roam/relocate/runtime";
 import * as relocateLocal from "@spider/roam/relocate/local";
@@ -23,7 +18,6 @@ import type { RunningHome, SessionId } from "@spider/roam/relocate/types";
 import { createHostSessionFixture } from "../../__tests__/fixtures/pi-events.js";
 import { createAdmissionPorts, registerAdmission, type AdmissionPorts } from "../admission.js";
 import { createLiveFreezePorts } from "../live.js";
-import { createMoveActivation } from "../move-activation.js";
 import { registerSelfMove } from "../self-move.js";
 
 const sessionId = "session-1", machineId = "00000000-0000-4000-8000-000000000001";
@@ -166,73 +160,6 @@ it("refuses a delayed stop for a shut down V0 session", async ({ onTestFinished 
   await f.end();
   await expect(shutdown()).rejects.toThrow(/^Session context unavailable$/);
   expect(requestStop).not.toHaveBeenCalled();
-});
-
-it.for(["before lookup", "during unmanaged lookup", "during virgin-local lookup"] as const)("refuses move activation when context is lost %s", async (when, { onTestFinished }) => {
-  const f = session(onTestFinished);
-  const gate = registerAdmission(f.pi, f.ports);
-  onTestFinished(() => gate.close());
-  await f.emit("session_start");
-  vi.spyOn(runtime, "readLocalIdentity").mockReturnValue(config);
-  const started = deferred<void>(), lookup = deferred<Awaited<ReturnType<typeof relocate.loadRelocateAdmission>>>();
-  vi.spyOn(relocate, "loadRelocateAdmission").mockImplementation(() => { started.resolve(); return lookup.promise; });
-  onTestFinished(() => lookup.resolve({ kind: "unmanaged" }));
-  const activate = () => createMoveActivation({ ...producers, root: f.cwd, sessionId, file: f.file, context: f.context, gate });
-  if (when === "before lookup") {
-    await f.end();
-    await expect(activate()).rejects.toThrow("participant-context-unavailable");
-  } else {
-    const pending = activate();
-    await started.promise;
-    await f.end();
-    lookup.resolve({ kind: when === "during virgin-local lookup" ? "virgin-local" : "unmanaged" });
-    await expect(pending).rejects.toThrow("participant-context-unavailable");
-  }
-});
-
-it.for(["readiness", "initial inspection", "shutdown"] as const)("keeps late %s bound to the outgoing move session", async (action, { onTestFinished }) => {
-  const f = session(onTestFinished);
-  const previous = paths.globalRoot;
-  paths.globalRoot = f.cwd;
-  onTestFinished(() => { paths.globalRoot = previous; });
-  vi.spyOn(transport, "createTransport").mockReturnValue({} as never);
-  const gate = registerAdmission(f.pi, f.ports);
-  onTestFinished(() => gate.close());
-  await f.emit("session_start");
-  vi.spyOn(runtime, "readLocalIdentity").mockReturnValue(config);
-  vi.spyOn(runtime, "openLocalCore").mockReturnValue({ root: f.cwd, db: f.replica.db, config, close() {} });
-  vi.spyOn(relocate, "loadRelocateAdmission").mockResolvedValue({ kind: "unmanaged" });
-  vi.spyOn(herdrConfig, "loadHerdrConfig").mockReturnValue({ core: { binary: "/fixture/hc" } } as never);
-  vi.spyOn(paths, "scratch").mockReturnValue(join(f.cwd, "warnings"));
-  const worktree = createReplica("worktree", machineId);
-  onTestFinished(() => worktree.close());
-  worktree.db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES(?,1,?)").run(sessionId, machineId);
-  vi.spyOn(bindings, "createHostMoveBindings").mockResolvedValue({ bindings: {
-    participant: { stores: [{ key: worktree.storeKey, db: worktree.db }], runtimeRoot: f.cwd }, intercom: { address: { sessionId, scopeId: null }, rollback: {} }, evidence: {},
-  }, async close() {} } as never);
-  const serve = vi.spyOn(control, "serveSessionControl").mockResolvedValue({ async close() {} });
-  const publish = vi.spyOn(readiness, "publishOwnedMoveReadiness").mockResolvedValue(null);
-  const requestStop = vi.fn((context: Pick<ExtensionContext, "shutdown"> | null | undefined) => context?.shutdown());
-  const mounted = await createMoveActivation({ ...producers, root: f.cwd, sessionId, file: f.file, context: f.context, gate, requestStop });
-  expect(mounted).not.toBeNull();
-  onTestFinished(() => mounted!.close());
-  await mounted!.ready(f.file, 1, null);
-  expect(publish).toHaveBeenCalledWith(expect.objectContaining({ cwd: f.cwd, file: f.file }));
-  const [{ ports }] = serve.mock.calls[0];
-  if (action === "initial inspection") {
-    vi.spyOn(ownership, "inspectLiveOwner").mockRejectedValue(new Error("owner-probe-reached"));
-    await expect(ports.initialInspect!({ machineId, expectedEpoch: 1 } as never)).rejects.toThrow("owner-probe-reached");
-  }
-  await f.end();
-  if (action === "readiness") {
-    await expect(mounted!.ready(f.file, 1, null)).resolves.toBeUndefined();
-    expect(publish).toHaveBeenCalledOnce();
-  } else if (action === "initial inspection") {
-    await expect(ports.initialInspect!({ machineId, expectedEpoch: 1 } as never)).rejects.toThrow(/^initial-source-unavailable$/);
-  } else {
-    await expect(ports.shutdown()).rejects.toThrow(/^Participant context unavailable$/);
-    expect(requestStop).not.toHaveBeenCalled();
-  }
 });
 
 it.for(["work check", "pane probe"] as const)("cancels a first self-move if shutdown wins the %s", async (phase, { onTestFinished }) => {

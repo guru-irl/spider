@@ -11,7 +11,7 @@ import { requestReport } from "../reports/requests";
 import { bindReportMilestones, commitChange, readWork } from "../store";
 import type { Owner } from "../types";
 
-const owner: Owner = { project: "worktree:example:main", sessionId: "parent", home: "native" };
+const owner: Owner = { project: "worktree:example:main", sessionId: "parent" };
 const add = { op: "add", operationId: "start", goal: "Release", doneWhen: "Verified", next: "Test" } as const;
 const link = { kind: "decision", destination: "D12", label: "Choose a date" };
 

@@ -67,7 +67,6 @@ async function setup(opts?: { noParentModel?: boolean; child?: boolean; noLuna?:
   paths.globalRoot = join(root, "global-config");
   vi.spyOn(process, "cwd").mockReturnValue(unrelated);
   controlConfig("set", cwd, "organism.passes.reflection", false);
-  controlConfig("set", cwd, "organism.passes.insights", false);
   controlConfig("set", cwd, "skills.reviewer.model", "fixture-provider/fixture-model", "global");
   const session = opts?.persisted ? SessionManager.create(cwd, join(root, "sessions")) : SessionManager.inMemory(cwd);
   session.appendMessage({ role: "user", content: "Use deterministic tests and record the failing assertion before a fix.", timestamp: 1 });
@@ -188,7 +187,7 @@ function hostTranscriptFixture() {
     getEmbedder: async () => null,
     makeModel: () => ({ async complete(_system, messages) { delivered.push([...messages]); return '{"memory":[],"skills":[]}'; } }),
     org: { ...ORGANISM_DEFAULTS, passes: { learning: true, runMemory: false, completedWorkMemory: false,
-      consolidation: false, reflection: false, insights: false } },
+      consolidation: false, reflection: false } },
     curator: CURATOR_DEFAULTS, onDrainReport: finish,
   });
   const handlers = new Map<string, (event: unknown, ctx: unknown) => unknown>(), setupErrors: unknown[] = [];
@@ -450,7 +449,6 @@ describe("the installed pi contract through the full spider extension", () => {
 
   it.each([
     { action: "control", command: "skill", sub: "curate", force: true, consolidate: true },
-    { action: "control", command: "insights" },
     { action: "skill", op: "distill", text: "fixture" },
     { action: "skill", op: "approve", name: "fixture" },
     { action: "skill", op: "reject", name: "fixture" },
@@ -553,7 +551,6 @@ describe("the installed pi contract through the full spider extension", () => {
     handles.push(bound.db, bound.repoDb, bound.globalDb);
     expect(bound.cwd).toBe(f.unrelated);
     controlConfig("set", f.unrelated, "organism.passes.reflection", false);
-    controlConfig("set", f.unrelated, "organism.passes.insights", false);
     await f.runner.emit({ type: "session_shutdown", reason: "quit" });
     const project = resolveProject(f.cwd, { sessionId: f.session.getSessionId(), explicitCwd: false });
     const boundDb = openProject(project.projectKey); handles.push(boundDb);
@@ -751,7 +748,6 @@ describe("F3 \u2014 a FRESH runtime + the REAL doctor reads a prior real receipt
     paths.globalRoot = join(root, "global-config");
     vi.spyOn(process, "cwd").mockReturnValue(other);
     controlConfig("set", cwd, "organism.passes.reflection", false);
-    controlConfig("set", cwd, "organism.passes.insights", false);
     controlConfig("set", cwd, "skills.reviewer.model", "fixture-provider/fixture-model", "global");
 
     // Session A: a real drain that fails and persists a real receipt.

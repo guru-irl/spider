@@ -30,7 +30,7 @@ async function editEveryKind(f: Fixture) {
   await update(join(f.h.directories.global, 'config.json'), c => { c.userChoice = 'keep'; });
 }
 async function upgradeMods(f: Fixture) {
-  const source = join(f.root, 'packages/herdr/assets/mods/spider/main.js');
+  const source = join(f.root, 'packages/herdr/assets/mods/spider-panel/main.js');
   await writeFile(source, (await readFile(source, 'utf8')) + '\n// next version\n');
 }
 async function expectEditsKept(f: Fixture, notesBefore: boolean | null) {

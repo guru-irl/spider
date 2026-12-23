@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { stripVTControlCharacters } from "node:util";
 import type { Db } from "@spider/db-core";
 import { createCursors, type Cursors, type Position } from "../cursor";
 import { fitReply, pageLimit, type PageRow, type ToolReply } from "../pages";
@@ -6,6 +7,7 @@ import { assertOwner } from "../store";
 import { required } from "../transitions";
 import type { Owner, Work } from "../types";
 import type { RequestId } from "./requests";
+import { countReportScope, reportScope } from "./scope";
 
 export interface PreviousReport {
   readonly version: number;
@@ -15,11 +17,15 @@ export interface PreviousReport {
 /** Synchronous host and storage lookups. Never take these values from a tool call. */
 export interface SnapshotPorts {
   isCurrentRun(owner: Owner, request: RequestId, runId: string): boolean;
+  /** Cancellation may outlive the run, but never its parent activation. */
+  isCurrentActivation?(owner: Owner): boolean;
   unresolved(db: Db, owner: Owner): number;
   previous(db: Db, owner: Owner): PreviousReport | null;
   /** One immutable public row at a zero-based index and Unicode scalar offset, or null at end. */
   previousRow(db: Db, owner: Owner, version: number, index: number, offset: number):
     { text: string; moreText: boolean } | null;
+  nextPreviousPosition?(db: Db, owner: Owner, version: number,
+    scope: { lease: string; since: number; now: number }, index: number): number | null;
 }
 
 /** Host-only handle. The reporter receives replies, never this object or the ports. */
@@ -32,7 +38,8 @@ export interface Snapshot {
   readonly unresolvedReviewCount: number;
   readonly referenceCount: number;
   readonly requiredWorkCount: number;
-  readonly unchangedEnded: number;
+  readonly proseWorkCount: number;
+  readonly scopeTime: number;
 }
 
 interface Binding {
@@ -40,6 +47,7 @@ interface Binding {
   owner: Owner;
   ports: SnapshotPorts;
   cursors: Cursors;
+  proseCursors: Cursors;
 }
 
 const bindings = new WeakMap<Snapshot, Binding>();
@@ -56,13 +64,8 @@ function checkRun(db: Db, owner: Owner, request: RequestId, runId: string, ports
   if (ports.isCurrentRun(owner, request, runId) !== true) throw new Error("Inactive report run");
 }
 
-// The read set is smaller than the publication manifest. A late worker fact
-// advances owner_revision even if the work was already delivered or abandoned.
-const reportWork = `(w.state NOT IN ('delivered','abandoned') OR w.owner_revision > @since)`;
-
 export function leaseSnapshot(db: Db, owner: Owner, request: RequestId, runId: string, ports: SnapshotPorts): Snapshot {
-  const home: Owner["home"] = owner.home === "native" ? owner.home : Object.freeze({ ...owner.home });
-  const who = Object.freeze<Owner>({ project: owner.project, sessionId: owner.sessionId, home });
+  const who = Object.freeze<Owner>({ project: owner.project, sessionId: owner.sessionId });
   return db.transaction(() => {
     checkRun(db, who, request, required(runId, "report run"), ports);
     const leaseId = randomUUID();
@@ -78,7 +81,7 @@ export function leaseSnapshot(db: Db, owner: Owner, request: RequestId, runId: s
     if (!Number.isSafeInteger(unresolvedReviewCount) || unresolvedReviewCount < 0) throw new Error("Invalid review count");
     db.prepare(`INSERT INTO ledger_snapshot_leases(lease_id, group_id, run_id, home, covered_revision,
         previous_version, previous_revision, unresolved) VALUES (?,?,?,?,?,?,?,?)`)
-      .run(leaseId, request, runId, JSON.stringify(home), revision, previous?.version ?? null,
+      .run(leaseId, request, runId, "null", revision, previous?.version ?? null,
         previous?.coveredRevision ?? null, unresolvedReviewCount);
     // Capture the complete owner manifest. Publication policy decides which IDs
     // need individual sections, including pauses and intervening state changes.
@@ -88,16 +91,15 @@ export function leaseSnapshot(db: Db, owner: Owner, request: RequestId, runId: s
     // an unversioned insert cannot silently expand an "all" selection.
     const referenceCount = db.prepare(`SELECT count(*) FROM ledger_snapshot_sources s
       JOIN ledger_references r ON r.work_id=s.work_id WHERE s.lease_id=?`).pluck().get(leaseId) as number;
-    const counts = db.prepare(`SELECT count(*) FILTER (WHERE ${reportWork}) AS requiredWorkCount,
-        count(*) FILTER (WHERE NOT ${reportWork}) AS unchangedEnded
-      FROM ledger_snapshot_sources s JOIN ledger_work w ON w.id=s.work_id WHERE s.lease_id=@lease`)
-      .get({ lease: leaseId, since: previous?.coveredRevision ?? 0 }) as Pick<Snapshot, "requiredWorkCount" | "unchangedEnded">;
-    const snapshot = Object.freeze({ leaseId, request, runId, revision, previous, unresolvedReviewCount, referenceCount, ...counts });
-    const cursors = bind({ reader: runId, project: who.project, authority: JSON.stringify([who.sessionId, home]),
-      filters: JSON.stringify(["snapshot", request, leaseId]), revision });
-    bindings.set(snapshot, { db, owner: who, ports, cursors });
+    const scopeTime = Date.now();
+    const { requiredWorkCount, proseWorkCount } = countReportScope(db, { lease: leaseId, since: previous?.coveredRevision ?? 0, now: scopeTime });
+    const snapshot = Object.freeze({ leaseId, request, runId, revision, previous, unresolvedReviewCount, referenceCount, requiredWorkCount, proseWorkCount, scopeTime });
+    const cursorScope = { reader: runId, project: who.project, authority: JSON.stringify(who.sessionId), revision };
+    const cursors = bind({ ...cursorScope, filters: JSON.stringify(["snapshot", request, leaseId]) });
+    const proseCursors = bind({ ...cursorScope, filters: JSON.stringify(["snapshot-prose", request, leaseId]) });
+    bindings.set(snapshot, { db, owner: who, ports, cursors, proseCursors });
     return snapshot;
-  })();
+  }, "immediate")();
 }
 
 /** Call inside the publication transaction, before consuming any staged parts. */
@@ -110,9 +112,9 @@ export function assertSnapshotCurrent(db: Db, target: Owner, snapshot: Snapshot)
   checkRun(db, owner, request, runId, ports);
   const current = db.prepare(`SELECT 1 FROM ledger_pending p JOIN ledger_owners o USING(project, session_id)
     JOIN ledger_snapshot_leases l USING(group_id, lease_id)
-    WHERE p.project=? AND p.session_id=? AND p.group_id=? AND p.lease_id=? AND l.run_id=? AND l.home=?
+    WHERE p.project=? AND p.session_id=? AND p.group_id=? AND p.lease_id=? AND l.run_id=?
       AND o.revision=? AND p.requested_revision=o.revision AND l.covered_revision=o.revision`)
-    .get(owner.project, owner.sessionId, request, leaseId, runId, JSON.stringify(owner.home), revision);
+    .get(owner.project, owner.sessionId, request, leaseId, runId, revision);
   const latest = ports.previous(db, owner);
   if (!current || latest?.version !== previous?.version || latest?.coveredRevision !== previous?.coveredRevision ||
       ports.unresolved(db, owner) !== unresolvedReviewCount) throw new Error("Expired report snapshot");
@@ -120,12 +122,13 @@ export function assertSnapshotCurrent(db: Db, target: Owner, snapshot: Snapshot)
 
 /** An old cancellation must not clear a replacement run's lease. */
 export function cancelSnapshot(snapshot: Snapshot): void {
-  const { db, owner } = binding(snapshot);
+  const { db, owner, ports } = binding(snapshot);
   db.transaction(() => {
+    if (!(ports.isCurrentActivation?.(owner) ?? ports.isCurrentRun(owner, snapshot.request, snapshot.runId))) return;
     assertOwner(db, owner);
     db.prepare(`UPDATE ledger_pending SET lease_id=NULL WHERE project=? AND session_id=? AND group_id=? AND lease_id=?`)
       .run(owner.project, owner.sessionId, snapshot.request, snapshot.leaseId);
-  })();
+  }, "immediate")();
 }
 
 // Explicit public projections only: no command JSON, launch data or archive rows.
@@ -144,7 +147,7 @@ const projections = [
     'label',label,'destination',destination,'state',state,'dependencyOwner',dependency_owner,'requiredOutcome',required_outcome)`],
 ] as const;
 
-function pageRows(snapshot: Snapshot, position?: Position): PageRow[] {
+function pageRows(snapshot: Snapshot, position?: Position, proseOnly = false): PageRow[] {
   const { db, owner, ports } = binding(snapshot);
   const since = snapshot.previous?.coveredRevision ?? 0;
   const rows: PageRow[] = [];
@@ -152,7 +155,7 @@ function pageRows(snapshot: Snapshot, position?: Position): PageRow[] {
   if (!position) {
     const info = {
       revision: snapshot.revision, unresolvedReviewCount: snapshot.unresolvedReviewCount,
-      requiredWorkCount: snapshot.requiredWorkCount, unchangedEnded: snapshot.unchangedEnded,
+      requiredWorkCount: snapshot.requiredWorkCount,
       previousVersion: snapshot.previous?.version ?? null, previousRevision: snapshot.previous?.coveredRevision ?? null,
     };
     rows.push({ id: "report", sortKey: "report", text: JSON.stringify(info), info });
@@ -163,16 +166,13 @@ function pageRows(snapshot: Snapshot, position?: Position): PageRow[] {
     const offset = resume?.offset ?? 0;
     // 8193 scalars can never fit in an 8 KiB reply. fitReply will seal the
     // exact partial offset, even when SQLite returned only a prefix.
-    const facts = db.prepare(`WITH needed AS (
-        SELECT s.work_id, s.source_revision, w.state AS work_state, w.owner_revision AS changed_at
-        FROM ledger_snapshot_sources s JOIN ledger_work w ON w.id=s.work_id
-        WHERE s.lease_id=@lease AND ${reportWork})
+    const facts = db.prepare(`${reportScope}
       SELECT t.id, s.work_id, s.source_revision, s.work_state, s.changed_at,
         substr(${text}, CASE WHEN t.id=@id THEN @start ELSE 1 END, 8193) AS text
-      FROM needed s JOIN ${table} t ON ${workId}=s.work_id
-      WHERE t.id ${offset ? ">=" : ">"} @id ${kind === "event" ? "AND t.owner_revision>@since" : ""}
+      FROM report_scope s JOIN ${table} t ON ${workId}=s.work_id
+      WHERE s.inclusion='section' ${proseOnly ? "AND NOT s.fold_pause" : ""} AND t.id ${offset ? ">=" : ">"} @id ${kind === "event" ? "AND t.owner_revision>@since" : ""}
       ORDER BY t.id LIMIT @limit`)
-      .all({ lease: snapshot.leaseId, since, id: resume?.id ?? "", start: offset + 1, limit: limit - rows.length }) as
+      .all({ lease: snapshot.leaseId, since, now: snapshot.scopeTime, id: resume?.id ?? "", start: offset + 1, limit: limit - rows.length }) as
       { id: string; work_id: string; source_revision: number; work_state: Work["state"]; changed_at: number; text: string }[];
     for (const fact of facts) {
       const info = { kind, workId: fact.work_id, sourceRevision: fact.source_revision };
@@ -187,6 +187,12 @@ function pageRows(snapshot: Snapshot, position?: Position): PageRow[] {
     let index = resume ? Number(resume.id.slice("previous:".length)) + (resume.offset ? 0 : 1) : 0;
     let offset = resume?.offset ?? 0;
     while (rows.length < limit) {
+      if (proseOnly && ports.nextPreviousPosition && !offset) {
+        const next = ports.nextPreviousPosition(db, owner, snapshot.previous.version,
+          { lease: snapshot.leaseId, since, now: snapshot.scopeTime }, index);
+        if (next === null) break;
+        index = next;
+      }
       const row = ports.previousRow(db, owner, snapshot.previous.version, index, offset);
       if (!row) break;
       rows.push({ id: `previous:${index}`, sortKey: "previous", text: row.text, offset, moreText: row.moreText });
@@ -198,14 +204,15 @@ function pageRows(snapshot: Snapshot, position?: Position): PageRow[] {
   return rows;
 }
 
-export function readSnapshotPage(snapshot: Snapshot, cursor?: string): ToolReply {
+export function readSnapshotPage(snapshot: Snapshot, cursor?: string, proseOnly = false): ToolReply {
   try {
-    const { db, owner, cursors } = binding(snapshot);
+    const { db, owner, cursors: fullCursors, proseCursors } = binding(snapshot);
+    const cursors = proseOnly ? proseCursors : fullCursors;
     return db.transaction(() => {
       assertSnapshotCurrent(db, owner, snapshot);
       const position = cursor === undefined ? undefined : cursors.open(cursor);
       if (position && "error" in position) return fitReply(position);
-      const rows = pageRows(snapshot, position);
+      const rows = pageRows(snapshot, position, proseOnly);
       const reply = fitReply({ cursors, rows });
       // A work ID alone is not a disclosure of its facts. The final fragment
       // matches the whole remaining projection. true costs one byte less than false.
@@ -251,12 +258,82 @@ function normalizePart(part: DraftPart): DraftPart {
     referenceIds: part.referenceIds === "all" ? "all" : part.referenceIds.map(ref => required(ref, "reference")) };
 }
 
-/** Staging does not publish or decide coverage. Links and work facts remain authoritative in storage. */
-export function submitDraft(snapshot: Snapshot, input: DraftPart): DraftReceipt {
+const digestStates = ["blocked", "ongoing", "next", "paused", "delivered"] as const;
+type DigestState = typeof digestStates[number];
+const partLimit = 8192;
+
+/** Stage unchanged, not-yet-due pauses without sending their facts to the writer. */
+export function stageFoldedPauses(snapshot: Snapshot): void {
   const { db, owner } = binding(snapshot);
-  if (Buffer.byteLength(JSON.stringify(input)) > 8192) throw new Error("Draft part exceeds 8 KiB");
-  const part = normalizePart(input);
+  db.transaction(() => {
+    assertSnapshotCurrent(db, owner, snapshot);
+    const rows = db.prepare(`${reportScope} SELECT work_id AS id, source_revision AS sourceRevision FROM report_scope
+      WHERE inclusion='section' AND fold_pause`).all({ lease: snapshot.leaseId,
+      since: snapshot.previous?.coveredRevision ?? 0, now: snapshot.scopeTime }) as { id: string; sourceRevision: number }[];
+    for (const { id, sourceRevision } of rows) submitDraft(snapshot, { kind: "paused", id, sourceRevision });
+  }, "immediate")();
+}
+
+/** For backlogs larger than the model budget, use current facts rather than
+ * paging through every historical event. Publication still binds the full
+ * goals, next actions, blockers and evidence and checks every revision. */
+export function stageLedgerDigest(snapshot: Snapshot, excerpt: (text: string, width: number) => string): void {
+  const { db, owner } = binding(snapshot);
+  db.transaction(() => {
+    assertSnapshotCurrent(db, owner, snapshot);
+    const since = snapshot.previous?.coveredRevision ?? 0;
+    const rows = db.prepare(`${reportScope} SELECT w.id, s.source_revision, w.state, w.goal, w.checkpoint, s.fold_pause
+      FROM report_scope s JOIN ledger_work w ON w.id=s.work_id
+      WHERE s.inclusion='section' ORDER BY s.changed_at DESC, w.id`)
+      .all({ lease: snapshot.leaseId, since, now: snapshot.scopeTime }) as {
+        id: string; source_revision: number; state: DigestState; goal: string; checkpoint: string | null; fold_pause: number;
+      }[];
+    const summaries = new Map<DigestState, { count: number; goals: string[] }>();
+    let total = 0;
+    for (const { id, source_revision: sourceRevision, state, goal, checkpoint, fold_pause } of rows) {
+      let summary = summaries.get(state);
+      if (!summary) summaries.set(state, summary = { count: 0, goals: [] });
+      summary.count++;
+      total++;
+      const unchanged = Boolean(fold_pause);
+      if (!unchanged && summary.goals.length < 5) {
+        const sample = excerpt(goal, 70);
+        // 25 bounded excerpts plus the counts must fit in one overview part.
+        summary.goals.push(sample && Buffer.byteLength(JSON.stringify(sample)) <= 300 ? sample : "…");
+      }
+      if (unchanged) {
+        submitDraft(snapshot, { kind: "paused", id, sourceRevision });
+      } else {
+        const cleaned = checkpoint === null ? "No checkpoint yet." : stripVTControlCharacters(excerpt(checkpoint, 200))
+          .replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, " ").replace(/\s+/gu, " ").trim() || "…";
+        const text = cleaned.length <= 200 ? cleaned : cleaned.slice(0, 199).replace(/[\uD800-\uDBFF]$/u, "") + "…";
+        submitDraft(snapshot, { kind: "section", id, sourceRevision, text, referenceIds: "all" });
+      }
+    }
+    const totals: string[] = [], topics: string[] = [];
+    for (const state of digestStates) {
+      const summary = summaries.get(state);
+      if (!summary) continue;
+      const { count, goals } = summary;
+      totals.push(`${count} ${state}`);
+      if (!goals.length) continue;
+      const remaining = count - goals.length;
+      const list = goals.join("; ") + (remaining ? `; and ${remaining} more` : "");
+      topics.push(`${state[0].toUpperCase()}${state.slice(1)}: ${list}${/[.!?…]$/u.test(list) ? "" : "."}`);
+    }
+    const counts = totals.length > 1 ? `${totals.slice(0, -1).join(", ")} and ${totals.at(-1)}` : totals[0];
+    const headline = `${total} ${total === 1 ? "workstream" : "workstreams"}: ${counts}.`;
+    submitDraft(snapshot, { kind: "overview", text: [headline, ...topics].join("\n"),
+      unresolvedReviewCount: snapshot.unresolvedReviewCount });
+  }, "immediate")();
+}
+
+/** Staging does not publish or decide coverage. Links and work facts remain authoritative in storage. */
+export function submitDraft(snapshot: Snapshot, part: DraftPart): DraftReceipt {
+  part = normalizePart(part);
+  const { db, owner } = binding(snapshot);
   const json = JSON.stringify(part);
+  if (Buffer.byteLength(json) > partLimit) throw new Error("Draft part exceeds 8 KiB");
   const id = part.kind === "overview" ? "overview" : part.id;
   return db.transaction((): DraftReceipt => {
     assertSnapshotCurrent(db, owner, snapshot);
@@ -275,5 +352,5 @@ export function submitDraft(snapshot: Snapshot, input: DraftPart): DraftReceipt 
     if (prior && prior.part_json !== json) throw new Error("Conflicting draft part");
     if (!prior) db.prepare("INSERT INTO ledger_draft_parts(lease_id, part_id, part_json) VALUES (?,?,?)").run(leaseId, id, json);
     return { accepted: true, id };
-  })();
+  }, "immediate")();
 }

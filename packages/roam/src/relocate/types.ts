@@ -57,6 +57,8 @@ export const v0RefusalCodes = [
 ] as const;
 export type V0RefusalCode = typeof v0RefusalCodes[number];
 
+export const START_REPLY_PENDING = "The launch reply is pending; retry without starting another copy.";
+
 export interface V0Refusal {
   code: V0RefusalCode;
   message: string;

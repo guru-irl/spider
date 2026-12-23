@@ -26,7 +26,7 @@ export function createLedgerRunRuntime(
     // same path. Pin both grants so a deferred stage cannot cross a rebind.
     const grant = createLedgerAuthority(() => {
       const host = live();
-      if (host?.db === parent.db) return { ...host, db };
+      if (host?.db === parent.db && db.raw.name === parent.db.raw.name) return { ...host, db };
     })();
     if (!grant) throw Error("Ledger assignment not authorized.");
     return createLedgerAssignments(() => {
@@ -40,14 +40,18 @@ export function createLedgerRunRuntime(
   function recovery(grant: LedgerGrant) {
     const { db, owner } = grant;
     const check = () => grant.assertCanWrite();
-    const pages = createResultPages(db, owner, run => run(), consume => {
+    const pages = createResultPages(db, owner, run => {
+      grant.assertCanWrite();
+      run();
+      grant.assertCanWrite();
+    }, consume => {
       grant.assertCanWrite();
       db.openForWrite?.();
       const write = () => {
         consume();
         grant.assertCanWrite();
       };
-      db.transaction(write)();
+      db.transaction(write, "immediate")();
     });
     let scheduled = false;
     function enqueue(runId: string | null) {

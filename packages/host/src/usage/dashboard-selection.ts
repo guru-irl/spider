@@ -1,13 +1,7 @@
-import { DIMENSION_COLUMNS } from "./dimension-values.js";
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { DashboardQueryError, type Slice, type DashboardQueryContext, type UsageMeasure, type CalibrationResult, type AicDisplay } from "./dashboard-contract.js";
-
-import { primeFilterIds, resolveFilterId } from "./dashboard-identities.js";
-import { storedSelection, countedUsageSql } from "./schema.js";
-import { toAicDisplay } from "./aic-display.js";
+import { DashboardQueryError } from "./dashboard-contract.js";
 
 export const DAY_MS = 86_400_000;
-const columns = DIMENSION_COLUMNS;
 export function invalidQuery(): never { throw new DashboardQueryError("invalid-query"); }
 export function validateParams(params: URLSearchParams, allowed: readonly string[]): void {
   if (Buffer.byteLength(params.toString()) > 8192) invalidQuery();
@@ -20,162 +14,9 @@ export function validateParams(params: URLSearchParams, allowed: readonly string
 export function safeTimestamp(value: number): boolean {
   return Number.isSafeInteger(value) && value >= 0 && value <= 8_640_000_000_000_000;
 }
-function utcDay(value: string): number {
-  const ts = Date.parse(value);
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(value) || !safeTimestamp(ts) || new Date(ts).toISOString().slice(0, 10) !== value) invalidQuery();
-  return ts;
-}
-export function validateSlice(slice: Slice): void {
-  if (!safeTimestamp(slice.start) || !safeTimestamp(slice.end) || slice.end < slice.start || slice.end - slice.start > 366 * DAY_MS) invalidQuery();
-  if (!Array.isArray(slice.filters) || slice.filters.length > 16) invalidQuery();
-  for (const filter of slice.filters) {
-    if (!filter || typeof filter !== "object" || Object.keys(filter).some(key => !["field", "value", "kind"].includes(key)) ||
-      !Object.hasOwn(filter, "field") || !Object.hasOwn(columns, filter.field)) invalidQuery();
-    if (filter.kind === "missing") {
-      if (Object.hasOwn(filter, "value")) invalidQuery();
-      continue;
-    }
-    if ((filter.kind !== undefined && filter.kind !== "raw" && filter.kind !== "id") ||
-      !Object.hasOwn(filter, "value") || typeof filter.value !== "string" || Buffer.byteLength(filter.value) > 1024) invalidQuery();
-    if (filter.field === "day" && filter.kind !== "id") utcDay(filter.value);
-  }
-}
-export function parseSlice(params: URLSearchParams, now: number): Slice {
-  validateParams(params, ["start", "end", "filters"]);
-  if (params.has("start") !== params.has("end") || !safeTimestamp(now)) invalidQuery();
-  const numeric = (value: string | null) => {
-    if (value === null || !/^\d+$/.test(value)) invalidQuery();
-    return Number(value);
-  };
-  const date = new Date(now);
-  let filters: Slice["filters"] = [];
-  if (params.has("filters")) {
-    try { filters = JSON.parse(params.get("filters")!); } catch { invalidQuery(); }
-  }
-  const slice = { start: params.has("start") ? numeric(params.get("start")) : Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1),
-    end: params.has("end") ? numeric(params.get("end")) : now, filters };
-  validateSlice(slice);
-  return slice;
-}
-export function compileSlice(slice: Slice, scope?: { sessionId?: string; runId?: string }, ctx?: DashboardQueryContext, batchIds = false): { sql: string; params: readonly (string | number | null)[] } {
-  validateSlice(slice);
-  if (batchIds && ctx) primeFilterIds(ctx, slice.filters, slice);
-  const clauses = ["c.ts >= ?", "c.ts < ?"];
-  const params: (string | number | null)[] = [slice.start, slice.end];
-  for (const filter of slice.filters) {
-    if (filter.kind === "missing") {
-      clauses.push(`c.${columns[filter.field]} IS NULL`);
-      continue;
-    }
-    let value = filter.value;
-    if (filter.kind === "id" && value !== null) {
-      if (!ctx) invalidQuery();
-      value = resolveFilterId(ctx, filter.field, value, slice);
-    }
-    if (filter.field === "day" && value !== null) {
-      const day = utcDay(value);
-      clauses.push("c.ts >= ? AND c.ts < ?"); params.push(day, day + DAY_MS);
-    } else {
-      clauses.push(`c.${columns[filter.field]} IS ?`); params.push(value);
-    }
-  }
-  for (const [key, column] of [["sessionId", "session_id"], ["runId", "run_id"]] as const) {
-    const value = scope?.[key];
-    if (value === undefined) continue;
-    if (typeof value !== "string" || !value || Buffer.byteLength(value) > 1024) invalidQuery();
-    clauses.push(`c.${column} = ?`); params.push(value);
-  }
-  return { sql: clauses.join(" AND "), params };
-}
-
-/** Only Overview's grouping, measure and selection-flag inputs. Avoid spilling
- * raw provenance and labels into its repeatedly read materialized window. */
-export const overviewSelectionProjection: string = ["ts", "actor", "role", "price_status", "aggregate", "input", "cache_read",
-  "cache_write", "output", "cache_write_1h", "reasoning", "aic", "aic_input", "aic_cache_read", "aic_cache_write",
-  "aic_output", "pi_cost", "run_id", "is_report", "source_file", "source_kind"].map(column => `c.${column}`).join(",");
-
-/** Task 8's measure inputs plus the run/provenance columns required by
- * countedUsageSql's overlap and v2 undercount decisions. Each reader appends
- * only its own grouping, label or rowid columns. */
-export const measureSelectionProjection: string = ["price_status", "aggregate", "input", "cache_read", "cache_write",
-  "output", "cache_write_1h", "reasoning", "aic", "aic_input", "aic_cache_read", "aic_cache_write", "aic_output",
-  "pi_cost", "run_id", "is_report", "source_file"].map(column => `c.${column}`).join(",");
-
-/** Aggregation is shared by all bounded dashboard counted-call passes. */
-export const measureColumns = `COUNT(*) AS calls,
-  COALESCE(SUM(price_status='priced'),0) AS pricedCalls, COALESCE(SUM(price_status='unpriced'),0) AS unpricedCalls,
-  COALESCE(SUM(aggregate),0) AS aggregateCalls,
-  COALESCE(SUM(input),0) AS input, COALESCE(SUM(cache_read),0) AS cacheRead,
-  COALESCE(SUM(cache_write),0) AS cacheWrite, COALESCE(SUM(output),0) AS output,
-  SUM(cache_write_1h) AS cacheWrite1h, SUM(reasoning) AS reasoning,
-  SUM(aic) AS aic,
-  CASE WHEN COUNT(CASE WHEN price_status='priced' AND aic_input IS NULL THEN 1 END)>0 THEN NULL ELSE SUM(aic_input) END AS aicInput,
-  CASE WHEN COUNT(CASE WHEN price_status='priced' AND aic_cache_read IS NULL THEN 1 END)>0 THEN NULL ELSE SUM(aic_cache_read) END AS aicCacheRead,
-  CASE WHEN COUNT(CASE WHEN price_status='priced' AND aic_cache_write IS NULL THEN 1 END)>0 THEN NULL ELSE SUM(aic_cache_write) END AS aicCacheWrite,
-  CASE WHEN COUNT(CASE WHEN price_status='priced' AND aic_output IS NULL THEN 1 END)>0 THEN NULL ELSE SUM(aic_output) END AS aicOutput,
-  SUM(pi_cost) AS piCost,
-  COALESCE(MAX(possible_overlap),0) AS possibleOverlap,
-  (EXISTS (SELECT 1 FROM import_state WHERE offset < size) OR EXISTS (SELECT 1 FROM pending_reports)) AS pendingData,
-  (COALESCE(MAX(possible_undercount),0) OR EXISTS (SELECT 1 FROM import_state WHERE offset < size)
-    OR EXISTS (SELECT 1 FROM pending_reports)) AS possibleUndercount`;
-export type MeasureRow = {
-  calls: number; pricedCalls: number; unpricedCalls: number; aggregateCalls: number;
-  input: number; cacheRead: number; cacheWrite: number; output: number; cacheWrite1h: number | null; reasoning: number | null;
-  aic: number | null; aicInput: number | null; aicCacheRead: number | null; aicCacheWrite: number | null; aicOutput: number | null;
-  piCost: number | null; possibleOverlap: number; possibleUndercount: number; pendingData?: number;
-};
-export function measureFromRow(ctx: DashboardQueryContext, row: MeasureRow, calibration: CalibrationResult): UsageMeasure {
-  const prompt = row.input + row.cacheRead + row.cacheWrite;
-  const aic = row.aic;
-  return {
-    calls: row.calls, pricedCalls: row.pricedCalls, unpricedCalls: row.unpricedCalls, aggregateCalls: row.aggregateCalls,
-    tokens: { input: row.input, cacheRead: row.cacheRead, cacheWrite: row.cacheWrite, output: row.output,
-      cacheWrite1h: row.cacheWrite1h, reasoning: row.reasoning, prompt, total: prompt + row.output },
-    aic, aicComponents: { input: row.aicInput, cacheRead: row.aicCacheRead, cacheWrite: row.aicCacheWrite, output: row.aicOutput },
-    aicDisplay: toAicDisplay(aic, row.unpricedCalls, calibration),
-    piCost: row.piCost, possibleOverlap: Boolean(row.possibleOverlap), possibleUndercount: Boolean(row.possibleUndercount),
-    pendingData: Boolean(row.pendingData), estimated: Boolean(row.possibleOverlap || row.possibleUndercount),
-  };
-}
-/** Resolve one period-end fit and reuse its projector across totals, buckets and rows. */
-export function resolveMeasure(ctx: DashboardQueryContext, slice: Slice, calibration?: CalibrationResult): {
-  calibration: CalibrationResult; measure: (row: MeasureRow) => UsageMeasure;
-} {
-  let basis: AicDisplay["basis"] | undefined;
-  if (!calibration) {
-    const end = Math.max(0, Math.min(slice.end, ctx.now()) - 1);
-    calibration = ctx.calibration.at(end, ctx.calibrationMode);
-    if (ctx.calibrationMode !== "off" && calibration.status !== "calibrated") {
-      const earliest = ctx.calibration.earliest(ctx.calibrationMode);
-      if (earliest.status === "calibrated" && earliest.windowEnd !== null && end < earliest.windowEnd) { calibration = earliest; basis = "back-applied"; }
-    }
-  }
-  const fit = calibration;
-  return { calibration: fit, measure: row => {
-    const result = measureFromRow(ctx, row, fit);
-    if (basis) result.aicDisplay.basis = basis;
-    return result;
-  } };
-}
-export function readMeasure(ctx: DashboardQueryContext, slice: Slice, scope?: { sessionId?: string; runId?: string },
-  calibration?: CalibrationResult): UsageMeasure {
-  const resolved = resolveMeasure(ctx, slice, calibration);
-  const compiled = compileSlice(slice, scope, ctx);
-  const row = ctx.db.prepare(`SELECT ${measureColumns} FROM (${countedUsageSql(compiled.sql, "c.*", scope?.sessionId ? "calls_session_read" : "calls_period_read", storedSelection(ctx.db))})`)
-    .get(...compiled.params) as MeasureRow;
-  return resolved.measure(row);
-}
-
 export function validatePage(page: { limit: number; cursor?: string }, maximum = 200): void {
   if (!Number.isSafeInteger(page.limit) || page.limit < 1 || page.limit > maximum ||
     (page.cursor !== undefined && (typeof page.cursor !== "string" || !page.cursor || Buffer.byteLength(page.cursor) > 2048))) invalidQuery();
-}
-export function parsePage(params: URLSearchParams): { limit: number; cursor?: string } {
-  const raw = params.get("limit");
-  if (raw !== null && !/^\d+$/.test(raw)) invalidQuery();
-  const page = { limit: raw === null ? 50 : Number(raw), ...(params.has("cursor") ? { cursor: params.get("cursor")! } : {}) };
-  validatePage(page);
-  return page;
 }
 // Filter conjunctions have no order. Normalize object shape as well as the filter list.
 function canonicalQuery(value: unknown): unknown {

@@ -75,7 +75,7 @@ export async function launchSession(request: SessionLaunchRequest, ports: Sessio
 export type ExactLaunchSelection = { provider: string; model: string; thinking: ThinkingLevel };
 export interface ExactSessionLaunchRequest {
   sessionId: string; file: string; cwd: string; sha256: string; epoch: number | null; moveId: string | null; pi: string;
-  selection: ExactLaunchSelection | null; deployTokenFile?: string; operationId?: string;
+  selection: ExactLaunchSelection | null; operationId?: string;
 }
 type ExistingExactSessionLaunchRequest = Omit<ExactSessionLaunchRequest, 'selection'> & { selection?: undefined };
 export type LaunchNoStartProof =
@@ -248,7 +248,6 @@ export async function launchExactSession(input: ExactSessionLaunchRequest | Exis
   if (!text(request.sessionId) || !isAbsolute(request.file) || !isAbsolute(request.cwd) || !isAbsolute(request.pi) ||
       !/^[a-f0-9]{64}$/.test(request.sha256) || !(request.epoch === null ? request.moveId === null : Number.isSafeInteger(request.epoch) && request.epoch >= 1) ||
       request.selection !== null && (!/^[A-Za-z0-9._/:-]{1,128}$/.test(request.selection.provider) || !/^[A-Za-z0-9._/:-]{1,128}$/.test(request.selection.model) || !isThinkingLevel(request.selection.thinking)) ||
-      request.deployTokenFile !== undefined && (!isAbsolute(request.deployTokenFile) || resolve(request.deployTokenFile) !== request.deployTokenFile || /[\x00-\x1f\x7f]/.test(request.deployTokenFile)) ||
       !(request.moveId === null || text(request.moveId)) || request.operationId !== undefined && !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(request.operationId) || !isAbsolute(ports.shell) || !globalRoot || !isAbsolute(globalRoot) ||
       !agentDirectory || !isAbsolute(agentDirectory) || !text(ports.machineId) || !text(ports.core.session) || !text(ports.core.coreId) || !isAbsolute(ports.core.socket)) {
     throw new HerdrError('launch-environment-invalid', 'Exact session launch arguments are invalid');
@@ -308,7 +307,6 @@ export async function launchExactSession(input: ExactSessionLaunchRequest | Exis
       for (const key of Object.keys(env)) if (key.startsWith('HC_')) delete env[key];
       delete env.SPIDER_DEPLOY_LAUNCH_FILE;
       Object.assign(env, { HC_SESSION: ports.core.session, HC_SOCKET: ports.core.socket, PI_CODING_AGENT_DIR: agentDirectory });
-      if (request.deployTokenFile !== undefined) env.SPIDER_DEPLOY_LAUNCH_FILE = request.deployTokenFile;
       const terminal: ExactTerminalLaunch = { background: true, noNotify: true, outliveParent: true, parent: null,
         labels: { ...placement, [HERDR_LABELS.kind]: 'session', [HERDR_LABELS.session]: request.sessionId, [HERDR_LABELS.machine]: ports.machineId,
           ...(request.epoch === null ? {} : { 'spider.roam.epoch': String(request.epoch), 'spider.roam.move': request.moveId ?? '' }), 'spider.roam.operation': operationId } };

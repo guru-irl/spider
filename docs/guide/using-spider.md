@@ -112,7 +112,9 @@ To assign a worker to an existing step, read the workstream and its steps first.
 
 Spider records an assigned worker's settled result or blocker as a run-event reference. The parent reviews that fact, records any additional evidence, and remains responsible for delivery. Late results remain in history without changing the current assignment. Unassigned runs cannot create Ledger work.
 
-`/ledger` opens the authorized work view. `list` defaults to active work: Next, Ongoing, and Blocked. Use a state filter for paused or ended work. Lists, details, history, evidence, and search return bounded pages: five summaries by default, at most 20, and at most 8 KiB for the combined tool text and details. Request a continuation only when needed, with the same selectors and returned cursor. A session filter narrows an authorized read; it does not grant access. A display number is local to its owning session; stable IDs survive moves.
+`/ledger` opens the authorized work view with the list above the selected workstream's details. Use ↑ and ↓ to select work, Enter for the full details, `v` for links, and `h` for history. Use `a`, `p`, and `e` for active, paused, and ended work. PgUp and PgDn scroll details. On a short screen, Enter opens details in place of the list. The screen loads up to 50 workstreams per page. Use ← and → to move between pages when available.
+
+The `ledger list` tool defaults to active work: Next, Ongoing, and Blocked. Use a state filter for paused or ended work. Tool lists, details, history, evidence, and search return bounded pages: five summaries by default, at most 20, and at most 8 KiB for the combined tool text and details. Request a continuation only when needed, with the same selectors and returned cursor. A session filter narrows an authorized read; it does not grant access. A display number is local to its owning session; stable IDs survive moves.
 
 ```text
 spider search query:"retry fix" kinds:["ledger"]
@@ -122,7 +124,7 @@ spider status op:"view"
 spider status op:"history"
 ```
 
-`refresh` requests a report; the receipt does not mean one was published. `view` reads the latest published version and `history` reads earlier versions. `/status` opens the latest report without starting a reporter or sending a notice. A report can lag newer Ledger facts. The dated version and freshness indicator show that distinction. PR tracking and decisions remain separate from Ledger delivery.
+`refresh` requests a report; the receipt does not mean one was published. `view` reads the latest published version and `history` reads earlier versions. `/status` opens the latest report without starting a reporter or sending a notice. Use ↑ and ↓ to select a workstream, Enter to open it in Ledger, and `v` for its published links. Use `h` for report history, `b` for blockers, `p` for tracked pull requests, and `l` for retained earlier reports when those views are available. In the live parent session, `r` requests a refresh from the latest report. The screen shows progress and updates when the report arrives. A report can lag newer Ledger facts; the freshness warning shows that distinction. PR tracking and decisions remain separate from Ledger delivery.
 
 ### Customize reports for one session
 

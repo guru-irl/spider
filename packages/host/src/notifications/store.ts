@@ -38,7 +38,7 @@ function appendNotification(db: Db, sessionId: SessionId, toolCallId: string, no
 }
 
 /** Called only after claiming the publication in the same write transaction. */
-export function appendStatusOnce(db: Db, sessionId: SessionId, publicationId: string, headline: string): void {
+export function appendStatusOnce(db: Db, sessionId: SessionId, publicationId: string, headline: string, title: string): void {
   const id = `status:${publicationId}`;
   // A restored pending intent can refer to an occurrence outside the feed window.
   const prior = db.prepare(`SELECT ts, payload FROM events WHERE session_id=? AND phase='after' AND tool='notify'
@@ -51,7 +51,7 @@ export function appendStatusOnce(db: Db, sessionId: SessionId, publicationId: st
 
   const now = Date.now();
   appendNotification(db, sessionId, publicationId, {
-    id, createdAt: now, source: 'status', title: 'Spider posted a status update', message: headline, urgency: 'low', runId: null,
+    id, createdAt: now, source: 'status', title, message: headline, urgency: 'low', runId: null,
   });
   // appendEvent returns void. An ignored insert must not commit the receipt.
   const row = db.prepare(`SELECT ts, payload FROM events WHERE id=last_insert_rowid() AND changes()=1

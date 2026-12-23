@@ -9,7 +9,7 @@ import { LEDGER_DESCRIPTORS, LEDGER_ENTITIES, ledgerOwnerSql } from "./ledger-de
 import { localEntries } from "./local-state";
 import * as state from "./upgrade-state";
 import type { ScopedPresentReceiver } from "./scoped-types";
-import type { BatchHeader, BatchRecord, JsonObject, LedgerChange, MachineId } from "./types";
+import type { BatchHeader, BatchRecord, JsonObject, MachineId } from "./types";
 import type { Completion, Cut, HomeCut, Origin, RootProof, SeedRange, Sha, StoreAck } from "./upgrade-contracts";
 import type { StoreKey } from "./types";
 
@@ -28,8 +28,12 @@ function seedRows(db: Db, origin: Pick<Completion, "project" | "root" | "home">)
     FROM roam_versions v JOIN roam_changes c ON c.change_id=v.change_id
     WHERE c.writer_session=? AND v.entity IN (${LEDGER_ENTITIES.map(() => "?").join(",")})`)
     .all(origin.root, ...LEDGER_ENTITIES) as Array<ScopedLedgerRow & { deleted: number }>;
+  return portableRows(versions, origin.home.key);
+}
+
+function portableRows(versions: (ScopedLedgerRow & { deleted: number })[], key: StoreKey) {
   const rows = versions.map(row => {
-    const record = portableEnvelope(row, origin.home.key);
+    const record = portableEnvelope(row, key);
     const { seq: _seq, ...envelope } = record;
     return { entity: row.entity, key: row.row_key, deleted: row.deleted, envelope };
   });
@@ -234,6 +238,15 @@ export function acknowledgeStore(db: Db, results: readonly Completion[], receive
         // winners. The pinned seed history and current versions still have to
         // verify; the immutable ack remains the proof of the earlier snapshot.
         const later = history.some(row => !expected.has(row.change_id));
+        if (!saved && later) {
+          // The first delivery can include edits as well as the conversion.
+          // Check the pinned snapshot against its original envelopes, not the
+          // later winners (already checked against the live rows by seedRows).
+          const original = db.prepare(`SELECT ${seedColumns}, (op='delete') AS deleted FROM roam_changes WHERE change_id=?`);
+          const seed = result.ids.map(id => original.get(id) as ScopedLedgerRow & { deleted: number });
+          if (digest(portableRows(seed, result.home.key)) !== result.rows) return held("Original seed rows differ");
+          return { root: result.root, result: result.result, kind: "verified" as const, rows: result.rows };
+        }
         if (saved?.kind === "verified" && saved.result === result.result && saved.rows === result.rows && later) {
           return { root: result.root, result: result.result, kind: "verified" as const, rows: result.rows };
         }
@@ -419,52 +432,13 @@ function verifyCurrentRoot(db: Db, result: Pick<Completion, "project" | "root" |
   }
 }
 
-// Contradictory pins cannot admit a seed or narrow a gap to just one root.
+// Contradictory pins cannot narrow a gap to just one root.
 function importRoot(db: Db, key: string, session: string): RootProof | undefined {
   try { return state.readRoot(db, key, session); }
   catch (error) {
     if (error instanceof state.InvalidRootProof) return undefined;
     throw error;
   }
-}
-
-export function assessSeedImport(db: Db, change: LedgerChange, sender: MachineId): "seed" | "verified" | "hold" {
-  const store = state.readUpgrade(db);
-  const receiver = readScopedStoreIdentity(db);
-  const key = receiver.store.storeKey;
-  if (readSeedConflict(db, key, receiver.store.machineId, change.writerSession)) return "hold";
-  if (!("manifest" in store)) return "verified";
-  const binding = state.readBinding(db);
-  if (!binding) return "hold";
-  const root = importRoot(db, key, change.writerSession);
-  if (!root) return "hold";
-  const expected = root.kind === "waiting" ? root.expected : root.kind === "home" ? root.value : root.enrollment;
-  if (!expected || expected.project !== key || expected.root !== change.writerSession || expected.home.key !== key) return "hold";
-  const origin = { project: expected.project, root: expected.root, input: expected.input, home: expected.home,
-    epoch: expected.epoch, history: expected.history };
-  if (root.kind === "waiting" && !isDeepStrictEqual(root.origin, origin)) return "hold";
-  if (root.kind === "native" && !nativeAuthority(db, root, expected, receiver)) return "hold";
-  const ack = state.readAck(db, key, receiver.store.machineId);
-  const atHub = binding.hub === receiver.store.machineId;
-  const cut = atHub ? expected.home : binding.hubCut;
-  if (ack && cut && cut.key === key && (atHub || cut.machine === binding.hub && ack.cuts.length === 1) &&
-      isDeepStrictEqual(ack.receiver, receiver) && ack.generation === binding.generation &&
-      ack.manifest === store.manifest && ack.cuts.some(saved => isDeepStrictEqual(saved, cut)) &&
-      ack.entries.some(entry => entry.kind === "verified" && entry.root === expected.root &&
-        entry.result === expected.result && entry.rows === expected.rows)) {
-    try { verifySeedHistory(db, expected); verifyCurrentRoot(db, expected); return "verified"; }
-    catch (error) { if (error instanceof SeedHistoryMismatch) return "hold"; throw error; }
-  }
-  const index = expected.ids.indexOf(change.changeId);
-  if (index < 0 || expected.ids.lastIndexOf(change.changeId) !== index || expected.envelopes.length !== expected.ids.length ||
-      expected.home.machine !== change.clock.machine || expected.home.stream !== change.clock.stream ||
-      expected.epoch !== change.writerEpoch || (sender !== binding.hub && sender !== expected.home.machine) ||
-      scopedChangeDigest({ ...change, seq: 1 }) !== expected.envelopes[index]) return "hold";
-  return "seed";
-}
-
-export function checkSeedImport(db: Db, change: LedgerChange, sender: MachineId): "accept" | "hold" {
-  return assessSeedImport(db, change, sender) === "hold" ? "hold" : "accept";
 }
 
 function gapKey(header: BatchHeader, seq: number): string {
@@ -483,7 +457,7 @@ function gapFor(header: BatchHeader, row: BatchRecord, reason: string) {
     root: checked.entity === "session_homes" ? checked.rowKey : checked.writerSession, reason };
 }
 
-export function includeGapDependency(db: Db, result: { all: boolean; roots: Set<string> }, key: string, dependency: string | null): void {
+function includeGapDependency(db: Db, result: { all: boolean; roots: Set<string> }, key: string, dependency: string | null): void {
   if (dependency === null) { result.all = true; return; }
   if (result.roots.has(dependency)) return;
   const tuple = canonicalScopedJson(["root", key, dependency]);

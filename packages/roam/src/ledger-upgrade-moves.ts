@@ -3,7 +3,7 @@ import { isRoamUuid, parseJournalJson } from "@spider/db-core/roam/codec";
 import { canonicalScopedJson } from "@spider/db-core/roam/scoped-prefix";
 import { evidenceDigest, type ReadDeparture } from "@spider/db-core/roam/upgrade-evidence";
 import type { JsonObject } from "@spider/db-core/roam/types";
-import type { ReplayPart } from "@spider/db-core/roam/upgrade-input";
+import type { LegacyInventory, ReplayPart } from "@spider/db-core/roam/upgrade-input";
 import { matchesSavedInodeAtSamePath } from "@spider/db-core/roam/store-links";
 import { wireContextPlan } from "./relocate/context-placement";
 import { incomingMoveAction, parseCheckpoint, parseContextPlan, parseMoveStoreLinks, readLocalArrival, transcriptReadyAction } from "./relocate/journal";
@@ -92,7 +92,9 @@ export function pendingMoveHolds(parts: readonly Pick<ReplayPart, "machine" | "j
 }
 
 /** Replay the saved operation, not a cut supplied by the plan or the latest cursor. */
-export function readDepartures(parts: readonly Pick<ReplayPart, "machine" | "journal" | "files">[], pending: Set<string>): ReadDeparture {
+export function readDepartures(parts: readonly (Pick<ReplayPart, "machine" | "journal"> & { platform?: string;
+  files: { path: string; inventory?: Pick<LegacyInventory, "machine" | "storeKey" | "stream"> & { file: { dev: string; ino: string } } }[];
+})[], pending: Set<string>): ReadDeparture {
   return (hub, root, key, moveId) => {
     if (!moveId.startsWith("v0-") || !isRoamUuid(moveId.slice(3))) throw new Error("Unsupported move ID");
     function rows(machine: string, table: string) {
@@ -168,11 +170,11 @@ export function readDepartures(parts: readonly Pick<ReplayPart, "machine" | "jou
           const links = parseMoveStoreLinks(authorization[0].result.links, placement);
           if (incoming) checkReceiverLinks(links);
           if (incoming && installed && (!installed.proof || !same(links, installedStoreLinks(installed.proof)))) throw new Error("Unproved move arrival");
-          const files = parts.find(part => part.machine === machine)!.files;
+          const { files, platform } = parts.find(part => part.machine === machine)!;
           for (const [index, link] of links.entries()) {
             const file = files.find(file => file.path === link.file)?.inventory;
             if (!file || link.storage !== (machine === hub ? "native" : "private") || file.storeKey !== link.key ||
-                file.machine !== machine || file.stream !== link.streamId || !matchesSavedInodeAtSamePath(link, file.file) ||
+                file.machine !== machine || file.stream !== link.streamId || !matchesSavedInodeAtSamePath(link, file.file, platform) ||
                 outgoing && cuts && link.streamId !== cuts[index].streamId) throw new Error("Unbound participant store");
           }
         }
@@ -224,11 +226,11 @@ export function readDepartures(parts: readonly Pick<ReplayPart, "machine" | "jou
       const placement = outgoing ? plan.sourcePlacement : plan.destinationPlacement;
       const links = parseMoveStoreLinks(authorization[0].result.links, placement);
       if (incoming) checkReceiverLinks(links);
-      const files = parts.find(part => part.machine === machine)!.files;
+      const { files, platform } = parts.find(part => part.machine === machine)!;
       for (const [index, link] of links.entries()) {
         const file = files.find(file => file.path === link.file)?.inventory;
         if (!file || link.storage !== (machine === hub ? "native" : "private") || file.storeKey !== link.key || file.machine !== machine || file.stream !== link.streamId ||
-            !matchesSavedInodeAtSamePath(link, file.file) || outgoing && link.streamId !== captured.sourceCuts[index].streamId) {
+            !matchesSavedInodeAtSamePath(link, file.file, platform) || outgoing && link.streamId !== captured.sourceCuts[index].streamId) {
           throw new Error("Unbound participant store");
         }
       }

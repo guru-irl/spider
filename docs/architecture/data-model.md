@@ -360,9 +360,9 @@ erDiagram
 | --- | --- |
 | `projects` | One row per worktree spider has resolved. Columns: `project_key` (primary key, the worktree root), `real_path`, `git_common_dir`, `repo_key` (the git common directory, used to open the repo-tier database), `db_path` (absolute path of the worktree's `project.db`), `name`, `created_at`, `last_seen_at`, and the counters `session_count` and `memory_count`. |
 | `global_memory` | Memory scoped to `global`. Columns include `uuid` (unique), `category`, `content`, `link`, `scope` (default `global`), `status` (default `active`), `source` (default `user`), `confidence`, `justification`, `evidence`, and timestamps. |
-| `upstream_refs` | Tracking rows for vendored subsystems, keyed by `package`, with `upstream_repo`, `upstream_ref`, `last_reviewed_commit`, `last_checked_at`, and `notes`. |
+| `upstream_refs` | Historical upstream-watch rows, retained for existing databases. |
 | `message_mirror` | A cross-session message log: `from_session`, `to_session`, `kind`, `body`, `created_at`, plus `delivered_at` and `read_at`. Both are nullable and are set once a queued message is delivered or read. |
-| `insights` | Derived observations: `kind`, a pair of endpoints `a` and `b`, a `weight`, a JSON `payload`, and `created_at`. |
+| `insights` | Historical graph rows, retained on disk but no longer written or used. |
 | `model_stats` | Per-call model timing and outcome rows: `model`, `ms`, `ok`, `tokens`, `ts`. |
 | `run_routes` | Maps a run ID to its owning session and worktree database path. Lets a session target runs from other sessions. |
 | `session_bindings` | One row per bound session: `session_id` (primary key), `worktree_root`, `bound_at`. Stores `/bind` state. `getBinding`, `bindSession`, and `unbindSession` in `bindings.ts` read and write it. |
@@ -524,9 +524,7 @@ nest raw and wrapper transactions together. Either can publish before commit or
 keep callbacks for writes that were rolled back. Use `Db.transaction` when event
 publication must follow the transaction. The guarantee does not cover `db.raw`.
 
-Two read helpers cover the tracking log. `listEvents(db, opts?)` returns rows
-filtered by `tool`, `phase`, or both, with an optional `limit`.
-`eventCountsByTool(db)` returns counts per tool.
+`listEvents(db, opts?)` returns tracking log rows filtered by `tool`, `phase`, or both, with an optional `limit`.
 
 The bus is per process and lives in memory. It is not persisted. The
 `run_events` and `events` tables are the persistent record.

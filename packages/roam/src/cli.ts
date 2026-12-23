@@ -3,17 +3,15 @@ import type { UpgradeCliPorts } from "./ledger-upgrade";
 import { runMigrationCommand } from "./ledger-migrate-command";
 import { runIntercomLinkReceive } from "./relocate/intercom";
 import { emitSessionRefusal, parseV0Control, runV0Control, runSessionAction, sessionStatusText, readV0Confirmation } from "./relocate/cli";
-import { runIntercomLinkPoll, runIntercomLinkProbe, runV0LinkOnce } from "./relocate/relay-poll";
-import { requestLinkBroker } from "@spider/intercom/broker/roam-link-client";
-import { readV0Routes } from "./relocate/intercom-routes";
-import { RELAY_HOLD_MS, RELAY_POLL_MAX_BYTES } from "@spider/intercom/relay-protocol";
-import { parseV0AgentReply, parseV0AgentRequest, parseV0RelayAgentRequest, V0_INTERCOM_BYTES, type V0AgentReply } from "@spider/intercom/roam-v0";
+import { runIntercomLinkPoll, runIntercomLinkProbe } from "./relocate/relay-poll";
+import { RELAY_POLL_MAX_BYTES } from "@spider/intercom/relay-protocol";
+import { V0_INTERCOM_BYTES } from "@spider/intercom/roam-v0";
 import { readPeerRevocation } from "./revocation";
 import { skippedProjectDbNotice, v0SessionCatalog } from "./relocate/session-catalog";
 import { hasNativeSessionTranscript, liveNativeSessions } from "./relocate/ordinary-source";
 import { requestV0Services, runV0Service, type V0PlacementControlServices } from "./relocate/service";
-import { startMaintenanceHub } from "./maintenance-hub";
 import { startV0Hub, runV0Agent, V0HubLockRefusal, recoverMacHomeWithoutHub } from "./relocate/runtime";
+import { startMaintenanceHub } from "./maintenance-hub";
 import type { V0Result } from "./relocate/types";
 import { corePinDiagnostics, corePinDiagnosticText } from "./core-pin-diagnostics";
 import { inspectSupervisorCorePin } from "./enrollment";
@@ -45,7 +43,6 @@ import { dispatchArtifactCommand, handleAgentOperation } from "./agent";
 import { openLocalCore, openLocalRuntime, readLocalIdentity } from "./runtime";
 import { listStoreKeys } from "./store-inventory";
 import { pruneMissingStores, StorePruneError } from "./store-prune";
-import { runSettleCli } from "./store-settle";
 import { createStorePort } from "./stores";
 import { loadHerdrConfig, startProductionHub } from "./production-hub";
 export { startProductionHub } from "./production-hub";
@@ -70,18 +67,7 @@ const HELP = `Usage: spider <command>
   spider roam setup [--hc <absolute path>] [--json]
   spider roam status [--json]
   spider roam sync [machine]
-  spider roam preflight --request <file>
-  spider roam maintenance pause|resume --run <uuid> --record <file>
-  spider roam maintenance status --run <uuid>
-  spider roam deploy-policy draft --machine <id> --out <absolute path> [--restarter-unit <name>]...
-  spider roam deploy --approve <tarball> [--decision D<number> | --controller <session-uuid> --archive-code <first-12-sha256-hex>]
-    [--migration ledger-v15 --mode trial|apply --scope <absolute path> <migration scope flags>]
-  spider roam deploy --approve-plan <uuid> [--plan-sha256 <digest>] (use the saved CLI)
-  spider roam deploy --release <tarball> [--migration ledger-v15 [--trial] <migration scope flags>]
-  spider roam deploy --status <uuid> | --resume <uuid>
-    Migration scope flags: --scope-sha256 <digest> --context-sha256 <digest>
-      --environment isolated|live --window-start <epoch-ms> --window-end <epoch-ms>
-  spider roam fleet status --run-dir <dir>
+  spider roam deploy --release <tarball> [--trial]
   spider roam enable|disable
   spider roam doctor [machine]
   spider roam enroll <alias> --node <path> --hc <path> --box-root <path>
@@ -104,9 +90,6 @@ const HELP = `Usage: spider <command>
   spider roam forget <machine> --confirm "destroyed <machine UUID>"
   spider roam remove <alias> --from <uuid> [--operation-id <id>] [--yes] [--json]
   spider roam stores prune [--confirm]
-  spider roam stores retire --expect <file> --protect <file> (--out <file> | --confirm <digest>)
-    The protect file must list every active worktree, one absolute path per line.
-  spider roam stores settle --paths-file <file> --out <file> [--confirm <digest>]
   spider roam repo map <repo-key> <local-store>
   spider roam memory tag <store-key> <uuid> <machine|all>
   spider roam relocate <session> <machine>
@@ -221,8 +204,7 @@ function setupPendingCause(error: unknown): { code: string } {
   return { code: enrollmentCauseCode(error) };
 }
 
-export async function main(argv: readonly string[], io: CommandIO, options?: { ledgerUpgrade?: UpgradeCliPorts; bundleUrl?: URL; stdin?: Buffer; pairPorts?: LocalPairPorts; fencePort?: typeof requestHelperFence; intercomOptions?: IntercomCliOptions; intercomDoctor?: Parameters<typeof runLocalDoctor>[0]["intercomDoctor"]; runDisabledForget?: RunDisabledForget; retireHolders?: import("./store-retire").RetireHolderPort; moveFactory?: import("./move-runtime-contracts").MoveRuntimeFactory; placementFactory?: import("./contracts").PlacementFactory; v0?: { hub?(root: string): Promise<{ stop(): Promise<void> }>; services?: V0PlacementControlServices; catalog?: readonly { id: string; name: string | null }[]; confirmation?(prompt: string): Promise<string | null>; agent?(input: unknown, root: string): Promise<V0Result<unknown>>; intercom?(input: unknown, root: string): Promise<V0AgentReply | null>; lifecycle?: Partial<V0ServiceOptions> } }): Promise<number> {
-  if (argv[0] === "roam" && argv[1] === "stores" && argv[2] === "settle") return runSettleCli(argv.slice(3), io);
+export async function main(argv: readonly string[], io: CommandIO, options?: { ledgerUpgrade?: UpgradeCliPorts; bundleUrl?: URL; stdin?: Buffer; pairPorts?: LocalPairPorts; fencePort?: typeof requestHelperFence; intercomOptions?: IntercomCliOptions; intercomDoctor?: Parameters<typeof runLocalDoctor>[0]["intercomDoctor"]; runDisabledForget?: RunDisabledForget; moveFactory?: import("./move-runtime-contracts").MoveRuntimeFactory; placementFactory?: import("./contracts").PlacementFactory; v0?: { hub?(root: string): Promise<{ stop(): Promise<void> }>; services?: V0PlacementControlServices; catalog?: readonly { id: string; name: string | null }[]; confirmation?(prompt: string): Promise<string | null>; agent?(input: unknown, root: string): Promise<V0Result<unknown>>; lifecycle?: Partial<V0ServiceOptions> } }): Promise<number> {
   if (argv[0] === "control" && argv[1] === "migrate") return runMigrationCommand(argv.slice(2), io, options?.ledgerUpgrade);
   let root = process.env.SPIDER_GLOBAL_ROOT || join(homedir(), ".pi", "agent", "spider");
   const privateRoot = argv[0] === "--global-root";
@@ -237,47 +219,19 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { l
     io.out(HELP);
     return 0;
   }
-  if (argv[0] === "roam" && argv[1] === "deploy-policy") return (await import("./deploy-policy-draft")).runPolicyDraft(root,argv.slice(2),io);
-  if (argv[0] === "roam" && argv[1] === "deploy-job") return (await import("./deploy-job")).runDeployJobEntry(argv.slice(2), io, options?.stdin);
   if (argv[0] === "roam" && argv[1] === "deploy") {
-    const {installedOwner}=await import('./deploy-hub-install');
-    return (await import('./deploy-cli')).runDeploy(root,argv.slice(2),io,installedOwner(root));
-  }
-  if (argv[0] === "roam" && argv[1] === "preflight") return (await import("./preflight")).runPreflight(argv.slice(2), io);
-  if (argv[0] === "roam" && argv[1] === "maintenance") return (await import("./maintenance-cli")).runMaintenance(root, argv.slice(2), io);
-  if (argv[0] === "roam" && argv[1] === "fleet") {
-    if (argv[2] !== "status") { io.err("Use spider roam fleet status --run-dir <dir>.\n"); return 2; }
-    return (await import("./fleet-cli")).runFleet(argv.slice(2), io);
-  }
-  if (argv[0] === "roam" && argv[1] === "stores" && argv[2] === "retire") {
-    const use = "Use spider roam stores retire --expect <file> --protect <file> (--out <file> | --confirm <digest>).\n";
-    const flags = new Map<string, string>();
-    for (let i = 3; i < argv.length; i += 2) {
-      if (!["--expect", "--protect", "--confirm", "--out"].includes(argv[i]) || flags.has(argv[i]) || !argv[i + 1] || argv[i + 1].startsWith("-")) { io.err(use); return 2; }
-      flags.set(argv[i], argv[i + 1]);
+    if (argv.length === 3 && ["--help", "-h", "help"].includes(argv[2])) {
+      io.out("Usage: spider roam deploy --release <tarball> [--trial]\n"); return 0;
     }
-    if (!flags.has("--expect") || !flags.has("--protect") || flags.has("--confirm") === flags.has("--out")) { io.err(use); return 2; }
-    const emptyCounts = () => ({ entries: { "absent-registration": 0, "stub-store": 0, "legacy-store": 0, "stale-binding": 0, "orphan-binding": 0 }, removed: {
-      projects: 0, session_bindings: 0, roam_store_links: 0, roam_folder_associations: 0, roam_workspace_maps: 0, roam_repo_maps: 0, roam_cursors: 0,
-    } });
-    try {
-      const { retireStores, writeRetirePlan } = await import("./store-retire");
-      const result = await retireStores({ root, expectFile: flags.get("--expect")!, protectFile: flags.get("--protect")!, confirm: flags.get("--confirm"), holders: options?.retireHolders });
-      const out = flags.get("--out") ?? null;
-      if (out) writeRetirePlan(out, result);
-      const counts = emptyCounts();
-      for (const entry of result.entries) counts.entries[entry.kind]++;
-      for (const name of Object.keys(counts.removed) as Array<keyof typeof counts.removed>) counts.removed[name] = result.plan.removed[name].length;
-      io.out(`${JSON.stringify({ digest: result.digest, out, counts, reason: null })}\n`);
-      return 0;
-    } catch (error) {
-      const detail = error instanceof Error && error.message.startsWith("stub-not-empty:") ? error.message.slice("stub-not-empty:".length) : null;
-      const message = detail !== null ? /^[A-Za-z0-9_ .-]{1,100}$/.test(detail) ? `stub-not-empty:${detail}` : "stub-not-empty" :
-        error instanceof Error && /^[a-z][a-z0-9-]{0,80}$/.test(error.message) ? error.message : "retire-unavailable";
-      io.out(`${JSON.stringify({ digest: null, out: null, counts: emptyCounts(), reason: message })}\n`);
-      io.err(`Retirement refused: ${message}${detail !== null && message === "stub-not-empty" ? ` (${JSON.stringify(detail)})` : ""}\n`);
-      return 1;
+    if (argv[2] === "--release" && argv[3] && !argv[3].startsWith("-") &&
+        (argv.length === 4 || argv.length === 5 && argv[4] === "--trial")) {
+      try {
+        const { launchMinimal } = await import("./deploy-min-owner");
+        io.out(`Submitted deploy. Log: ${launchMinimal(root, argv[3], argv.length === 5)}\n`);
+        return 0;
+      } catch (error) { io.err(`Cannot launch deploy: ${error}\n`); return 1; }
     }
+    io.err("Use spider roam deploy --release <tarball> [--trial].\n"); return 2;
   }
   if (argv[0] === "roam" && argv[1] === "setup") {
     const json = argv.at(-1) === "--json", args = argv.slice(2, json ? -1 : undefined);
@@ -301,34 +255,6 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { l
     const { version, kind, machineId, hubMachineId, coreId } = result.receipt;
     io.out(`${JSON.stringify({ version, kind, machineId, hubMachineId, coreId })}\n`);
     return 0;
-  }
-  if (argv[0] === "roam" && argv[1] === "agent" && argv[2] === "--v0" && argv[3] === "intercom") {
-    try {
-      if (argv.length !== 4) throw new Error("Invalid private intercom arguments");
-      const input: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(await readArtifactInput(V0_INTERCOM_BYTES, options?.stdin)));
-      const request = parseV0AgentRequest(input) ?? parseV0RelayAgentRequest(input);
-      if (!request) throw new Error("Invalid private intercom request");
-      const requestId = request.version === 2 ? request.request.requestId : request.requestId;
-      const plain = request.version === 2 ? request.request : request;
-      const refuseLegacy = async (): Promise<V0AgentReply> => {
-        const config = readLocalIdentity(root);
-        let code: "unauthorized" | "unreachable" | "unsupported" = "unauthorized";
-        if (config.role === "box" && plain.toMachineId === config.machineId) {
-          const { agentDir } = readV0Routes(root, config);
-          const ready = await requestLinkBroker(agentDir, { kind: "ready" });
-          // Preserve the v0 error vocabulary for old callers. No v0 lookup or delivery runs.
-          code = ready.kind === "refused" && ready.code === "unreachable" ? "unreachable" : "unsupported";
-        }
-        return { version: 1, requestId, machineId: config.machineId, kind: "refused", code };
-      };
-      const reply = options?.v0?.intercom ? await options.v0.intercom(request, root) : await refuseLegacy();
-      const parsed = parseV0AgentReply(reply, request.version === 2 && request.thread?.kind === "reply");
-      if (!parsed || parsed.requestId !== requestId) throw new Error("Invalid private intercom reply");
-      const output = `${JSON.stringify(parsed)}\n`;
-      if (Buffer.byteLength(output) > V0_INTERCOM_BYTES) throw new Error("Private intercom reply too large");
-      io.out(output);
-      return 0;
-    } catch { io.err("Invalid or unavailable private intercom request.\n"); return 2; }
   }
   if (argv[0] === "roam" && argv[1] === "agent" && argv[2] === "--v0" && argv[3] === "resident-fence") {
     try {
@@ -358,20 +284,6 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { l
       io.out(reply.toString("utf8"));
       return 0;
     } catch { io.err("Invalid or unavailable private intercom link.\n"); return 2; }
-  }
-  if (argv[0] === "roam" && argv[1] === "agent" && argv[2] === "--v0" && argv[3] === "link") {
-    try {
-      const holdMs = argv[5] === "0" ? 0 : argv[5] === String(RELAY_HOLD_MS) ? RELAY_HOLD_MS : null;
-      if (argv.length !== 6 || argv[4] !== "--hold-ms" || holdMs === null) throw new Error("Invalid private link arguments");
-      const input = await readArtifactInput(RELAY_POLL_MAX_BYTES, options?.stdin);
-      io.out((await runV0LinkOnce(root, input, holdMs, undefined, true)).toString("utf8"));
-      return 0;
-    } catch { io.err("Invalid or unavailable private relay poll.\n"); return 2; }
-  }
-  if (argv[0] === "roam" && argv[1] === "agent" && argv[2] === "--v0" && argv[3] === "relay") {
-    if (argv.length !== 4) { io.err("Invalid private relay arguments.\n"); return 2; }
-    io.err("Intercom links are managed by the running roaming hub. Upgrade both machines.\n");
-    return 1;
   }
   if (argv[0] === "roam" && argv[1] === "agent" && argv[2] === "--v0") {
     if (argv.length !== 3) { io.out(`${JSON.stringify({ ok: false, refusal: { code: "invalid-arguments", message: "Invalid private v0 request.", nextStep: "Use the private v0 agent protocol." } })}\n`); return 2; }

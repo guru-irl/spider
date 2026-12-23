@@ -7,10 +7,10 @@ import { writeWiringArtifacts } from './herdr-wiring-artifact.testutil.js';
 import { shellQuote, writeRecordedHc } from './herdr-recorded-hc.testutil.js';
 
 export function seedFeedLedger(store: Db | string, sessionId: string, ...others: string[]): {
-  readonly project: 'worktree:fixture:owner'; readonly sessionId: string; readonly home: 'native';
+  readonly project: 'worktree:fixture:owner'; readonly sessionId: string;
 } {
   const db = typeof store === 'string' ? openDbAt(store, 'worktree') : store;
-  const owner = { project: 'worktree:fixture:owner', sessionId, home: 'native' } as const;
+  const owner = { project: 'worktree:fixture:owner', sessionId } as const;
   try {
     installLedgerSchema(db);
     installLedgerReviewSchema(db);

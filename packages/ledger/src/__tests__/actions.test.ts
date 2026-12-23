@@ -9,14 +9,14 @@ import { commitPreparedAdd, prepareAdd } from "../reviewed-add";
 import { commitChange, commitReviewedAdd, readWork } from "../store";
 import type { Owner } from "../types";
 
-const owner: Owner = { project: "example", sessionId: "parent", home: "native" };
+const owner: Owner = { project: "example", sessionId: "parent" };
 const reader = { kind: "parent", owner, indexRevision: 1 } as const;
 const add = { action: "ledger", op: "add", goal: "Ship widgets", doneWhen: "Verified", next: "Inspect release" } as const;
 const verification = { kind: "check", label: "Canary", destination: "https://example.org/result" };
 const writes: LedgerWrites = {
   async reviewedAdd(db, grant, input) { return commitReviewedAdd(db, grant, input, { kind: "add" }); },
   assertCanWrite() {
-    if (owner.sessionId !== "parent" || owner.home !== "native") throw new Error("Host access denied");
+    if (owner.sessionId !== "parent") throw new Error("Host access denied");
   },
 };
 
@@ -120,7 +120,7 @@ it("replays a duplicate add with its original warning after the survivor changes
   expect(db.prepare("SELECT total_changes()").pluck().get()).toBe(changes);
   expect(modelCalls).toBe(0);
   db.exec("UPDATE roam_meta SET importing=1");
-  expect((await execute(proposal, "duplicate")).isError).toBe(true);
+  expect(await execute(proposal, "duplicate")).toEqual(duplicate);
   expect(modelCalls).toBe(0);
 });
 
@@ -237,10 +237,11 @@ it("distinguishes missing work from empty pages and preserves incomplete coverag
   expect((await replica.execute({ op: "view", id: "L1" })).details.incomplete).toBe(true);
 });
 
-it("does not call the reviewer after cancellation or loss of the authorized home", async () => {
+it("does not call the reviewer after cancellation or activation retirement", async () => {
   const controller = new AbortController();
   const seen: string[] = [];
-  const { db, execute } = fixture({ ...writes, async reviewedAdd(db, owner, input) {
+  let active = true;
+  const { db, execute } = fixture({ ...writes, assertCanWrite() { if (!active) throw Error("Ledger authority changed."); }, async reviewedAdd(db, owner, input) {
     seen.push(input.goal);
     return commitReviewedAdd(db, owner, input, { kind: "add" });
   } });
@@ -248,7 +249,7 @@ it("does not call the reviewer after cancellation or loss of the authorized home
   controller.abort();
   expect((await cancelled.execute(add, "cancelled")).isError).toBe(true);
   await execute(add, "create");
-  db.exec("UPDATE roam_meta SET importing=1");
+  active = false;
   for (const id of ["create", "new"]) expect((await execute(add, id)).isError).toBe(true);
   expect(seen).toEqual([add.goal]);
   expect(db.prepare("SELECT count(*) FROM ledger_operations").pluck().get()).toBe(1);

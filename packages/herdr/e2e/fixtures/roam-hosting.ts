@@ -289,7 +289,7 @@ else {
         worktree.prepare('INSERT INTO sessions(id,started_at,origin_machine) VALUES (?,1,?)').run(sessionId, HUB);
         worktree.prepare("INSERT INTO roam_sessions(session_id,epoch,state) VALUES (?,?,'active')").run(sessionId, epoch);
         worktree.exec('UPDATE roam_meta SET capture_enabled=1');
-        commitChange(worktree, { project: store, sessionId, home: { machineId: BOX, generation: epoch } }, {
+        commitChange(worktree, { project: store, sessionId }, {
           op: 'add', operationId: 'hosting-probe', goal: HOSTING_GOAL, doneWhen: 'Verified', next: 'Read the store',
         });
       } finally { worktree.close(); }

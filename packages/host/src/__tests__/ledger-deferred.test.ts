@@ -22,7 +22,7 @@ vi.mock("../../../subagents/src/child-registry", () => ({
   CHAIN_STEPS_QUERY: "SELECT payload FROM run_events WHERE run_id=? AND type='chain_steps' ORDER BY id DESC LIMIT 1",
 }));
 
-const owner: Owner = { project: "worktree:example:main", sessionId: "parent", home: "native" };
+const owner: Owner = { project: "worktree:example:main", sessionId: "parent" };
 const { sessionId } = owner;
 
 function fixture({ projectResults = true, otherWorker = false, notify = true } = {}) {

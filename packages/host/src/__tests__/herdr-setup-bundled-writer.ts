@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Gurupungav Narayanan
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { buildViteFixture as build } from '../../../../scripts/test-fixture-build.js';
+import { build } from 'vite';
 import { cacheFixture, testBundleOptions } from '../../../../scripts/test-bundle-fixtures.mjs';
 import { canShareFixtureSource } from '../../../../scripts/generated-fixture-source.mjs';
 

@@ -7,7 +7,7 @@ import type { Completion, Cut, HomeHistory, Origin, Pin, Plan, Release, Sha, Sto
 import { homeHistory } from "@spider/db-core/roam/upgrade-history";
 import { ledgerMoveCut } from "./relocate/ledger-gate";
 import { acknowledgeStore, describeNativeEnrollment, readSeedConflict, verifySeedHistory } from "@spider/db-core/roam/upgrade-readback";
-import { assertBoundUpgrade, assertPlannedStore, assertStartupUpgradeSafe, expectRoot, nativeSeedProject, pinLocalRoots, putRoot, readAck, readPlan, readBinding, readRelease, readRoot, readUpgrade, saveAck, saveRelease } from "@spider/db-core/roam/upgrade-state";
+import { assertMoveBinding, assertPlannedStore, assertStartupUpgradeSafe, expectRoot, nativeSeedProject, pinLocalRoots, putRoot, readAck, readPlan, readBinding, readRelease, readRoot, readUpgrade, saveAck, saveRelease } from "@spider/db-core/roam/upgrade-state";
 import type { JsonObject, MachineId, StoreKey } from "@spider/db-core/roam/types";
 import type { AgentPorts, Operation } from "./contracts";
 import type { ProofContext, ProofReply, ProofStep } from "./ledger-upgrade-contracts";
@@ -408,7 +408,7 @@ export function releaseNativeHolder(globalDb: Db, db: Db, key: StoreKey, root: s
       const receipts = receiptsFor(globalDb, holders, root, value.result, ack.generation);
       const release = { root, result: value.result, receipts, generation: ack.generation, tip: value.history };
       saveRelease(globalDb, key, release);
-      assertBoundUpgrade(globalDb, db, root);
+      assertMoveBinding(globalDb, db, root);
       return release;
     }).immediate();
     saveRelease(db, key, decision);

@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
-import { existsSync, readFileSync } from 'node:fs';
-import { spawnSync } from 'node:child_process';
-import { resolve } from 'node:path';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { execFile, spawnSync } from 'node:child_process';
+import { join, resolve } from 'node:path';
+import { createSnapshots } from '../feed/reader.js';
+import { buildFeedReaderArtifact } from './feed-reader-artifact.js';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import * as children from '../../assets/agents/children.js';
 import * as quickExit from '../../assets/agents/quick-exit.js';
@@ -11,18 +13,21 @@ import * as feed from '../../assets/shared/feed.js';
 import { describeOpenFailure } from '../../assets/shared/open-failure.js';
 import * as navigation from '../../assets/shared/navigation.js';
 import { projectPanePresentations } from '../../assets/shared/presentations.js';
-import { applyModPatches } from '../look/patches.js';
 import * as paneServiceState from '../../assets/shared/pane-service-state.js';
 import * as moves from '../../assets/agents/move.js';
 // @ts-expect-error Herdr loads this asset directly; it has no TypeScript declaration.
 import { createMoveDisplays, movePopupBounds, selectMoveRows } from '../../assets/shared/move-progress.js';
-import { replaySpacesBRecipe } from './spaces-b-fixture.js';
 import * as grouping from '../../assets/agents/grouping.js';
 import * as connections from '../../assets/agents/connections.js';
 import * as consoleGroups from '../../assets/agents/console-groups.js';
-import { HerdrLabelContract, type CoreId } from '../contracts.js';
+import { HerdrLabelContract, type CoreId, type HcClient } from '../contracts.js';
+import { createPaneService } from '../panes/service.js';
+import { parseMachineChoice, parsePaneInventoryPage } from '../panes/codec.js';
+import type { PlacementState } from '../panes/types.js';
 import { modApi } from './strict-mod-api.mjs';
-import { loadSpacesAFiles, replaySpacesARecipe, loadPublishedSpacesARecipe, type SpacesAPatch, type SpacesAVersion } from './spaces-a-fixture.js';
+import { italicName } from '../../assets/shared/italic.js';
+import * as sound from '../../assets/mods/spider-panel/sound.js';
+type SpacesAVersion = '0.1.21';
 
 interface Node {
   id?: string; svg?: string; children: unknown[]; calls: [string, unknown[]][];
@@ -86,15 +91,7 @@ function agent(address: string, pane: string, pinned = false) {
 function terminal(address: string, labels: Record<string, string> = {}) {
   return { address, parent: null, state: 'live', status: 'idle', labels };
 }
-const patchedSources = new Map<SpacesAVersion, string>();
-function patched(version: SpacesAVersion): string {
-  const cached = patchedSources.get(version);
-  if (cached) return cached;
-  const recipe = loadPublishedSpacesARecipe(version);
-  const source = replaySpacesARecipe(version, loadSpacesAFiles(version), recipe.aFragments, recipe).agents['main.js'];
-  patchedSources.set(version, source);
-  return source;
-}
+const finishedAgent = () => readFileSync(resolve('packages/herdr/assets/mods/spider-agents/main.js'), 'utf8');
 function loadView(source: string, ports: Record<string, unknown>): any {
   const code = source.replace(/^(?:\/\* spider-look:[a-z0-9-]+ \*\/)*import .*;\s*$/gm, '')
     .replace('export default class ', 'class ').replaceAll('export function ', 'function ');
@@ -137,13 +134,13 @@ function fixture(version: SpacesAVersion, options: { presented?: boolean; checki
   if (options.clipboard === false) delete cx.write_to_clipboard;
   const props = { modId: 'spider-agents', localMachineName: 'desk-fixture', labelContract: HerdrLabelContract, retention: { completedHours: 24, completedRows: 50 }, machines: [{ name: 'box-5.invalid' }], nodePath: 'node', cliPath: 'cli', paneServiceConfigured: options.paneServiceConfigured, feedRoot: options.feedRoot ? '/fixture/feeds' : undefined, sortMenu: options.sortMenu ?? false };
   const host = {
-    ...children, ...quickExit, ...look, ...feed, ...grouping, ...connections, ...consoleGroups, ...navigation, ...paneServiceState, ...moves, describeOpenFailure,
+    ...children, ...quickExit, ...look, ...feed, ...sound, createMoveDisplays, movePopupBounds, selectMoveRows, italicName, SpiderItalicTextView: { html: (id: string, value: string) => element(undefined, textViewMethods).id(id).child(value.replace(/<\/?i>/g, '')) }, spiderPostToast: () => {}, spiderPlaySound: () => {}, ...grouping, ...connections, ...consoleGroups, ...navigation, ...paneServiceState, ...moves, describeOpenFailure,
     createFeedReader: () => ({ read: async () => ({ feeds: [], errors: [] }), close: async () => { readerClosed++; } }),
-    View: class {}, div: () => element(), h_flex: () => element(), v_flex: () => element(), image: () => element(), svg: (path: string) => element(path),
+    globalThis: { window: { sessionStorage: storage } }, View: class {}, div: () => element(), h_flex: () => element(), v_flex: () => element(), image: () => element(), svg: (path: string) => element(path),
     Scrollbar: { vertical: () => element() }, gpuiBase: {}, TextView: { html: (id: string, value: string) => element(undefined, textViewMethods).id(id).child(value) },
     initMoveMenu() {}, renderMoveMenu: () => element(),
     projectNavigation: (snapshot: any) => { snapshots.push(snapshot); return [...targets]; },
-    herdr: { ...(version === '0.1.13' && !options.checking ? {} : { checking: () => options.checking ?? false }), notify: (notice: unknown) => notices.push(notice) },
+    herdr: { ...({ checking: () => options.checking ?? false }), notify: (notice: unknown) => notices.push(notice) },
     checking: () => options.checking ?? false,
     agents: () => nativeAgents, terminals: () => nativeTerminals, panes: () => [], machines: () => layouts, spaces: () => spaces,
     focused: () => {
@@ -170,7 +167,7 @@ function fixture(version: SpacesAVersion, options: { presented?: boolean; checki
       return promise;
     }, readTextFile: async () => null, ...options.ports,
   };
-  const source = options.presented ? replaySpacesBRecipe(version, loadSpacesAFiles(version), JSON.parse(readFileSync(new URL('../../assets/look/cross-machine-patches.json', import.meta.url), 'utf8')).versions[version]).agents['main.js'] : patched(version);
+  const source = finishedAgent();
   const Agents = loadView(source, host);
   const view = new Agents();
   view.init({}, cx);
@@ -207,7 +204,7 @@ function fixture(version: SpacesAVersion, options: { presented?: boolean; checki
   };
 }
 
-for (const version of ['0.1.13', '0.1.16', '0.1.18'] as const) {
+for (const version of ['0.1.21'] as const) {
   for (const presented of [false, true]) {
     it(`${version} ${presented ? 'B' : 'A'}: moves a newly connected machine up on the next render`, async ({ onTestFinished }) => {
       const test = fixture(version, { presented });
@@ -281,7 +278,7 @@ for (const version of ['0.1.13', '0.1.16', '0.1.18'] as const) {
 }
 
 it('keeps machine order during a failed list read and updates it on recovery', async ({ onTestFinished }) => {
-  const test = fixture('0.1.18', { presented: true });
+  const test = fixture('0.1.21', { presented: true });
   onTestFinished(() => test.view.close());
   const frame = () => {
     const root = test.view.render(test.cx);
@@ -309,7 +306,7 @@ it('keeps machine order during a failed list read and updates it on recovery', a
 });
 
 it('0.1.16: keeps a viewed Done agent in priority order until it is left', () => {
-  const test = fixture('0.1.16', { presented: true });
+  const test = fixture('0.1.21', { presented: true });
   test.state.set('agents.sort', 'priority');
   const viewed = test.nativeAgents[1]!;
   const working = agent('other', 'p5');
@@ -331,7 +328,7 @@ it('0.1.16: keeps a viewed Done agent in priority order until it is left', () =>
 });
 
 it('0.1.16: focuses the native local pane when no pane snapshot is available', async () => {
-  const test = fixture('0.1.16', { presented: true });
+  const test = fixture('0.1.21', { presented: true });
   await test.ready();
   const row = byId(test.view.render(test.cx), 'ag-local');
   expect(row?.events.on_click).toBeDefined();
@@ -347,7 +344,7 @@ it.each([[true, true, false], [true, false, false], [false, true, false], [false
     const next = replaced ? { ...old, address: 'box-1.invalid/t2', pane: 'box-1.invalid/p2' } : agent('local', 'p2');
     const pane = (value: typeof old) => ({ pane: value.pane, terminal: value.address, tab: value.tab, cwd: '/fixture' });
     const placements = [pane(old)];
-    const h = fixture('0.1.18', { presented: true, ports: { projectNavigation: navigation.projectNavigation, panes: () => placements } });
+    const h = fixture('0.1.21', { presented: true, ports: { projectNavigation: navigation.projectNavigation, panes: () => placements } });
     onTestFinished(() => h.view.close());
     const labels = { 'spider.session': 'writer', 'spider.kind': 'session' };
     h.spaces.push({ ...h.spaces[0], id: old.space, machine: 'box-1.invalid', tabs: [{ ...h.spaces[0].tabs[0], id: old.tab }] } as any);
@@ -376,7 +373,7 @@ it.each([false, true].flatMap(snapshot => [
   'sidebar resolves a $change pane (snapshot: $snapshot)', async ({ snapshot: hasSnapshot, change }) => {
     const old = { ...agent('box-1.invalid/t1', 'box-1.invalid/p1'), space: 'box-1.invalid/s1', tab: 'box-1.invalid/tab' };
     const placements = [{ pane: old.pane, terminal: old.address, tab: old.tab, cwd: '/fixture' }];
-    const h = fixture('0.1.18', { presented: true, ports: { projectNavigation: navigation.projectNavigation, panes: () => placements } });
+    const h = fixture('0.1.21', { presented: true, ports: { projectNavigation: navigation.projectNavigation, panes: () => placements } });
     onTestFinished(() => h.view.close());
     const labels = { 'spider.session': 'writer', 'spider.kind': 'session' };
     h.spaces.push({ ...h.spaces[0], id: old.space, machine: 'box-1.invalid', tabs: [{ ...h.spaces[0].tabs[0], id: old.tab }] } as any);
@@ -416,7 +413,7 @@ it.each([false, true].flatMap(snapshot => [
   });
 
 it.each([false, true])('hides a kept shell with a stale agent label (presented: %s)', async presented => {
-  const h = fixture('0.1.18', { presented, ports: { projectNavigation: navigation.projectNavigation } });
+  const h = fixture('0.1.21', { presented, ports: { projectNavigation: navigation.projectNavigation } });
   onTestFinished(() => h.view.close());
   const labels = { 'spider.session': 'writer', 'spider.kind': 'session' };
   const shell = { ...agent('old-shell', 'p5'), program: { key: 'shell', name: 'bash', shell: true } };
@@ -441,7 +438,7 @@ it.each([false, true])('hides a kept shell with a stale agent label (presented: 
 });
 
 it('groups the old pane under its home without changing local focus or Reconnect', async ({ onTestFinished }) => {
-  const h = fixture('0.1.18', { presented: true, ports: { projectNavigation: navigation.projectNavigation } });
+  const h = fixture('0.1.21', { presented: true, ports: { projectNavigation: navigation.projectNavigation } });
   onTestFinished(() => h.view.close());
   await h.ready();
   const closed = feed.parseFeed(JSON.stringify({ ...emptyRunName, lifecycle: 'closed', closeReason: 'quit', ipc: null,
@@ -478,7 +475,7 @@ it('publishes the grouped leftover homes on a feed tick and clears them on close
   const now = 100_000;
   const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
   onTestFinished(() => { clock.mockRestore(); });
-  const h = fixture('0.1.18', { presented: true, feedRoot: true, ports: {
+  const h = fixture('0.1.21', { presented: true, feedRoot: true, ports: {
     projectNavigation: navigation.projectNavigation,
     createMoveDisplays, movePopupBounds, selectMoveRows,
     globalThis: { window: {} }, window: () => ({ active: true, platform: 'macos', visible: false }),
@@ -526,7 +523,7 @@ it('publishes the grouped leftover homes on a feed tick and clears them on close
 });
 
 it('0.1.16: falls back to native remote rows only until a pane snapshot is available', async () => {
-  const test = fixture('0.1.16', { presented: true, ports: { projectNavigation: navigation.projectNavigation } });
+  const test = fixture('0.1.21', { presented: true, ports: { projectNavigation: navigation.projectNavigation } });
   await test.ready();
   let root = test.view.render(test.cx);
   const remote = byId(root, 'ag-box-1.invalid/unpinned');
@@ -552,13 +549,11 @@ it('0.1.16: falls back to native remote rows only until a pane snapshot is avail
 });
 
 it('0.1.16: configured Agents retain service routing across snapshot failures', async () => {
-  const patchPath = resolve('packages/herdr/assets/look/native-navigation-0.1.16.json');
-  const patches = JSON.parse(readFileSync(patchPath, 'utf8'));
-  const nav = applyModPatches({ 'navigation.js': readFileSync(resolve('packages/herdr/assets/shared/navigation.js'), 'utf8') }, patches, 'navigation')['navigation.js']
+  const nav = readFileSync(resolve('packages/herdr/assets/shared/navigation.js'), 'utf8')
     .replace(/^import .*;\s*$/gm, '').replaceAll('export function ', 'function ');
   const projectNavigation = new Function('filterTopLevelAgents', 'projectAgentChildren', 'agentDisplayName', 'FEED_DISCONNECT_MS', 'projectPanePresentations', `${nav}; return projectNavigation;`)(children.filterTopLevelAgents, children.projectAgentChildren, feed.agentDisplayName, feed.FEED_DISCONNECT_MS, projectPanePresentations);
   const clock = vi.spyOn(Date, 'now').mockReturnValue(100000);
-  const test = fixture('0.1.16', { presented: true, ports: { projectNavigation } });
+  const test = fixture('0.1.21', { presented: true, ports: { projectNavigation } });
   (test.props as any).paneServiceConfigured = true;
   test.props.feedRoot = '/fixture/feeds';
   let release!: (value: any) => void;
@@ -603,7 +598,7 @@ it('0.1.16: configured Agents retain service routing across snapshot failures', 
 const exitRoot = '/fixture/feeds';
 const exitPath = `${exitRoot}/sessions/example/session.json`;
 const microtasks = async () => { for (let i = 0; i < 16; i++) await Promise.resolve(); };
-function exitFixture(version: SpacesAVersion = '0.1.18') {
+function exitFixture(version: SpacesAVersion = '0.1.21') {
   const target = { coreId: 'local-core', terminalId: 'local', address: 'local-core/local', createdMs: 42, identityLabels: {}, alias: null as string | null, machineId: null, kind: 'session', sessionId: 'example', generation: 'gen-one', homeEpoch: 0, runId: null, consoleId: null, name: 'Quitting agent', cwd: '/fixture' };
   const ownTerminal = { ...emptyRunName.owner.terminal, coreId: 'local-core', terminalId: 'local', address: 'local' };
   const owner = { ...emptyRunName.owner, sessionId: 'example', generation: 'gen-one', terminal: ownTerminal };
@@ -630,6 +625,7 @@ function exitFixture(version: SpacesAVersion = '0.1.18') {
     get reloads() { return reloads; }, get requests() { return requests; },
     setRead(fn: typeof read) { read = fn; },
     setVisible(value: boolean) { visible = value; },
+    advance(ms: number) { clock.mockReturnValue(Date.now() + ms); },
     async initial() { await test.ready(); await microtasks(); test.flushTasks(); },
     async change(...paths: string[]) {
       await test.waitForWatches(watchNumber + 1);
@@ -646,7 +642,31 @@ function exitFixture(version: SpacesAVersion = '0.1.18') {
   };
 }
 
-it.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s: hides a closed owner before the next pane snapshot', async version => {
+it('refreshes the pane list after the clock moves back an hour', async ({ onTestFinished }) => {
+  const h = exitFixture();
+  onTestFinished(() => h.close());
+  await h.initial();
+  await h.reply([h.row], [h.binding]);
+  expect(h.test.view.spiderPaneSnapshot.rows.map((row: any) => row.sessionId)).toEqual(['example']);
+  h.advance(-3_600_000);
+  await h.reply([], []);
+  expect(h.test.view.spiderPaneSnapshot.rows).toEqual([]);
+});
+
+it('checks exits on file notifications but reads snapshots on the refresh tick', async ({ onTestFinished }) => {
+  const h = exitFixture();
+  onTestFinished(() => h.close());
+  await h.initial();
+  h.advance(5000);
+  await h.change(exitPath);
+  expect(h.pathsRead).toEqual([exitPath]);
+  expect(h.reloads).toBe(1);
+  h.test.timers.find(timer => timer.delay === 1000 && !timer.cancelled)!.callback(h.test.cx);
+  await microtasks();
+  expect(h.reloads).toBe(2);
+});
+
+it.each(['0.1.21'] as const)('%s: hides a closed owner before the next pane snapshot', async version => {
   const h = exitFixture(version);
   try {
     await h.initial();
@@ -818,7 +838,7 @@ it('replaces an in-flight model without publishing its stale row, including whil
 });
 
 it('0.1.16: opens a remote viewer natively without a snapshot and through the service with one', async () => {
-  const test = fixture('0.1.16', { presented: true, ports: { projectNavigation: navigation.projectNavigation } });
+  const test = fixture('0.1.21', { presented: true, ports: { projectNavigation: navigation.projectNavigation } });
   test.nativeTerminals.push({ ...terminal('box-1.invalid/viewer', { 'spider.kind': 'subagent-viewer', 'spider.session': 'session-one', 'spider.run': 'run-one' }), parent: 'box-1.invalid/unpinned', name: 'Viewer' });
   await test.ready();
   let root = test.view.render(test.cx);
@@ -843,7 +863,7 @@ it('0.1.16: opens a remote viewer natively without a snapshot and through the se
   await test.view.close();
 });
 
-it.each(['0.1.13', '0.1.16'] as const)('%s: an old viewer click cannot bypass pane-service staleness', async version => {
+it.each(['0.1.21'] as const)('%s: an old viewer click cannot bypass pane-service staleness', async version => {
   const h = fixture(version, { presented: true, ports: { projectNavigation: navigation.projectNavigation } });
   await h.ready();
   const address = 'box-1.invalid/unpinned';
@@ -886,7 +906,7 @@ const consoleKey = (owner: string, parent: string | null = null) => `console-gro
 const consoleId = (owner: string, parent: string | null = null) => `console-group:${encodeURIComponent(consoleKey(owner, parent))}`;
 
 it('renders square agent and child fills, and keeps the idle moon', () => {
-  const test = fixture('0.1.18');
+  const test = fixture('0.1.21');
   seedConsoles(test);
   test.nativeAgents.find(agent => agent.address === 'local')!.focused = true;
   test.nativeAgents.find(agent => agent.address === 'local')!.status = 'idle';
@@ -902,13 +922,11 @@ it('renders square agent and child fills, and keeps the idle moon', () => {
   expect(row.children.flatMap(all).some(node => node.children.includes('\uE3E3'))).toBe(true);
 });
 
-it('0.1.13: defers machine observation until the first tick while remote focus works', async () => {
-  const test = fixture('0.1.13');
-  expect(test.hcCalls).toEqual([]);
+it('keeps remote focus working while observing machines', async () => {
+  const test = fixture('0.1.21');
   test.nativeTerminals.push({ ...terminal('box-4.invalid/native-child'), parent: 'local' });
   test.nativeAgents.push(agent('box-4.invalid/native-child', 'child-pane'));
   const root = test.view.render(test.cx);
-  expect(test.hcCalls).toEqual([]);
   const remote = byId(root, 'ag-box-1.invalid/unpinned')!;
   expect(remote.events.on_click).toBeDefined();
   remote.events.on_click();
@@ -917,15 +935,14 @@ it('0.1.13: defers machine observation until the first tick while remote focus w
   expect(child.events.on_click).toBeDefined();
   child.events.on_click({}, test.cx);
   expect(test.commands).toContainEqual(['pane.focus', { terminal: 'box-4.invalid/native-child' }]);
-  expect(test.hcCalls).toEqual([]);
   const tick = test.timers.find(timer => timer.delay === 15000)!;
   expect(tick).toBeDefined();
   await tick.callback(test.cx);
-  expect(test.hcCalls).toEqual([['server', 'status', '--json'], ['machine', 'ls', '--json']]);
+  expect(test.hcCalls.slice(-2)).toEqual([['server', 'status', '--json'], ['machine', 'ls', '--json']]);
   expect(byId(test.view.render(test.cx), 'machine:box-4.invalid')).toBeDefined();
 });
 
-for (const version of ['0.1.13', '0.1.16'] as const) {
+for (const version of ['0.1.21'] as const) {
   it(`${version}: displays an accessible unreachable moon in the idle status slot`, () => {
     const test = fixture(version);
     const unreachable = test.view.status(palette, { status: 'unreachable', address: 'away' }, false);
@@ -1048,7 +1065,7 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
     let root = test.view.render(test.cx);
     const compareGroup = (parent: string | null, sibling: string, open: boolean) => {
       const group = byId(root, consoleId('local', parent))!, peer = byId(root, `sub-${sibling}`)!;
-      const chevron = `mods/workspace-chrome/chevron-${open ? 'down' : 'right'}.svg`;
+      const chevron = `mods/spider-chrome/chevron-${open ? 'down' : 'right'}.svg`;
       expect(svgColumn(group, chevron)).toEqual(svgColumn(peer, chevron));
       expect(svgColumn(group, 'mods/spider-agents/list.svg')).toEqual(svgColumn(peer, 'mods/spider-agents/bot.svg'));
     };
@@ -1082,7 +1099,7 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
     seedConsoles(test);
     await test.ready();
     const group = byId(test.view.render(test.cx), consoleId('local'))!;
-    expect(group.children.flatMap(all).some(node => node.svg === 'mods/workspace-chrome/terminal.svg')).toBe(false);
+    expect(group.children.flatMap(all).some(node => node.svg === 'mods/spider-chrome/terminal.svg')).toBe(false);
     expect(call(group, 'pl')).toEqual([92]); // Subagent padding plus two 26 px tree levels.
     expect(group.children.flatMap(all).some(node => node.svg === 'mods/spider-agents/list.svg')).toBe(true);
   });
@@ -1226,13 +1243,13 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
     let root = test.view.render(test.cx);
     const check = (open: boolean) => {
       const group = byId(root, consoleId('local'))!, sibling = byId(root, 'sub-run-local')!;
-      const icon = `mods/workspace-chrome/chevron-${open ? 'down' : 'right'}.svg`;
+      const icon = `mods/spider-chrome/chevron-${open ? 'down' : 'right'}.svg`;
       const caret = group.children.flatMap(all).find(node => node.svg === icon)!;
-      const reference = sibling.children.flatMap(all).find(node => node.svg === 'mods/workspace-chrome/chevron-down.svg')!;
+      const reference = sibling.children.flatMap(all).find(node => node.svg === 'mods/spider-chrome/chevron-down.svg')!;
       expect(caret).toBeDefined();
       expect(reference).toBeDefined();
       expect(call(caret, 'size')).toEqual([11]);
-      expect(svgColumn(group, icon).x).toEqual(svgColumn(sibling, 'mods/workspace-chrome/chevron-down.svg').x);
+      expect(svgColumn(group, icon).x).toEqual(svgColumn(sibling, 'mods/spider-chrome/chevron-down.svg').x);
       expect(call(group, 'pl')).toEqual(call(sibling, 'pl'));
       expect(call(group, 'gap')).toEqual(call(sibling, 'gap'));
       expect(group.children.flatMap(all).some(node => node.svg === 'mods/spider-agents/list.svg')).toBe(true);
@@ -1294,7 +1311,7 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
     let root = test.view.render(test.cx);
     byId(root, consoleId('local'))!.events.on_click({}, test.cx);
     root = test.view.render(test.cx);
-    expect(byId(root, consoleId('local'))!.children.flatMap(all).some(node => node.svg === 'mods/workspace-chrome/chevron-down.svg')).toBe(true);
+    expect(byId(root, consoleId('local'))!.children.flatMap(all).some(node => node.svg === 'mods/spider-chrome/chevron-down.svg')).toBe(true);
   });
 
   it(`${version}: puts the machine pill immediately after each console icon and keeps the status at the end`, async () => {
@@ -1356,7 +1373,7 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
       const parts = heading.children.flatMap(all);
       expect(call(heading, 'pl')).toEqual([40]);
       expect(call(byId(root, `group-fold-${id}`) ?? { calls: [] } as any, 'left')).toEqual([4]);
-      expect(parts.some(node => node.svg === 'mods/workspace-chrome/chevron-down.svg')).toBe(true);
+      expect(parts.some(node => node.svg === 'mods/spider-chrome/chevron-down.svg')).toBe(true);
       const stem = parts.find(node => call(node, 'top')?.[0] === 26 && call(node, 'w')?.[0] === 1);
       expect(stem && call(stem, 'left')).toEqual([23.5]);
       expect(stem && call(stem, 'bottom')).toEqual([0]);
@@ -1382,7 +1399,7 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
     for (const [kind, count, icon] of [
       ['agents', '3', 'mods/spider-tabs/spider.svg'],
       ['subagents', '1', 'mods/spider-agents/bot.svg'],
-      ['consoles', '2', 'mods/workspace-chrome/terminal.svg'],
+      ['consoles', '2', 'mods/spider-chrome/terminal.svg'],
     ]) {
       const pill = byId(root, `group-count-${kind}-sp-s1`);
       expect(pill?.children).toContain(count);
@@ -1391,7 +1408,7 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
     }
     expect(call(byId(root, 'group-count-subagents-sp-s1') ?? { calls: [] } as any, 'text_color')).toEqual([palette.blocked]);
     expect(byId(root, 'sp-s1')!.children.flatMap(all).some(node => call(node, 'bg')?.[0] === palette.blocked + '26')).toBe(true);
-    expect(byId(root, 'sp-s1')!.children.flatMap(all).some(node => node.svg === 'mods/workspace-chrome/chevron-right.svg')).toBe(true);
+    expect(byId(root, 'sp-s1')!.children.flatMap(all).some(node => node.svg === 'mods/spider-chrome/chevron-right.svg')).toBe(true);
     expect(byId(root, 'ag-local')).toBeUndefined();
   });
 
@@ -1558,13 +1575,13 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
     test.state.set('agents.sort', 'priority');
     const root = test.view.render(test.cx);
     const group = byId(root, consoleId('local'))!;
-    const caret = group.children.flatMap(all).find(node => node.svg === 'mods/workspace-chrome/chevron-right.svg')!;
+    const caret = group.children.flatMap(all).find(node => node.svg === 'mods/spider-chrome/chevron-right.svg')!;
     const icon = group.children.flatMap(all).find(node => node.svg === 'mods/spider-agents/list.svg');
     expect(call(caret, 'size')).toEqual([11]);
     expect(icon).toBeDefined();
-    expect(svgColumn(group, 'mods/workspace-chrome/chevron-right.svg').x).toEqual(svgColumn(byId(root, 'sub-run-local')!, 'mods/workspace-chrome/chevron-down.svg').x);
+    expect(svgColumn(group, 'mods/spider-chrome/chevron-right.svg').x).toEqual(svgColumn(byId(root, 'sub-run-local')!, 'mods/spider-chrome/chevron-down.svg').x);
     expect(call(group, 'pl')).toEqual([66]);
-    expect(group.children.flatMap(all).some(node => node.svg === 'mods/workspace-chrome/terminal.svg')).toBe(false);
+    expect(group.children.flatMap(all).some(node => node.svg === 'mods/spider-chrome/terminal.svg')).toBe(false);
   });
 
   it(`${version}: replays malformed agent rows as a muted diagnostic and recovers`, async () => {
@@ -1683,7 +1700,7 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
     await test.ready();
     const root = test.view.render(test.cx);
     expect(byId(root, 'ag-local')).toBeDefined();
-    expect(byId(root, 'ag-local')!.children.flatMap(all).some(node => node.svg === 'mods/workspace-chrome/terminal.svg')).toBe(true);
+    expect(byId(root, 'ag-local')!.children.flatMap(all).some(node => node.svg === 'mods/spider-chrome/terminal.svg')).toBe(true);
     expect(texts(root).join(' ')).not.toContain('Some agent rows unavailable');
   });
 
@@ -1764,8 +1781,8 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
     expect(call(byId(root, 'machine-dot-remote:box-4.invalid')!, 'bg')).toEqual([palette.ansi2]);
     expect(call(byId(root, 'machine-dot-remote:box-5.invalid')!, 'bg')).toEqual([palette.dim]);
     const localHeading = byId(root, 'machine:')!, remoteHeading = byId(root, 'machine:box-3.invalid')!;
-    expect(localHeading.children.flatMap(all).some(node => node.svg === 'mods/workspace-chrome/monitor.svg')).toBe(true);
-    expect(remoteHeading.children.flatMap(all).some(node => node.svg === 'mods/workspace-chrome/server.svg')).toBe(true);
+    expect(localHeading.children.flatMap(all).some(node => node.svg === 'mods/spider-chrome/monitor.svg')).toBe(true);
+    expect(remoteHeading.children.flatMap(all).some(node => node.svg === 'mods/spider-chrome/server.svg')).toBe(true);
     expect(call(localHeading, 'tooltip')).toEqual(['desk-fixture · connected']);
     expect(call(remoteHeading, 'tooltip')).toEqual(['box-3.invalid · needs login']);
     expect(byId(root, 'machine-reconnect-local')).toBeUndefined();
@@ -2049,20 +2066,8 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
     expect(byId(root, 'parked-machine:remote')!.children).toContain('box-1.invalid');
   });
 
-  it(`${version}: replays both complete sidebar fragments and syntax-checks the final modules`, () => {
-    const agents: SpacesAPatch[] = JSON.parse(readFileSync(`packages/herdr/assets/look/spaces-a-sidebar/agents-${version}.json`, 'utf8'));
-    const spaces: SpacesAPatch[] = JSON.parse(readFileSync(`packages/herdr/assets/look/spaces-a-sidebar/spaces-${version}.json`, 'utf8'));
-    const fragments = { agents, spaces };
-    const first = replaySpacesARecipe(version, loadSpacesAFiles(version), fragments);
-    expect(replaySpacesARecipe(version, first, fragments)).toEqual(first);
-    for (const name of ['agents', 'spaces']) {
-      const checked = spawnSync(process.execPath, ['--check', '--input-type=module'], { input: first[name]['main.js'], encoding: 'utf8' });
-      expect(checked.status, checked.stderr).toBe(0);
-    }
-  });
-
   it(`${version}: cancels the owned feed watch before re-arming and on close`, async () => {
-    const test = fixture(version, { feedRoot: true });
+    const test = fixture(version, { feedRoot: true, paneServiceConfigured: true });
     await test.waitForWatches(1);
     const rearmed = test.waitForWatches(2);
     test.watches[0].finish(['/fixture/feeds/sessions/changed']);
@@ -2087,7 +2092,7 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
       expect(byId(root, consoleId('box-1.invalid/pinned'))).toBeUndefined();
       expect(byId(root, 'sub-run-local')).toBeDefined();
       expect(byId(root, 'sub-console:box-4.invalid/console-a')).toBeUndefined();
-      expect(group.children.flatMap(all).some(node => node.svg === 'mods/workspace-chrome/chevron-right.svg')).toBe(true);
+      expect(group.children.flatMap(all).some(node => node.svg === 'mods/spider-chrome/chevron-right.svg')).toBe(true);
       expect(group.children.flatMap(all).some(node => node.svg === 'mods/spider-agents/list.svg')).toBe(true);
       expect(group.children.flatMap(all).flatMap(node => node.children)).toContain('2');
       expect(call(group, 'accessibility_label')).toEqual(['Consoles, 2, collapsed']);
@@ -2105,7 +2110,7 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
     expect(test.commands.filter(([name]) => name === 'pane.focus' || name === 'terminal.peek')).toEqual([]);
     root = test.view.render(test.cx);
     const open = byId(root, consoleId('local'))!;
-    expect(open.children.flatMap(all).some(node => node.svg === 'mods/workspace-chrome/chevron-down.svg')).toBe(true);
+    expect(open.children.flatMap(all).some(node => node.svg === 'mods/spider-chrome/chevron-down.svg')).toBe(true);
     expect(call(open, 'accessibility_label')).toEqual(['Consoles, 2, expanded']);
     expect(byId(root, 'sub-console:box-4.invalid/console-a')).toBeDefined();
     const machinePill = byId(root, 'child-machine:console:box-4.invalid/console-a')!;
@@ -2362,7 +2367,7 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
 }
 
 it('0.1.16: starts no Agents side effects while the app checks the mod', () => {
-  const test = fixture('0.1.16', { checking: true, feedRoot: true });
+  const test = fixture('0.1.21', { checking: true, feedRoot: true });
   expect(() => test.view.render(test.cx)).not.toThrow();
   expect(test.timers).toEqual([]);
   expect(test.hcCalls).toEqual([]);
@@ -2372,7 +2377,7 @@ it('0.1.16: starts no Agents side effects while the app checks the mod', () => {
   expect(test.stored.size).toBe(0);
 });
 
-for (const version of ['0.1.13', '0.1.16'] as const) {
+for (const version of ['0.1.21'] as const) {
   it(`${version}: B sidebar uses source inventory in all sorts without box layout focus`, async () => {
     const h = fixture(version, { presented: true, ports: { projectNavigation: navigation.projectNavigation } }); await h.ready();
     const target = { coreId: 'core-1', terminalId: 'unlisted', address: 'core-1/unlisted', createdMs: 42, identityLabels: {}, alias: 'box-1.invalid', machineId: 'machine-1', kind: 'session', sessionId: 'source-session', generation: 'source-gen', homeEpoch: 1, runId: null, consoleId: null, name: 'Source writer', cwd: '/project' };
@@ -2410,7 +2415,7 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
     expect(h.execCalls.some(args => JSON.parse((args[1] as string[]).at(-1)!).op === 'open-existing')).toBe(true);
     expect(h.commands.filter(([name, args]) => ['pane.focus', 'terminal.keep', 'terminal.peek'].includes(name) && String(args?.terminal ?? args?.pane).includes('/'))).toEqual([]);
     h.spaces[0].tabs.push({ id: 'tab-two', name: 'Two', active: false, named: true, status: null });
-    const source = replaySpacesBRecipe(version, loadSpacesAFiles(version), JSON.parse(readFileSync(new URL('../../assets/look/cross-machine-patches.json', import.meta.url), 'utf8')).versions[version]).tabs['main.js'];
+    const source = readFileSync(resolve('packages/herdr/assets/mods/spider-tabs/main.js'), 'utf8');
     const pending: unknown[] = [];
     const ports = { ...h.host, presentationHost: h.host, TAB_BAR_HEIGHT: 36, ScrollHandle: { new: () => ({ scroll_to_item() {} }) }, settings: () => ({ zoom: 1 }) };
     if (!/import\s*\{[^}]*\bprops\b[^}]*\}\s*from\s*['"]herdr['"]/.test(source)) delete (ports as any).props;
@@ -2430,7 +2435,7 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
 
 
 // Sidebar machine pills and names: every release, including the one in use (0.1.18).
-for (const version of ['0.1.13', '0.1.16', '0.1.18'] as const) {
+for (const version of ['0.1.21'] as const) {
   it(`${version}: names each space heading's machine in a square pill, but not machine headings`, async () => {
     const test = fixture(version);
     await test.ready();
@@ -2501,18 +2506,18 @@ it(`0.1.18 with Spaces B: leaves an agent's machine to its space heading's pill 
     const row = byId(test.view.render(test.cx), id);
     return row ? row.children.flatMap(all).flatMap(node => node.children).filter(value => value === 'box-1.invalid').length : -1;
   };
-  const remote = fixture('0.1.18', { presented: true });
+  const remote = fixture('0.1.21', { presented: true });
   Object.assign(remote.nativeAgents[0], { space: 'remote-space', space_name: 'Remote' });
   remote.spaces.push({ id: 'remote-space', index: 2, name: 'Remote', machine: 'box-1.invalid', active: false, tabs: [] } as any);
   await remote.ready();
   expect(machineText(remote, 'grouped', 'ag-box-1.invalid/unpinned')).toBe(0);
   expect(machineText(remote, 'priority', 'ag-box-1.invalid/unpinned')).toBe(1);
-  const elsewhere = fixture('0.1.18', { presented: true });
+  const elsewhere = fixture('0.1.21', { presented: true });
   await elsewhere.ready();
   expect(machineText(elsewhere, 'grouped', 'ag-box-1.invalid/unpinned')).toBe(1);
 });
 
-it.each(['0.1.13', '0.1.16'] as const)('%s: B Move menu reloads authority and opens an Unplaced agent through labels without a waiting tab', async version => {
+it.each(['0.1.21'] as const)('%s: B Move menu reloads authority and opens an Unplaced agent through labels without a waiting tab', async version => {
   const h = fixture(version, { presented: true, feedRoot: true, ports: { projectNavigation: navigation.projectNavigation } }); await h.ready();
   const target = { coreId: 'core-1', terminalId: 'source', address: 'core-1/source', createdMs: 42, identityLabels: {}, alias: 'box-1.invalid', machineId: 'machine-1', kind: 'session', sessionId: 'source-session', generation: 'source-gen', homeEpoch: 1, runId: null, consoleId: null, name: 'Source writer', cwd: '/project' };
   const current = { id: 'pres-menu', revision: 9, mode: 'proxy', role: 'agent', target, proxy: 'menu-proxy', slot: { space: 's1', tab: 'tab', pane: 'old-pane' }, visibility: 'visible', launch: 'acknowledged', closeOperationId: null, conversion: null };
@@ -2534,7 +2539,7 @@ it.each(['0.1.13', '0.1.16'] as const)('%s: B Move menu reloads authority and op
   const menu = readFileSync(new URL('../../assets/agents/move-menu.js', import.meta.url), 'utf8').replace(/^import .*;\s*$/gm, '').replaceAll('export function ', 'function ');
   const api = new Function('ports', `const { ${Object.keys(ports).filter(key => !['initMoveMenu', 'renderMoveMenu'].includes(key)).join(',')} } = ports; ${menu}; return { initMoveMenu, renderMoveMenu };`)(ports);
   Object.assign(ports, api);
-  const source = replaySpacesBRecipe(version, loadSpacesAFiles(version), JSON.parse(readFileSync(new URL('../../assets/look/cross-machine-patches.json', import.meta.url), 'utf8')).versions[version]).agents['main.js'];
+  const source = finishedAgent();
   const Agents = loadView(source, ports), view = new Agents();
   const cx = { ...h.cx, focus_handle: () => ({ focus() {} }), spawn: (fn: (cx: any) => unknown) => pending.push(fn(cx)) };
   view.init({}, cx); await Promise.all(pending.splice(0));
@@ -2553,7 +2558,7 @@ it.each(['0.1.13', '0.1.16'] as const)('%s: B Move menu reloads authority and op
   await view.close(); await h.view.close();
 });
 
-it.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s: B pane service keeps refreshing when a feed read hangs and recovers via a fresh real feed reader', async version => {
+it.each(['0.1.21'] as const)('%s: B pane service keeps refreshing when a feed read hangs and recovers via a fresh real feed reader', async version => {
   const clock = vi.spyOn(Date, 'now').mockReturnValue(100000);
   const address = 'core-1/remote-agent';
   const target = { coreId: 'core-1', terminalId: 'remote-agent', address, createdMs: 42, identityLabels: {}, alias: 'box-1.invalid', machineId: 'machine-1', kind: 'session', sessionId: 'remote-session', generation: 'remote-gen', homeEpoch: 1, runId: null, consoleId: null, name: 'Remote worker', cwd: '/home/fixture' };
@@ -2584,7 +2589,7 @@ it.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s: B pane service keeps refre
     createMoveDisplays: () => ({ tick() {}, observe() {}, hasLive: () => false, value: () => null, close() {} }),
   } });
   const settle = async () => {
-    for (let i = 0; i < 64 && h.view.spiderLoading; i++) await Promise.resolve();
+    await h.view.spiderFeedLoad;
     await microtasks();
     h.flushTasks();
   };
@@ -2596,34 +2601,32 @@ it.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s: B pane service keeps refre
     // but the initial pane snapshot succeeded.
     expect(launchCalls).toBe(1);
     expect(paneCalls).toBe(1);
-    expect(h.view.spiderLoading).toBe(true);
+    expect(h.view.spiderFeedLoad).toBeInstanceOf(Promise);
     let root = h.view.render(h.cx);
     expect(byId(root, `ag-${address}`)?.events.on_click).toBeDefined();
 
-    const tickDelay = version === '0.1.18' ? 1000 : feed.FEED_REFRESH_MS;
+    const tickDelay = version === '0.1.21' ? 1000 : feed.FEED_REFRESH_MS;
     const feedTick = h.timers.find(timer => !timer.cancelled && timer.delay === tickDelay)!;
     expect(feedTick).toBeDefined();
 
-    // At +6s (while launch #1 is still within the stall window), pane service refreshes independently,
-    // and forcing spiderReloadAt = null (as peek() does) must NOT start a concurrent feed read.
+    // Deliver a pane tick before the delayed reader deadline. Pane refresh
+    // must not wait for the pending session feed.
     clock.mockReturnValue(106000);
     feedTick.callback(h.cx);
     await microtasks();
     h.flushTasks();
     expect(paneCalls).toBe(2);
     expect(launchCalls).toBe(1);
-    h.view.spiderReloadAt = null;
-    await h.view.reloadSpiderFeeds();
+    const joined = h.view.reloadSpiderFeeds();
     expect(launchCalls).toBe(1);
 
-    // At +35s (past FEED_DISCONNECT_MS), the stalled reader is retired and a fresh real reader connects.
-    clock.mockReturnValue(135000);
-    feedTick.callback(h.cx);
-    await settle();
-    expect(paneCalls).toBe(3);
+    const deadline = h.timers.find(timer => !timer.cancelled && timer.delay > 1000 && timer.delay < feed.FEED_REFRESH_MS)!;
+    deadline.callback(h.cx);
+    await joined; await settle();
+    expect(paneCalls).toBe(2);
     expect(launchCalls).toBe(2);
     expect(snapshotFetchCalls).toBe(1);
-    expect(h.view.spiderLoading).toBe(false);
+    expect(h.view.spiderFeedLoad).toBeNull();
     expect(h.view.spiderFeedError).toBeNull();
     root = h.view.render(h.cx);
     expect(byId(root, `ag-${address}`)?.events.on_click).toBeDefined();
@@ -2641,6 +2644,201 @@ it.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s: B pane service keeps refre
   }
 });
 
+it('Agents view reads ten old feeds alongside seven complete live feeds without errors', async ({ onTestFinished }) => {
+  const root = mkdtempSync(resolve('.spider/scratch/agent-mixed-feeds-'));
+  onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+  const now = Date.now(), current: unknown[] = [];
+  for (let i = 0; i < 17; i++) {
+    const id = `${i < 10 ? 'old' : 'live'}-${i}`;
+    const row = { ...emptyRunName, sessionId: id, updatedAt: i < 10 ? now - 12 * 86400000 : now,
+      owner: { ...emptyRunName.owner, sessionId: id, name: id, terminal: { ...emptyRunName.owner.terminal, terminalId: id, address: id } },
+      runs: { ...emptyRunName.runs, rows: emptyRunName.runs.rows.map(run => ({ ...run, ownerSessionId: id })) } };
+    const { ledger: _ledger, ...legacy } = row;
+    if (i >= 10) current.push(row);
+    const dir = join(root, 'sessions', id); mkdirSync(dir, { recursive: true, mode: 0o700 });
+    writeFileSync(join(dir, 'session.json'), JSON.stringify(i < 10 ? { ...legacy, version: 1, todos: { rows: [], total: 0, truncated: false } } : row), { mode: 0o600 });
+  }
+  const snapshot = await createSnapshots(root)({});
+  const h = fixture('0.1.21', { feedRoot: true, ports: {
+    createFeedReader: feed.createFeedReader,
+    exec: async () => ({ code: 0, stdout: JSON.stringify({ version: 1, port: 32000, pid: 1, token: 'a'.repeat(64) }), stderr: '' }),
+    fetch: async () => ({ ok: true, json: async () => structuredClone(snapshot) }),
+  } });
+  onTestFinished(() => h.view.close());
+  h.nativeAgents.splice(0, h.nativeAgents.length, ...Array.from({ length: 7 }, (_, i) => agent(`live-${i + 10}`, `pane-${i}`)));
+  h.nativeTerminals.splice(0, h.nativeTerminals.length, ...Array.from({ length: 7 }, (_, i) => terminal(`live-${i + 10}`)));
+  await h.ready();
+  await h.view.spiderFeedLoad;
+  expect(h.view.spiderFeedError).toBeNull();
+  expect(h.view.spiderFeeds).toHaveLength(17);
+  for (const original of current as any[]) expect(h.view.spiderFeeds.find((row: any) => row.sessionId === original.sessionId)).toEqual(original);
+  const tree = h.view.render(h.cx);
+  for (let i = 10; i < 17; i++) expect(byId(tree, `ag-live-${i}`)).toBeDefined();
+});
+
+it.each(['replacement', 'disk error', 'wire error', 'window show', 'watch error', 'hung snapshot'] as const)('shows newer runs with a private reader after %s', async fault => {
+  const artifact = await buildFeedReaderArtifact();
+  const scratch = resolve('.spider/scratch'); mkdirSync(scratch, { recursive: true });
+  const root = mkdtempSync(join(scratch, 'agents-reader-'));
+  const start = 1_000_000, now = vi.spyOn(Date, 'now').mockReturnValue(start);
+  const leases: { port: number; pid: number; token: string }[] = [];
+  const readerPath = join(root, 'feed-reader.mjs'), cliPath = join(root, 'cli.mjs');
+  const launch = (program = process.execPath, args = [readerPath, '--root', root]) => new Promise<{ code: number; stdout: string; stderr: string }>((finish, reject) => {
+    execFile(program, args, { env: { ...process.env, TMPDIR: root } }, (error, stdout, stderr) => {
+      if (error) { reject(new Error('Private reader launch failed', { cause: error })); return; }
+      leases.push(JSON.parse(stdout)); finish({ code: 0, stdout, stderr });
+    });
+  });
+  const release = ({ port, token }: typeof leases[number]) => fetch(`http://127.0.0.1:${port}/close`, {
+    method: 'POST', headers: { authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(2000),
+  }).then(response => response.json());
+  let teardown: (() => Promise<void>) | undefined;
+  let paneService: ReturnType<typeof createPaneService> | undefined;
+  onTestFinished(async () => {
+    try { await teardown?.(); await paneService?.stop(); await Promise.allSettled(leases.map(release)); }
+    finally { now.mockRestore(); rmSync(root, { recursive: true, force: true }); }
+  });
+  writeFileSync(readerPath, artifact);
+  const publish = (id: string, address: string, name: string | null, revision: number) => {
+    const dir = join(root, 'sessions', id); mkdirSync(dir, { recursive: true });
+    const template = structuredClone(emptyRunName);
+    const updated = { ...template, sessionId: id, revision, updatedAt: Date.now(),
+      owner: { ...template.owner, sessionId: id, terminal: { ...template.owner.terminal, coreId: 'local-core', terminalId: address, address } },
+      runs: { ...template.runs, rows: [{ ...template.runs.rows[0], id: `${id}-run`, ownerSessionId: id, name }] } };
+    writeFileSync(join(dir, '.next'), name === null ? '{invalid' : JSON.stringify(updated), { mode: 0o600 });
+    renameSync(join(dir, '.next'), join(dir, 'session.json'));
+  };
+  publish('left', 'local', 'Initial run', 1);
+  publish('right', 'second', 'Other run', 1);
+  if (fault === 'replacement' || fault === 'watch error') {
+    const state: PlacementState = { version: 2, revision: 0, slots: [], attempts: [], presentations: [], choices: [], launches: [] };
+    paneService = createPaneService({
+      root: join(root, 'panes'), store: { read: async () => state, update: async () => { throw new Error('Unexpected placement write'); } },
+      hc: { identity: async () => ({ coreId: 'local-core', socket: '/fixture/core.sock', sessionNamespace: 'fixture' }) } as HcClient,
+      app: null, clock: Date.now, coreAvailable: async () => true,
+      machines: async () => [parseMachineChoice({ key: 'local-core', alias: null, label: 'Desk', coreId: 'local-core', machineId: null, state: 'connected' })],
+      inventory: async () => {
+        // Observe the same files the endpoint reads, independently of the HTTP reader.
+        const rows = ['left', 'right'].map(id => {
+          const source = feed.parseFeed(readFileSync(join(root, 'sessions', id, 'session.json'), 'utf8'))!;
+          const { terminal, sessionId, generation } = source.owner;
+          return { sessionId, generation, owner: source.owner, name: source.owner.name, status: source.status.effective, updatedAt: source.updatedAt,
+            target: { coreId: terminal.coreId, terminalId: terminal.terminalId, address: `${terminal.coreId}/${terminal.terminalId}`, createdMs: 1,
+              identityLabels: {}, alias: null, machineId: null, kind: 'session', sessionId, generation, homeEpoch: null, runId: null, consoleId: null, name: null, cwd: source.owner.cwd },
+            machineKey: 'local-core', unavailableReason: null, consoles: [], children: source.runs.rows.map(run => ({ runId: run.id, name: run.name, status: run.status })) };
+        });
+        return parsePaneInventoryPage({ version: 1, rows, next: null, complete: true });
+      },
+      validateTarget: async target => target, closeSession: async () => 'ended', targetFacts: async () => ({}), renewLeases: async () => {},
+      appCapabilities: async () => ({ backgroundTabCreation: false, explicitTargetSwap: false, noFocusConversion: false, commandDigest: 'a'.repeat(64) }),
+      subscribe: () => () => {}, schedule: () => () => {}, dispatch: async () => { throw new Error('Unexpected pane action'); },
+    });
+    await paneService.reconcile();
+  }
+  let paneReads = 0;
+  const paneSnapshot = () => paneService?.request({ version: 1, op: 'snapshot', operationId: `reader-test-${++paneReads}` });
+  let visible = true, incompatible = false, watchWorks = true, wakeWatch: ((paths: string[]) => void) | undefined;
+  let pendingRead: Promise<unknown> | undefined;
+  let holdNextReply = false, replyHeld!: () => void, releaseReply!: () => void;
+  const reachedReply = new Promise<void>(resolve => { replyHeld = resolve; });
+  const heldReply = new Promise<void>(resolve => { releaseReply = resolve; });
+  onTestFinished(releaseReply);
+  const mount = () => fixture('0.1.21', { feedRoot: true, scheduledModel: true, ports: {
+    props: () => ({ feedRoot: root, nodePath: process.execPath, cliPath, labelContract: HerdrLabelContract, paneServiceConfigured: Boolean(paneService) }),
+    window: () => ({ visible, platform: 'macos' }),
+    exec: launch,
+    requestPaneService: paneSnapshot,
+    projectNavigation: navigation.projectNavigation,
+    createFeedReader: (...args: Parameters<typeof feed.createFeedReader>) => {
+      const reader = feed.createFeedReader(...args);
+      return { ...reader, read: () => (pendingRead = reader.read()) };
+    },
+    fetch: async (url: string, init: RequestInit) => {
+      const response = await fetch(url, { ...init, signal: AbortSignal.timeout(2000) });
+      if (!url.endsWith('/snapshot')) return response;
+      if (holdNextReply) {
+        holdNextReply = false;
+        await response.json(); replyHeld();
+        await heldReply;
+        return { ok: true, json: async () => ({ version: 1, entries: [], changes: [], errors: [] }) };
+      }
+      if (!incompatible) return response;
+      return { ok: response.ok, json: async () => {
+        const snapshot = await response.json();
+        // A mixed-version daemon can emit a feed that this mod's decoder rejects.
+        for (const change of snapshot.changes) if (change.source === 'right') change.feed.status.effective = 'future-status';
+        return snapshot;
+      } };
+    },
+    watchFolder: () => {
+      if (!watchWorks) throw new Error('Watch unavailable');
+      const pending = new Promise<string[]>(resolve => { wakeWatch = resolve; });
+      return Object.assign(pending, { cancel() {} });
+    },
+  } });
+  const open = () => {
+    const view = mount();
+    teardown = () => view.view.close();
+    view.nativeAgents.splice(0, view.nativeAgents.length, agent('local', 'p1'), agent('second', 'p2'));
+    view.nativeTerminals.splice(0, view.nativeTerminals.length, terminal('local', { 'spider.session': 'left' }), terminal('second', { 'spider.session': 'right' }));
+    return view;
+  };
+  const h = open();
+  const settle = async () => { await pendingRead?.catch(() => {}); await microtasks(); h.flushTasks(); };
+  const tick = (ms: number) => {
+    now.mockReturnValue(start + ms);
+    h.timers.find(timer => timer.delay === 1000 && !timer.cancelled)!.callback(h.cx);
+  };
+  const advance = async (ms: number) => { tick(ms); await settle(); };
+  await h.ready(); await settle();
+  expect(texts(h.view.render(h.cx))).toEqual(expect.arrayContaining(['Initial run', 'Other run']));
+
+  if (fault === 'window show') { visible = false; await advance(25_000); }
+  if (fault === 'replacement' || fault === 'window show') {
+    const original = leases[0];
+    expect(await release(original)).toEqual({ ok: true });
+    await launch();
+    expect(leases.at(-1)?.pid).not.toBe(original.pid);
+  }
+  const changedAt = fault === 'window show' ? 30_000 : 5000;
+  now.mockReturnValue(start + changedAt);
+  publish('left', 'local', 'Current run', 2);
+  publish('right', 'second', fault === 'disk error' ? null : 'New sibling', 2);
+  incompatible = fault === 'wire error';
+  if (fault === 'watch error') { watchWorks = false; wakeWatch?.([]); await microtasks(); }
+  if (fault === 'hung snapshot') {
+    holdNextReply = true;
+    tick(changedAt);
+    await reachedReply;
+    const deadline = h.timers.find(timer => !timer.cancelled && timer.delay > 1000 && timer.delay < feed.FEED_REFRESH_MS)!;
+    now.mockReturnValue(start + changedAt + deadline.delay);
+    deadline.callback(h.cx);
+    await settle();
+    releaseReply(); await microtasks();
+  } else await advance(changedAt);
+  // The host can report the window shown after its last refresh tick.
+  visible = true;
+  expect(texts(h.view.render(h.cx))).toContain('Current run');
+  expect(texts(h.view.render(h.cx))).not.toContain('Initial run');
+  if (fault === 'replacement' && paneService) {
+    expect(await paneSnapshot()).toMatchObject({ rows: [expect.objectContaining({ sessionId: 'left', children: [expect.objectContaining({ name: 'Initial run' })] }), expect.anything()] });
+    const survivor = leases.at(-1)?.pid;
+    await h.view.close();
+    const rebuilt = open();
+    await rebuilt.ready(); await rebuilt.view.spiderFeedLoad; await microtasks(); rebuilt.flushTasks();
+    expect(leases.at(-1)?.pid).toBe(survivor);
+    expect(texts(rebuilt.view.render(rebuilt.cx))).toContain('Current run');
+    await paneService.reconcile();
+    expect(await paneSnapshot()).toMatchObject({ rows: [expect.objectContaining({ sessionId: 'left', children: [expect.objectContaining({ name: 'Current run' })] }), expect.anything()] });
+  }
+  if (fault === 'wire error' || fault === 'disk error') {
+    incompatible = false;
+    if (fault === 'disk error') publish('right', 'second', 'New sibling', 3);
+    await advance(changedAt + 5000);
+    expect(texts(h.view.render(h.cx))).toContain('New sibling');
+  }
+});
+
 it('0.1.18: B stalled snapshot fetch on real feed reader retires old reader so late reply cannot corrupt new cache', async () => {
   const clock = vi.spyOn(Date, 'now').mockReturnValue(100000);
   const address = 'core-1/remote-agent';
@@ -2648,13 +2846,13 @@ it('0.1.18: B stalled snapshot fetch on real feed reader retires old reader so l
   const snap = { version: 1, kind: 'snapshot', complete: true, omittedRows: 0, revision: 1, machines: [], targetFacts: {}, rows: [{ sessionId: 'remote-session', generation: 'remote-gen', owner: { terminal: { address } }, target, name: 'Remote worker', status: 'working', machineKey: 'box-1.invalid', children: [], consoles: [], unavailableReason: null }], presentations: [] };
   const sessionFeed = { ...emptyRunName, sessionId: 'fresh-session', runs: { ...emptyRunName.runs,
     rows: emptyRunName.runs.rows.map(row => ({ ...row, ownerSessionId: 'fresh-session' })) } };
-  const freshFeed = { ...sessionFeed, generation: 'g2', updatedAt: 135000, owner: { ...emptyRunName.owner, sessionId: 'fresh-session', generation: 'g2', name: 'Fresh' } };
+  const freshFeed = { ...sessionFeed, generation: 'g2', updatedAt: 102500, owner: { ...emptyRunName.owner, sessionId: 'fresh-session', generation: 'g2', name: 'Fresh' } };
   const staleFeed = { ...sessionFeed, generation: 'g1', updatedAt: 100000, owner: { ...emptyRunName.owner, sessionId: 'fresh-session', generation: 'g1', name: 'Stale' } };
   let launchCalls = 0, snapshotCalls = 0;
   const closePorts: number[] = [];
   let releaseHungFetch!: (value: any) => void;
   const readerAck = (port: number) => ({ version: 1, port, pid: port, token: 'b'.repeat(64) });
-  const h = fixture('0.1.18', { presented: true, feedRoot: true, paneServiceConfigured: true, scheduledModel: true, ports: {
+  const h = fixture('0.1.21', { presented: true, feedRoot: true, paneServiceConfigured: true, scheduledModel: true, ports: {
     projectNavigation: navigation.projectNavigation,
     createFeedReader: feed.createFeedReader,
     exec: async (_program: string, args: string[]) => {
@@ -2675,7 +2873,7 @@ it('0.1.18: B stalled snapshot fetch on real feed reader retires old reader so l
         ok: true,
         json: async () => ({
           version: 1,
-          entries: [{ source: 'fresh-session', stamp: 'stamp-2', updatedAt: 135000 }],
+          entries: [{ source: 'fresh-session', stamp: 'stamp-2', updatedAt: freshFeed.updatedAt }],
           changes: knownStamp === 'stamp-2' ? [] : [{ source: 'fresh-session', stamp: 'stamp-2', feed: freshFeed }],
           errors: [],
         }),
@@ -2687,7 +2885,7 @@ it('0.1.18: B stalled snapshot fetch on real feed reader retires old reader so l
     createMoveDisplays: () => ({ tick() {}, observe() {}, hasLive: () => false, value: () => null, close() {} }),
   } });
   const settle = async () => {
-    for (let i = 0; i < 64 && h.view.spiderLoading; i++) await Promise.resolve();
+    await h.view.spiderFeedLoad;
     await microtasks();
     h.flushTasks();
   };
@@ -2697,12 +2895,12 @@ it('0.1.18: B stalled snapshot fetch on real feed reader retires old reader so l
     h.flushTasks();
     expect(launchCalls).toBe(1);
     expect(snapshotCalls).toBe(1);
-    expect(h.view.spiderLoading).toBe(true);
+    expect(h.view.spiderFeedLoad).toBeInstanceOf(Promise);
 
     const feedTick = h.timers.find(timer => !timer.cancelled && timer.delay === 1000)!;
-    // Past FEED_DISCONNECT_MS, the stalled reader (41001) is retired and reader 41002 fetches fresh state.
-    clock.mockReturnValue(135000);
-    feedTick.callback(h.cx);
+    const deadline = h.timers.find(timer => !timer.cancelled && timer.delay > 1000 && timer.delay < feed.FEED_REFRESH_MS)!;
+    clock.mockReturnValue(100000 + deadline.delay);
+    deadline.callback(h.cx);
     await settle();
     expect(launchCalls).toBe(2);
     expect(closePorts).toContain(41001);
@@ -2725,7 +2923,7 @@ it('0.1.18: B stalled snapshot fetch on real feed reader retires old reader so l
     expect(h.view.spiderFeeds[0].owner.name).toBe('Fresh');
 
     // A subsequent delta read on reader 41002 still validates cleanly with stamp-2.
-    clock.mockReturnValue(141000);
+    clock.mockReturnValue(105000);
     feedTick.callback(h.cx);
     await settle();
     expect(launchCalls).toBe(2);
@@ -2744,7 +2942,7 @@ it('0.1.18: B pane service keeps refreshing while window is hidden so remote act
   const target = { coreId: 'core-1', terminalId: 'remote-agent', address, createdMs: 42, identityLabels: {}, alias: 'box-1.invalid', machineId: 'machine-1', kind: 'session', sessionId: 'remote-session', generation: 'remote-gen', homeEpoch: 1, runId: null, consoleId: null, name: 'Remote worker', cwd: '/home/fixture' };
   const snap = { version: 1, kind: 'snapshot', complete: true, omittedRows: 0, revision: 1, machines: [], targetFacts: {}, rows: [{ sessionId: 'remote-session', generation: 'remote-gen', owner: { terminal: { address } }, target, name: 'Remote worker', status: 'working', machineKey: 'box-1.invalid', children: [], consoles: [], unavailableReason: null }], presentations: [] };
   let paneCalls = 0, visible = false;
-  const h = fixture('0.1.18', { presented: true, feedRoot: true, paneServiceConfigured: true, scheduledModel: true, ports: {
+  const h = fixture('0.1.21', { presented: true, feedRoot: true, paneServiceConfigured: true, scheduledModel: true, ports: {
     projectNavigation: navigation.projectNavigation,
     createFeedReader: () => ({ read: () => new Promise(() => {}), close: async () => {} }),
     requestPaneService: async () => { paneCalls++; return snap; },
@@ -2774,7 +2972,7 @@ it('0.1.18: B pane service keeps refreshing while window is hidden so remote act
   }
 });
 
-it.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s: B surfaces the unavailable banner and disables remote rows when pane service stops responding even if feed read is hung', async version => {
+it.each(['0.1.21'] as const)('%s: B surfaces the unavailable banner and disables remote rows when pane service stops responding even if feed read is hung', async version => {
   const clock = vi.spyOn(Date, 'now').mockReturnValue(100000);
   const address = 'core-1/remote-agent';
   const target = { coreId: 'core-1', terminalId: 'remote-agent', address, createdMs: 42, identityLabels: {}, alias: 'box-1.invalid', machineId: 'machine-1', kind: 'session', sessionId: 'remote-session', generation: 'remote-gen', homeEpoch: 1, runId: null, consoleId: null, name: 'Remote worker', cwd: '/home/fixture' };
@@ -2795,7 +2993,7 @@ it.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s: B surfaces the unavailable
     await h.ready();
     await microtasks();
     h.flushTasks();
-    const tickDelay = version === '0.1.18' ? 1000 : feed.FEED_REFRESH_MS;
+    const tickDelay = version === '0.1.21' ? 1000 : feed.FEED_REFRESH_MS;
     const feedTick = h.timers.find(timer => !timer.cancelled && timer.delay === tickDelay)!;
 
     // Pane service goes down after initial success; advance past FEED_DISCONNECT_MS (20s).
@@ -2824,11 +3022,10 @@ it.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s: B surfaces the unavailable
 });
 
 
-it.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s: installed navigation clears a remote viewer open after its pane appears', async version => {
+it.each(['0.1.21'] as const)('%s: installed navigation clears a remote viewer open after its pane appears', async version => {
   vi.useFakeTimers();
   onTestFinished(() => { vi.useRealTimers(); });
-  const patches = JSON.parse(readFileSync(resolve('packages/herdr/assets/look/pane-navigation-b.json'), 'utf8'));
-  const nav = applyModPatches({ 'navigation.js': readFileSync(resolve('packages/herdr/assets/shared/navigation.js'), 'utf8') }, patches, 'navigation')['navigation.js']
+  const nav = readFileSync(resolve('packages/herdr/assets/shared/navigation.js'), 'utf8')
     .replace(/^import .*;\s*$/gm, '').replaceAll('export function ', 'function ');
   const projectNavigation = new Function('filterTopLevelAgents', 'projectAgentChildren', 'agentDisplayName', 'FEED_DISCONNECT_MS', 'projectPanePresentations', `${nav}; return projectNavigation;`)(children.filterTopLevelAgents, children.projectAgentChildren, feed.agentDisplayName, feed.FEED_DISCONNECT_MS, projectPanePresentations);
   const panes: { pane: string; terminal: string; tab: string; cwd: string | null }[] = [];
@@ -2872,7 +3069,7 @@ it.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s: installed navigation clear
   expect(h.view.spiderSubagentOpens.state(key)).toBeNull();
 });
 
-for (const version of ['0.1.13', '0.1.16', '0.1.18'] as const) {
+for (const version of ['0.1.21'] as const) {
  it(`${version}: shows Opening until a slow subagent has a focusable pane`, async ({ onTestFinished }) => {
   const panes: { pane: string; terminal: string; tab: string; cwd: string | null }[] = [];
   const h = fixture(version, { presented: true, paneServiceConfigured: true, ports: { projectNavigation: navigation.projectNavigation, panes: () => panes } });
@@ -2917,8 +3114,12 @@ for (const version of ['0.1.13', '0.1.16', '0.1.18'] as const) {
   expect(texts(root)).toContain('Open');
   expect(byId(root, 'machine:box-1.invalid')).toBeDefined();
   byId(root, 'sub-run:source-session:child-one')!.events.on_click({}, h.cx);
-  expect(h.commands).toContainEqual(['pane.focus', { pane: 'viewer-pane' }]);
-  expect(h.execCalls.filter(args => JSON.parse((args[1] as string[]).at(-1)!).op === 'open-auxiliary')).toHaveLength(1);
+  // The installed navigation rechecks remote-owned viewers via the pane service.
+  // The old fixture injected the unpatched navigation helper and focused directly.
+  expect(h.commands).not.toContainEqual(['pane.focus', { pane: 'viewer-pane' }]);
+  const opens = h.execCalls.map(args => JSON.parse((args[1] as string[]).at(-1)!)).filter(request => request.op === 'open-auxiliary');
+  expect(opens).toHaveLength(2);
+  expect(opens[1]).toMatchObject({ sessionId: 'source-session', generation: 'source-gen', view: { kind: 'subagent', runId: 'child-one' } });
 });
 
 it(`${version}: shows a viewer refusal on its child without changing run status`, async ({ onTestFinished }) => {
@@ -2951,7 +3152,7 @@ it(`${version}: shows a viewer refusal on its child without changing run status`
 
 
 it('0.1.18: scheduled model notifies before a viewer request settles', async ({ onTestFinished }) => {
-  const h = fixture('0.1.18', { presented: true, scheduledModel: true, ports: { projectNavigation: navigation.projectNavigation } });
+  const h = fixture('0.1.21', { presented: true, scheduledModel: true, ports: { projectNavigation: navigation.projectNavigation } });
   let release!: (value: { code: number; stdout: string; stderr: string }) => void;
   onTestFinished(async () => { release?.(ok()); await h.view.close(); });
   await h.ready();
@@ -2971,7 +3172,7 @@ it('0.1.18: scheduled model notifies before a viewer request settles', async ({ 
 
 
 it('0.1.18: ignores incomplete and stale source snapshots during replacement', async ({ onTestFinished }) => {
-  const h = fixture('0.1.18', { presented: true, ports: { projectNavigation: navigation.projectNavigation } });
+  const h = fixture('0.1.21', { presented: true, ports: { projectNavigation: navigation.projectNavigation } });
   const releases: ((value: { code: number; stdout: string; stderr: string }) => void)[] = [];
   onTestFinished(async () => { for (const release of releases) release(ok()); await h.view.close(); });
   await h.ready();
@@ -3012,7 +3213,7 @@ it('0.1.18: ignores incomplete and stale source snapshots during replacement', a
 
 
 it('0.1.18: clears a pending child when a complete source snapshot drops it', async ({ onTestFinished }) => {
-  const h = fixture('0.1.18', { presented: true, ports: { projectNavigation: navigation.projectNavigation } });
+  const h = fixture('0.1.21', { presented: true, ports: { projectNavigation: navigation.projectNavigation } });
   let release!: (value: { code: number; stdout: string; stderr: string }) => void;
   onTestFinished(async () => { release?.(ok()); await h.view.close(); });
   await h.ready();
@@ -3037,7 +3238,7 @@ it('0.1.18: clears a pending child when a complete source snapshot drops it', as
 });
 
 it('0.1.18: viewer status uses bounded dim and error chip styles', async ({ onTestFinished }) => {
-  const h = fixture('0.1.18', { presented: true, ports: { projectNavigation: navigation.projectNavigation } });
+  const h = fixture('0.1.21', { presented: true, ports: { projectNavigation: navigation.projectNavigation } });
   let release!: (value: { code: number; stdout: string; stderr: string }) => void;
   onTestFinished(async () => { release?.(ok()); await h.view.close(); });
   await h.ready();
@@ -3060,7 +3261,7 @@ it('0.1.18: viewer status uses bounded dim and error chip styles', async ({ onTe
 
 it('0.1.18: a wrong source binding cannot finish or focus an opening', async ({ onTestFinished }) => {
   const panes = [{ pane: 'viewer-pane', terminal: 'local-viewer', tab: 'tab', cwd: null }];
-  const h = fixture('0.1.18', { presented: true, ports: { projectNavigation: navigation.projectNavigation, panes: () => panes } });
+  const h = fixture('0.1.21', { presented: true, ports: { projectNavigation: navigation.projectNavigation, panes: () => panes } });
   let release!: (value: { code: number; stdout: string; stderr: string }) => void;
   onTestFinished(async () => { release?.(ok()); await h.view.close(); });
   await h.ready();
@@ -3086,7 +3287,7 @@ it('0.1.18: a wrong source binding cannot finish or focus an opening', async ({ 
 
 it('0.1.18: reconciles a finished child while its history is folded', async ({ onTestFinished }) => {
   const panes: { pane: string; terminal: string; tab: string; cwd: string | null }[] = [];
-  const h = fixture('0.1.18', { presented: true, ports: { projectNavigation: navigation.projectNavigation, panes: () => panes } });
+  const h = fixture('0.1.21', { presented: true, ports: { projectNavigation: navigation.projectNavigation, panes: () => panes } });
   let release!: (value: { code: number; stdout: string; stderr: string }) => void;
   onTestFinished(async () => { release?.(ok()); await h.view.close(); });
   await h.ready();
@@ -3119,7 +3320,7 @@ it('0.1.18: reconciles a finished child while its history is folded', async ({ o
 
 
 it('0.1.18: native subagent IPC still dispatches immediately', async ({ onTestFinished }) => {
-  const h = fixture('0.1.18', { presented: true });
+  const h = fixture('0.1.21', { presented: true });
   seedConsoles(h);
   h.nativeTerminals.splice(h.nativeTerminals.findIndex(item => item.address === 'subviewer'), 1);
   let release!: (value: { code: number; stdout: string; stderr: string }) => void;

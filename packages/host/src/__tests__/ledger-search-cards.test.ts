@@ -33,7 +33,7 @@ function fixture() {
   installLedgerReviewSchema(db);
   installLedgerSnapshotSchema(db);
   installLedgerPublicationSchema(db);
-  const owner = { project: tree.storeKey, sessionId: "parent", home: "native" } as const;
+  const owner = { project: tree.storeKey, sessionId: "parent" } as const;
   db.prepare("INSERT INTO sessions(id,name,started_at,origin_machine) VALUES ('parent','needle session',1,?)").run(machine);
   db.exec("INSERT INTO sessions_fts(id,name,summary) VALUES ('parent','needle session','needle summary')");
   commitChange(db, owner, { op: "add", operationId: "add", goal: "needle work goal", doneWhen: "Verified", next: "Check",

@@ -16,7 +16,7 @@ Skills speak in actions ("dispatch a subagent", "track work", "run a command", "
 | Track a promised outcome | `spider ledger` and `/ledger` | plan file / `TODO.md` |
 | Invoke / distill a skill | `spider skill` | `read` the `SKILL.md` |
 | Import a past session | `spider import` | — |
-| Admin (stats/doctor/upstream-watch/memory/config) | `spider control <command>` | — |
+| Admin (stats/doctor/memory/config) | `spider control <command>` | — |
 
 ## Track work with the Ledger
 

@@ -38,9 +38,8 @@ import {
 } from "./paths.js";
 import { getAskTimeoutMs, loadRemoteInboundPolicy } from "../config.js";
 import { sameCwd } from "../cwd.js";
-import { EXACT_SEND_FEATURE, EXTENSION_BUS_FEATURE } from "../types.js";
-import type { DeliveryState, IntercomTarget, SessionInfo, Message, MessageReceipt, BrokerMessage, ExtensionCapability, MessageControl } from "../types.js";
-import { ExtensionStateManager } from "./extension-state.js";
+import { EXACT_SEND_FEATURE } from "../types.js";
+import type { DeliveryState, IntercomTarget, SessionInfo, Message, MessageReceipt, BrokerMessage, MessageControl } from "../types.js";
 import { assertNoLiveBroker } from "./runtime-claim.js";
 import { captureBrokerBundle, startWithBrokerBuild } from "./deploy-build.js";
 import { fileURLToPath } from "node:url";
@@ -62,9 +61,6 @@ const REGISTRATION_TIMEOUT_MS = 1000;
 const RATE_LIMIT_CAPACITY = 240;
 const RATE_LIMIT_REFILL_PER_SECOND = 120;
 const PRESENCE_HEARTBEAT_MS = 1000;
-const MAX_EXTENSIONS_PER_SESSION = 32;
-const MAX_EXTENSION_MESSAGE_BYTES = 16 * 1024;
-const MAX_EXTENSION_STATE_BYTES = 64 * 1024;
 const MAX_HELPER_EXCHANGE_BYTES = 512 * 1024;
 const MAX_HELPER_DEADLINE_MS = 30_000;
 const MESSAGE_RECEIPT_ROUTE_RETENTION_MS = 60 * 60 * 1000;
@@ -115,8 +111,6 @@ interface ConnectedSession {
   key: string;
   scopeId?: string;
   lastPresenceBroadcastAt: number;
-  ownerOrder: number;
-  extensions?: ExtensionCapability[];
   federation: boolean;
   link: boolean;
   receiptEvidence: boolean;
@@ -132,15 +126,6 @@ interface DeliveryRecord {
   retryable: boolean;
   outcomeKnown: boolean;
   createdAt: number;
-}
-
-interface NamespaceOwner {
-  namespace: string;
-  sessionKey: string;
-  sessionId: string;
-  socket: net.Socket;
-  epoch: string;
-  scopeId?: string;
 }
 
 interface ConnectionState {
@@ -262,17 +247,6 @@ function sameLinkPin(a: EndpointPin, b: EndpointPin): boolean {
 
 function scopedSessionKey(scopeId: string | undefined, sessionId: string): string {
   return JSON.stringify([scopeId ?? null, sessionId]);
-}
-
-function scopedExtensionKey(scopeId: string | undefined, namespace: string): string {
-  return JSON.stringify([scopeId ?? null, namespace]);
-}
-
-function scopedExtensionStateNamespace(scopeId: string | undefined, namespace: string): string {
-  if (!scopeId) {
-    return namespace;
-  }
-  return JSON.stringify(["scope", createHash("sha256").update(scopeId).digest("hex"), namespace]);
 }
 
 function scopedPendingAskRecordPath(scopeId: string | undefined, messageId: string): string {
@@ -399,16 +373,12 @@ class IntercomBroker {
   private server: net.Server;
   private shutdownTimer: NodeJS.Timeout | null = null;
   private readonly askTimeoutMs = getAskTimeoutMs();
-  private namespaceOwners = new Map<string, NamespaceOwner>();
-  private nextOwnerOrder = 1;
-  private extensionStateManager: ExtensionStateManager;
 
   constructor() {
     ensureIntercomRuntimeDir(INTERCOM_DIR);
     assertNoLiveBroker(PID_PATH);
     ensurePendingAskRecordDir();
     this.prunePendingAskRecords();
-    this.extensionStateManager = new ExtensionStateManager(INTERCOM_DIR);
     if (typeof LISTEN_TARGET === "string" && process.platform !== "win32") {
       try {
         unlinkSync(LISTEN_TARGET);
@@ -549,7 +519,6 @@ class IntercomBroker {
           this.sessions.delete(sessionKey);
           this.clearMessageReceiptRoutesForSession(sessionKey);
           this.broadcast({ type: "session_left", sessionId: existing.info.id }, sessionKey, existing.scopeId);
-          this.recomputeNamespaceOwners();
           this.publishLocalPresence();
           this.scheduleShutdownCheck();
         }
@@ -1670,18 +1639,6 @@ class IntercomBroker {
         const key = scopedSessionKey(scopeId, id);
         const session = clientMessage.session;
         if (session.address && session.address.scopeId !== (scopeId ?? null)) throw new Error("registration-address-scope-mismatch");
-        const extensions = session.extensions;
-        if (extensions !== undefined) {
-          if (!Array.isArray(extensions) || extensions.length > MAX_EXTENSIONS_PER_SESSION) {
-            throw new Error(`Invalid extensions field (maximum ${MAX_EXTENSIONS_PER_SESSION})`);
-          }
-          for (const extension of extensions) {
-            if (!this.validateExtensionCapability(extension)) {
-              throw new Error(`Invalid extension capability: ${JSON.stringify(extension)}`);
-            }
-          }
-        }
-
         this.pruneDisconnectedSessions();
         this.pruneMailboxMessages();
         const previous = this.sessions.get(key);
@@ -1724,8 +1681,6 @@ class IntercomBroker {
           key,
           ...(scopeId ? { scopeId } : {}),
           lastPresenceBroadcastAt: Date.now(),
-          ownerOrder: previous?.ownerOrder ?? this.nextOwnerOrder++,
-          extensions,
           link: Array.isArray(clientMessage.features) && clientMessage.features.includes(INTERCOM_LINK_FEATURE),
           receiptAck: Array.isArray(clientMessage.features) && clientMessage.features.includes(RECEIPT_ACK_FEATURE),
           receiptEvidence: Array.isArray(clientMessage.features) && clientMessage.features.includes(RECEIPT_EVIDENCE_FEATURE),
@@ -1739,40 +1694,18 @@ class IntercomBroker {
           this.shutdownTimer = null;
         }
 
-        // This must be the first broker message. Older clients ignore the
-        // additive features field; newer clients use it to avoid sending
-        // extension operations to an older broker.
+        // This must be the first broker message.
         writeMessage(socket, {
           type: "registered",
           sessionId: id,
-          features: [EXTENSION_BUS_FEATURE, EXACT_SEND_FEATURE, ...(connectedSession.receiptEvidence ? [RECEIPT_EVIDENCE_FEATURE] : []), ...(connectedSession.receiptAck ? [RECEIPT_ACK_FEATURE] : []), ...(typeof LISTEN_TARGET === "string" ? [FEDERATION_FEATURE] : []),
+          features: [EXACT_SEND_FEATURE, ...(connectedSession.receiptEvidence ? [RECEIPT_EVIDENCE_FEATURE] : []), ...(connectedSession.receiptAck ? [RECEIPT_ACK_FEATURE] : []), ...(typeof LISTEN_TARGET === "string" ? [FEDERATION_FEATURE] : []),
             ...(typeof LISTEN_TARGET === "string" && supportsIntercomCatalog() ? [INTERCOM_LINK_FEATURE] : [])],
         });
         this.broadcast({ type: "session_joined", session: info }, key, scopeId);
 
-        this.recomputeNamespaceOwners();
         this.publishLocalPresence();
         this.flushMailboxForSession(connectedSession);
 
-        if (extensions) {
-          for (const ext of extensions) {
-            const owner = this.namespaceOwners.get(scopedExtensionKey(scopeId, ext.namespace));
-            writeMessage(socket, {
-              type: "extension_owner",
-              namespace: ext.namespace,
-              ...(owner ? { ownerId: owner.sessionId, ownerEpoch: owner.epoch } : {}),
-            });
-            const state = this.extensionStateManager.loadState(scopedExtensionStateNamespace(scopeId, ext.namespace));
-            if (state) {
-              writeMessage(socket, {
-                type: "extension_state",
-                namespace: ext.namespace,
-                revision: state.revision,
-                payload: state.payload,
-              });
-            }
-          }
-        }
         break;
       }
 
@@ -1788,50 +1721,10 @@ class IntercomBroker {
           this.sessions.delete(currentKey);
           this.clearMessageReceiptRoutesForSession(currentKey);
           this.broadcast({ type: "session_left", sessionId: existing.info.id }, currentKey, existing.scopeId);
-          this.recomputeNamespaceOwners();
           this.publishLocalPresence();
           this.scheduleShutdownCheck();
         }
         setKey(null);
-        break;
-      }
-
-      case "extension_capabilities_update": {
-        if (!currentKey) {
-          throw new Error("Received extension_capabilities_update before register");
-        }
-        const session = this.sessions.get(currentKey);
-        if (!session || session.socket !== socket) {
-          throw new Error("Extension capability session not found");
-        }
-        const extensions = clientMessage.extensions;
-        if (!Array.isArray(extensions) || extensions.length > MAX_EXTENSIONS_PER_SESSION) {
-          throw new Error(`Invalid extensions field (maximum ${MAX_EXTENSIONS_PER_SESSION})`);
-        }
-        for (const extension of extensions) {
-          if (!this.validateExtensionCapability(extension)) {
-            throw new Error(`Invalid extension capability: ${JSON.stringify(extension)}`);
-          }
-        }
-        session.extensions = extensions;
-        this.recomputeNamespaceOwners();
-        for (const extension of extensions) {
-          const owner = this.namespaceOwners.get(scopedExtensionKey(session.scopeId, extension.namespace));
-          writeMessage(socket, {
-            type: "extension_owner",
-            namespace: extension.namespace,
-            ...(owner ? { ownerId: owner.sessionId, ownerEpoch: owner.epoch } : {}),
-          });
-          const state = this.extensionStateManager.loadState(scopedExtensionStateNamespace(session.scopeId, extension.namespace));
-          if (state) {
-            writeMessage(socket, {
-              type: "extension_state",
-              namespace: extension.namespace,
-              revision: state.revision,
-              payload: state.payload,
-            });
-          }
-        }
         break;
       }
 
@@ -2343,16 +2236,6 @@ class IntercomBroker {
         break;
       }
 
-      case "extension_publish": {
-        this.handleExtensionPublish(socket, currentKey, clientMessage);
-        break;
-      }
-
-      case "extension_state_commit": {
-        this.handleExtensionStateCommit(socket, currentKey, clientMessage);
-        break;
-      }
-
       default:
         throw new Error(`Unknown client message type: ${clientMessage.type}`);
     }
@@ -2706,374 +2589,6 @@ class IntercomBroker {
     for (const [id, session] of this.sessions) {
       if (id !== exclude && sameScope(session.scopeId, scopeId)) {
         writeMessage(session.socket, msg);
-      }
-    }
-  }
-
-  private validateExtensionCapability(cap: unknown): cap is ExtensionCapability {
-    if (typeof cap !== "object" || cap === null) {
-      return false;
-    }
-    const c = cap as Record<string, unknown>;
-    if (typeof c.namespace !== "string" || typeof c.ownerEligible !== "boolean") {
-      return false;
-    }
-    return this.validateNamespace(c.namespace);
-  }
-
-  private validateNamespace(ns: string): boolean {
-    // ^[a-z0-9][a-z0-9._/-]{0,63}$
-    if (ns.length === 0 || ns.length > 64) {
-      return false;
-    }
-    if (!/^[a-z0-9]/.test(ns)) {
-      return false;
-    }
-    if (!/^[a-z0-9][a-z0-9._/-]*$/.test(ns)) {
-      return false;
-    }
-    return true;
-  }
-
-  private recomputeNamespaceOwners(): void {
-    const namespaces = new Map<string, { namespace: string; scopeId?: string }>();
-    for (const [key, owner] of this.namespaceOwners) {
-      namespaces.set(key, {
-        namespace: owner.namespace,
-        ...(owner.scopeId ? { scopeId: owner.scopeId } : {}),
-      });
-    }
-    for (const session of this.sessions.values()) {
-      for (const extension of session.extensions ?? []) {
-        namespaces.set(scopedExtensionKey(session.scopeId, extension.namespace), {
-          namespace: extension.namespace,
-          ...(session.scopeId ? { scopeId: session.scopeId } : {}),
-        });
-      }
-    }
-
-    // For each namespace, elect owner by (startedAt, sessionId).
-    for (const [namespaceKey, scopedNamespace] of namespaces) {
-      const { namespace, scopeId } = scopedNamespace;
-      const candidates: Array<{ sessionKey: string; session: ConnectedSession }> = [];
-      for (const [sessionKey, session] of this.sessions) {
-        if (session.extensions) {
-          const hasNamespace = session.extensions.some(
-            (ext) => sameScope(session.scopeId, scopeId) && ext.namespace === namespace && ext.ownerEligible
-          );
-          if (hasNamespace) {
-            candidates.push({ sessionKey, session });
-          }
-        }
-      }
-
-      if (candidates.length === 0) {
-        if (this.namespaceOwners.delete(namespaceKey)) {
-          for (const session of this.sessions.values()) {
-            const isCapable = sameScope(session.scopeId, scopeId)
-              && session.extensions?.some((extension) => extension.namespace === namespace);
-            if (isCapable) {
-              writeMessage(session.socket, { type: "extension_owner", namespace });
-            }
-          }
-        }
-        continue;
-      }
-
-      // Use broker-owned registration order so clients cannot seize authority
-      // by backdating their advertised session start time. Stable-ID socket
-      // replacements preserve the original order.
-      candidates.sort((a, b) => {
-        if (a.session.ownerOrder !== b.session.ownerOrder) {
-          return a.session.ownerOrder - b.session.ownerOrder;
-        }
-        return a.session.info.id.localeCompare(b.session.info.id);
-      });
-
-      const winner = candidates[0];
-      const existing = this.namespaceOwners.get(namespaceKey);
-
-      const ownerChanged = !existing || existing.sessionKey !== winner.sessionKey;
-      const socketChanged = existing && existing.socket !== winner.session.socket;
-
-      if (ownerChanged || socketChanged) {
-        const epoch = randomUUID();
-        this.namespaceOwners.set(namespaceKey, {
-          namespace,
-          sessionKey: winner.sessionKey,
-          sessionId: winner.session.info.id,
-          socket: winner.session.socket,
-          epoch,
-          ...(scopeId ? { scopeId } : {}),
-        });
-
-        for (const session of this.sessions.values()) {
-          if (session.extensions?.length) {
-            const isCapable = sameScope(session.scopeId, scopeId)
-              && session.extensions.some((ext) => ext.namespace === namespace);
-            if (isCapable) {
-              writeMessage(session.socket, {
-                type: "extension_owner",
-                namespace,
-                ownerId: winner.session.info.id,
-                ownerEpoch: epoch,
-              });
-            }
-          }
-        }
-      }
-    }
-  }
-
-  private handleExtensionPublish(
-    socket: net.Socket,
-    currentKey: string | null,
-    msg: Record<string, unknown>
-  ): void {
-    if (!currentKey) {
-      throw new Error("Received extension_publish before register");
-    }
-
-    const session = this.sessions.get(currentKey);
-    if (!session || session.socket !== socket) {
-      writeMessage(socket, { type: "error", error: "Session not found" });
-      return;
-    }
-
-    if (!session.extensions?.length) {
-      writeMessage(socket, { type: "error", error: "Session has not advertised extension capability" });
-      return;
-    }
-
-    const namespace = msg.namespace;
-    const audience = msg.audience;
-    const ownerOnly = msg.ownerOnly === true;
-    const ownerEpoch = msg.ownerEpoch;
-    const payload = msg.payload;
-
-    if (typeof namespace !== "string" || !this.validateNamespace(namespace)) {
-      writeMessage(socket, { type: "error", error: "Invalid namespace" });
-      return;
-    }
-
-    if (audience !== "owner" && audience !== "capable") {
-      writeMessage(socket, { type: "error", error: "Invalid audience" });
-      return;
-    }
-
-    const payloadSize = serializedPayloadSize(payload);
-    if (payloadSize === null || payloadSize > MAX_EXTENSION_MESSAGE_BYTES) {
-      writeMessage(socket, { type: "error", error: "Invalid extension payload or payload exceeds 16 KiB limit" });
-      return;
-    }
-
-    // Verify sender has capability for this namespace
-    const hasCapability = session.extensions?.some((ext) => ext.namespace === namespace);
-    if (!hasCapability) {
-      writeMessage(socket, { type: "error", error: "Sender does not have capability for this namespace" });
-      return;
-    }
-
-    const owner = this.namespaceOwners.get(scopedExtensionKey(session.scopeId, namespace));
-    if ((audience === "owner" || ownerOnly) && !owner) {
-      writeMessage(socket, { type: "error", error: "No owner for this namespace" });
-      return;
-    }
-
-    // For owner-only messages, validate exact socket and epoch
-    if (ownerOnly && owner) {
-      if (typeof ownerEpoch !== "string") {
-        writeMessage(socket, { type: "error", error: "ownerEpoch required for owner-only messages" });
-        return;
-      }
-      if (currentKey !== owner.sessionKey || socket !== owner.socket || ownerEpoch !== owner.epoch) {
-        writeMessage(socket, { type: "error", error: "Owner validation failed" });
-        return;
-      }
-    }
-
-    // Route message to appropriate audience
-    for (const [recipientId, recipientSession] of this.sessions) {
-      if (!sameScope(recipientSession.scopeId, session.scopeId)) {
-        continue;
-      }
-      if (!recipientSession.extensions?.length) {
-        continue;
-      }
-
-      const isCapable = recipientSession.extensions.some((ext) => ext.namespace === namespace);
-      if (!isCapable) {
-        continue;
-      }
-
-      const shouldReceive =
-        audience === "capable" ||
-        (audience === "owner" && owner !== undefined &&
-          recipientId === owner.sessionKey &&
-          recipientSession.socket === owner.socket);
-
-      if (shouldReceive) {
-        writeMessage(recipientSession.socket, {
-          type: "extension_message",
-          namespace,
-          fromSessionId: session.info.id,
-          ...(owner ? { ownerId: owner.sessionId, ownerEpoch: owner.epoch } : {}),
-          payload,
-        });
-      }
-    }
-  }
-
-  private handleExtensionStateCommit(
-    socket: net.Socket,
-    currentKey: string | null,
-    msg: Record<string, unknown>
-  ): void {
-    if (!currentKey) {
-      throw new Error("Received extension_state_commit before register");
-    }
-
-    const session = this.sessions.get(currentKey);
-    if (!session || session.socket !== socket) {
-      writeMessage(socket, {
-        type: "extension_state_result",
-        namespace: String(msg.namespace || ""),
-        committed: false,
-        revision: 0,
-        reason: "Session not found",
-      });
-      return;
-    }
-
-    if (!session.extensions?.length) {
-      writeMessage(socket, {
-        type: "extension_state_result",
-        namespace: String(msg.namespace || ""),
-        committed: false,
-        revision: 0,
-        reason: "Session has not advertised extension capability",
-      });
-      return;
-    }
-
-    const namespace = msg.namespace;
-    const ownerEpoch = msg.ownerEpoch;
-    const expectedRevision = msg.expectedRevision;
-    const payload = msg.payload;
-
-    if (typeof namespace !== "string" || !this.validateNamespace(namespace)) {
-      writeMessage(socket, {
-        type: "extension_state_result",
-        namespace: String(namespace),
-        committed: false,
-        revision: 0,
-        reason: "Invalid namespace",
-      });
-      return;
-    }
-    const stateNamespace = scopedExtensionStateNamespace(session.scopeId, namespace);
-
-    if (typeof ownerEpoch !== "string") {
-      writeMessage(socket, {
-        type: "extension_state_result",
-        namespace,
-        committed: false,
-        revision: this.extensionStateManager.getCurrentRevision(stateNamespace),
-        reason: "Invalid ownerEpoch",
-      });
-      return;
-    }
-
-    if (typeof expectedRevision !== "number" || !Number.isSafeInteger(expectedRevision) || expectedRevision < 0) {
-      writeMessage(socket, {
-        type: "extension_state_result",
-        namespace,
-        committed: false,
-        revision: this.extensionStateManager.getCurrentRevision(stateNamespace),
-        reason: "Invalid expectedRevision",
-      });
-      return;
-    }
-
-    const payloadSize = serializedPayloadSize(payload);
-    if (payloadSize === null || payloadSize > MAX_EXTENSION_STATE_BYTES) {
-      writeMessage(socket, {
-        type: "extension_state_result",
-        namespace,
-        committed: false,
-        revision: this.extensionStateManager.getCurrentRevision(stateNamespace),
-        reason: "Invalid extension state or payload exceeds 64 KiB limit",
-      });
-      return;
-    }
-
-    // Verify sender has capability for this namespace
-    const hasCapability = session.extensions?.some((ext) => ext.namespace === namespace);
-    if (!hasCapability) {
-      writeMessage(socket, {
-        type: "extension_state_result",
-        namespace,
-        committed: false,
-        revision: this.extensionStateManager.getCurrentRevision(stateNamespace),
-        reason: "Sender does not have capability for this namespace",
-      });
-      return;
-    }
-
-    const owner = this.namespaceOwners.get(scopedExtensionKey(session.scopeId, namespace));
-    if (!owner) {
-      writeMessage(socket, {
-        type: "extension_state_result",
-        namespace,
-        committed: false,
-        revision: this.extensionStateManager.getCurrentRevision(stateNamespace),
-        reason: "No owner for this namespace",
-      });
-      return;
-    }
-
-    // Validate owner, socket, and epoch
-    if (currentKey !== owner.sessionKey || socket !== owner.socket || ownerEpoch !== owner.epoch) {
-      writeMessage(socket, {
-        type: "extension_state_result",
-        namespace,
-        committed: false,
-        revision: this.extensionStateManager.getCurrentRevision(stateNamespace),
-        reason: "Owner validation failed",
-      });
-      return;
-    }
-
-    const result = this.extensionStateManager.commitState(stateNamespace, expectedRevision, payload);
-
-    // Send result to committer
-    writeMessage(socket, {
-      type: "extension_state_result",
-      namespace,
-      committed: result.committed,
-      revision: result.revision,
-      reason: result.reason,
-    });
-
-    // If committed, broadcast new state to all capable sessions
-    if (result.committed) {
-      for (const recipientSession of this.sessions.values()) {
-        if (!sameScope(recipientSession.scopeId, session.scopeId)) {
-          continue;
-        }
-        if (!recipientSession.extensions?.length) {
-          continue;
-        }
-
-        const isCapable = recipientSession.extensions.some((ext) => ext.namespace === namespace);
-        if (isCapable) {
-          writeMessage(recipientSession.socket, {
-            type: "extension_state",
-            namespace,
-            revision: result.revision,
-            payload,
-          });
-        }
       }
     }
   }

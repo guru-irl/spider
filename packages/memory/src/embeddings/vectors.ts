@@ -46,25 +46,6 @@ export function f32ToBlob(v: Float32Array): Buffer {
   return Buffer.from(v.buffer, v.byteOffset, v.byteLength);
 }
 
-export function blobToF32(b: Buffer): Float32Array {
-  const f = new Float32Array(b.byteLength / 4);
-  for (let i = 0; i < f.length; i++) f[i] = b.readFloatLE(i * 4);
-  return f;
-}
-
-export function cosine(a: Float32Array, b: Float32Array): number {
-  let dot = 0;
-  let normA = 0;
-  let normB = 0;
-  for (let i = 0; i < a.length; i++) {
-    dot += a[i] * b[i];
-    normA += a[i] * a[i];
-    normB += b[i] * b[i];
-  }
-  if (normA === 0 || normB === 0) return 0;
-  return dot / (Math.sqrt(normA) * Math.sqrt(normB));
-}
-
 export function upsertVector(
   db: Db,
   ownerKind: OwnerKind,
@@ -173,40 +154,6 @@ export function repairMissingVectors(db: Db, batch = 32, missingScans?: Map<stri
   }
 }
 
-interface VectorMapRow {
-  rowid: number;
-  owner_kind: OwnerKind;
-  owner_id: string;
-  embedding: Buffer;
-}
-
-function bruteForceKnn(db: Db, query: Float32Array, k: number, ownerKind?: OwnerKind): VecHit[] {
-  const sql = ownerKind
-    ? "SELECT rowid, owner_kind, owner_id, embedding FROM vector_map WHERE owner_kind = ?"
-    : "SELECT rowid, owner_kind, owner_id, embedding FROM vector_map";
-  const rows = (ownerKind
-    ? db.prepare(sql).all(ownerKind)
-    : db.prepare(sql).all()) as VectorMapRow[];
-
-  const scored = rows.map((row) => {
-    const sim = cosine(query, blobToF32(row.embedding));
-    return {
-      ownerKind: row.owner_kind,
-      ownerId: row.owner_id,
-      distance: 1 - sim,
-      sim,
-    };
-  });
-
-  scored.sort((a, b) => b.sim - a.sim);
-
-  return scored.slice(0, k).map(({ ownerKind: ok, ownerId, distance }) => ({
-    ownerKind: ok,
-    ownerId,
-    distance,
-  }));
-}
-
 export function knn(db: Db, query: Float32Array, k: number, ownerKind?: OwnerKind): VecHit[] {
   try {
     db.loadVec();
@@ -231,6 +178,6 @@ export function knn(db: Db, query: Float32Array, k: number, ownerKind?: OwnerKin
     }));
   } catch (error) {
     recordVectorError("knn", error);
-    return bruteForceKnn(db, query, k, ownerKind);
+    return [];
   }
 }

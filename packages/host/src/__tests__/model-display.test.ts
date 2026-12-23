@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { visibleWidth } from "@earendil-works/pi-tui";
-import { formatAgentLine, renderGridCell, AgentsTable, AgentStore } from "@spider/ui";
+import { formatAgentLine, AgentsTable, AgentStore } from "@spider/ui";
 import type { AgentSnapshot, ThemeAdapter } from "@spider/ui";
 import { renderSpiderResult, renderSubagentDone } from "../render-result.js";
 import { renderUsageFooter, type FooterInput } from "../usage/footer.js";
@@ -78,10 +78,8 @@ describe("model display names", () => {
     expect(renderUsageFooter(footer, 120)[0]).toMatch(/Claude Opus 5\.5 · xhigh$/);
     store.stop();
   });
-  it("shows the display name and thinking in agent rows and grid", () => {
+  it("shows the display name and thinking in agent rows", () => {
     expect(formatAgentLine(theme, agent, 120, 0)).toContain("Claude Opus 5.5 · xhigh");
-    const grid = renderGridCell(theme, { agent, width: 120, height: 2, focused: false, pinned: false, now: 0 });
-    expect(grid.join("\n")).toContain("Claude Opus 5.5 · xhigh");
   });
   it("keeps short identifiers for missing names and truncates rows to width", () => {
     const unknown = { ...agent, model: "other/claude-unknown" };

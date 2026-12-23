@@ -1,5 +1,0 @@
-{
-  "place": "none",
-  "title": "Agents",
-  "capabilities": { "clipboard": { "write": true } }
-}

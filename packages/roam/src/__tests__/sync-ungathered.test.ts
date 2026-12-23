@@ -56,3 +56,24 @@ it.each(["schema mismatch", "offline"] as const)("syncs a shared store when a pe
   await sync.sync();
   expect(hubStore.prepare("SELECT id FROM sessions WHERE id='later-box'").get()).toBeUndefined();
 });
+
+
+it("reports unreadable stores without failing a sync", async () => {
+  const f = network([BOX]);
+  onTestFinished(() => { vi.restoreAllMocks(); f.close(); });
+  vi.spyOn(staging, "defaultStagingRoot").mockReturnValue(f.root);
+  const key = f.remotes.get(BOX)!.worktree.storeKey;
+  f.replyHook((_peer, op, bytes) => {
+    if (op.kind !== "stores") return bytes;
+    const reply = JSON.parse(bytes.toString());
+    reply.value.stores = reply.value.stores.filter((item: string) => item !== key);
+    reply.value.ungathered = [{ key, scope: "worktree", path: "/private/store.db", code: "uninspectable", check: "sqlite-busy" }];
+    return Buffer.from(JSON.stringify(reply));
+  });
+  const sync = createSync({ ...f, globalDb: f.global.db, stagingRoot: f.root });
+  let timing: any;
+  const result = await sync.sync(undefined, value => { timing = value; });
+  expect(result.every(row => row.code === 0)).toBe(true);
+  expect(timing.skipped).toContainEqual({ machineId: BOX, stores: [{ key, reason: "unreadable" }] });
+  expect(JSON.stringify(timing.skipped)).not.toContain('/private/');
+});

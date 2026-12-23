@@ -258,16 +258,16 @@ it('keeps the recorded result and reports a post-mutation routing hook failure s
 it('keeps a confirmed remote mutation when routing cannot index its output', async () => {
   const f = fixture();
   const runRemoteFile = vi.fn(async () => ({ content: [{ type: 'text', text: 'Confirmed remote success' }], details: { on: target } }));
-  const indexLargeOutput = vi.fn(() => { throw new Error('test index error'); });
   const { invoke, handlers } = register(f, {
-    runRemoteFile, indexLargeOutput, config: { ...DEFAULT_ROUTING_CONFIG, autoIndexThreshold: 1 },
+    runRemoteFile, config: { ...DEFAULT_ROUTING_CONFIG, autoIndexThreshold: 1 },
   });
   const input = { on: target, path: f.path, description, content: 'new' };
   const result = await invoke('write', input);
+  f.db.prepare("CREATE TRIGGER fail_queue BEFORE INSERT ON embed_queue BEGIN SELECT RAISE(ABORT, 'queue failure'); END").run();
   const patch = handlers.get('tool_result')!({ ...result, toolName: 'write', toolCallId: 'call-write', parentToolCallId: 'parent', input });
   expect(patch?.isError).not.toBe(true);
   expect(text(patch)).toMatch(/Confirmed remote success.*local activity accounting/s);
   expect(listEvents(f.db, { phase: 'after' })).toMatchObject([{ payload: { parentToolCallId: 'parent' } }]);
-  expect(indexLargeOutput).toHaveBeenCalledTimes(1);
+  expect((f.db.prepare('SELECT COUNT(*) AS n FROM content').get() as { n: number }).n).toBe(0);
   expect(runRemoteFile).toHaveBeenCalledTimes(1);
 });

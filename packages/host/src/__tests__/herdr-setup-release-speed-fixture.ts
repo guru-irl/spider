@@ -64,8 +64,7 @@ export async function nativeKeysFixture(version: Release, coreTransport: CoreTra
       const isKeyMap = (file: { path: string }) => file.path === path;
       return {
         ...parts,
-        finalizeLook: async (request, context, staged) =>
-          (await parts.finalizeLook?.(request, context, staged) ?? staged).filter(isKeyMap),
+        stageLook: async (request, context, mode) => (await parts.stageLook(request, context, mode)).filter(isKeyMap),
         installFiles: async (request, context) => (await parts.installFiles(request, context)).filter(isKeyMap),
         verify: verifyItem(f.ports, 'keys'),
       };

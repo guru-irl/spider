@@ -9,6 +9,8 @@ import * as doctor from '../setup/doctor.js';
 import { HerdrLabelContract } from '../contracts.js';
 import { parkFocusedTerminal } from '../../assets/pane/park.js';
 import type { AgentTerminal } from '../../assets/agents/children.js';
+import { cleanup } from '../../../host/src/__tests__/herdr-setup-fixture.js';
+import { focusedSetupFixture } from '../../../host/src/__tests__/herdr-setup-focused-fixture.js';
 
 vi.mock('node:child_process', async importOriginal => {
   const actual = await importOriginal<typeof import('node:child_process')>();
@@ -52,8 +54,7 @@ test('refuses an absent native key map and gives the same actionable doctor reas
 });
 
 test('production refuses missing native keys before staging and doctor reports the same reason', async () => {
-  const { cleanup, fixture } = await import('../../../host/src/__tests__/herdr-setup-fixture.js');
-  const f = await fixture();
+  const f = await focusedSetupFixture();
   const path = join(f.h.directories.app, 'keys.json'), settings = join(f.h.directories.app, 'settings.json');
   const before = await readFile(settings);
   await unlink(path);
@@ -116,8 +117,7 @@ test.each([
   ['terminal', 'cmd-shift-w'],
   ['layout:Spider', 'cmd-shift-w'],
 ])('setup and dry-run refuse %s.%s even with overwrite permission', async (section, key) => {
-  const { cleanup, fixture } = await import('../../../host/src/__tests__/herdr-setup-fixture.js');
-  const f = await fixture(), path = join(f.h.directories.app, 'keys.json');
+  const f = await focusedSetupFixture(), path = join(f.h.directories.app, 'keys.json');
   try {
     const keys = JSON.parse(await readFile(path, 'utf8'));
     keys[section] ??= {};
@@ -137,8 +137,7 @@ test.each([
 }, 60_000);
 
 test('reports the required binding even alongside a changed managed key', async () => {
-  const { cleanup, fixture } = await import('../../../host/src/__tests__/herdr-setup-fixture.js');
-  const f = await fixture(), path = join(f.h.directories.app, 'keys.json');
+  const f = await focusedSetupFixture(), path = join(f.h.directories.app, 'keys.json');
   try {
     await setupHerdr(f.request, f.parts);
     const keys = JSON.parse(await readFile(path, 'utf8'));

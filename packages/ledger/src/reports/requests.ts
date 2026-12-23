@@ -35,5 +35,5 @@ export function requestReport(db: Db, owner: Owner, cause: Milestone): RequestId
     db.prepare(`INSERT INTO ledger_report_causes(project, session_id, event_id, group_id) VALUES (?,?,?,?)`)
       .run(project, sessionId, event, group_id);
     return group_id;
-  })();
+  }, "immediate")();
 }

@@ -60,7 +60,7 @@ function session(entries: any[], options: {
   const instance = {
     async start() {
       await emit("session_start");
-      events.emit(INTERCOM_EXTENSION_REGISTER_EVENT, { namespace: "replay", ownerEligible: false, onEvent() {}, onReady(value: IntercomExtensionChannel) { channel = value; } });
+      events.emit(INTERCOM_EXTENSION_REGISTER_EVENT, { namespace: "replay", onEvent() {}, onReady(value: IntercomExtensionChannel) { channel = value; } });
     }, emit, getEntries, sendMessage,
     ask: () => tools.find(tool => tool.name === "intercom")!.execute!("ask", { action: "ask", to: "peer", message: "Question" }, undefined, undefined, context),
     connected: () => channel.snapshot().connected,

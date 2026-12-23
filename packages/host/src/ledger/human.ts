@@ -1,75 +1,31 @@
-import { createHash } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { IconStyle } from "@spider/ui";
-import { createCursors, type Page } from "@spider/ledger";
 import type { DecisionScreenOptions } from "../decisions/screens";
 import { hasDecisionUi, type DecisionSession } from "../decisions/session";
-import { sessionStatusPullRequests } from "../decisions/status-screen";
+import { pullRequestView } from "../decisions/pull-requests";
 import { readPublishedStatus } from "../decisions/needs";
 import type { LedgerGrant } from "./authority";
+import type { ReportRuntime } from "./report-runtime";
 import { registerLedgerCommand, type LedgerCommand } from "./command";
 import { nextPauseDue } from "./summary";
 import { readOwned } from "./owner-read";
 import { mountLedgerStatusScreen, type StatusLifecycle, type StatusSelection, type StatusTarget } from "./status-screen";
 
-const bind = createCursors();
-
-// Native decision storage can differ from the bound worktree. Bind each
-// continuation to the selected reader and the exact retained list as well.
-function continuation(grant: LedgerGrant, kind: string, rows: unknown[], cursor?: string) {
-  const cursors = bind({ reader: `human:${grant.owner.sessionId}`, project: grant.owner.project,
-    authority: JSON.stringify(grant.owner.home), revision: grant.reader.indexRevision,
-    filters: kind + createHash("sha256").update(JSON.stringify(rows)).digest("hex") });
-  const position = cursor ? cursors.open(cursor) : undefined;
-  if (position && "error" in position) throw new Error("Refresh this list");
-  return { cursors, position };
-}
-
-function pullRequests(session: DecisionSession, grant: LedgerGrant, cursor?: string) {
-  const all = sessionStatusPullRequests(session);
-  const { cursors, position } = continuation(grant, "prs", all, cursor);
-  const start = position?.offset ?? 0;
-  for (let count = Math.min(5, all.length - start); count > 0; count--) {
-    const end = start + count;
-    const page = { rows: all.slice(start, end), nextCursor: end < all.length
-      ? cursors.seal({ id: "prs", sortKey: "", offset: end }) : undefined };
-    if (Buffer.byteLength(JSON.stringify(page)) <= 8192) return page;
-  }
-  if (all.length) throw new Error("PR unavailable");
-  return { rows: [] };
-}
-
-function retained(session: DecisionSession, grant: LedgerGrant, cursor?: string): Page {
-  const reports = session.store.retainedStatuses?.();
-  if (!reports) return { error: "History unavailable" };
-  const { cursors, position } = continuation(grant, "retained", reports, cursor);
-  const rows = reports.flatMap(({ version, createdAt, report }) => {
-    const sortKey = String(version);
-    if (position && (version > Number(position.sortKey) || (sortKey === position.sortKey && !position.offset))) return [];
-    const offset = sortKey === position?.sortKey ? position.offset : 0;
-    const text = [report.headline, ...(["done", "now", "next", "risks"] as const)
-      .flatMap(key => (report[key] ?? []).map(line => `${key}: ${line}`))].join("\n");
-    return [{ id: `v${version} · ${new Date(createdAt).toISOString()}`, sortKey, offset,
-      text: offset ? Array.from(text).slice(offset).join("") : text }];
-  });
-  return { cursors, rows };
-}
-
-function publishedWork({ db, owner }: LedgerGrant, target: StatusTarget) {
+function publishedWork({ db, owner, assertCanWrite }: LedgerGrant, target: StatusTarget) {
   return readOwned(db, owner, () => db.prepare(`SELECT 1 FROM ledger_publications p JOIN ledger_report_sections s USING(publication_id)
     JOIN ledger_work w ON w.project=p.project AND w.session_id=p.session_id AND w.id=s.section_id
     WHERE p.project=? AND p.session_id=? AND p.publication_id=? AND s.section_id=?`)
-    .get(owner.project, owner.sessionId, target.reportId, target.workId));
+    .get(owner.project, owner.sessionId, target.reportId, target.workId), assertCanWrite);
 }
 
 // Show a public destination only on explicit selection. Never launch a
 // process, look up today's reference, or use a label as a destination.
-function publishedLink({ db, owner }: LedgerGrant, target: Extract<StatusTarget, { kind: "reference" }>) {
+function publishedLink({ db, owner, assertCanWrite }: LedgerGrant, target: Extract<StatusTarget, { kind: "reference" }>) {
   const value = readOwned(db, owner, () => db.prepare(`SELECT r.value->>'destination' FROM ledger_publications p
     JOIN ledger_report_sections s USING(publication_id), json_each(s.payload,'$.references') r
     WHERE p.project=? AND p.session_id=? AND p.publication_id=? AND s.section_id=? AND r.value->>'id'=?
       AND length(r.value->>'destination')<=512`).pluck()
-    .get(owner.project, owner.sessionId, target.reportId, target.workId, target.referenceId));
+    .get(owner.project, owner.sessionId, target.reportId, target.workId, target.referenceId), assertCanWrite);
   if (typeof value !== "string" || !/^https?:\/\/[^\s@\\\p{Cc}\p{Cf}]+$/iu.test(value)) return;
   try {
     const url = new URL(value);
@@ -80,14 +36,13 @@ function publishedLink({ db, owner }: LedgerGrant, target: Extract<StatusTarget,
 /** Same scoped publication for the Status dock and Herdr's notification list. */
 export function publicationPreview(grant: LedgerGrant | undefined): { at: number; headline: string } | undefined {
   if (!grant) return;
-  try { return readOwned(grant.db, grant.owner, () => readPublishedStatus(grant.db, grant.owner)); }
+  try { return readOwned(grant.db, grant.owner, () => readPublishedStatus(grant.db, grant.owner), grant.assertCanWrite); }
   catch { return; }
 }
 
 export function registerHumanLedger(pi: Pick<ExtensionAPI, "registerCommand">,
   current: (ctx: ExtensionContext) => LedgerGrant | undefined, active: () => DecisionSession | undefined, iconStyle: IconStyle,
-  hold?: (ctx: ExtensionContext) => string | undefined,
-  reportTable?: () => boolean,
+  reportTable?: () => boolean, reportRefresh?: ReportRuntime["refreshFor"],
 ): {
   command: LedgerCommand;
   status: NonNullable<DecisionScreenOptions["status"]>;
@@ -121,63 +76,87 @@ export function registerHumanLedger(pi: Pick<ExtensionAPI, "registerCommand">,
     }
   }
 
-  // Intro owns its due timer. Don't reopen run history on unrelated database
-  // writes or consult the native PR store when only the header is mounted.
-  function subscribeIntro(refresh: () => void, resolve: () => LedgerGrant | undefined) {
-    let revision: number | undefined;
-    // A failed stamp read (null) must not mask subsequent permission loss (undefined).
-    let stamp: string | null | undefined;
-    function check(initial = false) {
-      const grant = resolve();
-      if (stamp !== null && revision === grant?.reader.indexRevision) return;
-      let next: string | null | undefined;
-      if (grant) {
-        try {
-          next = JSON.stringify(readOwned(grant.db, grant.owner, () => grant.db.prepare(`SELECT
-            (SELECT revision FROM ledger_owners WHERE project=@project AND session_id=@sessionId) AS revision,
-            (SELECT max(version) FROM ledger_publications WHERE project=@project AND session_id=@sessionId) AS publication,
-            EXISTS(SELECT 1 FROM ledger_pending WHERE project=@project AND session_id=@sessionId) AS pending`).get(grant.owner)));
-        } catch { next = null; }
-      }
-      if (!initial && next !== stamp) refresh();
-      revision = grant?.reader.indexRevision;
-      stamp = next;
-    }
-    check(true);
-    return listen(check, refresh);
+  // Always recheck the grant, including when a data read fails.
+  function sample<T>(grant: LedgerGrant, read: () => T) {
+    return readOwned(grant.db, grant.owner, () => { try { return read(); } catch { return undefined; } }, grant.assertCanWrite);
   }
+  // A failed screen check clears its view; the next healthy tick must reload it.
+  let misses = 0;
+  // Human cursors follow this owner's work, not the database-wide host revision.
+  function scoped(resolve: () => LedgerGrant | undefined): { grant?: LedgerGrant; stamp?: string } | undefined {
+    try {
+      const grant = resolve();
+      if (!grant) return;
+      const { db, owner, reader } = grant;
+      const value = sample(grant, () => db.prepare(`SELECT
+          (SELECT revision FROM ledger_owners WHERE project=@project AND session_id=@sessionId) AS revision,
+          (SELECT max(version) FROM ledger_publications WHERE project=@project AND session_id=@sessionId) AS publication,
+          EXISTS(SELECT 1 FROM ledger_pending WHERE project=@project AND session_id=@sessionId) AS pending`)
+          .get(owner) as { revision: number | null; publication: number | null; pending: number });
+      if (!value) return {};
+      return { grant: { ...grant, reader: { ...reader, indexRevision: value.revision ?? 0 } },
+        stamp: JSON.stringify([owner, reader.cursorAuthority, !!reader.incomplete, misses, value]) };
+    } catch { return; }
+  }
+  const humanCurrent = (ctx: ExtensionContext) => {
+    const grant = scoped(() => current(ctx))?.grant;
+    if (!grant) misses++;
+    return grant;
+  };
 
-  function subscribe(refresh: () => void, ctx: ExtensionContext) {
-    let revision: number | undefined;
-    let decisionStamp: string | undefined;
-    let due = Infinity;
+  // Each listener acknowledges only a successful read. Intro has its own due
+  // timer; the screen clock also wakes when a pause becomes due.
+  function subscribeView(refresh: () => false | void, resolve: () => LedgerGrant | undefined,
+    screen: boolean, native?: DecisionSession, repaint?: () => void) {
+    let minute = Math.floor(Date.now() / 60_000);
+    let stamp: string | undefined = "", due = Infinity; // A failed initial sample is not a known absence.
+    let nativeState: { stamp: ReturnType<DecisionSession["store"]["needsStamp"]>; value: string } | undefined;
+    function nativeAdmitted() {
+      try { return !native || active() === native && native.admitted(); } catch { return false; }
+    }
     function check(initial = false) {
-      const grant = current(ctx);
-      let stamp: string | undefined;
-      try {
-        const value = grant && active()?.store.needsStamp();
-        if (value) stamp = `${value.dataVersion}:${value.changes}`;
-      } catch { /* PR storage is independent of the Ledger. */ }
-      if (!initial && revision === grant?.reader.indexRevision && stamp === decisionStamp && Date.now() < due) return;
-      decisionStamp = stamp;
-      revision = grant?.reader.indexRevision;
-      due = Infinity;
-      if (grant) {
+      const now = Math.floor(Date.now() / 60_000);
+      if (now !== minute) { minute = now; repaint?.(); }
+      let value = scoped(resolve);
+      if (!nativeAdmitted()) value = undefined;
+      let nextNative = nativeState;
+      if (value?.grant && native) {
         try {
-          due = readOwned(grant.db, grant.owner, () => nextPauseDue(grant.db, grant.owner, Date.now())) ?? Infinity;
-        } catch { due = 0; }
+          const nativeStamp = native.store.needsStamp();
+          if (!nativeState || nativeState.stamp.source !== nativeStamp.source || nativeState.stamp.dataVersion !== nativeStamp.dataVersion || nativeState.stamp.changes !== nativeStamp.changes) {
+            nextNative = { stamp: nativeStamp, value: JSON.stringify([native.store.readNeeds()?.openDecisions,
+              native.store.listPullRequests().map(pullRequestView), native.store.retainedStatuses?.().map(report => report.version)]) };
+          }
+        } catch { /* Native storage cannot hide a Ledger change or access loss. */ }
+        if (!nativeAdmitted()) value = undefined;
       }
-      if (!initial) refresh();
+      let nextDue = due;
+      const changed = value?.stamp !== stamp || nextNative?.value !== nativeState?.value || Date.now() >= due;
+      if (screen && changed && value?.grant) {
+        try {
+          const { db, owner } = value.grant;
+          const result = sample(value.grant, () => nextPauseDue(db, owner, Date.now()) ?? Infinity);
+          if (result === undefined) return;
+          nextDue = result;
+        } catch { value = undefined; }
+      }
+      if (value && !value.grant) return;
+      if (!initial && changed && refresh() === false) return;
+      stamp = value?.stamp; due = value ? nextDue : Infinity;
+      if (value) nativeState = nextNative;
     }
     check(true);
-    const off = active()?.subscribe(change => { if (change.kind === "pull-requests" || change.kind === "status") check(); });
+    const off = native?.subscribe(change => { if (change.kind === "pull-requests" || change.kind === "status" || change.kind === "answered") check(); });
     return listen(check, refresh, off);
   }
-  const command = registerLedgerCommand(pi, { current, hold, subscribe, iconStyle });
+  const command = registerLedgerCommand(pi, { current: humanCurrent,
+    subscribe: (refresh, ctx, repaint) => subscribeView(refresh, () => current(ctx), true, undefined, repaint), iconStyle });
   function selected(ctx: ExtensionContext) {
-    const grant = hasDecisionUi(ctx) && current(ctx);
+    const grant = hasDecisionUi(ctx) && humanCurrent(ctx);
     const session = active();
-    if (grant && session?.sessionId === grant.owner.sessionId && session.admitted()) return { grant, session };
+    if (grant && session?.sessionId === grant.owner.sessionId && session.admitted()) {
+      try { grant.assertCanWrite(); return { grant, session }; } catch { return; }
+    }
   }
   const status = {
     available: (ctx: ExtensionContext) => !!selected(ctx),
@@ -193,13 +172,20 @@ export function registerHumanLedger(pi: Pick<ExtensionAPI, "registerCommand">,
         if (!live || signal.aborted || live.session !== initial?.session) return;
         const { grant, session } = live;
         const { owner, db, reader } = grant;
-        const pending = readOwned(db, owner, () => db.prepare("SELECT 1 FROM ledger_pending WHERE project=? AND session_id=?")
-          .get(owner.project, owner.sessionId));
-        return { db, owner, table, ownerLabel: "Parent", draft: pending ? "pending" : "idle",
+        let openDecisions: number | undefined;
+        try { openDecisions = session.store.readNeeds()?.openDecisions; }
+        catch { /* Decision storage is independent of the Ledger. */ }
+        return { db, owner, table, openDecisions,
+          get draftPending() { return !!readOwned(db, owner, () => db.prepare("SELECT 1 FROM ledger_pending WHERE project=? AND session_id=?")
+            .get(owner.project, owner.sessionId), grant.assertCanWrite); }, assertCurrent: grant.assertCanWrite,
+          refresh: reportRefresh?.(grant),
           reader: { kind: "human", readerId: `human:${owner.sessionId}`, sessionId: owner.sessionId,
-            project: owner.project, indexRevision: reader.indexRevision, incomplete: reader.incomplete },
-          pullRequests: cursor => pullRequests(session, grant, cursor),
-          retained: cursor => retained(session, grant, cursor),
+            project: owner.project, cursorAuthority: reader.cursorAuthority, indexRevision: reader.indexRevision, incomplete: reader.incomplete },
+          pullRequests: () => session.store.listPullRequests().map(pullRequestView),
+          retained: () => session.store.retainedStatuses?.().map(({ version, createdAt, report }) => ({
+            id: `v${version}`, at: createdAt, lines: [report.headline, ...(["done", "now", "next", "risks"] as const)
+              .flatMap(key => (report[key] ?? []).map(line => `${key}: ${line}`))],
+          })),
           reference: target => publishedLink(grant, target),
           navigate(target) {
             if (target.kind !== "work" || !publishedWork(grant, target)) return;
@@ -208,7 +194,9 @@ export function registerHumanLedger(pi: Pick<ExtensionAPI, "registerCommand">,
           },
         };
       }
-      await mountLedgerStatusScreen(ctx.ui, { authorize, subscribe: refresh => subscribe(refresh, ctx), iconStyle,
+      await mountLedgerStatusScreen(ctx.ui, { authorize, subscribe: (refresh, repaint) => subscribeView(refresh,
+        () => hasDecisionUi(ctx) && active() === initial.session && initial.session.admitted() ? current(ctx) : undefined, true, initial.session, repaint),
+        onPublished: reconcile, iconStyle,
         lifecycle, signal: AbortSignal.any([signal, panel.signal]) });
       if (!work || signal.aborted) return;
       const live = selected(ctx);
@@ -218,5 +206,5 @@ export function registerHumanLedger(pi: Pick<ExtensionAPI, "registerCommand">,
       await command.openWork(ctx, work.workId, signal);
     },
   };
-  return { command, status, subscribeIntro, reconcile, dispose };
+  return { command, status, subscribeIntro: (refresh, resolve) => subscribeView(refresh, resolve, false), reconcile, dispose };
 }

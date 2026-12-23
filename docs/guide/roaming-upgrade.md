@@ -10,19 +10,9 @@ A **hold** means Spider cannot verify that the upgrade is safe. One unverified s
 
 In Pi, run `/doctor`. Look for `Ledger (<scope>) held; run spider roam doctor`. Without a roaming configuration, `spider roam doctor` can report `Roaming is disabled.` That message does not clear the hold. Disabling roaming or removing its configuration does not prove that a machine has never roamed.
 
-## Coordinate a fleet upgrade
+## Deploy a release
 
-Use this path only with a release that exposes the Ledger migration in `spider roam deploy`. Otherwise, use the [standalone offline procedure](#upgrade-roaming-databases-offline). Do not combine the two procedures in one run.
-
-1. On the hub, use `spider roam deploy --approve <archive> --migration ledger-v15` to inspect and approve the exact release and cohort. For non-interactive approval, pass either an answered Decision with `--decision <id>` or `--controller <session-uuid> --archive-code <code>`. Use the first 12 lowercase hex digits of the archive SHA-256. In Pi, the UUID must match the controlling session.
-2. Select a trial and start it with the approved release. The trial stops at the first zero-hold plan and restores the old release. It does not convert databases or install the new release. Keep its receipt and verify that the prior sessions returned.
-3. For conversion, obtain a separate approval and a successful trial for the same final release and scope. The conversion starts from preflight again. If a bound release or policy changes, run a new trial.
-4. When status reports `waiting-for-plan-decision`, check the repeated plan and its window. Run the saved `roam deploy --approve-plan <id>` command to open the approval screen, or append `--plan-sha256 <digest>` to approve the exact `plan` digest without a terminal. The initial approval and the trial receipt do not approve database writes.
-5. Keep the run's private evidence and backups. On each machine, run evidence is under `roam/deploy/runs/<id>` in its Spider global root. Use `spider roam deploy --status <id>` for status and the saved CLI's `roam deploy --resume <id>` to reconcile an interrupted run.
-
-A local commit does not release a Ledger. Before sessions resume, every installed site must use a compatible reader, every planned holder must provide a receipt, and every required root must be released. Empty stores also require holder receipts. The command checks delivery and doctor holds after the permitted services sync. A missing receipt or an unknown process keeps admission closed.
-
-After the first apply intent, do not restore the old release, clear locks, or run a late manual `apply` to repair sync. Preserve the evidence and backups, and use the saved resume command to observe and continue the same approved conversion. An expired window holds new writes until the same cut receives an approved renewal.
+For the fleet release command, see [Deploy Spider](minimal-deploy.md). Keep run evidence and backups.
 
 ## Upgrade roaming databases offline
 

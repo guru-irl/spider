@@ -20,7 +20,7 @@ it('keeps the single-story allowance and only accepts a shorter dispatch deadlin
 
 it.each([
   { ids: ['R18', 'R18-return', 'R10'], minutes: 12, end: 660, deadlines: [190, 360, 650] },
-  { ids: ['R11', 'R19', 'R24'], minutes: 10, end: 540, deadlines: [190, 360, 530] },
+  { ids: ['R11', 'R24-route', 'R24'], minutes: 10, end: 540, deadlines: [190, 360, 530] },
 ])('fits serial hangs and shutdowns before the upload reserve for $ids', ({ ids, minutes, end, deadlines }) => {
   const budget = storyJobBudget(ids);
   expect(budget).toMatchObject({ minutes, reserveSeconds: 60 });
@@ -63,12 +63,12 @@ it('uses one ordered runner call per story, including after a signal or a nonzer
 it('only maps exact single-story invocations and refuses ambiguous roots', () => {
   const invocations = new Map([
     ['aaa111', { options: { ids: ['R24'] } }],
-    ['bbb222', { options: { ids: ['R19'] } }],
-    ['ccc333', { options: { ids: ['R19'] } }],
+    ['bbb222', { options: { ids: ['R24-route'] } }],
+    ['ccc333', { options: { ids: ['R24-route'] } }],
     ['ddd444', { options: { ids: ['R11', 'R24'] } }],
     ['eeeeee', undefined],
     ['../bad', { options: { ids: ['R11'] } }],
     ['ffffff', { options: { ids: 'R11' } }],
   ]);
-  expect(storyRunRoots(['R24', 'R19', 'R11'], invocations)).toEqual(new Map([['R24', 'aaa111']]));
+  expect(storyRunRoots(['R24', 'R24-route', 'R11'], invocations)).toEqual(new Map([['R24', 'aaa111']]));
 });

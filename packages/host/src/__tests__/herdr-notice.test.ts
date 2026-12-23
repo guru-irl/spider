@@ -15,6 +15,7 @@ import { writeFixturePaneEndpoint } from '../../../herdr/src/__tests__/endpoint-
 import { controlConfig } from '../control.js';
 import { mountHerdr, type HerdrMount } from '../herdr/mount.js';
 import { installFastCoreTransport } from './herdr-setup-fast-core.js';
+import { versionedApp } from './herdr-versioned-app.testutil.js';
 
 const coreWatchIntervalMs = 250;
 
@@ -38,9 +39,10 @@ async function fixture(mode: 'fake' | 'hc' = 'fake', install = false) {
   await writeFixturePaneEndpoint(h.root);
   await cp(resolve('packages/herdr/assets'), join(h.root, 'packages/herdr/assets'), { recursive: true });
   await mkdir(join(h.directories.global, 'herdr'), { recursive: true });
+  const appBinary = await versionedApp(h.root, mode === 'fake' ? h.appBinary : join(h.root, 'no-app'));
   await writeFile(standardHerdrConfigPath(h.directories.global), JSON.stringify({ enabled: true,
     core: { binary: h.hcBinary, config: join(h.localEnv.XDG_CONFIG_HOME!, 'herdr-core/config.toml') },
-    app: { binary: mode === 'fake' ? h.appBinary : join(h.root, 'no-app'), home: h.directories.app },
+    app: { binary: appBinary, home: h.directories.app },
     agentDirectory: h.directories.agent, globalRoot: h.directories.global, shellRc: join(h.root, 'shellrc'), spaces: [],
     machines: [{ name: 'remote.invalid', aliases: [], nodePath: process.execPath,
       runtime: { cwd: null, directory: join(h.directories.remote, 'programs'), commands: {} } }] }));

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { readFileSync } from 'node:fs';
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, expect, it, onTestFinished, vi } from 'vitest';
 import * as children from '../../assets/agents/children.js';
 import * as grouping from '../../assets/agents/grouping.js';
 import * as connections from '../../assets/agents/connections.js';
@@ -14,8 +14,10 @@ import { beginPresentationDrag } from '../../assets/agents/move.js';
 import { describeOpenFailure } from '../../assets/shared/open-failure.js';
 import { HerdrLabelContract, type CoreId } from '../contracts.js';
 import { createUiModules } from './strict-mod-api.mjs';
-import { loadPublishedSpacesARecipe, loadSpacesAFiles, replaySpacesARecipe, type SpacesAVersion } from './spaces-a-fixture.js';
-import { replaySpacesBRecipe } from './spaces-b-fixture.js';
+import * as quickExit from '../../assets/agents/quick-exit.js';
+import { italicName } from '../../assets/shared/italic.js';
+import * as sound from '../../assets/mods/spider-panel/sound.js';
+type SpacesAVersion = '0.1.21';
 import { moveRecord, moveReader } from './move-progress-fixture.js';
 
 afterEach(() => vi.restoreAllMocks());
@@ -25,11 +27,7 @@ function agentsFactory(version: SpacesAVersion, presented: boolean, host: Record
   const names = Object.keys(host), key = JSON.stringify([version, presented, names]);
   let factory = agentsFactories.get(key);
   if (!factory) {
-    const recipe = loadPublishedSpacesARecipe(version);
-    const files = presented
-      ? replaySpacesBRecipe(version, loadSpacesAFiles(version), JSON.parse(readFileSync(new URL('../../assets/look/cross-machine-patches.json', import.meta.url), 'utf8')).versions[version])
-      : replaySpacesARecipe(version, loadSpacesAFiles(version), recipe.aFragments, recipe);
-    let source = files.agents!['main.js']!;
+    let source = readFileSync(new URL('../../assets/mods/spider-agents/main.js', import.meta.url), 'utf8');
     source = source.replace(/^(?:\/\* spider-look:[a-z0-9-]+ \*\/)*import .*;\s*$/gm, '').replace('export default class ', 'class ');
     const name = /class (\w+) extends View/.exec(source)![1];
     factory = new Function('host', `const { ${names.join(', ')} } = host; ${source}; return ${name};`) as (host: Record<string, any>) => any;
@@ -60,7 +58,7 @@ function fixture(version: SpacesAVersion, count: number, finished: number, prese
     const owner = { sessionId, generation: 'gen', terminal: { coreId: 'core', terminalId: address, address, socket: 'socket', sessionNamespace: 'fixture' }, cwd: 'fixture', sessionFile: null, name: `Owner ${i}` };
     state.feeds.push({ version: 2, sessionId, generation: 'gen', revision: 1, updatedAt: now, owner, placement: null, lifecycle: 'live', status: { native: 'working', effective: 'working', message: null }, runs: { rows, total: rows.length, truncated: false }, ledger: { ready: true, active: 0, paused: 0, ended: 0, due: 0, review: 0, total: 0, staleReport: false, rows: [], truncated: false }, triggers: [], pace: { scope: 'shared', used: null, budget: null, projected: null, remaining: null, periodStart: null, periodEnd: null, updatedAt: null, unavailableReason: 'fixture' }, approvals: [], notifications: [], ipc: { address: 'ipc', capabilityFile: 'capability' }, errors: [] });
   }
-  const watches: { fire: () => void }[] = [], after: { callback: (cx: any) => unknown; cancelled: boolean }[] = [];
+  const after: { callback: (cx: any) => unknown; cancelled: boolean }[] = [];
   const timers: { ms: number; callback: (cx: any) => unknown }[] = [];
   const cx: any = {
     notify() { notifications++; }, stop_propagation() {},
@@ -78,17 +76,17 @@ function fixture(version: SpacesAVersion, count: number, finished: number, prese
     const source = readFileSync(new URL(`../../assets/${asset}`, import.meta.url), 'utf8').replace(/^import .*;\s*$/gm, '').replace(/^export /gm, '');
     return new Function('div', 'h_flex', 'v_flex', 'cleanDisplayName', `${source}; return { ${names} };`)(kit.div, base.h_flex, base.v_flex, feed.cleanDisplayName);
   };
-  const moves = version === '0.1.18' && presented ? {
+  const moves = {
     ...moveExports('shared/move-progress.js', 'createMoveDisplays, movePopupBounds, selectMoveRows'),
     ...moveExports('agents/move-rows.js', 'renderMoveRow, renderMoveStatus, withMoveDetail'),
-  } : {};
+  };
   const palette = new Proxy({}, { get: (_, key) => key === 'selected' ? '#29292a' : '#808080' });
   const config = { modId: 'spider-agents', feedRoot: 'feeds', nodePath: 'node', cliPath: 'cli', labelContract: contract, ...(presented ? { paneServiceConfigured: true } : {}), retention: { completedRows: 50, completedHours: 24 } };
   const openPopups = new Map<string, unknown>();
-  let overlaySequence = 0, sharedWrites = 0;
+  let overlaySequence = 0, sharedWrites = 0; const sharedWriteKeys: string[] = [];
   const storage = new Map<string, string>(), storageWrites: [string, string][] = [];
   const host: Record<string, any> = {
-    ...children, ...grouping, ...connections, ...consoleGroups, ...look, ...feed, ...navigation, ...paneServiceState, ...kit, ...base, ...moves, beginPresentationDrag,
+    ...children, ...grouping, ...connections, ...consoleGroups, ...quickExit, ...sound, ...look, ...feed, ...navigation, ...paneServiceState, ...kit, ...base, ...moves, beginPresentationDrag, italicName, SpiderItalicTextView: base.TextView,
     projectAgentChildren: (...args: Parameters<typeof children.projectAgentChildren>) => { const rows = children.projectAgentChildren(...args); projections++; projectedFinished += rows.filter(row => row.retained).length; return rows; },
     projectNavigation: (snapshot: Parameters<typeof navigation.projectNavigation>[0]) => {
       navigationProjections++;
@@ -107,9 +105,9 @@ function fixture(version: SpacesAVersion, count: number, finished: number, prese
       return { feeds: state.feeds, errors: state.errors, moves: state.moves };
     }, contentTimes: () => new Map(state.feeds.map((item: any) => [item.sessionId, item.contentAt ?? item.updatedAt])),
     stamps: () => new Map(state.feeds.map((item: any) => [item.sessionId, String(item.stamp ?? item.revision)])), close: async () => {} }),
-    initMoveMenu() {}, renderMoveMenu() {}, herdr: { checking: () => false, settings: () => ({ zoom: 1 }), notify() {} }, props: () => config,
+    initMoveMenu() {}, renderMoveMenu() {}, spiderPlaySound() {}, spiderPostToast() {}, herdr: { checking: () => false, settings: () => ({ zoom: 1 }), notify() {} }, props: () => config,
     agents: () => { agentReads++; return structuredClone(state.agents); }, terminals: () => structuredClone(state.terminals), panes: () => structuredClone(state.panes), spaces: () => structuredClone(state.spaces), machines: () => structuredClone(state.machines),
-    focused: () => structuredClone(state.focus), theme: () => palette, shared: (key: string) => sharedState.get(key) ?? null, setShared: (key: string, value: unknown) => { sharedWrites++; sharedState.set(key, value); }, setAgentOrder() {},
+    focused: () => structuredClone(state.focus), theme: () => palette, shared: (key: string) => sharedState.get(key) ?? null, setShared: (key: string, value: unknown) => { sharedWrites++; sharedWriteKeys.push(key); sharedState.set(key, value); }, setAgentOrder() {},
     layout: () => ({ id: 'root', type: 'row', children: [
       { id: 'sidebar', size: { px: state.sidebarWidth ?? 268 } },
       { id: 'work', type: 'column', children: [{ id: 'work-body', type: 'row', children: [{ id: 'main' }] }] },
@@ -118,11 +116,7 @@ function fixture(version: SpacesAVersion, count: number, finished: number, prese
       sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
     } },
     run: (...args: unknown[]) => { runCalls.push(args); }, openOverlay(spec: unknown) { const id = `overlay-${++overlaySequence}`; openPopups.set(id, spec); return id; }, closeOverlay(id: string) { openPopups.delete(id); }, nextCommand,
-    watchFolder: () => {
-      let fire!: () => void;
-      const promise = new Promise<void>(resolve => { fire = resolve; });
-      watches.push({ fire }); return Object.assign(promise, { cancel() {} });
-    },
+    watchFolder: () => new Promise(() => {}), readTextFile: async () => null,
     exec: async (...args: unknown[]) => { execCalls.push(args); return { code: 0, stdout: '{}' }; }, hc: async (args: string[]) => ({ code: 0, stdout: JSON.stringify(args[0] === 'server' ? { core: { id: 'core' } } : { machines: state.inventory }) }),
     localStorage: { getItem: (key: string) => storage.get(key) ?? null, setItem: (key: string, value: string) => { storageWrites.push([key, value]); storage.set(key, value); }, removeItem: (key: string) => storage.delete(key) },
   };
@@ -138,10 +132,12 @@ function fixture(version: SpacesAVersion, count: number, finished: number, prese
   const render = () => { rendering = true; try { return view.render(cx); } finally { rendering = false; } };
   const text = (node: any): string[] => typeof node === 'string' ? [node] : node && typeof node === 'object' ? (node.items ?? []).flatMap(text) : [];
   return {
-    state, config, view, cx, watches, timers, flush, step, render, text, storage, storageWrites, sharedState, execCalls, runCalls, openPopups,
+    state, config, view, cx, timers, flush, step, render, text,
+    pollFeeds() { timers.find(timer => timer.ms === 1000)!.callback(cx); }, storage, storageWrites, sharedState, execCalls, runCalls, openPopups,
     find: findRow,
     get feedReads() { return feedReads; },
     get sharedWrites() { return sharedWrites; },
+    sharedWritesFor(key: string) { return sharedWriteKeys.filter(written => written === key).length; },
     get historyReads() { return historyReads; },
     get allHistoryReads() { return allHistoryReads; },
     get notifications() { return notifications; },
@@ -154,7 +150,7 @@ function fixture(version: SpacesAVersion, count: number, finished: number, prese
   };
 }
 
-for (const version of ['0.1.13', '0.1.16', '0.1.18'] as const) {
+for (const version of ['0.1.21'] as const) {
   for (const presented of [false, true]) {
     it(`${version} ${presented ? 'B' : 'A'}: updates space reading order without detaching children or pins`, async () => {
       const h = fixture(version, 6, 1, presented);
@@ -207,7 +203,7 @@ for (const version of ['0.1.13', '0.1.16', '0.1.18'] as const) {
 }
 
 it('keeps one move row in the composed sidebar when the terminal exits or the sidebar narrows', async () => {
-  const h = fixture('0.1.18', 1, 0, true), now = Date.now();
+  const h = fixture('0.1.21', 1, 0, true), now = Date.now();
   try {
     h.state.feeds[0].owner.name = 'spiderman';
     h.state.terminals[0].labels['spider.kind'] = 'session';
@@ -236,7 +232,7 @@ it('keeps one move row in the composed sidebar when the terminal exits or the si
 
 it('polls the helper every five seconds when moves is empty and every second while a move is live', async () => {
   let now = 1_000_000; vi.spyOn(Date, 'now').mockImplementation(() => now);
-  const h = fixture('0.1.18', 1, 0, true); h.state.moves = {};
+  const h = fixture('0.1.21', 1, 0, true); h.state.moves = {};
   const tick = async () => { now += 1000; await h.timers.find(timer => timer.ms === 1000)!.callback(h.cx); await h.flush(); };
   try {
     await h.ready(); const before = h.feedReads, notices = h.notifications;
@@ -263,7 +259,7 @@ it('polls the helper every five seconds when moves is empty and every second whi
 it.each([['arrival', 'relocated'], ['already home', null]])('uses the fast cadence until the %s notice closes', async (_label, outcome) => {
   const start = 1_000_000;
   let now = start; vi.spyOn(Date, 'now').mockImplementation(() => now);
-  const h = fixture('0.1.18', 1, 0, true);
+  const h = fixture('0.1.21', 1, 0, true);
   h.state.moves = { s0: moveRecord({ sessionId: 's0', updatedAt: start, startedAt: start - 3000,
     state: 'settled', outcome, ...(outcome ? { phase: 'done', finishedAt: start } : { phase: 'starting' }), phaseStartedAt: start,
     step: undefined, stepStartedAt: undefined, availability: { state: 'running', machineLabel: 'Build box', homeEpoch: 5 } }) };
@@ -284,7 +280,7 @@ it.each([['arrival', 'relocated'], ['already home', null]])('uses the fast caden
 it.each([['one active move', 1, false], ['four concurrent moves', 4, false], ['a settled failure', 1, true]] as const)(
   'keeps the existing render budget at one-second polls with %s', async (_label, count, failed) => {
     let now = 1_000_000; vi.spyOn(Date, 'now').mockImplementation(() => now);
-    const h = fixture('0.1.18', 100, 48, true);
+    const h = fixture('0.1.21', 100, 48, true);
     for (let i = 0; i < count; i++) h.state.terminals[i * 2].labels['spider.kind'] = 'session';
     const moves = (revision: number) => Object.fromEntries(Array.from({ length: count }, (_, i) => [`s${i}`, moveRecord({
       sessionId: `s${i}`, requestId: `77777777-7777-4777-8777-77777777777${i}`, revision, updatedAt: now, elapsedMs: 12_300,
@@ -323,7 +319,7 @@ it.each([['one active move', 1, false], ['four concurrent moves', 4, false], ['a
 const leftoverHomesKey = 'spider.leftover-homes';
 const leftoverHome = { machine: 'box-1.invalid', coreId: 'core-box' as CoreId };
 function leftoverHomeFixture(initialShared?: [string, unknown][]) {
-  const h = fixture('0.1.18', 1, 0, true, initialShared);
+  const h = fixture('0.1.21', 1, 0, true, initialShared);
   h.state.feeds[0].lifecycle = 'closed';
   const snapshot = { version: 1 as const, kind: 'snapshot' as const, complete: true, omittedRows: 0, revision: 1,
     rows: [], presentations: [], machines: [], targetFacts: {}, sessionHomes: { s0: leftoverHome } };
@@ -422,10 +418,10 @@ it('a reloaded sidebar uses the shared timestamp and clears a published home onc
   onTestFinished(close);
   await h.ready();
   await tick();
-  expect.soft(h.sharedWrites).toBe(0);
+  expect.soft(h.sharedWritesFor(leftoverHomesKey)).toBe(0);
   expect.soft(h.sharedState.get(leftoverHomesKey)).toEqual(published);
   await close();
-  expect(h.sharedWrites).toBe(1);
+  expect(h.sharedWritesFor(leftoverHomesKey)).toBe(1);
   expect(h.sharedState.get(leftoverHomesKey)).toBeNull();
 });
 
@@ -466,7 +462,7 @@ it('exposes stable content stamps while heartbeats change and new content replac
 
 function localInventory(count = 1) {
   const start = 1_000_000, clock = vi.spyOn(Date, 'now').mockReturnValue(start);
-  const h = fixture('0.1.18', count, 0, true);
+  const h = fixture('0.1.21', count, 0, true);
   const rows = h.state.feeds.map(({ owner }: any, i: number) => ({
     sessionId: owner.sessionId, generation: owner.generation, owner, name: owner.name, status: 'working', updatedAt: start,
     target: { ...owner.terminal, address: `core/t${i}`, createdMs: 1, identityLabels: {}, alias: null, machineId: null,
@@ -521,7 +517,7 @@ it('moves the selected agent on the first frame of a same-tab pane switch', asyn
   expect(selected()).toEqual(['core/t1']);
 });
 
-for (const version of ['0.1.13', '0.1.16', '0.1.18'] as const) {
+for (const version of ['0.1.21'] as const) {
   it(`${version}: follows a pane switch while the sidebar is collapsed without a pane service`, async ({ onTestFinished }) => {
     const h = fixture(version, 2, 0);
     onTestFinished(() => h.view.close());
@@ -706,7 +702,7 @@ it('requires one local claim on the native terminal across pane rows and live fe
   } finally { await h.view.close(); }
 });
 
-it.each(['old session label', 'no session file', 'reader failure', 'newer pane content'])('keeps confirmed idle content past the heartbeat deadline: %s', async scenario => {
+it.each(['old session label', 'no session file'])('keeps confirmed idle content past the pane content deadline: %s', async scenario => {
   const h = localInventory();
   const row = h.snapshot.rows[0];
   row.status = 'idle';
@@ -715,21 +711,31 @@ it.each(['old session label', 'no session file', 'reader failure', 'newer pane c
   try {
     await h.ready();
     const elapsed = feed.FEED_DISCONNECT_MS + 5000;
-    if (scenario === 'reader failure') h.state.throwFeed = true;
-    else if (scenario === 'newer pane content') h.state.feeds = [{ ...h.state.feeds[0], updatedAt: h.start - 1 }];
-    else h.state.feeds = [{ ...h.state.feeds[0], contentAt: h.start, updatedAt: h.start + elapsed }];
+    h.state.feeds = [{ ...h.state.feeds[0], contentAt: h.start, updatedAt: h.start + elapsed }];
     await h.refresh(elapsed);
     expect(h.parent()).toBe('idle');
     expect(h.children()).toMatchObject([{ runId: 'live0', status: 'working' }]);
-    if (scenario === 'reader failure') {
-      h.state.paneSnapshot = null;
-      await h.refresh(elapsed * 2);
-      expect(h.parent()).toBe('disconnected');
-      h.state.paneSnapshot = h.snapshot;
-      await h.refresh(elapsed * 3);
-      expect(h.parent()).toBe('idle');
-    }
+
   } finally { await h.view.close(); }
+});
+
+it.each(['reader failure', 'older feed'])('does not count workers from expired pane data with %s', async scenario => {
+  const h = localInventory();
+  onTestFinished(() => h.view.close());
+  await h.ready();
+  h.find(h.render(), 'fold-left-core/t0').events.on_click({}, h.cx);
+  const row = () => h.find(h.render(), 'ag-core/t0');
+  expect(h.text(row())).toContain('1');
+  // The pane service answers, but keeps returning the original row.
+  if (scenario === 'reader failure') h.state.throwFeed = true;
+  else h.state.feeds = [{ ...h.state.feeds[0], updatedAt: h.start - 1 }];
+  await h.refresh(feed.FEED_DISCONNECT_MS + 1000);
+  expect(h.text(row())).toContain('Disconnected');
+  expect(h.text(row())).not.toContain('1');
+  h.state.throwFeed = false;
+  h.state.feeds = [{ ...h.idle, updatedAt: h.start + 26_000 }];
+  await h.refresh(26_000);
+  expect(h.text(row())).not.toContain('Disconnected');
 });
 
 it.each(['missing', 'closed', 'wrong generation', 'expired', 'unrelated error', 'owner read error'])('checks the local heartbeat independently of other owners: %s', async scenario => {
@@ -741,9 +747,8 @@ it.each(['missing', 'closed', 'wrong generation', 'expired', 'unrelated error', 
     if (scenario === 'wrong generation') h.state.feeds = [{ ...h.idle, generation: 'other', owner: { ...h.idle.owner, generation: 'other' } }];
     if (scenario.endsWith('error')) h.state.errors = [{ source: scenario === 'owner read error' ? 's0' : 'other', message: 'Unavailable' }];
     await h.refresh(feed.FEED_DISCONNECT_MS + 1);
-    const status = scenario === 'owner read error' ? 'working' : 'disconnected';
-    expect(h.parent()).toBe(status);
-    expect(h.children()).toMatchObject([{ status, retained: false }]);
+    expect(h.parent()).toBe('disconnected');
+    expect(h.children()).toMatchObject([{ status: 'disconnected', retained: false }]);
     h.state.errors = [];
     h.state.feeds = [{ ...h.idle, updatedAt: h.start + 30000 }];
     await h.refresh(30000);
@@ -901,7 +906,7 @@ it('marks stale local activity disconnected without counting it as finished or c
 });
 
 it('projects a large owner history without repeatedly traversing the history', () => {
-  const h = fixture('0.1.13', 1, 400);
+  const h = fixture('0.1.21', 1, 400);
   let reads = 0;
   const source = h.state.feeds[0];
   const rows = new Proxy(source.runs.rows, { get(target, key, receiver) {
@@ -917,7 +922,7 @@ it('projects a large owner history without repeatedly traversing the history', (
 });
 
 it('counts collapsed finished runs without projecting their rows', () => {
-  const h = fixture('0.1.13', 1, 400);
+  const h = fixture('0.1.21', 1, 400);
   const summary: { hiddenFinished?: number } = {};
   const rows = children.projectAgentChildren(h.state.terminals, h.state.feeds, 't0', HerdrLabelContract,
     { now: Date.now(), completedRows: 50, finishedSummary: summary });
@@ -929,7 +934,7 @@ it('counts collapsed finished runs without projecting their rows', () => {
 
 it.each([['run0-0', 2, true], ['run0-3', 2, false], ['run0-3', 4, true]] as const)(
   'retains a finished run %s only when its live child and retention require it', (runId, limit, retained) => {
-    const h = fixture('0.1.13', 1, 4), now = Date.now();
+    const h = fixture('0.1.21', 1, 4), now = Date.now();
     h.state.terminals.push({ address: 'remote/job', parent: 't0', state: 'live', status: 'working',
       labels: { 'spider.kind': 'exec', 'spider.session': 's0', 'spider.job': 'job', 'spider.run': runId, 'spider.machine': 'box-1.invalid' } });
     const options = { now, completedRows: limit }, summary: { hiddenFinished?: number } = {};
@@ -943,7 +948,7 @@ it.each([['run0-0', 2, true], ['run0-3', 2, false], ['run0-3', 4, true]] as cons
 );
 
 it('counts deduplicated finished runs and respects equal-time retention ties', () => {
-  const h = fixture('0.1.13', 1, 4), now = Date.now(), runs = h.state.feeds[0].runs.rows;
+  const h = fixture('0.1.21', 1, 4), now = Date.now(), runs = h.state.feeds[0].runs.rows;
   for (const run of runs.slice(1)) run.finishedAt = now - 1000;
   runs.push({ ...runs[1], name: 'duplicate' });
   h.state.terminals.push({ address: 'remote/job', parent: 't0', state: 'live', status: 'working',
@@ -958,7 +963,7 @@ it('counts deduplicated finished runs and respects equal-time retention ties', (
 });
 
 it('preserves visible row order when a finished duplicate becomes active', () => {
-  const h = fixture('0.1.13', 1, 0), now = Date.now(), active = h.state.feeds[0].runs.rows[0];
+  const h = fixture('0.1.21', 1, 0), now = Date.now(), active = h.state.feeds[0].runs.rows[0];
   h.state.feeds[0].runs.rows = [{ ...active, status: 'done', finishedAt: now - 1000 }, active];
   h.state.terminals.push({ address: 'remote/job', parent: 't0', state: 'live', status: 'working',
     labels: { 'spider.kind': 'exec', 'spider.session': 's0', 'spider.job': 'job', 'spider.machine': 'box-1.invalid' } });
@@ -971,7 +976,7 @@ it('preserves visible row order when a finished duplicate becomes active', () =>
 });
 
 it('does not count a retained terminal hidden under a folded finished run', () => {
-  const h = fixture('0.1.13', 1, 4), now = Date.now();
+  const h = fixture('0.1.21', 1, 4), now = Date.now();
   h.state.terminals.push({ address: 'remote/old-console', parent: 't0', state: 'finished', status: 'idle', finishedAt: now - 2000,
     labels: { 'spider.kind': 'remote-console', 'spider.session': 's0', 'spider.run': 'run0-0', 'spider.machine': 'box-1.invalid' } });
   const summary: { hiddenFinished?: number } = {};
@@ -983,7 +988,7 @@ it('does not count a retained terminal hidden under a folded finished run', () =
 });
 
 it('counts deferred history only through expanded subagent ancestors', () => {
-  const h = fixture('0.1.13', 1, 0), first = h.state.feeds[0].runs.rows[0], now = Date.now();
+  const h = fixture('0.1.21', 1, 0), first = h.state.feeds[0].runs.rows[0], now = Date.now();
   for (const [id, parent] of [['done-parent', 'v0'], ['done-child', 'done-parent-viewer']] as const) {
     h.state.feeds[0].runs.rows.push({ ...first, id, status: 'done', finishedAt: now - 1000, viewer: `${id}-viewer` });
     h.state.terminals.push({ address: `${id}-viewer`, parent, state: 'finished', status: 'idle', finishedAt: now - 1000, exitCode: 0, reason: 'exited',
@@ -1003,7 +1008,7 @@ it('counts deferred history only through expanded subagent ancestors', () => {
 });
 
 it('can resolve parked owners without projecting their children', () => {
-  const h = fixture('0.1.13', 1, 48);
+  const h = fixture('0.1.21', 1, 48);
   h.state.agents[0].pane = null;
   h.state.panes = [];
   const snapshot = { ...h.state, coreId: 'core', destination: null, contract: HerdrLabelContract,
@@ -1015,7 +1020,7 @@ it('can resolve parked owners without projecting their children', () => {
 });
 
 it('0.1.18 sidebar insets Agents and draws a square child branch', async () => {
-  const h = fixture('0.1.18', 1, 0);
+  const h = fixture('0.1.21', 1, 0);
   const nodes = (node: any): any[] => node && typeof node === 'object' ? [node, ...(node.items ?? []).flatMap(nodes)] : [];
   try {
     await h.ready();
@@ -1034,7 +1039,7 @@ it('0.1.18 sidebar insets Agents and draws a square child branch', async () => {
   } finally { await h.view.close(); }
 });
 
-for (const version of ['0.1.13', '0.1.16'] as const) {
+for (const version of ['0.1.21'] as const) {
   it(`${version}: bounds saved expansions and prunes only after a complete feed load`, async () => {
     const h = fixture(version, 1, 0), first = h.state.feeds[0].runs.rows[0];
     const find = (node: any, id: string): any => node?.styles?.id?.[0] === id ? node : node?.items?.map((item: any) => find(item, id)).find(Boolean);
@@ -1136,7 +1141,7 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
       await h.ready();
       h.storage.set('spider.subagents.expanded', '["gone"]');
       reloaded = new h.view.constructor(); reloaded.init({}, h.cx);
-      reloaded.spiderFeeds = h.state.feeds; reloaded.spiderFeedsLoaded = true; reloaded.spiderFeedComplete = true;
+      reloaded.spiderFeeds = h.state.feeds; reloaded.spiderFeedComplete = true;
       reloaded.render(h.cx);
       expect(h.storage.get('spider.subagents.expanded')).toBe('["gone"]');
       await h.flush();
@@ -1914,7 +1919,7 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
       await h.ready(); const before = h.text(h.render()); await h.flush();
       const feed = h.state.feeds[0];
       h.state.feeds[0] = { ...feed, revision: 2, owner: { ...feed.owner, name: 'Updated owner' } };
-      h.view.spiderReloadAt = -Infinity; h.watches.at(-1)!.fire();
+      h.view.spiderReloadAt = -Infinity; h.pollFeeds();
       for (let i = 0; i < 10; i++) await Promise.resolve();
       await h.step();
       expect(h.text(h.render())).toEqual(before);
@@ -1980,7 +1985,7 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
       const first = h.state.feeds[0];
       h.state.feeds[0] = { ...first, stamp: 'changed-content', updatedAt: now,
         runs: { ...first.runs, rows: first.runs.rows.map((row: any, i: number) => i ? row : { ...row, name: 'Updated child' }) } };
-      h.watches.at(-1)!.fire(); await h.flush();
+      h.pollFeeds(); await h.flush();
       expect(h.text(h.render())).toContain('Updated child');
       expect(h.view.spiderModel.rows.get('t1')).toBe(unaffected);
       expect(h.notifications).toBe(before + 2);
@@ -1997,7 +2002,7 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
       now += 5000;
       h.state.feeds[0] = { ...h.state.feeds[0], revision: 2, updatedAt: now, lifecycle: 'closed', ipc: null };
       h.state.terminals[1].state = 'finished';
-      h.watches.at(-1)!.fire();
+      h.pollFeeds();
       for (let i = 0; i < 10; i++) await Promise.resolve();
       expect(h.view.spiderFeeds[0].lifecycle).toBe('closed');
       row.events.on_click({}, h.cx); await Promise.resolve();
@@ -2022,7 +2027,7 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
       expect(h.text(h.render())).toContain('Disconnected'); await h.flush();
       expect(h.notifications).toBe(before + 2);
       h.state.feeds[0] = { ...h.state.feeds[0], updatedAt: now };
-      h.watches.at(-1)!.fire(); await h.flush();
+      h.pollFeeds(); await h.flush();
       expect(h.text(h.render())).not.toContain('Disconnected');
       expect(h.notifications).toBe(before + 3);
     } finally { await h.view.close(); }
@@ -2071,7 +2076,7 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
       now += 5000;
       h.state.feeds[0] = { ...h.state.feeds[0], revision: 2, updatedAt: now,
         status: { ...h.state.feeds[0].status, effective: 'blocked' } };
-      h.watches.at(-1)!.fire(); await h.flush();
+      h.pollFeeds(); await h.flush();
       expect(h.view.spiderModel.parked[0].status).toBe('blocked');
       expect(h.notifications).toBe(before + 1);
     } finally { await h.view.close(); }
@@ -2085,27 +2090,27 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
     expect(h.notifications).toBe(before);
   });
 
-  it(`${version}: does not request renders for unchanged feed-watch bursts`, async () => {
+  it(`${version}: does not request renders on unchanged feed refreshes`, async () => {
     let now = 1000000; vi.spyOn(Date, 'now').mockImplementation(() => now);
     const h = fixture(version, 1, 2);
     try {
       await h.ready(); h.render(); await h.flush();
       const before = h.notifications;
-      for (let i = 0; i < 5; i++) { h.watches.at(-1)!.fire(); await h.flush(); }
+      for (let i = 0; i < 5; i++) { h.pollFeeds(); await h.flush(); }
       expect(h.notifications).toBe(before);
       const rows = h.view.spiderModel.rows.get('t0');
       now += 5000;
       h.state.feeds = [{ ...h.state.feeds[0], updatedAt: now }];
-      h.watches.at(-1)!.fire(); await h.flush();
+      h.pollFeeds(); await h.flush();
       expect(h.notifications).toBe(before);
       expect(h.view.spiderModel.rows.get('t0')).toBe(rows);
       now += 5000;
       h.state.feeds = [{ ...h.state.feeds[0], revision: 2, updatedAt: now, status: { ...h.state.feeds[0].status, message: 'not shown' } }];
-      h.watches.at(-1)!.fire(); await h.flush();
+      h.pollFeeds(); await h.flush();
       expect(h.notifications).toBe(before);
       now += 5000;
       h.state.feeds = [{ ...h.state.feeds[0], revision: 3, updatedAt: now, owner: { ...h.state.feeds[0].owner, name: 'Renamed' } }];
-      h.watches.at(-1)!.fire(); await h.flush();
+      h.pollFeeds(); await h.flush();
       expect(h.notifications).toBe(before + 1);
       expect(h.text(h.render())).toContain('Renamed');
     } finally { await h.view.close(); }

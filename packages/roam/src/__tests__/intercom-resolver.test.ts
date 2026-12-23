@@ -44,7 +44,7 @@ it.each([
   const sdk = layout === "symlink" ? join(root, "linked-sdk.js") : join(sdkDir, "index.js");
   if (layout === "symlink") symlinkSync(join(sdkDir, "index.js"), sdk);
   const result = await inspectIntercomReadiness({ agentDir, release, sdk, cwd: root });
-  expect(result).toEqual({ intercomUnique: true, legacyDrained: false, federation: false,
-    intercomEvidence: { settings: "settings-unique", legacy: "legacy-drained-offline", federation: "intercom-broker-unavailable", otherExtensions: [] } });
+  expect(result).toEqual({ intercomUnique: true, legacyDrained: false, intercomLink: false,
+    intercomEvidence: { settings: "settings-unique", legacy: "legacy-drained-offline", intercomLink: "intercom-broker-unavailable", otherExtensions: [] } });
   expect(readFileSync(marker, "utf8").trim().split("\n").sort()).toEqual(expectedImports);
 });

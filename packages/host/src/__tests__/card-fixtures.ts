@@ -97,10 +97,6 @@ export function cardFixtures(): CardFixture[] {
   const ledger = (name: string, args: { op: string; id?: string }, details: ToolReply["details"]) =>
     tool(`ledger ${name}`, { action: "ledger", ...args }, details, { runIds: details.rows.map(row => row.id) });
   const defaultEntry = { provider: "github-copilot", id: "gpt-6.2-sol", tier: "standard", available: true, thinking: true, vision: true, ctx: 128000, speed: 2, costHint: 2 };
-  const insights = {
-    nodes: [{ id: memoryId, label: "Verify the manifest", kind: "memory", category: "convention" }],
-    edges: [], stats: { nodes: 1, edges: 0, linkedPct: 0 },
-  };
   return [
     tool("exec", { action: "exec", code: commands.join("\n") }, exec, { callDetails: true }),
     tool("exec file", { action: "exec_file", path: "scripts/check-manifest.sh", on: "build.invalid" }, exec, { callDetails: true }),
@@ -184,8 +180,6 @@ export function cardFixtures(): CardFixture[] {
     tool("schedule", { action: "schedule", name: "check-release" }, { name: "check-release", delaySeconds: 300 }, { text: "Scheduled check-release in 5 minutes." }),
     control("doctor", { command: "doctor" }, { ok: true, lines: ["## spider doctor", "- storage: open", "- vector recall: queue empty"] }),
     control("doctor failed", { command: "doctor" }, { ok: false, lines: ["## spider doctor", "- storage: unavailable"] }, { isError: true }),
-    control("insights", { command: "insights" }, insights, { runIds: [memoryId] }),
-    control("insights linked", { command: "insights" }, { ...insights, edges: [{ source: "Verify the manifest", target: "check-packaging" }], stats: { nodes: 2, edges: 1, linkedPct: 100 }, nodes: [...insights.nodes, { id: "check-packaging", label: "check-packaging", kind: "skill" }] }, { groups: 2, runIds: [memoryId] }),
     control("stats", { command: "stats" }, { tokenSavings: { indexedChunks: 12, estTokensSaved: 280 }, rowCounts: { todos: 2, runs: 3 }, models: [{ model: "github-copilot/gpt-6.2-sol", calls: 10, okRate: 0.9, avgMs: 120, tokens: 2000 }] }, { groups: 3 }),
     control("models", { command: "models" }, { catalog: [defaultEntry, { ...defaultEntry, id: "gpt-6-luna", tier: "light" }], defaults: { worker: "github-copilot/gpt-6.2-sol" } }, { groups: 2 }),
     control("models one tier", { command: "models" }, { catalog: [defaultEntry], defaults: { worker: "github-copilot/gpt-6.2-sol" } }),
@@ -208,9 +202,6 @@ export function cardFixtures(): CardFixture[] {
     control("migrate", { command: "migrate" }, { dryRun: true, applied: false, wouldMove: { todos: 3 }, ambiguous: [{ table: "memories", uuid: memoryId, reason: "No repository was recorded." }] }, { runIds: [memoryId], groups: 2 }),
     control("bind", { command: "bind" }, { ok: true, path: "work/release", message: "Scope: repository memory and search." }),
     control("unbind", { command: "unbind" }, { ok: true, message: "Scope: current repository." }),
-    control("upstream-watch", { command: "upstream-watch" }, { checkedAt: 1, packages: [{ package: "superpowers", state: "up-to-date", head: "2a8368ee", candidates: [] }] }),
-    control("upstream-watch candidates", { command: "upstream-watch" }, { checkedAt: 1, packages: [{ package: "superpowers", state: "candidates", head: "2a8368ee", candidates: [{ package: "superpowers", commit: "2a8368ee", subject: "Fix packaging" }] }] }),
-    control("upstream-watch marked", { command: "upstream-watch" }, { marked: { package: "superpowers", ref: "main", sha: "2a8368ee" } }),
     tool("tool error", { action: "index" }, {}, { isError: true, text: "Cannot read docs/release.md. Check that the release guide exists." }),
     notification("notification: run finished", "run", (w, expanded, icons) => renderSubagentDone({ details: { ...run, runId, output: run.result, tokenCount: run.token_count } }, { expanded }, theme, icons).render(w), [runId]),
     notification("notification: run no name", "run", (w, expanded, icons) => renderSubagentDone({ details: { agent: "worker", status: "done", output: "Finished" } }, { expanded }, theme, icons).render(w)),

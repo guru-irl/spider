@@ -54,6 +54,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     assertApiMatches(api, JSON.parse(await readFile(fixturePath, 'utf8')));
     console.log('Mod API fixture matches');
   } else {
-    await writeFile(fixturePath, JSON.stringify(api, null, 2) + '\n');
+    const sections = Object.entries(api).map(([name, entries]) =>
+      `  ${JSON.stringify(name)}: {\n${Object.entries(entries).map(([key, value]) => `    ${JSON.stringify(key)}: ${JSON.stringify(value)}`).join(',\n')}\n  }`);
+    await writeFile(fixturePath, `{\n${sections.join(',\n')}\n}\n`);
   }
 }

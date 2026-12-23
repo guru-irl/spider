@@ -3,7 +3,7 @@ import type { UsageRuntimeSnapshot } from "../protocol.js";
 import { calibrationFallback } from "../calibration.js";
 import { usageDoctorLines } from "../doctor.js";
 vi.mock("../ledger.js", () => ({ openUsageLedger: () => { throw new Error("main-thread ledger open forbidden"); }, openUsageLedgerReadOnly: () => { throw new Error("main-thread ledger open forbidden"); } }));
-const config = { calibration: "auto" as "auto" | "off", footer: true, counterPoll: true, alertsSessionCredits: 0, alertsRunCredits: 0 };
+const config = { calibration: "auto" as "auto" | "off", footer: true, counterPoll: true };
 const fixture = (): UsageRuntimeSnapshot => ({
   health: { schemaVersion: 1, calls: 5, sources: 2, parseErrors: 3, sourceErrors: 4, unpricedModels: ["github-copilot/fixture-model"], aggregateCalls: 1, lastIngestAt: 1 },
   counter: { availability: "available", role: "owner", lastAttemptAt: 100, lastSuccessAt: 100, nextPollAt: 600100, snapshotAgeMs: 2000, errorCode: null, notice: null, latest: { ts: 100, creditsUsed: 10, entitlement: 100, raw: { token: "fixture-secret" } } },

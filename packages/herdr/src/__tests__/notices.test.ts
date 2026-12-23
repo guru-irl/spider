@@ -2,7 +2,7 @@
 import { describe, expect, it } from 'vitest';
 import { HerdrError } from '../client/parse.js';
 import { HERDR_NOTICES, herdrErrorNotice, herdrErrorNoticeKey, remoteUnavailableNotice } from '../notices.js';
-import shippedPatches from '../../assets/look/patches.json' with { type: 'json' };
+import { readFile } from 'node:fs/promises';
 import { killTarget } from '../../assets/agents/move.js';
 import { describeOpenFailure } from '../../assets/shared/open-failure.js';
 
@@ -53,8 +53,9 @@ describe('Herdr notices', () => {
       ipc: async () => { throw new Error('No action before confirmation'); }, run() { throw new Error('No native kill'); },
       confirm: spec => { messages.push(String(spec.title), String(spec.detail)); },
     });
-    const close = shippedPatches.mods.pane.find(patch => patch.id === 'controlled-session-close')!;
-    for (const match of close.replacement.matchAll(/\b(?:title|detail):\s*("(?:[^"\\]|\\.)*")/g)) messages.push(JSON.parse(match[1]));
+    const pane = await readFile(new URL('../../assets/mods/spider-pane/main.js', import.meta.url), 'utf8');
+    const close = pane.slice(pane.indexOf('  closePane(args) {'), pane.indexOf('  close() {'));
+    for (const match of close.matchAll(/\b(?:title|detail):\s*("(?:[^"\\]|\\.)*")/g)) messages.push(JSON.parse(match[1]));
     expect(messages).toHaveLength(4);
     for (const text of messages) { expect(text).not.toMatch(jargon); expect(text).toMatch(/[.!?]$/); }
   });

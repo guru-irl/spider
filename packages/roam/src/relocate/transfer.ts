@@ -1,5 +1,5 @@
-import { join, dirname, relative, isAbsolute } from "node:path";
-import { existsSync, realpathSync } from "node:fs";
+import { join, dirname } from "node:path";
+import { realpathSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import { openDbReadOnly, type Db } from "@spider/db-core";
 import { localMachineLabel } from "../../../herdr/src/machine-label";
@@ -12,23 +12,17 @@ import { HerdrError } from "@spider/herdr/client/parse";
 import { canonicalSessionFile, withProcessLock } from "@spider/herdr/sessions/registry";
 import { createSessionLeases } from "@spider/herdr/sessions/lease";
 import { processStartIdentity } from "@spider/herdr/jobs/handoff";
-import { mapWorkspace } from "@spider/db-core/roam/repo-map";
-import { writeLocal } from "@spider/db-core/roam/local-state";
-import type { ArtifactManifest, WorkspaceSnapshot } from "../contracts";
+import type { ArtifactManifest } from "../contracts";
 import { stageArtifact } from "../artifacts";
 import { storedManifestLimits } from "../artifact-layout";
-import { snapshotWorkspace } from "../workspace";
-import { bundleWorkspace } from "../git-bundle";
-import { prepareWorkspace, verifyWorkspace } from "../workspace-import";
 import { createStorePort } from "../stores";
 import { arrivalNoteBytes, checkArrivalNote, finalizeArrivalNote, inspectSession, stageSession, installSession, SessionNoteError } from "../session-file";
-import { openOutgoingStaging, openStaging, privateDirectory, readPrivate, sourceChunk, validateManifest, writeImmutable, verifyStagedFile } from "../staging";
+import { openOutgoingStaging, openStaging, readPrivate, sourceChunk, validateManifest, verifyStagedFile } from "../staging";
 import { sameManagedHome } from "./home";
-import { createLocalRuntime, digestIdentity, exactHome, probeLocalProcess, relocationStopTimeout, seedLocalPlacement, type LocalRuntime } from "./local";
-import { arrivalNoteTarget, errorDiagnostic, json, parseCaptured, parseContextCapture, parseLegacyPlan, parseLegacyPlacement, parsePreparedCapture, parseStoreCuts,
+import { createLocalRuntime, probeLocalProcess, relocationStopTimeout, seedLocalPlacement, type LocalRuntime } from "./local";
+import { arrivalNoteTarget, errorDiagnostic, json, parseContextCapture, parseLegacyPlan, parsePreparedCapture, parseStoreCuts,
   readArrivalInstall, readLocalArrival, recordFinalizedArrival, recordInstalledSession, sessionArtifactForMove, startupCaptureDigest, transcriptReadyAction } from "./journal";
 import { writeLocalRecord } from "./local-records";
-import { changedSnapshotProjectConfig, inspectProjectConfigBase, rememberCheckoutConfigChanges, type ConfigCheckedInstall } from "./project-config";
 import { refusal } from "./remote";
 import { assertContextMoving, assertPinnedMoveLinks, authorizeContextSource, boxSessionFile, checkMoveSpace, contextArrivalHome, contextMovingHome, contextStoreLinks,
   moveMachineRole, withCommittedArrivalWrite, withLocalMovePlacement } from "./context-placement";
@@ -37,8 +31,8 @@ import { readinessDeadline, type ReadinessDeadline } from "./local-stop";
 import { assertParkedGeneration, assertParkedRoute, capturePreparedDelta, parkedGeneration, rebuildPreparedArtifact, recordParkedDeparture } from "./prepared-transcript";
 import type { PreparedCaptureV1 } from "./types";
 import { verifyStartupArrival } from "./startup-rows";
-import type { ArrivalNote, ArrivalStoreProof, CapturedSession, ContextCapturedSession, ContextInstalledSession, ContextRelocatePlan, LegacyRelocatePlan,
-  MovingHome, RelocateAdapterOptions, SettledHome, SessionOwner, StartupRowsProof, V0RefusalCode, V0Result } from "./types";
+import type { ArrivalNote, ArrivalStoreProof, ContextCapturedSession, ContextInstalledSession, ContextRelocatePlan, LegacyRelocatePlan,
+  RelocateAdapterOptions, SettledHome, StartupRowsProof, V0RefusalCode, V0Result } from "./types";
 
 export const stagingRoot = (options: RelocateAdapterOptions): string => join(options.root,"roam","staging");
 export function beginLocalMove(plan: LegacyRelocatePlan, options: RelocateAdapterOptions): void {
@@ -64,42 +58,6 @@ export async function resolveVerifiedArtifact(manifest: ArtifactManifest, source
     }
   } finally {store.close();}
 }
-export async function captureLocalSession(plan: LegacyRelocatePlan, options: RelocateAdapterOptions, owner: ()=>Promise<SessionOwner> = ()=>createLocalRuntime(options).owner(plan.source.sessionId)): Promise<V0Result<CapturedSession>> {
-  try {
-    beginLocalMove(plan,options);
-    const home=await options.homes.read(plan.source.sessionId);
-    if (!home || home.state!=="moving" || home.moveId!==plan.moveId || home.epoch!==plan.source.epoch+1 || home.machineId!==options.config.machineId || home.destination!==plan.destinationPlacement.machineId) return refusal("home-conflict","The source is not in this move's moving home.");
-    if ((await owner()).kind!=="free") return refusal("session-busy","The source ID lock must be free before final capture.");
-    const prior=options.journal.read(plan.moveId).filter(row=>row.action==="relocate-capture").at(-1);
-    if(prior)return {ok:true,value:parseCaptured(prior.result.captured)};
-    const root=(await options.git.run(plan.sourcePlacement.cwd,["git","rev-parse","--show-toplevel"])).toString().trim();
-    const git={...options.git,journal:options.journal,scratch:stagingRoot(options),worktreeCommand:null};
-    const snapshot=await snapshotWorkspace({root,cwd:plan.sourcePlacement.cwd,repoKey:plan.sourcePlacement.repoKey,workspaceId:plan.sourcePlacement.workspaceId,moveId:plan.moveId,stage:"final",writers:[]},{...git,run:(cwd,argv,call)=>git.run(cwd,["git",...argv],call)});
-    let workspace: CapturedSession["workspace"];
-    if(plan.destinationPrerequisites.length) {
-      workspace=await bundleWorkspace({...snapshot,prerequisites:plan.destinationPrerequisites},plan.destinationPrerequisites,git) as CapturedSession["workspace"];
-    } else {
-      const artifactId=`workspace-${digestIdentity(JSON.stringify([plan.moveId,snapshot.repoKey,snapshot.workspaceId,snapshot.stage]))}`;
-      const directory=join(stagingRoot(options),"v0-bundles",digestIdentity(plan.moveId));privateDirectory(directory);
-      const file=join(directory,"workspace.bundle");
-      // Full history is required when the machines share no verified base.
-      await git.run(root,["git","bundle","create",file,...snapshot.refs]);
-      await git.run(root,["git","bundle","verify",file]);
-      const manifest=await stageArtifact(file,"workspace",options.limits,{root:stagingRoot(options),artifactId});
-      workspace={...snapshot,prerequisites:[],bundle:{kind:"ready",artifactId,byteLength:manifest.byteLength}};
-      options.journal.record(plan.moveId,"workspace-bundle",{artifactId,byteLength:manifest.byteLength,stage:"final"});
-    }
-    const session=await inspectSession(plan.sourcePlacement.file,plan.source.sessionId,undefined,options.limits);
-    const transcriptArtifact=await stageArtifact(session.file,"session",options.limits,{root:stagingRoot(options),artifactId:`session-${digestIdentity(plan.moveId)}`});
-    const outgoing=openOutgoingStaging(stagingRoot(options),options.limits);
-    let bundleArtifact:ArtifactManifest;
-    try {const found=outgoing.inspect(workspace.bundle.artifactId).current;if(!found)throw new Error("Bundle staging missing");bundleArtifact=found;}finally{outgoing.close();}
-    const captured:CapturedSession={session:{...session,artifactId:transcriptArtifact.id},workspace,transcriptArtifact,bundleArtifact};
-    parseCaptured(captured);options.journal.record(plan.moveId,"relocate-capture",json({captured}));
-    return {ok:true,value:captured};
-  } catch {return refusal("transfer-failed","The stopped source could not be captured into verified artifacts.");}
-}
-
 async function withPhysicalLocks<T>(options:RelocateAdapterOptions,file:string,id:string,run:()=>Promise<T>,exclusive=false,
   time?: ReadinessDeadline):Promise<T> {
   const root=join(options.root,"herdr"),startIdentity=processStartIdentity(process.pid);
@@ -114,126 +72,6 @@ async function withPhysicalLocks<T>(options:RelocateAdapterOptions,file:string,i
     }, time && { signal: time.signal, timeoutMs: time.remaining() });
   } finally {await held.release();}
 }
-/** The old importer needs a first local preparation; no source pre-stage occurs. */
-async function initialImportSnapshot(snapshot:CapturedSession["workspace"],bundleFile:string,options:RelocateAdapterOptions):Promise<{snapshot:WorkspaceSnapshot;file:string}> {
-  const bytes=readPrivate(bundleFile,options.limits.workspaceBytes),boundary=bytes.indexOf("\n\n");
-  if(boundary<0)throw new Error("Invalid bundle header");
-  const oldRefs=snapshot.refs,newRefs=oldRefs.map(ref=>ref.replace(`/${snapshot.moveId}/final/`,`/${snapshot.moveId}/pre/`));
-  let header=bytes.subarray(0,boundary).toString("utf8");
-  for(let i=0;i<oldRefs.length;i++) {
-    if(!header.includes(` ${oldRefs[i]}\n`) && !header.endsWith(` ${oldRefs[i]}`))throw new Error("Bundle ref missing");
-    header=header.replace(` ${oldRefs[i]}`,` ${newRefs[i]}`);
-  }
-  const directory=join(stagingRoot(options),"v0-install",digestIdentity(snapshot.moveId));privateDirectory(directory);
-  const file=join(directory,"initial.bundle");writeImmutable(file,Buffer.concat([Buffer.from(header),bytes.subarray(boundary)]));
-  const manifest=await stageArtifact(file,"workspace",options.limits,{root:stagingRoot(options),artifactId:`${snapshot.bundle.artifactId}-initial`});
-  return {snapshot:{...snapshot,stage:"pre",refs:newRefs,bundle:{kind:"ready",artifactId:manifest.id,byteLength:manifest.byteLength}},file};
-}
-export async function installLocalSession(plan:LegacyRelocatePlan,captured:CapturedSession,home:SettledHome,options:RelocateAdapterOptions,withBothLocks?:<T>(id:string,run:()=>Promise<T>)=>Promise<T>,owner?:()=>Promise<SessionOwner>,hubCanHold=true):Promise<V0Result<ConfigCheckedInstall>> {
-  let lastCompleted = "none";
-  try {
-    beginLocalMove(plan,options);
-    lastCompleted = "journal-begun";
-    parseCaptured(captured);
-    const placement=parseLegacyPlacement(plan.destinationPlacement),current=await options.homes.read(home.sessionId);
-    const moving: MovingHome = { ...plan.source, state: "moving", epoch: plan.source.epoch + 1,
-      destination: placement.machineId, moveId: plan.moveId, updatedAt: plan.startedAt };
-    const authorized = home.state === "stopped"
-      ? home.updatedAt === plan.startedAt && (sameManagedHome(current, home) || sameManagedHome(current, moving))
-      : exactHome(current,home) || current?.state==="moving" && current.moveId===plan.moveId && current.machineId===plan.source.machineId && current.destination===home.machineId && current.epoch===plan.source.epoch+1;
-    if(home.state!==plan.source.state || home.sessionId!==plan.source.sessionId || home.machineId!==options.config.machineId || home.machineId!==placement.machineId || home.epoch!==plan.source.epoch+2 || home.moveId!==plan.moveId || !authorized)return refusal("home-conflict","The home does not authorize this destination install.");
-    lastCompleted = "home-verified";
-    const cwdParts=captured.workspace.relativeCwd.split(/[\\/]/).filter(Boolean);
-    let checkout=placement.cwd;for(const _part of cwdParts)checkout=dirname(checkout);
-    if(join(checkout,captured.workspace.relativeCwd)!==placement.cwd)return refusal("install-failed","The destination cwd does not match the mapped checkout.");
-    lastCompleted = "checkout-located";
-    const observed=await (owner ? owner() : createLocalRuntime(options).owner(home.sessionId,existsSync(checkout) ? plan.destinationPlacement : undefined));
-    if(observed.kind!=="free")return refusal("install-failed","The destination ID lock is occupied or uncertain.");
-    lastCompleted = "owner-verified";
-    const transcript=await resolveVerifiedArtifact(captured.transcriptArtifact,options.config.hubMachineId,options);
-    lastCompleted = "transcript-verified";
-    const bundle=await resolveVerifiedArtifact(captured.bundleArtifact,options.config.hubMachineId,options);
-    lastCompleted = "bundle-verified";
-    const repo=options.globalDb.prepare("SELECT path,worktree_command_json FROM roam_repo_maps WHERE repo_key=?").get(placement.repoKey) as {path:string;worktree_command_json:string|null}|undefined;
-    if(!repo || repo.path!==placement.repository)return refusal("repo-unmapped","The destination repository mapping changed.","Run spider roam repo map on the destination, then retry.");
-    if(repo.worktree_command_json!==null)return refusal("unsupported-workspace","Configured worktree commands are not supported by v0.");
-    lastCompleted = "repository-verified";
-    privateDirectory(dirname(checkout));
-    const initial=await initialImportSnapshot(captured.workspace,bundle,options);
-    lastCompleted = "initial-bundle-staged";
-    const imports={...options.workspaceImport,journal:options.journal,worktreeCommand:null,
-      run:async(cwd:string,argv:readonly string[],call?:{env?:Readonly<NodeJS.ProcessEnv>;stdin?:Buffer})=>argv.length===4 && argv[0]==="git" && argv[1]==="fetch" && argv[2]==="--quiet" && argv[3]==="origin" ? Buffer.alloc(0) : options.workspaceImport.run(cwd,argv,call),
-      resolveCommonRepository:async()=>repo.path,
-      verifiedArtifactPath:async(id:string)=>id===captured.workspace.bundle.artifactId?bundle:initial.snapshot.bundle.kind==="ready" && id===initial.snapshot.bundle.artifactId?initial.file:options.workspaceImport.verifiedArtifactPath(id),
-    };
-    const actions = options.journal.read(plan.moveId).filter(row => row.result.root === checkout);
-    const recordedBase = actions.find(row => row.action === "relocate-project-config-base-commit");
-    let baseCommit = recordedBase?.result.commit;
-    if (!recordedBase) {
-      // A retry must not treat a commit brought in by this move as already trusted.
-      const begun = actions.some(row => row.action === "workspace-prepare-start" || row.action === "workspace-prepared");
-      const candidate = captured.workspace.prerequisites[0] ?? (begun ? null : captured.workspace.head);
-      baseCommit = candidate === null ? null : await inspectProjectConfigBase(repo.path, candidate, imports.run);
-      options.journal.record(plan.moveId, "relocate-project-config-base-commit", { root: checkout, commit: baseCommit });
-    }
-    if (baseCommit !== null && typeof baseCommit !== "string") throw new Error("Invalid journaled project config base");
-    const prior=actions.some(row=>row.action==="workspace-prepared" && row.result.stage==="final");
-    if(!prior){
-      const prepared=await prepareWorkspace(initial.snapshot,checkout,imports);
-      lastCompleted = "initial-workspace-prepared";
-      await verifyWorkspace(prepared,imports);
-      lastCompleted = "initial-workspace-verified";
-    }
-    const prepared=await prepareWorkspace(captured.workspace,checkout,imports);
-    lastCompleted = "workspace-prepared";
-    await verifyWorkspace(prepared,imports);
-    lastCompleted = "workspace-verified";
-    const before = prepared.previous ?? (baseCommit === null ? null : { head: baseCommit, indexTree: baseCommit, workingTree: baseCommit });
-    const changes = await changedSnapshotProjectConfig(repo.path, before, captured.workspace, imports.run);
-    const workspaceConfigChanges = rememberCheckoutConfigChanges(options.globalDb, placement, plan.moveId, changes);
-    if (workspaceConfigChanges.length && !hubCanHold) {
-      return refusal("destination-not-provisioned", "The hub cannot hold a move for project config changes.", "Update roaming on the hub, then retry relocation.");
-    }
-    const installedHome = workspaceConfigChanges.length ? { ...home, state: "stopped" as const } : home;
-    const branchDetached = captured.workspace.branch !== null &&
-      (await options.workspaceImport.run(checkout, ["git", "rev-parse", "--abbrev-ref", "HEAD"])).toString().trim() === "HEAD";
-    lastCompleted = "branch-checked";
-    const incoming=createStorePort(options.config,options.globalDb,{unmappedWorktree:`worktree:${placement.repoKey}:${placement.workspaceId}`});
-    try {incoming.openStore(`worktree:${placement.repoKey}:${placement.workspaceId}`);}finally{incoming.close();}
-    lastCompleted = "incoming-store-opened";
-    await mapWorkspace(options.globalDb,{repoKey:placement.repoKey,workspaceId:placement.workspaceId,path:checkout});
-    lastCompleted = "workspace-mapped";
-    const staged=await stageSession({source:{...captured.session,file:transcript},destinationCwd:placement.cwd,destinationParent:null,preserveBody:true,segment:{version:1,moveId:plan.moveId,epoch:home.epoch,previousMachine:plan.source.machineId,nextMachine:home.machineId,historyMachine:placement.historyMachine,parentRef:null},limits:options.limits},stagingRoot(options));
-    lastCompleted = "session-staged";
-    await installSession(staged,placement.file,{preserveBody:true,journal:options.journal,limits:options.limits,
-      withBothLocks:withBothLocks??((id,run)=>withPhysicalLocks(options,placement.file,id,run)),
-      ownership:async()=>({kind:"absent"}),
-    });
-    lastCompleted = "session-installed";
-    const local=createLocalRuntime(options);
-    // The retired installer may keep a stopped receipt, but a moving home
-    // must not grant an active destination writer even on this legacy path.
-    if (installedHome.state === "stopped" || sameManagedHome(current, installedHome)) {
-      const membership = installedHome.state === "stopped" ? await local.freezeStoppedPlacement(installedHome,placement,moving) : await local.activate(installedHome,placement);
-      if(!membership.ok)return membership;
-      lastCompleted = installedHome.state === "stopped" ? "membership-frozen" : "membership-activated";
-    }
-    writeLocal(options.globalDb,"relocate-incoming",`worktree:${placement.repoKey}:${placement.workspaceId}`,undefined);
-    lastCompleted = "incoming-cleared";
-    const installed: ConfigCheckedInstall={placement,session:{...staged,file:placement.file},workspaceConfigChanges, ...(branchDetached ? { branchDetached: true } : {})};
-    recordInstalledSession(options.journal,plan.moveId,installed);
-    return {ok:true,value:installed};
-  } catch(error) {
-    const message=error instanceof Error?error.message:"";
-    if (/workspace-(?:baseline|diverged|preparation-diverged|busy)/.test(message)) {
-      return refusal("destination-dirty","The destination checkout is not an unchanged exported backup.");
-    }
-    try { options.journal.record(plan.moveId,"relocate-install-error",{ ...errorDiagnostic(error), lastCompleted }); }
-    catch { /* An unavailable or closed journal must not replace the install refusal. */ }
-    return refusal("install-failed","The verified destination files could not be installed.");
-  }
-}
-
 const readOnlyStore = (file: string) => openDbReadOnly(file, { busyTimeoutMs: 1_000 });
 const contextWillRetry = "Retry spider roam relocate with the same session and target.";
 function contextFailure<T>(error: unknown, fallback: "transfer-failed" | "install-failed", message: string): V0Result<T> {

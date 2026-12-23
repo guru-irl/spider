@@ -8,6 +8,7 @@ import { commitChange, readWork } from "@spider/ledger";
 import { registerSubagentActions, RunStore, teardownCoordinators, emitEscalation, emitLog, emitStatus } from "../../../subagents/src/index";
 import { defaultSpawner } from "../../../subagents/src/spawn-default";
 import { createLedgerAuthority, type LedgerHostSession } from "../ledger/authority";
+import type { Admission } from "../roam/admission";
 import { createLedgerRunRuntime } from "../ledger/run-runtime";
 
 vi.mock("../../../subagents/src/spawn-default", () => ({ defaultSpawner: vi.fn() }));
@@ -39,8 +40,8 @@ function fixture(managed = false) {
   const db = open(project.dbPath);
   installLedgerDb(db, machine);
   db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES (?,1,?)").run(sessionId, machine);
-  const host: LedgerHostSession = { kind: "parent", ctx: { cwd, sessionManager: { getSessionId: () => sessionId } },
-    db, globalDb, admission: { kind: "ordinary", home: null, blockers: [] } };
+  const host: LedgerHostSession & { admission: Admission; globalDb: Db } = { kind: "parent", ctx: { cwd, sessionManager: { getSessionId: () => sessionId } },
+    db, globalDb, project, admission: { kind: "ordinary", home: null, blockers: [] } };
   if (managed) {
     db.exec("UPDATE roam_meta SET store_key='worktree:example:main',capture_enabled=1");
     db.exec("INSERT INTO roam_sessions(session_id,epoch,state) VALUES ('parent',2,'active')");
@@ -49,7 +50,7 @@ function fixture(managed = false) {
     const home = { sessionId, machineId: machine, epoch: 2, updatedAt: 1, moveId: null, state: "running", destination: null };
     host.admission.home = home;
   }
-  const owner = createLedgerAuthority(() => host)()!.owner;
+  const owner = createLedgerAuthority(() => host.admission.kind === "ordinary" ? host : undefined)()!.owner;
   const { id } = commitChange(db, owner, { op: "add", operationId: "add", goal: "Ship", doneWhen: "Verified",
     next: "Check", steps: ["Check", "Publish"] });
   const work = () => readWork(db, owner, id);
@@ -57,7 +58,7 @@ function fixture(managed = false) {
   const actionDb = open(project.dbPath);
   const turns: (() => void)[] = [];
   function activate() {
-    const runtime = createLedgerRunRuntime(() => host, task => turns.push(task));
+    const runtime = createLedgerRunRuntime(() => host.admission.kind === "ordinary" ? host : undefined, task => turns.push(task));
     onTestFinished(() => runtime.dispose());
     return runtime;
   }
@@ -250,17 +251,11 @@ it("reconsiders an early durable outcome when only completion delivery reaches t
   expect(f.facts()).toEqual([{ actor: "Builder", result: "done", late: 0 }]);
 });
 
-it("rejects the old global home even while the local epoch remains active, then recovers at the new epoch", () => {
+it("keeps processing a live activation when unrelated home metadata changes", () => {
   const f = fixture(true);
   const runId = f.assign();
   emitEscalation(f.db, { sessionId, runId, severity: "blocked", summary: "waiting" });
   f.host.globalDb.exec("UPDATE session_homes SET epoch=3");
-  f.drain();
-  expect(f.facts()).toEqual([]);
-  expect(f.assign).toThrow(/author/i);
-  f.db.exec("UPDATE roam_sessions SET epoch=3");
-  f.host.admission.home!.epoch = 3;
-  f.runtime.recover();
   f.drain();
   expect(f.facts()).toEqual([{ actor: "Builder", result: "blocked", late: 0 }]);
 });

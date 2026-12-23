@@ -42,7 +42,7 @@ function harness(port: IntercomBrokerPort, report?: (ctx: any, text: string) => 
   };
   piIntercomExtension(pi as never, port, undefined, report);
   events.emit(INTERCOM_EXTENSION_REGISTER_EVENT, {
-    namespace: 'reconnect-test', ownerEligible: false, onEvent() {},
+    namespace: 'reconnect-test', onEvent() {},
     onReady(value: IntercomExtensionChannel) { channel = value; },
   });
   return {

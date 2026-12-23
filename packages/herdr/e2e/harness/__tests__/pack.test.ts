@@ -37,7 +37,7 @@ describe('packed build staging', () => {
     expect(() => stagePackedBuild({ [PACKED_ROOT_ENV]: checkoutRoot() })).toThrow(/packed-root-outside-scratch/);
     expect(() => stagePackedBuild({ [PACKED_ROOT_ENV]: join(checkoutRoot(), '.spider/scratch/e2/none') })).toThrow(/packed-root-missing/);
     const root = await createFixtureRoot(); roots.push(root);
-    for (const entry of ['dist/herdr/remote-runtime.mjs', 'packages/herdr/assets/mods/spider/main.js']) {
+    for (const entry of ['dist/herdr/remote-runtime.mjs', 'packages/herdr/assets/mods/spider-panel/main.js']) {
       const copy = join(root, entry.replaceAll('/', '_'));
       cpSync(staged.root, copy, { recursive: true, verbatimSymlinks: true, filter: src => !src.includes('/node_modules') });
       rmSync(join(copy, entry));

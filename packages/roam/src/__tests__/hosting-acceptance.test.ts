@@ -1,22 +1,15 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { createReplica, scratchDbPath } from "@spider/db-core/testutil";
 import { recordLocation } from "@spider/db-core/roam/catalog";
 import type { Probe } from "@spider/db-core/roam/types";
 import { installPiAuth } from "../auth";
-import { installSupervisorCorePin } from "../enrollment";
 import { DEFAULT_LIMITS, disabledIntercom } from "../contracts";
 import type { Transport } from "../contracts";
 import { openJournal } from "../journal";
 import { createParticipantSupervisor } from "../participant-supervisor";
-import * as participantSupervisor from "../participant-supervisor";
-import * as productionSupervisor from "../production-supervisor";
-import * as launcher from "../launcher";
-import * as runtime from "../runtime";
-import * as productionHub from "../production-hub";
-import * as hcModule from "@spider/herdr/client/hc";
 import { handleSessionOperation } from "../participant-runtime";
 import { provision } from "../provision";
 import type { ProvisionPorts } from "../provision-contracts";
@@ -79,8 +72,8 @@ function provisionFixture() {
     destination: { home, agentDir, npmPrefix, supervisor },
     async present() {}, async report(rows) { diagnostics.push(...rows); },
     async verifyPeer() { return { corePin: "ready", piSignedIn: state.signedIn, nativeSqlite: true, extensionLoaded: true, exactSession: true, privateModes: true,
-      bundledIntercom: true, intercomUnique: true, legacyDrained: true, federation: true,
-      intercomEvidence: { settings: "settings-unique", legacy: "legacy-drained-private-agent", federation: "federation-v1", otherExtensions: [] } }; },
+      bundledIntercom: true, intercomUnique: true, legacyDrained: true, intercomLink: true,
+      intercomEvidence: { settings: "settings-unique", legacy: "legacy-drained-private-agent", intercomLink: "intercom-link-v1", otherExtensions: [] } }; },
     bootstrap: {
       async probeAgentDirectory() { return { status: "default", core: { local: "local-core", remote: "box-core" } }; },
       async previewSettings(_peer, _home, entries, maximum) { return inspectDestinationSettings({ home: root, destinationRoot: destination, entries, maximum }); },
@@ -209,47 +202,6 @@ it("isolates fixture supervisor environment and restores the caller's environmen
   expect(process.env.FIXTURE_API_KEY).toBe("untrusted-credential");
 }, 5000);
 
-it("uses the fixture shell for a supervised exact launch", async () => {
-  const global = createReplica("global", BOX);
-  try {
-    const config = { enabled: false, role: "box" as const, machineId: BOX, hubMachineId: HUB, peers: [], discoveryRoots: [],
-      coreUnit: "fixture.service", syncMs: 120000, limits: DEFAULT_LIMITS, intercom: disabledIntercom() };
-    mkdirSync(join(global.root, "roam"), { mode: 0o700 });
-    const agentDir = join(global.root, "agent"); mkdirSync(agentDir, { mode: 0o700 });
-    writeFileSync(join(global.root, "roam", "machine.json"), JSON.stringify({ machineId: BOX }), { mode: 0o600 });
-    writeFileSync(join(global.root, "roam", "config.json"), JSON.stringify(config), { mode: 0o600 });
-    const binary = join(global.root, "hc");
-    writeFileSync(binary, `#!${process.execPath}\nconsole.log(JSON.stringify({version:'0.1.16',core:{id:'core-1'},pid:4321}));\n`, { mode: 0o700 });
-    installSupervisorCorePin(global.root, { binary, coreId: "core-1", socket: join(global.root, "core.sock"), sessionNamespace: "owned",
-      stateHome: join(global.root, "state"), configHome: join(global.root, "config") });
-    global.db.prepare("UPDATE roam_meta SET capture_enabled=1 WHERE id=1").run();
-    await global.db.raw.backup(join(global.root, "spider.db"));
-    const file = join(global.root, "session.jsonl"); writeFileSync(file, "session", { mode: 0o600 });
-    const journal = openJournal(join(global.root, "roam", "journal.db"));
-    vi.spyOn(runtime, "openLocalRuntime").mockReturnValue({ config, db: global.db, journal, agent: {} as never, close() {} } as never);
-    vi.spyOn(productionHub, "loadHerdrConfig").mockReturnValue({ agentDirectory: agentDir, core: { binary: "/fixture/hc" } } as never);
-    vi.spyOn(hcModule, "createHcClient").mockReturnValue({ async identity() { return { coreId: "core-1", sessionNamespace: "owned", socket: "/fixture/socket" }; },
-      events() { return { subscribe() { return () => {}; }, dispose() {} }; }, async dispose() {} } as never);
-    vi.spyOn(launcher, "createProductionLocalExactHc").mockReturnValue({ async coreId() { return "core-1"; }, async dispose() {} } as never);
-    const adapter = vi.spyOn(launcher, "createExactLaunchAdapter").mockReturnValue({ async launch(request: { file: string; sessionId: string; cwd: string; operationId: string }) {
-      return { pid: 123, startIdentity: "fixture-process", sessionFile: request.file, sessionId: request.sessionId,
-        cwd: request.cwd, token: "fixture", operationId: request.operationId };
-    } } as never);
-    let launch: Parameters<typeof createParticipantSupervisor>[0]["launch"] | undefined;
-    vi.spyOn(participantSupervisor, "createParticipantSupervisor").mockImplementation(input => {
-      launch = input.launch; return { async reconcile() {}, start() {}, async stop() {} };
-    });
-    vi.stubEnv("SPIDER_ROAM_PI", "/fixture/pi");
-    const system = { shell: "/fixture/shell", bootId: async () => "fixture-boot", limits: async () => ({ soft: 1, hard: 1 }),
-      inventory: { async probe() { return { kind: "live" as const, startIdentity: "fixture-process" }; }, leases: {} } } as never;
-    const service = await productionSupervisor.startProductionSupervisor(global.root, { system });
-    try {
-      if (!launch) throw new Error("supervisor did not register a launch port");
-      await launch({ sessionId: "session-1", epoch: 1, desired: "running", suspended: null, file, cwd: global.root, moveId: null }, "launch-1", "initial", async () => "admitted");
-      expect(adapter.mock.calls[0][0].base.shell).toBe("/fixture/shell");
-    } finally { await service.stop(); }
-  } finally { global.close(); }
-}, 5000);
 
 it("selects the one packaged hosting story serially and never counts missing results as passed", () => {
   const ids = ["R04"];

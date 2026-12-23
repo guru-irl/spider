@@ -27,7 +27,7 @@ export const CONFIG_SCHEMA: ConfigGroup[] = [
 	]},
 	{ id: "organism", label: "Organism", fields: [
 		{ key: "organism.enabled", label: "Master enable", type: "boolean", default: true, description: "Enable organism background work in parent sessions only; always disabled in subagents." },
-		...(["runMemory", "completedWorkMemory", "learning", "consolidation", "reflection", "insights"] as const).map(name => ({ key: `organism.passes.${name}`, label: name, type: "boolean" as const, default: true, description: `Enable ${name} pass.` })),
+		...(["runMemory", "completedWorkMemory", "learning", "consolidation", "reflection"] as const).map(name => ({ key: `organism.passes.${name}`, label: name, type: "boolean" as const, default: true, description: `Enable ${name} pass.` })),
 		{ key: "organism.selfNaming", label: "Self naming", type: "boolean", default: true, description: "Allow organism to name projects." },
 		{ key: "organism.autoWriteBudget", label: "Auto-write budget", type: "number", default: 20, min: 0, max: 1000, description: "Maximum staged writes per drain." },
 		{ key: "organism.maxSkillProposals", label: "Skill proposals per drain", type: "number", default: 1, min: 0, max: 1000, description: "Maximum deterministic-valid skill proposals before model review in a drain." },
@@ -62,9 +62,6 @@ export const CONFIG_SCHEMA: ConfigGroup[] = [
 	{ id: "reload", label: "Reload", fields: [
 		{ key: "reload.auto", label: "Automatic reload", type: "boolean", default: true, description: "Reload idle interactive sessions after an update. Changes apply live." },
 	]},
-	{ id: "tools", label: "Tools", fields: [
-		{ key: "tools.structured", label: "Structured results", type: "boolean", default: false, restart: true, description: "Register optional typed search, recall and exec adapters after reload. Leaves the interactive spider tool unchanged." },
-	]},
 	{ id: "routing", label: "Routing / safety", fields: [
 		{ key: "routing.tracking", label: "Universal tracking", type: "boolean", default: true, description: "Log all tool intents/results." },
 		{ key: "routing.secret_scrub", label: "Secret scrub", type: "boolean", default: true, description: "Scrub secrets from tool results. Disable only in global config." },
@@ -91,8 +88,6 @@ export const CONFIG_SCHEMA: ConfigGroup[] = [
 		{ key: "usage.calibration", label: "Credit correction", type: "enum", enum: ["auto", "off"], default: "auto", scope: "global", description: "Global-only trailing seven-day counter calibration. Auto uses sufficient evidence; off shows published estimates. Changes apply live." },
 		{ key: "usage.footer", label: "Usage footer", type: "boolean", default: true, scope: "global", description: "Global-only corrected credits footer. Changes apply live, independently of the agents widget." },
 		{ key: "usage.counter.poll", label: "Counter poll", type: "boolean", default: true, scope: "global", description: "Global-only read-only account polling every ten minutes, parents only. Changes apply live." },
-		{ key: "usage.alerts.sessionCredits", label: "Session alert credits", type: "number", default: 0, min: 0, scope: "global", description: "Global-only threshold. Reserved, alerts are not implemented." },
-		{ key: "usage.alerts.runCredits", label: "Run alert credits", type: "number", default: 0, min: 0, scope: "global", description: "Global-only threshold. Reserved, alerts are not implemented." },
 	]},
 	{ id: "decisions", label: "Decisions and status", fields: [
 		{ key: "decisions.openKey", label: "Decisions shortcut", type: "string", default: "alt+shift+d", description: "Use alt+letter, alt+shift+letter, or off. Applies on reload; /decisions and the dock link still work.", restart: true },

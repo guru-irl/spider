@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { randomUUID } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { readFile, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { expect, onTestFinished, vi } from 'vitest';
 import { openDb } from '@spider/db-core';
@@ -10,6 +10,7 @@ import { requestLinkBroker } from '@spider/intercom/broker/roam-link-client';
 import { currentBoxLinkGeneration, currentHubLinkGeneration, submitBoxLinkOperation } from '@spider/roam/relocate/intercom-relay-route';
 import { relocate } from '@spider/roam/relocate/relocate';
 import { createV0Runtime } from '@spider/roam/relocate/runtime';
+import { requestV0Services } from '@spider/roam/relocate/service';
 import type { RelocatePorts, SessionId } from '@spider/roam/relocate/types';
 import { deliveryEvents, linkFixture, linkSend, pin, receiptsById, runLinkTool, socketPeer, transcript, waitForMessage, waitForReceipt,
   type DeliveryEvent, type LinkEndpoint, type LinkFixture } from '../fixtures/roam-intercom-link.js';
@@ -182,19 +183,19 @@ async function mixed(suite: Suite, old: 'hub' | 'box'): Promise<void> {
   if (old === 'box') await waitFor('the running hub reports the old box',
     () => readManagedLinkObservation(hub.root, fixture.peer, Date.now()), row => row?.failure === 'upgrade-required', deadline(30_000));
   expect(await currentBoxLinkGeneration(box.agent, hub.machineId)).toBeNull();
-  const refused = async (source: LinkEndpoint, target: LinkEndpoint, marker: string, code: string) => {
+  const refused = async (source: LinkEndpoint, target: LinkEndpoint, marker: string, code?: string) => {
     const result = await runLinkTool(suite, source.pi, marker, { action: 'send', to: qualified(target), message: marker });
-    expect(result.details).toMatchObject({ error: true, code });
+    expect(result.details).toMatchObject({ error: true, ...(code && { code }) });
     expect(await remoteEntries(target, marker)).toEqual([]);
     return result.details;
   };
   const calls = await suite.cores!.records();
-  const newRefusal = await refused(current, previous, 'no-current-to-old-delivery', 'upgrade-required');
+  const newRefusal = await refused(current, previous, 'no-current-to-old-delivery', old === 'box' ? 'upgrade-required' : 'unreachable');
   const legacyArgv = (await suite.cores!.records()).slice(calls.length).filter(({ argv }) => argv.some((arg, i) =>
     arg === '--v0' && ['intercom', 'link'].includes(argv[i + 1])));
   if (old === 'box') expect(legacyArgv).toEqual([]);
   const priorDirectCalls = old === 'hub' ? (await fixture.legacyBoxCalls()).length : 0;
-  const oldRefusal = await refused(previous, current, 'no-old-to-current-delivery', old === 'box' ? 'reply-only' : 'unsupported');
+  const oldRefusal = await refused(previous, current, 'no-old-to-current-delivery');
   const oldDirectCalls = old === 'hub' ? (await fixture.legacyBoxCalls()).slice(priorDirectCalls) : [];
   if (old === 'hub') expect(oldDirectCalls.some(argv => argv.slice(-4).join(' ') === 'roam agent --v0 intercom')).toBe(true);
   await send(suite, hub, hubLocal, 'mixed-hub-local');
@@ -208,6 +209,93 @@ async function mixed(suite: Suite, old: 'hub' | 'box'): Promise<void> {
     expect(exactHome(hub.root, boxLocal.id)).toBeUndefined();
     expect((await suite.cores!.records()).filter(({ argv }) => argv.includes('resident-fence') && argv.includes(box.alias)).length).toBeGreaterThan(0);
     await suite.evidence('old-source-first-home-refusal.json', move);
+  }
+}
+
+async function deployedExchange(suite: Suite, old: 'hub' | 'box'): Promise<void> {
+  const fixture = await linkFixture(suite, { [old]: 'deployed' });
+  const pins: { side: string; agent: string; sessionId: string; status: string }[] = [];
+  let endpoints: { hub: LinkEndpoint; box: LinkEndpoint } | undefined;
+  let completed = false;
+  try {
+    expect(fixture.builds.hub.digests['dist/roam/cli-main.mjs']).not.toBe(fixture.builds.box.digests['dist/roam/cli-main.mjs']);
+    endpoints = await fixture.homed();
+    const { hub, box } = endpoints;
+    await fixture.startHub();
+    expect(await fixture.configuredBoxRoutesToHub()).toEqual([]);
+    pins.push({ side: 'box', agent: box.agent, sessionId: box.id, status: 'checking' });
+    const boxPin = await pin(box);
+    pins[pins.length - 1].status = 'ready';
+    pins.push({ side: 'hub', agent: hub.agent, sessionId: hub.id, status: 'checking' });
+    const hubPin = await pin(hub);
+    pins[pins.length - 1].status = 'ready';
+    await fixture.negotiate(boxPin, hubPin);
+    for (const [source, target] of [[hub, box], [box, hub]] as const) {
+      const roster = await runLinkTool(suite, source.pi, `upgrade-list-${source.name}`, { action: 'list', to: target.alias });
+      expect(roster.details.error).not.toBe(true);
+      expect(roster.content[0].text).toContain(target.name);
+      await send(suite, source, target, `before-sync-${source.name}`);
+      await askAndReply(suite, source, target, `before-sync-${source.name}`);
+    }
+    const sync = await requestV0Services(fixture.hub.root, 120_000).sync({ machineId: fixture.box.machineId });
+    await suite.evidence('mixed-build-sync.json', sync);
+    expect(sync).toMatchObject({ code: 0, reason: 'Synchronization complete' });
+    expect(sync.value?.outcomes.length).toBeGreaterThan(0);
+    for (const [source, target] of [[hub, box], [box, hub]] as const) {
+      await send(suite, source, target, `after-sync-${source.name}`);
+      await askAndReply(suite, source, target, `after-sync-${source.name}`);
+    }
+    completed = true;
+  } finally {
+    await suite.evidence('mixed-build-brokers.json', { pins, brokers: Object.fromEntries(
+      Object.entries(fixture.broker).map(([side, broker]) => [side, { pid: broker.identity.pid,
+        exitCode: broker.child.exitCode, signalCode: broker.child.signalCode }])) });
+    for (const [side, broker] of Object.entries(fixture.broker))
+      await suite.keepEvidence(join(suite.root, `${broker.label}.log`), `mixed-build-${side}-broker.log`);
+    if (!completed) {
+      const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
+      await Promise.all((['hub', 'box'] as const).map(async side => {
+        const machine = fixture[side], endpoint = endpoints?.[side], peer = fixture.brokerPeers[side];
+        const capture = async <T>(work: Promise<T>): Promise<T | { error: string }> =>
+          work.catch(error => ({ error: errorText(error) }));
+        const [roster, ready, lookup, state, events] = await Promise.all([
+          peer ? capture(peer.roster()) : null,
+          requestLinkBroker(machine.agent, { kind: 'ready' }, AbortSignal.timeout(1500)),
+          endpoint ? requestLinkBroker(machine.agent, { kind: 'lookup', scopeId: null,
+            selector: { by: 'id', value: endpoint.id } }, AbortSignal.timeout(1500)) : null,
+          endpoint ? capture(endpoint.pi.rpc({ type: 'get_state' }, deadline(1500))) : null,
+          endpoint ? capture(endpoint.pi.events()) : null,
+        ]);
+        let home: unknown;
+        if (endpoint) {
+          try {
+            const db = openDb(join(machine.root, 'spider.db'), { fileMustExist: true, checkpointOnClose: false });
+            try { home = db.prepare('SELECT * FROM session_homes WHERE session_id=?').get(endpoint.id) ?? null; }
+            finally { db.close(); }
+          } catch (error) { home = { error: errorText(error) }; }
+        }
+        const logDir = join(suite.root, 'logs');
+        const logs = (await readdir(logDir).catch(() => []))
+          .filter(name => name.startsWith(`${side}-home-`) && name.endsWith('.err'));
+        const files = [
+          { path: join(machine.agent, 'settings.json'), name: `${side}-settings.json` },
+          { path: join(machine.root, 'logs', 'sqlite-guard.log'), name: `${side}-sqlite-guard.log` },
+          ...logs.map(name => ({ path: join(logDir, name), name })),
+          ...(endpoint ? [{ path: endpoint.file, name: `${side}-session.jsonl` }] : []),
+        ];
+        const retained: string[] = [], missing: string[] = [];
+        for (const file of files) {
+          try { await suite.keepEvidence(file.path, file.name); retained.push(file.name); }
+          catch (error) { missing.push(`${file.name}: ${errorText(error)}`); }
+        }
+        await suite.evidence(`mixed-build-${side}-pi.json`, {
+          agent: machine.agent, globalRoot: machine.root, brokerSocket: join(machine.agent, 'intercom', 'broker.sock'),
+          peerId: peer?.id ?? null, sessionId: endpoint?.id ?? null, sessionFile: endpoint?.file ?? null,
+          cwd: endpoint?.cwd ?? null, pid: endpoint?.pi.pid ?? null, home, state, events,
+          records: endpoint?.pi.records() ?? null, ready, lookup, roster, retained, missing,
+        });
+      }));
+    }
   }
 }
 
@@ -360,7 +448,7 @@ async function routeLoss(suite: Suite): Promise<void> {
   await waitFor('the lost generation is no longer available at the hub', () => currentHubLinkGeneration(hub.root, box.machineId),
     value => value === null, deadline(20_000));
   const unavailable = await runLinkTool(suite, hub.pi, 'route-absent', { action: 'send', to: qualified(box), message: 'route unavailable' });
-  expect(unavailable.details).toMatchObject({ error: true, code: 'upgrade-required' });
+  expect(unavailable.details).toMatchObject({ error: true, code: 'unreachable' });
   await fixture.changeRoute(true);
   const generation = await fixture.negotiate(boxPin, hubPin, retired);
   expect(generation).not.toBe(retired);
@@ -425,4 +513,6 @@ export const scenarios: readonly ScenarioDefinition[] = [
   { id: storyId('R24-origin'), title: 'the hub refuses a sender that is not the polled box', tiers: ['headless'], run: mismatchedOrigin },
   { id: storyId('R24-route'), title: 'route loss retires picked-up work without replay', tiers: ['headless'], run: routeLoss },
   { id: storyId('R24-latency'), title: 'records healthy box-to-hub link delivery times', tiers: ['headless'], run: healthyDelivery },
+  { id: storyId('R24-upgrade-hub'), title: 'deployed hub and current box exchange messages across sync', tiers: ['headless'], run: suite => deployedExchange(suite, 'hub') },
+  { id: storyId('R24-upgrade-box'), title: 'current hub and deployed box exchange messages across sync', tiers: ['headless'], run: suite => deployedExchange(suite, 'box') },
 ];

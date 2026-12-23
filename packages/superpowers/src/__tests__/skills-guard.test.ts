@@ -5,7 +5,6 @@ import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 import { testScratchPath } from "./testutil.js";
-import { DEFAULT_UPSTREAM_REFS } from "../upstream-watch.js";
 import { Value } from "typebox/value";
 import { parseLedger } from "@spider/ledger";
 import { RunLedgerParams } from "../../../subagents/src/schemas";
@@ -133,24 +132,6 @@ describe("packaged planning guidance keeps the parent's outcome visible", () => 
     expect(md).toMatch(/doneWhen/);
     expect(md).toMatch(/next/);
     expect(md).toMatch(/\/ledger\b/);
-  });
-});
-
-describe("upstream watch presents findings without creating work", () => {
-  const md = readFileSync(path.join(skillsDir, "upstream-watch/SKILL.md"), "utf8");
-  it("names the default upstreams in the skill and package reference", () => {
-    const readme = readFileSync(new URL("../../README.md", import.meta.url), "utf8");
-    const reference = readme.split("\n").find(line => line.startsWith("| `DEFAULT_UPSTREAM_REFS` |"));
-    const defaults = DEFAULT_UPSTREAM_REFS.map(ref => ref.package).sort();
-    for (const text of [md.split("## When to Use")[0], reference ?? ""]) {
-      const names = text.match(/\(([^()]+)\)/)?.[1].replaceAll("`", "").split(/,\s*/);
-      expect(names?.sort()).toEqual(defaults);
-    }
-  });
-  it("does not promise automatic todos", () => {
-    expect(md).toMatch(/candidate(?:s| commits).*findings/i);
-    expect(md).toMatch(/(?:does not|never) (?:automatically )?create (?:a |any )?(?:workstream|commitment)/i);
-    expect(md).not.toMatch(/(?:becomes a todo|cherry-pick todos|surfaced todo)/i);
   });
 });
 

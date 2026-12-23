@@ -29,6 +29,26 @@ function seed(db: any): void {
 }
 
 describe("OrganismWorker.runDrain", () => {
+  it("leaves existing insights untouched while draining", async () => {
+    vi.stubEnv("PI_SUBAGENT_CHILD", "0");
+    ctx = makeOrgDb(); seed(ctx.db);
+    ctx.repoDb.prepare("INSERT INTO skills (name, source, use_count, last_used_at, created_at) VALUES ('old-skill','auto',1,1,1)").run();
+    const filename = join(paths.scratch("worktree", process.cwd()), `insights-global-${crypto.randomUUID()}.db`);
+    const globalDb = openDbAt(filename, "global");
+    try {
+      globalDb.prepare("INSERT INTO insights (kind, a, created_at) VALUES ('node','existing',1)").run();
+      const before = globalDb.prepare("SELECT * FROM insights ORDER BY id").all();
+      const worker = new OrganismWorker({ db: ctx.repoDb, worktreeDb: ctx.db, globalDb,
+        project: {} as never, getEmbedder: async () => null, makeModel: () => model,
+        org: ORGANISM_DEFAULTS, curator: CURATOR_DEFAULTS });
+      await worker.runDrain("s1", "shutdown");
+      expect(worker.getLastDrain()?.status).toBe("completed");
+      expect(globalDb.prepare("SELECT * FROM insights ORDER BY id").all()).toEqual(before);
+    } finally {
+      globalDb.close();
+      for (const suffix of ["", "-wal", "-shm"]) rmSync(filename + suffix, { force: true });
+    }
+  });
   it("drains an in-flight writer before pause and accepts work again after resume", async () => {
     vi.stubEnv("PI_SUBAGENT_CHILD", "0");
     ctx = makeOrgDb(); seed(ctx.db);
@@ -44,7 +64,7 @@ describe("OrganismWorker.runDrain", () => {
         return '{"memory":[],"skills":[]}';
       } }),
       org: { ...ORGANISM_DEFAULTS, selfNaming: false, passes: { runMemory: false, completedWorkMemory: false, learning: false,
-        consolidation: true, reflection: false, insights: false } }, curator: CURATOR_DEFAULTS });
+        consolidation: true, reflection: false } }, curator: CURATOR_DEFAULTS });
     const drain = worker.runDrain("s1", "shutdown", { transcript: [{ role: "user", content: "fixture" }] });
     await Promise.race([started, drain.then(() => { throw new Error(`drain ended before model: ${JSON.stringify(worker.getLastDrain())}`); })]);
     let paused = false;
@@ -71,7 +91,7 @@ describe("OrganismWorker.runDrain", () => {
       project: {} as never, getEmbedder: () => new Promise(() => {}), makeModel: () => model,
       drainTimeoutMs: 120_000,
       org: { ...ORGANISM_DEFAULTS, passes: { runMemory: false, completedWorkMemory: false, learning: false,
-        consolidation: false, reflection: true, insights: false } }, curator: CURATOR_DEFAULTS });
+        consolidation: false, reflection: true } }, curator: CURATOR_DEFAULTS });
     let finished = false;
     const drain = worker.runDrain("s1", "shutdown").then(() => { finished = true; });
     try {
@@ -108,7 +128,7 @@ describe("OrganismWorker.runDrain", () => {
     ctx = makeOrgDb();
     seed(ctx.db);
     const org = { ...ORGANISM_DEFAULTS, autoWriteBudget: 20, maxMemoryProposals: 2,
-      passes: { ...ORGANISM_DEFAULTS.passes, consolidation: false, reflection: false, insights: false } };
+      passes: { ...ORGANISM_DEFAULTS.passes, consolidation: false, reflection: false } };
     const fake: DigestModel = { complete: async (system) => {
       const pass = system.includes("completed work") ? "completed" : system.includes("run activity") ? "run" : "learn";
       return JSON.stringify({ memory: Array.from({ length: 4 }, (_, i) => ({ category: "convention",
@@ -138,9 +158,9 @@ describe("OrganismWorker.runDrain", () => {
     seed(ctx.db);
     for (let i = 0; i < 3; i++) {
       const row = addMemory(ctx.repoDb, "repo", { category: "insight", content: `cluster seed ${i}` });
-      upsertVector(ctx.repoDb, "memory", row.uuid, new Float32Array(8).fill(1), "test-model");
+      upsertVector(ctx.repoDb, "memory", row.uuid, new Float32Array(384).fill(1), "test-model");
     }
-    const embedder: Embedder = { model: "test", dim: 8, embed: async texts => texts.map(() => new Float32Array(8)) };
+    const embedder: Embedder = { model: "test", dim: 384, embed: async texts => texts.map(() => new Float32Array(384)) };
     const filename = join(paths.scratch("worktree", process.cwd()), `reflection-global-${crypto.randomUUID()}.db`);
     const globalDb = openDbAt(filename, "global");
     try {
@@ -152,7 +172,7 @@ describe("OrganismWorker.runDrain", () => {
         })) }) }),
         org: { ...ORGANISM_DEFAULTS, maxMemoryProposals: 1, passes: {
           runMemory: false, completedWorkMemory: false, learning: false, consolidation: false,
-          reflection: true, insights: false,
+          reflection: true,
         } }, curator: CURATOR_DEFAULTS });
       const summary = await w.runDrain("s1", "shutdown");
       expect(w.getLastDrain()).toMatchObject({ modelCalls: 1, capDroppedByPass: { reflection: 3 } });
@@ -177,7 +197,7 @@ describe("OrganismWorker.runDrain", () => {
       const w = new OrganismWorker({ db: ctx.repoDb, globalDb, worktreeDb: ctx.db,
         project: { projectKey: "k" } as never, getEmbedder: async () => null,
         makeModel: () => ({ complete: async (system) => { learnerInput = system; return '{"memory":[],"skills":[]}'; } }),
-        org: { ...ORGANISM_DEFAULTS, passes: { ...ORGANISM_DEFAULTS.passes, runMemory: false, completedWorkMemory: false, consolidation: false, reflection: false, insights: false } },
+        org: { ...ORGANISM_DEFAULTS, passes: { ...ORGANISM_DEFAULTS.passes, runMemory: false, completedWorkMemory: false, consolidation: false, reflection: false } },
         curator: CURATOR_DEFAULTS });
       await w.runDrain("s1", "shutdown", { transcript: [{ role: "user", content: "hello" }] });
       expect(learnerInput).toContain("BEGIN ACTIVE MEMORY DATA");

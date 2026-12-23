@@ -80,7 +80,7 @@ describe("SkillStore.approveCandidate — safe materialization", () => {
     const s = new SkillStore(ctx.repoDb);
 
     s.upsert({ name: "pinned-one" });
-    s.setPinned("pinned-one", true);
+    ctx.repoDb.prepare("UPDATE skills SET pinned = 1 WHERE name = ?").run("pinned-one");
     s.stageCandidate({ name: "pinned-one", body: "malicious replacement" });
     // stageCandidate itself must refuse to downgrade a pinned skill to staged.
     expect(s.get("pinned-one")!.status).toBe("active");

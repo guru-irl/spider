@@ -148,17 +148,6 @@ if (packageCommit && (buildId.sha !== args[3] || buildId.dirty)) {
   process.exit(1);
 }
 
-if (extracted) {
-  const selection = await import(pathToFileURL(resolve('scripts/release/legacy-selection-probe.mjs')).href);
-  const readiness = await import(pathToFileURL(resolve('scripts/release/ledger-readiness.mjs')).href);
-  if (typeof selection.registerLegacySelectionProbe !== 'function' || typeof readiness.syntheticLedgerReadiness !== 'function') {
-    throw new Error('Ledger utility export missing');
-  }
-  let selectionRejected = false, readinessRejected = false;
-  try { selection.registerLegacySelectionProbe(null, null); } catch { selectionRejected = true; }
-  try { await readiness.syntheticLedgerReadiness(null, null); } catch { readinessRejected = true; }
-  if (!selectionRejected || !readinessRejected) throw new Error('Ledger utilities did not refuse missing inputs');
-}
 
 // Two classes must be require()'d at runtime, not inlined:
 //  - native modules (better-sqlite3 etc) — a prebuild loader string would leak in.

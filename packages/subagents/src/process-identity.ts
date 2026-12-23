@@ -1,5 +1,5 @@
 import { commandEnv } from "../../db-core/src/command-env.js";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { readFileSync, realpathSync } from "node:fs";
 import { findPiPackageRootFromEntry } from "./pi-spawn";
 
@@ -28,15 +28,59 @@ function readProcessStartTime(pid: number): string | null {
   } catch { return null; }
 }
 
-export function checkProcessIdentity(pid: number, recordedStart?: string | null, probes: { start?: (pid: number) => string | null; command?: (pid: number) => string | null; runId?: string } = {}): { matches: boolean; reason: string } {
+export function checkProcessIdentity(pid: number, recordedStart?: string | null, probes: { start?: (pid: number) => string | null; command?: (pid: number) => string | null; runId?: string } = {}): { matches: boolean; status: 'same' | 'different' | 'unknown'; reason: string } {
   if (recordedStart) {
     const current = (probes.start ?? processStartTime)(pid);
-    if (!current) return { matches: false, reason: "Process is missing or its start time cannot be read; no signal sent." };
-    if (current !== recordedStart) return { matches: false, reason: "Process start time mismatch; pid identity was lost, no signal sent." };
-    return { matches: true, reason: "Process start time matches." };
+    if (!current) return { matches: false, status: 'unknown', reason: "Process is missing or its start time cannot be read; no signal sent." };
+    if (current !== recordedStart) return { matches: false, status: 'different', reason: "Process start time mismatch; pid identity was lost, no signal sent." };
+    return { matches: true, status: 'same', reason: "Process start time matches." };
   }
-  const matches = looksLikeSubagent(pid, probes.command, probes.runId);
-  return { matches, reason: matches ? "Legacy command identity confirmed." : "Legacy process identity could not be confirmed; no signal sent." };
+  const command = (probes.command ?? processCommand)(pid);
+  const line = command?.trim() ?? '';
+  const executable = line.split(/\s+/)[0].split(/[/\\]/).at(-1);
+  const ambiguousPath = /^[/\\]\S+\s+(?![-/\\])[^-]*[/\\]/.test(line) && !line.startsWith(process.execPath + ' ');
+  const possiblePi = !executable || ambiguousPath || /^(?:pi(?:\.cmd|\.exe)?|node(?:js)?(?:\.exe)?)$/i.test(executable) || line.startsWith(process.execPath + ' ');
+  const matches = !!line && !ambiguousPath && !!possiblePi && looksLikeSubagent(pid, () => command!, probes.runId);
+  return { matches, status: matches ? 'same' : possiblePi ? 'unknown' : 'different', reason: matches ? "Legacy command identity confirmed." : possiblePi ? "Legacy process identity could not be confirmed; no signal sent." : "Legacy process belongs to a different executable; no signal sent." };
+}
+
+function processLiveness(pid: number): 'alive' | 'gone' | 'unknown' {
+  if (!Number.isInteger(pid) || pid <= 0) return 'gone';
+  try { process.kill(pid, 0); return 'alive'; }
+  catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code === 'ESRCH' ? 'gone' : code === 'EPERM' ? 'alive' : 'unknown';
+  }
+}
+
+/** A failed start-time read is not proof that the recorded process is gone. */
+export function probeProcessIdentity(pid: number, recordedStart?: string | null): 'same' | 'gone' | 'unknown' {
+  const live = processLiveness(pid);
+  if (live !== 'alive') return live;
+  if (!recordedStart) return 'unknown';
+  const checked = checkProcessIdentity(pid, recordedStart);
+  return checked.status === 'different' ? 'gone' : checked.status;
+}
+
+/** Supervisor attachment must not block the event loop on a slow ps. */
+export async function probeProcessIdentityAsync(pid: number, recordedStart?: string | null): Promise<'same' | 'gone' | 'unknown'> {
+  if (process.platform === 'linux' || process.platform === 'win32') return probeProcessIdentity(pid, recordedStart);
+  const live = processLiveness(pid);
+  if (live !== 'alive') return live;
+  if (!recordedStart) return 'unknown';
+  const start = await new Promise<string | null>(resolve => {
+    // A ps stuck in the kernel ignores its own timeout, so stop waiting for it.
+    const timer = setTimeout(() => { child?.unref(); resolve(null); }, 1100);
+    const finish = (value: string | null) => { clearTimeout(timer); resolve(value); };
+    let child: ReturnType<typeof execFile> | undefined;
+    try {
+      child = execFile('ps', ['-p', String(pid), '-o', 'lstart='], { encoding: 'utf8', timeout: 1000, windowsHide: true, env: { ...commandEnv(), LC_ALL: 'C', TZ: 'UTC' } },
+        (error, output) => finish(error || !output.trim() ? null : `posix:${output.trim()}`));
+    } catch { finish(null); }
+  });
+  const current = processLiveness(pid);
+  if (current !== 'alive') return current;
+  return !start ? 'unknown' : start === recordedStart ? 'same' : 'gone';
 }
 
 /**

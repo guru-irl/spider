@@ -67,6 +67,6 @@ test('production keeps unrelated edits in all shared settings files', async () =
     'cmd-p': 'mod.open:spider-picker', 'cmd-n': { command: 'space.new', args: { machine: '' } },
     'cmd-shift-w': 'pane.close', 'ctrl-q': 'user.action',
   });
-  expect(keys['layout:Spider']).toEqual({ 'cmd-shift-e': 'spider-pane.park' });
+  expect(keys['layout:Spider']).toEqual({ 'cmd-shift-e': 'spider-pane.park', 'cmd-shift-w': 'spider-pane.close' });
   expect(f.bootstraps).toHaveLength(1);
 });

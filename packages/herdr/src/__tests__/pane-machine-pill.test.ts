@@ -2,8 +2,8 @@
 // Copyright (c) 2026 Gurupungav Narayanan
 import { readFileSync } from 'node:fs';
 import { expect, test, vi } from 'vitest';
-import { loadSpacesAFiles, type SpacesAVersion } from './spaces-a-fixture.js';
-import { replaySpacesBRecipe } from './spaces-b-fixture.js';
+import { italicName } from '../../assets/shared/italic.js';
+type SpacesAVersion = '0.1.21';
 import { createUiModules } from './strict-mod-api.mjs';
 import { identityPill } from '../../assets/shared/look.js';
 import { agentDisplayName, cleanDisplayName, middlePath } from '../../assets/shared/feed.js';
@@ -31,13 +31,12 @@ type RenderOptions = { p?: any; labels?: any; otherTerminals?: any[]; presentati
   openOverlay?: (spec: any) => void; feedback?: Map<string, unknown> };
 function makeHeader(version: SpacesAVersion, options: RenderOptions = {}) {
   const m = machine();
-  const patches = JSON.parse(readFileSync(new URL('../../assets/look/cross-machine-patches.json', import.meta.url), 'utf8'));
-  const source = replaySpacesBRecipe(version, loadSpacesAFiles(version), patches.versions[version]).pane!['main.js']!;
+  const source = readFileSync(new URL('../../assets/mods/spider-pane/main.js', import.meta.url), 'utf8');
   const p = { pane: 'pane-1', tab: 'tab-1', terminal: 'proxy-1', title: 'Node attach', cwd: '/mac/wrong', status: null, program: { name: 'node', icon: 'node.svg' }, focused: true, ...options.p };
   const labels = options.labels ?? proxyLabels;
   const host: any = { panes: () => [p], props: () => ({ pane: 'pane-1', localMachineName: 'desk-fixture' }), terminals: () => [{ address: p.terminal, labels }, ...(options.otherTerminals ?? [])], theme: () => ({ ...colors, ansi2: '#aaddff', ansi4: '#aaddff', ansi5: '#aaddff', ansi6: '#aaddff', ansi12: '#aaddff', ansi13: '#aaddff' }), home: () => '/not-home', run() {}, openOverlay: options.openOverlay, shared: (key: string) => options.feedback?.get(key), nextCommand: () => new Promise(() => {}),
     layout: () => ({ content: { tab: 'active', pane: { header: { position: options.bottom ? 'bottom' : 'top' } } } }) };
-  const ports: any = { ...ui['gpui-kit'], ...ui['gpui-base'], ...host, herdrApi: host, cleanDisplayName, middlePath, identityPill, ...m, openPickerFromHost() {}, parkFocusedTerminal() {} };
+  const ports: any = { ...ui['gpui-kit'], ...ui['gpui-base'], ...host, herdrApi: host, cleanDisplayName, middlePath, identityPill, ...m, italicName, SpiderItalicTextView: ui['gpui-base'].TextView, openPickerFromHost() {}, parkFocusedTerminal() {} };
   const code = source.replace(/^(?:(?:\/\* spider-look:[a-z0-9-]+ \*\/)\s*)*import .*;\s*$/gm, '').replace('export default class ', 'class ');
   const Pane = new Function('ports', `const {${Object.keys(ports).join(',')}}=ports;${code};return Pane;`)(ports);
   const pane = new Pane(); pane.init({}, cx); pane.hovered = !!options.hover;
@@ -48,7 +47,7 @@ const render = (version: SpacesAVersion, options?: RenderOptions) => makeHeader(
 const pi = { key: 'pi', name: 'Pi', agent: true };
 const namePill = (root: any, name: string) => flat(root).find(node => node.styles.tooltip?.[0] === name)?.styles;
 
-test.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s keeps host labels local and accents each pi session on re-render', version => {
+test.each(['0.1.21'] as const)('%s keeps host labels local and accents each pi session on re-render', version => {
   const labels = { 'spider.session': 'planner-id', 'spider.session-accent': 'planner-id:#f2c063' };
   const local = makeHeader(version, { p: { terminal: 'planner', title: 'π - Planner - project', program: pi }, labels, presentations: [] });
   const second = makeHeader(version, { p: { terminal: 'writer', title: 'π - Writer - project', program: pi }, labels: {}, presentations: [] });
@@ -63,7 +62,7 @@ test.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s keeps host labels local a
   expect.soft(namePill(second(), 'Writer')).toMatchObject({ bg: ['#82aaff33'] });
 });
 
-test.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s cleans native remote pane names and Pi titles', version => {
+test.each(['0.1.21'] as const)('%s cleans native remote pane names and Pi titles', version => {
   const remote = { terminal: 'box-1.invalid/t7' };
   const shell = render(version, { p: { ...remote, title: 'Remote\u2028 shell\u2060' }, labels: {}, presentations: [] });
   expect.soft(texts(shell)).toContain('Remote  shell');
@@ -73,7 +72,7 @@ test.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s cleans native remote pane
 
 test('a viewer uses the live parent session accent, not the viewer color or a reused owner terminal', () => {
   const ownerLabels = { 'spider.session-accent': 'parent-id:#f2c063' };
-  const render = makeHeader('0.1.18', { p: { terminal: 'viewer', title: 'Review' }, presentations: [], labels: {
+  const render = makeHeader('0.1.21', { p: { terminal: 'viewer', title: 'Review' }, presentations: [], labels: {
     'spider.kind': 'subagent-viewer', 'spider.display-name': 'Review', 'spider.parent-name': 'Writer',
     'spider.session': 'parent-id', 'spider.owner-terminal': 'owner', 'spider.owner-core': 'core-local',
   }, otherTerminals: [{ address: 'owner', labels: ownerLabels }] });
@@ -90,7 +89,7 @@ test('a remote viewer does not borrow the accent of a local terminal with the sa
     'spider.session': 'session-1', 'spider.kind': 'subagent-viewer', 'spider.display-name': 'Child',
     'spider.parent-name': 'Parent', 'spider.owner-terminal': 'owner', 'spider.owner-core': 'core-remote',
   } } });
-  const root = render('0.1.18', { presentations: [row], targetFacts: keyed(source), otherTerminals: [
+  const root = render('0.1.21', { presentations: [row], targetFacts: keyed(source), otherTerminals: [
     { address: 'owner', labels: { 'spider.session-accent': 'session-1:#f2c063' } },
     { address: 'box-1.invalid/owner', labels: { 'spider.session-accent': 'session-1:#86efac' } },
   ] });
@@ -99,7 +98,7 @@ test('a remote viewer does not borrow the accent of a local terminal with the sa
 
 const sessionLabels = { 'spider.kind': 'session', 'spider.session': 'session-1' };
 
-test.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s opens session controls for the clicked Mac agent', version => {
+test.each(['0.1.21'] as const)('%s opens session controls for the clicked Mac agent', version => {
   const openOverlay = vi.fn();
   const root = render(version, { openOverlay, p: { terminal: 'local-t1', program: pi, focused: false }, labels: sessionLabels, presentations: [], targetFacts: {} });
   byId(root, 'spider-machine-pill').events.on_click?.({}, cx);
@@ -108,7 +107,7 @@ test.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s opens session controls fo
 
 test('a native remote agent pane names its machine but cannot open controls for a Mac session', () => {
   const openOverlay = vi.fn();
-  const root = render('0.1.18', { openOverlay, p: { terminal: 'box-1.invalid/t7', title: 'π - Builder - work', program: pi }, labels: sessionLabels, presentations: [], targetFacts: {} });
+  const root = render('0.1.21', { openOverlay, p: { terminal: 'box-1.invalid/t7', title: 'π - Builder - work', program: pi }, labels: sessionLabels, presentations: [], targetFacts: {} });
   const pill = byId(root, 'spider-machine-pill');
   expect(texts(pill)).toEqual(['box-1.invalid']);
   expect(namePill(root, 'Builder')).toBeDefined();
@@ -129,14 +128,14 @@ test('only a session or plain agent in a remote terminal takes its machine from 
 
 test('a proxy binding and its target facts do not prove the roaming home', () => {
   const openOverlay = vi.fn();
-  const root = render('0.1.18', { openOverlay });
+  const root = render('0.1.21', { openOverlay });
   const pill = byId(root, 'spider-machine-pill');
   expect(texts(pill)).toEqual(['box-1.invalid']);
   expect(pill.events.on_click).toBeUndefined();
   expect(openOverlay).not.toHaveBeenCalled();
 });
 
-test.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s shows proxy move progress and arrival with no controls', version => {
+test.each(['0.1.21'] as const)('%s shows proxy move progress and arrival with no controls', version => {
   const openOverlay = vi.fn(), feedback = new Map<string, unknown>();
   const draw = makeHeader(version, { openOverlay, feedback, labels: { ...proxyLabels, 'spider.session': 'other-session' } });
   const active = { kind: 'active', paneLabel: 'Copying · 12 s' };
@@ -159,13 +158,13 @@ test('shows the bound session refusal on a proxy and ignores an unverified bindi
   const feedback = new Map<string, unknown>([['spider.agent-roam:session-1', {
     kind: 'refused', code: 'repo-unmapped', message: 'Repository is not mapped.', nextStep: 'Map it on build-box.',
   }]]);
-  expect.soft(texts(byId(render('0.1.18', { feedback }), 'spider-agent-roam-notice'))).toEqual(['Repository is not mapped. Map it on build-box.']);
-  const unverified = render('0.1.18', { feedback, labels: { ...proxyLabels, 'spider.pane-id': 'wrong', 'spider.session': 'session-1' } });
+  expect.soft(texts(byId(render('0.1.21', { feedback }), 'spider-agent-roam-notice'))).toEqual(['Repository is not mapped. Map it on build-box.']);
+  const unverified = render('0.1.21', { feedback, labels: { ...proxyLabels, 'spider.pane-id': 'wrong', 'spider.session': 'session-1' } });
   expect(byId(unverified, 'spider-agent-roam-notice')).toBeUndefined();
   expect(byId(unverified, 'spider-machine-pill').events.on_click).toBeUndefined();
 });
 
-test.for(['0.1.13', '0.1.16', '0.1.18'] as const)('%s shows a fresh home label without changing the click target', (version, { onTestFinished }) => {
+test.for(['0.1.21'] as const)('%s shows a fresh home label without changing the click target', (version, { onTestFinished }) => {
   const now = 100_000;
   const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
   onTestFinished(() => { clock.mockRestore(); });
@@ -184,7 +183,7 @@ test('an unlabelled local agent shows its fresh home but still has no click acti
   const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
   onTestFinished(() => { clock.mockRestore(); });
   const feedback = new Map<string, unknown>([['spider.leftover-homes', { at: now, byAddress: { 'local-t1': 'box-2.invalid' } }]]);
-  const root = render('0.1.18', { p: { terminal: 'local-t1', app: 'codex', program: { name: 'shell', shell: true, agent: false } },
+  const root = render('0.1.21', { p: { terminal: 'local-t1', app: 'codex', program: { name: 'shell', shell: true, agent: false } },
     labels: {}, presentations: [], openOverlay: vi.fn(), feedback });
   const pill = byId(root, 'spider-machine-pill');
   expect.soft(texts(pill)).toEqual(['box-2.invalid']);
@@ -201,7 +200,7 @@ test.for([
   const clock = vi.spyOn(Date, 'now').mockReturnValue(100_000);
   onTestFinished(() => { clock.mockRestore(); });
   const feedback = new Map<string, unknown>([['spider.leftover-homes', home]]);
-  const root = render('0.1.18', { p: { terminal: 'local-t1', program: pi }, labels: {}, presentations: [], feedback });
+  const root = render('0.1.21', { p: { terminal: 'local-t1', program: pi }, labels: {}, presentations: [], feedback });
   expect(texts(byId(root, 'spider-machine-pill'))).toEqual(['desk-fixture']);
 });
 
@@ -211,7 +210,7 @@ test('a qualified terminal ignores the shared home hint', ({ onTestFinished }) =
   onTestFinished(() => { clock.mockRestore(); });
   const address = 'box-1.invalid/t1';
   const feedback = new Map<string, unknown>([['spider.leftover-homes', { at: now, byAddress: { [address]: 'box-2.invalid' } }]]);
-  const root = render('0.1.18', { p: { terminal: address, program: pi }, labels: {}, presentations: [], feedback });
+  const root = render('0.1.21', { p: { terminal: address, program: pi }, labels: {}, presentations: [], feedback });
   // Its own address names the machine; the hint for that address is never read.
   expect(texts(byId(root, 'spider-machine-pill'))).toEqual(['box-1.invalid']);
 });
@@ -225,7 +224,7 @@ test('an active move and pending feedback both take precedence over a fresh home
     ['spider.move-displays', { 'session-1': { kind: 'active', paneLabel: 'Moving' } }],
     ['spider.agent-roam:session-1', { kind: 'pending', label: 'Waiting for move', expiresAt: now + 60_000 }],
   ]);
-  const draw = makeHeader('0.1.18', { p: { terminal: 'local-t1', program: pi }, presentations: [], feedback,
+  const draw = makeHeader('0.1.21', { p: { terminal: 'local-t1', program: pi }, presentations: [], feedback,
     labels: { 'spider.kind': 'session', 'spider.session': 'session-1' }, openOverlay: vi.fn() });
   const active = byId(draw(), 'spider-machine-pill');
   expect(texts(active)).toEqual(['Moving']);
@@ -241,7 +240,7 @@ test('an active move and pending feedback both take precedence over a fresh home
 test('a plain shell proxy keeps its passive machine label', () => {
   const openOverlay = vi.fn();
   const row = { ...presentation, role: 'shell', target: { ...target, kind: 'terminal', sessionId: null } };
-  const root = render('0.1.18', { presentations: [row], openOverlay, hover: true });
+  const root = render('0.1.21', { presentations: [row], openOverlay, hover: true });
   const pill = byId(root, 'spider-machine-pill');
   expect(texts(pill)).toEqual(['box-1.invalid']);
   expect(pill.events.on_click).toBeUndefined();
@@ -251,7 +250,7 @@ test('a plain shell proxy keeps its passive machine label', () => {
 test('the pane renders progress and then one refusal notice with a code tooltip', () => {
   const key = 'spider.agent-roam:session-1';
   const feedback = new Map<string, unknown>([[key, { kind: 'pending', label: 'Moving to build-box…', expiresAt: Date.now() + 60000 }]]);
-  const openOverlay = vi.fn(), draw = makeHeader('0.1.18', {
+  const openOverlay = vi.fn(), draw = makeHeader('0.1.21', {
     openOverlay, feedback, p: { terminal: 'local-t1', program: pi }, labels: sessionLabels, presentations: [], targetFacts: {},
   });
   const pill = byId(draw(), 'spider-machine-pill');
@@ -271,21 +270,16 @@ test('the pane renders progress and then one refusal notice with a code tooltip'
 });
 
 test('a working proxy for another program keeps its spinner', () => {
-  const root = render('0.1.18', { targetFacts: keyed(facts('working', { app: 'codex', title: 'Assistant' })) });
+  const root = render('0.1.21', { targetFacts: keyed(facts('working', { app: 'codex', title: 'Assistant' })) });
   expect(flat(root).some(node => node.styles.frames?.[0]?.[0] === ACTIVITY_FRAMES.nerd.working[0])).toBe(true);
 });
 
-test('0.1.16 pane header is filled only while focused', () => {
-  expect(render('0.1.16', { p: { focused: true } }).styles.bg).toEqual(['#ffffff14']);
-  expect(render('0.1.16', { p: { focused: false } }).styles.bg).toEqual(['#00000000']);
+test.each([true, false])('0.1.21 pane leaves the header fill transparent with focused=%s', focused => {
+  expect(render('0.1.21', { p: { focused } }).styles.bg).toEqual(['#00000000']);
 });
 
-test.each([true, false])('0.1.18 pane leaves the header fill transparent with focused=%s', focused => {
-  expect(render('0.1.18', { p: { focused } }).styles.bg).toEqual(['#00000000']);
-});
-
-test('0.1.18 pane keeps the coloured session pill and separate machine label', () => {
-  const root = render('0.1.18');
+test('0.1.21 pane keeps the coloured session pill and separate machine label', () => {
+  const root = render('0.1.21');
   expect(texts(root).slice(0, 3)).toEqual(['Planner', 'box-1.invalid', '/home/example/work']);
   const name = flat(root).find(node => node.styles.tooltip?.[0] === 'Planner');
   expect(name?.styles).toMatchObject({ px: [8], rounded: [0], bg: ['#82aaff33'], text_color: [colors.foreground] });
@@ -295,14 +289,14 @@ test('local agent has the hostname after its name pill', () => {
   const localHeader = { ...header, address: 'local-t1', programIsAgent: true, nativeTitle: 'π - Planner - project', nativeStatus: 'working', nativeCwd: '/home/example/work', labels: {} };
   expect(machine().paneMachineFact(localHeader, [], 'desk-fixture')).toEqual({ label: 'desk-fixture', known: true });
   expect(machine().resolvePaneHeaderFacts(localHeader, [], {})).toMatchObject({ name: localHeader.nativeTitle, status: 'working', cwd: '/home/example/work' });
-  for (const version of ['0.1.13', '0.1.16'] as const) {
+  for (const version of ['0.1.21'] as const) {
     const root = render(version, { p: { terminal: 'local-t1', title: localHeader.nativeTitle, cwd: localHeader.nativeCwd, status: 'working', program: { key: 'pi', name: 'pi', agent: true } }, labels: {}, presentations: [], targetFacts: {} });
     expect(texts(root).slice(0, 3)).toEqual(['Planner', 'desk-fixture', '/home/example/work']);
   }
 });
 
 test('a local reported agent gets a pill even when detected as a shell', () => {
-  for (const version of ['0.1.13', '0.1.16'] as const) {
+  for (const version of ['0.1.21'] as const) {
     const root = render(version, { p: { terminal: 'local-t1', app: 'codex', title: 'Assistant', cwd: '/home/example/work', status: 'working', program: { name: 'shell', shell: true, agent: false } }, labels: {}, presentations: [], targetFacts: {} });
     expect(texts(root)).toContain('desk-fixture');
   }
@@ -351,7 +345,7 @@ test('restarted or mislabeled target facts cannot replace the bound header', () 
 });
 
 test.each(['working', 'blocked', 'error', 'done'])('remote proxy header uses target name status and foreground cwd: %s', status => {
-  for (const version of ['0.1.13', '0.1.16'] as const) for (const bottom of [false, true]) {
+  for (const version of ['0.1.21'] as const) for (const bottom of [false, true]) {
     const root = render(version, { targetFacts: keyed(facts(status)), bottom, hover: true });
     const visible = texts(root);
     expect(visible.slice(0, 3)).toEqual(['Planner', 'box-1.invalid', '/home/example/work']);
@@ -365,7 +359,7 @@ test.each(['working', 'blocked', 'error', 'done'])('remote proxy header uses tar
 });
 
 test('unnamed native agents preserve their native name and status', () => {
-  for (const version of ['0.1.13', '0.1.16'] as const) {
+  for (const version of ['0.1.21'] as const) {
     const root = render(version, { p: { terminal: 'local-t1', title: 'π - project', cwd: '/home/example/work', status: 'blocked', program: { key: 'pi', name: 'pi', agent: true } }, labels: {}, presentations: [], targetFacts: {} });
     expect(texts(root).slice(0, 3)).toEqual(['pi', 'desk-fixture', '/home/example/work']);
     expect(texts(root)).toContain('Needs you');
@@ -373,7 +367,7 @@ test('unnamed native agents preserve their native name and status', () => {
 });
 
 test('missing proxy metadata renders unavailable without the local proxy cwd', () => {
-  for (const version of ['0.1.13', '0.1.16'] as const) {
+  for (const version of ['0.1.21'] as const) {
     const root = render(version, { presentations: [], targetFacts: {} });
     expect(texts(root)).toContain('Machine unavailable');
     expect(texts(root)).not.toContain('desk-fixture');
@@ -388,7 +382,7 @@ test.each([
   ['generic name without a cwd', null, null, 42, 'Agent'],
 ] as const)('an unnamed agent proxy uses the %s', (_source, currentCwd, cwd, createdMs, name) => {
   const row = { ...presentation, target: { ...target, name: null, cwd } };
-  const root = render('0.1.18', { presentations: [row], targetFacts: keyed(facts('working', { title: '', currentCwd, createdMs })) });
+  const root = render('0.1.21', { presentations: [row], targetFacts: keyed(facts('working', { title: '', currentCwd, createdMs })) });
   expect(namePill(root, name)).toBeDefined();
 });
 
@@ -402,7 +396,7 @@ test.each(['/home/example/project', 'C:\\work\\project', '\\\\server\\share\\pro
 
 test('an unnamed shell proxy uses Terminal even with a cwd', () => {
   const row = { ...presentation, role: 'shell', target: { ...target, kind: 'terminal', sessionId: null, name: null } };
-  const root = render('0.1.18', { presentations: [row], targetFacts: keyed(facts('working', { title: '' })) });
+  const root = render('0.1.21', { presentations: [row], targetFacts: keyed(facts('working', { title: '' })) });
   expect(texts(root)).toContain('Terminal');
 });
 
@@ -414,7 +408,7 @@ test('new remote agents without a registered session keep an agent machine pill'
   const projected = machine().resolvePaneHeaderFacts(header, [row], keyed(source));
   expect(projected.machine).toEqual({ label: 'box-1.invalid', known: true });
   expect(projected.name).toBe('Planner');
-  for (const version of ['0.1.13', '0.1.16'] as const) {
+  for (const version of ['0.1.21'] as const) {
     const root = render(version, { presentations: [row], targetFacts: keyed(source) });
     expect(texts(root).slice(0, 3)).toEqual(['Planner', 'box-1.invalid', '/home/example/work']);
   }
@@ -423,7 +417,7 @@ test('new remote agents without a registered session keep an agent machine pill'
 test('remote console header names the console execution machine', () => {
   const row = { ...presentation, role: 'console', target: { ...target, kind: 'console', consoleId: 'console-1' } };
   const source = facts('done', { title: 'Console', identityLabels: { 'spider.session': 'session-1', 'spider.kind': 'remote-console', 'spider.display-name': 'Console' } });
-  for (const version of ['0.1.13', '0.1.16'] as const) {
+  for (const version of ['0.1.21'] as const) {
     const root = render(version, { presentations: [row], targetFacts: keyed(source) });
     expect(texts(root).slice(0, 3)).toEqual(['Console', 'box-1.invalid', '/home/example/work']);
   }
@@ -432,7 +426,7 @@ test('remote console header names the console execution machine', () => {
 test('long escaped names and parent pills retain order with shrinkable machine text', () => {
   const row = { ...presentation, role: 'subagent', target: { ...target, kind: 'subagent', runId: 'run-1' } };
   const source = facts('working', { title: 'Worker', identityLabels: { 'spider.session': 'session-1', 'spider.kind': 'subagent-viewer', 'spider.display-name': 'Child <&> long', 'spider.parent-name': 'Parent long' }, terminal: { address: 'core-remote/t7', labels: { 'spider.session': 'session-1' } } });
-  for (const version of ['0.1.13', '0.1.16'] as const) {
+  for (const version of ['0.1.21'] as const) {
     const root = render(version, { presentations: [row], targetFacts: keyed(source), hover: true });
     expect(texts(root).slice(0, 3)).toEqual(['Child <&> long', 'box-1.invalid', 'Parent long']);
     const pill = flat(root).find(node => texts(node).length === 1 && texts(node)[0] === 'box-1.invalid');
@@ -443,7 +437,7 @@ test('long escaped names and parent pills retain order with shrinkable machine t
 
 test('long escaped session names remain text and shrink without losing controls', () => {
   const name = 'Planner<&>'.repeat(40);
-  for (const version of ['0.1.13', '0.1.16'] as const) {
+  for (const version of ['0.1.21'] as const) {
     const root = render(version, { p: { terminal: 'local-t1', title: `π - ${name} - project`, program: { key: 'pi', name: 'pi', agent: true } }, labels: {}, presentations: [], targetFacts: {}, hover: true });
     expect(texts(root).slice(0, 2)).toEqual([name, 'desk-fixture']);
     const pill = flat(root).find(node => node.styles?.tooltip?.[0] === name);

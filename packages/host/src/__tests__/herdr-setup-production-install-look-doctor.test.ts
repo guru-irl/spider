@@ -80,7 +80,7 @@ test('setup applies and updates registrations, and doctor warns about unapplied,
 
 test('production doctor accepts folded sidebar blocks', async () => {
   const f = await focusedSetupFixture();
-  await writeFile(join(f.h.directories.app, 'layouts/main.json'), await readFile(resolve('packages/herdr/src/__tests__/fixtures/herdr-0.1.12/layouts/main.json')));
+  await writeFile(join(f.h.directories.app, 'layouts/main.json'), await readFile(resolve('packages/herdr/src/__tests__/fixtures/herdr-0.1.21/layouts/main.json')));
   await setupHerdr(f.request, f.parts);
   const path = join(f.h.directories.app, 'layouts/Spider.json');
   const layout = JSON.parse(await readFile(path, 'utf8'));

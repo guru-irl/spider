@@ -1,4 +1,4 @@
-The toast implementations are derived from the Herdr 0.1.16 and 0.1.18
+The toast implementations are derived from the Herdr 0.1.16, 0.1.18 and 0.1.21
 built-in toasts by the Herdr authors and modified for spider.
 Licensed under the Apache License, Version 2.0. The full license is in
 licenses/herdr-apache-2.0.txt.
@@ -6,3 +6,4 @@ licenses/herdr-apache-2.0.txt.
 Upstream mods/toast/main.js SHA-256:
 0.1.16: 6722e17c44e9e1af7f50f2862c4ed71660ff1c0c340a5eebb475dd66c70291dd
 0.1.18: 4be29bedfe89622626f16284e93c8cc1323c8aef0ca648f23a5b6ace128267c6
+0.1.21: 73563cbdc706351860e0126b25cc001f50d977493f0633f795cf2d87da6ea08e

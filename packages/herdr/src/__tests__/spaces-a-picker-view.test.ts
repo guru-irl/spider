@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { createUiModules } from './strict-mod-api.mjs';
 import { HerdrLabelContract } from '../contracts.js';
-import { applyModPatches } from '../look/patches.js';
 import { pickerRows, selectPickerRow } from '../../assets/picker/model.js';
 import { indexPaneNavigation, projectNavigation } from '../../assets/shared/navigation.js';
 import { describeOpenFailure } from '../../assets/shared/open-failure.js';
@@ -113,20 +112,11 @@ function sourceSnapshot(name: string | null, cwd: string | null = '/project') {
   return { version: 1, kind: 'snapshot', complete: true, omittedRows: 0, presentations: [], rows: [{ sessionId: target.sessionId, generation: target.generation, owner: { terminal: { address: target.address } }, target, name, status: 'working', machineKey: 'box-1.invalid', updatedAt: Date.now(), children: [{ runId: 'remote-child', name: 'Source child', status: 'working' }], consoles: [], unavailableReason: null }] };
 }
 
-function patchedPickerSource(version: string) {
-  let main = readFileSync(source, 'utf8').replaceAll('../shared/', './shared/');
-  for (const patch of [version === '0.1.16' ? 'packages/herdr/assets/look/native-picker-0.1.16.json' : '', 'packages/herdr/assets/look/pane-picker-b.json']) {
-    if (patch && existsSync(resolve(patch))) {
-      const records = JSON.parse(readFileSync(resolve(patch), 'utf8')).filter((item: any) => item.id !== 'picker-native-no-service');
-      main = applyModPatches({ 'main.js': main }, records, 'picker')['main.js'];
-    }
-  }
-  return main;
-}
+function finishedPickerSource() { return readFileSync(source, 'utf8'); }
 
-it.each(['0.1.13', '0.1.16'])('%s picker retains service routing and disables stale remote rows', async version => {
+it.each(['0.1.21'])('%s picker retains service routing and disables stale remote rows', async version => {
   const clock = vi.spyOn(Date, 'now').mockReturnValue(100000);
-  const h = host({ configured: true, pickerSource: patchedPickerSource(version) });
+  const h = host({ configured: true, pickerSource: finishedPickerSource() });
   const address = 'box-1.invalid/t2';
   h.state.agents.push({ ...agent(address, 'remote-pane', 'Remote'), space: remoteSpace.id, tab: remoteSpace.tabs[0].id });
   h.state.terms.push({ ...terminal(address), labels: { 'spider.display-name': 'Remote' } });
@@ -152,7 +142,7 @@ it.each(['0.1.13', '0.1.16'])('%s picker retains service routing and disables st
     expect.soft(h.calls.filter(call => call[0] === 'run' && call[1] === 'pane.focus')).toEqual([]);
   } finally { clock.mockRestore(); await h.view.close(); }
   const staleClock = vi.spyOn(Date, 'now').mockReturnValue(100000);
-  const stale = host({ configured: true, feeds: [], pickerSource: patchedPickerSource(version) }); stale.state.paneSnapshot = sourceSnapshot('Source writer');
+  const stale = host({ configured: true, feeds: [], pickerSource: finishedPickerSource() }); stale.state.paneSnapshot = sourceSnapshot('Source writer');
   try {
     await stale.view.ready; for (let i = 0; i < 30; i++) await Promise.resolve();
     staleClock.mockReturnValue(121001); stale.state.paneSnapshot = null;
@@ -166,8 +156,8 @@ it.each(['0.1.13', '0.1.16'])('%s picker retains service routing and disables st
   } finally { staleClock.mockRestore(); await stale.view.close(); }
 });
 
-it.each(['0.1.13', '0.1.16'])('%s picker focuses only a remote agent\'s own pane in its machine space when its feed reader fails', async version => {
-  const h = host({ configured: true, pickerSource: patchedPickerSource(version) });
+it.each(['0.1.21'])('%s picker focuses only a remote agent\'s own pane in its machine space when its feed reader fails', async version => {
+  const h = host({ configured: true, pickerSource: finishedPickerSource() });
   const address = 'box-1.invalid/t2';
   h.state.agents.push({ ...agent(address, 'remote-pane', 'Remote'), space: remoteSpace.id, tab: remoteSpace.tabs[0].id });
   h.state.terms.push({ ...terminal(address), labels: { 'spider.display-name': 'Remote' } });
@@ -192,7 +182,7 @@ it('Go to lists a moved session on a box and asks the pane service to open it', 
   moved.sessionId = target.sessionId;
   moved.owner.sessionId = target.sessionId;
   Object.assign(moved.owner.terminal, { coreId: target.coreId, terminalId: target.terminalId, address: target.address });
-  const h = host({ configured: true, feeds: [moved], pickerSource: patchedPickerSource('0.1.18') });
+  const h = host({ configured: true, feeds: [moved], pickerSource: finishedPickerSource() });
   h.state.paneSnapshot = snapshot;
   try {
     await h.view.ready;
@@ -209,7 +199,7 @@ it('Go to lists a moved session on a box and asks the pane service to open it', 
 });
 
 it('keeps source-owned names and child actions without a local feed or remote app layout', async () => {
-  const h = host({ feeds: [] });
+  const h = host({ feeds: [], configured: true });
   h.state.paneSnapshot = sourceSnapshot('Source writer');
   try {
     await h.view.ready;
@@ -221,16 +211,15 @@ it('keeps source-owned names and child actions without a local feed or remote ap
     expect(root.styles.bg?.[0]).toBe('#161618');
     await h.view.activate('session:remote-session');
     const requests = h.calls.filter(call => call[0] === 'exec' && call[2].includes('panes')).map(call => JSON.parse(call[2].at(-1)));
-    expect(requests.filter(request => request.op === 'snapshot')).toHaveLength(2);
+    // The finished picker coalesces the refresh and reuses the loaded snapshot.
+    expect(requests.filter(request => request.op === 'snapshot')).toHaveLength(1);
     expect(requests).toContainEqual(expect.objectContaining({ op: 'open-existing', sessionId: 'remote-session', generation: 'remote-generation', slot: null }));
     expect(h.calls.filter(call => call[0] === 'run' && call[1] === 'pane.focus')).toEqual([]);
   } finally { await h.view.close(); }
 });
 
 it('0.1.16 keeps a remote native picker action until a snapshot is available', async () => {
-  const patchPath = resolve('packages/herdr/assets/look/native-picker-0.1.16.json');
-  const records = existsSync(patchPath) ? JSON.parse(readFileSync(patchPath, 'utf8')) : [];
-  const pickerSource = applyModPatches({ 'main.js': readFileSync(source, 'utf8') }, records, 'picker')['main.js'];
+  const pickerSource = finishedPickerSource();
   const h = host({ config: 'missing', pickerSource });
   const address = 'box-1.invalid/t2';
   h.state.agents = [{ ...agent(address, 'remote-pane', 'Remote'), space: remoteSpace.id, tab: remoteSpace.tabs[0].id }];
@@ -243,7 +232,7 @@ it('0.1.16 keeps a remote native picker action until a snapshot is available', a
     await h.view.activate(`agent:${address}`);
     expect.soft(h.calls).toContainEqual(['run', 'pane.focus', { pane: 'remote-pane' }]);
   } finally { await h.view.close(); }
-  const service = host({ feeds: [], configured: true, pickerSource: patchedPickerSource('0.1.16') }); service.state.paneSnapshot = sourceSnapshot('Source writer');
+  const service = host({ feeds: [], configured: true, pickerSource: finishedPickerSource() }); service.state.paneSnapshot = sourceSnapshot('Source writer');
   try {
     await service.view.ready;
     await service.view.activate('session:remote-session');
@@ -254,7 +243,7 @@ it('0.1.16 keeps a remote native picker action until a snapshot is available', a
 });
 
 it('0.1.16 keeps the picker usable when a pane snapshot has malformed children', async () => {
-  const pickerSource = patchedPickerSource('0.1.16');
+  const pickerSource = finishedPickerSource();
   const h = host({ configured: true, pickerSource });
   const bad = sourceSnapshot('Remote');
   (bad.rows[0] as any).children = null;
@@ -267,8 +256,8 @@ it('0.1.16 keeps the picker usable when a pane snapshot has malformed children',
   } finally { await h.view.close(); }
 });
 
-it.each(['base', 'installed'] as const)('shows a folder-named source owner and its child in the %s picker', async variant => {
-  const h = host({ feeds: [], ...(variant === 'installed' ? { configured: true, pickerSource: patchedPickerSource('0.1.18') } : {}) });
+it('shows a folder-named source owner and its child in the installed picker', async () => {
+  const h = host({ feeds: [], configured: true, pickerSource: finishedPickerSource() });
   h.state.paneSnapshot = sourceSnapshot(null);
   try {
     await h.view.ready;
@@ -280,8 +269,8 @@ it.each(['base', 'installed'] as const)('shows a folder-named source owner and i
   } finally { await h.view.close(); }
 });
 
-it.each(['base', 'installed'] as const)('shows a real folder named Agent and its child in the %s picker', async variant => {
-  const h = host({ feeds: [], ...(variant === 'installed' ? { configured: true, pickerSource: patchedPickerSource('0.1.18') } : {}) });
+it('shows a real folder named Agent and its child in the installed picker', async () => {
+  const h = host({ feeds: [], configured: true, pickerSource: finishedPickerSource() });
   h.state.paneSnapshot = sourceSnapshot(null, '/work/Agent');
   try {
     await h.view.ready;
@@ -293,7 +282,7 @@ it.each(['base', 'installed'] as const)('shows a real folder named Agent and its
 });
 
 it('hides an unnamed source owner and its child without a verified folder', async () => {
-  const h = host({ feeds: [] });
+  const h = host({ feeds: [], configured: true });
   h.state.paneSnapshot = sourceSnapshot(null, null);
   try {
     await h.view.ready;

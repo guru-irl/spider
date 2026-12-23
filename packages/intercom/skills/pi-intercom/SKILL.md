@@ -143,22 +143,8 @@ intercom({
 })
 ```
 
-Only open a Herdr project pane when you need a durable visible peer session in
-that repo. For bounded work, prefer `pi-subagents` with an explicit `cwd`; the
-child can use `contact_supervisor` for owner decisions and regular `intercom`
-for explicit peer coordination.
-
-```typescript
-intercom({
-  action: "send",
-  cwd: "/path/to/other-repo",
-  openProjectPaneIfMissing: true,
-  message: "Let's discuss the workbench API ergonomics in this repo."
-})
-```
-
-If a live session already exists in that `cwd`, intercom reuses it. If multiple
-sessions are active there, pass `to` to select one by name or session ID.
+Intercom targets a live session in that `cwd`. If multiple sessions are active
+there, pass `to` to select one by name or session ID.
 
 ### Pattern 7: Handle Subagent Escalations (Orchestrator Side)
 
@@ -275,9 +261,6 @@ ask can be pending per session. A late reply returns `The asker is no longer wai
 ## Visible Peer Sessions
 
 For bounded cross-codebase work, prefer `pi-subagents` with an explicit `cwd`.
-Use `intercom({ action: "send", cwd: "/path", openProjectPaneIfMissing: true, ... })`
-only when a long-lived visible peer session is useful.
-
 If Herdr is unavailable, do not invent a terminal fallback inside this workflow.
 Ask the user before opening another visible surface manually.
 

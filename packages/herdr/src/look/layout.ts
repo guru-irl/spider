@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
+import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import edits from '../../assets/look/layout-edits.json' with { type: 'json' };
 import { HerdrError, object } from '../client/parse.js';
-import { hasNativeLookFeatures, isSpacesALookVersion, type SpacesALookVersion } from './patches.js';
+export const spacesALookVersions = ['0.1.13', '0.1.16', '0.1.18', '0.1.21'] as const;
+export type SpacesALookVersion = typeof spacesALookVersions[number];
+export const isSpacesALookVersion = (version: string | undefined): version is SpacesALookVersion => spacesALookVersions.some(release => release === version);
+export const hasNativeLookFeatures = (version: string | undefined): version is Exclude<SpacesALookVersion, '0.1.13'> => isSpacesALookVersion(version) && version !== '0.1.13';
 import { isRailEntryId, railEntryBlock, railEntryButton, type RailEntry } from './rail-entries.js';
 export interface CloneNames { release?: string; menu?: string; windowBlur?: boolean; agents: string; spaces: string; pane: string; tabs: string; spider: string; chrome: string; rail?: string; railEntries?: readonly RailEntry[]; toast?: string; bodyFont?: string; autoHideTabs?: boolean; props?: Partial<Record<'agents' | 'spaces' | 'pane' | 'tabs' | 'spider' | 'chrome' | 'rail' | 'reports', Readonly<Record<string, unknown>>>> }
 export interface GlassLayout { [key: string]: unknown }
@@ -35,6 +39,26 @@ export function buildGlassLayout(currentMain: unknown, names: CloneNames, instal
     if (found.length !== 1) throw new HerdrError('layout-anchor-mismatch', `Expected one layout node: ${id}`);
     return found[0];
   };
+  if (names.release === '0.1.21') {
+    // Sheet options target its margins, rounded wrapper and stock header. Only
+    // unwrap the exact shipped template, never a user's edited layout.
+    if (createHash('sha256').update(JSON.stringify(currentMain)).digest('hex') !== 'c0588fbf1c2e4f88a37bf5b0c208b9b5eb6d7417fc3142f2a49e2c7d3d0c6570') {
+      throw new HerdrError('layout-anchor-mismatch', 'Unknown Herdr 0.1.21 Sheet layout');
+    }
+    delete root.options;
+    delete root.preview;
+    Object.assign(one('sidebar-top'), { id: 'brand', content: { mod: 'workspace-chrome' } });
+    one('sidebar-footer').content = { mod: 'workspace-chrome', props: { footer: true } };
+    for (const id of ['spaces', 'agents', 'tabs']) one(id).content = { mod: id };
+    one('work').children = [one('tabs'), one('work-body')];
+    one('work-body').children = one('sheet').children;
+    delete one('work-body').resizable;
+    delete one('main').background;
+    const pane = object(object(one('main').content).pane);
+    delete pane.veil;
+    delete pane.focus_lone;
+    pane.header = { content: { mod: 'pane' }, height: 30, position: 'top', reveal: 'always' };
+  }
   const panel = one('panel'), body = one('panel-body'), sidebar = one('sidebar'), work = one('work-body'), column = one('work');
   if (!Array.isArray(column.children) || !column.children.includes(work) || nodes.some(node => node.id === 'work-foot')) throw new HerdrError('layout-anchor-mismatch', 'Expected the work column without a bottom spacer');
   const installedNode = (id: unknown): Record<string, unknown> | undefined => {
@@ -70,7 +94,7 @@ export function buildGlassLayout(currentMain: unknown, names: CloneNames, instal
       content.mod = names[key]; content.props = { ...object(content.props ?? {}), ...names.props?.[key] };
       if (key === 'tabs') {
         const autoHideTabs = names.autoHideTabs !== false;
-        const autoHideTabsEdge = autoHideTabs && names.release === '0.1.18';
+        const autoHideTabsEdge = autoHideTabs && (names.release === '0.1.18' || names.release === '0.1.21');
         const hiddenPx = autoHideTabsEdge ? 0 : edits.tabs.stripPx;
         node.size = { px: autoHideTabs ? hiddenPx : edits.tabs.fullPx };
         delete node.background;

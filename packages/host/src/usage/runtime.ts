@@ -3,7 +3,6 @@ import { randomUUID } from "node:crypto";
 import { calibrationFallback } from "./calibration.js";
 import { Worker, type WorkerOptions } from "node:worker_threads";
 import type { UsageRoots } from "./discovery.js";
-import type { Value } from "./dashboard-v4-contract.js";
 import { PANEL_USAGE_INTERVAL_MS, type PanelUsage, type SourceErrorDiagnostics, type UsageRuntimeSnapshot, type UsageWorkerCommand, type UsageWorkerEvent } from "./protocol.js";
 
 type PanelRead = {
@@ -64,7 +63,6 @@ export class UsageRuntime {
   private stopping: Promise<void> | undefined;
   private stoppedAck: (() => void) | undefined;
   private nextReadRequest = 0;
-  private visitRequest?: { id: number; settle(value: Value | null): void };
   private panelRead: PanelRead | undefined;
   private readonly panelRequests = new Map<number, { reading: PanelRead; settle(value: PanelUsage | null): void }>();
   private current: UsageRuntimeSnapshot = { health: null, counter: null, backfill: "pending", reconciliation: null, errorCode: null };
@@ -149,19 +147,7 @@ export class UsageRuntime {
     this.send({ type: 'panel-usage', requestId, now, sessionId, budget });
     return promise.then(copyPanel);
   }
-  readVisit(sessionId: string, from: number, to: number): Promise<Value | null> {
-    if (!this.worker || this.stopped || this.workerFailed || this.visitRequest) return Promise.resolve(null);
-    const requestId = ++this.nextReadRequest;
-    return new Promise(resolve => {
-      const settle = (value: Value | null) => { clearTimeout(timer); this.visitRequest = undefined; resolve(value); };
-      // Do not hold the user's shell prompt open for a busy ledger worker.
-      const timer = setTimeout(() => settle(null), 350);
-      this.visitRequest = { id: requestId, settle };
-      this.send({ type: "visit-usage", requestId, sessionId, from, to });
-    });
-  }
   private clearReadRequests(): void {
-    this.visitRequest?.settle(null);
     this.panelRead = undefined;
     for (const request of this.panelRequests.values()) request.settle(null);
   }
@@ -191,10 +177,6 @@ export class UsageRuntime {
     if (event?.type === "stopped") { this.gracefulStop = event.released !== false; this.stoppedAck?.(); return; }
     if (this.stopped) return;
     if (event?.type === 'panel-usage') { this.panelRequests.get(event.requestId)?.settle(event.data); return; }
-    if (event?.type === 'visit-usage') {
-      if (this.visitRequest?.id === event.requestId) this.visitRequest.settle(event.data);
-      return;
-    }
     if (event?.type === "snapshot") {
       this.refreshPending = false;
       const diagnostics = validSourceDiagnostics(event.sourceErrorDiagnostics) ? event.sourceErrorDiagnostics : undefined;

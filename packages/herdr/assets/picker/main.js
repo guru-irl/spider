@@ -4,11 +4,14 @@ import { View, div, svg } from 'gpui-kit';
 import { v_flex, h_flex, InputState, Input, TextView } from 'gpui-base';
 import * as herdr from 'herdr';
 import { pickerRows, selectPickerRow } from './model.js';
-import { projectNavigation } from '../shared/navigation.js';
-import { describeOpenFailure } from '../shared/open-failure.js';
-import { assignSpaceIdentities, spaceIconPath } from '../shared/look.js';
-import { italicName } from '../shared/italic.js';
-import { agentDisplayName, FEED_REFRESH_MS, createFeedReader, panelIpcArgv, parseSessionIpcReply, requestPaneService } from '../shared/feed.js';
+import { projectNavigation } from './shared/navigation.js';
+/* spider-look:picker-b-imports */import { describeOpenFailure } from './shared/open-failure.js';
+import { FEED_DISCONNECT_MS } from './shared/feed.js';
+import { indexPaneNavigation as validatePaneSnapshot } from './shared/navigation.js';
+import { createPaneServiceState, disableUnavailableRemoteActions } from './shared/pane-service-state.js';
+import { assignSpaceIdentities, spaceIconPath } from './shared/look.js';
+import { italicName } from './shared/italic.js';
+import { agentDisplayName, FEED_REFRESH_MS, createFeedReader, panelIpcArgv, parseSessionIpcReply, requestPaneService } from './shared/feed.js';
 
 const BG = '#161618', SELECTED = '#ffffff14', HOVER = '#ffffff12', FAINT = '#ffffff0d';
 const absolute = value => typeof value === 'string' && (/^\//.test(value) || /^[a-zA-Z]:[\\/]/.test(value)) && !value.includes('\0');
@@ -28,7 +31,7 @@ function nativeTargets(agents, terminals, panes) {
     return [{ id: `agent:${agent.address}`, kind: 'agent', ownerId: null, sessionId: null, terminal: agent.address, pane,
       space: agent.space ?? null, tab: agent.tab ?? null, name,
       path: null, status: agent.status ?? 'idle', machine: agent.address.includes('/') ? agent.address.split('/')[0] : null,
-      retained: false, action: pane && !pane.includes('/') && !agent.address.includes('/') ? { kind: 'focus', pane } : null }];
+      /* spider-look:picker-native-action */retained: false, action: pane ? { kind: 'focus', pane } : null }];
   });
 }
 
@@ -56,11 +59,19 @@ export class Picker extends View {
           }
           if (this.closed) return;
           if (this.config) {
-            this.reader = createFeedReader(this.config, { exec: herdr.exec, fetch: (url, options) => fetch(url, options), timer: current.timer });
+/* spider-look:picker-b-start-snapshot */            this.reader = createFeedReader(this.config, { exec: herdr.exec, fetch: (url, options) => fetch(url, options), timer: current.timer });
+            this.paneService = createPaneServiceState(this.config, { exec: herdr.exec, timer: current.timer, request: requestPaneService, index: validatePaneSnapshot,
+              refreshMs: FEED_REFRESH_MS, staleMs: FEED_DISCONNECT_MS, changed: () => {
+                if (this.closed) return;
+                if (this.paneService.state().unavailable) this.problem = 'Pane service unavailable; run doctor';
+                else if (this.problem === 'Pane service unavailable; run doctor') this.problem = null;
+                this.cx.notify();
+              } });
+            void this.paneService.refresh();
             await this.refresh();
             if (this.closed) return;
             this.startWatch(current);
-            this.timer = current.timer.every(FEED_REFRESH_MS, next => { if (!this.closed) next.spawn(async () => this.refresh()); });
+/* spider-look:picker-b-tick-snapshot */            this.timer = current.timer.every(FEED_REFRESH_MS, next => { if (!this.closed) { void this.paneService.refresh(); next.spawn(async () => this.refresh()); } });
           } else this.targetSource = 'native';
           this.startCommands(current);
         } finally { resolve(); current.notify(); }
@@ -114,10 +125,9 @@ export class Picker extends View {
     if (this.closed || !this.reader) return false;
     let success = false;
     try {
-      const [snapshot, paneSnapshot] = await Promise.all([this.reader.read(), requestPaneService(this.config, herdr.exec, { op: 'snapshot' }).catch(() => null), this.refreshIdentity()]);
-      this.paneSnapshot = paneSnapshot;
+/* spider-look:picker-b-feed-refresh */      const [snapshot] = await Promise.all([this.reader.read(), this.refreshIdentity()]);
       if (this.closed) return false;
-      this.feeds = snapshot.feeds; this.targetSource = 'feed'; this.problem = null; success = true;
+      this.feeds = snapshot.feeds; this.targetSource = 'feed'; this.problem = this.paneService?.state().unavailable ? 'Pane service unavailable; run doctor' : null; success = true;
     } catch { if (!this.closed) { if (this.targetSource === 'pending') this.targetSource = 'native'; this.problem = 'Session information is unavailable'; } }
     if (!this.closed) this.cx.notify();
     return success;
@@ -130,10 +140,11 @@ export class Picker extends View {
     const destination = active ? { space: active.id, tab: focus.tab } : null;
     const machines = herdr.machines().map(machine => ({ ...machine, ...(this.machineIds.has(machine.name) ? { coreId: this.machineIds.get(machine.name) } : {}) }));
     if (this.targetSource === 'pending') return pickerRows(spaces, [], this.filter).filter(row => row.kind === 'space');
-    let targets = this.targetSource === 'feed' ? projectNavigation({ spaces, agents, terminals, panes, feeds: this.feeds, coreId: this.coreId,
-      destination, localMachineName: this.config.localMachineName, paneSnapshot: this.paneSnapshot, machines, contract: this.config.labelContract, now: Date.now(), completedHours: this.config.retention?.completedHours ?? 24,
+/* spider-look:picker-b-feed-fallback-authority */    const useNavigation = this.targetSource === 'feed' || this.paneService?.state().configured;
+    let targets = useNavigation ? projectNavigation({ spaces, agents, terminals, panes, feeds: this.feeds, coreId: this.coreId,
+/* spider-look:picker-b-snapshot-projection */      destination, localMachineName: this.config.localMachineName, paneSnapshot: this.paneService?.state().snapshot, paneServiceConfigured: this.paneService?.state().configured, machines, contract: this.config.labelContract, now: Date.now(), completedHours: this.config.retention?.completedHours ?? 24,
       completedRows: this.config.retention?.completedRows ?? 50 }) : nativeTargets(agents, terminals, panes);
-    if (this.targetSource === 'feed') {
+/* spider-look:picker-b-feed-fallback-filter */    if (useNavigation) {
       const labels = this.config.labelContract.labels, visible = new Set();
       targets = targets.filter(target => {
         if (target.ownerId && !visible.has(target.ownerId)) return false;
@@ -144,7 +155,7 @@ export class Picker extends View {
             && ((feed.owner.name && feed.owner.name === target.name) || folderName(feed.owner.cwd)));
           const labelName = terminals.some(terminal => (terminal.address === target.terminal || target.sessionId && terminal.labels?.[labels.session] === target.sessionId)
             && terminal.labels?.[labels.displayName] === target.name && typeof target.name === 'string' && target.name.trim());
-          const sourceName = this.paneSnapshot?.rows.some(row => row.sessionId === target.sessionId && row.generation === target.generation
+          /* spider-look:picker-b-source-names */const sourceName = this.paneService?.state().snapshot?.rows.some(row => row.sessionId === target.sessionId && row.generation === target.generation
             && ([row.name, row.target?.name].some(name => typeof name === 'string' && name.trim() && name === target.name)
               || folderName(row.target?.cwd || row.owner?.cwd)));
           if (!feedName && !labelName && !sourceName) return false;
@@ -152,6 +163,7 @@ export class Picker extends View {
         visible.add(target.id); return true;
       }).map(target => target.sessionId ? target : { ...target, path: null });
     }
+/* spider-look:picker-b-unavailable-targets */    targets = disableUnavailableRemoteActions(targets, this.paneService?.state().unavailable, this.coreId);
     const rows = pickerRows(spaces, targets, this.filter);
     if (!rows.some(row => row.id === this.selectedId && row.enabled)) {
       const current = `tab:${focus?.space}:${focus?.tab}`;
@@ -207,7 +219,7 @@ export class Picker extends View {
   }
   async close() {
     if (this.closed) return;
-    this.closed = true; this.watch?.cancel?.(); this.watch = null; this.watchTask?.cancel?.(); this.commandTask?.cancel?.(); this.timer?.cancel?.();
+/* spider-look:picker-b-close-snapshot */    this.closed = true; this.paneService?.close(); this.watch?.cancel?.(); this.watch = null; this.watchTask?.cancel?.(); this.commandTask?.cancel?.(); this.timer?.cancel?.();
     if (this.opening) {
       const { descriptor, requestId, generation } = this.opening;
       const [node, ...args] = panelIpcArgv(this.config.nodePath, this.config.cliPath, descriptor, { op: 'cancelOpen', requestId, generation });

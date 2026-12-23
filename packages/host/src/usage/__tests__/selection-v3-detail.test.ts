@@ -1,4 +1,3 @@
-import { USAGE_SCHEMA_VERSION } from "../schema.js";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
@@ -7,7 +6,6 @@ import { createCalibrationService } from "../calibration.js";
 import type { DashboardQueryContext } from "../dashboard-contract.js";
 import { openDashboardReader } from "../dashboard-reader.js";
 import { migrateUsageLedger, USAGE_MIGRATIONS } from "../migrate.js";
-import { readMeasure } from "../dashboard-selection.js";
 import { querySession } from "../query-session.js";
 import { USAGE_LEASE_SCHEMA } from "../schema.js";
 import { DASHBOARD_MONTH as M, DASHBOARD_DAY as D } from "./fixtures/dashboard-ledger.js";
@@ -91,35 +89,6 @@ function read<T>(mode: "off" | "auto", query: (ctx: DashboardQueryContext) => T)
       calibration: createCalibrationService(ctx.db, { revision: () => "synthetic:fixed" }) }));
   } finally { reader.close(); }
 }
-const targets = [
-  { kind: "session", id: "detail-session" }, { kind: "run", id: "detail-run" },
-  { kind: "run", id: "aggregate-run" }, { kind: "run", id: "covered-run" },
-  { kind: "run", id: "open-run" }, { kind: "run", id: "hint-run" },
-] as const;
-function responses(ctx: DashboardQueryContext) {
-  return targets.map(target => readMeasure(ctx, slice, target.kind === "session" ? { sessionId: target.id } : { runId: target.id }));
-}
-it.each(["off", "auto"] as const)("scoped canonical measures preserve migration evidence (%s)", mode => {
-  const before = read(mode, responses);
-  expect(before[0]).toMatchObject({ calls: 7, unpricedCalls: 1, aic: 5, possibleUndercount: true, possibleOverlap: true });
-  expect(before[1]).toMatchObject({ calls: 4, unpricedCalls: 1, aic: 2, possibleUndercount: true });
-  expect(before[2]).toMatchObject({ possibleUndercount: true });
-  expect(before[3]).toMatchObject({ calls: 0, aic: null });
-  expect(before[4]).toMatchObject({ possibleUndercount: true }); expect(before[5]).toMatchObject({ possibleOverlap: true });
-  if (mode === "auto") expect(before[0]!.aicDisplay.primaryAic).toBe(2.5);
-  migrateUsageLedger(db); expect(db.pragma("user_version")).toBe(USAGE_SCHEMA_VERSION);
-  expect(read(mode, responses)).toEqual(before);
-});
-it.each(targets.slice(0, 2))("$kind scoped measure switches to stored selection", target => {
-  const capture = () => read("off", ctx => {
-    const sql: string[] = [], prepare = ctx.db.prepare.bind(ctx.db);
-    const spy = vi.spyOn(ctx.db, "prepare").mockImplementation(statement => { if (statement.includes("window AS MATERIALIZED")) sql.push(statement); return prepare(statement); });
-    try { readMeasure(ctx, slice, target.kind === "session" ? { sessionId: target.id } : { runId: target.id }); } finally { spy.mockRestore(); }
-    expect(sql).toHaveLength(1); return sql[0]!;
-  });
-  expect(capture()).toContain("prior.fingerprint"); migrateUsageLedger(db);
-  expect(capture()).toContain("c.selection_shadowed = 0"); expect(capture()).not.toContain("prior.fingerprint");
-});
 it("whole-session replacement redacts names and excludes copied and covered calls", () => {
   migrateUsageLedger(db);
   db.prepare("INSERT INTO sessions(id,name,name_source,name_order) VALUES ('human','Safe name','name',1)").run();

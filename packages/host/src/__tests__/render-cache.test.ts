@@ -16,7 +16,6 @@ const record = { uuid: "entry-1", category: "fact", content: "Keep the output st
 const execDetails = { exitCode: 0, stdout: "ready\n", stderr: "", ms: 12 };
 const run = { name: "example", agent: "worker", model: "provider/model", status: "done", task: "Read the example", result: "Ready" };
 const stats = { tokenSavings: { indexedChunks: 2, estTokensSaved: 30 }, rowCounts: { memory: 1 }, models: [] };
-const graph = { nodes: [], edges: [], stats: { nodes: 0, edges: 0, linkedPct: 0 } };
 const receipt = { status: "active", uuid: "entry-1", content: "Keep the output stable", category: "fact" };
 const report = { status: "completed", memoryStaged: 1, skillsStaged: 0, skillsQueued: 0, errors: [], modelCalls: 1, reason: "idle", startedAt: 100, finishedAt: 200 };
 
@@ -52,7 +51,6 @@ const resultCases: ResultCase[] = [
   { name: "config receipt", args: { action: "control", command: "config" }, details: { ok: true, key: "ui.footer", value: true } },
   { name: "config value", args: { action: "control", command: "config" }, details: { key: "ui.footer", value: true } },
   { name: "config fallback", args: { action: "control", command: "config" }, details: {} },
-  { name: "insights", args: { action: "control", command: "insights" }, details: graph },
   { name: "migrate", args: { action: "control", command: "migrate" }, details: { dryRun: true, applied: false, moved: {}, ambiguous: [] } },
   { name: "bind", args: { action: "control", command: "bind" }, details: { ok: true, path: "/fixture/example" } },
   { name: "unbind", args: { action: "control", command: "unbind" }, details: { ok: true, message: "Session unbound" } },

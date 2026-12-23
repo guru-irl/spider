@@ -172,8 +172,6 @@ test.each([
   ["control doctor failed", "issues found", "storage: unavailable"],
   ["control models errors", "Invalid model configuration", "gpt-6.2-sol"],
   ["control config errors", "Invalid configuration", "ui.icons"],
-  ["control upstream-watch candidates", "Fix packaging", "1 package checked · 1 candidate"],
-  ["control upstream-watch marked", "Marked superpowers", "2a8368ee"],
   ["notification: run no name", "✓  worker", "↑  Finished"],
   ["notification: chain stopped", "chain stopped at step 2 of 3", "provider failed"],
   ["notification: organism partial", "partial", "Review timed out"],

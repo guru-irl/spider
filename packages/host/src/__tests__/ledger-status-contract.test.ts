@@ -45,18 +45,19 @@ function fixture(label = "Proof", sessionId = "parent") {
   installLedgerDb(globalDb, machine, "global");
   const cwd = join(root, "selected");
   mkdirSync(cwd);
-  const { dbPath } = resolveProjectReadOnlyIn(globalDb, cwd, sessionId);
+  const project = resolveProjectReadOnlyIn(globalDb, cwd, sessionId);
+  const { dbPath } = project;
   const db = openDb(dbPath);
   handles.push(db);
   installLedgerDb(db, machine);
   db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES (?,1,?)").run(sessionId, machine);
-  const host: LedgerHostSession = { kind: "parent", db, globalDb, ctx: { cwd, sessionManager: { getSessionId: () => sessionId } },
+  const host: LedgerHostSession & { admission: { kind: string; home: null; blockers: never[] } } = { kind: "parent", db, project, ctx: { cwd, sessionManager: { getSessionId: () => sessionId } },
     admission: { kind: "ordinary", home: null, blockers: [] } };
-  const current = createLedgerAuthority(() => host);
+  const current = createLedgerAuthority(() => host.admission.kind === "ordinary" ? host : undefined);
   const grant = current()!;
   const resolveModel = vi.fn(() => undefined);
   const flow = createReportFlow(grant, {
-    historyDbPath: dbPath, signal: lifetime.signal, maxTurns: 12, timeoutMs: 30_000,
+    historyDbPath: dbPath, noticeAuthor: () => "Quill", signal: lifetime.signal, maxTurns: 12, timeoutMs: 30_000,
     skills: { "status-report": "Report", "show-me-your-work": "Evidence", unslop: "Edit", bro: "Plain" },
     resolveModel, track: job => jobs.push(job),
   });

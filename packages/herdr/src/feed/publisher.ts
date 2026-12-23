@@ -247,13 +247,16 @@ async function writeSessionFeed(root: string, feed: SessionFeed): Promise<symbol
     size -= runSizes.pop()! + (runSizes.length ? 1 : 0);
     bounded.runs.rows.pop(); bounded.runs.truncated = true;
   }
-  const text = JSON.stringify(bounded);
+  const parsed = parseFeed(JSON.stringify(bounded));
+  if (!parsed) throw feedError('invalid-feed');
+  // Older installed mods reject unknown fields. Publish only understood fields.
+  const wire = { ...parsed, runs: { ...parsed.runs, rows: parsed.runs.rows.map(runForFeedWire) } };
+  const text = JSON.stringify(wire);
   if (Buffer.byteLength(text) > MAX_FEED_BYTES) throw feedError('feed-too-large');
-  if (!parseCurrentFeed(text)) throw feedError('invalid-feed');
   if (!/^[A-Za-z0-9_-]{1,160}$/.test(feed.sessionId)) throw feedError('invalid-session-id');
   await privateDirectory(root); await privateDirectory(join(root, 'sessions'));
   const key = cacheKey(root, feed.sessionId), file = join(root, 'sessions', feed.sessionId, 'session.json');
-  const contentHash = createHash('sha256').update(JSON.stringify({ ...bounded, revision: 0, updatedAt: 0 })).digest('hex');
+  const contentHash = createHash('sha256').update(JSON.stringify({ ...wire, revision: 0, updatedAt: 0 })).digest('hex');
   const known = published.get(key);
   if (feed.lifecycle === 'live' && known?.generation === feed.generation && known.lifecycle === 'live' && known.contentHash === contentHash && await unchanged(file, known.stamp, MAX_FEED_BYTES)) {
     await publishHeartbeat(root, feed, feed.updatedAt); return known.receipt;
@@ -282,16 +285,30 @@ export async function sweepSessionFeeds(root: string, options: FeedRetentionOpti
       await withFeedWriterLock(root, sessionId, async () => {
         const file = join(root, 'sessions', sessionId, 'session.json');
         const before = await lstat(file);
-        const content = parseFeed(await readPrivateText(file, MAX_FEED_BYTES));
-        if (!content) return;
+        const text = await readPrivateText(file, MAX_FEED_BYTES), content = parseFeed(text);
+        let retained = false;
+        try { retained = JSON.parse(text)?.version === 1; } catch { /* An unreadable current feed needs proof of a dead writer. */ }
         const heartbeatFile = join(dirname(file), 'heartbeat.json');
-        let heartbeat: string | null = null;
-        try { await privateMetadata(heartbeatFile, 1024); heartbeat = await readPrivateText(heartbeatFile, 1024); } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
-        const feed = applyFeedHeartbeat(content, heartbeat);
-        if (options.now - feed.updatedAt < Math.max(1, options.completedHours) * 3600000) return;
-        if (feed.lifecycle === 'live' && ((await feedWriterLiveness(root, sessionId)).kind !== 'dead' || feed.ipc && await socketPresence(feed.ipc.address) !== 'absent')) return;
+        let heartbeat: string | null = null, heartbeatMtime = 0;
+        try { heartbeatMtime = (await privateMetadata(heartbeatFile, 1024)).mtimeMs; heartbeat = await readPrivateText(heartbeatFile, 1024); } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+        const age = Math.max(1, options.completedHours) * 3600000;
+        if (retained) {
+          // Version 1 writers have retired; keep recent files and any live or unverifiable writer record.
+          if (options.now - Math.max(content?.updatedAt ?? 0, before.mtimeMs, heartbeatMtime) < age) return;
+          const writer = await feedWriterLiveness(root, sessionId);
+          if (writer.kind === 'alive' || content?.ipc && await socketPresence(content.ipc.address) !== 'absent') return;
+          if (writer.kind === 'unknown') {
+            const record = join(root, 'feed-writers', `${sessionId}.json`);
+            await rejectSymlinks(record);
+            try { await lstat(record); return; } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+          }
+        } else if (content) {
+          const feed = applyFeedHeartbeat(content, heartbeat);
+          if (options.now - feed.updatedAt < age) return;
+          if (feed.lifecycle === 'live' && ((await feedWriterLiveness(root, sessionId)).kind !== 'dead' || feed.ipc && await socketPresence(feed.ipc.address) !== 'absent')) return;
+        } else if (options.now - Math.max(before.mtimeMs, heartbeatMtime) < age || (await feedWriterLiveness(root, sessionId)).kind !== 'dead') return;
         const current = await lstat(file);
-        if (current.ino !== before.ino || current.dev !== before.dev) return;
+        if (current.ino !== before.ino || current.dev !== before.dev || !content && stamp(current) !== stamp(before)) return;
         await rejectSymlinks(heartbeatFile); await rm(file); await rm(heartbeatFile, { force: true }); removed++;
         published.delete(cacheKey(root, sessionId));
         await removeDeadFeedWriter(root, sessionId);

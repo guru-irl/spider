@@ -3,9 +3,7 @@ export { thinkingFromModel, stripThinkingSuffix } from "@spider/db-core";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
-import { resolveMcpDirectToolNames } from "./mcp-direct-tool-allowlist";
 import { getPiSpawnCommand } from "./pi-spawn";
-import { piRpcCompatibility } from "./pi-version";
 import { finalChildEnvironment } from "@spider/herdr/ssh/shim";
 import type { ExecutionEnvironmentPolicy } from "@spider/herdr";
 
@@ -60,7 +58,6 @@ interface BuildPiArgsInput {
 	extensions?: string[];
 	subagentOnlyExtensions?: string[];
 	systemPrompt?: string | null;
-	mcpDirectTools?: string[];
 	cwd?: string;
 	promptFileStem?: string;
 	intercomSessionName?: string;
@@ -156,9 +153,6 @@ export function buildPiArgs(input: BuildPiArgsInput): BuildPiArgsResult {
 			}
 		}
 		if (builtinTools.length > 0) {
-			if (input.mcpDirectTools?.length) {
-				builtinTools.push(...resolveMcpDirectToolNames(input.mcpDirectTools, input.cwd));
-			}
 			args.push("--tools", builtinTools.join(","));
 		}
 	}
@@ -226,11 +220,7 @@ export function buildPiArgs(input: BuildPiArgsInput): BuildPiArgsResult {
 	if (input.dbPath) {
 		env[SPIDER_DB_PATH_ENV] = input.dbPath;
 	}
-	if (input.mcpDirectTools?.length) {
-		env.MCP_DIRECT_TOOLS = input.mcpDirectTools.join(",");
-	} else {
-		env.MCP_DIRECT_TOOLS = "__none__";
-	}
+	env.MCP_DIRECT_TOOLS = "__none__";
 	if (input.structuredOutput) {
 		env[STRUCTURED_OUTPUT_CAPTURE_ENV] = input.structuredOutput.outputPath;
 		env[STRUCTURED_OUTPUT_SCHEMA_ENV] = input.structuredOutput.schemaPath;
@@ -262,8 +252,6 @@ export interface ChildSpawnSpec {
 	model?: string;
 	prompt?: string;
 	onRpcEvent?: (event: Record<string, any>) => void;
-	/** Compatibility fallback reason, persisted by the runner in run details. */
-	launchWarning?: string;
 	/** Configured extension files skipped before launch. Persisted as warning events. */
 	extensionWarnings?: string[];
 }
@@ -359,9 +347,7 @@ export function buildChildSpawnSpec(input: BuildChildSpawnSpecInput): ChildSpawn
 	// pi writes a timestamped filename there. Fresh children retain the fixed path.
 	// Session flags stay in baseArgs so directory creation remains best-effort.
 	const spawnCommand = getPiSpawnCommand([]);
-	const compatibility = input.childMode === "print" ? undefined : piRpcCompatibility(spawnCommand, cwd);
-	const launchWarning = compatibility?.warning;
-	const childMode = compatibility?.fallback ? "print" : input.childMode ?? "rpc";
+	const childMode = input.childMode ?? "rpc";
 	const extensionWarnings: string[] = [];
 	for (const extension of input.subagentOnlyExtensions ?? []) {
 		if (isLegacyIntercomExtension(extension)) throw new Error("Legacy intercom extension cannot load in a child. Intercom is bundled with spider.");
@@ -440,7 +426,7 @@ export function buildChildSpawnSpec(input: BuildChildSpawnSpecInput): ChildSpawn
 		env[SUBAGENT_INTERCOM_SESSION_NAME_ENV] = input.intercomSessionName ?? sessionName;
 	}
 	const finalEnv = finalChildEnvironment(process.env, env, input.executionEnvironmentPolicy);
-	return { argv, env: Object.fromEntries(Object.entries(finalEnv).filter((entry): entry is [string, string] => entry[1] !== undefined)), cwd, sessionDir, ...(!isFork ? { sessionFile } : {}), childMode, model: stripThinkingSuffix(input.model), ...(extensionWarnings.length ? { extensionWarnings } : {}), ...(launchWarning ? { launchWarning } : {}), ...(childMode === "rpc" ? { prompt: `Task: ${task}` } : {}) };
+	return { argv, env: Object.fromEntries(Object.entries(finalEnv).filter((entry): entry is [string, string] => entry[1] !== undefined)), cwd, sessionDir, ...(!isFork ? { sessionFile } : {}), childMode, model: stripThinkingSuffix(input.model), ...(extensionWarnings.length ? { extensionWarnings } : {}), ...(childMode === "rpc" ? { prompt: `Task: ${task}` } : {}) };
 }
 
 /** Reject legacy resources even when installed under a renamed directory. */

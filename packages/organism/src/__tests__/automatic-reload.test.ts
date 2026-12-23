@@ -36,7 +36,7 @@ function deps(): WorkerDeps {
       dbPath: databases.db.raw.name, repoDbPath: databases.repoDb.raw.name, stateRoot: join(root, ".spider"), storage: "native" },
     getEmbedder: async () => null,
     makeModel: () => ({ complete: async () => '{"memory":[],"skills":[]}' }),
-    org: { ...ORGANISM_DEFAULTS, passes: { runMemory: false, completedWorkMemory: false, learning: true, consolidation: false, reflection: false, insights: false } },
+    org: { ...ORGANISM_DEFAULTS, passes: { runMemory: false, completedWorkMemory: false, learning: true, consolidation: false, reflection: false } },
     curator: CURATOR_DEFAULTS,
   };
 }

@@ -150,7 +150,6 @@ export class Runner {
       ...(this.deps.supervisorHcBinary ? { hcBinary: this.deps.supervisorHcBinary } : {}) };
     spec.onRpcEvent = this.rpcSink(run);
     for (const message of spec.extensionWarnings ?? []) spec.onRpcEvent({ type: "warning", message });
-    if (spec.launchWarning) spec.onRpcEvent({ type: "warning", message: spec.launchWarning, launchWarning: true, printFallback: spec.childMode === "print" });
     return { handle: this.deps.spawn(spec), mode: spec.childMode === "rpc" ? "rpc" : "print", intercomSession };
   }
 

@@ -137,11 +137,11 @@ const moveCollection = value => {
   const rows = Object.entries(value);
   return rows.length <= MOVE_PROGRESS_LIMIT && rows.every(([id, row]) => isMoveProgress(row) && row.sessionId === id) ? value : null;
 };
-const needs = optional(v => exactShape(v, {
+const needs = optional(v => shape(v, {
   openDecisions: n => count(n) && n <= 9999,
   waiting: bool,
-  decision: optional(v => exactShape(v, { id: boundedLine(128), at: count, preview: boundedLine(320) })),
-  status: optional(v => exactShape(v, { at: count, headline: boundedLine(240) })),
+  decision: optional(v => shape(v, { id: boundedLine(128), at: count, preview: boundedLine(320) })),
+  status: optional(v => shape(v, { at: count, headline: boundedLine(240) })),
 }));
 
 // Older readers reject unknown statuses but ignore extra run fields.
@@ -158,37 +158,50 @@ export const LEDGER_ROWS = 5;
 export const LEDGER_BYTES = 8192;
 export const LEDGER_FIELD_BYTES = 320;
 const previewLine = boundedLine(LEDGER_FIELD_BYTES + 3); // A trailing ellipsis takes three bytes.
-const ledgerRow = v => exactShape(v, {
+const ledgerRow = v => shape(v, {
   sessionId: str, id: boundedLine(256), state: one(['Next', 'Ongoing', 'Blocked']),
   goal: previewLine, next: previewLine, latest: previewLine, skippedReview: optional(bool),
 });
-const ledger = v => exactShape(v, { ready: value => value === false }) || (exactShape(v, {
+const pick = (value, names) => Object.fromEntries(names.filter(name => Object.hasOwn(value, name)).map(name => [name, value[name]]));
+const ledgerRowFields = ['sessionId', 'id', 'state', 'goal', 'next', 'latest', 'skippedReview'];
+const ledgerFields = ['ready', 'active', 'paused', 'ended', 'due', 'review', 'total', 'staleReport', 'truncated', 'rows'];
+const cleanLedger = value => value.ready ? { ...pick(value, ledgerFields), rows: value.rows.map(row => pick(row, ledgerRowFields)) } : { ready: false };
+const ledger = v => shape(v, { ready: value => value === false }) || (shape(v, {
   ready: value => value === true, active: count, paused: count, ended: count, due: count, review: count,
   total: count, staleReport: bool, truncated: bool, rows: value => Array.isArray(value) && value.length <= LEDGER_ROWS && value.every(ledgerRow),
 }) && v.total === v.active + v.paused + v.ended && v.due <= v.paused && v.active >= v.rows.length
   && v.truncated === (v.active > v.rows.length) && new Set(v.rows.map(row => row.id)).size === v.rows.length
-  && utf8Size(JSON.stringify(v)) <= LEDGER_BYTES);
+  && utf8Size(JSON.stringify(cleanLedger(v))) <= LEDGER_BYTES);
 
-// Decode historical runs, usage and notices without treating an old checklist as Ledger data.
+// Decode retained snapshots without converting their old checklists to Ledger data.
 const retainedRows = rows(v => shape(v, { seq: count, sessionId: str, text: string, done: bool }));
-function decodeFeed(feed, allowRetained) {
+function decodeFeed(feed, allowRetained = false) {
   const retained = allowRetained && feed?.version === 1;
-  if (!exactShape(feed, { version: v => v === 2 || retained, sessionId: str, generation: str, revision: count, updatedAt: count, owner,
+  if (retained && Object.hasOwn(feed, 'ledger')) return null;
+  const fields = { version: v => v === 2 || retained && v === 1, sessionId: str, generation: str, revision: count, updatedAt: count, owner,
     placement: nullable(placement), lifecycle: one(['live', 'closed']), closeReason: optional(one(['quit', 'handoff', 'replaced'])),
     status: v => shape(v, { native: state, effective: state, message: nullable(string) }),
     runs: rows(v => run(v) && (v.waiting === undefined || (v.waiting === true && v.status === 'running'))),
     ...(retained ? { todos: retainedRows } : { ledger }), triggers: array(trigger), pace, approvals: array(approval), notifications: array(notification),
-    ipc: nullable(v => shape(v, { address: str, capabilityFile: str })), errors: array(v => shape(v, { source: str, message: string })), monthCost, needs })) return null;
+    ipc: nullable(v => shape(v, { address: str, capabilityFile: str })), errors: array(v => shape(v, { source: str, message: string })), monthCost, needs };
+  if (!shape(feed, fields)) return null;
   if (Object.hasOwn(feed, 'closeReason') && feed.lifecycle !== 'closed') return null;
   if (feed.owner.sessionId !== feed.sessionId || feed.owner.generation !== feed.generation) return null;
   if (feed.runs.rows.some(r => r.ownerSessionId !== feed.sessionId)) return null;
+  if (retained ? feed.todos.rows.some(row => row.sessionId !== feed.sessionId) : feed.ledger.ready && feed.ledger.rows.some(row => row.sessionId !== feed.sessionId)) return null;
+  if (feed.notifications.some(n => n.kind === 'intentional' && (n.sessionId !== feed.sessionId || n.ownerAddress !== feed.owner.terminal.address))) return null;
+  feed = pick(feed, Object.keys(fields));
   if (retained) {
-    if (feed.todos.rows.some(row => row.sessionId !== feed.sessionId)) return null;
     delete feed.todos;
     feed.version = 2;
+    feed.lifecycle = 'closed';
     feed.ledger = { ready: false };
-  } else if (feed.ledger.ready && feed.ledger.rows.some(row => row.sessionId !== feed.sessionId)) return null;
-  if (feed.notifications.some(n => n.kind === 'intentional' && (n.sessionId !== feed.sessionId || n.ownerAddress !== feed.owner.terminal.address))) return null;
+  } else feed.ledger = cleanLedger(feed.ledger);
+  if (feed.needs) {
+    feed.needs = pick(feed.needs, ['openDecisions', 'waiting', 'decision', 'status']);
+    if (feed.needs.decision) feed.needs.decision = pick(feed.needs.decision, ['id', 'at', 'preview']);
+    if (feed.needs.status) feed.needs.status = pick(feed.needs.status, ['at', 'headline']);
+  }
   if (feed.owner.name !== null) feed.owner.name = cleanDisplayName(feed.owner.name);
   feed.runs.rows = feed.runs.rows.map(row => {
     const run = runFromFeedWire(row);
@@ -202,15 +215,8 @@ function parseFeedText(text, allowRetained) {
   if (typeof text !== 'string' || utf8Size(text) > 1024 * 1024) return null;
   try { return decodeFeed(JSON.parse(text), allowRetained); } catch { return null; }
 }
-
-export function parseFeed(text) {
-  return parseFeedText(text, true);
-}
-
-/** Check the wire version before normalization. A current writer can lack Ledger access. */
-export function parseCurrentFeed(text) {
-  return parseFeedText(text, false);
-}
+export function parseFeed(text) { return parseFeedText(text, true); }
+export function parseCurrentFeed(text) { return parseFeedText(text, false); }
 
 /** Older writers have no sidecar. Bad or stale-generation data cannot renew them. */
 export function applyFeedHeartbeat(feed, text) {
@@ -222,35 +228,34 @@ export function applyFeedHeartbeat(feed, text) {
   } catch { return feed; }
 }
 
-/** Reuse one helper per mod copy and transfer only changed, validated feeds. */
+// Two attempts fit in one refresh interval, even if both time out.
+const FEED_ATTEMPT_MS = FEED_REFRESH_MS / 2;
+
+/** Hold one lease per mod copy and transfer only changed, validated feeds. */
 export function createFeedReader(config, ports) {
-  let connection = null, starting = null, closed = false, closing = null, cache = new Map();
-  let failures = 0, retryAt = 0, lastFailure = new Error('Feed read failed');
-  const failed = error => {
-    lastFailure = error; retryAt = Date.now() + Math.min(60000, 5000 * 2 ** Math.min(failures++, 4));
-  };
-  const bounded = async (work, ms) => {
+  let connection = null, starting = null, closing = null, cache = new Map();
+  const bounded = async (work, deadline) => {
+    const remaining = Math.min(FEED_ATTEMPT_MS, deadline - Date.now());
+    if (remaining <= 0) throw new Error('Feed reader timed out');
     let timer;
     try {
       return await Promise.race([Promise.resolve().then(work), new Promise((_, reject) => {
-        timer = ports.timer.every(ms, () => reject(new Error('Feed reader timed out')));
+        timer = ports.timer.every(remaining, () => reject(new Error('Feed reader timed out')));
       })]);
     } finally { timer?.cancel(); }
   };
-  const request = (target, operation, value) => bounded(async () => {
+  const request = (target, operation, value, deadline) => bounded(async () => {
     const response = await ports.fetch(`http://127.0.0.1:${target.port}/${operation}`, {
       method: 'POST', headers: { authorization: `Bearer ${target.token}`, 'content-type': 'application/json' }, body: JSON.stringify(value),
     });
     if (!response.ok) throw new Error('Feed reader unavailable');
     return response.json();
-  }, 5000);
-  const connect = async () => {
-    if (closed) throw new Error('Feed reader closed');
+  }, deadline);
+  const release = target => request(target, 'close', {}, Date.now() + FEED_ATTEMPT_MS).catch(() => {});
+  const connect = async deadline => {
+    if (closing) throw new Error('Feed reader closed');
     if (connection) return connection;
-    if (!starting && Date.now() < retryAt) throw lastFailure;
     if (!starting) starting = (async () => {
-      let abandoned = false, closeSent = false;
-      const closeOnce = value => { if (closeSent) return Promise.resolve(); closeSent = true; return request(value, 'close', {}).catch(() => {}); };
       const launch = (async () => {
         const slash = Math.max(config.cliPath.lastIndexOf('/'), config.cliPath.lastIndexOf('\\'));
         const reader = config.cliPath.slice(0, slash + 1) + 'feed-reader.mjs';
@@ -263,14 +268,14 @@ export function createFeedReader(config, ports) {
         if (value?.version !== 1 || !Number.isSafeInteger(value.port) || value.port < 1 || value.port > 65535 || !Number.isSafeInteger(value.pid) || value.pid < 1 || typeof value.token !== 'string' || !/^[a-f0-9]{64}$/.test(value.token)) throw new Error('Invalid feed reader');
         return value;
       })();
-      void launch.then(value => { if (abandoned || closed) void closeOnce(value); }, () => {});
       try {
-        const value = await bounded(() => launch, 10000);
-        if (closed) { await closeOnce(value); throw new Error('Feed reader closed'); }
-        connection = value; return value;
+        const value = await bounded(() => launch, deadline);
+        if (closing) throw new Error('Feed reader closed');
+        if (connection) { void release(value); return connection; }
+        return connection = value;
       } catch (error) {
-        abandoned = true;
-        if (!closed) failed(error);
+        // A slow launcher can still acknowledge. Use its lease next time, or release it.
+        void launch.then(value => { if (closing || connection) void release(value); else connection = value; }, () => {});
         throw error;
       }
     })().finally(() => { starting = null; });
@@ -278,35 +283,27 @@ export function createFeedReader(config, ports) {
   };
   return {
     async read(options = {}) {
-      const target = connection ?? await connect();
-      try {
-        const known = Object.fromEntries([...cache].map(([source, value]) => [source, value.stamp]));
-        const snapshot = await request(target, 'snapshot', { known, ...(options.ownerTerminals ? { ownerTerminals: options.ownerTerminals, ownerPids: options.ownerPids ?? {} } : {}) });
-        if (closed) throw new Error('Feed reader closed');
-        if (snapshot?.version !== 1 || !Array.isArray(snapshot.entries) || snapshot.entries.length > 4096 || !Array.isArray(snapshot.changes) || snapshot.changes.length > 4096 || !Array.isArray(snapshot.errors) || snapshot.errors.length > 256) throw new Error('Invalid feed snapshot');
-        const values = new Map(cache), next = new Map(), feeds = [], liveOwners = new Set();
-        for (const change of snapshot.changes) {
-          const feed = decodeFeed(change?.feed, false);
-          if (!feed || typeof change.stamp !== 'string' || feed.sessionId !== change.source) throw new Error('Invalid feed snapshot');
-          values.set(change.source, { stamp: change.stamp, feed });
+      // Repair a lost lease within this refresh. If the repair also fails, the
+      // caller's normal refresh tick tries again; no independent backoff clock.
+      for (let attempt = 0; ; attempt++) {
+        let target;
+        const deadline = Date.now() + FEED_ATTEMPT_MS;
+        try {
+          target = await connect(deadline);
+          const known = Object.fromEntries([...cache].map(([source, value]) => [source, value.stamp]));
+          const snapshot = await request(target, 'snapshot', { known, ...(options.ownerTerminals ? { ownerTerminals: options.ownerTerminals, ownerPids: options.ownerPids ?? {} } : {}) }, deadline);
+          if (closing || connection !== target) throw new Error('Feed reader unavailable');
+          const { next, result } = decodeSnapshot(snapshot, cache, options.ownerTerminals !== undefined);
+          cache = next;
+          return result;
+        } catch (error) {
+          if (target && connection === target) {
+            connection = null;
+            // Releasing this lease must not delay reconnection or stop other clients.
+            void release(target);
+          }
+          if (closing || attempt === 1) throw error;
         }
-        for (const entry of snapshot.entries) {
-          const value = values.get(entry?.source);
-          if (!value || value.stamp !== entry.stamp || !Number.isSafeInteger(entry.updatedAt) || entry.updatedAt < 0 || next.has(entry.source) || entry.ownerLive !== undefined && typeof entry.ownerLive !== 'boolean') throw new Error('Invalid feed snapshot');
-          next.set(entry.source, value); feeds.push({ ...value.feed, updatedAt: entry.updatedAt });
-          if (entry.ownerLive === true) liveOwners.add(entry.source);
-        }
-        for (const error of snapshot.errors) if (typeof error?.source !== 'string' || typeof error.message !== 'string') throw new Error('Invalid feed snapshot');
-        const moves = moveCollection(snapshot.moves);
-        cache = next; failures = 0; retryAt = 0;
-        return { feeds, errors: snapshot.errors, ...(options.ownerTerminals ? { liveOwners } : {}), ...(moves ? { moves } : {}) };
-      } catch (error) {
-        if (connection === target) {
-          connection = null;
-          if (!closed) failed(error);
-          await request(target, 'close', {}).catch(() => {});
-        }
-        throw error;
       }
     },
     // Entries include sidecar heartbeats. Only the cached file dates the run content.
@@ -314,15 +311,37 @@ export function createFeedReader(config, ports) {
     stamps() { return new Map([...cache].map(([source, value]) => [source, value.stamp])); },
     close() {
       if (closing) return closing;
-      closed = true; cache.clear();
-      closing = (async () => {
-        starting?.catch(() => {});
-        const target = connection; connection = null;
-        if (target) await request(target, 'close', {}).catch(() => {});
-      })();
-      return closing;
+      cache.clear();
+      const target = connection; connection = null;
+      return closing = target ? release(target) : Promise.resolve();
     },
   };
+}
+
+function decodeSnapshot(snapshot, cache, includeOwners) {
+  if (snapshot?.version !== 1 || !Array.isArray(snapshot.entries) || snapshot.entries.length > 4096 || !Array.isArray(snapshot.changes) || snapshot.changes.length > 4096 || !Array.isArray(snapshot.errors) || snapshot.errors.length > 256 ||
+    snapshot.errors.some(error => typeof error?.source !== 'string' || typeof error.message !== 'string')) throw new Error('Invalid feed snapshot');
+  const values = new Map(cache), invalid = new Set(), entries = new Map();
+  for (const change of snapshot.changes) {
+    const feed = decodeFeed(change?.feed), source = change?.source;
+    if (!feed || feed.sessionId !== source || typeof change.stamp !== 'string') invalid.add(str(source) ? source : 'sessions');
+    else values.set(source, { stamp: change.stamp, feed });
+  }
+  for (const entry of snapshot.entries) {
+    const source = entry?.source, value = values.get(source);
+    if (!value || value.stamp !== entry.stamp || !count(entry.updatedAt) || entries.has(source) || entry.ownerLive !== undefined && !bool(entry.ownerLive)) invalid.add(str(source) ? source : 'sessions');
+    else entries.set(source, entry);
+  }
+  const next = new Map(), feeds = [], liveOwners = new Set();
+  for (const [source, entry] of entries) {
+    if (invalid.has(source)) continue;
+    const value = values.get(source);
+    next.set(source, value); feeds.push({ ...value.feed, updatedAt: entry.updatedAt });
+    if (entry.ownerLive === true) liveOwners.add(source);
+  }
+  const moves = moveCollection(snapshot.moves);
+  const errors = [...snapshot.errors, ...[...invalid].map(source => ({ source, message: 'Unavailable: invalid feed' }))];
+  return { next, result: { feeds, errors, ...(includeOwners ? { liveOwners } : {}), ...(moves ? { moves } : {}) } };
 }
 
 // Herdr runs mods in QuickJS, which has no TextEncoder: count bytes by hand.

@@ -300,6 +300,31 @@ describe("relocate", () => {
     expect(s.processes).toEqual(new Set([destination]));
   });
 
+  it.each(["mark-moving", "stop-source", "pull-source", "push-destination", "install-destination"] as const)(
+    "context moves refuse a legacy checkpoint after %s for both retry and undo", async step => {
+      for (const target of [source, destination]) {
+        const s = state(); s.failAfter = `save-${step}`;
+        expect((await relocate(request, ports(s))).ok).toBe(false);
+        const home = structuredClone(s.home), before = s.effects.length;
+        const result = await relocate({ sessionId, destinationMachine: target }, { ...ports(s), contextOnlyMove: true });
+        expect(result).toMatchObject({ ok: false, refusal: { code: "legacy-record-unconverted" } });
+        expect(s.home).toEqual(home);
+        expect(s.effects.slice(before)).toEqual([]);
+      }
+    });
+
+  it.each(["start-destination", "confirm-destination"] as const)(
+    "context moves refuse a committed legacy checkpoint after %s", async step => {
+      const s = state(); s.failAfter = step;
+      expect((await relocate(request, ports(s))).ok).toBe(false);
+      const home = structuredClone(s.home), before = s.effects.length;
+      expect(await relocate(request, { ...ports(s), contextOnlyMove: true })).toMatchObject({
+        ok: false, refusal: { code: "legacy-record-unconverted" },
+      });
+      expect(s.home).toEqual(home);
+      expect(s.effects.slice(before)).toEqual([]);
+    });
+
   it.each(["mark-moving", "stop-source", "pull-source", "push-destination", "install-destination"] as const)("source target undoes an incomplete move after %s", async step => {
     const s = state(); s.failAfter = `save-${step}`;
     expect((await relocate(request, ports(s))).ok).toBe(false);

@@ -1,15 +1,16 @@
 import type { UsageSinkFactory } from "@spider/models";
 import {
-  makeLedger, parseLedger,
+  makeLedger, parseLedger, isRetryableLedgerError,
   type LedgerAccess,
   type LedgerWrites,
-  fitReply,
+  emptyLedgerReply, fitReply,
   type ToolReply,
   commitPreparedAdd,
   prepareAdd,
 } from "@spider/ledger";
 import type { ConfigProject } from "../control";
 import { ledgerReviewOptions } from "../ledger-reviewer";
+import { isLedgerAuthorityError, logLedgerError } from "./error-log";
 
 export interface LedgerActionHost {
   /** Select the current store and reader independently of the tool arguments.
@@ -40,7 +41,7 @@ export async function executeLedger(
       const request = parseLedger(input, toolCallId);
       if (request.op === "list" && request.cursor === undefined &&
           (request.sessionId === undefined || request.sessionId === host.emptySessionId)) {
-        return { content: [{ type: "text", text: "" }], details: { rows: [] } };
+        return emptyLedgerReply();
       }
     }
     if (!grant) return fitReply({ error: "Ledger access unavailable." });
@@ -58,8 +59,13 @@ export async function executeLedger(
         },
       };
     }
-    return await makeLedger({ db, reader, writes }).execute(input, toolCallId);
-  } catch {
-    return fitReply({ error: signal?.aborted ? "Ledger request cancelled." : "Ledger access unavailable." });
+    return await makeLedger({ db, reader, writes, onError: error => logLedgerError("ledger", error) }).execute(input, toolCallId);
+  } catch (error) {
+    if (signal?.aborted) return fitReply({ error: "Ledger request cancelled." });
+    if (isRetryableLedgerError(error)) return fitReply({ error: "Ledger busy or changed. Refresh and retry." });
+    if (isLedgerAuthorityError(error)) {
+      return fitReply({ error: "Ledger access unavailable." });
+    }
+    return fitReply({ error: `Ledger server error. ${logLedgerError("ledger", error)}` });
   }
 }

@@ -14,7 +14,7 @@ import {
   searchLedger, submitDraft, unresolved, type AddReviewOptions, type LedgerWrites, type Owner,
 } from "@spider/ledger";
 
-const owner: Owner = { project: "example", sessionId: "parent", home: "native" };
+const owner: Owner = { project: "example", sessionId: "parent" };
 const reader = { kind: "parent", owner, indexRevision: 1 } as const;
 const add = { op: "add", operationId: "add", goal: "Ship widgets", doneWhen: "Verified", next: "Inspect" } as const;
 function makeWrites(assertCanWrite: () => void): LedgerWrites {

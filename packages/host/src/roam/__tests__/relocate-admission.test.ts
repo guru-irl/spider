@@ -269,7 +269,7 @@ it.each(["pending", "conflict"] as const)("manual relocate admission refuses a %
   const box = "22222222-2222-4222-8222-222222222222";
   const scratch = join(process.env.SPIDER_TEST_FIXTURE_CHECKOUT!, ".spider", "scratch");
   mkdirSync(scratch, { recursive: true });
-  const root = mkdtempSync(join(scratch, "a-")), source = createReplica("worktree", local);
+  const root = mkdtempSync(`${scratch}/`), source = createReplica("worktree", local);
   const dbPath = join(root, "spider.db"), cwd = join(root, "checkout"), file = join(cwd, "session.jsonl");
   mkdirSync(cwd);
   mkdirSync(join(root, "roam"), { mode: 0o700 });

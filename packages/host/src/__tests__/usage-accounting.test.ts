@@ -415,7 +415,7 @@ it.each(["withdraw", "answer", "seen", "delivered", "pull-request-result"] as co
   },
 );
 
-it.each(["upsert", "touch", "state", "pinned"] as const)(
+it.each(["upsert", "touch", "state"] as const)(
   "registers an existing unlisted repo on skill %s", op => {
     vi.stubEnv("PI_SUBAGENT_CHILD", "0");
     const cwd = root(), db = openDbAt(join(cwd, ".spider", "repo.db"), "repo");
@@ -426,8 +426,7 @@ it.each(["upsert", "touch", "state", "pinned"] as const)(
       if (op === "upsert") skills.upsert({ name: "example", category: "fixture" });
       if (op === "touch") skills.touch("example", "use");
       if (op === "state") skills.setState("example", "stale");
-      if (op === "pinned") skills.setPinned("example", true);
-      expect(skills.get("example")).toMatchObject(op === "upsert" ? { category: "fixture" } : op === "touch" ? { useCount: 1 } : op === "state" ? { state: "stale" } : { pinned: true });
+      expect(skills.get("example")).toMatchObject(op === "upsert" ? { category: "fixture" } : op === "touch" ? { useCount: 1 } : { state: "stale" });
     } finally { deferred.close(); }
     expect(stores(cwd)).toEqual({ project: true, repo: true, registrations: [cwd] });
   },
@@ -472,7 +471,7 @@ it("registers an existing unlisted worktree before a startup failure receipt", (
 it("registers an existing unlisted worktree before recovering a status notice", async () => {
   vi.stubEnv("PI_SUBAGENT_CHILD", "0");
   const cwd = root(), file = join(cwd, ".spider", "project.db"), sessionId = "notice-parent";
-  const db = openDbAt(file, "worktree"), owner: Owner = { project: cwd, sessionId, home: "native" };
+  const db = openDbAt(file, "worktree"), owner: Owner = { project: cwd, sessionId };
   db.prepare("INSERT INTO sessions(id,started_at,origin_machine) SELECT ?,1,machine_id FROM roam_meta WHERE id=1").run(sessionId);
   const group = requestReport(db, owner, { eventId: "fixture", ready: true });
   const snapshot = leaseSnapshot(db, owner, group, "reporter", { previous, previousRow, unresolved, isCurrentRun: () => true });
@@ -481,7 +480,7 @@ it("registers an existing unlisted worktree before recovering a status notice", 
   db.close();
   const deferred = liveStore(resolveProject(cwd, { mode: "read-only" }), "worktree", sessionId);
   try {
-    const notices = reportNotices(deferred, owner, () => true, { historyDbPath: file });
+    const notices = reportNotices(deferred, owner, () => true, { historyDbPath: file, noticeAuthor: () => "Planner" });
     expect(await notices.deliverNotice(publication.publicationId)).toBe("acknowledged");
     expect(deferred.prepare("SELECT acknowledged_at FROM ledger_notice_intents WHERE publication_id=?").pluck().get(publication.publicationId)).not.toBeNull();
   } finally { deferred.close(); }

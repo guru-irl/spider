@@ -210,9 +210,25 @@ it("returns a validated verdict or visible skip reason without leaking provider 
   expect(await reviewCandidates(proposal, [], { skipReason: "reviewer disabled" }))
     .toEqual({ kind: "skipped", reason: "reviewer disabled" });
   expect(await reviewCandidates(proposal, [], { reviewer: async () => { throw new Error("secret"); } }))
-    .toEqual({ kind: "skipped", reason: "reviewer unavailable" });
+    .toEqual({ kind: "skipped", reason: "reviewer request failed" });
   expect(await reviewCandidates(proposal, [], { reviewer: async () => ({ ...addReply, extra: 1 }) }))
     .toEqual({ kind: "skipped", reason: "invalid reviewer verdict" });
+});
+
+it.each(["cancelled", "timeout"] as const)("ignores a late failure after %s", async cause => {
+  vi.useFakeTimers();
+  onTestFinished(() => { vi.useRealTimers(); });
+  const controller = new AbortController();
+  const onError = vi.fn();
+  let reject!: (error: Error) => void;
+  const pending = reviewCandidates(proposal, [], { signal: controller.signal, timeoutMs: 1000, onError,
+    reviewer: () => new Promise((_resolve, fail) => { reject = fail; }) });
+  if (cause === "cancelled") controller.abort();
+  else await vi.advanceTimersByTimeAsync(1000);
+  expect(await pending).toEqual(cause === "cancelled" ? { kind: "cancelled" } : { kind: "skipped", reason: "timeout after 1000 ms" });
+  reject(Error("late provider failure"));
+  await Promise.resolve();
+  expect(onError).not.toHaveBeenCalled();
 });
 
 it("validates against the proposal and revisions actually sent even if caller objects change", async () => {

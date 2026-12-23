@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { installLedgerSchema, openDb, paths, WORKTREE_SCHEMA } from "@spider/db-core";
 import { addRoamSchema } from "@spider/db-core/roam/schema";
@@ -30,7 +30,11 @@ function fixture() {
     registry: { find: () => ({ provider: "fixture", id: "model", reasoning: false }),
       streamSimple: () => ({ result: async () => { throw Error("private provider failure"); } }) },
   };
-  return { db, owner, host, setting, execute: (input: unknown, id: string, signal?: AbortSignal) => executeLedger(host, input, id, signal) };
+  const diagnostics = () => {
+    const file = join(paths.globalRoot, "logs", "ledger", "host.log");
+    return existsSync(file) ? readFileSync(file, "utf8").trim().split("\n").map(line => JSON.parse(line)) : [];
+  };
+  return { db, owner, host, setting, diagnostics, execute: (input: unknown, id: string, signal?: AbortSignal) => executeLedger(host, input, id, signal) };
 }
 
 it("reports a skipped check on its add, not on later writes or their old replays", async () => {
@@ -56,4 +60,71 @@ it("reports a skipped check on its add, not on later writes or their old replays
   db.prepare("UPDATE ledger_operations SET receipt_json=json_set(receipt_json,'$.warning',?) WHERE operation_id='update'").run(warning);
   expect((await execute(update, "update")).content[0].text).not.toContain("Duplicate review skipped");
   expect(await execute({ op: "add", goal: "Publish notes", doneWhen: "Link works", next: "Check" }, "add")).toEqual(added);
+});
+
+it.each([
+  ["project", "project unavailable", false],
+  ["registry", "model registry unavailable", false],
+  ["bad reference", "reviewer model setting is invalid", false],
+  ["missing model", "reviewer model not found", false],
+  ["settings exception", "reviewer settings could not be read", true],
+  ["registry exception", "model registry could not be read", true],
+  ["request exception", "reviewer request failed", true],
+  ["invalid reply", "invalid reviewer verdict", true],
+] as const)("saves a distinct cause for %s", async (kind, reason, logs) => {
+  const { db, owner, host, setting, diagnostics, execute } = fixture();
+  const secret = "private settings or provider detail";
+  if (kind === "project") host.project = undefined;
+  if (kind === "registry") host.registry = undefined;
+  if (kind === "bad reference") setting.mockReturnValue({ enabled: true, modelRef: "invalid", thinking: "off", timeoutMs: 45000 });
+  if (kind === "missing model") host.registry = { find: () => undefined, streamSimple: () => {} };
+  if (kind === "settings exception") setting.mockImplementation(() => { throw Error(secret); });
+  if (kind === "registry exception") host.registry = { find: () => { throw Error(secret); }, streamSimple: () => {} };
+  if (kind === "request exception") host.registry = { find: () => ({ provider: "fixture", id: "model", reasoning: false }),
+    streamSimple: () => ({ result: async () => { throw Error(secret); } }) };
+  if (kind === "invalid reply") host.registry = { find: () => ({ provider: "fixture", id: "model", reasoning: false }),
+    streamSimple: () => ({ result: async () => ({ stopReason: "stop", content: [{ type: "text", text: secret }] }) }) };
+  const result = await execute({ op: "add", goal: "Distinct work", doneWhen: "Verified", next: "Check" }, "add");
+  expect(result.isError).toBeUndefined();
+  expect(result.content[0].text).toContain(`Duplicate review skipped: ${reason}`);
+  expect(result.content[0].text).not.toContain(secret);
+  expect(readWork(db, owner, result.details.rows[0].id).goal).toBe("Distinct work");
+  const records = diagnostics();
+  expect(records).toHaveLength(logs ? 1 : 0);
+  if (logs) {
+    expect(records[0]).toEqual({ time: expect.any(String), ref: expect.any(String), area: "ledger", type: "Error",
+      frames: expect.arrayContaining([expect.stringMatching(/^[\w.-]+\.ts:\d+:\d+$/)]) });
+  }
+  expect(JSON.stringify(records)).not.toContain(secret);
+});
+
+it("logs an accounting exception but still runs the duplicate check", async () => {
+  const { host, diagnostics, execute } = fixture();
+  const call = vi.fn(() => ({ result: async () => ({ stopReason: "stop", content: [{ type: "text", text: '{"verdict":"add","reason":"Distinct"}' }] }) }));
+  host.registry = { find: () => ({ provider: "fixture", id: "model", reasoning: false }), streamSimple: call };
+  host.usage = () => { throw Error("private accounting detail"); };
+  const result = await execute({ op: "add", goal: "Accounted work", doneWhen: "Verified", next: "Check" }, "add");
+  expect(result.isError).toBeUndefined();
+  expect(result.content[0].text).not.toContain("Duplicate review skipped");
+  expect(call).toHaveBeenCalledOnce();
+  expect(diagnostics()).toHaveLength(1);
+  expect(JSON.stringify(diagnostics())).not.toContain("private accounting detail");
+});
+
+it("does not log or save an add cancelled during a model call", async () => {
+  const { db, host, diagnostics, execute } = fixture();
+  let begin!: () => void;
+  const started = new Promise<void>(resolve => { begin = resolve; });
+  host.registry = { find: () => ({ provider: "fixture", id: "model", reasoning: false }),
+    streamSimple: (_model: unknown, _context: unknown, options: { signal: AbortSignal }) => ({ result: () => {
+      begin();
+      return new Promise((_resolve, reject) => options.signal.addEventListener("abort", () => reject(Error("cancelled private")), { once: true }));
+    } }) };
+  const controller = new AbortController();
+  const pending = execute({ op: "add", goal: "Cancelled", doneWhen: "Verified", next: "Check" }, "add", controller.signal);
+  await started;
+  controller.abort();
+  expect((await pending).isError).toBe(true);
+  expect(db.prepare("SELECT count(*) FROM ledger_work").pluck().get()).toBe(0);
+  expect(diagnostics()).toEqual([]);
 });

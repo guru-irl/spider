@@ -12,7 +12,8 @@ const codes = new Set([
 ]);
 const sources = ["action.ts", "actions.ts", "status-action.ts", "query.ts", "store.ts", "assignments.ts",
   "authority.ts", "report-flow.ts", "report-preferences.ts", "reporter.ts", "report-input.ts", "report-model.ts",
-  "snapshot.ts", "publish.ts", "requests.ts", "extension.js"];
+  "snapshot.ts", "publish.ts", "requests.ts", "ledger-reviewer.ts", "memory-reviewer.ts", "review-candidates.ts", "review-verdict.ts",
+  "complete.ts", "control.ts", "extension.js"];
 
 // Keep only known file names and line numbers. Messages and arbitrary stack
 // paths can contain session text, cursor tokens or corrupt stored JSON.

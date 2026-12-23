@@ -73,19 +73,26 @@ export function storeNotification(db: Db, caller: { sessionId: SessionId; runId:
 }
 
 /** Only valid intentional occurrences within their seven-day lifetime become feed entries. */
-export function readNotifications(db: Db, sessionId: SessionId, now: number): StoredNotification[] {
+export function readNotificationState(db: Db, sessionId: SessionId, now: number): { notifications: StoredNotification[]; nextFuture: number | null } {
   const rows = db.prepare(`SELECT ts, payload FROM events WHERE session_id=? AND phase='after' AND tool='notify'
-    AND ts>=? AND ts<=? AND json_valid(payload) AND json_extract(payload, '$.version')=1
-    AND json_extract(payload, '$.kind')='agent-notification'
-    ORDER BY ts DESC, CASE WHEN json_extract(payload, '$.source')='decision' THEN id END DESC, json_extract(payload, '$.id') ASC`).iterate(sessionId, now - LIFETIME_MS, now) as Iterable<EventRecord>;
-  const result: StoredNotification[] = [];
-  let hasDecisionNotice = false;
+    AND ts>=? AND (ts>? OR CASE WHEN json_valid(payload) THEN json_extract(payload, '$.version')=1
+      AND json_extract(payload, '$.kind')='agent-notification' END)
+    ORDER BY ts DESC, CASE WHEN json_valid(payload) THEN CASE WHEN json_extract(payload, '$.source')='decision' THEN id END END DESC,
+      CASE WHEN json_valid(payload) THEN json_extract(payload, '$.id') END ASC`).iterate(sessionId, now - LIFETIME_MS, now) as Iterable<EventRecord>;
+  const notifications: StoredNotification[] = [];
+  let hasDecisionNotice = false, nextFuture: number | null = null;
   for (const row of rows) {
+    // Future rows precede all visible rows, even when their payload is invalid.
+    if (row.ts > now) { nextFuture = row.ts; continue; }
     const note = fromEvent(row);
     if (!note || (note.source === 'decision' && hasDecisionNotice)) continue;
-    result.push(note);
+    notifications.push(note);
     hasDecisionNotice ||= note.source === 'decision';
-    if (result.length === LIMIT) break;
+    if (notifications.length === LIMIT) break;
   }
-  return result;
+  return { notifications, nextFuture };
+}
+
+export function readNotifications(db: Db, sessionId: SessionId, now: number): StoredNotification[] {
+  return readNotificationState(db, sessionId, now).notifications;
 }

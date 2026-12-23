@@ -144,7 +144,7 @@ On the hub:
 }
 ```
 
-For local labels only, set `version` and `aliases` without any machine settings. Aliases map account names to picker labels, not to machines. Accounts without a label use an opaque identifier. A label does not assign any calls to that account.
+For local labels only, set `version` and `aliases` without any machine settings. Aliases map account names to picker labels, not to machines. Accounts without a label use an opaque identifier in the picker. On this machine, the balances table shows the login name when no label is set. A label does not assign any calls to that account.
 
 The hub takes turns pulling pages from each box. It publishes a new set of records only after it has all pages. A temporary failure can leave the last complete set visible but stale. Removing a box from the hub's `agents` list excludes its records from subsequent reads. Turning off export stops new pulls from that box. Neither action deletes previously stored history.
 

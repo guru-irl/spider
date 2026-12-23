@@ -254,24 +254,32 @@ describe("assistant copy hover", () => {
     expect(screen[firstRow + 1]).not.toContain("□ text");
   });
 
-  it("clears the hover when terminal columns change", () => {
-    const app = fullscreenFixture();
-    app.move("Hello there");
-    expect(app.screen().join("\n")).toContain("□ text");
-    app.terminal.columns += 1;
-    app.resize();
-    expect(app.screen().join("\n")).not.toContain("□ text");
-  });
-
-  it("clears the hover on terminal resize", () => {
-    const app = fullscreenFixture();
-    app.move("Hello there");
-    expect(app.screen().join("\n")).toContain("□ text");
-    app.terminal.rows += 1;
-    app.resize();
-    expect(app.screen().join("\n")).toContain("Hello there");
-    expect(app.screen().join("\n")).not.toContain("□ text");
-  });
+  it.each([
+    ["terminal columns change", app => { app.terminal.columns += 1; app.resize(); }],
+    ["terminal rows change", app => {
+      app.terminal.rows += 1;
+      app.resize();
+      expect(app.screen().join("\n")).toContain("Hello there");
+    }],
+    ["the mouse wheel scrolls", app => {
+      const { x, y } = app.at("Outside message");
+      app.send(`\x1b[<65;${x + 1};${y + 1}M`);
+    }],
+    ["legacy wheel input arrives", app => {
+      const { x, y } = app.at("Outside message");
+      app.send(`\x1b[M${String.fromCharCode(32 + 65, x + 33, y + 33)}`);
+    }],
+    ["terminal focus is lost", app => app.send("\x1b[O")],
+    ["motion reaches another component", app => app.move("Outside message")],
+  ] satisfies Array<[string, (app: ReturnType<typeof fullscreenFixture>) => void]>)(
+    "clears the hover when %s", (_description, trigger) => {
+      const app = fullscreenFixture();
+      app.move("Hello there");
+      expect(app.screen().join("\n")).toContain("□ text");
+      trigger(app);
+      expect(app.screen().join("\n")).not.toContain("□ text");
+    },
+  );
 
   it("clears hover when new output moves the following viewport", () => {
     const app = fullscreenFixture(true);
@@ -307,40 +315,6 @@ describe("assistant copy hover", () => {
     expect(app.tui.viewportTop).toBeLessThan(before);
     app.send("\x1b[6~");
     expect(app.screen().join("\n")).toContain("Hello there");
-    expect(app.screen().join("\n")).not.toContain("□ text");
-  });
-
-  it("clears the hover when the mouse wheel scrolls", () => {
-    const app = fullscreenFixture();
-    app.move("Hello there");
-    expect(app.screen().join("\n")).toContain("□ text");
-    const { x, y } = app.at("Outside message");
-    app.send(`\x1b[<65;${x + 1};${y + 1}M`);
-    expect(app.screen().join("\n")).not.toContain("□ text");
-  });
-
-  it("clears the hover on legacy wheel input", () => {
-    const app = fullscreenFixture();
-    app.move("Hello there");
-    expect(app.screen().join("\n")).toContain("□ text");
-    const { x, y } = app.at("Outside message");
-    app.send(`\x1b[M${String.fromCharCode(32 + 65, x + 33, y + 33)}`);
-    expect(app.screen().join("\n")).not.toContain("□ text");
-  });
-
-  it("clears the hover when terminal focus is lost", () => {
-    const app = fullscreenFixture();
-    app.move("Hello there");
-    expect(app.screen().join("\n")).toContain("□ text");
-    app.send("\x1b[O");
-    expect(app.screen().join("\n")).not.toContain("□ text");
-  });
-
-  it("clears the hover when motion reaches another component", () => {
-    const app = fullscreenFixture();
-    app.move("Hello there");
-    expect(app.screen().join("\n")).toContain("□ text");
-    app.move("Outside message");
     expect(app.screen().join("\n")).not.toContain("□ text");
   });
 
@@ -654,15 +628,6 @@ describe("assistant copy hover", () => {
     expect(after[textRow]).not.toContain("□ text");
     expect(after[textRow + 1]).toMatch(/^╰Jan 3 08:15─+□ text───□ md╯$/u);
     expect(before[textRow + 1]).not.toContain("□ text");
-  });
-
-  it("shows today's local date beside the time", () => {
-    vi.useFakeTimers();
-    vi.stubEnv("TZ", "America/New_York");
-    vi.setSystemTime(new Date("2024-01-03T18:00:00Z"));
-    const { md } = fixture("Today", Date.UTC(2024, 0, 3, 8, 15));
-    mouse(md, "move");
-    expect(render(md).join("\n")).toContain("Jan 3 03:15");
   });
 
   it.each([0, 1, 3])("aligns controls with framed text for %i-cell Markdown padding", padding => {

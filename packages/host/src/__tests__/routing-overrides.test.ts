@@ -53,27 +53,32 @@ describe("countPatchLines", () => {
 });
 
 describe("edit override", () => {
-  it.each(["edit", "write"])("adds model-facing text when a %s delegate returns empty content", async (name) => {
-    const db = mkdb();
-    const pi = fakePi();
-    const empty = { content: [{ type: "text", text: "" }], details: { patch: "" } };
-    registerEditWriteOverrides(pi as any, {
-      db,
-      getSessionId: () => "s-empty",
-      getCwd: () => process.cwd(),
-      makeEditDelegate: () => ({ execute: async () => empty }),
-      makeWriteDelegate: () => ({ execute: async () => empty }),
+  for (const name of ["edit", "write"] as const) {
+    it.each([
+      [`adds model-facing text when a ${name} delegate returns empty content`, "empty", "s-empty", "test empty content", true],
+      [`adds model-facing text when a ${name} delegate returns no content blocks`, "no-blocks", "s-empty-blocks", "test missing blocks", false],
+    ] as const)("%s", async (_title, call, session, description, hasTextBlock) => {
+      const db = mkdb();
+      const pi = fakePi();
+      const empty = hasTextBlock ? { content: [{ type: "text", text: "" }], details: { patch: "" } } : { content: [], details: {} };
+      registerEditWriteOverrides(pi as any, {
+        db,
+        getSessionId: () => session,
+        getCwd: () => process.cwd(),
+        makeEditDelegate: () => ({ execute: async () => empty }),
+        makeWriteDelegate: () => ({ execute: async () => empty }),
+      });
+      try {
+        const tool = pi.tools.find((t) => t.name === name)!;
+        const params = name === "edit"
+          ? { path: "unused.txt", description, edits: [{ oldText: "a", newText: "b" }] }
+          : { path: "unused.txt", description, content: "new" };
+        const result: any = await tool.execute(`${call}-${name}`, params, undefined, undefined, {});
+        expect(result.content.some((block: any) => block.type === "text" && block.text.length > 0)).toBe(true);
+        if (hasTextBlock) expect(result.details).toBe(empty.details);
+      } finally { db.close(); }
     });
-    try {
-      const tool = pi.tools.find((t) => t.name === name)!;
-      const params = name === "edit"
-        ? { path: "unused.txt", description: "test empty content", edits: [{ oldText: "a", newText: "b" }] }
-        : { path: "unused.txt", description: "test empty content", content: "new" };
-      const result: any = await tool.execute(`empty-${name}`, params, undefined, undefined, {});
-      expect(result.content.some((block: any) => block.type === "text" && block.text.length > 0)).toBe(true);
-      expect(result.details).toBe(empty.details);
-    } finally { db.close(); }
-  });
+  }
 
   it.each(["edit", "write"])("replaces whitespace-only %s delegate text", async (name) => {
     const db = mkdb();
@@ -95,66 +100,32 @@ describe("edit override", () => {
     } finally { db.close(); }
   });
 
-  it.each(["edit", "write"])("adds model-facing text when a %s delegate returns no content blocks", async (name) => {
-    const db = mkdb();
-    const pi = fakePi();
-    registerEditWriteOverrides(pi as any, {
-      db,
-      getSessionId: () => "s-empty-blocks",
-      getCwd: () => process.cwd(),
-      makeEditDelegate: () => ({ execute: async () => ({ content: [], details: {} }) }),
-      makeWriteDelegate: () => ({ execute: async () => ({ content: [], details: {} }) }),
+  for (const name of ["edit", "write"] as const) {
+    it.each([
+      [`rethrows blank ${name} delegate errors with a readable message`, "", "blank"],
+      [`preserves nonblank ${name} delegate errors`, "permission denied", "readable"],
+    ] as const)("%s", async (_title, message, label) => {
+      const db = mkdb();
+      const pi = fakePi();
+      const original = new Error(message);
+      registerEditWriteOverrides(pi as any, {
+        db,
+        getSessionId: () => `s-${label}-throw`,
+        getCwd: () => process.cwd(),
+        makeEditDelegate: () => ({ execute: async () => { throw original; } }),
+        makeWriteDelegate: () => ({ execute: async () => { throw original; } }),
+      });
+      try {
+        const tool = pi.tools.find((t) => t.name === name)!;
+        const params = name === "edit"
+          ? { path: "unused.txt", description: `test ${label} throw`, edits: [{ oldText: "a", newText: "b" }] }
+          : { path: "unused.txt", description: `test ${label} throw`, content: "new" };
+        const result = tool.execute(`${label}-throw-${name}`, params, undefined, undefined, {});
+        if (label === "blank") await expect(result).rejects.toMatchObject({ message: `${name} delegate failed: Error with no message`, cause: original });
+        else await expect(result).rejects.toBe(original);
+      } finally { db.close(); }
     });
-    try {
-      const tool = pi.tools.find((t) => t.name === name)!;
-      const params = name === "edit"
-        ? { path: "unused.txt", description: "test missing blocks", edits: [{ oldText: "a", newText: "b" }] }
-        : { path: "unused.txt", description: "test missing blocks", content: "new" };
-      const result: any = await tool.execute(`no-blocks-${name}`, params, undefined, undefined, {});
-      expect(result.content.some((block: any) => block.type === "text" && block.text.length > 0)).toBe(true);
-    } finally { db.close(); }
-  });
-
-  it.each(["edit", "write"])("rethrows blank %s delegate errors with a readable message", async (name) => {
-    const db = mkdb();
-    const pi = fakePi();
-    const original = new Error("");
-    registerEditWriteOverrides(pi as any, {
-      db,
-      getSessionId: () => "s-blank-throw",
-      getCwd: () => process.cwd(),
-      makeEditDelegate: () => ({ execute: async () => { throw original; } }),
-      makeWriteDelegate: () => ({ execute: async () => { throw original; } }),
-    });
-    try {
-      const tool = pi.tools.find((t) => t.name === name)!;
-      const params = name === "edit"
-        ? { path: "unused.txt", description: "test blank throw", edits: [{ oldText: "a", newText: "b" }] }
-        : { path: "unused.txt", description: "test blank throw", content: "new" };
-      await expect(tool.execute(`blank-throw-${name}`, params, undefined, undefined, {}))
-        .rejects.toMatchObject({ message: `${name} delegate failed: Error with no message`, cause: original });
-    } finally { db.close(); }
-  });
-
-  it.each(["edit", "write"])("preserves nonblank %s delegate errors", async (name) => {
-    const db = mkdb();
-    const pi = fakePi();
-    const original = new Error("permission denied");
-    registerEditWriteOverrides(pi as any, {
-      db,
-      getSessionId: () => "s-readable-throw",
-      getCwd: () => process.cwd(),
-      makeEditDelegate: () => ({ execute: async () => { throw original; } }),
-      makeWriteDelegate: () => ({ execute: async () => { throw original; } }),
-    });
-    try {
-      const tool = pi.tools.find((t) => t.name === name)!;
-      const params = name === "edit"
-        ? { path: "unused.txt", description: "test readable throw", edits: [{ oldText: "a", newText: "b" }] }
-        : { path: "unused.txt", description: "test readable throw", content: "new" };
-      await expect(tool.execute(`readable-throw-${name}`, params, undefined, undefined, {})).rejects.toBe(original);
-    } finally { db.close(); }
-  });
+  }
 
   it.each(["edit", "write"])("returns an existing %s delegate result unchanged", async (name) => {
     const db = mkdb();

@@ -132,13 +132,15 @@ describe("remote copy confirmed progress", () => {
     await expect(stat(destination)).rejects.toMatchObject({ code: "ENOENT" });
   });
 
+  const confirmedAbort = "Remote process exited with code 0. Job copy-progress, terminal copy-terminal. "
+    + "Follow with hc read copy-terminal; logs: stdout /copy/stdout; stderr /copy/stderr.";
   it.each([
-    ["without", false],
-    ["with", true],
-  ] as const)("preserves a confirmed exit-zero remote abort %s a progress callback", async (_label, withProgress) => {
+    ["preserves a confirmed exit-zero remote abort without a progress callback", false, confirmedAbort, "remote-copy-failed", expect.stringContaining(confirmedAbort)],
+    ["preserves a confirmed exit-zero remote abort with a progress callback", true, confirmedAbort, "remote-copy-failed", expect.stringContaining(confirmedAbort)],
+    ["keeps the uncertain abort warning when remote state is unknown", false,
+      "Remote process state unknown; it may still be running. Job copy-progress.", "remote-copy-uncertain", expect.stringMatching(/may still be running.*staging retained/is)],
+  ] as const)("%s", async (_name, withProgress, receipt, code, message) => {
     const controller = new AbortController();
-    const receipt = "Remote process exited with code 0. Job copy-progress, terminal copy-terminal. "
-      + "Follow with hc read copy-terminal; logs: stdout /copy/stdout; stderr /copy/stderr.";
     const f = await fixture({
       execute: async (request, normal) => {
         if (!request.source.code.includes("fs.openSync(dest")) return normal();
@@ -155,29 +157,7 @@ describe("remote copy confirmed progress", () => {
     await writeFile(source, "payload");
 
     await expect(f.copy(request("to", source, destination, withProgress ? () => {} : undefined, controller.signal)))
-      .rejects.toMatchObject({ code: "remote-copy-failed", message: expect.stringContaining(receipt) });
-  });
-
-  it("keeps the uncertain abort warning when remote state is unknown", async () => {
-    const controller = new AbortController();
-    const f = await fixture({
-      execute: async (request, normal) => {
-        if (!request.source.code.includes("fs.openSync(dest")) return normal();
-        controller.abort();
-        return {
-          outcome: "aborted", exitCode: 137, stdout: "", stderr: "", timedOut: false,
-          remoteAbortInfo: "Remote process state unknown; it may still be running. Job copy-progress.",
-          remote: { jobId: "copy-progress" as never, machine: machine as never, address: null },
-        };
-      },
-    });
-    const source = join(f.root, "source.bin");
-    const destination = join(f.root, "destination.bin");
-    await writeFile(source, "payload");
-
-    await expect(f.copy(request("to", source, destination, undefined, controller.signal)))
-      .rejects.toMatchObject({ code: "remote-copy-uncertain",
-        message: expect.stringMatching(/may still be running.*staging retained/is) });
+      .rejects.toMatchObject({ code, message });
   });
 
   it("does not count an upload whose acknowledgement was lost", async () => {

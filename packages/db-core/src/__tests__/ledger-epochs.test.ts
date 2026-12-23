@@ -190,6 +190,26 @@ it("checks an unseen older loser against the current owner's newer version", asy
   expect(target.prepare("SELECT count(*) FROM roam_changes WHERE entity='ledger_owners'").pluck().get()).toBe(2);
 });
 
+it("imports one-epoch-old work from the stopped peer but not other authors or epochs", async () => {
+  const { target, pull } = capture();
+  const page = await pull();
+  const stopped = { ...home, epoch: 8, moveId, state: "stopped" as const, destination: null };
+  const hub = { ...options, hubMachine: destination };
+  for (const current of [
+    { ...stopped, machineId: destination },
+    { ...stopped, sessionId: "another-session" },
+    { ...stopped, epoch: 10 },
+    { ...stopped, state: "running" as const },
+    { ...stopped, moveId: null },
+  ]) {
+    expect(() => applyBatch(target, page, { ...hub, sessionHome: () => current })).toThrow(/Ledger/);
+    expect(target.prepare("SELECT * FROM roam_cursors").all()).toEqual([]);
+    expect(target.prepare("SELECT * FROM ledger_owners").all()).toEqual([]);
+  }
+  expect(applyBatch(target, page, { ...hub, sessionHome: () => stopped }).through).toBe(2);
+  expect(target.prepare("SELECT revision FROM ledger_owners WHERE session_id=?").pluck().get(session)).toBe(2);
+});
+
 it("does not let the former peer send unseen history to the hub", async () => {
   const { target, pull } = capture();
   const page = await pull();

@@ -403,9 +403,10 @@ function mergeChanges(db: Db, records: readonly RecordChange[], meta: Meta, opti
               AND s.origin_machine=? AND r.epoch=1 AND r.state IN ('active','retired')`).get(change.writerSession, change.clock.machine) ||
             peer !== null && canReceiptPeerReplay(change, home))) continue;
       const current = home && typeof home === "object" ? home : undefined;
-      // Undo can restore the source two epochs later before the hub pulls its last writes.
+      // Undo can restore the source two epochs later; Stop advances it once.
       const restoredSource = peer !== null && current?.machineId === peer && change.clock.machine === peer &&
-        current.moveId && change.writerEpoch === current.epoch - 2;
+        current.moveId && (change.writerEpoch === current.epoch - 2 ||
+          current.state === "stopped" && change.writerEpoch === current.epoch - 1);
       const hubHistory = sender === options.hubMachine && (meta.machine_id !== sender || (mode.kind === "normal" && mode.mapping));
       if (mode.kind === "normal" && (hubHistory || restoredSource) &&
           current && stableLedgerHome(current) && current.sessionId === change.writerSession &&

@@ -138,6 +138,26 @@ it("keeps the agent running when global or unscoped synchronization fails", asyn
   expect(returned, JSON.stringify(returned)).toMatchObject({ ok: true, value: { home: { machineId: HUB, state: "running" } } });
 }, 90_000);
 
+it("syncs unsent box work after Stop advances the home epoch", async () => {
+  const f = await convertedFixture({ liveHub: true });
+  f.addOldWork();
+  const moved = await f.hub.services.relocate({ sessionId: OLD, destinationMachine: BOX });
+  expect(moved, JSON.stringify(moved)).toMatchObject({ ok: true, value: { home: { machineId: BOX, epoch: 3 } } });
+  if (!moved.ok) throw new Error("Move failed");
+  const box = f.runtimes.get(BOX)!.options.ledger!.open(WORK_KEY);
+  commitChange(box, { project: WORK_KEY, sessionId: OLD }, { op: "add", operationId: "before-stop-unsent",
+    goal: "Work before Stop", doneWhen: "Recorded", next: "Check" });
+  process.env.HOME = join(f.f.root, HUB); process.env.PI_CODING_AGENT_DIR = f.f.root;
+  const stopped = await f.hub.services.stop({ operationId: "stop-with-unsent-work", sessionId: OLD, machineId: BOX,
+    homeEpoch: moved.value.home.epoch, mode: "graceful" });
+  expect(stopped, JSON.stringify(stopped)).toMatchObject({ outcome: "pending", homeState: "stopped" });
+  expect(await f.hub.homes.read(OLD)).toMatchObject({ state: "stopped", machineId: BOX, epoch: 4 });
+  const result = await f.hub.sync.sync(BOX);
+  expect(result.filter(row => row.code !== 0), JSON.stringify(result)).toEqual([]);
+  expect(f.hub.options.ledger!.open(WORK_KEY).prepare("SELECT goal FROM ledger_work WHERE session_id=? AND goal=?")
+    .get(OLD, "Work before Stop")).toBeDefined();
+}, 90_000);
+
 it("admits Stop for a moved agent from a folder created after upgrade", async () => {
   const f = await convertedFixture({ liveHub: true }), fresh = f.freshFolder();
   const moved = await f.hub.services.relocate({ sessionId: fresh.id, destinationMachine: BOX });

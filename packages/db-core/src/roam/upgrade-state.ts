@@ -650,7 +650,8 @@ export function assertLocalUnprovedRows(db: Db, root: string, machine: MachineId
   }
   for (const entity of ["sessions", "runs", "run_events", ...SESSION_ROW_ENTITIES] as const) {
     const descriptor = DESCRIPTORS[entity];
-    if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(descriptor.table)) continue;
+    // Older schema 14 stores lack this table or its key, so no version can refer to a row in it.
+    if (!db.prepare("SELECT 1 FROM pragma_table_xinfo(?) WHERE name=?").get(descriptor.table, descriptor.key)) continue;
     if (db.prepare(`SELECT 1 FROM ${descriptor.table} AS source JOIN roam_versions v
       ON v.entity=? AND v.row_key=source.${descriptor.key} WHERE source.${descriptor.sessionColumn}=? AND v.origin_machine<>? LIMIT 1`)
       .get(entity, root, machine)) throw new Error("Unproved seed has foreign rows");

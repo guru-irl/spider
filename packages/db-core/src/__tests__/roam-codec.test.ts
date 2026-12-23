@@ -241,7 +241,8 @@ describe("roaming batch export and validation", () => {
     const observed: Array<{ entity: string; origin: string }> = [];
     try {
       fixture.db.prepare("INSERT INTO sessions (id, started_at, origin_machine) VALUES ('session-1', 1, ?)").run(OTHER);
-      seedSession(fixture.db, "session-1", 1, fixture.storeKey, 4096);
+      // A session created on another machine arrives here with a later epoch.
+      seedSession(fixture.db, "session-1", 2, fixture.storeKey, 4096);
       fixture.db.prepare("INSERT INTO runs (id, session_id, agent, status, origin_machine) VALUES ('run-1', 'session-1', 'worker', 'running', ?)").run(OTHER);
       const policy: ExportPolicy = { encode(entity, body, origin) {
         observed.push({ entity, origin });

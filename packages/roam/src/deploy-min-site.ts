@@ -171,8 +171,8 @@ const linkFailure = /^Peer command failed \((?:unavailable|unreachable|connectio
 /** The hub adds the store name to a failure that stopped one planned store. */
 const withoutStore = (reason: string): string => isPeerFailureReason(reason) ? reason : String(reason).replace(/ \([^()]*\)$/, '');
 function linkDropped(result: V0SyncOutcome): boolean {
-  if (result.code === 3) return true;
   const failed = result.value?.outcomes.filter(row => row.code !== 0) ?? [];
+  if (result.code === 3) return failed.every(row => row.code === 3 || row.code === 1 && linkFailure.test(row.reason));
   return failed.length > 0 && failed.every(row => linkFailure.test(row.reason));
 }
 

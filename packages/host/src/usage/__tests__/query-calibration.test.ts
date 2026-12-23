@@ -57,6 +57,7 @@ it("never bridges an account switch", () => {
   snapshot(S + D + 3000, 110, { accountLogin: "a" });
   snapshot(S + D + 4000, 120, { accountLogin: "a" });
   expect(readCounterIntervals(context(), period).map(row => row.counterDelta)).toEqual([10, 10]);
+  expect(reader.snapshot(ctx => readCounterIntervals(ctx, period))).toEqual([]);
 });
 
 it("retains an account's high-water mark across switches", () => {

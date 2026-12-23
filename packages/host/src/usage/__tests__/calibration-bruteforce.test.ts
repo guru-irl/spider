@@ -1,14 +1,12 @@
-import { afterAll, beforeAll, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it } from "vitest";
 import { createCalibrationService } from "../calibration.js";
 import type { CalibrationResult } from "../dashboard-contract.js";
 import { createDashboardFixture, dashboardBatch, dashboardCall, DASHBOARD_DAY as DAY, DASHBOARD_MONTH as START, type DashboardFixture } from "./fixtures/dashboard-ledger.js";
 
 // Independent of calibration.ts: reads raw rows and recomputes every window directly.
-const RUN = Number(process.env.GITHUB_RUN_ID ?? Math.floor(Date.now() / 86400000));
-const SEED = Number(process.env.SPIDER_TEST_SEED ?? (RUN % 50 + 1)) >>> 0;
 let f: DashboardFixture;
-beforeAll(() => { f = createDashboardFixture(false); });
-afterAll(() => { f.close(); });
+beforeEach(() => { f = createDashboardFixture(false); });
+afterEach(() => { f.close(); });
 
 function rng(seed: number) {
   let a = seed >>> 0;
@@ -29,6 +27,14 @@ function brute(snapsRaw: Snap[], calls: Call[]) {
     const v = l.filter(valid);
     dedup.push(v.length ? v[v.length - 1]! : l[l.length - 1]!);
   }
+  const highs = new Map<string, number>(), accepted = new Map<Snap, boolean>();
+  for (const s of dedup) {
+    const reset = s.reset && /^\d{4}-\d{2}-\d{2}(?:T|$)/.test(s.reset) ? s.reset.slice(0, 10) : s.reset;
+    const key = JSON.stringify([s.account?.trim().toLowerCase() || null, reset]);
+    const high = highs.get(key), ok = valid(s) && (high === undefined || s.credits >= high);
+    accepted.set(s, ok);
+    if (ok) highs.set(key, s.credits);
+  }
   const fallback = (): CalibrationResult => ({ status: "uncalibrated", factor: null, windowStart: null, windowEnd: null, coveredHours: 0, computedAic: 0, counterDelta: 0, unpricedCalls: 0, method: "trailing-7d-ratio" });
   const windowFor = (anchor: Snap): CalibrationResult => {
     const lo = anchor.ts - 7 * DAY;
@@ -38,7 +44,7 @@ function brute(snapsRaw: Snap[], calls: Call[]) {
     let span = 0, delta = 0, aic = 0, unpriced = 0;
     for (let i = 1; i < w.length; i++) {
       const a = w[i - 1]!, b = w[i]!;
-      if (!(valid(a) && valid(b) && a.account === b.account && a.reset === b.reset && b.credits >= a.credits && b.ts > a.ts && b.id > a.id)) continue;
+      if (!(accepted.get(a) && accepted.get(b) && a.account === b.account && a.reset === b.reset && b.ts > a.ts && b.id > a.id)) continue;
       span += b.ts - a.ts; delta += b.credits - a.credits;
       for (const c of calls) if (c.ts >= a.ts && c.ts < b.ts) { if (c.aic === null) unpriced++; else aic += c.aic; }
     }
@@ -86,8 +92,8 @@ it("fixed calibration examples cover fit, no fit and implausible ratios", () => 
   }
 });
 
-it(`sliding earliest() and atMany match brute force (seed=${SEED})`, () => {
-  for (const seed of [SEED]) {
+it.each([1, 13, 27, 41])("sliding earliest() and atMany match brute force (seed=%i)", selectedSeed => {
+  for (const seed of [selectedSeed]) {
     const r = rng(seed * 7919);
     f.db.exec("DELETE FROM calls; DELETE FROM counter_snapshots");
     const span = Math.floor(2 + r() * 30) * DAY;

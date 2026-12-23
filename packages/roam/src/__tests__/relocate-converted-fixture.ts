@@ -101,7 +101,7 @@ type Fixture = {
   dropNextJoinReply(): void;
   onStop(hook: (id: string) => void): void;
   onInstall(hook: () => void): void;
-  onCall(hook: (kind: string) => void): void;
+  onCall(hook: (kind: string, operation?: { kind: string; args: Record<string, unknown> }) => void): void;
   onReply(hook: (kind: string, reply: unknown) => void): void;
 };
 
@@ -366,7 +366,8 @@ ${options.orphanBeforeCut ? `{
     [REMOTE, [{ machine: BOX, pid: 83004, cwd: nativeBox.project, epoch: 1, file: nativeBox.transcript }]],
   ]);
   const stops: { id: string; machine: string }[] = [], launches: { id: string; machine: string }[] = [];
-  let onStop: ((id: string) => void) | undefined, onInstall: (() => void) | undefined, onCall: ((kind: string) => void) | undefined;
+  let onStop: ((id: string) => void) | undefined, onInstall: (() => void) | undefined;
+  let onCall: Fixture["onCall"] extends (hook: infer H) => void ? H | undefined : never;
   let onReply: ((kind: string, reply: unknown) => void) | undefined;
   const processStart = (pid: number) => pid === process.pid || [...owners.values()].flat().some(owner => owner.pid === pid)
     ? "converted-fixture-process" : null;
@@ -434,7 +435,7 @@ ${options.orphanBeforeCut ? `{
       }
       if (offline.has(peer.machineId)) throw Object.assign(new Error("Offline fixture peer"), { code: "ECONNREFUSED" });
       if (argv[3] === "resident-fence") return Buffer.from(JSON.stringify({ ...input, ok: true }));
-      onCall?.(input.kind);
+      onCall?.(input.kind, input.operation);
       if (input.kind === "install") onInstall?.();
       expect(argv).toEqual(["roam", "agent", "--v0"]);
       const target = runtimes.get(peer.machineId);
@@ -517,7 +518,7 @@ ${options.orphanBeforeCut ? `{
   return { f, hub, runtimes, calls, dataCalls, joinCalls, offline, stores, owners, stops, launches, nativeHub, nativeBox, oldTranscript, addOldWork, addSibling, freshFolder,
     dropNextJoinReply: () => { loseJoinReply = true; },
     onStop: (hook: (id: string) => void) => { onStop = hook; }, onInstall: (hook: () => void) => { onInstall = hook; },
-    onCall: (hook: (kind: string) => void) => { onCall = hook; },
+    onCall: hook => { onCall = hook; },
     onReply: (hook: (kind: string, reply: unknown) => void) => { onReply = hook; } };
 }
 

@@ -21,7 +21,7 @@ import type { ApplyReceipt, Home, JsonObject, StoreBarrier, StoreKey } from "@sp
 import { BULK_SLICE_PENDING, pullArtifact, readManifestPages, retryMoveArtifact, stageArtifact, transferArtifact } from "./artifacts";
 import { BULK_MANIFEST_BYTES, bulkOffer, bulkStagingCap, bulkWireLimit, parseBulkEncoding, storeArtifactKind, type BulkEncoding } from "./bulk-format";
 import { barrierWatermarks } from "./barriers";
-import type { ArtifactManifest, Clock, Journal, Limits, Operation, Outcome, Peer, RoamConfig, StorePort, SyncService, Transport } from "./contracts";
+import type { ArtifactManifest, Clock, Journal, Limits, Operation, Outcome, Peer, RoamConfig, StorePort, SyncOutcome, SyncService, Transport } from "./contracts";
 import { appendMirror, type MirrorSource } from "./mirrors";
 import { isRevoked, syncHandshake, type SyncHandshake } from "./revocation";
 import { assignInitialHomeIfAbsent, markInitialConflict } from "./homes";
@@ -55,10 +55,10 @@ export interface SyncPorts {
 }
 export interface SyncAdapter extends SyncService {
   exchangeSeed: ExchangeSeed;
-  sync(machine?: string, reportTiming?: (timing: SyncTiming) => void): Promise<readonly Outcome<ApplyReceipt>[]>;
+  sync(machine?: string, reportTiming?: (timing: SyncTiming) => void): Promise<readonly SyncOutcome[]>;
   drain(): Promise<void>;
   /** The public sync command may schedule index work; the move-facing sync method never does. */
-  syncBackground(machine?: string, reportTiming?: (timing: SyncTiming) => void): Promise<readonly Outcome<ApplyReceipt>[]>;
+  syncBackground(machine?: string, reportTiming?: (timing: SyncTiming) => void): Promise<readonly SyncOutcome[]>;
   /** Exchange the saved streams until the receiving cursors cover their cuts. */
   syncMoveCuts(peer: Peer, direction: "pull" | "push", cuts: readonly StoreCut[], move?: MoveSyncOptions): Promise<readonly StoreCut[]>;
   syncGlobal(peer: Peer): Promise<void>;
@@ -86,21 +86,25 @@ function object(value: unknown): value is JsonObject { return !!value && typeof 
 function outcome(code: 0 | 1 | 2 | 3, reason: string, operationId: string, value: ApplyReceipt | null = null): Outcome<ApplyReceipt> {
   return { code, reason, operationId, home: null, epoch: null, repairCommand: null, value };
 }
-function failure(error: unknown, id: string, phase: SyncPhase = "gather", key?: StoreKey): Outcome<ApplyReceipt> {
+function failure(error: unknown, id: string, phase: SyncPhase = "gather", key?: StoreKey): SyncOutcome {
   if (error instanceof AttributedFailure) { phase = error.phase; key = error.key; error = error.error; }
-  if (error instanceof HistoryRequired) return outcome(1, error.message, id);
+  const cause = error instanceof Error ? error.cause : undefined;
+  const unreachable = [error, cause].some(value => isPeerConnectivityError(value) || value instanceof Error && value.name === "HerdrError" &&
+    "code" in value && ["machine-not-found", "connection-refused", "connection-closed", "cli-timeout", "peer-invalidated", "core-changed", "missing-hc", "spawn-error", "spawn_failed", "core-unavailable"].includes(String(value.code)));
+  const tagged = (result: Outcome<ApplyReceipt>): SyncOutcome => key && !unreachable ? { ...result, storeKey: key } : result;
+  if (error instanceof HistoryRequired) return tagged(outcome(1, error.message, id));
   const peerFailure = peerFailureReason(error);
-  if (peerFailure) return outcome(1, peerFailure, id);
+  if (peerFailure) return tagged(outcome(1, peerFailure, id));
   if (isPeerConnectivityError(error) || error instanceof Error && error.name === "HerdrError")
     return outcome(3, "Peer operation is pending reconciliation", id);
-  if (error instanceof RecoveryArtifactError) return outcome(error.code, error.message, id);
-  if (error instanceof RecoveryResponseError) return { ...outcome(error.code, error.reason, error.operationId), operationKind: error.operationKind,
-    ...(error.causeCode ? { causeCode: error.causeCode } : {}) };
-  const cause = error instanceof SyncFailure ? error.causeCode : syncCauseCode(error);
-  return { ...outcome(error instanceof SyncFailure ? error.code : error && typeof error === "object" && "retryable" in error && error.retryable ? 3 : 1,
+  if (error instanceof RecoveryArtifactError) return tagged(outcome(error.code, error.message, id));
+  if (error instanceof RecoveryResponseError) return tagged({ ...outcome(error.code, error.reason, error.operationId), operationKind: error.operationKind,
+    ...(error.causeCode ? { causeCode: error.causeCode } : {}) });
+  const causeCode = error instanceof SyncFailure ? error.causeCode : syncCauseCode(error);
+  return tagged({ ...outcome(error instanceof SyncFailure ? error.code : error && typeof error === "object" && "retryable" in error && error.retryable ? 3 : 1,
     error instanceof SyncFailure ? error.message : syncReason(error, phase, key), error instanceof SyncFailure ? error.operationId ?? id : id),
-    ...(cause ? { causeCode: cause } : {}),
-    ...(error instanceof SyncFailure && error.operationKind ? { operationKind: error.operationKind } : {}) };
+    ...(causeCode ? { causeCode } : {}),
+    ...(error instanceof SyncFailure && error.operationKind ? { operationKind: error.operationKind } : {}) });
 }
 
 /** Convert only sync work failures; control transport failures remain visible to callers. */

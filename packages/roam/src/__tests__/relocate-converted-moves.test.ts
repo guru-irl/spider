@@ -32,6 +32,95 @@ it("lets the hub reject a receiving row mismatch before committing the home", as
   expect(f.launches.filter(item => item.id === OLD && item.machine === BOX)).toEqual([]);
 }, 90_000);
 
+it("returns box work after a lost capture and an undone move", async () => {
+  const f = await convertedFixture();
+  f.addOldWork();
+  const out = await f.hub.services.relocate({ sessionId: OLD, destinationMachine: BOX });
+  expect(out, JSON.stringify(out)).toMatchObject({ ok: true, value: { home: { machineId: BOX, epoch: 3 } } });
+  const box = f.runtimes.get(BOX)!.options.ledger!.open(WORK_KEY);
+  commitChange(box, { project: WORK_KEY, sessionId: OLD }, { op: "add", operationId: "before-lost-capture",
+    goal: "Work before lost capture", doneWhen: "Recorded", next: "Check" });
+  let dropped = false;
+  f.onCall(kind => { if (!dropped && kind === "capture") { dropped = true; throw new Error("Lost capture call"); } });
+  process.env.HOME = join(f.f.root, HUB); process.env.PI_CODING_AGENT_DIR = f.f.root;
+  const failed = await f.hub.services.relocate({ sessionId: OLD, destinationMachine: HUB });
+  expect(dropped).toBe(true);
+  expect(failed, JSON.stringify(failed)).toMatchObject({ ok: false, step: "pull-source", home: { machineId: BOX, epoch: 5, state: "running" } });
+  expect(f.owners.get(OLD)?.map(owner => owner.machine)).toEqual([BOX]);
+  process.env.HOME = join(f.f.root, HUB); process.env.PI_CODING_AGENT_DIR = f.f.root;
+  const retry = await f.hub.services.relocate({ sessionId: OLD, destinationMachine: HUB });
+  expect(retry, JSON.stringify(retry)).toMatchObject({ ok: true, value: { home: { machineId: HUB, state: "running" } } });
+  expect(f.owners.get(OLD)?.map(owner => owner.machine)).toEqual([HUB]);
+  const hub = f.hub.options.ledger!.open(WORK_KEY);
+  expect(hub.prepare("SELECT 1 FROM ledger_work WHERE session_id=? AND goal=?").get(OLD, "Work before lost capture")).toBeDefined();
+}, 90_000);
+
+it("blocks a return for its own store failure but not another project's failure", async () => {
+  const f = await convertedFixture(), fresh = f.freshFolder();
+  const other = await f.hub.services.relocate({ sessionId: fresh.id, destinationMachine: BOX });
+  if (!other.ok || !("placement" in other.value)) throw new Error(`Other move failed: ${JSON.stringify(other)}`);
+  const otherKey = other.value.placement.stores[0];
+  f.addOldWork();
+  const out = await f.hub.services.relocate({ sessionId: OLD, destinationMachine: BOX });
+  expect(out, JSON.stringify(out)).toMatchObject({ ok: true });
+  let failingKey = WORK_KEY as string, failures = 0, disconnected = false;
+  f.onCall((kind, operation) => {
+    if (kind === "data" && operation?.args.storeKey === failingKey) {
+      failures++;
+      const error = new Error("Fixture store sync failure");
+      throw disconnected ? Object.assign(error, { code: "ECONNREFUSED" }) : error;
+    }
+  });
+  const syncResults = await f.hub.sync.sync(BOX);
+  expect(syncResults.filter(result => result.code !== 0)).toEqual(expect.arrayContaining([expect.objectContaining({ storeKey: WORK_KEY })]));
+  const stops = f.stops.length;
+  process.env.HOME = join(f.f.root, HUB); process.env.PI_CODING_AGENT_DIR = f.f.root;
+  const blocked = await f.hub.services.relocate({ sessionId: OLD, destinationMachine: HUB });
+  expect(failures).toBeGreaterThan(0);
+  expect(blocked, JSON.stringify(blocked)).toMatchObject({ ok: false, step: "check", refusal: { code: "home-unavailable" } });
+  expect(f.stops).toHaveLength(stops);
+  expect(f.owners.get(OLD)?.map(owner => owner.machine)).toEqual([BOX]);
+  const otherStore = f.runtimes.get(BOX)!.options.ledger!.open(otherKey);
+  commitChange(otherStore, { project: otherKey, sessionId: fresh.id }, { op: "add", operationId: "unrelated-new-work",
+    goal: "Other project work", doneWhen: "Recorded", next: "Check" });
+  failingKey = otherKey; failures = 0; disconnected = true;
+  process.env.HOME = join(f.f.root, HUB); process.env.PI_CODING_AGENT_DIR = f.f.root;
+  const offline = await f.hub.services.relocate({ sessionId: OLD, destinationMachine: HUB });
+  expect(failures).toBeGreaterThan(0);
+  expect(offline, JSON.stringify(offline)).toMatchObject({ ok: false, step: "check", refusal: { code: "home-unavailable" } });
+  expect(f.stops).toHaveLength(stops);
+  disconnected = false; failures = 0;
+  process.env.HOME = join(f.f.root, HUB); process.env.PI_CODING_AGENT_DIR = f.f.root;
+  const returned = await f.hub.services.relocate({ sessionId: OLD, destinationMachine: HUB });
+  expect(failures).toBeGreaterThan(0);
+  expect(returned, JSON.stringify(returned)).toMatchObject({ ok: true, value: { home: { machineId: HUB, state: "running" } } });
+  expect(f.owners.get(OLD)?.map(owner => owner.machine)).toEqual([HUB]);
+  expect(f.owners.get(fresh.id)?.map(owner => owner.machine)).toEqual([BOX]);
+}, 120_000);
+
+it("keeps the agent running when global or unscoped synchronization fails", async () => {
+  const f = await convertedFixture();
+  f.addOldWork();
+  const moved = await f.hub.services.relocate({ sessionId: OLD, destinationMachine: BOX });
+  expect(moved, JSON.stringify(moved)).toMatchObject({ ok: true });
+  const failure = { code: 1 as const, reason: "Fixture failure", operationId: "fixture", home: null, epoch: null, repairCommand: null, value: null };
+  const sync = vi.spyOn(f.hub.sync, "sync");
+  const stops = f.stops.length;
+  for (const kind of ["global", "unscoped", "rejected"] as const) {
+    if (kind === "rejected") sync.mockRejectedValueOnce(new Error("Sync unavailable"));
+    else sync.mockResolvedValueOnce([{ ...failure, ...(kind === "global" && { storeKey: "global" as const }) }]);
+    process.env.HOME = join(f.f.root, HUB); process.env.PI_CODING_AGENT_DIR = f.f.root;
+    const result = await f.hub.services.relocate({ sessionId: OLD, destinationMachine: HUB });
+    expect(result, JSON.stringify({ kind, result })).toMatchObject({ ok: false, step: "check", refusal: { code: "home-unavailable" } });
+    expect(f.stops).toHaveLength(stops);
+    expect(f.owners.get(OLD)?.map(owner => owner.machine)).toEqual([BOX]);
+  }
+  sync.mockRestore();
+  process.env.HOME = join(f.f.root, HUB); process.env.PI_CODING_AGENT_DIR = f.f.root;
+  const returned = await f.hub.services.relocate({ sessionId: OLD, destinationMachine: HUB });
+  expect(returned, JSON.stringify(returned)).toMatchObject({ ok: true, value: { home: { machineId: HUB, state: "running" } } });
+}, 90_000);
+
 it("admits Stop for a moved agent from a folder created after upgrade", async () => {
   const f = await convertedFixture({ liveHub: true }), fresh = f.freshFolder();
   const moved = await f.hub.services.relocate({ sessionId: fresh.id, destinationMachine: BOX });

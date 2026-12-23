@@ -51,7 +51,7 @@ A command's full output, a fetched page, or a large file does not need to sit in
 | `digest.ts` | The `SessionDigest` function type, and `defaultDigest`. `defaultDigest` is a placeholder that returns no candidates and a truncated summary without calling a model. |
 | `import.ts` | `importSessions` is the pipeline behind the `import` action (see How it fits). |
 | `truncate.ts` | Byte-safe and character-safe string truncation, JSON truncation, and XML escaping, shared across the package. |
-| `renderers.ts` | `renderSearchResult` and `renderImportResult` turn `search` and `import` results into `@spider/ui` panels. |
+| `renderers.ts` | `renderImportResult` turns import results into an `@spider/ui` component. |
 
 ## Public surface
 
@@ -86,7 +86,7 @@ These are the main names exported from `index.ts`, which re-exports every module
 - `capBytes(str, maxBytes)` and `charSafePrefix(str, maxChars)` truncate strings. This package and the host's rendering code use them.
 
 **Rendering**
-- `renderSearchResult(rows)` and `renderImportResult(summary)` build the `@spider/ui` panels for the two actions that this package renders itself.
+- `renderImportResult(summary)` renders import results for the host.
 
 ## How it fits
 

@@ -1,10 +1,10 @@
-import type { FixtureStateCase } from "../__tests__/fixtures/redesign-contract.js";
-import type { DashboardPageMount, DashboardRouteV4 } from "../dashboard-v4-contract.js";
-import { startDashboard } from "./app.js";
-import { createDashboardClient } from "./client.js";
-import { defaultOverview } from "./navigation.js";
-import { element } from "./dom.js";
-export function fixtureClient(example: FixtureStateCase): import("./client.js").DashboardClient {
+import type { FixtureStateCase } from "../../../__tests__/fixtures/redesign-contract.js";
+import type { DashboardPageMount, DashboardRouteV4 } from "../../../dashboard-v4-contract.js";
+import { startDashboard } from "../../app.js";
+import { createDashboardClient } from "../../client.js";
+import { defaultOverview } from "../../navigation.js";
+import { element } from "../../dom.js";
+export function fixtureClient(example: FixtureStateCase): import("../../client.js").DashboardClient {
   return createDashboardClient(async input => {
     const url = new URL(String(input), "http://fixture.invalid"), reply = example.responses[url.pathname];
     if (!reply) throw new Error("Unexpected fixture API path");

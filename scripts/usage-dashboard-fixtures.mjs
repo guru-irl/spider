@@ -7,6 +7,7 @@ export function fixtureApiMiddleware() {
     configureServer(server) {
       server.middlewares.use(async (req, res, next) => {
         const path = req.url?.split("?")[0];
+        if (path === "/states.html") { req.url = req.url.replace(path, "/__tests__/gallery/states.html"); return next(); }
         if (!path?.startsWith("/api/")) return next();
         const routes = { "/api/status": "statusFixture", "/api/overview": "overviewFixture", "/api/sessions": "sessionsFixture", "/api/calibration": "calibrationFixture" };
         try {

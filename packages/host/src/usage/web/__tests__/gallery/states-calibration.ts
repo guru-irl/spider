@@ -1,7 +1,7 @@
-import type { CalibrationData, DashboardPageMount } from "../dashboard-v4-contract.js";
-import type { FixtureStateCase } from "../__tests__/fixtures/redesign-contract.js";
-import { mountCalibration } from "./calibration.js";
-import { element } from "./dom.js";
+import type { CalibrationData, DashboardPageMount } from "../../../dashboard-v4-contract.js";
+import type { FixtureStateCase } from "../../../__tests__/fixtures/redesign-contract.js";
+import { mountCalibration } from "../../calibration.js";
+import { element } from "../../dom.js";
 import { renderStateExamples } from "./state-examples.js";
 export const page = "calibration";
 export const pageMount: DashboardPageMount = mountCalibration;

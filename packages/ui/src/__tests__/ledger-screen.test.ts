@@ -22,6 +22,13 @@ describe("Ledger", () => {
     expect(ui.cutWords!("keep whole words", 11)).toBe("keep whole…");
   });
 
+  it("always shows how to close a very narrow pane", () => {
+    const work = { ...first, next: "Check every link on the page. ".repeat(30) };
+    const output = ledgerScreen({ ...active, hasPrevious: true, rows: [work, second], selected: { ...firstDetail, work } }).render(24, 32, theme).lines;
+    expect(output.length).toBeLessThanOrEqual(32);
+    for (const hint of ["PgDn more", "Esc close"]) expect(output.join("\n").replace(/ +/g, " ")).toContain(hint);
+  });
+
   it("retains the selected detail after a fresh page and uses its new counts", () => {
     const view = ledgerScreen(active);
     expect(view.selectedId).toBe("alpha");

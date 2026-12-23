@@ -1,23 +1,5 @@
-// packages/context/src/renderers.ts
-// TUI Component renderers for the `search` and `import` spider actions. These mirror
-// @spider/memory's renderers.ts: they take a handler's structured `details` and return
-// an @spider/ui Component (Panel). The host renderResult dispatcher wraps them to add
-// pi's required invalidate(). REAL ANSI is emitted by @spider/ui.
-import { CARD_TEXT_COLUMN, Panel, cardDetailIndent, cardMarker, fitResultLines, type Component, type IconStyle } from "@spider/ui";
-import type { SearchResultRow } from "./search";
+import { CARD_TEXT_COLUMN, cardDetailIndent, fitResultLines, type Component } from "@spider/ui";
 import type { ImportSummary } from "./import";
-
-/** Panel of unified-search hits: one row per hit as `[kind] title — snippet`. */
-export function renderSearchResult(rows: SearchResultRow[], iconStyle?: IconStyle): Component {
-  const list = Array.isArray(rows) ? rows : [];
-  const body = list.length
-    ? list.map((r, i) => {
-        const title = r.title ? `${r.title} — ` : "";
-        return `${cardMarker(`${i + 1}.`)}[${r.kind}] ${title}${r.snippet ?? ""}`.trimEnd();
-      })
-    : [cardDetailIndent() + "(no results)"];
-  return Panel({ title: `search (${list.length})`, body, tool: "search", iconStyle });
-}
 
 /** Render the import counts and session outcomes under the tool title. */
 export function renderImportResult(s: ImportSummary, expanded = false): Component {

@@ -65,7 +65,8 @@ function makeSources(db: Db, version: number, scope: AccountScope, stream?: Stre
   const runs = !scoped ? runTable : `(SELECT * FROM ${runTable} WHERE id IN (SELECT run_id FROM ${calls}))`;
   const ownerRuns = !scoped ? runTable : `(${metadata}
     SELECT id,session_id,parent_run_id,role,agent FROM ${runTable} WHERE id IN ancestry)`;
-  const filter = (column: "account_login" | "login") => !scoped ? "1" : loginSql ? `lower(trim(${column}))=${loginSql}` : "0";
+  const filter = (column: "account_login" | "login") => !scoped ? "1" : scope.kind === "unknown"
+    ? `nullif(trim(${column}),'') IS NULL` : loginSql ? `lower(trim(${column}))=${loginSql}` : "0";
   const counters = `(SELECT rowid,ts,account_login,credits_used,entitlement,remaining,reset_date${projected ? ",source,account_id" : ""}
     FROM ${counterTable} WHERE ${filter("account_login")})`;
   const attempts = version >= 8 ? `(SELECT ${projected ? "" : "rowid,"}* FROM ${attemptTable} WHERE ${filter("login")})`

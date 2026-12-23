@@ -9,7 +9,7 @@ import { COUNTER_COLUMNS, counterSnapshot, type StoredCounter } from "./latest-v
 /** Worker-private. Neither the cache key nor the publication witness is a UI field. */
 export type TerminalBinding = { key: string; revision: string } & (
   | { kind: "unavailable" | "local"; latest?: undefined; budgetBound: false }
-  | { kind: "active" | "legacy"; latest: CounterSnapshot; budgetBound: boolean; hasAttempts: boolean }
+  | { kind: "active" | "legacy" | "unattributed"; latest: CounterSnapshot; budgetBound: boolean; hasAttempts: boolean }
 );
 
 /** Read in the caller's SQLite snapshot. Only the local poll stream can select
@@ -29,7 +29,7 @@ export function terminalBinding(db: Db, now: number): TerminalBinding {
   if (!row) return unavailable(!attempt && !peer);
   const series = seriesKey(row.accountLogin, row.resetDate);
   const period = series && seriesPeriod(series);
-  if (!series || !period || !Number.isSafeInteger(row.ts) || row.ts < period.start || now >= period.end ||
+  if (!Number.isSafeInteger(row.ts) || row.ts < 0 ||
       [row.creditsUsed, row.entitlement, row.remaining].some(value => value !== null && (!Number.isFinite(value) || value < 0)) ||
       db.prepare("SELECT 1 FROM main.counter_snapshots WHERE ts>? LIMIT 1").get(row.ts)) return unavailable(false);
   if (attempt && (attempt.state !== "ok" || attempt.ts !== row.ts || attempt.login !== row.accountLogin ||
@@ -37,6 +37,16 @@ export function terminalBinding(db: Db, now: number): TerminalBinding {
   const latest = counterSnapshot(row);
   const lease = db.prepare("SELECT next_due_at AS due FROM main.leases WHERE name='counter'").get() as { due: number | null } | undefined;
   if (!counterSnapshotIsFresh(latest, now, lease?.due ?? null)) return unavailable(false);
+  if (!series || !period) {
+    // A missing login was a valid counter before account attribution. Display it
+    // without assigning a payer, borrowing a budget, or bridging a series.
+    if (row.accountLogin?.trim()) return unavailable(false);
+    latest.accountLogin = undefined;
+    const key = JSON.stringify(["unattributed", row.resetDate]);
+    const revision = createHash("sha256").update(JSON.stringify([key, row])).digest("hex");
+    return { kind: "unattributed", latest, key, revision, budgetBound: false, hasAttempts: !!attempt };
+  }
+  if (row.ts < period.start || now >= period.end) return unavailable(false);
   latest.accountLogin = series.account;
   latest.resetDate = new Date(series.resetEnd).toISOString().slice(0, 10);
   // The configuration has no payer field. A second login (even one with an
@@ -71,7 +81,7 @@ export function createTerminalObserver(): { readonly epoch: number; observe(bind
 export function terminalHistory(db: Db, binding: TerminalBinding, now: number, start: number): readonly CounterSnapshot[] {
   if (!binding.latest) return [];
   if (binding.kind === "legacy") return readPaceHistoryFromDb(db, now);
-  if (!binding.hasAttempts) return [binding.latest];
+  if (binding.kind === "unattributed" || !binding.hasAttempts) return [binding.latest];
   const rows = db.prepare(`SELECT state,sampled_at AS ts,login AS accountLogin,reset_date AS resetDate,
     credits_used AS creditsUsed,entitlement,remaining FROM main.poll_attempts
     WHERE source_sequence IS NOT NULL ORDER BY source_sequence DESC`).iterate() as Iterable<StoredCounter & { state: string }>;

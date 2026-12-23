@@ -30,13 +30,13 @@ function latestScoped(db: Db, now: number, sources: DashboardSources): CounterSn
 }
 function latest(db: Db, now: number, sources?: DashboardSources): CounterSnapshot | undefined {
   if (!sources) return latestValidCounter(db, now);
-  if (sources.scope.kind === "unknown") return;
   const row = sources.scope.kind === "all" && !sources.projected ? latestValidCounter(db, now) : latestScoped(db, now, sources);
-  if (!row) return;
+  if (!row || sources.multipleAccounts) return;
   const period = billingPeriod(now, row);
-  if (row.ts < period.start || row.resetDate?.slice(0, 10) !== new Date(period.end).toISOString().slice(0, 10)) return;
-  if (!sources.counterKey(row.accountLogin ?? null, row.resetDate ?? null)) return;
-  if (!sources.multipleAccounts) return row;
+  if (row.ts < period.start) return;
+  if (!row.accountLogin?.trim()) return row;
+  if (row.resetDate?.slice(0, 10) !== new Date(period.end).toISOString().slice(0, 10)) return;
+  if (sources.counterKey(row.accountLogin, row.resetDate ?? null)) return row;
 }
 export function latestPaceCounter(ctx: DashboardQueryContext, now: number): CounterSnapshot | undefined {
   const sources = sourcesFor(ctx);
@@ -46,6 +46,8 @@ export function latestPaceCounter(ctx: DashboardQueryContext, now: number): Coun
 export function readPaceHistoryFromDb(db: Db, now: number, sources?: DashboardSources): readonly CounterSnapshot[] {
   const anchor = latest(db, now, sources), period = billingPeriod(now, anchor);
   if (sources && !anchor) return [];
+  // Anonymous readings do not establish that consecutive polls share a payer.
+  if (sources && anchor && !anchor.accountLogin?.trim()) return [anchor];
   if (sources?.projected) return anchor ? [anchor] : [];
   const start = sources ? period.start : Math.max(0, period.start - 7 * DAY_MS);
   const relation = sources?.counters ?? "counter_snapshots INDEXED BY counter_snapshots_ts";

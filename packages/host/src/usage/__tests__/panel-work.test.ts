@@ -120,11 +120,11 @@ it('drops the prior fit, allowance and budget on equal-time login and reset chan
   expect(panel()).toMatchObject({ monthCost: { credits: 10 }, pace: { used: 1300, budget: null, scale: null } });
 });
 
-it('does not use a stale, unidentified or out-of-order reading as the current login', async () => {
+it('shows an anonymous reading without binding a budget, but rejects stale or out-of-order readings', async () => {
   await boot();
   expect(panel(now + 3600000)).toMatchObject({ monthCost: { credits: 10 }, pace: { used: null, budget: null }, updatedAt: null });
   f.ledger.insertCounter({ ts: now, creditsUsed: 12, entitlement: 99, resetDate: '2026-11-01', raw: {} });
-  expect(panel()).toMatchObject({ pace: { used: null, allowance: null, budget: null } });
+  expect(panel()).toMatchObject({ pace: { used: 12, allowance: 99, budget: null, ratePerDay: null } });
   f.ledger.insertCounter({ ts: now - 1, creditsUsed: 1301, accountLogin: 'fixture-account', resetDate: '2026-11-01', raw: {} });
   expect(panel()).toMatchObject({ pace: { used: null, budget: null } });
 });

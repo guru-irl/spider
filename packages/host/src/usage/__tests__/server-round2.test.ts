@@ -1,4 +1,6 @@
 import { seedCalibrationEvidence } from "./fixtures/calibration-evidence.js";
+import { readLayer } from "../../control.js";
+import { readUsageConfig } from "../config.js";
 import { DASHBOARD_NOW } from "./fixtures/dashboard-ledger.js";
 import { createFixtureDashboard, cleanupFixtureDashboards } from "./fixtures/dashboard-assets.js";
 import { USAGE_LAUNCH_DEADLINE_MS } from "../server-lifecycle.js";
@@ -166,8 +168,8 @@ it("boot rejects old startup before consuming it or starting a participant", asy
   expect(starts).toBe(0); expect(await readFile(startup, "utf8")).toBe(JSON.stringify(record));
 });
 
-it("calibration reload follows pi's config reader for symlink large and unreadable files", async () => {
-  // Back-applied requires evidence days before the first fit in this billing period.
+it("calibration reload follows pi's config reader without enabling account fitting", async () => {
+  // Account fitting stays off even when the reloaded setting is auto.
   const { h, f } = await setup({ SPIDER_FIXTURE_DASHBOARD_NOW: String(DASHBOARD_NOW) });
   seedCalibrationEvidence(f.options.roots.ledgerFile, DASHBOARD_NOW);
   const config = join(f.root, "config.json"), target = join(f.root, "target.json");
@@ -176,9 +178,15 @@ it("calibration reload follows pi's config reader for symlink large and unreadab
   const boot = await h.reply(row.port, new URL(row.bootstrapUrl).pathname + new URL(row.bootstrapUrl).search);
   const headers = { Cookie: boot.headers["set-cookie"][0].split(";")[0] };
   const mode = async () => JSON.parse((await h.reply(row.port, "/api/calibration", headers)).body).data.correction;
+  const configured = () => readUsageConfig(readLayer(config).config, {}).value.calibration;
+  expect(configured()).toBe("off");
   expect(await mode()).toMatchObject({ status: "published-only", factor: null });
-  await writeFile(target, JSON.stringify({ "usage.calibration": "auto", padding: "x".repeat(70000) })); expect(await mode()).toMatchObject({ status: "back-applied", factor: 0.5 });
-  await rm(config); await fs.promises.mkdir(config); expect(await mode()).toMatchObject({ status: "back-applied", factor: 0.5 });
+  await writeFile(target, JSON.stringify({ "usage.calibration": "auto", padding: "x".repeat(70000) }));
+  expect(configured()).toBe("auto");
+  expect(await mode()).toMatchObject({ status: "published-only", factor: null });
+  await rm(config); await fs.promises.mkdir(config);
+  expect(configured()).toBe("auto");
+  expect(await mode()).toMatchObject({ status: "published-only", factor: null });
 });
 
 

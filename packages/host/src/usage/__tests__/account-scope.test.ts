@@ -8,6 +8,7 @@ import type { AccountOption } from "../dashboard-v4-contract.js";
 import { openDashboardReader } from "../dashboard-reader.js";
 import { USAGE_MIGRATIONS } from "../migrate.js";
 import { USAGE_LEASE_SCHEMA } from "../schema.js";
+import { terminalHistory } from "../terminal-binding.js";
 import { createDashboardFixture, dashboardBatch, dashboardCall, DASHBOARD_NOW } from "./fixtures/dashboard-ledger.js";
 
 const close: (() => void)[] = [];
@@ -99,6 +100,37 @@ it("never picks one account's balance or monthly budget to represent two account
   expect(current(a)).toEqual({ used: 2, remaining: 98, budget: undefined });
   expect(current(b)).toEqual({ used: 8, remaining: 92, budget: undefined });
   expect(current("unknown")).toEqual({ used: null, remaining: null, budget: undefined });
+});
+
+it("shows an anonymous reading without assigning it to an account", () => {
+  const f = createDashboardFixture(false); close.push(f.close);
+  f.ledger.insertCounter({ ts: DASHBOARD_NOW - 1000, creditsUsed: 7, entitlement: 120, raw: {} });
+  const reader = open(f.file);
+  const seat = accounts(reader).find(option => option.label === "Office")!.id;
+  const reading = (id?: string) => reader.snapshot(ctx => ({
+    counter: ctx.status().counter.creditsUsed,
+    pace: DASHBOARD_ROUTES.find(route => route.path === "/api/overview")!.handle(ctx, new URLSearchParams()),
+  }), id);
+  for (const id of [undefined, "unknown"]) {
+    expect(reading(id)).toMatchObject({ counter: 7, pace: { pace: { used: null, allowance: 120, budget: null } } });
+  }
+  f.db.exec("UPDATE counter_snapshots SET reset_date='2026-11-01'");
+  for (const id of [undefined, "unknown"]) {
+    expect(reading(id)).toMatchObject({ counter: 7, pace: { pace: { used: 7, allowance: 120, budget: null } } });
+  }
+  expect(reading(seat)).toMatchObject({ counter: null, pace: { pace: { used: null, budget: null } } });
+  const binding = f.ledger.terminalBinding(DASHBOARD_NOW);
+  expect(binding).toMatchObject({ kind: "unattributed", budgetBound: false, latest: { creditsUsed: 7 } });
+  expect(binding.latest?.accountLogin).toBeUndefined();
+  f.ledger.insertCounter({ ts: DASHBOARD_NOW - 500, creditsUsed: 8, accountLogin: "seat-a", resetDate: "2026-11-01", raw: {} });
+  f.ledger.insertCounter({ ts: DASHBOARD_NOW, creditsUsed: 9, raw: {} });
+  const switched = f.ledger.terminalBinding(DASHBOARD_NOW);
+  expect(switched).toMatchObject({ kind: "unattributed", budgetBound: false, latest: { creditsUsed: 9 } });
+  expect(switched.latest?.accountLogin).toBeUndefined();
+  expect(terminalHistory(f.db, switched, DASHBOARD_NOW, 0).map(row => row.creditsUsed)).toEqual([9]);
+  expect(reading()).toMatchObject({ counter: 9, pace: { pace: { budget: null } } });
+  expect(reading(seat).counter).toBe(8);
+  expect(reading("unknown").counter).toBe(9);
 });
 
 it("shows the configured budget only for the bound local account", () => {

@@ -48,7 +48,7 @@ export interface SyncPorts {
   };
   onPeerSync?(peer: Peer, results: readonly Outcome<ApplyReceipt>[]): void | Promise<void>;
   /** Hub-local work runs once per periodic or manual cycle, even if there are no peers. */
-  onHubCycle?(): Promise<void>;
+  onHubCycle?(active: () => boolean): Promise<void>;
   /** Return true after making progress when another conversation page is due. */
   onBackgroundFeed?(peer: Peer): Promise<boolean>;
 }
@@ -194,6 +194,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
   const feedWork = new Map<string, Promise<void>>();
   const feedSlots = { active: 0, capacity: 1 };
   let hubWork: Promise<void> | undefined;
+  let hubEpoch = 0;
   let cancelHubCycle: (() => void) | undefined;
   const requested = new Set<string>();
   const backgroundSlots = { active: 0, capacity: Math.min(2, config.limits.peerConcurrency) };
@@ -858,7 +859,9 @@ export function createSync(ports: SyncPorts): SyncAdapter {
   function queueHubCycle(): void {
     const work = ports.onHubCycle;
     if (!work || hubWork || !config.enabled || config.role !== "hub") return;
-    hubWork = Promise.resolve().then(work).catch(() => { /* Index work is not store sync. */ })
+    const epoch = hubEpoch;
+    hubWork = Promise.resolve().then(() => work(() => running && epoch === hubEpoch))
+      .catch(() => { /* Hub background work is not store sync. */ })
       .finally(() => { hubWork = undefined; });
   }
   function scheduleHubCycle(ms: number): void {
@@ -1118,6 +1121,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
     },
     stop() {
       running = false;
+      hubEpoch++;
       for (const queue of [timers, feedTimers]) { for (const cancel of queue.values()) cancel(); queue.clear(); }
       cancelHubCycle?.(); cancelHubCycle = undefined;
       requested.clear();

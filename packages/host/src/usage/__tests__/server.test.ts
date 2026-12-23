@@ -49,16 +49,19 @@ async function login(server: { port: number; secret: string }): Promise<string> 
 }
 
 describe("usage HTTP", () => {
-  test("reader calibration mode reaches Calibration correction status", async () => {
+  test("reader calibration mode reaches Calibration without enabling account fitting", async () => {
     let mode: "auto" | "off" = "off";
     const server = await start({}, () => mode);
     seedCalibrationEvidence(server.fixture.file, DASHBOARD_NOW);
+    const reader = server.options.reader!, original = reader.snapshot.bind(reader), seen: string[] = [];
+    vi.spyOn(reader, "snapshot").mockImplementation((read, account) => original(ctx => { seen.push(ctx.calibrationMode); return read(ctx); }, account));
     const cookie = await login(server);
     for (const selected of ["off", "auto"] as const) {
       mode = selected;
       const reply = await get(server.port, "/api/calibration", { Cookie: cookie });
       expect(reply.status).toBe(200);
-      expect(JSON.parse(reply.body).data).toMatchObject({ correction: selected === "off" ? { factor: null, status: "published-only" } : { factor: 0.5, status: "back-applied" } });
+      expect(seen.at(-1)).toBe(selected);
+      expect(JSON.parse(reply.body).data).toMatchObject({ correction: { factor: null, status: "published-only" } });
     }
   });
   test("transport query errors fail before snapshots and focused handlers validate their own grammar", async () => {

@@ -426,6 +426,7 @@ export async function bootUsageWorker(
     stopping = (async () => {
       try { await task; await stopCounter(); }
       finally {
+        witnesses.flush();
         const release = lease ?? dashboardLease; lease = dashboardLease = undefined;
         let released = true;
         try { release?.release(); } catch { released = false; /* parent cleanup or TTL */ }

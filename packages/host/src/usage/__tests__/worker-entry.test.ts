@@ -87,6 +87,22 @@ function ownerPasses(p: Port) {
   });
   return () => completed.length ? Promise.resolve(completed.shift()!) : new Promise<Snapshot>(resolve => waiting.push(resolve));
 }
+it("flushes a live witness buffered by a lock before stopping", async () => {
+  const c = { ...command(), sessionId: "fixture-session" }, p = port(), finished = ownerPasses(p);
+  await bootUsageWorker(p as unknown as MessagePort, c, { now: () => at,
+    discover: async () => ({ sources: [], runs: [], errors: [] }) });
+  await finished();
+  const db = openDb(c.roots.ledgerFile);
+  try {
+    db.exec("BEGIN IMMEDIATE");
+    p.emit("message", { type: "live-entry", entryId: "last-entry" });
+    expect(db.prepare("SELECT count(*) FROM live_witnesses").pluck().get()).toBe(0);
+    db.exec("ROLLBACK");
+    await stopPort(p);
+    expect(db.prepare("SELECT count(*) FROM live_witnesses").pluck().get()).toBe(1);
+  } finally { if (db.raw.inTransaction) db.exec("ROLLBACK"); db.close(); }
+});
+
 it("uses the normal minute cadence when usage sharing is off", async () => {
   vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
   const c = command(), p = port(), finished = ownerPasses(p);

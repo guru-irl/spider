@@ -454,23 +454,15 @@ it('a competing launch cannot release another launch reservation before handoff'
   await f.releaseChild();
 }, 5000);
 
-it('finishes after child adoption even when the spawn reply never arrives', async () => {
+it.each([
+  ['finishes after child adoption even when the spawn reply never arrives', 'pending'],
+  ['reconciles a lost spawn reply after the child adopts', 'lost'],
+] as const)('%s', async (_name, reply) => {
   const f = await exactFixture();
   f.ports.spawnPi = async request => {
     f.spawned.push(request);
     try { await f.adopt(request); } finally { f.wake(); }
-    await new Promise<void>(() => {});
-  };
-  await expect(launchExactSession(f.request, f.ports)).resolves.toMatchObject(firstChild);
-  expect(f.spawned).toHaveLength(1);
-  await f.releaseChild();
-}, 5000);
-
-it('reconciles a lost spawn reply after the child adopts', async () => {
-  const f = await exactFixture();
-  f.ports.spawnPi = async request => {
-    f.spawned.push(request);
-    try { await f.adopt(request); } finally { f.wake(); }
+    if (reply === 'pending') await new Promise<void>(() => {});
     throw new Error('lost reply');
   };
   await expect(launchExactSession(f.request, f.ports)).resolves.toMatchObject(firstChild);

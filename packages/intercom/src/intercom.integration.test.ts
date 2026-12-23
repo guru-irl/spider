@@ -557,26 +557,6 @@ async function waitForSessionModel(client: InstanceType<typeof IntercomClient>, 
   throw new Error(`Timed out waiting for ${name} model ${model}; saw ${JSON.stringify(sessions.map((session) => ({ name: session.name, model: session.model })))}`);
 }
 
-async function withConfirmSendEnabled<T>(fn: () => T | Promise<T>): Promise<T> {
-  const { getIntercomDirPath } = await import("./broker/paths.js");
-  const { getConfigPath } = await import("./config.js");
-  const { mkdirSync, writeFileSync, existsSync, rmSync: removeSync } = await import("node:fs");
-  const intercomDir = getIntercomDirPath();
-  mkdirSync(intercomDir, { recursive: true });
-  const configPath = getConfigPath(intercomDir);
-  const existed = existsSync(configPath);
-  writeFileSync(configPath, JSON.stringify({ confirmSend: true }), "utf-8");
-  try {
-    return await fn();
-  } finally {
-    if (existed) {
-      writeFileSync(configPath, JSON.stringify({ confirmSend: false }), "utf-8");
-    } else {
-      removeSync(configPath, { force: true });
-    }
-  }
-}
-
 async function withAskTimeoutMs<T>(timeoutMs: number, fn: () => T | Promise<T>): Promise<T> {
   const previous = process.env.PI_INTERCOM_ASK_TIMEOUT_MS;
   process.env.PI_INTERCOM_ASK_TIMEOUT_MS = String(timeoutMs);
@@ -3680,7 +3660,7 @@ test("an intentional unrelated public notification during a sole pending ask is 
 });
 
 test("confirmSend still gates an inferred reply; cancellation preserves the pending ask", { concurrency: false }, async () => {
-  await withConfirmSendEnabled(async () => {
+  await withIntercomConfig({ confirmSend: true }, async () => {
     const { planner, orchestrator, cleanup } = await setupClients();
     const { default: piIntercomExtension } = await import("./local.js");
     const confirmCalls: Array<[string, string]> = [];

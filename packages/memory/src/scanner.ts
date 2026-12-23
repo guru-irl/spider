@@ -157,6 +157,13 @@ const KNOWN_CREDENTIAL_KINDS = new Set([
 const MEMORY_ASSIGNMENT = /(?<![\w.-])(?<quote>["']?)(?<name>[A-Za-z_][\w.-]*)\k<quote>[\t ]*(?<separator>:[\t ]*[A-Za-z_$][\w.$<>\[\]|&?\t ]{0,127}=|[=:])[\t \r\n]*/g;
 const MEMORY_FLAG = /(?<![\w-])--(?<name>[\w-]+)(?:=|[\t ]+)[\t ]*/g;
 
+// The live rules, with the value left for literalCredentialValue to judge.
+const LIVE_ASSIGNMENTS = [
+  /(?:api[_-]?key|token|secret|password)\s*[=:]\s*(?=["'][A-Za-z0-9+/=_-]{20})/gi,
+  /\b(?:password|secret)\s*[=:]\s*(?=\S{6,256}\b)/gi,
+  /\btoken\s*[=:]\s*(?=\S{10,256}\b)/gi,
+];
+
 // Consume a whole value before deciding whether it is a reference. In
 // particular, do not stop at spaces inside placeholders or command references.
 function credentialValue(text: string, start: number): { value: string; end: number } {
@@ -197,6 +204,8 @@ function credentialValue(text: string, start: number): { value: string; end: num
 
 function literalCredentialValue(value: string): boolean {
   if ((value[0] === '"' || value[0] === "'") && value.at(-1) === value[0]) value = value.slice(1, -1);
+  // Notes put references in Markdown code and at the end of sentences.
+  value = value.replace(/(?<![`.*])[`.*]+$/, "");
   if (!value) return false;
   if (/^(?:\$[A-Za-z_]\w*|\$\{[A-Za-z_]\w*\}|process\.env\.[A-Za-z_]\w*|\[REDACTED:[a-z_]+\]|<[^<>\r\n]+>)$/.test(value)) return false;
   if (value.startsWith("$(") && value.endsWith(")")) {
@@ -325,6 +334,10 @@ export function memoryCredentialsThreat(fields: readonly (string | null | undefi
           if (/\breserve[\t ]+$/i.test(before) && /^[\t ]+enough room\b/i.test(field.slice(end))) continue;
         }
         return `Blocked: remove the ${credentialLabel(name)} credential from the memory field and try again.`;
+      }
+      for (const rule of LIVE_ASSIGNMENTS) for (const match of field.matchAll(rule)) {
+        const { value } = credentialValue(field, match.index + match[0].length);
+        if (!value || literalCredentialValue(value)) return `Blocked: remove the ${credentialLabel(match[0])} credential from the memory field and try again.`;
       }
       const flags = new RegExp(MEMORY_FLAG);
       for (let match = flags.exec(field); match; match = flags.exec(field)) {

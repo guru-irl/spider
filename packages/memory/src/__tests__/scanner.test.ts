@@ -25,6 +25,10 @@ describe("memory credential admission", () => {
     ["live standalone key shape", keyLikePattern, "openai"],
     ["key inside a placeholder", `${token}=<${keyLikeName}>`, "github"],
     ["key inside brackets in prose", `Use <${keyLikeName}> here`, "github"],
+    ["quoted value on a joined name", `access${token}="${literal.repeat(3)}"`, token],
+    ["single-dash flag", `-${password}=${literal}`, password],
+    ["value after a no-break space", `${password}:\u00a0${literal}`, password],
+    ["value starting with a comma", `${password}=,${literal}`, password],
     ["inheritance with a literal suffix", `${secret}s: inherit ${literal}`, secret],
     ["counting label followed by a literal", `Plan reserve ${token}s: ${literal} extra`, token],
     ["reference followed by a YAML scalar suffix", `${password}: ${"$NAME"} ${literal}`, password],
@@ -60,6 +64,8 @@ describe("memory credential admission", () => {
     ["store option", `--${password}-store=basic`],
     ["existing marker and command", `GH_${token.toUpperCase()}=${marker("env_secret_value")}(gh auth ${token} -u someone)`],
     ["publish variable", `npm publish --${token} ${"$NPM_TOKEN"}`],
+    ["command reference in Markdown code", `Run \`GH_${token.toUpperCase()}=${"$(gh auth " + token + " --user NAME)"}\` first`],
+    ["reference at the end of a sentence", `Set ${password}=${"$NAME"}.`],
     ["counting prose", "Compaction reserve " + token + "s: reserve enough room"],
   ])("accepts %s", (_label, content) => {
     expect(memoryFieldsThreat([content])).toBeNull();

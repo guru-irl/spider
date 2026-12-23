@@ -3,6 +3,7 @@ import { isDeepStrictEqual } from "node:util";
 import {
   previous,
   previousRow,
+  nextPreviousPosition,
   decideReportRequest,
   type ReportEvent,
   publishReport,
@@ -39,7 +40,14 @@ export interface ReportHost extends LocalHistory, Pick<ReporterRun, "skills" | "
   track(job: Promise<ReportOutcome>): void;
 }
 
+export type ReportProgress = (
+  | { kind: "idle" | "requested" | "writing" | "published" }
+  | { kind: "failed"; reason: string; at: number }
+) & { attempt?: AbortSignal };
+
 export interface ReportFlow {
+  progress(): ReportProgress;
+  subscribe(listener: () => void): () => void;
   /** Record alongside the source change in Db.transaction. False means ignored or replayed. */
   request(event: ReportEvent, direct?: ParentDraft): boolean;
   /** Recover committed notices only. Never start a reporter on activation. */
@@ -58,46 +66,66 @@ export function createReportFlow(grant: LedgerGrant, host: ReportHost): ReportFl
   const notices = reportNotices(db, owner, checkParent, host);
   let queued: { group: RequestId; direct?: ParentDraft } | undefined;
   let active: AbortController | undefined;
+  let progress: ReportProgress = { kind: "idle" };
+  const listeners = new Set<() => void>();
+  function update(controller: AbortController, next: ReportProgress) {
+    if (active !== controller || host.signal.aborted) return;
+    progress = { ...next, attempt: controller.signal };
+    // Notify outside commit callbacks and report processing. Views do not own the job.
+    queueMicrotask(() => {
+      for (const listener of listeners) {
+        try { listener(); } catch { /* A closed view cannot fail a report. */ }
+      }
+    });
+  }
 
   async function draft(request: RequestId, controller: AbortController, direct?: ParentDraft): Promise<ReportOutcome> {
     let snapshot: Snapshot | undefined;
+    let deadline = Infinity;
+    const fail = (reason: string): ReportOutcome => {
+      update(controller, { kind: "failed", reason, at: Date.now() });
+      return { status: "pending" };
+    };
     try {
       controller.signal.throwIfAborted();
       checkParent();
       if (db.raw.inTransaction) throw Error("Report requires committed state");
       const timeout = Math.min(host.timeoutMs, 120_000);
-      const deadline = performance.now() + timeout;
+      deadline = performance.now() + timeout;
       const signal = AbortSignal.any([host.signal, controller.signal, AbortSignal.timeout(timeout)]);
       const runId = randomUUID();
       const ports: SnapshotPorts = {
-        previous, previousRow, unresolved,
+        previous, previousRow, nextPreviousPosition, unresolved,
         isCurrentRun: (target, group, run) => active === controller && !signal.aborted && group === request &&
           run === runId && isDeepStrictEqual(target, owner) && checkParent() && performance.now() < deadline,
         isCurrentActivation: target => isDeepStrictEqual(target, owner) && checkParent(),
       };
+      update(controller, { kind: "writing" });
       if (direct) {
         snapshot = leaseSnapshot(db, owner, request, runId, ports);
         if (direct.revision !== snapshot.revision) throw Error("Stale parent draft");
         for (const part of direct.parts) submitDraft(snapshot, part);
       } else {
         const model = host.resolveModel();
-        if (!model) return { status: "pending" };
+        if (!model) return fail("No report model is available.");
         const writingInstructions = host.writingInstructions?.();
         const result = await runReporter({ db, owner, request, runId, ports, model, signal,
           skills: host.skills, maxTurns: host.maxTurns, writingInstructions,
           warnInstructionsOmitted: () => host.warnInstructionsOmitted?.() });
-        if (result.status === "incomplete") return { status: "pending" };
+        if (result.status === "incomplete") return fail(performance.now() >= deadline
+          ? "The report took too long." : "The model did not finish the report.");
         snapshot = result.snapshot;
       }
       // publishReport checks the original run and grant again inside its transaction.
       const publication = publishReport(db, owner, { snapshot, corrects: direct?.corrects });
+      update(controller, { kind: "published" });
       const delivery = await notices.deliverNotice(publication.publicationId).catch(() => "pending" as const);
       return { status: "published", publication, delivery };
     } catch {
       if (snapshot) {
         try { cancelSnapshot(snapshot); } catch { /* Frozen homes cannot clean up locally. */ }
       }
-      return { status: "pending" };
+      return fail(performance.now() >= deadline ? "The report took too long." : "The report could not be saved.");
     } finally {
       if (active === controller) active = undefined;
     }
@@ -127,6 +155,7 @@ export function createReportFlow(grant: LedgerGrant, host: ReportHost): ReportFl
         const controller = new AbortController();
         active = controller;
         prior?.abort();
+        update(controller, { kind: "requested" });
         host.track(Promise.resolve().then(() => {
           if (queued === batch) queued = undefined;
           return draft(group, controller, batch.direct);
@@ -136,5 +165,8 @@ export function createReportFlow(grant: LedgerGrant, host: ReportHost): ReportFl
     }, "immediate")();
   }
 
-  return { request, reconcile: notices.reconcile };
+  return { request, reconcile: notices.reconcile, progress: () => progress, subscribe(listener) {
+    listeners.add(listener);
+    return () => { listeners.delete(listener); };
+  } };
 }

@@ -4,12 +4,14 @@ import type { Db } from "@spider/db-core";
 import { emptyLedgerReply, fitReply, pageLimit, searchLedger } from "@spider/ledger";
 import type { SpiderArgs } from "../dispatch";
 import { toToolResult, type ToolResult } from "../result";
+import { processToolContent, scrubToolData, type SafetyConfig } from "../routing/safety";
 import type { LedgerGrant } from "./authority";
 
 export interface SearchHost {
   current?: () => LedgerGrant | undefined;
   sessionId: string;
   empty?: boolean;
+  safety: SafetyConfig;
   session(args: SpiderArgs, callerOnly: boolean, port?: LedgerSearchPort): ReturnType<typeof runSessionSearch>;
   repository(): SearchActionCtx;
 }
@@ -109,7 +111,10 @@ export async function executeLedgerSearch(args: SpiderArgs, host: SearchHost): P
       },
     });
     const { text, details: rows, cursor, incomplete, unverified, isError } = result;
-    const reply = toToolResult({ text, details: { rows, cursor, incomplete, unverified }, isError });
+    const safeText = processToolContent(text, host.safety).content;
+    const safeRows = scrubToolData(rows, host.safety.secretScrub).value;
+    if (!Array.isArray(safeRows)) return failure("Search results unavailable.");
+    const reply = toToolResult({ text: safeText, details: { rows: safeRows, cursor, incomplete, unverified }, isError });
     return Buffer.byteLength(JSON.stringify(reply)) <= 8192 ? reply : failure("Result too large. Narrow the request.");
   } catch {
     return failure("Ledger search unavailable.");

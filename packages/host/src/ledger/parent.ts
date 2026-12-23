@@ -41,6 +41,7 @@ export interface ParentLedger {
   readonly runs: LedgerRunRuntime;
   readonly project: ProjectInfo | undefined;
   readonly reportTable: boolean;
+  statusRefresh: ReportRuntime["refreshFor"];
   matches(ctx: unknown): boolean;
   empty(ctx: unknown): boolean;
   prepare(ctx: unknown, args: SpiderArgs, toolCallId: string): Promise<void>;
@@ -244,6 +245,7 @@ export function createParentLedger(
     },
     get project() { return active?.project; },
     get reportTable() { return active?.preferences?.read().table ?? false; },
+    statusRefresh(grant) { return active?.reports?.refreshFor(grant); },
     pause() { paused = true; return retire(); },
     resume(reason) { if (reason !== undefined) startReason = reason; paused = false; return refresh(); },
     dispose() { disposed = true; const pending = retire(); runs.dispose(); return pending; },

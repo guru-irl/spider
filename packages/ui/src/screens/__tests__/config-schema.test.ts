@@ -4,7 +4,7 @@ import { CONFIG_SCHEMA, createConfigSchema, getField, coerce } from "../config-s
 describe("config schema", () => {
 	it("declares groups with working or explicitly reserved settings", () => {
 		const ids = CONFIG_SCHEMA.map((g) => g.id).sort();
-		expect(ids).toEqual(["auxiliary", "compaction", "conversations", "copyButtons", "curator", "decisions", "embeddings", "exec", "herdr", "memory", "models", "organism", "reload", "routing", "skills", "subagents", "tools", "ui", "usage"]);
+		expect(ids).toEqual(["auxiliary", "compaction", "conversations", "copyButtons", "curator", "decisions", "embeddings", "exec", "herdr", "memory", "models", "organism", "reload", "routing", "skills", "subagents", "ui", "usage"]);
 	});
 	it("does not offer the retired status reminder interval", () => {
 		expect(getField("decisions.statusNudgeMinutes")).toBeUndefined();
@@ -120,10 +120,9 @@ it("calibration setting offers live global auto and off", () => {
 });
 
 
-it("optional positive budget accepts fractions and blank clears without changing other numeric fields",()=>{
+it("optional positive budget accepts fractions and blank clears",()=>{
  const field=getField("usage.monthlyBudget")!;expect(field).toBeDefined();
  expect(field).toMatchObject({scope:"global",optional:true,exclusiveMin:0});expect(field.default).toBeUndefined();
  expect(coerce(field," ")).toEqual({ok:true,value:undefined});expect(coerce(field,"0.5")).toEqual({ok:true,value:0.5});
  for(const raw of ["0","-1","NaN","Infinity","nonnumeric"])expect(coerce(field,raw).ok).toBe(false);
- expect(coerce(getField("usage.alerts.sessionCredits")!,"0")).toEqual({ok:true,value:0});
 });

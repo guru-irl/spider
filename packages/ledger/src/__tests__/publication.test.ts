@@ -112,6 +112,7 @@ it("requires every pause, forbids hiding changes in a count and tracks unchanged
   const first = draft(db);
   section(first, paused);
   publishReport(db, owner, { snapshot: first });
+  expect(JSON.parse(previousRow(db, owner, 1, 0, 0)!.text).pausedCount).toBe(1);
   const second = draft(db, "later");
   submitDraft(second, counted);
   publishReport(db, owner, { snapshot: second });
@@ -125,19 +126,66 @@ it("requires every pause, forbids hiding changes in a count and tracks unchanged
   pending(db, changed);
 });
 
-it("requires ended work even after a reopen and return to the same state", () => {
+it("reads the total paused count from old and new report sections", () => {
+  const { db } = fixture();
+  commitChange(db, owner, add);
+  for (const [version, storedCount] of [[1, 9], [2, 12]] as const) {
+    const id = `report-${version}`;
+    db.prepare(`INSERT INTO ledger_publications(publication_id,project,session_id,version,group_id,covered_revision,
+      published_at,headline,unresolved,paused_count) VALUES (?,?,?,?,?,1,'2026-01-01T00:00:00Z','Status',0,?)`)
+      .run(id, owner.project, owner.sessionId, version, `group-${version}`, storedCount);
+    const insert = db.prepare("INSERT INTO ledger_report_sections(publication_id,position,section_id,payload) VALUES (?,?,?,?)");
+    insert.run(id, 0, "overview", JSON.stringify({ kind: "overview", text: "Status" }));
+    for (let i = 0; i < 12; i++) insert.run(id, i + 1, `pause-${i}`,
+      JSON.stringify({ kind: i < 3 ? "section" : "paused", state: "paused", goal: `Pause ${i}` }));
+    insert.run(id, 13, "active", JSON.stringify({ kind: "section", state: "next", goal: "Active" }));
+  }
+  for (const version of [1, 2]) expect(fitReply(readReport(db, reader, version)).details.rows[0].info?.pausedCount).toBe(12);
+  const history = fitReply(readReportHistory(db, reader)).details.rows;
+  expect(history.map(row => row.info?.pausedCount)).toEqual([12, 12]);
+});
+
+it("refuses an abandoned section even with every live item covered", () => {
+  const { db } = fixture();
+  const ended = change(db, commitChange(db, owner, add), { op: "abandon", reason: "Cancelled" });
+  const live = commitChange(db, owner, { ...add, operationId: "other-work" });
+  const snapshot = draft(db);
+  section(snapshot, live);
+  section(snapshot, ended);
+  expect(() => publishReport(db, owner, { snapshot })).toThrow(/coverage/);
+  pending(db, snapshot);
+  expect(previous(db, owner)).toBeNull();
+});
+
+it("refuses an eleventh delivery even when all required deliveries are covered", () => {
+  const { db } = fixture();
+  const delivered = db.transaction(() => Array.from({ length: 11 }, (_, i) => {
+    const work = commitChange(db, owner, { ...add, operationId: `open-${i}` });
+    const active = change(db, work, { op: "record", checkpoint: "Verified" });
+    return change(db, active, { op: "deliver", outcome: "Installed", verification: link });
+  }))();
+  const extra = draft(db);
+  for (const work of delivered) section(extra, work, "all");
+  expect(() => publishReport(db, owner, { snapshot: extra })).toThrow(/coverage/);
+  pending(db, extra);
+  const capped = draft(db);
+  for (const work of delivered.slice(1)) section(capped, work, "all");
+  publishReport(db, owner, { snapshot: capped });
+  expect(JSON.parse(previousRow(db, owner, 1, 0, 0)!.text).text).toBe("Waiting\n1 item was finished.");
+});
+
+it("counts a new closure after reopening but omits closures before the last report", () => {
   const { db } = fixture();
   const abandon = { op: "abandon", reason: "Cancelled" } as const;
   const ended = change(db, commitChange(db, owner, add), abandon);
-  const first = draft(db);
-  section(first, ended);
-  publishReport(db, owner, { snapshot: first });
+  publishReport(db, owner, { snapshot: draft(db) });
+  expect(JSON.parse(previousRow(db, owner, 1, 0, 0)!.text).text).toBe("Waiting\n1 item was closed.");
   publishReport(db, owner, { snapshot: draft(db, "unchanged") });
+  expect(JSON.parse(previousRow(db, owner, 2, 0, 0)!.text).text).toBe("Waiting");
   const again = change(db, ended, { op: "reopen", reason: "Retry", next: "Inspect" });
   change(db, again, abandon);
-  const omitted = draft(db, "again");
-  expect(() => publishReport(db, owner, { snapshot: omitted })).toThrow();
-  pending(db, omitted);
+  publishReport(db, owner, { snapshot: draft(db, "again") });
+  expect(JSON.parse(previousRow(db, owner, 3, 0, 0)!.text).text).toBe("Waiting\n1 item was closed.");
 });
 
 it("rejects missing, duplicate and stale references and preserves the original searchable destination", () => {

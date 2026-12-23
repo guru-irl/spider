@@ -14,15 +14,17 @@ it("shows the supported v0 supervisor option in help", async () => {
   expect(out).toContain("--v0");
 }, 5000);
 
+it("does not expose the retired supervisor startup", () => {
+  expect(Object.hasOwn(supervisor, "startProductionSupervisor")).toBe(false);
+}, 5000);
+
 it("rejects the old no-flag supervisor without starting it", async () => {
   const base = resolve(".spider/scratch/roam-supervisor-doctor");
   await mkdir(base, { recursive: true, mode: 0o700 });
   const root = await mkdtemp(join(base, "case-")); roots.push(root);
   vi.stubEnv("SPIDER_GLOBAL_ROOT", root);
-  const legacy = vi.spyOn(supervisor, "startProductionSupervisor").mockRejectedValue(new Error("old-supervisor-started"));
   let out = "", err = "";
   expect(await main([], { out: text => { out += text; }, err: text => { err += text; } })).toBe(2);
-  expect(legacy).not.toHaveBeenCalled();
   expect(err).toContain("Invalid arguments");
   expect(out).toBe("");
 }, 5000);

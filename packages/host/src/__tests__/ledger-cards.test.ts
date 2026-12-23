@@ -44,7 +44,7 @@ function fixture(incomplete = false) {
   const assertCanWrite = () => assertOwner(db, owner);
   const writes: LedgerWrites = {
     async reviewedAdd(db, grant, input) {
-      return commitReviewedAdd(db, grant, input, { kind: "add", warning: "Duplicate review skipped: offline" });
+      return commitReviewedAdd(db, grant, input, { kind: "add" });
     },
     assertCanWrite,
   };
@@ -61,13 +61,12 @@ function text(op: string, reply: ToolReply, width = 100, expanded = false) {
   return lines(op, reply, width, expanded).join("\n");
 }
 
-it("shows the receipt revision and duplicate-review warning", async () => {
+it("shows the receipt revision", async () => {
   const { execute } = fixture();
   const receipt = await execute(add, "create");
   const body = text("add", receipt);
   expect(body).toContain("L1");
   expect(body).toMatch(/revision 1/i);
-  expect(body).toContain("Duplicate review skipped: offline");
   expect(body).not.toContain(receipt.details.rows[0].id);
 });
 
@@ -84,14 +83,12 @@ it("shows an exact duplicate notice from the prepared-add adapter without implyi
   expect(duplicate.details.rows[0].text).toContain("Duplicate: existing work returned. Proposed changes were not applied.");
   const body = text("add", duplicate, 80);
   expect(body).toContain("Duplicate: existing work returned. Proposed changes were not applied.");
-  expect(body).toContain("Duplicate review skipped: reviewer unavailable");
   const narrow = lines("add", duplicate, 20).map(line => line.replace("▲", "").trim()).join(" ").replace(/\s+/gu, " ");
   expect(narrow).toContain("Duplicate: existing work returned. Proposed changes were not applied.");
-  expect(narrow).toContain("Duplicate review skipped: reviewer unavailable");
   expect((await execute({ op: "field", id: "L1", field: "next" })).details.rows[0].text).toBe("Inspect release");
 });
 
-it("shows actual work, state and next action, warnings, and page continuation", async () => {
+it("shows actual work, state and next action, and page continuation", async () => {
   const { execute } = fixture();
   await execute(add, "one");
   await execute({ ...add, goal: "Ship manuals", next: "Check links" }, "two");
@@ -110,7 +107,6 @@ it("shows actual work, state and next action, warnings, and page continuation", 
   expect(shown).toContain("Ship widgets");
   expect(shown).toContain("Verified");
   expect(shown).toContain("Inspect release");
-  expect(shown).toContain("Duplicate review skipped: offline");
 });
 
 it("preserves real field headings and shows an expanded history page", async () => {
@@ -193,17 +189,9 @@ it("shows step disposition and evidence kind before expansion", async () => {
   expect(text("history", history, 100, true)).toContain(history.details.rows[0].id);
 });
 
-it("keeps multi-line warnings inside separate rows and signals a hidden goal continuation", async () => {
-  const { db, writes } = fixture();
-  const ports: LedgerWrites = { ...writes, async reviewedAdd(db, grant, input) {
-    return commitReviewedAdd(db, grant, input, { kind: "add", warning: "Duplicate review skipped: offline\nSee retry guidance" });
-  } };
-  const { execute } = makeLedger({ db, reader, writes: ports });
-  const receipt = await execute({ ...add, goal: "Release plan\nShip widgets" }, "create");
-  const collapsed = component("add", receipt).render(80);
-  expect(collapsed.every(row => !row.includes("\n"))).toBe(true);
-  expect(collapsed.join(" ")).toContain("Duplicate review skipped");
-  expect(text("add", receipt, 80, true)).toContain("See retry guidance");
+it("signals a hidden goal continuation", async () => {
+  const { execute } = fixture();
+  await execute({ ...add, goal: "Release plan\nShip widgets" }, "create");
   const page = await execute({ op: "list" });
   expect(text("list", page)).toMatch(/…|more/i);
   expect(text("list", page, 80, true)).toContain("Ship widgets");

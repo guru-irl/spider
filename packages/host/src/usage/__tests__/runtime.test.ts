@@ -189,7 +189,7 @@ it("child starts no worker ledger or poller", async () => {
 });
 it("retains independent response metadata progress for doctor and distinguishes unavailable billing sources", async () => {
   const f = fixture(); f.runtime.start(false); await vi.advanceTimersByTimeAsync(0);
-  const config = { calibration: "auto" as const, footer: true, counterPoll: false, alertsSessionCredits: 0, alertsRunCredits: 0 };
+  const config = { calibration: "auto" as const, footer: true, counterPoll: false };
   const progress = { sourcesCompleted: 2, sourcesTotal: 4, sourcesUnavailable: 1 };
   f.worker.emit("message", { ...snapshot, progress, responseMetadataBackfill: "running", responseMetadataProgress: progress });
   expect(f.runtime.snapshot()).toMatchObject({ responseMetadataBackfill: "running", responseMetadataProgress: progress });
@@ -290,7 +290,7 @@ it.each(["usage-ingest-lease-lost", "usage-ingest-lease-busy"])("%s becomes a he
   f.worker.emit("message", { type: "error", code });
   const state = f.runtime.snapshot();
   expect(state).toMatchObject({ backfill: "complete", errorCode: null, ingestRole: "follower" });
-  const report = usageDoctorLines(state, { calibration: "auto", footer: true, counterPoll: true, alertsSessionCredits: 0, alertsRunCredits: 0 });
+  const report = usageDoctorLines(state, { calibration: "auto", footer: true, counterPoll: true });
   expect(report.ok).toBe(true);
   expect(report.lines.join("\n")).toContain("ingest: follower (another ingest participant owns ingestion)");
 });
@@ -301,7 +301,7 @@ it("runtime snapshots retain bounded diagnostics without sharing mutable rows", 
   const state = f.runtime.snapshot();
   expect(state.sourceErrorDiagnostics?.rows).toHaveLength(20);
   expect(state.sourceErrorDiagnostics?.truncated).toBe(false);
-  expect(usageDoctorLines(state, { calibration: "auto", footer: true, counterPoll: false, alertsSessionCredits: 0, alertsRunCredits: 0 }).lines.join("\n")).toContain("code=EACCES count=1 source=source-0.jsonl");
+  expect(usageDoctorLines(state, { calibration: "auto", footer: true, counterPoll: false }).lines.join("\n")).toContain("code=EACCES count=1 source=source-0.jsonl");
   state.sourceErrorDiagnostics!.rows[0]!.sourceLabel = "changed";
   expect(f.runtime.snapshot().sourceErrorDiagnostics?.rows[0]?.sourceLabel).toBe("source-0.jsonl");
   f.worker.emit("message", { ...snapshot, sourceErrorDiagnostics: { rows: diagnostics.rows.slice(0, 1), truncated: true } });
@@ -314,7 +314,7 @@ it("an ingest exception fails backfill with its distinct code", async () => {
   const f = fixture(); f.runtime.start(false); await vi.advanceTimersByTimeAsync(0);
   f.worker.emit("message", snapshot); f.worker.emit("message", { type: "error", code: "usage-ingest-failed" });
   expect(f.runtime.snapshot()).toMatchObject({ backfill: "failed", errorCode: "usage-ingest-failed" });
-  expect(usageDoctorLines(f.runtime.snapshot(), { calibration: "auto", footer: true, counterPoll: true, alertsSessionCredits: 0, alertsRunCredits: 0 }).ok).toBe(false);
+  expect(usageDoctorLines(f.runtime.snapshot(), { calibration: "auto", footer: true, counterPoll: true }).ok).toBe(false);
 });
 
 it("calibration DTO preserves old snapshots and reloads", async () => {

@@ -1,12 +1,11 @@
 import { appendEvent, type Db } from "@spider/db-core";
-import { STRUCTURED_TOOL_NAMES } from "../structured-results";
 
 export const REMOTE_ACTIVITY_WARNING = "The remote change succeeded, but local activity accounting failed.";
 
 export const SPIDER_TOOL_NAME = "spider";
 
 export function isExempt(tool: string): boolean {
-  return tool === SPIDER_TOOL_NAME || STRUCTURED_TOOL_NAMES.has(tool);
+  return tool === SPIDER_TOOL_NAME;
 }
 
 interface CallCorrelation { toolCallId?: string; parentToolCallId?: string }

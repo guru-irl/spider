@@ -54,7 +54,8 @@ function renderRows(rows: SearchResultRow[]): SearchResult {
   return { text, details: rows };
 }
 
-const replyBytes = 8192;
+// The host adds safety warnings and may expand redacted text before returning the 8 KiB reply.
+const replyBytes = 7680;
 const failure = (text: string): SearchResult => ({ text, details: [], isError: true });
 
 interface ScopedSearch { port: LedgerSearchPort; request: LedgerSearchRequest }

@@ -5,6 +5,8 @@ import { expect, it } from 'vitest';
 import { createUiModules } from './strict-mod-api.mjs';
 import { HerdrLabelContract } from '../contracts.js';
 import * as data from '../../assets/mods/spider-panel/data.js';
+import { createFeedReader } from '../../assets/shared/feed.js';
+import emptyRunName from './fixtures/empty-run-name.json' with { type: 'json' };
 
 const entries = [
   { id: 'ext-notes-panel', name: 'Notes', icon: 'mods/notes-panel/notes.svg', badge: '~/notes.json' },
@@ -13,7 +15,7 @@ const entries = [
 const source = readFileSync(new URL('../../assets/mods/spider-rail/main.js', import.meta.url), 'utf8')
   .replace(/^import .*;$/gm, '').replace('export default class SpiderRail', 'class SpiderRail');
 
-function mount(overrides?: typeof entries, readTextFile: (path: string) => string | null | Promise<string | null> = () => null) {
+function mount(overrides?: typeof entries, readTextFile: (path: string) => string | null | Promise<string | null> = () => null, ports?: Record<string, unknown>) {
   const { 'gpui-kit': kit, 'gpui-base': base } = createUiModules();
   const body = { id: 'panel-body', active: 'reports', children: ['reports', 'spider', ...entries.map(({ id }: { id: string }) => id)].map((id: string) => ({ id })) };
   const panel = { id: 'panel', hidden: true, children: [body] };
@@ -30,7 +32,7 @@ function mount(overrides?: typeof entries, readTextFile: (path: string) => strin
   };
   const api = { ...kit, ...base, ...data, ...herdr, herdr,
     svg: (svgPath: string) => Object.assign(kit.svg(), { svgPath }), FEED_REFRESH_MS: 5000,
-    createFeedReader: () => ({ read: async () => ({ feeds: [], errors: [], liveOwners: new Set() }), close: async () => {} }),
+    createFeedReader: () => ({ read: async () => ({ feeds: [], errors: [], liveOwners: new Set() }), close: async () => {} }), ...ports,
   };
   const Rail = new Function('api', `const { ${Object.keys(api).join(', ')} } = api; ${source}; return SpiderRail;`)(api);
   const work: Promise<unknown>[] = [], timers: { ms: number; tick: () => void }[] = [];
@@ -49,6 +51,30 @@ it('keeps the existing rail when there are no registrations', () => {
   expect(view.render().items.map((item: any) => item.styles.id[0])).toEqual([
     'rail-reports', 'rail-sessions', 'rail-machines', 'rail-divider', 'rail-all', 'rail-decisions', 'rail-status',
   ]);
+});
+
+it('shows current decisions on the next rail refresh after a reader is replaced', async ({ onTestFinished }) => {
+  const terminal = emptyRunName.owner.terminal.address;
+  let decisions = 1, generation = 1;
+  const rail = mount(undefined, undefined, {
+    createFeedReader,
+    spaces: () => [{ id: 'work', active: true, tabs: [{ id: 'tab' }] }],
+    panes: () => [{ terminal, tab: 'tab' }], terminals: () => [{ address: terminal, state: 'live', labels: {} }],
+    exec: async () => ({ code: 0, stdout: JSON.stringify({ version: 1, port: 34567 + generation, pid: generation, token: 'a'.repeat(64) }), stderr: '' }),
+    fetch: async (url: string) => {
+      if (!url.includes(`:${34567 + generation}/`)) throw new Error('Reader stopped');
+      if (url.endsWith('/close')) return { ok: true, json: async () => ({}) };
+      const feed = { ...structuredClone(emptyRunName), updatedAt: Date.now(), needs: { openDecisions: decisions, waiting: true } };
+      const entry = { source: feed.sessionId, stamp: String(generation), updatedAt: feed.updatedAt, ownerLive: true };
+      return { ok: true, json: async () => ({ version: 1, entries: [entry], changes: [{ ...entry, feed }], errors: [] }) };
+    },
+  });
+  onTestFinished(() => rail.view.close());
+  await rail.drain();
+  expect(rail.count('decisions')).toBe('1');
+  generation++; decisions = 2;
+  rail.timers.find(timer => timer.ms === 5000)!.tick(); await rail.drain();
+  expect(rail.count('decisions')).toBe('2');
 });
 
 it('opens Reports from Sessions and hides it on a second press', async () => {

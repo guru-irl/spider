@@ -67,7 +67,7 @@ async function configureNativeFixture(suite: Suite, owned: NativeAppOwnership, b
       const env = await exec("/bin/sh", ["-c", "printf '%s\\\\n' \\\"$HOME\\\" \\\"$SPIDER_GLOBAL_ROOT\\\" \\\"$PI_CODING_AGENT_DIR\\\" \\\"$PATH\\\"; command -v hc; hc --version"]);
       const version = await hc(["--version"]);
       const value = { at: Date.now(), renders: this.spiderProbeRenders ?? 0, feedRoot: spiderProps().feedRoot, feedError: this.spiderFeedError ?? null,
-        loading: this.spiderLoading, watching: this.spiderWatching, feeds: (this.spiderFeeds ?? []).map(feed => ({ sessionId: feed.sessionId, name: feed.owner.name, core: feed.owner.terminal.coreId, placement: feed.placement })),
+        loading: Boolean(this.spiderFeedLoad), watching: Boolean(this.spiderWatch), feeds: (this.spiderFeeds ?? []).map(feed => ({ sessionId: feed.sessionId, name: feed.owner.name, core: feed.owner.terminal.coreId, placement: feed.placement })),
         sort: shared("agents.sort"), window: window(), hcVersion: version, env,
         groups: shared("agents.sort") === "machine" ? groupAgentsByMachine(filterTopLevelAgents(agents(), terminals(), spiderProps().labelContract), terminals(), spiderProps().labelContract, [...(spiderProps().machines ?? []), ...machines(), ...(this.spiderConnections?.machines ?? [])]).map(group => ({ id: group.id, label: group.label, machine: group.machine, members: group.members.map(agent => agent.address) })) : [],
         foldedMachines: [...(this.foldedMachines ?? [])], expandedConsoleGroups: [...(this.expandedConsoleGroups ?? [])],

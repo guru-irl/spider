@@ -55,7 +55,7 @@ export function createPaneServiceState(config, { exec, timer, request, index, re
       if (now - pendingAt <= stalePendingMs) return pending;
       pendingTimeout?.cancel(); pendingTimeout = null; pending = null;
     }
-    if (now < retryAt) return Promise.resolve();
+    if (now < retryAt && retryAt - now <= 60000) return Promise.resolve();
     retryAt = now + refreshMs;
     const id = ++pendingId;
     pendingAt = now;

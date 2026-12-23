@@ -66,7 +66,7 @@ for (const version of ['0.1.21'] as const) {
       }
     }
     const agents = await readFile(join(home, 'mods/spider-agents/main.js'), 'utf8');
-    expect(agents).toContain('spider-look:a-notification-arrival');
+    expect(agents).toContain('this.spiderNotificationSound ??= createNotificationSound(');
     expect(agents).toContain('spider-look:a-notification-import');
     const layout = JSON.parse(await readFile(join(home, 'layouts/Spider.json'), 'utf8'));
     expect(layout.terminal_menu).toBe('spider-menu');

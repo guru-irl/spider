@@ -5,7 +5,7 @@ import type { CompactionStatusState } from "../compaction/index.js";
 import { createHalfBox } from "./box.js";
 import type { InputBandHost } from "./index.js";
 
-type Details = { label?: string; percent?: number; trigger?: CompactionStatusState["current"] };
+type Details = { label?: string; fallbackLabel?: string; fallback?: () => boolean; percent?: number; trigger?: CompactionStatusState["current"] };
 const PATCH = Symbol.for("spider.status.moon");
 type Options = { theme: () => Theme; iconStyle: () => IconStyle; details?: () => Details };
 type Slot = { options?: Options; installed?: true; active?: { options: Options; decorate: (mode: Mode, indicator: Indicator, options: Options) => void } };
@@ -79,21 +79,21 @@ function decorateCompaction(indicator: Indicator, options: Options, slot: Slot):
   if (!match || !match[2].trim()) return;
   const details = options.details();
   const triggered = match[1] === "Compacting context..." ? details.trigger : undefined;
-  const label = triggered?.label ?? details.label;
   const percent = triggered?.percent ?? details.percent;
-  const parts = [label, typeof percent === "number" && Number.isFinite(percent) ? `${percent.toFixed(1)}% of context` : undefined,
-    triggered ? `threshold ${triggered.threshold}%` : match[1].startsWith("Context overflow") ? "context overflow" : undefined].filter(Boolean);
+  const description = () => [details.fallback?.() ? details.fallbackLabel : triggered?.label ?? details.label,
+    typeof percent === "number" && Number.isFinite(percent) ? `${percent.toFixed(1)}% of context` : undefined,
+    triggered ? `threshold ${triggered.threshold}%` : match[1].startsWith("Context overflow") ? "context overflow" : undefined].filter(Boolean).join(" · ");
   const hint = `${match[2]} to cancel`;
   const original = indicator.render;
   const spinner = indicator.getRenderedIndicator.bind(indicator);
-  const box = compactionCard(options.theme, spinner, hint, parts.join(" · "), "native");
+  const box = compactionCard(options.theme, spinner, hint, description, "native");
   indicator.render = width => {
     if (slot.active?.options !== options) return original.call(indicator, width);
     try { return box.render(width); } catch { return original.call(indicator, width); }
   };
 }
 
-function compactionCard(getTheme: () => Theme, spinner: () => string, hint: string, description: string, mode: "native" | "busy") {
+function compactionCard(getTheme: () => Theme, spinner: () => string, hint: string, description: string | (() => string), mode: "native" | "busy") {
   const box = createHalfBox(1, text => getTheme().bg("customMessageBg", text), glyph => getTheme().fg("dim", glyph));
   const content: Component = {
     invalidate() {},
@@ -108,7 +108,8 @@ function compactionCard(getTheme: () => Theme, spinner: () => string, hint: stri
       const heading = space < 2 ? title : title + " ".repeat(space) + theme.fg("dim", hint);
       const indent = " ".repeat(visibleWidth(mark) + 1);
       const detailWidth = width - visibleWidth(indent);
-      const detail = space < 2 ? `${hint}\n${description}` : description;
+      const text = typeof description === "function" ? description() : description;
+      const detail = space < 2 ? `${hint}\n${text}` : text;
       const rows = detail && detailWidth > 0
         ? wrapTextWithAnsi(theme.fg("dim", detail), detailWidth).map(row => indent + row) : [];
       return [heading, ...rows].map(row => truncateToWidth(row, width));
@@ -144,7 +145,7 @@ export function showBusyCompaction(
     ctx.ui.setWidget(key, tui => {
       let frame = 0;
       const box = compactionCard(() => ctx.ui.theme, () => ctx.ui.theme.fg("accent", frames[frame]),
-        `${trigger.percent.toFixed(1)}% of context`, `Crossed ${trigger.threshold}% · Work resumes automatically`, "busy");
+        `${trigger.percent.toFixed(1)}% of context`, `Crossed ${trigger.threshold}% · Work resumes automatically · ${trigger.label}`, "busy");
       timer = setInterval(() => {
         frame = (frame + 1) % frames.length;
         try { box.invalidate(); tui.requestRender(); } catch { close(); }

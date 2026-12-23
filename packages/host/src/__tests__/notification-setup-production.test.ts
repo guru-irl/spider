@@ -19,14 +19,14 @@ test('production setup wires arrival sounds and the toast, and doctor notices a 
   const layout = JSON.parse(await readFile(join(f.h.directories.app, 'layouts/Spider.json'), 'utf8'));
   expect(layout.toast).toBe('spider-toast');
   const agents = await readFile(join(f.h.directories.app, 'mods/spider-agents/main.js'), 'utf8');
-  expect(agents).toContain('spider-look:a-notification-arrival');
+  expect(agents).toContain('this.spiderNotificationSound ??= createNotificationSound(');
   const sound = await readFile(join(f.h.directories.app, 'mods/spider-agents/sound.js'), 'utf8');
   expect(sound).toContain('createNotificationSound');
   expect(sound).toContain('observeNotificationSounds');
   const result = await (await f.ports.doctorParts(f.request)).inspect('layout-theme', f.request);
   expect(result.failures).toEqual([]);
   const agentsPath = join(f.h.directories.app, 'mods/spider-agents/main.js');
-  await writeFile(agentsPath, agents.replace('spider-look:a-notification-arrival', 'spider-look:changed'));
+  await writeFile(agentsPath, agents.replace('this.spiderNotificationSound ??= createNotificationSound(', 'spider-look:changed'));
   const patchReport = await (await f.ports.doctorParts(f.request)).inspect('patch-version', f.request);
   expect(patchReport.failures).toContainEqual(expect.objectContaining({ code: 'patch-marker-mismatch', message: expect.stringContaining(agentsPath) }));
 }, 120000);

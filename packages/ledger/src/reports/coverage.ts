@@ -1,5 +1,3 @@
-import { Buffer } from "node:buffer";
-
 export type WorkstreamState = "next" | "ongoing" | "blocked" | "paused" | "delivered" | "abandoned";
 
 export interface ReportReference {
@@ -18,8 +16,6 @@ export interface CoverageWorkstream {
   id: string;
   state: WorkstreamState;
   revision: number;
-  /** At least one state transition since the previous publication, even if it reverted. */
-  stateChanged: boolean;
   /** Any change to this workstream since the previous publication. */
   changedSinceReport: boolean;
   nextAction: string | null;
@@ -32,7 +28,7 @@ export interface CoverageWorkstream {
 export interface CoverageSnapshot<T extends Iterable<CoverageWorkstream> = CoverageWorkstream[]> {
   /** Owner's current work revision at the time of this validation. */
   revision: number;
-  /** Synchronous iteration over bounded, owner-filtered storage pages. */
+  /** Synchronous iteration over only the workstreams required by the report scope. */
   workstreams: T;
   unresolvedReviewCount: number;
 }
@@ -127,8 +123,7 @@ export function validateCoverage(snapshot: CoverageSnapshot<Iterable<CoverageWor
     if (seen.has(fact.id)) issues.push({ code: "invalid-snapshot", id: fact.id });
     seen.add(fact.id);
     const active = fact.state === "next" || fact.state === "ongoing" || fact.state === "blocked";
-    if ((fact.stateChanged && !fact.changedSinceReport) ||
-        (active && !fact.nextAction?.trim()) || (fact.state === "blocked" && !fact.blocker?.trim()) ||
+    if ((active && !fact.nextAction?.trim()) || (fact.state === "blocked" && !fact.blocker?.trim()) ||
         (fact.state === "paused" && (!fact.pause?.reason.trim() || !fact.pause?.resumeCondition.trim()))) {
       issues.push({ code: "invalid-snapshot", id: fact.id });
     }
@@ -141,10 +136,10 @@ export function validateCoverage(snapshot: CoverageSnapshot<Iterable<CoverageWor
         issues.push({ code: "facts", id: fact.id });
       }
     }
-    if (countedPauses.has(fact.id) && (fact.state !== "paused" || fact.changedSinceReport || fact.stateChanged)) {
+    if (countedPauses.has(fact.id) && (fact.state !== "paused" || fact.changedSinceReport)) {
       issues.push({ code: "pause-count", id: fact.id });
     }
-    if ((active || fact.state === "paused" || fact.stateChanged) && !covered.has(fact.id)) {
+    if (!covered.has(fact.id)) {
       issues.push({ code: "missing", id: fact.id });
     }
   }
@@ -156,31 +151,4 @@ export function validateCoverage(snapshot: CoverageSnapshot<Iterable<CoverageWor
     issues.push({ code: "review-count" });
   }
   return issues.length ? { ok: false, issues } : { ok: true };
-}
-
-/** Default five results, cap at twenty. Apply this to the storage query itself. */
-export function reportPageLimit(requested = 5): number {
-  if (!Number.isSafeInteger(requested) || requested < 1) throw new RangeError("Invalid report page size");
-  return Math.min(requested, 20);
-}
-
-export interface ReportPage {
-  items: unknown[];
-  text: string;
-  details: unknown;
-  [field: string]: unknown;
-}
-
-/**
- * Check the complete JSON response, including text, details and continuations.
- * Callers must bound the query first and fragment oversized records; this check
- * does not page, truncate, or authorize a read. Include all response fields.
- */
-export function isReportPageWithinBudget(page: ReportPage, requestedLimit?: number): boolean {
-  if (page.items.length > reportPageLimit(requestedLimit)) return false;
-  try {
-    return Buffer.byteLength(JSON.stringify(page), "utf8") <= 8 * 1024;
-  } catch {
-    return false;
-  }
 }

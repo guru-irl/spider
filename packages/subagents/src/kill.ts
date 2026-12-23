@@ -117,8 +117,8 @@ export async function killRun(deps: KillDeps, sessionId: string, run: RunRow): P
   if (run.pid != null) {
     const checked = identity();
     if (!checked.matches) {
-      deps.store.cancel(run.id, `Run lost: ${checked.reason}`);
       const alive = aliveFn(run.pid);
+      if (!alive || checked.status === 'different') deps.store.cancel(run.id, `Run lost: ${checked.reason}`);
       return { runId: run.id, name, outcome: alive ? "unconfirmed" : "no-process", via: "none", lastActivity, error: checked.reason };
     }
   }
@@ -135,7 +135,7 @@ export async function killRun(deps: KillDeps, sessionId: string, run: RunRow): P
     if (deps.kill) await killFn(pid);
     else await killFn(pid, { canSignal: () => identity().matches });
   } catch (error) {
-    deps.store.cancel(run.id, `Run lost: termination failed: ${String(error)}`);
+    if (!aliveFn(pid)) deps.store.cancel(run.id, `Run lost: termination failed: ${String(error)}`);
     return { runId: run.id, name, outcome: "failed", via: "pid", lastActivity, error: String(error) };
   }
   deps.store.cancel(run.id, "killed by spider kill from this session");

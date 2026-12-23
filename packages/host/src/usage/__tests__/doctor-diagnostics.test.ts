@@ -6,7 +6,7 @@ import { sourceErrorLabel } from "../source-error-diagnostics.js";
 import { calibrationFallback } from "../calibration.js";
 import { createDashboardFixture, dashboardBatch, dashboardCall, DASHBOARD_NOW } from "./fixtures/dashboard-ledger.js";
 
-const config = { calibration: "auto" as const, footer: true, counterPoll: false, alertsSessionCredits: 0, alertsRunCredits: 0 };
+const config = { calibration: "auto" as const, footer: true, counterPoll: false };
 let fixture: ReturnType<typeof createDashboardFixture> | undefined;
 afterEach(() => { fixture?.close(); fixture = undefined; });
 

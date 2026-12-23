@@ -189,7 +189,7 @@ for (const style of ["text", "nerd"] as const) {
       const page = { rows: [{ id: "work-one", text: "Check the manifest", info: { displayNumber: 1, state: "ongoing", revision: 1, next: "Read the logs" } }] } satisfies ToolReply["details"];
       const rows = spiderCard({ action: "ledger", op: "list", state: "active" }, page, style, 50);
       const title = rows.find(row => row.includes("ledger"))!;
-      expect(titleColumns(title, "ledger", "◆", "dim")).toEqual(grid);
+      expect(titleColumns(title, "ledger", style === "nerd" ? "\u{F082E}" : "◆", "dim")).toEqual(grid);
       expect(stripTerminalSequences(title)).toContain("ledger  list · active");
       expect([column(rows.find(row => row.includes("L1 · ongoing")), "L1"), column(rows.find(row => row.includes("Next:")), "Next:")]).toEqual([5, 5]);
       expect(rows.join("\n")).toContain("Check the manifest");

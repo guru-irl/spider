@@ -193,7 +193,7 @@ describe.sequential('published Herdr artifact', () => {
     const licence = readFileSync(join(packedRoot, 'package/licenses/herdr-apache-2.0.txt'));
     expect(createHash('sha256').update(licence).digest('hex')).toBe('c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4');
     expect(readFileSync(join(packedRoot, 'package/packages/herdr/assets/look/NOTICE'), 'utf8')).toContain('modified portions of Herdr');
-    expect(readFileSync(join(packedRoot, 'package/NOTICE.md'), 'utf8')).toContain('Herdr 0.1.12 by the Herdr authors');
+    expect(readFileSync(join(packedRoot, 'package/NOTICE.md'), 'utf8')).toContain('Herdr 0.1.21 by the Herdr authors');
   });
 
   it('checks the real packed tarball', () => {

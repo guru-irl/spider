@@ -60,10 +60,12 @@ it("v1 upgrades additively and twice is harmless", () => {
     const object = row as { name: string; sql: string };
     return object.name === "runs_meta" ? { ...object, sql: object.sql.replace(/, status TEXT\s+CHECK \(status IN \('queued','running','paused','done','failed','cancelled'\)\)/, "") } : object;
   };
+  // v10 rebuilds calls and widens two read indexes (checked key by key in compaction-price.test.ts).
+  const rebuilt = ["calls", "calls_period_read", "calls_provider_model_ts"];
   expect(afterDdl.filter(row => {
     const name = (row as { name: string }).name;
-    return name !== "calls" && ddl.some(old => (old as { name: string }).name === name);
-  }).map(stripStatus)).toEqual(ddl.filter(row => (row as { name: string }).name !== "calls"));
+    return !rebuilt.includes(name) && ddl.some(old => (old as { name: string }).name === name);
+  }).map(stripStatus)).toEqual(ddl.filter(row => !rebuilt.includes((row as { name: string }).name)));
   const callsSql = (afterDdl.find(row => (row as { name: string }).name === "calls") as { sql: string }).sql;
   const stripSelection = (sql: string) => sql.replace(/,\s*selection_(?:shadowed|undercount) INTEGER NOT NULL DEFAULT 0 CHECK \(selection_(?:shadowed|undercount) IN \(0,1\)\)/g, "");
   const stripReportedCost = (sql: string) => sql.replace('CREATE TABLE "calls"', "CREATE TABLE calls")

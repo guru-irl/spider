@@ -48,6 +48,15 @@ it.each([
 ])("sparse identity reset decrease or long-gap evidence falls back to pi %#",(...snapshots)=>{
  const pace=computePace({...base,snapshots});expect(pace.rateSource).toBe("pi");expect(pace.ratePerDay).toBe(2);expect(pace.projected).toBe(snapshots.at(-1)?.resetDate===undefined ? 44:104);
 });
+it("drops a window-leading false zero using the preceding same-period reading",()=>{
+ const window={start:ts("2026-10-23"),end:ts("2026-10-30")};
+ const prior=snap("2026-10-22T23:50:00Z",100);
+ const zero=snap("2026-10-23",0), recovered=snap("2026-10-23T00:10:00Z",101);
+ const last=snap("2026-10-30",171);
+ expect(counterRate([prior,zero,recovered,last],window)).toBeCloseTo(70/((last.ts-recovered.ts)/D),10);
+ expect(counterRate([{...prior,accountLogin:"other"},zero,recovered,last],window)).toBeCloseTo(171/7,10);
+ expect(counterRate([{...prior,resetDate:"2026-10-01"},zero,recovered,last],window)).toBeCloseTo(171/7,10);
+});
 it("invalid observations inside the chain are honest gaps",()=>{
  expect(counterRate([snap("2026-10-23",30),snap("2026-10-26",NaN),snap("2026-10-30",100)],{start:ts("2026-10-23"),end:base.now})).toBeNull();
 });

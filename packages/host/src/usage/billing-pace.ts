@@ -41,7 +41,8 @@ function canonical(snapshots:readonly CounterSnapshot[]):CounterSnapshot[] {
  * Account switches, invalid observations and long gaps break the chain. */
 export function counterRate(snapshots: readonly CounterSnapshot[], window: Period): number | null {
   if (!safeTimestamp(window.start) || !safeTimestamp(window.end) || window.end <= window.start) return null;
-  let rows = canonical(snapshots).filter(s => s.ts >= window.start && s.ts <= window.end);
+  const ordered = canonical(snapshots), prior = ordered.findLast(s => s.ts < window.start);
+  let rows = ordered.filter(s => s.ts >= window.start && s.ts <= window.end);
   if (rows.length < 2) return null;
   const latest = rows.at(-1)!, period = resetPeriod(latest);
   if (!valid(latest) || !latest.accountLogin || !period || latest.ts < period.start || latest.ts >= period.end) return null;
@@ -57,6 +58,9 @@ export function counterRate(snapshots: readonly CounterSnapshot[], window: Perio
     if (resetAt === null || resetAt < window.start || !firstNew || firstNew.ts < resetAt) return null;
     coverageStart = resetAt;
     rows = rows.slice(previousReset + 1);
+  }
+  if (prior && valid(prior) && prior.ts >= period.start && prior.accountLogin === latest.accountLogin && resetInstant(prior.resetDate) === reset) {
+    while (rows.length && valid(rows[0]!) && rows[0]!.creditsUsed < prior.creditsUsed) rows.shift();
   }
   const first = rows[0];
   if (!first || rows.length < 2 || first.ts > coverageStart + DAY_MS) return null;

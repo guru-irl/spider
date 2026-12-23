@@ -44,7 +44,7 @@ export function createPanelUsageReader(file: string, observer: ReturnType<typeof
         if (!reader) return null;
         const value = reader.snapshot(ctx => {
           const binding = terminalBinding(ctx.db, now);
-          const key = binding.kind === 'legacy' ? binding.revision : binding.key;
+          const key = binding.price.eligible ? binding.revision : binding.key;
           if (bindingKey !== undefined && bindingKey !== key) return undefined;
           bindingKey = key;
           return { result: query(ctx, binding) };
@@ -59,9 +59,8 @@ export function createPanelUsageReader(file: string, observer: ReturnType<typeof
     read(at, sessionId, budget, mode) {
       const value = snapshot(at, mode, (source, binding) => {
         const { terminalEpoch, budgetBound } = observer.observe(binding);
-        const ctx = binding.kind === 'legacy' ? source : { ...source, calibrationMode: 'off' as const };
+        const ctx = source;
         const period = billingPeriod(now, binding.latest);
-        const fallback = binding.kind === 'legacy' || binding.kind === 'local';
         if (!budgetBound) budget = undefined;
         if (identity?.sessionId !== sessionId) sessionMonth = new PanelCreditRange();
         if (identity?.revision !== ctx.revision || identity.sessionId !== sessionId) identity = { revision: ctx.revision, sessionId };
@@ -81,7 +80,7 @@ export function createPanelUsageReader(file: string, observer: ReturnType<typeof
         } });
         const credits = value.calls ? value.credits : 0;
         // Never search another login or reset for an allowance or rate.
-        const snapshots = terminalHistory(ctx.db, binding, now, period.start);
+        const { snapshots, fallback } = terminalHistory(ctx.db, binding, now, period.start);
         const counterPace = computePace({ now, snapshots, budget, correctedMonth: null, correctedWindow: null });
         // Counter-backed pace does not consume either corrected total. A missing
         // rate alone needs only the trailing window, not a second month pass.

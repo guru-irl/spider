@@ -5,9 +5,58 @@ import { OVERVIEW_V4_ROUTES } from "../query-overview-v4.js";
 import { CALIBRATION_V4_ROUTES } from "../query-calibration.js";
 import type { CalibrationData, OverviewDataV4 } from "../dashboard-v4-contract.js";
 import { createDashboardFixture, dashboardBatch, dashboardCall, DASHBOARD_DAY as D, DASHBOARD_MONTH as M } from "./fixtures/dashboard-ledger.js";
+import { correctionCases, seedCorrectionCase } from "./fixtures/single-account-cases.js";
 
 const closers: (() => void)[] = [];
 afterEach(() => { for (const close of closers.splice(0).reverse()) close(); });
+
+it.each(correctionCases)("keeps main's correction for $name", scenario => {
+  const f = createDashboardFixture(false); closers.push(f.close);
+  seedCorrectionCase(f, scenario);
+  const reader = openDashboardReader(f.file, { instanceId: "fixture", serverBuild: "fixture", now: () => scenario.now,
+    calibrationMode: () => "auto" })!;
+  closers.push(() => reader.close());
+  const overview = (account?: string) => reader.snapshot(ctx => OVERVIEW_V4_ROUTES[0]!.handle(ctx, new URLSearchParams("range=30d")) as OverviewDataV4, account);
+  const account = reader.snapshot(ctx => ctx.accountOptions!()[0]!.id);
+  expect.soft(overview().total.credits).toBe(scenario.thirty);
+  expect(overview(account).total.credits).toBe(scenario.thirty);
+});
+
+it("stops correcting either account when a second login appears", () => {
+  const f = createDashboardFixture(false); closers.push(f.close);
+  const scenario = correctionCases[0]!; seedCorrectionCase(f, scenario);
+  const reader = openDashboardReader(f.file, { instanceId: "fixture", serverBuild: "fixture", now: () => scenario.now,
+    calibrationMode: () => "auto" })!;
+  closers.push(() => reader.close());
+  const overview = (account?: string) => reader.snapshot(ctx => OVERVIEW_V4_ROUTES[0]!.handle(ctx, new URLSearchParams("range=30d")) as OverviewDataV4, account);
+  const first = reader.snapshot(ctx => ctx.accountOptions!()[0]!.id);
+  expect(overview().total.credits).toBe(600);
+  expect(overview(first).total.credits).toBe(600);
+  f.ledger.insertCounter({ ts: scenario.now, creditsUsed: 2, accountLogin: "synthetic-b", resetDate: "2026-11-01", raw: {} });
+  f.db.exec("UPDATE account_assignments SET account='synthetic-b' WHERE occurrence=(SELECT occurrence FROM call_occurrences WHERE call_id='two')");
+  const second = reader.snapshot(ctx => ctx.accountBalanceOptions!().find(row => row.label === "synthetic-b")!.id);
+  expect(overview().total.credits).toBe(1200);
+  expect(overview(first).total.credits).toBe(900);
+  expect(overview(second).total.credits).toBe(300);
+});
+
+it("counts normalized login spellings once, then disables correction for an active peer", () => {
+  const f = createDashboardFixture(false); closers.push(f.close);
+  const scenario = correctionCases[0]!; seedCorrectionCase(f, scenario);
+  const reader = openDashboardReader(f.file, { instanceId: "fixture", serverBuild: "fixture", now: () => scenario.now,
+    calibrationMode: () => "auto" })!;
+  closers.push(() => reader.close());
+  const overview = (account?: string) => reader.snapshot(ctx => OVERVIEW_V4_ROUTES[0]!.handle(ctx, new URLSearchParams("range=30d")) as OverviewDataV4, account);
+  const account = reader.snapshot(ctx => ctx.accountOptions!()[0]!.id);
+  // Keep the fit anchors intact while adding an equivalent historical login.
+  f.ledger.insertCounter({ ts: M - 5 * D, creditsUsed: 20, accountLogin: "  SYNTHETIC-A  ", resetDate: "2026-10-01", raw: {} });
+  expect(overview().total.credits).toBe(600);
+  expect(overview(account).total.credits).toBe(600);
+  f.db.exec(`INSERT INTO usage_import_peer(peer,source,generation,enrollment,request_id,request,stage,active,through,highest,last_success)
+    VALUES ('peer.invalid','foreign','first','enrolled','request','{}','next','image',1,1,1)`);
+  expect(overview().total.credits).toBe(1200);
+  expect(overview(account).total.credits).toBe(1200);
+});
 
 it("keeps the previous budget, warning and correction for a single local login with policy", () => {
   const f = createDashboardFixture(false); closers.push(f.close);

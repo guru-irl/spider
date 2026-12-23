@@ -127,7 +127,7 @@ it("shows an anonymous reading without assigning it to an account", () => {
   const switched = f.ledger.terminalBinding(DASHBOARD_NOW);
   expect(switched).toMatchObject({ kind: "unattributed", budgetBound: false, latest: { creditsUsed: 9 } });
   expect(switched.latest?.accountLogin).toBeUndefined();
-  expect(terminalHistory(f.db, switched, DASHBOARD_NOW, 0).map(row => row.creditsUsed)).toEqual([9]);
+  expect(terminalHistory(f.db, switched, DASHBOARD_NOW, 0).snapshots.map(row => row.creditsUsed)).toEqual([9]);
   expect(reading()).toMatchObject({ counter: 9, pace: { pace: { budget: 250 } } });
   expect(reading(seat).counter).toBe(8);
   expect(reading("unknown").counter).toBe(9);

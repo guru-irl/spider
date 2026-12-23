@@ -6,7 +6,7 @@ import type { DashboardQueryContext } from "../../dashboard-contract.js";
  * exercise the real payer lookup, including copies and unresolved charges. */
 export function withChargeFactor(ctx: DashboardQueryContext, factor: (endpoint: number) => number): DashboardQueryContext {
   const sources = sourcesFor(ctx);
-  return { ...ctx, sources: { ...sources, chargeKeys: ids => new Map(ids.map(id =>
+  return { ...ctx, legacyTerminal: false, sources: { ...sources, chargeKeys: ids => new Map(ids.map(id =>
     [id, { accountId: "fixture", resetKey: "2026-11-01" }])) },
     chargeFactor: (_key, _id, _ts, _aic, endpoint) => factor(endpoint) };
 }

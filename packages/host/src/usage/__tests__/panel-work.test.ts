@@ -16,6 +16,7 @@ import { acquireUsageLease, type Lease } from '../lease.js';
 import type { UsageWorkerCommand, UsageWorkerEvent } from '../protocol.js';
 import { createDashboardFixture, dashboardBatch, dashboardCall, DASHBOARD_DAY as DAY, DASHBOARD_MONTH as START, type DashboardFixture } from './fixtures/dashboard-ledger.js';
 import { assertCallPlans, callPassQueries, captureQueries, explainQueries } from './fixtures/dashboard-plan.js';
+import { correctionCases, seedCorrectionCase } from './fixtures/single-account-cases.js';
 
 // The message handler is exercised inline; only its thread-identity guard is replaced.
 vi.mock('node:worker_threads', async original => ({ ...await original<typeof import('node:worker_threads')>(), isMainThread: false }));
@@ -104,6 +105,23 @@ function panel(at = now, sessionId = 'human', budget = 5000) {
   if (response?.type !== 'panel-usage' || response.requestId !== requestId) throw new Error('missing panel response');
   return response.data;
 }
+it.each(correctionCases)('keeps main\'s panel correction for $name', scenario => {
+  seedCorrectionCase(f, scenario);
+  const reader = createPanelUsageReader(f.file);
+  try { expect(reader.read(scenario.now, 'parent-session', 5000, 'auto')?.monthCost.credits).toBe(scenario.month); }
+  finally { reader.close(); }
+});
+
+it('drops a cached panel correction when a second login appears', () => {
+  const scenario = correctionCases[0]!; seedCorrectionCase(f, scenario);
+  const reader = createPanelUsageReader(f.file);
+  try {
+    expect(reader.read(scenario.now, 'parent-session', 5000, 'auto')?.monthCost.credits).toBe(300);
+    f.ledger.insertCounter({ ts: scenario.now, creditsUsed: 2, accountLogin: 'synthetic-b', resetDate: '2026-11-01', raw: {} });
+    expect(reader.read(scenario.now, 'parent-session', 5000, 'auto')?.monthCost.credits).toBe(600);
+  } finally { reader.close(); }
+});
+
 it('drops the prior fit, allowance and budget on equal-time login and reset changes', async () => {
   await boot();
   expect(panel()).toMatchObject({ monthCost: { credits: 5 }, pace: { budget: 5000, used: 1300 } });
@@ -122,7 +140,7 @@ it('drops the prior fit, allowance and budget on equal-time login and reset chan
 
 it('shows an anonymous reading without binding a budget, but rejects stale or out-of-order readings', async () => {
   await boot();
-  expect(panel(now + 3600000)).toMatchObject({ monthCost: { credits: 10 }, pace: { used: null, budget: null }, updatedAt: null });
+  expect(panel(now + 3600000)).toMatchObject({ monthCost: { credits: 5 }, pace: { used: null, budget: null }, updatedAt: null });
   f.ledger.insertCounter({ ts: now, creditsUsed: 12, entitlement: 99, resetDate: '2026-11-01', raw: {} });
   expect(panel()).toMatchObject({ pace: { used: 12, allowance: 99, budget: null, ratePerDay: null } });
   f.ledger.insertCounter({ ts: now - 1, creditsUsed: 1301, accountLogin: 'fixture-account', resetDate: '2026-11-01', raw: {} });

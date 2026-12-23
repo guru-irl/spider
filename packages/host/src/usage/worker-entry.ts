@@ -167,9 +167,9 @@ export async function bootUsageWorker(
       latest: display ? { ts: display.ts, creditsUsed: display.creditsUsed, entitlement: display.entitlement,
         remaining: display.remaining, resetDate: display.resetDate, raw: {} } : null };
     const monthPeriod = billingPeriod(at, active);
-    const legacy = !!active && binding.kind === "legacy";
-    const fallback = legacy || binding.kind === "local";
-    const counterKey = active || fallback ? binding.revision : "unavailable";
+    const eligible = binding.price.eligible;
+    const fallback = !!active && binding.kind === "active" && eligible || binding.kind === "local";
+    const counterKey = eligible || active || fallback ? binding.revision : binding.key;
     const changed = counterKey !== monthCounterKey;
     if (changed) {
       monthDirty = true; monthCounterKey = counterKey;
@@ -187,7 +187,7 @@ export async function bootUsageWorker(
       const summary = snapshot.reconciliation;
       const comparison = compare(summary, active && binding.budgetBound && active.ts === summary.windowEnd
         && monthPeriod.start === summary.windowStart ? active.creditsUsed : null);
-      const calibration = !legacy || calibrationMode === "off" ? calibrationFallback(calibrationMode)
+      const calibration = !eligible || calibrationMode === "off" ? calibrationFallback(calibrationMode)
         : snapshot.calibration?.status === "off" ? calibrationFallback() : snapshot.calibration ?? calibrationFallback();
       const ingestRole = command.dashboardMode && ledger.leases.inspect("ingest", at, command.owner).role !== "follower"
         ? "standby" : "follower";
@@ -205,7 +205,7 @@ export async function bootUsageWorker(
     if (fallback && (monthDirty || !sameMonth)) {
       try {
         monthReader ??= openDashboardReader(command.roots.ledgerFile, { instanceId: "usage-footer", serverBuild: "worker", now,
-          calibrationMode: () => legacy ? calibrationMode : "off" });
+          calibrationMode: () => calibrationMode });
         monthUsed = monthReader?.snapshot(ctx => readCorrectedTotal(ctx, { start: monthPeriod.start, end: at })) ?? null;
       } catch { monthUsed = null; /* Footer data must never fail ingestion. */ }
       monthDirty = false;
@@ -215,7 +215,7 @@ export async function bootUsageWorker(
       metadataBackfill, metadataProgress: { ...metadataProgress }, monthUsed, monthPeriod,
       collector: { kind: command.dashboardMode ? "dashboard" : "pi", sessionId: command.dashboardMode ? null : command.sessionId ?? null, owner: command.owner },
       sourceErrorDiagnostics: ledger.getSourceErrorDiagnostics(20),
-      calibration: legacy ? ledger.getCalibration(calibrationMode, binding.revision) : calibrationFallback(calibrationMode),
+      calibration: eligible ? ledger.getCalibration(calibrationMode, binding.revision) : calibrationFallback(calibrationMode),
       ingestRole: "owner", health, counter: counterState, backfill, reconciliation: comparison, progress: { ...progress },
     };
     // The shared row carries ingest progress, never a reusable endpoint body.

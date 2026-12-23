@@ -120,20 +120,19 @@ export function openDashboardReader(file: string, options: ReaderOptions): Dashb
             const peers = policy?.agents ?? [];
             const image = peers.length && schemaVersion >= 10 ? usageProjectionState(db, peers, now - 120000, now) : undefined;
             const currentRevision = image ? `${localRevision}:${image.revision}` : localRevision;
+            const binding = terminalBinding(db, now);
             const resolved = resolveAccount(db, schemaVersion, currentRevision, account, policy?.aliases ?? options.accountAliases, image?.ready,
-              () => terminalBinding(db, now).latest?.accountLogin);
-            // An empty policy does not turn a single local history into a mixed view.
-            const single = peers.length === 0 && resolved.scope.kind === "all" && !db.prepare(`SELECT DISTINCT lower(trim(account_login))
-              FROM counter_snapshots WHERE nullif(trim(account_login),'') IS NOT NULL LIMIT 1 OFFSET 1`).get();
-            const binding = resolved.scope.kind === "account" && peers.length === 0 ? terminalBinding(db, now) : undefined;
-            const selectedLegacy = calibrationMode === "auto" && binding?.kind === "legacy" &&
-              !!resolved.sources.accountKey(binding.latest.accountLogin ?? null);
+              () => binding.latest?.accountLogin);
+            // Preserve balance and budget selection independently of price eligibility.
+            const single = peers.length === 0 && resolved.scope.kind === "all" && binding.price.single;
+            const eligible = peers.length === 0 && binding.price.eligible && schemaVersion >= 8 && calibrationMode === "auto";
+            const selectedCorrection = eligible && resolved.scope.kind === "account" &&
+              !!resolved.sources.accountKey(binding.price.login ?? null);
             const until = peers.length ? image?.coveredUntil ?? null : undefined;
             const ctx: DashboardQueryContext = { db, instanceId, ...resolved, now: () => now, rates, collectionThrough: until,
               accountBalancesComplete: () => resolved.accountBalancesComplete() && (!peers.length || !!image?.ready && image.complete),
-              singleLocal: single, calibration: single || selectedLegacy ? calibration : publishedOnly, calibrationMode,
+              singleLocal: single, calibration: single && binding.price.eligible || selectedCorrection ? calibration : publishedOnly, calibrationMode,
               monthlyBudget: single ? options.monthlyBudget : resolved.scope.kind === "account" && options.monthlyBudget ? () => {
-                const binding = terminalBinding(db, now);
                 if (!budgetOwner.observe(binding).budgetBound || !binding.latest) return;
                 const { accountLogin, resetDate } = binding.latest;
                 if (!resolved.sources.counterKey(accountLogin ?? null, resetDate ?? null)) return;
@@ -150,10 +149,9 @@ export function openDashboardReader(file: string, options: ReaderOptions): Dashb
                 }
                 return status;
               } };
-            if (single) return read({ ...ctx,
-              legacyTerminal: schemaVersion >= 8 && calibrationMode === "auto" && terminalBinding(db, now).kind === "legacy" });
+            if (single) return read({ ...ctx, legacyTerminal: eligible });
             // Per-account fitting is deferred; counter history still supplies pace.
-            return read(Object.freeze({ ...ctx, legacyTerminal: !!selectedLegacy,
+            return read(Object.freeze({ ...ctx, legacyTerminal: selectedCorrection,
               accountIntervals: () => [], counterOnlyPace: true }));
           }).deferred();
         });

@@ -783,6 +783,25 @@ it("keeps the footer correction across billing periods and after a poll", async 
   } finally { store.close(); }
 });
 
+it("keeps footer calibration after the only account's reading becomes stale", async () => {
+  const c = command(), p = port(), store = openUsageLedger(c.roots.ledgerFile);
+  let clock = at;
+  try {
+    store.apply(dashboardBatch([dashboardCall("corrected", { ts: at - 1000, price: { status: "priced", aic: 1000,
+      components: { input: 1000, output: 0, cacheRead: 0, cacheWrite: 0 }, rateVersion: "fixture", tier: "base", confidence: "estimated" } })]));
+    store.insertCounter({ ...seat, ts: at - 3 * 86400000, creditsUsed: 0, raw: {} });
+    store.insertCounter({ ...seat, ts: at, creditsUsed: 500, raw: {} });
+    await bootUsageWorker(p as unknown as MessagePort, c, { now: () => clock, discover: async () => ({ sources: [], runs: [], errors: [] }) });
+    const first = await snapshotWhen(p, value => value.responseMetadataBackfill === "complete");
+    expect(first.calibration?.factor).toBe(0.5);
+    clock += 3 * 60 * 60 * 1000;
+    p.emit("message", { type: "refresh" });
+    const stale = await snapshotWhen(p, value => value !== first);
+    expect(stale.calibration?.factor).toBe(0.5);
+    expect(stale.counter.latest).toBeNull();
+  } finally { store.close(); }
+});
+
 it("a follower fences the prior publication even when the next login reports identical numbers", async () => {
   const c = command(), owner = port(), follower = port(), store = openUsageLedger(c.roots.ledgerFile);
   const reading = { ...seat, ts: at, creditsUsed: 500, entitlement: 900, raw: { login: "opaque.invalid" } };

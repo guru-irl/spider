@@ -21,7 +21,7 @@ function aliases(source: string, c: UsageChange): string[] {
       const f = c.fact;
       keys.push(call(f.callId, f.sourceGeneration), run(f.run), f.session && `${source}:sibling:${f.session}:${f.entry}`);
       if (!f.report) keys.push(f.response && `response:${f.response}`, f.managed && `managed:${f.managed}`, `fallback:${f.fallback}`);
-      if (f.run && !f.copied) keys.push(run(f.parentRun), `${source}:file:${f.file}`);
+      if (f.run && !f.copied) keys.push(run(f.parentRun));
       break;
     }
     case "run": keys.push(run(c.fact.run), run(c.fact.parentRun)); break;
@@ -165,7 +165,7 @@ export function selectComponent(db: Db, writer: Writer, sources: string[]): numb
     UNION SELECT e.alias FROM work w JOIN usage_projection_edge e ON e.node=w.id
     UNION SELECT e.node FROM work w JOIN usage_projection_edge e ON e.alias=w.id LIMIT ?)
     SELECT id FROM work`).pluck().all(first, maxVertices + 1) as string[];
-  if (vertices.length > maxVertices) throw new Error("Usage selection component exceeds writer limit");
+  if (vertices.length > maxVertices) return -1;
   const inputs = new Map(sources.map(source => [source, [] as UsageChange[]]));
   const lookup = db.prepare("SELECT * FROM usage_projection_fact WHERE node=?");
   const clean = db.prepare("DELETE FROM usage_projection_dirty WHERE node=?");

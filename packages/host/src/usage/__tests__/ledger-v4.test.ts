@@ -91,8 +91,11 @@ it("v3 upgrades once without changing selected calls or shipped SQL", () => {
   expect(allFacts(db)).toEqual({ ...withV7Metadata(withV6Metadata(facts)), sessions: [], session_metadata_import: [], response_metadata_import: [],
     ...legacyUsageFacts(db) });
   expect(db.prepare("SELECT status FROM runs_meta").get()).toEqual({ status: null });
-  expect(layout(db).filter(row => (row as { name: string }).name !== "runs_meta" && (row as { name: string }).name !== "calls" && before.some(old => (old as { name: string }).name === (row as { name: string }).name)))
-    .toEqual(before.filter(row => !["runs_meta", "calls"].includes((row as { name: string }).name)));
+  // v10 rebuilds runs_meta and calls, and widens two read indexes (checked key by key in compaction-price.test.ts).
+  const rebuilt = ["runs_meta", "calls", "calls_period_read", "calls_provider_model_ts"];
+  const named = (row: unknown) => (row as { name: string }).name;
+  const shipped = new Set(before.map(named).filter(name => !rebuilt.includes(name)));
+  expect(layout(db).filter(row => shipped.has(named(row)))).toEqual(before.filter(row => shipped.has(named(row))));
   expect(revision(db)).toBe(beforeRevision);
   const upgraded = layout(db);
   migrateUsageLedger(db);

@@ -10,9 +10,16 @@ export { USAGE_PROJECTION_SCHEMA } from "./usage-projection-schema.js";
 type Head = Stream & { image: string | null; through: number | null };
 type Cursor = Head & { after?: [string, string]; retiring?: boolean };
 type Cut = { scope: string; heads: Head[] };
+type Blocked = { failure: "selection-limit"; cut: Cut };
+const blocked = (target: string | null): Blocked | undefined => {
+  if (!target) return;
+  const value = JSON.parse(target) as Cut | Blocked;
+  return "failure" in value ? value : undefined;
+};
 type State = { revision: number; scope: string | null; published: string | null; target: string | null;
   cursors: string; seed: number; position: number | null; upper_id: number | null; key_goal: number | null };
-export type UsageProjectionState = { ready: boolean; pending: boolean; complete: boolean; coveredUntil: number | null; revision: string };
+export type UsageProjectionState = { ready: boolean; pending: boolean; complete: boolean; coveredUntil: number | null;
+  failure: "selection-limit" | null; revision: string };
 
 function current(db: Db, peers: readonly UsagePeer[]) {
   const local = db.prepare(`SELECT collector AS source,generation,through,floor FROM usage_export_state
@@ -40,9 +47,10 @@ function current(db: Db, peers: readonly UsagePeer[]) {
 /** Read inside the same snapshot as the dashboard queries. Never reuse an
  * image after enrollment changed. A transport success is not collection. */
 export function usageProjectionState(db: Db, peers: readonly UsagePeer[], freshSince: number, now: number = Infinity): UsageProjectionState {
-  if (!peers.length) return { ready: false, pending: false, complete: false, coveredUntil: null, revision: "local" };
+  if (!peers.length) return { ready: false, pending: false, complete: false, coveredUntil: null, failure: null, revision: "local" };
   const { state, cut, staging } = current(db, peers);
-  const ready = cut.heads.length > 1 && state.scope === cut.scope;
+  const failure = blocked(state.target)?.failure ?? null;
+  const ready = !failure && cut.heads.length > 1 && state.scope === cut.scope;
   const pending = !ready || staging || !!state.target || state.published !== JSON.stringify(cut)
     || !!db.prepare("SELECT 1 FROM usage_export_queue LIMIT 1").get() || privatePending(db);
   const health = db.prepare("SELECT collected_at,complete FROM usage_export_health WHERE id=1").get() as
@@ -55,7 +63,7 @@ export function usageProjectionState(db: Db, peers: readonly UsagePeer[], freshS
     && coverage.every(c => c.state === "complete" && c.collectedAt !== null && c.collectedAt <= now)
     ? Math.min(health.collected_at, ...coverage.map(c => c.collectedAt!)) : null;
   const complete = coveredUntil !== null && coveredUntil >= freshSince;
-  return { ready, pending, complete, coveredUntil, revision: hash(state.revision, cut, pending, complete, coveredUntil, coverage) };
+  return { ready, pending, complete, coveredUntil, failure, revision: hash(state.revision, cut, pending, complete, coveredUntil, failure, coverage) };
 }
 
 // Existing v9 ledgers can have a fully seeded journal before this migration.
@@ -198,6 +206,18 @@ export function maintainUsageProjection(db: Db, peers: readonly UsagePeer[], lim
       if (!guard()) return false;
       const { state, cut, floor } = current(db, peers);
       if (cut.heads[0].through === null) return false;
+      const stopped = blocked(state.target);
+      if (stopped) {
+        if (JSON.stringify(stopped.cut) === JSON.stringify(cut)) return true;
+        // A changed cut may have removed the offending links. Rebuild the
+        // unpublished graph so stale edges cannot keep the new cut blocked.
+        db.exec(`DELETE FROM usage_projection_identity; DELETE FROM usage_projection_keys; DELETE FROM usage_projection_fact;
+          DELETE FROM usage_projection_edge; DELETE FROM usage_projection_dirty; DELETE FROM usage_projection_midpoint;
+          DELETE FROM usage_projection_ranges; DELETE FROM usage_projection_output;
+          UPDATE usage_projection_state SET gc_source='',gc_generation='',gc_more=0 WHERE id=1;`);
+        Object.assign(state, { revision: 0, scope: null, published: null, target: null, cursors: '[]',
+          seed: 0, position: null, upper_id: null, key_goal: null });
+      }
       db.prepare(`DELETE FROM usage_projection_output WHERE rowid IN
         (SELECT rowid FROM usage_projection_output WHERE dead<=? LIMIT ?)` ).run(state.revision, limit);
       const live = JSON.stringify(cut);
@@ -218,6 +238,14 @@ export function maintainUsageProjection(db: Db, peers: readonly UsagePeer[], lim
       while (left > 0) {
         const cost = rememberKeys(db, writer, state, target.heads[0], left) || advance(db, writer, target, cursors, cut, left)
           || expandRange(db, left) || selectComponent(db, writer, target.heads.map(h => h.source));
+        if (cost < 0) {
+          state.cursors = JSON.stringify(cursors);
+          state.target = JSON.stringify({ failure: "selection-limit", cut } satisfies Blocked);
+          db.prepare(`UPDATE usage_projection_state SET target=@target,cursors=@cursors,seed=@seed,
+            position=@position,upper_id=@upper_id,key_goal=@key_goal WHERE id=1`).run(state);
+          if (!guard()) throw lost;
+          return true;
+        }
         if (!cost) break;
         left -= cost;
       }

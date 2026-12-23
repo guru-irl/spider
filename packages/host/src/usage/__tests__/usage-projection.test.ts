@@ -55,6 +55,93 @@ function drain(db: Db, peers: UsagePeer[], before?: number[]) {
   throw new Error('Projection did not converge');
 }
 
+it('falls back to local usage with an explicit incomplete status when a cross-source graph is too large', () => {
+  const hub = fixture(), remote = fixture();
+  let db = hub.db, peers = [remote.peer];
+  hub.project(); call(db, 'local', null, 2); publish(db);
+  call(remote.db, 'remote', null, 5); pull(db, remote, 'snapshot'); drain(db, peers);
+  const reader = openDashboardReader(hub.file, { instanceId: 'limit', serverBuild: 'fixture', now: () => start,
+    accountPolicy: () => ({ agents: peers, aliases: new Map() }), calibrationMode: () => 'auto' })!;
+  onTestFinished(() => reader.close());
+  const view = () => reader.snapshot(ctx => {
+    const sql = sourcesFor(ctx).countedUsageSql('1', 'c.input,c.run_id,c.is_report,c.source_file');
+    return { inputs: ctx.db.prepare(`SELECT input FROM (${sql}) ORDER BY input`).pluck().all(), stale: ctx.status().ingest.stale };
+  });
+  expect(view().inputs).toEqual([2, 5]);
+  const local = hub.peer.source, foreign = remote.peer.source;
+  db.exec(`WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<32999)
+    INSERT INTO usage_projection_edge(node,alias) SELECT CASE WHEN i%2=0 THEN '${local}' ELSE '${foreign}' END
+      || ':call:' || printf('%064d',i), '@oversized' FROM n;
+    INSERT INTO usage_projection_dirty SELECT node FROM usage_projection_edge WHERE alias='@oversized' LIMIT 1;
+    UPDATE usage_projection_state SET target=published WHERE id=1;`);
+  expect(maintainUsageProjection(db, peers, 512)).toBe(true);
+  db = hub.reopen();
+  expect(usageProjectionState(db, peers, start)).toMatchObject({ ready: false, complete: false, failure: 'selection-limit' });
+  expect(view()).toEqual({ inputs: [2], stale: true });
+  expect(maintainUsageProjection(db, peers, 512)).toBe(true);
+  peers = [{ peer: 'absent', source: 'f'.repeat(32), generation: 'e'.repeat(32) }];
+  drain(db, peers);
+  expect(usageProjectionState(db, peers, start)).toMatchObject({ ready: true, complete: false, failure: null });
+  expect(view().inputs).toEqual([2]);
+});
+
+it('contains an oversized graph built from real shared pages', () => {
+  const hub = fixture(), remote = fixture(), db = hub.db, peers = [remote.peer];
+  hub.project(); call(db, 'local', null, 2);
+  db.exec("UPDATE calls SET response_id='shared'"); publish(db);
+  remote.db.exec(`WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<4699)
+    INSERT INTO calls(id,entry_id,source_file,source_generation,ts,actor,source_kind,aggregate,run_id,parent_run_id,
+      copied,response_id,input,output,cache_read,cache_write,price_status,unpriced_reason,counted,fingerprint,
+      session_id,raw_provider,provider,model,execution_machine,managed_entry_key)
+    SELECT printf('call-%d',i),printf('entry-%d',i),'transcript',0,${start}+i,'subagent','transcript',0,
+      printf('run-%d',i),printf('parent-%d',i),0,'shared',1,0,0,0,'unpriced','unknown-model',1,
+      printf('fingerprint-%d',i),'session','github-copilot','github-copilot','gpt-5-mini',
+      'fixture-machine',printf('managed-%d',i) FROM n`);
+  let done = false;
+  for (let i = 0; i < 100 && !done; i++) done = maintainUsageExport(remote.db, 512, () => true, { at: start, complete: true });
+  expect(done).toBe(true);
+  let complete = false;
+  for (let i = 0; i < 20 && !complete; i++) {
+    const request = prepareUsageRequest(db, remote.peer);
+    const page = readUsagePage(remote.db, request.request, 1048576);
+    if (!page.ok) throw new Error('Expected a synthetic page');
+    expect(applyUsagePage(db, request, page, () => true, start)).toBe('applied');
+    complete = page.complete;
+  }
+  expect(complete).toBe(true);
+  let failed = false;
+  for (let i = 0; i < 100 && !failed; i++) {
+    maintainUsageProjection(db, peers, 512);
+    failed = usageProjectionState(db, peers, start).failure === 'selection-limit';
+  }
+  expect(failed).toBe(true);
+  expect(usageProjectionState(db, peers, start)).toMatchObject({ ready: false, complete: false });
+  expect(maintainUsageProjection(db, peers, 512)).toBe(true);
+  expect(db.prepare('SELECT input FROM calls').pluck().all()).toEqual([2]);
+});
+
+it('publishes 6,000 calls across independent subagent runs and retains healthy peer coverage', () => {
+  const hub = fixture(), remote = fixture(), db = hub.db, peers = [remote.peer];
+  hub.project();
+  db.exec(`WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<5999)
+    INSERT INTO calls(id,entry_id,source_file,source_generation,ts,actor,source_kind,aggregate,run_id,
+      copied,response_id,input,output,cache_read,cache_write,price_status,unpriced_reason,counted,fingerprint,
+      session_id,raw_provider,provider,model,execution_machine,managed_entry_key)
+    SELECT printf('call-%d',i),printf('entry-%d',i),'one-transcript',0,${start}+i,
+      'subagent','transcript',0,printf('run-%d',i/150),0,printf('response-%d',i),1,0,0,0,'unpriced',
+      'unknown-model',1,printf('fingerprint-%d',i),'session','github-copilot','github-copilot','gpt-5-mini',
+      'fixture-machine',printf('managed-%d',i) FROM n`);
+  let exported = false;
+  for (let i = 0; i < 100 && !exported; i++) exported = maintainUsageExport(db, 512, () => true, { at: start, complete: true });
+  expect(exported).toBe(true);
+  call(remote.db, 'healthy', null, 5); pull(db, remote, 'snapshot');
+  let done = false;
+  for (let i = 0; i < 100 && !done; i++) done = maintainUsageProjection(db, peers, 512);
+  expect(done).toBe(true);
+  expect(db.prepare('SELECT count(*) AS calls,sum(input) AS input FROM usage_projected_calls').get()).toEqual({ calls: 6001, input: 6005 });
+  expect(usageProjectionState(db, peers, start)).toMatchObject({ ready: true, complete: true });
+});
+
 it('recovers covered detail across sources and publishes one cut after restart', () => {
   const hub = fixture(), remote = fixture(), peers = [remote.peer];
   let db = hub.db;
@@ -83,6 +170,7 @@ it('recovers covered detail across sources and publishes one cut after restart',
   expect(inputs(db)).toEqual([20, 30, 40]);
   drain(db, peers, [20, 30, 40]);
   expect(inputs(db)).toEqual([10, 30]);
+  expect(db.prepare('SELECT count(*) FROM usage_projected_coverage').pluck().get()).toBe(1);
   expect(usageProjectionState(db, peers, start).revision).not.toBe(prior.revision);
   db.exec("UPDATE coverage_edges SET evidence='unknown'"); publish(db); drain(db, peers);
   expect(db.prepare("SELECT input FROM usage_projected_calls WHERE possible_overlap=1 ORDER BY input").pluck().all()).toEqual([10, 20]);

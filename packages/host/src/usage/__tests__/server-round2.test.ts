@@ -168,8 +168,8 @@ it("boot rejects old startup before consuming it or starting a participant", asy
   expect(starts).toBe(0); expect(await readFile(startup, "utf8")).toBe(JSON.stringify(record));
 });
 
-it("calibration reload follows pi's config reader without enabling account fitting", async () => {
-  // Account fitting stays off even when the reloaded setting is auto.
+it("calibration reload follows pi's config reader for a single account", async () => {
+  // Auto uses the independently known single-account factor; off does not.
   const { h, f } = await setup({ SPIDER_FIXTURE_DASHBOARD_NOW: String(DASHBOARD_NOW) });
   seedCalibrationEvidence(f.options.roots.ledgerFile, DASHBOARD_NOW);
   const config = join(f.root, "config.json"), target = join(f.root, "target.json");
@@ -183,10 +183,10 @@ it("calibration reload follows pi's config reader without enabling account fitti
   expect(await mode()).toMatchObject({ status: "published-only", factor: null });
   await writeFile(target, JSON.stringify({ "usage.calibration": "auto", padding: "x".repeat(70000) }));
   expect(configured()).toBe("auto");
-  expect(await mode()).toMatchObject({ status: "published-only", factor: null });
+  expect(await mode()).toMatchObject({ status: "back-applied", factor: 0.5 });
   await rm(config); await fs.promises.mkdir(config);
   expect(configured()).toBe("auto");
-  expect(await mode()).toMatchObject({ status: "published-only", factor: null });
+  expect(await mode()).toMatchObject({ status: "back-applied", factor: 0.5 });
 });
 
 

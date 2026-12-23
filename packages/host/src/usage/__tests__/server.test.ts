@@ -49,7 +49,7 @@ async function login(server: { port: number; secret: string }): Promise<string> 
 }
 
 describe("usage HTTP", () => {
-  test("reader calibration mode reaches Calibration without enabling account fitting", async () => {
+  test("reader calibration mode controls single-account Calibration", async () => {
     let mode: "auto" | "off" = "off";
     const server = await start({}, () => mode);
     seedCalibrationEvidence(server.fixture.file, DASHBOARD_NOW);
@@ -61,7 +61,8 @@ describe("usage HTTP", () => {
       const reply = await get(server.port, "/api/calibration", { Cookie: cookie });
       expect(reply.status).toBe(200);
       expect(seen.at(-1)).toBe(selected);
-      expect(JSON.parse(reply.body).data).toMatchObject({ correction: { factor: null, status: "published-only" } });
+      expect(JSON.parse(reply.body).data).toMatchObject({ correction: selected === "off"
+        ? { factor: null, status: "published-only" } : { factor: 0.5, status: "back-applied" } });
     }
   });
   test("transport query errors fail before snapshots and focused handlers validate their own grammar", async () => {

@@ -45,7 +45,7 @@ it("crash inspection never creates a directory", async () => {
 });
 
 it("caller calibration reload reaches initial and retry readers", async () => {
-  // Configuration still reloads, while account views must not apply a fit.
+  // The single-account fixture has an independently known factor of one half.
   const { h } = await helpers();
   for (const initiallyMissing of [false, true]) {
     // Pin both reader paths and evidence to a month with days before the first fit.
@@ -69,7 +69,7 @@ it("caller calibration reload reaches initial and retry readers", async () => {
       if (contents === null) await rm(configFile); else await writeFile(configFile, contents);
       expect(readUsageConfig(readLayer(configFile).config, {}).value.calibration).toBe("auto");
       const auto = await h.reply(running.port, "/api/calibration", headers);
-      expect(auto.status).toBe(200); expect(JSON.parse(auto.body).data.correction, contents ?? "missing").toMatchObject({ status: "published-only", factor: null });
+      expect(auto.status).toBe(200); expect(JSON.parse(auto.body).data.correction, contents ?? "missing").toMatchObject({ status: "back-applied", factor: 0.5 });
     }
   }
 });

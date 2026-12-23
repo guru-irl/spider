@@ -1,5 +1,5 @@
 // Counter lease contention, recovery, shared cadence and shutdown regressions.
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import Database from "better-sqlite3";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -7,9 +7,6 @@ import { CounterPoller } from "../counter.js";
 import { openUsageLedger, type UsageLedger } from "../ledger.js";
 import { acquireUsageLease, inspectUsageLease, UsageLeaseError } from "../lease.js";
 
-const root = join(process.env.SPIDER_GLOBAL_ROOT!, "counter-round3");
-mkdirSync(root, { recursive: true });
-let seq = 0;
 const valid = { quota_snapshots: { premium_interactions: { credits_used: 7, token_based_billing: true } } };
 const ok = async () => new Response(JSON.stringify(valid), { status: 200 });
 const cleanup: (() => unknown)[] = [];
@@ -19,7 +16,8 @@ beforeEach(() => {
 });
 afterEach(async () => { vi.restoreAllMocks(); for (const f of cleanup.splice(0).reverse()) await f(); vi.useRealTimers(); });
 function setup(fetch: typeof globalThis.fetch = ok as typeof globalThis.fetch, ledger?: UsageLedger, file0?: string) {
-  const dir = join(root, String(++seq)); mkdirSync(dir);
+  const dir = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, "counter-round3-"));
+  cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
   const authPath = join(dir, "auth.json");
   writeFileSync(authPath, JSON.stringify({ "github-copilot": { type: "oauth", refresh: "synthetic-refresh", access: "x", expires: 0 } }));
   const file = file0 ?? join(dir, "usage.db");
@@ -175,6 +173,8 @@ it("90 minutes of failed saves stay save-failed and become stale for both roles 
   status = 401; await vi.advanceTimersByTimeAsync(600000);
   expect(poller.state().errorCode).toBe("save-failed");
   expect(follower.state().errorCode).toBe("save-failed");
+  expect(attempts(file).slice(1, 10).map(a => a.state)).toEqual(Array(9).fill("pending"));
+  expect(attempts(file).at(-1)).toMatchObject({ state: "failed", failure_code: "http-401" });
   status = 200; db.exec("DROP TRIGGER fail_save");
   await vi.advanceTimersByTimeAsync(600000);
   expect(poller.state()).toMatchObject({ availability: "available", errorCode: null, lastSuccessAt: 6601000 });
@@ -282,4 +282,115 @@ it("stop clears the poll deadline as soon as abort settles while release is stil
   release(); await vi.advanceTimersByTimeAsync(900); await stop;
   expect(poller.state().errorCode).toBeNull();
   expect(vi.getTimerCount()).toBe(0);
+});
+
+function attempts(file: string) {
+  const db = new Database(file, { readonly: true });
+  try {
+    if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name='poll_attempts'").get()) return [];
+    return db.prepare("SELECT * FROM poll_attempts ORDER BY source_sequence").all() as Record<string, unknown>[];
+  } finally { db.close(); }
+}
+
+it("keeps a failed poll after the next success clears the lease error", async () => {
+  let first = true;
+  const { poller, file } = setup(async () => {
+    if (first) { first = false; return new Response(null, { status: 503 }); }
+    return new Response(JSON.stringify({ ...valid, login: "  ", extra: "fixture-body" }));
+  });
+  poller.start(); await settle();
+  expect(row(file).last_error_code).toBe("http-503");
+  await vi.advanceTimersByTimeAsync(600000);
+  expect(row(file).last_error_code).toBeNull();
+  const history = attempts(file);
+  expect(history).toMatchObject([
+    { state: "failed", source_sequence: 1, started_at: 1000, finished_at: 1000, failure_code: "http-503", interval_ms: 600000 },
+    { state: "ok", source_sequence: 2, started_at: 601000, sampled_at: 601000, credits_used: 7, login: null, uncertainty_ms: null },
+  ]);
+  expect(JSON.stringify(history)).not.toContain("fixture-body");
+});
+
+it("leaves a lost claim pending and fences both late outcomes under the same owner name", () => {
+  const { ledger, file } = setup();
+  const old = acquireUsageLease(ledger, "counter", "owner", 1000, 120000)!;
+  expect(old.claimPoll(1000, 600000)).toBe(true);
+  const fresh = acquireUsageLease(ledger, "counter", "owner", 601000, 120000)!;
+  expect(fresh.claimPoll(601000, 600000)).toBe(true);
+  expect(old.recordError(601001, "timeout")).toBe(false);
+  expect(old.saveIfCurrent(601001, { ts: 601001, creditsUsed: 99, raw: {} })).toBe(false);
+  expect(fresh.saveIfCurrent(601002, { ts: 601001, creditsUsed: 8, accountLogin: "fixture-login", raw: {} })).toBe(true);
+  const history = attempts(file);
+  expect(history.map(a => a.state)).toEqual(["pending", "ok"]);
+  expect(new Set(history.map(a => a.attempt_id)).size).toBe(2);
+  expect(history[0]).toMatchObject({ finished_at: null, login: null });
+  expect(history[1]).toMatchObject({ finished_at: 601002, login: "fixture-login" });
+});
+
+it("retries a busy save against one pending attempt without duplicating a sample", async () => {
+  let release!: () => void;
+  const { poller, file } = setup(async () => {
+    release = block(file); return ok();
+  });
+  poller.start(); await settle(); release();
+  const pending = attempts(file);
+  expect(pending).toMatchObject([{ state: "pending" }]);
+  await vi.advanceTimersByTimeAsync(40000);
+  expect(attempts(file)).toMatchObject([{ attempt_id: pending[0]!.attempt_id, state: "ok", sampled_at: 1000, finished_at: 41000 }]);
+  const db = new Database(file, { readonly: true });
+  try { expect(db.prepare("SELECT ts FROM counter_snapshots").all()).toEqual([{ ts: 1000 }]); }
+  finally { db.close(); }
+});
+
+it("leaves cancellation pending and ignores disabled and follower ticks", async () => {
+  const { poller, file, ledger } = setup(() => new Promise<Response>(() => {}));
+  poller.setEnabled(false); poller.start();
+  expect(attempts(file)).toEqual([]);
+  poller.setEnabled(true);
+  const follower = setup(ok as typeof fetch, ledger).poller;
+  follower.start(); await settle(); await poller.stop();
+  expect(attempts(file)).toMatchObject([{ state: "pending", finished_at: null }]);
+});
+
+it("does not duplicate a committed sample on retry or promote redacted identity", () => {
+  const { ledger, file } = setup();
+  const lease = acquireUsageLease(ledger, "counter", "owner", 1000, 120000)!;
+  expect(lease.claimPoll(1000, 600000)).toBe(true);
+  const snapshot = { ts: 1001, creditsUsed: 7, accountLogin: "[redacted]", raw: {} };
+  expect(lease.saveIfCurrent(1002, snapshot)).toBe(true);
+  lease.saveIfCurrent(1003, snapshot);
+  const db = new Database(file, { readonly: true });
+  try { expect(db.prepare("SELECT ts FROM counter_snapshots").all()).toEqual([{ ts: 1001 }]); }
+  finally { db.close(); }
+  expect(attempts(file)).toMatchObject([{ state: "ok", login: null, finished_at: 1002 }]);
+});
+
+it("keeps a terminal failure intact when a later fenced write has no claim", () => {
+  const { ledger, file } = setup();
+  const lease = acquireUsageLease(ledger, "counter", "owner", 1000, 120000)!;
+  expect(lease.claimPoll(1000, 600000)).toBe(true);
+  expect(lease.recordError(1001, "http-500")).toBe(true);
+  expect(lease.saveIfCurrent(1002, { ts: 1002, creditsUsed: 8, raw: {} })).toBe(true);
+  expect(ledger.latestCounter()?.creditsUsed).toBe(8);
+  expect(attempts(file)).toMatchObject([{ state: "failed", failure_code: "http-500", sampled_at: null }]);
+});
+
+it("limits the persisted failure vocabulary without completing storage errors", () => {
+  const { ledger, file } = setup();
+  const lease = acquireUsageLease(ledger, "counter", "owner", 1000, 120000)!;
+  expect(lease.claimPoll(1000, 600000)).toBe(true);
+  lease.recordError(1001, "lease-storage");
+  expect(attempts(file)).toMatchObject([{ state: "pending" }]);
+  lease.recordError(1002, "fixture-message");
+  expect(attempts(file)).toMatchObject([{ state: "failed", failure_code: "internal" }]);
+});
+
+it("detaches a committed attempt before a later storage outcome and fresh claim", () => {
+  const { ledger, file } = setup();
+  const lease = acquireUsageLease(ledger, "counter", "owner", 1000, 900000)!;
+  expect(lease.claimPoll(1000, 600000)).toBe(true);
+  expect(lease.saveIfCurrent(1002, { ts: 1001, creditsUsed: 1, raw: {} })).toBe(true);
+  expect(lease.recordError(1003, "internal")).toBe(true);
+  expect(lease.claimPoll(601000, 600000)).toBe(true);
+  expect(lease.saveIfCurrent(601002, { ts: 601001, creditsUsed: 2, raw: {} })).toBe(true);
+  expect(attempts(file)).toMatchObject([{ state: "ok", credits_used: 1 }, { state: "ok", credits_used: 2 }]);
 });

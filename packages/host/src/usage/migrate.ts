@@ -5,6 +5,10 @@ import { USAGE_SCHEMA_V3 } from "./schema-v3.js";
 import { USAGE_SCHEMA_V4 } from "./schema-v4.js";
 import { USAGE_SCHEMA_V6 } from "./schema-v6.js";
 import { USAGE_SCHEMA_V7 } from "./schema-v7.js";
+import { USAGE_SCHEMA_V8 } from "./schema-v8.js";
+import { USAGE_SCHEMA_V9 } from "./schema-v9.js";
+import { USAGE_IMPORT_SCHEMA } from "./usage-import-schema.js";
+import { USAGE_PROJECTION_SCHEMA } from "./usage-projection-schema.js";
 
 // Never rewrite shipped migration SQL. Append additive versions here.
 export const USAGE_MIGRATIONS: readonly { version: number; sql: string; apply?: typeof upgradeReportedCostSchema }[] = [
@@ -15,6 +19,9 @@ export const USAGE_MIGRATIONS: readonly { version: number; sql: string; apply?: 
   { version: 5, sql: "-- v5: preserve calls and dependencies while allowing reported-cost component nulls", apply: upgradeReportedCostSchema },
   { version: 6, sql: USAGE_SCHEMA_V6 },
   { version: 7, sql: USAGE_SCHEMA_V7 },
+  { version: 8, sql: USAGE_SCHEMA_V8 },
+  { version: 9, sql: USAGE_SCHEMA_V9 },
+  { version: 10, sql: USAGE_IMPORT_SCHEMA + USAGE_PROJECTION_SCHEMA },
 ];
 
 const normalizedDdl = (sql: string) => sql

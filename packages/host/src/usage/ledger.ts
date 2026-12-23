@@ -1,8 +1,15 @@
+import { maintainUsageExport } from "./usage-export-writer.js";
+import { maintainUsageProjection } from "./usage-projection.js";
+import type { UsagePeer } from "./usage-import.js";
+import { fingerprint, type FingerprintCall } from "./usage-identity.js";
+import { reconcileHistory } from "./account-history.js";
+import { clockDomainSql, createEvidenceWriter, monotonicMs, runKey } from "./account-evidence.js";
+import { terminalBinding, type TerminalBinding } from "./terminal-binding.js";
 import { billingPeriod } from "./billing-pace.js";
 import { createRepricer, type RepriceProgress } from "./reprice.js";
 import type { UsageWorkerEvent } from "./protocol.js";
 import { readSourceErrorDiagnostics } from "./source-error-diagnostics.js";
-import type { CalibrationResult } from "./dashboard-contract.js";
+import type { CalibrationResult, Period } from "./dashboard-contract.js";
 import { createCalibrationService, calibrationFallback } from "./calibration.js";
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync } from "node:fs";
@@ -63,6 +70,13 @@ export type CallRow = {
   usage: UsageTokens; price: PriceResult; piCost: number | null; latencyMs: number | null;
   aggregate: boolean; counted: boolean; originKey: string | null;
   executionMachine: string | null; managedEntryKey: string | null;
+  /** Only transcript assistant messages have a live turn identity. */
+  assistantEntry?: boolean;
+  /** Request start is distinct from the charge's persisted entry time. */
+  requestStartedAt?: number;
+  localRun?: RunBounds;
+  /** A routing fallback in executionMachine alone is not evidence. */
+  executionProof?: { machine: string; proof: "segment" | "run-origin" };
   /** Preserved assistant response identity, when the transcript supplies one. */
   responseId?: string | null;
   /** Inherited fork history, never newly billed by the receiving run. Defaults false. */
@@ -70,6 +84,7 @@ export type CallRow = {
   /** Required provenance; report labels must agree with the run-report shape. */
   sourceKind: "transcript" | "run-db-aux" | "report";
 };
+export type RunBounds = Pick<RunMeta, "id" | "dbPath" | "sessionId" | "startedAt" | "endedAt">;
 export type RunMeta = {
   id: string; dbPath: string; project: string | null; repo: string | null; sessionId: string | null;
   parentRunId: string | null; agent: string | null; role: string | null; name: string | null;
@@ -150,6 +165,8 @@ export type SourceError = {
   checkedPathCount?: number;
 };
 export type ImportBatch = {
+  runCompletions?: readonly { path: string; machine: string; run: RunMeta }[];
+  duplicateCandidates?: readonly { call: CallRow; existing: string }[];
   calls: readonly CallRow[]; runs: readonly RunMeta[]; states: readonly ImportState[];
   sessions?: readonly SessionMeta[];
   metadataCheckpoints?: readonly MetadataCheckpoint[];
@@ -159,6 +176,7 @@ export type ImportBatch = {
   resetSessionMetadata?: readonly { path: string; sessionId: string | null }[];
   /** Worker ingest-lease fence, sampled under the same IMMEDIATE write lock. */
   commitGuard?: () => boolean;
+  terminalRevision?: string;
   publishedSnapshot?: Extract<UsageWorkerEvent, { type: "snapshot" }>;
   backfillState?: "pending" | "running" | "complete" | "failed";
   /** Compatibility only. Selection depends on raw facts, not these old signals. */
@@ -190,7 +208,8 @@ export interface UsageLedger {
   getSourceErrors(): readonly SourceError[];
   getSourceErrorDiagnostics(limit: number): ReturnType<typeof readSourceErrorDiagnostics>;
   getProgress(): { calls: number; sources: number; parseErrors: number; sourceErrors: number; lastIngestAt: number | null };
-  getPublishedSnapshot(): Extract<UsageWorkerEvent, { type: "snapshot" }> | undefined;
+  terminalBinding(now: number): TerminalBinding;
+  getPublishedSnapshot(revision?: string): Extract<UsageWorkerEvent, { type: "snapshot" }> | undefined;
   dataVersion(): number;
   getImportState(path: string): ImportState | undefined;
   getRuns(): readonly RunMeta[];
@@ -211,9 +230,11 @@ export interface UsageLedger {
   getProof(): { reports: { runId: string; owner: string | null; path: string; ts: number }[]; edges: CoverageEdge[] };
   insertCounter(snapshot: CounterSnapshot): void;
   latestCounter(): CounterSnapshot | undefined;
-  getCalibration(mode: "auto" | "off"): CalibrationResult;
+  getCalibration(mode: "auto" | "off", terminalRevision?: string): CalibrationResult;
   summarize(start: number, end: number): UsageSummary;
-  health(at?: number): LedgerHealth;
+  health(at?: number, period?: Period): LedgerHealth;
+  maintainExport(commitGuard: () => boolean, limit: number, collection: { at: number; complete: boolean }, peers?: readonly UsagePeer[]): boolean;
+  reconcileHistory(commitGuard: () => boolean, limit: number): number;
   repriceUnpriced(commitGuard: () => boolean, batchSize?: number): RepriceProgress & { changed: number };
   getBackfillState(): "pending" | "running" | "complete" | "failed";
   close(): void;
@@ -231,17 +252,6 @@ const CALL_COLUMNS = [
   "aggregate", "counted", "origin_key", "response_id", "copied", "fingerprint",
 ];
 const RESPONSE_COLUMNS = ["thinking_level", "provider_thinking_level", "tool_call_id", "tool_duration_ms"];
-type FingerprintCall = Pick<CallRow, "actor" | "aggregate" | "runId" | "provider" | "model" | "responseId" | "entryId" | "ts" | "usage">;
-function fingerprint(call: FingerprintCall): string {
-  // forkFrom preserves these identities verbatim; source/run/actor can change.
-  const identity = call.actor === "subagent" && call.aggregate && call.runId !== null
-    ? ["report", call.runId, call.provider, call.model]
-    : call.responseId ? ["response", call.provider, call.responseId]
-      : ["entry", call.entryId, call.ts, call.provider, call.model, call.usage.input,
-        call.usage.output, call.usage.cacheRead, call.usage.cacheWrite, call.usage.cacheWrite1h ?? null,
-        call.usage.reasoning ?? null, call.usage.totalTokens ?? null];
-  return createHash("sha256").update(JSON.stringify(identity)).digest("hex");
-}
 function callValues(call: CallRow): Record<string, string | number | null> {
   const price = call.price;
   const canonical = { ...call, model: call.model === null ? null : canonicalModelId(call.model) };
@@ -385,10 +395,11 @@ export function openUsageLedgerReadOnly(file: string): UsageLedger | undefined {
 function createLedger(db: Db): UsageLedger {
   // Followers may still read a shipped v1-v3 file before its writer upgrades it.
   const hasMetadata = Number(db.pragma("user_version")) >= 4;
+  let calibrationRevision = "";
   const calibration = createCalibrationService(db, { revision: () => {
     const row = db.prepare("SELECT value FROM ledger_metadata WHERE key='call-selection-revision'").get() as { value: string } | undefined;
     if (!row || !/^\d+$/.test(row.value)) throw new Error("usage-revision-unavailable");
-    return row.value;
+    return `${calibrationRevision}:${row.value}`;
   } });
   const repricer = createRepricer(db);
   const context = db.prepare("SELECT header, tail_hash AS tailHash FROM source_context WHERE path=?");
@@ -427,6 +438,15 @@ function createLedger(db: Db): UsageLedger {
     parse_errors AS parseErrors, generation, prefix_hash AS prefixHash FROM import_state WHERE path = ? AND inode IS NOT NULL`);
   const getFence = db.prepare("SELECT generation, offset FROM import_state WHERE path = ?");
   const hasResponseMetadata = Number(db.pragma("user_version")) >= 6;
+  const capture = Number(db.pragma("user_version")) >= 8 ? createEvidenceWriter(db) : undefined;
+  const completeRun = capture && db.prepare(`UPDATE call_occurrences SET observed_at=@now,observed_mono=@mono,run_ended_at=@end
+    WHERE retained=1 AND proof='run-origin' AND machine=@machine AND clock_epoch=${clockDomainSql}
+      AND run_key=@key AND run_ended_at IS NULL
+      AND observed_at BETWEEN at AND @now AND observed_mono BETWEEN 0 AND @mono
+      AND abs((@now-observed_at)-(@mono-observed_mono))<=1000
+      AND call_id IN (SELECT id FROM calls WHERE source_file=@path AND session_id=@session AND run_id=@id)
+      AND EXISTS (SELECT 1 FROM runs_meta WHERE db_path=@db AND id=@id AND session_id=@session
+        AND started_at=@start AND ended_at=@end AND ended_at<=@now)`);
   const hasSegments = Number(db.pragma("user_version")) >= 7;
   const callColumns = [...CALL_COLUMNS, ...(hasResponseMetadata ? RESPONSE_COLUMNS : []), ...(hasSegments ? ["execution_machine", "managed_entry_key"] : [])];
   const insertCall = db.prepare(`INSERT INTO calls (${callColumns.join(",")})
@@ -547,12 +567,26 @@ function createLedger(db: Db): UsageLedger {
     GROUP BY c.model ORDER BY c.model`);
 
   const ledger: UsageLedger = {
+    maintainExport(guard, limit, collection, peers = []) {
+      const exported = maintainUsageExport(db, limit, guard, collection);
+      // A busy source must not starve reconciliation of an earlier complete cut.
+      return maintainUsageProjection(db, peers, limit, guard) && exported;
+    },
+    reconcileHistory(guard, limit) {
+      const source = db.prepare("SELECT collector FROM usage_source").get() as { collector: string };
+      return reconcileHistory(db, source.collector, limit, guard);
+    },
     repriceUnpriced: repricer.pass,
     leases: createUsageLeaseStore(db, snapshot => ledger.insertCounter(snapshot)),
     apply(batch) {
       return db.raw.transaction(() => {
         if (batch.commitGuard && !batch.commitGuard()) return false;
-        if (batch.publishedSnapshot) db.prepare("INSERT INTO ledger_metadata(key,value) VALUES ('worker-snapshot',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE ledger_metadata.value IS NOT excluded.value").run(JSON.stringify(batch.publishedSnapshot));
+        if (batch.publishedSnapshot) {
+          const put = db.prepare(`INSERT INTO ledger_metadata(key,value) VALUES (?,?)
+            ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE ledger_metadata.value IS NOT excluded.value`);
+          put.run("worker-snapshot", JSON.stringify(batch.publishedSnapshot));
+          put.run("worker-terminal-revision", batch.terminalRevision ?? "");
+        }
         if (batch.backfillState) db.prepare("INSERT INTO ledger_metadata(key,value) VALUES ('backfill-state',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(batch.backfillState);
         // Validate every source before mutating anything, including calls without a cursor.
         // Cache only within this transaction: other connections may advance fences.
@@ -619,6 +653,10 @@ function createLedger(db: Db): UsageLedger {
           }
         };
         for (const run of batch.runs) optionalMetadata(() => putRun.run({ ...run, status: batch.calls.length ? normalizeRunStatus(run.status) : run.status ?? null, hasStatus: Number(run.status !== undefined) }), `metadata:run:${JSON.stringify([run.dbPath, run.id])}`);
+        for (const { path, machine, run } of batch.runCompletions ?? []) {
+          completeRun?.run({ path, machine, key: runKey(run), id: run.id, db: run.dbPath, session: run.sessionId,
+            start: run.startedAt, end: run.endedAt, now: Date.now(), mono: monotonicMs() });
+        }
         for (const item of metadataResets) optionalMetadata(() => {
           if (item.sessionId !== null) resetSession?.run(item.sessionId);
           resetMetadataCheckpoint?.run(item.path);
@@ -637,12 +675,15 @@ function createLedger(db: Db): UsageLedger {
           putResponseCheckpoint?.run({ ...checkpoint, complete: Number(checkpoint.complete) });
         const duplicatePaths = new Set<string>();
         for (const call of batch.calls) {
-          const inserted = insertCall.run(callValues(call));
+          const values = callValues(call);
+          const inserted = insertCall.run(values);
+          capture?.(call, values, inserted.changes > 0);
           if (!inserted.changes && call.managedEntryKey) {
             const existing = keyedCall?.get(call.managedEntryKey) as { sourceFile: string } | undefined;
             if (existing && existing.sourceFile !== call.sourceFile) duplicatePaths.add(call.sourceFile);
           }
         }
+        for (const { call, existing } of batch.duplicateCandidates ?? []) capture?.(call, callValues(call), false, existing);
         for (const edge of batch.removeCoverageEdges ?? []) removeCoverageEdge.run(edge.reportRunId, edge.includedRunId);
         for (const edge of batch.coverageEdges ?? []) putCoverageEdge.run(edge);
         for (const state of batch.states) putState.run({ ...state, at: batch.at });
@@ -684,9 +725,22 @@ function createLedger(db: Db): UsageLedger {
       }).immediate();
     },
     dataVersion() { return db.pragma("data_version") as number; },
-    getPublishedSnapshot() {
-      const row = db.prepare("SELECT value FROM ledger_metadata WHERE key='worker-snapshot'").get() as { value: string } | undefined;
-      return row ? JSON.parse(row.value) : undefined;
+    terminalBinding(now) { return db.raw.transaction(() => terminalBinding(db, now)).deferred(); },
+    getPublishedSnapshot(revision) {
+      const row = db.prepare(`SELECT value, (SELECT value FROM ledger_metadata WHERE key='worker-terminal-revision') AS revision
+        FROM ledger_metadata WHERE key='worker-snapshot'`).get() as { value: string; revision: string | null } | undefined;
+      if (!row) return;
+      const snapshot: NonNullable<ImportBatch["publishedSnapshot"]> = JSON.parse(row.value);
+      if (revision !== undefined && row.revision !== revision) {
+        // Keep ingestion progress even while the owner is between a new poll
+        // and publication. Old workers have no witness and fail closed too.
+        snapshot.monthUsed = null;
+        snapshot.calibration = calibrationFallback();
+        delete snapshot.health.unpricedBillingPeriod;
+        snapshot.reconciliation = { windowStart: 0, windowEnd: 0, computedAIC: 0, unpricedCalls: 0,
+          estimated: true, counterAIC: null, gap: null, ratio: null };
+      }
+      return snapshot;
     },
     getProgress() {
       const totals = db.prepare("SELECT calls FROM ledger_totals WHERE singleton=1").get() as { calls: number };
@@ -763,7 +817,8 @@ function createLedger(db: Db): UsageLedger {
         resetDate: snapshot.resetDate ?? null, raw: JSON.stringify(snapshot.raw),
       });
     },
-    getCalibration(mode) {
+    getCalibration(mode, terminalRevision = "") {
+      calibrationRevision = terminalRevision;
       try { return calibration.current(mode); }
       catch (error) {
         if (error instanceof Error && error.message === "usage-revision-unavailable") return calibrationFallback(mode);
@@ -793,13 +848,12 @@ function createLedger(db: Db): UsageLedger {
         ...(possibleOverlap ? { possibleOverlap: true } : {})
       };
     },
-    health(at = Date.now()) {
+    health(at = Date.now(), period = billingPeriod(at, ledger.latestCounter())) {
       const calls = healthCalls.get() as
         { calls: number; aggregateCalls: number };
       const sources = healthSources.get() as
         { sources: number; parseErrors: number; sourceErrors: number; lastIngestAt: number | null };
       const { possibleOverlaps } = healthOverlaps.get() as { possibleOverlaps: number };
-      const period = billingPeriod(at, ledger.latestCounter());
       const unpriced = periodUnpriced.all(period.start, period.end) as { model: string | null; calls: number }[];
       return {
         reprice: repricer.progress(),

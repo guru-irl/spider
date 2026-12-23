@@ -271,7 +271,14 @@ describe("usage ledger", () => {
 
   // Catches cursors cached per connection instead of fenced against committed state.
   it("fences raced writers and permits retry after a short busy failure", () => {
+    const opened = new Set<Database.Database>(), pragma = Database.prototype.pragma;
+    vi.spyOn(Database.prototype, "pragma").mockImplementation(function(this: Database.Database, sql: string, options?: Database.PragmaOptions) {
+      if (this.name === file && !this.readonly) opened.add(this);
+      return pragma.call(this, sql, options);
+    });
     const first = track(openUsageLedger(file));
+    const writer = [...opened].find(db => db.open);
+    expect(writer?.pragma("busy_timeout", { simple: true })).toBe(250);
     const second = track(openUsageLedger(file));
     first.apply(batch({ states: [state({ offset: 0 })] }));
     second.apply(batch({ calls: [call()], states: [state()] }));
@@ -279,9 +286,8 @@ describe("usage ledger", () => {
     const blocker = track(openDb(file));
     blocker.exec("BEGIN IMMEDIATE");
     try {
-      const started = performance.now();
       expect(() => first.apply(batch({ calls: [call({ id: "retry", entryId: "retry" })], states: [state({ offset: 200 })] }))).toThrow(/locked|busy/i);
-      expect(performance.now() - started).toBeLessThan(1000);
+      expect(writer?.pragma("busy_timeout", { simple: true })).toBe(250);
       expect(second.health().calls).toBe(1);
       expect(second.getImportState(state().path)?.offset).toBe(100);
     } finally { blocker.exec("ROLLBACK"); }
@@ -297,7 +303,12 @@ describe("usage ledger", () => {
     const before = spider.prepare("SELECT * FROM sqlite_master ORDER BY name").all();
     const ledger = track(openUsageLedger(file));
     expect(reader().prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").all()).toEqual([
-      { name: "call_ancestry_edges" }, { name: "calls" }, { name: "counter_snapshots" }, { name: "coverage_edges" }, { name: "dimension_values" }, { name: "import_state" }, { name: "incomplete_reports" }, { name: "leases" }, { name: "ledger_metadata" }, { name: "ledger_totals" }, { name: "pending_reports" }, { name: "response_metadata_import" }, { name: "runs_meta" }, { name: "session_metadata_import" }, { name: "sessions" }, { name: "source_context" }, { name: "source_entries" },
+      { name: "account_assignments" }, { name: "call_ancestry_edges" }, { name: "call_conflicts" }, { name: "call_occurrences" }, { name: "calls" }, { name: "counter_snapshots" }, { name: "coverage_edges" }, { name: "dimension_values" }, { name: "history_dirty" }, { name: "import_state" }, { name: "incomplete_reports" }, { name: "leases" }, { name: "ledger_metadata" }, { name: "ledger_totals" }, { name: "live_witnesses" }, { name: "pending_reports" }, { name: "poll_attempts" }, { name: "response_metadata_import" }, { name: "runs_meta" }, { name: "session_metadata_import" }, { name: "sessions" }, { name: "source_context" }, { name: "source_entries" },
+      { name: "usage_export_cuts" }, { name: "usage_export_health" }, { name: "usage_export_queue" }, { name: "usage_export_state" }, { name: "usage_export_versions" },
+      { name: "usage_import_head" }, { name: "usage_import_peer" }, { name: "usage_import_receipt" }, { name: "usage_import_retired" }, { name: "usage_import_version" },
+      { name: "usage_projection_dirty" }, { name: "usage_projection_edge" }, { name: "usage_projection_fact" },
+      { name: "usage_projection_identity" }, { name: "usage_projection_keys" }, { name: "usage_projection_midpoint" },
+      { name: "usage_projection_output" }, { name: "usage_projection_ranges" }, { name: "usage_projection_state" }, { name: "usage_source" },
     ]);
     expect(spider.prepare("SELECT * FROM sqlite_master ORDER BY name").all()).toEqual(before);
     expect(spider.prepare("SELECT value FROM fixture_context").get()).toEqual({ value: "untouched" });

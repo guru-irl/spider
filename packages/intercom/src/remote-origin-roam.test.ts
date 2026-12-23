@@ -375,6 +375,32 @@ it.each(remoteCases)("refuses real options mixed with defaults on %s remote %s",
   expect(dispatched).toEqual([]);
 });
 
+it("keeps empty options unsupported for the remote extension outbox", async () => {
+  const delivered: string[] = [];
+  const f = await fixture([], undefined, undefined, linkOptions({
+    prepareLinkTarget: async () => ({
+      kind: "remote", label: "old.invalid/peer", target: { machine: "old.invalid", machineId: "11111111-1111-4111-8111-111111111111", name: "helper", id: "peer" },
+      send: async message => { delivered.push(message.text); return { kind: "socket_delivered", id: message.id }; },
+      ask: noOutbound,
+    }), reply: noOutbound,
+  }));
+  const results: any[] = [];
+  f.events.on("intercom:outbox-result", result => results.push(result));
+  const request = { version: 1, extensionId: "fixture", extensionName: "Fixture", to: "old.invalid/helper", message: "update" };
+  let index = 0;
+  for (const [option, value] of Object.entries(emptyRemoteOptions)) {
+    f.events.emit("intercom:outbox-request", { ...request, requestId: `empty-${index++}`, [option]: value });
+    await vi.advanceTimersByTimeAsync(0);
+  }
+  expect(results).toHaveLength(Object.keys(emptyRemoteOptions).length);
+  expect(results.every(result => result.status === "rejected" && result.code === "invalid_request")).toBe(true);
+  expect(delivered).toEqual([]);
+  f.events.emit("intercom:outbox-request", { ...request, requestId: "plain" });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(results.at(-1)).toMatchObject({ status: "sent" });
+  expect(delivered).toEqual(["update"]);
+});
+
 it("retains local send options", async () => {
   const f = await fixture();
   state.sessions.push({ ...state.sessions[0], id: "local", name: "local", address: { sessionId: "local", scopeId: null } });

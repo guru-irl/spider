@@ -24,7 +24,7 @@ export { decideReportRequest, type ReportEvent, type ReportRequestContext, type 
 export { publishReport, rebuildStatusIndex, unresolved, type Draft, type Publication } from "./reports/publish";
 export { requestReport, type Milestone, type RequestId } from "./reports/requests";
 export {
-  assertSnapshotCurrent, cancelSnapshot, leaseSnapshot, readSnapshotPage, stageFoldedPauses, stageLedgerDigest, submitDraft,
+  assertSnapshotCurrent, cancelSnapshot, digestSectionText, leaseSnapshot, readSnapshotPage, stageFoldedPauses, stageLedgerDigest, submitDraft,
   type DraftPart, type DraftReceipt, type PreviousReport, type Snapshot, type SnapshotPorts,
 } from "./reports/snapshot";
 

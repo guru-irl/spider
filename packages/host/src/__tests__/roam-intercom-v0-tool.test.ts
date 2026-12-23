@@ -968,12 +968,12 @@ it("does not send after the source home epoch changes during confirmation", asyn
   } finally { finish?.(false); await f.cleanup(); }
 });
 
-it("refuses remote-only unsupported options without dispatching", async () => {
-  const sent: V0Text[] = [];
+it.each(["send", "ask"] as const)("refuses unsupported remote %s options without dispatching", async action => {
+  const attempted: V0Text[] = [];
   const prepare: LinkSessionPort["prepareLinkTarget"] = async () => ({
     kind: "remote", label: "b/ben", target: { machine: "box.invalid", machineId: "remote-machine", id: "ben", name: "ben" },
-    async send(message) { sent.push(message); return { kind: "socket_delivered", id: message.id }; },
-    async ask(message) { sent.push(message); return { kind: "no_reply", id: message.id }; },
+    async send(message) { attempted.push(message); return { kind: "socket_delivered", id: message.id }; },
+    async ask(message) { attempted.push(message); return { kind: "no_reply", id: message.id }; },
   });
   const f = await fixture({ homeEpoch: () => 7, registerLink: () => true, forSession: () => ({ prepareLinkTarget: prepare, reply: async (_id, message) => ({ kind: "unknown", id: message.id }) }) });
   try {
@@ -983,17 +983,19 @@ it("refuses remote-only unsupported options without dispatching", async () => {
       { openProjectPaneIfMissing: true }, { focus: true },
     ];
     for (const flags of unsupported) {
-      const result = await f.tool.execute("send", { action: "send", to: "b/ben", message: "private text", ...flags }, new AbortController().signal, undefined, f.ctx);
+      const result = await f.tool.execute(action, { action, to: "b/ben", message: "private text", ...flags }, new AbortController().signal, undefined, f.ctx);
       expect(result.details).toMatchObject({ error: true });
-      expect(sent).toEqual([]);
+      expect(attempted).toEqual([]);
     }
-    const result = await f.tool.execute("send", {
-      action: "send", to: "b/ben", message: "private text", cwd: "", attachments: [],
+    const result = await f.tool.execute(action, {
+      action, to: "b/ben", message: "private text", cwd: "", attachments: [],
       replyTo: "", supersedes: "", retryOf: "", messageId: "",
       openProjectPaneIfMissing: false, focus: false,
     }, new AbortController().signal, undefined, f.ctx);
-    expect(result.details).toMatchObject({ delivered: true, delivery: "socket_delivered" });
-    expect(sent).toEqual([expect.objectContaining({ text: "private text" })]);
+    expect(result.details).toMatchObject(action === "send"
+      ? { delivered: true, delivery: "socket_delivered" }
+      : { error: true, delivery: "no_reply" });
+    expect(attempted).toEqual([expect.objectContaining({ text: "private text" })]);
   } finally { await f.cleanup(); }
 });
 
@@ -1010,35 +1012,6 @@ it.each(["send", "ask"] as const)("refuses oversized remote %s text before dispa
     expect(result.details).toMatchObject({ error: true, code: "invalid" });
     expect(result.content[0].text).toContain("too large");
     expect(messages).toEqual([]);
-  } finally { await f.cleanup(); }
-});
-
-it("refuses unsupported remote ask options without dispatching", async () => {
-  const questions: V0Text[] = [];
-  const prepare: LinkSessionPort["prepareLinkTarget"] = async () => ({
-    kind: "remote", label: "b/ben", target: { machine: "box.invalid", machineId: "remote-machine", id: "ben", name: "ben" },
-    async send(message) { return { kind: "socket_delivered", id: message.id }; },
-    async ask(message) { questions.push(message); return { kind: "no_reply", id: message.id }; },
-  });
-  const f = await fixture({ homeEpoch: () => 7, registerLink: () => true, forSession: () => ({ prepareLinkTarget: prepare, reply: async (_id, message) => ({ kind: "unknown", id: message.id }) }) });
-  try {
-    const unsupported = [
-      { cwd: "/fixture" }, { attachments: [{ type: "snippet", name: "x", content: "x" }] },
-      { replyTo: "question" }, { supersedes: "old" }, { retryOf: "old" }, { messageId: "old" },
-      { openProjectPaneIfMissing: true }, { focus: true },
-    ];
-    for (const flags of unsupported) {
-      const result = await f.tool.execute("ask", { action: "ask", to: "b/ben", message: "private text", ...flags }, new AbortController().signal, undefined, f.ctx);
-      expect(result.details).toMatchObject({ error: true });
-      expect(questions).toEqual([]);
-    }
-    const result = await f.tool.execute("ask", {
-      action: "ask", to: "b/ben", message: "private text", cwd: "", attachments: [],
-      replyTo: "", supersedes: "", retryOf: "", messageId: "",
-      openProjectPaneIfMissing: false, focus: false,
-    }, new AbortController().signal, undefined, f.ctx);
-    expect(result.details).toMatchObject({ error: true, delivery: "no_reply" });
-    expect(questions).toEqual([expect.objectContaining({ text: "private text" })]);
   } finally { await f.cleanup(); }
 });
 

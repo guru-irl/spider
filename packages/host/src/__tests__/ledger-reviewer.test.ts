@@ -70,7 +70,7 @@ it.each(["reviewer disabled", "reviewer unavailable"] as const)("keeps the origi
   onTestFinished(() => db.close());
   db.exec(WORKTREE_SCHEMA);
   addRoamSchema(db, "worktree", "local");
-  const owner = { project: project.projectKey, sessionId: "parent", home: "native" } as const;
+  const owner = { project: project.projectKey, sessionId: "parent" } as const;
   db.prepare("UPDATE roam_meta SET store_key=?").run(owner.project);
   db.exec("INSERT INTO sessions(id, started_at, origin_machine) VALUES ('parent', 1, 'local')");
   installLedgerSchema(db);

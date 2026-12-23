@@ -27,7 +27,7 @@ vi.mock('node:child_process', async importOriginal => {
   const actual = await importOriginal<typeof import('node:child_process')>();
   return { ...actual, execFileSync: (...args: Parameters<typeof actual.execFileSync>) => {
     if (args[0] === 'ps' && args[1]?.[0] === '-U') return '';
-    if (appLayouts.has(args[0]) && args[1]?.[0] === '--version') return 'herdr-app 0.1.12';
+    if (appLayouts.has(args[0]) && args[1]?.[0] === '--version') return 'herdr-app 0.1.21';
     return actual.execFileSync(...args);
   } };
 });
@@ -65,7 +65,7 @@ test('setup preflight adopts a live replacement terminal without retiring or rel
   const target = { file, sessionId: id, cwd: f.h.root, name: 'Session', spaceName: 'Group', spaceOrder: 0, sessionOrder: 0, extensionArguments: [] };
   await writePrivateJson(join(root, 'spaces/spaces.json'), { version: 1, spaces: [{ name: 'Group', id: 'group', adopted: false }], tabs: [{ target, placement: { space: 'group', tab: 'old-tab', terminal: 'old-terminal' }, result: { pid: 999999, startIdentity: 'old', sessionId: id, sessionFile: file, cwd: f.h.root }, failure: null }], intents: [], retired: [], focused: true });
   const script = join(f.h.root, 'reconcile-app.mjs'), binary = join(f.h.root, 'reconcile-app'), commands = join(f.h.root, 'reconcile-commands');
-  await writeFile(script, `import { appendFileSync } from 'node:fs';\nconst a=process.argv.slice(2);\nif(a[0]==='--version') console.log('herdr-app 0.1.12');\nelse if(a[0]==='ls') console.log(JSON.stringify({spaces:[{id:'group',name:'Group',tabs:[{id:'tab',name:'Group',terminals:[{terminal:${JSON.stringify(address)}}]}]}]}));\nelse { appendFileSync(${JSON.stringify(commands)},a.join(' ')+'\\n'); console.log('{}'); }\n`);
+  await writeFile(script, `import { appendFileSync } from 'node:fs';\nconst a=process.argv.slice(2);\nif(a[0]==='--version') console.log('herdr-app 0.1.21');\nelse if(a[0]==='ls') console.log(JSON.stringify({spaces:[{id:'group',name:'Group',tabs:[{id:'tab',name:'Group',terminals:[{terminal:${JSON.stringify(address)}}]}]}]}));\nelse { appendFileSync(${JSON.stringify(commands)},a.join(' ')+'\\n'); console.log('{}'); }\n`);
   await writeFile(binary, `#!/bin/sh\nexec '${process.execPath}' '${script}' "$@"\n`, { mode: 0o700 });
   f.request.config.app.binary = binary;
   const parts = await f.ports.setupParts(f.request), before = await f.h.calls();
@@ -186,7 +186,7 @@ test('setup accepts a fresh new feed generation for the same live terminal and p
   const spaceRoot = join(root, 'spaces');
   await writePrivateJson(join(spaceRoot, 'spaces.json'), { version: 1, spaces: [{ name: 'Group', id: 'group', adopted: false }], tabs: [{ target, placement: { space: 'group', tab: 'tab', terminal: address }, result: { ...identity, sessionId: id, sessionFile: file, cwd: f.h.root }, failure: null, tabName: 'Group' }], intents: [], retired: [], focused: true });
   const script = join(f.h.root, 'read-layout.mjs'), binary = join(f.h.root, 'read-layout');
-  await writeFile(script, `if (process.argv[2] === '--version') console.log('herdr-app 0.1.12');\nelse console.log(JSON.stringify({spaces:[{id:'group',name:'Group',tabs:[{id:'tab',name:'Group',terminals:[{terminal:${JSON.stringify(address)}}]}]}]}));\n`);
+  await writeFile(script, `if (process.argv[2] === '--version') console.log('herdr-app 0.1.21');\nelse console.log(JSON.stringify({spaces:[{id:'group',name:'Group',tabs:[{id:'tab',name:'Group',terminals:[{terminal:${JSON.stringify(address)}}]}]}]}));\n`);
   await writeFile(binary, `#!/bin/sh\nexec '${process.execPath}' '${script}' "$@"\n`, { mode: 0o700 });
   f.request.config.app.binary = binary;
   const spaces = f.ports.spacePorts(f.request), reports: string[] = [];

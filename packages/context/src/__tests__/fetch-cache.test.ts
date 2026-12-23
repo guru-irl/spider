@@ -41,6 +41,55 @@ afterEach(() => {
 });
 
 describe("fetch cache", () => {
+  it("redacts downloaded pages and old cache hits before returning or caching them", async () => {
+    const cwd = repo();
+    const url = "https://example.test/secret-page.txt";
+    const secret = "ghp_" + "x".repeat(20);
+    vi.stubGlobal("fetch", vi.fn(async () => response(`<p>hello ${secret}</p>`)));
+    const first = await fetchAndConvert(url, undefined, { cwd });
+    const cache = join(onlyCacheDirectory(), entryName(url));
+    expect(first.markdown).not.toContain(secret);
+    expect(readFileSync(cache, "utf8")).not.toContain(secret);
+    writeFileSync(cache, `old ${secret}`);
+    const hit = await fetchAndConvert(url, undefined, { cwd });
+    expect(hit.cached).toBe(true);
+    expect(hit.markdown).not.toContain(secret);
+    expect(readFileSync(cache, "utf8")).not.toContain(secret);
+  });
+
+  it("rejects oversized downloads and cache entries without writing a prefix", async () => {
+    const cwd = repo();
+    const url = "https://example.test/large.txt";
+    vi.stubGlobal("fetch", vi.fn(async () => response("x".repeat(4 * 1024 * 1024 + 1))));
+    await expect(fetchAndConvert(url, undefined, { cwd })).rejects.toThrow(/4 MiB.*split/i);
+    const cache = join(onlyCacheDirectory(), entryName(url));
+    expect(existsSync(cache)).toBe(false);
+    writeFileSync(cache, "y".repeat(4 * 1024 * 1024 + 1));
+    await expect(fetchAndConvert(url, undefined, { cwd })).rejects.toThrow(/4 MiB.*split/i);
+    expect(statSync(cache).size).toBe(4 * 1024 * 1024 + 1);
+  });
+
+  it("accepts a large HTML response when its converted text fits the limit", async () => {
+    const cwd = repo();
+    const url = "https://example.test/large-markup";
+    const html = `<html><body><!--${"x".repeat(4 * 1024 * 1024 + 1)}--><p>Small article</p></body></html>`;
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(html, { headers: { "content-type": "text/html" } })));
+    const result = await fetchAndConvert(url, undefined, { cwd });
+    expect(result.markdown.trim()).toBe("Small article");
+    expect(readFileSync(join(onlyCacheDirectory(), entryName(url)), "utf8").trim()).toBe("Small article");
+  });
+
+  it("rejects unsafe URLs and labels before fetching or creating a cache", async () => {
+    const cwd = repo();
+    const secret = "ghp_" + "v".repeat(20);
+    const fetchPage = vi.fn(async () => response("safe"));
+    vi.stubGlobal("fetch", fetchPage);
+    await expect(fetchAndConvert(`https://example.test/${secret}`, undefined, { cwd })).rejects.toThrow(/URL.*credential/i);
+    await expect(fetchAndConvert("https://example.test/safe", secret, { cwd })).rejects.toThrow(/name.*credential/i);
+    expect(fetchPage).not.toHaveBeenCalled();
+    expect(existsSync(cacheRoot)).toBe(false);
+  });
+
   it("leaves a repository cache symlink and its target untouched", async () => {
     const cwd = repo();
     const url = "https://example.test/guide.txt";

@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import Database from "better-sqlite3";
 import { describe, expect, it } from "vitest";
@@ -732,10 +732,6 @@ describe("roaming SQL capture", () => {
     const digest = createHash("sha256");
     for (const scope of SCOPES) digest.update(scope).update("\0").update(GENERATED_CAPTURE_SQL[scope]).update("\0");
     expect(digest.digest("hex")).toBe("299e4b9c699c141c17aed46fbdee8bf4d1649ee8d8582b0bf813178b9fb57a12");
-    const spec = readFileSync(join(process.cwd(), "docs/superpowers/specs/2026-11-11-roaming-agents-design.md"), "utf8");
-    const sample = /```sql\n(CREATE TRIGGER roam_todos_uuid_fill[\s\S]*?)\n```/.exec(spec)?.[1];
-    expect(sample).toBeDefined();
-    expect(GENERATED_CAPTURE_SQL.worktree).toContain(sample);
   }, 5000);
 
   it("fails loudly when either SQLite writer is older than 3.42", () => {

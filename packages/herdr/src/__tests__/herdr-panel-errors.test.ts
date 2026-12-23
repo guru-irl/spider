@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Gurupungav Narayanan
 import { describe, expect, test } from 'vitest';
 import { runPanelScene } from './acceptance/i.js';
-import { describePanelProblems, panelConfigProblem } from '../../assets/mods/spider/data.js';
+import { describePanelProblems, panelConfigProblem } from '../../assets/mods/spider-panel/data.js';
 import type { SessionFeed, CoreId, TerminalId, TerminalAddress } from '../contracts.js';
 
 function feed(id: string): SessionFeed {

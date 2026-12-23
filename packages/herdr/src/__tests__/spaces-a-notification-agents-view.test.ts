@@ -1,17 +1,13 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { expect, it, vi } from 'vitest';
-import { loadPublishedSpacesARecipe, loadSpacesAFiles, replaySpacesARecipe, type SpacesAVersion } from './spaces-a-fixture.js';
-import * as sound from '../../assets/mods/spider/sound.js';
-import { notificationAgentPatches } from '../look/notification-patches.js';
+import { readFileSync } from 'node:fs';
+import * as quickExit from '../../assets/agents/quick-exit.js';
+type SpacesAVersion = '0.1.21';
+import * as sound from '../../assets/mods/spider-panel/sound.js';
 
 function fixture(version: SpacesAVersion, sharedState = new Map<string, unknown>(), checking = false) {
-  const recipe = loadPublishedSpacesARecipe(version);
-  let source = replaySpacesARecipe(version, loadSpacesAFiles(version), recipe.aFragments, recipe).agents!['main.js']!;
-  for (const patch of notificationAgentPatches) {
-    if (source.split(patch.anchor).length !== 2) throw new Error(`expected one anchor for ${patch.id}`);
-    source = source.replace(patch.anchor, `/* spider-look:${patch.id} */${patch.replacement}`);
-  }
+  let source = readFileSync(new URL('../../assets/mods/spider-agents/main.js', import.meta.url), 'utf8');
   source = source.replace(/^(?:\/\* spider-look:[a-z0-9-]+ \*\/)*import .*;\s*$/gm, '').replace('export default class ', 'class ').replaceAll('export function ', 'function ');
   const toasts: unknown[] = [];
   const calls: string[] = [], props: any = { feedRoot: '/fixture/feeds', nodePath: '/fixture/node', notifications: { sound: true } };
@@ -20,7 +16,8 @@ function fixture(version: SpacesAVersion, sharedState = new Map<string, unknown>
   const cx: any = { timer, notify() {}, spawn(fn: Function) { const result = Promise.resolve().then(() => fn(cx)); result.catch(() => {}); return result; } };
   const herdr: any = { checking: () => checking, notify: (payload: unknown) => toasts.push(payload), playSound: (sound: string) => { calls.push(sound); if (state.failSound) throw new Error('device unavailable'); } };
   const ports: any = {
-    View: class {}, ...sound, spiderPlaySound: herdr.playSound, spiderPostToast: herdr.notify, props: () => props, herdr, shared: (key: string) => sharedState.get(key), setShared: (key: string, value: unknown) => sharedState.set(key, value),
+    View: class {}, ...sound, ...quickExit, openOverlay() {}, closeOverlay() {}, layout: () => ({}), window: () => ({}),
+    createMoveDisplays: () => ({ tick() {}, observe() {}, value: () => null, hasLive: () => false, close() {} }), globalThis: { window: {} }, spiderPlaySound: herdr.playSound, spiderPostToast: herdr.notify, props: () => props, herdr, shared: (key: string) => sharedState.get(key), setShared: (key: string, value: unknown) => sharedState.set(key, value),
     createFeedReader: () => ({ read: async () => { state.reads++; return structuredClone(state); }, close: async () => {} }),
     watchFolder: () => { const p: any = new Promise(() => {}); p.cancel = () => {}; return p; },
     exec: async () => ({}), fetch: async () => ({}), FEED_REFRESH_MS: 5000,
@@ -36,7 +33,7 @@ function fixture(version: SpacesAVersion, sharedState = new Map<string, unknown>
 }
 const notice = (id: string, urgency: string) => ({ id, kind: 'intentional', urgency, createdAt: Date.now() });
 
-for (const version of ['0.1.13', '0.1.16'] as const) {
+for (const version of ['0.1.21'] as const) {
   it(`${version}: performs no sound observation during mod checking`, async () => {
     const a = fixture(version, new Map(), true); await a.ready();
     expect(a.state.reads).toBe(0);
@@ -146,7 +143,7 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
   });
 }
 
-for (const version of ['0.1.13', '0.1.16'] as const) {
+for (const version of ['0.1.21'] as const) {
   it(`${version}: one exact toast per decision or report and no toast for an internal notice`, async () => {
     const shared = new Map<string, unknown>(), a = fixture(version, shared), b = fixture(version, shared);
     a.props.notifications.sound = b.props.notifications.sound = false;

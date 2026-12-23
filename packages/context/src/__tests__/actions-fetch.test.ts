@@ -31,6 +31,7 @@ describe("fetch action", () => {
     expect(hits[0].chunk.toLowerCase()).toContain("retry");
 
     expect(r.details.chunks).toBeGreaterThan(0);
+    expect((ctx.db.prepare("SELECT COUNT(*) AS n FROM embed_queue WHERE owner_kind = 'content'").get() as any).n).toBe(r.details.chunks);
     expect(r.details.urls).toContain("http://example.test/doc");
     expect(r.details.sources).toContain("web");
   });

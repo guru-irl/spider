@@ -16,7 +16,6 @@ const files = [
   "packages/db-core/src/roam/descriptors.ts",
   "packages/db-core/src/roam/ledger-descriptors.ts",
   "packages/db-core/src/roam/generated.ts",
-  "packages/db-core/src/roam/generated-v15.ts",
   "packages/db-core/src/schema-version.ts",
   "packages/db-core/src/session-row-keys.ts",
   "packages/db-core/src/ledger-row-keys.ts",
@@ -26,7 +25,6 @@ const files = [
   "packages/db-core/src/ledger-publication-schema.ts",
 ];
 const v14 = "packages/db-core/src/roam/generated.ts";
-const v15 = "packages/db-core/src/roam/generated-v15.ts";
 const descriptors = "packages/db-core/src/roam/descriptors.ts";
 
 function fixture() {
@@ -138,19 +136,15 @@ it.each([false, true])("never repairs altered v14 bytes (check=%s)", async (chec
   const original = contents(root, v14);
   expect(blob(original)).toBe("a0058b0e0a26b3844ab9886e6f2c309c8e89a1b5");
   fs.writeFileSync(join(root, v14), original + "// altered\n");
-  fs.writeFileSync(join(root, v15), "untouched\n");
   await expect(run(root, check)).rejects.toThrow(/v14|generated\.ts/);
   expect(contents(root, v14) === original + "// altered\n").toBe(true);
-  expect(contents(root, v15)).toBe("untouched\n");
 });
 
 it.each([false, true])("does not recreate missing v14 evidence (check=%s)", async (check) => {
   const root = fixture();
   fs.rmSync(join(root, v14));
-  fs.writeFileSync(join(root, v15), "untouched\n");
   await expect(run(root, check)).rejects.toThrow(/v14|generated\.ts/);
   expect(fs.existsSync(join(root, v14))).toBe(false);
-  expect(contents(root, v15)).toBe("untouched\n");
 });
 
 it.each(["ordinary", "optional"] as const)("rejects %s descriptor drift against the historic bytes", async (kind) => {
@@ -168,55 +162,25 @@ it.each([
   drift(root, kind, true);
   const changed = contents(root, v14);
   expect(blob(changed)).not.toBe("a0058b0e0a26b3844ab9886e6f2c309c8e89a1b5");
-  fs.writeFileSync(join(root, v15), "untouched\n");
   await expect(run(root, check)).rejects.toThrow(/v14|generated\.ts/);
   expect(contents(root, v14) === changed).toBe(true);
-  expect(contents(root, v15)).toBe("untouched\n");
 });
 
-it("selects v14 and v15 explicitly even if the generator default changes", async () => {
+it.each([false, true])("verifies v14 without writing any files (check=%s)", async (check) => {
   const root = fixture();
-  const original14 = contents(root, v14);
-  const original15 = contents(root, v15);
-  fs.writeFileSync(join(root, "packages/db-core/src/schema-version.ts"), "export const SCHEMA_VERSION = 15 as const;\n");
-  await expect(run(root, false)).resolves.toBeUndefined();
-  expect(contents(root, v14) === original14).toBe(true);
-  expect(contents(root, v15) === original15).toBe(true);
-});
-
-it.each(["hard link", "symbolic link"])("does not overwrite v14 through a v15 %s", async (kind) => {
-  const root = fixture();
-  const original14 = contents(root, v14);
-  const original15 = contents(root, v15);
-  fs.rmSync(join(root, v15));
-  if (kind === "hard link") fs.linkSync(join(root, v14), join(root, v15));
-  else fs.symlinkSync("generated.ts", join(root, v15));
-  await expect(run(root, false)).resolves.toBeUndefined();
-  expect(contents(root, v14) === original14).toBe(true);
-  expect(contents(root, v15) === original15).toBe(true);
-});
-
-it("rejects v14 pointing at the v15 destination", async () => {
-  const root = fixture();
-  const original14 = contents(root, v14);
-  fs.writeFileSync(join(root, v15), original14);
-  fs.rmSync(join(root, v14));
-  fs.symlinkSync("generated-v15.ts", join(root, v14));
-  await expect(run(root, false)).rejects.toThrow(/v14|generated\.ts/);
-  expect(contents(root, v14) === original14).toBe(true);
-  expect(contents(root, v15) === original14).toBe(true);
-});
-
-it("checks v15 and regenerates only v15 when it is stale", async () => {
-  const root = fixture();
-  const original14 = contents(root, v14);
-  const original15 = contents(root, v15);
-  fs.writeFileSync(join(root, v15), "stale\n");
-  await expect(run(root, true)).rejects.toThrow(/generated-v15\.ts/);
-  expect(contents(root, v15)).toBe("stale\n");
+  const original = contents(root, v14);
   const writes: string[] = [];
-  await expect(run(root, false, writes)).resolves.toBeUndefined();
-  expect(writes).not.toContain(v14);
-  expect(contents(root, v14) === original14).toBe(true);
-  expect(contents(root, v15) === original15).toBe(true);
+  await expect(run(root, check, writes)).resolves.toBeUndefined();
+  expect(writes).toEqual([]);
+  expect(contents(root, v14)).toBe(original);
+});
+
+it("rejects v14 when it is a symbolic link", async () => {
+  const root = fixture();
+  const original = contents(root, v14);
+  fs.writeFileSync(join(root, "copy.ts"), original);
+  fs.rmSync(join(root, v14));
+  fs.symlinkSync(join(root, "copy.ts"), join(root, v14));
+  await expect(run(root, false)).rejects.toThrow(/v14|generated\.ts/);
+  expect(contents(root, v14)).toBe(original);
 });

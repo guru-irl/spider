@@ -1,0 +1,58 @@
+# Deploy Spider from the Mac hub
+
+Use the Mac checkout with its existing dependencies. This command uses the seven peers in the hub's roaming configuration. It reuses each installation's native dependencies, so use a release compatible with the installed Node and native modules. Run only one deployment at a time. Use a tarball you built and trust: its code runs on all eight machines.
+
+## Build the tarball
+
+From the checkout root:
+
+```sh
+npm_config_offline=true npm run build
+out=$(mktemp -d "$HOME/spider-release.XXXXXXXX")
+archive="$out/$(npm_config_offline=true npm pack --silent --ignore-scripts --pack-destination "$out")"
+printf '%s\n' "$archive"
+```
+
+Save the printed absolute path. Use the checkout's CLI for the first deployment because the installed CLI may predate this command.
+
+## Try the migration
+
+Run from the controller Pi's Herdr terminal. If launching from a separate shell, set `SPIDER_DEPLOY_CONTROLLER` to the controller's Herdr terminal address so that it restarts last.
+
+```sh
+node dist/roam/cli.mjs roam deploy --release "$archive" --trial
+```
+
+The command submits a launchd job and prints its log path. Submission does not mean the deployment succeeded. The job stops the box supervisors, Pi, and Steamer's timers. It syncs roaming changes, stops the hub service, backs up the databases, and switches the release. The job migrates copies of the databases and switches back before restarting. A trial starts the hub service, then the box supervisors. The supervisors launch their local running homes. The job restores the previously active router timers, replays the other saved sessions, and restarts the controller last. One-shot children have up to 120 seconds to finish. The job lists interrupted children and their transcript paths in `children.json` next to the log. It does not replay their tasks.
+
+Read the printed log after restart. Look for `Complete` and the run ID. If the original shell is gone, the default log location is `~/.pi/agent/spider/roam/deploy/<run-id>/deploy.log`. The trial removes its database copies after the restart attempts, even if the trial fails. It keeps logs and run metadata. A site with an earlier step still running keeps its copies and reports why cleanup did not run.
+
+For schema-15 stores, inspect `already-migrated.json` in the hub's run directory. It lists each active store's machine, path, scope, open Ledger work, held rows, total Ledger events, and newest event time. The newest time is `null` when the store has no events. These counts describe the collection cut after the initial sync. Sync can deliver Ledger rows and update proofs before or after that cut. The migration steps do not change a migrated store. The runner verifies the trial copy against its stopped source and checks both files again during the conversion passes.
+
+The report replaces the v14 todo-count checker for a v15 redeploy. The old checker compares legacy todos with converted work and cannot check a v15-to-v15 run. The report's counts are useful for comparison but do not replace a row-by-row or digest comparison of the Ledger, held, and proof tables.
+
+## Deploy the same tarball
+
+From the checkout root, use the saved path:
+
+```sh
+node dist/roam/cli.mjs roam deploy --release /absolute/path/to/the.tgz
+```
+
+This switches the release and migrates legacy databases. Stores already at schema 15 are checked and reported without re-conversion. Starting this command is the approval. Future runs can use `spider roam deploy --release /absolute/path/to/the.tgz`.
+
+The runner stops before commit if it finds an unknown or incomplete store, a mismatched catalog binding, or a mixture of active legacy and migrated stores. It names the store in the error. A later schema release needs an explicit conversion path in the deploy runner before it can use this command.
+
+After every site completes the repository pass, the runner commits the migration. It starts and checks the hub first, then starts the box supervisors. A box supervisor launches its local running homes as it starts. The runner starts both router timers once their service is active. The autostart timer launches the router. The runner waits up to five minutes for each supervisor-owned home to appear and up to eight minutes for the router's first launch. A transient refusal permits one more wait. The runner checks that the same process remains live for at least 35 seconds, then restores its keep setting and saved pane labels. It warns if the supervisor's argv differs from the saved launch. The runner replays other saved sessions unless a live process already owns the session. The controller restarts last.
+
+## If the job fails
+
+Before live migration, the runner reverts the installation and restarts the original sessions. If live migration fails before every site has finished the repository pass, no session has restarted, so the runner restores eligible legacy database copies, including WAL and shared memory, and reverts the installation. It does not restore schema-15 or newer backups, unversioned backups, or older backups that already contain Ledger migration tables. A site whose restore or revert fails stays stopped, and the restore refuses to run while an earlier step on that site is still running. After the repository pass completes everywhere, the runner never restores or reverts over newer writes. If a session exits with a known transient refusal while the service is active, the runner retries a deploy-launched session once or waits for its supervisor or timer to retry. It reports each remaining failure as `committed; restart incomplete for <site>/<session>: <reason>` after attempting the other sites and the controller. If the router service fails, the report names the stopped timers. Start those timers after repairing the service. A failed recovery is reported separately. Do not start a second deployment over an incomplete recovery.
+
+The controller is not reopened while the hub service is down. Repair and start the hub service, then verify that no live process owns the controller session. Reopen the session in a Herdr terminal using its saved working directory, arguments, and environment from the controller record in `agents.json`. Restore its keep setting and pane labels as needed.
+
+Each site keeps its own private `<global-root>/roam/deploy/<run-id>/` directory. `stores.json` maps database paths to files in `backup/`. `agents.json` contains private launch arguments and environment values. `restart-launched/` records each launch attempt so a later recovery pass waits for it instead of launching again. A launch with an unknown terminal address is not replayed within the same run. Keep these directories private. The old installation stays beside the active package as `<package>.before-<run-id>` after a successful apply.
+
+## Existing native Ledger work
+
+If two catalog entries point to the same native database, Ledger keeps the project label already stored with the work. Sessions can read and edit their own work without rewriting it. If a native conversion was interrupted after commit, opening the database retries readback before Ledger accepts edits. A `Ledger conversion unfinished` error names the database that could not complete readback.

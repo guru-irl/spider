@@ -185,7 +185,7 @@ A Ledger workstream belongs to its owning parent session. Active states are Next
 
 Reads default to five summaries and cap a page at 20. The combined encoded text and details are limited to 8 KiB. Use the returned cursor with the same operation and selectors for another page. Search kinds `ledger` and `status` find work and exact published reports within the caller's authorized scope. For dated search, select `ledger`, `status`, or both. `since` is inclusive and `until` is exclusive. Filters and IDs do not grant access.
 
-A status report is a dated publication based on a Ledger snapshot. `status op:"refresh"` requests an update; its receipt does not establish publication. `status op:"view"` reads the latest publication, and `op:"history"` lists earlier versions. A status read does not publish or notify. A later fact can make the latest report stale. Earlier reports and their evidence references remain unchanged. Older status reports are separate, authorized read-only history, not Ledger publications. Reports pruned by older versions are not reconstructed from conversations.
+A status report is a dated publication based on a Ledger snapshot. `status op:"refresh"` requests an update; its receipt does not establish publication. If the latest version already covers the current facts, refresh names that version instead of drafting another one. When a snapshot requires more than 63 work sections, Spider builds a factual summary from the Ledger instead of calling a model for each section. This summary keeps each required section and its evidence but does not apply custom writing instructions. `status op:"view"` reads the latest publication, and `op:"history"` lists earlier versions. A status read does not publish or notify. A later fact can make the latest report stale. Earlier reports and their evidence references remain unchanged. Older status reports are separate, authorized read-only history, not Ledger publications. Reports pruned by older versions are not reconstructed from conversations.
 
 `status op:"preferences"` reads the active parent session's settings. If the saved settings are unreadable, this call returns an error and reports use defaults. Include `instructions` for a writing note of up to 512 UTF-8 bytes after trimming, `table` for a boolean layout choice, or both. An empty note and `false` restore the defaults. A change applies to the next automatic draft and the next view, not to earlier result cards. It does not request a draft. The note goes to the section writers and the overview editor. If a call has no room for it, the reporter keeps the facts and omits the note for that call. The next successful `status view` warns the primary agent unless the session has reloaded or switched. The table uses the published fields independently of the note.
 
@@ -226,11 +226,9 @@ The global-only `conversations.enabled` setting defaults to `true`. To turn it o
 | `memory` | Use `pending`, `approve`, `reject`, `status`, or `forget`. |
 | `models` | Show effective assignments. Expand for provider references, sources and supported levels. Use `worker_complex` for the complex worker profile. `op:"set"` sets a global role default. `control models clear` with `op:"clear"` removes a local role override. |
 | `stats` | Show token savings and row counts. |
-| `insights` | Inspect the learning graph. |
 | `skill` | Use `sub:"curate"` to run curation, with optional `force` and `consolidate`. |
 | `migrate` | Preview legacy data migration. `apply:true` backs up the data and applies the migration. |
 | `bind`, `unbind` | Set or remove a session's worktree binding. |
-| `upstream-watch` | Inspect vendored upstream changes or mark a reviewed baseline. |
 
 ### Slash commands and overlays
 
@@ -240,7 +238,6 @@ The global-only `conversations.enabled` setting defaults to `true`. To turn it o
 | `/search <query>` | Run a unified search. |
 | `/memory` | Read active memory. |
 | `/doctor` | Check health. |
-| `/insights` | Inspect the learning graph. |
 | `/usage` | Open the local usage dashboard in a parent pi session. |
 | `/learn <note>` | Queue a prompt to distill a skill, without approving it. |
 | `/bind <path>` | Bind the session to a worktree. |
@@ -330,7 +327,7 @@ By default, `memory.snapshotCharCap` does not limit active memory injected into 
 
 | Tier | Location | Data |
 | --- | --- | --- |
-| Global | `~/.pi/agent/spider/spider.db` | Global memory, project registry, bindings, messages, insights, model stats, run routes, upstream baselines. |
+| Global | `~/.pi/agent/spider/spider.db` | Global memory, project registry, bindings, messages, historical insights rows, model stats, run routes, upstream baselines. |
 | Repository | `<git-common-dir>/spider/repo.db` | Memory, skills, embeddings, curator state, skill review queue. |
 | Worktree | `<worktree>/.spider/project.db` | Sessions, runs, Ledger work and reports, content, events, embeddings. |
 

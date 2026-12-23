@@ -32,15 +32,11 @@ import { admitDeploy, deployEnrolled, deployGeneration as readPauseGeneration, d
 import { discoverSessions, selectedProcessInventory } from '@spider/herdr/spaces/discovery';
 import { launchSession } from '@spider/herdr/sessions/launcher';
 import { resolveLaunchSource, launchFlagTakesValue } from '@spider/herdr/sessions/launch-environment';
-import { applyLookPatches, selectLookPatches, applyModPatches, hasNativeLookFeatures, isSpacesALookVersion, lookCloneKinds, type AdditionalLookPatches, type LookModKind, type LookPatch, type HerdrClones, type LookPatchSet } from '@spider/herdr/look/patches';
-import { notificationAgentPatches } from '@spider/herdr/look/notification-patches';
-import { applyCrossMachinePatches, crossMachineKinds, selectCrossMachinePatches, type CrossMachineLookRecipe } from '@spider/herdr/look/cross-machine';
 import { buildGlassLayout } from '@spider/herdr/look/layout';
 import { inspectRailEntries, readRailEntries } from '@spider/herdr/look/rail-entries';
-import { LEGACY_SPIDER_LAYOUT_KEYS, SPIDER_LAYOUT, SPIDER_LAYOUT_KEYS, layoutSelectionPath, spiderLayoutPath } from '@spider/herdr/look/names';
+import { SPIDER_LAYOUT, layoutSelectionPath, spiderLayoutPath } from '@spider/herdr/look/names';
 import { readLayoutSelection } from '@spider/herdr/setup/layout-rename';
 import { prepareFonts } from '@spider/herdr/look/fonts';
-import { stageItalicNames, stageSharpIcons } from '@spider/herdr/look/sharp-icons';
 import { checkThemeContrast, type PiThemeData } from '@spider/herdr/look/contrast';
 import { readGlobalHerdrTemplateFiles } from '@spider/herdr/templates/register';
 import { inspectHerdrShortcutCollisions } from '@spider/herdr/shortcuts/register';
@@ -51,9 +47,8 @@ import { paths } from '@spider/db-core';
 import { doctorHerdr, checkNodeVersion, paneCoreVersionSupported, inspectPaneCommands, inspectPaneServiceState, checkManagedKeyBindings, probeLaunch, type DoctorParts, type DoctorItem, type DoctorFailure, type DoctorInformation, type LaunchObservation, type RuntimeInventory } from '@spider/herdr/setup/doctor';
 import { createDoctorFeedInspection } from './doctor-feeds.js';
 import { sessionFeedIsFresh } from '@spider/herdr/feed/freshness';
-import { rejectSymlinks, snapshot, digest, managedProjection, rootNotesValue, readJournal, saveJournal, withSetupLock, validateFiles, prepareBackups, applyFiles, missingKeyMapMessage, RETIRED_PANE_PICKER_KEYS, type KeyBinding, type KeyFields, type KeySections } from '@spider/herdr/setup/backup';
+import { rejectSymlinks, snapshot, digest, managedProjection, rootNotesValue, readJournal, saveJournal, withSetupLock, validateFiles, prepareBackups, applyFiles, missingKeyMapMessage, type KeyBinding, type KeySections } from '@spider/herdr/setup/backup';
 import { CoreOnlySetupError, runtimeInstallPath, standardHerdrConfigPath, type SetupRequest, type SetupParts, type SetupContext, type CutoverResult, type InstallFile, type RuntimeRootObservation, type ProbeTarget } from '@spider/herdr/setup/installer';
-import { planToastFiles } from '@spider/herdr/setup/toast';
 import { reportCatalog, type ReportAdapters } from '../reports.js';
 import { observeReportSpaces } from './report-spaces.js';
 import { localReportPreview } from './report-preview.js';
@@ -383,11 +378,8 @@ export { rewriteImportPrefix } from './imports.js';
 type StagedFile = Pick<InstallFile, 'path' | 'bytes' | 'mode' | 'terminalKeys' | 'keys' | 'observedTargetHash'>;
 const SPACE_ICONS_MOD = 'spider-space-icons';
 
-const nativeKeyCandidates: Readonly<Record<string, KeySections>> = {
-  '0.1.13': { terminal: { 'cmd-f': 'terminal.search' }, global: { 'cmd-m': 'window.minimize' } },
-  '0.1.16': { terminal: { 'cmd-f': 'terminal.search', 'cmd-a': 'terminal.select_all' }, global: { 'cmd-m': 'window.minimize' } },
-};
-function pendingNativeKeys(release: string, bytes: Buffer | null): KeySections {
+const nativeKeyCandidates: KeySections = { terminal: { 'cmd-f': 'terminal.search', 'cmd-a': 'terminal.select_all' }, global: { 'cmd-m': 'window.minimize' } };
+function pendingNativeKeys(bytes: Buffer | null): KeySections {
   let current: Record<string, unknown>;
   try {
     const parsed: unknown = JSON.parse(bytes?.toString('utf8') ?? '{}');
@@ -395,13 +387,13 @@ function pendingNativeKeys(release: string, bytes: Buffer | null): KeySections {
     current = parsed as Record<string, unknown>;
   } catch { throw new HerdrError('key-binding-conflict', 'The keys file is malformed'); }
   const sections = Object.values(current).filter((value): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value));
-  return Object.fromEntries(Object.entries(nativeKeyCandidates[hasNativeLookFeatures(release) ? '0.1.16' : release] ?? {}).flatMap(([section, bindings]) => {
+  return Object.fromEntries(Object.entries(nativeKeyCandidates).flatMap(([section, bindings]) => {
     const missing = Object.fromEntries(Object.entries(bindings).filter(([key]) => !sections.some(value => Object.hasOwn(value, key))));
     return Object.keys(missing).length ? [[section, missing]] : [];
   }));
 }
 
-export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly<NodeJS.ProcessEnv> = process.env, additionalPatches: AdditionalLookPatches = {}, reports: Pick<ReportAdapters, 'openPreview'> = {},
+export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly<NodeJS.ProcessEnv> = process.env, reports: Pick<ReportAdapters, 'openPreview'> = {},
   resumePorts: { processInventory?: typeof createProcessInventory } = {}): HerdrCliPorts & { spacePorts(request: SetupRequest): SpaceSetupPorts; roamPresentations(): Promise<RoamPresentationPorts>; dispose(): Promise<void> } {
   const globalRoot = env.SPIDER_GLOBAL_ROOT ?? paths.globalRoot;
   let panes: Promise<PaneRuntime> | undefined;
@@ -418,44 +410,20 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
     let hc = clients.get(key); if (!hc) { hc = createHcClient({ binary: key, env }); clients.set(key, hc); } return hc;
   };
   const appEnv = (request: SetupRequest) => ({ ...env, HERDR_APP_HOME: request.config.app.home });
-  const toastAvailable = async (release: string | undefined, appHome: string) => release ? (await planToastFiles(release, appHome, join(packageRoot, 'packages/herdr/assets/toast'))).length > 0 : false;
-  const additionalFor = (release: string | undefined) => isSpacesALookVersion(release) ? additionalPatches[release] ?? {} : {};
-  const auxiliaryModIds = (selected: (LookPatchSet & { crossMachine?: CrossMachineLookRecipe }) | undefined) => [
-    ...PANE_ENTRY_MODS.filter(name => selected?.crossMachine || name === 'spider-pane-waiting'),
-    ...(selected?.mods.menu ? ['spider-menu'] : []),
-    ...(selected?.crossMachine || additionalFor(selected?.upstreamVersion)['new-menu'] ? ['spider-new-menu'] : []),
-  ];
-  const modNames = (selected: (LookPatchSet & { crossMachine?: CrossMachineLookRecipe }) | undefined, hasToast: boolean) => [
-    'agents', 'spaces', 'pane', 'tabs', 'panel', 'rail', 'reports', 'chrome', 'picker', 'space-icons',
-    ...auxiliaryModIds(selected).map(name => name.slice('spider-'.length)),
-    ...(hasToast ? ['toast'] : []),
-  ];
+  const auxiliaryModIds = [...PANE_ENTRY_MODS, 'spider-menu', 'spider-new-menu'];
+  const modNames = ['agents', 'spaces', 'pane', 'tabs', 'panel', 'rail', 'reports', 'chrome', 'picker', 'space-icons',
+    ...auxiliaryModIds.map(name => name.slice('spider-'.length)), 'toast'];
   const filesFor = async (files: readonly StagedFile[], context: SetupContext): Promise<InstallFile[]> => Promise.all(files.map(async file => ({ ...file, expected: file.terminalKeys || file.keys ? (await snapshot(file.path)).hash : context.installed[file.path] ?? null, collision: file.terminalKeys || file.keys ? 'key' as const : 'clone' as const })));
-  const moveSidebarFiles = async (appHome: string, release?: string): Promise<StagedFile[]> => {
-    if (release !== '0.1.18') return [];
-    const assets = join(packageRoot, 'packages/herdr/assets'), directory = join(appHome, 'mods/spider-agents');
-    const copies = [['agents/move-rows.js', 'move-rows.js'], ['shared/move-progress.js', 'shared/move-progress.js']] as const;
-    return Promise.all(copies.map(async ([asset, path]) => ({
-      path: join(directory, path), bytes: await readFile(join(assets, asset)),
-    })));
-  };
-  const panelFiles = async (release?: string, paneEnabled = false) => {
-    const assets = join(packageRoot, 'packages/herdr/assets');
-    const files = await assetFiles(join(assets, 'mods/spider'));
-    const main = files.find(file => file.relative === 'main.js');
-    if (!main) throw new HerdrError('picker-assets-missing', 'The packaged panel is incomplete');
-    // The native records patch Spider-owned sources, not built-in mod copies.
-    for (const patch of [...(hasNativeLookFeatures(release) ? ['native-panel-0.1.16.json'] : []), ...(paneEnabled ? ['pane-panel-b.json'] : [])]) {
-      const patches = JSON.parse(await readFile(join(assets, 'look', patch), 'utf8')) as LookPatch[];
-      main.bytes = Buffer.from(applyModPatches({ 'main.js': main.bytes.toString('utf8') }, patches, 'panel')['main.js']);
-    }
+  const panelFiles = async () => {
+    const files = await assetFiles(join(packageRoot, 'packages/herdr/assets/mods/spider-panel'));
+    if (!files.some(file => file.relative === 'main.js')) throw new HerdrError('picker-assets-missing', 'The packaged panel is incomplete');
     return files;
   };
   const railFiles = async (appHome: string): Promise<StagedFile[]> => {
     const assets = join(packageRoot, 'packages/herdr/assets'), directory = join(appHome, 'mods/spider-rail');
     const files = await assetFiles(join(assets, 'mods/spider-rail'));
-    files.push({ relative: 'data.js', bytes: await readFile(join(assets, 'mods/spider/data.js')) },
-      { relative: 'shared/feed.js', bytes: await readFile(join(assets, 'shared/feed.js')) });
+    files.push({ relative: 'data.js', bytes: await readFile(join(assets, 'mods/spider-panel/data.js')) });
+    files.push({ relative: 'shared/feed.js', bytes: await readFile(join(assets, 'shared/feed.js')) });
     return files.map(file => ({ path: join(directory, file.relative), bytes: file.bytes }));
   };
   const spaceIconsFiles = async (appHome: string): Promise<StagedFile[]> => {
@@ -465,7 +433,7 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
     for (const name of ['shared/italic.js', 'shared/look.js']) files.push({ relative: name, bytes: await readFile(join(assets, name)) });
     return files.map(file => ({ path: join(directory, file.relative), bytes: file.bytes }));
   };
-  const pickerFiles = async (request: SetupRequest, context: SetupContext, fonts: Awaited<ReturnType<typeof prepareFonts>>['families'], modIds: readonly string[], inspection = false, release?: string): Promise<{ path: string; bytes: Buffer; mode?: number }[]> => {
+  const pickerFiles = async (request: SetupRequest, context: SetupContext, fonts: Awaited<ReturnType<typeof prepareFonts>>['families'], inspection = false): Promise<StagedFile[]> => {
     const assets = join(packageRoot, 'packages/herdr/assets'), mods = join(request.config.app.home, 'mods');
     const picker = context.modProps.find(copy => copy.props.modId === 'spider-picker');
     if (!picker || resolve(picker.directory) !== resolve(mods, 'spider-picker')) throw new HerdrError('missing-mod-id', 'Picker needs validated installed mod props');
@@ -480,49 +448,19 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
     catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw new HerdrError('picker-assets-missing', 'The packaged picker is incomplete'); throw error; }
     if (['main.js', 'model.js', 'mod.json'].some(name => !sources.some(file => file.relative === name))) throw new HerdrError('picker-assets-missing', 'The packaged picker is incomplete');
     if (sources.some(file => file.relative === 'config.json')) throw new HerdrError('picker-assets-invalid', 'Picker config must be generated during setup');
-    const references: { path: string; root: string; specifier: string }[] = [];
-    const paneEnabled = modIds.includes('spider-machine-picker');
-    const pickerPatches = hasNativeLookFeatures(release) ? JSON.parse(await readFile(join(assets, 'look/native-picker-0.1.16.json'), 'utf8')) as LookPatch[] : [];
-    if (paneEnabled) {
-      const nativeOnly = pickerPatches.findIndex(patch => patch.id === 'picker-native-no-service');
-      if (nativeOnly >= 0) pickerPatches.splice(nativeOnly, 1);
-      pickerPatches.push(...JSON.parse(await readFile(join(assets, 'look/pane-picker-b.json'), 'utf8')) as LookPatch[]);
-    }
-    const files: { path: string; bytes: Buffer; mode?: number }[] = sources.map(file => {
-      const path = join(picker.directory, file.relative), source = file.bytes.toString('utf8');
-      const rewritten = file.relative.endsWith('.js') ? rewriteImportPrefix(source, '../shared/', './shared/', path) : { source, references: [] };
-      for (const specifier of rewritten.references) references.push({ path, root: picker.directory, specifier });
-      const output = file.relative === 'main.js' ? applyModPatches({ 'main.js': rewritten.source }, pickerPatches, 'native picker')['main.js'] : rewritten.source;
-      return { path, bytes: file.relative.endsWith('.js') ? Buffer.from(output) : file.bytes };
-    });
-    const shared = await assetFiles(join(assets, 'shared')), agents = await assetFiles(join(assets, 'agents'));
-    const navSource = shared.find(file => file.relative === 'navigation.js'), children = agents.find(file => file.relative === 'children.js')?.bytes;
-    if (!navSource || !children) throw new HerdrError('picker-assets-missing', 'The packaged picker dependencies are incomplete');
-    const navigation = rewriteImportPrefix(navSource.bytes.toString('utf8'), '../agents/children.js', '../spider-children.js', join(assets, 'shared/navigation.js'));
-    if (navigation.references.length !== 1) throw new HerdrError('picker-assets-invalid', 'Navigation needs one declared children import');
-    let navigationSource = hasNativeLookFeatures(release)
-      ? applyModPatches({ 'navigation.js': navigation.source }, JSON.parse(await readFile(join(assets, 'look/native-navigation-0.1.16.json'), 'utf8')) as LookPatch[], 'native navigation')['navigation.js']
-      : navigation.source;
-    if (modIds.includes('spider-machine-picker')) navigationSource = applyModPatches({ 'navigation.js': navigationSource }, JSON.parse(await readFile(join(assets, 'look/pane-navigation-b.json'), 'utf8')) as LookPatch[], 'pane navigation')['navigation.js'];
+    const files: StagedFile[] = sources.map(file => ({ path: join(picker.directory, file.relative), bytes: file.bytes }));
+    const navigation = rewriteImportPrefix((await readFile(join(assets, 'shared/navigation.js'))).toString('utf8'), '../agents/children.js', '../spider-children.js');
+    const children = await readFile(join(assets, 'agents/children.js'));
     for (const name of ['spider-agents', 'spider-panel', 'spider-picker']) {
       const directory = join(mods, name);
       if (!context.modProps.some(copy => copy.props.modId === name && resolve(copy.directory) === resolve(directory))) throw new HerdrError('missing-mod-id', `Missing validated mod props: ${name}`);
-      const navPath = join(directory, 'shared/navigation.js');
-      files.push({ path: join(directory, 'spider-children.js'), bytes: children }, { path: navPath, bytes: Buffer.from(navigationSource) });
-      references.push({ path: navPath, root: directory, specifier: navigation.references[0] });
+      files.push({ path: join(directory, 'spider-children.js'), bytes: children }, { path: join(directory, 'shared/navigation.js'), bytes: Buffer.from(navigation.source) });
     }
     for (const name of ['diamond', 'heptagon', 'hexagon', 'octagon', 'pentagon', 'star', 'triangle']) files.push({ path: join(picker.directory, `space-${name}.svg`), bytes: await readFile(join(assets, 'agents', `space-${name}.svg`)) });
-    // Doctor compares config bytes. Put the hostname in the same position
-    // whether it came from installed props or was derived during inspection.
     const { localMachineName = localMachineLabel(), ...pickerProps } = picker.props;
-    const config = { ...pickerProps, localMachineName, version: 1, fonts, machines: request.config.machines, ...(paneEnabled ? { paneServiceConfigured: true } : {}), retention: { completedRows: request.config.limits.completedRows, completedHours: request.config.limits.completedHours } };
+    const config = { ...pickerProps, localMachineName, version: 1, fonts, machines: request.config.machines, paneServiceConfigured: true, retention: { completedRows: request.config.limits.completedRows, completedHours: request.config.limits.completedHours } };
     files.push({ path: configPath, mode: 0o600, bytes: Buffer.from(JSON.stringify(config, null, 2) + '\n') });
-    files.push(...await planPaneModFiles({ assetsRoot: assets, appHome: request.config.app.home, nodePath: picker.props.nodePath, cliPath: picker.props.cliPath, roamCliPath: join(packageRoot, 'dist/roam/cli.mjs'), fonts, modIds }));
-    const available = new Set([...files.map(file => resolve(file.path)), ...['feed.js', 'look.js', 'italic.js', 'open-failure.js', 'presentations.js', ...(paneEnabled ? ['pane-service-state.js'] : [])].map(name => resolve(picker.directory, 'shared', name))]);
-    for (const reference of references) {
-      const target = resolve(dirname(reference.path), reference.specifier), root = resolve(reference.root);
-      if (!target.startsWith(root + sep) || !available.has(target)) throw new HerdrError('picker-import-unresolved', `Unresolved installed import: ${reference.specifier}`);
-    }
+    files.push(...await planPaneModFiles({ appHome: request.config.app.home, nodePath: picker.props.nodePath, cliPath: picker.props.cliPath, roamCliPath: join(packageRoot, 'dist/roam/cli.mjs'), fonts, inspection }));
     return files;
   };
   const runtimeInventory = async (request: SetupRequest): Promise<RuntimeInventory> => {
@@ -639,219 +577,91 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
       },
     };
   };
-  const releaseLook = async (request: SetupRequest, stagedVersion?: string): Promise<LookPatchSet & { crossMachine?: CrossMachineLookRecipe }> => {
-    let appVersion: string;
+  const appVersion = async (request: SetupRequest): Promise<string> => {
+    let version: string | undefined;
     try {
       const output = execFileSync(request.config.app.binary, ['--version'], { env: appEnv(request), encoding: 'utf8', timeout: 5000, maxBuffer: 4096, stdio: ['ignore', 'pipe', 'pipe'] });
-      const match = /^herdr-app\s+(\S+)\s*$/.exec(output);
-      if (!match) throw new Error('Unrecognized version output');
-      appVersion = match[1];
-    } catch { throw new HerdrError('upstream-version-unavailable', 'Cannot determine the installed Herdr app version'); }
-    if (stagedVersion && appVersion !== stagedVersion) throw new HerdrError('upstream-version-mismatch', 'The Herdr version changed during setup; rerun setup');
-    const selected = selectLookPatches(JSON.parse(await readFile(join(packageRoot, 'packages/herdr/assets/look/patches.json'), 'utf8')) as LookPatchSet, appVersion);
-    if (!isSpacesALookVersion(appVersion)) return selected;
-    let records: unknown;
-    try { records = JSON.parse(await readFile(join(packageRoot, 'packages/herdr/assets/look/cross-machine-patches.json'), 'utf8')); }
-    catch { throw new HerdrError('cross-machine-recipe-missing', 'The packaged cross-machine records are missing or unreadable'); }
-    return { ...selected, crossMachine: selectCrossMachinePatches(records, appVersion) };
+      version = /^herdr-app\s+(\S+)\s*$/.exec(output)?.[1];
+    } catch { /* Report the version failure below. */ }
+    if (!version) throw new HerdrError('upstream-version-unavailable', 'Cannot determine the installed Herdr app version');
+    if (version !== '0.1.21') throw new HerdrError('upstream-version-mismatch', `Found Herdr app ${version}; setup requires 0.1.21.`);
+    return version;
   };
-  const optionalPickerLook = async (request: SetupRequest, stagedVersion?: string) => {
-    try { return await releaseLook(request, stagedVersion); }
-    catch (error) {
-      if (error instanceof HerdrError && error.code === 'upstream-version-unavailable') return undefined;
-      throw error;
-    }
-  };
-  const pickerVersionMessage = 'Cross-machine picker was not installed or updated because the app version could not be determined. Existing picker files and other picker bindings are left in place.';
-  const isRetiredPickerKey = (section: string, key: string) => section === 'global' && Object.hasOwn(RETIRED_PANE_PICKER_KEYS, key);
-  const desiredKeys = async (selected: (LookPatchSet & { crossMachine?: CrossMachineLookRecipe }) | undefined) => {
-    const keys = JSON.parse(await readFile(join(packageRoot, 'packages/herdr/assets/keys.json'), 'utf8')) as Record<string, Record<string, KeyBinding>>;
-    if (!selected?.crossMachine) delete keys[SPIDER_LAYOUT_KEYS]?.['cmd-shift-w'];
-    return keys;
-  };
-  const pickerBinding = (value: unknown): boolean => {
-    if (typeof value === 'string') return value.startsWith('mod.open:spider-machine-picker') || value === 'spider-pane.close';
-    if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-    const binding = value as { command?: unknown; args?: { name?: unknown } };
-    return typeof binding.command === 'string' && (binding.command.startsWith('mod.open:spider-machine-picker') || binding.command === 'spider-pane.close' || binding.command === 'mod.open' && typeof binding.args?.name === 'string' && binding.args.name.startsWith('spider-machine-picker'));
-  };
-  const unknownPickerKeys = (bytes: Buffer | null, prior: KeySections | undefined): { ignored: KeyFields; retained: KeySections } => {
-    const ignored = new Map<string, Set<string>>();
-    const add = (section: string, key: string) => {
-      if (isRetiredPickerKey(section, key)) return;
-      const fields = ignored.get(section) ?? new Set<string>(); fields.add(key); ignored.set(section, fields);
-    };
-    add(SPIDER_LAYOUT_KEYS, 'cmd-shift-w');
-    for (const [section, bindings] of Object.entries(prior ?? {})) for (const [key, value] of Object.entries(bindings)) if (pickerBinding(value)) add(section, key);
-    try {
-      const current: unknown = JSON.parse(bytes?.toString('utf8') ?? '{}');
-      if (current && typeof current === 'object' && !Array.isArray(current)) for (const [section, bindings] of Object.entries(current))
-        if (bindings && typeof bindings === 'object' && !Array.isArray(bindings)) for (const [key, value] of Object.entries(bindings)) if (pickerBinding(value)) add(section, key);
-    } catch { /* Key validation reports malformed input. */ }
-    const retained: Record<string, Record<string, KeyBinding>> = {};
-    for (const [section, fields] of ignored) for (const key of fields) {
-      const binding = prior?.[section]?.[key];
-      if (binding != null) (retained[section] ??= {})[key] = binding;
-    }
-    return { ignored: Object.fromEntries([...ignored].map(([section, fields]) => [section, [...fields]])), retained };
-  };
-  const legacyPickerIssue = (request: SetupRequest, selected: LookPatchSet & { crossMachine?: CrossMachineLookRecipe }, journal: Awaited<ReturnType<typeof readJournal>>, bytes: Buffer | null) => {
-    if (selected.crossMachine) return undefined;
-    const bindings = [
-      [SPIDER_LAYOUT_KEYS, 'cmd-shift-w', 'spider-pane.close'],
-      [LEGACY_SPIDER_LAYOUT_KEYS, 'cmd-shift-w', 'spider-pane.close'],
-    ] as const;
-    let current: Record<string, Record<string, unknown>> = {};
-    try { current = JSON.parse(bytes?.toString('utf8') ?? '{}'); } catch { /* key validation reports malformed input */ }
-    const owned = journal.entries.find(entry => entry.path === join(request.config.app.home, 'keys.json'))?.keys;
-    const pickerNames: ReadonlySet<string> = new Set(PANE_ENTRY_MODS.filter(name => name !== 'spider-pane-waiting'));
-    const pickerBinding = (value: unknown): boolean => {
-      if (typeof value === 'string') return [...pickerNames].some(name => value === `mod.open:${name}`);
-      if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-      const binding = value as { command?: unknown; args?: { name?: unknown } };
-      return typeof binding.command === 'string' && ([...pickerNames].some(name => binding.command === `mod.open:${name}`) || binding.command === 'mod.open' && typeof binding.args?.name === 'string' && pickerNames.has(binding.args.name));
-    };
-    const relocated = current && typeof current === 'object' ? Object.entries(current).flatMap(([section, values]) => values && typeof values === 'object' && !Array.isArray(values) ? Object.entries(values).filter(([key, value]) => !isRetiredPickerKey(section, key) && pickerBinding(value)).map(([key]) => [section, key] as const) : [])[0] : undefined;
-    const stale = bindings.find(([section, key, value]) => current?.[section]?.[key] === value || owned?.[section]?.[key] === value) ?? relocated;
-    const modRoots = PANE_ENTRY_MODS.filter(name => name !== 'spider-pane-waiting').map(name => resolve(request.config.app.home, 'mods', name) + sep);
-    const oldFile = journal.entries.find(entry => modRoots.some(root => resolve(entry.path).startsWith(root)));
-    if (!stale && !oldFile) return undefined;
-    const command = [process.execPath, join(packageRoot, 'dist/herdr/cli.mjs'), 'rollback', '--config', request.configPath].map(shellQuote).join(' ');
-    return { message: `Unsupported picker state on ${selected.upstreamVersion}: ${stale ? `${stale[0]}.${stale[1]}` : oldFile!.path}`, repair: `Run ${command}, then restore stock bindings or remove any remaining custom picker shortcuts before setup.` };
-  };
-  const stagedLook = async (request: SetupRequest, context: SetupContext, selection?: Awaited<ReturnType<typeof releaseLook>>, inspection = false): Promise<InstallFile[]> => {
-    const assets = join(packageRoot, 'packages/herdr/assets');
-    const patches = selection ?? await releaseLook(request), appVersion = patches.upstreamVersion;
-    if (patches.crossMachine && (!patches.recipe || !patches.mods.menu)) throw new HerdrError('cross-machine-recipe-mismatch', 'Cross-machine setup needs the verified A recipe and menu clone');
-    const additional = additionalFor(appVersion);
-    const kinds: readonly (keyof HerdrClones)[] = [...lookCloneKinds, ...(patches.mods.menu ? ['menu' as const] : []), ...(patches.crossMachine || additional['new-menu'] ? ['new-menu' as const] : [])];
-    const stock: Record<string, Record<string, string>> = {};
-    const stockKinds = patches.recipe ? [...new Set(Object.keys(patches.recipe.sourceHashes).filter(name => name.startsWith('mods/')).map(name => name.split('/')[1]!))] : kinds;
-    for (const kind of stockKinds) {
+  const desiredKeys = async () => JSON.parse(await readFile(join(packageRoot, 'packages/herdr/assets/keys.json'), 'utf8')) as Record<string, Record<string, KeyBinding>>;
+  const stagedLook = async (request: SetupRequest, context: SetupContext, release: string, inspection = false): Promise<InstallFile[]> => {
+    const assets = join(packageRoot, 'packages/herdr/assets'), mods = join(request.config.app.home, 'mods');
+    const hashes = JSON.parse(await readFile(join(assets, 'look/upstream-mod-hashes.json'), 'utf8')) as Record<string, Record<string, string>>;
+    const known = hashes[release];
+    if (!known) throw new HerdrError('upstream-version-mismatch', `Unsupported Herdr app version: ${release}`);
+    for (const [kind, expected] of Object.entries(known)) {
       let sources: Awaited<ReturnType<typeof assetFiles>>;
-      try { sources = await assetFiles(join(request.config.app.home, 'mods', kind)); }
+      try { sources = await assetFiles(join(mods, kind)); }
       catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw new HerdrError('upstream-source-unknown', `Unverified ${appVersion} built-in: ${kind}`);
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw new HerdrError('upstream-source-unknown', `Unverified ${kind} built-in for Herdr ${release}`);
         throw error;
       }
-      const files = Object.fromEntries(sources.map(file => [file.relative, file.bytes.toString()]));
-      if (patches.recipe) {
-        const known = Object.fromEntries(Object.entries(patches.recipe.sourceHashes).filter(([name]) => name.startsWith(`mods/${kind}/`)).map(([name, hash]) => [name.slice(`mods/${kind}/`.length), hash]));
-        if (Object.keys(files).length !== Object.keys(known).length || Object.entries(files).some(([name, bytes]) => digest(Buffer.from(bytes)) !== known[name])) throw new HerdrError('upstream-source-unknown', `Unverified ${appVersion} built-in: ${kind}`);
-      }
-      stock[kind] = files;
+      const entries = sources.map(file => [file.relative, digest(file.bytes)] as const).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+      if (digest(Buffer.from(JSON.stringify(entries))) !== expected) throw new HerdrError('upstream-source-unknown', `Unverified ${kind} built-in for Herdr ${release}`);
     }
-    const clones = {} as HerdrClones;
-    for (const kind of kinds) clones[kind] = { name: kind === 'workspace-chrome' ? 'spider-chrome' : `spider-${kind}`, clonedFrom: { name: kind, version: appVersion }, files: stock[kind]! };
-    let patched = await applyLookPatches(clones, patches.crossMachine || additional['new-menu'] ? { ...patches, mods: { ...patches.mods, 'new-menu': [] } } : patches, { requireCompleteSources: true });
-    for (const derived of patches.recipe?.derivedFiles ?? []) {
-      const bytes = await readFile(join(assets, derived.asset));
-      if (digest(Buffer.from(stock[derived.sourceMod]?.[derived.sourceFile] ?? '')) !== derived.sourceHash || digest(bytes) !== derived.outputHash) throw new HerdrError('derived-source-mismatch', `Unverified derived asset: ${derived.mod}/${derived.file}`);
-      const clone = patched[derived.mod as keyof HerdrClones];
-      if (clone) {
-        clone.files = { ...clone.files, [derived.file]: bytes.toString('utf8') };
-        clone.patchState = { version: 1, files: Object.fromEntries(Object.entries(clone.files).map(([file, source]) => [file, digest(Buffer.from(source))])) };
-      }
-    }
-    if (patches.recipe) {
-      for (const kind of kinds) for (const [file, bytes] of Object.entries(patched[kind]!.files)) if (digest(Buffer.from(bytes)) !== patches.recipe.outputHashes[`${kind}/${file}`]) throw new HerdrError('look-output-mismatch', `Recipe output differs: ${kind}/${file}`);
-      if (patches.crossMachine) {
-        const output = applyCrossMachinePatches(Object.fromEntries(crossMachineKinds.map(kind => [kind, patched[kind]!.files])), patches.crossMachine);
-        for (const kind of crossMachineKinds) patched[kind] = { ...patched[kind]!, files: output[kind], patchState: { version: 1, files: Object.fromEntries(Object.entries(output[kind]).map(([file, source]) => [file, digest(Buffer.from(source))])) } };
-      }
-      patched = await applyLookPatches(patched, { version: 1, upstreamVersion: appVersion, mods: { agents: notificationAgentPatches, spaces: [], pane: [], tabs: [] } });
-    }
-    // Brand artwork is ours, not part of the verified upstream source inventory.
-    const chrome = patched['workspace-chrome'];
-    const brand = await Promise.all(['spider-mark.svg', 'spider-mark-light.svg', 'spider-wordmark.svg'].map(async name =>
-      [name, await readFile(join(assets, 'look', 'brand', name), 'utf8')] as const));
-    chrome.files = { ...chrome.files, ...Object.fromEntries(brand) };
-    chrome.patchState = { version: 1, files: Object.fromEntries(Object.entries(chrome.files).map(([name, source]) => [name, digest(Buffer.from(source))])) };
     const fonts = await prepareFonts(request.config.fonts ?? {}, { readFile });
     const files: StagedFile[] = [];
-    for (const kind of kinds) for (const [name, source] of Object.entries(patched[kind]!.files)) files.push({ path: join(request.config.app.home, 'mods', patched[kind]!.name, name), bytes: Buffer.from(name === 'mod.json' ? JSON.stringify({ ...JSON.parse(source), clonedFrom: patched[kind]!.clonedFrom, patchState: patched[kind]!.patchState }) : source) });
-    for (const file of await assetFiles(join(assets, 'agents'))) if (!['children.js', 'move-rows.js'].includes(file.relative)) files.push({ path: join(request.config.app.home, 'mods/spider-agents', file.relative), bytes: file.bytes });
-    files.push(...await moveSidebarFiles(request.config.app.home, appVersion));
-    files.push({ path: join(request.config.app.home, 'mods/spider-agents/sound.js'), bytes: await readFile(join(assets, 'mods/spider/sound.js')) });
-    for (const file of await assetFiles(join(assets, 'spaces'))) files.push({ path: join(request.config.app.home, 'mods/spider-spaces', file.relative), bytes: file.bytes });
-    files.push(...await pickerFiles(request, context, fonts.families, [...kinds.map(kind => patched[kind]!.name), ...auxiliaryModIds(patches)], inspection, appVersion));
-    const toast = await planToastFiles(appVersion, request.config.app.home, join(assets, 'toast'));
-    if (toast.length && !context.modProps.some(copy => copy.props.modId === 'spider-toast' && resolve(copy.directory) === resolve(request.config.app.home, 'mods/spider-toast'))) throw new HerdrError('missing-mod-id', 'Toast needs validated installed mod props');
-    files.push(...toast);
-    for (const file of await assetFiles(join(assets, 'pane'))) files.push({ path: join(request.config.app.home, 'mods/spider-pane', file.relative), bytes: file.bytes });
-    for (const file of await assetFiles(join(assets, 'tabs'))) files.push({ path: join(request.config.app.home, 'mods/spider-tabs', file.relative), bytes: file.bytes });
+    const copyAssets = async (source: string, destination: string, omit: readonly string[] = []) => {
+      for (const file of await assetFiles(join(assets, source))) if (!omit.includes(file.relative)) files.push({ path: join(mods, destination, file.relative), bytes: file.bytes });
+    };
+    for (const name of ['spider-agents', 'spider-spaces', 'spider-pane', 'spider-tabs', 'spider-chrome', 'spider-menu', 'spider-new-menu', ...PANE_ENTRY_MODS]) await copyAssets(`mods/${name}`, name);
+    await copyAssets('agents', 'spider-agents', ['children.js']);
+    await copyAssets('spaces', 'spider-spaces');
+    await copyAssets('pane', 'spider-pane');
+    await copyAssets('tabs', 'spider-tabs');
+    await copyAssets('toast', 'spider-toast');
+    const copies: readonly [string, string][] = [
+      ['mods/spider-panel/sound.js', 'spider-agents/sound.js'],
+      ['shared/move-progress.js', 'spider-agents/shared/move-progress.js'],
+      ['shared/move-progress.js', 'spider-toast/shared/move-progress.js'],
+      ['shared/feed.js', 'spider-toast/shared/feed.js'],
+      ['agents/move.js', 'spider-tabs/presentation-move.js'],
+      ...['spider-pane', 'spider-tabs', 'spider-menu', 'spider-new-menu'].map(name => ['machines/actions.js', `${name}/machines/actions.js`] as [string, string]),
+      ...['spider-machine-picker', 'spider-machine-picker-right', 'spider-machine-picker-down'].flatMap(name => [['machines/actions.js', `${name}/actions.js`], ['machines/picker.js', `${name}/picker.js`]] as [string, string][]),
+      ['pane/actions.js', 'spider-menu/actions.js'], ['pane/machine.js', 'spider-menu/machine.js'],
+      ['agent-machine/roam-actions.js', 'spider-agent-machine-menu/roam-actions.js'], ['pane/machine.js', 'spider-agent-machine-menu/machine.js'],
+    ];
+    for (const [source, destination] of copies) files.push({ path: join(mods, destination), bytes: await readFile(join(assets, source)) });
+    files.push(...await pickerFiles(request, context, fonts.families, inspection));
     const props = Object.fromEntries(context.modProps.map(copy => {
       const kind = copy.props.modId.replace(/^spider-/, '');
       return [kind, { ...copy.props, localMachineName: copy.props.localMachineName ?? localMachineLabel(), fonts: fonts.families, machines: request.config.machines,
-        ...(patches.crossMachine && ['agents', 'panel'].includes(kind) ? { paneServiceConfigured: true } : {}),
+        ...(['agents', 'panel'].includes(kind) ? { paneServiceConfigured: true } : {}),
         ...(['agents', 'spaces'].includes(kind) ? { labelFont: fonts.families.label } : {}),
         ...(kind === 'pane' ? { pathFont: fonts.families.paths } : {}),
         ...(['panel', 'agents'].includes(kind) ? { notifications: { sound: request.config.notifications?.sound !== false }, retention: { completedRows: request.config.limits.completedRows, completedHours: request.config.limits.completedHours } } : {}),
       }];
     }));
     const current = JSON.parse(await readFile(join(request.config.app.home, 'layouts/main.json'), 'utf8'));
-    const layoutPath = spiderLayoutPath(request.config.app.home);
-    const installedLayout = await snapshot(layoutPath);
+    const layoutPath = spiderLayoutPath(request.config.app.home), installedLayout = await snapshot(layoutPath);
     const previousBytes = context.previousLayout === undefined ? installedLayout.bytes : context.previousLayout;
     let previous: unknown;
     if (previousBytes) {
       try { previous = JSON.parse(previousBytes.toString('utf8')); }
-      catch (error) {
-        // A malformed layout has no value to carry forward. The replace guard still applies.
-        if (!(error instanceof SyntaxError)) throw error;
-      }
+      catch (error) { if (!(error instanceof SyntaxError)) throw error; }
     }
-    const rail = 'spider-rail';
-    for (const id of [rail, 'spider-reports']) {
-      if (!context.modProps.some(copy => copy.props.modId === id && resolve(copy.directory) === resolve(request.config.app.home, 'mods', id))) throw new HerdrError('missing-mod-id', `${id} needs validated installed mod props`);
+    for (const id of ['spider-toast', 'spider-rail', 'spider-reports']) {
+      if (!context.modProps.some(copy => copy.props.modId === id && resolve(copy.directory) === resolve(mods, id))) throw new HerdrError('missing-mod-id', `${id} needs validated installed mod props`);
     }
-    const railEntries = inspection ? [] : (await readRailEntries(request.config.app.home, modNames(patches, toast.length > 0).map(name => `spider-${name}`))).entries;
-    const layout = buildGlassLayout(current, { release: appVersion, menu: patched.menu?.name, windowBlur: request.config.look?.windowBlur, agents: 'spider-agents', spaces: 'spider-spaces', pane: 'spider-pane', tabs: 'spider-tabs', spider: 'spider-panel', rail, railEntries, chrome: 'spider-chrome', toast: toast.length ? 'spider-toast' : undefined, bodyFont: fonts.families.body, autoHideTabs: request.config.look?.autoHideTabs, props: { ...props, spider: props.panel } }, previous);
+    const railEntries = inspection ? [] : (await readRailEntries(request.config.app.home, modNames.map(name => `spider-${name}`))).entries;
+    const layout = buildGlassLayout(current, { release, menu: 'spider-menu', windowBlur: request.config.look?.windowBlur, agents: 'spider-agents', spaces: 'spider-spaces', pane: 'spider-pane', tabs: 'spider-tabs', spider: 'spider-panel', rail: 'spider-rail', railEntries, chrome: 'spider-chrome', toast: 'spider-toast', bodyFont: fonts.families.body, autoHideTabs: request.config.look?.autoHideTabs, props: { ...props, spider: props.panel } }, previous);
     files.push({ path: layoutPath, bytes: Buffer.from(JSON.stringify(layout, null, 2)), observedTargetHash: installedLayout.hash });
     files.push(...await planReportModFiles(assets, request.config.app.home), ...await railFiles(request.config.app.home), ...await spaceIconsFiles(request.config.app.home));
     for (const font of fonts.files) files.push({ path: join(request.config.app.home, 'fonts', font.fileName), bytes: font.bytes });
-    // Self-contained mods can already have a copy of a shared module.
-    const stagedByPath = new Map(files.map(file => [resolve(file.path), file.bytes]));
-    for (const copy of context.modProps.filter(copy => !['spider-toast', rail, 'spider-reports', SPACE_ICONS_MOD].includes(copy.props.modId))) for (const name of ['feed.js', 'look.js', 'italic.js', 'open-failure.js', 'presentations.js', ...(patches.crossMachine && ['spider-agents', 'spider-panel', 'spider-picker'].includes(copy.props.modId) ? ['pane-service-state.js'] : [])]) {
-      const path = resolve(copy.directory, 'shared', name);
-      const bytes = await readFile(join(assets, 'shared', name));
-      const staged = stagedByPath.get(path);
-      if (staged) {
-        if (!staged.equals(bytes)) throw new HerdrError('duplicate-install-path', `Conflicting staged bytes: ${path}`);
-        continue;
-      }
-      stagedByPath.set(path, bytes);
-      files.push({ path, bytes });
+    const sharedMods = ['spider-agents', 'spider-spaces', 'spider-pane', 'spider-tabs', 'spider-chrome', 'spider-menu', 'spider-new-menu', ...PANE_ENTRY_MODS, 'spider-picker', 'spider-panel'];
+    for (const mod of sharedMods) for (const name of ['feed.js', 'look.js', 'italic.js', 'open-failure.js', 'presentations.js', ...(['spider-agents', 'spider-panel', 'spider-picker'].includes(mod) ? ['pane-service-state.js'] : [])]) {
+      files.push({ path: join(mods, mod, 'shared', name), bytes: await readFile(join(assets, 'shared', name)) });
     }
-    const mods = join(request.config.app.home, 'mods');
-    const panel = (await panelFiles(appVersion, Boolean(patches.crossMachine))).map(file => ({ path: join(mods, 'spider-panel', file.relative), bytes: file.bytes }));
-    for (const [kind, records] of Object.entries(additional) as [LookModKind, readonly LookPatch[]][]) {
-      if (![...lookCloneKinds, 'menu', 'new-menu', 'picker'].includes(kind)) throw new HerdrError('invalid-look-patches', `Unknown additional mod: ${kind}`);
-      const directory = join(mods, kind === 'workspace-chrome' ? 'spider-chrome' : `spider-${kind}`), prefix = directory + sep;
-      const entries = files.filter(file => file.path.startsWith(prefix));
-      const patchedFiles = applyModPatches(Object.fromEntries(entries.map(file => [file.path.slice(prefix.length), file.bytes.toString('utf8')])), records, kind);
-      for (const file of entries) file.bytes = Buffer.from(patchedFiles[file.path.slice(prefix.length)]!);
-      const manifest = entries.find(file => file.path === join(directory, 'mod.json'));
-      if (!manifest) throw new HerdrError('invalid-look-patches', `Additional mod has no manifest: ${kind}`);
-      manifest.bytes = Buffer.from(JSON.stringify({ ...JSON.parse(manifest.bytes.toString('utf8')), clonedFrom: { name: kind, version: appVersion }, patchState: { version: 1, files: Object.fromEntries(entries.filter(file => file !== manifest).map(file => [file.path.slice(prefix.length), digest(file.bytes)])) } }));
-    }
-    const sharp = await assetFiles(join(assets, 'sharp'));
-    if (['search.svg', 'sidebar.svg', 'plus.svg', 'layers.svg', 'settings.svg', 'x.svg'].some(name => !sharp.some(file => file.relative === name))) throw new HerdrError('picker-assets-missing', 'The sharp chrome icons are incomplete');
-    stageItalicNames(files, mods);
-    stageSharpIcons(files, mods, sharp.map(file => ({ name: file.relative, bytes: file.bytes })));
-    const staged = [...files, ...panel], available = new Set(staged.map(file => resolve(file.path)));
-    if (patches.crossMachine) {
-      const pickerMods = ['spider-machine-picker', 'spider-machine-picker-right', 'spider-machine-picker-down'];
-      const helperCopies = {
-        'pane/actions.js': ['spider-pane/actions.js', 'spider-menu/actions.js'],
-        'pane/machine.js': ['spider-pane/machine.js', 'spider-menu/machine.js', 'spider-agent-machine-menu/machine.js'],
-        'machines/actions.js': [...['spider-pane', 'spider-tabs', 'spider-menu', 'spider-new-menu'].map(name => `${name}/machines/actions.js`), ...pickerMods.map(name => `${name}/actions.js`)],
-        'machines/picker.js': pickerMods.map(name => `${name}/picker.js`),
-      } as const;
-      for (const [helper, copies] of Object.entries(helperCopies) as [keyof typeof helperCopies, readonly string[]][]) for (const copy of copies) {
-        const path = join(mods, copy), matches = staged.filter(file => file.path === path);
-        if (matches.length !== 1 || digest(matches[0]!.bytes) !== patches.crossMachine.helperHashes[helper]) throw new HerdrError('cross-machine-helper-mismatch', `Unverified cross-machine helper: ${helper} (${copy})`);
-      }
+    const panel = (await panelFiles()).map(file => ({ path: join(mods, 'spider-panel', file.relative), bytes: file.bytes }));
+    const staged = [...files, ...panel], available = new Set<string>();
+    for (const file of staged) {
+      const path = resolve(file.path);
+      if (available.has(path)) throw new HerdrError('duplicate-install-path', `A mod asset has more than one source: ${path}`);
+      available.add(path);
     }
     for (const file of staged) {
       const name = relative(mods, file.path).split(sep)[0];
@@ -887,7 +697,6 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
     const files = await readGlobalHerdrTemplateFiles({ globalModelDefaultLayers: () => ({ global: defaults }), modelRegistry: registry, templateDirectory: join(dirname(request.config.core.config), 'templates'), roleTemplateOptions: { piExecutable: 'pi', instructionPaths }, reportWarning: message => process.stderr.write(message + '\n') }, { strict: true });
     return filesFor(files.map(file => ({ path: file.path, bytes: Buffer.from(file.content) })), context);
   };
-  type FallbackLook = { selection: Awaited<ReturnType<typeof releaseLook>>; files: readonly InstallFile[]; skipped: ReadonlySet<string> };
   const inspectRuntimeRoot = async (request: SetupRequest, target: ProbeTarget, launch: HcRunRequest): Promise<string> => {
     const machine = request.config.machines.find(value => value.name === target.machine);
     if (!machine) throw new HerdrError('machine-unconfigured', 'Runtime destination is not configured');
@@ -901,7 +710,7 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
     if (!(await hc.fileRead(machine.name, runtimePath)).equals(bytes)) throw new HerdrError('runtime-digest-mismatch', 'Installed runtime does not match this package');
     return JSON.stringify(root);
   };
-  const doctorParts = async (request: SetupRequest, fallback?: FallbackLook): Promise<DoctorParts> => {
+  const doctorParts = async (request: SetupRequest): Promise<DoctorParts> => {
     const inspectFeeds = createDoctorFeedInspection(join(request.config.globalRoot, 'herdr'), request.config.core.binary, env, () => client(request).identity());
     return { globalRoot, targets: () => targets(request), runtimeInventory,
     placementRepairInspection: async () => {
@@ -1052,10 +861,9 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
       if (item === 'fonts') { const fonts = await prepareFonts(request.config.fonts ?? {}, { readFile }); for (const file of fonts.files) if (!(await snapshot(join(request.config.app.home, 'fonts', file.fileName))).bytes?.equals(file.bytes)) return failure('installed-font-mismatch', `Installed font or notice differs: ${file.fileName}`); return { failures: [] }; }
       if (item === 'spaces-tabs') { await preflightSpaces(request.config, spacePorts(request), { adoptExistingSpaces: request.adoptExistingSpaces }); return { failures: [] }; }
       const journal = await readJournal(request.journalRoot);
-      const selected = item === 'keys' ? fallback ? undefined : await optionalPickerLook(request) : ['mods', 'clones', 'patch-version', 'layout-theme'].includes(item) ? fallback?.selection ?? await releaseLook(request) : undefined;
-      const release = selected?.upstreamVersion;
-      const hasToast = await toastAvailable(release, request.config.app.home);
-      const context: SetupContext = { labelContract: HerdrLabelContract, installed: Object.fromEntries(journal.entries.flatMap(entry => entry.after === null ? [] : [[entry.path, entry.after] as const])), retiredTerminals: [], priorCutover: journal.cutover, recordCutover: async () => { throw new HerdrError('doctor-read-only', 'Doctor cannot record a cutover'); }, modProps: modNames(selected, hasToast).map(name => ({ directory: join(request.config.app.home, 'mods', `spider-${name}`), props: { modId: `spider-${name}`, feedRoot: join(request.config.globalRoot, 'herdr'), cliPath: join(packageRoot, 'dist/herdr/cli.mjs'), nodePath: process.execPath, appBinary: request.config.app.binary, configPath: request.configPath, labelContract: HerdrLabelContract } })) };
+      const release = ['mods', 'clones', 'patch-version', 'layout-theme'].includes(item) ? await appVersion(request) : undefined;
+      const hasToast = true;
+      const context: SetupContext = { labelContract: HerdrLabelContract, installed: Object.fromEntries(journal.entries.flatMap(entry => entry.after === null ? [] : [[entry.path, entry.after] as const])), retiredTerminals: [], priorCutover: journal.cutover, recordCutover: async () => { throw new HerdrError('doctor-read-only', 'Doctor cannot record a cutover'); }, modProps: modNames.map(name => ({ directory: join(request.config.app.home, 'mods', `spider-${name}`), props: { modId: `spider-${name}`, feedRoot: join(request.config.globalRoot, 'herdr'), cliPath: join(packageRoot, 'dist/herdr/cli.mjs'), nodePath: process.execPath, appBinary: request.config.app.binary, configPath: request.configPath, labelContract: HerdrLabelContract } })) };
       const compareFiles = async (files: readonly InstallFile[]) => {
         const parents = new Set(files.map(file => dirname(resolve(file.path))));
         for (const parent of parents) await rejectSymlinks(parent);
@@ -1066,61 +874,43 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
         return { failures: [] };
       };
       const loadingUnavailable = (names: readonly string[]) => ({ failures: [], warnings: names.map(name => ({ item, code: 'inspection-unavailable', message: `${name} source content matches; mod loading is not verified`, repair: `HERDR_APP_HOME=${shellQuote(join(request.journalRoot, 'headless-app-check'))} ${shellQuote(request.config.app.binary)} check ${shellQuote(join(request.config.app.home, 'mods', name))}` })) });
-      if (item === 'mods') {
-        const files: InstallFile[] = [];
-        const configPath = join(request.config.app.home, 'mods/spider-picker/config.json'), config = await snapshot(configPath);
-        if (config.bytes !== null && config.mode !== 0o600) return failure('picker-config-insecure', 'Picker config must have mode 0600', `Set mode 0600 on ${configPath}, then rerun doctor.`);
-        for (const file of await panelFiles(release, Boolean(selected?.crossMachine))) files.push({ path: join(request.config.app.home, 'mods/spider-panel', file.relative), bytes: file.bytes, expected: null });
-        files.push(...(await planReportModFiles(join(packageRoot, 'packages/herdr/assets'), request.config.app.home)).map(file => ({ ...file, expected: null })));
-        files.push(...(await railFiles(request.config.app.home)).map(file => ({ ...file, expected: null })));
-        files.push(...(await spaceIconsFiles(request.config.app.home)).map(file => ({ ...file, expected: null })));
-        files.push(...(await moveSidebarFiles(request.config.app.home, release)).map(file => ({ ...file, expected: null })));
-        for (const mod of context.modProps.filter(copy => !['spider-toast', 'spider-rail', 'spider-reports', SPACE_ICONS_MOD].includes(copy.props.modId))) for (const name of ['feed.js', 'look.js', 'italic.js', 'open-failure.js', 'presentations.js', ...(selected?.crossMachine && ['spider-agents', 'spider-panel', 'spider-picker'].includes(mod.props.modId) ? ['pane-service-state.js'] : [])]) files.push({ path: join(mod.directory, 'shared', name), bytes: await readFile(join(packageRoot, 'packages/herdr/assets/shared', name)), expected: null });
-        const toast = await planToastFiles(release!, request.config.app.home, join(packageRoot, 'packages/herdr/assets/toast'));
-        files.push(...toast.map(file => ({ ...file, expected: null })));
-        const fonts = await prepareFonts(request.config.fonts ?? {}, { readFile });
-        try { for (const file of await pickerFiles(request, context, fonts.families, auxiliaryModIds(selected), false, release)) files.push({ ...file, expected: null }); }
-        catch (error) { if (error instanceof HerdrError) return failure(error.code, error.message); throw error; }
-        const staged = fallback ? new Map(fallback.files.map(file => [file.path, file])) : selected?.crossMachine || Object.keys(additionalFor(release)).length ? new Map((await stagedLook(request, context, undefined, true)).map(file => [file.path, file])) : new Map<string, InstallFile>();
-        const effectiveFiles = files.filter(file => !fallback?.skipped.has(file.path)).map(file => staged.get(file.path) ?? file);
-        const result = await compareFiles(effectiveFiles);
-        if (result.failures.length) return result;
-        const managedRoots = ['spider-picker', 'spider-rail', 'spider-reports', SPACE_ICONS_MOD, ...auxiliaryModIds(selected), ...(toast.length ? ['spider-toast'] : [])].map(name => resolve(request.config.app.home, 'mods', name) + sep);
-        const checkedFiles = files.filter(file => !fallback?.skipped.has(file.path) && managedRoots.some(root => resolve(file.path).startsWith(root)));
-        const checkedParents = new Set(checkedFiles.map(file => dirname(resolve(file.path))));
-        for (const parent of checkedParents) await rejectSymlinks(parent);
-        for (const file of checkedFiles) if ((await snapshot(file.path, dirname(resolve(file.path)))).hash !== context.installed[file.path]) {
-          const notice = installedModMismatchNotice(file.path); return failure('installed-artifact-changed', notice.message, notice.repair);
+      if (item === 'mods' || item === 'clones' || item === 'patch-version') {
+        const mods = join(request.config.app.home, 'mods');
+        const staged = await stagedLook(request, context, release!, true);
+        const panel = (await panelFiles()).map(file => ({ path: join(mods, 'spider-panel', file.relative), bytes: file.bytes, expected: null }));
+        const all = [...staged, ...panel].filter(file => resolve(file.path).startsWith(resolve(mods) + sep));
+        if (item === 'mods') for (const name of ['spider-picker', ...PANE_ENTRY_MODS.filter(name => name !== 'spider-pane-waiting')]) {
+          const configPath = join(mods, name, 'config.json'), config = await snapshot(configPath);
+          if (config.bytes !== null && config.mode !== 0o600) return failure('picker-config-insecure', `Picker configuration must be private: ${configPath}. Run chmod 600 ${shellQuote(configPath)}, then retry.`, `Run chmod 600 ${shellQuote(configPath)}, then rerun doctor.`);
         }
-        return loadingUnavailable(['spider-panel', 'spider-rail', 'spider-reports', 'spider-picker', SPACE_ICONS_MOD, ...auxiliaryModIds(selected), ...(toast.length ? ['spider-toast'] : [])]);
-      }
-      if (item === 'clones') {
-        const files = (fallback?.files ?? await stagedLook(request, context, undefined, true)).filter(file => /\/mods\/spider-(?:agents|spaces|pane|tabs|chrome|menu|new-menu|picker)\//.test(file.path));
+        const clone = /\/mods\/spider-(?:agents|spaces|pane|tabs|chrome|menu|new-menu|picker)\//;
+        if (item === 'patch-version') {
+          for (const file of all.filter(file => clone.test(file.path) && file.path.endsWith('/mod.json'))) {
+            const expected = JSON.parse(file.bytes.toString('utf8'));
+            if (!expected.clonedFrom) continue;
+            const bytes = (await snapshot(file.path)).bytes;
+            let installed: { clonedFrom?: unknown; patchState?: { version?: unknown } };
+            try { installed = JSON.parse(bytes?.toString('utf8') ?? 'null'); }
+            catch { return failure('upstream-version-mismatch', `Installed clone manifest differs: ${file.path}`); }
+            if (!isDeepStrictEqual(installed?.clonedFrom, expected.clonedFrom) || installed?.patchState?.version !== expected.patchState?.version)
+              return failure('upstream-version-mismatch', `Installed clone has an unsupported patch or upstream version: ${file.path}`);
+          }
+          for (const file of all.filter(file => clone.test(file.path) && file.path.endsWith('/main.js')))
+            if (!(await snapshot(file.path)).bytes?.equals(file.bytes)) return failure('patch-marker-mismatch', `Installed mod differs: ${file.path}`);
+          return { failures: [] };
+        }
+        const files = item === 'mods' ? all : all.filter(file => clone.test(file.path));
         const result = await compareFiles(files);
-        const names = [...new Set(files.map(file => relative(join(request.config.app.home, 'mods'), file.path).split(sep)[0]!))];
-        return result.failures.length ? result : loadingUnavailable(names);
-      }
-      if (item === 'patch-version') {
-        const patches = selected!;
-        const expected = fallback?.files ?? await stagedLook(request, context, undefined, true);
-        const kinds: readonly LookModKind[] = [...new Set<LookModKind>([...lookCloneKinds, ...(patches.mods.menu ? ['menu' as const] : []), ...(patches.crossMachine ? crossMachineKinds : []), ...Object.keys(additionalFor(release)) as LookModKind[]])];
-        for (const kind of kinds) {
-          const directory = join(request.config.app.home, 'mods', kind === 'workspace-chrome' ? 'spider-chrome' : `spider-${kind}`);
-          if (fallback && fallback.skipped.has(join(directory, 'main.js'))) continue;
-          const manifest = JSON.parse(await readFile(join(directory, 'mod.json'), 'utf8'));
-          if (manifest.clonedFrom?.name !== kind || manifest.clonedFrom?.version !== patches.upstreamVersion || manifest.patchState?.version !== 1) return failure('upstream-version-mismatch', `Installed ${kind} clone has an unsupported patch or upstream version`);
-          const path = join(directory, 'main.js'), source = await readFile(path, 'utf8');
-          const staged = expected.find(file => file.path === path);
-          if (!staged || !staged.bytes.equals(Buffer.from(source))) return failure('patch-marker-mismatch', `Installed ${kind} patches differ`);
-        }
-        return { failures: [] };
+        if (result.failures.length) return result;
+        const names = [...new Set(files.map(file => relative(mods, file.path).split(sep)[0]!))];
+        return loadingUnavailable(names);
       }
       if (item === 'layout-theme') {
         const path = spiderLayoutPath(request.config.app.home), layout = JSON.parse(await readFile(path, 'utf8'));
         if (layout.theme !== 'spider-glass') return failure('layout-theme-mismatch', 'Installed layout does not use spider-glass');
-        const blur = hasNativeLookFeatures(release) && request.config.look?.windowBlur !== false;
+        const blur = request.config.look?.windowBlur !== false;
         if (blur ? layout.window_blur !== true : Object.hasOwn(layout, 'window_blur')) return failure('window-blur-mismatch', 'Installed window blur differs from the verified release and configured preference');
-        if (selected?.mods.menu && layout.terminal_menu !== 'spider-menu') return failure('menu-selector-mismatch', 'The layout does not select spider-menu');
+        if (layout.terminal_menu !== 'spider-menu') return failure('menu-selector-mismatch', 'The layout does not select spider-menu');
         if (hasToast && layout.toast !== 'spider-toast') return failure('toast-selector-mismatch', 'The layout does not select spider-toast', 'Install the verified layout for this Herdr release and rerun doctor.');
         type LayoutContent = { mod?: string; props?: unknown; pane?: { header?: { content?: LayoutContent } } };
         const contents = (root: unknown) => {
@@ -1143,7 +933,7 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
         const installed = contents(layout);
         const layoutMods = ['agents', 'spaces', 'pane', 'tabs', 'panel', 'rail', 'reports', 'chrome'];
         for (const name of layoutMods) if (!installed.has(`spider-${name}`)) return failure('layout-mod-mismatch', `Installed layout omits spider-${name}`);
-        const expectedFile = (fallback?.files ?? await stagedLook(request, context, undefined, true)).find(file => file.path === path);
+        const expectedFile = (await stagedLook(request, context, release!, true)).find(file => file.path === path);
         if (!expectedFile) return failure('layout-props-mismatch', 'Cannot determine expected layout props');
         const expected = contents(JSON.parse(expectedFile.bytes.toString('utf8')));
         for (const name of layoutMods) if (!isDeepStrictEqual(installed.get(`spider-${name}`), expected.get(`spider-${name}`))) return failure('layout-props-mismatch', `Installed spider-${name} props differ from the current configuration`);
@@ -1160,14 +950,10 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
       }
       if (item === 'keys') {
         const keyPath = join(request.config.app.home, 'keys.json'), keyBytes = (await snapshot(keyPath)).bytes;
-        const issue = selected && legacyPickerIssue(request, selected, journal, keyBytes);
-        if (issue) return failure('legacy-picker-binding', issue.message, issue.repair);
-        const desired = await desiredKeys(selected);
-        const pickerWarnings: DoctorFailure[] = selected ? [] : [{ item, code: 'picker-version-unavailable', message: pickerVersionMessage, repair: 'Make the app version available, then rerun setup and doctor.' }];
+        const desired = await desiredKeys();
         const ownedKeys = journal.entries.find(entry => entry.path === keyPath)?.keys;
-        const ignoredKeys = selected ? undefined : unknownPickerKeys(keyBytes, ownedKeys).ignored;
-        const keyReport = checkManagedKeyBindings(keyBytes, desired, { ignoredKeys, ownedKeys });
-        if (keyReport.failures.length) return { ...keyReport, warnings: [...keyReport.warnings, ...pickerWarnings] };
+        const keyReport = checkManagedKeyBindings(keyBytes, desired, { ownedKeys });
+        if (keyReport.failures.length) return keyReport;
         const nativeFailures: DoctorFailure[] = [], nativeWarnings: DoctorFailure[] = [];
         try {
           const reply = await invokeAppCli(request.config.app.binary, ['commands'], appEnv(request), undefined, undefined, { timeoutMs: 5000 }) as { commands?: unknown };
@@ -1191,7 +977,7 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
         const resolved = KeybindingsManager.create(request.config.agentDirectory).getResolvedBindings();
         const bindings = Object.fromEntries(Object.entries(resolved).filter((entry): entry is [string, string | string[]] => entry[1] !== undefined).map(([action, keys]) => [action, typeof keys === 'string' ? normalize(keys) : keys.map(normalize)]));
         const collisions = inspectHerdrShortcutCollisions(bindings);
-        return { failures: [...nativeFailures, ...collisions.filter(c => c.scope === 'editor').map(c => ({ item, code: 'pi-shortcut-collision', message: `${c.key} also binds ${c.action}`, repair: 'Choose another pi keybinding and reload the owner.' }))], warnings: [...keyReport.warnings, ...pickerWarnings, ...nativeWarnings, ...collisions.filter(c => c.scope === 'tree').map(c => ({ item, code: 'tree-view-key-collision', message: `${c.key} also binds ${c.action} in tree view`, repair: 'Leave tree view before using the spider shortcut, or change that pi binding.' }))] };
+        return { failures: [...nativeFailures, ...collisions.filter(c => c.scope === 'editor').map(c => ({ item, code: 'pi-shortcut-collision', message: `${c.key} also binds ${c.action}`, repair: 'Choose another pi keybinding and reload the owner.' }))], warnings: [...keyReport.warnings, ...nativeWarnings, ...collisions.filter(c => c.scope === 'tree').map(c => ({ item, code: 'tree-view-key-collision', message: `${c.key} also binds ${c.action} in tree view`, repair: 'Leave tree view before using the spider shortcut, or change that pi binding.' }))] };
       }
       if (item === 'roles') {
         try { return await compareFiles(await templates(request, context)); }
@@ -1312,8 +1098,8 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
     async setupParts(request) {
       let preparedSpaces: SpaceSetupPorts | undefined;
       const getSpaces = () => preparedSpaces ??= spacePorts(request);
-      const stagedVersions = new WeakMap<SetupContext, Awaited<ReturnType<typeof releaseLook>>>();
-      let fallbackContext: SetupContext | undefined, fallbackLook: FallbackLook | undefined;
+      const stagedVersions = new WeakMap<SetupContext, string>();
+      let preflightVersion: string | undefined;
       // Root probes made during this setup run. Verification reuses them instead of launching another per machine.
       const rootProbes = new Map<string, string>(), rootKey = (launch: HcRunRequest) => JSON.stringify([launch.on, launch.argv]);
       const probeRoot = async (launch: HcRunRequest) => { const output = await probe(request, launch); rootProbes.set(rootKey(launch), output); return output; };
@@ -1357,10 +1143,13 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
         },
         pendingNativeKeys: async request => {
           const bytes = (await snapshot(join(request.config.app.home, 'keys.json'))).bytes;
-          return bytes === null ? {} : pendingNativeKeys((await releaseLook(request)).upstreamVersion, bytes);
+          if (bytes === null) return {};
+          await appVersion(request);
+          return pendingNativeKeys(bytes);
         },
         preflight: async () => {
           const spaces = getSpaces(), hc = client(request);
+          preflightVersion = await appVersion(request);
           rootProbes.clear();
           // This exported G check is before any backup or asset/config staging.
           await preflightSpaces(request.config, spaces, { adoptExistingSpaces: request.adoptExistingSpaces });
@@ -1390,69 +1179,34 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
             cutoverProvedAbsent = verified.length === 0 && !recovery.conflicts?.length && !recovery.unplacedSessions?.length;
             recoveredCutover = { terminals: recovery.createdTabs.map(tab => tab.terminal), identities: Object.fromEntries(recovery.entries.flatMap(entry => { const result = verified.find(r => r.sessionId === entry.target.sessionId) ?? entry.result; return result ? [[result.sessionId, result.startIdentity]] : []; })), placements, ...(stopped.length ? { stopped } : {}) };
           } else if (recovery.recoveredCutover) recoveredCutover = { terminals: recovery.createdTabs.map(tab => tab.terminal), identities: Object.fromEntries(recovery.recoveredCutover.launched.map(owner => [owner.sessionId, owner.startIdentity])), placements: recovery.recoveredCutover.placements, ...(recovery.recoveredCutover.stopped ? { stopped: recovery.recoveredCutover.stopped } : {}) };
-          const patchBytes = await readFile(join(packageRoot, 'packages/herdr/assets/look/patches.json'));
-          const selected = await releaseLook(request), release = selected.upstreamVersion;
-          const issue = legacyPickerIssue(request, selected, saved, (await snapshot(join(request.config.app.home, 'keys.json'))).bytes);
-          if (issue) throw new HerdrError('legacy-picker-binding', `${issue.message}. ${issue.repair}`);
-          const hasToast = await toastAvailable(release, request.config.app.home);
-          const patchInputs = [patchBytes];
-          if (selected.crossMachine) patchInputs.push(Buffer.from(JSON.stringify(selected.crossMachine)));
-          if (Object.keys(additionalFor(release)).length) patchInputs.push(Buffer.from(JSON.stringify(additionalFor(release))));
+          const assets = await assetFiles(join(packageRoot, 'packages/herdr/assets'));
+          const assetFingerprint = digest(Buffer.from(JSON.stringify(assets.sort((a, b) => a.relative.localeCompare(b.relative)).map(file => [file.relative, digest(file.bytes)]))));
           const { actions: cutoverActions, layoutNotices: cutoverNotices } = await inspectSpaceCutover(request.config, spaces, { snapshot: layoutSnapshot, recovery });
           // A retry must not replace the owners frozen at retirement with current registry owners.
           const retiredTerminals = saved.cutoverPending ? saved.retiredTerminals : (await spaces.registry.list())
             .filter(({ owner }) => owner.terminal.coreId === identity.coreId && owner.terminal.socket === identity.socket && !recovery.createdTabs.some(tab => tab.terminal === owner.terminal.address))
             .map(({ owner }) => ({ terminal: owner.terminal.address, sessionId: owner.sessionId }));
-          return { recoveredCutover, cutoverProvedAbsent, cutoverNeedsRecheck: recovery.layoutAdoptionNeeded, cutoverNotices, cutoverActions, fingerprint: digest(Buffer.concat(patchInputs)), coreIdentity: identity, mods: modNames(selected, hasToast).map(name => ({ directory: join(request.config.app.home, 'mods', `spider-${name}`) })), targets: await targets(request), retiredTerminals, layoutExport: true };
+          return { recoveredCutover, cutoverProvedAbsent, cutoverNeedsRecheck: recovery.layoutAdoptionNeeded, cutoverNotices, cutoverActions, fingerprint: assetFingerprint, coreIdentity: identity, mods: modNames.map(name => ({ directory: join(request.config.app.home, 'mods', `spider-${name}`) })), targets: await targets(request), retiredTerminals, layoutExport: true };
         },
         stageLook: async (request, context) => {
-          stagedVersions.delete(context); fallbackContext = undefined; fallbackLook = undefined;
-          const selected = await releaseLook(request);
-          const files = await stagedLook(request, context, selected);
-          stagedVersions.set(context, selected);
+          const release = await appVersion(request);
+          if (preflightVersion && release !== preflightVersion) throw new HerdrError('upstream-version-mismatch', 'The Herdr version changed during setup; rerun setup');
+          const files = await stagedLook(request, context, release);
+          stagedVersions.set(context, release);
           return files;
         },
-        finalizeLook: async (request, context, staged) => {
-          if (fallbackContext !== context) return staged;
-          const original = stagedVersions.get(context)!;
-          const selection = { ...original, crossMachine: undefined };
-          const pickerNames: ReadonlySet<string> = new Set(PANE_ENTRY_MODS.filter(name => name !== 'spider-pane-waiting'));
-          const aContext = { ...context, modProps: context.modProps.filter(copy => !pickerNames.has(copy.props.modId) && (copy.props.modId !== 'spider-new-menu' || !!additionalFor(selection.upstreamVersion)['new-menu'])) };
-          const files = await stagedLook(request, aContext, selection), mods = join(request.config.app.home, 'mods');
-          const preservedRoots: string[] = [], preservedFiles = new Set<string>();
-          if (original.crossMachine) for (const kind of crossMachineKinds) {
-            const root = join(mods, `spider-${kind}`);
-            let preserveRoot = false;
-            for (const name of ['main.js', 'mod.json']) {
-              const path = join(root, name), current = (await snapshot(path)).bytes, expected = files.find(file => file.path === path);
-              if (current && expected && !current.equals(expected.bytes)) preserveRoot = true;
-              else if (current && !expected) preservedFiles.add(resolve(path));
-            }
-            if (preserveRoot) preservedRoots.push(resolve(root) + sep);
-            else for (const name of ['actions.js', 'machine.js', 'machines/actions.js']) if ((await snapshot(join(root, name))).bytes !== null) preservedFiles.add(resolve(root, name));
-          }
-          const skipped = new Set(files.filter(file => {
-            const path = resolve(file.path), relativePath = relative(mods, path).split(sep).join('/');
-            return preservedRoots.some(root => path.startsWith(root)) || preservedFiles.has(path) || /^spider-(?:pane|tabs|menu|new-menu)\/machines\/actions\.js$/.test(relativePath) || /^spider-menu\/(?:actions|machine)\.js$/.test(relativePath);
-          }).map(file => file.path));
-          fallbackLook = { selection, files: files.filter(file => !skipped.has(file.path)), skipped };
-          return fallbackLook.files;
-        },
         installFiles: async (request, context) => {
+          const currentRelease = await appVersion(request), stagedRelease = stagedVersions.get(context);
+          if (stagedRelease && currentRelease !== stagedRelease) throw new HerdrError('upstream-version-mismatch', 'The Herdr version changed during setup; rerun setup');
           const assets = join(packageRoot, 'packages/herdr/assets'), files: { path: string; bytes: Buffer; terminalKeys?: Readonly<Record<string, string>>; keys?: KeySections }[] = [];
-          const stagedVersion = stagedVersions.get(context);
-          const selected = request.nativeKeys === 'accept' && !stagedVersion ? await releaseLook(request) : await optionalPickerLook(request, stagedVersion?.upstreamVersion);
-          for (const file of await panelFiles(stagedVersion?.upstreamVersion ?? selected?.upstreamVersion, Boolean(selected?.crossMachine))) files.push({ path: join(request.config.app.home, 'mods/spider-panel', file.relative), bytes: file.bytes });
+          for (const file of await panelFiles()) files.push({ path: join(request.config.app.home, 'mods/spider-panel', file.relative), bytes: file.bytes });
           files.push({ path: join(request.config.agentDirectory, 'themes/dracula-plus-glass.json'), bytes: await readFile(join(assets, 'themes/dracula-plus-glass.json')) }, { path: join(request.config.app.home, 'themes/spider-glass.json'), bytes: await readFile(join(assets, 'themes/spider-glass.json')) });
-          if (!selected) { if (stagedVersion) fallbackContext = context; process.stderr.write(pickerVersionMessage + '\n'); }
-          const keys = await desiredKeys(selected);
+          const keys = await desiredKeys();
           const keyPath = join(request.config.app.home, 'keys.json'), currentKeys = await snapshot(keyPath);
-          if (request.nativeKeys === 'accept' && selected) {
-            const offered = pendingNativeKeys(selected.upstreamVersion, currentKeys.bytes);
+          if (request.nativeKeys === 'accept') {
+            const offered = pendingNativeKeys(currentKeys.bytes);
             for (const [section, bindings] of Object.entries(offered)) Object.assign(keys[section] ??= {}, bindings);
           }
-          const preserved = selected ? undefined : unknownPickerKeys(currentKeys.bytes, (await readJournal(request.journalRoot)).entries.find(entry => entry.path === keyPath)?.keys);
-          for (const [section, fields] of Object.entries(preserved?.ignored ?? {})) for (const key of fields) delete keys[section]?.[key];
           const settingsPath = join(request.config.app.home, 'settings.json'), settings = await snapshot(settingsPath);
           let parsed: unknown;
           try { parsed = JSON.parse(settings.bytes?.toString('utf8') ?? '{}'); } catch { throw new HerdrError('invalid-app-settings', 'App settings must be a JSON object'); }
@@ -1462,7 +1216,7 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
           const sounds = (rawSounds ?? {}) as Record<string, unknown>;
           if (sounds.enabled !== undefined && typeof sounds.enabled !== 'boolean') throw new HerdrError('invalid-app-settings', 'App settings sounds.enabled must be boolean');
           const bytes = Buffer.from(JSON.stringify({ ...appSettings, sounds: { ...sounds, enabled: false } }, null, 2) + '\n');
-          return [...await filesFor(files, context), { path: keyPath, expected: currentKeys.hash, bytes: Buffer.alloc(0), keys, retainedKeys: preserved?.retained, ignoredKeys: preserved?.ignored, collision: 'key' as const }, { path: settingsPath, expected: settings.hash, bytes, updateAfterCutover: true, managed: { kind: 'json-paths' as const, paths: ['theme', 'sounds.enabled'] } }];
+          return [...await filesFor(files, context), { path: keyPath, expected: currentKeys.hash, bytes: Buffer.alloc(0), keys, collision: 'key' as const }, { path: settingsPath, expected: settings.hash, bytes, updateAfterCutover: true, managed: { kind: 'json-paths' as const, paths: ['theme', 'sounds.enabled'] } }];
         }, generateTemplates: (request, context) => templates(request, context),
         installResume: async (request, context) => {
           const hookPath = join(request.config.globalRoot, 'herdr/resume.sh'), current = await snapshot(request.config.shellRc);
@@ -1545,7 +1299,7 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
           if (!result) throw new HerdrError('cutover-reconciliation-required', 'No confirmed session owners remain');
           return { terminals: result.tabs.map(tab => tab.terminal), identities: Object.fromEntries(result.launched.map(owner => [owner.sessionId, owner.startIdentity])), placements: result.placements, ...(result.stopped ? { stopped: result.stopped } : {}) };
         },
-        verify: async (request, deferredRuntimes) => doctorHerdr(request, { ...await doctorParts(request, fallbackLook), cachedNodeObservations: async () => (await readJournal(request.journalRoot)).probes }, deferredRuntimes),
+        verify: async (request, deferredRuntimes) => doctorHerdr(request, { ...await doctorParts(request), cachedNodeObservations: async () => (await readJournal(request.journalRoot)).probes }, deferredRuntimes),
         rollback: async (result, options) => {
           const spaces = getSpaces();
           const snapshot = await spaces.layoutSnapshot();
@@ -1675,7 +1429,7 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
       const file = await canonicalSessionFile(selection.file);
       const resume = !selection.cutover && env.HC_TERMINAL_ID && env.HC_TERMINAL_SOCKET ? { registry: createTerminalRegistry(root), terminal: await client(request).caller(env) } : undefined;
       await withProcessLock(root, `resume-launch:${file}`, () => launchSession({ sessionFile: file, sessionId: selection.sessionId as SessionId, cwd: selection.cwd, environment: { agentDirectory: request.config.agentDirectory, extensionArguments: [] } }, { leases: inventory.leases, processInventory: inventory, processIdentity: identity, env: launchEnv, resume, leasePolicy: selection.cutover ? { mode: 'cutover' } : { mode: 'switch', sessionId: selection.sessionId as SessionId },
-        spawnPi: async spawnRequest => withDeploySpawn(globalRoot, selection.sessionId, generation, async () => {
+        spawnPi: async spawnRequest => withDeploySpawn(globalRoot, generation, async () => {
           const childEnv = { ...spawnRequest.env };
           delete childEnv.SPIDER_DEPLOY_LAUNCH_FILE;
           const child = spawn(spawnRequest.argv[0], spawnRequest.argv.slice(1), { cwd: spawnRequest.cwd, env: childEnv, stdio: 'inherit' });

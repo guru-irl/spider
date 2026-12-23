@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { EventEmitter } from "node:events";
 import type { RemoteSessionInfo } from "./protocol.js";
-import { INTERCOM_HOST_EVENT, type LinkSessionPort, type LinkToolOptions, type RoamIntercomToolOptions } from "./host-api.js";
+import { INTERCOM_HOST_EVENT, type LinkSessionPort, type LinkToolOptions } from "./host-api.js";
 const state = vi.hoisted(() => ({ clients: [] as any[], sessions: [] as any[], receipts: [] as any[] }));
 vi.mock("./broker/spawn.js", () => ({ spawnBrokerIfNeeded: async () => undefined }));
 vi.mock("./broker/client.js", async () => {
@@ -28,7 +28,7 @@ const remote: RemoteSessionInfo = { remote: true, id: "peer", address: { session
 const cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0)) await cleanup(); state.clients.length = 0; state.receipts.length = 0; vi.useRealTimers(); vi.unstubAllEnvs(); });
 async function fixture(restored: any[] = [], host?: (request: any) => void,
-  turn?: { trigger: string; idle: boolean; interactive: boolean; compacting?: boolean; defer?: boolean }, options?: RoamIntercomToolOptions) {
+  turn?: { trigger: string; idle: boolean; interactive: boolean; compacting?: boolean; defer?: boolean }, options?: LinkToolOptions) {
   const root = mkdtempSync(join(testTmpDir(), "origin-session-"));
   let shutdown: (() => Promise<void>) | undefined;
   cleanups.push(async () => { try { await shutdown?.(); } finally { rmSync(root, { recursive: true, force: true }); } });
@@ -300,24 +300,6 @@ it("names an inferred plain message and points to an older pending ask", async (
   expect(noPending.content[0].text).not.toContain(advice);
 });
 
-it("omits default-filled empty attachments on a direct legacy-v0 reply", async () => {
-  const f = await fixture([], undefined, undefined, {
-    homeEpoch: () => 7,
-    prepare: async () => { throw new Error("A direct inbound reply must not route outbound"); },
-  });
-  state.sessions[0].v0HomeEpoch = 7;
-  f.client.emit("message", remote, { id: "original-ask", expectsReply: true, remainingMs: 10000,
-    timestamp: 1, content: { text: "question" } });
-  await vi.advanceTimersByTimeAsync(0);
-  const sent: unknown[] = [];
-  f.client.on("send", (to: string, options: unknown) => sent.push([to, options]));
-
-  const result = await f.execute({ action: "reply", replyTo: "original-ask", message: "answer", attachments: [] });
-
-  expect(result.details).toMatchObject({ delivered: true, replyTo: "original-ask" });
-  expect(sent).toEqual([["peer", { text: "answer", replyTo: "original-ask" }]]);
-});
-
 it("refuses replyTo on a remote send and accepts the same text without it", async () => {
   const deliveries: string[] = [];
   const f = await fixture([], undefined, undefined, linkOptions({
@@ -348,7 +330,7 @@ it("puts a wrong-machine suggestion in the tool error without sending", async ()
 
 const emptyRemoteOptions = { cwd: "", attachments: [], replyTo: "", messageId: "", supersedes: "", retryOf: "", openProjectPaneIfMissing: false, focus: false };
 const remoteCases = [
-  ["negotiated", "send"], ["negotiated", "ask"], ["legacy", "send"], ["legacy", "ask"],
+  ["negotiated", "send"], ["negotiated", "ask"],
 ] as const;
 
 it.each(remoteCases)("treats default-filled options as omitted on %s remote %s", async (route, action) => {
@@ -359,10 +341,7 @@ it.each(remoteCases)("treats default-filled options as omitted on %s remote %s",
     send: async (message: { id: string; text: string }) => { dispatched.push(message.text); return { kind: "socket_delivered" as const, id: message.id }; },
     ask: async (message: { id: string; text: string }) => { dispatched.push(message.text); return { kind: "replied" as const, id: message.id, replyId: "answer", text: "ready", originLabel: "old.invalid/helper" }; },
   };
-  const options = route === "negotiated" ? linkOptions({ prepareLinkTarget: async () => plan, reply: noOutbound })
-    : { homeEpoch: () => 7, prepare: async () => plan };
-  const f = await fixture([], undefined, undefined, options);
-  if (route === "legacy") state.sessions[0].v0HomeEpoch = 7;
+  const f = await fixture([], undefined, undefined, linkOptions({ prepareLinkTarget: async () => plan, reply: noOutbound }));
   const request = { action, to: "old.invalid/helper", message: "update" };
   const expected = action === "send" ? { delivered: true } : { delivery: "replied" };
   expect((await f.execute(request)).details).toMatchObject(expected);
@@ -378,10 +357,7 @@ it.each(remoteCases)("refuses real options mixed with defaults on %s remote %s",
     send: async (message: { id: string; text: string }) => { dispatched.push(message.text); return { kind: "socket_delivered" as const, id: message.id }; },
     ask: async (message: { id: string; text: string }) => { dispatched.push(message.text); return { kind: "no_reply" as const, id: message.id }; },
   };
-  const options = route === "negotiated" ? linkOptions({ prepareLinkTarget: async () => plan, reply: noOutbound })
-    : { homeEpoch: () => 7, prepare: async () => plan };
-  const f = await fixture([], undefined, undefined, options);
-  if (route === "legacy") state.sessions[0].v0HomeEpoch = 7;
+  const f = await fixture([], undefined, undefined, linkOptions({ prepareLinkTarget: async () => plan, reply: noOutbound }));
   const request = { action, to: "old.invalid/helper", message: "update", ...emptyRemoteOptions };
   const cases = [
     ["cwd", { cwd: "/workspace" }],
@@ -399,41 +375,15 @@ it.each(remoteCases)("refuses real options mixed with defaults on %s remote %s",
   expect(dispatched).toEqual([]);
 });
 
-it("keeps empty options unsupported for the remote extension outbox", async () => {
-  const delivered: string[] = [];
-  const f = await fixture([], undefined, undefined, linkOptions({
-    prepareLinkTarget: async () => ({
-      kind: "remote", label: "old.invalid/peer", target: { machine: "old.invalid", machineId: "11111111-1111-4111-8111-111111111111", name: "helper", id: "peer" },
-      send: async message => { delivered.push(message.text); return { kind: "socket_delivered", id: message.id }; },
-      ask: noOutbound,
-    }), reply: noOutbound,
-  }));
-  const results: any[] = [];
-  f.events.on("intercom:outbox-result", result => results.push(result));
-  const request = { version: 1, extensionId: "fixture", extensionName: "Fixture", to: "old.invalid/helper", message: "update" };
-  let index = 0;
-  for (const [option, value] of Object.entries(emptyRemoteOptions)) {
-    f.events.emit("intercom:outbox-request", { ...request, requestId: `empty-${index++}`, [option]: value });
-    await vi.advanceTimersByTimeAsync(0);
-  }
-  expect(results).toHaveLength(Object.keys(emptyRemoteOptions).length);
-  expect(results.every(result => result.status === "rejected" && result.code === "invalid_request")).toBe(true);
-  expect(delivered).toEqual([]);
-  f.events.emit("intercom:outbox-request", { ...request, requestId: "plain" });
-  await vi.advanceTimersByTimeAsync(0);
-  expect(results.at(-1)).toMatchObject({ status: "sent" });
-  expect(delivered).toEqual(["update"]);
-});
-
 it("retains local send options", async () => {
   const f = await fixture();
   state.sessions.push({ ...state.sessions[0], id: "local", name: "local", address: { sessionId: "local", scopeId: null } });
   const sent: any[] = [];
   f.client.on("send", (...args: any[]) => sent.push(args));
   const attachments = [{ type: "snippet", name: "note", content: "text" }];
-  const result = await f.execute({ action: "send", to: "local", message: "update", attachments, replyTo: "question", supersedes: "old", retryOf: "earlier" });
+  const result = await f.execute({ action: "send", to: "local", message: "update", attachments, replyTo: "question" });
   expect(result.details.delivered).toBe(true);
-  expect(sent).toMatchObject([["local", { text: "update", attachments, replyTo: "question", supersedes: "old", retryOf: "earlier" }]]);
+  expect(sent).toMatchObject([["local", { text: "update", attachments, replyTo: "question" }]]);
 });
 
 it.each(["send", "ask"] as const)("names every unsupported option on a remote %s", async action => {
@@ -455,23 +405,6 @@ it.each(["send", "ask"] as const)("names every unsupported option on a remote %s
   const noReplyTo = await f.execute({ ...request, cwd: "/workspace", focus: true });
   expect(noReplyTo.details).toMatchObject({ error: true, code: "unsupported" });
   expect(noReplyTo.content[0].text).toBe("Remote intercom supports text only; unsupported options: cwd, focus.");
-  expect(dispatched).toEqual([]);
-});
-
-it.each(["send", "ask"] as const)("names every unsupported option on a legacy remote %s", async action => {
-  const dispatched: string[] = [];
-  const f = await fixture([], undefined, undefined, {
-    homeEpoch: () => 7,
-    prepare: async () => ({
-      kind: "remote", label: "old.invalid/peer",
-      send: async message => { dispatched.push(message.text); return { kind: "socket_delivered", id: message.id }; },
-      ask: async message => { dispatched.push(message.text); return { kind: "no_reply", id: message.id }; },
-    }),
-  });
-  state.sessions[0].v0HomeEpoch = 7;
-  const result = await f.execute({ action, to: "old.invalid/helper", message: "update", cwd: "/workspace", replyTo: "question", focus: true });
-  expect(result.details).toMatchObject({ error: true, code: "unsupported" });
-  expect(result.content[0].text).toBe("Remote intercom supports text only; unsupported options: cwd, replyTo, focus. Omit replyTo for a fresh remote send. To reply to an ask, use the reply action with the ask's message ID.");
   expect(dispatched).toEqual([]);
 });
 

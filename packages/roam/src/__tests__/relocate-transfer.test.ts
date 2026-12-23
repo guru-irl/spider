@@ -5,8 +5,7 @@ import * as childProcess from "node:child_process";
 import * as handoff from "@spider/herdr/jobs/handoff";
 import * as hcApi from "@spider/herdr/client/hc";
 import { claimIdLock, inspectIdLock, localBootId } from "@spider/herdr/sessions/id-lock";
-import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { openDbReadOnly } from "@spider/db-core";
 import { createReplica } from "@spider/db-core/testutil";
@@ -16,16 +15,11 @@ import { DEFAULT_LIMITS, disabledIntercom, type Transport } from "../contracts";
 import * as sessionSocket from "../session-socket";
 import { openJournal } from "../journal";
 import { openIdleWalReader } from "./fixtures/idle-wal";
-import { transferArtifact, handleArtifactRequest } from "../artifacts";
-import { openStaging } from "../staging";
-import type { ArtifactManifest } from "../contracts";
-import { beginLocalMove, captureLocalSession, installLocalSession, resolveVerifiedArtifact } from "../relocate/transfer";
+import { beginLocalMove } from "../relocate/transfer";
 import { contextArrivalHome, contextMovingHome } from "../relocate/context-placement";
-import { clearCheckoutConfigReview } from "../relocate/project-config";
 import type { RelocateAdapterOptions, RelocateId, LegacyRelocatePlan as RelocatePlan, RunningHome } from "../relocate/types";
 import { createLocalIO, createLocalRuntime, probeLocalProcess, stopLocalSession, type LocalIO } from "../relocate/local";
 import type { SessionId } from "../relocate/types";
-import { compareMovedState, homeOf, makeScopedComparison, transferTiers } from "./fixtures/relocate-scoped";
 const lockRead = vi.hoisted(() => ({after: undefined as undefined | ((path: string) => Promise<void>)}));
 vi.mock("@spider/herdr/sessions/registry", async importOriginal => {
  const actual = await importOriginal<typeof import("@spider/herdr/sessions/registry")>();
@@ -87,91 +81,7 @@ function transferFixture(linked=false, withProjectConfig=false) {
  target.db.prepare("INSERT INTO roam_repo_maps(repo_key,path,worktree_command_json) VALUES ('fixture-repo',?,NULL)").run(repository);
  return {options,destination,plan,home,git,base,sourceRoot,checkout,file};
 }
-async function receiveArtifactLocally(manifest:ArtifactManifest,source:RelocateAdapterOptions,destination:RelocateAdapterOptions,fault?:"lost"|"corrupt") {
- let injected=false;
- const root=join(destination.root,"roam","staging"), sender=source.config.machineId;
- let reader: ReturnType<typeof openIdleWalReader> | undefined;
- const transport:Transport={...source.transport,exec:async(_peer,argv,options)=>{
-   if(argv[0]!=="roam"||argv[1]!=="artifact"||argv[2]!=="receive")throw new Error("unexpected argv");
-   const store=openStaging(root,sender,destination.limits);
-   try{
-    reader ??= openIdleWalReader(join(root,"incoming",sender,"quota.db"));
-    const input=JSON.parse(argv[3]);let bytes=options.stdin;
-    const inject=!injected && input.action==="chunk" && bytes;
-    if(inject && fault==="corrupt"){bytes=Buffer.from(bytes!);bytes[0]^=1;injected=true;}
-    const reply=await handleArtifactRequest(input,bytes,{store,journal:destination.journal,machineId:destination.config.machineId,limits:destination.limits});
-    if(inject && fault==="lost"){injected=true;throw new Error("lost chunk acknowledgement");}
-    return reply;
-   }finally{store.close();}
- }};
- const peer={machineId:destination.config.machineId,alias:"peer",node:"node",pi:"pi",cli:"cli",core:"core",globalRoot:destination.root};
- try {
-  const result=await transferArtifact(peer,manifest,{transport,journal:source.journal,root:join(source.root,"roam","staging"),limits:source.limits,operationId:`${manifest.id}-push`});
-  if(result.code!==0)throw new Error(JSON.stringify(result));
- } finally { reader?.close(); }
-}
 describe("v0 real transfer",()=>{
- it.each([false, true])("returns to an unchanged checkout with config review acknowledged=%s", async acknowledged => {
-  const f = transferFixture(false, true);
-  const path = ".pi/settings.json";
-  writeFileSync(join(f.sourceRoot, path), '{"quietStartup":true}\n');
-  writeFileSync(join(f.sourceRoot, "sub/source.txt"), "Fixture source.\n");
-  async function relocateToBackup(plan: RelocatePlan, home: RunningHome) {
-   const moving = { ...plan.source, state: "moving" as const, epoch: plan.source.epoch + 1,
-    moveId: plan.moveId, destination: home.machineId, updatedAt: plan.startedAt };
-   f.options.homes.read = f.destination.homes.read = async () => moving;
-   const capture = await captureLocalSession(plan, f.options, async () => ({kind: "free"}));
-   if (!capture.ok) throw new Error(JSON.stringify(capture));
-   for (const artifact of [capture.value.transcriptArtifact, capture.value.bundleArtifact]) {
-    await receiveArtifactLocally(artifact, f.options, f.destination);
-   }
-   const installed = await installLocalSession(plan, capture.value, home, f.destination, undefined, async () => ({kind: "free"}));
-   if (!installed.ok) throw new Error(JSON.stringify(f.destination.journal.read(plan.moveId).findLast(row => row.action === "relocate-install-error")?.result ?? installed.refusal));
-   return { workspace: capture.value.workspace, changes: installed.value.workspaceConfigChanges };
-  }
-  const initial = await relocateToBackup(f.plan, f.home);
-  expect(initial.changes).toEqual([path]);
-  // The destination is now an unchanged export backup and is no longer the home.
-  f.destination.workspaceImport.lastExportedSnapshot = async () => ({...initial.workspace, root: f.checkout});
-  expect(clearCheckoutConfigReview(f.destination.globalDb, f.plan.destinationPlacement, "v0-older-move")).toBe(false);
-  if (acknowledged) expect(clearCheckoutConfigReview(f.destination.globalDb, f.plan.destinationPlacement, f.plan.moveId)).toBe(true);
-  const moveId = "v0-return" as RelocateId;
-  const returned = await relocateToBackup({ ...f.plan, source: { ...f.plan.source, epoch: 5 }, moveId }, { ...f.home, epoch: 7, moveId });
-  expect(returned.changes).toEqual(acknowledged ? [] : [path]);
- });
- it.each([true, false])("reports only changed project config on a returning checkout (changed=%s)", async changed => {
-  const f = transferFixture(false, true);
-  f.git(f.plan.destinationPlacement.repository, "worktree", "add", "--detach", f.checkout);
-  const baseline = f.git(f.checkout, "write-tree");
-  writeFileSync(join(f.sourceRoot, "sub/source.txt"), "Fixture source.\n");
-  const localSkill = join(f.checkout, ".spider/skills/local/SKILL.md");
-  mkdirSync(join(f.checkout, ".spider/skills/local"), { recursive: true });
-  writeFileSync(localSkill, "Local fixture notes.\n");
-  if (changed) {
-   mkdirSync(join(f.sourceRoot, ".pi/extensions"));
-   writeFileSync(join(f.sourceRoot, ".pi/extensions/example.ts"), "// fixture only\n");
-   writeFileSync(join(f.sourceRoot, ".pi/settings.json"), '{"quietStartup":true}\n');
-   unlinkSync(join(f.sourceRoot, ".pi/APPEND_SYSTEM.md"));
-  }
-  const capture = await captureLocalSession(f.plan, f.options, async () => ({kind: "free"}));
-  if (!capture.ok) throw new Error(JSON.stringify(capture));
-  f.destination.workspaceImport.lastExportedSnapshot = async () => ({
-   ...capture.value.workspace, root: f.checkout, indexTree: baseline, workingTree: baseline,
-  });
-  for (const artifact of [capture.value.transcriptArtifact, capture.value.bundleArtifact]) {
-   await receiveArtifactLocally(artifact, f.options, f.destination);
-  }
-  const install = (hubCanHold = true) => installLocalSession(f.plan, capture.value, f.home, f.destination, undefined, async () => ({kind: "free"}), hubCanHold);
-  if (changed) {
-   expect(await install(false)).toMatchObject({ok: false, refusal: {code: "destination-not-provisioned"}});
-  }
-  const expected = changed ? [".pi/APPEND_SYSTEM.md", ".pi/extensions/example.ts", ".pi/settings.json"] : [];
-  const result = await install();
-  expect(result, result.ok ? undefined : JSON.stringify(result.refusal)).toMatchObject({ok: true, value: {workspaceConfigChanges: expected}});
-  expect(await install()).toEqual(result);
-  expect(readFileSync(localSkill, "utf8")).toBe("Local fixture notes.\n");
-  expect(readFileSync(join(f.checkout, "file.txt"), "utf8")).toBe("unstaged\n");
- });
  it.each(["authorize", "install"] as const)("a box disabled before moving-home replication refuses %s", async kind => {
   const f = await contextRelocateFixture();
   const plan = await f.prepare("v0-00000000-0000-4000-8000-000000000003" as RelocateId);
@@ -193,208 +103,7 @@ describe("v0 real transfer",()=>{
   expect(existsSync(f.boxTranscript)).toBe(false);
   expect(readdirSync(f.arrival)).toEqual([]);
  });
- it("chunk retries preserve verified bytes",async()=>{
-  const f=transferFixture(),captured=await captureLocalSession(f.plan,f.options,async()=>({kind:"free"}));
-  if(!captured.ok)throw new Error(JSON.stringify(captured));
-  for(const manifest of [captured.value.transcriptArtifact,captured.value.bundleArtifact]){
-   await receiveArtifactLocally(manifest,f.options,f.destination,"lost");
-   await receiveArtifactLocally(manifest,f.options,f.destination);
-   const bytes=readFileSync(await resolveVerifiedArtifact(manifest,hub,f.destination));
-   expect(bytes.length).toBe(manifest.byteLength);
-   expect(createHash("sha256").update(bytes).digest("hex")).toBe(manifest.sha256);
-  }
-  const bad=transferFixture(),result=await captureLocalSession(bad.plan,bad.options,async()=>({kind:"free"}));
-  if(!result.ok)throw new Error(JSON.stringify(result));
-  await expect(receiveArtifactLocally(result.value.transcriptArtifact,bad.options,bad.destination,"corrupt")).rejects.toThrow();
-  await expect(resolveVerifiedArtifact(result.value.transcriptArtifact,hub,bad.destination)).rejects.toThrow();
- });
- it.each([false,true])("capture preserves staged unstaged and untracked work (linked=%s)",async(linked)=>{
-  const f=transferFixture(linked),head=f.git(f.sourceRoot,"rev-parse","HEAD"),branch=f.git(f.sourceRoot,"symbolic-ref","HEAD"),index=f.git(f.sourceRoot,"write-tree"),body=readFileSync(f.file);
-  const result=await captureLocalSession(f.plan,f.options,async()=>({kind:"free"}));
-  expect(result.ok).toBe(true);if(!result.ok)return;
-  expect(result.value.workspace).toMatchObject({root:f.sourceRoot,head,branch,indexTree:index,relativeCwd:"sub",stage:"final",bundle:{kind:"ready"}});
-  expect(f.git(f.sourceRoot,"rev-parse","HEAD")).toBe(head);expect(f.git(f.sourceRoot,"symbolic-ref","HEAD")).toBe(branch);expect(f.git(f.sourceRoot,"write-tree")).toBe(index);
-  expect(readFileSync(join(f.sourceRoot,"file.txt"),"utf8")).toBe("unstaged\n");expect(readFileSync(join(f.sourceRoot,"untracked.txt"),"utf8")).toBe("untracked\n");expect(readFileSync(f.file)).toEqual(body);
-  expect(await captureLocalSession(f.plan,f.options,async()=>({kind:"free"}))).toEqual(result);
- });
  const longInstallMessage = "The install lock rejected the session. ".repeat(20);
- it.each([
-  {label: "bounded", message: longInstallMessage, expected: longInstallMessage.slice(0, 512)},
-  {label: "path-bearing", message: "Could not open '/outside roots/private.json'", expected: "[private error message omitted]"},
-  {label: "credential-bearing", message: "DATABASE_PASSWORD: fixture-phrase", expected: "[private error message omitted]"},
-  {label: "authorization-bearing", message: "Basic Zml4dHVyZTplbnRyeQ", expected: "[private error message omitted]"},
- ])("records a $label destination install error without changing the public refusal", async ({message, expected}) => {
-  const f = transferFixture();
-  const captured = await captureLocalSession(f.plan, f.options, async () => ({kind: "free"}));
-  if (!captured.ok) throw new Error(JSON.stringify(captured));
-  for (const manifest of [captured.value.transcriptArtifact, captured.value.bundleArtifact]) {
-   await receiveArtifactLocally(manifest, f.options, f.destination);
-  }
-  const failLock = async () => { throw Object.assign(new TypeError(message), {code: "EACCES"}); };
-
-  expect(await installLocalSession(f.plan, captured.value, f.home, f.destination, failLock, async () => ({kind: "free"}))).toMatchObject({
-   ok: false, refusal: {code: "install-failed", message: "The verified destination files could not be installed."},
-  });
-  expect(f.destination.journal.read(f.plan.moveId).filter(row => row.action === "relocate-install-error")).toEqual([
-   {action: "relocate-install-error", result: {name: "TypeError", code: "EACCES", message: expected, lastCompleted: "session-staged"}},
-  ]);
-  expect(f.options.journal.read(f.plan.moveId).some(row => row.action === "relocate-install-error")).toBe(false);
- });
- it("installs while the destination supervisor checks an already empty session", async () => {
-  const f = transferFixture();
-  const captured = await captureLocalSession(f.plan, f.options, async () => ({kind: "free"}));
-  if (!captured.ok) throw new Error(JSON.stringify(captured));
-  for (const manifest of [captured.value.transcriptArtifact, captured.value.bundleArtifact]) {
-   await receiveArtifactLocally(manifest, f.options, f.destination);
-  }
-  const root = join(f.destination.root, "herdr");
-  let reachedCheck!: () => void, releaseStop!: () => void;
-  const checking = new Promise<void>(resolve => { reachedCheck = resolve; });
-  const finish = new Promise<void>(resolve => { releaseStop = resolve; });
-  const waitForInstall = async () => { reachedCheck(); await finish; };
-  const stopIo: LocalIO = {
-   ...stopFixture().io,
-   inspect: sessionId => inspectIdLock(root, sessionId),
-   terminals: async () => [],
-   writerBlockers: async () => { await waitForInstall(); return []; },
-   async claimFree(sessionId) {
-    // The test shares a pid. A distinct identity models the other local process.
-    const held = await claimIdLock(root, sessionId, {pid: process.pid, startIdentity: "supervisor"}, probeLocalProcess, {bootId: localBootId});
-    try { await waitForInstall(); } finally { await held.release(); }
-   },
-  };
-  let stop: ReturnType<typeof stopLocalSession> | undefined;
-  const run = f.destination.workspaceImport.run;
-  f.destination.workspaceImport.run = async (cwd, argv, options) => {
-   if (!stop && argv.join(" ") === "git rev-parse --abbrev-ref HEAD") {
-    stop = stopLocalSession(id, null, stopIo, f.destination.clock, 30);
-    await Promise.race([checking, stop]);
-   }
-   return run(cwd, argv, options);
-  };
-  try {
-   const installed = await installLocalSession(f.plan, captured.value, f.home, f.destination, undefined, async () => ({kind: "free"}));
-   const diagnostic = f.destination.journal.read(f.plan.moveId).find(row => row.action === "relocate-install-error");
-   expect(installed, JSON.stringify(diagnostic?.result)).toMatchObject({ok: true});
-   expect(readFileSync(f.plan.destinationPlacement.file, "utf8")).toContain("synthetic");
-  } finally {
-   releaseStop();
-   await expect(stop).resolves.toEqual({ok: true, value: undefined});
-  }
- });
- it.each([false,true])("install rewrites only the header and preserves the exact body (linked=%s)",async(linked)=>{
-  const f=transferFixture(linked),captured=await captureLocalSession(f.plan,f.options,async()=>({kind:"free"}));if(!captured.ok)throw new Error(JSON.stringify(captured));
-  for(const manifest of [captured.value.transcriptArtifact,captured.value.bundleArtifact])await receiveArtifactLocally(manifest,f.options,f.destination);
-  const installed=await installLocalSession(f.plan,captured.value,f.home,f.destination,undefined,async()=>({kind:"free"}));
-  expect(installed).toMatchObject({ok:true});if(!installed.ok)throw new Error(JSON.stringify(installed));
-  const bytes=readFileSync(f.plan.destinationPlacement.file),lines=bytes.toString().trimEnd().split("\n"),header=JSON.parse(lines[0]);
-  expect(header.id).toBe(id);expect(header.cwd).toBe(join(f.checkout,"sub"));expect(lines[1]).toBe(readFileSync(f.file,"utf8").trimEnd().split("\n")[1]);
-  const original=readFileSync(f.file);
-  expect(bytes.subarray(bytes.indexOf(10)+1)).toEqual(original.subarray(original.indexOf(10)+1));
-  expect(installed.value.session.leaf).toBe(captured.value.session.leaf);
-  expect(installed.value.session.historySha256).toBe(captured.value.session.historySha256);
-  if(linked) {
-   expect(f.git(f.checkout,"symbolic-ref","HEAD")).toBe(captured.value.workspace.branch);
-   expect(installed.value.branchDetached).toBeUndefined();
-  } else {
-   expect(f.destination.journal.read(f.plan.moveId)).toEqual(expect.arrayContaining([expect.objectContaining({action:"workspace-branch-conflict"})]));
-   expect(installed.value.branchDetached).toBe(true);
-  }
-  expect(f.git(f.checkout,"rev-parse","HEAD")).toBe(captured.value.workspace.head);expect(f.git(f.checkout,"write-tree")).toBe(captured.value.workspace.indexTree);expect(readFileSync(join(f.checkout,"file.txt"),"utf8")).toBe("unstaged\n");expect(readFileSync(join(f.checkout,"untracked.txt"),"utf8")).toBe("untracked\n");
-  expect(await installLocalSession(f.plan,captured.value,f.home,f.destination,undefined,async()=>({kind:"free"}))).toEqual(installed);expect(readFileSync(f.plan.destinationPlacement.file)).toEqual(bytes);
- });
- it("scoped rows preserve the saved transcript and workspace on full-sync recovery", async () => {
-  const f = transferFixture();
-  const moveId = "v0-cccccccc-cccc-4ccc-8ccc-cccccccccccc" as RelocateId;
-  const stores = ["global", "worktree:fixture-repo:fixture-workspace", "repo:fixture-repo"] as const;
-  const plan: RelocatePlan = { ...f.plan, moveId, startedAt: 20,
-   source: { ...f.plan.source, updatedAt: 10 },
-   sourcePlacement: { ...f.plan.sourcePlacement, stores }, destinationPlacement: { ...f.plan.destinationPlacement, stores },
-  };
-  const moving = { ...plan.source, state: "moving" as const, epoch: 2, destination: box, moveId, updatedAt: 20 };
-  f.options.homes.read = async () => moving;
-  const captured = await captureLocalSession(plan, f.options, async () => ({ kind: "free" }));
-  if (!captured.ok) throw new Error(JSON.stringify(captured));
-  expect((await captureLocalSession(plan, f.options, async () => ({ kind: "free" })))).toEqual(captured);
-  const root = join(f.destination.root, "control");
-  const repository = join(root, "repo"), checkout = join(root, "checkout");
-  mkdirSync(root, { mode: 0o700 }); mkdirSync(repository);
-  f.git(repository, "clone", f.base, ".");
-  for (const [repo, tree] of [[plan.destinationPlacement.repository, f.checkout], [repository, checkout]]) {
-   f.git(repo, "worktree", "add", "--detach", tree);
-   writeFileSync(join(repo, ".git", "info", "exclude"), "\n.spider/\n", { flag: "a" });
-   mkdirSync(join(tree, "sub"));
-  }
-  const fullPlacement = { ...plan.destinationPlacement, repository, cwd: join(checkout, "sub"), file: join(root, "installed.jsonl") };
-  const comparison = makeScopedComparison({ placements: { plan, full: fullPlacement } });
-  try {
-   await comparison.baseline(); comparison.publish();
-   expect((await comparison.prepare()).kind).toBe("verified");
-   expect(await comparison.deliver({ tier: "repo", boundary: "reply" })).toEqual({ kind: "uncertain", reason: "apply" });
-   comparison.scoped.reopen();
-   expect(transferTiers.every(tier => comparison.receipt(comparison.scoped, tier))).toBe(true);
-   await comparison.reconcile();
-   await comparison.sync(comparison.full);
-   compareMovedState(comparison.scoped, comparison.full, id);
-   const journal = openFixtureJournal(join(root, "journal.db"));
-   const fullSender = { ...f.options, journal: openFixtureJournal(join(root, "source-journal.db")) };
-   const fullOptions: RelocateAdapterOptions = { ...f.destination, root, journal,
-    globalDb: comparison.full.global,
-    git: { ...f.destination.git, journal, scratch: join(root, "roam", "staging") },
-    workspaceImport: { ...f.destination.workspaceImport, journal, scratch: join(root, "roam", "staging") },
-   };
-   const scopedOptions = { ...f.destination, globalDb: comparison.scoped.global };
-   const home: RunningHome = { ...f.home, moveId, updatedAt: 20 };
-   const artifacts = [captured.value.transcriptArtifact, captured.value.bundleArtifact];
-   const observed = [];
-   for (const [sender, options, placement, tree] of [
-    [f.options, scopedOptions, plan.destinationPlacement, f.checkout], [fullSender, fullOptions, fullPlacement, checkout],
-   ] as const) {
-    options.homes = { ...options.homes, read: async () => homeOf(options.globalDb, id) };
-    const baseline = f.git(tree, "write-tree");
-    const head = f.git(tree, "rev-parse", "HEAD");
-    options.workspaceImport = { ...options.workspaceImport,
-     lastExportedSnapshot: async () => ({ ...captured.value.workspace, root: tree, head, indexTree: baseline, workingTree: baseline }),
-    };
-    for (const artifact of artifacts) {
-     await receiveArtifactLocally(artifact, sender, options);
-     const verified = await resolveVerifiedArtifact(artifact, hub, options);
-     expect(createHash("sha256").update(readFileSync(verified)).digest("hex")).toBe(artifact.sha256);
-    }
-    const installed = await installLocalSession({ ...plan, destinationPlacement: placement }, captured.value, home,
-     options, undefined, async () => ({ kind: "free" }));
-    const diagnostic = options.journal.read(moveId).findLast(row => row.action === "relocate-install-error");
-    if (!installed.ok) throw new Error(JSON.stringify({ refusal: installed.refusal, diagnostic: diagnostic?.result }));
-    const transcript = readFileSync(placement.file);
-    observed.push({ history: installed.value.session.historySha256, body: transcript.subarray(transcript.indexOf(10) + 1),
-     head: f.git(tree, "rev-parse", "HEAD"), index: f.git(tree, "write-tree"),
-     staged: await options.git.run(tree, ["git", "show", ":file.txt"]),
-     unstaged: readFileSync(join(tree, "file.txt")), untracked: readFileSync(join(tree, "untracked.txt")),
-     holds: installed.value.workspaceConfigChanges,
-    });
-   }
-   const original = readFileSync(f.file);
-   expect(observed[0]).toEqual(observed[1]);
-   expect(observed[0]).toEqual({ history: captured.value.session.historySha256, body: original.subarray(original.indexOf(10) + 1),
-    head: captured.value.workspace.head, index: captured.value.workspace.indexTree,
-    staged: Buffer.from("staged\n"), unstaged: Buffer.from("unstaged\n"), untracked: Buffer.from("untracked\n"), holds: [],
-   });
-  } finally { comparison.close(); }
- });
- it("relocating a fork rewrites the cwd and keeps every other transcript byte",async()=>{
-  const f=transferFixture(true);
-  const original=readFileSync(f.file,"utf8").replace('"cwd":',String.raw`"parentSession" : "\u002fprivate\u002fparent.jsonl",  "cwd":`);
-  writeFileSync(f.file,original);
-  const captured=await captureLocalSession(f.plan,f.options,async()=>({kind:"free"}));
-  if(!captured.ok)throw new Error(JSON.stringify(captured));
-  for(const manifest of [captured.value.transcriptArtifact,captured.value.bundleArtifact])await receiveArtifactLocally(manifest,f.options,f.destination);
-  const installed=await installLocalSession(f.plan,captured.value,f.home,f.destination,undefined,async()=>({kind:"free"}));
-  expect(installed).toMatchObject({ok:true});
-  const expected=original.replace(JSON.stringify(f.plan.sourcePlacement.cwd),JSON.stringify(f.plan.destinationPlacement.cwd));
-  expect(readFileSync(f.plan.destinationPlacement.file,"utf8")).toBe(expected);
-  expect(await installLocalSession(f.plan,captured.value,f.home,f.destination,undefined,async()=>({kind:"free"}))).toEqual(installed);
-  expect(readFileSync(f.plan.destinationPlacement.file,"utf8")).toBe(expected);
- });
  it.each([true, false])("checks exact session ownership after catalog-only replication (owner exists: %s)", async occupied => {
   const f = await contextRelocateFixture();
   let held: Awaited<ReturnType<typeof claimIdLock>> | undefined;
@@ -452,18 +161,6 @@ describe("v0 real transfer",()=>{
   expect(before).toEqual({ epoch: 1, state: "retired" });
   expect(f.membership(true)).toEqual(before);
   expect(readLocal(f.box.db, "relocate-managed", movingSession)).toBeUndefined();
- });
- it("does not install when a local transcript is catalogued without its checkout", async () => {
-  const f=transferFixture();
-  vi.spyOn(hcApi,"invokeCli").mockResolvedValue({terminals:[]});
-  const file=f.plan.destinationPlacement.file;
-  writeFileSync(file,"unverified local transcript\n");
-  recordLocation(f.destination.globalDb,{sessionId:id,stores:["worktree:fixture-repo:fixture-workspace"],home:f.plan.source,file});
-  const captured=await captureLocalSession(f.plan,f.options,async()=>({kind:"free"}));
-  if(!captured.ok)throw new Error(JSON.stringify(captured));
-  for(const manifest of [captured.value.transcriptArtifact,captured.value.bundleArtifact])await receiveArtifactLocally(manifest,f.options,f.destination);
-  expect(await installLocalSession(f.plan,captured.value,f.home,f.destination)).toMatchObject({ok:false,refusal:{code:"install-failed",message:expect.stringContaining("occupied or uncertain")}});
-  expect(readFileSync(file,"utf8")).toBe("unverified local transcript\n");
  });
  it("does not prove a moving source stopped from only its catalog row", async () => {
   const f=transferFixture();
@@ -547,7 +244,7 @@ describe("v0 real transfer",()=>{
    step: "stop-source", substep: "freeze-membership", at: 1, pid: null, startIdentity: null, name: "SyntaxError",
   }) }]);
  });
- it("keeps an unknown move's diagnostic local and allows final capture with the same move ID", async () => {
+ it("keeps an unknown move's diagnostic local", async () => {
   const f = transferFixture(), { io } = stopFixture();
   const moving = await f.options.homes.read(id);
   if (moving?.state !== "moving") throw new Error("fixture must have a moving home");
@@ -563,21 +260,7 @@ describe("v0 real transfer",()=>{
     pid: 42, startIdentity: "pi-42", name: "Error", code: "EACCES", message: "tree denied" }]);
   } finally { db.close(); }
 
-  const capture = () => captureLocalSession(f.plan, f.options, async () => ({ kind: "free" }));
-  const first = await capture();
-  expect(first).toMatchObject({ ok: true, value: { session: { sessionId: id } } });
-  expect(f.options.journal.lookupOperation!(moving.moveId)?.state).toBe("pending");
-  expect(await capture()).toEqual(first);
-  expect(f.options.journal.read(moving.moveId).filter(row => row.action === "relocate-capture")).toHaveLength(1);
- });
- it("dirty unrelated destination is unchanged",async()=>{
-  const f=transferFixture();f.git(f.plan.destinationPlacement.repository,"worktree","add","--detach",f.checkout);
-  writeFileSync(join(f.checkout,"file.txt"),"unrelated\n");writeFileSync(join(f.checkout,"new.txt"),"keep\n");writeFileSync(f.plan.destinationPlacement.file,"unrelated transcript\n");
-  const before={head:f.git(f.checkout,"rev-parse","HEAD"),index:f.git(f.checkout,"write-tree"),file:readFileSync(join(f.checkout,"file.txt")),transcript:readFileSync(f.plan.destinationPlacement.file)};
-  const captured=await captureLocalSession(f.plan,f.options,async()=>({kind:"free"}));if(!captured.ok)throw new Error(JSON.stringify(captured));
-  for(const manifest of [captured.value.transcriptArtifact,captured.value.bundleArtifact])await receiveArtifactLocally(manifest,f.options,f.destination);
-  expect(await installLocalSession(f.plan,captured.value,f.home,f.destination,undefined,async()=>({kind:"free"}))).toMatchObject({ok:false,refusal:{code:"destination-dirty"}});
-  expect(f.git(f.checkout,"rev-parse","HEAD")).toBe(before.head);expect(f.git(f.checkout,"write-tree")).toBe(before.index);expect(readFileSync(join(f.checkout,"file.txt"))).toEqual(before.file);expect(readFileSync(f.plan.destinationPlacement.file)).toEqual(before.transcript);expect(readFileSync(join(f.checkout,"new.txt"),"utf8")).toBe("keep\n");
+
  });
 });
 describe("local process probe", () => {

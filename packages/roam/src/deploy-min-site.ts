@@ -1,0 +1,239 @@
+import { execFileSync, spawnSync } from 'node:child_process';
+import { copyFileSync, cpSync, existsSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+// @ts-expect-error The shim is an executable JavaScript build helper.
+import { extensionShim } from '../../../scripts/extension-shim.mjs';
+import { gzipSync, gunzipSync } from 'node:zlib';
+import { agents } from './deploy-min-agents';
+import { backupStores, collectStores, convertStores, restoreStores } from './deploy-min-data';
+import { once, type Step } from './deploy-min';
+import type { Part } from './deploy-min-facts';
+import { requestV0Services, type V0SyncOutcome } from './relocate/service';
+import { safeControlOutcome } from './commands';
+import { isPeerFailureReason, recoveryRefusalCode } from './peer-errors';
+import { fixedSyncReasons } from './sync-reason';
+import { parseSyncTiming, type PeerSyncTiming } from './sync-timing';
+
+export type Site = { machine: string; root: string; alias: string; agentDir: string; dir: string; pkg: string;
+  trial: boolean; controller: string; run: string; committed?: boolean; hubSyncSuppressed?: boolean };
+
+// Preserve the paths already referenced by the CLI, service and extension. The
+// previous package stays next to its replacement, including its native modules.
+// Registered stores can live inside the package directory (the Mac's
+// .spider/project.db and .git/spider/repo.db). Those directories move with
+// the active package, so their data stays at the same path.
+const carried = ['.spider', '.git'];
+export async function switchPackage(site: Site, revert: boolean): Promise<void> {
+  const { pkg, dir, run, agentDir } = site;
+  const old = `${pkg}.before-${run}`, next = `${pkg}.next-${run}`;
+  const shim = join(agentDir, 'extensions/spider.ts'), saved = join(dir, 'spider.ts');
+  if (revert) {
+    if (existsSync(old)) {
+      if (existsSync(pkg)) renameSync(pkg, next);
+      for (const name of carried) {
+        if (existsSync(join(next, name)) && !existsSync(join(old, name))) renameSync(join(next, name), join(old, name));
+      }
+      renameSync(old, pkg);
+      copyFileSync(saved, shim);
+    }
+    if (carried.some(name => existsSync(join(next, name)) && !existsSync(join(dir, 'package', name))))
+      throw Error(`State directory left in ${next}; not removing it`);
+    rmSync(next, { recursive: true, force: true });
+    return;
+  }
+  copyFileSync(shim, saved);
+  cpSync(join(dir, 'package'), next, { recursive: true });
+  if (existsSync(join(pkg, 'node_modules'))) {
+    execFileSync('/bin/cp', [process.platform === 'darwin' ? '-cR' : '-a', join(pkg, 'node_modules'), next]);
+  }
+  const contents = extensionShim(join(pkg, 'dist/extension.js'));
+  renameSync(pkg, old);
+  for (const name of carried) {
+    if (existsSync(join(old, name)) && !existsSync(join(next, name))) renameSync(join(old, name), join(next, name));
+  }
+  renameSync(next, pkg);
+  writeFileSync(shim, contents, { mode: 0o600 });
+}
+
+// Only names created in this private run directory, never paths from stores.json.
+export function cleanTrial(dir: string): void {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const { name } = entry;
+    if (name === 'roam' && entry.isDirectory()) rmSync(join(dir, name, 'backups'), { recursive: true, force: true });
+    if (name === 'backup' || /^(?:\d+|catalog|journal)\.db(?:-wal|-shm|-journal)?$/.test(name)) {
+      rmSync(join(dir, name), { recursive: true, force: true });
+    }
+  }
+}
+
+export function writeMigratedReport(dir: string, parts: Pick<Part, 'machine' | 'alreadyMigrated'>[], machines: readonly string[]): string {
+  if (parts.length !== machines.length || parts.some((part, index) => part.machine !== machines[index])) {
+    throw Error('Collected machine identity differs from its site');
+  }
+  const file = join(dir, 'already-migrated.json');
+  const stores = parts.flatMap(part => part.alreadyMigrated.map(store => ({ ...store, machine: part.machine })));
+  const temporary = join(dir, `.already-migrated.${process.pid}.tmp`);
+  writeFileSync(temporary, JSON.stringify(stores, null, 2), { flag: 'wx', mode: 0o600 });
+  renameSync(temporary, file);
+  return file;
+}
+
+export function encode(value: unknown): Buffer { return gzipSync(JSON.stringify(value), { level: 1 }); }
+export function decode<T>(bytes: Buffer): T { return JSON.parse(gunzipSync(bytes).toString()); }
+
+export async function runDeploySite(site: Site, step: Step, token?: string): Promise<void> {
+  process.umask(0o077);
+  if (!token) return runStep(site, step);
+  const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  const files = { done: join(site.dir, `step-${token}.done`), busy: join(site.dir, `step-${token}.pid`),
+    failed: join(site.dir, `step-${token}.failed`) };
+  // A step whose caller gave up may still be writing. Leave its files alone.
+  if ((step === 'restore' || step === 'cleanup') && earlierStepRunning(site.dir, token, alive))
+    throw Error(`An earlier step is still running; not ${step === 'restore' ? 'restoring' : 'cleaning up'}`);
+  if (process.platform === 'linux' && detached.has(step) && !process.env.SPIDER_DEPLOY_DETACHED) {
+    const keys = ['SPIDER_GLOBAL_ROOT', 'PI_CODING_AGENT_DIR', 'SPIDER_ROAM_PI',
+      ...(step === 'restart' ? ['HC_SOCKET', 'HC_SESSION', 'SPIDER_ROAM_HC', 'PI_INTERCOM_SCOPE_ID', 'HOME', 'PATH', 'XDG_RUNTIME_DIR', 'XDG_CONFIG_HOME', 'XDG_STATE_HOME'] : [])];
+    const env = keys.flatMap(key => process.env[key] === undefined ? [] : [`${key}=${process.env[key]}`]);
+    return waitDetached(files, () => {
+      const run = spawnSync('systemd-run', ['--user', '--quiet', '--collect', `--unit=spider-deploy-${token}`, '--',
+        '/usr/bin/env', 'SPIDER_DEPLOY_DETACHED=1', ...env, process.execPath, '--input-type=module', '-e', stepScript,
+        process.argv[1]!, JSON.stringify(site), step, token], { encoding: 'utf8' });
+      if (run.status !== 0 && !/already loaded|already exists/.test(run.stderr)) throw Error(`systemd-run failed: ${run.stderr.trim()}`);
+    }, { exists: existsSync, read: path => readFileSync(path, 'utf8'), alive, pause: ms => new Promise(r => setTimeout(r, ms)), now: Date.now },
+    () => { spawnSync('systemctl', ['--user', 'stop', `spider-deploy-${token}.service`], { encoding: 'utf8' }); });
+  }
+  try {
+    await once(files.done, files.busy, () => runStep(site, step), {
+      exists: existsSync, read: path => readFileSync(path, 'utf8'), write: (path, text) => writeFileSync(path, text),
+      claim: (path, text) => { try { writeFileSync(path, text, { flag: 'wx' }); return true; } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false; throw error; } },
+      alive, pause: ms => new Promise(r => setTimeout(r, ms)), pid: process.pid });
+  } catch (error) {
+    if (process.env.SPIDER_DEPLOY_DETACHED) writeFileSync(files.failed, String((error as Error)?.stack ?? error));
+    throw error;
+  }
+}
+
+export function earlierStepRunning(dir: string, token: string, alive: (pid: number) => boolean): boolean {
+  for (const name of readdirSync(dir)) {
+    const other = /^step-(.+)\.pid$/.exec(name)?.[1];
+    if (!other || other === token || existsSync(join(dir, `step-${other}.done`))) continue;
+    const pid = Number(readFileSync(join(dir, name), 'utf8'));
+    if (pid > 0 && alive(pid)) return true;
+  }
+  return false;
+}
+
+export const stepScript = `const mod = await import(process.argv[1]); await mod.runDeploySite(JSON.parse(process.argv[2]),process.argv[3],process.argv[4])`;
+// Long steps on boxes. Herdr kills an exec's processes when its
+// connection drops, so these run in their own user unit and outlive it.
+const detached = new Set<Step>(['backup', 'collect', 'convert', 'repos', 'restore', 'restart']);
+
+/** Start the step once, then wait for its done or failed marker. A retry after
+ * a dropped connection finds the step running and only waits. */
+export async function waitDetached(files: { done: string; busy: string; failed: string }, launch: () => void, io: {
+  exists(path: string): boolean; read(path: string): string; alive(pid: number): boolean; pause(ms: number): Promise<void>; now(): number },
+  abandon: () => void = () => {}): Promise<void> {
+  const finished = () => {
+    if (io.exists(files.done)) return true;
+    if (io.exists(files.failed)) throw Error(`Step failed: ${io.read(files.failed).slice(0, 4000)}`);
+    return false;
+  };
+  if (finished()) return;
+  if (!io.exists(files.busy)) launch();
+  const started = io.now();
+  for (;;) {
+    if (finished()) return;
+    if (io.exists(files.busy)) {
+      const pid = Number(io.read(files.busy));
+      if (pid > 0 && !io.alive(pid)) {
+        if (finished()) return;
+        throw Error('An earlier attempt of this step stopped before finishing');
+      }
+    } else if (io.now() - started > 60_000) {
+      // Stop a late start so it can never run under a restore.
+      abandon();
+      if (finished()) return;
+      throw Error('The step did not start');
+    }
+    await io.pause(1000);
+  }
+}
+
+const iso = (ms: number) => new Date(ms).toISOString();
+const phase = (timing: PeerSyncTiming['queue']) => timing ? `${iso(timing.start)}/${iso(timing.end)}/${Math.round(timing.ms)}ms` : '-';
+
+async function syncDeploy(root: string): Promise<void> {
+  // Use the staged deploy's client with the already-installed hub. The same
+  // request works against older hubs; they just return no peer timestamps.
+  const hub = requestV0Services(root, 600_000);
+  for (let round = 1; round <= 3; round++) {
+    const prefix = `sync round=${round}`, start = Date.now(), started = performance.now();
+    console.log(`${prefix} start=${iso(start)}`);
+    let result: V0SyncOutcome | undefined;
+    try { result = await hub.sync({}); }
+    catch { /* Do not leak socket paths, environment or raw errors into deploy.log. */ }
+    const end = Date.now(), timing = result?.timing;
+    for (const peer of timing?.peers ?? []) {
+      console.log(`${prefix} peer=${peer.machineId} start=${iso(peer.start)} end=${iso(peer.end)} ` +
+        `queue=${phase(peer.queue)} transport=${phase(peer.transport)} apply=${phase(peer.apply)} ` +
+        `pulledChanges=${peer.pulledChanges} pushedChanges=${peer.pushedChanges} remoteApplyMs=${Math.round(peer.remoteApplyMs)}`);
+    }
+    for (const peer of parseSyncTiming(timing)?.skipped ?? []) {
+      console.log(`${prefix} peer=${peer.machineId} skipped=${peer.stores.map(store => `${store.key} (${store.reason})`).join(', ')}`);
+    }
+    const status = !result ? 'unavailable' : result.code ? 'failed' : 'ok';
+    const summary = timing ? timing.peers.reduce((sum, peer) => ({
+      queueMs: sum.queueMs + (peer.queue?.ms ?? 0), transportMs: sum.transportMs + (peer.transport?.ms ?? 0),
+      applyMs: sum.applyMs + (peer.apply?.ms ?? 0), remoteApplyMs: sum.remoteApplyMs + peer.remoteApplyMs,
+      pulledChanges: sum.pulledChanges + peer.pulledChanges, pushedChanges: sum.pushedChanges + peer.pushedChanges,
+    }), { queueMs: 0, transportMs: 0, applyMs: 0, remoteApplyMs: 0, pulledChanges: 0, pushedChanges: 0 }) : undefined;
+    console.log(`${prefix} end=${iso(end)} elapsedMs=${Math.round(performance.now() - started)} status=${status} ` +
+      (timing && summary ? `peers=${timing.peers.length} omitted=${timing.omitted} ` +
+        Object.entries(summary).map(([key, value]) => `${key}=${Math.round(value)}`).join(' ') : 'peerTiming=unavailable'));
+    if (result?.code) {
+      const safe = safeControlOutcome(result);
+      const value = safe.value as { outcomes?: Array<{ code: number; reason: string; operationId: string; operationKind?: string; causeCode?: string }> } | null;
+      const outcomes = (value?.outcomes ?? []).filter(row => row.code !== 0);
+      const failure = outcomes.map(row => row.code === 1 && isPeerFailureReason(row.reason) ? row.reason : null).find(Boolean);
+      const causes = [...new Set(outcomes.flatMap(row => row.causeCode ? [row.causeCode] : []))].slice(0, 16);
+      // The CLI also accepts arbitrary token-shaped reasons and path-like IDs.
+      const operations = [...new Set(outcomes.map(row => {
+        const reason = recoveryRefusalCode(row.reason) ?? fixedSyncReasons.find(reason => reason === row.reason) ??
+          (isPeerFailureReason(row.reason) ? row.reason : `code=${row.code}`);
+        const id = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/.test(row.operationId) ? ` (${row.operationId})` : '';
+        return `${row.operationKind ? `${row.operationKind}: ` : ''}${reason}${row.causeCode ? ` [${row.causeCode}]` : ''}${id}`;
+      }))].slice(0, 16);
+      console.log(`${prefix} Synchronization needs attention code=${safe.code}${failure ? `. ${failure}` : ''}${causes.length ? `. Causes: ${causes.join(', ')}` : ''}${operations.length ? `. Operations: ${operations.join(', ')}` : ''}`);
+    }
+    if (status !== 'ok') throw Error(status === 'failed' ? 'Synchronization needs attention' : 'The roaming hub is unavailable');
+    // The first request can join a round that began before the writers stopped,
+    // so only a later quiet round proves the stores it attempted had no transfers.
+    if (round > 1 && result?.value?.outcomes.length === 0) break;
+  }
+}
+
+async function runStep(site: Site, step: Step): Promise<void> {
+  const { root, dir, machine, trial, run } = site;
+  const launch = agents(root, dir, site.alias, site.controller, machine);
+  const stores = join(dir, 'stores.json');
+  const readStores = () => JSON.parse(readFileSync(stores, 'utf8')) as ReturnType<typeof backupStores>;
+  const read = <T>(name: string): T => decode<T>(readFileSync(join(dir, name)));
+  const output = (name: string, value: unknown) => writeFileSync(join(dir, name), encode(value));
+  switch (step) {
+    case 'stop': return launch.stop();
+    case 'sync': return syncDeploy(root);
+    case 'quiet': return launch.quiet();
+    case 'backup': writeFileSync(stores, JSON.stringify(backupStores(root, dir, trial))); return;
+    case 'install': return switchPackage(site, false);
+    case 'collect': output('part.gz', collectStores(root, dir, machine, readStores(), trial)); return;
+    case 'convert': output('homes.gz', convertStores(read('parts.gz'), machine, run, null, readStores())); return;
+    case 'repos': convertStores(read('parts.gz'), machine, run, read('all-homes.gz'), readStores()); return;
+    case 'services': return launch.services(site.committed);
+    case 'restart': return launch.restart(false, site.committed, site.hubSyncSuppressed, trial);
+    case 'controller': return launch.restart(true, site.committed, site.hubSyncSuppressed, trial);
+    case 'restore': return restoreStores(readStores());
+    case 'cleanup': if (trial) cleanTrial(dir); return;
+    case 'revert': return switchPackage(site, true);
+  }
+}

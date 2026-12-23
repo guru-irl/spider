@@ -4,15 +4,15 @@ import * as ui from "../index";
 describe("@spider/ui Phase 5 surface", () => {
   it("re-exports agent UI symbols", () => {
     for (const name of [
-      "AgentStore", "AgentFooter", "AgentList", "AgentsTable", "FrameScheduler",
+      "AgentStore", "AgentFooter", "AgentList", "AgentsTable",
       "diffLines", "hasChanges", "AgentsTable",
-      "renderGridCell", "renderProgressBar", "renderDiffView", "renderTable", "moonFrame",
+      "renderGridCell", "renderProgressBar", "renderTable", "moonFrame",
       "STATUS_GLYPH", "statusToken", "formatDuration",
     ]) {
       expect(ui).toHaveProperty(name);
     }
     // Phase 0 skeleton still present
-    for (const name of ["Panel", "SectionRule", "StatusLine", "LiveWidget", "theme"]) {
+    for (const name of ["Panel", "SectionRule", "theme"]) {
       expect(ui).toHaveProperty(name);
     }
   });

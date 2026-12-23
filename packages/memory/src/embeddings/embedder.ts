@@ -14,6 +14,29 @@ export interface Embedder {
   embed(texts: string[]): Promise<Float32Array[]>;
 }
 
+const querySlotsKey = Symbol.for("spider.embedder.query-slots.v1");
+const querySlotsCache = globalThis as typeof globalThis & { [querySlotsKey]?: WeakSet<Embedder> };
+const querySlots = querySlotsCache[querySlotsKey] ??= new WeakSet<Embedder>();
+
+/** A timed-out query leaves its slot occupied until the worker actually settles. */
+export async function queryVector(embedder: Embedder, query: string): Promise<Float32Array | null> {
+  if (querySlots.has(embedder)) return null;
+  querySlots.add(embedder);
+  const inference = Promise.resolve().then(() => embedder.embed([query])).then(vectors => {
+    const vector = vectors[0];
+    return vectors.length === 1 && vector instanceof Float32Array && vector.length === embedder.dim && vector.every(Number.isFinite) ? vector : null;
+  }).catch(() => null).finally(() => { querySlots.delete(embedder); });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([inference, new Promise<null>(resolve => {
+      timer = setTimeout(() => resolve(null), 900);
+      timer.unref?.();
+    })]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 interface EmbedderConfig {
   provider?: string;
   model?: string;

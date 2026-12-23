@@ -101,7 +101,7 @@ export function fixture(version = 15, child = false, human = false, freshParent 
     db.exec(`PRAGMA user_version=${version}`);
   }
   if (!freshParent) db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES (?,1,?)").run(sessionId, machine);
-  const owner = { project: project.projectKey, sessionId, home: "native" } as const;
+  const owner = { project: project.projectKey, sessionId } as const;
   const gate: admission.Admission = { kind: "ordinary", home: null, blockers: [] };
   vi.spyOn(admission, "registerAdmission").mockImplementation((pi, ports) => {
     pi.on("session_start", (_, ctx) => ports.setContext?.(ctx));

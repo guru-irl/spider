@@ -212,7 +212,7 @@ async function readCoreRequest(ports: HerdrCliPorts, path?: string): Promise<Set
   try { return await ports.request(path); }
   catch (error) { if (error instanceof CoreOnlySetupError) return error.request; throw error; }
 }
-const USAGE = 'usage: node <installed-package>/dist/herdr/cli.mjs <command>\nCommands:\n  reports list\n  reports open <id>\n  machines --json\n  panes request|remote --json <request>\n  panes serve\n  panes proxy --id <id> --binding-root <absolute-path> --hc <absolute-path>\n  setup [--dry-run] [--replace-changed] [--config <absolute-user-file>] [--overwrite-unowned-keys] [--merge-native-keys | --decline-native-keys] [--allow-staging-app] [--adopt-existing-space <name>]\n  doctor [--config <absolute-user-file>]\n  rollback [--undo-upgrade [--replace-changed]] [--config <absolute-user-file>]\n  resume-offer --config <absolute-user-file>\n  resume --config <absolute-user-file> --file <absolute-session-file> --session-id <id> --cwd <absolute-directory>\n  ipc --descriptor <json> --request <json>\n  memory pending [--repo <absolute-repo-key>]...\n  memory approve|reject --scope global|repo [--repo <absolute-repo-key>] --uuid <uuid>\n  --ssh-shim <ssh-arguments>\n  --remote-observer --observe <address> --hc <absolute-binary> --nonce <nonce> --exit-file <absolute-file>\n  --help, -h' + `\n  ${ADMIN_USAGE}\n    Approve {path, sha256} in admin.wrappers. Reason: nonblank, at most 2048 characters, no controls.\n    Wrapper argv: destination first, then argv after --. Stdio and exit code pass through.\n    Audit: <globalRoot>/herdr/admin/audit.jsonl before launch. Children may use PI_SPIDER_SESSION_ID.\nSetup/doctor/rollback exit codes: 0 success; 1 failure; 2 usage error; 3 incomplete rollback.`;
+const USAGE = 'usage: node <installed-package>/dist/herdr/cli.mjs <command>\nCommands:\n  reports list\n  reports open <id>\n  machines --json\n  panes request|remote --json <request>\n  panes serve\n  panes proxy --id <id> --binding-root <absolute-path> --hc <absolute-path>\n  setup [--dry-run] [--replace-changed] [--config <absolute-user-file>] [--overwrite-unowned-keys] [--merge-native-keys | --decline-native-keys] [--adopt-existing-space <name>]\n  doctor [--config <absolute-user-file>]\n  rollback [--undo-upgrade [--replace-changed]] [--config <absolute-user-file>]\n  resume-offer --config <absolute-user-file>\n  resume --config <absolute-user-file> --file <absolute-session-file> --session-id <id> --cwd <absolute-directory>\n  ipc --descriptor <json> --request <json>\n  memory pending [--repo <absolute-repo-key>]...\n  memory approve|reject --scope global|repo [--repo <absolute-repo-key>] --uuid <uuid>\n  --ssh-shim <ssh-arguments>\n  --remote-observer --observe <address> --hc <absolute-binary> --nonce <nonce> --exit-file <absolute-file>\n  --help, -h' + `\n  ${ADMIN_USAGE}\n    Approve {path, sha256} in admin.wrappers. Reason: nonblank, at most 2048 characters, no controls.\n    Wrapper argv: destination first, then argv after --. Stdio and exit code pass through.\n    Audit: <globalRoot>/herdr/admin/audit.jsonl before launch. Children may use PI_SPIDER_SESSION_ID.\nSetup/doctor/rollback exit codes: 0 success; 1 failure; 2 usage error; 3 incomplete rollback.`;
 function verificationFailures(details: unknown): readonly DoctorFailure[] {
   if (!details || typeof details !== 'object' || !('failures' in details) || !Array.isArray(details.failures)) return [];
   return details.failures.filter((issue): issue is DoctorFailure => issue !== null && typeof issue === 'object'
@@ -331,7 +331,6 @@ export async function runHerdrCli(argv: readonly string[], ports?: HerdrCliPorts
     let overwrite = false;
     let nativeKeys: SetupRequest['nativeKeys'];
     let dryRun = false, replaceChanged = false, undoUpgrade = false;
-    let allowStaging = false;
     let cutover = false;
     const adoptExistingSpaces: string[] = [];
     let sessionFile: string | undefined, sessionId: string | undefined, cwd: string | undefined;
@@ -373,8 +372,6 @@ export async function runHerdrCli(argv: readonly string[], ports?: HerdrCliPorts
         if (nativeKeys !== undefined) throw new HerdrError('cli-usage', USAGE);
         nativeKeys = flag === '--merge-native-keys' ? 'accept' : 'decline';
       }
-      else if (command === 'setup' && flag === '--allow-staging-app')
-        allowStaging = true;
       else
         throw new HerdrError('cli-usage', USAGE);
     }
@@ -386,7 +383,7 @@ export async function runHerdrCli(argv: readonly string[], ports?: HerdrCliPorts
     if (!ports)
       throw new HerdrError('setup-composition-unavailable', 'Installer composition is required; refusing implicit live configuration defaults');
     const loaded = command === 'resume-offer' || command === 'resume' ? await readCoreRequest(ports, configPath) : await ports.request(configPath);
-    const request = { ...loaded, dryRun, replaceChanged, overwriteUnownedKeys: overwrite, nativeKeys, allowStagingApp: allowStaging, adoptExistingSpaces };
+    const request = { ...loaded, dryRun, replaceChanged, overwriteUnownedKeys: overwrite, nativeKeys, adoptExistingSpaces };
     if (command === 'resume-offer') {
       if (!ports.resumeOffer) throw new HerdrError('setup-composition-unavailable', 'Resume offer composition is required');
       stdout(await ports.resumeOffer(request)); return 0;

@@ -78,62 +78,6 @@ export function charSafePrefix(str: string, maxChars: number): string {
 }
 
 // ─────────────────────────────────────────────────────────
-// JSON truncation
-// ─────────────────────────────────────────────────────────
-
-/**
- * Serialize a value to JSON, then truncate the result to `maxBytes` bytes.
- * If truncation occurs, the string is cut at a UTF-8-safe boundary and
- * "... [truncated]" is appended. The result is NOT guaranteed to be valid
- * JSON after truncation — it is suitable only for display/logging.
- *
- * The returned string is always <= `maxBytes` bytes. When `maxBytes` is
- * smaller than the marker, the marker itself is byte-safely truncated.
- *
- * @param value    - Any JSON-serializable value.
- * @param maxBytes - Maximum byte length of the returned string.
- * @param indent   - JSON indentation spaces (default 2). Pass 0 for compact.
- */
-export function truncateJSON(
-  value: unknown,
-  maxBytes: number,
-  indent: number = 2,
-): string {
-  const serialized = JSON.stringify(value, null, indent) ?? "null";
-  if (Buffer.byteLength(serialized) <= maxBytes) return serialized;
-
-  const marker = "... [truncated]";
-  const markerBytes = Buffer.byteLength(marker);
-
-  // Degenerate budget: can't fit serialized content + marker. Fit as much of
-  // the marker as we can so the return still honors `maxBytes`.
-  if (maxBytes <= markerBytes) return byteSafePrefix(marker, maxBytes);
-
-  return byteSafePrefix(serialized, maxBytes - markerBytes) + marker;
-}
-
-// ─────────────────────────────────────────────────────────
-// XML / HTML escaping
-// ─────────────────────────────────────────────────────────
-
-/**
- * Escape a string for safe embedding in an XML or HTML attribute or text node.
- * Replaces the five XML-reserved characters: `&`, `<`, `>`, `"`, `'`.
- *
- * Used by the resume snapshot template builder to embed user content in
- * `<tool_response>` and `<user_message>` XML tags without breaking the
- * structured prompt format.
- */
-export function escapeXML(str: string): string {
-  return str
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&apos;");
-}
-
-// ─────────────────────────────────────────────────────────
 // maxBytes guard
 // ─────────────────────────────────────────────────────────
 

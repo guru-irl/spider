@@ -8,14 +8,6 @@ import { openJournal } from "../journal";
 import { runLocalDoctor } from "../local-diagnostics";
 import { setEnrolledPeerEnabled } from "../peer-enabled";
 import { getProvisionRemoteScript } from "../provision-remote-script";
-import { migrate, openDb } from "@spider/db-core";
-import { enableRoaming } from "../production-controls";
-import * as productionHub from "../production-hub";
-import * as transportModule from "../transport";
-import * as diagnostics from "../diagnostics";
-import * as remoteObservations from "../remote-observations";
-import * as launchd from "../launchd";
-import * as controlSocket from "../control-socket";
 
 const HUB = "00000000-0000-4000-8000-000000000001", BOX = "00000000-0000-4000-8000-000000000002";
 const roots: string[] = [];
@@ -89,56 +81,6 @@ it("does not write participation on an enrollment conflict", async () => {
     .rejects.toMatchObject({ code: "enrollment-conflict" });
   expect(JSON.parse(readFileSync(join(f.roam, "config.json"), "utf8")).enabled).toBe(false);
   expect(existsSync(f.calls)).toBe(false);
-});
-
-it("hub enable changes participation after preflight but never changes the box service", async () => {
-  const f = fixture(), roam = join(f.root, "roam"); mkdirSync(roam, { mode: 0o700 });
-  writeFileSync(join(roam, "machine.json"), JSON.stringify({ machineId: HUB }), { mode: 0o600 });
-  writeFileSync(join(roam, "config.json"), JSON.stringify({ ...f.config, coreUnit: "fixture.service", discoveryRoots: [] }), { mode: 0o600 });
-  const db = openDb(join(f.root, "spider.db")); migrate(db, "global", { machineId: HUB, globalRoot: f.root }); db.close();
-  const launchctl = join(f.root, "launchctl"); writeFileSync(launchctl, "fixture", { mode: 0o700 });
-  vi.stubEnv("HOME", f.root); vi.stubEnv("SPIDER_GLOBAL_ROOT", f.root); vi.stubEnv("SPIDER_ROAM_PI", process.execPath);
-  vi.stubEnv("SPIDER_TEST_ROAM_LAUNCHCTL", launchctl);
-  vi.spyOn(productionHub, "loadHerdrConfig").mockReturnValue({ core: { binary: f.peer.core } } as never);
-  vi.spyOn(diagnostics, "assertCompatibleConsumers").mockResolvedValue(undefined);
-  const service = vi.spyOn(launchd, "installHubService").mockRejectedValue(new Error("fixture prevents service launch"));
-  let startupBlocked = false;
-  vi.spyOn(transportModule, "createTransport").mockReturnValue({ async resolve(peer: Peer) { return peer; }, async exec(_peer: Peer, argv: string[]) {
-    if (argv[1] === "intercom") return Buffer.from(JSON.stringify({ version: 1, kind: "intercom-broker-start", ok: true, machineId: BOX,
-      doctor: { enabled: false, diagnostics: startupBlocked ? [
-        { severity: "block", reason: "intercom-federation: intercom-broker-unavailable.", repairCommand: null },
-      ] : [], consumers: [] } }));
-    const op = JSON.parse(argv[2]);
-    return Buffer.from(JSON.stringify({ operationId: op.id, code: 0, value: op.kind === "stores"
-      ? { protocol: 1, schema: 15, machineId: BOX, stores: ["global"] } : { complete: true } }));
-  } } as never);
-  vi.spyOn(transportModule, "createProvisionTransport").mockReturnValue(f.transport as never);
-  const doctor = vi.spyOn(remoteObservations, "remoteDoctor").mockResolvedValue({ enabled: false, diagnostics: [
-    { severity: "block", reason: "fixture-not-ready", repairCommand: null }], consumers: [] });
-  expect((await enableRoaming(f.root, () => process.execPath)).code).toBe(1);
-  expect(readFileSync(f.state, "utf8")).toBe("disabled");
-  doctor.mockResolvedValue({ enabled: false, diagnostics: [], consumers: [] });
-  startupBlocked = true;
-  expect(await enableRoaming(f.root, () => process.execPath)).toMatchObject({ code: 3, causeCode: "intercom-broker-unavailable" });
-  expect(readFileSync(f.state, "utf8")).toBe("disabled");
-  expect(JSON.parse(readFileSync(join(f.roam, "config.json"), "utf8")).enabled).toBe(false);
-  startupBlocked = false;
-  const ready = await enableRoaming(f.root, () => process.execPath);
-  expect(ready, JSON.stringify(ready)).toMatchObject({ code: 3, reason: "enable-pending" });
-  expect(readFileSync(f.state, "utf8")).toBe("disabled");
-  expect(existsSync(f.calls)).toBe(false);
-  expect(JSON.parse(readFileSync(join(f.roam, "config.json"), "utf8")).enabled).toBe(true);
-
-  // Retry after the hub service failure and verify the fully successful path too.
-  writeFileSync(f.state, "disabled");
-  const boxConfig = JSON.parse(readFileSync(join(f.roam, "config.json"), "utf8"));
-  writeFileSync(join(f.roam, "config.json"), JSON.stringify({ ...boxConfig, enabled: false }), { mode: 0o600 });
-  service.mockResolvedValue(undefined);
-  vi.spyOn(controlSocket, "requestHubControl").mockResolvedValue({ code: 0, value: { enabled: true } } as never);
-  expect(await enableRoaming(f.root, () => process.execPath)).toMatchObject({ code: 0, reason: "roaming-enabled" });
-  expect(readFileSync(f.state, "utf8")).toBe("disabled");
-  expect(existsSync(f.calls)).toBe(false);
-  expect(JSON.parse(readFileSync(join(f.roam, "config.json"), "utf8")).enabled).toBe(true);
 });
 
 it("observes persistent autostart through the systemctl result", async () => {

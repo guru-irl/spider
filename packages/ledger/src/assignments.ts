@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { Db } from "@spider/db-core";
 import { localRunPredicate } from "@spider/db-core/roam/run-origin";
-import { assertOwner, emitWorkMilestone, requestMilestone } from "./store";
+import { assertOwner, emitWorkMilestone, requestMilestone, resolveWorkId } from "./store";
 import { required } from "./transitions";
 import type { Owner } from "./types";
 
@@ -79,7 +79,8 @@ function advance(db: Db, owner: Owner, workId: string, previous: number, time: s
 
 export function bindAssignment(db: Db, owner: Owner, input: BindStep): Assignment {
   return db.transaction(() => {
-    const { runId, stageId, target: { id: workId, stepId, expectedRevision } } = input;
+    const { runId, stageId, target: { id, stepId, expectedRevision } } = input;
+    const workId = resolveWorkId(db, owner, id);
     const prior = readAssignment(db, owner, runId);
     checkStage(stageId);
     const source = `assign:${runId}`;
@@ -110,7 +111,7 @@ export function bindAssignment(db: Db, owner: Owner, input: BindStep): Assignmen
       .run(randomUUID(), owner.project, owner.sessionId, workId, stepId, revision, ownerRevision, owner.sessionId,
         source, time, workerName, JSON.stringify({ assignment }));
     return assignment;
-  })();
+  }, "immediate")();
 }
 
 /** Only project the durable outcome. Summaries, run output and arbitrary
@@ -194,7 +195,7 @@ export function attachResultPage(
       else delete next.anchor;
     }
     return { cursor: next, scanned: rows.length, more };
-  })();
+  }, "immediate")();
 }
 
 export function attachResult(db: Db, run: VerifiedRun, event: ResultEvent): FactReceipt {
@@ -241,5 +242,5 @@ export function attachResult(db: Db, run: VerifiedRun, event: ResultEvent): Fact
       emitWorkMilestone(db, owner, { kind: phase === "blocker" ? "blocked" : "progress", eventId: source });
     }
     return { eventId, revision, ownerRevision, late };
-  })();
+  }, "immediate")();
 }

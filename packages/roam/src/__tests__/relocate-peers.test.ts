@@ -1,6 +1,8 @@
+import childProcess from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { expect, it, vi } from "vitest";
+import { expect, it, onTestFinished, vi } from "vitest";
 import { testTmpDir } from "@spider/intercom/test-support";
 import { openDb } from "@spider/db-core";
 import { recordLocation } from "@spider/db-core/roam/catalog";
@@ -14,7 +16,8 @@ import { isRevoked, revokeMachine } from "../revocation";
 import { main } from "../cli";
 import { safeControlOutcome } from "../commands";
 import { createV0Runtime, startV0Hub } from "../relocate/runtime";
-import { requestV0Services } from "../relocate/service";
+import { runDeploySite } from "../deploy-min-site";
+import { requestV0Services, serveV0Control } from "../relocate/service";
 import { handleRelocateAgent, type RelocateAgentRequest } from "../relocate/remote";
 import type { RelocateId, SessionId, V0Result } from "../relocate/types";
 import { deferred } from "./relocate-fakes";
@@ -188,6 +191,94 @@ it("manual sync without a selector converges every eligible peer", async () => {
     expect(f.markers(box)).toEqual(expect.arrayContaining(["on-box", "on-mac"]));
     expect(f.markers(other)).toEqual(expect.arrayContaining(["on-other", "on-mac"]));
   } finally { await f.close(); }
+});
+
+it("logs three deploy rounds with compact peer timings and change counts", async () => {
+  const f = await manualSyncFixture();
+  const log = vi.spyOn(console, "log").mockImplementation(() => {});
+  const priorCli = vi.spyOn(childProcess, "execFileSync").mockReturnValue(Buffer.alloc(0));
+  syncBuiltinESMExports();
+  const umask = process.umask();
+  const dir = join(f.root, "deploy-fixture");
+  onTestFinished(async () => {
+    priorCli.mockRestore(); syncBuiltinESMExports(); log.mockRestore(); process.umask(umask); await f.close();
+  });
+  mkdirSync(dir);
+  f.marker(mac, "private-push-text"); f.marker(box, "private-pull-text");
+  await runDeploySite({ root: f.root, dir, machine: mac, alias: "hub", agentDir: f.root,
+    pkg: join(f.root, "previous-install"), trial: true, controller: "", run: "fixture" }, "sync");
+  const lines = log.mock.calls.map(args => args.join(" "));
+  for (const round of [1, 2, 3]) {
+    expect(lines).toContainEqual(expect.stringMatching(new RegExp(`sync round=${round} start=.+`)));
+    expect(lines).toContainEqual(expect.stringMatching(new RegExp(`sync round=${round} end=.+ status=ok`)));
+    for (const peer of [box, other]) expect(lines).toContainEqual(expect.stringMatching(
+      new RegExp(`sync round=${round} peer=${peer} start=.+ end=.+ queue=.+ transport=.+ apply=.+ pulledChanges=\\d+ pushedChanges=\\d+`)));
+  }
+  expect(lines).toContainEqual(expect.stringMatching(new RegExp(`round=1 peer=${box} .*pulledChanges=[1-9]\\d* pushedChanges=[1-9]\\d*`)));
+  expect(lines).toContainEqual(expect.stringMatching(new RegExp(`round=1 peer=${box} .*apply=\\d{4}-.*remoteApplyMs=\\d+`)));
+  expect(lines).toHaveLength(12);
+  expect(priorCli).not.toHaveBeenCalled();
+  expect(lines.join("\n")).not.toMatch(/private-(push|pull)-text|box-[01]\.invalid|previous-install/);
+  expect(lines.join("\n")).not.toContain(f.root);
+});
+
+it.each([[0, false], [3, false], [3, true]] as const)("logs round boundaries without peer timing when an older hub returns code %i (operations: %s)", async (code, operations) => {
+  const root = mkdtempSync(join(testTmpDir(), "legacy-sync-"));
+  const log = vi.spyOn(console, "log").mockImplementation(() => {});
+  const umask = process.umask();
+  let hub: Awaited<ReturnType<typeof serveV0Control>> | undefined;
+  onTestFinished(async () => {
+    log.mockRestore(); process.umask(umask);
+    try { await hub?.close(); } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+  const unexpected = async () => { throw Error("Unexpected control request"); };
+  hub = await serveV0Control(root, { relocate: unexpected, setHome: unexpected, async sync() {
+    const result = { code, reason: "not-for-the-deploy-log", operationId: "", home: null, epoch: null, repairCommand: null };
+    return { ...result, value: code === 0 ? { outcomes: [] } : !operations ? null : { outcomes: [
+      { ...result, value: null, operationId: "op-1", operationKind: "import", causeCode: "SQLITE_BUSY" },
+      { ...result, value: null, reason: "private-row-detail", operationId: "private/path", causeCode: "private-cause" },
+      { ...result, value: null, reason: "Peer command failed (exit 7)", operationId: "op-2" },
+    ] } };
+  } });
+  const running = runDeploySite({ root, dir: root, machine: mac, alias: "hub", agentDir: root,
+    pkg: root, trial: true, controller: "", run: "fixture" }, "sync");
+  if (code === 0) await expect(running).resolves.toBeUndefined();
+  else await expect(running).rejects.toThrow("Synchronization needs attention");
+  const lines = log.mock.calls.map(args => args.join(" "));
+  expect(lines).toHaveLength(code === 0 ? 4 : 3);
+  expect(lines[0]).toMatch(/sync round=1 start=/);
+  if (code === 0) expect(lines.at(-1)).toMatch(/round=2 end=.*status=ok peerTiming=unavailable/);
+  else {
+    expect(lines[1]).toMatch(/round=1 end=.*status=failed peerTiming=unavailable/);
+    expect(lines[2]).toBe("sync round=1 Synchronization needs attention code=3" + (operations
+      ? ". Causes: SQLITE_BUSY. Operations: import: code=3 [SQLITE_BUSY] (op-1), code=3, Peer command failed (exit 7) (op-2)" : ""));
+  }
+  expect(lines.join("\n")).not.toContain("not-for-the-deploy-log");
+});
+
+it("passes skipped store diagnostics through the control socket to the deploy log", async () => {
+  const root = mkdtempSync(join(testTmpDir(), "sync-skipped-"));
+  const log = vi.spyOn(console, "log").mockImplementation(() => {});
+  let hub: Awaited<ReturnType<typeof serveV0Control>> | undefined;
+  onTestFinished(async () => { log.mockRestore(); try { await hub?.close(); } finally { rmSync(root, { recursive: true, force: true }); } });
+  const unexpected = async () => { throw Error("Unexpected control request"); };
+  hub = await serveV0Control(root, { relocate: unexpected, setHome: unexpected, async sync() {
+    return { code: 0, reason: "Synchronization complete", operationId: "", home: null, epoch: null, repairCommand: null,
+      value: { outcomes: [] }, timing: { peers: [], omitted: 0, skipped: [
+        { machineId: box, stores: [{ key: "worktree:fixture:checkout", reason: "unreadable" },
+          { key: "repo:private/path", reason: "unreadable" }, { key: "repo:fixture", reason: "not-in-plan" }] },
+        { machineId: box, stores: [{ key: "unknown:worktree", reason: "unreadable" }] },
+      ] } };
+  } });
+  await runDeploySite({ root, dir: root, machine: mac, alias: "hub", agentDir: root,
+    pkg: root, trial: true, controller: "", run: "fixture" }, "sync");
+  const lines = log.mock.calls.map(args => args.join(" ")).filter(line => line.includes("skipped="));
+  expect(lines).toHaveLength(2);
+  expect(lines[0]).toContain(`peer=${box}`);
+  expect(lines[0]).toContain("worktree:fixture:checkout (unreadable)");
+  expect(lines[0]).toContain("repo:fixture (not-in-plan)");
+  expect(lines[0]).toContain("unknown:worktree (unreadable)");
+  expect(lines[0]).not.toContain("private/path");
 });
 
 it("manual sync returns the scheduled transfer's receipt without repeating its import", async () => {

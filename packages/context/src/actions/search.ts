@@ -49,7 +49,7 @@ export function callerRunScope(args: Record<string, unknown>): "only" | "mixed" 
 
 function renderRows(rows: SearchResultRow[]): SearchResult {
   const text = rows.length
-    ? rows.map((r, i) => `${i + 1}. [${r.kind}] ${r.title}\n   ${r.snippet}`).join("\n")
+    ? rows.map((r, i) => `${i + 1}. [${r.kind}] ${r.title}${r.match && r.match !== "words and meaning" ? ` (${r.match})` : ""}\n   ${r.snippet}`).join("\n")
     : "(no results)";
   return { text, details: rows };
 }

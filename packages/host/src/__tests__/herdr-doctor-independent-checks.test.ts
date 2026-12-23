@@ -8,7 +8,6 @@ import { parseHerdrConfig } from '../../../herdr/src/config.js';
 import { doctorHerdr, type DoctorFailure, type DoctorItem, type DoctorParts } from '../../../herdr/src/setup/doctor.js';
 import type { SetupRequest } from '../../../herdr/src/setup/installer.js';
 import { HerdrLabelContract } from '../../../herdr/src/contracts.js';
-import { applyModPatches } from '../../../herdr/src/look/patches.js';
 import { createProductionHerdrCliPorts, rewriteImportPrefix } from '../herdr/ports.js';
 import { PANE_ENTRY_MODS } from '../../../herdr/src/setup/pane-assets.js';
 import * as children from '../../../herdr/assets/agents/children.js';
@@ -17,7 +16,7 @@ import { projectPanePresentations } from '../../../herdr/assets/shared/presentat
 import { cleanup, layoutModNames } from './herdr-setup-fixture.js';
 import { feedChecks, feedItems } from './herdr-setup-doctor-feed-fixture.js';
 
-const probe = vi.hoisted(() => ({ fail: false, version: '0.1.16' }));
+const probe = vi.hoisted(() => ({ fail: false, version: '0.1.21' }));
 vi.mock('node:child_process', async importOriginal => {
   const actual = await importOriginal<typeof import('node:child_process')>();
   return { ...actual, execFileSync: (...args: Parameters<typeof actual.execFileSync>) => {
@@ -32,7 +31,7 @@ const roots: string[] = [];
 const disposals: (() => Promise<void>)[] = [];
 afterEach(async () => {
   for (const close of cleanup.splice(0).reverse()) await close();
-  probe.fail = false; probe.version = '0.1.16';
+  probe.fail = false; probe.version = '0.1.21';
   for (const dispose of disposals.splice(0)) await dispose();
   for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true });
 });
@@ -94,9 +93,9 @@ test.each(['missing', 'malformed', 'unreadable', 'expired', 'wrong-generation', 
   for (const failure of failures) expect(failure.message).toMatch(/\bt1\b/);
 });
 
-test('0.1.16 generated navigation keeps native remote actions until a snapshot is available', async () => {
+test('generated navigation keeps native remote actions until a snapshot is available', async () => {
   const f = await fixture();
-  const stock = join(f.packageRoot, 'packages/herdr/src/__tests__/fixtures/herdr-0.1.16');
+  const stock = join(f.packageRoot, 'packages/herdr/src/__tests__/fixtures/herdr-0.1.21');
   await cp(join(stock, 'mods'), join(f.appHome, 'mods'), { recursive: true });
   await mkdir(join(f.appHome, 'layouts')); await cp(join(stock, 'layouts/main.json'), join(f.appHome, 'layouts/main.json'));
   const setup = await f.ports.setupParts(f.request);
@@ -104,20 +103,12 @@ test('0.1.16 generated navigation keeps native remote actions until a snapshot i
   const files = await setup.stageLook(f.request, context, 'export');
   const installed = await setup.installFiles(f.request, context);
   const panelBytes = installed.find(file => file.path === join(f.appHome, 'mods/spider-panel/main.js'))!.bytes;
-  const panelSource = await readFile(join(f.packageRoot, 'packages/herdr/assets/mods/spider/main.js'), 'utf8');
-  const patchPath = join(f.packageRoot, 'packages/herdr/assets/look/native-panel-0.1.16.json');
-  const panelPatches = await readFile(patchPath, 'utf8').then(JSON.parse).catch((error: NodeJS.ErrnoException) => { if (error.code === 'ENOENT') return []; throw error; });
-  // This checks staging wiring; both expected transforms use production patch machinery.
-  const panelB = JSON.parse(await readFile(join(f.packageRoot, 'packages/herdr/assets/look/pane-panel-b.json'), 'utf8'));
-  const nativePanel = applyModPatches({ 'main.js': panelSource }, panelPatches, 'panel')['main.js'];
-  expect(panelBytes.toString('utf8')).toBe(applyModPatches({ 'main.js': nativePanel }, panelB, 'panel')['main.js']);
+  const panelSource = await readFile(join(f.packageRoot, 'packages/herdr/assets/mods/spider-panel/main.js'), 'utf8');
+  expect(panelBytes.toString('utf8')).toBe(panelSource);
   const pickerPath = join(f.appHome, 'mods/spider-picker/main.js');
   const pickerSource = await readFile(join(f.packageRoot, 'packages/herdr/assets/picker/main.js'), 'utf8');
   const rewrittenPicker = rewriteImportPrefix(pickerSource, '../shared/', './shared/', pickerPath).source;
-  const pickerPatchPath = join(f.packageRoot, 'packages/herdr/assets/look/native-picker-0.1.16.json');
-  const pickerPatches = (await readFile(pickerPatchPath, 'utf8').then(JSON.parse).catch((error: NodeJS.ErrnoException) => { if (error.code === 'ENOENT') return []; throw error; })).filter((patch: { id: string }) => patch.id !== 'picker-native-no-service');
-  pickerPatches.push(...JSON.parse(await readFile(join(f.packageRoot, 'packages/herdr/assets/look/pane-picker-b.json'), 'utf8')));
-  expect(files.find(file => file.path === pickerPath)!.bytes.toString('utf8')).toBe(applyModPatches({ 'main.js': rewrittenPicker }, pickerPatches, 'picker')['main.js']);
+  expect(files.find(file => file.path === pickerPath)!.bytes.toString('utf8')).toBe(rewrittenPicker);
   const navigationBytes = files.find(file => file.path === join(f.appHome, 'mods/spider-agents/shared/navigation.js'))!.bytes;
   for (const name of ['panel', 'picker']) expect(files.find(file => file.path === join(f.appHome, `mods/spider-${name}/shared/navigation.js`))!.bytes).toEqual(navigationBytes);
   const source = navigationBytes.toString('utf8').replace(/^(?:\/\* spider-look:[a-z0-9-]+ \*\/)*import .*;\s*$/gm, '').replaceAll('export function ', 'function ');
@@ -140,7 +131,7 @@ test('0.1.16 generated navigation keeps native remote actions until a snapshot i
   expect(projected.action).toMatchObject({ kind: 'pane', request: { op: 'open-existing', sessionId: id, generation } });
 });
 
-test.each(['0.1.13', '0.1.16'])('%s B staging configures the pane service for all navigation views', async version => {
+test.each(['0.1.21'])('%s staging configures the pane service for all navigation views', async version => {
   probe.version = version;
   const f = await fixture();
   const stock = join(f.packageRoot, `packages/herdr/src/__tests__/fixtures/herdr-${version}`);
@@ -161,33 +152,22 @@ test.each(['0.1.13', '0.1.16'])('%s B staging configures the pane service for al
   for (const name of ['agents', 'panel']) expect.soft(nodes.find(node => node.mod === `spider-${name}`)?.props?.paneServiceConfigured).toBe(true);
 });
 
-test('a failed second version probe installs the staged panel expected by doctor', async () => {
+test('a failed second version probe refuses installation', async () => {
   const f = await fixture();
-  const stock = join(f.packageRoot, 'packages/herdr/src/__tests__/fixtures/herdr-0.1.16');
+  const stock = join(f.packageRoot, 'packages/herdr/src/__tests__/fixtures/herdr-0.1.21');
   await cp(join(stock, 'mods'), join(f.appHome, 'mods'), { recursive: true });
   await mkdir(join(f.appHome, 'layouts')); await cp(join(stock, 'layouts/main.json'), join(f.appHome, 'layouts/main.json'));
   const setup = await f.ports.setupParts(f.request);
   const context = lookContext(f);
   await setup.stageLook(f.request, context, 'export');
-  const normal = await setup.installFiles(f.request, context);
   probe.fail = true;
-  const installed = await setup.installFiles(f.request, context);
-  probe.fail = false;
-  const path = join(f.appHome, 'mods/spider-panel/main.js');
-  const panel = installed.find(file => file.path === path)!;
-  const panelSource = await readFile(join(f.packageRoot, 'packages/herdr/assets/mods/spider/main.js'), 'utf8');
-  const expected = panelSource.replace("import { projectNavigation } from './shared/navigation.js';", "/* spider-look:panel-snapshot-index-import */import { projectNavigation, indexPaneNavigation } from './shared/navigation.js';");
-  expect(panel.bytes.toString('utf8')).toBe(expected);
-  expect(panel.bytes.equals(normal.find(file => file.path === path)!.bytes)).toBe(false);
-  await mkdir(join(f.appHome, 'mods/spider-panel'), { recursive: true });
-  await writeFile(path, panel.bytes);
-  const report = await f.report(['mods']);
-  expect(report.failures.filter(failure => failure.item === 'mods' && failure.message.includes('spider-panel/main.js'))).toEqual([]);
+  await expect(setup.installFiles(f.request, context)).rejects.toMatchObject({ code: 'upstream-version-unavailable' });
+  await expect(readFile(join(f.appHome, 'mods/spider-panel/main.js'))).rejects.toMatchObject({ code: 'ENOENT' });
 });
 
 test('insecure picker configuration does not hide clone or patch version failures', async () => {
   const f = await fixture();
-  const stock = join(f.packageRoot, 'packages/herdr/src/__tests__/fixtures/herdr-0.1.16');
+  const stock = join(f.packageRoot, 'packages/herdr/src/__tests__/fixtures/herdr-0.1.21');
   await cp(join(stock, 'mods'), join(f.appHome, 'mods'), { recursive: true });
   await mkdir(join(f.appHome, 'layouts')); await cp(join(stock, 'layouts/main.json'), join(f.appHome, 'layouts/main.json'));
   const picker = join(f.appHome, 'mods/spider-picker'); await mkdir(picker); await writeFile(join(picker, 'config.json'), '{}'); await chmod(join(picker, 'config.json'), 0o644);

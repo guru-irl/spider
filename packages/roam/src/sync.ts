@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import { beginPhase, SyncTimings, type PeerSyncTiming, type SyncTiming } from "./sync-timing";
 import { readUpgrade } from "@spider/db-core/roam/upgrade-state";
 import { assertDispatch, dispatchPeers } from "./peer-policy";
 import { assertPeerAdmitted, checkHub, checkReply, checkStep, checkDelivery, checkPrefixReady, GlobalProofFailures, HistoryRequired, proofFrameBytes, proveStore, sealedThrough, upgradePlan } from "./ledger-upgrade-sync";
@@ -52,9 +54,10 @@ export interface SyncPorts {
 }
 export interface SyncAdapter extends SyncService {
   exchangeSeed: ExchangeSeed;
+  sync(machine?: string, reportTiming?: (timing: SyncTiming) => void): Promise<readonly Outcome<ApplyReceipt>[]>;
   drain(): Promise<void>;
   /** The public sync command may schedule index work; the move-facing sync method never does. */
-  syncBackground(machine?: string): Promise<readonly Outcome<ApplyReceipt>[]>;
+  syncBackground(machine?: string, reportTiming?: (timing: SyncTiming) => void): Promise<readonly Outcome<ApplyReceipt>[]>;
   /** Exchange the saved streams until the receiving cursors cover their cuts. */
   syncMoveCuts(peer: Peer, direction: "pull" | "push", cuts: readonly StoreCut[], move?: MoveSyncOptions): Promise<readonly StoreCut[]>;
   syncGlobal(peer: Peer): Promise<void>;
@@ -194,6 +197,20 @@ export function createSync(ports: SyncPorts): SyncAdapter {
   let cancelHubCycle: (() => void) | undefined;
   const requested = new Set<string>();
   const backgroundSlots = { active: 0, capacity: Math.min(2, config.limits.peerConcurrency) };
+  // The trace follows the actual shared peer job, not the caller that joined it.
+  const activeTiming = new AsyncLocalStorage<PeerSyncTiming>();
+  function timePhase<T>(phase: "transport" | "apply", work: () => Promise<T>): Promise<T> {
+    const timing = activeTiming.getStore();
+    if (!timing) return work();
+    const finish = beginPhase(timing, phase);
+    return (async () => { try { return await work(); } finally { finish(); } })();
+  }
+  let roundTiming: SyncTimings | undefined;
+  function queuePeer<T>(timing: PeerSyncTiming, work: () => Promise<T>, machineId?: string): Promise<T> {
+    const dequeue = beginPhase(timing, "queue");
+    return queueSync(globalDb, () => { dequeue(); return activeTiming.run(timing, work); }, { background: backgroundSlots, machineId });
+  }
+
   function record(id: string, action: string, result: JsonObject): void {
     try { journal.record(id, action, result); }
     catch { throw new SyncFailure(3, "Operation journal result is pending reconciliation", id); }
@@ -228,7 +245,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
     let decoded: unknown;
     let wire = "";
     try {
-      const handle = await transport.resolve(peer, remaining ? { timeoutMs: Math.min(config.limits.fileMs, remaining()) } : undefined);
+      const handle = await timePhase("transport", () => transport.resolve(peer, remaining ? { timeoutMs: Math.min(config.limits.fileMs, remaining()) } : undefined));
       if (handle.machineId !== peer.machineId) throw new SyncFailure(1, "Enrolled machine identity does not match");
       assertNotRevoked(peer);
       if (kind === "ledger-proof") checkProofPeer(peer);
@@ -236,10 +253,10 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       // Bulk export also compresses and stages the snapshot before replying.
       const timeoutMs = kind === "export" ? (bulkOffer(args.bulkStoreV1) !== undefined ? Math.max(exportMs, Math.min(importMs, transferMs)) : exportMs)
         : kind === "import" ? importMs : controlMs;
-      const bytes = await transport.exec(handle, ["roam", "agent", JSON.stringify(operation)], {
+      const bytes = await timePhase("transport", () => transport.exec(handle, ["roam", "agent", JSON.stringify(operation)], {
         timeoutMs: remaining ? Math.min(timeoutMs, remaining()) : timeoutMs,
         maxBytes: config.limits.replyBytes, ...(move && { move }),
-      });
+      }));
       // A late mutation reply can reconcile work that already finished. A late read cannot prove a cut.
       if (readOnly) remaining?.();
       if (!Buffer.isBuffer(bytes) || bytes.length > config.limits.replyBytes) throw new Error("Invalid reply");
@@ -480,7 +497,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
           const limits = remaining ? { ...config.limits, transferMs: Math.min(config.limits.transferMs, remaining()) } : config.limits;
           const transfer = (budget: Limits) => pullArtifact(peer, artifact,
             { transport, journal, limits: budget, root: syncRoot(), operationId: `pull-${pending.id}`, movePriority });
-          const pulled = await (movePriority ? retryMoveArtifact(transfer, limits, clock) : transfer(limits));
+          const pulled = await timePhase("transport", () => movePriority ? retryMoveArtifact(transfer, limits, clock) : transfer(limits));
           if (bulk && pulled.reason === "Committed artifact is unavailable; reconcile its receipt" && !currentReceipt()) {
             abandonBulk(peer, "pull", pending); continue;
           }
@@ -492,8 +509,8 @@ export function createSync(ports: SyncPorts): SyncAdapter {
         remaining?.(); assertNotRevoked(peer);
         const beforeAccept = bulk ? () => { remaining?.(); assertNotRevoked(peer); exchange?.move?.beforeAccept?.(); } : exchange?.move?.beforeAccept;
         try {
-          receipt = await stores.accept(key, { header, file, sha256: artifact.sha256, byteLength: artifact.byteLength, ...(bulk && { bulk }) },
-            beforeAccept, movePriority);
+          const incoming = { header, file, sha256: artifact.sha256, byteLength: artifact.byteLength, ...(bulk && { bulk }) };
+          receipt = await timePhase("apply", () => stores.accept(key, incoming, beforeAccept, movePriority));
         }
         catch (error) {
           if (bulk && (error instanceof InvalidBulkPayload || error instanceof MissingStagedArtifactError)) {
@@ -512,6 +529,8 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       }
       if (exchange && stores.cursor(key, peer.machineId, info.stream) < header.through)
         throw new SyncFailure(3, "Move receiver cursor read-back is below the receipt");
+      const timing = activeTiming.getStore();
+      if (timing) timing.pulledChanges += header.count;
       results.push(outcome(0, "pulled", receiptId, receipt));
       // A receipt on this hub is the authorization to release the peer's export.
       await remote(peer, "release-export", { exportId: pending.id, sha256: artifact.sha256 }, `release-${pending.id}`, remaining, move);
@@ -570,6 +589,8 @@ export function createSync(ports: SyncPorts): SyncAdapter {
         if (batch.bulk) {
           // A downgraded peer can provide the receipt even when it cannot replay bulk.
           prior = committed;
+          const timing = activeTiming.getStore();
+          if (timing) timing.pushedChanges += batch.header.count;
           results.push(outcome(0, "pushed", `import-${pending.id}`, committed as unknown as ApplyReceipt));
         }
       }
@@ -608,7 +629,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
         transport.exec(peer, argv, { ...options, move }) } : transport;
       const transfer = (budget: Limits) => transferArtifact(peer, manifest,
         { transport: wire, journal, limits: budget, root, operationId: `send-${pending.id}`, movePriority });
-      const sent = await (movePriority ? retryMoveArtifact(transfer, limits, clock) : transfer(limits));
+      const sent = await timePhase("transport", () => movePriority ? retryMoveArtifact(transfer, limits, clock) : transfer(limits));
       if (sent.code !== 0) throw new SyncFailure(sent.code,
         transferFailure(sent.reason, "Artifact push is pending"), sent.operationId);
       let value: JsonObject;
@@ -624,6 +645,12 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       const receipt = value as unknown as ApplyReceipt;
       if (exchange && (await remoteCursor(peer, key, stream, remaining, move)).lastSeq < batch.header.through)
         throw new SyncFailure(3, "Move receiver cursor read-back is below the receipt");
+      const timing = activeTiming.getStore();
+      if (timing) {
+        timing.pushedChanges += batch.header.count;
+        if (typeof receipt.applyMs === "number" && receipt.applyMs >= 0 && timing.remoteApplyMs + receipt.applyMs <= Number.MAX_SAFE_INTEGER)
+          timing.remoteApplyMs += receipt.applyMs;
+      }
       results.push(outcome(0, "pushed", `import-${pending.id}`, receipt));
       removeOutgoing(syncRoot(), manifest.id, config, () => journal.read(`import-${pending.id}`).some(row => row.action === "done" && object(row.result.value) && receiptMatches(row.result.value, batch.header, manifest.sha256)));
       releaseJournalArtifact(journal, manifest.id);
@@ -714,7 +741,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       } catch (error) { round.globalFailed = true; throw new AttributedFailure(error, "push", "global"); }
     }
   }
-  async function peerSync(peer: Peer, inventories: Promise<Map<string, JsonObject | Error>>, round: PeerRound, planned?: PlannedPeer): Promise<Outcome<ApplyReceipt>[]> {
+  async function peerSync(peer: Peer, inventories: Promise<Map<string, JsonObject | Error>>, round: PeerRound, timings: SyncTimings, plan?: Plan, planned?: PlannedPeer): Promise<Outcome<ApplyReceipt>[]> {
     if (ports.revocationDb) {
       const reply = syncHandshake(ports.revocationDb, peer.machineId);
       if (reply.kind === "retire-only") {
@@ -750,9 +777,14 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       const blocked = (key: StoreKey) => unavailable.some(store => store.key === key);
       let globalReady = false, pulled = true;
       const gathered: Record<string, boolean> = {}, unknown = new Map<StoreKey, string[] | null>();
-      for (const store of ungathered) if (store.key) gathered[store.key] = false;
+      for (const store of ungathered) {
+        if (store.key) gathered[store.key] = false;
+        timings.skip(peer.machineId, store.key, "unreadable", store.scope);
+      }
       for (const key of keys) {
-        if (blocked(key)) { gathered[key] = false; continue; }
+        if (blocked(key)) { gathered[key] = false; timings.skip(peer.machineId, key, "unreadable"); continue; }
+        if (planned && plan && !plan.holders.some(holder => holder.machine === peer.machineId && holder.key === key))
+          timings.skip(peer.machineId, key, "not-in-plan");
         if (key !== "global" && !globalReady) { pulled = false; continue; }
         try {
           if (planned) {
@@ -857,7 +889,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
   }
   // All peers in one inventory round share a store barrier. A replica cannot race
   // the source pull, and a single-peer sync cannot release from cached observations.
-  async function syncPlanned(plan: Plan, round: Map<string, JsonObject | Error>): Promise<PlannedRound> {
+  async function syncPlanned(plan: Plan, round: Map<string, JsonObject | Error>, timings: SyncTimings): Promise<PlannedRound> {
     const results = new Map<string, PlannedPeer>();
     const failures: Outcome<ApplyReceipt>[] = [];
     const peerStoreFailures = new Set<Outcome<ApplyReceipt>>();
@@ -874,7 +906,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       let peer: Peer;
       try { peer = peerFor(holder); } catch (error) { throw new AttributedFailure(error, direction, holder.key); }
       const state = results.get(holder.machine)!;
-      return queueSync(globalDb, async () => {
+      return queuePeer(timings.peer(peer.machineId), async () => {
         const key = holder.key;
         if (direction === "pull") {
           await pull(peer, key, state.results, undefined, holder);
@@ -883,7 +915,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
           await push(peer, key, state.results, (k, stream, through) => state.cursors.set(k, { stream, through }), undefined, holder);
           if (key === "global") state.globalPushed = true;
         }
-      }, { background: backgroundSlots, machineId: holder.machine }).catch(error => { throw new AttributedFailure(error, direction, holder.key); });
+      }, holder.machine).catch(error => { throw new AttributedFailure(error, direction, holder.key); });
     }
     const globals = plan.holders.filter(p => p.key === "global" && p.machine !== plan.hub);
     for (const holder of globals) results.set(holder.machine, { results: [], gathered: new Set(), cursors: new Map(), globalPushed: false });
@@ -913,7 +945,8 @@ export function createSync(ports: SyncPorts): SyncAdapter {
           },
           exchange(step) {
             const send = () => exchangeSeed(peerFor(step.receiver), key, step);
-            return key === "global" ? queueSync(globalDb, send, { background: backgroundSlots, machineId: step.receiver.machine }) : send();
+            const timing = timings.peer(step.receiver.machine);
+            return key === "global" ? queuePeer(timing, send, step.receiver.machine) : activeTiming.run(timing, send);
           } }, plan, key);
       } catch (error) {
         if (key === "global" && error instanceof GlobalProofFailures) {
@@ -944,7 +977,8 @@ export function createSync(ports: SyncPorts): SyncAdapter {
     }).immediate(); } catch { /* Missing diagnostic cleanup never blocks synchronization. */ }
     localUngathered = [];
     listStoreKeys(globalDb, { onUngathered: store => localUngathered.push(store) });
-    const round = Promise.all(dispatchPeers(config).filter(admitted).map(peer => queueSync(globalDb, async () => {
+    const timings = roundTiming = new SyncTimings();
+    const round = Promise.all(dispatchPeers(config).filter(admitted).map(peer => queuePeer(timings.peer(peer.machineId), async () => {
       if (ports.revocationDb && syncHandshake(ports.revocationDb, peer.machineId).kind === "retire-only") return [peer.machineId, new Error("peer-revoked")] as const;
       try {
         const discovery = await remote(peer, "stores", {}); handshake(discovery, peer);
@@ -955,7 +989,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
         updatePeerState(peer, state => { state.pulled = false; state.readablePulled = false; });
         return [peer.machineId, error instanceof Error ? error : new Error("Peer inventory refused")] as const;
       }
-    }, { background: backgroundSlots }))).then(rows => new Map<string, JsonObject | Error>(rows));
+    }))).then(rows => new Map<string, JsonObject | Error>(rows));
     inventoryRound = round;
     return round;
   }
@@ -973,21 +1007,24 @@ export function createSync(ports: SyncPorts): SyncAdapter {
     // the peer observer, including when periodic work has no manual caller.
     let work: Promise<Outcome<ApplyReceipt>[]>;
     let round: PeerRound = { changedStream: false, globalPushed: false, globalFailed: false };
+    let timing: PeerSyncTiming | undefined;
     try {
       const inventories = gatherInventories();
+      const timings = roundTiming!;
+      timing = timings.peer(peer.machineId);
       const plan = upgradePlan(globalDb);
       // A shared planned exchange can have pushed this peer before its own run starts.
       round = { required: plan ? stores.head("global") : undefined,
         changedStream: false, globalPushed: false, globalFailed: false,
         holder: plan?.holders.find(holder => holder.machine === peer.machineId && holder.key === "global") };
-      const ready = plan ? (plannedRound ??= inventories.then(inventory => syncPlanned(plan, inventory))) : inventories.then(() => undefined);
-      work = ready.then(planned => queueSync(globalDb, async () => {
+      const ready = plan ? (plannedRound ??= inventories.then(inventory => syncPlanned(plan, inventory, timings))) : inventories.then(() => undefined);
+      work = ready.then(planned => queuePeer(timing!, async () => {
         if (!admitted(peer) || planned && !planned.peers.has(peer.machineId)) {
           round.globalFailed = true;
           return [outcome(1, peerNotAdmitted, peer.machineId)];
         }
-        return peerSync(peer, inventories, round, planned?.peers.get(peer.machineId));
-      }, { background: backgroundSlots, machineId: peer.machineId }));
+        return peerSync(peer, inventories, round, timings, plan, planned?.peers.get(peer.machineId));
+      }, peer.machineId));
     } catch (error) { work = Promise.reject(error); }
     work = work.catch(error => { round.globalFailed = true; return [failure(error, peer.machineId)]; });
     let task: Promise<readonly Outcome<ApplyReceipt>[]>;
@@ -995,7 +1032,8 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       if (inFlight.get(peer.machineId) !== task) return;
       inFlight.delete(peer.machineId);
       peerRounds.delete(peer.machineId);
-      if (!inFlight.size) { inventoryRound = undefined; plannedRound = undefined; }
+      if (timing) timing.end = Math.max(timing.end, Date.now());
+      if (!inFlight.size) { inventoryRound = undefined; plannedRound = undefined; roundTiming = undefined; }
       const refresh = requested.delete(peer.machineId);
       if (running && config.enabled && dispatchPeers(config).some(candidate => candidate.machineId === peer.machineId)) {
         const state = loadPeerState(globalDb, peer.machineId, config.limits.targetBatchBytes);
@@ -1007,7 +1045,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       await ports.onPeerSync?.(peer, results);
       // Joins can also arrive while the observation callback is running.
       while (!round.globalFailed && needsJoinedGlobal(round)) {
-        await queueSync(globalDb, async () => {
+        await queuePeer(timing!, async () => {
           let errorResult: Outcome<ApplyReceipt> | undefined;
           try {
             await flushJoinedGlobal(peer, round, results, (storeKey, stream, through) => {
@@ -1028,7 +1066,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
             }
             if (round.cursor) observation.cursors = [...observation.cursors.filter(row => row.storeKey !== "global"), round.cursor];
           });
-        }, { background: backgroundSlots, machineId: peer.machineId });
+        }, peer.machineId);
       }
       moreBulk = results.some(result => result.code === 3 && result.reason === BULK_SLICE_PENDING);
       // Close synchronously with the last watermark check, before another caller can join.
@@ -1088,15 +1126,15 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       while (inFlight.size || scopedInFlight.size || feedWork.size || hubWork)
         await Promise.allSettled([...inFlight.values(), ...scopedInFlight, ...feedWork.values(), hubWork]);
     },
-    async syncBackground(machine) {
+    async syncBackground(machine, reportTiming) {
       queueHubCycle();
-      const results = await syncOutcomes(() => service.sync(machine));
+      const results = await syncOutcomes(() => service.sync(machine, reportTiming));
       if (config.enabled && config.role === "hub") for (const peer of dispatchPeers(config)) {
         if (machine === undefined || machine === peer.machineId) queueFeed(peer);
       }
       return results;
     },
-    async sync(machine) {
+    async sync(machine, reportTiming) {
       if (!config.enabled || config.role !== "hub") return [outcome(1, "Hub synchronization is disabled", "")];
       let peers: readonly Peer[], plan: Plan | undefined;
       if (machine) peers = dispatchPeers(config).filter(peer => peer.machineId === machine);
@@ -1108,13 +1146,21 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       }
       if (machine && peers.length !== 1) return [outcome(2, "Machine is not enrolled", "")];
       const runs = Promise.all(peers.map(run));
-      if (!plan) return (await runs).flat();
-      const round = plannedRound ??= gatherInventories().then(inventory => syncPlanned(plan!, inventory));
+      if (plan && !plannedRound) {
+        const inventories = gatherInventories(), timings = roundTiming!;
+        plannedRound = inventories.then(inventory => syncPlanned(plan!, inventory, timings));
+      }
+      const round = plan && plannedRound;
+      const timings = roundTiming;
       try {
+        if (!round) return (await runs).flat();
         const [results, planned] = await Promise.all([runs, trackScopedSync(round)]);
         // A full sync replaces holder copies with one store-level outcome.
         return [...results.flat().filter(result => !planned.peerStoreFailures.has(result)), ...planned.failures];
-      } finally { if (!inFlight.size && plannedRound === round) { inventoryRound = undefined; plannedRound = undefined; } }
+      } finally {
+        if (round && !inFlight.size && plannedRound === round) { inventoryRound = undefined; plannedRound = undefined; roundTiming = undefined; }
+        if (reportTiming) reportTiming(timings?.snapshot() ?? { peers: [], omitted: 0 });
+      }
     },
     async syncGlobal(peer) {
       if (!config.enabled || config.role !== "hub" || !dispatchPeers(config).some(row => row.machineId === peer.machineId))

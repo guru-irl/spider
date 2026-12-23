@@ -18,7 +18,8 @@ import { sessionControlPath } from '@spider/roam/session-socket';
 import { mark, parentTurns } from './child-scripts.js';
 import { configureMachine, launchFixturePi, previousIntercomBuild, stageMachine, stageV0Homes, startFixtureBroker,
   type RelayEndpoint, type V0FixtureMachine } from './roam-relays.js';
-import { HarnessError } from '../harness/environment.js';
+import { HarnessError, scratchRoot } from '../harness/environment.js';
+import ciStories from '../controls/ci-stories.json' with { type: 'json' };
 import type { HcResult } from '../harness/hc.js';
 import type { IntercomBuild } from '../harness/pack.js';
 import { writeScript, type RpcDriver } from '../harness/pi.js';
@@ -27,7 +28,7 @@ import type { Suite } from '../harness/suite.js';
 import { deadline, waitFor } from '../harness/wait.js';
 
 type Side = 'hub' | 'box';
-type Release = 'current' | 'previous';
+type Release = 'current' | 'previous' | 'deployed';
 type ToolResult = { content: { text: string }[]; details: Record<string, unknown> };
 export type LinkReceipt = { id: string; content: { text: string }; brokerDeliveredAt?: number; linkAsk?: true };
 type SessionEntry = { type: string; customType?: string; content?: string; details?: { message?: LinkReceipt; from?: SessionInfo } };
@@ -36,6 +37,7 @@ interface SocketPeer {
   id: string;
   agent: string;
   machineId: string;
+  roster(): Promise<SessionInfo[]>;
   registeredPin(sessionId: string): Promise<PinnedEndpoint>;
   close(): void;
 }
@@ -47,6 +49,7 @@ export interface LinkFixture {
   peer: Peer;
   builds: Record<Side, IntercomBuild>;
   broker: Record<Side, OwnedProcess>;
+  brokerPeers: Partial<Record<Side, SocketPeer>>;
   timingFile: string;
   launch(machine: V0FixtureMachine, session: Pick<LinkEndpoint, 'id' | 'file' | 'cwd'>, name: string): Promise<LinkEndpoint>;
   resident(side: Side, name: string): Promise<LinkEndpoint>;
@@ -128,20 +131,19 @@ export async function socketPeer(machine: V0FixtureMachine): Promise<SocketPeer>
     session: { cwd: machine.root, model: 'fixture', pid: process.pid, startedAt: now, lastActivity: now,
       address: { sessionId: id, scopeId: null } } }));
   await ready;
+  async function roster(): Promise<SessionInfo[]> {
+    const requestId = randomUUID();
+    writeMessage(socket, { type: 'list', requestId });
+    const response = await waitFor('broker session roster', () => frames.find(row => row.requestId === requestId), Boolean, deadline(10_000));
+    frames.splice(frames.indexOf(response!), 1);
+    return response!.sessions as SessionInfo[];
+  }
   async function registeredPin(sessionId: string): Promise<PinnedEndpoint> {
-    const roster = async () => {
-      const requestId = randomUUID();
-      writeMessage(socket, { type: 'list', requestId });
-      const response = await waitFor('broker session roster', () => frames.find(row => row.requestId === requestId), Boolean, deadline(10_000));
-      const found = (response!.sessions as { address?: { sessionId: string }; endpointEpoch?: string }[])
-        .find(row => row.address?.sessionId === sessionId);
-      frames.splice(frames.indexOf(response!), 1);
-      return found?.endpointEpoch;
-    };
-    const endpointEpoch = await waitFor('active recipient registration', roster, Boolean, deadline(15_000));
+    const endpointEpoch = await waitFor('active recipient registration', async () =>
+      (await roster()).find(row => row.address?.sessionId === sessionId)?.endpointEpoch, Boolean, deadline(15_000));
     return { sessionId, endpointEpoch: endpointEpoch!, machineId: machine.machineId, scopeId: null, pin: { kind: 'resident' } };
   }
-  return { id, agent: machine.agent, machineId: machine.machineId, registeredPin, close: () => socket.destroy() };
+  return { id, agent: machine.agent, machineId: machine.machineId, roster, registeredPin, close: () => socket.destroy() };
 }
 
 type TimingPhase = 'admitted' | 'pickedUp' | 'accepted' | 'acknowledged';
@@ -184,7 +186,10 @@ export async function linkFixture(suite: Suite, options: { hub?: Release; box?: 
   });
   const current = suite.packed;
   const previous = options.hub === 'previous' || options.box === 'previous' ? await previousIntercomBuild(suite) : undefined;
-  const build: Record<Side, IntercomBuild> = { hub: options.hub === 'previous' ? previous! : current, box: options.box === 'previous' ? previous! : current };
+  const deployed = options.hub === 'deployed' || options.box === 'deployed'
+    ? await previousIntercomBuild(suite, join(scratchRoot(), 'compat-deployed'), ciStories.deployedIntercom.revision) : undefined;
+  const select = (release?: Release) => release === 'previous' ? previous! : release === 'deployed' ? deployed! : current;
+  const build: Record<Side, IntercomBuild> = { hub: select(options.hub), box: select(options.box) };
   const [hub, box] = await Promise.all([
     stageMachine(suite, local, randomUUID(), 'hub.invalid', machineDirs[0], build.hub),
     stageMachine(suite, dest, randomUUID(), boxAlias, machineDirs[1], build.box),
@@ -245,7 +250,15 @@ exec ${quote(process.execPath)} "$@"
     return startFixtureBroker(suite, env, machine.agent, `${side}-broker-${brokers.length + 1}`, brokers,
       build[side].intercomBroker, options.timing ? ['--import', timingPreload] : []);
   };
-  const broker = { hub: await startBroker('hub'), box: await startBroker('box') };
+  // Staging homes and starting Pi can exceed a broker's five-second empty-session lifetime.
+  // Hold a real registration until teardown; the proof still uses the Pi endpoints below.
+  const keepBrokers = options.hub === 'deployed' || options.box === 'deployed';
+  const brokerPeers: Partial<Record<Side, SocketPeer>> = {};
+  const hubBroker = await startBroker('hub');
+  if (keepBrokers) brokerPeers.hub = await socketPeer(hub);
+  const boxBroker = await startBroker('box');
+  if (keepBrokers) brokerPeers.box = await socketPeer(box);
+  const broker = { hub: hubBroker, box: boxBroker };
   async function launch(machine: V0FixtureMachine, session: { id: string; file: string; cwd: string }, name: string): Promise<LinkEndpoint> {
     const { id, file, cwd } = session;
     const pi = await launchFixturePi(suite, machine.env, cwd, file, name, id, `${name}-${sessions.length + 1}`, sessions);
@@ -318,5 +331,5 @@ exec ${quote(process.execPath)} "$@"
     return generation!;
   }
   return { hub, box, peer, builds: build, launch, resident, homed, homedBox: async () => (await homedEndpoints(['box']))[0],
-    startHub, startBroker, broker, negotiate, configuredBoxRoutesToHub, timingFile, armPollFault, clearPollFault, legacyBoxCalls, boxHelper, changeRoute };
+    startHub, startBroker, broker, brokerPeers, negotiate, configuredBoxRoutesToHub, timingFile, armPollFault, clearPollFault, legacyBoxCalls, boxHelper, changeRoute };
 }

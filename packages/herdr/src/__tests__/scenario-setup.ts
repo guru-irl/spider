@@ -176,8 +176,8 @@ setInterval(()=>{},1000);
         files.push(install(join(copy.directory, 'props.json'), Buffer.from(JSON.stringify(copy.props)), context));
         for (const name of await filesBelow(join(assets, 'shared'))) files.push(install(join(copy.directory, 'shared', name), await readFile(join(assets, 'shared', name)), context));
       }
-      for (const name of ['spider']) for (const file of await filesBelow(join(assets, 'mods', name))) {
-        const source = await readFile(join(assets, 'mods', name, file));
+      for (const name of ['spider']) for (const file of await filesBelow(join(assets, 'mods', 'spider-panel'))) {
+        const source = await readFile(join(assets, 'mods', 'spider-panel', file));
         const bytes = file === 'mod.json' ? Buffer.from(JSON.stringify({ ...JSON.parse(source.toString()), name: `test-${name}` })) : source;
         files.push(install(join(h.directories.app, 'mods', `test-${name}`, file), bytes, context));
       }
@@ -310,7 +310,7 @@ export const scenarioShared: AcceptanceScenario = async h => {
       await writeFile(join(h.directories.local, 'app-calls.jsonl'), '');
       const coreEntry = join(h.root, 'shared-core.ts');
       await writeFile(coreEntry, `export { invokeCli } from ${JSON.stringify(fileURLToPath(new URL('../client/hc.ts', import.meta.url)))};\n`);
-      const { buildViteFixture: build } = await import('../../../../scripts/test-fixture-build.js');
+      const { build } = await import('vite');
       await build({ configFile: false, logLevel: 'silent', build: { ssr: coreEntry, outDir: h.root, emptyOutDir: false, minify: false, rollupOptions: { output: { entryFileNames: 'shared-core.mjs' } } } });
       const coreCli = join(h.root, 'shared-hc.mjs');
       await writeFile(coreCli, `import { invokeCli } from './shared-core.mjs';

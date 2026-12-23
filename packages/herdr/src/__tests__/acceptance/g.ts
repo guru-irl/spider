@@ -8,7 +8,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { buildViteFixture as build } from '../../../../../scripts/test-fixture-build.js';
+import { build } from 'vite';
 import type { HerdrHarness } from '../testutil.js';
 import type { CoreIdentity, HerdrConfig, Owner, SessionId, TerminalAddress, TerminalIdentity } from '../../contracts.js';
 import { HERDR_LABELS } from '../../contracts.js';

@@ -198,8 +198,8 @@ export function enrollmentFixture(ordinary = false): EnrollmentFixture {
       case "verify":
         expect(request.inspectPairUnits).toBeUndefined();
         value = { piSignedIn: true, nativeSqlite: true, extensionLoaded: true, exactSession: true, privateModes: true, bundledIntercom: true,
-          intercomUnique: true, legacyDrained: true, federation: true, corePin: "ready",
-          intercomEvidence: { settings: "settings-unique", legacy: "legacy-drained-private-agent", federation: "federation-v1", otherExtensions: [] } }; break;
+          intercomUnique: true, legacyDrained: true, intercomLink: true, corePin: "ready",
+          intercomEvidence: { settings: "settings-unique", legacy: "legacy-drained-private-agent", intercomLink: "intercom-link-v1", otherExtensions: [] } }; break;
       case "roaming-enabled": remote.enabled = request.enabled; value = { enabled: remote.enabled }; break;
       case "permission-summary": value = { changed: 0 }; break;
       default: throw new Error(`unexpected provision action: ${request.action}`);

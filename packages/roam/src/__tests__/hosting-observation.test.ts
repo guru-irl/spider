@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { createReplica } from "@spider/db-core/testutil";
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import { recordLocation } from "@spider/db-core/roam/catalog";
@@ -82,7 +82,9 @@ it("stopped or unproved owners never advertise an old readiness receipt", async 
 }, 5000);
 
 async function executionFixture(epoch = 2) {
-  const global = createReplica("global", BOX), worktree = createReplica("worktree", BOX);
+  const socketBase = resolve(".spider/scratch/h");
+  mkdirSync(socketBase, { recursive: true, mode: 0o700 });
+  const global = createReplica("global", BOX, { root: mkdtempSync(join(socketBase, "g-")) }), worktree = createReplica("worktree", BOX);
   roots.push(global, worktree);
   const config = parseConfig({ role: "box", machineId: BOX, hubMachineId: HUB, coreUnit: "fixture.service" });
   const file = join(worktree.root, "s.jsonl"), cwd = worktree.root;

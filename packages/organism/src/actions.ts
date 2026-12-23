@@ -4,9 +4,8 @@ import { SkillStore } from "./skill-usage.js";
 import { skillInventory } from "./bundled-skills.js";
 import { reviewedStageSkill, type SkillReviewOptions } from "./skill-review.js";
 import { buildLearnPrompt } from "./learn.js";
-import { buildLearningGraph } from "./learning-graph.js";
 import type { OrganismWorker } from "./worker.js";
-import { renderCurateResult, renderDistill, renderInsights, renderSkillList, renderSkillView } from "./renderers.js";
+import { renderCurateResult, renderDistill, renderSkillList, renderSkillView } from "./renderers.js";
 
 /** Deps shared by the organism action handlers. */
 export interface OrganismActionDeps {
@@ -124,10 +123,4 @@ export async function curateAction(deps: OrganismActionDeps, args: CurateActionA
   const result = await deps.worker.runCurate(Date.now(), { force: args.force === true, consolidate: args.consolidate });
   const consolidateRequested = args.consolidate === true;
   return { display: renderCurateResult({ ...result, consolidateRequested }), details: { ...result, consolidateRequested } };
-}
-
-/** `control insights` — assemble (without persisting) the learning graph. */
-export function insightsAction(deps: OrganismActionDeps): OrganismActionResult {
-  const graph = buildLearningGraph(deps.db, deps.globalDb, { persist: false });
-  return { display: renderInsights(graph), details: graph };
 }

@@ -3,8 +3,8 @@
 import { readFileSync } from 'node:fs';
 import { expect, test, vi } from 'vitest';
 import { createUiModules } from './strict-mod-api.mjs';
-import { loadSpacesAFiles, type SpacesAVersion } from './spaces-a-fixture.js';
-import { replaySpacesBRecipe } from './spaces-b-fixture.js';
+import { italicName } from '../../assets/shared/italic.js';
+type SpacesAVersion = '0.1.21';
 import { cleanDisplayName, middlePath } from '../../assets/shared/feed.js';
 import { identityPill } from '../../assets/shared/look.js';
 
@@ -149,13 +149,11 @@ function renderHarness(version: SpacesAVersion) {
   const machineSource = readFileSync(new URL('../../assets/pane/machine.js', import.meta.url), 'utf8').replace(/^import .*;\s*$/gm, '').replace(/export /g, '');
   const machine = new Function('div', `${machineSource}; return { panePresentation, paneTargetFacts, resolvePaneHeaderFacts, renderMachinePill, closePaneHeaderProjection };`)(ui['gpui-kit'].div);
   const actions = module();
-  const api: any = { ...ui['gpui-kit'], ...ui['gpui-base'], ...host, cleanDisplayName, middlePath, identityPill, ...machine, ...actions,
+  const api: any = { ...ui['gpui-kit'], ...ui['gpui-base'], ...host, cleanDisplayName, middlePath, identityPill, ...machine, ...actions, italicName, SpiderItalicTextView: ui['gpui-base'].TextView,
     initPaneHeaderProjection() {}, parkFocusedTerminal() {} };
   const cx: any = { focus_handle: () => ({ focus() {} }), stop_propagation() {}, notify() {}, spawn(fn: Function) { return fn(cx); } };
-  const records = JSON.parse(readFileSync(new URL('../../assets/look/cross-machine-patches.json', import.meta.url), 'utf8'));
-  const files = replaySpacesBRecipe(version, loadSpacesAFiles(version), records.versions[version]);
   const create = (mod: string, name: string) => {
-    const source = files[mod]!['main.js']!;
+    const source = readFileSync(new URL(`../../assets/mods/spider-${mod}/main.js`, import.meta.url), 'utf8');
     const namespaceImports = Object.fromEntries([...source.matchAll(/\bimport \* as (\w+) from "herdr";/g)].map(([, alias]) => [alias, host]));
     const ports = { ...api, ...namespaceImports };
     const code = source.replace(/^(?:(?:\/\* spider-look:[a-z0-9-]+ \*\/)\s*)*import .*;\s*$/gm, '').replace('export default class ', 'class ');
@@ -165,7 +163,7 @@ function renderHarness(version: SpacesAVersion) {
   return { host, state, calls, cx, create, dispatch: (command: string) => { const next = waiters.shift(); if (!next) throw new Error('header is not waiting for a command'); next(command); } };
 }
 
-for (const version of ['0.1.13', '0.1.16', '0.1.18'] as const) {
+for (const version of ['0.1.21'] as const) {
   test(`${version}: focused header confirms captured proxy after focus changes`, async () => {
     const h = renderHarness(version); const pane = h.create('pane', 'Pane'); pane.hovered = true;
     byId(pane.render(h.cx), 'ph-x-pane-1').events.on_click({}, h.cx);
@@ -256,7 +254,7 @@ test.each([
   ['non-proxy', [{ ...presentation, mode: 'native' }]],
   ['hidden', [{ ...presentation, visibility: 'parked' }]],
 ])('confirmation refuses a snapshot with changed %s', async (_label, rows) => {
-  const h = renderHarness('0.1.13'); h.create('pane', 'Pane'); h.dispatch('close');
+  const h = renderHarness('0.1.21'); h.create('pane', 'Pane'); h.dispatch('close');
   await vi.waitFor(() => expect(h.calls.some(c => c[0] === 'overlay')).toBe(true));
   const command = h.calls.find(c => c[0] === 'overlay')[1].props.command.name.slice('spider-pane.'.length);
   h.state.snapshotPresentations = rows; h.dispatch(command);
@@ -268,7 +266,7 @@ test.each([
 });
 
 test('confirmation refuses an unavailable snapshot and consumes its token', async () => {
-  const h = renderHarness('0.1.13'); h.create('pane', 'Pane'); h.dispatch('close');
+  const h = renderHarness('0.1.21'); h.create('pane', 'Pane'); h.dispatch('close');
   await vi.waitFor(() => expect(h.calls.some(c => c[0] === 'overlay')).toBe(true));
   const command = h.calls.find(c => c[0] === 'overlay')[1].props.command.name.slice('spider-pane.'.length);
   h.host.exec = async () => { throw new Error('offline'); }; h.dispatch(command);
@@ -280,20 +278,20 @@ test('confirmation refuses an unavailable snapshot and consumes its token', asyn
 });
 
 test('captured native header recognizes a reported agent', () => {
-  const h = renderHarness('0.1.13');
+  const h = renderHarness('0.1.21');
   h.state.pane = { ...h.state.pane, terminal: 'local-t1', app: 'codex', program: { name: 'shell', shell: true, agent: false } }; h.state.labels = {};
   expect(module().capturePaneAction(h.host, 'pane-1', null).header.programIsAgent).toBe(true);
 });
 
 test('native menu close still works when the service is unavailable', async () => {
-  const h = renderHarness('0.1.13'); h.state.pane = { ...h.state.pane, terminal: 'local-t1' }; h.state.labels = {};
+  const h = renderHarness('0.1.21'); h.state.pane = { ...h.state.pane, terminal: 'local-t1' }; h.state.labels = {};
   h.host.exec = async () => { throw new Error('offline'); };
   await module().routeMenuPaneCommand('close', { pane: 'pane-1', terminal: 'local-t1' }, h.host);
   expect(h.calls.filter(c => c[0] === 'run')).toEqual([['run', 'pane.close', { pane: 'pane-1' }]]);
 });
 
 test('menu close reaches a native pane in another machine\'s space; park stays local-only', async () => {
-  const h = renderHarness('0.1.13');
+  const h = renderHarness('0.1.21');
   h.state.pane = { ...h.state.pane, pane: 'box-1.invalid/p9', tab: 'box-1.invalid/tb2', terminal: 'box-1.invalid/t9' }; h.state.labels = {};
   h.host.spaces = () => [{ id: 's1', machine: null, active: false, tabs: [{ id: 'tab-1', active: true }] },
     { id: 'box-1.invalid/s2', machine: 'box-1.invalid', active: true, tabs: [{ id: 'box-1.invalid/tb2', active: true }] }];
@@ -304,7 +302,7 @@ test('menu close reaches a native pane in another machine\'s space; park stays l
 });
 
 test('menu close asks before ending a pi session, here or on another machine', async () => {
-  const h = renderHarness('0.1.13'); h.state.labels = {};
+  const h = renderHarness('0.1.21'); h.state.labels = {};
   h.state.pane = { ...h.state.pane, terminal: 'local-t1', program: { key: 'pi', name: 'pi', agent: true } };
   await module().routeMenuPaneCommand('close', { pane: 'pane-1', terminal: 'local-t1' }, h.host);
   h.state.pane = { ...h.state.pane, pane: 'box-1.invalid/p9', tab: 'box-1.invalid/tb2', terminal: 'box-1.invalid/t9', program: { name: 'node' } };
@@ -319,14 +317,14 @@ test('menu close asks before ending a pi session, here or on another machine', a
 });
 
 test('an unavailable service cannot send a proxy back natively', async () => {
-  const h = renderHarness('0.1.13'); h.host.exec = async () => { throw new Error('offline'); };
+  const h = renderHarness('0.1.21'); h.host.exec = async () => { throw new Error('offline'); };
   await module().routeMenuPaneCommand('park', { pane: 'pane-1', terminal: 'proxy-1' }, h.host);
   expect(h.calls.filter(c => c[0] === 'run')).toEqual([]);
   expect(h.calls.find(c => c[0] === 'notify')[1].title).toBe('Pane target is unavailable');
 });
 
 test('a stale proxy park refusal never triggers native removal', async () => {
-  const h = renderHarness('0.1.13');
+  const h = renderHarness('0.1.21');
   h.host.exec = async (_cmd: string, args: string[]) => { const req = JSON.parse(args.at(-1)!); h.calls.push(['request', req]);
     return { code: 0, stdout: JSON.stringify({ version: 1, kind: 'outcome', outcome: { status: 'refused', reason: 'stale-presentation', presentation: null } }) }; };
   h.create('pane', 'Pane'); h.dispatch('park');
@@ -336,7 +334,7 @@ test('a stale proxy park refusal never triggers native removal', async () => {
 });
 
 test('a clicked menu pane replaced while reading the snapshot is refused', async () => {
-  const h = renderHarness('0.1.13'); let release!: () => void;
+  const h = renderHarness('0.1.21'); let release!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });
   const original = h.host.exec;
   h.host.exec = async (...args: any[]) => { await gate; return original(...args); };

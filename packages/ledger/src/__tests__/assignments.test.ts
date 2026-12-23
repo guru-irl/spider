@@ -8,7 +8,7 @@ import { attachResult, bindAssignment, readAssignment, type BindStep } from "../
 import { commitChange, readWork } from "../store";
 import type { Owner } from "../types";
 
-const owner: Owner = { project: "worktree:example:main", sessionId: "parent", home: "native" };
+const owner: Owner = { project: "worktree:example:main", sessionId: "parent" };
 
 function fixture() {
   const root = mkdtempSync(join(dirname(scratchDbPath("ledger")), "assignment-"));
@@ -151,21 +151,15 @@ it("preserves a delayed fact on ended work without reopening or requesting a rep
     target: { ...target, expectedRevision: 4 } })).toThrow(/closed/i);
 });
 
-it("consumes the durable UUID on the new home, never on a frozen or stale one", () => {
+it("replays a durable result once and rejects a different session", () => {
   const { db, bind } = fixture();
   const assignment = bind();
   const source = finish(db);
-  db.exec(`UPDATE run_events SET id=42; UPDATE roam_meta SET capture_enabled=1;
-    INSERT INTO roam_sessions(session_id, epoch, state) VALUES ('parent',2,'frozen')`);
-  expect(() => attachResult(db, { owner, assignment }, source)).toThrow(/home/i);
-  db.exec(`UPDATE roam_meta SET machine_id='next'; UPDATE roam_sessions SET epoch=3,state='active'`);
-  const moved = { ...owner, home: { machineId: "next", generation: 3 } };
-  const restored = readAssignment(db, moved, "one");
-  expect(restored).toEqual(assignment);
-  const receipt = attachResult(db, { owner: moved, assignment: restored! }, source);
-  expect(() => attachResult(db, { owner, assignment }, source)).toThrow(/home/i);
-  expect(() => bind()).toThrow(/home/i);
-  expect(attachResult(db, { owner: moved, assignment }, source)).toEqual(receipt);
+  db.exec("UPDATE run_events SET id=42");
+  expect(readAssignment(db, owner, "one")).toEqual(assignment);
+  expect(() => attachResult(db, { owner: { ...owner, sessionId: "other" }, assignment }, source)).toThrow();
+  const receipt = attachResult(db, { owner, assignment }, source);
+  expect(attachResult(db, { owner, assignment }, source)).toEqual(receipt);
 });
 
 it("rolls back supersession and fact ingestion at the enclosing transaction boundary", () => {

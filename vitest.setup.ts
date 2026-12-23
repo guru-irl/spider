@@ -17,7 +17,7 @@ for (const key of [
 // test scratch inside the checkout — never under /tmp and never under the user's
 // real ~/.pi/agent/spider tree.
 const checkout = dirname(fileURLToPath(import.meta.url));
-process.env.SPIDER_HERDR_MOD_FIXTURE ??= resolve(checkout, "packages/herdr/src/__tests__/fixtures/herdr-0.1.12/mods");
+process.env.SPIDER_HERDR_MOD_FIXTURE ??= resolve(checkout, "packages/herdr/src/__tests__/fixtures/herdr-0.1.21/mods");
 const testGlobalRoot = resolve(
   checkout,
   ".spider",

@@ -1,6 +1,26 @@
 import type { Db } from "./db";
 import { ledgerKeyColumn, ledgerKeyIndex } from "./ledger-row-keys";
 
+export class LedgerConversionUnfinished extends Error {
+  constructor(store: string, cause?: unknown) {
+    super(`Ledger conversion unfinished in ${store}`, { cause });
+  }
+}
+
+/** A committed native conversion is incomplete until its readback commits. */
+export function nativeReadbackPending(db: Db): boolean {
+  if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='roam_ledger_upgrade'").get()) return false;
+  const has = db.prepare("SELECT 1 FROM main.roam_ledger_upgrade WHERE k=?");
+  if (has.get('["native-readback"]')) return false;
+  if (has.get('["native-source"]')) return true;
+  const encoded = db.prepare("SELECT proof FROM main.roam_ledger_upgrade WHERE k=?").pluck().get('["store"]');
+  try { return typeof encoded === "string" && JSON.parse(encoded)?.kind === "native"; } catch { return false; }
+}
+
+export function assertLedgerConversionComplete(db: Db): void {
+  if (nativeReadbackPending(db)) throw new LedgerConversionUnfinished(db.raw.name);
+}
+
 const schema = `
 CREATE TABLE IF NOT EXISTS ledger_owners (
   project TEXT NOT NULL, session_id TEXT NOT NULL,
@@ -104,12 +124,16 @@ export const LEDGER_CORE_SQL: string = [
   projection("ledger_references", "ledger_reference_fts", ["label"]),
 ].join("\n");
 
+/** A storage label for this file, not a path or an access check. */
+export function ledgerProject(db: Db, fallback: string): string {
+  const key = db.prepare("SELECT store_key FROM roam_meta WHERE id=1").pluck().get();
+  if (typeof key === "string" && key) return key;
+  const projects = db.prepare("SELECT DISTINCT project FROM ledger_owners LIMIT 2").pluck().all() as string[];
+  if (projects.length > 1) throw new Error("Multiple Ledger projects in one store");
+  return projects[0] ?? fallback;
+}
+
 /** Opt in explicitly on a disposable worktree. Not part of startup or migrate(). */
 export function installLedgerSchema(db: Db): void {
-  db.transaction(() => {
-    const standalone = Number(db.pragma("user_version")) === 0 &&
-      !db.prepare("SELECT 1 FROM sqlite_master WHERE name GLOB 'ledger_*'").get();
-    db.exec(LEDGER_CORE_SQL);
-    if (standalone) db.exec("CREATE TABLE ledger_standalone (id INTEGER PRIMARY KEY CHECK(id=1)); INSERT INTO ledger_standalone VALUES (1)");
-  })();
+  db.transaction(() => db.exec(LEDGER_CORE_SQL))();
 }

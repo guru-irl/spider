@@ -7,7 +7,6 @@ import { openDashboardReader } from "../dashboard-reader.js";
 import type { DashboardQueryContext } from "../dashboard-contract.js";
 import { createCalibrationService } from "../calibration.js";
 import { migrateUsageLedger } from "../migrate.js";
-import { readMeasure } from "../dashboard-selection.js";
 import { readUsageCube } from "../query-redesign-shared.js";
 import { readCounterIntervals } from "../counter-intervals.js";
 import { customRange } from "./fixtures/redesign-range.js";
@@ -45,23 +44,21 @@ function read<T>(mode: "off" | "auto", run: (ctx: DashboardQueryContext) => T): 
 }
 const slice = { start: M, end: M + 3 * D, filters: [] };
 function responses(ctx: DashboardQueryContext) {
-  return { measure: readMeasure(ctx, slice), warmer: readMeasure(ctx, { ...slice, filters: [{ field: "actor", value: "warmer" }] }), intervals: readCounterIntervals(ctx, slice) };
+  return readCounterIntervals(ctx, slice);
 }
-it.each(["off", "auto"] as const)("replacement aggregates are identical before and after migration (%s)", mode => {
+it.each(["off", "auto"] as const)("counter intervals are identical before and after migration (%s)", mode => {
   expect(db.pragma("user_version")).toBe(2);
   const before = read(mode, responses);
-  expect(before.measure.calls).toBe(75); expect(before.measure.unpricedCalls).toBe(2);
-  expect(before.warmer.calls).toBe(1);
-  expect(before.intervals).toHaveLength(3);
+  expect(before).toHaveLength(3);
   migrateUsageLedger(db); expect(db.pragma("user_version")).toBe(USAGE_SCHEMA_VERSION);
   expect(read(mode, responses)).toEqual(before);
   expect(read(mode, ctx => readUsageCube(ctx, customRange(slice.start, slice.end))).total.calls).toBe(75);
 });
-it.each(["cube", "intervals"] as const)("%s switches from dynamic to stored decisions after migration", endpoint => {
+it("intervals switch from dynamic to stored decisions after migration", () => {
   const capture = () => read("off", ctx => {
     const sql: string[] = [], prepare = ctx.db.prepare.bind(ctx.db);
     const spy = vi.spyOn(ctx.db, "prepare").mockImplementation(statement => { if (statement.includes("window AS MATERIALIZED")) sql.push(statement); return prepare(statement); });
-    try { if (endpoint === "cube") readMeasure(ctx, slice); else readCounterIntervals(ctx, slice); } finally { spy.mockRestore(); }
+    try { readCounterIntervals(ctx, slice); } finally { spy.mockRestore(); }
     expect(sql.length).toBeGreaterThan(0); return sql.join("\n");
   });
   const dynamic = capture(); expect(dynamic).toContain("prior.fingerprint");

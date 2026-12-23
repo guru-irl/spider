@@ -11,7 +11,6 @@ import { cleanup } from './herdr-setup-fixture.js';
 import { fastRelease, tree } from './herdr-setup-cross-machine-fixture.js';
 import { releaseFixture } from './herdr-setup-release-fixture.js';
 import { useStaticSetupApp } from './herdr-setup-focused-fixture.js';
-import * as lookPatches from '@spider/herdr/look/patches';
 
 vi.mock('node:fs/promises', async importOriginal => {
   const actual = await importOriginal<typeof fs>();
@@ -52,23 +51,22 @@ test('staged-file equality checks bytes, length, and metadata', () => {
   expect(customIterator).not.toEqual(Buffer.from([1, 2]));
 });
 
-test('cross-machine helper digests affect the setup fingerprint', async () => {
-  const f = await fastRelease('0.1.16'), path = join(f.root, 'packages/herdr/assets/look/cross-machine-patches.json');
-  const first = await f.parts.preflight(f.request), manifest = JSON.parse(await readFile(path, 'utf8'));
-  manifest.checks['0.1.16'].helperHashes['pane/actions.js'] = '0'.repeat(64);
-  await writeFile(path, JSON.stringify(manifest));
+test('finished helper bytes affect the setup fingerprint', async () => {
+  const f = await fastRelease('0.1.21'), path = join(f.root, 'packages/herdr/assets/pane/actions.js');
+  const first = await f.parts.preflight(f.request);
+  await writeFile(path, Buffer.concat([await readFile(path), Buffer.from('\n// changed helper\n')]));
   const changed = await f.parts.preflight(f.request);
   expect(changed.fingerprint).not.toBe(first.fingerprint);
 });
 
 test('rejects different bytes offered for the same staged path', async () => {
-  const f = await releaseFixture('0.1.16', { startCores: false, localOnly: true });
+  const f = await releaseFixture('0.1.21', { startCores: false, localOnly: true });
   const exec = vi.mocked(execFileSync);
   const fallback = exec.getMockImplementation()!;
   onTestFinished(() => { exec.mockReset(); });
   exec.mockImplementation((...args) =>
     args[0] === f.request.config.app.binary && Array.isArray(args[1]) && args[1][0] === '--version'
-      ? 'herdr-app 0.1.16\n' : fallback(...args));
+      ? 'herdr-app 0.1.21\n' : fallback(...args));
   const shared = join(f.root, 'packages/herdr/assets/agents/shared');
   await mkdir(shared);
   await writeFile(join(shared, 'feed.js'), 'export const alternate = true;\n');
@@ -77,30 +75,7 @@ test('rejects different bytes offered for the same staged path', async () => {
   await expect(f.parts.stageLook(f.request, context, 'export')).rejects.toMatchObject({ code: 'duplicate-install-path', message: expect.stringContaining(path) });
 });
 
-test.each(['pane/actions.js', 'pane/machine.js', 'machines/actions.js', 'machines/picker.js'])('B refuses altered helper %s before staging', async helper => {
-  const f = await stageOnlyRelease('0.1.16'), path = join(f.root, 'packages/herdr/assets', helper);
-  await writeFile(path, Buffer.concat([await readFile(path), Buffer.from('\n// altered helper\n')]));
-  const context = { ...f.context, modProps: [...f.context.modProps, ...['picker', 'toast'].map(name => ({ directory: join(f.h.directories.app, 'mods', `spider-${name}`), props: { ...f.context.modProps[0]!.props, modId: `spider-${name}` } }))] };
-  await expect(f.parts.stageLook(f.request, context, 'export')).rejects.toMatchObject({ code: 'cross-machine-helper-mismatch', message: expect.stringContaining(helper) });
-  expect((await readJournal(f.request.journalRoot)).entries).toEqual([]);
-});
-
-test.each([
-  ['0.1.13', 'recipe'], ['0.1.13', 'menu'],
-  ['0.1.16', 'recipe'], ['0.1.16', 'menu'],
-  ['0.1.18', 'recipe'], ['0.1.18', 'menu'],
-] as const)('%s B refuses a missing A %s before staging', async (version, missing) => {
-  const f = await stageOnlyRelease(version), select = lookPatches.selectLookPatches;
-  vi.spyOn(lookPatches, 'selectLookPatches').mockImplementation((manifest, version) => {
-    const selected = select(manifest, version);
-    if (missing === 'recipe') return { ...selected, recipe: undefined };
-    return { ...selected, mods: { ...selected.mods, menu: undefined } };
-  });
-  await expect(f.parts.stageLook(f.request, f.context, 'export')).rejects.toMatchObject({ code: 'cross-machine-recipe-mismatch' });
-  expect((await readJournal(f.request.journalRoot)).entries).toEqual([]);
-});
-
-for (const version of ['0.1.13', '0.1.16'] as const) {
+for (const version of ['0.1.21'] as const) {
   test(`${version} publishes complete mods before the layout can reference them`, async () => {
     const f = await fastRelease(version), mods = join(f.h.directories.app, 'mods');
     const layout = join(f.h.directories.app, 'layouts/Spider.json');
@@ -137,45 +112,15 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
     }
   });
 
-  for (const change of ['changed-record', 'missing-record', 'missing-release', 'missing-asset', 'stale-input', 'changed-output', 'stale-stock'] as const) {
-    test(`${version} refuses ${change} before installing B files or keys`, async () => {
-      const f = await fastRelease(version);
-      const path = join(f.root, 'packages/herdr/assets/look/cross-machine-patches.json');
-      const manifest = JSON.parse(await readFile(path, 'utf8'));
-      if (change === 'changed-record') manifest.versions[version].tabs[0].replacement += '\n// changed\n';
-      if (change === 'missing-record') manifest.versions[version].tabs.pop();
-      if (change === 'missing-release') delete manifest.versions[version];
-      if (change === 'stale-input' || change === 'changed-output') {
-        const checks = (manifest.checks ??= {})[version] ??= {};
-        (checks[change === 'stale-input' ? 'inputHashes' : 'outputHashes'] ??= {})['pane/main.js'] = '0'.repeat(64);
-      }
-      await writeFile(path, JSON.stringify(manifest));
-      if (change === 'missing-asset') await rm(path);
-      if (change === 'stale-stock') await writeFile(join(f.h.directories.app, 'mods/pane/main.js'), '// stale source\n');
-      const keys = join(f.h.directories.app, 'keys.json'), before = await readFile(keys);
-      await mkdir(f.request.journalRoot, { recursive: true });
-      const roots = [f.h.directories.app, f.h.directories.agent, f.h.directories.global, f.request.config.shellRc];
-      const beforeTrees = await Promise.all(roots.map(tree));
-      await expect(setupHerdr(f.request, f.parts)).rejects.toMatchObject({ code: expect.stringMatching(change === 'stale-stock' ? /^upstream-source-unknown$/ : /^cross-machine-/) });
-      expect(await readFile(keys)).toEqual(before);
-      expect(await Promise.all(roots.map(tree))).toEqual(beforeTrees);
-      expect((await readJournal(f.request.journalRoot)).entries).toEqual([]);
-      for (const name of ['spider-pane', 'spider-tabs', 'spider-menu', 'spider-new-menu', 'spider-agents', 'spider-machine-picker', 'spider-machine-picker-right', 'spider-machine-picker-down']) {
-        await expect(readFile(join(f.h.directories.app, 'mods', name, 'main.js'))).rejects.toMatchObject({ code: 'ENOENT' });
-      }
-    });
-  }
-
-  test(`${version} default production staging includes every B hook with its picker and keys`, async () => {
+  test(`${version} production staging includes the finished mods with its picker and keys`, async () => {
     const f = await fastRelease(version);
     const preflight = await f.parts.preflight(f.request);
     const context = { ...f.context, modProps: preflight.mods.map(copy => ({ directory: copy.directory, props: { ...f.context.modProps[0]!.props, modId: basename(copy.directory) } })) };
     const files = await f.parts.stageLook(f.request, context, 'export');
     expect(await f.parts.stageLook(f.request, context, 'export')).toEqual(files);
-    const records = JSON.parse(await readFile(join(f.root, 'packages/herdr/assets/look/cross-machine-patches.json'), 'utf8')).versions[version] as Record<string, { id: string }[]>;
-    for (const [mod, patches] of Object.entries(records)) {
-      const body = files.find(file => file.path === join(f.h.directories.app, 'mods', `spider-${mod}`, 'main.js'))?.bytes.toString('utf8') ?? '';
-      for (const patch of patches) expect.soft(body, `${version} ${mod}/${patch.id}`).toContain(`/* spider-look:${patch.id} */`);
+    for (const mod of ['agents', 'spaces', 'pane', 'tabs', 'chrome', 'menu', 'new-menu']) {
+      const body = files.find(file => file.path === join(f.h.directories.app, 'mods', `spider-${mod}`, 'main.js'))?.bytes;
+      expect(body).toEqual(await readFile(join(f.root, 'packages/herdr/assets/mods', `spider-${mod}`, 'main.js')));
     }
     const agents = files.find(file => file.path.endsWith('/spider-agents/main.js'))!.bytes.toString('utf8');
     expect(agents).toContain('spider-look:a-notification-import');

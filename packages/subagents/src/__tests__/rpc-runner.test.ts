@@ -2,6 +2,8 @@ import { afterEach, expect, it, vi } from "vitest";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import type { ChildProcess } from "node:child_process";
+import { resolve } from "node:path";
+import { randomUUID } from "node:crypto";
 import { ownRpcChild } from "../rpc-child";
 import { makeMessageHandler } from "../actions/message";
 import { makeRunHandler, makeAsyncNotifier } from "../actions/run";
@@ -28,7 +30,8 @@ it("completion counts consumed input separately from accepted-unconfirmed", asyn
   const row = await runner.runForeground({ agent: "worker", task: "work", context: "fresh" });
   expect(row.result).toBe("report\n\n1 steer(s) consumed by an extension, not delivered.");
 });
-it("persists one unknown-disposition warning and keeps legacy prompt and steer flow", async () => {
+it.each([true, false])("persists one unknown-disposition warning and keeps legacy prompt and steer flow (Pi available: %s)", async piAvailable => {
+  vi.stubEnv("PI_SUBAGENT_PI_BINARY", piAvailable ? resolve("node_modules/.bin/pi") : testScratchPath(`missing-pi-${randomUUID()}`));
   const db = freshDb(); dbs.push(db); const store = new RunStore(db);
   const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough() });
   const commands: any[] = []; child.stdin.on("data", c => commands.push(JSON.parse(String(c))));
@@ -53,8 +56,9 @@ it("persists one unknown-disposition warning and keeps legacy prompt and steer f
     out({ type: "queue_update", steering: [], followUp: [] });
     out({ type: "message_start", message: { role: "user", content: "fallback" } });
     expect((await message).details).toMatchObject({ delivered: true, delivery: "delivered" });
-    const warnings = db.prepare("SELECT summary FROM run_events WHERE run_id=? AND type='warning'").all(row.id);
-    expect(warnings).toEqual([{ summary: expect.stringMatching(/unknown.*disposition.*legacy/i) }]);
+    const warnings = db.prepare("SELECT summary FROM run_events WHERE run_id=? AND type='warning'").all(row.id) as { summary: string }[];
+    expect(warnings.filter(({ summary }) => /unknown.*disposition.*legacy/i.test(summary))).toHaveLength(1);
+    expect(warnings.some(({ summary }) => summary.startsWith("pi version unknown;"))).toBe(false);
     out({ type: "agent_settled" });
     expect(child.stdin.writableEnded).toBe(true);
   } finally {
@@ -104,7 +108,7 @@ it("keeps a consumed steer distinct in the tool result, terminal report and pare
   const statusEvents = db.prepare("SELECT payload FROM run_events WHERE run_id=? AND type='status'").all(row.id) as Array<{ payload: string }>;
   expect(statusEvents.map(e => JSON.parse(e.payload).status).filter(s => ["done", "failed", "cancelled"].includes(s))).toEqual(["done"]);
 });
-afterEach(() => { vi.useRealTimers(); teardownAll(); for (const db of dbs.splice(0)) db.close(); });
+afterEach(() => { vi.useRealTimers(); vi.unstubAllEnvs(); teardownAll(); for (const db of dbs.splice(0)) db.close(); });
 it("persists later non-delivery without rewriting the successful steer tool result", async () => {
   vi.useFakeTimers(); const db = freshDb(); dbs.push(db); const store = new RunStore(db);
   const child = Object.assign(new EventEmitter(), {stdin:new PassThrough(),stdout:new PassThrough(),stderr:new PassThrough()});

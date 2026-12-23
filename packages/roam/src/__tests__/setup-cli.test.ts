@@ -149,8 +149,8 @@ it("only public doctor accepts drained-offline evidence for an enabled v0 box", 
   expect((await f.call(f.input)).code).toBe(0);
   const config = f.file("roam/config.json");
   save(config, { ...load(config), enabled: true });
-  vi.spyOn(intercom, "inspectIntercomReadiness").mockResolvedValue({ intercomUnique: true, legacyDrained: false, federation: false,
-    intercomEvidence: { settings: "settings-unique", legacy: "legacy-drained-offline", federation: "intercom-broker-unavailable", otherExtensions: [] } });
+  vi.spyOn(intercom, "inspectIntercomReadiness").mockResolvedValue({ intercomUnique: true, legacyDrained: false, intercomLink: false,
+    intercomEvidence: { settings: "settings-unique", legacy: "legacy-drained-offline", intercomLink: "intercom-broker-unavailable", otherExtensions: [] } });
   const ready = oneJson((await invoke(["roam", "doctor", "--json"])).out).value.diagnostics;
   expect(ready).toContainEqual(expect.objectContaining({ severity: "warning", reason: expect.stringMatching(/^intercom-broker-offline:/) }));
   expect(ready).not.toContainEqual(expect.objectContaining({ severity: "block", reason: expect.stringMatching(/^intercom-legacy-drained:/) }));

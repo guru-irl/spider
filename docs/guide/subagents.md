@@ -114,10 +114,8 @@ Before release, verify the installed managed instructions in a fresh session. Ve
 - If a child extension consumes the initial task (`handled`), the run fails with that reason and spider closes the child.
 - To use the legacy `--mode json -p` launch, set `subagents.childMode` to `"print"`.
 - Only the user can configure [`subagents.extensions`](configuration.md#child-extensions), by editing the global config file. These fully absolute paths load in RPC and print children, for single, parallel, chain and pipeline runs. Spider ignores local values. It skips missing files with one warning run event per path.
-- Compatibility checks read the metadata of the binary that is launched, from PATH or from `PI_SUBAGENT_PI_BINARY`.
 - RPC children need a pi binary that supports `--exclude-tools`, `--name`, the `agent_settled` event, `clear_queue`, and `prompt` with `streamingBehavior: "steer"`.
-- If the pi binary is older than `0.85.1`, the minimum verified for RPC, spider falls back to print mode and records why. If the version is unknown, spider keeps RPC and warns.
-- Spider requires pi `1.2.0` or later, and that includes children that load its extension. The fallback for older binaries does not make older hosts supported.
+- Spider requires pi `1.2.0` or later, including children that load its extension.
 - RPC and print children follow pi's project-trust policy for non-interactive runs. RPC does not grant extra trust.
 - Spider cancels dialogs opened by child extensions and adds a warning to the run events.
 - Children cannot dispatch, message or kill through spider. They also cannot use the outbound `intercom` and `contact_supervisor` tools.
@@ -170,7 +168,7 @@ The supervisor saves the terminal result before it exits and closes its listener
 - When a supervised RPC child ends a turn with a final `blocked` or `question` escalation, the parent gets one **Waiting for your reply** card with the full run ID. The child stays alive. There is no completion notice or cost line yet.
 - Reply with `spider message to:"<run-id>" message:"<answer>"` from the owning session, or type the answer in its run viewer. Pi starts another turn in the same process, run and conversation. The child only moves back to `running` when a turn starts.
 - There is no time limit while the owning parent is attached. If the child cannot take a reply, for example because it lost access to its model, use `spider kill id:"<run-id>"` to stop it.
-- `warning` cards still appear as soon as the child reports them. Print mode, including compatibility fallback, still exits after its one task; it cannot wait for an answer.
+- `warning` cards still appear as soon as the child reports them. Print mode still exits after its one task; it cannot wait for an answer.
 
 ## Messaging and delivery evidence
 

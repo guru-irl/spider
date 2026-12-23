@@ -4,7 +4,7 @@
 // functions as `spider control memory sub=approve|reject`, behind the CLI.
 import { openExistingRepo, openGlobal, openGlobalReadOnly, openRepoReadOnly, resolveProject, type Db } from '@spider/db-core';
 import { resolveSessionRunProject } from '../session-run-db.js';
-import { approvePending, getMemory, rejectPending, MemoryOverflowError, PeerMemoryApprovalError, type MemoryApprovalRequester, type MemoryScope } from '@spider/memory';
+import { approvePending, getMemory, rejectPending, MemoryOverflowError, PeerMemoryApprovalError, MemoryCredentialError, type MemoryApprovalRequester, type MemoryScope } from '@spider/memory';
 import { listPendingWithOrigin, memoryOriginLabels } from '../pending-memory.js';
 
 export interface MemoryReviewDbs {
@@ -17,7 +17,7 @@ export interface MemoryReviewDbs {
 }
 export interface MemoryReviewItem { scope: MemoryScope; repoKey: string | null; uuid: string; category: string; content: string; createdAt: number; origin?: string }
 export type MemoryReviewTarget = { scope: 'global'; repoKey: null; uuid: string } | { scope: 'repo'; repoKey: string; uuid: string };
-export type MemoryReviewFailure = { ok: false; code: 'unknown-repo' | 'memory-review-unbound-repo' | 'not-pending' | 'memory-full' | 'unavailable' | 'peer-approval-required'; message: string };
+export type MemoryReviewFailure = { ok: false; code: 'unknown-repo' | 'memory-review-unbound-repo' | 'not-pending' | 'memory-full' | 'unavailable' | 'peer-approval-required' | 'credential'; message: string };
 export type MemoryReviewDecision = { ok: true; op: 'approve' | 'reject'; uuid: string } | MemoryReviewFailure;
 
 /** Repo-only operations require a registered project or a live project binding. */
@@ -109,6 +109,7 @@ export function decideMemoryReview(dbs: MemoryReviewDbs, op: 'approve' | 'reject
   } catch (error) {
     if (error instanceof PeerMemoryApprovalError) return { ok: false, code: 'peer-approval-required', message: 'Ask the user to approve this memory in the Herdr memory review panel.' };
     if (error instanceof MemoryOverflowError) return { ok: false, code: 'memory-full', message: 'Memory is full. In pi, forget an entry with spider control memory, then approve again.' };
+    if (error instanceof MemoryCredentialError) return { ok: false, code: 'credential', message: error.message };
     throw error;
   } finally { db.close(); }
 }

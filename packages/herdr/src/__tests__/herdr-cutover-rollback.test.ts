@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { join, resolve } from 'node:path';
 import { createProductionHerdrCliPorts } from '../../../host/src/herdr/ports.js';
@@ -24,7 +24,9 @@ it('reports the exact rollback command and restores managed parts without losing
   await writeFixturePaneEndpoint(packageRoot);
   vi.stubEnv('PI_CODING_AGENT_DIR', agent); vi.stubEnv('SPIDER_GLOBAL_ROOT', global); vi.stubEnv('HC_SOCKET', join(root, 'fixture.sock'));
   const configPath = join(root, "config 'quoted $name'.json"), core = join(root, 'core.toml'), shellRc = join(root, 'shellrc');
-  const config = { enabled: true, app: { binary: '/nonexistent/app', home: app }, core: { binary: '/nonexistent/hc', config: core }, agentDirectory: agent, globalRoot: global, shellRc, spaces: [], machines: [] };
+  const appBinary = join(root, 'app-version');
+  writeFileSync(appBinary, "#!/bin/sh\n[ \"$1\" = --version ] || exit 1\nprintf 'herdr-app 0.1.21\\n'\n"); chmodSync(appBinary, 0o700);
+  const config = { enabled: true, app: { binary: appBinary, home: app }, core: { binary: '/nonexistent/hc', config: core }, agentDirectory: agent, globalRoot: global, shellRc, spaces: [], machines: [] };
   writeFileSync(configPath, JSON.stringify(config));
   writeFileSync(core, 'notes = true\n');
   writeFileSync(shellRc, '# user shell\n');

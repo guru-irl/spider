@@ -30,6 +30,63 @@ function fakePi() {
 }
 
 describe("registerRouting", () => {
+  it("checks indexed tool output even when display scrubbing is disabled", () => {
+    const db = mkdb();
+    const pi = fakePi();
+    const secret = "ghp_" + "r".repeat(20);
+    registerRouting(pi as any, {
+      db, getSessionId: () => "s1", getCwd: () => process.cwd(),
+      config: { ...DEFAULT_ROUTING_CONFIG, secretScrub: false, autoIndexThreshold: 10 },
+    });
+    pi._hooks.tool_result({ toolName: "bash", content: [{ type: "text", text: `output ${secret}` }] });
+    const rows = {
+      content: db.prepare("SELECT * FROM content").all(),
+      fts: db.prepare("SELECT * FROM content_fts").all(),
+      queue: db.prepare("SELECT * FROM embed_queue").all(),
+    };
+    expect(rows.content).toHaveLength(1);
+    expect(rows.queue).toHaveLength(1);
+    expect(JSON.stringify(rows)).not.toContain(secret);
+    expect(JSON.stringify(rows)).toContain("[REDACTED:");
+    db.close();
+  });
+
+  it("uses the current database after a rebind", () => {
+    const first = mkdb();
+    const otherPath = join(testScratchPath(".spider-test"), `reg-${randomUUID()}.db`);
+    const second = openDbAt(otherPath, "project");
+    try {
+      let current = first;
+      const pi = fakePi();
+      registerRouting(pi as any, {
+        get db() { return current; }, getSessionId: () => "s1", getCwd: () => process.cwd(),
+        config: { ...DEFAULT_ROUTING_CONFIG, autoIndexThreshold: 1 },
+      });
+      current = second;
+      pi._hooks.tool_result({ toolName: "bash", content: [{ type: "text", text: "routed output" }] });
+      expect((first.prepare("SELECT COUNT(*) AS n FROM content").get() as any).n).toBe(0);
+      expect((second.prepare("SELECT COUNT(*) AS n FROM embed_queue WHERE owner_kind = 'content'").get() as any).n).toBe(1);
+    } finally {
+      first.close(); second.close();
+      for (const suffix of ["", "-wal", "-shm"]) rmSync(`${otherPath}${suffix}`, { force: true });
+    }
+  });
+
+  it("skips short output and treats indexing failures as best effort", () => {
+    const db = mkdb();
+    const pi = fakePi();
+    registerRouting(pi as any, {
+      db, getSessionId: () => "s1", getCwd: () => process.cwd(),
+      config: { ...DEFAULT_ROUTING_CONFIG, autoIndexThreshold: 10 },
+    });
+    pi._hooks.tool_result({ toolName: "bash", content: [{ type: "text", text: "short" }] });
+    expect((db.prepare("SELECT COUNT(*) AS n FROM content").get() as any).n).toBe(0);
+    db.prepare("CREATE TRIGGER fail_queue BEFORE INSERT ON embed_queue BEGIN SELECT RAISE(ABORT, 'queue failure'); END").run();
+    expect(() => pi._hooks.tool_result({ toolName: "bash", content: [{ type: "text", text: "long enough output" }] })).not.toThrow();
+    expect((db.prepare("SELECT COUNT(*) AS n FROM content").get() as any).n).toBe(0);
+    db.close();
+  });
+
   it("records intent on tool_call and never blocks", async () => {
     const db = mkdb();
     const pi = fakePi();

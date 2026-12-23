@@ -12,7 +12,7 @@ import { emitEscalation, emitLog, emitStatus } from "../../../subagents/src/run-
 import { RunStore, type RunLedgerBinding } from "../../../subagents/src/run-store";
 import { createLedgerAssignments } from "../ledger/assignments";
 
-const owner: Owner = { project: "worktree:example:main", sessionId: "parent", home: "native" };
+const owner: Owner = { project: "worktree:example:main", sessionId: "parent" };
 const worker = { sessionId: owner.sessionId, agent: "worker", name: "Builder" };
 
 function fixture() {
@@ -34,7 +34,7 @@ function fixture() {
   const work = () => readWork(db, owner, id);
   const target = { id, stepId: work().steps[0].id, expectedRevision: 1 };
   const binding: RunLedgerBinding = { stageId: "parallel-0", target };
-  const scope: { current?: { db: Db; owner: Owner } } = { current: { db, owner } };
+  const scope: { current?: { db: Db; owner: Owner; assertCanWrite?(): void } } = { current: { db, owner } };
   const port = createLedgerAssignments(() => scope.current);
   const store = new RunStore(db, undefined, port.bindLedger);
   const assign = () => store.create({ ...worker, binding }).id;
@@ -79,7 +79,7 @@ it("rejects a repeated revision even on a different step and retains one late re
   expect(f.work().steps[0].disposition).toBe("pending");
 });
 
-it("rechecks the owner, database and local home before consuming a delayed terminal event", () => {
+it("rechecks the owner, database and activation before consuming a delayed terminal event", () => {
   const f = fixture();
   const runId = f.assign();
   const consume = f.port.resultsFor(f.db, runId);
@@ -90,14 +90,25 @@ it("rechecks the owner, database and local home before consuming a delayed termi
   expect(consume()).toBeUndefined();
   f.scope.current = { db: f.db, owner: { ...owner, sessionId: "other" } };
   expect(consume()).toBeUndefined();
-  f.scope.current = { db: f.db, owner: { ...owner, home: { machineId: "local", generation: 2 } } };
-  expect(consume).toThrow(/home/i);
   expect(f.facts()).toEqual([]);
   f.scope.current = { db: f.db, owner };
   commitChange(f.db, owner, { op: "abandon", operationId: "stop", id: f.target.id, expectedRevision: 2, reason: "Retired" });
   consume();
   expect(f.facts()).toMatchObject([{ result: "cancelled", late: 1 }]);
   expect(f.work().state).toBe("abandoned");
+});
+
+it("rejects a delayed result after a new activation for the same owner", () => {
+  const f = fixture();
+  const runId = f.assign();
+  let active = true;
+  f.scope.current = { db: f.db, owner, assertCanWrite() { if (!active) throw Error("retired activation"); } };
+  const consume = f.port.resultsFor(f.db, runId);
+  f.store.cancel(runId);
+  active = false;
+  f.scope.current = { db: f.db, owner, assertCanWrite() {} };
+  expect(consume).toThrow(/retired activation/);
+  expect(f.facts()).toEqual([]);
 });
 
 it("projects only durable blockers and matching outcomes, never a transcript or claimed identity", () => {
@@ -260,14 +271,14 @@ it("does not advance a sibling past an intervening parent checkpoint", async () 
   expect(f.db.prepare("SELECT id FROM runs").all()).toEqual([{ id: f.spawned[0] }]);
 });
 
-it("does not carry a parallel observation into a newly authorized home", async () => {
+it("does not carry a parallel observation into a new activation", async () => {
   const f = parallelFixture();
-  const moved = { ...owner, home: { machineId: "local", generation: 2 } };
+  let active = true;
+  f.scope.current = { db: f.db, owner, assertCanWrite() { if (!active) throw Error("retired activation"); } };
   await expect(f.dispatch([f.first, f.second], () => {
-    f.db.exec(`UPDATE roam_meta SET capture_enabled=1;
-      INSERT INTO roam_sessions(session_id, epoch, state) VALUES ('parent',2,'active')`);
-    f.scope.current = { db: f.db, owner: moved };
-  })).rejects.toThrow(/home|authorized/i);
-  expect(readWork(f.db, moved, f.target.id).revision).toBe(2);
+    active = false;
+    f.scope.current = { db: f.db, owner, assertCanWrite() {} };
+  })).rejects.toThrow(/retired|authorized/i);
+  expect(readWork(f.db, owner, f.target.id).revision).toBe(2);
   expect(f.spawned).toHaveLength(1);
 });

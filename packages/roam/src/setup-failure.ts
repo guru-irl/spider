@@ -4,7 +4,10 @@ import { safeMoveCause, moveFailureRepair } from "./move-failure";
 const stages = ["preparation", "ownership", "move-bindings", "live-freeze", "socket-publication"] as const;
 export type MoveSetupStage = typeof stages[number];
 export interface MoveSetupFailure { stage: MoveSetupStage; causeCode: string }
-const ownershipCodes = ["session-id-owner", "session-file-owner", "unsafe-state-path", "launch-environment-invalid",
+const idLockCauses = ["admission-lock", "admission-state", "session-id-claim"] as const;
+export type IdLockCause = typeof idLockCauses[number];
+export const isIdLockCause = (cause: unknown): cause is IdLockCause => (idLockCauses as readonly unknown[]).includes(cause);
+const ownershipCodes = [...idLockCauses, "session-id-owner", "session-file-owner", "unsafe-state-path", "launch-environment-invalid",
   "participant-not-box", "participant-capture-uninitialized", "participant-stopped", "participant-hub-intent-required",
   "participant-launch-provenance-unavailable", "participant-owner-unproved"];
 function safeSetupCause(value: unknown): string | undefined {

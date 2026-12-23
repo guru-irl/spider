@@ -182,7 +182,7 @@ describe("applyConfigEdit round-trip", () => {
     ["organism.enabled", "false"], ["organism.passes.runMemory", "false"],
     ["organism.passes.completedWorkMemory", "false"], ["organism.passes.learning", "false"],
     ["organism.passes.consolidation", "false"], ["organism.passes.reflection", "false"],
-    ["organism.passes.insights", "false"], ["organism.selfNaming", "false"],
+    ["organism.selfNaming", "false"],
     ["organism.autoWriteBudget", "4"], ["curator.staleAfterDays", "10"],
     ["curator.archiveAfterDays", "20"], ["curator.minIntervalHours", "12"],
     ["curator.consolidate", "false"], ["routing.secret_scrub", "false"],

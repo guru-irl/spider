@@ -15,7 +15,7 @@ import { readScopedStoreIdentity, scopedFileIdentity, scopedHomeDigest } from ".
 import type { CheckedFile, HomeCut, HomeProof, RootProof, Selected, Sha } from "../roam/upgrade-contracts";
 import type { LegacyInventory } from "../roam/upgrade-input";
 import { GENERATED_SESSION_ROW_TRIGGERS, GENERATED_TRIGGERS } from "../roam/generated";
-import { GENERATED_V15_SESSION_ROW_TRIGGERS, GENERATED_V15_TRIGGERS } from "../roam/generated-v15";
+import { GENERATED_V15_SESSION_ROW_TRIGGERS, GENERATED_V15_TRIGGERS } from "../roam/generate";
 import { inspectRoamLayoutV15 } from "../roam/ledger-layout";
 import type { Scope, StoreKey } from "../roam/types";
 import { createReplica } from "./roam-v14-replica";

@@ -3,11 +3,9 @@ import { mapLegacyRepositoryCheckout, mapWorkspace } from "@spider/db-core/roam/
 import { execFileSync } from "node:child_process";
 import { readMoveBindingDiagnostics } from "@spider/roam/move-diagnostics";
 import { afterEach, expect, it, vi } from "vitest";
-import { mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { once } from "node:events";
 import { createReplica } from "@spider/db-core/testutil";
-import { createJobStore, type JournalJob } from "@spider/herdr/jobs/store";
 import { DEFAULT_LIMITS, disabledIntercom, type RoamConfig } from "@spider/roam/contracts";
 import { openFreezeJournal } from "@spider/roam/journal";
 import { unboundMoveEffects, moveEffectReason } from "@spider/roam/move-ports";
@@ -19,26 +17,12 @@ import { parsePaneTarget, parsePaneSlot } from "@spider/herdr/panes/codec";
 import { createPanePlacementStore } from "@spider/herdr/panes/store";
 import { createRoamPresentationOperations } from "@spider/herdr/roam-placement";
 import * as runtime from "@spider/roam/runtime";
-import { createMoveActivation } from "../move-activation";
-import { createHostSessionFixture } from "../../__tests__/fixtures/pi-events";
 import { createHostRoamPresentationPorts } from "../readiness";
 import { openDb } from "@spider/db-core";
 import { revokeMachine } from "@spider/roam/revocation";
 const HUB = "00000000-0000-4000-8000-000000000001";
 const fixtures: ReturnType<typeof createReplica>[] = [];
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); for (const fixture of fixtures.splice(0)) fixture.close(); });
-it("a disabled hub does not open a move runtime or control socket", async () => {
-  const global = createReplica("global", HUB); fixtures.push(global);
-  const config: RoamConfig = { enabled: false, role: "hub", machineId: HUB, hubMachineId: HUB, peers: [], discoveryRoots: [], coreUnit: "fixture", syncMs: 1000, limits: DEFAULT_LIMITS, intercom: disabledIntercom() };
-  mkdirSync(join(global.root, "roam"), { mode: 0o700 });
-  writeFileSync(join(global.root, "roam", "config.json"), JSON.stringify(config), { mode: 0o600 });
-  writeFileSync(join(global.root, "roam", "machine.json"), JSON.stringify({ machineId: HUB }), { mode: 0o600 });
-  const open = vi.spyOn(runtime, "openLocalCore").mockImplementation(() => { throw new Error("unexpected runtime open"); });
-  const host = createHostSessionFixture({ cwd: global.root, sessionId: "ordinary", sessionFile: "/fixture/session.jsonl" });
-  const activation = await createMoveActivation({ root: global.root, sessionId: "ordinary", file: "/fixture/session.jsonl", context: () => host.ctx } as never).catch(() => "opened");
-  expect(open).not.toHaveBeenCalled();
-  expect(activation).toBeNull();
-}, 5000);
 
 it("production composition leaves zero unbound effects", async () => {
   const global = createReplica("global", HUB); fixtures.push(global);
@@ -143,7 +127,8 @@ it.each(["never-started", "exited-without-adoption"] as const)("rollback retains
 
 it("production move evidence queries the connected machine service broker", async () => {
   const { startMachineMoveSocket } = await import("@spider/roam/machine-move-socket");
-  const global = createReplica("global", HUB); fixtures.push(global);
+  const root = mkdtempSync(join(process.cwd(), ".spider", "scratch", "mc-"));
+  const global = createReplica("global", HUB, { root }); fixtures.push(global);
   mkdirSync(join(global.root, "roam"), { mode: 0o700 });
   const config: RoamConfig = { enabled: true, role: "hub", machineId: HUB, hubMachineId: HUB, peers: [], discoveryRoots: [], coreUnit: "fixture", syncMs: 1000, limits: DEFAULT_LIMITS, intercom: disabledIntercom() };
   const snapshot = { asks: [], pendingDispatch: [], unknownOutcomes: [], unobservedReceipts: [] }, observed: unknown[] = [];
@@ -160,88 +145,6 @@ it("production move evidence queries the connected machine service broker", asyn
     connected = false;
     await expect(mounted.bindings.evidence!.broker!.inspectFreezeBlockers(address)).rejects.toThrow("intercom-broker-unavailable");
   } finally { await mounted.close(); await service.close(); }
-}, 5000);
-
-async function inspectProductionActivation(initializeScratch: boolean) {
-  const { paths, migrate } = await import("@spider/db-core"), control = await import("../control");
-  const { createBothLocks } = await import("@spider/roam/session-control");
-  const { startMachineMoveSocket } = await import("@spider/roam/machine-move-socket");
-  const { createSessionLeases } = await import("@spider/herdr/sessions/lease");
-  const { createProcessPresence } = await import("@spider/herdr/sessions/presence");
-  const { processStartTime } = await import("../../../../subagents/src/process-identity");
-  const { recordLocation, replicaPath } = await import("@spider/db-core/roam/catalog");
-  const { spawn } = await import("node:child_process");
-  const global = createReplica("global", HUB), worktree = createReplica("worktree", HUB); fixtures.push(global, worktree);
-  vi.stubEnv("HC_SOCKET", join(process.cwd(), ".spider/scratch/move-composition.sock"));
-  vi.stubEnv("HC_TERMINAL_SOCKET", join(process.cwd(), ".spider/scratch/move-composition.sock"));
-  vi.stubEnv("HC_SESSION", "move-composition");
-  mkdirSync(join(global.root, "roam"), { mode: 0o700 });
-  mkdirSync(join(global.root, "roam", "stores"), { mode: 0o700 });
-  const repository = openDb(replicaPath(global.db, "repo:fixture-repo"));
-  try {
-    migrate(repository, "repo", { machineId: HUB, globalRoot: global.root });
-    repository.prepare("UPDATE roam_meta SET store_key='repo:fixture-repo' WHERE id=1").run();
-  } finally { repository.close(); }
-  const config: RoamConfig = { enabled: true, role: "hub", machineId: HUB, hubMachineId: HUB, peers: [], discoveryRoots: [], coreUnit: "fixture", syncMs: 1000, limits: DEFAULT_LIMITS, intercom: disabledIntercom() };
-  mkdirSync(join(global.root, "herdr", "jobs"), { recursive: true, mode: 0o700 });
-  writeFileSync(join(global.root, "herdr", "config.json"), JSON.stringify({ mode: "core-only", globalRoot: global.root, core: { binary: join(global.root, "hc"), config: join(global.root, "core.json") }, agentDirectory: join(global.root, "agent"), shellRc: join(global.root, "shell.rc"), machines: [] }), { mode: 0o600 });
-  vi.spyOn(runtime, "readLocalIdentity").mockReturnValue(config);
-  vi.spyOn(runtime, "openLocalCore").mockReturnValue({ root: global.root, config, db: global.db, close() {} });
-  vi.spyOn(await import("../../usage/mount"), "resolveUsageRoots").mockReturnValue({ registryDb: join(global.root, "spider.db"), ledgerFile: join(global.root, "usage.db"), sessionsDir: join(global.root, "sessions"), authPath: join(global.root, "auth.json"), leaseDir: join(global.root, "usage-leases") });
-  const scratch = [join(worktree.root, ".spider", "scratch"), join(global.root, "scratch")];
-  vi.spyOn(paths, "scratch").mockImplementation(scope => scratch[scope === "global" ? 1 : 0]);
-  if (initializeScratch) for (const root of scratch) mkdirSync(root, { recursive: true });
-  const file = join(worktree.root, "session.jsonl"), sessionId = "clean-session";
-  writeFileSync(file, JSON.stringify({ type: "session", version: 3, id: sessionId, cwd: worktree.root }) + "\n" + JSON.stringify({ type: "model_change", id: "leaf-1", parentId: null }) + "\n");
-  worktree.db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES(?,1,?)").run(sessionId, HUB);
-  worktree.db.prepare("INSERT INTO roam_sessions(session_id,epoch,state) VALUES(?,1,'active')").run(sessionId);
-  global.db.prepare("INSERT INTO projects(project_key,real_path,db_path,created_at,last_seen_at) VALUES(?,?,?,1,1)").run("fixture", worktree.root, worktree.db.raw.name);
-  global.db.prepare("INSERT INTO session_homes (session_id, machine_id, epoch, move_id, updated_at) VALUES(?,?,1,NULL,1)").run(sessionId, HUB);
-  const home = { sessionId, machineId: HUB, epoch: 1, moveId: null, updatedAt: 1 };
-  recordLocation(global.db, { sessionId, stores: ["global", worktree.storeKey], home, file, cwd: worktree.root });
-  const snapshot = { asks: [], pendingDispatch: [], unknownOutcomes: [], unobservedReceipts: [] };
-  const machine = await startMachineMoveSocket(global.root, () => true, { broker: async () => snapshot, bridge: async () => snapshot, settlement: async () => null } as never);
-  let live!: Parameters<typeof control.serveSessionControl>[0]["ports"];
-  vi.spyOn(control, "serveSessionControl").mockImplementation(async input => { live = input.ports; return { async close() {} }; });
-  const context = { cwd: worktree.root, mode: "rpc", hasUI: false, isIdle: () => true, hasPendingMessages: () => false,
-    sessionManager: { getSessionId: () => sessionId, getSessionFile: () => file, getLeafId: () => "leaf-1" } };
-  const inert = { async pause() {}, async resume() {} }, activity = { busy: () => false, bashRunning: () => false, promptOpen: () => false };
-  const gate = { inspect: () => ({ kind: "ordinary", home, blockers: [] }) };
-  let activation: Awaited<ReturnType<typeof createMoveActivation>>;
-  try {
-    activation = await createMoveActivation({ root: global.root, sessionId, file, context: () => context, gate, activity, usage: inert, embeddings: inert, organism: inert, others: [] } as never);
-    expect(activation).not.toBeNull();
-    const startIdentity = processStartTime(process.pid)!, leases = createSessionLeases(join(global.root, "herdr"));
-    const inventory = { presence: createProcessPresence(leases.root), leases, processes: async () => [], probe: async () => ({ kind: "live" as const, startIdentity }) };
-    await createBothLocks({ root: leases.root, file: async () => file, inventory, identity: { pid: process.pid, startIdentity } })(sessionId, async () => {
-      expect((await live.inspect()).blockers).toEqual([]);
-      const owner = { sessionId, generation: "generation", cwd: "/fixture", sessionFile: null, name: null,
-        terminal: { coreId: "core", terminalId: "terminal", address: "terminal", socket: "/fixture/socket", sessionNamespace: "fixture" } } as JournalJob["owner"];
-      const remote: JournalJob = { version: 1, id: "remote-job" as never, owner, machine: "box.invalid" as never,
-        kind: "exec", phase: { kind: "running", address: "box/terminal" as never, releasedAt: 1 }, viewer: null,
-        remoteDirectory: "/fixture/remote", localDirectory: "/fixture/local", detached: true, noticeMode: "async", notice: "pending",
-        nonce: "nonce", releaseDeadlineAt: 1, originalFinish: null, output: null, callerOwned: true, uncertain: false,
-        evidenceConflict: false, noticeDelivered: false, settledMarked: false, terminalExpired: false, updatedAt: 1 };
-      const store = createJobStore(join(global.root, "herdr", "jobs"), sessionId as never);
-      await store.write({ version: 1, sessionId: sessionId as never, revision: 1, updatedAt: 1, jobs: [remote] });
-      expect((await live.inspect()).blockers).toEqual([{ kind: "remote-job", id: "remote-job", detail: "A remote job is still active." }]);
-      await store.write({ version: 1, sessionId: sessionId as never, revision: 2, updatedAt: 2, jobs: [] });
-      const child = spawn(process.execPath, ["-e", "process.stdin.resume()"], { stdio: ["pipe", "ignore", "ignore"] });
-      await once(child, "spawn");
-      const job = join(scratch[0], "bg", "active-job"); mkdirSync(job, { recursive: true });
-      writeFileSync(join(job, "job.json"), JSON.stringify({ schema: 1, id: "active-job", ownerSessionId: sessionId, childPid: child.pid }), { mode: 0o600 });
-      try { expect((await live.inspect()).blockers).toEqual([{ kind: "local-job", id: "active-job", detail: "A local job is running or its status is unknown." }]); }
-      finally { const exited = once(child, "exit"); child.stdin!.end(); await exited; }
-    });
-  } finally { await activation!?.close(); await machine.close(); }
-}
-
-it("production activation inspects the route-owning store and still blocks real local jobs", async () => {
-  await inspectProductionActivation(true);
-}, 5000);
-
-it("production activation initializes first-use scratch roots and still blocks real local jobs", async () => {
-  await inspectProductionActivation(false);
 }, 5000);
 
 it("the real participant auth port blocks missing pi auth and warns that tools were not checked", async () => {

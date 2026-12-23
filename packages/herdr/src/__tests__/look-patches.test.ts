@@ -1,14 +1,28 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
-import { mkdtemp, mkdir, readFile, writeFile, rm } from 'node:fs/promises';
-import { resolve, join } from 'node:path';
+import { readFile } from 'node:fs/promises';
+import { resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as sidebarApi from '../../assets/spaces/sidebar.js';
 import { localSpaceCreateArgs } from '../../assets/spaces/local.js';
 import { FEED_REFRESH_MS, createFeedReader, parseFeed, panelIpcArgv, parsePanelIpcArgv, parseSessionIpcReply } from '../../assets/shared/feed.js';
-import shippedPatches from '../../assets/look/patches.json' with { type: 'json' };
 import glassTheme from '../../assets/themes/spider-glass.json' with { type: 'json' };
-import { applyLookPatches, applyModPatches, selectLookPatches, type HerdrClones, type LookPatchSet } from '../look/patches.js';
+import { readFinishedMods } from './finished-mods-fixture.js';
+import * as localSpaces from '../../assets/spaces/local.js';
+import * as childHelpers from '../../assets/agents/children.js';
+import * as nav from '../../assets/shared/navigation.js';
+import * as feedHelpers from '../../assets/shared/feed.js';
+import * as groups from '../../assets/agents/grouping.js';
+import * as connections from '../../assets/agents/connections.js';
+import * as consoleGroups from '../../assets/agents/console-groups.js';
+import * as quickExit from '../../assets/agents/quick-exit.js';
+import * as paneState from '../../assets/shared/pane-service-state.js';
+import * as moves from '../../assets/agents/move.js';
+import * as sound from '../../assets/mods/spider-panel/sound.js';
+import { italicName } from '../../assets/shared/italic.js';
+import { describeOpenFailure } from '../../assets/shared/open-failure.js';
+// @ts-expect-error Herdr loads this asset directly.
+import { createMoveDisplays, movePopupBounds, selectMoveRows } from '../../assets/shared/move-progress.js';
 import { projectAgentChildren, filterTopLevelAgents, loadAgentFeeds, selectAgentChildren, agentRenderInputs, agentChildRows } from '../../assets/agents/children.js';
 import { buildGlassLayout } from '../look/layout.js';
 import { restoreLayout } from '../setup/layout-undo.js';
@@ -18,7 +32,7 @@ import type { Owner, RunSummary, SessionFeed } from '../contracts.js';
 import { middlePath } from '../../assets/shared/feed.js';
 import { identityPill, assignSpaceIdentities, threadKeylines } from '../../assets/shared/look.js';
 import { tabBarHeight } from './strict-mod-api.mjs';
-import { projectSessionFacts, projectSessionView } from '../../assets/mods/spider/data.js';
+import { projectSessionFacts, projectSessionView } from '../../assets/mods/spider-panel/data.js';
 
 const contract = HerdrLabelContract;
 const owner = { sessionId: 'session-one', generation: 'generation-one', terminal: { address: 't1', coreId: 'core-one', terminalId: 't1', socket: '/fixture/socket', sessionNamespace: 'fixture' }, cwd: '/fixture', sessionFile: null, name: 'Fixture' } as Owner;
@@ -32,13 +46,7 @@ function feed(runs: RunSummary[] = [run()]): SessionFeed {
   const session: SessionFeed = { version: 2, sessionId: owner.sessionId, generation: owner.generation, revision: 1, updatedAt: 2000, owner, placement: null, lifecycle: 'live', status: { native: 'working', effective: 'working', message: null }, runs: { rows: runs, total: runs.length, truncated: false }, ledger: { ready: true, active: 0, paused: 0, ended: 0, due: 0, review: 0, total: 0, staleReport: false, rows: [], truncated: false }, triggers: [], pace: { scope: 'shared', used: null, budget: null, projected: null, remaining: null, periodStart: null, periodEnd: null, updatedAt: null, unavailableReason: 'fixture' }, approvals: [], notifications: [], ipc: { address: "/fixture/ipc.sock", capabilityFile: "/fixture/capability.json" }, errors: [] };
   return session;
 }
-function clones(source = 'const heading = "Agents";'): HerdrClones {
-  const mod = (name: string) => ({ name: `glass-${name}`, clonedFrom: { name, version: '0.1.12' }, files: { 'main.js': source, 'mod.json': JSON.stringify({ cloned_from: { name, version: '0.1.12' } }) } });
-  return { agents: mod('agents'), spaces: mod('spaces'), pane: mod('pane'), tabs: mod('tabs'), 'workspace-chrome': mod('workspace-chrome') };
-}
-const patches: LookPatchSet = { version: 1, upstreamVersion: '0.1.12', mods: { agents: [{ id: 'heading', anchor: '"Agents"', replacement: '"AGENTS"' }], spaces: [], pane: [], tabs: [] } };
-const cleanup: string[] = [];
-afterEach(async () => { vi.restoreAllMocks(); for (const root of cleanup.splice(0)) await rm(root, { recursive: true, force: true }); });
+afterEach(() => vi.restoreAllMocks());
 
 const names = { agents: 'glass-agents', spaces: 'glass-spaces', pane: 'glass-pane', tabs: 'glass-tabs', spider: 'spider', chrome: 'spider-chrome' };
 const layoutFixture = () => ({ id: 'root', type: 'row', cloned_from: { name: 'main', version: '0.1.12' }, terminal_padding: [14, 12], divider: { width: 1 }, children: [
@@ -210,17 +218,9 @@ describe('glass layout', () => {
   });
 });
 
-describe('current clone patches', () => {
-  it('a moved upstream anchor fails without replacing the installed clone', async () => {
-    const scratch = resolve('.spider/scratch/h'); await mkdir(scratch, { recursive: true });
-    const root = await mkdtemp(join(scratch, 'look-')); cleanup.push(root);
-    const installed = join(root, 'main.js'); await writeFile(installed, 'previous usable clone');
-    const before = await readFile(installed);
-    await expect(applyLookPatches(clones('const heading = "Moved";'), patches)).rejects.toMatchObject({ code: 'patch-anchor-mismatch' });
-    expect(await readFile(installed)).toEqual(before);
-    const rows = projectAgentChildren([terminal('remote.invalid/t2', 't1', HERDR_KINDS.exec, 'job-one'), terminal('t3', null, HERDR_KINDS.remoteObserver, 'job-one'), terminal('t4', 't1', HERDR_KINDS.subagentViewer, 'run-one')], [feed()], 't1', contract, { now: 2000 });
-    expect(rows.map(row => row.key)).toEqual(['job-one', 'run-one']);
-  });
+it('projects both child kinds without replaying observers', () => {
+  const rows = projectAgentChildren([terminal('remote.invalid/t2', 't1', HERDR_KINDS.exec, 'job-one'), terminal('t3', null, HERDR_KINDS.remoteObserver, 'job-one'), terminal('t4', 't1', HERDR_KINDS.subagentViewer, 'run-one')], [feed()], 't1', contract, { now: 2000 });
+  expect(rows.map(row => row.key)).toEqual(['job-one', 'run-one']);
 });
 
 // Only the UI/Herdr boundary is substituted: the actual current clone source executes.
@@ -247,27 +247,18 @@ function elements(root: Element): Element[] {
   const data = uiData.get(root) ?? root;
   return [data, ...data.children.filter(x => typeof x === 'object' && x !== null).flatMap(x => elements(x as Element))];
 }
-async function currentClones(): Promise<HerdrClones> {
-  const root = process.env.SPIDER_HERDR_MOD_FIXTURE!;
-  const result = {} as HerdrClones;
-  for (const name of ['agents', 'spaces', 'pane', 'tabs', 'workspace-chrome'] as const) {
-    const source = await readFile(join(root, name, 'main.js'), 'utf8');
-    result[name] = { name: `glass-${name}`, clonedFrom: { name, version: '0.1.12' }, files: { 'main.js': source, 'mod.json': await readFile(join(root, name, 'mod.json'), 'utf8') } };
-  }
-  return result;
-}
 function loadView(source: string, supplied: Record<string, unknown>): any {
-  const ports = { ...sidebarApi, localSpaceCreateArgs, settings: () => ({ zoom: 1 }), FEED_REFRESH_MS, TAB_BAR_HEIGHT: tabBarHeight(), identityPill, assignSpaceIdentities, threadKeylines, projectAgentChildren, filterTopLevelAgents, loadAgentFeeds, selectAgentChildren, agentRenderInputs, agentChildRows, createFeedReader, machines: () => [], Scrollbar: { vertical: () => ui() }, exec: async () => { throw new Error('Unexpected reader process'); }, ...supplied };
+  const italicView = { html: (_id: string, value: string) => (ui().child as (value: string) => Element)(value.replace(/<\/?i>/g, '')) };
+  const ports = { ...localSpaces, ...childHelpers, ...nav, ...feedHelpers, ...groups, ...connections, ...consoleGroups, ...quickExit, ...paneState, ...moves, ...sound, italicName, SpiderItalicTextView: italicView, TextView: italicView, describeOpenFailure, createMoveDisplays, movePopupBounds, selectMoveRows, initMoveMenu() {}, renderMoveMenu: () => ui(), spiderPostToast() {}, spiderPlaySound() {}, hc: async () => ({ code: 0, stdout: '{"machines":[]}' }), nextCommand: async () => { throw new Error('fixture command stream closed'); }, window: () => ({}), globalThis: { window: { viewport_size: () => ({ width: 900, height: 600 }), sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} } } }, shared: () => null, setShared() {}, openOverlay() {}, closeOverlay() {}, run() {}, agents: () => [], panes: () => [], terminals: () => [], spaces: () => [], focused: () => null, setAgentOrder() {}, ScrollHandle: { new: () => ({ scroll_to_item() {} }) }, herdr: { checking: () => false, notify() {}, settings: () => ({ zoom: 1 }), ...supplied }, herdrApi: supplied, panePresentation: () => null, paneTargetFacts: () => null, resolvePaneHeaderFacts: (facts: any) => ({ name: facts.nativeTitle, status: facts.nativeStatus, cwd: facts.nativeCwd, machine: null }), initPaneHeaderProjection() {}, layout: () => ({}), initTabAutoHide() {}, renderTabAutoHide: (_view: unknown, row: unknown) => row, ...sidebarApi, localSpaceCreateArgs, settings: () => ({ zoom: 1 }), FEED_REFRESH_MS, TAB_BAR_HEIGHT: tabBarHeight(), identityPill, assignSpaceIdentities, threadKeylines, projectAgentChildren, filterTopLevelAgents, loadAgentFeeds, selectAgentChildren, agentRenderInputs, agentChildRows, createFeedReader, machines: () => [], Scrollbar: { vertical: () => ui() }, exec: async () => { throw new Error('Unexpected reader process'); }, ...supplied };
   const code = source.replace(/^(?:\/\* spider-look:[a-z0-9-]+ \*\/)*import .*;\s*$/gm, '').replace('export default class ', 'class ').replaceAll('export function ', 'function ');
   const name = /class (\w+) extends View/.exec(code)![1];
-  return new Function('ports', `const { ${Object.keys(ports).join(', ')} } = ports; ${code}; return ${name};`)(ports);
+  const Base = new Function('ports', `const { ${Object.keys(ports).join(', ')} } = ports; ${code}; return ${name};`)(ports);
+  return class extends Base { init(props: unknown, cx: any) { if (cx?.timer) cx.timer.after ??= (delay: number, fn: Function) => { const timer = setTimeout(() => fn(cx), delay); return { cancel: () => clearTimeout(timer) }; }; return super.init(props, cx); } };
 }
-it.each(['0.1.12', '0.1.13', '0.1.16', '0.1.18'])('renders idle and working moons in the same sidebar box on %s', async version => {
-  const stock = await readFile(resolve(`packages/herdr/src/__tests__/fixtures/herdr-${version}/mods/agents/main.js`), 'utf8');
-  const recipe = selectLookPatches(shippedPatches as LookPatchSet, version);
-  const patched = applyModPatches({ 'main.js': stock }, recipe.mods.agents);
+it('renders idle and working moons in the same finished sidebar box', async () => {
+  const patched = await readFinishedMods();
   const svgIcon = (src: string) => { const element = ui(); uiData.get(element)!.src = src; return element; };
-  const Agents = loadView(patched['main.js'], { View: class {}, div: ui, h_flex: ui, svg: svgIcon, terminals: () => [], props: () => ({}) });
+  const Agents = loadView(patched.agents, { View: class {}, div: ui, h_flex: ui, svg: svgIcon, terminals: () => [], props: () => ({}) });
   const view = new Agents(), theme = { dim: '#969697', working: '#d0d0d2', blocked: '#ff0', ansi1: '#f00' };
   const idle = uiData.get(view.status(theme, { status: 'idle' }, false))!;
   const working = uiData.get(view.status(theme, { status: 'working' }, false))!;
@@ -276,37 +267,24 @@ it.each(['0.1.12', '0.1.13', '0.1.16', '0.1.18'])('renders idle and working moon
   expect(working).toMatchObject({ family: idle.family, size: idle.size, mx: idle.mx, text_size: idle.text_size, line_height: idle.line_height });
   expect(working.frames).toBeDefined();
   expect(idle.frames).toBeUndefined();
-  expect(uiData.get(view.status(theme, { status: 'done' }, false))).toMatchObject({ src: 'mods/workspace-chrome/check.svg', size: 12, text_color: '#969697' });
+  expect(uiData.get(view.status(theme, { status: 'done' }, false))).toMatchObject({ src: 'mods/spider-chrome/check.svg', size: 12, text_color: '#969697' });
   expect(elements(view.status(theme, { status: 'blocked' }, false)).some(el => el.children.includes('Needs you'))).toBe(true);
   expect(elements(view.status(theme, { status: 'error' }, false)).some(el => el.children.includes('Error'))).toBe(true);
-  const idlePatch = recipe.mods.agents.find(p => p.id === 'moon-idle');
-  expect(idlePatch).toBeDefined();
-  const isolated = applyModPatches({ 'main.js': stock }, [idlePatch!]);
-  expect(applyModPatches(isolated, [idlePatch!])).toEqual(isolated);
-  const marker = `/* spider-look:moon-idle */${idlePatch!.replacement}`;
-  expect(isolated['main.js'].split(marker)).toHaveLength(2);
-  expect(isolated['main.js'].replace(marker, idlePatch!.anchor)).toBe(stock);
 });
 
-it.each(['0.1.12', '0.1.13', '0.1.16', '0.1.18'])('renders unreachable as an accessible idle moon on %s', async version => {
-  const stock = await readFile(resolve(`packages/herdr/src/__tests__/fixtures/herdr-${version}/mods/agents/main.js`), 'utf8');
-  const recipe = selectLookPatches(shippedPatches as LookPatchSet, version);
-  const patched = applyModPatches({ 'main.js': stock }, recipe.mods.agents);
-  const Agents = loadView(patched['main.js'], { View: class {}, div: ui, h_flex: ui, svg: ui, terminals: () => [], props: () => ({}) });
+it('renders unreachable as an accessible idle moon', async () => {
+  const patched = await readFinishedMods();
+  const Agents = loadView(patched.agents, { View: class {}, div: ui, h_flex: ui, svg: ui, terminals: () => [], props: () => ({}) });
   const view = new Agents(), theme = { dim: '#969697', working: '#d0d0d2' };
   const idle = uiData.get(view.status(theme, { status: 'idle' }, false))!;
   const unreachable = uiData.get(view.status(theme, { status: 'unreachable' }, false))!;
   expect(unreachable).toMatchObject({ children: ['\uE3E3'], family: idle.family, size: idle.size, mx: idle.mx, text_size: idle.text_size, line_height: idle.line_height, text_color: idle.text_color, tooltip: 'Unreachable', accessibility_label: 'Unreachable' });
   expect(unreachable.frames).toBeUndefined();
-  const patch = recipe.mods.agents.find(p => p.id === (version === '0.1.12' ? 'deferred-chips' : 'a-agents-unreachable-icon'))!;
-  const isolated = applyModPatches({ 'main.js': patch.anchor }, [patch]);
-  expect(applyModPatches(isolated, [patch])).toEqual(isolated);
-  expect(isolated['main.js'].replace(`/* spider-look:${patch.id} */${patch.replacement}`, patch.anchor)).toBe(patch.anchor);
 });
 
 it('keeps idle pane and tab headers blank while working headers animate', async () => {
-  const recipe = selectLookPatches(shippedPatches as LookPatchSet, '0.1.12');
-  const source = async (name: 'pane' | 'tabs') => applyModPatches({ 'main.js': await readFile(resolve(`packages/herdr/src/__tests__/fixtures/herdr-0.1.12/mods/${name}/main.js`), 'utf8') }, recipe.mods[name])['main.js'];
+  const finished = await readFinishedMods();
+  const source = (name: 'pane' | 'tabs') => finished[name];
   let status = 'idle';
   const pane = { pane: 'p1', terminal: 't1', title: 'Shell', cwd: '/fixture', status };
   const Pane = loadView(await source('pane'), { middlePath, View: class {}, div: ui, h_flex: ui, svg: ui, image: ui, panes: () => [{ ...pane, status }], props: () => ({ pane: 'p1' }), run: () => {}, theme: () => ({ dim: '#969697', working: '#d0d0d2' }), home: () => '/home', terminals: () => [] });
@@ -345,10 +323,8 @@ it('keeps waiting children live in the panel and Agents list without changing th
   expect(rejected).not.toHaveBeenCalled();
 });
 
-it.each(['0.1.12', '0.1.13', '0.1.16', '0.1.18'])('renders a static Waiting badge on %s', async version => {
-  const stock = await readFile(resolve(`packages/herdr/src/__tests__/fixtures/herdr-${version}/mods/agents/main.js`), 'utf8');
-  const recipe = selectLookPatches(shippedPatches as LookPatchSet, version);
-  const source = applyModPatches({ 'main.js': stock }, recipe.mods.agents)['main.js'];
+it('renders a static Waiting badge', async () => {
+  const source = (await readFinishedMods()).agents;
   const Agents = loadView(source, { View: class {}, div: ui, h_flex: ui, svg: ui, terminals: () => [], props: () => ({}) });
   const mark = new Agents().status({ dim: '#969697' }, { status: 'waiting' }, false);
   expect(elements(mark).some(el => el.children.includes('Waiting'))).toBe(true);
@@ -365,17 +341,16 @@ it('keeps owner actions and running rows live for twenty seconds, then disconnec
   expect(expired.find(row => row.key === 'run-one')).toMatchObject({ status: 'disconnected', action: { kind: 'peek' } });
   expect(expired.find(row => row.key === 'job-one')?.status).toBe('disconnected');
 });
-const fixturePresent = Boolean(process.env.SPIDER_HERDR_MOD_FIXTURE);
-describe.skipIf(!fixturePresent)('current built-ins (requires SPIDER_HERDR_MOD_FIXTURE; no app window)', () => {
+describe('finished mods (no app window)', () => {
   it.each([268, 76])('opens the clicked session menu at sidebar width %i', async width => {
-    const patched = await applyLookPatches(await currentClones(), shippedPatches as LookPatchSet);
+    const patched = await readFinishedMods();
     const opened: unknown[] = [], calls: unknown[] = [], config = { modId: 'spider-sidebar', labelContract: contract, feedRoot: '/fixture' };
     const ports = { View: class {}, div: ui, h_flex: ui, v_flex: ui, image: ui, svg: ui, projectAgentChildren, filterTopLevelAgents,
       agents: () => [{ address: 'remote.invalid/t5', pane: 'remote.invalid/p5', status: 'working', seq: 1 }, { address: 't6', pane: null, status: 'working', seq: 2 }],
-      terminals: () => [], panes: () => [], focused: () => null, spaces: () => [], theme: () => ({}), shared: () => null, setShared: () => {}, setAgentOrder: () => {},
+      terminals: () => [{ address: 'remote.invalid/t5', state: 'live', labels: {} }], panes: () => [], focused: () => null, spaces: () => [], theme: () => ({}), shared: () => null, setShared: () => {}, setAgentOrder: () => {},
       openOverlay: (spec: unknown) => opened.push(spec), closeOverlay: () => {}, props: () => config, window: () => ({}), layout: () => ({ id: 'sidebar', size: { px: width } }),
       run: (name: string, args: unknown) => calls.push([name, args]), localStorage: { removeItem: () => {}, getItem: () => null, setItem: () => {} } };
-    const Agents = loadView(patched.agents.files['main.js'], ports), view = new Agents();
+    const Agents = loadView(patched.agents, ports), view = new Agents();
     view.folded = new Set(); view.changed = {}; view.pendingPins = []; view.migratingPins = new Set(); view.spiderFeeds = []; view.listed = new Map();
     const rows = elements(view.render({})), row = rows.find(el => el.id === 'ag-remote.invalid/t5')!, parked = rows.find(el => el.id === 'ag-t6')!;
     if (width < 160) {
@@ -396,9 +371,9 @@ describe.skipIf(!fixturePresent)('current built-ins (requires SPIDER_HERDR_MOD_F
   });
 
   it('opens the subagent menu with the owning mod identity', async () => {
-    const patched = await applyLookPatches(await currentClones(), shippedPatches as LookPatchSet);
+    const patched = await readFinishedMods();
     const opened: unknown[] = [], config = { modId: 'spider-sidebar', labelContract: contract };
-    const Agents = loadView(patched.agents.files['main.js'], { View: class {}, div: ui, h_flex: ui, v_flex: ui, svg: ui, image: ui,
+    const Agents = loadView(patched.agents, { View: class {}, div: ui, h_flex: ui, v_flex: ui, svg: ui, image: ui,
       props: () => config, terminals: () => [], openOverlay: (spec: unknown) => opened.push(spec) });
     const view = new Agents(); view.listed = new Map();
     const item = { kind: 'subagent', key: 'run-one', address: 'viewer', originalAddress: 'viewer', action: null, retained: false, status: 'working', spider: true };
@@ -411,12 +386,12 @@ describe.skipIf(!fixturePresent)('current built-ins (requires SPIDER_HERDR_MOD_F
   });
 
   it('one patched agents tree merges both child kinds and suppresses top-level replay', async () => {
-    const patched = await applyLookPatches(await currentClones(), shippedPatches as LookPatchSet);
+    const patched = await readFinishedMods();
     const all = [terminal('remote.invalid/t2', 't1', HERDR_KINDS.exec, 'job-one'), terminal('t3', 't1', HERDR_KINDS.remoteObserver, 'job-one'), terminal('t4', 't1', HERDR_KINDS.subagentViewer, 'run-one')];
     let order: string[] = [];
     const ports = { View: class {}, div: ui, h_flex: ui, v_flex: ui, image: ui, svg: ui, projectAgentChildren, filterTopLevelAgents,
       agents: () => [{ address: 't1', status: 'working', seq: 1, focused: false }, { address: 't3', status: 'working', seq: 2 }, { address: 't4', status: 'working', seq: 3 }], terminals: () => all, panes: () => [], focused: () => null, spaces: () => [], theme: () => ({}), shared: () => null, setShared: () => {}, setAgentOrder: (ids: string[]) => { order = ids; }, openOverlay: () => {}, closeOverlay: () => {}, props: () => ({ labelContract: contract, labelFont: 'Fixture Label Face' }), window: () => ({}), layout: () => ({ id: 'sidebar', size: { px: 268 } }), run: () => {}, localStorage: { removeItem: () => {}, getItem: () => null, setItem: () => {} } };
-    const Agents = loadView(patched.agents.files['main.js'], ports); const view = new Agents();
+    const Agents = loadView(patched.agents, ports); const view = new Agents();
     view.folded = new Set(); view.changed = {}; view.pendingPins = []; view.migratingPins = new Set();
     view.spiderFeeds = [{ ...feed([{ ...run(), viewer: null, startedAt: Date.now() - 1000 }]), updatedAt: Date.now() }]; view.listed = new Map();
     expect(view.tree(all, 't1').map((r: { t: { key: string } }) => r.t.key)).toEqual(['job-one', 'run-one']);
@@ -426,9 +401,9 @@ describe.skipIf(!fixturePresent)('current built-ins (requires SPIDER_HERDR_MOD_F
     expect(elements(error).some(el => el.children.includes('Error'))).toBe(true);
   });
   it('a native child row click peeks its terminal without IPC', async () => {
-    const patched = await applyLookPatches(await currentClones(), shippedPatches as LookPatchSet);
+    const patched = await readFinishedMods();
     const all = [terminal('t5', 't1')], calls: unknown[] = [], tasks: Promise<unknown>[] = [];
-    const Agents = loadView(patched.agents.files['main.js'], { View: class {}, div: ui, h_flex: ui, v_flex: ui, svg: ui, image: ui,
+    const Agents = loadView(patched.agents, { View: class {}, div: ui, h_flex: ui, v_flex: ui, svg: ui, image: ui,
       props: () => ({ labelContract: contract }), terminals: () => all, run: (name: string, args: unknown) => calls.push([name, args]),
       exec: () => { throw new Error('Native children must not invoke IPC'); } });
     const view = new Agents(); view.folded = new Set(); view.listed = new Map();
@@ -438,7 +413,7 @@ describe.skipIf(!fixturePresent)('current built-ins (requires SPIDER_HERDR_MOD_F
     expect(calls).toEqual([['terminal.peek', { terminal: 't5' }]]);
   });
   it('mounts public feeds and routes saved rows through canonical session IPC', async () => {
-    const patched = await applyLookPatches(await currentClones(), shippedPatches as LookPatchSet);
+    const patched = await readFinishedMods();
     const calls: unknown[] = [], tasks: Promise<unknown>[] = [];
     const config = { labelContract: contract, feedRoot: '/fixture', nodePath: '/fixture/node', cliPath: '/fixture/cli.mjs' };
     const done = { ...run(), status: 'done' as const, finishedAt: Date.now() - 500 };
@@ -449,7 +424,7 @@ describe.skipIf(!fixturePresent)('current built-ins (requires SPIDER_HERDR_MOD_F
       props: () => config, localStorage: { removeItem: () => {}, getItem: () => null, setItem: () => {} }, run: (name: string, args: unknown) => calls.push([name, args]), terminals: () => [],
     };
     const cx = { notify: () => {}, timer: { every: () => {} }, spawn: (fn: (cx: unknown) => Promise<unknown>) => { tasks.push(fn(cx)); } };
-    const Agents = loadView(patched.agents.files['main.js'], ports), view = new Agents();
+    const Agents = loadView(patched.agents, ports), view = new Agents();
     view.init({}, cx); await Promise.all(tasks);
     expect(view.spiderFeeds?.map((f: SessionFeed) => f.sessionId)).toEqual(['session-one']);
     expect(calls.some(c => JSON.stringify(c).includes('jobs.json'))).toBe(false);
@@ -464,11 +439,11 @@ describe.skipIf(!fixturePresent)('current built-ins (requires SPIDER_HERDR_MOD_F
     expect(calls.some(c => Array.isArray(c) && c[0] === 'terminal.peek')).toBe(false);
   });
   it('feed watch bursts request at most one snapshot every five seconds and retain the latest update', async () => {
-    const patched = await applyLookPatches(await currentClones(), shippedPatches as LookPatchSet);
+    const patched = await readFinishedMods();
     let now = 10000, revision = 1;
     vi.spyOn(Date, 'now').mockImplementation(() => now);
     const listings: number[] = [], reads: number[] = [], watches: (() => void)[] = [], timers: { ms: number; tick: (cx: any) => void }[] = [];
-    const Agents = loadView(patched.agents.files['main.js'], { View: class {}, props: () => ({ labelContract: contract, feedRoot: '/fixture', nodePath: '/fixture/node' }),
+    const Agents = loadView(patched.agents, { View: class {}, props: () => ({ labelContract: contract, feedRoot: '/fixture', nodePath: '/fixture/node' }),
       createFeedReader: () => ({ read: async () => { listings.push(now); reads.push(revision); return { feeds: [{ ...feed(), revision }], errors: [] }; } }),
       watchFolder: () => new Promise<void>(resolve => watches.push(resolve)), localStorage: { removeItem: () => {}, getItem: () => null, setItem: () => {} } });
     const cx: any = { notify: () => {}, spawn: (fn: (cx: any) => Promise<unknown>) => fn(cx), timer: { every: (ms: number, tick: (cx: any) => void) => timers.push({ ms, tick }) } };
@@ -483,13 +458,13 @@ describe.skipIf(!fixturePresent)('current built-ins (requires SPIDER_HERDR_MOD_F
     expect(listings).toEqual([10000, 15000]); expect(reads).toEqual([1, revision]);
     expect(view.spiderFeeds[0].revision).toBe(revision);
     now += 5000; reloadTick(); await settle(); expect(listings).toEqual([10000, 15000, 20000]);
-    expect(timers.map(t => t.ms).sort((a, b) => a - b)).toEqual([5000, 30000]);
+    expect(timers.map(t => t.ms).sort((a, b) => a - b)).toEqual([1000, 15000, 30000]);
   });
   it('a failed feed watch still refreshes heartbeat snapshots every five seconds', async () => {
-    const patched = await applyLookPatches(await currentClones(), shippedPatches as LookPatchSet);
+    const patched = await readFinishedMods();
     let now = 10000; vi.spyOn(Date, 'now').mockImplementation(() => now);
     const listings: number[] = [], timers: { ms: number; tick: (cx: any) => void }[] = [];
-    const Agents = loadView(patched.agents.files['main.js'], { View: class {}, props: () => ({ labelContract: contract, feedRoot: '/fixture', nodePath: '/fixture/node' }),
+    const Agents = loadView(patched.agents, { View: class {}, props: () => ({ labelContract: contract, feedRoot: '/fixture', nodePath: '/fixture/node' }),
       createFeedReader: () => ({ read: async () => { listings.push(now); return { feeds: [feed()], errors: [] }; } }),
       watchFolder: async () => { throw new Error('watch unavailable'); }, localStorage: { removeItem: () => {}, getItem: () => null, setItem: () => {} } });
     const cx: any = { notify: () => {}, spawn: (fn: (cx: any) => Promise<unknown>) => fn(cx), timer: { every: (ms: number, tick: (cx: any) => void) => timers.push({ ms, tick }) } };
@@ -502,12 +477,12 @@ describe.skipIf(!fixturePresent)('current built-ins (requires SPIDER_HERDR_MOD_F
     }
   });
   it('refreshes heartbeat-only snapshots every five seconds so a busy owner never flashes disconnected', async () => {
-    const patched = await applyLookPatches(await currentClones(), shippedPatches as LookPatchSet);
+    const patched = await readFinishedMods();
     let now = 10000, heartbeat = now, requests = 0, starts = 0;
     vi.spyOn(Date, 'now').mockImplementation(() => now);
     const content = { ...feed(), updatedAt: now };
     const timers: { ms: number; tick: (cx: any) => void; cancelled: boolean }[] = [];
-    const Agents = loadView(patched.agents.files['main.js'], { View: class {},
+    const Agents = loadView(patched.agents, { View: class {},
       props: () => ({ labelContract: contract, feedRoot: '/fixture', nodePath: '/fixture/node', cliPath: '/fixture/cli.mjs' }),
       exec: async () => { starts++; return { code: 0, stdout: JSON.stringify({ version: 1, port: 34567, token: '0'.repeat(64), pid: 1 }) }; },
       fetch: async (url: string) => ({ ok: true, json: async () => url.endsWith('/close') ? { ok: true } : {
@@ -538,9 +513,9 @@ describe.skipIf(!fixturePresent)('current built-ins (requires SPIDER_HERDR_MOD_F
     expect(content.updatedAt).toBe(10000);
   });
   it('releases the sidebar refresh when its reader stops responding', async () => {
-    const patched = await applyLookPatches(await currentClones(), shippedPatches as LookPatchSet);
+    const patched = await readFinishedMods();
     vi.useFakeTimers();
-    const Agents = loadView(patched.agents.files['main.js'], { View: class {},
+    const Agents = loadView(patched.agents, { View: class {},
       props: () => ({ feedRoot: '/fixture', nodePath: '/fixture/node', cliPath: '/fixture/cli.mjs' }),
       exec: async () => ({ code: 0, stdout: JSON.stringify({ version: 1, port: 34567, token: 'a'.repeat(64), pid: 1 }) }),
       fetch: async (url: string) => url.endsWith('/close') ? { ok: true, json: async () => ({}) } : new Promise(() => {}),
@@ -552,16 +527,16 @@ describe.skipIf(!fixturePresent)('current built-ins (requires SPIDER_HERDR_MOD_F
     const view = new Agents();
     try {
       view.init({}, cx);
-      await vi.advanceTimersByTimeAsync(15000);
+      await vi.advanceTimersByTimeAsync(5000);
       expect(view.spiderLoading).toBe(false);
       expect(view.spiderFeedError).toBe('Session feeds unavailable; run doctor');
     } finally { await view.close(); vi.useRealTimers(); }
   });
 
   it('reuses one reader across sidebar reloads and closes it with the view', async () => {
-    const patched = await applyLookPatches(await currentClones(), shippedPatches as LookPatchSet);
+    const patched = await readFinishedMods();
     let now = 10000, starts = 0, requests = 0, closes = 0; vi.spyOn(Date, 'now').mockImplementation(() => now);
-    const Agents = loadView(patched.agents.files['main.js'], { View: class {},
+    const Agents = loadView(patched.agents, { View: class {},
       props: () => ({ feedRoot: '/fixture', nodePath: '/fixture/node', cliPath: '/fixture/cli.mjs' }),
       exec: async () => { starts++; return { code: 0, stdout: JSON.stringify({ version: 1, port: 34567, token: '0'.repeat(64), pid: 1 }) }; },
       fetch: async (url: string) => { if (url.endsWith('/close')) closes++; else requests++; return { ok: true, json: async () => ({ version: 1, entries: [], changes: [], errors: [] }) }; },
@@ -573,27 +548,27 @@ describe.skipIf(!fixturePresent)('current built-ins (requires SPIDER_HERDR_MOD_F
     expect(starts).toBe(1); expect(requests).toBe(6); expect(closes).toBe(1);
   });
   it('rejects malformed or wrong-operation view replies even when the CLI exits zero', async () => {
-    const patched = await applyLookPatches(await currentClones(), shippedPatches as LookPatchSet);
+    const patched = await readFinishedMods();
     const descriptor = { version: 1, sessionId: owner.sessionId, generation: owner.generation, address: '/fixture/ipc.sock', capabilityFile: '/fixture/capability.json' };
     for (const reply of [{}, { ok: true, op: 'openRun', viewer: 't4' }, { ok: false, code: 'not-found', message: 'No owned job' }]) {
-      const Agents = loadView(patched.agents.files['main.js'], { View: class {}, props: () => ({ nodePath: '/fixture/node', cliPath: '/fixture/cli.mjs' }), panelIpcArgv, parseSessionIpcReply, exec: async () => ({ code: 0, stdout: JSON.stringify(reply), stderr: '' }) });
+      const Agents = loadView(patched.agents, { View: class {}, props: () => ({ nodePath: '/fixture/node', cliPath: '/fixture/cli.mjs' }), panelIpcArgv, parseSessionIpcReply, exec: async () => ({ code: 0, stdout: JSON.stringify(reply), stderr: '' }) });
       const view = new Agents();
       await view.openChild({ action: { kind: 'ipc', descriptor, request: { op: 'openJob', jobId: 'job-one', generation: owner.generation } } });
       expect(view.spiderFeedError).toBe('ok' in reply && reply.ok === false ? 'No owned job' : 'Child view unavailable; run doctor');
     }
   });
   it('renders deferred states with labels instead of invisible status dots', async () => {
-    const patched = await applyLookPatches(await currentClones(), shippedPatches as LookPatchSet);
-    const Agents = loadView(patched.agents.files['main.js'], { View: class {}, div: ui, h_flex: ui, v_flex: ui, svg: ui, image: ui, terminals: () => [], props: () => ({ labelContract: contract }) });
+    const patched = await readFinishedMods();
+    const Agents = loadView(patched.agents, { View: class {}, div: ui, h_flex: ui, v_flex: ui, svg: ui, image: ui, terminals: () => [], props: () => ({ labelContract: contract }) });
     const view = new Agents();
     for (const [status, text] of [['queued', 'Queued'], ['paused', 'Paused'], ['disconnected', 'Disconnected'], ['cancelled', 'Cancelled'], ['unknown', 'Unknown']]) {
       expect(elements(view.status({}, { status }, false)).some(el => el.children.includes(text))).toBe(true);
     }
   });
   it('the native sort menu still offers grouping by space', async () => {
-    const patched = await applyLookPatches(await currentClones(), shippedPatches as LookPatchSet);
+    const patched = await readFinishedMods();
     const stored = new Map<string, unknown>(), closed: unknown[] = [];
-    const Agents = loadView(patched.agents.files['main.js'], { View: class {}, div: ui, h_flex: ui, v_flex: ui, svg: ui, image: ui,
+    const Agents = loadView(patched.agents, { View: class {}, div: ui, h_flex: ui, v_flex: ui, svg: ui, image: ui,
       theme: () => ({}), props: () => ({ modId: 'glass-agents-a', sortMenu: true, overlay: 'sort-overlay' }),
       shared: (key: string) => stored.get(key), setShared: (key: string, value: unknown) => stored.set(key, value),
       closeOverlay: (id: unknown) => closed.push(id) });
@@ -605,7 +580,7 @@ describe.skipIf(!fixturePresent)('current built-ins (requires SPIDER_HERDR_MOD_F
     expect(closed).toEqual(['sort-overlay']);
   });
   it.each([268, 76])('all main sessions remain visible with old stored filters at width %s', async width => {
-    const patched = await applyLookPatches(await currentClones(), shippedPatches as LookPatchSet);
+    const patched = await readFinishedMods();
     const old = { machine: 'remote.invalid', agent: 'run:run-one' };
     const stored = new Map<string, unknown>([['spider.agents.filters/glass-agents', old]]), overlays: any[] = [];
     const job = terminal('remote.invalid/t2', 't1', HERDR_KINDS.exec, 'job-one');
@@ -613,7 +588,7 @@ describe.skipIf(!fixturePresent)('current built-ins (requires SPIDER_HERDR_MOD_F
     const all = [job];
     const mains = [{ address: 't1', status: 'working', seq: 1 }, { address: 't9', status: 'idle', seq: 2 }];
     const p = { modId: 'glass-agents', labelContract: contract };
-    const Agents = loadView(patched.agents.files['main.js'], { View: class {}, div: ui, h_flex: ui, v_flex: ui, image: ui, svg: ui,
+    const Agents = loadView(patched.agents, { View: class {}, div: ui, h_flex: ui, v_flex: ui, image: ui, svg: ui,
       agents: () => mains, terminals: () => all, panes: () => [], focused: () => null, spaces: () => [], theme: () => ({}),
       shared: (key: string) => stored.get(key), setShared: (key: string, value: unknown) => stored.set(key, value), setAgentOrder: () => {},
       openOverlay: (o: unknown) => overlays.push(o), props: () => p, layout: () => ({ id: 'sidebar', size: { px: width } }), run: () => {},
@@ -639,10 +614,10 @@ describe.skipIf(!fixturePresent)('current built-ins (requires SPIDER_HERDR_MOD_F
     }
   });
   it('loads the first feed without reading or rewriting old filter state', async () => {
-    const patched = await applyLookPatches(await currentClones(), shippedPatches as LookPatchSet);
+    const patched = await readFinishedMods();
     const stored = new Map<string, unknown>([['spider.agents.filters/glass-agents', { machine: null, agent: 'run:run-one' }]]);
     let release!: () => void; const reads: string[] = [], writes: string[] = [];
-    const Agents = loadView(patched.agents.files['main.js'], { View: class {}, parseFeed,
+    const Agents = loadView(patched.agents, { View: class {}, parseFeed,
       props: () => ({ modId: 'glass-agents', labelContract: contract, feedRoot: '/fixture', nodePath: '/fixture/node' }),
       createFeedReader: () => ({ read: () => new Promise(resolve => { release = () => resolve({ feeds: [feed()], errors: [] }); }) }),
       shared: (key: string) => { reads.push(key); return stored.get(key); }, setShared: (key: string, value: unknown) => { writes.push(key); stored.set(key, value); } });
@@ -650,45 +625,45 @@ describe.skipIf(!fixturePresent)('current built-ins (requires SPIDER_HERDR_MOD_F
     const loading = view.reloadSpiderFeeds(); for (let i = 0; i < 10; i++) await Promise.resolve();
     release(); await loading;
     expect(view.spiderFeeds.map((item: SessionFeed) => item.sessionId)).toEqual(['session-one']);
-    expect(reads).toEqual([]); expect(writes).toEqual([]);
+    expect(reads).toEqual(['spider.notifications.sounded', 'spider.notifications.toasted']); expect(writes).toEqual(['spider.notifications.sounded', 'spider.notifications.toasted']);
     expect(stored.get('spider.agents.filters/glass-agents')).toEqual({ machine: null, agent: 'run:run-one' });
   });
   it('the sort popup remains usable when there are no agents', async () => {
-    const patched = await applyLookPatches(await currentClones(), shippedPatches as LookPatchSet);
-    const Agents = loadView(patched.agents.files['main.js'], { View: class {}, div: ui, h_flex: ui, v_flex: ui, svg: ui,
+    const patched = await readFinishedMods();
+    const Agents = loadView(patched.agents, { View: class {}, div: ui, h_flex: ui, v_flex: ui, svg: ui,
       theme: () => ({}), props: () => ({ modId: 'glass-agents', sortMenu: true }), shared: () => null, setShared: () => {} });
     const menu = elements(new Agents().render({}));
     expect(menu.some(el => el.children.includes('Priority'))).toBe(true);
     expect(menu.some(el => el.children.includes('Grouped by space'))).toBe(true);
   });
   it('console rows start collapsed and their caret expands jobs without opening a terminal', async () => {
-    const patched = await applyLookPatches(await currentClones(), shippedPatches as LookPatchSet);
+    const patched = await readFinishedMods();
     const p = { modId: 'glass-agents', labelContract: { ...contract, labels: { ...contract.labels, machine: 'spider.machine' }, kinds: { ...contract.kinds, remoteConsole: 'remote-console' } } };
     const job = terminal('remote.invalid/t2', 't1', HERDR_KINDS.exec, 'job-one'); job.labels = { ...job.labels, 'spider.machine': 'remote.invalid' };
     const console = terminal('remote.invalid/t3', null, 'remote-console'); console.labels = { ...console.labels, 'spider.machine': 'remote.invalid' };
     const opened: string[] = [];
-    const Agents = loadView(patched.agents.files['main.js'], { View: class {}, div: ui, h_flex: ui, v_flex: ui, svg: ui, image: ui,
+    const Agents = loadView(patched.agents, { View: class {}, div: ui, h_flex: ui, v_flex: ui, svg: ui, image: ui,
       props: () => p, shared: () => null, setShared: () => {}, terminals: () => [job, console], run: (name: string) => opened.push(name) });
-    const view = new Agents(); view.folded = new Set(); view.spiderFeeds = [feed([])]; view.listed = new Map(); view.expandedConsoles = new Set();
+    const view = new Agents(); view.folded = new Set(); view.spiderFeeds = [feed([])]; view.listed = new Map(); view.expandedConsoles = new Set(); view.expandedConsoleGroups = new Set([`console-group:${JSON.stringify(['t1', null])}`]);
     const rows = view.tree([job, console], 't1');
-    expect(rows.map((r: any) => r.t.key)).toEqual(['console:remote.invalid/t3']);
-    const rendered = elements(view.subRow({}, rows[0], null, false));
+    expect(rows.filter((r: any) => r.t).map((r: any) => r.t.key)).toEqual(['console:remote.invalid/t3']);
+    const rendered = elements(view.subRow({}, rows.find((r: any) => r.t), null, false));
     const caret = rendered.find(el => el.id === 'console-fold-console:remote.invalid/t3')!;
     let stopped = false; (caret.click as Function)(null, { stop_propagation: () => { stopped = true; }, notify: () => {} });
     expect(stopped).toBe(true); expect(opened).toEqual([]);
-    expect(view.tree([job, console], 't1').map((r: any) => r.t.key)).toEqual(['console:remote.invalid/t3', 'job-one']);
+    expect(view.tree([job, console], 't1').filter((r: any) => r.t).map((r: any) => r.t.key)).toEqual(['console:remote.invalid/t3', 'job-one']);
   });
-  it('pane focus is a fill and paths use the bundled monospace fallback', async () => {
-    const patched = await applyLookPatches(await currentClones(), shippedPatches as LookPatchSet);
-    const Pane = loadView(patched.pane.files['main.js'], { middlePath, View: class {}, div: ui, h_flex: ui, svg: ui, image: ui, panes: () => [{ pane: 'p1', terminal: 't1', focused: true, status: 'blocked', cwd: '/fixture/path' }], props: () => ({ pane: 'p1' }), run: () => {}, theme: () => ({ ansi1: '#ff5555' }), home: () => '/fixture/home', terminals: () => [{ address: 't1', status: { state: 'error' } }] });
+  it('pane header stays transparent on focus and paths use the bundled monospace fallback', async () => {
+    const patched = await readFinishedMods();
+    const Pane = loadView(patched.pane, { middlePath, View: class {}, div: ui, h_flex: ui, svg: ui, image: ui, panes: () => [{ pane: 'p1', terminal: 't1', focused: true, status: 'blocked', cwd: '/fixture/path' }], props: () => ({ pane: 'p1' }), run: () => {}, theme: () => ({ ansi1: '#ff5555' }), home: () => '/fixture/home', terminals: () => [{ address: 't1', status: { state: 'error' } }] });
     const view = new Pane(); view.init(); const root = view.render({});
-    expect(uiData.get(root)!.background).toBe('#ffffff14');
+    expect(uiData.get(root)!.background).toBe('#00000000');
     expect(elements(root).some(el => el.family === 'CaskaydiaCove Nerd Font')).toBe(true);
     expect(elements(root).some(el => el.children.includes('Error'))).toBe(true);
   });
   it('keeps New space in the list and leaves the Spaces header out', async () => {
-    const patched = await applyLookPatches(await currentClones(), shippedPatches as LookPatchSet);
-    const Spaces = loadView(patched.spaces.files['main.js'], { View: class {}, div: ui, h_flex: ui, v_flex: ui, svg: ui, image: ui,
+    const patched = await readFinishedMods();
+    const Spaces = loadView(patched.spaces, { View: class {}, div: ui, h_flex: ui, v_flex: ui, svg: ui, image: ui,
       machines: () => [], spaces: () => [], panes: () => [], focused: () => null, theme: () => ({}), shared: () => null, setShared: () => {},
       run: () => {}, props: () => ({}), window: () => ({}), layout: () => ({ id: 'sidebar', size: { px: 268 } }), openOverlay: () => {}, closeOverlay: () => {},
       localStorage: { removeItem: () => {}, getItem: () => null, setItem: () => {} } });
@@ -700,25 +675,6 @@ describe.skipIf(!fixturePresent)('current built-ins (requires SPIDER_HERDR_MOD_F
     expect(rendered.some(el => el.id === 'space-new')).toBe(true);
   });
 
-});
-
-describe('patch ownership and lifecycle', () => {
-  it('rejects duplicate anchors', async () => {
-    await expect(applyLookPatches(clones('"Agents"; "Agents";'), patches)).rejects.toMatchObject({ code: 'patch-anchor-mismatch' });
-  });
-  it('reruns already-patched markers without changing bytes', async () => {
-    const first = await applyLookPatches(clones(), patches);
-    expect(await applyLookPatches(first, patches)).toEqual(first);
-  });
-  it('rejects a modified user clone even when the marker survived', async () => {
-    const first = await applyLookPatches(clones(), patches);
-    first.agents.files = { ...first.agents.files, 'main.js': first.agents.files['main.js'] + '\n// user edit' };
-    await expect(applyLookPatches(first, patches)).rejects.toMatchObject({ code: 'clone-modified' });
-  });
-  it('requires an explicit rebase after an app update', async () => {
-    const next = clones(); next.agents.clonedFrom.version = '0.1.13';
-    await expect(applyLookPatches(next, patches)).rejects.toMatchObject({ code: 'upstream-version-mismatch' });
-  });
 });
 
 describe('public agents feeds', () => {

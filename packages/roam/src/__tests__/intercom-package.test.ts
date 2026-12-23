@@ -17,6 +17,20 @@ beforeAll(() => {
 }, 5000);
 afterAll(() => { if (root) rmSync(root, { recursive: true, force: true }); }, 5000);
 const strict = () => (assertRoamBundle as (root: string, options: { requireHelper: boolean }) => void)(root, { requireHelper: true });
+it("keeps host workspace dependency versions linked in the lockfile", () => {
+  const host = JSON.parse(readFileSync("packages/host/package.json", "utf8"));
+  const lock = JSON.parse(readFileSync("package-lock.json", "utf8"));
+  expect(host.dependencies["@spider/intercom"]).toBe("0.0.0");
+  expect(lock.packages["node_modules/@spider/intercom"]).toEqual({ resolved: "packages/intercom", link: true });
+  for (const [name, version] of Object.entries(host.dependencies as Record<string, string>)) {
+    if (!name.startsWith("@spider/")) continue;
+    const dir = lock.packages[`node_modules/${name}`]?.resolved as string;
+    const pkg = JSON.parse(readFileSync(join(dir, "package.json"), "utf8"));
+    expect({ name: pkg.name, version: pkg.version }).toEqual({ name, version });
+    expect(lock.packages[dir].version).toBe(version);
+    expect(lock.packages["packages/host"].dependencies[name]).toBe(version);
+  }
+});
 it("the actual helper and dispatcher are present, separate, and free of private heavyweight paths", () => {
   expect(strict).not.toThrow();
   expect(original).not.toMatch(/better-sqlite3|sqlite-vec|node:sqlite|@earendil-works\/pi-|transcript|terminal/i);

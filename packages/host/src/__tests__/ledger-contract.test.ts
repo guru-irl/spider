@@ -32,7 +32,7 @@ function fixture() {
   db.exec("INSERT INTO sessions(id,parent_session_id,started_at,origin_machine) VALUES ('parent',NULL,1,'local')");
   installLedgerSchema(db);
   installLedgerReviewSchema(db);
-  const owner = { project: "example", sessionId: "parent", home: "native" } as const;
+  const owner = { project: "example", sessionId: "parent" } as const;
   const reviewer = vi.spyOn(settings, "memoryReviewerSettings");
   onTestFinished(() => { reviewer.mockRestore(); });
   reviewer.mockReturnValue({ enabled: true, modelRef: "fixture/reviewer", thinking: "off", timeoutMs: 45000 });
@@ -130,7 +130,7 @@ it("checks the current grant for reads, transitions and replay without trusting 
   scope.reader = { kind: "human", readerId: "reader", project: "example", sessionId: "parent", indexRevision: 1 };
   expect((await execute(list, "read")).details.rows).toHaveLength(1);
   expect((await execute(change, "write")).isError).toBe(true);
-  scope.reader = { kind: "parent", owner: { project: "example", sessionId: "parent", home: "native" }, indexRevision: 1 };
+  scope.reader = { kind: "parent", owner: { project: "example", sessionId: "parent" }, indexRevision: 1 };
   scope.writable = false;
   expect((await execute(list, "read")).details.rows).toHaveLength(1);
   expect((await execute(change, "write")).isError).toBe(true);

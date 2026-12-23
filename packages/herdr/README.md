@@ -39,7 +39,7 @@ This package does not own:
 | `src/shortcuts/` | `registerHerdrShortcuts` and the key collision check. |
 | `src/look/` | Patch application, layout edits, font installation, and the contrast check. |
 | `src/setup/` | `runHerdrCli`, the transactional installer, backups, rollback, and the doctor. |
-| `assets/mods/spider/` | The spider panel mod. It is plain JavaScript and uses no Node APIs. |
+| `assets/mods/spider-panel/` | The spider panel mod. It is plain JavaScript and uses no Node APIs. |
 | `assets/shared/feed.js` | The feed parser shared by the mods. Setup copies it into each mod that uses it. |
 | `assets/agents/connections.js` | Native machine state classification shared by the machine UI and roaming hub through `@spider/herdr/machine-connections`. |
 | `assets/agents/children.js` | The projection of runs, consoles, and jobs into sidebar rows. Setup copies it into the cloned agents mod. |
@@ -57,7 +57,7 @@ This package does not own:
 The setup CLI takes these commands:
 
 ```sh
-node <installed-package>/dist/herdr/cli.mjs setup [--config <absolute-file>] [--overwrite-unowned-keys] [--allow-staging-app] [--adopt-existing-space <name>]...
+node <installed-package>/dist/herdr/cli.mjs setup [--config <absolute-file>] [--overwrite-unowned-keys] [--adopt-existing-space <name>]...
 node <installed-package>/dist/herdr/cli.mjs doctor [--config <absolute-file>]
 node <installed-package>/dist/herdr/cli.mjs rollback [--config <absolute-file>]
 node <installed-package>/dist/herdr/cli.mjs admin [--session-id <id>] --wrapper <absolute-path> --reason <text> --destination <managed-machine> -- <argv...>
@@ -115,4 +115,4 @@ The default suite runs every scenario against a fake `hc` (`src/__tests__/fake-h
 
 ## License
 
-The code is MIT. Portions of `assets/look/patches.json` are derived from Herdr's built-in mods under the Apache License 2.0. The package license is `MIT AND Apache-2.0`. See [LICENSE](LICENSE) and `assets/look/NOTICE`.
+The code is MIT. The finished mods include portions of Herdr's built-in mods under the Apache License 2.0. The package license is `MIT AND Apache-2.0`. See [LICENSE](LICENSE) and `assets/look/NOTICE`.

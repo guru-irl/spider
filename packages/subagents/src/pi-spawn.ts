@@ -38,7 +38,6 @@ export interface PiSpawnDeps {
 interface PiSpawnCommand {
 	command: string;
 	args: string[];
-	piEntry?: string;
 }
 
 export function resolvePiCliScript(deps: PiSpawnDeps = {}): string | undefined {
@@ -80,7 +79,7 @@ export function getPiSpawnCommand(args: string[], deps: PiSpawnDeps = {}): PiSpa
 	if (process.release.name === "node" && !process.versions.bun && !process.versions.electron && !(deps.isSea ?? isNodeSea)()) {
 		const piEntry = resolvePiCliScript(deps);
 		const execPath = deps.execPath ?? process.execPath;
-		if (piEntry && loadsWithoutFlags(piEntry, deps.execArgv ?? process.execArgv) && fs.existsSync(execPath)) return { command: execPath, args: [piEntry, ...args], piEntry };
+		if (piEntry && loadsWithoutFlags(piEntry, deps.execArgv ?? process.execArgv) && fs.existsSync(execPath)) return { command: execPath, args: [piEntry, ...args] };
 	}
 	return { command: "pi", args };
 }

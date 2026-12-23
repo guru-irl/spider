@@ -745,24 +745,6 @@ The implementation is in `packages/roam/src/intercom-store.ts`,
 `packages/roam/src/intercom-bridge.ts`, and
 `packages/roam/src/intercom-enrollment.ts`.
 
-### Fork parity and declared divergences
-
-Spider checks its intercom fork against the recorded upstream baseline to keep
-unintended runtime changes and lost upstream test assertions visible. The check
-uses `packages/intercom/upstream-assertions.json` and the provenance hashes in
-`packages/intercom/ORIGIN.md`. Run `node scripts/check-intercom-parity.mjs --manifest`
-to compare the fork with those records.
-
-For an intentional runtime difference, add an entry to
-`packages/intercom/DIVERGENCE.json` with the path relative to
-`packages/intercom/src`, a task identifier such as `3.6a`, a nonempty one-line
-reason, and the upstream SHA-256. Use `null` for a new file without an upstream
-baseline. The fork's `local.ts` uses the upstream hash for `index.ts`, while the
-fork's new `index.ts` uses `null`. The check rejects missing, duplicate, stale,
-and incorrectly hashed entries, as well as unlisted new runtime files. A
-declaration does not waive the upstream test case and assertion checks. The
-rules are implemented in `scripts/check-intercom-parity.mjs`.
-
 ### Explicit hub-only to peers transition
 
 Pair enrollment stages the approved direct edges without changing a box's mode.
@@ -915,33 +897,6 @@ never-dispatched local activation change described above. `stale-home-epoch`
 and strict post-handoff exclusion checks remain intact.
 The adoption and delivery checks are in `packages/roam/src/intercom-first-home.ts`,
 `packages/roam/src/intercom-store.ts`, and `packages/roam/src/intercom-delivery.ts`.
-
-## Isolated intercom acceptance
-
-The headless stories use the packaged extension, broker, helper, hub, supervisor,
-and bridges with separate roots and real isolated Herdr cores. They use a
-scripted model provider, an intercom clock, and per-edge transport faults.
-The box service manager, process-start ports, SSH command, and pair connector
-are fixture-owned OS boundaries. They do not prove systemd, SSH, or real-box
-behavior.
-
-| Story | Evidence and limit |
-| --- | --- |
-| R11 | Three-machine actions, collisions, local mailbox replay, unknown delivery, ordered progress, and same-ID retry after process exclusion. A separate local RPC case keeps Pi's queued message across an abort and reload. The rolling-adoption fixture is fork-derived, not the installed upstream package. |
-| R12 | A ten-minute simulated link outage, a separate box-supervisor restart, queued and cancelled mail, an expired undelivered ask, same-ID reconciliation after a lost reply, sender return, and a late answer after reload. |
-| R13 | Operator-approved pair enrollment, hub-custody drain before switching, and source-held mail rebound with its original ID, origin, receipt, audit, and exactly one injection. Original sessions adopt their first home without reload and consume pre-adoption mail. Original and fresh sessions send and ask in both directions with the hub stopped. Each ask/reply finishes within five seconds, responder health stays live, and its reverse exchange count is zero. Returning hub edges are live in both directions without relay presence. |
-| R14 | An RPC child receives owner steering across the fork switchover, while peer steering follows the child's admission rules. The separate installed-upstream rolling-reload case is optional and is not evidence from R14 alone. |
-
-The reload case aborts the active turn before reload. Pi refuses reload during
-streaming, so that unreachable sequence is not counted as passed. Queue and
-first-home units also verify restart and replay, original receipt ownership,
-missing records, changed machines, activations and epochs, attested outbound
-pair continuity, malformed presence, and unauthorized edges.
-
-Task 4.7 still owns actual SSH, systemd, connector connectivity, and Mac-off
-receipts on real machines. Keep peer mode disabled until phase 4 acceptance succeeds. The stories are in
-`packages/herdr/e2e/scenarios/roam-intercom.test.ts` and
-`packages/herdr/e2e/scenarios/intercom-fork.test.ts`.
 
 ## Historical todo rows
 

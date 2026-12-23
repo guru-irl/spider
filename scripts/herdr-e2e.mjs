@@ -6,23 +6,24 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import roamEntries from './roam-entries.json' with { type: 'json' };
 
-export const storyIds = Array.from({ length: 56 }, (_, i) => `S${String(i + 1).padStart(2, '0')}`);
-export const roamStoryIds = ['R04', 'R10', 'R11', 'R12', 'R13', 'R14', 'R14local', 'R18', 'R18-return', 'R19'];
+export const storyIds = Array.from({ length: 56 }, (_, i) => `S${String(i + 1).padStart(2, '0')}`)
+  .filter(id => !['S13', 'S15', 'S16', 'S17', 'S18', 'S19', 'S20', 'S25'].includes(id));
+export const roamStoryIds = ['R04', 'R10', 'R11', 'R14', 'R14local', 'R18', 'R18-return'];
 export const paneStoryIds = ['B01', 'B02', 'B03', 'B04', 'B05', 'B06', 'B07', 'B08'];
-const intercomLinkStoryIds = ['R24', 'R24-homed', 'R24-policy', 'R24-old-box', 'R24-old-hub', 'R24-fence', 'R24-origin', 'R24-route', 'R24-latency'];
-const allStoryIds = [...storyIds, ...roamStoryIds, ...paneStoryIds, 'R20', 'R22', 'R23', 'R26-hold', ...intercomLinkStoryIds];
+const intercomLinkStoryIds = ['R24', 'R24-homed', 'R24-policy', 'R24-old-box', 'R24-old-hub', 'R24-fence', 'R24-origin', 'R24-route', 'R24-latency', 'R24-upgrade-hub', 'R24-upgrade-box'];
+const allStoryIds = [...storyIds, ...roamStoryIds, ...paneStoryIds, 'R20', 'R22', 'R23', ...intercomLinkStoryIds];
 const validStoryId = id => typeof id === 'string' && (allStoryIds.includes(id) || id === 'B00' || /^H-[a-z0-9-]+$/.test(id));
 export const profileIds = {
-  headless: [...storyIds.filter(id => id !== 'S53'), ...roamStoryIds.filter(id => id !== 'R14local' && id !== 'R19'), ...paneStoryIds],
+  headless: [...storyIds.filter(id => id !== 'S53'), ...roamStoryIds.filter(id => id !== 'R14local'), ...paneStoryIds],
   ci: ['S03', 'S04', 'S14', 'S27', 'S45', 'S46', 'S47', 'S48', 'S49', 'S51', 'S55', 'S56'],
-  remote: ['H-tier2-smoke', 'S05', 'S07', ...storyIds.slice(14, 26), 'S28', 'S36', 'S45', 'S48'],
-  app: [...storyIds.slice(0, 3), ...storyIds.slice(4, 13), ...storyIds.slice(14, 23), 'S25', ...storyIds.slice(25, 44).filter(id => id !== 'S27'), 'S50', 'S51', ...storyIds.slice(51, 54), ...paneStoryIds],
+  remote: ['H-tier2-smoke', 'S05', 'S07', ...storyIds.filter(id => id >= 'S21' && id <= 'S26'), 'S28', 'S36', 'S45', 'S48'],
+  app: [...storyIds.filter(id => id <= 'S54' && !['S04', 'S14', 'S24', 'S27', 'S45', 'S46', 'S47', 'S48', 'S49'].includes(id)), ...paneStoryIds],
 };
 const taskIds = {
-  setup: ['S04', ...storyIds.slice(4, 12), 'S14'],
-  remote: storyIds.slice(14, 25), subagents: storyIds.slice(25, 33),
-  status: storyIds.slice(0, 3), lifecycle: [...storyIds.slice(0, 3), 'S13', ...storyIds.slice(48, 51)],
-  panels: storyIds.slice(33, 44), ssh: storyIds.slice(44, 48), runner: storyIds.slice(51), look: ['S52', 'S53'], shortcuts: ['S54'], roam: roamStoryIds, panes: paneStoryIds,
+  setup: ['S04', ...storyIds.filter(id => id >= 'S05' && id <= 'S12'), 'S14'],
+  remote: storyIds.filter(id => id >= 'S21' && id <= 'S24'), subagents: storyIds.filter(id => id >= 'S26' && id <= 'S33'),
+  status: storyIds.filter(id => id <= 'S03'), lifecycle: [...storyIds.filter(id => id <= 'S03'), 'S49', 'S50', 'S51'],
+  panels: storyIds.filter(id => id >= 'S34' && id <= 'S44'), ssh: storyIds.filter(id => id >= 'S45' && id <= 'S48'), runner: storyIds.filter(id => id >= 'S52'), look: ['S52', 'S53'], shortcuts: ['S54'], roam: roamStoryIds, panes: paneStoryIds,
 };
 export function parseOptions(argv, env = process.env) {
   const options = { tier: 'headless', ids: [], shuffle: false, seed: 'fixture', build: true, harness: false };
@@ -167,7 +168,7 @@ export function storyWorkerEnvironment(fenced, caller, tier) {
 }
 export function storyWorkers(options) {
   if (options.ids?.some(id => paneStoryIds.includes(id))) return 1;
-  if (options.ids?.some(id => ['R04', 'R10', 'R11', 'R12', 'R13', 'R18', 'R18-return', 'R19', 'R20', 'R22', 'R23', 'R26-hold', ...intercomLinkStoryIds, 'H-relay-poll'].includes(id))) return 1;
+  if (options.ids?.some(id => ['R04', 'R10', 'R11', 'R18', 'R18-return', 'R20', 'R22', 'R23', ...intercomLinkStoryIds].includes(id))) return 1;
   if (options.ids?.length === 1 && ['R14', 'R14local'].includes(options.ids[0])) return 1;
   return options.tier === 'app' ? 1 : 2;
 }

@@ -4,7 +4,8 @@ import { createHash } from "node:crypto";
 import { join, sep } from "node:path";
 import { spawnSync } from "node:child_process";
 import { expect, it, onTestFinished, vi } from "vitest";
-import { openDb, openDbReadOnly, type Db } from "../db";
+import { openDb, type Db } from "../db";
+import { assertOwner } from "../../../ledger/src/store";
 import { migrate } from "../migrate";
 import { installInitialUpgrade, readUpgrade } from "../roam/upgrade-state";
 import * as upgradeState from "../roam/upgrade-state";
@@ -18,6 +19,19 @@ import type { CheckedFile, Plan, Release, RootProof, Sha, StoreAck } from "../ro
 import type { MachineId, StoreKey } from "../roam/types";
 
 const machine = "11111111-1111-4111-8111-111111111111";
+
+it("opens an intact v15 store without an upgrade proof but rejects a broken layout", () => {
+  const scratch = join(process.cwd(), ".spider", "scratch"); mkdirSync(scratch, { recursive: true });
+  const root = mkdtempSync(join(scratch, "upgrade-open-v15-"));
+  const db = openDb(join(root, "project.db"));
+  onTestFinished(() => { db.close(); rmSync(root, { recursive: true, force: true }); });
+  migrate(db, "worktree", { machineId: machine, globalRoot: root });
+  db.prepare("DELETE FROM roam_ledger_upgrade WHERE k=?").run('["store"]');
+  expect(() => migrate(db, "worktree", { machineId: machine, globalRoot: root })).not.toThrow();
+  expect(db.prepare("SELECT count(*) FROM roam_ledger_upgrade").pluck().get()).toBe(0);
+  db.exec("DROP TABLE ledger_work");
+  expect(() => migrate(db, "worktree", { machineId: machine, globalRoot: root })).toThrow();
+});
 
 it("loads the upgrade guard in Node's strip-only TypeScript runtime", () => {
   const script = `
@@ -294,8 +308,9 @@ it("holds a same stream copy substituted at the original path", () => {
   db = openDb(path);
   expect(db.prepare("SELECT stream_id FROM roam_meta").get()).toEqual(original);
   let error: unknown;
-  try { migrate(db, "worktree", { machineId: machine, globalRoot: root }); } catch (caught) { error = caught; }
+  try { upgradeState.assertStartupUpgradeSafe(db, 15, machine, "worktree"); } catch (caught) { error = caught; }
   expect(error).toMatchObject({ name: "LedgerUpgradeHold", hold: { code: "migration-required" } });
+  expect(() => migrate(db, "worktree", { machineId: machine, globalRoot: root })).not.toThrow();
 });
 
 it("reads a retained upgrade proof instead of treating it as fresh", () => {
@@ -312,7 +327,8 @@ it("reads a retained upgrade proof instead of treating it as fresh", () => {
     inventory: "d".repeat(64), roots: "e".repeat(64), cut: null, dispositions: [] };
   db.prepare("UPDATE roam_ledger_upgrade SET proof=? WHERE k=?").run(canonicalScopedJson(proof), '["store"]');
   expect(readUpgrade(db)).toEqual(proof);
-  expect(() => migrate(db, "worktree", { machineId: machine, globalRoot: root })).toThrow();
+  expect(() => upgradeState.assertStartupUpgradeSafe(db, 15, machine, "worktree")).toThrow();
+  expect(() => migrate(db, "worktree", { machineId: machine, globalRoot: root })).not.toThrow();
 });
 
 it("reads a local generation and hub only from a valid bound store proof", () => {
@@ -683,41 +699,7 @@ it("does not map a missing planned store as an empty workspace", async () => {
   await expect(mapWorkspace(global, { repoKey: "repo", workspaceId: "healthy", path: healthy })).resolves.toBeUndefined();
 });
 
-it("holds upgraded roots while seed-history verification is unavailable", () => {
-  const scratch = join(process.cwd(), ".spider", "scratch"); mkdirSync(scratch, { recursive: true });
-  const root = mkdtempSync(join(scratch, "upgrade-root-access-"));
-  const db = openDb(join(root, "project.db"));
-  onTestFinished(() => { db.close(); rmSync(root, { recursive: true, force: true }); });
-  migrate(db, "worktree", { machineId: machine, globalRoot: root });
-  const key = "worktree:repo:tree" as const, digest = "a".repeat(64) as Sha;
-  const empty = "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945" as Sha;
-  db.prepare("UPDATE roam_meta SET store_key=?,capture_enabled=1 WHERE id=1").run(key);
-  db.exec("INSERT INTO sessions(id,started_at) VALUES ('ready',1),('waiting',1)");
-  db.exec("INSERT INTO roam_sessions(session_id,epoch,state) VALUES ('ready',1,'active')");
-  const initial = readUpgrade(db), stream = initial.stream!;
-  const api = upgradeState as typeof upgradeState & { assertLedgerReady?: (db: Db, project: string, session: string) => void };
-  expect(() => api.assertLedgerReady?.(db, key, "ready")).not.toThrow();
-  const stored = { ...initial, kind: "upgrade", key, release: digest, manifest: digest, backup: digest,
-    inventory: digest, roots: digest, cut: null, dispositions: [], binding: { generation: digest, hub: machine } };
-  db.prepare("UPDATE roam_ledger_upgrade SET proof=? WHERE k=?").run(canonicalScopedJson(stored), '["store"]');
-  const origin = { project: key, root: "ready", input: digest,
-    home: { machine, key, instance: initial.instance, stream, through: 4, digest },
-    epoch: 1, history: { count: 1, sha256: digest } };
-  const ready: RootProof = { kind: "home", value: { ...origin, after: 4, through: 4, count: 0,
-    ids: [], envelopes: [], rows: empty, result: digest }, mapping: [] };
-  const waiting: RootProof = { kind: "waiting", origin: { ...origin, root: "waiting" }, expected: null };
-  db.raw.transaction(() => { upgradeState.putRoot(db, key, "ready", ready); upgradeState.putRoot(db, key, "waiting", waiting); }).immediate();
-  expect(() => api.assertLedgerReady?.(db, key, "waiting")).toThrow();
-  expect(() => api.assertLedgerReady?.(db, key, "ready")).toThrow();
-  db.raw.transaction(() => upgradeState.saveRelease(db, key, { root: "ready", result: digest, generation: digest,
-    receipts: digest, tip: { count: 1, sha256: digest } })).immediate();
-  expect(() => api.assertLedgerReady?.(db, key, "ready")).toThrow();
-  expect(() => api.assertLedgerReady?.(db, key, "waiting")).toThrow();
-  db.exec("UPDATE roam_sessions SET state='frozen' WHERE session_id='ready'");
-  expect(() => api.assertLedgerReady?.(db, key, "ready")).toThrow();
-});
-
-it("checks both local and global identities before a bound grant", () => {
+it("checks both local and global identities before a Ledger move", () => {
   const scratch = join(process.cwd(), ".spider", "scratch"); mkdirSync(scratch, { recursive: true });
   const root = mkdtempSync(join(scratch, "upgrade-bound-grant-"));
   const global = openDb(join(root, "global.db")), local = openDb(join(root, "project.db"));
@@ -727,20 +709,20 @@ it("checks both local and global identities before a bound grant", () => {
   global.exec("UPDATE roam_meta SET store_key='global'");
   local.exec("UPDATE roam_meta SET store_key='worktree:repo:tree'");
   local.exec("INSERT INTO sessions(id,started_at) VALUES ('session',1)");
-  const api = upgradeState as typeof upgradeState & { assertBoundUpgrade?: (global: Db, db: Db, session: string) => void };
-  expect(() => api.assertBoundUpgrade?.(global, local, "session")).not.toThrow();
-  expect(() => api.assertBoundUpgrade?.(global, local, "missing")).toThrow();
+  const move = () => upgradeState.assertMoveBinding(global, local, "session");
+  expect(move).not.toThrow();
+  expect(() => upgradeState.assertMoveBinding(global, local, "missing")).toThrow();
   global.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,updated_at) VALUES ('session',?,2,1)").run(machine);
-  expect(() => api.assertBoundUpgrade?.(global, local, "session")).toThrow();
+  expect(move).toThrow();
   local.exec("INSERT INTO roam_sessions(session_id,epoch,state) VALUES ('session',2,'active'); UPDATE roam_meta SET capture_enabled=1");
-  expect(() => api.assertBoundUpgrade?.(global, local, "session")).not.toThrow();
+  expect(move).not.toThrow();
   local.exec("UPDATE roam_sessions SET state='frozen' WHERE session_id='session'");
-  expect(() => api.assertBoundUpgrade?.(global, local, "session")).toThrow();
+  expect(move).toThrow();
   local.exec("UPDATE roam_sessions SET state='active' WHERE session_id='session'");
   const replacement = join(root, "replacement.db");
   global.prepare("VACUUM INTO ?").run(replacement);
   renameSync(replacement, global.raw.name);
-  expect(() => api.assertBoundUpgrade?.(global, local, "session")).toThrow();
+  expect(move).toThrow();
 });
 
 it("holds an existing current schema without a recorded store proof", () => {
@@ -754,7 +736,7 @@ it("holds an existing current schema without a recorded store proof", () => {
   expect(() => installInitialUpgrade(db, "worktree", "fresh")).toThrow();
   const schema = db.prepare("SELECT type, name, sql FROM sqlite_master ORDER BY type, name").all();
   let error: unknown;
-  try { migrate(db, "worktree", { machineId: machine, globalRoot: root }); } catch (caught) { error = caught; }
+  try { upgradeState.assertStartupUpgradeSafe(db, 15, machine, "worktree"); } catch (caught) { error = caught; }
   expect(error).toMatchObject({ name: "LedgerUpgradeHold", hold: { code: "migration-required" } });
   expect(db.pragma("user_version")).toBe(15);
   expect(db.prepare("SELECT type, name, sql FROM sqlite_master ORDER BY type, name").all()).toEqual(schema);
@@ -777,94 +759,27 @@ function authorityStores() {
   return { db, global, root, stored, digest, empty };
 }
 
-it("reopens a verified native conversion and binds only its original parent", () => {
-  const { db, global, root, stored, digest, empty } = authorityStores();
+it("finishes native readback before allowing an owner to use its work", () => {
+  const { db, root, stored, digest, empty } = authorityStores();
   db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES ('parent',1,?)").run(machine);
   const proof: RootProof = { kind: "native", owner: { project: root, root: "parent", input: digest },
     mapping: [], rows: empty, enrollment: null };
   db.raw.transaction(() => upgradeState.putRoot(db, root, "parent", proof)).immediate();
   db.prepare("UPDATE roam_ledger_upgrade SET proof=? WHERE k=?").run(canonicalScopedJson({ ...stored,
     kind: "native", key: root, cut: null, roots: hashProof([proof]) }), '["store"]');
-  expect(() => upgradeState.assertLedgerReady(db, root, "parent")).toThrow();
+  const owner = { project: root, sessionId: "parent" };
+  expect(() => assertOwner(db, owner)).toThrow(/conversion unfinished/i);
   upgradeState.confirmNativeReadback(db);
   expect(() => migrate(db, "worktree", { machineId: machine, globalRoot: root })).not.toThrow();
-  expect(() => upgradeState.assertLedgerReady(db, root, "parent")).not.toThrow();
-  expect(() => upgradeState.assertBoundUpgrade(global, db, "parent")).not.toThrow();
-  expect(() => upgradeState.assertLedgerReady(db, root + "/other", "parent")).toThrow();
+  expect(() => assertOwner(db, owner)).not.toThrow();
   db.exec("UPDATE sessions SET parent_session_id='other' WHERE id='parent'");
-  expect(() => upgradeState.assertBoundUpgrade(global, db, "parent")).toThrow();
+  expect(() => assertOwner(db, owner)).toThrow();
 });
 
-it("holds a waiting root while allowing a separately released home", () => {
-  const { db, root, stored, digest, empty } = authorityStores();
-  const key = "worktree:repo:tree" as const, peer = "22222222-2222-4222-8222-222222222222";
-  db.prepare("UPDATE roam_meta SET store_key=?,capture_enabled=1").run(key);
-  db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES ('ready',1,?),('waiting',1,?)").run(machine, peer);
-  db.exec("INSERT INTO roam_sessions(session_id,epoch,state) VALUES ('ready',1,'active')");
-  const receiver = readScopedStoreIdentity(db);
-  const cut = { machine, key, instance: stored.instance, stream: receiver.store.stream, through: 0, digest: empty };
-  const origin = { project: key, root: "ready", input: digest, home: cut, epoch: 1, history: { count: 1, sha256: digest } };
-  const description = { ...origin, after: 0, through: 0, count: 0, ids: [], envelopes: [], rows: empty };
-  const ready: RootProof = { kind: "home", value: { ...description, result: hashProof(description) }, mapping: [] };
-  const waiting: RootProof = { kind: "waiting", origin: { ...origin, root: "waiting", home: { ...cut, machine: peer } }, expected: null };
-  const other = { ...description, ...waiting.origin }, expected = { ...other, result: hashProof(other) };
-  db.prepare("UPDATE roam_ledger_upgrade SET proof=? WHERE k=?").run(canonicalScopedJson({ ...stored,
-    kind: "upgrade", key, cut, roots: hashProof([ready, waiting]) }), '["store"]');
-  const ack: StoreAck = { receiver, manifest: digest, generation: digest, cuts: [cut],
-    entries: [{ kind: "verified", root: "ready", result: ready.value.result, rows: empty }] };
-  db.raw.transaction(() => {
-    upgradeState.putRoot(db, key, "ready", ready);
-    upgradeState.putRoot(db, key, "waiting", waiting);
-    upgradeState.saveAck(db, ack);
-  }).immediate();
-  expect(() => upgradeState.assertLedgerReady(db, key, "ready")).toThrow();
-  db.raw.transaction(() => upgradeState.saveRelease(db, key, { root: "ready", result: ready.value.result,
-    generation: digest, receipts: digest, tip: origin.history })).immediate();
-  expect(() => upgradeState.assertLedgerReady(db, key, "ready")).not.toThrow();
-  expect(() => migrate(db, "worktree", { machineId: machine, globalRoot: root })).not.toThrow();
-  const snapshot = join(root, "diagnostic.db");
-  db.prepare("VACUUM INTO ?").run(snapshot);
-  const view = openDbReadOnly(snapshot)!;
-  try {
-    const diagnose = (session: string, source = db.raw.name) =>
-      upgradeState.diagnoseSnapshotRoot(view, source, key, session);
-    expect(diagnose("ready")).toBe(true);
-    expect(diagnose("waiting")).toBe(false);
-    expect(diagnose("missing-zero")).toBe(false);
-    expect(diagnose("ready", snapshot)).toBe(false);
-    expect(() => upgradeState.assertLedgerReady(view, key, "ready")).toThrow();
-    expect(view.prepare("SELECT total_changes()").pluck().get()).toBe(0);
-  } finally { view.close(); }
-  expect(() => upgradeState.assertLedgerReady(db, key, "waiting")).toThrow();
-  db.raw.transaction(() => upgradeState.putRoot(db, key, "waiting", { ...waiting, expected })).immediate();
-  expect(() => upgradeState.assertLedgerReady(db, key, "waiting")).toThrow();
-  db.raw.transaction(() => upgradeState.saveAck(db, { ...ack, cuts: [cut, waiting.origin.home], entries: [...ack.entries,
-    { kind: "verified", root: "waiting", result: expected.result, rows: empty }] })).immediate();
-  expect(() => upgradeState.assertLedgerReady(db, key, "waiting")).not.toThrow();
-  db.exec("UPDATE roam_sessions SET state='frozen' WHERE session_id='ready'");
-  expect(() => upgradeState.assertLedgerReady(db, key, "ready")).toThrow();
-  db.exec("DELETE FROM roam_ledger_upgrade WHERE k LIKE '[\"root\",%'");
-  expect(() => migrate(db, "worktree", { machineId: machine, globalRoot: root })).toThrow();
-});
-
-it("binds a fresh native parent before assignment without inventing a store key", () => {
+it("does not bind an unkeyed store for a move", () => {
   const { db, global } = authorityStores();
   db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES ('parent',1,?)").run(machine);
-  expect(() => upgradeState.assertBoundUpgrade(global, db, "parent")).not.toThrow();
-  expect(() => upgradeState.assertBoundUpgrade(global, db, "missing")).toThrow();
-  db.exec("UPDATE sessions SET parent_session_id='other'");
-  expect(() => upgradeState.assertBoundUpgrade(global, db, "parent")).toThrow();
-});
-
-it("holds an unassigned parent with a proof for a different file or no proof", () => {
-  const { db, global } = authorityStores();
-  db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES ('parent',1,?)").run(machine);
-  expect(() => upgradeState.assertBoundUpgrade(global, db, "parent")).not.toThrow();
-  db.prepare("UPDATE roam_ledger_upgrade SET proof=? WHERE k=?").run(canonicalScopedJson({ ...readUpgrade(db),
-    instance: hashProof("other file") }), '["store"]');
-  expect(() => upgradeState.assertBoundUpgrade(global, db, "parent")).toThrow();
-  db.exec("DELETE FROM roam_ledger_upgrade");
-  expect(() => upgradeState.assertBoundUpgrade(global, db, "parent")).toThrow();
+  expect(() => upgradeState.assertMoveBinding(global, db, "parent")).toThrow();
 });
 
 it("binds each box store to the immutable cut of the same key on its hub", () => {
@@ -915,12 +830,11 @@ it("allows a bound hub holder to move without edits and advances only one home r
     upgradeState.saveRelease(global, key, release);
   }).immediate();
   db.raw.transaction(() => upgradeState.putRoot(db, key, "away", { ...waiting, expected })).immediate();
-  const bound = () => upgradeState.assertBoundUpgrade(global, db, "away");
+  const bound = () => upgradeState.assertMoveBinding(global, db, "away");
   expect(bound).toThrow();
   db.raw.transaction(() => upgradeState.saveAck(db, { receiver: readScopedStoreIdentity(db), manifest: digest,
     generation: digest, cuts: [home], entries: [{ kind: "verified", root: "away", result: expected.result, rows: empty }] })).immediate();
   expect(bound).not.toThrow();
-  expect(() => upgradeState.assertLedgerReady(db, key, "away")).toThrow();
   const advance = (patch: Partial<Release>, rollback = false) => global.raw.transaction(() => {
     global.exec("UPDATE session_homes SET state='stopped',epoch=2,updated_at=2 WHERE session_id='away'");
     const tip = homeHistory(global, machine, "away");

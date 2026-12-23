@@ -10,7 +10,7 @@ import { installLedgerSnapshotSchema } from "../ledger-snapshot-schema";
 import { WORKTREE_SCHEMA_V15 } from "../schema";
 import { scratchDbPath } from "../testutil";
 import { assertStoredRecord, batchRecord, batchRecordValidator, HARD_BATCH_BYTES, validateBatch, writePrivateBatch } from "../roam/codec";
-import { GENERATED_V15_TRIGGERS } from "../roam/generated-v15";
+import { GENERATED_V15_TRIGGERS } from "../roam/generate";
 import { LEDGER_ENTITIES, type LedgerEntity } from "../roam/ledger-descriptors";
 import { addRoamSchemaV15 } from "../roam/schema";
 import { encodeScopedFrame, validateScopedFrame } from "../roam/scoped-codec";

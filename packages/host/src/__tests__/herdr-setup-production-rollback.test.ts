@@ -24,7 +24,7 @@ test.skipIf(process.env.SPIDER_HERDR_E2E !== '1')('real isolated production setu
   expect((await setupHerdr(f.request, f.parts)).probes).toEqual([]);
   expect(await readFile(join(f.request.journalRoot, 'journal.json'))).toEqual(before);
   await editUnrelated(f); await setupHerdr(f.request, f.parts);
-  const source = join(f.root, 'packages/herdr/assets/mods/spider/main.js'); await writeFile(source, (await readFile(source, 'utf8')) + '\n// updated artifact\n');
+  const source = join(f.root, 'packages/herdr/assets/mods/spider-panel/main.js'); await writeFile(source, (await readFile(source, 'utf8')) + '\n// updated artifact\n');
   await writeFile(join(f.root, 'dist/herdr/remote-runtime.mjs'), (await readFile(join(f.root, 'dist/herdr/remote-runtime.mjs'), 'utf8')) + '\n// runtime update\n');
   const upgraded = await setupHerdr(f.request, f.parts);
   expect(upgraded.writes).toContain(join(f.h.directories.app, 'mods/spider-panel/main.js'));

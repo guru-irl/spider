@@ -7,7 +7,7 @@ import { stageSpacesAFiles } from '../../fixtures/spaces-a-inputs.js';
 import { scratchRoot } from '../environment.js';
 
 for (const version of ['0.1.13', '0.1.16'] as const) {
-  it(`${version}: stages exact composed files with resolved imports and digest manifest`, async ({ onTestFinished }) => {
+  it(`${version}: stages exact finished files with resolved imports and digest manifest`, async ({ onTestFinished }) => {
     const parent = join(scratchRoot(), 'e2-tests'); mkdirSync(parent, { recursive: true });
     const exportRoot = process.env.SPIDER_SPACES_A_STAGE_ROOT;
     const root = exportRoot ? join(exportRoot, version) : mkdtempSync(join(parent, 'a-files-'));
@@ -26,11 +26,16 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
     expect(staged.files.map(file => file.path)).not.toContain('mods/spider-agents/unreachable.svg');
     const menu = readFileSync(join(root, 'mods/spider-menu/main.js'), 'utf8');
     expect(menu).toContain('spider-look:a-menu-remote-park');
-    expect(menu).toContain('roam-proxy');
+    expect(menu).toContain('routeMenuPaneCommand');
+    expect(readFileSync(join(root, 'mods/spider-menu/actions.js'), 'utf8')).toContain('roam-proxy');
+    for (const mod of ['agents', 'spaces', 'pane', 'tabs', 'chrome', 'menu', 'new-menu']) {
+      expect(readFileSync(join(root, `mods/spider-${mod}/main.js`))).toEqual(readFileSync(new URL(`../../../assets/mods/spider-${mod}/main.js`, import.meta.url)));
+    }
     expect(JSON.parse(readFileSync(join(root, 'mods/spider-menu/mod.json'), 'utf8'))).toHaveProperty('place');
     expect(JSON.parse(readFileSync(join(root, 'layouts/main.json'), 'utf8')).terminal_menu).toBe('spider-menu');
     expect(staged.files.some(file => file.path.startsWith('mods/toast/'))).toBe(false);
-    expect(staged.files.some(file => file.path === 'mods/spider-toast/main.js')).toBe(version === '0.1.16');
+    expect(staged.files.some(file => file.path === 'mods/spider-toast/main.js')).toBe(true);
+    expect(readFileSync(join(root, 'mods/spider-toast/main.js'))).toEqual(readFileSync(new URL('../../../assets/toast/main.js', import.meta.url)));
     const pane = readFileSync(join(root, 'mods/spider-pane/main.js'), 'utf8');
     expect(pane).toContain('parkFocusedTerminal');
     expect(readFileSync(staged.manifest, 'utf8').split('\n')).toHaveLength(staged.files.length + 2);

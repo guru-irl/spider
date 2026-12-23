@@ -15,6 +15,7 @@ describe("index action", () => {
     );
     expect(r.text).toMatch(/indexed/i);
     const q = ctx.db.prepare("SELECT COUNT(*) n FROM embed_queue WHERE owner_kind='content'").get() as any;
+    expect(q.n).toBe(r.details.chunkCount);
     expect(q.n).toBeGreaterThan(0);
   });
 });

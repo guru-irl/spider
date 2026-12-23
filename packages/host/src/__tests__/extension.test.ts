@@ -556,14 +556,13 @@ describe("spider extension entry", () => {
     spiderExtension(withPiEvents(pi as never), hostUnitPorts);
     const props = (pi._tools.spider as { parameters: { properties: Record<string, any> } }).parameters.properties;
     const guidance = "Use one or two words that describe the job (e.g. fresh-weights), or a creative name (e.g. spiderman); never cryptic abbreviations (e.g. whst).";
+    expect(props.name.description).toContain(guidance);
     for (const [field, description] of [
-      ["name", props.name.description],
-      ["tasks", props.tasks.description],
       ["tasks[].name", props.tasks.items.properties.name.description],
       ["chain[].name", props.chain.items.properties.name.description],
       ["pipeline[].name", props.pipeline.items.properties.name.description],
     ]) {
-      expect(description, field).toContain(guidance);
+      expect(description, field).toMatch(/one or two clear words.*not cryptic abbreviations/i);
     }
     expect(props.tasks.description).toContain("`name`");
     expect(props.name.description).toContain("loop/schedule: case-sensitive trigger name (1 to 40 letters, digits, dots, underscores or hyphens; start with a letter or digit). Defaults: loop and wakeup. Replaces only that independent name; also the skill name for action='skill' (op add/view/approve/reject).");

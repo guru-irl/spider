@@ -202,7 +202,7 @@ it("publishes the peer alias on Herdr approval previews", async ({ onTestFinishe
   runs.db.prepare("INSERT INTO sessions(id, started_at, origin_machine) SELECT ?, ?, machine_id FROM roam_meta").run("fixture", 1);
   const feed = createHerdrDataSource({
     resolveRunDb: () => ({ db: openDbReadOnly(runs.db.raw.name)!, dbPath: runs.db.raw.name,
-      ledgerOwner: { project: runs.storeKey, sessionId: "fixture", home: "native" } }),
+      ledgerOwner: { project: runs.storeKey, sessionId: "fixture" } }),
     openApprovalDbs: () => ({ global: openDbReadOnly(hub.db.raw.name)!, repo: null }),
     runEvents: { on: () => () => {} }, scheduler: { listTriggers: () => [], subscribe: () => () => {} },
     readUsage: async () => ({ snapshots: [], budget: undefined, correctedMonth: null, correctedWindow: null, updatedAt: null }),

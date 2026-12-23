@@ -355,13 +355,13 @@ it.each([["send", ""], ["send", " \t\n"], ["reply", ""], ["reply", " \t\n"]])("k
   expect([frames[0]!.message.supersedes, frames[0]!.message.retryOf]).toEqual([undefined, undefined]);
 });
 
-it("trims optional send IDs and settles the ask they answer", async () => {
+it("trims the reply ID and settles the ask it answers", async () => {
   const { endpoint, execute } = await recipient();
   await bridge.deliver(remote, endpoint, { id: "original-id", timestamp: 1, expectsReply: true, remainingMs: 60000, content: { text: "synthetic question" } });
   await vi.waitFor(() => expect(receipts.some(value => value.receipt.messageId === "original-id" && value.receipt.status === "injected")).toBe(true));
-  const result = await execute({ action: "send", to: "source.invalid/source", message: "synthetic answer", replyTo: " original-id \n", supersedes: " previous-id ", retryOf: " retry-id " });
+  const result = await execute({ action: "send", to: "source.invalid/source", message: "synthetic answer", replyTo: " original-id \n" });
   expect(result.details).toMatchObject({ delivered: true, replyTo: "original-id" });
-  expect([frames[0]!.message.replyTo, frames[0]!.message.supersedes, frames[0]!.message.retryOf]).toEqual(["original-id", "previous-id", "retry-id"]);
+  expect(frames[0]!.message.replyTo).toBe("original-id");
   expect(JSON.stringify((await execute({ action: "pending" })).content)).not.toContain("original-id");
 });
 

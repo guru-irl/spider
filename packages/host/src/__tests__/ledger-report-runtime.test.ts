@@ -1,5 +1,6 @@
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { createReportOutbox, postStatusFile, reportCatalog } from "../reports";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { openDb, resolveProjectReadOnlyIn, type Db } from "@spider/db-core";
 import { installLedgerDb } from "./fixtures/ledger-db";
@@ -36,14 +37,15 @@ function fixture() {
   installLedgerDb(globalDb, machine, "global");
   const cwd = join(root, "selected");
   mkdirSync(cwd);
-  const { dbPath } = resolveProjectReadOnlyIn(globalDb, cwd, "parent");
+  const project = resolveProjectReadOnlyIn(globalDb, cwd, "parent");
+  const { dbPath } = project;
   const db = openDb(dbPath);
   handles.push(db);
   installLedgerDb(db, machine);
   db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES ('parent',1,?)").run(machine);
-  const host: LedgerHostSession = { kind: "parent", db, globalDb, ctx: { cwd, sessionManager: { getSessionId: () => "parent" } },
+  const host: LedgerHostSession & { admission: { kind: string; home: null; blockers: never[] } } = { kind: "parent", db, project, ctx: { cwd, sessionManager: { getSessionId: () => "parent" } },
     admission: { kind: "ordinary", home: null, blockers: [] } };
-  const current = createLedgerAuthority(() => host);
+  const current = createLedgerAuthority(() => host.admission.kind === "ordinary" ? host : undefined);
   const grant = current()!;
   const luna = { provider: "github-copilot", id: "gpt-6-luna", reasoning: true, input: ["text"], contextWindow: 128_000 };
   const terra = { ...luna, id: "gpt-6.1-terra" };
@@ -71,8 +73,8 @@ function fixture() {
       } };
     },
   };
-  function activate() {
-    const runtime = createReportRuntime(current, { historyDbPath: dbPath, signal: lifetime.signal,
+  function activate(share?: Parameters<typeof createReportRuntime>[1]["share"], warnShareFailed?: () => void) {
+    const runtime = createReportRuntime(current, { historyDbPath: dbPath, noticeAuthor: () => "Quill", signal: lifetime.signal, share, warnShareFailed,
       registry: () => fake.available ? fake : undefined, config: () => ({}), maxTurns: 12, timeoutMs: 30_000 });
     if (runtime) runtimes.push(runtime);
     return runtime;
@@ -80,8 +82,51 @@ function fixture() {
   const causes = () => db.prepare("SELECT event_id FROM ledger_report_causes ORDER BY event_id").pluck().all();
   const notices = () => readNotifications(db, "parent" as SessionId, Date.now());
   const add = () => commitChange(db, grant.owner, command);
-  return { activate, grant, current, db, add, host, lifetime, signals, requestedIds, fake, calls, causes, notices };
+  return { root, activate, grant, current, db, add, host, lifetime, signals, requestedIds, fake, calls, causes, notices };
 }
+
+it.each([false, true])("exports only committed versions and retries a failed export on refresh (remote=%s)", async remote => {
+  const { root, activate, db, add, notices, calls } = fixture();
+  const outbox = join(root, "spider-share", "reports");
+  const space = vi.fn(async () => "local");
+  const catalog = reportCatalog(root, async () => {});
+  let attempts = 0;
+  const warn = vi.fn();
+  const runtime = activate(async file => {
+    attempts++;
+    if (attempts === 1) throw Error("unavailable");
+    await postStatusFile(file, { root, remote, space, agent: "Writer", owner: { sessionId: ctx.sessionId,
+      generation: "a".repeat(32) } }, createReportOutbox(root));
+  }, warn)!;
+  add();
+  await runtime.drain();
+  expect(attempts).toBe(1);
+  expect(warn).toHaveBeenCalledOnce();
+  expect(notices()).toHaveLength(1);
+  expect(runtime.status({ action: "status", op: "view" }, ctx).text).toContain(overview.text);
+  expect(await catalog.list()).toEqual([]);
+  if (remote) mkdirSync(outbox, { recursive: true, mode: 0o700 });
+  for (const toolCallId of ["retry", "again"]) {
+    expect(runtime.status({ action: "status", op: "refresh" }, { ...ctx, toolCallId }).details.requested).toBe(false);
+    await runtime.drain();
+  }
+  expect(calls).toHaveLength(2);
+  expect(warn).toHaveBeenCalledOnce();
+  expect(db.prepare("SELECT count(*) FROM ledger_publications").pluck().get()).toBe(1);
+  expect(notices()).toHaveLength(1);
+  const directory = remote ? outbox : join(root, "reports");
+  const ids = readdirSync(directory);
+  expect(ids).toHaveLength(1);
+  const text = readFileSync(join(directory, ids[0], "report.txt"), "utf8");
+  expect(text).toContain(overview.text);
+  expect(text).toContain("Review remains open: Ship");
+  expect(text).toContain("Next: Review");
+  if (remote) {
+    expect(space).not.toHaveBeenCalled();
+    expect(await catalog.list()).toEqual([]);
+    expect(await createReportOutbox(root).readQueued(ids[0])).toMatchObject({ sessionId: ctx.sessionId, spaceId: null });
+  } else expect(await catalog.list()).toMatchObject([{ id: ids[0], agent: "Writer", spaceId: "local", app: "Zed" }]);
+});
 
 it("requests inside a reviewed add, then publishes and acknowledges once after commit", async () => {
   const { activate, db, grant, calls, requestedIds, causes, notices } = fixture();
@@ -201,6 +246,8 @@ it.each(["revoke", "lost authority", "shutdown"])("aborts and drains an unrespon
   const runtime = activate()!;
   add();
   const signal = await started;
+  const lease = db.prepare("SELECT lease_id FROM ledger_pending").pluck().all();
+  expect(lease).toEqual([expect.any(String)]);
   if (reason === "revoke") lifetime.abort();
   else if (reason === "lost authority") {
     host.kind = "worker";
@@ -209,7 +256,7 @@ it.each(["revoke", "lost authority", "shutdown"])("aborts and drains an unrespon
   expect(signal.aborted).toBe(true);
   await runtime.drain();
   expect(runtime.status({ action: "status", op: "refresh" }, ctx).isError).toBe(true);
-  expect(db.prepare("SELECT lease_id FROM ledger_pending").pluck().all()).toEqual([null]);
+  expect(db.prepare("SELECT lease_id FROM ledger_pending").pluck().all()).toEqual(lease);
   expect(notices()).toEqual([]);
 });
 

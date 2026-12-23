@@ -3,7 +3,7 @@ import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { openDbAt, paths } from "../index";
-import { appendEvent, listEvents, eventCountsByTool, bus, type RunEvent } from "../events";
+import { appendEvent, listEvents, bus, type RunEvent } from "../events";
 
 let dbPath: string;
 afterEach(() => { for (const s of ["", "-wal", "-shm"]) rmSync(`${dbPath}${s}`, { force: true }); });
@@ -40,15 +40,4 @@ describe("events log (producer + tracking readers)", () => {
     db.close();
   });
 
-  it("counts events per tool", () => {
-    const db = mkdb();
-    appendEvent(db, { sessionId: "s3", ts: 1, phase: "before", tool: "read" });
-    appendEvent(db, { sessionId: "s3", ts: 2, phase: "after", tool: "read" });
-    appendEvent(db, { sessionId: "s3", ts: 3, phase: "before", tool: "edit" });
-    const counts = eventCountsByTool(db);
-    const byTool = Object.fromEntries(counts.map((c) => [c.tool, c.count]));
-    expect(byTool.read).toBe(2);
-    expect(byTool.edit).toBe(1);
-    db.close();
-  });
 });

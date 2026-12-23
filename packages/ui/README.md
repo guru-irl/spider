@@ -7,8 +7,7 @@ This package holds the rendering functions and reusable TUI components for Spide
 This package owns these parts:
 
 - The rendering logic for spider's tool-result bodies, including `exec`, `exec_file`, `batch`, `index`, `fetch`, and `message`. The host renders Ledger tool cards from bounded results.
-- The control screens. These are pure model builders and renderers for stats, the insights
-  view (the learning graph), the model catalog, and config.
+- The control screens. These are pure model builders and renderers for stats, the model catalog, and config.
 - The agent store turns `run_events` into snapshots for the dock, table, list, and grid.
 - Small generic components that the parts above share: a braille spinner, a progress bar, a
   diff view, and a fixed-width table.
@@ -47,7 +46,7 @@ This package does not do the following, by design:
 | File | What it does |
 | --- | --- |
 | `component.ts` | Defines `Component`. |
-| `index.ts` | Barrel export. Also defines an earlier Component-builder API that is still in use (`theme`, `SectionRule`, `Panel`, `StatusLine`, `LiveWidget`). It is older than the per-action renderers (see Notes). |
+| `index.ts` | Barrel export. Also defines an earlier Component-builder API that is still in use (`theme`, `SectionRule`, `Panel`). It is older than the per-action renderers (see Notes). |
 
 **`renderers/` (tool-result bodies, one per action)**
 
@@ -66,7 +65,6 @@ This package does not do the following, by design:
 | `ledger-status.ts` | Renders a published status page supplied by the host. |
 | `stats-collect.ts` | `summarizeStats` combines raw row counts and per-model timing samples into a token-savings estimate and per-model totals. |
 | `stats-view.ts` | `renderStats` and `StatsView` show token savings, row counts, and a per-model table. |
-| `insights-view.ts` | `renderInsights` and `InsightsView` show the organism's learning graph as a stats line, a node list, and an edge list. Both lists have a length cap. |
 | `models-model.ts` | Exports `catalogRows`, `resolveDefault`, `MODEL_ROLES`, `CONFIGURABLE_MODEL_ROLES`, `isAgentModelRole` and `ModelThinkingDisplay`. The module groups the model catalog by tier and marks which entries are configured role defaults. |
 | `models-view.ts` | `renderAssignments` aligns agent and automation assignments and expands to show provider references, sources and supported levels. `renderModels` still displays saved catalog results. |
 | `config-schema.ts` | Exports `CONFIG_SCHEMA`, `createConfigSchema`, `getField` and `coerce`. These define the declarative schema, with reviewer thinking enums that host injects, and convert strings to typed values with min, max and enum checks. |
@@ -84,7 +82,6 @@ This package does not do the following, by design:
 | `agents-table.ts` | `AgentsTable` renders the covering table and gives the host the selected run ID. It keeps the selected row when the host returns from the run view. |
 | `agent-list.ts` | `AgentList` is an agent selector with no frame, driven by the arrow keys. Enter opens an agent and Escape closes the list. |
 | `grid-cell.ts` | `renderGridCell` and `wrapText` draw one multi-line cell of the live agents grid (header, meta line, task, and the tail of recent activity). |
-| `coalesce.ts` | `FrameScheduler` merges repeated repaint requests into at most one flush per frame interval. |
 | `diff.ts` | `diffLines`/`hasChanges` diff lines by index, so a repaint can be skipped when nothing changed. |
 
 **`components/` (generic building blocks)**
@@ -93,7 +90,6 @@ This package does not do the following, by design:
 | --- | --- |
 | `spinner.ts` | Time-based frames for the footer moon and the running-agent robot. |
 | `progress-bar.ts` | `renderProgressBar` draws a bar of filled and empty characters sized to a value/max ratio. |
-| `diff-view.ts` | `renderDiffView` draws add, remove and context hunks, each with theme-token colors and a prefix character. |
 | `table.ts` | `renderTable` draws a table with aligned columns. To fit a width budget, it shrinks columns from right to left. |
 
 ## Public surface
@@ -108,8 +104,6 @@ The exports below come from `packages/ui/src/index.ts`.
 | `theme` | The original token lookup (`glyph: "◆"`, `token("rule") === "─"`, and `""` for everything else). Only `SectionRule` uses it. |
 | `SectionRule(title?)` | A full-width rule Component with the selected logo in its title: `◆ title ──────` in text style. For overlays only (see Notes). |
 | `Panel(opts)` | An optional `SectionRule` header plus body lines clamped to the width. `@spider/memory` and `@spider/context` use it for their own result bodies. |
-| `StatusLine(opts)` | A line with a left part and a right part and a padded gap between them. |
-| `LiveWidget(source, render)` | Wraps a `render(width)` function so that it recomputes only when `source.subscribe` signals a change or the width changes. |
 
 **Subagents footer and live grid**
 
@@ -117,7 +111,6 @@ The exports below come from `packages/ui/src/index.ts`.
 | --- | --- |
 | `AgentStatus`, `RunRow`, `AgentSnapshot`, `HandoffEdge`, `RunSource`, `ThemeAdapter`, `GridLayout`, `LineChange`, `LineDiff`, `RunEvent` (types), `STATUS_GLYPH`, `statusToken` | The shared agent data model. `@spider/host` implements `RunSource` to read the session's database. |
 | `AgentStore`, `projectRow`, `applyEvent` | The client-side store. `projectRow` turns a DB row into a snapshot. `applyEvent` adds one `run_events` row to a snapshot's activity tail. `AgentStore` handles subscription, pinning, selection, and removal. |
-| `FrameScheduler` | Merges repaint requests within each frame. |
 | `diffLines`, `hasChanges` | A line-level diff that tells whether a repaint is needed. |
 | `AgentsTable` | The covering, selectable table of active and retained runs. |
 | `AgentFooter`, `formatDuration`, `formatAgentLine` | The live footer widget and its formatting helpers. |
@@ -126,7 +119,6 @@ The exports below come from `packages/ui/src/index.ts`.
 | `ReaderPane` | A scrollable rectangle. The host uses it for the child transcript in the run view. |
 | `moonFrame`, `MOON_CYCLE_MS` | The activity frame and cycle for the usage footer. |
 | `renderProgressBar` | A progress bar of filled and empty characters. |
-| `renderDiffView` | Colored diff hunks. |
 | `renderTable` | A table with aligned columns that shrink to fit the width (`renderStats` uses it). |
 
 **Per-action renderers**
@@ -145,7 +137,6 @@ The exports below come from `packages/ui/src/index.ts`.
 | --- | --- |
 | `summarizeStats`, `StatsInput`, `StatsSummary`, `ModelStatRow` | Pure stats aggregation and the token-savings estimate. |
 | `renderStats`, `StatsView` | The stats body, and a component wrapper that caches it by width. |
-| `renderInsights`, `InsightsView`, `InsightGraphView` | The learning-graph body and its wrapper. |
 | `catalogRows`, `resolveDefault`, `MODEL_ROLES`, `CONFIGURABLE_MODEL_ROLES`, `isAgentModelRole`, `CatalogRow`, `TierGroup`, `ModelThinkingDisplay` | Groups the model catalog and resolves role defaults. |
 | `renderModels`, `ModelsView` | The model catalog body and its wrapper. |
 | `CONFIG_SCHEMA`, `createConfigSchema`, `getField`, `coerce`, `ConfigField`, `ConfigGroup`, `ConfigFieldType` | The config schema and value conversion. |
@@ -179,13 +170,13 @@ Four packages import from `@spider/ui`. `@spider/host` is the main user:
   `MODEL_ROLES`, `getField`, and `coerce`.
 - `packages/host/src/agents/agents-ui.ts` mounts the dock and the Agents table. It opens the host's `run-view/` when a row is selected.
 
-`@spider/context` and `@spider/memory` import the `Component` type and the `Panel` and `StatusLine` builders from `index.ts` to build their own result bodies.
+`@spider/context` and `@spider/memory` import the `Component` type and the `Panel` builder from `index.ts` to build their own result bodies.
 
 In a request, this package comes last. An action handler in `@spider/context`, `@spider/memory`, `@spider/ledger`, or `@spider/subagents` returns plain data. `@spider/host` prepares that data for the model in `result.ts`, which removes ANSI codes. Separately, host turns the same data into a themed body using a `ThemeAdapter` and the terminal width. The subagents footer and grid receive pushed events. `AgentStore` subscribes to the `run_events` bus, and the dock and Agents table repaint as events arrive.
 
 ## Notes
 
-- This package has two generations of Component builders. `@spider/memory` and `@spider/context` use the original builders (`theme`, `SectionRule`, `Panel`, `StatusLine`, `LiveWidget` in `index.ts`). `@spider/host` also calls the newer pure renderers and screens. `LiveWidget` and the capitalized `SectionRule` are exported and have unit tests; no package outside this one imports them.
+- This package has two generations of Component builders. `@spider/memory` and `@spider/context` use the original builders (`theme`, `SectionRule`, `Panel` in `index.ts`). `@spider/host` also calls the newer pure renderers and screens.
 - `card()` (with the glyph in its title) and `sectionRule()` (with no glyph) look alike, but
   they belong in different places. `card()` is for standalone overlays that have no outer tool
   frame (mounted through `ctx.ui.custom`). Inside a tool-result renderer it would repeat pi's

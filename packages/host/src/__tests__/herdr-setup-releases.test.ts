@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
-import { createHash } from 'node:crypto';
 import { afterEach, expect, test, vi } from 'vitest';
 import { cp, readFile, writeFile, rm } from 'node:fs/promises';
 import { basename, join } from 'node:path';
@@ -9,9 +8,6 @@ import { runHerdrCli, type HerdrCliPorts } from '../../../herdr/src/setup/cli.js
 import * as upgradeCheckpoint from '../../../herdr/src/setup/checkpoint.js';
 import type { DoctorItem } from '../../../herdr/src/setup/doctor.js';
 import { setupHerdr, type SetupParts } from '../../../herdr/src/setup/installer.js';
-import { loadSpacesAFiles } from '../../../herdr/src/__tests__/spaces-a-fixture.js';
-import { replaySpacesBRecipe } from '../../../herdr/src/__tests__/spaces-b-fixture.js';
-import { italicizeClone } from '../../../herdr/src/look/sharp-icons.js';
 import { cleanup } from './herdr-setup-fixture.js';
 import { localRelease, fastRelease, lookRelease, verifyItem, nativeKeysFixture, seedUnboundNativeKeys } from './herdr-setup-release-speed-fixture.js';
 
@@ -23,8 +19,11 @@ afterEach(async () => {
   try { for (const close of cleanup.splice(0).reverse()) await close(); }
   finally { vi.restoreAllMocks(); vi.unstubAllEnvs(); }
 });
-test('0.1.18 upgrades owned 0.1.13 clones and backs up the old tabs bytes', async () => {
-  const f = await fastRelease('0.1.13'), home = f.h.directories.app;
+test('upgrades previously owned clones and backs up the old tabs bytes', async () => {
+  const f = await fastRelease('0.1.21'), home = f.h.directories.app;
+  const packagedTab = join(f.root, 'packages/herdr/assets/mods/spider-tabs/main.js');
+  const finishedTab = await readFile(packagedTab);
+  await writeFile(packagedTab, Buffer.concat([finishedTab, Buffer.from('\n// older installed source\n')]));
   const verify = verifyItem(f.ports, 'clones');
   await setupHerdr(f.request, { ...f.parts, verify });
   const tabSource = join(home, 'mods/spider-tabs/main.js');
@@ -32,10 +31,8 @@ test('0.1.18 upgrades owned 0.1.13 clones and backs up the old tabs bytes', asyn
   const checkpointPath = join(f.request.journalRoot, 'checkpoint.json');
   const before = await readFile(checkpointPath);
 
-  // Simulate an app update: stock files change, but Spider's installed copies do not.
-  await cp(new URL('../../../herdr/src/__tests__/fixtures/herdr-0.1.18/mods/', import.meta.url), join(home, 'mods'), { recursive: true });
-  const binary = f.request.config.app.binary;
-  await writeFile(binary, (await readFile(binary, 'utf8')).replace('herdr-app 0.1.13', 'herdr-app 0.1.18'));
+  // Simulate a package and app update; Spider's previously installed copy stays unchanged.
+  await writeFile(packagedTab, finishedTab);
 
   const preview = { ...f.request, dryRun: true };
   const plan = await setupHerdr(preview, await f.ports.setupParts(preview));
@@ -46,7 +43,7 @@ test('0.1.18 upgrades owned 0.1.13 clones and backs up the old tabs bytes', asyn
   expect(await readFile(checkpointPath)).toEqual(before);
 
   await setupHerdr(f.request, { ...await f.ports.setupParts(f.request), verify });
-  expect(JSON.parse(await readFile(join(home, 'mods/spider-tabs/mod.json'), 'utf8')).clonedFrom).toEqual({ name: 'tabs', version: '0.1.18' });
+  expect(JSON.parse(await readFile(join(home, 'mods/spider-tabs/mod.json'), 'utf8')).clonedFrom).toEqual({ name: 'tabs', version: '0.1.21' });
   expect(await readFile(tabSource)).not.toEqual(previous);
   const checkpoint = await upgradeCheckpoint.readCheckpoint(f.request.journalRoot);
   expect(checkpoint?.state).toBe('complete');
@@ -55,47 +52,25 @@ test('0.1.18 upgrades owned 0.1.13 clones and backs up the old tabs bytes', asyn
   expect(await upgradeCheckpoint.checkpointBytes(f.request.journalRoot, saved!)).toEqual(previous);
 });
 
-function stagedMain(mod: string, source: string): string {
-  const italic = ['agents', 'spaces', 'pane', 'tabs'].includes(mod) ? italicizeClone(source, mod) : source;
-  const sharp = italic.replaceAll('mods/workspace-chrome/', 'mods/spider-chrome/').replaceAll('mods/pane/close.svg', 'mods/spider-chrome/x.svg');
-  return mod === 'pane' ? sharp.replaceAll('mods/spider-chrome/terminal.svg', 'mods/workspace-chrome/terminal.svg') : sharp;
-}
-
-for (const version of ['0.1.13', '0.1.16', '0.1.18'] as const) {
-  test(`${version} production setup stages the complete A and B result and doctor checks its release`, async () => {
+for (const version of ['0.1.21'] as const) {
+  test(`${version} production setup stages finished files and doctor checks them`, async () => {
     const f = await lookRelease(version), home = f.h.directories.app;
     const names = (await f.parts.preflight(f.request)).mods.map(copy => basename(copy.directory));
-    const records = JSON.parse(await readFile(join(f.root, 'packages/herdr/assets/look/cross-machine-patches.json'), 'utf8')).versions[version];
-    const expected = replaySpacesBRecipe(version, loadSpacesAFiles(version), records);
     const stockToast = await readFile(join(home, 'mods/toast/main.js'));
     expect(names.filter(name => name === 'spider-menu')).toHaveLength(1);
     expect(names.filter(name => name === 'spider-new-menu')).toHaveLength(1);
     await setupHerdr(f.request, { ...f.parts, verify: verifyItem(f.ports, 'clones') });
-    expect(await readFile(join(home, 'mods/spider-new-menu/main.js'), 'utf8')).toBe(stagedMain('new-menu', expected['new-menu']!['main.js']!));
-    for (const mod of ['agents', 'spaces', 'pane', 'tabs', 'workspace-chrome', 'menu', 'new-menu']) {
-      const clone = mod === 'workspace-chrome' ? 'spider-chrome' : `spider-${mod}`;
-      const manifest = JSON.parse(await readFile(join(home, 'mods', clone, 'mod.json'), 'utf8'));
-      expect(manifest.clonedFrom).toEqual({ name: mod, version });
-      const main = await readFile(join(home, 'mods', clone, 'main.js'), 'utf8');
-      expect(manifest.patchState.version).toBe(1);
-      const files = Object.keys(expected[mod]!);
-      if (mod === 'workspace-chrome') files.push('spider-mark.svg', 'spider-mark-light.svg', 'spider-wordmark.svg');
-      expect(Object.keys(manifest.patchState.files).sort()).toEqual(files.sort());
-      for (const [file, hash] of Object.entries(manifest.patchState.files)) {
-        // The serialized manifest also carries clone metadata, so hash the recipe manifest instead.
-        const bytes = file === 'mod.json' ? expected[mod]![file]! : await readFile(join(home, 'mods', clone, file));
-        expect(hash, `${mod}/${file}`).toBe(createHash('sha256').update(bytes).digest('hex'));
-      }
-      if (mod !== 'agents') expect(main).toBe(stagedMain(mod, expected[mod]!['main.js']!));
-      else {
-        expect(main).toContain('spider-look:a-notification-arrival');
-        expect(main).toContain('spider-look:a-notification-import');
-        expect(manifest.capabilities).toEqual({ clipboard: { write: true } });
+    for (const clone of ['spider-agents', 'spider-spaces', 'spider-pane', 'spider-tabs', 'spider-chrome', 'spider-menu', 'spider-new-menu']) {
+      for (const file of ['main.js', 'mod.json']) {
+        expect(await readFile(join(home, 'mods', clone, file))).toEqual(await readFile(join(f.root, 'packages/herdr/assets/mods', clone, file)));
       }
     }
+    const agents = await readFile(join(home, 'mods/spider-agents/main.js'), 'utf8');
+    expect(agents).toContain('spider-look:a-notification-arrival');
+    expect(agents).toContain('spider-look:a-notification-import');
     const layout = JSON.parse(await readFile(join(home, 'layouts/Spider.json'), 'utf8'));
     expect(layout.terminal_menu).toBe('spider-menu');
-    const hasNativeToast = version !== '0.1.13';
+    const hasNativeToast = true;
     expect(layout.toast).toBe(hasNativeToast ? 'spider-toast' : undefined);
     expect(layout.window_blur).toBe(hasNativeToast ? true : undefined);
     const work = layout.children.find((node: { id: string }) => node.id === 'work');
@@ -104,7 +79,7 @@ for (const version of ['0.1.13', '0.1.16', '0.1.18'] as const) {
     expect(pane.border).toMatchObject({ width: 0.5, color: '#58585b' });
     expect(pane.focus).toMatchObject({ width: 0.5, color: 'accent' });
     expect(await readFile(join(home, 'mods/toast/main.js'))).toEqual(stockToast);
-    if (hasNativeToast) expect(await readFile(join(home, 'mods/spider-toast/main.js'), 'utf8')).toBe(expected['spider-toast']!['main.js']);
+    if (hasNativeToast) expect(await readFile(join(home, 'mods/spider-toast/main.js'))).toEqual(await readFile(join(f.root, 'packages/herdr/assets/toast/main.js')));
     const doctor = await f.ports.doctorParts(f.request);
     for (const item of ['mods', 'clones', 'patch-version', 'layout-theme'] as const) expect((await doctor.inspect(item, f.request)).failures).toEqual([]);
     layout.window_blur = !hasNativeToast;

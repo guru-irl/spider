@@ -1,12 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { cardTitleIcon, icon, type IconRole } from "../icons.js";
-import { Panel, SectionRule, StatusLine } from "../index.js";
+import { Panel, SectionRule } from "../index.js";
 import { formatAgentLine } from "../agents/footer.js";
 import { card, fitResultLines, statusIcon } from "../renderers/types.js";
 import { renderKillResult } from "../renderers/kill.js";
 import { renderIndexResult } from "../renderers/index-fetch.js";
-import { renderInsights } from "../screens/insights-view.js";
 import { renderMessageResult } from "../renderers/message.js";
 import { renderExecCall, renderExecResult } from "../renderers/exec.js";
 import { renderGridCell } from "../agents/grid-cell.js";
@@ -97,7 +96,6 @@ describe("icon styles in rendered rows", () => {
       expect(visibleWidth(line)).toBe(40);
     }
     expect(visibleWidth(Panel({ body: ["色".repeat(12)], iconStyle: style }).render(10)[0])).toBeLessThanOrEqual(10);
-    expect(visibleWidth(StatusLine({ left: "色", right: "値" }).render(10)[0])).toBeLessThanOrEqual(10);
   });
 
   it("uses the web in the exec title and the ASCII prompt on the command row", () => {
@@ -227,17 +225,16 @@ describe("icon styles in rendered rows", () => {
     expect(rows).toEqual(["    first", "    second", "    third"]);
   });
 
-  it("indents details in kill, index, and insights cards", () => {
+  it("indents details in kill and index cards", () => {
     const render = (style: "text" | "nerd") => {
       const th = theme(style);
       return [
         renderKillResult({ requested: "one", killed: [{ runId: "one", name: "scribe", outcome: "failed", via: "none", lastActivity: "reading" }] }, { theme: th, width: 100 }).join("\n"),
         renderIndexResult({ kind: "fetch", source: "docs", targets: ["one"], chunks: 1, embedded: 1 }, { theme: th, width: 100 }).join("\n"),
-        renderInsights({ nodes: Array.from({ length: 10 }, (_, i) => ({ id: String(i), label: `node${i}`, kind: "test" })), edges: [], stats: { nodes: 10, edges: 0, linkedPct: 0 } } as never, th, 100, false, true).join("\n"),
       ];
     };
     const text = render("text"), nerd = render("nerd");
-    for (const [i, detail] of ["was: reading", "1 chunks", "… 2 more"].entries()) {
+    for (const [i, detail] of ["was: reading", "1 chunks"].entries()) {
       const detailIndent = /^ {4}\S/u;
       expect(nerd[i].split("\n").find(row => row.includes(detail))).toMatch(detailIndent);
       expect(text[i].split("\n").find(row => row.includes(detail))).toMatch(detailIndent);

@@ -1,0 +1,544 @@
+import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { afterAll, beforeAll, expect, it, vi } from 'vitest';
+import { migrate, openDb, openDbReadOnly, resolveProjectReadOnlyIn } from '@spider/db-core';
+import { assertStartupUpgradeSafe, readPlan, readUpgrade } from '@spider/db-core/roam/upgrade-state';
+import { canonicalScopedJson } from '@spider/db-core/roam/scoped-prefix';
+import { evidenceDigest } from '@spider/db-core/roam/upgrade-evidence';
+import { HUB, BOX, nativeInput, WORK_KEY } from '../../../db-core/src/__tests__/fixtures/upgrade-plan';
+import { createReplica } from '../../../db-core/src/__tests__/roam-v14-replica';
+import { commitChange, readWork } from '../../../ledger/src/store';
+import { createLedgerAuthority } from '../../../host/src/ledger/authority';
+import { backupStores, collectStores, convertStores, restoreStores } from '../deploy-min-data';
+import type { MigratedStore } from '../deploy-min-facts';
+import { proveStore, upgradePlan } from '../ledger-upgrade-sync';
+import { decode, encode, runDeploySite, writeMigratedReport, type Site } from '../deploy-min-site';
+
+beforeAll(() => vi.stubEnv('GIT_CEILING_DIRECTORIES', process.env.SPIDER_GLOBAL_ROOT!));
+afterAll(() => vi.unstubAllEnvs());
+
+function rows(path: string) {
+  const db = openDbReadOnly(path)!;
+  try {
+    const tables = (db.prepare('PRAGMA table_list').all() as { schema: string; name: string; type: string }[])
+      .filter(table => table.schema === 'main' && (table.type === 'table' || table.type === 'virtual') &&
+        (table.name.startsWith('ledger_') || ['roam_ledger_upgrade', 'session_bindings', 'roam_store_links',
+          'roam_folder_associations', 'roam_workspace_maps', 'roam_repo_maps'].includes(table.name)));
+    return Object.fromEntries(tables.map(({ name }) => [name,
+      db.prepare(`SELECT * FROM "${name}"`).all().map(row => JSON.stringify(row)).sort()]));
+  } finally { db.close(); }
+}
+
+function rowDigest(path: string) {
+  return createHash('sha256').update(JSON.stringify(rows(path))).digest('hex');
+}
+
+function migrated(invalidHeldText = false) {
+  const { sources: [source], control, root, workFiles: [work] } = nativeInput(true);
+  chmodSync(join(source.globalRoot, 'roam'), 0o700);
+  const catalog = openDb(join(source.globalRoot, 'spider.db'));
+  catalog.exec('UPDATE roam_meta SET capture_enabled=1');
+  catalog.close();
+  const old = openDb(work);
+  old.exec(`INSERT INTO todos(uuid,session_id,seq,text,created_at) VALUES ('${'b'.repeat(32)}','orphan',1,${invalidHeldText ? "CAST(X'618062' AS TEXT)" : "'held'"},2)`);
+  old.close();
+  const repo = openDb(source.repos[0].path);
+  repo.exec(`CREATE TABLE todos(id INTEGER PRIMARY KEY,uuid TEXT,session_id TEXT,seq INTEGER,text TEXT,done INTEGER,created_at INTEGER,updated_at INTEGER);
+    INSERT INTO todos VALUES (1,'${'c'.repeat(32)}','orphan',1,'held in repo',0,2,NULL)`);
+  repo.close();
+  const originals = backupStores(source.globalRoot, control, false);
+  const part = collectStores(source.globalRoot, control, HUB, originals, false);
+  const homes = convertStores([part], HUB, 'fixture', null);
+  convertStores([part], HUB, 'fixture', homes);
+  const db = openDb(work);
+  try {
+    const project = readUpgrade(db).key;
+    const id = db.prepare('SELECT id FROM ledger_work').pluck().get() as string;
+    vi.setSystemTime(new Date('2026-01-02T03:04:05.000Z'));
+    try {
+      commitChange(db, { project, sessionId: 'parent' },
+        { op: 'update', id, expectedRevision: 1, operationId: 'later', reason: 'Edit', next: 'Next' });
+    } finally { vi.useRealTimers(); }
+  } finally { db.close(); }
+  const dir = join(root, 'redeploy');
+  mkdirSync(dir);
+  return { source, work, dir, originals };
+}
+
+function files(path: string) {
+  return ['', '-wal'].map(suffix => {
+    try { return createHash('sha256').update(readFileSync(path + suffix)).digest('hex'); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null; throw error; }
+  });
+}
+
+type Report = MigratedStore;
+
+it.each([false, true])('reports and leaves migrated stores unchanged through all data steps (trial=%s)', async trial => {
+  const { source, work, dir } = migrated();
+  const stores = backupStores(source.globalRoot, dir, trial);
+  const site: Site = { root: source.globalRoot, dir, trial, machine: HUB, alias: 'hub', pkg: dir,
+    agentDir: dir, controller: '', run: 'redeploy' };
+  writeFileSync(join(dir, 'stores.json'), JSON.stringify(stores));
+  const before = stores.map(store => ({ live: rowDigest(store.path), target: rowDigest(store.target), bytes: files(store.path) }));
+  const unchanged = () => {
+    for (const [index, store] of stores.entries()) {
+      expect(rowDigest(store.path)).toBe(before[index].live);
+      expect(rowDigest(store.target)).toBe(before[index].target);
+      expect(files(store.path)).toEqual(before[index].bytes);
+    }
+  };
+  await runDeploySite(site, 'collect');
+  unchanged();
+  const part = decode<{ alreadyMigrated: Report[] }>(readFileSync(join(dir, 'part.gz')));
+  expect(part.alreadyMigrated).toHaveLength(stores.length);
+  expect(part.alreadyMigrated.find(store => store.path === work)).toEqual({ path: work, scope: 'worktree',
+    status: 'already migrated', openWork: 1, heldRows: 1, events: 2, newestEvent: '2026-01-02T03:04:05.000Z' });
+  for (const store of stores.filter(store => store.path !== work)) expect(part.alreadyMigrated).toContainEqual({
+    path: store.path, scope: store.scope, status: 'already migrated', openWork: 0,
+    heldRows: store.scope === 'repo' ? 1 : 0, events: 0, newestEvent: null });
+  writeFileSync(join(dir, 'parts.gz'), encode([part]));
+  await runDeploySite(site, 'convert');
+  unchanged();
+  writeFileSync(join(dir, 'all-homes.gz'), readFileSync(join(dir, 'homes.gz')));
+  await runDeploySite(site, 'repos');
+  unchanged();
+});
+
+function registerForeign(root: string, dir: string) {
+  const project = join(dir, 'foreign'), path = join(project, '.spider/project.db');
+  mkdirSync(join(project, '.spider'), { recursive: true });
+  const foreign = openDb(path);
+  try { migrate(foreign, 'worktree', { machineId: BOX, globalRoot: root }); }
+  finally { foreign.close(); }
+  const global = openDb(join(root, 'spider.db'));
+  try {
+    global.prepare('INSERT INTO projects(project_key,real_path,db_path,created_at,last_seen_at) VALUES (?,?,?,1,1)')
+      .run(project, project, path);
+  } finally { global.close(); }
+  return path;
+}
+
+it.each([[false, null], [true, null], [false, WORK_KEY]] as const)(
+  'backs up but skips a valid unlinked foreign store (trial=%s, key=%s)', (trial, key) => {
+    const { source: { globalRoot }, dir } = migrated();
+    const path = registerForeign(globalRoot, dir);
+    if (key) {
+      const db = openDb(path);
+      try { db.prepare('UPDATE roam_meta SET store_key=?').run(key); }
+      finally { db.close(); }
+    }
+    const stores = backupStores(globalRoot, dir, trial);
+    const foreign = stores.find(store => store.path === path)!;
+    const before = files(path);
+    expect(files(foreign.backup)).toEqual(before);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const part = collectStores(globalRoot, dir, HUB, stores, trial);
+      expect(warn.mock.calls).toEqual([[expect.stringContaining(path)]]);
+      expect(part.alreadyMigrated.map(store => store.path)).toEqual(stores.filter(store => store !== foreign).map(store => store.path));
+      const report = writeMigratedReport(dir, [part], [HUB]);
+      expect(readFileSync(report, 'utf8')).not.toContain(path);
+      const homes = convertStores([part], HUB, 'fixture', null, stores);
+      convertStores([part], HUB, 'fixture', homes, stores);
+      restoreStores(stores);
+      // SQLite can create an empty WAL on read-only opens; only compare data bytes.
+      const empty = createHash('sha256').digest('hex');
+      expect(files(path).map(hash => hash === empty ? null : hash)).toEqual(before);
+    } finally { warn.mockRestore(); }
+  },
+);
+
+it.each(['linked file', 'planned key', 'sync key', 'partial migration', 'held-row mismatch', 'damaged layout', 'changed trial copy'])(
+  'still refuses a foreign store with a %s', reason => {
+    const { source: { globalRoot }, work, dir } = migrated();
+    const path = registerForeign(globalRoot, dir);
+    const global = openDb(join(globalRoot, 'spider.db')), foreign = openDb(path);
+    try {
+      if (reason === 'linked file') {
+        global.prepare(`INSERT INTO roam_store_links VALUES (?,?,'native',?,'stream','dev','ino')`).run(WORK_KEY, path, HUB);
+      } else if (reason === 'planned key' || reason === 'sync key') {
+        foreign.prepare('UPDATE roam_meta SET store_key=?').run(WORK_KEY);
+        if (reason === 'planned key') {
+          const plan = readPlan(global);
+          const holders = [...plan.holders, { key: WORK_KEY, machine: HUB, instance: '0'.repeat(64), stream: HUB }];
+          global.prepare('UPDATE roam_ledger_upgrade SET proof=? WHERE k=?')
+            .run(canonicalScopedJson({ version: 1, value: { ...plan, holders } }), '["plan"]');
+        } else {
+          const local = openDb(work);
+          try { local.prepare('UPDATE roam_meta SET store_key=?').run(WORK_KEY); }
+          finally { local.close(); }
+        }
+      } else if (reason === 'partial migration') foreign.exec('DELETE FROM roam_ledger_upgrade');
+      else if (reason === 'damaged layout') foreign.exec('DROP TABLE roam_cursors');
+      else if (reason === 'held-row mismatch') {
+        foreign.prepare('ATTACH DATABASE ? AS original').run(work);
+        foreign.exec('CREATE TABLE main.ledger_held_todos AS SELECT * FROM original.ledger_held_todos');
+      }
+    } finally { foreign.close(); global.close(); }
+    const trial = reason === 'changed trial copy';
+    const stores = backupStores(globalRoot, dir, trial);
+    if (trial) {
+      const target = openDb(stores.find(store => store.path === path)!.target);
+      try { target.exec("INSERT INTO sessions(id,started_at) VALUES ('changed',1)"); }
+      finally { target.close(); }
+    }
+    expect(() => collectStores(globalRoot, dir, HUB, stores, trial)).toThrow(path);
+  },
+);
+
+it('refuses a skipped foreign store changed after collection', () => {
+  const { source: { globalRoot }, dir } = migrated();
+  const path = registerForeign(globalRoot, dir);
+  const stores = backupStores(globalRoot, dir, false);
+  const part = collectStores(globalRoot, dir, HUB, stores, false);
+  const db = openDb(path);
+  try { db.exec("INSERT INTO sessions(id,started_at) VALUES ('changed',1)"); }
+  finally { db.close(); }
+  expect(() => convertStores([part], HUB, 'fixture', null, stores)).toThrow(path);
+});
+
+it('refuses a legacy foreign store before converting a legacy cohort', () => {
+  const { sources: [{ globalRoot }], control, workFiles: [work] } = nativeInput(false);
+  const db = openDb(work);
+  try { db.prepare('UPDATE roam_meta SET machine_id=?').run(BOX); }
+  finally { db.close(); }
+  const stores = backupStores(globalRoot, control, false);
+  expect(() => collectStores(globalRoot, control, HUB, stores, false)).toThrow(`Cannot collect store ${work}: Store identity changed`);
+});
+
+it.each([false, true])('keeps committed Ledger WAL frames intact (trial=%s)', trial => {
+  const { source, work, dir } = migrated();
+  const reader = openDbReadOnly(work)!;
+  try {
+    reader.raw.exec('BEGIN');
+    reader.prepare('SELECT count(*) FROM ledger_work').get();
+    const writer = openDb(work, { checkpointOnClose: false });
+    try {
+      const project = readUpgrade(writer).key;
+      const id = writer.prepare('SELECT id FROM ledger_work').pluck().get() as string;
+      commitChange(writer, { project, sessionId: 'parent' },
+        { op: 'update', id, expectedRevision: 2, operationId: 'in-wal', reason: 'Edit', next: 'Later' });
+    } finally { writer.close(); }
+    expect(statSync(work + '-wal').size).toBeGreaterThan(0);
+    const stores = backupStores(source.globalRoot, dir, trial);
+    const before = files(work), logical = rows(work);
+    const part = collectStores(source.globalRoot, dir, HUB, stores, trial);
+    expect(part.alreadyMigrated.find(item => item.path === work)?.events).toBe(3);
+    const homes = convertStores([part], HUB, 'fixture', null, stores);
+    convertStores([part], HUB, 'fixture', homes, stores);
+    expect(rows(work)).toEqual(logical);
+    expect(files(work)).toEqual(before);
+  } finally { if (reader.raw.inTransaction) reader.raw.exec('ROLLBACK'); reader.close(); }
+});
+
+it('checks an uncheckpointed WAL without a surviving SQLite connection', () => {
+  const { source, work, dir } = migrated();
+  const reader = openDbReadOnly(work)!;
+  try {
+    reader.raw.exec('BEGIN');
+    reader.prepare('SELECT count(*) FROM ledger_work').get();
+    const writer = openDb(work, { checkpointOnClose: false });
+    try {
+      const project = readUpgrade(writer).key;
+      const id = writer.prepare('SELECT id FROM ledger_work').pluck().get() as string;
+      commitChange(writer, { project, sessionId: 'parent' },
+        { op: 'update', id, expectedRevision: 2, operationId: 'orphan-wal', reason: 'Edit', next: 'Later' });
+    } finally { writer.close(); }
+    copyFileSync(work, join(dir, 'saved-main'));
+    copyFileSync(work + '-wal', join(dir, 'saved-wal'));
+  } finally { if (reader.raw.inTransaction) reader.raw.exec('ROLLBACK'); reader.close(); }
+  copyFileSync(join(dir, 'saved-main'), work);
+  copyFileSync(join(dir, 'saved-wal'), work + '-wal');
+  if (existsSync(work + '-shm')) unlinkSync(work + '-shm');
+  const before = files(work), stores = backupStores(source.globalRoot, dir, true);
+  const part = collectStores(source.globalRoot, dir, HUB, stores, true);
+  expect(part.alreadyMigrated.find(item => item.path === work)?.events).toBe(3);
+  const homes = convertStores([part], HUB, 'fixture', null, stores);
+  convertStores([part], HUB, 'fixture', homes, stores);
+  expect(files(work)).toEqual(before);
+});
+
+it('leaves a migrated roaming worktree and its later Ledger event unchanged', async () => {
+  const { sources: [source], control, root, workFiles: [work] } = nativeInput(false);
+  chmodSync(join(source.globalRoot, 'roam'), 0o700);
+  const catalog = openDb(join(source.globalRoot, 'spider.db'));
+  catalog.exec(`UPDATE roam_meta SET capture_enabled=1;
+    INSERT INTO session_homes(session_id,machine_id,epoch,updated_at,state) VALUES ('parent','${HUB}',1,1,'running')`);
+  catalog.close();
+  const old = openDb(work);
+  old.exec(`UPDATE roam_meta SET store_key='${WORK_KEY}',capture_enabled=1;
+    INSERT INTO roam_sessions(session_id,epoch,state) VALUES ('parent',1,'active');
+    INSERT INTO todos(uuid,session_id,seq,text,created_at) VALUES ('${'a'.repeat(32)}','parent',1,'roaming work',2)`);
+  old.close();
+  const originals = backupStores(source.globalRoot, control, false);
+  const initial = collectStores(source.globalRoot, control, HUB, originals, false);
+  const homes = convertStores([initial], HUB, 'fixture', null);
+  convertStores([initial], HUB, 'fixture', homes);
+  const global = openDb(join(source.globalRoot, 'spider.db'));
+  const db = openDb(work);
+  try {
+    const plan = upgradePlan(global)!;
+    await proveStore({ globalDb: global, open: key => key === 'global' ? global : db,
+      async exchange() { throw Error('unexpected remote'); }, async transfer() { throw Error('unexpected remote'); } }, plan, WORK_KEY);
+    const id = db.prepare('SELECT id FROM ledger_work').pluck().get() as string;
+    vi.setSystemTime(new Date('2026-01-03T03:04:05.000Z'));
+    try { commitChange(db, { project: WORK_KEY, sessionId: 'parent' },
+      { op: 'update', id, expectedRevision: 1, operationId: 'later', reason: 'Edit', next: 'Next' }); }
+    finally { vi.useRealTimers(); }
+  } finally { db.close(); global.close(); }
+  const before = rows(work), dir = join(root, 'again');
+  mkdirSync(dir);
+  const stores = backupStores(source.globalRoot, dir, false);
+  const part = collectStores(source.globalRoot, dir, HUB, stores, false);
+  expect(part.alreadyMigrated.find(store => store.path === work)).toEqual({ path: work, scope: 'worktree',
+    status: 'already migrated', openWork: 1, heldRows: 0, events: 2, newestEvent: '2026-01-03T03:04:05.000Z' });
+  const nextHomes = convertStores([part], HUB, 'later release', null, stores);
+  convertStores([part], HUB, 'later release', nextHomes, stores);
+  expect(rows(work)).toEqual(before);
+});
+
+it('keeps stale native work visible and writable without repair', () => {
+  const { sources: [source], control, root, workFiles: [work] } = nativeInput(true);
+  const project = source.projects[0].project, stale = join(project, '.git');
+  execFileSync('git', ['init', '-q', project], { env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' } });
+  chmodSync(join(source.globalRoot, 'roam'), 0o700);
+  const global = openDb(join(source.globalRoot, 'spider.db'));
+  global.exec('UPDATE roam_meta SET capture_enabled=1');
+  global.prepare('UPDATE projects SET project_key=?,git_common_dir=? WHERE db_path=?').run(stale, stale, work);
+  global.prepare(`INSERT INTO projects(project_key,real_path,git_common_dir,repo_key,db_path,created_at,last_seen_at)
+    VALUES (?,?,?,?,?,1,2)`).run(project, project, stale, stale, work);
+  global.close();
+  const stores = backupStores(source.globalRoot, control, false);
+  const initial = collectStores(source.globalRoot, control, HUB, stores, false);
+  initial.files.find(item => item.path === work)!.project = stale;
+  const homes = convertStores([initial], HUB, 'fixture', null);
+  convertStores([initial], HUB, 'fixture', homes);
+  const before = rowDigest(work), dir = join(root, 'again');
+  mkdirSync(dir);
+  const current = backupStores(source.globalRoot, dir, false);
+  const part = collectStores(source.globalRoot, dir, HUB, current, false);
+  const nextHomes = convertStores([part], HUB, 'later release', null, current);
+  convertStores([part], HUB, 'later release', nextHomes, current);
+  expect(rowDigest(work)).toBe(before);
+  const catalog = openDb(join(source.globalRoot, 'spider.db'));
+  const db = openDb(work);
+  try {
+    const selected = resolveProjectReadOnlyIn(catalog, project, 'parent');
+    expect(selected).toMatchObject({ projectKey: project, dbPath: work });
+    let session = 'parent';
+    const ctx = { cwd: project, sessionManager: { getSessionId: () => session } };
+    const currentGrant = createLedgerAuthority(() => ({ kind: 'parent', ctx, db, project: selected }));
+    const grant = currentGrant()!;
+    expect(grant.owner.project).toBe(stale);
+    const id = db.prepare('SELECT id FROM ledger_work WHERE session_id=?').pluck().get('parent') as string;
+    expect(readWork(db, grant.owner, id).goal).toBe('local work');
+    commitChange(db, grant.owner, { op: 'record', id, operationId: 'native-edit', expectedRevision: 1, checkpoint: 'Checked' });
+    db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES ('second',1,?)").run(HUB);
+    session = 'second';
+    commitChange(db, currentGrant()!.owner, { op: 'add', operationId: 'second', goal: 'Second', doneWhen: 'Verified', next: 'Check' });
+    expect(db.prepare('SELECT DISTINCT project FROM ledger_owners').pluck().all()).toEqual([stale]);
+    expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
+  } finally { db.close(); catalog.close(); }
+});
+
+it('writes the counts from all sites to a private per-store report', () => {
+  const { dir } = migrated();
+  const store: Report = { path: '/fixture/store.db', scope: 'worktree', status: 'already migrated',
+    openWork: 3, heldRows: 2, events: 4, newestEvent: '2026-01-02T03:04:05.000Z' };
+  const second: Report = { path: '/fixture/second.db', scope: 'repo', status: 'already migrated',
+    openWork: 0, heldRows: 1, events: 0, newestEvent: null };
+  const untrusted = { ...second, machine: 'other-site.invalid' };
+  expect(() => writeMigratedReport(dir, [{ machine: HUB, alreadyMigrated: [store] }], [BOX])).toThrow(/machine/i);
+  const file = writeMigratedReport(dir, [{ machine: HUB, alreadyMigrated: [store] }, { machine: BOX, alreadyMigrated: [untrusted] }], [HUB, BOX]);
+  expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual([{ machine: HUB, ...store }, { machine: BOX, ...second }]);
+  expect(statSync(file).mode & 0o777).toBe(0o600);
+});
+
+it('refuses a schema 15 store with an unfinished native proof and names its path', () => {
+  const { source, work, dir } = migrated();
+  const db = openDb(work);
+  db.prepare('DELETE FROM roam_ledger_upgrade WHERE k=?').run('["native-readback"]');
+  db.close();
+  const before = rowDigest(work);
+  const stores = backupStores(source.globalRoot, dir, false);
+  expect(() => collectStores(source.globalRoot, dir, HUB, stores, false)).toThrow(work);
+  expect(rowDigest(work)).toBe(before);
+});
+
+it('excludes delivered work from the open Ledger count', () => {
+  const { source, work, dir } = migrated();
+  const db = openDb(work);
+  db.exec("UPDATE ledger_work SET state='delivered'");
+  db.close();
+  const stores = backupStores(source.globalRoot, dir, false);
+  const part = collectStores(source.globalRoot, dir, HUB, stores, false);
+  expect(part.alreadyMigrated.find(store => store.path === work)).toMatchObject({ openWork: 0, events: 2 });
+});
+
+it('accepts and preserves held originals containing invalid UTF-8 bytes', () => {
+  const { source, work, dir } = migrated(true);
+  const stores = backupStores(source.globalRoot, dir, true);
+  const part = collectStores(source.globalRoot, dir, HUB, stores, true);
+  expect(part.alreadyMigrated.find(store => store.path === work)?.heldRows).toBe(1);
+  const copy = openDbReadOnly(stores.find(store => store.path === work)!.target)!;
+  try { expect(copy.prepare('SELECT hex(text) FROM ledger_held_todos').pluck().get()).toBe('618062'); }
+  finally { copy.close(); }
+});
+
+it.each(['worktree', 'repo'] as const)('refuses missing held rows in a migrated %s store', scope => {
+  const { source, work, dir } = migrated();
+  const path = scope === 'worktree' ? work : source.repos[0].path;
+  const db = openDb(path);
+  db.exec('DROP TABLE ledger_held_todos');
+  db.close();
+  const stores = backupStores(source.globalRoot, dir, false);
+  expect(() => collectStores(source.globalRoot, dir, HUB, stores, false)).toThrow(path);
+});
+
+it('refuses a locally valid native proof bound to a different catalog generation', () => {
+  const { source, work, dir } = migrated();
+  const db = openDb(work);
+  try {
+    const proof = JSON.parse(db.prepare('SELECT proof FROM roam_ledger_upgrade WHERE k=?').pluck().get('["store"]') as string);
+    proof.binding.generation = 'a'.repeat(64);
+    db.prepare('UPDATE roam_ledger_upgrade SET proof=? WHERE k=?').run(canonicalScopedJson(proof), '["store"]');
+    db.prepare('UPDATE roam_ledger_upgrade SET proof=? WHERE k=?')
+      .run(canonicalScopedJson({ version: 1, digest: evidenceDigest(proof) }), '["native-readback"]');
+    expect(() => assertStartupUpgradeSafe(db, 15, HUB, 'worktree')).not.toThrow();
+  } finally { db.close(); }
+  const stores = backupStores(source.globalRoot, dir, false);
+  expect(() => collectStores(source.globalRoot, dir, HUB, stores, false)).toThrow(work);
+});
+
+it('refuses a trial copy that changed after backup and names its store', () => {
+  const { source, work, dir } = migrated();
+  const stores = backupStores(source.globalRoot, dir, true);
+  const copy = stores.find(store => store.path === work)!;
+  const db = openDb(copy.target);
+  db.exec("UPDATE ledger_work SET goal='different copy'");
+  db.close();
+  expect(() => collectStores(source.globalRoot, dir, HUB, stores, true)).toThrow(work);
+});
+
+it.each([false, true])('refuses a migrated store changed after collection (trial=%s)', trial => {
+  const { source, work, dir } = migrated();
+  const stores = backupStores(source.globalRoot, dir, trial);
+  const part = collectStores(source.globalRoot, dir, HUB, stores, trial);
+  const copy = stores.find(store => store.path === work)!;
+  const db = openDb(copy.target);
+  db.exec("UPDATE ledger_work SET goal='different after collection'");
+  db.close();
+  expect(() => convertStores([part], HUB, 'fixture', null, stores)).toThrow(work);
+  if (!trial) {
+    restoreStores(stores);
+    const after = openDbReadOnly(work)!;
+    try { expect(after.prepare('SELECT goal FROM ledger_work').pluck().get()).toBe('different after collection'); }
+    finally { after.close(); }
+  }
+});
+
+it('refuses an unknown future schema and names its path', () => {
+  const { source, work, dir } = migrated();
+  const db = openDb(work);
+  db.exec('PRAGMA user_version=16');
+  db.close();
+  const stores = backupStores(source.globalRoot, dir, false);
+  expect(() => collectStores(source.globalRoot, dir, HUB, stores, false)).toThrow(work);
+});
+
+it('does not restore a schema 15 backup over a later Ledger write', () => {
+  const { source, work, dir } = migrated();
+  const stores = backupStores(source.globalRoot, dir, false);
+  const db = openDb(work);
+  db.exec("UPDATE ledger_work SET goal='write after backup'");
+  db.close();
+  restoreStores(stores);
+  const after = openDbReadOnly(work)!;
+  try { expect(after.prepare('SELECT goal FROM ledger_work').pluck().get()).toBe('write after backup'); }
+  finally { after.close(); }
+});
+
+it('does not restore a partially migrated store over a later Ledger write', () => {
+  const { source, work, dir } = migrated();
+  const db = openDb(work);
+  db.exec('PRAGMA user_version=14');
+  db.close();
+  const stores = backupStores(source.globalRoot, dir, false);
+  expect(() => collectStores(source.globalRoot, dir, HUB, stores, false)).toThrow(work);
+  const later = openDb(work);
+  later.exec("UPDATE ledger_work SET goal='later write in partial store'");
+  later.close();
+  restoreStores(stores);
+  const after = openDbReadOnly(work)!;
+  try { expect(after.prepare('SELECT goal FROM ledger_work').pluck().get()).toBe('later write in partial store'); }
+  finally { after.close(); }
+});
+
+it('accepts multiple sites from the same real migration without changing them', () => {
+  const sites = [HUB, BOX].map(machine => {
+    const replica = createReplica('global', machine);
+    replica.db.exec('UPDATE roam_meta SET capture_enabled=1');
+    replica.db.close();
+    renameSync(join(replica.root, 'store.db'), join(replica.root, 'spider.db'));
+    const dir = join(replica.root, 'first');
+    mkdirSync(dir);
+    const stores = backupStores(replica.root, dir, false);
+    return { machine, root: replica.root, stores, part: collectStores(replica.root, dir, machine, stores, false) };
+  });
+  const parts = sites.map(site => site.part);
+  const homes = parts.flatMap(part => convertStores(parts, part.machine, 'fixture', null));
+  for (const site of sites) convertStores(parts, site.machine, 'fixture', homes);
+  const again = sites.map(site => {
+    const dir = join(site.root, 'again');
+    mkdirSync(dir);
+    const stores = backupStores(site.root, dir, false);
+    return { ...site, stores, before: rows(stores[0].path), part: collectStores(site.root, dir, site.machine, stores, false) };
+  });
+  const current = again.map(site => site.part);
+  for (const site of again) {
+    const nextHomes = convertStores(current, site.machine, 'later release', null, site.stores);
+    convertStores(current, site.machine, 'later release', nextHomes, site.stores);
+    expect(rows(site.stores[0].path)).toEqual(site.before);
+  }
+});
+
+it('refuses individually valid sites whose migrated catalogs have different manifests', () => {
+  const first = migrated();
+  const firstStores = backupStores(first.source.globalRoot, first.dir, false);
+  const firstPart = collectStores(first.source.globalRoot, first.dir, HUB, firstStores, false);
+  const second = migrated();
+  const secondStores = backupStores(second.source.globalRoot, second.dir, false);
+  const secondPart = collectStores(second.source.globalRoot, second.dir, HUB, secondStores, false);
+  const before = rows(second.work);
+  expect(() => convertStores([firstPart, secondPart], HUB, 'fixture', null, firstStores))
+    .toThrow(join(second.source.globalRoot, 'spider.db'));
+  expect(rows(second.work)).toEqual(before);
+});
+
+it('refuses a migrated site paired with a legacy site before conversion', () => {
+  const current = migrated();
+  const currentStores = backupStores(current.source.globalRoot, current.dir, false);
+  const currentPart = collectStores(current.source.globalRoot, current.dir, HUB, currentStores, false);
+  const old = nativeInput(false);
+  const global = openDb(join(old.sources[0].globalRoot, 'spider.db'));
+  global.exec('UPDATE roam_meta SET capture_enabled=1');
+  global.close();
+  const oldStores = backupStores(old.sources[0].globalRoot, old.control, true);
+  const oldPart = collectStores(old.sources[0].globalRoot, old.control, HUB, oldStores, true);
+  const before = rows(current.work);
+  expect(() => convertStores([currentPart, oldPart], HUB, 'fixture', null)).toThrow(oldPart.files[0].path);
+  expect(rows(current.work)).toEqual(before);
+  const stillOld = openDbReadOnly(oldStores[0].target)!;
+  try { expect(stillOld.pragma('user_version')).toBe(14); } finally { stillOld.close(); }
+});
+
+it('refuses a mixed legacy and migrated cohort before converting it', () => {
+  const { source, work, dir, originals } = migrated();
+  const legacy = originals.find(store => store.path === work)!;
+  copyFileSync(legacy.backup, work);
+  const stores = backupStores(source.globalRoot, dir, true);
+  expect(() => collectStores(source.globalRoot, dir, HUB, stores, true)).toThrow(work);
+});

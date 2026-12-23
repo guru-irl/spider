@@ -35,6 +35,8 @@ export interface BindRunLedger {
     run: { sessionId: string; runId: string; stageId: RunLedgerBinding["stageId"]; workerName: string },
     target: RunLedgerTarget,
   ): boolean;
+  /** Resolve work aliases before routing or launching any stage. */
+  resolveWorkId?: (db: Db, sessionId: string, id: string) => string;
   /** A fresh binder for one preflighted parallel request, never for deferred stages. */
   forParallel?: () => BindRunLedger;
   /** Pin one chain or pipeline to its own committed observations. */
@@ -260,17 +262,5 @@ export class RunStore {
          ORDER BY started_at, id`
       )
       .all(sessionId) as RunRow[];
-  }
-
-  listForSession(sessionId: string): RunRow[] {
-    return this.db
-      .prepare(`SELECT * FROM runs WHERE session_id = ? ORDER BY started_at, id`)
-      .all(sessionId) as RunRow[];
-  }
-
-  linkChild(childId: string, parentRunId: string): void {
-    this.db
-      .prepare(`UPDATE runs SET parent_run_id = @parentRunId WHERE id = @childId AND ${this.local()}`)
-      .run({ childId, parentRunId });
   }
 }

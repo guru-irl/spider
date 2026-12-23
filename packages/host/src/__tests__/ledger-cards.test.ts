@@ -18,7 +18,7 @@ import {
 import { renderSpiderResult } from "../render-result";
 import { toToolResult } from "../result";
 
-const owner: Owner = { project: "example", sessionId: "parent", home: "native" };
+const owner: Owner = { project: "example", sessionId: "parent" };
 const reader = { kind: "parent", owner, indexRevision: 1 } as const;
 const add = { action: "ledger", op: "add", goal: "Ship widgets", doneWhen: "Verified", next: "Inspect release" } as const;
 const theme = {

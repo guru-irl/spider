@@ -21,7 +21,7 @@ vi.mock("../../../db-core/src/native-paths", () => {
     observeGitDirectories: refuse, resetProjectResolutionCacheForTests: refuse };
 });
 
-const owner: Owner = { project: "worktree:example:main", sessionId: "parent", home: "native" };
+const owner: Owner = { project: "worktree:example:main", sessionId: "parent" };
 const skills = { "status-report": "Draft guidance", "show-me-your-work": "Evidence guidance",
   unslop: "Editing guidance", bro: "Plain guidance" };
 const overview = { kind: "overview", text: "Testing", unresolvedReviewCount: 2 };
@@ -150,8 +150,8 @@ it.each([[0, 1, 1], [63, 64, 64], [64, 100, 0], [3, 3, 0]])(
     const result = await f.run(models(section, editor));
     expect(section).toHaveBeenCalledTimes(total ? size : 0);
     expect(editor).toHaveBeenCalledTimes(total ? 1 : 0);
-    expect(result.status).toBe(total ? "staged" : "incomplete");
-    if (!total) f.released();
+    expect(result.status).toBe("staged");
+    expect(f.parts()).toHaveLength(size + 1);
   },
 );
 
@@ -448,11 +448,10 @@ it("cancels an outstanding completion and ignores its late result after a new le
   expect(f.pending()).toMatchObject({ lease_id: replacement.leaseId });
 });
 
-it("rejects a home that moves while the model drafts, without writing on the old home", async () => {
+it("rejects a retired run while the model drafts without staging its result", async () => {
   const f = fixture();
   const result = await f.run(models(async () => {
-    f.db.exec(`UPDATE roam_meta SET capture_enabled=1;
-      INSERT INTO roam_sessions(session_id, epoch, state) VALUES ('parent', 2, 'active')`);
+    f.live.run = "replacement";
     return entry;
   }));
   expect(result).toEqual({ status: "incomplete" });
@@ -526,6 +525,43 @@ function startWork(db: Db, runId: string) {
   attachResult(db, { owner, assignment }, { uuid: runId });
   return id;
 }
+
+function competeOnce(db: Db, marker: string, write: () => void) {
+  const sibling = openDb(db.raw.name);
+  onTestFinished(() => sibling.close());
+  sibling.pragma("busy_timeout = 0");
+  const prepare = db.prepare;
+  let attempted = false;
+  const hook = vi.spyOn(db, "prepare").mockImplementation(sql => {
+    if (!attempted && sql.includes(marker)) {
+      attempted = true;
+      try { sibling.prepare("UPDATE sessions SET name='Concurrent' WHERE id='other'").run(); }
+      catch (error) { if ((error as { code?: string }).code !== "SQLITE_BUSY") throw error; }
+    }
+    return prepare(sql);
+  });
+  try { write(); } finally { hook.mockRestore(); }
+  expect(attempted).toBe(true);
+  expect(sibling.prepare("SELECT name FROM sessions WHERE id='other'").pluck().get()).not.toBe("Concurrent");
+}
+
+it("stages and publishes a large digest against a sibling commit", () => {
+  const { db, input } = publicationFixture();
+  for (let i = 0; i < 64; i++) commitChange(db, owner, { op: "add", operationId: `item-${i}`,
+    goal: `Goal ${i}`, doneWhen: "Verified", next: "Test" });
+  const snapshot = leaseSnapshot(db, owner, input.request, input.runId, input.ports);
+  expect(snapshot.requiredWorkCount).toBe(64);
+  competeOnce(db, "FROM ledger_snapshot_sources", () => ledger.stageLedgerDigest(snapshot));
+  expect(publishReport(db, owner, { snapshot }).version).toBe(1);
+});
+
+it("attaches a worker result against a sibling commit", () => {
+  const { db } = publicationFixture();
+  competeOnce(db, "FROM run_events e JOIN runs", () => {
+    const id = startWork(db, "contested");
+    expect(readWork(db, owner, id).revision).toBe(6);
+  });
+});
 
 function writer() {
   const prompts: string[] = [];
@@ -678,6 +714,30 @@ it("publishes current work after omitting only older progress records", async ()
   expect(current.text).toContain(inputWork.work.checkpoint);
   expect(current.text).toContain("Check the final result");
   expect(current.references).toEqual(expect.arrayContaining(references.map(ref => expect.objectContaining(ref))));
+});
+
+it("publishes the full Ledger beyond the model budget without dropping evidence or calling the model", async () => {
+  const { db, input, run } = publicationFixture();
+  const active = db.transaction(() => {
+    for (let i = 0; i < 1059; i++) commitChange(db, owner, { op: "add", operationId: `queued-${i}`,
+      goal: `Queued ${i}`, doneWhen: "Verified", next: "Inspect" });
+    const work = commitChange(db, owner, { op: "add", operationId: "active", goal: "Release",
+      doneWhen: "Verified", next: "Test", references: [proof] });
+    return commitChange(db, owner, { op: "record", id: work.id, operationId: "progress",
+      expectedRevision: 1, checkpoint: "Tests passed" });
+  })();
+  input.request = requestReport(db, owner, { eventId: "backlog", ready: true });
+  const complete = vi.fn(async () => entry);
+  const result = await run(models(complete, complete));
+  expect(complete).not.toHaveBeenCalled();
+  expect(result.status).toBe("staged");
+  if (result.status !== "staged") return;
+  expect(publishReport(db, owner, result).coveredRevision).toBe(active.ownerRevision);
+  expect(publishedRow(db, 1, 0).text).toContain("1059 next");
+  expect(publishedRow(db, 1, 1)).toMatchObject({ goal: "Queued 0", nextAction: "Inspect" });
+  expect(publishedRow(db, 1, 1060)).toMatchObject({ id: active.id, text: expect.stringContaining("Tests passed"),
+    references: [expect.objectContaining(proof)] });
+  expect(previousRow(db, owner, 1, 1061, 0)).toBeNull();
 });
 
 it("sends and publishes all 63 complete 120-byte entries", async () => {

@@ -1,8 +1,0 @@
-[
-  {
-    "id": "panel-snapshot-index-import",
-    "file": "main.js",
-    "anchor": "import { projectNavigation } from './shared/navigation.js';",
-    "replacement": "import { projectNavigation, indexPaneNavigation } from './shared/navigation.js';"
-  }
-]

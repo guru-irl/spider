@@ -7,6 +7,7 @@ import { CONVERSATIONS_SCHEMA, DECISIONS_SCHEMA, GLOBAL_SCHEMA, REPO_SCHEMA, WOR
 import { SESSION_ROW_ENTITIES, SESSION_ROW_KEY_COLUMN, sessionRowKeyColumn, sessionRowKeyIndex, type SessionRowEntity } from "./session-row-keys";
 import { loadMachineIdentity } from "./roam/machine";
 import { indexPresent, validateRoamLayout } from "./roam/layout";
+import { GENERATED_TRIGGERS } from "./roam/generated";
 import { addRoamSchema, addRoamSchemaV15 } from "./roam/schema";
 import { migrateHomeV0 } from "./roam/home-v0-migration";
 import { checkedConversationGeneration, confirmNativeReadback, resumeNativeReadback, installCheckedProof, saveBinding, assertCheckedTransaction, assertConvertibleInput, beginCheckedProof, assertStartupUpgradeSafe, installInitialUpgrade, readBinding, readUpgrade } from "./roam/upgrade-state";
@@ -225,6 +226,58 @@ function ensureDecisionsSchema(db: Db): void {
   }
 }
 
+function applyLegacySteps(db: Db, actualScope: "global" | "repo" | "worktree", current: number, machineId: MachineId): void {
+  for (let v = current + 1; v <= 14; v++) {
+    let steps: readonly string[];
+    if (actualScope === "global") {
+      steps = GLOBAL_MIGRATIONS[v] ?? [];
+    } else if (actualScope === "repo") {
+      steps = REPO_MIGRATIONS[v] ?? [];
+    } else {
+      steps = WORKTREE_MIGRATIONS[v] ?? [];
+    }
+    for (const s of steps) db.exec(s);
+
+    if (actualScope === "worktree" && v === 13) ensureChildColumns(db);
+    if (actualScope === "global" && v === 10) {
+      repairGlobalProjectsRepoKey(db);
+    }
+    if (v === 11 && actualScope !== "worktree") {
+      ensureMemoryProvenance(db, actualScope);
+    }
+
+    if (v === 12 && actualScope === "repo") ensureSkillReviewReason(db);
+    if (v === 13 && actualScope === "repo") ensureSkillReviewReason(db);
+    if (v === 14) addRoamSchema(db, actualScope, machineId);
+    // IMPORTANT 5: After creating memory_fts (v8), populate it from memory
+    if (actualScope === "repo" && v === 8) {
+      // Populate FTS (idempotent - DELETE first if somehow already populated)
+      db.exec("DELETE FROM memory_fts");
+      const memoryRows = db.prepare("SELECT uuid, category, content, link FROM memory").all();
+      const insertStmt = db.prepare("INSERT INTO memory_fts (uuid, category, content, link) VALUES (?, ?, ?, ?)");
+      for (const row of memoryRows) {
+        const r = row as { uuid: string; category: string; content: string; link: string | null };
+        insertStmt.run(r.uuid, r.category, r.content, r.link);
+      }
+    }
+  }
+}
+
+/** Cold deploy has already backed up the source. Stop at v14 so the same
+ * collector sees original todos, with the identities assigned by v14. */
+export function prepareLegacyDeploy(db: Db, scope: "global" | "repo" | "worktree", machine: MachineId): void {
+  db.raw.transaction(() => {
+    const current = Number(db.pragma("user_version"));
+    if (current < 1 || current >= 14 || db.prepare("SELECT 1 FROM sqlite_master WHERE name='roam_meta'").get()) {
+      throw new Error("Expected a pre-roaming store");
+    }
+    applyLegacySteps(db, scope, current, machine);
+    ensureQueryIndexes(db, scope);
+    for (const trigger of GENERATED_TRIGGERS[scope]) db.exec(trigger.sql);
+    db.exec("PRAGMA user_version=14");
+  }).immediate();
+}
+
 export function migrate(
   db: Db,
   scope: "global" | "repo" | "worktree" | "project",
@@ -271,8 +324,8 @@ export function migrate(
     assertConvertibleInput(checked);
     db.withRetry(() => db.raw.transaction(() => assertCheckedTransaction(db, checked, { evidenceBudget: behavior?.evidenceBudget })).immediate());
   } else {
-    if (observed === 15) resumeNativeReadback(db, actualScope, options?.machineId);
-    assertStartupUpgradeSafe(db, observed, options?.machineId, actualScope);
+    if (observed === SCHEMA_VERSION) resumeNativeReadback(db, actualScope, options?.machineId);
+    assertStartupUpgradeSafe(db, observed, options?.machineId, actualScope, true);
   }
   const needsHomeV0 = () => actualScope === "global" &&
     !(db.prepare("PRAGMA table_info(session_homes)").all() as Array<{ name: string }>).some(column => column.name === "state");
@@ -293,7 +346,7 @@ export function migrate(
       const current = Number(db.raw.pragma("user_version", { simple: true }));
       if (current > SCHEMA_VERSION) throw new Error(`Cannot open future core schema ${current}`);
       if (current !== SCHEMA_VERSION) throw new Error("Core schema changed before its backup");
-      assertStartupUpgradeSafe(db, current, options?.machineId, actualScope);
+      assertStartupUpgradeSafe(db, current, options?.machineId, actualScope, true);
       homeMigration = needsHomeV0();
       if (homeMigration) return { needsWrite: true, missingIndex: false };
       const layout = validateRoamLayout(db, actualScope, "inspect");
@@ -333,7 +386,7 @@ export function migrate(
         if (automatic && inspectNativeStart(db, actualScope, globalRoot).manifest !== checked.manifest) {
           throw new Error("Native selection changed before migration");
         }
-      } else assertStartupUpgradeSafe(db, current, options?.machineId, actualScope);
+      } else assertStartupUpgradeSafe(db, current, options?.machineId, actualScope, true);
       if (current === SCHEMA_VERSION) {
         if (needsHomeV0()) migrateHomeV0(db);
         if (needsDecisions()) ensureDecisionsSchema(db);
@@ -360,54 +413,18 @@ export function migrate(
           db.exec(WORKTREE_SCHEMA_V15);
         }
       } else {
-        for (let v = current + 1; v <= SCHEMA_VERSION; v++) {
-          let steps: readonly string[];
-          if (actualScope === "global") {
-            steps = GLOBAL_MIGRATIONS[v] ?? [];
-          } else if (actualScope === "repo") {
-            steps = REPO_MIGRATIONS[v] ?? [];
-          } else {
-            steps = WORKTREE_MIGRATIONS[v] ?? [];
-          }
-          for (const s of steps) db.exec(s);
-
-          if (actualScope === "worktree" && v === 13) ensureChildColumns(db);
-          if (actualScope === "global" && v === 10) {
-            repairGlobalProjectsRepoKey(db);
-          }
-          if (v === 11 && actualScope !== "worktree") {
-            ensureMemoryProvenance(db, actualScope);
-          }
-          
-          if (v === 12 && actualScope === "repo") ensureSkillReviewReason(db);
-          if (v === 13 && actualScope === "repo") ensureSkillReviewReason(db);
-          if (v === 14) addRoamSchema(db, actualScope, machineId);
-          if (v === 15) {
-            if (actualScope === "worktree") ensureDecisionsSchema(db);
-            if (actualScope === "repo") {
-              const hasMeta = !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversation_meta'").get();
-              const hadGeneration = hasMeta && !!db.prepare("SELECT 1 FROM conversation_meta WHERE id=1").get();
-              db.exec(CONVERSATIONS_SCHEMA);
-              if (checked && !hadGeneration) db.prepare("UPDATE conversation_meta SET generation=? WHERE id=1").run(checkedConversationGeneration(checked));
-            }
-            const upgradeOptions = { from: current === 14 || hadRoamSchema ? "v14" as const : "pre14" as const,
-              projectKey: options?.projectKey, ...(checked ? { upgrade: checked } : {}) };
-            if (checked) beginCheckedProof(db);
-            upgradeLedgerV15(db, actualScope, upgradeOptions);
-          }
-
-          // IMPORTANT 5: After creating memory_fts (v8), populate it from memory
-          if (actualScope === "repo" && v === 8) {
-            // Populate FTS (idempotent - DELETE first if somehow already populated)
-            db.exec("DELETE FROM memory_fts");
-            const memoryRows = db.prepare("SELECT uuid, category, content, link FROM memory").all();
-            const insertStmt = db.prepare("INSERT INTO memory_fts (uuid, category, content, link) VALUES (?, ?, ?, ?)");
-            for (const row of memoryRows) {
-              const r = row as { uuid: string; category: string; content: string; link: string | null };
-              insertStmt.run(r.uuid, r.category, r.content, r.link);
-            }
-          }
+        applyLegacySteps(db, actualScope, current, machineId);
+        if (actualScope === "worktree") ensureDecisionsSchema(db);
+        if (actualScope === "repo") {
+          const hasMeta = !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversation_meta'").get();
+          const hadGeneration = hasMeta && !!db.prepare("SELECT 1 FROM conversation_meta WHERE id=1").get();
+          db.exec(CONVERSATIONS_SCHEMA);
+          if (checked && !hadGeneration) db.prepare("UPDATE conversation_meta SET generation=? WHERE id=1").run(checkedConversationGeneration(checked));
         }
+        const upgradeOptions = { from: current === 14 || hadRoamSchema ? "v14" as const : "pre14" as const,
+          projectKey: options?.projectKey, ...(checked ? { upgrade: checked } : {}) };
+        if (checked) beginCheckedProof(db);
+        upgradeLedgerV15(db, actualScope, upgradeOptions);
       }
       if (current === 0) {
         addRoamSchemaV15(db, actualScope, machineId);
@@ -430,5 +447,5 @@ export function migrate(
     });
     run.immediate();
   });
-  if (automatic) confirmNativeReadback(db);
+  if (checked && readUpgrade(db).kind === "native") confirmNativeReadback(db);
 }

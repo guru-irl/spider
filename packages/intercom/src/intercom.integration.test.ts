@@ -11,10 +11,7 @@ import piIntercomExtension from "./local.js";
 import type { BrokerMessage, Message, SessionInfo } from "./types.js";
 import {
   INTERCOM_EXTENSION_REGISTER_EVENT,
-  INTERCOM_OUTBOX_REQUEST_EVENT,
-  INTERCOM_OUTBOX_RESULT_EVENT,
   type IntercomExtensionChannel,
-  type IntercomOutboxResultV1,
 } from "./extension-api.js";
 
 // The fixture owns explicit broker processes; extension reconnect must not launch detached children.
@@ -421,7 +418,7 @@ test("opt-in TCP broker requires endpoint state for health and registration", { 
     assert.deepEqual(registerMessages, [{
       type: "registered",
       sessionId: "authorized-tcp-client",
-      features: ["extension-bus-v1", "exact-send-v1"],
+      features: ["exact-send-v1"],
     }]);
   } finally {
     if (broker.exitCode === null && broker.signalCode === null) {
@@ -505,24 +502,6 @@ function waitForReply(client: InstanceType<typeof IntercomClient>, replyTo: stri
       resolve({ from, message });
     };
     client.on("message", handler);
-  });
-}
-
-function waitForOutboxResults(results: IntercomOutboxResultV1[], count: number, timeoutMs = 3000): Promise<IntercomOutboxResultV1[]> {
-  return new Promise((resolve, reject) => {
-    const deadline = Date.now() + timeoutMs;
-    const check = () => {
-      if (results.length >= count) {
-        resolve(results.slice(0, count));
-        return;
-      }
-      if (Date.now() >= deadline) {
-        reject(new Error(`Timed out waiting for ${count} outbox result(s); saw ${JSON.stringify(results)}`));
-        return;
-      }
-      setTimeout(check, 10);
-    };
-    check();
   });
 }
 
@@ -1570,236 +1549,19 @@ test("extension channels register locally without creating conversation messages
   piIntercomExtension(harness.pi as never);
   harness.pi.events.emit(INTERCOM_EXTENSION_REGISTER_EVENT, {
     namespace: "test-extension/v1",
-    ownerEligible: true,
     onReady: (value: IntercomExtensionChannel) => { channel = value; },
     onEvent: (event: unknown) => extensionEvents.push(event),
   });
 
   assert.equal(channel?.namespace, "test-extension/v1");
+  assert.equal("publish" in channel!, false);
+  assert.equal("commitState" in channel!, false);
   assert.deepEqual(channel?.snapshot(), {
     connected: false,
-    supported: false,
   });
   assert.deepEqual(extensionEvents, []);
   assert.deepEqual(harness.sentMessages, []);
   assert.deepEqual(harness.entries, []);
-});
-
-test("late extension registration advertises before an onReady publish", { concurrency: false }, async () => {
-  const { cleanup } = await setupClients();
-  const observer = new IntercomClient();
-  const observerMessages: BrokerMessage[] = [];
-  const harness = createExtensionHarness("late-extension-worker");
-  const extensionEvents: unknown[] = [];
-
-  try {
-    observer.onBrokerMessage((message) => observerMessages.push(message));
-    observer.on("error", () => {});
-    await observer.connect({
-      name: "extension-observer",
-      cwd: repoDir,
-      model: "test-model",
-      pid: process.pid,
-      startedAt: Date.now(),
-      lastActivity: Date.now(),
-      extensions: [{ namespace: "late-extension/v1", ownerEligible: false }],
-    });
-
-    const { default: piIntercomExtension } = await import("./local.js");
-    piIntercomExtension(harness.pi as never);
-    await harness.emitLifecycle("session_start");
-    await waitForSessionByName(observer, "late-extension-worker");
-
-    harness.pi.events.emit(INTERCOM_EXTENSION_REGISTER_EVENT, {
-      namespace: "late-extension/v1",
-      ownerEligible: true,
-      onReady: (channel: IntercomExtensionChannel) => {
-        channel.publish({ probe: "onReady" }, { audience: "capable" });
-      },
-      onEvent: (event: unknown) => extensionEvents.push(event),
-    });
-
-    const deadline = Date.now() + 3000;
-    while (
-      Date.now() < deadline
-      && !observerMessages.some((message) => message.type === "extension_message"
-        && (message.payload as { probe?: string }).probe === "onReady")
-    ) {
-      await new Promise((resolve) => setTimeout(resolve, 10));
-    }
-    assert.equal(
-      observerMessages.some((message) => message.type === "extension_message"
-        && (message.payload as { probe?: string }).probe === "onReady"),
-      true,
-    );
-    assert.equal(
-      extensionEvents.some((event) => typeof event === "object" && event !== null
-        && (event as { type?: string }).type === "connection"
-        && (event as { connected?: boolean }).connected === true),
-      true,
-    );
-    assert.deepEqual(harness.sentMessages, []);
-    assert.deepEqual(harness.entries, []);
-    await harness.emitLifecycle("session_shutdown");
-  } finally {
-    await observer.disconnect().catch(() => undefined);
-    await cleanup();
-  }
-});
-
-test("extension outbox sends notify-only messages with trace and provenance", { concurrency: false }, async () => {
-  const { planner, cleanup } = await setupClients();
-  const { default: piIntercomExtension } = await import("./local.js");
-  const harness = createExtensionHarness("outbox-worker");
-  const results: IntercomOutboxResultV1[] = [];
-
-  try {
-    harness.pi.events.on(INTERCOM_OUTBOX_RESULT_EVENT, (payload) => results.push(payload as IntercomOutboxResultV1));
-    piIntercomExtension(harness.pi as never);
-    await harness.emitLifecycle("session_start");
-    const delivered = once(planner, "message") as Promise<[SessionInfo, Message]>;
-
-    harness.pi.events.emit(INTERCOM_OUTBOX_REQUEST_EVENT, {
-      version: 1,
-      requestId: "outbox-success-1",
-      extensionId: "example-extension",
-      extensionName: "Example Extension",
-      to: "planner",
-      message: "Outbox hello.",
-    });
-
-    const [result] = await waitForOutboxResults(results, 1);
-    assert.equal(result?.status, "sent");
-    assert.equal(result?.messageId, "outbox-success-1");
-    const [, message] = await Promise.race([
-      delivered,
-      new Promise<never>((_resolve, reject) => setTimeout(() => reject(new Error("Timed out waiting for outbox delivery")), 3000)),
-    ]);
-    assert.equal(message.id, "outbox-success-1");
-    assert.equal(message.content.text, "Outbox hello.");
-    assert.deepEqual(message.provenance, {
-      type: "extension_outbox",
-      extensionId: "example-extension",
-      extensionName: "Example Extension",
-      requestId: "outbox-success-1",
-    });
-    assert.equal(harness.entries.some((entry) => entry.type === "intercom_sent"
-      && (entry.data as { extension?: { requestId?: string } }).extension?.requestId === "outbox-success-1"), true);
-    assert.equal(harness.entries.some((entry) => entry.type === "intercom_outbox_result"
-      && (entry.data as { requestId?: string; status?: string }).requestId === "outbox-success-1"
-      && (entry.data as { requestId?: string; status?: string }).status === "sent"), true);
-  } finally {
-    await harness.emitLifecycle("session_shutdown");
-    await cleanup();
-  }
-});
-
-test("extension outbox rejects duplicate request ids without duplicate delivery", { concurrency: false }, async () => {
-  const { planner, cleanup } = await setupClients();
-  const { default: piIntercomExtension } = await import("./local.js");
-  const harness = createExtensionHarness("outbox-duplicate-worker");
-  const results: IntercomOutboxResultV1[] = [];
-  const deliveredMessages: Message[] = [];
-
-  try {
-    planner.on("message", (_from: SessionInfo, message: Message) => deliveredMessages.push(message));
-    harness.pi.events.on(INTERCOM_OUTBOX_RESULT_EVENT, (payload) => results.push(payload as IntercomOutboxResultV1));
-    piIntercomExtension(harness.pi as never);
-    await harness.emitLifecycle("session_start");
-
-    const request = {
-      version: 1,
-      requestId: "outbox-duplicate-1",
-      extensionId: "example-extension",
-      extensionName: "Example Extension",
-      to: "planner",
-      message: "Deliver once.",
-    };
-    harness.pi.events.emit(INTERCOM_OUTBOX_REQUEST_EVENT, request);
-    await waitForOutboxResults(results, 1);
-    harness.pi.events.emit(INTERCOM_OUTBOX_REQUEST_EVENT, request);
-
-    const [, duplicate] = await waitForOutboxResults(results, 2);
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    assert.equal(duplicate?.status, "rejected");
-    assert.equal(duplicate?.code, "duplicate_request");
-    assert.equal(deliveredMessages.filter((message) => message.id === "outbox-duplicate-1").length, 1);
-  } finally {
-    await harness.emitLifecycle("session_shutdown");
-    await cleanup();
-  }
-});
-
-test("extension outbox fails closed when confirmation needs unavailable UI", async () => {
-  await withConfirmSendEnabled(async () => {
-    const { default: piIntercomExtension } = await import("./local.js");
-    const harness = createExtensionHarness("outbox-no-ui", { hasUI: false });
-    const results: IntercomOutboxResultV1[] = [];
-
-    harness.pi.events.on(INTERCOM_OUTBOX_RESULT_EVENT, (payload) => results.push(payload as IntercomOutboxResultV1));
-    piIntercomExtension(harness.pi as never);
-    await harness.emitLifecycle("session_start");
-    harness.pi.events.emit(INTERCOM_OUTBOX_REQUEST_EVENT, {
-      version: 1,
-      requestId: "outbox-no-ui-1",
-      extensionId: "example-extension",
-      extensionName: "Example Extension",
-      to: "planner",
-      message: "Needs confirmation.",
-    });
-
-    const [result] = await waitForOutboxResults(results, 1);
-    assert.equal(result?.status, "blocked");
-    assert.equal(result?.code, "confirmation_unavailable");
-    assert.equal(harness.entries.some((entry) => entry.type === "intercom_outbox_result"
-      && (entry.data as { code?: string }).code === "confirmation_unavailable"), true);
-    await harness.emitLifecycle("session_shutdown");
-  });
-});
-
-test("extension outbox settles pending confirmation on session shutdown", async () => {
-  await withConfirmSendEnabled(async () => {
-    const { cleanup } = await setupClients();
-    const { default: piIntercomExtension } = await import("./local.js");
-    const confirmCalls: string[] = [];
-    const harness = createExtensionHarness("outbox-shutdown", {
-      hasUI: true,
-      ui: {
-        confirm: (title: string) => {
-          confirmCalls.push(title);
-          return new Promise<boolean>(() => undefined);
-        },
-      },
-    });
-    const results: IntercomOutboxResultV1[] = [];
-
-    try {
-      harness.pi.events.on(INTERCOM_OUTBOX_RESULT_EVENT, (payload) => results.push(payload as IntercomOutboxResultV1));
-      piIntercomExtension(harness.pi as never);
-      await harness.emitLifecycle("session_start");
-      harness.pi.events.emit(INTERCOM_OUTBOX_REQUEST_EVENT, {
-        version: 1,
-        requestId: "outbox-shutdown-1",
-        extensionId: "example-extension",
-        extensionName: "Example Extension",
-        to: "planner",
-        message: "Will shut down.",
-      });
-      const deadline = Date.now() + 3000;
-      while (confirmCalls.length === 0 && Date.now() < deadline) {
-        await new Promise((resolve) => setTimeout(resolve, 10));
-      }
-      assert.equal(confirmCalls.length, 1);
-      await harness.emitLifecycle("session_shutdown");
-
-      const [result] = await waitForOutboxResults(results, 1);
-      assert.equal(result?.status, "failed");
-      assert.equal(result?.code, "session_ended");
-    } finally {
-      await harness.emitLifecycle("session_shutdown");
-      await cleanup();
-    }
-  });
 });
 
 test("intercom tool renders compact call and result rows", async () => {
@@ -3925,7 +3687,7 @@ test("intercom reply queues mail for a disconnected named sender", { concurrency
   }
 });
 
-test("subagent control intercom events wake the current orchestrator session", async () => {
+test("retired subagent control events do not wake the current session", async () => {
   const { default: piIntercomExtension } = await import("./local.js");
   const events = new EventEmitter();
   const sentMessages: Array<{ message: { customType?: string; content?: string }; options?: { triggerTurn?: boolean } }> = [];
@@ -3956,11 +3718,7 @@ test("subagent control intercom events wake the current orchestrator session", a
   });
   await new Promise((resolve) => setImmediate(resolve));
 
-  assert.equal(sentMessages.length, 1);
-  assert.equal(sentMessages[0]?.message.customType, "intercom_message");
-  assert.match(sentMessages[0]?.message.content ?? "", /From subagent-control/);
-  assert.match(sentMessages[0]?.message.content ?? "", /worker needs attention in run 78f659a3/);
-  assert.equal(sentMessages[0]?.options?.triggerTurn, true);
+  assert.deepEqual(sentMessages, []);
 });
 
 test("subagent result intercom events wake the current orchestrator session", async () => {

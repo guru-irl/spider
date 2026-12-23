@@ -142,6 +142,41 @@ it("keeps drafts and submits only the current revision", () => {
   expect(app.isClosed()).toBe(true);
 });
 
+it("keeps typed text as the note when you pick an option", () => {
+  const app = fixture();
+  app.text();
+  app.click("Type something.");
+  app.key("Only for stock reads.");
+  app.key("\x1b[A");
+  app.key("\x1b[A");
+  expect(app.text()).toMatch(/Note[\s\S]*Only for stock reads\./u);
+  app.key("\r");
+  expect(app.submitted).toEqual([{ id: "D1", revision: 1, answer: { kind: "options", labels: ["30-second TTL"] }, note: "Only for stock reads." }]);
+});
+
+it("adds typed text to a note that is already there", () => {
+  const app = fixture();
+  app.text();
+  app.key("1"); app.key("n"); app.key("Start Monday.");
+  app.click("Type something.");
+  app.key("Tell the team.");
+  app.click("Write-through");
+  app.key("\r");
+  expect(app.submitted[0]).toMatchObject({ answer: { labels: ["Write-through"] }, note: "Start Monday. Tell the team." });
+});
+
+it("keeps typed text when the decision changes", () => {
+  const app = fixture();
+  app.text();
+  app.click("Type something.");
+  app.key("Only for stock reads.");
+  app.change([{ ...cache, revision: 2, seenRevision: 1 }, release]);
+  expect(app.text()).toContain("Only for stock reads.");
+  app.key("1");
+  app.key("\r");
+  expect(app.submitted[0]).toMatchObject({ revision: 2, answer: { labels: ["Write-through"] }, note: "Only for stock reads." });
+});
+
 it("follows live post, update and withdrawal without dropping another draft", () => {
   const app = fixture();
   app.text();

@@ -4,7 +4,8 @@ export function medianDuration(durations: Durations): number {
   const values = Object.values(durations).sort((a, b) => a - b);
   if (!values.length) return 1;
   const middle = Math.floor(values.length / 2);
-  return values.length % 2 ? values[middle]! : (values[middle - 1]! + values[middle]!) / 2;
+  // The recorded list contains only slow files, so do not treat its median as a typical unknown file.
+  return Math.min(1000, values.length % 2 ? values[middle]! : (values[middle - 1]! + values[middle]!) / 2);
 }
 
 export function sortByDuration(files: readonly string[], durations: Durations): string[] {
@@ -31,14 +32,4 @@ function placeInShards(files: readonly string[], count: number, weightOf: (file:
 export function partitionFiles(files: readonly string[], durations: Durations, count: number): string[][] {
   const fallback = medianDuration(durations);
   return placeInShards(sortByDuration(files, durations), count, file => durations[file] ?? fallback);
-}
-
-export function partitionFilesByPhase(files: readonly string[], durations: Durations, count: number,
-  serialFiles: ReadonlySet<string>, ordinaryWorkers: number): string[][] {
-  const serial = files.filter(file => serialFiles.has(file));
-  if (!serial.length) return partitionFiles(files, durations, count);
-  const ordinary = files.filter(file => !serialFiles.has(file));
-  const ordered = [...sortByDuration(serial, durations), ...sortByDuration(ordinary, durations)];
-  const fallback = medianDuration(durations);
-  return placeInShards(ordered, count, file => (durations[file] ?? fallback) * (serialFiles.has(file) ? ordinaryWorkers : 1));
 }

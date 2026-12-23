@@ -30,7 +30,6 @@ import { runProvisionCli } from "../provision-cli";
 import * as provisionLock from "../provision-lock";
 import { createProductionRecoveryPorts } from "../recovery-transport";
 import { runV0Control } from "../relocate/cli";
-import { createV0Intercom } from "../relocate/intercom";
 import * as relay from "../relocate/intercom-relay-route";
 import { readManagedIntercomRoutes, readV0Routes } from "../relocate/intercom-routes";
 import { startManagedIntercomLinks } from "../relocate/relay-service";
@@ -431,23 +430,9 @@ function routeFixture(version: 1 | 2) {
   } finally { db.close(); }
   const from: LocalSessionInfo = { id: "sender", address: { sessionId: "sender", scopeId: "scope" }, name: "sender",
     endpointEpoch: "connection", v0HomeEpoch: 1, cwd: "", model: "", pid: 1, startedAt: 1, lastActivity: 1 };
-  const factory = vi.fn((_peers: readonly Peer[]) => f.transport);
-  const direct = createV0Intercom(root, { transport: factory });
-  const prepare = (to: string) => direct.prepare({ to, from, locals: [from] });
   const link = createHostIntercomLink(root, from);
-  return { ...input, allowed, held, prepare, link, directFactory: factory };
+  return { ...input, allowed, held, link };
 }
-
-it.each([1, 2] as const)("direct v%i lookup cannot use held homes or send after the policy changes", async version => {
-  const { prepare, allowed, policy, resolve, exec, directFactory } = routeFixture(version);
-  expect(await prepare("excluded")).toMatchObject({ kind: "refused" });
-  expect(directFactory).not.toHaveBeenCalled();
-  resolve.mockImplementationOnce(async peer => { unlinkSync(policy); return peer; });
-  await prepare("recipient");
-  expect(directFactory.mock.calls.map(([peers]) => peers)).toEqual([[allowed]]);
-  expect(resolve.mock.calls.map(([peer]) => peer)).toEqual([allowed]);
-  expect(exec).not.toHaveBeenCalled();
-});
 
 it("host lookup and legacy relay routing never advertise a held target or relay", async () => {
   const { root, allowed, held, load, link, policy } = routeFixture(2);
@@ -651,7 +636,7 @@ it("local doctor still reports retained link history for a held peer without con
 });
 
 it.each(["missing", "stale"])("a restart with %s policy cannot dial via sync, doctor, relocation or intercom", async problem => {
-  const { f, root, load, write, policy, allowed, directFactory, prepare, cli, factory, resolve } = routeFixture(1);
+  const { f, root, load, write, policy, allowed, link, cli, factory, resolve } = routeFixture(1);
   if (problem === "missing") unlinkSync(policy);
   else write("peer-policy.json", { version: 1, hubMachineId: HUB, peers: [] });
   const runtime = createV0Runtime(root, { clock: f.clock, readConfig: load,
@@ -666,28 +651,11 @@ it.each(["missing", "stale"])("a restart with %s policy cannot dial via sync, do
     await runtime.adapters.ports.locate(BOX, "recipient" as SessionId);
     expect(await cli("doctor", allowed.alias)).toBe(2);
     await cli("doctor");
-    expect(await prepare("recipient")).toMatchObject({ kind: "refused" });
+    expect(await link.prepareLinkTarget(`${allowed.alias}/recipient`)).toMatchObject({ kind: "refused" });
     expect(readHostIntercomLabels(root).size).toBe(0);
     expect(readManagedIntercomRoutes(root, load())).toEqual([]);
-    expect(directFactory).not.toHaveBeenCalled();
     expect(factory).not.toHaveBeenCalled();
     expect(resolve).not.toHaveBeenCalled();
     expect(load().peers.map(peer => peer.machineId)).toEqual([BOX, BOX2]);
   } finally { await runtime.close(); }
-});
-
-it.each([1, 2] as const)("direct v%i reaches the approved endpoint but refuses a substituted handle", async version => {
-  const { held, allowed, prepare, resolve, exec } = routeFixture(version);
-  exec.mockImplementation(async (peer, _argv, options) => {
-    const wire = JSON.parse(options.stdin!.toString());
-    const request = wire.version === 2 ? wire.request : wire;
-    return Buffer.from(JSON.stringify({ version: 1, requestId: request.requestId, machineId: peer.machineId,
-      kind: "matches", targets: [{ address: { scopeId: "scope", sessionId: "recipient" },
-        name: "recipient", homeEpoch: 1, endpointEpoch: "connected" }] }));
-  });
-  expect(await prepare("recipient")).toMatchObject({ kind: "remote" });
-  expect(exec.mock.calls.map(([peer]) => peer)).toEqual([allowed]);
-  resolve.mockResolvedValueOnce(held);
-  expect(await prepare("recipient")).toMatchObject({ kind: "refused" });
-  expect(exec).toHaveBeenCalledOnce();
 });

@@ -3,7 +3,7 @@ import type { DigestMsg } from "@spider/memory";
 import type { RunRow } from "@spider/subagents";
 
 export type DrainReason = "before_compact" | "shutdown";
-export type PassName = "runMemory" | "completedWorkMemory" | "learning" | "consolidation" | "reflection" | "insights";
+export type PassName = "runMemory" | "completedWorkMemory" | "learning" | "consolidation" | "reflection";
 
 export interface TrackEventRow { id: number; ts: number; phase: "before" | "after"; tool: string; description?: string; }
 export interface RunEventRow { id: number; runId?: string; ts: number; type: string; tool?: string; summary?: string; }

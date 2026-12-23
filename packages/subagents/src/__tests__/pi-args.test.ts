@@ -170,6 +170,13 @@ describe("buildChildSpawnSpec", () => {
 });
 
 import { buildPiArgs, thinkingFromModel, stripThinkingSuffix } from "../pi-args";
+it("keeps direct MCP tools disabled even when an obsolete setting is passed", () => {
+  const input = { baseArgs: [], task: "work", sessionEnabled: false, inheritProjectContext: true,
+    inheritSkills: true, tools: ["read"], mcpDirectTools: ["old-server"] };
+  const { args, env } = buildPiArgs(input);
+  expect(env.MCP_DIRECT_TOOLS).toBe("__none__");
+  expect(args[args.indexOf("--tools") + 1]).toBe("read");
+});
 it.each([undefined, ["/path/to/spider.js", "/path/to/intercom.ts"]])("appends child-only extensions after explicit extensions %j", extensions => {
   const { args } = buildPiArgs({ baseArgs: [], task: "work", sessionEnabled: false, inheritProjectContext: true, inheritSkills: true,
     extensions, subagentOnlyExtensions: ["/path/to/first.ts", "/path/to/first.ts", "/path/to/second.ts"] });

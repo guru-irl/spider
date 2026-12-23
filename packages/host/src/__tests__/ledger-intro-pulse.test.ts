@@ -89,7 +89,7 @@ function fixture() {
   handles.push(openDbAt(project.repoDbPath, "repo"));
   registerProject(project);
   db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES (?,1,?)").run(sessionId, machine);
-  const owner = { project: project.projectKey, sessionId, home: "native" } as const;
+  const owner = { project: project.projectKey, sessionId } as const;
   const gate: admission.Admission = { kind: "ordinary", home: null, blockers: [] };
   vi.spyOn(admission, "registerAdmission").mockImplementation((pi, ports) => {
     pi.on("session_start", (_, ctx) => ports.setContext?.(ctx));
@@ -130,7 +130,7 @@ function fixture() {
   vi.spyOn(intro, "registerIntro").mockImplementation((...args) => capture(() => register(...args)));
   vi.spyOn(sessions, "registerDecisionSessions").mockImplementation((...args) => capture(() => decisions(...args)));
   spiderExtension(pi, { ...hostUnitPorts, decisions: { openStore: () => ({ store, close() {} }) }, ledger: {
-    open: () => ({ db: open(project.dbPath), project, globalDb: open(globalDb.raw.name) }),
+    open: () => ({ db: open(project.dbPath), project }),
     schedule() {},
   } });
   async function lifecycle(name: string, reason: string) {
@@ -141,7 +141,7 @@ function fixture() {
   }
   stop = async () => { stop = undefined; await lifecycle("session_shutdown", "new"); };
   const text = (component?: Component) => stripTerminalSequences(component?.render(160).join("\n") ?? "");
-  return { db, globalDb, owner, sent, historyReads, requestRender, needsStamp, ctx, ledger: create.mock.results[0].value as runtime.ParentLedger,
+  return { db, globalDb, gate, owner, sent, historyReads, requestRender, needsStamp, ctx, ledger: create.mock.results[0].value as runtime.ParentLedger,
     render: () => text(header), panel: () => text(overlay), show: () => command("", ctx), close: () => overlay?.handleInput?.("\x1b"),
     start: async () => { await lifecycle("session_start", "new"); await nextTurn(); }, stop };
 }
@@ -236,10 +236,10 @@ it("does not revive revoked counts until the admitted session regains a grant", 
   const f = fixture();
   await f.start();
   expect(f.render()).toMatch(/Ledger\s+0 active/);
-  f.globalDb.exec("UPDATE roam_meta SET importing=1");
+  f.gate.kind = "blocked";
   vi.advanceTimersByTime(1000);
   expect(f.render()).toMatch(/Ledger\s+—/);
-  f.globalDb.exec("UPDATE roam_meta SET importing=0");
+  f.gate.kind = "ordinary";
   await nextTurn();
   expect(f.render()).toMatch(/Ledger\s+—/);
   await f.ledger.recover();

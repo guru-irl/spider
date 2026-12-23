@@ -9,7 +9,7 @@ import { fixture, type SetupFixture } from '../../../host/src/__tests__/herdr-se
 export async function pickerFixture(coreTransport: 'process' | 'socket' = 'socket'): Promise<SetupFixture> {
   const f = await fixture('fake', false, { coreTransport }), picker = join(f.root, 'packages/herdr/assets/picker');
   await mkdir(picker, { recursive: true });
-  await writeFile(join(picker, 'main.js'), "import '../shared/navigation.js';\nimport './model.js';\n// import '../shared/comment.js';\nexport const literal = '../shared/not-an-import.js';\nexport async function lazy() { return import('../shared/look.js'); }\n");
+  await writeFile(join(picker, 'main.js'), "import './shared/navigation.js';\nimport './model.js';\n// import '../shared/comment.js';\nexport const literal = '../shared/not-an-import.js';\nexport async function lazy() { return import('./shared/look.js'); }\n");
   await writeFile(join(picker, 'mod.json'), '{"place":"none"}\n');
   return f;
 }

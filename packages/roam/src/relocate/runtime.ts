@@ -1,3 +1,4 @@
+import type { SyncTiming } from "../sync-timing";
 import { withPeerPolicy } from "../local-identity";
 import { readPauseGeneration } from "../maintenance";
 import { admitDeploy } from "../deploy-admission";
@@ -326,7 +327,10 @@ export function createV0Runtime(root: string, overrides: V0RuntimeOverrides = {}
           if (forgotten(machineId)) return syncRefusal(1, "machine-revoked");
           if (dispatchPeers(config).filter(peer => peer.machineId === machineId).length !== 1) return syncRefusal(2, "machine-not-enrolled");
         }
-        return summarizeSync(await sync.syncBackground(machineId));
+        let timing: SyncTiming | undefined;
+        const result = summarizeSync(await sync.syncBackground(machineId, report => { timing = report; }));
+        // Sibling of value: older clients validate the existing outcomes body.
+        return { ...result, ...(timing && { timing }) };
       },
       async relocate(request) {
         const outcome = await operations.relocate(request, async (mark, progress) => {

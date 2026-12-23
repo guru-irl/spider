@@ -9,6 +9,7 @@ import { expect, it, onTestFinished, vi } from "vitest";
 import { commitChange } from "@spider/ledger";
 import { createHerdrViews } from "../herdr/views";
 import { createLedgerAuthority, type LedgerHostSession } from "../ledger/authority";
+import type { Admission } from "../roam/admission";
 import { registerLedgerCommand } from "../ledger/command";
 
 const machine = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
@@ -38,9 +39,9 @@ function fixture() {
   installLedgerDb(db, machine);
   db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES ('parent',1,?),('other',1,?)").run(machine, machine);
   let session = "parent";
-  const host: LedgerHostSession = { kind: "parent", ctx: { cwd, sessionManager: { getSessionId: () => session } }, db, globalDb,
+  const host: LedgerHostSession & { admission: Admission; globalDb: Db } = { kind: "parent", ctx: { cwd, sessionManager: { getSessionId: () => session } }, db, globalDb, project: selected,
     admission: { kind: "ordinary", home: null, blockers: [] } };
-  const current = createLedgerAuthority(() => host);
+  const current = createLedgerAuthority(() => host.admission.kind === "ordinary" ? host : undefined);
   const owner = current()!.owner;
   const foreign = { ...owner, sessionId: "other" };
   return { db, host, current, owner, foreign, select(id: string) { session = id; } };

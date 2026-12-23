@@ -2,7 +2,7 @@ import { afterEach, expect, it } from "vitest";
 import { mkdtempSync, mkdirSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { openIntercomStore } from "@spider/roam/intercom-store";
-import { createHostIntercomDelivery } from "../intercom";
+import { createHostIntercomDelivery } from "@spider/roam/intercom-delivery";
 const A = "00000000-0000-4000-8000-000000000001", B = "00000000-0000-4000-8000-000000000002";
 const from = { sessionId: "sender", scopeId: null }, to = { sessionId: "recipient", scopeId: null };
 const endpoint = { address: to, machineId: B, homeEpoch: 1, activationEpoch: "recipient-generation" };

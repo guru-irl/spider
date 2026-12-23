@@ -1,7 +1,7 @@
 import type { ExtensionContext, ExtensionUIContext, Theme } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences, type Component, type TUI } from "@earendil-works/pi-tui";
-import type { Db } from "@spider/db-core";
-import { assertOwner, commitChange } from "@spider/ledger";
+import { resolveProjectReadOnlyIn, type Db } from "@spider/db-core";
+import { commitChange } from "@spider/ledger";
 import { expect, it, onTestFinished } from "vitest";
 import { DecisionSession } from "../decisions/session";
 import { createLedgerAuthority } from "../ledger/authority";
@@ -16,7 +16,9 @@ function setup() {
   const home = installHome(f.db, f.globalDb, f.ctx.cwd);
   home.release();
   f.gate.home = home.admission;
-  const current = createLedgerAuthority(() => ({ kind: "parent", ctx: f.ctx, admission: f.gate, db: f.db, globalDb: f.globalDb }));
+  const project = resolveProjectReadOnlyIn(f.globalDb, f.ctx.cwd, sessionId);
+  let active = true;
+  const current = createLedgerAuthority(() => active ? { kind: "parent", ctx: f.ctx, db: f.db, project } : undefined);
   const grant = current();
   if (!grant) throw Error("Missing initial real grant");
   const { id } = commitChange(f.db, grant.owner, { ...add, operationId: "seed" });
@@ -29,7 +31,7 @@ function setup() {
   ] }));
   const queries: string[] = [];
   const observed: Db = { ...f.db, prepare(sql) { queries.push(sql); return f.db.prepare(sql); } };
-  const hold = () => f.db.prepare("UPDATE roam_sessions SET state='retired' WHERE session_id=?").run(sessionId);
+  const hold = () => { active = false; current(); };
   return { f, current, home, grant: { ...grant, db: observed }, observed, queries, hold };
 }
 
@@ -47,14 +49,14 @@ function screen(authorize: () => StatusSelection | undefined) {
   return { press, text, refresh() { refresh?.(); }, async close() { press("\u001b"); await done; } };
 }
 
-it("does not read copied evidence when the root becomes held immediately after authorization", async () => {
+it("does not read copied evidence when the activation is retired immediately after authorization", async () => {
   const { current, observed, queries, hold } = setup();
   let armed = 0;
   const p = screen(() => {
     const grant = current();
     if (!grant) return;
     if (armed && --armed === 0) hold();
-    return { db: observed, owner: grant.owner, ownerLabel: "Parent", draft: "idle",
+    return { db: observed, owner: grant.owner, ownerLabel: "Parent", draft: "idle", assertCurrent: grant.assertCanWrite,
       reader: { kind: "human", readerId: "viewer", project: grant.owner.project,
         sessionId: grant.owner.sessionId, indexRevision: grant.reader.indexRevision } };
   });
@@ -69,7 +71,7 @@ it("does not read copied evidence when the root becomes held immediately after a
   await p.close();
 });
 
-it("does not read a cursor anchor when the root becomes held after authorization", async () => {
+it("does not read a cursor anchor when the activation is retired after authorization", async () => {
   const { f, current, observed, queries, hold } = setup();
   const insert = f.db.prepare("INSERT INTO ledger_report_sections VALUES('pub',?,?,?)");
   for (let position = 2; position <= 6; position++) {
@@ -81,7 +83,7 @@ it("does not read a cursor anchor when the root becomes held after authorization
     const grant = current();
     if (!grant) return;
     if (armed && --armed === 0) hold();
-    return { db: observed, owner: grant.owner, ownerLabel: "Parent", draft: "idle",
+    return { db: observed, owner: grant.owner, ownerLabel: "Parent", draft: "idle", assertCurrent: grant.assertCanWrite,
       reader: { kind: "human", readerId: "viewer", project: grant.owner.project,
         sessionId: grant.owner.sessionId, indexRevision: grant.reader.indexRevision } };
   });
@@ -110,18 +112,18 @@ it("rejects a status selection whose reader and checked owner name different roo
   await p.close();
 });
 
-it("does not read the publication preview from a grant whose root is now held", () => {
+it("does not read the publication preview from a grant whose activation is retired", () => {
   const { grant, queries, hold } = setup();
   const reads = () => queries.filter(sql => sql.includes("SELECT headline, published_at FROM ledger_publications")).length;
   expect(publicationPreview(grant)).toMatchObject({ headline: "Released" });
   expect(reads()).toBe(1);
   hold();
-  expect(() => assertOwner(grant.db, grant.owner)).toThrow(/Ledger migration required/i);
+  expect(grant.assertCanWrite).toThrow(/authority/i);
   expect(publicationPreview(grant)).toBeUndefined();
   expect(reads()).toBe(1);
 });
 
-it("does not read the header stamp from a grant whose root is now held", () => {
+it("does not read the header stamp from a grant whose activation is retired", () => {
   const { grant, queries, hold } = setup();
   const reads = () => queries.filter(sql => sql.includes("AS publication") && sql.includes("AS pending")).length;
   const human = registerHumanLedger({ registerCommand() {} }, () => grant, () => undefined, "text");
@@ -133,7 +135,7 @@ it("does not read the header stamp from a grant whose root is now held", () => {
   expect(reads()).toBe(1);
 });
 
-it("does not read status deadlines or pending drafts from a held root", async () => {
+it("does not read status deadlines or pending drafts from a retired activation", async () => {
   const { f, grant, queries, hold } = setup();
   let component!: Component;
   const tui = { terminal: { rows: 40, columns: 120 }, requestRender() {} } as unknown as TUI;
@@ -157,10 +159,7 @@ it("does not read status deadlines or pending drafts from a held root", async ()
   expect(before[0]).toBeGreaterThan(0);
   expect(before[1]).toBeGreaterThan(0);
   hold();
-  const second = open();
-  expect(stripTerminalSequences(component.render(120).join("\n"))).toContain("unavailable");
-  component.handleInput?.("\u001b");
-  await second;
+  await open();
   expect([deadlineReads(), pendingReads()]).toEqual(before);
 });
 
@@ -206,7 +205,7 @@ function humanPanel(s: ReturnType<typeof setup>) {
   } };
 }
 
-it("does not read a copied link after a root is held between selection and navigation", async () => {
+it("does not read a copied link after an activation is retired between selection and navigation", async () => {
   const s = setup(), panel = humanPanel(s);
   const links = () => s.queries.filter(sql => sql.includes("SELECT r.value->>'destination' FROM ledger_publications")).length;
   expect(panel.press("\u001b[B", "v", "\r")).toContain("https://example.org/then");
@@ -219,7 +218,7 @@ it("does not read a copied link after a root is held between selection and navig
   await panel.close();
 });
 
-it("does not read the selected work after a root is held between selection and navigation", async () => {
+it("does not read the selected work after an activation is retired between selection and navigation", async () => {
   const s = setup(), panel = humanPanel(s);
   const workReads = () => s.queries.filter(sql => sql.includes("JOIN ledger_work w ON w.project=p.project")).length;
   expect(panel.press("\u001b[B")).toContain("Ship");
@@ -232,7 +231,7 @@ it("does not read the selected work after a root is held between selection and n
   await panel.close();
 });
 
-it("ends navigation quietly when the root becomes held as the status overlay closes", async () => {
+it("ends navigation quietly when the activation is retired as the status overlay closes", async () => {
   const s = setup(), panel = humanPanel(s);
   const workReads = () => s.queries.filter(sql => sql.includes("JOIN ledger_work w ON w.project=p.project")).length;
   panel.press("\u001b[B");
@@ -243,15 +242,15 @@ it("ends navigation quietly when the root becomes held as the status overlay clo
   await panel.close();
 });
 
-it("does not discover result assignments from a grant whose root is now held", () => {
+it("does not discover result assignments from a grant whose activation is retired", () => {
   const { grant, queries, hold } = setup();
   const reads = () => queries.filter(sql => sql.includes("FROM ledger_assignments a LEFT JOIN ledger_work")).length;
-  const pages = createResultPages(grant.db, grant.owner, run => run(), run => run());
+  const pages = createResultPages(grant.db, grant.owner, run => { grant.assertCanWrite(); run(); }, run => run());
   pages.enqueue(null);
   pages.advance();
   expect(reads()).toBe(1);
   hold();
   pages.enqueue(null);
-  expect(() => pages.advance()).toThrow(/Ledger migration required/i);
+  expect(() => pages.advance()).toThrow(/authority/i);
   expect(reads()).toBe(1);
 });

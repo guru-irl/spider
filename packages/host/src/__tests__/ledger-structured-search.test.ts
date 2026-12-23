@@ -40,7 +40,7 @@ function fixture(preview: SearchResultRow[] = []) {
   installLedgerReviewSchema(db);
   installLedgerSnapshotSchema(db);
   installLedgerPublicationSchema(db);
-  const owner = { project: tree.storeKey, sessionId: "parent", home: "native" } as const;
+  const owner = { project: tree.storeKey, sessionId: "parent" } as const;
   for (const sessionId of ["parent", "other"]) {
     db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES (?,1,?)").run(sessionId, machine);
     commitChange(db, { ...owner, sessionId }, { op: "add", operationId: "add", goal: `needle ${sessionId}`,

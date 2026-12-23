@@ -7,7 +7,7 @@ import { basename, isAbsolute, posix } from "node:path";
 import { mixColors, truncateToWidth, visibleWidth, stripTerminalSequences, wrapTextWithAnsi, type Component as PiComponent } from "@earendil-works/pi-tui";
 import { parseFrontmatter, type Theme } from "@earendil-works/pi-coding-agent";
 import { icon, reopenBackground, sectionRule, terminalOutput, type Component, type IconStyle } from "@spider/ui";
-import { isAgentModelRole, cachedLines, shortModel, renderRoleAccent, formatRunUsage, renderErrorResult, renderExecCall, renderExecResult, renderIndexResult, renderMessageResult, renderKillResult, renderStats, renderInsights, renderModels, renderAssignments, renderConfig, renderBindResult, renderMigrateResult, renderEscalation, statusIcon, fitResultLines, cardDetailIndent, cardMarker, CARD_TEXT_COLUMN, flushLeft, type ExecDetails, type ExecTransferDetails, type ExecKind, type IndexDetails, type MessageDetails, type KillDetails, type BindDetails, type MigrateDetails, type StatsSummary, type InsightGraphView, type EscalationDetails, type ThemeAdapter, type PillVariant, type RunUsageCosts, type RunCostFormatter } from "@spider/ui";
+import { isAgentModelRole, cachedLines, shortModel, renderRoleAccent, formatRunUsage, renderErrorResult, renderExecCall, renderExecResult, renderIndexResult, renderMessageResult, renderKillResult, renderStats, renderModels, renderAssignments, renderConfig, renderBindResult, renderMigrateResult, renderEscalation, statusIcon, fitResultLines, cardDetailIndent, cardMarker, CARD_TEXT_COLUMN, flushLeft, type ExecDetails, type ExecTransferDetails, type ExecKind, type IndexDetails, type MessageDetails, type KillDetails, type BindDetails, type MigrateDetails, type StatsSummary, type EscalationDetails, type ThemeAdapter, type PillVariant, type RunUsageCosts, type RunCostFormatter } from "@spider/ui";
 import {
   renderRememberResult,
   renderRecallResult,
@@ -17,7 +17,6 @@ import {
   type MemoryRecord,
 } from "@spider/memory";
 import { renderImportResult, isKnownFailureOutcome, foregroundTimedOut, isExecError, parseCopyProgressUpdate } from "@spider/context";
-import type { UpstreamWatchReport } from "@spider/superpowers";
 import type { ModelEntry } from "@spider/models";
 import { renderSkillList, renderSkillView, renderDistill, renderCurateResult, type DrainReport, type SkillRow } from "@spider/organism";
 import { UI_CONFIG_SCHEMA, modelThinkingDisplay } from "./ui-thinking";
@@ -444,16 +443,6 @@ function renderDoctor(t: T, details: any, expanded: boolean): Component {
   };
 }
 
-/** `control insights` — render the organism learning graph as a result body.
- *  Never throws on a missing or partial graph. */
-function renderControlInsights(t: T, details: any, expanded: boolean): Component {
-  const th = adaptTheme(t);
-  const g: InsightGraphView = details && Array.isArray(details.nodes)
-    ? details
-    : { nodes: [], edges: [], stats: { nodes: 0, edges: 0, linkedPct: 0 } };
-  return { render: (w: number) => renderInsights(g, th, w, expanded, true), invalidate() {} };
-}
-
 /** Render the stats summary below the tool title. */
 function renderControlStats(t: T, details: any, expanded: boolean): Component {
   const th = adaptTheme(t);
@@ -566,30 +555,6 @@ function renderControlMemory(t: T, details: any, expanded: boolean): Component {
     },
     invalidate() {},
   };
-}
-
-export function upstreamSummary(packages: UpstreamWatchReport["packages"], separator: string): string {
-  const count = packages.reduce((total, pkg) => total + (Array.isArray(pkg.candidates) ? pkg.candidates.length : 0), 0);
-  return `${packages.length} package${packages.length === 1 ? "" : "s"} checked${separator}${count} candidate${count === 1 ? "" : "s"}`;
-}
-
-function renderUpstreamWatch(t: T, details: any, expanded: boolean): Component {
-  if (details?.marked) {
-    const { package: name, ref, sha } = details.marked;
-    return { render: w => fitResultLines([`${cardMarker(statusIcon(adaptTheme(t), "ok"))}Marked ${name} reviewed at ${sha ?? ref}`], w, expanded, CARD_TEXT_COLUMN), invalidate() {} };
-  }
-  const packages: any[] = Array.isArray(details?.packages) ? details.packages : [];
-  const rows = [`${cardDetailIndent()}${upstreamSummary(packages, " · ")}`];
-  for (const [i, pkg] of packages.entries()) {
-    if (i > 0) rows.push("");
-    const candidates: any[] = Array.isArray(pkg.candidates) ? pkg.candidates : [];
-    const state = pkg.state === "up-to-date" ? "up to date" : pkg.state === "candidates" ? `${candidates.length} candidate${candidates.length === 1 ? "" : "s"}` : String(pkg.state).replaceAll("-", " ");
-    const glyph = statusIcon(adaptTheme(t), pkg.state === "up-to-date" ? "ok" : pkg.state === "candidates" ? "off" : "warn");
-    rows.push(`${cardMarker(glyph)}${pkg.package} · ${state}`);
-    if (pkg.reason) rows.push(detailRow(t, String(pkg.reason).split("\n")[0]));
-    for (const candidate of candidates) rows.push(detailRow(t, `${String(candidate.commit).slice(0, 7)} ${candidate.subject}`));
-  }
-  return { render: (w: number) => fitResultLines(rows, w, expanded, CARD_TEXT_COLUMN), invalidate() {} };
 }
 
 /** Match pi's truncateTail defaults and reverse byte accounting (core/tools/truncate.js).
@@ -1045,7 +1010,6 @@ function renderSpiderResultBody(
       if (sub === "stats") return renderControlStats(t, details, expanded);
       if (sub === "models") return renderControlModels(t, details, expanded);
       if (sub === "config") return renderControlConfig(t, details, expanded);
-      if (sub === "insights") return renderControlInsights(t, details, expanded);
       if (sub === "migrate") {
         const th = adaptTheme(t);
         return { render: (w: number) => renderMigrateResult(details as MigrateDetails, { theme: th, width: w, expanded }), invalidate() {} };
@@ -1068,7 +1032,6 @@ function renderSpiderResultBody(
       if (context?.args?.command === "memory" && sub === "reject") return {
         render: w => fitResultLines([`${cardMarker(statusIcon(adaptTheme(t), "ok"))}Rejected pending memory`], w, expanded, CARD_TEXT_COLUMN), invalidate() {},
       };
-      if (sub === "upstream-watch") return renderUpstreamWatch(t, details, expanded);
       if (context?.args?.command === "skill" && sub === "curate") return plainBody(renderCurateResult(details), expanded);
       return textComponent(result, expanded);
     default:

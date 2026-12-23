@@ -47,7 +47,7 @@ describe("applyDigest — safe skill staging", () => {
     ctx = makeOrgDb();
     const skills = new SkillStore(ctx.repoDb);
     skills.upsert({ name: "pinned-skill" });
-    skills.setPinned("pinned-skill", true);
+    ctx.repoDb.prepare("UPDATE skills SET pinned = 1 WHERE name = ?").run("pinned-skill");
 
     const summary = await applyDigest(
       deps(ctx.repoDb),

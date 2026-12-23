@@ -83,17 +83,6 @@ describe("RunStore", () => {
     expect(active.some((r) => r.id === c)).toBe(false);
   });
 
-  it("linkChild() sets parent_run_id on the child run", () => {
-    const store = new RunStore(freshDb());
-    const { id: parentId } = store.create({ sessionId: "s1", agent: "spider", task: "parent" });
-    const { id: childId } = store.create({ sessionId: "s1", agent: "spider", task: "child" });
-
-    store.linkChild(childId, parentId);
-
-    const child = store.get(childId)!;
-    expect(child.parent_run_id).toBe(parentId);
-  });
-
   it("persists and updates the thinking level on a run", () => {
     const db = freshDb();
     const store = new RunStore(db);

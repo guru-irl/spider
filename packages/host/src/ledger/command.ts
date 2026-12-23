@@ -16,8 +16,6 @@ export interface LedgerCommand {
 export interface LedgerCommandOptions {
   /** One host-lifetime resolver. It must return only the trusted live parent grant. */
   current(ctx: ExtensionContext): LedgerGrant | undefined;
-  /** An explicit command may explain a retained activation hold. */
-  hold?(ctx: ExtensionContext): string | undefined;
   /** Signal committed data, publication, due-time, selection, permission and shutdown changes. */
   subscribe(refresh: () => void, ctx: ExtensionContext): () => void;
   iconStyle?: IconStyle;
@@ -32,7 +30,7 @@ export interface LedgerCommandOptions {
  * No store is opened, report requested, or message sent by this adapter.
  */
 export function registerLedgerCommand(pi: Pick<ExtensionAPI, "registerCommand">, options: LedgerCommandOptions): LedgerCommand {
-  async function open(ctx: ExtensionContext, initialWork?: string, signal?: AbortSignal, explain = false): Promise<void> {
+  async function open(ctx: ExtensionContext, initialWork?: string, signal?: AbortSignal): Promise<void> {
     let bound: { db: Db; scope: string; reads: LedgerReads } | undefined;
     function authorize(): LedgerSelection | undefined {
       try {
@@ -48,14 +46,14 @@ export function registerLedgerCommand(pi: Pick<ExtensionAPI, "registerCommand">,
           return;
         }
         const { db, owner, reader } = grant;
-        const scope = JSON.stringify([owner.project, owner.sessionId, owner.home, reader.indexRevision, !!reader.incomplete]);
+        const scope = JSON.stringify([owner.project, owner.sessionId, reader.cursorAuthority, reader.indexRevision, !!reader.incomplete]);
         if (!bound || bound.db !== db || bound.scope !== scope) {
           bound = { db, scope, reads: makeLedgerCommand({ db, reader }) };
         } else {
           assertOwner(db, owner);
         }
         return {
-          db, ownerLabel: "Parent",
+          db, ownerLabel: "Parent", assertCurrent: grant.assertCanWrite,
           // Read coverage inside the screen's work snapshot.
           get staleReport() { return reportIsStale(db, owner); },
           reader: { kind: "human", readerId: `human:${sessionId}`, project: owner.project, sessionId,
@@ -67,19 +65,13 @@ export function registerLedgerCommand(pi: Pick<ExtensionAPI, "registerCommand">,
         return;
       }
     }
-    if (!authorize()) {
-      if (explain && ctx.mode === "tui" && ctx.hasUI && process.env.PI_SUBAGENT_CHILD !== "1") {
-        const reason = options.hold?.(ctx);
-        if (reason) ctx.ui.notify(reason, "warning");
-      }
-      return;
-    }
+    if (!authorize()) return;
     await mountLedgerScreen(ctx.ui, { authorize, subscribe: refresh => options.subscribe(refresh, ctx),
       iconStyle: options.iconStyle, initialWork, signal });
   }
   const command: LedgerCommand = {
     description: `${icon(options.iconStyle, "spider")} Open the Ledger`,
-    handler: (_args, ctx) => open(ctx, undefined, undefined, true),
+    handler: (_args, ctx) => open(ctx),
     openWork: open,
   };
   if (process.env.PI_SUBAGENT_CHILD !== "1") pi.registerCommand?.("ledger", command);

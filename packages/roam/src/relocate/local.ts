@@ -41,6 +41,7 @@ import { finalizeContextArrival, isBusyArrivalRead, readArrivalThrough, verifyIn
 import type { StopMode, StopObservation } from "./session-stop-types";
 import { relocateStopCheckFailed } from "../journal";
 import { requestSessionControl } from "../session-socket";
+import { START_REPLY_PENDING } from "./types";
 import type { ArrivalFinalizer, MovingHome, RelocateAdapterOptions, RelocateHome, RunningHome, SessionId, SessionOwner, SessionPlacement, SessionMachinePorts, SettledHome, StoppedHome, SupervisorEntry, V0RefusalCode, V0Result, LegacySessionPlacement, PlacementV1 } from "./types";
 import { refusal } from "./remote";
 import { insideDirectory, isPiTitle, localProcessTree, localGroupBlockers, locklessPiInCheckout, processName, type SessionProcessTree, type StopTreeCheck } from "./local-process";
@@ -1117,7 +1118,7 @@ export function createLocalRuntime(options: RelocateAdapterOptions, io: LocalIO 
         return await launch(time);
       } finally { time.close(); }
     } catch { return admissionRefused ? refusal("start-pending", "Maintenance prevents a new session start.")
-      : refusal("start-pending","The launch reply is pending; retry without starting another copy."); }
+      : refusal("start-pending",START_REPLY_PENDING); }
   }
   async function locate(machineId: string,id: SessionId): Promise<V0Result<SessionPlacement>> {
     if (options.cutover?.sessionBlockers[id]) return refusal("legacy-record-unconverted", "The saved local session records must be settled or converted first.");

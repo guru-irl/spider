@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { callerRunScope, runSearch, type LedgerSearchPort, type SearchActionCtx, type runSessionSearch } from "@spider/context";
 import type { Db } from "@spider/db-core";
-import { fitReply, pageLimit, searchLedger } from "@spider/ledger";
+import { emptyLedgerReply, fitReply, pageLimit, searchLedger } from "@spider/ledger";
 import type { SpiderArgs } from "../dispatch";
 import { toToolResult, type ToolResult } from "../result";
 import type { LedgerGrant } from "./authority";
@@ -54,6 +54,9 @@ function historyCoverage(db: Db, project: string, session: string): "complete" |
 function searchPort(current: NonNullable<SearchHost["current"]>, initial: LedgerGrant): LedgerSearchPort {
   return request => {
     const grant = current();
+    try { initial.assertCanWrite(); } catch {
+      return budget => fitReply({ error: "Ledger search unavailable." }, budget);
+    }
     if (!grant || grant.db !== initial.db || !isDeepStrictEqual(grant.owner, initial.owner)) {
       return budget => fitReply({ error: "Ledger search unavailable." }, budget);
     }
@@ -87,7 +90,7 @@ export async function executeLedgerSearch(args: SpiderArgs, host: SearchHost): P
     if (args.on !== undefined) return failure("Ledger search does not support remote execution.");
     const ledgerSearch: LedgerSearchPort = initial && host.current ? searchPort(host.current, initial)
       : request => () => request.cursor !== undefined ? fitReply({ error: "Refresh the original search." })
-        : { content: [{ type: "text", text: "" }], details: { rows: [] } };
+        : emptyLedgerReply();
     // Never register a cwd or open a writer for a continuation. Even an
     // unrelated catalog write can advance the authority's index revision.
     let preview: SearchActionCtx | undefined;

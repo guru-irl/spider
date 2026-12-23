@@ -255,7 +255,7 @@ it("enable sees a legacy move written while waiting for the configuration lock",
       await released;
     });
   `);
-  const { rolldownFixture: rolldown } = await import("../../../../scripts/test-fixture-build.js");
+  const { rolldown } = await import('rolldown');
   const bundle = await rolldown({ input, platform: "node", external: [/^node:/, "better-sqlite3", "sqlite-vec"] });
   try { await bundle.write({ file: runner, format: "es" }); }
   finally { await bundle.close(); }
@@ -576,8 +576,8 @@ it.each(["ready", "blocked", "unverified"] as const)("omits the %s legacy verdic
 });
 
 it("retains the existing readiness diagnostics on a clean box", async () => {
-  const f = fixture("box"), readiness = vi.fn(async () => ({ intercomUnique: true, legacyDrained: true, federation: true,
-    intercomEvidence: { settings: "settings-unique", legacy: "legacy-drained-private-agent", federation: "federation-v1", otherExtensions: [] } }));
+  const f = fixture("box"), readiness = vi.fn(async () => ({ intercomUnique: true, legacyDrained: true, intercomLink: true,
+    intercomEvidence: { settings: "settings-unique", legacy: "legacy-drained-private-agent", intercomLink: "intercom-link-v1", otherExtensions: [] } }));
   const options = { root: f.root, inspectIntercomDoctor: true, intercomReadiness: readiness };
   const before = await runLocalDoctor(options), after = await runLocalDoctor({ ...options, inspectCutover: true });
   expect(after.diagnostics).toEqual(before.diagnostics);

@@ -27,7 +27,7 @@ import * as runHistory from '../session-run-db.js';
 import { previous, previousRow, publishReport, unresolved, requestReport, leaseSnapshot, submitDraft } from '@spider/ledger';
 import { reportNotices } from '../ledger/notices.js';
 import { afterEach, expect, it, vi } from 'vitest';
-import { projectSpaceNotifications } from '../../../herdr/assets/mods/spider/data.js';
+import { projectSpaceNotifications } from '../../../herdr/assets/mods/spider-panel/data.js';
 import { parseFeed } from '../../../herdr/assets/shared/feed.js';
 import type { Owner } from '../../../herdr/src/contracts.js';
 import { coalesceFeedWrites, publishSessionFeed } from '../../../herdr/src/feed/publisher.js';
@@ -107,7 +107,7 @@ async function fixture(admitted = false) {
   for (const id of [owner.sessionId, 'another-session']) {
     history.prepare('INSERT INTO sessions(id, started_at, origin_machine) SELECT ?, 1, machine_id FROM roam_meta').run(id);
   }
-  const ledgerOwner = { project: selected?.projectKey ?? project, sessionId: owner.sessionId, home: 'native' } as const;
+  const ledgerOwner = { project: selected?.projectKey ?? project, sessionId: owner.sessionId } as const;
   // The pre-switch layout needs only admission, Ledger and the two decision registrations.
   const extra = new Map<string, NonNullable<ReturnType<typeof hooks.get>>>();
   function capture<T>(register: () => T) {
@@ -130,7 +130,7 @@ async function fixture(admitted = false) {
     vi.spyOn(runHistory, 'openSessionHistoryDb').mockImplementation(() => ({ db: openDb(selected.dbPath), dbPath: selected.dbPath }));
   }
   spiderExtension(pi as never, { ...hostUnitPorts,
-    ledger: selected && { open: () => ({ db: openDb(selected.dbPath), project: selected, globalDb: openDb(catalogPath) }), schedule() {} },
+    ledger: selected && { open: () => ({ db: openDb(selected.dbPath), project: selected }), schedule() {} },
     decisions: { canPost: () => true, openStore: selected && (() => ({ store: openDecisionStore(db, owner.sessionId), close() {} })) } });
   const emit = async (type: string, reason: string) => {
     const handlers = hooks.get(type) ?? [];
@@ -165,7 +165,7 @@ async function fixture(admitted = false) {
       const snapshot = leaseSnapshot(history, ledgerOwner, request, 'reporter', { previous, previousRow, unresolved, isCurrentRun: () => true });
       submitDraft(snapshot, { kind: 'overview', text: 'Cache planning', unresolvedReviewCount: 0 });
       const report = publishReport(history, ledgerOwner, { snapshot });
-      const notices = reportNotices(history, ledgerOwner, () => true, { historyDbPath: history.raw.name });
+      const notices = reportNotices(history, ledgerOwner, () => true, { historyDbPath: history.raw.name, noticeAuthor: () => 'Planner' });
       expect(await notices.deliverNotice(report.publicationId)).toBe('acknowledged');
       return report;
     },
@@ -242,9 +242,7 @@ it('drops a publication when permission is lost during a snapshot, without hidin
   await f.flush();
   expect((await f.snapshot()).needs?.status?.headline).toBe('Cache planning');
   const pending = f.snapshot();
-  // Lose the grant without changing the run or native database.
-  const catalog = openDb(join(f.owner.cwd, 'catalog.db'));
-  try { catalog.exec('UPDATE roam_meta SET importing=1'); } finally { catalog.close(); }
+  f.history.prepare("UPDATE sessions SET parent_session_id='another-session' WHERE id=?").run(f.owner.sessionId);
   const closing = await f.closeFeed();
   const denied = await pending;
   expect(denied.needs).toEqual({ openDecisions: 1, waiting: false, decision: { id: 'D1', at: 100, preview: 'Cache strategy' } });
@@ -279,7 +277,7 @@ it('does not reuse a cached headline after losing Ledger authority', async () =>
   await f.publish();
   await f.flush();
   expect((await f.snapshot()).needs?.status?.headline).toBe('Cache planning');
-  f.history.exec('UPDATE roam_meta SET importing=1');
+  f.history.prepare("UPDATE sessions SET parent_session_id='another-session' WHERE id=?").run(f.owner.sessionId);
   const denied = await f.snapshot();
   expect(denied.ledger.ready).toBe(false);
   expect(denied.needs).toEqual(empty);
@@ -333,14 +331,14 @@ it('rejects invalid needs shapes at the reader boundary', async () => {
   const parse = (needs: unknown) => parseFeed(JSON.stringify({ ...published, needs }));
   expect(parse(undefined)).not.toBeNull();
   expect(parse({ ...empty, decision: { id: 'é'.repeat(64), at: 0, preview: 'x' } })).not.toBeNull();
+  expect(parse({ ...empty, extra: true, decision: { id: 'D1', at: 0, preview: 'x', extra: true },
+    status: { at: 0, headline: 'x', extra: true } })?.needs).toEqual({ ...empty, decision: { id: 'D1', at: 0, preview: 'x' }, status: { at: 0, headline: 'x' } });
   for (const invalid of [null, { ...empty, waiting: 1 }, { ...empty, openDecisions: -1 }, { ...empty, openDecisions: 10000 },
-    { ...empty, openDecisions: 0.5 }, { ...empty, extra: true }, { ...empty, decision: null }, { ...empty, status: null },
+    { ...empty, openDecisions: 0.5 }, { ...empty, decision: null }, { ...empty, status: null },
     { ...empty, decision: { id: 'é'.repeat(64) + 'x', at: 0, preview: 'x' } },
     { ...empty, decision: { id: 'D1', at: 0, preview: '𐐷'.repeat(81) } },
-    { ...empty, decision: { id: 'D1', at: 0, preview: 'x', extra: true } },
     { ...empty, status: { at: Number.MAX_SAFE_INTEGER + 1, headline: 'x' } },
-    { ...empty, status: { at: 0, headline: '𐐷'.repeat(61) } },
-    { ...empty, status: { at: 0, headline: 'x', extra: true } }]) expect(parse(invalid), JSON.stringify(invalid)).toBeNull();
+    { ...empty, status: { at: 0, headline: '𐐷'.repeat(61) } }]) expect(parse(invalid), JSON.stringify(invalid)).toBeNull();
 });
 
 it('replaces controls and separators and collapses whitespace at the feed boundary', async () => {
@@ -420,7 +418,7 @@ it('keeps the last publication while a new request is pending and emits no draft
   const f = await fixture();
   const report = await f.publish();
   await f.flush();
-  requestReport(f.history, { project, sessionId: f.owner.sessionId, home: 'native' }, { eventId: 'next', ready: true });
+  requestReport(f.history, { project, sessionId: f.owner.sessionId }, { eventId: 'next', ready: true });
   await f.refresh();
   const feed = parseFeed(await f.readRaw());
   expect(feed?.ledger).toMatchObject({ staleReport: true });

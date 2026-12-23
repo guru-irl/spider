@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { createReplica, scratchDbPath } from "@spider/db-core/testutil";
 import { recordLocation } from "@spider/db-core/roam/catalog";
 import type { Probe } from "@spider/db-core/roam/types";
@@ -79,8 +79,8 @@ function provisionFixture() {
     destination: { home, agentDir, npmPrefix, supervisor },
     async present() {}, async report(rows) { diagnostics.push(...rows); },
     async verifyPeer() { return { corePin: "ready", piSignedIn: state.signedIn, nativeSqlite: true, extensionLoaded: true, exactSession: true, privateModes: true,
-      bundledIntercom: true, intercomUnique: true, legacyDrained: true, federation: true,
-      intercomEvidence: { settings: "settings-unique", legacy: "legacy-drained-private-agent", federation: "federation-v1", otherExtensions: [] } }; },
+      bundledIntercom: true, intercomUnique: true, legacyDrained: true, intercomLink: true,
+      intercomEvidence: { settings: "settings-unique", legacy: "legacy-drained-private-agent", intercomLink: "intercom-link-v1", otherExtensions: [] } }; },
     bootstrap: {
       async probeAgentDirectory() { return { status: "default", core: { local: "local-core", remote: "box-core" } }; },
       async previewSettings(_peer, _home, entries, maximum) { return inspectDestinationSettings({ home: root, destinationRoot: destination, entries, maximum }); },
@@ -210,7 +210,7 @@ it("isolates fixture supervisor environment and restores the caller's environmen
 }, 5000);
 
 it("uses the fixture shell for a supervised exact launch", async () => {
-  const global = createReplica("global", BOX);
+  const global = createReplica("global", BOX, { root: mkdtempSync(join(resolve(".spider/scratch"), "ha-")) });
   try {
     const config = { enabled: false, role: "box" as const, machineId: BOX, hubMachineId: HUB, peers: [], discoveryRoots: [],
       coreUnit: "fixture.service", syncMs: 120000, limits: DEFAULT_LIMITS, intercom: disabledIntercom() };

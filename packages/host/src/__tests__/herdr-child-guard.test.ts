@@ -19,6 +19,7 @@ import { paths } from '@spider/db-core';
 import { globalConfigForTest } from '../../../db-core/src/__tests__/global-config.testutil.js';
 import { createProductionHerdrCliPorts, type HostHerdrOptions } from '../herdr/ports.js';
 import { installFastCoreTransport } from './herdr-setup-fast-core.js';
+import { versionedApp } from './herdr-versioned-app.testutil.js';
 
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); });
 
@@ -37,7 +38,8 @@ async function childFixture(mode: 'fake' | 'hc' = 'fake', install = false) {
     const packageRoot = join(h.root, 'package');
     await cp(resolve('dist/herdr'), join(packageRoot, 'dist/herdr'), { recursive: true });
     await cp(resolve('packages/herdr/assets'), join(packageRoot, 'packages/herdr/assets'), { recursive: true });
-    const config = { enabled: true, app: { binary: h.appBinary, home: h.directories.app }, core: { binary: h.hcBinary, config: join(h.root, 'core.toml') }, agentDirectory: h.directories.agent, globalRoot: h.directories.global, shellRc: join(h.root, 'shellrc'), spaces: [], machines: [{ name: 'remote.invalid', aliases: ['managed.invalid', 'box.invalid'], runtime: { cwd: h.directories.remote, directory: join(h.directories.remote, 'programs'), commands: {} }, nodePath: process.execPath }], limits: { auxiliaryPanes: 2, completedRows: 50, completedHours: 24 }, retention: { foregroundDays: 7 }, admin: { wrappers: [] } };
+    const appBinary = await versionedApp(h.root, h.appBinary);
+    const config = { enabled: true, app: { binary: appBinary, home: h.directories.app }, core: { binary: h.hcBinary, config: join(h.root, 'core.toml') }, agentDirectory: h.directories.agent, globalRoot: h.directories.global, shellRc: join(h.root, 'shellrc'), spaces: [], machines: [{ name: 'remote.invalid', aliases: ['managed.invalid', 'box.invalid'], runtime: { cwd: h.directories.remote, directory: join(h.directories.remote, 'programs'), commands: {} }, nodePath: process.execPath }], limits: { auxiliaryPanes: 2, completedRows: 50, completedHours: 24 }, retention: { foregroundDays: 7 }, admin: { wrappers: [] } };
     const configPath = standardHerdrConfigPath(config.globalRoot);
     await mkdir(join(config.globalRoot, 'herdr'), { recursive: true });
     await writeFile(configPath, JSON.stringify(config));

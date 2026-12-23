@@ -168,11 +168,12 @@ describe("registered decision actions", () => {
     expect(store.viewStatus()).toBeNull();
   });
 
-  it("revokes report reads when the Ledger binding becomes held", async () => {
+  it("refuses report reads while native conversion readback is unfinished", async () => {
     const h = mounted("tui", true, true, ledgerFixture);
     await h.start();
     expect(await h.run(view)).toMatchObject({ isError: false, details: { rows: [] } });
-    h.ledger!.db.prepare("DELETE FROM roam_ledger_upgrade WHERE k=?").run('["store"]');
+    h.ledger!.db.prepare("DELETE FROM roam_ledger_upgrade WHERE k=?").run('["native-readback"]');
+    h.ledger!.db.prepare("INSERT OR REPLACE INTO roam_ledger_upgrade(k,proof) VALUES (?,?)").run('["native-source"]', '{}');
     for (const args of [view, { ...view, op: "history" }, { ...view, op: "refresh" }]) {
       expect(await h.run(args)).toMatchObject({ isError: true, details: { rows: [] } });
     }

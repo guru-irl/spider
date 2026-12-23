@@ -19,9 +19,8 @@ vi.mock('node:child_process', async importOriginal => {
   const actual = await importOriginal<typeof import('node:child_process')>();
   return { ...actual, execFileSync: (...args: Parameters<typeof actual.execFileSync>) => args[0] === 'ps' && args[1]?.[0] === '-U' ? '' : actual.execFileSync(...args) };
 });
-const mods = process.env.SPIDER_HERDR_MOD_FIXTURE;
-if (!mods) console.info('SKIP production pace feed: set SPIDER_HERDR_MOD_FIXTURE to the upstream Herdr mods');
-describe.skipIf(!mods)('production pace feed', () => {
+const mods = resolve('packages/herdr/src/__tests__/fixtures/herdr-0.1.21/mods');
+describe('production pace feed', () => {
   let h: HerdrHarness;
   let packageRoot: string;
   let ports: ReturnType<typeof createProductionHerdrCliPorts>;
@@ -39,23 +38,15 @@ describe.skipIf(!mods)('production pace feed', () => {
     await writeFile(join(packageRoot, 'dist/herdr/remote-runtime.mjs'), await buildRuntimeArtifact());
     await writeFixturePaneEndpoint(packageRoot);
     await mkdir(join(h.directories.agent, 'sessions'), { recursive: true });
-    for (const kind of ['agents', 'spaces', 'pane', 'tabs', 'workspace-chrome']) {
-      const target = join(h.directories.app, 'mods', kind);
-      await cp(join(mods!, kind), target, { recursive: true });
-    }
+    await cp(mods, join(h.directories.app, 'mods'), { recursive: true });
     await mkdir(join(h.directories.app, 'layouts'), { recursive: true });
-    await writeFile(join(h.directories.app, 'layouts/main.json'), JSON.stringify({ children: [
-      { id: 'brand', content: { mod: 'workspace-chrome' } }, { id: 'sidebar', content: { mod: 'agents' } }, { id: 'spaces', content: { mod: 'spaces' } },
-      { id: 'work', type: 'column', children: [{ id: 'tabs', content: { mod: 'tabs' } },
-        { id: 'work-body', children: [{ id: 'main', content: { tab: 'active', pane: { header: { content: { mod: 'pane' } } } } },
-          { id: 'panel', children: [{ id: 'panel-body', type: 'stack', children: [{ id: 'files' }, { id: 'changes' }] }] }] }] },
-    ] }));
+    await cp(resolve('packages/herdr/src/__tests__/fixtures/herdr-0.1.21/layouts/main.json'), join(h.directories.app, 'layouts/main.json'));
     await writeFile(join(h.directories.app, 'settings.json'), '{"theme":"stock"}');
     await writeFile(join(h.directories.agent, 'settings.json'), '{"theme":"stock"}');
     const script = join(h.root, 'app-selection.mjs');
     await writeFile(script, `import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 const args = process.argv.slice(2), home = process.env.HERDR_APP_HOME;
-if (args[0] === '--version') console.log('herdr-app 0.1.12');
+if (args[0] === '--version') console.log('herdr-app 0.1.21');
 else if (args[0] === 'do') { const layout = args[1] === 'layout.switch', path = home + (layout ? '/shared.json' : '/settings.json'); if (layout || args[1] === 'app.theme') { const s = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) : {}; s[layout ? 'layout' : 'theme'] = args[args.indexOf('--name') + 1]; writeFileSync(path, JSON.stringify(s)); } console.log('{}'); }
 else console.log('{"spaces":[]}');\n`);
     const app = join(h.root, 'app-selection'); await writeFile(app, `#!/bin/sh\nexec '${process.execPath}' '${script}' "$@"\n`); await chmod(app, 0o700);

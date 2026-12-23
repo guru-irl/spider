@@ -1,10 +1,11 @@
-import { sanitizeQuery, type Db } from "@spider/db-core";
+import { sanitizeQuery, scrubSecrets, type Db } from "@spider/db-core";
 import { randomUUID } from "node:crypto";
 import type { MemoryCategory, MemoryScope, MemoryStatus, MemoryRecord, AddMemoryInput } from "./types";
 import { assertWithinCap, DEFAULT_MEMORY_CHAR_CAP, memoryCharLength } from "./overflow";
 import { mapRow, tableFor } from "./internal";
-import { enqueueEmbed } from "./embeddings/queue";
+import { enqueueEmbed, safeEmbeddingText } from "./embeddings/queue";
 import { deleteOwnerVectors } from "./embeddings/vectors";
+import { memoryCredentialsThreat } from "./scanner";
 
 export { activeCharTotal, listActive } from "./internal";
 
@@ -18,6 +19,8 @@ export function addMemory(db: Db, scope: MemoryScope, input: AddMemoryInput, cap
 
 function insertMemory(db: Db, scope: MemoryScope, input: AddMemoryInput, cap: number): MemoryRecord {
   tableFor(scope);
+  const threat = memoryCredentialsThreat([input.content, input.link, input.justification, input.evidence]);
+  if (threat) throw Error(threat);
   const uuid = randomUUID();
   const createdAt = Date.now();
   const status = input.status ?? "active";
@@ -64,7 +67,10 @@ function insertMemory(db: Db, scope: MemoryScope, input: AddMemoryInput, cap: nu
       };
     })();
 
-    if (status === "active" || status === "staged") enqueueEmbed(db, "memory", uuid, input.content);
+    if (status === "active" || status === "staged") {
+      const text = scrubSecrets(input.content).text;
+      if (safeEmbeddingText(text)) enqueueEmbed(db, "memory", uuid, text);
+    }
 
     return insertRecord;
   } else {
@@ -181,10 +187,15 @@ export function searchMemoryFts(
 
 export function setStatus(db: Db, scope: MemoryScope, uuid: string, status: MemoryStatus): void {
   const updatedAt = Date.now();
-
-
-  if (tableFor(scope) === "memory") {
-    db.transaction(() => {
+  db.transaction(() => {
+    if (status === "active") {
+      const rec = getMemory(db, scope, uuid);
+      if (rec && rec.status !== "active") {
+        const threat = memoryCredentialsThreat([rec.content, rec.link, rec.justification, rec.evidence]);
+        if (threat) throw Error(threat);
+      }
+    }
+    if (tableFor(scope) === "memory") {
       // Get current status to determine FTS sync action
       const current = db.prepare(`SELECT status FROM memory WHERE uuid = ?`).get(uuid) as { status: string } | undefined;
       
@@ -224,15 +235,15 @@ export function setStatus(db: Db, scope: MemoryScope, uuid: string, status: Memo
           `).run(rec.uuid, rec.category, rec.content, rec.link);
         }
       }
-    })();
-  } else {
-    // Global scope: no FTS to sync
-    db.prepare(`
-      UPDATE global_memory
-      SET status = ?, updated_at = ?
-      WHERE uuid = ?
-    `).run(status, updatedAt, uuid);
-  }
+    } else {
+      // Global scope: no FTS to sync
+      db.prepare(`
+        UPDATE global_memory
+        SET status = ?, updated_at = ?
+        WHERE uuid = ?
+      `).run(status, updatedAt, uuid);
+    }
+  })();
 }
 
 export function removeMemory(db: Db, scope: MemoryScope, uuid: string): void {

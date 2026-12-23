@@ -1,4 +1,4 @@
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { chmodSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { dirname, join } from "node:path";
@@ -6,12 +6,12 @@ import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 import * as piSpawn from "../pi-spawn";
 import { getPiSpawnCommand } from "../pi-spawn";
-import { piRpcCompatibility } from "../pi-version";
+import { buildChildSpawnSpec } from "../pi-args";
 import { freshDb } from "./helpers/testutil";
 
 const roots: string[] = [];
 let base: string | undefined;
-afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
+afterEach(() => { vi.unstubAllEnvs(); for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 function fixture(version = "0.85.0") {
   if (!base) {
     const db = freshDb(); const file = db.raw.name; base = dirname(file); db.close(); rmSync(file, { force: true });
@@ -23,6 +23,19 @@ function fixture(version = "0.85.0") {
   writeFileSync(entry, "#!/usr/bin/env node\nprocess.stdout.write(JSON.stringify({ node: process.execPath, args: process.argv.slice(2), loaded: globalThis.loaded }));\n"); chmodSync(entry, 0o755);
   return { root, entry, packageJson: join(root, "package.json") };
 }
+
+it("launches RPC without falling back when metadata names an old version", () => {
+  const { root, entry } = fixture("0.85.0");
+  vi.stubEnv("PI_SUBAGENT_PI_BINARY", entry);
+  const spec = buildChildSpawnSpec({ runId: "test-run", sessionId: "parent", parentSessionId: "parent",
+    childIndex: 0, agent: "worker", task: "do the work", context: "fresh", dbPath: join(root, "run.db"),
+    scratchRoot: root, orchestratorTarget: "parent" });
+  expect(spec.childMode).toBe("rpc");
+  expect(spec.argv).toContain("rpc");
+  expect(spec.prompt).toBe("Task: do the work");
+  expect(spec.env.PI_SUBAGENT_ORCHESTRATOR_TARGET).toBe("parent");
+  expect(spec).not.toHaveProperty("launchWarning");
+});
 
 it("runs the parent pi entry on the parent runtime even when PATH selects another node", () => {
   const { root, entry } = fixture();
@@ -41,7 +54,7 @@ it("keeps the running entry even when the package declares another executable", 
   const { entry, packageJson } = fixture();
   writeFileSync(packageJson, JSON.stringify({ name: "@earendil-works/pi-coding-agent", bin: { other: "dist/cli.js" } }));
   const command = getPiSpawnCommand(["hello"], { argv1: entry, env: {}, execArgv: [] });
-  expect(command).toEqual({ command: process.execPath, args: [entry, "hello"], piEntry: entry });
+  expect(command).toEqual({ command: process.execPath, args: [entry, "hello"] });
 });
 
 it("uses PATH for a source entry that needs a loader", () => {
@@ -63,17 +76,11 @@ it("uses PATH when the parent's Node executable no longer exists", () => {
   expect(getPiSpawnCommand(["hello"], { argv1: entry, env: {}, execPath: join(root, "removed", "node") })).toEqual({ command: "pi", args: ["hello"] });
 });
 
-it("selects compatibility from the pi entry rather than a Node flag", () => {
-  const { root, entry } = fixture();
-  expect(piRpcCompatibility({ command: process.execPath, args: ["--require", "loader.cjs", entry], piEntry: entry }, root).fallback).toBe(true);
-});
-
-it("reads CLI metadata when Node can run a non-executable script", () => {
+it("runs a non-executable script through Node", () => {
   const { root, entry } = fixture(); chmodSync(entry, 0o644);
   const command = getPiSpawnCommand(["hello"], { argv1: entry, env: {}, execArgv: [] });
-  expect(command).toEqual({ command: process.execPath, args: [entry, "hello"], piEntry: entry });
+  expect(command).toEqual({ command: process.execPath, args: [entry, "hello"] });
   expect(spawnSync(command.command, command.args, { cwd: root, env: { PATH: join(root, "missing"), HOME: root, PI_CODING_AGENT_DIR: join(root, "agent") } }).status).toBe(0);
-  expect(piRpcCompatibility(command, root).fallback).toBe(true);
 });
 
 it("keeps a custom binary override first and leaves its arguments untouched", () => {
@@ -81,7 +88,7 @@ it("keeps a custom binary override first and leaves its arguments untouched", ()
   const command = getPiSpawnCommand(["hello"], { argv1: entry, env: { PI_SUBAGENT_PI_BINARY: "  custom-pi  " }, isSea: () => true });
   expect(command).toEqual({ command: "custom-pi", args: ["hello"] });
   const normal = getPiSpawnCommand(["hello"], { argv1: entry, env: {}, execArgv: [] });
-  expect(normal).toEqual({ command: process.execPath, args: [entry, "hello"], piEntry: entry });
+  expect(normal).toEqual({ command: process.execPath, args: [entry, "hello"] });
 });
 
 it("keeps the published Windows CLI resolver available", () => {
@@ -199,7 +206,7 @@ it("runs the installed pi entry with PATH unavailable", () => {
   const { root } = fixture();
   const installed = join(dirname(dirname(fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent")))), "dist", "cli.js");
   const command = getPiSpawnCommand(["--version"], { argv1: installed, env: {}, execArgv: [] });
-  expect(command).toEqual({ command: process.execPath, args: [installed, "--version"], piEntry: installed });
+  expect(command).toEqual({ command: process.execPath, args: [installed, "--version"] });
   const result = spawnSync(command.command, command.args, { cwd: root, env: { PATH: join(root, "missing"), HOME: root, XDG_CONFIG_HOME: join(root, "config"), XDG_DATA_HOME: join(root, "data"), PI_CODING_AGENT_DIR: join(root, "agent") }, encoding: "utf8", timeout: 10000 });
   expect(result.status, result.stderr).toBe(0);
   expect(result.stdout.trim()).toMatch(/^\d+\.\d+\.\d+/);

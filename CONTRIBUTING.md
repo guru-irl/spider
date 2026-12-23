@@ -59,44 +59,11 @@ npm run build
 
 ### CI checks
 
-Build and test jobs use Node `26.4.0`. On a pull request, `pr.yml` runs `select tests` once beside `compile`. After selection, five test runners receive its manifest as a job output. Each ARM runner validates the manifest and runs its assigned group with four fork workers. The required `typecheck · test · build` check requires successful selection, compile, all five groups, and R24 when selected.
+Build and test jobs use Node `26.4.0`. `ci.yml` runs for pull requests, pushes to main, and manual dispatches. It builds and typechecks each change, then runs the full root suite in five duration-balanced ARM shards, plus Chrome, Herdr acceptance, and the default headless stories. A pull request that changes only documentation skips the tests. The required `typecheck · test · build` check fails if a required job fails, is cancelled, or is skipped unexpectedly.
 
-The workflow tests the PR merge commit and uses its first parent as the
-base for `select.mjs`, `run.mjs`, and `manifest.mjs`. Before main has the
-runner scripts, the workflow uses a pinned, reviewed revision instead.
+The root suite runs roaming tests in a separate serial phase to protect directory-time checks. Test fixtures share a build cache within each job. The default headless story set includes R19 and R24.
 
-Dispatch `lockfile.yml` on the default branch to produce lockfile changes and
-audit reports as a `lockfile` artifact. It does not push changes.
-
-The selector finds the newest usable main map whose commit is an ancestor
-of the tested merge's first parent. It reports the PR's changes against that
-parent. Selection also covers changes from the map commit to the tested merge
-so an older map cannot hide affected tests. The selector combines recorded
-reads, static imports, paths named by tests, and the base version of
-`scripts/test-resources.json`. It always runs new, failed, skipped, and
-incompletely recorded tests.
-
-CI runs the full root Vitest suite if the base selector is missing or fails,
-no map is usable, or the PR changes the toolchain or selection infrastructure.
-A selector exit error, including a failed map API request, discards any
-partial selection and gives the fallback reason in the step summary. A fix
-for a broken base selector can pass after running the full suite. A selection
-that is too large for the job output also falls back to the full root suite.
-The workflow runs every selected test, including all matches of `required`
-policy rules. It does not defer tests or cut the list to a time budget.
-
-The `save selection for main audit` job uploads `test-selection.json` from the
-shared job output. An upload failure does not block the required check. The
-artifact records the map run and commit, changed files, selection reasons, five test
-groups, and the selection hash. The longest test files are assigned first;
-files with no recorded time get the median. Without a map, CI uses the checked-in
-main shard weights for the full fallback.
-
-`ci.yml` runs the full root suite in five ARM shards with four fork workers each. It also runs Chrome, packed Herdr acceptance, and the default headless stories. `main` runs full CI after every merge. Main pushes use the same queue as map recording. A new push does not cancel an active or queued run.
-
-Before merging, require a passing full `ci.yml` run on the current PR head or merge result only if the PR changes CI, test selection or its toolchain, build configuration or build scripts, packaging or release inputs, Chrome test inputs, or the Herdr harness or stories. The `full-ci` label also requires a full run. Add the `full-ci` label when a change alters behavior that a Herdr story checks, such as roam admission or relocation. See the `select tests` job summary for the changed-path decision and check the label at merge time. To check a PR branch locally, run `node scripts/selection/full-run-required.mjs --base "$(git merge-base origin/main HEAD)" --head HEAD`. Pass `--label full-ci` if the PR has that label.
-
-The default story set includes both the R19 compatibility control and R24. The non-required `selection audit` compares main failures with the merged PR's selection. On a miss, the audit fails and writes the changed files, failed tests, and their records to the job summary and log. Chrome, acceptance, and stories are not part of PR test selection. R24 runs on PRs that change paths in `packages/herdr/e2e/controls/roam-story-gate.json`.
+Dispatch `lockfile.yml` on the default branch to produce lockfile changes and audit reports as a `lockfile` artifact. It does not push changes.
 
 To run full CI on a branch or commit explicitly, dispatch it:
 
@@ -104,46 +71,9 @@ To run full CI on a branch or commit explicitly, dispatch it:
 gh workflow run ci.yml --ref <head-branch> -f force_full=true
 ```
 
-A dispatch always runs full CI, regardless of the `force_full` value. Reusable
-calls also run full CI.
+A dispatch always runs full CI, regardless of the `force_full` value. Reusable calls also run full CI unless they request the release package only.
 
-To refresh the main shard weights, download `test-results-*` from a completed
-full run:
-
-```bash
-gh run download RUN_ID --pattern 'test-results-*' --dir .spider/scratch/ci-reports
-node scripts/update-test-durations.mjs .spider/scratch/ci-reports/test-results-*/shard-*.json
-```
-
-The refresh uses file start/end timestamps, including hooks. It takes the
-largest observation for each file and leaves unobserved weights alone. Use
-reports from the same revision. The weights measure file time, not runner wall
-time, which also includes setup and process startup.
-
-### Selection map
-
-The `selection map` workflow starts after full CI completes for a push to
-`main`. It skips recording if that commit is no longer the tip of `main`.
-It records the root Vitest suite in six shards. Missing records or recorder
-errors prevent publication. To refresh main's map without waiting for another
-push, run `gh workflow run selection-map.yml --ref main`. The dispatch joins
-the main queue and skips recording if main has advanced. You can also dispatch
-on another branch for a canary.
-
-PR selection accepts only successful map runs on `main` in this repository
-whose run SHA matches the map's commit.
-
-GitHub keeps `selection-map.json` in the `selection-map` artifact for 30 days.
-Schema v2 records the test result and duration, source indices, unresolved
-bundle paths, whether the test built or ran a bundle, and whether its record
-is incomplete. Maps without the completeness flag are unusable. When an
-unresolved bundle's inputs cannot be identified, non-doc source changes also
-select its test.
-
-`node scripts/selection/sweep.mjs` checks that changes to a tracked path select
-every test that names it, without relying on a recording. The `compile` job
-runs the sweep on main pushes and on PRs that edit the selector or resource
-policy.
+To refresh the main shard weights, download `test-results-*` from a completed full run and pass the JSON reports to `scripts/update-test-durations.mjs`. The refresh uses file start/end timestamps, including hooks. It takes the largest observation for each file and leaves unobserved weights alone.
 
 ## Package map and dependency rules
 
@@ -157,7 +87,7 @@ policy.
 | [`@spider/context`](packages/context/README.md) | Search, execution, indexing, fetch, transcript import. |
 | [`@spider/subagents`](packages/subagents/README.md) | Dispatch, process lifecycle, RPC, and messaging. |
 | [`@spider/organism`](packages/organism/README.md) | Background passes, skill review, curation, insights. |
-| [`@spider/superpowers`](packages/superpowers/README.md) | Bundled skills, managed instructions, upstream watch. |
+| [`@spider/superpowers`](packages/superpowers/README.md) | Bundled skills and managed instructions. |
 | [`@spider/pstack`](packages/pstack/README.md) | Bundled pstack skills. |
 | [`@spider/host`](packages/host/README.md) | Tool schema, action wiring, slash commands, hooks. |
 

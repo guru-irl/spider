@@ -4,8 +4,7 @@ import { openDashboardReader } from './dashboard-reader.js';
 import { billingPeriod, computePace } from './billing-pace.js';
 import { latestValidCounter } from './latest-valid-counter.js';
 import { PanelCreditRange } from './panel-credits.js';
-import { queryVisitUsage, scopeFor } from './query-session.js';
-import type { Value } from './dashboard-v4-contract.js';
+import { scopeFor } from './query-session.js';
 import { readPaceHistoryFromDb } from './pace-history.js';
 import { formatCompact } from './web/format.js';
 import { DAY_MS } from './dashboard-selection.js';
@@ -13,7 +12,6 @@ import type { PanelUsage } from './protocol.js';
 
 export type PanelUsageReader = {
   read(now: number, sessionId: string, budget: number | undefined, calibrationMode: 'auto' | 'off'): PanelUsage | null;
-  readVisit(sessionId: string, from: number, to: number, calibrationMode: 'auto' | 'off'): Value | null;
   close(): void;
 };
 
@@ -47,7 +45,6 @@ export function createPanelUsageReader(file: string): PanelUsageReader {
   }
   return {
     close,
-    readVisit: (sessionId, from, to, mode) => snapshot(to - 1, mode, ctx => queryVisitUsage(ctx, sessionId, from, to)),
     read(at, sessionId, budget, mode) {
       const value = snapshot(at, mode, ctx => {
         const period = billingPeriod(now, latestValidCounter(ctx.db, now));

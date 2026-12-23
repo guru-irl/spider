@@ -4,8 +4,9 @@ import { LedgerInputError, parseLedger, type LedgerRequest } from "./arguments";
 import { fitReply, type ToolReply } from "./pages";
 import { readPage, type Reader, type ReadRequest } from "./query";
 import { replayReviewedAdd } from "./reviewed-add";
-import { assertOwner, commitChange } from "./store";
-import type { Add, Change, Owner, Receipt } from "./types";
+import { isRetryableLedgerError } from "./retry";
+import { commitChange, resolveWorkId } from "./store";
+import type { Add, Owner, Receipt } from "./types";
 
 export interface LedgerWrites {
   reviewedAdd(db: Db, owner: Owner, input: Add, signal?: AbortSignal): Promise<Receipt>;
@@ -19,6 +20,7 @@ export interface LedgerAccess {
   db: Db;
   reader: Reader;
   writes?: LedgerWrites;
+  onError?: (error: unknown) => string | void;
 }
 
 export interface LedgerActions {
@@ -26,35 +28,24 @@ export interface LedgerActions {
 }
 
 const denied = "Ledger access unavailable.";
-const missing = "Ledger item not found in this session. Check the ID.";
+const missing = "Ledger item not found in this session. Use its L<number> or full work ID, including any work: prefix.";
 
-function read(db: Db, reader: Reader, request: ReadRequest): ToolReply {
+function read(db: Db, reader: Reader, request: ReadRequest, onError?: (error: unknown) => void): ToolReply {
   if (reader.kind !== "parent" && reader.kind !== "human") return fitReply({ error: denied });
   const session = reader.kind === "parent" ? reader.owner.sessionId : reader.sessionId;
   if (request.sessionId !== undefined && request.sessionId !== session) return fitReply({ error: denied });
   if ("since" in request && request.since && request.until && request.since >= request.until) {
     return fitReply({ error: "Use a start time before the end time." });
   }
-  const page = readPage(db, reader, request);
+  const page = readPage(db, reader, request, onError);
   if ("error" in page || page.rows.length || page.incomplete || request.op === "list" || request.op === "search") {
     return fitReply(page);
   }
   if (request.op === "view" || request.op === "field") return fitReply({ error: missing });
   // An empty filtered history or child collection is valid for existing work.
-  const work = readPage(db, reader, { op: "view", id: request.id });
+  const work = readPage(db, reader, { op: "view", id: request.id }, onError);
   if ("error" in work) return fitReply(work);
   return fitReply(work.rows.length ? page : { error: missing });
-}
-
-function transition(db: Db, owner: Owner, command: Exclude<Change, Add>): Receipt {
-  if (!/^L[1-9]\d*$/.test(command.id)) return commitChange(db, owner, command);
-  return db.transaction(() => {
-    assertOwner(db, owner);
-    const id = db.prepare("SELECT id FROM ledger_work WHERE project=? AND session_id=? AND display_number=?")
-      .pluck().get(owner.project, owner.sessionId, command.id.slice(1));
-    if (typeof id !== "string") throw new LedgerInputError(missing);
-    return commitChange(db, owner, { ...command, id });
-  })();
 }
 
 // Warnings may contain long text. Keep the reference and revision intact.
@@ -78,32 +69,39 @@ function receipt(result: Receipt): ToolReply {
   return reply;
 }
 
-function failure(error: unknown): ToolReply {
+function failure(error: unknown, onError?: (error: unknown) => string | void): ToolReply {
   if (error instanceof LedgerInputError) return fitReply({ error: error.message });
+  if (isRetryableLedgerError(error)) return fitReply({ error: "Ledger busy or changed. Refresh and retry." });
+  const log = () => { try { return onError?.(error); } catch { /* Diagnostics cannot change the reply. */ } };
   // Do not surface database diagnostics or arbitrary reviewer exceptions.
   const message = error instanceof Error ? error.message : "";
   if (/^Work changed\. Refresh at revision \d{1,20}$/.test(message)) return fitReply({ error: message });
   switch (message) {
     case "Work not found": return fitReply({ error: missing });
-    case "Cannot verify active Ledger home for this owner": return fitReply({ error: denied });
+    case "Ledger owner unavailable.": case "Ledger authority changed.":
+      log(); return fitReply({ error: denied });
     case "Operation ID already used for different input":
       return fitReply({ error: "Operation ID already used for different input." });
-    case "Resolve every required step before delivery": case "Only ongoing work can be delivered":
+    case "Only ongoing work can be delivered":
+      return fitReply({ error: "Only ongoing work can be delivered. For Next work, record a checkpoint; for blocked or paused work, resume with reason and next. Then deliver at the new revision with outcome and verification." });
+    case "Only blocked or paused work can resume":
+      return fitReply({ error: "Only blocked or paused work can resume. For Next work, record a checkpoint instead." });
+    case "Resolve every required step before delivery":
     case "Resume work before recording progress": case "Only ongoing work can be blocked":
-    case "Only blocked or paused work can resume": case "Only ended work can be reopened":
+    case "Only ended work can be reopened":
     case "Already paused": case "No change to record": case "Step already resolved":
     case "Repeated step": case "Unknown step": return fitReply({ error: message });
-    default: return fitReply({ error: "Ledger request failed. Check access and refresh before retrying." });
+    default: return fitReply({ error: `Ledger server error. ${log() || "Host diagnostic log unavailable."}` });
   }
 }
 
 async function executeParsed(
-  { db, reader, writes }: LedgerAccess, request: LedgerRequest,
+  { db, reader, writes, onError }: LedgerAccess, request: LedgerRequest,
 ): Promise<ToolReply> {
   try {
     switch (request.op) {
       case "list": case "view": case "history": case "steps": case "field": case "evidence":
-        return read(db, reader, request);
+        return read(db, reader, request, onError);
     }
     if (reader.kind !== "parent") return fitReply({ error: denied });
     const { owner } = reader;
@@ -112,27 +110,35 @@ async function executeParsed(
     const assertCanWrite = writes.assertCanWrite;
     if (!assertCanWrite) return fitReply({ error: denied });
     const grantedOwner = structuredClone(owner);
-    assertCanWrite();
-    if (!isDeepStrictEqual(grantedOwner, owner) || !isDeepStrictEqual(grantedOwner, reader.owner)) {
-      return fitReply({ error: denied });
-    }
+    const recheck = () => {
+      assertCanWrite();
+      return isDeepStrictEqual(grantedOwner, owner) && isDeepStrictEqual(grantedOwner, reader.owner);
+    };
     if (request.op === "add") {
+      if (!recheck()) return fitReply({ error: denied });
       const prior = replayReviewedAdd(db, owner, request, assertCanWrite);
       return receipt(prior ?? await writes.reviewedAdd(db, owner, request, writes.signal));
     }
-    return receipt(transition(db, owner, request));
+    // Reserve the writer before checking the grant or resolving a display
+    // number. A deferred WAL snapshot can go stale before the first write.
+    const result = db.transaction(() => {
+      if (!recheck()) return;
+      return commitChange(db, owner, { ...request, id: resolveWorkId(db, owner, request.id) });
+    }, "immediate")();
+    return result ? receipt(result) : fitReply({ error: denied });
   } catch (error) {
-    return failure(error);
+    if (writes?.signal?.aborted) return fitReply({ error: "Ledger request cancelled." });
+    return failure(error, onError);
   }
 }
 
-export function makeLedger({ db, reader, writes }: LedgerAccess): LedgerActions {
+export function makeLedger({ db, reader, writes, onError }: LedgerAccess): LedgerActions {
   return {
     async execute(input, toolCallId) {
       try {
-        return executeParsed({ db, reader, writes }, parseLedger(input, toolCallId));
+        return executeParsed({ db, reader, writes, onError }, parseLedger(input, toolCallId));
       } catch (error) {
-        return failure(error);
+        return failure(error, onError);
       }
     },
   };

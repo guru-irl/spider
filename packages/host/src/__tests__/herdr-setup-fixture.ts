@@ -7,6 +7,7 @@ import { createProductionHerdrCliPorts } from '../herdr/ports.js';
 import { configFixtureCwd } from './herdr-config-fixture.js';
 import { createHerdrHarness, type HerdrHarness } from '../../../herdr/src/__tests__/testutil.js';
 import { HerdrLabelContract } from '../../../herdr/src/contracts.js';
+import { PANE_ENTRY_MODS } from '../../../herdr/src/setup/pane-assets.js';
 import type { SetupContext, SetupParts, SetupRequest } from '../../../herdr/src/setup/installer.js';
 import { ModelRegistry } from '@earendil-works/pi-coding-agent';
 import { installFastCoreTransport } from './herdr-setup-fast-core.js';
@@ -41,17 +42,10 @@ export async function fixture(mode: 'fake' | 'hc' = 'fake', requireAppBackup = f
   await writeFile(join(root, 'dist/herdr/remote-runtime.mjs'), await buildRuntimeArtifact());
   await writeFile(join(root, 'dist/herdr/pane-endpoint.mjs'), 'export const createProductionPaneEndpointPorts = digest => ({protocol:1,buildDigest:digest}); export const runPaneEndpointCli = async (args, create) => {const p = await create(); return JSON.stringify({version:1,op:"handshake",protocol:p.protocol,buildDigest:p.buildDigest})};');
   await mkdir(join(h.directories.agent, 'sessions'), { recursive: true });
-  for (const kind of ['agents', 'spaces', 'pane', 'tabs', 'workspace-chrome']) {
-    await cp(resolve('packages/herdr/src/__tests__/fixtures/herdr-0.1.12/mods', kind), join(h.directories.app, 'mods', kind), { recursive: true });
-  }
+  const stock = resolve('packages/herdr/src/__tests__/fixtures/herdr-0.1.21');
+  await cp(join(stock, 'mods'), join(h.directories.app, 'mods'), { recursive: true });
   await mkdir(join(h.directories.app, 'layouts'), { recursive: true });
-  await writeFile(join(h.directories.app, 'layouts/main.json'), JSON.stringify({ children: [
-    { id: 'brand', content: { mod: 'workspace-chrome' } }, { id: 'footer', content: { mod: 'workspace-chrome', props: { footer: true } } },
-    { id: 'sidebar', content: { mod: 'agents' } }, { id: 'spaces', content: { mod: 'spaces' } },
-    { id: 'work', type: 'column', children: [{ id: 'tabs', content: { mod: 'tabs' } },
-      { id: 'work-body', children: [ { id: 'main', content: { tab: 'active', pane: { header: { content: { mod: 'pane' } } } } },
-        { id: 'panel', children: [{ id: 'panel-body', type: 'stack', children: [{ id: 'files' }, { id: 'changes' }] }] } ] }] },
-  ] }));
+  await cp(join(stock, 'layouts/main.json'), join(h.directories.app, 'layouts/main.json'));
   await writeFile(join(h.directories.app, 'settings.json'), '{"zoom":1.25,"theme":"stock"}\n');
   await writeFile(join(h.directories.app, 'shared.json'), '{"layout":"main","fixture.mod":"keep"}\n');
   await writeFile(join(h.directories.app, 'keys.json'), JSON.stringify({
@@ -66,7 +60,7 @@ export async function fixture(mode: 'fake' | 'hc' = 'fake', requireAppBackup = f
   const script = join(h.root, 'app-selection.mjs');
   await writeFile(script, `import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 const a = process.argv.slice(2);
-if (a[0] === '--version') console.log('herdr-app 0.1.12');
+if (a[0] === '--version') console.log('herdr-app 0.1.21');
 else if (a[0] === 'do' && ['layout.switch', 'app.theme'].includes(a[1])) {
   const layout = a[1] === 'layout.switch', p = process.env.HERDR_APP_HOME + (layout ? '/shared.json' : '/settings.json');
   if (${requireAppBackup}) { const j = JSON.parse(readFileSync(${JSON.stringify(join(h.directories.global, 'herdr/setup/journal.json'))}, 'utf8')); const entry = j.entries.find(e => e.path === p); if (!entry?.backup || !readFileSync(entry.backup).length) throw new Error('App selection backup missing before selection'); }
@@ -82,7 +76,8 @@ else console.log(JSON.stringify({spaces:[]}));\n`);
   execFileSync('git', ['init', '-q', h.root]);
   const ports = configFixtureCwd(createProductionHerdrCliPorts(root, { ...h.localEnv, SPIDER_GLOBAL_ROOT: h.directories.global }), h.root); cleanup.push(() => ports.dispose());
   const request = await ports.request(configPath), parts = await ports.setupParts(request);
-  const context: SetupContext = { labelContract: HerdrLabelContract, modProps: layoutModNames.map(name => ({ directory: join(h.directories.app, 'mods', `spider-${name}`), props: { modId: `spider-${name}`, feedRoot: join(h.directories.global, 'herdr'), cliPath: join(root, 'dist/herdr/cli.mjs'), nodePath: process.execPath, appBinary: request.config.app.binary, configPath, labelContract: HerdrLabelContract } })), installed: {}, retiredTerminals: [], priorCutover: null, recordCutover: async () => {} };
+  const names = [...layoutModNames, 'picker', 'space-icons', 'toast', 'menu', 'new-menu', ...PANE_ENTRY_MODS.map(name => name.slice('spider-'.length))];
+  const context: SetupContext = { labelContract: HerdrLabelContract, modProps: names.map(name => ({ directory: join(h.directories.app, 'mods', `spider-${name}`), props: { modId: `spider-${name}`, feedRoot: join(h.directories.global, 'herdr'), cliPath: join(root, 'dist/herdr/cli.mjs'), nodePath: process.execPath, appBinary: request.config.app.binary, configPath, labelContract: HerdrLabelContract } })), installed: {}, retiredTerminals: [], priorCutover: null, recordCutover: async () => {} };
   const bootstraps: string[] = [];
   const bootstrap = parts.bootstrapRuntime;
   parts.bootstrapRuntime = async (r, c, runtimes) => { await bootstrap(r, c, runtimes); for (const runtime of runtimes) { expect(await parts.hc.fileRead(runtime.machine, runtime.path)).toEqual(runtime.bytes); bootstraps.push(runtime.path); } };

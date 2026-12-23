@@ -18,7 +18,7 @@ const birth = [text('ordinary source reply')];
 // Allow 10 s for sync (~5 s through import and release in R20-7's reconnect-timeline.txt),
 // 10 s for the box supervisor (packages/roam/src/relocate/supervisor.ts:10,55-67),
 // 10 s for the hub to observe the result (packages/roam/src/relocate/session-reconcile.ts:41),
-// and 15 s of margin. See docs/superpowers/specs/2026-11-28-roam-session-stop-design.md:364-374.
+// and 15 s of margin.
 const reconnectWaitMs = 75_000;
 
 async function stopAndStart(suite: Suite): Promise<void> {

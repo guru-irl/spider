@@ -52,16 +52,15 @@ function readReadyBuild(url: string, box = false): BuildIdentity | null {
 
 type BoxBundle = { file: string; prefix: string };
 type ReloadTarget = { key: string; identity: BuildIdentity };
-export type PendingBoxUpdate = Readonly<{ release: string; digest: string; key: string; identity: Readonly<BuildIdentity> }>;
-type BoxObservation = { kind: "same" } | { kind: "different"; target: PendingBoxUpdate } | { kind: "unverified" };
+type BoxObservation = { kind: "same" } | { kind: "different"; key: string } | { kind: "unverified" };
 const restartNotice = "Spider update ready. Restart required.";
 const unverifiedSqliteNotice = "Spider could not verify its SQLite library. Restart Pi.";
 
-function releaseLayout(release: string): { prefix: string; digest: string } | undefined {
+function releaseLayout(release: string): { prefix: string } | undefined {
   if (!isAbsolute(release) || resolve(release) !== release) return;
   // Provision installs each archive under its SHA-256, inside one npm prefix.
   const match = /^(\/.+)\/spider-releases\/([a-f0-9]{64})\/node_modules\/@guru-irl\/spider$/.exec(release);
-  if (match) return { prefix: match[1], digest: match[2] };
+  if (match) return { prefix: match[1] };
 }
 
 function loadedBoxBundle(url: string): BoxBundle | undefined {
@@ -155,7 +154,7 @@ function readBoxObservation(loaded: BoxBundle, loadedKey: string): BoxObservatio
     if (!identity || readBoxShim(loaded) !== file || readBoxText(pointerFile, 4096) !== pointer) return unverified;
     const key = boxKey(file, identity);
     if (file === loaded.file) return key === loadedKey ? { kind: "same" } : unverified;
-    return { kind: "different", target: Object.freeze({ release, digest: layout.digest, key, identity: Object.freeze(identity) }) };
+    return { kind: "different", key };
   } catch { return unverified; }
 }
 
@@ -185,14 +184,13 @@ export function registerAutoReload(
   busy: () => boolean = () => false,
   interactive: InteractiveReloadActivity = { busy, commandActive: busy, overlayActive: () => false },
   preflight: typeof preflightNativeReload = preflightNativeReload,
-): { isAutomaticReload: () => boolean; activity: ReloadActivity; pendingBoxUpdate: () => PendingBoxUpdate | undefined } {
+): { isAutomaticReload: () => boolean; activity: ReloadActivity } {
   let automaticReload = false;
-  let pendingBox: PendingBoxUpdate | undefined;
   let previous: string | undefined;
   let pending: ReloadTarget & { token: string; generation: number } | undefined;
   let nativeRefusal: { key: string; unchanged: () => boolean } | undefined;
   let observedGeneration: number | undefined;
-  const invalidateForPause = () => { previous = undefined; pendingBox = undefined; pending = undefined; nativeRefusal = undefined; observedGeneration = undefined; };
+  const invalidateForPause = () => { previous = undefined; pending = undefined; nativeRefusal = undefined; observedGeneration = undefined; };
   let promptDepth = 0;
   let pendingBash: PendingBash[] = [], movePendingBash: PendingBash[] = [];
   const consumedBashResults = new Set<string>(), consumedMoveBashResults = new Set<string>();
@@ -269,12 +267,7 @@ export function registerAutoReload(
     inspectBash(ctx, true, true);
     return inspectBash(ctx, true);
   };
-  // The idle restart workflow will read this target and revalidate it before acting.
-  const activation = { isAutomaticReload: () => automaticReload, pendingBoxUpdate: () => {
-    const generation = readPauseGeneration(paths.globalRoot);
-    if (readPause(paths.globalRoot) !== null || !admitDeploy(paths.globalRoot, 'work') || generation === null || (observedGeneration !== undefined && generation !== observedGeneration)) invalidateForPause();
-    return pendingBox;
-  }, activity: {
+  const activation = { isAutomaticReload: () => automaticReload, activity: {
     busy: () => interactive.busy(), commandActive: () => interactive.commandActive(), overlayActive: () => interactive.overlayActive(),
     bashRunning: (ctx: ExtensionContext) => inspectBash(ctx, false, true), promptOpen: () => promptDepth > 0, promptDepth: () => promptDepth,
   } };
@@ -322,17 +315,15 @@ export function registerAutoReload(
   };
   const clearBoxObservation = (verifiedRollback = false) => {
     previous = undefined;
-    pendingBox = undefined;
     if (verifiedRollback) announced?.clear();
   };
-  const reportBoxUpdate = (ctx: ExtensionContext, target: PendingBoxUpdate, manual = false) => {
+  const reportBoxUpdate = (ctx: ExtensionContext, key: string, manual = false) => {
     const generation = readPauseGeneration(paths.globalRoot);
     if (readPause(paths.globalRoot) !== null || !admitDeploy(paths.globalRoot, 'work') || generation === null) { invalidateForPause(); return; }
     if (observedGeneration !== undefined && observedGeneration !== generation) { invalidateForPause(); return; }
     observedGeneration = generation;
-    pendingBox = target;
-    if (manual || !announced?.has(target.key)) {
-      announced?.add(target.key);
+    if (manual || !announced?.has(key)) {
+      announced?.add(key);
       ctx.ui.notify(restartNotice, "info");
     }
   };
@@ -385,8 +376,8 @@ export function registerAutoReload(
           }
         } else if (observation.kind === "different") {
           // A manual observation never counts as the first of the two polls.
-          if (previous !== observation.target.key) previous = undefined;
-          if (eligible(ctx) && eligibleAdmission()) reportBoxUpdate(ctx, observation.target, true);
+          if (previous !== observation.key) previous = undefined;
+          if (eligible(ctx) && eligibleAdmission()) reportBoxUpdate(ctx, observation.key, true);
           else {
             clearBoxObservation();
             if (ctx.hasUI) ctx.ui.notify(restartNotice, "info");
@@ -524,11 +515,10 @@ export function registerAutoReload(
         if (box) {
           const observation = readBoxObservation(box, loadedKey);
           if (observation.kind !== "different") { clearBoxObservation(observation.kind === "same"); return; }
-          const { target } = observation;
-          if (pendingBox?.key !== target.key) pendingBox = undefined;
-          const confirmed = target.key === previous;
-          previous = target.key;
-          if (confirmed) reportBoxUpdate(ctx, target);
+          const { key } = observation;
+          const confirmed = key === previous;
+          previous = key;
+          if (confirmed) reportBoxUpdate(ctx, key);
           return;
         }
         const target = readTarget();

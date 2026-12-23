@@ -9,8 +9,6 @@ import { runHerdrCli, type HerdrCliPorts } from '../../../herdr/src/setup/cli.js
 import * as upgradeCheckpoint from '../../../herdr/src/setup/checkpoint.js';
 import type { DoctorItem } from '../../../herdr/src/setup/doctor.js';
 import { setupHerdr, type SetupParts } from '../../../herdr/src/setup/installer.js';
-import { loadSpacesAFiles } from '../../../herdr/src/__tests__/spaces-a-fixture.js';
-import { replaySpacesBRecipe } from '../../../herdr/src/__tests__/spaces-b-fixture.js';
 import { cleanup } from './herdr-setup-fixture.js';
 import { localRelease, fastRelease, lookRelease, verifyItem, nativeKeysFixture, seedUnboundNativeKeys } from './herdr-setup-release-speed-fixture.js';
 
@@ -22,7 +20,7 @@ afterEach(async () => {
   try { for (const close of cleanup.splice(0).reverse()) await close(); }
   finally { vi.restoreAllMocks(); vi.unstubAllEnvs(); }
 });
-for (const version of ['0.1.13', '0.1.16'] as const) {
+for (const version of ['0.1.21'] as const) {
 
   test(`${version} offers native keys without writing and a dry-run decline hides the offer`, async () => {
     const { path, out, errors, ports, configPath } = await nativeKeysFixture(version);
@@ -53,8 +51,7 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
     expect(await runHerdrCli(['setup', '--merge-native-keys', '--config', configPath], ports), errors.join('')).toBe(0);
     const merged = JSON.parse(await readFile(path, 'utf8'));
     expect(merged.terminal['cmd-f']).toBe('custom.find');
-    if (version === '0.1.16') expect(merged.terminal['cmd-a']).toBe('terminal.select_all');
-    else expect(merged.terminal).not.toHaveProperty('cmd-a');
+    expect(merged.terminal['cmd-a']).toBe('terminal.select_all');
     expect(merged.global['cmd-m']).toBe('window.minimize');
     expect(merged.terminal['ctrl-v']).toBe(keys.terminal['ctrl-v']);
     expect(merged['layout:Spider']['cmd-shift-e']).toBe('spider-pane.park');
@@ -79,11 +76,7 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
   test(`${version} offers only supported native keys missing from the stock map`, async () => {
     const { out, errors, ports, configPath } = await nativeKeysFixture(version, 'socket');
     expect(await runHerdrCli(['setup', '--dry-run', '--config', configPath], ports), errors.join('')).toBe(0);
-    if (version === '0.1.13') {
-      expect(out.join('')).toContain('Cmd-M');
-      expect(out.join('')).not.toContain('Cmd-F');
-      expect(out.join('')).not.toContain('Cmd-A');
-    } else expect(out.join('')).not.toContain('Offer:');
+    expect(out.join('')).not.toContain('Offer:');
   });
 
   for (const section of ['terminal', 'layout:custom'] as const) test(`${version} does not shadow native bindings in ${section} or global`, async () => {
@@ -105,8 +98,10 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
     expect(result.global).not.toHaveProperty('cmd-m');
   });
 
-  if (version === '0.1.13') test('accepted native keys are not reoffered or removed by decline', async () => {
+  test('accepted native keys are not reoffered or removed by decline', async () => {
     const { path, out, errors, ports, configPath } = await nativeKeysFixture(version);
+    const keys = JSON.parse(await readFile(path, 'utf8')); delete keys.global['cmd-m'];
+    await writeFile(path, JSON.stringify(keys));
     const original = await readFile(path);
     expect(await runHerdrCli(['setup', '--merge-native-keys', '--config', configPath], ports), errors.join('')).toBe(0);
     expect(JSON.parse(await readFile(path, 'utf8')).global['cmd-m']).toBe('window.minimize');

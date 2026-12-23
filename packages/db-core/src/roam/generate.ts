@@ -3,6 +3,7 @@ import { isSessionRowEntity, SESSION_ROW_ENTITIES } from "../session-row-keys";
 import { DESCRIPTORS, ordinaryDescriptors } from "./descriptors";
 import { LEDGER_DESCRIPTORS, LEDGER_ENTITIES, ledgerOwnerSql, type LedgerDescriptor } from "./ledger-descriptors";
 import type { Descriptor, Scope } from "./types";
+import type { GeneratedTrigger } from "./generated";
 
 type CaptureDescriptor = (Descriptor | LedgerDescriptor) & { schema: 14 | 15 };
 
@@ -204,3 +205,15 @@ export function captureSql(scope: Scope, schema: 14 | 15 = SCHEMA_VERSION): stri
 export function sessionRowsCaptureSql(schema: 14 | 15 = SCHEMA_VERSION): string {
   return SESSION_ROW_ENTITIES.flatMap(entity => entityTriggers({ ...DESCRIPTORS[entity], schema })).join("\n");
 }
+
+function triggerDefinitions(sql: string): GeneratedTrigger[] {
+  return Array.from(sql.matchAll(/^CREATE TRIGGER ([a-z0-9_]+)\b[\s\S]*?^END;/gm), ([definition, name]) => ({ name, sql: definition }));
+}
+
+export const GENERATED_V15_TRIGGERS: Readonly<Record<Scope, readonly GeneratedTrigger[]>> = {
+  global: triggerDefinitions(captureSql("global", 15)),
+  repo: triggerDefinitions(captureSql("repo", 15)),
+  worktree: triggerDefinitions(captureSql("worktree", 15)),
+};
+
+export const GENERATED_V15_SESSION_ROW_TRIGGERS: readonly GeneratedTrigger[] = triggerDefinitions(sessionRowsCaptureSql(15));

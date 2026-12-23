@@ -36,9 +36,8 @@ Prefer \`spider\` verbs over raw built-ins:
 - \`spider loop\` / \`spider schedule\` wait for CI, deploys or timers, never children or remote jobs (automatic notices). Top-level persistent sessions only. Loop: \`interval\` or numeric \`cron\` with IANA \`tz\` (no immediate cron prompt). Schedule: \`delaySeconds\` or offset-bearing \`at\`. Names replace only themselves (defaults \`loop\`, \`wakeup\`); self-paced re-arms need the same name and exact \`/loop <prompt>\`. Tool loop stop preserves one-shots. \`/loop\` lists triggers; \`/loop stop\` stops both defaults, \`/loop stop <name>\` one, \`/loop stop all\` all. Triggers survive reload and resume, not new or fork; nothing fires while closed or asleep. Late one-shots and cron fire once; intervals coalesce without catch-up.
 - \`spider message\` — wake a specific peer/reviewer session directly.
 - \`spider status\`: view and history are passive.
-- \`spider control <command>\` — admin: \`doctor\`, \`stats\`, \`insights\`,
-  \`models\`, \`config\` (get/set), \`memory\`, \`migrate\`, \`bind\`, \`unbind\`,
-  \`upstream-watch\`. Results are themed cards, never raw JSON.
+- \`spider control <command>\` — admin: \`doctor\`, \`stats\`,
+  \`models\`, \`config\` (get/set), \`memory\`, \`migrate\`, \`bind\` and \`unbind\`. Results are themed cards, never raw JSON.
 
 ## Escalation
 
@@ -49,7 +48,7 @@ or when you discover the task's premise is wrong. Escalating is not failure; sil
 ## Slash commands
 
 \`/ledger\`, \`/agents\`, \`/decisions\`, and \`/status\` open live overlays. \`/spider\` \`/search\` \`/memory\`
-\`/insights\` \`/learn\` \`/doctor\` \`/stats\` forward to the matching spider action.
+\`/learn\` \`/doctor\` \`/stats\` forward to the matching spider action.
 
 ## Ledger discipline
 

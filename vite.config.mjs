@@ -6,18 +6,11 @@ import { defineConfig } from "vite";
 import { builtinModules } from "node:module";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import { captureBuildId, formatBuildId, pruneOrphanChunksPlugin } from "./scripts/build-id.mjs";
-import MagicString from "magic-string";
 
 const version = process.env.SPIDER_RELEASE_VERSION ?? JSON.parse(readFileSync(new URL("./package.json", import.meta.url), "utf8")).version;
 const checkout = fileURLToPath(new URL(".", import.meta.url));
-// The watch-build fixture copies this config without the recorder. Under
-// recording, load the helper from the real checkout even for that copy.
-const maps = process.env.SPIDER_BUILD_SOURCEMAP === "1" || process.env.SPIDER_SELECTION_DIR
-  ? await import(pathToFileURL(resolve(process.env.SPIDER_SELECTION_ROOT || checkout, "scripts/selection/build-maps.mjs")).href)
-  : null;
 
 function buildIdPlugin() {
   let identity;
@@ -41,11 +34,7 @@ function buildIdPlugin() {
     },
     renderChunk(code) {
       const header = `// ${formatBuildId(identity)}\n${fullCommit ? `// SPIDER_BUILD_COMMIT=${fullCommit}\n` : ""}`;
-      if (!maps) return { code: header + code.replaceAll("__SPIDER_BUILD_ID_PLACEHOLDER__", JSON.stringify(identity)), map: null };
-      const chunk = new MagicString(code);
-      chunk.replaceAll("__SPIDER_BUILD_ID_PLACEHOLDER__", JSON.stringify(identity));
-      chunk.prepend(header);
-      return { code: chunk.toString(), map: chunk.generateMap({ hires: true }) };
+      return { code: header + code.replaceAll("__SPIDER_BUILD_ID_PLACEHOLDER__", JSON.stringify(identity)), map: null };
     },
   };
 }
@@ -65,7 +54,7 @@ const isExternal = (id) =>
 
 export default defineConfig({
   define: { __SPIDER_BUILD__: "__SPIDER_BUILD_ID_PLACEHOLDER__", 'import.meta.spiderHerdrRuntimeEntry': 'false', 'import.meta.spiderPaneEndpointEntry': 'false', 'import.meta.spiderIntercomBrokerRelative': JSON.stringify('./intercom/broker.mjs') },
-  plugins: [buildIdPlugin(), pruneOrphanChunksPlugin(), ...(maps?.archiveMaps() ?? [])],
+  plugins: [buildIdPlugin(), pruneOrphanChunksPlugin()],
   // SSR build: bundle every dep EXCEPT our explicit externals, using node conditions.
   ssr: {
     target: "node",
@@ -76,7 +65,7 @@ export default defineConfig({
     outDir: "dist",
     emptyOutDir: false,
     minify: false,
-    sourcemap: maps?.sourcemap ?? false,
+    sourcemap: false,
     ssr: "packages/host/src/extension.ts",
     rollupOptions: {
       external: isExternal,

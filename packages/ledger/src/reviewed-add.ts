@@ -115,5 +115,5 @@ export function commitPreparedAdd(db: Db, authority: Owner, prepared: PreparedAd
     const replay = replayChange(db, owner, command);
     const receipt = replay ?? commitReviewedAdd(db, owner, command, currentChoice(db, owner, command, choice));
     return reviewedReceipt(db, owner, command.operationId, receipt);
-  })();
+  }, "immediate")();
 }

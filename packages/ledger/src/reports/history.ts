@@ -2,7 +2,7 @@ import type { Db } from "@spider/db-core";
 import { createCursors } from "../cursor";
 import { pageLimit, type Page } from "../pages";
 import type { Reader } from "../query";
-import { assertLedgerAccess, assertOwner } from "../store";
+import { assertOwner } from "../store";
 import type { Owner } from "../types";
 import type { PreviousReport } from "./snapshot";
 
@@ -74,7 +74,6 @@ function page(db: Db, reader: Reader, selector: ReportSelector | "history" | und
   const read = (): Page => {
     try {
       if (reader.kind === "parent") assertOwner(db, reader.owner);
-      else assertLedgerAccess(db, project, sessionId);
     } catch { return denied; }
     const owner = db.prepare("SELECT revision FROM ledger_owners WHERE project=? AND session_id=?")
       .get(project, sessionId) as { revision: number } | undefined;
@@ -84,8 +83,7 @@ function page(db: Db, reader: Reader, selector: ReportSelector | "history" | und
     const target = typeof selector === "object" ? selector : undefined;
     const version = typeof selector === "number" ? selector : last?.version ?? 0;
     const cursors = bind({ project, revision, reader: reader.kind === "parent" ? sessionId : reader.readerId,
-      authority: JSON.stringify([reader.kind, sessionId, reader.kind === "parent" ? reader.owner.home : null,
-        reader.indexRevision, !!reader.incomplete]),
+      authority: JSON.stringify([reader.kind, sessionId, reader.cursorAuthority, reader.indexRevision, !!reader.incomplete]),
       filters: JSON.stringify(["reports", history, selector === undefined, last?.version, version,
         target?.reportId, target?.sectionId]),
     });

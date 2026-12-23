@@ -6,7 +6,6 @@ import { OrganismWorker } from "../worker.js";
 import { ORGANISM_DEFAULTS } from "../config.js";
 import { CURATOR_DEFAULTS } from "../curator.js";
 import { SkillStore } from "../skill-usage.js";
-import { buildLearningGraph } from "../learning-graph.js";
 import { listPending, addMemory } from "@spider/memory";
 import { openDbAt, paths } from "@spider/db-core";
 import type { Db } from "@spider/db-core";
@@ -156,21 +155,6 @@ describe("Phase-6 integration smoke", () => {
     const store = new SkillStore(ctx.repoDb);
     expect(store.get("pinnedOld")!.state).toBe("active");
     expect(store.get("builtin")!.state).toBe("active");
-  });
-
-  it("(D) builds and persists the learning graph as insights rows", () => {
-    const ctx = fixture();
-    const store = new SkillStore(ctx.repoDb);
-    if (store.get("auth-flow") === undefined) store.upsert({ name: "auth-flow", category: "security" });
-    addMemory(ctx.repoDb, "repo", { category: "convention", content: "the auth flow uses PKCE" });
-
-    const g = buildLearningGraph(ctx.repoDb, ctx.repoDb, { persist: true });
-    expect(g.nodes.length).toBeGreaterThan(0);
-
-    const rows = ctx.repoDb
-      .prepare("SELECT COUNT(*) c FROM insights WHERE kind IN ('node','edge')")
-      .get() as { c: number };
-    expect(rows.c).toBeGreaterThan(0);
   });
 
   it("(E) uses a scratch path under spider dir — never /tmp", () => {

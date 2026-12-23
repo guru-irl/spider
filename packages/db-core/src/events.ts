@@ -134,9 +134,3 @@ export function listEvents(
     .all(params) as EventDbRow[];
   return rows.map(hydrateEventRow);
 }
-
-export function eventCountsByTool(db: Db): Array<{ tool: string; count: number }> {
-  return db
-    .prepare(`SELECT tool, COUNT(*) as count FROM events GROUP BY tool`)
-    .all() as Array<{ tool: string; count: number }>;
-}

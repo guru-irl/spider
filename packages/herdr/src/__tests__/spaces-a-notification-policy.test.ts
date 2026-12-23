@@ -2,11 +2,10 @@
 // Copyright (c) 2026 Gurupungav Narayanan
 import { afterEach, expect, test, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
-import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { setupHerdr, rollbackHerdr } from '../setup/installer.js';
 import { readJournal } from '../setup/backup.js';
-import { planToastFiles } from '../setup/toast.js';
 import { automaticAgentAlert } from '../../assets/toast/filter.js';
 import { cleanup, fixture } from '../../../host/src/__tests__/herdr-setup-fixture.js';
 import { releaseFixture } from '../../../host/src/__tests__/herdr-setup-release-fixture.js';
@@ -16,8 +15,7 @@ vi.mock('node:child_process', async importOriginal => {
   const actual = await importOriginal<typeof import('node:child_process')>();
   return { ...actual, execFileSync: (...args: Parameters<typeof actual.execFileSync>) => args[0] === 'ps' && args[1]?.[0] === '-U' ? '' : actual.execFileSync(...args) };
 });
-const toastRoots: string[] = [];
-afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); for (const root of toastRoots.splice(0)) await rm(root, { recursive: true, force: true }); vi.restoreAllMocks(); });
+afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); vi.restoreAllMocks(); });
 
 test('filters only native automatic agent alerts', () => {
   for (const title of ['Pi finished', 'Pi needs you']) expect(automaticAgentAlert({ title, action: { name: 'agent.focus' } })).toBe(true);
@@ -47,32 +45,14 @@ test('derived toast closes automatic alerts and preserves failure and login-copy
   expect(calls).toEqual([['stop'], ['copy', 'hc machine login box-1.invalid']]);
 });
 
-test('plans the derived toast only for verified 0.1.16 stock sources', async () => {
-  const parent = join(process.env.SPIDER_GLOBAL_ROOT!, 'toast-plan'); await mkdir(parent, { recursive: true });
-  const home = await mkdtemp(join(parent, 'case-')); toastRoots.push(home);
-  const stock = join(home, 'mods/toast'); await mkdir(stock, { recursive: true });
-  const fixtures = resolve('packages/herdr/src/__tests__/fixtures'), assets = resolve('packages/herdr/assets/toast');
-  await cp(join(fixtures, 'herdr-0.1.13/mods/toast'), stock, { recursive: true });
-  const before13 = await readFile(join(stock, 'main.js'));
-  expect(await planToastFiles('0.1.13', home, assets)).toEqual([]);
-  expect(await readFile(join(stock, 'main.js'))).toEqual(before13);
-  await cp(join(fixtures, 'herdr-0.1.16/mods/toast'), stock, { recursive: true });
-  const before16 = await readFile(join(stock, 'main.js')), files = await planToastFiles('0.1.16', home, assets);
-  expect(files.map(file => file.path).sort()).toEqual(['NOTICE', 'filter.js', 'main.js', 'mod.json'].map(name => join(home, 'mods/spider-toast', name)).sort());
-  expect(await readFile(join(stock, 'main.js'))).toEqual(before16);
-  await writeFile(join(stock, 'main.js'), Buffer.concat([before16, Buffer.from('\n// unsupported\n')]));
-  await expect(planToastFiles('0.1.16', home, assets)).rejects.toMatchObject({ code: 'upstream-source-mismatch' });
-  await expect(planToastFiles('0.1.17', home, assets)).rejects.toMatchObject({ code: 'upstream-version-mismatch' });
-});
-
-test('stages the verified 0.1.16 toast and checks its layout selector', async () => {
-  const f = await releaseFixture('0.1.16'), app = f.h.directories.app;
+test('stages the finished toast and checks its layout selector', async () => {
+  const f = await releaseFixture('0.1.21', { startCores: false, localOnly: true }), app = f.h.directories.app;
   const originalToast = await readFile(join(app, 'mods/toast/main.js'));
   const base = f.context.modProps[0].props;
-  f.context.modProps = [...f.context.modProps, ...['picker', 'toast'].map(name => ({ directory: join(app, 'mods', `spider-${name}`), props: { ...base, modId: `spider-${name}` } }))];
+  f.context.modProps = ['agents', 'spaces', 'pane', 'tabs', 'panel', 'rail', 'reports', 'chrome', 'picker', 'space-icons', 'machine-picker', 'machine-picker-right', 'machine-picker-down', 'agent-machine-menu', 'pane-waiting', 'menu', 'new-menu', 'toast'].map(name => ({ directory: join(app, 'mods', `spider-${name}`), props: { ...base, modId: `spider-${name}` } }));
   const files = await f.parts.stageLook(f.request, f.context, 'export');
   const toastFiles = files.filter(file => file.path.startsWith(join(app, 'mods/spider-toast') + '/'));
-  expect(toastFiles.map(file => file.path.slice((join(app, 'mods/spider-toast') + '/').length)).sort()).toEqual(['NOTICE', 'filter.js', 'main.js', 'mod.json']);
+  expect(toastFiles.map(file => file.path.slice((join(app, 'mods/spider-toast') + '/').length)).sort()).toEqual(['NOTICE', 'filter.js', 'main.js', 'mod.json', 'move-progress.js', 'shared/feed.js', 'shared/move-progress.js']);
   expect(toastFiles.find(file => file.path.endsWith('/main.js'))?.bytes).toEqual(await readFile(resolve('packages/herdr/assets/toast/main.js')));
   expect(await readFile(join(app, 'mods/toast/main.js'))).toEqual(originalToast);
   const layoutPath = join(app, 'layouts/Spider.json');
@@ -93,7 +73,7 @@ test('stages the verified 0.1.16 toast and checks its layout selector', async ()
 });
 
 test('plans a native sound compare-write without changing custom sound fields', async () => {
-  const f = await fixture(), path = join(f.h.directories.app, 'settings.json');
+  const f = await fixture('fake', false, { startCores: false, localOnly: true }), path = join(f.h.directories.app, 'settings.json');
   const original = { theme: 'stock', layout: 'main', sounds: { enabled: true, done: 'custom.mp3' } };
   await writeFile(path, JSON.stringify(original));
   const files = await f.parts.installFiles(f.request, f.context), file = files.find(item => item.path === path)!;
@@ -104,11 +84,11 @@ test('plans a native sound compare-write without changing custom sound fields', 
 });
 
 test('owns native sound with app selection while preserving custom sounds and stock toast', async () => {
-  const f = await fixture(), settingsPath = join(f.h.directories.app, 'settings.json');
+  const f = await fixture('fake', false, { coreTransport: 'socket', localOnly: true }), settingsPath = join(f.h.directories.app, 'settings.json');
   const original = { zoom: 1.25, theme: 'stock', layout: 'main', sounds: { enabled: true, done: 'custom-done.mp3', blocked: 'custom-blocked.mp3' } };
   await writeFile(settingsPath, JSON.stringify(original));
   const stock = join(f.h.directories.app, 'mods/toast'); await mkdir(stock, { recursive: true });
-  await cp(resolve('packages/herdr/src/__tests__/fixtures/herdr-0.1.13/mods/toast/main.js'), join(stock, 'main.js'));
+  await cp(resolve('packages/herdr/src/__tests__/fixtures/herdr-0.1.21/mods/toast/main.js'), join(stock, 'main.js'));
   const stockBefore = await readFile(join(stock, 'main.js'));
   await setupHerdr(f.request, f.parts);
   expect(JSON.parse(await readFile(settingsPath, 'utf8'))).toMatchObject({ theme: 'spider-glass', layout: 'main', sounds: { ...original.sounds, enabled: false } });
@@ -130,9 +110,9 @@ test('owns native sound with app selection while preserving custom sounds and st
 });
 
 test('installs the separate intentional sound preference in panel props', async () => {
-  const f = await fixture();
+  const f = await fixture('fake', false, { startCores: false, localOnly: true });
   const base = f.context.modProps[0].props;
-  f.context.modProps = [...f.context.modProps, { directory: join(f.h.directories.app, 'mods/spider-picker'), props: { ...base, modId: 'spider-picker' } }];
+  f.context.modProps = ['agents', 'spaces', 'pane', 'tabs', 'panel', 'rail', 'reports', 'chrome', 'picker', 'space-icons', 'machine-picker', 'machine-picker-right', 'machine-picker-down', 'agent-machine-menu', 'pane-waiting', 'menu', 'new-menu', 'toast'].map(name => ({ directory: join(f.h.directories.app, 'mods', `spider-${name}`), props: { ...base, modId: `spider-${name}` } }));
   const panelProps = async () => {
     const files = await f.parts.stageLook(f.request, f.context, 'export');
     const layout = JSON.parse(files.find(file => file.path === join(f.h.directories.app, 'layouts/Spider.json'))!.bytes.toString());

@@ -1,13 +1,10 @@
 // SPDX-License-Identifier: MIT
 import { readFileSync } from 'node:fs';
-import { spawnSync } from 'node:child_process';
 import { afterEach, expect, it, vi } from 'vitest';
 import { localSpaceCreateArgs, localSpaceRows, localSpaces } from '../../assets/spaces/local.js';
 import { assignSpaceIdentities, spaceIconPath, threadKeylines } from '../../assets/shared/look.js';
-import { loadSpacesAFiles, loadPublishedSpacesARecipe, replaySpacesARecipe, type SpacesAPatch, type SpacesAVersion } from './spaces-a-fixture.js';
 import * as sidebarApi from '../../assets/spaces/sidebar.js';
 import { modApi } from './strict-mod-api.mjs';
-import { italicizeClone } from '../look/sharp-icons.js';
 
 const localB = { id: 's2', index: 2, name: 'Branch B', machine: null, active: false, tabs: [], repository: '/fixture/repo' };
 const localA = { id: 's1', index: 4, name: 'Branch A', machine: null, active: true, tabs: [], repository: '/fixture/repo' };
@@ -89,19 +86,8 @@ function bubbleMouse(event: string, cx: { notify: () => void }, ...path: Recorde
 function text(root: unknown): string[] {
   return all(root).flatMap(node => node.items.filter((item): item is string => typeof item === 'string'));
 }
-function fragment(version: SpacesAVersion): SpacesAPatch[] {
-  try { return JSON.parse(readFileSync(new URL(`../../assets/look/spaces-a-sidebar/spaces-${version}.json`, import.meta.url), 'utf8')); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []; throw error; }
-}
-const viewSources = new Map<SpacesAVersion, string>();
-function spacesSource(version: SpacesAVersion): string {
-  const cached = viewSources.get(version);
-  if (cached) return cached;
-  const result = replaySpacesARecipe(version, loadSpacesAFiles(version), { spaces: fragment(version) });
-  const source = result.spaces!['main.js']!;
-  viewSources.set(version, source);
-  return source;
-}
+type SpacesAVersion = '0.1.21';
+const spacesSource = () => readFileSync(new URL('../../assets/mods/spider-spaces/main.js', import.meta.url), 'utf8');
 const palette = { chrome: '#161618', foreground: '#ededed', muted: '#b8b8ba', dim: '#88888b',
   hover: '#262628', selected: '#29292a', raised: '#303031', accent: '#ededed', ansi1: '#ff5555',
   ansi2: '#50fa7b', blocked: '#ffcb6b', working: '#ededed', idle: '#88888b', done: '#88888b', unknown: '#88888b' };
@@ -155,15 +141,12 @@ function renderFixture(version: SpacesAVersion, options: { width?: number; check
     theme: () => palette, shared: (key: string) => shared.get(key) ?? null, setShared: (key: string, value: unknown) => shared.set(key, value),
     watchFolder: () => Promise.resolve([]), window: () => options.checking ? null : ({ active: false, platform: 'macos' }), layout: () => sidebar,
     localStorage: { getItem: (key: string) => { reads.push(key); return stored.get(key) ?? null; }, setItem: (key: string, value: string) => stored.set(key, value) },
-    checking: () => options.checking ?? false, herdr: { ...(version === '0.1.13' && !options.checking ? {} : { checking: () => options.checking ?? false }), machines: listMachines },
+    checking: () => options.checking ?? false, herdr: { checking: () => options.checking ?? false, machines: listMachines },
     settings: () => ({ zoom: options.zoom ?? 1 }),
     ...sidebarApi, localSpaces, localSpaceRows, localSpaceCreateArgs, assignSpaceIdentities, spaceIconPath, threadKeylines,
     SpiderItalicTextView: {}, italicName: (_view: unknown, id: string, name: string, color: string) => { italicNames.push([id, name, color]); return element().child(name); },
   };
-  const recipe = options.published ? loadPublishedSpacesARecipe(version) : null;
-  const published = recipe ? replaySpacesARecipe(version, loadSpacesAFiles(version), recipe.aFragments, recipe) : null;
-  const original = published ? published.spaces!['main.js']! : spacesSource(version);
-  const source = options.italics ? italicizeClone(original, 'spaces') : original;
+  const source = spacesSource();
   // Like the app, a Herdr name the module doesn't import by name is not defined; only the namespace import reaches it.
   const imported = new Set([...source.matchAll(/import \{([^}]*)\} from "herdr";/g)].flatMap(match => match[1].split(',')).map(name => name.trim()).filter(Boolean));
   for (const name of ['props', 'spaces', 'machines', 'panes', 'run', 'openOverlay', 'exec', 'hc', 'theme', 'shared', 'setShared', 'watchFolder', 'window', 'layout', 'settings', 'checking']) {
@@ -176,14 +159,14 @@ function renderFixture(version: SpacesAVersion, options: { width?: number; check
   view.init({}, cx);
   return {
     view, spaces, blocks, sidebar, stored, commands, agents, hcCalls, execCalls, overlays, reads, scrolls, timers, cx, italicNames,
-    menuSource: published?.menu?.['main.js'],
+    menuSource: readFileSync(new URL('../../assets/mods/spider-menu/main.js', import.meta.url), 'utf8'),
     machineReads: () => machineReads, notifications: () => notifications,
     flush: async () => { while (pending.length) await pending.shift()!(cx); },
   };
 }
 
 it('renders transformed space names with their theme color and keeps them clickable', () => {
-  for (const version of ['0.1.13', '0.1.16', '0.1.18'] as const) {
+  for (const version of ['0.1.21'] as const) {
     const fixture = renderFixture(version, { published: true, italics: true, spaces: [localA, localB] });
     const root = fixture.view.render();
     expect.soft(fixture.italicNames).toEqual([['space-s1', 'Branch A', palette.foreground], ['space-s2', 'Branch B', palette.foreground]]);
@@ -194,15 +177,15 @@ it('renders transformed space names with their theme color and keeps them clicka
   }
 });
 
-it('0.1.16: uses the configured path font for space names and falls back when absent', () => {
+it('finished: uses the configured path font for space names and falls back when absent', () => {
   for (const [pathFont, expected] of [['Fixture Paths', 'Fixture Paths'], [undefined, 'CaskaydiaCove Nerd Font']] as const) {
-    const fixture = renderFixture('0.1.16', { published: true, pathFont, spaces: [localA] });
-    const name = all(fixture.view.render()).find(node => node.items.includes('Branch A'))!;
+    const fixture = renderFixture('0.1.21', { published: true, pathFont, spaces: [localA] });
+    const name = all(fixture.view.render()).find(node => within(node).some(child => child.items.includes('Branch A')) && node.calls.some(([method]) => method === 'font_family'))!;
     expect(name.calls.find(([method]) => method === 'font_family')?.[1]).toEqual([expected]);
   }
 });
 
-for (const version of ['0.1.13', '0.1.16'] as const) {
+for (const version of ['0.1.21'] as const) {
   it(`${version}: shows branches and counts without a repository name`, () => {
     const fixture = renderFixture(version, { spaces: [
       { ...localA, name: 'harness', folder: '/fixture/main', status: null },
@@ -230,7 +213,7 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
       expect(shapes.map(node => node.calls.find(([name]) => name === 'size')?.[1])).toEqual([[14], [14], [14], [14]]);
       expect(rendered.filter(node => node.calls.some(([name]) => name === 'mode')).map(node => node.calls.find(([name]) => name === 'mode')?.[1])).toEqual([['scrolling']]);
       expect(rendered.some(node => node.calls.some(([name]) => name === 'overflow_y_scrollbar'))).toBe(false);
-      if (version === '0.1.16' && width === 268) {
+      if (width === 268) {
         expect(rendered.find(node => node.id === 'spaces-list')?.calls.some(([name]) => name === 'track_scroll')).toBe(true);
       }
     }
@@ -346,15 +329,7 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
     expect(fixture.hcCalls).toEqual([]);
   });
 
-  it(`${version}: replays the actual fragment, checks syntax, and repeats byte-identically`, () => {
-    const patches = fragment(version);
-    expect(patches.length).toBeGreaterThan(0);
-    const files = loadSpacesAFiles(version);
-    const output = replaySpacesARecipe(version, files, { spaces: patches });
-    expect(replaySpacesARecipe(version, output, { spaces: patches })).toEqual(output);
-    const checked = spawnSync(process.execPath, ['--check', '--input-type=module'], { input: output.spaces!['main.js'], encoding: 'utf8' });
-    expect(checked.status, checked.stderr).toBe(0);
-  });
+
 }
 
 function style(node: RecordedNode, name: string) {
@@ -363,7 +338,7 @@ function style(node: RecordedNode, name: string) {
 
 afterEach(() => vi.unstubAllGlobals());
 
-it.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s keeps 30 pt rows and 22 pt icon centers on collapse', (version) => {
+it.each(['0.1.21'] as const)('%s keeps 30 pt rows and 22 pt icon centers on collapse', (version) => {
   const fixture = renderFixture(version, { published: true, spaces: [localA, localB, remoteA] });
   for (const width of [268, 44]) {
     fixture.sidebar.size.px = width;
@@ -398,7 +373,7 @@ it.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s keeps 30 pt rows and 22 pt 
 it('fits actual rows once, caps overflow at the viewport, and clears only a stale Agents pixel span', () => {
   let height = 320;
   vi.stubGlobal('window', { viewport_size: () => ({ height, width: 920 }) });
-  const fixture = renderFixture('0.1.18', { published: true, spaces: [{ ...localA }, { ...localB }] });
+  const fixture = renderFixture('0.1.21', { published: true, spaces: [{ ...localA }, { ...localB }] });
   const sizes = () => fixture.commands.filter(([name]) => name === 'layout.resize').map(([, args]) => args);
   fixture.view.render();
   fixture.view.render();
@@ -425,21 +400,19 @@ it('fits actual rows once, caps overflow at the viewport, and clears only a stal
 it('preserves the Agents minimum when Herdr zooms both cells and layout spans', () => {
   vi.stubGlobal('window', { viewport_size: () => ({ height: 640, width: 1400 }) });
   const spaces = Array.from({ length: 10 }, (_, index) => ({ ...localA, id: `extra-${index}`, index }));
-  const fixture = renderFixture('0.1.18', { published: true, zoom: 2, spaces });
+  const fixture = renderFixture('0.1.21', { published: true, zoom: 2, spaces });
   fixture.view.render();
   expect(fixture.commands).toContainEqual(['layout.resize', { id: 'spaces', px: 143 }]);
 });
 
 it('shares the 44 pt brand and Settings icon slots and keeps the footer rule in both widths', () => {
-  const recipe = loadPublishedSpacesARecipe('0.1.18');
-  const files = replaySpacesARecipe('0.1.18', loadSpacesAFiles('0.1.18'), recipe.aFragments, recipe);
-  const source = files['workspace-chrome']!['main.js']!.replace(/^(?:(?:\/\* spider-look:[a-z0-9-]+ \*\/)\s*)*import [^\n]+$/gm, '').replace('export default class ', 'class ');
+  const source = readFileSync(new URL('../../assets/mods/spider-chrome/main.js', import.meta.url), 'utf8').replace(/^(?:(?:\/\* spider-look:[a-z0-9-]+ \*\/)\s*)*import [^\n]+$/gm, '').replace('export default class ', 'class ');
   let footer = false;
   const sidebar = { id: 'sidebar', size: { px: 268 } };
   const commands: unknown[][] = [];
   const ports = {
     View: class {}, div: () => element(), h_flex: () => element(), v_flex: () => element(), svg: element, image: element,
-    theme: () => palette, props: () => ({ footer }), layout: () => sidebar,
+    theme: () => palette, props: () => ({ footer }), window: () => ({}), layout: () => sidebar,
     updates: () => ({ app: { ready: false } }), shared: () => 268, setShared: () => {},
     run: (...args: unknown[]) => commands.push(args),
   };
@@ -468,8 +441,8 @@ it('shares the 44 pt brand and Settings icon slots and keeps the footer rule in 
   }
 });
 
-it('0.1.16: cancels an obsolete local git watch when its space disappears', () => {
-  const fixture = renderFixture('0.1.16');
+it('finished: cancels an obsolete local git watch when its space disappears', () => {
+  const fixture = renderFixture('0.1.21');
   const gitKey = JSON.stringify([null, '/fixture/gone']);
   const repo = '/fixture/repo';
   const cancelled: string[] = [];
@@ -481,8 +454,8 @@ it('0.1.16: cancels an obsolete local git watch when its space disappears', () =
   expect(fixture.view.git[gitKey]).toBeUndefined();
 });
 
-it('0.1.16: scrolls to the active row, local rows first, then other machines\' rows', () => {
-  const fixture = renderFixture('0.1.16');
+it('finished: scrolls to the active row, local rows first, then other machines\' rows', () => {
+  const fixture = renderFixture('0.1.21');
   fixture.view.render();
   expect(fixture.scrolls).toEqual([1]);
   fixture.spaces[0].active = true;
@@ -491,7 +464,7 @@ it('0.1.16: scrolls to the active row, local rows first, then other machines\' r
   expect(fixture.scrolls).toEqual([1, 2]);
 });
 
-it.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s shows other machines\' spaces with select on left-click and space menu on right-click', version => {
+it.each(['0.1.21'] as const)('%s shows other machines\' spaces with select on left-click and space menu on right-click', version => {
   for (const width of [268, 76]) {
     const fixture = renderFixture(version, { width });
     const rendered = all(fixture.view.render());
@@ -511,7 +484,7 @@ it.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s shows other machines\' spac
   }
 });
 
-it.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s opens the icon picker without selecting or dragging an expanded space', version => {
+it.each(['0.1.21'] as const)('%s opens the icon picker without selecting or dragging an expanded space', version => {
   const fonts = { body: 'Fixture Body', paths: 'Fixture Paths' };
   const fixture = renderFixture(version, { published: true, spaces: [localA, remoteA, localB], bodyFont: fonts.body, pathFont: fonts.paths,
     icons: { s1: 'rocket', r1: 'database', s2: '../unknown' } });
@@ -539,7 +512,7 @@ it.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s opens the icon picker witho
   expect(fixture.commands.filter(([command]) => command === 'space.move' || command === 'space.select')).toEqual([]);
 });
 
-it.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s completes a space drag released over the target icon slot', version => {
+it.each(['0.1.21'] as const)('%s completes a space drag released over the target icon slot', version => {
   const fixture = renderFixture(version, { published: true });
   const rendered = all(fixture.view.render());
   const source = rendered.find(node => node.id === 'space-s2')!;
@@ -556,7 +529,7 @@ it.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s completes a space drag rele
   expect(fixture.overlays).toEqual([]);
 });
 
-it.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s opens Change icon from the local space context menu', async version => {
+it.each(['0.1.21'] as const)('%s opens Change icon from the local space context menu', async version => {
   const fonts = { body: 'Fixture Body', paths: 'Fixture Paths' };
   const fixture = renderFixture(version, { published: true, bodyFont: fonts.body, pathFont: fonts.paths });
   const row = all(fixture.view.render()).find(node => node.id === 'space-s1')!;
@@ -567,7 +540,7 @@ it.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s opens Change icon from the 
   const closed: string[] = [];
   const ports = {
     View: class {}, div: () => element(), v_flex: () => element(), h_flex: () => element(), svg: element,
-    props: () => ({ ...request.props, overlay: 'menu-1' }), spaces: () => fixture.spaces, panes: () => [], keys: () => [],
+    window: () => ({}), props: () => ({ ...request.props, overlay: 'menu-1' }), spaces: () => fixture.spaces, panes: () => [], keys: () => [],
     theme: () => ({ ...palette, popover: palette.chrome, border: '#58585b' }),
     exec: async (_command: string, args: string[]) => ({ code: 0, stdout: args.includes('--show-toplevel') ? '/fixture/branch-a' : '/fixture/repo/.git' }),
     closeOverlay: (id: string) => closed.push(id), openOverlay: (details: unknown) => fixture.overlays.push(details),
@@ -587,7 +560,7 @@ it.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s opens Change icon from the 
     props: { spaceId: 's1', spaceName: 'Branch A', fonts } }]);
 });
 
-it.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s draws custom icons in the collapsed rail and selects with one click', version => {
+it.each(['0.1.21'] as const)('%s draws custom icons in the collapsed rail and selects with one click', version => {
   const fixture = renderFixture(version, { width: 44, published: true, spaces: [localA, remoteA], icons: { s1: 'rocket', r1: 'database' } });
   const rendered = all(fixture.view.render());
   for (const [space, icon] of [[localA, 'rocket'], [remoteA, 'database']] as const) {
@@ -600,7 +573,7 @@ it.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s draws custom icons in the c
   expect(fixture.overlays).toEqual([]);
 });
 
-it.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s names this computer in a pill on each local row when its name is known', version => {
+it.each(['0.1.21'] as const)('%s names this computer in a pill on each local row when its name is known', version => {
   const named = all(renderFixture(version, { localMachineName: 'home.invalid' }).view.render());
   for (const id of ['space-s1', 'space-s2']) {
     const pill = within(named.find(node => node.id === id)).find(node => node.id === 'space-machine-home.invalid');
@@ -613,7 +586,7 @@ it.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s names this computer in a pi
   expect(within(unnamed.find(node => node.id === 'space-s1')).length).toBeGreaterThan(0);
 });
 
-it.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s asks which machine for a new space only when another machine is connected', version => {
+it.each(['0.1.21'] as const)('%s asks which machine for a new space only when another machine is connected', version => {
   const machines = [{ name: null, layout: 'ready' }, { name: 'box-1.invalid', layout: 'ready' }, { name: 'box-2.invalid', layout: 'unavailable' }, { name: 'box-3.invalid', layout: 'loading' }];
   const asked = renderFixture(version, { localMachineName: 'home.invalid', machines });
   const root = asked.view.render();
@@ -634,7 +607,7 @@ it.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s asks which machine for a ne
 });
 
 it('italicizes other machines\' space names in the installed clone', () => {
-  for (const version of ['0.1.13', '0.1.16', '0.1.18'] as const) {
+  for (const version of ['0.1.21'] as const) {
     const fixture = renderFixture(version, { published: true, italics: true, spaces: [localA, remoteA] });
     fixture.view.render();
     expect.soft(fixture.italicNames).toEqual([['space-s1', 'Branch A', palette.foreground], ['space-r1', 'Remote A', palette.foreground]]);

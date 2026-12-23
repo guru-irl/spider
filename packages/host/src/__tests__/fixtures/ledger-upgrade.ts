@@ -7,6 +7,8 @@ import type { CheckedFile, RootProof, Selected, Sha } from "@spider/db-core/roam
 import type { Home } from "@spider/db-core/roam/types";
 import { homeHistory } from "@spider/db-core/roam/upgrade-history";
 import { describeSeed } from "@spider/db-core/roam/upgrade-readback";
+import { seedConvertedWork } from "@spider/db-core/roam/seed";
+import { copyOpenTodos } from "../../../../db-core/src/ledger-v15-upgrade";
 import { confirmNativeReadback, installCheckedProof, putPlan, putRoot, readUpgrade, saveAck, saveBinding, saveRelease } from "@spider/db-core/roam/upgrade-state";
 import { inspectLegacyFile } from "@spider/db-core/roam/upgrade-input";
 
@@ -18,8 +20,8 @@ const generation = digest("generation"), manifest = digest("manifest");
 const evidence = { release: digest("release"), backup: digest("backup"), manifest, dispositions: [] };
 
 /** A hub owns the parent, but the sibling still lacks a verified zero receipt. */
-export function installHome(db: Db, global: Db, cwd: string, replica = false): {
-  admission: Home & { state: "running"; destination: null }; key: string; release(): void; verifySibling(): void;
+export function installHome(db: Db, global: Db, cwd: string, replica = false, rows: readonly Selected[] = []): {
+  admission: Home & { state: "running"; destination: null }; key: "worktree:example:main"; release(): void; verifySibling(): void;
 } {
   const key = "worktree:example:main", root = "parent", machine = readUpgrade(db).machine;
   const peer = "22222222-2222-4222-8222-222222222222";
@@ -41,13 +43,28 @@ export function installHome(db: Db, global: Db, cwd: string, replica = false): {
   const catalog = { machine, key: "global", instance: initial.instance, stream: initial.stream! } as const;
   const home = { ...pin, through: 0, digest: digest([]) };
   const origin = { project: key, root, input: digest("input"), home, epoch: 1, history };
-  const local = describeSeed(db, { ...origin, kind: "home", rows: [] }, { after: 0, through: 0, ids: [] });
+  if (replica && rows.length) throw Error("A replica fixture cannot seed converted work");
+  const cut = { ...origin, kind: "home" as const, rows };
+  const empty = describeSeed(db, { ...cut, rows: [] }, { after: 0, through: 0, ids: [] });
+  const range = rows.length ? db.raw.transaction(() => {
+    // Migration installs Ledger capture triggers after conversion and seeding.
+    db.exec("UPDATE roam_meta SET capture_enabled=0 WHERE id=1");
+    copyOpenTodos(db, [cut]);
+    db.exec("UPDATE roam_meta SET capture_enabled=1 WHERE id=1");
+    return seedConvertedWork(db, { project: key, sessionId: root, epoch });
+  }).immediate() : { after: 0, through: 0, ids: [] };
+  const local = describeSeed(db, cut, range);
+  const mapping = rows.map(({ instance, id, session, uuid, digest }) => {
+    const workId = `work:${JSON.stringify(["todo", session, uuid])}`;
+    const number = db.prepare("SELECT display_number FROM ledger_work WHERE id=?").pluck().get(workId) as number;
+    return { instance, id, session, uuid, digest, workId, number };
+  });
   const remote = { ...origin, home: { ...home, machine: peer, instance: digest(peer), stream: peer } };
   const sibling = { ...remote, root: "sibling" };
-  const { result: _result, ...description } = local;
+  const { result: _result, ...description } = empty;
   const pending = { ...description, ...remote };
   const value = replica ? { ...pending, result: digest(pending) } : local;
-  const ready: RootProof = replica ? { kind: "waiting", origin: remote, expected: null } : { kind: "home", value, mapping: [] };
+  const ready: RootProof = replica ? { kind: "waiting", origin: remote, expected: null } : { kind: "home", value, mapping };
   const waiting: RootProof = { kind: "waiting", origin: sibling, expected: null };
   const expected = { ...description, ...sibling };
   global.raw.transaction(() => {
@@ -83,17 +100,20 @@ export function convertNative(db: Db, project: string, root: string, machine: st
   const input = inspectLegacyFile(file, "worktree", { nativeProject: project, scratchRoot: globalRoot });
   if (input.kind !== "present") throw Error("Missing historical worktree");
   const { inventory } = input;
-  const source = inventory.tables.todos?.rows[0];
-  if (!source) throw Error("Missing historical todo");
+  const sources = inventory.tables.todos?.rows;
+  if (!sources?.length) throw Error("Missing historical todo");
   const target = openDb(file);
   try {
-    const row = target.prepare(`SELECT id,session_id AS session,seq,uuid,text,created_at AS created,updated_at AS updated
-      FROM todos WHERE session_id=?`).get(root) as Omit<Selected, "instance" | "digest">;
-    const selected = { ...row, instance: inventory.file.instance };
+    const rows = target.prepare(`SELECT id,session_id AS session,seq,uuid,text,created_at AS created,updated_at AS updated
+      FROM todos WHERE session_id=? ORDER BY seq`).all(root) as Omit<Selected, "instance" | "digest">[];
+    const selected = rows.map(row => ({ ...row, instance: inventory.file.instance }));
     const upgrade: CheckedFile = { inventory, globalRoot, machine, manifest, release: evidence.release,
       generation, homes: [], plan: null, roots: [{ kind: "native", project, root, input: digest(selected),
-        rows: [{ ...selected, digest: digest(selected) }] }], dispositions: [{ kind: "convert", reason: "open todo",
-          id: String(row.id), instance: selected.instance, digest: digest(source) }] };
+        rows: selected.map(row => ({ ...row, digest: digest(row) })) }], dispositions: selected.map(row => {
+          const source = sources.find(item => String(item.id) === String(row.id));
+          if (!source) throw Error("Missing historical source");
+          return { kind: "convert" as const, reason: "open todo", id: String(row.id), instance: row.instance, digest: digest(source) };
+        }) };
     migrate(target, "worktree", { machineId: machine, globalRoot, projectKey: project }, {
       upgrade, installUpgrade(store, backup) {
         installCheckedProof(store, upgrade, createHash("sha256").update(readFileSync(backup)).digest("hex") as Sha);

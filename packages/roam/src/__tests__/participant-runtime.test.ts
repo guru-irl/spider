@@ -27,7 +27,7 @@ import { createParticipantSupervisor } from "../participant-supervisor";
 import { recordReadiness } from "../session-control";
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import { EventEmitter } from "node:events";
-import nodeFs, { chmodSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
+import nodeFs, { chmodSync, mkdirSync, mkdtempSync, unlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { basename, dirname, join } from "node:path";
 import { createReplica } from "@spider/db-core/testutil";
@@ -47,7 +47,8 @@ const BOX = "00000000-0000-4000-8000-000000000002", HUB = "00000000-0000-4000-80
 const fixtures: ReturnType<typeof createReplica>[] = [];
 afterEach(() => { for (const f of fixtures.splice(0)) f.close(); vi.restoreAllMocks(); });
 function fixture(enabled = true, homed = true, coreId = "fixture-core", globalFile = "store.db") {
-  const global = createReplica("global", BOX, { file: globalFile }), worktree = createReplica("worktree", BOX); fixtures.push(global, worktree);
+  const scratch = join(process.cwd(), ".spider", "scratch"); mkdirSync(scratch, { recursive: true });
+  const global = createReplica("global", BOX, { root: mkdtempSync(join(scratch, "pr-")), file: globalFile }), worktree = createReplica("worktree", BOX); fixtures.push(global, worktree);
   const config = { enabled, role: "box" as const, machineId: BOX, hubMachineId: HUB, peers: [], discoveryRoots: [], coreUnit: "fixture.service", syncMs: 120000, limits: DEFAULT_LIMITS, intercom: disabledIntercom() };
   mkdirSync(join(global.root, "roam"), { mode: 0o700 });
   writeFileSync(join(global.root, "roam", "machine.json"), JSON.stringify({ machineId: BOX }), { mode: 0o600 });

@@ -11,8 +11,8 @@ import type { LedgerRow, Owner, RunId, SessionFeed } from '../contracts.js';
 import { atomicPrivateWrite, ledgerFeed, publishSessionFeed, publishSessionHeartbeat, publishUnchangedSessionFeed } from '../feed/publisher.js';
 import { createSnapshots } from '../feed/reader.js';
 import { HERDR_SHORTCUTS } from '../shortcuts/register.js';
-import { applyFeedHeartbeat, createFeedReader, parseCurrentFeed, parseFeed, parseSessionIpcRequest } from '../../assets/shared/feed.js';
-import { ledgerOpenRequest, projectSessionFacts, projectSessionView } from '../../assets/mods/spider/data.js';
+import { applyFeedHeartbeat, createFeedReader, parseFeed, parseSessionIpcRequest } from '../../assets/shared/feed.js';
+import { ledgerOpenRequest, projectSessionFacts, projectSessionView } from '../../assets/mods/spider-panel/data.js';
 
 // Keep real file locks, but give their sole writer a stable identity without probing the machine.
 vi.mock('../../../subagents/src/process-identity.js', () => ({ processStartTime: () => 'feed-writer' }));
@@ -63,6 +63,31 @@ it('reads the current feed without changing the heartbeat or session shortcut by
   expect(HERDR_SHORTCUTS).toContainEqual({ key: 'ctrl+shift+o', view: 'ledger', bytes: '\u001b[111;6u' });
 });
 
+it('ignores unknown feed fields without losing agents or exposing unknown data', () => {
+  const value = { ...fixture(), future: 'ignored', owner: { ...fixture().owner, newOwnerField: true },
+    ledger: { ...fixture().ledger, future: 'ignored', rows: [{ ...work, future: 'ignored' }] },
+    needs: { openDecisions: 1, waiting: true, future: 'ignored', decision: { id: 'd', at: 1, preview: 'A', future: 'ignored' } } };
+  const parsed = parseFeed(JSON.stringify(value));
+  expect(parsed?.sessionId).toBe(sessionId);
+  expect(parsed).not.toHaveProperty('future');
+  expect(parsed?.ledger).not.toHaveProperty('future');
+  expect(parsed?.ledger?.ready && parsed.ledger.rows[0]).not.toHaveProperty('future');
+  expect(parsed?.needs).not.toHaveProperty('future');
+  expect(parsed?.needs?.decision).not.toHaveProperty('future');
+});
+
+it('publishes only known fields so installed readers keep seeing the agent', async ({ onTestFinished }) => {
+  const root = await scratch();
+  onTestFinished(() => rm(root, { recursive: true, force: true }));
+  const feed = { ...fixture(), future: 'ignored', ledger: { ...summary, future: 'ignored', rows: [{ ...work, future: 'ignored' }] } };
+  await publishSessionFeed(root, feed);
+  const wire = JSON.parse(await readFile(join(root, 'sessions', sessionId, 'session.json'), 'utf8'));
+  expect(wire.sessionId).toBe(sessionId);
+  expect(wire).not.toHaveProperty('future');
+  expect(wire.ledger).not.toHaveProperty('future');
+  expect(wire.ledger.rows[0]).not.toHaveProperty('future');
+});
+
 it('routes the Ledger view without reviving the retired shortcut target', () => {
   const request = { op: 'openView', generation: 'g', view: 'ledger' };
   expect(parseSessionIpcRequest(JSON.stringify(request))).toEqual(request);
@@ -79,33 +104,17 @@ it('offers the Ledger link only for the same live, ready owner', () => {
   expect(ledgerOpenRequest(feed, { ...feed, generation: 'later' as Owner['generation'] }, owners, 1000)).toBeNull();
 });
 
-it('preserves the release fixtures as read-only run history', async () => {
-  for (const name of ['live-feed.json', 'retained-feed.json']) {
-    const text = await readFile(new URL(`./fixtures/pane-release-n/${name}`, import.meta.url), 'utf8');
-    const feed = parseFeed(text);
-    expect(feed?.runs.rows).toHaveLength(3);
-    expect(feed?.ledger).toEqual({ ready: false });
-    expect(parseCurrentFeed(text)).toBeNull();
-  }
-});
-
 it('does not promote historical review counts to panel actions', () => {
   const ledger = ledgerFeed({ rows: [], staleReport: false }, { ...counts, active: 0 });
-  const feed = parseCurrentFeed(JSON.stringify({ ...fixture(), ledger }));
+  const feed = parseFeed(JSON.stringify({ ...fixture(), ledger }));
   expect(feed?.ledger).toMatchObject({ total: 11, active: 0, review: 4, truncated: false });
   expect(projectSessionFacts(feed!, 1000).facts).toEqual([]);
 });
 
-it('reads retained history without exposing the old list or inventing counts', () => {
+it('reads retained version 1 feeds as ended without promoting their checklist', () => {
   const feed = parseFeed(JSON.stringify(retained()));
-  expect(feed?.ledger).toEqual({ ready: false });
-  expect(parseCurrentFeed(JSON.stringify(retained()))).toBeNull();
-  // Normalization discards the original wire version. Only the original bytes are read-only.
-  expect(feed?.version).toBe(2);
-  expect(parseCurrentFeed(JSON.stringify(feed))).toEqual(feed);
-  expect(JSON.stringify(feed)).not.toContain('Old private task');
-  expect(projectSessionFacts(feed!, 1000).facts).toEqual([]);
-  expect(projectSessionView(feed!, 1000).ledger).toEqual({ ready: false });
+  expect(feed).toMatchObject({ version: 2, lifecycle: 'closed', ledger: { ready: false } });
+  expect(feed).not.toHaveProperty('todos');
 });
 
 it('publishes only the active preview and keeps independent totals in both panel models', async ({ onTestFinished }) => {
@@ -158,10 +167,10 @@ it('budgets the escaped identity and owner bytes too', () => {
 });
 
 it('rejects mixed versions, hidden lists, foreign or duplicate IDs and contradictory counts', () => {
-  const invalid = [ { ...fixture(), version: 3 }, { ...retained(), ledger: summary }, { ...fixture(), todos: retained().todos },
-    ...[{ active: 0 }, { total: 0 }, { due: 4 }, { review: -1 }, { truncated: false }, { allRows: [work] },
+  const invalid = [ { ...fixture(), version: 3 }, { ...retained(), ledger: summary },
+    ...[{ active: 0 }, { total: 0 }, { due: 4 }, { review: -1 }, { truncated: false },
       { rows: [work, work] }, { rows: page.rows.map(({ id }) => ({ ...work, id })) }, { rows: [{ ...work, state: 'Paused' }] },
-      { rows: [{ ...work, sessionId: 'other' }] }, { rows: [{ ...work, archivePath: '/private/archive' }] },
+      { rows: [{ ...work, sessionId: 'other' }] },
       { rows: [{ ...work, latest: '界'.repeat(3000) }] }].map(fields => ({ ...fixture(), ledger: { ...summary, ...fields } })) ];
   for (const value of invalid) expect(parseFeed(JSON.stringify(value))).toBeNull();
 });
@@ -170,10 +179,10 @@ it('refuses old, mixed and malformed feeds before creating a writer record', asy
   const root = await scratch();
   onTestFinished(() => rm(root, { recursive: true, force: true }));
   const live = { ...fixture(), ledger: { ready: false } };
-  for (const invalid of [retained(), { ...live, todos: retained().todos }, { ...live, version: 1 },
-    { ...live, ledger: { ready: false, rows: [work] } }, { ...live, ledger: { ready: false, active: 0 } },
-    { ...live, ledger: undefined }, { ...live, ledger: { ready: 0 } }]) {
-    expect(parseCurrentFeed(JSON.stringify(invalid))).toBeNull();
+  await expect(publishSessionFeed(root, { ...live, todos: retained().todos } as unknown as SessionFeed)).rejects.toMatchObject({ code: 'invalid-feed' });
+  await expect(publishSessionFeed(root, retained() as unknown as SessionFeed)).rejects.toMatchObject({ code: 'invalid-feed' });
+  for (const invalid of [{ ...live, version: 1 }, { ...live, ledger: undefined }, { ...live, ledger: { ready: 0 } }]) {
+    expect(parseFeed(JSON.stringify(invalid))).toBeNull();
     await expect(publishSessionFeed(root, invalid as unknown as SessionFeed)).rejects.toMatchObject({ code: 'invalid-feed' });
   }
   expect(await readdir(root)).toEqual([]);
@@ -190,12 +199,12 @@ it('publishes runs and notices without a Ledger and closes the replaced session'
   live.notifications = [{ kind: 'job-result', id: 'notice', createdAt: 900, title: 'Job', body: 'Done', scope: 'session',
     sessionId, ownerAddress: address, action: { kind: 'focus-owner', sessionId, address } }];
   await publishSessionFeed(root, live);
-  expect(parseCurrentFeed(await readFile(join(dir, 'session.json'), 'utf8'))).toEqual(live);
+  expect(parseFeed(await readFile(join(dir, 'session.json'), 'utf8'))).toEqual(live);
   const closed: SessionFeed = { ...live, revision: 2, updatedAt: 2000, lifecycle: 'closed', closeReason: 'replaced' };
   const receipt = vi.fn();
   await publishSessionFeed(root, closed, receipt);
   expect(receipt).toHaveBeenCalledWith(undefined);
-  expect(parseCurrentFeed(await readFile(join(dir, 'session.json'), 'utf8'))).toEqual(closed);
+  expect(parseFeed(await readFile(join(dir, 'session.json'), 'utf8'))).toEqual(closed);
   expect(await readdir(dir)).not.toContain('heartbeat.json');
   // Retention keeps the writer identity, not a live heartbeat.
   const writer = await readFile(join(root, 'feed-writers', `${sessionId}.json`), 'utf8');

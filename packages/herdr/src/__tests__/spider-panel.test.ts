@@ -5,11 +5,11 @@ import { mkdir, mkdtemp, writeFile, rm, symlink, stat } from 'node:fs/promises';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { join, resolve } from 'node:path';
-import { buildViteFixture as build } from '../../../../scripts/test-fixture-build.js';
+import { build } from 'vite';
 import { checkSpiderPanel } from './panel-app-check.mjs';
 import { runPanelScene } from './acceptance/i.js';
 import type { SessionFeed, CoreId, TerminalId, TerminalAddress, SpaceId } from '../contracts.js';
-import { projectSpiderPanel, panelSessionState, PANEL_DISCONNECT_MS } from '../../assets/mods/spider/data.js';
+import { projectSpiderPanel, panelSessionState, PANEL_DISCONNECT_MS } from '../../assets/mods/spider-panel/data.js';
 import { FEED_DISCONNECT_MS } from '../../assets/shared/feed.js';
 
 function feed(id: string): SessionFeed {
@@ -141,8 +141,8 @@ describe('Spider panel', () => {
       initView(panel,cx);await tasks[0];samples.push(reads);
       api.exec=async()=>{reads++;active++;maxActive=Math.max(maxActive,active);await new Promise(resolve=>release=resolve);active--;return {code:0,stdout:JSON.stringify({feeds:files,errors:[]}),stderr:''};};
       const loading=panel.reload(cx);await Promise.resolve();samples.push(reads);
-      await Promise.all([panel.reload(cx),panel.reload(cx),panel.reload(cx)]);now+=1001;timers[0].f(cx);await Promise.resolve();samples.push(reads);
-      release();await loading;
+      const queued=Promise.all([panel.reload(cx),panel.reload(cx),panel.reload(cx)]);now+=1001;timers[0].f(cx);await Promise.resolve();samples.push(reads);
+      release();await loading;await queued;
       api.exec=async()=>{reads++;active++;maxActive=Math.max(maxActive,active);active--;return {code:0,stdout:JSON.stringify({feeds:files,errors:[]}),stderr:''};};
       timers[0].f(cx);await drain();samples.push(reads);now+=2000;timers[0].f(cx);await drain();samples.push(reads);
       console.log(JSON.stringify({reads:samples,maxActive}));`);
@@ -237,11 +237,13 @@ describe('Spider panel', () => {
     expect(output.opened).toEqual([['fixture','r1']]); expect(output.commands).toEqual([]);expect(output.text.join(' ')).toContain("The run's output didn't open.");
   });
   test('session focus targets the recorded terminal and stale rows cannot redirect it', async () => {
-    const output=await scene(`const f=JSON.parse(files[0]);f.updatedAt=Date.now();files[0]=JSON.stringify(f);initView(panel,cx);await tasks[0];
-      const tree=panel.render(cx);const focus=byId(tree,'focus-fixture');if(focus)focus.events.on_click({},cx);
-      f.updatedAt=1;files[0]=JSON.stringify(f);await panel.reload(cx);const stale=byId(panel.render(cx),'focus-fixture');if(stale)stale.events.on_click({},cx);
-      console.log(JSON.stringify(commands));`);
-    expect(output).toEqual([{name:'pane.focus',args:{terminal:'fixture'}}]);
+    const output=await scene<{commands: unknown[]; stalePresent: boolean; staleClickable: boolean}>(`const f=JSON.parse(files[0]);f.updatedAt=Date.now();files[0]=JSON.stringify(f);initView(panel,cx);await tasks[0];
+      const tree=panel.render(cx);const focus=byId(tree,'focus-fixture');focus.events.on_click({},cx);
+      f.updatedAt=1;files[0]=JSON.stringify(f);await panel.reload(cx);const stale=byId(panel.render(cx),'focus-fixture');
+      stale?.events?.on_click?.({},cx);
+      console.log(JSON.stringify({commands,stalePresent:!!stale,staleClickable:typeof stale?.events?.on_click==='function'}));`);
+    expect(output.commands).toEqual([{name:'pane.focus',args:{terminal:'fixture'}}]);
+    expect(output.stalePresent).toBe(true); expect(output.staleClickable).toBe(false);
   });
   test('no Spider/Machines switch; close affects layout only, preserving terminal focus', async () => {
     const output=await scene<{commands: unknown[]; tabs: boolean[]; text: string[]}>(`initView(panel,cx);await tasks[0];const tree=panel.render(cx);byId(tree,'panel-close').events.on_click({},cx);

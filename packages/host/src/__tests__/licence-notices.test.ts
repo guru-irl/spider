@@ -3,8 +3,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { buildViteFixture as build } from "../../../../scripts/test-fixture-build.js";
-import { DEFAULT_UPSTREAM_REFS } from "../../../superpowers/src/upstream-watch";
+import { build } from 'vite';
 import { herdrPackageAssets } from "../../../../scripts/test-herdr-package-assets.js";
 import roamEntries from "../../../../scripts/roam-entries.json" with { type: "json" };
 
@@ -39,7 +38,7 @@ describe("distributed licence notices", () => {
     expect(banner).toContain("NOTICE.md");
   }, 60_000);
 
-  it("covers every watched upstream repository, including pstack-claude, in NOTICE.md", () => {
+  it("covers the vendored upstream repositories, including pstack-claude, in NOTICE.md", () => {
     const path = join(root, "NOTICE.md");
     const notice = existsSync(path) ? readFileSync(path, "utf8") : "";
     const repository = (url: string) => url.toLowerCase().replace(/\.git\/?$/, "").replace(/\/$/, "");
@@ -47,7 +46,11 @@ describe("distributed licence notices", () => {
       [...notice.matchAll(/https:\/\/github\.com\/[\w.-]+\/[\w.-]+/g)].map(([url]) => repository(url)),
     );
     const upstreams = [
-      ...DEFAULT_UPSTREAM_REFS.map(({ upstreamRepo }) => upstreamRepo),
+      "https://github.com/obra/superpowers",
+      "https://github.com/guru-irl/pi-hermes-memory",
+      "https://github.com/guru-irl/context-mode",
+      "https://github.com/guru-irl/pi-subagents",
+      "https://github.com/cursor/plugins",
       "https://github.com/michael-denyer/pstack-claude",
     ];
     const missing = upstreams.filter(url => !documented.has(repository(url)));

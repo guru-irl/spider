@@ -56,3 +56,36 @@ it('prepares an isolated agent and routes the packaged CLI through the destinati
     await expect(stageRoamDestination({ root, sourceAgent, box, home, release, checkout, cli })).rejects.toThrow();
   } finally { await rm(root, { recursive: true, force: true }); }
 });
+
+it('installs the pinned release dependencies inside its own release directory', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'roam-pinned-destination-'));
+  try {
+    const sourceAgent = join(root, 'source'), box = join(root, 'box'), home = join(root, 'home');
+    const current = join(root, 'current'), release = join(root, 'pinned/package'), dependencies = join(root, 'pinned/node_modules');
+    const checkout = join(root, 'checkout'), sdk = join(checkout, 'node_modules/@earendil-works/pi-coding-agent');
+    const cli = join(release, 'dist/roam/cli.mjs');
+    for (const dir of [sourceAgent, box, home, join(release, 'dist/roam'), join(release, 'scripts'), join(sdk, 'dist'), dependencies])
+      await mkdir(dir, { recursive: true });
+    await writeFile(join(sourceAgent, 'settings.json'), JSON.stringify({ packages: [current] }));
+    await writeFile(join(release, 'dist/extension.js'), 'fixture release');
+    await writeFile(join(release, 'scripts/intercom-switchover.mjs'), '');
+    await writeFile(join(release, 'scripts/extension-shim.mjs'), '');
+    await writeFile(join(sdk, 'dist/index.js'), 'fixture sdk');
+    await writeFile(cli, '');
+    for (const name of ['better-sqlite3', 'bindings', 'file-uri-to-path', 'sqlite-vec', 'other-dependency']) {
+      await mkdir(join(dependencies, name));
+      await writeFile(join(dependencies, name, 'package.json'), JSON.stringify({ name, version: 'pinned' }));
+    }
+    await symlink(dependencies, join(release, 'node_modules'));
+
+    const staged = await stageRoamDestination({ root, sourceAgent, box, home, release, sourceRelease: current, checkout, cli });
+    const installed = JSON.parse(await readFile(join(staged.agent, 'settings.json'), 'utf8')).packages[0] as string;
+    const installModules = join(home, '.local/spider-releases', 'a'.repeat(64), 'node_modules');
+    const requireInstalled = createRequire(join(installed, 'dist/extension.js'));
+    for (const name of ['better-sqlite3', 'bindings', 'file-uri-to-path', 'sqlite-vec', 'other-dependency']) {
+      const manifest = await realpath(requireInstalled.resolve(`${name}/package.json`));
+      expect(manifest).toBe(join(installModules, name, 'package.json'));
+      expect(JSON.parse(await readFile(manifest, 'utf8')).version).toBe('pinned');
+    }
+  } finally { await rm(root, { recursive: true, force: true }); }
+});

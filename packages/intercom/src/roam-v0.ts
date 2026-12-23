@@ -73,32 +73,6 @@ export interface V0RouteDetails {
 }
 export type V0RouteResult = (Exclude<V0Delivery, V0Refused> | { kind: "refused"; code: V0RouteRefusal }) & V0RouteDetails;
 
-export type V0SendPlan = V0Refused | { kind: "legacy" }
-  | { kind: "local"; target: { id: string; endpointEpoch: string } }
-  | {
-      kind: "remote";
-      label: string;
-      send(message: V0Text, signal?: AbortSignal): Promise<V0RouteResult>;
-      ask(message: V0Text, timeoutMs: number, signal?: AbortSignal): Promise<V0RouteResult>;
-    };
-export type V0Prepare = (input: {
-  to: string;
-  from: LocalSessionInfo;
-  locals: readonly LocalSessionInfo[];
-  signal?: AbortSignal;
-}) => Promise<V0SendPlan>;
-export type V0PrepareReply = (input: {
-  from: LocalSessionInfo;
-  askId: string;
-  message: V0Text;
-  signal?: AbortSignal;
-}) => Promise<V0RouteResult>;
-export interface V0ToolOptions {
-  homeEpoch(sessionId: string): number | undefined;
-  prepare: V0Prepare;
-  prepareReply?: V0PrepareReply;
-}
-
 const MAX_PEER_ALIAS_CHARS = 255;
 
 const codes: ReadonlySet<string> = new Set<V0Code>([

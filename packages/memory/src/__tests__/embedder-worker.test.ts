@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { resolveEmbedder, getReadyEmbedder, isEmbedderLoaded, stopEmbedder, getEmbedderState, startEmbedderSession } from "../embeddings/embedder";
+import { resolveEmbedder, getReadyEmbedder, isEmbedderLoaded, stopEmbedder, getEmbedderState, startEmbedderSession, queryVector } from "../embeddings/embedder";
 
-const fixture = vi.hoisted(() => ({ worker: undefined as any, failStart: false, inits: 0, silent: false, live: new Set<any>() }));
+const fixture = vi.hoisted(() => ({ worker: undefined as any, failStart: false, inits: 0, sends: 0, silent: false, live: new Set<any>() }));
 vi.mock("fastembed", () => ({ FlagEmbedding: { init() { fixture.inits++; throw new Error("main-thread provider init is forbidden"); } }, EmbeddingModel: { BGESmallENV15: "fixture" } }));
 vi.mock("@huggingface/transformers", () => ({ pipeline() { throw new Error("main-thread fallback is forbidden"); } }));
 vi.mock("node:child_process", async importOriginal => {
@@ -23,7 +23,7 @@ vi.mock("node:child_process", async importOriginal => {
     send(msg: { modelsDir?: string; id?: number; texts?: string[] }, callback?: (error: Error | null) => void) {
       callback?.(null);
       if (msg.modelsDir) queueMicrotask(() => this.emit("message", { type: "ready" }));
-      else if (!fixture.silent) queueMicrotask(() => this.emit("message", { type: "result", id: msg.id, vectors: msg.texts!.map(() => new Float32Array(384)) }));
+      else { fixture.sends++; if (!fixture.silent) queueMicrotask(() => this.emit("message", { type: "result", id: msg.id, vectors: msg.texts!.map(() => new Float32Array(384)) })); }
       return true;
     }
     kill() { this.emit("exit", null, "SIGKILL"); return true; }
@@ -33,7 +33,7 @@ vi.mock("node:child_process", async importOriginal => {
 const cache = globalThis as typeof globalThis & Record<symbol, unknown>;
 const key = Symbol.for("spider.embedder.v3:BGE-small-en-v1.5");
 beforeEach(() => startEmbedderSession());
-afterEach(async () => { await stopEmbedder(); delete cache[key]; fixture.worker = undefined; fixture.failStart = false; fixture.inits = 0; fixture.silent = false; fixture.live.clear(); vi.useRealTimers(); });
+afterEach(async () => { await stopEmbedder(); delete cache[key]; fixture.worker = undefined; fixture.failStart = false; fixture.inits = 0; fixture.sends = 0; fixture.silent = false; fixture.live.clear(); vi.useRealTimers(); });
 
 it("loads and embeds only through a subprocess and returns typed vectors", async () => {
   const embedder = await resolveEmbedder();
@@ -87,6 +87,57 @@ it("terminates an unresponsive worker after two minutes and settles all requests
   expect((await rejection)?.message).toMatch(/timed out/);
   expect(fixture.live.size).toBe(0);
   expect(vi.getTimerCount()).toBe(0);
+});
+
+it("keeps a timed-out request occupied across reloads until worker shutdown settles it", async () => {
+  const embedder = (await resolveEmbedder())!; fixture.silent = true;
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  const first = queryVector(embedder, "blocked");
+  await vi.advanceTimersByTimeAsync(901);
+  expect(await first).toBeNull();
+  expect(fixture.sends).toBe(1);
+  vi.resetModules();
+  const reloaded = await import("../embeddings/embedder");
+  expect(await reloaded.queryVector(embedder, "another")).toBeNull();
+  expect(fixture.sends).toBe(1);
+  await stopEmbedder();
+  const embed = vi.spyOn(embedder, "embed");
+  expect(await reloaded.queryVector(embedder, "after stop")).toBeNull();
+  expect(embed).toHaveBeenCalledOnce();
+  embed.mockRestore();
+});
+
+it("does not keep the process alive for the interactive deadline and clears it on success", async () => {
+  let finish!: (vectors: Float32Array[]) => void;
+  const embedder = { model: "fixture", dim: 384, embed: () => new Promise<Float32Array[]>(resolve => { finish = resolve; }) };
+  const set = vi.spyOn(globalThis, "setTimeout");
+  const clear = vi.spyOn(globalThis, "clearTimeout");
+  const pending = queryVector(embedder, "fixture");
+  const timer = set.mock.results.at(-1)!.value as ReturnType<typeof setTimeout>;
+  expect(timer.hasRef()).toBe(false);
+  await Promise.resolve();
+  const vector = new Float32Array(384);
+  finish([vector]);
+  expect(await pending).toBe(vector);
+  expect(clear).toHaveBeenCalledWith(timer);
+  set.mockRestore(); clear.mockRestore();
+});
+
+it("releases a timed-out query after the worker's two-minute watchdog fires", async () => {
+  const embedder = (await resolveEmbedder())!; fixture.silent = true;
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  const first = queryVector(embedder, "blocked");
+  await vi.advanceTimersByTimeAsync(901);
+  expect(await first).toBeNull();
+  expect(await queryVector(embedder, "skipped")).toBeNull();
+  expect(fixture.sends).toBe(1);
+  await vi.advanceTimersByTimeAsync(120000);
+  expect(fixture.live.size).toBe(0);
+  const embed = vi.spyOn(embedder, "embed");
+  expect(await queryVector(embedder, "after kill")).toBeNull();
+  expect(embed).toHaveBeenCalledOnce();
+  expect(vi.getTimerCount()).toBe(0);
+  embed.mockRestore();
 });
 
 it("keeps a successful worker ready after its cleared request deadline", async () => {

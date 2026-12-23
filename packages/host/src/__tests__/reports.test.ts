@@ -187,7 +187,7 @@ it('binds preview confirmation to the posted bytes in production CLI ports', asy
   const path = 'page.html';
   writeFileSync(join(root, path), 'report');
   const openPreview = vi.fn<NonNullable<ReportAdapters['openPreview']>>().mockResolvedValue('opened');
-  const ports = createProductionHerdrCliPorts(root, { SPIDER_GLOBAL_ROOT: root }, {}, { openPreview });
+  const ports = createProductionHerdrCliPorts(root, { SPIDER_GLOBAL_ROOT: root }, { openPreview });
   onTestFinished(() => ports.dispose());
   const { id } = await postReport({ ...args, path }, session);
   expect(await ports.reports!.list()).toMatchObject([{ id, unread: true }]);

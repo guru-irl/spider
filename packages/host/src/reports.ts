@@ -18,7 +18,7 @@ export interface ReportAdapters {
   /** Local observations only. Return report ID to current space ID for this list. */
   resolveSpaces?(reports: readonly RemoteReport[]): Promise<ReadonlyMap<string, string>>;
   /** Published means the receiving host acknowledged this exact snapshot. */
-  deliver?(snapshot: Snapshot): Promise<'published' | 'queued' | 'unconfirmed' | 'conflict' | 'unavailable'>;
+  deliver?(snapshot: Snapshot): Promise<'published' | 'queued' | 'unconfirmed' | 'conflict' | 'unavailable' | 'disabled'>;
   /** Load an existing private snapshot for a retry whose source was removed. */
   readQueued?(id: string): Promise<Snapshot | undefined>;
   /** Local only. Verify the binding and expiry, then launch Firefox. Never return an address. */
@@ -121,17 +121,18 @@ async function publish(root: string, data: RecordData, bytes: Buffer): Promise<v
 // the opt-in. Neither the share nor the outbox is created by a report post.
 export function createReportOutbox(home: string): Required<Pick<ReportAdapters, 'deliver' | 'readQueued'>> {
   const share = join(home, 'spider-share'), root = join(share, 'reports');
-  async function available(): Promise<boolean> {
+  async function available(): Promise<boolean | 'disabled'> {
     const uid = process.getuid?.();
     const ownerHome = await lstat(home).catch(() => undefined);
     const parent = await lstat(share).catch(() => undefined);
-    const outbox = await lstat(root).catch(() => undefined);
+    const outbox = await lstat(root).catch(error => error.code === 'ENOENT' ? null : undefined);
+    if (outbox === null) return 'disabled';
     return uid !== undefined && !!ownerHome?.isDirectory() && ownerHome.uid === uid && !(ownerHome.mode & 0o022) &&
       !!parent?.isDirectory() && parent.uid === uid && !(parent.mode & 0o022) &&
       !!outbox?.isDirectory() && outbox.uid === uid && !(outbox.mode & 0o077);
   }
   async function readQueued(id: string): Promise<Snapshot | undefined> {
-    if (!validId(id) || !await available()) return;
+    if (!validId(id) || await available() !== true) return;
     const data = await record(root, id, true);
     if (!data) return;
     if (data.spaceId !== null || (('sessionId' in data || 'generation' in data) && !reportOwner(data))) throw new Error('Invalid remote report metadata');
@@ -146,7 +147,8 @@ export function createReportOutbox(home: string): Required<Pick<ReportAdapters, 
       digest(bytes) !== sha256) return 'conflict';
     const owner = reportOwner(snapshot);
     if (('sessionId' in snapshot || 'generation' in snapshot) && !owner) return 'conflict';
-    if (!await available()) return 'unavailable';
+    const ready = await available();
+    if (ready !== true) return ready === 'disabled' ? 'disabled' : 'unavailable';
     const fields = { id, title, agent, spaceId, createdAt, extension, sha256 };
     const data: RecordData = owner ? { ...fields, ...owner } : fields;
     const target = join(root, data.id);
@@ -194,14 +196,45 @@ export function createReportOutbox(home: string): Required<Pick<ReportAdapters, 
   return { deliver, readQueued };
 }
 
-async function deliverReport(snapshot: Snapshot, adapters: ReportAdapters): Promise<'queued' | 'published'> {
+function deliverReport(snapshot: Snapshot, adapters: ReportAdapters): Promise<'queued' | 'published'>;
+function deliverReport(snapshot: Snapshot, adapters: ReportAdapters, automatic: true): Promise<'queued' | 'published' | undefined>;
+async function deliverReport(snapshot: Snapshot, adapters: ReportAdapters, automatic = false) {
   let result: Awaited<ReturnType<NonNullable<ReportAdapters['deliver']>>> = 'unavailable';
   try { result = await adapters.deliver!(snapshot); }
   catch { /* Adapter errors can contain private addresses. */ }
+  if (automatic && result === 'disabled') return;
   if (result === 'published' || result === 'queued') return result;
   if (result === 'conflict') throw new Error('Remote report ID conflict. The existing snapshot was not replaced.');
   if (result === 'unconfirmed') throw new Error(`Remote report ${snapshot.id} delivery unconfirmed. Check PUBLISHED.json and the receiver; no files were replaced.`);
   throw new Error('Remote report delivery unavailable. Check the delivery adapter and try again.');
+}
+
+export interface StatusFile {
+  sessionId: string;
+  publicationId: string;
+  version: number;
+  publishedAt: string;
+  text: string;
+}
+
+/** Retry by publication, not by the call which asked for a refresh. */
+export async function postStatusFile(file: StatusFile, session: Pick<ReportSession, 'root' | 'remote' | 'agent' | 'owner' | 'space'>,
+  adapters: ReportAdapters): Promise<void> {
+  const bytes = Buffer.from(file.text);
+  if (bytes.length > MAX_BYTES) throw new Error(fileError('.txt'));
+  const id = digest(JSON.stringify(['ledger-status', file.sessionId, file.publicationId]));
+  const data: RecordData = { id, title: `Ledger status v${file.version}`, extension: '.txt',
+    agent: label(session.agent) ? session.agent.trim() : 'Pi', createdAt: Date.parse(file.publishedAt),
+    sha256: digest(bytes), spaceId: null };
+  if (session.remote) {
+    const owner = session.owner?.sessionId === file.sessionId ? reportOwner(session.owner) : undefined;
+    await deliverReport(owner ? { ...data, ...owner, bytes } : { ...data, bytes }, adapters, true);
+    return;
+  }
+  const root = join(session.root, 'reports');
+  if (await record(root, id)) return;
+  const space = await session.space().catch(() => null);
+  await publish(root, { ...data, spaceId: label(space) ? space : null }, bytes);
 }
 
 export async function postReport(args: SpiderArgs, session: ReportSession, adapters: ReportAdapters = {}): Promise<{ id: string; status?: 'queued' | 'published' }> {

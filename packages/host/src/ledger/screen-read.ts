@@ -1,5 +1,4 @@
 import type { Db } from "@spider/db-core";
-import { assertLedgerReady } from "@spider/db-core/roam/upgrade-state";
 import type { LedgerPage, LedgerWork } from "@spider/ui";
 import { createCursors, fitReply, type ToolReply, readPage, type Reader, type Work } from "@spider/ledger";
 import { pauseIsDue, readWorkCounts, workStates as states } from "./summary";
@@ -9,6 +8,7 @@ export interface LedgerSelection {
   reader: Extract<Reader, { kind: "human" }>;
   ownerLabel: string;
   staleReport: boolean;
+  assertCurrent?(): void;
   /** Resolve a permitted, immutable event reference only when history is visible. */
   historyLink?(workId: string, eventId: string): { reference: string; targetId?: string } | undefined;
   /** Return only display identities and reasons, with a reader- and revision-bound cursor. */
@@ -150,8 +150,10 @@ export function readLedgerScreen(selection: LedgerSelection, location: Location,
   const { db, reader } = selection;
   if (reader.kind !== "human" || !reader.readerId || !reader.project || !reader.sessionId) throw new Error("No human selection");
   const snapshot = () => {
-    assertLedgerReady(db, reader.project, reader.sessionId);
-    return read(selection, location, cursor, focus);
+    selection.assertCurrent?.();
+    const result = read(selection, location, cursor, focus);
+    selection.assertCurrent?.();
+    return result;
   };
   return db.raw.readonly ? db.raw.transaction(snapshot)() : db.transaction(snapshot)();
 }

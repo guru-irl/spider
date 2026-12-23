@@ -80,7 +80,6 @@ it.each([
   { version: "1.2.0", mode: "rpc", supervised: true, waits: true },
   { version: "1.2.0", mode: "rpc", supervised: false, waits: false },
   { version: "1.2.0", mode: "print", supervised: true, waits: false },
-  { version: "0.85.0", mode: "rpc", supervised: true, waits: false },
 ] as const)("wait instructions respect effective mode ($version / $mode / supervised=$supervised)", ({ version, mode, supervised, waits }) => {
   const root = fs.mkdtempSync(path.join(scratchRoot, "prompt-"));
   onTestFinished(() => { vi.unstubAllEnvs(); fs.rmSync(root, { recursive: true, force: true }); });
@@ -90,8 +89,7 @@ it.each([
   vi.stubEnv("PI_SUBAGENT_PI_BINARY", binary);
   const options = { ...base, cwd: root, scratchRoot: root, childMode: mode, supervise: supervised };
   const spec = buildChildSpawnSpec(options);
-  const expectedMode = version === "0.85.0" ? "print" : mode;
-  expect(spec.childMode).toBe(expectedMode);
+  expect(spec.childMode).toBe(mode);
   const prompt = fs.readFileSync(spec.argv[spec.argv.indexOf("--append-system-prompt") + 1], "utf8");
   const instruction = "After a blocked or question escalation, end your turn and wait. The parent's answer arrives as your next message.";
   if (waits) expect(prompt).toContain(instruction);

@@ -15,6 +15,6 @@ it.each(["missing-directory", "missing-socket", "pending-asks"] as const)("inspe
   const before = readdirSync(agentDir, { recursive: true });
   const result = await inspectIntercomReadiness({ agentDir, release: resolver.release, sdk: "/fixture/sdk", cwd: root });
   expect(validIntercomReadiness(result)).toBe(true);
-  expect(result).toMatchObject({ intercomUnique: true, federation: false, legacyDrained: false, intercomEvidence: { federation: "intercom-broker-unavailable", legacy: state === "pending-asks" ? "legacy-pending-asks" : "legacy-drained-offline" } });
+  expect(result).toMatchObject({ intercomUnique: true, intercomLink: false, legacyDrained: false, intercomEvidence: { intercomLink: "intercom-broker-unavailable", legacy: state === "pending-asks" ? "legacy-pending-asks" : "legacy-drained-offline" } });
   expect(readdirSync(agentDir, { recursive: true })).toEqual(before);
 });

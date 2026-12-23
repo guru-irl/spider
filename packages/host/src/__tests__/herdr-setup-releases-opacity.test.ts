@@ -10,8 +10,6 @@ import * as upgradeCheckpoint from '../../../herdr/src/setup/checkpoint.js';
 import type { DoctorItem } from '../../../herdr/src/setup/doctor.js';
 import { setupHerdr, undoHerdrUpgrade, type SetupParts } from '../../../herdr/src/setup/installer.js';
 import { applyFiles, prepareBackups, readJournal, snapshot } from '../../../herdr/src/setup/backup.js';
-import { loadSpacesAFiles } from '../../../herdr/src/__tests__/spaces-a-fixture.js';
-import { replaySpacesBRecipe } from '../../../herdr/src/__tests__/spaces-b-fixture.js';
 import { cleanup } from './herdr-setup-fixture.js';
 import { localRelease, fastRelease, lookRelease, verifyItem, nativeKeysFixture, seedUnboundNativeKeys } from './herdr-setup-release-speed-fixture.js';
 
@@ -24,8 +22,8 @@ afterEach(async () => {
   finally { vi.restoreAllMocks(); vi.unstubAllEnvs(); }
 });
 
-test.each([0, 0.42])('0.1.18 layout upgrade keeps a user cell background opacity of %s', async opacity => {
-  const f = await lookRelease('0.1.18');
+test.each([0, 0.42])('0.1.21 layout upgrade keeps a user cell background opacity of %s', async opacity => {
+  const f = await lookRelease('0.1.21');
   const path = join(f.h.directories.app, 'layouts/Spider.json');
   const verify = verifyItem(f.ports, 'layout-theme');
   await setupHerdr(f.request, { ...f.parts, verify });
@@ -47,8 +45,8 @@ test.each([0, 0.42])('0.1.18 layout upgrade keeps a user cell background opacity
   expect(updated.cell_background_opacity).toBe(opacity);
 });
 
-test('0.1.18 composes the renamed layout from the previous look and can undo it', async () => {
-  const f = await fastRelease('0.1.18'), home = f.h.directories.app;
+test('0.1.21 composes the renamed layout from the previous look and can undo it', async () => {
+  const f = await fastRelease('0.1.21'), home = f.h.directories.app;
   const spider = join(home, 'layouts/Spider.json'), legacy = join(home, 'layouts/spider-glass.json'), shared = join(home, 'shared.json');
   const verify = verifyItem(f.ports, 'layout-theme');
   await setupHerdr(f.request, { ...f.parts, verify });
@@ -81,8 +79,8 @@ test('0.1.18 composes the renamed layout from the previous look and can undo it'
   expect(JSON.parse(await readFile(shared, 'utf8')).layout).toBe('spider-glass');
 }, 60_000);
 
-test('0.1.18 refuses to replace a legacy layout edited after reading the user opacity', async () => {
-  const f = await lookRelease('0.1.18');
+test('0.1.21 refuses to replace a legacy layout edited after reading the user opacity', async () => {
+  const f = await lookRelease('0.1.21');
   const path = join(f.h.directories.app, 'layouts/spider-glass.json');
   const journal = await readJournal(f.request.journalRoot);
   const oldInstall = [{ path, expected: null, bytes: Buffer.from('{"cell_background_opacity":0.2}') }];
@@ -93,9 +91,10 @@ test('0.1.18 refuses to replace a legacy layout edited after reading the user op
   const edit = JSON.stringify({ cell_background_opacity: 0.4 });
   await expect(setupHerdr(request, {
     ...parts,
-    finalizeLook: async (request, context, staged) => {
+    installFiles: async (request, context) => {
+      const files = await parts.installFiles(request, context);
       await writeFile(path, edit);
-      return await parts.finalizeLook?.(request, context, staged) ?? staged;
+      return files;
     },
   })).rejects.toMatchObject({ code: 'concurrent-settings-edit' });
   expect(await readFile(path, 'utf8')).toBe(edit);

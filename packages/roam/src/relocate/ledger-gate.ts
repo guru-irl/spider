@@ -12,7 +12,7 @@ import { canonicalScopedJson, portableEnvelope, readScopedStoreIdentity, scopedC
 import { assertHomeHistory } from "@spider/db-core/roam/upgrade-history";
 import { localEntries } from "@spider/db-core/roam/local-state";
 import { readSeedConflict, unresolvedDependencies, verifySeedHistory } from "@spider/db-core/roam/upgrade-readback";
-import { assertBoundUpgrade, assertPlannedStore, readAck, readPlan, readRelease, readRoot, readUpgrade, saveRelease } from "@spider/db-core/roam/upgrade-state";
+import { assertMoveBinding, assertPlannedStore, readAck, readPlan, readRelease, readRoot, readUpgrade, saveRelease } from "@spider/db-core/roam/upgrade-state";
 import type { Completion, Cut, HomeHistory, Pin, RootProof, Sha, StoreAck } from "@spider/db-core/roam/upgrade-contracts";
 import { assertPeerAdmitted, assertReleased, releaseNativeHolder } from "../ledger-upgrade-sync";
 import type { ExchangeSeed, GateStage, VerifyLedger } from "../ledger-upgrade-contracts";
@@ -23,8 +23,8 @@ import type { StoreCut } from "../move-store-cuts";
 import type { MovingHome, RelocateHome, RelocateId, RelocateRequest, SettledHome, V0Refusal } from "./types";
 
 export class LedgerRefusal extends Error {
-  readonly refusal: V0Refusal = { code: "home-unavailable", message: "The Ledger home or store proof is incomplete or changed.",
-    nextStep: "Run spider roam doctor on the hub and restore the verified stores before retrying." };
+  constructor(readonly refusal: V0Refusal = { code: "home-unavailable", message: "The Ledger home or store proof is incomplete or changed.",
+    nextStep: "Run spider roam doctor on the hub and restore the verified stores before retrying." }) { super(); }
 }
 
 export interface LedgerAccess {
@@ -161,7 +161,7 @@ export function assertLedgerArrival(globalDb: Db, local: Db, hub: string, home: 
       requireProof(parent === null || (parent === undefined && stage === "legacy-activation"));
       return;
     }
-    assertBoundUpgrade(globalDb, local, root);
+    assertMoveBinding(globalDb, local, root);
     requireProof(receiver.store.machineId === home.machineId && home.state !== "moving" && "manifest" in store &&
       store.machine === home.machineId && store.stream === receiver.store.stream && store.instance === receiver.instance);
     const proof = readRoot(local, key, root);
@@ -266,7 +266,7 @@ function inspect(db: Db, access: LedgerAccess | undefined, request: RelocateRequ
     const local = access.open(key);
     assertPlannedStore(db, key, local);
     requireProof(same(identity(sender), readScopedStoreIdentity(local)));
-    assertBoundUpgrade(db, local, root);
+    assertMoveBinding(db, local, root);
     const proof = readRoot(local, key, root);
     const value = completion(proof);
     requireProof(value && value.root === root && value.home.key === key);
@@ -315,6 +315,8 @@ function inspect(db: Db, access: LedgerAccess | undefined, request: RelocateRequ
     });
     matches.push({ sender, release, participants, value, cut, frozen, movement, planDigest: plan.digest, current: current ?? null });
   }
+  if (!matches.length) throw new LedgerRefusal({ code: "home-unavailable", message: "This session can't move yet.",
+    nextStep: "Its folder or session wasn't set up for moves before the 22 December upgrade. Nothing is damaged." });
   requireProof(matches.length === 1);
   return matches[0];
 }
@@ -456,7 +458,9 @@ export function createLedgerGate(db: Db, access?: LedgerAccess): VerifyLedger {
         } };
       }
       return { ok: true, value: undefined };
-    } catch { return { ok: false, refusal: new LedgerRefusal().refusal }; }
+    } catch (error) {
+      return { ok: false, refusal: (error instanceof LedgerRefusal ? error : new LedgerRefusal()).refusal };
+    }
   };
 }
 

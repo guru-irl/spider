@@ -984,8 +984,8 @@ async function run(): Promise<unknown> {
   }
   if (action === "verify") {
     const verification = { corePin: inspectSupervisorCorePin(globalRoot, process.env), piSignedIn: false, nativeSqlite: false, extensionLoaded: false, exactSession: false,
-      privateModes: false, bundledIntercom: false, intercomUnique: false, legacyDrained: false, federation: false,
-      intercomEvidence: { settings: "settings-resolution-unavailable", legacy: "intercom-broker-unavailable", federation: "intercom-broker-unavailable", otherExtensions: [] } };
+      privateModes: false, bundledIntercom: false, intercomUnique: false, legacyDrained: false, intercomLink: false,
+      intercomEvidence: { settings: "settings-resolution-unavailable", legacy: "intercom-broker-unavailable", intercomLink: "intercom-broker-unavailable", otherExtensions: [] } };
     const release = resolve(dirname(text("cli")), "..", ".."), pi = text("pi");
     if (!inside(npmPrefix, release) || pi !== join(npmPrefix, "bin", "pi") || !Array.isArray(request.providers) ||
         !Array.isArray(request.files) || request.files.length > 10_000) bad("invalid-request");

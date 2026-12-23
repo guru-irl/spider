@@ -22,7 +22,7 @@ import { leaseSnapshot, readSnapshotPage, submitDraft, type Snapshot } from "../
 import { commitChange } from "../store";
 import type { Add, Owner, Receipt, Transition } from "../types";
 
-const owner: Owner = { project: "worktree:example:main", sessionId: "parent", home: "native" };
+const owner: Owner = { project: "worktree:example:main", sessionId: "parent" };
 const reader = { kind: "parent", owner, indexRevision: 1 } as const;
 const human = { kind: "human", readerId: "viewer", project: owner.project, sessionId: owner.sessionId, indexRevision: 1 } as const;
 const add: Add = { op: "add", operationId: "open", goal: "Release", next: "Check", doneWhen: "Installed" };
@@ -359,7 +359,7 @@ it("never trusts a partial manifest, mismatched review port or another owner's c
   expect(previous(db, other)?.version).toBe(1);
 });
 
-it("binds report cursors to the exact selector, home, index generation and owner revision", () => {
+it("binds report cursors to the selector, activation, index and owner revision", () => {
   const { db } = fixture();
   const work = commitChange(db, owner, add);
   const snapshot = draft(db, "first", "Wide".repeat(700));
@@ -374,5 +374,5 @@ it("binds report cursors to the exact selector, home, index generation and owner
   change(db, work, { op: "record", checkpoint: "Ready" });
   expect(fitReply(readReport(db, reader, 1, cursor)).isError).toBe(true);
   db.exec("UPDATE roam_meta SET importing=1");
-  expect(fitReply(readReport(db, reader, 1)).isError).toBe(true);
+  expect(fitReply(readReport(db, reader, 1)).isError).toBeFalsy();
 });

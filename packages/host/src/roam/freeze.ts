@@ -12,7 +12,7 @@ import type { FreezeAck, IntercomMovePorts, Operation } from "@spider/roam/contr
 import { isMachineId } from "@spider/roam/machine-id";
 import type { FreezeJournal } from "@spider/roam/journal";
 import { freezeAdmissionAndIntake, type AdmissionGate } from "./admission.js";
-import { IntercomFenceError } from "./intercom.js";
+import { IntercomFenceError } from "@spider/roam/intercom-move";
 
 export interface AbortAuthorization { home: Home; cancelledMoveId: string }
 export interface FreezePorts {

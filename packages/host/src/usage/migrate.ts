@@ -1,4 +1,6 @@
-import { openSqliteRaw, type Db } from "@spider/db-core";
+import { existsSync, statSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { openDb, openDbReadOnly, openSqliteRaw, type Db } from "@spider/db-core";
 import { USAGE_SCHEMA, USAGE_SCHEMA_V2, USAGE_SCHEMA_VERSION, USAGE_SCHEMA_LAYOUT, USAGE_LEASE_SCHEMA, USAGE_LEASE_COLUMNS, upgradeReportedCostSchema } from "./schema.js";
 
 import { USAGE_SCHEMA_V3 } from "./schema-v3.js";
@@ -10,6 +12,7 @@ import { USAGE_SCHEMA_V9, USAGE_EXPORT_TRIGGERS_V9 } from "./schema-v9.js";
 import { USAGE_IMPORT_SCHEMA } from "./usage-import-schema.js";
 import { USAGE_PROJECTION_SCHEMA } from "./usage-projection-schema.js";
 import { USAGE_V10_QUERY_INDEXES } from "./schema-v10-query-indexes.js";
+import { USAGE_UPGRADE_MESSAGE } from "./upgrade-instructions.js";
 
 // Never rewrite shipped migration SQL. Append additive versions here.
 export const USAGE_MIGRATIONS: readonly { version: number; sql: string; apply?: typeof upgradeReportedCostSchema }[] = [
@@ -73,12 +76,91 @@ export function assertUsageSchemaVersion(db: Db): void {
   }
 }
 
-export function migrateUsageLedger(db: Db): void {
+export class UsageUpgradeRequiredError extends Error {
+  constructor() { super(USAGE_UPGRADE_MESSAGE); }
+}
+
+/** An old ledger must only be opened by the explicit upgrade step. */
+export function assertUsageCurrent(db: Db): void {
+  assertUsageSchemaVersion(db);
+  if (Number(db.pragma("user_version")) < USAGE_SCHEMA_VERSION) throw new UsageUpgradeRequiredError();
+}
+
+export type UsageUpgradeResult =
+  | { status: "missing" }
+  | { status: "current" }
+  | { status: "upgraded"; from: number; to: number; seconds: number; checked: true }
+  | { status: "failed"; reason: "locked" | "open-check-unavailable" | "unsupported-version" | "invalid-layout" | "check-failed" | "io-error" | "failed" };
+
+/** Upgrade an offline ledger. The caller must stop writers and back it up first. */
+export function upgradeUsage(file: string): UsageUpgradeResult {
+  const started = performance.now();
+  try { statSync(file); }
+  catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT" ? { status: "missing" } : { status: "failed", reason: "io-error" };
+  }
+  // An idle file descriptor need not hold any SQLite lock. Check it before
+  // opening our own connection; the exclusive lock protects the actual work.
+  // The caller must still stop all writers so none can start after this check.
+  const lsof = ["/usr/sbin/lsof", "/usr/bin/lsof"].find(existsSync);
+  if (!lsof) return { status: "failed", reason: "open-check-unavailable" };
+  const paths = [file, ...[`${file}-wal`, `${file}-shm`].filter(existsSync)];
+  const holders = spawnSync(lsof, ["-w", "-n", "-t", "-f", "--", ...paths], { encoding: "utf8", timeout: 15000 });
+  if (holders.error || ![0, 1].includes(holders.status ?? -1) || holders.stderr.trim()) return { status: "failed", reason: "open-check-unavailable" };
+  const pids = holders.stdout.trim();
+  if (pids && !/^\d+(?:\s+\d+)*$/.test(pids)) return { status: "failed", reason: "open-check-unavailable" };
+  if (pids) return { status: "failed", reason: "locked" };
+  let db: Db | undefined;
+  try {
+    const snapshot = openDbReadOnly(file, { busyTimeoutMs: 0 });
+    if (!snapshot) return { status: "missing" };
+    try {
+      const version = Number(snapshot.pragma("user_version"));
+      if (version < 1 || version > USAGE_SCHEMA_VERSION) return { status: "failed", reason: "unsupported-version" };
+    } finally { snapshot.close(); }
+    db = openDb(file, { fileMustExist: true, busyTimeoutMs: 0, checkpointOnClose: false });
+    db.pragma("locking_mode = EXCLUSIVE");
+    const result = db.raw.transaction((): UsageUpgradeResult => {
+      const from = Number(db!.pragma("user_version"));
+      if (from < 1 || from > USAGE_SCHEMA_VERSION) return { status: "failed", reason: "unsupported-version" };
+      assertUsageSchemaVersion(db!);
+      if (from === USAGE_SCHEMA_VERSION) return { status: "current" };
+      const count = (table: string) => Number(db!.prepare(`SELECT count(*) FROM ${table}`).pluck().get());
+      const calls = count("calls"), readings = count("counter_snapshots");
+      applyUsageMigrations(db!, from);
+      assertUsageSchemaVersion(db!);
+      if (Number(db!.pragma("user_version")) !== USAGE_SCHEMA_VERSION || calls !== count("calls") || readings !== count("counter_snapshots")) {
+        throw new Error("usage-upgrade-check-failed");
+      }
+      return { status: "upgraded", from, to: USAGE_SCHEMA_VERSION, seconds: 0, checked: true };
+    }).exclusive();
+    db.close(); db = undefined;
+    return result.status === "upgraded" ? { ...result, seconds: (performance.now() - started) / 1000 } : result;
+  } catch (error) {
+    const code = (error as { code?: unknown } | null)?.code;
+    const message = error instanceof Error ? error.message : "";
+    const reason = typeof code === "string" && /^SQLITE_(BUSY|LOCKED)/.test(code) ? "locked"
+      : message === "usage-upgrade-check-failed" ? "check-failed"
+      : message.startsWith("Unsupported usage schema") ? "invalid-layout"
+      : typeof code === "string" && (/^SQLITE_(IOERR|CANTOPEN|FULL|READONLY)/.test(code) || /^(EACCES|EPERM|ENOSPC)$/.test(code)) ? "io-error"
+      : "failed";
+    return { status: "failed", reason };
+  } finally { try { db?.close(); } catch { /* Do not expose native errors or paths. */ } }
+}
+
+export function migrateUsageLedger(db: Db, initializeOnly = false): void {
   // IMMEDIATE serializes concurrent openers before either reads user_version.
   // No afterCommit effects are used by this isolated store.
   db.raw.transaction(() => {
     assertUsageSchemaVersion(db);
     const version = db.pragma("user_version") as number;
+    if (initializeOnly && version > 0 && version < USAGE_SCHEMA_VERSION) throw new UsageUpgradeRequiredError();
+    applyUsageMigrations(db, version);
+  }).immediate();
+}
+
+/** The caller has validated the schema under its transaction lock. */
+function applyUsageMigrations(db: Db, version: number): void {
     for (const migration of USAGE_MIGRATIONS) {
       if (migration.version <= version) continue;
       db.exec(migration.sql);
@@ -110,5 +192,4 @@ export function migrateUsageLedger(db: Db): void {
       db.exec("DROP TABLE leases");
     }
     db.exec(USAGE_LEASE_SCHEMA);
-  }).immediate();
 }

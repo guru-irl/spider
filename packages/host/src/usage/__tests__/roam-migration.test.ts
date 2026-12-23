@@ -7,7 +7,7 @@ import { openDb, openDbReadOnly, type Db } from "@spider/db-core";
 import Database from "better-sqlite3";
 import { openUsageLedger } from "../ledger.js";
 import { ingestOnce } from "../ingest.js";
-import { assertUsageSchemaVersion, migrateUsageLedger } from "../migrate.js";
+import { assertUsageSchemaVersion, migrateUsageLedger, upgradeUsage } from "../migrate.js";
 import { upgradeReportedCostSchema } from "../schema.js";
 import { USAGE_SCHEMA_V4 } from "../schema-v4.js";
 import { USAGE_SCHEMA_V7 } from "../schema-v7.js";
@@ -154,6 +154,7 @@ it("historical selection undercount matches v6 behavior after sliced reingest", 
   const totals = (db: Db) => db.prepare("SELECT COUNT(*) AS calls,COALESCE(SUM(aic),0) AS aic FROM counted_calls WHERE session_id=?").get("fixture-session") as { calls: number; aic: number };
   const beforeTotals = totals(reference);
   expect(beforeTotals).toEqual({ calls: 1, aic: 10 });
+  expect(upgradeUsage(file)).toMatchObject({ status: "upgraded", from: 6, to: USAGE_SCHEMA_VERSION });
   const ledger = openUsageLedger(file);
   appendFileSync(path, [
     { type: "custom", customType: "unknown", id: "unknown", data: "x".repeat(5000) },

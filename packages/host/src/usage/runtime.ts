@@ -32,7 +32,7 @@ export function supportsUsageWorkers(): boolean {
   return !process.versions.bun && !sea && typeof Worker === "function";
 }
 const failureCode = (error: unknown): string => (error as { code?: string })?.code === "ERR_WORKER_OUT_OF_MEMORY" ? "usage-worker-oom" : "usage-worker-failed";
-const wireErrors = new Set(["usage-worker-failed", "usage-worker-oom", "usage-worker-unavailable", "usage-ledger-unavailable", "usage-ingest-failed", "usage-ingest-lease-lost", "usage-ingest-lease-busy"]);
+const wireErrors = new Set(["usage-worker-failed", "usage-worker-oom", "usage-worker-unavailable", "usage-ledger-unavailable", "usage-upgrade-required", "usage-ingest-failed", "usage-ingest-lease-lost", "usage-ingest-lease-busy"]);
 
 /** Published metadata can be replayed from older or malformed ledger JSON. */
 function validSourceDiagnostics(value: unknown): value is SourceErrorDiagnostics {

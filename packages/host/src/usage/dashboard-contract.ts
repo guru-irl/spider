@@ -24,7 +24,7 @@ export type ApiEnvelope<T> = {
   /** Presentation-only names for model IDs present in this response. */
   modelNames?: Readonly<Record<string, string>>;
 };
-export type ApiErrorCode = "invalid-query" | "ledger-changed" | "ledger-unavailable" | "unsupported-schema" | "busy" | "not-found"
+export type ApiErrorCode = "invalid-query" | "ledger-changed" | "ledger-unavailable" | "upgrade-required" | "unsupported-schema" | "busy" | "not-found"
   | "unauthorized" | "forbidden" | "method-not-allowed" | "response-limit" | "rate-limited" | "internal";
 export type ApiErrorBody = { apiVersion: 1; error: { code: ApiErrorCode; message: string } };
 export type CalibrationResult = {

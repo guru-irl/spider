@@ -62,10 +62,7 @@ it("readonly opener never creates or upgrades", async () => {
   const v1 = openDb(v1File);
   v1.exec(readFileSync(new URL("./fixtures/usage-v1.sql", import.meta.url), "utf8"));
   const before = v1.prepare("SELECT * FROM sqlite_master ORDER BY name").all();
-  const old = api!.openDashboardReader(v1File, options)!;
-  readers.push(old);
-  expect(() => old.revision()).toThrow("ledger-unavailable");
-  expect(() => old.snapshot(() => 42)).toThrow("ledger-unavailable");
+  expect(() => api!.openDashboardReader(v1File, options)).toThrow("upgrade-required");
   expect(v1.pragma("user_version")).toBe(1);
   expect(v1.prepare("SELECT * FROM sqlite_master ORDER BY name").all()).toEqual(before);
   v1.pragma("user_version=99");
@@ -123,18 +120,18 @@ it("route status reads its fields in the snapshot transaction", async () => {
   } finally { spy.mockRestore(); }
 });
 
-it("status refreshes schema version after a writable migration", async () => {
+it("status becomes available after an explicit offline migration", async () => {
   fixture = createDashboardFixture();
   const file = join(fixture.root, "migration.db");
   const v1 = openDb(file);
   try { v1.exec(readFileSync(new URL("./fixtures/usage-v1.sql", import.meta.url), "utf8")); } finally { v1.close(); }
   const { openDashboardReader } = await import("../dashboard-reader.js");
-  const reader = openDashboardReader(file, { instanceId: "fixture", now: () => DASHBOARD_NOW, calibrationMode: () => "auto", serverBuild: "fixture" })!;
+  const options = { instanceId: "fixture", now: () => DASHBOARD_NOW, calibrationMode: () => "auto" as const, serverBuild: "fixture" };
+  expect(() => openDashboardReader(file, options)).toThrow("upgrade-required");
+  const { upgradeUsage } = await import("../migrate.js");
+  expect(upgradeUsage(file)).toMatchObject({ status: "upgraded", from: 1, to: USAGE_SCHEMA_VERSION });
+  const reader = openDashboardReader(file, options)!;
   readers.push(reader);
-  expect(() => reader.snapshot(ctx => ctx.status())).toThrow("ledger-unavailable");
-  const { openUsageLedger } = await import("../ledger.js");
-  const migrated = openUsageLedger(file);
-  migrated.close();
   expect(reader.snapshot(ctx => ctx.status()).schemaVersion).toBe(USAGE_SCHEMA_VERSION);
   expect(reader.snapshot(ctx => ctx.status().schemaVersion)).toBe(USAGE_SCHEMA_VERSION);
 });

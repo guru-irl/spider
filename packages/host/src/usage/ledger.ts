@@ -18,7 +18,7 @@ import { openDb, openDbReadOnly, type Db } from "@spider/db-core";
 import { canonicalModelId, COPILOT_RATE_VERSIONS } from "./rates.js";
 import type { Actor, PriceResult, UsageTokens } from "./types.js";
 import { storedSelection, countedUsageSql, selectionCtes, selectedPredicate } from "./schema.js";
-import { assertUsageSchemaVersion, migrateUsageLedger } from "./migrate.js";
+import { assertUsageCurrent, migrateUsageLedger } from "./migrate.js";
 import { createUsageLeaseStore, type UsageLeaseStore } from "./lease.js";
 
 /**
@@ -329,7 +329,7 @@ export function openUsageLedger(file: string): UsageLedger {
       // A read-only preflight must precede EVERY attempt's journal_mode change.
       const snapshot = openDbReadOnly(file, { busyTimeoutMs: timeout() });
       if (snapshot) {
-        try { assertUsageSchemaVersion(snapshot); } finally { snapshot.close(); }
+        try { assertUsageCurrent(snapshot); } finally { snapshot.close(); }
       }
       const parentExisted = existsSync(dirname(file));
       // The read-only opener has already validated fixture paths before any mkdir.
@@ -344,7 +344,7 @@ export function openUsageLedger(file: string): UsageLedger {
         }
       }
       db.pragma(`busy_timeout = ${timeout()}`);
-      migrateUsageLedger(db);
+      migrateUsageLedger(db, true);
       refreshModelAliases(db);
       // Ordinary batch operations retain their independently short busy timeout.
       db.pragma(`busy_timeout = ${BUSY_TIMEOUT_MS}`);
@@ -372,10 +372,10 @@ export function openUsageLedgerReadOnly(file: string): UsageLedger | undefined {
       const timeout = Math.max(1, Math.min(BUSY_TIMEOUT_MS, Math.floor(deadline - performance.now())));
       db = openDbReadOnly(file, { busyTimeoutMs: timeout });
       if (!db) return undefined;
-      assertUsageSchemaVersion(db);
       // Another initial opener may have created the file but not committed its
       // first schema transaction. Let the bounded writable opener serialize it.
       if (db.pragma("user_version") === 0) { db.close(); return undefined; }
+      assertUsageCurrent(db);
       db.pragma(`busy_timeout = ${BUSY_TIMEOUT_MS}`);
       return createLedger(db);
     } catch (error) {

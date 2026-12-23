@@ -8,7 +8,7 @@ import type { AccountOption, OverviewDataV4 } from "../dashboard-v4-contract.js"
 import { renderPace, disposePace } from "../web/pace.js";
 import { PlainDocument } from "./fixtures/plain-dom.js";
 import { openDashboardReader } from "../dashboard-reader.js";
-import { USAGE_MIGRATIONS } from "../migrate.js";
+import { USAGE_MIGRATIONS, upgradeUsage } from "../migrate.js";
 import { USAGE_LEASE_SCHEMA } from "../schema.js";
 import { terminalHistory } from "../terminal-binding.js";
 import { createDashboardFixture, dashboardBatch, dashboardCall, DASHBOARD_NOW } from "./fixtures/dashboard-ledger.js";
@@ -241,9 +241,9 @@ it("can still select inferred charges without counters and refuses conflicting r
   expect(reader.snapshot(ctx => sourcesFor(ctx).chargeKeys(["one"]).size, a)).toBe(0);
 });
 
-it("treats legacy calls as unattributed without upgrading the file or claiming a counter", () => {
+it("treats upgraded legacy calls as unattributed without claiming a counter", () => {
   const f = createDashboardFixture(false); close.push(f.close);
-  const file = join(f.root, "legacy.db"), db = openDb(file); close.push(() => db.close());
+  const file = join(f.root, "legacy.db"); let db = openDb(file); close.push(() => db.close());
   for (const migration of USAGE_MIGRATIONS.filter(m => m.version <= 7)) { db.exec(migration.sql); migration.apply?.(db.raw); }
   db.exec(USAGE_LEASE_SCHEMA);
   db.pragma("user_version=7");
@@ -252,10 +252,13 @@ it("treats legacy calls as unattributed without upgrading the file or claiming a
   const columns = (db.prepare("PRAGMA table_info(calls)").all() as { name: string }[]).map(column => column.name);
   db.prepare(`INSERT INTO calls VALUES (${columns.map(() => "?").join(",")})`).run(...columns.map(name => row[name]));
   db.exec("INSERT INTO counter_snapshots VALUES (1,'seat-a',1,100,99,NULL,'{}')");
+  db.close();
+  expect(upgradeUsage(file)).toMatchObject({ status: "upgraded", from: 7, to: 10 });
+  db = openDb(file);
   const reader = open(file);
   expect(reader.snapshot(ids, "unknown")).toEqual(["old"]);
   expect(reader.snapshot(ctx => ctx.status().counter.ts, "unknown")).toBeNull();
   expect(reader.snapshot(ctx => ctx.status().counter.ts)).toBe(1);
-  expect(accounts(reader)).toEqual([]);
-  expect(db.pragma("user_version")).toBe(7);
+  expect(accounts(reader).map(account => account.label).sort()).toEqual(["Home", "Office", "Other"]);
+  expect(db.pragma("user_version")).toBe(10);
 });

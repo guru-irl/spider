@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { openDb, openDbReadOnly, type Db } from "@spider/db-core";
 import * as migrations from "../migrate.js";
 import { withV6Metadata, withV7Metadata } from "./fixtures/usage-v6-expectations.js";
-import { assertUsageSchemaVersion, migrateUsageLedger, USAGE_MIGRATIONS } from "../migrate.js";
+import { assertUsageSchemaVersion, migrateUsageLedger, upgradeUsage, USAGE_MIGRATIONS } from "../migrate.js";
 import { USAGE_LEASE_SCHEMA } from "../schema.js";
 import { type CallRow, type ImportBatch, type ImportState, type RunMeta, openUsageLedger, openUsageLedgerReadOnly } from "../ledger.js";
 
@@ -46,8 +46,7 @@ it("v1 upgrades additively and twice is harmless", () => {
   const before = facts(db);
   const ddl = db.prepare("SELECT type,name,sql FROM sqlite_master ORDER BY type,name").all();
   const metadata = db.prepare("SELECT * FROM ledger_metadata ORDER BY key").all();
-  const follower = track(openUsageLedgerReadOnly(file)!);
-  expect(follower.health().schemaVersion).toBe(1);
+  expect(() => openUsageLedgerReadOnly(file)).toThrow(/usage data needs an upgrade/i);
   expect(db.pragma("user_version")).toBe(1);
   expect(revision(db)).toBe(-1);
   migrateUsageLedger(db);
@@ -87,8 +86,11 @@ it("v1 upgrades additively and twice is harmless", () => {
   migrateUsageLedger(db);
   expect(revision(db)).toBe(17);
   file = join(root, "writable-v1.db");
-  const shipped = v1();
+  let shipped = v1();
   const shippedFacts = facts(shipped);
+  handles.splice(handles.indexOf(shipped), 1); shipped.close();
+  expect(upgradeUsage(file)).toMatchObject({ status: "upgraded", from: 1, to: USAGE_SCHEMA_VERSION });
+  shipped = track(openDb(file));
   const writer = track(openUsageLedger(file));
   expect(writer.health().schemaVersion).toBe(USAGE_SCHEMA_VERSION);
   expect(revision(shipped)).toBe(0);

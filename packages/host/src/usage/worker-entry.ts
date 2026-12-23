@@ -15,6 +15,7 @@ import { ingestOnce } from "./ingest.js";
 import { backfillSessionMetadata, METADATA_BACKFILL_BYTES_PER_PASS } from "./session-backfill.js";
 import { backfillResponseMetadata, RESPONSE_METADATA_BYTES_PER_PASS } from "./response-backfill.js";
 import { openUsageLedger, openUsageLedgerReadOnly, type UsageLedger, type ImportBatch } from "./ledger.js";
+import { UsageUpgradeRequiredError } from "./migrate.js";
 import { acquireUsageLease, UsageLeaseError, type Lease } from "./lease.js";
 import { CounterPoller } from "./counter.js";
 import { selectFixtureCounterTransport } from "./fixture-counter-transport.js";
@@ -58,7 +59,7 @@ export async function bootUsageWorker(
   let opened = false, openFailures = 0, retryOpenAt = 0;
   function failedFirstOpen(failure: unknown): void {
     if (opened) return;
-    const permanent = failure instanceof Error && /^Unsupported (?:future )?usage schema /.test(failure.message);
+    const permanent = failure instanceof UsageUpgradeRequiredError || failure instanceof Error && /^Unsupported (?:future )?usage schema /.test(failure.message);
     const delay = permanent ? CYCLE_MS : Math.min(CYCLE_MS, SNAPSHOT_MS * 2 ** Math.min(openFailures++, 5));
     retryOpenAt = monotonicNow() + delay;
   }
@@ -81,7 +82,7 @@ export async function bootUsageWorker(
   let timer: ReturnType<typeof setTimeout> | undefined;
   let heartbeat: ReturnType<typeof setInterval> | undefined;
   let controller = new AbortController();
-  const error = (_failure: unknown, code = "usage-ingest-failed") => post({ type: "error", code });
+  const error = (failure: unknown, code = "usage-ingest-failed") => post({ type: "error", code: failure instanceof UsageUpgradeRequiredError ? "usage-upgrade-required" : code });
   function follow(code: "usage-ingest-lease-lost" | "usage-ingest-lease-busy"): void {
     controller.abort();
     // Contention is not revocation. Keep the token and connection so renewal can
@@ -445,7 +446,7 @@ export async function bootUsageWorker(
     if (message?.type === "stop") { void stop(); return; }
     if (stopped) return;
     if (message?.type === "live-entry") {
-      if (!command.dashboardMode && command.sessionId && typeof message.entryId === "string") {
+      if (ledger && !command.dashboardMode && command.sessionId && typeof message.entryId === "string") {
         witnesses.record(command.sessionId, message.entryId, now());
       }
       return;

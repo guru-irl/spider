@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { openDbReadOnly, type Db } from "@spider/db-core";
-import { assertUsageSchemaVersion } from "./migrate.js";
+import { assertUsageCurrent, UsageUpgradeRequiredError } from "./migrate.js";
 import { counterSnapshotIsFresh } from "./counter-freshness.js";
 import { calibrationFallback, createCalibrationService, type InternalCalibrationService } from "./calibration.js";
 import { resolveAccount, type DashboardSources } from "./account-scope.js";
@@ -54,7 +54,10 @@ export function openDashboardReader(file: string, options: ReaderOptions): Dashb
     const db = opened = openDbReadOnly(file, { busyTimeoutMs: 250 });
     if (!db) return undefined;
     if (db.pragma("user_version") === 0) throw new DashboardQueryError("unsupported-schema");
-    try { assertUsageSchemaVersion(db); } catch (error) { throw sqliteQueryError(error) ?? new DashboardQueryError("unsupported-schema"); }
+    try { assertUsageCurrent(db); } catch (error) {
+      throw error instanceof UsageUpgradeRequiredError ? new DashboardQueryError("upgrade-required")
+        : sqliteQueryError(error) ?? new DashboardQueryError("unsupported-schema");
+    }
     db.pragma("query_only=ON");
     const schemaVersion = db.pragma("user_version") as number;
     let replacement: DashboardReader | undefined;

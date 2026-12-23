@@ -10,6 +10,7 @@ import { equalCredential, hasMintBearer, hasSafeBrowserMetadata, isBrowserMint, 
 
 import { loadDashboardAssets } from "./dashboard-assets.js";
 import { USAGE_HTTP_DRAIN_MS } from "./server-lifecycle.js";
+import { USAGE_UPGRADE_MESSAGE } from "./upgrade-instructions.js";
 
 function consumeAccount(query: URLSearchParams): string | undefined {
   const values = query.getAll("account");
@@ -41,6 +42,7 @@ function responseModels(path: string, data: unknown): string[] {
 const errors = {
   unauthorized: [401, "Unauthorized"], forbidden: [403, "Forbidden"], "invalid-query": [400, "Invalid query"],
   "ledger-changed": [409, "Ledger changed"], "ledger-unavailable": [503, "Ledger unavailable"],
+  "upgrade-required": [503, USAGE_UPGRADE_MESSAGE],
   "unsupported-schema": [503, "Unsupported schema"], busy: [503, "Busy"], internal: [500, "Internal error"],
   "rate-limited": [429, "Rate limited"], "response-limit": [413, "Response limit"],
   "method-not-allowed": [405, "Method not allowed"], "not-found": [404, "Not found"],

@@ -6,7 +6,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { openDb, type Db } from "@spider/db-core";
 import { openUsageLedger, openUsageLedgerReadOnly } from "../ledger.js";
 import { dashboardBatch, dashboardCall } from "./fixtures/dashboard-ledger.js";
-import { assertUsageSchemaVersion, migrateUsageLedger } from "../migrate.js";
+import { assertUsageSchemaVersion, migrateUsageLedger, upgradeUsage } from "../migrate.js";
 import { USAGE_SCHEMA_V4 } from "../schema-v4.js";
 import { upgradeReportedCostSchema } from "../schema.js";
 import { ingestOnce } from "../ingest.js";
@@ -68,13 +68,16 @@ it("rolls back an interrupted v6 migration without invalidating the historical c
   expect(db.pragma("user_version")).toBe(USAGE_SCHEMA_VERSION);
 });
 
-it("a read-only v5 follower neither needs the new columns nor migrates the writer's file", () => {
-  const db = fixture(), before = layout(db);
-  const reader = track(openUsageLedgerReadOnly(join(root, "usage.db"))!);
-  expect(reader.health().schemaVersion).toBe(5);
-  expect(reader.getProgress().calls).toBe(1);
+it("a v5 follower waits for explicit upgrade without changing the writer's file", () => {
+  const db = fixture(), before = layout(db), file = join(root, "usage.db");
+  expect(() => openUsageLedgerReadOnly(file)).toThrow(/usage data needs an upgrade/i);
   expect(layout(db)).toEqual(before);
   expect(db.pragma("user_version")).toBe(5);
+  handles.splice(handles.indexOf(db), 1); db.close();
+  expect(upgradeUsage(file)).toMatchObject({ status: "upgraded", from: 5, to: USAGE_SCHEMA_VERSION });
+  const reader = track(openUsageLedgerReadOnly(file)!);
+  expect(reader.health().schemaVersion).toBe(USAGE_SCHEMA_VERSION);
+  expect(reader.getProgress().calls).toBe(1);
 });
 
 // Removing the metadata-only UPDATE, its null guards or its generation fence breaks this test.
@@ -138,7 +141,8 @@ it("keeps the first tool-call identity when raw ledger batches bypass parser ded
 
 // The upgrade must never invalidate billing cursors or replace old pricing/attribution.
 it("enriches unchanged v5 history in place once, retaining facts when the source is unavailable", async () => {
-  const db = fixture(), path = join(root, "history.jsonl");
+  let db = fixture();
+  const path = join(root, "history.jsonl");
   const at = Date.parse("2026-10-04T12:00:00Z");
   const header = { type: "session", id: "historical-session", timestamp: new Date(at).toISOString() };
   const message = { type: "message", id: "historical", timestamp: new Date(at).toISOString(), message: {
@@ -156,6 +160,9 @@ it("enriches unchanged v5 history in place once, retaining facts when the source
   db.prepare("INSERT INTO source_context(path,header,tail_hash) VALUES (?,?,?)").run(path, JSON.stringify(header), hash);
   const auxPath = `${join(root, "runs.db")}#spider-aux`;
   db.prepare(`INSERT INTO import_state(path,inode,size,mtime_ms,offset,generation,last_ingest_at) VALUES (?, 'aux-inode',0,0,0,0,0)`).run(auxPath);
+  handles.splice(handles.indexOf(db), 1); db.close();
+  expect(upgradeUsage(join(root, "usage.db"))).toMatchObject({ status: "upgraded", from: 5, to: USAGE_SCHEMA_VERSION });
+  db = track(openDb(join(root, "usage.db")));
   const ledger = track(openUsageLedger(join(root, "usage.db")));
   const source = { path, project: null, repo: null, run: null };
   const discovery = { sources: [source], runs: [], errors: [] };

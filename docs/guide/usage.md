@@ -4,6 +4,34 @@ Run `/usage` in an interactive parent pi session to open the local dashboard. It
 
 The dashboard has three pages: Overview, Session, and Calibration & data. It is built for desktop browsers in dark mode. It tries local fonts first, and system fonts work offline. Optional font downloads do not send usage data.
 
+## Upgrade older usage data
+
+Spider does not upgrade an existing usage ledger when pi or the dashboard opens. If usage data needs an upgrade, stop all pi sessions, dashboard servers and Spider services on this machine first. Keep them stopped until the upgrade finishes. An open file or lock makes the command fail. The command needs `lsof`; if it cannot check open files, it refuses to proceed.
+
+Back up the ledger and its SQLite sidecars together before upgrading. Choose a new, private backup directory that does not already exist. For the default data location, run:
+
+```sh
+(
+  set -eu
+  umask 077
+  USAGE_ROOT="${SPIDER_GLOBAL_ROOT:-$HOME/.pi/agent/spider}"
+  BACKUP_DIR="$HOME/usage-backup"
+  mkdir "$BACKUP_DIR"
+  cp -p "$USAGE_ROOT/usage.db" "$BACKUP_DIR/"
+  for suffix in -wal -shm; do
+    if [ -e "$USAGE_ROOT/usage.db$suffix" ]; then cp -p "$USAGE_ROOT/usage.db$suffix" "$BACKUP_DIR/"; fi
+  done
+)
+```
+
+Do not continue if a backup command fails. Then run the installed command:
+
+```sh
+node ~/.local/share/spider/scripts/usage-upgrade.mjs
+```
+
+If Spider is installed elsewhere, use that package's `scripts/usage-upgrade.mjs` path. The command respects `SPIDER_GLOBAL_ROOT`. It reports `missing`, `current`, `upgraded` with a quick layout and row-count check, or `failed` with a safe reason. An interrupted upgrade can be run again. On failure, leave Spider stopped and keep the backup; the deploy tool can restore it. After a successful upgrade, start Spider again. Restoring the old backup after new collection starts would discard the newer usage data.
+
 ## Choose an account
 
 The account picker starts at **All accounts**. Pick an account to filter Overview, Session, and Calibration & data together. A fresh local reading marks an account **(this machine)**; without a fresh reading the marker is absent. Switching accounts resets the page offset, not your sign-in. The terminal footer continues to use the local account.

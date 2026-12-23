@@ -87,6 +87,48 @@ function ownerPasses(p: Port) {
   });
   return () => completed.length ? Promise.resolve(completed.shift()!) : new Promise<Snapshot>(resolve => waiting.push(resolve));
 }
+it("uses the normal minute cadence when usage sharing is off", async () => {
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+  const c = command(), p = port(), finished = ownerPasses(p);
+  let ingests = 0;
+  await bootUsageWorker(p as unknown as MessagePort, c, { now: () => at, monotonicNow: () => Date.now(),
+    discover: async () => ({ sources: [], runs: [], errors: [] }),
+    ingest: async (...args) => { ingests++; return ingestOnce(...args); } });
+  await vi.advanceTimersByTimeAsync(0); await finished();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  await vi.advanceTimersByTimeAsync(59000); expect(ingests).toBe(1);
+  await vi.advanceTimersByTimeAsync(1100); expect(ingests).toBe(2);
+});
+
+it("captures only while sharing is configured and removes the journal on disable", async () => {
+  const c = command(), p = port(), finished = ownerPasses(p);
+  const ledger = openUsageLedger(c.roots.ledgerFile);
+  try { ledger.apply(dashboardBatch([dashboardCall("local")])); } finally { ledger.close(); }
+  let enabled = false;
+  const peers = [{ peer: "remote", source: "a".repeat(32), generation: "b".repeat(32) }];
+  await bootUsageWorker(p as unknown as MessagePort, c, { now: () => at, usagePeers: () => enabled ? peers : [],
+    discover: async () => ({ sources: [], runs: [], errors: [] }) });
+  await finished();
+  const db = openDb(c.roots.ledgerFile);
+  try {
+    const count = (table: string) => db.prepare(`SELECT count(*) FROM ${table}`).pluck().get();
+    const triggers = () => db.prepare("SELECT count(*) FROM sqlite_master WHERE type='trigger' AND name GLOB 'export_*'").pluck().get();
+    expect([count("usage_export_versions"), count("usage_export_queue"), triggers()]).toEqual([0, 0, 0]);
+    db.exec("UPDATE calls SET input=11");
+    expect(count("usage_export_queue")).toBe(0);
+    enabled = true; p.emit("message", { type: "refresh" }); await finished();
+    expect(count("usage_export_versions")).toBeGreaterThan(0);
+    expect(triggers()).toBeGreaterThan(0);
+    expect(db.prepare("SELECT input FROM usage_projected_calls").pluck().all()).toEqual([11]);
+    enabled = false; p.emit("message", { type: "refresh" }); await finished();
+    expect([count("usage_export_versions"), count("usage_export_queue"), triggers()]).toEqual([0, 0, 0]);
+    db.exec("UPDATE calls SET input=12");
+    expect(count("usage_export_queue")).toBe(0);
+    enabled = true; p.emit("message", { type: "refresh" }); await finished();
+    expect(db.prepare("SELECT input FROM usage_projected_calls").pluck().all()).toEqual([12]);
+  } finally { db.close(); }
+});
+
 it("publishes canonical usage only when this collector is configured as a hub", async () => {
   const c = command(), p = port(), finished = ownerPasses(p);
   const ledger = openUsageLedger(c.roots.ledgerFile);

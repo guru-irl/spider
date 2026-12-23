@@ -69,6 +69,31 @@ function replay(changes: UsageChange[]) {
   return result;
 }
 
+it("reopens a ledger with export capture active", () => {
+  const db = fixture();
+  drain(db);
+  const ledger = openUsageLedger(db.raw.name);
+  ledger.close();
+  db.exec("DROP TRIGGER export_call_INSERT");
+  expect(() => openUsageLedger(db.raw.name)).toThrow("Unsupported usage schema 10 durable layout");
+});
+
+it("expires old cursors and rebuilds the current snapshot after sharing is disabled", () => {
+  const db = fixture();
+  drain(db);
+  const before = success(read(db));
+  const off = { at: 100, complete: true, enabled: false };
+  expect(maintainUsageExport(db, 3, () => true, off)).toBe(true);
+  expect(db.prepare("SELECT count(*) FROM usage_export_versions").pluck().get()).toBe(0);
+  db.exec("DELETE FROM calls WHERE ts=20; UPDATE calls SET input=6 WHERE ts=30");
+  drain(db);
+  const after = success(read(db));
+  expect(after.through).toBeGreaterThan(before.through);
+  expect(after.changes.filter(c => c.kind === "call").map(c => c.fact?.ts).sort()).toEqual([10, 30, 40]);
+  expect(read(db, { version: 1, kind: "usage", mode: "delta", source: before.source, generation: before.generation,
+    after: before.through, through: null })).toMatchObject({ ok: false, error: "expired" });
+});
+
 it("omits an invalid call without blocking later calls and restores coverage after repair", () => {
   const db = fixture();
   db.exec(`DELETE FROM incomplete_reports; INSERT INTO ledger_metadata VALUES ('backfill-state','complete');

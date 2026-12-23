@@ -120,11 +120,14 @@ it("defaults off and never creates or upgrades a missing, old or unrelated usage
 
 it("reads only private policy, including local display labels when roaming is unavailable", () => {
   const box = machine(boxId);
-  expect(readUsagePolicy(box.root)).toEqual({ agents: [], aliases: new Map(), export: false });
+  expect(readUsagePolicy(box.root)).toEqual({ agents: [], aliases: new Map(), export: false, capture: false });
   json(box.file, { version: 1, aliases: { "sample.invalid": "Local" } });
   expect(readUsagePolicy(box.root).aliases.get("sample.invalid")).toBe("Local");
   box.policy({ export: true });
-  expect(readUsagePolicy(box.root).export).toBe(true);
+  expect(readUsagePolicy(box.root)).toMatchObject({ export: true, capture: true });
+  json(join(box.roam, "maintenance.json"), { version: 1, run: otherId });
+  expect(readUsagePolicy(box.root)).toMatchObject({ export: false, capture: true });
+  rmSync(join(box.roam, "maintenance.json"));
   chmodSync(box.file, 0o644);
   expect(readUsagePolicy(box.root).export).toBe(false);
   chmodSync(box.file, 0o600);

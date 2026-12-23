@@ -14,6 +14,7 @@ export type { UsagePeer } from "./usage-import.js";
 export interface UsagePolicy {
   readonly agents: readonly UsagePeer[];
   readonly export: boolean;
+  readonly capture: boolean;
   readonly aliases: ReadonlyMap<string, string>;
 }
 
@@ -29,7 +30,7 @@ function agent(v: unknown): v is UsagePeer {
 /** The private file grants no routes. Only currently dispatchable, non-forgotten
  * enrollments may contribute to a dashboard snapshot or receive a request. */
 export function readUsagePolicy(root: string): UsagePolicy {
-  const off: UsagePolicy = { agents: [], export: false, aliases: new Map() };
+  const off: UsagePolicy = { agents: [], export: false, capture: false, aliases: new Map() };
   let local = off;
   try {
     const file = join(root, "usage-policy.json");
@@ -54,8 +55,9 @@ export function readUsagePolicy(root: string): UsagePolicy {
     local = { ...off, aliases };
     if (!value.export && !agents.length) return local;
     const config = readLocalRoamIdentity(root, assertTestConfigPath);
-    if (!config.enabled || config.machineId !== value.machineId || config.hubMachineId !== value.hubMachineId ||
-        readPause(root) !== null || readPauseGeneration(root) === null) return local;
+    if (!config.enabled || config.machineId !== value.machineId || config.hubMachineId !== value.hubMachineId) return local;
+    local = { ...local, capture: config.role === "box" ? value.export === true : agents.length > 0 };
+    if (readPause(root) !== null || readPauseGeneration(root) === null) return local;
     if (config.role === "box") return { ...local, export: value.export === true };
     if (!agents.length) return local;
     const enrolled = new Set(dispatchPeers(config).map(p => p.machineId));

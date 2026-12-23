@@ -71,6 +71,7 @@ export async function bootUsageWorker(
   let responseMetadataProgress = { sourcesCompleted: 0, sourcesUnavailable: 0, sourcesTotal: 0 };
   const historyPage = 256;
   let historyIncomplete = false, repriceIncomplete = false, exportIncomplete = false;
+  let captureEnabled: boolean | undefined;
   const passDelay = () => backfill === "running" || metadataBackfill === "running" || responseMetadataBackfill === "running" || repriceIncomplete || historyIncomplete || exportIncomplete ? SNAPSHOT_MS : CYCLE_MS;
   let progress = { sourcesCompleted: 0, sourcesUnavailable: 0, sourcesTotal: 0 };
   let metadataProgress = { sourcesCompleted: 0, sourcesUnavailable: 0, sourcesTotal: 0 };
@@ -105,7 +106,7 @@ export async function bootUsageWorker(
   // Detach before a fallible close/stop/open, so the next cycle can retry.
   function closeLedger(): void {
     const month = monthReader, previous = ledger;
-    monthReader = undefined; ledger = undefined;
+    monthReader = undefined; ledger = undefined; captureEnabled = undefined;
     let failure: { error: unknown } | undefined;
     try { panelReader.close(); } catch (error) { failure = { error }; }
     try { month?.close(); } catch (error) { failure ??= { error }; }
@@ -365,12 +366,21 @@ export async function bootUsageWorker(
     const complete = backfill === "complete" && !progress.sourcesUnavailable && !discovery.errors.length
       && metadataBackfill === "complete" && !metadataProgress.sourcesUnavailable && response.complete && !response.sourcesUnavailable;
     try {
-      const peers = dependencies.usagePeers?.() ?? readUsagePolicy(dirname(command.roots.ledgerFile)).agents;
-      exportIncomplete = !ledger!.maintainExport(guard, 512, { at: now(), complete }, peers);
+      const configured = dependencies.usagePeers?.();
+      const policy = configured ? undefined : readUsagePolicy(dirname(command.roots.ledgerFile));
+      const peers = configured ?? policy!.agents;
+      const enabled = configured ? configured.length > 0 : policy!.capture;
+      if (enabled || captureEnabled !== false) {
+        const collection = { at: now(), complete, enabled };
+        const caughtUp = ledger!.maintainExport(guard, 512, collection, peers);
+        captureEnabled = enabled || caughtUp ? enabled : undefined;
+        exportIncomplete = !caughtUp;
+      }
     } catch (failure) {
       // An unavailable export must not turn a successful local pass into a
       // failed collection. Retry contention promptly, other failures next cycle.
       const code = (failure as { code?: unknown } | null)?.code;
+      captureEnabled = undefined;
       exportIncomplete = typeof code === "string" && code.startsWith("SQLITE_BUSY");
     }
   }

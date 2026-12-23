@@ -44,7 +44,8 @@ const triggers = USAGE_CAPTURE_V9.flatMap(spec => events.map(event => {
   END;`;
 })).join("\n");
 
-const invalidate = ["import_state", "incomplete_reports", "pending_reports", "coverage_edges", "ledger_metadata"].flatMap(table =>
+const invalidationTables = ["import_state", "incomplete_reports", "pending_reports", "coverage_edges", "ledger_metadata"];
+const invalidate = invalidationTables.flatMap(table =>
   events.map(event => {
     const row = event === "DELETE" ? "OLD" : "NEW";
     const guard = table === "ledger_metadata" ? `WHEN ${row}.key='backfill-state'${event === "DELETE" ? "" : ` AND ${row}.value<>'complete'`}` : "";
@@ -53,13 +54,30 @@ const invalidate = ["import_state", "incomplete_reports", "pending_reports", "co
     END;`;
   })).join("\n");
 
+export const USAGE_EXPORT_TRIGGER_NAMES: readonly string[] = [
+  ...USAGE_CAPTURE_V9.flatMap(spec => events.map(event => `export_${spec.kind}_${event}`)),
+  ...invalidationTables.flatMap(table => events.map(event => `export_health_${table}_${event}`)),
+  "export_incomplete_call", "export_machine",
+];
+export const USAGE_EXPORT_TRIGGERS_V9: string = `
+CREATE TRIGGER export_incomplete_call AFTER UPDATE OF selection_undercount ON calls
+WHEN NEW.selection_undercount=1 AND OLD.selection_undercount=0 BEGIN
+  UPDATE usage_export_health SET complete=0 WHERE complete=1;
+END;
+CREATE TRIGGER export_machine AFTER UPDATE OF machine ON usage_source BEGIN
+  UPDATE usage_export_health SET machine=NEW.machine,complete=0;
+END;
+${triggers}
+${invalidate}
+`;
+
 export const USAGE_SCHEMA_V9: string = `
 CREATE TABLE usage_export_health(id INTEGER PRIMARY KEY CHECK(id=1),machine TEXT,collected_at INTEGER,complete INTEGER NOT NULL);
 INSERT INTO usage_export_health SELECT id,machine,NULL,0 FROM usage_source;
 CREATE TABLE usage_export_state(
   id INTEGER PRIMARY KEY CHECK(id=1), collector TEXT NOT NULL, generation TEXT NOT NULL,
   seed INTEGER NOT NULL DEFAULT 0, cursor INTEGER, upper_id INTEGER, goal INTEGER, through INTEGER, floor INTEGER NOT NULL DEFAULT 0,
-  pruned INTEGER NOT NULL DEFAULT 0
+  pruned INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL DEFAULT 0, enabled INTEGER NOT NULL DEFAULT 0
 );
 INSERT INTO usage_export_state(id,collector,generation) SELECT id,collector,generation FROM usage_source;
 CREATE TABLE usage_export_queue(seq INTEGER PRIMARY KEY,kind TEXT NOT NULL,identity TEXT NOT NULL,data TEXT);
@@ -71,13 +89,4 @@ CREATE TABLE usage_export_versions(
 );
 CREATE INDEX export_snapshot ON usage_export_versions(generation,kind,key,revision);
 CREATE TABLE usage_export_cuts(revision INTEGER PRIMARY KEY);
-CREATE TRIGGER export_incomplete_call AFTER UPDATE OF selection_undercount ON calls
-WHEN NEW.selection_undercount=1 AND OLD.selection_undercount=0 BEGIN
-  UPDATE usage_export_health SET complete=0 WHERE complete=1;
-END;
-CREATE TRIGGER export_machine AFTER UPDATE OF machine ON usage_source BEGIN
-  UPDATE usage_export_health SET machine=NEW.machine,complete=0;
-END;
-${triggers}
-${invalidate}
 `;

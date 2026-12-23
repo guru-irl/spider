@@ -6,7 +6,7 @@ import { USAGE_SCHEMA_V4 } from "./schema-v4.js";
 import { USAGE_SCHEMA_V6 } from "./schema-v6.js";
 import { USAGE_SCHEMA_V7 } from "./schema-v7.js";
 import { USAGE_SCHEMA_V8 } from "./schema-v8.js";
-import { USAGE_SCHEMA_V9 } from "./schema-v9.js";
+import { USAGE_SCHEMA_V9, USAGE_EXPORT_TRIGGERS_V9 } from "./schema-v9.js";
 import { USAGE_IMPORT_SCHEMA } from "./usage-import-schema.js";
 import { USAGE_PROJECTION_SCHEMA } from "./usage-projection-schema.js";
 import { USAGE_V10_QUERY_INDEXES } from "./schema-v10-query-indexes.js";
@@ -31,9 +31,10 @@ const normalizedDdl = (sql: string) => sql
 type SchemaObject = { type: string; name: string; tbl_name: string; sql: string | null };
 const durableSql = "SELECT type,name,tbl_name,sql FROM sqlite_master WHERE tbl_name != 'leases' AND name NOT LIKE 'sqlite_stat%' ORDER BY type,name";
 const normalizedObjects = (rows: SchemaObject[]) => rows.map(row => ({ ...row, sql: row.sql === null ? null : normalizedDdl(row.sql) }));
-const shippedObjects = new Map<number, SchemaObject[]>();
-function expectedObjects(version: number): SchemaObject[] {
-  let objects = shippedObjects.get(version);
+const shippedObjects = new Map<string, SchemaObject[]>();
+function expectedObjects(version: number, capture: boolean): SchemaObject[] {
+  const key = `${version}:${capture}`;
+  let objects = shippedObjects.get(key);
   if (!objects) {
     // Use the same SQLite engine to expand views, triggers and implicit indexes.
     // This connection is strictly in-memory, never a user file or configuration.
@@ -42,8 +43,9 @@ function expectedObjects(version: number): SchemaObject[] {
       for (const migration of USAGE_MIGRATIONS) {
         if (migration.version <= version) { reference.exec(migration.sql); migration.apply?.(reference); }
       }
+      if (capture) reference.exec(USAGE_EXPORT_TRIGGERS_V9);
       objects = normalizedObjects(reference.prepare(durableSql).all() as SchemaObject[]);
-      shippedObjects.set(version, objects);
+      shippedObjects.set(key, objects);
     } finally { reference.close(); }
   }
   return objects;
@@ -64,7 +66,8 @@ export function assertUsageSchemaVersion(db: Db): void {
     // implicit indexes. SQLite-managed statistics are excluded; only leases
     // retain Phase 1's transient repair exception.
     const objects = normalizedObjects(db.prepare(durableSql).all() as SchemaObject[]);
-    if (JSON.stringify(objects) !== JSON.stringify(expectedObjects(version))) {
+    const capture = version >= 9 ? db.prepare("SELECT enabled FROM usage_export_state WHERE id=1").pluck().get() : 0;
+    if ((capture !== 0 && capture !== 1) || JSON.stringify(objects) !== JSON.stringify(expectedObjects(version, capture === 1))) {
       throw new Error(`Unsupported usage schema ${version} durable layout`);
     }
   }

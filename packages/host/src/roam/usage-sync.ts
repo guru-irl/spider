@@ -11,7 +11,7 @@ import { readLocalIdentity } from "@spider/roam/runtime";
 import { isUsageRequest, USAGE_MAX_BYTES, type UsageFailure, type UsagePage } from "@spider/roam/usage-contract";
 import { USAGE_SCHEMA_LAYOUT } from "../usage/schema.js";
 import { readUsagePage } from "../usage/usage-export.js";
-import { applyUsagePage, failUsageRequest, prepareUsageRequest } from "../usage/usage-import.js";
+import { applyUsagePage, failUsageRequest, prepareUsageRequest, usageImportAtLimit } from "../usage/usage-import.js";
 import { readUsagePolicy } from "../usage/usage-policy.js";
 
 // Never create, repair or migrate a ledger from a roaming process.
@@ -118,7 +118,8 @@ export function createUsagePull(root: string): NonNullable<V0RuntimeOverrides["p
         } catch { return false; } // Admission can throw for a revoked peer.
       };
       if (!current()) continue;
-      const pull = withImport(root, config.machineId, agent.source, db => prepareUsageRequest(db, agent));
+      const pull = withImport(root, config.machineId, agent.source, db =>
+        usageImportAtLimit(db, agent) ? undefined : prepareUsageRequest(db, agent));
       if (!pull || !current()) continue;
       const now = performance.now();
       const until = Math.min(deadline, now + PAGE_MS);

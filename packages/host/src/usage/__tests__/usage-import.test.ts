@@ -7,7 +7,7 @@ import { maintainUsageExport } from "../usage-export-writer.js";
 import { maintainUsageProjection } from "../usage-projection.js";
 import { migrateUsageLedger } from "../migrate.js";
 import { applyUsagePage, failUsageRequest, importedUsageFacts, prepareUsageRequest, revokeUsagePeer,
-  usageImportCoverage, usageImportRevision, type UsagePeer } from "../usage-import.js";
+  usageImportAtLimit, usageImportCoverage, usageImportRevision, type UsagePeer } from "../usage-import.js";
 
 const peer: UsagePeer = { peer: "one", source: "1".repeat(32), generation: "a".repeat(32) };
 const other: UsagePeer = { peer: "two", source: "2".repeat(32), generation: "b".repeat(32) };
@@ -37,6 +37,22 @@ function publish(db: Db, page: UsagePage, sender = peer) {
   return pull;
 }
 const sessions = (db: Db) => importedUsageFacts(db, [peer], "session");
+
+it("stops a source at its storage limit without blocking another source", () => {
+  const { db } = fixture();
+  const first = prepareUsageRequest(db, peer);
+  expect(applyUsagePage(db, first, snapshot([session(a, 1), session(b, 2)], 2), yes, 100, 2)).toBe("applied");
+  const next = prepareUsageRequest(db, peer);
+  expect(applyUsagePage(db, next, delta([session(c, 3)], 2, 3), yes, 101, 2)).toBe("resync");
+  expect(usageImportCoverage(db, peer, 0)).toMatchObject({ state: "stale", through: 2, failure: "storage-limit" });
+  expect(usageImportAtLimit(db, peer, 2)).toBe(true);
+  expect(usageImportAtLimit(db, other, 2)).toBe(false);
+  expect(sessions(db).map(row => row.key)).toEqual([a, b]);
+  expect(db.prepare("SELECT count(*) FROM usage_import_version WHERE source=?").pluck().get(peer.source)).toBe(2);
+  const independent = prepareUsageRequest(db, other);
+  expect(applyUsagePage(db, independent, snapshot([session(c, 1)], 1, other), yes, 102, 2)).toBe("applied");
+  expect(importedUsageFacts(db, [other], "session").map(row => row.key)).toEqual([c]);
+});
 
 it("resumes a snapshot only at its committed key and publishes all keys together", () => {
   const ledger = fixture();
@@ -243,6 +259,7 @@ it("preserves another enrollment and its staged image, then releases the retired
   for (let i = 0; i < 8; i++) maintainUsageProjection(db, [replacement], 1);
   expect(revisions(db)).toEqual([]);
   expect(revisions(db, replacement)).toEqual([1]);
+  expect(db.prepare("SELECT records FROM usage_import_storage WHERE source=?").pluck().get(peer.source)).toBe(1);
   expect(db.prepare("SELECT count(*) FROM usage_import_retired").pluck().get()).toBe(0);
   expect(importedUsageFacts(db, [replacement], "session").map(s => s.key)).toEqual([c]);
 });

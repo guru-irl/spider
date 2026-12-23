@@ -1,13 +1,14 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { Db } from "@spider/db-core";
-import { isUsagePage, isUsageRequest, type UsageFacts, type UsageFailure,
+import { isUsagePage, isUsageRequest, USAGE_MAX_CHANGES, type UsageFacts, type UsageFailure,
   type UsageKind, type UsagePage, type UsageRequest } from "@spider/roam/usage-contract";
 
 /** Trusted enrollment, never inferred from the first reply. */
 export type UsagePeer = { peer: string; source: string; generation: string };
 export type UsagePull = { peer: UsagePeer; id: string; request: UsageRequest };
 export type UsageImportResult = "applied" | "duplicate" | "resync" | "revoked";
-type LocalFailure = "timeout" | "offline" | "invalid";
+type LocalFailure = "timeout" | "offline" | "invalid" | "storage-limit";
+export const USAGE_IMPORT_MAX_RECORDS = 2_000_000;
 type Failure = LocalFailure | UsageFailure["error"];
 export type UsageImportCoverage = {
   state: "absent" | "stale" | "complete"; through: number | null;
@@ -98,7 +99,7 @@ function successor(page: Page): UsageRequest {
 
 // Validate the whole page before writing any version. A snapshot may revisit
 // a stored revision, but it cannot give that revision another key or body.
-function stage(db: Db, state: State, page: Page): boolean {
+function stage(db: Db, state: State, page: Page, limit: number): "ok" | "invalid" | "storage-limit" {
   const existing = db.prepare(`SELECT kind,key,fact FROM usage_import_version WHERE source=? AND generation=? AND revision=?`);
   const newer = db.prepare(`SELECT 1 FROM usage_import_version WHERE source=? AND generation=? AND kind=? AND key=?
     AND revision>? AND revision<=? LIMIT 1`);
@@ -106,12 +107,16 @@ function stage(db: Db, state: State, page: Page): boolean {
   // reassigned to another key after collection. Receipts handle retries.
   const known = Math.max(state.known_through, state.through ?? 0);
   const changes = page.changes.map(change => ({ ...change, fact: change.fact === null ? null : JSON.stringify(change.fact) }));
+  let additional = 0;
   for (const { kind, key, revision, fact } of changes) {
     const old = existing.get(page.source, page.generation, revision) as { kind: string; key: string; fact: string | null } | undefined;
-    if (!old && revision <= known) return false;
-    if (old && (old.kind !== kind || old.key !== key || old.fact !== fact)) return false;
-    if (page.mode === "snapshot" && newer.get(page.source, page.generation, kind, key, revision, page.through)) return false;
+    if (!old && revision <= known) return "invalid";
+    if (old && (old.kind !== kind || old.key !== key || old.fact !== fact)) return "invalid";
+    if (page.mode === "snapshot" && newer.get(page.source, page.generation, kind, key, revision, page.through)) return "invalid";
+    if (!old) additional++;
   }
+  const stored = db.prepare("SELECT records FROM usage_import_storage WHERE source=?").pluck().get(page.source) as number | undefined;
+  if ((stored ?? 0) + additional > limit) return "storage-limit";
   const insert = db.prepare(`INSERT INTO usage_import_version(source,generation,revision,kind,key,fact)
     VALUES(?,?,?,?,?,?) ON CONFLICT(source,generation,revision) DO UPDATE SET refs=refs+1`);
   // One incoming reference replaces one slot. Moving latest to previous
@@ -128,7 +133,14 @@ function stage(db: Db, state: State, page: Page): boolean {
     release.run(page.source, page.generation, state.through, state.stage, kind, key);
     head.run(state.stage, kind, key, revision, state.through);
   }
-  return true;
+  return "ok";
+}
+
+/** Stop requesting pages until collection has freed room for a full page. */
+export function usageImportAtLimit(db: Db, peer: UsagePeer, limit: number = USAGE_IMPORT_MAX_RECORDS): boolean {
+  if (lookup(db, peer)?.failure !== "storage-limit") return false;
+  const stored = db.prepare("SELECT records FROM usage_import_storage WHERE source=?").pluck().get(peer.source) as number | undefined;
+  return (stored ?? 0) > Math.max(0, limit - USAGE_MAX_CHANGES);
 }
 
 function advance(db: Db, state: State, page: Page, hash: string, now: number): void {
@@ -149,7 +161,8 @@ function advance(db: Db, state: State, page: Page, hash: string, now: number): v
 
 /** The synchronous fence must recheck both enablement and the exact enrollment.
  * Throwing here also rolls back the receipt, stage and publication together. */
-export function applyUsagePage(db: Db, pull: UsagePull, page: unknown, enabled: () => boolean, now: number = Date.now()): UsageImportResult {
+export function applyUsagePage(db: Db, pull: UsagePull, page: unknown, enabled: () => boolean, now: number = Date.now(),
+  limit: number = USAGE_IMPORT_MAX_RECORDS): UsageImportResult {
   const revoked = Symbol();
   try {
     return db.transaction((): UsageImportResult => {
@@ -166,10 +179,14 @@ export function applyUsagePage(db: Db, pull: UsagePull, page: unknown, enabled: 
       let result: UsageImportResult = "resync";
       if (!isUsagePage(page)) fail(db, state, "invalid");
       else if (!page.ok) fail(db, state, page.error);
-      else if (!matches(state, pull.request, page) || !stage(db, state, page)) fail(db, state, "invalid");
+      else if (!matches(state, pull.request, page)) fail(db, state, "invalid");
       else {
-        advance(db, state, page, digest(JSON.stringify(page)), now);
-        result = "applied";
+        const staged = stage(db, state, page, limit);
+        if (staged !== "ok") fail(db, state, staged);
+        else {
+          advance(db, state, page, digest(JSON.stringify(page)), now);
+          result = "applied";
+        }
       }
       if (!enabled()) throw revoked;
       return result;

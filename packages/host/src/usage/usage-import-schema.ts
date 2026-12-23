@@ -21,6 +21,15 @@ CREATE TABLE usage_import_version (
   PRIMARY KEY (source, generation, revision)
 );
 CREATE INDEX usage_import_history ON usage_import_version(source, generation, kind, key, revision);
+CREATE TABLE usage_import_storage(source TEXT PRIMARY KEY NOT NULL, records INTEGER NOT NULL CHECK(records>0));
+CREATE TRIGGER usage_import_storage_insert AFTER INSERT ON usage_import_version BEGIN
+  INSERT INTO usage_import_storage(source,records) VALUES(NEW.source,1)
+    ON CONFLICT(source) DO UPDATE SET records=records+1;
+END;
+CREATE TRIGGER usage_import_storage_delete AFTER DELETE ON usage_import_version BEGIN
+  DELETE FROM usage_import_storage WHERE source=OLD.source AND records=1;
+  UPDATE usage_import_storage SET records=records-1 WHERE source=OLD.source AND records>1;
+END;
 
 -- Only revisions displaced from every head enter the projection writer's queue.
 CREATE INDEX usage_import_unlinked ON usage_import_version(source,generation,revision) WHERE refs=0;

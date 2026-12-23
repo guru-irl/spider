@@ -98,6 +98,23 @@ it("blocks a return for its own store failure but not another project's failure"
   expect(f.owners.get(fresh.id)?.map(owner => owner.machine)).toEqual([BOX]);
 }, 120_000);
 
+it("names an unavailable project holder without stopping the source", async () => {
+  const f = await convertedFixture();
+  f.addOldWork();
+  const moved = await f.hub.services.relocate({ sessionId: OLD, destinationMachine: BOX });
+  expect(moved, JSON.stringify(moved)).toMatchObject({ ok: true });
+  vi.spyOn(f.hub.sync, "sync").mockResolvedValueOnce([{ code: 1, reason: "Ledger holder unavailable",
+    storeKey: WORK_KEY, operationId: BOX, home: null, epoch: null, repairCommand: null, value: null }]);
+  const stops = f.stops.length;
+  process.env.HOME = join(f.f.root, HUB); process.env.PI_CODING_AGENT_DIR = f.f.root;
+  const result = await f.hub.services.relocate({ sessionId: OLD, destinationMachine: HUB });
+  expect(result, JSON.stringify(result)).toMatchObject({ ok: false, step: "check", refusal: {
+    code: "home-unavailable", message: "Another machine that holds this project is unavailable.",
+    nextStep: expect.stringMatching(/restore|reconnect/i) } });
+  expect(f.stops).toHaveLength(stops);
+  expect(f.owners.get(OLD)?.map(owner => owner.machine)).toEqual([BOX]);
+}, 90_000);
+
 it("keeps the agent running when global or unscoped synchronization fails", async () => {
   const f = await convertedFixture();
   f.addOldWork();

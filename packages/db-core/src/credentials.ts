@@ -353,7 +353,9 @@ function redactPairs(text: string): string {
     matches.lastIndex = span.next;
     if (header && AUTHORIZATION_NAME.test(name)) return headerReplacement(text, name.toLowerCase(), span);
     const value = text.slice(span.start, span.end);
-    if (ORDINARY_VALUE.test(value) || VARIABLE_REFERENCE.test(value) || /\((?:\))?$/.test(value)) return undefined;
+    // A quoted value with a dot or a call is text, not code.
+    const quotedText = span.start > after && /[.(]/.test(value);
+    if (VARIABLE_REFERENCE.test(value) || !quotedText && (ORDINARY_VALUE.test(value) || /\((?:\))?$/.test(value))) return undefined;
     return hideValue(text, span, ASSIGNMENT_MARKER);
   });
 }

@@ -32,6 +32,16 @@ describe("credential checks", () => {
     for (const key of ["npm" + "_" + "A1".repeat(18), "npm" + "_config" + "A1".repeat(15), "npm" + "_config_" + "A1".repeat(15)]) expect(scrubSecrets(`Use ${key} here`).text).not.toContain(key);
   });
 
+  it("hides a quoted value that looks like code, but not the code itself", () => {
+    const dotted = ["SG", "fixture" + "Value", "part" + "Two"].join(".");
+    for (const name of ["pwd", "auth", "api" + "Key", "access" + "Token"]) {
+      for (const text of [`${name}: "${dotted}"`, `{"${name}": "${dotted}"}`, `${name} = '${dotted}'`, `${name}: "fixture()"`]) {
+        expect(scrubSecrets(text).text, text).not.toMatch(/SG|fixture/);
+      }
+      for (const text of [`${name}: config.auth.value`, `${name} = readValue()`, `${name}: "$NAME"`, `${name}: "string"`]) expect(scrubSecrets(text).text).toBe(text);
+    }
+  });
+
   it("hides a value in a variable or map that ends in store", () => {
     const value = "fixture" + "Value123";
     for (const text of [`TOKEN_STORE=${value}`, `token` + `Store = { alice: "${value}" }`, `{"password_store": "${value}"}`]) expect(scrubSecrets(text).text).not.toContain(value);

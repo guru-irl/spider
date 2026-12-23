@@ -184,6 +184,40 @@ it("publishes every live item in a large backlog without model calls", async () 
   expect(f.pending()).toBeUndefined();
 });
 
+it("writes current work after a legacy publication full of closed sections", async () => {
+  const { db, grant, add, flow, model, jobs } = fixture(120_000, 64);
+  db.transaction(() => {
+    let revision = 0;
+    for (let i = 0; i < 270; i++) {
+      const work = commitChange(db, grant.owner, { op: "add", operationId: `legacy-add-${i}`,
+        goal: `Old item ${i}`, doneWhen: "Checks pass", next: "Check" });
+      revision = commitChange(db, grant.owner, { op: "abandon", operationId: `legacy-close-${i}`,
+        id: work.id, expectedRevision: work.revision, reason: "Superseded" }).ownerRevision;
+    }
+    // Older builds stored a section for every closure in the first report.
+    const { project, sessionId } = grant.owner;
+    db.prepare(`INSERT INTO ledger_publications(publication_id,project,session_id,version,group_id,covered_revision,
+      published_at,headline,unresolved,paused_count) VALUES ('legacy',?,?,1,'legacy-group',?,?,'Old overview',0,0)`)
+      .run(project, sessionId, revision, new Date().toISOString());
+    db.exec(`INSERT INTO ledger_report_sections(publication_id,position,section_id,payload)
+      VALUES ('legacy',0,'overview','{"kind":"overview","text":"Old overview"}')`);
+    db.prepare(`INSERT INTO ledger_report_sections(publication_id,position,section_id,payload)
+      SELECT 'legacy',display_number,id,json_object('kind','section','id',id,'state',state,'text',?)
+      FROM ledger_work WHERE project=? AND session_id=?`).run("Old facts. ".repeat(390), project, sessionId);
+    db.prepare("DELETE FROM ledger_pending WHERE project=? AND session_id=?").run(project, sessionId);
+  })();
+  const work = add();
+  const sectionModel = vi.fn(async () => JSON.stringify({ text: "Checked" }));
+  model.resolve = () => ({ section: sectionModel, overview: async () => summary() });
+  expect(flow.request(refresh)).toBe(true);
+  const outcome = await jobs[0];
+  expect(outcome).toMatchObject({ status: "published", publication: { version: 2, coveredRevision: work.ownerRevision } });
+  if (outcome.status !== "published") return;
+  expect(sectionModel).toHaveBeenCalledOnce();
+  expect(db.prepare("SELECT section_id FROM ledger_report_sections WHERE publication_id=? ORDER BY position").pluck()
+    .all(outcome.publication.publicationId)).toEqual(["overview", work.id]);
+});
+
 it("captures one note per draft and bypasses guidance for direct drafts", async () => {
   const f = fixture();
   const work = f.add();
@@ -363,6 +397,7 @@ it("does not let a lost and restored parent grant publish a late answer", async 
 
 it("cancels a stalled provider and refuses its late answer", async () => {
   const { lifetime, started, finish, jobs, pending, notices } = holdModel();
+  const diagnostics = reportDiagnostics();
   const signal = await started;
   const lease = (pending() as { lease_id: string }).lease_id;
   expect(lease).toEqual(expect.any(String));
@@ -372,10 +407,12 @@ it("cancels a stalled provider and refuses its late answer", async () => {
   finish(summary());
   expect(pending()).toMatchObject({ lease_id: lease });
   expect(notices()).toEqual([]);
+  expect(diagnostics()).toEqual([]);
 });
 
 it("lets a new milestone replace a stalled run without holding a write lock", async () => {
   const { db, started, finish, flow, jobs, add, notices } = holdModel();
+  const diagnostics = reportDiagnostics();
   const signal = await started;
   expect(db.raw.inTransaction).toBe(false);
   const work = add();
@@ -386,6 +423,7 @@ it("lets a new milestone replace a stalled run without holding a write lock", as
   await jobs[0];
   expect(db.prepare("SELECT headline FROM ledger_publications").pluck().all()).toEqual([overview.text]);
   expect(notices()).toHaveLength(1);
+  expect(diagnostics()).toEqual([]);
 });
 
 it("keeps a committed version and reconciles its receipt without rerunning the reporter", async () => {

@@ -34,6 +34,7 @@ export interface ReporterRun {
   maxTurns: number;
   writingInstructions?: string;
   warnInstructionsOmitted?: () => void;
+  onError?: (error: unknown) => void;
 }
 
 export type ReporterResult = { status: "incomplete" } | { status: "staged"; snapshot: Snapshot };
@@ -161,7 +162,7 @@ export async function runReporter(run: ReporterRun): Promise<ReporterResult> {
   try {
     signal.throwIfAborted();
     if (db.raw.inTransaction || !Number.isSafeInteger(maxTurns) || maxTurns < 1 ||
-        typeof model?.section !== "function" || typeof model.overview !== "function") return { status: "incomplete" };
+        typeof model?.section !== "function" || typeof model.overview !== "function") throw new Error("Invalid reporter run");
     const guides = instructions(run.skills);
     snapshot = leaseSnapshot(db, owner, request, runId, {
       isCurrentRun: (...args) => !signal.aborted && ports.isCurrentRun(...args),
@@ -174,11 +175,12 @@ export async function runReporter(run: ReporterRun): Promise<ReporterResult> {
     await draftSections(run, snapshot, guides, halt, signal);
     signal.throwIfAborted();
     return { status: "staged", snapshot };
-  } catch {
+  } catch (error) {
     halt.abort();
     if (snapshot) {
       try { cancelSnapshot(snapshot); } catch { /* A retired activation cannot clean up locally. */ }
     }
+    run.onError?.(error);
     return { status: "incomplete" };
   }
 }

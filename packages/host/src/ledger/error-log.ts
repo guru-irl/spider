@@ -11,7 +11,8 @@ const codes = new Set([
   "SQLITE_CONSTRAINT_UNIQUE", "SQLITE_CONSTRAINT_FOREIGNKEY", "SQLITE_CONSTRAINT_NOTNULL",
 ]);
 const sources = ["action.ts", "actions.ts", "status-action.ts", "query.ts", "store.ts", "assignments.ts",
-  "authority.ts", "report-flow.ts", "report-preferences.ts", "snapshot.ts", "publish.ts", "requests.ts"];
+  "authority.ts", "report-flow.ts", "report-preferences.ts", "reporter.ts", "report-input.ts", "report-model.ts",
+  "snapshot.ts", "publish.ts", "requests.ts", "extension.js"];
 
 // Keep only known file names and line numbers. Messages and arbitrary stack
 // paths can contain session text, cursor tokens or corrupt stored JSON.
@@ -19,10 +20,10 @@ function frames(error: unknown): string[] {
   if (!(error instanceof Error) || typeof error.stack !== "string") return [];
   return error.stack.split("\n").slice(1).flatMap(line => {
     for (const source of sources) {
-      const marker = `/${source}:`;
+      const marker = `/${source}`;
       const index = line.lastIndexOf(marker);
       if (index < 0) continue;
-      const position = /^(\d{1,7}):(\d{1,7})(?:\)|$)/.exec(line.slice(index + marker.length));
+      const position = /^(?:\?build=[^:\s)]*)?:(\d{1,7}):(\d{1,7})(?:\)|$)/.exec(line.slice(index + marker.length));
       if (position) return [`${source}:${position[1]}:${position[2]}`];
     }
     return [];
@@ -36,7 +37,7 @@ export function isLedgerAuthorityError(error: unknown): boolean {
 
 /** Return a truthful log hint, or an unavailable message. Never use stderr. */
 export function logLedgerError(area: "ledger" | "status", error: unknown): string {
-  if (isLedgerAuthorityError(error)) return "";
+  if (area === "ledger" && isLedgerAuthorityError(error)) return "";
   const unavailable = "Host diagnostic log unavailable.";
   let fd: number | undefined;
   try {

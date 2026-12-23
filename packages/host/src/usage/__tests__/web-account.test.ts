@@ -478,6 +478,24 @@ it("shows the budget hint on All only when the server says it is applicable", as
   } finally { app.dispose(); }
 });
 
+it("marks the local account and moves the marker when the local reading changes", async () => {
+  const doc = new PlainDocument(); let local = 0;
+  const client: DashboardClient = { get(path) {
+    if (path === "/api/accounts") return Promise.resolve(envelope(accounts.map((account, index) => ({ ...account, local: index === local })))) as never;
+    if (path === "/api/status") return Promise.resolve(envelope(statusFixture())) as never;
+    return Promise.resolve(envelope(overviewFixture())) as never;
+  } };
+  const app = startDashboard({ document: doc.asDocument(), history: false, now: () => now, client });
+  try {
+    await settle(); pick(doc, "Account A (this machine)"); await settle();
+    const select = elements(doc.body, "select")[0]!; const chosen = select.value;
+    local = 1; await app.refresh(); await settle();
+    expect(select.value).toBe(chosen);
+    expect(select.textContent).toContain("Account B (this machine)");
+    expect(select.textContent).not.toContain("Account A (this machine)");
+  } finally { app.dispose(); }
+});
+
 it("keeps unchanged option nodes on refresh, updates aliases, and ignores a late option list", async () => {
   const doc = new PlainDocument(), pending: Pending[] = []; let delayOptions = false;
   let options = accounts.map(item => ({ ...item }));

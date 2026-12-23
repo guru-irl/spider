@@ -6,7 +6,7 @@ The dashboard has three pages: Overview, Session, and Calibration & data. It is 
 
 ## Choose an account
 
-The account picker starts at **All accounts**. Pick an account to filter Overview, Session, and Calibration & data together. Switching accounts resets the page offset, not your sign-in. The terminal footer continues to use the local account.
+The account picker starts at **All accounts**. Pick an account to filter Overview, Session, and Calibration & data together. A fresh local reading marks an account **(this machine)**; without a fresh reading the marker is absent. Switching accounts resets the page offset, not your sign-in. The terminal footer continues to use the local account.
 
 A session can span machines and accounts. Spider counts each response once before filtering by account. For example, if one part of a session costs 14 credits on one account and another part costs 5 on a second account, each view shows only its own calls. Two credits without enough evidence bring All accounts to 21, not 19. Select **Unattributed** to see those two credits.
 

@@ -10,7 +10,7 @@ afterEach(() => { for (const close of closers.splice(0).reverse()) close(); });
 
 it("keeps the previous budget, warning and correction for a single local login with policy", () => {
   const f = createDashboardFixture(false); closers.push(f.close);
-  const now = M + 3 * D + 1000;
+  let now = M + 3 * D + 1000;
   const call = (id: string, ts: number) => dashboardCall(id, { ts, price: {
     status: "priced", aic: 300, components: { input: 300, cacheRead: 0, cacheWrite: 0, output: 0 },
     rateVersion: "synthetic", tier: "base", confidence: "estimated",
@@ -26,7 +26,9 @@ it("keeps the previous budget, warning and correction for a single local login w
   const correction = () => reader.snapshot(ctx => CALIBRATION_V4_ROUTES.find(r => r.path === "/api/calibration")!.handle(ctx, new URLSearchParams()) as CalibrationData);
   expect(overview()).toMatchObject({ total: { credits: 300 }, pace: { used: 1300, budget: 1200, overBudget: true, rateSource: "counter" } });
   expect(correction().correction.factor).toBe(0.5);
-  const account = reader.snapshot(ctx => ctx.accountOptions!()[0]!.id);
+  const option = reader.snapshot(ctx => ctx.accountOptions!()[0]!);
+  expect(option.local).toBe(true);
+  const account = option.id;
   const selected = reader.snapshot(ctx => OVERVIEW_V4_ROUTES[0]!.handle(ctx, new URLSearchParams("range=month")) as OverviewDataV4, account);
   expect(selected.total.calls).toBe(0);
   expect(selected.pace).toMatchObject({ used: 1300, rateSource: "counter", ratePerDay: 150 });
@@ -36,6 +38,12 @@ it("keeps the previous budget, warning and correction for a single local login w
   f.ledger.insertCounter({ ts: now, creditsUsed: 2, accountLogin: "synthetic-b", resetDate: "2026-11-01", raw: {} });
   expect(overview()).toMatchObject({ total: { credits: 600 }, pace: { budget: null } });
   expect(correction().correction.factor).toBeNull();
+  const switched = reader.snapshot(ctx => ({ options: ctx.accountOptions!(), names: ctx.accountBalanceOptions!() }));
+  const b = switched.names.find(row => row.label === "synthetic-b")!.id;
+  expect(switched.options.find(row => row.id === account)!.local).toBeUndefined();
+  expect(switched.options.find(row => row.id === b)!.local).toBe(true);
+  now += 3 * 60 * 60 * 1000;
+  expect(reader.snapshot(ctx => ctx.accountOptions!().some(row => row.local))).toBe(false);
 });
 
 it("signals the budget hint for zero or one login, not a mixed All view", () => {

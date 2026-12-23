@@ -120,7 +120,8 @@ export function openDashboardReader(file: string, options: ReaderOptions): Dashb
             const peers = policy?.agents ?? [];
             const image = peers.length && schemaVersion >= 10 ? usageProjectionState(db, peers, now - 120000, now) : undefined;
             const currentRevision = image ? `${localRevision}:${image.revision}` : localRevision;
-            const resolved = resolveAccount(db, schemaVersion, currentRevision, account, policy?.aliases ?? options.accountAliases, image?.ready);
+            const resolved = resolveAccount(db, schemaVersion, currentRevision, account, policy?.aliases ?? options.accountAliases, image?.ready,
+              () => terminalBinding(db, now).latest?.accountLogin);
             // An empty policy does not turn a single local history into a mixed view.
             // Never take the global fit into a selected account or peer view.
             const single = peers.length === 0 && resolved.scope.kind === "all" && !db.prepare(`SELECT DISTINCT lower(trim(account_login))

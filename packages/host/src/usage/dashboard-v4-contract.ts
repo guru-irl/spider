@@ -9,7 +9,7 @@ export type { DashboardClient } from "./web/client.js";
  * lease owners/tokens or prompt bodies. Correction basis belongs only in Calibration.
  */
 /** Picker labels may carry a configured display name, but never a counter login. */
-export type AccountOption = Readonly<{ id: string; label: string }>;
+export type AccountOption = Readonly<{ id: string; label: string; local?: boolean }>;
 /** The local All overview may show safe stored login names. */
 export type AccountBalances = {
   rows: readonly { label: string; used: number | null; allowance: number | null; readAt: number | null;

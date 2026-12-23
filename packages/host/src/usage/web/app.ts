@@ -21,7 +21,7 @@ export function startDashboard(options: DashboardOptions = {}): DashboardPage {
   let sessionAutoRange = route.page === "session" && (typeof window?.history.state?.usageSessionAutoRange === "boolean" ? window.history.state.usageSessionAutoRange : !route.range);
   let disposed = false, page: DashboardPage | undefined, pageController: AbortController | undefined;
   const lifetime = new AbortController(); let statusController: AbortController | undefined, statusGeneration = 0, statusPending = true;
-  type Account = { id: string; label: string };
+  type Account = { id: string; label: string; local?: boolean };
   let account: string | null = null, accountGeneration = 0, accountOptions: Account[] = [], retainedAccount: Account | undefined;
   const overviewMount: DashboardPageMount = ctx => mountOverview(ctx, account !== null && account !== "unknown");
   const productionMounts = { overview: overviewMount, session: mountSession, calibration: mountCalibration } satisfies Record<DashboardRouteV4["page"], DashboardPageMount>;
@@ -76,7 +76,7 @@ export function startDashboard(options: DashboardOptions = {}): DashboardPage {
     const option = (label: string, value: string) => { const node = element(document, "option", label); node.value = value; return node; };
     const choices = [...accountOptions];
     if (account !== null && account !== "unknown" && !choices.some(item => item.id === account) && retainedAccount?.id === account) choices.push(retainedAccount);
-    accountSelect.replaceChildren(option("All accounts", "all"), option("Unattributed", "unattributed"), ...choices.map(item => option(item.label, `id:${item.id}`)));
+    accountSelect.replaceChildren(option("All accounts", "all"), option("Unattributed", "unattributed"), ...choices.map(item => option(`${item.label}${item.local ? " (this machine)" : ""}`, `id:${item.id}`)));
     accountSelect.value = accountValue();
   }
   async function loadAccounts(): Promise<void> {
@@ -89,10 +89,10 @@ export function startDashboard(options: DashboardOptions = {}): DashboardPage {
       if (!Array.isArray(reply.data)) return;
       const seen = new Set<string>();
       for (const item of reply.data) {
-        if (!item || typeof item.id !== "string" || !item.id.trim() || item.id === "unknown" || typeof item.label !== "string" || seen.has(item.id)) return;
+        if (!item || typeof item.id !== "string" || !item.id.trim() || item.id === "unknown" || typeof item.label !== "string" || (item.local !== undefined && typeof item.local !== "boolean") || seen.has(item.id)) return;
         seen.add(item.id);
       }
-      const unchanged = reply.data.length === accountOptions.length && reply.data.every((item, index) => item.id === accountOptions[index]!.id && item.label === accountOptions[index]!.label);
+      const unchanged = reply.data.length === accountOptions.length && reply.data.every((item, index) => item.id === accountOptions[index]!.id && item.label === accountOptions[index]!.label && item.local === accountOptions[index]!.local);
       accountOptions = [...reply.data];
       retainedAccount = accountOptions.find(item => item.id === account) ?? retainedAccount;
       if (!unchanged) paintAccounts();

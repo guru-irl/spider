@@ -236,7 +236,7 @@ function directory(db: Db, stream: Stream, aliases?: ReadonlyMap<string, string>
 type AccountSnapshot = Required<Pick<DashboardQueryContext, "scope" | "sources" | "revision" | "accountOptions" | "accountBalanceOptions">>;
 
 /** Called after the reader has pinned the SQLite snapshot with a revision read. */
-export function resolveAccount(db: Db, version: number, revision: string, account?: string, aliases?: ReadonlyMap<string, string>, projected = false): AccountSnapshot {
+export function resolveAccount(db: Db, version: number, revision: string, account?: string, aliases?: ReadonlyMap<string, string>, projected = false, localLogin?: () => string | undefined): AccountSnapshot {
   const stream = version >= 8 ? db.prepare("SELECT collector,generation,history_revision FROM usage_source WHERE id=1").get() as Stream | undefined : undefined;
   if (version >= 8 && !stream) throw new DashboardQueryError("ledger-unavailable");
   let entries: ReturnType<typeof directory> | undefined;
@@ -251,6 +251,10 @@ export function resolveAccount(db: Db, version: number, revision: string, accoun
     revision, scope, projected ? null : stream?.history_revision,
   ])).digest("hex");
   return { scope, sources: makeSources(db, version, scope, stream, chosen?.loginSql, projected), revision: scopedRevision,
-    accountOptions: () => Object.freeze(options()?.list() ?? []),
+    accountOptions: () => {
+      const list = options()?.list() ?? [], login = list.length && localLogin ? normalizedLogin(localLogin() ?? null) : undefined;
+      const local = login && stream ? accountId(stream, login) : undefined;
+      return Object.freeze(local ? list.map(option => option.id === local ? Object.freeze({ ...option, local: true }) : option) : list);
+    },
     accountBalanceOptions: () => Object.freeze(options()?.balances() ?? []) };
 }

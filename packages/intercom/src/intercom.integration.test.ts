@@ -1327,6 +1327,12 @@ test("intercom tool prefers exact names over ID prefixes", { concurrency: false 
     const received = await exactNameReceived;
     assert.notEqual(received, null);
     assert.equal(received![1].content.text, "exact name wins");
+    assert.partialDeepStrictEqual(result.details, {
+      delivered: true,
+      messageId: received![1].id,
+      delivery: "socket_delivered",
+      target: { machine: null, name: "orchestrator", id: orchestrator.sessionId },
+    });
     await harness.emitLifecycle("session_shutdown");
   } finally {
     await evilPrefix.disconnect().catch(() => undefined);

@@ -458,17 +458,25 @@ it("does not steer a busy non-interactive recipient for local or remote text", a
 const receiverId = "12345678-9abc-4def-8123-456789abcdef";
 
 it.each(["send", "ask"] as const)("reports the resolved target on a negotiated %s", async action => {
+  let capturedId: string | undefined;
   const f = await fixture([], undefined, undefined, linkOptions({
     prepareLinkTarget: async to => to !== `hub/${receiverId}` ? { kind: "refused", code: "no-match" } : {
       kind: "remote", label: `desk.invalid/${receiverId}`,
       target: { machine: "desk.invalid", machineId: "11111111-1111-4111-8111-111111111111", name: "Observer", id: receiverId },
-      send: async message => ({ kind: "socket_delivered", id: message.id }),
+      send: async message => { capturedId = message.id; return { kind: "socket_delivered", id: message.id }; },
       ask: async message => ({ kind: "replied", id: message.id, replyId: "answer", text: "ready", originLabel: "pretender.invalid" }),
     },
     reply: noOutbound,
   }));
   const result = await f.execute({ action, to: `hub/${receiverId}`, message: "update" });
   expect(result.details.target).toEqual({ machine: "desk.invalid", machineId: "11111111-1111-4111-8111-111111111111", name: "Observer", id: receiverId });
+  if (action === "send") {
+    expect(capturedId).toBeTruthy();
+    expect(result.details).toMatchObject({
+      delivered: true, messageId: capturedId, delivery: "socket_delivered", path: "negotiated link",
+      target: { machine: "desk.invalid", machineId: "11111111-1111-4111-8111-111111111111", name: "Observer", id: receiverId },
+    });
+  }
   expect(result.content[0].text).toContain(`desk.invalid/${receiverId}`);
   expect(result.content[0].text).not.toContain("pretender.invalid");
 });
@@ -481,6 +489,7 @@ it("reports the broker's recipient rather than a stale roster entry", async () =
     acceptance: { accepted: true, durable: true, location: "source" }, target: { machine: null, name: "New name", id: receiverId } });
   const result = await f.execute({ action: "send", to: "Old name", message: "update" });
   expect(result.details.target).toEqual({ machine: null, name: "New name", id: receiverId });
+  expect(result.details).toMatchObject({ messageId: "sent", delivered: true, delivery: "queued" });
 });
 
 it("reports the resolved target on a local reply", async () => {

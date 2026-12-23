@@ -166,17 +166,17 @@ const LIVE_ASSIGNMENTS = [
 
 // Consume a whole value before deciding whether it is a reference. In
 // particular, do not stop at spaces inside placeholders or command references.
-function credentialValue(text: string, start: number): { value: string; end: number } {
+function credentialValue(text: string, start: number, parens: Map<number, number>, limit = text.length): { value: string; end: number; command: boolean } {
   let end = start;
   const first = text[start];
   if (first === '"' || first === "'") {
     end++;
-    while (end < text.length && text[end] !== "\n" && text[end] !== "\r") {
+    while (end < limit && text[end] !== "\n" && text[end] !== "\r") {
       if (text[end] === "\\" && end + 1 < text.length) end += 2;
       else if (text[end++] === first) break;
     }
   } else if (first === "<") {
-    while (end < text.length && text[end] !== ">" && text[end] !== "\n" && text[end] !== "\r") end++;
+    while (end < limit && text[end] !== ">" && text[end] !== "\n" && text[end] !== "\r") end++;
     if (text[end] === ">") end++;
   } else {
     if (text.startsWith("${", start)) {
@@ -190,19 +190,26 @@ function credentialValue(text: string, start: number): { value: string; end: num
     }
     if (text.startsWith("$(", start)) end = start + 1;
     if (text[end] === "(") {
-      let depth = 0;
-      do {
-        if (text[end] === "(") depth++;
-        if (text[end] === ")") depth--;
-        end++;
-      } while (end < text.length && depth > 0 && text[end] !== "\n" && text[end] !== "\r");
+      const close = parens.get(end);
+      if (close !== undefined && close < limit) end = close + 1;
+      else {
+        let depth = 0;
+        do {
+          if (text[end] === "(") depth++;
+          if (text[end] === ")") depth--;
+          end++;
+        } while (end < limit && depth > 0 && text[end] !== "\n" && text[end] !== "\r");
+      }
     }
   }
-  while (end < text.length && !/[\s,;}]/.test(text[end]!)) end++;
-  return { value: text.slice(start, end), end };
+  while (end < limit && !/[\s,;}]/.test(text[end]!)) end++;
+  const close = parens.get(start + 1);
+  const command = text.startsWith("$(", start) && close !== undefined && close < end && /^[`.*]*$/.test(text.slice(close + 1, end));
+  return { value: text.slice(start, end), end, command };
 }
 
-function literalCredentialValue(value: string): boolean {
+function literalCredentialValue(value: string, command = false): boolean {
+  if (command) return false;
   if ((value[0] === '"' || value[0] === "'") && value.at(-1) === value[0]) value = value.slice(1, -1);
   // Notes put references in Markdown code and at the end of sentences.
   value = value.replace(/(?<![`.*])[`.*]+$/, "");
@@ -227,7 +234,7 @@ function maskMemoryReferences(text: string): string {
   let kept = 0;
   for (let i = 0; i < text.length; i++) {
     const before = text[i - 1];
-    if (before && !/[\s=:(,;\["']/.test(before)) continue;
+    if (before && !/[\s=:(,;\["'`]/.test(before)) continue;
     let end = i;
     if (text[i] === "$") {
       end = i + 1;
@@ -255,9 +262,9 @@ function maskMemoryReferences(text: string): string {
       end++;
       // A real key in angle brackets is a key, not a placeholder.
       const inside = text.slice(i + 1, end - 1);
-      if (SECRET_PATTERNS.some(({ pattern, id }) => KNOWN_CREDENTIAL_KINDS.has(id) && pattern.test(inside))) { i = end - 1; continue; }
+      if (scrubSecrets(inside).text !== inside || SECRET_PATTERNS.some(({ pattern, id }) => KNOWN_CREDENTIAL_KINDS.has(id) && pattern.test(inside))) { i = end - 1; continue; }
     } else continue;
-    if (text[end] && !/[\s,;)}\]"']/.test(text[end]!)) { i = end - 1; continue; }
+    if (text[end] && !/[\s,;)}\]"'`]/.test(text[end]!) && !(text[end] === "." && (!text[end + 1] || /[\s)\]"'`]/.test(text[end + 1]!)))) { i = end - 1; continue; }
     parts.push(text.slice(kept, i), " ".repeat(end - i));
     kept = end;
     i = end - 1;
@@ -265,6 +272,11 @@ function maskMemoryReferences(text: string): string {
   if (!parts.length) return text;
   parts.push(text.slice(kept));
   return parts.join("");
+}
+
+function isMemoryCredentialName(name: string, text: string, start: number): boolean {
+  return isCredentialName(name) || (/(?:^|[_.-])pin\d*(?:$|[_.-])/i.test(name) || /[a-z]Pin\d*(?:$|[A-Z])/.test(name))
+    && /^(?:\d{1,5}|(["'])\d{1,5}\1)(?=$|[\s,;)}\]`]|\.(?:$|[\s)\]`]))/.test(text.slice(start));
 }
 
 function credentialLabel(name: string): string {
@@ -285,7 +297,7 @@ export function memoryCredentialsThreat(fields: readonly (string | null | undefi
       // npm settings share the prefix of npm tokens.
       const masked = maskMemoryReferences(field).replace(/\bnpm_config_[a-z_]{1,40}(?![\w-])/g, name => " ".repeat(name.length));
       for (const { pattern, id } of SECRET_PATTERNS) {
-        if ((KNOWN_CREDENTIAL_KINDS.has(id) || id.startsWith("env_")) && pattern.test(masked)) {
+        if (KNOWN_CREDENTIAL_KINDS.has(id) && pattern.test(masked)) {
           return `Blocked: remove the ${id.replaceAll("_", " ")} credential from the memory field and try again.`;
         }
       }
@@ -311,19 +323,45 @@ export function memoryCredentialsThreat(fields: readonly (string | null | undefi
           return `Blocked: remove the ${kind.replaceAll("_", " ")} credential from the memory field and try again.`;
         }
       }
+      // Index parentheses once so nested command references do not rescan their tails.
+      const parens = new Map<number, number>();
+      if (field.includes("$(")) {
+        const stack: number[] = [];
+        for (let i = 0; i < field.length; i++) {
+          if (field[i] === "\n" || field[i] === "\r") stack.length = 0;
+          else if (field[i] === "(") stack.push(i);
+          else if (field[i] === ")" && stack.length) parens.set(stack.pop()!, i);
+        }
+      }
       const assignments = new RegExp(MEMORY_ASSIGNMENT);
+      const assignmentScopes: number[] = [];
       for (let match = assignments.exec(field); match; match = assignments.exec(field)) {
+        while (assignmentScopes.length && match.index >= assignmentScopes.at(-1)!) assignmentScopes.pop();
         const { name, quote, separator } = match.groups!;
-        if (!isCredentialName(name)) continue;
-        const { value, end } = credentialValue(field, assignments.lastIndex);
+        if (!isMemoryCredentialName(name, field, assignments.lastIndex)) continue;
+        const start = assignments.lastIndex;
+        const { value, end, command } = credentialValue(field, start, parens, assignmentScopes.at(-1));
         assignments.lastIndex = end;
         const continuation = /^[\t ]*(?:\|\||&&|[+?])/.test(field.slice(end));
         // Types, switches, counts and prose such as "tests pass: see" are not credentials.
-        if (!continuation && (/^(?:true|false|null|none|string|number|boolean|undefined|\d{1,5})[.,`]?$/i.test(value)
-          || separator === ":" && !quote && /^(?:pass|auth)$/i.test(name) && /^[a-z]+$/.test(value))) continue;
-        if (!literalCredentialValue(value) && !continuation) {
+        if (!continuation && (/^(?:true|false|null|none|string|number|boolean|undefined)[.,`]?$/i.test(value)
+          || /^\d{1,5}[.,`]?$/.test(value)
+            && !/password|passwd|passphrase|pwd|secret|auth|credential|api|access|private|cookie/i.test(name)
+            && !/(?:^|[_.-])pin\d*(?:$|[_.-])/i.test(name) && !/[a-z]Pin\d*(?:$|[A-Z])/.test(name)
+            && (/tokens(?:before|after|saved|per(?:second|minute|hour)|[._-]total)?$/i.test(name)
+              || /(?:^|_)per_pass$/i.test(name) || /PerPass$/.test(name) || /^next_?pass_?at$/i.test(name)
+              || /^pass$/i.test(name) && /\bfor\s*\(\s*(?:let|var|const)\s+$/i.test(field.slice(Math.max(0, match.index - 32), match.index)))
+          || separator === ":" && !quote && /^(?:pass|auth)$/i.test(name) && /^[a-z]+$/.test(value)
+            && (/\btests?[\t ]+$/i.test(field.slice(Math.max(0, match.index - 16), match.index)) || /^[\t ]+[a-z]+\b/.test(field.slice(end))))) continue;
+        if (!literalCredentialValue(value, command) && !continuation) {
           if (separator === ":" && /^[\t ]+[^\s,;}\]]/.test(field.slice(end))) {
             return `Blocked: remove the ${credentialLabel(name)} credential from the memory field and try again.`;
+          }
+          const open = start + (field[start] === '"' || field[start] === "'" ? 2 : 1);
+          const close = parens.get(open);
+          if (field.startsWith("$(", open - 1) && close !== undefined && close < end) {
+            assignmentScopes.push(close);
+            assignments.lastIndex = open + 1;
           }
           continue;
         }
@@ -340,18 +378,27 @@ export function memoryCredentialsThreat(fields: readonly (string | null | undefi
         return `Blocked: remove the ${credentialLabel(name)} credential from the memory field and try again.`;
       }
       for (const rule of LIVE_ASSIGNMENTS) for (const match of field.matchAll(rule)) {
-        const { value } = credentialValue(field, match.index + match[0].length);
+        const { value, command } = credentialValue(field, match.index + match[0].length, parens);
         if (/^(?:string|number|boolean|undefined)[.,`]?$/i.test(value)) continue;
-        if (!value || literalCredentialValue(value)) return `Blocked: remove the ${credentialLabel(match[0])} credential from the memory field and try again.`;
+        if (!value || literalCredentialValue(value, command)) return `Blocked: remove the ${credentialLabel(match[0])} credential from the memory field and try again.`;
       }
       const flags = new RegExp(MEMORY_FLAG);
+      const flagScopes: number[] = [];
       for (let match = flags.exec(field); match; match = flags.exec(field)) {
+        while (flagScopes.length && match.index >= flagScopes.at(-1)!) flagScopes.pop();
         const { name } = match.groups!;
-        if (!isCredentialName(name) || /-store$/i.test(name)) continue;
-        const { value, end } = credentialValue(field, flags.lastIndex);
+        if (!isMemoryCredentialName(name, field, flags.lastIndex) || /-store$/i.test(name)) continue;
+        const start = flags.lastIndex;
+        const { value, end, command } = credentialValue(field, start, parens, flagScopes.at(-1));
         flags.lastIndex = end;
-        if (literalCredentialValue(value) || /^[\t ]*(?:\|\||&&|[+?])/.test(field.slice(end))) {
+        if (literalCredentialValue(value, command) || /^[\t ]*(?:\|\||&&|[+?])/.test(field.slice(end))) {
           return `Blocked: remove the ${credentialLabel(name)} credential from the memory field and try again.`;
+        }
+        const open = start + (field[start] === '"' || field[start] === "'" ? 2 : 1);
+        const close = parens.get(open);
+        if (field.startsWith("$(", open - 1) && close !== undefined && close < end) {
+          flagScopes.push(close);
+          flags.lastIndex = open + 1;
         }
       }
     } catch {

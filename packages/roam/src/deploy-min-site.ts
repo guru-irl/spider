@@ -163,11 +163,25 @@ export async function waitDetached(files: { done: string; busy: string; failed: 
 const iso = (ms: number) => new Date(ms).toISOString();
 const phase = (timing: PeerSyncTiming['queue']) => timing ? `${iso(timing.start)}/${iso(timing.end)}/${Math.round(timing.ms)}ms` : '-';
 
+// A dropped link fails one round, but its transfers stay pending and the next
+// round finishes them. Give a flaky link a few more rounds before rolling back,
+// but do not hold every agent stopped while a box stays unreachable.
+const LINK_RETRIES = 5, LINK_PAUSE_MS = 30_000, LINK_LIMIT_MS = 15 * 60_000;
+const linkFailure = /^Peer command failed \((?:unavailable|unreachable|connection-closed|connection-refused)\)/;
+/** The hub adds the store name to a failure that stopped one planned store. */
+const withoutStore = (reason: string): string => isPeerFailureReason(reason) ? reason : String(reason).replace(/ \([^()]*\)$/, '');
+function linkDropped(result: V0SyncOutcome): boolean {
+  if (result.code === 3) return true;
+  const failed = result.value?.outcomes.filter(row => row.code !== 0) ?? [];
+  return failed.length > 0 && failed.every(row => linkFailure.test(row.reason));
+}
+
 async function syncDeploy(root: string): Promise<void> {
   // Use the staged deploy's client with the already-installed hub. The same
   // request works against older hubs; they just return no peer timestamps.
   const hub = requestV0Services(root, 600_000);
-  for (let round = 1; round <= 3; round++) {
+  const began = performance.now();
+  for (let round = 1, complete = 0, dropped = 0; complete < 3; round++) {
     const prefix = `sync round=${round}`, start = Date.now(), started = performance.now();
     console.log(`${prefix} start=${iso(start)}`);
     let result: V0SyncOutcome | undefined;
@@ -199,16 +213,23 @@ async function syncDeploy(root: string): Promise<void> {
       const causes = [...new Set(outcomes.flatMap(row => row.causeCode ? [row.causeCode] : []))].slice(0, 16);
       // The CLI also accepts arbitrary token-shaped reasons and path-like IDs.
       const operations = [...new Set(outcomes.map(row => {
-        const reason = recoveryRefusalCode(row.reason) ?? fixedSyncReasons.find(reason => reason === row.reason) ??
-          (isPeerFailureReason(row.reason) ? row.reason : `code=${row.code}`);
+        const known = withoutStore(row.reason);
+        const reason = recoveryRefusalCode(known) ?? fixedSyncReasons.find(reason => reason === known) ??
+          (isPeerFailureReason(known) ? known : `code=${row.code}`);
         const id = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/.test(row.operationId) ? ` (${row.operationId})` : '';
         return `${row.operationKind ? `${row.operationKind}: ` : ''}${reason}${row.causeCode ? ` [${row.causeCode}]` : ''}${id}`;
       }))].slice(0, 16);
       console.log(`${prefix} Synchronization needs attention code=${safe.code}${failure ? `. ${failure}` : ''}${causes.length ? `. Causes: ${causes.join(', ')}` : ''}${operations.length ? `. Operations: ${operations.join(', ')}` : ''}`);
     }
+    if (result?.code && linkDropped(result) && dropped < LINK_RETRIES && performance.now() - began < LINK_LIMIT_MS) {
+      console.log(`${prefix} incomplete; retry ${++dropped} of ${LINK_RETRIES}`);
+      await new Promise(done => setTimeout(done, LINK_PAUSE_MS));
+      continue;
+    }
     if (status !== 'ok') throw Error(status === 'failed' ? 'Synchronization needs attention' : 'The roaming hub is unavailable');
     // The first request can join a round that began before the writers stopped,
     // so only a later quiet round proves the stores it attempted had no transfers.
+    complete++;
     if (round > 1 && result?.value?.outcomes.length === 0) break;
   }
 }

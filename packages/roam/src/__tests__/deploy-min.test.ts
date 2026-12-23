@@ -235,6 +235,67 @@ it('logs skipped stores per peer without failing deploy or leaking paths', async
   expect(lines[0]).not.toContain('repo:fixture-19');
 });
 
+// Rounds are quiet, changed, down (code 3), gone (box unreachable, code 1), mixed, failed or a lost hub request.
+type SyncRound = 'quiet' | 'changed' | 'down' | 'gone' | 'mixed' | 'failed' | 'lost';
+function syncRounds(rounds: readonly SyncRound[], roundMs = 0) {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+  const base = { operationId: '', home: null, epoch: null, repairCommand: null };
+  const row = (code: 0 | 1 | 3, reason: string) => ({ ...base, code, reason, operationId: 'batch', value: null });
+  const pending = row(3, 'Peer operation is pending reconciliation'), refused = row(1, 'Peer store is quarantined');
+  const outcomes = { quiet: [], changed: [row(0, 'pushed')], down: [pending], mixed: [pending, row(1, 'Peer command failed (unavailable) (global)')],
+    gone: [row(1, 'Peer command failed (unavailable)'), row(1, 'Peer command failed (unreachable) (global)')], failed: [refused, row(1, 'Peer command failed (unavailable)')] };
+  const seen = { calls: 0 };
+  const request = vi.spyOn(service, 'requestV0Services').mockReturnValue({ sync: async () => {
+    const round = rounds[seen.calls++];
+    if (roundMs) await new Promise(done => setTimeout(done, roundMs));
+    if (round === 'lost') throw Error('socket closed');
+    const rows = outcomes[round], code = rows.some(item => item.code === 3) ? 3 : rows.some(item => item.code === 1) ? 1 : 0;
+    return { ...base, code, reason: code ? 'Synchronization needs attention' : 'Synchronization complete', value: { outcomes: rows } };
+  } } as unknown as ReturnType<typeof service.requestV0Services>);
+  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+  onTestFinished(() => { vi.useRealTimers(); request.mockRestore(); log.mockRestore(); });
+  const dir = process.env.SPIDER_GLOBAL_ROOT!;
+  const site: Site = { root: dir, dir, machine: 'fixture.invalid', alias: 'hub', agentDir: dir, pkg: dir, trial: true, controller: '', run: 'fixture' };
+  const done = runDeploySite(site, 'sync').then(() => undefined, (error: Error) => error.message);
+  return { seen, done, output: () => log.mock.calls.map(args => args.join(' ')).join('\n') };
+}
+
+it.each([
+  // The round after a dropped link began after the agents stopped, so a quiet one is proof.
+  ['a dropped link', ['down', 'quiet'], 2, undefined],
+  ['an unreachable box', ['gone', 'quiet'], 2, undefined],
+  ['a dropped link with other boxes unreachable', ['mixed', 'quiet'], 2, undefined],
+  ['a dropped link before changes', ['down', 'changed', 'quiet'], 3, undefined],
+  ['dropped links after changes', ['changed', 'down', 'gone', 'quiet'], 4, undefined],
+  ['a link that stays down', ['down', 'down', 'gone', 'down', 'down', 'down'], 6, 'Synchronization needs attention'],
+  ['too many drops between changes', ['down', 'changed', 'down', 'down', 'down', 'down', 'down'], 7, 'Synchronization needs attention'],
+  ['a real failure beside an unreachable box', ['failed'], 1, 'Synchronization needs attention'],
+  ['a real failure after a dropped link', ['down', 'failed'], 2, 'Synchronization needs attention'],
+  ['a lost hub request', ['lost'], 1, 'The roaming hub is unavailable'],
+] as const)('handles %s during deploy sync', async (_label, rounds, expected, message) => {
+  const { seen, done } = syncRounds(rounds);
+  await vi.advanceTimersByTimeAsync(10 * 60_000);
+  expect(await done).toBe(message);
+  expect(seen.calls).toBe(expected);
+});
+
+it('waits half a minute before it retries a dropped link and names the cause', async () => {
+  const { seen, done, output } = syncRounds(['mixed', 'quiet']);
+  await vi.advanceTimersByTimeAsync(29_900);
+  expect(seen.calls).toBe(1);
+  await vi.advanceTimersByTimeAsync(200);
+  expect(await done).toBeUndefined();
+  expect(seen.calls).toBe(2);
+  expect(output()).toContain('Peer command failed (unavailable) (batch)');
+});
+
+it('stops retrying a dropped link a quarter of an hour after the sync began', async () => {
+  const { seen, done } = syncRounds(['down', 'down', 'down', 'down', 'down', 'down'], 5 * 60_000);
+  await vi.advanceTimersByTimeAsync(60 * 60_000);
+  expect(await done).toBe('Synchronization needs attention');
+  expect(seen.calls).toBe(3);
+});
+
 it('logs safe sync operation details without exposing untrusted fields', async () => {
   const row = { code: 1 as const, reason: 'agent-operation-failed', operationId: 'op-a', operationKind: 'stores',
     causeCode: 'ENOENT', home: null, epoch: null, repairCommand: null, value: null };

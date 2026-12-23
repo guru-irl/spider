@@ -306,15 +306,17 @@ export function registerUsage(pi: ExtensionAPI, bundleUrl: string | URL, admitte
       return status.configured && status.source === "stored" && ctx.modelRegistry.isUsingOAuth(ctx.model);
     } catch { return false; }
   }
-  pi.on("turn_start", (event, ctx) => {
-    storedTurn = runtime && storedCopilot(ctx) ? event.turnIndex : undefined;
-  });
-  pi.on("turn_end", (event, ctx) => {
-    const started = storedTurn; storedTurn = undefined;
-    if (started === undefined || started !== event.turnIndex || event.message?.role !== "assistant"
-      || event.message.provider !== "github-copilot" || typeof event.messageEntryId !== "string" || !storedCopilot(ctx)) return;
-    runtime?.liveEntry(ctx.sessionManager?.getSessionId?.() ?? "", event.messageEntryId);
-  });
+  if (process.env.PI_SUBAGENT_CHILD !== "1") {
+    pi.on("turn_start", (event, ctx) => {
+      storedTurn = runtime && storedCopilot(ctx) ? event.turnIndex : undefined;
+    });
+    pi.on("turn_end", (event, ctx) => {
+      const started = storedTurn; storedTurn = undefined;
+      if (started === undefined || started !== event.turnIndex || event.message?.role !== "assistant"
+        || event.message.provider !== "github-copilot" || typeof event.messageEntryId !== "string" || !storedCopilot(ctx)) return;
+      runtime?.liveEntry(ctx.sessionManager?.getSessionId?.() ?? "", event.messageEntryId);
+    });
+  }
   pi.on("session_shutdown", async () => { current = undefined; resumeNeeded = false; await stop(); });
   const pause = (): Promise<void> => {
     if (pausing) return pausing;

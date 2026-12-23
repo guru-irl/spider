@@ -1,3 +1,5 @@
+import { isThinkingLevel } from "@spider/db-core";
+
 // Only structured billing evidence crosses this boundary. Keys, links, clock
 // domains and machine comparisons use domain-separated SHA-256 hex digests.
 export const USAGE_MAX_CHANGES = 500;
@@ -83,7 +85,7 @@ const reading: Fields<Reading> = { sampledAt: time, login: account, creditsUsed:
 const witness: Fields<Witness> = { observedAt: time, observedMono: quantity, clockEpoch: link };
 const provider = nullable(one("github-copilot", "openai", "anthropic", "google", "azure-openai", "amazon-bedrock", "openai-codex"));
 const model = nullable(matches(/^(?:gpt|claude|gemini|grok|mai|kimi|o[134])(?:[.-][a-z0-9]{1,16}){1,6}$/));
-const thinking = nullable(one("off", "none", "minimal", "low", "medium", "high", "xhigh", "max"));
+const thinking = nullable(v => v === "none" || isThinkingLevel(v));
 const fields: { [K in UsageKind]: Fields<UsageFacts[K]> } = {
   source: { machine: link, collectedAt: time, completeCoverage: bool },
   call: {

@@ -3,7 +3,7 @@ import { sessionIdFromCtx } from "@spider/subagents";
 import { recordIntent, recordResult, correlateResult, isExempt, REMOTE_ACTIVITY_WARNING } from "./tracking";
 import { guardForegroundSleep } from "./sleep-guard";
 import { processToolContent, sanitizeIntentPayload, scrubToolData } from "./safety";
-import { autoIndexOutput } from "./autoindex";
+import { ContentStore } from "@spider/context";
 import { registerEditWriteOverrides, registerReadOverride, type FileRenderTracking, type OverrideDeps } from "./overrides";
 import { hasRemoteFileTarget, isFileTool } from "../herdr/file-tools.js";
 import { packExecMessage } from "../exec-session-storage";
@@ -17,7 +17,6 @@ export interface RoutingConfig {
 
 export interface RoutingDeps extends OverrideDeps {
   config: RoutingConfig;
-  indexLargeOutput?: (text: string, source: string) => void;
 }
 
 export const DEFAULT_ROUTING_CONFIG: RoutingConfig = {
@@ -101,11 +100,16 @@ export function registerRouting(pi: ExtensionAPI, deps: RoutingDeps): void {
       if (safe.changed || details.changed || structured.changed) return { content: [{ type: "text", text: safe.content }], details: details.value, structuredContent: structured.value };
       return;
     }
-    // Auto-index the SCRUBBED content (never the raw output) so secrets never enter
-    // the recall corpus (content/content_fts/embeddings).
+    // Storage checks are independent of display-scrubbing settings.
     if (config && safe.content && safe.content.length >= config.autoIndexThreshold) {
-      const threshold = config.autoIndexThreshold;
-      account(() => autoIndexOutput(deps.db, safe.content, `tool:${tool}`, { threshold, indexLargeOutput: deps.indexLargeOutput }));
+      account(() => {
+        try {
+          const db = deps.db;
+          if (!db) return false;
+          db.withRetry(() => new ContentStore(db).indexContent({ content: text, source: `tool:${tool}` }));
+          return true;
+        } catch { return false; } // Auto-indexing is best effort.
+      });
     }
     if (config?.tracking) {
       account(() => {

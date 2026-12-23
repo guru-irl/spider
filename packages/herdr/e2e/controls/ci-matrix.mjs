@@ -14,7 +14,8 @@ export function storyMatrix(input) {
   if (new Set(stories).size !== stories.length) throw new Error('Story IDs must be unique');
   parseOptions(['--tier', 'headless', '--story', stories.join(',')], {});
   const legacyStories = config.legacyIntercom?.stories;
-  if (!Array.isArray(legacyStories) || legacyStories.some(story => typeof story !== 'string')) {
+  const deployedStories = config.deployedIntercom?.stories;
+  if (![legacyStories, deployedStories].every(list => Array.isArray(list) && list.every(story => typeof story === 'string'))) {
     throw new Error('Invalid compatibility story list');
   }
   const rows = stories.map(story => {
@@ -37,6 +38,7 @@ export function storyMatrix(input) {
   const jobs = [...groups.map(group => group.ids), ...isolated];
   return { include: jobs.map(ids => ({
     stories: ids.join(','), timeout: storyJobBudget(ids).minutes, legacy: ids.some(id => legacyStories.includes(id)),
+    ...(ids.some(id => deployedStories.includes(id)) ? { deployed: true } : {}),
   })) };
 }
 

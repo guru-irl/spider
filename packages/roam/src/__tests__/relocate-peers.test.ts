@@ -245,9 +245,9 @@ it.each([[0, false], [3, false], [3, true]] as const)("logs round boundaries wit
   if (code === 0) await expect(running).resolves.toBeUndefined();
   else await expect(running).rejects.toThrow("Synchronization needs attention");
   const lines = log.mock.calls.map(args => args.join(" "));
-  expect(lines).toHaveLength(code === 0 ? 2 : 3);
+  expect(lines).toHaveLength(code === 0 ? 4 : 3);
   expect(lines[0]).toMatch(/sync round=1 start=/);
-  if (code === 0) expect(lines.at(-1)).toMatch(/round=1 end=.*status=ok peerTiming=unavailable/);
+  if (code === 0) expect(lines.at(-1)).toMatch(/round=2 end=.*status=ok peerTiming=unavailable/);
   else {
     expect(lines[1]).toMatch(/round=1 end=.*status=failed peerTiming=unavailable/);
     expect(lines[2]).toBe("sync round=1 Synchronization needs attention code=3" + (operations

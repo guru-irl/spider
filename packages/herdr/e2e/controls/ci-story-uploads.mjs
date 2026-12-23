@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { complete } from '../../../../scripts/herdr-e2e.mjs';
 import { isRunDirectory, outcomesRoot, parseStoryList, reportRoot, storyRunRoots } from './ci-story-group.mjs';
 
-const successOnly = new Set(['R19', 'R22', 'H-relay-poll']);
+const successOnly = new Set(['R22']);
 const ciRoot = '.spider/scratch/herdr-ci';
 const notCancelled = '${{ !cancelled() }}';
 const upload = (kind, id, path, ifMissing, retention) => ({

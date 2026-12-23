@@ -6,11 +6,11 @@
 
 import { createHash, randomBytes } from "node:crypto";
 import {
-  closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync,
+  closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readSync, realpathSync, renameSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import type { Stats } from "node:fs";
 import { join, resolve } from "node:path";
-import { paths, type ProjectInfo } from "@spider/db-core";
+import { MAX_SCRUB_BYTES, paths, scrubSecrets, type ProjectInfo } from "@spider/db-core";
 import { privateBatchDirectory } from "@spider/db-core/roam/codec";
 
 export function composeFetchCacheKey(source: string | undefined, url: string): string {
@@ -109,7 +109,23 @@ function readCache(path: string, ttl: number, force: boolean): string | undefine
     if (!info.isFile() || (process.platform !== "win32" && uid !== undefined && info.uid !== uid)) {
       throw new Error(`Unsafe fetch cache file: ${path}`);
     }
-    if (!force && Date.now() - info.mtimeMs < ttl) return readFileSync(fd, "utf-8");
+    if (!force && Date.now() - info.mtimeMs < ttl) {
+      if (info.size > MAX_SCRUB_BYTES) throw new RangeError("Cached content exceeds 4 MiB");
+      let buffer = Buffer.allocUnsafe(Math.min(info.size + 1, MAX_SCRUB_BYTES + 1));
+      let size = 0;
+      while (true) {
+        const n = readSync(fd, buffer, size, buffer.length - size, null);
+        if (!n) break;
+        size += n;
+        if (size > MAX_SCRUB_BYTES) throw new RangeError("Cached content exceeds 4 MiB");
+        if (size === buffer.length) {
+          const grown = Buffer.allocUnsafe(MAX_SCRUB_BYTES + 1);
+          buffer.copy(grown);
+          buffer = grown;
+        }
+      }
+      return buffer.toString("utf8", 0, size);
+    }
     return undefined;
   } finally { closeSync(fd); }
 }
@@ -152,6 +168,9 @@ export async function fetchAndConvert(
   source?: string,
   opts?: { cwd?: string; project?: ProjectInfo; ttl?: number; force?: boolean },
 ): Promise<FetchResult> {
+  for (const identity of [url, source]) {
+    if (identity !== undefined && scrubSecrets(identity).flagged.length) throw new Error("Unsafe fetch identity");
+  }
   const project = resolve(opts?.project?.stateRoot ?? paths.projectRoot(opts?.cwd ?? process.cwd()));
   const projectKey = createHash("sha256").update(project).digest("hex");
   const { root, cacheDir } = prepareCacheDirectories(paths.globalRoot, projectKey);
@@ -160,11 +179,19 @@ export async function fetchAndConvert(
   const ttl = opts?.ttl ?? DEFAULT_TTL_MS;
   const eff = source ?? url;
   const cached = readCache(cachePath, ttl, opts?.force ?? false);
-  if (cached !== undefined) return { markdown: cached, source: eff, cached: true };
+  if (cached !== undefined) {
+    const markdown = scrubSecrets(cached).text;
+    if (markdown !== cached) {
+      prepareCacheDirectories(root, projectKey);
+      writeCache(cachePath, cacheDir, markdown);
+    }
+    return { markdown, source: eff, cached: true };
+  }
 
   const res = await fetch(url);
   const ct = res.headers.get("content-type") ?? "";
   const body = await res.text();
+  if (Buffer.byteLength(body, "utf8") > MAX_SCRUB_BYTES) throw new RangeError("Fetched content exceeds 4 MiB");
 
   let markdown: string;
   if (/html/i.test(ct) || /^\s*</.test(body)) {
@@ -176,6 +203,7 @@ export async function fetchAndConvert(
     markdown = body;
   }
 
+  markdown = scrubSecrets(markdown).text;
   prepareCacheDirectories(root, projectKey);
   writeCache(cachePath, cacheDir, markdown);
   return { markdown, source: eff, cached: false };

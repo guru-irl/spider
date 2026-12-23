@@ -10,6 +10,7 @@ import { requestLinkBroker } from '@spider/intercom/broker/roam-link-client';
 import { currentBoxLinkGeneration, currentHubLinkGeneration, submitBoxLinkOperation } from '@spider/roam/relocate/intercom-relay-route';
 import { relocate } from '@spider/roam/relocate/relocate';
 import { createV0Runtime } from '@spider/roam/relocate/runtime';
+import { requestV0Services } from '@spider/roam/relocate/service';
 import type { RelocatePorts, SessionId } from '@spider/roam/relocate/types';
 import { deliveryEvents, linkFixture, linkSend, pin, receiptsById, runLinkTool, socketPeer, transcript, waitForMessage, waitForReceipt,
   type DeliveryEvent, type LinkEndpoint, type LinkFixture } from '../fixtures/roam-intercom-link.js';
@@ -208,6 +209,30 @@ async function mixed(suite: Suite, old: 'hub' | 'box'): Promise<void> {
     expect(exactHome(hub.root, boxLocal.id)).toBeUndefined();
     expect((await suite.cores!.records()).filter(({ argv }) => argv.includes('resident-fence') && argv.includes(box.alias)).length).toBeGreaterThan(0);
     await suite.evidence('old-source-first-home-refusal.json', move);
+  }
+}
+
+async function deployedExchange(suite: Suite, old: 'hub' | 'box'): Promise<void> {
+  const fixture = await linkFixture(suite, { [old]: 'deployed' });
+  expect(fixture.builds.hub.digests['dist/roam/cli-main.mjs']).not.toBe(fixture.builds.box.digests['dist/roam/cli-main.mjs']);
+  const { hub, box } = await fixture.homed();
+  await fixture.startHub();
+  expect(await fixture.configuredBoxRoutesToHub()).toEqual([]);
+  await fixture.negotiate(await pin(box), await pin(hub));
+  for (const [source, target] of [[hub, box], [box, hub]] as const) {
+    const roster = await runLinkTool(suite, source.pi, `upgrade-list-${source.name}`, { action: 'list', to: target.alias });
+    expect(roster.details.error).not.toBe(true);
+    expect(roster.content[0].text).toContain(target.name);
+    await send(suite, source, target, `before-sync-${source.name}`);
+    await askAndReply(suite, source, target, `before-sync-${source.name}`);
+  }
+  const sync = await requestV0Services(fixture.hub.root, 120_000).sync({ machineId: fixture.box.machineId });
+  await suite.evidence('mixed-build-sync.json', sync);
+  expect(sync).toMatchObject({ code: 0, reason: 'Synchronization complete' });
+  expect(sync.value?.outcomes.length).toBeGreaterThan(0);
+  for (const [source, target] of [[hub, box], [box, hub]] as const) {
+    await send(suite, source, target, `after-sync-${source.name}`);
+    await askAndReply(suite, source, target, `after-sync-${source.name}`);
   }
 }
 
@@ -425,4 +450,6 @@ export const scenarios: readonly ScenarioDefinition[] = [
   { id: storyId('R24-origin'), title: 'the hub refuses a sender that is not the polled box', tiers: ['headless'], run: mismatchedOrigin },
   { id: storyId('R24-route'), title: 'route loss retires picked-up work without replay', tiers: ['headless'], run: routeLoss },
   { id: storyId('R24-latency'), title: 'records healthy box-to-hub link delivery times', tiers: ['headless'], run: healthyDelivery },
+  { id: storyId('R24-upgrade-hub'), title: 'deployed hub and current box exchange messages across sync', tiers: ['headless'], run: suite => deployedExchange(suite, 'hub') },
+  { id: storyId('R24-upgrade-box'), title: 'current hub and deployed box exchange messages across sync', tiers: ['headless'], run: suite => deployedExchange(suite, 'box') },
 ];

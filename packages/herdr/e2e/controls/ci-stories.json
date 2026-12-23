@@ -3,19 +3,24 @@
   "url": "https://releases.herdr.dev/core/0.1.16/herdr-core-linux-x86_64.tar.gz",
   "sha256": "58d6861176dc6fe905b58880d5bff07a9959be613a98e5d66b4583b04b6cfa45",
   "binarySha256": "8c4c0930974e2b31978cbbb14b892cd29d5ace917f4c04ce6dfdd5573e1fe193",
-  "stories": ["R18", "R18-return", "R10", "R11", "R19", "R24"],
+  "stories": ["R18", "R18-return", "R10", "R11", "R24-route", "R24"],
   "isolated": ["R24-latency"],
-  "measuredSeconds": { "R18": 122, "R18-return": 67, "R10": 12, "R11": 90, "R19": 83, "R24": 18 },
+  "measuredSeconds": { "R18": 122, "R18-return": 67, "R10": 12, "R11": 90, "R24": 18 },
   "timeouts": {
-    "R04": 3, "R11": 3, "R14": 2, "R18": 3, "R18-return": 3, "R19": 3,
+    "R04": 3, "R11": 3, "R14": 2, "R18": 3, "R18-return": 3,
     "R24": 3, "R24-homed": 3, "R24-policy": 3, "R24-old-box": 3, "R24-old-hub": 3,
-    "R24-fence": 3, "R24-origin": 3, "R24-route": 3, "R24-latency": 5
+    "R24-fence": 3, "R24-origin": 3, "R24-route": 3, "R24-latency": 5,
+    "R24-upgrade-hub": 5, "R24-upgrade-box": 5
   },
   "fleetV14": {
     "revision": "2bf41f91bdd99b2626f97c312308ff2e0ac6a6e5"
   },
   "legacyIntercom": {
     "revision": "a5d68483b1953210f5d91ebeb51e9dd273511b2d",
-    "stories": ["R19", "R22", "H-relay-poll", "R24-old-box", "R24-old-hub"]
+    "stories": ["R24-old-box", "R24-old-hub"]
+  },
+  "deployedIntercom": {
+    "revision": "aa6cb8f0da5e77ac94d7330fa4bc8d7928ae7597",
+    "stories": ["R24-upgrade-hub", "R24-upgrade-box"]
   }
 }

@@ -266,10 +266,10 @@ describe('cross-machine pane story registration', () => {
 });
 
 describe('runner boundary and report', () => {
-  it.each(['R02', 'R06', 'R07', 'R08', 'R12', 'R13'].flatMap(id => [id, `R18,${id}`, `${id},R18`]))('rejects retired selection %s', input => {
+  it.each(['R02', 'R06', 'R07', 'R08', 'R12', 'R13', 'R19', 'R26-hold'].flatMap(id => [id, `R18,${id}`, `${id},R18`]))('rejects retired selection %s', input => {
     expect(() => parseOptions(['--tier', 'headless', '--story', input], {})).toThrow(/unknown story/);
   });
-  it.each(['R02', 'R06', 'R07', 'R08', 'R12', 'R13'])('excludes retired %s from discovery, profiles, tasks, and reports', async id => {
+  it.each(['R02', 'R06', 'R07', 'R08', 'R12', 'R13', 'R19', 'R26-hold'])('excludes retired %s from discovery, profiles, tasks, and reports', async id => {
     // @ts-ignore Vite provides import.meta.glob during test transformation.
     const definitions = await discoverScenarios(import.meta.glob('./*.test.ts'));
     expect(definitions.map((definition: { id: string }) => definition.id)).not.toContain(id);
@@ -277,19 +277,14 @@ describe('runner boundary and report', () => {
     expect(parseOptions(['--task', 'roam'], {}).ids).not.toContain(id);
     expect(buildMatrix('headless', [], []).map((row: { id: string }) => row.id)).not.toContain(id);
   });
-  it('keeps the relay story out of the headless and roam defaults', () => {
-    expect(profileIds.headless).not.toContain('R19');
-    expect(parseOptions(['--task', 'roam'], {}).ids).not.toContain('R19');
-  });
-  it('discovers and selects the relay story explicitly with one worker', async () => {
-    const options = parseOptions(['--tier', 'headless', '--story', 'R19'], {});
-    expect(options.ids).toEqual(['R19']);
-    expect(storyWorkers(options)).toBe(1);
+  it('discovers the deployed-version stories in both orientations', async () => {
     // @ts-ignore Vite provides import.meta.glob during test transformation.
-    const definitions = await discoverScenarios(import.meta.glob('./roam-relays.test.ts'));
-    const selected = selectScenarios(definitions, options);
-    expect(selected).toHaveLength(1);
-    expect(selected[0]).toMatchObject({ id: 'R19', tiers: ['headless'] });
+    const definitions = await discoverScenarios(import.meta.glob('./roam-intercom-link.test.ts'));
+    for (const id of ['R24-upgrade-hub', 'R24-upgrade-box']) {
+      const options = parseOptions(['--tier', 'headless', '--story', id], {});
+      expect(storyWorkers(options)).toBe(1);
+      expect(selectScenarios(definitions, options).map((definition: { id: string }) => definition.id)).toEqual([id]);
+    }
   });
   it('discovers and selects R22 explicitly as one serial headless story', async () => {
     const options = parseOptions(['--tier', 'headless', '--story', 'R22'], {});
@@ -326,8 +321,7 @@ describe('runner boundary and report', () => {
       binarySha256: '8c4c0930974e2b31978cbbb14b892cd29d5ace917f4c04ce6dfdd5573e1fe193',
     });
     // R04 is an explicit restart check.
-    // R19 is selectable in headless but excluded from the broad profile.
-    expect(config.stories).toEqual(['R18', 'R18-return', 'R10', 'R11', 'R19', 'R24']);
+    expect(config.stories).toEqual(['R18', 'R18-return', 'R10', 'R11', 'R24-route', 'R24']);
     expect(new Set(config.stories).size).toBe(config.stories.length);
     // @ts-ignore Vite provides import.meta.glob during test transformation.
     const definitions = await discoverScenarios(import.meta.glob('./*.test.ts'));
@@ -530,8 +524,8 @@ describe('runner boundary and report', () => {
       { id: 'S55', tier: 'ci', result: 'failed', evidence: 'S55.json', reason: 'cleanup failed' },
     ]);
     const linkStories = ['R24', 'R24-homed', 'R24-policy', 'R24-old-box', 'R24-old-hub',
-      'R24-fence', 'R24-origin', 'R24-route', 'R24-latency'];
-    expect(matrix).toHaveLength(67 + linkStories.length);
+      'R24-fence', 'R24-origin', 'R24-route', 'R24-latency', 'R24-upgrade-hub', 'R24-upgrade-box'];
+    expect(matrix).toHaveLength(66 + linkStories.length);
     for (const id of linkStories) {
       expect(matrix.find((row: { id: string }) => row.id === id)).toMatchObject({ result: 'not exercised' });
     }

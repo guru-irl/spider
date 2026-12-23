@@ -1,5 +1,5 @@
-import type { Db } from "@spider/db-core";
-import { stageWrite, approvePending, enqueueEmbed, type MemoryCategory } from "@spider/memory";
+import { scrubSecrets, type Db } from "@spider/db-core";
+import { stageWrite, approvePending, type MemoryCategory } from "@spider/memory";
 import { readTranscript, selectSessionFiles } from "./transcript";
 import { defaultDigest, type SessionDigest } from "./digest";
 import { ContentStore } from "./content-store";
@@ -56,6 +56,7 @@ export async function importSessions(
   const summary: ImportSummary = { imported: 0, skipped: 0, staged: 0, committed: 0, perSession: [] };
 
   for (const fp of files) {
+    if (scrubSecrets(fp).flagged.length) throw new Error("Unsafe import identity");
     const dup = ctx.db.prepare("SELECT id FROM sessions WHERE imported_from = ?").get(fp) as
       | { id: string }
       | undefined;
@@ -71,7 +72,12 @@ export async function importSessions(
     }
 
     const t = readTranscript(fp);
+    if (scrubSecrets(t.sessionId).flagged.length) throw new Error("Unsafe import identity");
+    t.messages = t.messages.map(m => ({ role: scrubSecrets(m.role).text, text: scrubSecrets(m.text).text }));
+    const joined = scrubSecrets(t.messages.map(m => `${m.role}: ${m.text}`).join("\n")).text;
     const d = await digest(t, { auxModel: ctx.auxModel });
+    const sessionSummary = d.summary === undefined ? undefined : scrubSecrets(d.summary).text;
+    const sessionName = d.suggestedName === undefined ? undefined : scrubSecrets(d.suggestedName).text;
     // Older digest implementations may still return retired task candidates.
     const candidates = d.candidates.filter((c) => c.kind === "memory" || c.kind === "skill");
 
@@ -92,20 +98,15 @@ export async function importSessions(
       }
     }
 
-    const joined = t.messages.map((m) => `${m.role}: ${m.text}`).join("\n");
     const res = new ContentStore(ctx.db).indexContent({ content: joined, source: "session:" + t.sessionId });
-    for (const id of res.ids) {
-      const row = ctx.db.prepare("SELECT chunk FROM content WHERE id=?").get(id) as { chunk: string } | undefined;
-      if (row) enqueueEmbed(ctx.db, "content", String(id), row.chunk);
-    }
 
     const sid = "import:" + t.sessionId;
     ctx.db
       .prepare("INSERT OR IGNORE INTO sessions (id, imported_from, summary, started_at) VALUES (?,?,?,?)")
-      .run(sid, fp, d.summary ?? null, Date.now());
+      .run(sid, fp, sessionSummary ?? null, Date.now());
     ctx.db
       .prepare("INSERT INTO sessions_fts (id, name, summary, content) VALUES (?,?,?,?)")
-      .run(sid, d.suggestedName ?? null, d.summary ?? "", joined.slice(0, 2000));
+      .run(sid, sessionName ?? null, sessionSummary ?? "", joined.slice(0, 2000));
 
     summary.imported++;
     summary.perSession.push({

@@ -37,7 +37,7 @@ jobs:
   prepare:
     name: Prepare headless stories
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     outputs:
       matrix: ${{ steps.selection.outputs.matrix }}
       hc: ${{ steps.bundle.outputs.hc }}
@@ -61,6 +61,13 @@ jobs:
           set -euo pipefail
           matrix=$(node packages/herdr/e2e/controls/ci-matrix.mjs "$REQUESTED_STORIES")
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          deployed=$(node -e '
+            const { deployedIntercom } = require("./packages/herdr/e2e/controls/ci-stories.json");
+            if (JSON.parse(process.argv[1]).include.some(({ deployed }) => deployed)) {
+              if (!/^[a-f0-9]{40}$/.test(deployedIntercom.revision)) throw new Error("Invalid deployed revision");
+              process.stdout.write(deployedIntercom.revision);
+            }' "$matrix")
+          echo "deployed=$deployed" >> "$GITHUB_OUTPUT"
           legacy=$(node -e '
             const { legacyIntercom } = require("./packages/herdr/e2e/controls/ci-stories.json");
             if (JSON.parse(process.argv[1]).include.some(({ legacy }) => legacy)) {
@@ -105,6 +112,22 @@ jobs:
         run: |
           TMPDIR="$GITHUB_WORKSPACE/.spider/scratch/tmp" bash scripts/ci/build-legacy-intercom.sh \
             "$GITHUB_WORKSPACE/.spider/scratch/pre-link-source" "$RUNNER_TEMP/compat-intercom"
+
+      - name: Check out the deployed revision
+        if: steps.selection.outputs.deployed != ''
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ steps.selection.outputs.deployed }}
+          path: .spider/scratch/deployed-source
+          persist-credentials: false
+
+      - name: Build the deployed package and its dependencies
+        if: steps.selection.outputs.deployed != ''
+        env:
+          DEPLOYED_REVISION: ${{ steps.selection.outputs.deployed }}
+        run: |
+          TMPDIR="$GITHUB_WORKSPACE/.spider/scratch/tmp" bash scripts/ci/build-legacy-intercom.sh \
+            "$GITHUB_WORKSPACE/.spider/scratch/deployed-source" "$RUNNER_TEMP/compat-deployed" "$DEPLOYED_REVISION"
 
       - name: Install the pinned Linux core
         run: |
@@ -164,6 +187,30 @@ jobs:
             --exclude='compat-intercom/node_modules/onnxruntime-node/bin/*/linux/arm64' \
             -C "$RUNNER_TEMP" compat-intercom
           (cd "$RUNNER_TEMP" && sha256sum compat-intercom.tar.gz > compat-intercom.sha256)
+
+      - name: Bundle deployed build
+        if: steps.selection.outputs.deployed != ''
+        run: |
+          set -euo pipefail
+          tar -czf "$RUNNER_TEMP/compat-deployed.tar.gz" \
+            --exclude='compat-deployed/package/node_modules' \
+            --exclude='compat-deployed/node_modules/onnxruntime-node/bin/*/darwin' \
+            --exclude='compat-deployed/node_modules/onnxruntime-node/bin/*/win32' \
+            --exclude='compat-deployed/node_modules/onnxruntime-node/bin/*/linux/arm64' \
+            -C "$RUNNER_TEMP" compat-deployed
+          (cd "$RUNNER_TEMP" && sha256sum compat-deployed.tar.gz > compat-deployed.sha256)
+
+      - name: Upload deployed build
+        if: steps.selection.outputs.deployed != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: herdr-compat-deployed
+          path: |
+            ${{ runner.temp }}/compat-deployed.tar.gz
+            ${{ runner.temp }}/compat-deployed.sha256
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
 
       - name: Upload shared build
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -249,6 +296,23 @@ jobs:
           mkdir -p "$GITHUB_WORKSPACE/.spider/scratch"
           tar -xzf "$RUNNER_TEMP/compat-intercom.tar.gz" -C "$GITHUB_WORKSPACE/.spider/scratch"
           package="$GITHUB_WORKSPACE/.spider/scratch/compat-intercom"
+          ln -s "$package/node_modules" "$package/package/node_modules"
+
+      - name: Download deployed build
+        if: matrix.deployed
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: herdr-compat-deployed
+          path: ${{ runner.temp }}
+
+      - name: Restore deployed build
+        if: matrix.deployed
+        run: |
+          set -euo pipefail
+          (cd "$RUNNER_TEMP" && sha256sum --check compat-deployed.sha256)
+          mkdir -p "$GITHUB_WORKSPACE/.spider/scratch"
+          tar -xzf "$RUNNER_TEMP/compat-deployed.tar.gz" -C "$GITHUB_WORKSPACE/.spider/scratch"
+          package="$GITHUB_WORKSPACE/.spider/scratch/compat-deployed"
           ln -s "$package/node_modules" "$package/package/node_modules"
 
       # hc otherwise selects /run/user/<uid> instead of each fixture's state home.

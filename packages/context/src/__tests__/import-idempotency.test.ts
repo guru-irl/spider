@@ -29,6 +29,44 @@ function mkctx() {
 }
 
 describe("importSessions idempotency", () => {
+  it("checks complete messages before digest, summaries before storage, and the preview before cutting", async () => {
+    const ctx = mkctx();
+    const dir = paths.scratch("project", process.cwd());
+    mkdirSync(dir, { recursive: true });
+    f = join(dir, `imp-secret-${randomUUID()}.jsonl`);
+    const secret = "ghp_" + "z".repeat(20);
+    writeFileSync(f, JSON.stringify({ role: "user", content: `front ${"x".repeat(2100)} ${secret}` }));
+    let received = "";
+    await importSessions(ctx, { session: f }, async t => {
+      received = JSON.stringify(t.messages);
+      return { candidates: [], summary: `summary ${secret}`, suggestedName: `name ${secret}` };
+    });
+    expect(received).not.toContain(secret);
+    const rows = {
+      content: ctx.db.prepare("SELECT * FROM content").all(),
+      fts: ctx.db.prepare("SELECT * FROM content_fts").all(),
+      queue: ctx.db.prepare("SELECT * FROM embed_queue").all(),
+      sessions: ctx.db.prepare("SELECT * FROM sessions").all(),
+      sessionFts: ctx.db.prepare("SELECT * FROM sessions_fts").all(),
+    };
+    expect(JSON.stringify(rows)).not.toContain(secret);
+    expect(JSON.stringify(rows)).toContain("[REDACTED:");
+    expect(rows.queue.length).toBe(rows.content.length);
+  });
+
+  it("rejects a transcript too large to inspect before digest or persistence", async () => {
+    const ctx = mkctx();
+    const dir = paths.scratch("project", process.cwd());
+    mkdirSync(dir, { recursive: true });
+    f = join(dir, `imp-large-${randomUUID()}.jsonl`);
+    writeFileSync(f, JSON.stringify({ role: "user", content: "x".repeat(4 * 1024 * 1024 + 1) }));
+    let called = false;
+    await expect(importSessions(ctx, { session: f }, async () => { called = true; return { candidates: [] }; })).rejects.toThrow();
+    expect(called).toBe(false);
+    expect((ctx.db.prepare("SELECT COUNT(*) AS n FROM sessions").get() as any).n).toBe(0);
+    expect((ctx.db.prepare("SELECT COUNT(*) AS n FROM content").get() as any).n).toBe(0);
+  });
+
   it("stages candidates on first import and skips on re-import (no dupes)", async () => {
     const ctx = mkctx();
     const dir = paths.scratch("project", process.cwd());

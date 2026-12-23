@@ -3,7 +3,7 @@
 set -euo pipefail
 
 checkout=$(git rev-parse --show-toplevel)
-revision=$(node -e 'process.stdout.write(require(process.argv[1]).legacyIntercom.revision)' "$checkout/packages/herdr/e2e/controls/ci-stories.json")
+revision=${3:-$(node -e 'process.stdout.write(require(process.argv[1]).legacyIntercom.revision)' "$checkout/packages/herdr/e2e/controls/ci-stories.json")}
 [[ "$revision" =~ ^[a-f0-9]{40}$ ]] || { echo 'Invalid compatibility revision' >&2; exit 1; }
 source=${1:-"$checkout/.spider/scratch/pre-link-source"}
 target=${2:-"$checkout/.spider/scratch/compat-intercom"}

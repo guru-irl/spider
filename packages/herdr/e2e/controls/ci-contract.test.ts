@@ -131,7 +131,7 @@ describe('headless story matrix', () => {
     const previous = 'a5d68483b1953210f5d91ebeb51e9dd273511b2d';
     const root = mkdtempSync(join(process.cwd(), '.spider/scratch/pre-link-contract-'));
     onTestFinished(() => rmSync(root, { recursive: true, force: true }));
-    for (const [stories, revision] of [['R24,R24-latency', ''], ['R24-old-hub,R24-old-box,R22,H-relay-poll,R19', previous], ['', previous]]) {
+    for (const [stories, revision] of [['R24,R24-latency', ''], ['R22', ''], ['R24-old-hub,R24-old-box', previous], ['', '']]) {
       const output = join(root, 'selection');
       writeFileSync(output, '');
       const result = spawnSync('bash', ['-e', '-o', 'pipefail', '-c', selection.run!], {
@@ -144,6 +144,25 @@ describe('headless story matrix', () => {
     expect(checkout.with).toMatchObject({ ref: '${{ steps.selection.outputs.legacy }}', 'persist-credentials': false });
     expect(checkout.if).toBe("steps.selection.outputs.legacy != ''");
     expect(step(prepare, 'Build the pre-link package and its dependencies').if).toBe(checkout.if);
+  });
+
+  it('prepares the live deployment build for either upgrade story', () => {
+    const prepare = workflow('herdr-stories').jobs.prepare!;
+    const selection = step(prepare, 'Select stories');
+    const root = mkdtempSync(join(process.cwd(), '.spider/scratch/deployed-contract-'));
+    onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+    for (const [stories, revision] of [['R24-upgrade-hub,R24-upgrade-box', 'aa6cb8f0da5e77ac94d7330fa4bc8d7928ae7597'], ['R24', '']]) {
+      const output = join(root, 'selection');
+      writeFileSync(output, '');
+      const result = spawnSync('bash', ['-e', '-o', 'pipefail', '-c', selection.run!], {
+        env: { ...process.env, REQUESTED_STORIES: stories, GITHUB_OUTPUT: output }, encoding: 'utf8',
+      });
+      expect(result.status, result.stderr).toBe(0);
+      expect(readFileSync(output, 'utf8').trimEnd().split('\n')).toContain(`deployed=${revision}`);
+    }
+    const checkout = step(prepare, 'Check out the deployed revision');
+    expect(checkout.with).toMatchObject({ ref: '${{ steps.selection.outputs.deployed }}', 'persist-credentials': false });
+    expect(step(prepare, 'Build the deployed package and its dependencies').if).toBe(checkout.if);
   });
 
   it('builds a reusable compatibility package without overwriting an existing one', () => {

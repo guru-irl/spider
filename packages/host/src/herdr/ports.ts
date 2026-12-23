@@ -1675,7 +1675,7 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
       const file = await canonicalSessionFile(selection.file);
       const resume = !selection.cutover && env.HC_TERMINAL_ID && env.HC_TERMINAL_SOCKET ? { registry: createTerminalRegistry(root), terminal: await client(request).caller(env) } : undefined;
       await withProcessLock(root, `resume-launch:${file}`, () => launchSession({ sessionFile: file, sessionId: selection.sessionId as SessionId, cwd: selection.cwd, environment: { agentDirectory: request.config.agentDirectory, extensionArguments: [] } }, { leases: inventory.leases, processInventory: inventory, processIdentity: identity, env: launchEnv, resume, leasePolicy: selection.cutover ? { mode: 'cutover' } : { mode: 'switch', sessionId: selection.sessionId as SessionId },
-        spawnPi: async spawnRequest => withDeploySpawn(globalRoot, selection.sessionId, generation, async () => {
+        spawnPi: async spawnRequest => withDeploySpawn(globalRoot, generation, async () => {
           const childEnv = { ...spawnRequest.env };
           delete childEnv.SPIDER_DEPLOY_LAUNCH_FILE;
           const child = spawn(spawnRequest.argv[0], spawnRequest.argv.slice(1), { cwd: spawnRequest.cwd, env: childEnv, stdio: 'inherit' });

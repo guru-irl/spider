@@ -41,6 +41,45 @@ afterEach(() => {
 });
 
 describe("fetch cache", () => {
+  it("redacts downloaded pages and old cache hits before returning or caching them", async () => {
+    const cwd = repo();
+    const url = "https://example.test/secret-page.txt";
+    const secret = "ghp_" + "x".repeat(20);
+    vi.stubGlobal("fetch", vi.fn(async () => response(`<p>hello ${secret}</p>`)));
+    const first = await fetchAndConvert(url, undefined, { cwd });
+    const cache = join(onlyCacheDirectory(), entryName(url));
+    expect(first.markdown).not.toContain(secret);
+    expect(readFileSync(cache, "utf8")).not.toContain(secret);
+    writeFileSync(cache, `old ${secret}`);
+    const hit = await fetchAndConvert(url, undefined, { cwd });
+    expect(hit.cached).toBe(true);
+    expect(hit.markdown).not.toContain(secret);
+    expect(readFileSync(cache, "utf8")).not.toContain(secret);
+  });
+
+  it("rejects oversized downloads and cache entries without writing a prefix", async () => {
+    const cwd = repo();
+    const url = "https://example.test/large.txt";
+    vi.stubGlobal("fetch", vi.fn(async () => response("x".repeat(4 * 1024 * 1024 + 1))));
+    await expect(fetchAndConvert(url, undefined, { cwd })).rejects.toThrow(/4 MiB/);
+    const cache = join(onlyCacheDirectory(), entryName(url));
+    expect(existsSync(cache)).toBe(false);
+    writeFileSync(cache, "y".repeat(4 * 1024 * 1024 + 1));
+    await expect(fetchAndConvert(url, undefined, { cwd })).rejects.toThrow(/4 MiB/);
+    expect(statSync(cache).size).toBe(4 * 1024 * 1024 + 1);
+  });
+
+  it("rejects unsafe URLs and labels before fetching or creating a cache", async () => {
+    const cwd = repo();
+    const secret = "ghp_" + "v".repeat(20);
+    const fetchPage = vi.fn(async () => response("safe"));
+    vi.stubGlobal("fetch", fetchPage);
+    await expect(fetchAndConvert(`https://example.test/${secret}`, undefined, { cwd })).rejects.toThrow();
+    await expect(fetchAndConvert("https://example.test/safe", secret, { cwd })).rejects.toThrow();
+    expect(fetchPage).not.toHaveBeenCalled();
+    expect(existsSync(cacheRoot)).toBe(false);
+  });
+
   it("leaves a repository cache symlink and its target untouched", async () => {
     const cwd = repo();
     const url = "https://example.test/guide.txt";

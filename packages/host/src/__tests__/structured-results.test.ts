@@ -181,7 +181,12 @@ it("scrubs secrets beyond a truncated text preview in all returned data", async 
 it("scrubs direct typed results, details and text together, including secrets only in source references", async () => {
   const secret = "ghp_" + "s".repeat(36);
   const pi = host(true); const c = data(pi);
-  new ContentStore(c.db).indexContent({ content: "Orchid safe body", source: secret });
+  // Simulate an existing row from before content admission checked identities.
+  c.db.openForWrite?.();
+  const row = c.db.prepare("INSERT INTO content (source, chunk, is_code, created_at) VALUES (?, ?, 0, ?)")
+    .run(secret, "Orchid safe body", Date.now());
+  c.db.prepare("INSERT INTO content_fts (rowid, source, heading, chunk) VALUES (?, ?, ?, ?)")
+    .run(row.lastInsertRowid, secret, "", "Orchid safe body");
   const search = await call(pi, "spider_search", { query: "Orchid", kinds: ["content"] });
   expect(JSON.stringify(search)).not.toContain(secret);
   expect(search.structuredContent.hits[0].source).toContain("REDACTED");

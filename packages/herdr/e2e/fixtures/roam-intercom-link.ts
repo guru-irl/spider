@@ -18,7 +18,8 @@ import { sessionControlPath } from '@spider/roam/session-socket';
 import { mark, parentTurns } from './child-scripts.js';
 import { configureMachine, launchFixturePi, previousIntercomBuild, stageMachine, stageV0Homes, startFixtureBroker,
   type RelayEndpoint, type V0FixtureMachine } from './roam-relays.js';
-import { HarnessError } from '../harness/environment.js';
+import { HarnessError, scratchRoot } from '../harness/environment.js';
+import ciStories from '../controls/ci-stories.json' with { type: 'json' };
 import type { HcResult } from '../harness/hc.js';
 import type { IntercomBuild } from '../harness/pack.js';
 import { writeScript, type RpcDriver } from '../harness/pi.js';
@@ -27,7 +28,7 @@ import type { Suite } from '../harness/suite.js';
 import { deadline, waitFor } from '../harness/wait.js';
 
 type Side = 'hub' | 'box';
-type Release = 'current' | 'previous';
+type Release = 'current' | 'previous' | 'deployed';
 type ToolResult = { content: { text: string }[]; details: Record<string, unknown> };
 export type LinkReceipt = { id: string; content: { text: string }; brokerDeliveredAt?: number; linkAsk?: true };
 type SessionEntry = { type: string; customType?: string; content?: string; details?: { message?: LinkReceipt; from?: SessionInfo } };
@@ -184,7 +185,10 @@ export async function linkFixture(suite: Suite, options: { hub?: Release; box?: 
   });
   const current = suite.packed;
   const previous = options.hub === 'previous' || options.box === 'previous' ? await previousIntercomBuild(suite) : undefined;
-  const build: Record<Side, IntercomBuild> = { hub: options.hub === 'previous' ? previous! : current, box: options.box === 'previous' ? previous! : current };
+  const deployed = options.hub === 'deployed' || options.box === 'deployed'
+    ? await previousIntercomBuild(suite, join(scratchRoot(), 'compat-deployed'), ciStories.deployedIntercom.revision) : undefined;
+  const select = (release?: Release) => release === 'previous' ? previous! : release === 'deployed' ? deployed! : current;
+  const build: Record<Side, IntercomBuild> = { hub: select(options.hub), box: select(options.box) };
   const [hub, box] = await Promise.all([
     stageMachine(suite, local, randomUUID(), 'hub.invalid', machineDirs[0], build.hub),
     stageMachine(suite, dest, randomUUID(), boxAlias, machineDirs[1], build.box),

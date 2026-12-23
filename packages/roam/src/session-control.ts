@@ -311,7 +311,7 @@ export function seedNewParticipant(input: { globalDb: Db; machineId: string; ses
         db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES (?,?,?)").run(sessionId, Date.now(), machineId);
     }).immediate();
     let seeded;
-    do { seeded = seedSession(db, sessionId, 1, key, input.limit); if (seeded.retryable) throw new Error(seeded.reason); } while (!seeded.complete);
+    do { seeded = seedSession(db, sessionId, 1, key, input.limit, globalDb); if (seeded.retryable) throw new Error(seeded.reason); } while (!seeded.complete);
   }
   globalDb.raw.transaction(() => recordLocation(globalDb, { sessionId, stores: stores.map(row => row.key), home: null, file: input.file, cwd: input.cwd })).immediate();
 }

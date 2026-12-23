@@ -218,9 +218,10 @@ describe("hub Ledger readback", () => {
     expect(result.ok).toBe(false);
     if (result.ok) throw Error("Expected a move refusal");
     expect(result.refusal.code).toBe("home-unavailable");
-    expect(`${result.refusal.message} ${result.refusal.nextStep}`).toBe(
-      "This session can't move yet. Its folder or session wasn't set up for moves before the 22 December upgrade. Nothing is damaged.",
-    );
+    expect(result.refusal.message).toBe("This session can't move yet.");
+    expect(result.refusal.nextStep).toContain("store proof");
+    expect(result.refusal.nextStep).toContain("spider roam doctor");
+    expect(result.refusal.nextStep).not.toContain("upgrade");
     expect(open).not.toHaveBeenCalled();
   });
 
@@ -503,6 +504,14 @@ it("keeps a local stop available and links its exact home history", async () => 
   const stopped = { ...f.home, epoch: 2, state: "stopped" as const };
   expect(await homes.compareAndSwap(f.home, stopped)).toMatchObject({ kind: "applied" });
   expect(readRelease(f.db, f.key, sessionId)).toEqual({ ...f.release, tip: { count: 2, sha256: expect.any(String) } });
+});
+
+it("does not advance an existing released home after its release record is lost", async () => {
+  const f = admitted();
+  const homes = createHomeStore({ db: f.db, hubMachineId: hub, localMachineId: hub });
+  remove(f.db, "release", f.key, sessionId);
+  await expect(homes.compareAndSwap(f.home, { ...f.home, epoch: 2, state: "stopped" })).rejects.toThrow();
+  expect(await homes.read(sessionId)).toEqual(f.home);
 });
 
 it("requires the new home to accept the advanced tip before activation, then permits the next move", async () => {

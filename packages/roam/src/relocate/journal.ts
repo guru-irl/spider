@@ -14,6 +14,7 @@ import { parseMoveStores, type MoveTargetRequest, type NativeOrigin } from "./fo
 import { parseLogicalPath, type FolderIdentity } from "./logical-path";
 import { decodeManagedHome, readManagedHome } from "./home";
 import { parseWorkspaceConfigChanges } from "./project-config";
+import { moveRowKinds } from "./ledger-gate";
 import type { ArrivalStoreProof, CapturedSession, ContextCapturedSession, ContextInstalledSession, ContextRelocatePlan, InstalledSession, LegacyRelocatePlan, LegacySessionPlacement, PlacementV1, PreparedCaptureV1, RelocateCheckpoint, RelocateId, RelocateHome, RelocateJournal, RelocatePlan, RelocateStep, SessionId, SessionPlacement, SettledHome, StartupRowsProof } from "./types";
 
 function hasPrivateDiagnostic(text: string): boolean {
@@ -92,7 +93,8 @@ function pathSessionId(value: unknown): void {
 export function parseMoveTarget(value: unknown): MoveTargetRequest {
   const r = object(value);
   fields(value, "moveId", "sessionId", "sourceMachine", "expectedEpoch", "logicalPath", "stores",
-    ...(Object.hasOwn(r, "verifiedHubProject") ? ["verifiedHubProject"] : []));
+    ...(Object.hasOwn(r, "verifiedHubProject") ? ["verifiedHubProject"] : []), ...(Object.hasOwn(r, "requireLinks") ? ["requireLinks"] : []));
+  if (Object.hasOwn(r, "requireLinks") && r.requireLinks !== true) throw new Error("Invalid store link requirement");
   parseMoveId(r.moveId); pathSessionId(r.sessionId); machine(r.sourceMachine); integer(r.expectedEpoch, 1);
   parseMoveStores(r.stores); parseLogicalPath(r.logicalPath);
   if (Object.hasOwn(r, "verifiedHubProject")) parseLogicalPath(r.verifiedHubProject);
@@ -127,9 +129,10 @@ export function parseMoveHome(value: unknown): RelocateHome {
 export function parseContextPlan(value: unknown): ContextRelocatePlan {
   const capability = Object.hasOwn(object(value), "startupRows");
   const prepared = Object.hasOwn(object(value), "preparedBase");
+  const compare = Object.hasOwn(object(value), "compareRows");
   const p = fields(value, "version", "moveId", "source", "sourcePlacement", "destinationPlacement", "startedAt",
-    ...(capability ? ["startupRows"] : []), ...(prepared ? ["preparedBase"] : []));
-  if (p.version !== 1 || (capability && p.startupRows !== 1 && p.startupRows !== 2)) throw new Error("Invalid context move version");
+    ...(capability ? ["startupRows"] : []), ...(prepared ? ["preparedBase"] : []), ...(compare ? ["compareRows"] : []));
+  if (p.version !== 1 || (capability && p.startupRows !== 1 && p.startupRows !== 2) || (compare && p.compareRows !== true)) throw new Error("Invalid context move version");
   parseMoveId(p.moveId); integer(p.startedAt);
   const h = parseMoveHome(p.source), s = parsePlacementV1(p.sourcePlacement), d = parsePlacementV1(p.destinationPlacement);
   if (h.state === "moving" || h.epoch > Number.MAX_SAFE_INTEGER - 2 || h.sessionId !== s.sessionId || s.sessionId !== d.sessionId ||
@@ -190,8 +193,17 @@ export function parseStoreCuts(value: unknown, placement: PlacementV1, sender: M
   return value as readonly StoreCut[];
 }
 export const sessionArtifactForMove = (moveId: RelocateId): string => `session-${createHash("sha256").update(moveId).digest("hex")}`;
+function parseMoveRows(value: unknown): void {
+  const rows = fields(value, ...moveRowKinds);
+  for (const kind of moveRowKinds) {
+    const row = fields(rows[kind], "count", "digest");
+    integer(row.count);
+    if (!isStartupDigest(row.digest)) throw new Error("Invalid move row digest");
+  }
+}
 export function parseContextCapture(value: unknown, plan: ContextRelocatePlan): ContextCapturedSession {
-  const c = fields(value, "session", "transcriptArtifact", "sourceCuts");
+  const c = fields(value, "session", "transcriptArtifact", "sourceCuts", ...(plan.compareRows ? ["rows"] : []));
+  if (plan.compareRows) parseMoveRows(c.rows);
   const session = fields(c.session, "file", "sessionId", "cwd", "leaf", "size", "sha256", "historySha256", "artifactId");
   const transcript = fields(c.transcriptArtifact, "kind", "id", "byteLength", "sha256", "chunks");
   manifest(session); artifact(transcript);
@@ -245,7 +257,8 @@ export function parseStartupRowsProof(value: unknown): StartupRowsProof {
 function parseArrivalProof(value: unknown, plan: ContextRelocatePlan, cuts?: readonly StoreCut[]): ArrivalStoreProof {
   const placement = plan.destinationPlacement, sender = plan.source.machineId;
   const scoped = Object.hasOwn(object(value), "startupRows");
-  const proof = fields(value, "stores", "sessionId", "originMachine", ...(scoped ? ["startupRows"] : []));
+  const proof = fields(value, "stores", "sessionId", "originMachine", ...(scoped ? ["startupRows"] : []), ...(plan.compareRows ? ["rows"] : []));
+  if (plan.compareRows) parseMoveRows(proof.rows);
   if (proof.sessionId !== placement.sessionId || proof.originMachine !== placement.historyMachine || !Array.isArray(proof.stores))
     throw new Error("Arrival proof has different session identity");
   if (scoped) {

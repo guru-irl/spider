@@ -4,7 +4,9 @@ import { afterEach, expect, it } from "vitest";
 import { DASHBOARD_ROUTES } from "../api-routes.js";
 import { sourcesFor } from "../account-scope.js";
 import type { DashboardQueryContext, DashboardReader, ReaderOptions } from "../dashboard-contract.js";
-import type { AccountOption } from "../dashboard-v4-contract.js";
+import type { AccountOption, OverviewDataV4 } from "../dashboard-v4-contract.js";
+import { renderPace, disposePace } from "../web/pace.js";
+import { PlainDocument } from "./fixtures/plain-dom.js";
 import { openDashboardReader } from "../dashboard-reader.js";
 import { USAGE_MIGRATIONS } from "../migrate.js";
 import { USAGE_LEASE_SCHEMA } from "../schema.js";
@@ -126,9 +128,11 @@ it("shows an anonymous reading without assigning it to an account", () => {
   expect(switched).toMatchObject({ kind: "unattributed", budgetBound: false, latest: { creditsUsed: 9 } });
   expect(switched.latest?.accountLogin).toBeUndefined();
   expect(terminalHistory(f.db, switched, DASHBOARD_NOW, 0).map(row => row.creditsUsed)).toEqual([9]);
-  expect(reading()).toMatchObject({ counter: 9, pace: { pace: { budget: null } } });
+  expect(reading()).toMatchObject({ counter: 9, pace: { pace: { budget: 250 } } });
   expect(reading(seat).counter).toBe(8);
   expect(reading("unknown").counter).toBe(9);
+  f.ledger.insertCounter({ ts: DASHBOARD_NOW, creditsUsed: 2, accountLogin: "seat-b", resetDate: "2026-11-01", raw: {} });
+  expect(reading()).toMatchObject({ pace: { pace: { budget: null } } });
 });
 
 it("shows the configured budget for All with one local login and its bound account", () => {
@@ -162,15 +166,23 @@ it("keeps account paging revisions through lease renewals but invalidates them b
   lease.release();
 });
 
-it("uses one active balance after another account's reset expires", () => {
+it("shows the combined estimate and the active account's separate balance", () => {
   const f = createDashboardFixture(false); close.push(f.close);
+  f.ledger.apply(dashboardBatch([dashboardCall("estimate", { ts: DASHBOARD_NOW - 3000 })]));
   const previous = { ts: Date.UTC(2026, 8, 30), creditsUsed: 900, accountLogin: "seat-b", resetDate: "2026-10-01", raw: {} };
   f.ledger.insertCounter(previous);
   f.ledger.insertCounter({ ...previous, accountLogin: undefined, ts: DASHBOARD_NOW - 2000, resetDate: "2026-11-01" });
   f.ledger.insertCounter({ ts: DASHBOARD_NOW - 1000, creditsUsed: 7, entitlement: 120, accountLogin: "seat-a", resetDate: "2026-11-01", raw: {} });
   const reader = open(f.file);
-  const overview = () => reader.snapshot(ctx => DASHBOARD_ROUTES.find(r => r.path === "/api/overview")!.handle(ctx, new URLSearchParams()));
-  expect(overview()).toMatchObject({ pace: { used: 7, allowance: 120, budget: null } });
+  const overview = (account?: string) => reader.snapshot(ctx => DASHBOARD_ROUTES.find(r => r.path === "/api/overview")!.handle(ctx, new URLSearchParams()) as OverviewDataV4, account);
+  const all = overview();
+  expect(all.pace).toMatchObject({ used: 1, usedSource: "pi", budget: null });
+  expect(all.balances?.rows).toContainEqual({ label: "Office", used: 7, allowance: 120, readAt: DASHBOARD_NOW - 1000, availability: "available" });
+  const doc = new PlainDocument(), bar = renderPace(doc.asDocument(), all.pace, DASHBOARD_NOW, false, false, !!all.balances);
+  expect(bar.textContent).toContain("Several accounts. Pi's estimate is shown above.");
+  disposePace(bar);
+  const active = accounts(reader).find(option => option.label === "Office")!.id;
+  expect(overview(active).pace).toMatchObject({ used: 7, usedSource: "counter", allowance: 120 });
   expect(reader.snapshot(ctx => ctx.status().counter.creditsUsed)).toBe(7);
   f.ledger.insertCounter({ ...previous, ts: DASHBOARD_NOW, resetDate: "2026-11-01" });
   expect(reader.snapshot(ctx => ctx.status().counter.creditsUsed)).toBeNull();

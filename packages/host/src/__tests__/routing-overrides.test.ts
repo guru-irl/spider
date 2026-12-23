@@ -53,27 +53,32 @@ describe("countPatchLines", () => {
 });
 
 describe("edit override", () => {
-  it.each(["edit", "write"])("adds model-facing text when a %s delegate returns empty content", async (name) => {
-    const db = mkdb();
-    const pi = fakePi();
-    const empty = { content: [{ type: "text", text: "" }], details: { patch: "" } };
-    registerEditWriteOverrides(pi as any, {
-      db,
-      getSessionId: () => "s-empty",
-      getCwd: () => process.cwd(),
-      makeEditDelegate: () => ({ execute: async () => empty }),
-      makeWriteDelegate: () => ({ execute: async () => empty }),
+  for (const name of ["edit", "write"] as const) {
+    it.each([
+      [`adds model-facing text when a ${name} delegate returns empty content`, "empty", "s-empty", "test empty content", true],
+      [`adds model-facing text when a ${name} delegate returns no content blocks`, "no-blocks", "s-empty-blocks", "test missing blocks", false],
+    ] as const)("%s", async (_title, call, session, description, hasTextBlock) => {
+      const db = mkdb();
+      const pi = fakePi();
+      const empty = hasTextBlock ? { content: [{ type: "text", text: "" }], details: { patch: "" } } : { content: [], details: {} };
+      registerEditWriteOverrides(pi as any, {
+        db,
+        getSessionId: () => session,
+        getCwd: () => process.cwd(),
+        makeEditDelegate: () => ({ execute: async () => empty }),
+        makeWriteDelegate: () => ({ execute: async () => empty }),
+      });
+      try {
+        const tool = pi.tools.find((t) => t.name === name)!;
+        const params = name === "edit"
+          ? { path: "unused.txt", description, edits: [{ oldText: "a", newText: "b" }] }
+          : { path: "unused.txt", description, content: "new" };
+        const result: any = await tool.execute(`${call}-${name}`, params, undefined, undefined, {});
+        expect(result.content.some((block: any) => block.type === "text" && block.text.length > 0)).toBe(true);
+        if (hasTextBlock) expect(result.details).toBe(empty.details);
+      } finally { db.close(); }
     });
-    try {
-      const tool = pi.tools.find((t) => t.name === name)!;
-      const params = name === "edit"
-        ? { path: "unused.txt", description: "test empty content", edits: [{ oldText: "a", newText: "b" }] }
-        : { path: "unused.txt", description: "test empty content", content: "new" };
-      const result: any = await tool.execute(`empty-${name}`, params, undefined, undefined, {});
-      expect(result.content.some((block: any) => block.type === "text" && block.text.length > 0)).toBe(true);
-      expect(result.details).toBe(empty.details);
-    } finally { db.close(); }
-  });
+  }
 
   it.each(["edit", "write"])("replaces whitespace-only %s delegate text", async (name) => {
     const db = mkdb();
@@ -92,26 +97,6 @@ describe("edit override", () => {
         : { path: "unused.txt", description: "test whitespace", content: "new" };
       const result: any = await tool.execute(`whitespace-${name}`, params, undefined, undefined, {});
       expect(result.content[0].text).toBe("(no message)");
-    } finally { db.close(); }
-  });
-
-  it.each(["edit", "write"])("adds model-facing text when a %s delegate returns no content blocks", async (name) => {
-    const db = mkdb();
-    const pi = fakePi();
-    registerEditWriteOverrides(pi as any, {
-      db,
-      getSessionId: () => "s-empty-blocks",
-      getCwd: () => process.cwd(),
-      makeEditDelegate: () => ({ execute: async () => ({ content: [], details: {} }) }),
-      makeWriteDelegate: () => ({ execute: async () => ({ content: [], details: {} }) }),
-    });
-    try {
-      const tool = pi.tools.find((t) => t.name === name)!;
-      const params = name === "edit"
-        ? { path: "unused.txt", description: "test missing blocks", edits: [{ oldText: "a", newText: "b" }] }
-        : { path: "unused.txt", description: "test missing blocks", content: "new" };
-      const result: any = await tool.execute(`no-blocks-${name}`, params, undefined, undefined, {});
-      expect(result.content.some((block: any) => block.type === "text" && block.text.length > 0)).toBe(true);
     } finally { db.close(); }
   });
 

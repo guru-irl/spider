@@ -129,6 +129,22 @@ it('shows an anonymous reading without binding a budget, but rejects stale or ou
   expect(panel()).toMatchObject({ pace: { used: null, budget: null } });
 });
 
+it('keeps the last good balance while a poll is pending or failed', async () => {
+  f.db.exec(`INSERT INTO poll_attempts(attempt_id,source_sequence,state,finished_at,sampled_at,login,credits_used,reset_date)
+    SELECT 'success-'||rowid,rowid,'ok',ts,ts,account_login,credits_used,reset_date FROM counter_snapshots`);
+  await boot();
+  const expected = { pace: { used: 1300, budget: 5000, ratePerDay: 150 }, updatedAt: START + 3 * DAY };
+  expect(panel()).toMatchObject(expected);
+  f.db.prepare("INSERT INTO poll_attempts(attempt_id,source_sequence,state,started_at) VALUES('next',4,'pending',?)").run(now);
+  expect(panel()).toMatchObject(expected);
+  f.db.prepare("UPDATE poll_attempts SET state='failed',finished_at=?,failure_code='unavailable' WHERE attempt_id='next'").run(now);
+  expect(panel()).toMatchObject(expected);
+  expect(panel(now + 3600000)).toMatchObject({ pace: { used: null, budget: null }, updatedAt: null });
+  f.db.prepare(`INSERT INTO poll_attempts(attempt_id,source_sequence,state,finished_at,sampled_at,login,credits_used,reset_date)
+    VALUES('different',5,'ok',?,?,'other-synthetic',1,'2026-11-01')`).run(now, now);
+  expect(panel()).toMatchObject({ pace: { used: null, budget: null }, updatedAt: null });
+});
+
 it('never assigns a modern account discrepancy to a session without payer evidence', async () => {
   f.db.exec(`INSERT INTO poll_attempts(attempt_id,source_sequence,state,finished_at,sampled_at,login,credits_used,reset_date)
     SELECT 'success-'||rowid,rowid,'ok',ts,ts,account_login,credits_used,reset_date FROM counter_snapshots`);

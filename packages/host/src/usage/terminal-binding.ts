@@ -20,7 +20,7 @@ export function terminalBinding(db: Db, now: number): TerminalBinding {
   const row = db.prepare(`SELECT rowid AS id,${COUNTER_COLUMNS} FROM main.counter_snapshots ORDER BY rowid DESC LIMIT 1`)
     .get() as (StoredCounter & { id: number }) | undefined;
   const attempt = version >= 8 ? db.prepare(`SELECT state,sampled_at AS ts,login,reset_date AS resetDate,
-    credits_used AS credits FROM main.poll_attempts WHERE source_sequence IS NOT NULL ORDER BY source_sequence DESC LIMIT 1`)
+    credits_used AS credits FROM main.poll_attempts WHERE source_sequence IS NOT NULL AND state='ok' ORDER BY source_sequence DESC LIMIT 1`)
     .get() as { state: string; ts: number; login: string | null; resetDate: string | null; credits: number } | undefined : undefined;
   const unavailable = (localOnly: boolean): TerminalBinding => {
     const key = localOnly ? "local" : "unavailable";
@@ -87,7 +87,10 @@ export function terminalHistory(db: Db, binding: TerminalBinding, now: number, s
     WHERE source_sequence IS NOT NULL ORDER BY source_sequence DESC`).iterate() as Iterable<StoredCounter & { state: string }>;
   const history: CounterSnapshot[] = [];
   for (const row of rows) {
-    if (row.state !== "ok" || row.ts < start || row.ts > (history.at(-1)?.ts ?? now) ||
+    // A poll in flight or an error after the last success does not erase the
+    // displayed reading. Earlier failures still break the rate sequence.
+    if (row.state !== "ok") { if (!history.length) continue; break; }
+    if (row.ts < start || row.ts > (history.at(-1)?.ts ?? now) ||
         row.accountLogin?.trim().toLowerCase() !== binding.latest.accountLogin ||
         row.resetDate?.slice(0, 10) !== binding.latest.resetDate) break;
     history.push({ ...counterSnapshot(row), accountLogin: binding.latest.accountLogin });

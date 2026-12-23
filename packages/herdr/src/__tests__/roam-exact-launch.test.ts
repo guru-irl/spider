@@ -454,23 +454,15 @@ it('a competing launch cannot release another launch reservation before handoff'
   await f.releaseChild();
 }, 5000);
 
-it('finishes after child adoption even when the spawn reply never arrives', async () => {
+it.each([
+  ['finishes after child adoption even when the spawn reply never arrives', 'pending'],
+  ['reconciles a lost spawn reply after the child adopts', 'lost'],
+] as const)('%s', async (_name, reply) => {
   const f = await exactFixture();
   f.ports.spawnPi = async request => {
     f.spawned.push(request);
     try { await f.adopt(request); } finally { f.wake(); }
-    await new Promise<void>(() => {});
-  };
-  await expect(launchExactSession(f.request, f.ports)).resolves.toMatchObject(firstChild);
-  expect(f.spawned).toHaveLength(1);
-  await f.releaseChild();
-}, 5000);
-
-it('reconciles a lost spawn reply after the child adopts', async () => {
-  const f = await exactFixture();
-  f.ports.spawnPi = async request => {
-    f.spawned.push(request);
-    try { await f.adopt(request); } finally { f.wake(); }
+    if (reply === 'pending') await new Promise<void>(() => {});
     throw new Error('lost reply');
   };
   await expect(launchExactSession(f.request, f.ports)).resolves.toMatchObject(firstChild);
@@ -530,29 +522,18 @@ it('started-then-ended evidence does not clear or retry an ordinary exact launch
   expect(await readLaunchHandoff(f.stateRoot, join(f.stateRoot, 'handoffs', `${launchOperation(f.spawned[0])}.json`), 'session-1', f.file)).not.toBeNull();
 }, 5000);
 
-it('a core-mismatch error with launch details is not a pre-call proof', async () => {
+it.each([
+  ['a core-mismatch error with launch details is not a pre-call proof', 'unknown', 'unknown',
+    { errorCode: 'core-mismatch', beforeLaunch: true, details: { pid: 123 } }],
+  ['a missing-hc proof with a process ID stays pending', 'unknown', 'unknown',
+    { errorCode: 'missing-hc', hcPid: 123, beforeLaunch: true }],
+  ['does not accept an ambiguous timeout as a pre-launch error', 'absent', 'absent',
+    { errorCode: 'cli-timeout', beforeLaunch: true }],
+] as const)('%s', async (_name, receipt, terminal, proof) => {
   const f = await exactFixture();
   f.ports.spawnPi = async request => { f.spawned.push(request); f.wake(); throw new Error('lost reply'); };
-  f.ports.reconcileLaunch = async operationId => ({ receipt: 'unknown', terminal: 'unknown',
-    proof: { kind: 'prelaunch-error', operationId, errorCode: 'core-mismatch', beforeLaunch: true, details: { pid: 123 } } as unknown as LaunchNoStartProof });
-  await expect(launchExactSession(f.request, f.ports)).rejects.toMatchObject({ code: 'launch-pending' });
-  expect(await f.leases.get(f.file)).toMatchObject(launcher);
-}, 5000);
-
-it('a missing-hc proof with a process ID stays pending', async () => {
-  const f = await exactFixture();
-  f.ports.spawnPi = async request => { f.spawned.push(request); f.wake(); throw new Error('lost reply'); };
-  f.ports.reconcileLaunch = async operationId => ({ receipt: 'unknown', terminal: 'unknown',
-    proof: { kind: 'prelaunch-error', operationId, errorCode: 'missing-hc', hcPid: 123, beforeLaunch: true } as unknown as LaunchNoStartProof });
-  await expect(launchExactSession(f.request, f.ports)).rejects.toMatchObject({ code: 'launch-pending' });
-  expect(await f.leases.get(f.file)).toMatchObject(launcher);
-}, 5000);
-
-it('does not accept an ambiguous timeout as a pre-launch error', async () => {
-  const f = await exactFixture();
-  f.ports.spawnPi = async request => { f.spawned.push(request); f.wake(); throw new Error('lost reply'); };
-  f.ports.reconcileLaunch = async operationId => ({ receipt: 'absent', terminal: 'absent',
-    proof: { kind: 'prelaunch-error', operationId, errorCode: 'cli-timeout', beforeLaunch: true } as unknown as LaunchNoStartProof });
+  f.ports.reconcileLaunch = async operationId => ({ receipt, terminal,
+    proof: { kind: 'prelaunch-error', operationId, ...proof } as unknown as LaunchNoStartProof });
   await expect(launchExactSession(f.request, f.ports)).rejects.toMatchObject({ code: 'launch-pending' });
   expect(await f.leases.get(f.file)).toMatchObject(launcher);
 }, 5000);

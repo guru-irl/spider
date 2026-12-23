@@ -113,22 +113,17 @@ it('preserves an explicitly recorded agent-directory variable rather than its ca
   expect(launches[0].env.PI_CODING_AGENT_DIR === original).toBe(true);
 });
 
-it('never replays positional prompts, attachments, or anything after the option delimiter', async () => {
-  await record(launch(['initial message', '@secret.txt', '--tools', 'read', '--', '--tools', 'bash', 'another message', '@other.txt']));
+it.each([
+  ['never replays positional prompts, attachments, or anything after the option delimiter',
+    ['initial message', '@secret.txt', '--tools', 'read', '--', '--tools', 'bash', 'another message', '@other.txt'], ['--tools', 'read']],
+  ['keeps extension flag equals values from becoming prompts or options',
+    ['--extension-setting=@not-an-attachment', '--extension-option=--not-an-option', '--tools', 'read', 'initial message'], ['--extension-setting=@not-an-attachment', '--extension-option=--not-an-option', '--tools', 'read']],
+  ['drops every session selector and persisted state flag, including aliases and equals forms',
+    ['-c', '--continue', '-r', '--resume', '--session', 'old.jsonl', '--session-id', 'old-id', '--fork', 'old-fork', '--no-session', '-n', 'old name', '--name=old', '--provider', 'old-provider', '--model=old-model', '--thinking', 'low', '--tools', 'read'], ['--tools', 'read']],
+] as const)('%s', async (_name, argv, expected) => {
+  await record(launch([...argv]));
   await launchSession(request(), resumePorts());
-  expect(launches[0].argv).toEqual([process.execPath, '--tools', 'read', '--session', file]);
-});
-
-it('keeps extension flag equals values from becoming prompts or options', async () => {
-  await record(launch(['--extension-setting=@not-an-attachment', '--extension-option=--not-an-option', '--tools', 'read', 'initial message']));
-  await launchSession(request(), resumePorts());
-  expect(launches[0].argv).toEqual([process.execPath, '--extension-setting=@not-an-attachment', '--extension-option=--not-an-option', '--tools', 'read', '--session', file]);
-});
-
-it('drops every session selector and persisted state flag, including aliases and equals forms', async () => {
-  await record(launch(['-c', '--continue', '-r', '--resume', '--session', 'old.jsonl', '--session-id', 'old-id', '--fork', 'old-fork', '--no-session', '-n', 'old name', '--name=old', '--provider', 'old-provider', '--model=old-model', '--thinking', 'low', '--tools', 'read']));
-  await launchSession(request(), resumePorts());
-  expect(launches[0].argv).toEqual([process.execPath, '--tools', 'read', '--session', file]);
+  expect(launches[0].argv).toEqual([process.execPath, ...expected, '--session', file]);
 });
 
 it('replays process-only tools, resource, prompt, trust and extension-defined flags', async () => {

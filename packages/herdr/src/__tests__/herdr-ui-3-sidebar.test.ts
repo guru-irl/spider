@@ -1017,14 +1017,6 @@ describe('finished sidebar without machine controls', () => {
     expect(call(other!, 'text_color')).toEqual([palette.foreground]);
   });
 
-  it('does not render a Machines section for configured machines', async () => {
-    const { view } = await agentsView();
-    const rendered = all(view.render({}));
-    expect(rendered.map(node => node.id)).not.toContain('spider-machines');
-    expect(rendered.some(node => node.id?.startsWith('machine-row-'))).toBe(false);
-    expect(texts(view.render({}))).not.toContain('Machines');
-  });
-
   it('refreshes machine inventory once every 15 seconds and stops querying after close', async () => {
     const calls: string[][] = [], timers: { ms: number; tick: (cx: any) => void }[] = [], tasks: Promise<unknown>[] = [];
     const { view } = await agentsView({ nextCommand: async () => { throw new Error('fixture command stream closed'); }, hc: async (argv: string[]) => { calls.push(argv); return { code: 0, stdout: '{}', stderr: '' }; } });
@@ -1044,6 +1036,9 @@ describe('finished sidebar without machine controls', () => {
   it('keeps the Agents header and omits machine rows and their status controls', async () => {
     const { view } = await agentsView();
     const root = view.render({}), nodes = all(root);
+    expect(nodes.map(node => node.id)).not.toContain('spider-machines');
+    expect(nodes.some(node => node.id?.startsWith('machine-row-'))).toBe(false);
+    expect(texts(view.render({}))).not.toContain('Machines');
     expect(texts(root)).toContain('Agents');
     expect(texts(root)).not.toContain('Machines');
     expect(nodes.some(node => node.svg === 'mods/spider-chrome/server.svg')).toBe(false);

@@ -236,20 +236,21 @@ it('logs skipped stores per peer without failing deploy or leaking paths', async
 });
 
 // Rounds are quiet, changed, down (code 3), gone (box unreachable, code 1), mixed, failed or a lost hub request.
-type SyncRound = 'quiet' | 'changed' | 'down' | 'gone' | 'mixed' | 'failed' | 'lost';
+type SyncRound = 'quiet' | 'changed' | 'down' | 'gone' | 'mixed' | 'failed' | 'exited' | 'unexplained' | 'lost';
 function syncRounds(rounds: readonly SyncRound[], roundMs = 0) {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
   const base = { operationId: '', home: null, epoch: null, repairCommand: null };
   const row = (code: 0 | 1 | 3, reason: string) => ({ ...base, code, reason, operationId: 'batch', value: null });
   const pending = row(3, 'Peer operation is pending reconciliation'), refused = row(1, 'Peer store is quarantined');
   const outcomes = { quiet: [], changed: [row(0, 'pushed')], down: [pending], mixed: [pending, row(1, 'Peer command failed (unavailable) (global)')],
-    gone: [row(1, 'Peer command failed (unavailable)'), row(1, 'Peer command failed (unreachable) (global)')], failed: [refused, row(1, 'Peer command failed (unavailable)')] };
+    gone: [row(1, 'Peer command failed (unavailable)'), row(1, 'Peer command failed (unreachable) (global)')], failed: [refused, row(1, 'Peer command failed (unavailable)')],
+    exited: [row(1, 'Peer command failed (exit 1)')], unexplained: [] };
   const seen = { calls: 0 };
   const request = vi.spyOn(service, 'requestV0Services').mockReturnValue({ sync: async () => {
     const round = rounds[seen.calls++];
     if (roundMs) await new Promise(done => setTimeout(done, roundMs));
     if (round === 'lost') throw Error('socket closed');
-    const rows = outcomes[round], code = rows.some(item => item.code === 3) ? 3 : rows.some(item => item.code === 1) ? 1 : 0;
+    const rows = outcomes[round], code = rows.some(item => item.code === 3) ? 3 : rows.some(item => item.code === 1) || round === 'unexplained' ? 1 : 0;
     return { ...base, code, reason: code ? 'Synchronization needs attention' : 'Synchronization complete', value: { outcomes: rows } };
   } } as unknown as ReturnType<typeof service.requestV0Services>);
   const log = vi.spyOn(console, 'log').mockImplementation(() => {});
@@ -271,6 +272,8 @@ it.each([
   ['too many drops between changes', ['down', 'changed', 'down', 'down', 'down', 'down', 'down'], 7, 'Synchronization needs attention'],
   ['a real failure beside an unreachable box', ['failed'], 1, 'Synchronization needs attention'],
   ['a real failure after a dropped link', ['down', 'failed'], 2, 'Synchronization needs attention'],
+  ['a failed command on a box', ['exited'], 1, 'Synchronization needs attention'],
+  ['a failure without details', ['unexplained'], 1, 'Synchronization needs attention'],
   ['a lost hub request', ['lost'], 1, 'The roaming hub is unavailable'],
 ] as const)('handles %s during deploy sync', async (_label, rounds, expected, message) => {
   const { seen, done } = syncRounds(rounds);

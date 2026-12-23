@@ -55,7 +55,6 @@ describe("memory credential admission", () => {
     ["command", `${password}=${"$(command)"}`],
     ["command with arguments", `${password}=${"$(command --argument)"}`],
     ["environment reference", `${password}=process.env.NAME`],
-    ["key-shaped variable", `${token}=$${keyLikeName}`],
     ["known environment variable", `${password}=$${envName}`],
     ["known environment property", `${password}=process.env.${envName}`],
     ["redaction marker", `${password}=${marker("assignment")}`],
@@ -80,12 +79,31 @@ describe("memory credential admission", () => {
     expect(memoryFieldsThreat([content])).toBeNull();
   });
 
+  // Nothing else catches a key without its own prefix, so its variable name alone is refused.
+  it.each([
+    ["name", (name: string) => `Use \`${name}\` here`],
+    ["same line", (name: string) => `${name} ${literal}`],
+    ["next line", (name: string) => `${name}\n${literal}`],
+    ["prose", (name: string) => `${name} is ${literal}`],
+    ["arrow", (name: string) => `${name} -> ${literal}`],
+    ["table", (name: string) => `| ${name} | ${literal} |`],
+    ["Markdown", (name: string) => `\`${name}\` \`${literal}\``],
+    ["command", (name: string) => `docker run -e ${name} ${literal}`],
+  ])("refuses a known variable name with a value beside it: %s", (_label, write) => {
+    for (const name of [githubName, envName, ["AWS", "_SEC", "RET_ACCESS", "_KEY"].join("")]) expect(memoryFieldsThreat([write(name)])).toContain("Blocked");
+  });
+
+  it("refuses a known key written like a variable", () => {
+    for (const text of [`Use \`$${keyLikeName}\` here`, `Use $${keyLikeName}.`, `Use $${keyLikeName} here`, `Use process.env.${keyLikeName}.`, `${token}=$${keyLikeName}`])
+      expect(memoryFieldsThreat([text])).toContain("Blocked");
+  });
+
   it.each([
     ["Markdown reference", `Use \`$${githubName}\` here`],
     ["sentence ending", `Use $${githubName}.`],
-    ["plain GitHub name", `The ${githubName} is configured elsewhere.`],
-    ["plain database name", `The ${envName} is configured elsewhere.`],
-    ["Markdown name", `Use \`${githubName}\` here`],
+    ["pass counts", "pass: 12, fail: 0"],
+    ["a test count", "tests pass: 68"],
+    ["a sign-in method", "auth: oauth"],
   ])("accepts %s without accepting an assigned value", (_label, content) => {
     expect(memoryCredentialsThreat([content])).toBeNull();
     expect(memoryCredentialsThreat([`${githubName}=${literal}`])).not.toBeNull();

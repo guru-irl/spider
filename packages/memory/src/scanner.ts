@@ -226,6 +226,11 @@ function literalCredentialValue(value: string, command = false): boolean {
   return true;
 }
 
+/** A real key is a key, even where a variable name or placeholder belongs. */
+function holdsKey(text: string): boolean {
+  return scrubSecrets(text).text !== text || SECRET_PATTERNS.some(({ pattern, id }) => KNOWN_CREDENTIAL_KINDS.has(id) && pattern.test(text));
+}
+
 // Mask complete references for standalone-key checks, not for assignment
 // checks. Advance past failed placeholder candidates as well, so nested or
 // unclosed angle brackets cannot cause repeated scans of a long line.
@@ -242,6 +247,7 @@ function maskMemoryReferences(text: string): string {
       if (braced) end++;
       if (!/[A-Za-z_]/.test(text[end] ?? "")) continue;
       while (/[A-Za-z0-9_]/.test(text[end] ?? "")) end++;
+      if (holdsKey(text.slice(i + (braced ? 2 : 1), end))) { i = end - 1; continue; }
       if (braced) {
         if (text[end] !== "}") continue;
         end++;
@@ -250,6 +256,7 @@ function maskMemoryReferences(text: string): string {
       end = i + "process.env.".length;
       if (!/[A-Za-z_]/.test(text[end] ?? "")) continue;
       while (/[A-Za-z0-9_]/.test(text[end] ?? "")) end++;
+      if (holdsKey(text.slice(i + "process.env.".length, end))) { i = end - 1; continue; }
     } else if (text.startsWith("[REDACTED:", i)) {
       end = i + "[REDACTED:".length;
       while (/[a-z_]/.test(text[end] ?? "")) end++;
@@ -260,9 +267,7 @@ function maskMemoryReferences(text: string): string {
       while (end < text.length && !/[<>\r\n]/.test(text[end]!)) end++;
       if (text[end] !== ">" || end === i + 1) { i = end - 1; continue; }
       end++;
-      // A real key in angle brackets is a key, not a placeholder.
-      const inside = text.slice(i + 1, end - 1);
-      if (scrubSecrets(inside).text !== inside || SECRET_PATTERNS.some(({ pattern, id }) => KNOWN_CREDENTIAL_KINDS.has(id) && pattern.test(inside))) { i = end - 1; continue; }
+      if (holdsKey(text.slice(i + 1, end - 1))) { i = end - 1; continue; }
     } else continue;
     if (text[end] && !/[\s,;)}\]"'`]/.test(text[end]!) && !(text[end] === "." && (!text[end + 1] || /[\s)\]"'`]/.test(text[end + 1]!)))) { i = end - 1; continue; }
     parts.push(text.slice(kept, i), " ".repeat(end - i));
@@ -297,7 +302,8 @@ export function memoryCredentialsThreat(fields: readonly (string | null | undefi
       // npm settings share the prefix of npm tokens.
       const masked = maskMemoryReferences(field).replace(/\bnpm_config_[a-z_]{1,40}(?![\w-])/g, name => " ".repeat(name.length));
       for (const { pattern, id } of SECRET_PATTERNS) {
-        if (KNOWN_CREDENTIAL_KINDS.has(id) && pattern.test(masked)) {
+        // A value beside one of these names may have no shape of its own.
+        if ((KNOWN_CREDENTIAL_KINDS.has(id) || id.startsWith("env_")) && pattern.test(masked)) {
           return `Blocked: remove the ${id.replaceAll("_", " ")} credential from the memory field and try again.`;
         }
       }
@@ -346,11 +352,9 @@ export function memoryCredentialsThreat(fields: readonly (string | null | undefi
         // Types, switches, counts and prose such as "tests pass: see" are not credentials.
         if (!continuation && (/^(?:true|false|null|none|string|number|boolean|undefined)[.,`]?$/i.test(value)
           || /^\d{1,5}[.,`]?$/.test(value)
-            && !/password|passwd|passphrase|pwd|secret|auth|credential|api|access|private|cookie/i.test(name)
+            && !/password|passwd|passphrase|pwd|secret|auth|credential|api|access|private|cookie|token$/i.test(name)
             && !/(?:^|[_.-])pin\d*(?:$|[_.-])/i.test(name) && !/[a-z]Pin\d*(?:$|[A-Z])/.test(name)
-            && (/tokens(?:before|after|saved|per(?:second|minute|hour)|[._-]total)?$/i.test(name)
-              || /(?:^|_)per_pass$/i.test(name) || /PerPass$/.test(name) || /^next_?pass_?at$/i.test(name)
-              || /^pass$/i.test(name) && /\bfor\s*\(\s*(?:let|var|const)\s+$/i.test(field.slice(Math.max(0, match.index - 32), match.index)))
+          || separator === ":" && !quote && /^auth$/i.test(name) && /^(?:oauth|oidc|sso|basic|bearer)[.,`]?$/i.test(value)
           || separator === ":" && !quote && /^(?:pass|auth)$/i.test(name) && /^[a-z]+$/.test(value)
             && (/\btests?[\t ]+$/i.test(field.slice(Math.max(0, match.index - 16), match.index)) || /^[\t ]+[a-z]+\b/.test(field.slice(end))))) continue;
         if (!literalCredentialValue(value, command) && !continuation) {

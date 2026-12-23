@@ -27,6 +27,8 @@ export type DashboardSources = Readonly<{
   counterKey(login: string | null, reset: string | null): ChargeKey | undefined;
   /** Only selected charges with unambiguous account and UTC reset date. */
   chargeKeys(ids: readonly string[]): ReadonlyMap<string, ChargeKey>;
+  /** False proves a named payer has no visible inferred charges. */
+  hasAssignedCalls(): boolean;
 }>;
 
 type Stream = { collector: string; generation: string; history_revision: number };
@@ -86,6 +88,10 @@ function makeSources(db: Db, version: number, scope: AccountScope, stream?: Stre
         WHERE ts>=latest.at-31*86400000 AND nullif(trim(account_login),'') IS NOT NULL
           AND (date(substr(reset_date,1,10)) IS NULL OR date(substr(reset_date,1,10))>date(latest.at/1000,'unixepoch'))
         LIMIT 1 OFFSET 1`).get());
+    },
+    hasAssignedCalls() {
+      if (scope.kind !== "account" || !loginSql) return false;
+      return Boolean(db.prepare(`SELECT 1 FROM ${history} WHERE kind='inferred' AND account=${loginSql} LIMIT 1`).get());
     },
     counterKey(login, reset) {
       if (!stream || scope.kind === "unknown") return;

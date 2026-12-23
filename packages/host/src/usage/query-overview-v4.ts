@@ -16,7 +16,7 @@ const bucketSize = (query: RangeQuery): "hour" | "day" => query.to - query.from 
 function paceSnapshots(ctx: DashboardQueryContext, now: number): readonly CounterSnapshot[] {
   // With a merged service, the local reading supplies only a balance. Never
   // compute a second rate from a filtered sequence of local observations.
-  if (ctx.accountIntervals) {
+  if (ctx.accountIntervals && !ctx.counterOnlyPace) {
     const latest = latestPaceCounter(ctx, now);
     return latest ? [latest] : [];
   }

@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createDeferredDashboardFit as createDashboardFit, type DashboardFitInput } from "./account-fit.js";
 import { DASHBOARD_ROUTES } from "./api-routes.js";
+import { OVERVIEW_V4_ROUTES } from "./query-overview-v4.js";
 import { splitCharges } from "./query-redesign-shared.js";
 import type { OverviewDataV4 } from "./dashboard-v4-contract.js";
 import { databaseRows } from "./account-fit-db.js";
@@ -187,18 +188,27 @@ it("leaves account corrections disabled even with complete local evidence", () =
   expect(reader.snapshot(ctx => splitCharges(ctx), a.accountId)).toBe(false);
 });
 
-it("requires complete local collection through the last reading", () => {
-  const local = () => reader.snapshot(ctx => createDashboardFit(ctx).calibration.current("auto").factor, a.accountId);
+it("keeps dashboard correction off even with complete local collection", () => {
+  const local = () => reader.snapshot(ctx => ctx.calibration.current("auto").factor, a.accountId);
   expect(local()).toBeNull();
   f.db.prepare("INSERT OR REPLACE INTO ledger_metadata VALUES('worker-snapshot',?)")
     .run(JSON.stringify({ health: { lastIngestAt: end }, backfill: "complete" }));
   f.db.exec("INSERT OR REPLACE INTO ledger_metadata VALUES('backfill-state','complete')");
-  expect(local()).toBe(1.2);
+  expect(current()).toBe(1.2);
+  expect(local()).toBeNull();
   expect(reader.snapshot(ctx => ctx.calibration.current("auto").factor)).toBeNull();
   expect(reader.snapshot(ctx => createDashboardFit(ctx).chargeFactor(a, "first", ts, 500, end))).toBe(1.2);
-  expect(reader.snapshot(ctx => createDashboardFit(ctx).intervals({ start, end }).map(span => span.counterDelta), a.accountId)).toEqual([600]);
+  expect(reader.snapshot(ctx => ctx.accountIntervals?.({ start, end }), a.accountId)).toEqual([]);
   f.db.prepare("INSERT INTO import_state(path,last_ingest_at,parse_errors) VALUES('fixture',?,1)").run(end);
   expect(local()).toBeNull();
+});
+
+it("keeps the counter pace for an account with attributed calls", () => {
+  f.db.prepare("INSERT INTO counter_snapshots(rowid,ts,account_login,credits_used,reset_date,raw) VALUES(0,?,'seat-a',0,?,'{}')").run(start - day, reset);
+  reconcile();
+  const overview = reader.snapshot(ctx => OVERVIEW_V4_ROUTES[0]!.handle(ctx, new URLSearchParams("range=month")) as OverviewDataV4, a.accountId);
+  expect(overview.total.calls).toBe(1);
+  expect(overview.pace).toMatchObject({ rateSource: "counter", ratePerDay: 350 });
 });
 
 it("does not turn a conflicting occurrence into a correction", () => {

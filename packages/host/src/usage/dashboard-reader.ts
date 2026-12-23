@@ -6,7 +6,6 @@ import { calibrationFallback, createCalibrationService, type InternalCalibration
 import { resolveAccount, type DashboardSources } from "./account-scope.js";
 import { usageProjectionState } from "./usage-projection.js";
 import { createTerminalObserver, terminalBinding } from "./terminal-binding.js";
-import { createDashboardFit } from "./account-fit.js";
 import { safeTimestamp } from "./dashboard-selection.js";
 import { COPILOT_RATE_VERSIONS } from "./rates.js";
 import { DashboardQueryError, type DashboardReader, type ReaderOptions, type DashboardQueryContext, type DashboardCounter, type DashboardStatus, type DashboardIngestState } from "./dashboard-contract.js";
@@ -150,14 +149,9 @@ export function openDashboardReader(file: string, options: ReaderOptions): Dashb
               } };
             if (single) return read({ ...ctx,
               legacyTerminal: schemaVersion >= 8 && calibrationMode === "auto" && terminalBinding(db, now).kind === "legacy" });
-            const fit = createDashboardFit(ctx, peers.length ? {
-              all: resolveAccount(db, schemaVersion, currentRevision, undefined, policy?.aliases, image?.ready).sources,
-              projected: image?.ready,
-              complete: (_key, period) => until == null || until <= period.start ? []
-                : [{ start: period.start, end: Math.min(until, period.end) }],
-            } : {});
-            return read(Object.freeze({ ...ctx, calibration: fit.calibration,
-              chargeFactor: fit.chargeFactor, accountIntervals: fit.intervals }));
+            // Per-account fitting is deferred; counter history still supplies pace.
+            return read(Object.freeze({ ...ctx, calibration: publishedOnly,
+              accountIntervals: () => [], counterOnlyPace: true }));
           }).deferred();
         });
       },

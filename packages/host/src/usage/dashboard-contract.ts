@@ -88,6 +88,7 @@ export type DashboardQueryContext = {
   /** Undefined on a local-only read, null if the enrolled collectors lack a common watermark. */
   readonly collectionThrough?: number | null;
   readonly legacyTerminal?: boolean;
+  readonly counterOnlyPace?: boolean;
   readonly chargeFactor?: DashboardFit["chargeFactor"];
   readonly accountIntervals?: DashboardFit["intervals"];
   db: Db; instanceId: string; revision: string; now: () => number;

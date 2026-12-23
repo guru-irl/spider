@@ -309,7 +309,7 @@ export function chargeFactors(ctx: DashboardQueryContext, rows: readonly Charge[
     const legacy = factors(ctx, rows.map(row => row.endpoint));
     return row => legacy.get(row.endpoint)!;
   }
-  if (!splitCharges(ctx)) return () => 1;
+  if (ctx.counterOnlyPace || !splitCharges(ctx)) return () => 1;
   const keys = sources.chargeKeys(rows.flatMap(row => row.id !== null && row.credits !== null ? [row.id] : []));
   const now = ctx.now();
   return ({ id, ts, credits, endpoint }) => {

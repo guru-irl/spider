@@ -32,6 +32,22 @@ it("lets the hub reject a receiving row mismatch before committing the home", as
   expect(f.launches.filter(item => item.id === OLD && item.machine === BOX)).toEqual([]);
 }, 90_000);
 
+it("restarts a first-moved agent after it writes work and Pi exits", async () => {
+  const f = await convertedFixture();
+  f.addOldWork();
+  const moved = await f.hub.services.relocate({ sessionId: OLD, destinationMachine: BOX });
+  expect(moved, JSON.stringify(moved)).toMatchObject({ ok: true, value: { home: { machineId: BOX, state: "running" } } });
+  const box = f.runtimes.get(BOX)!.options.ledger!.open(WORK_KEY);
+  commitChange(box, { project: WORK_KEY, sessionId: OLD }, { op: "add", operationId: "after-arrival",
+    goal: "Work after arrival", doneWhen: "Recorded", next: "Check" });
+  f.owners.set(OLD, []); // Pi exited, but the committed home remains running.
+  process.env.HOME = join(f.f.root, HUB); process.env.PI_CODING_AGENT_DIR = f.f.root;
+  const restarted = await f.hub.services.relocate({ sessionId: OLD, destinationMachine: BOX });
+  expect(restarted, JSON.stringify(restarted)).toMatchObject({ ok: true, value: { home: { machineId: BOX, state: "running" } } });
+  expect(f.owners.get(OLD)?.map(owner => owner.machine)).toEqual([BOX]);
+  expect(box.prepare("SELECT 1 FROM ledger_work WHERE session_id=? AND goal=?").get(OLD, "Work after arrival")).toBeDefined();
+}, 90_000);
+
 it("moves the same agent four times with new rows on both machines", async () => {
   const f = await convertedFixture();
   const hubStore = f.hub.options.ledger!.open(WORK_KEY), boxStore = f.runtimes.get(BOX)!.options.ledger!.open(WORK_KEY);

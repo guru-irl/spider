@@ -1,5 +1,6 @@
 import { afterEach, expect, it } from "vitest";
 import { openDashboardReader } from "../dashboard-reader.js";
+import { terminalBinding } from "../terminal-binding.js";
 import { OVERVIEW_V4_ROUTES } from "../query-overview-v4.js";
 import { CALIBRATION_V4_ROUTES } from "../query-calibration.js";
 import type { CalibrationData, OverviewDataV4 } from "../dashboard-v4-contract.js";
@@ -49,6 +50,22 @@ it("keeps the previous budget, warning and correction for a single local login w
   expect(switched.options.find(row => row.id === b)!.local).toBe(true);
   now += 3 * 60 * 60 * 1000;
   expect(reader.snapshot(ctx => ctx.accountOptions!().some(row => row.local))).toBe(false);
+});
+
+it.each([undefined, "", "   "])("keeps the budget after an earlier anonymous reading (%s)", login => {
+  const f = createDashboardFixture(false); closers.push(f.close);
+  const now = M + 3 * D + 1000;
+  f.ledger.insertCounter({ ts: M + D, creditsUsed: 10, accountLogin: "synthetic-a", resetDate: "2026-11-01", raw: {} });
+  f.ledger.insertCounter({ ts: M + 2 * D, creditsUsed: 20, accountLogin: login, resetDate: "2026-11-01", raw: {} });
+  f.ledger.insertCounter({ ts: M + 3 * D, creditsUsed: 30, accountLogin: "synthetic-a", resetDate: "2026-11-01", raw: {} });
+  const reader = openDashboardReader(f.file, { instanceId: "fixture", serverBuild: "fixture", now: () => now,
+    calibrationMode: () => "off", monthlyBudget: () => 25 })!;
+  closers.push(() => reader.close());
+  const overview = (account?: string) => reader.snapshot(ctx => OVERVIEW_V4_ROUTES[0]!.handle(ctx, new URLSearchParams()) as OverviewDataV4, account);
+  const account = reader.snapshot(ctx => ctx.accountOptions!()[0]!.id);
+  expect(terminalBinding(f.db, now).budgetBound).toBe(true);
+  expect(overview().pace).toMatchObject({ budget: 25, overBudget: true });
+  expect(overview(account).pace).toMatchObject({ budget: 25, overBudget: true });
 });
 
 it("signals the budget hint for zero or one login, not a mixed All view", () => {

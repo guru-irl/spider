@@ -51,7 +51,8 @@ export function terminalBinding(db: Db, now: number): TerminalBinding {
   latest.resetDate = new Date(series.resetEnd).toISOString().slice(0, 10);
   // The configuration has no payer field. A second login (even one with an
   // identical timestamp and balance) makes the configured budget ambiguous.
-  const budgetBound = !db.prepare("SELECT 1 FROM main.counter_snapshots WHERE lower(trim(account_login)) IS NOT ? LIMIT 1").get(series.account);
+  const budgetBound = !db.prepare(`SELECT 1 FROM main.counter_snapshots WHERE nullif(trim(account_login),'') IS NOT NULL
+    AND lower(trim(account_login)) IS NOT ? LIMIT 1`).get(series.account);
   // Earlier billing periods are safe; conflicting current-period resets are not.
   const legacy = !peer && budgetBound && !db.prepare(`SELECT 1 FROM main.counter_snapshots
     WHERE ts>=? AND substr(reset_date,1,10) IS NOT ? LIMIT 1`).get(period.start, latest.resetDate);

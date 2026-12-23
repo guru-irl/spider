@@ -124,7 +124,7 @@ export function openDashboardReader(file: string, options: ReaderOptions): Dashb
               () => terminalBinding(db, now).latest?.accountLogin);
             // An empty policy does not turn a single local history into a mixed view.
             const single = peers.length === 0 && resolved.scope.kind === "all" && !db.prepare(`SELECT DISTINCT lower(trim(account_login))
-              FROM counter_snapshots LIMIT 1 OFFSET 1`).get();
+              FROM counter_snapshots WHERE nullif(trim(account_login),'') IS NOT NULL LIMIT 1 OFFSET 1`).get();
             const binding = resolved.scope.kind === "account" && peers.length === 0 ? terminalBinding(db, now) : undefined;
             const selectedLegacy = calibrationMode === "auto" && binding?.kind === "legacy" &&
               !!resolved.sources.accountKey(binding.latest.accountLogin ?? null);

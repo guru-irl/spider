@@ -225,16 +225,23 @@ it("logs three deploy rounds with compact peer timings and change counts", async
 it.each([[0, false], [3, false], [3, true]] as const)("logs round boundaries without peer timing when an older hub returns code %i (operations: %s)", async (code, operations) => {
   const root = mkdtempSync(join(testTmpDir(), "legacy-sync-"));
   const log = vi.spyOn(console, "log").mockImplementation(() => {});
+  // The socket keeps real timers; only the pause before a retry is skipped.
+  const wait = globalThis.setTimeout, pauses: number[] = [];
+  const timer = vi.spyOn(globalThis, "setTimeout").mockImplementation(((run: () => void, ms?: number) => {
+    if (ms === 30_000) { pauses.push(ms); ms = 0; }
+    return wait(run, ms);
+  }) as typeof setTimeout);
   const umask = process.umask();
-  let hub: Awaited<ReturnType<typeof serveV0Control>> | undefined;
+  let hub: Awaited<ReturnType<typeof serveV0Control>> | undefined, rounds = 0;
   onTestFinished(async () => {
-    log.mockRestore(); process.umask(umask);
+    timer.mockRestore(); log.mockRestore(); process.umask(umask);
     try { await hub?.close(); } finally { rmSync(root, { recursive: true, force: true }); }
   });
   const unexpected = async () => { throw Error("Unexpected control request"); };
   hub = await serveV0Control(root, { relocate: unexpected, setHome: unexpected, async sync() {
-    const result = { code, reason: "not-for-the-deploy-log", operationId: "", home: null, epoch: null, repairCommand: null };
-    return { ...result, value: code === 0 ? { outcomes: [] } : !operations ? null : { outcomes: [
+    const failed = code !== 0 && rounds++ === 0;
+    const result = { code: failed ? code : 0 as const, reason: "not-for-the-deploy-log", operationId: "", home: null, epoch: null, repairCommand: null };
+    return { ...result, value: !failed ? { outcomes: [] } : !operations ? null : { outcomes: [
       { ...result, value: null, operationId: "op-1", operationKind: "import", causeCode: "SQLITE_BUSY" },
       { ...result, value: null, reason: "private-row-detail", operationId: "private/path", causeCode: "private-cause" },
       { ...result, value: null, reason: "Peer command failed (exit 7)", operationId: "op-2" },
@@ -242,13 +249,14 @@ it.each([[0, false], [3, false], [3, true]] as const)("logs round boundaries wit
   } });
   const running = runDeploySite({ root, dir: root, machine: mac, alias: "hub", agentDir: root,
     pkg: root, trial: true, controller: "", run: "fixture" }, "sync");
-  if (code === 0) await expect(running).resolves.toBeUndefined();
-  else await expect(running).rejects.toThrow("Synchronization needs attention");
+  await expect(running).resolves.toBeUndefined();
   const lines = log.mock.calls.map(args => args.join(" "));
-  expect(lines).toHaveLength(code === 0 ? 4 : 3);
+  expect(lines).toHaveLength(code === 0 ? 4 : 6);
+  expect(pauses).toEqual(code === 0 ? [] : [30_000]);
   expect(lines[0]).toMatch(/sync round=1 start=/);
-  if (code === 0) expect(lines.at(-1)).toMatch(/round=2 end=.*status=ok peerTiming=unavailable/);
-  else {
+  expect(lines.at(-1)).toMatch(/round=2 end=.*status=ok peerTiming=unavailable/);
+  if (code !== 0) {
+    expect(lines[3]).toBe("sync round=1 incomplete; retry 1 of 5");
     expect(lines[1]).toMatch(/round=1 end=.*status=failed peerTiming=unavailable/);
     expect(lines[2]).toBe("sync round=1 Synchronization needs attention code=3" + (operations
       ? ". Causes: SQLITE_BUSY. Operations: import: code=3 [SQLITE_BUSY] (op-1), code=3, Peer command failed (exit 7) (op-2)" : ""));

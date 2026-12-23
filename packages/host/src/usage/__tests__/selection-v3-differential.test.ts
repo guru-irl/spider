@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { openDb, type Db } from "@spider/db-core";
 import { migrateUsageLedger, USAGE_MIGRATIONS } from "../migrate.js";
 import { countedUsageSql, USAGE_LEASE_SCHEMA } from "../schema.js";
-import { DIMENSION_COLUMNS } from "../dimension-values.js";
+import { USAGE_V3_DIMENSION_COLUMNS as DIMENSION_COLUMNS } from "../schema-v3.js";
 import { countedUsageSql as baseCounted, USAGE_SCHEMA as BASE_V1, USAGE_SCHEMA_V2 as BASE_V2 } from "./fixtures/selection-v2-frozen.js";
 
 const SEQUENCES = Number(process.env.REVIEW_SEQ ?? 1);

@@ -9,7 +9,7 @@ if (!/^\d+$/.test(raw) || Number(raw) < 1 || Number(raw) > 65535) throw new Erro
 const site = resolve(root, ".spider/scratch/playwright/site");
 await build({ configFile: resolve(root, "vite.dashboard.config.mjs"), mode: "e2e", build: { outDir: site } });
 const assets = new Map();
-for (const file of ["index.html", "states.html", ...(await readdir(join(site, "assets"))).map(n => "assets/" + n)]) assets.set("/" + file, { body: await readFile(join(site, file)), type: file.endsWith(".html") ? "text/html; charset=utf-8" : file.endsWith(".js") ? "text/javascript; charset=utf-8" : "text/css; charset=utf-8" });
+for (const [url, file] of [["/index.html", "index.html"], ["/states.html", "__tests__/gallery/states.html"], ...(await readdir(join(site, "assets"))).map(n => ["/assets/" + n, "assets/" + n])]) assets.set(url, { body: await readFile(join(site, file)), type: file.endsWith(".html") ? "text/html; charset=utf-8" : file.endsWith(".js") ? "text/javascript; charset=utf-8" : "text/css; charset=utf-8" });
 const csp = "default-src 'none'; script-src 'self'; style-src 'self'; style-src-attr 'none'; font-src https://fonts.gstatic.com; connect-src 'self'; img-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; frame-ancestors 'none'";
 const server = createServer((req, res) => {
   res.setHeader("Content-Security-Policy", csp); res.setHeader("X-Content-Type-Options", "nosniff"); res.setHeader("Cache-Control", "no-store");

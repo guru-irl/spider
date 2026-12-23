@@ -35,7 +35,8 @@ const TOKEN_RULES = [
   ["ghp_", "[A-Za-z0-9_]{10,}", "github_personal_token"],
   ["ghu_", "[A-Za-z0-9_]{10,}", "github_user_token"],
   ["(?:gh[osr]_|github_pat_)", "[A-Za-z0-9_]{10,}", "github_token"],
-  ["npm_", "[A-Za-z0-9_]{10,}", "npm_token"],
+  // npm's own variables, such as npm_config_offline, share the prefix.
+  ["npm_", "(?!(?:config|package|lifecycle)_[a-z_]+(?![\\w-]))[A-Za-z0-9_]{10,}", "npm_token"],
   ["xoxb-", "[A-Za-z0-9_-]{10,}", "slack_bot_token"],
   ["xapp-", "[A-Za-z0-9_-]{10,}", "slack_app_token"],
   ["ntn_", "[A-Za-z0-9_]{10,}", "notion_token"],
@@ -246,7 +247,7 @@ function redactCommandValues(text: string): string {
     const flagName = flag?.toLowerCase();
     const isUser = (curl && client === "curl") || flagName === "user";
     if (!isUser && ((shortPassword && (!client || client === "curl")) || curl ||
-      (flag && (flagName!.startsWith("no-") || !(isCredentialName(flag) || SECRET_FLAG_SUFFIX.test(flag)))))) return undefined;
+      (flag && (/^no-|-store$/.test(flagName!) || !(isCredentialName(flag) || SECRET_FLAG_SUFFIX.test(flag)))))) return undefined;
     const span = valueSpan(text, matches.lastIndex);
     // A following option isn't the password of a flag with a missing argument.
     const followingFlag = /[\t ]$/.test(match[0]) && !match[0].includes("=");
@@ -352,7 +353,9 @@ function redactPairs(text: string): string {
     matches.lastIndex = span.next;
     if (header && AUTHORIZATION_NAME.test(name)) return headerReplacement(text, name.toLowerCase(), span);
     const value = text.slice(span.start, span.end);
-    if (ORDINARY_VALUE.test(value) || VARIABLE_REFERENCE.test(value) || /\((?:\))?$/.test(value)) return undefined;
+    // A quoted value with a dot or a call is text, not code.
+    const quotedText = span.start > after && /[.(]/.test(value);
+    if (VARIABLE_REFERENCE.test(value) || !quotedText && (ORDINARY_VALUE.test(value) || /\((?:\))?$/.test(value))) return undefined;
     return hideValue(text, span, ASSIGNMENT_MARKER);
   });
 }

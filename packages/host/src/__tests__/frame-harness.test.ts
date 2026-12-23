@@ -1,11 +1,11 @@
 // TUI frame-snapshot harness driven over a real scratch DB:
 // raw DB writes -> appendRunEvent/bus -> AgentStore -> footer and table.
-// The footer shows the agent name and status; the grid show activity.
+// The footer and table show the agent name without the activity text.
 // An identity theme keeps the rendered text ANSI-free for the assertions.
 import { afterAll, describe, expect, it } from "vitest";
 import { openDb, migrate, appendRunEvent, type Db } from "@spider/db-core";
 import { scratchDbPath, cleanupScratch } from "@spider/db-core/testutil";
-import { AgentStore, AgentFooter, AgentsTable, renderGridCell, type ThemeAdapter } from "@spider/ui";
+import { AgentStore, AgentFooter, AgentsTable, type ThemeAdapter } from "@spider/ui";
 import { createRunSource } from "../agents/run-source";
 
 const ANSI = /\x1b\[[0-9;]*m/g;
@@ -31,11 +31,6 @@ describe("TUI frame-snapshot harness (store -> footer render)", () => {
     const footer = new AgentFooter(store, idTheme);
     const table = new AgentsTable(store, { theme: idTheme, height: () => 10, drill() {}, close() {}, requestRender() {} });
     const frame = (): string => strip(footer.render(120).join("\n"));
-    const cell = (): string => {
-      const agent = store.snapshot().find((a) => a.runId === runId);
-      expect(agent).toBeDefined();
-      return strip(renderGridCell(idTheme, { agent: agent!, width: 120, height: 4, focused: false, pinned: false, now: Date.now() }).join("\n"));
-    };
 
     // --- lifecycle: start (running) ---
     db.prepare(
@@ -49,9 +44,9 @@ describe("TUI frame-snapshot harness (store -> footer render)", () => {
     appendRunEvent(db, { runId, sessionId, ts: now + 5, type: "tool_intent", tool: "grep", summary: "grepping repo for RunEventTailer" });
 
     const runningFrame = frame();
-    // The footer shows the name; the grid show live activity.
+    // The live surfaces show the name without tool output.
     expect(runningFrame).toContain("scout-alpha");
-    expect(cell()).toContain("grepping repo for RunEventTailer");
+    expect(table.render(120).join("\n")).toContain("scout-alpha");
     expect(runningFrame).not.toContain("grepping repo for RunEventTailer");
     // footer has NO status glyph anymore (status is colour-only)
     expect(runningFrame).not.toContain("✓");

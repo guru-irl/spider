@@ -1,11 +1,11 @@
 import { describe, expect, it } from "vitest";
-import type { ApiEnvelope } from "../dashboard-contract.js";
-import type { CalibrationData, DashboardPageContext } from "../dashboard-v4-contract.js";
-import { DashboardClientError, type DashboardClient } from "../web/client.js";
-import { mountCalibration } from "../web/calibration.js";
-import { mountCalibrationStates } from "../web/states-calibration.js";
-import { calibrationFixture, envelope, fixtureStateCases } from "./fixtures/redesign-contract.js";
-import { PlainDocument, descendants, elements, button, cellText, settle, type PlainElement } from "./fixtures/plain-dom.js";
+import type { ApiEnvelope } from "../../dashboard-contract.js";
+import type { CalibrationData, DashboardPageContext } from "../../dashboard-v4-contract.js";
+import { DashboardClientError, type DashboardClient } from "../client.js";
+import { mountCalibration } from "../calibration.js";
+import { mountCalibrationStates } from "./gallery/states-calibration.js";
+import { calibrationFixture, envelope, fixtureStateCases } from "../../__tests__/fixtures/redesign-contract.js";
+import { PlainDocument, descendants, elements, button, cellText, settle, type PlainElement } from "../../__tests__/fixtures/plain-dom.js";
 
 function setup(data = calibrationFixture(), get?: DashboardClient["get"]) {
   const document = new PlainDocument(), root = document.createElement("main"); document.body.append(root);

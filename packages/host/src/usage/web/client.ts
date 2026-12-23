@@ -13,7 +13,7 @@ export class DashboardClientError extends Error {
   constructor(readonly code: ApiErrorCode | "server-unavailable" | "timeout") { super(code); }
 }
 export function canRetry(error: unknown): boolean {
-  return !(error instanceof DashboardClientError && ["identity-unavailable", "invalid-query", "ledger-changed", "not-found"].includes(error.code));
+  return !(error instanceof DashboardClientError && ["invalid-query", "ledger-changed", "not-found"].includes(error.code));
 }
 /** Stop automatic refresh independently of the displayed recovery copy. */
 export function shouldStopPolling(error: unknown): boolean {
@@ -25,12 +25,11 @@ function allowed(path: string): boolean {
   if (!path.startsWith("/api/session/")) return false;
   try { return supportedDetailId(decodeURIComponent(path.slice(13))); } catch { return false; }
 }
-const codes = new Set<ApiErrorCode>(["identity-unavailable", "invalid-query", "ledger-changed", "not-found", "ledger-unavailable", "unsupported-schema", "busy", "unauthorized", "forbidden", "method-not-allowed", "response-limit", "rate-limited", "internal"]);
+const codes = new Set<ApiErrorCode>(["invalid-query", "ledger-changed", "not-found", "ledger-unavailable", "unsupported-schema", "busy", "unauthorized", "forbidden", "method-not-allowed", "response-limit", "rate-limited", "internal"]);
 export function errorCopy(error: unknown): string {
   const code = error instanceof DashboardClientError ? error.code : "internal";
   if (code === "not-found") return "Session not found";
   if (code === "server-unavailable" || code === "unauthorized") return "Run /usage again";
-  if (code === "identity-unavailable") return "Usage identity unavailable. Remove the ledger's salt file if it is unusable, wait five seconds, then refresh.";
   if (code === "invalid-query") return "Invalid usage query. Refresh to continue.";
   if (code === "ledger-changed") return "Usage changed. Refresh to continue.";
   if (code === "ledger-unavailable") return "Usage ledger unavailable. Retry after ingestion starts.";

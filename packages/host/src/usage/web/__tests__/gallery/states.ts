@@ -3,14 +3,14 @@ import "./states.css";
 import { mountOverviewStates, pageMount as overview } from "./states-overview.js";
 import { mountSessionStates, pageMount as session } from "./states-session.js";
 import { mountCalibrationStates, pageMount as calibration } from "./states-calibration.js";
-import { startDashboard } from "./app.js";
-import { defaultOverview } from "./navigation.js";
+import { startDashboard } from "../../app.js";
+import { defaultOverview } from "../../navigation.js";
 import { renderStateExamples } from "./state-examples.js";
-import { element } from "./dom.js";
-import { renderFlow } from "./flow.js";
+import { element } from "../../dom.js";
+import { renderFlow } from "../../flow.js";
 
-import type { FixtureStateCase } from "../__tests__/fixtures/redesign-contract.js";
-import type { DashboardPageMount, DashboardRouteV4, OverviewDataV4 } from "../dashboard-v4-contract.js";
+import type { FixtureStateCase } from "../../../__tests__/fixtures/redesign-contract.js";
+import type { DashboardPageMount, DashboardRouteV4, OverviewDataV4 } from "../../../dashboard-v4-contract.js";
 const mounts = { overview, session, calibration } satisfies Record<DashboardRouteV4["page"], DashboardPageMount>;
 async function componentStates(root: HTMLElement, cases: readonly FixtureStateCase[]): Promise<void> {
   const document = root.ownerDocument;

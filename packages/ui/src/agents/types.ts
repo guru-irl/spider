@@ -76,16 +76,6 @@ export function agentGlyph(theme: ThemeAdapter): string {
   return icon(theme.iconStyle, "agent");
 }
 
-/** Child reports mark failed tools with `✗` (stored in run events); older or current text icons may lead too. */
-const FAILURE_MARKERS = [...new Set(["✗", "\u{274C}", icon("text", "failure")])];
-
-export function activityText(theme: ThemeAdapter, text: string, isError: boolean | undefined): string {
-  if (isError === undefined) return text;
-  const marker = (isError ? FAILURE_MARKERS : [icon("text", "success")]).find(m => text.startsWith(`${m} `));
-  return marker ? icon(theme.iconStyle, isError ? "failure" : "success") + text.slice(marker.length) : text;
-}
-
-export interface GridLayout { rows: number; cols: number; perPage: number; pages: number; page: number; }
 export interface LineChange { index: number; line: string; }
 export interface LineDiff { changed: LineChange[]; removedFrom?: number; lengthChanged: boolean; }
 

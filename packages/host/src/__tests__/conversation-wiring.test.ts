@@ -10,7 +10,7 @@ import { controlConfig } from "../control.js";
 import { hostUnitPorts, withPiEvents } from "./fixtures/pi-events.js";
 
 it("offers conversation and around in the spider tool schema", () => {
-  expect(SPIDER_PARAMETERS.properties.kinds.items.enum).toContain("conversation");
+  expect(SPIDER_PARAMETERS.properties.kinds.items?.enum).toContain("conversation");
   expect(SPIDER_PARAMETERS.properties.around.type).toBe("string");
 });
 

@@ -41,7 +41,7 @@ export type Lease = {
   claimPoll(at: LeaseClock, intervalMs: number): boolean;
   recordError(at: LeaseClock, code: string): boolean;
   /** Fence and snapshot insert commit together, synchronously. No async adapter. */
-  saveIfCurrent(at: LeaseClock, snapshot: CounterSnapshot, poll?: PollClock): boolean;
+  saveIfCurrent(at: LeaseClock, snapshot: CounterSnapshot, poll?: PollClock, signInChanged?: boolean): boolean;
 };
 export type UsageNotice = { code: string; at: number };
 export type UsageLeaseInspection = {
@@ -238,7 +238,7 @@ export function createUsageLeaseStore(db: Db, insertCounter: (snapshot: CounterS
             if (current && failed) attemptId = undefined;
             return current;
           },
-          saveIfCurrent(clock, snapshot, poll) {
+          saveIfCurrent(clock, snapshot, poll, signInChanged = false) {
             const saved = transaction(() => {
               const now = sample(clock);
               if (!matches(read(name), now)) return false;
@@ -250,9 +250,9 @@ export function createUsageLeaseStore(db: Db, insertCounter: (snapshot: CounterS
                 const start = poll && db.prepare("SELECT started_at,start_mono FROM poll_attempts WHERE attempt_id=?")
                   .get(attemptId) as { started_at: number; start_mono: number } | undefined;
                 const bound = start && poll ? clockBound(start, poll, snapshot.ts, now, finishMono) : null;
-                const updated = db.prepare(`UPDATE poll_attempts SET state='ok',finished_at=?,finish_mono=?,uncertainty_ms=?,sampled_at=?,login=?,
+                const updated = db.prepare(`UPDATE poll_attempts SET source_sequence=source_sequence+?,state='ok',finished_at=?,finish_mono=?,uncertainty_ms=?,sampled_at=?,login=?,
                   credits_used=?,entitlement=?,remaining=?,reset_date=? WHERE attempt_id=? AND state='pending'`)
-                  .run(now, finishMono, bound, snapshot.ts, login?.trim() && login !== "[redacted]" ? login : null,
+                  .run(signInChanged ? 1 : 0, now, finishMono, bound, snapshot.ts, login?.trim() && login !== "[redacted]" ? login : null,
                     snapshot.creditsUsed, snapshot.entitlement ?? null, snapshot.remaining ?? null, snapshot.resetDate ?? null, attemptId);
                 if (!updated.changes) return false;
               }

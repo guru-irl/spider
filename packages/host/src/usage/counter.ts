@@ -125,7 +125,8 @@ export class CounterPoller {
   private leaseBusy = false;
   private busyBackoffMs = 1000;
   private pendingError: string | undefined;
-  private pendingSave: { lease: Lease; epoch: number; snapshot: CounterSnapshot; clock?: PollClock } | undefined;
+  private pendingSave: { lease: Lease; epoch: number; snapshot: CounterSnapshot; clock?: PollClock; signInChanged: boolean } | undefined;
+  private lastSignIn: string | undefined;
   private current: CounterState;
 
   constructor(private readonly options: CounterPollerOptions) {
@@ -284,7 +285,7 @@ export class CounterPoller {
           if (pending.lease !== lease || pending.epoch !== this.epoch) this.pendingSave = undefined;
           else {
             try {
-              if (lease.saveIfCurrent(this.options.now, pending.snapshot, pending.clock)) this.saved(pending.snapshot);
+              if (lease.saveIfCurrent(this.options.now, pending.snapshot, pending.clock, pending.signInChanged)) this.saved(pending.snapshot);
               else this.fail("lease-lost");
             } catch (error) {
               if (error instanceof UsageLeaseError && error.code === "lease-busy") this.fail("lease-busy");
@@ -331,6 +332,9 @@ export class CounterPoller {
     this.current.lastAttemptAt = at;
     const token = readCopilotOAuthToken(this.options.authPath);
     if (!token) { this.fail("missing-auth"); return; }
+    // Pi preserves refresh across access-token refreshes; a new sign-in changes it.
+    const signInChanged = this.lastSignIn !== undefined && this.lastSignIn !== token;
+    this.lastSignIn = token;
     const controller = new AbortController(); this.controller = controller;
     let timedOut = false;
     const deadline = setTimeout(() => { timedOut = true; controller.abort(); }, DEADLINE_MS); deadline.unref?.();
@@ -367,11 +371,11 @@ export class CounterPoller {
       if (!snapshot) { this.fail("missing-counter"); return; }
       if (!authorized()) { if (epoch === this.epoch) this.fail("lease-lost"); return; }
       try {
-        if (!lease.saveIfCurrent(this.options.now, snapshot, clock)) { if (epoch === this.epoch) this.fail("lease-lost"); return; }
+        if (!lease.saveIfCurrent(this.options.now, snapshot, clock, signInChanged)) { if (epoch === this.epoch) this.fail("lease-lost"); return; }
       } catch (error) {
         if (epoch === this.epoch) {
           if (error instanceof UsageLeaseError && error.code === "lease-busy") {
-            this.pendingSave = { lease, epoch, snapshot, clock }; this.fail("lease-busy");
+            this.pendingSave = { lease, epoch, snapshot, clock, signInChanged }; this.fail("lease-busy");
           }
           this.fail("save-failed");
         }

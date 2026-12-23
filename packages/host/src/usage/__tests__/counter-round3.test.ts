@@ -25,7 +25,7 @@ function setup(fetch: typeof globalThis.fetch = ok as typeof globalThis.fetch, l
   if (!ledger) cleanup.push(() => l.close());
   const poller = new CounterPoller({ authPath, ledger: l, isChild: false, enabled: true, now: () => Date.now(), fetch });
   cleanup.push(() => poller.stop());
-  return { poller, ledger: l, file };
+  return { poller, ledger: l, file, authPath };
 }
 const settle = () => vi.advanceTimersByTimeAsync(0);
 const row = (file: string) => { const d = new Database(file, { readonly: true }); try { return d.prepare("SELECT owner, token, acquired_at, expires_at, next_due_at, last_error_code, notice_code, notice_at FROM leases WHERE name='counter'").get() as Record<string, unknown>; } finally { d.close(); } };
@@ -291,6 +291,23 @@ function attempts(file: string) {
     return db.prepare("SELECT * FROM poll_attempts ORDER BY source_sequence").all() as Record<string, unknown>[];
   } finally { db.close(); }
 }
+
+it("breaks the poll sequence on a new sign-in, not an access refresh", async () => {
+  const { poller, file, authPath } = setup();
+  const signIn = (refresh: string, access: string) => writeFileSync(authPath, JSON.stringify({
+    "github-copilot": { type: "oauth", refresh, access, expires: 0 },
+  }));
+  poller.start(); await settle();
+  signIn("synthetic-refresh", "refreshed-access");
+  await vi.advanceTimersByTimeAsync(600000);
+  signIn("new-synthetic-refresh", "new-access");
+  await vi.advanceTimersByTimeAsync(600000);
+  await vi.advanceTimersByTimeAsync(600000);
+  const history = attempts(file);
+  expect(history.map(a => a.source_sequence)).toEqual([1, 2, 4, 5]);
+  expect(history.map(a => a.state)).toEqual(["ok", "ok", "ok", "ok"]);
+  expect(JSON.stringify(history)).not.toContain("synthetic-refresh");
+});
 
 it("keeps a failed poll after the next success clears the lease error", async () => {
   let first = true;

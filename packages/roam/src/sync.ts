@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { beginPhase, SyncTimings, type PeerSyncTiming, type SyncTiming } from "./sync-timing";
 import { isPlanned, readUpgrade } from "@spider/db-core/roam/upgrade-state";
 import { assertDispatch, dispatchPeers } from "./peer-policy";
+import { isJoinedPair } from "./unplanned-join";
 import { assertPeerAdmitted, checkHub, checkReply, checkStep, checkDelivery, checkPrefixReady, GlobalProofFailures, HistoryRequired, proofFrameBytes, proveStore, sealedThrough, upgradePlan } from "./ledger-upgrade-sync";
 import type { Pin, Plan } from "@spider/db-core/roam/upgrade-contracts";
 import type { ExchangeSeed } from "./ledger-upgrade-contracts";
@@ -837,8 +838,8 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       await flushJoinedGlobal(peer, round, results, observe);
       if (plan && globalReady && object(discovery.linked)) {
         const pending = loadPeerState(globalDb, peer.machineId, config.limits.targetBatchBytes).pending;
-        for (const { key } of listStoreLinks(globalDb)) {
-          if (plannedKey(key) || !Object.hasOwn(discovery.linked, key)) continue;
+        for (const { key, streamId } of listStoreLinks(globalDb)) {
+          if (plannedKey(key) || !Object.hasOwn(discovery.linked, key) || !isJoinedPair(globalDb, peer.machineId, key, streamId)) continue;
           let phase: SyncPhase = "pull";
           try {
             assertNotRevoked(peer);
@@ -1018,7 +1019,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
     const round = Promise.all(dispatchPeers(config).filter(admitted).map(peer => queuePeer(timings.peer(peer.machineId), async () => {
       if (ports.revocationDb && syncHandshake(ports.revocationDb, peer.machineId).kind === "retire-only") return [peer.machineId, new Error("peer-revoked")] as const;
       try {
-        const candidates = Object.fromEntries(links.filter(link => !plan || !isPlanned(plan, peer.machineId, link.key)).map(link => [link.key, link.streamId]));
+        const candidates = Object.fromEntries(links.filter(link => !isPlanned(plan!, peer.machineId, link.key) && isJoinedPair(globalDb, peer.machineId, link.key, link.streamId)).map(link => [link.key, link.streamId]));
         const discovery = await remote(peer, "stores", Object.keys(candidates).length ? { links: candidates } : {}); handshake(discovery, peer);
         const ungathered = parseUngathered(discovery.ungathered).filter(store => !plan || !store.key || isPlanned(plan, peer.machineId, store.key));
         updatePeerState(peer, state => { state.ungathered = ungathered; state.pulled = false; state.readablePulled = false; });

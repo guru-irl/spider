@@ -1,13 +1,25 @@
 import { openDbReadOnly, type Db } from "@spider/db-core";
 import { parseRoamJson, storeScope } from "@spider/db-core/roam/codec";
 import { readScopedStoreIdentity } from "@spider/db-core/roam/scoped-prefix";
+import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import { openLinkedStore, readStoreLink } from "@spider/db-core/roam/store-links";
 import { assertPlannedStore, isPlanned, readBinding, readUpgrade } from "@spider/db-core/roam/upgrade-state";
-import type { StoreKey } from "@spider/db-core/roam/types";
+import type { MachineId, StoreKey } from "@spider/db-core/roam/types";
 import { isDeepStrictEqual } from "node:util";
 import { assertDispatch } from "./peer-policy";
 import { assertPeerAdmitted, sealedThrough, upgradePlan } from "./ledger-upgrade-sync";
 import type { Operation, Peer, RoamConfig, Transport } from "./contracts";
+
+const pairName = (machine: MachineId, key: StoreKey) => JSON.stringify([machine, key]);
+
+/** Only a completed join lets the hub exchange an unplanned store. A peer's own claim does not. */
+export function isJoinedPair(globalDb: Db, machine: MachineId, key: StoreKey, stream: string): boolean {
+  return readLocal<{ stream?: unknown }>(globalDb, "unplanned-pair", pairName(machine, key))?.stream === stream;
+}
+
+export function recordJoinedPair(globalDb: Db, machine: MachineId, key: StoreKey, stream: string): void {
+  globalDb.raw.transaction(() => writeLocal(globalDb, "unplanned-pair", pairName(machine, key), { stream })).immediate();
+}
 
 export async function joinUnplannedStore(input: { config: RoamConfig; globalDb: Db; peer: Peer; key: StoreKey;
   transport: Transport; operationId: string }): Promise<{ through: number; warning: string }> {
@@ -48,5 +60,6 @@ export async function joinUnplannedStore(input: { config: RoamConfig; globalDb: 
   const checked = openLinkedStore(globalDb, current, openDbReadOnly);
   try { if (readScopedStoreIdentity(checked).instance !== args.instance) throw new Error("Hub store identity changed"); }
   finally { checked.close(); }
+  recordJoinedPair(globalDb, peer.machineId, key, args.stream as string);
   return { through: args.through as number, warning: "Rows at or below the sealed cut are not sent to this receiver; later changes sync normally." };
 }

@@ -12,6 +12,7 @@ import { assignStoreKey } from "@spider/db-core/roam/ledger-seed";
 import { ensurePrivateStoreLink } from "@spider/db-core/roam/repo-map";
 import type { StoreKey } from "@spider/db-core/roam/types";
 import { enableMemoryCapture } from "@spider/db-core/roam/seed";
+import { recordJoinedPair } from "../unplanned-join";
 import { assertStoreMayCreate, isPlanned, readPlan, readUpgrade, recordHubUnplanned } from "@spider/db-core/roam/upgrade-state";
 import { loadPeerState } from "../peer-state";
 import { safeControlOutcome } from "../commands";
@@ -20,7 +21,7 @@ import type { Peer } from "../contracts";
 
 describe("unplanned store sync", () => {
 
-function unplannedRepo(f: Fixture, key: StoreKey, machine = BOX, linkOnBox = true) {
+function unplannedRepo(f: Fixture, key: StoreKey, machine = BOX, linkOnBox = true, joined = true) {
   const global = f.runtimes.get(machine)!.options.globalDb;
   expect(isPlanned(readPlan(f.hub.options.globalDb), machine, key)).toBe(false);
   const hubDb = f.hub.options.globalDb;
@@ -47,6 +48,7 @@ function unplannedRepo(f: Fixture, key: StoreKey, machine = BOX, linkOnBox = tru
       recordHubUnplanned(global, key, { hub: HUB, instance, stream: stream!, file: box });
     }).immediate();
   } finally { db.close(); }
+  if (linkOnBox && joined) recordJoinedPair(hubDb, machine, key, readStoreLink(hubDb, key)!.streamId);
   return { hub, box };
 }
 
@@ -121,6 +123,17 @@ it("syncs linked unplanned stores both ways and stays quiet on the next round", 
   expect(await f.hub.sync.sync(BOX)).toEqual([]);
   expect(f.dataCalls.filter(call => call.machine === BOX && (call.kind === "stores" || call.key === key || call.key === secondKey || call.key === "repo:unlinked-copy")))
     .toEqual([{ machine: BOX, kind: "stores", key: undefined }]);
+}, 60_000);
+
+it("sends nothing to a box that claims a store it never joined", async () => {
+  const f = await convertedFixture(), claimed = unplannedRepo(f, "repo:claimed-only", BOX, true, false);
+  putMemory(claimed.hub, "private to the hub"); putMemory(claimed.box, "from the claimant");
+  expect((await f.hub.sync.sync(BOX)).filter(row => row.code)).toEqual([]);
+  expect(memoryAt(claimed.box)).toEqual(["from the claimant"]);
+  expect(memoryAt(claimed.hub)).toEqual(["private to the hub"]);
+  recordJoinedPair(f.hub.options.globalDb, BOX, "repo:claimed-only", readStoreLink(f.hub.options.globalDb, "repo:claimed-only")!.streamId);
+  await f.hub.sync.sync(BOX);
+  expect(memoryAt(claimed.box)).toContain("private to the hub");
 }, 60_000);
 
 it("reports a broken unplanned pair without blocking the planned pair or another linked store", async () => {

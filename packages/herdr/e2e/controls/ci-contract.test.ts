@@ -151,7 +151,7 @@ describe('headless story matrix', () => {
     const selection = step(prepare, 'Select stories');
     const root = mkdtempSync(join(process.cwd(), '.spider/scratch/deployed-contract-'));
     onTestFinished(() => rmSync(root, { recursive: true, force: true }));
-    for (const [stories, revision] of [['R24-upgrade-hub,R24-upgrade-box', 'aa6cb8f0da5e77ac94d7330fa4bc8d7928ae7597'], ['R24', '']]) {
+    for (const [stories, revision] of [['R24-upgrade-hub,R24-upgrade-box', '8121e44c9d9835fdaafbadb11496738ee5d7c01a'], ['R24', '']]) {
       const output = join(root, 'selection');
       writeFileSync(output, '');
       const result = spawnSync('bash', ['-e', '-o', 'pipefail', '-c', selection.run!], {

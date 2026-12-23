@@ -385,7 +385,7 @@ async function routeLoss(suite: Suite): Promise<void> {
   await waitFor('the lost generation is no longer available at the hub', () => currentHubLinkGeneration(hub.root, box.machineId),
     value => value === null, deadline(20_000));
   const unavailable = await runLinkTool(suite, hub.pi, 'route-absent', { action: 'send', to: qualified(box), message: 'route unavailable' });
-  expect(unavailable.details).toMatchObject({ error: true, code: 'upgrade-required' });
+  expect(unavailable.details).toMatchObject({ error: true, code: 'unreachable' });
   await fixture.changeRoute(true);
   const generation = await fixture.negotiate(boxPin, hubPin, retired);
   expect(generation).not.toBe(retired);

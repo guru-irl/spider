@@ -109,7 +109,7 @@ If the Spider footer is unavailable, replaced, or disabled with `usage.footer: f
 
 ## Include other machines
 
-Collection is local by default. The hub can pull bounded pages of usage metadata over its existing enrolled connection. No new listener, reverse connection or Copilot credential is needed. The dashboard does not fetch transcripts. Each box must opt in, and the hub must list each permitted box explicitly.
+Collection is local by default. The hub can pull bounded pages of usage metadata over its existing enrolled connection. No new listener, reverse connection or Copilot credential is needed. The dashboard does not fetch transcripts. When sharing is on, your GitHub login name travels between your machines with usage readings. Each box must opt in, and the hub must list each permitted box explicitly.
 
 1. Before upgrading, stop the old usage writers and back up each `usage.db` with a consistent SQLite backup. Upgrade all readers and writers together. Older builds cannot read the new format. Rollback requires restoring the matching backup, not changing a version number.
 2. Start collection on each participating machine. Check that an interactive parent has account polling enabled. A successful connection alone does not mean the machine is collecting usage.

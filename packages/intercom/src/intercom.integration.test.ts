@@ -3592,6 +3592,11 @@ test("presence carries context usage to peers, and an explicit null clears a sta
     assert.equal(p?.contextTokens, undefined);
     // contextWindow (the denominator, not nulled here) is retained.
     assert.equal(p?.contextWindow, 200000);
+    planner.updatePresence({ contextWindow: null });
+    await planner.send(orchestrator.sessionId!, { text: "flush" });
+    sessions = await orchestrator.listSessions();
+    p = sessions.find(s => s.id === planner.sessionId);
+    assert.equal(p?.contextWindow, undefined);
   } finally {
     await cleanup();
   }

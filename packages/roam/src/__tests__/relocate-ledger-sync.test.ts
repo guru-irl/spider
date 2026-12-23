@@ -346,7 +346,7 @@ it("releases a new hub session after conversion without changing the original re
     operation: randomUUID(), generation, manifest, cuts: [cut], results: [proof.value] });
   expect(observed).toMatchObject({ kind: "verify", ack: { cuts: [cut] } });
   expect(source.globalDb.prepare("SELECT * FROM session_homes WHERE session_id=?").get(id)).toBeUndefined();
-  expect(seedSession(source.db, id, 1, key, 65536).complete).toBe(true);
+  expect(seedSession(source.db, id, 1, key, 65536, source.globalDb).complete).toBe(true);
   expect((await sync.sync()).filter(r => r.code)).toEqual([]);
 });
 
@@ -359,7 +359,7 @@ it.each([false, true])("moves work written before the first proof round, restart
   const receipt = commitChange(target.db, owner, { op: "add", operationId: "before-proof", goal: "own work",
     doneWhen: "Verified", next: "Check" });
   expect(target.db.prepare("SELECT count(*) FROM roam_changes WHERE writer_session=? AND entity LIKE 'ledger_%'").pluck().get(id)).toBe(0);
-  expect(seedSession(target.db, id, 1, key, 65536).complete).toBe(true);
+  expect(seedSession(target.db, id, 1, key, 65536, target.globalDb).complete).toBe(true);
   expect((await sync.sync()).filter(r => r.code)).toEqual([]);
   expect(source.db.prepare("SELECT id FROM ledger_work WHERE session_id=?").pluck().all(id)).toEqual([receipt.id]);
   source.globalDb.prepare(`INSERT INTO session_homes(session_id,machine_id,epoch,move_id,updated_at,state,destination)
@@ -430,7 +430,7 @@ it.each(["running", null])("requires the hub's initial box assignment before rel
   expect(readRelease(source.globalDb, key, id)).toBeUndefined();
   source.globalDb.prepare(`INSERT INTO session_homes(session_id,machine_id,epoch,move_id,updated_at,state,destination)
     VALUES (?,?,1,NULL,1,?,NULL)`).run(id, box, state);
-  expect(seedSession(target.db, id, 1, key, 65536).complete).toBe(true);
+  expect(seedSession(target.db, id, 1, key, 65536, target.globalDb).complete).toBe(true);
   expect((await sync.sync()).filter(r => r.code)).toEqual([]);
   const local = readRoot(target.db, key, id);
   expect(local).toMatchObject({ kind: "home", value: { count: 0, epoch: 1, home: { machine: box } } });
@@ -741,7 +741,7 @@ function enrollNative(globalDb: Db, db: Db, directory: string, projectKey: strin
   const original = readRoot(db, projectKey, root);
   expect(original).toMatchObject({ kind: "native", enrollment: null });
   let complete = false;
-  for (let page = 0; !complete && page < 8; page++) complete = seedSession(db, root, 1, key, 1).complete;
+  for (let page = 0; !complete && page < 8; page++) complete = seedSession(db, root, 1, key, 1, globalDb).complete;
   expect(complete).toBe(true);
   expect(readRoot(db, projectKey, root)).toEqual(original);
   expect(readRoot(db, key, root)).toMatchObject({ kind: "native", enrollment: { count: empty ? 0 : 1 } });
@@ -794,7 +794,7 @@ it("enrolls and activates native work edited before its first roaming proof", as
   expect(edit.revision).toBe(2);
   expect(db.prepare("SELECT count(*) FROM roam_changes WHERE entity LIKE 'ledger_%'").pluck().get()).toBe(0);
   const { authorize, homes, gate, request } = enrollNative(globalDb, db, directory, projectKey, false);
-  expect(seedSession(db, root, 1, key, 65536).complete).toBe(true);
+  expect(seedSession(db, root, 1, key, 65536, globalDb).complete).toBe(true);
   expect(db.prepare("SELECT id FROM ledger_work WHERE session_id=?").pluck().all(root)).toEqual([id]);
   expect(readWork(db, { project: key, sessionId: root }, id)).toMatchObject({ revision: 2, checkpoint: "Checked" });
   authorize();

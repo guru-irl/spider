@@ -1,6 +1,6 @@
 import { dispatchPeers } from "../peer-policy";
 import { createLedgerGate, withLedgerOperation } from "./ledger-gate";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { lstatSync, realpathSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -12,7 +12,13 @@ import { withProcessLock } from "@spider/herdr/sessions/registry";
 import { isMachineId } from "../machine-id";
 import { loadHerdrConfig } from "../host-config";
 import { sameIntercomRoute } from "./intercom-routes";
-import { writeLocal } from "@spider/db-core/roam/local-state";
+import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
+import { parseRoamJson } from "@spider/db-core/roam/codec";
+import { openDbReadOnly } from "@spider/db-core";
+import { listStoreLinks, readStoreLink } from "@spider/db-core/roam/store-links";
+import { isPlanned, isUnprovedSeed, readPlan, readRelease, readUpgrade } from "@spider/db-core/roam/upgrade-state";
+import { joinUnplannedStore } from "../unplanned-join";
+import { assertPeerAdmitted } from "../ledger-upgrade-sync";
 import type { MachineId } from "@spider/db-core/roam/types";
 import { resolveParticipantPi } from "../launcher";
 import { pullArtifact, retryMoveArtifact, stageArtifact, transferArtifact } from "../artifacts";
@@ -22,8 +28,8 @@ import { MovePeerRefusal } from "../peer-errors";
 import type { CallOptions, Peer } from "../contracts";
 import { resolveControlMachine } from "../commands";
 import { createRelocateJournal, errorDiagnostic, json, parseMoveStoreLinks, parseContextCapture, parseContextInstall, parseContextPlan, parseHome, parsePreparedCapture, preparedDeltaLimit, preparedHeaderLimit, parsePlacement, parsePlacementV1, parseStartupRowsProof, text, object } from "./journal";
-import { callV0, createV0ArtifactTransport, decodeStopObservation, handleRelocateAgent, refusal, reviewLocalCheckout } from "./remote";
-import { createLocalRuntime, exactHome, requestLocalStop, SessionSeedBusy, seedBusyRefusal } from "./local";
+import { callV0, createV0ArtifactTransport, createV0SyncTransport, decodeStopObservation, handleRelocateAgent, refusal, reviewLocalCheckout } from "./remote";
+import { createLocalRuntime, exactHome, requestLocalStop, SessionSeedBusy, seedBusyRefusal, seedLocalWorktree } from "./local";
 import { captureContextSession, installContextArrival, rebuildContextReturn, stageContextArrival, stagingRoot, stopContextSource } from "./transfer";
 import { inspectNativeMoveSource, prepareNativeMoveSource, bindNativeMoveSource, nativeReturnLogicalPath, verifiedHubProjectPath } from "./ordinary-source";
 import { assertContextMoving, assertPinnedMoveLinks, contextMovingHome, authorizeContextDestination, inspectContextSource, localContextPlacement, moveMachineRole, nativeReturnPlacement, wireContextPlan } from "./context-placement";
@@ -211,6 +217,52 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
       return refusal(error.code, error.message, "Resolve the refusal on the box before resuming the move.");
     return moveFailure(error, refusal("transfer-failed", fallback));
   }
+  async function joinMissingStores(placement: PlacementV1, machineId: MachineId, moveId: RelocateId): Promise<void> {
+    if (!options.globalDb.prepare("SELECT 1 FROM roam_ledger_upgrade WHERE k='[\"plan\"]'").get()) return;
+    const plan = readPlan(options.globalDb);
+    const keys = placement.stores.filter(key => !isPlanned(plan, machineId, key));
+    if (!keys.length) return;
+    assertPeerAdmitted(options.globalDb, machineId);
+    const target = dispatchPeers(options.config).find(candidate => candidate.machineId === machineId);
+    if (!target) throw new Error("Unplanned destination is not enrolled");
+    const links = Object.fromEntries(keys.map(key => {
+      const link = readStoreLink(options.globalDb, key);
+      if (!link) throw new Error("Unplanned source store is not linked");
+      return [key, link.streamId];
+    }));
+    const transport = createV0SyncTransport(options.transport), id = randomUUID();
+    const operation = { id, machineId, expectedEpoch: null, kind: "stores", args: { links } };
+    const handle = await transport.resolve(target);
+    if (!isDeepStrictEqual(handle, target)) throw new Error("Destination identity changed");
+    const bytes = await transport.exec(handle, ["roam", "agent", JSON.stringify(operation)],
+      { timeoutMs: options.limits.controlMs, maxBytes: options.limits.replyBytes });
+    if (!Buffer.isBuffer(bytes) || bytes.length > options.limits.replyBytes) throw new Error("Invalid store inventory reply");
+    const reply = object(parseRoamJson(new TextDecoder("utf-8", { fatal: true }).decode(bytes)));
+    const inventory = object(reply.value), linked = object(inventory.linked);
+    if (reply.code !== 0 || reply.operationId !== id || inventory.protocol !== 1 || inventory.machineId !== machineId ||
+        !Array.isArray(inventory.stores)) throw new Error("Unproved store inventory");
+    for (const key of keys) {
+      const recordKey = JSON.stringify([machineId, key]);
+      const saved = readLocal<{ id: string }>(options.globalDb, "unplanned-join-operation", recordKey);
+      if (Object.hasOwn(linked, key) && saved === undefined) continue;
+      if (!Object.hasOwn(linked, key) && inventory.stores.includes(key)) throw new Error("Destination store exists without a verified link");
+      const operationId = options.globalDb.raw.transaction(() => {
+        const saved = readLocal<{ id: string }>(options.globalDb, "unplanned-join-operation", recordKey);
+        if (saved !== undefined) {
+          if (!saved || typeof saved.id !== "string" || !/^v0-[a-zA-Z0-9._-]{1,120}$/.test(saved.id)) throw new Error("Invalid saved join operation");
+          return saved.id;
+        }
+        const digest = createHash("sha256").update(recordKey).digest("hex").slice(0, 16);
+        const next = `${moveId}-${digest}`;
+        writeLocal(options.globalDb, "unplanned-join-operation", recordKey, { id: next });
+        return next;
+      }).immediate();
+      const joined = await joinUnplannedStore({ config: options.config, globalDb: options.globalDb, peer: target, key, transport, operationId });
+      if (joined.through > 0) process.stderr.write(`Roaming: ${joined.warning}\n`);
+    }
+    if ((await options.sync.sync(machineId)).some(result => result.code !== 0))
+      throw new MoveRefusal("home-unavailable", "The new receiver could not synchronize its history before the move.");
+  }
   async function check(request: Parameters<RelocatePorts["check"]>[0], source: SettledHome, moveId: RelocateId,
     verifyStopped?: (home: StoppedHome) => Promise<V0Result<void>>): Promise<V0Result<ContextRelocatePlan>> {
     if (!hub || moveMachineRole(options) !== "hub") return refusal("mac-required", "Relocation must run on the enrolled hub.", "Run spider roam relocate on the Mac.");
@@ -248,21 +300,28 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
           return refusal("home-conflict", "The box source placement has a different identity.");
       }
       if (!placement.logicalPath) return cannotMoveLegacy();
+      const release = readRelease(options.globalDb, placement.stores[0], source.sessionId);
+      const upgrade = readUpgrade(options.globalDb);
+      const compareRows = !release && upgrade.kind !== "fresh" && upgrade.kind !== "noLegacy";
       let destination: PlacementV1;
       if (request.destinationMachine === hubMachineId) {
         destination = nativeReturnPlacement(placement, options);
       } else {
+        await joinMissingStores(placement, request.destinationMachine, moveId);
         const target: MoveTargetRequest = { moveId, sessionId: source.sessionId, sourceMachine: source.machineId,
-          expectedEpoch: source.epoch, logicalPath: placement.logicalPath, stores: placement.stores, ...(verifiedHubProject && { verifiedHubProject }) };
+          expectedEpoch: source.epoch, logicalPath: placement.logicalPath, stores: placement.stores, ...(verifiedHubProject && { verifiedHubProject }),
+          ...(compareRows && { requireLinks: true }) };
         const reply = await rpc(request.destinationMachine, { version: 1, kind: "destination", hubMachineId, target }); if (!reply.ok) return reply;
         destination = parsePlacementV1(reply.value.placement);
         if (destination.machineId !== request.destinationMachine || destination.nativeOrigin !== null)
           return refusal("home-conflict", "The destination returned a different placement.");
       }
-      const startupRows = source.machineId === hubMachineId ? destinationAvailable.value.startupRows : undefined;
+      // Released moves need a contiguous cursor. Compared moves need every row.
+      // Sparse startup rows provide neither guarantee.
+      const startupRows = source.machineId === hubMachineId && !release && !compareRows ? destinationAvailable.value.startupRows : undefined;
       if (startupRows) prepareStartupIndex(placement, options);
       const plan = parseContextPlan({ version: 1, moveId, source, sourcePlacement: placement, destinationPlacement: destination,
-        startedAt: options.clock.now(), ...(startupRows && { startupRows }) });
+        startedAt: options.clock.now(), ...(startupRows && { startupRows }), ...(compareRows && { compareRows: true }) });
       const handle = sourceAvailable.value.peer;
       if (sourceAvailable.value.preparedTail === 1 && handle && preparedSource && dispatchPeers(options.config).some(p => sameIntercomRoute(p, handle))) {
         const hint = object(preparedSource), { size, headerBytes } = hint;
@@ -424,6 +483,50 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
     if(!hub)throw new Error("Only the hub may mutate a v0 home");return withProcessLock(join(options.root,"roam","v0-locks"),id,() => withLedgerOperation(run),{timeoutMs:options.limits.controlMs});
   },...machines};
   const ports:ExactRelocatePorts={...shared,journal,initialSource,check,contextOnlyMove:true,
+    async prepareFirstMove(request, home) {
+      if (!hub || !options.config.enabled || !options.ledger || request.destinationMachine === sourceMachine ||
+          home && (home.machineId !== sourceMachine || home.state !== "running" || home.epoch !== 1 || home.moveId))
+        return { ok: true, value: undefined };
+      try {
+        if (!("manifest" in readUpgrade(options.globalDb))) return { ok: true, value: undefined };
+        const plan = readPlan(options.globalDb), root = request.sessionId;
+        if (plan.holders.some(pin => pin.machine === plan.hub && pin.key.startsWith("worktree:") && readRelease(options.globalDb, pin.key, root)))
+          return { ok: true, value: undefined };
+        const candidatesFor = () => listStoreLinks(options.globalDb).filter(link => link.key.startsWith("worktree:")).flatMap(link => {
+          const db = options.ledger!.open(link.key);
+          return db.prepare("SELECT 1 FROM sessions WHERE id=?").get(root) ? [{ key: link.key, db }] : [];
+        });
+        let candidates = candidatesFor();
+        if (!candidates.length) {
+          const native = await inspectNativeMoveSource(root, options);
+          if (!native.ok) return native;
+          const local = openDbReadOnly(native.value.project.dbPath);
+          if (!local) throw new Error("Native source store is unavailable");
+          try {
+            const proof = readUpgrade(local);
+            if ("manifest" in proof && proof.sessions?.includes(root)) return refusal("home-unavailable",
+              "This session was in an unplanned folder before the upgrade.",
+              "Keep the session on its current machine; moving this history to an unplanned store is not supported yet.");
+          } finally { local.close(); }
+          const source = home ?? { sessionId: root, machineId: sourceMachine, epoch: 1, state: "running" as const,
+            destination: null, moveId: null, updatedAt: 0 };
+          bindNativeMoveSource(native.value, source, options);
+          candidates = candidatesFor();
+        }
+        if (candidates.length !== 1 || !isUnprovedSeed(candidates[0].db, candidates[0].key, root))
+          return { ok: true, value: undefined };
+        const checkHome = async () => {
+          if (!isDeepStrictEqual(await options.homes.read(root), home)) throw new Error("Session home changed during preparation");
+        };
+        await checkHome();
+        await seedLocalWorktree(candidates[0].db, candidates[0].key, root, 1, options, checkHome);
+        await checkHome();
+        return await sync(request.destinationMachine);
+      } catch (error) {
+        return error instanceof SessionSeedBusy ? seedBusyRefusal(error) : refusal("home-unavailable",
+          "The session could not be prepared for its first move.", "Run spider roam doctor on the hub before retrying.");
+      }
+    },
     publishHome: (home, machine) => machines.publishHome(home, machine, true, true),
     activate: (home, placement) => machines.activate(home, placement, placement.version === 1),
     async readExactHome(id) { return readExactHome(options.globalDb, id); },

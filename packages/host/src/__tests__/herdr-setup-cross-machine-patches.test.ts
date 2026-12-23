@@ -124,7 +124,7 @@ for (const version of ['0.1.21'] as const) {
     }
     const agents = files.find(file => file.path.endsWith('/spider-agents/main.js'))!.bytes.toString('utf8');
     expect(agents).toContain('spider-look:a-notification-import');
-    expect(agents).toContain('spider-look:a-notification-arrival');
+    expect(agents).toContain('this.spiderNotificationSound ??= createNotificationSound(');
     const keyFile = (await f.parts.installFiles(f.request, context)).find(file => file.path.endsWith('/keys.json'))!;
     for (const key of ['cmd-t', 'cmd-d', 'cmd-shift-d']) expect(keyFile.keys?.global).not.toHaveProperty(key);
     expect(keyFile.keys?.['layout:Spider']?.['cmd-shift-w']).toBe('spider-pane.close');

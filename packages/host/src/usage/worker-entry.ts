@@ -423,10 +423,11 @@ export async function bootUsageWorker(
   function stop(): Promise<void> {
     if (stopping) return stopping;
     stopped = true; pending = false; controller.abort(); clearTimeout(timer); clearInterval(heartbeat);
+    witnesses.flush();
     stopping = (async () => {
       try { await task; await stopCounter(); }
       finally {
-        witnesses.flush();
+        witnesses.flush(250);
         const release = lease ?? dashboardLease; lease = dashboardLease = undefined;
         let released = true;
         try { release?.release(); } catch { released = false; /* parent cleanup or TTL */ }

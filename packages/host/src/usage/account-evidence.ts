@@ -24,14 +24,14 @@ const entryKey = (session: string, entry: string) => hash([session, entry]);
 /** A follower may observe a turn during another worker's ingest transaction.
  * Buffer only the original observation, never a reconstructed completion time.
  * No timer, lease or open handle survives a save attempt. */
-export function createLiveEntryRecorder(file: string): { record(session: string, entry: string, at: number): void; flush(): void } {
+export function createLiveEntryRecorder(file: string): { record(session: string, entry: string, at: number): void; flush(timeout?: number): void } {
   type Witness = { key: string; at: number; mono: number; domain: string };
   const pending = new Map<string, Witness>();
-  function save(observed?: Omit<Witness, "domain">): void {
+  function save(observed?: Omit<Witness, "domain">, timeout = 25): void {
     if (!observed && !pending.size) return;
     assertTestDbPath(file);
     try {
-      const db = openSqliteRaw(file, { fileMustExist: true, timeout: 25 });
+      const db = openSqliteRaw(file, { fileMustExist: true, timeout });
       try {
         if (db.pragma("user_version", { simple: true }) !== USAGE_SCHEMA_VERSION) { pending.clear(); return; }
         if (observed && !pending.has(observed.key) && pending.size < 128) {
@@ -57,7 +57,7 @@ export function createLiveEntryRecorder(file: string): { record(session: string,
       if (!session.trim() || !entry.trim() || entry.startsWith("offset:")) return;
       save({ key: entryKey(session, entry), at, mono: monotonicMs() });
     },
-    flush: () => save(),
+    flush: (timeout = 25) => save(undefined, timeout),
   };
 }
 

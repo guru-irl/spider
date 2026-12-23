@@ -103,6 +103,30 @@ it("flushes a live witness buffered by a lock before stopping", async () => {
   } finally { if (db.raw.inTransaction) db.exec("ROLLBACK"); db.close(); }
 });
 
+it("flushes a buffered witness before waiting for a busy task to stop", async () => {
+  const c = { ...command(), sessionId: "fixture-session" }, p = port(), finished = ownerPasses(p);
+  let block = false, release!: () => void, entered!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const inTask = new Promise<void>(resolve => { entered = resolve; });
+  await bootUsageWorker(p as unknown as MessagePort, c, { now: () => at, discover: async () => {
+    if (block) { entered(); await gate; }
+    return { sources: [], runs: [], errors: [] };
+  } });
+  await finished();
+  const db = openDb(c.roots.ledgerFile);
+  try {
+    block = true; p.emit("message", { type: "refresh" }); await inTask;
+    db.exec("BEGIN IMMEDIATE");
+    p.emit("message", { type: "live-entry", entryId: "last-entry" });
+    db.exec("ROLLBACK");
+    p.emit("message", { type: "stop" });
+    expect(db.prepare("SELECT count(*) FROM live_witnesses").pluck().get()).toBe(1);
+  } finally {
+    release(); await stopPort(p);
+    if (db.raw.inTransaction) db.exec("ROLLBACK"); db.close();
+  }
+});
+
 it("uses the normal minute cadence when usage sharing is off", async () => {
   vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
   const c = command(), p = port(), finished = ownerPasses(p);
@@ -743,7 +767,7 @@ it("keeps the footer correction across billing periods and after a poll", async 
     store.insertCounter({ ...seat, resetDate: "2026-10-01", ts: at - 5 * 86400000, creditsUsed: 20, raw: {} });
     store.apply(dashboardBatch([dashboardCall("corrected", { ts: at - 1000, price: { status: "priced", aic: 1000,
       components: { input: 1000, output: 0, cacheRead: 0, cacheWrite: 0 }, rateVersion: "fixture", tier: "base", confidence: "estimated" } })]));
-    store.insertCounter({ ...seat, ts: at - 86400000, creditsUsed: 0, raw: {} });
+    store.insertCounter({ ...seat, ts: at - 3 * 86400000, creditsUsed: 0, raw: {} });
     store.insertCounter({ ...seat, ts: at, creditsUsed: 500, raw: {} });
     await bootUsageWorker(p as unknown as MessagePort, c, { now: () => at, discover: async () => ({ sources: [], runs: [], errors: [] }) });
     const before = await snapshotWhen(p, value => value.responseMetadataBackfill === "complete");
@@ -765,7 +789,7 @@ it("a follower fences the prior publication even when the next login reports ide
   try {
     store.apply(dashboardBatch([dashboardCall("mixed", { ts: at - 1000, price: { status: "priced", aic: 1000,
       components: { input: 1000, output: 0, cacheRead: 0, cacheWrite: 0 }, rateVersion: "fixture", tier: "base", confidence: "estimated" } })]));
-    store.insertCounter({ ...seat, ts: at - 86400000, creditsUsed: 0, raw: {} });
+    store.insertCounter({ ...seat, ts: at - 3 * 86400000, creditsUsed: 0, raw: {} });
     store.insertCounter(reading);
     await bootUsageWorker(owner as unknown as MessagePort, c, { now: () => at, discover: async () => ({ sources: [], runs: [], errors: [] }) });
     await snapshotWhen(owner, value => value.responseMetadataBackfill === "complete");
@@ -801,7 +825,7 @@ it("replaces the owner fit when another legacy login replaces the same numeric e
   try {
     store.apply(dashboardBatch([dashboardCall("corrected", { ts: at - 1000, price: { status: "priced", aic: 1000,
       components: { input: 1000, output: 0, cacheRead: 0, cacheWrite: 0 }, rateVersion: "fixture", tier: "base", confidence: "estimated" } })]));
-    store.insertCounter({ ...seat, ts: at - 86400000, creditsUsed: 0, raw: {} });
+    store.insertCounter({ ...seat, ts: at - 3 * 86400000, creditsUsed: 0, raw: {} });
     store.insertCounter({ ...seat, ts: at, creditsUsed: 500, raw: {} });
     await bootUsageWorker(owner as unknown as MessagePort, c, { now: () => at, discover: async () => ({ sources: [], runs: [], errors: [] }) });
     const first = await snapshotWhen(owner, value => value.responseMetadataBackfill === "complete");
@@ -819,7 +843,7 @@ it("calibration DTO preserves old snapshots and reloads", async () => {
   const c = command(), owner = port();
   const ledger = openUsageLedger(c.roots.ledgerFile);
   ledger.apply(dashboardBatch([dashboardCall("calibration-call", { ts: at - 86400000, price: { status: "priced", aic: 1000, components: { input: 1000, output: 0, cacheRead: 0, cacheWrite: 0 }, rateVersion: "fixture", tier: "fixture", confidence: "estimated" } })]));
-  ledger.insertCounter({ ...seat, ts: at - 86400000, creditsUsed: 0, raw: {} }); ledger.insertCounter({ ...seat, ts: at, creditsUsed: 560, raw: {} });
+  ledger.insertCounter({ ...seat, ts: at - 3 * 86400000, creditsUsed: 0, raw: {} }); ledger.insertCounter({ ...seat, ts: at, creditsUsed: 560, raw: {} });
   ledger.close();
   const Database = (await import("better-sqlite3")).default, check = new Database(c.roots.ledgerFile);
   const revision = () => check.prepare("SELECT value FROM ledger_metadata WHERE key='call-selection-revision'").get();
@@ -856,7 +880,7 @@ it("dashboard standby and handback retain calibration DTOs without follower scan
   const ledger = openUsageLedger(c.roots.ledgerFile);
   ledger.apply(dashboardBatch([dashboardCall("server-calibration", { ts: at - 86400000,
     price: { status: "priced", aic: 1000, components: { input: 1000, output: 0, cacheRead: 0, cacheWrite: 0 }, rateVersion: "fixture", tier: "fixture", confidence: "estimated" } })]));
-  ledger.insertCounter({ ...seat, ts: at - 86400000, creditsUsed: 0, raw: {} });
+  ledger.insertCounter({ ...seat, ts: at - 3 * 86400000, creditsUsed: 0, raw: {} });
   ledger.insertCounter({ ...seat, ts: at, creditsUsed: 560, raw: {} }); ledger.close();
   const discover = async () => ({ sources: [], runs: [], errors: [] });
   await bootUsageWorker(server as unknown as MessagePort, { ...c, dashboardMode: true, calibration: "auto" }, { now: () => clock, discover });
@@ -975,7 +999,7 @@ it("footer month recomputes when calibration mode changes without new calls", as
   const c = command(), ledger = openUsageLedger(c.roots.ledgerFile);
   ledger.apply(dashboardBatch([dashboardCall("mode-fit", { ts: at - 86400000,
     price: { status: "priced", aic: 1000, components: { input: 1000, output: 0, cacheRead: 0, cacheWrite: 0 }, rateVersion: "fixture", tier: "base", confidence: "estimated" } })]));
-  ledger.insertCounter({ ...seat, ts: at - 86400000, creditsUsed: 0, raw: {} });
+  ledger.insertCounter({ ...seat, ts: at - 3 * 86400000, creditsUsed: 0, raw: {} });
   ledger.insertCounter({ ...seat, ts: at, creditsUsed: 500, raw: {} }); ledger.close();
   const p = port();
   await bootUsageWorker(p as unknown as MessagePort, { ...c, calibration: "auto" }, { now: () => at, discover: async () => ({ sources: [], runs: [], errors: [] }) });
@@ -994,7 +1018,7 @@ it.each([false, true])("footer month recomputes when the latest counter changes 
   const c = command(), ledger = openUsageLedger(c.roots.ledgerFile);
   ledger.apply(dashboardBatch([dashboardCall("counter-fit", { ts: at - 3600000,
     price: { status: "priced", aic: 1000, components: { input: 1000, output: 0, cacheRead: 0, cacheWrite: 0 }, rateVersion: "fixture", tier: "base", confidence: "estimated" } })]));
-  ledger.insertCounter({ ...seat, ts: at - 2 * 86400000, creditsUsed: 0, raw: {} });
+  ledger.insertCounter({ ...seat, ts: at - 3 * 86400000, creditsUsed: 0, raw: {} });
   ledger.insertCounter({ ...seat, ts: at - 1, creditsUsed: 500, raw: {} });
   let clock = at;
   const p = port();

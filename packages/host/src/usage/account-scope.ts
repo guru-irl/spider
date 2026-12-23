@@ -43,10 +43,14 @@ function accountId(stream: Stream, login: string): string {
  * The global coverage graph must never be built from a payer's subset. */
 function makeSources(db: Db, version: number, scope: AccountScope, stream?: Stream, loginSql?: string, projected = false): DashboardSources {
   const stored = version >= 3, scoped = scope.kind !== "all";
-  const noAssignments = !projected && (version < 8 || !db.prepare("SELECT 1 FROM account_assignments LIMIT 1").get());
-  const emptyCalls = scope.kind === "account" && noAssignments;
-  const allCalls = scope.kind === "all" || (scope.kind === "unknown" && noAssignments);
   const history = projected ? "usage_projected_account_history" : "account_history";
+  const noAssignments = !projected && (version < 8 || !db.prepare("SELECT 1 FROM account_assignments LIMIT 1").get());
+  const assignmentCheck = projected ? `SELECT 1 FROM ${history} WHERE kind='inferred' AND account=${loginSql} LIMIT 1`
+    : `SELECT 1 FROM account_assignments seed CROSS JOIN ${history} h ON h.occurrence=seed.occurrence
+       WHERE seed.kind='inferred' AND seed.account=${loginSql} LIMIT 1`;
+  const hasAssigned = scope.kind === "account" && !!loginSql && !noAssignments && Boolean(db.prepare(assignmentCheck).get());
+  const emptyCalls = scope.kind === "account" && !hasAssigned;
+  const allCalls = scope.kind === "all" || (scope.kind === "unknown" && noAssignments);
   const sessionTable = projected ? "usage_projected_sessions" : "sessions";
   const runTable = projected ? "usage_projected_runs_meta" : "runs_meta";
   const counterTable = projected ? "usage_projected_counter_snapshots" : "counter_snapshots";
@@ -94,10 +98,7 @@ function makeSources(db: Db, version: number, scope: AccountScope, stream?: Stre
           AND (date(substr(reset_date,1,10)) IS NULL OR date(substr(reset_date,1,10))>date(latest.at/1000,'unixepoch'))
         LIMIT 1 OFFSET 1`).get());
     },
-    hasAssignedCalls() {
-      if (scope.kind !== "account" || !loginSql) return false;
-      return Boolean(db.prepare(`SELECT 1 FROM ${history} WHERE kind='inferred' AND account=${loginSql} LIMIT 1`).get());
-    },
+    hasAssignedCalls() { return hasAssigned; },
     counterKey(login, reset) {
       if (!stream || scope.kind === "unknown") return;
       const name = normalizedLogin(login), resetKey = resetDate(reset);

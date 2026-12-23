@@ -38,6 +38,14 @@ it("does not scan calls for an empty payer and leaves legacy calls unattributed"
     INSERT INTO account_assignments(occurrence,at,revision,kind,account)
     SELECT occurrence,at,1,'inferred','synthetic-a' FROM call_occurrences WHERE call_id='priced'`);
   const a = accounts.find(row => row.label === "A")!.id;
+  const b = accounts.find(row => row.label === "B")!.id;
+  const plan = f.db.prepare(`EXPLAIN QUERY PLAN SELECT 1 FROM account_assignments seed
+    CROSS JOIN account_history h ON h.occurrence=seed.occurrence
+    WHERE seed.kind='inferred' AND seed.account=? LIMIT 1`).all("synthetic-b") as { detail: string }[];
+  expect(plan[0]!.detail).toContain("history_assigned_account");
   expect(read(a).data.total).toMatchObject({ calls: 1, credits: 1, unpricedCalls: 0 });
+  const stillEmpty = read(b);
+  expect(stillEmpty.data.total).toMatchObject({ calls: 0, credits: null, unpricedCalls: 0 });
+  expect(stillEmpty.passes).toHaveLength(0);
   expect(read("unknown").data.total).toMatchObject({ calls: 1, credits: null, unpricedCalls: 1 });
 });

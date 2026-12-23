@@ -1,4 +1,7 @@
 import { isMachineId } from "./machine-id";
+import { scrubSecrets } from "@spider/db-core";
+import type { StoreKey } from "@spider/db-core/roam/types";
+import { isSyncStoreLabel, syncStoreLabel } from "./sync-reason";
 
 type Phase = { start: number; end: number; ms: number };
 export type PeerSyncTiming = {
@@ -6,11 +9,21 @@ export type PeerSyncTiming = {
   queue: Phase | null; transport: Phase | null; apply: Phase | null;
   remoteApplyMs: number; pulledChanges: number; pushedChanges: number;
 };
-export type SyncTiming = { peers: readonly PeerSyncTiming[]; omitted: number };
+export type SkippedStore = { key: string; reason: "unreadable" | "not-in-plan" };
+export type SyncTiming = { peers: readonly PeerSyncTiming[]; omitted: number;
+  skipped?: readonly { machineId: string; stores: readonly SkippedStore[] }[] };
 const MAX_PEERS = 16;
 
 export class SyncTimings {
   private readonly peers = new Map<string, PeerSyncTiming>();
+  private readonly skipped = new Map<string, SkippedStore[]>();
+  skip(machineId: string, key: StoreKey | null, reason: SkippedStore["reason"], scope?: "repo" | "worktree" | "replica"): void {
+    const stores = this.skipped.get(machineId) ?? [];
+    if (stores.length >= 20) return;
+    const label = key === null ? `unknown:${scope ?? "store"}` : scrubSecrets(syncStoreLabel(key)).text;
+    if (!stores.some(store => store.key === label && store.reason === reason)) stores.push({ key: label, reason });
+    this.skipped.set(machineId, stores);
+  }
   peer(machineId: string): PeerSyncTiming {
     let timing = this.peers.get(machineId);
     if (!timing) {
@@ -22,7 +35,8 @@ export class SyncTimings {
     return timing;
   }
   snapshot(): SyncTiming {
-    return { peers: [...this.peers.values()].slice(0, MAX_PEERS).map(peer => ({ ...peer })), omitted: Math.max(0, this.peers.size - MAX_PEERS) };
+    return { peers: [...this.peers.values()].slice(0, MAX_PEERS).map(peer => ({ ...peer })), omitted: Math.max(0, this.peers.size - MAX_PEERS),
+      ...(this.skipped.size ? { skipped: [...this.skipped].map(([machineId, stores]) => ({ machineId, stores: [...stores] })) } : {}) };
   }
 }
 
@@ -61,5 +75,21 @@ export function parseSyncTiming(value: unknown): SyncTiming | undefined {
         !count(pulledChanges) || !count(pushedChanges) || queue === undefined || transport === undefined || apply === undefined) return;
     peers.push({ machineId, start, end, queue, transport, apply, remoteApplyMs, pulledChanges, pushedChanges });
   }
-  return { peers, omitted: value.omitted };
+  // Diagnostics are optional and cannot turn an otherwise valid sync into a failure.
+  const byPeer = new Map<string, SkippedStore[]>();
+  if (Array.isArray(value.skipped)) for (const row of value.skipped) {
+    if (!record(row) || !isMachineId(row.machineId) || !Array.isArray(row.stores)) continue;
+    const stores = byPeer.get(row.machineId) ?? [];
+    for (const store of row.stores) {
+      if (stores.length >= 20) break;
+      if (!record(store) || typeof store.key !== "string" ||
+          !(isSyncStoreLabel(store.key) || /^unknown:(?:repo|worktree|replica|store)$/.test(store.key)) ||
+          store.reason !== "unreadable" && store.reason !== "not-in-plan") continue;
+      const key = scrubSecrets(store.key).text;
+      if (!stores.some(item => item.key === key && item.reason === store.reason)) stores.push({ key, reason: store.reason });
+    }
+    if (stores.length) byPeer.set(row.machineId, stores);
+  }
+  const skipped = [...byPeer].map(([machineId, stores]) => ({ machineId, stores }));
+  return { peers, omitted: value.omitted, ...(skipped.length ? { skipped } : {}) };
 }

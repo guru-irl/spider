@@ -17,7 +17,7 @@ the rest of the monorepo. That boundary has these parts:
   handler runs against.
 - The code that turns handler return values into pi's tool result shape, and
   the map from each action to a themed renderer.
-- The `control` command router (doctor, config, memory, stats, models, insights,
+- The `control` command router (doctor, config, memory, stats, models,
   migrate, and skill curate).
 - Slash commands, pi lifecycle hooks, the routing and safety layer over tool
   calls, and the live agents UI.
@@ -145,7 +145,7 @@ Slash commands use the same `dispatch` path. They render through the same
   the text for the model.
 - The `control` router lives in host because it spans several packages. It reads
   and writes config, runs memory approve, reject and consolidation, and builds
-  the organism action deps to run curate and insights on demand.
+  the organism action deps to run curate on demand.
 - Registration does not start the background embed worker. If no vectors exist,
   `recall` falls back to full-text search.
 - `legacy-removal.ts` does nothing on the current pi build, because that build
@@ -158,6 +158,6 @@ Slash commands use the same `dispatch` path. They render through the same
 - [`@spider/ui`](../ui/README.md): the renderers and the agents UI components.
 - [`@spider/memory`](../memory/README.md): staging and the active-memory snapshot.
 - [`@spider/subagents`](../subagents/README.md): the run and message handlers.
-- [`@spider/organism`](../organism/README.md): drain, curate, and insights.
+- [`@spider/organism`](../organism/README.md): drain and curate.
 - [`@spider/herdr`](../herdr/README.md): the Herdr integration.
 - [Architecture overview](../../docs/architecture/README.md)

@@ -67,7 +67,7 @@ function captureFixture(readTranscript?: OrganismTranscriptReader) {
       return '{"memory":[],"skills":[]}';
     } }),
     org: { ...ORGANISM_DEFAULTS, passes: {
-      learning: true, runMemory: false, completedWorkMemory: false, consolidation: false, reflection: false, insights: false,
+      learning: true, runMemory: false, completedWorkMemory: false, consolidation: false, reflection: false,
     } },
     curator: CURATOR_DEFAULTS,
     onDrainReport: finish,

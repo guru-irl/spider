@@ -88,7 +88,7 @@ it("launch rolls back both transitions but remains reapable after its host exits
   const { db, store } = fixture();
   failStatusInsert(db, ["running", "failed"]);
   expect(() => runner(db, store, () => { throw new Error("unexpected spawn"); }).runAsync({ agent: "worker", task: "work", context: "fresh" })).toThrow("fixture status insert failure");
-  const row = store.listForSession("atomic")[0];
+  const row = (db.prepare("SELECT * FROM runs WHERE session_id = ? ORDER BY started_at, id").all("atomic") as ReturnType<RunStore["listActive"]>)[0];
   expect(row).toMatchObject({ status: "queued", started_at: null, ended_at: null, result: null, host_pid: process.pid, pid: null });
   expect(statuses(db, row.id)).toEqual([]);
   db.exec("DROP TRIGGER fail_status");

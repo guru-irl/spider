@@ -741,7 +741,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       } catch (error) { round.globalFailed = true; throw new AttributedFailure(error, "push", "global"); }
     }
   }
-  async function peerSync(peer: Peer, inventories: Promise<Map<string, JsonObject | Error>>, round: PeerRound, planned?: PlannedPeer): Promise<Outcome<ApplyReceipt>[]> {
+  async function peerSync(peer: Peer, inventories: Promise<Map<string, JsonObject | Error>>, round: PeerRound, timings: SyncTimings, plan?: Plan, planned?: PlannedPeer): Promise<Outcome<ApplyReceipt>[]> {
     if (ports.revocationDb) {
       const reply = syncHandshake(ports.revocationDb, peer.machineId);
       if (reply.kind === "retire-only") {
@@ -777,9 +777,14 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       const blocked = (key: StoreKey) => unavailable.some(store => store.key === key);
       let globalReady = false, pulled = true;
       const gathered: Record<string, boolean> = {}, unknown = new Map<StoreKey, string[] | null>();
-      for (const store of ungathered) if (store.key) gathered[store.key] = false;
+      for (const store of ungathered) {
+        if (store.key) gathered[store.key] = false;
+        timings.skip(peer.machineId, store.key, "unreadable", store.scope);
+      }
       for (const key of keys) {
-        if (blocked(key)) { gathered[key] = false; continue; }
+        if (blocked(key)) { gathered[key] = false; timings.skip(peer.machineId, key, "unreadable"); continue; }
+        if (planned && plan && !plan.holders.some(holder => holder.machine === peer.machineId && holder.key === key))
+          timings.skip(peer.machineId, key, "not-in-plan");
         if (key !== "global" && !globalReady) { pulled = false; continue; }
         try {
           if (planned) {
@@ -1018,7 +1023,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
           round.globalFailed = true;
           return [outcome(1, peerNotAdmitted, peer.machineId)];
         }
-        return peerSync(peer, inventories, round, planned?.peers.get(peer.machineId));
+        return peerSync(peer, inventories, round, timings, plan, planned?.peers.get(peer.machineId));
       }, peer.machineId));
     } catch (error) { work = Promise.reject(error); }
     work = work.catch(error => { round.globalFailed = true; return [failure(error, peer.machineId)]; });

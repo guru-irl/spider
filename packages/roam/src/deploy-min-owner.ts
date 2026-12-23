@@ -11,6 +11,7 @@ import { launchctlBinary } from './service-manager';
 import { CommittedRestartError, deployFleet, retryUnavailable, type Step } from './deploy-min';
 import { decode, encode, runDeploySite, stepScript, writeMigratedReport, type Site } from './deploy-min-site';
 import type { Part } from './deploy-min-facts';
+import { warnForeignStore } from './deploy-min-data';
 import { routerTimerUnits, stoppedRouterTimers } from './deploy-min-agents';
 
 const config = (root: string) => loadConfig(join(root, 'roam/config.json'));
@@ -116,6 +117,8 @@ async function ownOnce(hub: Site): Promise<void> {
   async function gatherParts() {
     const values = await Promise.all(sites.map(async site => decode<Part>(await site.get('part.gz'))));
     const report = writeMigratedReport(hub.dir, values, sites.map(site => site.machine));
+    // The hub printed its own warnings during collection; Linux peers ran detached.
+    for (const part of values.slice(1)) for (const { path } of part.skippedForeign) warnForeignStore(path);
     console.log(`Already migrated per-store counts: ${report}`);
     return encode(values);
   }

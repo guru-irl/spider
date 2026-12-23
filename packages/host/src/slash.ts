@@ -8,7 +8,7 @@
 // argument STRING, the SECOND is the command context (which run() needs to resolve db/session/cwd).
 import { icon, type IconStyle } from "@spider/ui";
 
-export const SLASH_COMMANDS = ["spider", "memory", "search", "insights", "learn", "doctor", "stats"] as const;
+export const SLASH_COMMANDS = ["spider", "memory", "search", "learn", "doctor", "stats"] as const;
 
 export type SlashCommandName = (typeof SLASH_COMMANDS)[number];
 
@@ -25,7 +25,6 @@ const FORWARD: Record<SlashCommandName, (arg: string) => Record<string, unknown>
 	},
 	memory: () => ({ action: "recall" }),
 	search: (arg) => ({ action: "search", query: arg }),
-	insights: () => ({ action: "control", command: "insights" }),
 	learn: (arg) => ({ action: "skill", op: "distill", text: arg || undefined }),
 	doctor: () => ({ action: "control", command: "doctor" }),
 	stats: () => ({ action: "control", command: "stats" }),
@@ -35,7 +34,6 @@ const DESC: Record<SlashCommandName, string> = {
 	spider: "spider dashboard",
 	memory: "browse memory",
 	search: "unified search",
-	insights: "learning graph",
 	learn: "distill a skill from this conversation",
 	doctor: "spider health check",
 	stats: "token savings + row counts",

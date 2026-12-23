@@ -98,7 +98,7 @@ spider control command:"memory" sub:"forget" uuid:"<uuid>" scope:"repo"
 - Skills added by agents wait for an inline review, in children too, without starting an organism worker. The result gives the verdict and reason, the existing skill's name, or the failed rules, as applicable.
 - If an agent's review fails, spider stages the skill as requested with `review skipped: <reason>`.
 - Turning off the skill reviewer leaves skill guidance out of the learner prompt and leaves queued reviews pending. Skills added by agents are still validated and staged as review-skipped.
-- Children can `list`, `view` and `add` skills, but cannot `distill`, `approve` or `reject`. They also cannot run `control skill sub:"curate"` or `control insights`.
+- Children can `list`, `view` and `add` skills, but cannot `distill`, `approve` or `reject`. They also cannot run `control skill sub:"curate"`.
 - To approve or reject a staged skill, call `skill op:"approve"|"reject" name:"<name>"`. `/learn` queues a distillation prompt and never approves its own result.
 
 ## Local diagnostics

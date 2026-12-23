@@ -13,11 +13,11 @@ document does not repeat either one.
 The agent has one tool, named `spider`. Every operation is an `action` on that tool: `search`, `remember`, `recall`, `exec`, `exec_file`, `batch`, `index`, `fetch`, `run`, `kill`, `ledger`, `skill`, `import`, `message`, `control`, `loop`, and `schedule`. `@spider/host` holds the tool definition, its parameter schema, and the list of valid actions. The schema is in `extension.ts` and the validated action set is in `dispatch.ts`.
 
 `control` adds a second level of routing for admin commands. `spider control
-<command>` reaches `doctor`, `config`, `memory`, `stats`, `models`, `insights`,
+<command>` reaches `doctor`, `config`, `memory`, `stats`, `models`,
 `migrate`, and `skill curate`. The `control` handler lives in
 host because it spans several packages.
 
-Slash commands are a thin front end for the same actions. `/ledger` and `/agents` open live overlays. `/spider`, `/search`, `/memory`, `/insights`, `/learn`, `/doctor`, and `/stats` forward to `dispatch` and use the same renderers as a tool result. `/loop` and the `loop` and `schedule` actions share a session-local scheduler in host. They wait on external work, not subagents, whose completion notices arrive automatically. Host routes these actions before resolving the database. A timeout reconciles wall-clock due times and gates delivery across agent start and settled events. Timers stop on shutdown. Snapshots in pi session entries restore definitions on `/reload` and same-session resume. New sessions and forks start empty. Nothing fires while closed or asleep. Missed one-shot and cron triggers fire once, late. Intervals resume from their anchor. See [Loops and scheduled wakeups](../guide/loop-and-schedule.md).
+Slash commands are a thin front end for the same actions. `/ledger` and `/agents` open live overlays. `/spider`, `/search`, `/memory`, `/learn`, `/doctor`, and `/stats` forward to `dispatch` and use the same renderers as a tool result. `/loop` and the `loop` and `schedule` actions share a session-local scheduler in host. They wait on external work, not subagents, whose completion notices arrive automatically. Host routes these actions before resolving the database. A timeout reconciles wall-clock due times and gates delivery across agent start and settled events. Timers stop on shutdown. Snapshots in pi session entries restore definitions on `/reload` and same-session resume. New sessions and forks start empty. Nothing fires while closed or asleep. Missed one-shot and cron triggers fire once, late. Intervals resume from their anchor. See [Loops and scheduled wakeups](../guide/loop-and-schedule.md).
 
 ## Layered package structure
 
@@ -33,7 +33,7 @@ from packages below it. `@spider/herdr` is involved in the only exceptions, desc
 | Action and service | `@spider/ledger` | Authorized workstreams, evidence, bounded reads, and status publications. Depends on `db-core`. |
 | Action and service | `@spider/context` | Unified search, sandboxed exec, the content store, fetch, and session import. Depends on `db-core`, `memory`, and `ui`. |
 | Action and service | `@spider/subagents` | Subagent dispatch in single, chain, parallel, and pipeline modes, plus intercom. Depends on `db-core`. |
-| Action and service | `@spider/organism` | The drain, passes, curator, and learning graph. It can read bounded completed work but cannot create Ledger commitments. |
+| Action and service | `@spider/organism` | The drain, passes and curator. It can read bounded completed work but cannot create Ledger commitments. |
 | Action and service | `@spider/superpowers` | The vendored skills library and the managed `AGENTS.md` block. |
 | Integration | `@spider/herdr` | The [Herdr](../guide/herdr.md) terminal workspace integration. It covers `hc` and app clients, status, session feeds and IPC, remote execution and agent consoles, jobs, SSH routing and the admin command, subagent viewers, sessions and resume, spaces, templates, shortcuts, setup, and the doctor. Imports from `db-core`, `models`, and the `Language` type from `context`. Registers its handlers through the pi extension API that host passes in. |
 | Entry point | `@spider/host` | The pi extension that pi loads. Registers the `spider` tool, dispatches each action, renders results, and wires up slash commands, hooks, routing, and the agents UI. Depends on every other package. |

@@ -10,8 +10,7 @@ import { createHomeSupervisor, type StopSupervisorPorts } from "../relocate/supe
 import type { RunningHome, SessionId, SessionPlacement } from "../relocate/types";
 import { beginPause, endPause, readPauseGeneration } from "../maintenance";
 
-const mocks = vi.hoisted(() => ({ startLegacy: vi.fn(), catalogNotice: () => {} }));
-vi.mock("../production-supervisor", () => ({ startProductionSupervisor: mocks.startLegacy }));
+const mocks = vi.hoisted(() => ({ catalogNotice: () => {} }));
 vi.mock("../supervisor-catalog", () => ({ watchSupervisorCatalog(_file: string, notice: () => void) { mocks.catalogNotice = notice; return () => {}; } }));
 import { main } from "../supervisor-main";
 
@@ -164,7 +163,7 @@ it("does not start if pause and resume cross a v0 owner check", async () => {
   expect(spawns).toEqual(["start"]);
 });
 
-it.each(["legacy", "v0"] as const)("%s entry rejects an unsafe marker and a genuine start error", async mode => {
+it("v0 entry rejects an unsafe marker and a genuine start error", async () => {
   const root = mkdtempSync(join(dirname(scratchDbPath("maintenance-supervisor")), "supervisor-"));
   mkdirSync(join(root, "roam"), { mode: 0o700 });
   vi.stubEnv("SPIDER_GLOBAL_ROOT", root);
@@ -173,8 +172,7 @@ it.each(["legacy", "v0"] as const)("%s entry rejects an unsafe marker and a genu
   writeFileSync(marker, "invalid", { mode: 0o600 });
   let starts = 0;
   const fail = async () => { starts++; throw new Error("fixture start failure"); };
-  mocks.startLegacy.mockImplementation(fail);
-  const io = { out() {}, err() {} }, args = mode === "v0" ? ["--v0"] : [];
+  const io = { out() {}, err() {} }, args = ["--v0"];
   const listeners=new Map<string,()=>void>(); let listening!:()=>void;
   const ready=new Promise<void>(resolve=>{listening=resolve;});
   const once=process.once.bind(process),off=process.off.bind(process);
@@ -195,7 +193,7 @@ it.each(["legacy", "v0"] as const)("%s entry rejects an unsafe marker and a genu
   expect(starts).toBe(1);
 });
 
-it.each(["legacy", "v0"] as const)("%s entry parks while paused and starts only on a fresh launch", async mode => {
+it("v0 entry parks while paused and starts only on a fresh launch", async () => {
   const root = mkdtempSync(join(dirname(scratchDbPath("maintenance-supervisor")), "supervisor-"));
   mkdirSync(join(root, "roam"), { mode: 0o700 });
   writeFileSync(join(root, "roam", "config.json"), "{}", { mode: 0o600 });
@@ -218,9 +216,8 @@ it.each(["legacy", "v0"] as const)("%s entry parks while paused and starts only 
     return off(event, fn);
   }) as typeof process.off);
   const stop = async () => { stopCount++; };
-  mocks.startLegacy.mockImplementation(async () => { spawns++; return { stop, get failed() { listeners.get("SIGTERM")?.(); return new Promise(() => {}); } }; });
   const startV0 = async () => { spawns++; queueMicrotask(() => listeners.get("SIGTERM")?.()); return { stop }; };
-  const io = { out() {}, err() {} }, args = mode === "v0" ? ["--v0"] : [];
+  const io = { out() {}, err() {} }, args = ["--v0"];
   const paused=main(args,io,{startV0});
   onTestFinished(async()=>{listeners.get("SIGTERM")?.();await paused;});
   expect(await Promise.race([parkReady.then(()=>"parked"),paused.then(()=>"exited")])).toBe("parked");

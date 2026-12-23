@@ -23,8 +23,8 @@ import type { StoreCut } from "../move-store-cuts";
 import type { MovingHome, RelocateHome, RelocateId, RelocateRequest, SettledHome, V0Refusal } from "./types";
 
 export class LedgerRefusal extends Error {
-  readonly refusal: V0Refusal = { code: "home-unavailable", message: "The Ledger home or store proof is incomplete or changed.",
-    nextStep: "Run spider roam doctor on the hub and restore the verified stores before retrying." };
+  constructor(readonly refusal: V0Refusal = { code: "home-unavailable", message: "The Ledger home or store proof is incomplete or changed.",
+    nextStep: "Run spider roam doctor on the hub and restore the verified stores before retrying." }) { super(); }
 }
 
 export interface LedgerAccess {
@@ -315,6 +315,8 @@ function inspect(db: Db, access: LedgerAccess | undefined, request: RelocateRequ
     });
     matches.push({ sender, release, participants, value, cut, frozen, movement, planDigest: plan.digest, current: current ?? null });
   }
+  if (!matches.length) throw new LedgerRefusal({ code: "home-unavailable", message: "This session can't move yet.",
+    nextStep: "Its folder or session wasn't set up for moves before the 22 December upgrade. Nothing is damaged." });
   requireProof(matches.length === 1);
   return matches[0];
 }
@@ -456,7 +458,9 @@ export function createLedgerGate(db: Db, access?: LedgerAccess): VerifyLedger {
         } };
       }
       return { ok: true, value: undefined };
-    } catch { return { ok: false, refusal: new LedgerRefusal().refusal }; }
+    } catch (error) {
+      return { ok: false, refusal: (error instanceof LedgerRefusal ? error : new LedgerRefusal()).refusal };
+    }
   };
 }
 

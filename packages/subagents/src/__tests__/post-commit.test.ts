@@ -147,7 +147,7 @@ it.each([true, false])("pipeline: a failing finalize COMMIT never launches the n
     expect(completed).toBe(0);
     const warnings = b.prepare("SELECT summary FROM run_events WHERE run_id=? AND type='warning'").all(firstRunId) as { summary: string }[];
     expect(warnings.filter(({ summary }) => summary.startsWith("Finalization failed;"))).toHaveLength(1);
-    expect(warnings.some(({ summary }) => summary.startsWith("pi version unknown;"))).toBe(!piAvailable);
+    expect(warnings.some(({ summary }) => summary.startsWith("pi version unknown;"))).toBe(false);
   } finally {
     coord.dispose();
     a.exec("DROP TRIGGER fail_commit");

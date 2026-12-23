@@ -1,6 +1,6 @@
 import type { SessionId } from '@spider/herdr/contracts';
 import { afterEach, expect, it, vi } from "vitest";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { createHash } from 'node:crypto';
 import { join } from "node:path";
 import { createReplica } from "@spider/db-core/testutil";
@@ -15,7 +15,6 @@ import type { SessionAddress } from "@spider/intercom/protocol";
 import { MoveAdapterError } from "../move-ports";
 import { runLocalDoctor } from "../local-diagnostics";
 import * as localDiagnostics from "../local-diagnostics";
-import { disableRoaming } from "../production-controls";
 import { main } from "../cli";
 import { movePowerKey, releaseMovePower } from "../power";
 import { createProcessInventory } from '../../../host/src/herdr/process-inventory';
@@ -214,9 +213,6 @@ it.each([false, true])("disable keeps pending evidence after frozen=%s without e
   const f = fixture();
   if (!frozen) f.ports.freeze = async () => { throw new MoveAdapterError("session-control-refused"); };
   await moveSession(f.request, f.ports);
-  const result = await disableRoaming(f.root);
-  expect(result).toMatchObject({ code: 1, reason: "move-in-progress:move-a", operationId: "move-a", repairCommand: "spider roam cancel move-a" });
-  expect(result.message).toContain("move-a");
   await f.global.db.raw.backup(join(f.root, "spider.db"));
   vi.stubEnv("SPIDER_GLOBAL_ROOT", f.root);
   const out: string[] = [], err: string[] = [];
@@ -231,29 +227,6 @@ it.each([false, true])("disable keeps pending evidence after frozen=%s without e
   expect(out.at(-1)).toMatch(/Warning:.*move-a.*pre-cut release.*spider roam doctor/);
   expect(out.at(-1)).not.toMatch(/spider roam (?:recover|cancel|claim)\b/);
   expect(err).toEqual([]);
-});
-
-it.each(['darwin', 'linux'] as const)('pending-move disable refuses before %s service-path inspection', async platform => {
-  const f = fixture(); f.ports.freeze = async () => { throw new MoveAdapterError('session-control-refused'); };
-  await moveSession(f.request, f.ports);
-  vi.spyOn(localDiagnostics, 'createLocalDiagnosticPorts').mockReturnValue({ async probeProcess() { return { kind: 'live', startIdentity: 'process-a' }; } } as never);
-  // CI runs with the account's real HOME, not a fenced test HOME.
-  vi.stubEnv('HOME', '/unavailable-service-home');
-  const original = Object.getOwnPropertyDescriptor(process, 'platform')!;
-  Object.defineProperty(process, 'platform', { value: platform });
-  try {
-    expect(await disableRoaming(f.root)).toMatchObject({ code: 1, reason: 'move-in-progress:move-a', repairCommand: 'spider roam cancel move-a' });
-  } finally { Object.defineProperty(process, 'platform', original); }
-});
-
-it('offline disable uses the same refusal code for a proved pending home action', async () => {
-  const f = fixture();
-  // Offline disable checks a HOME-relative service path; CI keeps the real HOME.
-  vi.stubEnv('HOME', f.root);
-  f.journal.begin({ id: 'pending-claim', kind: 'claim', machineId: HUB, expectedEpoch: 1, args: { sessionId: 'session-a' } });
-  vi.spyOn(localDiagnostics, 'createLocalDiagnosticPorts').mockReturnValue({ async probeProcess() { return { kind: 'live', startIdentity: 'process-a' }; } } as never);
-  expect(await disableRoaming(f.root)).toMatchObject({ code: 1, reason: 'home-change-in-progress', repairCommand: 'spider roam doctor' });
-  expect(JSON.parse(readFileSync(join(f.root, 'roam', 'config.json'), 'utf8')).enabled).toBe(true);
 });
 
 it("unfrozen cancel does not reacquire a forward move power assertion", async () => {

@@ -35,6 +35,33 @@ broker accepted the socket write, not that the recipient read the message.
 There is no remote mailbox or automatic retry. If delivery is unknown, check
 the recipient before sending again.
 
+Each participating machine reads `roam/intercom-v0.json` under its global root when roaming is enabled and legacy intercom is disabled. The file must be a regular file owned by the current user, with mode `0600`, one link, and at most 64 KiB. It cannot be a symlink. An invalid file refuses remote intercom requests but does not change move or sync behavior.
+
+A version 1 file has `sendTo` and `acceptFrom` arrays. `sendTo` entries are provisioned peers with `machineId`, `alias`, absolute `node`, `pi`, `cli`, `core`, `globalRoot`, and `agentDir` paths, and an optional `coreUnit`. The target's `agentDir` must match its configured Herdr agent directory. `acceptFrom` entries contain only `machineId` and `alias`. Entries cannot name the local machine, and machine IDs and aliases must be unique within each list. An alias used in both lists must identify the same machine.
+
+A version 1 hub has an empty `acceptFrom`; its `sendTo` is limited by the file size. Other lists have at most eight entries. A box cannot list its hub in `sendTo`. Routes are also subject to enrollment and peer policy; the file alone does not create credentials or a Herdr route.
+
+For example, a hub's provisioned box entry has this shape:
+
+```json
+{
+  "version": 1,
+  "sendTo": [{
+    "machineId": "22222222-2222-4222-8222-222222222222",
+    "alias": "box-a",
+    "node": "/path/to/node",
+    "pi": "/path/to/pi",
+    "cli": "/path/to/spider/dist/roam/cli.mjs",
+    "core": "/path/to/hc",
+    "globalRoot": "/path/to/box-global-root",
+    "agentDir": "/path/to/box-agent-directory"
+  }],
+  "acceptFrom": []
+}
+```
+
+A box can accept the hub with `{"version":1,"sendTo":[],"acceptFrom":[{"machineId":"11111111-1111-4111-8111-111111111111","alias":"mac"}]}`. Replace the example IDs and paths with provisioned values. `acceptFrom` trusts the listed machine's sender claims; the receiver checks replicated home records rather than independently authenticating the sending session.
+
 ## Pre-cut enable and broker readiness
 
 This section describes the pre-cut release only. For current enable and disable, use the [v0 service controls](#roaming-v0-service-controls).

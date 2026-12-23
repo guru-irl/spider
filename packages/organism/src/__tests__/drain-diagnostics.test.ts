@@ -29,7 +29,7 @@ function fixture(overrides: Partial<WorkerDeps> & { drainTimeoutMs?: number } = 
       dbPath: db.raw.name, repoDbPath: repoDb.raw.name, stateRoot: dir, storage: "native" },
     getEmbedder: async () => null,
     makeModel: () => ({ complete: async () => '{"memory":[],"skills":[]}' }),
-    org: { ...ORGANISM_DEFAULTS, passes: { runMemory: false, completedWorkMemory: false, learning: true, consolidation: true, reflection: false, insights: false } },
+    org: { ...ORGANISM_DEFAULTS, passes: { runMemory: false, completedWorkMemory: false, learning: true, consolidation: true, reflection: false } },
     curator: CURATOR_DEFAULTS,
     ...overrides,
   };
@@ -121,7 +121,7 @@ describe("organism drain — reflection outcome accounting (G4a)", () => {
   it("counts an all-malformed reflection pass as failed, not a healthy zero-proposal completion", async () => {
     const dim = 384;
     const f = fixture({
-      org: { ...ORGANISM_DEFAULTS, passes: { runMemory: false, completedWorkMemory: false, learning: false, consolidation: false, reflection: true, insights: false } },
+      org: { ...ORGANISM_DEFAULTS, passes: { runMemory: false, completedWorkMemory: false, learning: false, consolidation: false, reflection: true } },
       getEmbedder: async () => stubEmbedder(dim),
       makeModel: () => ({ complete: async () => "Sorry, I can't help with that request." }),
     });
@@ -135,7 +135,7 @@ describe("organism drain — reflection outcome accounting (G4a)", () => {
   it("preserves valid digest items from a mixed reflection pass and reports partial, not completed", async () => {
     const dim = 384;
     const f = fixture({
-      org: { ...ORGANISM_DEFAULTS, passes: { runMemory: false, completedWorkMemory: false, learning: false, consolidation: false, reflection: true, insights: false } },
+      org: { ...ORGANISM_DEFAULTS, passes: { runMemory: false, completedWorkMemory: false, learning: false, consolidation: false, reflection: true } },
       getEmbedder: async () => stubEmbedder(dim),
       makeModel: () => ({
         complete: async (_system: string, messages: { content: string }[]) =>
@@ -155,7 +155,7 @@ describe("organism drain — reflection outcome accounting (G4a)", () => {
   it("an all-failed reflection pass alongside a successful pass is partial, not failed, and keeps the other pass's staged items", async () => {
     const dim = 384;
     const f = fixture({
-      org: { ...ORGANISM_DEFAULTS, passes: { runMemory: false, completedWorkMemory: false, learning: true, consolidation: false, reflection: true, insights: false } },
+      org: { ...ORGANISM_DEFAULTS, passes: { runMemory: false, completedWorkMemory: false, learning: true, consolidation: false, reflection: true } },
       getEmbedder: async () => stubEmbedder(dim),
       makeModel: () => ({
         complete: async (system: string) =>
@@ -182,7 +182,7 @@ describe("organism drain \u2014 reflection health accounting, the unasserted G4a
   it("a VALID reply carrying zero proposals stays healthy (completed, no reflection error)", async () => {
     const dim = 384;
     const f = fixture({
-      org: { ...ORGANISM_DEFAULTS, passes: { runMemory: false, completedWorkMemory: false, learning: false, consolidation: false, reflection: true, insights: false } },
+      org: { ...ORGANISM_DEFAULTS, passes: { runMemory: false, completedWorkMemory: false, learning: false, consolidation: false, reflection: true } },
       getEmbedder: async () => stubEmbedder(dim),
       makeModel: () => ({ complete: async () => '{"memory":[]}' }), // valid JSON, no candidates
     });
@@ -197,7 +197,7 @@ describe("organism drain \u2014 reflection health accounting, the unasserted G4a
   it("policy-dropped candidates are also healthy, not a malformed failure", async () => {
     const dim = 384;
     const f = fixture({
-      org: { ...ORGANISM_DEFAULTS, passes: { runMemory: false, completedWorkMemory: false, learning: false, consolidation: false, reflection: true, insights: false } },
+      org: { ...ORGANISM_DEFAULTS, passes: { runMemory: false, completedWorkMemory: false, learning: false, consolidation: false, reflection: true } },
       getEmbedder: async () => stubEmbedder(dim),
       // Parses fine; content is short/low-signal so the capture guardrail drops it.
       makeModel: () => ({ complete: async () => JSON.stringify({ memory: [{ category: "insight", content: "ok" }] }) }),
@@ -212,7 +212,7 @@ describe("organism drain \u2014 reflection health accounting, the unasserted G4a
   it("no clusters at all (embedder present, nothing to cluster) is healthy, never a failure", async () => {
     const dim = 384;
     const f = fixture({
-      org: { ...ORGANISM_DEFAULTS, passes: { runMemory: false, completedWorkMemory: false, learning: false, consolidation: false, reflection: true, insights: false } },
+      org: { ...ORGANISM_DEFAULTS, passes: { runMemory: false, completedWorkMemory: false, learning: false, consolidation: false, reflection: true } },
       getEmbedder: async () => stubEmbedder(dim),
     });
     // No seedReflectionClusters call: nothing to cluster.
@@ -226,7 +226,7 @@ describe("organism drain \u2014 reflection health accounting, the unasserted G4a
   it("a PROVIDER error on every cluster is failed \u2014 distinct from a parse failure, and never silently swallowed", async () => {
     const dim = 384;
     const f = fixture({
-      org: { ...ORGANISM_DEFAULTS, passes: { runMemory: false, completedWorkMemory: false, learning: false, consolidation: false, reflection: true, insights: false } },
+      org: { ...ORGANISM_DEFAULTS, passes: { runMemory: false, completedWorkMemory: false, learning: false, consolidation: false, reflection: true } },
       getEmbedder: async () => stubEmbedder(dim),
       makeModel: () => ({ complete: async () => { throw new Error("Provider temporarily unavailable"); } }),
     });

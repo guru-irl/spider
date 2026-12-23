@@ -9,7 +9,7 @@ import { startSessionControlSocket } from "@spider/roam/session-socket";
 import { AbortAuthorizationPendingError, FreezeBlockedError, disposeFreezePorts, freezeParticipant, inspectDormantTranscript, retireDormantParticipant, unfreezeParticipant, type FreezePorts } from "./freeze.js";
 import { inspectBlockers, type BlockerPorts } from "./blockers.js";
 import type { AdmissionGate } from "./admission.js";
-import { IntercomFenceError } from "./intercom.js";
+import { IntercomFenceError } from "@spider/roam/intercom-move";
 
 export interface DormantControlInput {
   sessionId: string; file: string; cwd: string; home: Home | null;

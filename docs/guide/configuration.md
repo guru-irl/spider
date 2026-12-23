@@ -251,7 +251,7 @@ If an excerpt is empty or the classifier is unavailable, times out, fails or giv
 - Pi still applies its own limit on idle warming.
 - A subagent that sends nothing for 60 minutes stops holding warming. Any child event resets this clock and leaves the run status unchanged.
 
-- `organism.passes.runMemory`, `.completedWorkMemory`, `.learning`, `.consolidation`, `.reflection`, and `.insights` all default to `true`.
+- `organism.passes.runMemory`, `.completedWorkMemory`, `.learning`, `.consolidation`, and `.reflection` all default to `true`.
 - [Memory and learning](memory-and-learning.md#reviewer-settings) lists the reviewer defaults and limits.
 - `auxiliary.background_review.provider` and `.model` default to empty overrides. [Background learning](memory-and-learning.md#background-learning) documents the learner default they resolve to.
 - The known editable fields are in `packages/ui/src/screens/config-schema.ts`. Consumer defaults are also in `packages/host/src/control.ts` and `packages/organism/src/config.ts`.

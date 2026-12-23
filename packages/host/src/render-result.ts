@@ -7,7 +7,7 @@ import { basename, isAbsolute, posix } from "node:path";
 import { mixColors, truncateToWidth, visibleWidth, stripTerminalSequences, wrapTextWithAnsi, type Component as PiComponent } from "@earendil-works/pi-tui";
 import { parseFrontmatter, type Theme } from "@earendil-works/pi-coding-agent";
 import { icon, reopenBackground, sectionRule, terminalOutput, type Component, type IconStyle } from "@spider/ui";
-import { isAgentModelRole, cachedLines, shortModel, renderRoleAccent, formatRunUsage, renderErrorResult, renderExecCall, renderExecResult, renderIndexResult, renderMessageResult, renderKillResult, renderStats, renderInsights, renderModels, renderAssignments, renderConfig, renderBindResult, renderMigrateResult, renderEscalation, statusIcon, fitResultLines, cardDetailIndent, cardMarker, CARD_TEXT_COLUMN, flushLeft, type ExecDetails, type ExecTransferDetails, type ExecKind, type IndexDetails, type MessageDetails, type KillDetails, type BindDetails, type MigrateDetails, type StatsSummary, type InsightGraphView, type EscalationDetails, type ThemeAdapter, type PillVariant, type RunUsageCosts, type RunCostFormatter } from "@spider/ui";
+import { isAgentModelRole, cachedLines, shortModel, renderRoleAccent, formatRunUsage, renderErrorResult, renderExecCall, renderExecResult, renderIndexResult, renderMessageResult, renderKillResult, renderStats, renderModels, renderAssignments, renderConfig, renderBindResult, renderMigrateResult, renderEscalation, statusIcon, fitResultLines, cardDetailIndent, cardMarker, CARD_TEXT_COLUMN, flushLeft, type ExecDetails, type ExecTransferDetails, type ExecKind, type IndexDetails, type MessageDetails, type KillDetails, type BindDetails, type MigrateDetails, type StatsSummary, type EscalationDetails, type ThemeAdapter, type PillVariant, type RunUsageCosts, type RunCostFormatter } from "@spider/ui";
 import {
   renderRememberResult,
   renderRecallResult,
@@ -441,16 +441,6 @@ function renderDoctor(t: T, details: any, expanded: boolean): Component {
     },
     invalidate() {},
   };
-}
-
-/** `control insights` — render the organism learning graph as a result body.
- *  Never throws on a missing or partial graph. */
-function renderControlInsights(t: T, details: any, expanded: boolean): Component {
-  const th = adaptTheme(t);
-  const g: InsightGraphView = details && Array.isArray(details.nodes)
-    ? details
-    : { nodes: [], edges: [], stats: { nodes: 0, edges: 0, linkedPct: 0 } };
-  return { render: (w: number) => renderInsights(g, th, w, expanded, true), invalidate() {} };
 }
 
 /** Render the stats summary below the tool title. */
@@ -1020,7 +1010,6 @@ function renderSpiderResultBody(
       if (sub === "stats") return renderControlStats(t, details, expanded);
       if (sub === "models") return renderControlModels(t, details, expanded);
       if (sub === "config") return renderControlConfig(t, details, expanded);
-      if (sub === "insights") return renderControlInsights(t, details, expanded);
       if (sub === "migrate") {
         const th = adaptTheme(t);
         return { render: (w: number) => renderMigrateResult(details as MigrateDetails, { theme: th, width: w, expanded }), invalidate() {} };

@@ -92,7 +92,7 @@ it.each([false, true])("learner memory survives unavailable skill guidance (disa
   const worker = new OrganismWorker({ db: ctx.repoDb, globalDb: globalDb!, worktreeDb: ctx.db, project: {} as any, getEmbedder: async () => null,
     makeModel: () => ({ complete: async system => { prompt = system; return JSON.stringify({ memory: [{ category: "convention", scope: "repo", content: "Verify generated metadata before release", justification: "Durable project convention for future agents", evidence: "packages/example.ts:1" }], skills: [candidate] }); } }),
     skillReview: { reviewer: disabled ? undefined : async () => "", skipReason: disabled ? "reviewer disabled" : undefined, loadContext: () => { throw Error("rubric missing"); } },
-    org: { ...ORGANISM_DEFAULTS, passes: { runMemory: false, completedWorkMemory: false, learning: true, reflection: false, consolidation: false, insights: false } }, curator: CURATOR_DEFAULTS });
+    org: { ...ORGANISM_DEFAULTS, passes: { runMemory: false, completedWorkMemory: false, learning: true, reflection: false, consolidation: false } }, curator: CURATOR_DEFAULTS });
   const result = await worker.runDrain("s1", "shutdown", { transcript: [{ role: "user", content: "Use deterministic metadata checks" }] });
   expect(result.memoryStaged).toBe(1); expect(prompt).not.toContain("**Skills**"); expect(prompt).not.toContain("writing-skills");
   expect(ctx.repoDb.prepare("SELECT count(*) n FROM skills").get()).toEqual({ n: 0 });

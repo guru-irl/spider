@@ -415,7 +415,7 @@ it.each(["withdraw", "answer", "seen", "delivered", "pull-request-result"] as co
   },
 );
 
-it.each(["upsert", "touch", "state", "pinned"] as const)(
+it.each(["upsert", "touch", "state"] as const)(
   "registers an existing unlisted repo on skill %s", op => {
     vi.stubEnv("PI_SUBAGENT_CHILD", "0");
     const cwd = root(), db = openDbAt(join(cwd, ".spider", "repo.db"), "repo");
@@ -426,8 +426,7 @@ it.each(["upsert", "touch", "state", "pinned"] as const)(
       if (op === "upsert") skills.upsert({ name: "example", category: "fixture" });
       if (op === "touch") skills.touch("example", "use");
       if (op === "state") skills.setState("example", "stale");
-      if (op === "pinned") skills.setPinned("example", true);
-      expect(skills.get("example")).toMatchObject(op === "upsert" ? { category: "fixture" } : op === "touch" ? { useCount: 1 } : op === "state" ? { state: "stale" } : { pinned: true });
+      expect(skills.get("example")).toMatchObject(op === "upsert" ? { category: "fixture" } : op === "touch" ? { useCount: 1 } : { state: "stale" });
     } finally { deferred.close(); }
     expect(stores(cwd)).toEqual({ project: true, repo: true, registrations: [cwd] });
   },

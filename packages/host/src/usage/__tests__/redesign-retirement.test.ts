@@ -9,7 +9,6 @@ import { startUsageHttpServer } from "../server.js";
 import { createFixtureDashboard, cleanupFixtureDashboards } from "./fixtures/dashboard-assets.js";
 import { createDashboardFixture, DASHBOARD_NOW } from "./fixtures/dashboard-ledger.js";
 
-const retired = ["context", "source-errors", "explorer", "filter-values", "cache", "detail-links", "detail", "rates", "reconciliation"];
 const closers: (() => void | Promise<void>)[] = [];
 afterEach(async () => { for (const close of closers.splice(0).reverse()) await close(); cleanupFixtureDashboards(); });
 function get(port: number, path: string, headers: Record<string, string> = {}) {
@@ -30,26 +29,6 @@ async function fixture() {
   const Cookie = (await get(server.port, `/bootstrap?nonce=${nonce}`)).cookie!;
   return { f, reader, port: server.port, Cookie };
 }
-it("obsolete endpoints are unreachable after authentication, including with the former legacy header", async () => {
-  const { port, Cookie } = await fixture();
-  for (const name of retired) {
-    expect((await get(port, `/api/${name}`)).status).toBe(401);
-    for (const headers of [{ Cookie }, { Cookie, "X-Spider-Usage-Legacy": "1" }] as Record<string, string>[]) {
-      const reply = await get(port, `/api/${name}`, headers);
-      expect(reply.status, name).toBe(404);
-      expect(JSON.parse(reply.body)).toEqual({ apiVersion: 1, error: { code: "not-found", message: "Not found" } });
-    }
-  }
-});
-it("former headers cannot select colliding old DTOs and old Overview grammar is invalid", async () => {
-  const { port, Cookie } = await fixture();
-  for (const path of ["/api/status", "/api/overview"]) {
-    const normal = await get(port, path, { Cookie });
-    const former = await get(port, path, { Cookie, "X-Spider-Usage-Legacy": "1" });
-    expect(former.status).toBe(200); expect(former.body).toBe(normal.body);
-  }
-  expect((await get(port, "/api/overview?start=1&end=2", { Cookie })).status).toBe(400);
-});
 it("dictionary and privacy foundations survive the replacement routes", async () => {
   const { f, port, Cookie } = await fixture();
   const privateName = "Inspect /home/private-person/secret-project/session.jsonl";

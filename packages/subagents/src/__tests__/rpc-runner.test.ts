@@ -58,7 +58,7 @@ it.each([true, false])("persists one unknown-disposition warning and keeps legac
     expect((await message).details).toMatchObject({ delivered: true, delivery: "delivered" });
     const warnings = db.prepare("SELECT summary FROM run_events WHERE run_id=? AND type='warning'").all(row.id) as { summary: string }[];
     expect(warnings.filter(({ summary }) => /unknown.*disposition.*legacy/i.test(summary))).toHaveLength(1);
-    expect(warnings.some(({ summary }) => summary.startsWith("pi version unknown;"))).toBe(!piAvailable);
+    expect(warnings.some(({ summary }) => summary.startsWith("pi version unknown;"))).toBe(false);
     out({ type: "agent_settled" });
     expect(child.stdin.writableEnded).toBe(true);
   } finally {

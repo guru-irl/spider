@@ -3,7 +3,8 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { join, resolve } from "node:path";
 import { migrate, openDb } from "@spider/db-core";
 import { main } from "../cli";
-import { configureV0Service, enableRoaming } from "../production-controls";
+import { configureV0Service } from "../production-controls";
+import * as controls from "../production-controls";
 import * as diagnostics from "../diagnostics";
 import * as pairUpgrade from "../legacy-pair-upgrade";
 
@@ -22,6 +23,12 @@ function fixture(role: "hub" | "box") {
   vi.stubEnv("HOME", root); vi.stubEnv("SPIDER_GLOBAL_ROOT", root);
   return root;
 }
+
+it("exports only the current roaming service lifecycle", () => {
+  expect(controls).not.toHaveProperty("enableRoaming");
+  expect(controls).not.toHaveProperty("disableRoaming");
+  expect(controls.configureV0Service).toBeTypeOf("function");
+});
 
 it.each([
   { role: "box" as const, reason: "enable-unavailable" },
@@ -91,13 +98,6 @@ it("box enable proceeds when the pair service inventory is clear", async () => {
   const result = await configureV0Service(root, true, options);
   expect(result, result.message).toMatchObject({ code: 0, reason: "roaming-enabled" });
   expect(calls).toContainEqual(["--user", "enable", "--now", "spider-roam-supervisor-v0.service"]);
-});
-
-it("retained legacy enable checks its role before resolving an installed entry", async () => {
-  const root = fixture("box");
-  const resolveEntry = vi.fn(() => { throw new Error("installed-cli-entry-unavailable"); });
-  expect(await enableRoaming(root, resolveEntry)).toMatchObject({ code: 1, reason: "mac-hub-required", message: "Run this command on the Mac hub." });
-  expect(resolveEntry).not.toHaveBeenCalled();
 });
 
 it("text enable on a box explains how to recover from an unavailable entry", async () => {

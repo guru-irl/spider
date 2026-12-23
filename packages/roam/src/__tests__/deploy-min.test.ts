@@ -182,6 +182,27 @@ it('ends after a second quiet round even when optional peer timing is truncated'
   expect(calls).toBe(2);
 });
 
+it('logs skipped stores per peer without failing deploy or leaking paths', async () => {
+  const skipped = [{ machineId: BOX, stores: [
+    { key: 'worktree:repo:checkout', reason: 'unreadable' },
+    ...Array.from({ length: 22 }, (_, i) => ({ key: `repo:fixture-${i}`, reason: 'not-in-plan' })),
+  ] }];
+  const request = vi.spyOn(service, 'requestV0Services').mockReturnValue({ sync: async () => ({ code: 0, reason: 'Synchronization complete',
+    operationId: '', home: null, epoch: null, repairCommand: null, value: { outcomes: [] }, timing: { peers: [], omitted: 0, skipped } })
+  } as unknown as ReturnType<typeof service.requestV0Services>);
+  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+  onTestFinished(() => { request.mockRestore(); log.mockRestore(); });
+  const dir = process.env.SPIDER_GLOBAL_ROOT!;
+  const site: Site = { root: dir, dir, machine: 'fixture.invalid', alias: 'hub', agentDir: dir, pkg: dir, trial: true, controller: '', run: 'fixture' };
+  await runDeploySite(site, 'sync');
+  const lines = log.mock.calls.map(args => args.join(' ')).filter(line => line.includes('skipped='));
+  expect(lines).toHaveLength(2);
+  expect(lines[0]).toContain(`peer=${BOX}`);
+  expect(lines[0]).toContain('worktree:repo:checkout (unreadable)');
+  expect(lines[0]).toContain('repo:fixture-18 (not-in-plan)');
+  expect(lines[0]).not.toContain('repo:fixture-19');
+});
+
 it('logs safe sync operation details without exposing untrusted fields', async () => {
   const row = { code: 1 as const, reason: 'agent-operation-failed', operationId: 'op-a', operationKind: 'stores',
     causeCode: 'ENOENT', home: null, epoch: null, repairCommand: null, value: null };

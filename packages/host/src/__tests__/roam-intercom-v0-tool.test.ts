@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { IntercomClient } from "../../../intercom/src/broker/client.js";
-import { getAgentDirPath, getBrokerSocketPath, getIntercomDirPath } from "../../../intercom/src/broker/paths.js";
+import { getAgentDirPath, getIntercomDirPath } from "../../../intercom/src/broker/paths.js";
 import { requestLinkBroker } from "../../../intercom/src/broker/roam-link-client.js";
 import { writeManagedLinkObservation } from "../../../intercom/src/broker/relay-observations.js";
 import { requestV0Broker } from "../../../intercom/src/broker/roam-v0-client.js";
@@ -20,7 +20,8 @@ import { SessionManager, type ExtensionToolContext, type ToolDefinition } from "
 import { openDbAt, openGlobal, paths, setGlobalDbPathForTests } from "@spider/db-core";
 import { V0_ASK_MAX_MS, type V0Text } from "../../../intercom/src/roam-v0.js";
 import * as admissionModule from "../roam/admission.js";
-import * as activationModule from "../roam/move-activation.js";
+import * as roamRuntime from "@spider/roam/runtime";
+import * as relocateAdmission from "../roam/relocate-admission.js";
 import * as route from "@spider/roam/relocate/intercom-relay-route";
 import spiderExtension from "../extension.js";
 
@@ -560,7 +561,7 @@ it("wires an injected roaming factory for an admitted running home", async () =>
   }
 });
 
-it("a real extension activation failure retains ownership until shutdown and leaves a homeless session usable", async ({ onTestFinished }) => {
+it("ordinary startup retains ownership without opening the old move runtime", async ({ onTestFinished }) => {
   const root = mkdtempSync(join(testTmpDir(), "activation-failure-")), previous = paths.globalRoot;
   let stop: (() => Promise<void>) | undefined;
   onTestFinished(async () => {
@@ -578,7 +579,8 @@ it("a real extension activation failure retains ownership until shutdown and lea
     async load() { return { home: null, states: [], origin: null, participating: false, captureSafe: true, unfinishedFreeze: false, initialConflict: false }; },
     async lock() { return async () => { releases.push("released"); }; } };
   vi.spyOn(admissionModule, "createAdmissionPorts").mockReturnValue(ports);
-  const activation = vi.spyOn(activationModule, "createMoveActivation").mockRejectedValue(new Error("activation-failed"));
+  vi.spyOn(relocateAdmission, "loadRelocateAdmission").mockResolvedValue({ kind: "unmanaged" });
+  const openMoveRuntime = vi.spyOn(roamRuntime, "openLocalCore").mockImplementation(() => { throw new Error("old-move-runtime-opened"); });
   const host = createHostSessionFixture({ cwd: root, sessionId: "homeless", sessionFile: join(root, "session.jsonl") });
   spiderExtension(host.pi as never, hostUnitPorts);
   const start = host.hooks.get("session_start")![0], input = host.hooks.get("input")![0];
@@ -587,27 +589,26 @@ it("a real extension activation failure retains ownership until shutdown and lea
     for (const handler of host.hooks.get("session_shutdown") ?? []) await handler({ reason: "quit" }, host.ctx);
   };
   await start({ reason: "startup" }, host.ctx);
-  expect(activation).toHaveBeenCalledOnce(); expect(releases).toEqual([]);
+  expect(openMoveRuntime).not.toHaveBeenCalled(); expect(releases).toEqual([]);
   expect(await input({ text: "continue" }, host.ctx)).toBeUndefined();
-  expect(warnings).toHaveLength(1); expect(warnings[0]).toMatch(/move setup failed/i);
+  expect(warnings).toEqual([]);
   await stop();
   expect(releases).toEqual(["released"]);
 });
 
 it.each([
-  { name: "unhomed", home: "none", kind: "ordinary", enabled: true, legacy: false, configured: true, child: false, create: true, skipLegacy: true },
-  { name: "blocked", home: "running", kind: "blocked", enabled: true, legacy: false, configured: true, child: false, create: true, skipLegacy: true },
-  { name: "non-running home", home: "moving", kind: "ordinary", enabled: true, legacy: false, configured: true, child: false, create: true, skipLegacy: true },
-  { name: "home for another session", home: "other", kind: "ordinary", enabled: true, legacy: false, configured: true, child: false, create: true, skipLegacy: true },
-  { name: "child with a running home", home: "running", kind: "ordinary", enabled: true, legacy: false, configured: true, child: true, create: true, skipLegacy: true },
-  { name: "child with a different session home", home: "other", kind: "ordinary", enabled: true, legacy: false, configured: true, child: true, create: true, skipLegacy: true },
-  { name: "roaming disabled", home: "running", kind: "ordinary", enabled: false, legacy: false, configured: true, child: false, create: false, skipLegacy: true },
-  { name: "no v0 file", home: "running", kind: "ordinary", enabled: true, legacy: false, configured: false, child: false, create: false, skipLegacy: false },
-  { name: "legacy federation enabled", home: "running", kind: "ordinary", enabled: true, legacy: true, configured: true, child: false, create: false, skipLegacy: false },
+  { name: "unhomed", home: "none", kind: "ordinary", enabled: true, legacy: false, configured: true, child: false, create: true },
+  { name: "blocked", home: "running", kind: "blocked", enabled: true, legacy: false, configured: true, child: false, create: true },
+  { name: "non-running home", home: "moving", kind: "ordinary", enabled: true, legacy: false, configured: true, child: false, create: true },
+  { name: "home for another session", home: "other", kind: "ordinary", enabled: true, legacy: false, configured: true, child: false, create: true },
+  { name: "child with a running home", home: "running", kind: "ordinary", enabled: true, legacy: false, configured: true, child: true, create: true },
+  { name: "child with a different session home", home: "other", kind: "ordinary", enabled: true, legacy: false, configured: true, child: true, create: true },
+  { name: "roaming disabled", home: "running", kind: "ordinary", enabled: false, legacy: false, configured: true, child: false, create: false },
+  { name: "no v0 file", home: "running", kind: "ordinary", enabled: true, legacy: false, configured: false, child: false, create: false },
+  { name: "legacy federation enabled", home: "running", kind: "ordinary", enabled: true, legacy: true, configured: true, child: false, create: false },
 ])("does not advertise v0 for $name", async scenario => {
   const admissionModule = await import("../roam/admission.js");
   const runtimeModule = await import("@spider/roam/runtime");
-  const hostIntercom = await import("../roam/intercom.js");
   const { default: spiderExtension } = await import("../extension.js");
   const root = mkdtempSync(join(testTmpDir(), "host-gate-"));
   const previousRoot = paths.globalRoot;
@@ -625,12 +626,12 @@ it.each([
   vi.spyOn(admissionModule, "createAdmissionPorts").mockReturnValue({ setContext() {}, lock: async () => async () => {} } as never);
   vi.spyOn(admissionModule, "registerAdmission").mockReturnValue(gate as never);
   vi.spyOn(runtimeModule, "readLocalIdentity").mockReturnValue({ enabled: scenario.enabled, intercom: { enabled: scenario.legacy } } as never);
-  const legacyAdapter = vi.spyOn(hostIntercom, "registerRoamIntercom");
   const prepareLinkTarget = vi.fn<LinkSessionPort["prepareLinkTarget"]>(async () => ({ kind: "refused", code: "offline" }));
   const reply: LinkSessionPort["reply"] = async (_ask, message) => ({ kind: "refused", code: "offline", id: message.id });
   const factory = { hasConfig: vi.fn(() => scenario.configured), create: vi.fn(() => ({ prepareLinkTarget, reply })) };
   const connect = vi.spyOn(IntercomClient.prototype, "connect");
   const host = createHostSessionFixture({ cwd: root, sessionId, sessionName: "host-gate", sessionManager: manager });
+  const subscriptions = vi.spyOn(host.pi.events, "on");
   if (scenario.child) host.ctx.mode = "rpc";
   try {
     paths.globalRoot = root;
@@ -643,7 +644,7 @@ it.each([
     if (scenario.kind === "blocked") {
       expect(connect).not.toHaveBeenCalled();
       expect((host.pi as any).getAllTools().some((item: any) => item.name === "intercom")).toBe(false);
-      expect(legacyAdapter).toHaveBeenCalledTimes(scenario.skipLegacy ? 0 : 1);
+      expect(subscriptions.mock.calls.filter(([name]) => name === INTERCOM_HOST_EVENT)).toHaveLength(0);
       return;
     }
     const registered = await registration!;
@@ -651,7 +652,7 @@ it.each([
     expect(registered.v0HomeEpoch).toBeUndefined();
     expect(connect).toHaveBeenCalledWith(expect.objectContaining({ address: { sessionId, scopeId: null } }), sessionId,
       scenario.create && scenario.kind === "ordinary" ? { intercomLink: true } : undefined);
-    expect(legacyAdapter).toHaveBeenCalledTimes(scenario.skipLegacy ? 0 : 1);
+    expect(subscriptions.mock.calls.filter(([name]) => name === INTERCOM_HOST_EVENT)).toHaveLength(0);
     if (scenario.kind === "ordinary" && scenario.home !== "moving") {
       const tool = (host.pi as any).getAllTools().find((item: any) => item.name === "intercom");
       if (scenario.child) expect(tool.parameters.properties.to.description).toContain("machine/session");

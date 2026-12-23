@@ -12,7 +12,7 @@ import { requestV0Services, type V0SyncOutcome } from './relocate/service';
 import { safeControlOutcome } from './commands';
 import { isPeerFailureReason, recoveryRefusalCode } from './peer-errors';
 import { fixedSyncReasons } from './sync-reason';
-import type { PeerSyncTiming } from './sync-timing';
+import { parseSyncTiming, type PeerSyncTiming } from './sync-timing';
 
 export type Site = { machine: string; root: string; alias: string; agentDir: string; dir: string; pkg: string;
   trial: boolean; controller: string; run: string; committed?: boolean; hubSyncSuppressed?: boolean };
@@ -179,6 +179,9 @@ async function syncDeploy(root: string): Promise<void> {
         `queue=${phase(peer.queue)} transport=${phase(peer.transport)} apply=${phase(peer.apply)} ` +
         `pulledChanges=${peer.pulledChanges} pushedChanges=${peer.pushedChanges} remoteApplyMs=${Math.round(peer.remoteApplyMs)}`);
     }
+    for (const peer of parseSyncTiming(timing)?.skipped ?? []) {
+      console.log(`${prefix} peer=${peer.machineId} skipped=${peer.stores.map(store => `${store.key} (${store.reason})`).join(', ')}`);
+    }
     const status = !result ? 'unavailable' : result.code ? 'failed' : 'ok';
     const summary = timing ? timing.peers.reduce((sum, peer) => ({
       queueMs: sum.queueMs + (peer.queue?.ms ?? 0), transportMs: sum.transportMs + (peer.transport?.ms ?? 0),
@@ -205,7 +208,7 @@ async function syncDeploy(root: string): Promise<void> {
     }
     if (status !== 'ok') throw Error(status === 'failed' ? 'Synchronization needs attention' : 'The roaming hub is unavailable');
     // The first request can join a round that began before the writers stopped,
-    // so only a later round without transfers proves that everything arrived.
+    // so only a later quiet round proves the stores it attempted had no transfers.
     if (round > 1 && result?.value?.outcomes.length === 0) break;
   }
 }

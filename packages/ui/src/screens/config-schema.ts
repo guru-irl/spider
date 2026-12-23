@@ -27,7 +27,7 @@ export const CONFIG_SCHEMA: ConfigGroup[] = [
 	]},
 	{ id: "organism", label: "Organism", fields: [
 		{ key: "organism.enabled", label: "Master enable", type: "boolean", default: true, description: "Enable organism background work in parent sessions only; always disabled in subagents." },
-		...(["runMemory", "completedWorkMemory", "learning", "consolidation", "reflection", "insights"] as const).map(name => ({ key: `organism.passes.${name}`, label: name, type: "boolean" as const, default: true, description: `Enable ${name} pass.` })),
+		...(["runMemory", "completedWorkMemory", "learning", "consolidation", "reflection"] as const).map(name => ({ key: `organism.passes.${name}`, label: name, type: "boolean" as const, default: true, description: `Enable ${name} pass.` })),
 		{ key: "organism.selfNaming", label: "Self naming", type: "boolean", default: true, description: "Allow organism to name projects." },
 		{ key: "organism.autoWriteBudget", label: "Auto-write budget", type: "number", default: 20, min: 0, max: 1000, description: "Maximum staged writes per drain." },
 		{ key: "organism.maxSkillProposals", label: "Skill proposals per drain", type: "number", default: 1, min: 0, max: 1000, description: "Maximum deterministic-valid skill proposals before model review in a drain." },

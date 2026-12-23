@@ -786,3 +786,19 @@ it('a plan change during global verification is one shared global failure, not a
   expect(failed.filter(row=>row.reason.endsWith('(global)'))).toMatchObject([{operationId:''}]);
   expect(failed.every(row=>row.operationId==='')).toBe(true);
 });
+
+
+it("reports stores outside the hub plan without failing sync", async () => {
+  const { f, sync } = fixture();
+  const key = "worktree:fixture-repo:workspace-9";
+  f.replyHook((_peer, op, bytes) => {
+    if (op.kind !== "stores") return bytes;
+    const reply = JSON.parse(bytes.toString());
+    reply.value.stores.push(key);
+    return Buffer.from(JSON.stringify(reply));
+  });
+  let timing: any;
+  const result = await sync().sync(undefined, value => { timing = value; });
+  expect(result.every(row => row.code === 0)).toBe(true);
+  expect(timing.skipped).toContainEqual({ machineId: BOX, stores: [{ key, reason: "not-in-plan" }] });
+});

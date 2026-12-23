@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { mkdtempSync, mkdirSync, realpathSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { execFileSync } from "node:child_process";
 import { commitBatch } from "@spider/context";
@@ -10,9 +10,6 @@ import spiderExtension, { buildActionCtx, SPIDER_PARAMETERS } from "../extension
 import { controlConfig } from "../control.js";
 import { registerStructuredTools, type AdapterTool } from "../structured-results.js";
 import { hostUnitPorts, withPiEvents } from "./fixtures/pi-events.js";
-import * as conversationRuntime from "../conversations/runtime.js";
-import * as admission from "../roam/admission.js";
-import * as moveActivation from "../roam/move-activation.js";
 
 it("offers conversation and around in the spider tool schema", () => {
   expect(SPIDER_PARAMETERS.properties.kinds.items.enum).toContain("conversation");
@@ -114,26 +111,3 @@ it("opens and closes the repository for session-filtered conversation search onl
     expect(await search({ session: sessionId })).toMatchObject({ details: [] });
     expect(open).not.toHaveBeenCalled();
   }));
-
-it("supplies the conversation producer to move activation", async () => {
-  const scratch = paths.scratch("worktree", process.cwd());
-  const root = mkdtempSync(join(scratch, "conversation-move-"));
-  roots.push(root);
-  const previous = paths.globalRoot;
-  paths.globalRoot = realpathSync(root);
-  try {
-    const createPorts = admission.createAdmissionPorts;
-    const ports = createPorts();
-    ports.lock = async () => async () => {};
-    vi.spyOn(admission, "createAdmissionPorts").mockReturnValue(ports);
-    const activate = vi.spyOn(moveActivation, "createMoveActivation").mockResolvedValue(null);
-    const producer = { pause: vi.fn(async () => {}), resume: vi.fn(), catchUp: vi.fn() };
-    vi.spyOn(conversationRuntime, "registerConversations").mockReturnValue(producer);
-    spiderExtension(withPiEvents({ registerTool() {}, on() {} }), hostUnitPorts);
-
-    // Invoke the lock callback admission uses at session start, without acquiring a lease.
-    const release = await ports.activate!("move-fixture", join(root, "session.jsonl"));
-    try { expect(activate.mock.calls[0]?.[0].others).toContain(producer); }
-    finally { await release(); }
-  } finally { paths.globalRoot = previous; }
-});

@@ -206,20 +206,7 @@ Child escalations stay on `run_events`, not `contact_supervisor`.
 Spider cancels RPC dialogs immediately and records them as warnings. It
 ignores fire-and-forget UI requests. Spider adds no project trust override.
 Print and RPC modes use Pi's non-interactive trust resolution. The default RPC
-mode requires Pi 0.85.1 or later for `--exclude-tools`, `--name`,
-`agent_settled` and `clear_queue`. These features were first verified in
-0.85.1 and 0.87.0. Spider now requires pi 1.2.0 or later, including in
-children that load its extension. The binary detector still sends older child
-binaries to print mode, without an orchestrator target. That fallback does not
-make older hosts supported. The compatibility reason appears in run tool
-details, run events and completion output. It never appears in the persisted
-result or in a chain or pipeline handoff. Spider reads the metadata from the
-resolved pi CLI, PATH binary, or `PI_SUBAGENT_PI_BINARY`, and caches it by
-resolved path plus file mtime and size. It never launches pi to get the
-metadata. On PATH, spider uses the first executable file and skips
-directories. Upgrades to the CLI or to package metadata invalidate the cache.
-For unknown versions, spider keeps RPC and adds a warning to run events and
-tool details only, not to the completion notification.
+mode requires Pi 1.2.0 or later, including in children that load its extension.
 
 At activation, the child atomically claims its run's pid, and its start time
 when the column exists. Every reporter write requires that this process owns

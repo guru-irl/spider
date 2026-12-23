@@ -19,7 +19,6 @@ import { main } from "../cli";
 import * as legacySocket from "../control-socket";
 import * as productionHub from "../production-hub";
 import * as productionSupervisor from "../production-supervisor";
-import * as controls from "../production-controls";
 import * as diagnostics from "../local-diagnostics";
 import { createReplica } from "@spider/db-core/testutil";
 import { migrate, openDb, openDbAt, registerProject, setGlobalDbPathForTests } from "@spider/db-core";
@@ -295,7 +294,7 @@ describe("v0 controls", () => {
       calls.push([...argv]);expect(argv).toEqual(["roam","agent","--v0"]);
       return Buffer.from(JSON.stringify(await handleRelocateAgent(JSON.parse(options.stdin!.toString()),remote.options)));
     }};
-    const forbidden=[vi.spyOn(productionHub,"startProductionHub"),vi.spyOn(productionSupervisor,"startProductionSupervisor"),vi.spyOn(controls,"enableRoaming"),vi.spyOn(diagnostics,"runLocalDoctor")];
+    const forbidden=[vi.spyOn(productionHub,"startProductionHub"),vi.spyOn(productionSupervisor,"startProductionSupervisor"),vi.spyOn(diagnostics,"runLocalDoctor")];
     const local=createV0Runtime(source.root,{openCore:()=>({root:source.root,config:sourceConfig,db:source.db,close(){}}),transport:raw});
     remote=createV0Runtime(target.root,{openCore:()=>({root:target.root,config:targetConfig,db:target.db,close(){}}),transport:raw});
     try {
@@ -926,7 +925,7 @@ describe("v0 controls", () => {
   it("v0 controls bypass legacy hub and deferred gates", async () => {
     const f = fixture(); const root = mkdtempSync(join(resolve(".spider/scratch"), "dv0-")); roots.push(root); mkdirSync(join(root, "roam"), { mode: 0o700 });
     writeFileSync(join(root, "roam", "config.json"), JSON.stringify(config), { mode: 0o600 }); writeFileSync(join(root, "roam", "machine.json"), JSON.stringify({ machineId: mac }), { mode: 0o600 }); vi.stubEnv("SPIDER_GLOBAL_ROOT", root);
-    const forbidden = [vi.spyOn(legacySocket, "requestHubControl"), vi.spyOn(productionHub, "startProductionHub"), vi.spyOn(productionSupervisor, "startProductionSupervisor"), vi.spyOn(controls, "enableRoaming"), vi.spyOn(diagnostics, "runLocalDoctor")];
+    const forbidden = [vi.spyOn(legacySocket, "requestHubControl"), vi.spyOn(productionHub, "startProductionHub"), vi.spyOn(productionSupervisor, "startProductionSupervisor"), vi.spyOn(diagnostics, "runLocalDoctor")];
     expect(await main(["roam", "relocate", "session-abc", "box-a.invalid", "--json"], f.io, { v0: { services: f.services, catalog, confirmation: f.io.confirmation } })).toBe(0);
     expect(JSON.parse(f.out.join(""))).toMatchObject({ ok: true as const, value: { home: { machineId: box }, terminal: "core:term" } });
     for (const spy of forbidden) expect(spy).not.toHaveBeenCalled();

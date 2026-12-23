@@ -256,6 +256,31 @@ it.each([[0, false], [3, false], [3, true]] as const)("logs round boundaries wit
   expect(lines.join("\n")).not.toContain("not-for-the-deploy-log");
 });
 
+it("passes skipped store diagnostics through the control socket to the deploy log", async () => {
+  const root = mkdtempSync(join(testTmpDir(), "sync-skipped-"));
+  const log = vi.spyOn(console, "log").mockImplementation(() => {});
+  let hub: Awaited<ReturnType<typeof serveV0Control>> | undefined;
+  onTestFinished(async () => { log.mockRestore(); try { await hub?.close(); } finally { rmSync(root, { recursive: true, force: true }); } });
+  const unexpected = async () => { throw Error("Unexpected control request"); };
+  hub = await serveV0Control(root, { relocate: unexpected, setHome: unexpected, async sync() {
+    return { code: 0, reason: "Synchronization complete", operationId: "", home: null, epoch: null, repairCommand: null,
+      value: { outcomes: [] }, timing: { peers: [], omitted: 0, skipped: [
+        { machineId: box, stores: [{ key: "worktree:fixture:checkout", reason: "unreadable" },
+          { key: "repo:private/path", reason: "unreadable" }, { key: "repo:fixture", reason: "not-in-plan" }] },
+        { machineId: box, stores: [{ key: "unknown:worktree", reason: "unreadable" }] },
+      ] } };
+  } });
+  await runDeploySite({ root, dir: root, machine: mac, alias: "hub", agentDir: root,
+    pkg: root, trial: true, controller: "", run: "fixture" }, "sync");
+  const lines = log.mock.calls.map(args => args.join(" ")).filter(line => line.includes("skipped="));
+  expect(lines).toHaveLength(2);
+  expect(lines[0]).toContain(`peer=${box}`);
+  expect(lines[0]).toContain("worktree:fixture:checkout (unreadable)");
+  expect(lines[0]).toContain("repo:fixture (not-in-plan)");
+  expect(lines[0]).toContain("unknown:worktree (unreadable)");
+  expect(lines[0]).not.toContain("private/path");
+});
+
 it("manual sync returns the scheduled transfer's receipt without repeating its import", async () => {
   const f = await manualSyncFixture([box]);
   const importEntered = deferred(), finishImport = deferred();

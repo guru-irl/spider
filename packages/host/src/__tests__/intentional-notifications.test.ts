@@ -18,6 +18,7 @@ import * as admission from '../roam/admission.js';
 import * as mountModule from '../herdr/mount.js';
 import type { RunId, SessionId } from '../../../herdr/src/contracts.js';
 import { cleanNotificationText } from '../notifications/action.js';
+import { notificationAuthor, statusNoticeTitle } from '../notifications/presentation.js';
 import { readNotifications, storeNotification } from '../notifications/store.js';
 import spiderExtension, { SPIDER_PARAMETERS } from '../extension.js';
 import { accentFixtureTheme } from './fixtures/accent-theme';
@@ -158,6 +159,14 @@ it.each([false, true])('refuses arbitrary notifications and points to ask/status
   const note = await f.call('retired', { action: 'notify', message: 'Choose a fix', urgency: 'attention', cwd: '/nonexistent/unsafe-cwd' });
   expect(note).toMatchObject({ isError: true, content: [{ type: 'text', text: expect.stringMatching(/retired.*ask post.*status set/i) }] });
   expect(f.queue).not.toHaveBeenCalled();
+});
+
+it('does not expose a secret from the session name in a status title', () => {
+  const secret = ['ghp_', 'fixture123456789012345678901234567890'].join('');
+  const title = statusNoticeTitle(notificationAuthor(`Agent ${secret}`, '/project'));
+  expect(title).not.toContain(secret);
+  expect(title).toContain('[REDACTED:');
+  expect(title).toContain('posted a status update');
 });
 
 it('cleans control characters and secrets from decision and status text', () => {

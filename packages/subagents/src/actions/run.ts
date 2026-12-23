@@ -60,8 +60,7 @@ export function makeAsyncNotifier(ctx: { formatRunCost?: (costs: readonly { prov
       if (status !== "cancelled" && !options.completionClaimed) {
         try { output = latestRunOutput(ctx.db, run.id, result); } catch { /* use the saved result when the optional DB is closed */ }
       }
-      // Compatibility notes are notification metadata, never stage deliverables.
-      // Unknown versions stay in events/tool details only to avoid noisy completions.
+      // Saved diagnostic notes are notification metadata, never stage deliverables.
       const notes = new Set<string>();
       let interruption: string | undefined;
       let warnings: Array<{ payload: string }> = [];
@@ -310,7 +309,6 @@ export function makeRunHandler(overrides: RunDeps = {}): (args: any, ctx: any) =
       else notify(row, status, result);
     };
     const childMode = ctx.childMode ?? "rpc";
-    let warning: string | undefined;
     const thinkingDiagnostics: Array<{ model?: string; requested?: string; effective?: string; notice?: string; step?: number }> = [];
     const result = (content: string, details: object) => {
       const routeDiagnostics: Array<{ item: number; slot: Decision["slot"]; reason: Decision["reason"] | "planner"; copies: number }> = [];
@@ -330,15 +328,12 @@ export function makeRunHandler(overrides: RunDeps = {}): (args: any, ctx: any) =
       }
       return {
         content: [...fallbacks, ...automatic, content].join("\n"),
-        details: { ...details, ...(warning ? { warning } : {}), ...(thinkingDiagnostics.length ? { thinkingDiagnostics } : {}),
+        details: { ...details, ...(thinkingDiagnostics.length ? { thinkingDiagnostics } : {}),
           ...(routeDiagnostics.length ? { routeDiagnostics } : {}) },
       };
     };
     const orchestratorTarget = childMode === "rpc" ? process.env.PI_INTERCOM_SESSION_ID ?? ctx.sessionId : undefined;
-    const runnerDeps = { supervise: overrides.supervise ?? (!overrides.spawner && !overrides.makeRunner), supervisorHcBinary: ctx.supervisorHcBinary, environmentPolicy: ctx.environmentPolicy, parentSessionFile: ctx.parentSessionFile, modelRegistry: modelRegistry ?? {}, parentModel, globalDb: ctx.globalDb, store, tailer, spawn: (spec: Parameters<Spawner>[0]) => {
-      if (spec.launchWarning) warning = [...new Set([warning, spec.launchWarning].filter(Boolean))].join("\n");
-      return spawn(spec);
-    }, scratchRoot, dbPath, onComplete, reportUsage: (run: import("../run-store").RunRow) => safelyReportUsage(ctx.db, run, row => ctx.reportUsage?.(ctx.db, row)), childMode, reviewerExcludeTools: ctx.reviewerExcludeTools, subagentOnlyExtensions: ctx.subagentOnlyExtensions, orchestratorTarget };
+    const runnerDeps = { supervise: overrides.supervise ?? (!overrides.spawner && !overrides.makeRunner), supervisorHcBinary: ctx.supervisorHcBinary, environmentPolicy: ctx.environmentPolicy, parentSessionFile: ctx.parentSessionFile, modelRegistry: modelRegistry ?? {}, parentModel, globalDb: ctx.globalDb, store, tailer, spawn, scratchRoot, dbPath, onComplete, reportUsage: (run: import("../run-store").RunRow) => safelyReportUsage(ctx.db, run, row => ctx.reportUsage?.(ctx.db, row)), childMode, reviewerExcludeTools: ctx.reviewerExcludeTools, subagentOnlyExtensions: ctx.subagentOnlyExtensions, orchestratorTarget };
     const runner = overrides.makeRunner
       ? overrides.makeRunner(ctx.db, ctx.sessionId, ctx.cwd, runnerDeps)
       : new Runner(ctx.db, ctx.sessionId, ctx.cwd, runnerDeps);

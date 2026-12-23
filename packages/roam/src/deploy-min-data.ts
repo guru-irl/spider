@@ -3,7 +3,8 @@ import { dirname, join } from 'node:path';
 import { migrate, prepareLegacyDeploy, openDb, openDbReadOnly, resolveProjectReadOnlyIn, SCHEMA_VERSION, type Db } from '@spider/db-core';
 import { evidenceDigest } from '@spider/db-core/roam/upgrade-evidence';
 import { deployInventory } from '@spider/db-core/roam/upgrade-deploy';
-import { assertPlannedStore, assertStartupUpgradeSafe, installCheckedProof, readBinding, readRoot, readUpgrade, saveBinding } from '@spider/db-core/roam/upgrade-state';
+import { assertPlannedStore, assertStartupUpgradeSafe, installCheckedProof, readBinding, readPlan, readRoot, readUpgrade, saveBinding } from '@spider/db-core/roam/upgrade-state';
+import { isRoamUuid } from '@spider/db-core/roam/codec';
 import { inspectStoreIdentity } from '@spider/db-core/roam/layout';
 import { canonicalScopedJson, scopedFileIdentity } from '@spider/db-core/roam/scoped-prefix';
 import type { CheckedFile, HomeProof, Pin } from '@spider/db-core/roam/upgrade-contracts';
@@ -13,6 +14,7 @@ import { readDepartures } from './ledger-upgrade-moves';
 
 import { inputFacts, moveJournal, sessionFacts, streamFacts, verifyDelivery, type FileFact, type MigratedStore, type Part, type Store } from './deploy-min-facts';
 import { selectRepo, selectWork } from './deploy-min-select';
+import { listStoreKeys } from './store-inventory';
 
 const suffixes = ['', '-wal', '-shm'];
 // A process closing its last connection checkpoints the WAL into the main
@@ -188,17 +190,27 @@ function checkHeldRows(db: Db): void {
   if (expected.size) throw Error('Missing held original');
 }
 
-function migratedStore(store: Store, target: Db, machine: string, trial: boolean): MigratedStore {
+function migratedStore(store: Store, target: Db, machine: string, trial: boolean,
+  unclaimed: (key: StoreKey | null) => boolean): MigratedStore | null {
   const source = trial ? openDbReadOnly(store.path) : target;
   if (!source) throw Error('Missing source store');
   try {
     return source.raw.transaction(() => {
       const before = dataStamp(store.path);
       if (Number(source.pragma('user_version')) !== 15) throw Error('Source schema changed');
-      assertStartupUpgradeSafe(source, 15, machine, store.scope);
-      inspectStoreIdentity(source, store.scope, machine);
+      const meta = source.prepare('SELECT machine_id, store_key FROM roam_meta WHERE id=1').get() as
+        { machine_id: string; store_key: StoreKey | null } | undefined;
+      const skip = meta && isRoamUuid(meta.machine_id) && meta.machine_id !== machine && unclaimed(meta.store_key);
+      const owner = skip ? meta.machine_id : machine;
+      assertStartupUpgradeSafe(source, 15, owner, store.scope);
+      inspectStoreIdentity(source, store.scope, owner);
       checkHeldRows(source);
       if (trial) sameImage(store.path, store.target);
+      if (skip) {
+        if (source.pragma('integrity_check(1)') !== 'ok') throw Error('Store integrity check failed');
+        if (dataStamp(store.path) !== before) throw Error('Store changed while being checked');
+        return null;
+      }
       const count = () => {
         const has = (table: string) => !!target.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(table);
         const openWork = has('ledger_work') ? Number(target.prepare("SELECT count(*) FROM ledger_work WHERE state NOT IN ('delivered','abandoned')").pluck().get()) : 0;
@@ -223,14 +235,31 @@ export function retiredCopy(links: { store_key: string; file: string; storage: s
     link.stream_id === meta.stream && listed.has(link.file));
 }
 
+export function warnForeignStore(path: string): void {
+  console.warn(`Skipping unlinked store belonging to another machine: ${JSON.stringify(path)}`);
+}
+
 export function collectStores(root: string, dir: string, machine: string, stores: Store[], trial: boolean): Part {
   if (Number(SCHEMA_VERSION) !== 15) throw Error('Minimal deploy needs an explicit migration path for this schema');
-  const part: Part = { machine, platform: process.platform, globalRoot: trial ? dir : root, children: Object.create(null), homes: Object.create(null), files: [], alreadyMigrated: [], catalogGeneration: null, migratedPins: [], journal: null };
+  const part: Part = { machine, platform: process.platform, globalRoot: trial ? dir : root, children: Object.create(null), homes: Object.create(null), files: [], alreadyMigrated: [], catalogGeneration: null, migratedPins: [], skippedForeign: [], journal: null };
   const catalog = openDbReadOnly(join(dir, 'catalog.db'));
   const links = (catalog ? (() => { try { return rows(catalog, 'roam_store_links'); } finally { catalog.close(); } })() : []) as
     { store_key: string; file: string; storage: string; stream_id: string }[];
   const listed = new Set(stores.map(s => s.path)), retired: unknown[] = [], legacy: Store[] = [];
-  const checked = new Map<string, { source: string; target: string }>();
+  let roamingKeys: Set<StoreKey> | undefined;
+  function roamingKey(key: StoreKey): boolean {
+    if (!roamingKeys) {
+      const global = openDbReadOnly(join(root, 'spider.db'));
+      if (!global) throw Error('Missing global store');
+      try {
+        const plan = global.prepare("SELECT 1 FROM sqlite_schema WHERE name='roam_ledger_upgrade'").get() &&
+          global.prepare('SELECT 1 FROM roam_ledger_upgrade WHERE k=?').get('["plan"]') ? readPlan(global) : null;
+        const sync = Number(global.pragma('user_version')) >= 14 ? listStoreKeys(global) : [];
+        roamingKeys = new Set([...sync, ...(plan?.holders.map(holder => holder.key) ?? [])]);
+      } finally { global.close(); }
+    }
+    return roamingKeys.has(key);
+  }
   // Inspect the entire local cohort before opening a legacy store for writes.
   for (const store of stores) {
     const db = openDbReadOnly(store.target);
@@ -239,17 +268,24 @@ export function collectStores(root: string, dir: string, machine: string, stores
       const version = Number(db.pragma('user_version'));
       if (!Number.isInteger(version) || version < 1 || version > 15) throw Error(`Unsupported schema ${version}`);
       const meta = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='roam_meta'").get()
-        ? db.prepare('SELECT * FROM roam_meta WHERE id=1').get() as { store_key?: string | null; stream_id?: string | null } | undefined : undefined;
-      if (store.scope !== 'global' && meta?.store_key && meta.stream_id &&
+        ? db.prepare('SELECT * FROM roam_meta WHERE id=1').get() as { machine_id?: string; store_key?: string | null; stream_id?: string | null } | undefined : undefined;
+      const foreign = meta?.machine_id !== undefined && meta.machine_id !== machine;
+      if (foreign && version < 15) throw Error('Store identity changed');
+      if (!foreign && store.scope !== 'global' && meta?.store_key && meta.stream_id &&
           retiredCopy(links, store.path, { storeKey: meta.store_key, stream: meta.stream_id }, listed)) {
         retired.push({ path: store.path, scope: store.scope, key: meta.store_key, stream: meta.stream_id });
         continue;
       }
       if (version === 15) {
-        const pin = { source: dataStamp(store.path), target: dataStamp(store.target) };
-        part.alreadyMigrated.push(migratedStore(store, db, machine, trial));
+        const pin = { path: store.path, source: dataStamp(store.path), target: dataStamp(store.target) };
+        const result = migratedStore(store, db, machine, trial, key => store.scope !== 'global' &&
+          !links.some(link => realpathSync(link.file) === store.path || key !== null && link.store_key === key) &&
+          (key === null || !roamingKey(key)));
         if (dataStamp(store.path) !== pin.source || dataStamp(store.target) !== pin.target) throw Error('Store changed while being checked');
-        checked.set(store.path, pin);
+        if (result) {
+          part.alreadyMigrated.push(result);
+          part.migratedPins.push(pin);
+        } else part.skippedForeign.push(pin);
       } else {
         if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name IN ('roam_ledger_upgrade','ledger_work')").get()) {
           throw Error('Legacy schema contains partial Ledger migration state');
@@ -292,15 +328,9 @@ export function collectStores(root: string, dir: string, machine: string, stores
           throw Error(`Cannot collect store ${item.path}: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
         } finally { local.close(); }
       }
-      for (const store of stores) {
-        const stamp = checked.get(store.path);
-        if (stamp && (dataStamp(store.path) !== stamp.source || dataStamp(store.target) !== stamp.target)) {
-          throw Error(`Store changed while being checked: ${store.path}`);
-        }
-        if (stamp) part.migratedPins.push({ path: store.path, ...stamp });
-      }
     } finally { global.close(); }
   }
+  recheckStores(stores, [...part.migratedPins, ...part.skippedForeign]);
   for (const store of legacy) {
     const { path, scope, target } = store;
     let { project } = store;
@@ -338,7 +368,17 @@ export function collectStores(root: string, dir: string, machine: string, stores
   }
   part.journal = moveJournal(dir, part.homes);
   writeFileSync(join(dir, 'retired.json'), JSON.stringify(retired));
+  for (const { path } of part.skippedForeign) warnForeignStore(path);
   return part;
+}
+
+function recheckStores(stores: Store[], pins: Part['migratedPins']): void {
+  for (const pin of pins) {
+    const store = stores.find(item => item.path === pin.path);
+    if (!store || dataStamp(store.path) !== pin.source || dataStamp(store.target) !== pin.target) {
+      throw Error(`Store changed: ${pin.path}`);
+    }
+  }
 }
 
 /** All sites derive the same plan from pins. Only the local site opens the rows. */
@@ -357,18 +397,11 @@ export function convertStores(parts: Part[], machine: string, release: string, h
     }
   }
   const hub = parts[0].machine, local = parts.find(p => p.machine === machine)!;
-  const recheckMigrated = () => {
-    if (local.migratedPins.length !== local.alreadyMigrated.length || local.migratedPins.length && !stores) {
-      throw Error('Missing migrated store pins');
-    }
-    for (const pin of local.migratedPins) {
-      const store = stores!.find(item => item.path === pin.path);
-      if (!store || dataStamp(store.path) !== pin.source || dataStamp(store.target) !== pin.target) {
-        throw Error(`Migrated store changed: ${pin.path}`);
-      }
-    }
-  };
-  recheckMigrated();
+  const pins = [...local.migratedPins, ...local.skippedForeign];
+  if (local.migratedPins.length !== local.alreadyMigrated.length || pins.length && !stores) {
+    throw Error('Missing migrated store pins');
+  }
+  recheckStores(stores ?? [], pins);
   const globalRoot = local.globalRoot, results: HomeProof[] = [];
   const generation = evidenceDigest({ writers: parts.map(p => p.machine), hub, release });
   const manifest = evidenceDigest({ generation, backup: parts.flatMap(p => p.files.map(f => f.file)) });
@@ -423,6 +456,6 @@ export function convertStores(parts: Part[], machine: string, release: string, h
       }
     } finally { db.close(); }
   }
-  recheckMigrated();
+  recheckStores(stores ?? [], pins);
   return results;
 }

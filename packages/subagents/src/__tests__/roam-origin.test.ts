@@ -291,7 +291,6 @@ it("foreign rows cannot be mutated through direct run-store paths", () => {
   const { db, store } = fixture(); insert(db, "foreign-run", foreign, "queued");
   store.start("foreign-run"); store.updateProgress("foreign-run", { stepCount: 9 });
   store.setPid("foreign-run", 8, 9); store.setLaunch("foreign-run", { childMode: "print" });
-  store.linkChild("foreign-run", "other");
   expect(store.finish("foreign-run", { status: "done" })).toBe(false);
   expect(store.cancel("foreign-run")).toBe(false);
   expect(store.get("foreign-run")).toMatchObject({ status: "queued", step_count: 0, pid: 4321, child_mode: "rpc", parent_run_id: null });

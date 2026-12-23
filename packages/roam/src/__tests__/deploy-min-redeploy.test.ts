@@ -3,8 +3,8 @@ import { execFileSync } from 'node:child_process';
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
-import { openDb, openDbReadOnly, resolveProjectReadOnlyIn } from '@spider/db-core';
-import { assertStartupUpgradeSafe, readUpgrade } from '@spider/db-core/roam/upgrade-state';
+import { migrate, openDb, openDbReadOnly, resolveProjectReadOnlyIn } from '@spider/db-core';
+import { assertStartupUpgradeSafe, readPlan, readUpgrade } from '@spider/db-core/roam/upgrade-state';
 import { canonicalScopedJson } from '@spider/db-core/roam/scoped-prefix';
 import { evidenceDigest } from '@spider/db-core/roam/upgrade-evidence';
 import { HUB, BOX, nativeInput, WORK_KEY } from '../../../db-core/src/__tests__/fixtures/upgrade-plan';
@@ -105,6 +105,108 @@ it.each([false, true])('reports and leaves migrated stores unchanged through all
   writeFileSync(join(dir, 'all-homes.gz'), readFileSync(join(dir, 'homes.gz')));
   await runDeploySite(site, 'repos');
   unchanged();
+});
+
+function registerForeign(root: string, dir: string) {
+  const project = join(dir, 'foreign'), path = join(project, '.spider/project.db');
+  mkdirSync(join(project, '.spider'), { recursive: true });
+  const foreign = openDb(path);
+  try { migrate(foreign, 'worktree', { machineId: BOX, globalRoot: root }); }
+  finally { foreign.close(); }
+  const global = openDb(join(root, 'spider.db'));
+  try {
+    global.prepare('INSERT INTO projects(project_key,real_path,db_path,created_at,last_seen_at) VALUES (?,?,?,1,1)')
+      .run(project, project, path);
+  } finally { global.close(); }
+  return path;
+}
+
+it.each([[false, null], [true, null], [false, WORK_KEY]] as const)(
+  'backs up but skips a valid unlinked foreign store (trial=%s, key=%s)', (trial, key) => {
+    const { source: { globalRoot }, dir } = migrated();
+    const path = registerForeign(globalRoot, dir);
+    if (key) {
+      const db = openDb(path);
+      try { db.prepare('UPDATE roam_meta SET store_key=?').run(key); }
+      finally { db.close(); }
+    }
+    const stores = backupStores(globalRoot, dir, trial);
+    const foreign = stores.find(store => store.path === path)!;
+    const before = files(path);
+    expect(files(foreign.backup)).toEqual(before);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const part = collectStores(globalRoot, dir, HUB, stores, trial);
+      expect(warn.mock.calls).toEqual([[expect.stringContaining(path)]]);
+      expect(part.alreadyMigrated.map(store => store.path)).toEqual(stores.filter(store => store !== foreign).map(store => store.path));
+      const report = writeMigratedReport(dir, [part], [HUB]);
+      expect(readFileSync(report, 'utf8')).not.toContain(path);
+      const homes = convertStores([part], HUB, 'fixture', null, stores);
+      convertStores([part], HUB, 'fixture', homes, stores);
+      restoreStores(stores);
+      // SQLite can create an empty WAL on read-only opens; only compare data bytes.
+      const empty = createHash('sha256').digest('hex');
+      expect(files(path).map(hash => hash === empty ? null : hash)).toEqual(before);
+    } finally { warn.mockRestore(); }
+  },
+);
+
+it.each(['linked file', 'planned key', 'sync key', 'partial migration', 'held-row mismatch', 'damaged layout', 'changed trial copy'])(
+  'still refuses a foreign store with a %s', reason => {
+    const { source: { globalRoot }, work, dir } = migrated();
+    const path = registerForeign(globalRoot, dir);
+    const global = openDb(join(globalRoot, 'spider.db')), foreign = openDb(path);
+    try {
+      if (reason === 'linked file') {
+        global.prepare(`INSERT INTO roam_store_links VALUES (?,?,'native',?,'stream','dev','ino')`).run(WORK_KEY, path, HUB);
+      } else if (reason === 'planned key' || reason === 'sync key') {
+        foreign.prepare('UPDATE roam_meta SET store_key=?').run(WORK_KEY);
+        if (reason === 'planned key') {
+          const plan = readPlan(global);
+          const holders = [...plan.holders, { key: WORK_KEY, machine: HUB, instance: '0'.repeat(64), stream: HUB }];
+          global.prepare('UPDATE roam_ledger_upgrade SET proof=? WHERE k=?')
+            .run(canonicalScopedJson({ version: 1, value: { ...plan, holders } }), '["plan"]');
+        } else {
+          const local = openDb(work);
+          try { local.prepare('UPDATE roam_meta SET store_key=?').run(WORK_KEY); }
+          finally { local.close(); }
+        }
+      } else if (reason === 'partial migration') foreign.exec('DELETE FROM roam_ledger_upgrade');
+      else if (reason === 'damaged layout') foreign.exec('DROP TABLE roam_cursors');
+      else if (reason === 'held-row mismatch') {
+        foreign.prepare('ATTACH DATABASE ? AS original').run(work);
+        foreign.exec('CREATE TABLE main.ledger_held_todos AS SELECT * FROM original.ledger_held_todos');
+      }
+    } finally { foreign.close(); global.close(); }
+    const trial = reason === 'changed trial copy';
+    const stores = backupStores(globalRoot, dir, trial);
+    if (trial) {
+      const target = openDb(stores.find(store => store.path === path)!.target);
+      try { target.exec("INSERT INTO sessions(id,started_at) VALUES ('changed',1)"); }
+      finally { target.close(); }
+    }
+    expect(() => collectStores(globalRoot, dir, HUB, stores, trial)).toThrow(path);
+  },
+);
+
+it('refuses a skipped foreign store changed after collection', () => {
+  const { source: { globalRoot }, dir } = migrated();
+  const path = registerForeign(globalRoot, dir);
+  const stores = backupStores(globalRoot, dir, false);
+  const part = collectStores(globalRoot, dir, HUB, stores, false);
+  const db = openDb(path);
+  try { db.exec("INSERT INTO sessions(id,started_at) VALUES ('changed',1)"); }
+  finally { db.close(); }
+  expect(() => convertStores([part], HUB, 'fixture', null, stores)).toThrow(path);
+});
+
+it('refuses a legacy foreign store before converting a legacy cohort', () => {
+  const { sources: [{ globalRoot }], control, workFiles: [work] } = nativeInput(false);
+  const db = openDb(work);
+  try { db.prepare('UPDATE roam_meta SET machine_id=?').run(BOX); }
+  finally { db.close(); }
+  const stores = backupStores(globalRoot, control, false);
+  expect(() => collectStores(globalRoot, control, HUB, stores, false)).toThrow(`Cannot collect store ${work}: Store identity changed`);
 });
 
 it.each([false, true])('keeps committed Ledger WAL frames intact (trial=%s)', trial => {

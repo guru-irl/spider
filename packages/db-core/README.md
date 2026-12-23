@@ -27,7 +27,7 @@ This package does not:
 | `migrate.ts` | Applies the full schema to a fresh database (`user_version` 0). For an existing database, it runs the steps in `GLOBAL_MIGRATIONS`, `REPO_MIGRATIONS` or `WORKTREE_MIGRATIONS` up to `SCHEMA_VERSION`, inside one transaction. Also maps the deprecated `"project"` scope to `"worktree"`. |
 | `registry.ts` | Resolves a worktree's key and paths from a working directory (`worktreeRoot`, using `git rev-parse --show-toplevel` when available). Resolves its separate repo key with `git rev-parse --git-common-dir`. Opens and migrates the global, repo, and worktree databases, and upserts rows into the `projects` table. |
 | `bindings.ts` | Reads and writes `session_bindings` (global tier) with `bindSession`, `unbindSession` and `getBinding`. `/bind` uses these functions. |
-| `events.ts` | Appends rows to `run_events` and `events` (both in the worktree tier), exposes an in-process `bus` for the same events, and reads them back (`listEvents`, `eventCountsByTool`). |
+| `events.ts` | Appends rows to `run_events` and `events` (both in the worktree tier), exposes an in-process `bus` for the same events, and reads them back (`listEvents`). |
 | `paths.ts` | Computes the global root (`~/.pi/agent/spider`), the worktree root's `.spider` directory, the repo root (`<git-common-dir>/spider`, `undefined` outside a git repo), and their `scratch`/`logs` subdirectories. |
 | `index.ts` | Re-exports the public API listed below. |
 
@@ -65,7 +65,6 @@ All exports come from `src/index.ts`.
 | `bus` | `events.ts` | In-process pub/sub. `on(listener)` subscribes and returns an unsubscribe function. `emit(event)` notifies every listener, and one listener's error does not stop the others. |
 | `appendEvent(db, e)` | `events.ts` | Inserts a row into the `events` table, which records routing and tracking, and emits a `tool_intent`/`tool_result` event on `bus`. |
 | `listEvents(db, opts?)` | `events.ts` | Reads rows from `events`. Optional filters are `tool`, `phase` or both, plus an optional `limit`. |
-| `eventCountsByTool(db)` | `events.ts` | Returns per-tool row counts from `events`. |
 | `RunEvent` (type) | `events.ts` | `{ runId?, sessionId, ts, type, tool?, summary?, payload? }`. |
 | `EventRow` (type) | `events.ts` | `{ sessionId, ts, phase, tool, description?, added?, removed?, flagged?, payload? }`. |
 

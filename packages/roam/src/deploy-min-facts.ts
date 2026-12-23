@@ -28,8 +28,9 @@ export type MigratedStore = { path: string; scope: Scope; status: 'already migra
   heldRows: number; events: number; newestEvent: string | null };
 export type CatalogGeneration = { path: string; kind: 'initial' } | { path: string; kind: 'migrated'; hub: string;
   generation: string; manifest: string; release: string };
+type StorePin = { path: string; source: string; target: string };
 export type Part = { machine: string; platform: string; globalRoot: string; files: FileFact[]; alreadyMigrated: MigratedStore[];
-  catalogGeneration: CatalogGeneration | null; migratedPins: { path: string; source: string; target: string }[]; children: Record<string, string | null>;
+  catalogGeneration: CatalogGeneration | null; migratedPins: StorePin[]; skippedForeign: StorePin[]; children: Record<string, string | null>;
   homes: Record<string, { row: JsonObject; chain: StoredRecord[] }>; journal: ReplayPart['journal'] };
 
 export function streamFacts(db: Db, part: Part, fact: FileFact): Stream | null {

@@ -13,14 +13,6 @@ export {
 
 export { buildLearnPrompt, AUTHORING_STANDARDS } from "./learn.js";
 
-export {
-  buildLearningGraph,
-  tokenize,
-  type GraphNode,
-  type GraphEdge,
-  type LearningGraph,
-} from "./learning-graph.js";
-
 export { createDigestModel, parseCandidates, type AuxCall } from "./aux-model.js";
 export type {
   AppliedSummary,
@@ -49,7 +41,6 @@ export { OrganismWorker, safeError, type WorkerDeps } from "./worker.js";
 export {
   skillAction,
   curateAction,
-  insightsAction,
   type OrganismActionDeps,
   type OrganismActionResult,
   type SkillActionArgs,
@@ -61,7 +52,6 @@ export {
   renderSkillView,
   renderDistill,
   renderCurateResult,
-  renderInsights,
 } from "./renderers.js";
 
 import { OrganismWorker, type WorkerDeps } from "./worker.js";

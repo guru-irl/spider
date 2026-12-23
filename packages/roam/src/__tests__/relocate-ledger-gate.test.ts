@@ -209,6 +209,21 @@ it("holds a local conflict after a verified receipt at both mark and launch", as
 });
 
 describe("hub Ledger readback", () => {
+  it("explains why a session without a release cannot move", async () => {
+    const { move, home, gate, db, key, access } = admitted();
+    expect(await gate(move, home, "enter")).toEqual(ok(undefined));
+    remove(db, "release", key, sessionId);
+    const open = vi.spyOn(access, "open");
+    const result = await gate(move, home, "enter");
+    expect(result.ok).toBe(false);
+    if (result.ok) throw Error("Expected a move refusal");
+    expect(result.refusal.code).toBe("home-unavailable");
+    expect(`${result.refusal.message} ${result.refusal.nextStep}`).toBe(
+      "This session can't move yet. Its folder or session wasn't set up for moves before the 22 December upgrade. Nothing is damaged.",
+    );
+    expect(open).not.toHaveBeenCalled();
+  });
+
   it("requires the distinct hub and destination receipts even for zero", async () => {
     const { move, home, gate, db, key } = admitted();
     expect(await gate(move, home, "enter")).toEqual(ok(undefined));

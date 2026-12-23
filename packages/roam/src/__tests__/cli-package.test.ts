@@ -510,7 +510,7 @@ describe("packed roaming package", () => {
     }
   }, 5000);
 
-  it("packed entries print help and refuse unavailable hosting without creating a store", () => {
+  it("packed entries print help, reject the old supervisor and fence an unenrolled v0 service", () => {
     const root = fixture();
     const env = { ...process.env, HOME: root, TMPDIR: root };
     for (const file of entries) {
@@ -521,8 +521,11 @@ describe("packed roaming package", () => {
       expect(result.stderr).toBe("");
     }
     const supervisor = spawnSync(process.execPath, [join(unpacked, "package", "dist/roam/supervisor.mjs")], { cwd: root, env, encoding: "utf8", timeout: 2000 });
-    expect(supervisor.status).toBe(1);
-    expect(supervisor.stderr).toMatch(/hosting.*unavailable/i);
+    expect(supervisor.status).toBe(2);
+    expect(supervisor.stderr).toMatch(/invalid arguments/i);
+    const v0 = spawnSync(process.execPath, [join(unpacked, "package", "dist/roam/supervisor.mjs"), "--v0"], { cwd: root, env: { ...env, SPIDER_GLOBAL_ROOT: join(root, "global") }, encoding: "utf8", timeout: 2000 });
+    expect(v0.status).toBe(1);
+    expect(v0.stderr).toMatch(/v0 home supervisor could not start/i);
     expect(existsSync(join(root, "global"))).toBe(false);
   }, 5000);
 });

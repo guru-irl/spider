@@ -102,8 +102,6 @@ export type { BindDetails } from "./renderers/bind";
 export { summarizeStats } from "./screens/stats-collect";
 export type { StatsInput, StatsSummary, ModelStatRow } from "./screens/stats-collect";
 export { renderStats, StatsView } from "./screens/stats-view";
-export { renderInsights, InsightsView } from "./screens/insights-view";
-export type { InsightGraphView } from "./screens/insights-view";
 export { catalogRows, resolveDefault, MODEL_ROLES, CONFIGURABLE_MODEL_ROLES, isAgentModelRole } from "./screens/models-model";
 export type { CatalogRow, TierGroup, ModelThinkingDisplay } from "./screens/models-model";
 export { renderModels, ModelsView, renderAssignments, type ModelAssignment } from "./screens/models-view";

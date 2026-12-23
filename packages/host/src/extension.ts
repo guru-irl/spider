@@ -1,5 +1,4 @@
 import { MoveSetupError } from "@spider/roam/setup-failure";
-import { createMoveActivation } from "./roam/move-activation";
 import { readLocalIdentity } from "@spider/roam/runtime";
 import { hasV0IntercomConfig } from "@spider/roam/relocate/intercom";
 import { createHostIntercomLink, readHostIntercomLabels } from "./roam/intercom-link.js";
@@ -114,7 +113,6 @@ import {
   SkillStore,
   skillAction,
   curateAction,
-  insightsAction,
   safeError,
   type OrganismActionDeps,
   type SkillActionArgs,
@@ -141,7 +139,6 @@ import { prepareMaintenanceSync } from "@spider/roam/maintenance";
 import { registerSelfMove } from "./roam/self-move.js";
 import { createStopIntent } from "./shutdown-intent.js";
 import { ordinaryWorkAllowed as isOrdinaryWorkAllowed } from "./roam/activation.js";
-import { createHostIntercomPorts, registerRoamIntercom } from "./roam/intercom.js";
 
 export { registerGlobalAction as registerAction };
 
@@ -268,7 +265,7 @@ interface PiToolAPI {
 
 const workerProfile: { type: "string"; enum: typeof WORKER_PROFILES; description: string } = {
   type: "string", enum: WORKER_PROFILES,
-  description: "Worker only. Omit profile, model and thinking for automatic routing unless explicitly overridden; set grouped overrides per item.",
+  description: "Worker only. Omit profile, model and thinking for automatic routing even for harder work unless explicitly overridden; set grouped overrides per item.",
 };
 
 type Parameter<T extends string, D extends string> = Readonly<{ type: T; description: D }>;
@@ -286,11 +283,11 @@ type SpiderParameters = Readonly<{
   allOf: readonly [typeof ledgerConstraints, typeof statusConstraints];
   properties: typeof ledgerProperties & typeof statusProperties & Readonly<{
     action: Choice<readonly ["context", "search", "remember", "recall", "exec", "exec_file", "batch", "index", "fetch", "run", "kill", "ledger", "skill", "import", "message", "notify", "control", "loop", "schedule", "ask", "status", "report"], "The spider verb to run. The old notify verb is retired; use ask post or status set.">;
-    command: Parameter<"string", "control command: doctor, stats, insights, models, config, memory, migrate, skill, bind, unbind or move-self.">;
+    command: Parameter<"string", "control command: doctor, stats, models, config, memory, migrate, skill, bind, unbind or move-self.">;
     apply: Parameter<"boolean", "control migrate: apply changes (default is a dry-run).">;
     force: Parameter<"boolean", "control skill sub=curate: run despite disabled organism, paused curator or minimum interval (decay may mark skills stale/archived). fetch: bypass cache TTL.">;
     consolidate: Parameter<"boolean", "control skill sub=curate: request aux-model consolidation of eligible agent-created skills when a model and candidates are available; absorbed skills are archived.">;
-    op: Choice<readonly ["get", "set", "unset", ...typeof ledgerOperations, "distill", "approve", "reject", "post", "withdraw", "pr", "refresh", "preferences"], `Sub-op. control config: get/set/unset. Ledger: ${string}. ask: post/update/withdraw/list. status: set/view/history/refresh/preferences/pr. report: post. skill: list/view/distill/add/approve/reject; op=add requires final-format SKILL.md with exactly name and a Use when description; STAGES a candidate for review (name+text; never activates); approval/rejection are explicit; an unrecognized op is a host-visible error, never a silent listing.`>;
+    op: Choice<readonly ["get", "set", "unset", "clear", ...typeof ledgerOperations, "distill", "approve", "reject", "post", "withdraw", "pr", "refresh", "preferences"], `Sub-op. control config: get/set/unset; control models: set/clear (clear removes a local role override). Ledger: ${string}. ask: post/update/withdraw/list. status: set/view/history/refresh/preferences/pr. Preferences with no values reads settings; set must cover every required work ID. report: post. skill: list/view/distill/add/approve/reject; op=add requires final-format SKILL.md with exactly name and a Use when description; STAGES a candidate for review (name+text; never activates); approval/rejection are explicit; an unrecognized op is a host-visible error, never a silent listing.`>;
     key: Parameter<"string", "control config key.">;
     value: Readonly<{ description: "control config value (for op='set')." }>;
     sub: Parameter<"string", "control memory sub-command (pending|approve|reject|status|forget; consolidate is deprecated -> status + forget).">;
@@ -367,7 +364,7 @@ type SpiderParameters = Readonly<{
     thinking: Choice<readonly string[], "run single thinking; overrides the resolved model suffix. Tasks, chain and pipeline use per-item thinking.">;
     skill: Parameter<"string", "Skill the spawned subagent should follow.">;
     context: Choice<readonly ["fresh", "fork"], "Child context: fresh, or fork from this session.">;
-    id: Parameter<"string", "Ledger: stable ID or session number (L42). Run ID/prefix. ask update/withdraw: open ID (D1). kill: owned remote job ID/prefix, subagent ID/name, or 'all' for active subagents. Remote cancellation reports through spider.job_done.">;
+    id: Parameter<"string", "Ledger: view/history/steps/evidence/field require an ID; list defaults to active. ID is stable or a session number (L42). Run ID/prefix. ask update/withdraw: open ID (D1). kill: owned remote job ID/prefix, subagent ID/name, or 'all' for active subagents. Remote cancellation reports through spider.job_done.">;
     title: Parameter<"string", "ask: one line, up to 60 characters after trimming. report: one line up to 200 characters, no URLs.">;
     why: Parameter<"string", "ask: at least 40 characters. Explain what depends on the answer and what you found.">;
     question: Parameter<"string", "ask: the nonblank question the user needs to answer.">;
@@ -465,11 +462,11 @@ export const SPIDER_PARAMETERS: SpiderParameters = {
       description: "The spider verb to run. The old notify verb is retired; use ask post or status set.",
     },
     // control
-    command: { type: "string", description: "control command: doctor, stats, insights, models, config, memory, migrate, skill, bind, unbind or move-self." },
+    command: { type: "string", description: "control command: doctor, stats, models, config, memory, migrate, skill, bind, unbind or move-self." },
     apply: { type: "boolean", description: "control migrate: apply changes (default is a dry-run)." },
     force: { type: "boolean", description: "control skill sub=curate: run despite disabled organism, paused curator or minimum interval (decay may mark skills stale/archived). fetch: bypass cache TTL." },
     consolidate: { type: "boolean", description: "control skill sub=curate: request aux-model consolidation of eligible agent-created skills when a model and candidates are available; absorbed skills are archived." },
-    op: { type: "string", enum: ["get", "set", "unset", ...ledgerOperations, "distill", "approve", "reject", "post", "withdraw", "pr", "refresh", "preferences"], description: `Sub-op. control config: get/set/unset. Ledger: ${ledgerOperations.join("/")}. ask: post/update/withdraw/list. status: set/view/history/refresh/preferences/pr. report: post. skill: list/view/distill/add/approve/reject; op=add requires final-format SKILL.md with exactly name and a Use when description; STAGES a candidate for review (name+text; never activates); approval/rejection are explicit; an unrecognized op is a host-visible error, never a silent listing.` },
+    op: { type: "string", enum: ["get", "set", "unset", "clear", ...ledgerOperations, "distill", "approve", "reject", "post", "withdraw", "pr", "refresh", "preferences"], description: `Sub-op. control config: get/set/unset; control models: set/clear (clear removes a local role override). Ledger: ${ledgerOperations.join("/")}. ask: post/update/withdraw/list. status: set/view/history/refresh/preferences/pr. Preferences with no values reads settings; set must cover every required work ID. report: post. skill: list/view/distill/add/approve/reject; op=add requires final-format SKILL.md with exactly name and a Use when description; STAGES a candidate for review (name+text; never activates); approval/rejection are explicit; an unrecognized op is a host-visible error, never a silent listing.` },
     key: { type: "string", description: "control config key." },
     value: { description: "control config value (for op='set')." },
     sub: { type: "string", description: "control memory sub-command (pending|approve|reject|status|forget; consolidate is deprecated -> status + forget)." },
@@ -551,7 +548,7 @@ export const SPIDER_PARAMETERS: SpiderParameters = {
     thinking: { type: "string", enum: THINKING_LEVELS as readonly string[], description: "run single thinking; overrides the resolved model suffix. Tasks, chain and pipeline use per-item thinking." },
     skill: { type: "string", description: "Skill the spawned subagent should follow." },
     context: { type: "string", enum: ["fresh", "fork"], description: "Child context: fresh, or fork from this session." },
-    id: { type: "string", description: "Ledger: stable ID or session number (L42). Run ID/prefix. ask update/withdraw: open ID (D1). kill: owned remote job ID/prefix, subagent ID/name, or 'all' for active subagents. Remote cancellation reports through spider.job_done." },
+    id: { type: "string", description: "Ledger: view/history/steps/evidence/field require an ID; list defaults to active. ID is stable or a session number (L42). Run ID/prefix. ask update/withdraw: open ID (D1). kill: owned remote job ID/prefix, subagent ID/name, or 'all' for active subagents. Remote cancellation reports through spider.job_done." },
     // ask and status (native session only)
     title: { type: "string", description: "ask: one line, up to 60 characters after trimming. report: one line up to 200 characters, no URLs." },
     why: { type: "string", description: "ask: at least 40 characters. Explain what depends on the answer and what you found." },
@@ -863,11 +860,6 @@ async function handleControl(args: SpiderArgs, ctx?: DoctorActionCtx, doctorSnap
         });
       }
       return { error: `control skill sub '${String(args.sub)}' unknown (valid: curate)` };
-    }
-    case "insights": {
-      if (process.env.PI_SUBAGENT_CHILD === "1") return { error: "organism is disabled in subagent sessions" };
-      if (!fullCtx) return { error: "control insights requires an action context" };
-      return insightsAction(buildOrganismDeps(fullCtx));
     }
     case "stats": {
       if (!fullCtx) return { error: "control stats requires an action context" };
@@ -1230,9 +1222,8 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
   const stopIntent = createStopIntent();
   const admissionPorts = createAdmissionPorts(ports.bootId ? { bootId: ports.bootId } : {}, stopIntent.request);
   let activationContext: ExtensionContext | undefined;
-  let moveActivation: Awaited<ReturnType<typeof createMoveActivation>>;
   let conversations: ReturnType<typeof registerConversations> = false;
-  const setAdmissionContext = admissionPorts.setContext.bind(admissionPorts), lockAdmission = admissionPorts.lock.bind(admissionPorts), readyAdmission = admissionPorts.ready?.bind(admissionPorts);
+  const setAdmissionContext = admissionPorts.setContext.bind(admissionPorts), lockAdmission = admissionPorts.lock.bind(admissionPorts);
   admissionPorts.setContext = ctx => { activationContext = ctx; setAdmissionContext(ctx); };
   const admission = registerAdmission(hostPi as unknown as ExtensionAPI, admissionPorts, stopIntent.request, launchFile);
   const accounting = new UsageAccounting();
@@ -1249,15 +1240,6 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
     try { return await lockAdmission(sessionId, file); }
     catch (error) { throw new MoveSetupError("ownership", error); }
   };
-  admissionPorts.activate = async (sessionId, file) => {
-    moveActivation = await createMoveActivation({ root: paths.globalRoot, sessionId, file, context: () => activationContext, gate: admission, requestStop: stopIntent.request,
-      ...(ports.bootId ? { bootId: ports.bootId } : {}), usage: usageService, embeddings, organism,
-      activity: { busy: () => activity.ordinaryCommandActive!() || activity.overlayActive(), bashRunning: () => { const ctx = activationContext; if (!ctx) throw new Error("context-unavailable"); return autoReload.activity.bashRunning(ctx); }, promptOpen: () => autoReload.activity.promptOpen() },
-      others: [...(ledger ? [ledger] : []), { async pause() { if (!herdr?.drainRoamFeeds) throw new Error("producer-evidence-unavailable"); await herdr.drainRoamFeeds(); }, async resume() {} }, ...(conversations ? [conversations] : [])] });
-    const mounted = moveActivation;
-    return async () => { try { await mounted?.close(); } finally { if (moveActivation === mounted) moveActivation = null; } };
-  };
-  admissionPorts.ready = async (id, file, epoch, home) => { await readyAdmission?.(id, file, epoch, home); await moveActivation?.ready(file, epoch, home); };
   const ordinaryWorkAllowed = () => hostWorkAllowed(admission);
   const activeTurnAllowed = () => hostTurnAllowed(admission);
   const sessionPresenceAllowed = () => isOrdinaryWorkAllowed(admission.inspect()) && admitDeploy(paths.globalRoot, 'session', activationContext?.sessionManager?.getSessionId());
@@ -1342,7 +1324,6 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
           Number.isSafeInteger(home.epoch) && home.epoch > 0 ? home.epoch : undefined;
       },
     } : undefined;
-    if (!v0Configured) registerRoamIntercom(pi as unknown as ExtensionAPI, createHostIntercomPorts(admission));
     const broker: IntercomBrokerPort = async connect => {
       const root = paths.globalRoot;
       const allowed = () => paths.globalRoot === root && !admission.sessionEnded?.() && hostWorkAllowed(admission, root);
@@ -2191,10 +2172,7 @@ export default function spiderExtension(hostPi: PiToolAPI, ports: { intercomBrok
         disposeDecisionBlocked();
         disposeLedgerReminder();
       }
-      if (event?.reason === "reload") {
-        const mounted = moveActivation; moveActivation = null;
-        await mounted?.close();
-      } else await admission.close();
+      if (event?.reason !== "reload") await admission.close();
     }
   });
   // Pi awaits extension factories before reading context files.

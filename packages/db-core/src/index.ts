@@ -23,7 +23,7 @@ export {
 } from "./registry";
 export type { ProjectInfo, ResolveProjectOptions } from "./registry";
 export { bindSession, unbindSession, getBinding } from "./bindings";
-export { appendRunEvent, bus, appendEvent, listEvents, eventCountsByTool } from "./events";
+export { appendRunEvent, bus, appendEvent, listEvents } from "./events";
 export type { RunEvent, EventRow } from "./events";
 
 export { commandEnv } from "./command-env";

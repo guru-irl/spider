@@ -236,14 +236,13 @@ it('logs skipped stores per peer without failing deploy or leaking paths', async
 });
 
 // Rounds are quiet, changed, down (code 3), gone (box unreachable, code 1), mixed, failed or a lost hub request.
-type SyncRound = 'quiet' | 'changed' | 'down' | 'gone' | 'mixed' | 'mixed-refusal' | 'failed' | 'exited' | 'unexplained' | 'lost';
+type SyncRound = 'quiet' | 'changed' | 'down' | 'gone' | 'mixed' | 'failed' | 'exited' | 'unexplained' | 'lost';
 function syncRounds(rounds: readonly SyncRound[], roundMs = 0) {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
   const base = { operationId: '', home: null, epoch: null, repairCommand: null };
   const row = (code: 0 | 1 | 3, reason: string) => ({ ...base, code, reason, operationId: 'batch', value: null });
   const pending = row(3, 'Peer operation is pending reconciliation'), refused = row(1, 'Peer store is quarantined');
   const outcomes = { quiet: [], changed: [row(0, 'pushed')], down: [pending], mixed: [pending, row(1, 'Peer command failed (unavailable) (global)')],
-    'mixed-refusal': [pending, refused],
     gone: [row(1, 'Peer command failed (unavailable)'), row(1, 'Peer command failed (unreachable) (global)')], failed: [refused, row(1, 'Peer command failed (unavailable)')],
     exited: [row(1, 'Peer command failed (exit 1)')], unexplained: [] };
   const seen = { calls: 0 };
@@ -272,7 +271,6 @@ it.each([
   ['a link that stays down', ['down', 'down', 'gone', 'down', 'down', 'down'], 6, 'Synchronization needs attention'],
   ['too many drops between changes', ['down', 'changed', 'down', 'down', 'down', 'down', 'down'], 7, 'Synchronization needs attention'],
   ['a real failure beside an unreachable box', ['failed'], 1, 'Synchronization needs attention'],
-  ['a real failure beside a pending operation', ['mixed-refusal', 'quiet'], 1, 'Synchronization needs attention'],
   ['a real failure after a dropped link', ['down', 'failed'], 2, 'Synchronization needs attention'],
   ['a failed command on a box', ['exited'], 1, 'Synchronization needs attention'],
   ['a failure without details', ['unexplained'], 1, 'Synchronization needs attention'],

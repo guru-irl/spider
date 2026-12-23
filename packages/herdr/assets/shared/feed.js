@@ -173,22 +173,30 @@ const ledger = v => shape(v, { ready: value => value === false }) || (shape(v, {
   && v.truncated === (v.active > v.rows.length) && new Set(v.rows.map(row => row.id)).size === v.rows.length
   && utf8Size(JSON.stringify(cleanLedger(v))) <= LEDGER_BYTES);
 
-// Strip fields this version does not understand before sharing a feed with mods.
-function decodeFeed(feed) {
-  const fields = { version: v => v === 2, sessionId: str, generation: str, revision: count, updatedAt: count, owner,
+// Decode retained snapshots without converting their old checklists to Ledger data.
+const retainedRows = rows(v => shape(v, { seq: count, sessionId: str, text: string, done: bool }));
+function decodeFeed(feed, allowRetained = false) {
+  const retained = allowRetained && feed?.version === 1;
+  if (retained && Object.hasOwn(feed, 'ledger')) return null;
+  const fields = { version: v => v === 2 || retained && v === 1, sessionId: str, generation: str, revision: count, updatedAt: count, owner,
     placement: nullable(placement), lifecycle: one(['live', 'closed']), closeReason: optional(one(['quit', 'handoff', 'replaced'])),
     status: v => shape(v, { native: state, effective: state, message: nullable(string) }),
     runs: rows(v => run(v) && (v.waiting === undefined || (v.waiting === true && v.status === 'running'))),
-    ledger, triggers: array(trigger), pace, approvals: array(approval), notifications: array(notification),
+    ...(retained ? { todos: retainedRows } : { ledger }), triggers: array(trigger), pace, approvals: array(approval), notifications: array(notification),
     ipc: nullable(v => shape(v, { address: str, capabilityFile: str })), errors: array(v => shape(v, { source: str, message: string })), monthCost, needs };
   if (!shape(feed, fields)) return null;
   if (Object.hasOwn(feed, 'closeReason') && feed.lifecycle !== 'closed') return null;
   if (feed.owner.sessionId !== feed.sessionId || feed.owner.generation !== feed.generation) return null;
   if (feed.runs.rows.some(r => r.ownerSessionId !== feed.sessionId)) return null;
-  if (feed.ledger.ready && feed.ledger.rows.some(row => row.sessionId !== feed.sessionId)) return null;
+  if (retained ? feed.todos.rows.some(row => row.sessionId !== feed.sessionId) : feed.ledger.ready && feed.ledger.rows.some(row => row.sessionId !== feed.sessionId)) return null;
   if (feed.notifications.some(n => n.kind === 'intentional' && (n.sessionId !== feed.sessionId || n.ownerAddress !== feed.owner.terminal.address))) return null;
   feed = pick(feed, Object.keys(fields));
-  feed.ledger = cleanLedger(feed.ledger);
+  if (retained) {
+    delete feed.todos;
+    feed.version = 2;
+    feed.lifecycle = 'closed';
+    feed.ledger = { ready: false };
+  } else feed.ledger = cleanLedger(feed.ledger);
   if (feed.needs) {
     feed.needs = pick(feed.needs, ['openDecisions', 'waiting', 'decision', 'status']);
     if (feed.needs.decision) feed.needs.decision = pick(feed.needs.decision, ['id', 'at', 'preview']);
@@ -203,10 +211,12 @@ function decodeFeed(feed) {
   return feed;
 }
 
-export function parseFeed(text) {
+function parseFeedText(text, allowRetained) {
   if (typeof text !== 'string' || utf8Size(text) > 1024 * 1024) return null;
-  try { return decodeFeed(JSON.parse(text)); } catch { return null; }
+  try { return decodeFeed(JSON.parse(text), allowRetained); } catch { return null; }
 }
+export function parseFeed(text) { return parseFeedText(text, true); }
+export function parseCurrentFeed(text) { return parseFeedText(text, false); }
 
 /** Older writers have no sidecar. Bad or stale-generation data cannot renew them. */
 export function applyFeedHeartbeat(feed, text) {

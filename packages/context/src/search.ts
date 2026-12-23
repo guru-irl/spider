@@ -14,7 +14,7 @@ import { ContentStore } from "./content-store";
 import { refreshStaleContent } from "./freshness";
 import { rrfFuse, proximityRerank } from "./fusion";
 import { sanitizeQuery } from "./fts-query";
-import { getReadyEmbedder, knn } from "@spider/memory";
+import { getReadyEmbedder, knn, queryVector } from "@spider/memory";
 import { conversationHits, DEFAULT_CONVERSATION_HITS } from "./conversations/search";
 
 // Ranked stores cannot carry the scope and continuation of a Ledger page.
@@ -227,60 +227,63 @@ export async function unifiedSearch(
   }
 
   let vecList: Item[] = [];
-  // Check both DBs for vectors (each tier has its own vector_map)
-  const hasRepoVec = ctx.repoDb.prepare("SELECT 1 FROM vector_map LIMIT 1").get();
-  const hasWtVec = ctx.worktreeDb.prepare("SELECT 1 FROM vector_map LIMIT 1").get();
-  if (hasRepoVec || hasWtVec) {
-    const embedder = getReadyEmbedder();
-    if (embedder) {
-      const [qv] = await embedder.embed([opts.query]);
-      const vecKinds = (["memory", "content", "session"] as const).filter((k) => kinds.includes(k));
-      for (const kind of vecKinds) {
-        const db = kind === "memory" ? ctx.repoDb : ctx.worktreeDb;
-        const hits = knn(db, qv, limit, kind);
-        vecList.push(
-          ...hits.map((h) => ({
-            key: `${h.ownerKind}:${h.ownerId}`,
-            kind: h.ownerKind as SearchKind,
-            id: h.ownerId,
-            title: "",
-            content: "",
-          })),
-        );
+  try {
+    // Each tier has its own vector_map. Missing tables leave word results intact.
+    const hasRepoVec = ctx.repoDb.prepare("SELECT 1 FROM vector_map LIMIT 1").get();
+    const hasWtVec = ctx.worktreeDb.prepare("SELECT 1 FROM vector_map LIMIT 1").get();
+    if (hasRepoVec || hasWtVec) {
+      const embedder = getReadyEmbedder();
+      const qv = embedder && await queryVector(embedder, opts.query);
+      if (qv) {
+        const vecKinds = (["memory", "content", "session"] as const).filter((k) => kinds.includes(k));
+        for (const kind of vecKinds) {
+          const db = kind === "memory" ? ctx.repoDb : ctx.worktreeDb;
+          const hits = knn(db, qv, limit, kind);
+          vecList.push(
+            ...hits.map((h) => ({
+              key: `${h.ownerKind}:${h.ownerId}`,
+              kind: h.ownerKind as SearchKind,
+              id: h.ownerId,
+              title: "",
+              content: "",
+            })),
+          );
+        }
       }
     }
-  }
+  } catch { vecList = []; }
 
-  const fused = rrfFuse([...ftsLists, vecList]);
-
-  const hydrated = fused
-    .map((it) => {
-      if (it.title !== "" || it.content !== "") return it;
-      // Vector-only hit — hydrate from the owning table, or drop if gone/inactive.
-      if (it.kind === "memory") {
-        const row = ctx.repoDb
-          .prepare("SELECT category, content FROM memory WHERE uuid = ? AND status='active'")
-          .get(it.id) as { category: string; content: string } | undefined;
-        if (!row) return null;
-        return { ...it, title: row.category, content: row.content };
-      }
-      if (it.kind === "content") {
-        const row = ctx.worktreeDb
-          .prepare("SELECT heading, chunk, source FROM content WHERE id = ?")
-          .get(Number(it.id)) as { heading: string | null; chunk: string; source: string } | undefined;
-        if (!row) return null;
-        return { ...it, title: row.heading ?? "", content: row.chunk, source: row.source };
-      }
-      if (it.kind === "session") {
-        const row = ctx.worktreeDb
-          .prepare("SELECT name, summary FROM sessions WHERE id = ?")
-          .get(it.id) as { name: string | null; summary: string | null } | undefined;
-        if (!row) return null;
-        return { ...it, title: row.name ?? "", content: row.summary ?? "" };
-      }
-      return it;
-    })
-    .filter((it): it is Item & { rrfScore: number } => it !== null);
+  let hydrated: Array<Item & { rrfScore: number }>;
+  try {
+    hydrated = rrfFuse([...ftsLists, vecList])
+      .map((it) => {
+        if (it.title !== "" || it.content !== "") return it;
+        // Vector-only hit — hydrate from the owning table, or drop if gone/inactive.
+        if (it.kind === "memory") {
+          const row = ctx.repoDb
+            .prepare("SELECT category, content FROM memory WHERE uuid = ? AND status='active'")
+            .get(it.id) as { category: string; content: string } | undefined;
+          if (!row) return null;
+          return { ...it, title: row.category, content: row.content };
+        }
+        if (it.kind === "content") {
+          const row = ctx.worktreeDb
+            .prepare("SELECT heading, chunk, source FROM content WHERE id = ?")
+            .get(Number(it.id)) as { heading: string | null; chunk: string; source: string } | undefined;
+          if (!row) return null;
+          return { ...it, title: row.heading ?? "", content: row.chunk, source: row.source };
+        }
+        if (it.kind === "session") {
+          const row = ctx.worktreeDb
+            .prepare("SELECT name, summary FROM sessions WHERE id = ?")
+            .get(it.id) as { name: string | null; summary: string | null } | undefined;
+          if (!row) return null;
+          return { ...it, title: row.name ?? "", content: row.summary ?? "" };
+        }
+        return it;
+      })
+      .filter((it): it is Item & { rrfScore: number } => it !== null);
+  } catch { hydrated = rrfFuse(ftsLists); }
 
   const reranked = proximityRerank(hydrated.slice(0, limit * 2), opts.query).slice(0, limit);
 

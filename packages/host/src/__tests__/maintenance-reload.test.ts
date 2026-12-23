@@ -66,7 +66,7 @@ function fixture(isBox = false, standalone = false) {
     registerCommand(name: string, command: { handler: (args: string, ctx: any) => Promise<void> }) { commands.set(name, command); },
     sendUserMessage(text: string) { sent.push(text); },
   };
-  const activation = registerAutoReload(pi as never, { identity: initial, url: `${pathToFileURL(file).href}?build=fixture` },
+  registerAutoReload(pi as never, { identity: initial, url: `${pathToFileURL(file).href}?build=fixture` },
     () => true, () => true, () => false, undefined, undefined, () => ({ kind: "ok" }));
   const emit = async (name: string, event: unknown) => { for (const hook of hooks.get(name) ?? []) await hook(event, ctx); };
   const command = (args = "") => commands.get("spider-reload")!.handler(args, ctx);
@@ -77,7 +77,7 @@ function fixture(isBox = false, standalone = false) {
     delete (globalThis as Record<symbol, unknown>)[key];
     rmSync(root, { recursive: true, force: true });
   });
-  return { root: paths.globalRoot, box, file, install, sent, reload, notify, ctx, emit, command, queued, activation };
+  return { root: paths.globalRoot, box, file, install, sent, reload, notify, ctx, emit, command, queued };
 }
 it("reloads manually and automatically on a standalone install without a roam directory", async () => {
   const f = fixture(false, true);
@@ -143,7 +143,6 @@ it("does not announce or reload a box release while paused", async () => {
   await vi.advanceTimersByTimeAsync(90_000);
   expect(f.reload).not.toHaveBeenCalled();
   expect(f.notify).toHaveBeenCalledTimes(2);
-  expect(f.activation.pendingBoxUpdate()).toBeUndefined();
   await endPause(f.root, run);
   await vi.advanceTimersByTimeAsync(60_000);
   expect(f.reload).not.toHaveBeenCalled();
@@ -218,20 +217,22 @@ it("rechecks the queued target after waiting for admission", async () => {
   finish.release(); await holder; await command;
   expect(f.reload).not.toHaveBeenCalled();
 });
-it("withdraws a previously announced box target as soon as pause is observed", async () => {
+it("requires fresh box observations after an observed pause", async () => {
   const f = fixture(true), box = f.box!;
+  box.install("c", banner(newer));
   await f.emit("session_start", { reason: "startup" });
-  box.activate("b");
-  await vi.advanceTimersByTimeAsync(60_000);
-  expect(f.activation.pendingBoxUpdate()).toMatchObject({ release: box.release("b") });
+  box.activate("b"); await vi.advanceTimersByTimeAsync(60_000);
+  expect(f.notify).toHaveBeenCalledTimes(1);
   await beginPause(f.root, run);
-  expect(f.activation.pendingBoxUpdate()).toBeUndefined();
+  box.activate("c"); await vi.advanceTimersByTimeAsync(30_000);
+  expect(f.notify).toHaveBeenCalledTimes(1);
+  expect(f.reload).not.toHaveBeenCalled();
   await endPause(f.root, run);
-  expect(f.activation.pendingBoxUpdate()).toBeUndefined();
   await vi.advanceTimersByTimeAsync(30_000);
-  expect(f.activation.pendingBoxUpdate()).toBeUndefined();
+  expect(f.notify).toHaveBeenCalledTimes(1);
   await vi.advanceTimersByTimeAsync(30_000);
-  expect(f.activation.pendingBoxUpdate()).toMatchObject({ release: box.release("b") });
+  expect(f.notify).toHaveBeenCalledTimes(2);
+  expect(f.reload).not.toHaveBeenCalled();
 });
 
 it("rejects a queued token if a pause cycle happens unseen", async () => {
@@ -310,17 +311,17 @@ it("reobserves after an unseen pause even if the old queued command never arrive
   expect(f.reload).toHaveBeenCalledOnce();
 });
 
-it("withdraws a cached box target after an unseen pause cycle", async () => {
+it("requires fresh box observations after an unseen pause cycle", async () => {
   const f = fixture(true), box = f.box!;
   await f.emit("session_start", { reason: "startup" });
-  box.activate("b"); await vi.advanceTimersByTimeAsync(60_000);
-  expect(f.activation.pendingBoxUpdate()).toMatchObject({ release: box.release("b") });
+  box.activate("b"); await vi.advanceTimersByTimeAsync(30_000);
+  expect(f.notify).not.toHaveBeenCalled();
   await beginPause(f.root, run); await endPause(f.root, run);
-  expect(f.activation.pendingBoxUpdate()).toBeUndefined();
   await vi.advanceTimersByTimeAsync(30_000);
-  expect(f.activation.pendingBoxUpdate()).toBeUndefined();
+  expect(f.notify).not.toHaveBeenCalled();
   await vi.advanceTimersByTimeAsync(30_000);
-  expect(f.activation.pendingBoxUpdate()).toMatchObject({ release: box.release("b") });
+  expect(f.notify).toHaveBeenCalledExactlyOnceWith("Spider update ready. Restart required.", "info");
+  expect(f.reload).not.toHaveBeenCalled();
 });
 
 it("restarts box confirmation when the generation changes during observation", async () => {
@@ -338,12 +339,12 @@ it("restarts box confirmation when the generation changes during observation", a
   syncBuiltinESMExports();
   await vi.advanceTimersByTimeAsync(30_000);
   expect(changed).toBe(true);
-  expect(f.activation.pendingBoxUpdate()).toBeUndefined();
   expect(f.notify).not.toHaveBeenCalled();
   await vi.advanceTimersByTimeAsync(30_000);
-  expect(f.activation.pendingBoxUpdate()).toBeUndefined();
+  expect(f.notify).not.toHaveBeenCalled();
   await vi.advanceTimersByTimeAsync(30_000);
-  expect(f.activation.pendingBoxUpdate()).toMatchObject({ release: box.release("b") });
+  expect(f.notify).toHaveBeenCalledExactlyOnceWith("Spider update ready. Restart required.", "info");
+  expect(f.reload).not.toHaveBeenCalled();
 });
 
 it("tells a user when a manual reload times out waiting for maintenance", async () => {

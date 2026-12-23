@@ -43,7 +43,7 @@ vi.mock("node:net", async importOriginal => {
       const request = JSON.parse(frame.subarray(4).toString());
       state.probe = () => {
         const payload = Buffer.from(JSON.stringify({ type: "health_ok", requestId: request.requestId, protocol: "pi-intercom", version: 1,
-          implementation: "spider", features: ["federation-v1"] }));
+          implementation: "spider", features: ["intercom-link-v1"] }));
         const reply = Buffer.alloc(4 + payload.length); reply.writeUInt32BE(payload.length); payload.copy(reply, 4);
         socket.emit("data", reply);
       };
@@ -78,7 +78,7 @@ it("starts after settings resolution and waits for the final broker health reply
   } });
   expect(await Promise.race([probing.then(() => "probe"), result.then(() => "completed")])).toBe("probe");
   state.probe!();
-  expect(await result).toMatchObject({ intercomUnique: true, legacyDrained: true, federation: true });
+  expect(await result).toMatchObject({ intercomUnique: true, legacyDrained: true, intercomLink: true });
 });
 
 it("a broker that never answers health remains unavailable at the existing deadline", async () => {
@@ -87,8 +87,8 @@ it("a broker that never answers health remains unavailable at the existing deadl
   const result = inspectIntercomReadiness({ ...input, ensureBroker: async () => { state.ready = true; } });
   await probing;
   await vi.advanceTimersByTimeAsync(2000);
-  expect(await result).toMatchObject({ legacyDrained: false, federation: false,
-    intercomEvidence: { federation: "intercom-broker-unavailable" } });
+  expect(await result).toMatchObject({ legacyDrained: false, intercomLink: false,
+    intercomEvidence: { intercomLink: "intercom-broker-unavailable" } });
 });
 
 function boxFixture() {
@@ -139,7 +139,7 @@ it("box startup reports missing active-release evidence instead of hiding the do
 it("changed extension settings do not start a broker or become ready", async () => {
   const input = fixture(); state.settings = "settings-spider-missing";
   const result = await inspectIntercomReadiness({ ...input, ensureBroker: async () => { throw new Error("must not start"); } });
-  expect(result).toMatchObject({ intercomUnique: false, federation: false,
+  expect(result).toMatchObject({ intercomUnique: false, intercomLink: false,
     intercomEvidence: { settings: "settings-spider-missing" } });
 });
 
@@ -149,5 +149,5 @@ it("a real pending ask still blocks readiness after successful broker health", a
   const probing = new Promise<void>(resolve => { state.onProbe = resolve; });
   const result = inspectIntercomReadiness({ ...input, ensureBroker: async () => { state.ready = true; } });
   await probing; state.probe!();
-  expect(await result).toMatchObject({ federation: true, legacyDrained: false, intercomEvidence: { legacy: "legacy-pending-asks" } });
+  expect(await result).toMatchObject({ intercomLink: true, legacyDrained: false, intercomEvidence: { legacy: "legacy-pending-asks" } });
 });

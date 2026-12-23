@@ -102,6 +102,18 @@ it("keys each row by the entry timestamp, ID and part", () => {
   expect(rowKey({ ...rowMetadata, part: 2 })).toBe(`${at}:a1b2c3d4:2`);
 });
 
+it("redacts a complete long quoted credential before cutting its preview", () => {
+  const hidden = "fixture ".repeat(12_000) + "ENDVALUE";
+  const { rows } = entryRows(message("user", 'before password="' + hidden + '" after'));
+  expect(rows[0]?.text).toBe('before password="[REDACTED:assignment]" after');
+});
+
+it("omits an over-limit message instead of persisting an unchecked prefix", () => {
+  const { rows } = entryRows(message("user", "🙂".repeat(1_048_577)));
+  expect(rows[0]?.text).toMatch(/omitted/i);
+  expect(rows[0]?.text).not.toContain("🙂");
+});
+
 it("redacts a token that crosses the message text cut", () => {
   const hidden = ["gh", "p_", "x".repeat(64)].join("");
   const prefix = "a".repeat(65_490) + " ";
@@ -295,11 +307,12 @@ it.each([";", "&", ")"])("redacts the entire env value across %s", separator => 
   expect(stored).toContain("USER=keep");
 });
 
-it("does not consume the next lines after a quote without a closing partner", () => {
+it("withholds the remainder after a credential quote without a closing partner", () => {
   const prose = "First line\nSecond line\nThird line\nFourth line\nFifth line";
   const input = `Set the secret: 'it is in the vault\n${prose}`;
-  expect(userText(input)).toBe(`Set the secret: '[REDACTED:assignment]\n${prose}`);
-  expect(toolText(input)).toBe(`bash ${JSON.stringify({ command: `Set the secret: '[REDACTED:assignment]\n${prose}` })}`);
+  const expected = `Set the secret: '[REDACTED:assignment]`;
+  expect(userText(input)).toBe(expected);
+  expect(toolText(input)).toBe(`bash ${JSON.stringify({ command: expected })}`);
 });
 
 it("redacts a token-shaped URL username and keeps the host and path", () => {
@@ -362,13 +375,13 @@ it.each([
   }
 });
 
-it("drops a partial token at the scan edge even if a large earlier credential shrinks", () => {
+it("redacts a long URL password after a large earlier credential shrinks", () => {
   const prefix = `Cookie: sid=${"x".repeat(16596)}\nhttps://me:`;
   const command = prefix + hiddenValue.padEnd(16684 - prefix.length, "Z");
   expect(command).toHaveLength(16684);
   for (const stored of [toolText(`${command}@example.com`), shellText(`${command}@example.com`)]) {
     expectHidden(stored, hiddenValue);
-    expect(stored).not.toContain("https://me:");
+    expect(stored).toContain("https://me:[REDACTED:url_password]@example.com");
   }
 });
 
@@ -396,9 +409,12 @@ it("redacts the full unquoted YAML scalar when a comma is part of the value", ()
   }
 });
 
-it("does not expose the unscanned tail of an oversized bracket value", () => {
+it("omits copies whose bracket value cannot be completely inspected", () => {
   const input = `{"token":["${"x".repeat(4096)}${hiddenValue}"]}`;
-  for (const stored of [userText(input), toolText(input)]) expectHidden(stored, hiddenValue);
+  for (const stored of [userText(input), toolText(input)]) {
+    expect(stored).not.toContain(hiddenValue);
+    expect(stored).toContain("[omitted: unable to inspect text]");
+  }
 });
 
 it("ignores a backslash-prefixed escaped closing quote inside a credential", () => {

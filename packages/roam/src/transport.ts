@@ -583,7 +583,7 @@ function transportPorts(options: TransportOptions, journal?: Journal, reservatio
         }
       } else if (request.action === 'verify') {
         const value = object(reply.value), keys = ['piSignedIn', 'nativeSqlite', 'extensionLoaded', 'exactSession', 'privateModes',
-          'bundledIntercom', 'intercomUnique', 'legacyDrained', 'federation'];
+          'bundledIntercom', 'intercomUnique', 'legacyDrained', 'intercomLink'];
         const inspectPairUnits = request.inspectPairUnits === true;
         if (Object.keys(value).length !== keys.length + 2 + (inspectPairUnits ? 1 : 0) ||
             inspectPairUnits && !(typeof value.pairUnitRepair === 'boolean' || value.pairUnitRepair === null) ||

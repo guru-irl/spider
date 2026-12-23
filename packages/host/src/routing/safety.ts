@@ -1,4 +1,5 @@
 import { scrubSecrets, scanForThreats, SECRET_PATTERNS, INJECTION_NOTE } from "@spider/memory";
+import { SCRUB_OMITTED } from "@spider/db-core";
 
 export interface SafetyConfig {
   secretScrub: boolean;
@@ -32,7 +33,9 @@ export function processToolContent(content: string, cfg: SafetyConfig): SafetyRe
       }
     }
   } catch {
-    return { content, changed: false, flagged: [...flagged] };
+    return cfg.secretScrub
+      ? { content: SCRUB_OMITTED, changed: true, flagged: [...flagged] }
+      : { content, changed: false, flagged: [...flagged] };
   }
   return { content: out, changed: out !== content, flagged: [...flagged] };
 }

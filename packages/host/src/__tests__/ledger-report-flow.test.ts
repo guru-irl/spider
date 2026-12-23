@@ -51,7 +51,7 @@ function fixture(timeoutMs = 30_000) {
   const jobs: Promise<ReportOutcome>[] = [];
   const model: { resolve(): ReporterModels | undefined } = { resolve: () => undefined };
   const flow = createReportFlow(grant, {
-    historyDbPath: dbPath, signal: lifetime.signal, maxTurns: 12, timeoutMs,
+    historyDbPath: dbPath, noticeAuthor: () => "Quill", signal: lifetime.signal, maxTurns: 12, timeoutMs,
     skills: { "status-report": "Report", "show-me-your-work": "Evidence", unslop: "Edit", bro: "Plain" },
     resolveModel: () => model.resolve(), track: job => jobs.push(job),
   });
@@ -110,7 +110,7 @@ it("captures one note per draft and bypasses guidance for direct drafts", async 
   };
   const jobs: Promise<ReportOutcome>[] = [];
   const flow = createReportFlow(f.grant, {
-    historyDbPath: f.db.raw.name, signal: f.lifetime.signal, maxTurns: 12, timeoutMs: 30_000,
+    historyDbPath: f.db.raw.name, noticeAuthor: () => "Quill", signal: f.lifetime.signal, maxTurns: 12, timeoutMs: 30_000,
     skills: { "status-report": "Report", "show-me-your-work": "Evidence", unslop: "Edit", bro: "Plain" },
     resolveModel: () => { resolutions++; return model; }, track: job => jobs.push(job),
     writingInstructions: () => { reads++; return preference; },
@@ -164,7 +164,7 @@ it.each(["open", "closed"])("publishes complete facts after an omitted-note warn
     const warn = vi.fn(() => { if (ui === "closed") throw Error("UI closed"); });
     const jobs: Promise<ReportOutcome>[] = [];
     const flow = createReportFlow(f.grant, {
-      historyDbPath: f.db.raw.name, signal: f.lifetime.signal, maxTurns: 12, timeoutMs: 30_000,
+      historyDbPath: f.db.raw.name, noticeAuthor: () => "Quill", signal: f.lifetime.signal, maxTurns: 12, timeoutMs: 30_000,
       skills: { "status-report": "Report", "show-me-your-work": "Evidence", unslop: "Edit", bro: "Plain" },
       resolveModel: () => ({
         section: async (system, prompt) => { calls.push({ role: "section", system, prompt }); return JSON.stringify({ text: "Checked" }); },

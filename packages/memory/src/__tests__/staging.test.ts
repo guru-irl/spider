@@ -63,6 +63,16 @@ describe("write-approval staging (fail-closed)", () => {
     expect(listPending(ctx.db, "repo")).toMatchObject([{ evidence: `User: "${text}"` }]);
   });
 
+  it.each(["content", "justification", "evidence", "link"] as const)("rejects an oversized %s before staging", field => {
+    ctx = makeMemDb();
+    const hidden = ["gh", "p_", "q".repeat(24)].join("");
+    const input = { category: "insight" as const, content: "A documented convention", source: "user" as const,
+      [field]: "x".repeat(65_536) + hidden };
+    const result = stageWrite(ctx.db, "repo", input, { autoStage: true });
+    expect(result.status).toBe("rejected");
+    expect(listPending(ctx.db, "repo")).toHaveLength(0);
+  });
+
   it("rejects strict threats hidden in evidence or justification before inserting", () => {
     ctx = makeMemDb();
     for (const input of [

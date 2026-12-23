@@ -64,7 +64,7 @@ export async function doctorPeer(peer: BootstrapPeer, ports: DoctorPorts, option
   const warning = (reason: string, repairCommand: string | null = null) => diagnostics.push({ reason, severity: "warning", repairCommand });
   const block = (reason: string) => diagnostics.push({ reason, severity: "block", repairCommand: null });
   const keys = ["piSignedIn", "nativeSqlite", "extensionLoaded", "exactSession", "privateModes",
-    "bundledIntercom", "intercomUnique", "legacyDrained", "federation"] as const;
+    "bundledIntercom", "intercomUnique", "legacyDrained", "intercomLink"] as const;
   let verified: ProvisionVerification | null = null;
   if (ports.verifyPeer) try {
     const result = await ports.verifyPeer();

@@ -1,5 +1,5 @@
-import { isCredentialName, redactCredentials, redactToolCredential, redactToolString } from "./redact.js";
-import { cutText, scanWindow } from "./text.js";
+import { isCredentialName, scrubSecrets, SCRUB_OMITTED, redactToolCredential, redactToolString } from "@spider/db-core";
+import { cutText } from "./text.js";
 
 export type ConversationKind = "user" | "assistant" | "tool" | "message";
 
@@ -22,12 +22,12 @@ export const MAX_TOOL_LINE = 300;
 const MAX_LABEL = 200;
 const SCAN_MARGIN = 16_384;
 
-function redactPreview(text: string, max: number): string {
-  return redactCredentials(scanWindow(text, max + SCAN_MARGIN));
+function redactPreview(text: string): string {
+  try { return scrubSecrets(text).text; } catch { return SCRUB_OMITTED; }
 }
 
 function redactLabel(text: string): string {
-  return cutText(redactPreview(text, MAX_LABEL), MAX_LABEL);
+  return cutText(redactPreview(text), MAX_LABEL);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -39,12 +39,12 @@ function redactToolArgs(value: unknown): unknown {
     const prefix = cutText(value, MAX_TOOL_LINE + SCAN_MARGIN);
     // If the entire preview window looks like base64, don't store its prefix.
     if (/^data:[\w.+-]+\/[\w.+-]+;base64,/.test(prefix) || (prefix.length >= 256 && !/[^A-Za-z0-9+/=]/.test(prefix))) return "[binary data]";
-    return redactToolString(redactPreview(value, MAX_TOOL_LINE));
+    return redactToolString(redactPreview(value));
   }
   if (Array.isArray(value)) return value.map(redactToolArgs);
   if (isRecord(value)) {
     return Object.fromEntries(Object.entries(value).map(([name, arg]) => {
-      const safeName = redactToolString(redactPreview(name, MAX_TOOL_LINE));
+      const safeName = redactToolString(redactPreview(name));
       return [safeName, isCredentialName(name) ? redactToolCredential(name, arg) : redactToolArgs(arg)];
     }));
   }
@@ -80,15 +80,15 @@ export function entryRows(entry: unknown): EntryRows {
   }
   if (entry.type === "custom_message" && entry.display === true && typeof entry.customType === "string") {
     const label = redactLabel(entry.customType.replace(/^spider\./, ""));
-    add(0, "message", label, redactPreview(textContent(entry.content), MAX_ROW_TEXT));
+    add(0, "message", label, redactPreview(textContent(entry.content)));
   }
   if (entry.type !== "message" || !isRecord(entry.message)) return { rows };
 
   const { role, content, command } = entry.message;
-  if (role === "user" || role === "assistant") add(0, role, null, redactPreview(textContent(content), MAX_ROW_TEXT));
+  if (role === "user" || role === "assistant") add(0, role, null, redactPreview(textContent(content)));
   if (role === "bashExecution" && typeof command === "string") {
     const text = command.trim();
-    if (text) add(0, "tool", "shell", redactPreview(`! ${text}`, MAX_TOOL_LINE));
+    if (text) add(0, "tool", "shell", redactPreview(`! ${text}`));
   }
   if (role === "assistant" && Array.isArray(content)) {
     let part = 0;

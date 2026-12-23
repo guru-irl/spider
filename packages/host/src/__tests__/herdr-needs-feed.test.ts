@@ -165,7 +165,7 @@ async function fixture(admitted = false) {
       const snapshot = leaseSnapshot(history, ledgerOwner, request, 'reporter', { previous, previousRow, unresolved, isCurrentRun: () => true });
       submitDraft(snapshot, { kind: 'overview', text: 'Cache planning', unresolvedReviewCount: 0 });
       const report = publishReport(history, ledgerOwner, { snapshot });
-      const notices = reportNotices(history, ledgerOwner, () => true, { historyDbPath: history.raw.name });
+      const notices = reportNotices(history, ledgerOwner, () => true, { historyDbPath: history.raw.name, noticeAuthor: () => 'Planner' });
       expect(await notices.deliverNotice(report.publicationId)).toBe('acknowledged');
       return report;
     },
@@ -331,14 +331,14 @@ it('rejects invalid needs shapes at the reader boundary', async () => {
   const parse = (needs: unknown) => parseFeed(JSON.stringify({ ...published, needs }));
   expect(parse(undefined)).not.toBeNull();
   expect(parse({ ...empty, decision: { id: 'é'.repeat(64), at: 0, preview: 'x' } })).not.toBeNull();
+  expect(parse({ ...empty, extra: true, decision: { id: 'D1', at: 0, preview: 'x', extra: true },
+    status: { at: 0, headline: 'x', extra: true } })?.needs).toEqual({ ...empty, decision: { id: 'D1', at: 0, preview: 'x' }, status: { at: 0, headline: 'x' } });
   for (const invalid of [null, { ...empty, waiting: 1 }, { ...empty, openDecisions: -1 }, { ...empty, openDecisions: 10000 },
-    { ...empty, openDecisions: 0.5 }, { ...empty, extra: true }, { ...empty, decision: null }, { ...empty, status: null },
+    { ...empty, openDecisions: 0.5 }, { ...empty, decision: null }, { ...empty, status: null },
     { ...empty, decision: { id: 'é'.repeat(64) + 'x', at: 0, preview: 'x' } },
     { ...empty, decision: { id: 'D1', at: 0, preview: '𐐷'.repeat(81) } },
-    { ...empty, decision: { id: 'D1', at: 0, preview: 'x', extra: true } },
     { ...empty, status: { at: Number.MAX_SAFE_INTEGER + 1, headline: 'x' } },
-    { ...empty, status: { at: 0, headline: '𐐷'.repeat(61) } },
-    { ...empty, status: { at: 0, headline: 'x', extra: true } }]) expect(parse(invalid), JSON.stringify(invalid)).toBeNull();
+    { ...empty, status: { at: 0, headline: '𐐷'.repeat(61) } }]) expect(parse(invalid), JSON.stringify(invalid)).toBeNull();
 });
 
 it('replaces controls and separators and collapses whitespace at the feed boundary', async () => {

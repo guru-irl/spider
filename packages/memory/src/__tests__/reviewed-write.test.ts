@@ -18,6 +18,15 @@ function write(verdict: unknown, scope: "repo" | "global" = "repo") {
 }
 
 describe("reviewed remember", () => {
+  it("rejects oversized evidence before sending anything to the reviewer", async () => {
+    const dbs = setup();
+    const reviewer = vi.fn(async () => ({ verdict: "new", reason: "durable" }));
+    const result = await reviewedWrite(dbs, "repo", { ...fact, evidence: "e".repeat(65_537) }, justification, { reviewer });
+    expect(result.status).toBe("rejected");
+    expect(reviewer).not.toHaveBeenCalled();
+    expect(dbs.repo.prepare("SELECT count(*) n FROM memory").get()).toMatchObject({ n: 0 });
+  });
+
   it.each(["repo", "global"] as const)("user remember stores justification in the %s active row", async scope => {
     const dbs = setup();
     const result = await reviewedWrite(dbs, scope, fact, justification, { reviewer: async () => ({ verdict: "new", reason: "durable" }) });

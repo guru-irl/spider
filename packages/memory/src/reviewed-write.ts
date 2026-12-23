@@ -148,7 +148,8 @@ export async function reviewedWrite(
   if (typeof justification !== "string" || !justification.trim()) {
     return rejected("justification required: say why the fact is durable after this task, how it helps other agents, and why the chosen scope is right (global in every repo, otherwise repo)");
   }
-  const threat = firstThreatMessage(input.content, "strict") ?? firstThreatMessage(justification, "strict");
+  const threat = [input.content, justification, input.justification, input.evidence, input.link]
+    .map(field => field ? firstThreatMessage(field, "strict") : null).find(Boolean);
   if (threat) return rejected(threat);
   if (input.source === "auto" || input.source === "import") {
     const guard = shouldCapture(input.category, input.content);

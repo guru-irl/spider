@@ -47,7 +47,7 @@ export function stageWrite(
 ): StageResult {
   tableFor(scope);
   // 1. SCAN FIRST — no row inserted on threat.
-  const threat = [input.content, input.justification, input.evidence]
+  const threat = [input.content, input.justification, input.evidence, input.link]
     .map(field => field ? firstThreatMessage(field, "strict") : null).find(Boolean);
   if (threat) {
     return { status: "rejected", reason: threat };

@@ -481,7 +481,7 @@ it("registers an existing unlisted worktree before recovering a status notice", 
   db.close();
   const deferred = liveStore(resolveProject(cwd, { mode: "read-only" }), "worktree", sessionId);
   try {
-    const notices = reportNotices(deferred, owner, () => true, { historyDbPath: file });
+    const notices = reportNotices(deferred, owner, () => true, { historyDbPath: file, noticeAuthor: () => "Planner" });
     expect(await notices.deliverNotice(publication.publicationId)).toBe("acknowledged");
     expect(deferred.prepare("SELECT acknowledged_at FROM ledger_notice_intents WHERE publication_id=?").pluck().get(publication.publicationId)).not.toBeNull();
   } finally { deferred.close(); }

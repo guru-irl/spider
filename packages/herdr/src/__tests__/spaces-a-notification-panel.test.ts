@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
-import { existsSync, readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { createUiModules } from './strict-mod-api.mjs';
 import { runPanelScene } from './acceptance/i.js';
@@ -13,7 +13,9 @@ import { applyModPatches, hasNativeLookFeatures } from '../look/patches.js';
 import { describeOpenFailure } from '../../assets/shared/open-failure.js';
 import { italicName } from '../../assets/shared/italic.js';
 import { identityPill } from '../../assets/shared/look.js';
-import { agentDisplayName, FEED_DISCONNECT_MS, FEED_REFRESH_MS, panelIpcArgv, parseSessionIpcReply, requestPaneService } from '../../assets/shared/feed.js';
+import { agentDisplayName, createFeedReader as createSharedFeedReader, FEED_DISCONNECT_MS, FEED_REFRESH_MS, panelIpcArgv, parseSessionIpcReply, requestPaneService } from '../../assets/shared/feed.js';
+import { createSnapshots } from '../feed/reader.js';
+import { runHerdrCli } from '../setup/cli.js';
 import * as data from '../../assets/mods/spider/data.js';
 import * as sound from '../../assets/mods/spider/sound.js';
 import * as paneServiceState from '../../assets/shared/pane-service-state.js';
@@ -182,6 +184,65 @@ it('labels the received memory in the approval view without labeling local memor
   expect(text(byId(view, 'memory-peer'))).toContain('From box-a.invalid');
   expect(text(byId(view, 'memory-local'))).toContain('Local note');
   expect(text(byId(view, 'memory-local'))).not.toContain('From ');
+});
+
+it('keeps Agents, Notifications and Machines healthy with ten old and seven current feeds', async ({ onTestFinished }) => {
+  const root = mkdtempSync(resolve('.spider/scratch/mixed-feeds-'));
+  onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+  const at = Date.now(), current: SessionFeed[] = [];
+  for (let i = 0; i < 17; i++) {
+    const id = `${i < 10 ? 'old' : 'live'}-${i}`, value = feed(id);
+    value.updatedAt = i < 10 ? at - 12 * day : at;
+    if (i >= 10) {
+      value.needs = { openDecisions: 1, waiting: true, decision: { id: 'D1', at, preview: `Decision ${id}` }, status: { at, headline: `Status ${id}` } };
+      value.runs = { rows: [{ id: `run-${i}` as never, ownerSessionId: value.sessionId, name: `Worker ${i}`, status: 'running', childMode: 'rpc', canSteer: true, startedAt: at, finishedAt: null, viewer: null, result: null }], total: 1, truncated: false };
+      current.push(value);
+    }
+    const directory = join(root, 'sessions', id); mkdirSync(directory, { recursive: true, mode: 0o700 });
+    const { ledger: _ledger, ...legacy } = value;
+    writeFileSync(join(directory, 'session.json'), JSON.stringify(i < 10 ? { ...legacy, version: 1, todos: { rows: [], total: 0, truncated: false } } : value), { mode: 0o600 });
+  }
+  const snapshot = await createSnapshots(root)({});
+  const agentReader = createSharedFeedReader({ nodePath: '/fixture/node', cliPath: '/fixture/cli.mjs', feedRoot: root }, {
+    timer: { every: () => ({ cancel() {} }) },
+    exec: async () => ({ code: 0, stdout: JSON.stringify({ version: 1, port: 32000, pid: 1, token: 'a'.repeat(64) }), stderr: '' }),
+    fetch: async () => ({ ok: true, json: async () => structuredClone(snapshot) }),
+  });
+  onTestFinished(() => agentReader.close());
+  const agents = await agentReader.read();
+  expect(agents.errors).toEqual([]);
+  expect(agents.feeds).toHaveLength(17);
+  for (const original of current) expect(agents.feeds.find(row => row.sessionId === original.sessionId)).toEqual(original);
+
+  const h = panelHost(); onTestFinished(async () => { await h.view.close(); });
+  h.state.feeds = agents.feeds; h.state.snapshotErrors = agents.errors;
+  h.state.liveOwners = new Set(current.map(row => row.sessionId));
+  h.state.terms = current.map(row => ({ address: row.owner.terminal.address, state: 'live', labels: {} }));
+  h.state.panes = current.map(row => ({ pane: `pane-${row.sessionId}`, terminal: row.owner.terminal.address, tab: 'tab-a' }));
+  h.state.machineReply = async () => {
+    let stdout = '', stderr = '';
+    const code = await runHerdrCli(['machines', '--json'], {
+      request: async () => { throw new Error('unexpected request'); }, setupParts: async () => { throw new Error('unexpected setup'); }, doctorParts: async () => { throw new Error('unexpected doctor'); },
+      stdout: text => { stdout += text; }, stderr: text => { stderr += text; },
+      machines: { runHc: async () => JSON.stringify({ machines: [] }), sshConfig: async () => '', listeners: async () => () => false,
+        localHerdrVersion: async () => null, readRoamConfig: async () => null, readRecordedReleases: async () => null,
+        macBuild: async () => null, localName: () => 'local.invalid', now: () => at },
+    });
+    return { code, stdout, stderr };
+  };
+  await h.ready; await h.drain();
+  expect(h.view.errors).toEqual([]);
+  for (const original of current) expect(byId(h.view.render(h.cx), `session-${original.sessionId}`)).toBeDefined();
+  expect(h.view.notifications(h.state.spaces[0], at)).toMatchObject({ health: 'ready', counts: { all: 14, decisions: 7, status: 7 } });
+  h.config.rail = true; h.storage.set('spider.dock-view/space-a', { view: 'notifications', filter: 'all' });
+  expect(byId(h.view.render(h.cx), 'notifications-list')).toBeDefined();
+  const text = (node: any): string => typeof node === 'string' ? node : (node?.items ?? []).map(text).join(' ');
+  expect(text(h.view.render(h.cx))).not.toContain('Notifications are unavailable');
+  h.storage.set('spider.dock-view/space-a', { view: 'machines' });
+  h.view.render(h.cx); await h.drain();
+  const machines = h.view.render(h.cx);
+  expect(byId(machines, 'machines-error')).toBeUndefined();
+  expect(text(byId(machines, 'machine-0'))).toContain('local.invalid');
 });
 
 it('shows only active-space sessions and notices and switches both lists', async () => {

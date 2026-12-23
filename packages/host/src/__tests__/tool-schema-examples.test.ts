@@ -1,11 +1,13 @@
 import { describe, expect, it } from "vitest";
+import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { validateToolArguments, type ToolCall } from "@earendil-works/pi-ai";
 import { SPIDER_PARAMETERS, SPIDER_TOOL_INPUT } from "../extension.js";
 
 const examples: Record<string, [Record<string, unknown>, Record<string, unknown>]> = {
   context: [{}, {}],
   search: [{ query: "guide" }, { query: "guide", kinds: ["content", "memory"], limit: 5, scope: "repo" }],
-  remember: [{ content: "Keep the guide current", justification: "This helps future work in this repository." }, { content: "Keep the guide current", justification: "This helps future work in this repository.", category: "convention", scope: "repo", link: "https://example.org" }],
+  remember: [{ content: "Keep the guide current", category: "convention", justification: "This helps future work in this repository." }, { content: "Keep the guide current", justification: "This helps future work in this repository.", category: "convention", scope: "repo", link: "https://example.org" }],
   recall: [{ query: "guide" }, { query: "guide", category: "convention", scope: "repo", limit: 5 }],
   exec: [{ language: "shell", code: "pwd" }, { language: "shell", code: "pwd", timeout: 1000, background: true }],
   exec_file: [{ path: "/project/script.sh" }, { path: "/project/script.sh", language: "shell", timeout: 1000 }],
@@ -28,6 +30,35 @@ const examples: Record<string, [Record<string, unknown>, Record<string, unknown>
 };
 
 describe("documented tool arguments", () => {
+  it("validates every literal JSON call in tracked Markdown", () => {
+    const files = execFileSync("git", ["ls-files", "-z", "--", "*.md"], { encoding: "utf8" }).split("\0").filter(Boolean);
+    const tool = { name: "spider", description: "", parameters: SPIDER_PARAMETERS } as unknown as Parameters<typeof validateToolArguments>[0];
+    let checked = 0;
+    for (const file of files) {
+      for (const line of readFileSync(file, "utf8").split("\n")) {
+        const start = line.search(/\{\s*"action"\s*:/);
+        if (start < 0) continue;
+        let depth = 0, quoted = false, escaped = false, end = -1;
+        for (let i = start; i < line.length; i++) {
+          const char = line[i];
+          if (quoted) {
+            if (escaped) escaped = false;
+            else if (char === "\\") escaped = true;
+            else if (char === '"') quoted = false;
+          } else if (char === '"') quoted = true;
+          else if (char === "{") depth++;
+          else if (char === "}" && --depth === 0) { end = i + 1; break; }
+        }
+        expect(end, `unterminated example in ${file}`).toBeGreaterThan(start);
+        const input = JSON.parse(line.slice(start, end));
+        const prepared = SPIDER_TOOL_INPUT.prepareArguments(input);
+        const call: ToolCall = { type: "toolCall", id: "call", name: "spider", arguments: prepared as ToolCall["arguments"] };
+        expect(validateToolArguments(tool, call), file).toEqual(input);
+        checked++;
+      }
+    }
+    expect(checked).toBeGreaterThan(0);
+  });
   it("covers each action in the registered schema", () => {
     expect(Object.keys(examples).sort()).toEqual([...SPIDER_PARAMETERS.properties.action.enum].sort());
   });

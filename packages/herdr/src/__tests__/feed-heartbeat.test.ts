@@ -3,12 +3,14 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile, chmod, readdir, symlink, unlink } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rename, rm, stat, writeFile, chmod, readdir, symlink, unlink } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { execFile } from 'node:child_process';
 import * as publisher from '../feed/publisher.js';
 import * as writer from '../feed/writer.js';
 import * as codec from '../../assets/shared/feed.js';
+import { createSnapshots } from '../feed/reader.js';
+import { panelSessionState, projectSpaceNotifications } from '../../assets/mods/spider/data.js';
 import type { Owner, SessionFeed } from '../contracts.js';
 let root: string | undefined;
 afterEach(async () => { vi.restoreAllMocks(); if (root) await rm(root, { recursive: true, force: true }); root = undefined; });
@@ -18,6 +20,52 @@ async function fixture(): Promise<SessionFeed> {
   return { version: 2, sessionId: owner.sessionId, generation: owner.generation, revision: 1, updatedAt: 1000, owner, placement: null, lifecycle: 'live', status: { native: null, effective: null, message: null }, runs: { rows: [], total: 0, truncated: false }, ledger: { ready: true, active: 0, paused: 0, ended: 0, due: 0, review: 0, total: 0, staleReport: false, rows: [], truncated: false }, triggers: [], pace: { scope: 'shared', used: null, budget: null, projected: null, remaining: null, periodStart: null, periodEnd: null, updatedAt: null, unavailableReason: 'fixture' }, approvals: [], notifications: [], ipc: null, errors: [] };
 }
 const file = (name = 'session.json') => join(root!, 'sessions', 'planner', name);
+it('keeps the last heartbeat across a replacement during a read but still expires it', async ({ onTestFinished }) => {
+  const feed = await fixture(), now = Date.now();
+  feed.updatedAt = now - 30_000;
+  feed.needs = { openDecisions: 1, waiting: true, decision: { id: 'd', at: now - 3_000, preview: 'Choose' } };
+  await mkdir(join(root!, 'sessions', 'planner'), { recursive: true });
+  await writeFile(file(), JSON.stringify(feed), { mode: 0o600 });
+  const heartbeat = (at: number) => JSON.stringify({ version: 1, sessionId: 'planner', generation: 'g', updatedAt: at });
+  const lastGood = now - 2_000;
+  await writeFile(file('heartbeat.json'), heartbeat(lastGood), { mode: 0o600 });
+  const snapshot = createSnapshots(root!);
+  expect((await snapshot({})).entries[0].updatedAt).toBe(lastGood);
+  await writeFile(file('heartbeat.next'), heartbeat(now), { mode: 0o600 });
+  const originalOpen = fs.promises.open;
+  let replaced = false;
+  const openSpy = vi.spyOn(fs.promises, 'open').mockImplementation(async (...args) => {
+    const handle = await originalOpen(...args);
+    if (String(args[0]) === file('heartbeat.json')) {
+      const read = handle.read.bind(handle);
+      handle.read = (async (...readArgs: Parameters<typeof handle.read>) => {
+        const result = await read(...readArgs);
+        if (!replaced) { replaced = true; await rename(file('heartbeat.next'), file('heartbeat.json')); }
+        return result;
+      }) as typeof handle.read;
+    }
+    return handle;
+  });
+  syncBuiltinESMExports();
+  const restore = () => { openSpy.mockRestore(); syncBuiltinESMExports(); };
+  onTestFinished(restore);
+  const during = await snapshot({});
+  restore();
+  expect(replaced).toBe(true);
+  expect(during.entries[0].updatedAt).toBe(lastGood);
+  const effective = { ...during.changes[0].feed, updatedAt: during.entries[0].updatedAt };
+  const scope = { spaces: [{ id: 'work', tabs: [{ id: 'tab' }] }], panes: [{ terminal: 't1', tab: 'tab' }], terminals: [{ address: 't1', state: 'live', labels: {} }], liveOwners: new Set(['planner']) };
+  expect(projectSpaceNotifications({ feeds: [effective], space: { id: 'work', name: 'Work' }, scope, now, read: 'ready', errors: [] }).rows).toHaveLength(1);
+  await rm(file('heartbeat.json'));
+  await writeFile(file(), JSON.stringify({ ...feed, revision: 2, status: { ...feed.status, message: 'changed' } }), { mode: 0o600 });
+  expect((await snapshot({})).entries[0].updatedAt).toBe(lastGood);
+  const expired = (await snapshot({})).entries[0].updatedAt;
+  expect(panelSessionState({ ...feed, updatedAt: expired }, lastGood + 20_001)).toBe('disconnected');
+  const next = { ...feed, generation: 'new', owner: { ...feed.owner, generation: 'new' }, revision: 3 };
+  await writeFile(file(), JSON.stringify(next), { mode: 0o600 });
+  expect((await snapshot({})).entries[0].updatedAt).toBe(feed.updatedAt);
+});
+
 it('does not churn directory metadata when the directory is already private', async () => {
   await fixture(); await publisher.privateDirectory(root!); const before = await stat(root!);
   await publisher.privateDirectory(root!);

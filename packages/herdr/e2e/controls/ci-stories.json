@@ -7,7 +7,7 @@
   "isolated": ["R24-latency"],
   "measuredSeconds": { "R18": 122, "R18-return": 67, "R10": 12, "R11": 90, "R19": 83, "R24": 18 },
   "timeouts": {
-    "R04": 3, "R11": 3, "R12": 2, "R13": 4, "R14": 2, "R18": 3, "R18-return": 3, "R19": 3,
+    "R04": 3, "R11": 3, "R14": 2, "R18": 3, "R18-return": 3, "R19": 3,
     "R24": 3, "R24-homed": 3, "R24-policy": 3, "R24-old-box": 3, "R24-old-hub": 3,
     "R24-fence": 3, "R24-origin": 3, "R24-route": 3, "R24-latency": 5
   },

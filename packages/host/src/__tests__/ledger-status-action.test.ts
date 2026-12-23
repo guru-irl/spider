@@ -56,7 +56,7 @@ function fixture() {
   const grant = current()!;
   const model: { resolve(): ReporterModels | undefined } = { resolve: () => undefined };
   const flow = createReportFlow(grant, {
-    historyDbPath: dbPath, signal: lifetime.signal, maxTurns: 12, timeoutMs: 30_000,
+    historyDbPath: dbPath, noticeAuthor: () => "Quill", signal: lifetime.signal, maxTurns: 12, timeoutMs: 30_000,
     skills: { "status-report": "Report", "show-me-your-work": "Evidence", unslop: "Edit", bro: "Plain" },
     resolveModel: () => model.resolve(), track: job => jobs.push(job),
   });

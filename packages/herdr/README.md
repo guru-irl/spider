@@ -57,7 +57,7 @@ This package does not own:
 The setup CLI takes these commands:
 
 ```sh
-node <installed-package>/dist/herdr/cli.mjs setup [--config <absolute-file>] [--overwrite-unowned-keys] [--allow-staging-app] [--adopt-existing-space <name>]...
+node <installed-package>/dist/herdr/cli.mjs setup [--config <absolute-file>] [--overwrite-unowned-keys] [--adopt-existing-space <name>]...
 node <installed-package>/dist/herdr/cli.mjs doctor [--config <absolute-file>]
 node <installed-package>/dist/herdr/cli.mjs rollback [--config <absolute-file>]
 node <installed-package>/dist/herdr/cli.mjs admin [--session-id <id>] --wrapper <absolute-path> --reason <text> --destination <managed-machine> -- <argv...>

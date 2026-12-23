@@ -47,7 +47,7 @@ function fixture(label = "Build log", goal = "Ship cache") {
   db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES ('parent',1,?)").run(machine);
   const grant: LedgerGrant = { db, owner, reader: { kind: "parent", owner, indexRevision: 1 }, assertCanWrite: () => assertOwner(db, owner) };
   const flow = createReportFlow(grant, {
-    historyDbPath: db.raw.name, signal: lifetime.signal, maxTurns: 1, timeoutMs: 30_000,
+    historyDbPath: db.raw.name, noticeAuthor: () => "Quill", signal: lifetime.signal, maxTurns: 1, timeoutMs: 30_000,
     skills: { "status-report": "Report", "show-me-your-work": "Evidence", unslop: "Edit", bro: "Plain" },
     resolveModel: () => undefined, track: job => jobs.push(job),
   });

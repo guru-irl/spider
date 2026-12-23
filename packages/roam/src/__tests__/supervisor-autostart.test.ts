@@ -106,7 +106,7 @@ it("hub enable changes participation after preflight but never changes the box s
   vi.spyOn(transportModule, "createTransport").mockReturnValue({ async resolve(peer: Peer) { return peer; }, async exec(_peer: Peer, argv: string[]) {
     if (argv[1] === "intercom") return Buffer.from(JSON.stringify({ version: 1, kind: "intercom-broker-start", ok: true, machineId: BOX,
       doctor: { enabled: false, diagnostics: startupBlocked ? [
-        { severity: "block", reason: "intercom-federation: intercom-broker-unavailable.", repairCommand: null },
+        { severity: "block", reason: "intercom-link: intercom-broker-unavailable.", repairCommand: null },
       ] : [], consumers: [] } }));
     const op = JSON.parse(argv[2]);
     return Buffer.from(JSON.stringify({ operationId: op.id, code: 0, value: op.kind === "stores"

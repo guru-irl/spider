@@ -55,7 +55,7 @@ export function createReportFlow(grant: LedgerGrant, host: ReportHost): ReportFl
     grant.assertCanWrite();
     return true;
   }
-  const notices = reportNotices(db, owner, checkParent, { historyDbPath: host.historyDbPath });
+  const notices = reportNotices(db, owner, checkParent, host);
   let queued: { group: RequestId; direct?: ParentDraft } | undefined;
   let active: AbortController | undefined;
 

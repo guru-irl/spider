@@ -203,9 +203,9 @@ it.each([
   ["remote runtime mains", 'console.error("A runtime request file is required");', /remote runtime main/i],
   ["pane endpoint mains", "runPaneEndpointCli(process.argv.slice(2));", /pane endpoint main/i],
   ["nonliteral imports", 'const name = "example"; import(name);', /nonliteral import/i],
-])("strict roaming bundle rejects %s in relay-soak.mjs", (_name, statement, error) => {
+])("strict roaming bundle rejects %s in supervisor.mjs", (_name, statement, error) => {
   const { root, directory } = strictRoamBundle();
-  writeFileSync(join(directory, "relay-soak.mjs"), `#!/usr/bin/env node\n${statement}\n`);
+  writeFileSync(join(directory, "supervisor.mjs"), `#!/usr/bin/env node\n${statement}\n`);
   expect(() => assertStrictRoamBundle(root)).toThrow(error);
 }, 5000);
 

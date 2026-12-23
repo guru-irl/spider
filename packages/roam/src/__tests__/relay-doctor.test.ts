@@ -21,7 +21,6 @@ import { buildIntercomFixture as buildIntercom } from "../../../../scripts/test-
 import { main } from "../cli";
 import type { Peer } from "../contracts";
 import * as doctor from "../local-diagnostics";
-import { runV0LinkOnce } from "../relocate/relay-poll";
 import { readLocalIdentity } from "../runtime";
 import * as transport from "../transport";
 
@@ -146,46 +145,6 @@ it("keeps a relay up when the broker refreshes its observation during a doctor r
   } finally { endWrite(); links.close(); await finished; }
 });
 
-it("does not fall back to an older mismatch when a broker refresh replaces an open snapshot", async () => {
-  const { m, links } = inbound();
-  const file = join(m.root, "roam", "relay", "in", `${relay.machineId}.json`);
-  const mismatch = await runV0LinkOnce(m.root, encodeRelayPoll(poll("mismatch", 0, [], 2)), 0);
-  expect(decodeRelayPollReply(mismatch).ready).toMatchObject({ ok: false, code: "version-mismatch" });
-  vi.setSystemTime(START + 1);
-  let receive!: (value: RelayPollReply) => void, endWrite!: () => void;
-  const ready = new Promise<RelayPollReply>(resolve => { receive = resolve; });
-  const writing = new Promise<void>(resolve => { endWrite = resolve; });
-  const finished = links.poll(poll("normal", 0), undefined, value => {
-    receive(value);
-    return writing;
-  });
-  try {
-    expect((await ready).ready.ok).toBe(true);
-    renameSync(file, `${file}.active`);
-    vi.setSystemTime(START + 2);
-    endWrite();
-    await finished;
-    renameSync(file, `${file}.refresh`);
-    renameSync(`${file}.active`, file);
-
-    // Publish the broker's reply-completion snapshot after the doctor's open.
-    const open = fs.openSync;
-    let replaced = false;
-    vi.spyOn(fs, "openSync").mockImplementation((path, ...args) => {
-      const fd = open(path, ...args);
-      if (path === file && !replaced) {
-        renameSync(`${file}.refresh`, file);
-        replaced = true;
-      }
-      return fd;
-    });
-    const rows = linkRows(m);
-    expect(replaced).toBe(true);
-    expect(rows).toHaveLength(1);
-    expect(rows[0].reason).toContain("relay-1.invalid up;");
-  } finally { endWrite(); links.close(); await finished; }
-});
-
 it("still refuses a relay snapshot that has a second hard link", () => {
   const m = machine(linked);
   const file = join(m.root, "roam", "relay", "in", `${relay.machineId}.json`);
@@ -257,35 +216,6 @@ it("counts a carried result once, rotates its log, and never writes a submission
   } finally { abort.abort(); links.close(); }
 });
 
-it("keeps mismatch metadata without a broker and does not let the endpoint overwrite the broker row", async () => {
-  const m = machine(linked);
-  m.configure(); select(m);
-  const inboundDirectory = join(m.root, "roam", "relay", "in");
-  const mismatch = () => runV0LinkOnce(m.root, encodeRelayPoll(poll("mismatch", 20_000, [], 2)), 20_000);
-  expect(decodeRelayPollReply(await mismatch())).toMatchObject({ ready: { ok: false, code: "version-mismatch", version: 1 }, submissions: [] });
-  expect(linkRows(m)).toHaveLength(1);
-  expect(linkRows(m)[0].reason).toMatch(/down;.*version-mismatch \(local 1, peer 2\)/);
-  expect(existsSync(join(inboundDirectory, `${relay.machineId}.json`))).toBe(false);
-  expect(existsSync(join(m.agentDir, "intercom"))).toBe(false);
-
-  const broker = startTestBroker(process.execPath, [join(brokerBuild, "broker.mjs")], {
-    env: { ...testBrokerEnv(), SPIDER_GLOBAL_ROOT: m.root, PI_CODING_AGENT_DIR: m.agentDir }, stdio: ["pipe", "pipe", "pipe"],
-  });
-  brokers.push(broker);
-  expect(String((await once(broker.stdout!, "data"))[0])).toContain("Intercom broker started");
-  const reply = async (input: RelayPoll) => decodeRelayPollReply(await runV0LinkOnce(m.root, encodeRelayPoll(input), input.holdMs));
-  expect((await reply(poll("normal", 0))).ready.ok).toBe(true);
-  expect(linkRows(m)).toHaveLength(1);
-  expect(linkRows(m)[0].reason).toContain("relay-1.invalid up;");
-  const brokerFile = join(inboundDirectory, `${relay.machineId}.json`);
-  expect(statSync(brokerFile).mode & 0o777).toBe(0o600);
-  expect(decodeRelayPollReply(await mismatch()).ready).toMatchObject({ ok: false, code: "version-mismatch" });
-  expect(linkRows(m)).toHaveLength(1);
-  expect(linkRows(m)[0].reason).toMatch(/local 1, peer 2/);
-  expect(readFileSync(brokerFile, "utf8")).toContain("version-mismatch (local 1, peer 2)");
-  expect(await listV0RelayLinks(m.agentDir)).toMatchObject([{ lastCallMs: expect.any(Number) }]);
-});
-
 it("names missing config and service without starting or creating a broker", () => {
   const sender = machine(linked), carrier = machine(relay);
   select(carrier);
@@ -309,50 +239,6 @@ function stubMachineList(machines: readonly { name: string; state: string }[]) {
     return { machines: machines.map(row => ({ ...row, host: row.name, target: row.name, id: `core-${row.name}` })) };
   });
 }
-
-it("adopts the selected core display name and advertises only connected routes while showing a version refusal", async () => {
-  const carrier = machine(relay, null), sender = machine(linked), receiver = machine(target);
-  carrier.configure({ sendTo: [sender.peer, receiver.peer], linkTo: [linked.machineId] });
-  select(carrier);
-  stubMachineList([{ name: linked.alias, state: "disconnected" }, { name: target.alias, state: "connected" }]);
-  const reachWithoutInboundRoute: RelayPeer[] = [];
-  vi.spyOn(transport, "createTransport").mockReturnValue({
-    resolve: async (peer: Peer) => peer,
-    async exec(_peer: Peer, _args: readonly string[], options: { stdin?: Buffer }) {
-      const taken = decodeRelayPoll(options.stdin!, 20_000);
-      reachWithoutInboundRoute.push(...taken.reach.peers);
-      expect(taken.hello.relay).toEqual({ machineId: relay.machineId, alias: "core-relay.invalid" });
-      return encodeRelayPollReply({ ready: { ...relayReady(taken.hello, "version-mismatch"), version: 2 }, submissions: [] });
-    },
-  } as unknown as ReturnType<typeof transport.createTransport>);
-  const { startV0Relay } = await import("../relocate/relay-service");
-  const service = await startV0Relay(carrier.root);
-  try {
-    await vi.waitFor(() => expect(linkRows(carrier)[0]?.reason).toMatch(/linked\.invalid down;.*version-mismatch \(local 1, peer 2\)/));
-    expect(reachWithoutInboundRoute.map(peer => peer.alias)).toEqual(["core-relay.invalid", "target.invalid"]);
-  } finally { await service.stop(); }
-});
-
-it("reports an absent Herdr route and an unobserved inbound link", async () => {
-  const carrier = machine(relay), sender = machine(linked);
-  carrier.configure({ sendTo: [sender.peer], linkTo: [linked.machineId] });
-  sender.configure({ acceptFrom: [relay] });
-  select(carrier); stubMachineList([]);
-  vi.spyOn(transport, "createTransport").mockReturnValue({ async resolve() {
-    throw new HerdrError("machine-not-found", "fixture route absent");
-  } } as unknown as ReturnType<typeof transport.createTransport>);
-  const { startV0Relay } = await import("../relocate/relay-service");
-  const service = await startV0Relay(carrier.root);
-  try {
-    await vi.waitFor(() => expect(linkRows(carrier)[0]?.reason).toContain("route-missing"));
-    await expect(startV0Relay(carrier.root)).rejects.toThrow();
-    const out: string[] = [];
-    // Doctor may already have unrelated diagnostics; the JSON is the contract.
-    await main(["roam", "doctor", "--json"], { out: chunk => out.push(chunk), err() {} });
-    expect(JSON.parse(out.join("")).value.diagnostics).toContainEqual(expect.objectContaining({ reason: expect.stringContaining("route-missing") }));
-    expect(linkRows(sender)[0]).toMatchObject({ severity: "info", reason: expect.stringContaining("no-poll") });
-  } finally { await service.stop(); }
-});
 
 
 it("reports negotiation, topology refusal, and topology warning as separate text and JSON rows", async () => {
@@ -428,12 +314,6 @@ it("the upgraded box rejects legacy hub polls and a discovery-only broker withou
   const pair = { machineId: linked.machineId, hubId: relay.machineId, brokerInstanceId: instance, generation: "first", pollId: "poll", holdMs: 20_000 } as const;
   const held = async () => decodeNegotiatedReply(await run(["intercom-link", "poll"], encodeNegotiatedPoll(pair)), pair);
   try {
-    // A real legacy hub sends the v0 version, not a deliberately wrong version.
-    m.configure();
-    expect(decodeRelayPollReply(await run(["link", "--hold-ms", "20000"], encodeRelayPoll(poll("legacy"))))).toMatchObject({
-      ready: { ok: false, code: "version-mismatch" }, submissions: [],
-    });
-    expect(requests).toEqual([]);
     m.configure({ version: 1, sendTo: [], acceptFrom: [relay], relays: undefined });
     expect(JSON.parse((await probe(target.machineId)).toString())).toMatchObject({ kind: "probe-refused", code: "unauthorized" });
     expect(requests).toEqual([]);

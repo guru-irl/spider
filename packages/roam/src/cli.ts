@@ -3,11 +3,9 @@ import type { UpgradeCliPorts } from "./ledger-upgrade";
 import { runMigrationCommand } from "./ledger-migrate-command";
 import { runIntercomLinkReceive } from "./relocate/intercom";
 import { emitSessionRefusal, parseV0Control, runV0Control, runSessionAction, sessionStatusText, readV0Confirmation } from "./relocate/cli";
-import { runIntercomLinkPoll, runIntercomLinkProbe, runV0LinkOnce } from "./relocate/relay-poll";
-import { requestLinkBroker } from "@spider/intercom/broker/roam-link-client";
-import { readV0Routes } from "./relocate/intercom-routes";
-import { RELAY_HOLD_MS, RELAY_POLL_MAX_BYTES } from "@spider/intercom/relay-protocol";
-import { parseV0AgentReply, parseV0AgentRequest, parseV0RelayAgentRequest, V0_INTERCOM_BYTES, type V0AgentReply } from "@spider/intercom/roam-v0";
+import { runIntercomLinkPoll, runIntercomLinkProbe } from "./relocate/relay-poll";
+import { RELAY_POLL_MAX_BYTES } from "@spider/intercom/relay-protocol";
+import { V0_INTERCOM_BYTES } from "@spider/intercom/roam-v0";
 import { readPeerRevocation } from "./revocation";
 import { skippedProjectDbNotice, v0SessionCatalog } from "./relocate/session-catalog";
 import { hasNativeSessionTranscript, liveNativeSessions } from "./relocate/ordinary-source";
@@ -206,7 +204,7 @@ function setupPendingCause(error: unknown): { code: string } {
   return { code: enrollmentCauseCode(error) };
 }
 
-export async function main(argv: readonly string[], io: CommandIO, options?: { ledgerUpgrade?: UpgradeCliPorts; bundleUrl?: URL; stdin?: Buffer; pairPorts?: LocalPairPorts; fencePort?: typeof requestHelperFence; intercomOptions?: IntercomCliOptions; intercomDoctor?: Parameters<typeof runLocalDoctor>[0]["intercomDoctor"]; runDisabledForget?: RunDisabledForget; moveFactory?: import("./move-runtime-contracts").MoveRuntimeFactory; placementFactory?: import("./contracts").PlacementFactory; v0?: { hub?(root: string): Promise<{ stop(): Promise<void> }>; services?: V0PlacementControlServices; catalog?: readonly { id: string; name: string | null }[]; confirmation?(prompt: string): Promise<string | null>; agent?(input: unknown, root: string): Promise<V0Result<unknown>>; intercom?(input: unknown, root: string): Promise<V0AgentReply | null>; lifecycle?: Partial<V0ServiceOptions> } }): Promise<number> {
+export async function main(argv: readonly string[], io: CommandIO, options?: { ledgerUpgrade?: UpgradeCliPorts; bundleUrl?: URL; stdin?: Buffer; pairPorts?: LocalPairPorts; fencePort?: typeof requestHelperFence; intercomOptions?: IntercomCliOptions; intercomDoctor?: Parameters<typeof runLocalDoctor>[0]["intercomDoctor"]; runDisabledForget?: RunDisabledForget; moveFactory?: import("./move-runtime-contracts").MoveRuntimeFactory; placementFactory?: import("./contracts").PlacementFactory; v0?: { hub?(root: string): Promise<{ stop(): Promise<void> }>; services?: V0PlacementControlServices; catalog?: readonly { id: string; name: string | null }[]; confirmation?(prompt: string): Promise<string | null>; agent?(input: unknown, root: string): Promise<V0Result<unknown>>; lifecycle?: Partial<V0ServiceOptions> } }): Promise<number> {
   if (argv[0] === "control" && argv[1] === "migrate") return runMigrationCommand(argv.slice(2), io, options?.ledgerUpgrade);
   let root = process.env.SPIDER_GLOBAL_ROOT || join(homedir(), ".pi", "agent", "spider");
   const privateRoot = argv[0] === "--global-root";
@@ -258,34 +256,6 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { l
     io.out(`${JSON.stringify({ version, kind, machineId, hubMachineId, coreId })}\n`);
     return 0;
   }
-  if (argv[0] === "roam" && argv[1] === "agent" && argv[2] === "--v0" && argv[3] === "intercom") {
-    try {
-      if (argv.length !== 4) throw new Error("Invalid private intercom arguments");
-      const input: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(await readArtifactInput(V0_INTERCOM_BYTES, options?.stdin)));
-      const request = parseV0AgentRequest(input) ?? parseV0RelayAgentRequest(input);
-      if (!request) throw new Error("Invalid private intercom request");
-      const requestId = request.version === 2 ? request.request.requestId : request.requestId;
-      const plain = request.version === 2 ? request.request : request;
-      const refuseLegacy = async (): Promise<V0AgentReply> => {
-        const config = readLocalIdentity(root);
-        let code: "unauthorized" | "unreachable" | "unsupported" = "unauthorized";
-        if (config.role === "box" && plain.toMachineId === config.machineId) {
-          const { agentDir } = readV0Routes(root, config);
-          const ready = await requestLinkBroker(agentDir, { kind: "ready" });
-          // Preserve the v0 error vocabulary for old callers. No v0 lookup or delivery runs.
-          code = ready.kind === "refused" && ready.code === "unreachable" ? "unreachable" : "unsupported";
-        }
-        return { version: 1, requestId, machineId: config.machineId, kind: "refused", code };
-      };
-      const reply = options?.v0?.intercom ? await options.v0.intercom(request, root) : await refuseLegacy();
-      const parsed = parseV0AgentReply(reply, request.version === 2 && request.thread?.kind === "reply");
-      if (!parsed || parsed.requestId !== requestId) throw new Error("Invalid private intercom reply");
-      const output = `${JSON.stringify(parsed)}\n`;
-      if (Buffer.byteLength(output) > V0_INTERCOM_BYTES) throw new Error("Private intercom reply too large");
-      io.out(output);
-      return 0;
-    } catch { io.err("Invalid or unavailable private intercom request.\n"); return 2; }
-  }
   if (argv[0] === "roam" && argv[1] === "agent" && argv[2] === "--v0" && argv[3] === "resident-fence") {
     try {
       if (!privateRoot || argv.length !== 4) throw new Error("An explicit root is required");
@@ -314,20 +284,6 @@ export async function main(argv: readonly string[], io: CommandIO, options?: { l
       io.out(reply.toString("utf8"));
       return 0;
     } catch { io.err("Invalid or unavailable private intercom link.\n"); return 2; }
-  }
-  if (argv[0] === "roam" && argv[1] === "agent" && argv[2] === "--v0" && argv[3] === "link") {
-    try {
-      const holdMs = argv[5] === "0" ? 0 : argv[5] === String(RELAY_HOLD_MS) ? RELAY_HOLD_MS : null;
-      if (argv.length !== 6 || argv[4] !== "--hold-ms" || holdMs === null) throw new Error("Invalid private link arguments");
-      const input = await readArtifactInput(RELAY_POLL_MAX_BYTES, options?.stdin);
-      io.out((await runV0LinkOnce(root, input, holdMs, undefined, true)).toString("utf8"));
-      return 0;
-    } catch { io.err("Invalid or unavailable private relay poll.\n"); return 2; }
-  }
-  if (argv[0] === "roam" && argv[1] === "agent" && argv[2] === "--v0" && argv[3] === "relay") {
-    if (argv.length !== 4) { io.err("Invalid private relay arguments.\n"); return 2; }
-    io.err("Intercom links are managed by the running roaming hub. Upgrade both machines.\n");
-    return 1;
   }
   if (argv[0] === "roam" && argv[1] === "agent" && argv[2] === "--v0") {
     if (argv.length !== 3) { io.out(`${JSON.stringify({ ok: false, refusal: { code: "invalid-arguments", message: "Invalid private v0 request.", nextStep: "Use the private v0 agent protocol." } })}\n`); return 2; }

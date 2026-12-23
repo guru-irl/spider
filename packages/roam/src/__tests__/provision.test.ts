@@ -89,8 +89,8 @@ function fixture() {
     async report(value: unknown) { events.push("report"); diagnostics.push(value); },
     async verifyPeer() {
       return { corePin: "ready", piSignedIn: state.verified, nativeSqlite: true, extensionLoaded: true, exactSession: true, privateModes: true,
-        bundledIntercom: true, intercomUnique: true, legacyDrained: true, federation: true,
-        intercomEvidence: { settings: "settings-unique", legacy: "legacy-drained-private-agent", federation: "federation-v1", otherExtensions: [] } };
+        bundledIntercom: true, intercomUnique: true, legacyDrained: true, intercomLink: true,
+        intercomEvidence: { settings: "settings-unique", legacy: "legacy-drained-private-agent", intercomLink: "intercom-link-v1", otherExtensions: [] } };
     },
     bootstrap: { async probeAgentDirectory() {
       events.push("agent-directory-probe"); return { status: state.agentDirectory, core: { local: "fixture-local-core", remote: state.coreId } };
@@ -625,18 +625,18 @@ it.each([false, true])("installs with blocked verification without touching a su
 });
 
 it.each([
-  { scenario: "idle broker and enabled hub", legacy: "legacy-drained-offline", federation: "intercom-broker-unavailable", hubEnabled: true, ready: true },
-  { scenario: "idle broker and disabled hub", legacy: "legacy-drained-offline", federation: "intercom-broker-unavailable", hubEnabled: false, ready: true },
-  { scenario: "pending legacy asks", legacy: "legacy-pending-asks", federation: "intercom-broker-unavailable", hubEnabled: true, ready: false },
-  { scenario: "unsafe broker socket", legacy: "intercom-socket-unsafe", federation: "intercom-socket-unsafe", hubEnabled: true, ready: false },
-  { scenario: "incompatible broker", legacy: "intercom-broker-not-spider", federation: "intercom-broker-not-spider", hubEnabled: true, ready: false },
-])("provisions with $scenario without changing supervisor ownership", async ({ legacy, federation, hubEnabled, ready }) => {
+  { scenario: "idle broker and enabled hub", legacy: "legacy-drained-offline", intercomLink: "intercom-broker-unavailable", hubEnabled: true, ready: true },
+  { scenario: "idle broker and disabled hub", legacy: "legacy-drained-offline", intercomLink: "intercom-broker-unavailable", hubEnabled: false, ready: true },
+  { scenario: "pending legacy asks", legacy: "legacy-pending-asks", intercomLink: "intercom-broker-unavailable", hubEnabled: true, ready: false },
+  { scenario: "unsafe broker socket", legacy: "intercom-socket-unsafe", intercomLink: "intercom-socket-unsafe", hubEnabled: true, ready: false },
+  { scenario: "incompatible broker", legacy: "intercom-broker-not-spider", intercomLink: "intercom-broker-not-spider", hubEnabled: true, ready: false },
+])("provisions with $scenario without changing supervisor ownership", async ({ legacy, intercomLink, hubEnabled, ready }) => {
   const f = fixture(); f.write(f.source, "settings.json", "{}");
   f.state.hubEnabled = hubEnabled; f.state.boxEnabled = true; f.state.verified = true;
   const verify = f.ports.verifyPeer;
   f.ports.verifyPeer = async () => {
     const verified = await verify();
-    return { ...verified, legacyDrained: false, federation: false, intercomEvidence: { ...verified.intercomEvidence, legacy, federation } };
+    return { ...verified, legacyDrained: false, intercomLink: false, intercomEvidence: { ...verified.intercomEvidence, legacy, intercomLink } };
   };
   const outcome = await provision!(f.request("offline-broker-upgrade"), f.ports);
   expect(outcome).toMatchObject({ code: 0, reason: ready ? "installed" : "installed-hosting-disabled", value: { hostingReady: ready } });
@@ -1155,8 +1155,8 @@ it("requires every readiness check before declaring hosting ready", async () => 
   const result = await provision!(f.request("verified"), f.ports);
   expect(result).toMatchObject({ code: 0, value: { hostingReady: true } });
   f.ports.verifyPeer = async () => ({ corePin: "ready", piSignedIn: true, nativeSqlite: true, extensionLoaded: true, exactSession: true, privateModes: true,
-    bundledIntercom: true, intercomUnique: true, legacyDrained: false, federation: true,
-    intercomEvidence: { settings: "settings-unique", legacy: "legacy-pending-asks", federation: "federation-v1", otherExtensions: [] } });
+    bundledIntercom: true, intercomUnique: true, legacyDrained: false, intercomLink: true,
+    intercomEvidence: { settings: "settings-unique", legacy: "legacy-pending-asks", intercomLink: "intercom-link-v1", otherExtensions: [] } });
   const blocked = await provision!(f.request("legacy"), f.ports);
   expect(blocked).toMatchObject({ code: 0, value: { hostingReady: false } });
 }, 5000);

@@ -263,7 +263,6 @@
   "packages/roam/src/__tests__/provision-legacy-inventory.test.ts": 10985.445556640625,
   "packages/roam/src/__tests__/provision.test.ts": 5037.37646484375,
   "packages/roam/src/__tests__/rebind-evidence.test.ts": 11774.006103515625,
-  "packages/roam/src/__tests__/relay-soak.test.ts": 10651.5400390625,
   "packages/roam/src/__tests__/relocate-adapters.test.ts": 63576.081787109375,
   "packages/roam/src/__tests__/relocate-intercom-relay-forward.test.ts": 7741.92822265625,
   "packages/roam/src/__tests__/relocate-intercom-relay-route.test.ts": 14862.7138671875,

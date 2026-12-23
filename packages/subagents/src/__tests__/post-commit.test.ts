@@ -11,6 +11,7 @@ import { testScratchPath } from "./helpers/testutil";
 import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import { spawn, type ChildProcess } from "node:child_process";
+import { resolve } from "node:path";
 
 const require = createRequire(import.meta.url);
 const lockHolders: ChildProcess[] = [];
@@ -18,6 +19,7 @@ const lockHolders: ChildProcess[] = [];
 const dbs: Db[] = [];
 afterEach(async () => {
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   teardownAll();
   for (const child of lockHolders.splice(0)) {
     if (child.exitCode === null && child.signalCode === null) {
@@ -112,7 +114,8 @@ it("pipeline: pipeline next-stage spawn runs outside any open write transaction"
 });
 
 
-it("pipeline: a failing finalize COMMIT never launches the next stage", async () => {
+it.each([true, false])("pipeline: a failing finalize COMMIT never launches the next stage (Pi available: %s)", async piAvailable => {
+  vi.stubEnv("PI_SUBAGENT_PI_BINARY", piAvailable ? resolve("node_modules/.bin/pi") : testScratchPath(`missing-pi-${randomUUID()}`));
   const { a, b } = twoConnections();
   const globalDb = openDbAt(testScratchPath(`commit-global-${randomUUID()}.db`), "global");
   dbs.push(globalDb);
@@ -142,7 +145,9 @@ it("pipeline: a failing finalize COMMIT never launches the next stage", async ()
     expect(b.prepare("SELECT status FROM runs WHERE id=?").get(firstRunId)).toEqual({ status: "running" });
     expect(b.prepare("SELECT COUNT(*) AS n FROM runs").get()).toEqual({ n: 1 });
     expect(completed).toBe(0);
-    expect(b.prepare("SELECT COUNT(*) AS n FROM run_events WHERE type='warning'").get()).toEqual({ n: 1 });
+    const warnings = b.prepare("SELECT summary FROM run_events WHERE run_id=? AND type='warning'").all(firstRunId) as { summary: string }[];
+    expect(warnings.filter(({ summary }) => summary.startsWith("Finalization failed;"))).toHaveLength(1);
+    expect(warnings.some(({ summary }) => summary.startsWith("pi version unknown;"))).toBe(!piAvailable);
   } finally {
     coord.dispose();
     a.exec("DROP TRIGGER fail_commit");

@@ -26,7 +26,7 @@ async function readerBuildStamp(): Promise<string> {
   const { ino, mtimeNs } = await lstat(entry, { bigint: true });
   return JSON.stringify([entry, String(ino), String(mtimeNs)]);
 }
-interface CachedFeed { stamp: string; feed: SessionFeed; size: number }
+interface CachedFeed { stamp: string; feed: SessionFeed; size: number; heartbeatAt?: number }
 interface Entry { source: string; stamp: string; updatedAt: number; ownerLive?: boolean }
 interface Snapshot { version: 1; entries: Entry[]; changes: { source: string; stamp: string; feed: SessionFeed }[]; errors: { source: string; message: string }[]; moves?: FeedMoves }
 export interface MovePoller { attach(): void; close(): void; snapshot(): FeedMoves }
@@ -65,13 +65,13 @@ async function readBounded(path: string, limit: number, privateFile = false): Pr
     return { text, stamp: signature(info), size: offset, mtime: info.mtimeMs };
   } finally { await handle.close(); }
 }
-async function heartbeat(root: string, feed: SessionFeed): Promise<number> {
+async function heartbeat(root: string, feed: SessionFeed, lastGood?: number): Promise<number> {
   if (feed.lifecycle !== 'live') return feed.updatedAt;
   try {
     const { text } = await readBounded(join(root, 'sessions', feed.sessionId, 'heartbeat.json'), 1024, true);
     return applyFeedHeartbeat(feed, text).updatedAt;
   } catch { /* Missing sidecars are normal for sessions using the older writer. */ }
-  return feed.updatedAt;
+  return Math.max(feed.updatedAt, lastGood ?? feed.updatedAt);
 }
 /** The cache belongs to one reader, and retains no more than the reply byte budget. */
 export function createSnapshots(root: string, moves?: () => FeedMoves) {
@@ -110,13 +110,21 @@ export function createSnapshots(root: string, moves?: () => FeedMoves) {
         let value = cache.get(candidate.source);
         if (!value || value.stamp !== candidate.stamp) {
           const read = await readBounded(candidate.file, MAX_FILE), feed = parseFeed(read.text);
+          if (!feed) {
+            let retained = false;
+            try { retained = JSON.parse(read.text)?.version === 1; } catch { /* Invalid current data remains an error. */ }
+            if (retained) continue;
+          }
           if (!feed || feed.sessionId !== candidate.source) throw Object.assign(new Error('invalid-feed'), { code: 'invalid-feed' });
           // Retired notices are excluded; job results remain available to existing consumers.
-          value = { stamp: read.stamp, size: read.size, feed: { ...feed,
+          value = { stamp: read.stamp, size: read.size,
+            heartbeatAt: feed.lifecycle === 'live' && value?.feed.lifecycle === 'live' && value.feed.generation === feed.generation ? value.heartbeatAt : undefined,
+            feed: { ...feed,
             runs: { ...feed.runs, rows: feed.runs.rows.map(runForFeedWire) },
             notifications: feed.notifications.filter(n => n.kind === 'job-result' || n.kind === 'intentional') } };
         }
-        const updatedAt = await heartbeat(root, value.feed);
+        const updatedAt = await heartbeat(root, value.feed, value.heartbeatAt);
+        if (value.feed.lifecycle === 'live' && updatedAt > value.feed.updatedAt) value.heartbeatAt = updatedAt;
         const rank = value.feed.lifecycle === 'live' && now - updatedAt <= FEED_DISCONNECT_MS ? 0 : now - candidate.mtime <= 7 * 86400000 ? 1 : 2;
         selected.push({ source: candidate.source, value, updatedAt, rank, mtime: candidate.mtime }); bytes += value.size;
         selected.sort((a, b) => a.rank - b.rank || b.mtime - a.mtime || a.source.localeCompare(b.source));

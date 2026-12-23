@@ -36,7 +36,7 @@ export function reportNotices(
   db: Db, authority: Owner, isCurrentParent: (owner: Owner) => boolean, destination: NoticeSink | LocalHistory,
 ): ReportNotices {
   const owner = structuredClone(authority);
-  const target = typeof destination === "function" ? destination : { historyDbPath: destination.historyDbPath };
+  const target = typeof destination === "function" ? destination : { historyDbPath: destination.historyDbPath, noticeAuthor: destination.noticeAuthor };
   const { project, sessionId } = owner;
 
   function authorized<T>(operation: () => T, mode: "deferred" | "immediate" = "deferred"): T {

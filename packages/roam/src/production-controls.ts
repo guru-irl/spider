@@ -398,8 +398,8 @@ export async function enableRoaming(root: string, resolveCli: () => string, bund
               information.push({ machine: name, reason: row.reason });
           }
           for (const row of report.diagnostics.filter(item => item.severity === "block")) {
-            if (row.reason === "intercom-federation: intercom-broker-unavailable." || row.reason.startsWith("intercom-legacy-drained: legacy-drained-offline ")) continue;
-            if (/^(?:intercom-legacy-drained|intercom-federation): (?:intercom-broker-unavailable|intercom-broker-not-spider|intercom-agent-unsafe|intercom-directory-unsafe|intercom-socket-unsafe|federation-feature-missing)/.test(row.reason) ||
+            if (row.reason === "intercom-link: intercom-broker-unavailable." || row.reason.startsWith("intercom-legacy-drained: legacy-drained-offline ")) continue;
+            if (/^(?:intercom-legacy-drained|intercom-link): (?:intercom-broker-unavailable|intercom-broker-not-spider|intercom-agent-unsafe|intercom-directory-unsafe|intercom-socket-unsafe|intercom-link-feature-missing)/.test(row.reason) ||
                 row.reason.startsWith("intercom-readiness-unavailable:")) brokerFailure();
             const check = preflightCheck(row.reason), detail = preflightDetail(row.reason);
             failures.push({ reason: `preflight-failed:${name}:${check}`, repairCommand: isPendingLaunchDiagnostic(row) ? row.repairCommand ?? `spider roam doctor ${argument}` : row.reason.startsWith("intercom-pair-unit-") ? "See docs/guide/roaming-upgrade.md" : row.reason.startsWith("store-") ? `spider roam doctor ${argument}` : `spider roam upgrade ${argument}`, ...(detail ? { detail } : {}) });
@@ -427,7 +427,7 @@ export async function enableRoaming(root: string, resolveCli: () => string, bund
           // final health observation. Another doctor pass could outlive idle shutdown.
           const report = await startPeerBroker(transport, peer, config);
           const issues = report.diagnostics.filter(row => row.severity === "block").map(row => {
-            const evidence = /^(?:intercom-legacy-drained|intercom-federation|intercom-settings-unique): ([a-z][a-z0-9-]+)/.exec(row.reason)?.[1];
+            const evidence = /^(?:intercom-legacy-drained|intercom-link|intercom-settings-unique): ([a-z][a-z0-9-]+)/.exec(row.reason)?.[1];
             return { reason: `preflight-failed:${name}:${preflightCheck(row.reason)}`, repairCommand,
               causeCode: safeCauseCode(evidence) ?? "broker-readiness-unconfirmed" };
           });

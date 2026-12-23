@@ -178,8 +178,8 @@ it("reports failed positive intercom evidence during box preflight even while ro
   let calls = 0;
   const input = { root, inspectIntercomDoctor: true, async intercomReadiness() {
     calls++;
-    return { intercomUnique: true, legacyDrained: false, federation: true,
-      intercomEvidence: { settings: "settings-unique", legacy: "legacy-pending-asks", federation: "federation-v1", otherExtensions: [] } };
+    return { intercomUnique: true, legacyDrained: false, intercomLink: true,
+      intercomEvidence: { settings: "settings-unique", legacy: "legacy-pending-asks", intercomLink: "intercom-link-v1", otherExtensions: [] } };
   } };
   const report = await runLocalDoctor(input);
   expect(calls).toBe(1);
@@ -194,8 +194,8 @@ function offlineBox() {
   save("roam/intercom-v0.json", { version: 1, sendTo: [], acceptFrom: [{ machineId: A, alias: "hub" }] });
   save("herdr/config.json", { mode: "core-only", enabled: true, globalRoot: root, agentDirectory: process.env.PI_CODING_AGENT_DIR ?? join(root, "agent"),
     core: { binary: join(root, "hc"), config: join(root, "herdr.toml") }, shellRc: join(root, ".bashrc"), machines: [] });
-  const offline: IntercomReadiness = { intercomUnique: true, legacyDrained: false, federation: false,
-    intercomEvidence: { settings: "settings-unique", legacy: "legacy-drained-offline", federation: "intercom-broker-unavailable", otherExtensions: [] } };
+  const offline: IntercomReadiness = { intercomUnique: true, legacyDrained: false, intercomLink: false,
+    intercomEvidence: { settings: "settings-unique", legacy: "legacy-drained-offline", intercomLink: "intercom-broker-unavailable", otherExtensions: [] } };
   return { root, save, offline, input: { root, inspectIntercomDoctor: true, supervisorAutostart: async () => "enabled" as const,
     intercomReadiness: async () => offline } };
 }
@@ -214,10 +214,10 @@ it("public v0 doctor warns on a drained offline box", async () => {
 });
 
 it.each([
-  { legacy: "legacy-pending-asks", federation: "intercom-broker-unavailable", settings: "settings-unique" },
-  { legacy: "legacy-pending-asks-unavailable", federation: "intercom-broker-unavailable", settings: "settings-unique" },
-  { legacy: "intercom-socket-unsafe", federation: "intercom-socket-unsafe", settings: "settings-unique" },
-  { legacy: "legacy-drained-offline", federation: "intercom-broker-unavailable", settings: "settings-spider-duplicate" },
+  { legacy: "legacy-pending-asks", intercomLink: "intercom-broker-unavailable", settings: "settings-unique" },
+  { legacy: "legacy-pending-asks-unavailable", intercomLink: "intercom-broker-unavailable", settings: "settings-unique" },
+  { legacy: "intercom-socket-unsafe", intercomLink: "intercom-socket-unsafe", settings: "settings-unique" },
+  { legacy: "legacy-drained-offline", intercomLink: "intercom-broker-unavailable", settings: "settings-spider-duplicate" },
 ])("public v0 doctor still blocks on unproved legacy drain: $legacy / $settings", async evidence => {
   const { input, offline } = offlineBox();
   const report = await runLocalDoctor({ ...input, publicV0: true, async intercomReadiness() {

@@ -74,7 +74,7 @@ function fixture() {
     },
   };
   function activate(share?: Parameters<typeof createReportRuntime>[1]["share"], warnShareFailed?: () => void) {
-    const runtime = createReportRuntime(current, { historyDbPath: dbPath, signal: lifetime.signal, share, warnShareFailed,
+    const runtime = createReportRuntime(current, { historyDbPath: dbPath, noticeAuthor: () => "Quill", signal: lifetime.signal, share, warnShareFailed,
       registry: () => fake.available ? fake : undefined, config: () => ({}), maxTurns: 12, timeoutMs: 30_000 });
     if (runtime) runtimes.push(runtime);
     return runtime;

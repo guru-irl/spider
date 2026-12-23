@@ -8,7 +8,7 @@ import type { StatusFile } from "../reports";
 import { statusFile } from "./status-file";
 
 export interface ReportRuntimeOptions extends ReportModelProviderOptions,
-  Pick<ReportHost, "signal" | "historyDbPath" | "maxTurns" | "timeoutMs" | "warnInstructionsOmitted"> {
+  Pick<ReportHost, "signal" | "historyDbPath" | "noticeAuthor" | "maxTurns" | "timeoutMs" | "warnInstructionsOmitted"> {
   preferences?: ReportPreferenceStore;
   share?(file: StatusFile): Promise<void>;
   warnShareFailed?(): void;
@@ -74,7 +74,7 @@ export function createReportRuntime(
       omissionPending = true;
       options.warnInstructionsOmitted?.();
     },
-    historyDbPath: options.historyDbPath, maxTurns: options.maxTurns, timeoutMs: options.timeoutMs,
+    historyDbPath: options.historyDbPath, noticeAuthor: options.noticeAuthor, maxTurns: options.maxTurns, timeoutMs: options.timeoutMs,
   });
   const unbind = bindReportMilestones(grant.db, grant.owner, flow.request);
   function revoke() {

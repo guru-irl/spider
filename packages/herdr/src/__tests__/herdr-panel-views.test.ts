@@ -259,14 +259,12 @@ describe('session view', () => {
     expect(output.after).toEqual({ commands: [{ name: 'pane.focus', args: { terminal: 'planner' } }], requests: [{ op: 'openView', view: 'ledger', generation: 'g' }] });
   });
 
-  test('a historical snapshot retains usage without presenting a checklist as current work', async () => {
+  test('a retained snapshot does not appear as a live session or a panel error', async () => {
     const output = await runPanelScene<Record<string, unknown>>(`${LIVE}
       delete a.ledger;a.version=1;a.todos={rows:[{seq:1,sessionId:a.sessionId,text:'Old task',done:false}],total:1,truncated:false};
       a.monthCost={credits:12,label:'12'};files[0]=JSON.stringify(a);
-      initView(panel,cx);await tasks[0];await drain();panel.expanded.add(a.sessionId);
-      byId(panel.render(cx),'view-planner-ledger').events.on_click({},cx);await drain();
-      const tree=panel.render(cx);console.log(JSON.stringify({ledger:texts(byId(tree,'session-view-ledger')),
-        usage:texts(byId(tree,'session-view-usage')),ipc:execs.some(e=>e[1]==='ipc')}));`, feed('planner'));
-    expect(output).toEqual({ ledger: ['Ledger', 'Ledger unavailable for this snapshot'], usage: ['Usage', 'Credits this month', '12'], ipc: false });
+      initView(panel,cx);await tasks[0];await drain();
+      console.log(JSON.stringify({session:!!byId(panel.render(cx),'session-planner'),errors:panel.errors,ipc:execs.some(e=>e[1]==='ipc')}));`, feed('planner'));
+    expect(output).toEqual({ session: false, errors: [], ipc: false });
   });
 });

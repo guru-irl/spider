@@ -1148,14 +1148,14 @@ it("enable reports every box precondition before changing capture or flags", asy
     return { enabled: false, diagnostics: [
       { severity: "warning", reason: "intercom-other-extension: ordinary-extension (not classified for intercom).", repairCommand: null },
       { severity: "block", reason: "pi-auth-missing", repairCommand: null },
-      { severity: "block", reason: "intercom-federation: federation-feature-missing.", repairCommand: null },
+      { severity: "block", reason: "intercom-link: intercom-link-feature-missing.", repairCommand: null },
       { severity: "block", reason: "local machine: Bundled SQLite must be at least 3.42 for roaming capture.", repairCommand: null },
     ], consumers: [] };
   });
   expect(await f.invoke(["roam", "enable"])).toBe(1);
   expect(f.err.join("")).toContain("ordinary-extension");
   expect(f.err.join("")).toContain("preflight-failed:box-1.invalid:pi-auth-missing");
-  expect(f.err.join("")).toContain("preflight-failed:box-1.invalid:intercom-federation");
+  expect(f.err.join("")).toContain("preflight-failed:box-1.invalid:intercom-link");
   expect(f.err.join("")).toContain("preflight-failed:box-1.invalid:intercom-broker");
   expect(f.err.join("")).toContain("preflight-failed:box-1.invalid:sqlite-bundled");
   expect(f.err.join("")).toContain("box-unreachable:box-2.invalid");
@@ -1281,7 +1281,7 @@ it("explicit Mac enable requires box preflight before authorizing its flag", asy
   expect(starts).toEqual([BOX]);
   expect(requests).toEqual([expect.objectContaining({ action: "roaming-enabled", enabled: true, machineId: BOX, hubMachineId: HUB })]);
 }, 5000);
-it.each(["ready", "unavailable", "startup-timeout", "transport-timeout", "wrong-identity"] as const)
+it.each(["ready", "unavailable", "missing-link", "startup-timeout", "transport-timeout", "wrong-identity"] as const)
 ("enable consumes the final broker startup observation (%s)", async mode => {
   const f = await fixture(HUB, { code: 0, reason: "ready", value: { enabled: true } }), file = join(f.root, "roam/config.json");
   const config = JSON.parse(readFileSync(file, "utf8")); config.enabled = false; config.peers[0].alias = "box-1.invalid";
@@ -1306,8 +1306,8 @@ it.each(["ready", "unavailable", "startup-timeout", "transport-timeout", "wrong-
       if (mode === "transport-timeout") throw new HerdrError("cli-timeout", "private startup stderr");
       if (mode === "startup-timeout") return Buffer.from(JSON.stringify({ version: 1, kind: "intercom-broker-start", ok: false, causeCode: "broker-start-timeout" }));
       return Buffer.from(JSON.stringify({ version: 1, kind: "intercom-broker-start", ok: true, machineId: mode === "wrong-identity" ? HUB : BOX,
-        doctor: { enabled: false, consumers: [], diagnostics: mode === "unavailable" ? [
-          { severity: "block", reason: "intercom-federation: intercom-broker-unavailable.", repairCommand: null },
+        doctor: { enabled: false, consumers: [], diagnostics: mode === "unavailable" || mode === "missing-link" ? [
+          { severity: "block", reason: `intercom-link: ${mode === "unavailable" ? "intercom-broker-unavailable" : "intercom-link-feature-missing"}.`, repairCommand: null },
         ] : [] } }));
     }
     const op = JSON.parse(argv[2]); operations.push(op.kind);
@@ -1324,7 +1324,7 @@ it.each(["ready", "unavailable", "startup-timeout", "transport-timeout", "wrong-
   if (mode === "ready") {
     expect(result.reason).toBe("roaming-enabled"); expect(operations).toEqual(["stores", "enable-capture"]); expect(flags).toHaveLength(1);
   } else {
-    const expected = mode === "unavailable" ? "intercom-broker-unavailable" : mode === "startup-timeout" ? "broker-start-timeout" : mode === "transport-timeout" ? "cli-timeout" : "invalid-reply";
+    const expected = mode === "unavailable" ? "intercom-broker-unavailable" : mode === "missing-link" ? "intercom-link-feature-missing" : mode === "startup-timeout" ? "broker-start-timeout" : mode === "transport-timeout" ? "cli-timeout" : "invalid-reply";
     expect(result).toMatchObject({ causeCode: expected });
     expect(result.value.issues).toContainEqual(expect.objectContaining({ causeCode: expected }));
     expect(JSON.stringify(result)).not.toContain("private");

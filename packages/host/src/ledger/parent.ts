@@ -2,6 +2,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { parseLedger } from "@spider/ledger";
 import { existsSync } from "node:fs";
 import { assertLedgerConversionComplete, LedgerConversionUnfinished, SCHEMA_VERSION, type Db, type ProjectInfo } from "@spider/db-core";
+import { notificationAuthor } from "../notifications/presentation";
 import { upsertSession } from "../hooks";
 import type { UsageSinkFactory } from "@spider/models";
 import { controlConfig } from "../control";
@@ -31,6 +32,7 @@ export interface ParentLedgerPorts {
   schedule?(task: () => void): void;
   usage?(sessionId: string): UsageSinkFactory;
   appendEntry?: ExtensionAPI["appendEntry"];
+  getSessionName?: ExtensionAPI["getSessionName"];
   share?: ReportRuntimeOptions["share"];
 }
 
@@ -205,6 +207,7 @@ export function createParentLedger(
           }
         },
         historyDbPath: historyPath(cwd, sessionId), signal: lifetime.signal,
+        noticeAuthor: () => notificationAuthor(ports.getSessionName?.(), cwd),
         registry: () => ctx.modelRegistry, config: () => controlConfig("get", project),
         usage: ports.usage?.(sessionId), maxTurns: 64, timeoutMs: 120_000,
       });

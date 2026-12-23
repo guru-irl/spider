@@ -14,8 +14,8 @@ const config = JSON.parse(readFileSync('packages/herdr/e2e/controls/ci-stories.j
 
 it.each([
   ['', config.stories],
-  [' R04, S01, R13 ', ['R04', 'S01', 'R13']],
-  ['R10,R11,R12,R18,R19,R22,H-relay-poll', ['R10', 'R11', 'R12', 'R18', 'R19', 'R22', 'H-relay-poll']],
+  [' R04, S01, R14 ', ['R04', 'S01', 'R14']],
+  ['R10,R11,R14,R18,R19,R22,H-relay-poll', ['R10', 'R11', 'R14', 'R18', 'R19', 'R22', 'H-relay-poll']],
   ['R24,R24-old-hub,R24-old-box', ['R24', 'R24-old-hub', 'R24-old-box']],
 ] as const)('packs %j into two deterministic jobs without dropping stories', (input, requested) => {
   const groups = matrixFor(input);
@@ -43,7 +43,7 @@ it('balances the default set and budgets for cleanup and upload in both jobs', (
 
 it.each([
   ['R24', 3, false], ['R19', 3, true], ['R22', 5, true], ['H-relay-poll', 5, true],
-  ['R23', 5, false], ['R12', 2, false], ['R10', 5, false],
+  ['R23', 5, false], ['R14', 2, false], ['R10', 5, false],
 ] as const)('keeps the single-story job for %s', (stories, timeout, legacy) => {
   expect(matrixFor(stories)).toEqual([{ stories, timeout, legacy }]);
 });
@@ -56,7 +56,7 @@ it('gives R24-latency a dedicated job in an explicit mixed request', () => {
   ]);
 });
 
-it.each(['R02', 'R06', 'R07', 'R08'].flatMap(id => [id, `R18,${id}`, `${id},R18`].map(input => ({ input, id }))))(
+it.each(['R02', 'R06', 'R07', 'R08', 'R12', 'R13'].flatMap(id => [id, `R18,${id}`, `${id},R18`].map(input => ({ input, id }))))(
   'rejects retired selection $input', ({ input, id }) => {
     expect(() => matrixFor(input)).toThrow(`unknown story: ${id}`);
   },
@@ -67,6 +67,6 @@ it.each(['R03', 'R05', 'R99', 'R10;echo'])('refuses unknown story %s', id => {
 });
 
 it('refuses empty list entries and repeated IDs after trimming', () => {
-  expect(() => matrixFor('R10,,R13')).toThrow('Story IDs cannot be empty');
+  expect(() => matrixFor('R10,,R14')).toThrow('Story IDs cannot be empty');
   expect(() => matrixFor('R10, R10')).toThrow('Story IDs must be unique');
 });

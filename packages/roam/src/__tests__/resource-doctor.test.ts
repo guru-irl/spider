@@ -241,8 +241,8 @@ it.each([
 ] as const)("reports %s and derives hosting readiness from its severity", async (corePin, severity) => {
   const test = fixture();
   test.ports.verifyPeer = async () => ({ corePin, piSignedIn: true, nativeSqlite: true, extensionLoaded: true, exactSession: true, privateModes: true,
-    bundledIntercom: true, intercomUnique: true, legacyDrained: true, federation: true,
-    intercomEvidence: { settings: "settings-unique", legacy: "legacy-drained-private-agent", federation: "federation-v1", otherExtensions: [] } });
+    bundledIntercom: true, intercomUnique: true, legacyDrained: true, intercomLink: true,
+    intercomEvidence: { settings: "settings-unique", legacy: "legacy-drained-private-agent", intercomLink: "intercom-link-v1", otherExtensions: [] } });
   const report = await doctorModule.doctorPeer(bootstrapPeer, test.ports);
   expect(report).toEqual(expect.arrayContaining([expect.objectContaining({ reason: expect.stringContaining(corePin), severity })]));
   expect(report.every(item => item.severity !== "block")).toBe(corePin === "core-pin-unreachable");
@@ -272,8 +272,8 @@ it("doctor never installs or logs in and reports named intercom problems", async
 it("accepts intercom hosting readiness only when all three checks are proved", async () => {
   const test = fixture();
   test.ports.verifyPeer = async () => ({ corePin: "ready", piSignedIn: true, nativeSqlite: true, extensionLoaded: true, exactSession: true, privateModes: true,
-    bundledIntercom: true, intercomUnique: true, legacyDrained: true, federation: true,
-    intercomEvidence: { settings: "settings-unique", legacy: "legacy-drained-private-agent", federation: "federation-v1", otherExtensions: ["ordinary-extension"] } });
+    bundledIntercom: true, intercomUnique: true, legacyDrained: true, intercomLink: true,
+    intercomEvidence: { settings: "settings-unique", legacy: "legacy-drained-private-agent", intercomLink: "intercom-link-v1", otherExtensions: ["ordinary-extension"] } });
   const report = await doctorModule.doctorPeer(bootstrapPeer, test.ports);
   expect(report.filter(item => item.severity === "block")).toEqual([]);
   expect(report.some(item => item.reason.includes("global settings only; project-local settings are not checked"))).toBe(true);
@@ -284,12 +284,12 @@ it("accepts intercom hosting readiness only when all three checks are proved", a
 it.each([
   ["intercomUnique", "intercom-settings-unique"],
   ["legacyDrained", "intercom-legacy-drained"],
-  ["federation", "intercom-federation"],
+  ["intercomLink", "intercom-link"],
 ] as const)("names %s when it alone is unproved", async (key, reason) => {
   // A truth-table test of the diagnostics, not a fake broker observation. In the real protocol,
-  // missing federation also makes legacy-drained unprovable because it uses the same health reply.
-  const blocks = intercomReadinessDiagnostics({ intercomUnique: true, legacyDrained: true, federation: true, [key]: false,
-    intercomEvidence: { settings: "settings-unique", legacy: "legacy-drained-private-agent", federation: "federation-v1", otherExtensions: [] } })
+  // a missing link capability also leaves the legacy drain unproved because both use the same health reply.
+  const blocks = intercomReadinessDiagnostics({ intercomUnique: true, legacyDrained: true, intercomLink: true, [key]: false,
+    intercomEvidence: { settings: "settings-unique", legacy: "legacy-drained-private-agent", intercomLink: "intercom-link-v1", otherExtensions: [] } })
     .filter(item => item.severity === "block");
   expect(blocks).toHaveLength(1);
   expect(blocks[0].reason).toContain(`${reason}:`);

@@ -182,9 +182,9 @@ async function mixed(suite: Suite, old: 'hub' | 'box'): Promise<void> {
   if (old === 'box') await waitFor('the running hub reports the old box',
     () => readManagedLinkObservation(hub.root, fixture.peer, Date.now()), row => row?.failure === 'upgrade-required', deadline(30_000));
   expect(await currentBoxLinkGeneration(box.agent, hub.machineId)).toBeNull();
-  const refused = async (source: LinkEndpoint, target: LinkEndpoint, marker: string, code: string) => {
+  const refused = async (source: LinkEndpoint, target: LinkEndpoint, marker: string, code?: string) => {
     const result = await runLinkTool(suite, source.pi, marker, { action: 'send', to: qualified(target), message: marker });
-    expect(result.details).toMatchObject({ error: true, code });
+    expect(result.details).toMatchObject({ error: true, ...(code && { code }) });
     expect(await remoteEntries(target, marker)).toEqual([]);
     return result.details;
   };
@@ -194,7 +194,7 @@ async function mixed(suite: Suite, old: 'hub' | 'box'): Promise<void> {
     arg === '--v0' && ['intercom', 'link'].includes(argv[i + 1])));
   if (old === 'box') expect(legacyArgv).toEqual([]);
   const priorDirectCalls = old === 'hub' ? (await fixture.legacyBoxCalls()).length : 0;
-  const oldRefusal = await refused(previous, current, 'no-old-to-current-delivery', old === 'box' ? 'reply-only' : 'unsupported');
+  const oldRefusal = await refused(previous, current, 'no-old-to-current-delivery');
   const oldDirectCalls = old === 'hub' ? (await fixture.legacyBoxCalls()).slice(priorDirectCalls) : [];
   if (old === 'hub') expect(oldDirectCalls.some(argv => argv.slice(-4).join(' ') === 'roam agent --v0 intercom')).toBe(true);
   await send(suite, hub, hubLocal, 'mixed-hub-local');

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
-import { resolve } from 'node:path';
+import { join, resolve } from 'node:path';
+import { createSnapshots } from '../feed/reader.js';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import * as children from '../../assets/agents/children.js';
 import * as quickExit from '../../assets/agents/quick-exit.js';
@@ -2639,6 +2640,38 @@ it.each(['0.1.13', '0.1.16', '0.1.18'] as const)('%s: B pane service keeps refre
     clock.mockRestore();
     await h.view.close();
   }
+});
+
+it('Agents view reads ten old feeds alongside seven complete live feeds without errors', async ({ onTestFinished }) => {
+  const root = mkdtempSync(resolve('.spider/scratch/agent-mixed-feeds-'));
+  onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+  const now = Date.now(), current: unknown[] = [];
+  for (let i = 0; i < 17; i++) {
+    const id = `${i < 10 ? 'old' : 'live'}-${i}`;
+    const row = { ...emptyRunName, sessionId: id, updatedAt: i < 10 ? now - 12 * 86400000 : now,
+      owner: { ...emptyRunName.owner, sessionId: id, name: id, terminal: { ...emptyRunName.owner.terminal, terminalId: id, address: id } },
+      runs: { ...emptyRunName.runs, rows: emptyRunName.runs.rows.map(run => ({ ...run, ownerSessionId: id })) } };
+    const { ledger: _ledger, ...legacy } = row;
+    if (i >= 10) current.push(row);
+    const dir = join(root, 'sessions', id); mkdirSync(dir, { recursive: true, mode: 0o700 });
+    writeFileSync(join(dir, 'session.json'), JSON.stringify(i < 10 ? { ...legacy, version: 1, todos: { rows: [], total: 0, truncated: false } } : row), { mode: 0o600 });
+  }
+  const snapshot = await createSnapshots(root)({});
+  const h = fixture('0.1.18', { feedRoot: true, ports: {
+    createFeedReader: feed.createFeedReader,
+    exec: async () => ({ code: 0, stdout: JSON.stringify({ version: 1, port: 32000, pid: 1, token: 'a'.repeat(64) }), stderr: '' }),
+    fetch: async () => ({ ok: true, json: async () => structuredClone(snapshot) }),
+  } });
+  onTestFinished(() => h.view.close());
+  h.nativeAgents.splice(0, h.nativeAgents.length, ...Array.from({ length: 7 }, (_, i) => agent(`live-${i + 10}`, `pane-${i}`)));
+  h.nativeTerminals.splice(0, h.nativeTerminals.length, ...Array.from({ length: 7 }, (_, i) => terminal(`live-${i + 10}`)));
+  await h.ready();
+  for (let i = 0; i < 100 && h.view.spiderLoading; i++) await Promise.resolve();
+  expect(h.view.spiderFeedError).toBeNull();
+  expect(h.view.spiderFeeds).toHaveLength(17);
+  for (const original of current as any[]) expect(h.view.spiderFeeds.find((row: any) => row.sessionId === original.sessionId)).toEqual(original);
+  const tree = h.view.render(h.cx);
+  for (let i = 10; i < 17; i++) expect(byId(tree, `ag-live-${i}`)).toBeDefined();
 });
 
 it('0.1.18: B stalled snapshot fetch on real feed reader retires old reader so late reply cannot corrupt new cache', async () => {

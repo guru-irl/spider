@@ -20,6 +20,14 @@ describe("scrubToolData", () => {
 });
 
 describe("processToolContent", () => {
+  it("withholds tool output that exceeds the inspection limit", () => {
+    const value = '🙂'.repeat(1_048_577);
+    const result = processToolContent(value, CFG);
+    expect(result.changed).toBe(true);
+    expect(result.content).not.toContain('🙂');
+    expect(result.content).toMatch(/omitted/i);
+  });
+
   it("redacts secrets and marks changed", () => {
     const token = "ghp_" + "c".repeat(20);
     const r = processToolContent(`key=${token}`, CFG);

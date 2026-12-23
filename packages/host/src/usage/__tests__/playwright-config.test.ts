@@ -36,7 +36,6 @@ it("Vitest stays disjoint, root config is typechecked and CI runs Chrome", () =>
   const smoke = chrome.steps.find((step: { name?: string }) => step.name === "Installed Chrome smoke");
   const artifacts = chrome.steps.find((step: { name?: string }) => step.name === "Browser failure artifacts");
   expect(smoke.run).toContain("command -v google-chrome"); expect(smoke.run).toContain("google-chrome --version"); expect(smoke.run).toContain("CI=true npm run -s test:e2e"); expect(workflow).not.toMatch(/npx\s+(?:--no-install\s+)?playwright test/); expect(smoke.run.indexOf("export TMPDIR=")).toBeLessThan(smoke.run.indexOf("npm run -s test:e2e")); expect(chrome["timeout-minutes"]).toBe(10); expect(smoke["timeout-minutes"]).toBe(10); expect(artifacts.if).toBe("failure()"); expect(artifacts.uses).toBe("actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02");
-  expect(chrome.needs).toBe("changes");
   expect(smoke.run).toContain('export npm_config_cache="$PWD/.spider/scratch/playwright/npm-cache"');
   expect(smoke.run).toContain('export npm_config_logs_dir="$PWD/.spider/scratch/playwright/npm-logs"');
   expect(artifacts.with.path.trim().split("\n")).toEqual(["playwright-results/", "playwright-report/"]);

@@ -1,6 +1,6 @@
 import type { Db } from "@spider/db-core";
 import type { MemoryCategory, MemoryScope, MemoryRecord } from "./types";
-import type { Embedder } from "./embeddings/embedder";
+import { queryVector, type Embedder } from "./embeddings/embedder";
 import { knn } from "./embeddings/vectors";
 import { listActive } from "./internal";
 import { getMemory, searchMemoryFts } from "./store";
@@ -20,9 +20,11 @@ export async function recall(
   const limit = opts?.limit ?? 10;
 
   if (typeof query === "string" && query.length > 0) {
+    const words = searchMemoryFts(db, scope, query, opts);
     if (embedder !== null && scope === "repo") {
       try {
-        const [qv] = await embedder.embed([query]);
+        const qv = await queryVector(embedder, query);
+        if (!qv) return words;
         const hits = knn(db, qv, limit * 5, "memory");
         const records: MemoryRecord[] = [];
         for (const hit of hits) {
@@ -34,14 +36,14 @@ export async function recall(
         }
         if (records.length < limit) {
           const seen = new Set(records.map(record => record.uuid));
-          for (const record of searchMemoryFts(db, scope, query, opts)) {
+          for (const record of words) {
             if (!seen.has(record.uuid)) { records.push(record); seen.add(record.uuid); }
           }
         }
         if (records.length) return records.slice(0, limit);
       } catch { /* Crashed/unavailable workers degrade to lexical recall. */ }
     }
-    return searchMemoryFts(db, scope, query, opts);
+    return words;
   }
 
   return listActive(db, scope, opts);

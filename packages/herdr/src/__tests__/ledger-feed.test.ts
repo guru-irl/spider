@@ -111,8 +111,10 @@ it('does not promote historical review counts to panel actions', () => {
   expect(projectSessionFacts(feed!, 1000).facts).toEqual([]);
 });
 
-it('rejects the retired version 1 feed', () => {
-  expect(parseFeed(JSON.stringify(retained()))).toBeNull();
+it('reads retained version 1 feeds as ended without promoting their checklist', () => {
+  const feed = parseFeed(JSON.stringify(retained()));
+  expect(feed).toMatchObject({ version: 2, lifecycle: 'closed', ledger: { ready: false } });
+  expect(feed).not.toHaveProperty('todos');
 });
 
 it('publishes only the active preview and keeps independent totals in both panel models', async ({ onTestFinished }) => {
@@ -178,8 +180,8 @@ it('refuses old, mixed and malformed feeds before creating a writer record', asy
   onTestFinished(() => rm(root, { recursive: true, force: true }));
   const live = { ...fixture(), ledger: { ready: false } };
   await expect(publishSessionFeed(root, { ...live, todos: retained().todos } as unknown as SessionFeed)).rejects.toMatchObject({ code: 'invalid-feed' });
-  for (const invalid of [retained(), { ...live, version: 1 },
-    { ...live, ledger: undefined }, { ...live, ledger: { ready: 0 } }]) {
+  await expect(publishSessionFeed(root, retained() as unknown as SessionFeed)).rejects.toMatchObject({ code: 'invalid-feed' });
+  for (const invalid of [{ ...live, version: 1 }, { ...live, ledger: undefined }, { ...live, ledger: { ready: 0 } }]) {
     expect(parseFeed(JSON.stringify(invalid))).toBeNull();
     await expect(publishSessionFeed(root, invalid as unknown as SessionFeed)).rejects.toMatchObject({ code: 'invalid-feed' });
   }

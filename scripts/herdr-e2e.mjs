@@ -8,10 +8,10 @@ import roamEntries from './roam-entries.json' with { type: 'json' };
 
 export const storyIds = Array.from({ length: 56 }, (_, i) => `S${String(i + 1).padStart(2, '0')}`)
   .filter(id => !['S13', 'S15', 'S16', 'S17', 'S18', 'S19', 'S20', 'S25'].includes(id));
-export const roamStoryIds = ['R04', 'R10', 'R11', 'R12', 'R13', 'R14', 'R14local', 'R18', 'R18-return', 'R19'];
+export const roamStoryIds = ['R04', 'R10', 'R11', 'R14', 'R14local', 'R18', 'R18-return', 'R19'];
 export const paneStoryIds = ['B01', 'B02', 'B03', 'B04', 'B05', 'B06', 'B07', 'B08'];
 const intercomLinkStoryIds = ['R24', 'R24-homed', 'R24-policy', 'R24-old-box', 'R24-old-hub', 'R24-fence', 'R24-origin', 'R24-route', 'R24-latency'];
-const allStoryIds = [...storyIds, ...roamStoryIds, ...paneStoryIds, 'R20', 'R22', 'R23', 'R26-hold', ...intercomLinkStoryIds];
+const allStoryIds = [...storyIds, ...roamStoryIds, ...paneStoryIds, 'R20', 'R22', 'R23', ...intercomLinkStoryIds];
 const validStoryId = id => typeof id === 'string' && (allStoryIds.includes(id) || id === 'B00' || /^H-[a-z0-9-]+$/.test(id));
 export const profileIds = {
   headless: [...storyIds.filter(id => id !== 'S53'), ...roamStoryIds.filter(id => id !== 'R14local' && id !== 'R19'), ...paneStoryIds],
@@ -168,7 +168,7 @@ export function storyWorkerEnvironment(fenced, caller, tier) {
 }
 export function storyWorkers(options) {
   if (options.ids?.some(id => paneStoryIds.includes(id))) return 1;
-  if (options.ids?.some(id => ['R04', 'R10', 'R11', 'R12', 'R13', 'R18', 'R18-return', 'R19', 'R20', 'R22', 'R23', 'R26-hold', ...intercomLinkStoryIds, 'H-relay-poll'].includes(id))) return 1;
+  if (options.ids?.some(id => ['R04', 'R10', 'R11', 'R18', 'R18-return', 'R19', 'R20', 'R22', 'R23', ...intercomLinkStoryIds, 'H-relay-poll'].includes(id))) return 1;
   if (options.ids?.length === 1 && ['R14', 'R14local'].includes(options.ids[0])) return 1;
   return options.tier === 'app' ? 1 : 2;
 }

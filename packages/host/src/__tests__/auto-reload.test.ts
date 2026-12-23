@@ -1371,11 +1371,15 @@ describe("box update watcher", () => {
   const poll = (count = 1) => vi.advanceTimersByTimeAsync(count * 30_000);
   const restart = "Spider update ready. Restart required.";
   const unverified = "Could not verify the installed Spider release.";
-  const pending = (harness: ReturnType<typeof fixtureHarness>) => harness.registration.pendingBoxUpdate();
   function noReload(harness: ReturnType<typeof fixtureHarness>) {
     expect(harness.sent).toEqual([]);
     expect(harness.reload).not.toHaveBeenCalled();
   }
+
+  it("does not expose a cached box target", () => {
+    const { old } = setup();
+    expect(old.registration).not.toHaveProperty("pendingBoxUpdate");
+  });
 
   it.each(["idle", "busy"] as const)("notices a verified target once without reloading: %s", async owner => {
     const box = setup(), { old } = box;
@@ -1384,11 +1388,9 @@ describe("box update watcher", () => {
     box.activate("b");
     await poll();
     expect(old.notify).not.toHaveBeenCalled();
-    expect(pending(old)).toBeUndefined();
     await poll();
     noReload(old);
     expect(old.notify).toHaveBeenCalledExactlyOnceWith(restart, "info");
-    expect(pending(old)).toEqual({ release: box.release("b"), digest: "b".repeat(64), identity: updated, key: expect.any(String) });
     old.state.streaming = false;
     await poll(2);
     expect(old.notify).toHaveBeenCalledTimes(1);
@@ -1402,75 +1404,62 @@ describe("box update watcher", () => {
     await poll();
     box.activate("c");
     await poll();
-    expect(pending(old)).toBeUndefined();
     expect(old.notify).not.toHaveBeenCalled();
     await poll();
-    const c = pending(old);
-    expect(c).toMatchObject({ release: box.release("c"), digest: "c".repeat(64), identity: updated });
+    expect(old.notify).toHaveBeenCalledTimes(1);
     box.activate("b");
     await poll();
-    expect(pending(old)).toBeUndefined();
+    expect(old.notify).toHaveBeenCalledTimes(1);
     await poll();
-    expect(pending(old)).toMatchObject({ release: box.release("b"), digest: "b".repeat(64), identity: updated });
-    expect(pending(old)?.key).not.toBe(c?.key);
-    const b = pending(old);
-    const rebuilt = { ...updated, builtAt: newer.builtAt };
-    box.install("b", banner(rebuilt));
+    expect(old.notify).toHaveBeenCalledTimes(2);
+    box.install("b", banner({ ...updated, builtAt: newer.builtAt }));
     await poll();
-    expect(pending(old)).toBeUndefined();
+    expect(old.notify).toHaveBeenCalledTimes(2);
     await poll();
-    expect(pending(old)?.identity).toEqual(rebuilt);
-    expect(pending(old)?.key).not.toBe(b?.key);
     expect(old.notify.mock.calls).toEqual(Array(3).fill([restart, "info"]));
     noReload(old);
   });
 
-  it.each(["pointer", "shim", "stamp", "bundle"] as const)("clears pending on rollback or incoherence: %s", async changed => {
+  it.each(["pointer", "shim", "stamp", "bundle"] as const)("clears confirmation on rollback or incoherence: %s", async changed => {
     const box = setup(), { old } = box;
     await old.emit("session_start", { reason: "startup" });
     box.activate("b");
     await poll(2);
     expect(old.notify).toHaveBeenCalledExactlyOnceWith(restart, "info");
-    const observed = pending(old);
-    expect(observed?.release).toBe(box.release("b"));
     if (changed === "pointer") box.writePointer("c");
     else if (changed === "shim") box.writeShim("c");
     else if (changed === "stamp") publishFile(box.ready("b"), banner(initial));
     else publishFile(box.bundle("b"), banner(newer));
     await poll();
-    expect(pending(old)).toBeUndefined();
     box.install("b", banner(updated));
     box.activate("b");
-    await poll();
-    expect(pending(old)).toBeUndefined();
-    await poll();
-    expect(pending(old)).toEqual(observed);
+    await poll(2);
     expect(old.notify).toHaveBeenCalledTimes(1);
     box.activate("a");
     await poll();
-    expect(pending(old)).toBeUndefined();
     box.activate("b");
-    await poll(2);
-    expect(pending(old)).toEqual(observed);
+    await poll();
+    expect(old.notify).toHaveBeenCalledTimes(1);
+    await poll();
     expect(old.notify.mock.calls).toEqual([[restart, "info"], [restart, "info"]]);
     noReload(old);
   });
 
-  it.each(["enabled", "admitted"] as const)("clears pending box evidence when %s is false", async gate => {
+  it.each(["enabled", "admitted"] as const)("requires fresh observations when %s is false", async gate => {
     const box = setup(), { old } = box;
     await old.emit("session_start", { reason: "startup" });
     box.activate("b");
     await poll(2);
     expect(old.notify).toHaveBeenCalledExactlyOnceWith(restart, "info");
     old.state[gate] = false;
+    box.activate("c");
     await poll(3);
-    expect(pending(old)).toBeUndefined();
+    expect(old.notify).toHaveBeenCalledTimes(1);
     old.state[gate] = true;
     await poll();
-    expect(pending(old)).toBeUndefined();
-    await poll();
-    expect(pending(old)?.release).toBe(box.release("b"));
     expect(old.notify).toHaveBeenCalledTimes(1);
+    await poll();
+    expect(old.notify.mock.calls).toEqual([[restart, "info"], [restart, "info"]]);
     noReload(old);
   });
 
@@ -1481,11 +1470,9 @@ describe("box update watcher", () => {
     await poll(2);
     expect(old.notify).toHaveBeenCalledExactlyOnceWith(restart, "info");
     await old.emit("session_shutdown", { reason: "reload" });
-    expect(pending(old)).toBeUndefined();
     const rebound = box.loadedA();
     await rebound.emit("session_start", { reason: "reload" });
     await poll(2);
-    expect(pending(rebound)?.release).toBe(box.release("b"));
     expect(rebound.notify).not.toHaveBeenCalled();
     noReload(old);
     noReload(rebound);
@@ -1498,7 +1485,6 @@ describe("box update watcher", () => {
     await old.emit("session_start", { reason: "startup" });
     box.activate("b");
     await poll(3);
-    expect(pending(old)).toBeUndefined();
     expect(old.notify).not.toHaveBeenCalled();
     old.state.enabled = true;
     old.state.mode = "tui";
@@ -1561,7 +1547,6 @@ describe("box update watcher", () => {
       case "oversized shim": publishFile(shim, readFileSync(shim, "utf8") + "\n" + " ".repeat(65_536)); break;
     }
     await poll(2);
-    expect(pending(old)).toBeUndefined();
     expect(old.notify).not.toHaveBeenCalled();
     noReload(old);
     if (failure === "linked release") {
@@ -1574,10 +1559,8 @@ describe("box update watcher", () => {
     publishFile(stamp, banner(updated));
     activate("b");
     await poll();
-    expect(pending(old)).toBeUndefined();
     expect(old.notify).not.toHaveBeenCalled();
     await poll();
-    expect(pending(old)?.release).toBe(release("b"));
     expect(old.notify).toHaveBeenCalledExactlyOnceWith(restart, "info");
     noReload(old);
   });
@@ -1589,14 +1572,11 @@ describe("box update watcher", () => {
     await poll();
     box.activate("c");
     await old.commands.get("spider-reload")!.handler("", old.context);
-    expect(pending(old)?.release).toBe(box.release("c"));
     expect(old.notify).toHaveBeenCalledExactlyOnceWith(restart, "info");
     box.activate("b");
     await poll();
-    expect(pending(old)).toBeUndefined();
     expect(old.notify).toHaveBeenCalledTimes(1);
     await poll();
-    expect(pending(old)?.release).toBe(box.release("b"));
     expect(old.notify.mock.calls).toEqual([[restart, "info"], [restart, "info"]]);
     noReload(old);
   });
@@ -1606,7 +1586,6 @@ describe("box update watcher", () => {
     await old.emit("session_start", { reason: "startup" });
     old.context.isIdle = () => { box.activate("b"); return true; };
     await old.commands.get("spider-reload")!.handler("", old.context);
-    expect(pending(old)?.release).toBe(box.release("b"));
     expect(old.notify).toHaveBeenCalledExactlyOnceWith(restart, "info");
     noReload(old);
   });
@@ -1622,12 +1601,10 @@ describe("box update watcher", () => {
     expect(old.notify).not.toHaveBeenCalled();
     await command();
     expect(old.notify).toHaveBeenLastCalledWith(restart, "info");
-    expect(pending(old)?.release).toBe(box.release("b"));
     noReload(old);
     box.writePointer("a");
     await command();
     expect(old.notify).toHaveBeenLastCalledWith(unverified, "warning");
-    expect(pending(old)).toBeUndefined();
     noReload(old);
 
     box.install("a", banner(newer));
@@ -1655,7 +1632,6 @@ describe("box update watcher", () => {
     expect(old.reload).toHaveBeenCalledOnce();
     expect(old.sent).toEqual([]);
     expect(old.notify).toHaveBeenCalledTimes(notices);
-    expect(pending(old)).toBeUndefined();
   });
 });
 

@@ -344,10 +344,20 @@ it("logs an unavailable model once and accepts a later explicit refresh", async 
   expect(pending()).toMatchObject({ urgent: 1, lease_id: null });
   expect(db.prepare("SELECT * FROM ledger_publications").all()).toEqual([]);
   expect(notices()).toEqual([]);
+  for (let i = 0; i < 3; i++) {
+    expect(flow.request({ kind: "observation", eventId: `idle-${i}` })).toBe(false);
+    expect(flow.request({ kind: "status-view", eventId: `view-${i}` })).toBe(false);
+    expect(flow.request(refresh)).toBe(false);
+  }
+  expect(jobs).toHaveLength(1);
+  expect(diagnostics()).toHaveLength(1);
+  expect(flow.request({ ...refresh, eventId: "refresh:2" })).toBe(true);
+  expect(await jobs[1]).toEqual({ status: "pending" });
+  expect(diagnostics()).toHaveLength(2);
   model.resolve = () => models(async () => summary());
-  expect(flow.request(refresh)).toBe(false);
-  flow.request({ ...refresh, eventId: "refresh:2" });
-  expect(await jobs[1]).toMatchObject({ status: "published", delivery: "acknowledged" });
+  expect(flow.request({ ...refresh, eventId: "refresh:3" })).toBe(true);
+  expect(await jobs[2]).toMatchObject({ status: "published", delivery: "acknowledged" });
+  expect(diagnostics()).toHaveLength(2);
   expect(notices()).toHaveLength(1);
 });
 

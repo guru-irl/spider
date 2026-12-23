@@ -243,7 +243,6 @@ export function registerUsage(pi: ExtensionAPI, bundleUrl: string | URL, admitte
   reload(): void; pause(): Promise<void>; resume(): Promise<void>;
   snapshot(): ReturnType<UsageRuntime["snapshot"]> | undefined;
   readPanel: UsageRuntime["readPanel"];
-  readVisit: UsageRuntime["readVisit"];
   doctor(): Promise<ReturnType<typeof usageDoctorLines>>;
 } {
   let current: ExtensionContext | undefined;
@@ -313,7 +312,6 @@ export function registerUsage(pi: ExtensionAPI, bundleUrl: string | URL, admitte
   };
   return { reload, pause, resume, snapshot: () => runtime?.snapshot(),
     readPanel: (now, sessionId, budget) => runtime?.readPanel(now, sessionId, budget) ?? Promise.resolve(null),
-    readVisit: (sessionId, from, to) => runtime?.readVisit(sessionId, from, to) ?? Promise.resolve(null),
     doctor: async () => {
       const registry = current?.modelRegistry;
       if (process.env.PI_SUBAGENT_CHILD === "1") return { ok: true, lines: ["- usage worker: not started (child session)"] };

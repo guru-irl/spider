@@ -70,7 +70,7 @@ it.each(["reviewer disabled", "reviewer unavailable"] as const)("keeps the origi
   onTestFinished(() => db.close());
   db.exec(WORKTREE_SCHEMA);
   addRoamSchema(db, "worktree", "local");
-  const owner = { project: project.projectKey, sessionId: "parent", home: "native" } as const;
+  const owner = { project: project.projectKey, sessionId: "parent" } as const;
   db.prepare("UPDATE roam_meta SET store_key=?").run(owner.project);
   db.exec("INSERT INTO sessions(id, started_at, origin_machine) VALUES ('parent', 1, 'local')");
   installLedgerSchema(db);
@@ -79,10 +79,8 @@ it.each(["reviewer disabled", "reviewer unavailable"] as const)("keeps the origi
     project, registry: reason === "reviewer disabled" ? registry : undefined,
     authorize: () => ({ db, reader, assertCanWrite: () => assertOwner(db, owner) }),
   }, { op: "add", ...proposal, next: "Check files" }, "create");
-  const warning = `Duplicate review skipped: ${reason}`;
   expect(result.isError).toBeUndefined();
-  expect(result.content[0].text).toContain(warning);
-  expect(readWork(db, owner, result.details.rows[0].id)).toMatchObject({ ...proposal, state: "next", warning });
+  expect(readWork(db, owner, result.details.rows[0].id)).toMatchObject({ ...proposal, state: "next" });
   expect(db.prepare("SELECT count(*) FROM ledger_work").pluck().get()).toBe(1);
   expect(registry.find).not.toHaveBeenCalled();
   expect(registry.streamSimple).not.toHaveBeenCalled();

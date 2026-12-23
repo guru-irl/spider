@@ -10,7 +10,7 @@ const cases = [
   ...["run", "exec", "exec_file", "batch", "index", "fetch", "message", "kill", "remember", "recall", "search", "import", "unknown"].map(action => ({ action })),
   ...["add", "update", "record", "block", "pause", "resume", "reopen", "deliver", "abandon", "list", "view", "history", "steps", "evidence", "field"].map(op => ({ action: "ledger", op })),
   ...["list", "distill", "view", "add", "approve", "reject"].map(op => ({ action: "skill", op })),
-  ...["pending", "doctor", "stats", "models", "config", "insights", "migrate", "bind", "unbind", "unknown"].map(command => ({ action: "control", command })),
+  ...["pending", "doctor", "stats", "models", "config", "migrate", "bind", "unbind", "unknown"].map(command => ({ action: "control", command })),
   ...["pending", "status", "forget", "approve", "reject"].map(sub => ({ action: "control", command: "memory", sub })),
   { action: "control", command: "skill", sub: "curate" },
 ];

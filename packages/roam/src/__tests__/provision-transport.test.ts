@@ -530,8 +530,8 @@ it("accepts only coherent named intercom evidence from remote verification", asy
   const request = { action: "verify", operationId: "op-1", machineId: bootstrapPeer.machineId, globalRoot: bootstrapPeer.globalRoot,
     node: bootstrapPeer.node, cli: bootstrapPeer.cli, pi: bootstrapPeer.pi };
   const value = { corePin: "ready", piSignedIn: true, nativeSqlite: true, extensionLoaded: true, exactSession: true, privateModes: true, bundledIntercom: true,
-    intercomUnique: true, legacyDrained: true, federation: true,
-    intercomEvidence: { settings: "settings-unique", legacy: "legacy-drained-private-agent", federation: "federation-v1", otherExtensions: [] } };
+    intercomUnique: true, legacyDrained: true, intercomLink: true,
+    intercomEvidence: { settings: "settings-unique", legacy: "legacy-drained-private-agent", intercomLink: "intercom-link-v1", otherExtensions: [] } };
   f.state.provisionReply = { version: 1, kind: "provision", value };
   expect(await port.executeProvision(handle, request)).toEqual(value);
   for (const invalid of [
@@ -540,7 +540,9 @@ it("accepts only coherent named intercom evidence from remote verification", asy
     { ...value, intercomEvidence: undefined },
     { ...value, intercomEvidence: { ...value.intercomEvidence, settings: "legacy-extension-declared" } },
     { ...value, intercomEvidence: { ...value.intercomEvidence, legacy: "arbitrary-untrusted-text" } },
-    { ...value, federation: false, intercomEvidence: { ...value.intercomEvidence, federation: "federation-feature-missing" } },
+    { ...value, intercomEvidence: { ...value.intercomEvidence, intercomLink: "federation-v1" } },
+    { ...value, intercomEvidence: { ...value.intercomEvidence, intercomLink: "intercom-link-poll-v1" } },
+    { ...value, intercomLink: false, intercomEvidence: { ...value.intercomEvidence, intercomLink: "intercom-link-feature-missing" } },
   ]) {
     f.state.provisionReply = { version: 1, kind: "provision", value: invalid };
     await expect(port.executeProvision(handle, request)).rejects.toMatchObject({ code: "invalid-provision-reply" });

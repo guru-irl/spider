@@ -5,9 +5,23 @@ import { join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import * as sidebarApi from '../../assets/spaces/sidebar.js';
 import { localSpaceCreateArgs } from '../../assets/spaces/local.js';
-import shippedPatches from '../../assets/look/patches.json' with { type: 'json' };
 import emptyRunName from './fixtures/empty-run-name.json' with { type: 'json' };
-import { applyLookPatches, type HerdrClones, type LookPatchSet } from '../look/patches.js';
+import { readFinishedMods } from './finished-mods-fixture.js';
+import * as localSpaces from '../../assets/spaces/local.js';
+import * as nav from '../../assets/shared/navigation.js';
+import * as feedHelpers from '../../assets/shared/feed.js';
+import * as groups from '../../assets/agents/grouping.js';
+import * as connections from '../../assets/agents/connections.js';
+import * as consoleGroups from '../../assets/agents/console-groups.js';
+import * as quickExit from '../../assets/agents/quick-exit.js';
+import * as paneState from '../../assets/shared/pane-service-state.js';
+import * as moves from '../../assets/agents/move.js';
+import * as sound from '../../assets/mods/spider-panel/sound.js';
+import { italicName } from '../../assets/shared/italic.js';
+import { describeOpenFailure } from '../../assets/shared/open-failure.js';
+// @ts-expect-error Herdr loads this asset directly.
+import { createMoveDisplays, movePopupBounds, selectMoveRows } from '../../assets/shared/move-progress.js';
+
 import * as children from '../../assets/agents/children.js';
 import { HerdrLabelContract } from '../contracts.js';
 import { FEED_REFRESH_MS, middlePath, panelIpcArgv, parseSessionIpcReply, parseFeed } from '../../assets/shared/feed.js';
@@ -42,19 +56,23 @@ function all(root: unknown): Node[] {
 const call = (node: Node, name: string) => node.calls.find(([key]) => key === name)?.[1];
 const texts = (root: unknown): string[] => all(root).flatMap(node => node.children.filter((c): c is string => typeof c === 'string'));
 
-async function currentClones(): Promise<HerdrClones> {
-  const root = process.env.SPIDER_HERDR_MOD_FIXTURE!;
-  const result = {} as HerdrClones;
-  for (const name of ['agents', 'spaces', 'pane', 'tabs', 'workspace-chrome'] as const) {
-    result[name] = { name: `spider-${name}`, clonedFrom: { name, version: '0.1.12' }, files: { 'main.js': await readFile(join(root, name, 'main.js'), 'utf8'), 'mod.json': await readFile(join(root, name, 'mod.json'), 'utf8') } };
-  }
-  return result;
-}
 function loadView(source: string, supplied: Record<string, unknown>): any {
-  const ports = { FEED_REFRESH_MS, middlePath, panelIpcArgv, parseSessionIpcReply, ...look, ...children, ...sidebarApi, localSpaceCreateArgs, settings: () => ({ zoom: 1 }), machines: () => [], View: class {}, ...ui, ...supplied };
-  const code = source.replace(/^(?:\/\* spider-look:[a-z0-9-]+ \*\/)?import .*;\s*$/gm, '').replace('export default class ', 'class ').replaceAll('export function ', 'function ');
+  const italicView = { html: (_id: string, value: string) => element().child(value.replace(/<\/?i>/g, '')) };
+  const ports = { ...localSpaces, ...nav, ...feedHelpers, ...groups, ...connections, ...consoleGroups, ...quickExit, ...paneState, ...moves, ...sound, italicName, SpiderItalicTextView: italicView, TextView: italicView, describeOpenFailure, createMoveDisplays, movePopupBounds, selectMoveRows, initMoveMenu() {}, renderMoveMenu: () => element(), spiderPostToast() {}, spiderPlaySound() {}, hc: async () => ({ code: 0, stdout: '{"machines":[]}' }), nextCommand: () => new Promise(() => {}), globalThis: { window: {} }, herdr: { checking: () => false, settings: () => ({ zoom: 1 }), notify() {}, ...supplied }, FEED_REFRESH_MS, middlePath, panelIpcArgv, parseSessionIpcReply, ...look, ...children, ...sidebarApi, localSpaceCreateArgs, settings: () => ({ zoom: 1 }), machines: () => [], View: class {}, ...ui, ...supplied };
+  const code = source.replace(/^(?:\/\* spider-look:[a-z0-9-]+ \*\/)*import .*;\s*$/gm, '').replace('export default class ', 'class ').replaceAll('export function ', 'function ');
   const name = /class (\w+) extends View/.exec(code)![1];
-  return new Function('ports', `const { ${Object.keys(ports).join(', ')} } = ports; ${code}; return ${name};`)(ports);
+  const Base = new Function('ports', `const { ${Object.keys(ports).join(', ')} } = ports; ${code}; return ${name};`)(ports);
+  return class extends Base {
+    tasks: (() => void)[] = [];
+    init(props: unknown, cx: any) {
+      if (cx) {
+        cx.spawn ??= (fn: Function) => fn(cx);
+        if (cx.timer) cx.timer.after ??= (_delay: number, fn: Function) => { this.tasks.push(() => fn(cx)); return { cancel() {} }; };
+      }
+      return super.init(props, cx);
+    }
+    render(cx: any) { for (const task of this.tasks.splice(0)) task(); return super.render(cx); }
+  };
 }
 const palette = { chrome: '#101012', foreground: '#ececed', muted: '#b4b4b5', dim: '#969697', hover: '#262628', selected: '#29292a', raised: '#303031', input: '#242426', ansi1: '#ff5555', blocked: '#ffcb6b', working: '#ececed', idle: '#969697', done: '#969697', border: '#2f2f32' };
 const configured = [{ name: 'alpha.invalid' }, { name: 'beta.invalid' }, { name: 'gamma.invalid' }, { name: 'delta.invalid' }];
@@ -62,7 +80,7 @@ const inventory = [{ name: 'alpha.invalid', state: 'connected' }, { name: 'beta.
 
 describe('sidebar render recovery', () => {
   it.each([null, undefined, { key: 'custom', name: 'Custom', icon: null, tint: true, tile: null, color: null, shell: false, agent: true }])('keeps grouped agents renderable when program metadata becomes %j', async missing => {
-    const patched = await applyLookPatches(await currentClones(), shippedPatches as LookPatchSet);
+    const patched = await readFinishedMods();
     const strictUi = {
       div: () => element(undefined, 'div', true), h_flex: () => element(undefined, 'row', true),
       v_flex: () => element(undefined, 'column', true), image: () => element(undefined, 'div', true),
@@ -71,12 +89,12 @@ describe('sidebar render recovery', () => {
     const known = { key: 'pi', name: 'Pi', agent: true };
     let program: unknown = known;
     const actions: unknown[] = [];
-    const Agents = loadView(patched.agents.files['main.js'], { ...strictUi,
+    const Agents = loadView(patched.agents, { ...strictUi,
       props: () => ({ labelContract: HerdrLabelContract }), theme: () => palette,
       layout: () => ({ id: 'sidebar', size: { px: 268 } }),
       spaces: () => [{ id: 's1', name: 'Fixture', tabs: [{ id: 'tab1', name: 'Task', named: true }] }],
       agents: () => [{ address: 't1', pane: 'p1', space: 's1', space_name: 'Fixture', tab: 'tab1', status: 'working', seq: 1, program }],
-      terminals: () => [], panes: () => [], focused: () => null,
+      terminals: () => [{ address: 't1', state: 'live', labels: {} }], panes: () => [], focused: () => null,
       shared: (key: string) => key === 'agents.sort' ? 'grouped' : null,
       setShared() {}, setAgentOrder() {}, run: (...args: unknown[]) => actions.push(args),
       localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
@@ -99,9 +117,9 @@ describe('sidebar render recovery', () => {
 describe('sidebar malformed-record isolation', () => {
   const valid = { address: 't1', pane: 'p1', space: 's1', space_name: 'Fixture', tab: 'tab1', title: 'Task', status: 'working', seq: 1, program: { key: 'pi', name: 'Pi', agent: true } };
   async function fixture(overrides: Record<string, unknown> = {}) {
-    const patched = await applyLookPatches(await currentClones(), shippedPatches as LookPatchSet);
+    const patched = await readFinishedMods();
     const strictUi = { div: () => element(undefined, 'div', true), h_flex: () => element(undefined, 'row', true), v_flex: () => element(undefined, 'column', true), image: () => element(undefined, 'div', true), svg: (path: string) => element(path, 'div', true) };
-    const Agents = loadView(patched.agents.files['main.js'], { ...strictUi,
+    const Agents = loadView(patched.agents, { ...strictUi,
       props: () => ({ labelContract: HerdrLabelContract }), theme: () => palette,
       layout: () => ({ id: 'sidebar', size: { px: 268 } }),
       spaces: () => [{ id: 's1', name: 'Fixture', tabs: [{ id: 'tab1', name: 'Task', named: true }] }],
@@ -146,13 +164,15 @@ describe('sidebar malformed-record isolation', () => {
     expect(texts(tree).join(' ')).toContain('Some agent rows unavailable');
   });
   it('keeps optional child text/address/outcome null through unreachable and replacement transitions', async () => {
-    let rows = [{ ...projected, kind: 'console', name: null, description: null, address: null, outcome: null, status: 'unreachable' }];
-    const { view, cx } = await fixture({ projectAgentChildren: () => rows });
+    let rows = [{ ...projected, kind: 'console', name: null, description: null, address: null, outcome: null, status: 'unreachable' }], epoch = 0;
+    const { view, cx } = await fixture({ projectAgentChildren: () => rows, terminals: () => [{ address: `epoch-${epoch}`, state: 'live', labels: {} }] });
+    view.expandedConsoleGroups.add(`console-group:${JSON.stringify(['t1', null])}`);
+    view.spiderShowFinished = new Set(['t1']);
     for (const next of [rows, [], [{ ...projected, kind: 'console', name: null, description: null, address: null, outcome: null, status: 'working' }], rows]) {
-      rows = next;
+      rows = next; epoch++; view.spiderRequestRefresh();
       const tree = view.render(cx);
       expect(all(tree).some(node => node.id === 'ag-t1')).toBe(true);
-      if (rows.length) expect(texts(tree)).toContain('ok');
+      if (rows.length) expect(all(tree).some(node => node.id === 'sub-ok')).toBe(true);
       expect(view.spiderRenderRows).toBeNull();
     }
   });
@@ -173,10 +193,10 @@ describe('sidebar malformed-record isolation', () => {
     expect(texts(tree).join(' ')).not.toContain('SECRET');
   });
   it('clears a projection failure on the next good render and clears both caches', async () => {
-    let failed = true;
-    const { view, cx } = await fixture({ projectAgentChildren: () => { if (failed) throw Error('SECRET'); return [projected]; } });
+    let failed = true, epoch = 0;
+    const { view, cx } = await fixture({ projectAgentChildren: () => { if (failed) throw Error('SECRET'); return [projected]; }, terminals: () => [{ address: `epoch-${epoch}`, state: 'live', labels: {} }] });
     expect(all(view.render(cx)).some(node => node.id === 'ag-t1')).toBe(true);
-    failed = false;
+    failed = false; epoch++; view.spiderRequestRefresh();
     const good = view.render(cx);
     expect(all(good).some(node => node.id === 'sub-ok')).toBe(true);
     expect(texts(good).join(' ')).not.toContain('Some agent rows unavailable');
@@ -384,16 +404,16 @@ describe('machine consoles in the agent tree', () => {
   });
 });
 
-describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar without machine controls (requires SPIDER_HERDR_MOD_FIXTURE; no app window)', () => {
+describe('finished sidebar without machine controls', () => {
   const props = { modId: 'spider-agents', labelContract: HerdrLabelContract, labelFont: 'Example Label', machines: configured };
   async function agentsView(extra: Record<string, unknown> = {}, store = new Map<string, unknown>()) {
-    const clones = await applyLookPatches(await currentClones(), shippedPatches as LookPatchSet);
-    const Agents = loadView(clones.agents.files['main.js'], { agents: () => [], terminals: () => [], panes: () => [], focused: () => null, spaces: () => [], theme: () => palette,
+    const clones = await readFinishedMods();
+    const Agents = loadView(clones.agents, { agents: () => [], terminals: () => [], panes: () => [], focused: () => null, spaces: () => [], theme: () => palette,
       shared: (key: string) => store.get(key) ?? null, setShared: (key: string, value: unknown) => store.set(key, value), setAgentOrder: () => {}, openOverlay: () => {}, closeOverlay: () => {},
       props: () => props, window: () => ({}), layout: () => ({ id: 'sidebar', size: { px: 268 } }), run: () => {}, localStorage: { removeItem: () => {}, getItem: () => null, setItem: () => {} },
       hc: async () => ({ code: 0, stdout: JSON.stringify({ machines: inventory }), stderr: '' }), ...extra });
     const view = new Agents(); view.folded = new Set(); view.changed = {}; view.pendingPins = []; view.migratingPins = new Set(); view.spiderFeeds = []; view.listed = new Map(); view.spiderFeedsLoaded = true;
-    view.spiderMachineInventory = inventory;
+    view.spiderMachineInventory = inventory; view.expandedSubagents = new Set(['run-one']); view.expandedConsoleGroups = new Set([`console-group:${JSON.stringify(['t1', null])}`]);
     return { view, store };
   }
   function confirmViewer(view: any, viewer: { address: string; labels: object }) {
@@ -408,9 +428,9 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar without machine 
   }
   const section = (root: unknown) => all(root).find(node => node.id === 'spider-machines');
   async function spacesView(spaces: any[], remote: any[], layouts: any[], stored = new Map<string, string>(), run: (...args: any[]) => void = () => {}) {
-    const clones = await applyLookPatches(await currentClones(), shippedPatches as LookPatchSet);
+    const clones = await readFinishedMods();
     const colors = { ...palette, ansi2: '#50fa7b', ansi4: '#82aaff', ansi5: '#c792ea', ansi6: '#8be9fd', ansi12: '#d6acff', ansi13: '#ff92df' };
-    const Spaces = loadView(clones.spaces.files['main.js'], { machines: () => layouts, spaces: () => spaces, panes: () => [], theme: () => colors, props: () => props,
+    const Spaces = loadView(clones.spaces, { machines: () => layouts, spaces: () => spaces, panes: () => [], theme: () => colors, props: () => props,
       shared: () => null, setShared: () => {}, run, layout: () => ({ id: 'sidebar', size: { px: 268 }, children: [] }), window: () => ({ platform: 'macos' }),
       localStorage: { getItem: (key: string) => stored.get(key) ?? null, setItem: (key: string, value: string) => stored.set(key, value) } });
     const view = new Spaces(); view.machines = remote; view.reconnecting = {}; view.folded = new Set(JSON.parse(stored.get('machines.folded') ?? '[]'));
@@ -418,227 +438,20 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar without machine 
     return { view, colors, stored };
   }
 
-  it('keeps a + on machine headings that adds a space on that machine', async () => {
-    const { view, colors } = await spacesView([{ id: 's1', name: 'bundler', tabs: [] }], inventory.slice(0, 1), [{ name: 'alpha.invalid', layout: 'ready' }]);
-    const nodes = view.grouped(colors, false).flatMap(all) as Node[];
-    expect(nodes.find(node => node.id === 'machine-add-local')?.children).toContain('+');
-    expect(nodes.find(node => node.id === 'machine-local')).toBeDefined();
-  });
-
-  it('machine headings put a stateful fold caret before the icon', async () => {
-    const sp = [{ id: 's1', name: 'one', tabs: [] }, { id: 's2', name: 'two', machine: 'alpha.invalid', tabs: [] }];
-    const remote = [{ name: 'alpha.invalid', state: 'connected' }];
-    const layouts = [{ name: 'alpha.invalid', layout: 'ready' }];
-    const commands: unknown[][] = [];
-    const { view, colors, stored } = await spacesView(sp, remote, layouts, new Map(), (...args) => commands.push(args));
-    const heading = (instance: any): Node => instance.grouped(colors, false).flatMap(all).find((node: Node) => node.id === 'machine-local')!;
-    let stopped = 0;
-    const cx = { stop_propagation() { stopped++; }, notify() {} };
-    for (const [icon, tooltip, folded] of [['down', 'Hide spaces', false], ['right', 'Show spaces', true]] as const) {
-      const nodes = heading(view).children.flatMap(all);
-      const caret = nodes.find(node => node.svg === `mods/workspace-chrome/chevron-${icon}.svg`)!;
-      expect(caret).toBeDefined();
-      expect(call(caret, 'size')).toEqual([11]);
-      expect(nodes.some(node => call(node, 'tooltip')?.[0] === tooltip)).toBe(true);
-      expect(nodes.indexOf(caret)).toBeLessThan(nodes.findIndex(node => node.svg === 'mods/workspace-chrome/monitor.svg'));
-      const add = nodes.find(node => node.id === 'machine-add-local')!;
-      expect(add).toBeDefined();
-      add.click!({}, cx);
-      expect(nodes.some(node => call(node, 'size')?.[0] === 6 && call(node, 'bg')?.[0] === colors.ansi2)).toBe(true);
-      expect(view.folded.has(null)).toBe(folded);
-      heading(view).click!({}, cx);
+  it('shows local then remote spaces without machine headings or fold controls', async () => {
+    const spaces = [
+      { id: 's1', name: 'Local', index: 1, machine: null, tabs: [] },
+      { id: 'r2', name: 'Second remote', machine: 'beta.invalid', tabs: [] },
+      { id: 'r1', name: 'First remote', machine: 'alpha.invalid', tabs: [] },
+    ];
+    const { view, colors } = await spacesView(spaces, inventory, [{ name: 'alpha.invalid', layout: 'ready' }, { name: 'beta.invalid', layout: 'ready' }]);
+    for (const collapsed of [false, true]) {
+      const rows = view.grouped(colors, collapsed).flatMap(all) as Node[];
+      expect(rows.filter(node => /^space-(s1|r1|r2)$/.test(node.id ?? '')).map(node => node.id)).toEqual(['space-s1', 'space-r1', 'space-r2']);
+      expect(rows.some(node => node.id?.startsWith('machine-'))).toBe(false);
+      view.folded.add('alpha.invalid');
+      expect(view.grouped(colors, collapsed).flatMap(all).some((node: Node) => node.id === 'space-r1')).toBe(true);
     }
-    expect(commands).toEqual([['space.new', { machine: '' }], ['space.new', { machine: '' }]]);
-    expect(stopped).toBe(2);
-    expect(JSON.parse(stored.get('machines.folded')!)).toEqual([]);
-    heading(view).click!({}, cx);
-    const restored = await spacesView(sp, remote, layouts, stored);
-    expect(heading(restored.view).children.flatMap(all).some(node => node.svg === 'mods/workspace-chrome/chevron-right.svg')).toBe(true);
-  });
-
-  it('local-only spaces use the root icon column without a parent connector', async () => {
-    const sp = [{ id: 's1', name: 'one', tabs: [] }, { id: 's2', name: 'two', tabs: [] }, { id: 's3', name: 'three', tabs: [] }];
-    const { view, colors } = await spacesView(sp, [], []);
-    const nodes = view.grouped(colors, false).flatMap(all) as Node[];
-    for (const id of ['s1', 's2', 's3']) {
-      const row = nodes.find(node => node.id === `space-${id}`)!;
-      expect(row).toBeDefined();
-      expect(call(row, 'pl')).toBeUndefined();
-      const shape = row.children.flatMap(all).find(node => node.svg?.includes('/space-'))!;
-      expect(shape).toBeDefined();
-      expect(call(shape, 'absolute')).toBeUndefined();
-      expect(row.children.flatMap(all).some(vertical)).toBe(false);
-    }
-  });
-
-  it('narrow machine headings retain their fold carets', async () => {
-    const sp = [{ id: 's1', name: 'one', tabs: [] }];
-    const remote = [{ name: 'alpha.invalid', state: 'connected' }, { name: 'beta.invalid', state: 'connected' }];
-    const { view, colors } = await spacesView(sp, remote, remote.map(machine => ({ name: machine.name, layout: 'ready' })));
-    const nodes = () => view.grouped(colors, true).flatMap(all) as Node[];
-    const caret = (id: string, direction: string) => nodes().find(node => node.id === id)!.children.flatMap(all).some(node => node.svg === `mods/workspace-chrome/chevron-${direction}.svg`);
-    expect(caret('machine-local', 'down')).toBe(true);
-    expect(caret('machine-empty-group', 'right')).toBe(true);
-    nodes().find(node => node.id === 'machine-local')!.click!({}, { stop_propagation() {}, notify() {} });
-    expect(caret('machine-local', 'right')).toBe(true);
-  });
-
-  it('shows machine space counts only when folded and opens from the pill', async () => {
-    const sp = [{ id: 's1', name: 'one', tabs: [] }, { id: 's2', name: 'two', tabs: [] }, { id: 's3', name: 'three', machine: 'alpha.invalid', tabs: [] }];
-    const { view, colors, stored } = await spacesView(sp, [{ name: 'alpha.invalid', state: 'connected' }], [{ name: 'alpha.invalid', layout: 'ready' }]);
-    const nodes = () => view.grouped(colors, false).flatMap(all) as Node[];
-    const cx = { stop_propagation() {}, notify() {} };
-    expect(nodes().find(node => node.id === 'machine-count-local')).toBeUndefined();
-    expect(nodes().find(node => node.id === 'machine-count-alpha.invalid')).toBeUndefined();
-    nodes().find(node => node.id === 'machine-local')!.click!({}, cx);
-    nodes().find(node => node.id === 'machine-alpha.invalid')!.click!({}, cx);
-    const local = nodes().find(node => node.id === 'machine-count-local')!;
-    expect(local.children).toContain('2');
-    expect(local.children.flatMap(all).some(node => node.svg === 'mods/workspace-chrome/layers.svg')).toBe(true);
-    expect(nodes().find(node => node.id === 'machine-count-alpha.invalid')?.children).toContain('1');
-    expect(nodes().find(node => node.id === 'space-s1')).toBeUndefined();
-    local.click!({}, cx);
-    expect(nodes().find(node => node.id === 'space-s1')).toBeDefined();
-    expect(nodes().find(node => node.id === 'machine-count-local')).toBeUndefined();
-    expect(JSON.parse(stored.get('machines.folded')!)).toEqual(['alpha.invalid']);
-  });
-
-  it('machine space count pills toggle rows and keep their status and add controls', async () => {
-    const sp = [{ id: 's1', name: 'space-00', tabs: [] }, { id: 's2', name: 'space-06', machine: 'alpha.invalid', tabs: [] }];
-    const { view, colors } = await spacesView(sp, [{ name: 'alpha.invalid', state: 'connected' }], [{ name: 'alpha.invalid', layout: 'ready' }]);
-    const render = () => view.grouped(colors, false).flatMap(all) as Node[];
-    const cx = { stop_propagation() {}, notify() {} };
-    let nodes = render();
-    nodes.find(node => node.id === 'machine-local')!.click!({}, cx);
-    nodes.find(node => node.id === 'machine-alpha.invalid')!.click!({}, cx); nodes = render();
-    const pill = nodes.find(node => node.id === 'machine-count-local');
-    expect(pill).toBeDefined();
-    expect(pill!.children).toContain('1');
-    expect(pill!.children.flatMap(all).some(node => node.svg === 'mods/workspace-chrome/layers.svg')).toBe(true);
-    expect(call(pill!, 'rounded')).toEqual([999]);
-    expect(nodes.find(node => node.id === 'machine-count-alpha.invalid')?.children).toContain('1');
-    expect(nodes.find(node => node.id === 'machine-add-local')).toBeDefined();
-    expect(nodes.some(node => call(node, 'size')?.[0] === 6 && call(node, 'bg')?.[0] === colors.ansi2)).toBe(true);
-    expect(nodes.find(node => node.id === 'space-s1')).toBeUndefined();
-    nodes.find(node => node.id === 'machine-count-local')!.click!({}, cx); nodes = render();
-    expect(nodes.find(node => node.id === 'space-s1')).toBeDefined();
-    expect(view.folded.has(null)).toBe(false);
-  });
-
-  it('open machine threads connect the icon column to each space and end at the last row', async () => {
-    const sp = [{ id: 's1', name: 'one', folder: '/project/main', tabs: [] }, { id: 's2', name: 'two', folder: '/project/linked', tabs: [] }, { id: 's3', name: 'three', machine: 'alpha.invalid', tabs: [] }];
-    const commands: unknown[][] = [];
-    const { view, colors } = await spacesView(sp, [{ name: 'alpha.invalid', state: 'connected' }], [{ name: 'alpha.invalid', layout: 'ready' }], new Map(), (...args) => commands.push(args));
-    view.git = {
-      [JSON.stringify([null, '/project/main'])]: { name: 'project', repo: 'repo', branch: 'main', linked: false },
-      [JSON.stringify([null, '/project/linked'])]: { name: 'project', repo: 'repo', branch: 'topic', linked: true },
-    };
-    const nodes = () => view.grouped(colors, false).flatMap(all) as Node[];
-    const subtree = (id: string) => nodes().find(node => node.id === id)!.children.flatMap(all);
-    const lines = (id: string) => subtree(id).filter(keyline);
-    expect(lines('machine-local').length).toBeGreaterThan(0);
-    expect(lines('space-s1').some(node => call(node, 'bottom')?.[0] === 0)).toBe(true);
-    expect(lines('space-s1').some(horizontal)).toBe(true);
-    expect(lines('space-s2').some(horizontal)).toBe(true);
-    expect(lines('space-s2').some(node => call(node, 'bottom')?.[0] === 0)).toBe(false);
-    expect(lines('space-s3').some(horizontal)).toBe(true);
-    expect(lines('space-s3').some(node => call(node, 'bottom')?.[0] === 0)).toBe(false);
-    const linked = nodes().find(node => node.id === 'space-s2')!;
-    expect(call(linked, 'h')).toEqual([30]);
-    expect(subtree('space-s2').some(node => node.svg === 'mods/workspace-chrome/branch.svg')).toBe(true);
-    expect(subtree('space-s2').some(node => node.svg?.startsWith('mods/spider-agents/space-'))).toBe(true);
-    const row = nodes().find(node => node.id === 'space-s1')!;
-    (call(row, 'on_mouse_down')![1] as Function)();
-    (call(row, 'on_mouse_up')![1] as Function)({}, { notify() {} });
-    expect(commands).toEqual([['space.select', { id: 's1' }]]);
-    nodes().find(node => node.id === 'machine-local')!.click!({}, { stop_propagation() {}, notify() {} });
-    expect(lines('machine-local').length).toBe(0);
-    expect(nodes().find(node => node.id === 'space-s1')).toBeUndefined();
-  });
-
-  it('threads expanded empty machine groups with the same icon and caret steps', async () => {
-    const remote = inventory.slice(0, 2);
-    const { view, colors } = await spacesView([{ id: 's1', name: 'bundler', tabs: [] }], remote, remote.map(machine => ({ name: machine.name, layout: 'ready' })));
-    view.folded.add('\u0000spider-empty-machines-open');
-    const nodes = view.grouped(colors, false).flatMap(all) as Node[];
-    const row = (id: string) => nodes.find(node => node.id === id)!;
-    const parts = (id: string) => row(id).children.flatMap(all);
-    expect(call(row('machine-empty-group'), 'pl')).toEqual([17]);
-    expect(call(row('machine-alpha.invalid'), 'pl')).toEqual([43]);
-    expect(call(row('machine-beta.invalid'), 'pl')).toEqual([43]);
-    expect(call(row('machine-fold-alpha.invalid'), 'left')).toEqual([30]);
-    expect(call(row('machine-new-alpha.invalid'), 'pl')).toEqual([70]);
-    expect(call(row('machine-new-alpha.invalid'), 'h')).toEqual([30]);
-    const join = parts('machine-alpha.invalid').find(horizontal)!;
-    expect((call(join, 'left')![0] as number) + (call(join, 'w')![0] as number)).toBe(30);
-    const emptyJoin = parts('machine-new-alpha.invalid').find(horizontal)!;
-    expect((call(emptyJoin, 'left')![0] as number) + (call(emptyJoin, 'w')![0] as number)).toBe(70);
-    expect(parts('machine-new-alpha.invalid').some(node => call(node, 'left')?.[0] === 23.5 && call(node, 'bottom')?.[0] === 0)).toBe(true);
-    expect(parts('machine-new-beta.invalid').some(node => call(node, 'left')?.[0] === 23.5 && call(node, 'bottom')?.[0] === 0)).toBe(false);
-  });
-
-  it('connects a loading child to its text in a 30 pt row', async () => {
-    const { view, colors } = await spacesView([{ id: 's1', name: 'bundler', tabs: [] }], inventory.slice(0, 1), [{ name: 'alpha.invalid', layout: 'loading' }]);
-    const nodes = view.grouped(colors, false).flatMap(all) as Node[];
-    const loading = nodes.find(node => node.id === 'machine-loading-alpha.invalid')!;
-    expect(call(loading, 'pl')).toEqual([66]);
-    expect(call(loading, 'h')).toEqual([30]);
-    expect(call(loading, 'items_center')).toEqual([]);
-    expect(loading.children).toContain('Loading…');
-    const join = loading.children.flatMap(all).find(horizontal)!;
-    expect((call(join, 'left')![0] as number) + (call(join, 'w')![0] as number)).toBe(66);
-    expect(loading.children.flatMap(all).some(node => call(node, 'bottom'))).toBe(false);
-  });
-
-  it('empty machine group has a left caret for its own persisted fold', async () => {
-    const sp = [{ id: 's1', name: 'one', tabs: [] }];
-    const remote = [{ name: 'alpha.invalid', state: 'connected' }, { name: 'beta.invalid', state: 'disconnected' }];
-    const layouts = remote.map(machine => ({ name: machine.name, layout: 'ready' }));
-    const { view, colors, stored } = await spacesView(sp, remote, layouts);
-    const group = (instance: any): Node => instance.grouped(colors, false).flatMap(all).find((node: Node) => node.id === 'machine-empty-group')!;
-    const cx = { stop_propagation() {}, notify() {} };
-    for (const [icon, tooltip] of [['right', 'Show machines'], ['down', 'Hide machines']] as const) {
-      const nodes = group(view).children.flatMap(all);
-      const caret = nodes.find(node => node.svg === `mods/workspace-chrome/chevron-${icon}.svg`)!;
-      expect(caret).toBeDefined();
-      expect(call(caret, 'size')).toEqual([11]);
-      expect(nodes.some(node => call(node, 'tooltip')?.[0] === tooltip)).toBe(true);
-      expect(nodes.indexOf(caret)).toBeLessThan(nodes.findIndex(node => node.svg === 'mods/workspace-chrome/server.svg'));
-      if (icon === 'down') {
-        const restored = await spacesView(sp, remote, layouts, stored);
-        expect(group(restored.view).children.flatMap(all).some(node => node.svg === 'mods/workspace-chrome/chevron-down.svg')).toBe(true);
-      }
-      group(view).click!({}, cx);
-    }
-  });
-
-  it('groups known empty machines by default and persists expansion', async () => {
-    const sp = [{ id: 'local', name: 'space-00', tabs: [] }, { id: 'remote', name: 'space-06', machine: 'gamma.invalid', tabs: [] }];
-    const remote = [{ name: 'alpha.invalid', state: 'disconnected' }, { name: 'beta.invalid', state: 'connected' }, { name: 'gamma.invalid', state: 'connected' }, { name: 'delta.invalid', state: 'connected' }];
-    const layouts = remote.map(machine => ({ name: machine.name, layout: machine.name === 'delta.invalid' ? 'loading' : 'ready' }));
-    const { view, colors, stored } = await spacesView(sp, remote, layouts);
-    const render = (instance: any) => instance.grouped(colors, false).flatMap(all) as Node[];
-    let nodes = render(view);
-    const group = nodes.find(node => node.id === 'machine-empty-group');
-    expect(group).toBeDefined();
-    expect(group!.children.flatMap(all).some(node => node.children.includes('2 machines'))).toBe(true);
-    expect(group!.children.flatMap(all).some(node => node.svg === 'mods/workspace-chrome/server.svg')).toBe(true);
-    expect(nodes.find(node => node.id === 'machine-empty-group-count')?.children).toContain('2');
-    expect(nodes.find(node => node.id === 'machine-alpha.invalid')).toBeUndefined();
-    expect(nodes.find(node => node.id === 'machine-beta.invalid')).toBeUndefined();
-    expect(nodes.find(node => node.id === 'machine-local')).toBeDefined();
-    expect(nodes.find(node => node.id === 'machine-gamma.invalid')).toBeDefined();
-    expect(nodes.find(node => node.id === 'machine-delta.invalid')).toBeDefined();
-    group!.click!({}, { stop_propagation() {}, notify() {} }); nodes = render(view);
-    expect(nodes.find(node => node.id === 'machine-alpha.invalid')).toBeDefined();
-    expect(nodes.find(node => node.id === 'machine-beta.invalid')).toBeDefined();
-    nodes.find(node => node.id === 'machine-beta.invalid')!.click!({}, { stop_propagation() {}, notify() {} }); nodes = render(view);
-    expect(nodes.find(node => node.id === 'machine-count-beta.invalid')?.children).toContain('0');
-    expect(nodes.find(node => node.id === 'machine-add-beta.invalid')).toBeDefined();
-    const restored = await spacesView(sp, remote, layouts, stored);
-    expect(render(restored.view).find(node => node.id === 'machine-beta.invalid')).toBeDefined();
-    render(restored.view).find(node => node.id === 'machine-empty-group-count')!.click!({}, { stop_propagation() {}, notify() {} });
-    expect(render(restored.view).find(node => node.id === 'machine-beta.invalid')).toBeUndefined();
   });
 
   it.each([268, 76])('shows children despite a saved machine filter at width %s, without filter controls', async width => {
@@ -660,7 +473,7 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar without machine 
   });
 
   const groupedFixtures = () => {
-    const spaces = [{ id: 's1', name: 'bundler', tabs: [] }];
+    const spaces = [{ id: 's1', name: 'bundler', machine: null, tabs: [] }];
     const mains = [1, 2].map(n => ({ address: `t${n}`, pane: `p${n}`, space: 's1', space_name: 'bundler', status: 'idle', seq: n, title: `agent ${n}` }));
     const terminals = [
       { address: 't3', parent: 't1', state: 'live', status: 'idle', labels: { 'spider.kind': 'subagent-viewer', 'spider.run': 'run-one' } },
@@ -677,7 +490,7 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar without machine 
     const { view } = await agentsView({ agents: () => mains, terminals: () => terminals, spaces: () => spaces }, new Map([['agents.sort', 'grouped']]));
     const agentHeading = all(view.render({})).find(node => node.id === 'sp-s1')!;
     const { view: spaceView, colors } = await spacesView([
-      ...spaces, { id: 's2', name: 'linked', folder: '/project/link', tabs: [] },
+      ...spaces, { id: 's2', name: 'linked', folder: '/project/link', machine: null, tabs: [] },
       { id: 's3', name: 'remote', tabs: [], machine: 'alpha.invalid' },
     ], inventory.slice(0, 1), [{ name: 'alpha.invalid', layout: 'ready' }]);
     spaceView.git = {
@@ -715,11 +528,8 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar without machine 
     expect(position(agentHeading, shape)).toBe(17);
     for (const id of ['s1', 's2', 's3']) {
       const row = rows.find(node => node.id === `space-${id}`)!;
-      expect([id, position(row, shape)]).toEqual([id, endpoint(row)]);
+      expect([id, position(row, shape)]).toEqual([id, 15]);
     }
-    const { view: localView, colors: localColors } = await spacesView(spaces, [], []);
-    const local = localView.grouped(localColors, false).flatMap(all).find((node: Node) => node.id === 'space-s1')!;
-    expect(position(local, shape)).toBe(15);
   });
 
   it('paints continuous ancestor lines across mixed-height rows through the final elbow', async () => {
@@ -765,7 +575,7 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar without machine 
     coverage(list, 23.5, 'sp-s1', 26, 'ag-t2', 15);
     coverage(list, 49.5, 'ag-t1', 22, 'finished-toggle-t1', 12);
     coverage(list, 75.5, 'sub-run-one', 20, 'sub-nested', 13);
-    coverage(list, 75.5, 'sub-console:alpha.invalid/c1', 20, 'sub-job-two', 13);
+    coverage(list, 101.5, 'sub-console:alpha.invalid/c1', 20, 'sub-job-two', 13);
     view.folded.add('t1');
     const foldedList = all(view.render({})).find(node => node.id === 'ag-list')!;
     expect(all(view.render({})).some(node => node.id === 'sub-run-one')).toBe(false);
@@ -773,23 +583,6 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar without machine 
     view.folded.add('sp-s1');
     const foldedHeading = all(view.render({})).find(node => node.id === 'sp-s1')!;
     expect(foldedHeading.children.flatMap(all).some(vertical)).toBe(false);
-    const { view: spaceView, colors } = await spacesView([
-      ...spaces, { id: 's2', name: 'two', folder: '/project/link', tabs: [] },
-      { id: 's3', name: 'remote', tabs: [], machine: 'alpha.invalid' },
-    ], inventory.slice(0, 1), [{ name: 'alpha.invalid', layout: 'ready' }]);
-    spaceView.git = {
-      [JSON.stringify([null, '/project/main'])]: { name: 'project', repo: 'repo', branch: 'main', linked: false },
-      [JSON.stringify([null, '/project/link'])]: { name: 'project', repo: 'repo', branch: 'topic', linked: true },
-    };
-    const spaceList = all(spaceView.render()).find(node => node.id === 'spaces-list')!;
-    expect(spaceList).toBeDefined();
-    expect(num(all(spaceView.render()).find(node => node.id === 'space-s2')!, 'h')).toBe(30);
-    coverage(spaceList, 5.5, 'machine-local', 20, 'space-s2', 15);
-    spaceView.folded.add(null);
-    const foldedSpaces = all(spaceView.render());
-    expect(foldedSpaces.some(node => node.id === 'space-s1')).toBe(false);
-    const foldedMachine = foldedSpaces.find(node => node.id === 'machine-local')!;
-    expect(foldedMachine.children.flatMap(all).some(vertical)).toBe(false);
   });
 
   it('uses equal icon steps and identical caret slots across both sections and all child kinds', async () => {
@@ -803,11 +596,11 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar without machine 
     expect(left('agent-pin-t1')).toBe(43);
     expect(left('thread-icon-run-one')).toBe(69);
     expect(left('thread-icon-nested')).toBe(95);
-    expect(left('thread-icon-console:alpha.invalid/c1')).toBe(69);
-    expect(left('thread-icon-job-one')).toBe(95);
+    expect(left('thread-icon-console:alpha.invalid/c1')).toBe(95);
+    expect(left('thread-icon-job-one')).toBe(121);
     expect(left('fold-slot-t1')).toBe(30);
     expect(left('child-fold-run-one')).toBe(56);
-    expect(left('console-fold-console:alpha.invalid/c1')).toBe(56);
+    expect(left('console-fold-console:alpha.invalid/c1')).toBe(82);
     expect(call(at('ag-t1'), 'h')).toEqual([30]);
     expect(call(at('sub-job-one'), 'h')).toEqual([26]);
     for (const [rowId, firstId] of [
@@ -820,16 +613,6 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar without machine 
     }
     const rootIcon = nodes.find(node => node.svg?.includes('/space-') && call(node, 'left'))!;
     expect(call(rootIcon, 'left')).toEqual([17]);
-    const { view: spaceView, colors } = await spacesView([...spaces, { id: 's2', name: 'remote', tabs: [], machine: 'alpha.invalid' }], inventory.slice(0, 1), [{ name: 'alpha.invalid', layout: 'ready' }]);
-    const spaceNodes = spaceView.grouped(colors, false).flatMap(all) as Node[];
-    const machine = spaceNodes.find(node => node.id === 'machine-local')!;
-    const space = spaceNodes.find(node => node.id === 'space-s1')!;
-    expect(call(machine, 'pl')).toEqual([17]);
-    expect(call(space, 'pl')).toBeUndefined();
-    const shape = space.children.flatMap(all).find(node => node.svg?.includes('/space-'))!;
-    expect(shape).toBeDefined();
-    expect(call(shape, 'absolute')).toBeUndefined();
-    expect(spaceNodes.find(node => node.id === 'machine-fold-local')?.calls).toContainEqual(['left', [4]]);
   });
 
   it('folds a subagent subtree without moving its icon or its next sibling', async () => {
@@ -869,7 +652,7 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar without machine 
     for (const [open, icon, tooltip] of [[true, 'down', 'Hide agents'], [false, 'right', 'Show agents']] as const) {
       const nodes = [heading(), ...heading().children.flatMap(all)];
       const carets = nodes.filter(node => node.svg?.includes('chevron-'));
-      expect(carets.map(node => node.svg)).toEqual([`mods/workspace-chrome/chevron-${icon}.svg`]);
+      expect(carets.map(node => node.svg)).toEqual([`mods/spider-chrome/chevron-${icon}.svg`]);
       expect(call(carets[0], 'size')).toEqual([11]);
       expect(nodes.find(node => call(node, 'tooltip')?.[0] === tooltip)).toBeDefined();
       expect(nodes.indexOf(carets[0])).toBeLessThan(nodes.findIndex(node => node.svg?.includes('/space-')));
@@ -925,7 +708,7 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar without machine 
     view.folded.add('t1'); view.folded.add('sp-s1');
     const nodes = () => all(view.render({}));
     const pill = (kind: string) => nodes().find(node => node.id === `group-count-${kind}-sp-s1`);
-    const expected = [['agents', '2', '2 agents', 'mods/spider-tabs/spider.svg'], ['subagents', '2', '2 subagents', 'mods/spider-agents/bot.svg'], ['consoles', '1', '1 console', 'mods/workspace-chrome/terminal.svg']];
+    const expected = [['agents', '2', '2 agents', 'mods/spider-tabs/spider.svg'], ['subagents', '2', '2 subagents', 'mods/spider-agents/bot.svg'], ['consoles', '1', '1 console', 'mods/spider-chrome/terminal.svg']];
     for (const [kind, count, tooltip, icon] of expected) {
       const p = pill(kind)!;
       expect(p).toBeDefined();
@@ -974,13 +757,13 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar without machine 
     confirmViewer(view, terminals[0]);
     const heading = () => all(view.render({})).find(node => node.id === 'pinned')!;
     let nodes = heading().children.flatMap(all);
-    expect(nodes.some(node => node.svg === 'mods/workspace-chrome/chevron-down.svg')).toBe(true);
+    expect(nodes.some(node => node.svg === 'mods/spider-chrome/chevron-down.svg')).toBe(true);
     expect(nodes.some(node => node.svg?.includes('/space-'))).toBe(false);
     expect(nodes.some(node => node.id?.startsWith('group-count-'))).toBe(false);
     const pinnedRow = all(view.render({})).find(node => node.id === 'ag-t1')!;
     expect(pinnedRow.children.flatMap(all).some(horizontal)).toBe(true);
     heading().click!({}, { stop_propagation() {}, notify() {} }); nodes = heading().children.flatMap(all);
-    expect(nodes.some(node => node.svg === 'mods/workspace-chrome/chevron-right.svg')).toBe(true);
+    expect(nodes.some(node => node.svg === 'mods/spider-chrome/chevron-right.svg')).toBe(true);
     expect(nodes.find(node => node.id === 'group-count-agents-pinned')?.children).toContain('1');
     expect(nodes.find(node => node.id === 'group-count-subagents-pinned')?.children).toContain('2');
     expect(nodes.find(node => node.id === 'group-count-consoles-pinned')?.children).toContain('1');
@@ -995,8 +778,8 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar without machine 
     const colors = { ...palette, ansi2: '#50fa7b', ansi4: '#82aaff', ansi5: '#c792ea', ansi6: '#8be9fd', ansi12: '#d6acff', ansi13: '#ff92df' };
     const spaces = [{ id: 's1', name: 'space-00', tabs: [{ id: 'tab', name: 'charlie', named: true }] }];
     const main = { address: 't1', pane: 'p1', tab: 'tab', space: 's1', space_name: 'space-00', status: 'working', seq: 1, title: 'charlie', program: { key: 'pi', name: 'pi', icon: 'pi.svg', agent: true } };
-    const clones = await applyLookPatches(await currentClones(), shippedPatches as LookPatchSet);
-    const Spaces = loadView(clones.spaces.files['main.js'], { spaces: () => spaces, panes: () => [], theme: () => colors, props: () => props, shared: () => null, setShared: () => {}, run: () => {} });
+    const clones = await readFinishedMods();
+    const Spaces = loadView(clones.spaces, { spaces: () => spaces, panes: () => [], theme: () => colors, props: () => props, shared: () => null, setShared: () => {}, run: () => {} });
     const spaceView = new Spaces();
     const spaceRow = spaceView.row({ w: spaces[0], i: 0, g: null, tree: null }, colors);
     const nodes = (root: unknown): Node[] => data.has(root as object) ? all(root) : [root as Node, ...(root as Node).children.flatMap(all)];
@@ -1028,7 +811,7 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar without machine 
     for (const sort of ['priority', 'grouped']) {
       store.set('agents.sort', sort);
       const row = all(view.render({})).find(node => node.id === 'ag-t1')!;
-      const name = [row, ...row.children.flatMap(all)].find(node => node.children.includes('charlie') || node.children.includes('· charlie'))!;
+      const name = [row, ...row.children.flatMap(all)].find(node => call(node, 'font_family') && node.children.flatMap(all).some(child => child.children.includes('charlie') || child.children.includes('· charlie')))!;
       expect(call(name, 'bg')).toBeUndefined();
       expect(call(name, 'rounded')).toBeUndefined();
       expect(call(name, 'text_color')).toEqual([colors.foreground]);
@@ -1046,10 +829,14 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar without machine 
     ];
     const { view } = await agentsView({ agents: () => [{ address: 't1', status: 'idle', seq: 1, title: 'alpha' }], terminals: () => terminals,
       machines: () => [{ name: 'alpha.invalid', layout: state }], run: (...args: unknown[]) => commands.push(args) });
+    confirmViewer(view, terminals[2]);
+    for (const terminal of terminals.slice(0, 2)) Object.assign(terminal.labels, { 'spider.session': 'session' });
     view.expandedConsoles = new Set(['console:alpha.invalid/c1']);
     const render = () => all(view.render({}));
     let nodes = render();
-    for (const id of ['sub-console:alpha.invalid/c1', 'sub-job', 'sub-run-one']) {
+    expect(nodes.some(node => node.id === 'sub-console:alpha.invalid/c1')).toBe(false);
+    expect(nodes.some(node => node.id === 'sub-job')).toBe(false);
+    for (const id of ['sub-run-one']) {
       const row = nodes.find(node => node.id === id)!;
       expect(row).toBeDefined();
       const contents = row.children.flatMap(all);
@@ -1062,13 +849,14 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar without machine 
       row.click?.({}, { spawn: (fn: Function) => fn({ notify() {} }), notify() {} });
     }
     expect(commands).toEqual([]);
-    expect(nodes.some(node => node.children.includes('alpha.invalid') && String(call(node, 'tooltip')?.[0]).includes('Agent console on alpha.invalid'))).toBe(true);
     state = 'ready'; nodes = render();
+    expect(nodes.find(node => node.id === 'child-machine:console:alpha.invalid/c1')?.children).toContain('alpha.invalid');
+    expect(call(nodes.find(node => node.id === 'sub-console:alpha.invalid/c1')!, 'tooltip')).toEqual(['Console on alpha.invalid']);
     expect(nodes.filter(node => call(node, 'accessibility_label')?.[0] === 'Unreachable')).toHaveLength(0);
     for (const id of ['sub-console:alpha.invalid/c1', 'sub-job', 'sub-run-one']) {
       const row = nodes.find(node => node.id === id)!;
-      expect(row.click).toBeTypeOf('function');
-      expect(call(row, 'on_mouse_down')?.[0]).toBe('right');
+      expect(row.click, id).toBeTypeOf('function');
+      expect(call(row, 'on_mouse_down')?.[0], id).toBe('right');
     }
   });
 
@@ -1201,7 +989,7 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar without machine 
     const pill = rendered.find(node => node.id === 'console-count-t1');
     expect(pill).toBeDefined();
     expect(pill!.children).toContain('2');
-    expect(pill!.children.flatMap(all).some(node => node.svg === 'mods/workspace-chrome/terminal.svg' && call(node, 'size')?.[0] === 11)).toBe(true);
+    expect(pill!.children.flatMap(all).some(node => node.svg === 'mods/spider-chrome/terminal.svg' && call(node, 'size')?.[0] === 11)).toBe(true);
     expect(call(pill!, 'rounded')).toEqual([999]);
     expect(rendered.find(node => node.id === 'console-count-t9')).toBeUndefined();
     pill!.click!({}, { stop_propagation() {}, notify() {} });
@@ -1237,13 +1025,20 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar without machine 
     expect(texts(view.render({}))).not.toContain('Machines');
   });
 
-  it('does not poll machine inventory when the sidebar starts', async () => {
-    const calls: string[][] = [], timers: number[] = [], tasks: Promise<unknown>[] = [];
-    const { view } = await agentsView({ hc: async (argv: string[]) => { calls.push(argv); return { code: 0, stdout: '{}', stderr: '' }; } });
-    const cx = { spawn: (f: (cx: unknown) => Promise<unknown>) => { const task = f(cx); tasks.push(task); return task; }, notify: () => {}, timer: { every: (ms: number) => { timers.push(ms); } } };
+  it('refreshes machine inventory once every 15 seconds and stops querying after close', async () => {
+    const calls: string[][] = [], timers: { ms: number; tick: (cx: any) => void }[] = [], tasks: Promise<unknown>[] = [];
+    const { view } = await agentsView({ nextCommand: async () => { throw new Error('fixture command stream closed'); }, hc: async (argv: string[]) => { calls.push(argv); return { code: 0, stdout: '{}', stderr: '' }; } });
+    const cx = { spawn: (f: (cx: any) => Promise<unknown>) => { const task = f(cx); tasks.push(task); return task; }, notify: () => {}, timer: { every: (ms: number, tick: (cx: any) => void) => { timers.push({ ms, tick }); } } };
+    const queries = [['server', 'status', '--json'], ['machine', 'ls', '--json']];
     view.init({}, cx); await Promise.all(tasks);
-    expect(calls).toEqual([]);
-    expect(timers).not.toContain(15000);
+    expect(calls).toEqual(queries);
+    const refresh = timers.filter(timer => timer.ms === 15000);
+    expect(refresh).toHaveLength(1);
+    refresh[0].tick(cx); await Promise.all(tasks);
+    expect(calls).toEqual([...queries, ...queries]);
+    await view.close();
+    refresh[0].tick(cx); await Promise.all(tasks);
+    expect(calls).toEqual([...queries, ...queries]);
   });
 
   it('keeps the Agents header and omits machine rows and their status controls', async () => {
@@ -1251,7 +1046,7 @@ describe.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('sidebar without machine 
     const root = view.render({}), nodes = all(root);
     expect(texts(root)).toContain('Agents');
     expect(texts(root)).not.toContain('Machines');
-    expect(nodes.some(node => node.svg === 'mods/workspace-chrome/server.svg')).toBe(false);
+    expect(nodes.some(node => node.svg === 'mods/spider-chrome/server.svg')).toBe(false);
     expect(configured.map(machine => Boolean(nodes.find(node => node.id === `machine-row-${machine.name}`)))).toEqual([false, false, false, false]);
   });
 

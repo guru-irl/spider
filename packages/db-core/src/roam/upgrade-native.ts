@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { assertTestConfigPath, openDbReadOnly, type Db } from "../db";
 import { isRoamUuid, parseRoamJson } from "./codec";
-import { GENERATED_V15_TRIGGERS } from "./generated-v15";
+import { GENERATED_V15_TRIGGERS } from "./generate";
 import { STORE_LINK_SCHEMA } from "./schema";
 import { scopedFileIdentity } from "./scoped-prefix";
 import { classifyHistory, collectChildBindings, inspectLegacyFile, resolveRoot, type LegacyInventory, type StoreEvidence } from "./upgrade-input";

@@ -85,18 +85,6 @@ function readSnapshot(file: string): RelayObservation | null {
   } catch { return null; }
 }
 
-/** A fallback mismatch cannot overwrite a broker snapshot, even during startup. */
-export function readRelayObservation(root: string, direction: RelayDirection, id: string): RelayObservation | null {
-  if (!machineId(id)) return null;
-  try {
-    const base = join(linkDirectory(root, direction), id);
-    const primary = readSnapshot(`${base}.json`);
-    if (direction === "out") return primary;
-    const mismatch = readSnapshot(`${base}.mismatch.json`);
-    return mismatch && (!primary || mismatch.observedAtMs > primary.observedAtMs) ? mismatch : primary;
-  } catch { return null; }
-}
-
 function writeSnapshot(file: string, value: object): void {
   const temporary = `${file}.${randomUUID()}.new`;
   const fd = openSync(temporary, "wx", 0o600);

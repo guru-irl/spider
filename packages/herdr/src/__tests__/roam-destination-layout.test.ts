@@ -11,7 +11,7 @@ it('lets doctor inspect default settings and broker evidence without an agent di
   const sourceAgent = join(root, 'source'), box = join(root, 'box'), home = join(root, 'h');
   const release = join(root, 'release'), cli = join(release, 'dist/roam/cli.mjs');
   const agent = join(home, '.pi/agent'), intercom = join(agent, 'intercom'), socketPath = join(intercom, 'broker.sock');
-  let federation = true;
+  let intercomLink = true;
   const server = createServer(socket => {
     let data = Buffer.alloc(0);
     socket.on('error', () => {});
@@ -21,7 +21,7 @@ it('lets doctor inspect default settings and broker evidence without an agent di
       const request = JSON.parse(data.subarray(4, 4 + data.readUInt32BE(0)).toString()) as { type: string; requestId: string };
       if (request.type !== 'health' || typeof request.requestId !== 'string') { socket.destroy(); return; }
       const payload = Buffer.from(JSON.stringify({ type: 'health_ok', requestId: request.requestId, protocol: 'pi-intercom',
-        version: 1, implementation: 'spider', features: federation ? ['federation-v1'] : [] }));
+        version: 1, implementation: 'spider', features: intercomLink ? ['intercom-link-v1'] : [] }));
       const header = Buffer.alloc(4); header.writeUInt32BE(payload.length); socket.write(Buffer.concat([header, payload]));
     });
   });
@@ -46,11 +46,11 @@ it('lets doctor inspect default settings and broker evidence without an agent di
     const report = await inspect();
     expect(report.diagnostics.filter(row => row.reason.startsWith('intercom-readiness-unavailable:'))).toEqual([]);
     expect(report.diagnostics.some(row => row.reason.startsWith('settings-unique:'))).toBe(true);
-    expect(report.diagnostics.filter(row => row.severity === 'block' && /^intercom-(settings|legacy|federation)/.test(row.reason))).toEqual([]);
+    expect(report.diagnostics.filter(row => row.severity === 'block' && /^intercom-(settings|legacy|link)/.test(row.reason))).toEqual([]);
 
-    federation = false;
-    const missingFederation = await inspect();
-    expect(missingFederation.diagnostics.some(row => row.reason === 'intercom-federation: federation-feature-missing.')).toBe(true);
+    intercomLink = false;
+    const missingLink = await inspect();
+    expect(missingLink.diagnostics.some(row => row.reason === 'intercom-link: intercom-link-feature-missing.')).toBe(true);
     const settings = JSON.parse(await readFile(join(agent, 'settings.json'), 'utf8')) as Record<string, unknown>;
     await writeFile(join(agent, 'settings.json'), JSON.stringify({ ...settings, extensions: ['pi-intercom'] }), { mode: 0o600 });
     const duplicate = await inspect();

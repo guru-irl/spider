@@ -309,7 +309,7 @@ test('an upgrade preserves the sleeping runtime entry and undo restores the prio
   const journalPath = join(f.request.journalRoot, 'journal.json');
   const previous = await readFile(journalPath);
   const oldRuntimes = (await readJournal(f.request.journalRoot)).runtimes;
-  const packagedMod = join(f.root, 'packages/herdr/assets/mods/spider/main.js');
+  const packagedMod = join(f.root, 'packages/herdr/assets/mods/spider-panel/main.js');
   await writeFile(packagedMod, (await readFile(packagedMod, 'utf8')) + '\n// upgraded mod\n');
   const artifact = join(f.root, 'dist/herdr/remote-runtime.mjs');
   await writeFile(artifact, (await readFile(artifact, 'utf8')) + '\n// upgraded runtime\n');

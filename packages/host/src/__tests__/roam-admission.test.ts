@@ -804,34 +804,6 @@ it("a concurrent freeze wins over first-home readiness", async () => {
   expect(f.gate.inspect().home).toBeNull();
 }, 5000);
 
-
-it("refreshes the original intercom endpoint through the admission gate after first sync", async () => {
-  vi.stubEnv("PI_SUBAGENT_CHILD", "0");
-  const { registerRoamIntercom, createHostIntercomPorts } = await import("../roam/intercom");
-  const { INTERCOM_HOST_EVENT } = await import("@spider/intercom/protocol");
-  const initial = snapshot({ home: null, states: [{ ...active, epoch: 1 }] }), f = fixture(initial);
-  let currentHome: Home | null = null;
-  const { createReplica } = await import("@spider/db-core/testutil");
-  const { readLocal } = await import("@spider/db-core/roam/local-state");
-  const replica = createReplica("global", local);
-  const registration = registerRoamIntercom(f.pi as unknown as ExtensionAPI, { ...createHostIntercomPorts(f.gate, { db: replica.db,
-    pid: 12345, probe: () => ({ kind: "live", startIdentity: "fixture-start" }) }), machineId: async () => local,
-    home: () => currentHome });
-  try {
-  await f.emit("session_start");
-  const request: import("@spider/intercom/protocol").IntercomHostRequest = { sessionId, scopeId: null, activationEpoch: "original-process" };
-  f.pi.events.emit(INTERCOM_HOST_EVENT, request);
-  expect(request.endpoint).toMatchObject({ machineId: local, homeEpoch: null, activationEpoch: "original-process" });
-  currentHome = { ...home, epoch: 1 }; f.setSnapshot({ ...initial, home: currentHome });
-  const refreshed = await request.refreshInitialHome!();
-  expect(refreshed).toMatchObject({ machineId: local, homeEpoch: 1, activationEpoch: "original-process" });
-  expect(f.gate.inspect().home).toEqual(currentHome);
-  expect(readLocal(replica.db, "intercom-first-home", JSON.stringify([sessionId, "original-process", local]))).toEqual({
-    sessionId, activation: "original-process", machine: local, fromEpoch: null, toEpoch: 1, adoptedAt: expect.any(Number),
-  });
-  } finally { registration.dispose(); replica.close(); }
-}, 5000);
-
 it("rollback readmission opens only the held owner after e+2 membership advancement", async () => {
   const f = fixture(); await f.emit("session_start", { reason: "startup" });
   await f.gate.freeze("move-a", 3);

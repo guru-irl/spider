@@ -26,7 +26,7 @@ import { createExportPolicy } from "../roam/event-policy";
 import { exportBatch } from "../roam/export";
 import { assignStoreKey } from "../roam/ledger-seed";
 import { seedSession } from "../roam/seed";
-import { cancelMapping, discoverRepository, ensureNativeStoreLinks, ensurePrivateStoreLink, mapLegacyRepositoryCheckout, mapRepository, mapWorkspace, resolveRepositoryKey, resumePendingMappings } from "../roam/repo-map";
+import { cancelMapping, ensureNativeStoreLinks, ensurePrivateStoreLink, mapLegacyRepositoryCheckout, mapRepository, mapWorkspace, resumePendingMappings } from "../roam/repo-map";
 import { localEntries, readLocal, writeLocal } from "../roam/local-state";
 
 function savedLegacyPath(db: ReturnType<typeof createReplica>["db"], repoKey: string, workspaceId: string): string | null {
@@ -55,36 +55,6 @@ function gitFixture(root: string, name: string) {
   return { dir, git, rootCommit };
 }
 
-it("fallback roots cache until explicit refresh", async () => {
-  const global = createReplica("global", local); fixtures.push(global);
-  const repo = gitFixture(global.root, "roots");
-  const first = repo.rootCommit("first");
-  let walks = 0;
-  const readRoots = () => { walks++; return repo.git(["rev-list", "--max-parents=0", "--all"]).split(/\r?\n/); };
-  const keyBefore = resolveRepositoryKey(global.db, repo.dir, { readRoots });
-  expect(resolveRepositoryKey(global.db, repo.dir, { readRoots })).toBe(keyBefore);
-  const second = repo.rootCommit("second");
-  expect(resolveRepositoryKey(global.db, repo.dir, { readRoots })).toBe(keyBefore);
-  expect(walks).toBe(1);
-  await mapLegacyRepositoryCheckout(global.db, { repoKey: keyBefore, path: repo.dir });
-  const expected = `root:${createHash("sha256").update([first, second].sort().join("\n")).digest("hex")}`;
-  expect(global.db.prepare("SELECT root_fingerprint FROM roam_repo_maps WHERE repo_key = ?").get(keyBefore)).toEqual({ root_fingerprint: expected });
-  expect(resolveRepositoryKey(global.db, repo.dir, { readRoots })).toBe(keyBefore);
-}, 5000);
-
-it("fallback roots cache survives restart until explicit refresh", async () => {
-  const global = createReplica("global", local); fixtures.push(global);
-  const repo = gitFixture(global.root, "persistent-roots"); repo.rootCommit("first");
-  let walks = 0;
-  const readRoots = () => { walks++; return repo.git(["rev-list", "--max-parents=0", "--all"]).split(/\r?\n/); };
-  const keyBefore = resolveRepositoryKey(global.db, repo.dir, { readRoots });
-  repo.rootCommit("second");
-  vi.resetModules();
-  const restarted = await import("../roam/repo-map");
-  expect(restarted.resolveRepositoryKey(global.db, repo.dir, { readRoots })).toBe(keyBefore);
-  expect(walks).toBe(1);
-}, 5000);
-
 it("mapping uses existing schema 15 without adding tables", async () => {
   const global = createReplica("global", local); fixtures.push(global);
   const workspace = join(global.root, "schema-workspace"); mkdirSync(workspace);
@@ -94,55 +64,13 @@ it("mapping uses existing schema 15 without adding tables", async () => {
   expect(tables()).toEqual(before);
 }, 5000);
 
-it("origin change requires explicit map", async () => {
-  const global = createReplica("global", local); fixtures.push(global);
-  const repo = gitFixture(global.root, "origin"); repo.rootCommit("first");
-  repo.git(["config", "remote.origin.url", "https://example.invalid/team/one.git"]);
-  const keyBefore = resolveRepositoryKey(global.db, repo.dir);
-  repo.git(["config", "remote.origin.url", "https://example.invalid/team/two.git"]);
-  expect(() => resolveRepositoryKey(global.db, repo.dir)).toThrow(/explicit map/i);
-  await mapLegacyRepositoryCheckout(global.db, { repoKey: keyBefore, path: repo.dir });
-  expect(resolveRepositoryKey(global.db, repo.dir)).toBe(keyBefore);
-}, 5000);
-
-it("repository replacement requires explicit map", async () => {
-  const global = createReplica("global", local); fixtures.push(global);
-  const repo = gitFixture(global.root, "replacement"); repo.rootCommit("first");
-  const keyBefore = resolveRepositoryKey(global.db, repo.dir);
-  await mapLegacyRepositoryCheckout(global.db, { repoKey: keyBefore, path: repo.dir });
-  renameSync(join(repo.dir, ".git"), join(repo.dir, "old-git"));
-  repo.git(["init", "-q"]);
-  expect(() => resolveRepositoryKey(global.db, repo.dir)).toThrow(/explicit map/i);
-  await mapLegacyRepositoryCheckout(global.db, { repoKey: keyBefore, path: repo.dir });
-  expect(resolveRepositoryKey(global.db, repo.dir)).toBe(keyBefore);
-}, 5000);
-
-it("ambiguous discovery refuses transfer", () => {
-  const global = createReplica("global", local); fixtures.push(global);
-  const a = gitFixture(global.root, "one"), b = gitFixture(global.root, "two");
-  for (const repo of [a, b]) { repo.rootCommit("first"); repo.git(["config", "remote.origin.url", "https://example.invalid/team/repo.git"]); }
-  const key = resolveRepositoryKey(global.db, a.dir);
-  expect(() => discoverRepository(global.db, key, [global.root])).toThrow(/ambiguous/i);
-  expect(global.db.prepare("SELECT count(*) AS n FROM roam_repo_maps").get()).toEqual({ n: 0 });
-}, 5000);
-
-it("discovery ignores unborn repositories without an automatic key", () => {
-  const global = createReplica("global", local); fixtures.push(global);
-  const repo = gitFixture(global.root, "identified"); repo.rootCommit("first");
-  repo.git(["config", "remote.origin.url", "https://example.invalid/team/repo.git"]);
-  gitFixture(global.root, "unborn");
-  const key = resolveRepositoryKey(global.db, repo.dir);
-  expect(discoverRepository(global.db, key, [global.root])).toBe(repo.dir);
-}, 5000);
-
 it("linked worktrees retain distinct workspace IDs and share repo memory", async () => {
   const global = createReplica("global", local); fixtures.push(global);
   const repo = gitFixture(global.root, "main-tree");
   const commit = repo.rootCommit("first");
   const linked = join(global.root, "linked-tree");
   repo.git(["worktree", "add", "--quiet", "--detach", linked, commit]);
-  const key = resolveRepositoryKey(global.db, repo.dir);
-  expect(resolveRepositoryKey(global.db, linked)).toBe(key);
+  const key = "fixture-repo";
   await mapLegacyRepositoryCheckout(global.db, { repoKey: key, path: repo.dir });
   const first = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", second = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
   await mapWorkspace(global.db, { repoKey: key, workspaceId: first, path: repo.dir });

@@ -2007,7 +2007,7 @@ it.each([false, true])("recognizes the packaged entry and detects a second Spide
   writeFileSync(join(f.releaseRoot, "package.json"), JSON.stringify({ name: "@guru-irl/spider", type: "module", pi: { extensions: ["./scripts/package-extension.ts"] } }), { mode: 0o600 });
   if (!duplicate) unlinkSync(join(f.agentDir, "extensions", "spider.ts"));
   writeFileSync(join(f.agentDir, "settings.json"), JSON.stringify({ packages: [f.releaseRoot] }), { mode: 0o600 });
-  await withReadinessBroker(f, ["federation-v1"], async () => {
+  await withReadinessBroker(f, ["intercom-link-v1"], async () => {
     expect(await create!(f.options).verifyPeer()).toMatchObject({
       intercomUnique: !duplicate,
       intercomEvidence: { settings: duplicate ? "settings-spider-duplicate" : "settings-unique", otherExtensions: [] },
@@ -2015,14 +2015,28 @@ it.each([false, true])("recognizes the packaged entry and detects a second Spide
   });
 }, 5000);
 
+it("accepts remote readiness when the broker only advertises intercom-link-v1", async () => {
+  const f = fixture({ short: true }); readyIntercomDeclarations(f);
+  const result = await withReadinessBroker(f, ["intercom-link-v1"], () => create!(f.options).verifyPeer());
+  expect(result).toMatchObject({ intercomUnique: true, legacyDrained: true, intercomLink: true,
+    intercomEvidence: { settings: "settings-unique", legacy: "legacy-drained-private-agent", intercomLink: "intercom-link-v1", otherExtensions: [] } });
+}, 5000);
+
+it.each(["federation-v1", "intercom-link-poll-v1"])("rejects remote readiness when the broker only advertises %s", async feature => {
+  const f = fixture({ short: true }); readyIntercomDeclarations(f);
+  const result = await withReadinessBroker(f, [feature], () => create!(f.options).verifyPeer());
+  expect(result).toMatchObject({ intercomUnique: true, legacyDrained: false, intercomLink: false,
+    intercomEvidence: { legacy: "intercom-link-feature-missing", intercomLink: "intercom-link-feature-missing" } });
+}, 5000);
+
 describe("real remote readiness verification", () => {
   let result: Awaited<ReturnType<ReturnType<Factory>["verifyPeer"]>>;
   beforeAll(async () => {
     const f = fixture({ short: true }); readyIntercomDeclarations(f);
-    result = await withReadinessBroker(f, ["intercom-exchange-v1", "federation-v1"], () => create!(f.options).verifyPeer());
+    result = await withReadinessBroker(f, ["intercom-exchange-v1", "intercom-link-v1"], () => create!(f.options).verifyPeer());
   }, 5000);
   it.each([
-    ["settings-unique", "intercomUnique"], ["legacy broker drained", "legacyDrained"], ["federation-v1", "federation"],
+    ["settings-unique", "intercomUnique"], ["legacy broker drained", "legacyDrained"], ["intercom-link-v1", "intercomLink"],
   ] as const)("proves %s through real remote verification", (_label, key) => {
     expect(result[key]).toBe(true);
   }, 5000);
@@ -2033,7 +2047,7 @@ it.each([
   ["pending legacy ask", "legacyDrained", "legacy", "legacy-pending-asks"],
   ["unsafe agent directory", "legacyDrained", "legacy", "intercom-agent-unsafe"],
   ["unsafe broker socket", "legacyDrained", "legacy", "intercom-socket-unsafe"],
-  ["missing federation flag", "federation", "federation", "federation-feature-missing"],
+  ["missing link flag", "intercomLink", "intercomLink", "intercom-link-feature-missing"],
 ] as const)("keeps %s unready with its named reason", async (scenario, key, evidence, reason) => {
   const f = fixture({ short: true }); readyIntercomDeclarations(f);
   if (scenario === "legacy declaration") writeFileSync(join(f.agentDir, "settings.json"), '{"packages":["npm:pi-intercom"]}', { mode: 0o600 });
@@ -2042,7 +2056,7 @@ it.each([
     mkdirSync(join(f.agentDir, "intercom", "pending-asks"), { mode: 0o700 });
     writeFileSync(join(f.agentDir, "intercom", "pending-asks", "ask.json"), "{}", { mode: 0o600 });
   }
-  await withReadinessBroker(f, scenario === "missing federation flag" ? ["intercom-exchange-v1"] : ["intercom-exchange-v1", "federation-v1"], async () => {
+  await withReadinessBroker(f, scenario === "missing link flag" ? ["intercom-exchange-v1"] : ["intercom-exchange-v1", "intercom-link-v1"], async () => {
     if (scenario === "unsafe agent directory") chmodSync(f.agentDir, 0o777);
     if (scenario === "unsafe broker socket") chmodSync(join(f.agentDir, "intercom", "broker.sock"), 0o666);
     const result = await create!(f.options).verifyPeer();
@@ -2071,7 +2085,7 @@ it("starts the real Spider broker on a fresh box and then proves broker health",
     expect(reply.doctor.diagnostics.filter((row: { severity: string; reason: string }) => row.severity === "block" && /^intercom-/.test(row.reason))).toEqual([]);
     pid = Number(readFileSync(join(f.agentDir, "intercom", "broker.pid"), "utf8"));
     expect(Number.isSafeInteger(pid) && pid! > 1).toBe(true);
-    expect(await create!(f.options).verifyPeer()).toMatchObject({ intercomUnique: true, legacyDrained: true, federation: true });
+    expect(await create!(f.options).verifyPeer()).toMatchObject({ intercomUnique: true, legacyDrained: true, intercomLink: true });
     out.length = 0;
     expect(await roamMain(["--global-root", f.globalRoot, "roam", "intercom", "start-broker"], { out: text => out.push(text), err: text => err.push(text) })).toBe(0);
     expect(JSON.parse(out.join(""))).toMatchObject({ ok: true, machineId: f.peer.machineId, doctor: { diagnostics: expect.any(Array) } });
@@ -2089,15 +2103,15 @@ it("proves all three intercom checks against the real compiled Spider broker", a
       child.once("exit", code => { clearTimeout(timer); reject(new Error(`real fixture broker exited ${code}`)); });
       child.stdout!.on("data", chunk => { if (String(chunk).includes("Intercom broker started")) { clearTimeout(timer); resolve(); } });
     });
-    expect(await create!(f.options).verifyPeer()).toMatchObject({ intercomUnique: true, legacyDrained: true, federation: true,
-      intercomEvidence: { settings: "settings-unique", legacy: "legacy-drained-private-agent", federation: "federation-v1", otherExtensions: [] } });
+    expect(await create!(f.options).verifyPeer()).toMatchObject({ intercomUnique: true, legacyDrained: true, intercomLink: true,
+      intercomEvidence: { settings: "settings-unique", legacy: "legacy-drained-private-agent", intercomLink: "intercom-link-v1", otherExtensions: [] } });
   } finally { await stopTestBroker(child); }
 }, 5000);
 
 it("rejects two enabled Spider extension declarations", async () => {
   const f = fixture({ short: true }); readyIntercomDeclarations(f);
   writeFileSync(join(f.agentDir, "settings.json"), JSON.stringify({ packages: [f.releaseRoot] }), { mode: 0o600 });
-  await withReadinessBroker(f, ["federation-v1"], async () => {
+  await withReadinessBroker(f, ["intercom-link-v1"], async () => {
     expect(await create!(f.options).verifyPeer()).toMatchObject({ intercomUnique: false, intercomEvidence: { settings: "settings-spider-duplicate" } });
   });
 }, 5000);
@@ -2108,7 +2122,7 @@ it("detects a legacy package by its installed manifest even under a different di
   writeFileSync(join(legacy, "package.json"), JSON.stringify({ name: "pi-intercom", pi: { extensions: ["./index.js"] } }), { mode: 0o600 });
   writeFileSync(join(legacy, "index.js"), "export default () => {};", { mode: 0o600 });
   writeFileSync(join(f.agentDir, "settings.json"), JSON.stringify({ packages: ["./other-name"] }), { mode: 0o600 });
-  await withReadinessBroker(f, ["federation-v1"], async () => {
+  await withReadinessBroker(f, ["intercom-link-v1"], async () => {
     expect(await create!(f.options).verifyPeer()).toMatchObject({ intercomUnique: false, intercomEvidence: { settings: "legacy-extension-declared" } });
   });
 }, 5000);
@@ -2116,7 +2130,7 @@ it("detects a legacy package by its installed manifest even under a different di
 it("blocks a declared scoped pi-intercom package even when it is not installed", async () => {
   const f = fixture({ short: true }); readyIntercomDeclarations(f);
   writeFileSync(join(f.agentDir, "settings.json"), JSON.stringify({ packages: ["npm:@someone/pi-intercom@1.2.3"] }), { mode: 0o600 });
-  await withReadinessBroker(f, ["federation-v1"], async () => {
+  await withReadinessBroker(f, ["intercom-link-v1"], async () => {
     expect(await create!(f.options).verifyPeer()).toMatchObject({ intercomUnique: false, intercomEvidence: { settings: "legacy-extension-declared" } });
   });
 }, 5000);
@@ -2127,17 +2141,17 @@ it("allows an unrelated extension but lists it as unclassified", async () => {
   writeFileSync(join(other, "package.json"), JSON.stringify({ name: "ordinary-extension", pi: { extensions: ["./index.js"] } }), { mode: 0o600 });
   writeFileSync(join(other, "index.js"), "export default () => {};", { mode: 0o600 });
   writeFileSync(join(f.agentDir, "settings.json"), JSON.stringify({ packages: ["./ordinary-extension"] }), { mode: 0o600 });
-  await withReadinessBroker(f, ["federation-v1"], async () => {
+  await withReadinessBroker(f, ["intercom-link-v1"], async () => {
     expect(await create!(f.options).verifyPeer()).toMatchObject({ intercomUnique: true,
       intercomEvidence: { settings: "settings-unique", otherExtensions: ["ordinary-extension"] } });
   });
 }, 5000);
 
-it("does not trust federation claims from a non-Spider health response", async () => {
+it("does not trust link claims from a non-Spider health response", async () => {
   const f = fixture({ short: true }); readyIntercomDeclarations(f);
-  await withReadinessBroker(f, ["federation-v1"], async () => {
-    expect(await create!(f.options).verifyPeer()).toMatchObject({ legacyDrained: false, federation: false,
-      intercomEvidence: { legacy: "intercom-broker-not-spider", federation: "intercom-broker-not-spider" } });
+  await withReadinessBroker(f, ["intercom-link-v1"], async () => {
+    expect(await create!(f.options).verifyPeer()).toMatchObject({ legacyDrained: false, intercomLink: false,
+      intercomEvidence: { legacy: "intercom-broker-not-spider", intercomLink: "intercom-broker-not-spider" } });
   }, "legacy");
 }, 5000);
 
@@ -2147,7 +2161,7 @@ it("verifies offline pi auth, native modules, extension load and exact-session l
   writeFileSync(join(f.agentDir, "auth.json"), JSON.stringify({ "github-copilot": { type: "oauth", access: "fixture-secret", refresh: "fixture-refresh", expires: Date.now() + 60_000 } }), { mode: 0o600 });
   const verified = await adapter.verifyPeer();
   expect(verified).toMatchObject({ piSignedIn: true, nativeSqlite: true, extensionLoaded: true, exactSession: true, privateModes: true, bundledIntercom: true,
-    intercomUnique: false, legacyDrained: false, federation: false });
+    intercomUnique: false, legacyDrained: false, intercomLink: false });
   const calls = readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line) as string[]);
   expect(calls.some(args => args[0] === "auth" && args.includes("--no-refresh") && args.includes("github-copilot"))).toBe(true);
   expect(calls.some(args => args.includes("--session") && args.includes("--offline"))).toBe(true);

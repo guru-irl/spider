@@ -477,7 +477,7 @@ it("queue never reviews or stages in a child", async () => {
 const setupWorker = () => {
   const skills = fixture(); ctx.db.prepare("INSERT INTO sessions(id,reason,started_at) VALUES ('s1','test',1)").run();
   return { skills, worker: new OrganismWorker({ db: ctx.repoDb, worktreeDb: ctx.db, globalDb: ctx.repoDb, project: {} as any, getEmbedder: async () => null,
-    makeModel: () => ({ complete: async () => '{"memory":[],"skills":[]}' }), org: { ...ORGANISM_DEFAULTS, passes: { runMemory: false, completedWorkMemory: false, learning: false, consolidation: false, reflection: false, insights: false } }, curator: CURATOR_DEFAULTS,
+    makeModel: () => ({ complete: async () => '{"memory":[],"skills":[]}' }), org: { ...ORGANISM_DEFAULTS, passes: { runMemory: false, completedWorkMemory: false, learning: false, consolidation: false, reflection: false } }, curator: CURATOR_DEFAULTS,
     skillReview: { reviewer: async () => '{"verdict":"new","reason":"reusable"}' } }) };
 };
 it("session start reviews queued skills fire-and-forget without a learner call", async () => {

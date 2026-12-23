@@ -9,8 +9,7 @@ import type { ChildHandle } from './runner';
 import type { ChildSpawnSpec, SupervisorLaunch } from './pi-args';
 import type { ExitInfo } from './child-registry';
 import { attachRpcReader, type SteerAck } from './rpc-child';
-import { isProcessAlive } from './kill-process';
-import { checkProcessIdentity } from './process-identity';
+import { probeProcessIdentity, probeProcessIdentityAsync } from './process-identity';
 import { HERDR_NOTICES } from '@spider/herdr/notices';
 
 // In-process signal, not child or supervisor wire input. Symbol.for survives /reload.
@@ -47,7 +46,7 @@ function readSupervisorStarting(directory: string): SupervisorStarting | undefin
   return undefined;
 }
 export function supervisorIsAlive(state: Pick<SupervisorState, 'supervisorPid' | 'supervisorStartTime'>): boolean {
-  return isProcessAlive(state.supervisorPid) && (!state.supervisorStartTime || checkProcessIdentity(state.supervisorPid, state.supervisorStartTime).matches);
+  return probeProcessIdentity(state.supervisorPid, state.supervisorStartTime) === 'same';
 }
 export function supervisorEntry(): string {
   const here = dirname(fileURLToPath(import.meta.url));
@@ -68,6 +67,7 @@ function receipt(directory: string): ExitInfo | undefined {
 export function connectDurableChild(directory: string, initialSink?: (event: Record<string, any>) => void): ChildHandle {
   let socket: Socket | undefined, sink = initialSink, detached = false, done = false, available = false, released = false;
   let unavailableReason = 'Supervisor is reconnecting.';
+  let identityUnknownSince: number | undefined, attempt = 0;
   let readyResolve!: () => void;
   let ready = new Promise<void>(r => { readyResolve = r; });
   let finish!: (exit: ExitInfo) => void;
@@ -82,10 +82,11 @@ export function connectDurableChild(directory: string, initialSink?: (event: Rec
   const settle = (value: ExitInfo) => {
     if (done) return; done = true; readyResolve(); clearTimeout(retry);
     for (const p of pending.values()) { clearTimeout(p.timer); p.resolve({ accepted: false, error: 'Run has finished.', delivery: 'refused' }); }
-    pending.clear(); socket?.destroy(); finish(value);
+    pending.clear(); socket?.destroy(); finish(receipt(directory) ?? value);
   };
   let retry: ReturnType<typeof setTimeout>;
-  const connect = () => {
+  const connect = async () => {
+    const currentAttempt = ++attempt;
     if (done) return;
     const saved = receipt(directory); if (saved) return settle(saved);
     if (released) { retry = setTimeout(connect, 30); retry.unref(); return; }
@@ -100,18 +101,30 @@ export function connectDurableChild(directory: string, initialSink?: (event: Rec
       }
       retry = setTimeout(connect, 30); if (detached) retry.unref(); return;
     }
-    if (!supervisorIsAlive(state)) return settle({ exitCode: 1, result: 'Subagent supervisor exited without a saved outcome.' });
+    const identity = await probeProcessIdentityAsync(state.supervisorPid, state.supervisorStartTime);
+    if (done || released || currentAttempt !== attempt) return;
+    if (identity === 'gone') return settle({ exitCode: 1, result: 'Subagent supervisor exited without a saved outcome.' });
+    if (identity === 'unknown') {
+      identityUnknownSince ??= Date.now();
+      // Match the existing 15-second supervisor request timeout, but do not call an unreadable PID dead.
+      if (Date.now() - identityUnknownSince >= 15000) return settle({ exitCode: 1, result: 'Subagent supervisor identity unavailable; its outcome could not be verified.' });
+    } else identityUnknownSince = undefined;
     const connection = createConnection(typeof state.socket === 'string' ? { path: state.socket } : state.socket); socket = connection;
     if (detached) connection.unref();
     let connected = false;
+    // An unreadable identity can still be authenticated by the private socket.
+    if (identity === 'unknown') {
+      retry = setTimeout(() => { if (!connected && socket === connection) { socket = undefined; connection.destroy(); connect(); } }, 15000 - (Date.now() - identityUnknownSince!));
+      if (detached) retry.unref();
+    }
     connection.on('connect', () => {
       connection.write(JSON.stringify({ token: state.token, op: 'attach', ownerPid: process.pid }) + '\n');
     });
     attachRpcReader(connection, message => {
       if (message.type === 'attached') {
-        connected = true; setAvailable(true); readyResolve();
+        connected = true; clearTimeout(retry); identityUnknownSince = undefined; setAvailable(true); readyResolve();
       }
-      else if (message.type === 'unavailable') { unavailableReason = message.reason; setAvailable(false); readyResolve(); connection.destroy(); }
+      else if (message.type === 'unavailable') { identityUnknownSince = undefined; unavailableReason = message.reason; setAvailable(false); readyResolve(); connection.destroy(); }
       else if (message.type === 'event') { try { sink?.(message.event); } catch { /* event observers do not own transport */ } }
       else if (message.type === 'exit') settle(message.exit);
       else if (message.type === 'reply' && typeof message.id === 'string') {
@@ -122,7 +135,7 @@ export function connectDurableChild(directory: string, initialSink?: (event: Rec
     connection.on('error', () => { /* close handles reconnection */ });
     connection.on('close', () => {
       if (done || released || socket !== connection) return;
-      setAvailable(false);
+      clearTimeout(retry); setAvailable(false);
       // A sent steer must never be resent after a lost reply. Its delivery is unknown.
       for (const p of pending.values()) { clearTimeout(p.timer); p.resolve({ accepted: false, delivered: false, delivery: 'no reply yet, delivery unknown', error: 'Supervisor connection closed before its reply.' }); }
       pending.clear();
@@ -165,7 +178,7 @@ export function connectDurableChild(directory: string, initialSink?: (event: Rec
     },
     unbindEvents() { sink = undefined; },
     release() {
-      released = true; available = false; sink = undefined;
+      released = true; available = false; sink = undefined; identityUnknownSince = undefined; attempt++;
       unavailableReason = 'The parent released this subagent.';
       clearTimeout(retry); socket?.destroy(); readyResolve();
       for (const p of pending.values()) {

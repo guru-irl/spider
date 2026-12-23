@@ -1,5 +1,6 @@
 import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 import {
+  openDb,
   installLedgerSchema,
   installLedgerPublicationSchema,
   installLedgerReviewSchema,
@@ -42,11 +43,11 @@ function fixture(label = "Build log", goal = "Ship cache") {
   installLedgerReviewSchema(db);
   installLedgerSnapshotSchema(db);
   installLedgerPublicationSchema(db);
-  const owner = { project: tree.storeKey, sessionId: "parent", home: "native" } as const;
+  const owner = { project: tree.storeKey, sessionId: "parent" } as const;
   db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES ('parent',1,?)").run(machine);
   const grant: LedgerGrant = { db, owner, reader: { kind: "parent", owner, indexRevision: 1 }, assertCanWrite: () => assertOwner(db, owner) };
   const flow = createReportFlow(grant, {
-    historyDbPath: db.raw.name, signal: lifetime.signal, maxTurns: 1, timeoutMs: 30_000,
+    historyDbPath: db.raw.name, noticeAuthor: () => "Quill", signal: lifetime.signal, maxTurns: 1, timeoutMs: 30_000,
     skills: { "status-report": "Report", "show-me-your-work": "Evidence", unslop: "Edit", bro: "Plain" },
     resolveModel: () => undefined, track: job => jobs.push(job),
   });
@@ -86,6 +87,18 @@ it("shows one dated publication, its overview, work, next action and linked evid
   expect(body).not.toMatch(/"kind"|sourceRevision|referenceIds/);
 });
 
+it("points refresh to the version that already covers the latest changes", async () => {
+  const { call, publish, jobs, grant: { db } } = fixture();
+  await publish("Review complete");
+  const writer = openDb(db.raw.name);
+  onTestFinished(() => writer.close());
+  db.pragma("busy_timeout = 0");
+  const reply = writer.transaction(() => call("refresh"), "immediate")();
+  expect(reply.text).toContain("Report v1 is current. Use status view");
+  expect(plain(card("refresh", reply))).toContain("Report v1 is current.");
+  expect(jobs).toHaveLength(1);
+});
+
 it("distinguishes requests, replays, empty pages, incomplete coverage and errors", () => {
   const { call, grant } = fixture();
   expect(plain(card("refresh", call("refresh")))).toContain("Report requested.");
@@ -94,7 +107,7 @@ it("distinguishes requests, replays, empty pages, incomplete coverage and errors
   grant.reader.incomplete = true;
   expect(plain(card("history", call("history")))).toContain("Incomplete results.");
   const failed = plain(card("view", call("view", { version: 0 })));
-  expect(failed).toContain("Cannot access status");
+  expect(failed).toContain("Invalid status request");
   expect(failed).not.toMatch(/no matching|requested/i);
 });
 
@@ -183,12 +196,15 @@ it("draws published facts, including a pause and an absent next action, only in 
   const pause = commitChange(db, owner, { op: "pause", operationId: "hold", id: hold.id, expectedRevision: 1,
     reason: "Not ready", resumeWhen: "After\nrelease" });
   const old = add("Retire beta");
-  const end = commitChange(db, owner, { op: "abandon", operationId: "stop", id: old.id, expectedRevision: 1, reason: "Obsolete" });
+  const started = commitChange(db, owner, { op: "record", operationId: "start", id: old.id, expectedRevision: 1, checkpoint: "Ready" });
+  const end = commitChange(db, owner, { op: "deliver", operationId: "finish", id: old.id, expectedRevision: started.revision,
+    outcome: "Retired", verification: { kind: "check", label: "Verified", destination: "receipt" } });
   call("set", { ownerRevision: end.ownerRevision, parts: [
     { kind: "overview", text: "Plain overview", unresolvedReviewCount: 0 },
     { kind: "section", id: sectionId, sourceRevision: 1, text: "Plain detail", referenceIds },
     { kind: "section", id: pause.id, sourceRevision: pause.revision, text: "On hold", referenceIds: [] },
-    { kind: "section", id: end.id, sourceRevision: end.revision, text: "Stopped", referenceIds: [] },
+    { kind: "section", id: end.id, sourceRevision: end.revision, text: "Stopped",
+      referenceIds: db.prepare("SELECT id FROM ledger_references WHERE work_id=?").pluck().all(end.id) },
   ] });
   expect(await jobs.at(-1)).toMatchObject({ status: "published" });
   commitChange(db, owner, { op: "update", operationId: "edit", id: sectionId, expectedRevision: 1,
@@ -197,13 +213,13 @@ it("draws published facts, including a pause and an absent next action, only in 
   const wide = plain(card("view", report));
   const lines = wide.split("\n").filter(line => line.trim());
   expect(lines[0]).toContain("newer facts: yes");
-  expect(lines.slice(1, 8).map(line => line.trim().replace(/ +/gu, " "))).toEqual([
-    "Plain overview", "Workstream State Next action", "Ship cache Next Review logs",
-    "界面 checks Paused After release", "Retire beta Abandoned None recorded", "next · Ship cache", "Plain detail",
+  expect(lines.slice(1, 9).map(line => line.trim().replace(/ +/gu, " "))).toEqual([
+    "1 paused", "Plain overview", "Workstream State Next action", "Ship cache Next Review logs",
+    "界面 checks Paused After release", "Retire beta Delivered None recorded", "next · Ship cache", "Plain detail",
   ]);
-  const [header, first, second, third] = lines.slice(2);
+  const [header, first, second, third] = lines.slice(3);
   const column = (line: string, value: string) => visibleWidth(line.slice(0, line.indexOf(value)));
-  for (const [row, state, action] of [[first, "Next", "Review logs"], [second, "Paused", "After release"], [third, "Abandoned", "None recorded"]]) {
+  for (const [row, state, action] of [[first, "Next", "Review logs"], [second, "Paused", "After release"], [third, "Delivered", "None recorded"]]) {
     expect(column(row, state)).toBe(column(header, "State"));
     expect(column(row, action)).toBe(column(header, "Next action"));
   }

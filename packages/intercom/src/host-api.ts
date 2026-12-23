@@ -1,7 +1,7 @@
 import type { LinkOutcome, LinkRefusal, LinkRoster, LinkRosterOutcome } from "./roam-link.js";
 import type { LinkAskOutcome } from "./broker/roam-link-client.js";
 import type { IntercomTarget, LocalSessionInfo } from "./types.js";
-import type { V0Text, V0ToolOptions } from "./roam-v0.js";
+import type { V0Text } from "./roam-v0.js";
 import type { MessageReceipt, SessionAddress, SessionEndpoint } from "./protocol.js";
 
 export const INTERCOM_HOST_EVENT = "spider:intercom-host";
@@ -49,8 +49,6 @@ export interface LinkToolOptions {
   listLinkSessions?(signal?: AbortSignal): Promise<LinkRoster>;
   machineLabels?(): ReadonlyMap<string, string>;
 }
-
-export type RoamIntercomToolOptions = V0ToolOptions | LinkToolOptions;
 
 export function qualifiedLinkSessionId(machine: string, sessionId: string): string {
   return `${encodeURIComponent(machine)}/${encodeURIComponent(sessionId)}`;

@@ -41,7 +41,6 @@ export const DEFAULTS: Readonly<Record<string, unknown>> = {
   "ui.spiderGlyphs": false,
   "copyButtons.enabled": true,
   "reload.auto": true,
-  "tools.structured": false,
   ...USAGE_DEFAULTS,
   ...COMPACTION_DEFAULTS,
   ...ROUTING_SAFETY_DEFAULTS,
@@ -329,7 +328,6 @@ export function configValues(cwd: ConfigProject, localRoot?: string, globalRoot:
   const usage = readUsageConfig(g, p).value;
   for (const [key, value] of Object.entries({
     "usage.calibration": usage.calibration, "usage.footer": usage.footer, "usage.counter.poll": usage.counterPoll,
-    "usage.alerts.sessionCredits": usage.alertsSessionCredits, "usage.alerts.runCredits": usage.alertsRunCredits,
     "usage.monthlyBudget": usage.monthlyBudget,
   })) {
     all[key] = value;

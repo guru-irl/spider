@@ -174,7 +174,7 @@ function fixture() {
   const parent = stageProject(cwd);
   const { project, db, repoDb } = parent;
   db.prepare("INSERT INTO sessions(id,started_at,origin_machine) VALUES (?,1,?)").run("other", machineId);
-  const owner: Owner = { project: project.projectKey, sessionId, home: "native" };
+  const owner: Owner = { project: project.projectKey, sessionId };
   const other: Owner = { ...owner, sessionId: "other" };
   const opened: Db[] = [];
   vi.spyOn(history, "openSessionHistoryDb").mockImplementation((dir, id) => {
@@ -188,8 +188,8 @@ function fixture() {
   spiderExtension(pi, { ...hostUnitPorts, ledger: {
     open(dir, id) {
       if (dir !== cwd || id !== sessionId) throw Error("Unexpected context");
-      const pair = { db: borrow(db), globalDb: borrow(globalDb), project };
-      opened.push(pair.db, pair.globalDb);
+      const pair = { db: borrow(db), project };
+      opened.push(pair.db);
       return pair;
     },
     schedule() {},
@@ -273,7 +273,7 @@ it("feeds only the five newest parent-delivered summaries to the real learner", 
   }
   expect(f.worker.getLastDrain()?.inputs.completedWork).toBe(5);
   await f.stop();
-  expect(f.opened.map(db => db.raw.open)).toEqual([false, false]);
+  expect(f.opened.map(db => db.raw.open)).toEqual([false]);
   expect(f.read(f.project, "parent", 5)).toEqual([]);
   await f.drain();
   expect(f.worker.getLastDrain()?.inputs.completedWork).toBe(0);
@@ -286,8 +286,8 @@ it("drops revoked and retired authority while preserving independent memory and 
   expect(await f.list()).toMatchObject({ details: { rows: [expect.objectContaining({ text: "Private delivery" })] } });
   await f.drain();
   expect(f.worker.getLastDrain()?.inputs.completedWork).toBe(1);
-  f.globalDb.prepare("UPDATE roam_meta SET importing=1 WHERE id=1").run();
-  expect(await f.list()).toMatchObject({ isError: true, details: { rows: [] } });
+  f.gate.kind = "blocked";
+  await expect(f.list()).rejects.toThrow(/Session ownership is not available/);
   f.prompts.length = 0;
   await f.drain([{ role: "user", content: "Keep fixture identifiers stable in regression tests." }]);
   expect(f.worker.getLastDrain()?.inputs.completedWork).toBe(0);
@@ -366,7 +366,7 @@ it("limits direct reads and discards a snapshot when authority changes during th
       vi.spyOn(statement, "all").mockImplementation((...args) => {
         const rows = all(...args);
         returned = rows.length;
-        f.globalDb.prepare("UPDATE roam_meta SET importing=1 WHERE id=1").run();
+        f.gate.kind = "blocked";
         return rows;
       });
     }

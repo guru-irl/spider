@@ -12,7 +12,7 @@ import {
 import { commitChange } from "../store";
 import type { Add, Owner } from "../types";
 
-const owner: Owner = { project: "worktree:example:main", sessionId: "parent", home: "native" };
+const owner: Owner = { project: "worktree:example:main", sessionId: "parent" };
 const add: Add = { op: "add", operationId: "private-operation", goal: "Ship", doneWhen: "Verified", next: "Test" };
 const cause = { eventId: "request", ready: false };
 const overview = { kind: "overview", text: "Testing", unresolvedReviewCount: 2 } as const;
@@ -108,19 +108,25 @@ it("denies unverified owners, runs and requests, including after cancellation or
   expect(db.prepare("SELECT group_id FROM ledger_pending WHERE session_id='parent'").get()).toEqual({ group_id: request });
 });
 
-it("expires a frozen home and does not follow a mutated host identity to a new epoch", () => {
-  const { db, ports, request, snapshot } = seeded();
+it("does not write when an old report tries to cancel after its run is retired", () => {
+  const { db, live, snapshot } = seeded();
+  const before = db.prepare("SELECT total_changes()").pluck().get();
+  live.run = "replacement";
+  cancelSnapshot(snapshot);
+  expect(db.prepare("SELECT total_changes()").pluck().get()).toBe(before);
+  expect(db.prepare("SELECT lease_id FROM ledger_pending WHERE session_id='parent'").pluck().get()).toBe(snapshot.leaseId);
+});
+
+it("keeps a lease across unrelated home changes but expires a retired run", () => {
+  const { db, live, snapshot } = seeded();
   db.exec(`UPDATE roam_meta SET capture_enabled=1;
     INSERT INTO roam_sessions(session_id, epoch, state) VALUES ('parent', 2, 'active')`);
-  expired(snapshot);
-  const home = { machineId: "local", generation: 2 };
-  const moved = leaseSnapshot(db, { ...owner, home }, request, "run", ports);
-  expect(readSnapshotPage(moved).isError).toBeFalsy();
+  expect(readSnapshotPage(snapshot).isError).toBeFalsy();
+  expect(db.prepare("SELECT home FROM ledger_snapshot_leases WHERE lease_id=?").pluck().get(snapshot.leaseId)).toBe("null");
   db.exec("UPDATE roam_sessions SET state='frozen'");
-  expired(moved);
-  home.generation++;
-  db.exec("UPDATE roam_sessions SET state='active', epoch=3");
-  expired(moved);
+  expect(readSnapshotPage(snapshot).isError).toBeFalsy();
+  live.run = "replacement";
+  expired(snapshot);
 });
 
 it.each(["count", "publication", "change", "revision", "lease"])("rejects a stale %s on both paths", change => {

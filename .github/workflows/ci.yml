@@ -18,9 +18,10 @@ on:
         default: 'true'
   push:
     branches: [main]
+  pull_request:
+    branches: [main]
 
 concurrency:
-  # Main's full-suite audit must run for each push, even during map recording.
   group: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && 'ci-CI-refs/heads/main' || format('ci-{0}', github.run_id) }}
   cancel-in-progress: false
   queue: max
@@ -43,21 +44,22 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
-      - name: Require full CI jobs to pass
+      - name: Require CI jobs to pass
         env:
           NEEDS_JSON: ${{ toJSON(needs) }}
         run: |
-          jq -e 'length == 5 and all(.[]; .result == "success")' <<< "$NEEDS_JSON"
+          jq -e 'all(.compile, .test, .["herdr-acceptance"], .chrome, .stories; .result == "success")' <<< "$NEEDS_JSON"
 
   compile:
     name: compile
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           fetch-depth: 0
-      - uses: actions/setup-node@v4
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: '26.4.0'
           cache: npm
@@ -83,10 +85,6 @@ jobs:
       - name: Install
         run: npm ci
 
-      - name: Check named test inputs
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        run: node scripts/selection/sweep.mjs
-
       - name: Check generated roaming SQL
         run: npm run check:roam-sql
 
@@ -99,11 +97,8 @@ jobs:
       - name: Verify bundle shape
         run: node scripts/assert-bundle.mjs
 
-      - name: Test bundle cache and recording
-        run: |
-          node --test scripts/selection/test-bundle-cache.test.mjs
-          node --test scripts/selection/test-bundles.test.mjs
-          node --test scripts/selection/generated-fixture-source.test.mjs
+      - name: Test bundle cache
+        run: node --test scripts/test-bundle-cache.test.mjs
 
       - name: Test release scripts
         run: node --test scripts/release/release.test.mjs
@@ -125,7 +120,7 @@ jobs:
 
       - name: Save release package
         if: inputs.release_tag != ''
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: release-package
           path: .spider/scratch/packaging/*.tgz
@@ -144,8 +139,10 @@ jobs:
     env:
       ROAM_V14_REQUIRED: '1'
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: '26.4.0'
           cache: npm
@@ -153,7 +150,6 @@ jobs:
       - name: Prepare isolated scratch
         run: |
           mkdir -p "$PWD/.spider/scratch/tmp" "$PWD/.spider/scratch/test-results"
-          printf '%s\n' '${{ strategy.job-total }}' > .spider/scratch/test-results/shard-${{ matrix.shard }}.count
 
       - name: Install SQLite CLI
         run: command -v sqlite3 || { sudo apt-get update && sudo apt-get install -y sqlite3; }
@@ -204,26 +200,27 @@ jobs:
         env:
           SPIDER_TEST_BUNDLE_LOG: ${{ runner.temp }}/test-bundle-builds.jsonl
         run: |
-          echo '::notice::Real hc tests require SPIDER_HERDR_E2E=1 and hc; app tests require the separately approved app opt-in. Both are disabled in CI.'
+          export PATH="$PWD/node_modules/.bin:$PATH"
+          echo '::notice::Real hc, app, and SSH tests are disabled in CI.'
+          # Roaming tests run in a separate serial phase: deploy checks pin
+          # ancestor directory times, which concurrent tests can change.
           env -u PI_SUBAGENT_CHILD -u PI_SUBAGENT_RUN_ID -u PI_SPIDER_DB_PATH -u PI_SPIDER_SESSION_ID -u SPIDER_HERDR_E2E -u SPIDER_HERDR_APP_TESTS -u SPIDER_HERDR_APP_E2E -u XDG_RUNTIME_DIR TMPDIR="$PWD/.spider/scratch/tmp" \
-            node scripts/selection/run-root-shard.mjs "${{ matrix.shard }}/5" .spider/scratch/test-results/shard-${{ matrix.shard }}.json 4
+            node node_modules/vitest/vitest.mjs run --shard=${{ matrix.shard }}/5 --maxWorkers=4 --exclude 'packages/roam/src/**' --reporter=default --reporter=json --outputFile.json=.spider/scratch/test-results/ordinary.json
+          env -u PI_SUBAGENT_CHILD -u PI_SUBAGENT_RUN_ID -u PI_SPIDER_DB_PATH -u PI_SPIDER_SESSION_ID -u SPIDER_HERDR_E2E -u SPIDER_HERDR_APP_TESTS -u SPIDER_HERDR_APP_E2E -u XDG_RUNTIME_DIR TMPDIR="$PWD/.spider/scratch/tmp" \
+            node node_modules/vitest/vitest.mjs run packages/roam/src/ --shard=${{ matrix.shard }}/5 --maxWorkers=1 --reporter=default --reporter=json --outputFile.json=.spider/scratch/test-results/serial.json
 
       - name: Shard timing report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: test-results-${{ matrix.shard }}
-          path: |
-            .spider/scratch/test-results/shard-${{ matrix.shard }}.json
-            .spider/scratch/test-results/shard-${{ matrix.shard }}.count
-            .spider/scratch/test-results/ordinary-shard-${{ matrix.shard }}.json
-            .spider/scratch/test-results/serial-shard-${{ matrix.shard }}.json
+          path: .spider/scratch/test-results/*.json
           include-hidden-files: true
           if-no-files-found: warn
 
       - name: Test bundle build counts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: test-build-counts-${{ matrix.shard }}
           path: ${{ runner.temp }}/test-bundle-builds.jsonl
@@ -239,8 +236,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: '26.4.0'
           cache: npm
@@ -266,7 +265,7 @@ jobs:
         run: sha=$(bash scripts/ci/install-herdr-core.sh --archive-sha256) && echo "sha256=$sha" >> "$GITHUB_OUTPUT"
 
       - name: Cache pinned core archive
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: .spider/scratch/herdr-ci/core.tar.gz
           key: herdr-core-linux-x64-${{ steps.herdr-core.outputs.sha256 }}
@@ -277,6 +276,7 @@ jobs:
       - name: Herdr harness tests (pinned core, no app or SSH)
         timeout-minutes: 8
         run: |
+          export PATH="$PWD/node_modules/.bin:$PATH"
           mkdir -p "$PWD/.spider/scratch/e2"
           set -o pipefail
           env -u PI_SUBAGENT_CHILD -u PI_SUBAGENT_RUN_ID -u PI_SPIDER_DB_PATH -u PI_SPIDER_SESSION_ID -u SPIDER_HERDR_E2E -u SPIDER_HERDR_APP_TESTS -u SPIDER_HERDR_APP_E2E -u SPIDER_HERDR_E2E_RUN_ROOT -u SPIDER_HERDR_E2E_OPTIONS -u SPIDER_HERDR_REAL_MACHINE -u SPIDER_HERDR_TEST_DISPLAY_UUID -u XDG_RUNTIME_DIR TMPDIR="$PWD/.spider/scratch/tmp" SPIDER_HERDR_HARNESS_CI=1 SPIDER_HERDR_E2E_HC="$PWD/.spider/scratch/herdr-ci/hc" node node_modules/vitest/vitest.mjs run --config packages/herdr/e2e/vitest.config.ts --maxWorkers 3 2>&1 | tee .spider/scratch/e2/ci-utilities.log
@@ -289,7 +289,7 @@ jobs:
 
       - name: Herdr acceptance failure artifacts
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: herdr-e2e-failures
           path: .spider/scratch/e2/
@@ -312,8 +312,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: '26.4.0'
           cache: npm
@@ -334,37 +336,10 @@ jobs:
 
       - name: Browser failure artifacts
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: playwright-failures-${{ strategy.job-index }}
           path: |
             playwright-results/
             playwright-report/
           if-no-files-found: ignore
-
-  audit:
-    name: selection audit
-    needs: [test]
-    if: ${{ !cancelled() && !inputs.package_only }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: read
-      actions: read
-      pull-requests: read
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '26.4.0'
-      - name: Download full CI test reports
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        uses: actions/download-artifact@v4
-        with:
-          pattern: test-results-*
-          path: .spider/scratch/test-results
-          merge-multiple: true
-      - name: Look for selection misses
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: node scripts/selection/audit.mjs .spider/scratch/test-results

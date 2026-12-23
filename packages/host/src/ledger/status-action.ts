@@ -1,5 +1,6 @@
 import {
   fitReply,
+  isRetryableLedgerError,
   type Page,
   type ToolReply,
   previous,
@@ -13,9 +14,20 @@ import { reportIsStale } from "./summary";
 import type { LedgerGrant } from "./authority";
 import { parsePreferencePatch, type ReportPreferenceStore } from "./report-preferences";
 import type { ParentDraft, ReportFlow } from "./report-flow";
+import { isLedgerAuthorityError, logLedgerError } from "./error-log";
+
+class StatusInputError extends Error {}
+
+const preferenceUnavailable = "Cannot read or save status preferences. Check session access and history, then refresh and retry.";
+function preferenceSetupError(error: unknown): boolean {
+  const code = error && typeof error === "object" && "code" in error ? error.code : undefined;
+  if (typeof code === "string" && ["EACCES", "EPERM", "ENOENT", "ENOSPC", "EROFS"].includes(code)) return true;
+  return error instanceof Error && ["Status preference storage unavailable.", "Cannot determine current status preferences.",
+    "Cannot confirm status preferences.", "Session history unavailable"].includes(error.message);
+}
 
 type StatusHandler = (args: SpiderArgs, ctx: Pick<ActionCtx, "sessionId" | "toolCallId">) => Reply;
-type Reply = { text: string; details: ToolReply["details"] & { requested?: boolean }; isError?: boolean };
+type Reply = { text: string; details: ToolReply["details"] & { requested?: boolean; currentVersion?: number }; isError?: boolean };
 
 function failure(text: string): Reply {
   return { text, details: { rows: [] }, isError: true };
@@ -51,7 +63,7 @@ function selector({ version, reportId, sectionId }: SpiderArgs): ReportSelector 
   if (version === undefined && nonempty(reportId) && (sectionId === undefined || nonempty(sectionId))) {
     return { reportId, sectionId };
   }
-  throw Error("Invalid report selector");
+  throw new StatusInputError("Invalid report selector");
 }
 
 // Require explicit IDs from the parent. Only the leased reporter can use
@@ -71,22 +83,22 @@ function part(input: unknown): DraftPart {
       }
     }
   }
-  throw Error("Invalid report part");
+  throw new StatusInputError("Invalid report part");
 }
 
 function directDraft(args: SpiderArgs): ParentDraft {
   const { ownerRevision, parts, corrects } = args;
   if (!only(args, "action", "op", "ownerRevision", "parts", "corrects") || !positive(ownerRevision) ||
-      !Array.isArray(parts) || (corrects !== undefined && !nonempty(corrects))) throw Error("Invalid draft");
+      !Array.isArray(parts) || (corrects !== undefined && !nonempty(corrects))) throw new StatusInputError("Invalid draft");
   const ids = new Set<string>();
   const draft = parts.map(value => {
     const item = part(value);
     const id = item.kind === "overview" ? "overview" : item.id;
-    if (ids.has(id) || Buffer.byteLength(JSON.stringify(item)) > 8192) throw Error("Invalid report part");
+    if (ids.has(id) || Buffer.byteLength(JSON.stringify(item)) > 8192) throw new StatusInputError("Invalid report part");
     ids.add(id);
     return item;
   });
-  if (!draft.some(item => item.kind === "overview")) throw Error("Missing report overview");
+  if (!draft.some(item => item.kind === "overview")) throw new StatusInputError("Missing report overview");
   return { revision: ownerRevision, parts: draft, corrects };
 }
 
@@ -132,12 +144,12 @@ export function makeStatusAction(
       const { op, cursor } = args;
       if (args.action !== "status" || (cursor !== undefined && !nonempty(cursor))) return failure("Invalid status request.");
       if (op === "preferences") {
-        if (!preferences) return failure("Status preferences unavailable.");
+        if (!preferences) return failure(preferenceUnavailable);
         const patch = parsePreferencePatch(args);
         if (!patch) return failure("Invalid status preferences.");
         if (patch.instructions === undefined && patch.table === undefined) {
           const known = preferences.readKnown();
-          if (!known) return failure("Cannot read status preferences. Check session access and history.");
+          if (!known) return failure(preferenceUnavailable);
           return { text: JSON.stringify(known), details: { rows: [] } };
         }
         if (!nonempty(ctx.toolCallId)) return failure("Missing call identity.");
@@ -154,19 +166,32 @@ export function makeStatusAction(
       }
       const direct = op === "set" ? directDraft(args) : undefined;
       const eventId = `status:${ctx.toolCallId}`;
-      const requested = db.transaction(() => {
+      const checkCoverage = () => {
         activation.assertCanWrite();
         // Rewording an already covered revision is not a new milestone.
-        if (direct && !direct.corrects && previous(db, owner)?.coveredRevision === direct.revision) return false;
-        if (!direct && previous(db, owner) && !reportIsStale(db, owner)) return false;
-        return flow.request({ kind: "status-request", eventId }, direct);
-      })();
-      return { text: requested ? "Report requested. Use status view to check the result." : "No new report requested.",
-        details: { rows: [], requested } };
-    } catch {
-      if (args.op === "preferences") return failure("Cannot confirm status preferences. Check session access and history.");
-      return failure(args.op === "set" ? "Cannot request report. Check access, ownerRevision, overview and explicit evidence IDs in parts."
-        : "Cannot access status. Check the request and current session.");
+        const latest = previous(db, owner);
+        if (direct && !direct.corrects && latest?.coveredRevision === direct.revision) return false;
+        if (!direct && latest && !reportIsStale(db, owner)) return latest;
+        return undefined;
+      };
+      let result = db.transaction(checkCoverage)();
+      if (result === undefined) {
+        db.openForWrite?.();
+        result = db.transaction(() =>
+          checkCoverage() ?? flow.request({ kind: "status-request", eventId }, direct), "immediate")();
+      }
+      const text = typeof result === "object" ? `Report v${result.version} is current. Use status view to read it.`
+        : result ? "Report requested. Use status view to check the result." : "No new report requested.";
+      return { text, details: { rows: [], requested: result === true,
+        ...(typeof result === "object" ? { currentVersion: result.version } : {}) } };
+    } catch (error) {
+      if (error instanceof StatusInputError) return failure("Invalid status request. Check the selectors and required fields.");
+      if (isRetryableLedgerError(error)) return failure("Status busy or changed. Refresh and retry.");
+      if (args.op === "preferences" && preferenceSetupError(error)) return failure(preferenceUnavailable);
+      if (isLedgerAuthorityError(error)) {
+        return failure("Status access unavailable.");
+      }
+      return failure(`Status server error. ${logLedgerError("status", error)}`);
     }
   };
 }

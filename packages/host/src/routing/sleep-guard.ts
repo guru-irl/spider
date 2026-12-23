@@ -19,8 +19,8 @@ export function guardForegroundSleep(input: any, sessionId: string, toolName: st
   // background:true still waits without a timeout. With one it waits until the
   // deadline before detaching, so neither form exempts a foreground-shaped sleep.
   // A batch never detaches, even if it is passed background:true.
-  if (toolName !== SPIDER_TOOL_NAME && toolName !== "spider_exec") return;
-  const waits = toolName === "spider_exec" || input?.action === "exec" ? commandWait(input)
+  if (toolName !== SPIDER_TOOL_NAME) return;
+  const waits = input?.action === "exec" ? commandWait(input)
     : input?.action === "exec_file" ? input.language === "shell" && commandWait(input)
     : input?.action === "batch" && Array.isArray(input.commands) && input.commands.some(commandWait);
   if (waits) return { block: true, reason: SLEEP_BLOCKED };

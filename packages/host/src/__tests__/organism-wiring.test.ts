@@ -2,13 +2,13 @@ import { withPiEvents, hostUnitPorts } from './fixtures/pi-events';
 // packages/host/src/__tests__/organism-wiring.test.ts
 //
 // Regression guard for the Phase 6 whole-branch review gap: the organism MANUAL
-// action surface (`skill`, `control skill curate`, `control insights`) is fully
+// action surface (`skill`, `control skill curate`) is fully
 // built + unit-tested in @spider/organism but was NEVER mounted in the host, so
-// `/learn`, curation, and the learning-graph view had no user-reachable surface.
+// `/learn` and curation had no user-reachable surface.
 //
 // This test builds the real extension against a fake pi, then drives the actual
 // dispatch registry + handleControl. It MUST fail against an unwired host (skill
-// falls through to the Phase-0 stub; control insights/skill hit the "not yet
+// falls through to the Phase-0 stub; control skill hits the "not yet
 // implemented" default) and PASS once the actions are routed.
 import { describe, it, expect, afterEach } from "vitest";
 import { mkdirSync, rmSync } from "node:fs";
@@ -106,6 +106,13 @@ function setup(sub: string): { pi: ReturnType<typeof fakePi>; ctx: ActionCtx; di
 }
 
 describe("host mounts the organism manual action surface", () => {
+  it("does not register or dispatch the removed insights command", async () => {
+    const { pi, ctx } = setup("no-insights");
+    expect(pi._commands).not.toHaveProperty("insights");
+    const control = getAction("control");
+    const result = await control!({ action: "control", command: "insights" } as never, ctx) as { error?: string };
+    expect(result.error).toMatch(/insights.*removed/i);
+  });
   it("routes the `skill` action (list → array details; distill → /learn prompt)", async () => {
     const { ctx } = setup("skill");
     const skill = getAction("skill");
@@ -117,18 +124,6 @@ describe("host mounts the organism manual action surface", () => {
 
     const distilled = await skill!({ action: "skill", op: "distill", text: "x" } as never, ctx) as { details: { prompt: string } };
     expect(distilled.details.prompt).toContain("spider skill");
-  });
-
-  it("routes `control insights` to the learning graph (nodes/edges/stats), not the stub", async () => {
-    const { ctx } = setup("insights");
-    const control = getAction("control");
-    expect(control).toBeTypeOf("function");
-    const res = await control!({ action: "control", command: "insights" } as never, ctx) as { error?: string; details: { nodes?: unknown; edges?: unknown; stats?: unknown } };
-    expect(res.error).toBeUndefined();
-    expect(res.details).toBeTruthy();
-    expect(res.details).toHaveProperty("nodes");
-    expect(res.details).toHaveProperty("edges");
-    expect(res.details).toHaveProperty("stats");
   });
 
   it("routes `control skill curate` to the curator decay pass, not an error", async () => {

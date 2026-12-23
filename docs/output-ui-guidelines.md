@@ -95,7 +95,7 @@ adds dim details. Reply details do not show message IDs.
 
 Align receipt bodies with the card's title text. A decision receipt shows its ID, action, and title, with `waiting` when set. Expanded receipts list the options and mark the recommendation. Decision lists show one row per decision.
 
-A status refresh receipt says whether an update was requested. It does not claim publication. The status reader shows the publication date and version, and indicates newer facts. Earlier publications retain their evidence. Current pull-request tracking is separate and opens from the status reader when available.
+A status refresh receipt says whether an update was requested. It does not claim publication. Status shows the latest report's age and warns when there are newer facts. Earlier reports show a local date and keep their published evidence. In the live parent session, press `r` on the latest report to request a refresh. The header shows whether the report was requested or is being written, and the key does nothing while the report is in progress. The latest report updates in place; earlier reports and other views stay open. Current pull requests are separate and open from Status when available.
 
 When the session requests a table, show the published workstream, state, and next action in `/status` and the expanded `status view` card. For a pause, show the resume condition instead of suggesting work has restarted. Keep full details and evidence available. Use labeled rows when the three columns cannot fit. Keep notifications and history headlines short.
 

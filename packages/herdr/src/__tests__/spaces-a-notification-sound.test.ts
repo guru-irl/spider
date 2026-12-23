@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
 import { describe, expect, it } from 'vitest';
-import { notificationSound, observeNotificationSounds, type SoundOccurrence, type SoundState } from '../../assets/mods/spider/sound.js';
-import { soundPreference } from '../../assets/mods/spider/data.js';
+import { notificationSound, observeNotificationSounds, type SoundOccurrence, type SoundState } from '../../assets/mods/spider-panel/sound.js';
+import { soundPreference } from '../../assets/mods/spider-panel/data.js';
 
 const DAY = 86400000, NOW = Date.UTC(2026, 10, 15, 12);
 const item = (id: string, urgency: 'low' | 'attention' | 'urgent', createdAt: number) => ({

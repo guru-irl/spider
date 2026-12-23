@@ -43,7 +43,7 @@ function delayedSpawn(): { spawn: Spawner; resolveWait: (v: { exitCode: number; 
 }
 
 function onlyRunId(store: RunStore, sessionId: string): string {
-  const rows = store.listForSession(sessionId);
+  const rows = store.listActive(sessionId);
   expect(rows).toHaveLength(1);
   return rows[0].id;
 }

@@ -6,7 +6,7 @@ import { projectPanePresentations } from './presentations.js';
 
 const machineOfAddress = address => address?.includes('/') ? address.slice(0, address.indexOf('/')) : null;
 const statusOf = terminal => typeof terminal?.status === 'string' ? terminal.status : terminal?.status?.state ?? 'idle';
-const isProxy = (terminal, labels) => Boolean(terminal && !terminal.address.includes('/') && ['roam-proxy', 'pane-proxy'].includes(terminal.labels?.[labels.kind]));
+/* spider-look:native-proxy-classification */const isProxy = (terminal, labels) => Boolean(terminal && (terminal.labels?.[labels.kind] === 'roam-proxy' || !terminal.address.includes('/') && terminal.labels?.[labels.kind] === 'pane-proxy'));
 
 function proxyMatches(terminal, feed, labels) {
   const values = terminal.labels;
@@ -111,12 +111,11 @@ function freshLiveFeed(feed, now) {
 }
 
 /** Key only the winner, not heartbeat times. Never walk run history on a model cache hit. */
-export function sidebarActivitySources(index, input, coreId, now, contentTimes, key, previous, paneAvailable, readErrors) {
+export function sidebarActivitySources(index, input, coreId, now, contentTimes, key, previous) {
   if (!coreId || !index?.snapshot) return null;
   // The model key covers terminal identity and feed expiry. The two reader
   // snapshots can change timestamp order without changing their content keys.
   if (key !== null && previous?.key === key && previous.index === index && previous.contentTimes === contentTimes
-    && previous.paneAvailable === paneAvailable && previous.readErrors === readErrors
     && previous.coreId === coreId && previous.now <= now && now < previous.expires) return previous;
   const choices = new Map();
   let expires = Infinity;
@@ -168,15 +167,11 @@ export function sidebarActivitySources(index, input, coreId, now, contentTimes, 
       choices.set(sessionId, now >= deadline ? 'feed-or-disconnect' : 'feed');
       continue;
     }
-    // The pane retains content time, not its last heartbeat check. A matching
-    // heartbeat keeps it live even when labels prohibit replacing its rows.
-    if (now < deadline || live) continue;
-    // A failed read or lagging local snapshot cannot disprove a healthy pane.
-    const unread = !readErrors || readErrors.has(sessionId) || (!feed && readErrors.has('sessions'));
-    const behind = sameOwner && feed.lifecycle === 'live' && contentAt < row.updatedAt;
-    if (!paneAvailable || !(unread || behind)) choices.set(sessionId, 'disconnected');
+    // A successful pane request can return cached inventory. Only recent
+    // content or a matching heartbeat proves this activity is still current.
+    if (now >= deadline && (!live || contentAt > row.updatedAt)) choices.set(sessionId, 'disconnected');
   }
-  return { key, index, contentTimes, coreId, paneAvailable, readErrors, now, expires, choices, signature: JSON.stringify([...choices]) };
+  return { key, index, contentTimes, coreId, now, expires, choices, signature: JSON.stringify([...choices]) };
 }
 
 /** Display only. The original index and navigation targets remain the authority for actions. */
@@ -242,8 +237,7 @@ export function projectNavigation(snapshot) {
     const machine = machineFor(proxy ?? ownerTerminal ?? shown);
     const id = `session:${feed.sessionId}`;
     const fallback = visibleAgent ?? { address: shown.address, title: '', program: { name: '' } };
-    const localPane = pane && !pane.includes('/') ? pane : null;
-    const action = proxy && localPane ? { kind: 'focus', pane: localPane } : machine ? { kind: 'pane', request: { op: 'open-existing', sessionId: feed.sessionId, generation: feed.generation, slot: null } } : !available(machine) ? null : localPane ? { kind: 'focus', pane: localPane } : feed.ipc ? {
+/* spider-look:native-session-action */    const action = proxy && pane ? { kind: 'focus', pane } : !available(machine) ? null : pane ? { kind: 'focus', pane } : feed.ipc ? {
       kind: 'ipc', descriptor: { version: 1, sessionId: feed.sessionId, generation: feed.generation, ...feed.ipc },
       request: { op: 'openSession', generation: feed.generation, destination: snapshot.destination },
     } : null;
@@ -281,9 +275,8 @@ export function projectNavigation(snapshot) {
       const childAvailable = available(childMachine), ownerAvailable = available(machine);
       const savedRun = child.kind === 'subagent' && child.retained && child.action?.kind === 'ipc' && ownerAvailable;
       let childAction = null;
-      if (ownerAvailable && childAvailable && !address?.includes('/') && childPane && !childPane.includes('/')) childAction = { kind: 'focus', pane: childPane };
-      else if (ownerAvailable && machine && child.kind === 'subagent') childAction = { kind: 'pane', request: { op: 'open-auxiliary', sessionId: feed.sessionId, generation: feed.generation, view: { kind: 'subagent', runId: child.key } } };
-      else if (!machine && ownerAvailable && (childAvailable || savedRun) && child.action?.kind === 'ipc') childAction = child.action;
+/* spider-look:native-child-action */      if (ownerAvailable && childAvailable && childPane) childAction = { kind: 'focus', pane: childPane };
+      else if (ownerAvailable && (childAvailable || savedRun) && child.action?.kind === 'ipc') childAction = child.action;
       targets.push({ id: childId, kind: child.kind === 'native' ? 'agent' : child.kind, ownerId: parentId, sessionId: feed.sessionId,
         terminal: address, pane: childPane, space, tab,
         name: child.kind === 'console' ? `${parent.name} console` : nativeAgent ? sessionDisplayName(nativeAgent, child.terminal, [], paneFor(address)?.cwd) : child.name,
@@ -307,13 +300,13 @@ export function projectNavigation(snapshot) {
     targets.push({ id: `agent:${agent.address}`, kind: 'agent', ownerId: null, sessionId: null, terminal: agent.address,
       pane, space: agent.space ?? null, tab: agent.tab ?? null, name: sessionDisplayName(agent, terminal, [], placement?.cwd),
       path: placement?.cwd ?? null, status: agent.status, machine, retained: false,
-      action: pane && !pane.includes('/') && (isProxy(terminal, labels) || !machine && available(machine)) ? { kind: 'focus', pane } : null });
+/* spider-look:native-agent-action */      action: pane && (isProxy(terminal, labels) || available(machine)) ? { kind: 'focus', pane } : null });
     claimedAgents.add(agent.address);
   }
   for (const terminal of snapshot.terminals) {
     if (!isProxy(terminal, labels) || terminal.state !== 'live' || claimedAgents.has(terminal.address)) continue;
     const pane = paneFor(terminal.address);
-    if (!pane || pane.pane.includes('/')) continue;
+/* spider-look:native-proxy-pane */    if (!pane) continue;
     const space = snapshot.spaces.find(item => item.tabs.some(tab => tab.id === pane.tab));
     const fallback = { address: terminal.address, title: '', program: { name: '' } };
     targets.push({ id: `agent:${terminal.address}`, kind: 'agent', ownerId: null, sessionId: null, terminal: terminal.address,
@@ -398,7 +391,7 @@ function presentedNavigation(snapshot) {
       : row.sessionId ? `session:${row.sessionId}` : p ? `presentation:${p.id}` : `agent:${row.displayTerminal}`;
     let action = null;
     if (!row.unavailableReason) {
-      if (paneId && (!paneId.includes('/') || paneId === remotePane)) action = { kind: 'focus', pane: paneId };
+/* spider-look:pane-b-remote-focus */      if (paneId && (!paneId.includes('/') || paneId === remotePane) && !(snapshot.paneServiceConfigured && row.execution && (!snapshot.coreId || row.execution.coreId !== snapshot.coreId))) action = { kind: 'focus', pane: paneId };
       else if (row.kind === 'subagent' && generation) action = { kind: 'pane', request: { op: 'open-auxiliary', sessionId: row.sessionId, generation, view: { kind: 'subagent', runId: row.runId } } };
       else if (row.kind === 'console' && generation) action = { kind: 'pane', request: { op: 'open-auxiliary', sessionId: row.sessionId, generation, view: { kind: 'console', consoleId: row.consoleId, machineKey: row.machineKey } } };
       else if (row.sessionId && generation) action = { kind: 'pane', request: { op: 'open-existing', sessionId: row.sessionId, generation, slot: null } };

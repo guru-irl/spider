@@ -154,7 +154,7 @@ export async function createHostMoveBindings(input: HostMoveInput): Promise<Host
     return join(directory, `${id}.jsonl`);
   };
   const claimBothLocks = createBothLocks({ root: join(root, "herdr"), inventory, file: target,
-    identity: { pid: process.pid, startIdentity: processStartTime(process.pid) ?? "unavailable" }, bootId: localBootId });
+    identity: { pid: process.pid, startIdentity: processStartTime(process.pid) ?? "" }, bootId: localBootId });
   // Claims propagate to child callbacks. Keep work here bounded by the lock; start
   // timers or long-lived tasks through heldClaims.exit so they cannot inherit a released claim.
   const heldClaims = new AsyncLocalStorage<{ sessionId: string; locks: HeldSessionLocks }>();
@@ -210,13 +210,15 @@ export async function createHostMoveBindings(input: HostMoveInput): Promise<Host
       catch { return { ok: false, reason: "participant-launch-unavailable" }; }
     }
     if (journal.lookupOperation?.(operationId)) return { ok: true, launchId: operationId };
+    const startIdentity = processStartTime(process.pid);
+    if (!startIdentity) return { ok: false, reason: "participant-launch-unavailable" };
     const herdr = loadHerdrConfig(root), hc = createProductionLocalExactHc({ binary: herdr.core.binary, env: process.env, probe: inventory.probe });
     try {
       const coreClient = createHcClient({ binary: herdr.core.binary, env: process.env });
       const core = await coreClient.identity(); await coreClient.dispose();
       const bytes = readFileSync(intent.file);
       const adapter = createExactLaunchAdapter({ journal, hc, clock: { now: clock.now, wait: (ms, signal) => new Promise((done, reject) => { const timer = setTimeout(done, ms); signal.addEventListener("abort", () => { clearTimeout(timer); reject(new Error("aborted")); }, { once: true }); }) },
-        base: { leases: inventory.leases, processInventory: inventory, processIdentity: { pid: process.pid, startIdentity: processStartTime(process.pid) ?? "unavailable" },
+        base: { leases: inventory.leases, processInventory: inventory, processIdentity: { pid: process.pid, startIdentity },
           env: { ...process.env, SPIDER_GLOBAL_ROOT: root, PI_CODING_AGENT_DIR: herdr.agentDirectory, HC_SESSION: core.sessionNamespace, HC_SOCKET: core.socket }, machineId: config.machineId,
           core: { coreId: core.coreId, session: core.sessionNamespace, socket: core.socket }, bootId: localBootId, shell: "/bin/sh", sessionBytes: config.limits.sessionBytes,
           async limits() { const value = (await gitRun(root, ["/bin/sh", "-c", "ulimit -Sn; ulimit -Hn"])).toString().trim().split("\n"); return { soft: Number(value[0]), hard: value[1] === "unlimited" ? Infinity : Number(value[1]) }; } } });

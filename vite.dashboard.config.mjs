@@ -29,7 +29,7 @@ export default defineConfig(({ mode }) => ({
     outDir: resolve(checkout, "dist/dashboard"), emptyOutDir: true,
     target: "es2022", sourcemap: false, modulePreload: { polyfill: false }, assetsInlineLimit: 0,
     rollupOptions: {
-      input: { index: resolve(root, "index.html"), ...(["development", "e2e"].includes(mode) ? { states: resolve(root, "states.html") } : {}) },
+      input: { index: resolve(root, "index.html"), ...(["development", "e2e"].includes(mode) ? { states: resolve(root, "__tests__/gallery/states.html") } : {}) },
       output: { entryFileNames: "assets/[name]-[hash].js", chunkFileNames: "assets/[name]-[hash].js", assetFileNames: "assets/[name]-[hash][extname]" },
     },
   },

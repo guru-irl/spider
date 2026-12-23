@@ -2,8 +2,8 @@
 import { openDbReadOnly, type Db } from '@spider/db-core';
 import { localRunPredicate } from '@spider/db-core/roam/run-origin';
 import { getShared, registerShared } from './child-registry';
-import { connectDurableChild, readSupervisorState, supervisorIsAlive } from './durable-child';
-import { checkProcessIdentity } from './process-identity';
+import { connectDurableChild, readSupervisorState } from './durable-child';
+import { probeProcessIdentity } from './process-identity';
 import { isProcessAlive } from './kill-process';
 import { PENDING_COMPLETION } from './completion-delivery';
 
@@ -67,12 +67,11 @@ export function diagnoseDurableChildren(ctx: DurableContext): DurableDiagnostic[
         WHERE ${localRunPredicate(db)} ${ctx.sessionId ? 'AND r.session_id=?' : ''} ORDER BY e.id`).all(...(ctx.sessionId ? [ctx.sessionId] : [])) as Array<{ id: string; status: string; payload: string }>;
       for (const row of rows) {
         const pathToSupervisor = directory(row.payload), state = pathToSupervisor ? readSupervisorState(pathToSupervisor) : undefined;
-        const supervisorAlive = Boolean(state && supervisorIsAlive(state));
-        const childAlive = Boolean(state?.childPid && isProcessAlive(state.childPid)
-          && (!state.childStartTime || checkProcessIdentity(state.childPid, state.childStartTime).matches));
-        if (!['queued', 'running', 'paused', 'waiting'].includes(row.status) && !supervisorAlive && !childAlive) continue;
-        result.push({ runId: row.id, status: row.status, supervisor: state ? supervisorAlive ? 'alive' : 'gone' : 'unreadable',
-          child: state?.childPid ? childAlive ? 'alive' : 'gone' : 'unknown', owner: state?.ownerPid && isProcessAlive(state.ownerPid) ? 'attached' : 'detached',
+        const supervisor = state ? probeProcessIdentity(state.supervisorPid, state.supervisorStartTime) : undefined;
+        const child = state?.childPid ? probeProcessIdentity(state.childPid, state.childStartTime) : undefined;
+        if (!['queued', 'running', 'paused', 'waiting'].includes(row.status) && (!state || supervisor === 'gone' && (!child || child === 'gone'))) continue;
+        result.push({ runId: row.id, status: row.status, supervisor: !state ? 'unreadable' : supervisor === 'gone' ? 'gone' : 'alive',
+          child: !child ? 'unknown' : child === 'gone' ? 'gone' : 'alive', owner: state?.ownerPid && isProcessAlive(state.ownerPid) ? 'attached' : 'detached',
           ...(state ? { supervisorPid: state.supervisorPid, childPid: state.childPid } : {}) });
       }
     } catch { /* Continue diagnosing other routed stores. */ }

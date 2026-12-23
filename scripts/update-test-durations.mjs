@@ -29,6 +29,6 @@ for (const report of args) {
 // Reports from scoped PR runs cannot replace the complete history. Observed
 // files use the new maximum, so a genuine speedup can lower an old weight.
 const previous = existsSync(output) ? JSON.parse(readFileSync(output, 'utf8')) : {};
-const merged = { ...previous, ...durations };
+const merged = Object.fromEntries(Object.entries({ ...previous, ...durations }).filter(([, ms]) => ms > 5000));
 writeFileSync(output, JSON.stringify(Object.fromEntries(Object.entries(merged).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)), null, 2) + '\n');
-console.log(`Updated ${Object.keys(durations).length} file durations; retained ${Object.keys(merged).length} total entries`);
+console.log(`Updated ${Object.keys(durations).length} file durations; retained ${Object.keys(merged).length} entries over five seconds`);

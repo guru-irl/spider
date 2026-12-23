@@ -14,7 +14,7 @@ import { mintUsageBootstrap } from "../server-runtime.js";
 import { createDashboardFixture, dashboardBatch, dashboardCall, DASHBOARD_NOW } from "./fixtures/dashboard-ledger.js";
 import { createFixtureDashboard, cleanupFixtureDashboards } from "./fixtures/dashboard-assets.js";
 
-const config = { calibration: "off" as const, footer: false, counterPoll: false, alertsSessionCredits: 0, alertsRunCredits: 0 };
+const config = { calibration: "off" as const, footer: false, counterPoll: false };
 const model = "gpt-6.1-sol";
 const qualified = `github-copilot/${model}`;
 const snapshot = (root: string) => join(root, "usage-model-names.json");

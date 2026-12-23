@@ -35,7 +35,7 @@ function setup() {
   installLedgerReviewSchema(db);
   installLedgerSnapshotSchema(db);
   installLedgerPublicationSchema(db);
-  const owner = { project: tree.storeKey, sessionId: "parent", home: "native" } as const;
+  const owner = { project: tree.storeKey, sessionId: "parent" } as const;
   for (const session of ["parent", "other"]) {
     db.prepare("INSERT INTO sessions(id,name,started_at,origin_machine) VALUES (?, 'needle session', 1, ?)").run(session, machine);
     commitChange(db, { ...owner, sessionId: session }, { op: "add", operationId: "add", goal: `needle goal ${session}`,
@@ -177,7 +177,7 @@ it("binds both original date selectors to each scoped continuation", async () =>
   }
 });
 
-it("reauthorizes dated continuations and historical detail when the home cannot be verified", async () => {
+it("reauthorizes dated continuations and historical detail when the reader is no longer a parent", async () => {
   for (const session of [undefined, "parent"]) {
     const { ctx, publish, reader } = setup();
     publish("v1", "needle", "parent", "2026-02-01T00:00:00.000Z");
@@ -188,7 +188,7 @@ it("reauthorizes dated continuations and historical detail when the home cannot 
     expect(first.cursor).toBeTruthy();
     const target = { reportId: "v1", sectionId: "summary" };
     expect(fitReply(readReport(ctx.db, reader, target)).details.rows).toHaveLength(1);
-    ctx.db.prepare("UPDATE roam_meta SET importing=1 WHERE id=1").run();
+    ctx.db.prepare("UPDATE sessions SET parent_session_id='other' WHERE id='parent'").run();
     const denied = check(await runSearch({ ...args, cursor: first.cursor }, ctx));
     expect(denied.isError).toBe(true);
     expect(denied.details).toEqual([]);

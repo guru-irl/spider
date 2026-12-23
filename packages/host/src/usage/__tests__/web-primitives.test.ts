@@ -55,7 +55,6 @@ describe("web primitives", () => {
     }
   });
   it.each([
-    ["identity-unavailable", 503, "Usage identity unavailable. Remove the ledger's salt file if it is unusable, wait five seconds, then refresh."],
     ["invalid-query", 400, "Invalid usage query. Refresh to continue."],
     ["ledger-changed", 409, "Usage changed. Refresh to continue."],
   ] as const)("fixed API code %s reaches the view with a non-Retry notice", async (code, status, notice) => {

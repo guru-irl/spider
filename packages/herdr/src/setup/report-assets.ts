@@ -10,7 +10,7 @@ export async function planReportModFiles(assets: string, appHome: string): Promi
     'main.js': 'mods/spider-reports/main.js',
     'backend.js': 'mods/spider-reports/backend.js',
     'mod.json': 'mods/spider-reports/mod.json',
-    'data.js': 'mods/spider/data.js',
+    'data.js': 'mods/spider-panel/data.js',
     'shared/look.js': 'shared/look.js',
     'shared/italic.js': 'shared/italic.js',
   };

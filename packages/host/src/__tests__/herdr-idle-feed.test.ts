@@ -10,7 +10,7 @@ import { bus, openDbAt, openDbReadOnly, paths, setGlobalDbPathForTests, type Db 
 import { openLinkedStore, type StoreLink } from '@spider/db-core/roam/store-links';
 import { seedFeedLedger } from './herdr-wiring-fixture.js';
 import { commitChange } from '@spider/ledger';
-import { parseCurrentFeed } from '../../../herdr/assets/shared/feed.js';
+import { parseFeed } from '../../../herdr/assets/shared/feed.js';
 import * as publisher from '../../../herdr/src/feed/publisher.js';
 import { coalesceFeedWrites, publishSessionFeed, publishUnchangedSessionFeed } from '../../../herdr/src/feed/publisher.js';
 import type { Owner, SessionFeed } from '../../../herdr/src/contracts.js';
@@ -21,6 +21,7 @@ import { DecisionSession } from '../decisions/session.js';
 import { herdrDecisionNeeds } from '../extension.js';
 import { openApprovalSnapshot } from '../herdr/memory-review.js';
 import { createHerdrDataSource, type HostDataSourceOptions } from '../herdr/data-source.js';
+import { readLedgerFeed } from '../herdr/ledger-feed.js';
 import * as hostMount from '../herdr/mount.js';
 import { SessionScheduler } from '../loop/index.js';
 
@@ -36,7 +37,6 @@ vi.mock('../../../herdr/assets/shared/feed.js', async original => {
   const actual = await original<typeof import('../../../herdr/assets/shared/feed.js')>();
   return { ...actual,
     parseFeed: (text: string) => { parsing.feeds++; return actual.parseFeed(text); },
-    parseCurrentFeed: (text: string) => { parsing.feeds++; return actual.parseCurrentFeed(text); },
   };
 });
 vi.mock('@spider/memory', async original => {
@@ -179,7 +179,7 @@ function fixture(onTestFinished: Cleanup, withNeeds = false, missingRepo = false
   };
   const advance = async (ms = 2000) => { await vi.advanceTimersByTimeAsync(ms); await pending; };
   const feed = (): SessionFeed => {
-    const value = parseCurrentFeed(readFileSync(feedPath, 'utf8'));
+    const value = parseFeed(readFileSync(feedPath, 'utf8'));
     if (!value) throw new Error('Fixture feed was invalid');
     return value;
   };
@@ -190,6 +190,19 @@ function fixture(onTestFinished: Cleanup, withNeeds = false, missingRepo = false
     setRepoRegistered: (registered: boolean) => { repoRegistered = registered; },
     setLive: (value: typeof live) => { live = value; } };
 }
+
+it('keeps other sessions and projects out of the Ledger feed', async ({ onTestFinished }) => {
+  const f = fixture(onTestFinished);
+  const owner = { project: 'worktree:fixture:owner', sessionId: 'other-owner' };
+  commitChange(f.runDb, owner, { op: 'add', operationId: 'other', goal: 'Other session', next: 'Wait', doneWhen: 'Done' });
+  f.runDb.prepare('INSERT INTO sessions(id, started_at, origin_machine) SELECT ?, ?, machine_id FROM roam_meta').run('project-owner', start);
+  commitChange(f.runDb, { project: 'other-project', sessionId: 'project-owner' },
+    { op: 'add', operationId: 'foreign', goal: 'Other project', next: 'Wait', doneWhen: 'Done' });
+  await f.startFeed();
+  expect(goals(f.feed())).toEqual(['First work', 'Inspect [REDACTED:github_personal_token]']);
+  expect(readLedgerFeed(f.runDb, f.owner.sessionId, owner, start, (_key, value) => value).ledger).toEqual({ ready: false });
+  expect(readLedgerFeed(f.runDb, f.owner.sessionId, { project: 'other-project', sessionId: 'owner' }, start, (_key, value) => value).ledger).toEqual({ ready: false });
+});
 
 it('keeps an unchanged feed alive without reopening or reading its rows', async ({ onTestFinished }) => {
   const f = fixture(onTestFinished); await f.startFeed();
@@ -256,11 +269,10 @@ it('reads the replacement on the tick after an atomic rename during the first op
   } finally { next.close(); }
   f.setAfterRunOpen(() => { f.setAfterRunOpen(() => {}); renameSync(replacement, f.runFile); });
   await f.startFeed({ cold: true });
-  expect(f.feed().ledger).toEqual({ ready: false });
   const opens = f.counts.runOpens;
   await f.advance();
   expect(f.counts.runOpens).toBeGreaterThan(opens);
-  expect(f.feed().ledger).toEqual({ ready: false });
+  expect(goals(f.feed())).toEqual(['Replacement work']);
   f.runDb.close();
   seedFinalRunStore(f.runFile, 'Replacement work');
   await f.advance();
@@ -286,7 +298,7 @@ it('updates one goal without rescanning unchanged approvals or previews', async 
   expect(f.feed().approvals.find(row => row.uuid === 'global-1')).toMatchObject({ preview: 'Global first', origin: 'box-a.invalid' });
   expect(f.counts.approvalRows).toBe(before.approvalRows);
   expect(work.origins).toBe(before.origins);
-  expect(work.previews - before.previews).toBe(1);
+  expect(work.previews - before.previews).toBe(2); // the changed goal and its agent name
 });
 
 it('refreshes changed approval text and origin without deriving the other rows again', async ({ onTestFinished }) => {
@@ -420,7 +432,7 @@ it('switches readers after an atomic replacement of the run database', async ({ 
   const opens = f.counts.runOpens;
   await f.advance();
   expect(f.counts.runOpens).toBeGreaterThan(opens);
-  expect(f.feed().ledger).toEqual({ ready: false });
+  expect(goals(f.feed())).toEqual(['Replaced database']);
   expect(f.feed().runs.rows).toEqual([]);
   expect(f.handles[0].raw.open).toBe(false);
   f.runDb.close();
@@ -470,7 +482,7 @@ it('retries when a database disappears between opening it and setting the watch'
   f.globalDb.prepare("UPDATE global_memory SET content='changed' WHERE uuid='global-1'").run();
   f.setAfterRunOpen(() => { f.setAfterRunOpen(() => {}); rmSync(f.runFile); });
   vi.setSystemTime(start + 4000);
-  expect((await f.source.snapshot(f.owner)).ledger).toEqual({ ready: false });
+  await f.source.snapshot(f.owner);
   vi.setSystemTime(start + 6000);
   await expect(f.source.snapshot(f.owner)).rejects.toThrow(/Fixture DB missing/);
   f.runDb.close();
@@ -790,7 +802,7 @@ it('publishes a waiting row as live and exposes steering only for the attached o
   const legacyStatuses = ['queued', 'running', 'paused', 'done', 'failed', 'cancelled'];
   expect(wire.runs.rows.map(row => row.status).filter(status => !legacyStatuses.includes(status))).toEqual([]);
   expect(wire.runs.rows.find(row => row.id === id)).toMatchObject({ status: 'running', waiting: true });
-  expect(parseCurrentFeed(bytes)?.runs.rows.find(run => run.id === id)).toMatchObject({ status: 'waiting', canSteer: true });
+  expect(parseFeed(bytes)?.runs.rows.find(run => run.id === id)).toMatchObject({ status: 'waiting', canSteer: true });
   const before = { ...f.counts };
   attached = false;
   bus.emit({ runId: id, sessionId: f.owner.sessionId, ts: Date.now(), type: 'child_detached' });

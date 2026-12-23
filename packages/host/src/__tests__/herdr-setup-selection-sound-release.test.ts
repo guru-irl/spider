@@ -17,8 +17,14 @@ const fastFixture = () => focusedSetupFixture();
 
 test('leaves a verified user sound opt-in on rerun and rollback', async () => {
   const f = await fastFixture(), settings = join(f.request.config.app.home, 'settings.json');
+  const original = JSON.parse(await readFile(settings, 'utf8'));
+  const sounds = { enabled: true, done: 'custom-done.mp3', blocked: 'custom-blocked.mp3' };
+  await writeFile(settings, JSON.stringify({ ...original, sounds }));
   await setupHerdr(f.request, f.parts);
   const edited = JSON.parse(await readFile(settings, 'utf8'));
+  expect(edited.sounds).toEqual({ ...sounds, enabled: false });
+  expect((await readJournal(f.request.journalRoot)).entries.find(entry => entry.path === settings)?.managed)
+    .toEqual({ kind: 'json-paths', paths: ['theme', 'sounds.enabled'] });
   edited.sounds.enabled = true;
   await writeFile(settings, JSON.stringify(edited));
   const warn = vi.spyOn(f.parts, 'warn');
@@ -34,7 +40,7 @@ test('leaves a verified user sound opt-in on rerun and rollback', async () => {
   await setupHerdr(f.request, f.parts);
   expect(JSON.parse(await readFile(settings, 'utf8')).sounds.enabled).toBe(true);
   await rollbackHerdr(f.request, f.parts);
-  expect(JSON.parse(await readFile(settings, 'utf8')).sounds.enabled).toBe(true);
+  expect(JSON.parse(await readFile(settings, 'utf8'))).toEqual({ ...original, sounds });
 }, 60_000);
 
 test('keeps a released sound preference when a rerun is interrupted', async () => {

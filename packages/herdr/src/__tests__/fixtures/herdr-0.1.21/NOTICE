@@ -1,0 +1,5 @@
+Built-in assets and declarations from Herdr 0.1.21 by the Herdr authors.
+Licensed under the Apache License, Version 2.0 (licenses/herdr-apache-2.0.txt).
+Base: https://github.com/herdrdev/herdr-app/tree/v0.1.21/defaults
+This build squares stock mod corners and extends the pane declarations.
+The macOS keys omit the trailing newline. See source-hashes.json for SHA-256.

@@ -9,7 +9,6 @@ import { createFixtureRoot, createFencedDirectories, buildEnvironment } from '..
 import { openLedger, cleanupLedger, startWatchdog } from '../harness/resources.js';
 import { startCores, realHcBinary } from '../harness/hc.js';
 import { spawnOwned } from '../harness/processes.js';
-import { loadSpacesAFiles, replaySpacesARecipe } from '../../src/__tests__/spaces-a-fixture.js';
 
 for (const [version, sourceBundle] of [['0.1.13', '/Applications/Herdr.app'], ['0.1.16', '/Applications/Herdr.app.new.noindex']] as const) {
   it.runIf(process.env.SPIDER_SPACES_A_NATIVE_CHECK === '1')(`${version}: checks composed native mods without subprocess work`, async () => {
@@ -38,7 +37,7 @@ for (const [version, sourceBundle] of [['0.1.13', '/Applications/Herdr.app'], ['
       const agentsPath = join(owned.appHome, 'mods/spider-agents/main.js');
       const composedAgents = readFileSync(agentsPath);
       const baselineBefore = (await cores.records()).length;
-      writeFileSync(agentsPath, replaySpacesARecipe(version, loadSpacesAFiles(version)).agents!['main.js']!);
+      writeFileSync(agentsPath, readFileSync(new URL(`../fixtures/baseline/herdr-${version}/agents/main.js`, import.meta.url)));
       const baselineResult = await app.check(join(owned.appHome, 'mods/spider-agents'));
       const baselineCalls = (await cores.records()).slice(baselineBefore);
       writeFileSync(agentsPath, composedAgents);

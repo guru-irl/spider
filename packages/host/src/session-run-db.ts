@@ -130,7 +130,7 @@ export function liveStore(project: ProjectInfo, scope: "worktree" | "repo", sess
     get raw() { return current().raw; },
     prepare: sql => current().prepare(sql),
     exec: sql => current().exec(sql),
-    transaction: fn => current().transaction(fn),
+    transaction: (fn, mode) => current().transaction(fn, mode),
     afterCommit: fn => current().afterCommit(fn),
     withRetry: fn => current().withRetry(fn),
     pragma: source => current().pragma(source),

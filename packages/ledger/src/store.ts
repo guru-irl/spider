@@ -1,40 +1,28 @@
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import type { Db } from "@spider/db-core";
-import { assertLedgerReady } from "@spider/db-core/roam/upgrade-state";
+import { assertLedgerConversionComplete, type Db } from "@spider/db-core";
 import { applyTransition, initialWork, required } from "./transitions";
 import type { Add, AddReview, Change, Owner, Receipt, Reference, Step, Work } from "./types";
 
-/** Standalone is a local test opt-in, never a host or roaming authority. */
-export function assertLedgerAccess(db: Db, project: string, sessionId: string): void {
-  const standalone = Number(db.pragma("user_version")) === 0 &&
-    db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ledger_standalone'").get();
-  if (!standalone) assertLedgerReady(db, project, sessionId);
-}
-
-/** The host confirms the global home. Recheck this store's authority in the
- * transaction so a freeze between preparation and commit rejects even a retry. */
+/** The host chooses the caller; storage checks that it is a top-level owner. */
 export function assertOwner(db: Db, owner: Owner): void {
-  const { project, sessionId, home } = owner;
+  assertLedgerConversionComplete(db);
+  const { project, sessionId } = owner;
   required(project, "project");
   required(sessionId, "session");
-  assertLedgerAccess(db, project, sessionId);
-  const row = db.prepare(`SELECT m.machine_id, m.store_key, m.capture_enabled, m.roamable, m.problem,
-      s.origin_machine, r.state, r.epoch
-    FROM sessions s JOIN roam_meta m ON m.id=1 LEFT JOIN roam_sessions r ON r.session_id=s.id
-    WHERE s.id=? AND s.parent_session_id IS NULL AND m.importing=0
-      AND (m.store_key IS NULL OR m.store_key=?)
-      AND NOT EXISTS (SELECT 1 FROM ledger_owners WHERE session_id=s.id AND project<>?)`).get(sessionId, project, project) as {
-    machine_id: string; store_key: string | null; capture_enabled: number; roamable: number; problem: string | null;
-    origin_machine: string; state: string | null; epoch: number | null;
-  } | undefined;
-  if (row?.machine_id) {
-    if (home === "native") {
-      if (row.state === null && row.origin_machine === row.machine_id) return;
-    } else if (row.state === "active" && row.epoch === home.generation && row.machine_id === home.machineId &&
-        row.store_key && row.capture_enabled === 1 && row.roamable === 1 && row.problem === null) return;
-  }
-  throw new Error("Cannot verify active Ledger home for this owner");
+  const row = db.prepare(`SELECT 1 FROM sessions s WHERE s.id=? AND s.parent_session_id IS NULL
+    AND NOT EXISTS (SELECT 1 FROM ledger_owners WHERE session_id=s.id AND project<>?)`).get(sessionId, project);
+  if (!row) throw new Error("Ledger owner unavailable.");
+}
+
+/** Resolve a session-local display number without widening the owner scope. */
+export function resolveWorkId(db: Db, owner: Owner, id: string): string {
+  if (!/^L[1-9]\d*$/.test(id)) return id;
+  assertOwner(db, owner);
+  const found = db.prepare("SELECT id FROM ledger_work WHERE project=? AND session_id=? AND display_number=?")
+    .pluck().get(owner.project, owner.sessionId, id.slice(1));
+  if (typeof found !== "string") throw new Error("Work not found");
+  return found;
 }
 
 export function normalizeGoal(goal: string): string {
@@ -258,7 +246,7 @@ function commit(db: Db, owner: Owner, command: Change, review?: AddReview): Rece
       VALUES (?,?,?,?,?,?)`).run(owner.project, owner.sessionId, operation, hash, JSON.stringify(result),
         verdict ? JSON.stringify(verdict) : null);
     return result;
-  })();
+  }, "immediate")();
 }
 
 export function commitChange(db: Db, owner: Owner, command: Change): Receipt {

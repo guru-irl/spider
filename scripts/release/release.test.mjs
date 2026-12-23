@@ -169,7 +169,6 @@ test('history folds commits confined to plumbing paths but keeps mixed changes',
     'packages/roam/src/__tests__/sync.test.ts',
     'packages/roam/src/mirrors.ts',
     'packages/roam/src/provision-remote-script.ts',
-    'packages/roam/src/relocate/relay-soak.ts',
     'packages/roam/src/legacy-pair-upgrade.ts',
     'packages/subagents/src/roam-origin.ts',
   ];

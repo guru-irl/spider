@@ -25,9 +25,10 @@ export const REFLECTION_PROMPT: string =
  * Cluster ACTIVE repo memory by vector proximity. Pure & testable.
  *
  * Degrades to `[]` when `embedder` is null (FTS-only, no vectors) or when there
- * are fewer than `minCluster` active records. Otherwise embeds each record's
- * content, then for each seed (capped to the most-recent MAX_SEEDS) runs `knn`
- * to gather neighbours within CLUSTER_DISTANCE, greedily forming clusters of
+ * are fewer than `minCluster` active records. For each stored seed vector
+ * (capped to the most-recent MAX_SEEDS), it runs native `knn` to gather
+ * neighbours within CLUSTER_DISTANCE. A failed lookup has no neighbours.
+ * It greedily forms clusters of
  * size ≥ `minCluster` and deduping records already consumed by an earlier
  * cluster.
  */
@@ -73,8 +74,7 @@ export function clusterMemory(db: Db, embedder: Embedder | null, minCluster: num
 
 /** Read the persisted embedding blob for a memory record by its uuid. */
 function vectorFor(db: Db, ownerId: string): Float32Array | null {
-  // vector_map holds the canonical raw float32 blob (works even when sqlite-vec
-  // is not loaded or the dim differs from the fixed vec0 table).
+  // vector_map holds the canonical raw float32 blob used as the native query.
   try {
     const row = db
       .prepare(

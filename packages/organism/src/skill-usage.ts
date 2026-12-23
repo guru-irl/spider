@@ -287,14 +287,6 @@ export class SkillStore {
       .run(state, Date.now(), name);
   }
 
-  setPinned(name: string, pinned: boolean): void {
-    if (!this.get(name)) return;
-    this.db.openForWrite?.();
-    this.db
-      .prepare("UPDATE skills SET pinned = ?, updated_at = ? WHERE name = ?")
-      .run(pinned ? 1 : 0, Date.now(), name);
-  }
-
   /**
    * Stage an auto-proposed candidate. Fail-closed against downgrading a
    * skill a human already owns: an existing `pinned`/`protected`/`active`

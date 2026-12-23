@@ -1,15 +1,17 @@
 import { isDeepStrictEqual } from "node:util";
 import { callerRunScope, runSearch, type LedgerSearchPort, type SearchActionCtx, type runSessionSearch } from "@spider/context";
 import type { Db } from "@spider/db-core";
-import { fitReply, pageLimit, searchLedger } from "@spider/ledger";
+import { emptyLedgerReply, fitReply, pageLimit, searchLedger } from "@spider/ledger";
 import type { SpiderArgs } from "../dispatch";
 import { toToolResult, type ToolResult } from "../result";
+import { processToolContent, scrubToolData, type SafetyConfig } from "../routing/safety";
 import type { LedgerGrant } from "./authority";
 
 export interface SearchHost {
   current?: () => LedgerGrant | undefined;
   sessionId: string;
   empty?: boolean;
+  safety: SafetyConfig;
   session(args: SpiderArgs, callerOnly: boolean, port?: LedgerSearchPort): ReturnType<typeof runSessionSearch>;
   repository(): SearchActionCtx;
 }
@@ -54,6 +56,9 @@ function historyCoverage(db: Db, project: string, session: string): "complete" |
 function searchPort(current: NonNullable<SearchHost["current"]>, initial: LedgerGrant): LedgerSearchPort {
   return request => {
     const grant = current();
+    try { initial.assertCanWrite(); } catch {
+      return budget => fitReply({ error: "Ledger search unavailable." }, budget);
+    }
     if (!grant || grant.db !== initial.db || !isDeepStrictEqual(grant.owner, initial.owner)) {
       return budget => fitReply({ error: "Ledger search unavailable." }, budget);
     }
@@ -87,7 +92,7 @@ export async function executeLedgerSearch(args: SpiderArgs, host: SearchHost): P
     if (args.on !== undefined) return failure("Ledger search does not support remote execution.");
     const ledgerSearch: LedgerSearchPort = initial && host.current ? searchPort(host.current, initial)
       : request => () => request.cursor !== undefined ? fitReply({ error: "Refresh the original search." })
-        : { content: [{ type: "text", text: "" }], details: { rows: [] } };
+        : emptyLedgerReply();
     // Never register a cwd or open a writer for a continuation. Even an
     // unrelated catalog write can advance the authority's index revision.
     let preview: SearchActionCtx | undefined;
@@ -106,7 +111,10 @@ export async function executeLedgerSearch(args: SpiderArgs, host: SearchHost): P
       },
     });
     const { text, details: rows, cursor, incomplete, unverified, isError } = result;
-    const reply = toToolResult({ text, details: { rows, cursor, incomplete, unverified }, isError });
+    const safeText = processToolContent(text, host.safety).content;
+    const safeRows = scrubToolData(rows, host.safety.secretScrub).value;
+    if (!Array.isArray(safeRows)) return failure("Search results unavailable.");
+    const reply = toToolResult({ text: safeText, details: { rows: safeRows, cursor, incomplete, unverified }, isError });
     return Buffer.byteLength(JSON.stringify(reply)) <= 8192 ? reply : failure("Result too large. Narrow the request.");
   } catch {
     return failure("Ledger search unavailable.");

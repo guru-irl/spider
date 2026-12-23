@@ -1,19 +1,20 @@
 import { expect, it } from 'vitest';
-import { loadPublishedSpacesARecipe, loadSpacesAFiles, replaySpacesARecipe } from './spaces-a-fixture.js';
+import { readFile } from 'node:fs/promises';
 import { parkFocusedTerminal } from '../../assets/pane/park.js';
 import { HerdrLabelContract } from '../contracts.js';
 import * as look from '../../assets/shared/look.js';
 import { middlePath } from '../../assets/shared/feed.js';
 
-for (const version of ['0.1.13', '0.1.16'] as const) {
-  it(`${version}: only the focused header parks once and session close still confirms`, async () => {
-    const recipe = loadPublishedSpacesARecipe(version);
-    const source = replaySpacesARecipe(version, loadSpacesAFiles(version), recipe.aFragments, recipe).pane!['main.js']!;
+  it('only the focused finished header parks once and session close still confirms', async () => {
+    const source = await readFile(new URL('../../assets/mods/spider-pane/main.js', import.meta.url), 'utf8');
+    const actionSource = (await readFile(new URL('../../assets/pane/actions.js', import.meta.url), 'utf8')).replace(/^import .*;\s*$/gm, '').replace(/^export /gm, '');
+    const actions = new Function('panePresentation', `${actionSource}; return { capturePaneAction, handlePaneCommand, paneActionPorts };`)(() => null);
     const commands: unknown[] = [], overlays: any[] = [];
     const terminal = { address: 't1', state: 'live' as const, labels: { 'spider.kind': 'session' } };
     const focus = { pane: 'p1', terminal: 't1' };
-    const ports = { View: class {}, ...look, middlePath, parkFocusedTerminal,
-      herdrApi: { focused: () => focus, terminals: () => [terminal] },
+    const host = { focused: () => focus, terminals: () => [terminal], panes: () => [{ pane: 'p1', terminal: 't1', tab: 'tab' }], spaces: () => [{ id: 's1', tabs: [{ id: 'tab' }] }], notify() {} };
+    const ports = { View: class {}, ...look, ...actions, initPaneHeaderProjection() {}, middlePath, parkFocusedTerminal,
+      herdrApi: host,
       props: () => ({ labelContract: HerdrLabelContract }), terminals: () => [terminal],
       run: (name: string, args: unknown) => { commands.push([name, args]); return null; },
       nextCommand: () => { ports.nextCommand = () => new Promise<string>(() => {}); return Promise.resolve('park'); },
@@ -33,4 +34,3 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
     expect(overlays).toHaveLength(1);
     expect(overlays[0].props.command).toEqual({ name: 'pane.close', args: { pane: 'p1' } });
   });
-}

@@ -1,49 +1,31 @@
-import { createPendingHandoffControl, pendingHandoffLifecycle } from "./pending-handoff";
-import { machineMoveEvidence } from "./machine-move-evidence";
-import { openFreezeJournal } from "./journal";
 import { watchSupervisorCatalog } from "./supervisor-catalog";
 import { lstatSync } from "node:fs";
-import { createHash } from "node:crypto";
 import { readFile, readdir, readlink } from "node:fs/promises";
-import { isAbsolute, join } from "node:path";
+import { join } from "node:path";
 import { assertTestConfigPath, openDbReadOnly } from "@spider/db-core";
 import type { HcClient, TerminalAddress } from "@spider/herdr";
 import type { HostingObservation } from "./hosting";
-import type { HostIntent, Clock, Diagnostic, IntercomLifecycle, Journal } from "./contracts";
+import type { HostIntent, Clock, IntercomLifecycle } from "./contracts";
 import { readLocal } from "@spider/db-core/roam/local-state";
 import type { BoxLocalOrigin } from "./session-control";
-import type { Probe, Readiness } from "@spider/db-core/roam/types";
-import { parseReadiness } from "@spider/db-core/roam/readiness";
+import type { Probe } from "@spider/db-core/roam/types";
 import { createHcClient } from "@spider/herdr/client/hc";
 import { bootIdChanged, inspectIdLock, localBootId } from "@spider/herdr/sessions/id-lock";
 import { createSessionLeases, type ProcessIdentity, type ProcessInventoryPorts, type ProcessProbe } from "@spider/herdr/sessions/lease";
 import { createProcessPresence } from "@spider/herdr/sessions/presence";
 import { withProcessLock } from "@spider/herdr/sessions/registry";
 import { createIntentStore } from "./intent";
-import { createExactLaunchAdapter, createProductionLocalExactHc, type LocalExactHc } from "./launcher";
-import { rememberHerdrPlacement, withDurablePlacement } from "./relocate/herdr-placement";
-import { localShellInspection, removeRestoredShells } from "./relocate/restored-shell";
-import { safeLaunchExit, type LaunchExit } from "./hosting-warning";
-import { safeCauseCode } from "./cause-codes";
-import type { LaunchInvocation } from "./supervisor";
 import { createLocalDiagnosticPorts } from "./local-diagnostics";
 import { loadHerdrConfig } from "./production-hub";
-import { createParticipantSupervisor, retireParticipantSessions, supervisorRetirementLifecycle } from "./participant-supervisor";
-import { openLocalRuntime, readLocalIdentity } from "./runtime";
-import { assertBoxEnrollment, participantCaptureInitialized, createRunningIntentAuthority, readReadiness } from "./session-control";
+import { openLocalRuntime } from "./runtime";
+import { assertBoxEnrollment, participantCaptureInitialized, createRunningIntentAuthority } from "./session-control";
 import { createNativeHostingOutcomeReader, observeHosting } from "./hosting";
-import { readPrivateBytes } from "./selected-files";
-import { createMachineIntercom } from "./intercom-runtime";
-import { createProductionIntercomMaintenance } from "./intercom-production";
-import type { LocalPairPorts } from "./intercom-local-ops";
-import { createTransport } from "./transport";
 import { invokeCli as invokeCoreCli } from "@spider/herdr/client/cli-transport";
 import { HerdrError, parseCore } from "@spider/herdr/client/parse";
 import { requireCoreAvailable } from "@spider/herdr/client/liveness";
-
-import { readSupervisorCorePin, supervisorCoreEnvironment, type SupervisorCorePin } from "./enrollment";
-import { readPause, readPauseGeneration, withAdmission } from "./maintenance";
-import { admitDeploy, readAdmission } from "./deploy-admission";
+import { supervisorCoreEnvironment, type SupervisorCorePin } from "./enrollment";
+import { readPauseGeneration, withAdmission } from "./maintenance";
+import { readAdmission } from "./deploy-admission";
 export async function withSupervisorSpawnAdmission<T>(root: string, generation: number, spawn: () => Promise<T>): Promise<T> {
   const admitted = await withAdmission(root, async () => {
     if (readPauseGeneration(root) !== generation) throw new HerdrError("maintenance-paused", "Maintenance generation changed");
@@ -88,28 +70,6 @@ export async function assertSupervisorCoreCurrent(core: SupervisorCore, signal?:
   }
 }
 
-async function recordedLaunchExit(journal: Journal, hc: LocalExactHc, client: Pick<HcClient, "get">,
-  intent: HostIntent, operationId: string, machineId: string): Promise<LaunchExit | undefined> {
-  try {
-    const actions = journal.read(operationId);
-    let index = -1;
-    for (let i = 0; i < actions.length; i++) if (actions[i].action === "exact-attempt") index = i;
-    if (index < 0) return undefined;
-    const attempt = actions[index].result.attemptId, current = actions.slice(index + 1);
-    const one = (action: string) => { const matches = current.filter(row => row.action === action); return matches.length === 1 ? matches[0].result : undefined; };
-    const core = one("exact-core")?.coreId, terminalId = one("exact-terminal")?.terminalId;
-    const text = (value: unknown): value is string => typeof value === "string" && value.length > 0 && value.length <= 256 && !/[\u0000-\u001f\u007f/]/.test(value);
-    if (!text(attempt) || !text(core) || !text(terminalId)) return undefined;
-    const signal = AbortSignal.timeout(5_000);
-    if (await hc.coreId(signal) !== core) return undefined;
-    const terminal = await client.get(terminalId as TerminalAddress, { signal });
-    if (await hc.coreId(signal) !== core || terminal.address !== terminalId || terminal.state !== "finished" ||
-        terminal.labels["spider.kind"] !== "session" || terminal.labels["spider.session"] !== intent.sessionId || terminal.labels["spider.machine"] !== machineId ||
-        terminal.labels["spider.roam.epoch"] !== String(intent.epoch) || terminal.labels["spider.roam.operation"] !== operationId ||
-        terminal.labels["spider.roam.attempt"] !== attempt || JSON.stringify(journal.read(operationId)) !== JSON.stringify(actions)) return undefined;
-    return safeLaunchExit(terminal);
-  } catch { return undefined; }
-}
 
 const supervisorClock: Clock = { now: () => Date.now(), later(ms, fn) { const timer = setTimeout(fn, ms); return () => clearTimeout(timer); } };
 type CoreLoss = "core-lost" | "core-pin-changed";
@@ -318,181 +278,4 @@ export function createProductionSupervisorConnection(input: { root: string; conf
     // The hub pushes revocation durably. An offline hub never stops an active home.
     return { kind: "accepted", reason: "ok", machineId: config.machineId };
   } };
-}
-
-export async function startProductionSupervisor(root: string, options: { system?: SupervisorSystemPorts; clock?: Clock;
-  intercomLocalPorts?: Omit<LocalPairPorts, "enrollBridge" | "inspectBridge" | "inspectFence"> } = {}): Promise<CoreBoundSupervisor> {
-  assertBoxEnrollment(readLocalIdentity(root));
-  return startCoreBoundSupervisor(readSupervisorCorePin(root), process.env, coreState => startEnrolledSupervisor(root, { ...options, coreState }), options.clock);
-}
-
-async function startEnrolledSupervisor(root: string, options: { coreState: SupervisorCore; system?: SupervisorSystemPorts; clock?: Clock;
-  intercomLocalPorts?: Omit<LocalPairPorts, "enrollBridge" | "inspectBridge" | "inspectFence"> }): Promise<{ stop(): Promise<void> }> {
-  const enrolled = readLocalIdentity(root);
-  assertBoxEnrollment(enrolled);
-  const platform = options.intercomLocalPorts;
-  if (platform && (platform.root !== root || platform.machineId !== enrolled.machineId)) throw new Error("machine-mismatch");
-  if (!participantCaptureReady(root, enrolled.machineId)) {
-    let active: { stop(): Promise<void> } | undefined, closed = false, checking: Promise<void> | undefined;
-    const timer = setInterval(() => {
-      if (closed || checking || active) return;
-      checking = (async () => { const current = readLocalIdentity(root); assertBoxEnrollment(current); if (participantCaptureReady(root, current.machineId)) active = await startEnrolledSupervisor(root, options); })()
-        .catch(() => undefined).finally(() => { checking = undefined; });
-    }, 1000);
-    return { async stop() { closed = true; clearInterval(timer); await checking; await active?.stop(); } };
-  }
-  const runtime = openLocalRuntime(root);
-  let dispose: (() => Promise<void>) | undefined;
-  try {
-    assertBoxEnrollment(runtime.config);
-    if (!options.system && process.platform !== "linux") throw new Error("hosting-platform-unsupported");
-    const herdr = loadHerdrConfig(root), system = options.system ?? productionSupervisorSystem(root, runtime.config.machineId);
-    const identity = await system.inventory.probe(process.pid);
-    if (identity.kind !== "live") throw new Error("process-identity-unavailable");
-    const core = options.coreState.identity;
-    const env: Readonly<NodeJS.ProcessEnv> = Object.freeze({ ...options.coreState.env, HC_SESSION: core.sessionNamespace, HC_SOCKET: core.socket,
-      SPIDER_GLOBAL_ROOT: root, PI_CODING_AGENT_DIR: herdr.agentDirectory });
-    const hc = createProductionLocalExactHc({ binary: options.coreState.pin.binary, env, probe: pid => system.inventory.probe(pid) }); dispose = () => hc.dispose();
-    const eventClient = createHcClient({ binary: options.coreState.pin.binary, env });
-    dispose = async () => { await Promise.all([hc.dispose(), eventClient.dispose()]); };
-    const clock = options.clock ?? { now: () => Date.now(), later(ms: number, fn: () => void) { const timer = setTimeout(fn, ms); return () => clearTimeout(timer); } };
-    const diagnostics = async (intent: HostIntent): Promise<readonly Diagnostic[]> => {
-      try {
-        const auth = readPrivateBytes(herdr.agentDirectory, "auth.json", runtime.config.limits.agentBytes);
-        if (!auth) throw new Error("missing-auth");
-        try { const parsed = JSON.parse(auth.toString("utf8")); if (!parsed || typeof parsed !== "object" || !Object.keys(parsed).length) throw new Error("missing-auth"); }
-        finally { auth.fill(0); }
-        const file = await readFile(intent.file); if (!file.length) throw new Error("session-file-invalid");
-        return [];
-      } catch { return [{ severity: "block", reason: "Hosting prerequisites need review", repairCommand: null }]; }
-    };
-    const authority = createRunningIntentAuthority(runtime.db);
-    const stop = createBoundedStop({ now: clock.now, async stopToken(id) { return authority.stopToken(id); },
-      async observe(id) {
-        const intent = await authority.get(id);
-        return intent?.desired === "stopped" ? owner(root, intent, system) : { kind: "uncertain" };
-      },
-      signal(pid, signal) { process.kill(pid, signal); },
-    });
-    const hosting = { db: runtime.db, journal: runtime.journal, authority, intents: createIntentStore(root),
-      machineId: runtime.config.machineId, hubMachineId: runtime.config.hubMachineId,
-      // Owner liveness is probed separately; every inspection must classify the execution terminal.
-      live: async () => false, terminalOutcome: createNativeHostingOutcomeReader(eventClient) };
-    const stopSessions = () => retireParticipantSessions(runtime.agent, stop.stop);
-    const recoveryTransport = createTransport({ binary: options.coreState.pin.binary, env, enrolled: runtime.config.peers });
-    const connection = createProductionSupervisorConnection({ root, config: runtime.config, globalDb: runtime.db, transport: recoveryTransport, stopSessions });
-    async function observeOwner(intent: HostIntent): Promise<Probe> {
-      const observed = await owner(root, intent, system);
-      if (observed.kind !== "live") return observed;
-      try {
-        const stored = readLocal<unknown>(runtime.db, "participant-ready", intent.sessionId);
-        if (!stored) return observed;
-        const ready = parseReadiness(stored), lock = await inspectIdLock(join(root, "herdr"), intent.sessionId);
-        if (ready.sessionId !== intent.sessionId || ready.epoch !== intent.epoch || ready.file !== intent.file || ready.cwd !== intent.cwd ||
-            ready.core !== core.coreId || !lock || lock.pendingOperationId !== null || lock.identity.pid !== observed.identity.pid ||
-            lock.identity.startIdentity !== observed.identity.startTime) return observed;
-        if (ready.origin === "hub-operation") {
-          if (lock.operationId !== ready.opId || JSON.stringify(readReadiness(runtime.journal, ready.opId)) !== JSON.stringify(ready)) return observed;
-        } else {
-          const origin = readLocal<BoxLocalOrigin>(runtime.db, "participant-origin", intent.sessionId);
-          if (ready.machineId !== runtime.config.machineId || !origin || origin.stopped || origin.pid !== lock.identity.pid ||
-              origin.startIdentity !== lock.identity.startIdentity) return observed;
-        }
-        const before = await eventClient.identity();
-        const terminal = await eventClient.get(ready.terminal as TerminalAddress, { timeoutMs: runtime.config.limits.controlMs });
-        const after = await eventClient.identity();
-        if (before.coreId !== ready.core || after.coreId !== ready.core || terminal.address !== ready.terminal || terminal.state !== "live" ||
-            terminal.labels["spider.kind"] !== "session" || terminal.labels["spider.session"] !== intent.sessionId ||
-            terminal.labels["spider.machine"] !== runtime.config.machineId || terminal.labels["spider.roam.epoch"] !== String(intent.epoch) ||
-            ready.origin === "hub-operation" && terminal.labels["spider.roam.operation"] !== ready.opId) return observed;
-        const confirmed = await owner(root, intent, system);
-        if (confirmed.kind === "live" && confirmed.identity.bootId === observed.identity.bootId && confirmed.identity.pid === observed.identity.pid &&
-            confirmed.identity.startTime === observed.identity.startTime && JSON.stringify(readLocal(runtime.db, "participant-ready", intent.sessionId)) === JSON.stringify(stored))
-          rememberHerdrPlacement(runtime.db, intent.sessionId, terminal.labels, true);
-      } catch { /* Placement is best effort; a failed lookup must not change owner liveness. */ }
-      return observed;
-    }
-    const supervisor = createParticipantSupervisor({ root, agent: runtime.agent, clock, diagnostics, connection, paused: () => !admitDeploy(root, "work"),
-      pauseGeneration: () => readPauseGeneration(root),
-      async identityCurrent() { const current = readLocalIdentity(root); return current.role === "box" && current.machineId === runtime.config.machineId && current.hubMachineId === runtime.config.hubMachineId && participantCaptureReady(root, current.machineId); },
-      events: createSupervisorEvents(runtime.db.raw.name, eventClient),
-      async beforeInspect(sessionId) { await observeHosting({ ...hosting, sessionId }); },
-      owner: observeOwner,
-      async launch(intent, operationId, mode, beforeSpawn: LaunchInvocation["beforeSpawn"] = async () => "pending", pauseGeneration?: number) {
-        const generation = pauseGeneration ?? readPauseGeneration(root);
-        if (generation === null || readPause(root) !== null) return { code: 3, reason: "maintenance-paused", operationId, home: null, epoch: intent.epoch, repairCommand: null, value: null };
-        const currentCore = await hc.coreId(new AbortController().signal);
-        const bytes = await readFile(intent.file), absolutePi = env.SPIDER_ROAM_PI;
-        if (!absolutePi || !isAbsolute(absolutePi)) throw new HerdrError("provisioned-pi-unavailable", "The provisioned pi is unavailable");
-        const durableHc = withDurablePlacement(hc, runtime.db);
-        const launchHc: LocalExactHc = { ...durableHc, run: (request, observer) =>
-          withSupervisorSpawnAdmission(root, generation, () => durableHc.run(request, observer)) };
-        const adapter = createExactLaunchAdapter({ journal: runtime.journal, hc: launchHc,
-          clock: { now: clock.now, async wait(ms, signal) { await new Promise<void>((done, reject) => { const timer = setTimeout(done, ms); signal.addEventListener("abort", () => { clearTimeout(timer); reject(new Error("aborted")); }, { once: true }); }); } },
-          base: { leases: system.inventory.leases, processInventory: system.inventory, processIdentity: { pid: process.pid, startIdentity: identity.startIdentity },
-            env, machineId: runtime.config.machineId, core: { coreId: currentCore, session: env.HC_SESSION ?? "", socket: env.HC_SOCKET ?? "" },
-            bootId: system.bootId, limits: system.limits, shell: system.shell ?? "/bin/sh", sessionBytes: runtime.config.limits.sessionBytes } });
-        let launched: Awaited<ReturnType<typeof adapter.launch>>;
-        try {
-          if (readPause(root) !== null) return { code: 3, reason: "maintenance-paused", operationId, home: null, epoch: intent.epoch, repairCommand: null, value: null };
-          launched = await adapter.launch({ sessionId: intent.sessionId, file: intent.file, cwd: intent.cwd, epoch: intent.epoch, moveId: intent.moveId,
-            pi: absolutePi, sha256: createHash("sha256").update(bytes).digest("hex"), operationId }, { mode: mode === "initial" ? "fresh" : "reconcile", beforeSpawn });
-        } catch (error) {
-          let beforeReadiness = false;
-          try { beforeReadiness = !readReadiness(runtime.journal, operationId); } catch { /* Missing diagnostic evidence does not alter the launch error. */ }
-          if (beforeReadiness) {
-            const launchExit = await recordedLaunchExit(runtime.journal, hc, eventClient, intent, operationId, runtime.config.machineId);
-            const cause = error && typeof error === "object" && "code" in error ? safeCauseCode(error.code) : undefined;
-            throw Object.assign(new Error("Participant launch failed"), { code: cause ?? "launch-unavailable",
-              launchExit: launchExit ?? { exitStatus: "exit-status-unavailable" } });
-          }
-          throw error;
-        }
-        if ("kind" in launched && launched.kind === "adopted-exited") {
-          const beforeReadiness = !readReadiness(runtime.journal, operationId);
-          const launchExit = beforeReadiness ? await recordedLaunchExit(runtime.journal, hc, eventClient, intent, operationId, runtime.config.machineId) : undefined;
-          return { code: 1, reason: "adopted-exited", operationId, home: null, epoch: intent.epoch, repairCommand: null, value: null,
-            ...(beforeReadiness ? { launchExit: launchExit ?? { exitStatus: "exit-status-unavailable" } } : {}) };
-        }
-        try {
-          const reply = runtime.journal.read(operationId).filter(row => row.action === "exact-terminal").at(-1);
-          const terminal = reply?.result.terminalId;
-          if (typeof terminal === "string" && "pid" in launched) {
-            const row = await invokeCoreCli(options.coreState.pin.binary,["get",terminal,"--json"],env,runtime.config.limits.replyBytes,undefined,{timeoutMs:runtime.config.limits.controlMs}) as {address?:unknown;state?:unknown;pid?:unknown};
-            const lock = await inspectIdLock(join(root,"herdr"),intent.sessionId), process = await system.inventory.probe(launched.pid);
-            if (row.address === terminal && row.state === "live" && row.pid === launched.pid &&
-                lock && lock.identity.pid === launched.pid && lock.identity.startIdentity === launched.startIdentity && lock.pendingOperationId === null &&
-                process.kind === "live" && process.startIdentity === launched.startIdentity && await hc.coreId(new AbortController().signal) === currentCore)
-              await removeRestoredShells({sessionId:intent.sessionId,replacement:terminal,coreId:currentCore,
-                core:()=>hc.coreId(new AbortController().signal),
-                invoke:argv=>invokeCoreCli(options.coreState.pin.binary,argv,env,runtime.config.limits.replyBytes,undefined,{timeoutMs:runtime.config.limits.controlMs}),
-                inspection:localShellInspection});
-          }
-        } catch { process.stderr.write("Roaming could not inspect restored terminals for cleanup.\n"); }
-        const ready = readReadiness(runtime.journal, operationId);
-        return { code: ready ? 0 : 3, reason: ready ? "ready" : "readiness-pending", operationId, home: null, epoch: intent.epoch, repairCommand: null, value: ready };
-      },
-      stop: stop.stop, cancelStop: stop.cancel,
-      async confirmExit(previous) {
-        const current = await system.inventory.probe(previous.pid);
-        return current.kind === "absent" || current.kind === "live" && current.startIdentity !== previous.startTime;
-      },
-      async notify() { /* Suspension is persisted by the supervisor and collected by the hub observer. */ },
-    });
-    if (platform && platform.machineId !== runtime.config.machineId) throw new Error("machine-mismatch");
-    const localPorts = platform && { machineId: platform.machineId, root: platform.root, home: platform.home, node: platform.node,
-      ssh: platform.ssh, keygen: platform.keygen, keyscan: platform.keyscan, sshUser: platform.sshUser, recipe: platform.recipe,
-      systemctl: platform.systemctl, run: platform.run, process: platform.process, cgroup: platform.cgroup };
-    const direct = runtime.config.intercom.routes.filter(route => route.kind === "direct").map(route => route.peer);
-    const machineIntercom = runtime.config.intercom.enabled ? createMachineIntercom({ root, globalDb: runtime.db, config: runtime.config, roamingEnabled: () => readLocalIdentity(root).enabled,
-      ...machineMoveEvidence({ db: runtime.db, config: runtime.config, journal: openFreezeJournal(join(root, "roam", "journal.db")), transport: createTransport({ binary: options.coreState.pin.binary, env, enrolled: runtime.config.peers }) }),
-      agentDir: herdr.agentDirectory, clock, env, directPeers: direct, transport: createTransport({ binary: options.coreState.pin.binary, env, enrolled: direct }),
-      ...createProductionIntercomMaintenance({ root, config: runtime.config, binary: options.coreState.pin.binary, env, localPorts }) }) : undefined;
-    const intercom = supervisorRetirementLifecycle(root, runtime.config, stopSessions, pendingHandoffLifecycle(root, createPendingHandoffControl({ root: join(root, "herdr"), journal: runtime.journal,
-      authority, inventory: system.inventory, identity: { pid: process.pid, startIdentity: identity.startIdentity }, bootId: system.bootId }), machineIntercom));
-    const running = await runLockedSupervisor({ root, supervisor, intercom,
-      identity: { pid: process.pid, startIdentity: identity.startIdentity }, probe: pid => system.inventory.probe(pid) });
-    let stopping: Promise<void> | undefined;
-    return { stop() { return stopping ??= (async () => { try { await running.stop(); } finally { await dispose?.(); runtime.close(); } })(); } };
-  } catch (error) { await dispose?.(); runtime.close(); throw error; }
 }

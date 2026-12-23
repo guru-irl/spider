@@ -27,7 +27,7 @@ This package does not:
 | `migrate.ts` | Applies the full schema to a fresh database (`user_version` 0). For an existing database, it runs the steps in `GLOBAL_MIGRATIONS`, `REPO_MIGRATIONS` or `WORKTREE_MIGRATIONS` up to `SCHEMA_VERSION`, inside one transaction. Also maps the deprecated `"project"` scope to `"worktree"`. |
 | `registry.ts` | Resolves a worktree's key and paths from a working directory (`worktreeRoot`, using `git rev-parse --show-toplevel` when available). Resolves its separate repo key with `git rev-parse --git-common-dir`. Opens and migrates the global, repo, and worktree databases, and upserts rows into the `projects` table. |
 | `bindings.ts` | Reads and writes `session_bindings` (global tier) with `bindSession`, `unbindSession` and `getBinding`. `/bind` uses these functions. |
-| `events.ts` | Appends rows to `run_events` and `events` (both in the worktree tier), exposes an in-process `bus` for the same events, and reads them back (`listEvents`, `eventCountsByTool`). |
+| `events.ts` | Appends rows to `run_events` and `events` (both in the worktree tier), exposes an in-process `bus` for the same events, and reads them back (`listEvents`). |
 | `paths.ts` | Computes the global root (`~/.pi/agent/spider`), the worktree root's `.spider` directory, the repo root (`<git-common-dir>/spider`, `undefined` outside a git repo), and their `scratch`/`logs` subdirectories. |
 | `index.ts` | Re-exports the public API listed below. |
 
@@ -65,7 +65,6 @@ All exports come from `src/index.ts`.
 | `bus` | `events.ts` | In-process pub/sub. `on(listener)` subscribes and returns an unsubscribe function. `emit(event)` notifies every listener, and one listener's error does not stop the others. |
 | `appendEvent(db, e)` | `events.ts` | Inserts a row into the `events` table, which records routing and tracking, and emits a `tool_intent`/`tool_result` event on `bus`. |
 | `listEvents(db, opts?)` | `events.ts` | Reads rows from `events`. Optional filters are `tool`, `phase` or both, plus an optional `limit`. |
-| `eventCountsByTool(db)` | `events.ts` | Returns per-tool row counts from `events`. |
 | `RunEvent` (type) | `events.ts` | `{ runId?, sessionId, ts, type, tool?, summary?, payload? }`. |
 | `EventRow` (type) | `events.ts` | `{ sessionId, ts, phase, tool, description?, added?, removed?, flagged?, payload? }`. |
 
@@ -81,7 +80,7 @@ A `spider` action can use memory, Ledger work, content search or index, or subag
 - `openDb` sets `journal_mode = WAL`, `synchronous = NORMAL`, `foreign_keys = ON`, and a 30 second `busy_timeout`, and passes the same 30 second timeout to the `better-sqlite3` constructor.
 - `withRetry` waits between attempts with a synchronous busy-wait loop (`while (Date.now() - start < delay) {}`), not an async sleep. It blocks the calling thread while it waits.
 - `Db.loadVec()` loads the `sqlite-vec` extension only when first called, and is idempotent per instance. That first call also runs `CREATE VIRTUAL TABLE IF NOT EXISTS vectors USING vec0(embedding float[384])`. Later calls on the same `Db` are no-ops.
-- The repo schema and the worktree schema each define their own plain `vector_map` table. These are two separate tables in two separate files, not one shared table. Per its comment, the table has a BLOB column that holds raw little-endian float32 values, for brute-force cosine similarity and for re-embedding from source. Both tables are separate from the `vectors` vec0 virtual table that `loadVec()` creates. `db-core` defines all of these tables. It does not decide which one a caller uses.
+- The repo schema and the worktree schema each define their own plain `vector_map` table. These are two separate tables in two separate files, not one shared table. Each BLOB column holds raw little-endian float32 values for native index repair. Both tables are separate from the `vectors` vec0 virtual table that `loadVec()` creates. `db-core` defines all of these tables. It does not decide which one a caller uses.
 - All three scopes have incremental migration steps (`GLOBAL_MIGRATIONS`, `REPO_MIGRATIONS`, `WORKTREE_MIGRATIONS`). Each step is keyed by the version it brings that database to. The split into repo and worktree tiers (schema version 7) adds no DDL to `REPO_MIGRATIONS` or `WORKTREE_MIGRATIONS` at that version. A fresh database at v7 is created directly from `REPO_SCHEMA` or `WORKTREE_SCHEMA`, not migrated there step by step.
 - `close()` tries `wal_checkpoint(TRUNCATE)` before it closes the connection. It ignores errors from the checkpoint, because WAL may not be active.
 - For tests, this package also exports a separate subpath, `@spider/db-core/testutil` (`scratchDbPath`, `cleanupScratch`). It is not part of `index.ts`. It writes scratch databases under `packages/db-core/.spider/scratch/<pid>/`, one subdirectory per process, and never under a system temp directory.

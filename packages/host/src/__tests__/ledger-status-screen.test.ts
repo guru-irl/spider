@@ -1,6 +1,6 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
-import type { ExtensionUIContext, Theme } from "@earendil-works/pi-coding-agent";
+import type { ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences, visibleWidth, type Component, type TUI } from "@earendil-works/pi-tui";
 import { addRoamSchema } from "@spider/db-core/roam/schema";
 import { scratchDbPath } from "@spider/db-core/testutil";
@@ -14,11 +14,13 @@ import {
   installLedgerReviewSchema,
   installLedgerSnapshotSchema,
 } from "@spider/db-core";
-import { expect, it, onTestFinished } from "vitest";
+import { expect, it, onTestFinished, vi } from "vitest";
 import { commitChange } from "@spider/ledger";
+import { accentFixtureTheme } from "./fixtures/accent-theme";
 import { mountLedgerStatusScreen, type StatusSelection, type StatusTarget } from "../ledger/status-screen";
+import type { ReportProgress } from "../ledger/report-flow";
 
-const owner = { project: "example", sessionId: "parent", home: "native" } as const;
+const owner = { project: "example", sessionId: "parent" } as const;
 const add = (goal: string) => ({ op: "add", operationId: goal, goal, doneWhen: `Verified ${goal}`, next: "Check release" } as const);
 const esc = "\x1b", right = "\x1b[C", left = "\x1b[D", down = "\x1b[B";
 
@@ -38,50 +40,57 @@ function fixture() {
   installLedgerSnapshotSchema(db);
   installLedgerPublicationSchema(db);
   const { id } = commitChange(db, owner, add("Ship"));
-  const selection: StatusSelection = { db, owner, ownerLabel: "River", draft: "idle",
+  const selection: StatusSelection = { db, owner,
     reader: { kind: "human", readerId: "viewer", project: owner.project, sessionId: owner.sessionId, indexRevision: 1 } };
-  function publish(version: number, count = 1, label = "Proof", goal = "Ship") {
+  function publish(version: number, count = 1, label = "Proof", goal = "Ship", options: {
+    overview?: string; unresolved?: number; pausedCount?: number; corrects?: string;
+    lastReference?: { id: string; label: string; destination: string };
+    work?: Record<number, Record<string, string>>;
+  } = {}) {
     const report = `report-${version}`;
-    db.prepare(`INSERT INTO ledger_publications VALUES(?, 'example', 'parent', ?, ?, 1, ?, ?, 3, 0, NULL)`)
-      .run(report, version, report, `2026-01-0${version}T12:00:00Z`, `Release ${version}`);
+    db.prepare(`INSERT INTO ledger_publications VALUES(?, 'example', 'parent', ?, ?, 1, ?, ?, ?, ?, ?)`)
+      .run(report, version, report, `2026-01-0${version}T12:00:00Z`, options.overview ?? `Release ${version}`, options.unresolved ?? 3, options.pausedCount ?? 0, options.corrects ?? null);
     const insert = db.prepare("INSERT INTO ledger_report_sections(publication_id,position,section_id,payload) VALUES(?,?,?,?)");
-    insert.run(report, 0, "overview", JSON.stringify({ kind: "overview", text: `Release ${version}` }));
+    insert.run(report, 0, "overview", JSON.stringify({ kind: "overview", text: options.overview ?? `Release ${version}` }));
     for (let i = 1; i <= count; i++) {
       const work = i === 1 ? id : `work-${i}`;
       insert.run(report, i, work, JSON.stringify({ kind: "section", id: work, state: "ongoing", goal: i === 1 ? goal : `Task ${i}`,
-        text: `Update ${version}.${i}`, nextAction: "Verify", references: Array.from({ length: i === 1 ? 6 : 0 }, (_, n) => ({
+        text: `Update ${version}.${i}`, nextAction: "Verify", references: i === count && options.lastReference ? [options.lastReference] : Array.from({ length: i === 1 ? 6 : 0 }, (_, n) => ({
           id: `ref-${n}`, label: `${n} ${label}`, destination: n ? "file:///private/archive" : `https://example.org/v${version}`,
-        })) }));
+        })), ...options.work?.[i] }));
     }
   }
   return { db, selection, publish, id };
 }
 
-function panel(authorize: () => StatusSelection | undefined) {
+function panel(authorize: () => StatusSelection | undefined, theme = accentFixtureTheme(), onPublished?: () => void) {
+  const controller = new AbortController();
+  onTestFinished(() => controller.abort());
   let component!: Component;
-  let refresh: (() => void) | undefined;
-  let closed = false;
+  let refresh: (() => false | void) | undefined, minute: (() => void) | undefined;
+  let closed = false, renders = 0;
   const terminal = { rows: 36, columns: 100 };
-  const tui = { terminal, requestRender() {} } as unknown as TUI;
-  const theme = { fg: (_: string, text: string) => text, bold: (text: string) => text } as Theme;
+  const tui = { terminal, requestRender() { renders++; } } as unknown as TUI;
   const ui: Pick<ExtensionUIContext, "custom"> = {
     custom: (factory, options) => new Promise(resolve => {
       expect(options?.overlay).toBe(true);
       component = factory(tui, theme, {} as never, value => { closed = true; resolve(value); }) as Component;
     }),
   };
-  const done = mountLedgerStatusScreen(ui, { authorize, subscribe(listener) {
+  const done = mountLedgerStatusScreen(ui, { authorize, onPublished, signal: controller.signal, subscribe(listener, repaint) {
     refresh = listener;
-    return () => { refresh = undefined; };
+    minute = repaint;
+    return () => { refresh = minute = undefined; };
   } });
-  const text = (width = terminal.columns) => {
+  const render = (width = terminal.columns) => {
     const lines = component.render(width);
     expect(lines.length).toBeLessThanOrEqual(terminal.rows);
     expect(lines.every(line => visibleWidth(line) <= width)).toBe(true);
-    return stripTerminalSequences(lines.join("\n"));
+    return lines;
   };
+  const text = (width = terminal.columns) => stripTerminalSequences(render(width).join("\n"));
   const press = (...keys: string[]) => { for (const key of keys) component.handleInput?.(key); return text(); };
-  return { press, text, terminal, refresh: () => refresh?.(), async close() {
+  return { press, text, render, terminal, refresh: () => refresh?.(), minute: () => minute?.(), renders: () => renders, async close() {
     press(esc);
     expect(closed).toBe(true);
     await done;
@@ -89,25 +98,188 @@ function panel(authorize: () => StatusSelection | undefined) {
   } };
 }
 
-it("opens the latest milestone, pages sections and retains the selected dated version after publication", async () => {
+it("repaints the report age on the minute without a data read", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  onTestFinished(() => { vi.useRealTimers(); });
+  vi.setSystemTime(new Date("2026-01-01T12:00:00Z"));
+  const { db, selection, publish } = fixture();
+  publish(1);
+  const p = panel(() => selection);
+  expect(p.text()).toContain("just now");
+  const before = p.renders();
+  const prepare = vi.spyOn(db, "prepare");
+  onTestFinished(() => prepare.mockRestore());
+  vi.setSystemTime(new Date("2026-01-01T12:01:00Z"));
+  p.minute();
+  expect(p.renders()).toBe(before + 1);
+  expect(prepare).not.toHaveBeenCalled();
+  expect(p.text()).toContain("1 minute ago");
+  await p.close();
+});
+
+it("shows only failures newer than the report while keeping its age at every width", async () => {
+  const { selection, publish } = fixture();
+  publish(1);
+  vi.useFakeTimers({ toFake: ["Date"] });
+  onTestFinished(() => { vi.useRealTimers(); });
+  vi.setSystemTime(new Date("2026-01-01T13:00:00Z"));
+  let progress: ReportProgress = {
+    kind: "failed", reason: "Old failure", at: Date.parse("2026-01-01T11:00:00Z"), attempt: new AbortController().signal,
+  };
+  selection.refresh = { progress: () => progress, subscribe: () => () => {}, request: () => undefined };
+  const p = panel(() => selection);
+  expect(p.text()).not.toContain("Old failure");
+  expect(p.text()).toContain("1 hour ago");
+  progress = { kind: "failed", reason: "New failure", at: Date.parse("2026-01-01T12:30:00Z"), attempt: new AbortController().signal };
+  for (const height of [12, 24, 44]) {
+    p.terminal.rows = height;
+    for (const width of [40, 58, 78, 130]) {
+      const text = p.text(width);
+      expect(text).toContain("Couldn't write the report");
+      expect(text).toContain("New failure");
+      expect(text).toContain("1 hour ago");
+    }
+  }
+  await p.close();
+});
+
+it("hides an unsolicited failure without a report, but shows the failure of this screen's refresh", async () => {
+  const { selection } = fixture();
+  const attempt = new AbortController().signal;
+  let progress: ReportProgress = {
+    kind: "failed", reason: "No report model is available.", at: 100, attempt: new AbortController().signal,
+  };
+  selection.refresh = {
+    progress: () => progress, subscribe: () => () => {},
+    request: () => { progress = { kind: "requested", attempt }; return undefined; },
+  };
+  const p = panel(() => selection);
+  expect(p.text()).not.toContain("No report model");
+  p.press("r");
+  progress = { kind: "failed", reason: "No report model is available.", at: 101, attempt };
+  expect(p.text()).toContain("No report model");
+  progress = { kind: "failed", reason: "Another automatic failure", at: 102, attempt: new AbortController().signal };
+  expect(p.text()).not.toContain("Another automatic failure");
+  await p.close();
+});
+
+it("shows a refused refresh reason without replacing the existing report age", async () => {
+  const { selection, publish } = fixture();
+  publish(1);
+  vi.useFakeTimers({ toFake: ["Date"] });
+  onTestFinished(() => { vi.useRealTimers(); });
+  vi.setSystemTime(new Date("2026-01-01T13:00:00Z"));
+  const progress: ReportProgress = { kind: "idle" };
+  selection.refresh = { progress: () => progress, subscribe: () => () => {},
+    request: () => ({ kind: "failed", reason: "Status access unavailable." }) };
+  const p = panel(() => selection);
+  const text = p.press("r");
+  expect(text).toContain("Status access unavailable.");
+  expect(text).toContain("1 hour ago");
+  await p.close();
+});
+
+it("clears an up-to-date receipt when facts change, including in history", async () => {
+  const { selection, publish } = fixture();
+  publish(1);
+  vi.useFakeTimers({ toFake: ["Date"] });
+  onTestFinished(() => { vi.useRealTimers(); });
+  vi.setSystemTime(new Date("2026-01-01T13:00:00Z"));
+  const progress: ReportProgress = { kind: "idle" };
+  selection.refresh = { progress: () => progress, subscribe: () => () => {}, request: () => ({ kind: "current" }) };
+  const p = panel(() => selection);
+  expect(p.press("r")).toContain("Already up to date");
+  selection.draftPending = true;
+  p.refresh();
+  expect(p.text()).not.toContain("Already up to date");
+  expect(p.text()).toContain("Draft pending");
+  expect(p.text()).toContain("1 hour ago");
+  expect(p.press("r")).toContain("Already up to date");
+  p.press("h");
+  publish(2);
+  p.refresh();
+  expect(p.press(esc)).not.toContain("Already up to date");
+  expect(p.text()).toContain("Release 2");
+  await p.close();
+});
+
+it("reconciles publication while history is open without repainting progress", async () => {
+  const { selection, publish } = fixture();
+  publish(1);
+  let notify!: () => void, published = 0;
+  let progress: ReportProgress = { kind: "idle" };
+  selection.refresh = { progress: () => progress, subscribe: listener => { notify = listener; return () => {}; }, request: () => undefined };
+  const p = panel(() => selection, accentFixtureTheme(), () => { published++; });
+  p.press("h");
+  let renders = p.renders();
+  progress = { kind: "writing" };
+  notify();
+  expect(p.renders()).toBe(renders);
+  progress = { kind: "published" };
+  notify();
+  expect(p.renders()).toBe(renders);
+  expect(published).toBe(1);
+  p.press(esc);
+  progress = { kind: "writing" };
+  renders = p.renders();
+  notify();
+  expect(p.renders()).toBe(renders + 1);
+  publish(2);
+  progress = { kind: "published" };
+  notify();
+  expect(published).toBe(2);
+  expect(p.text()).toContain("Release 1");
+  p.refresh();
+  expect(p.text()).toContain("Release 2");
+  await p.close();
+});
+
+it("opens the full latest report and retains the selected dated version after publication", async () => {
   const { db, selection, publish } = fixture();
   for (let i = 1; i <= 6; i++) publish(i, i === 6 ? 6 : 1);
   commitChange(db, owner, add("Later"));
   const p = panel(() => selection);
-  for (const label of ["Release 6", "2026-01-06", "Newer facts", "3 unresolved", "Update 6.1"]) expect(p.text()).toContain(label);
-  expect(p.text()).not.toMatch(/Update 6.6|Release 5|Proof/);
-  expect(p.press(right)).toContain("Update 6.6");
-  expect(p.press(left)).toContain("Release 6");
-  expect(p.press("h")).toContain("2026-01-05");
+  for (const label of ["Release 6", "facts changed since", "3 to review", "Update 6.1", "Update 6.6"]) expect(p.text()).toContain(label);
+  expect(p.text()).not.toMatch(/2026-01-06|Release 5|Proof|←→ page/);
+  expect(p.press("h")).toContain("Jan 5");
   expect(p.text()).not.toContain("Release 1");
   expect(p.press(right)).toContain("Release 1");
   p.press(left, down);
   publish(7);
   selection.reader.indexRevision++;
   p.refresh();
-  expect(p.press("\r")).toContain("Update 5.1");
+  const earlier = p.press("\r");
+  expect(earlier).toContain("Update 5.1");
+  expect(earlier).toMatch(/Jan 5, \d\d:\d\d.*earlier report/);
   expect(p.press(esc, "\r")).toContain("Update 5.1");
   expect(p.press(esc, esc)).toContain("Release 7");
+  await p.close();
+});
+
+it("seeks a selected history report in the same snapshot as its page", async () => {
+  const { db, selection, publish } = fixture();
+  for (let i = 1; i <= 6; i++) publish(i);
+  const p = panel(() => selection);
+  p.press("h", down, down, down, down); // Version 2, the last row of the first page.
+  publish(7);
+  const writer = openDb(db.raw.name);
+  const prepare = db.prepare.bind(db);
+  let inserted = false;
+  const spy = vi.spyOn(db, "prepare").mockImplementation((sql: string) => {
+    if (!inserted && sql.includes("SELECT version+1 AS anchor")) {
+      inserted = true;
+      writer.prepare(`INSERT INTO ledger_publications VALUES
+        ('report-8','example','parent',8,'report-8',1,'2026-01-08T12:00:00Z','Release 8',0,0,NULL)`).run();
+    }
+    return prepare(sql);
+  });
+  onTestFinished(() => { spy.mockRestore(); writer.close(); });
+  selection.reader.indexRevision++;
+  p.refresh();
+  expect(inserted).toBe(true);
+  expect(p.text()).toContain("Release 2");
+  expect(p.text()).not.toContain("Status unavailable");
+  p.press(esc);
   await p.close();
 });
 
@@ -116,12 +288,12 @@ it("follows only explicit historical IDs, pages evidence and keeps tracked PRs s
   publish(1); publish(2);
   const targets: StatusTarget[] = [];
   selection.navigate = target => { targets.push(target); };
-  selection.pullRequests = () => ({ rows: [{ label: "#9", title: "Live change", url: "https://example.org/current", draft: false }] });
+  selection.pullRequests = () => [{ label: "#9", title: "Live change", url: "https://example.org/current", draft: false }];
   const ro = openDbReadOnly(db.raw.name);
   if (!ro) throw new Error("Missing replica");
   try {
     const p = panel(() => ({ ...selection, db: ro }));
-    expect(p.press("h", down, "\r", down, "v")).toContain("0 Proof");
+    expect(p.press("h", down, "\r", "v")).toContain("0 Proof");
     expect(p.text()).not.toMatch(/Live change|private|5 Proof|current/);
     expect(targets).toEqual([]);
     expect(p.press(right)).toContain("5 Proof");
@@ -139,16 +311,15 @@ it("shows current blockers while drafting without replacing or writing the last 
   const { db, selection, publish, id } = fixture();
   commitChange(db, owner, { op: "record", id, expectedRevision: 1, operationId: "start", checkpoint: "Ready" });
   commitChange(db, owner, { op: "block", id, expectedRevision: 2, operationId: "wait", reason: "No approval", waitingFor: "Editor", next: "Ask" });
-  selection.draft = "pending";
+  selection.draftPending = true;
   const p = panel(() => selection);
   expect(p.text()).toContain("pending");
   expect(p.text()).toContain("No approval");
   publish(1);
   const changes = () => db.prepare("SELECT total_changes() AS n").get();
   const before = changes();
-  selection.draft = "unavailable";
   p.refresh();
-  for (const label of ["Draft unavailable", "Release 1", "No approval"]) expect(p.text()).toContain(label);
+  for (const label of ["Draft pending", "Release 1", "No approval"]) expect(p.text()).toContain(label);
   await p.close();
   expect(changes()).toEqual(before);
 });
@@ -160,10 +331,10 @@ it("clears stale targets on selection changes, loss of access or a failed read",
   selection.navigate = target => { targets.push(target); };
   let current: StatusSelection | undefined = selection;
   const p = panel(() => current);
-  p.press(down, "v");
+  p.press("v");
   current = { ...selection, owner: { ...owner, sessionId: "other" }, reader: { ...selection.reader, sessionId: "other", incomplete: true } };
   expect(p.press("\r")).not.toMatch(/Proof|Release 1/);
-  expect(p.text()).toContain("Incomplete");
+  expect(p.text()).toContain("incomplete");
   current = selection;
   p.refresh();
   p.press(down);
@@ -173,19 +344,57 @@ it("clears stale targets on selection changes, loss of access or a failed read",
   expect(targets).toEqual([]);
   current = { ...selection, pullRequests() { throw new Error("private error"); } };
   expect(p.press("\r", "p")).not.toContain("private");
-  expect(p.press(esc)).toContain("Release 1");
+  expect(p.text()).toContain("Release 1");
   await p.close();
 });
 
-it("reassembles only on request and keeps the selected item visible in a narrow pane", async () => {
+it("reads large historical pages once while keeping copied table rows and last evidence", async () => {
+  const { db, selection, publish } = fixture();
+  publish(1, 66, "界".repeat(800), "Historical ship", {
+    lastReference: { id: "last-ref", label: "Last copied proof", destination: "https://example.org/last" },
+    work: { 5: { state: "abandoned" }, 22: { state: "abandoned" }, 62: { state: "abandoned" },
+      66: { goal: "Final historical task" } },
+  });
+  publish(2);
+  selection.table = true;
+  const targets: StatusTarget[] = [];
+  selection.navigate = target => { targets.push(target); };
+  const prepare = db.prepare.bind(db);
+  let reportReads = 0;
+  const spy = vi.spyOn(db, "prepare").mockImplementation((sql: string) => {
+    if (sql.includes("substr(s.payload, CASE WHEN")) reportReads++;
+    return prepare(sql);
+  });
+  onTestFinished(() => spy.mockRestore());
+  const p = panel(() => selection);
+  p.terminal.rows = 400;
+  p.press("h", down);
+  reportReads = 0;
+  const first = p.press("\r");
+  expect(reportReads).toBe(1);
+  expect(first).toContain("Historical ship");
+  expect(first).toContain("Update 1.61");
+  expect(first).not.toContain("Update 1.5\n");
+  reportReads = 0;
+  const later = p.press(right);
+  expect(reportReads).toBe(1);
+  expect(later).toContain("Final historical task");
+  expect(later).toContain("3 closed items");
+  expect(later).not.toContain("Task 62");
+  expect(p.press(down, down, down, "v")).toContain("Last copied proof");
+  p.press("\r");
+  expect(targets).toEqual([{ kind: "reference", reportId: "report-1", workId: "work-66", referenceId: "last-ref" }]);
+  p.press(esc, esc, esc);
+  await p.close();
+});
+
+it("reassembles split sections before first paint and keeps narrow evidence reachable", async () => {
   const { selection, publish } = fixture();
   publish(1, 1, "界".repeat(380));
   const p = panel(() => selection);
   expect(p.text()).toContain("Release 1");
-  expect(p.press(right)).toContain("Continue");
-  expect(p.text()).not.toMatch(/references|destination|Update 1.1/);
-  for (let i = 0; i < 12 && p.text().includes("Continue"); i++) p.press(right);
   expect(p.text()).toContain("Update 1.1");
+  expect(p.text()).not.toMatch(/Continue|references|destination/);
   p.terminal.rows = 7;
   p.terminal.columns = 22;
   expect(p.press("v", down)).toContain("1 界");
@@ -205,28 +414,291 @@ it("keeps a later history page and evidence selection through a refresh", async 
   selection.reader.indexRevision++;
   p.refresh();
   expect(p.press("\r")).toContain("Update 1.1");
-  p.press(down, "v", right);
+  p.press("v", right);
+  publish(8);
+  selection.reader.indexRevision++;
   p.refresh();
+  expect(p.text()).toContain("5 Proof");
   p.press("\r");
   expect(targets).toEqual([{ kind: "reference", reportId: "report-1", workId: id, referenceId: "ref-5" }]);
-  expect(p.press(esc, esc, left)).toContain("Release 7");
+  expect(p.press(esc, esc, left)).toContain("Release 8");
   p.press(esc);
+  await p.close();
+});
+
+it("returns to the first evidence page when the saved offset no longer has rows", async () => {
+  const { db, selection, publish, id } = fixture();
+  publish(1);
+  const p = panel(() => selection);
+  expect(p.press("v", right)).toContain("5 Proof");
+  const { position, payload } = db.prepare(`SELECT position, json_remove(payload,'$.references[5]') AS payload
+    FROM ledger_report_sections WHERE publication_id='report-1' AND section_id=?`).get(id) as { position: number; payload: string };
+  db.prepare("DELETE FROM ledger_report_sections WHERE publication_id='report-1' AND section_id=?").run(id);
+  db.prepare("INSERT INTO ledger_report_sections(publication_id,position,section_id,payload) VALUES('report-1',?,?,?)").run(position, id, payload);
+  p.refresh();
+  expect(p.text()).toContain("Published evidence");
+  expect(p.text()).toContain("0 Proof");
+  expect(p.text()).not.toContain("← page");
+  expect(p.press(esc)).toContain("Release 1");
   await p.close();
 });
 
 it("retains a later section when work moves on, without replaying stale cursors", async () => {
   const { db, selection, publish } = fixture();
-  publish(1, 6);
+  publish(1, 61);
   const targets: StatusTarget[] = [];
   selection.navigate = target => { targets.push(target); };
   const p = panel(() => selection);
-  expect(p.press(right, down)).toContain("Update 1.6");
+  expect(p.text()).toContain("→ page");
+  expect(p.text()).not.toContain("Update 1.60");
+  expect(p.press(right)).toContain("Update 1.60");
   commitChange(db, owner, add("Move"));
   p.refresh();
-  expect(p.text()).toContain("Newer facts");
+  expect(p.text()).toContain("facts changed since");
   p.press("\r");
-  expect(targets).toEqual([{ kind: "work", reportId: "report-1", workId: "work-6" }]);
+  expect(targets).toEqual([{ kind: "work", reportId: "report-1", workId: "work-60" }]);
   expect(p.press(left)).toContain("Release 1");
+  await p.close();
+});
+
+it("keeps the scrolled report in place on an owner update without rendering from paint", async () => {
+  const { selection, publish } = fixture();
+  const work = { 1: { text: `First detail. ${"extra words ".repeat(55)}Final detail.` } };
+  publish(1, 1, "Proof", "Ship", { work });
+  const p = panel(() => selection);
+  p.terminal.rows = 12;
+  p.terminal.columns = 40;
+  const opened = p.text();
+  const scrolled = p.press("\x1b[6~");
+  expect(scrolled).not.toBe(opened);
+  publish(2, 1, "Proof", "Ship", { work });
+  selection.reader.indexRevision++;
+  const beforePaint = p.renders();
+  p.text();
+  expect(p.renders()).toBe(beforePaint);
+  p.refresh();
+  const body = (text: string) => text.split("\n").filter(line => !line.includes("Status")).join("\n");
+  expect(body(p.text())).toBe(body(scrolled));
+  await p.close();
+});
+
+it("retains history page three and both directions after a publication", async () => {
+  const { selection, publish } = fixture();
+  for (let i = 1; i <= 16; i++) publish(i);
+  const p = panel(() => selection);
+  expect(p.press("h", right, right)).toContain("Release 6");
+  publish(17);
+  selection.reader.indexRevision++;
+  p.refresh();
+  expect(p.text()).toContain("Release 6");
+  const previous = p.press(left);
+  expect(previous).toContain("Release 11");
+  expect(previous).not.toContain("Release 17");
+  expect(p.press(right)).toContain("Release 6");
+  expect(p.press("\r")).toContain("Update 6.1");
+  expect(p.press(esc)).toContain("Release 6");
+  p.press(esc);
+  await p.close();
+});
+
+it("keeps page three of a report and its previous page across publication", async () => {
+  const { selection, publish } = fixture();
+  publish(1, 180);
+  const targets: StatusTarget[] = [];
+  selection.navigate = target => { targets.push(target); };
+  const p = panel(() => selection);
+  expect(p.press(right, right)).toContain("Update 1.120");
+  publish(2, 180);
+  selection.reader.indexRevision++;
+  p.refresh();
+  expect(p.text()).toContain("Update 2.120");
+  expect(p.press(left)).toContain("Update 2.60");
+  expect(p.press(right)).toContain("Update 2.120");
+  p.press("\r");
+  expect(targets).toEqual([{ kind: "work", reportId: "report-2", workId: "work-120" }]);
+  await p.close();
+});
+
+it("keeps every blocker reachable and the selected blocker across an owner write", async () => {
+  const { db, selection, publish } = fixture();
+  publish(1);
+  for (let i = 0; i < 12; i++) {
+    const work = commitChange(db, owner, add(`Blocker item ${i}`));
+    const started = commitChange(db, owner, { op: "record", id: work.id, expectedRevision: work.revision,
+      operationId: `start-all-${i}`, checkpoint: "Started" });
+    commitChange(db, owner, { op: "block", id: work.id, expectedRevision: started.revision,
+      operationId: `block-all-${i}`, reason: `Waiting ${i}`, waitingFor: "Approval", next: `Ask ${i}` });
+  }
+  const ordered = db.prepare(`SELECT goal FROM ledger_work WHERE project=? AND session_id=? AND state='blocked'
+    ORDER BY updated_at DESC, id ASC`).all(owner.project, owner.sessionId) as { goal: string }[];
+  const p = panel(() => selection);
+  p.terminal.rows = 12;
+  expect(p.press("b")).toContain(ordered[0].goal);
+  const last = p.press(...Array(11).fill(down));
+  expect(last).toContain(ordered[11].goal);
+  expect(last).not.toContain("page");
+  commitChange(db, owner, add("Unrelated work"));
+  selection.reader.indexRevision++;
+  p.refresh();
+  expect(p.text()).toContain(ordered[11].goal);
+  expect(p.press("\x1b[A")).toContain(ordered[10].goal);
+  p.press(esc);
+  await p.close();
+});
+
+it("does not reveal blockers when access ends during their read", async () => {
+  const { db, selection, publish, id } = fixture();
+  publish(1);
+  commitChange(db, owner, { op: "record", id, expectedRevision: 1, operationId: "begin-private", checkpoint: "Started" });
+  commitChange(db, owner, { op: "block", id, expectedRevision: 2, operationId: "block-private",
+    reason: "Private blocker", waitingFor: "Approval", next: "Ask" });
+  let allowed = true, read = false;
+  selection.assertCurrent = () => { if (!allowed) throw new Error("retired"); };
+  const prepare = db.prepare.bind(db);
+  const spy = vi.spyOn(db, "prepare").mockImplementation((sql: string) => {
+    const statement = prepare(sql);
+    if (!sql.includes("SELECT id, goal, reason, next FROM ledger_work")) return statement;
+    return new Proxy(statement, { get(target, key) {
+      if (key === "all") return (...args: unknown[]) => { const result = target.all(...args); read = true; allowed = false; return result; };
+      const value = Reflect.get(target, key, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    } });
+  });
+  onTestFinished(() => spy.mockRestore());
+  const p = panel(() => allowed ? selection : undefined);
+  expect(p.text()).toContain("Release 1");
+  expect(p.press("b")).toContain("Status unavailable");
+  expect(read).toBe(true);
+  expect(p.text()).not.toMatch(/Private blocker|Release 1|Ship/);
+  await p.close();
+});
+
+it("resolves the binding at entry and completion of an authorized refresh", async () => {
+  const { selection, publish } = fixture();
+  publish(1);
+  let resolutions = 0;
+  const p = panel(() => { resolutions++; return selection; });
+  resolutions = 0;
+  p.refresh();
+  expect(resolutions).toBe(2);
+  expect(p.text()).toContain("Release 1");
+  await p.close();
+});
+
+it("retains an authorized view on a failed pending read and retries without another change", async () => {
+  const { selection, publish } = fixture();
+  publish(1);
+  let fail = false, pending = false;
+  Object.defineProperty(selection, "draftPending", { get() {
+    if (fail) { fail = false; throw new Error("temporary pending read failure"); }
+    return pending;
+  } });
+  const p = panel(() => selection);
+  expect(p.text()).toContain("Release 1");
+  pending = true;
+  fail = true;
+  const renders = p.renders();
+  expect(p.refresh()).toBe(false);
+  expect(p.renders()).toBe(renders);
+  expect(p.text()).toContain("Release 1");
+  expect(p.text()).not.toContain("Draft pending");
+  p.refresh();
+  expect(p.text()).toContain("Draft pending");
+  await p.close();
+});
+
+it("blanks and requests paint when access disappears during a failed data read", async () => {
+  const { selection, publish } = fixture();
+  publish(1);
+  let allowed = true, fail = false;
+  Object.defineProperty(selection, "draftPending", { get() {
+    if (fail) { fail = false; allowed = false; throw new Error("temporary pending read failure"); }
+    return false;
+  } });
+  const p = panel(() => allowed ? selection : undefined);
+  expect(p.text()).toContain("Release 1");
+  fail = true;
+  const renders = p.renders();
+  expect(p.refresh()).not.toBe(false);
+  expect(p.renders()).toBe(renders + 1);
+  expect(p.text()).toContain("Status unavailable");
+  await p.close();
+});
+
+it("blanks immediately when the final snapshot assertion fails once", async () => {
+  const { db, selection, publish } = fixture();
+  publish(1);
+  const targets: StatusTarget[] = [];
+  selection.navigate = target => { targets.push(target); };
+  let armed = false, fail = false, failed = false;
+  selection.assertCurrent = () => {
+    if (fail) { fail = false; failed = true; throw new Error("access revoked"); }
+  };
+  const prepare = db.prepare.bind(db);
+  const spy = vi.spyOn(db, "prepare").mockImplementation((sql: string) => {
+    if (armed && sql.includes("SELECT s.section_id AS id")) { armed = false; fail = true; }
+    return prepare(sql);
+  });
+  onTestFinished(() => spy.mockRestore());
+  const p = panel(() => selection);
+  expect(p.text()).toContain("Release 1");
+  armed = true;
+  p.refresh();
+  expect(failed).toBe(true);
+  expect(p.text()).toContain("Status unavailable");
+  expect(p.text()).not.toMatch(/Release|Ship|Proof/);
+  p.press("\r");
+  expect(targets).toEqual([]);
+  await p.close();
+});
+
+it("selects the nearest surviving row instead of a vanished report target", async () => {
+  const { selection, publish } = fixture();
+  publish(1, 3);
+  const targets: StatusTarget[] = [];
+  selection.navigate = target => { targets.push(target); };
+  const p = panel(() => selection);
+  p.press(down, down);
+  publish(2, 2);
+  selection.reader.indexRevision++;
+  p.press("\r");
+  expect(targets).toEqual([]);
+  expect(p.text()).toContain("Update 2.2");
+  p.press("\r");
+  expect(targets).toEqual([{ kind: "work", reportId: "report-2", workId: "work-2" }]);
+  await p.close();
+});
+
+it("discards an input when the binding changes to the same selected ID", async () => {
+  const first = fixture(), second = fixture();
+  first.publish(1, 2, "Proof", "Ship", { work: { 1: { state: "paused" } } });
+  second.publish(1, 2, "Proof", "Ship", { work: { 1: { state: "paused" } } });
+  const targets: StatusTarget[] = [];
+  second.selection.navigate = target => { targets.push(target); };
+  let current = first.selection, armed = false, calls = 0;
+  const p = panel(() => {
+    if (armed && ++calls === 2) current = second.selection;
+    return current;
+  });
+  expect(p.text()).toContain("Task 2");
+  armed = true;
+  p.press("\r");
+  expect(targets).toEqual([]);
+  await p.close();
+});
+
+it("does not read or repaint for an unhandled key", async () => {
+  const { db, selection, publish } = fixture();
+  publish(1);
+  const p = panel(() => selection);
+  expect(p.press("b")).toContain("No current blockers");
+  const prepare = vi.spyOn(db, "prepare");
+  onTestFinished(() => prepare.mockRestore());
+  const renders = p.renders();
+  p.press("\r");
+  expect(prepare).not.toHaveBeenCalled();
+  expect(p.renders()).toBe(renders);
+  p.press(esc);
   await p.close();
 });
 
@@ -253,15 +725,91 @@ it("does not repaint an old report after revocation, even before a refresh signa
   await p.close();
 });
 
+it("keeps all tracked PRs reachable and retains the selection when tracking changes", async () => {
+  const { selection, publish } = fixture();
+  publish(1);
+  let version = 1;
+  selection.pullRequests = () => Array.from({ length: 20 }, (_, i) => ({
+    label: `#${i + 1}`, title: `Title ${i + 1} v${version}`, url: "https://example.org/pr", draft: false,
+  }));
+  const p = panel(() => selection);
+  p.terminal.rows = 12;
+  expect(p.press("p")).toContain("Title 1 v1");
+  expect(p.press(...Array(19).fill(down))).toContain("Title 20 v1");
+  version = 2;
+  p.refresh();
+  expect(p.text()).toContain("Title 20 v2");
+  expect(p.text()).not.toContain("page");
+  expect(p.press("\x1b[A")).toContain("Title 19 v2");
+  p.press(esc);
+  await p.close();
+});
+
+it("retains PR scroll on a transient read failure and retries", async () => {
+  const { selection, publish } = fixture();
+  publish(1);
+  let fail = false;
+  selection.pullRequests = () => {
+    if (fail) { fail = false; throw new Error("Temporary native read failure"); }
+    return [{ label: "#1", title: `Start ${"details ".repeat(32)}End`, url: "https://example.org/pr", draft: false }];
+  };
+  const p = panel(() => selection);
+  p.terminal.rows = 7; p.terminal.columns = 44;
+  expect(p.press("p")).toContain("Start");
+  const scrolled = p.press(...Array(5).fill("\x1b[6~"));
+  expect(scrolled).toContain("End");
+  fail = true;
+  expect(p.refresh()).toBe(false);
+  expect(p.text()).toBe(scrolled);
+  p.refresh();
+  expect(p.text()).toBe(scrolled);
+  p.press(esc);
+  await p.close();
+});
+
+it("keeps retained reports reachable and selected as new reports arrive", async () => {
+  const { selection, publish } = fixture();
+  publish(1);
+  let newest = 12;
+  selection.retained = () => Array.from({ length: newest }, (_, i) => ({
+    id: `v${newest - i}`, at: Date.parse("2026-01-01T12:00:00Z"), lines: [`Kept report ${newest - i}`],
+  }));
+  const p = panel(() => selection);
+  p.terminal.rows = 12;
+  expect(p.press("l")).toContain("Kept report 12");
+  expect(p.press(...Array(11).fill(down))).toContain("Kept report 1");
+  newest++;
+  p.refresh();
+  expect(p.text()).toContain("Kept report 1");
+  expect(p.text()).not.toContain("page");
+  expect(p.press("\x1b[A")).toContain("Kept report 2");
+  p.press(esc);
+  await p.close();
+});
+
+it("clears the view when access is retired during a retained report read", async () => {
+  const { selection, publish } = fixture();
+  publish(1);
+  let allowed = true;
+  selection.assertCurrent = () => { if (!allowed) throw new Error("retired"); };
+  selection.retained = () => { allowed = false; return [{ id: "v1", at: 1, lines: ["Private retained report"] }]; };
+  const p = panel(() => allowed ? selection : undefined);
+  expect(p.text()).toContain("Release 1");
+  expect(p.press("l")).toContain("Status unavailable");
+  expect(p.text()).not.toMatch(/Release 1|Private retained report/);
+  await p.close();
+});
+
 it("keeps the report accessible if the separate current PR page fails", async () => {
   const { selection, publish } = fixture();
   publish(1);
   selection.pullRequests = () => { throw new Error("private failure"); };
   const p = panel(() => selection);
   expect(p.text()).toContain("Release 1");
-  expect(p.press("p")).toContain("Pull requests unavailable");
+  const renders = p.renders();
+  expect(p.press("p")).toContain("Release 1");
+  expect(p.renders()).toBe(renders);
   expect(p.text()).not.toContain("private");
-  expect(p.press(esc)).toContain("Release 1");
   await p.close();
 });
 
@@ -277,16 +825,15 @@ it("places the table between the saved overview and details without changing evi
   const p = panel(() => selection);
   expect(p.press("h")).not.toContain("Workstream");
   const wide = p.press(down, "\r");
-  expect(wide).toMatch(/Newer facts[\s\S]*Release 1\s+Workstream +State +Next action\s+Ship 界面 +Ongoing +Verify[\s\S]*Task 4 +Ongoing +Verify\s+ongoing · Ship 界面/);
-  expect(wide).not.toMatch(/Task 5|Live goal|Live next|\u202e/);
+  expect(wide).toMatch(/facts changed since[\s\S]*Release 1[\s\S]*Workstream +State +Next action\s+Ship 界面 +Ongoing +Verify[\s\S]*Task 6 +Ongoing +Verify\s+▌ ● Ship 界面/);
+  expect(wide).not.toMatch(/Live goal|Live next|\u202e/);
   const [header, first, second] = wide.split("\n").filter(line => /Workstream|Ongoing/.test(line));
   for (const row of [first, second]) {
     expect(visibleWidth(row.slice(0, row.indexOf("Ongoing")))).toBe(header.indexOf("State"));
     expect(visibleWidth(row.slice(0, row.indexOf("Verify")))).toBe(header.indexOf("Next action"));
   }
   expect(p.text(32)).toMatch(/Workstream: Ship 界面\s+State: Ongoing\s+Next action: Verify/);
-  expect(p.press(right)).toMatch(/Workstream +State +Next action\s+Task 5 +Ongoing +Verify\s+Task 6 +Ongoing +Verify/);
-  expect(p.press(left, down, "v")).toContain("0 Proof");
+  expect(p.press("v")).toContain("0 Proof");
   p.press("\r", esc, "\r");
   expect(targets).toEqual([{ kind: "reference", reportId: "report-1", workId: id, referenceId: "ref-0" },
     { kind: "work", reportId: "report-1", workId: id }]);
@@ -303,11 +850,10 @@ it("shows a split section in the table once and keeps its final evidence reachab
   publish(1, 2, "界".repeat(380));
   selection.table = true;
   const p = panel(() => selection);
-  const pages = [p.text()];
-  while (pages.length < 12 && !pages.at(-1)!.includes("Update 1.1")) pages.push(p.press(right));
-  expect([...pages.join("\n").matchAll(/Ship +Ongoing +Verify/g)]).toHaveLength(1);
-  expect(pages.find(page => page.includes("Continue"))).toContain("Workstream");
-  expect(pages.at(-1)).toContain("Update 1.1");
+  const briefing = p.text();
+  expect([...briefing.matchAll(/Ship +Ongoing +Verify/g)]).toHaveLength(1);
+  expect(briefing).toContain("Update 1.1");
+  expect(briefing).not.toContain("Continue");
   expect(p.press("v")).toContain("0 界");
   p.press(esc);
   await p.close();
@@ -327,5 +873,276 @@ it("does not invent table rows for missing, incomplete or overview-only reports"
   p.refresh();
   expect(p.text()).toContain("Release 1");
   expect(p.text()).not.toMatch(/Workstream|No published report|unavailable/);
+  await p.close();
+});
+
+
+it.each([9, 12])("counts stored paused parts and sections for old and new reports (stored %i)", async stored => {
+  const { publish, selection } = fixture();
+  const work: Record<number, Record<string, string>> = {
+    1: { state: "paused" }, 2: { state: "paused" }, 75: { state: "paused", goal: "Later paused work" },
+  };
+  for (let i = 3; i <= 11; i++) work[i] = { kind: "paused" };
+  publish(1, 75, "Proof", "First paused work", { pausedCount: stored, work });
+  const p = panel(() => selection);
+  p.terminal.rows = 260;
+  const first = p.text();
+  expect(first).toContain("12 paused");
+  expect(first).toContain("9 unchanged pauses");
+  expect(first).toContain("First paused work");
+  expect(first).not.toContain("Later paused work");
+  const later = p.press(right);
+  expect(later).toContain("Later paused work");
+  expect(later).toContain("12 paused");
+  expect(later).not.toContain("unchanged pause");
+  publish(2, 0);
+  p.refresh();
+  const earlier = p.press("h", down, "\r");
+  expect(earlier).toContain("12 paused");
+  expect(earlier).toContain("9 unchanged pauses");
+  p.press(esc, esc);
+  await p.close();
+});
+
+it("collapses an earlier publication's abandoned sections below live work without hiding live rows or making empty pages", async () => {
+  const { publish, selection } = fixture();
+  const abandoned = Object.fromEntries(Array.from({ length: 195 }, (_, i) => [i + 2, { state: "abandoned", goal: "Old abandoned work" }]));
+  publish(1, 197, "Proof", "First live item", { work: { ...abandoned, 197: { goal: "Last live item" } } });
+  publish(2);
+  selection.table = true;
+  const theme = accentFixtureTheme();
+  const p = panel(() => selection, theme);
+  expect(p.text()).not.toContain("closed item");
+  const earlier = p.press("h", down, "\r");
+  expect(earlier).toMatch(/First live item[\s\S]*Last live item[\s\S]*195 closed items/);
+  expect(earlier.match(/closed items/g)).toHaveLength(1);
+  expect(earlier).not.toMatch(/Old abandoned work|Abandoned|→ page|195 abandoned|Update 1\.2\b/);
+  expect(p.render().join("\n")).toContain(theme.fg("muted", "195 closed items"));
+  p.press(esc, esc);
+  await p.close();
+});
+
+it("counts the whole report on each page, including earlier reports", async () => {
+  const { selection, publish } = fixture();
+  const work: Record<number, Record<string, string>> = {
+    1: { state: "blocked" }, 2: { state: "next" }, 3: { state: "delivered" },
+    4: { state: "paused" }, 5: { kind: "paused" }, 6: { state: "abandoned" },
+  };
+  for (let i = 62; i <= 68; i++) work[i] = { state: "blocked" };
+  publish(1, 75, "Proof", "Ship", { pausedCount: 1, work });
+  const p = panel(() => selection);
+  p.terminal.rows = 260;
+  p.terminal.columns = 130;
+  const counts = (text: string) => {
+    for (const count of ["8 blocked", "62 ongoing", "1 next", "1 delivered", "2 paused"]) expect(text).toContain(count);
+  };
+  counts(p.text());
+  counts(p.press(right));
+  p.press(left);
+  publish(2, 0);
+  p.refresh();
+  counts(p.press("h", down, "\r"));
+  counts(p.press(right));
+  p.press(left, esc, esc);
+  await p.close();
+});
+
+it("keeps page directions visible at 40 columns alongside scrolling and refresh", async () => {
+  const { selection, publish } = fixture();
+  publish(1, 125);
+  selection.navigate = () => {};
+  selection.refresh = { progress: () => ({ kind: "idle" }), subscribe: () => () => {}, request: () => undefined };
+  selection.pullRequests = () => [];
+  selection.retained = () => [];
+  const p = panel(() => selection);
+  p.terminal.columns = 40;
+  p.terminal.rows = 24;
+  expect(p.text()).toContain("→ page");
+  expect(p.text()).toContain("PgDn more");
+  expect(p.press(right)).toContain("←→ page");
+  expect(p.press(right)).toContain("← page");
+  await p.close();
+});
+
+it("does not anchor a refreshed report to an unchanged pause without a row", async () => {
+  const { selection, publish } = fixture();
+  publish(1, 72);
+  const p = panel(() => selection);
+  p.press(...Array(50).fill(down)); // Select work-51 on the first page.
+  publish(2, 72, "Proof", "Earlier blocker", { work: {
+    1: { state: "blocked" }, 51: { kind: "paused", state: "paused" },
+  } });
+  p.refresh();
+  const first = p.press(...Array(60).fill("\x1b[A"));
+  expect(first).toContain("Earlier blocker");
+  expect(first).toContain("→ page");
+  expect(first).not.toContain("← page");
+  await p.close();
+});
+
+it("does not let counted pauses push live work off the first page", async () => {
+  const { selection, publish } = fixture();
+  const work: Record<number, Record<string, string>> = {};
+  for (let i = 1; i <= 70; i++) work[i] = { kind: "paused", state: "paused" };
+  work[71] = { goal: "New item" };
+  work[72] = { goal: "New blocker", state: "blocked" };
+  publish(1, 72, "Proof", "Ship", { pausedCount: 70, work });
+  const p = panel(() => selection);
+  const text = p.text();
+  expect(text).toContain("70 unchanged pauses");
+  expect(text.indexOf("New blocker")).toBeGreaterThan(0);
+  expect(text.indexOf("New item")).toBeGreaterThan(text.indexOf("New blocker"));
+  await p.close();
+});
+
+it("lays out the briefing with safe text, blocked work first, and only useful actions", async () => {
+  const { publish, selection } = fixture();
+  publish(1, 7, "Proof", "Ship", {
+    pausedCount: 2, unresolved: 0,
+    overview: "We tested 6.1, e.g. Release notes in index.ts were checked. Keep the extra note.",
+    work: {
+      1: { state: "next" },
+      2: { state: "paused", resumeWhen: "After release" },
+      4: { state: "delivered", outcome: "Finished cleanly" },
+      5: { state: "blocked", text: "Checked once. Await editor. Verify.", blocker: "Await editor" },
+      6: { state: "abandoned", outcome: "Closed" },
+      7: { kind: "paused", state: "paused" },
+    },
+  });
+  vi.useFakeTimers({ toFake: ["Date"] });
+  onTestFinished(() => { vi.useRealTimers(); });
+  vi.setSystemTime(new Date("2026-01-01T12:44:00Z"));
+  selection.navigate = () => {};
+  selection.openDecisions = 1;
+  const theme = accentFixtureTheme();
+  const p = panel(() => selection, theme);
+  const rows = p.text(130).split("\n");
+  expect(rows.find(line => line.includes("Status"))).toMatch(/Status +44 minutes ago/);
+  expect(p.render(130).join("\n")).toContain(theme.bold("We tested 6.1, e.g. Release notes in index.ts were checked."));
+  expect(rows).toContainEqual(expect.stringMatching(/^  Keep the extra note\. *$/));
+  expect(rows).toContainEqual(expect.stringMatching(/▲ 1 blocked +● 1 ongoing +○ 1 next.*■ 2 paused/));
+  expect(rows.join("\n")).toContain("1 decision waiting for you");
+  const glyphs = rows.filter(line => /(?:Task [23456]|Ship)/.test(line));
+  expect(glyphs.map(line => line.trim().split(/ {2,}/)[0])).toEqual(["▌ ▲ Task 5", "● Task 3", "○ Ship", "✓ Task 4", "■ Task 2"]);
+  const rendered = rows.join("\n");
+  expect(rendered.match(/Await editor/g)).toHaveLength(1);
+  expect(rendered).toMatch(/Checked once\.\s+▌ +Blocked by +Await editor\s+▌ +Next +Verify/);
+  expect(rendered).toMatch(/Outcome +Finished cleanly/);
+  expect(rendered).toContain("1 unchanged pause");
+  expect(rendered).toContain("1 closed item");
+  expect(rendered).not.toMatch(/After release|Update 1.2|Parent|River|unresolved|to review|Task 7|v links|p PRs|l earlier reports/);
+  expect(rendered).toContain("Enter open in Ledger");
+  p.press(down, down);
+  expect(p.text()).toContain("v links");
+  expect(p.text()).toContain("6 links");
+  p.press(down, down);
+  expect(p.text()).toMatch(/■ Task 2\s+▌ +Resumes when +After release/);
+  await p.close();
+});
+
+it("shows only true warnings and dates retained reports without displaying their stored keys", async () => {
+  const { selection, publish } = fixture();
+  publish(1, 0);
+  publish(2, 0, "Proof", "Ship", { unresolved: 0, corrects: "report-1" });
+  selection.reader.incomplete = true;
+  selection.retained = () => [{ id: "v99", at: Date.parse("2026-01-01T12:00:00Z"),
+    lines: ["Retained headline", "now: Saved fact"] }];
+  const theme = accentFixtureTheme();
+  const p = panel(() => selection, theme);
+  expect(p.text()).toMatch(/incomplete.*corrected/);
+  expect(p.render().join("\n")).toContain(theme.fg("warning", "incomplete"));
+  expect(p.text()).not.toMatch(/report-1|facts changed since|unresolved|to review/);
+  expect(p.press("l")).toMatch(/Jan 1, \d\d:\d\d[\s\S]*Retained headline[\s\S]*Saved fact/);
+  expect(p.text()).not.toMatch(/v99|2026-01-01T/);
+  p.press(esc);
+  await p.close();
+});
+
+it("fills selected rows with the real background and fits the viewport in both dimensions", async () => {
+  const { selection, publish } = fixture();
+  const goal = "Keep the long goal intact despite a tight pane and a visible evidence count";
+  publish(1, 2, "Proof", goal, { work: { 2: { goal: "Unselected heading far too long to fit without cutting at a word" } } });
+  const theme = accentFixtureTheme();
+  const p = panel(() => selection, theme);
+  const [before, after] = theme.bg("selectedBg", "CHECK").split("CHECK");
+  for (const height of [12, 24, 44]) {
+    p.terminal.rows = height;
+    for (const width of [40, 58, 78, 130]) {
+      const rows = p.render(width);
+      const selected = rows.filter(line => stripTerminalSequences(line).startsWith("▌"));
+      expect(selected.length).toBeGreaterThan(0);
+      for (const line of selected) {
+        expect(visibleWidth(line)).toBe(width);
+        expect(line.startsWith(before)).toBe(true);
+        expect(line.endsWith(after)).toBe(true);
+        expect(line.slice(before.length, -after.length)).not.toMatch(/\x1b\[(?:0|49)m/);
+      }
+      const text = p.text(width);
+      const footer = text.split("\n").filter(line => /Esc close|↑↓ move|v links|h history|b blockers/.test(line));
+      expect(footer.length).toBeLessThanOrEqual(2);
+      expect(footer.join(" ")).toContain("Esc close");
+    }
+  }
+  expect(p.text(40)).toMatch(/Unselected heading far too long…/);
+  expect(p.text(40).replace(/6 links|[▌○●]|\s+/g, " ").replace(/ +/g, " ")).toContain(goal);
+  await p.close();
+});
+
+it("opens long summaries at the top and offers PgDn only while more is below", async () => {
+  const { selection, publish } = fixture();
+  publish(1, 1, "Proof", "Ship", { overview: `Summary begins here. ${"More summary words for a long report. ".repeat(30)}Summary ends here.`, unresolved: 0 });
+  const p = panel(() => selection);
+  p.terminal.columns = 40; p.terminal.rows = 24;
+  const opened = p.text();
+  expect(opened).toContain("Summary begins here.");
+  expect(opened).toContain("PgDn more");
+  expect(opened).not.toContain("Summary ends here.");
+  expect(p.press("\x1b[6~")).not.toContain("Summary begins here.");
+  const bottom = p.press(...Array(12).fill("\x1b[6~"));
+  expect(bottom).toContain("Summary ends here.");
+  expect(bottom).not.toContain("PgDn more");
+  await p.close();
+});
+
+it("opens a small pane on the summary and returns to it from the first item", async () => {
+  const { selection, publish } = fixture();
+  publish(1, 4, "Proof", "Ship", {
+    overview: `Summary starts here. ${"The release remains ready for its next careful review. ".repeat(7)}`,
+    unresolved: 0,
+    work: { 1: { text: `First detail. ${"extra words ".repeat(30)}Final detail.` } },
+  });
+  const p = panel(() => selection);
+  p.terminal.columns = 40;
+  p.terminal.rows = 24;
+  const opened = p.text();
+  const lines = opened.split("\n");
+  const title = lines.findIndex(line => line.includes("Status"));
+  expect(title).toBe(1);
+  expect(lines.slice(title + 1).find(line => line.trim())).toContain("Summary starts here.");
+  expect(opened).toMatch(/ongoing[\s\S]*Ship/);
+  expect(opened).not.toContain("Final detail");
+  expect(p.press("\x1b[6~")).toContain("Final detail");
+  expect(p.press(down)).not.toMatch(/\d ongoing/);
+  expect(p.press("\x1b[A")).toBe(opened);
+  p.terminal.rows = 12;
+  expect(p.text().split("\n")[0]).toContain("Status");
+  await p.close();
+});
+
+it("pages through a tall briefing and reveals the complete selected block when it fits", async () => {
+  const { selection, publish } = fixture();
+  publish(1, 4, "Proof", "Ship", { overview: "Release 1 is ready for one more check before it ships.",
+    work: { 3: { text: `First detail. ${"extra words ".repeat(55)}Final detail.` } } });
+  const p = panel(() => selection);
+  p.terminal.rows = 12;
+  p.terminal.columns = 40;
+  expect(p.text()).toContain("Release 1 is ready");
+  expect(p.text()).toContain("PgDn more");
+  expect(p.press(down)).toMatch(/Task 2[\s\S]*Update 1.2[\s\S]*Next +Verify/);
+  expect(p.press(down)).toMatch(/Task 3[\s\S]*First detail/);
+  const paged = p.press("\x1b[6~");
+  expect(paged).not.toMatch(/First detail|Task 3/);
+  expect(p.press("\x1b[5~")).toContain("First detail");
+  expect(p.press(down)).toMatch(/Task 4[\s\S]*Update 1.4[\s\S]*Next +Verify/);
   await p.close();
 });

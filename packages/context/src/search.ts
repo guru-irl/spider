@@ -6,15 +6,13 @@
 
 // ─────────────────────────────────────────────────────────
 // Unified hybrid FTS+vector search across memory/content/
-// sessions, fused with RRF and proximity-reranked.
+// sessions, fused by rank.
 // ─────────────────────────────────────────────────────────
 
-import type { Db } from "@spider/db-core";
+import { sanitizeQuery, type Db } from "@spider/db-core";
 import { ContentStore } from "./content-store";
 import { refreshStaleContent } from "./freshness";
-import { rrfFuse, proximityRerank } from "./fusion";
-import { sanitizeQuery } from "./fts-query";
-import { getReadyEmbedder, knn } from "@spider/memory";
+import { getReadyEmbedder, knn, memoryCandidates, queryVector, rrfFuse, type Match } from "@spider/memory";
 import { conversationHits, DEFAULT_CONVERSATION_HITS } from "./conversations/search";
 
 // Ranked stores cannot carry the scope and continuation of a Ledger page.
@@ -53,6 +51,7 @@ export interface SearchResultRow {
   snippet: string;
   info?: HitInfo;
   rrfScore?: number;
+  match?: Match;
   source?: string;
 }
 
@@ -147,15 +146,6 @@ export async function unifiedSearch(
 
   const ftsLists: Item[][] = [];
 
-  if (opts.conversations !== false && kinds.includes("conversation")) {
-    try {
-      const hits = conversationHits(ctx.repoDb, { query: opts.query, limit: opts.kinds ? limit : DEFAULT_CONVERSATION_HITS });
-      ftsLists.push(hits.map(({ snippet, ...hit }) => ({ ...hit, content: snippet })));
-    } catch {
-      ftsLists.push([]);
-    }
-  }
-
   if (kinds.includes("content")) {
     try {
       const hits = new ContentStore(ctx.worktreeDb).ftsSearch(opts.query, limit);
@@ -175,28 +165,15 @@ export async function unifiedSearch(
     }
   }
 
+  let memory: ReturnType<typeof memoryCandidates> | undefined;
+  const memoryItems = (rows: ReturnType<typeof memoryCandidates>["words"]): Item[] => rows.map(row => ({
+    key: `memory:${row.uuid}`, kind: "memory", id: row.uuid, title: row.category, content: row.content,
+  }));
   if (kinds.includes("memory")) {
     try {
-      const rows = ctx.repoDb
-        .prepare(
-          "SELECT mem.uuid AS id, mem.category AS category, mem.content AS content, bm25(memory_fts) AS rank " +
-            "FROM memory_fts JOIN memory mem ON mem.uuid = memory_fts.uuid " +
-            "WHERE memory_fts MATCH ? AND mem.status='active' ORDER BY rank LIMIT ?",
-        )
-        .all(m, limit) as Array<{ id: string; category: string; content: string; rank: number }>;
-      ftsLists.push(
-        rows.map((r) => ({
-          key: `memory:${r.id}`,
-          kind: "memory" as const,
-          id: r.id,
-          title: r.category,
-          content: r.content,
-          rank: r.rank,
-        })),
-      );
-    } catch {
-      ftsLists.push([]);
-    }
+      memory = memoryCandidates(ctx.repoDb, "repo", opts.query, { limit });
+      ftsLists.push(memoryItems(memory.words));
+    } catch { ftsLists.push([]); }
   }
 
   if (kinds.includes("session")) {
@@ -222,75 +199,83 @@ export async function unifiedSearch(
     }
   }
 
+  if (opts.conversations !== false && kinds.includes("conversation")) {
+    try {
+      const hits = conversationHits(ctx.repoDb, { query: opts.query, limit: opts.kinds ? limit : DEFAULT_CONVERSATION_HITS });
+      ftsLists.push(hits.map(({ snippet, ...hit }) => ({ ...hit, content: snippet })));
+    } catch {
+      ftsLists.push([]);
+    }
+  }
+
   if (kinds.includes("run") && opts.callerRuns?.length) {
     ftsLists.push(opts.callerRuns.map(({ snippet, ...hit }) => ({ ...hit, content: snippet })));
   }
 
-  let vecList: Item[] = [];
-  // Check both DBs for vectors (each tier has its own vector_map)
-  const hasRepoVec = ctx.repoDb.prepare("SELECT 1 FROM vector_map LIMIT 1").get();
-  const hasWtVec = ctx.worktreeDb.prepare("SELECT 1 FROM vector_map LIMIT 1").get();
-  if (hasRepoVec || hasWtVec) {
-    const embedder = getReadyEmbedder();
-    if (embedder) {
-      const [qv] = await embedder.embed([opts.query]);
-      const vecKinds = (["memory", "content", "session"] as const).filter((k) => kinds.includes(k));
-      for (const kind of vecKinds) {
-        const db = kind === "memory" ? ctx.repoDb : ctx.worktreeDb;
-        const hits = knn(db, qv, limit, kind);
-        vecList.push(
-          ...hits.map((h) => ({
-            key: `${h.ownerKind}:${h.ownerId}`,
-            kind: h.ownerKind as SearchKind,
-            id: h.ownerId,
-            title: "",
-            content: "",
-          })),
-        );
+  let vectorLists: Item[][] = [];
+  try {
+    // Each tier has its own vector_map. Missing tables leave word results intact.
+    const hasRepoVec = ctx.repoDb.prepare("SELECT 1 FROM vector_map LIMIT 1").get();
+    const hasWtVec = ctx.worktreeDb.prepare("SELECT 1 FROM vector_map LIMIT 1").get();
+    if (hasRepoVec || hasWtVec) {
+      const embedder = getReadyEmbedder();
+      const vector = embedder && await queryVector(embedder, opts.query);
+      if (vector) {
+        for (const kind of ["content", "memory", "session"] as const) {
+          if (!kinds.includes(kind)) continue;
+          if (kind === "memory") {
+            if (memory) vectorLists.push(memoryItems(memory.meaning(vector)));
+            continue;
+          }
+          const items: Item[] = [];
+          for (const hit of knn(ctx.worktreeDb, vector, limit, kind)) {
+            if (kind === "content") {
+              const row = ctx.worktreeDb.prepare("SELECT heading, chunk, source FROM content WHERE id = ?")
+                .get(Number(hit.ownerId)) as { heading: string | null; chunk: string; source: string } | undefined;
+              if (row) items.push({ key: `content:${hit.ownerId}`, kind, id: hit.ownerId, title: row.heading ?? "", content: row.chunk, source: row.source });
+            } else {
+              const row = ctx.worktreeDb.prepare("SELECT name, summary FROM sessions WHERE id = ?")
+                .get(hit.ownerId) as { name: string | null; summary: string | null } | undefined;
+              if (row) items.push({ key: `session:${hit.ownerId}`, kind, id: hit.ownerId, title: row.name ?? "", content: row.summary ?? "" });
+            }
+          }
+          vectorLists.push(items);
+        }
       }
     }
-  }
+  } catch { vectorLists = []; }
 
-  const fused = rrfFuse([...ftsLists, vecList]);
-
-  const hydrated = fused
-    .map((it) => {
-      if (it.title !== "" || it.content !== "") return it;
-      // Vector-only hit — hydrate from the owning table, or drop if gone/inactive.
-      if (it.kind === "memory") {
-        const row = ctx.repoDb
-          .prepare("SELECT category, content FROM memory WHERE uuid = ? AND status='active'")
-          .get(it.id) as { category: string; content: string } | undefined;
-        if (!row) return null;
-        return { ...it, title: row.category, content: row.content };
-      }
-      if (it.kind === "content") {
-        const row = ctx.worktreeDb
-          .prepare("SELECT heading, chunk, source FROM content WHERE id = ?")
-          .get(Number(it.id)) as { heading: string | null; chunk: string; source: string } | undefined;
-        if (!row) return null;
-        return { ...it, title: row.heading ?? "", content: row.chunk, source: row.source };
-      }
-      if (it.kind === "session") {
-        const row = ctx.worktreeDb
-          .prepare("SELECT name, summary FROM sessions WHERE id = ?")
-          .get(it.id) as { name: string | null; summary: string | null } | undefined;
-        if (!row) return null;
-        return { ...it, title: row.name ?? "", content: row.summary ?? "" };
-      }
-      return it;
-    })
-    .filter((it): it is Item & { rrfScore: number } => it !== null);
-
-  const reranked = proximityRerank(hydrated.slice(0, limit * 2), opts.query).slice(0, limit);
-
-  return reranked.map((it) => ({
+  // Unconditional conversation votes crowd out stronger mixed matches. Use
+  // the full message for all-word matching because snippets can omit terms.
+  const terms = [...m.matchAll(/"([^"]+)"/g)].map(match => match[1].toLowerCase());
+  const wordOnlyLists = vectorLists.some(items => items.length)
+    ? ftsLists.filter(items => items[0]?.kind === "conversation" || items[0]?.kind === "run")
+      .map(items => items.filter(item => {
+        if (item.kind === "run") return true;
+        let text = `${item.title} ${item.content}`.toLowerCase();
+        if (terms.every(term => text.includes(term))) return true;
+        const last = item.id.lastIndexOf(":");
+        try {
+          const row = ctx.repoDb.prepare("SELECT text FROM conversation_messages WHERE session_id = ? AND seq = ?")
+            .get(item.id.slice(5, last), Number(item.id.slice(last + 1))) as { text: string } | undefined;
+          text = `${item.title} ${row?.text ?? ""}`.toLowerCase();
+          return terms.every(term => text.includes(term));
+        } catch { return false; }
+      }))
+    : [];
+  const ranked = rrfFuse([
+    ...ftsLists.map(items => ({ channel: "words" as const, items })),
+    ...wordOnlyLists.map(items => ({ channel: "words" as const, items })),
+    ...vectorLists.map(items => ({ channel: "meaning" as const, items })),
+  ]).slice(0, limit);
+  return ranked.map((it) => ({
     key: it.key,
     kind: it.kind,
     id: it.id,
     title: it.title,
     snippet: it.kind === "conversation" ? it.content : it.content.slice(0, 300),
     rrfScore: it.rrfScore,
+    match: it.match,
     source: it.source,
   }));
 }

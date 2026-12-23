@@ -13,8 +13,9 @@ import { HARD_BATCH_BYTES, validateBatch } from "../roam/codec";
 import { createExportPolicy } from "../roam/event-policy";
 import { ensureScopedStartupIndex, exportBatch, exportScopedExchange } from "../roam/export";
 import { seedSession } from "../roam/seed";
+import { installInitialUpgrade } from "../roam/upgrade-state";
 import { SESSION_ROW_ENTITIES, sessionRowKeyIndex } from "../session-row-keys";
-import { GENERATED_V15_SESSION_ROW_TRIGGERS, GENERATED_V15_TRIGGERS } from "../roam/generated-v15";
+import { GENERATED_V15_SESSION_ROW_TRIGGERS, GENERATED_V15_TRIGGERS } from "../roam/generate";
 import { LEDGER_ENTITIES } from "../roam/ledger-descriptors";
 import { addRoamSchemaV15 } from "../roam/schema";
 import { validateScopedFrame } from "../roam/scoped-codec";
@@ -59,6 +60,7 @@ function fixture(): Db {
     WHERE lower(name) LIKE '%todos%' OR lower(tbl_name) LIKE '%todos%'
        OR lower(coalesce(sql, '')) LIKE '%todos%' ORDER BY type, name`).all()).toEqual([]);
   db.prepare("UPDATE roam_meta SET stream_id=?").run(stream);
+  db.raw.transaction(() => installInitialUpgrade(db!, "worktree", "fresh"))();
   db.exec(`PRAGMA user_version=15;
     BEGIN;
     INSERT INTO sessions(id,started_at,origin_machine) VALUES ('${session}',1,'${machine}');

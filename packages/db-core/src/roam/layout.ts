@@ -3,7 +3,7 @@ import type { Db } from "../db";
 import { isSessionRowEntity, SESSION_ROW_ENTITIES, SESSION_ROW_KEYS, sessionRowKeyIndex } from "../session-row-keys";
 import { DESCRIPTORS, ordinaryDescriptors } from "./descriptors";
 import type { GeneratedTrigger } from "./generated";
-import { GENERATED_V15_SESSION_ROW_TRIGGERS, GENERATED_V15_TRIGGERS } from "./generated-v15";
+import { GENERATED_V15_SESSION_ROW_TRIGGERS, GENERATED_V15_TRIGGERS } from "./generate";
 import { worktreeTriggers, checkLedger } from "./ledger-layout";
 import { hasRetiredStorageV15 } from "./ledger-retired";
 import { isRoamUuid, storeScope } from "./codec";

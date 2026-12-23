@@ -18,7 +18,7 @@ const art = ['spider-mark.svg', 'spider-mark-light.svg', 'spider-wordmark.svg'];
 const chrome = (app: string) => join(app, 'mods/spider-chrome');
 
 test('setup stages the path-only brand SVGs and records their hashes in the chrome manifest', async () => {
-  const f = await fastRelease('0.1.18');
+  const f = await fastRelease('0.1.21');
   const directory = chrome(f.h.directories.app);
   const result = await setupHerdr(f.request, f.parts);
   const manifest = JSON.parse(await readFile(join(directory, 'mod.json'), 'utf8'));
@@ -35,7 +35,7 @@ test('setup stages the path-only brand SVGs and records their hashes in the chro
 });
 
 test('undo restores the stock layout and leaves its Herdr brand untouched', async () => {
-  const f = await fastRelease('0.1.18');
+  const f = await fastRelease('0.1.21');
   const home = f.h.directories.app;
   const stock = join(home, 'mods/workspace-chrome/main.js');
   const original = await readFile(stock);
@@ -54,7 +54,7 @@ test('undo restores the stock layout and leaves its Herdr brand untouched', asyn
 });
 
 test('reapplying setup leaves the installed brand files and journal unchanged', async () => {
-  const f = await fastRelease('0.1.18');
+  const f = await fastRelease('0.1.21');
   const home = f.h.directories.app;
   const result = await setupHerdr(f.request, f.parts);
   const paths = ['main.js', 'mod.json', ...art].map(name => join(chrome(home), name));

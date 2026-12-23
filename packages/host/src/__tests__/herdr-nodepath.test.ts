@@ -77,9 +77,11 @@ test('doctor still rejects a missing local mod launcher beside an absolute remot
   await setupHerdr(f.request, f.parts);
   const path = join(f.h.directories.app, 'layouts/Spider.json');
   const layout = JSON.parse(await readFile(path, 'utf8'));
-  // This is the sidebar written by the production installer, including its
-  // separate local launcher pin and nested remote machine configuration.
-  const props = layout.children.find((node: { id: string }) => node.id === 'sidebar').content.props;
+  // The supported app nests the agents mod inside the sidebar lists.
+  const findAgents = (node: any): any => node.content?.mod === 'spider-agents' ? node : node.children?.map(findAgents).find(Boolean);
+  const agents = findAgents(layout);
+  expect(agents).toBeDefined();
+  const props = agents.content.props;
   expect(props).toMatchObject({ nodePath: process.execPath, cliPath: join(f.root, 'dist/herdr/cli.mjs'), configPath: f.request.configPath,
     machines: [expect.objectContaining({ nodePath: remoteNode })] });
   const missingLocal = join(f.h.root, 'removed-local-node');

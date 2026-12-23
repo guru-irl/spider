@@ -5,8 +5,8 @@ export { openSqliteRaw, preflightNativeReload, type NativeReloadCheck } from "./
 export { paths, projectRoot, repoRoot, worktreeRoot } from "./paths";
 export { appendPrivateWorktreeLog, assertOwnedDirectoryChain, ensurePrivateWorktreeDirectory } from "./private-worktree-files";
 export type { Scope } from "./paths";
-export { migrate, SCHEMA_VERSION } from "./migrate";
-export { installLedgerSchema } from "./ledger-schema";
+export { migrate, prepareLegacyDeploy, SCHEMA_VERSION } from "./migrate";
+export { assertLedgerConversionComplete, installLedgerSchema, ledgerProject, LedgerConversionUnfinished } from "./ledger-schema";
 export { installLedgerReviewSchema } from "./ledger-review-schema";
 export { installLedgerSnapshotSchema } from "./ledger-snapshot-schema";
 export { installLedgerPublicationSchema } from "./ledger-publication-schema";
@@ -23,9 +23,11 @@ export {
 } from "./registry";
 export type { ProjectInfo, ResolveProjectOptions } from "./registry";
 export { bindSession, unbindSession, getBinding } from "./bindings";
-export { appendRunEvent, bus, appendEvent, listEvents, eventCountsByTool } from "./events";
+export { appendRunEvent, bus, appendEvent, listEvents } from "./events";
 export type { RunEvent, EventRow } from "./events";
 
 export { commandEnv } from "./command-env";
 
 export * from "./thinking";
+
+export { scrubSecrets, scrubToolText, SECRET_PATTERNS, MAX_SCRUB_BYTES, SCRUB_OMITTED, isCredentialName, redactToolCredential, redactToolString } from "./credentials";

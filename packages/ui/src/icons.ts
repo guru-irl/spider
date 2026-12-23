@@ -92,6 +92,7 @@ const TOOL_CARD_NERD_ICONS: ReadonlyMap<string, string> = new Map([
   ["control", "\uF1DE"], // sliders
   ["skill", "\uF02D"], // book
   ["status", ICONS.status.nerd.trimEnd()], // route
+  ["ledger", "\u{F082E}"], // notebook
   ["organism", "\u{F061A}"], // chip
   ["escalation", "\u{F12BD}"], // md-stairs-up
 ]);

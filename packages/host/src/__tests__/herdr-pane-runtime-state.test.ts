@@ -7,7 +7,7 @@ import { execFile, execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { openDb, paths } from '@spider/db-core';
-import { buildViteFixture } from '../../../../scripts/test-fixture-build.js';
+import { build as buildViteFixture } from 'vite';
 import { claimFeedWriter, observeFeedWriter } from '../../../herdr/src/feed/writer.js';
 import { readPaneBinding } from '../../../herdr/src/panes/store.js';
 import { parseFeed } from '../../../herdr/assets/shared/feed.js';

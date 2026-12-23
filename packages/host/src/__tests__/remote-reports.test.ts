@@ -10,7 +10,7 @@ import { migrate, openDb, paths, readRoamMachineRole, writeRoamMachineRole } fro
 import { clearActions, getAction } from '../dispatch.js';
 import spiderExtension from '../extension.js';
 import { createHostSessionFixture, hostUnitPorts } from './fixtures/pi-events.js';
-import { createReportOutbox, executeReportPost, postReport, reportCatalog } from '../reports.js';
+import { createReportOutbox, executeReportPost, postReport, postStatusFile, reportCatalog } from '../reports.js';
 
 // Supply only the mounted owner, not a terminal or a placement lookup.
 vi.mock('../herdr/mount.js', async importOriginal => ({
@@ -95,11 +95,15 @@ it('keeps local placement without copying an owner into local metadata', async (
 
 it('requires a preprovisioned private outbox and never creates one or falls back locally', async () => {
   const f = fixture();
+  const copy = () => postStatusFile({ sessionId: 'session', publicationId: 'first', version: 1,
+    publishedAt: '2026-01-01T00:00:00Z', text: 'Ready' }, f.session, f.adapter);
   await expect(f.post()).rejects.toThrow(/unavailable/i);
+  await expect(copy()).resolves.toBeUndefined();
   expect(existsSync(f.share)).toBe(false);
   expect(existsSync(join(f.session.root, 'reports'))).toBe(false);
   f.provision();
   chmodSync(f.outbox, 0o755);
+  await expect(copy()).rejects.toThrow(/unavailable/i);
   await expect(f.post()).rejects.toThrow(/unavailable/i);
   expect(readdirSync(f.outbox)).toEqual([]);
 });

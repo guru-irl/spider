@@ -2,6 +2,23 @@ import { describe, it, expect } from "vitest";
 import { scrubSecrets, INJECTION_NOTE, SECRET_PATTERNS } from "../scanner";
 
 describe("scrubSecrets", () => {
+  it("checks tokens beyond the old preview limit", () => {
+    const token = "ghp_" + "z".repeat(20);
+    expect(scrubSecrets("x".repeat(70_000) + "\n" + token).text).not.toContain(token);
+  });
+
+  it("accepts exactly 4 MiB and refuses a larger input", () => {
+    const text = "🙂".repeat(1_048_576);
+    expect(scrubSecrets(text).text).toBe(text);
+    expect(() => scrubSecrets(text + "🙂")).toThrow(/4 MiB/);
+  });
+
+  it("refuses an expanded result above 4 MiB", () => {
+    const text = "TOKEN=x\n".repeat(240_000);
+    expect(Buffer.byteLength(text)).toBeLessThan(4 * 1024 * 1024);
+    expect(() => scrubSecrets(text)).toThrow(/4 MiB/);
+  }, 30_000);
+
   it("redacts a GitHub token and reports the id", () => {
     const token = "ghp_" + "a".repeat(20);
     const r = scrubSecrets(`export TOKEN=${token}`);

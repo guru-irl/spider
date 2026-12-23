@@ -31,7 +31,7 @@ afterEach(async () => { if (root) await rm(root, { recursive: true, force: true 
 test('serves version and current layout in real processes without starting the Node app', async () => {
   const doc = { spaces: [{ id: 's1', name: 'One', tabs: [{ id: 't1', name: 'Tab', terminals: [{ terminal: 'term', pane: 'pane' }] }] }] };
   await writeFile(layout, JSON.stringify(doc));
-  expect((await run(app, ['--version'])).stdout.trim()).toBe('herdr-app 0.1.12');
+  expect((await run(app, ['--version'])).stdout.trim()).toBe('herdr-app 0.1.21');
   const client = createAppClient({ binary: app, env: process.env });
   expect(await client.listSpaces()).toEqual([{ id: 's1', name: 'One', machine: null, tabs: [{ id: 't1', name: 'Tab' }] }]);
   expect(await client.ownerPlacement('term' as never)).toEqual({ space: 's1', tab: 't1', pane: 'pane' });

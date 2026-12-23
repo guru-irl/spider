@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 import { afterEach, expect, test, vi } from 'vitest';
-import { cp, readFile, readdir, writeFile } from 'node:fs/promises';
+import { readFile, readdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fixture, cleanup } from './herdr-setup-fixture.js';
 import { setupHerdr, rollbackHerdr } from '../../../herdr/src/setup/installer.js';
@@ -12,12 +12,10 @@ vi.mock('node:child_process', async importOriginal => {
 afterEach(async () => { vi.restoreAllMocks(); for (const close of cleanup.splice(0).reverse()) await close(); });
 
 async function realTabsFixture() {
-  const f = await fixture();
-  await cp(join(process.env.SPIDER_HERDR_MOD_FIXTURE!, 'tabs'), join(f.h.directories.app, 'mods/tabs'), { recursive: true });
-  return f;
+  return fixture();
 }
 
-test.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('production setup installs tabs, doctor detects edits, and rollback removes the clone but keeps stock tabs', async () => {
+test('production setup installs tabs, doctor detects edits, and rollback removes the clone but keeps stock tabs', async () => {
   const f = await realTabsFixture(), app = f.h.directories.app;
   const stock = await readFile(join(app, 'mods/tabs/main.js'), 'utf8');
   const result = await setupHerdr(f.request, f.parts);
@@ -30,9 +28,9 @@ test.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('production setup installs ta
   const layout = JSON.parse(await readFile(join(app, 'layouts/Spider.json'), 'utf8'));
   const work = layout.children.find((node: { id: string }) => node.id === 'work');
   const tabs = work?.children.find((node: { id: string }) => node.id === 'tabs');
-  expect(tabs).toMatchObject({ size: { px: 6 }, content: { mod: 'spider-tabs', props: { autoHideTabs: true } } });
+  expect(tabs).toMatchObject({ size: { px: 0 }, content: { mod: 'spider-tabs', props: { autoHideTabs: true } } });
   const manifest = JSON.parse(await readFile(join(app, 'mods/spider-tabs/mod.json'), 'utf8'));
-  expect(manifest.clonedFrom).toEqual({ name: 'tabs', version: '0.1.12' });
+  expect(manifest.clonedFrom).toEqual({ name: 'tabs', version: '0.1.21' });
   const doctor = await f.ports.doctorParts(f.request);
   for (const item of ['clones', 'patch-version', 'layout-theme'] as const) expect((await doctor.inspect(item, f.request)).failures).toEqual([]);
   await writeFile(join(app, 'mods/spider-tabs/main.js'), `${source}\n// Local edit\n`);
@@ -45,7 +43,7 @@ test.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('production setup installs ta
   expect(await readFile(join(app, 'mods/tabs/main.js'), 'utf8')).toBe(stock);
 }, 120000);
 
-test.skipIf(!process.env.SPIDER_HERDR_MOD_FIXTURE)('changed upstream tabs source refuses production setup before any clone or settings write', async () => {
+test('changed upstream tabs source refuses production setup before any clone or settings write', async () => {
   const f = await realTabsFixture(), app = f.h.directories.app;
   const settings = await readFile(join(app, 'settings.json'));
   const path = join(app, 'mods/tabs/main.js');

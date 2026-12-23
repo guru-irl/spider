@@ -31,7 +31,7 @@ vi.mock('node:child_process', async importOriginal => {
 afterEach(async () => { interruption.enabled = false; for (const close of cleanup.splice(0).reverse()) await close(); vi.restoreAllMocks(); });
 
 test('setup recovers a private staging directory without exposing an empty mod', async () => {
-  const f = await useStaticSetupApp(await releaseFixture('0.1.13', { coreTransport: 'socket' }), '0.1.13');
+  const f = await useStaticSetupApp(await releaseFixture('0.1.21', { coreTransport: 'socket' }), '0.1.21');
   const directory = join(f.h.directories.app, 'mods/spider-new-menu');
   interruption.journal = join(f.request.journalRoot, 'journal.json');
   interruption.target = directory; interruption.fired = false; interruption.enabled = true;
@@ -57,7 +57,7 @@ test('setup recovers a private staging directory without exposing an empty mod',
 
 
 test('setup reuses an unrecorded empty mod directory left by an older interrupted install', async () => {
-  const f = await useStaticSetupApp(await releaseFixture('0.1.13', { coreTransport: 'socket' }), '0.1.13');
+  const f = await useStaticSetupApp(await releaseFixture('0.1.21', { coreTransport: 'socket' }), '0.1.21');
   const directory = join(f.h.directories.app, 'mods/spider-new-menu');
   await mkdir(directory, { recursive: true });
   const before = await stat(directory);

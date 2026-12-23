@@ -1,5 +1,6 @@
 import type { SessionId } from "../../../herdr/src/contracts.js";
 import { cleanNotificationText } from "../notifications/action.js";
+import { notificationAuthor, statusNoticeTitle } from "../notifications/presentation.js";
 import { storeNotification } from "../notifications/store.js";
 import { openExistingSessionHistoryWriter } from "../session-run-db";
 import type { DecisionChange } from "./actions";
@@ -12,7 +13,7 @@ function noticeLine(value: string, limit: number): string {
 }
 
 export function decisionNoticeTitle(name: string, count: number): string {
-  return `${noticeLine(name, 140) || "Spider"} is waiting on ${count} ${count === 1 ? "decision" : "decisions"}`;
+  return `${name} is waiting on ${count} ${count === 1 ? "decision" : "decisions"}`;
 }
 
 /** A successful tool write produces one occurrence in the existing Herdr feed. */
@@ -20,10 +21,10 @@ export function publishDecisionNotification(change: DecisionChange, store: Decis
   caller: { cwd: string; sessionId: string; toolCallId: string; sessionName?: string }): boolean {
   if (change.kind !== "posted" && change.kind !== "status") return false;
   const { cwd, toolCallId, sessionName, sessionId } = caller;
-  const name = sessionName || sessionId;
+  const name = notificationAuthor(sessionName, cwd);
   const input = change.kind === "status" ? {
     source: "status" as const, urgency: "low" as const,
-    title: `${noticeLine(name, 140) || "Spider"} posted a status update`,
+    title: statusNoticeTitle(name),
     message: noticeLine(change.status.report.headline, 500),
   } : {
     source: "decision" as const, urgency: "attention" as const, message: "",

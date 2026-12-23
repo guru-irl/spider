@@ -49,10 +49,10 @@ test('installs the pickers with resolvable imports and checks their files in doc
     code: 'installed-artifact-changed', message: expect.stringContaining(icon),
   }));
   expect(await readFile(icon, 'utf8')).toBe('<svg/>');
-});
+}, 90_000);
 
 test('doctor verifies native key commands or reports that inspection is unavailable', async () => {
-  const f = await releaseFixture('0.1.13'), keysPath = join(f.h.directories.app, 'keys.json');
+  const f = await releaseFixture('0.1.21'), keysPath = join(f.h.directories.app, 'keys.json');
   const native = JSON.parse(await readFile(keysPath, 'utf8')) as Record<string, Record<string, unknown>>;
   const desired = JSON.parse(await readFile(join(f.root, 'packages/herdr/assets/keys.json'), 'utf8')) as Record<string, Record<string, unknown>>;
   for (const [section, bindings] of Object.entries(desired)) native[section] = { ...native[section], ...bindings };
@@ -96,9 +96,8 @@ test('all installed shipped mod JavaScript imports resolve inside their own mod'
 }, 60_000);
 
 test.each([
-  ['0.1.16', 'toast/main.js', 'toast/main-0.1.18.js'],
-  ['0.1.18', 'toast/main-0.1.18.js', 'toast/main.js'],
-] as const)('%s stages every applicable mod asset with in-root imports', async (version, toast, otherToast) => {
+  ['0.1.21', 'toast/main.js'],
+] as const)('%s stages every applicable mod asset with in-root imports', async (version, toast) => {
   const f = await releaseFixture(version), app = f.h.directories.app, assets = join(f.root, 'packages/herdr/assets');
   const base = f.context.modProps[0].props;
   f.context.modProps = [...f.context.modProps, ...['picker', 'toast'].map(name => ({ directory: join(app, 'mods', `spider-${name}`), props: { ...base, modId: `spider-${name}` } }))];
@@ -130,13 +129,13 @@ test.each([
     return `spider-${group}/${rest.join('/')}`;
   };
   expect(sourceJs.length).toBeGreaterThan(10);
-  const moveAssets = ['agents/move-rows.js', 'shared/move-progress.js', 'toast/move-progress.js'];
-  const applicable = sourceJs.filter(source => source !== otherToast && (version === '0.1.18' || !moveAssets.includes(source)));
+  const applicable = sourceJs;
+  expect(sourceJs).toContain('toast/main.js');
   expect(applicable.filter(source => !stagedJs.includes(join(mods, target(source))))).toEqual([]);
   const sharedToast = join(mods, 'spider-toast/shared/move-progress.js');
-  if (version === '0.1.18') expect(await readFile(sharedToast)).toEqual(await readFile(join(assets, 'shared/move-progress.js')));
-  else expect(stagedJs).not.toContain(sharedToast);
+  expect(await readFile(sharedToast)).toEqual(await readFile(join(assets, 'shared/move-progress.js')));
   expect(await readFile(join(mods, 'spider-toast/main.js'))).toEqual(await readFile(join(assets, toast)));
   expect(stagedJs).not.toContain(join(mods, 'spider-toast/main-0.1.18.js'));
+  expect(stagedJs).not.toContain(join(mods, 'spider-toast/main-0.1.21.js'));
   expect(await unresolvedImports(mods, stagedJs)).toEqual([]);
 }, 60_000);

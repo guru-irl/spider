@@ -7,7 +7,7 @@ import { installLedgerPublicationSchema } from "../ledger-publication-schema";
 import { installLedgerReviewSchema } from "../ledger-review-schema";
 import { installLedgerSchema } from "../ledger-schema";
 import { installLedgerSnapshotSchema } from "../ledger-snapshot-schema";
-import { GENERATED_V15_TRIGGERS } from "../roam/generated-v15";
+import { GENERATED_V15_TRIGGERS } from "../roam/generate";
 import { ledgerSeedPage, nativeLedgerDigest } from "../roam/ledger-seed";
 import type { Sha } from "../roam/upgrade-contracts";
 import { seedConvertedWork } from "../roam/seed";

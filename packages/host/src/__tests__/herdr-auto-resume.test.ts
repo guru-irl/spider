@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { buildViteFixture as build } from '../../../../scripts/test-fixture-build.js';
+import { build } from 'vite';
 import type { ExtensionAPI, ExtensionContext } from '@earendil-works/pi-coding-agent';
 import type { Generation, Owner, SessionId, TerminalIdentity } from '../../../herdr/src/contracts.js';
 import { parseHerdrConfig } from '../../../herdr/src/config.js';
@@ -32,9 +32,9 @@ function fixtureBundle(kind: 'shutdown' | 'runner'): Promise<Buffer> {
     const fixtureRoot = await mkdtemp(join(await realpath(tmpdir()), 'auto-fixtures-'));
     try {
       if (kind === 'shutdown') {
-        await build({ configFile: false, logLevel: 'silent', resolve: { alias: { '@spider/db-core': fileURLToPath(new URL('../../../db-core/src/index.ts', import.meta.url)) } }, build: { ssr: fileURLToPath(new URL('../../../herdr/src/__tests__/fixtures/resume-shutdown-process.ts', import.meta.url)), outDir: fixtureRoot, emptyOutDir: false, rollupOptions: { output: { entryFileNames: 'fixture.mjs' } } } });
+        await build({ configFile: false, logLevel: 'silent', resolve: { alias: { '@spider/db-core': fileURLToPath(new URL('../../../db-core/src/index.ts', import.meta.url)) } }, build: { ssr: fileURLToPath(new URL('../../../herdr/src/__tests__/fixtures/resume-shutdown-process.ts', import.meta.url)), outDir: fixtureRoot, emptyOutDir: false, rollupOptions: { output: { entryFileNames: 'fixture.mjs', codeSplitting: false } } } });
       } else {
-        await build({ configFile: false, logLevel: 'silent', define: { 'import.meta.spiderHerdrRuntimeEntry': 'false', 'import.meta.spiderPaneEndpointEntry': 'false' }, ssr: { noExternal: [/^@spider\//] }, build: { ssr: fileURLToPath(new URL('./fixtures/auto-resume-runner.ts', import.meta.url)), outDir: fixtureRoot, emptyOutDir: false, rollupOptions: { output: { entryFileNames: 'fixture.mjs' } } } });
+        await build({ configFile: false, logLevel: 'silent', define: { 'import.meta.spiderHerdrRuntimeEntry': 'false', 'import.meta.spiderPaneEndpointEntry': 'false' }, ssr: { noExternal: [/^@spider\//] }, build: { ssr: fileURLToPath(new URL('./fixtures/auto-resume-runner.ts', import.meta.url)), outDir: fixtureRoot, emptyOutDir: false, rollupOptions: { output: { entryFileNames: 'fixture.mjs', codeSplitting: false } } } });
       }
       return await readFile(join(fixtureRoot, 'fixture.mjs'));
     } finally { await rm(fixtureRoot, { recursive: true, force: true }); }
@@ -285,8 +285,8 @@ it.each([true, false])('two restored shells racing for one session launch only o
   });
   try {
     let ready = false;
-    for (let i = 0; i < 1000; i++) { if ((await readdir(root)).filter(name => name.startsWith('ready-')).length === 2) { ready = true; break; } await delay(10); }
-    expect(ready).toBe(true);
+    for (let i = 0; i < 1000; i++) { if (completed.length) break; if ((await readdir(root)).filter(name => name.startsWith('ready-')).length === 2) { ready = true; break; } await delay(10); }
+    expect(ready,completed.map(shell=>shell.err).join('\n')).toBe(true);
     await writeFile(join(root, 'go'), '');
     await vi.waitFor(() => expect(completed).toHaveLength(1), { timeout: 10000, interval: 10 });
     expect(completed[0].err).toContain('Session is held by PID');

@@ -951,14 +951,14 @@ it('a dead launcher alone cannot clear a pending handoff', async () => {
 
 it('launches a resident with its exact selected router model in a cwd with spaces', async () => {
   const f = await exactFixture({ spaces: true });
-  const launchFile = join(root, 'one-use.token');
+  f.ports.env = { ...f.ports.env, SPIDER_DEPLOY_LAUNCH_FILE: join(root, 'old-launch.token') };
   try {
     await launchExactSession({ ...f.request, epoch: null, moveId: null,
-      selection: { provider: 'virtual', model: 'router/model', thinking: 'high' }, deployTokenFile: launchFile } as never, f.ports);
+      selection: { provider: 'virtual', model: 'router/model', thinking: 'high' } }, f.ports);
     expect(f.spawned).toHaveLength(1);
     expect(f.spawned[0].cwd).toBe(f.cwd);
     expect(f.spawned[0].argv.slice(-9)).toEqual([f.pi, '--session', f.file, '--provider', 'virtual', '--model', 'router/model', '--thinking', 'high']);
-    expect(f.spawned[0].env.SPIDER_DEPLOY_LAUNCH_FILE).toBe(launchFile);
+    expect(f.spawned[0].env.SPIDER_DEPLOY_LAUNCH_FILE).toBeUndefined();
     expect(f.spawned[0].terminal!.labels).not.toHaveProperty('spider.roam.epoch');
   } finally { await f.releaseChild(); }
 }, 5000);

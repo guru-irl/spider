@@ -1,6 +1,6 @@
 import { readFile, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { buildViteFixture as build } from '../../../../scripts/test-fixture-build.js';
+import { build } from 'vite';
 import { cacheFixture, testBundleOptions } from '../../../../scripts/test-bundle-fixtures.mjs';
 
 let artifact: Promise<Buffer> | undefined;

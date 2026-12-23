@@ -89,7 +89,4 @@ export class MessageStore {
     }
     return changed;
   }
-  markRead(id: number, now?: number): boolean {
-    return this.db.prepare("UPDATE message_mirror SET read_at = @now WHERE id = @id AND read_at IS NULL").run({ id, now: now ?? Date.now() }).changes > 0;
-  }
 }

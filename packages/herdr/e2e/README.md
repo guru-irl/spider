@@ -6,7 +6,7 @@ Run headless stories on GitHub Actions, not on a developer Mac. The commands bel
 | --- | --- |
 | `npm run test:herdr:e2e` | Linux workflow: packed extension, real pi, owned local hc cores, strict fake app boundary. No native window or real SSH. |
 | `npm run test:herdr:e2e:ci` | Explicit no-hc, no-app, no-SSH subset. Active-core and native stories are **not exercised**. |
-| `npm run typecheck:herdr:e2e` | Acceptance TypeScript, including fixtures and configuration, with repo strictness and isolated declarations. Runs in both CI workflows. |
+| `npm run typecheck:herdr:e2e` | Acceptance TypeScript, including fixtures and configuration, with repo strictness and isolated declarations. Runs in CI. |
 | `SPIDER_HERDR_REAL_MACHINE=<explicit-alias> npm run test:herdr:e2e:remote` | Opted-in Linux destination with owned namespaces and independent cleanup. |
 | `SPIDER_HERDR_APP_TESTS=1 SPIDER_HERDR_TEST_DISPLAY_UUID=<chosen-display> SPIDER_HERDR_E2E_APP=<owned-clone-executable> npm run test:herdr:e2e:app` | An owned native copy for each serial story. Missing ownership or interaction capabilities are **blocked**. |
 
@@ -14,35 +14,35 @@ The runner builds once, packs once, and supplies `SPIDER_HERDR_E2E_PACKED_ROOT` 
 
 ## Run a headless story on GitHub Actions
 
-The `Herdr headless stories` workflow accepts a `stories` input for manual runs. Pull requests run R24 when they change paths in `controls/roam-story-gate.json`. Once the workflow is on the default branch, use the Actions page or run:
+The `Herdr headless stories` workflow accepts a `stories` input for manual runs. Pull requests run the default stories. Once the workflow is on the default branch, use the Actions page or run:
 
 ```sh
 gh workflow run herdr-stories.yml --ref <branch> -f stories=R04
 ```
 
-Separate multiple story IDs with commas. Leave `stories` empty to run R18, R18-return, R10, R11, R19, and R24. R04 explicitly checks v0 hosting across a core restart. R12 remains selectable by ID but is outside the default set because of a known late-reply race. A preparation job installs dependencies and builds once, verifies the pinned Linux core, and shares the build with up to two story jobs. Each job runs its list in order, with a separate runner invocation for each story. R24-latency runs in its own job when requested. A job downloads the pinned compatibility package only if its list includes a story from `legacyIntercom.stories`. The harness requires an owned `hc` executable rather than a symbolic link. On failure, download `herdr-headless-failures-<story>` and extract `e2.tar.gz`. The archive contains only that story's invocation directory, including its runner log and reports. The job summary lists each story's outcome.
+Separate multiple story IDs with commas. Leave `stories` empty to run R18, R18-return, R10, R11, R24-route, and R24. R04 explicitly checks v0 hosting across a core restart. A preparation job installs dependencies and builds once, verifies the pinned Linux core, and shares the build with up to two story jobs. Each job runs its list in order, with a separate runner invocation for each story. R24-latency runs in its own job when requested. A job downloads a compatibility package only for stories that need it. The harness requires an owned `hc` executable rather than a symbolic link. On failure, download `herdr-headless-failures-<story>` and extract `e2.tar.gz`. The archive contains only that story's invocation directory, including its runner log and reports. The job summary lists each story's outcome.
 
-The preparation job has a five-minute limit. `controls/ci-stories.json` sets each story's limit and defaults to five minutes for unlisted stories. A one-story job keeps that limit and reserves 20 seconds for shutdown and uploads. Group jobs reserve more time as the story count grows.
+The preparation job has a ten-minute limit. `controls/ci-stories.json` sets each story's limit and defaults to five minutes for unlisted stories. A one-story job keeps that limit and reserves 20 seconds for shutdown and uploads. Group jobs reserve more time as the story count grows.
 
 The first job step records the start time, before checkout. Each story's runner deadline is the earlier of the job's reserved cutoff and the story's own limit minus 20 seconds, measured from the call's start. On expiry, the runner writes `deadline.json` before terminating unfinished command groups. Final cleanup and reconciliation share at most ten seconds beyond the deadline. An exhausted cleanup budget writes `cleanup-deadline.json` and reports cleanup as unproved. The independent watchdog retains responsibility for unfinished cleanup. Failure archives upload before evidence.
 
 The workflow exercises the packed extension and real, isolated local cores without a display. It does not certify the native app, native windows, SSH, or real remote machines. R14local needs separately supplied local fixtures.
 
-R24 checks negotiated delivery between the current hub and box packages. It runs in the default CI matrix and in gated pull requests. R19 is a Linux-only compatibility story for relay delivery, refusal, failover, and recovery using the pinned pre-link package. Run it alone with `-f stories=R19`. It uses one worker and a three-minute timeout. R19 runs in the default CI matrix but not the pull request gate. It remains excluded from the headless profile and `--task roam`.
+R24 checks negotiated delivery between the current hub and box packages. R24-route checks route loss, an unknown outcome and no replay. Both run in the default CI matrix. R24-upgrade-hub and R24-upgrade-box check messaging and synchronization against the deployed build, with each side in turn running that build.
 
-To run R19, R22, H-relay-poll, or the mixed-release R24 stories on a Linux checkout outside CI, use Node 26.4.0 and an owned `hc` executable matching `controls/ci-stories.json`. Keep `hc` and its sibling `herdr-core` under the checkout's owned temporary files. With the absolute path to `hc` in `PINNED_HC`, run:
+To run the pre-link R24 stories on a Linux checkout outside CI, use Node 26.4.0 and an owned `hc` executable matching `controls/ci-stories.json`. Keep `hc` and its sibling `herdr-core` under the checkout's owned temporary files. With the absolute path to `hc` in `PINNED_HC`, run:
 
 ```sh
 npm run build
 bash scripts/ci/build-legacy-intercom.sh
-SPIDER_HERDR_E2E_HC="$PINNED_HC" npm run test:herdr:e2e -- --built --tier headless --story R19
+SPIDER_HERDR_E2E_HC="$PINNED_HC" npm run test:herdr:e2e -- --built --tier headless --story R24-old-box
 ```
 
-Replace `R19` with the story you want to run.
+Use `R24-old-hub` to test the opposite orientation.
 
 The script checks out the revision pinned in `controls/ci-stories.json`, runs `npm ci`, prunes development dependencies, and prints the package location. It requires network access to install the pinned dependencies. It refuses to overwrite an existing compatibility directory and prints its path. Move an incomplete or obsolete directory aside before building again.
 
-Run `-f stories=R22` in Linux CI to test direct delivery between owned cores and offline replay on an ordinary local broker. R22 checks that a missing route or a stale home cannot deliver, and that losing the reply to a successful delivery does not cause a resend. It uses one worker and the existing five-minute limit. R22 is excluded from all defaults. Download `herdr-headless-evidence-R22` or `herdr-headless-evidence-R19` after a successful run.
+Run `-f stories=R22` in Linux CI to test offline replay on an ordinary local broker using the current package. It uses one worker and a five-minute limit and is excluded from all defaults. Download `herdr-headless-evidence-R22` after a successful run. `R24-route` covers route loss, an unknown outcome and refusal to replay on the negotiated link.
 
 Run `-f stories=R20` in Linux CI to test the packaged `roam stop`, `roam start`, and `roam stop --now` commands. R20 uses two owned cores and cuts only the route between them. It checks that Stop persists across two supervisor passes, Start preserves the transcript and checkout, a detached job delays exit confirmation, and reconnect confirms Stop without another mutation. R20 uses one worker and the existing five-minute limit. It is excluded from the default CI matrix, the headless profile, and `--task roam`.
 

@@ -11,16 +11,18 @@ import roamEntries from '../../../../scripts/roam-entries.json' with { type: 'js
 export const PACKED_ROOT_ENV = 'SPIDER_HERDR_E2E_PACKED_ROOT';
 const fixedEntries = ['dist/extension.js', 'dist/herdr/cli.mjs', 'dist/herdr/viewer.mjs', 'dist/herdr/remote-runtime.mjs',
   'dist/herdr/viewer-pi.mjs', 'dist/intercom/broker.mjs', 'scripts/package-extension.ts'] as const;
+const modEntries = ['packages/herdr/assets/mods/spider-panel/main.js'] as const;
 type RoamEntry = `dist/roam/${keyof typeof roamEntries}.mjs`;
-export type PackedEntry = (typeof fixedEntries)[number] | RoamEntry;
-export const PACKED_ENTRIES: readonly PackedEntry[] = [...fixedEntries,
+export type PackedEntry = (typeof fixedEntries)[number] | (typeof modEntries)[number] | RoamEntry;
+export const PACKED_ENTRIES: readonly PackedEntry[] = [...fixedEntries, ...modEntries,
   ...(Object.keys(roamEntries) as (keyof typeof roamEntries)[]).map(name => `dist/roam/${name}.mjs` as const)];
 // The pre-link revision pinned in ci-stories.json has its own roam-entries.json.
 // Do not require later deployment helpers or report digests for files it never shipped.
 const previousRoamEntries = ['dist/roam/cli.mjs', 'dist/roam/cli-main.mjs',
   'dist/roam/intercom-helper.mjs', 'dist/roam/relay-soak.mjs', 'dist/roam/supervisor.mjs'] as const;
-export type IntercomBuild = PackedBuild<(typeof fixedEntries)[number] | (typeof previousRoamEntries)[number]>;
-export interface PackedBuild<Entry extends PackedEntry = PackedEntry> {
+type PreviousRoamEntry = (typeof previousRoamEntries)[number];
+export type IntercomBuild = PackedBuild<(typeof fixedEntries)[number] | Extract<PreviousRoamEntry, PackedEntry>>;
+export interface PackedBuild<Entry extends PackedEntry | PreviousRoamEntry = PackedEntry> {
   /** The extracted package directory, which pi loads as an installed package. */
   root: OwnedPath;
   digests: Record<Entry, string>;
@@ -38,11 +40,11 @@ export function verifyPackedRoot(candidate: string): PackedBuild {
   return verifyEntries(candidate, PACKED_ENTRIES);
 }
 
-export function verifyPreviousIntercomRoot(candidate: string): IntercomBuild {
+export function verifyPreviousIntercomRoot(candidate: string): PackedBuild<(typeof fixedEntries)[number] | PreviousRoamEntry> {
   return verifyEntries(candidate, [...fixedEntries, ...previousRoamEntries]);
 }
 
-function verifyEntries<Entry extends PackedEntry>(candidate: string, entries: readonly Entry[]): PackedBuild<Entry> {
+function verifyEntries<Entry extends PackedEntry | PreviousRoamEntry>(candidate: string, entries: readonly Entry[]): PackedBuild<Entry> {
   const scratch = scratchRoot();
   const suffix = relative(scratch, candidate);
   if (!suffix || suffix === '..' || suffix.startsWith(`..${sep}`) || isAbsolute(suffix)) throw new HarnessError('packed-root-outside-scratch', `${candidate} is not under ${scratch}`);

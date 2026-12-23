@@ -18,6 +18,7 @@ import * as storeApi from "../stores";
 import { sweepStoreArtifacts } from "../cleanup";
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import { createReplica, scratchDbPath } from "@spider/db-core/testutil";
+import * as dbTestUtil from "@spider/db-core/testutil";
 import { createReplica as legacyReplica } from "../../../db-core/src/__tests__/roam-v14-replica";
 import { inspectLegacyFile } from "@spider/db-core/roam/upgrade-input";
 import { checkedCut, evidenceDigest } from "@spider/db-core/roam/upgrade-evidence";
@@ -1601,6 +1602,13 @@ it.each([
 }, 5000);
 
 it("production retire-only delivery reaches the surviving supervisor before any peer sync", async () => {
+  // Unix socket paths have a strict length limit; use a shorter fixture root than db-core's nested scratch directory.
+  const parent = join(process.cwd(), ".spider", "scratch");
+  mkdirSync(parent, { recursive: true });
+  const root = mkdtempSync(join(parent, "retire-")), create = dbTestUtil.createReplica;
+  onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+  vi.spyOn(dbTestUtil, "createReplica").mockImplementation((scope, machineId, options) =>
+    create(scope, machineId, scope === "global" && machineId === BOX ? { ...options, root } : options));
   const f = fixture(), remote = f.remotes.get(BOX)!, events: string[] = [];
   const lifecycle = supervisorRetirementLifecycle(remote.global.root, remote.ports.config, async () => { events.push("stop-sessions"); });
   await lifecycle.start();

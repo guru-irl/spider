@@ -6,7 +6,7 @@ import { openDbAt, paths, type Db } from "@spider/db-core";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished } from "vitest";
 import { createReplica } from "@spider/db-core/testutil";
 import { assertRecordChange } from "@spider/db-core/roam/codec";
-import { GENERATED_V15_SESSION_ROW_TRIGGERS } from "@spider/db-core/roam/generated-v15";
+import { GENERATED_V15_SESSION_ROW_TRIGGERS } from "@spider/db-core/roam/generate";
 import { portableEnvelope, type ScopedLedgerRow } from "@spider/db-core/roam/scoped-prefix";
 import { seedSession } from "@spider/db-core/roam/seed";
 import { parsePullRequest } from "./pull-requests";

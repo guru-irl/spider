@@ -13,7 +13,6 @@ import {
   runCuratorDecay, curatorShouldRun, consolidateSkills,
   type CuratorConfig, type DecayResult,
 } from "./curator.js";
-import { buildLearningGraph } from "./learning-graph.js";
 import { runMemoryPass } from "./passes/run-memory.js";
 import { completedWorkMemoryPass } from "./passes/completed-work-memory.js";
 import { learningPass } from "./passes/learning.js";
@@ -285,10 +284,6 @@ export class OrganismWorker {
           report.errors.push({ phase: pending.outage.phase, message: pending.outage.message });
           report.outage = { retryAt: pending.outage.retryAt, occurrences: pending.outage.occurrences };
           this.#scheduleDrainRetry(pending.outage.retryAt);
-          if (org.passes.insights) {
-            try { buildLearningGraph(db, globalDb, { persist: true }); }
-            catch (e) { fail("insights", e); suppressReceipt = false; }
-          }
           return summary;
         }
       }
@@ -397,10 +392,6 @@ export class OrganismWorker {
         return summary;
       }
       this.#persistConsolidation(sessionId, merged, fail);
-      if (org.passes.insights) {
-        try { buildLearningGraph(db, globalDb, { persist: true }); }
-        catch (e) { fail("insights", e); }
-      }
       return summary;
     } catch (e) {
       fail("drain", e);

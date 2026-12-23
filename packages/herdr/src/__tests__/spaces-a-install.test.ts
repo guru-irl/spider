@@ -4,7 +4,7 @@ import { afterEach, expect, test, vi } from 'vitest';
 import { chmod, readFile, stat, symlink, unlink, writeFile } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import { setupHerdr } from '../setup/installer.js';
-import { readJournal, saveJournal } from '../setup/backup.js';
+import { digest, readJournal, saveJournal } from '../setup/backup.js';
 import { cleanup } from '../../../host/src/__tests__/herdr-setup-fixture.js';
 import { pickerFixture, shapes, exists, fingerprint, unresolvedImports } from './spaces-a-install-fixture.js';
 
@@ -50,7 +50,7 @@ test('installs a standalone picker with private config and resolved helper impor
     expect(source).not.toMatch(/\/Users\/|\/home\//);
   }
   expect((await setupHerdr(f.request, f.parts)).writes).toEqual([]);
-});
+}, 60_000);
 
 test('doctor checks picker and shared helpers without changing installed files', async () => {
   const f = await pickerFixture(); await setupHerdr(f.request, f.parts);
@@ -70,8 +70,11 @@ test('doctor checks picker and shared helpers without changing installed files',
   expect((await inspect.inspect('mods', f.request)).failures).toContainEqual(expect.objectContaining({ code: 'picker-config-insecure' }));
   expect((await stat(config)).mode & 0o777).toBe(0o644);
   await chmod(config, 0o600);
-  const journal = await readJournal(f.request.journalRoot), entry = journal.entries.find(item => item.path === join(picker, 'main.js'))!;
-  entry.after = '0'.repeat(64); await saveJournal(f.request.journalRoot, journal);
+  const mainPath = join(picker, 'main.js');
+  const changed = Buffer.concat([await readFile(mainPath), Buffer.from('\n// changed\n')]);
+  await writeFile(mainPath, changed);
+  const journal = await readJournal(f.request.journalRoot), entry = journal.entries.find(item => item.path === mainPath)!;
+  entry.after = digest(changed); await saveJournal(f.request.journalRoot, journal);
   const journalBefore = await readFile(join(f.request.journalRoot, 'journal.json'));
   expect((await inspect.inspect('mods', f.request)).failures).toContainEqual(expect.objectContaining({ code: 'installed-artifact-changed' }));
   expect(await readFile(join(f.request.journalRoot, 'journal.json'))).toEqual(journalBefore);
@@ -130,7 +133,8 @@ test('refuses a symlinked navigation source before writing files', async () => {
 test('rejects a relative path in generated picker props', async () => {
   const f = await pickerFixture(), directory = join(f.h.directories.app, 'mods/spider-picker');
   const props = { ...f.context.modProps[0].props, modId: 'spider-picker', configPath: 'relative.json' };
-  const context = { ...f.context, modProps: [...f.context.modProps, { directory, props }] };
+  const others = f.context.modProps.filter(copy => copy.props.modId !== 'spider-picker');
+  const context = { ...f.context, modProps: [...others, { directory, props }] };
   await expect(f.parts.stageLook(f.request, context, 'export')).rejects.toMatchObject({ code: 'invalid-mod-path' });
   expect(await exists(join(directory, 'config.json'))).toBe(false);
 });

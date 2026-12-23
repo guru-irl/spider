@@ -1,16 +1,3 @@
-export {
-  diffUpstream,
-  runUpstreamWatch,
-  seedUpstreamRefs,
-  markReviewed,
-  DEFAULT_UPSTREAM_REFS,
-  type GitRunner,
-  type UpstreamCheck,
-  type CherryCandidate,
-  type PackageResult,
-  type UpstreamWatchReport,
-} from "./upstream-watch.js";
-
 export { baselineSkillsDir, pstackSkillsDir, intercomSkillsDir, bundledSkillCollections, projectSkillsDir, contributeSkillPaths, type BundledSkillCollection } from "./skills-dir.js";
 export { buildSpiderBlock, SPIDER_BLOCK_START, SPIDER_BLOCK_END, SPIDER_BLOCK_BODY } from "./agentsmd-content.js";
 export { upsertManagedBlock, isLegacyFiveToolGuide, writeAgentsMd, defaultAgentsMdPath } from "./agentsmd.js";

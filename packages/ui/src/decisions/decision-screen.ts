@@ -60,6 +60,9 @@ export function renderDecisionPreview(text: string, width: number, theme: Markdo
     .render(width).filter(line => !line.includes(border));
 }
 
+/** Text typed as an answer becomes the note, so it is never dropped. */
+const keptNote = (draft: ScreenDraft): string => [draft.note, draft.custom].map(text => text.trim()).filter(Boolean).join(" ");
+
 export class DecisionScreen implements Component {
   private readonly pane: ReaderPane;
   private readonly inputs: Record<Editor, Input>;
@@ -112,7 +115,7 @@ export class DecisionScreen implements Component {
   private reconcileDraft(row: DecisionView): boolean {
     const draft = this.ports.drafts.get(row.id);
     if (!draft || draft.revision === row.revision) return false;
-    this.ports.drafts.set(row.id, { revision: row.revision, labels: [], custom: "", note: draft.note, review: true });
+    this.ports.drafts.set(row.id, { revision: row.revision, labels: [], custom: "", note: keptNote(draft), review: true });
     return true;
   }
 
@@ -174,6 +177,7 @@ export class DecisionScreen implements Component {
     if (!option) { this.edit("custom"); return; }
     this.editor = undefined;
     const draft = this.draft(row);
+    draft.note = keptNote(draft);
     draft.custom = "";
     draft.review = false;
     if (!row.multiSelect) draft.labels = [option.label];

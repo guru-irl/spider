@@ -19,7 +19,7 @@ The four loops are:
    shutdown, the organism drains the finished session. It runs passes that
    propose memory and skill candidates. It stages memory and queues skills for
    review. It records a summary and a self-name for the session, curates the
-   skill library, and rebuilds the learning graph.
+   skill library.
 4. **The subagent loop.** `spider run` dispatches a child pi process and returns
    at once. The child reports completion through a `spider.subagent_done`
    message that wakes the parent. Pipelines start later stages in new children
@@ -252,7 +252,7 @@ the foreground request path. `registerOrganism` attaches three lifecycle hooks
 (`session_start`, `session_before_compact` and `session_shutdown`) and
 builds one `OrganismWorker`. The host skips registration when
 `PI_SUBAGENT_CHILD=1`. In children, worker execution and the manual `distill`,
-`approve`, `reject`, curation and insights actions refuse to run. Children can
+`approve`, `reject` and curation actions refuse to run. Children can
 still use `skill list`, `view`, and `add` directly against the repo DB, without
 an organism worker. An `add` runs the foreground skill reviewer, which can
 call a model.
@@ -285,7 +285,7 @@ The parent extension supplies the reader while its Ledger session is active. For
 
 The worktree database retains captured inputs and unfinished passes for a live session to retry. Inputs with identical content coalesce even if their lifecycle reasons differ. The queue retains at most two snapshots per session and 64 across the worktree. On access, it drops snapshots at least seven days old and the oldest snapshots above the count limits. Legacy snapshots use the session row's creation time. Every drop records a session, reason, and cause without the transcript. A dropped snapshot can contain input that was never stored elsewhere.
 
-The retry delay starts at five minutes and doubles to at most six hours. A lease prevents concurrent retries. Each affected session gets one failure receipt per outage. Repeated events update an outage count capped at 100. Local insights can still run. A retry clears the outage unless connectivity fails again. Passes can finish without a provider call. An input that cannot progress waits five minutes while other inputs run. Fresh drains can probe after the retry deadline. The worker yields between saved inputs so lifecycle drains can run. The 30-second drain deadline is a local failure, not a provider outage. After eight connectivity retries fail for one saved input, the worker drops that snapshot and records `deferredDropped` in its drain receipt. Source session records are not deleted.
+The retry delay starts at five minutes and doubles to at most six hours. A lease prevents concurrent retries. Each affected session gets one failure receipt per outage. Repeated events update an outage count capped at 100. A retry clears the outage unless connectivity fails again. Passes can finish without a provider call. An input that cannot progress waits five minutes while other inputs run. Fresh drains can probe after the retry deadline. The worker yields between saved inputs so lifecycle drains can run. The 30-second drain deadline is a local failure, not a provider outage. After eight connectivity retries fail for one saved input, the worker drops that snapshot and records `deferredDropped` in its drain receipt. Source session records are not deleted.
 
 A retry checks and renews its lease before applying. Finishing checks ownership in the same transaction that removes the snapshot. An expired lease cannot be renewed. Application is at least once: a crash or partial apply failure can replay a snapshot. An apply failure leaves the snapshot queued. The learner stages memory and queues skill candidates, but does not create Ledger work. On reading deferred inputs, it remaps the old `runMemoryTodo` and `todoMemory` pass names and discards retired task fields.
 
@@ -385,20 +385,6 @@ keeps `sessions_fts` in sync. Only when `selfNaming` is on, it also sets
 name the user set. A guard wraps every write, so a missing table or column
 cannot throw on the drain path.
 
-**Learning graph and insights.** When the `insights` pass toggle is on, the
-worker rebuilds the learning graph with `buildLearningGraph`. The nodes are the
-skills that are not archived and the active repo memories. There are two kinds
-of edge:
-
-- Skill-to-skill links from each skill's declared `related` list.
-- Memory-to-skill links scored by lexical token overlap, with a bonus when a
-  skill name appears verbatim in a memory. Each memory keeps its top four
-  scoring skills.
-
-The graph carries a `linkedPct` statistic. Spider stores the graph as node and
-edge rows in an `insights` table on the global database. `control insights` builds
-the same graph without storing it.
-
 **Feeding the next session and AGENTS.md.** Memory and skill candidates need
 human approval before activation. Output carries forward like this:
 
@@ -439,13 +425,11 @@ flowchart TD
   AP --> SQ[("skill review queue")]
   SQ --> SR["live-session reviewer"]
   SR -->|new verdict| SK[("staged skills await approval")]
-  DR --> LG["insights toggle: buildLearningGraph writes insights rows"]
   CU --> DECAY["runCuratorDecay, stale 30d, archive 90d, never delete"]
 
   STG --> FEED["human approve, active memory and skill library"]
   SK --> FEED
   PC --> FEED
-  LG --> FEED
   DECAY --> FEED
   FEED --> NS["next session and the AGENTS.md skills-first block"]
 ```
@@ -541,7 +525,7 @@ loop becomes input to another:
 - [`./README.md`](./README.md): the architecture overview and the full
   package interaction diagram.
 - [`../../packages/organism/README.md`](../../packages/organism/README.md): the
-  drain, passes, curator, and learning graph in detail.
+  drain, passes and curator in detail.
 - [`../../packages/memory/README.md`](../../packages/memory/README.md): the
   write pipeline, snapshot injection, and capture guardrails.
 - [`../../packages/context/README.md`](../../packages/context/README.md): the

@@ -25,7 +25,7 @@ const reference: ReferenceSchema = {
 } as const;
 
 type ProposalSchema = Readonly<{
-  goal: typeof text;
+  goal: Described<typeof text, "Describe the outcome in one line of about 70 characters.">;
   doneWhen: typeof text;
   steps: typeof steps;
   operationId: Described<typeof text, "Reuse for retries. Writes default to the tool call ID.">;
@@ -34,7 +34,8 @@ type ProposalSchema = Readonly<{
 }>;
 
 const proposal: ProposalSchema = {
-  goal: text, doneWhen: text, steps,
+  goal: { ...text, description: "Describe the outcome in one line of about 70 characters." },
+  doneWhen: text, steps,
   operationId: { ...text, description: "Reuse for retries. Writes default to the tool call ID." },
   references: { type: "array", items: reference, maxItems: 100 },
   dependency: {
@@ -86,8 +87,8 @@ export const ledgerProperties: LedgerProperties = {
   eventId: text, stepId: text, referenceId: text,
   field: {
     type: "string", description: "Read one field of the work or select one eventId, stepId or referenceId.",
-    enum: ["goal", "doneWhen", "next", "checkpoint", "reason", "waitingFor", "resumeWhen", "outcome", "warning",
-      "decision", "evidence", "result", "stepFacts", "requiredResult", "label", "destination", "kind", "state", "dependencyOwner", "requiredOutcome"],
+    enum: ["goal", "doneWhen", "next", "checkpoint", "reason", "waitingFor", "resumeWhen", "outcome",
+      "warning", "decision", "evidence", "result", "stepFacts", "requiredResult", "label", "destination", "kind", "state", "dependencyOwner", "requiredOutcome"],
   },
   ...proposal,
   expectedRevision: { type: "integer", minimum: 1, maximum: Number.MAX_SAFE_INTEGER, description: "Last observed revision of the work." },

@@ -345,5 +345,242 @@
       "pane/style-4",
       "workspace-chrome/square-sidebar-chrome"
     ]
+  },
+  "0.1.21": {
+    "retainedOverrides": {
+      "agents": [
+        {
+          "id": "feed-lifecycle",
+          "anchor": "    this.folded = new Set();",
+          "replacement": "    this.folded = new Set();\n    this.spiderFeeds = [];\n    this.expandedConsoles = new Set();\n    const root = spiderProps().feedRoot;\n    if (root) {\n      const watchFeeds = cx => {\n        if (this.spiderWatching) return;\n        this.spiderWatching = true; this.spiderWatchFailed = false;\n        cx.spawn(async cx => {\n          try {\n            let next = watchFolder(root + \"/sessions\"); this.spiderWatch = next; next.catch(() => {});\n            await this.reloadSpiderFeeds(); cx.notify();\n            for (;;) {\n              await next;\n              if (this.spiderClosed) { next.cancel?.(); return; }\n              next.cancel?.();\n              next = watchFolder(root + \"/sessions\"); this.spiderWatch = next; next.catch(() => {});\n              await this.reloadSpiderFeeds(); cx.notify();\n            }\n          } catch { this.spiderWatchFailed = true; this.spiderFeedError = \"Feed watch unavailable; retrying\"; cx.notify(); }\n          finally { this.spiderWatching = false; }\n        });\n      };\n      watchFeeds(cx);\n      cx.timer.every(FEED_REFRESH_MS, cx => {\n        if (this.spiderClosed || this.spiderLoading) return;\n        if (this.spiderWatchFailed) watchFeeds(cx);\n        else cx.spawn(async cx => { await this.reloadSpiderFeeds(); cx.notify(); });\n      });\n    }",
+          "file": "main.js"
+        },
+        {
+          "id": "feed-and-actions",
+          "anchor": "  peek(addr) {\n",
+          "replacement": "  spiderRows(kind, build) {\n    try { return build(); }\n    catch { (this.spiderRowDiagnostics ??= new Set()).add(kind); return []; }\n  }\n\n  projectChildren(all, addr) {\n    const cache = this.spiderRenderRows;\n    if (cache?.has(addr)) return cache.get(addr);\n    const p = spiderProps();\n    const snapshot = this.spiderRenderSnapshot;\n    const rows = this.spiderRows(\"projection\", () => agentChildRows(\n      projectAgentChildren(all, snapshot?.feeds ?? this.spiderFeeds ?? [], addr, p.labelContract, { ...p.retention, machines: snapshot?.machines ?? machines() }),\n      kind => (this.spiderRowDiagnostics ??= new Set()).add(kind)));\n    cache?.set(addr, rows);\n    return rows;\n  }\n\n  async reloadSpiderFeeds() {\n    if (this.spiderClosed) return;\n    if (this.spiderLoading || Date.now() - (this.spiderReloadAt ?? -Infinity) < FEED_REFRESH_MS) return;\n    this.spiderLoading = true;\n    this.spiderReloadAt = Date.now();\n    try {\n      const p = spiderProps();\n      if (!p.feedRoot || !p.nodePath) { this.spiderFeeds = []; this.spiderFeedError = \"Session feeds not configured; run doctor\"; return; }\n      this.spiderReader ??= createFeedReader(p, { exec, fetch: (url, options) => fetch(url, options), timer: this.spiderFeedTimer });\n      const loaded = await this.spiderReader.read();\n      if (this.spiderClosed) return;\n      this.spiderFeeds = loaded.feeds;\n      this.spiderFeedsLoaded = true;\n      this.spiderFeedError = loaded.errors[0]?.message ?? null;\n    } catch { this.spiderFeedError = \"Session feeds unavailable; run doctor\"; }\n    finally { this.spiderLoading = false; }\n  }\n\n  async close() { this.spiderClosed = true; this.spiderWatch?.cancel?.(); await this.spiderReader?.close(); }\n\n  openChild(k) {\n    if (!k.action) { this.spiderFeedError = \"No live endpoint for this child\"; return; }\n    if (k.action.kind === \"peek\") { this.peek(k.action.terminal); return; }\n    const p = spiderProps();\n    if (!p.nodePath || !p.cliPath) { this.spiderFeedError = \"Child view unavailable; run doctor\"; return; }\n    const argv = panelIpcArgv(p.nodePath, p.cliPath, k.action.descriptor, k.action.request);\n    return exec(argv[0], argv.slice(1))\n      .then(reply => {\n        const result = parseSessionIpcReply(reply.stdout);\n        this.spiderFeedError = reply.code !== 0 ? \"Child view unavailable; run doctor\" : result?.ok === false ? (result.message || \"Child view unavailable; run doctor\") : result?.ok === true && result.op === k.action.request.op ? null : \"Child view unavailable; run doctor\";\n      }, () => { this.spiderFeedError = \"Child view unavailable; run doctor\"; });\n  }\n\n  peek(addr) {\n",
+          "file": "main.js"
+        },
+        {
+          "id": "child-action",
+          "anchor": ".on_click(() => (this.listed.has(k.address) ? run(\"pane.focus\", { terminal: k.address }) : this.peek(k.address)))",
+          "replacement": ".when(k.status !== \"unreachable\", el => el.on_click((_e, cx) => { if (k.kind === \"native\" && this.listed.has(k.address)) run(\"pane.focus\", { terminal: k.address }); else cx.spawn(async cx => { await this.openChild(k); cx.notify(); }); }))",
+          "file": "main.js"
+        },
+        {
+          "id": "agent-row-name",
+          "anchor": "    const label = (a) => labels.get(a.address);",
+          "replacement": "    const sessionName = a => snapshot.feeds.find(feed => feed.owner?.terminal?.address === a.address && feed.owner?.name)?.owner.name;\n    const label = a => sessionName(a) || labels.get(a.address);",
+          "file": "main.js"
+        },
+        {
+          "id": "render-tab-snapshot",
+          "file": "main.js",
+          "anchor": "spaces().flatMap(s => s.tabs)",
+          "replacement": "snapshot.spaces.flatMap(s => s.tabs)"
+        },
+        {
+          "id": "live-child-priority",
+          "anchor": "this.tree(all, a.address).map((s) => kidRank(s.t))",
+          "replacement": "this.projectChildren(all, a.address).filter((child) => !child.retained && ![\"unreachable\", \"unknown\", \"disconnected\"].includes(child.status)).map((child) => kidRank(child))",
+          "file": "main.js"
+        },
+        {
+          "id": "deferred-chips",
+          "anchor": "    const color = t[a.status] ?? t.dim;",
+          "replacement": "    const color = t[a.status] ?? t.dim;\n    const deferred = { waiting: \"Waiting\", queued: \"Queued\", paused: \"Paused\", disconnected: \"Disconnected\", unreachable: \"Unreachable\", cancelled: \"Cancelled\", unknown: \"Unknown\" }[a.status];\n    if (deferred) return div().flex_none().px(8).h(18).rounded(999).bg(t.hover).text_size(10.5).text_color(t.muted).flex().items_center().child(deferred);",
+          "file": "main.js"
+        },
+        {
+          "id": "style-3",
+          "anchor": ".flex_none().px(6).h(18).rounded(0).bg(t.blocked + \"26\")",
+          "replacement": ".flex_none().px(8).h(18).rounded(999).bg(t.blocked + \"26\")",
+          "file": "main.js"
+        },
+        {
+          "id": "style-4",
+          "anchor": "return div().size(14).flex_none().rounded(0).bg(t.blocked + \"26\")",
+          "replacement": "return div().size(14).flex_none().rounded(999).bg(t.blocked + \"26\")",
+          "file": "main.js"
+        },
+        {
+          "id": "thread-keylines",
+          "anchor": ".children(s.lines.map(l => div().self_start().mt(-4).w(9).h(17).mr(4).flex_none()\n        .when(Boolean(l), el => el.border_l(1.5).border_color(t.input))\n        .when(l === \"└\" || l === \"├\", el => el.border_b(1.5).rounded_bl(0))))",
+          "replacement": ".children(this.keylines(s.lines, 26, { first: s.hasChildren ? 20 : 7 }))\n      .when(s.hasChildren && s.open, el => el.children(this.keylines([\"│\"], 26, { x: 24 + s.lines.length * 26, start: 20 })))",
+          "file": "main.js"
+        },
+        {
+          "id": "fold-pill-style",
+          "anchor": "        .id(`fold-${a.address}`)\n        .h(18)\n        .px(3)\n        .gap(3)\n        .flex()\n        .items_center()\n        .rounded(0)\n        .text_size(11)\n        .text_color(open ? t.dim : (t[top] ?? t.dim))\n        .cursor_pointer()\n        .hover((s) => s.bg(t.hover).text_color(t.foreground))",
+          "replacement": "        .id(`fold-${a.address}`)\n        .h(18)\n        .px(6)\n        .gap(4)\n        .flex()\n        .flex_none()\n        .items_center()\n        .rounded(999)\n        .bg(t.hover)\n        .text_size(11)\n        .text_color(open ? t.dim : (t[top] ?? t.dim))\n        .cursor_pointer()\n        .tooltip(`${live.length} subagent${live.length === 1 ? \"\" : \"s\"}`)\n        .hover((s) => s.bg(t.selected).text_color(t.foreground))",
+          "file": "main.js"
+        },
+        {
+          "id": "remove-row-pin",
+          "anchor": "      const pin = div()\n        .id(`pin-${a.address}`)\n        .flex_none()\n        .p(2)\n        .rounded(0)\n        .text_color(t.dim)\n        .cursor_pointer()\n        .hover((s) => s.bg(t.hover).text_color(t.foreground))\n        .tooltip(isPinned ? \"Unpin\" : \"Pin to the top\")\n        .on_click((_e, cx) => {\n          cx.stop_propagation();\n          run(\"terminal.pin\", { terminal: a.address, pinned: !isPinned });\n          // The row moves away from under the pointer, and no hover-out comes.\n          this.hovered = null;\n          cx.notify();\n        })\n        .child(svg(`mods/workspace-chrome/${isPinned ? \"pin-off\" : \"pin\"}.svg`).size(13));",
+          "replacement": "      const hasChildren = subs.length > 0 || (this.spiderHiddenFinished?.get(a.address) ?? 0) > 0;\n      const { consoles: liveConsoles, bots: liveBotChildren } = this.folded.has(a.address) ? childCounts(a.address) : { consoles: [], bots: [] };",
+          "file": "main.js"
+        },
+        {
+          "id": "moon-idle",
+          "anchor": "    // Idle: a ring; done: a dot.\n    if (a.status === \"idle\") return div().size(7).mx(3).flex_none().rounded(0).border(1.5).border_color(t.idle ?? t.dim);",
+          "replacement": "    // Idle matches pi's dim new-moon glyph.\n    if (a.status === \"idle\") return div().size(12).mx(1).flex_none().font_family(\"CaskaydiaCove Nerd Font\").text_size(12).line_height(1).text_color(t.dim).child(\"\\uE3E3\");",
+          "file": "main.js"
+        },
+        {
+          "id": "sidebar-agent-child-square",
+          "anchor": "      .rounded(0)\n      .h(26)\n      .flex_none()",
+          "replacement": "      .h(26)\n      .flex_none()",
+          "file": "main.js"
+        },
+        {
+          "id": "sidebar-agent-square",
+          "anchor": "        .rounded(0)\n        .items_center()\n        .gap(9)",
+          "replacement": "        .items_center()\n        .gap(9)",
+          "file": "main.js"
+        }
+      ],
+      "spaces": [
+        {
+          "id": "rail-scrollbar-import",
+          "anchor": "import { v_flex, h_flex, ScrollHandle } from \"gpui-base\";",
+          "replacement": "import { v_flex, h_flex, ScrollHandle, Scrollbar } from \"gpui-base\";",
+          "file": "main.js"
+        },
+        {
+          "id": "rail-pending-filter",
+          "anchor": "return out.filter(r => this.shown.has(r.w.id));",
+          "replacement": "return out.filter(r => includePending || this.shown.has(r.w.id));",
+          "file": "main.js"
+        },
+        {
+          "id": "mono-space-name",
+          "anchor": ".child(div().flex_initial().min_w(SIDE_MIN).truncate().text_color(t.foreground).child(w.name))",
+          "replacement": ".child(div().flex_initial().min_w(SIDE_MIN).font_family(props()?.fonts?.paths ?? \"CaskaydiaCove Nerd Font\").truncate().text_color(t.foreground).child(w.name))",
+          "file": "main.js"
+        },
+        {
+          "id": "sidebar-space-square",
+          "anchor": "      .justify_center()\n      .rounded(0)\n      .when(on,",
+          "replacement": "      .justify_center()\n      .when(on,",
+          "file": "main.js"
+        }
+      ],
+      "pane": [
+        {
+          "id": "style-1",
+          "anchor": "      .bg(t.background)\n      .when(bottom, el => el.border_t(1))\n      .when(!bottom, el => el.border_b(1))\n      .border_color(t.border)\n",
+          "replacement": "      .bg(\"#00000000\")\n",
+          "file": "main.js"
+        },
+        {
+          "id": "style-4",
+          "anchor": "import { panes, props, run, theme, home, layout } from \"herdr\";",
+          "replacement": "import { panes, props, run, theme, home, layout, terminals, nextCommand } from \"herdr\";\nimport { middlePath } from \"./shared/feed.js\";\nimport { identityPill } from \"./shared/look.js\";",
+          "file": "main.js"
+        },
+        {
+          "id": "style-3",
+          "anchor": ".flex_none().px(6).h(18).flex().items_center().rounded(0).bg(t.blocked + \"26\")",
+          "replacement": ".flex_none().px(8).h(18).flex().items_center().rounded(0).bg(t.blocked + \"26\")",
+          "file": "main.js"
+        }
+      ],
+      "tabs": [
+        {
+          "id": "tab-autohide-pill",
+          "anchor": "      return h_flex().id(`tab-${c.id}`).h(29).px(10).gap(7).rounded(0).items_center().flex_none().text_size(12.8)",
+          "replacement": "      const hovered = this.hoveredTab === c.id;\n      const tab = h_flex().id(`tab-${c.id}`).h(20).px(10).gap(6).rounded(0).items_center().flex_none().text_size(12)",
+          "file": "main.js"
+        },
+        {
+          "id": "tab-status-slot",
+          "anchor": "        .when(c.status === \"working\", el => el.child(svg(\"mods/workspace-chrome/spinner.svg\").size(12).flex_none().text_color(t.working).spin(900)))\n        .when(c.status === \"blocked\" || c.status === \"done\", el => el.child(div().size(6).rounded(0).bg(t[c.status])))\n        .when(c.active, el => el.child(div().id(`close-${c.id}`).text_color(t.dim).on_mouse_down(\"left\", stop).on_click((_e, cx) => { cx.stop_propagation(); run(\"tab.close\", { id: c.id }); }).child(svg(\"mods/pane/close.svg\").size(12))));\n    };",
+          "replacement": "        .child(div().size(12).flex_none().flex().items_center().justify_center()\n          .when(hovered, el => el.child(div().id(`close-${c.id}`).text_color(t.dim)\n            .on_mouse_down(\"left\", stop)\n            .on_click((_e, cx) => { cx.stop_propagation(); run(\"tab.close\", { id: c.id }); })\n            .child(svg(\"mods/pane/close.svg\").size(12))))\n          .when(!hovered && c.status === \"working\", el => el.child(div().size(12).flex_none().font_family(\"CaskaydiaCove Nerd Font\").text_size(12).line_height(1).text_color(t.working).frames([\"\\uE3E3\", \"\\uE3E1\", \"\\uE3DF\", \"\\uE3DD\", \"\\uE3DB\", \"\\uE3D9\", \"\\uE3D7\", \"\\uE3D5\", \"\\uE3D3\", \"\\uE3D1\", \"\\uE3CF\", \"\\uE3CD\", \"\\uE3CB\", \"\\uE3C9\"], 1000 / 14)))\n          .when(!hovered && (c.status === \"blocked\" || c.status === \"done\"), el => el.child(div().size(6).rounded(3).bg(t[c.status]))));\n      return this.tabAuto ? this.tabAuto.wrapTab(c, tab) : tab;\n    };",
+          "file": "main.js"
+        },
+        {
+          "id": "tab-dock-restore",
+          "anchor": "    const enabled = shared(\"workspace.panels\") ?? [\"files\", \"changes\"];\n    this.syncPanel(space, panel, body, enabled);\n    const panelButton = (id, label, icon) => {\n      const on = panel && !panel.hidden && body?.active === id;\n      return h_flex().id(`panel-${id}`).h(26).px(8).gap(5).flex_none().items_center().rounded(0)\n        .text_size(12).bg(on ? t.selected : t.chrome).text_color(on ? t.foreground : t.muted)\n        .hover(s => s.bg(t.hover)).on_mouse_down(\"left\", stop)\n        .on_click(() => {\n          if (on) run(\"layout.hide\", { id: \"panel\" });\n          else { run(\"layout.select\", { stack: \"panel-body\", child: id }); run(\"layout.show\", { id: \"panel\" }); }\n        }).child(svg(icon).size(14)).child(label);\n    };",
+          "replacement": "    this.syncPanel(space, panel, body, [\"reports\", \"spider\"]);\n    const add = button(\"tab-new\", \"+\", (_e, cx) => this.tabAuto ? this.tabAuto.newMenu(cx) : openOverlay({ mod: \"new-menu\", kind: \"popup\", width: 250, height: 512 }), 20, \"#ffffff17\").rounded(4).tooltip(\"New tab\");",
+          "file": "main.js"
+        },
+        {
+          "id": "tab-button-size",
+          "anchor": "    const button = (id, label, action) => div().id(id).size(26).flex_none().flex().items_center().justify_center().rounded(0).text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground))",
+          "replacement": "    const button = (id, label, action, size = TAB_BAR_HEIGHT, fill = t.hover) => div().id(id).size(size).flex_none().flex().items_center().justify_center().text_color(t.dim).hover(s => s.bg(fill).text_color(t.foreground))",
+          "file": "main.js"
+        }
+      ],
+      "workspace-chrome": [
+        {
+          "id": "square-sidebar-chrome",
+          "anchor": "export default class WorkspaceChrome extends View {\n  button(id, label, action) {\n    const t = theme();\n    return div().id(id).size(26).flex_none().flex().items_center().justify_center().rounded(0).text_color(t.muted).hover(s => s.bg(t.hover).text_color(t.foreground))\n      .on_mouse_down(\"left\", (_e, cx) => cx.stop_propagation()).on_click(action).child(label);\n  }\n  render() {\n    const t = theme();\n    const collapsed = narrow();\n    if (props()?.footer) {\n      const row = (id, icon, label, dim, action) => h_flex().id(id).h(28).px(8).gap(9).items_center().rounded(0)\n        .when(collapsed, el => el.relative().w(32).px(0).justify_center().tooltip(label))\n        .text_color(dim ? t.dim : t.muted).hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer()\n        .on_click(action).child(svg(`mods/workspace-chrome/${icon}.svg`).size(14))\n        .when(!collapsed, el => el.child(label));\n      const { app, mode } = updates();\n      const dot = div().size(6).rounded(0).bg(t.accent);\n      return v_flex().size_full().bg(t.chrome).border_t(1).border_color(t.border).px(8).pt(4).pb(8).text_size(13)\n        .when(collapsed, el => el.px(0).items_center())\n        .child(row(\"settings\", \"settings\", \"Settings\", false, () => run(\"app.settings\"))\n          .when(Boolean(app.ready || (app.available && !(mode === \"auto\" && app.downloading))), el => el.child(collapsed ? dot.absolute().top(5).right(6) : dot)))\n        .child(row(\"machine\", \"plus\", \"Add machine\", true, () => run(\"mod.open\", { name: \"machine-add\" })));\n    }\n    return h_flex().size_full().bg(t.chrome).pl(collapsed ? 6 : 14).pr(10).gap(4).items_center().text_size(13.5)\n      .when(window()?.platform === \"macos\" && !window()?.fullscreen && !collapsed, el => el.pl(76))\n      .when(!collapsed, el => el.child(h_flex().flex_1().gap(8).items_center().child(image(\"frame/welcome/herdr.png\").size(20).rounded(0)).child(div().font_semibold().text_color(t.foreground).child(\"Herdr\"))))\n      .when(!collapsed, el => el.child(this.button(\"search\", svg(\"mods/workspace-chrome/search.svg\").size(15), () => run(\"mod.open\", { name: \"picker\" }))))\n      // On the macOS rail the traffic lights fill the row; the agents list's » unfolds it.\n      .when(!(collapsed && window()?.platform === \"macos\"), el => el.child(this.button(\"sidebar-toggle\", svg(\"mods/workspace-chrome/sidebar.svg\").size(15), toggleSidebar)));\n  }\n}",
+          "replacement": "export default class WorkspaceChrome extends View {\n  button(id, icon, action) {\n    const t = theme();\n    return div().id(id).size(26).flex_none().flex().items_center().justify_center().text_color(t.muted)\n      .hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer()\n      .on_mouse_down(\"left\", (_e, cx) => cx.stop_propagation()).on_click(action).child(icon);\n  }\n  render() {\n    const t = theme();\n    const collapsed = narrow();\n    if (props()?.footer) {\n      const { app, mode } = updates();\n      return v_flex().size_full().bg(t.chrome).border_t(1).border_color(\"#58585b\").text_size(13)\n        .child(h_flex().id(\"settings\").relative().w_full().flex_1().min_h(0).items_center().text_color(t.muted)\n          .hover(s => s.bg(t.hover).text_color(t.foreground)).cursor_pointer().tooltip(\"Settings\").accessibility_label(\"Settings\")\n          .on_click(() => run(\"app.settings\"))\n          .child(h_flex().w(44).flex_none().items_center().justify_center().child(svg(\"mods/workspace-chrome/settings.svg\").size(14)))\n          .when(!collapsed, el => el.child(\"Settings\"))\n          .when(Boolean(app.ready || (app.available && !(mode === \"auto\" && app.downloading))), el => el.child(div().size(6).flex_none().rounded_full().bg(t.accent)\n            .when(collapsed, dot => dot.absolute().right(4).top(4)).when(!collapsed, dot => dot.ml(9)))));\n    }\n    const mark = image(`mods/spider-chrome/spider-mark${[1, 3, 5].reduce((luma, i, channel) => luma + [0.2126, 0.7152, 0.0722][channel] * parseInt(t.background?.slice(i, i + 2), 16), 0) > 127.5 ? \"-light\" : \"\"}.svg`).size(20);\n    const slot = h_flex().w(44).h_full().flex_none().items_center().justify_center().child(mark);\n    return h_flex().size_full().bg(t.chrome).items_center()\n      .when(collapsed, el => el.child(this.button(\"sidebar-toggle\", slot, toggleSidebar)\n        .w(44).h_full().tooltip(\"Expand sidebar\").accessibility_label(\"Expand sidebar\")))\n      .when(!collapsed, el => el.pr(10).child(slot)\n        .child(h_flex().flex_1().min_w(0).child(svg(\"mods/spider-chrome/spider-wordmark.svg\").w(46).h(20).text_color(t.foreground)))\n        .child(this.button(\"search\", svg(\"mods/workspace-chrome/search.svg\").size(15), () => run(\"mod.open\", { name: \"picker\" })).tooltip(\"Search\"))\n        .child(this.button(\"sidebar-toggle\", svg(\"mods/workspace-chrome/sidebar.svg\").size(15), toggleSidebar).tooltip(\"Collapse sidebar\")));\n  }\n}",
+          "file": "main.js"
+        }
+      ]
+    },
+    "supersededIds": {
+      "agents": [
+        "space-heading-icon",
+        "group-folded-pills",
+        "group-heading-padding",
+        "group-heading-counts"
+      ],
+      "spaces": [
+        "rail-space-button",
+        "space-badge",
+        "space-identity",
+        "mono-machine-name",
+        "machine-space-thread-row",
+        "machine-space-thread",
+        "machine-fold-caret",
+        "machine-space-count",
+        "empty-machine-group-begin",
+        "empty-machine-group-end",
+        "thread-machine-heading",
+        "thread-new-space-row",
+        "thread-loading-row",
+        "sidebar-show-pending",
+        "sidebar-group-rebuild",
+        "sidebar-spaces-render"
+      ]
+    },
+    "originalFailures": [
+      "agents/live-child-priority",
+      "agents/child-action",
+      "agents/agent-row-name",
+      "agents/render-tab-snapshot",
+      "spaces/rail-scrollbar-import",
+      "spaces/rail-pending-filter",
+      "spaces/rail-space-button",
+      "spaces/space-badge",
+      "spaces/mono-space-name",
+      "spaces/machine-fold-caret",
+      "spaces/empty-machine-group-end",
+      "spaces/thread-machine-heading",
+      "spaces/thread-new-space-row",
+      "spaces/thread-loading-row",
+      "spaces/sidebar-group-rebuild",
+      "spaces/sidebar-spaces-render",
+      "pane/style-1",
+      "pane/style-4",
+      "workspace-chrome/square-sidebar-chrome",
+      "agents/style-3",
+      "agents/style-4",
+      "agents/thread-keylines",
+      "agents/fold-pill-style",
+      "agents/remove-row-pin",
+      "agents/moon-idle",
+      "agents/sidebar-agent-child-square",
+      "agents/sidebar-agent-square",
+      "spaces/sidebar-space-square",
+      "pane/style-3",
+      "tabs/tab-autohide-pill",
+      "tabs/tab-status-slot",
+      "tabs/tab-dock-restore",
+      "tabs/tab-button-size"
+    ]
   }
 }

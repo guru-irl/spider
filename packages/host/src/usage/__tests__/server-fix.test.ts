@@ -223,9 +223,9 @@ test("large URLs, headers and bodies do not bypass fixed errors", async () => {
   expect((await get(s.port, "/api/status?x=" + "a".repeat(9000), { Cookie: cookie })).status).toBe(400);
   expect((await get(s.port, "/" + "a".repeat(12000), { Cookie: cookie })).status).toBe(404);
   expect((await get(s.port, "/api/status", { Cookie: cookie, "Content-Length": "8388608" }, "POST", Buffer.from("x"))).status).toBe(405);
-  // Immediate rejection can race the client's large write. A reset is also bounded refusal, not a read/echo.
+  // Immediate rejection can close the connection while the client is writing.
   try { expect((await get(s.port, "/api/status", { Cookie: cookie }, "POST", Buffer.alloc(8 * 1024 * 1024))).status).toBe(405); }
-  catch (error) { expect((error as NodeJS.ErrnoException).code).toBe("ECONNRESET"); }
+  catch (error) { expect(["ECONNRESET", "EPIPE"]).toContain((error as NodeJS.ErrnoException).code); }
 });
 
 test("HTTP deadlines and keep-alive bounds are configured on the real server", async () => {

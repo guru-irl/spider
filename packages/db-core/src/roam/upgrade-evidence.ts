@@ -128,7 +128,12 @@ export function routeRepoRows(files: readonly LegacyInventory[], owners: readonl
   return { groups: impacts.length ? [] : [...groups.values()], impacts };
 }
 
-export function originalChanges(file: LegacyInventory): StoredRecord[] {
+/** The cold sync proof needs only original stream rows, not application data. */
+export type DeliveryHistory = Pick<LegacyInventory, "machine" | "stream" | "scope" | "storeKey" | "head"> & {
+  tables: Record<string, { rows: Record<string, unknown>[] } | null>;
+};
+
+export function originalChanges(file: DeliveryHistory): StoredRecord[] {
   const rows = file.tables.roam_changes?.rows;
   if (!rows || rows.length !== file.head || !isRoamUuid(file.machine) || !isRoamUuid(file.stream) ||
       storeScope(file.storeKey) !== file.scope) throw new Error("Missing legacy stream");
@@ -143,7 +148,7 @@ export function originalChanges(file: LegacyInventory): StoredRecord[] {
 }
 
 type SlotGap = { sender: string; seq: number; reason: "tail" | "receipt" | "skip" | "stream" };
-function receiptMatches(file: LegacyInventory, records: StoredRecord[], receipt: Record<string, unknown>, relay: boolean) {
+function receiptMatches(file: DeliveryHistory, records: StoredRecord[], receipt: Record<string, unknown>, relay: boolean) {
   const { after_seq: after, through_seq: through, batch_id: batchId } = receipt;
   if (!integer(after) || !integer(through) || !text(batchId) || through <= after || through > records.length) return false;
   // Recreate v14 wire bytes, not canonical JSON. Header and record property order matter.
@@ -157,7 +162,7 @@ function receiptMatches(file: LegacyInventory, records: StoredRecord[], receipt:
   return hash.digest("hex") === receipt.sha256;
 }
 
-function direction(from: LegacyInventory, to: LegacyInventory, records: StoredRecord[], destination: StoredRecord[]): SlotGap[] {
+function direction(from: DeliveryHistory, to: DeliveryHistory, records: StoredRecord[], destination: StoredRecord[]): SlotGap[] {
   const sender = from.machine!;
   const matches = (row: Record<string, unknown>) => row.peer_machine === sender && row.peer_stream === from.stream;
   const cursors = to.tables.roam_cursors?.rows.filter(matches);
@@ -184,7 +189,7 @@ function direction(from: LegacyInventory, to: LegacyInventory, records: StoredRe
   return gaps;
 }
 
-export function checkDelivery(a: LegacyInventory, b: LegacyInventory): SlotGap[] {
+export function checkDelivery(a: DeliveryHistory, b: DeliveryHistory): SlotGap[] {
   try {
     if (a.storeKey !== b.storeKey || a.machine === b.machine) throw new Error("Different stores");
     const left = originalChanges(a), right = originalChanges(b);
@@ -202,6 +207,41 @@ export type ReadDeparture = (hub: string, root: string, key: string, moveId: str
 
 export function proveMovedHistory(hub: string, root: string, key: string, chain: StoredRecord[],
   stores: LegacyInventory[], readDeparture?: ReadDeparture): { authorized: Set<string>; placements: Map<string, unknown>; first: string } {
+  const { intervals, placements, first } = proveMoveIntervals(hub, root, key, chain, stores, readDeparture);
+  const central = unique(stores.filter(s => s.machine === hub && s.storeKey === key), "move store");
+  const authorized = new Set<string>();
+  for (const file of stores) {
+    const machine = file.machine!;
+    const meta = unique(file.tables.roam_meta?.rows ?? [], "writer clock");
+    let previous: StoredRecord | undefined;
+    for (const record of originalChanges(file)) {
+      if (record.clock.machine !== machine) continue;
+      assertHlc(record.clock);
+      if (!integer(meta.hlc_ms) || !integer(meta.hlc_count) || record.clock.ms > meta.hlc_ms ||
+          record.clock.ms === meta.hlc_ms && record.clock.count > meta.hlc_count ||
+          previous && compareHlc(previous.clock, record.clock) >= 0) throw new Error("Writer clock disagrees");
+      previous = record;
+      if (record.writerSession !== root) continue;
+      const allowed = intervals.get(record.writerEpoch!);
+      if (!allowed || allowed.machine !== machine || record.seq <= allowed.after || record.seq > allowed.through) {
+        throw new Error("Write outside frozen move interval");
+      }
+      authorized.add(record.changeId);
+    }
+  }
+  // Every spoke must have delivered its full original stream to the hub,
+  // which must have delivered the same envelopes to the current home.
+  for (const file of stores) if (file !== central && checkDelivery(central, file).length) throw new Error("Incomplete move delivery");
+  return { authorized, placements, first };
+}
+
+type MoveInterval = { machine: string; after: number; through: number; arrival: string | null; departure: string | null };
+
+/** The cold deploy checks both endpoints of each writer's sequence range
+ * against the same intervals as offline replay, without shipping the rows. */
+export function proveMoveIntervals(hub: string, root: string, key: string, chain: StoredRecord[],
+  stores: Pick<LegacyInventory, "machine" | "storeKey" | "head" | "stream" | "tables">[], readDeparture?: ReadDeparture):
+  { intervals: Map<number, MoveInterval>; placements: Map<string, unknown>; first: string } {
   let baseEpoch = 1;
   if (chain[0]?.body?.state === null) {
     // Callers independently check the full chain against the hub stream and live row.
@@ -212,8 +252,8 @@ export function proveMovedHistory(hub: string, root: string, key: string, chain:
   if (chain.length < 3 || chain.length % 2 !== 1) throw new Error("Invalid move history length");
   if (!readDeparture) throw new Error("Missing move checkpoint");
   const store = (machine: string) => unique(stores.filter(s => s.machine === machine && s.storeKey === key), "move store");
-  const placements = new Map<string, unknown>(), authorized = new Set<string>();
-  const intervals = new Map<number, { machine: string; after: number; through: number; arrival: string | null; departure: string | null }>();
+  const placements = new Map<string, unknown>();
+  const intervals = new Map<number, MoveInterval>();
   const last = new Map<string, number>();
   const arrivals = new Map<string, Map<string, number>>();
   const running = (index: number): Home => {
@@ -259,7 +299,7 @@ export function proveMovedHistory(hub: string, root: string, key: string, chain:
     intervals.set(home.epoch, { machine, after, through, arrival: home.moveId, departure: move });
     last.set(machine, home.epoch);
   }
-  const central = store(hub);
+  store(hub);
   for (const file of stores) {
     const machine = file.machine!, epoch = last.get(machine), interval = epoch && intervals.get(epoch);
     const membership = unique(file.tables.roam_sessions?.rows.filter(r => r.session_id === root) ?? [], "membership");
@@ -282,36 +322,17 @@ export function proveMovedHistory(hub: string, root: string, key: string, chain:
     }
     const session = unique(file.tables.sessions?.rows.filter(r => r.id === root) ?? [], "moved session");
     if (session.origin_machine !== first || session.parent_session_id !== null) throw new Error("Moved session origin disagrees");
-    const meta = unique(file.tables.roam_meta?.rows ?? [], "writer clock");
-    let previous: StoredRecord | undefined;
-    for (const record of originalChanges(file)) {
-      if (record.clock.machine !== machine) continue;
-      assertHlc(record.clock);
-      if (!integer(meta.hlc_ms) || !integer(meta.hlc_count) || record.clock.ms > meta.hlc_ms ||
-          record.clock.ms === meta.hlc_ms && record.clock.count > meta.hlc_count ||
-          previous && compareHlc(previous.clock, record.clock) >= 0) throw new Error("Writer clock disagrees");
-      previous = record;
-      if (record.writerSession !== root) continue;
-      const allowed = intervals.get(record.writerEpoch!);
-      if (!allowed || allowed.machine !== machine || record.seq <= allowed.after || record.seq > allowed.through) {
-        throw new Error("Write outside frozen move interval");
-      }
-      authorized.add(record.changeId);
-    }
   }
-  // Every spoke must have delivered its full original stream to the hub,
-  // which must have delivered the same envelopes to the current home.
-  for (const file of stores) if (file !== central && checkDelivery(central, file).length) throw new Error("Incomplete move delivery");
-  return { authorized, placements, first };
+  return { intervals, placements, first };
 }
 
-function captured(file: LegacyInventory, root: string, authors: ReadonlyMap<number, string>) {
+export function captured(file: LegacyInventory, root: string, authors: ReadonlyMap<number, string>, records: StoredRecord[] = originalChanges(file)):
+  { history: Map<string, StoredRecord>; winners: Map<string, StoredRecord>; sources: Map<string, Original> } {
   const versions = file.tables.roam_versions?.rows.filter(r => r.entity === "todos");
   const todos = file.tables.todos?.rows.filter(r => r.session_id === root);
   if (!versions || !todos) throw new Error("Missing original rows");
   const winners = new Map<string, StoredRecord>();
   const history = new Map<string, StoredRecord>();
-  const records = originalChanges(file);
   const byId = new Map(records.map(r => [r.changeId, r]));
   for (const version of versions) {
     const record = byId.get(String(version.change_id));
@@ -469,7 +490,7 @@ function checkWriters(files: readonly CollectedFile[], facts: ReplayedCut): Pin[
 
 // The preview counts each item once. Conversion also needs the source of
 // every exact alias so that repo retirement can verify its own mapping.
-function selectedRows(group: Group | undefined): Selected[] {
+export function selectedRows(group: Group | undefined): Selected[] {
   if (!group) return [];
   const order = new Map(group.rows.map((row, index) => [row.uuid, index]));
   return group.sources.filter(source => !source.done).map(({ done: _done, digest: _original, ...fields }) =>

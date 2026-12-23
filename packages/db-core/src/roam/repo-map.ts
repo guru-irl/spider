@@ -183,7 +183,6 @@ async function merge(globalDb: Db, key: StoreKey, destination: string, scope: Sc
   } finally { target?.close(); source.close(); }
 }
 
-class MissingRepositoryIdentityError extends Error {}
 type RootReader = (path: string) => readonly string[];
 interface RepositoryFacts { common: string; fingerprint: string; originKey: string | null; rootKey: string | null }
 
@@ -203,63 +202,6 @@ function repositoryFacts(path: string, roots: RootReader | null): RepositoryFact
   const fingerprint = JSON.stringify([String(stat.dev), String(stat.ino), originKey]);
   const values = roots ? roots(path) : [];
   return { common, fingerprint, originKey, rootKey: values.length ? repoIdentity({ origin: null, roots: values }) : null };
-}
-
-function cacheInitialFacts(globalDb: Db, facts: RepositoryFacts): RepositoryFacts {
-  return globalDb.raw.transaction(() => {
-    const existing = readLocal<RepositoryFacts>(globalDb, "repository-cache", facts.common);
-    if (existing && existing.fingerprint !== facts.fingerprint) throw new Error("Repository changed and requires an explicit map");
-    if (existing) return existing;
-    writeLocal(globalDb, "repository-cache", facts.common, facts);
-    return facts;
-  }).immediate();
-}
-
-export function resolveRepositoryKey(globalDb: Db, path: string, options?: { readRoots?: RootReader }): string {
-  const absolute = realpathSync(path);
-  const rows = globalDb.prepare("SELECT repo_key,path,origin_fingerprint,root_fingerprint FROM roam_repo_maps").all() as Array<{ repo_key: string; path: string; origin_fingerprint: string | null; root_fingerprint: string | null }>;
-  const facts = repositoryFacts(absolute, null);
-  const mapped = rows.find(row => row.path === absolute || facts && gitCommonDir(row.path) === facts.common);
-  if (!facts) {
-    if (mapped?.path === absolute) return mapped.repo_key;
-    throw new MissingRepositoryIdentityError("Non-Git repositories require an explicit map");
-  }
-  const cached = readLocal<RepositoryFacts>(globalDb, "repository-cache", facts.common);
-  if (cached && cached.fingerprint !== facts.fingerprint || mapped?.origin_fingerprint && mapped.origin_fingerprint !== facts.fingerprint) {
-    throw new Error("Repository changed and requires an explicit map");
-  }
-  if (mapped) return mapped.repo_key;
-  if (facts.originKey) return (cached ?? cacheInitialFacts(globalDb, facts)).originKey!;
-  if (cached?.rootKey) return cached.rootKey;
-  const rootKey = repositoryFacts(absolute, options?.readRoots ?? readRoots)?.rootKey;
-  if (!rootKey) throw new MissingRepositoryIdentityError("An unborn repository requires an explicit key");
-  const saved = cacheInitialFacts(globalDb, { ...facts, rootKey });
-  if (!saved.rootKey) throw new MissingRepositoryIdentityError("An unborn repository requires an explicit key");
-  return saved.rootKey;
-}
-
-export function discoverRepository(globalDb: Db, repoKey: string, roots: readonly string[]): string | null {
-  const matches = new Set<string>();
-  let visited = 0;
-  const visit = (directory: string) => {
-    if (++visited > 10000) throw new Error("Repository discovery exceeded its limit");
-    const entries = readdirSync(directory, { withFileTypes: true });
-    if (entries.some(entry => entry.name === ".git" && (entry.isFile() || entry.isDirectory()))) {
-      try { if (resolveRepositoryKey(globalDb, directory) === repoKey) matches.add(directory); }
-      catch (error) { if (!(error instanceof MissingRepositoryIdentityError)) throw error; }
-    }
-    for (const entry of entries) {
-      if (!entry.isDirectory() || entry.name === ".git" || entry.name === ".spider" || entry.name === "node_modules") continue;
-      visit(join(directory, entry.name));
-    }
-  };
-  for (const root of roots) {
-    const stat = lstatSync(root);
-    if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error("Unsafe discovery root");
-    visit(realpathSync(root));
-  }
-  if (matches.size > 1) throw new Error("Ambiguous repository discovery");
-  return matches.values().next().value ?? null;
 }
 
 function stampTarget(globalDb: Db, intent: Intent, file: string, scope: Scope): void {

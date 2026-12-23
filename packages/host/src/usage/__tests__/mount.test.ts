@@ -15,7 +15,7 @@ import { FooterAccumulator } from "../footer-state.js";
 import { billedAssistant, billedTokens, billingTime, windowedHistory } from "../../__tests__/fixtures/windowed-session.js";
 import * as pricing from "../price.js";
 vi.mock("../ledger.js", () => ({ openUsageLedger: () => { throw new Error("main-thread ledger open forbidden"); } }));
-const config = { calibration: "auto" as "auto" | "off", footer: true, counterPoll: true, alertsSessionCredits: 0, alertsRunCredits: 0 };
+const config = { calibration: "auto" as "auto" | "off", footer: true, counterPoll: true };
 const stamp = "2026-10-04T12:00:00.000Z";
 const usage = (input: number) => ({ input, output: 10, cacheRead: 20, cacheWrite: 0, totalTokens: input + 30, cost: { input: 1, output: 0, cacheRead: 0, cacheWrite: 0, total: 1 } });
 const assistant = (id: string, input: number) => ({ type: "message", id, parentId: null, timestamp: stamp, message: { role: "assistant", content: [], api: "openai-responses", provider: "github-copilot", model: "gpt-6.1-sol", usage: usage(input), stopReason: "stop", timestamp: Date.parse(stamp) } });
@@ -380,8 +380,8 @@ describe("public usage footer mount", () => {
     expect(f.ctx.ui.setWidget).not.toHaveBeenCalled();
     mounted!.configure(config); expect(f.render()[1]).toMatch(/AIC/g);
   });
-  it("poll changes hot-apply separately from footer and alerts", () => {
-    const f = fixture(); mount(f); mounted!.configure({ ...config, counterPoll: false, alertsSessionCredits: 10 });
+  it("poll changes hot-apply separately from the footer", () => {
+    const f = fixture(); mount(f); mounted!.configure({ ...config, counterPoll: false });
     expect(f.runtime.configure).toHaveBeenLastCalledWith(false, "auto"); expect(f.render()[1]).toMatch(/AIC/g);
   });
   it("reads public thinking name context and subscription flag and omits unknown auto state", () => {

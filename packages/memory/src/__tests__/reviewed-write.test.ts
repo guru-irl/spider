@@ -18,6 +18,33 @@ function write(verdict: unknown, scope: "repo" | "global" = "repo") {
 }
 
 describe("reviewed remember", () => {
+  it.each(["repo", "global"] as const)("refuses late credentials in every %s input before review", async scope => {
+    const dbs = setup();
+    const reviewer = vi.fn(async () => ({ verdict: "new", reason: "durable" }));
+    const secret = ["pass", "word"].join("") + "=" + "madeup12".repeat(4);
+    const unsafe = "plain ".repeat(11_000) + "\n" + secret;
+    for (const field of ["content", "link", "justification", "evidence", "argument"] as const) {
+      const input = field === "argument" ? fact : { ...fact, [field]: unsafe };
+      const result = await reviewedWrite(dbs, scope, input, field === "argument" ? unsafe : justification, { reviewer });
+      expect(result.status).toBe("rejected");
+      expect(result.message).toMatch(/remove.*credential/i);
+      expect(result.message).not.toContain(secret);
+    }
+    expect(reviewer).not.toHaveBeenCalled();
+    expect(dbs.repo.prepare("SELECT count(*) n FROM memory").get()).toEqual({ n: 0 });
+    expect(dbs.repo.prepare("SELECT count(*) n FROM memory_fts").get()).toEqual({ n: 0 });
+    expect(dbs.repo.prepare("SELECT count(*) n FROM embed_queue").get()).toEqual({ n: 0 });
+    expect(dbs.global.prepare("SELECT count(*) n FROM global_memory").get()).toEqual({ n: 0 });
+  });
+  it("rejects oversized evidence before sending anything to the reviewer", async () => {
+    const dbs = setup();
+    const reviewer = vi.fn(async () => ({ verdict: "new", reason: "durable" }));
+    const result = await reviewedWrite(dbs, "repo", { ...fact, evidence: "e".repeat(65_537) }, justification, { reviewer });
+    expect(result.status).toBe("rejected");
+    expect(reviewer).not.toHaveBeenCalled();
+    expect(dbs.repo.prepare("SELECT count(*) n FROM memory").get()).toMatchObject({ n: 0 });
+  });
+
   it.each(["repo", "global"] as const)("user remember stores justification in the %s active row", async scope => {
     const dbs = setup();
     const result = await reviewedWrite(dbs, scope, fact, justification, { reviewer: async () => ({ verdict: "new", reason: "durable" }) });

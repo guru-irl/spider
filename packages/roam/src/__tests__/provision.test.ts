@@ -17,17 +17,6 @@ import * as provisionModule from "../provision";
 import { inspectLegacyPairUpgrade } from "../legacy-pair-upgrade";
 import { scenario as pairScenario, cleanupPairScenarios } from "./intercom-pair-fixture";
 import { provisionIntercomEnrollment } from "../intercom-enrollment";
-import { inspectLocalIntercomDoctor } from "../intercom-doctor";
-import { HELPER_EXCHANGE_FEATURE, FEDERATION_NOTICE_ACK_FEATURE } from "@spider/intercom/protocol";
-import { parseConfig } from "../config";
-import { openDb, migrate } from "@spider/db-core";
-import { startHubControl } from "../control-socket";
-import * as controls from "../production-controls";
-import * as productionHub from "../production-hub";
-import * as transport from "../transport";
-import * as diagnostics from "../diagnostics";
-import * as observations from "../remote-observations";
-import * as launchd from "../launchd";
 import { bootstrapPeer, healthyInventory } from "./bootstrap-fixture";
 
 type Provision = (input: ProvisionRequest, ports: unknown) => Promise<Outcome<{ hostingReady: boolean }>>;
@@ -89,8 +78,8 @@ function fixture() {
     async report(value: unknown) { events.push("report"); diagnostics.push(value); },
     async verifyPeer() {
       return { corePin: "ready", piSignedIn: state.verified, nativeSqlite: true, extensionLoaded: true, exactSession: true, privateModes: true,
-        bundledIntercom: true, intercomUnique: true, legacyDrained: true, federation: true,
-        intercomEvidence: { settings: "settings-unique", legacy: "legacy-drained-private-agent", federation: "federation-v1", otherExtensions: [] } };
+        bundledIntercom: true, intercomUnique: true, legacyDrained: true, intercomLink: true,
+        intercomEvidence: { settings: "settings-unique", legacy: "legacy-drained-private-agent", intercomLink: "intercom-link-v1", otherExtensions: [] } };
     },
     bootstrap: { async probeAgentDirectory() {
       events.push("agent-directory-probe"); return { status: state.agentDirectory, core: { local: "fixture-local-core", remote: state.coreId } };
@@ -260,7 +249,6 @@ it("clean provisioning installs without attempting to re-arm a pair service", as
 
 it("reprovision refuses a stopped enrolled pair without changing either service", async () => {
   const f = fixture(), pair = await pairScenario();
-  let hubSocket: { close(): Promise<void> } | undefined;
   try {
     const enrollment = await provisionIntercomEnrollment(pair.request, pair.enrollment);
     expect(enrollment.code, enrollment.reason).toBe(0);
@@ -269,36 +257,7 @@ it("reprovision refuses a stopped enrolled pair without changing either service"
     const owned = pair.units.get(`${pair.target.machineId}/${name}`)!;
     const foreign = { name: "foreign.service", file: "/home/fixture/foreign.service", pid: 0, state: "inactive", members: [] };
     pair.units.set(`${pair.target.machineId}/foreign.service`, foreign);
-    const peer = { ...bootstrapPeer, machineId: pair.target.machineId }, hub = pair.request.operation.machineId;
-    const config = parseConfig(JSON.parse(readFileSync(join(pair.target.globalRoot, "roam/config.json"), "utf8")));
-    const doctor = () => inspectLocalIntercomDoctor({ root: pair.target.globalRoot, config, agentDir: local.home, resourcePorts: local, run: local.run,
-      features: async () => [HELPER_EXCHANGE_FEATURE, FEDERATION_NOTICE_ACK_FEATURE],
-      inspectSsh: async enrolled => ({ targetMachineId: pair.target.machineId, sshUser: "fixture", hostKeys: [enrolled.hostKey] }),
-      link: async () => ({ status: "live", reason: null }) });
-    mkdirSync(join(f.root, "roam"), { mode: 0o700 });
-    f.write(f.root, "roam/machine.json", JSON.stringify({ machineId: hub }));
-    f.write(f.root, "roam/config.json", JSON.stringify({ enabled: false, role: "hub", machineId: hub, hubMachineId: hub,
-      peers: [peer], discoveryRoots: [], coreUnit: "fixture.service" }));
-    const db = openDb(join(f.root, "spider.db")); migrate(db, "global", { machineId: hub, globalRoot: f.root }); db.close();
-    hubSocket = await startHubControl(join(f.root, "roam/hub.sock"), async () => ({ code: 0, reason: "ready", value: { enabled: true } }));
-    const launcher = f.write(f.root, "launchctl", "fixture");
-    vi.stubEnv("HOME", f.root); vi.stubEnv("SPIDER_GLOBAL_ROOT", f.root); vi.stubEnv("SPIDER_ROAM_PI", process.execPath); vi.stubEnv("SPIDER_TEST_ROAM_LAUNCHCTL", launcher);
-    vi.spyOn(productionHub, "loadHerdrConfig").mockReturnValue({ core: { binary: "/home/fixture/core" } } as never);
-    vi.spyOn(diagnostics, "assertCompatibleConsumers").mockResolvedValue(undefined);
-    vi.spyOn(launchd, "installHubService").mockResolvedValue(undefined);
-    vi.spyOn(observations, "remoteDoctor").mockImplementation(async () => ({ enabled: false, diagnostics: await doctor(), consumers: [] }));
-    vi.spyOn(transport, "createTransport").mockReturnValue({ async resolve(target: Peer) { return target; }, async exec(_target: Peer, argv: string[]) {
-      if (argv[1] === "intercom") return Buffer.from(JSON.stringify({ version: 1, kind: "intercom-broker-start", ok: true, machineId: peer.machineId,
-        doctor: { enabled: false, diagnostics: await doctor(), consumers: [] } }));
-      const op = JSON.parse(argv[2]);
-      return Buffer.from(JSON.stringify({ operationId: op.id, code: 0, value: op.kind === "stores"
-        ? { protocol: 1, schema: 15, machineId: peer.machineId, stores: ["global"] } : { complete: true } }));
-    } } as never);
-    vi.spyOn(transport, "createProvisionTransport").mockReturnValue({ transport: { async resolve(target: Peer) { return target; } },
-      async executeProvision(_target: Peer, request: { enabled: boolean }) { return { enabled: request.enabled }; } } as never);
-    const blocked = await controls.enableRoaming(f.root, () => process.execPath);
-    expect(blocked).toMatchObject({ code: 1, reason: "preflight-failed:box-1.invalid:intercom-pair-unit-unavailable",
-      issues: [expect.objectContaining({ repairCommand: "See docs/guide/roaming-upgrade.md" })] });
+    const peer = { ...bootstrapPeer, machineId: pair.target.machineId };
     expect(owned.state).toBe("inactive");
     f.state.verified = true; f.state.hubEnabled = false;
     f.value.legacyPairs = inspectLegacyPairUpgrade(pair.target.globalRoot).inventory.status;
@@ -315,8 +274,7 @@ it("reprovision refuses a stopped enrolled pair without changing either service"
     expect(owned.state).toBe("inactive");
     expect(foreign).toEqual({ name: "foreign.service", file: "/home/fixture/foreign.service", pid: 0, state: "inactive", members: [] });
     expect(pair.calls.some(call => call.includes("foreign.service"))).toBe(false);
-    expect(await controls.enableRoaming(f.root, () => process.execPath)).toMatchObject({ code: 1, reason: "preflight-failed:box-1.invalid:intercom-pair-unit-unavailable" });
-  } finally { await hubSocket?.close(); cleanupPairScenarios(); }
+  } finally { cleanupPairScenarios(); }
 }, 15000);
 
 it("declining consent does not change provisioning state", async () => {
@@ -625,18 +583,18 @@ it.each([false, true])("installs with blocked verification without touching a su
 });
 
 it.each([
-  { scenario: "idle broker and enabled hub", legacy: "legacy-drained-offline", federation: "intercom-broker-unavailable", hubEnabled: true, ready: true },
-  { scenario: "idle broker and disabled hub", legacy: "legacy-drained-offline", federation: "intercom-broker-unavailable", hubEnabled: false, ready: true },
-  { scenario: "pending legacy asks", legacy: "legacy-pending-asks", federation: "intercom-broker-unavailable", hubEnabled: true, ready: false },
-  { scenario: "unsafe broker socket", legacy: "intercom-socket-unsafe", federation: "intercom-socket-unsafe", hubEnabled: true, ready: false },
-  { scenario: "incompatible broker", legacy: "intercom-broker-not-spider", federation: "intercom-broker-not-spider", hubEnabled: true, ready: false },
-])("provisions with $scenario without changing supervisor ownership", async ({ legacy, federation, hubEnabled, ready }) => {
+  { scenario: "idle broker and enabled hub", legacy: "legacy-drained-offline", intercomLink: "intercom-broker-unavailable", hubEnabled: true, ready: true },
+  { scenario: "idle broker and disabled hub", legacy: "legacy-drained-offline", intercomLink: "intercom-broker-unavailable", hubEnabled: false, ready: true },
+  { scenario: "pending legacy asks", legacy: "legacy-pending-asks", intercomLink: "intercom-broker-unavailable", hubEnabled: true, ready: false },
+  { scenario: "unsafe broker socket", legacy: "intercom-socket-unsafe", intercomLink: "intercom-socket-unsafe", hubEnabled: true, ready: false },
+  { scenario: "incompatible broker", legacy: "intercom-broker-not-spider", intercomLink: "intercom-broker-not-spider", hubEnabled: true, ready: false },
+])("provisions with $scenario without changing supervisor ownership", async ({ legacy, intercomLink, hubEnabled, ready }) => {
   const f = fixture(); f.write(f.source, "settings.json", "{}");
   f.state.hubEnabled = hubEnabled; f.state.boxEnabled = true; f.state.verified = true;
   const verify = f.ports.verifyPeer;
   f.ports.verifyPeer = async () => {
     const verified = await verify();
-    return { ...verified, legacyDrained: false, federation: false, intercomEvidence: { ...verified.intercomEvidence, legacy, federation } };
+    return { ...verified, legacyDrained: false, intercomLink: false, intercomEvidence: { ...verified.intercomEvidence, legacy, intercomLink } };
   };
   const outcome = await provision!(f.request("offline-broker-upgrade"), f.ports);
   expect(outcome).toMatchObject({ code: 0, reason: ready ? "installed" : "installed-hosting-disabled", value: { hostingReady: ready } });
@@ -1155,8 +1113,8 @@ it("requires every readiness check before declaring hosting ready", async () => 
   const result = await provision!(f.request("verified"), f.ports);
   expect(result).toMatchObject({ code: 0, value: { hostingReady: true } });
   f.ports.verifyPeer = async () => ({ corePin: "ready", piSignedIn: true, nativeSqlite: true, extensionLoaded: true, exactSession: true, privateModes: true,
-    bundledIntercom: true, intercomUnique: true, legacyDrained: false, federation: true,
-    intercomEvidence: { settings: "settings-unique", legacy: "legacy-pending-asks", federation: "federation-v1", otherExtensions: [] } });
+    bundledIntercom: true, intercomUnique: true, legacyDrained: false, intercomLink: true,
+    intercomEvidence: { settings: "settings-unique", legacy: "legacy-pending-asks", intercomLink: "intercom-link-v1", otherExtensions: [] } });
   const blocked = await provision!(f.request("legacy"), f.ports);
   expect(blocked).toMatchObject({ code: 0, value: { hostingReady: false } });
 }, 5000);

@@ -4,15 +4,11 @@ import * as ui from "../index";
 describe("@spider/ui Phase 5 surface", () => {
   it("re-exports agent UI symbols", () => {
     for (const name of [
-      "AgentStore", "AgentFooter", "AgentList", "AgentsTable", "FrameScheduler",
-      "diffLines", "hasChanges", "AgentsTable",
-      "renderGridCell", "renderProgressBar", "renderDiffView", "renderTable", "moonFrame",
+      "AgentStore", "AgentFooter", "AgentsTable",
+      "diffLines", "hasChanges",
+      "renderProgressBar", "renderTable", "moonFrame",
       "STATUS_GLYPH", "statusToken", "formatDuration",
     ]) {
-      expect(ui).toHaveProperty(name);
-    }
-    // Phase 0 skeleton still present
-    for (const name of ["Panel", "SectionRule", "StatusLine", "LiveWidget", "theme"]) {
       expect(ui).toHaveProperty(name);
     }
   });
@@ -25,6 +21,5 @@ describe("@spider/ui Phase 5 surface", () => {
   it("no longer exports the removed full-page Grid / layoutGrid", () => {
     expect((ui as Record<string, unknown>).Grid).toBeUndefined();
     expect((ui as Record<string, unknown>).layoutGrid).toBeUndefined();
-    expect(ui.AgentList).toBeDefined();
   });
 });

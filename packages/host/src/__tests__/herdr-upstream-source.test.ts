@@ -23,7 +23,7 @@ test('doctor asks for setup again when installed panel, sidebar or shared feed f
   const f = await fixture('fake', false, { coreTransport: 'socket' }); await setupHerdr(f.request, f.parts);
   const doctor = await f.ports.doctorParts(f.request);
   for (const [item, source, installed] of [
-    ['mods', 'mods/spider/data.js', 'mods/spider-panel/data.js'],
+    ['mods', 'mods/spider-panel/data.js', 'mods/spider-panel/data.js'],
     ['clones', 'agents/children.js', 'mods/spider-agents/spider-children.js'],
     ['mods', 'shared/feed.js', 'mods/spider-panel/shared/feed.js'],
   ] as const) {
@@ -43,7 +43,7 @@ test.each(['main', 'manifest', 'icon', 'added', 'missing'] as const)('setup refu
   else if (change === 'added') await writeFile(file, 'export default 1;\n');
   else await writeFile(file, (await readFile(file, 'utf8')) + '\n');
   const modified = await readFile(file).catch(() => null);
-  await expect(setupHerdr(f.request, f.parts)).rejects.toMatchObject({ code: 'upstream-source-unknown', message: expect.stringMatching(/pane[\s\S]*0\.1\.12/i) });
+  await expect(setupHerdr(f.request, f.parts)).rejects.toMatchObject({ code: 'upstream-source-unknown', message: expect.stringMatching(/pane[\s\S]*0\.1\.21/i) });
   expect((await readJournal(f.request.journalRoot)).entries).toEqual([]);
   expect(await readFile(file).catch(() => null)).toEqual(modified);
   expect(await readFile(join(f.h.directories.app, 'mods/spider-pane/main.js')).catch(() => null)).toBeNull();

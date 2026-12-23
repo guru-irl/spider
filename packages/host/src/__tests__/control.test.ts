@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { openDbAt, setGlobalDbPathForTests, paths, assertTestConfigPath } from "@spider/db-core";
 import { configValues, controlDoctor, controlConfig } from "../control";
 import { applyConfigEdit } from "../control/config-cmd";
+import { buildConfigModel, getField } from "@spider/ui";
 
 vi.mock("node:fs", async importOriginal => {
   const actual = await importOriginal<typeof import("node:fs")>();
@@ -44,6 +45,28 @@ describe("control doctor", () => {
 });
 
 describe("control config", () => {
+  it("keeps leftover structured settings harmless in the screen and doctor", () => {
+    const dir = configFixture("old-tools");
+    const previous = paths.globalRoot;
+    paths.globalRoot = join(dir, "global");
+    try {
+      mkdirSync(paths.globalRoot, { recursive: true });
+      const file = join(paths.globalRoot, "config.json");
+      const original = JSON.stringify({ "tools.structured": { old: true } });
+      writeFileSync(file, original);
+      const local = controlConfig("set", dir, "tools.structured", true, "local");
+      const localOriginal = readFileSync(local.file, "utf8");
+      const values = configValues(dir);
+      expect(values.errors).toEqual([]);
+      expect(getField("tools.structured")).toBeUndefined();
+      const fields = buildConfigModel(values.config).flatMap(group => group.rows.map(row => row.field.key));
+      expect(fields).not.toContain("tools.structured");
+      expect(controlDoctor(dir).lines.join("\n")).not.toMatch(/config: FAILED|tools\.structured/);
+      expect(readFileSync(file, "utf8")).toBe(original);
+      expect(readFileSync(local.file, "utf8")).toBe(localOriginal);
+    } finally { paths.globalRoot = previous; }
+  });
+
   it("treats the retired status reminder interval as an inert unknown key", () => {
     const globalRoot = join(scratch, "global");
     const localRoot = join(scratch, "local");

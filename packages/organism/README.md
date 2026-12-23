@@ -1,6 +1,6 @@
 # @spider/organism
 
-This package runs spider's background feedback and learning loop. When a session compacts or shuts down, the organism reads that session's activity. It runs a set of passes that propose durable memory and candidate skills. It stages memory candidates and queues skill candidates for review. It also records a summary and a name it picks for the session, curates the skill library, and rebuilds the learning graph, so the next session can use what this one learned.
+This package runs spider's background feedback and learning loop. When a session compacts or shuts down, the organism reads that session's activity. It runs a set of passes that propose durable memory and candidate skills. It stages memory candidates and queues skill candidates for review. It also records a summary and a name it picks for the session, curates the skill library, so the next session can use what this one learned.
 
 ## Responsibility
 
@@ -11,7 +11,6 @@ This package owns the background work that turns a finished session into durable
 - **Apply.** Stage memory and queue skills for review, under a write budget for each drain. The learner cannot create or change Ledger work.
 - **Consolidation and self-naming.** Save a short session summary and a short name slug for the ongoing task, and name the project when it has no name that a user set.
 - **Curator.** On shutdown, walk the skill library and move idle skills to stale and then to a recoverable archive. Optionally run a consolidation pass with the aux model.
-- **Learning graph and insights.** Build a graph of skills and active memory with the edges between them. Optionally save it as `insights` rows for later display.
 
 The organism does **not** approve its own writes. `applyDigest` stages each memory candidate that passes the threat scan, the capture guardrail and the duplicate check. Valid skill candidates enter a review queue, and only a `new` verdict stages them. Both need human approval before activation. It does not delete skills. The most destructive action it takes is archiving. It does not cancel or alter compaction. It does not write skills itself in the digest passes. The `/learn` path gives the live agent a prompt, and the agent writes the `SKILL.md`.
 
@@ -30,13 +29,12 @@ The organism does **not** approve its own writes. `applyDigest` stages each memo
 | `passes/reflection.ts` | Pass 5. Clusters active memory by vector proximity and combines each dense cluster into one umbrella insight. |
 | `curator.ts` | The deterministic decay walk (stale or archive, by idle age), the minimum-interval gate, file archiving, and the opt-in consolidation prompt for the aux model. |
 | `learn.ts` | `buildLearnPrompt` and `AUTHORING_STANDARDS` for the `/learn` skill-authoring handoff. |
-| `learning-graph.ts` | `buildLearningGraph` builds skill and memory nodes with skill-to-skill and memory-to-skill edges, and can save them as `insights`. |
 | `aux-model.ts` | `createDigestModel` and `parseCandidates`. They build a `DigestModel` from context and parse an aux-model reply into typed candidates, tolerating format errors. |
 | `skill-usage.ts` | `SkillStore`. It holds lifecycle state, use, view and patch counters, pin and protect flags, and the staged-candidate flow over the `skills` table. |
-| `actions.ts` | `skillAction`, `curateAction`, `insightsAction`. These are the handlers behind the `skill`, `control skill curate`, and `control insights` actions. |
+| `actions.ts` | `skillAction` and `curateAction`. These are the handlers behind the `skill` and `control skill curate` actions. |
 | `config.ts` | `OrganismConfig` and `CuratorConfig`, with defaults and guarded deep-merge readers. |
 | `types.ts` | Shared types: `DigestBundle`, `DigestResult`, `DigestModel`, `WriteBudget`, `AppliedSummary`, `PassName`, `DrainReason`. |
-| `renderers.ts` | Themed panels for the skill list and view, distill, the curate result, and insights. |
+| `renderers.ts` | Themed panels for the skill list and view, distill and the curate result. |
 
 ## Public surface
 
@@ -47,11 +45,10 @@ These are the exports from `index.ts`:
 - `OrganismWorker` and `WorkerDeps` are the serialized worker, with `runDrain` and `runCurate`.
 - `runCuratorDecay`, `curatorShouldRun`, `consolidateSkills`, `archiveSkillFiles`, `CURATOR_DEFAULTS`, `CuratorConfig` and `DecayResult` are the curator.
 - `buildLearnPrompt` and `AUTHORING_STANDARDS` are the `/learn` handoff.
-- `buildLearningGraph`, `tokenize`, `GraphNode`, `GraphEdge` and `LearningGraph` are the learning graph.
 - `createDigestModel`, `parseCandidates` and `AuxCall` are the interface to the aux model.
 - `SkillStore`, `SkillRow`, `SkillState` and `SkillStatus` are the skill store.
-- `skillAction`, `curateAction`, `insightsAction` and their argument and result types are the action handlers.
-- `renderSkillList`, `renderSkillView`, `renderDistill`, `renderCurateResult` and `renderInsights` are the renderers.
+- `skillAction` and `curateAction` and their argument and result types are the action handlers.
+- `renderSkillList`, `renderSkillView`, `renderDistill`, `renderCurateResult` are the renderers.
 - `ORGANISM_DEFAULTS`, `readOrganismConfig`, `readCuratorConfig` and `OrganismConfig` are the configuration.
 - `AppliedSummary`, `DigestBundle`, `DigestModel`, `DigestResult`, `DrainReason`, `PassName`, `WriteBudget` and `emptyResult` are the shared types.
 
@@ -59,7 +56,7 @@ These are the exports from `index.ts`:
 
 ### Triggers: before-compact and shutdown
 
-The host does not register the organism in subagent children (`PI_SUBAGENT_CHILD=1`). Children can use `skill list`, `view`, and `add` directly against the repo DB, without building a worker or a learner. An explicit `add` does run the foreground skill reviewer, in children too. These actions refuse with `organism is disabled in subagent sessions`: `skill distill`, `approve` and `reject`, `control skill curate` (including forced consolidation), and `control insights`. Worker drains and curation also refuse, before they make model calls or write receipts.
+The host does not register the organism in subagent children (`PI_SUBAGENT_CHILD=1`). Children can use `skill list`, `view`, and `add` directly against the repo DB, without building a worker or a learner. An explicit `add` does run the foreground skill reviewer, in children too. These actions refuse with `organism is disabled in subagent sessions`: `skill distill`, `approve` and `reject`, and `control skill curate` (including forced consolidation). Worker drains and curation also refuse, before they make model calls or write receipts.
 
 Background model calls default to `github-copilot/gpt-6-luna` with `low` thinking, whatever the session model is. Explicit `auxiliary.background_review.model` and `.provider` settings override this default. A provider-only override selects `<provider>/gpt-6-luna`. A bare model id must match exactly one available catalog entry, under the configured provider if one is set. The session provider is not used. If the model is unavailable, the drain is recorded as failed with a model error. There is no fallback to the session model or to another available model.
 
@@ -87,7 +84,7 @@ flowchart TD
 
 ### Passes
 
-The worker runs the passes in order. Each pass runs only when its toggle in `OrganismConfig.passes` is on. If model resolution fails, the drain is recorded as failed, not as a successful empty result. A non-connectivity error does not stop the remaining passes. A provider connectivity error stops later model calls, preserves the captured input and unfinished passes, and records the failure. Provider or service unavailability and HTTP 408, 429, 500, 502, 503, 504, and 529 count as connectivity failures; explicit authentication and permission failures take precedence, including in nested causes and aggregate errors. A bare mention of a timeout does not establish a connection failure. Local insights can still run. A live session retries after five minutes, doubling the delay to at most six hours. Identical pending inputs are coalesced even if their lifecycle reasons differ, and a database lease prevents simultaneous retries. Repeated lifecycle events update a count capped at 100 instead of appending the same failure receipt. The first failure for each affected session remains visible.
+The worker runs the passes in order. Each pass runs only when its toggle in `OrganismConfig.passes` is on. If model resolution fails, the drain is recorded as failed, not as a successful empty result. A non-connectivity error does not stop the remaining passes. A provider connectivity error stops later model calls, preserves the captured input and unfinished passes, and records the failure. Provider or service unavailability and HTTP 408, 429, 500, 502, 503, 504, and 529 count as connectivity failures; explicit authentication and permission failures take precedence, including in nested causes and aggregate errors. A bare mention of a timeout does not establish a connection failure. A live session retries after five minutes, doubling the delay to at most six hours. Identical pending inputs are coalesced even if their lifecycle reasons differ, and a database lease prevents simultaneous retries. Repeated lifecycle events update a count capped at 100 instead of appending the same failure receipt. The first failure for each affected session remains visible.
 
 A retry clears the outage unless it encounters another connectivity error. Passes that return without a model call still complete. If an input cannot progress, other saved inputs run first and the worker tries it again after five minutes. Fresh drains can probe the provider once the retry deadline has passed. The worker yields between saved inputs so lifecycle drains can run. The 30-second drain deadline is a local failure, not a provider outage. After eight connectivity retries fail for the same saved input, the worker drops that snapshot and records the drop as `deferredDropped` in its drain receipt.
 
@@ -138,10 +135,6 @@ Two different mechanisms decide what survives.
 
 The consolidation pass proposes a self-name slug for the ongoing task. After apply, `persistConsolidation` writes the slug to `sessions.name` and the summary to `sessions.summary`. It keeps `sessions_fts` in sync when that table exists. Only when `selfNaming` is on, it also sets `projects.name` if that name is null or empty, so it never overwrites a project name that a user set. Every write is guarded, so a missing table or column cannot throw on the drain path. An empty slug counts as no name.
 
-### Learning graph and insights
-
-After apply, when the `insights` pass toggle is on, the worker rebuilds the learning graph with `buildLearningGraph`. The nodes are the skills that are not archived and the active repo memories. There are two kinds of edge. Skill-to-skill edges come from each skill's declared `related` list. Memory-to-skill edges are scored by how many lexical tokens the two share, with a bonus when a skill name appears word for word in the memory. Each memory keeps the four highest-scoring skills. The graph has a `linkedPct` statistic. When it saves, it writes node and edge rows into an `insights` table in the global DB. `insightsAction` builds the same graph without saving it, for `control insights`.
-
 ### How the output feeds the next session
 
 Memory and skill candidates need human approval before activation. Output reaches the next session as follows:
@@ -150,7 +143,6 @@ Memory and skill candidates need human approval before activation. Output reache
 - Approved staged skills become active in the skill library.
 - The session summary and self-name are stored and indexed into `sessions_fts`. Past sessions are searchable, and the ongoing task keeps a stable name.
 - The project gets a name when it had none.
-- The learning graph is available through `control insights`.
 
 You review staged memory with `spider control memory` and staged skills through the skill approval actions. The `/learn` path is separate. `buildLearnPrompt` returns a prompt that tells the live agent to gather the named sources with its own tools and to stage one skill candidate with the `skill` action's `op:"add"`. The candidate has a name and a final-format SKILL.md with exactly a name and a "Use when" description. Activation is always a separate, explicit `op:"approve"`. The agent never approves its own candidate. There is no `create` operation and no separate path for uploading scripts.
 
@@ -165,7 +157,7 @@ You review staged memory with `spider control memory` and staged skills through 
 - `@spider/context` to read the transcript.
 - `@spider/ui` for renderers.
 
-`@spider/host` connects it by calling `registerOrganism` with a `WorkerDeps` bundle. The bundle holds the two DBs, the project info, an embedder factory and an aux-model factory. The host can also pass an optional `onSetupError(phase, error, ctx?)` observer. It reports failures that happen before a drain can start: registration itself throwing, a lifecycle event with no session to resolve, or the deps resolver throwing. Without it, these failures are invisible, and a dead organism looks the same as a healthy one that has not drained yet. The host also routes the `skill`, `control skill curate`, and `control insights` actions to the handlers in `actions.ts`. The organism does not run on the foreground request path. It runs on the session lifecycle hooks and on those explicit action calls.
+`@spider/host` connects it by calling `registerOrganism` with a `WorkerDeps` bundle. The bundle holds the two DBs, the project info, an embedder factory and an aux-model factory. The host can also pass an optional `onSetupError(phase, error, ctx?)` observer. It reports failures that happen before a drain can start: registration itself throwing, a lifecycle event with no session to resolve, or the deps resolver throwing. Without it, these failures are invisible, and a dead organism looks the same as a healthy one that has not drained yet. The host also routes the `skill` and `control skill curate` actions to the handlers in `actions.ts`. The organism does not run on the foreground request path. It runs on the session lifecycle hooks and on those explicit action calls.
 
 ## Notes
 

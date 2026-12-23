@@ -6,7 +6,7 @@ import { addRoamSchema } from "@spider/db-core/roam/schema";
 import { scratchDbPath } from "@spider/db-core/testutil";
 import { commitChange, makeLedgerCommand, type Owner } from "@spider/ledger";
 
-const owner: Owner = { project: "example", sessionId: "parent", home: "native" };
+const owner: Owner = { project: "example", sessionId: "parent" };
 const other = { ...owner, sessionId: "other" };
 const reader = { kind: "parent", owner, indexRevision: 1 } as const;
 
@@ -53,7 +53,7 @@ it("reads immutable links only within the parent scope and omits private destina
   expect(changes.get()).toBe(before);
 });
 
-it("rejects non-parent readers, foreign homes and a revoked parent even after binding", () => {
+it("rejects non-parent readers, foreign owners and a revoked parent after binding", () => {
   const db = fixture();
   const link = event(db, owner, "First", "https://example.org/check");
   for (const kind of ["worker", "reporter"] as const) expect(() => makeLedgerCommand({ db, reader: { kind } })).toThrow();
@@ -66,7 +66,7 @@ it("rejects non-parent readers, foreign homes and a revoked parent even after bi
   const command = makeLedgerCommand({ db, reader: { ...reader, owner: mutable } });
   mutable.sessionId = other.sessionId;
   expect(command.historyLink(...link)).toEqual({ reference: "https://example.org/check" });
-  db.exec("UPDATE sessions SET origin_machine='away' WHERE id='parent'");
+  db.exec("UPDATE sessions SET parent_session_id='other' WHERE id='parent'");
   expect(() => makeLedgerCommand({ db, reader })).toThrow();
   expect(() => command.historyLink(...link)).toThrow();
 });

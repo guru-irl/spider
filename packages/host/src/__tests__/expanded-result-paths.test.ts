@@ -22,7 +22,6 @@ describe("expanded result path coverage", () => {
     ["control", { dryRun: true, backupDir: payload }, { command: "migrate" }],
     ["control", { ok: true, path: payload }, { command: "bind" }],
     ["control", { ok: true, path: payload }, { command: "unbind" }],
-    ["control", { nodes: [{ id: "a", label: payload, kind: "skill" }], edges: [], stats: { nodes: 1, edges: 0, linkedPct: 0 } }, { command: "insights" }],
     ["control", { catalog: [], defaults: { worker: payload }, sources: { worker: "global" }, global: { worker: payload } }, { command: "models" }],
     ["control", { tokenSavings: { indexedChunks: 0, estTokensSaved: 0 }, rowCounts: { [payload]: 1 }, models: [] }, { command: "stats" }],
   ] as const)("%s expanded path retains its payload (%#)", (action, details, args) => {

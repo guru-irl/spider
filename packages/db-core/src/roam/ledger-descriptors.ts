@@ -1,4 +1,5 @@
 import { LEDGER_TUPLES } from "../ledger-row-keys";
+export { LEDGER_TUPLES };
 import type { Descriptor } from "./types";
 
 /** Parent-first for puts. Within reviews use revision order, within publications version order.

@@ -115,26 +115,6 @@ describe("MessageStore", () => {
     expect(row2.delivered_at).toBe(1_000);
   });
 
-  it("markRead returns true first time and false second time, timestamp unchanged on second call", () => {
-    // Mutation: remove the `AND read_at IS NULL` guard → must fail
-    const id = store.enqueue({ toSession: "sess-z", body: "test" });
-
-    const firstMark = store.markRead(id, 1_000);
-    expect(firstMark).toBe(true);
-
-    // Read the timestamp directly from DB
-    const row1 = db.prepare("SELECT read_at FROM message_mirror WHERE id = ?").get(id) as any;
-    expect(row1.read_at).toBe(1_000);
-
-    // A later, different timestamp: an unguarded update would overwrite the first one.
-    const secondMark = store.markRead(id, 2_000);
-    expect(secondMark).toBe(false);
-
-    // Verify timestamp unchanged
-    const row2 = db.prepare("SELECT read_at FROM message_mirror WHERE id = ?").get(id) as any;
-    expect(row2.read_at).toBe(1_000);
-  });
-
   // Fixed 2026-11-25: a delayed test could assign equal enqueue timestamps.
   it("ordering is oldest-first", () => {
     // Mutation: flip the ORDER BY → must fail

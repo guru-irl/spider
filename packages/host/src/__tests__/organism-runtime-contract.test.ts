@@ -145,7 +145,7 @@ describe("organism's actual pi runtime contract", () => {
             skills: [{ name: "regression-fixtures", body: finalSkillBody("regression-fixtures", "Use an isolated fixture and verify RED before GREEN.") }],
           });
       } }),
-      org: { ...ORGANISM_DEFAULTS, passes: { runMemory: false, completedWorkMemory: false, learning: true, consolidation: true, reflection: false, insights: false } },
+      org: { ...ORGANISM_DEFAULTS, passes: { runMemory: false, completedWorkMemory: false, learning: true, consolidation: true, reflection: false } },
       curator: CURATOR_DEFAULTS,
       skillReview: newSkillReview,
     });

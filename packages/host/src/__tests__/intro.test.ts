@@ -246,7 +246,7 @@ function ledgerFixture(withReviewSchema = true, subscribeLedger?: (refresh: () =
   onTestFinished(() => { if (db.raw.open) db.close(); });
   db.exec(WORKTREE_SCHEMA);
   addRoamSchema(db, "worktree", "local");
-  const owner: Owner = { project: "example", sessionId: session.getSessionId(), home: "native" };
+  const owner: Owner = { project: "example", sessionId: session.getSessionId() };
   const other: Owner = { ...owner, sessionId: "another-session" };
   db.prepare("UPDATE roam_meta SET store_key=?").run(owner.project);
   const insert = db.prepare("INSERT INTO sessions(id,parent_session_id,started_at,origin_machine) VALUES (?,NULL,1,'local')");
@@ -298,12 +298,12 @@ it("clears visible counts on a permission or session loss signaled by the source
   f.add(f.owner, "one");
   await f.start(); await f.settle();
   expect(f.render()).toMatch(/Ledger\s+1 active/);
-  f.db.prepare("UPDATE roam_meta SET importing=1").run();
+  f.db.prepare("UPDATE sessions SET parent_session_id=? WHERE id=?").run(f.other.sessionId, f.owner.sessionId);
   events.emit();
   expect(f.render()).toMatch(/Ledger\s+—/);
   await f.settle();
   expect(f.render()).toMatch(/Ledger\s+—/);
-  f.db.prepare("UPDATE roam_meta SET importing=0").run();
+  f.db.prepare("UPDATE sessions SET parent_session_id=NULL WHERE id=?").run(f.owner.sessionId);
   events.emit(); await f.settle();
   expect(f.render()).toMatch(/Ledger\s+1 active/);
   f.grant(undefined);
@@ -576,6 +576,7 @@ it("shows authorized empty counts, then clears them when the grant is denied or 
   f.grant({ db: f.db, owner: f.other });
   f.emit("turn_end", {}); await f.settle();
   expect(f.render()).toMatch(/Ledger\s+—/);
+  f.add(f.owner, "owned work");
   f.grant({ db: f.db, owner: { ...f.owner, project: "wrong-project" } });
   f.emit("turn_end", {}); await f.settle();
   expect(f.render()).toMatch(/Ledger\s+—/);
@@ -609,14 +610,14 @@ it("treats a missing publication schema as unavailable until the store is comple
   expect(f.render()).toMatch(/Ledger\s+0 active/);
 });
 
-it("treats a missing Ledger review schema or lost store authority as unavailable", async () => {
+it("treats a missing Ledger review schema or a child owner as unavailable", async () => {
   const f = ledgerFixture(false);
   await f.start(); await f.settle();
   expect(f.render()).toMatch(/Ledger\s+—/);
   installLedgerReviewSchema(f.db);
   f.emit("turn_end", {}); await f.settle();
   expect(f.render()).toMatch(/Ledger\s+0 active/);
-  f.db.prepare("UPDATE roam_meta SET importing=1").run();
+  f.db.prepare("UPDATE sessions SET parent_session_id=? WHERE id=?").run(f.other.sessionId, f.owner.sessionId);
   f.emit("turn_end", {}); await f.settle();
   expect(f.render()).toMatch(/Ledger\s+—/);
 });

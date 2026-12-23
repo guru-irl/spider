@@ -13,7 +13,6 @@ export * from "./chunker";
 export * from "./fts-query";
 export * from "./content-store";
 export * from "./freshness";
-export * from "./fusion";
 export * from "./search";
 export * from "./conversations";
 export * from "./actions/search";

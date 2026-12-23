@@ -1,11 +1,11 @@
 import { backgroundWarning } from "../warnings/index.js";
 import { recordMoveSetupFailure } from "@spider/roam/setup-diagnostics";
-import { moveSetupFailure, moveSetupMessage, type MoveSetupFailure, type MoveSetupStage } from "@spider/roam/setup-failure";
+import { isIdLockCause, moveSetupFailure, moveSetupMessage, type IdLockCause, type MoveSetupFailure, type MoveSetupStage } from "@spider/roam/setup-failure";
 import { rollbackMoveId } from "@spider/roam/move-recovery";
-import { admitDeploy, bindLaunch, takeLaunchFile, deployAdmissionNotice, deployEnrolled, deployGeneration as readPauseGeneration, withDeployAdmission as withMaintenanceLock } from "@spider/roam/deploy-admission";
+import { admitDeploy, deployAdmissionNotice, deployEnrolled, deployGeneration as readPauseGeneration, withDeployAdmission as withMaintenanceLock } from "@spider/roam/deploy-admission";
 import { processStartTime } from "../../../subagents/src/process-identity";
 import { prepareMaintenanceSync } from "@spider/roam/maintenance";
-import type { ExtensionAPI, ExtensionContext, SessionHeader } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, SessionHeader, SessionStartEvent } from "@earendil-works/pi-coding-agent";
 import type { Blocker, Home, MachineId, SessionState, StoreKey } from "@spider/db-core/roam/types";
 import { getBinding, openDb, openDbReadOnlyAt, openGlobalReadOnly, openProjectReadOnly, paths, resolveProject, type Db } from "@spider/db-core";
 import { readMachineIdentity } from "@spider/db-core/roam/machine";
@@ -42,6 +42,7 @@ import { createStopIntent, type StopIntent } from "../shutdown-intent";
 export interface Admission { kind: "pending" | "ordinary" | "control-only" | "blocked"; home: Home | null; blockers: readonly Blocker[]; setupFailure?: MoveSetupFailure }
 export interface AdmissionGate {
   inspect(): Admission;
+  sessionEnded?(): boolean;
   turnAdmitted?(): boolean;
   refreshInitialHome(): Promise<Admission>;
   whenSettled(): Promise<Admission>;
@@ -115,14 +116,16 @@ const reloadState = globalThis as typeof globalThis & {
 };
 
 export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, requestStop: StopIntent["request"] = createStopIntent().request, suppliedLaunchFile?: string | null): AdmissionGate {
-  let launchFile = suppliedLaunchFile === undefined ? process.env.SPIDER_DEPLOY_LAUNCH_FILE : suppliedLaunchFile;
+  const staleLaunchFile = (suppliedLaunchFile === undefined ? process.env.SPIDER_DEPLOY_LAUNCH_FILE : suppliedLaunchFile) != null;
   delete process.env.SPIDER_DEPLOY_LAUNCH_FILE;
   let initialLaunch = consumeManagedLaunch();
   let reloadLaunch = reloadState[RELOAD_LAUNCH];
   delete reloadState[RELOAD_LAUNCH];
   let admittedLaunch: ManagedLaunch | undefined;
   let handoffRequired = process.env.SPIDER_HERDR_HANDOFF_FILE !== undefined;
-  if (process.env.PI_SUBAGENT_CHILD === "1" && !handoffRequired && initialLaunch === undefined && !reloadLaunch) {
+  let ended = false;
+  if (process.env.PI_SUBAGENT_CHILD === "1" && !handoffRequired && initialLaunch === undefined && !reloadLaunch && !staleLaunchFile) {
+    pi.on('session_shutdown', () => { ended = true; });
     let admitted = false;
     try { if (deployEnrolled(paths.globalRoot)) prepareMaintenanceSync(paths.globalRoot); admitted = admitDeploy(paths.globalRoot, 'work'); } catch { /* Invalid state stays closed. */ }
     const child: Admission = admitted ? { kind: "ordinary", home: null, blockers: [] } : { kind: 'blocked', home: null, blockers: [{ kind: 'admission', id: '', detail: deployAdmissionNotice(paths.globalRoot) }] };
@@ -147,7 +150,7 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
       if (!childActive) { notice(ctx); try { ctx.abort(); } catch { /* The context may already be gone. */ } }
     });
     pi.on('agent_end', () => { childActive = false; });
-    return { inspect: () => child, turnAdmitted: () => childActive, refreshInitialHome: async () => child, whenSettled: async () => child, close: async () => {}, freeze: async () => { throw new Error(VERIFY); }, unfreeze: async () => { throw new Error(VERIFY); } };
+    return { inspect: () => child, sessionEnded: () => ended, turnAdmitted: () => childActive, refreshInitialHome: async () => child, whenSettled: async () => child, close: async () => { ended = true; }, freeze: async () => { throw new Error(VERIFY); }, unfreeze: async () => { throw new Error(VERIFY); } };
   }
   let admission: Admission = { kind: initialLaunch === undefined && !reloadLaunch ? "ordinary" : "pending", home: null, blockers: [] };
   const ordinaryWorkAllowed = () => isOrdinaryWorkAllowed(admission);
@@ -160,6 +163,7 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
   let freeze: { moveId: string; epoch: number } | undefined;
   let session: { id: string; file: string; interactive: boolean; header?: SessionHeader | null; shutdown?: ExtensionContext["shutdown"] } | undefined;
   const endSession = () => {
+    ended = true;
     ++generation;
     if (!session) return;
     session = undefined;
@@ -228,8 +232,11 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
     if (initialLaunch === undefined && reloadLaunch?.sessionId === id) initialLaunch = reloadLaunch;
     reloadLaunch = undefined;
     const ticket = ++generation, launch = initialLaunch, admissionGeneration = readPauseGeneration(paths.globalRoot);
-    const guarded = <T>(work: () => Promise<T>): Promise<T> => withMaintenanceLock(paths.globalRoot, async () => {
+    const checkAdmission = () => {
       if (admissionGeneration === null || readPauseGeneration(paths.globalRoot) !== admissionGeneration || !admitDeploy(paths.globalRoot, 'session', id)) throw Error('maintenance-paused');
+    };
+    const guarded = <T>(work: () => Promise<T>): Promise<T> => withMaintenanceLock(paths.globalRoot, async () => {
+      checkAdmission();
       return work();
     });
     let result: Admission | undefined, admitted = false, stage = "eligibility";
@@ -285,10 +292,20 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
         if (launch === null || launch && launch.sessionId !== id) { publishResult("blocked", null, VERIFY); return; }
         if (!id) { publishResult(handoffRequired || pinId ? "blocked" : "ordinary", null, handoffRequired ? VERIFY : pinId ? ID_LOCK : undefined); return; }
         if (pinId && !pinned && !held) {
+          let causeCode: IdLockCause = "admission-lock";
           try {
-            pinned = { sessionId: id, release: await guarded(() => pinId.call(ports, id)), valid: true };
+            const release = await withMaintenanceLock(paths.globalRoot, async () => {
+              causeCode = "admission-state";
+              checkAdmission();
+              causeCode = "session-id-claim";
+              const unlock = await pinId.call(ports, id);
+              causeCode = "admission-lock";
+              return unlock;
+            });
+            pinned = { sessionId: id, release, valid: true };
             if (ticket !== generation) { await releasePinnedId(); return; }
           } catch {
+            setupFailure = { stage: "ownership", causeCode };
             if (ticket === generation) publishResult("blocked", null, ID_LOCK);
             return;
           }
@@ -542,6 +559,7 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
   };
 
   pi.on("session_start", (event, ctx) => {
+    ended = false;
     const manager = ctx?.sessionManager;
     const current = session = { id: manager?.getSessionId?.() ?? "", file: manager?.getSessionFile?.() ?? "",
       interactive: ctx?.mode === "tui" && ctx.hasUI, header: manager?.getHeader?.(), shutdown: ctx?.shutdown };
@@ -557,7 +575,12 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
       const starting = start(current), ticket = generation;
       return starting.then(() => {
         if (session !== current || ticket !== generation) return;
-        if (!ordinaryWorkAllowed()) { if (ctx) notify(ctx, reason()); return; }
+        if (!ordinaryWorkAllowed()) {
+          const detail = reason(), cause = admission.setupFailure?.causeCode;
+          // Deploy reads the finished pane. Keep the guidance and attach only a fixed code.
+          if (ctx) notify(ctx, detail === ID_LOCK && isIdLockCause(cause) ? `${detail} [${cause}]` : detail);
+          return;
+        }
         const birth = processStartTime(process.pid);
         if (birth && current.id) reloadState[RELOAD_ADMISSION] = {
           root, pid: process.pid, birth, id: current.id, file: current.file, home: admission.home,
@@ -566,29 +589,17 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
     };
     try {
       if (deployEnrolled(root)) prepareMaintenanceSync(root);
-      const file = launchFile; launchFile = undefined;
-      const hasLaunchFile = typeof file === 'string';
-      if (hasLaunchFile && admitDeploy(root, 'work')) { deny(); return; }
+      if (staleLaunchFile) { deny(); return; }
       if (!admitDeploy(root, 'work')) {
-        if (!hasLaunchFile && admitDeploy(root, 'session', current.id)) return begin();
         const birth = processStartTime(process.pid);
-        if (!hasLaunchFile) {
-          if (event?.reason !== 'reload' || !prior || prior.root !== root || prior.pid !== process.pid ||
-              prior.birth !== birth || prior.id !== current.id || prior.file !== current.file) { deny(); return; }
-          // Reload retains the process locks. Do not reopen writers while admission is closed.
-          sessionId = current.id; sessionFile = current.file;
-          admittedLaunch = reloadLaunch; reloadLaunch = undefined;
-          reloadState[RELOAD_ADMISSION] = prior;
-          publish('ordinary', prior.home);
-          return;
-        }
-        if (!birth) { deny(); return; }
-        const credential = takeLaunchFile(root, file);
-        publish('pending', null);
-        return bindLaunch(root, current.id, credential, { pid: process.pid, birth }).then(bound => {
-          if (!bound || session !== current || !admitDeploy(paths.globalRoot, 'session', current.id)) { deny(); return; }
-          return begin();
-        }).catch(() => { deny(); });
+        if (event?.reason !== 'reload' || !prior || prior.root !== root || prior.pid !== process.pid ||
+            prior.birth !== birth || prior.id !== current.id || prior.file !== current.file) { deny(); return; }
+        // Reload retains the process locks. Do not reopen writers while admission is closed.
+        sessionId = current.id; sessionFile = current.file;
+        admittedLaunch = reloadLaunch; reloadLaunch = undefined;
+        reloadState[RELOAD_ADMISSION] = prior;
+        publish('ordinary', prior.home);
+        return;
       }
       if (!admitDeploy(root, 'session', current.id)) { deny(); return; }
     } catch { deny(); return; }
@@ -682,6 +693,7 @@ export function registerAdmission(pi: ExtensionAPI, ports: AdmissionPorts, reque
 
   const gate: AdmissionGate = {
     inspect: () => admission,
+    sessionEnded: () => ended,
     turnAdmitted: () => turnActive,
     async refreshInitialHome() {
       const current = session;
@@ -785,6 +797,48 @@ export function hostTurnAllowed(gate: AdmissionGate, root: string = paths.global
   return isOrdinaryWorkAllowed(gate.inspect()) && (gate.turnAdmitted?.() === true || admitDeploy(root, 'work'));
 }
 
+/** Intercom startup is one-shot. Other protected events must not be replayed. */
+function retryIntercomStartup(pi: ExtensionAPI, gate: AdmissionGate, handler: (event: SessionStartEvent, ctx: ExtensionContext) => unknown) {
+  let cancel: (() => void) | undefined;
+  pi.on('session_shutdown', () => { cancel?.(); cancel = undefined; });
+  return pi.on('session_start', async (event, ctx) => {
+    cancel?.();
+    const root = paths.globalRoot, manager = ctx?.sessionManager, id = manager?.getSessionId?.() ?? '';
+    let stopped = false, timer: ReturnType<typeof setTimeout> | undefined, backoffMs = 250;
+    cancel = () => { stopped = true; clearTimeout(timer); };
+    const current = () => !stopped && !gate.sessionEnded?.() && paths.globalRoot === root && gate.inspect().kind !== 'blocked';
+    const attempt = async (): Promise<void> => {
+      if (!current()) return;
+      let began = false;
+      try {
+        await withMaintenanceLock(root, async () => {
+          if (!current() || !isOrdinaryWorkAllowed(gate.inspect()) || !admitDeploy(root, 'session', id)) return;
+          if (ctx?.sessionManager !== manager || (manager?.getSessionId?.() ?? '') !== id) { stopped = true; return; }
+          began = true;
+          await handler(event, ctx);
+        });
+      } catch (error) {
+        // Retry temporary startup failures, not a partially initialized handler.
+        if (began) throw error;
+      }
+      if (began || !current()) return;
+      timer = setTimeout(() => {
+        void attempt().catch(() => {
+          if (!current()) return;
+          try {
+            const message = 'Intercom startup failed. Spider\'s other features still work.';
+            if (ctx?.hasUI) ctx.ui.notify(message, 'error');
+            else process.stderr.write(message + '\n');
+          } catch { /* The context may have been retired. */ }
+        });
+      }, backoffMs);
+      timer.unref();
+      backoffMs = Math.min(5000, backoffMs * 2);
+    };
+    await attempt();
+  });
+}
+
 /** Pi dispatches extension commands before input hooks, so host-owned commands need the same gate. */
 export function protectAdmissionApi<T extends ExtensionAPI>(pi: T, gate: AdmissionGate, surface: 'host' | 'intercom' | 'herdr' = 'host'): T {
   // Herdr may report process presence without deploy enrollment. It checks
@@ -795,6 +849,7 @@ export function protectAdmissionApi<T extends ExtensionAPI>(pi: T, gate: Admissi
     const value = Reflect.get(target, key, target);
     if (typeof value !== "function") return value;
     if (key === 'on') return (name: string, handler: (...args: any[]) => unknown) => {
+      if (name === 'session_start' && surface === 'intercom') return retryIntercomStartup(target, gate, handler);
       if (!['session_start', 'session_info_changed', 'model_select', 'thinking_level_select', 'session_tree', 'session_before_switch'].includes(name)) return value.call(target, name, handler);
       return value.call(target, name, async (...args: any[]) => {
         const ctx = args[1] as ExtensionContext | undefined;

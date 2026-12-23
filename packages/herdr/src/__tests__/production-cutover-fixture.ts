@@ -8,7 +8,7 @@ import { randomUUID } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { buildViteFixture as build } from '../../../../scripts/test-fixture-build.js';
+import { build } from 'vite';
 import { cacheFixture, testBundleOptions } from '../../../../scripts/test-bundle-fixtures.mjs';
 import { createHerdrHarness } from './isolated.js';
 import { writeFixturePaneEndpoint } from './endpoint-fixture.js';
@@ -38,7 +38,7 @@ export async function recordSelectedOwner(globalRoot: string, sessionFile: strin
 }
 
 export function cutoverAppScript(node: string, cli: string, layout: string): string {
-  return `#!/bin/sh\ncase "$1" in\n  --version) printf '%s\\n' 'herdr-app 0.1.12' ;;\n  ls) exec /bin/cat ${shellQuote(layout)} ;;\n  *) exec ${shellQuote(node)} ${shellQuote(cli)} app "$@" ;;\nesac\n`;
+  return `#!/bin/sh\ncase "$1" in\n  --version) printf '%s\\n' 'herdr-app 0.1.21' ;;\n  ls) exec /bin/cat ${shellQuote(layout)} ;;\n  *) exec ${shellQuote(node)} ${shellQuote(cli)} app "$@" ;;\nesac\n`;
 }
 // Each test file builds once, but every case gets its own runtime files and core.
 let fixturePrograms: Promise<string> | undefined;
@@ -127,7 +127,7 @@ if(a[0]==='terminal-shell') {
   while(!(await settings()).exit)await delay(25);
   clearInterval(timer); await registration.dispose(); await hc.dispose();
 } else if(a[0]==='app') {
-  if(a[1]==='--version'){console.log('herdr-app 0.1.12');process.exit(0);}
+  if(a[1]==='--version'){console.log('herdr-app 0.1.21');process.exit(0);}
   const docPath=join(fixtureRoot,'layout.json'), doc=JSON.parse(await readFile(docPath,'utf8'));
   const command=a[2], flag=k=>a[a.indexOf('--'+k)+1];
   if(a[1]==='ls'){console.log(JSON.stringify(doc));process.exit(0);}
@@ -261,7 +261,7 @@ export async function fixture(mode: 'fake' | 'hc', terminalShell = false): Promi
   h.localEnv.PATH = bin + ':' + h.localEnv.PATH; h.remoteEnv.PATH = bin + ':' + h.remoteEnv.PATH;
   const file = join(root, 'selected.jsonl'); await writeFile(file, JSON.stringify({ type: 'session', version: 3, id: 'selected', cwd: root }) + '\n' + JSON.stringify({ type: 'session_info', name: 'Selected' }) + '\n');
   await mkdir(join(h.directories.agent, 'sessions')); await writeFile(join(root, 'layout.json'), '{"spaces":[]}');
-  await mkdir(join(root, 'packages/herdr/assets/look'), { recursive: true }); await writeFile(join(root, 'packages/herdr/assets/look/patches.json'), JSON.stringify({ version: 1, upstreamVersion: '0.1.12', mods: { agents: [], spaces: [], pane: [], tabs: [] } }));
+  await mkdir(join(root, 'packages/herdr'), { recursive: true }); await cp(resolve('packages/herdr/assets'), join(root, 'packages/herdr/assets'), { recursive: true });
   const config = { enabled: true, app: { binary: app, home: h.directories.app }, core: { binary: h.hcBinary, config: join(h.localEnv.XDG_CONFIG_HOME!, 'herdr-core/config.toml') }, agentDirectory: h.directories.agent, globalRoot: h.directories.global, shellRc: join(root, 'rc'), spaces: [{ name: 'Selected space', sessions: [{ file }] }], machines: [], limits: { auxiliaryPanes: 2, completedRows: 50, completedHours: 24 }, retention: { foregroundDays: 7 }, admin: { wrappers: [] } };
   await writeFile(configPath, JSON.stringify(config));
   const request: SetupRequest = { config, configPath, packageRoot: root, journalRoot: join(config.globalRoot, 'herdr/setup') };

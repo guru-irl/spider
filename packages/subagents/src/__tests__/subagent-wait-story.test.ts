@@ -423,7 +423,7 @@ it.each(["chain", "pipeline"] as const)("a %s holds the next stage until the wai
   expect((await f.waitOrExit(row.id)).status).toBe("waiting");
   await f.until(() => f.messages.find(m => m.details.waiting), Boolean);
   expect(reloadWouldInterrupt(owner)).toBe(true);
-  expect(f.store.listForSession(owner)).toHaveLength(1);
+  expect((f.db.prepare("SELECT * FROM runs WHERE session_id = ? ORDER BY started_at, id").all(owner) as ReturnType<RunStore["listActive"]>)).toHaveLength(1);
   const handoffs = () => f.db.prepare("SELECT id FROM run_events WHERE run_id=? AND type='handoff'").all(row.id);
   expect(handoffs()).toEqual([]);
   expect(f.messages.map(m => m.customType)).toEqual(["spider.escalation"]);
@@ -431,7 +431,7 @@ it.each(["chain", "pipeline"] as const)("a %s holds the next stage until the wai
   expect((await makeMessageHandler()({ to: row.id, message: "Use option B." }, f.ctx)).details.delivery).toBe("delivered");
   expect(f.steps()).toBe(1); // Starting another turn is not a terminal handoff either.
   f.gate("finish");
-  const [next] = await f.until(() => f.store.listForSession(owner).filter(r => r.id !== row.id), rows => rows.length === 1);
+  const [next] = await f.until(() => (f.db.prepare("SELECT * FROM runs WHERE session_id = ? ORDER BY started_at, id").all(owner) as ReturnType<RunStore["listActive"]>).filter(r => r.id !== row.id), rows => rows.length === 1);
   expect(next.task).toContain("Verify Finished using option B.");
   expect(next.task).not.toContain("Which option?");
   expect(f.store.get(row.id)?.status).toBe("done");
@@ -456,7 +456,7 @@ it("a resumed chain step with no deliverable still stops the chain", async () =>
 it("an async parallel sibling finishes while the waiting child stays live", async () => {
   const f = await fixture();
   const { row } = await f.start({ tasks: stages });
-  const sibling = f.store.listForSession(owner).find(r => r.id !== row.id)!;
+  const sibling = (f.db.prepare("SELECT * FROM runs WHERE session_id = ? ORDER BY started_at, id").all(owner) as ReturnType<RunStore["listActive"]>).find(r => r.id !== row.id)!;
   f.gate("ask");
   expect((await f.waitOrExit(row.id)).status).toBe("waiting");
   f.finishPeer();

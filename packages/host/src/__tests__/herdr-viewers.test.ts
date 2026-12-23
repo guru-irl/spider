@@ -23,6 +23,7 @@ import { createSessionIpcClient } from '../../../herdr/src/feed/ipc-client.js';
 import type { RunId, IpcDescriptor } from '../../../herdr/src/contracts.js';
 import { createViewerLauncher } from '../../../herdr/src/viewers/register.js';
 import { runViewer, createViewerFeedSource } from '../../../herdr/src/viewers/program.js';
+import { versionedApp } from './herdr-versioned-app.testutil.js';
 
 const observed = vi.hoisted(() => [] as { db: Db; closed: Promise<void>; close: () => void }[]);
 vi.mock('@spider/db-core', async importOriginal => {
@@ -66,7 +67,8 @@ async function fixture(mode: 'fake' | 'hc' = 'fake', endingOwner = false, inProc
   for (const [name, value] of Object.entries(h.localEnv)) if (value !== undefined && /^(HC_|XDG_|HERDR_)/.test(name)) vi.stubEnv(name, value);
   vi.stubEnv('PI_SUBAGENT_CHILD', '0'); vi.stubEnv('SPIDER_GLOBAL_ROOT', h.directories.global);
   const configPath = standardHerdrConfigPath(h.directories.global);
-  const request: SetupRequest = { config: parseHerdrConfig({ enabled: true, app: { binary: h.appBinary, home: h.directories.app },
+  const appBinary = await versionedApp(h.root, h.appBinary);
+  const request: SetupRequest = { config: parseHerdrConfig({ enabled: true, app: { binary: appBinary, home: h.directories.app },
     core: { binary: h.hcBinary, config: join(h.localEnv.XDG_CONFIG_HOME!, 'herdr-core/config.toml') },
     agentDirectory: h.directories.agent, globalRoot: h.directories.global, shellRc: join(h.root, 'shellrc'), spaces: [], machines: inProcess ? [] : [{ name: 'remote.invalid', nodePath: process.execPath, runtime: { directory: join(h.directories.remote, 'programs'), cwd: null, commands: {} } }] }),
     configPath, packageRoot: h.root, journalRoot: join(h.directories.global, 'herdr/setup') };

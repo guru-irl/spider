@@ -1,20 +1,16 @@
 // SPDX-License-Identifier: MIT
 import { expect, test } from 'vitest';
 import { readFile } from 'node:fs/promises';
-import { join } from 'node:path';
-import patches from '../../assets/look/patches.json' with { type: 'json' };
-import { applyLookPatches, type HerdrClones, type LookPatchSet } from '../look/patches.js';
+import { italicName } from '../../assets/shared/italic.js';
+import { identityPill } from '../../assets/shared/look.js';
 import * as sharedFeed from '../../assets/shared/feed.js';
 
 // A real patched mod with a small element recorder, not a second close implementation.
 async function paneScene(pane: Record<string, unknown>, labels = {}, command?: string) {
-  const clones = {} as HerdrClones;
-  for (const name of ['agents', 'spaces', 'pane', 'tabs', 'workspace-chrome'] as const) clones[name] = {
-    name: `spider-${name}`, clonedFrom: { name, version: '0.1.12' }, files: {
-      'main.js': await readFile(join(process.env.SPIDER_HERDR_MOD_FIXTURE!, name, 'main.js'), 'utf8'),
-    },
-  };
-  const result = await applyLookPatches(clones, patches as LookPatchSet);
+  const source = await readFile(new URL('../../assets/mods/spider-pane/main.js', import.meta.url), 'utf8');
+  const actionSource = (await readFile(new URL('../../assets/pane/actions.js', import.meta.url), 'utf8')).replace(/^import .*;\s*$/gm, '').replace(/^export /gm, '');
+  const actions = new Function('panePresentation', `${actionSource}; return { capturePaneAction, handlePaneCommand, paneActionPorts };`)(() => null);
+  pane = { tab: 'tab', ...pane };
   const calls: unknown[] = [], overlays: unknown[] = [];
   let dispatch: ((command: string) => void) | undefined;
   const nodes: any[] = [];
@@ -31,15 +27,17 @@ async function paneScene(pane: Record<string, unknown>, labels = {}, command?: s
     } });
     nodes.push(node); return proxy;
   };
-  const ports = { ...sharedFeed, View: class {}, div: element, svg: element, image: element, h_flex: element,
+  const host: any = { panes: () => [pane], terminals: () => [{ address: 't1', labels }], spaces: () => [{ id: 's1', tabs: [{ id: 'tab' }] }], shared: () => null, setShared() {}, notify() {} };
+  const ports = { ...sharedFeed, ...actions, italicName, identityPill, SpiderItalicTextView: { html: () => element() }, herdrApi: host, panePresentation: () => null, paneTargetFacts: () => null, resolvePaneHeaderFacts: (facts: any) => ({ name: facts.nativeTitle, status: facts.nativeStatus, cwd: facts.nativeCwd, machine: null }), initPaneHeaderProjection() {}, layout: () => ({}), View: class {}, div: element, svg: element, image: element, h_flex: element,
     panes: () => [pane], props: () => ({ pane: 'p1', terminal: 't1' }),
     terminals: () => [{ address: 't1', labels }], home: () => '/home/fixture', theme: () => ({}),
     run: (name: string, args: unknown) => calls.push({ name, args }),
     openOverlay: (spec: unknown) => overlays.push(spec),
     nextCommand: () => new Promise<string>(resolve => { dispatch = resolve; }),
   };
-  const source = result.pane.files['main.js'].replace(/^(?:\/\* spider-look:[a-z0-9-]+ \*\/)?import .*;\s*$/gm, '').replace('export default class ', 'class ');
-  const Pane = new Function('ports', `const {${Object.keys(ports).join(',')}}=ports;${source};return Pane;`)(ports);
+  Object.assign(host, ports);
+  const code = source.replace(/^(?:\/\* spider-look:[a-z0-9-]+ \*\/)*import .*;\s*$/gm, '').replace('export default class ', 'class ');
+  const Pane = new Function('ports', `const {${Object.keys(ports).join(',')}}=ports;${code};return Pane;`)(ports);
   const view = new Pane(); view.init({}, { spawn: (fn: Function) => { void fn({ notify() {} }); } }); view.hovered = true; view.render({});
   if (command) { dispatch?.(command); await new Promise(resolve => setImmediate(resolve)); }
   else nodes.find(n => n.id === 'ph-x-p1')!.click({}, { stop_propagation() {} });

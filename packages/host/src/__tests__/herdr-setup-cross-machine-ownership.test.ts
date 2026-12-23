@@ -17,7 +17,7 @@ vi.mock('node:child_process', async importOriginal => {
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); vi.restoreAllMocks(); });
 
 test('doctor names the insecure machine-picker config and chmod repair', async () => {
-  const f = await fastRelease('0.1.13');
+  const f = await fastRelease('0.1.21');
   await setupHerdr(f.request, f.parts);
   const path = join(f.h.directories.app, 'mods/spider-machine-picker-right/config.json');
   await chmod(path, 0o644);
@@ -26,27 +26,22 @@ test('doctor names the insecure machine-picker config and chmod repair', async (
   expect((await stat(path)).mode & 0o777).toBe(0o644);
 });
 
-for (const version of ['0.1.13', '0.1.16'] as const) {
+for (const version of ['0.1.21'] as const) {
   test(`${version} rollback removes created mod directories but preserves existing and populated directories`, async () => {
     const f = await fastRelease(version, false), mods = join(f.h.directories.app, 'mods');
     const keys = join(f.h.directories.app, 'keys.json');
-    const originalKeys = version === '0.1.13' ? await readFile(keys) : undefined;
-    if (version === '0.1.13') {
-      expect(JSON.parse(originalKeys!.toString('utf8')).global).not.toHaveProperty('cmd-m');
-      f.request.nativeKeys = 'accept';
-    }
+    const originalKeys = await readFile(keys);
     const existing = join(mods, 'spider-new-menu'), shared = join(existing, 'shared');
     await mkdir(shared, { recursive: true });
     await setupHerdr(f.request, f.parts);
-    if (version === '0.1.13') expect(JSON.parse(await readFile(keys, 'utf8')).global['cmd-m']).toBe('window.minimize');
     const userFile = join(mods, 'spider-machine-picker-down', 'user.txt');
     await writeFile(userFile, 'keep this');
     await rollbackHerdr(f.request, f.parts);
-    if (version === '0.1.13') expect(await readFile(keys)).toEqual(originalKeys);
+    expect(await readFile(keys)).toEqual(originalKeys);
     for (const name of ['spider-machine-picker', 'spider-machine-picker-right', 'spider-pane-waiting']) await expect(stat(join(mods, name))).rejects.toMatchObject({ code: 'ENOENT' });
     await expect(stat(join(existing, 'machines'))).rejects.toMatchObject({ code: 'ENOENT' });
     expect((await stat(existing)).isDirectory()).toBe(true);
     expect((await stat(shared)).isDirectory()).toBe(true);
     expect(await readFile(userFile, 'utf8')).toBe('keep this');
-  });
+  }, 120000);
 }

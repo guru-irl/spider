@@ -86,7 +86,7 @@ it.each([
   const first = host();
   await first.emit("session_shutdown");
   const second = host();
-  const expectedCommands = ["agents", "bind", "color", "compaction", "doctor", "exec-enforce", "herdr-setup", "insights", "learn", "loop", "memory", "search", "spider", "stats", "usage", "warnings"];
+  const expectedCommands = ["agents", "bind", "color", "compaction", "doctor", "exec-enforce", "herdr-setup", "learn", "loop", "memory", "search", "spider", "stats", "usage", "warnings"];
   const expectedShortcuts = ["alt+shift+up"];
   if (!child) {
     expectedCommands.push("decisions", "ledger", "resources", "spider-reload", "status");

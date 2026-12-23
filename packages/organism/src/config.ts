@@ -25,7 +25,6 @@ export const ORGANISM_DEFAULTS: OrganismConfig = {
     learning: true,
     consolidation: true,
     reflection: true,
-    insights: true,
   },
   selfNaming: true,
   autoWriteBudget: 20,

@@ -68,6 +68,14 @@ function array<T>(parse: (value: unknown) => T) {
 function reference(value: unknown): Reference {
   return fields(object(value), { kind: text, destination: text, label: text }, { state: text });
 }
+function verification(value: unknown): Reference {
+  try { return reference(value); }
+  catch (error) {
+    if (error instanceof LedgerInputError) throw new LedgerInputError(
+      "Delivery requires verification with kind, destination and label. If work is Next, record a checkpoint first.");
+    throw error;
+  }
+}
 function disposition(value: unknown): Disposition {
   const { disposition, ...rest } = object(value);
   if (disposition === "completed") return { disposition, ...fields(rest, { stepId: text, result: text }, {}) };
@@ -104,6 +112,9 @@ function field(input: Record<string, unknown>): Read {
 export function parseLedger(input: unknown, toolCallId?: string): LedgerRequest {
   const { action, op, ...args } = object(input);
   if (action !== undefined && action !== "ledger") invalid();
+  if (op === "update" && "checkpoint" in args) {
+    throw new LedgerInputError("Use Ledger record to save a checkpoint, not update.");
+  }
   switch (op) {
     case "list": {
       const { state, ...filters } = fields(args, {}, { ...scope, ...windowFields, id: text,
@@ -125,8 +136,12 @@ export function parseLedger(input: unknown, toolCallId?: string): LedgerRequest 
       { ...facts, next: text, milestone: flag, dispositions }) };
     case "block": return { op, operationId, ...fields(body, { ...edit, reason: text, waitingFor: text, next: text }, facts) };
     case "pause": return { op, operationId, ...fields(body, { ...edit, reason: text, resumeWhen: text }, facts) };
-    case "resume": case "reopen": return { op, operationId, ...fields(body, { ...edit, reason: text, next: text }, facts) };
-    case "deliver": return { op, operationId, ...fields(body, { ...edit, outcome: text, verification: reference }, { ...facts, dispositions }) };
+    case "resume":
+      if (body.next === undefined) throw new LedgerInputError(
+        "Resume requires reason and next for blocked or paused work. For Next work, record a checkpoint instead.");
+      return { op, operationId, ...fields(body, { ...edit, reason: text, next: text }, facts) };
+    case "reopen": return { op, operationId, ...fields(body, { ...edit, reason: text, next: text }, facts) };
+    case "deliver": return { op, operationId, ...fields(body, { ...edit, outcome: text, verification }, { ...facts, dispositions }) };
     case "abandon": return { op, operationId, ...fields(body, { ...edit, reason: text }, { ...facts, replacement: reference }) };
     default: return invalid();
   }

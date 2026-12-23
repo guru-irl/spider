@@ -19,7 +19,6 @@ import { assertPreservedCutover, coldDatabaseDigest, collectOffline, copyCommitt
 import { checkedPlan, UnsupportedResolutions, type RetiredCopy } from "./ledger-upgrade-replay";
 import { readLocalRoamIdentity } from "./local-identity";
 import { verifyRepoDisposition } from "../../db-core/src/ledger-v15-upgrade";
-import type { Unit } from "./deploy-ledger-order";
 
 class MissingJournalError extends Error {
   constructor() { super("Journal missing before writing"); }
@@ -119,7 +118,7 @@ function logicalInventory(inventory: LegacyInventory): string {
   return canonicalScopedJson({ version, scope, machine, stream, storeKey, head, schema, tables });
 }
 
-function backupSha(path: string): Sha {
+export function backupSha(path: string): Sha {
   const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
     const stat = fstatSync(fd);
@@ -366,7 +365,7 @@ export function verifyCommittedFile(file: CheckedFile, hub: MachineId, exportHom
 }
 
 /** A receiver with unpinned expectations must wait for the complete proof exchange. */
-function finishCommittedFile(db: Db, file: CheckedFile): void {
+export function finishCommittedFile(db: Db, file: CheckedFile): void {
   if (readUpgrade(db).kind === "native") return confirmNativeReadback(db);
   if (file.inventory.scope !== "worktree" || file.roots.some(cut => cut.kind === "waiting")) return;
   const results: Completion[] = file.roots.map(cut => {
@@ -383,43 +382,8 @@ export function upgradeLocal(files: readonly CheckedFile[], manifestHub?: Machin
   upgradeLocalFiles(files, manifestHub, context, format, checkJournal);
 }
 
-/** Select only a complete unit from the independently derived order. */
-export function selectLocalUnit(files: readonly CheckedFile[], unit: Unit, ordered: readonly Unit[]): readonly CheckedFile[] {
-  const ids = new Set<string>(), seen = new Set<string>();
-  let selected: Unit | undefined;
-  for (const candidate of ordered) {
-    if (!candidate.id || ids.has(candidate.id) || !candidate.files.length ||
-        candidate.requires.some(id => !ids.has(id)) || new Set(candidate.requires).size !== candidate.requires.length) {
-      throw new Error("Invalid unit order");
-    }
-    ids.add(candidate.id);
-    if (candidate.id === unit.id) selected = candidate;
-    for (const path of candidate.files) {
-      const key = canonicalScopedJson([candidate.machine, path]);
-      if (seen.has(key)) throw new Error("Duplicate unit file");
-      seen.add(key);
-    }
-  }
-  if (!selected || canonicalScopedJson(selected) !== canonicalScopedJson(unit) || !files.length ||
-      selected.machine !== files[0].machine) throw new Error("Unplanned unit");
-  for (const file of files) {
-    const candidates = ordered.filter(candidate => candidate.machine === file.machine && candidate.files.includes(file.inventory.file.path));
-    if (candidates.length !== 1 || (candidates[0].pass === "repo") !== (file.inventory.scope === "repo")) {
-      throw new Error("Unit coverage differs from confirmed local files");
-    }
-  }
-  const chosen = files.filter(file => selected!.files.includes(file.inventory.file.path));
-  if (chosen.length !== selected.files.length) throw new Error("Unit contains an unconfirmed file");
-  return chosen;
-}
 
 /** The order is derived from the sealed manifest, not from caller-selected paths. */
-export function upgradeLocalPass(files: readonly CheckedFile[], manifestHub: MachineId, context: readonly RetiredCopy[], format: 1 | 2,
-  checkJournal: () => void, unit: Unit, ordered: readonly Unit[]): void {
-  const selected = selectLocalUnit(files, unit, ordered);
-  for (const file of selected) if (file.inventory.scope === "repo") verifyRepoDisposition(file.inventory, file.homes);
-  upgradeLocalFiles(files, manifestHub, context, format, checkJournal, new Set(selected), true);
-}
 
 function upgradeLocalFiles(files: readonly CheckedFile[], manifestHub: MachineId | undefined, context: readonly RetiredCopy[], format: 1 | 2,
   checkJournal: () => void, selected?: ReadonlySet<CheckedFile>, verifyRepo = false): void {
@@ -748,7 +712,10 @@ export function preflightPlan(path: string, manifest: Manifest, cohort: string, 
   };
   checkJournal();
   // Recollect every completed file from its verified v14 backup and recheck its live bytes.
-  verifyCollectedSources(local, dirname(path), recovery);
+  // Distributed manifests live under the global store. Keep the collector's
+  // private snapshot outside that source, just as during initial collection.
+  const scratch = path.startsWith(join(root, "roam", "deploy", "runs") + sep) ? realpathSync(tmpdir()) : dirname(path);
+  verifyCollectedSources(local, scratch, recovery);
   confirmedLocalBinding(localFiles, plan.hub);
   assertConfirmedRelease(localFiles, runningPackageRoot());
   const pending = localFiles.filter(file => coldVersion(file.inventory.file.path) !== 15);

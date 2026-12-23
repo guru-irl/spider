@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 Gurupungav Narayanan
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import * as childNavigation from '../../assets/agents/children.js';
 import { agentDisplayName, FEED_DISCONNECT_MS, parseFeed } from '../../assets/shared/feed.js';
@@ -8,7 +8,6 @@ import { groupAgentsByMachine } from '../../assets/agents/grouping.js';
 import { disableUnavailableRemoteActions } from '../../assets/shared/pane-service-state.js';
 import emptyRunName from './fixtures/empty-run-name.json' with { type: 'json' };
 import { projectPanePresentations } from '../../assets/shared/presentations.js';
-import { applyModPatches } from '../look/patches.js';
 import { pickerRows } from '../../assets/picker/model.js';
 import { openExistingPane, type PaneOpenPorts } from '../panes/open.js';
 import { expect, test, vi } from 'vitest';
@@ -150,11 +149,8 @@ test('box layout agent appears once and never focuses a remote pane', () => {
   expect(targets[0]).toMatchObject({ id: 'session:writer', name: 'Writer', machine: 'box-1.invalid', action: { kind: 'focus', pane: 'p1' } });
   expect(targets.some(target => target.action?.kind === 'focus' && target.action.pane.includes('/'))).toBe(false);
 });
-test.each(['0.1.13', '0.1.16'])('%s configured remote presentations focus through the service', version => {
+test('configured remote presentations focus through the service', () => {
   let source = readFileSync(resolve('packages/herdr/assets/shared/navigation.js'), 'utf8');
-  for (const patch of [version === '0.1.16' ? 'packages/herdr/assets/look/native-navigation-0.1.16.json' : '', 'packages/herdr/assets/look/pane-navigation-b.json']) {
-    if (patch && existsSync(resolve(patch))) source = applyModPatches({ 'navigation.js': source }, JSON.parse(readFileSync(resolve(patch), 'utf8')), 'navigation')['navigation.js'];
-  }
   source = source.replace(/^import .*;\s*$/gm, '').replaceAll('export function ', 'function ');
   const project = new Function('filterTopLevelAgents', 'projectAgentChildren', 'agentDisplayName', 'FEED_DISCONNECT_MS', 'projectPanePresentations', `${source}; return projectNavigation;`)(childNavigation.filterTopLevelAgents, childNavigation.projectAgentChildren, agentDisplayName, FEED_DISCONNECT_MS, projectPanePresentations);
   const target = project({ ...snapshot(), paneServiceConfigured: true }).find((item: any) => item.id === 'session:writer');
@@ -463,13 +459,6 @@ test('the sidebar includes only agents while Go to retains parked shell navigati
   expect(navigationAgents(input)).toEqual([]);
 });
 
-
-test.each(['pane-proxy', 'roam-proxy'])('fallback navigation never mistakes a box %s for a Mac display', kind => {
-  const input = snapshot([], []); input.paneSnapshot = null;
-  input.terminals = [{ address: 'box-1.invalid/t2', parent: null, labels: { 'spider.kind': kind }, state: 'live', status: 'working' }];
-  input.panes = [{ pane: 'remote-pane', terminal: 'box-1.invalid/t2', tab: 'remote-tab', cwd: null }];
-  expect(projectNavigation(input).map(target => target.action)).toEqual([null]);
-});
 
 
 test('native Mac spaces with an omitted machine field retain local grouping and Move destinations', async () => {

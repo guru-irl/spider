@@ -12,7 +12,7 @@ import { IntercomClient, IntercomFederationClient } from "@spider/intercom/broke
 import { FEDERATION_FEATURE, MOVE_FENCE_FEATURE, type FederationBlockers, type SessionEndpoint } from "@spider/intercom/protocol";
 import { authorizeTestBridge, startTestBroker, stopTestBroker } from "../../../../intercom/src/test-support.js";
 import { getAgentDirPath } from "../../../../intercom/src/broker/paths.js";
-import { createIntercomMovePorts } from "../intercom.js";
+import { createIntercomMovePorts } from "@spider/roam/intercom-move";
 
 const A = "00000000-0000-4000-8000-000000000001", B = "00000000-0000-4000-8000-000000000002";
 const address = { sessionId: "recipient", scopeId: null }, senderAddress = { sessionId: "sender", scopeId: null };

@@ -195,7 +195,7 @@ describe("assert-bundle marker gate", () => {
     createFixtureRoam(checkout);
     writeFileSync(join(dist, "extension.js"), `// ${marker}\n${fixtureHerdrBoundary}export default function spiderExtension() {}\n`);
     if (state !== "missing") writeFileSync(join(dist, "extension.js.ready"), `${state === "mismatched" ? marker.replace("bbe9f61", "abcdef0") : marker}\n`);
-    for (const file of ["README.md", "scripts/postinstall.mjs", "dist/roam/legacy-binding.mjs", "scripts/release/legacy-selection-probe.mjs", "scripts/release/ledger-readiness.mjs", "packages/context/LICENSE", "packages/pstack/LICENSE"]) {
+    for (const file of ["README.md", "scripts/postinstall.mjs", "packages/context/LICENSE", "packages/pstack/LICENSE"]) {
       mkdirSync(dirname(join(checkout, file)), { recursive: true });
       cpSync(join(root, file), join(checkout, file));
     }

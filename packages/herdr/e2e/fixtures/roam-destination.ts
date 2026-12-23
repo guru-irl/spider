@@ -5,7 +5,7 @@ import { migrate, openDb, type Db } from '@spider/db-core';
 import { ensurePrivateStoreLink } from '@spider/db-core/roam/repo-map';
 import { associateFolder, linkVerifiedStore, verifyStoreLink } from '@spider/db-core/roam/store-links';
 import type { MoveStores } from '../../../roam/src/relocate/folder-registry.js';
-import { access, cp, mkdir, readFile, symlink, writeFile } from 'node:fs/promises';
+import { access, cp, mkdir, readFile, realpath, symlink, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -30,13 +30,18 @@ export async function stageRoamDestination(input: { root: string; sourceAgent: s
   await mkdir(join(box, 'roam'), { recursive: true, mode: 0o700 });
   await mkdir(dirname(sdkLink), { recursive: true, mode: 0o700 });
   await mkdir(dirname(stagedRelease), { recursive: true, mode: 0o700 });
-  const sqlitePackages = release === sourceRelease ? ['better-sqlite3', 'bindings', 'file-uri-to-path', 'sqlite-vec'] : [];
-  // Use real SQLite files in the install prefix. The remaining packed links
-  // and a previous release's dependency view are unchanged.
-  const skip = new Set(sqlitePackages.map(name => join(release, 'node_modules', name)));
+  const pinned = release !== sourceRelease;
+  const sqlitePackages = ['better-sqlite3', 'bindings', 'file-uri-to-path', 'sqlite-vec'];
+  // Pinned packs link their whole dependency tree outside the release. Copy
+  // it into the install prefix, as an installed release has its own modules.
+  const skip = new Set(pinned ? [join(release, 'node_modules')] : sqlitePackages.map(name => join(release, 'node_modules', name)));
   await cp(release, stagedRelease, { recursive: true, verbatimSymlinks: true, filter: file => !skip.has(file) });
-  for (const name of sqlitePackages) {
-    await cp(join(checkout, 'node_modules', name), join(installedModules, name), { recursive: true, dereference: true });
+  if (pinned) {
+    await cp(await realpath(join(release, 'node_modules')), installedModules, { recursive: true, verbatimSymlinks: true });
+  } else {
+    for (const name of sqlitePackages) {
+      await cp(join(checkout, 'node_modules', name), join(installedModules, name), { recursive: true, dereference: true });
+    }
   }
   await writeFile(join(agent, 'settings.json'), JSON.stringify(settings), { mode: 0o600 });
   await symlink(sdk, sdkLink, 'dir');

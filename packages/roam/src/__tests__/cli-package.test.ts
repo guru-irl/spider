@@ -11,7 +11,7 @@ import { buildFixture } from "../../../../scripts/test-bundle";
 import { herdrPackageAssets } from "../../../../scripts/test-herdr-package-assets.js";
 import * as dbCore from "@spider/db-core";
 import { scratchDbPath } from "@spider/db-core/testutil";
-import { buildViteFixture as build } from "../../../../scripts/test-fixture-build.js";
+import { build } from 'vite';
 import { assertRoamBundle } from "../../../../scripts/check-roam-bundle.mjs";
 import roamEntries from "../../../../scripts/roam-entries.json" with { type: "json" };
 import { main } from "../cli";
@@ -203,9 +203,9 @@ it.each([
   ["remote runtime mains", 'console.error("A runtime request file is required");', /remote runtime main/i],
   ["pane endpoint mains", "runPaneEndpointCli(process.argv.slice(2));", /pane endpoint main/i],
   ["nonliteral imports", 'const name = "example"; import(name);', /nonliteral import/i],
-])("strict roaming bundle rejects %s in relay-soak.mjs", (_name, statement, error) => {
+])("strict roaming bundle rejects %s in supervisor.mjs", (_name, statement, error) => {
   const { root, directory } = strictRoamBundle();
-  writeFileSync(join(directory, "relay-soak.mjs"), `#!/usr/bin/env node\n${statement}\n`);
+  writeFileSync(join(directory, "supervisor.mjs"), `#!/usr/bin/env node\n${statement}\n`);
   expect(() => assertStrictRoamBundle(root)).toThrow(error);
 }, 5000);
 
@@ -328,15 +328,23 @@ it("the intercom store and codec subpaths bundle without pi or inlined SQLite", 
   expect(loaded.encodeFrame).toBeTypeOf("function");
 }, 5000);
 
-it("the standalone hub subpath bundles without pi in the roaming and fixture builders", async () => {
+it("the standalone hub subpath bundles and loads without pi", async () => {
   const root = fixture(), entry = join(root, "entry.ts"), outDir = join(root, "dist/roam");
   writeFileSync(entry, 'export { runStandaloneHub } from "@spider/roam/hub";\n');
   const factory = (await import(new URL("../../../../vite.roam.config.mjs", import.meta.url).href)).default as
     (env: { mode: string; command: string }) => import("vite").UserConfig;
   const settings = factory({ mode: "cli", command: "build" });
-  await build({ ...settings, configFile: false, logLevel: "silent", build: { ...settings.build, ssr: entry, outDir, emptyOutDir: true } });
+  const result = await build({ ...settings, configFile: false, logLevel: "silent", build: { ...settings.build, ssr: entry, outDir, emptyOutDir: true } });
+  if (Array.isArray(result) || "close" in result) throw new Error("Expected one roaming bundle");
+  expect(result.output.some(chunk => chunk.type === "chunk" && Object.keys(chunk.modules).some(path => path.endsWith("packages/roam/src/hub.ts")))).toBe(true);
   writeFileSync(join(outDir, "supervisor.mjs"), "#!/usr/bin/env node\nexport {};\n");
   expect(() => assertRoamBundle(root)).not.toThrow();
+  expect(typeof (await import(pathToFileURL(join(outDir, "cli.mjs")).href)).runStandaloneHub).toBe("function");
+}, 5000);
+
+it("the standalone hub subpath bundles without pi in the fixture builder", async () => {
+  const root = fixture(), entry = join(root, "entry.ts");
+  writeFileSync(entry, 'export { runStandaloneHub } from "@spider/roam/hub";\n');
   const fixtureBundle = join(root, "fixture-hub.mjs");
   const result = await buildFixture({ entryPoints: [entry], outfile: fixtureBundle, external: ["better-sqlite3", "sqlite-vec"] });
   expect(Object.keys(result.metafile.inputs).some(path => path.endsWith("packages/roam/src/hub.ts"))).toBe(true);
@@ -502,7 +510,7 @@ describe("packed roaming package", () => {
     }
   }, 5000);
 
-  it("packed entries print help and refuse unavailable hosting without creating a store", () => {
+  it("packed entries print help, reject the old supervisor and fence an unenrolled v0 service", () => {
     const root = fixture();
     const env = { ...process.env, HOME: root, TMPDIR: root };
     for (const file of entries) {
@@ -513,8 +521,11 @@ describe("packed roaming package", () => {
       expect(result.stderr).toBe("");
     }
     const supervisor = spawnSync(process.execPath, [join(unpacked, "package", "dist/roam/supervisor.mjs")], { cwd: root, env, encoding: "utf8", timeout: 2000 });
-    expect(supervisor.status).toBe(1);
-    expect(supervisor.stderr).toMatch(/hosting.*unavailable/i);
+    expect(supervisor.status).toBe(2);
+    expect(supervisor.stderr).toMatch(/invalid arguments/i);
+    const v0 = spawnSync(process.execPath, [join(unpacked, "package", "dist/roam/supervisor.mjs"), "--v0"], { cwd: root, env: { ...env, SPIDER_GLOBAL_ROOT: join(root, "global") }, encoding: "utf8", timeout: 2000 });
+    expect(v0.status).toBe(1);
+    expect(v0.stderr).toMatch(/v0 home supervisor could not start/i);
     expect(existsSync(join(root, "global"))).toBe(false);
   }, 5000);
 });

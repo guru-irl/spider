@@ -1,7 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { openDashboardReader } from "../dashboard-reader.js";
 
-import { readMeasure } from "../dashboard-selection.js";
 import type { CalibrationService, DashboardReader, DashboardQueryContext } from "../dashboard-contract.js";
 import { createDashboardFixture, dashboardBatch, dashboardCall, DASHBOARD_DAY as DAY, DASHBOARD_MONTH as START, type DashboardFixture } from "./fixtures/dashboard-ledger.js";
 
@@ -17,50 +16,6 @@ beforeEach(() => { f = createDashboardFixture(false); reopen(); });
 afterEach(() => { reader.close(); f.close(); });
 const priced = (id: string, ts: number, aic: number) => dashboardCall(id, { ts, price: { status: "priced", aic, components: { input: aic, cacheRead: 0, cacheWrite: 0, output: 0 }, rateVersion: "rv", tier: "rv", confidence: "estimated" } });
 const counter = (ts: number, creditsUsed: number, resetDate = "R1") => f.ledger.insertCounter({ ts, creditsUsed, accountLogin: "acct", resetDate, raw: {} });
-
-// R1: period before the first fit uses the earliest fit, labelled back-applied, with bounded evaluations.
-it("R1 before the first fit: earliest factor, basis back-applied, one batch", () => {
-  f.ledger.apply(dashboardBatch([priced("fit", A - 1.5 * DAY, 1000), priced("old", A - 4.5 * DAY, 100)]));
-  counter(A - 2 * DAY, 0); counter(A - DAY, 600);
-  const c = { ...ctx, now: () => A };
-  const many = vi.spyOn(service, "atMany"), early = vi.spyOn(service, "earliest");
-  const r = readMeasure(c, { start: A - 5 * DAY, end: A - 4 * DAY, filters: [] });
-  expect(early).toHaveBeenCalledTimes(1);
-  many.mockRestore(); early.mockRestore();
-  expect(r.aicDisplay).toEqual({ primaryAic: 60, publishedAic: 100, basis: "back-applied" });
-  expect(readMeasure(c, { start: A - 5 * DAY, end: A - 4 * DAY, filters: [] }).aicDisplay).toEqual(r.aicDisplay);
-  // Historical period after the fit uses its own window (no future data): [A-1.5D, A-1D) ends at A-1D-1 -> anchor A-2D -> no pair -> not calibrated.
-  // Period [A-1D, A) ends at A-1 -> anchor A-1D -> 0.6, basis calibrated.
-  f.ledger.apply(dashboardBatch([priced("after", A - 0.5 * DAY, 10)]));
-  expect(readMeasure(c, { start: A - DAY, end: A, filters: [] }).aicDisplay).toEqual({ primaryAic: 6, publishedAic: 10, basis: "calibrated" });
-});
-
-// R2: current period whose trailing window is implausible, after an earlier accepted fit.
-// Controller decision: back-apply only BEFORE the first fit. Implausible -> published (D11).
-it("R2 current implausible window after an earlier fit stays published", () => {
-  f.ledger.apply(dashboardBatch([priced("early", A - 9 * DAY + 3600000, 1000), priced("now", A - 0.5 * DAY, 1000)]));
-  counter(A - 9 * DAY, 0); counter(A - 8 * DAY, 500); counter(A - DAY, 600); counter(A, 3600);
-  expect(service.current("auto")).toMatchObject({ status: "implausible", counterDelta: 3000, computedAic: 1000 });
-  expect(service.earliest("auto")).toMatchObject({ status: "calibrated", factor: 0.5, windowEnd: A - 8 * DAY });
-  const c = { ...ctx, now: () => A + 1000 };
-  const r = readMeasure(c, { start: A - DAY, end: A + 1000, filters: [] });
-  // Footer (current()) would show "~1,000 AIC ?". Overview must not show a calibrated primary for the same span.
-  expect(service.at(A, "auto").status).toBe("implausible");
-  expect(r.aicDisplay).toEqual({ primaryAic: 1000, publishedAic: 1000, basis: "published" });
-  expect(readMeasure(c, { start: A - DAY, end: A + 1000, filters: [] }).aicDisplay).toEqual(r.aicDisplay);
-});
-
-// R3: gap after the first fit (no later fit, current window insufficient) -> published.
-it("R3 current gap after the first fit stays published", () => {
-  f.ledger.apply(dashboardBatch([priced("early", A - 9 * DAY + 3600000, 1000), priced("now", A - 0.5 * DAY, 1000)]));
-  counter(A - 9 * DAY, 0); counter(A - 8 * DAY, 500); counter(A - 0.5 * DAY, 600);
-  expect(service.at(A - 1, "auto").status).toBe("uncalibrated");
-  const c = { ...ctx, now: () => A };
-  const r = readMeasure(c, { start: A - DAY, end: A, filters: [] });
-  expect(service.at(A - 1, "auto").status).toBe("uncalibrated");
-  expect(r.aicDisplay).toEqual({ primaryAic: 1000, publishedAic: 1000, basis: "published" });
-  expect(readMeasure(c, { start: A - DAY, end: A, filters: [] }).aicDisplay).toEqual(r.aicDisplay);
-});
 
 // R4: M3 call range with sparse, gapped and non-contiguous anchors. Hand values in the review file.
 it("R4 sparse/gapped snapshots: no dropped intervals, no double counting", () => {
@@ -89,21 +44,4 @@ it("R4 sparse/gapped snapshots: no dropped intervals, no double counting", () =>
   expect(service.at(A + DAY, "auto")).toMatchObject(exp.ad);
   reopen();
   expect(service.atMany([B, A], "auto")).toMatchObject([exp.b, exp.a]);
-});
-
-// An inclusive endpoint would use the snapshot at A and change 0.5 to 1.
-it("readMeasure excludes a calibration snapshot exactly at slice.end", () => {
-  f.ledger.apply(dashboardBatch([priced("first", A - 1.5 * DAY, 1000), priced("last", A - 0.5 * DAY, 500)]));
-  counter(A - 2 * DAY, 0); counter(A - DAY, 500); counter(A, 1500);
-  expect(service.at(A, "auto").factor).toBe(1);
-  const r = readMeasure(ctx, { start: A - DAY, end: A, filters: [] });
-  expect(r.aicDisplay).toEqual({ primaryAic: 250, publishedAic: 500, basis: "calibrated" });
-});
-
-// Ignoring now would use the future snapshot at A and change 0.5 to 1.
-it("Overview caps calibration at now for a slice ending in the future", () => {
-  f.ledger.apply(dashboardBatch([priced("first", A - 1.5 * DAY, 1000), priced("last", A - 0.5 * DAY, 500)]));
-  counter(A - 2 * DAY, 0); counter(A - DAY, 500); counter(A, 1500);
-  const r = readMeasure({ ...ctx, now: () => A - DAY + 1 }, { start: A - DAY, end: A + 1, filters: [] });
-  expect(r.aicDisplay).toEqual({ primaryAic: 250, publishedAic: 500, basis: "calibrated" });
 });

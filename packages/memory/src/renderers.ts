@@ -1,6 +1,7 @@
 import { stripTerminalSequences, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { CARD_TEXT_COLUMN, cardDetailIndent, cardMarker, fitResultLines, icon, renderErrorResult, statusIcon, type Component, type ThemeAdapter } from "@spider/ui";
 import type { MemoryRecord } from "./types";
+import type { Match } from "./recall";
 import type { StageResult } from "./staging";
 
 const plainTheme: ThemeAdapter = { fg: (_token, text) => text, bg: (_token, text) => text, bold: text => text, glyph: icon("text", "spider") };
@@ -53,13 +54,14 @@ export function renderRememberResult(
   return { render: width => fitResultLines(body, width, expanded, CARD_TEXT_COLUMN) };
 }
 
-export function renderRecallResult(recs: MemoryRecord[], expanded = false, theme: ThemeAdapter = plainTheme): Component {
+export function renderRecallResult(recs: Array<MemoryRecord & { match?: Match }>, expanded = false, theme: ThemeAdapter = plainTheme): Component {
   return { render: width => {
     if (!recs.length) return fitResultLines([cardDetailIndent() + theme.fg("muted", "(no matches)")], width, expanded, CARD_TEXT_COLUMN);
     const max = Math.max(visibleWidth("tool-quirk"), ...recs.map(r => visibleWidth(r.category)));
     const rows = recs.flatMap(r => {
       const prefix = `${cardDetailIndent().slice(1)}${renderMemoryCategoryPill(theme, r.category)}${" ".repeat(max - visibleWidth(r.category))} `;
-      const text = theme.fg("toolOutput", r.content) + (r.link ? theme.fg("dim", ` (${r.link})`) : "");
+      const text = theme.fg("toolOutput", r.content) + (r.link ? theme.fg("dim", ` (${r.link})`) : "")
+        + (r.match && r.match !== "words and meaning" ? theme.fg("dim", ` (${r.match})`) : "");
       return memoryRows(prefix, text, width, expanded);
     });
     rows.push(cardDetailIndent() + theme.fg("dim", `${recs.length} match${recs.length === 1 ? "" : "es"}`));

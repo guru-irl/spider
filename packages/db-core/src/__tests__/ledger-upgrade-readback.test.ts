@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { expect, it, vi } from "vitest";
 import type { Db } from "../db";
-import { acknowledgeStore, checkSeedImport, describeSeed, verifySeedHistory } from "../roam/upgrade-readback";
+import { acknowledgeStore, describeSeed, verifySeedHistory } from "../roam/upgrade-readback";
 import { applyBatch, applyBulkBatch } from "../roam/apply";
 import type { Change, LedgerChange } from "../roam/types";
 import { readScopedStoreIdentity } from "../roam/scoped-prefix";
@@ -173,12 +173,6 @@ it("binds a box receipt to its installed hub cut, not the original home cut", ()
   expect(() => acknowledgeStore(destination.db, [result], identity)).toThrow(/hub cut/i);
   bind.run(canonical({ generation: input, hub: hubCut.machine, hubCut }), JSON.stringify(["binding"]));
   expect(acknowledgeStore(destination.db, [result], identity).cuts).toEqual([hubCut]);
-  const later: LedgerChange = { changeId: "later", entity: "ledger_owners", rowKey: "owner", op: "put",
-    clock: { ms: 1, count: 0, machine: A, stream: result.home.stream }, writerSession: result.root,
-    writerEpoch: 1, schema: 15, body: { project: result.project, session_id: result.root, revision: 1, next_number: 2 } };
-  expect(checkSeedImport(destination.db, later, hubCut.machine)).toBe("accept");
-  bind.run(canonical({ generation: input, hub: hubCut.machine, hubCut: { ...hubCut, through: 1 } }), JSON.stringify(["binding"]));
-  expect(checkSeedImport(destination.db, later, hubCut.machine)).toBe("hold");
 });
 
 it("saves and replays a verified zero without a roaming batch", () => {
@@ -325,12 +319,6 @@ it("retains the saved ack and records a durable conflict when a verified row cha
   alterRow(destination.db, "ledger_work", "UPDATE ledger_work SET goal='Ship',normalized_goal='Ship' WHERE id='w1'");
   expect(acknowledgeStore(destination.db, [result], identity).entries[0].kind).toBe("held");
   expect(() => verifySeedHistory(destination.db, result)).toThrow(/conflict/i);
-  const first = changes[0];
-  const later: LedgerChange = { changeId: "later", entity: "ledger_owners", rowKey: first.row_key, op: "put",
-    clock: { ms: first.hlc_ms + 1, count: 0, machine: A, stream: home.base.home.stream },
-    writerSession: "root", writerEpoch: 1, schema: 15,
-    body: { ...JSON.parse(first.body), revision: 2, next_number: 3 } };
-  expect(checkSeedImport(destination.db, later, A)).toBe("hold");
 });
 
 it("does not return a held replay when conflict evidence cannot be saved", async () => {
@@ -352,6 +340,21 @@ it("does not return a held replay when conflict evidence cannot be saved", async
   expect(read.get(JSON.stringify(["conflict", destination.storeKey, B, "root"]))).toBeUndefined();
 });
 
+
+it.each(["intact", "seed", "winner"])("checks the original snapshot and current edit on first delivery: %s", async damage => {
+  const home = fixture();
+  const { result: _, ...body } = completion(home, addWork(home));
+  if (damage === "seed") body.rows = "b".repeat(64) as Sha;
+  const result = { ...body, result: createHash("sha256").update(canonical(body)).digest("hex") as Sha };
+  home.db.exec(`UPDATE ledger_owners SET revision=2 WHERE session_id='root';
+    UPDATE ledger_work SET next='Edited',revision=2,owner_revision=2 WHERE id='w1'`);
+  const destination = receiver();
+  await install(destination, home, seedChanges(home.db));
+  const identity = pin(destination, result);
+  if (damage === "winner") alterRow(destination.db, "ledger_work", "UPDATE ledger_work SET next='Wrong' WHERE id='w1'");
+  const ack = acknowledgeStore(destination.db, [result], identity);
+  expect(ack.entries[0].kind).toBe(damage === "intact" ? "verified" : "held");
+});
 
 it("retains the original seed proof after an authorized later edit", async () => {
   const home = fixture();

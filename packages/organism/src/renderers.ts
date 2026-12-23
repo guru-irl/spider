@@ -1,4 +1,3 @@
-import type { GraphNode, LearningGraph } from "./learning-graph.js";
 import type { SkillInventoryEntry } from "./bundled-skills.js";
 import type { DecayResult } from "./curator.js";
 
@@ -48,16 +47,4 @@ export function renderCurateResult(r: DecayResult & { consolidated?: boolean; co
     lines.push("- consolidation: ran");
   }
   return lines.join("\n");
-}
-
-/** Compact one-line label for an insights node. */
-function nodeLine(n: GraphNode): string {
-  return `- [${n.kind}] ${n.label}`;
-}
-
-/** Render the `control insights` learning graph. */
-export function renderInsights(g: LearningGraph): string {
-  const head = `## insights — ${g.stats.nodes} nodes · ${g.stats.edges} edges · ${Math.round(g.stats.linkedPct)}% linked`;
-  const preview = g.nodes.slice(0, 20).map(nodeLine);
-  return [head, ...preview].join("\n");
 }

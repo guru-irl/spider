@@ -192,7 +192,7 @@ export function renderDecisionResult(
   const rows = (width: number): string[] | undefined => {
     if (action === "status" && data) {
       if ((op === "set" || op === "refresh") && typeof data.requested === "boolean") {
-        return [data.requested ? "Report requested. Use status view to check the result." : "No new report requested."];
+        return [data.requested ? "Report requested. Use status view to check the result." : text || "No new report requested."];
       }
       if (op === "view" || op === "history") {
         const publication = publicationLines(op, data, expanded, muted, Math.max(1, width - indent.length));

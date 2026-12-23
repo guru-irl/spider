@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: MIT
 import { readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
 import { cleanDisplayName } from '../../assets/shared/feed.js';
-import { planToastFiles } from '../setup/toast.js';
 import { expect, it } from 'vitest';
 import { createUiModules } from './strict-mod-api.mjs';
 import { moveReader, moveRecord, requestId, sessionId, updatedAt } from './move-progress-fixture.js';
@@ -39,19 +37,12 @@ function dismiss(card: Element) {
   node(card, 'spider-move-dismiss').events.on_click(null, { stop_propagation() {} });
 }
 
-it('stages the move branch and its dependencies with the verified 0.1.18 toast clone', async () => {
-  const home = fileURLToPath(new URL('./fixtures/herdr-0.1.18', import.meta.url));
-  const files = await planToastFiles('0.1.18', home, fileURLToPath(new URL('../../assets/toast', import.meta.url)));
-  expect(files.map(file => file.path.replace(`${home}/mods/spider-toast/`, ''))).toEqual(expect.arrayContaining([
-    'main.js', 'move-progress.js', 'shared/move-progress.js', 'shared/feed.js',
-  ]));
-  const main = files.find(file => file.path.endsWith('/main.js'))!.bytes.toString();
-  const view = load('toast/main-0.1.18.js', {
+it('renders the move branch of the finished toast', () => {
+  const view = load('toast/main.js', {
     ...scope, props: () => ({ moveDisplay: { sessionId, requestId } }),
     theme: () => palette, automaticAgentAlert: () => false, renderMoveToast: () => scope.div().child('Copying · 12 s'),
   }, 'Toast');
   expect(text(new view().render({}))).toEqual(['Copying · 12 s']);
-  expect(main).toEqual(readFileSync(new URL('../../assets/toast/main-0.1.18.js', import.meta.url), 'utf8'));
 });
 
 it('lets the validated move display take precedence over the machine and local spinner', () => {

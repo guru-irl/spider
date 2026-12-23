@@ -43,8 +43,7 @@ A command's full output, a fetched page, or a large file does not need to sit in
 | `runtime.ts` | Detects which language runtimes are actually installed (node/bun/deno, python3/python/py, ruby, go, rustc, php, perl, Rscript, elixir, dotnet-script, and the shell) and builds the argv for each, including Windows-specific handling. |
 | `content-store.ts` | `ContentStore` chunks text and inserts it into `content` and `content_fts`, replacing any earlier chunks for the same source. It also runs the two-layer FTS lookup described in Notes. |
 | `chunker.ts` | `chunkMarkdown` splits markdown into chunks scoped to headings and keeps code fences intact. It caps each chunk at 4096 bytes by default and splits further at paragraph boundaries when needed. |
-| `fts-query.ts` | Builds a safe FTS5 `MATCH` string from a raw query, holds the stopword list, and provides the position and proximity math that the reranker uses. |
-| `fusion.ts` | `rrfFuse` applies reciprocal rank fusion across ranked lists. `proximityRerank` reorders fused hits by title match and by term proximity or repetition. |
+| `fts-query.ts` | Re-exports safe FTS5 query builders and the shared stopword list. |
 | `search.ts` | `unifiedSearch` is the FTS-plus-vector pipeline behind the `search` action. |
 | `freshness.ts` | `refreshStaleContent` re-hashes the file-backed sources already in the content store and re-chunks any whose file changed on disk. |
 | `fetch.ts` | `fetchAndConvert` fetches a URL, converts HTML to markdown with `turndown`, and caches the markdown on disk. The cache key is a hash of the source and URL. |
@@ -52,7 +51,7 @@ A command's full output, a fetched page, or a large file does not need to sit in
 | `digest.ts` | The `SessionDigest` function type, and `defaultDigest`. `defaultDigest` is a placeholder that returns no candidates and a truncated summary without calling a model. |
 | `import.ts` | `importSessions` is the pipeline behind the `import` action (see How it fits). |
 | `truncate.ts` | Byte-safe and character-safe string truncation, JSON truncation, and XML escaping, shared across the package. |
-| `renderers.ts` | `renderSearchResult` and `renderImportResult` turn `search` and `import` results into `@spider/ui` panels. |
+| `renderers.ts` | `renderImportResult` turns import results into an `@spider/ui` component. |
 
 ## Public surface
 
@@ -67,13 +66,13 @@ These are the main names exported from `index.ts`, which re-exports every module
 - `detectRuntimes()`, `RuntimeMap`, and `Language` report what is installed on the machine and define the language union that the executor supports.
 - `buildCommand(runtimes, language, filePath)` returns the argv for a given language and script file.
 - Doctor-style diagnostics use `getRuntimeSummary(runtimes)`, `getAvailableLanguages(runtimes)`, and `hasBunRuntime()`.
-- Several smaller helpers are exported mainly for their own unit tests: `buildScriptFilename`, `buildSpawnOptions`, `buildShellScriptContent`, `buildPowerShellScriptContent`, `rewriteWindowsBuildTools`, `isAllowlistedShell`, `resolveHookRuntime`, `resetHookRuntimeCache`.
+- Several smaller helpers are exported mainly for their own unit tests: `buildScriptFilename`, `buildSpawnOptions`, `buildShellScriptContent`, `buildPowerShellScriptContent`, `rewriteWindowsBuildTools`, `isAllowlistedShell`.
 
 **Content store and search**
 - `ContentStore` is a class with `indexContent()`, `ftsSearch()`, `deleteBySource()`, and `listStaleSources()`.
-- `chunkMarkdown(text)`, `chunkPlainText(text, linesPerChunk)`, and `detectContentType(chunk)` are chunking strategies. `ContentStore` currently calls only `chunkMarkdown`. `chunkPlainText` is a different strategy that splits on blank lines or a fixed window. It is exported, but no caller uses it yet.
+- `chunkMarkdown(text)` and `detectContentType(chunk)` prepare content for indexing.
 - `unifiedSearch(db, opts)` is the pipeline behind the `search` action.
-- `rrfFuse(lists, opts?)` and `proximityRerank(items, query)` are the fusion and rerank functions that `unifiedSearch` combines.
+- `unifiedSearch` uses the memory package rank fusion for word and meaning results.
 - `sanitizeQuery(query, mode?)`, `sanitizeTrigramQuery(query, mode?)`, and `STOPWORDS` build FTS5 queries.
 - `refreshStaleContent(store, opts?)` re-indexes file-backed sources whose hash changed.
 
@@ -84,10 +83,10 @@ These are the main names exported from `index.ts`, which re-exports every module
 - `defaultDigest` is a `SessionDigest` placeholder that calls no model.
 
 **Shared helpers**
-- `capBytes(str, maxBytes)`, `truncateJSON(value, maxBytes)`, `charSafePrefix(str, maxChars)`, and `escapeXML(str)` truncate and escape strings. This package and the host's rendering code use them.
+- `capBytes(str, maxBytes)` and `charSafePrefix(str, maxChars)` truncate strings. This package and the host's rendering code use them.
 
 **Rendering**
-- `renderSearchResult(rows)` and `renderImportResult(summary)` build the `@spider/ui` panels for the two actions that this package renders itself.
+- `renderImportResult(summary)` renders import results for the host.
 
 ## How it fits
 
@@ -103,7 +102,7 @@ These packages depend on it:
 
 In a request, each action takes this path:
 - For `exec`, `exec_file`, and `batch`, dispatch reaches `actions/exec.ts`, which builds a `PolyglotExecutor` scoped to the project directory. A plain call (without `background`) writes the script under `<project>/.spider/scratch/.ctx-*`. It spawns the resolved interpreter with the project root as its working directory and a filtered environment, and returns stdout and stderr capped to 10,000 bytes. `background: true` uses a different, durable path. See "Background execution" below.
-- For `index` and `fetch`, dispatch reaches `actions/index-fetch.ts`. `index` chunks the given text or file directly, and `fetch` first calls `fetchAndConvert`. Either way, `ContentStore.indexContent` deletes any earlier chunks for that source and inserts the new ones into `content` and `content_fts`. Each new chunk is then queued for embedding with `enqueueEmbed`.
+- For `index` and `fetch`, dispatch reaches `actions/index-fetch.ts`. `fetch` first calls `fetchAndConvert`. `ContentStore.indexContent` rejects unsafe source identities and inputs over 4 MiB, checks the entire body for credentials, then replaces the source's content, FTS rows and embedding jobs in one transaction. File freshness uses the original bytes, not the redacted copy.
 - For `search`, dispatch reaches `actions/search.ts`. Ranked sources use FTS and, when available, vector matches. The authorized Ledger port returns bounded work and status pages. Date windows require an explicit `ledger` or `status` kind, because ranked sources do not support those windows.
 - For `import`, dispatch reaches `actions/import.ts`, which calls `importSessions`. The importer resolves transcript files, runs a digest function, stages memory and skill candidates, and indexes transcript content. It does not turn transcript suggestions into Ledger work.
 

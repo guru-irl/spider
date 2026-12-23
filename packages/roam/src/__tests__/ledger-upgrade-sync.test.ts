@@ -437,7 +437,8 @@ it("hub home counts once and releases a healthy sibling despite a held entry", a
   expect(readRelease(project, key, "a")).toMatchObject({ root: "a", generation });
   expect(() => assertReleased(globalDb, key, "b")).toThrow();
   expect(f.calls.some(c => proof(c.operation)?.kind === "release")).toBe(false);
-  expect(f.calls.filter(c => proof(c.operation)?.kind === "verify")).toHaveLength(1);
+  expect(f.calls.filter(c => proof(c.operation)?.kind === "verify").map(c => c.operation.args.storeKey).sort())
+    .toEqual(["global", key].sort());
 });
 
 it("rejects wrong directional cuts, forged receipts and stale journal identities", async () => {
@@ -466,7 +467,7 @@ it("lost reply and equal heads: returns the committed zero ack without exporting
   f.seed(BOX, "ordinary");
   const attempts: string[] = [];
   f.replyHook((_peer, op, bytes) => {
-    if (proof(op)?.kind === "verify") {
+    if (proof(op)?.kind === "verify" && op.args.storeKey === key) {
       attempts.push(op.id);
       if (attempts.length === 1) return Buffer.from("lost");
     }
@@ -695,4 +696,109 @@ it("does not use an old peer inventory if the hub plan disappears", async () => 
   globalDb.prepare("DELETE FROM roam_ledger_upgrade WHERE k=?").run(JSON.stringify(["plan"]));
   expect(await service.sync()).toContainEqual(expect.objectContaining({ code: 1 }));
   expect(f.calls).toHaveLength(before);
+});
+
+it('a planned sync proves both global holders even without a worktree change',async()=>{
+  const {globalDb,box,sync}=fixture(),service=sync();
+  onTestFinished(()=>service.stop());
+  const outcomes=await service.sync();
+  expect(outcomes.filter(row=>row.code!==0)).toEqual([]);
+  for(const db of [globalDb,box.global.db]){
+    const holder=pin(db);
+    expect(readAck(globalDb,'global',holder.machine)).toMatchObject({generation,manifest,
+      receiver:{kind:'present',instance:holder.instance,store:{machineId:holder.machine,storeKey:'global',stream:holder.stream}},entries:[]});
+  }
+});
+
+it.each([1, 2])("overlaps independent global proofs within the %i peer limit", async limit => {
+  const { f, globalDb, sync } = pair();
+  f.config.limits.peerConcurrency = limit;
+  const service = sync();
+  onTestFinished(() => service.stop());
+  const active = new Set<string>();
+  let peak = 0;
+  f.hook((peer, op) => {
+    if (op.args.storeKey !== "global" || proof(op)?.kind !== "verify") return;
+    active.add(peer.machineId);
+    peak = Math.max(peak, active.size);
+  });
+  f.replyHook((peer, op, bytes) => {
+    if (op.args.storeKey === "global" && proof(op)?.kind === "verify") active.delete(peer.machineId);
+    return bytes;
+  });
+  expect((await service.sync()).filter(row => row.code !== 0)).toEqual([]);
+  expect(peak).toBe(limit);
+  expect(active.size).toBe(0);
+  for (const id of [BOX, BOX2]) expect(readAck(globalDb, "global", id)).toMatchObject({ manifest, generation });
+});
+
+it.each([[BOX, BOX2], [BOX2, BOX]])("a lost global verify reply from %s leaves %s connected and current", async (lost, healthy) => {
+  const { f, globalDb, key, sync } = pair(), service = sync();
+  onTestFinished(() => service.stop());
+  f.replyHook((peer, op, bytes) => peer.machineId === lost && op.args.storeKey === "global" && proof(op)?.kind === "verify"
+    ? Buffer.from("lost") : bytes);
+  const outcomes = await service.sync();
+  const state = (id: string) => loadPeerState(globalDb, id, f.config.limits.targetBatchBytes);
+  expect(state(healthy)).toMatchObject({ failures: 0, observation: { connected: true, lastSyncAt: f.clock.now() } });
+  expect(state(healthy).observation?.cursors.map(c => c.storeKey)).toEqual(["global", key]);
+  expect(readAck(globalDb, "global", healthy)).toEqual(readAck(f.remotes.get(healthy)!.global.db, "global", healthy));
+  expect(readAck(globalDb, "global", healthy)).toMatchObject({ manifest, generation });
+  expect(readAck(globalDb, key, healthy)).toMatchObject({ manifest, generation });
+  expect(state(lost)).toMatchObject({ failures: 1, observation: { connected: null, cursors: [] } });
+  expect(readAck(globalDb, "global", lost)).toBeUndefined();
+  expect(outcomes.filter(row => row.code !== 0)).toMatchObject([{ code: 3 }]);
+});
+
+it('a lost global proof does not become an acknowledgement at equal stream heads',async()=>{
+  const {f,globalDb,box,sync}=fixture(),service=sync();
+  onTestFinished(()=>service.stop());
+  f.replyHook((_,op,bytes)=>proof(op)?.kind==='verify' && op.args.storeKey==='global'?Buffer.from('lost'):bytes);
+  const outcomes=await service.sync();
+  expect(outcomes.some(row=>row.code!==0)).toBe(true);
+  expect(readAck(globalDb,'global',BOX)).toBeUndefined();
+  const original=readAck(box.global.db,'global',BOX);
+  expect(original).toMatchObject({manifest,generation,entries:[]});
+  f.replyHook(null);
+  expect((await service.sync()).filter(row=>row.code!==0)).toEqual([]);
+  expect(readAck(globalDb,'global',BOX)).toEqual(original);
+});
+
+
+
+
+
+
+
+
+
+
+it('a plan change during global verification is one shared global failure, not a peer outage',async()=>{
+  const {f,globalDb,sync}=pair(),service=sync();
+  onTestFinished(()=>service.stop());
+  let changed=false;
+  f.hook((_peer,op)=>{
+    if(!changed && op.args.storeKey==='global' && proof(op)?.kind==='verify'){
+      changed=true;
+      put(globalDb,['plan'],{...readPlan(globalDb),digest:sha('different plan')});
+    }
+  });
+  const failed=(await service.sync()).filter(row=>row.code!==0);
+  expect(failed.filter(row=>row.reason.endsWith('(global)'))).toMatchObject([{operationId:''}]);
+  expect(failed.every(row=>row.operationId==='')).toBe(true);
+});
+
+
+it("reports stores outside the hub plan without failing sync", async () => {
+  const { f, sync } = fixture();
+  const key = "worktree:fixture-repo:workspace-9";
+  f.replyHook((_peer, op, bytes) => {
+    if (op.kind !== "stores") return bytes;
+    const reply = JSON.parse(bytes.toString());
+    reply.value.stores.push(key);
+    return Buffer.from(JSON.stringify(reply));
+  });
+  let timing: any;
+  const result = await sync().sync(undefined, value => { timing = value; });
+  expect(result.every(row => row.code === 0)).toBe(true);
+  expect(timing.skipped).toContainEqual({ machineId: BOX, stores: [{ key, reason: "not-in-plan" }] });
 });

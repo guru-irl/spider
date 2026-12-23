@@ -225,8 +225,8 @@ function lookUpgradeFixture({ applyLook }: { applyLook: boolean }) {
         if (request.action === "permission-summary") return { changed: 0 };
         if (request.action === "switchover") return { status: "applied" };
         if (request.action === "verify") return { corePin: "ready", piSignedIn: true, nativeSqlite: true, extensionLoaded: true, exactSession: true,
-          privateModes: true, bundledIntercom: true, intercomUnique: true, legacyDrained: true, federation: true,
-          intercomEvidence: { settings: "settings-unique", legacy: "legacy-drained-private-agent", federation: "federation-v1", otherExtensions: [] } };
+          privateModes: true, bundledIntercom: true, intercomUnique: true, legacyDrained: true, intercomLink: true,
+          intercomEvidence: { settings: "settings-unique", legacy: "legacy-drained-private-agent", intercomLink: "intercom-link-v1", otherExtensions: [] } };
         if (["enrollment", "clear-secrets"].includes(String(request.action))) return true;
         if (request.action !== "install-look") throw new Error(`unexpected effect: ${request.action}`);
         lookRequests.push(request.look);

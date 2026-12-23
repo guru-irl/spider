@@ -1,6 +1,6 @@
 import { isMessage, isSessionInfo, isSessionEndpoint } from "./broker/protocol.js";
 import { getIntercomScopeId } from "./config.js";
-import { INTERCOM_HOST_EVENT, INTERCOM_RESOLVE_EVENT, qualifiedLinkSessionId, type IntercomHostRequest, type IntercomResolveRequest, type LinkTargetPlan, type RoamIntercomToolOptions } from "./host-api.js";
+import { INTERCOM_HOST_EVENT, INTERCOM_RESOLVE_EVENT, qualifiedLinkSessionId, type IntercomHostRequest, type IntercomResolveRequest, type LinkTargetPlan, type LinkToolOptions } from "./host-api.js";
 import { FEDERATION_FEATURE, INTERCOM_EVIDENCE_SELECTORS, createIntercomDeliveryObserver, receiptReleasesPayload, sessionAddress, sameAddress, resolveSessionTarget as resolveRosterTarget, qualifiedName, type SessionAddress, type SessionEndpoint } from "./protocol.js";
 import { defineTool, type ContextEvent, type ExtensionAPI, type ExtensionContext, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import { randomUUID } from "crypto";
@@ -15,32 +15,23 @@ import { ComposeOverlay, type ComposeResult } from "./ui/compose.js";
 import { InlineMessageComponent } from "./ui/inline-message.js";
 import { intercomTerminalText, stripIntercomInvisibleCharacters } from "./terminal-text.js";
 import { getAskTimeoutMs, loadConfig, type IntercomConfig } from "./config.js";
-import { EXTENSION_BUS_FEATURE } from "./types.js";
 import type { Attachment, BrokerMessage, IntercomTarget, LocalSessionInfo, Message, MessageControl, MessageReceipt, MessageReceiptStatus, SessionInfo, SessionRegistration } from "./types.js";
-import { v0TextFits, V0_ASK_MAX_MS, V0_TEXT_BYTES, type V0Code, type V0RouteDetails, type V0RouteResult as LegacyRouteResult, type V0SendPlan, type V0Text } from "./roam-v0.js";
-import { identifier, type LinkRefusalCode } from "./roam-link.js";
+import { v0TextFits, V0_ASK_MAX_MS, V0_TEXT_BYTES, type V0Code, type V0RouteDetails, type V0RouteResult as LegacyRouteResult, type V0Text } from "./roam-v0.js";
+import type { LinkRefusalCode } from "./roam-link.js";
 import type { LinkAskOutcome } from "./broker/roam-link-client.js";
 import { RELAY_ASK_MIN_MS } from "./relay-protocol.js";
 import {
   INTERCOM_EXTENSION_REGISTER_EVENT,
   INTERCOM_EXTENSION_REGISTRY_READY_EVENT,
-  INTERCOM_OUTBOX_REQUEST_EVENT,
-  INTERCOM_OUTBOX_RESULT_EVENT,
   type IntercomExtensionChannel,
   type IntercomExtensionEvent,
-  type IntercomExtensionOwner,
   type IntercomExtensionRegistration,
-  type IntercomExtensionState,
-  type IntercomOutboxRequestV1,
-  type IntercomOutboxResultCode,
-  type IntercomOutboxResultStatus,
-  type IntercomOutboxResultV1,
 } from "./extension-api.js";
 import { ReplyTracker } from "./reply-tracker.js";
 import { resolve as resolvePath } from "node:path";
 import { sameCwd } from "./cwd.js";
 import { formatContextUsage } from "./format-context.js";
-import { openProjectPane, resolveTargetInCwd, waitForProjectSession, type ProjectPaneLaunch } from "./project-agent.js";
+import { resolveTargetInCwd } from "./project-agent.js";
 
 // Pi exposes this method at runtime but omits it from ReadonlySessionManager.
 function getEntryCount(manager: ExtensionContext["sessionManager"]): number | undefined {
@@ -129,7 +120,6 @@ function v0RouteRefusal(result: Extract<V0RouteResult, { kind: "refused" }>, neg
 }
 
 const INTERCOM_TOOL_NAME = "intercom";
-const SUBAGENT_CONTROL_INTERCOM_EVENT = "subagent:control-intercom";
 const SUBAGENT_RESULT_INTERCOM_EVENT = "subagent:result-intercom";
 const SUBAGENT_RESULT_INTERCOM_DELIVERY_EVENT = "subagent:result-intercom-delivery";
 const INBOUND_MESSAGE_DEDUPE_MAX = 1000;
@@ -165,26 +155,6 @@ interface InboundMessageEntry {
 interface DeliveryTarget {
   id: string;
   label: string;
-  projectPane?: ProjectPaneLaunch;
-}
-
-interface OutboxTarget {
-  id: string;
-  label: string;
-}
-
-interface OutboxRequestTrace {
-  requestId: string;
-  extensionId?: string;
-  extensionName?: string;
-  to?: string;
-  message?: string;
-}
-
-interface PendingOutboxRequest {
-  generation: number;
-  request: OutboxRequestTrace;
-  remoteTarget?: NonNullable<IntercomOutboxResultV1["target"]>;
 }
 
 type ContactSupervisorReason = "need_decision" | "progress_update" | "interview_request";
@@ -552,44 +522,6 @@ function parseSubagentIntercomPayload(payload: unknown): { to: string; message: 
   const requestId = typeof record.requestId === "string" ? record.requestId : undefined;
   return { to: record.to, message: record.message, ...(requestId ? { requestId } : {}) };
 }
-function parseOutboxRequestPayload(payload: unknown): { ok: true; request: IntercomOutboxRequestV1 } | { ok: false; requestId?: string; extensionId?: string; extensionName?: string; detail: string } {
-  if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
-    return { ok: false, detail: "request must be an object" };
-  }
-  const record = payload as Record<string, unknown>;
-  const requestId = typeof record.requestId === "string" && record.requestId.trim() ? record.requestId : undefined;
-  const extensionId = typeof record.extensionId === "string" && record.extensionId.trim() ? record.extensionId.trim() : undefined;
-  const extensionName = typeof record.extensionName === "string" && record.extensionName.trim() ? record.extensionName.trim() : undefined;
-  if (record.version !== 1) {
-    return { ok: false, requestId, extensionId, extensionName, detail: "version must be 1" };
-  }
-  if (!requestId) {
-    return { ok: false, extensionId, extensionName, detail: "requestId is required" };
-  }
-  if (!extensionId) {
-    return { ok: false, requestId, extensionName, detail: "extensionId is required" };
-  }
-  if (!extensionName) {
-    return { ok: false, requestId, extensionId, detail: "extensionName is required" };
-  }
-  if (typeof record.to !== "string" || !record.to.trim()) {
-    return { ok: false, requestId, extensionId, extensionName, detail: "to is required" };
-  }
-  if (typeof record.message !== "string" || !record.message.trim()) {
-    return { ok: false, requestId, extensionId, extensionName, detail: "message is required" };
-  }
-  return {
-    ok: true,
-    request: {
-      version: 1,
-      requestId,
-      extensionId,
-      extensionName,
-      to: record.to.trim(),
-      message: record.message,
-    },
-  };
-}
 function resolveIntercomPresenceName(sessionName: string | undefined, sessionId: string): string {
   const trimmedName = sessionName?.trim();
   if (trimmedName) {
@@ -687,7 +619,8 @@ function getNamePollMs(): number {
   }
   return 1000;
 }
-export type IntercomBrokerPort = (connect: () => Promise<void>) => Promise<void>;
+type RegistrationFence = (register: () => Promise<void>) => Promise<void>;
+export type IntercomBrokerPort = (connect: (fence?: RegistrationFence) => Promise<void>) => Promise<void>;
 export type BackgroundWarningReporter = (ctx: ExtensionContext, text: string) => void;
 export interface IntercomRegistration {
   hasPendingInboundAsks(): boolean;
@@ -723,17 +656,14 @@ type IntercomHistory = { kind: "stock" } | { kind: "unknown" } | {
   ordinal(id: string): { kind: "known"; value: number | undefined } | { kind: "unknown" };
 };
 export type IntercomHistoryReader = (manager: ExtensionContext["sessionManager"]) => IntercomHistory;
-export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: IntercomBrokerPort = connect => connect(), v0?: RoamIntercomToolOptions, reportBackgroundWarning?: BackgroundWarningReporter, accentOptions?: IntercomAccentOptions, historyReader?: IntercomHistoryReader): IntercomRegistration {
-  const link = v0 && "registerLink" in v0 ? v0 : undefined;
-  const legacy = v0 && "prepare" in v0 ? v0 : undefined;
+export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: IntercomBrokerPort = connect => connect(), v0?: LinkToolOptions, reportBackgroundWarning?: BackgroundWarningReporter, accentOptions?: IntercomAccentOptions, historyReader?: IntercomHistoryReader): IntercomRegistration {
+  const link = v0;
   let client: IntercomClient | null = null;
   const config: IntercomConfig = loadConfig();
   const askTimeoutMs = getAskTimeoutMs();
   const localExtensions = new Map<string, {
     registration: IntercomExtensionRegistration;
     channel: IntercomExtensionChannel;
-    owner?: IntercomExtensionOwner;
-    state?: IntercomExtensionState;
   }>();
   let runtimeContext: ExtensionContext | null = null;
   let currentSessionId: string | null = null;
@@ -884,8 +814,6 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
     }
   }
   const latestOutboundReceipts = new Map<string, { status: MessageReceiptStatus; timestamp: number; detail?: string }>();
-  const outboxRequestIds = new Set<string>();
-  const pendingOutboxRequests = new Map<string, PendingOutboxRequest>();
   function dismissIncomingAsk(messageId: string): void {
     replyTracker.dismissPendingAsk(messageId);
   }
@@ -1077,58 +1005,13 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
   function createExtensionChannel(namespace: string): IntercomExtensionChannel {
     return {
       namespace,
-      snapshot() {
-        const extension = localExtensions.get(namespace);
-        return {
-          connected: Boolean(client?.isConnected()),
-          supported: Boolean(client?.supportsFeature(EXTENSION_BUS_FEATURE)),
-          ...(extension?.owner ? { owner: extension.owner } : {}),
-          ...(extension?.state ? { state: extension.state } : {}),
-        };
-      },
-      publish(payload, options = {}) {
-        const activeClient = client;
-        if (!activeClient?.isConnected()) throw new Error("Intercom is not connected");
-        const extension = localExtensions.get(namespace);
-        const ownerOnly = options.ownerOnly ?? false;
-        const ownerEpoch = ownerOnly ? extension?.owner?.epoch : undefined;
-        if (ownerOnly && !ownerEpoch) throw new Error(`No owner is available for ${namespace}`);
-        activeClient.sendExtensionMessage({
-          type: "extension_publish",
-          namespace,
-          audience: options.audience ?? "owner",
-          ...(ownerOnly ? { ownerOnly: true, ownerEpoch } : {}),
-          payload,
-        });
-      },
-      commitState(payload, expectedRevision) {
-        const activeClient = client;
-        if (!activeClient?.isConnected()) throw new Error("Intercom is not connected");
-        const extension = localExtensions.get(namespace);
-        const ownerEpoch = extension?.owner?.epoch;
-        if (!ownerEpoch || extension.owner?.sessionId !== activeClient.sessionId) {
-          throw new Error(`Current session is not the owner of ${namespace}`);
-        }
-        activeClient.sendExtensionMessage({
-          type: "extension_state_commit",
-          namespace,
-          ownerEpoch,
-          expectedRevision: expectedRevision ?? extension.state?.revision ?? 0,
-          payload,
-        });
-      },
+      snapshot() { return { connected: Boolean(client?.isConnected()) }; },
       async listSessions() {
         const activeClient = client;
         if (!activeClient?.isConnected()) throw new Error("Intercom is not connected");
         return activeClient.listSessions();
       },
     };
-  }
-  function currentExtensionCapabilities() {
-    return [...localExtensions.values()].map(({ registration }) => ({
-      namespace: registration.namespace,
-      ownerEligible: registration.ownerEligible,
-    }));
   }
   function registerLocalExtension(registration: IntercomExtensionRegistration): void {
     if (!/^[a-z0-9][a-z0-9._/-]{0,63}$/.test(registration.namespace)) {
@@ -1141,15 +1024,9 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
     localExtensions.set(registration.namespace, { registration, channel });
     const activeClient = client;
     const connected = Boolean(activeClient?.isConnected());
-    const supported = Boolean(activeClient?.supportsFeature(EXTENSION_BUS_FEATURE));
-    // Write the capability update before exposing a connected channel. Socket
-    // framing preserves this order if onReady publishes synchronously.
-    if (activeClient && connected && supported) {
-      activeClient.updateExtensionCapabilities(currentExtensionCapabilities());
-    }
     registration.onReady(channel);
     if (connected) {
-      emitLocalExtensionEvent(registration.namespace, { type: "connection", connected: true, supported });
+      emitLocalExtensionEvent(registration.namespace, { type: "connection", connected: true });
     }
   }
   function buildRegistration(): SessionRegistration {
@@ -1176,11 +1053,6 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
       lastActivity: Date.now(),
       status: currentStatus(),
       ...(tmuxPane ? { tmuxPane } : {}),
-      ...(localExtensions.size > 0
-        ? {
-            extensions: currentExtensionCapabilities(),
-          }
-        : {}),
     };
   }
   // Snapshot the live session's context-window usage for presence. getContextUsage()
@@ -1279,287 +1151,6 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
     return Boolean(resolvedTo && activeClient?.sessionId && resolvedTo === activeClient.sessionId)
       || targets.has(to.trim().toLowerCase());
   }
-  function buildOutboxResult(request: OutboxRequestTrace, status: IntercomOutboxResultStatus, options: {
-    code?: IntercomOutboxResultCode;
-    detail?: string;
-    messageId?: string;
-    result?: SendResult;
-    target?: IntercomOutboxResultV1["target"];
-    outcomeKnown?: boolean;
-  } = {}): IntercomOutboxResultV1 {
-    return {
-      version: 1,
-      requestId: request.requestId,
-      status,
-      ...(options.code ? { code: options.code } : {}),
-      ...(request.extensionId ? { extensionId: request.extensionId } : {}),
-      ...(request.extensionName ? { extensionName: request.extensionName } : {}),
-      ...(options.messageId ? { messageId: options.messageId } : {}),
-      ...(options.detail ? { detail: options.detail } : {}),
-      ...(options.target ? { target: options.target } : {}),
-      ...(options.outcomeKnown !== undefined ? { outcomeKnown: options.outcomeKnown, delivery: options.outcomeKnown ? "socket_delivered" as const : "unknown" as const } : {}),
-      ...(options.result ? { delivery: options.result.delivery, outcomeKnown: options.result.outcomeKnown, acceptance: options.result.acceptance, ...(options.result.consumption ? { consumption: options.result.consumption } : {}) } : {}),
-    };
-  }
-  function emitOutboxResult(result: IntercomOutboxResultV1, request: OutboxRequestTrace): void {
-    pi.appendEntry("intercom_outbox_result", {
-      ...result,
-      ...(request.to ? { to: request.to } : {}),
-      ...(request.message ? { message: { text: request.message } } : {}),
-      timestamp: Date.now(),
-    });
-    pi.events.emit(INTERCOM_OUTBOX_RESULT_EVENT, result);
-  }
-  function settleOutboxRequest(requestId: string, status: IntercomOutboxResultStatus, options: {
-    code?: IntercomOutboxResultCode;
-    detail?: string;
-    messageId?: string;
-    result?: SendResult;
-    target?: IntercomOutboxResultV1["target"];
-    outcomeKnown?: boolean;
-  } = {}): boolean {
-    const pending = pendingOutboxRequests.get(requestId);
-    if (!pending) {
-      return false;
-    }
-    pendingOutboxRequests.delete(requestId);
-    emitOutboxResult(buildOutboxResult(pending.request, status, options), pending.request);
-    return true;
-  }
-  function failPendingOutboxRequests(generation: number, code: IntercomOutboxResultCode, detail: string): void {
-    for (const [requestId, pending] of [...pendingOutboxRequests]) {
-      if (pending.generation === generation) {
-        if (pending.remoteTarget) settleOutboxRequest(requestId, "unknown", { messageId: requestId, target: pending.remoteTarget, outcomeKnown: false, detail: "Delivery could not be confirmed. Check the recipient before sending again." });
-        else settleOutboxRequest(requestId, "failed", { code, detail });
-      }
-    }
-  }
-  function resolveOutboxTarget(sessions: SessionInfo[], currentId: string, to: string): { ok: true; target: OutboxTarget } | { ok: false; code: "target_not_found" | "target_ambiguous" | "self_target"; detail: string } {
-    let target: SessionInfo | null;
-    try { target = resolveRosterTarget(to, sessions); }
-    catch { return { ok: false, code: "target_ambiguous", detail: `Multiple sessions match "${to}".` }; }
-    if (!target) {
-      return { ok: false, code: "target_not_found", detail: `Session "${to}" is not currently connected.` };
-    }
-    if (target.id === currentId) {
-      return { ok: false, code: "self_target", detail: "Cannot message the current session." };
-    }
-    return { ok: true, target: { id: target.id, label: qualifiedName(target) } };
-  }
-  function handleOutboxRequest(payload: unknown): void {
-    if (link && v0 && typeof payload === "object" && payload !== null && !Array.isArray(payload)) {
-      const record = payload as Record<string, unknown>;
-      if (typeof record.to === "string" && record.to.includes("/") && typeof record.requestId === "string" && !identifier(record.requestId)) {
-        const trace: OutboxRequestTrace = {
-          requestId: record.requestId,
-          ...(typeof record.extensionId === "string" && record.extensionId.trim() ? { extensionId: record.extensionId.trim() } : {}),
-          ...(typeof record.extensionName === "string" && record.extensionName.trim() ? { extensionName: record.extensionName.trim() } : {}),
-        };
-        emitOutboxResult(buildOutboxResult(trace, "rejected", { code: "invalid_request", detail: "requestId is not a valid link message ID" }), trace);
-        return;
-      }
-    }
-    const parsed = parseOutboxRequestPayload(payload);
-    if (parsed.ok === false) {
-      if (parsed.requestId) {
-        const trace: OutboxRequestTrace = {
-          requestId: parsed.requestId,
-          ...(parsed.extensionId ? { extensionId: parsed.extensionId } : {}),
-          ...(parsed.extensionName ? { extensionName: parsed.extensionName } : {}),
-        };
-        emitOutboxResult(buildOutboxResult(trace, "rejected", { code: "invalid_request", detail: parsed.detail }), trace);
-      }
-      return;
-    }
-
-    const request = parsed.request;
-    const trace: OutboxRequestTrace = {
-      requestId: request.requestId,
-      extensionId: request.extensionId,
-      extensionName: request.extensionName,
-      to: request.to,
-      message: request.message,
-    };
-    if (outboxRequestIds.has(request.requestId)) {
-      emitOutboxResult(buildOutboxResult(trace, "rejected", { code: "duplicate_request", detail: "requestId has already been used in this session runtime" }), trace);
-      return;
-    }
-    outboxRequestIds.add(request.requestId);
-
-    const outboxGeneration = runtimeGeneration;
-    pendingOutboxRequests.set(request.requestId, { generation: outboxGeneration, request: trace });
-
-    void (async () => {
-      const liveContext = getLiveContext(runtimeContext, outboxGeneration);
-      if (!liveContext) {
-        settleOutboxRequest(request.requestId, "failed", { code: "session_unavailable", detail: "Intercom session is not active" });
-        return;
-      }
-      if (config.confirmSend && !liveContext.hasUI) {
-        settleOutboxRequest(request.requestId, "blocked", { code: "confirmation_unavailable", detail: "confirmSend is enabled but no UI is available" });
-        return;
-      }
-
-      let activeClient: IntercomClient;
-      try {
-        activeClient = await ensureConnected("background");
-      } catch (error) {
-        settleOutboxRequest(request.requestId, "failed", { code: "session_unavailable", detail: getErrorMessage(error) });
-        return;
-      }
-      if (!getLiveContext(liveContext, outboxGeneration)) {
-        settleOutboxRequest(request.requestId, "failed", { code: "session_ended", detail: "Session ended before target resolution" });
-        return;
-      }
-
-      if (link && v0 && request.to.includes("/")) {
-        const unsupported = remoteOptionsRefusal(payload as Record<string, unknown>);
-        if (unsupported) {
-          settleOutboxRequest(request.requestId, "rejected", { code: "invalid_request", detail: unsupported.content[0].text });
-          return;
-        }
-        if (!v0TextFits(request.message)) {
-          settleOutboxRequest(request.requestId, "rejected", { code: "invalid_request", detail: V0_TEXT_TOO_LARGE });
-          return;
-        }
-        try {
-          const sessions = await activeClient.listSessions();
-          const locals = sessions.filter((session): session is LocalSessionInfo => !session.remote);
-          const from = locals.find(session => session.id === activeClient.sessionId && session.address?.sessionId === currentSessionId);
-          const sourceEpoch = currentSessionId && v0.homeEpoch(currentSessionId);
-          if (!from || !currentSessionId || from.v0HomeEpoch !== sourceEpoch || v0.homeEpoch(currentSessionId) !== sourceEpoch) {
-            settleOutboxRequest(request.requestId, "failed", { code: "session_unavailable", detail: V0_REFUSAL_TEXT.changed });
-            return;
-          }
-          const plan = await prepareRoamTarget(request.to, from, locals);
-          if (!getLiveContext(liveContext, outboxGeneration) || client !== activeClient || !activeClient.isConnected() || v0.homeEpoch(currentSessionId) !== sourceEpoch) {
-            settleOutboxRequest(request.requestId, "failed", { code: "session_ended", detail: V0_REFUSAL_TEXT.changed });
-            return;
-          }
-          if (plan.kind === "refused") {
-            settleOutboxRequest(request.requestId, "blocked", { code: plan.code === "no-match" ? "target_not_found" : plan.code === "ambiguous" ? "target_ambiguous" : plan.code === "self" ? "self_target" : "delivery_failed", detail: roamLookupRefusal(plan, request.to).content[0].text });
-            return;
-          }
-          if (plan.kind !== "remote" || !("target" in plan)) {
-            settleOutboxRequest(request.requestId, "blocked", { code: "delivery_failed", detail: "Expected a negotiated remote target." });
-            return;
-          }
-          if (config.confirmSend) {
-            let confirmed: boolean;
-            const display = `${plan.target.machine}/${plan.target.name || plan.target.id}`;
-            const address = `${plan.target.machineId}/${plan.target.id}`;
-            try { confirmed = await liveContext.ui.confirm("Send extension message", `Allow ${request.extensionName} (${request.extensionId}) to send to "${stripIntercomInvisibleCharacters(display)}" (${address}):\n\n${request.message}`); }
-            catch (error) { settleOutboxRequest(request.requestId, "blocked", { code: "confirmation_unavailable", detail: getErrorMessage(error) }); return; }
-            if (!getLiveContext(liveContext, outboxGeneration)) { settleOutboxRequest(request.requestId, "failed", { code: "session_ended", detail: "Session ended during confirmation" }); return; }
-            if (!confirmed) { settleOutboxRequest(request.requestId, "rejected", { code: "user_cancelled", detail: "User cancelled the outbox request" }); return; }
-          }
-          const target = { id: plan.target.id, machineId: plan.target.machineId, machineAlias: plan.target.machine };
-          const sent = { id: request.requestId, timestamp: Date.now(), text: request.message };
-          const result = await sendRemotePlan(plan, from, activeClient, liveContext, outboxGeneration, sent, undefined, () => {
-            const pending = pendingOutboxRequests.get(request.requestId);
-            if (pending) pending.remoteTarget = target;
-          });
-          if (result.kind === "refused") {
-            settleOutboxRequest(request.requestId, "blocked", { code: "delivery_failed", detail: v0RouteRefusal(result, true).content[0].text });
-          } else if (result.kind === "socket_delivered") {
-            try { pi.appendEntry("intercom_sent", { to: plan.label, message: { text: request.message }, messageId: result.id, timestamp: Date.now(), extension: { id: request.extensionId, name: request.extensionName, requestId: request.requestId } }); } catch { /* Delivery is already confirmed. */ }
-            settleOutboxRequest(request.requestId, "sent", { messageId: result.id, target, outcomeKnown: true });
-          } else {
-            settleOutboxRequest(request.requestId, "unknown", { messageId: sent.id, target, outcomeKnown: false, detail: "Delivery could not be confirmed. Check the recipient before sending again." });
-          }
-        } catch (error) {
-          const pending = pendingOutboxRequests.get(request.requestId);
-          if (pending?.remoteTarget) settleOutboxRequest(request.requestId, "unknown", { messageId: request.requestId, target: pending.remoteTarget, outcomeKnown: false, detail: "Delivery could not be confirmed. Check the recipient before sending again." });
-          else settleOutboxRequest(request.requestId, "failed", { code: "session_unavailable", detail: getErrorMessage(error) });
-        }
-        return;
-      }
-
-      let target: OutboxTarget;
-      try {
-        const currentClientSessionId = activeClient.sessionId;
-        const sessions = await activeClient.listSessions();
-        if (!currentClientSessionId) {
-          settleOutboxRequest(request.requestId, "failed", { code: "session_unavailable", detail: "Current session is not registered with intercom" });
-          return;
-        }
-        const resolved = resolveOutboxTarget(sessions, currentClientSessionId, request.to);
-        if (resolved.ok === false) {
-          settleOutboxRequest(request.requestId, "blocked", { code: resolved.code, detail: resolved.detail });
-          return;
-        }
-        target = resolved.target;
-        requiresBridge(activeClient, target.id, sessions.find(session => session.id === target.id) ?? null);
-      } catch (error) {
-        settleOutboxRequest(request.requestId, "failed", { code: "session_unavailable", detail: getErrorMessage(error) });
-        return;
-      }
-      if (!getLiveContext(liveContext, outboxGeneration)) {
-        settleOutboxRequest(request.requestId, "failed", { code: "session_ended", detail: "Session ended before confirmation" });
-        return;
-      }
-
-      if (config.confirmSend) {
-        let confirmed = false;
-        try {
-          confirmed = await liveContext.ui.confirm(
-            "Send extension message",
-            `Allow ${request.extensionName} (${request.extensionId}) to send to "${target.label}":\n\n${request.message}`,
-          );
-        } catch (error) {
-          settleOutboxRequest(request.requestId, "blocked", { code: "confirmation_unavailable", detail: getErrorMessage(error) });
-          return;
-        }
-        if (!getLiveContext(liveContext, outboxGeneration)) {
-          settleOutboxRequest(request.requestId, "failed", { code: "session_ended", detail: "Session ended during confirmation" });
-          return;
-        }
-        if (!confirmed) {
-          settleOutboxRequest(request.requestId, "rejected", { code: "user_cancelled", detail: "User cancelled the outbox request" });
-          return;
-        }
-      }
-
-      try {
-        if (!getLiveContext(liveContext, outboxGeneration) || client !== activeClient || !activeClient.isConnected()) {
-          settleOutboxRequest(request.requestId, "failed", { code: "session_ended", detail: "Session ended before delivery" });
-          return;
-        }
-        const result = await activeClient.send(target.id, {
-          messageId: request.requestId,
-          text: request.message,
-          provenance: {
-            type: "extension_outbox",
-            extensionId: request.extensionId,
-            extensionName: request.extensionName,
-            requestId: request.requestId,
-          },
-        });
-        if (!getLiveContext(liveContext, outboxGeneration)) {
-          settleOutboxRequest(request.requestId, "failed", { code: "session_ended", detail: "Session ended during delivery" });
-          return;
-        }
-        if (!result.delivered) {
-          settleOutboxRequest(request.requestId, result.delivery === "unknown" ? "unknown" : "failed", { ...(result.delivery === "unknown" ? {} : { code: "delivery_failed" as const }), messageId: result.id, detail: result.reason ?? (result.delivery === "unknown" ? "Delivery is unknown." : "Delivery failed"), result });
-          return;
-        }
-        pi.appendEntry("intercom_sent", {
-          to: target.label,
-          message: { text: request.message },
-          messageId: result.id,
-          timestamp: Date.now(),
-          extension: { id: request.extensionId, name: request.extensionName, requestId: request.requestId },
-        });
-        settleOutboxRequest(request.requestId, "sent", { messageId: result.id, result });
-      } catch (error) {
-        const live = getLiveContext(liveContext, outboxGeneration);
-        settleOutboxRequest(request.requestId, "failed", {
-          code: live ? "session_unavailable" : "session_ended",
-          detail: getErrorMessage(error),
-        });
-      }
-    })();
-  }
   function shouldTriggerInboundMessage(entry: InboundMessageEntry, forceTrigger = false): boolean {
     if (forceTrigger) {
       return true;
@@ -1615,8 +1206,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
   function quoteIntercomBody(text: string): string {
     return text.split(/\r\n|[\r\n\v\f\x85\u2028\u2029]/).map(line => `| ${line}`).join("\n");
   }
-  async function prepareRoamTarget(to: string, from: LocalSessionInfo, locals: readonly LocalSessionInfo[], signal?: AbortSignal): Promise<V0SendPlan | LinkTargetPlan> {
-    if (!link) return legacy!.prepare({ to, from, locals, signal });
+  async function prepareRoamTarget(to: string, from: LocalSessionInfo, locals: readonly LocalSessionInfo[], signal?: AbortSignal): Promise<LinkTargetPlan | { kind: "local"; target: { id: string; endpointEpoch: string } }> {
     if (!to.includes("/")) {
       let local: SessionInfo | null;
       try { local = resolveRosterTarget(to, locals); }
@@ -1625,16 +1215,15 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
       return local.endpointEpoch ? { kind: "local", target: { id: local.id, endpointEpoch: local.endpointEpoch } }
         : { kind: "refused", code: "changed" };
     }
-    if (!from.address || !link.registerLink(from.address.sessionId)) return { kind: "refused", code: "changed" };
-    return link.forSession(from).prepareLinkTarget(to, signal);
+    if (!from.address || !link!.registerLink(from.address.sessionId)) return { kind: "refused", code: "changed" };
+    return link!.forSession(from).prepareLinkTarget(to, signal);
   }
-  async function sendRemotePlan(plan: Extract<V0SendPlan | LinkTargetPlan, { kind: "remote" }>, from: LocalSessionInfo,
-    connectedClient: IntercomClient, ctx: ExtensionContext, generation: number, sent: V0Text, signal?: AbortSignal, onDispatch?: () => void): Promise<V0RouteResult> {
+  async function sendRemotePlan(plan: Extract<LinkTargetPlan, { kind: "remote" }>, from: LocalSessionInfo,
+    connectedClient: IntercomClient, ctx: ExtensionContext, generation: number, sent: V0Text, signal?: AbortSignal): Promise<V0RouteResult> {
     if (!getLiveContext(ctx, generation) || client !== connectedClient || !connectedClient.isConnected() ||
-        (link ? !link.registerLink(from.address!.sessionId) : from.v0HomeEpoch === undefined) ||
+        !link!.registerLink(from.address!.sessionId) ||
         v0!.homeEpoch(from.address!.sessionId) !== from.v0HomeEpoch) return { kind: "refused", code: "changed" };
     if (signal?.aborted) return { kind: "refused", code: "changed" };
-    onDispatch?.();
     const result: V0RouteResult = await plan.send(sent, signal).catch(() => ({ kind: "unknown" as const, id: sent.id }));
     if (result.kind === "refused") return result;
     const route = v0RouteDetails(result);
@@ -1643,12 +1232,11 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
     } catch { /* The send was dispatched, but its source can no longer be checked. */ }
     return { kind: "unknown", id: sent.id, ...route };
   }
-  function roamLookupRefusal(plan: Extract<V0SendPlan | LinkTargetPlan, { kind: "refused" }>, to: string) {
+  function roamLookupRefusal(plan: Extract<LinkTargetPlan, { kind: "refused" }>, to: string) {
     if (link && !to.includes("/") && plan.code === "no-match") return {
       content: [{ type: "text" as const, text: "No live session matches that name or ID on this machine. Use machine/session to address another machine." }],
       details: { error: true, code: plan.code },
     };
-    if (!link) return { content: [{ type: "text" as const, text: V0_REFUSAL_TEXT[plan.code as V0Code] }], details: { error: true, code: plan.code } };
     const result = v0RouteRefusal(plan, true);
     if (plan.code === "no-match" && "suggestion" in plan && plan.suggestion) {
       result.content[0].text += `\nTry \`${plan.suggestion}\`. Nothing was sent.`;
@@ -1657,20 +1245,19 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
   }
   async function sendRoutedReply(connectedClient: IntercomClient, ctx: ExtensionContext, generation: number, askId: string,
     message: V0Text, signal?: AbortSignal, linkAsk = false): Promise<V0RouteResult> {
-    if (linkAsk ? !link : !legacy?.prepareReply) return { kind: "refused", code: "unsupported" };
+    if (!linkAsk || !link) return { kind: "refused", code: "unsupported" };
     const ownSessionId = currentSessionId;
     const roster = await connectedClient.listSessions();
     const from = roster.find((session): session is LocalSessionInfo =>
       !session.remote && session.id === connectedClient.sessionId && session.address?.sessionId === ownSessionId);
-    if (!ownSessionId || !from || (linkAsk ? !link!.registerLink(ownSessionId) : from.v0HomeEpoch === undefined)) {
+    if (!ownSessionId || !from || !link.registerLink(ownSessionId)) {
       return { kind: "refused", code: "changed" };
     }
     const current = () => getLiveContext(ctx, generation) && client === connectedClient && connectedClient.isConnected() &&
       v0?.homeEpoch(ownSessionId) === from.v0HomeEpoch;
     if (!current()) return { kind: "refused", code: "changed" };
     const unknown = { kind: "unknown" as const, id: message.id };
-    const result = await (linkAsk ? link!.forSession(from).reply(askId, message, signal)
-      : legacy!.prepareReply!({ from, askId, message, signal })).catch(() => unknown);
+    const result = await link.forSession(from).reply(askId, message, signal).catch(() => unknown);
     return current() ? result : { ...unknown, ...v0RouteDetails(result) };
   }
   function handleIncomingMessage(ctx: ExtensionContext, from: SessionInfo, message: Message): void {
@@ -1810,52 +1397,11 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
           break;
         }
         case "registered": {
-          const supported = message.features?.includes(EXTENSION_BUS_FEATURE) ?? false;
-          if (supported && localExtensions.size > 0) {
-            nextClient.updateExtensionCapabilities(currentExtensionCapabilities());
-          }
           for (const namespace of localExtensions.keys()) {
-            emitLocalExtensionEvent(namespace, { type: "connection", connected: true, supported });
+            emitLocalExtensionEvent(namespace, { type: "connection", connected: true });
           }
           break;
         }
-        case "extension_owner": {
-          const extension = localExtensions.get(message.namespace);
-          if (!extension) break;
-          extension.owner = message.ownerId && message.ownerEpoch
-            ? { sessionId: message.ownerId, epoch: message.ownerEpoch }
-            : undefined;
-          emitLocalExtensionEvent(message.namespace, { type: "owner", ...(extension.owner ? { owner: extension.owner } : {}) });
-          break;
-        }
-        case "extension_message": {
-          const extension = localExtensions.get(message.namespace);
-          if (!extension) break;
-          emitLocalExtensionEvent(message.namespace, {
-            type: "message",
-            fromSessionId: message.fromSessionId,
-            ...(message.ownerId && message.ownerEpoch
-              ? { owner: { sessionId: message.ownerId, epoch: message.ownerEpoch } }
-              : {}),
-            payload: message.payload,
-          });
-          break;
-        }
-        case "extension_state": {
-          const extension = localExtensions.get(message.namespace);
-          if (!extension) break;
-          extension.state = { revision: message.revision, payload: message.payload };
-          emitLocalExtensionEvent(message.namespace, { type: "state", state: extension.state });
-          break;
-        }
-        case "extension_state_result":
-          emitLocalExtensionEvent(message.namespace, {
-            type: "state_result",
-            committed: message.committed,
-            revision: message.revision,
-            ...(message.reason ? { reason: message.reason } : {}),
-          });
-          break;
         case "message_receipt":
           accentOptions?.onPeerSession?.(message.from);
           if (message.receipt.status === "injected" && message.receipt.detail === "asker-no-longer-waiting" && !notifiedOrphanReplies.has(message.receipt.messageId)) {
@@ -1912,10 +1458,8 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
         return;
       }
       if (!replyWaiter?.remote) rejectReplyWaiter(new Error(`Disconnected while waiting for reply: ${error.message}`, { cause: error }));
-      for (const [namespace, extension] of localExtensions) {
-        extension.owner = undefined;
-        emitLocalExtensionEvent(namespace, { type: "connection", connected: false, supported: false });
-        emitLocalExtensionEvent(namespace, { type: "owner" });
+      for (const namespace of localExtensions.keys()) {
+        emitLocalExtensionEvent(namespace, { type: "connection", connected: false });
       }
       client = null;
       if (!shuttingDown && !disposed) {
@@ -1997,17 +1541,19 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
       try {
         client = nextClient;
         attachClientHandlers(nextClient);
-        await brokerPort(async () => {
+        await brokerPort(async (fence = register => register()) => {
           if (!getLiveContext(undefined, generationAtStart) || client !== nextClient) {
             throw new Error("Intercom runtime no longer active");
           }
           await spawnBrokerIfNeeded(config.brokerCommand, config.brokerArgs);
-          if (!getLiveContext(undefined, generationAtStart) || client !== nextClient) {
-            throw new Error("Intercom runtime no longer active");
-          }
-          const registration = buildRegistration();
-          await nextClient.connect(registration, currentIntercomSessionId ?? currentSessionId!,
-            link?.registerLink(registration.address!.sessionId) ? { intercomLink: true } : undefined);
+          await fence(async () => {
+            if (!getLiveContext(undefined, generationAtStart) || client !== nextClient) {
+              throw new Error("Intercom runtime no longer active");
+            }
+            const registration = buildRegistration();
+            await nextClient.connect(registration, currentIntercomSessionId ?? currentSessionId!,
+              link?.registerLink(registration.address!.sessionId) ? { intercomLink: true } : undefined);
+          });
         });
         if (!getLiveContext(undefined, generationAtStart) || client !== nextClient) {
           throw new Error("Intercom runtime no longer active");
@@ -2092,9 +1638,6 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
   async function resolveCwdDeliveryTarget(activeClient: IntercomClient, options: {
     to?: string;
     cwd: string;
-    openProjectPaneIfMissing?: boolean;
-    focus?: boolean;
-    signal?: AbortSignal;
   }): Promise<DeliveryTarget> {
     const listed = await activeClient.listSessions();
     const sessions = link ? listed.filter(session => !session.remote) : listed;
@@ -2111,7 +1654,6 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
       const explicit = resolveRosterTarget(options.to, sessions);
       if (explicit?.remote) {
         requiresBridge(activeClient, options.to, explicit);
-        if (options.openProjectPaneIfMissing || options.focus) throw new Error("Remote discovery cannot open or focus a local pane.");
         if (!sameCwd(explicit.cwd, options.cwd)) throw new Error("Remote cwd guard does not match the destination.");
         rememberResolvedSession(explicit);
         return { id: explicit.id, label: qualifiedName(explicit) };
@@ -2131,22 +1673,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
       rememberResolvedSession(existing.session);
       return { id: existing.session.id, label: options.to || existing.session.name || existing.session.id };
     }
-    if (!options.openProjectPaneIfMissing) {
-      throw new Error(`${existing.reason ?? `No intercom session is connected in ${targetCwd}.`} Pass openProjectPaneIfMissing: true to open a Herdr project pane and start Pi there.`);
-    }
-
-    const beforeSessionIds = new Set(sessions.map((session) => session.id));
-    const projectPane = await openProjectPane({ cwd: targetCwd, focus: options.focus, signal: options.signal });
-    const session = await waitForProjectSession(activeClient, {
-      projectRoot: projectPane.projectRoot,
-      currentSessionId,
-      beforeSessionIds,
-      ...(options.to ? { to: options.to } : {}),
-      signal: options.signal,
-    });
-    requiresBridge(activeClient, session.id, session);
-    rememberResolvedSession(session);
-    return { id: session.id, label: session.name || session.id, projectPane };
+    throw new Error(existing.reason ?? `No intercom session is connected in ${targetCwd}.`);
   }
   function deliverLocalSubagentRelayMessage(sender: "subagent-control" | "subagent-result", status: string, messageText: string, messageId: string = randomUUID()): void {
     const liveContext = getLiveContext();
@@ -2310,12 +1837,10 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
   }
   function startSessionRuntime(ctx: ExtensionContext): void {
     const previousClient = client;
-    failPendingOutboxRequests(runtimeGeneration, "session_ended", "Session replaced");
     shuttingDown = false;
     disposed = false;
     runtimeStarted = true;
     runtimeGeneration += 1;
-    outboxRequestIds.clear();
     reconnectAttempt = 0;
     clearDisconnectWarning();
     clearReconnectTimer();
@@ -2386,7 +1911,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
     });
   }
   function relaySubagentIntercomPayload(payload: unknown, options: {
-    sender: "subagent-control" | "subagent-result";
+    sender: "subagent-result";
     status: string;
     errorEntryType: string;
     acknowledge?: boolean;
@@ -2452,7 +1977,6 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
     const registration = payload as Partial<IntercomExtensionRegistration>;
     if (
       typeof registration.namespace !== "string"
-      || typeof registration.ownerEligible !== "boolean"
       || typeof registration.onEvent !== "function"
       || typeof registration.onReady !== "function"
     ) {
@@ -2461,13 +1985,6 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
     registerLocalExtension(registration as IntercomExtensionRegistration);
   });
   pi.events.emit(INTERCOM_EXTENSION_REGISTRY_READY_EVENT, { version: 1 });
-  const unsubscribeSubagentControlIntercom = pi.events.on(SUBAGENT_CONTROL_INTERCOM_EVENT, (payload) => {
-    relaySubagentIntercomPayload(payload, {
-      sender: "subagent-control",
-      status: "needs_attention",
-      errorEntryType: "intercom_control_error",
-    });
-  });
   const unsubscribeSubagentResultIntercom = pi.events.on(SUBAGENT_RESULT_INTERCOM_EVENT, (payload) => {
     relaySubagentIntercomPayload(payload, {
       sender: "subagent-result",
@@ -2476,7 +1993,6 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
       acknowledge: true,
     });
   });
-  const unsubscribeOutboxRequest = pi.events.on(INTERCOM_OUTBOX_REQUEST_EVENT, handleOutboxRequest);
   const unsubscribeResolve = pi.events.on(INTERCOM_RESOLVE_EVENT, payload => {
     const request = payload as IntercomResolveRequest;
     request.handled = true;
@@ -2532,13 +2048,10 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
     // Pi emits shutdown before stopping the old agent, including on quit.
     try { settleDelivery(); } catch { /* Shutdown intent is not old-generation exclusion proof. */ }
     unsubscribeExtensionRegister();
-    unsubscribeSubagentControlIntercom();
     unsubscribeSubagentResultIntercom();
-    unsubscribeOutboxRequest();
     unsubscribeResolve();
     shuttingDown = true;
     disposed = true;
-    failPendingOutboxRequests(runtimeGeneration, "session_ended", "Session shutting down");
     runtimeGeneration += 1;
     deliveryObserver = null;
     restoredDeliveries.clear();
@@ -2955,9 +2468,8 @@ export default function piIntercomExtension(pi: ExtensionAPI, brokerPort: Interc
     }));
   }
 
-  const advertiseV0 = legacy !== undefined && process.env.PI_SUBAGENT_CHILD !== "1";
   const linkRoster = link?.listLinkSessions;
-  const advertiseRemote = link !== undefined || advertiseV0;
+  const advertiseRemote = link !== undefined;
   const listHelp = linkRoster ? "list includes available remote sessions" : "list is local only without a machine";
   pi.registerTool(defineTool({
     name: "intercom",
@@ -2973,12 +2485,6 @@ Answer an ask with reply and its message ID in replyTo. You can omit \`to\`.
 To respond to a plain remote send, use a fresh send without replyTo.
 A remote ask uses the configured timeout, up to ${V0_ASK_MAX_MS / 60_000} minutes.
 If the result is no_reply or unknown, check the recipient before sending again.
-` : advertiseV0 ? `
-For roaming v0, list is local only. Use a bare name, peer/name, or full session ID for a remote target.
-Use peer/name if the name is ambiguous. Remote sends, asks, and replies are text only and are not queued.
-${V0_MAC_REPLY_ONLY_MESSAGE}
-A remote ask uses the configured timeout, up to ${V0_ASK_MAX_MS / 60_000} minutes.
-If the result is no_reply or unknown, check the recipient before sending again.
 ` : ""}
 Target a session by name, full session ID, or the short id shown in parentheses
 by "list" (a leading prefix of the ID is enough). Prefer the short id when two
@@ -2989,7 +2495,6 @@ Usage:
 ${link ? '  intercom({ action: "list", to: "machine" })     → List sessions on a roaming peer\n' : ""}  intercom({ action: "list-cwd" })                → List sessions in the current working directory
   intercom({ action: "list-cwd", cwd: "/path" })  → List sessions in a specific directory
   intercom({ action: "send", to: "name-or-id", message: "..." })  → Send message
-  intercom({ action: "send", cwd: "/path", openProjectPaneIfMissing: true, message: "..." }) → Open a visible Herdr project pane when needed, then send
   intercom({ action: "ask", to: "name-or-id", message: "..." })   → Ask and wait for reply
   intercom({ action: "cancel", messageId: "..." })                 → Request cancellation of a sent message
   intercom({ action: "reply", message: "..." })                      → Reply when the prompt identifies one message unambiguously
@@ -3005,7 +2510,7 @@ ${link ? '  intercom({ action: "list", to: "machine" })     → List sessions on
         description: "Action: 'list', 'list-cwd', 'send', 'ask', 'reply', 'pending', 'status', or 'cancel'",
       }),
       to: Type.Optional(Type.String({
-        description: `${link ? "For 'list', a configured machine name or ID selects that machine. " : ""}Target session: name, full session ID, or the short id shown in parentheses by 'list' (a leading ID prefix resolves). For send/ask with cwd, omit to target the sole live session in that cwd or the newly opened project-pane session. For 'reply', disambiguates the pending ask.${link ? ` For other machines, use machine/session; ${listHelp}.` : advertiseV0 ? " For roaming v0, use a bare name, configured peer/name, or full session ID; list shows local sessions only." : ""}`,
+        description: `${link ? "For 'list', a configured machine name or ID selects that machine. " : ""}Target session: name, full session ID, or the short id shown in parentheses by 'list' (a leading ID prefix resolves). For send/ask with cwd, omit to target the sole live session in that cwd. For 'reply', disambiguates the pending ask.${link ? ` For other machines, use machine/session; ${listHelp}.` : ""}`,
       })),
       message: Type.Optional(Type.String({
         description: "Message to send (for 'send', 'ask', or 'reply' action)",
@@ -3022,20 +2527,8 @@ ${link ? '  intercom({ action: "list", to: "machine" })     → List sessions on
       messageId: Type.Optional(Type.String({
         description: "Message ID for actions that operate on an existing message, such as 'cancel'. Surrounding whitespace is trimmed; blank strings are treated as omitted.",
       })),
-      supersedes: Type.Optional(Type.String({
-        description: "Previous message ID this send/ask explicitly supersedes. Only works for the same sender and receiver. Surrounding whitespace is trimmed; blank strings are treated as omitted.",
-      })),
-      retryOf: Type.Optional(Type.String({
-        description: "Previous message ID this send/ask is a user-authored retry of. Retries always send a new message ID. Surrounding whitespace is trimmed; blank strings are treated as omitted.",
-      })),
       cwd: Type.Optional(Type.String({
         description: "Working directory filter for 'list-cwd'. For send/ask, scopes target lookup to that directory; omit 'to' to target the sole live peer there. Absolute, or relative to the current session's cwd; '.' means the current cwd.",
-      })),
-      openProjectPaneIfMissing: Type.Optional(Type.Boolean({
-        description: "For send/ask with cwd, open a visible Herdr project pane and launch Pi there when no matching live session is connected.",
-      })),
-      focus: Type.Optional(Type.Boolean({
-        description: "For openProjectPaneIfMissing, focus the new Herdr pane. Defaults to true.",
       })),
     }),
 
@@ -3081,11 +2574,9 @@ ${link ? '  intercom({ action: "list", to: "machine" })     → List sessions on
 
       syncPresenceIdentity(ctx.sessionManager.getSessionId());
 
-      const { action, to, message, attachments, cwd, openProjectPaneIfMissing, focus } = params;
+      const { action, to, message, attachments, cwd } = params;
       const replyTo = params.replyTo?.trim() || undefined;
       const messageId = params.messageId?.trim() || undefined;
-      const supersedes = params.supersedes?.trim() || undefined;
-      const retryOf = params.retryOf?.trim() || undefined;
 
       switch (action) {
         case "list": {
@@ -3237,12 +2728,6 @@ ${link ? '  intercom({ action: "list", to: "machine" })     → List sessions on
             };
           }
           try {
-            if (openProjectPaneIfMissing && !cwd) {
-              return {
-                content: [{ type: "text", text: "openProjectPaneIfMissing requires a target cwd." }],
-                details: { error: true },
-              };
-            }
             const confirmSend = !replyTo && config.confirmSend && ctx.hasUI;
             const attachmentText = attachments?.length ? formatAttachments(attachments) : "";
             const generation = runtimeGeneration;
@@ -3271,9 +2756,6 @@ ${link ? '  intercom({ action: "list", to: "machine" })     → List sessions on
                 if (selected) rememberResolvedSession(selected);
               }
               if (plan.kind === "remote") {
-                if (!link && from.v0HomeEpoch === undefined) {
-                  return { content: [{ type: "text", text: V0_REFUSAL_TEXT["not-configured"] }], details: { error: true, code: "not-configured" } };
-                }
                 const unsupported = remoteOptionsRefusal(remoteToolOptions(params));
                 if (unsupported) return unsupported;
                 if (!v0TextFits(message)) return v0TextLimitError();
@@ -3300,31 +2782,19 @@ ${link ? '  intercom({ action: "list", to: "machine" })     → List sessions on
                     ...("target" in plan && { target: plan.target }), ...route } };
               }
             }
-            if (confirmSend && cwd && openProjectPaneIfMissing) {
-              const confirmed = await ctx.ui.confirm(
-                "Send message",
-                `Send to "${to ?? cwd}":\n\n${message}${attachmentText}`,
-              );
-              if (!confirmed) {
-                return {
-                  content: [{ type: "text", text: "Message cancelled by user" }],
-                  details: {},
-                };
-              }
-            }
             // A roster lookup can resolve to a remote session. Only that exact session's ask can be inferred below.
             const rosterId = cwd || v0Target ? null : await resolveSessionTarget(connectedClient, to!);
             const rosterEntry = rosterId === null ? undefined : resolvedAddresses.get(rosterId);
             const remoteDestination = rosterEntry?.remote ? rosterEntry : undefined;
             const target: DeliveryTarget = cwd
-              ? await resolveCwdDeliveryTarget(connectedClient, { to, cwd, openProjectPaneIfMissing: v0Target ? false : openProjectPaneIfMissing, focus, signal: _signal })
+              ? await resolveCwdDeliveryTarget(connectedClient, { to, cwd })
               : v0Target ? { id: v0Target.id, label: to! }
               : { id: rosterId ?? to!, label: to! };
             if (v0Target && target.id !== v0Target.id) {
               return { content: [{ type: "text", text: V0_REFUSAL_TEXT.changed }], details: { error: true, code: "changed" } };
             }
             const sendTo = target.id;
-            const targetDisplay = target.projectPane ? target.label : to ?? target.label;
+            const targetDisplay = to ?? target.label;
             if (sendTo === connectedClient.sessionId) {
               return {
                 content: [{ type: "text", text: "Cannot message the current session" }],
@@ -3347,7 +2817,7 @@ ${link ? '  intercom({ action: "list", to: "machine" })     → List sessions on
               : remoteAsks ? (remoteAsks.length === 1 ? remoteAsks[0]! : null)
               : replyTracker.findUniquePendingAskFrom(sendTo);
             const effectiveReplyTo = replyTo ?? inferredAsk?.message.id;
-            if (confirmSend && !(cwd && openProjectPaneIfMissing)) {
+            if (confirmSend) {
               const confirmed = await ctx.ui.confirm(
                 "Send message",
                 `Send to "${targetDisplay}":\n\n${message}${attachmentText}`,
@@ -3367,8 +2837,6 @@ ${link ? '  intercom({ action: "list", to: "machine" })     → List sessions on
               text: message,
               attachments,
               replyTo: effectiveReplyTo,
-              supersedes,
-              retryOf,
               ...(v0Target ? { exactTarget: v0Target } : {}),
             });
             if (!result.delivered) {
@@ -3380,7 +2848,7 @@ ${link ? '  intercom({ action: "list", to: "machine" })     → List sessions on
             }
             pi.appendEntry("intercom_sent", {
               to: targetDisplay,
-              message: { text: message, attachments, replyTo: effectiveReplyTo, supersedes, retryOf },
+              message: { text: message, attachments, replyTo: effectiveReplyTo },
               messageId: result.id,
               timestamp: Date.now(),
             });
@@ -3391,16 +2859,13 @@ ${link ? '  intercom({ action: "list", to: "machine" })     → List sessions on
             return {
               content: [{
                 type: "text",
-                text: target.projectPane
-                  ? `Opened Herdr project pane ${target.projectPane.paneId} for ${target.projectPane.projectRoot} and sent message to ${targetDisplay}`
-                  : (inferredAsk ? `Reply sent to ${targetDisplay} (inferred from pending ask)` : `Message sent to ${targetDisplay}`) + (v0Target ? "\nPath: local." : ""),
+                text: (inferredAsk ? `Reply sent to ${targetDisplay} (inferred from pending ask)` : `Message sent to ${targetDisplay}`) + (v0Target ? "\nPath: local." : ""),
               }, ...fullLocalTargetId(targetDisplay, recipient)],
               details: {
                 ...deliveryDetails(result),
                 ...(recipient && { target: recipient }),
                 ...(v0Target && { path: "local" }),
                 ...(effectiveReplyTo ? { replyTo: effectiveReplyTo } : {}),
-                ...(target.projectPane ? { openedProjectPane: true, paneId: target.projectPane.paneId, projectRoot: target.projectPane.projectRoot } : {}),
               },
             };
           } catch (error) {
@@ -3440,12 +2905,6 @@ ${link ? '  intercom({ action: "list", to: "machine" })     → List sessions on
           let v0Source: LocalSessionInfo | undefined;
 
           try {
-            if (openProjectPaneIfMissing && !cwd) {
-              return {
-                content: [{ type: "text", text: "openProjectPaneIfMissing requires a target cwd." }],
-                details: { error: true },
-              };
-            }
             if (v0 && to && currentSessionId) {
               const sourceEpoch = v0.homeEpoch(currentSessionId);
               const sessions = await connectedClient.listSessions();
@@ -3469,9 +2928,6 @@ ${link ? '  intercom({ action: "list", to: "machine" })     → List sessions on
                 if (selected) rememberResolvedSession(selected);
               }
               if (plan.kind === "remote") {
-                if (!link && from.v0HomeEpoch === undefined) {
-                  return { content: [{ type: "text", text: V0_REFUSAL_TEXT["not-configured"] }], details: { error: true, code: "not-configured" } };
-                }
                 const unsupported = remoteOptionsRefusal(remoteToolOptions(params));
                 if (unsupported) return unsupported;
                 if (!v0TextFits(message)) return v0TextLimitError();
@@ -3479,7 +2935,7 @@ ${link ? '  intercom({ action: "list", to: "machine" })     → List sessions on
                   return { content: [{ type: "text", text: "Message cancelled by user" }], details: {} };
                 }
                 if (!getLiveContext(ctx, generation) || client !== connectedClient || !connectedClient.isConnected() ||
-                    (link ? !link.registerLink(from.address!.sessionId) : from.v0HomeEpoch === undefined) ||
+                    !link!.registerLink(from.address!.sessionId) ||
                     v0.homeEpoch(from.address!.sessionId) !== from.v0HomeEpoch) {
                   return { content: [{ type: "text", text: V0_REFUSAL_TEXT.changed }], details: { error: true, code: "changed" } };
                 }
@@ -3530,7 +2986,7 @@ ${link ? '  intercom({ action: "list", to: "machine" })     → List sessions on
             }
             let target: DeliveryTarget;
             if (cwd) {
-              target = await resolveCwdDeliveryTarget(connectedClient, { to, cwd, openProjectPaneIfMissing: v0Target ? false : openProjectPaneIfMissing, focus, signal: _signal });
+              target = await resolveCwdDeliveryTarget(connectedClient, { to, cwd });
               if (v0Target && target.id !== v0Target.id) {
                 return { content: [{ type: "text", text: V0_REFUSAL_TEXT.changed }], details: { error: true, code: "changed" } };
               }
@@ -3545,7 +3001,7 @@ ${link ? '  intercom({ action: "list", to: "machine" })     → List sessions on
               target = { id: resolved, label: to! };
             }
             const sendTo = target.id;
-            const targetDisplay = target.projectPane ? target.label : to ?? target.label;
+            const targetDisplay = to ?? target.label;
             if (_signal?.aborted) {
               return {
                 content: [{ type: "text", text: "Cancelled" }],
@@ -3577,8 +3033,6 @@ ${link ? '  intercom({ action: "list", to: "machine" })     → List sessions on
               attachments,
               replyTo,
               expectsReply: true,
-              supersedes,
-              retryOf,
               ...(v0Target ? { exactTarget: v0Target } : {}),
             });
 
@@ -3601,7 +3055,7 @@ ${link ? '  intercom({ action: "list", to: "machine" })     → List sessions on
             }
             pi.appendEntry("intercom_sent", {
               to: targetDisplay,
-              message: { text: message, attachments, replyTo, supersedes, retryOf },
+              message: { text: message, attachments, replyTo },
               messageId: sendResult.id,
               timestamp: Date.now(),
             });
@@ -3621,7 +3075,6 @@ ${link ? '  intercom({ action: "list", to: "machine" })     → List sessions on
               content: [{ type: "text", text: `**Reply from ${targetDisplay}:**\n${replyText}${replyAttachments}` }, ...fullLocalTargetId(targetDisplay, recipient)],
               details: {
                 ...(recipient && { target: recipient }),
-                ...(target.projectPane ? { openedProjectPane: true, paneId: target.projectPane.paneId, projectRoot: target.projectPane.projectRoot } : {}),
               },
             };
           } catch (error) {

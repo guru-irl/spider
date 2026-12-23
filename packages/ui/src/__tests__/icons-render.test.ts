@@ -1,15 +1,12 @@
 import { describe, expect, it } from "vitest";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { cardTitleIcon, icon, type IconRole } from "../icons.js";
-import { Panel, SectionRule, StatusLine } from "../index.js";
 import { formatAgentLine } from "../agents/footer.js";
 import { card, fitResultLines, statusIcon } from "../renderers/types.js";
 import { renderKillResult } from "../renderers/kill.js";
 import { renderIndexResult } from "../renderers/index-fetch.js";
-import { renderInsights } from "../screens/insights-view.js";
 import { renderMessageResult } from "../renderers/message.js";
 import { renderExecCall, renderExecResult } from "../renderers/exec.js";
-import { renderGridCell } from "../agents/grid-cell.js";
 import { applyEvent } from "../agents/store.js";
 import { renderModels } from "../screens/models-view.js";
 import { renderConfig } from "../screens/config-view.js";
@@ -31,11 +28,6 @@ describe("icon styles in rendered rows", () => {
     expect(visibleWidth(glyph)).toBe(2);
   });
 
-  it("italicizes the agent role in the grid", () => {
-    const styled: ThemeAdapter = { ...theme("text"), italic: text => `<i>${text}</i>` };
-    const opts = { agent, width: 100, height: 2, focused: false, pinned: false, now: 0 };
-    expect(renderGridCell(styled, opts).join("\n")).toContain("<i>worker</i>");
-  });
   it.each(["text", "nerd"] as const)("keeps copy and copied icons equally wide in %s style", style => {
     expect(() => icon(style, "copied")).not.toThrow();
     const copied = icon(style, "copied");
@@ -62,8 +54,6 @@ describe("icon styles in rendered rows", () => {
   it("uses the text icon for an adapter without an icon style", () => {
     const custom: ThemeAdapter = { ...theme("text"), glyph: "🕸", iconStyle: undefined };
     expect(formatAgentLine(custom, agent, 100, 0)).toContain("◇ worker scribe");
-    const opts = { agent, width: 100, height: 2, focused: false, pinned: false, now: 0 };
-    expect(renderGridCell(custom, opts)[0]).toContain("◇ scribe");
   });
 
   it("keeps the agent marker and its following spaces aligned", () => {
@@ -89,15 +79,6 @@ describe("icon styles in rendered rows", () => {
     expect(nerd).toContain("\u{F0BCA}  Agents");
     expect(nerd).not.toContain("\u{F167A}");
     expect(visibleWidth(nerd)).toBe(visibleWidth(text));
-  });
-
-  it.each(["text", "nerd"] as const)("keeps section rules and legacy component rows within width in %s style", style => {
-    for (const title of ["Agents", "色"]) {
-      const line = SectionRule(title, style).render(40)[0];
-      expect(visibleWidth(line)).toBe(40);
-    }
-    expect(visibleWidth(Panel({ body: ["色".repeat(12)], iconStyle: style }).render(10)[0])).toBeLessThanOrEqual(10);
-    expect(visibleWidth(StatusLine({ left: "色", right: "値" }).render(10)[0])).toBeLessThanOrEqual(10);
   });
 
   it("uses the web in the exec title and the ASCII prompt on the command row", () => {
@@ -140,50 +121,6 @@ describe("icon styles in rendered rows", () => {
     }
   });
 
-  it("keeps pinned agent rows aligned and replaces task and failure markers", () => {
-    const opts = { agent: { ...agent, status: "failed" as const, task: "read files" }, width: 100, height: 3,
-      focused: false, pinned: true, now: 0 };
-    const text = renderGridCell(theme("text"), opts);
-    const nerd = renderGridCell(theme("nerd"), opts);
-    expect(text[0]).toContain("× scribe †");
-    expect(nerd[0]).toContain("\u{F0156}  scribe \u{F0931} ");
-    expect(text[2]).toContain("→ read files");
-    expect(nerd[2]).toContain("\u{F060D}  read files");
-    expect(visibleWidth(nerd[0])).toBe(visibleWidth(text[0]) + 2);
-    expect(visibleWidth(nerd[2])).toBe(visibleWidth(text[2]) + 1);
-  });
-
-  it("styles generated failed-tool summaries but leaves log text untouched", () => {
-    const event = { runId: "one", sessionId: "s", ts: 1, type: "tool_result" as const,
-      summary: "✗ read — failed", payload: { isError: true } };
-    const snapshot = applyEvent(agent, event);
-    const text = formatAgentLine(theme("text"), snapshot, 100, 0);
-    const nerd = formatAgentLine(theme("nerd"), snapshot, 100, 0);
-    expect(text).not.toContain("read — failed");
-    expect(nerd).not.toContain("read — failed");
-    const current = applyEvent(agent, { ...event, summary: "\u274C read — failed" });
-    expect(renderGridCell(theme("nerd"), { agent: current, width: 100, height: 3, focused: false, pinned: false, now: 0 }).join("\n"))
-      .toContain("\u{F0156}  read — failed");
-    expect(visibleWidth(nerd)).toBe(visibleWidth(text) + 1);
-    const opts = { agent: snapshot, width: 100, height: 3, focused: false, pinned: false, now: 0 };
-    expect(renderGridCell(theme("nerd"), opts).join("\n")).toContain("\u{F0156}  read — failed");
-    const log = applyEvent(agent, { ...event, type: "log", summary: "✗ user text" });
-    expect(renderGridCell(theme("nerd"), { agent: log, width: 100, height: 3, focused: false, pinned: false, now: 0 }).join("\n"))
-      .toContain("✗ user text");
-  });
-
-  it("styles generated success markers while preserving ordinary log text", () => {
-    const event = { runId: "one", sessionId: "s", ts: 1, type: "tool_result" as const,
-      summary: "✓ read — done", payload: { isError: false } };
-    const snapshot = applyEvent(agent, event);
-    expect(formatAgentLine(theme("nerd"), snapshot, 100, 0)).not.toContain("read — done");
-    const opts = { agent: snapshot, width: 100, height: 3, focused: false, pinned: false, now: 0 };
-    expect(renderGridCell(theme("nerd"), opts).join("\n")).toContain("\u{F012C}  read — done");
-    const log = applyEvent(agent, { ...event, type: "log", summary: "✓ user text" });
-    expect(renderGridCell(theme("nerd"), { agent: log, width: 100, height: 3, focused: false, pinned: false, now: 0 }).join("\n"))
-      .toContain("✓ user text");
-  });
-
   it("keeps failed-tool provenance aligned when the activity tail rolls over", () => {
     let snapshot = agent;
     for (let i = 0; i < 21; i++) {
@@ -195,9 +132,6 @@ describe("icon styles in rendered rows", () => {
     expect(snapshot.recentActivityErrors?.slice(0, -1).every(value => value === undefined)).toBe(true);
     expect(snapshot.recentActivityErrors?.at(-1)).toBe(true);
     snapshot = applyEvent(snapshot, { runId: "one", sessionId: "s", ts: 23, type: "log", summary: "✗ user text" });
-    const grid = renderGridCell(theme("nerd"), { agent: snapshot, width: 100, height: 4, focused: false, pinned: false, now: 0 });
-    expect(grid.join("\n")).toContain("✗ user text");
-    expect(grid.join("\n")).toContain("\u{F0156}  read");
     expect(snapshot.recentActivityErrors?.at(-2)).toBe(true);
     expect(snapshot.recentActivityErrors?.at(-1)).toBeUndefined();
   });
@@ -227,17 +161,16 @@ describe("icon styles in rendered rows", () => {
     expect(rows).toEqual(["    first", "    second", "    third"]);
   });
 
-  it("indents details in kill, index, and insights cards", () => {
+  it("indents details in kill and index cards", () => {
     const render = (style: "text" | "nerd") => {
       const th = theme(style);
       return [
         renderKillResult({ requested: "one", killed: [{ runId: "one", name: "scribe", outcome: "failed", via: "none", lastActivity: "reading" }] }, { theme: th, width: 100 }).join("\n"),
         renderIndexResult({ kind: "fetch", source: "docs", targets: ["one"], chunks: 1, embedded: 1 }, { theme: th, width: 100 }).join("\n"),
-        renderInsights({ nodes: Array.from({ length: 10 }, (_, i) => ({ id: String(i), label: `node${i}`, kind: "test" })), edges: [], stats: { nodes: 10, edges: 0, linkedPct: 0 } } as never, th, 100, false, true).join("\n"),
       ];
     };
     const text = render("text"), nerd = render("nerd");
-    for (const [i, detail] of ["was: reading", "1 chunks", "… 2 more"].entries()) {
+    for (const [i, detail] of ["was: reading", "1 chunks"].entries()) {
       const detailIndent = /^ {4}\S/u;
       expect(nerd[i].split("\n").find(row => row.includes(detail))).toMatch(detailIndent);
       expect(text[i].split("\n").find(row => row.includes(detail))).toMatch(detailIndent);

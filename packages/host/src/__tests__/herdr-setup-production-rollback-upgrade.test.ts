@@ -21,7 +21,7 @@ test('production upgrade rollback removes newly installed artifacts and restores
   const settings = join(f.h.directories.agent, 'settings.json'), original = await readFile(settings);
   await setupHerdr(f.request, f.parts);
   const panel = join(f.h.directories.app, 'mods/spider-panel/main.js');
-  const source = join(f.root, 'packages/herdr/assets/mods/spider/main.js');
+  const source = join(f.root, 'packages/herdr/assets/mods/spider-panel/main.js');
   const before = (await readJournal(f.request.journalRoot)).entries.find(e => e.path === panel)!;
   await writeFile(source, (await readFile(source, 'utf8')) + '\n// next version\n');
   await setupHerdr(f.request, f.parts);

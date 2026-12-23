@@ -10,7 +10,7 @@ import { claimFeedWriter } from '../feed/writer.js';
 import { createProcessPresence } from '../sessions/presence.js';
 import { createTerminalRegistry } from '../sessions/registry.js';
 import { processStartTime } from '../../../subagents/src/process-identity.js';
-import { projectSpacePanel } from '../../assets/mods/spider/data.js';
+import { projectSpacePanel } from '../../assets/mods/spider-panel/data.js';
 import { createFeedReader } from '../../assets/shared/feed.js';
 
 const now = Date.now();

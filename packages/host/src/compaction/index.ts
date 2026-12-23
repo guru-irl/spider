@@ -24,7 +24,7 @@ import {
   type SessionBeforeCompactEvent,
 } from "@earendil-works/pi-coding-agent";
 
-import { SUMMARY_SECTION_NAMES, readCompactionConfig } from './config.js';
+import { SUMMARY_SECTION_NAMES, readCompactionConfig, compactionModelLabel } from './config.js';
 import { legacyCompactionPath, legacyCompactionWarning } from './legacy.js';
 import { modelName } from '../model-name.js';
 import { showBusyCompaction } from '../input-band/status.js';
@@ -288,6 +288,7 @@ async function managedSummary(
 
 export interface CompactionStatusState {
   current?: { label: string; percent: number; threshold: number };
+  fallback?: boolean;
 }
 
 export interface CompactionDeps {
@@ -537,8 +538,8 @@ export function registerCompaction(pi: ExtensionAPI, deps: CompactionDeps): (ctx
     });
   }
 
-  function showStatus(ctx: ExtensionContext, model: NonNullable<ExtensionContext['model']>, percent: number, threshold: number) {
-    const label = modelName(ctx.modelRegistry, `${model.provider}/${model.id}`) ?? model.id;
+  function showStatus(ctx: ExtensionContext, model: NonNullable<ExtensionContext['model']>, percent: number, threshold: number, values: Record<string, unknown>) {
+    const label = compactionModelLabel(ctx, values) ?? model.id;
     const current = { label, percent, threshold };
     if (deps.status) deps.status.current = current;
     return current;
@@ -585,7 +586,7 @@ export function registerCompaction(pi: ExtensionAPI, deps: CompactionDeps): (ctx
         return { entries: [...event.entries, { type: 'custom_message' as const, customType: 'spider-context', content, display: false }] };
       }
       if (!isChild && event.toolResults.some(result => result.isError)) return;
-      const trigger = isChild ? undefined : showStatus(ctx, model, usage.percent, thresholds.compact);
+      const trigger = isChild ? undefined : showStatus(ctx, model, usage.percent, thresholds.compact, values);
       attempt = trigger ?? {};
       compacting = attempt;
       const settingsManager = SettingsManager.create(ctx.cwd, undefined, { projectTrusted: ctx.isProjectTrusted() });
@@ -689,11 +690,11 @@ export function registerCompaction(pi: ExtensionAPI, deps: CompactionDeps): (ctx
     // Pi also labels the compaction started by our agent_end hook as manual.
     const inline = event.reason === "manual" && !parentAttempt;
     const values = readValues(ctx, inline);
-    if (!values) return;
+    if (!values) { if (deps.status) deps.status.fallback = true; return; }
     const config = readCompactionConfig(values);
     const SUMMARY_MODEL = config.summaryModel;
-    if (SUMMARY_MODEL === null) return;
-    if (inactive(ctx, values, inline)) return;
+    if (SUMMARY_MODEL === null) { if (deps.status) deps.status.fallback = true; return; }
+    if (inactive(ctx, values, inline)) { if (deps.status) deps.status.fallback = true; return; }
     // Throwing here does not cancel compaction: pi's extension runner catches
     // handler errors. Return the documented cancellation result on abort instead.
     if (event.signal.aborted) return { cancel: true };
@@ -712,6 +713,7 @@ export function registerCompaction(pi: ExtensionAPI, deps: CompactionDeps): (ctx
       // If the configured summary fails after an earlier hook compaction, pi 0.87's default fallback
       // recomputes file lists from its own preparation and drops our earlier capped
       // lists because it ignores hook file details. Accepted: preserving them needs a pi change.
+      if (deps.status) deps.status.fallback = true;
       const reason = error instanceof Error ? error.message : String(error);
       const label = modelName(ctx.modelRegistry, SUMMARY_MODEL) ?? SUMMARY_MODEL;
       const message = `spider-compaction: ${label} summary failed (${reason}); using default compaction`;
@@ -736,9 +738,10 @@ export function registerCompaction(pi: ExtensionAPI, deps: CompactionDeps): (ctx
     // percent is null right after a compaction (tokens unknown) -> skip.
     if (!usage || usage.percent === null) return;
     if (!parentReady(`${model.provider}/${model.id}`, threshold, usage.percent, usage.tokens)) return;
-    if (inactive(ctx)) return;
+    const values = readValues(ctx);
+    if (!values || inactive(ctx, values)) return;
 
-    const current = showStatus(ctx, model, usage.percent, threshold);
+    const current = showStatus(ctx, model, usage.percent, threshold, values);
     compacting = parentAttempt = current;
     const release = deps.beginManaged?.();
     const finish = () => {

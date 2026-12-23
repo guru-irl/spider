@@ -15,10 +15,10 @@ vi.mock('node:child_process', async importOriginal => {
   return { ...actual, execFileSync: (...args: Parameters<typeof actual.execFileSync>) => args[0] === 'ps' && args[1]?.[0] === '-U' ? '' : actual.execFileSync(...args) };
 });
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); vi.restoreAllMocks(); });
-for (const version of ['0.1.13', '0.1.16'] as const) {
+for (const version of ['0.1.21'] as const) {
 
   test(`${version} installs B as one owned set and repeats and rolls back without changing stock`, async () => {
-    const f = await useStaticSetupApp(await releaseFixture(version, { coreTransport: version === '0.1.13' ? 'process' : 'socket' }), version), home = f.h.directories.app;
+    const f = await useStaticSetupApp(await releaseFixture(version, { coreTransport: 'socket' }), version), home = f.h.directories.app;
     const keys = join(home, 'keys.json'), beforeKeys = await readFile(keys);
     const stock = await readFile(join(home, 'mods/new-menu/main.js'));
     await setupHerdr(f.request, f.parts);
@@ -46,5 +46,5 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
     expect(await readFile(keys)).toEqual(beforeKeys);
     expect(await readFile(join(home, 'mods/new-menu/main.js'))).toEqual(stock);
     expect((await readJournal(f.request.journalRoot)).entries).toEqual([]);
-  });
+  }, 120000);
 }

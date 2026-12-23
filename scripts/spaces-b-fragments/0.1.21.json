@@ -1,0 +1,303 @@
+{
+  "pane": [
+    {
+      "id": "b-pane-machine-import",
+      "file": "main.js",
+      "anchor": "import { middlePath } from \"./shared/feed.js\";",
+      "replacement": "import { cleanDisplayName, middlePath } from \"./shared/feed.js\";\nimport { panePresentation, paneTargetFacts, resolvePaneHeaderFacts, renderMachinePill, initPaneHeaderProjection, closePaneHeaderProjection } from \"./machine.js\";"
+    },
+    {
+      "id": "b-pane-machine-init",
+      "file": "main.js",
+      "anchor": "    this.hovered = false;",
+      "replacement": "    this.hovered = false;\n    initPaneHeaderProjection(this, cx, herdrApi);"
+    },
+    {
+      "id": "b-pane-machine-close",
+      "file": "main.js",
+      "anchor": "  me() {",
+      "replacement": "  close() { closePaneHeaderProjection(this); }\n\n  me() {"
+    },
+    {
+      "id": "b-pane-target-projection",
+      "file": "main.js",
+      "anchor": "    const name = p.name || ((p.program?.agent || p.program?.shell) && p.program.name) || p.title || p.program?.name || \"shell\";\n/* spider-look:spider-header-facts */    const spiderLabels = props()?.labelContract?.labels ?? {};\n    const spiderTerminals = terminals();\n    const own = spiderTerminals.find((x) => x.address === p.terminal)?.labels ?? {};\n    const spiderOwnerAlias = null;",
+      "replacement": "    const spiderTerminals = terminals();\n    const proxyLabels = spiderTerminals.find((x) => x.address === p.terminal)?.labels ?? {};\n    const headerFacts = { address: p.terminal ?? null, programIsAgent: Boolean(p.program?.agent || p.app), nativeTitle: p.title ?? \"\", nativeStatus: p.status ?? null, nativeCwd: p.cwd ?? null, labels: proxyLabels };\n    const snapshot = this.machineSnapshot ?? { presentations: [], targetFacts: {} };\n    const binding = panePresentation(headerFacts, snapshot.presentations);\n    const targetFacts = paneTargetFacts(headerFacts, snapshot.presentations, snapshot.targetFacts);\n    const projected = resolvePaneHeaderFacts(headerFacts, snapshot.presentations, snapshot.targetFacts, props()?.localMachineName);\n    const isProxy = proxyLabels[\"spider.kind\"] === \"pane-proxy\" || proxyLabels[\"spider.kind\"] === \"roam-proxy\" || Boolean(proxyLabels[\"spider.target-core\"] || proxyLabels[\"spider.target-terminal\"]) || snapshot.presentations.some(row => row.mode === \"proxy\" && row.proxy === p.terminal && p.terminal);\n    const name = isProxy ? projected.name : cleanDisplayName(p.name || ((p.program?.agent || p.program?.shell) && p.program.name) || p.title || p.program?.name || \"shell\");\n/* spider-look:spider-header-facts */    const spiderLabels = props()?.labelContract?.labels ?? {};\n    const own = isProxy ? { ...targetFacts?.identityLabels, ...targetFacts?.terminal?.labels } : proxyLabels;\n    const spiderOwnerAlias = isProxy ? binding?.target.alias : null;"
+    },
+    {
+      "id": "b-pane-session-name",
+      "file": "main.js",
+      "anchor": "    const sessionName = spiderRow ? null : piSessionName(p.title);\n    const pillName = sessionName ?? (spiderKind === \"subagent-viewer\" ? spiderName : null);\n    const paneIsPi = !spiderRow && (p.app?.toLowerCase() === \"pi\" || (p.program?.key ?? p.program?.name)?.toLowerCase() === \"pi\" || Boolean(sessionName));",
+      "replacement": "    const sessionName = spiderRow ? null : isProxy ? (binding?.role === \"agent\" ? projected.name : null) : piSessionName(cleanDisplayName(p.title ?? \"\"));\n    const pillName = sessionName ?? (spiderKind === \"subagent-viewer\" ? spiderName : null);\n    const paneIsPi = !spiderRow && (isProxy ? targetFacts?.app?.toLowerCase() === \"pi\" || Boolean(piSessionName(targetFacts?.title))\n      : p.app?.toLowerCase() === \"pi\" || (p.program?.key ?? p.program?.name)?.toLowerCase() === \"pi\" || Boolean(piSessionName(p.title)));"
+    },
+    {
+      "id": "b-pane-target-icon",
+      "file": "main.js",
+      "anchor": "    const pic = icon(p.program, 14, t.dim, spiderKind);",
+      "replacement": "    const pic = icon(isProxy && targetFacts?.app === \"pi\" ? { key: \"pi\" } : p.program, 14, t.dim, spiderKind);"
+    },
+    {
+      "id": "b-pane-target-status",
+      "file": "main.js",
+      "anchor": "    const st = core && (typeof core.status === \"string\" ? core.status : core.status?.state) === \"error\" ? \"error\" : p.status;",
+      "replacement": "    const st = isProxy ? projected.status : core && (typeof core.status === \"string\" ? core.status : core.status?.state) === \"error\" ? \"error\" : p.status;"
+    },
+    {
+      "id": "b-pane-machine-pill",
+      "file": "main.js",
+      "anchor": "/* spider-look:style-2 */.when(Boolean(spiderParent)",
+      "replacement": ".when(Boolean(projected.machine), el => el.child(renderMachinePill(projected.machine, t, mono, { pane: p.pane, header: headerFacts, binding, host: herdrApi, displayOnly: isProxy })))\n      /* spider-look:style-2 */.when(Boolean(spiderParent)"
+    },
+    {
+      "id": "b-pane-name-shrink",
+      "file": "main.js",
+      "anchor": "div().flex_none().min_w(0).max_w(220)",
+      "replacement": "div().flex_shrink_1().min_w(0).max_w(220)"
+    },
+    {
+      "id": "b-pane-parent-shrink",
+      "file": "main.js",
+      "anchor": "div().flex_none().min_w(0).max_w(180)",
+      "replacement": "div().flex_shrink_1().min_w(0).max_w(180)"
+    },
+    {
+      "id": "b-pane-title-shrink",
+      "file": "main.js",
+      "anchor": "div().flex_none().truncate().max_w(260)",
+      "replacement": "div().flex_shrink_1().min_w(0).truncate().max_w(260)"
+    },
+    {
+      "id": "b-pane-path-tooltip",
+      "file": "main.js",
+      "anchor": ".tooltip(folder(p.cwd))",
+      "replacement": ".tooltip(folder(isProxy ? projected.cwd : p.cwd))"
+    },
+    {
+      "id": "b-pane-path-display",
+      "file": "main.js",
+      "anchor": ".child(middlePath(folder(p.cwd),",
+      "replacement": ".child(middlePath(folder(isProxy ? projected.cwd : p.cwd),"
+    },
+    {
+      "id": "b-pane-action-import",
+      "file": "main.js",
+      "anchor": "import { identityPill } from \"./shared/look.js\";",
+      "replacement": "import { identityPill } from \"./shared/look.js\";\nimport { capturePaneAction, handlePaneCommand, paneActionPorts } from \"./actions.js\";"
+    },
+    {
+      "id": "b-pane-action-loop",
+      "file": "main.js",
+      "anchor": "/* spider-look:a-pane-park */if (command === \"close\" && p?.focused) { this.closePane({ pane: p.pane }); cx.notify(); }\n          if (command === \"park\" && p?.focused && props()?.labelContract) parkFocusedTerminal(herdrApi.focused(), herdrApi.terminals(), props().labelContract, run, title => herdrApi.notify({ title, level: \"warning\" }));",
+      "replacement": "/* spider-look:a-pane-park */if (command.startsWith(\"confirm-\")) { void this.executePaneAction(command); cx.notify(); }\n          else if ((command === \"close\" || command === \"park\") && p?.focused) { void this.executePaneAction(command); cx.notify(); }"
+    },
+    {
+      "id": "b-pane-captured-action",
+      "file": "main.js",
+      "anchor": "  closePane(args) {",
+      "replacement": "  executePaneAction(command) {\n    const p = this.me();\n    const context = p ? capturePaneAction(herdrApi, p.pane, this.machineSnapshot ?? null) : null;\n    const actionPorts = paneActionPorts(herdrApi, captured => this.closePane({ pane: captured.pane.pane }), captured => {\n      const contract = props()?.labelContract;\n      if (contract) parkFocusedTerminal({ pane: captured.pane.pane, terminal: captured.header.address }, herdrApi.terminals(), contract, run, title => herdrApi.notify({ title, level: \"warning\" }));\n    });\n    return handlePaneCommand(command, context, actionPorts);\n  }\n\n  closePane(args) {"
+    },
+    {
+      "id": "b-pane-close-button",
+      "file": "main.js",
+      "anchor": "/* spider-look:confirm-session-close */        if (command === \"pane.close\") this.closePane(args);",
+      "replacement": "/* spider-look:confirm-session-close */        if (command === \"pane.close\") { void this.executePaneAction(\"close\"); }"
+    }
+  ],
+  "tabs": [
+    {
+      "id": "b-tabs-plus-entry",
+      "file": "main.js",
+      "anchor": "this.tabAuto ? this.tabAuto.newMenu(cx) : openOverlay({ mod: \"new-menu\", kind: \"popup\", width: 250, height: 512 })",
+      "replacement": "this.tabAuto && spaces().some(s => s.active && s.machine === null) ? this.tabAuto.newMenu(cx) : openOverlay({ mod: \"spider-new-menu\", kind: \"popup\", width: 250, height: 512 })"
+    },
+    {
+      "id": "b-navigation-drop-import",
+      "file": "main.js",
+      "anchor": "import { View, div, svg, image } from \"gpui-kit\";",
+      "replacement": "import { View, div, svg, image } from \"gpui-kit\";\nimport { dropPresentation } from \"./presentation-move.js\";\nimport { requestPaneService } from \"./shared/feed.js\";\nimport * as presentationHost from \"herdr\";"
+    },
+    {
+      "id": "b-navigation-drop",
+      "file": "main.js",
+      "anchor": ".on_mouse_up(\"left\", () => {\n          const from = this.pressed;",
+      "replacement": ".on_mouse_up(\"left\", (_event, cx) => {\n          if (presentationHost.shared(\"spider.presentation-drag\") && this.pressed === null) {\n            this.pressed = null; cx.stop_propagation();\n            cx.spawn(async cx => {\n              try { await dropPresentation({ space: space.id, tab: c.id }, { shared: presentationHost.shared, setShared: presentationHost.setShared,\n                pane: body => requestPaneService(props() ?? {}, presentationHost.exec, body) }); }\n              catch (error) { presentationHost.notify({ title: String(error?.message ?? \"Move failed\"), level: \"warning\" }); }\n              cx.notify();\n            }); return;\n          }\n          if (presentationHost.shared(\"spider.presentation-drag\")) presentationHost.setShared(\"spider.presentation-drag\", null);\n          const from = this.pressed;"
+    }
+  ],
+  "menu": [
+    {
+      "id": "b-menu-action-import",
+      "file": "main.js",
+      "anchor": "import { v_flex, h_flex } from \"gpui-base\";",
+      "replacement": "import { v_flex, h_flex } from \"gpui-base\";\nimport * as machineHerdr from \"herdr\";\nimport { routeMenuPaneCommand } from \"./actions.js\";"
+    },
+    {
+      "id": "b-menu-proxy-park-row",
+      "file": "main.js",
+      "anchor": "        ...(parent ? [[`Send back to ${parent.name || parent.address}`, \"terminal.park\", { terminal: term.address }]] : []),",
+      "replacement": "        ...(term?.labels?.[\"spider.kind\"] === \"pane-proxy\" ? [[\"Send back\", \"terminal.park\", { terminal: term.address }]] : parent ? [[`Send back to ${parent.name || parent.address}`, \"terminal.park\", { terminal: term.address }]] : []),"
+    },
+    {
+      "id": "b-menu-captured-action",
+      "file": "main.js",
+      "anchor": "/* spider-look:a-menu-remote-park */else if (it[1] === \"terminal.park\" && (it[2]?.terminal?.includes(\"/\") || terminals().find(t => t.address === it[2]?.terminal)?.labels?.[\"spider.kind\"] === \"roam-proxy\")) notify({ title: \"Send back works only for this computer's panes for now\", level: \"warning\" });",
+      "replacement": "/* spider-look:a-menu-remote-park */else if ((it[1] === \"pane.close\" || it[1] === \"terminal.park\") && clickedTab === \"pane\") void routeMenuPaneCommand(it[1] === \"pane.close\" ? \"close\" : \"park\", clickedTarget, machineHerdr);"
+    },
+    {
+      "id": "b-menu-context-capture",
+      "file": "main.js",
+      "anchor": "    closeOverlay(props()?.overlay);",
+      "replacement": "    const clickedTab = props()?.tab, clickedTarget = { ...(props()?.target ?? {}) };\n    closeOverlay(props()?.overlay);"
+    }
+  ],
+  "new-menu": [
+    {
+      "id": "b-new-menu-entry-imports",
+      "file": "main.js",
+      "anchor": "import { theme, spaces, panes, knownAgents, run, openOverlay, closeOverlay, props, window, keys, shared, setShared } from \"herdr\";",
+      "replacement": "import { theme, spaces, panes, knownAgents, run, openOverlay, closeOverlay, props, window, keys, shared, setShared } from \"herdr\";\nimport * as machineHerdr from \"herdr\";\nimport { peekMenuTicket, chooseMenuProgram } from \"./machines/actions.js\";"
+    },
+    {
+      "id": "b-new-menu-destination",
+      "file": "main.js",
+      "anchor": "    const machine = spaces().find(s => s.active)?.machine;",
+      "replacement": "    const ticket = props()?.machineTicket;\n    const selection = ticket ? peekMenuTicket(ticket, machineHerdr) : null;\n    const machine = selection?.alias ?? null;"
+    },
+    {
+      "id": "b-new-menu-invalid-ticket",
+      "file": "main.js",
+      "anchor": "    this.handle.focus();\n    cx.spawn(async cx => {",
+      "replacement": "    this.handle.focus();\n    if (ticket && !selection) { this.agents = []; this.failed = true; return; }\n    cx.spawn(async cx => {"
+    },
+    {
+      "id": "b-new-menu-local-space",
+      "file": "main.js",
+      "anchor": "    const space = spaces().find(s => s.active);\n    const startAgent = agent => run(\"tab.new\", { space: space?.id, argv: agent.run });",
+      "replacement": "    const list = spaces(), ticket = props()?.machineTicket;\n    const space = list.find(s => s.active);\n    const local = space?.machine === null ? space : list.find(s => s.machine === null);\n    const canCreate = Boolean(ticket || local);\n    const createTab = (program, args) => {\n      if (ticket) void chooseMenuProgram(ticket, program, space?.id, machineHerdr);\n      else if (local) run(\"tab.new\", { space: local.id, ...args });\n    };"
+    },
+    {
+      "id": "b-new-menu-keyboard-entry",
+      "file": "main.js",
+      "anchor": "        if (!agent) return;\n        closeOverlay(props().overlay);\n        startAgent(agent);",
+      "replacement": "        if (!agent || !canCreate) return;\n        closeOverlay(props().overlay);\n        createTab({ kind: \"agent\", key: agent.key }, { argv: agent.run });"
+    },
+    {
+      "id": "b-new-menu-terminal-entry",
+      "file": "main.js",
+      "anchor": "() => run(\"tab.new\", { space: space?.id }), shortcut(\"tab.new\")",
+      "replacement": "() => createTab({ kind: \"shell\" }), shortcut(\"tab.new\"), canCreate"
+    },
+    {
+      "id": "b-new-menu-agent-entry",
+      "file": "main.js",
+      "anchor": "() => startAgent(a), a.installed ? (i < 9 ? String(i + 1) : \"\") : \"not installed\", a.installed",
+      "replacement": "() => createTab({ kind: \"agent\", key: a.key }, { argv: a.run }), a.installed ? (i < 9 ? String(i + 1) : \"\") : \"not installed\", a.installed && canCreate"
+    },
+    {
+      "id": "b-new-menu-row-square",
+      "file": "main.js",
+      "anchor": ".rounded(7)",
+      "replacement": ".rounded(0)"
+    }
+  ],
+  "agentOverrides": {
+    "b-navigation-list": "const paneNavigation = paneIndex ? this.spiderProjectNavigation(snapshot, paneIndex, input.focus, now) : null;\n    if (paneNavigation) {\n      // Publish only the home hints that survived presentation and inventory matching, including a leftover whose row yielded to its session's own pane.\n      const homes = paneNavigation.list.flatMap(a => [...(a.navigation?.groupMachine ? [[a.address, a.navigation.groupMachine]] : []),\n        ...(a.navigation?.leftoverHomes ?? []).map(home => [home.address, home.machine])]);\n      paneNavigation.leftoverHomes = homes.length ? Object.fromEntries(homes.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) : null;\n      snapshot.paneNavigation = paneNavigation;\n    }\n    /* spider-look:b-native-list-fallback */const list = paneNavigation?.list ?? filterTopLevelAgents(snapshot.agents, snapshot.terminals, p.labelContract);",
+    "b-navigation-focus-authority": "const remoteMachine = a.navigation ? a.navigation.machine : a.address.includes(\"/\") ? a.address.split(\"/\")[0] : null;\n      /* spider-look:b-native-focus-fallback */const canFocus = () => a.navigation ? Boolean(a.navigation.action) : !this.spiderPaneIndex && Boolean(a.pane) && (!remoteMachine || !this.spiderConnections?.observed || (machineConnection(remoteMachine, this.spiderConnections?.snapshot ?? null) === \"connected\" && (this.spiderRenderSnapshot?.machines ?? machines()).find(item => item.name === remoteMachine)?.layout !== \"unavailable\"));\n      const focusAvailable = canFocus();\n      const machine = byMachine ? null : remoteMachine;",
+    "b-navigation-a-agents-row-focus": "/* spider-look:b-native-row-focus */\n        .when(focusAvailable, el => el.on_click(() => this.clickSidebarAgent(a, canFocus, all)))\n        .when(!focusAvailable, el => el.tooltip(a.navigation?.disabledReason || (a.pane ? \"Machine unavailable\" : \"No pane available\")))",
+    "b-navigation-a-agents-rail-focus": "/* spider-look:b-native-rail-focus */\n          .when(focusAvailable, el => el.on_click(() => this.clickSidebarAgent(a, canFocus, all)))\n          .when(!focusAvailable, el => el.tooltip(a.navigation?.disabledReason || (a.pane ? \"Machine unavailable\" : \"No pane available\")))",
+    "b-navigation-peek": "  sidebarPaneUnavailable() {\n    herdr.notify({ title: \"Agent pane unavailable\", level: \"info\" });\n  }\n\n  sidebarSessionPane(a, session, current) {\n    const machine = address => address.includes(\"/\") ? address.split(\"/\")[0] : null;\n    const placements = new Map(panes().map(pane => [pane.pane, pane.terminal]));\n    const shown = new Map(agents().map(agent => [agent.address, agent]));\n    const placed = new Map([...shown.values()]\n      .filter(agent => agent.pane && !placements.has(agent.pane)).map(agent => [agent.address, agent]));\n    for (const [pane, address] of placements) {\n      if (address) placed.set(address, { ...shown.get(address), address, pane });\n    }\n    const eligible = filterTopLevelAgents([...placed.values()], current, spiderProps().labelContract);\n    const records = new Map(current.map(t => [t.address, t]));\n    const matches = eligible.filter(agent => {\n      const t = records.get(agent.address);\n      return machine(agent.address) === machine(a.address) && t?.state === \"live\" && t.labels?.[\"spider.session\"] === session;\n    });\n    const exact = matches.find(agent => agent.address === a.address);\n    if (exact) return exact.pane;\n    if (matches.length) return matches.length === 1 ? matches[0].pane : null;\n    // The old pane can stay visible while the machine's listing is unavailable.\n    const held = placements.get(a.pane);\n    const term = records.get(held);\n    if (held && eligible.some(agent => agent.address === held) && machine(held) === machine(a.address)\n      && (term ? term.labels?.[\"spider.session\"] === session : held === a.address)) return a.pane;\n    return null;\n  }\n\n  clickSidebarAgent(a, canFocus, listed) {\n    const session = listed.find(t => t.address === a.address)?.labels?.[\"spider.session\"];\n    const current = terminals();\n    if (session) {\n      if (this.spiderPaneIndex?.sources.get(session)?.unavailableReason) { this.sidebarPaneUnavailable(); return; }\n      const pane = this.sidebarSessionPane(a, session, current);\n      if (pane) { run(\"pane.focus\", { pane }); return; }\n      if (!a.navigation || !current.some(t => t.address === a.address && t.state === \"live\" && t.labels?.[\"spider.session\"] === session)) {\n        this.sidebarPaneUnavailable();\n        return;\n      }\n    }\n    if (!canFocus()) { this.sidebarPaneUnavailable(); return; }\n    if (a.navigation) { void this.peek(a.address, true); return; }\n    const pane = current.some(t => t.address === a.address && t.state === \"live\")\n      ? agents().find(agent => agent.address === a.address)?.pane : null;\n    if (pane) run(\"pane.focus\", { pane });\n    else this.sidebarPaneUnavailable();\n  }\n\n  async peek(addr, sidebar = null) {\n    const current = terminals();\n    const context = this.spiderCurrentNavigation(current);\n    if (context) {\n      const target = context.owners.get(addr);\n      if (target?.action?.kind === \"focus\") { run(\"pane.focus\", { pane: target.action.pane }); return; }\n      if (target?.action?.kind !== \"pane\") {\n        if (sidebar) this.sidebarPaneUnavailable();\n        return;\n      }\n      try { await requestPaneService(spiderProps(), exec, target.action.request); this.spiderReloadAt = null; await this.reloadSpiderFeeds(); }\n      catch (error) { this.spiderFeedError = String(error?.message ?? \"Pane unavailable\"); }\n      return;\n    }\n    if (sidebar) { this.sidebarPaneUnavailable(); return; }\n    /* spider-look:b-native-viewer-peek */if (this.spiderModel?.snapshot?.paneNavigation) return;",
+    "b-navigation-tick": "this.spiderMoveDisplays = createMoveDisplays({ shared, setShared, openOverlay, closeOverlay, sessionStorage: globalThis.window.sessionStorage,\n        getLeftoverHomes: () => this.spiderModel ? this.spiderModel.snapshot.paneNavigation?.leftoverHomes ?? null : undefined,\n        getBounds: () => movePopupBounds(globalThis.window.viewport_size(), layout(), herdr.settings().zoom), platform: () => window()?.platform });\n      this.spiderMoveDisplays.tick();\n      watchFeeds(cx);\n      this.spiderMoveFeedTimer = cx.timer.every(MOVE_REFRESH_MS, cx => {\n        if (this.spiderClosed) return;\n        this.spiderMoveDisplays.tick();\n        void this.spiderRefreshPaneService();\n        const reloadStalled = this.spiderLoading && Date.now() - (this.spiderLoadingAt ?? -Infinity) > FEED_DISCONNECT_MS;\n        if (window()?.visible === false || (this.spiderLoading ? !reloadStalled : !moveFeedDue(this))) return;",
+    "b-pane-service-close": "this.spiderClosed = true; this.spiderMoveFeedTimer?.cancel?.(); this.spiderMoveDisplays?.close(); this.spiderPaneService?.close(); this.spiderSubagentOpens?.close(); this.spiderRefreshTimer?.cancel?.();"
+  },
+  "agents": [
+    {
+      "id": "b-move-imports",
+      "file": "main.js",
+      "anchor": "import { FEED_REFRESH_MS, createFeedReader, panelIpcArgv, parseSessionIpcReply } from \"./shared/feed.js\";",
+      "replacement": "import { FEED_REFRESH_MS, createFeedReader, panelIpcArgv, parseSessionIpcReply } from \"./shared/feed.js\";\nimport { createMoveDisplays, movePopupBounds, selectMoveRows } from \"./shared/move-progress.js\";\nimport { renderMoveRow, renderMoveStatus, withMoveDetail } from \"./move-rows.js\";\nconst MOVE_REFRESH_MS = 1000;\nconst moveFeedDue = view => Date.now() - (view.spiderReloadAt ?? -Infinity) >= (view.spiderMoveDisplays?.hasLive() ? MOVE_REFRESH_MS : FEED_REFRESH_MS);"
+    },
+    {
+      "id": "b-move-feed-interval",
+      "file": "main.js",
+      "anchor": "Date.now() - (this.spiderReloadAt ?? -Infinity) < FEED_REFRESH_MS",
+      "replacement": "!moveFeedDue(this)"
+    },
+    {
+      "id": "b-move-feed-observe",
+      "file": "main.js",
+      "anchor": "this.spiderFeeds = loaded.feeds;",
+      "replacement": "this.spiderFeeds = loaded.feeds;\n      this.spiderMoveDisplays?.observe(loaded.moves, loaded.feeds);"
+    },
+    {
+      "id": "b-move-sidebar-compact",
+      "file": "main.js",
+      "anchor": "if (collapsed) return v_flex().h(0);",
+      "replacement": "const sidebarWidth = this.spiderMoveDisplays?.value() ? find(layout(), \"sidebar\")?.size?.px ?? Infinity : Infinity;\n    if (collapsed) {\n      const moves = this.spiderMoveDisplays?.value();\n      return moves ? v_flex().min_w(0).children(Object.values(moves).map(move => renderMoveRow(move, t, true, sidebarWidth))) : v_flex().h(0);\n    }"
+    },
+    {
+      "id": "b-move-sidebar-join",
+      "file": "main.js",
+      "anchor": "list = list.filter((a) => a.pinned || !nested.has(a.address));",
+      "replacement": "list = list.filter((a) => a.pinned || !nested.has(a.address));\n    const moveViews = this.spiderMoveDisplays?.value();\n    const parkedSessions = this.parkedSessions();\n    const moveRows = moveViews ? selectMoveRows(list, parkedSessions, all, moveViews) : null;\n    if (moveRows) list = moveRows.list;\n    const parkedMove = target => moveViews && typeof target.sessionId === \"string\" && Object.hasOwn(moveViews, target.sessionId) ? moveViews[target.sessionId] : null;"
+    },
+    {
+      "id": "b-move-sidebar-info",
+      "file": "main.js",
+      "anchor": "const machine = byMachine ? null : remoteMachine;",
+      "replacement": "const move = moveRows?.byAddress.get(a.address);\n      const machine = byMachine || move ? null : remoteMachine;"
+    },
+    {
+      "id": "b-move-sidebar-row-detail",
+      "file": "main.js",
+      "anchor": "return h_flex()\n        .id(`ag-${a.address}`)\n        .relative().pl(groupLine ? 66 : 40)",
+      "replacement": "const rowView = h_flex()\n        .id(`ag-${a.address}`)\n        .relative().pl(groupLine ? 66 : 40)"
+    },
+    {
+      "id": "b-move-sidebar-status",
+      "file": "main.js",
+      "anchor": ".when(Boolean(when), el => el.child(div().flex_none().text_size(11).text_color(t.dim).child(duration(now - when))))\n        .child(this.status(t, a, byPriority && !isPinned));",
+      "replacement": ".when(!move && Boolean(when), el => el.child(div().flex_none().text_size(11).text_color(t.dim).child(duration(now - when))))\n        .child(move ? renderMoveStatus(move, t) : this.status(t, a, byPriority && !isPinned));\n        return move ? withMoveDetail(rowView, move, t, sidebarWidth, groupLine ? 66 : 40) : rowView;"
+    },
+    {
+      "id": "b-move-sidebar-parked",
+      "file": "main.js",
+      "anchor": "const parked = this.parkedSessions();",
+      "replacement": "const parked = moveRows?.parked ?? parkedSessions;"
+    },
+    {
+      "id": "b-move-sidebar-parked-info",
+      "file": "main.js",
+      "anchor": "const parkedRow = (target, groupLine = null, hasChildren = false) => {",
+      "replacement": "const parkedRow = (target, groupLine = null, hasChildren = false) => {\n      const move = parkedMove(target);"
+    },
+    {
+      "id": "b-move-sidebar-parked-detail",
+      "file": "main.js",
+      "anchor": "return h_flex().id(\"parked-session:\" + id).relative()",
+      "replacement": "const rowView = h_flex().id(\"parked-session:\" + id).relative()"
+    },
+    {
+      "id": "b-move-sidebar-parked-labels",
+      "file": "main.js",
+      "anchor": ".child(div().id(\"parked-label:\" + id).px(6).h(18).flex_none().rounded(999).bg(t.hover).text_size(10).text_color(t.dim).flex().items_center().child(\"Parked\"))\n        .child(div().id(\"parked-machine:\" + id).px(6).h(18).max_w(80).flex_none().text_size(10).rounded(999).bg(t.hover).text_size(10).text_color(t.dim).flex().items_center().truncate().child(target.machine ?? spiderProps().localMachineName ?? \"(unknown machine)\"))\n        .child(this.status(t, { status: target.status, address: target.terminal }, false));",
+      "replacement": ".when(!move, el => el.child(div().id(\"parked-label:\" + id).px(6).h(18).flex_none().rounded(999).bg(t.hover).text_size(10).text_color(t.dim).flex().items_center().child(\"Parked\"))\n          .child(div().id(\"parked-machine:\" + id).px(6).h(18).max_w(80).flex_none().text_size(10).rounded(999).bg(t.hover).text_size(10).text_color(t.dim).flex().items_center().truncate().child(target.machine ?? spiderProps().localMachineName ?? \"(unknown machine)\")))\n        .child(move ? renderMoveStatus(move, t) : this.status(t, { status: target.status, address: target.terminal }, false));\n        return move ? withMoveDetail(rowView, move, t, sidebarWidth, groupLine ? 66 : 40) : rowView;"
+    },
+    {
+      "id": "b-move-sidebar-folded",
+      "file": "main.js",
+      "anchor": "...(foldedGroups.has(g.id) ? [] : [",
+      "replacement": "...(foldedGroups.has(g.id) ? [\n        ...g.members.filter(a => moveRows?.byAddress.has(a.address)).map((a, i) => row(a, i)),\n        ...targets.filter(parkedMove).map(target => parkedRow(target)),\n      ] : ["
+    },
+    {
+      "id": "b-move-sidebar-empty",
+      "file": "main.js",
+      "anchor": "list.length === 0 && parked.length === 0 && !collapsed",
+      "replacement": "list.length === 0 && parked.length === 0 && !moveRows?.missing.length && !collapsed"
+    },
+    {
+      "id": "b-move-sidebar-gap",
+      "file": "main.js",
+      "anchor": ".overflow_y_scroll().children(rows)",
+      "replacement": ".overflow_y_scroll().children(moveRows?.missing.map(move => renderMoveRow(move, t, false, sidebarWidth)) ?? []).children(rows)"
+    }
+  ]
+}

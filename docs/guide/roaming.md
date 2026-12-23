@@ -36,15 +36,9 @@ If the upgrade reports `pi-in-use`, it did not replace pi. On that box, run its 
 
 If the upgrade reports `pi <new> installed; the Spider release was not switched`, the box still uses the previous Spider release with the new pi. Fix the reported error and retry before enabling roaming. If the operation is pending, repeat it with the original options and operation ID. If the switch could not be confirmed, retry the same operation to establish which release is active.
 
-## Deployment checks and recovery
+## Deploy a release
 
-The deployment commands currently hold when independent verification is unavailable. They do not authorize a rollout or a database migration. A preflight pass, when available, checks compatibility only. The release manifest digest and archive digest are different values. An interrupted transfer needs independent cleanup proof; do not repeat its write to finish the check.
-
-A maintenance marker alone does not permit a stop. Stop only after matching-run status reports `stop-permitted`, all installed loaders are verified, external restarters remain inhibited, and owned jobs are observed drained. A pending or unverified result requires observation or reconciliation. Do not retry an uncertain drain blindly.
-
-Resume requires separate authorization, a verified install outcome, and independent installed readback. Keep external restart inhibition in place during reconciliation. If a reply is lost, repeat resume with the same run and record so it observes the prior action. An unsettled start remains pending. A failed or unknown install requires separate reviewed recovery; matching disk bytes alone do not authorize a restart.
-
-The fleet command requires a separately verified detached operator outside the process trees and release paths being replaced. Start and resume cannot publish instructions until independent preconditions are wired. A separately supervised executor would perform authorized work and return receipts. `fleet status --run-dir <dir>` reads recorded progress and the original deadline without issuing work. It does not authorize dispatch. Pending effects require independent observation. The fleet command remains closed until its independent preconditions are available and verified.
+See [Deploy Spider](minimal-deploy.md) for the fleet release command.
 
 ## Enable intercom on one box
 

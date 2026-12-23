@@ -12,7 +12,6 @@ import { HarnessError } from '../harness/environment.js';
 import { waitFor, deadline } from '../harness/wait.js';
 import { identityAlive } from '../harness/resources.js';
 import { stageSpacesAFiles } from '../fixtures/spaces-a-inputs.js';
-import { loadSpacesAFiles, replaySpacesARecipe } from '../../src/__tests__/spaces-a-fixture.js';
 import { installationConfig } from '../fixtures/install-inputs.js';
 import { writeScript, type InteractiveDriver } from '../harness/pi.js';
 import { HerdrLabelContract, type SessionFeed } from '../../src/contracts.js';
@@ -20,7 +19,7 @@ import { parseFeed } from '../../assets/shared/feed.js';
 import { parseHerdrConfig } from '../../src/config.js';
 import { runtimeInstallPath } from '../../src/setup/installer.js';
 import { buildGlassLayout } from '../../src/look/layout.js';
-import { projectNotifications, notificationBadge, notificationText } from '../../assets/mods/spider/data.js';
+import { projectNotifications, notificationBadge, notificationText } from '../../assets/mods/spider-panel/data.js';
 import type { ScriptFile } from '../fixtures/scripted-provider.js';
 import keys from '../../assets/keys.json' with { type: 'json' };
 import layoutEdits from '../../assets/look/layout-edits.json' with { type: 'json' };
@@ -33,9 +32,8 @@ async function configureNativeFixture(suite: Suite, owned: NativeAppOwnership, b
   const staged = await stageSpacesAFiles(owned.appHome, version, assets);
   await suite.keepEvidence(staged.manifest, 'composed-manifest.tsv');
   if (baseline) {
-    const current = replaySpacesARecipe(version, loadSpacesAFiles(version));
-    for (const mod of ['agents', 'spaces']) for (const file of ['main.js', 'mod.json']) await writeFile(join(owned.appHome, 'mods', `spider-${mod}`, file), current[mod]![file]!);
-    await suite.evidence('baseline-sidebar.json', { version, recipe: 'retained pre-A', changed: ['agents', 'spaces'] });
+    for (const mod of ['agents', 'spaces']) for (const file of ['main.js', 'mod.json']) await copyFile(fileURLToPath(new URL(`../fixtures/baseline/herdr-${version}/${mod}/${file}`, import.meta.url)), join(owned.appHome, 'mods', `spider-${mod}`, file));
+    await suite.evidence('baseline-sidebar.json', { version, baseline: 'retained pre-A snapshot', changed: ['agents', 'spaces'] });
   }
   Object.assign(suite.pi.env, suite.appConnection.env); Object.assign(suite.cores.local.env, suite.appConnection.env);
   const config = installationConfig(suite, owned.binary);
@@ -69,7 +67,7 @@ async function configureNativeFixture(suite: Suite, owned: NativeAppOwnership, b
       const env = await exec("/bin/sh", ["-c", "printf '%s\\\\n' \\\"$HOME\\\" \\\"$SPIDER_GLOBAL_ROOT\\\" \\\"$PI_CODING_AGENT_DIR\\\" \\\"$PATH\\\"; command -v hc; hc --version"]);
       const version = await hc(["--version"]);
       const value = { at: Date.now(), renders: this.spiderProbeRenders ?? 0, feedRoot: spiderProps().feedRoot, feedError: this.spiderFeedError ?? null,
-        loading: this.spiderLoading, watching: this.spiderWatching, feeds: (this.spiderFeeds ?? []).map(feed => ({ sessionId: feed.sessionId, name: feed.owner.name, core: feed.owner.terminal.coreId, placement: feed.placement })),
+        loading: Boolean(this.spiderFeedLoad), watching: Boolean(this.spiderWatch), feeds: (this.spiderFeeds ?? []).map(feed => ({ sessionId: feed.sessionId, name: feed.owner.name, core: feed.owner.terminal.coreId, placement: feed.placement })),
         sort: shared("agents.sort"), window: window(), hcVersion: version, env,
         groups: shared("agents.sort") === "machine" ? groupAgentsByMachine(filterTopLevelAgents(agents(), terminals(), spiderProps().labelContract), terminals(), spiderProps().labelContract, [...(spiderProps().machines ?? []), ...machines(), ...(this.spiderConnections?.machines ?? [])]).map(group => ({ id: group.id, label: group.label, machine: group.machine, members: group.members.map(agent => agent.address) })) : [],
         foldedMachines: [...(this.foldedMachines ?? [])], expandedConsoleGroups: [...(this.expandedConsoleGroups ?? [])],

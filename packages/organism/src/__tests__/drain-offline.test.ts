@@ -38,7 +38,7 @@ function fixture(complete: DigestModel["complete"], overrides: Partial<WorkerDep
     db: databases.repoDb, globalDb, worktreeDb: databases.db,
     project: {} as never, getEmbedder: async () => null,
     makeModel: () => ({ complete }),
-    org: { ...ORGANISM_DEFAULTS, selfNaming: false, passes: { runMemory: false, completedWorkMemory: false, learning: true, consolidation: true, reflection: false, insights: false } },
+    org: { ...ORGANISM_DEFAULTS, selfNaming: false, passes: { runMemory: false, completedWorkMemory: false, learning: true, consolidation: true, reflection: false } },
     curator: CURATOR_DEFAULTS, ...overrides,
   };
   const worker = new OrganismWorker(deps); workers.push(worker); return worker;
@@ -46,7 +46,7 @@ function fixture(complete: DigestModel["complete"], overrides: Partial<WorkerDep
 const snapshot = (content: string) => ({ transcript: [{ role: "user" as const, content }] });
 const offline = () => Object.assign(new Error("fetch failed"), { code: "ECONNREFUSED" });
 const runPass = { ...ORGANISM_DEFAULTS, selfNaming: false, passes: {
-  runMemory: true, completedWorkMemory: false, learning: false, consolidation: false, reflection: false, insights: false,
+  runMemory: true, completedWorkMemory: false, learning: false, consolidation: false, reflection: false,
 } };
 const memoryResponse = (...items: string[]) => JSON.stringify({ memory: items.map(content => ({
   category: "convention", content, scope: "repo", evidence: "src/retry.ts:12",
@@ -169,7 +169,7 @@ it("does not repeat a successful pass when a later provider call fails", async (
     if (!online) throw offline();
     return response;
   });
-  const worker = fixture(complete, { org: { ...ORGANISM_DEFAULTS, selfNaming: false, passes: { runMemory: true, completedWorkMemory: false, learning: true, consolidation: false, reflection: false, insights: false } } });
+  const worker = fixture(complete, { org: { ...ORGANISM_DEFAULTS, selfNaming: false, passes: { runMemory: true, completedWorkMemory: false, learning: true, consolidation: false, reflection: false } } });
   await worker.runDrain("session", "before_compact", snapshot("Keep this captured input."));
   expect(saved()).toEqual(["Keep the prior result."]);
   expect(complete).toHaveBeenCalledTimes(2);
@@ -208,7 +208,7 @@ it("does not merge in-flight drains when new activity arrives", async () => {
   const reports: DrainReport[] = [];
   const worker = fixture(complete, {
     onDrainReport: report => reports.push(report),
-    org: { ...ORGANISM_DEFAULTS, selfNaming: false, passes: { runMemory: true, completedWorkMemory: false, learning: false, consolidation: false, reflection: false, insights: false } },
+    org: { ...ORGANISM_DEFAULTS, selfNaming: false, passes: { runMemory: true, completedWorkMemory: false, learning: false, consolidation: false, reflection: false } },
   });
   const opts = snapshot("The same captured conversation.");
   const first = worker.runDrain("session", "before_compact", opts);
@@ -275,7 +275,7 @@ it("runs only one deferred retry across separate database connections", async ()
     if (onlineCalls === 1) return new Promise<string>(resolve => { release = () => resolve(response); });
     return response;
   });
-  const org = { ...ORGANISM_DEFAULTS, selfNaming: false, passes: { runMemory: false, completedWorkMemory: false, learning: true, consolidation: false, reflection: false, insights: false } };
+  const org = { ...ORGANISM_DEFAULTS, selfNaming: false, passes: { runMemory: false, completedWorkMemory: false, learning: true, consolidation: false, reflection: false } };
   const first = fixture(complete, { org });
   const second = fixture(complete, { org, worktreeDb: otherDb });
   try {
@@ -322,7 +322,7 @@ it("does not apply a retry if the wall clock passes its lease before completion"
     if (!retried) { retried = true; vi.setSystemTime(Date.now() + 35_001); }
     return memoryResponse("Do not apply a stale result.");
   });
-  const worker = fixture(complete, { org: { ...ORGANISM_DEFAULTS, selfNaming: false, passes: { runMemory: true, completedWorkMemory: false, learning: false, consolidation: false, reflection: false, insights: false } } });
+  const worker = fixture(complete, { org: { ...ORGANISM_DEFAULTS, selfNaming: false, passes: { runMemory: true, completedWorkMemory: false, learning: false, consolidation: false, reflection: false } } });
   await worker.runDrain("session", "before_compact", snapshot("Keep a fenced retry."));
   online = true;
   await vi.advanceTimersByTimeAsync(300_000);
@@ -341,7 +341,7 @@ it("renews a live retry lease before applying a result", async () => {
     vi.setSystemTime(Date.now() + 34_999);
     return memoryResponse("Apply once before expiry.");
   });
-  const worker = fixture(complete, { org: { ...ORGANISM_DEFAULTS, selfNaming: false, passes: { runMemory: true, completedWorkMemory: false, learning: false, consolidation: false, reflection: false, insights: false } } });
+  const worker = fixture(complete, { org: { ...ORGANISM_DEFAULTS, selfNaming: false, passes: { runMemory: true, completedWorkMemory: false, learning: false, consolidation: false, reflection: false } } });
   await worker.runDrain("session", "before_compact", snapshot("Keep until applied."));
   const originalPrepare = databases.repoDb.prepare.bind(databases.repoDb);
   let advanced = false;
@@ -409,7 +409,7 @@ it("finishes a reflection retry when the embedder stays unavailable and no provi
   store.failure(input, ["reflection"], "reflection", "fetch failed");
   const worker = fixture(complete, {
     getEmbedder: () => new Promise(() => {}),
-    org: { ...ORGANISM_DEFAULTS, passes: { runMemory: false, completedWorkMemory: false, learning: false, consolidation: false, reflection: true, insights: false } },
+    org: { ...ORGANISM_DEFAULTS, passes: { runMemory: false, completedWorkMemory: false, learning: false, consolidation: false, reflection: true } },
   });
   worker.startDeferredDrains();
   await vi.advanceTimersByTimeAsync(305_000);
@@ -437,7 +437,7 @@ it("clears a no-model retry and lets other saved inputs run before trying it aga
   const worker = fixture(complete, {
     makeModel,
     onDrainReport: report => { if (report.skipReason === "no-model") outagesAfterNoModel.push(store.outage()); },
-    org: { ...ORGANISM_DEFAULTS, passes: { runMemory: false, completedWorkMemory: false, learning: true, consolidation: false, reflection: false, insights: false } },
+    org: { ...ORGANISM_DEFAULTS, passes: { runMemory: false, completedWorkMemory: false, learning: true, consolidation: false, reflection: false } },
   });
   worker.startDeferredDrains();
   await vi.advanceTimersByTimeAsync(300_000);
@@ -460,7 +460,7 @@ it("finishes a retry when its remaining passes short-circuit on missing input", 
   input.transcript = [];
   store.failure(input, ["completedWorkMemory", "learning", "consolidation"], "learning", "fetch failed");
   const worker = fixture(complete, {
-    org: { ...ORGANISM_DEFAULTS, passes: { runMemory: false, completedWorkMemory: true, learning: true, consolidation: true, reflection: false, insights: false } },
+    org: { ...ORGANISM_DEFAULTS, passes: { runMemory: false, completedWorkMemory: true, learning: true, consolidation: true, reflection: false } },
   });
   worker.startDeferredDrains();
   await vi.advanceTimersByTimeAsync(300_000);
@@ -602,7 +602,7 @@ it("lets a fresh lifecycle drain run between saved inputs", async () => {
     return response;
   });
   const worker = fixture(complete, {
-    org: { ...ORGANISM_DEFAULTS, passes: { runMemory: false, completedWorkMemory: false, learning: true, consolidation: false, reflection: false, insights: false } },
+    org: { ...ORGANISM_DEFAULTS, passes: { runMemory: false, completedWorkMemory: false, learning: true, consolidation: false, reflection: false } },
   });
   await worker.runDrain("session", "before_compact", snapshot("First saved input."));
   vi.setSystemTime(Date.now() + 1);
@@ -624,7 +624,7 @@ it("does not apply an in-flight snapshot evicted by another worker", async () =>
     if (!online) throw offline();
     return new Promise<string>(resolve => { release = () => resolve('{"summary":"Evicted input was applied."}'); });
   });
-  const org = { ...ORGANISM_DEFAULTS, passes: { runMemory: false, completedWorkMemory: false, learning: false, consolidation: true, reflection: false, insights: false } };
+  const org = { ...ORGANISM_DEFAULTS, passes: { runMemory: false, completedWorkMemory: false, learning: false, consolidation: true, reflection: false } };
   const first = fixture(complete, { org });
   await first.runDrain("session", "before_compact", snapshot("First input."));
   vi.setSystemTime(Date.now() + 1);

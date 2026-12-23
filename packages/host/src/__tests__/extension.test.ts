@@ -556,14 +556,13 @@ describe("spider extension entry", () => {
     spiderExtension(withPiEvents(pi as never), hostUnitPorts);
     const props = (pi._tools.spider as { parameters: { properties: Record<string, any> } }).parameters.properties;
     const guidance = "Use one or two words that describe the job (e.g. fresh-weights), or a creative name (e.g. spiderman); never cryptic abbreviations (e.g. whst).";
+    expect(props.name.description).toContain(guidance);
     for (const [field, description] of [
-      ["name", props.name.description],
-      ["tasks", props.tasks.description],
       ["tasks[].name", props.tasks.items.properties.name.description],
       ["chain[].name", props.chain.items.properties.name.description],
       ["pipeline[].name", props.pipeline.items.properties.name.description],
     ]) {
-      expect(description, field).toContain(guidance);
+      expect(description, field).toMatch(/one or two clear words.*not cryptic abbreviations/i);
     }
     expect(props.tasks.description).toContain("`name`");
     expect(props.name.description).toContain("loop/schedule: case-sensitive trigger name (1 to 40 letters, digits, dots, underscores or hyphens; start with a letter or digit). Defaults: loop and wakeup. Replaces only that independent name; also the skill name for action='skill' (op add/view/approve/reject).");
@@ -592,6 +591,15 @@ describe("spider extension entry", () => {
         expect(props[mode].items.properties[key].description).toMatch(/per-item|item|stage/i);
       }
     }
+  });
+
+  it("tells report authors which ended work to leave out in both tool descriptions", () => {
+    const pi = fakePi();
+    spiderExtension(withPiEvents(pi as never), hostUnitPorts);
+    const tool = pi._tools.spider as { description: string; parameters: { properties: Record<string, any> } };
+    const guidance = "Leave out abandoned work and all but the ten newest deliveries since the last report.";
+    expect(tool.description).toContain(guidance);
+    expect(tool.parameters.properties.op.description).toContain(guidance);
   });
 
   it("registers the 'spider' tool with a plain label alongside the file tool overrides", () => {
@@ -840,7 +848,7 @@ describe("spider extension entry", () => {
     const screens: string[] = [];
     const custom: ExtensionUIContext["custom"] = factory => new Promise(resolve => {
       const tui = { terminal: { rows: 40, columns: 120 }, requestRender() {} } as unknown as TUI;
-      const theme = { fg: (_: string, text: string) => text, bold: (text: string) => text } as Theme;
+      const theme = { fg: (_: string, text: string) => text, bg: (_: string, text: string) => text, bold: (text: string) => text } as Theme;
       const overlay = factory(tui, theme, {} as never, resolve) as Component;
       screens.push(stripTerminalSequences(overlay.render(120).join("\n")));
       overlay.handleInput?.("\x1b");

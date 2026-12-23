@@ -6,6 +6,7 @@ import { expect, vi } from 'vitest';
 import { installLedgerSchema, openGlobal, setGlobalDbPathForTests, installLedgerReviewSchema } from '@spider/db-core';
 import { createHostHerdrHarness } from './herdr-fixture-inventory.testutil.js';
 import { installFastCoreTransport } from './herdr-setup-fast-core.js';
+import { versionedApp } from './herdr-versioned-app.testutil.js';
 import { setupHerdr, standardHerdrConfigPath, type SetupRequest } from '../../../herdr/src/setup/installer.js';
 import { parseHerdrConfig } from '../../../herdr/src/config.js';
 import { createAppClient } from '../../../herdr/src/client/app.js';
@@ -48,7 +49,8 @@ export async function mountedViewerFixture(mode: 'fake' | 'hc', existingRun = fa
     for (const [name, value] of Object.entries(h.localEnv)) if (value !== undefined && /^(HC_|XDG_|HERDR_)/.test(name)) vi.stubEnv(name, value);
     vi.stubEnv('PI_SUBAGENT_CHILD', '0'); vi.stubEnv('SPIDER_GLOBAL_ROOT', h.directories.global);
     const file = standardHerdrConfigPath(h.directories.global);
-    const config = parseHerdrConfig({ enabled: true, automaticSubagentPanes, app: { binary: h.appBinary, home: h.directories.app }, core: { binary: h.hcBinary, config: join(h.localEnv.XDG_CONFIG_HOME!, 'herdr-core/config.toml') },
+    const appBinary = await versionedApp(h.root, h.appBinary);
+    const config = parseHerdrConfig({ enabled: true, automaticSubagentPanes, app: { binary: appBinary, home: h.directories.app }, core: { binary: h.hcBinary, config: join(h.localEnv.XDG_CONFIG_HOME!, 'herdr-core/config.toml') },
       agentDirectory: h.directories.agent, globalRoot: h.directories.global, shellRc: join(h.root, 'shellrc'), spaces: [], machines: [{ name: 'remote.invalid', nodePath: process.execPath, runtime: { directory: join(h.directories.remote, 'programs'), cwd: null, commands: {} } }] });
     await mkdir(join(h.root, 'packages/herdr'), { recursive: true });
     await cp(resolve('packages/herdr/assets'), join(h.root, 'packages/herdr/assets'), { recursive: true });

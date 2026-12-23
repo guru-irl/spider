@@ -8,7 +8,7 @@ import { assertRoamBundle } from "../../../../scripts/check-roam-bundle.mjs";
 import roamEntries from "../../../../scripts/roam-entries.json" with { type: "json" };
 const entryFiles = Object.keys(roamEntries).map(mode => `${mode}.mjs`);
 import { openDb, migrate } from "@spider/db-core";
-import { buildViteFixture as build } from "../../../../scripts/test-fixture-build.js";
+import { build } from 'vite';
 
 let root: string, packageRoot: string;
 beforeAll(async () => {
@@ -66,7 +66,7 @@ it.each(["file", "directory", "preserved main"])("the packaged supervisor runs t
   expect(result.error).toBeUndefined();
   expect({ status: result.status, stdout: result.stdout, stderr: result.stderr }).toEqual({
     status: 0,
-    stdout: "Usage: spider-roam-supervisor [--help]\nHosts sessions only for an enrolled box with initialized capture and hub-issued intent.\n",
+    stdout: "Usage: spider-roam-supervisor --v0 | --help\nHosts sessions only for an enrolled box with initialized capture and hub-issued intent.\n",
     stderr: "",
   });
 });
@@ -93,7 +93,7 @@ it("imports the bundled supervisor without Node type stripping support", () => {
   const result = spawnSync(process.execPath, ["--input-type=module", "--eval", script], { encoding: "utf8", timeout: 2000 });
   expect({ status: result.status, stdout: result.stdout, stderr: result.stderr }).toEqual({
     status: 0,
-    stdout: JSON.stringify({ code: 0, out: ["Usage: spider-roam-supervisor [--help]\nHosts sessions only for an enrolled box with initialized capture and hub-issued intent.\n"], err: [] }) + "\n",
+    stdout: JSON.stringify({ code: 0, out: ["Usage: spider-roam-supervisor --v0 | --help\nHosts sessions only for an enrolled box with initialized capture and hub-issued intent.\n"], err: [] }) + "\n",
     stderr: "",
   });
 });

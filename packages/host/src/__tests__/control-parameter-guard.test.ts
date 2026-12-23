@@ -29,12 +29,6 @@ const handlers: Array<[string, string, string]> = [
 ];
 
 describe("model-facing control and run parameters", () => {
-  it("declares mark as a string with its required package and ref", () => {
-    const mark = (SPIDER_PARAMETERS.properties as unknown as Record<string, { type?: string; description?: string }>).mark;
-    expect(mark?.type).toBe("string");
-    expect(mark?.description).toMatch(/upstream-watch.*package.*ref/i);
-  });
-
   it("declares handoff and describes the actual pipeline continuation", () => {
     const handoff = (SPIDER_PARAMETERS.properties as unknown as Record<string, { type?: string; description?: string }>).handoff;
     expect(handoff?.type).toBe("string");
@@ -55,7 +49,7 @@ describe("model-facing control and run parameters", () => {
   it("declares reads from all action handlers and argument-receiving helpers", () => {
     const declared = new Set(Object.keys(SPIDER_PARAMETERS.properties));
     // context receives only Pi's live context, never an action argument object.
-    expect(["context", "ledger", ...handlers.map(([action]) => action)].sort()).toEqual(SPIDER_PARAMETERS.properties.action.enum.filter(action => action !== "notify").sort());
+    expect(["context", "ledger", ...handlers.map(([action]) => action)].sort()).toEqual((SPIDER_PARAMETERS.properties.action.enum ?? []).filter(action => action !== "notify").sort());
     const missing: string[] = [];
     for (const [action, path, handler] of handlers) {
       const file = fileURLToPath(new URL(path, root));
@@ -122,7 +116,7 @@ describe("model-facing control and run parameters", () => {
 
   it("describes scoped Ledger selectors without bulk removal", () => {
     const p = SPIDER_PARAMETERS.properties;
-    for (const retired of ["toggle", "clear", "remove"]) expect(p.op.enum).not.toContain(retired);
+    for (const retired of ["toggle", "remove"]) expect(p.op.enum).not.toContain(retired);
     expect(p.id.description).toMatch(/Ledger.*stable.*L42/i);
     expect(p.sessionId.description).toMatch(/narrow.*authorized session/i);
     expect(p.cursor.description).toMatch(/never follow automatically/i);

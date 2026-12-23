@@ -20,13 +20,10 @@ export async function testBundleOptions(kind, variant = '', env = process.env) {
   const temp = env.GITHUB_RUN_ID && env.RUNNER_TEMP ? env.RUNNER_TEMP : tmpdir();
   const cacheRoot = join(await privateCacheBase(temp), digest(root), digest(run));
   const variables = Object.fromEntries(Object.entries(env).filter(([key]) => key.startsWith('VITE_')).sort(([a], [b]) => a.localeCompare(b)));
-  // The recorder test builds these kinds in npm and Vitest environments and
-  // rejects the change if their bytes ever diverge across these variables.
   const environment = kind === 'roam' || kind === 'intercom' || kind === 'runtime' ? {} : {
     nodeEnv: env.NODE_ENV ?? '', test: env.TEST ?? '', vitest: env.VITEST ?? '' };
   const extra = JSON.stringify({ platform: process.platform, arch: process.arch, ...environment,
-    nodeOptions: env.NODE_OPTIONS ?? '', variables, maps: env.SPIDER_SELECTION_DIR ?? '',
-    sourcemap: env.SPIDER_BUILD_SOURCEMAP ?? '', mapArchive: env.SPIDER_SELECTION_MAPS ?? '' });
+    nodeOptions: env.NODE_OPTIONS ?? '', variables });
   return { root, paths: sourcePaths, cacheRoot, run, extra, kind, variant,
     watch: env.SPIDER_TEST_BUNDLE_WATCH === '1', stamp: join(cacheRoot, 'stamps', `${kind}.json`) };
 }

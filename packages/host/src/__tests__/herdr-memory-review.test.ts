@@ -120,6 +120,17 @@ describe('memory review without pi', () => {
     expect(status('repo', uuid)).toBe('active');
     expect([existsSync(a.dbPath), existsSync(b.dbPath)]).toEqual([true, false]);
   });
+  test('returns a credential refusal for old unsafe pending memory', () => {
+    const secret = 'ghp_' + 'z'.repeat(24);
+    const db = openGlobal();
+    try {
+      db.prepare("INSERT INTO global_memory(uuid,category,content,scope,status,source,created_at) VALUES ('old-secret','insight',?,'global','staged','user',1)").run(secret);
+    } finally { db.close(); }
+    const result = decideMemoryReview(createMemoryReviewDbs(), 'approve', { scope: 'global', repoKey: null, uuid: 'old-secret' }, 'user');
+    expect(result).toMatchObject({ ok: false, code: 'credential', message: expect.stringMatching(/github.*token/i) });
+    expect(JSON.stringify(result)).not.toContain(secret);
+    expect(status('global', 'old-secret')).toBe('staged');
+  });
   test('a full memory store explains the fix instead of approving', () => {
     const big = stage('global', 'x'.repeat(4000));
     const db = openGlobal();

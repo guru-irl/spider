@@ -14,7 +14,7 @@ import { HARD_BATCH_BYTES, validateBatch, writePrivateBatch } from "../roam/code
 import { createExportPolicy } from "../roam/event-policy";
 import { exportBatch, exportScopedExchange } from "../roam/export";
 import { createReplicaEffects } from "../roam/effects";
-import { GENERATED_V15_TRIGGERS } from "../roam/generated-v15";
+import { GENERATED_V15_TRIGGERS } from "../roam/generate";
 import { addRoamSchemaV15 } from "../roam/schema";
 import { installInitialUpgrade } from "../roam/upgrade-state";
 import { validateScopedFrame } from "../roam/scoped-codec";

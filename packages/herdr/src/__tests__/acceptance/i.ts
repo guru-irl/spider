@@ -8,7 +8,7 @@ import { resolve, join } from 'node:path';
 import type { SessionFeed, HerdrNotification } from '../../contracts.js';
 import type { HerdrHarness } from '../testutil.js';
 import { parseFeed } from '../../../assets/shared/feed.js';
-import { projectSpiderPanel } from '../../../assets/mods/spider/data.js';
+import { projectSpiderPanel } from '../../../assets/mods/spider-panel/data.js';
 import { checkSpiderPanel } from '../panel-app-check.mjs';
 import { rewriteImportPrefix } from '../../../../host/src/herdr/ports.js';
 
@@ -108,10 +108,10 @@ export async function runPanelScene<T = string[]>(body: string, fixture: Session
   try {
     const mod = join(root, 'mod'); await mkdir(join(mod, 'shared'), { recursive: true });
     for (const name of ['main.js', 'data.js', 'sound.js']) {
-      const source = await readFile(new URL(`../../../assets/mods/spider/${name}`, import.meta.url), 'utf8');
+      const source = await readFile(new URL(`../../../assets/mods/spider-panel/${name}`, import.meta.url), 'utf8');
       await writeFile(join(mod, name), name === 'main.js' ? transform(source) : source);
     }
-    for (const name of ['feed.js', 'look.js', 'italic.js', 'navigation.js', 'open-failure.js', 'presentations.js']) {
+    for (const name of ['feed.js', 'look.js', 'italic.js', 'navigation.js', 'open-failure.js', 'presentations.js', 'pane-service-state.js']) {
       const source = await readFile(new URL(`../../../assets/shared/${name}`, import.meta.url), 'utf8');
       await writeFile(join(mod, 'shared', name), rewriteImportPrefix(source, '../agents/children.js', '../spider-children.js').source);
     }

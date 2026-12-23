@@ -19,9 +19,7 @@ import { disabledIntercom } from "@spider/roam/contracts";
 import { productionParticipantAdmission } from "../roam/readiness";
 import { enableMemoryCapture } from "@spider/db-core/roam/seed";
 import { assignInitialHome, casHome, sessionHome } from "@spider/roam/homes";
-import { INTERCOM_HOST_EVENT, type IntercomHostRequest } from "@spider/intercom/protocol";
 import { createHostSessionFixture } from "./fixtures/pi-events";
-import { createHostIntercomPorts, registerRoamIntercom } from "../roam/intercom";
 import { claimIdLock, inspectIdLock } from "@spider/herdr/sessions/id-lock";
 import { writeLaunchHandoff } from "@spider/herdr/sessions/launch-handoff";
 import { createSessionLeases, type ProcessInventoryPorts } from "@spider/herdr/sessions/lease";
@@ -179,7 +177,8 @@ it("seeds only the linked placement when the cwd and binding differ", async () =
 });
 
 function uncapturedHub() {
-  const f = fixture();
+  const f = fixture({ git: false });
+  execFileSync("git", ["init", "-q", f.cwd]);
   f.current.prepare("DELETE FROM roam_sessions WHERE session_id='session-1'").run();
   f.current.prepare("UPDATE roam_meta SET capture_enabled=0 WHERE id=1").run();
   const config = { enabled: false, role: 'hub', machineId: f.machine, hubMachineId: f.machine, peers: [], discoveryRoots: [],
@@ -203,29 +202,22 @@ it.each([false, true])('re-admits the same live session after enable, capture an
   vi.stubEnv('PI_SUBAGENT_CHILD', '0');
   const f = uncapturedHub(), lock = vi.spyOn(f.ports, 'lock'), load = vi.spyOn(f.ports, 'load');
   if (alreadyEnabled) f.enable();
-  const registration = registerRoamIntercom(f.host.pi as unknown as ExtensionAPI, { ...createHostIntercomPorts(f.gate, { db: f.global,
-    pid: f.identity.pid, probe: () => ({ kind: 'live', startIdentity: f.identity.startIdentity }) }),
-    home: address => sessionHome(f.global, address.sessionId) });
   try {
     await f.emitStart();
     expect(f.gate.inspect()).toEqual({ kind: 'ordinary', home: null, blockers: [] });
     expect(lock).toHaveBeenCalledTimes(alreadyEnabled ? 1 : 0);
     expect((await f.ports.load('session-1')).participating).toBe(false);
     expect(sessionHome(f.global, 'session-1')).toBeNull();
-    const request: IntercomHostRequest = { sessionId: 'session-1', scopeId: null, activationEpoch: 'running-before-enable' };
-    f.host.pi.events.emit(INTERCOM_HOST_EVENT, request);
-    expect(request.endpoint).toMatchObject({ machineId: f.machine, homeEpoch: null, activationEpoch: 'running-before-enable' });
     if (!alreadyEnabled) f.enable();
     await f.capture();
     const home = assignInitialHome(f.global, 'session-1', f.machine, f.machine);
-    const refreshed = await request.refreshInitialHome!();
-    expect(refreshed).toMatchObject({ machineId: f.machine, homeEpoch: 1, activationEpoch: 'running-before-enable' });
+    await f.gate.refreshInitialHome();
     expect(f.gate.inspect()).toEqual({ kind: 'ordinary', home, blockers: [] });
     expect(lock).toHaveBeenCalledTimes(1);
     load.mockClear();
     for (let i = 0; i < 10; i++) await f.gate.refreshInitialHome();
     expect(load).not.toHaveBeenCalled();
-  } finally { registration.dispose(); await f.gate.close(); }
+  } finally { await f.gate.close(); }
 }, 5000);
 
 it('a disabled hub stays ordinary after capture and home changes without new refresh DB reads', async () => {

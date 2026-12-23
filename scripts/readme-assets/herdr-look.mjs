@@ -1,6 +1,4 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
-import { join } from 'node:path';
 import * as grouping from '../../packages/herdr/assets/agents/grouping.js';
 import * as connections from '../../packages/herdr/assets/agents/connections.js';
 import * as consoleGroups from '../../packages/herdr/assets/agents/console-groups.js';
@@ -20,24 +18,16 @@ export const modExport = (text, ports, expression) => new Function('ports',
 const childExports = '{ indexAgentChildren, projectAgentChildren, filterTopLevelAgents, selectAgentChildren, agentRenderInputs, agentChildRows, agentModelInputKey, agentModelRowKey, agentModelOutputKey, agentModelChildStats, agentModelTreeStates }';
 const navigationExports = '{ projectNavigation, orderSpaceAgents, navigationAgents, indexPaneNavigation }';
 
-export async function loadSidebar({ source, stock, recipe, ui, applyModPatches, crossMachine, italicizeClone, notifications }) {
+export async function loadSidebar({ source, ui }) {
   const [agents, spaces, childrenSource, navigationSource, progressSource, moveSource] = await Promise.all([
-    stock('agents/main.js'), stock('spaces/main.js'), source('agents/children.js'), source('shared/navigation.js'),
+    source('mods/spider-agents/main.js'), source('mods/spider-spaces/main.js'), source('agents/children.js'), source('shared/navigation.js'),
     source('shared/move-progress.js'), source('agents/move-rows.js'),
   ]);
   const selectMoveRows = modExport(progressSource, {}, 'selectMoveRows');
   const moveRows = modExport(moveSource, ui, '{ renderMoveStatus, renderMoveRow, withMoveDetail }');
   const children = modExport(childrenSource, feed, childExports);
   const navigation = modExport(navigationSource, { ...children, ...feed, ...presentations }, navigationExports);
-  const clone = (kind, main) => {
-    let files = applyModPatches({ 'main.js': main }, recipe.mods[kind], kind);
-    if (kind === 'agents') {
-      files = applyModPatches(files, crossMachine.mods.agents, kind);
-      files = applyModPatches(files, notifications, kind);
-    }
-    return italicizeClone(files['main.js'], kind).replaceAll('mods/workspace-chrome/', 'mods/spider-chrome/');
-  };
-  const agentCode = clone('agents', agents), spaceCode = clone('spaces', spaces);
+  const agentCode = agents, spaceCode = spaces;
   const noOp = () => {};
   return ({ spaceList, agentList, terminals, feeds, focused, moves, sort, machines, labelContract, local, now, theme, width }) => {
     const props = () => ({ modId: 'spider-agents', labelContract, localMachineName: local });
@@ -65,8 +55,4 @@ export async function loadSidebar({ source, stock, recipe, ui, applyModPatches, 
     assert.equal(agentsView.spiderRowDiagnostics.size, 0, 'Invalid agent-sidebar fixture');
     return { spaces: spacesView.render(), agents: agentTree };
   };
-}
-
-export function stockSource(root, version) {
-  return path => readFile(join(root, `packages/herdr/src/__tests__/fixtures/herdr-${version}/mods`, path), 'utf8');
 }

@@ -14,7 +14,6 @@ afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await c
 
 test('setup owns and verifies the brand clone, repeats without writes and restores it on rollback', async () => {
   const f = await focusedSetupFixture();
-  f.context.modProps = [...f.context.modProps, { directory: join(f.h.directories.app, 'mods/spider-picker'), props: { ...f.context.modProps[0].props, modId: 'spider-picker' } }];
   const path = join(f.h.directories.app, 'mods/spider-chrome/main.js');
   const staged = await f.parts.stageLook(f.request, f.context, 'export');
   expect(staged.some(file => file.path === path)).toBe(true);
@@ -22,7 +21,7 @@ test('setup owns and verifies the brand clone, repeats without writes and restor
   const first = await setupHerdr(f.request, f.parts);
   expect(first.writes).toContain(path);
   const installed = await readFile(path, 'utf8');
-  expect(JSON.parse(await readFile(join(f.h.directories.app, 'mods/spider-chrome/mod.json'), 'utf8')).clonedFrom).toEqual({ name: 'workspace-chrome', version: '0.1.12' });
+  expect(JSON.parse(await readFile(join(f.h.directories.app, 'mods/spider-chrome/mod.json'), 'utf8')).clonedFrom).toEqual({ name: 'workspace-chrome', version: '0.1.21' });
   expect(installed).not.toContain('window()?.platform === "macos"');
   expect(installed).toContain('tooltip("Expand sidebar")');
   expect(installed).toContain('mods/spider-chrome/spider-wordmark.svg');

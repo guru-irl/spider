@@ -6,11 +6,10 @@ import { openDb, type Db } from "@spider/db-core";
 import { migrateUsageLedger, USAGE_MIGRATIONS } from "../migrate.js";
 import { USAGE_SCHEMA, USAGE_SCHEMA_V2, USAGE_LEASE_SCHEMA, countedUsageSql } from "../schema.js";
 import * as schema from "../schema.js";
-import { USAGE_SCHEMA_V3 } from "../schema-v3.js";
-import { DIMENSION_COLUMNS, readDimensionValues } from "../dimension-values.js";
+import { USAGE_SCHEMA_V3, USAGE_V3_DIMENSION_COLUMNS as DIMENSION_COLUMNS } from "../schema-v3.js";
+import { readDimensionValues } from "../dimension-values.js";
 import { dynamicSelectionSql } from "./fixtures/selection-v3.js";
 import { openDashboardReader } from "../dashboard-reader.js";
-import { readMeasure } from "../dashboard-selection.js";
 import { readUsageCube, sumValues } from "../query-redesign-shared.js";
 import { customRange } from "./fixtures/redesign-range.js";
 
@@ -117,17 +116,9 @@ it("stored narrow result has only requested columns and public selection flags",
 it.each([2, 3])("replacement selects canonical rows on unmigrated v%s", version => {
   insert("a"); insert("b", "b", "b", "a");
   if (version === 3) { db.exec(USAGE_SCHEMA_V3); db.pragma("user_version=3"); }
-  const reader = openDashboardReader(file, { instanceId: "fixture", serverBuild: "fixture", now: () => 1000, calibrationMode: () => "off" })!;
-  try {
-    reader.snapshot(ctx => {
-      const queries: string[] = [], prepare = ctx.db.prepare.bind(ctx.db);
-      const spy = vi.spyOn(ctx.db, "prepare").mockImplementation(sql => { queries.push(sql); return prepare(sql); });
-      try { expect(readMeasure(ctx, { start: 0, end: 1000, filters: [] }).calls).toBe(1); } finally { spy.mockRestore(); }
-      const selections = queries.filter(sql => sql.includes("selected_reports") && sql.includes("FROM calls c"));
-      expect(selections.length).toBeGreaterThan(0);
-      for (const sql of selections) expect(sql.includes("c.selection_shadowed = 0")).toBe(version === 3);
-    });
-  } finally { reader.close(); }
+  const sql = countedUsageSql("c.ts >= ? AND c.ts < ?", "c.*", "calls_period_read", schema.storedSelection(db));
+  expect(db.prepare(sql).all(0, 1000)).toHaveLength(1);
+  expect(sql.includes("c.selection_shadowed = 0")).toBe(version === 3);
 });
 it.each(["published", "calibrated", "back-applied"])("replacement keeps %s credit precision in all slices", basis => {
   migrateUsageLedger(db); insert("a");

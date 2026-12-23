@@ -224,8 +224,7 @@ export function mountUsage(pi: ExtensionAPI, ctx: ExtensionContext, runtime: Usa
       contextDirty = true;
       workingSince = undefined;
       component?.setWorking();
-    }), pi.on("message_update", () => { contextDirty = true; }),
-      pi.on("message_end", update), pi.on("turn_end", update), pi.on("agent_settled", update),
+    }), pi.on("message_end", update), pi.on("turn_end", update), pi.on("agent_settled", update),
       pi.on("session_compact", update), pi.on("session_info_changed", update), pi.on("model_select", (event, next) => { current = next; saveModelNames(); update(event, next); }), pi.on("thinking_level_select", update),
       pi.on("session_tree", (_event, next) => { current = next; refresh(true); }),
       pi.on("session_start", (_event, next) => {

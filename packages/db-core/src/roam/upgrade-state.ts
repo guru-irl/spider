@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
 import { lstatSync } from "node:fs";
-import { basename, dirname, isAbsolute } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import type { Db } from "../db";
+import { SCHEMA_VERSION } from "../schema-version";
 import { LedgerConversionUnfinished, nativeReadbackPending } from "../ledger-schema";
 import { isRoamUuid, storeScope } from "./codec";
 import { canonicalScopedJson, readScopedStoreIdentity, scopedFileIdentity, scopedHomeDigest } from "./scoped-prefix";
@@ -11,6 +12,11 @@ import { assertHomeHistory, homeHistory } from "./upgrade-history";
 import { isEventTable, projectRunEvents } from "./upgrade-event-evidence";
 import { EVIDENCE_PART_LIMIT, estimateEvidenceTables } from "./upgrade-budget";
 import { checkNativeRows } from "./ledger-seed";
+import { localEntries, readLocal } from "./local-state";
+import { openRoamPathReadOnly, roamReplicaPath, roamStorePath } from "./reads";
+import { readStoreLink, verifyStoreLink } from "./store-links";
+import { DESCRIPTORS } from "./descriptors";
+import { SESSION_ROW_ENTITIES } from "../session-row-keys";
 import { describeNativeEnrollment, unresolvedDependencies, verifySeedHistory } from "./upgrade-readback";
 import type { CheckedFile, Completion, Cut, Entry, Plan, Release, RootProof, Sha, StoreAck, StoreProof } from "./upgrade-contracts";
 import type { MachineId, Scope, StoreKey } from "./types";
@@ -471,6 +477,8 @@ export function readPlan(db: Db): Plan {
   return envelope.value;
 }
 
+export function isPlanned(plan: Plan, machine: MachineId, key: StoreKey): boolean { return plan.holders.some(holder => holder.machine === machine && holder.key === key); }
+
 /** Called by the checked migration inside the hub global transaction. */
 export function putPlan(db: Db, plan: Plan): void {
   if (!db.raw.inTransaction) throw new Error("Plan requires a transaction");
@@ -501,22 +509,25 @@ function checkedFileProof(db: Db, scope: Scope, key?: StoreKey, source = db.raw.
 }
 
 /** Refuse a planned replacement, while permitting independently proved new files. */
-export function assertPlannedStore(globalDb: Db, key: StoreKey, db: Db): void {
+export function assertPlannedStore(globalDb: Db, key: StoreKey, db: Db, options?: { hubSaysUnplanned?: boolean }): void {
   const global = checkedFileProof(globalDb, "global");
   const local = checkedFileProof(db, storeScope(key), key);
   if (local.machine !== global.machine) throw new Error("Store is not ready: machine differs from global");
   const planRow = globalDb.prepare("SELECT 1 FROM main.roam_ledger_upgrade WHERE k=?").get('["plan"]');
   const globalInitial = global.kind === "fresh" || global.kind === "noLegacy";
   const localInitial = local.kind === "fresh" || local.kind === "noLegacy";
-  if (planRow) {
-    const plan = readPlan(globalDb);
-    const pin = plan.holders.find(holder => holder.key === key && holder.machine === global.machine);
-    if (pin) {
-      if (pin.instance !== local.instance || pin.stream !== local.stream) throw new Error("Planned store identity changed");
-    } else if (!localInitial) throw new Error("Store is not in the plan");
-  } else if (globalInitial && localInitial) {
-    return;
-  } else if (globalInitial || localInitial) {
+  const plan = planRow ? readPlan(globalDb) : undefined;
+  const boxBinding = !plan && !globalInitial && localInitial && options?.hubSaysUnplanned ? readBinding(globalDb) : undefined;
+  if (plan && isPlanned(plan, global.machine, key)) {
+    const pin = plan.holders.find(holder => holder.key === key && holder.machine === global.machine)!;
+    if (pin.instance !== local.instance || pin.stream !== local.stream) throw new Error("Planned store identity changed");
+  } else if (plan && !(globalInitial && localInitial) || boxBinding && boxBinding.hub !== global.machine) {
+    if (Number(globalDb.pragma("user_version")) !== SCHEMA_VERSION || Number(db.pragma("user_version")) !== SCHEMA_VERSION) throw new Error("Unsupported store schema");
+    assertStartupUpgradeSafe(globalDb, SCHEMA_VERSION, global.machine, "global");
+    if (verifyStoreLink(globalDb, key).file !== db.raw.name) throw new Error("Store link names a different file");
+    assertStartupUpgradeSafe(db, SCHEMA_VERSION, global.machine, storeScope(key));
+    if (localInitial) return;
+  } else if (!plan && globalInitial !== localInitial) {
     throw new Error("Missing planned store binding");
   }
   if (!globalInitial) {
@@ -556,6 +567,53 @@ function frozenRoots(db: Db, project: string): RootProof[] {
 // Old proofs can still verify their original roots, but cannot establish absence.
 function rootDigest(roots: RootProof[], sessions?: readonly string[]): Sha {
   return proofDigest(sessions ? { roots, sessions } : roots);
+}
+
+/** A checked conversion, not a missing row alone, establishes that a root was never selected. */
+export function isUnprovedSeed(db: Db, key: StoreKey, root: string): boolean {
+  const stored = readUpgrade(db);
+  if (!("manifest" in stored)) return false;
+  const proof = checkedFileProof(db, "worktree", key);
+  if (!("manifest" in proof) || !proof.sessions) throw new Error("Missing root proof");
+  const roots = frozenRoots(db, proof.key);
+  if (rootDigest(roots, proof.sessions) !== proof.roots) throw new Error("Changed root proofs");
+  const hasRoot = roots.some(value => (value.kind === "native" ? value.owner.root : value.kind === "home" ? value.value.root : value.origin.root) === root);
+  const pinned = db.prepare("SELECT k FROM roam_ledger_upgrade WHERE k IN (?, ?, ?) LIMIT 1").get(
+    rootKey(key, root), canonicalScopedJson(["post-cut", proof.key, root]), canonicalScopedJson(["post-cut", key, root])) as { k: string } | undefined;
+  if (!hasRoot && pinned) readRoot(db, pinned.k === canonicalScopedJson(["post-cut", proof.key, root]) ? proof.key : key, root);
+  if (hasRoot || pinned) return false;
+  return true;
+}
+
+/** Called with both the global and worktree writer locks held. */
+export function assertUnprovedSeed(db: Db, global: Db, root: string, epoch: number): void {
+  if (!db.raw.inTransaction || !global.raw.inTransaction) throw new Error("Unproved seed requires both store locks");
+  const proof = checkedFileProof(db, "worktree"), catalog = checkedFileProof(global, "global");
+  if (proof.machine !== catalog.machine || epoch !== 1 || !db.prepare(`SELECT 1 FROM sessions s
+    WHERE s.id=? AND s.parent_session_id IS NULL AND s.origin_machine=? AND NOT EXISTS
+      (SELECT 1 FROM roam_sessions r WHERE r.session_id=s.id AND
+        (r.epoch<>1 OR r.state<>'active' OR r.move_id IS NOT NULL OR r.freeze_seq IS NOT NULL))`).get(root, proof.machine)) {
+    throw new Error("Unproved seed requires an unmoved local parent");
+  }
+  if (global.prepare(`SELECT 1 FROM session_homes WHERE session_id=? AND
+      (machine_id<>? OR epoch<>1 OR move_id IS NOT NULL OR destination IS NOT NULL OR state NOT IN ('running') AND state IS NOT NULL)`)
+      .get(root, proof.machine) || global.prepare("SELECT 1 FROM roam_home_actions WHERE session_id=?").get(root) ||
+      global.prepare(`SELECT 1 FROM roam_changes WHERE entity='session_homes' AND row_key=? AND
+        (json_extract(body_json,'$.machine_id') IS NOT ? OR json_extract(body_json,'$.epoch') IS NOT 1 OR
+          json_extract(body_json,'$.move_id') IS NOT NULL)`).get(root, proof.machine)) throw new Error("Unproved seed has a home or move elsewhere");
+  if (db.prepare("SELECT 1 FROM runs WHERE session_id=? AND origin_machine<>? LIMIT 1").get(root, proof.machine) ||
+      db.prepare("SELECT 1 FROM roam_changes WHERE writer_session=? AND (origin_machine<>? OR writer_epoch IS NOT 1 AND NOT (schema_version=14 AND writer_epoch IS NULL)) LIMIT 1")
+        .get(root, proof.machine) || db.prepare(`SELECT 1 FROM roam_changes WHERE origin_machine<>? AND writer_session IS NULL AND
+          (entity='sessions' AND row_key=? OR json_extract(body_json,'$.session_id')=?) LIMIT 1`).get(proof.machine, root, root)) {
+    throw new Error("Unproved seed has foreign rows");
+  }
+  for (const entity of ["sessions", "runs", "run_events", ...SESSION_ROW_ENTITIES] as const) {
+    const descriptor = DESCRIPTORS[entity];
+    if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(descriptor.table)) continue;
+    if (db.prepare(`SELECT 1 FROM ${descriptor.table} AS source JOIN roam_versions v
+      ON v.entity=? AND v.row_key=source.${descriptor.key} WHERE source.${descriptor.sessionColumn}=? AND v.origin_machine<>? LIMIT 1`)
+      .get(entity, root, proof.machine)) throw new Error("Unproved seed has foreign rows");
+  }
 }
 
 function postCutRoot(db: Db, project: string, root: string, globalDb?: Db, offer?: Completion): RootProof {
@@ -782,19 +840,47 @@ export function assertMoveBinding(globalDb: Db, db: Db, sessionId: string): void
 }
 
 /** Creation cannot substitute for a pinned or unknown store. */
-export function assertStoreMayCreate(globalDb: Db, key: StoreKey): void {
-  storeScope(key);
+export function assertStoreMayCreate(globalDb: Db, key: StoreKey, options?: { /** Authenticated hub decision only. */ hubSaysUnplanned?: boolean }): void {
+  const scope = storeScope(key);
   const global = checkedFileProof(globalDb, "global");
   const planRow = globalDb.prepare("SELECT 1 FROM main.roam_ledger_upgrade WHERE k=?").get('["plan"]');
   if (planRow) {
     const plan = readPlan(globalDb);
-    if (plan.holders.some(holder => holder.key === key && holder.machine === global.machine)) {
-      throw new Error("Planned store is missing");
-    }
-    if (global.kind !== "fresh" && global.kind !== "noLegacy") throw new Error("New store binding is not established");
+    if (isPlanned(plan, global.machine, key)) throw new Error("Planned store is missing");
+    if (global.kind !== "fresh" && global.kind !== "noLegacy" && Number(globalDb.pragma("user_version")) !== SCHEMA_VERSION) throw new Error("Unsupported catalog schema");
+    assertStartupUpgradeSafe(globalDb, Number(globalDb.pragma("user_version")), global.machine, "global");
+    if (readStoreLink(globalDb, key)) throw new Error("Linked store is missing");
     return;
   }
-  if (global.kind !== "fresh" && global.kind !== "noLegacy") throw new Error("Cannot establish whether the store is planned");
+  if ((global.kind === "fresh" || global.kind === "noLegacy") && !options?.hubSaysUnplanned) return;
+  const binding = readBinding(globalDb);
+  if (!options?.hubSaysUnplanned || !binding || binding.hub === global.machine || scope === "global")
+    throw new Error("Cannot establish whether the store is planned");
+  if (Number(globalDb.pragma("user_version")) !== SCHEMA_VERSION) throw new Error("Unsupported catalog schema");
+  assertStartupUpgradeSafe(globalDb, SCHEMA_VERSION, global.machine, "global");
+  const split = key.lastIndexOf(":"), mapped = scope === "repo"
+    ? globalDb.prepare("SELECT 1 FROM roam_repo_maps WHERE repo_key=?").get(key.slice(5))
+    : globalDb.prepare("SELECT 1 FROM roam_workspace_maps WHERE repo_key=? AND workspace_id=?").get(key.slice(9, split), key.slice(split + 1));
+  if (mapped || globalDb.prepare("SELECT 1 FROM roam_locations, json_each(stores_json) WHERE value=? LIMIT 1").get(key))
+    throw new Error("Store has an existing mapping or location");
+  if (readStoreLink(globalDb, key) || readLocal(globalDb, "mapping-redirect", key) !== undefined ||
+      localEntries<{ store_key?: string }>(globalDb, "mapping-intent").some(row => row.value?.store_key === key) ||
+      localEntries<{ storeKey?: string }>(globalDb, "mapping-failure").some(row => row.value?.storeKey === key) ||
+      [roamReplicaPath(globalDb, key), roamStorePath(globalDb, key)].some(file => lstatSync(file, { throwIfNoEntry: false })))
+    throw new Error("Store already exists or has pending state");
+  const projects = globalDb.prepare("SELECT project_key,db_path,git_common_dir FROM projects").all() as
+    { project_key: string; db_path: string; git_common_dir: string | null }[];
+  for (const project of projects) {
+    const file = scope === "worktree" ? project.db_path : join(project.git_common_dir ?? project.project_key,
+      project.git_common_dir ? "spider" : ".spider", "repo.db");
+    if (!lstatSync(file, { throwIfNoEntry: false })) continue;
+    const db = openRoamPathReadOnly(file);
+    if (!db) throw new Error("Cannot inspect registered store");
+    try {
+      const meta = db.prepare("SELECT store_key FROM roam_meta WHERE id=1").get() as { store_key: string | null } | undefined;
+      if (!meta || meta.store_key === key || Number(db.pragma("user_version")) !== SCHEMA_VERSION) throw new Error("Registered store is present or unfinished");
+    } finally { db.close(); }
+  }
 }
 
 /** Finish publication of the same freshly created inode, never a copied store. */

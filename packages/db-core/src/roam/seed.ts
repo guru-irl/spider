@@ -6,7 +6,7 @@ import { sessionRowsActive, validateRoamLayout } from "./layout";
 import { validUnicode } from "./hlc";
 import { LEDGER_DESCRIPTORS, LEDGER_ENTITIES, ledgerOwnerSql, type LedgerEntity } from "./ledger-descriptors";
 import { assignStoreKey, ledgerSeedPage, type LedgerSeedCandidate, type LedgerSeedOwner } from "./ledger-seed";
-import { closeNativeEnrollment, nativeSeedProject } from "./upgrade-state";
+import { assertUnprovedSeed, closeNativeEnrollment, isUnprovedSeed, nativeSeedProject } from "./upgrade-state";
 import { acknowledgeStore } from "./upgrade-readback";
 import { readScopedStoreIdentity } from "./scoped-prefix";
 import type { Completion, SeedRange } from "./upgrade-contracts";
@@ -16,6 +16,8 @@ type SessionEntity = "sessions" | "runs" | "run_events" | SessionRowEntity;
 const SESSION_ENTITIES: readonly SessionEntity[] = ["sessions", "runs", "run_events", ...SESSION_ROW_ENTITIES];
 const BULK_ENTITIES: readonly SessionEntity[] = ["runs", "run_events", "sessions", ...SESSION_ROW_ENTITIES];
 const HARD_BATCH_BYTES = 16 * 1024 * 1024;
+const SEED_PAGE_BYTES = 2 * 1024 * 1024;
+const SEED_PAGE_ROWS = 1024;
 const RECENT_CANCELLATION_MS = 10 * 60 * 1000;
 
 export type SeedResult = { complete: boolean; through: number; retryable?: false }
@@ -121,19 +123,23 @@ function through(db: Db): number {
   return seq;
 }
 
-export function seedSession(db: Db, sessionId: string, epoch: number, key: StoreKey, limit: number): SeedResult {
+export function seedSession(db: Db, sessionId: string, epoch: number, key: StoreKey, limit: number, global?: Db): SeedResult {
   if (!validUnicode(sessionId) || !validUnicode(key)) throw new Error("Invalid Ledger seed identity");
   checkKey(key, "worktree");
   if (!sessionId || !Number.isSafeInteger(epoch) || epoch < 1 || !Number.isSafeInteger(limit) || limit < 1) {
     throw new Error("Invalid session seed arguments");
   }
   const nested = db.raw.inTransaction;
+  const unproved = isUnprovedSeed(db, key, sessionId);
+  if (unproved && (!global || global.raw.inTransaction || nested)) throw new Error("Unproved seed requires an independent global store");
   let enrollment: Completion | undefined;
   let result: SeedResult | { error: string };
   try {
-    result = db.raw.transaction(() => {
+    const page = () => db.raw.transaction(() => {
       const problem = checkLayout(db, "worktree");
       if (problem) return { error: problem } as const;
+      if (isUnprovedSeed(db, key, sessionId) !== unproved) throw new Error("Seed authority changed");
+      if (unproved) assertUnprovedSeed(db, global!, sessionId, epoch);
       const project = nativeSeedProject(db);
       if (project && nested) throw new Error("Native enrollment requires its own commit");
       enableStore(db, key);
@@ -146,16 +152,17 @@ export function seedSession(db: Db, sessionId: string, epoch: number, key: Store
       if (!state) db.prepare("INSERT INTO roam_sessions (session_id, epoch, state) VALUES (?, ?, 'active')").run(sessionId, epoch);
       const started = db.prepare("SELECT 1 FROM roam_seed_progress WHERE session_id = ? LIMIT 1").get(sessionId);
       // The first active set is atomic. Drain older runs before their Ledger bindings.
-      const target = Math.min(limit, HARD_BATCH_BYTES);
+      const target = Math.min(limit, unproved ? SEED_PAGE_BYTES : HARD_BATCH_BYTES);
       const entities = started ? BULK_ENTITIES.filter(captured) : sessionEntities;
       const recentSince = started ? undefined : Date.now() - RECENT_CANCELLATION_MS;
       let bytes = 0;
       const candidates: Array<{ entity: SessionEntity; row_key: string }> = [];
       select: for (const entity of entities) {
         for (const row of seedCandidates(db, entity, sessionId, recentSince)) {
-          if (!started && bytes + row.bytes > HARD_BATCH_BYTES) throw new SessionTooBusy();
-          if (row.bytes > HARD_BATCH_BYTES) throw new Error(`Roaming row ${entity}/${row.row_key} exceeds the hard seed limit`);
-          if (started && candidates.length && bytes + row.bytes > target) break select;
+          if (!started && (bytes + row.bytes > (unproved ? SEED_PAGE_BYTES : HARD_BATCH_BYTES) ||
+              unproved && candidates.length >= SEED_PAGE_ROWS)) throw new SessionTooBusy();
+          if (row.bytes > (unproved ? SEED_PAGE_BYTES : HARD_BATCH_BYTES)) throw new Error(`Roaming row ${entity}/${row.row_key} exceeds the seed limit`);
+          if (started && candidates.length && (bytes + row.bytes > target || unproved && candidates.length >= SEED_PAGE_ROWS)) break select;
           candidates.push({ entity, row_key: row.row_key });
           bytes += row.bytes;
           if (started && bytes >= target) break select;
@@ -168,18 +175,21 @@ export function seedSession(db: Db, sessionId: string, epoch: number, key: Store
       {
         // Even a full ordinary page must validate the owner before committing membership.
         const remaining = target - bytes;
-        const page = ledgerSeedPage(db, { project: key, sessionId, epoch }, ordinary ? Math.max(1, remaining) : 1);
-        // A first row can exceed the soft limit only on an otherwise empty page.
-        const fits = !bytes || !page.rows.length || page.rows[0].bytes <= remaining;
+        const slots = unproved ? SEED_PAGE_ROWS - candidates.length : 256;
+        const page = ledgerSeedPage(db, { project: key, sessionId, epoch }, ordinary ? Math.max(1, remaining) : 1, Math.min(256, Math.max(1, slots)));
+        if (unproved && page.rows.some(row => row.bytes > SEED_PAGE_BYTES)) throw new Error("Ledger row exceeds the seed limit");
+        // A first row can exceed the soft target only on an otherwise empty page.
+        const fits = (!unproved || slots > 0 || !page.rows.length) && (!bytes || !page.rows.length || page.rows[0].bytes <= remaining);
         if (ordinary && fits) {
           for (const row of page.rows) appendSeed(db, row, sessionId, epoch);
         }
         complete = ordinary && fits && page.complete;
         markProgress(db, sessionId, LEDGER_ENTITIES, complete);
       }
-      if (complete && project) enrollment = closeNativeEnrollment(db, project, key, sessionId);
+      if (complete && project && !unproved) enrollment = closeNativeEnrollment(db, project, key, sessionId);
       return { complete, through: through(db) } as const;
     }).immediate();
+    result = unproved ? global!.raw.transaction(page).immediate() : page();
   } catch (error) {
     if (error instanceof SessionTooBusy) {
       return { complete: false, through: through(db), retryable: true, reason: "session too busy to seed" };

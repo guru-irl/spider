@@ -685,7 +685,7 @@ export async function handleMoveParticipantOperation(operation: Operation, journ
     for (const key of keys) if (storeScope(key) === "worktree") {
       let seeded;
       do {
-        seeded = seedSession(stores.open(key), id, home.epoch, key, participant.config.limits.targetBatchBytes);
+        seeded = seedSession(stores.open(key), id, home.epoch, key, participant.config.limits.targetBatchBytes, participant.globalDb);
         if (seeded.retryable) throw new MoveAdapterError("session-too-busy-to-seed");
         if (!seeded.complete) await yieldToLoop();
       } while (!seeded.complete);
@@ -972,7 +972,7 @@ async function activatePrepared(operation: Operation, prepared: PreparedMove, pa
       let seeded;
       do {
         if (!sameHome(sessionHome(participant.globalDb, home.sessionId), home) || !await participant.identityCurrent()) throw new MoveAdapterError("participant-home-mismatch");
-        seeded = seedSession(db, home.sessionId, home.epoch, key, participant.config.limits.targetBatchBytes);
+        seeded = seedSession(db, home.sessionId, home.epoch, key, participant.config.limits.targetBatchBytes, participant.globalDb);
         if (seeded.retryable) throw new MoveAdapterError("session-too-busy-to-seed");
         if (!seeded.complete) await yieldToLoop();
       } while (!seeded.complete);

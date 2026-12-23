@@ -12,7 +12,7 @@ import { canonicalScopedJson, portableEnvelope, readScopedStoreIdentity, scopedC
 import { assertHomeHistory } from "@spider/db-core/roam/upgrade-history";
 import { localEntries } from "@spider/db-core/roam/local-state";
 import { readSeedConflict, unresolvedDependencies, verifySeedHistory } from "@spider/db-core/roam/upgrade-readback";
-import { assertMoveBinding, assertPlannedStore, readAck, readPlan, readRelease, readRoot, readUpgrade, saveRelease } from "@spider/db-core/roam/upgrade-state";
+import { assertMoveBinding, assertPlannedStore, isPlanned, readAck, readPlan, readRelease, readRoot, readUpgrade, saveRelease } from "@spider/db-core/roam/upgrade-state";
 import type { Completion, Cut, HomeHistory, Pin, RootProof, Sha, StoreAck } from "@spider/db-core/roam/upgrade-contracts";
 import { assertPeerAdmitted, assertReleased, releaseNativeHolder } from "../ledger-upgrade-sync";
 import type { ExchangeSeed, GateStage, VerifyLedger } from "../ledger-upgrade-contracts";
@@ -298,9 +298,9 @@ function inspect(db: Db, access: LedgerAccess | undefined, request: RelocateRequ
     })();
     requireProof(new Set(pins.map(pin => pin.machine)).size === pins.length);
     requireProof(pins.some(pin => pin.machine === value.home.machine && pin.stream === value.home.stream && pin.instance === value.home.instance));
-    if (home) requireProof(pins.some(pin => pin.machine === home.machineId));
+    if (home) requireProof(isPlanned(plan, home.machineId, key));
     if (stage !== "initialize" && (stage !== "enter" || current)) {
-      requireProof(pins.some(pin => pin.machine === request.destinationMachine));
+      requireProof(isPlanned(plan, request.destinationMachine, key));
     }
     const participants = pins.map(receiver => {
       const ack = readAck(db, key, receiver.machine);

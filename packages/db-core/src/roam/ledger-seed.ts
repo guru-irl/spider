@@ -74,11 +74,11 @@ function checkOwner(db: Db, { project, sessionId, epoch }: LedgerSeedOwner): voi
  * are the durable cursor: a rollback or a read-only retry repeats the page.
  * The first row may exceed the soft byte target, never the hard batch limit.
  * Complete means no further unversioned rows after this page, not peer coverage. */
-export function ledgerSeedPage(db: Db, owner: LedgerSeedOwner, limit: number): {
+export function ledgerSeedPage(db: Db, owner: LedgerSeedOwner, limit: number, maxRows: number = PAGE_ROWS): {
   rows: LedgerSeedCandidate[]; complete: boolean;
 } {
   checkOwner(db, owner);
-  if (!Number.isSafeInteger(limit) || limit < 1) throw new Error("Invalid Ledger seed byte limit");
+  if (!Number.isSafeInteger(limit) || limit < 1 || !Number.isSafeInteger(maxRows) || maxRows < 1 || maxRows > PAGE_ROWS) throw new Error("Invalid Ledger seed page limit");
   const target = Math.min(limit, HARD_BATCH_BYTES);
   const rows: LedgerSeedCandidate[] = [];
   let bytes = 0;
@@ -91,14 +91,14 @@ export function ledgerSeedPage(db: Db, owner: LedgerSeedOwner, limit: number): {
         AND ${ledgerOwnerSql(ownership, "source", "session_id")} = ?
         AND NOT EXISTS (SELECT 1 FROM roam_versions v WHERE v.entity = ? AND v.row_key = source.${key})
       ORDER BY ${order[entity] ?? "source.rowid"} LIMIT ?`).safeIntegers().pluck()
-      .all(owner.project, owner.sessionId, entity, PAGE_ROWS - rows.length + 1);
+      .all(owner.project, owner.sessionId, entity, maxRows - rows.length + 1);
     if (!ids.length) continue;
     const projection = columns.map(column => `'${column}', ${column}`).join(", ");
     const read = db.prepare(`WITH portable AS MATERIALIZED (
         SELECT ${key} AS row_key, json_object(${projection}) AS body_json FROM ${table} WHERE rowid = ?
       ) SELECT row_key, body_json FROM portable WHERE length(CAST(body_json AS BLOB)) <= ?`);
     for (const id of ids) {
-      if (rows.length === PAGE_ROWS || bytes >= target) return { rows, complete: false };
+      if (rows.length === maxRows || bytes >= target) return { rows, complete: false };
       const row = read.get(id, HARD_BATCH_BYTES) as { row_key: string; body_json: string } | undefined;
       if (!row) throw new Error(`Ledger row in ${entity} exceeds the hard seed limit`);
       const size = Buffer.byteLength(row.body_json);

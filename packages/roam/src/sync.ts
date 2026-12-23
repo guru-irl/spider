@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { beginPhase, SyncTimings, type PeerSyncTiming, type SyncTiming } from "./sync-timing";
-import { readUpgrade } from "@spider/db-core/roam/upgrade-state";
+import { isPlanned, readUpgrade } from "@spider/db-core/roam/upgrade-state";
 import { assertDispatch, dispatchPeers } from "./peer-policy";
 import { assertPeerAdmitted, checkHub, checkReply, checkStep, checkDelivery, checkPrefixReady, GlobalProofFailures, HistoryRequired, proofFrameBytes, proveStore, sealedThrough, upgradePlan } from "./ledger-upgrade-sync";
 import type { Pin, Plan } from "@spider/db-core/roam/upgrade-contracts";
@@ -783,7 +783,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       }
       for (const key of keys) {
         if (blocked(key)) { gathered[key] = false; timings.skip(peer.machineId, key, "unreadable"); continue; }
-        if (planned && plan && !plan.holders.some(holder => holder.machine === peer.machineId && holder.key === key))
+        if (planned && plan && !isPlanned(plan, peer.machineId, key))
           timings.skip(peer.machineId, key, "not-in-plan");
         if (key !== "global" && !globalReady) { pulled = false; continue; }
         try {
@@ -1141,7 +1141,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       else {
         try {
           plan = upgradePlan(globalDb);
-          peers = plan ? dispatchPeers(config).filter(peer => plan!.holders.some(p => p.key === "global" && p.machine === peer.machineId)) : dispatchPeers(config);
+          peers = plan ? dispatchPeers(config).filter(peer => isPlanned(plan!, peer.machineId, "global")) : dispatchPeers(config);
         } catch { return [outcome(1, ledgerAdmissionUnavailable, "")]; }
       }
       if (machine && peers.length !== 1) return [outcome(2, "Machine is not enrolled", "")];

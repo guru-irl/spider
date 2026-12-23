@@ -629,7 +629,7 @@ export async function seedLocalPlacement(placement: SessionPlacement, epoch: num
       let through = -1;
       for (let batch = 1; ; batch++) {
         if (batch > 1 && checkHome) await checkHome();
-        const seeded = seedSession(db,placement.sessionId,epoch,key,options.limits.hardBatchBytes);
+        const seeded = seedSession(db,placement.sessionId,epoch,key,options.limits.hardBatchBytes,options.globalDb);
         if (seeded.complete) break;
         if (seeded.retryable || seeded.through <= through) throw new SessionSeedBusy("The session is too busy to prepare its capture rows.");
         if (batch === MAX_SEED_BATCHES) throw new SessionSeedBusy("The session has more capture rows to prepare.");

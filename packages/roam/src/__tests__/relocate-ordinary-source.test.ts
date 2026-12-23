@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, statSync, truncateSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createReplica } from "@spider/db-core/testutil";
 import { openDbAt, paths, registerProject, setGlobalDbPathForTests, writeRoamMachineRole } from "@spider/db-core";
@@ -9,8 +9,8 @@ import { DEFAULT_LIMITS, disabledIntercom } from "../contracts";
 import { openJournal } from "../journal";
 import { enableMemoryCapture } from "@spider/db-core/roam/seed";
 import { verifyStoreLink } from "@spider/db-core/roam/store-links";
-import { bindNativeMoveSource, inspectNativeMoveSource } from "../relocate/ordinary-source";
-import { contextMovingHome } from "../relocate/context-placement";
+import { bindNativeMoveSource, inspectNativeMoveSource, prepareNativeMoveSource } from "../relocate/ordinary-source";
+import { contextMovingHome, inspectContextSource } from "../relocate/context-placement";
 import { createHomeStore } from "../relocate/home";
 import { createRelocateAdapters } from "../relocate/adapters";
 import { inspectLocalSource } from "../relocate/local";
@@ -85,6 +85,36 @@ async function plan(f: ReturnType<typeof fixture>): Promise<{ plan: ContextReloc
   return { plan, moving: contextMovingHome(plan) };
 }
 describe("ordinary Mac source", () => {
+  it("refuses an oversized native transcript before initializing or stopping anything", async () => {
+    const f = fixture(), size = 1024 * 1024 * 1024 + 1;
+    truncateSync(f.file, size);
+    const beforeHomes = f.global.db.prepare("SELECT * FROM session_homes").all();
+    const beforeSessions = f.project.prepare("SELECT * FROM sessions").all();
+    const result = await prepareNativeMoveSource(sid, f.options);
+    expect(result).toMatchObject({ ok: false, refusal: {
+      message: expect.stringContaining(String(size)), nextStep: expect.stringMatching(/can't move yet/i),
+    } });
+    if (result.ok) throw new Error("Expected refusal");
+    expect(result.refusal.message).toContain(String(1024 * 1024 * 1024));
+    expect(f.global.db.prepare("SELECT * FROM session_homes").all()).toEqual(beforeHomes);
+    expect(f.project.prepare("SELECT * FROM sessions").all()).toEqual(beforeSessions);
+    expect(f.global.db.prepare("SELECT * FROM roam_store_links").all()).toEqual([]);
+    pristine(f);
+  });
+  it("accepts a transcript exactly at the configured size limit", async () => {
+    const f = fixture();
+    f.options.limits = { ...f.options.limits, sessionBytes: statSync(f.file).size };
+    expect(await inspectNativeMoveSource(sid, f.options)).toMatchObject({ ok: true });
+    pristine(f);
+  });
+  it("refuses an oversized already linked transcript during source inspection", async () => {
+    const f = fixture(), { plan: p } = await plan(f), size = 1024 * 1024 * 1024 + 1;
+    truncateSync(f.file, size);
+    const before = f.global.db.prepare("SELECT * FROM session_homes").all();
+    await expect(inspectContextSource(p.sourcePlacement, p.source, f.options)).rejects.toThrow(/1073741825.*1073741824.*can't move yet/i);
+    expect(f.global.db.prepare("SELECT * FROM session_homes").all()).toEqual(before);
+    expect(f.project.prepare("SELECT * FROM roam_sessions").all()).toEqual([]);
+  });
   it("discovers an ordinary session without enabling capture during check", async () => {
     const f = fixture(); pristine(f);
     const before = readFileSync(f.file), head = f.git("rev-parse", "HEAD");
@@ -238,7 +268,8 @@ describe("ordinary Mac source", () => {
     const changes = f.project.prepare("SELECT * FROM roam_changes").all();
     expect(await f.adapters.ports.stopSource(p, moving)).toEqual({ ok: true, value: undefined });
     expect(f.project.prepare("SELECT * FROM roam_changes").all()).toEqual(changes);
-    expect(await f.adapters.ports.pullSource(p)).toMatchObject({ ok: true, value: { session: { sessionId: sid } } });
+    const captured = await f.adapters.ports.pullSource(p);
+    expect(captured, JSON.stringify(captured)).toMatchObject({ ok: true, value: { session: { sessionId: sid } } });
   });
   it("reports retryable seed contention when capturing a stopped ordinary source", async () => {
     const f = fixture(), { plan: p, moving } = await plan(f);

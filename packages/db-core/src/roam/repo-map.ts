@@ -24,7 +24,7 @@ import { readRoamMachineRole } from "./machine-role";
 import { associateFolder, isPrivateStorePath, linkVerifiedStore, matchesSavedInodeAtSamePath, openLinkedStore, readStoreLink, verifyAssociatedFolder, verifyStoreLink, withStoreLinkFence, type StoreLink } from "./store-links";
 import { enforcePrivateSqliteMode, reserveSqliteFile } from "./sqlite-file";
 import { canonicalScopedJson, scopedFileIdentity } from "./scoped-prefix";
-import { assertPlannedStore, assertStoreMayCreate, bindNewPrivateStore, readUpgrade } from "./upgrade-state";
+import { assertPlannedStore, assertStartupUpgradeSafe, assertStoreMayCreate, bindNewPrivateStore, readUpgrade } from "./upgrade-state";
 import type { Home, MachineId, Scope, StoreKey } from "./types";
 
 interface Intent { kind: string; identity: string; target_path: string; store_key: StoreKey; command_json: string | null; attempt_id?: string }
@@ -48,8 +48,10 @@ function guardMappingFile(globalDb: Db, file: string, key: StoreKey): void {
   const snapshot = openDbReadOnly(file);
   if (!snapshot) throw new Error("Mapping destination disappeared");
   try {
-    if (Number(snapshot.pragma("user_version")) === SCHEMA_VERSION) assertPlannedStore(globalDb, key, snapshot);
-    else assertStoreMayCreate(globalDb, key);
+    if (Number(snapshot.pragma("user_version")) === SCHEMA_VERSION) {
+      assertStartupUpgradeSafe(snapshot, SCHEMA_VERSION, undefined, storeScope(key));
+      assertPlannedStore(globalDb, key, snapshot);
+    } else assertStoreMayCreate(globalDb, key);
   } finally { snapshot.close(); }
 }
 
@@ -526,7 +528,7 @@ export function ensurePrivateStoreLink(catalog: Db, key: StoreKey, machineId: Ma
           writeLocal(checked, "private-publication", key, undefined);
         }).immediate();
       }
-      assertPlannedStore(catalog, key, checked);
+      previous ? assertStartupUpgradeSafe(checked, SCHEMA_VERSION, machineId, scope) : assertPlannedStore(catalog, key, checked);
     } finally { checked.close(); }
     syncStorePath(file);
     syncStorePath(directory, true);

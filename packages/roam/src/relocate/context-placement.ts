@@ -19,6 +19,7 @@ import { assertMoveSpace, readMovePolicy, readMoveSpaceFloor, policyMissing, wit
 import { convertedLegacyArrival, isConvertedLegacyPlacement, recoverBoxLegacyLogicalPath } from "./context-cutover";
 import { nativeOriginRecord, readManagedPlacementValue } from "./local-records";
 import { assertBoxDepartureSpace } from "./box-departure";
+import { oversizedTranscript } from "./ordinary-source";
 import type { ContextRelocatePlan, MovingHome, PlacementV1, RelocateAdapterOptions, RelocateId, SessionId, SettledHome } from "./types";
 
 const decisions = "relocate-context-decision";
@@ -72,6 +73,9 @@ export async function inspectContextSource(placement: PlacementV1, home: Settled
   if (home.sessionId !== placement.sessionId || home.machineId !== placement.machineId) throw conflict("The source placement does not match the home.");
   if (readLocalArrival(options.journal, home, placement, convertedLegacyArrival(options.globalDb, home, placement))?.finalized === false)
     throw new MoveRefusal("start-pending", "Finish the committed arrival on this machine before moving it again.");
+  const file = lstatSync(placement.file);
+  if (file.isFile() && file.size > options.limits.sessionBytes)
+    throw new MoveRefusal("source-binding-unproved", oversizedTranscript(file.size, options.limits.sessionBytes).refusal.message);
   const transcript = await inspectSession(placement.file, home.sessionId, undefined, options.limits);
   if (realpathSync(placement.cwd) !== placement.cwd || realpathSync(placement.file) !== placement.file || transcript.cwd !== placement.cwd)
     throw conflict("The source transcript or working folder changed.");

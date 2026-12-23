@@ -43,7 +43,7 @@ A session's name is the latest `/name`. If there is none, it is the first line o
 
 ## Credits, tokens and pace
 
-Dashboard account and combined views use published rates. Automatic per-account corrections are not enabled. All accounts and the terminal can use the existing correction when there is a single compatible local account history. Calibration & data shows the available basis and coverage.
+Dashboard account and combined views use published rates. Automatic per-account corrections are not enabled. All accounts, the selected account and the terminal can use the existing correction when there is a single compatible local account history. Calibration & data shows the available basis and coverage.
 
 The 2026-10-04 snapshot of published rates applies from June 1, 2026, when GitHub moved Copilot to usage-based billing. These historical prices are estimates. They do not show that every rate stayed the same over that period. Calls before June 1 stay unpriced.
 
@@ -89,7 +89,7 @@ To turn the existing local correction back on, run `/spider config unset usage.c
 
 This page explains where the numbers come from and how healthy collection is. Times and buckets on this page are in UTC.
 
-- Correction shows the available factor, published estimate, account-counter delta, hours covered and correction status. Account views use published rates without a correction factor. Days with no counter data stay empty and are not filled with zero. Counter intervals are the spans that were observed. They are not billing split exactly by calendar day.
+- Correction shows the available factor, published estimate, account-counter delta, hours covered and correction status. Account views use published rates unless the single local account correction is available. Days with no counter data stay empty and are not filled with zero. Counter intervals are the spans that were observed. They are not billing split exactly by calendar day.
 - Rates lists the published credits per million tokens for input, cache read, cache write and output, with tiers and source dates. Unpriced models show call counts and reasons.
 - Ingestion shows the collector, the last ingest, the number of files tracked, today's calls and the error count. The collector can be this pi session, another pi session, the dashboard server, or none. Errors use redacted labels. Gaps include unpriced calls, compaction without a model attribution, and days without counter data.
 

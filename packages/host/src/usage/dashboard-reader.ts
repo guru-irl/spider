@@ -123,12 +123,14 @@ export function openDashboardReader(file: string, options: ReaderOptions): Dashb
             const resolved = resolveAccount(db, schemaVersion, currentRevision, account, policy?.aliases ?? options.accountAliases, image?.ready,
               () => terminalBinding(db, now).latest?.accountLogin);
             // An empty policy does not turn a single local history into a mixed view.
-            // Never take the global fit into a selected account or peer view.
             const single = peers.length === 0 && resolved.scope.kind === "all" && !db.prepare(`SELECT DISTINCT lower(trim(account_login))
               FROM counter_snapshots LIMIT 1 OFFSET 1`).get();
+            const binding = resolved.scope.kind === "account" && peers.length === 0 ? terminalBinding(db, now) : undefined;
+            const selectedLegacy = calibrationMode === "auto" && binding?.kind === "legacy" &&
+              !!resolved.sources.accountKey(binding.latest.accountLogin ?? null);
             const until = peers.length ? image?.coveredUntil ?? null : undefined;
             const ctx: DashboardQueryContext = { db, instanceId, ...resolved, now: () => now, rates, collectionThrough: until,
-              singleLocal: single, calibration: single ? calibration : publishedOnly, calibrationMode,
+              singleLocal: single, calibration: single || selectedLegacy ? calibration : publishedOnly, calibrationMode,
               monthlyBudget: single ? options.monthlyBudget : resolved.scope.kind === "account" && options.monthlyBudget ? () => {
                 const binding = terminalBinding(db, now);
                 if (!budgetOwner.observe(binding).budgetBound || !binding.latest) return;
@@ -150,7 +152,7 @@ export function openDashboardReader(file: string, options: ReaderOptions): Dashb
             if (single) return read({ ...ctx,
               legacyTerminal: schemaVersion >= 8 && calibrationMode === "auto" && terminalBinding(db, now).kind === "legacy" });
             // Per-account fitting is deferred; counter history still supplies pace.
-            return read(Object.freeze({ ...ctx, calibration: publishedOnly,
+            return read(Object.freeze({ ...ctx, legacyTerminal: !!selectedLegacy,
               accountIntervals: () => [], counterOnlyPace: true }));
           }).deferred();
         });

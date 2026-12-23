@@ -145,7 +145,11 @@ it('keeps the last good balance while a poll is pending or failed', async () => 
   expect(panel()).toMatchObject({ pace: { used: null, budget: null }, updatedAt: null });
 });
 
-it('keeps the single-period panel correction after the first new poll', async () => {
+it('keeps the panel correction across billing periods and after a new poll', async () => {
+  f.db.exec('DELETE FROM counter_snapshots');
+  f.ledger.insertCounter({ ts: START - 5 * DAY, creditsUsed: 20, accountLogin: 'fixture-account', resetDate: '2026-10-01', raw: {} });
+  for (let day = 1; day <= 3; day++) f.ledger.insertCounter({ ts: START + day * DAY,
+    creditsUsed: 1000 + (day - 1) * 150, accountLogin: 'fixture-account', resetDate: '2026-11-01', raw: {} });
   await boot();
   expect(panel()).toMatchObject({ monthCost: { credits: 5 }, pace: { used: 1300, ratePerDay: 150, budget: 5000 } });
   f.db.exec(`INSERT INTO poll_attempts(attempt_id,source_sequence,state,finished_at,sampled_at,login,credits_used,reset_date)

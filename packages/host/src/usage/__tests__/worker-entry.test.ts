@@ -737,9 +737,10 @@ it("publishes the last fresh balance even when the latest poll failed", async ()
   } finally { counter.release(); store.close(); }
 });
 
-it("keeps the footer correction after the first poll for one local period", async () => {
+it("keeps the footer correction across billing periods and after a poll", async () => {
   const c = command(), p = port(), store = openUsageLedger(c.roots.ledgerFile);
   try {
+    store.insertCounter({ ...seat, resetDate: "2026-10-01", ts: at - 5 * 86400000, creditsUsed: 20, raw: {} });
     store.apply(dashboardBatch([dashboardCall("corrected", { ts: at - 1000, price: { status: "priced", aic: 1000,
       components: { input: 1000, output: 0, cacheRead: 0, cacheWrite: 0 }, rateVersion: "fixture", tier: "base", confidence: "estimated" } })]));
     store.insertCounter({ ...seat, ts: at - 86400000, creditsUsed: 0, raw: {} });

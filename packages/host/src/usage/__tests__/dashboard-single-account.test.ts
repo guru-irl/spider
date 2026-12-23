@@ -16,6 +16,7 @@ it("keeps the previous budget, warning and correction for a single local login w
     rateVersion: "synthetic", tier: "base", confidence: "estimated",
   } });
   f.ledger.apply(dashboardBatch([call("one", M + D + 1), call("two", M + 2 * D + 1)]));
+  f.ledger.insertCounter({ ts: M - 5 * D, creditsUsed: 20, accountLogin: "synthetic-a", resetDate: "2026-10-01", raw: {} });
   for (const [ts, creditsUsed] of [[M + D, 1000], [M + 2 * D, 1150], [M + 3 * D, 1300]]) {
     f.ledger.insertCounter({ ts: ts!, creditsUsed: creditsUsed!, accountLogin: "synthetic-a", resetDate: "2026-11-01", raw: {} });
   }
@@ -31,6 +32,10 @@ it("keeps the previous budget, warning and correction for a single local login w
   const account = option.id;
   const selected = reader.snapshot(ctx => OVERVIEW_V4_ROUTES[0]!.handle(ctx, new URLSearchParams("range=month")) as OverviewDataV4, account);
   expect(selected.total.calls).toBe(0);
+  f.db.exec(`DELETE FROM history_dirty;
+    INSERT INTO account_assignments(occurrence,at,revision,kind,account,left_id,right_id)
+    SELECT occurrence,at,1,'inferred','synthetic-a','left','right' FROM call_occurrences`);
+  expect(reader.snapshot(ctx => OVERVIEW_V4_ROUTES[0]!.handle(ctx, new URLSearchParams("range=month")) as OverviewDataV4, account).total.credits).toBe(300);
   expect(selected.pace).toMatchObject({ used: 1300, rateSource: "counter", ratePerDay: 150 });
   expect(selected.pace.projected).not.toBeNull();
   expect(selected.showUnknownAccountHint).toBe(true);

@@ -491,8 +491,22 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
   },...machines};
   const ports:ExactRelocatePorts={...shared,journal,initialSource,check,contextOnlyMove:true,
     async prepareFirstMove(request, home) {
-      if (!hub || !options.config.enabled || !options.ledger || request.destinationMachine === sourceMachine ||
-          home && (home.machineId !== sourceMachine || home.state !== "running" || home.epoch !== 1 || home.moveId))
+      if (!hub || !options.config.enabled || !options.ledger) return { ok: true, value: undefined };
+      if (home && home.machineId !== sourceMachine && home.state === "running" && home.epoch === 1 && !home.moveId) {
+        try {
+          if ("manifest" in readUpgrade(options.globalDb)) {
+            const plan = readPlan(options.globalDb), root = request.sessionId;
+            const released = plan.holders.some(pin => pin.machine === plan.hub && pin.key.startsWith("worktree:") && readRelease(options.globalDb, pin.key, root));
+            const present = released || listStoreLinks(options.globalDb).some(link => link.key.startsWith("worktree:") &&
+              options.ledger!.open(link.key).prepare("SELECT 1 FROM sessions WHERE id=?").get(root));
+            if (!present) return refusal("home-unavailable", "This box session can't move yet. Nothing was stopped.",
+              "Keep the agent on the box. Moving new box folders is not supported yet.");
+          }
+        } catch { return refusal("home-unavailable", "The source store could not be checked. Nothing was stopped.",
+          "Keep the agent on the box and run spider roam doctor on the hub."); }
+      }
+      if (request.destinationMachine === sourceMachine || home &&
+          (home.machineId !== sourceMachine || home.state !== "running" || home.epoch !== 1 || home.moveId))
         return { ok: true, value: undefined };
       try {
         if (!("manifest" in readUpgrade(options.globalDb))) return { ok: true, value: undefined };

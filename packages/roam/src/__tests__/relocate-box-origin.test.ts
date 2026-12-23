@@ -1,10 +1,11 @@
-import { body, convertedFixture, sessionData } from "./relocate-converted-fixture";
+import { PARENT, body, convertedFixture, sessionData } from "./relocate-converted-fixture";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import { migrate, openDb } from "@spider/db-core";
 import { commitChange } from "@spider/ledger";
-import { BOX, HUB } from "../../../db-core/src/__tests__/fixtures/upgrade-plan";
+import { readRelease } from "@spider/db-core/roam/upgrade-state";
+import { BOX, HUB, WORK_KEY } from "../../../db-core/src/__tests__/fixtures/upgrade-plan";
 import type { SessionId } from "../relocate/types";
 
 async function boxSession() {
@@ -41,24 +42,18 @@ it("refuses an unprepared box-origin folder before stopping its owner", async ()
   const before = sessionData(projectFile, id);
   const result = await f.hub.services.relocate({ sessionId: id, destinationMachine: HUB });
   expect(result).toMatchObject({ ok: false, step: "check", home: { machineId: BOX, state: "running" },
-    refusal: { message: expect.stringMatching(/can't move yet/i), nextStep: expect.stringMatching(/proof.*incomplete|proof.*changed/i) } });
-  expect(f.stops).toEqual([]); expect(f.launches).toEqual([]);
+    refusal: { message: "This box session can't move yet. Nothing was stopped.",
+      nextStep: "Keep the agent on the box. Moving new box folders is not supported yet." } });
+  expect(f.calls).toEqual([]); expect(f.stops).toEqual([]); expect(f.launches).toEqual([]);
   expect(f.owners.get(id)?.map(owner => owner.machine)).toEqual([BOX]);
   expect(sessionData(projectFile, id)).toEqual(before);
 }, 90_000);
 
-// Expected failure: a box cannot yet join its new folder to the hub.
-it.fails("moves a new box-origin folder to the hub and back", async () => {
-  const { f, id, projectFile } = await boxSession();
-  const original = sessionData(projectFile, id);
-  const out = await f.hub.services.relocate({ sessionId: id, destinationMachine: HUB });
-  expect(out, JSON.stringify(out)).toMatchObject({ ok: true, value: { home: { machineId: HUB, state: "running" } } });
-  if (!out.ok || !("placement" in out.value)) throw new Error("Box session was not relocated");
-  const target = f.hub.options.ledger!.open(out.value.placement.stores[0]);
-  expect(sessionData(target.raw.name, id)).toEqual(original);
-  expect(f.owners.get(id)?.map(owner => owner.machine)).toEqual([HUB]);
-  const back = await f.hub.services.relocate({ sessionId: id, destinationMachine: BOX });
-  expect(back, JSON.stringify(back)).toMatchObject({ ok: true, value: { home: { machineId: BOX, state: "running" } } });
-  expect(f.owners.get(id)?.map(owner => owner.machine)).toEqual([BOX]);
-  expect(sessionData(projectFile, id)).toEqual(original);
+it("does not preempt the gate for a released planned box session", async () => {
+  const f = await convertedFixture();
+  expect(readRelease(f.hub.options.globalDb, WORK_KEY, PARENT)).toBeDefined();
+  const result = await f.hub.adapters.ports.prepareFirstMove!({ sessionId: PARENT, destinationMachine: HUB },
+    { sessionId: PARENT, machineId: BOX, epoch: 1, state: "running", destination: null, moveId: null, updatedAt: 0 });
+  expect(result).toEqual({ ok: true, value: undefined });
+  expect(f.stops).toEqual([]);
 }, 90_000);

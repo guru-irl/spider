@@ -188,7 +188,7 @@ it("projects plugin summaryModel into ingested rows without retaining other deta
 });
 
 // Mutants: drop a column, rowid, index, trigger or metadata during the v4 rebuild.
-it("upgrades a v4 fixture preserving every earlier row, rowid, index and metadata key", () => {
+it("upgrades a v4 fixture preserving rows, index keys and metadata", () => {
   const old = openDb(join(root, "v4.db"));
   try {
     old.exec(readFileSync(new URL("./fixtures/usage-v3.sql", import.meta.url), "utf8")); old.exec(USAGE_SCHEMA_V4); old.pragma("user_version=4");

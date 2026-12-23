@@ -5,8 +5,9 @@ import type { CounterSnapshot } from "./ledger.js";
 import { billingPeriod, computePace } from "./billing-pace.js";
 import { latestPaceCounter, projectAccountPace, readPaceHistoryFromDb } from "./pace-history.js";
 import { DAY_MS, invalidQuery, safeTimestamp, validateParams } from "./dashboard-selection.js";
-import { flowFromCube, modelRows, readUsageCube, sessionRows, utcCubeTotal, type UsageCube } from "./query-redesign-shared.js";
+import { flowFromCube, modelRows, readCorrectedTotal, readUsageCube, sessionRows, type UsageCube } from "./query-redesign-shared.js";
 import { sourcesFor } from "./account-scope.js";
+import { selectedPredicate, selectionCtes, storedSelection } from "./schema.js";
 import { resolveRange, timeBuckets } from "./time-buckets.js";
 
 const RANGE_PARAMS = ["range", "from", "to", "tz", "unit", "buckets"];
@@ -111,24 +112,29 @@ function unpricedReasons(ctx: DashboardQueryContext, cube: UsageCube, query: Ran
   if (cube.selectedTotal.unpricedCalls === 0) return [];
   const selected = new Set(query.buckets), pieces = cube.buckets.filter(bucket => !selected.size || selected.has(bucket.key))
     .map(({ start, end }) => ({ start, end }));
-  const selection = sourcesFor(ctx).countedUsageSql("c.ts>=? AND c.ts<?", "c.ts,c.price_status,c.unpriced_reason,c.run_id,c.is_report,c.source_file", "calls_period_read");
-  return ctx.db.prepare(`WITH counted AS MATERIALIZED (${selection}),
-    pieces AS (SELECT json_extract(value,'$.start') AS start,json_extract(value,'$.end') AS end FROM json_each(?))
+  const sources = sourcesFor(ctx), prefix = sources.projected ? "" : `RECURSIVE ${selectionCtes},`;
+  const from = sources.projected ? `${sources.calls} c` : "calls c INDEXED BY calls_period_read";
+  const selectedSql = sources.projected ? "1" : `${selectedPredicate("c", storedSelection(ctx.db))} AND ${sources.callPredicate("c")}`;
+  return ctx.db.prepare(`WITH ${prefix}
+    pieces AS MATERIALIZED (SELECT json_extract(value,'$.start') AS start,json_extract(value,'$.end') AS end FROM json_each(?))
     SELECT CASE WHEN c.unpriced_reason IN ('unknown-model','unsupported-provider','missing-attribution','no-rate-at-time','invalid-usage','reported-cost-zero')
       THEN c.unpriced_reason ELSE 'unavailable' END AS reason,COUNT(*) AS calls
-    FROM counted c JOIN pieces p ON c.ts>=p.start AND c.ts<p.end
-    WHERE c.price_status='unpriced' GROUP BY reason ORDER BY calls DESC,reason`).all(query.from, query.to, JSON.stringify(pieces)) as OverviewDataV4["unpriced"];
+    FROM pieces p CROSS JOIN ${from} WHERE c.ts>=p.start AND c.ts<p.end AND c.price_status='unpriced' AND ${selectedSql}
+    GROUP BY reason ORDER BY calls DESC,reason`).all(JSON.stringify(pieces)) as OverviewDataV4["unpriced"];
 }
 function overview(ctx: DashboardQueryContext, query: RangeQuery, now: number, snapshots: readonly CounterSnapshot[]): OverviewDataV4 {
   const billing = computePace({ now, snapshots, budget: undefined, correctedMonth: null, correctedWindow: null }).period;
   const month: RangeQuery = { range: "custom", from: billing.start, to: now, tz: "UTC", unit: "credits", buckets: [] };
   const window = { ...month, from: Math.max(billing.start, now - 7 * DAY_MS) };
   const matches = (period: RangeQuery) => query.from === period.from && query.to === period.to;
-  const cube = readUsageCube(ctx, query, undefined, matches(month) || matches(window)), models = modelsWithNotes(cube, query);
-  const utc = utcCubeTotal(cube);
-  const monthCredits = matches(month) && utc !== undefined ? utc : readUsageCube(ctx, month).total.credits;
+  const cube = readUsageCube(ctx, query), models = modelsWithNotes(cube, query);
+  // Published prices are independent of display buckets or time zone.
+  const reusable = ctx.counterOnlyPace ? cube.total.credits : undefined;
+  const total = (period: RangeQuery) => ctx.counterOnlyPace ? readCorrectedTotal(ctx, { start: period.from, end: period.to })
+    : readUsageCube(ctx, period).total.credits;
+  const monthCredits = matches(month) && reusable !== undefined ? reusable : total(month);
   const windowCredits = window.from === month.from ? monthCredits
-    : matches(window) && utc !== undefined ? utc : readUsageCube(ctx, window).total.credits;
+    : matches(window) && reusable !== undefined ? reusable : total(window);
   const base = computePace({ now, snapshots, budget: !ctx.sources || ctx.singleLocal || ctx.scope?.kind === "account" ? ctx.monthlyBudget?.() : undefined,
     correctedMonth: monthCredits, correctedWindow: windowCredits });
   const pace = projectAccountPace(ctx, base, { start: window.from, end: now });

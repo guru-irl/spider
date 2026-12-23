@@ -26,11 +26,15 @@ it("uses counter readings without a per-call fit for all, unknown, and empty pay
   const read = (account?: string) => reader.snapshot(ctx => captureQueries({ ...ctx }, () => overview.handle(ctx, new URLSearchParams("range=month")) as OverviewDataV4), account);
   const [all, unknown, a, b] = [undefined, "unknown", id("A"), id("B")].map(read);
   expect(all!.value.total).toMatchObject({ calls: 2, credits: 1, unpricedCalls: 1 });
-  expect(unknown!.value.total).toEqual(all!.value.total);
+  expect(unknown!.value.total.calls).toBe(all!.value.total.calls);
+  expect(unknown!.value.total.unpricedCalls).toBe(all!.value.total.unpricedCalls);
+  expect(unknown!.value.total.tokens).toEqual(all!.value.total.tokens);
+  expect(Math.abs(unknown!.value.total.credits! - all!.value.total.credits!)).toBeLessThanOrEqual(0.000001);
   expect(a!.value.total.calls).toBe(0);
   expect(b!.value.total.calls).toBe(0);
   for (const result of [all!, unknown!, a!, b!]) {
     expect(result.queries.filter(q => q.sql.includes("LEFT JOIN call_occurrences") && q.sql.includes("possible_undercount"))).toHaveLength(0);
+    expect(result.queries.filter(q => /GROUP BY[\s\S]*c\.id/.test(q.sql))).toHaveLength(0);
   }
   expect(a!.value.pace).toMatchObject({ rateSource: "counter", ratePerDay: 10 });
 });

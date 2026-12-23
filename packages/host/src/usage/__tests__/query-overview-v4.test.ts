@@ -286,11 +286,9 @@ it("uses bounded indexed canonical reads for the range and unpriced reasons", ()
   expect(plans.length).toBeGreaterThanOrEqual(4);
   for (const plan of plans) {
     const steps = original(`EXPLAIN QUERY PLAN ${plan.sql}`).all(...plan.args) as { id: number; parent: number; detail: string }[];
-    const window = steps.find(step => step.detail === "MATERIALIZE window") ?? steps.find(step => step.detail === "MATERIALIZE counted");
-    expect(window).toBeDefined();
-    // Other c aliases scan bounded materialized CTEs, not the raw calls table.
-    const rawReads = steps.filter(step => step.parent === window!.id && /(?:SCAN|SEARCH) c\b/.test(step.detail));
+    const rawReads = steps.filter(step => /SEARCH c USING (?:COVERING )?INDEX calls_period_read/.test(step.detail));
     expect(rawReads).toHaveLength(1);
-    expect(rawReads[0]!.detail).toMatch(/SEARCH c USING (?:COVERING )?INDEX calls_period_read.*ts>\?.*ts<\?/);
+    expect(rawReads[0]!.detail).toMatch(/ts>\?.*ts<\?/);
+    if (plan.sql.includes("c.unpriced_reason")) expect(steps.some(step => step.detail === "MATERIALIZE window")).toBe(false);
   }
 });

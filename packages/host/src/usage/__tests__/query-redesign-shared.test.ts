@@ -111,7 +111,7 @@ it("two years and components have bounded calibration batches and indexed ranges
  for(const [ends] of many.mock.calls){expect(ends.length).toBeLessThanOrEqual(200);expect(Math.max(...ends)-Math.min(...ends)).toBeLessThanOrEqual(366*D);}
  const sql=prepare.mock.calls.map(([s])=>s).find(s=>s.includes("calls_period_read") && s.includes("json_each"))!;
  expect(sql).toBeTruthy();
- const plan=ctx.db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(S,S+93*D,JSON.stringify([{key:S,start:S,end:S+D,endpoint:S+D-1}]));
+ const plan=ctx.db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(JSON.stringify([{key:S,start:S,end:S+D,endpoint:S+D-1}]));
  expect(JSON.stringify(plan)).toMatch(/calls_period_read.*ts>.*ts</);
  for(const [statement] of prepare.mock.calls.filter(([s])=>s.includes("calls_session_read") && s.includes("json_each(?)"))) {
    const bindings=statement.includes("json_each(?)")?[JSON.stringify(["parent-session"])]:[];

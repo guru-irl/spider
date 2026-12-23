@@ -310,7 +310,7 @@ export function chargeFactors(ctx: DashboardQueryContext, rows: readonly Charge[
     const legacy = factors(ctx, rows.map(row => row.endpoint));
     return row => legacy.get(row.endpoint)!;
   }
-  if (ctx.counterOnlyPace || !splitCharges(ctx)) return () => 1;
+  if (!splitCharges(ctx)) return () => 1;
   const keys = sources.chargeKeys(rows.flatMap(row => row.id !== null && row.credits !== null ? [row.id] : []));
   const now = ctx.now();
   return ({ id, ts, credits, endpoint }) => {
@@ -324,7 +324,6 @@ export function chargeFactors(ctx: DashboardQueryContext, rows: readonly Charge[
 export { factors as readCorrectionFactors };
 type Aggregate = Charge & { bucketKey:number; sessionId:string|null; runId:string|null; actor:string; role:string|null; agent:string|null; model:string|null; lastActive:number;
   calls:number; unpricedCalls:number; input:number; cacheRead:number; cacheWrite:number; output:number; cacheWrite1h:number|null; reasoning:number|null };
-const projection = ["ts","session_id","run_id","actor","role","agent","model","aic","input","cache_read","cache_write","output","cache_write_1h","reasoning","price_status"].map(c=>`c.${c}`).join(",");
 function valueFrom(row:Aggregate, factor:number):Value {
   const prompt=row.input+row.cacheRead+row.cacheWrite;
   return {credits:row.credits===null ? null : row.credits*factor,calls:row.calls,unpricedCalls:row.unpricedCalls,
@@ -336,18 +335,16 @@ function flowRole(actor:string, role:string|null, agent:string|null):FlowRole {
   if(actor!=="subagent") return "own";
   return runRoleGroup(role, agent);
 }
-type CubeContext = { ctx:DashboardQueryContext; selected:Set<number>; activity:Map<string|null,Map<number,number>>; ownership:Ownership; unit:RangeQuery["unit"]; utcTotal?: number | null };
+type CubeContext = { ctx:DashboardQueryContext; selected:Set<number>; activity:Map<string|null,Map<number,number>>; ownership:Ownership; unit:RangeQuery["unit"] };
 const cubeContexts = new WeakMap<UsageCube,CubeContext>();
-export function utcCubeTotal(cube: UsageCube): number | null | undefined { return cubeContexts.get(cube)?.utcTotal; }
 // Optional scope is retained as the differential reference for indexed Session queries.
-export function readUsageCube(ctx:DashboardQueryContext, query:RangeQuery, scope?:{sessionId:string}, exactUtcTotal = false):UsageCube {
+export function readUsageCube(ctx:DashboardQueryContext, query:RangeQuery, scope?:{sessionId:string}):UsageCube {
   if(!safeTimestamp(query.from) || !safeTimestamp(query.to) || query.to<query.from || (!scope && query.to-query.from>93*DAY_MS)) invalidQuery();
   const tz=normalizeTimeZone(query.tz), size=query.to-query.from<=2*DAY_MS ? "hour":"day";
   const sources = sourcesFor(ctx), split = splitCharges(ctx);
   const boundaries=timeBuckets({start:query.from,end:query.to},tz,size);
   const data: Ownership = sources.emptyCalls ? { sessions: new Map(), runs: new Map(), visibleRuns: new Map(), humans: new Set(), childRuns: new Map(), loaded: new Set() } : ownership(ctx);
   const rows:UsageCube["rows"][number][]=[], activity=new Map<string|null,Map<number,number>>();
-  const utcRows: Aggregate[] | undefined = exactUtcTotal && ctx.counterOnlyPace && !scope ? [] : undefined;
   // Whole sessions can span years. Keep SQL JSON sets and fitting windows bounded.
   for(let start=query.from;!sources.emptyCalls && start<query.to;) {
     const end=Math.min(query.to,start+93*DAY_MS);
@@ -356,32 +353,23 @@ export function readUsageCube(ctx:DashboardQueryContext, query:RangeQuery, scope
       let at=Math.max(start,bucket.start), stop=Math.min(end,bucket.end);
       while(at<stop) {const next=Math.min(stop,(Math.floor(at/DAY_MS)+1)*DAY_MS);pieces.push({key:bucket.key,start:at,end:next,endpoint:(Math.floor(at/DAY_MS)+1)*DAY_MS});at=next;}
     }
-    const columns = split ? `c.id,${projection}` : projection;
-    // Cubes consume canonical rows, not their overlap/undercount annotations.
-    const counted = sources.projected ? `SELECT ${columns} FROM ${sources.calls} c WHERE c.ts>=? AND c.ts<?`
-      : `WITH RECURSIVE ${selectionCtes} SELECT ${columns} FROM calls c INDEXED BY calls_period_read
-        WHERE c.ts>=? AND c.ts<? AND ${selectedPredicate("c", storedSelection(ctx.db))} AND ${sources.callPredicate("c")}`;
-    const utcGroup = utcRows && !split ? ` UNION ALL
-      SELECT NULL AS id,NULL AS ts,(CAST(c.ts / ${size === "hour" ? 3600000 : DAY_MS} AS INTEGER)*${size === "hour" ? 3600000 : DAY_MS}) AS bucketKey,
-        (CAST(c.ts / ${DAY_MS} AS INTEGER)+1)*${DAY_MS} AS endpoint,c.session_id AS sessionId,c.run_id AS runId,c.actor,c.role,c.agent,c.model,MAX(c.ts) AS lastActive,
-        SUM(c.aic) AS credits,COUNT(*) AS calls,SUM(c.price_status='unpriced') AS unpricedCalls,
-        SUM(c.input) AS input,SUM(c.cache_read) AS cacheRead,SUM(c.cache_write) AS cacheWrite,SUM(c.output) AS output,
-        SUM(c.cache_write_1h) AS cacheWrite1h,SUM(c.reasoning) AS reasoning,1 AS utc
-      FROM counted c GROUP BY bucketKey,endpoint,c.session_id,c.run_id,c.actor,c.role,c.agent,c.model` : "";
-    const grouped=ctx.db.prepare(`WITH counted AS MATERIALIZED (${counted}),
+    // A piece is bounded by both a display bucket and a UTC day. Seek each
+    // disjoint piece directly rather than scanning the whole window for each.
+    const prefix = sources.projected ? "" : `RECURSIVE ${selectionCtes},`;
+    const from = sources.projected ? `${sources.calls} c` : "calls c INDEXED BY calls_period_read";
+    const selected = sources.projected ? "1" : `${selectedPredicate("c", storedSelection(ctx.db))} AND ${sources.callPredicate("c")}`;
+    const grouped=ctx.db.prepare(`WITH ${prefix}
       pieces AS MATERIALIZED (SELECT json_extract(value,'$.key') AS bucketKey,json_extract(value,'$.start') AS start,
         json_extract(value,'$.end') AS end,json_extract(value,'$.endpoint') AS endpoint FROM json_each(?))
       SELECT ${split ? "c.id,c.ts" : "NULL AS id,NULL AS ts"},p.bucketKey,p.endpoint,c.session_id AS sessionId,c.run_id AS runId,c.actor,c.role,c.agent,c.model,MAX(c.ts) AS lastActive,
         SUM(c.aic) AS credits,COUNT(*) AS calls,SUM(c.price_status='unpriced') AS unpricedCalls,
         SUM(c.input) AS input,SUM(c.cache_read) AS cacheRead,SUM(c.cache_write) AS cacheWrite,SUM(c.output) AS output,
-        SUM(c.cache_write_1h) AS cacheWrite1h,SUM(c.reasoning) AS reasoning,0 AS utc
-      FROM counted c JOIN pieces p ON c.ts>=p.start AND c.ts<p.end
-      GROUP BY p.bucketKey,p.endpoint,c.session_id,c.run_id,c.actor,c.role,c.agent,c.model${split ? ",c.id" : ""}${utcGroup}`).all(start,end,JSON.stringify(pieces)) as (Aggregate & { utc: number })[];
-    const localRows = grouped.filter(row => !row.utc);
-    ownership(ctx, localRows.flatMap(r=>r.sessionId===null ? [] : [r.sessionId]));
-    if (utcRows) utcRows.push(...(split ? localRows : grouped.filter(row => row.utc)));
-    const correction = chargeFactors(ctx, localRows);
-    for(const row of localRows) {
+        SUM(c.cache_write_1h) AS cacheWrite1h,SUM(c.reasoning) AS reasoning
+      FROM pieces p CROSS JOIN ${from} WHERE c.ts>=p.start AND c.ts<p.end AND ${selected}
+      GROUP BY p.bucketKey,p.endpoint,c.session_id,c.run_id,c.actor,c.role,c.agent,c.model${split ? ",c.id" : ""}`).all(JSON.stringify(pieces)) as Aggregate[];
+    ownership(ctx, grouped.flatMap(r=>r.sessionId===null ? [] : [r.sessionId]));
+    const correction = chargeFactors(ctx, grouped);
+    for(const row of grouped) {
       const owner=ownerFrom(data,row.sessionId,row.runId);
       if(scope && (scope.sessionId===UNATTRIBUTED_SESSION_ID ? owner!==null : owner!==scope.sessionId)) continue;
       const metadata=row.runId===null ? undefined : data.visibleRuns.get(row.runId);
@@ -399,20 +387,7 @@ export function readUsageCube(ctx:DashboardQueryContext, query:RangeQuery, scope
     return {...b,label:formatter.format(b.key),total:sumValues(bucketRows.map(r=>r.value)),models};
   });
   const total=sumValues(rows.map(r=>r.value)), selectedTotal=sumValues(rows.filter(r=>!selected.size || selected.has(r.bucketKey)).map(r=>r.value));
-  let utcTotal: number | null | undefined;
-  if (utcRows) {
-    // SQLite groups in BINARY order. Reproduce the UTC cube's row order so
-    // floating-point summation is bit-identical without a second call scan.
-    const strings = new Map<string, Buffer>();
-    const bytes = (value: string) => { let found = strings.get(value); if (!found) strings.set(value, found = Buffer.from(value)); return found; };
-    const compare = (a: string | null, b: string | null) => a === b ? 0 : a === null ? -1 : b === null ? 1 : Buffer.compare(bytes(a), bytes(b));
-    const sizeMs = query.to-query.from<=2*DAY_MS ? 3600000 : DAY_MS;
-    utcRows.sort((a,b) => (split ? Math.floor(a.ts! / sizeMs)-Math.floor(b.ts! / sizeMs) : a.bucketKey-b.bucketKey) || a.endpoint-b.endpoint ||
-      compare(a.sessionId,b.sessionId) || compare(a.runId,b.runId) || compare(a.actor,b.actor) || compare(a.role,b.role) ||
-      compare(a.agent,b.agent) || compare(a.model,b.model) || compare(a.id,b.id));
-    utcTotal = nullableSum(utcRows.map(row => row.credits));
-  }
-  const cube={total,selectedTotal,buckets,rows};cubeContexts.set(cube,{ctx,selected,activity,ownership:data,unit:query.unit,utcTotal});return cube;
+  const cube={total,selectedTotal,buckets,rows};cubeContexts.set(cube,{ctx,selected,activity,ownership:data,unit:query.unit});return cube;
 }
 const sessionCubeStyles = new WeakMap<UsageCube, ReadonlyMap<string, ModelStyle>>();
 /** UTC-day aggregates over identity-indexed candidates, without lifetime local

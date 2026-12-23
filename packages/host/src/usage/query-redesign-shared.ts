@@ -56,20 +56,33 @@ function ownership(ctx: DashboardQueryContext, candidates: readonly string[] = [
   const parents = sources.scope.kind === "all" ? calls : sources.projected
     ? { ...calls, from: "usage_projected_calls c" }
     : { ...calls, selected: selectedPredicate("c", storedSelection(ctx.db)) };
+  const ownerIndex = !sources.projected && Number(ctx.db.pragma("user_version")) >= 10;
   for (let i = 0; i < ids.length; i += 200) {
     const chunk = ids.slice(i, i + 200), json = JSON.stringify(chunk);
-    const own = ctx.db.prepare(`${parents.prefix} SELECT DISTINCT c.session_id AS id FROM ${parents.from}
+    // A native transcript with no run cannot be a report or be covered by one.
+    // EXISTS stops at the first qualifying index entry for each identity.
+    const ownSql = ownerIndex ? `SELECT value AS id FROM json_each(?) WHERE EXISTS (
+      SELECT 1 FROM calls c WHERE c.session_id=value AND c.run_id IS NULL AND c.copied=0 AND c.source_kind='transcript'
+        AND c.actor IN ('parent','compaction','aux','warmer') AND c.selection_shadowed=0)`
+      : `${parents.prefix} SELECT DISTINCT c.session_id AS id FROM ${parents.from}
       WHERE c.session_id IN (SELECT value FROM json_each(?)) AND c.run_id IS NULL AND c.copied=0 AND c.source_kind='transcript'
-        AND c.actor IN ('parent','compaction','aux','warmer') AND ${parents.selected}`).all(json) as { id: string }[];
+        AND c.actor IN ('parent','compaction','aux','warmer') AND ${parents.selected}`;
+    const own = ctx.db.prepare(ownSql).all(json) as { id: string }[];
     const nativeHumans = new Set(own.map(row => row.id));
     for (const id of chunk) {
       if (data.sessions.get(id)?.owner === null || (!data.sessions.has(id) && nativeHumans.has(id))) data.humans.add(id);
       data.loaded.add(id);
     }
-    const children = ctx.db.prepare(`${calls.prefix}
-      SELECT DISTINCT c.session_id AS session,c.run_id AS run FROM ${calls.from}
+    // A transcript is never a report (enforced by the calls schema). Its run
+    // is selected unless a report covers it, just as in selectedPredicate.
+    const childSql = ownerIndex ? `WITH RECURSIVE ${selectionCtes}
+      SELECT DISTINCT c.session_id AS session,c.run_id AS run FROM calls c
       WHERE c.session_id IN (SELECT value FROM json_each(?)) AND c.run_id IS NOT NULL AND c.copied=0 AND c.source_kind='transcript'
-        AND ${calls.selected}`).all(json) as {session: string; run: string}[];
+        AND c.selection_shadowed=0 AND c.run_id NOT IN (SELECT id FROM covered) AND ${sources.callPredicate("c")}`
+      : `${calls.prefix} SELECT DISTINCT c.session_id AS session,c.run_id AS run FROM ${calls.from}
+      WHERE c.session_id IN (SELECT value FROM json_each(?)) AND c.run_id IS NOT NULL AND c.copied=0 AND c.source_kind='transcript'
+        AND ${calls.selected}`;
+    const children = ctx.db.prepare(childSql).all(json) as {session: string; run: string}[];
     for (const row of children) {
       const runs = data.childRuns.get(row.session) ?? new Set<string>(); runs.add(row.run); data.childRuns.set(row.session, runs);
       if (!nativeHumans.has(row.session)) data.humans.delete(row.session);

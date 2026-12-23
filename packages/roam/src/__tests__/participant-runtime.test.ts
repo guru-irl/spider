@@ -16,7 +16,6 @@ import { createSessionLeases } from "@spider/herdr/sessions/lease";
 import { createProcessPresence } from "@spider/herdr/sessions/presence";
 import { withProcessLock } from "@spider/herdr/sessions/registry";
 import { createParticipantSupervisor } from "../participant-supervisor";
-import { watchSupervisorCatalog } from "../supervisor-catalog";
 import { recordReadiness } from "../session-control";
 import { readLocal, writeLocal } from "@spider/db-core/roam/local-state";
 import { EventEmitter } from "node:events";
@@ -230,8 +229,12 @@ it("hub readiness is advertised only for the matching live launch owner", async 
 }, 5000);
 
 it("a directory hint re-reads durable intent before the periodic sweep", async () => {
+  const createEvents = productionSupervisor.createSupervisorEvents;
   const f = fixture(); await handleSessionOperation(f.operation, f.ports, { wake: async () => {} });
   const file = f.global.db.raw.name;
+  const core: Parameters<typeof createEvents>[1] = { events: () => ({
+    ready: Promise.resolve(), async lookup() { return null; }, subscribe: () => () => {}, dispose() {},
+  }) };
   let hint: ((event: string, name: string) => void) | undefined;
   const closed = vi.fn();
   const watch = vi.spyOn(nodeFs, "watch").mockImplementation(((path: string, _options: unknown, listener: typeof hint) => {
@@ -245,7 +248,7 @@ it("a directory hint re-reads durable intent before the periodic sweep", async (
   const registered = new Promise<void>(resolve => { ready = resolve; });
   const stopped = new Promise<void>(resolve => { finish = resolve; });
   const events = { subscribe(listener: () => void) {
-    return watchSupervisorCatalog(file, () => { listener(); ready(); });
+    return createEvents(file, core).subscribe(() => { listener(); ready(); });
   } };
   const stops: string[] = [];
   const supervisor = createParticipantSupervisor({ root: f.global.root, agent: f.ports, events,
@@ -268,23 +271,25 @@ it("a directory hint re-reads durable intent before the periodic sweep", async (
   expect(closed).toHaveBeenCalledOnce();
 }, 5000);
 
-it("event notifications trigger crash reconciliation without waiting for the sweep", async () => {
+it("core events trigger crash reconciliation without waiting for the sweep", async () => {
+  const createEvents = productionSupervisor.createSupervisorEvents;
+  expect(createEvents).toBeTypeOf("function");
   const f = fixture(); await handleSessionOperation(f.operation, f.ports, { wake: async () => {} });
-  const listeners = new Set<() => void>();
-  const events = { subscribe(listener: () => void) { listeners.add(listener); return () => { listeners.delete(listener); }; } };
+  const listeners = new Set<(event: never) => void>();
+  const core = { events() { return { subscribe(listener: (event: never) => void) { listeners.add(listener); return () => listeners.delete(listener); }, dispose() {} }; } };
   let now = 1, owner: import("@spider/db-core/roam/types").Probe = { kind: "live", identity: { bootId: "boot-1", pid: 123, startTime: "start-1" } };
   let scheduled!: () => void, launched!: () => void;
   const crashScheduled = new Promise<void>(resolve => { scheduled = resolve; }), didLaunch = new Promise<void>(resolve => { launched = resolve; });
   let launches = 0;
-  const supervisor = createParticipantSupervisor({ root: f.global.root, agent: f.ports, events,
+  const supervisor = createParticipantSupervisor({ root: f.global.root, agent: f.ports, events: createEvents(f.global.db.raw.name, core as never),
     clock: { now: () => now, later(delay) { if (delay === 5000) scheduled(); return () => {}; } }, owner: async () => owner,
     diagnostics: async () => [], stop: async () => ({ kind: "absent" }), notify: async () => {},
     async launch(intent, operationId) { launches++; launched(); return { code: 3, reason: "pending", operationId, home: null, epoch: intent.epoch, repairCommand: null, value: null }; } });
   try {
     supervisor.start(); await supervisor.reconcile(); owner = { kind: "absent" };
-    for (const listener of listeners) listener();
+    for (const listener of listeners) listener({ type: "finished" } as never);
     await expect(waitForHint(crashScheduled)).resolves.toBeUndefined(); now += 5000;
-    for (const listener of listeners) listener();
+    for (const listener of listeners) listener({ type: "snapshot" } as never);
     await expect(waitForHint(didLaunch)).resolves.toBeUndefined();
     expect(launches).toBe(1);
   } finally { await supervisor.stop(); }

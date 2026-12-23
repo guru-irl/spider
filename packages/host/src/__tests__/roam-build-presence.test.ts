@@ -33,44 +33,20 @@ function makeRoot(): string {
   return root;
 }
 
-it("records the actual loaded build for a non-HC top-level session", async () => {
-  const base = makeRoot(), cwd = join(base, "workspace"), globalRoot = join(base, "global");
-  mkdirSync(cwd, { recursive: true }); mkdirSync(globalRoot, { recursive: true, mode: 0o700 });
-  execFileSync("git", ["init", "-q", cwd]);
-  vi.stubEnv("GIT_CEILING_DIRECTORIES", base); vi.stubEnv("PI_SUBAGENT_CHILD", "0");
-  vi.stubEnv("HC_TERMINAL_ID", "");
-  paths.globalRoot = globalRoot; vi.stubEnv("SPIDER_GLOBAL_ROOT", globalRoot); setGlobalDbPathForTests(join(globalRoot, "spider.db"));
-  const global = openDbAt(join(globalRoot, "spider.db"), "global"); global.close();
-  const file = join(base, "session.jsonl");
-  writeFileSync(file, JSON.stringify({ type: "session", version: 3, id: "local-session", cwd }) + "\n");
-  const hooks = new Map<string, Array<(event: any, ctx: any) => unknown>>();
-  const pi = {
-    on(name: string, handler: (event: any, ctx: any) => unknown) { hooks.set(name, [...hooks.get(name) ?? [], handler]); return () => {}; },
-    registerTool() {}, registerCommand() {}, registerShortcut() {}, registerMessageRenderer() {}, registerEntryRenderer() {},
-    getSessionName: () => null, sendMessage() {}, sendUserMessage() {}, appendEntry() {},
-  };
-  const ctx = { cwd, mode: "tui", hasUI: false, ui: { notify() {} }, abort() {}, isIdle: () => true,
-    sessionManager: { getSessionId: () => "local-session", getSessionFile: () => file, getSessionName: () => null, getEntries: () => [], getBranch: () => [] } };
-  vi.spyOn(HostEmbeddingRuntime.prototype, "start").mockImplementation(() => {});
-  spiderExtension(withPiEvents(pi as never), hostUnitPorts);
-  for (const handler of hooks.get("session_start") ?? []) await handler({ reason: "resume" }, ctx);
-  const entries = await createProcessPresence(join(globalRoot, "herdr")).list();
-  const own = entries.find(entry => entry.pid === process.pid && entry.sessionId === "local-session");
-  for (const handler of hooks.get("session_shutdown") ?? []) await handler({ reason: "quit" }, ctx);
-  expect(own).toMatchObject({ kind: "top-level", hcAddress: null, build: LOADED_BUILD, capabilities: { roamSchema: 15 } });
-}, 5000);
-
-it("a refused non-HC session advertises its build but does not reserve the file", async () => {
+it.each([
+  ["records the actual loaded build for a non-HC top-level session", "local-session", false],
+  ["a refused non-HC session advertises its build but does not reserve the file", "foreign-session", true],
+] as const)("%s", async (_name, sessionId, refused) => {
   const base = makeRoot(), cwd = join(base, "workspace"), globalRoot = join(base, "global");
   mkdirSync(cwd, { recursive: true }); mkdirSync(globalRoot, { recursive: true, mode: 0o700 });
   execFileSync("git", ["init", "-q", cwd]);
   vi.stubEnv("GIT_CEILING_DIRECTORIES", base); vi.stubEnv("PI_SUBAGENT_CHILD", "0"); vi.stubEnv("HC_TERMINAL_ID", "");
   paths.globalRoot = globalRoot; vi.stubEnv("SPIDER_GLOBAL_ROOT", globalRoot); setGlobalDbPathForTests(join(globalRoot, "spider.db"));
   const global = openDbAt(join(globalRoot, "spider.db"), "global");
-  global.prepare("INSERT INTO session_homes(session_id, machine_id, epoch, updated_at) VALUES (?, ?, ?, ?)").run("foreign-session", "destination.invalid", 1, 1);
+  if (refused) global.prepare("INSERT INTO session_homes(session_id, machine_id, epoch, updated_at) VALUES (?, ?, ?, ?)").run(sessionId, "destination.invalid", 1, 1);
   global.close();
   const file = join(base, "session.jsonl");
-  writeFileSync(file, JSON.stringify({ type: "session", version: 3, id: "foreign-session", cwd }) + "\n");
+  writeFileSync(file, JSON.stringify({ type: "session", version: 3, id: sessionId, cwd }) + "\n");
   const hooks = new Map<string, Array<(event: any, ctx: any) => unknown>>();
   const pi = {
     on(name: string, handler: (event: any, ctx: any) => unknown) { hooks.set(name, [...hooks.get(name) ?? [], handler]); return () => {}; },
@@ -78,15 +54,19 @@ it("a refused non-HC session advertises its build but does not reserve the file"
     getSessionName: () => null, sendMessage() {}, sendUserMessage() {}, appendEntry() {},
   };
   const ctx = { cwd, mode: "tui", hasUI: false, ui: { notify() {} }, abort() {}, isIdle: () => true,
-    sessionManager: { getSessionId: () => "foreign-session", getSessionFile: () => file, getSessionName: () => null, getEntries: () => [], getBranch: () => [] } };
+    sessionManager: { getSessionId: () => sessionId, getSessionFile: () => file, getSessionName: () => null, getEntries: () => [], getBranch: () => [] } };
   vi.spyOn(HostEmbeddingRuntime.prototype, "start").mockImplementation(() => {});
   spiderExtension(withPiEvents(pi as never), hostUnitPorts);
   for (const handler of hooks.get("session_start") ?? []) await handler({ reason: "resume" }, ctx);
   const presence = await createProcessPresence(join(globalRoot, "herdr")).list();
-  const lease = await createSessionLeases(join(globalRoot, "herdr")).get(file);
-  expect(presence.find(entry => entry.pid === process.pid && entry.sessionId === "foreign-session")).toMatchObject({ build: LOADED_BUILD, capabilities: { roamSchema: 15 } });
-  expect(lease).toBeNull();
+  const own = presence.find(entry => entry.pid === process.pid && entry.sessionId === sessionId);
+  if (refused) {
+    const lease = await createSessionLeases(join(globalRoot, "herdr")).get(file);
+    expect(own).toMatchObject({ build: LOADED_BUILD, capabilities: { roamSchema: 15 } });
+    expect(lease).toBeNull();
+  }
   for (const handler of hooks.get("session_shutdown") ?? []) await handler({ reason: "quit" }, ctx);
+  if (!refused) expect(own).toMatchObject({ kind: "top-level", hcAddress: null, build: LOADED_BUILD, capabilities: { roamSchema: 15 } });
 }, 5000);
 
 it("legacy presence without build metadata remains unmarked", async () => {

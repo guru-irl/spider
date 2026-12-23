@@ -15,6 +15,8 @@ const SESSION_PARAMS = [...RANGE_PARAMS, "sort", "offset", "limit"];
 const bucketSize = (query: RangeQuery): "hour" | "day" => query.to - query.from <= 2 * DAY_MS ? "hour" : "day";
 
 function paceSnapshots(ctx: DashboardQueryContext, now: number): readonly CounterSnapshot[] {
+  // A single account's balance cannot represent the All accounts bar.
+  if (readAccountBalances(ctx, now)) return [];
   // With a merged service, the local reading supplies only a balance. Never
   // compute a second rate from a filtered sequence of local observations.
   if (ctx.accountIntervals && !ctx.counterOnlyPace) {

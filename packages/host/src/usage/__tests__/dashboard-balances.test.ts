@@ -2,7 +2,7 @@ import { afterEach, expect, it } from "vitest";
 import { openDashboardReader } from "../dashboard-reader.js";
 import { OVERVIEW_V4_ROUTES } from "../query-overview-v4.js";
 import type { OverviewDataV4 } from "../dashboard-v4-contract.js";
-import { createDashboardFixture, DASHBOARD_DAY as D, DASHBOARD_MONTH as M } from "./fixtures/dashboard-ledger.js";
+import { createDashboardFixture, dashboardBatch, dashboardCall, DASHBOARD_DAY as D, DASHBOARD_MONTH as M } from "./fixtures/dashboard-ledger.js";
 
 const closers: (() => void)[] = [];
 afterEach(() => { for (const close of closers.splice(0).reverse()) close(); });
@@ -36,6 +36,22 @@ it("lists each current-period balance and marks a partial sum incomplete", () =>
   const selected = reader.snapshot(ctx => OVERVIEW_V4_ROUTES[0]!.handle(ctx, new URLSearchParams()) as OverviewDataV4, account);
   expect(selected.balances).toBeUndefined();
   expect(selected.pace.counterRead).toEqual({ at: old, old: true });
+});
+
+it("uses pi's combined estimate when an older account has no reading this month", () => {
+  const f = createDashboardFixture(false); closers.push(f.close);
+  const now = M + 3 * D;
+  f.ledger.apply(dashboardBatch([dashboardCall("one", { ts: M + D, price: {
+    status: "priced", aic: 12, components: { input: 12, output: 0, cacheRead: 0, cacheWrite: 0 },
+    rateVersion: "synthetic", tier: "base", confidence: "estimated",
+  } })]));
+  f.ledger.insertCounter({ ts: M - D, accountLogin: "synthetic-a", creditsUsed: 20, resetDate: "2026-10-01", raw: {} });
+  f.ledger.insertCounter({ ts: now - 60_000, accountLogin: "synthetic-b", creditsUsed: 40, resetDate: "2026-11-01", raw: {} });
+  const reader = openDashboardReader(f.file, { instanceId: "fixture", serverBuild: "fixture", now: () => now, calibrationMode: () => "off" })!;
+  closers.push(() => reader.close());
+  const data = reader.snapshot(ctx => OVERVIEW_V4_ROUTES[0]!.handle(ctx, new URLSearchParams()) as OverviewDataV4);
+  expect(data.balances).toMatchObject({ total: 40, complete: false });
+  expect(data.pace).toMatchObject({ used: 12, usedSource: "pi", counterAvailable: false });
 });
 
 it("marks the total incomplete when the account directory reaches its display limit", () => {

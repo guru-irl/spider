@@ -54,6 +54,17 @@ it("invalid observations inside the chain are honest gaps",()=>{
 it("stale in-period observation supplies used while unbracketed rate falls back",()=>{
  expect(computePace({...base,snapshots:[snap("2026-10-03",48)]})).toMatchObject({used:48,usedSource:"counter",rateSource:"pi"});
 });
+it("dates the actual used and allowance readings with the existing freshness limit",()=>{
+ const old=ts("2026-10-19T12:00:00Z"), fresh=base.now-600000;
+ const stale=computePace({...base,snapshots:[snap(new Date(old).toISOString(),48)]});
+ expect(stale.counterRead).toEqual({at:old,old:true});
+ expect(stale.allowanceRead).toEqual({at:old,old:true});
+ const mixed=computePace({...base,snapshots:[snap(new Date(old).toISOString(),48),snap(new Date(fresh).toISOString(),50,{entitlement:undefined})]});
+ expect(mixed.counterRead).toEqual({at:fresh,old:false});
+ expect(mixed.allowanceRead).toEqual({at:old,old:true});
+ const absent=computePace({...base,snapshots:[]});
+ expect(absent.counterRead).toBeUndefined(); expect(absent.allowanceRead).toBeUndefined();
+});
 it("no denominator and absent evidence remain null and finite",()=>{
  const pace=computePace({...base,budget:undefined,snapshots:[],correctedMonth:null,correctedWindow:null});
  expect(pace).toMatchObject({used:null,scale:null,projected:null,remaining:null,ratePerDay:null,usedSource:"unavailable",rateSource:"unavailable",counterAvailable:false});

@@ -434,6 +434,8 @@ it("shows account balances and an incomplete total without changing the picker",
     expect(section.textContent).toContain("Synthetic B"); expect(section.textContent).toContain("210");
     expect(section.textContent).toContain("Synthetic C"); expect(section.textContent).toContain("No reading this period");
     expect(section.textContent).toContain("335"); expect(section.textContent).toContain("incomplete");
+    const total = elements(section, "tr").find(row => row.textContent.includes("Total (incomplete)"))!;
+    expect(total.textContent).toContain("as of"); expect(total.textContent).toContain("(old)");
     descendants(doc.body).find(n => n.className === "pace-trigger")!.click();
     expect(descendants(doc.body).find(n => n.className === "pace-popover")!.textContent).not.toContain("Counter unavailable");
   } finally { app.dispose(); }

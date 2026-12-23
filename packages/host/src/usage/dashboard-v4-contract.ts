@@ -45,6 +45,7 @@ export type Pace = {
   projected: number | null; daysLeft: number; ratePerDay: number | null;
   usedSource: "counter" | "pi" | "unavailable"; rateSource: "counter" | "pi" | "unavailable";
   counterAvailable: boolean; overPace: boolean; overBudget: boolean; overAtPace: number | null;
+  counterRead?: { at: number; old: boolean }; allowanceRead?: { at: number; old: boolean };
 };
 export type SessionRow = {
   id: string | null; name: string; project: string | null; lastActive: number;

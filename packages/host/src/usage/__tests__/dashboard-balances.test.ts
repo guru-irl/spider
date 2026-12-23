@@ -33,7 +33,9 @@ it("lists each current-period balance and marks a partial sum incomplete", () =>
   expect(balances.rows).toContainEqual({ label: "synthetic-c", used: null, allowance: null, readAt: null, availability: "unavailable" });
   expect(balances).toMatchObject({ total: 335, complete: false, asOf: old });
   const account = reader.snapshot(ctx => ctx.accountBalanceOptions!().find(option => option.label === "synthetic-a")!.id);
-  expect(reader.snapshot(ctx => OVERVIEW_V4_ROUTES[0]!.handle(ctx, new URLSearchParams()) as OverviewDataV4, account).balances).toBeUndefined();
+  const selected = reader.snapshot(ctx => OVERVIEW_V4_ROUTES[0]!.handle(ctx, new URLSearchParams()) as OverviewDataV4, account);
+  expect(selected.balances).toBeUndefined();
+  expect(selected.pace.counterRead).toEqual({ at: old, old: true });
 });
 
 it("does not borrow an earlier balance when the latest reset is invalid", () => {

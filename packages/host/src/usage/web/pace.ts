@@ -1,13 +1,13 @@
 import type { Pace } from "../dashboard-v4-contract.js";
 import { element } from "./dom.js";
 import { renderTable } from "./tables.js";
-import { formatCompact as number, formatExact as exact, formatMonthTitle } from "./format.js";
+import { formatCompact as number, formatExact as exact, formatLocalTime, formatMonthTitle } from "./format.js";
 const NS = "http://www.w3.org/2000/svg";
 const cleanups = new WeakMap<HTMLElement, () => void>();
 let sequence = 0;
 const months = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"];
 export function disposePace(root: HTMLElement): void { cleanups.get(root)?.(); cleanups.delete(root); }
-export function renderPace(document: Document, pace: Pace, _now: number, initiallyOpen = false, showBudgetHint = true, multipleAccounts = false): HTMLElement {
+export function renderPace(document: Document, pace: Pace, _now: number, initiallyOpen = false, showBudgetHint = true, multipleAccounts = false, tz = "UTC"): HTMLElement {
   const root = element(document, "div", undefined, "month-pace");
   root.setAttribute("data-danger", String(pace.overBudget || (pace.scale !== null && ((pace.used ?? 0) > pace.scale || (pace.projected ?? 0) > pace.scale))));
   const id = `pace-details-${++sequence}`, patternId = `pace-hatch-${sequence}`;
@@ -17,9 +17,11 @@ export function renderPace(document: Document, pace: Pace, _now: number, initial
   const used = extent === null ? 0 : Math.min(1, Math.max(0, (pace.used ?? 0) / extent));
   const ringPosition = (width: number) => extent === null ? 18 : Math.max(11, Math.min(width - 11, used * width));
   const projected = extent === null ? used : Math.max(used, Math.min(1, (pace.projected ?? 0) / extent));
-  const amount = pace.used !== null && extent !== null && pace.used > extent ? `${number(pace.used)} · ${number(pace.used - extent)} over` : number(pace.used);
+  const reading = (value: { at: number; old: boolean }) => `${formatLocalTime(value.at, tz)}${value.old ? " (old)" : ""}`;
+  const amount = (pace.used !== null && extent !== null && pace.used > extent ? `${number(pace.used)} · ${number(pace.used - extent)} over` : number(pace.used))
+    + (pace.counterRead?.old ? " · old" : "");
   const trigger = element(document, "button", undefined, "pace-trigger"); trigger.type = "button";
-  trigger.setAttribute("aria-label", `${month} credit pace. ${number(pace.used)} credits used. Projected month end ${number(pace.projected)} credits. Details`);
+  trigger.setAttribute("aria-label", `${month} credit pace. ${number(pace.used)} credits used.${pace.counterRead ? ` Balance read ${reading(pace.counterRead)}.` : ""} Projected month end ${number(pace.projected)} credits. Details`);
   trigger.setAttribute("aria-expanded", "false"); trigger.setAttribute("aria-controls", id);
   const node = <K extends keyof SVGElementTagNameMap>(tag: K, attrs: Record<string, string | number> = {}, text?: string): SVGElementTagNameMap[K] => {
     const n = document.createElementNS(NS, tag); for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, String(v)); if (text !== undefined) n.textContent = text; return n;
@@ -51,6 +53,9 @@ export function renderPace(document: Document, pace: Pace, _now: number, initial
     rows.push(["Remaining", exact(pace.remaining)]);
   } else rows.push(["Projected month end", exact(pace.projected)]);
   rows.push(["Days left", exact(pace.daysLeft)]);
+  if (pace.counterRead) rows.push(["Balance read", reading(pace.counterRead)]);
+  if (extent !== null && pace.allowance !== null && pace.allowanceRead && pace.allowanceRead.at !== pace.counterRead?.at)
+    rows.push(["Allowance read", reading(pace.allowanceRead)]);
   popover.append(renderTable(document, { caption: "Billing month pace in credits", columns: ["Measure", "Credits / days"], rows }));
   if (pace.overAtPace !== null && pace.overAtPace > 0) popover.append(element(document, "p", `${exact(pace.overAtPace)} over at this pace`, "pace-danger-note"));
   popover.append(element(document, "p", multipleAccounts ? "Several accounts. Pi's estimate is shown above."

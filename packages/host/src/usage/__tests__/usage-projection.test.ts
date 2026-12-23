@@ -271,6 +271,14 @@ it("filters a published three-collector cut by charge and drops a disabled peer 
   for (const [id, calls, input] of [[a, 1, 14], [b, 2, 12], ["unknown", 1, 2], [undefined, 4, 28]] as const) {
     const page = route("/api/overview", id) as OverviewDataV4;
     expect(page.total).toMatchObject({ calls, tokens: { input } });
+    if (id === b) expect(page.pace.counterRead).toEqual({ at: start + 10005, old: false });
+    if (id === undefined) {
+      expect(page.balances).toMatchObject({ total: 4, complete: true, asOf: start + 10005 });
+      expect(page.balances!.rows).toEqual(expect.arrayContaining([
+        expect.objectContaining({ label: "One", used: 2, allowance: 100 }),
+        expect.objectContaining({ label: "Two", used: 2, allowance: 100 }),
+      ]));
+    }
     expect(route("/api/sessions", id)).toEqual(page.sessions);
     const details = page.sessions.rows.map(row => route("/api/session/<id>", id, row.id!) as SessionData);
     expect(details.reduce((n, row) => n + row.total.tokens.input, 0)).toBe(input);

@@ -299,7 +299,7 @@ export function mountOverview(ctx: DashboardPageContext, showBudgetHint = false)
     const scrolls = new Map(nodes(root).filter(n => n.hasAttribute("data-scroll")).map(n => [n.getAttribute("data-scroll"), [(n as HTMLElement).scrollTop, (n as HTMLElement).scrollLeft]]));
     disposeViews();
     const key = focusKey(), paceOpen = paceNode?.getAttribute("data-open") === "true"; if (paceNode) disposePace(paceNode);
-    paceNode = renderPace(document, data.pace, ctx.now(), paceOpen, data.showBudgetHint ?? showBudgetHint, !!data.balances); keyed(paceNode.children[0]!, "pace");
+    paceNode = renderPace(document, data.pace, ctx.now(), paceOpen, data.showBudgetHint ?? showBudgetHint, !!data.balances, query.tz); keyed(paceNode.children[0]!, "pace");
     const balances = data.balances;
     const balanceSection = balances && element(document, "section", undefined, "overview-panel balances-panel");
     if (balances && balanceSection) {
@@ -309,7 +309,7 @@ export function mountOverview(ctx: DashboardPageContext, showBudgetHint = false)
           ...balances.rows.map(row => [row.label, formatExact(row.used), formatExact(row.allowance), row.readAt === null ? "No reading this period"
             : `${formatLocalTime(row.readAt, query.tz)}${row.availability === "stale" ? " (old)" : ""}`]),
           [balances.complete ? "Total" : "Total (incomplete)", formatExact(balances.total), "",
-            balances.asOf === null ? "No readings this period" : `as of ${formatLocalTime(balances.asOf, query.tz)}`],
+            balances.asOf === null ? "No readings this period" : `as of ${formatLocalTime(balances.asOf, query.tz)}${balances.rows.some(row => row.availability === "stale") ? " (old)" : ""}`],
         ] })));
     }
     const grid = element(document, "div", undefined, "overview-grid"); grid.append(daily(data), models(data));

@@ -87,7 +87,7 @@ function* transcriptLines(fd: number): Generator<string> {
  * Non-message entries remain in the parent chain but are not conversation text.
  * Tolerant of malformed lines and unreadable files: never throws.
  */
-export function readTranscript(sourcePath: string, options: TranscriptOptions = {}): NormalizedTranscript {
+export function readTranscript(sourcePath: string, options: TranscriptOptions = {}): NormalizedTranscript & { readError?: true } {
   const fallbackId = basename(sourcePath).replace(/\.jsonl$/, "");
   let sessionId = fallbackId;
   const entries: { id: unknown; parentId: unknown; messages: NormalizedTranscript["messages"] }[] = [];
@@ -110,7 +110,7 @@ export function readTranscript(sourcePath: string, options: TranscriptOptions = 
       entries.push({ id: entry.id, parentId: entry.parentId, messages: normalizeTranscriptEntries([entry], options) });
     }
   } catch {
-    return { sessionId: fallbackId, sourcePath, messages: [] };
+    return { sessionId: fallbackId, sourcePath, messages: [], readError: true };
   } finally {
     if (fd !== undefined) closeSync(fd);
   }

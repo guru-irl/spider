@@ -14,7 +14,8 @@ interface ActionCtx {
 
 export async function runImport(args: any, ctx: ActionCtx): Promise<{ text: string; details: any }> {
   const s = await importSessions(ctx, args as ImportOpts);
-  const text = `import: ${s.imported} imported, ${s.skipped} skipped, ${s.staged} staged, ${s.committed} committed`;
+  const failed = s.perSession.filter(session => session.status === "failed").length;
+  const text = `import: ${s.imported} imported, ${s.skipped} skipped, ${s.staged} staged, ${s.committed} committed${failed ? `, ${failed} failed` : ""}`;
   return { text, details: s };
 }
 

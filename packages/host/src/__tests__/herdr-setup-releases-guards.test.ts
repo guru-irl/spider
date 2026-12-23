@@ -20,7 +20,7 @@ afterEach(async () => {
   try { for (const close of cleanup.splice(0).reverse()) await close(); }
   finally { vi.restoreAllMocks(); vi.unstubAllEnvs(); }
 });
-for (const version of ['0.1.13', '0.1.16'] as const) {
+for (const version of ['0.1.21'] as const) {
   test(`${version} doctor checks the finished mods, reports tampering, and accepts a repeat`, async () => {
     const f = await lookRelease(version), home = f.h.directories.app;
     const preflight = await f.parts.preflight(f.request);
@@ -68,8 +68,7 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
     f.request.nativeKeys = 'accept';
     const accepted = (await f.parts.installFiles(f.request, f.context)).find(file => file.path === path)!;
     expect(accepted.keys?.terminal).toMatchObject({ 'cmd-f': 'terminal.search' });
-    if (version === '0.1.16') expect(accepted.keys?.terminal).toHaveProperty('cmd-a', 'terminal.select_all');
-    else expect(accepted.keys?.terminal).not.toHaveProperty('cmd-a');
+    expect(accepted.keys?.terminal).toHaveProperty('cmd-a', 'terminal.select_all');
     expect(accepted.keys?.global).toMatchObject({ 'cmd-m': 'window.minimize' });
     expect(JSON.parse(await readFile(path, 'utf8'))).toEqual(keys);
   });

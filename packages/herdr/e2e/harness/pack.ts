@@ -11,9 +11,10 @@ import roamEntries from '../../../../scripts/roam-entries.json' with { type: 'js
 export const PACKED_ROOT_ENV = 'SPIDER_HERDR_E2E_PACKED_ROOT';
 const fixedEntries = ['dist/extension.js', 'dist/herdr/cli.mjs', 'dist/herdr/viewer.mjs', 'dist/herdr/remote-runtime.mjs',
   'dist/herdr/viewer-pi.mjs', 'dist/intercom/broker.mjs', 'scripts/package-extension.ts'] as const;
+const modEntries = ['packages/herdr/assets/mods/spider-panel/main.js'] as const;
 type RoamEntry = `dist/roam/${keyof typeof roamEntries}.mjs`;
-export type PackedEntry = (typeof fixedEntries)[number] | RoamEntry;
-export const PACKED_ENTRIES: readonly PackedEntry[] = [...fixedEntries,
+export type PackedEntry = (typeof fixedEntries)[number] | (typeof modEntries)[number] | RoamEntry;
+export const PACKED_ENTRIES: readonly PackedEntry[] = [...fixedEntries, ...modEntries,
   ...(Object.keys(roamEntries) as (keyof typeof roamEntries)[]).map(name => `dist/roam/${name}.mjs` as const)];
 // The pre-link revision pinned in ci-stories.json has its own roam-entries.json.
 // Do not require later deployment helpers or report digests for files it never shipped.

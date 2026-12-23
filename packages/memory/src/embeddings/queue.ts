@@ -9,7 +9,7 @@ const isolateTransportRetries = new Set<string>();
 const enqueued = new Set<(dbPath: string) => void>();
 export function onEmbedEnqueued(listener: (dbPath: string) => void): () => void { enqueued.add(listener); return () => enqueued.delete(listener); }
 function safeEmbeddingText(text: string): boolean {
-  try { return scrubSecrets(text).flagged.length === 0; } catch { return false; }
+  try { return scrubSecrets(text).text === text; } catch { return false; }
 }
 
 export function enqueueEmbed(db: Db, ownerKind: OwnerKind, ownerId: string, text: string): void {

@@ -2,9 +2,10 @@
 // Copyright (c) 2026 Gurupungav Narayanan
 import { View, div, svg } from 'gpui-kit';
 import { v_flex, h_flex, Button, TextView } from 'gpui-base';
+import * as gpuiBase from 'gpui-base';
 import { exec, run, theme, watchFolder, panes, spaces, shared, setShared, props } from 'herdr';
 import * as herdr from 'herdr';
-import { FEED_REFRESH_MS, createFeedReader, panelIpcArgv, parseSessionIpcReply, requestPaneService } from './shared/feed.js';
+import { FEED_REFRESH_MS, agentDisplayName, createFeedReader, panelIpcArgv, parseSessionIpcReply, requestPaneService } from './shared/feed.js';
 import { panelSessionState, projectSpacePanel, projectNotifications, pruneDismissed, readDismissed, notificationBadge, panelIsShown, projectMemoryReview, ledgerOpenRequest, projectSessionView, selectedSpace, notificationText, panelConfigProblem, soundPreference, describePanelProblems, describeFeedError, doctorCommand, projectSpaceNotifications, readDockSelection, relativeAge, ownerReadOptions, SPACE_NOTIFICATION_DISMISSED_KEY, spaceNotificationDismissals } from './data.js';
 /* spider-look:panel-snapshot-index-import */import { projectNavigation, indexPaneNavigation } from './shared/navigation.js';
 /* spider-look:panel-b-imports */import { describeOpenFailure } from './shared/open-failure.js';
@@ -25,7 +26,8 @@ const MACHINES_POLL_MS = 10000;
 const MACHINE_OK = '#4fc27a', MACHINE_BAD = '#e0a33a', MACHINE_UNKNOWN = '#6e6e72', MACHINE_MUTED = '#8e8e92', MACHINE_LABEL = '#b4b4b5';
 const NOTIFICATION_ICONS = 'mods/spider-rail/icons';
 const NOTIFICATION_TITLE = { all: 'Notifications', decisions: 'Notifications · Decisions', status: 'Notifications · Status updates' };
-const NOTIFICATION_EMPTY = { all: 'No notifications in this space.', decisions: 'No open decisions in this space.', status: 'No status updates in this space.' };
+const NOTIFICATION_EMPTY = { all: 'No notifications.', decisions: 'No open decisions.', status: 'No status updates.' };
+const NOTIFICATION_ROW_HEIGHT = 64, NOTIFICATION_TIP_HEIGHT = 40;
 const NOTIFICATION_HEALTH = { pending: 'Loading notifications…', stale: 'Some notification feeds are stale.', failed: 'Notifications are unavailable.' };
 const STATUS_SEEN_KEY = 'spider.notifications.statusSeen';
 const STATUS_SEEN_LIMIT = 512;
@@ -83,6 +85,7 @@ export default class SpiderPanel extends View {
     // A panel without usable paths starts nothing; render() explains how to fix it.
     this.configProblem = panelConfigProblem(config);
     if (this.configProblem || herdr.checking?.()) return;
+    this.notificationScroll = gpuiBase.ScrollHandle?.new?.() ?? null;
     this.soundMountedAt = Date.now(); this.soundObserved = false; this.soundWasHidden = false; this.soundSnapshotReady = false;
 /* spider-look:panel-b-start-snapshot */    this.reader = createFeedReader(config, { exec, fetch: (url, options) => fetch(url, options), timer: cx.timer });
     this.paneService = createPaneServiceState(config, { exec, timer: cx.timer, request: requestPaneService, index: validatePaneSnapshot,
@@ -160,6 +163,7 @@ export default class SpiderPanel extends View {
     if (this.lastBadge && typeof herdr.setBadge === 'function') {
       try { herdr.setBadge(null); setShared('spider.notifications.badgeGeneration', Math.random()); } catch { /* Unsupported platforms ignore badges. */ }
     }
+    this.notificationScroll?.release?.();
     await this.reader?.close();
   }
   machinesShown() {
@@ -816,8 +820,8 @@ export default class SpiderPanel extends View {
   }
   notifications(space, now, seen = this.statusSeen()) {
     return projectSpaceNotifications({ feeds: this.feeds, space, now,
-      scope: { spaces: space ? [space] : [], panes: panes(), terminals: herdr.terminals(), liveOwners: this.liveOwners },
-      read: this.notificationRead, errors: this.notificationErrors, seen,
+      scope: { spaces: spaces(), panes: panes(), terminals: herdr.terminals(), liveOwners: this.liveOwners },
+      read: this.notificationRead, errors: this.notificationErrors, seen, displayName: agentDisplayName,
       dismissed: spaceNotificationDismissals(shared(SPACE_NOTIFICATION_DISMISSED_KEY)) });
   }
   dismissSpaceNotifications(rows, cx) {
@@ -836,11 +840,18 @@ export default class SpiderPanel extends View {
     if (changed) setShared(STATUS_SEEN_KEY, [...seen].slice(-STATUS_SEEN_LIMIT));
   }
   markVisibleStatuses() {
-    if (!panelIsShown(herdr.layout(), this.config.modId)) return;
-    const space = activeSpace(), selection = readDockSelection(space?.id ?? null, shared);
-    if (selection.view !== 'notifications' || selection.filter === 'decisions') return;
-    const seen = this.statusSeen();
-    this.markStatusesSeen(this.notifications(space, Date.now(), seen).rows, seen);
+    if (herdr.window?.()?.visible === false || !panelIsShown(herdr.layout(), this.config.modId)) return;
+    const space = activeSpace(), selection = readDockSelection(space?.id ?? null, shared), rendered = this.renderedNotifications;
+    if (selection.view !== 'notifications' || selection.filter === 'decisions' || !this.notificationScroll || !rendered || rendered.spaceId !== space?.id || rendered.filter !== selection.filter) return;
+    const seen = this.statusSeen(), rows = this.notifications(space, Date.now(), seen).rows.filter(row => selection.filter === 'all' || row.kind === selection.filter);
+    if (rows.map(row => row.key).join('\n') !== rendered.keys) return;
+    const top = this.notificationScroll.offset?.()?.y, height = this.notificationScroll.viewport_size?.()?.height;
+    if (!Number.isFinite(top) || !Number.isFinite(height) || height <= 0) return;
+    const visible = rows.filter((_row, index) => {
+      const start = rendered.tipHeight + index * NOTIFICATION_ROW_HEIGHT;
+      return start >= top && start + NOTIFICATION_ROW_HEIGHT <= top + height;
+    });
+    this.markStatusesSeen(visible, seen);
   }
   async activateSpaceNotification(row, renderedFeed, cx) {
     if (this.closed || this.pendingActions.has(row.key)) return;
@@ -859,8 +870,9 @@ export default class SpiderPanel extends View {
       if (this.closed || !await this.reload(cx) || this.closed) return;
       const latest = matchingFeed(), now = Date.now();
       // The pane can move to another space during the identity check.
-      if (!latest || !spaces().some(space => this.notifications(space, now).rows.some(fresh => fresh.key === row.key))) return;
-      run('pane.focus', { terminal: latest.owner.terminal.address });
+      const fresh = this.notifications(activeSpace(), now).rows.find(item => item.key === row.key);
+      if (!latest || !fresh) return;
+      run('pane.focus', { terminal: fresh.focusTerminal ?? latest.owner.terminal.address });
       await this.ipc(latest, { op: row.kind === 'status' ? 'openStatus' : 'openDecisions' });
       if (!this.closed && row.kind === 'status') this.markStatusesSeen([row]);
     } catch (error) { this.unavailable('Notification action', error.message, cx); }
@@ -872,17 +884,19 @@ export default class SpiderPanel extends View {
     const t = theme(), muted = '#b4b4b5';
     const icon = name => svg(`${NOTIFICATION_ICONS}/${name}.svg`).size(15).flex_none();
     const tip = model.health === 'ready' ? rows.length ? null : NOTIFICATION_EMPTY[filter] : NOTIFICATION_HEALTH[model.health];
-    const clear = div().id('notifications-clear').flex_none().px(5).py(3).text_size(11.5).text_color(t.dim).child('Clear all')
-      .when(rows.length > 0, el => this.notificationControl(el, 'Clear all', cx => this.dismissSpaceNotifications(rows, cx)));
+    this.renderedNotifications = { spaceId: space?.id, filter, keys: rows.map(row => row.key).join('\n'), tipHeight: tip ? NOTIFICATION_TIP_HEIGHT : 0 };
+    const clear = div().id('notifications-clear').flex_none().px(5).py(3).text_size(11.5).text_color(t.dim).child('Clear all spaces')
+      .when(rows.length > 0, el => this.notificationControl(el, 'Clear all spaces', cx => this.dismissSpaceNotifications(rows, cx)));
     return root
       .child(h_flex().id('notifications-header').h(32).flex_none().pl(8).pr(4).gap(8).items_center().border_b(1).border_color(CARD_BORDER)
         .child(icon('notifications')).child(div().flex_1().min_w(0).truncate().text_size(12.5).font_semibold().child(NOTIFICATION_TITLE[filter])).child(clear).child(close))
       .child(v_flex().id('notifications-list').flex_1().min_h(0).overflow_y_scrollbar().px(8)
-        .when(Boolean(tip), el => el.child(div().py(11).text_color(muted).text_size(11.5).child(tip)))
+        .when(Boolean(this.notificationScroll), el => el.track_scroll(this.notificationScroll))
+        .when(Boolean(tip), el => el.child(div().h(NOTIFICATION_TIP_HEIGHT).flex_none().flex().items_center().text_color(muted).text_size(11.5).child(tip)))
         .children(rows.map(row => {
+          const feed = this.feeds.find(value => value.sessionId === row.sessionId);
           const title = `${row.name} ${row.action}`;
           const unread = row.unread === true, pill = identityPill(row.name, t, row);
-          const feed = this.feeds.find(value => value.sessionId === row.sessionId);
           const enabled = Boolean(feed?.ipc && panelSessionState(feed, now) === 'live' && this.config?.labelContract);
           const pending = this.pendingActions.has(row.key);
           const open = cx => cx.spawn(next => this.activateSpaceNotification(row, feed, next));
@@ -895,15 +909,16 @@ export default class SpiderPanel extends View {
             .child(icon(row.kind === 'decisions' ? 'balance' : 'route').mt(1).text_color(muted))
             .child(v_flex().flex_1().min_w(0).gap(3)
               .child(h_flex().min_w(0).gap(4).items_center().overflow_hidden().text_size(11.5).tooltip(title)
-                .child(div().min_w(0).max_w_1_2().px(4).bg(pill?.background ?? PILL)
-                  .child(italicName(TextView, `notice-name-${row.key}`, row.name, pill?.text ?? t.foreground).truncate()
-                    .when(unread, el => el.font_semibold())))
-                .child(div().flex_shrink_0().max_w_full().truncate().child(row.action)))
-              .when(Boolean(row.detail) || row.at !== null, el => el.child(h_flex().min_w(0).gap(8).items_center().text_color(muted)
+                .child(div().min_w(0).max_w_1_2().px(8).h(18).flex().items_center().bg(pill?.background ?? PILL)
+                  .font_family(this.mono()).font_semibold()
+                  .child(italicName(TextView, `notice-name-${row.key}`, row.name, pill?.text ?? t.foreground).truncate()))
+                .child(div().flex_shrink_0().max_w_full().truncate().when(unread, el => el.font_semibold()).child(row.action)))
+              .when(Boolean(row.detail) || row.at !== null || row.spaceId !== space?.id && Boolean(row.spaceName), el => el.child(h_flex().min_w(0).gap(8).items_center().text_color(muted)
                 .child(div().flex_1().min_w(0).truncate().text_size(11.5)
                   .when(Boolean(row.detail), detail => detail.tooltip(row.detail).child(row.detail)))
+                .when(row.spaceId !== space?.id && Boolean(row.spaceName), detail => detail.child(div().max_w_1_2().truncate().text_size(11).child(row.spaceName)))
                 .when(row.at !== null, detail => detail.child(div().flex_none().text_size(11).child(relativeAge(now - row.at)))))));
-          return h_flex().id(`notification-${row.key}`).w_full().gap(4).items_center().border_b(1).border_color('#58585bb3')
+          return h_flex().id(`notification-${row.key}`).w_full().h(NOTIFICATION_ROW_HEIGHT).flex_none().gap(4).items_center().border_b(1).border_color('#58585bb3')
             .child(body).child(this.dismissControl(`dismiss-notification-${row.key}`, cx => this.dismissSpaceNotifications([row], cx)));
         })));
   }

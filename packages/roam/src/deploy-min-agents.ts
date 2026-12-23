@@ -131,11 +131,16 @@ export type RestartMetadataPorts = {
   record(address: string): Promise<{ pid: number; state: string; argv: unknown; labels: unknown }>;
   keep(address: string, value: boolean): Promise<void>;
   labels(address: string, values: Record<string, string>): Promise<void>;
-  current(owner: LiveOwner): Promise<boolean>;
+  current(owner: LiveOwner): Promise<boolean | undefined>;
   log(message: string): void;
 };
 
 export async function restoreRestartMetadata(item: RestartItem, owner: LiveOwner, ports: RestartMetadataPorts): Promise<void> {
+  async function current() {
+    const result = await ports.current(owner);
+    if (result === undefined) throw Object.assign(Error('Cannot verify running Pi terminal'), { code: 'terminal-pending' });
+    return result;
+  }
   const address = await ports.find(owner);
   if (!address) {
     if (item.launcher !== 'deploy') throw Object.assign(Error('Cannot find the running Pi terminal to restore keep'), { code: 'terminal-pending' });
@@ -143,7 +148,7 @@ export async function restoreRestartMetadata(item: RestartItem, owner: LiveOwner
     return;
   }
   const record = await ports.record(address);
-  if (record.state !== 'live' || record.pid !== owner.pid || !await ports.current(owner)) throw Error('Running Pi terminal changed');
+  if (record.state !== 'live' || record.pid !== owner.pid || !await current()) throw Error('Running Pi terminal changed');
   if (item.launcher !== 'deploy' || item.agent.record.keep) await ports.keep(address, item.agent.record.keep);
   if (item.launcher === 'deploy') return;
   if (JSON.stringify(record.argv) !== JSON.stringify(item.agent.record.argv)) ports.log(`${item.session}: ${item.launcher === 'timer' ? 'timer' : 'supervisor'} argv differs from the saved launch`);
@@ -152,9 +157,12 @@ export async function restoreRestartMetadata(item: RestartItem, owner: LiveOwner
     .filter(key => saved[key] !== undefined).map(key => [key, saved[key]]));
   if (Object.keys(values).length) {
     try {
-      if (!await ports.current(owner)) throw Error('owner changed');
+      if (!await current()) throw Error('owner changed');
       await ports.labels(address, values);
-    } catch (error) { ports.log(`${item.session}: pane labels could not be restored: ${error instanceof Error ? error.message : String(error)}`); }
+    } catch (error) {
+      if ((error as { code?: string }).code === 'terminal-pending') throw error;
+      ports.log(`${item.session}: pane labels could not be restored: ${error instanceof Error ? error.message : String(error)}`);
+    }
   }
 }
 
@@ -476,7 +484,14 @@ export async function restartSaved(items: RestartItem[], ports: RestartPorts,
   const results = await Promise.all(pending);
   return results.filter((result): result is RestartFailure => result !== null);
 }
-const alive = (p: PresenceRecord) => processStartIdentity(p.pid) === p.startIdentity;
+const identity = (pid: number): string | null | undefined => {
+  try { return processStartIdentity(pid); }
+  catch { return undefined; }
+};
+const alive = (p: PresenceRecord): boolean | undefined => {
+  const current = identity(p.pid);
+  return current === undefined ? undefined : current === p.startIdentity;
+};
 export async function waitForService(active: () => boolean, clock: { now(): number; pause(ms: number): Promise<void> } = {
   now: Date.now, pause: async ms => { await delay(ms); },
 }, limit = 60_000): Promise<void> {
@@ -534,12 +549,18 @@ export function agents(root: string, dir: string, alias: string, controller: str
     }
   }
   const hubJob = () => existsSync(service) ? readFileSync(service, 'utf8') : `${domain}/${hubServiceLabel(root, 'v0')}`;
-  function servicesActive(): boolean {
+  function servicesActive(): boolean | undefined {
     if (!hub) return active(supervisor);
     const printed = spawnSync(launchctlBinary(), ['print', hubJob()], { encoding: 'utf8' });
     const pid = Number(/^\s*pid = (\d+)$/m.exec(printed.stdout ?? '')?.[1] ?? 0);
-    try { return printed.status === 0 && /^\s*state = running$/m.test(printed.stdout) && pid > 0 && processStartIdentity(pid) !== null; }
-    catch { return false; }
+    if (printed.status !== 0 || !/^\s*state = running$/m.test(printed.stdout) || pid <= 0) return false;
+    const current = identity(pid);
+    return current === undefined ? undefined : current !== null;
+  }
+  async function knownService(): Promise<boolean> {
+    let state = servicesActive();
+    if (state === undefined) await waitFor(async () => (state = servicesActive()) !== undefined, 'Cannot verify roaming service');
+    return state!;
   }
   const savedTimers = (committed = false): string[] => existsSync(timers)
     ? committed ? [...routerTimerUnits] : JSON.parse(readFileSync(timers, 'utf8')) : [];
@@ -566,9 +587,9 @@ export function agents(root: string, dir: string, alias: string, controller: str
       const job = hubJob();
       if (spawnSync(launchctlBinary(), ['print', job]).status !== 0)
         execFileSync(launchctlBinary(), ['bootstrap', domain, hubServiceFile(root, join(homedir(), 'Library/LaunchAgents'), 'v0')]);
-      else if (!servicesActive()) execFileSync(launchctlBinary(), ['kickstart', job]);
+      else if (!await knownService()) execFileSync(launchctlBinary(), ['kickstart', job]);
     } else if (!active(supervisor)) system('start', [supervisor]);
-    await waitForService(servicesActive);
+    await waitForService(() => servicesActive() === true);
     if (units.length) reportTimers(await startTimers(units));
   }
   async function stop(again = false) {
@@ -578,14 +599,18 @@ export function agents(root: string, dir: string, alias: string, controller: str
       system('stop', units);
       system('stop', units.map(unit => unit.replace('.timer', '.service')).filter(active));
     }
-    const children = async () => (await presence.list()).filter(p => p.kind === 'child' && alive(p));
+    const children = async () => (await presence.list()).filter(p => p.kind === 'child' && alive(p) !== false);
     const pending = again ? await children() : await drainChildren(children);
-    const live = (await presence.list()).filter(p => p.kind === 'top-level' && alive(p));
+    const live = (await presence.list()).filter(p => p.kind === 'top-level' && alive(p) !== false);
     const core = await observeCoreIdentity(binary, env);
     const saved: Agent[] = [], captures: { agent: Agent; session: string; pid: number; birth: string }[] = [];
     for (const p of live) {
-      const state = await probeLocalProcess(p.pid);
-      if (state.kind !== 'live' || !state.pi || state.startIdentity !== p.startIdentity) throw Error(`Cannot identify Pi ${p.pid}`);
+      let state = await probeLocalProcess(p.pid);
+      for (let attempt = 1; state.kind === 'unknown' && attempt < 3; attempt++) {
+        await delay(250);
+        state = await probeLocalProcess(p.pid);
+      }
+      if (state.kind !== 'live' || !state.pi || state.startIdentity !== p.startIdentity) throw Error(`Cannot identify Pi ${p.sessionId ?? p.pid} (PID ${p.pid})`);
       const address = p.hcAddress, file = p.sessionFile;
       if (!address || !file) throw Error(`Cannot resume Pi ${p.pid}`);
       const header = await readSessionHeader(file);
@@ -612,15 +637,32 @@ export function agents(root: string, dir: string, alias: string, controller: str
         'Steamer router stayed busy', 300_000, 5000);
     }
     for (const a of saved) if (a.record.keep) await terminalKeep(core.socket, core.coreId, a.address, false);
+    const targets = [...pending, ...live];
+    let readings: (boolean | undefined)[] = [], retryUntil: number | undefined, unknown: PresenceRecord | undefined;
+    // Recheck the whole set after a retry, before signalling any member.
+    for (let attempt = 0; attempt < 3; attempt++) {
+      readings = [];
+      for (const p of targets) {
+        if (retryUntil !== undefined && performance.now() >= retryUntil) break;
+        const reading = alive(p);
+        readings.push(reading);
+        if (reading === undefined) { unknown = p; break; }
+      }
+      if (readings.length === targets.length && !readings.includes(undefined)) break;
+      retryUntil ??= performance.now() + 5_000;
+      if (attempt === 2 || performance.now() >= retryUntil) throw Error(`Cannot verify Pi ${unknown!.sessionId ?? unknown!.pid} (PID ${unknown!.pid})`);
+      await delay(Math.min(250, retryUntil - performance.now()));
+    }
     const stopped = [];
-    for (const p of [...pending, ...live]) {
-      if (!alive(p)) continue;
+    for (const [index, p] of targets.entries()) {
+      if (!readings[index]) continue;
       try { process.kill(p.pid, 'SIGTERM'); }
       catch (error) { if ((error as NodeJS.ErrnoException).code === 'ESRCH') continue; throw error; }
       if (p.kind === 'child') stopped.push({ pid: p.pid, session: p.sessionId, transcript: p.sessionFile });
     }
+    await waitFor(async () => !targets.some(p => alive(p) !== false) &&
+      !(await presence.list()).some(p => alive(p) !== false), 'Pi did not exit');
     writeFileSync(join(dir, again ? 'rollback-children.json' : 'stopped-children.json'), JSON.stringify(stopped));
-    await waitFor(async () => ![...live, ...pending].some(alive) && !(await presence.list()).some(alive), 'Pi did not exit');
     if (again) await quiet();
   }
   async function restart(last: boolean, committed = false, hubSyncSuppressed = false, trial = false) {
@@ -636,7 +678,7 @@ export function agents(root: string, dir: string, alias: string, controller: str
       selected = saved.filter(a => (hub && a.address === controller) === last);
       const units = !last ? savedTimers(committed) : [];
       const requireServices = committed || (existsSync(service) && !(hub && hubSyncSuppressed));
-      if (requireServices && !servicesActive()) {
+      if (requireServices && !await knownService()) {
         failures.push(...stoppedRouterTimers(units));
         throw Error('Roaming service is not active');
       }
@@ -651,7 +693,7 @@ export function agents(root: string, dir: string, alias: string, controller: str
         const currentClient = client;
         const record = async (address: string) => await getTerminalRecord(binary, env, core.coreId, address) as
           { pid: number; state: string; argv: unknown; labels: unknown };
-        const metadata: RestartMetadataPorts = {
+        const metadata: Omit<RestartMetadataPorts, 'current'> = {
           async find(owner) {
             if (owner.address) {
               try { const found = await record(owner.address); if (found.state === 'live' && found.pid === owner.pid) return owner.address; }
@@ -664,21 +706,20 @@ export function agents(root: string, dir: string, alias: string, controller: str
             }, record);
           }, record,
           async keep(address, value) { await terminalKeep(core.socket, core.coreId, address, value); },
-          async labels(address, values) { await currentClient.setLabels(address as TerminalAddress, values); },
-          async current(owner) { return processStartIdentity(owner.pid) === owner.birth; }, log: note,
+          async labels(address, values) { await currentClient.setLabels(address as TerminalAddress, values); }, log: note,
         };
         const registered = createRestartIntercomCheck();
         const ports: RestartPorts = {
           async registered(item, owner) {
             const result = await registered(item, owner);
-            return processStartIdentity(owner.pid) === owner.birth ? result : undefined;
+            return identity(owner.pid) === owner.birth ? result : undefined;
           },
           observe: item => inspectRestartOwner(join(root, 'herdr'), item.session, item.agent.file, probeLocalProcess, boot),
           async locked(item, owner) {
             const lock = await inspectIdLock(join(root, 'herdr'), item.session);
             return !!lock && !bootIdChanged(lock.bootId, boot) && lock.pendingOperationId === null &&
               lock.identity.pid === owner.pid && lock.identity.startIdentity === owner.birth &&
-              processStartIdentity(owner.pid) === owner.birth;
+              identity(owner.pid) === owner.birth;
           },
           async replay(item) {
             const result = await replayTerminal(core.socket, core.coreId, item.agent.record) as { address?: unknown };
@@ -695,9 +736,9 @@ export function agents(root: string, dir: string, alias: string, controller: str
           },
           restore: (item, owner) => restoreRestartMetadata(item, owner, { ...metadata, async current(candidate) {
             const current = await inspectRestartOwner(join(root, 'herdr'), item.session, item.agent.file, probeLocalProcess, boot);
-            return current.kind === 'live' && current.pid === candidate.pid && current.birth === candidate.birth;
+            return current.kind === 'uncertain' ? undefined : current.kind === 'live' && current.pid === candidate.pid && current.birth === candidate.birth;
           } }),
-          async servicesActive() { return servicesActive(); }, now: () => performance.now(), pause: delay, log: note,
+          servicesActive: knownService, now: () => performance.now(), pause: delay, log: note,
         };
         failures.push(...await restartSaved(items, ports, { requireServices, runDirectory: dir }));
       }

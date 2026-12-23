@@ -32,7 +32,7 @@ import { admitDeploy, deployEnrolled, deployGeneration as readPauseGeneration, d
 import { discoverSessions, selectedProcessInventory } from '@spider/herdr/spaces/discovery';
 import { launchSession } from '@spider/herdr/sessions/launcher';
 import { resolveLaunchSource, launchFlagTakesValue } from '@spider/herdr/sessions/launch-environment';
-import { buildGlassLayout, hasNativeLookFeatures } from '@spider/herdr/look/layout';
+import { buildGlassLayout } from '@spider/herdr/look/layout';
 import { inspectRailEntries, readRailEntries } from '@spider/herdr/look/rail-entries';
 import { SPIDER_LAYOUT, layoutSelectionPath, spiderLayoutPath } from '@spider/herdr/look/names';
 import { readLayoutSelection } from '@spider/herdr/setup/layout-rename';
@@ -378,11 +378,8 @@ export { rewriteImportPrefix } from './imports.js';
 type StagedFile = Pick<InstallFile, 'path' | 'bytes' | 'mode' | 'terminalKeys' | 'keys' | 'observedTargetHash'>;
 const SPACE_ICONS_MOD = 'spider-space-icons';
 
-const nativeKeyCandidates: Readonly<Record<string, KeySections>> = {
-  '0.1.13': { terminal: { 'cmd-f': 'terminal.search' }, global: { 'cmd-m': 'window.minimize' } },
-  '0.1.16': { terminal: { 'cmd-f': 'terminal.search', 'cmd-a': 'terminal.select_all' }, global: { 'cmd-m': 'window.minimize' } },
-};
-function pendingNativeKeys(release: string, bytes: Buffer | null): KeySections {
+const nativeKeyCandidates: KeySections = { terminal: { 'cmd-f': 'terminal.search', 'cmd-a': 'terminal.select_all' }, global: { 'cmd-m': 'window.minimize' } };
+function pendingNativeKeys(bytes: Buffer | null): KeySections {
   let current: Record<string, unknown>;
   try {
     const parsed: unknown = JSON.parse(bytes?.toString('utf8') ?? '{}');
@@ -390,7 +387,7 @@ function pendingNativeKeys(release: string, bytes: Buffer | null): KeySections {
     current = parsed as Record<string, unknown>;
   } catch { throw new HerdrError('key-binding-conflict', 'The keys file is malformed'); }
   const sections = Object.values(current).filter((value): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value));
-  return Object.fromEntries(Object.entries(nativeKeyCandidates[hasNativeLookFeatures(release) ? '0.1.16' : release] ?? {}).flatMap(([section, bindings]) => {
+  return Object.fromEntries(Object.entries(nativeKeyCandidates).flatMap(([section, bindings]) => {
     const missing = Object.fromEntries(Object.entries(bindings).filter(([key]) => !sections.some(value => Object.hasOwn(value, key))));
     return Object.keys(missing).length ? [[section, missing]] : [];
   }));
@@ -463,7 +460,7 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
     const { localMachineName = localMachineLabel(), ...pickerProps } = picker.props;
     const config = { ...pickerProps, localMachineName, version: 1, fonts, machines: request.config.machines, paneServiceConfigured: true, retention: { completedRows: request.config.limits.completedRows, completedHours: request.config.limits.completedHours } };
     files.push({ path: configPath, mode: 0o600, bytes: Buffer.from(JSON.stringify(config, null, 2) + '\n') });
-    files.push(...await planPaneModFiles({ appHome: request.config.app.home, nodePath: picker.props.nodePath, cliPath: picker.props.cliPath, roamCliPath: join(packageRoot, 'dist/roam/cli.mjs'), fonts }));
+    files.push(...await planPaneModFiles({ appHome: request.config.app.home, nodePath: picker.props.nodePath, cliPath: picker.props.cliPath, roamCliPath: join(packageRoot, 'dist/roam/cli.mjs'), fonts, inspection }));
     return files;
   };
   const runtimeInventory = async (request: SetupRequest): Promise<RuntimeInventory> => {
@@ -581,16 +578,31 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
     };
   };
   const appVersion = async (request: SetupRequest): Promise<string> => {
+    let version: string | undefined;
     try {
       const output = execFileSync(request.config.app.binary, ['--version'], { env: appEnv(request), encoding: 'utf8', timeout: 5000, maxBuffer: 4096, stdio: ['ignore', 'pipe', 'pipe'] });
-      const match = /^herdr-app\s+(\S+)\s*$/.exec(output);
-      if (match) return match[1];
+      version = /^herdr-app\s+(\S+)\s*$/.exec(output)?.[1];
     } catch { /* Report the version failure below. */ }
-    throw new HerdrError('upstream-version-unavailable', 'Cannot determine the installed Herdr app version');
+    if (!version) throw new HerdrError('upstream-version-unavailable', 'Cannot determine the installed Herdr app version');
+    if (version !== '0.1.21') throw new HerdrError('upstream-version-mismatch', `Found Herdr app ${version}; setup requires 0.1.21.`);
+    return version;
   };
   const desiredKeys = async () => JSON.parse(await readFile(join(packageRoot, 'packages/herdr/assets/keys.json'), 'utf8')) as Record<string, Record<string, KeyBinding>>;
   const stagedLook = async (request: SetupRequest, context: SetupContext, release: string, inspection = false): Promise<InstallFile[]> => {
     const assets = join(packageRoot, 'packages/herdr/assets'), mods = join(request.config.app.home, 'mods');
+    const hashes = JSON.parse(await readFile(join(assets, 'look/upstream-mod-hashes.json'), 'utf8')) as Record<string, Record<string, string>>;
+    const known = hashes[release];
+    if (!known) throw new HerdrError('upstream-version-mismatch', `Unsupported Herdr app version: ${release}`);
+    for (const [kind, expected] of Object.entries(known)) {
+      let sources: Awaited<ReturnType<typeof assetFiles>>;
+      try { sources = await assetFiles(join(mods, kind)); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw new HerdrError('upstream-source-unknown', `Unverified ${kind} built-in for Herdr ${release}`);
+        throw error;
+      }
+      const entries = sources.map(file => [file.relative, digest(file.bytes)] as const).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+      if (digest(Buffer.from(JSON.stringify(entries))) !== expected) throw new HerdrError('upstream-source-unknown', `Unverified ${kind} built-in for Herdr ${release}`);
+    }
     const fonts = await prepareFonts(request.config.fonts ?? {}, { readFile });
     const files: StagedFile[] = [];
     const copyAssets = async (source: string, destination: string, omit: readonly string[] = []) => {
@@ -867,10 +879,27 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
         const staged = await stagedLook(request, context, release!, true);
         const panel = (await panelFiles()).map(file => ({ path: join(mods, 'spider-panel', file.relative), bytes: file.bytes, expected: null }));
         const all = [...staged, ...panel].filter(file => resolve(file.path).startsWith(resolve(mods) + sep));
-        const configPath = join(mods, 'spider-picker/config.json'), config = await snapshot(configPath);
-        if (config.bytes !== null && config.mode !== 0o600) return failure('picker-config-insecure', 'Picker config must have mode 0600', `Set mode 0600 on ${configPath}, then rerun doctor.`);
+        if (item === 'mods') for (const name of ['spider-picker', ...PANE_ENTRY_MODS.filter(name => name !== 'spider-pane-waiting')]) {
+          const configPath = join(mods, name, 'config.json'), config = await snapshot(configPath);
+          if (config.bytes !== null && config.mode !== 0o600) return failure('picker-config-insecure', `Picker configuration must be private: ${configPath}. Run chmod 600 ${shellQuote(configPath)}, then retry.`, `Run chmod 600 ${shellQuote(configPath)}, then rerun doctor.`);
+        }
         const clone = /\/mods\/spider-(?:agents|spaces|pane|tabs|chrome|menu|new-menu|picker)\//;
-        const files = item === 'mods' ? all : all.filter(file => clone.test(file.path) && (item !== 'patch-version' || file.path.endsWith('/main.js')));
+        if (item === 'patch-version') {
+          for (const file of all.filter(file => clone.test(file.path) && file.path.endsWith('/mod.json'))) {
+            const expected = JSON.parse(file.bytes.toString('utf8'));
+            if (!expected.clonedFrom) continue;
+            const bytes = (await snapshot(file.path)).bytes;
+            let installed: { clonedFrom?: unknown; patchState?: { version?: unknown } };
+            try { installed = JSON.parse(bytes?.toString('utf8') ?? 'null'); }
+            catch { return failure('upstream-version-mismatch', `Installed clone manifest differs: ${file.path}`); }
+            if (!isDeepStrictEqual(installed?.clonedFrom, expected.clonedFrom) || installed?.patchState?.version !== expected.patchState?.version)
+              return failure('upstream-version-mismatch', `Installed clone has an unsupported patch or upstream version: ${file.path}`);
+          }
+          for (const file of all.filter(file => clone.test(file.path) && file.path.endsWith('/main.js')))
+            if (!(await snapshot(file.path)).bytes?.equals(file.bytes)) return failure('patch-marker-mismatch', `Installed mod differs: ${file.path}`);
+          return { failures: [] };
+        }
+        const files = item === 'mods' ? all : all.filter(file => clone.test(file.path));
         const result = await compareFiles(files);
         if (result.failures.length) return result;
         const names = [...new Set(files.map(file => relative(mods, file.path).split(sep)[0]!))];
@@ -879,7 +908,7 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
       if (item === 'layout-theme') {
         const path = spiderLayoutPath(request.config.app.home), layout = JSON.parse(await readFile(path, 'utf8'));
         if (layout.theme !== 'spider-glass') return failure('layout-theme-mismatch', 'Installed layout does not use spider-glass');
-        const blur = hasNativeLookFeatures(release) && request.config.look?.windowBlur !== false;
+        const blur = request.config.look?.windowBlur !== false;
         if (blur ? layout.window_blur !== true : Object.hasOwn(layout, 'window_blur')) return failure('window-blur-mismatch', 'Installed window blur differs from the verified release and configured preference');
         if (layout.terminal_menu !== 'spider-menu') return failure('menu-selector-mismatch', 'The layout does not select spider-menu');
         if (hasToast && layout.toast !== 'spider-toast') return failure('toast-selector-mismatch', 'The layout does not select spider-toast', 'Install the verified layout for this Herdr release and rerun doctor.');
@@ -1070,6 +1099,7 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
       let preparedSpaces: SpaceSetupPorts | undefined;
       const getSpaces = () => preparedSpaces ??= spacePorts(request);
       const stagedVersions = new WeakMap<SetupContext, string>();
+      let preflightVersion: string | undefined;
       // Root probes made during this setup run. Verification reuses them instead of launching another per machine.
       const rootProbes = new Map<string, string>(), rootKey = (launch: HcRunRequest) => JSON.stringify([launch.on, launch.argv]);
       const probeRoot = async (launch: HcRunRequest) => { const output = await probe(request, launch); rootProbes.set(rootKey(launch), output); return output; };
@@ -1113,10 +1143,13 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
         },
         pendingNativeKeys: async request => {
           const bytes = (await snapshot(join(request.config.app.home, 'keys.json'))).bytes;
-          return bytes === null ? {} : pendingNativeKeys(await appVersion(request), bytes);
+          if (bytes === null) return {};
+          await appVersion(request);
+          return pendingNativeKeys(bytes);
         },
         preflight: async () => {
           const spaces = getSpaces(), hc = client(request);
+          preflightVersion = await appVersion(request);
           rootProbes.clear();
           // This exported G check is before any backup or asset/config staging.
           await preflightSpaces(request.config, spaces, { adoptExistingSpaces: request.adoptExistingSpaces });
@@ -1146,7 +1179,6 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
             cutoverProvedAbsent = verified.length === 0 && !recovery.conflicts?.length && !recovery.unplacedSessions?.length;
             recoveredCutover = { terminals: recovery.createdTabs.map(tab => tab.terminal), identities: Object.fromEntries(recovery.entries.flatMap(entry => { const result = verified.find(r => r.sessionId === entry.target.sessionId) ?? entry.result; return result ? [[result.sessionId, result.startIdentity]] : []; })), placements, ...(stopped.length ? { stopped } : {}) };
           } else if (recovery.recoveredCutover) recoveredCutover = { terminals: recovery.createdTabs.map(tab => tab.terminal), identities: Object.fromEntries(recovery.recoveredCutover.launched.map(owner => [owner.sessionId, owner.startIdentity])), placements: recovery.recoveredCutover.placements, ...(recovery.recoveredCutover.stopped ? { stopped: recovery.recoveredCutover.stopped } : {}) };
-          await appVersion(request);
           const assets = await assetFiles(join(packageRoot, 'packages/herdr/assets'));
           const assetFingerprint = digest(Buffer.from(JSON.stringify(assets.sort((a, b) => a.relative.localeCompare(b.relative)).map(file => [file.relative, digest(file.bytes)]))));
           const { actions: cutoverActions, layoutNotices: cutoverNotices } = await inspectSpaceCutover(request.config, spaces, { snapshot: layoutSnapshot, recovery });
@@ -1158,6 +1190,7 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
         },
         stageLook: async (request, context) => {
           const release = await appVersion(request);
+          if (preflightVersion && release !== preflightVersion) throw new HerdrError('upstream-version-mismatch', 'The Herdr version changed during setup; rerun setup');
           const files = await stagedLook(request, context, release);
           stagedVersions.set(context, release);
           return files;
@@ -1171,8 +1204,7 @@ export function createProductionHerdrCliPorts(packageRoot: string, env: Readonly
           const keys = await desiredKeys();
           const keyPath = join(request.config.app.home, 'keys.json'), currentKeys = await snapshot(keyPath);
           if (request.nativeKeys === 'accept') {
-            const release = stagedVersions.get(context) ?? await appVersion(request);
-            const offered = pendingNativeKeys(release, currentKeys.bytes);
+            const offered = pendingNativeKeys(currentKeys.bytes);
             for (const [section, bindings] of Object.entries(offered)) Object.assign(keys[section] ??= {}, bindings);
           }
           const settingsPath = join(request.config.app.home, 'settings.json'), settings = await snapshot(settingsPath);

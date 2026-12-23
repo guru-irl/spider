@@ -101,6 +101,7 @@
     "packages/herdr/assets/tabs/autohide.js",
     "packages/herdr/assets/keys.json",
     "packages/herdr/assets/look/layout-edits.json",
+    "packages/herdr/assets/look/upstream-mod-hashes.json",
     "packages/herdr/assets/look/brand/spider-mark.svg",
     "packages/herdr/assets/look/brand/spider-mark-light.svg",
     "packages/herdr/assets/look/brand/spider-wordmark.svg",

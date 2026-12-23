@@ -245,8 +245,27 @@ export async function unifiedSearch(
     }
   } catch { vectorLists = []; }
 
+  // Unconditional conversation votes crowd out stronger mixed matches. Use
+  // the full message for all-word matching because snippets can omit terms.
+  const terms = [...m.matchAll(/"([^"]+)"/g)].map(match => match[1].toLowerCase());
+  const wordOnlyLists = vectorLists.some(items => items.length)
+    ? ftsLists.filter(items => items[0]?.kind === "conversation" || items[0]?.kind === "run")
+      .map(items => items.filter(item => {
+        if (item.kind === "run") return true;
+        let text = `${item.title} ${item.content}`.toLowerCase();
+        if (terms.every(term => text.includes(term))) return true;
+        const last = item.id.lastIndexOf(":");
+        try {
+          const row = ctx.repoDb.prepare("SELECT text FROM conversation_messages WHERE session_id = ? AND seq = ?")
+            .get(item.id.slice(5, last), Number(item.id.slice(last + 1))) as { text: string } | undefined;
+          text = `${item.title} ${row?.text ?? ""}`.toLowerCase();
+          return terms.every(term => text.includes(term));
+        } catch { return false; }
+      }))
+    : [];
   const ranked = rrfFuse([
     ...ftsLists.map(items => ({ channel: "words" as const, items })),
+    ...wordOnlyLists.map(items => ({ channel: "words" as const, items })),
     ...vectorLists.map(items => ({ channel: "meaning" as const, items })),
   ]).slice(0, limit);
   return ranked.map((it) => ({

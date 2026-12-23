@@ -303,12 +303,15 @@ export function ownerReadOptions(panes, terminals) {
   return { ownerTerminals, ownerPids };
 }
 
-/** Sessions and Notifications use the same verified active-space join. */
-function activeSpaceOwners(feeds, space, scope) {
-  const active = scope?.spaces.find(item => item.id === space?.id);
-  const tabs = new Set(active?.tabs.map(tab => tab.id) ?? []);
-  const panes = new Set((scope?.panes ?? []).filter(pane => tabs.has(pane.tab) && pane.terminal).map(pane => pane.terminal));
-  const terminals = new Map((scope?.terminals ?? []).filter(terminal => terminal.state === 'live' && panes.has(terminal.address)).map(terminal => [terminal.address, terminal]));
+/** Join verified feed owners to their visible terminal and its space. */
+function placedOwners(feeds, scope, preferred) {
+  const tabs = new Map((scope?.spaces ?? []).flatMap(space => space.tabs.map(tab => [tab.id, space])));
+  const placements = new Map();
+  for (const pane of scope?.panes ?? []) {
+    const space = tabs.get(pane.tab);
+    if (pane.terminal && space && (!placements.has(pane.terminal) || space.id === preferred?.id)) placements.set(pane.terminal, space);
+  }
+  const terminals = new Map((scope?.terminals ?? []).filter(terminal => terminal.state === 'live' && placements.has(terminal.address)).map(terminal => [terminal.address, terminal]));
   return feeds.flatMap(feed => {
     if (!scope?.liveOwners.has(feed.sessionId)) return [];
     const owner = feed.owner.terminal;
@@ -317,7 +320,7 @@ function activeSpaceOwners(feeds, space, scope) {
     if (!terminal || (labels['spider.session'] && labels['spider.session'] !== feed.sessionId)
       || (labels['spider.owner-core'] && labels['spider.owner-core'] !== owner.coreId)
       || (labels['spider.owner-terminal'] && ![owner.terminalId, owner.address].includes(labels['spider.owner-terminal']))) return [];
-    return [{ feed, labels }];
+    return [{ feed, labels, space: placements.get(terminal.address), focusTerminal: terminal.address }];
   });
 }
 
@@ -386,16 +389,16 @@ export function spaceNotificationDismissals(stored, additions = []) {
 }
 
 /** Phase 4 contains no legacy notices or inferred statuses from runs. */
-export function projectSpaceNotifications({ feeds, space, scope, now, read, errors, seen, dismissed }) {
+export function projectSpaceNotifications({ feeds, space, scope, now, read, errors, seen, dismissed, displayName }) {
   const rows = [], counts = { all: 0, decisions: 0, status: 0 };
   if (read !== 'ready') return { health: read, rows, counts };
   let stale = false;
-  for (const { feed, labels } of activeSpaceOwners(feeds, space, scope)) {
+  for (const { feed, labels, space: ownerSpace, focusTerminal } of placedOwners(feeds, scope, space)) {
     if (feed.lifecycle !== 'live') continue;
     if (panelSessionState(feed, now) === 'disconnected') { stale = true; continue; }
     if (!feed.needs) continue;
     const { openDecisions, decision, status } = feed.needs, { sessionId } = feed;
-    const identity = { sessionId, name: nameOf(feed), labels };
+    const identity = { sessionId, name: displayName ? displayName(feed.owner.name, null, feed.owner.cwd) : nameOf(feed), labels, spaceId: ownerSpace.id, spaceName: ownerSpace.name || 'Unnamed space', focusTerminal };
     if (openDecisions > 0) {
       const key = JSON.stringify(['decision', sessionId, decision?.id ?? null]);
       if (!dismissed?.has(key)) {
@@ -413,14 +416,15 @@ export function projectSpaceNotifications({ feeds, space, scope, now, read, erro
       }
     }
   }
-  rows.sort((a, b) => (b.at ?? -1) - (a.at ?? -1) || compare(a.key, b.key));
+  rows.sort((a, b) => Number(a.spaceId !== space?.id) - Number(b.spaceId !== space?.id) || (b.at ?? -1) - (a.at ?? -1) || compare(a.key, b.key));
   counts.all = rows.length;
   return { health: errors.length ? 'failed' : stale ? 'stale' : 'ready', rows, counts };
 }
 
 /** The panel for the shown space; missing or unverified owners stay hidden. */
 export function projectSpacePanel(feeds, space, now, extra = {}) {
-  const mine = activeSpaceOwners(projectSpiderPanel(feeds).sessions.map(row => row.feed), space, extra.scope).map(({ feed }) => feed);
+  const scope = extra.scope && { ...extra.scope, spaces: extra.scope.spaces.filter(item => item.id === space?.id) };
+  const mine = placedOwners(projectSpiderPanel(feeds).sessions.map(row => row.feed), scope).map(({ feed }) => feed);
   const pace = projectPace(feeds, now);
   const notifications = visibleNotifications(projectNotifications(mine, now), extra.dismissed ?? new Map());
   return { space, pace, notifications, sessions: mine.map(feed => ({ ...projectSessionFacts(feed, now), feed })) };

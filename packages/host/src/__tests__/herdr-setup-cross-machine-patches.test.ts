@@ -60,13 +60,13 @@ test('finished helper bytes affect the setup fingerprint', async () => {
 });
 
 test('rejects different bytes offered for the same staged path', async () => {
-  const f = await releaseFixture('0.1.16', { startCores: false, localOnly: true });
+  const f = await releaseFixture('0.1.21', { startCores: false, localOnly: true });
   const exec = vi.mocked(execFileSync);
   const fallback = exec.getMockImplementation()!;
   onTestFinished(() => { exec.mockReset(); });
   exec.mockImplementation((...args) =>
     args[0] === f.request.config.app.binary && Array.isArray(args[1]) && args[1][0] === '--version'
-      ? 'herdr-app 0.1.16\n' : fallback(...args));
+      ? 'herdr-app 0.1.21\n' : fallback(...args));
   const shared = join(f.root, 'packages/herdr/assets/agents/shared');
   await mkdir(shared);
   await writeFile(join(shared, 'feed.js'), 'export const alternate = true;\n');
@@ -75,7 +75,7 @@ test('rejects different bytes offered for the same staged path', async () => {
   await expect(f.parts.stageLook(f.request, context, 'export')).rejects.toMatchObject({ code: 'duplicate-install-path', message: expect.stringContaining(path) });
 });
 
-for (const version of ['0.1.13', '0.1.16'] as const) {
+for (const version of ['0.1.21'] as const) {
   test(`${version} publishes complete mods before the layout can reference them`, async () => {
     const f = await fastRelease(version), mods = join(f.h.directories.app, 'mods');
     const layout = join(f.h.directories.app, 'layouts/Spider.json');

@@ -66,6 +66,56 @@ it("gives a word-and-meaning hit both votes in search and recall", async () => {
   expect(searched.map(row => row.id)).toEqual([both.uuid, meaning.uuid]);
 });
 
+it("keeps exact conversation and run hits visible among hybrid content matches", async () => {
+  ctx = makeContentDb();
+  const vector = new Float32Array(384); vector[0] = 1;
+  for (let i = 0; i < 6; i++) {
+    const row = new ContentStore(ctx.db).indexContent({ content: `deploy relocation note ${i}`, source: `doc${i}` });
+    upsertVector(ctx.db, "content", String(row.ids[0]), vector, "fixture");
+  }
+  ctx.repoDb.prepare("INSERT INTO conversation_sessions(session_id,rev,started_at,name,first_words) VALUES('c1',2,'2026-10-02T17:27:00.000Z','talk',NULL)").run();
+  const id = ctx.repoDb.prepare("INSERT INTO conversation_messages(seq,row_key,session_id,entry_at,entry_id,part,kind,label,text) VALUES(1,'k','c1','2026-10-02T17:27:00.000Z','e',0,'user',NULL,'deploy relocation deadline agreed for friday')").run().lastInsertRowid;
+  ctx.repoDb.prepare("INSERT INTO conversation_fts(rowid,text) VALUES(?,'deploy relocation deadline agreed for friday')").run(id);
+  const run = { key: "run:r1", kind: "run" as const, id: "r1", title: "task", snippet: "deploy relocation deadline agreed" };
+  for (const limit of [3, 5, 10]) {
+    const conversation = await unifiedSearch({ worktreeDb: ctx.db, repoDb: ctx.repoDb }, { query: "deploy relocation deadline agreed", limit });
+    expect.soft(conversation.some(hit => hit.kind === "conversation" && hit.match === "words only")).toBe(true);
+    const runs = await unifiedSearch({ worktreeDb: ctx.db, repoDb: ctx.repoDb }, { query: "deploy relocation deadline agreed", limit, kinds: ["content", "run"], callerRuns: [run] });
+    expect.soft(runs.some(hit => hit.key === run.key && hit.match === "words only")).toBe(true);
+  }
+});
+
+it("finds all-word conversation matches even when the snippet omits some words", async () => {
+  ctx = makeContentDb();
+  for (let i = 0; i < 6; i++) {
+    const row = new ContentStore(ctx.db).indexContent({ content: `deploy relocation note ${i}`, source: `longdoc${i}` });
+    const candidate = new Float32Array(384); candidate[0] = 1 - i * 0.01;
+    upsertVector(ctx.db, "content", String(row.ids[0]), candidate, "fixture");
+  }
+  ctx.repoDb.prepare("INSERT INTO conversation_sessions(session_id,rev,started_at,name,first_words) VALUES('c1',2,'2026-10-02T17:27:00.000Z','talk',NULL)").run();
+  const text = `deploy ${"filler ".repeat(80)} relocation ${"filler ".repeat(80)} deadline ${"filler ".repeat(80)} agreed`;
+  const id = ctx.repoDb.prepare("INSERT INTO conversation_messages(seq,row_key,session_id,entry_at,entry_id,part,kind,label,text) VALUES(1,'k','c1','2026-10-02T17:27:00.000Z','e',0,'user',NULL,?)").run(text).lastInsertRowid;
+  ctx.repoDb.prepare("INSERT INTO conversation_fts(rowid,text) VALUES(?,?)").run(id, text);
+  const hits = await unifiedSearch({ worktreeDb: ctx.db, repoDb: ctx.repoDb }, { query: "deploy relocation deadline agreed", limit: 3 });
+  expect(hits.some(hit => hit.kind === "conversation")).toBe(true);
+});
+
+it("does not give a partial conversation match an extra vote", async () => {
+  ctx = makeContentDb();
+  const store = new ContentStore(ctx.db);
+  const word = store.indexContent({ content: "deploy relocation deadline agreed", source: "word" });
+  const meaning = store.indexContent({ content: "another topic", source: "meaning" });
+  const first = new Float32Array(384); first[0] = 1;
+  const second = new Float32Array(384); second[0] = 0.9;
+  upsertVector(ctx.db, "content", String(word.ids[0]), second, "fixture");
+  upsertVector(ctx.db, "content", String(meaning.ids[0]), first, "fixture");
+  ctx.repoDb.prepare("INSERT INTO conversation_sessions(session_id,rev,started_at,name,first_words) VALUES('c1',2,'2026-10-02T17:27:00.000Z','talk',NULL)").run();
+  const id = ctx.repoDb.prepare("INSERT INTO conversation_messages(seq,row_key,session_id,entry_at,entry_id,part,kind,label,text) VALUES(1,'k','c1','2026-10-02T17:27:00.000Z','e',0,'user',NULL,'deploy unrelated discussion')").run().lastInsertRowid;
+  ctx.repoDb.prepare("INSERT INTO conversation_fts(rowid,text) VALUES(?,'deploy unrelated discussion')").run(id);
+  const hits = await unifiedSearch({ worktreeDb: ctx.db, repoDb: ctx.repoDb }, { query: "deploy relocation deadline agreed", limit: 3 });
+  expect(hits[0].key).toBe(`content:${word.ids[0]}`);
+});
+
 it("hydrates each project's own vector hit across a rebind with identical IDs", async () => {
   ctx = makeContentDb();
   const other = makeContentDb();

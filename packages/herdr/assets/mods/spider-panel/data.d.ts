@@ -27,7 +27,7 @@ export interface SessionFacts extends LedgerPreview {
   triggers: { name: string; next: string }[];
 }
 export interface PanelScope {
-  spaces: readonly { id: string; tabs: readonly { id: string }[] }[];
+  spaces: readonly { id: string; name?: string | null; tabs: readonly { id: string }[] }[];
   panes: readonly { terminal: string | null; tab: string }[];
   terminals: readonly { address: string; state: string; labels?: Record<string, string> }[];
   liveOwners: ReadonlySet<string>;
@@ -44,7 +44,7 @@ export function pressDockButton(layout: unknown, spaceId: string | null, button:
   run(command: string, args: Record<string, string>): unknown;
 }): void;
 export type NotificationFeedRead = 'pending' | 'ready' | 'failed';
-interface SpaceNotificationBase { key: string; sessionId: SessionId; name: string; action: string; labels: Readonly<Record<string, string>> }
+interface SpaceNotificationBase { key: string; sessionId: SessionId; name: string; action: string; labels: Readonly<Record<string, string>>; spaceId: string; spaceName: string; focusTerminal: string }
 export type SpaceNotification = SpaceNotificationBase & (
   | { kind: 'decisions'; detail: string | null; at: number | null }
   | { kind: 'status'; detail: string; at: number; unread: boolean }
@@ -64,6 +64,7 @@ export function projectSpaceNotifications(snapshot: {
   space: PanelSpace | null;
   scope: PanelScope;
   now: number; read: NotificationFeedRead; errors: readonly { source: string }[]; seen?: ReadonlyMap<string, number>; dismissed?: ReadonlySet<string>;
+  displayName?: (name: string | null, terminalName: string | null, cwd: string) => string;
 }): SpaceNotifications;
 export interface MemoryReviewRow extends ApprovalSummary { key: string; scopeLabel: string }
 export interface SessionView extends LedgerPreview {

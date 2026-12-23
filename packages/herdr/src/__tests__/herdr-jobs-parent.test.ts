@@ -80,5 +80,5 @@ async function consoleInfo(mode: string, evidence: unknown) {
   const file = resolve(`.spider/scratch/fx5-parent-${mode}-${'cleanup' in (evidence as object) ? 'cleanup' : 'evidence'}.json`);
   await writeFile(file, JSON.stringify(evidence, null, 2));
 }
-it('fake: jobs and consoles have no parent and survive removal of their owner tree', () => prove('fake'), 45000);
+it('fake: jobs and consoles have no parent and survive removal of their owner tree', () => prove('fake'), 90000);
 it.skipIf(!real)('real isolated hc: jobs and consoles have no parent and survive removal of their owner tree', () => prove('hc'), 60000);

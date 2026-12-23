@@ -74,7 +74,7 @@ export class ContentStore {
 
     const source = opts.source ?? opts.path ?? "untitled";
     for (const identity of [source, opts.path]) {
-      if (identity !== undefined && scrubSecrets(identity).flagged.length) throw new Error("Unsafe content identity");
+      if (identity !== undefined && scrubSecrets(identity).text !== identity) throw new Error("Unsafe content identity");
     }
     const original = hasContent ? opts.content! : readContentFile(opts.path!);
     const text = scrubSecrets(typeof original === "string" ? original : original.toString("utf8")).text;
@@ -100,7 +100,9 @@ export class ContentStore {
         const id = Number(info.lastInsertRowid);
         ids.push(id);
         insF.run(id, source, c.title, c.content);
-        enqueueEmbed(this.#db, "content", String(id), c.content);
+        let safe = false;
+        try { safe = scrubSecrets(c.content).text === c.content; } catch { /* keep words without a vector */ }
+        if (safe) enqueueEmbed(this.#db, "content", String(id), c.content);
       }
       return { source, chunkCount: chunks.length, codeChunkCount, ids };
     })();

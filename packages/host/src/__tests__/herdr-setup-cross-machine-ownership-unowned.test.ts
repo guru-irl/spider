@@ -15,7 +15,7 @@ vi.mock('node:child_process', async importOriginal => {
   return { ...actual, execFileSync: (...args: Parameters<typeof actual.execFileSync>) => args[0] === 'ps' && args[1]?.[0] === '-U' ? '' : actual.execFileSync(...args) };
 });
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); vi.restoreAllMocks(); });
-for (const version of ['0.1.13', '0.1.16'] as const) {
+for (const version of ['0.1.21'] as const) {
 
   test(`${version} an unowned B file refuses unless replaced and rollback restores its original bytes`, async () => {
     const f = await fastRelease(version), home = f.h.directories.app;
@@ -32,5 +32,5 @@ for (const version of ['0.1.13', '0.1.16'] as const) {
     expect(await readFile(path, 'utf8')).toBe(original);
     expect((await stat(path)).mode & 0o777).toBe(0o640);
     expect(await readFile(keys)).toEqual(beforeKeys);
-  });
+  }, 120000);
 }

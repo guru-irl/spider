@@ -24,8 +24,8 @@ test('doctor reports mod loading not verified with fenced headless commands', as
     const report = await parts.inspect(item, f.request);
     expect(report.failures).toEqual([]);
     const names = item === 'mods'
-      ? ['spider-panel', 'spider-picker', 'spider-space-icons', 'spider-pane-waiting', 'spider-rail', 'spider-reports']
-      : ['spider-agents', 'spider-spaces', 'spider-pane', 'spider-tabs', 'spider-chrome', 'spider-picker'];
+      ? ['spider-panel', 'spider-picker', 'spider-space-icons', 'spider-pane-waiting', 'spider-rail', 'spider-reports', 'spider-agents', 'spider-spaces', 'spider-pane', 'spider-tabs', 'spider-chrome', 'spider-menu', 'spider-new-menu', 'spider-toast', 'spider-agent-machine-menu', 'spider-machine-picker', 'spider-machine-picker-right', 'spider-machine-picker-down']
+      : ['spider-agents', 'spider-spaces', 'spider-pane', 'spider-tabs', 'spider-chrome', 'spider-picker', 'spider-menu', 'spider-new-menu'];
     expect(report.warnings?.map(warning => warning.message).sort()).toEqual(names.map(name => `${name} source content matches; mod loading is not verified`).sort());
     for (const warning of report.warnings ?? []) {
       expect(warning.message).toContain('not verified');

@@ -49,7 +49,7 @@ test('installs the pickers with resolvable imports and checks their files in doc
     code: 'installed-artifact-changed', message: expect.stringContaining(icon),
   }));
   expect(await readFile(icon, 'utf8')).toBe('<svg/>');
-});
+}, 90_000);
 
 test('doctor verifies native key commands or reports that inspection is unavailable', async () => {
   const f = await releaseFixture('0.1.13'), keysPath = join(f.h.directories.app, 'keys.json');

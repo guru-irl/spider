@@ -4,11 +4,14 @@ import { basename, join } from 'node:path';
 import childProcess from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
+import { performance } from 'node:perf_hooks';
+import timers from 'node:timers/promises';
 import { IntercomClient } from '@spider/intercom/broker/client';
 import * as hc from '@spider/herdr/client/hc';
 import * as handoff from '@spider/herdr/jobs/handoff';
 import * as local from '../relocate/local';
 import { claimIdLock } from '@spider/herdr/sessions/id-lock';
+import * as idLock from '@spider/herdr/sessions/id-lock';
 import { createProcessPresence, type PresenceRecord } from '@spider/herdr/sessions/presence';
 import { CommittedRestartError, deployFleet, type Step } from '../deploy-min';
 import { committedSiteFailures } from '../deploy-min-owner';
@@ -541,6 +544,42 @@ it('allows the timer-owned router a late healthy start', async () => {
   expect(launches).toEqual([]);
 });
 
+it.each([
+  [false, true], [true, true], [false, false], [true, false],
+] as const)('checks an unreadable live-owner lock when restarting (last=%s, recovers=%s)', async (last, recovers) => {
+  const root = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, 'restart-lock-identity-'));
+  let held: Awaited<ReturnType<typeof claimIdLock>> | undefined;
+  onTestFinished(async () => { vi.restoreAllMocks(); syncBuiltinESMExports(); vi.unstubAllEnvs(); await held?.release(); rmSync(root, { recursive: true, force: true }); });
+  const file = join(root, 'session.jsonl'), lockRoot = join(root, 'herdr'), pid = 987651;
+  writeFileSync(file, JSON.stringify({ type: 'session', id: 'saved', cwd: '/work', version: 3 }) + '\n');
+  const row = item('saved', 'deploy').agent;
+  Object.assign(row, { file, address: 'old', session: 'saved', registeredBefore: false });
+  row.record.keep = false;
+  writeFileSync(join(root, 'agents.json'), JSON.stringify([row]));
+  held = await claimIdLock(lockRoot, 'saved', { pid, startIdentity: 'birth' },
+    async () => ({ kind: 'absent' }), { bootId: async () => 'fixture-boot' });
+  vi.stubEnv('HC_SESSION', 'fixture');
+  vi.stubEnv('HC_SOCKET', join(root, 'core.sock'));
+  await createProcessPresence(lockRoot).record({ sessionId: 'saved' as PresenceRecord['sessionId'], sessionFile: file,
+    pid, startIdentity: 'birth', kind: 'top-level', sessionName: null, hcAddress: 'old' as PresenceRecord['hcAddress'] });
+  vi.spyOn(idLock, 'localBootId').mockResolvedValue('fixture-boot');
+  vi.spyOn(local, 'probeLocalProcess').mockResolvedValue({ kind: 'live', pi: true, startIdentity: 'birth' });
+  vi.spyOn(hc, 'observeCoreIdentity').mockResolvedValue({ coreId: 'fixture', socket: 'fixture', sessionNamespace: 'fixture' } as Awaited<ReturnType<typeof hc.observeCoreIdentity>>);
+  vi.spyOn(hc, 'getTerminalRecord').mockResolvedValue({ pid, state: 'live', argv: row.record.argv, labels: {} });
+  let reads = 0, time = 0;
+  vi.spyOn(handoff, 'processStartIdentity').mockImplementation(() => {
+    if (++reads === 1 || !recovers) throw Error('ps timed out');
+    return 'birth';
+  });
+  vi.spyOn(performance, 'now').mockImplementation(() => time += 4_000);
+  vi.spyOn(timers, 'setTimeout').mockImplementation(async () => undefined);
+  syncBuiltinESMExports();
+  const restart = agents(root, root, 'fixture', last ? 'old' : '', 'fixture').restart(last);
+  if (recovers) await expect(restart).resolves.toBeUndefined();
+  else await expect(restart).rejects.toThrow('Pi did not acquire its session ID lock');
+  expect(reads).toBeGreaterThan(1);
+}, 15_000);
+
 it('does not replay a live ID-lock owner when presence is missing', async () => {
   const { ports, launches, messages } = restartFixture();
   ports.observe = async () => ({ kind: 'live', pid: 42, birth: 'start', address: null });
@@ -573,6 +612,24 @@ it('restores a supervisor-owned terminal and warns when argv changed', async () 
     ['labels', 'new', { 'herdr.space': 'space-a', 'herdr.tab': 'tab-a', 'spider.pane-id': 'pane-a' }],
   ]);
   expect(warnings.join(' ')).toContain('argv');
+});
+
+it.each([1, 2])('retries an unknown owner on metadata identity check %s', async unknownAt => {
+  const row = item('roaming', 'supervisor'), { ports } = restartFixture();
+  row.agent.record.labels = { 'herdr.tab': 'tab-a' };
+  const owner = { kind: 'live' as const, pid: 7, birth: 'start', address: 'new' };
+  const labels: string[] = [];
+  let checks = 0;
+  ports.observe = async () => owner;
+  ports.restore = async () => restoreRestartMetadata(row, owner, {
+    async find() { return 'new'; },
+    async record() { return { pid: 7, state: 'live', argv: row.agent.record.argv, labels: {} }; },
+    async keep() {}, async labels(_address, values) { labels.push(values['herdr.tab']); },
+    async current() { return checks++ === unknownAt - 1 ? undefined : true; }, log() {},
+  });
+  expect(await restartSaved([row], ports)).toEqual([]);
+  expect(labels).toEqual(['tab-a']);
+  expect(checks).toBeGreaterThan(unknownAt);
 });
 
 it('reports a pane-label write failure without losing the resumed session', async () => {
@@ -915,6 +972,43 @@ it('reports stopped timers on a committed service failure and omits the hub cont
   for (const timer of timers) expect(message).toContain(timer);
   const hub = committedSiteFailures('hub', 'services', Error('down'), [{ address: 'controller', session: 'c', reason: 'down' }, { address: 'other', session: 's', reason: 'down' }], { controller: 'controller', timers: [] });
   expect(hub.map(error => error.message)).toEqual([expect.stringContaining('hub/s:')]);
+});
+
+it.each([
+  ['services', true], ['restart', true], ['services', false], ['restart', false],
+] as const)('does not treat an unreadable service as stopped during %s (recovers=%s)', async (step, recovers) => {
+  const dir = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, 'deploy-service-identity-'));
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+  const starts: string[] = [];
+  const spawn = vi.spyOn(childProcess, 'spawnSync').mockReturnValue({ status: 0, stdout: 'state = running\npid = 987651\n' } as ReturnType<typeof childProcess.spawnSync>);
+  const exec = vi.spyOn(childProcess, 'execFileSync').mockImplementation((_command, args) => {
+    starts.push(Array.isArray(args) ? args.join(' ') : ''); return '';
+  });
+  let reads = 0;
+  vi.spyOn(handoff, 'processStartIdentity').mockImplementation(() => {
+    if (++reads === 1 || !recovers) throw Error('ps timed out');
+    return 'birth';
+  });
+  if (!recovers) {
+    let clock = Date.now();
+    vi.spyOn(Date, 'now').mockImplementation(() => clock += 30_001);
+  }
+  onTestFinished(() => {
+    Object.defineProperty(process, 'platform', platform); spawn.mockRestore(); exec.mockRestore();
+    vi.restoreAllMocks(); vi.unstubAllEnvs(); syncBuiltinESMExports(); rmSync(dir, { recursive: true, force: true });
+  });
+  Object.defineProperty(process, 'platform', { ...platform, value: 'darwin' });
+  syncBuiltinESMExports();
+  const launchctl = join(dir, 'launchctl');
+  writeFileSync(launchctl, 'fixture');
+  vi.stubEnv('SPIDER_TEST_ROAM_LAUNCHCTL', launchctl);
+  writeFileSync(join(dir, 'service'), 'fixture-service');
+  const site = agents(dir, dir, 'fixture', '', 'fixture');
+  const result = step === 'services' ? site.services(true) : site.restart(false, true);
+  if (recovers) await expect(result).resolves.toBeUndefined();
+  else await expect(result).rejects.toThrow('Cannot verify roaming service');
+  expect(starts).toEqual([]);
+  expect(reads).toBeGreaterThan(1);
 });
 
 it('waits for the service to become active and fails if it stays inactive', async () => {

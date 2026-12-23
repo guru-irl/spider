@@ -39,7 +39,6 @@ const h = {
     const imports = [...remote.matchAll(/\b(?:from\s*|import\s*\(|require\s*\()\s*["']([^"']+)["']/g)].map(match => match[1]);
     return {
       files,
-      frozenBuiltinMods: files.filter(path => /^packages\/herdr\/assets\/mods\/(?!spider(?:-rail|-reports)?\/)/.test(path)),
       remoteNonBuiltinImports: imports.filter(name => !builtins.has(name)),
     };
   },
@@ -94,7 +93,7 @@ describe.sequential('published Herdr artifact', () => {
     expect(lock.packages['packages/herdr']).toMatchObject({ name: '@spider/herdr', version: '0.0.0', license: 'MIT AND Apache-2.0' });
     expect(lock.packages['node_modules/@spider/herdr']).toEqual({ resolved: 'packages/herdr', link: true });
   });
-  it('the packed package contains the runtimes, optional pi view and assets without frozen mods', async () => {
+  it('the packed package contains the runtimes, optional pi view and finished mod assets', async () => {
     const packed = await h.buildAndInspectPackage();
     expect(packed.files).toEqual(expect.arrayContaining([
       'dist/herdr/cli.mjs', 'dist/herdr/viewer.mjs', 'dist/herdr/feed-reader.mjs', 'dist/herdr/remote-runtime.mjs', 'dist/herdr/viewer-pi.mjs', 'dist/herdr/subagent-supervisor.mjs', 'dist/herdr/pane-endpoint.mjs',
@@ -125,7 +124,6 @@ describe.sequential('published Herdr artifact', () => {
     for (const shape of ['triangle', 'diamond', 'pentagon', 'hexagon', 'heptagon', 'octagon', 'star']) expect(packed.files).toContain(`packages/herdr/assets/agents/space-${shape}.svg`);
     expect(packed.files).not.toContain('packages/herdr/assets/agents/space-square.svg');
     expect(packed.files).not.toContain('dist/herdr/metrics-runtime.mjs');
-    expect(packed.frozenBuiltinMods).toEqual([]);
     expect(packed.remoteNonBuiltinImports).toEqual([]);
     expect(packed.files.filter(path => /(?:__tests__|recordings|\.d\.ts$|config\.example\.json$|\.map$)/.test(path))).toEqual([]);
   }, 180_000);

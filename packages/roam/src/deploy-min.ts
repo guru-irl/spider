@@ -49,11 +49,19 @@ export class CommittedRestartError extends AggregateError {
 /** Recover without starting a writer over a failed restore. Once the live
  * run commits, service and restart failures never trigger rollback. */
 export async function deployFleet<Site>(sites: Site[], trial: boolean,
-  run: (site: Site, step: Step, committed: boolean, hubSyncSuppressed?: boolean) => Promise<void>): Promise<void> {
+  run: (site: Site, step: Step, committed: boolean, hubSyncSuppressed?: boolean) => Promise<void>,
+  siteName: (site: Site) => string = String): Promise<void> {
   let migrating = false, committed = false, hubSyncSuppressed = false;
   async function all(step: Step) {
     const results = await Promise.allSettled(sites.map(site => run(site, step, committed)));
-    for (const result of results) if (result.status === 'rejected') throw result.reason;
+    for (const [index, result] of results.entries()) if (result.status === 'rejected') {
+      if (step !== 'stop') throw result.reason;
+      const error = result.reason, stderr = (error as { details?: { stderr?: unknown } } | null)?.details?.stderr;
+      // Remote CLI errors carry the process's bounded stderr separately from their generic message.
+      const identity = typeof stderr === 'string'
+        ? /(?:^|\n)(?:Error: )?(Cannot (?:identify|verify) Pi [^\x00-\x1f\x7f]{1,256} \(PID \d+\))/.exec(stderr)?.[1] : undefined;
+      throw new Error(`${siteName(sites[index])}: ${identity ?? (error instanceof Error ? error.message : String(error))}`, { cause: error });
+    }
   }
   const broken = new Set<Site>(), errors: unknown[] = [];
   async function each(step: Step, keep = false, skip: Site[] = []) {

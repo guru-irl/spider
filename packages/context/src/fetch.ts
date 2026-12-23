@@ -169,7 +169,7 @@ export async function fetchAndConvert(
   opts?: { cwd?: string; project?: ProjectInfo; ttl?: number; force?: boolean },
 ): Promise<FetchResult> {
   for (const identity of [url, source]) {
-    if (identity !== undefined && scrubSecrets(identity).flagged.length) throw new Error("Unsafe fetch identity");
+    if (identity !== undefined && scrubSecrets(identity).text !== identity) throw new Error("Unsafe fetch identity");
   }
   const project = resolve(opts?.project?.stateRoot ?? paths.projectRoot(opts?.cwd ?? process.cwd()));
   const projectKey = createHash("sha256").update(project).digest("hex");

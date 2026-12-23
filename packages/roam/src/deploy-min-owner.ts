@@ -161,6 +161,6 @@ async function ownOnce(hub: Site): Promise<void> {
         } catch { /* A missing warning file cannot mask the restart result. */ }
       }
     }
-  });
+  }, site => site.alias);
   console.log('Complete', hub.run, 'Stopped children:', JSON.stringify(stopped));
 }

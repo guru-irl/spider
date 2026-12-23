@@ -66,6 +66,38 @@ it.each(['install', 'convert'] as const)('restores all sites after a partial %s'
   expect(starts.at(-1)).toBe(-1);
 });
 
+it.each(['local', 'remote'] as const)('restarts an already-stopped site after a %s stop refusal and names the site and agent', async transport => {
+  const sites = [
+    { alias: 'site-1', agents: new Set(['first-agent', 'first-controller']) },
+    { alias: 'site-2', agents: new Set(['second-agent']) },
+  ];
+  let firstStopped!: () => void;
+  const stopped = new Promise<void>(resolve => { firstStopped = resolve; });
+  const events: string[] = [];
+  const run = deployFleet(sites, false, async (site, step) => {
+    events.push(`${site.alias}:${step}`);
+    if (step === 'stop' && site.alias === 'site-1') { site.agents.clear(); firstStopped(); }
+    if (step === 'stop' && site.alias === 'site-2') {
+      await stopped;
+      events.push('site-2:refused');
+      if (transport === 'local') throw Error('Cannot verify Pi second-agent (PID 42)');
+      throw Object.assign(Error('CLI exited with 1'), { code: 'cli-exit', details: {
+        stderr: 'Error: Cannot verify Pi second-agent (PID 42)\n    at stop (fixture)',
+      } });
+    }
+    if (site.alias === 'site-1' && step === 'restart') site.agents.add('first-agent');
+    if (site.alias === 'site-1' && step === 'controller') site.agents.add('first-controller');
+  }, site => site.alias);
+  await expect(run).rejects.toThrow(/site-2.*second-agent/);
+  expect([...sites[0].agents].sort()).toEqual(['first-agent', 'first-controller']);
+  expect([...sites[1].agents]).toEqual(['second-agent']);
+  expect(events).toContain('site-1:restart');
+  expect(events.indexOf('site-2:refused')).toBeLessThan(events.indexOf('site-1:restart'));
+  expect(events).toContain('site-1:controller');
+  expect(events).not.toContain('site-1:backup');
+  expect(events).not.toContain('site-2:backup');
+});
+
 it('never rolls back a live run after a restart failure or repeats a restart', async () => {
   const { sites, run, starts } = fleet(false, 'restart');
   await expect(run).rejects.toThrow('site failed');

@@ -176,8 +176,8 @@ setInterval(()=>{},1000);
         files.push(install(join(copy.directory, 'props.json'), Buffer.from(JSON.stringify(copy.props)), context));
         for (const name of await filesBelow(join(assets, 'shared'))) files.push(install(join(copy.directory, 'shared', name), await readFile(join(assets, 'shared', name)), context));
       }
-      for (const name of ['spider']) for (const file of await filesBelow(join(assets, 'mods', name))) {
-        const source = await readFile(join(assets, 'mods', name, file));
+      for (const name of ['spider']) for (const file of await filesBelow(join(assets, 'mods', 'spider-panel'))) {
+        const source = await readFile(join(assets, 'mods', 'spider-panel', file));
         const bytes = file === 'mod.json' ? Buffer.from(JSON.stringify({ ...JSON.parse(source.toString()), name: `test-${name}` })) : source;
         files.push(install(join(h.directories.app, 'mods', `test-${name}`, file), bytes, context));
       }

@@ -22,8 +22,8 @@ afterEach(async () => {
   finally { vi.restoreAllMocks(); vi.unstubAllEnvs(); }
 });
 
-test.each([0, 0.42])('0.1.18 layout upgrade keeps a user cell background opacity of %s', async opacity => {
-  const f = await lookRelease('0.1.18');
+test.each([0, 0.42])('0.1.21 layout upgrade keeps a user cell background opacity of %s', async opacity => {
+  const f = await lookRelease('0.1.21');
   const path = join(f.h.directories.app, 'layouts/Spider.json');
   const verify = verifyItem(f.ports, 'layout-theme');
   await setupHerdr(f.request, { ...f.parts, verify });
@@ -45,8 +45,8 @@ test.each([0, 0.42])('0.1.18 layout upgrade keeps a user cell background opacity
   expect(updated.cell_background_opacity).toBe(opacity);
 });
 
-test('0.1.18 composes the renamed layout from the previous look and can undo it', async () => {
-  const f = await fastRelease('0.1.18'), home = f.h.directories.app;
+test('0.1.21 composes the renamed layout from the previous look and can undo it', async () => {
+  const f = await fastRelease('0.1.21'), home = f.h.directories.app;
   const spider = join(home, 'layouts/Spider.json'), legacy = join(home, 'layouts/spider-glass.json'), shared = join(home, 'shared.json');
   const verify = verifyItem(f.ports, 'layout-theme');
   await setupHerdr(f.request, { ...f.parts, verify });
@@ -79,8 +79,8 @@ test('0.1.18 composes the renamed layout from the previous look and can undo it'
   expect(JSON.parse(await readFile(shared, 'utf8')).layout).toBe('spider-glass');
 }, 60_000);
 
-test('0.1.18 refuses to replace a legacy layout edited after reading the user opacity', async () => {
-  const f = await lookRelease('0.1.18');
+test('0.1.21 refuses to replace a legacy layout edited after reading the user opacity', async () => {
+  const f = await lookRelease('0.1.21');
   const path = join(f.h.directories.app, 'layouts/spider-glass.json');
   const journal = await readJournal(f.request.journalRoot);
   const oldInstall = [{ path, expected: null, bytes: Buffer.from('{"cell_background_opacity":0.2}') }];

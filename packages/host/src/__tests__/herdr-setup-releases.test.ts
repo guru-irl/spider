@@ -19,8 +19,8 @@ afterEach(async () => {
   try { for (const close of cleanup.splice(0).reverse()) await close(); }
   finally { vi.restoreAllMocks(); vi.unstubAllEnvs(); }
 });
-test('0.1.18 upgrades owned 0.1.13 clones and backs up the old tabs bytes', async () => {
-  const f = await fastRelease('0.1.13'), home = f.h.directories.app;
+test('upgrades previously owned clones and backs up the old tabs bytes', async () => {
+  const f = await fastRelease('0.1.21'), home = f.h.directories.app;
   const packagedTab = join(f.root, 'packages/herdr/assets/mods/spider-tabs/main.js');
   const finishedTab = await readFile(packagedTab);
   await writeFile(packagedTab, Buffer.concat([finishedTab, Buffer.from('\n// older installed source\n')]));
@@ -33,9 +33,6 @@ test('0.1.18 upgrades owned 0.1.13 clones and backs up the old tabs bytes', asyn
 
   // Simulate a package and app update; Spider's previously installed copy stays unchanged.
   await writeFile(packagedTab, finishedTab);
-  await cp(new URL('../../../herdr/src/__tests__/fixtures/herdr-0.1.18/mods/', import.meta.url), join(home, 'mods'), { recursive: true });
-  const binary = f.request.config.app.binary;
-  await writeFile(binary, (await readFile(binary, 'utf8')).replace('herdr-app 0.1.13', 'herdr-app 0.1.18'));
 
   const preview = { ...f.request, dryRun: true };
   const plan = await setupHerdr(preview, await f.ports.setupParts(preview));
@@ -55,7 +52,7 @@ test('0.1.18 upgrades owned 0.1.13 clones and backs up the old tabs bytes', asyn
   expect(await upgradeCheckpoint.checkpointBytes(f.request.journalRoot, saved!)).toEqual(previous);
 });
 
-for (const version of ['0.1.13', '0.1.16', '0.1.18'] as const) {
+for (const version of ['0.1.21'] as const) {
   test(`${version} production setup stages finished files and doctor checks them`, async () => {
     const f = await lookRelease(version), home = f.h.directories.app;
     const names = (await f.parts.preflight(f.request)).mods.map(copy => basename(copy.directory));
@@ -73,7 +70,7 @@ for (const version of ['0.1.13', '0.1.16', '0.1.18'] as const) {
     expect(agents).toContain('spider-look:a-notification-import');
     const layout = JSON.parse(await readFile(join(home, 'layouts/Spider.json'), 'utf8'));
     expect(layout.terminal_menu).toBe('spider-menu');
-    const hasNativeToast = version !== '0.1.13';
+    const hasNativeToast = true;
     expect(layout.toast).toBe(hasNativeToast ? 'spider-toast' : undefined);
     expect(layout.window_blur).toBe(hasNativeToast ? true : undefined);
     const work = layout.children.find((node: { id: string }) => node.id === 'work');

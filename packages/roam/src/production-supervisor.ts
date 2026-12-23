@@ -1,9 +1,8 @@
-import { watchSupervisorCatalog } from "./supervisor-catalog";
 import { lstatSync } from "node:fs";
 import { readFile, readdir, readlink } from "node:fs/promises";
 import { join } from "node:path";
 import { assertTestConfigPath, openDbReadOnly } from "@spider/db-core";
-import type { HcClient, TerminalAddress } from "@spider/herdr";
+import type { TerminalAddress } from "@spider/herdr";
 import type { HostingObservation } from "./hosting";
 import type { HostIntent, Clock, IntercomLifecycle } from "./contracts";
 import { readLocal } from "@spider/db-core/roam/local-state";
@@ -102,23 +101,6 @@ export async function startCoreBoundSupervisor(pin: SupervisorCorePin, env: Read
   }
   schedule();
   return { stop, failed: failure };
-}
-
-export function createSupervisorEvents(databaseFile: string, core: Pick<HcClient, "events">): { subscribe(listener: () => void): () => void } {
-  return { subscribe(listener) {
-    const stream = core.events();
-    let unsubscribe: () => void;
-    try { unsubscribe = stream.subscribe(event => { if (event.type !== "heartbeat") listener(); }); }
-    catch (error) { stream.dispose(); throw error; }
-    const unwatch = watchSupervisorCatalog(databaseFile, listener);
-    let closed = false;
-    return () => {
-      if (closed) return;
-      closed = true;
-      try { unwatch(); }
-      finally { try { unsubscribe(); } finally { stream.dispose(); } }
-    };
-  } };
 }
 
 export interface SupervisorSystemPorts {

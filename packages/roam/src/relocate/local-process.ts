@@ -1,9 +1,10 @@
 import { execFile } from "node:child_process";
 import { readlink } from "node:fs/promises";
-import { isAbsolute, relative, sep } from "node:path";
+import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import { promisify } from "node:util";
 import { processStartIdentity } from "@spider/herdr/jobs/handoff";
 import { listIdLockOwners, localBootId } from "@spider/herdr/sessions/id-lock";
+import { readPrivateJson } from "@spider/herdr/sessions/registry";
 
 export interface SessionProcess {
   pid: number;
@@ -107,25 +108,44 @@ async function currentBootLockOwners(lockRoot: string) {
   return bootId ? owners.filter(owner => owner.bootId === bootId) : [];
 }
 
+async function subagentSession(child: ProcessRow, parent: ProcessRow | undefined): Promise<string | undefined> {
+  if (!parent || parent.uid !== child.uid || !/(?:^|\/)node(?:js)?$/.test(parent.command)) return;
+  const birth = processStartIdentity(parent.pid);
+  if (!birth) return;
+  const { stdout } = await execute("/bin/ps", ["-ww", "-p", String(parent.pid), "-o", "command="], runOptions);
+  const request = /\/subagent-supervisor\.mjs (\/[^\r\n]+\/request\.json)(?: \d+)?$/.exec(stdout.trim())?.[1];
+  if (!request) return;
+  // The supervisor unlinks the request after publishing the state with both births.
+  const directory = dirname(request);
+  const state = await readPrivateJson(join(directory, "state.json"), async handle => {
+    if ((await handle.stat()).uid !== child.uid) throw new Error("Supervisor state is not owned locally");
+  }, 64 * 1024) as Record<string, unknown> | null;
+  if (state?.version === 1 && state.directory === directory && state.supervisorPid === parent.pid &&
+      state.supervisorStartTime === birth && state.childPid === child.pid &&
+      typeof state.sessionId === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,255}$/.test(state.sessionId) &&
+      processStartIdentity(parent.pid) === birth && typeof state.childStartTime === "string" &&
+      state.childStartTime === processStartIdentity(child.pid)) return state.sessionId;
+}
+
 export async function locklessPiInCheckout(checkout: string, scope: { lockRoot: string; sessionId: string },
   environment: { platform: NodeJS.Platform; readCwd: (pid: number) => Promise<string> } = {
     platform: process.platform, readCwd: pid => readlink(`/proc/${pid}/cwd`),
   }): Promise<readonly string[]> {
-  const candidates = (await processes()).filter(row => row.uid === process.getuid?.() && isPiTitle(row.command));
+  const inventory = await processes();
+  const candidates = inventory.filter(row => row.uid === process.getuid?.() && isPiTitle(row.command));
   if (!candidates.length) return [];
   const darwin = environment.platform === "darwin" ? await darwinCwds(candidates.map(row => row.pid)) : undefined;
   if (!darwin && environment.platform !== "linux") throw new Error("Local pi cwd inspection is unavailable");
   let owners: ReturnType<typeof currentBootLockOwners> | undefined;
-  async function ownsOnlyOtherSessions(pid: number): Promise<boolean> {
+  async function ownerSession(row: ProcessRow): Promise<string | undefined> {
     try {
-      const records = (await (owners ??= currentBootLockOwners(scope.lockRoot))).filter(owner => owner.identity.pid === pid);
-      if (!records.length) return false;
-      const startIdentity = processStartIdentity(pid);
-      const matches = records.filter(owner => owner.identity.startIdentity === startIdentity);
+      const records = (await (owners ??= currentBootLockOwners(scope.lockRoot))).filter(owner => owner.identity.pid === row.pid);
+      const birth = records.length ? processStartIdentity(row.pid) : null;
+      const matches = records.filter(owner => owner.identity.startIdentity === birth);
       // A failed release during a session switch can leave the old lock held.
-      // The moving session's own ID lock remains the authoritative fence.
-      return matches.length > 0 && matches.every(owner => owner.sessionId !== scope.sessionId);
-    } catch { return false; } // Unreadable state or an unverified birth cannot clear a blocker.
+      return matches.find(owner => owner.sessionId === scope.sessionId)?.sessionId ?? matches[0]?.sessionId
+        ?? await subagentSession(row, inventory.find(parent => parent.pid === row.parent));
+    } catch { return undefined; } // Unreadable state or an unverified birth cannot clear a blocker.
   }
   const blockers: string[] = [];
   for (const row of candidates) {
@@ -135,7 +155,9 @@ export async function locklessPiInCheckout(checkout: string, scope: { lockRoot: 
       catch { /* A live PID without a readable cwd is uncertain. */ }
     }
     if (cwd && isAbsolute(cwd)) {
-      if (insideDirectory(checkout, cwd) && !await ownsOnlyOtherSessions(row.pid)) blockers.push(`PID ${row.pid} (pi)`);
+      if (!insideDirectory(checkout, cwd)) continue;
+      const owner = await ownerSession(row);
+      if (!owner || owner === scope.sessionId) blockers.push(`PID ${row.pid} (pi${owner ? "; this session" : ""})`);
     } else {
       if (processStartIdentity(row.pid) !== null) blockers.push(`PID ${row.pid} (pi; working folder unavailable)`);
     }

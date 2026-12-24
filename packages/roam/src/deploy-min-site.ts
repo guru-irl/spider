@@ -92,7 +92,7 @@ export async function runDeploySite(site: Site, step: Step, token?: string): Pro
     throw Error(`An earlier step is still running; not ${step === 'restore' ? 'restoring' : 'cleaning up'}`);
   if (process.platform === 'linux' && detached.has(step) && !process.env.SPIDER_DEPLOY_DETACHED) {
     const keys = ['SPIDER_GLOBAL_ROOT', 'PI_CODING_AGENT_DIR', 'SPIDER_ROAM_PI',
-      ...(step === 'restart' ? ['HC_SOCKET', 'HC_SESSION', 'SPIDER_ROAM_HC', 'PI_INTERCOM_SCOPE_ID', 'HOME', 'PATH', 'XDG_RUNTIME_DIR', 'XDG_CONFIG_HOME', 'XDG_STATE_HOME'] : [])];
+      ...(step === 'stop' || step === 'restart' ? ['HC_SOCKET', 'HC_SESSION', 'SPIDER_ROAM_HC', 'PI_INTERCOM_SCOPE_ID', 'HOME', 'PATH', 'XDG_RUNTIME_DIR', 'XDG_CONFIG_HOME', 'XDG_STATE_HOME'] : [])];
     const env = keys.flatMap(key => process.env[key] === undefined ? [] : [`${key}=${process.env[key]}`]);
     return waitDetached(files, () => {
       const run = spawnSync('systemd-run', ['--user', '--quiet', '--collect', `--unit=spider-deploy-${token}`, '--',
@@ -127,7 +127,7 @@ export function earlierStepRunning(dir: string, token: string, alive: (pid: numb
 export const stepScript = `const mod = await import(process.argv[1]); await mod.runDeploySite(JSON.parse(process.argv[2]),process.argv[3],process.argv[4])`;
 // Long steps on boxes. Herdr kills an exec's processes when its
 // connection drops, so these run in their own user unit and outlive it.
-const detached = new Set<Step>(['backup', 'collect', 'convert', 'repos', 'restore', 'restart']);
+const detached = new Set<Step>(['stop', 'backup', 'collect', 'convert', 'repos', 'restore', 'restart']);
 
 /** Start the step once, then wait for its done or failed marker. A retry after
  * a dropped connection finds the step running and only waits. */

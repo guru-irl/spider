@@ -117,6 +117,21 @@ it('keeps waiting after a slow identity read and confirms the agent exited', asy
   expect(f.kill.mock.calls).toEqual([[pid, 'SIGTERM']]);
 });
 
+it('waits for an agent that finishes one more turn after the signal', async () => {
+  const f = await fixture();
+  let clock = Date.now(), signalled = 0;
+  f.kill.mockImplementation((target, signal) => {
+    if (target !== pid || signal !== 'SIGTERM') throw Error('Unexpected signal');
+    signalled = clock;
+    return true;
+  });
+  vi.spyOn(Date, 'now').mockImplementation(() => clock += signalled ? 20_000 : 0);
+  f.identity.mockImplementation(value => value === pid && (!signalled || clock - signalled < 5 * 60_000) ? 'birth' : null);
+  await expect(f.stop()).resolves.toBeUndefined();
+  expect(clock - signalled).toBeGreaterThanOrEqual(5 * 60_000);
+  expect(f.kill.mock.calls).toEqual([[pid, 'SIGTERM']]);
+});
+
 it('does not report an exit when every identity read after the signal fails', async () => {
   const f = await fixture();
   let afterSignal = 0, clock = Date.now();

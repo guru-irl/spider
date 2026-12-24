@@ -268,8 +268,8 @@ it.each([
   ['a dropped link with other boxes unreachable', ['mixed', 'quiet'], 2, undefined],
   ['a dropped link before changes', ['down', 'changed', 'quiet'], 3, undefined],
   ['dropped links after changes', ['changed', 'down', 'gone', 'quiet'], 4, undefined],
-  ['a link that stays down', ['down', 'down', 'gone', 'down', 'down', 'down'], 6, 'Synchronization needs attention'],
-  ['too many drops between changes', ['down', 'changed', 'down', 'down', 'down', 'down', 'down'], 7, 'Synchronization needs attention'],
+  ['a link that stays down', ['gone', ...Array<SyncRound>(20).fill('down')], 21, 'Synchronization needs attention'],
+  ['too many drops between changes', ['down', 'changed', ...Array<SyncRound>(20).fill('down')], 22, 'Synchronization needs attention'],
   ['a real failure beside an unreachable box', ['failed'], 1, 'Synchronization needs attention'],
   ['a real failure after a dropped link', ['down', 'failed'], 2, 'Synchronization needs attention'],
   ['a failed command on a box', ['exited'], 1, 'Synchronization needs attention'],
@@ -277,7 +277,7 @@ it.each([
   ['a lost hub request', ['lost'], 1, 'The roaming hub is unavailable'],
 ] as const)('handles %s during deploy sync', async (_label, rounds, expected, message) => {
   const { seen, done } = syncRounds(rounds);
-  await vi.advanceTimersByTimeAsync(10 * 60_000);
+  await vi.advanceTimersByTimeAsync(30 * 60_000);
   expect(await done).toBe(message);
   expect(seen.calls).toBe(expected);
 });
@@ -292,11 +292,11 @@ it('waits half a minute before it retries a dropped link and names the cause', a
   expect(output()).toContain('Peer command failed (unavailable) (batch)');
 });
 
-it('stops retrying a dropped link a quarter of an hour after the sync began', async () => {
-  const { seen, done } = syncRounds(['down', 'down', 'down', 'down', 'down', 'down'], 5 * 60_000);
-  await vi.advanceTimersByTimeAsync(60 * 60_000);
-  expect(await done).toBe('Synchronization needs attention');
-  expect(seen.calls).toBe(3);
+it('keeps retrying a dropped link when every round is slow', async () => {
+  const { seen, done } = syncRounds(['changed', 'changed', 'down', 'gone', 'down', 'quiet'], 9 * 60_000);
+  await vi.advanceTimersByTimeAsync(120 * 60_000);
+  expect(await done).toBeUndefined();
+  expect(seen.calls).toBe(6);
 });
 
 it('logs safe sync operation details without exposing untrusted fields', async () => {
@@ -330,7 +330,7 @@ it.each([true, false])('warns only in trials that the installed supervisor is no
   expect(warnings.filter(warning => warning === 'supervisor from installed release; launches not serialized')).toHaveLength(trial ? 1 : 0);
 });
 
-it('runs a box restart in a detached unit that a retry can reattach to', async () => {
+it.each(['stop', 'restart'] as const)('runs a box %s in a detached unit that a retry can reattach to', async step => {
   const dir = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, 'restart-detached-'));
   const site: Site = { root: dir, dir, machine: 'fixture.invalid', alias: 'box', agentDir: dir, pkg: dir, trial: true, controller: '', run: 'fixture' };
   const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
@@ -344,8 +344,8 @@ it('runs a box restart in a detached unit that a retry can reattach to', async (
   vi.stubEnv('HC_SOCKET', join(dir, 'core.sock'));
   vi.stubEnv('PI_INTERCOM_SCOPE_ID', 'fixture-scope');
   Object.defineProperty(process, 'platform', { ...platform, value: 'linux' });
-  await runDeploySite(site, 'restart', 'restart-test');
-  await runDeploySite(site, 'restart', 'restart-test');
+  await runDeploySite(site, step, 'restart-test');
+  await runDeploySite(site, step, 'restart-test');
   const launches = spawn.mock.calls.filter(([command]) => command === 'systemd-run');
   expect(launches).toHaveLength(1);
   expect(launches[0][1]).toEqual(expect.arrayContaining(['HC_SESSION=fixture-core', `HC_SOCKET=${join(dir, 'core.sock')}`, 'PI_INTERCOM_SCOPE_ID=fixture-scope']));

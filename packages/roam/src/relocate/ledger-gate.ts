@@ -13,7 +13,7 @@ import { canonicalScopedJson, portableEnvelope, readScopedStoreIdentity, scopedC
   type ScopedLedgerRow } from "@spider/db-core/roam/scoped-prefix";
 import { assertHomeHistory } from "@spider/db-core/roam/upgrade-history";
 import { localEntries, readLocal } from "@spider/db-core/roam/local-state";
-import { listStoreLinks, openLinkedStore, verifyStoreLink } from "@spider/db-core/roam/store-links";
+import { listStoreLinks, openLinkedStore, readFolderAssociation, verifyStoreLink } from "@spider/db-core/roam/store-links";
 import { SESSION_ROW_ENTITIES } from "../../../db-core/src/session-row-keys";
 import { sessionRowsActive } from "@spider/db-core/roam/layout";
 import { readSeedConflict, unresolvedDependencies, verifySeedHistory } from "@spider/db-core/roam/upgrade-readback";
@@ -326,7 +326,7 @@ function worktreeLinks(db: Db, root: string) {
       WHERE b.session_id=?`).pluck().get(root);
     const saved = readLocal(db, nativeOriginRecord, root);
     const origin = saved === undefined ? undefined : parseNativeOrigin(saved);
-    const originKey = origin && db.prepare("SELECT worktree_key FROM roam_folder_associations WHERE path=?").pluck().get(origin.folder.path);
+    const originKey = origin && readFolderAssociation(db, origin.folder.path)?.worktreeKey;
     const boundLink = bound === undefined ? undefined : all.find(link => link.file === bound);
     requireProof(bound === undefined || boundLink);
     requireProof(!origin || typeof originKey === "string");

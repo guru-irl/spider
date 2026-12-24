@@ -5,7 +5,7 @@ import {
 } from "../roam-v0.js";
 import { parseRelayBrokerRequest, relayRefused, RELAY_BROKER_FEATURE, type RelayBrokerRequest, type RelayTarget } from "../relay-protocol.js";
 import { INTERCOM_LINK_FEATURE, type EndpointPin, type HubLinkDelivery, type LinkOutcome, type LinkRefusal, type PinnedEndpoint, type RosterRow, type RosterSessionRow } from "../roam-link.js";
-import { inspectIntercomLocalPin, intercomGlobalRoot, readIntercomMachineId, supportsIntercomCatalog } from "./resident-admission.js";
+import { inspectIntercomLocalPin, inspectIntercomLocalPinSync, intercomGlobalRoot, readIntercomMachineId, supportsIntercomCatalog } from "./resident-admission.js";
 import { isLinkIdentifier, parseLinkBrokerReply } from "./protocol.js";
 import { linkThreadOf, parsePrivateLinkRequest, samePinnedEndpoint, type LinkThread, type LinkAskOutcome, type LinkBrokerFrame, type LinkBrokerReply } from "./roam-link-client.js";
 import { openResidentFences, supportsResidentFenceSession } from "./resident-fences.js";
@@ -1852,7 +1852,7 @@ class IntercomBroker {
             this.writeDeliveryFailure(socket, message.id, "intercom-frozen", "E_INTERCOM_FROZEN", true); break;
           }
           // During an outage use the final exact target, not the display name.
-          if (this.requiresBridgeDuringOutage(target.info)) {
+          if (this.requiresBridgeDuringOutage(target.info, true)) {
             this.writeDeliveryFailure(socket, message.id, "bridge-unavailable", "E_FEDERATION_REFUSED"); break;
           }
           const fingerprint = this.deliveryFingerprint(message, target.info.id);
@@ -1961,7 +1961,7 @@ class IntercomBroker {
             if (this.intakeClosed(sessionAddress(liveMailboxTarget.info, liveMailboxTarget.scopeId ?? null))) {
               this.writeDeliveryFailure(socket, message.id, "intercom-frozen", "E_INTERCOM_FROZEN", true); break;
             }
-            if (this.requiresBridgeDuringOutage(liveMailboxTarget.info)) {
+            if (this.requiresBridgeDuringOutage(liveMailboxTarget.info, true)) {
               this.writeDeliveryFailure(socket, message.id, "bridge-unavailable", "E_FEDERATION_REFUSED"); break;
             }
             const deliveredMessage: Message = {
@@ -2351,6 +2351,7 @@ class IntercomBroker {
 
   private flushMailboxForSession(session: ConnectedSession, now = Date.now()): void {
     this.pruneMailboxMessages(now);
+    if (!this.mailboxMessages.length || session.info.homeEpoch == null && this.refusesLocalAdmission(session.info, true)) return;
     const sessionName = session.info.name?.toLowerCase();
     const uniqueMailboxIdentity = this.findLiveSessionsSharingMailboxIdentity(session).length === 1;
 
@@ -2374,7 +2375,7 @@ class IntercomBroker {
         && entry.target.name?.toLowerCase() === sessionName
         && sameCwd(entry.target.cwd, session.info.cwd),
       );
-      if (!matchesId && !matchesUniqueName) {
+      if (!matchesId && (!matchesUniqueName || entry.target.homeEpoch == null && this.refusesLocalAdmission(entry.target, false))) {
         index += 1;
         continue;
       }
@@ -2511,10 +2512,20 @@ class IntercomBroker {
       .map(([, session]) => session);
   }
 
-  private requiresBridgeDuringOutage(recipient: LocalSessionInfo): boolean {
+  private requiresBridgeDuringOutage(recipient: LocalSessionInfo, connected = false): boolean {
+    if (recipient.homeEpoch != null) return !this.bridgeMachineId;
+    return (recipient.v0HomeEpoch !== undefined || !this.bridgeMachineId) && this.refusesLocalAdmission(recipient, connected);
+  }
+
+  private refusesLocalAdmission(recipient: LocalSessionInfo, connected: boolean): boolean {
     const sessionId = sessionAddress(recipient).sessionId;
-    return !this.bridgeMachineId && (recipient.homeEpoch != null ||
-      (typeof process.getuid === "function" && supportsResidentFenceSession(sessionId) && this.residentFences.has(sessionId)));
+    if (recipient.v0HomeEpoch !== undefined) {
+      if (!connected || !INTERCOM_GLOBAL_ROOT) return true;
+      // A registration is only a snapshot: use the same current pin as relay admission.
+      const admission = inspectIntercomLocalPinSync(INTERCOM_GLOBAL_ROOT, sessionId);
+      return admission.kind !== "pinned" || admission.pin.kind !== "homed" || admission.pin.homeEpoch !== recipient.v0HomeEpoch;
+    }
+    return typeof process.getuid === "function" && supportsResidentFenceSession(sessionId) && this.residentFences.has(sessionId);
   }
 
   private findUniqueLiveSessionForDisconnectedSession(disconnected: DisconnectedSession, senderKey?: string): ConnectedSession | null {

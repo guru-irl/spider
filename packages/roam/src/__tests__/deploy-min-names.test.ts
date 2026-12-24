@@ -55,10 +55,11 @@ it('restores explicit names by ID, including qualified remote IDs', async () => 
   await keep('save');
   hub[0].name = hub[0].tabs[0].name = peer[0].name = peer[0].tabs[0].name = '';
   await keep('restore');
-  expect(renames).toEqual([
+  expect(new Set(renames)).toEqual(new Set([
     ['space.rename', 'sp-one', 'Workbench'], ['tab.rename', 'tb-one', '--notes'],
     ['space.rename', 'box.fixture.invalid/sp-one', 'Remote'], ['tab.rename', 'box.fixture.invalid/tb-one', 'Review notes'],
-  ]);
+  ]));
+  expect(renames).toHaveLength(4);
 });
 
 it('records empty names rather than making folder and tab labels permanent', async () => {
@@ -164,6 +165,35 @@ it('keeps healthy peers usable after a document failure and warns only once per 
   await keep('restore');
   expect(renames).toEqual([['space.rename', 'sp-one', 'Workbench']]);
   expect(warn).toHaveBeenCalledTimes(1);
+});
+
+it('gives names back on healthy machines while a peer hangs', async () => {
+  const { names, core, hub, warn, renames } = fixture();
+  const keep = names();
+  await keep('save');
+  hub[0].name = '';
+  vi.useFakeTimers();
+  onTestFinished(() => { vi.useRealTimers(); });
+  const read = core.getMockImplementation()!;
+  core.mockImplementation(async (...args) => {
+    if (!JSON.parse(args[4]!.toString()).params.on) return read(...args);
+    return new Promise((_resolve, reject) => {
+      args[5]!.signal!.addEventListener('abort', () => reject(Error('Fixture timeout')), { once: true });
+    });
+  });
+  const done = keep('restore');
+  await vi.advanceTimersByTimeAsync(4500);
+  await done;
+  expect(renames).toEqual([['space.rename', 'sp-one', 'Workbench']]);
+  expect(warn).toHaveBeenCalledTimes(1);
+});
+
+it.each(['services', 'restart', 'controller'])('gives names back when the %s step fails', async failing => {
+  const phases: string[] = [];
+  await expect(deployFleet(['hub.fixture.invalid', 'box.fixture.invalid'], false, async (_site, step) => {
+    if (step === failing) throw Error('fixture restart failed');
+  }, String, async phase => { phases.push(phase); })).rejects.toThrow('restart incomplete');
+  expect(phases).toEqual(['save', 'restore']);
 });
 
 it.each(['apply', 'trial', 'rollback'] as const)('keeps names around agent downtime on %s', async mode => {

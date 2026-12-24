@@ -138,7 +138,6 @@ export async function deployFleet<Site>(sites: Site[], trial: boolean,
     hubSyncSuppressed = broken.size > 0;
     if (hubSyncSuppressed && !broken.has(sites[0])) errors.push(Error('Hub sync left stopped while a site is stopped'));
   }
-  const beforeRestart = errors.length;
   try {
     // Box supervisors can launch homes as soon as they start. Start the hub first.
     if (!hubSyncSuppressed) await each('services', true, sites.slice(1));
@@ -151,7 +150,7 @@ export async function deployFleet<Site>(sites: Site[], trial: boolean,
         if (committed && error instanceof AggregateError) errors.push(...error.errors); else errors.push(error);
       }
     } else errors.push(Error('controller: not restarted because hub recovery or service failed'));
-    if (!broken.size && errors.length === beforeRestart) await keepNames?.('restore');
+    await keepNames?.('restore');
     // Trial copies are never used for restore. Try cleanup even at a site
     // whose recovery failed; the site refuses if an earlier step is still running.
     if (trial) {

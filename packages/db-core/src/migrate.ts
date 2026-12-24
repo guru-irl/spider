@@ -176,7 +176,7 @@ const PROJECT_MIGRATIONS: Record<number, readonly string[]> = {
 // A read-only or busy store retries on every open; report each database once per process.
 const reportedIndexFailures = new Set<string>();
 
-function ensureQueryIndexes(db: Db, scope: "global" | "repo" | "worktree", abortOnBusy = false): void {
+export function ensureQueryIndexes(db: Db, scope: "global" | "repo" | "worktree", abortOnBusy = false): void {
   const indexes = [
     ...(scope === "worktree" ? [
       { label: "run events index", sql: "CREATE INDEX IF NOT EXISTS idx_run_events_run_id ON run_events(run_id, id)" },

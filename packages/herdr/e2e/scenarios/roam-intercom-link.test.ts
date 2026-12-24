@@ -7,6 +7,7 @@ import { expect, onTestFinished, vi } from 'vitest';
 import { openDb } from '@spider/db-core';
 import { readManagedLinkObservation } from '@spider/intercom/broker/relay-observations';
 import { requestLinkBroker } from '@spider/intercom/broker/roam-link-client';
+import { RELAY_POLL_CALL_MS } from '@spider/intercom/relay-protocol';
 import { currentBoxLinkGeneration, currentHubLinkGeneration, submitBoxLinkOperation } from '@spider/roam/relocate/intercom-relay-route';
 import { relocate } from '@spider/roam/relocate/relocate';
 import { createV0Runtime } from '@spider/roam/relocate/runtime';
@@ -445,8 +446,10 @@ async function routeLoss(suite: Suite): Promise<void> {
     expect(pickup.marker).toBe(pending.message.id);
     await fixture.changeRoute(false);
   } finally { gates.release('poll-picked-up'); }
+  // The held poll can use its full transport deadline before route loss is reported.
+  // Allow extra time for process cleanup and scheduling before the hub retires it.
   await waitFor('the lost generation is no longer available at the hub', () => currentHubLinkGeneration(hub.root, box.machineId),
-    value => value === null, deadline(20_000));
+    value => value === null, deadline(RELAY_POLL_CALL_MS + 30_000));
   const unavailable = await runLinkTool(suite, hub.pi, 'route-absent', { action: 'send', to: qualified(box), message: 'route unavailable' });
   expect(unavailable.details).toMatchObject({ error: true, code: 'unreachable' });
   await fixture.changeRoute(true);

@@ -99,7 +99,7 @@ it("blocks a return for its own store failure but not another project's failure"
   expect(f.owners.get(fresh.id)?.map(owner => owner.machine)).toEqual([BOX]);
 }, 120_000);
 
-it("names an unavailable project holder without stopping the source", async () => {
+it("describes an unavailable project copy without blaming another machine", async () => {
   const f = await convertedFixture();
   f.addOldWork();
   const moved = await f.hub.services.relocate({ sessionId: OLD, destinationMachine: BOX });
@@ -110,8 +110,8 @@ it("names an unavailable project holder without stopping the source", async () =
   process.env.HOME = join(f.f.root, HUB); process.env.PI_CODING_AGENT_DIR = f.f.root;
   const result = await f.hub.services.relocate({ sessionId: OLD, destinationMachine: HUB });
   expect(result, JSON.stringify(result)).toMatchObject({ ok: false, step: "check", refusal: {
-    code: "home-unavailable", message: "Another machine that holds this project is unavailable.",
-    nextStep: expect.stringMatching(/restore|reconnect/i) } });
+    code: "home-unavailable", message: "A copy of this project is missing or unavailable on one of its machines.",
+    nextStep: "Run spider roam doctor on the hub, then retry the move." } });
   expect(f.stops).toHaveLength(stops);
   expect(f.owners.get(OLD)?.map(owner => owner.machine)).toEqual([BOX]);
 }, 90_000);

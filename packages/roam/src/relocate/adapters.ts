@@ -310,8 +310,8 @@ export function createRelocateAdapters(options: RelocateAdapterOptions): StopRel
           const failures = results.filter(result => result.code !== 0 && (!result.storeKey || result.storeKey === "global" || placement.stores.includes(result.storeKey)));
           if (failures.length) {
             if (failures.every(result => result.reason === "Ledger holder unavailable"))
-              return refusal("home-unavailable", "Another machine that holds this project is unavailable.",
-                "Reconnect the other machine, then retry the move.");
+              return refusal("home-unavailable", "A copy of this project is missing or unavailable on one of its machines.",
+                "Run spider roam doctor on the hub, then retry the move.");
             return refusal("home-unavailable", "The box's saved work could not be synchronized before the move.");
           }
         } catch { return refusal("home-unavailable", "The box's saved work could not be synchronized before the move."); }

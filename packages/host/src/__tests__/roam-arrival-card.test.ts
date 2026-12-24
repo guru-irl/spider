@@ -59,6 +59,17 @@ describe("roam arrival card", () => {
     expect(rows.join("\n")).not.toMatch(/fixture-move-id|fixture-session-id|123456789|moveId|sessionId|epoch/u);
   });
 
+  it.each([
+    ["old hub", hubExplanation],
+    ["old box", boxExplanation],
+    ["new hub", `${hubExplanation} Open questions do not move with you. Run ask list and post again any question you still need answered.`],
+    ["new box", `${boxExplanation} Open questions do not move with you. Run ask list and post again any question you still need answered.`],
+  ])("shows the structured card for the %s note", (_kind, explanation) => {
+    const rows = render(note("destination", "/work/project", explanation)).render(60);
+    expect(plain(rows[1])).toContain("moved   destination  /work/project");
+    expect(body(rows)).toBe(explanation);
+  });
+
   it.each([60, 120])("keeps the machine pill and the path tail at %i columns", width => {
     const folder = `/${"directory/".repeat(14)}project`;
     const heading = plain(render(note("box-4", folder)).render(width)[1]);

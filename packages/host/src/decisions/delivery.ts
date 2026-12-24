@@ -32,7 +32,8 @@ type Activation = {
   attempt?: Attempt;
   cancelWake?: () => void;
 };
-const receiptKey = (id: string, answerSeq: number) => `${id}:${answerSeq}`;
+const receiptKey = ({ id, answerSeq, title, answer, note }: Partial<DecisionMessageDetails>) =>
+  JSON.stringify([id, answerSeq, title, answer?.kind, answer?.kind === "options" ? answer.labels : answer?.text, note]);
 
 export function installDecisionDelivery(
   pi: Pick<ExtensionAPI, "on" | "sendMessage">,
@@ -62,15 +63,18 @@ export function installDecisionDelivery(
     const pending = session.store.pendingAnswers();
     if (pending.length === 0 && !state.attempt) return pending;
     const collect = (entries: Iterable<SessionEntry>) => {
-      const accepted = new Set<string>();
+      const latest = new Map<string, number>();
       for (const entry of entries) {
         if (entry.type !== "custom_message" || entry.customType !== DECISION_MESSAGE_TYPE) continue;
         const details = entry.details as Partial<DecisionMessageDetails> | null | undefined;
         if (details?.sessionId === session.sessionId && typeof details.id === "string" && typeof details.answerSeq === "number") {
-          accepted.add(receiptKey(details.id, details.answerSeq));
+          const time = typeof entry.timestamp === "string" ? Date.parse(entry.timestamp) : NaN;
+          if (!Number.isFinite(time)) continue;
+          const key = receiptKey(details);
+          latest.set(key, Math.max(latest.get(key) ?? time, time));
         }
       }
-      return accepted;
+      return latest;
     };
     const manager = session.ctx.sessionManager, history = sessionHistory(manager);
     // Evidence is physical: an abandoned branch can carry a delivered answer.
@@ -78,14 +82,18 @@ export function installDecisionDelivery(
       ? history.entries({ select: [{ type: "custom_message", customType: DECISION_MESSAGE_TYPE }] }, collect)
       : history.kind === "stock" ? { kind: "known" as const, value: collect(manager.getEntries()) } : history;
     if (read.kind === "unknown") throw new Error("Session history is unavailable");
-    const accepted = read.value;
+    const hasReceipt = (decision: AnsweredDecision) => {
+      const time = read.value.get(receiptKey(decision));
+      // Allow 60 seconds of clock skew between the answer and receipt.
+      return time !== undefined && time >= decision.answeredAt - 60_000;
+    };
     const unaccepted = pending.filter(decision => {
-      if (!accepted.has(receiptKey(decision.id, decision.answerSeq))) return true;
+      if (!hasReceipt(decision)) return true;
       session.store.markDelivered(decision.id);
       return false;
     });
     const attempted = state.attempt?.decision;
-    if (attempted && accepted.has(receiptKey(attempted.id, attempted.answerSeq))) state.attempt = undefined;
+    if (attempted && hasReceipt(attempted)) state.attempt = undefined;
     return unaccepted;
   }
   function send(state: Activation, decision: AnsweredDecision, target: SendTarget): void {

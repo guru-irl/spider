@@ -22,6 +22,32 @@ export type Site = { machine: string; root: string; alias: string; agentDir: str
   trial: boolean; controller: string; run: string; committed?: boolean; hubSyncSuppressed?: boolean;
   syncAfter?: number; syncPeers?: readonly string[]; startedAt?: number };
 
+async function waitForSupervisors({ dir, pkg }: Site): Promise<void> {
+  const entry = join(pkg, 'dist/herdr/subagent-supervisor.mjs'), end = performance.now() + 5000;
+  let warning: string, last: string[] = [];
+  for (;;) {
+    const result = spawnSync('/bin/ps', ['-ww', '-A', '-o', 'pid=,uid=,stat=,command='],
+      { encoding: 'utf8', timeout: Math.max(1, Math.min(1000, Math.ceil(end - performance.now()))), maxBuffer: 4 * 1024 * 1024 });
+    if (result.status !== 0) { warning = `Subagent supervisor process list unavailable${last.length ? `; last seen: ${last.join(', ')}` : ''}`; break; }
+    const pids = result.stdout.split('\n').flatMap(line => {
+      const row = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(.+)$/.exec(line);
+      if (!row || Number(row[2]) !== process.getuid?.() || row[3].startsWith('Z')) return [];
+      const command = row[4], space = command.indexOf(' ');
+      return space > 0 && /(?:^|\/)node$/.test(command.slice(0, space)) && command.slice(space + 1).startsWith(`${entry} `) ? [row[1]] : [];
+    });
+    if (!pids.length) return;
+    last = pids;
+    const left = end - performance.now();
+    if (left <= 0) { warning = `Subagent supervisors still running: ${pids.join(', ')}`; break; }
+    await delay(Math.min(left, 500));
+  }
+  console.warn(warning);
+  try {
+    const file = join(dir, 'stop-warnings.json'), warnings = JSON.parse(readFileSync(file, 'utf8')) as string[];
+    warnings.push(warning); writeFileSync(file, JSON.stringify(warnings), { mode: 0o600 });
+  } catch { console.warn('Could not save stop warnings'); }
+}
+
 async function stopPaneService({ root, pkg }: Site): Promise<void> {
   const panes = join(root, 'herdr/panes'), socket = join(panes, 'service.sock');
   const suffix = ` ${join(pkg, 'dist/herdr/cli.mjs')} panes serve`, options = { encoding: 'utf8', timeout: 1000 } as const;
@@ -275,7 +301,7 @@ async function syncDeploy(site: Site): Promise<void> {
     // A joined first round counts only if every peer's hub timestamp is after
     // all stop calls completed. Missing or ambiguous evidence keeps the old rule.
     const proof = parseSyncTiming(timing), expected = new Set(syncPeers);
-    const postStop = syncAfter !== undefined && expected.size > 0 && proof?.omitted === 0 &&
+    const postStop = syncAfter !== undefined && expected.size > 0 && proof?.omitted === 0 && !proof.skipped &&
       proof.peers.length === expected.size && new Set(proof.peers.map(peer => peer.machineId)).size === expected.size &&
       proof.peers.every(peer => expected.has(peer.machineId) && peer.start > syncAfter);
     complete++;
@@ -292,19 +318,12 @@ async function runStep(site: Site, step: Step): Promise<void> {
   const output = (name: string, value: unknown) => writeFileSync(join(dir, name), encode(value));
   switch (step) {
     case 'warm-sync': {
-      const limit = 5 * 60_000;
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      try {
-        // The client deadline closes its socket without cancelling the hub's round.
-        const request = requestV0Services(root, limit).sync({});
-        const result = await Promise.race([request, new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(Error('Pre-stop sync timed out')), limit);
-        })]);
-        if (result.code) throw Error('Pre-stop sync failed');
-      } finally { clearTimeout(timer); }
+      // The client deadline closes its socket without cancelling the hub's round.
+      const result = await requestV0Services(root, 5 * 60_000).sync({});
+      if (result.code) throw Error('Pre-stop sync failed');
       return;
     }
-    case 'stop': await launch.stop(); return stopUsageDashboard(site);
+    case 'stop': await launch.stop(); await waitForSupervisors(site); return stopUsageDashboard(site);
     case 'sync': return syncDeploy(site);
     case 'quiet': return launch.quiet();
     case 'backup': writeFileSync(stores, JSON.stringify(backupStores(root, dir, trial))); return;

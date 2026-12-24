@@ -1,7 +1,7 @@
 import { isIdLockCause, type IdLockCause } from './setup-failure';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { performance } from 'node:perf_hooks';
 import { dirname, join } from 'node:path';
@@ -425,6 +425,7 @@ export async function restartSaved(items: RestartItem[], ports: RestartPorts,
           if (journal.claim(item.session, 1)) {
             attempt = { address: null, attempts: 1 };
             address = await ports.replay(item);
+            deadline = ports.now() + 60_000;
             if (hasLane()) settleDeadline = ports.now() + 45_000;
             attempt = { ...attempt, address };
             journal.complete(item.session, attempt);
@@ -535,7 +536,7 @@ export async function drainChildren<T>(children: () => Promise<T[]>, now: () => 
 }
 
 export function agents(root: string, dir: string, alias: string, controller: string, machine: string): {
-  stop(again?: boolean): Promise<void>; quiet(): Promise<void>; services(committed?: boolean): Promise<void>;
+  stop(): Promise<void>; quiet(): Promise<void>; services(committed?: boolean): Promise<void>;
   restart(last: boolean, committed?: boolean, hubSyncSuppressed?: boolean, trial?: boolean): Promise<void>;
 } {
   const presence = createProcessPresence(join(root, 'herdr'));
@@ -612,15 +613,15 @@ export function agents(root: string, dir: string, alias: string, controller: str
     await waitForService(() => servicesActive() === true);
     if (units.length) reportTimers(await startTimers(units));
   }
-  async function stop(again = false) {
+  async function stop() {
     if (alias.toLowerCase() === 'gpn-hp') {
       const units = [...routerTimerUnits];
-      if (!again && !existsSync(timers)) writeFileSync(timers, JSON.stringify(units.filter(active)));
+      if (!existsSync(timers)) writeFileSync(timers, JSON.stringify(units.filter(active)));
       system('stop', units);
       system('stop', units.map(unit => unit.replace('.timer', '.service')).filter(active));
     }
     const children = async () => (await presence.list()).filter(p => p.kind === 'child' && alive(p) !== false);
-    const pending = again ? await children() : await drainChildren(children);
+    const pending = await drainChildren(children);
     const discovered = (await presence.list()).filter(p => p.kind === 'top-level' && alive(p) !== false);
     const core = await observeCoreIdentity(binary, env);
     const live: PresenceRecord[] = [], gone: PresenceRecord[] = [];
@@ -641,16 +642,35 @@ export function agents(root: string, dir: string, alias: string, controller: str
         const value = await getTerminalRecord(binary, env, core.coreId, target) as { pid: number } & Record<string, unknown>;
         return { raw: value, record: definition(value) };
       };
-      if (address) try { ({ raw, record } = await readTerminal(address)); } catch { /* Look for the current pane. */ }
-      if (!record && file) try {
-        address = await findRunningTerminal(p.pid, terminalAddresses, async target => {
-          const value = await readTerminal(target); return { state: 'live', pid: value.raw.pid };
-        }) as PresenceRecord['hcAddress'];
-        if (address) {
-          ({ raw, record } = await readTerminal(address));
-          if (raw.pid !== p.pid) { raw = undefined; record = undefined; }
+      let expired = false, timer: ReturnType<typeof setTimeout> | undefined;
+      const lookup = async () => {
+        for (let attempt = 0; attempt < 10 && !expired; attempt++) {
+          address = p.hcAddress; raw = undefined; record = undefined;
+          if (address) try { ({ raw, record } = await readTerminal(address)); } catch { /* Look for the current pane. */ }
+          if (expired) return;
+          if (!record && file) try {
+            address = await findRunningTerminal(p.pid, terminalAddresses, async target => {
+              if (expired) throw Error('Terminal lookup expired');
+              const value = await readTerminal(target); return { state: 'live', pid: value.raw.pid };
+            }) as PresenceRecord['hcAddress'];
+            if (address && !expired) {
+              ({ raw, record } = await readTerminal(address));
+              if (raw.pid !== p.pid) { raw = undefined; record = undefined; }
+            }
+          } catch { /* A missing pane is not a deploy gate. */ }
+          if (expired || address && raw && record || !file) return;
+          if (attempt < 9) await delay(1000);
         }
-      } catch { /* A missing pane is not a deploy gate. */ }
+      };
+      try { await Promise.race([lookup(), new Promise<void>(resolve => { timer = setTimeout(resolve, 10_000); })]); }
+      finally { expired = true; clearTimeout(timer); }
+      if (file) try { lstatSync(file); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+          const warning = `${p.sessionName || p.sessionId || `PID ${p.pid}`}: no saved conversation; not restarted`;
+          warnings.push(warning); console.warn(warning); continue;
+        }
+      }
       if (!address || !file || !record || !raw) {
         const command = `${quote(process.env.SPIDER_ROAM_PI || join(dirname(process.execPath), 'pi'))} ${file ? `--session ${quote(file)}` : '--resume'}`;
         const warning = `${p.sessionName || p.sessionId || `PID ${p.pid}`}: pane unavailable; if not already running, resume manually with ${command}${file ? '' : ' and select the session'}`;
@@ -669,10 +689,10 @@ export function agents(root: string, dir: string, alias: string, controller: str
       saved.push({ address, file, record, session: header.id, name: (raw as { name?: unknown }).name === 'steamer' ? 'steamer' : undefined });
       captures.push({ agent: saved[saved.length - 1], session: header.id, pid: p.pid, birth: p.startIdentity });
     }
-    if (!again) try { writeFileSync(join(dir, 'stop-warnings.json'), JSON.stringify(warnings), { mode: 0o600 }); }
+    try { writeFileSync(join(dir, 'stop-warnings.json'), JSON.stringify(warnings), { mode: 0o600 }); }
     catch { console.warn('Could not save stop warnings'); }
-    if (!again) writeFileSync(join(dir, 'exited-agents.json'), JSON.stringify(gone.map(p => p.sessionId ?? `PID ${p.pid}`)), { mode: 0o600 });
-    if (!again && !existsSync(roster)) writeFileSync(roster, JSON.stringify(await captureRegistrations(captures)), { mode: 0o600 });
+    writeFileSync(join(dir, 'exited-agents.json'), JSON.stringify(gone.map(p => p.sessionId ?? `PID ${p.pid}`)), { mode: 0o600 });
+    if (!existsSync(roster)) writeFileSync(roster, JSON.stringify(await captureRegistrations(captures)), { mode: 0o600 });
     for (const a of saved) if (a.record.keep) await terminalKeep(core.socket, core.coreId, a.address, false);
     const targets = [...pending, ...live];
     let readings: (boolean | undefined)[] = [], retryUntil: number | undefined, unknown: PresenceRecord | undefined;
@@ -692,7 +712,7 @@ export function agents(root: string, dir: string, alias: string, controller: str
     const stopped = [];
     // Record the old identities before any signal, including a partial stop.
     const signalling = captures.filter(({ pid, birth }) => targets.some((p, index) => readings[index] && p.pid === pid && p.startIdentity === birth));
-    if (signalling.length) writeFileSync(join(dir, again ? 'rollback-signalled-agents.json' : 'signalled-agents.json'), JSON.stringify(
+    if (signalling.length) writeFileSync(join(dir, 'signalled-agents.json'), JSON.stringify(
       signalling.map(({ session, pid, birth }) => ({ session, pid, birth }))), { mode: 0o600 });
     try {
       for (const [index, p] of targets.entries()) {
@@ -702,12 +722,11 @@ export function agents(root: string, dir: string, alias: string, controller: str
         if (p.kind === 'child') stopped.push({ pid: p.pid, session: p.sessionId, transcript: p.sessionFile });
       }
     } finally {
-      writeFileSync(join(dir, again ? 'rollback-signalled-children.json' : 'signalled-children.json'), JSON.stringify(stopped), { mode: 0o600 });
+      writeFileSync(join(dir, 'signalled-children.json'), JSON.stringify(stopped), { mode: 0o600 });
     }
     await waitFor(async () => !targets.some(p => alive(p) !== false) &&
       !(await presence.list()).some(p => !gone.some(g => g.pid === p.pid && g.startIdentity === p.startIdentity) && alive(p) !== false), 'Pi did not exit', EXIT_LIMIT_MS);
-    writeFileSync(join(dir, again ? 'rollback-children.json' : 'stopped-children.json'), JSON.stringify(stopped));
-    if (again) await quiet();
+    writeFileSync(join(dir, 'stopped-children.json'), JSON.stringify(stopped));
   }
   async function restart(last: boolean, committed = false, hubSyncSuppressed = false, trial = false) {
     const failures: RestartFailure[] = [], warnings: string[] = [];
@@ -788,10 +807,8 @@ export function agents(root: string, dir: string, alias: string, controller: str
           } }),
           servicesActive: knownService, now: () => performance.now(), pause: delay, log: note,
         };
-        const signalled = ['signalled-agents.json', 'rollback-signalled-agents.json'].flatMap(name => {
-          const file = join(dir, name);
-          return existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) as { session: string; pid: number; birth: string }[] : [];
-        });
+        const file = join(dir, 'signalled-agents.json');
+        const signalled = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) as { session: string; pid: number; birth: string }[] : [];
         failures.push(...await restartSaved(items, ports, { requireServices, runDirectory: dir, signalled }));
       }
     } catch (error) {

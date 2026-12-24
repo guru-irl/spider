@@ -362,7 +362,8 @@ function createArrivalNote(plan: ContextRelocatePlan, home: SettledHome, leaf: s
   const { cwd, sessionId } = plan.destinationPlacement;
   const alias = options.config.intercom.machineAlias ?? localMachineLabel();
   const text = `Moved to ${alias} in ${cwd}. Only the session and Spider context moved. Workspace files stayed on the previous machine.` +
-    (moveMachineRole(options) === "hub" ? "" : " See the box agent instructions before setting up the workspace.");
+    (moveMachineRole(options) === "hub" ? "" : " See the box agent instructions before setting up the workspace.") +
+    " Open questions do not move with you. Run ask list and post again any question you still need answered.";
   const timestamp = new Date(plan.startedAt).toISOString(), epoch = home.epoch;
   return { epoch, timestamp, text, bytes: arrivalNoteBytes({ moveId: plan.moveId, sessionId, epoch, timestamp, text, leaf }) };
 }

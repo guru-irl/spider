@@ -32,7 +32,8 @@ type Activation = {
   attempt?: Attempt;
   cancelWake?: () => void;
 };
-const receiptKey = (id: string, answerSeq: number) => `${id}:${answerSeq}`;
+const receiptKey = ({ id, answerSeq, title, answer, note }: Partial<DecisionMessageDetails>) =>
+  JSON.stringify([id, answerSeq, title, answer?.kind, answer?.kind === "options" ? answer.labels : answer?.text, note]);
 
 export function installDecisionDelivery(
   pi: Pick<ExtensionAPI, "on" | "sendMessage">,
@@ -69,7 +70,7 @@ export function installDecisionDelivery(
         if (details?.sessionId === session.sessionId && typeof details.id === "string" && typeof details.answerSeq === "number") {
           const time = typeof entry.timestamp === "string" ? Date.parse(entry.timestamp) : NaN;
           if (!Number.isFinite(time)) continue;
-          const key = receiptKey(details.id, details.answerSeq);
+          const key = receiptKey(details);
           latest.set(key, Math.max(latest.get(key) ?? time, time));
         }
       }
@@ -82,8 +83,8 @@ export function installDecisionDelivery(
       : history.kind === "stock" ? { kind: "known" as const, value: collect(manager.getEntries()) } : history;
     if (read.kind === "unknown") throw new Error("Session history is unavailable");
     const hasReceipt = (decision: AnsweredDecision) => {
-      const time = read.value.get(receiptKey(decision.id, decision.answerSeq));
-      // Allow 60 seconds of clock skew between machines; moves normally take longer.
+      const time = read.value.get(receiptKey(decision));
+      // Allow 60 seconds of clock skew between the answer and receipt.
       return time !== undefined && time >= decision.answeredAt - 60_000;
     };
     const unaccepted = pending.filter(decision => {

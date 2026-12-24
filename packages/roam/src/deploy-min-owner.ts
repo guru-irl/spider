@@ -9,7 +9,7 @@ import { HerdrError } from '@spider/herdr/client/parse';
 import { loadConfig } from './config';
 import { localHerdrConnection } from './relocate/local';
 import { launchctlBinary } from './service-manager';
-import { CommittedRestartError, deployFleet, retryUnavailable, type Step } from './deploy-min';
+import { CommittedRestartError, createDeployTimes, deployFleet, retryUnavailable, type Step } from './deploy-min';
 import { decode, encode, runDeploySite, stepScript, writeMigratedReport, type Site } from './deploy-min-site';
 import type { Part } from './deploy-min-facts';
 import { warnForeignStore } from './deploy-min-data';
@@ -41,14 +41,14 @@ export function committedSiteFailures(alias: string, step: Step, error: unknown,
 }
 
 export function launchMinimal(root: string, archive: string, trial: boolean): string {
-  const run = randomUUID(), dir = runDirectory(root, run);
+  const startedAt = Date.now(), run = randomUUID(), dir = runDirectory(root, run);
   const pkg = join(homedir(), '.local/share/spider');
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   copyFileSync(resolve(archive), join(dir, 'release.tgz'));
   execFileSync('/usr/bin/tar', ['-xzf', 'release.tgz'], { cwd: dir });
   symlinkSync(join(pkg, 'node_modules'), join(dir, 'node_modules'));
   const hub: Site = { run, dir, root, trial, pkg, alias: 'gpn-2', machine: config(root).machineId,
-    agentDir: process.env.PI_CODING_AGENT_DIR || join(homedir(), '.pi/agent'), controller: process.env.SPIDER_DEPLOY_CONTROLLER ?? process.env.HC_TERMINAL_ID ?? '' };
+    agentDir: process.env.PI_CODING_AGENT_DIR || join(homedir(), '.pi/agent'), controller: process.env.SPIDER_DEPLOY_CONTROLLER ?? process.env.HC_TERMINAL_ID ?? '', startedAt };
   const log = join(dir, 'deploy.log');
   const script = `const mod = await import(process.argv[1]); await mod.ownMinimal(JSON.parse(process.argv[2]))`;
   const { env } = localHerdrConnection(root);
@@ -115,25 +115,32 @@ export async function ownMinimal(hub: Site): Promise<void> {
   const label = `com.spider.deploy.${hub.run}`, unload = () => { try { execFileSync(launchctlBinary(), ['remove', label]); } catch {} };
   try { writeFileSync(join(hub.dir, 'started'), new Date().toISOString(), { flag: 'wx' }); }
   catch { unload(); return; }
-  // Removing the job terminates this process, so print the error first.
-  try { await ownOnce(hub); }
+  // Removing the job terminates this process, so print the error and timing first.
+  const times = createDeployTimes(hub.startedAt ?? Date.now());
+  let succeeded = false;
+  try { await ownOnce(hub, times); succeeded = true; }
   catch (error) {
     if (error instanceof CommittedRestartError) console.error(new Date().toISOString(), error.message);
     else console.error(new Date().toISOString(), 'Deploy stopped:', error);
     throw error;
   }
-  finally { unload(); }
+  finally { console.log(times.report(succeeded)); unload(); }
 }
 
-async function ownOnce(hub: Site): Promise<void> {
+async function ownOnce(hub: Site, times: ReturnType<typeof createDeployTimes>): Promise<void> {
   const { peers, role } = config(hub.root);
   if (role !== 'hub' || peers.length !== 7) throw Error('Deploy needs the hub and seven peers');
   const remote = peers.map(peer => box(hub, peer));
   const archive = readFileSync(join(hub.dir, 'release.tgz'));
   console.log(hub.trial ? 'Trial' : 'Apply', hub.run);
-  await Promise.all(remote.map(site => site.stage(archive)));
+  const stageDone = times.start('stage');
+  try { await Promise.all(remote.map(site => site.stage(archive))); } finally { stageDone(); }
   const sites = [{ alias: hub.alias, machine: hub.machine,
-    run: async (step: Step, committed: boolean, hubSyncSuppressed?: boolean) => { await runDeploySite({ ...hub, committed, hubSyncSuppressed }, step); return usageWarnings(hub); },
+    run: async (step: Step, committed: boolean, hubSyncSuppressed?: boolean) => {
+      await runDeploySite({ ...hub, committed, hubSyncSuppressed,
+        ...(step === 'sync' ? { syncAfter: Date.now(), syncPeers: peers.map(peer => peer.machineId) } : {}) }, step);
+      return usageWarnings(hub);
+    },
     get: async (name: string) => readFileSync(join(hub.dir, name)),
     put: async (name: string, bytes: Buffer) => writeFileSync(join(hub.dir, name), bytes) }, ...remote];
   async function gather(name: string, flatten: boolean) {
@@ -152,6 +159,7 @@ async function ownOnce(hub: Site): Promise<void> {
   const stopped: Record<string, unknown> = {}, usage = new Set<string>();
   let succeeded = false;
   try { await deployFleet(sites, hub.trial, async (site, step, committed, hubSyncSuppressed) => {
+    const stepDone = times.start(step);
     console.log(new Date().toISOString(), site.alias, step);
     try {
       if (step === 'convert') await site.put('parts.gz', await (parts ??= gatherParts()));
@@ -162,6 +170,7 @@ async function ownOnce(hub: Site): Promise<void> {
         writeFileSync(join(hub.dir, 'children.json'), JSON.stringify(stopped));
       }
     } catch (error) {
+      if (step === 'warm-sync') throw error;
       console.error(site.alias, step, error);
       if (!committed) throw error;
       let rows: { session: string; reason: string; address?: string }[] = [], timers: string[] = [];
@@ -187,6 +196,7 @@ async function ownOnce(hub: Site): Promise<void> {
           for (const warning of warnings) console.warn(`${site.alias}/${warning}`);
         } catch { /* A missing warning file cannot mask the restart result. */ }
       }
+      stepDone();
     }
   }, site => site.alias); succeeded = true;
   } finally { completeDeploy(hub.run, stopped, usage, succeeded); }

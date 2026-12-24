@@ -19,7 +19,8 @@ import { fixedSyncReasons, globalChanged, globalIncomplete, holderUnavailable } 
 import { parseSyncTiming, type PeerSyncTiming } from './sync-timing';
 
 export type Site = { machine: string; root: string; alias: string; agentDir: string; dir: string; pkg: string;
-  trial: boolean; controller: string; run: string; committed?: boolean; hubSyncSuppressed?: boolean };
+  trial: boolean; controller: string; run: string; committed?: boolean; hubSyncSuppressed?: boolean;
+  syncAfter?: number; syncPeers?: readonly string[]; startedAt?: number };
 
 async function stopPaneService({ root, pkg }: Site): Promise<void> {
   const panes = join(root, 'herdr/panes'), socket = join(panes, 'service.sock');
@@ -220,7 +221,8 @@ function linkDropped(result: V0SyncOutcome): boolean {
     failed.every(row => linkFailure.test(row.reason) || heldBack.includes(withoutStore(row.reason)));
 }
 
-async function syncDeploy(root: string): Promise<void> {
+async function syncDeploy(site: Site): Promise<void> {
+  const { root, syncAfter, syncPeers } = site;
   // Use the staged deploy's client with the already-installed hub. The same
   // request works against older hubs; they just return no peer timestamps.
   const hub = requestV0Services(root, ROUND_TIMEOUT_MS);
@@ -270,10 +272,14 @@ async function syncDeploy(root: string): Promise<void> {
       continue;
     }
     if (status !== 'ok') throw Error(status === 'failed' ? 'Synchronization needs attention' : 'The roaming hub is unavailable');
-    // The first request can join a round that began before the writers stopped,
-    // so only a later quiet round proves the stores it attempted had no transfers.
+    // A joined first round counts only if every peer's hub timestamp is after
+    // all stop calls completed. Missing or ambiguous evidence keeps the old rule.
+    const proof = parseSyncTiming(timing), expected = new Set(syncPeers);
+    const postStop = syncAfter !== undefined && expected.size > 0 && proof?.omitted === 0 &&
+      proof.peers.length === expected.size && new Set(proof.peers.map(peer => peer.machineId)).size === expected.size &&
+      proof.peers.every(peer => expected.has(peer.machineId) && peer.start > syncAfter);
     complete++;
-    if (round > 1 && result?.value?.outcomes.length === 0) break;
+    if ((round > 1 || postStop) && result?.value?.outcomes.length === 0) break;
   }
 }
 
@@ -285,8 +291,21 @@ async function runStep(site: Site, step: Step): Promise<void> {
   const read = <T>(name: string): T => decode<T>(readFileSync(join(dir, name)));
   const output = (name: string, value: unknown) => writeFileSync(join(dir, name), encode(value));
   switch (step) {
+    case 'warm-sync': {
+      const limit = 5 * 60_000;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        // The client deadline closes its socket without cancelling the hub's round.
+        const request = requestV0Services(root, limit).sync({});
+        const result = await Promise.race([request, new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(Error('Pre-stop sync timed out')), limit);
+        })]);
+        if (result.code) throw Error('Pre-stop sync failed');
+      } finally { clearTimeout(timer); }
+      return;
+    }
     case 'stop': await launch.stop(); return stopUsageDashboard(site);
-    case 'sync': return syncDeploy(root);
+    case 'sync': return syncDeploy(site);
     case 'quiet': return launch.quiet();
     case 'backup': writeFileSync(stores, JSON.stringify(backupStores(root, dir, trial))); return;
     case 'install': return switchPackage(site, false);

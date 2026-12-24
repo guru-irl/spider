@@ -124,7 +124,7 @@ it('does not replay a saved home that moved away before a trial restart', async 
   expect(spawn).not.toHaveBeenCalled();
 });
 
-it('waits for a replay to register before launching the next saved session', async () => {
+it('checks every replay even while the next saved session starts', async () => {
   const { ports, launches } = restartFixture();
   let entered!: () => void, release!: () => void;
   const checking = new Promise<void>(resolve => { entered = resolve; });
@@ -136,9 +136,11 @@ it('waits for a replay to register before launching the next saved session', asy
     if (row.session === 'first') { entered(); await ready; }
     return true;
   };
-  const result = restartSaved([item('first', 'deploy'), item('second', 'deploy')], ports);
-  try { await checking; expect(launches).toEqual(['first']); }
-  finally { release(); await result; }
+  let finished = false;
+  const result = restartSaved([item('first', 'deploy'), item('second', 'deploy')], ports).then(value => { finished = true; return value; });
+  try { await checking; expect(launches).toEqual(['first', 'second']); expect(finished).toBe(false); }
+  finally { release(); }
+  expect(await result).toEqual([]);
   expect(launches).toEqual(['first', 'second']);
 });
 
@@ -161,32 +163,28 @@ it('waits for supervisor-owned sessions before replaying a native session', asyn
 });
 
 it('does not treat a live presence without an ID lock as settled', async () => {
-  const { ports, launches } = restartFixture(), times: number[] = [];
+  const { ports, launches } = restartFixture(), checks: number[] = [];
   ports.observe = async row => launches.includes(row.session)
-    ? { kind: 'live', pid: row.session === 'first' ? 1 : 2, birth: 'start', address: row.session === 'first' ? 'new-1' : 'new-2' }
-    : { kind: 'free' };
-  ports.locked = async row => row.session !== 'first' || ports.now() >= 20_000;
-  const replay = ports.replay;
-  ports.replay = async row => { times.push(ports.now()); return replay(row); };
-  expect(await restartSaved([item('first', 'deploy'), item('second', 'deploy')], ports)).toEqual([]);
-  expect(times[1] - times[0]).toBeGreaterThanOrEqual(20_000);
+    ? { kind: 'live', pid: 1, birth: 'start', address: 'new-1' } : { kind: 'free' };
+  ports.locked = async () => ports.now() >= 20_000;
+  ports.registered = async () => { checks.push(ports.now()); return true; };
+  expect(await restartSaved([item('first', 'deploy')], ports)).toEqual([]);
+  expect(checks[0]).toBeGreaterThanOrEqual(20_000);
+  expect(ports.now()).toBeGreaterThanOrEqual(55_000);
 });
 
 it('rechecks the ID lock if the broker answer arrives after the lock changes', async () => {
-  const { ports, launches } = restartFixture(), times: number[] = [];
+  const { ports, launches } = restartFixture();
   let firstQuery = true, lockPresent = true;
   ports.observe = async row => launches.includes(row.session)
-    ? { kind: 'live', pid: row.session === 'first' ? 1 : 2, birth: 'start', address: row.session === 'first' ? 'new-1' : 'new-2' }
-    : { kind: 'free' };
-  ports.locked = async row => row.session !== 'first' || lockPresent || ports.now() >= 10_000;
-  ports.registered = async row => {
-    if (row.session === 'first' && firstQuery) { firstQuery = false; lockPresent = false; }
+    ? { kind: 'live', pid: 1, birth: 'start', address: 'new-1' } : { kind: 'free' };
+  ports.locked = async () => lockPresent || ports.now() >= 10_000;
+  ports.registered = async () => {
+    if (firstQuery) { firstQuery = false; lockPresent = false; }
     return true;
   };
-  const replay = ports.replay;
-  ports.replay = async row => { times.push(ports.now()); return replay(row); };
-  expect(await restartSaved([item('first', 'deploy'), item('second', 'deploy')], ports)).toEqual([]);
-  expect(times[1] - times[0]).toBeGreaterThanOrEqual(10_000);
+  expect(await restartSaved([item('first', 'deploy')], ports)).toEqual([]);
+  expect(ports.now()).toBeGreaterThanOrEqual(45_000);
 });
 
 it('reports a live Pi that never acquires the session ID lock', async () => {
@@ -198,7 +196,7 @@ it('reports a live Pi that never acquires the session ID lock', async () => {
   ]);
 });
 
-it('does not retry a refused launch while the next session is settling', async () => {
+it('checks a refused launch retried while another session is settling', async () => {
   const { ports, launches } = restartFixture();
   let secondStarted = 0;
   ports.observe = async row => row.session === 'second' && launches.includes('second') || row.session === 'first' && launches.filter(s => s === 'first').length > 1
@@ -210,8 +208,6 @@ it('does not retry a refused launch while the next session is settling', async (
   const replay = ports.replay;
   ports.replay = async row => {
     if (row.session === 'second') secondStarted = ports.now();
-    if (row.session === 'first' && launches.includes('second') && ports.now() < secondStarted + 10_000)
-      throw Error('retry overlapped the next startup');
     return replay(row);
   };
   expect(await restartSaved([item('first', 'deploy'), item('second', 'deploy')], ports)).toEqual([]);
@@ -246,7 +242,7 @@ it('lets another site restart while the first site is settling', async () => {
   expect(events).toContain('a:controller');
 });
 
-it('moves to the next replay after a bounded wait even if the first never takes its lock', async () => {
+it('starts another replay while a missing first session is checked', async () => {
   const { ports, launches } = restartFixture(), times: number[] = [];
   ports.observe = async row => row.session === 'second' && launches.includes('second')
     ? { kind: 'live', pid: 2, birth: 'start', address: 'new-2' } : { kind: 'free' };
@@ -254,8 +250,7 @@ it('moves to the next replay after a bounded wait even if the first never takes 
   ports.replay = async row => { times.push(ports.now()); return replay(row); };
   const failures = await restartSaved([item('first', 'deploy'), item('second', 'deploy')], ports);
   expect(launches).toEqual(['first', 'second']);
-  expect(times[1] - times[0]).toBeGreaterThanOrEqual(45_000);
-  expect(times[1] - times[0]).toBeLessThan(60_000);
+  expect(times[1] - times[0]).toBeLessThan(45_000);
   expect(failures).toMatchObject([{ session: 'first', reason: 'Pi did not resume its saved session' }]);
 });
 

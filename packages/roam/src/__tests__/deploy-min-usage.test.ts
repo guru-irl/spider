@@ -462,7 +462,7 @@ it.each(['disk full', 'read only'])('continues fleet recovery after a usage rest
     if (step === 'repos') { if (mode === 'read only') chmodSync(f.file, 0o444); throw Error('repository failed'); }
     if (step === 'restore') await siteModule.runDeploySite(site, step);
   })).rejects.toThrow('repository failed');
-  expect(steps).toEqual(['stop', 'sync', 'quiet', 'backup', 'install', 'collect', 'convert', 'repos', 'restore', 'revert', 'services', 'restart', 'controller']);
+  expect(steps).toEqual(['warm-sync', 'stop', 'sync', 'quiet', 'backup', 'install', 'collect', 'convert', 'repos', 'restore', 'revert', 'services', 'restart', 'controller']);
   expect(contents(f.file).version).toBe(10); expect(contents(f.backup).version).toBe(7);
   expect(warning(f.site.dir)).toContain(f.backup);
 });

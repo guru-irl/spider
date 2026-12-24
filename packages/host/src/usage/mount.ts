@@ -258,6 +258,7 @@ export function registerUsage(pi: ExtensionAPI, bundleUrl: string | URL, admitte
   let reloader: ReturnType<typeof makeConfigReloader> | undefined;
   let watchedFile: string | undefined;
   let paused = false, resumeNeeded = false;
+  let warningSession: string | null | undefined, upgradeWarned = false;
   let pausing: Promise<void> | undefined, resuming: Promise<void> | undefined;
   const reload = guarded(() => reloader?.reload(), "config reload", message => {
     if (current?.hasUI) backgroundWarning(current, message, "usage");
@@ -276,7 +277,14 @@ export function registerUsage(pi: ExtensionAPI, bundleUrl: string | URL, admitte
       return sessionStateProject(ctx.cwd, ctx.sessionManager?.getSessionId?.() ?? "", resolved);
     };
     config = readUsageConfig(controlConfig("get", project()) as Record<string, unknown>, {}).value;
-    runtime = new UsageRuntime({ bundleUrl, child: false, admitted, sessionId: ctx.sessionManager?.getSessionId?.() ?? null, roots: resolveUsageRoots(), onSnapshot: () => { if (admitted()) mounted?.refresh(); } });
+    runtime = new UsageRuntime({ bundleUrl, child: false, admitted, sessionId: ctx.sessionManager?.getSessionId?.() ?? null, roots: resolveUsageRoots(), onSnapshot: snapshot => {
+      if (!admitted()) return;
+      if (!upgradeWarned && snapshot.errorCode === "usage-upgrade-required" && ctx.hasUI && isParentTui(ctx)) {
+        upgradeWarned = true;
+        backgroundWarning(ctx, "Usage data needs an upgrade. Run /doctor for safe steps.", "usage");
+      }
+      mounted?.refresh();
+    } });
     runtime.start(config.counterPoll, config.calibration);
     mounted = mountUsage(pi, ctx, runtime, config, admitted);
     reloader = makeConfigReloader(project, merged => {
@@ -294,6 +302,8 @@ export function registerUsage(pi: ExtensionAPI, bundleUrl: string | URL, admitte
   pi.on("session_start", async (_event, ctx) => {
     if (process.env.PI_SUBAGENT_CHILD === "1") return;
     await stop();
+    const id = ctx.sessionManager?.getSessionId?.() ?? null;
+    if (warningSession !== id) { warningSession = id; upgradeWarned = false; }
     current = ctx;
     if (!paused && admitted()) start(ctx);
   });

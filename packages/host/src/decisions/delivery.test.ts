@@ -1,12 +1,12 @@
 import { installFixtureWarningFooter, loggedWarnings } from '../__tests__/fixtures/warning-log.js';
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setImmediate as nextTick } from "node:timers/promises";
 import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager,
   type AgentSession, type CustomMessageEntry, type ExtensionAPI, type ExtensionContext, type ExtensionUIContext, type SessionStartEvent } from "@earendil-works/pi-coding-agent";
 import { fauxAssistantMessage, fauxProvider, InMemoryCredentialStore, InMemoryModelsStore, type FauxResponseFactory } from "@earendil-works/pi-ai";
 import { openDbAt, paths } from "@spider/db-core";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { createHostSessionFixture } from "../__tests__/fixtures/pi-events";
 import { windowedHistory } from "../__tests__/fixtures/windowed-session.js";
 import { installCompactionDelivery } from "../compaction/delivery.js";
@@ -46,11 +46,22 @@ describe("decision delivery", () => {
     expect(manager.getSessionFile()).toBeTruthy();
     return manager;
   }
+  function useReceiptClock() {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    onTestFinished(() => { vi.useRealTimers(); });
+    vi.setSystemTime(new Date("2026-10-04T12:00:00Z"));
+  }
+  function oldReceipt(manager: SessionManager) {
+    return manager.appendCustomMessageEntry(DECISION_MESSAGE_TYPE, "Earlier answer", true, {
+      sessionId: manager.getSessionId(), id: "D1", answerSeq: 1, title: "Earlier question",
+      answer: { kind: "custom", text: "Earlier answer" },
+    });
+  }
   function wire(pi: ExtensionAPI, admitted = () => true) {
     const sessions = registerDecisionSessions(pi, admitted, {
       openStore(_cwd, sessionId) {
         const db = openDb();
-        return { store: openDecisionStore(db, sessionId, () => 12345), close: () => db.close() };
+        return { store: openDecisionStore(db, sessionId), close: () => db.close() };
       },
     }, () => delivery.wake());
     const gate = installCompactionDelivery(pi, admitted, () => delivery.steered());
@@ -439,6 +450,93 @@ describe("decision delivery", () => {
       expect(reloaded.sent).toEqual([]);
       expect(receipts(fromDisk(manager))).toHaveLength(1);
     }
+  });
+
+  it.each(["active", "abandoned"])("delivers a reused D1 once across restart (%s branch)", async branch => {
+    useReceiptClock();
+    const manager = persisted();
+    oldReceipt(manager);
+    const fork = manager.getLeafId()!;
+    const live = controlled(fromDisk(manager));
+    live.emit("session_start", "resume");
+    vi.setSystemTime(new Date("2026-10-04T12:10:00Z"));
+    expect(live.active().store.post(fields).id).toBe("D1");
+    expect(live.active().submit(draft("D1")).answerSeq).toBe(1);
+    if (branch === "abandoned") vi.setSystemTime(new Date("2026-10-04T12:09:15Z"));
+    await nextTick();
+    expect(live.sent.map(message => message.details.answer)).toEqual([{ kind: "options", labels: ["Write-through"] }]);
+    expect(live.active().store.pendingAnswers()).toHaveLength(1); // Restart before acknowledgement.
+    live.emit("session_shutdown", "quit");
+
+    const reopened = fromDisk(manager);
+    if (branch === "abandoned") {
+      reopened.branch(fork);
+      reopened.appendCustomEntry("other-branch", {});
+      Object.assign(reopened, windowedHistory(() => reopened.getEntries(), () => reopened.getLeafId()));
+    }
+    const restarted = controlled(reopened);
+    restarted.emit("session_start", "reload");
+    await nextTick();
+    expect(restarted.sent).toEqual([]);
+    expect(restarted.active().store.pendingAnswers()).toEqual([]);
+    expect(receipts(fromDisk(manager))).toMatchObject([
+      { id: "D1", answerSeq: 1, title: "Earlier question" },
+      { id: "D1", answerSeq: 1, title: "Cache strategy" },
+    ]);
+  });
+
+  it("delivers a reused D6 on return to a store that has D1 through D5", async () => {
+    useReceiptClock();
+    const manager = persisted();
+    for (const [file, count] of [["project.db", 5], ["away.db", 7]] as const) {
+      const db = openDbAt(join(cwd, file), "worktree");
+      try {
+        const store = openDecisionStore(db, manager.getSessionId());
+        for (let i = 0; i < count; i++) {
+          const { id } = store.post({ ...fields, title: file === "away.db" ? "Away question" : "Home question" });
+          const { customType, content, display, details } = makeDecisionMessage(store.answer(draft(id)));
+          manager.appendCustomMessageEntry(customType, content, display, details);
+          store.markDelivered(id);
+        }
+      } finally { db.close(); }
+      vi.setSystemTime(Date.now() + 10 * 60_000);
+    }
+
+    const home = controlled(fromDisk(manager));
+    home.emit("session_start", "resume");
+    expect(home.active().store.post(fields).id).toBe("D6");
+    expect(home.active().submit(draft("D6")).answerSeq).toBe(6);
+    await nextTick();
+    expect(home.sent.map(message => message.details)).toMatchObject([{ id: "D6", title: "Cache strategy" }]);
+    home.emit("agent_settled");
+    await nextTick();
+    expect(home.active().store.pendingAnswers()).toEqual([]);
+    expect(receipts(fromDisk(manager)).filter(receipt => receipt.id === "D6").map(receipt => receipt.title))
+      .toEqual(["Away question", "Cache strategy"]);
+  });
+
+  it.each([undefined, "not a date"])("delivers despite an earlier receipt with timestamp %s", async timestamp => {
+    useReceiptClock();
+    const manager = persisted();
+    const id = oldReceipt(manager);
+    const file = manager.getSessionFile()!;
+    const contents = readFileSync(file, "utf8").split("\n").map(line => {
+      if (!line) return line;
+      const entry = JSON.parse(line);
+      return entry.id === id ? JSON.stringify({ ...entry, timestamp }) : line;
+    }).join("\n");
+    writeFileSync(`${file}.new`, contents);
+    renameSync(`${file}.new`, file);
+
+    const live = controlled(fromDisk(manager));
+    live.emit("session_start", "resume");
+    expect(live.active().store.post(fields).id).toBe("D1");
+    live.active().submit(draft("D1"));
+    await nextTick();
+    expect(live.sent.map(message => message.details.title)).toEqual(["Cache strategy"]);
+    live.emit("agent_settled");
+    await nextTick();
+    expect(live.active().store.pendingAnswers()).toEqual([]);
   });
 
   it.each(["stock", "windowed", "unreadable"])("does not redeliver an off-branch answer (%s)", async mode => {

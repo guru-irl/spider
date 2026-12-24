@@ -1,12 +1,13 @@
 import { expect, it, onTestFinished, vi } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
 import { openDb } from "@spider/db-core";
 import { openJournal } from "../journal";
 import { readCutoverJournal } from "../relocate/journal";
 
 it("inspects the same ordered moves without walking the entire operation index", () => {
-  const root = mkdtempSync(join(resolve(".spider/scratch"), "cutover-query-"));
+  const root = mkdtempSync(join(tmpdir(), "cutover-query-"));
   onTestFinished(() => rmSync(root, { force: true, recursive: true }));
   const file = join(root, "journal.db"), machine = "00000000-0000-4000-8000-000000000001";
   openJournal(file);

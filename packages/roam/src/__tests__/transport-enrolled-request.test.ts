@@ -2,6 +2,7 @@ import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import { spawn } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { tmpdir } from "node:os";
 import * as bytesClient from "../../../herdr/src/client/bytes";
 import * as hc from "@spider/herdr/client/hc";
 import * as liveness from "../../../herdr/src/client/liveness";
@@ -19,7 +20,7 @@ const otherId = "00000000-0000-4000-8000-000000000003";
 type RequestTransport = Transport & { request?: (peer: Peer, argv: readonly string[], options: CallOptions) => Promise<Buffer> };
 
 function fixture() {
-  const root = mkdtempSync(join(resolve(".spider/scratch"), "enrolled-request-"));
+  const root = mkdtempSync(join(tmpdir(), "enrolled-request-"));
   onTestFinished(() => rmSync(root, { recursive: true, force: true }));
   const box = join(root, "box"), marker = join(root, "agent-ran"), bodyFile = join(root, "agent-body");
   mkdirSync(join(box, "roam"), { recursive: true });
@@ -186,4 +187,27 @@ it("discards a reply when the box disappears before the post-call route check", 
   await expect(f.request()).rejects.toMatchObject({ code: "machine-not-found" });
   expect(f.commands).toHaveLength(1);
   expect(existsSync(f.marker)).toBe(true);
+});
+
+it.each([
+  ["fails", "process.exit(3)", "cli-exit"],
+  ["replies with too much", "process.stdin.resume();process.stdin.on('end',()=>process.stdout.write('x'.repeat(5000)))", "reply-too-large"],
+])("keeps other work with the machine when an agent %s", async (_name, source, code) => {
+  const f = fixture(), held = await f.raw.resolve(f.peer);
+  writeFileSync(f.cli, source);
+  await expect(f.requestBody(Buffer.from("{}"))).rejects.toMatchObject({ code });
+  expect((await f.raw.read(held, f.identity, { timeoutMs: 10_000, maxBytes: 4096 })).toString()).toContain(machineId);
+});
+
+it("stops other work with the machine after an identity refusal", async () => {
+  const f = fixture(), held = await f.raw.resolve(f.peer);
+  writeFileSync(f.identity, JSON.stringify({ machineId: otherId }));
+  await expect(f.requestBody(Buffer.from("{}"))).rejects.toMatchObject({ code: "machine-mismatch" });
+  await expect(f.raw.read(held, f.identity, { timeoutMs: 10_000, maxBytes: 4096 })).rejects.toMatchObject({ code: "peer-invalidated" });
+});
+
+it("reports a missing identity as a failed command", async () => {
+  const f = fixture();
+  rmSync(f.identity);
+  await expect(f.requestBody(Buffer.from("{}"))).rejects.toMatchObject({ code: "cli-exit", details: { exitCode: 1 } });
 });

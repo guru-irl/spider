@@ -6,7 +6,6 @@ import { readEmbeddedBoxPiPin } from "./build-id.mjs";
 import roamEntries from "./roam-entries.json" with { type: "json" };
 
 const current = Object.keys(roamEntries).map(mode => `${mode}.mjs`).sort();
-const previous = ["cli-main.mjs", "cli.mjs", "intercom-helper.mjs", "supervisor.mjs"];
 const legacy = ["cli.mjs", "supervisor.mjs"];
 const sameEntries = (found, expected) => found.length === expected.length && found.every((name, i) => name === expected[i]);
 
@@ -78,7 +77,7 @@ function checkHelper(code, path) {
 export function assertRoamBundle(root, options = {}) {
   const directory = join(root, "dist/roam");
   const found = lstatSync(directory).isDirectory() ? readdirSync(directory).sort() : [];
-  const entries = sameEntries(found, current) ? current : sameEntries(found, previous) ? previous : !options.requireHelper && sameEntries(found, legacy) ? legacy : null;
+  const entries = sameEntries(found, current) ? current : !options.requireHelper && sameEntries(found, legacy) ? legacy : null;
   if (!entries) throw new Error("roaming entries missing or unexpected runtime chunk");
   for (const entry of entries) {
     const path = join(directory, entry);
@@ -95,8 +94,8 @@ export function assertRoamBundle(root, options = {}) {
       }
     }
     if (entry === "intercom-helper.mjs") checkHelper(code, path);
-    if (entry === "cli.mjs" && entries !== legacy && (!code.includes('import("./intercom-helper.mjs")') || !code.includes('import("./cli-main.mjs")') ||
-        (entries === current) !== code.includes('import("./agent-main.mjs")') || /better-sqlite3|sqlite-vec/i.test(code))) {
+    if (entry === "cli.mjs" && entries === current && (!code.includes('import("./intercom-helper.mjs")') || !code.includes('import("./cli-main.mjs")') ||
+        !code.includes('import("./agent-main.mjs")') || /better-sqlite3|sqlite-vec/i.test(code))) {
       throw new Error(`invalid roaming helper dispatcher: ${path}`);
     }
   }

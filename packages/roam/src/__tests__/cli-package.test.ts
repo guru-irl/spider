@@ -225,14 +225,6 @@ it.each([
   expect(() => assertStrictRoamBundle(root)).toThrow(error);
 });
 
-it("accepts the previous complete roaming release without the new agent entry", () => {
-  const { root, directory } = strictRoamBundle();
-  rmSync(join(directory, "agent-main.mjs"));
-  expect(() => assertStrictRoamBundle(root)).toThrow(/dispatcher/i);
-  writeFileSync(join(directory, "cli.mjs"), '#!/usr/bin/env node\nimport("./intercom-helper.mjs"); import("./cli-main.mjs");\n');
-  expect(() => assertStrictRoamBundle(root)).not.toThrow();
-});
-
 it("the legacy roaming bundle still works only when the helper is optional", () => {
   const root = fixture(), directory = join(root, "dist/roam");
   mkdirSync(directory, { recursive: true });

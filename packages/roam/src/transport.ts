@@ -387,20 +387,20 @@ function transportPorts(options: TransportOptions, journal?: Journal, reservatio
         configured.node, '-e', checkedAgent, posix.join(configured.globalRoot, 'roam', 'machine.json'), configured.machineId,
         configured.cli, '--global-root', configured.globalRoot, ...argv];
       const previous = current.get(configured.alias);
-      try {
-        const result = await bracket({ kind: 'enrolled', peer: configured }, undefined, call.timeoutMs, (signal, remainingMs) =>
-          client.exec(configured.alias, args, { ...call, maxBytes: Math.max(call.maxBytes, 2), timeoutMs: remainingMs, signal }),
-        { signal: call.signal, onConnected: call.onConnected });
-        if (previous && !sameCore(previous.core, result.core)) invalidate(configured.alias, previous, 'core-changed');
-        const bytes = result.value;
-        if (bytes.length === 2 && bytes[0] === 0) {
-          if (bytes[1] === 77) throw new HerdrError('machine-mismatch', 'Cannot verify the enrolled machine identity');
-          if (bytes[1] === 82) throw new HerdrError('cli-exit', 'Cannot read the enrolled machine identity');
-          if (bytes[1] === 76) throw new HerdrError('reply-too-large', 'The enrolled machine identity exceeds its byte limit');
-        }
-        if (bytes.length > call.maxBytes) throw new HerdrError('reply-too-large', 'CLI reply exceeded its byte limit');
-        return bytes;
-      } catch (error) { invalidate(configured.alias, previous); throw error; }
+      const result = await bracket({ kind: 'enrolled', peer: configured }, undefined, call.timeoutMs, (signal, remainingMs) =>
+        client.exec(configured.alias, args, { ...call, maxBytes: Math.max(call.maxBytes, 2), timeoutMs: remainingMs, signal }),
+      { signal: call.signal, onConnected: call.onConnected });
+      if (previous && !sameCore(previous.core, result.core)) invalidate(configured.alias, previous, 'core-changed');
+      const bytes = result.value;
+      if (bytes.length === 2 && bytes[0] === 0) {
+        // Only an identity refusal casts doubt on other work with this machine.
+        invalidate(configured.alias, previous);
+        if (bytes[1] === 76) throw new HerdrError('reply-too-large', 'The enrolled machine identity exceeds its byte limit');
+        if (bytes[1] === 82) throw new HerdrError('cli-exit', 'Cannot read the enrolled machine identity', { exitCode: 1 });
+        throw new HerdrError('machine-mismatch', 'Cannot verify the enrolled machine identity');
+      }
+      if (bytes.length > call.maxBytes) throw new HerdrError('reply-too-large', 'CLI reply exceeded its byte limit');
+      return bytes;
     },
     async run(peer, argv, operationId) {
       if (!operationId || /[\u0000-\u001f\u007f]/.test(operationId)) {

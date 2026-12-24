@@ -67,7 +67,7 @@ const exact = (value: unknown, keys: readonly string[]): value is Record<string,
   Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
 function parseBox(input: unknown): BoxSetupRequest | null {
   if (!exact(input, boxKeys) || input.version !== 1 || !isMachineId(input.machineId) || !isMachineId(input.hubMachineId) ||
-      input.machineId === input.hubMachineId || typeof input.coreId !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$/.test(input.coreId) || !absolute(input.agentDir)) return null;
+      input.machineId === input.hubMachineId || typeof input.coreId !== "string" || !input.coreId || input.coreId.length > 4096 || /[\u0000-\u001f\u007f]/.test(input.coreId) || !absolute(input.agentDir)) return null;
   return { version: 1, machineId: input.machineId, hubMachineId: input.hubMachineId, coreId: input.coreId, agentDir: input.agentDir };
 }
 function directory(path: string, privateMode: boolean): boolean {

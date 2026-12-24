@@ -44,7 +44,7 @@ export function replayTerminal(socket:string,coreId:string,record:TerminalDefini
 
 async function coreRequest(socket:string, coreId:string, method:"events.subscribe"|"server.status"|"terminal.keep"|"terminal.run", params:Record<string,unknown>, beforeSend?:()=>void):Promise<unknown> {
   const terminal = method === "terminal.keep";
-  if (!isAbsolute(socket) || resolve(socket) !== socket || realpathSync(socket) !== socket || !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}$/.test(coreId) || !params || typeof params !== "object" || Array.isArray(params) ||
+  if (!isAbsolute(socket) || resolve(socket) !== socket || realpathSync(socket) !== socket || typeof coreId !== 'string' || !coreId || coreId.length > 4096 || /[\u0000-\u001f\u007f]/.test(coreId) || !params || typeof params !== "object" || Array.isArray(params) ||
       terminal && (!exactKeys(params,["terminal","keep"]) || typeof params.terminal !== "string" || !registryId(params.terminal) || typeof params.keep !== "boolean") ||
       !terminal && method!=="terminal.run" && Object.keys(params).length !== 0) throw Error("core-unverified");
   privateDirectory(dirname(socket));

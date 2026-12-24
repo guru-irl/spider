@@ -1,7 +1,8 @@
 import { expect, it, onTestFinished, vi } from 'vitest';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import childProcess from 'node:child_process';
+import nodeFs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { performance } from 'node:perf_hooks';
@@ -20,6 +21,14 @@ import { createReplica } from '../../../db-core/src/__tests__/roam-v14-replica';
 import { BOX, HUB } from '../../../db-core/src/__tests__/fixtures/upgrade-plan';
 import { supervisorOwnsHome } from '../relocate/supervisor';
 import type { RelocateHome } from '../relocate/types';
+
+it('restarts despite an unreadable advisory warning list', async () => {
+  const root = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, 'bad-stop-warning-'));
+  onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+  writeFileSync(join(root, 'stop-warnings.json'), '[');
+  await expect(agents(root, root, 'fixture.invalid', '', 'fixture.invalid').restart(false)).resolves.toBeUndefined();
+  expect(readFileSync(join(root, 'restart-warnings.json'), 'utf8')).toContain('warning');
+});
 
 it('writes a restart failure report when the exited-agent list is incomplete', async () => {
   const root = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, 'exited-agents-'));
@@ -72,6 +81,25 @@ function restartFixture() {
   return { ports, launches, restored, messages };
 }
 
+it('allows a full startup window after a slow old Pi exits', async () => {
+  const row = item('saved', 'deploy');
+  row.agent.registeredBefore = false;
+  let now = 0, launchedAt = -1;
+  const ports: RestartPorts = {
+    async observe() {
+      if (now < 58_500) return { kind: 'live', pid: 1, birth: 'old', address: 'old' };
+      if (launchedAt < 0 || now < launchedAt + 3000) return { kind: 'free' };
+      return { kind: 'live', pid: 2, birth: 'new', address: 'new' };
+    },
+    async replay() { launchedAt = now; return 'new'; },
+    async terminal() { return { state: 'live', pid: 2 }; },
+    async restore() {}, async registered() { return true; }, async locked() { return true; },
+    async servicesActive() { return true; }, now: () => now, async pause(ms) { now += ms; }, log() {},
+  };
+  expect(await restartSaved([row], ports, { signalled: [{ session: 'saved', pid: 1, birth: 'old' }] })).toEqual([]);
+  expect(launchedAt).toBeGreaterThanOrEqual(58_500);
+});
+
 it('splits the real saved roster so only the native session is replayed', async () => {
   const { db, root } = createReplica('global', BOX);
   db.prepare("INSERT INTO session_homes(session_id,machine_id,epoch,updated_at,state) VALUES (?, ?, 1, 1, 'running')").run('roaming', BOX);
@@ -115,7 +143,7 @@ it('does not replay a saved home that moved away before a trial restart', async 
   expect(spawn).not.toHaveBeenCalled();
 });
 
-it('waits for a replay to register before launching the next saved session', async () => {
+it('checks every replay even while the next saved session starts', async () => {
   const { ports, launches } = restartFixture();
   let entered!: () => void, release!: () => void;
   const checking = new Promise<void>(resolve => { entered = resolve; });
@@ -127,9 +155,11 @@ it('waits for a replay to register before launching the next saved session', asy
     if (row.session === 'first') { entered(); await ready; }
     return true;
   };
-  const result = restartSaved([item('first', 'deploy'), item('second', 'deploy')], ports);
-  try { await checking; expect(launches).toEqual(['first']); }
-  finally { release(); await result; }
+  let finished = false;
+  const result = restartSaved([item('first', 'deploy'), item('second', 'deploy')], ports).then(value => { finished = true; return value; });
+  try { await checking; expect(launches).toEqual(['first', 'second']); expect(finished).toBe(false); }
+  finally { release(); }
+  expect(await result).toEqual([]);
   expect(launches).toEqual(['first', 'second']);
 });
 
@@ -152,32 +182,28 @@ it('waits for supervisor-owned sessions before replaying a native session', asyn
 });
 
 it('does not treat a live presence without an ID lock as settled', async () => {
-  const { ports, launches } = restartFixture(), times: number[] = [];
+  const { ports, launches } = restartFixture(), checks: number[] = [];
   ports.observe = async row => launches.includes(row.session)
-    ? { kind: 'live', pid: row.session === 'first' ? 1 : 2, birth: 'start', address: row.session === 'first' ? 'new-1' : 'new-2' }
-    : { kind: 'free' };
-  ports.locked = async row => row.session !== 'first' || ports.now() >= 20_000;
-  const replay = ports.replay;
-  ports.replay = async row => { times.push(ports.now()); return replay(row); };
-  expect(await restartSaved([item('first', 'deploy'), item('second', 'deploy')], ports)).toEqual([]);
-  expect(times[1] - times[0]).toBeGreaterThanOrEqual(20_000);
+    ? { kind: 'live', pid: 1, birth: 'start', address: 'new-1' } : { kind: 'free' };
+  ports.locked = async () => ports.now() >= 20_000;
+  ports.registered = async () => { checks.push(ports.now()); return true; };
+  expect(await restartSaved([item('first', 'deploy')], ports)).toEqual([]);
+  expect(checks[0]).toBeGreaterThanOrEqual(20_000);
+  expect(ports.now()).toBeGreaterThanOrEqual(55_000);
 });
 
 it('rechecks the ID lock if the broker answer arrives after the lock changes', async () => {
-  const { ports, launches } = restartFixture(), times: number[] = [];
+  const { ports, launches } = restartFixture();
   let firstQuery = true, lockPresent = true;
   ports.observe = async row => launches.includes(row.session)
-    ? { kind: 'live', pid: row.session === 'first' ? 1 : 2, birth: 'start', address: row.session === 'first' ? 'new-1' : 'new-2' }
-    : { kind: 'free' };
-  ports.locked = async row => row.session !== 'first' || lockPresent || ports.now() >= 10_000;
-  ports.registered = async row => {
-    if (row.session === 'first' && firstQuery) { firstQuery = false; lockPresent = false; }
+    ? { kind: 'live', pid: 1, birth: 'start', address: 'new-1' } : { kind: 'free' };
+  ports.locked = async () => lockPresent || ports.now() >= 10_000;
+  ports.registered = async () => {
+    if (firstQuery) { firstQuery = false; lockPresent = false; }
     return true;
   };
-  const replay = ports.replay;
-  ports.replay = async row => { times.push(ports.now()); return replay(row); };
-  expect(await restartSaved([item('first', 'deploy'), item('second', 'deploy')], ports)).toEqual([]);
-  expect(times[1] - times[0]).toBeGreaterThanOrEqual(10_000);
+  expect(await restartSaved([item('first', 'deploy')], ports)).toEqual([]);
+  expect(ports.now()).toBeGreaterThanOrEqual(45_000);
 });
 
 it('reports a live Pi that never acquires the session ID lock', async () => {
@@ -189,7 +215,7 @@ it('reports a live Pi that never acquires the session ID lock', async () => {
   ]);
 });
 
-it('does not retry a refused launch while the next session is settling', async () => {
+it('checks a refused launch retried while another session is settling', async () => {
   const { ports, launches } = restartFixture();
   let secondStarted = 0;
   ports.observe = async row => row.session === 'second' && launches.includes('second') || row.session === 'first' && launches.filter(s => s === 'first').length > 1
@@ -201,8 +227,6 @@ it('does not retry a refused launch while the next session is settling', async (
   const replay = ports.replay;
   ports.replay = async row => {
     if (row.session === 'second') secondStarted = ports.now();
-    if (row.session === 'first' && launches.includes('second') && ports.now() < secondStarted + 10_000)
-      throw Error('retry overlapped the next startup');
     return replay(row);
   };
   expect(await restartSaved([item('first', 'deploy'), item('second', 'deploy')], ports)).toEqual([]);
@@ -237,7 +261,7 @@ it('lets another site restart while the first site is settling', async () => {
   expect(events).toContain('a:controller');
 });
 
-it('moves to the next replay after a bounded wait even if the first never takes its lock', async () => {
+it('starts another replay while a missing first session is checked', async () => {
   const { ports, launches } = restartFixture(), times: number[] = [];
   ports.observe = async row => row.session === 'second' && launches.includes('second')
     ? { kind: 'live', pid: 2, birth: 'start', address: 'new-2' } : { kind: 'free' };
@@ -245,8 +269,7 @@ it('moves to the next replay after a bounded wait even if the first never takes 
   ports.replay = async row => { times.push(ports.now()); return replay(row); };
   const failures = await restartSaved([item('first', 'deploy'), item('second', 'deploy')], ports);
   expect(launches).toEqual(['first', 'second']);
-  expect(times[1] - times[0]).toBeGreaterThanOrEqual(45_000);
-  expect(times[1] - times[0]).toBeLessThan(60_000);
+  expect(times[1] - times[0]).toBeLessThan(45_000);
   expect(failures).toMatchObject([{ session: 'first', reason: 'Pi did not resume its saved session' }]);
 });
 
@@ -339,6 +362,113 @@ it('retries an unavailable pre-stop roster before classifying a saved session', 
   expect(time).toBeGreaterThanOrEqual(1000);
 });
 
+it('stops agents even when the router idle probe reports busy', async () => {
+  const base = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, 'busy-router-'));
+  const root = join(base, 'root'), dir = join(base, 'run'), probe = join(base, 'deploy-probes/steamer-idle.py');
+  mkdirSync(root); mkdirSync(dir); mkdirSync(join(base, 'deploy-probes')); writeFileSync(probe, 'fixture');
+  onTestFinished(() => { vi.restoreAllMocks(); syncBuiltinESMExports(); rmSync(base, { recursive: true, force: true }); });
+  vi.spyOn(hc, 'observeCoreIdentity').mockResolvedValue({ coreId: 'fixture', socket: 'fixture', sessionNamespace: 'fixture' } as Awaited<ReturnType<typeof hc.observeCoreIdentity>>);
+  const spawn = childProcess.spawnSync;
+  vi.spyOn(childProcess, 'spawnSync').mockImplementation(((command, args, options) => command === probe
+    ? { status: 1, stdout: '', stderr: '', pid: 0, output: [], signal: null }
+    : Reflect.apply(spawn, childProcess, [command, args, options])) as typeof spawn);
+  let now = 0;
+  vi.spyOn(Date, 'now').mockImplementation(() => now += 301_000);
+  vi.spyOn(timers, 'setTimeout').mockImplementation(async () => undefined);
+  syncBuiltinESMExports();
+  await expect(agents(root, dir, 'fixture.invalid', '', 'fixture.invalid').stop()).resolves.toBeUndefined();
+});
+
+it.each(['address', 'record', 'unavailable', 'file', 'changed'] as const)('handles a missing %s while stopping a session', async missing => {
+  const root = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, 'missing-pane-'));
+  onTestFinished(() => { vi.restoreAllMocks(); rmSync(root, { recursive: true, force: true }); });
+  const file = join(root, 'session with spaces.jsonl'), pid = 987651;
+  writeFileSync(file, JSON.stringify({ type: 'session', id: 'saved', cwd: '/work', version: 3 }) + '\n');
+  await createProcessPresence(join(root, 'herdr')).record({ sessionId: 'saved' as PresenceRecord['sessionId'],
+    sessionFile: missing === 'file' ? null : file, pid, startIdentity: 'birth', kind: 'top-level', sessionName: 'named session',
+    hcAddress: missing === 'address' || missing === 'unavailable' || missing === 'changed' ? null : 'old' as PresenceRecord['hcAddress'] });
+  let stopped = false;
+  vi.spyOn(handoff, 'processStartIdentity').mockImplementation(() => stopped ? null : 'birth');
+  vi.spyOn(local, 'probeLocalProcess').mockResolvedValue({ kind: 'live', pi: true, startIdentity: 'birth' });
+  vi.spyOn(hc, 'observeCoreIdentity').mockResolvedValue({ coreId: 'fixture', socket: 'fixture', sessionNamespace: 'fixture' } as Awaited<ReturnType<typeof hc.observeCoreIdentity>>);
+  vi.spyOn(hc, 'invokeCli').mockResolvedValue({ terminals: missing === 'unavailable' ? [] : [{ address: 'found' }] } as never);
+  let terminalReads = 0;
+  vi.spyOn(hc, 'getTerminalRecord').mockImplementation(async (_binary, _env, _core, address) => {
+    if (missing === 'record' && address === 'old') throw Error('missing');
+    const terminalPid = missing === 'changed' && ++terminalReads > 1 ? pid + 1 : pid;
+    return { pid: terminalPid, state: 'live', keep: false, argv: ['pi'], cwd: '/work', labels: {}, restart_env: {} };
+  });
+  vi.spyOn(IntercomClient.prototype, 'connect').mockResolvedValue();
+  vi.spyOn(IntercomClient.prototype, 'disconnect').mockResolvedValue();
+  vi.spyOn(IntercomClient.prototype, 'listSessions').mockResolvedValue([]);
+  vi.spyOn(process, 'kill').mockImplementation(() => { stopped = true; return true; });
+  await expect(agents(root, root, 'fixture.invalid', '', 'fixture.invalid').stop()).resolves.toBeUndefined();
+  expect(stopped).toBe(true);
+  const saved = JSON.parse(readFileSync(join(root, 'agents.json'), 'utf8'));
+  if (missing === 'address' || missing === 'record') expect(saved).toMatchObject([{ session: 'saved', address: 'found' }]);
+  else {
+    expect(saved).toEqual([]);
+    const warnings = readFileSync(join(root, 'stop-warnings.json'), 'utf8');
+    expect(warnings).toContain('named session');
+    expect(warnings).toContain(missing === 'file' ? '--resume' : `--session '${file}'`);
+    expect(warnings).toMatch(/already running/i);
+  }
+});
+
+it('continues stopping when the advisory warning file cannot be written', async () => {
+  const root = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, 'warning-file-'));
+  onTestFinished(() => { vi.restoreAllMocks(); syncBuiltinESMExports(); rmSync(root, { recursive: true, force: true }); });
+  vi.spyOn(hc, 'observeCoreIdentity').mockResolvedValue({ coreId: 'fixture', socket: 'fixture', sessionNamespace: 'fixture' } as Awaited<ReturnType<typeof hc.observeCoreIdentity>>);
+  const write = nodeFs.writeFileSync;
+  vi.spyOn(nodeFs, 'writeFileSync').mockImplementation(((file, data, options) => {
+    if (String(file) === join(root, 'stop-warnings.json')) throw Object.assign(Error('disk error'), { code: 'EIO' });
+    return write(file, data, options);
+  }) as typeof write);
+  syncBuiltinESMExports();
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  await expect(agents(root, root, 'fixture.invalid', '', 'fixture.invalid').stop()).resolves.toBeUndefined();
+  expect(warn.mock.calls.flat().join(' ')).toContain('warning');
+});
+
+it('does not need a signal journal when there are no agents to signal', async () => {
+  const root = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, 'no-signal-journal-'));
+  onTestFinished(() => { vi.restoreAllMocks(); syncBuiltinESMExports(); rmSync(root, { recursive: true, force: true }); });
+  vi.spyOn(hc, 'observeCoreIdentity').mockResolvedValue({ coreId: 'fixture', socket: 'fixture', sessionNamespace: 'fixture' } as Awaited<ReturnType<typeof hc.observeCoreIdentity>>);
+  const write = nodeFs.writeFileSync;
+  vi.spyOn(nodeFs, 'writeFileSync').mockImplementation(((file, data, options) => {
+    if (String(file) === join(root, 'signalled-agents.json')) throw Object.assign(Error('disk error'), { code: 'EIO' });
+    return write(file, data, options);
+  }) as typeof write);
+  syncBuiltinESMExports();
+  await expect(agents(root, root, 'fixture.invalid', '', 'fixture.invalid').stop()).resolves.toBeUndefined();
+});
+
+it('does not need a signal journal when a saved agent has already exited', async () => {
+  const root = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, 'already-exited-'));
+  onTestFinished(() => { vi.restoreAllMocks(); syncBuiltinESMExports(); rmSync(root, { recursive: true, force: true }); });
+  const file = join(root, 'session.jsonl'), pid = 987651;
+  writeFileSync(file, JSON.stringify({ type: 'session', id: 'saved', cwd: '/work', version: 3 }) + '\n');
+  await createProcessPresence(join(root, 'herdr')).record({ sessionId: 'saved' as PresenceRecord['sessionId'], sessionFile: file,
+    pid, startIdentity: 'birth', kind: 'top-level', sessionName: null, hcAddress: 'saved' as PresenceRecord['hcAddress'] });
+  let probes = 0;
+  vi.spyOn(handoff, 'processStartIdentity').mockImplementation(() => ++probes === 1 ? 'birth' : null);
+  vi.spyOn(local, 'probeLocalProcess').mockResolvedValue({ kind: 'live', pi: true, startIdentity: 'birth' });
+  vi.spyOn(hc, 'observeCoreIdentity').mockResolvedValue({ coreId: 'fixture', socket: 'fixture', sessionNamespace: 'fixture' } as Awaited<ReturnType<typeof hc.observeCoreIdentity>>);
+  vi.spyOn(hc, 'getTerminalRecord').mockResolvedValue({ pid, state: 'live', keep: false, argv: ['pi'], cwd: '/work', labels: {}, restart_env: {} });
+  vi.spyOn(IntercomClient.prototype, 'connect').mockResolvedValue();
+  vi.spyOn(IntercomClient.prototype, 'disconnect').mockResolvedValue();
+  vi.spyOn(IntercomClient.prototype, 'listSessions').mockResolvedValue([]);
+  const write = nodeFs.writeFileSync;
+  vi.spyOn(nodeFs, 'writeFileSync').mockImplementation(((path, data, options) => {
+    if (String(path) === join(root, 'signalled-agents.json')) throw Object.assign(Error('disk error'), { code: 'EIO' });
+    return write(path, data, options);
+  }) as typeof write);
+  syncBuiltinESMExports();
+  const kill = vi.spyOn(process, 'kill');
+  await expect(agents(root, root, 'fixture.invalid', '', 'fixture.invalid').stop()).resolves.toBeUndefined();
+  expect(kill).not.toHaveBeenCalled();
+});
+
 it('writes the pre-stop broker registration before signalling a saved session', async () => {
   const root = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, 'capture-'));
   onTestFinished(() => { vi.restoreAllMocks(); rmSync(root, { recursive: true, force: true }); });
@@ -368,6 +498,9 @@ it('writes the pre-stop broker registration before signalling a saved session', 
   });
   await agents(root, root, 'fixture', '', 'fixture').stop();
   expect(stopped).toBe(true);
+  expect(JSON.parse(readFileSync(join(root, 'signalled-agents.json'), 'utf8'))).toEqual([
+    { session: 'saved', pid: 987651, birth: 'birth' },
+  ]);
 });
 
 it('captures only the matching local process from the right broker scope', async () => {
@@ -597,6 +730,28 @@ it.each([
   else await expect(restart).rejects.toThrow('Pi did not acquire its session ID lock');
   expect(reads).toBeGreaterThan(1);
 }, 15_000);
+
+it('waits for the old signalled owner to exit before replaying it', async () => {
+  const { ports, launches, messages } = restartFixture();
+  ports.observe = async () => launches.length ? { kind: 'live', pid: 8, birth: 'new', address: 'new-1' }
+    : ports.now() < 40_000 ? { kind: 'live', pid: 7, birth: 'old', address: 'old' } : { kind: 'free' };
+  ports.terminal = async () => ({ state: 'live', pid: 8 });
+  const result = await restartSaved([item('local', 'deploy')], ports, {
+    signalled: [{ session: 'local', pid: 7, birth: 'old' }],
+  });
+  expect(result).toEqual([]);
+  expect(launches).toEqual(['local']);
+  expect(messages.join(' ')).not.toContain('already running; not replayed');
+});
+
+it('reports a signalled owner that remains alive without replaying it', async () => {
+  const { ports, launches } = restartFixture();
+  ports.observe = async () => ({ kind: 'live', pid: 7, birth: 'old', address: 'old' });
+  expect(await restartSaved([item('local', 'deploy')], ports, {
+    signalled: [{ session: 'local', pid: 7, birth: 'old' }],
+  })).toMatchObject([{ session: 'local', reason: 'Pi is still stopping' }]);
+  expect(launches).toEqual([]);
+});
 
 it('does not replay a live ID-lock owner when presence is missing', async () => {
   const { ports, launches, messages } = restartFixture();

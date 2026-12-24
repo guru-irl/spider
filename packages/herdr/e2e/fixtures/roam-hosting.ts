@@ -124,7 +124,7 @@ else process.execve(${JSON.stringify(suite.pi.launcher)}, [${JSON.stringify(suit
 import { cpSync, mkdirSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
-const args = JSON.stringify(process.argv.slice(2));
+const args = JSON.stringify(process.argv.slice(2)), target = process.argv[4] ?? '';
 if (args === ${JSON.stringify(JSON.stringify(['install', '--global', '--prefix', prefix, '--no-audit', '--no-fund', `@earendil-works/pi-coding-agent@${piVersion}`]))}) {
   const prefix = ${JSON.stringify(prefix)}, piDir = join(prefix, 'bin');
   mkdirSync(piDir, { recursive: true, mode: 0o700 });
@@ -133,14 +133,17 @@ if (args === ${JSON.stringify(JSON.stringify(['install', '--global', '--prefix',
   mkdirSync(join(sdk, 'dist'), { recursive: true, mode: 0o700 });
   writeFileSync(join(sdk, 'package.json'), '{"type":"module"}');
   writeFileSync(join(sdk, 'dist/index.js'), ${JSON.stringify(`export * from ${JSON.stringify(pathToFileURL(offlineSdk).href)};`)});
-} else if (args === ${JSON.stringify(JSON.stringify(['install', '--prefix', releasePrefix, '--no-audit', '--no-fund', archive]))}) {
-  const modules = join(${JSON.stringify(releasePrefix)}, 'node_modules');
+} else if (args === JSON.stringify(['install', '--prefix', target, '--no-audit', '--no-fund', ${JSON.stringify(archive)}])
+  // Older releases install straight into the final folder.
+  && target.startsWith(${JSON.stringify(releasePrefix)}) && /^(\\.tmp-[a-f0-9-]{36})?$/.test(target.slice(${releasePrefix.length}))) {
+  const modules = join(target, 'node_modules');
   const installed = join(modules, '@guru-irl/spider');
   mkdirSync(installed, { recursive: true, mode: 0o700 });
   execFileSync('/usr/bin/tar', ['-xzf', ${JSON.stringify(archive)}, '--strip-components=1', '-C', installed]);
   for (const name of ${JSON.stringify(releaseDependencies)}) {
     cpSync(join(${JSON.stringify(dependencies)}, name), join(modules, name), { recursive: true, dereference: true });
   }
+  writeFileSync(join(modules, '.package-lock.json'), '{}');
 } else throw new Error('unexpected offline npm command');
 `, { mode: 0o700 });
 }

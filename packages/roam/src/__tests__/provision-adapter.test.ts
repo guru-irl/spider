@@ -71,12 +71,12 @@ function releaseArchive(root: string, bundle = fixtureBundle, realScripts = fals
   return result.stdout;
 }
 
-function fixture({ short = false, chunkBytes = DEFAULT_LIMITS.chunkBytes, spawnCore = false, realScripts = false }: {
-  short?: boolean; chunkBytes?: number; spawnCore?: boolean; realScripts?: boolean;
+function fixture({ short = false, chunkBytes = DEFAULT_LIMITS.chunkBytes, spawnCore = false, realScripts = false, prefixName = "prefix" }: {
+  short?: boolean; chunkBytes?: number; spawnCore?: boolean; realScripts?: boolean; prefixName?: string;
 } = {}) {
   const scratch = join(process.cwd(), ".spider", "scratch"); mkdirSync(scratch, { recursive: true });
   const root = mkdtempSync(join(scratch, short ? "pa-" : "provision-adapter-")); roots.push(root);
-  const home = join(root, "home"), globalRoot = join(home, "global"), agentDir = join(home, "agent"), npmPrefix = join(home, "prefix"), unitDir = join(home, "units"), bin = join(home, "bin");
+  const home = join(root, "home"), globalRoot = join(home, "global"), agentDir = join(home, "agent"), npmPrefix = join(home, prefixName), unitDir = join(home, "units"), bin = join(home, "bin");
   for (const dir of [home, globalRoot, agentDir, npmPrefix, unitDir, bin]) mkdirSync(dir, { recursive: true, mode: 0o700 });
   symlinkSync("/usr/bin/nice", join(bin, "nice"));
   const npmRequire = createRequire(realpathSync(join(dirname(process.execPath), "npm")));
@@ -317,8 +317,8 @@ it.each(["before", "after"] as const)("retries an interruption %s release public
   }
 }, 10_000);
 
-it("moves an old incomplete directory aside without deleting its contents", async () => {
-  const f = fixture(), final = join(f.npmPrefix, "spider-releases", f.input.sha256);
+it.each(["prefix", "prefix.tmp-old"])("moves an old incomplete directory in %s aside without deleting its contents", async prefixName => {
+  const f = fixture({ prefixName }), final = join(f.npmPrefix, "spider-releases", f.input.sha256);
   mkdirSync(final, { recursive: true, mode: 0o700 });
   writeFileSync(join(final, "unfinished"), "keep this", { mode: 0o600 });
   releaseNpm(f);
@@ -394,7 +394,7 @@ it("cleans a killed install and isolates its surviving npm child", async () => {
   expect(late).toBeDefined(); expect(readFileSync(join(releases, late!, "late"), "utf8")).toBe("late");
   await create!({ ...f.options, operationId: "op-3" }).installRelease(f.peer, f.input);
   expect(existsSync(join(releases, late!))).toBe(false);
-  expect(readdirSync(join(f.globalRoot, "roam/release-install")).filter(name => name.endsWith(".lock"))).toEqual([]);
+  expect(readdirSync(join(releases, ".install")).filter(name => name.endsWith(".lock"))).toEqual([]);
 }, 15_000);
 
 it("serializes two installers without replacing the first published release", async () => {

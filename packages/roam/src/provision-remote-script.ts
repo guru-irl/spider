@@ -952,20 +952,22 @@ async function run(): Promise<unknown> {
       const env = { ...process.env, PATH: dirname(node) + ":" + (process.env.PATH ?? ""), SPIDER_GLOBAL_ROOT: globalRoot,
         npm_config_update_notifier: "false", npm_config_onnxruntime_node_install_cuda: "skip", npm_config_color: "false", npm_config_loglevel: "notice" };
       const timeout = Number.isSafeInteger(request.timeout) && request.timeout > 0 ? request.timeout : 600_000;
+      // Pi may be running from the final folder. Never write inside it.
+      const releases = dirname(installPrefix);
+      ensurePrivate(home, releases, false, true, npmPrefix);
       // A worker can outlive its controller, so a later operation waits for it here.
-      const lock = { directory: join(roam, "release-install"), operationId: "install", digest: "0".repeat(64), owner: releaseRuntimeOwner() };
-      ensurePrivate(home, lock.directory);
+      // The ticket is beside the releases, which several global roots can share.
+      const lock = { directory: join(releases, ".install"), operationId: "install", digest: "0".repeat(64), owner: releaseRuntimeOwner() };
+      ensurePrivate(home, lock.directory, true, true, npmPrefix);
       for (const deadline = Date.now() + timeout;;) {
         const ticket = beginShortWrite(lock, releaseRuntimeProbe);
         if (ticket.kind === "acquired") { unlock = () => endShortWrite(lock, ticket.token); break; }
         if (Date.now() >= deadline) bad("release-install-failed");
         await new Promise(done => setTimeout(done, 250));
       }
-      // Pi may be running from the final folder. Never write inside it.
-      ensurePrivate(home, dirname(installPrefix), false, true, npmPrefix);
-      for (const name of readdirSync(dirname(installPrefix)))
+      for (const name of readdirSync(releases))
         if (/^[a-f0-9]{64}\.tmp-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(name)) {
-          try { rmSync(join(dirname(installPrefix), name), { recursive: true, force: true }); }
+          try { rmSync(join(releases, name), { recursive: true, force: true }); }
           catch { /* The next installation tries again. */ }
         }
       temporary = installPrefix + ".tmp-" + randomUUID();
@@ -979,7 +981,7 @@ async function run(): Promise<unknown> {
         await npmCommand("release", npm, ["install", "--prefix", temporary, "--no-audit", "--no-fund", archive], env, timeout);
         installWalk(temporary, true);
         if (!RELEASE_ENTRIES.every(entry => exists(join(temporary, "node_modules/@guru-irl/spider", entry)))) bad("incomplete-release");
-        if (exists(installPrefix)) renameSync(installPrefix, temporary.replace(".tmp-", ".incomplete-"));
+        if (exists(installPrefix)) renameSync(installPrefix, installPrefix + ".incomplete-" + randomUUID());
         renameSync(temporary, installPrefix);
       }
       for (const file of RELEASE_ENTRIES.map(entry => join(release, entry))) {

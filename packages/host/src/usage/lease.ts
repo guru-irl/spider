@@ -1,6 +1,7 @@
 import { hostname } from "node:os";
 import { randomUUID } from "node:crypto";
-import { openDb, type Db } from "@spider/db-core";
+import { openDb, openDbReadOnly, type Db } from "@spider/db-core";
+import { assertUsageCurrent } from "./migrate.js";
 import { clockDomainSql, monotonicMs } from "./account-evidence.js";
 import type { CounterSnapshot, UsageLedger } from "./ledger.js";
 
@@ -293,6 +294,9 @@ export function inspectUsageLease(ledger: UsageLedger, name: string, at: number 
 export function releaseUsageProcessLeases(file: string, owner: string): void {
   let db: Db | undefined;
   try {
+    const snapshot = openDbReadOnly(file, { busyTimeoutMs: LEASE_BUSY_MS });
+    if (!snapshot) return;
+    try { assertUsageCurrent(snapshot); } finally { snapshot.close(); }
     db = openDb(file, { fileMustExist: true, busyTimeoutMs: LEASE_BUSY_MS, checkpointOnClose: false });
     db.prepare(`UPDATE leases SET owner=NULL, token=NULL, acquired_at=NULL, expires_at=NULL,
       owner_pid=NULL, owner_host=NULL WHERE name IN ('ingest', 'counter')

@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { EventEmitter, once } from "node:events";
 import childProcess, { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { hostname } from "node:os";
 import { request } from "node:http";
 import { randomBytes } from "node:crypto";
 import type { MessagePort } from "node:worker_threads";
@@ -12,6 +13,7 @@ import * as dbCore from "@spider/db-core";
 import { openDb, openDbReadOnly } from "@spider/db-core";
 import { openUsageLedger, openUsageLedgerReadOnly } from "../ledger.js";
 import { upgradeUsage } from "../migrate.js";
+import { releaseUsageProcessLeases } from "../lease.js";
 import { upgradeReportedCostSchema } from "../schema.js";
 import { USAGE_SCHEMA_V4 } from "../schema-v4.js";
 import { USAGE_SCHEMA_V6 } from "../schema-v6.js";
@@ -265,6 +267,29 @@ it("does not checkpoint an old ledger when live turn messages arrive", async () 
   await new Promise<void>(resolve => setImmediate(resolve));
   expect(readFileSync(file)).toEqual(main);
   expect(readFileSync(`${file}-wal`)).toEqual(wal);
+});
+
+it("does not write or checkpoint an old ledger during forced-stop cleanup", () => {
+  oldFile();
+  const child = spawnSync(process.execPath, ["-e", `const D=require('better-sqlite3');
+    const db=new D(process.argv[1]); db.pragma('journal_mode=WAL');
+    db.exec("INSERT INTO counter_snapshots(ts,credits_used,raw) VALUES (456,5,'{}')"); process.exit(0);`, file], { cwd: process.cwd() });
+  expect(child.status).toBe(0);
+  const main = readFileSync(file), wal = readFileSync(`${file}-wal`);
+  releaseUsageProcessLeases(file, "fixture");
+  expect(readFileSync(file)).toEqual(main);
+  expect(readFileSync(`${file}-wal`)).toEqual(wal);
+});
+
+it("still releases this process's leases on a current ledger", () => {
+  const ledger = openUsageLedger(file); ledger.close();
+  const db = openDb(file);
+  db.prepare("INSERT INTO leases(name,owner,owner_pid,owner_host) VALUES ('ingest',?,?,?)").run("fixture", process.pid, hostname());
+  db.close();
+  releaseUsageProcessLeases(file, "fixture");
+  const after = openDbReadOnly(file)!;
+  try { expect(after.prepare("SELECT owner FROM leases WHERE name='ingest'").pluck().get()).toBeNull(); }
+  finally { after.close(); }
 });
 
 it("settles dashboard and doctor on one actionable upgrade state", () => {

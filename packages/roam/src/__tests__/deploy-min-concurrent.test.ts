@@ -60,3 +60,30 @@ it('reports a session that never starts while checking the other sessions', asyn
   expect(launches).toEqual(['stuck', 'healthy-one', 'healthy-two', 'healthy-three']);
   expect(new Set(checks)).toEqual(new Set(['healthy-one', 'healthy-two', 'healthy-three']));
 });
+
+it('waits for a slot again when an old Pi exits after its slot was given away', async () => {
+  vi.useFakeTimers({ now: 0 });
+  onTestFinished(() => { vi.useRealTimers(); });
+  const launched = new Map<string, number>(), names = ['late', 'one', 'two', 'three', 'four', 'five'];
+  const ports: RestartPorts = {
+    async observe(row) {
+      const at = launched.get(row.session);
+      if (at === undefined) return row.session === 'late' && Date.now() < 50_000
+        ? { kind: 'live', pid: 99, birth: 'old', address: 'old' } : { kind: 'free' };
+      // The others need longer to start than they may hold a slot.
+      return Date.now() - at < (row.session === 'late' ? 0 : 50_000) ? { kind: 'free' }
+        : { kind: 'live', pid: names.indexOf(row.session) + 1, birth: row.session, address: row.session };
+    },
+    async replay(row) { launched.set(row.session, Date.now()); return row.session; },
+    async terminal(address) { return { state: 'live', pid: names.indexOf(address) + 1 }; },
+    async restore() {}, async locked() { return true; }, async servicesActive() { return true; },
+    async registered() { return true; },
+    now: Date.now, pause: ms => new Promise(resolve => setTimeout(resolve, ms)), log() {},
+  };
+  const done = restartSaved(names.map(item), ports, { signalled: [{ session: 'late', pid: 99, birth: 'old' }] });
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect([...launched.keys()]).toEqual(['one', 'two', 'three', 'four', 'five']);
+  await vi.advanceTimersByTimeAsync(140_000);
+  expect(await done).toEqual([]);
+  expect([...launched.keys()].at(-1)).toBe('late');
+});

@@ -84,7 +84,7 @@ export class CommittedRestartError extends AggregateError {
  * run commits, service and restart failures never trigger rollback. */
 export async function deployFleet<Site>(sites: Site[], trial: boolean,
   run: (site: Site, step: Step, committed: boolean, hubSyncSuppressed?: boolean) => Promise<void>,
-  siteName: (site: Site) => string = String): Promise<void> {
+  siteName: (site: Site) => string = String, keepNames?: (phase: 'save' | 'restore') => Promise<void>): Promise<void> {
   let migrating = false, committed = false, hubSyncSuppressed = false;
   async function all(step: Step) {
     const results = await Promise.allSettled(sites.map(site => run(site, step, committed)));
@@ -113,6 +113,7 @@ export async function deployFleet<Site>(sites: Site[], trial: boolean,
   try {
     try { await run(sites[0], 'warm-sync', false); }
     catch { console.log('Pre-stop sync failed or exceeded five minutes; continuing'); }
+    await keepNames?.('save');
     // Box supervisors relaunch homed sessions, so they stop before the Pis.
     // The hub keeps its service for the final sync.
     const early = await Promise.allSettled(sites.slice(1).map(site => run(site, 'quiet', false)));
@@ -149,6 +150,7 @@ export async function deployFleet<Site>(sites: Site[], trial: boolean,
         if (committed && error instanceof AggregateError) errors.push(...error.errors); else errors.push(error);
       }
     } else errors.push(Error('controller: not restarted because hub recovery or service failed'));
+    await keepNames?.('restore');
     // Trial copies are never used for restore. Try cleanup even at a site
     // whose recovery failed; the site refuses if an earlier step is still running.
     if (trial) {

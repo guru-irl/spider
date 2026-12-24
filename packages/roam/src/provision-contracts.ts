@@ -102,7 +102,7 @@ export function isProvisionSuccessReason(value: unknown): value is ProvisionSucc
 }
 const provisionFailureReasons = ["consent-refused", "legacy-pair-present", "installer-interrupted", "release-abandoned",
   "release-install-failed", "command-failed", "npm-not-found", "npm-install-failed", "release-hash-mismatch", "incomplete-release",
-  "pi-version-mismatch", "pi-in-use"] as const satisfies readonly ProvisionFailureReason[];
+  "pi-version-mismatch", "pi-in-use", "release-differs"] as const satisfies readonly ProvisionFailureReason[];
 export function isProvisionFailureReason(value: unknown): value is ProvisionFailureReason {
   return typeof value === "string" && (provisionFailureReasons as readonly string[]).includes(value);
 }

@@ -65,6 +65,20 @@ it.each([[undefined, "release-archive-pi-pin-missing"], ["0.0.0", "release-archi
   },
 );
 
+it("reports the fleet deploy instruction on first refusal and replay", async () => {
+  const f = enrollmentFixture(true);
+  const saved = f.seedLegacyPeer(), alias = "release.fixture.invalid", peer = { ...f.peer, alias };
+  const remote = f.addTarget(alias, "remote-core", f.paths, peer.machineId);
+  f.writeLegacy({ ...saved, alias }); f.writePeers([peer]); f.writeRoutes({ version: 1, sendTo: [peer], acceptFrom: [] });
+  const request = { ...f.request, target: alias };
+  remote.provisionError = { action: "release-observe", reply: { value: { state: "failed", reason: "release-differs" } } };
+  expect(await f.run(request)).toMatchObject({ code: 1, reason: "release-differs" });
+  expect(f.err.join("")).toMatch(/fleet deploy.*spider roam deploy/i);
+  f.err.length = 0;
+  expect(await f.run(request)).toMatchObject({ code: 1, reason: "release-differs" });
+  expect(f.err.join("")).toMatch(/fleet deploy.*spider roam deploy/i);
+});
+
 it("reports a verified pi refusal and starts a fresh upgrade after the box is idle", async () => {
   const f = enrollmentFixture(true);
   f.seedLegacyPeer();
@@ -522,6 +536,18 @@ it.each(["success", "failed"] as const)("replays a saved %s enrollment without p
   await expect(f.run({ ...f.request, release: undefined })).resolves.toMatchObject({ code: 1, reason: "machine-revoked" });
   expect(vi.mocked(coreClient.invokeCli).mock.calls).toHaveLength(probes);
   expect(f.remote.actions).toEqual(actions);
+});
+
+it("replays fleet deploy guidance for an enrollment on a disabled hub", async () => {
+  const f = enrollmentFixture(), alias = "release.fixture.invalid", remote = f.addTarget(alias, "remote-core");
+  const request = { ...f.request, target: alias };
+  remote.provisionError = { action: "release-observe", reply: { value: { state: "failed", reason: "release-differs" } } };
+  expect(await f.run(request)).toMatchObject({ code: 1, reason: "release-differs" });
+  const config = JSON.parse(readFileSync(f.configFile, "utf8"));
+  writeFileSync(f.configFile, JSON.stringify({ ...config, enabled: false }));
+  remote.connected = false; f.err.length = 0;
+  expect(await f.run({ ...request, yes: false, release: undefined, operationId: undefined })).toMatchObject({ code: 1, reason: "release-differs" });
+  expect(f.err.join("")).toMatch(/fleet deploy.*spider roam deploy/i);
 });
 
 it("does not start a new enrollment on a disabled hub", async () => {

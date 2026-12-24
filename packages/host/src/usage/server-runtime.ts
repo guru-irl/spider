@@ -174,8 +174,11 @@ export function usableUsageNode(deadline: number): Promise<boolean> {
   if (!cached) {
     const executable = process.execPath;
     cached = probeUsageNode(deadline).then(ok => {
-      if (!ok && nodeCapabilities.get(executable) === cached) nodeCapabilities.delete(executable);
+      if (!ok) nodeCapabilities.delete(executable);
       return ok;
+    }, error => {
+      nodeCapabilities.delete(executable);
+      throw error;
     });
     nodeCapabilities.set(executable, cached);
   }
@@ -185,16 +188,16 @@ async function probeUsageNode(deadline: number): Promise<boolean> {
   let sea = false;
   try { sea = process.getBuiltinModule?.("node:sea")?.isSea?.() ?? false; } catch { /* Optional builtin. */ }
   if (process.versions.bun || sea) return false;
-  return new Promise(resolve => {
+  return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, ["--input-type=commonjs", "--eval", 'process.stdout.write(process.versions.node && !process.versions.bun ? "spider-node" : "")'],
       { detached: true, stdio: ["ignore", "pipe", "ignore"], env: usageServerEnv() });
     let output = "", settled = false;
-    const finish = (ok: boolean) => {
+    const finish = (result: boolean | Error) => {
       if (settled) return; settled = true; clearTimeout(timer);
       if (child.pid) try { process.kill(-child.pid, "SIGKILL"); } catch { /* Already exited. */ }
-      resolve(ok);
+      if (typeof result === "boolean") resolve(result); else reject(result);
     };
-    const timer = setTimeout(() => finish(false), Math.max(1, Math.min(USAGE_PROCESS_CHECK_TIMEOUT_MS, deadline - Date.now())));
+    const timer = setTimeout(() => finish(new Error("usage-server-not-ready")), Math.max(1, Math.min(USAGE_PROCESS_CHECK_TIMEOUT_MS, deadline - Date.now())));
     child.stdout?.on("data", bytes => { output += bytes.toString(); if (output.length > 32) finish(false); });
     child.once("error", () => finish(false)); child.once("close", code => finish(code === 0 && output === "spider-node"));
   });

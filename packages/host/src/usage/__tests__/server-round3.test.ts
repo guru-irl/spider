@@ -1,10 +1,12 @@
-import { afterAll, afterEach, expect, it, vi } from "vitest";
-import { readFile, writeFile, stat, access } from "node:fs/promises";
+import { afterAll, afterEach, expect, it, onTestFinished, vi } from "vitest";
+import { readFile, writeFile, stat, access, mkdtemp, rm } from "node:fs/promises";
 import { unlinkSync } from "node:fs";
 import * as cp from "node:child_process";
+import { PassThrough } from "node:stream";
 import { promisify } from "node:util";
 import { join } from "node:path";
 import * as runtime from "../server-runtime.js";
+import { USAGE_PROCESS_CHECK_TIMEOUT_MS } from "../server-lifecycle.js";
 import * as lock from "../server-lock.js";
 vi.mock("node:child_process", async original => ({ ...await original<typeof import("node:child_process")>() }));
 let fixtures: any;
@@ -14,7 +16,7 @@ async function setup(env = {}) {
   fixtures ??= await h.processFixtures();
   return { h, f: await fixtures.fixture(env) };
 }
-afterEach(async () => { vi.restoreAllMocks(); vi.unstubAllEnvs(); await fixtures?.cleanup(); });
+afterEach(async () => { vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllEnvs(); await fixtures?.cleanup(); });
 afterAll(async () => { await fixtures?.dispose(); });
 function isolate(f: any) {
   for (const key of ["HOME", "SPIDER_GLOBAL_ROOT", "PI_CODING_AGENT_DIR", "SPIDER_FIXTURE_OBSERVED"]) vi.stubEnv(key, f.env[key]);
@@ -27,9 +29,62 @@ async function launched(f: any, overrides?: any) {
 
 it("a failed capability probe is retried rather than poisoning subsequent launches", async () => {
   vi.resetModules();
+  // Load a fresh capability cache without depending on the order of launches in this file.
   const fresh = await import("../server-runtime.js");
-  expect(await fresh.usableUsageNode(Date.now() - 1)).toBe(false);
-  expect(await fresh.usableUsageNode(Date.now() + 5000)).toBe(true);
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  const child = new cp.ChildProcess();
+  const spawn = vi.spyOn(cp, "spawn").mockReturnValue(child);
+  const timedOut = Promise.allSettled([fresh.usableUsageNode(Date.now() - 1), fresh.usableUsageNode(Date.now() - 1)]);
+  await vi.advanceTimersToNextTimerAsync();
+  expect(await timedOut).toEqual([
+    { status: "rejected", reason: new Error("usage-server-not-ready") },
+    { status: "rejected", reason: new Error("usage-server-not-ready") },
+  ]);
+  expect(spawn).toHaveBeenCalledTimes(1);
+
+  const unsupported = new cp.ChildProcess();
+  spawn.mockReturnValue(unsupported);
+  const failed = fresh.usableUsageNode(Infinity);
+  unsupported.emit("error", new Error("spawn failed"));
+  await expect(failed).resolves.toBe(false);
+
+  const supported = new cp.ChildProcess();
+  supported.stdout = new PassThrough();
+  spawn.mockReturnValue(supported);
+  const retried = fresh.usableUsageNode(Infinity);
+  supported.stdout.emit("data", Buffer.from("spider-node"));
+  supported.emit("close", 0);
+  await expect(retried).resolves.toBe(true);
+});
+
+it("launch reports a capability probe timeout as not ready", async () => {
+  vi.resetModules();
+  // A cached success would bypass the probe, so load the launcher with a fresh cache.
+  const { ensureUsageServer, readUsageServerCrashCodes } = await import("../server-runtime.js");
+  const root = await mkdtemp(join(process.env.SPIDER_GLOBAL_ROOT!, "usage-probe-"));
+  onTestFinished(() => rm(root, { recursive: true, force: true }));
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  let signalSpawn!: () => void;
+  const spawned = new Promise<void>(resolve => { signalSpawn = resolve; });
+  const spawn = vi.spyOn(cp, "spawn").mockImplementation(() => {
+    signalSpawn();
+    return new cp.ChildProcess(); // The probe never produces output or exits.
+  });
+  const launch = ensureUsageServer({
+    bundleUrl: join(root, "unused.mjs"), lockFile: join(root, "lock.json"),
+    roots: {
+      registryDb: join(root, "registry.db"), sessionsDir: join(root, "sessions"),
+      ledgerFile: join(root, "ledger.db"), authPath: join(root, "auth.json"), leaseDir: join(root, "leases"),
+    },
+    serverBuild: "synthetic@2026-10-05T00:00:00Z",
+    calibrationMode: "off",
+  });
+  const result = Promise.allSettled([launch]);
+  await Promise.race([spawned, result]);
+  await vi.advanceTimersToNextTimerAsync();
+  expect(await result).toEqual([{ status: "rejected", reason: new Error("usage-server-not-ready") }]);
+  expect(spawn.mock.calls.map(([, args]) => args?.[0])).toEqual(["--input-type=commonjs"]);
+  expect(await readUsageServerCrashCodes(root)).toEqual(["usage-server-not-ready"]);
 });
 
 it.skipIf(process.getuid?.() === 0).each(["recycled", null])("pid 1 EPERM guards are reclaimed with birth identity %s (requires non-root: root can signal pid 1)", async processIdentity => {
@@ -179,8 +234,10 @@ it("lock build must match the authenticated self-reported build", async () => {
   const { h, f } = await setup(); const first = await launched(f);
   const record = JSON.parse(await readFile(f.options.lockFile, "utf8"));
   await writeFile(f.options.lockFile, JSON.stringify({ ...record, serverBuild: h.NEW_BUILD }), { mode: 0o600 });
-  const result = await f.start("launch", { launchDeadlineMs: TEST_LAUNCH_DEADLINE_MS }).exited;
-  expect(result.code).toBe(1); expect(result.stderr).toContain("usage-server-busy");
+  isolate(f);
+  // Warm the same runtime that checks the mismatched lock in the timed launch.
+  expect(await runtime.usableUsageNode(Date.now() + USAGE_PROCESS_CHECK_TIMEOUT_MS)).toBe(true);
+  await expect(runtime.ensureUsageServer(f.options, { deadlineMs: TEST_LAUNCH_DEADLINE_MS })).rejects.toThrow(/^usage-server-busy$/);
   expect(JSON.parse(await readFile(f.options.lockFile, "utf8")).pid).toBe(first.pid);
 });
 

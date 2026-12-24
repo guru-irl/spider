@@ -11,7 +11,8 @@ import { createReplica } from '../../../db-core/src/__tests__/roam-v14-replica';
 import { verifyDelivery } from '../deploy-min-facts';
 import { cleanTrial, decode, earlierStepRunning, encode, runDeploySite, switchPackage, waitDetached, type Site } from '../deploy-min-site';
 import { matchesSavedInodeAtSamePath } from '@spider/db-core/roam/store-links';
-import { drainChildren } from '../deploy-min-agents';
+import { drainChildren, restartSaved } from '../deploy-min-agents';
+import * as agentSteps from '../deploy-min-agents';
 import { afterAll, beforeAll, expect, it, onTestFinished, vi } from 'vitest';
 import * as service from '../relocate/service';
 
@@ -359,6 +360,105 @@ it.each(['quiet', 'stop', 'backup', 'install', 'collect', 'convert', 'repos', 'r
   const launches = spawn.mock.calls.filter(([command]) => command === 'systemd-run');
   expect(launches).toHaveLength(1);
   expect(launches[0][1]).toEqual(expect.arrayContaining(['HC_SESSION=fixture-core', `HC_SOCKET=${join(dir, 'core.sock')}`, 'PI_INTERCOM_SCOPE_ID=fixture-scope']));
+});
+
+function recoverySite(detached = true) {
+  const dir = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, 'rollback-wait-'));
+  const site: Site = { root: dir, dir, machine: 'fixture.invalid', alias: 'box', agentDir: dir, pkg: dir, trial: true, controller: '', run: 'fixture' };
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+  Object.defineProperty(process, 'platform', { ...platform, value: detached ? 'linux' : 'darwin' });
+  vi.stubEnv('SPIDER_DEPLOY_DETACHED', detached ? '1' : undefined);
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+  writeFileSync(join(dir, 'step-stop.pid'), String(process.pid));
+  onTestFinished(() => {
+    vi.useRealTimers(); vi.unstubAllEnvs(); vi.restoreAllMocks();
+    Object.defineProperty(process, 'platform', platform);
+    rmSync(dir, { recursive: true, force: true });
+  });
+  return { site, dir, finishStop: () => writeFileSync(join(dir, 'step-stop.done'), '') };
+}
+
+it.each(['restore', 'revert', 'services', 'restart'] as const)('waits for the earlier detached step before %s', async step => {
+  const { site, dir, finishStop } = recoverySite();
+  const noop = async () => {};
+  const work = vi.fn(noop);
+  vi.spyOn(agentSteps, 'agents').mockReturnValue({ stop: noop, quiet: noop, services: work, restart: work });
+  writeFileSync(join(dir, 'stores.json'), '[]');
+  const next = runDeploySite(site, step, 'next').catch(error => error);
+  await vi.advanceTimersByTimeAsync(999);
+  expect(work).not.toHaveBeenCalled();
+  expect(existsSync(join(dir, 'step-next.done'))).toBe(false);
+  finishStop();
+  await vi.advanceTimersByTimeAsync(1);
+  expect(await next).toBeUndefined();
+  expect(existsSync(join(dir, 'step-next.done'))).toBe(true);
+});
+
+it('bounds recovery at fifteen minutes and continues recovery on the other sites', async () => {
+  const { site, dir } = recoverySite();
+  const attempts: string[] = [];
+  const pending = deployFleet(['hub', 'stuck', 'healthy'], false, async (alias, step) => {
+    attempts.push(`${alias}:${step}`);
+    if (alias !== 'stuck') return;
+    if (step === 'stop') throw Error('Stop call expired');
+    if (step === 'revert') await runDeploySite(site, step, 'next');
+  }).catch(error => error);
+  await vi.advanceTimersByTimeAsync(15 * 60_000 - 1);
+  expect(attempts).toContain('healthy:revert');
+  expect(existsSync(join(dir, 'step-next.done'))).toBe(false);
+  expect(existsSync(join(dir, 'step-next.failed'))).toBe(false);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(await pending).toMatchObject({ message: expect.stringMatching(/earlier step.*still running.*15 minutes.*revert/i) });
+  expect(attempts).toContain('healthy:restart');
+  expect(attempts).not.toContain('stuck:restart');
+});
+
+it.each(['dead', 'done', 'failed', 'Mac'] as const)('reverts without waiting when the earlier step is %s', async state => {
+  const { site, dir } = recoverySite(state !== 'Mac');
+  if (state === 'dead') {
+    const kill = process.kill;
+    vi.spyOn(process, 'kill').mockImplementation((pid, signal) => {
+      if (pid === process.pid && signal === 0) throw Object.assign(Error('No such process'), { code: 'ESRCH' });
+      return kill(pid, signal);
+    });
+  } else if (state !== 'Mac') writeFileSync(join(dir, `step-stop.${state}`), '');
+  let done = false;
+  const next = runDeploySite(site, 'revert', 'next').then(() => { done = true; });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(done).toBe(true);
+  await next;
+});
+
+it('cleanup still refuses immediately while an earlier step is alive', async () => {
+  const { site } = recoverySite(false);
+  await expect(runDeploySite(site, 'cleanup', 'next')).rejects.toThrow('An earlier step is still running; not cleaning up');
+});
+
+it('replays the agent after stop finishes instead of reporting it already running', async () => {
+  const { site, finishStop } = recoverySite();
+  let stopping = true, replayed = false, clock = 0;
+  const output: string[] = [];
+  const noop = async () => {};
+  vi.spyOn(agentSteps, 'agents').mockReturnValue({ stop: noop, quiet: noop, services: noop, async restart() {
+    const failures = await restartSaved([{ session: 'saved', launcher: 'deploy', agent: { address: 'old', file: '/fixture/saved',
+      record: { argv: ['pi'], cwd: '/fixture', keep: true, labels: {}, restart_env: {} } } }], {
+      async observe() {
+        if (stopping) return { kind: 'live', pid: 1, birth: 'old', address: 'old' };
+        return replayed ? { kind: 'live', pid: 2, birth: 'new', address: 'new' } : { kind: 'free' };
+      },
+      async replay() { replayed = true; return 'new'; },
+      async terminal() { return { state: 'live', pid: 2 }; },
+      restore: noop, async registered() { return true; }, async locked() { return true; }, async servicesActive() { return true; },
+      now: () => clock, async pause(ms) { clock += ms; }, log: message => output.push(message),
+    });
+    expect(failures).toEqual([]);
+  } });
+  setTimeout(() => { stopping = false; finishStop(); }, 1000);
+  const next = runDeploySite(site, 'restart', 'next').catch(error => error);
+  await vi.advanceTimersByTimeAsync(1000);
+  expect(await next).toBeUndefined();
+  expect(output.join('\n')).not.toContain('already running; not replayed');
+  expect(replayed).toBe(true);
 });
 
 it('retries a dropped tunnel but not a failed command', async () => {

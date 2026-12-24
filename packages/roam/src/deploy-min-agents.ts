@@ -502,9 +502,8 @@ export async function waitForService(active: () => boolean, clock: { now(): numb
   }
 }
 
-// A scheduled prompt or a message can start one more turn after the signal, and
-// Pi exits only when that turn ends. Together with the child drain this stays
-// below the ten minutes a box command may take.
+// A scheduled prompt or a message can start one more turn after the signal.
+// With child drain, service shutdown and identity checks, stop can outlast an hc call.
 const EXIT_LIMIT_MS = 6 * 60_000;
 
 async function waitFor(done: () => Promise<boolean>, message: string, limit = 60_000, every = 250) {

@@ -81,18 +81,23 @@ export function writeMigratedReport(dir: string, parts: Pick<Part, 'machine' | '
 export function encode(value: unknown): Buffer { return gzipSync(JSON.stringify(value), { level: 1 }); }
 export function decode<T>(bytes: Buffer): T { return JSON.parse(gunzipSync(bytes).toString()); }
 
+// Allow the 13.5-minute stop budget (drain, service, identity and exit) plus a margin.
+const RECOVERY_WAIT_MS = 15 * 60_000;
+
 export async function runDeploySite(site: Site, step: Step, token?: string): Promise<void> {
   process.umask(0o077);
   if (!token) return runStep(site, step);
   const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  const pause = (ms: number) => new Promise<void>(r => setTimeout(r, ms));
+  const detached = process.env.SPIDER_DEPLOY_DETACHED;
   const files = { done: join(site.dir, `step-${token}.done`), busy: join(site.dir, `step-${token}.pid`),
     failed: join(site.dir, `step-${token}.failed`) };
   // A step whose caller gave up may still be writing. Leave its files alone.
-  if ((step === 'restore' || step === 'cleanup') && earlierStepRunning(site.dir, token, alive))
-    throw Error(`An earlier step is still running; not ${step === 'restore' ? 'restoring' : 'cleaning up'}`);
+  if (step === 'cleanup' && earlierStepRunning(site.dir, token, alive))
+    throw Error('An earlier step is still running; not cleaning up');
   // Herdr kills an exec's processes when its connection drops, so box steps run
   // in their own user unit and outlive it. Cleanup removes the step's markers.
-  if (process.platform === 'linux' && step !== 'cleanup' && !process.env.SPIDER_DEPLOY_DETACHED) {
+  if (process.platform === 'linux' && step !== 'cleanup' && !detached) {
     const keys = ['SPIDER_GLOBAL_ROOT', 'PI_CODING_AGENT_DIR', 'SPIDER_ROAM_PI', 'HC_SOCKET', 'HC_SESSION', 'SPIDER_ROAM_HC',
       'PI_INTERCOM_SCOPE_ID', 'HOME', 'PATH', 'XDG_RUNTIME_DIR', 'XDG_CONFIG_HOME', 'XDG_STATE_HOME'];
     const env = keys.flatMap(key => process.env[key] === undefined ? [] : [`${key}=${process.env[key]}`]);
@@ -101,17 +106,26 @@ export async function runDeploySite(site: Site, step: Step, token?: string): Pro
         '/usr/bin/env', 'SPIDER_DEPLOY_DETACHED=1', ...env, process.execPath, '--input-type=module', '-e', stepScript,
         process.argv[1]!, JSON.stringify(site), step, token], { encoding: 'utf8' });
       if (run.status !== 0 && !/already loaded|already exists/.test(run.stderr)) throw Error(`systemd-run failed: ${run.stderr.trim()}`);
-    }, { exists: existsSync, read: path => readFileSync(path, 'utf8'), alive, pause: ms => new Promise(r => setTimeout(r, ms)), now: Date.now },
+    }, { exists: existsSync, read: path => readFileSync(path, 'utf8'), alive, pause, now: Date.now },
     () => { spawnSync('systemctl', ['--user', 'stop', `spider-deploy-${token}.service`], { encoding: 'utf8' }); });
   }
   try {
-    await once(files.done, files.busy, () => runStep(site, step), {
+    await once(files.done, files.busy, async () => {
+      if (detached && (step === 'revert' || step === 'services' || step === 'restart' || step === 'restore')) {
+        const deadline = performance.now() + RECOVERY_WAIT_MS;
+        while (earlierStepRunning(site.dir, token, alive)) {
+          if (performance.now() >= deadline) throw Error(`An earlier step is still running after 15 minutes; not running ${step}`);
+          await pause(1000);
+        }
+      }
+      await runStep(site, step);
+    }, {
       exists: existsSync, read: path => readFileSync(path, 'utf8'), write: (path, text) => writeFileSync(path, text),
       claim: (path, text) => { try { writeFileSync(path, text, { flag: 'wx' }); return true; } catch (error) {
         if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false; throw error; } },
-      alive, pause: ms => new Promise(r => setTimeout(r, ms)), pid: process.pid });
+      alive, pause, pid: process.pid });
   } catch (error) {
-    if (process.env.SPIDER_DEPLOY_DETACHED) writeFileSync(files.failed, String((error as Error)?.stack ?? error));
+    if (detached) writeFileSync(files.failed, String((error as Error)?.stack ?? error));
     throw error;
   }
 }
@@ -119,7 +133,7 @@ export async function runDeploySite(site: Site, step: Step, token?: string): Pro
 export function earlierStepRunning(dir: string, token: string, alive: (pid: number) => boolean): boolean {
   for (const name of readdirSync(dir)) {
     const other = /^step-(.+)\.pid$/.exec(name)?.[1];
-    if (!other || other === token || existsSync(join(dir, `step-${other}.done`))) continue;
+    if (!other || other === token || existsSync(join(dir, `step-${other}.done`)) || existsSync(join(dir, `step-${other}.failed`))) continue;
     const pid = Number(readFileSync(join(dir, name), 'utf8'));
     if (pid > 0 && alive(pid)) return true;
   }

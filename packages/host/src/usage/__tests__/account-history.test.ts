@@ -13,7 +13,7 @@ const start = Date.UTC(2026, 0, 10), cadence = 600_000, resetEnd = Date.UTC(2026
 const mid: CallEvidence = { occurrence: "one", machine: "first.invalid", proof: "segment", copied: false, aggregate: false,
   at: start + cadence, uncertaintyMs: 5, directAccount: null };
 const left: Observation = { source: "first.invalid", id: "a", sequence: 1, state: "ok", login: " Seat-A ", resetEnd,
-  at: start, intervalMs: cadence, uncertaintyMs: 0 };
+  at: start, intervalMs: cadence, uncertaintyMs: 0, clockEpoch: "fixture" };
 const right: Observation = { ...left, sequence: 2, id: "b", login: "seat-a", at: start + 2 * cadence };
 
 it("accepts the full two-cadence interval but not one extra millisecond of time or uncertainty", () => {
@@ -41,6 +41,19 @@ it("rejects an outside observation whose uncertainty overlaps either supporting 
   const near = { ...right, at: start + cadence + 1000 };
   expect(attribute(mid, [left, near, { ...near, id: "c", sequence: 3, at: near.at + 100, uncertaintyMs: 100 }]).kind).toBe("unknown");
   expect(attribute(mid, [{ ...left, id: "c", sequence: 0, at: start - 100, uncertaintyMs: 101 }, left, near]).kind).toBe("unknown");
+});
+
+it.each([
+  ["changed login", { login: "seat-b" }, "login"],
+  ["failed poll", { state: "failed" }, "barrier"],
+  ["missing sequence", { sequence: 5 }, "barrier"],
+  ["changed cadence", { intervalMs: cadence / 2 }, "cadence"],
+  ["changed billing month", { resetEnd: Date.UTC(2026, 2, 1) }, "period"],
+] as const)("rejects a wide chain with a %s inside it", (_name, change, reason) => {
+  const readings = [left, { ...right, at: mid.at }, { ...right, id: "c", sequence: 3 }];
+  expect(attribute(mid, readings)).toEqual({ kind: "inferred", account: "seat-a", support: ["a", "c"] });
+  readings[1] = { ...readings[1]!, ...change };
+  expect(attribute(mid, readings)).toEqual({ kind: "unknown", reason });
 });
 
 it("splits moved calls by execution source, never by session", () => {
@@ -95,6 +108,48 @@ describe("local history", () => {
     expect(results()).toMatchObject(Array(2).fill({ kind: "inferred", account: "seat-a", left_id: ids[0]!.attempt_id, right_id: ids[1]!.attempt_id }));
     f.db.exec("UPDATE runs_meta SET started_at=NULL"); drain();
     expect(results().filter(r => r.kind === "inferred")).toHaveLength(1);
+  });
+  it.each([1, 3, 40])("replays an early child charge after the closing poll, across %i readings", async interior => {
+    poll();
+    const ts = start + 100;
+    const path = join(f.root, "child");
+    const stamp = new Date(ts).toISOString();
+    writeFileSync(path, [
+      { type: "session", version: 3, id: "child", cwd: "fixture", timestamp: stamp },
+      { type: "message", id: "one", timestamp: stamp, message: { role: "assistant", timestamp: ts,
+        provider: "github-copilot", model: "fixture", usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 } } },
+    ].map(x => JSON.stringify(x)).join("\n") + "\n");
+    for (let i = 0; i < interior; i++) { vi.advanceTimersByTime(cadence - 10); poll(); }
+    vi.advanceTimersByTime(100);
+    const run = { id: "run", dbPath: "fixture", project: null, repo: null, sessionId: "parent", parentRunId: null,
+      role: null, agent: null, name: null, model: null, thinking: null, phase: null, startedAt: start + 50, endedAt: Date.now() - 10 };
+    await ingestOnce(f.ledger, { sources: [{ path, project: null, repo: null, run, localRunOrigin: "local" }], runs: [run], errors: [] },
+      Date.now(), new AbortController().signal);
+    drain(); expect(results()).toMatchObject([{ kind: "unknown" }]);
+    vi.advanceTimersByTime(cadence - 110); poll();
+    const ids = f.db.prepare("SELECT attempt_id FROM poll_attempts ORDER BY source_sequence").pluck().all();
+    const inferred = { kind: "inferred", left_id: ids[0], right_id: ids.at(-1) };
+    drain(); expect(results()).toMatchObject([inferred]);
+
+    // The affected charge is outside the SQL trigger's two-poll neighborhood.
+    const sequence = interior + 1;
+    const original = f.db.prepare("SELECT clock_epoch FROM poll_attempts WHERE source_sequence=?").pluck().get(sequence);
+    const epoch = f.db.prepare("UPDATE poll_attempts SET clock_epoch=? WHERE source_sequence=?");
+    epoch.run(`${original}-restart`, sequence);
+    drain(); expect(results()).toMatchObject([{ kind: "unknown", reason: "clock" }]);
+    epoch.run(original, sequence);
+    drain(); expect(results()).toMatchObject([inferred]);
+    f.ledger.insertCounter({ ts: start + interior * cadence + 50, creditsUsed: 4, accountLogin: "foreign", raw: {} });
+    drain(); expect(results()).toMatchObject([{ kind: "unknown", reason: "barrier" }]);
+    f.db.exec("DELETE FROM counter_snapshots WHERE account_login='foreign'");
+    drain(); expect(results()).toMatchObject([inferred]);
+  });
+  it("assigns a witnessed parent call that crosses a reading", () => {
+    poll(); vi.advanceTimersByTime(cadence - 10); poll();
+    const call = observe("parent", start + cadence - 20);
+    f.ledger.apply(dashboardBatch([call]));
+    vi.advanceTimersByTime(cadence - 10); poll(); drain();
+    expect(results()).toMatchObject([{ call_id: "parent", kind: "inferred", account: "seat-a" }]);
   });
   it("keeps the witnessed parent charge only while the fork copy agrees", async () => {
     poll(); vi.advanceTimersByTime(200000);

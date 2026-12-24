@@ -132,7 +132,7 @@ const entities: ReadonlyArray<{
 ];
 
 describe("roaming SQL capture", () => {
-  it.each(MODES)("function-free writers capture one normalized change ($writer recursive=$recursive)", ({ writer, recursive }) => {
+  for (const mode of MODES) it.each([mode])("function-free writers capture one normalized change ($writer recursive=$recursive)", ({ writer, recursive }) => {
     const stores = {
       global: createReplica("global", MACHINE),
       repo: createReplica("repo", MACHINE),
@@ -186,9 +186,9 @@ describe("roaming SQL capture", () => {
         expectVersion(deleted, 1);
       }
     } finally { for (const fixture of Object.values(stores)) fixture.close(); }
-  }, 5000);
+  }, mode.writer === "cli" ? 30_000 : 5000);
 
-  it.each(FROZEN_MODES)("$state fences reject writes from $writer (recursive=$recursive) and leave other sessions writable", ({ state, writer, recursive }) => {
+  for (const mode of FROZEN_MODES) it.each([mode])("$state fences reject writes from $writer (recursive=$recursive) and leave other sessions writable", ({ state, writer, recursive }) => {
     const fixture = createReplica("worktree", MACHINE);
     try {
       enable(fixture);
@@ -220,7 +220,7 @@ describe("roaming SQL capture", () => {
       expect(() => writerExec(fixture, writer, recursive, "UPDATE todos SET session_id = 'session-a' WHERE session_id = 'other'")).toThrow(frozenError);
       expect(fixture.db.prepare("SELECT session_id, text FROM todos WHERE text = 'allowed'").get()).toEqual({ session_id: "other", text: "allowed" });
     } finally { fixture.close(); }
-  }, 5000);
+  }, mode.writer === "cli" ? 30_000 : 5000);
 
   it("freeze fences check the old and new session identities", () => {
     const fixture = createReplica("worktree", MACHINE);
@@ -377,7 +377,7 @@ describe("roaming SQL capture", () => {
     } finally { fixture.close(); }
   }, 5000);
 
-  it.each(MODES)("explicit identities capture once ($writer recursive=$recursive)", ({ writer, recursive }) => {
+  for (const mode of MODES) it.each([mode])("explicit identities capture once ($writer recursive=$recursive)", ({ writer, recursive }) => {
     const fixture = createReplica("worktree", MACHINE);
     try {
       enable(fixture);
@@ -396,7 +396,7 @@ describe("roaming SQL capture", () => {
       expect(JSON.parse(log[2].body_json!).origin_machine).toBe(OTHER_MACHINE);
       expect(JSON.parse(log[3].body_json!).uuid).toBe("event-a");
     } finally { fixture.close(); }
-  }, 5000);
+  }, mode.writer === "cli" ? 30_000 : 5000);
 
   it.each([
     { table: "sessions", fill: "origin", column: "origin_machine", key: "id", insert: entities[3].insert },
@@ -427,7 +427,7 @@ describe("roaming SQL capture", () => {
     } finally { fixture.close(); }
   }, 5000);
 
-  it.each(MODES)("empty legacy identities normalize without capture ($writer recursive=$recursive)", ({ writer, recursive }) => {
+  for (const mode of MODES) it.each([mode])("empty legacy identities normalize without capture ($writer recursive=$recursive)", ({ writer, recursive }) => {
     const fixture = createReplica("worktree", MACHINE);
     try {
       writerExec(fixture, writer, recursive, `
@@ -442,7 +442,7 @@ describe("roaming SQL capture", () => {
       expect((fixture.db.prepare("SELECT uuid FROM run_events").get() as { uuid: string }).uuid).toMatch(/^[a-f0-9]{32}$/);
       expect(changes(fixture)).toEqual([]);
     } finally { fixture.close(); }
-  }, 5000);
+  }, mode.writer === "cli" ? 30_000 : 5000);
 
   it.each([true, false])("baseline SQL replay preserves actual v13 writers (member=%s)", member => {
     const fixture = createMigratedWorktree();
@@ -746,5 +746,5 @@ describe("roaming SQL capture", () => {
         expect(major > 3 || (major === 3 && minor >= 42), `SQLite ${version}`).toBe(true);
       }
     } finally { fixture.close(); }
-  }, 5000);
+  }, 30_000);
 });

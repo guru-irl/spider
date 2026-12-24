@@ -556,6 +556,7 @@ export function assertPreservedCutover(backup: Buffer | string, current: Buffer 
     const addedIndexes = new Map([
       ["idx_run_events_run_id", "CREATE INDEX idx_run_events_run_id ON run_events(run_id, id)"],
       [LEDGER_WRITER_INDEX, `CREATE INDEX ${LEDGER_WRITER_INDEX} ${LEDGER_WRITER_INDEX_ON}`],
+      ["idx_events_notifications", "CREATE INDEX idx_events_notifications ON events(session_id, ts) WHERE phase='after' AND tool='notify'"],
       ["idx_vector_map_owner", "CREATE INDEX idx_vector_map_owner ON vector_map(owner_kind, owner_id)"],
       ["idx_embed_queue_owner", "CREATE INDEX idx_embed_queue_owner ON embed_queue(owner_kind, owner_id)"],
       ["idx_decisions_session_answer_seq", "CREATE UNIQUE INDEX idx_decisions_session_answer_seq\n  ON decisions (session_id, answer_seq) WHERE answer_seq IS NOT NULL"],

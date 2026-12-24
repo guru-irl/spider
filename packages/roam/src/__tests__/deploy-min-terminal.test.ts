@@ -86,6 +86,17 @@ async function fixture(options: { notPi?: boolean; changedSession?: boolean; cor
     restart: () => agents(root, root, 'fixture', '', 'fixture').restart(false) };
 }
 
+it.each(['core/one+two=', 'x'.repeat(4096)])('uses a transport-valid core ID for terminal requests', async coreId => {
+  const f = await fixture({ coreId });
+  await expect(terminalKeep(f.socket, coreId, 't1', false)).resolves.toEqual({ ok: true });
+});
+
+it.each(['', 'x'.repeat(4097), 'core\nother'])('rejects an invalid core ID before a terminal request', async coreId => {
+  const f = await fixture();
+  await expect(terminalKeep(f.socket, coreId, 't1', false)).rejects.toThrow('core-unverified');
+  expect(f.requests).toEqual([]);
+});
+
 it('stops only the recorded process and replays its saved session and arguments', async () => {
   const f = await fixture();
   await f.stop();

@@ -24,7 +24,7 @@ import { hash, readPrivateJson } from '../sessions/registry.js';
 
 export function registerPaneHandoffTests(group: 'retarget' | 'recovery'): void {
   const roots: string[] = [];
-  afterEach(async () => { await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true }))); });
+  afterEach(async () => { vi.useRealTimers(); await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true }))); });
   function target(coreId = 'core-local', terminalId = 't1', epoch = 1): PaneTarget {
     return parsePaneTarget({ coreId, terminalId, address: `${coreId}/${terminalId}`, createdMs: epoch + 10,
       identityLabels: { 'spider.session': 'session-1', 'spider.generation': `gen-${epoch}` }, alias: coreId === 'core-local' ? null : 'box-1.invalid',
@@ -32,6 +32,8 @@ export function registerPaneHandoffTests(group: 'retarget' | 'recovery'): void {
       homeEpoch: epoch, runId: null, consoleId: null, name: 'Example', cwd: '/example' });
   }
   async function fixture() {
+    // Service response deadlines advance only when a test explicitly exercises them.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     const base = join(paths.scratch('worktree', process.cwd()), 'presentation-tests'); await mkdir(base, { recursive: true });
     const root = await mkdtemp(join(base, 'p-')); roots.push(root);
     const stateRoot = join(root, 'placement'), store = createPanePlacementStore(stateRoot);
@@ -417,6 +419,7 @@ export function registerPaneHandoffTests(group: 'retarget' | 'recovery'): void {
         await f.operations().prepareHandoff(f.source.sessionId!, f.source);
         const running = f.operations().presentReadyTarget(f.remote);
         await gate.started;
+        await vi.advanceTimersByTimeAsync(4000);
         expect(await running).toMatchObject({ status: 'pending', reason: 'operation-in-progress' });
         gate.release(); await gate.done;
         expect(await f.operations().presentReadyTarget(f.remote)).toMatchObject({ status: 'complete' });

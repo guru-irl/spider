@@ -515,6 +515,125 @@ describe("decision delivery", () => {
       .toEqual(["Away question", "Cache strategy"]);
   });
 
+  it.each([
+    ["quick move", "2026-10-04T12:00:50Z"],
+    ["destination clock behind", "2026-10-04T11:58:00Z"],
+  ])("delivers a different answer after a %s", async (_case, at) => {
+    useReceiptClock();
+    const manager = persisted();
+    oldReceipt(manager);
+    vi.setSystemTime(new Date(at));
+    const live = controlled(fromDisk(manager));
+    live.emit("session_start", "resume");
+    live.active().store.post(fields);
+    live.active().submit(draft("D1"));
+    await nextTick();
+    expect(live.sent.map(message => message.details.answer)).toEqual([{ kind: "options", labels: ["Write-through"] }]);
+    live.emit("agent_settled");
+    expect(live.active().store.pendingAnswers()).toEqual([]);
+  });
+
+  it.each(["title", "answer", "note"] as const)("distinguishes a recent receipt by its %s", async changed => {
+    useReceiptClock();
+    const manager = persisted();
+    manager.appendCustomMessageEntry(DECISION_MESSAGE_TYPE, "Earlier answer", true, {
+      sessionId: manager.getSessionId(), id: "D1", answerSeq: 1,
+      title: changed === "title" ? "Earlier question" : fields.title,
+      answer: changed === "answer" ? { kind: "custom", text: "Earlier answer" } : { kind: "options", labels: ["Write-through"] },
+      note: changed === "note" ? "Earlier note" : "Keep counts fresh.",
+    });
+    vi.setSystemTime(new Date("2026-10-04T12:00:50Z"));
+    const live = controlled(fromDisk(manager));
+    live.emit("session_start", "resume");
+    live.active().store.post(fields);
+    live.active().submit(draft("D1"));
+    await nextTick();
+    expect(live.sent.map(message => message.details.title)).toEqual(["Cache strategy"]);
+    live.emit("agent_settled");
+    expect(live.active().store.pendingAnswers()).toEqual([]);
+  });
+
+  it("delivers when an otherwise identical receipt predates the skew window", async () => {
+    useReceiptClock();
+    const manager = persisted();
+    manager.appendCustomMessageEntry(DECISION_MESSAGE_TYPE, "Earlier answer", true, {
+      sessionId: manager.getSessionId(), id: "D1", answerSeq: 1, title: "Cache strategy",
+      answer: { kind: "options", labels: ["Write-through"] }, note: "Keep counts fresh.",
+    });
+    vi.setSystemTime(new Date("2026-10-04T12:01:01Z"));
+    const live = controlled(fromDisk(manager));
+    live.emit("session_start", "resume");
+    live.active().store.post(fields);
+    live.active().submit(draft("D1"));
+    await nextTick();
+    expect(live.sent.map(message => message.details.id)).toEqual(["D1"]);
+    live.emit("agent_settled");
+    expect(live.active().store.pendingAnswers()).toEqual([]);
+  });
+
+  it("recognizes a previous release receipt when answer keys are reordered", async () => {
+    useReceiptClock();
+    const manager = persisted();
+    const db = openDb();
+    try {
+      const store = openDecisionStore(db, manager.getSessionId());
+      store.post(fields);
+      store.answer(draft("D1"));
+    } finally { db.close(); }
+    // These are the exact details written by the previous release, without a question field.
+    manager.appendCustomMessageEntry(DECISION_MESSAGE_TYPE, modelAnswer, true, {
+      sessionId: manager.getSessionId(), id: "D1", answerSeq: 1, title: "Cache strategy",
+      answer: { labels: ["Write-through"], kind: "options" }, note: "Keep counts fresh.",
+    });
+    const live = controlled(fromDisk(manager));
+    live.emit("session_start", "reload");
+    await nextTick();
+    expect(live.sent).toEqual([]);
+    expect(live.active().store.pendingAnswers()).toEqual([]);
+  });
+
+  it.each([
+    ["the same", "Use a small cache", false],
+    ["a different", "Use no cache", true],
+  ])("matches %s custom answer with no note", async (_case, oldAnswer, shouldSend) => {
+    useReceiptClock();
+    const manager = persisted();
+    manager.appendCustomMessageEntry(DECISION_MESSAGE_TYPE, "Earlier answer", true, {
+      sessionId: manager.getSessionId(), id: "D1", answerSeq: 1, title: "Cache strategy",
+      answer: { text: oldAnswer, kind: "custom" },
+    });
+    vi.setSystemTime(new Date("2026-10-04T12:00:50Z"));
+    const live = controlled(fromDisk(manager));
+    live.emit("session_start", "resume");
+    live.active().store.post(fields);
+    live.active().submit({ id: "D1", revision: 1, answer: { kind: "custom", text: "Use a small cache" } });
+    await nextTick();
+    expect(live.sent.map(message => message.details.answer)).toEqual(shouldSend ? [{ kind: "custom", text: "Use a small cache" }] : []);
+    if (shouldSend) live.emit("agent_settled");
+    expect(live.active().store.pendingAnswers()).toEqual([]);
+  });
+
+  it("does not repeat an answer when the saved question text changes", async () => {
+    useReceiptClock();
+    const manager = persisted();
+    const db = openDb();
+    try {
+      const store = openDecisionStore(db, manager.getSessionId());
+      store.post(fields);
+      const saved = store.answer(draft("D1"));
+      const message = makeDecisionMessage(saved);
+      manager.appendCustomMessageEntry(message.customType, message.content, message.display, message.details);
+      // Simulate a later change to question text without changing the saved answer.
+      db.prepare("UPDATE decisions SET question = ? WHERE session_id = ? AND number = 1")
+        .run("Which strategy now?", manager.getSessionId());
+    } finally { db.close(); }
+    const live = controlled(fromDisk(manager));
+    live.emit("session_start", "reload");
+    await nextTick();
+    expect(live.sent).toEqual([]);
+    expect(live.active().store.pendingAnswers()).toEqual([]);
+  });
+
   it.each([undefined, "not a date"])("delivers despite an earlier receipt with timestamp %s", async timestamp => {
     useReceiptClock();
     const manager = persisted();

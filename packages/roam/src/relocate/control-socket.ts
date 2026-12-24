@@ -27,11 +27,15 @@ export async function requestV0Read(root: string, kind: string, request: object,
   const path = v0SocketPath(root);
   assertPrivateV0Socket(path);
   return new Promise((resolve, reject) => {
-    const socket = createConnection({ path, signal });
+    const socket = createConnection({ path });
+    // Node keeps the listener of its own signal option after the socket
+    // closes, so a caller's lifetime signal would collect one per read.
+    const abort = () => socket.destroy(signal?.reason);
+    if (signal?.aborted) abort(); else signal?.addEventListener("abort", abort, { once: true });
     const chunks: Buffer[] = [];
     let size = 0;
     const deadline = setTimeout(() => socket.destroy(new Error(`V0 ${kind} unavailable`)), limits.timeoutMs);
-    socket.once("close", () => { clearTimeout(deadline); reject(new Error(`V0 ${kind} socket closed`)); });
+    socket.once("close", () => { clearTimeout(deadline); signal?.removeEventListener("abort", abort); reject(new Error(`V0 ${kind} socket closed`)); });
     socket.once("error", reject);
     socket.once("connect", () => {
       limits.onSend?.();

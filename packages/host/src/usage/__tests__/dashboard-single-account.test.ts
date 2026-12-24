@@ -22,6 +22,32 @@ it.each(correctionCases)("keeps main's correction for $name", scenario => {
   expect(overview(account).total.credits).toBe(scenario.thirty);
 });
 
+it("shows the sole account the same counter evidence as All, whatever is assigned", () => {
+  const f = createDashboardFixture(false); closers.push(f.close);
+  const scenario = correctionCases[0]!; seedCorrectionCase(f, scenario);
+  const reader = openDashboardReader(f.file, { instanceId: "fixture", serverBuild: "fixture", now: () => scenario.now,
+    calibrationMode: () => "auto" })!;
+  closers.push(() => reader.close());
+  const calibration = (account?: string) => reader.snapshot(ctx => CALIBRATION_V4_ROUTES.find(r => r.path === "/api/calibration")!
+    .handle(ctx, new URLSearchParams()) as CalibrationData, account);
+  const account = reader.snapshot(ctx => ctx.accountOptions!()[0]!.id);
+  const all = calibration();
+  expect(all.correction.coveredHours).toBeGreaterThan(0);
+  expect(all.intervals.some(row => row.ratio !== null)).toBe(true);
+  const same = () => {
+    const selected = calibration(account);
+    expect(selected.intervals).toEqual(all.intervals);
+    expect(selected.correction).toEqual(all.correction);
+    expect(selected.gaps.daysWithoutCounter).toEqual(all.gaps.daysWithoutCounter);
+  };
+  same();
+  // An unassigned call still used the only account, so the ratio must not grow.
+  f.db.exec("DELETE FROM account_assignments WHERE occurrence=(SELECT occurrence FROM call_occurrences WHERE call_id='two')");
+  same();
+  f.ledger.insertCounter({ ts: scenario.now, creditsUsed: 2, accountLogin: "synthetic-b", resetDate: "2026-11-01", raw: {} });
+  expect(calibration(account).intervals).toEqual([]);
+});
+
 it("stops correcting either account when a second login appears", () => {
   const f = createDashboardFixture(false); closers.push(f.close);
   const scenario = correctionCases[0]!; seedCorrectionCase(f, scenario);

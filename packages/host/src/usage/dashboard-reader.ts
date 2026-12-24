@@ -155,7 +155,7 @@ export function openDashboardReader(file: string, options: ReaderOptions): Dashb
             if (single) return read({ ...ctx, legacyTerminal: eligible });
             // Per-account fitting is deferred; counter history still supplies pace.
             return read(Object.freeze({ ...ctx, legacyTerminal: selectedCorrection,
-              accountIntervals: () => [], counterOnlyPace: true }));
+              ...(selectedCorrection ? {} : { accountIntervals: () => [] }), counterOnlyPace: true }));
           }).deferred();
         });
       },

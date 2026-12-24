@@ -16,8 +16,13 @@ const validSql = (alias: string) => `${alias}.ts BETWEEN 0 AND 8640000000000000 
 export function readCounterIntervals(ctx: DashboardQueryContext, period: Period): readonly CounterInterval[] {
   if (!safeTimestamp(period.start) || !safeTimestamp(period.end) || period.end < period.start || period.end - period.start > 366 * DAY_MS) invalidQuery();
   const end = Math.min(period.end, ctx.now());
-  const sources = sourcesFor(ctx);
+  let sources = sourcesFor(ctx);
   if (end <= period.start || sources.scope.kind === "unknown") return [];
+  // The sole local account's readings cover every local call, assigned or not.
+  if (ctx.legacyTerminal && sources.scope.kind === "account") {
+    const { sources: _sources, scope: _scope, ...local } = ctx;
+    sources = sourcesFor(local);
+  }
   if (ctx.accountIntervals) {
     // Whitelist public fields; evidence and signed differences stay internal.
     return ctx.accountIntervals({ start: period.start, end }).map(({ start, end, counterDelta, publishedEstimate, ratio }) =>

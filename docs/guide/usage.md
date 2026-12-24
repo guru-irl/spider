@@ -71,7 +71,7 @@ A session's name is the latest `/name`. If there is none, it is the first line o
 
 ## Credits, tokens and pace
 
-Dashboard account and combined views use published rates. Automatic per-account corrections are not enabled. All accounts, the selected account and the terminal can use the existing correction when there is a single compatible local account history. Calibration & data shows the available basis and coverage.
+Dashboard account and combined views use published rates. Automatic per-account corrections are not enabled. All accounts, the selected account and the terminal can use the existing correction when there is a single compatible local account history. Calibration & data shows the available basis and coverage. With a single account, the counter is compared with every local call, including unassigned ones, so the selected account and All accounts show the same evidence.
 
 The 2026-10-04 snapshot of published rates applies from June 1, 2026, when GitHub moved Copilot to usage-based billing. These historical prices are estimates. They do not show that every rate stayed the same over that period. Calls before June 1 stay unpriced.
 

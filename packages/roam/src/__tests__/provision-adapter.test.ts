@@ -1,7 +1,9 @@
-import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import { createHash } from "node:crypto";
-import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { chmodSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, readdirSync, renameSync, rmSync, symlinkSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
+import { createServer, type Socket } from "node:net";
 import { spawn, spawnSync } from "node:child_process";
 import { gunzipSync } from "node:zlib";
 import type { Journal, Peer, Transport } from "../contracts";
@@ -20,6 +22,7 @@ import { startTestBroker, stopTestBroker } from "@spider/intercom/test-support";
 import * as adapterModule from "../provision-adapter";
 import { UnsupportedProvisioningNodeError } from "../provision-remote-script";
 import { stageSqliteDependencies } from "../../../db-core/src/__tests__/fixtures/sqlite-test-package";
+import { switchPackage } from "../deploy-min-site";
 
 const roots: string[] = [];
 type Factory = (input: unknown) => {
@@ -37,19 +40,54 @@ type Factory = (input: unknown) => {
 const create = (adapterModule as { createHcProvisionAdapter?: Factory }).createHcProvisionAdapter;
 const remoteProgram = adapterModule.getProvisionRemoteScript();
 
-function fixture({ short = false, chunkBytes = DEFAULT_LIMITS.chunkBytes, spawnCore = false }: {
-  short?: boolean; chunkBytes?: number; spawnCore?: boolean;
+const fixtureMarker = "SPIDER_BUILD_ID=abcdef1@2026-01-01T00:00:00.000Z v1.2.3";
+const fixtureBundle = `// ${fixtureMarker}\nfixture\n`;
+const fixtureManifest = { name: "@guru-irl/spider", version: "0.1.0", dependencies: { "better-sqlite3": "*", "sqlite-vec": "*", fastembed: "*", turndown: "*" } };
+const fixtureDependencies = `{
+  const files = ['better-sqlite3/index.js', 'better-sqlite3/build/Release/better_sqlite3.node', 'sqlite-vec/index.js', 'fastembed/index.js', 'turndown/index.js',
+    'sqlite-vec-' + process.platform + '-' + process.arch + '/vec0.' + (process.platform === 'darwin' ? 'dylib' : 'so')];
+  for (const file of files) { const target = path.join(prefix, 'node_modules', file); fs.mkdirSync(path.dirname(target), {recursive:true, mode:0o700}); fs.writeFileSync(target, 'fixture'); }
+  fs.mkdirSync(path.join(prefix, 'node_modules/transitive'), {recursive:true, mode:0o700});
+  for (const name of ['better-sqlite3', 'sqlite-vec', 'fastembed', 'turndown', 'transitive']) fs.writeFileSync(path.join(prefix, 'node_modules', name, 'package.json'), JSON.stringify({name,version:'1.0.0',...(name === 'fastembed' ? {dependencies:{transitive:'*'},optionalDependencies:{'optional-missing':'*'}} : {})}));
+  fs.writeFileSync(path.join(prefix, 'node_modules/transitive/index.js'), 'fixture');
+  fs.writeFileSync(path.join(prefix, 'node_modules/better-sqlite3/index.js'), "require('./required.js');module.exports=class {prepare(){return {get(){return {value:1}}}}loadExtension(){}exec(){}close(){}};");
+  fs.writeFileSync(path.join(prefix, 'node_modules/better-sqlite3/required.js'), 'module.exports=true;');
+  fs.writeFileSync(path.join(prefix, 'node_modules/sqlite-vec/index.js'), "exports.getLoadablePath=()=>require.resolve('sqlite-vec-' + process.platform + '-' + process.arch + '/vec0.' + (process.platform === 'darwin' ? 'dylib' : 'so'));");
+  fs.writeFileSync(path.join(prefix, 'node_modules/@guru-irl/spider/package.json'), ${JSON.stringify(JSON.stringify(fixtureManifest))});
+  fs.writeFileSync(path.join(prefix, 'node_modules/@guru-irl/spider/README.md'), 'fixture');
+  fs.writeFileSync(path.join(prefix, 'node_modules/.package-lock.json'), '{}');
+}`;
+
+function releaseArchive(root: string, bundle = fixtureBundle, realScripts = false): Buffer {
+  const source = mkdtempSync(join(root, "archive-")), file = join(source, "package/dist/extension.js");
+  mkdirSync(dirname(file), { recursive: true }); writeFileSync(file, bundle);
+  for (const relative of [...RELEASE_ENTRIES.filter(entry => entry !== "dist/extension.js"), "README.md", "package.json"]) {
+    const path = join(source, "package", relative); mkdirSync(dirname(path), { recursive: true });
+    const real = realScripts && ["scripts/intercom-switchover.mjs", "scripts/extension-shim.mjs"].includes(relative);
+    writeFileSync(path, real ? readFileSync(join(process.cwd(), relative)) : relative === "package.json" ? JSON.stringify(fixtureManifest) : "fixture");
+  }
+  const result = spawnSync("/usr/bin/tar", ["-czf", "-", "-C", source, "package"], { env: { ...process.env, COPYFILE_DISABLE: "1" } });
+  if (result.status !== 0) throw new Error(`cannot create test archive: ${result.stderr}`);
+  return result.stdout;
+}
+
+function fixture({ short = false, chunkBytes = DEFAULT_LIMITS.chunkBytes, spawnCore = false, realScripts = false }: {
+  short?: boolean; chunkBytes?: number; spawnCore?: boolean; realScripts?: boolean;
 } = {}) {
   const scratch = join(process.cwd(), ".spider", "scratch"); mkdirSync(scratch, { recursive: true });
   const root = mkdtempSync(join(scratch, short ? "pa-" : "provision-adapter-")); roots.push(root);
   const home = join(root, "home"), globalRoot = join(home, "global"), agentDir = join(home, "agent"), npmPrefix = join(home, "prefix"), unitDir = join(home, "units"), bin = join(home, "bin");
   for (const dir of [home, globalRoot, agentDir, npmPrefix, unitDir, bin]) mkdirSync(dir, { recursive: true, mode: 0o700 });
   symlinkSync("/usr/bin/nice", join(bin, "nice"));
+  const npmRequire = createRequire(realpathSync(join(dirname(process.execPath), "npm")));
+  mkdirSync(join(bin, "node_modules"), { mode: 0o700 });
+  symlinkSync(dirname(npmRequire.resolve("tar/package.json")), join(bin, "node_modules/tar"));
+  symlinkSync("/usr/bin/tar", join(bin, "tar"));
   mkdirSync(join(globalRoot, "roam"), { mode: 0o700 });
-  writeFileSync(join(globalRoot, "roam", "machine.json"), JSON.stringify({ version: 1, machineId: "11111111-1111-4111-8111-111111111111", label: "box-1.invalid" }), { mode: 0o600 });
-  const releaseSha = createHash("sha256").update("fixture archive").digest("hex");
+  writeFileSync(join(globalRoot, "roam", "machine.json"), JSON.stringify({ version: 1, machineId: "11111111-1111-4111-8111-111111111111", label: "box-1.fixture.invalid" }), { mode: 0o600 });
+  const releaseBytes = releaseArchive(root, fixtureBundle, realScripts), releaseSha = createHash("sha256").update(releaseBytes).digest("hex");
   const installPrefix = join(npmPrefix, "spider-releases", releaseSha), releaseRoot = join(installPrefix, "node_modules", "@guru-irl", "spider");
-  const peer: Peer = { machineId: "11111111-1111-4111-8111-111111111111", alias: "box-1.invalid", node: join(bin, "node"), pi: join(npmPrefix, "bin", "pi"),
+  const peer: Peer = { machineId: "11111111-1111-4111-8111-111111111111", alias: "box-1.fixture.invalid", node: join(bin, "node"), pi: join(npmPrefix, "bin", "pi"),
     cli: join(releaseRoot, "dist", "roam", "cli.mjs"), core: join(bin, "hc"), globalRoot };
   const destination = { home, agentDir, npmPrefix, supervisor: join(releaseRoot, "dist", "roam", "supervisor.mjs") };
   const calls = join(root, "systemctl-calls"), writes: { path: string; bytes: Buffer }[] = [], requests: { action: string; argv: string[] }[] = [], launches: string[] = [];
@@ -71,7 +109,7 @@ function fixture({ short = false, chunkBytes = DEFAULT_LIMITS.chunkBytes, spawnC
   };
   const terminals = data.terminals.filter(item => data.filterMode === 'ignore' ||
     (data.filterMode === 'or' ? filters.some(filter => matches(item, filter)) : filters.every(filter => matches(item, filter)))).map(item => ({
-    address:'box-1.invalid/t1', agent:'', cwd:'', state:item.state, turn:0,
+    address:'box-1.fixture.invalid/t1', agent:'', cwd:'', state:item.state, turn:0,
     ...(item.state === 'finished' ? {exit_code:0, reason:'exit'} : {}),
     ...(Object.hasOwn(item, 'returnedLabels') ? {labels:item.returnedLabels} : {}),
   }));
@@ -155,22 +193,269 @@ ${coreListReply}
         throw new HerdrError(code, "Fixture background launch failed", { exitCode: child.status, signal: child.signal, errorCode });
       }
       if (launchState.loseReply) { launchState.loseReply = false; throw Object.assign(new Error("reply lost"), { code: "cli-timeout" }); }
-      return { terminal: "box-1.invalid/t1" };
+      return { terminal: "box-1.fixture.invalid/t1" };
     },
   };
   const options = { peer, operationId: "op-1", destination, limits: { ...DEFAULT_LIMITS, chunkBytes }, transport: remote,
     piProviders: ["github-copilot"] };
-  const input = { bytes: Buffer.from("fixture archive"), sha256: releaseSha, npmPrefix, globalRoot, pi: "1.2.0" as const, intercom: "spider-owned" as const };
+  const input = { bytes: releaseBytes, sha256: releaseSha, npmPrefix, globalRoot, pi: "1.2.0" as const, intercom: "spider-owned" as const };
   return { root, home, globalRoot, agentDir, npmPrefix, unitDir, bin, releaseRoot, peer, destination, calls, writes, requests, launches, launchIO, launchState, terminalFile, coreLists, remote, options, input };
 }
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 
+function publishExecutable(file: string, contents: string): void {
+  const next = file + ".next";
+  writeFileSync(next, contents, { mode: 0o700, flag: "wx" });
+  renameSync(next, file);
+}
+
 function releaseNpm(f: ReturnType<typeof fixture>, requireCpu = false, output?: { stage: "global" | "release"; file: string; fail: boolean }, piVersion = "1.2.0") {
   const log = join(f.root, "npm-calls");
-  const npm = `#!${process.execPath}\nimport fs from 'node:fs'; import path from 'node:path';\nconst a=process.argv.slice(2); fs.appendFileSync(${JSON.stringify(log)},JSON.stringify({args:a,root:process.env.SPIDER_GLOBAL_ROOT,cuda:process.env.npm_config_onnxruntime_node_install_cuda,color:process.env.npm_config_color,loglevel:process.env.npm_config_loglevel})+'\\n');\nif(${requireCpu} && process.env.npm_config_onnxruntime_node_install_cuda!=='skip') process.exit(1);\nconst output=${JSON.stringify(output ?? null)};\nif(output && a.includes('--global')===(output.stage==='global')){process.stdout.write('npm-stdout-fixture\\n');process.stderr.write(fs.readFileSync(output.file));if(output.fail) process.exitCode=1;}\nconst prefix=a[a.indexOf('--prefix')+1];\nif(a.includes('--global')){const dir=path.join(prefix,'bin');fs.mkdirSync(dir,{recursive:true,mode:0o700});fs.writeFileSync(path.join(dir,'pi'),${JSON.stringify(`#!${process.execPath}\nimport fs from 'node:fs'; fs.appendFileSync(${JSON.stringify(join(f.root, "pi-release-calls"))},JSON.stringify(process.argv.slice(2))+'\\n'); console.log(${JSON.stringify(piVersion)});\n`)},{mode:0o700});}\nelse {const p=path.join(prefix,'node_modules','@guru-irl','spider');for(const file of ['dist/extension.js','dist/intercom/broker.mjs','dist/roam/cli.mjs','dist/roam/supervisor.mjs','scripts/intercom-switchover.mjs','scripts/extension-shim.mjs','scripts/package-extension.ts']){const out=path.join(p,file);fs.mkdirSync(path.dirname(out),{recursive:true,mode:0o700});fs.writeFileSync(out,'fixture',{mode:0o600});}}\n`;
-  writeFileSync(join(f.bin, "npm"), npm, { mode: 0o700 });
+  const npm = `#!${process.execPath}\nimport fs from 'node:fs'; import path from 'node:path';\nconst a=process.argv.slice(2); fs.appendFileSync(${JSON.stringify(log)},JSON.stringify({args:a,root:process.env.SPIDER_GLOBAL_ROOT,cuda:process.env.npm_config_onnxruntime_node_install_cuda,color:process.env.npm_config_color,loglevel:process.env.npm_config_loglevel})+'\\n');\nif(${requireCpu} && process.env.npm_config_onnxruntime_node_install_cuda!=='skip') process.exit(1);\nconst output=${JSON.stringify(output ?? null)};\nif(output && a.includes('--global')===(output.stage==='global')){process.stdout.write('npm-stdout-fixture\\n');process.stderr.write(fs.readFileSync(output.file));if(output.fail) process.exitCode=1;}\nconst prefix=a[a.indexOf('--prefix')+1];\nif(a.includes('--global')){const dir=path.join(prefix,'bin');fs.mkdirSync(dir,{recursive:true,mode:0o700});fs.writeFileSync(path.join(dir,'pi'),${JSON.stringify(`#!${process.execPath}\nimport fs from 'node:fs'; fs.appendFileSync(${JSON.stringify(join(f.root, "pi-release-calls"))},JSON.stringify(process.argv.slice(2))+'\\n'); console.log(${JSON.stringify(piVersion)});\n`)},{mode:0o700});}\nelse {const p=path.join(prefix,'node_modules','@guru-irl','spider');for(const file of ['dist/extension.js','dist/intercom/broker.mjs','dist/roam/cli.mjs','dist/roam/supervisor.mjs','scripts/intercom-switchover.mjs','scripts/extension-shim.mjs','scripts/package-extension.ts']){const out=path.join(p,file);fs.mkdirSync(path.dirname(out),{recursive:true,mode:0o700});fs.writeFileSync(out,'fixture',{mode:0o600});} const {createRequire: fakeRequire}=await import('node:module');const unpack=fakeRequire(import.meta.url)('tar');const bundleChunks=[];unpack.t({file:a.at(-1),sync:true,onReadEntry(e){e.on('data',part=>bundleChunks.push(part));}},['package/dist/extension.js']);const bundle=Buffer.concat(bundleChunks);fs.writeFileSync(path.join(p,'dist/extension.js'),bundle);fs.writeFileSync(path.join(p,'dist/extension.js.ready'),bundle.toString().split('\\n')[0].replace(/^\\/\\/ /,'')+'\\n');${fixtureDependencies}}\n`;
+  publishExecutable(join(f.bin, "npm"), npm);
   return log;
 }
+
+it("reuses a release for a new operation without rewriting any files", async () => {
+  const f = fixture(), log = releaseNpm(f);
+  await create!(f.options).installRelease(f.peer, f.input);
+  const extra = join(f.releaseRoot, ".spider/state.json"); mkdirSync(dirname(extra), { recursive: true, mode: 0o700 }); writeFileSync(extra, "keep");
+  const install = join(f.npmPrefix, "spider-releases", f.input.sha256);
+  const snapshot = (root: string): Array<[string, number, number, number, number, string | null]> => {
+    const info = lstatSync(root), hash = info.isFile() ? createHash("sha256").update(readFileSync(root)).digest("hex") : null;
+    return [[root.slice(install.length), info.ino, info.mtimeMs, info.ctimeMs, info.mode, hash], ...(info.isDirectory()
+      ? readdirSync(root).sort().flatMap(name => snapshot(join(root, name))) : [])];
+  };
+  const before = snapshot(install), calls = readFileSync(log, "utf8");
+  await expect(create!({ ...f.options, operationId: "op-2" }).installRelease(f.peer, f.input))
+    .resolves.toMatchObject({ pi: f.peer.pi, cli: f.peer.cli });
+  expect(snapshot(install)).toEqual(before);
+  expect(readFileSync(log, "utf8")).toBe(calls);
+}, 10_000);
+
+it("launches Pi and resolves npm's relative bin link after publishing the release", async () => {
+  const f = fixture({ realScripts: true }), log = releaseNpm(f), executable = join(f.bin, "npm");
+  const npm = readFileSync(executable, "utf8").replace("const bundleChunks=[];", `
+    for (const name of ['intercom-switchover.mjs','extension-shim.mjs'])
+      fs.copyFileSync(path.join(${JSON.stringify(process.cwd())},'scripts',name),path.join(p,'scripts',name));
+    fs.mkdirSync(path.join(prefix,'node_modules/.bin'),{recursive:true});
+    fs.symlinkSync('../@guru-irl/spider/dist/roam/cli.mjs',path.join(prefix,'node_modules/.bin/spider'));
+    const bundleChunks=[];`);
+  publishExecutable(executable, npm);
+  symlinkSync(process.execPath, f.peer.node);
+  const adapter = create!(f.options);
+  await adapter.installRelease(f.peer, f.input);
+  const temporary = JSON.parse(readFileSync(log, "utf8").split("\n")[0]).args[2];
+  expect(temporary).not.toBe(join(f.npmPrefix, "spider-releases", f.input.sha256));
+  expect(realpathSync(join(f.npmPrefix, "spider-releases", f.input.sha256, "node_modules/.bin/spider"))).toBe(f.peer.cli);
+  await expect(adapter.switchover(f.peer, "op-1")).resolves.toMatchObject({ status: "migration-pending" });
+  expect(JSON.parse(readFileSync(join(f.globalRoot, "roam/active-release.json"), "utf8"))).toBe(f.releaseRoot);
+  const launcher = join(f.home, "bin/pi"), result = spawnSync(launcher, ["--version"], { encoding: "utf8" });
+  expect(result.status).toBe(0); expect(result.stdout.trim()).toBe("1.2.0");
+  expect(readFileSync(launcher, "utf8")).toContain(f.peer.pi);
+  expect(readFileSync(join(f.agentDir, "extensions/spider.ts"), "utf8")).toBe(extensionShim(join(f.releaseRoot, "dist/extension.js")));
+}, 10_000);
+
+it("does not publish a release when npm fails and a new operation can retry", async () => {
+  const f = fixture(), stderr = join(f.root, "npm-error"), final = join(f.npmPrefix, "spider-releases", f.input.sha256);
+  writeFileSync(stderr, "npm ERR! code E404\n");
+  releaseNpm(f, false, { stage: "release", file: stderr, fail: true });
+  await expect(create!(f.options).installRelease(f.peer, f.input)).rejects.toMatchObject({ code: "npm-install-failed" });
+  expect(existsSync(final)).toBe(false);
+  releaseNpm(f);
+  await expect(create!({ ...f.options, operationId: "op-2" }).installRelease(f.peer, f.input))
+    .resolves.toMatchObject({ cli: f.peer.cli });
+  expect(existsSync(f.peer.cli)).toBe(true);
+}, 10_000);
+
+it("leaves an existing final directory in place when npm fails", async () => {
+  const f = fixture(), stderr = join(f.root, "npm-error"), final = join(f.npmPrefix, "spider-releases", f.input.sha256);
+  mkdirSync(final, { recursive: true, mode: 0o700 }); writeFileSync(join(final, "unfinished"), "keep");
+  const before = lstatSync(final); writeFileSync(stderr, "npm ERR! code E404\n");
+  releaseNpm(f, false, { stage: "release", file: stderr, fail: true });
+  await expect(create!(f.options).installRelease(f.peer, f.input)).rejects.toMatchObject({ code: "npm-install-failed" });
+  expect(lstatSync(final).ino).toBe(before.ino);
+  expect(readdirSync(final)).toEqual(["unfinished"]);
+  expect(readFileSync(join(final, "unfinished"), "utf8")).toBe("keep");
+}, 10_000);
+
+it.each(["before", "after"] as const)("retries an interruption %s release publication", async phase => {
+  const f = fixture(), log = releaseNpm(f), final = join(f.npmPrefix, "spider-releases", f.input.sha256);
+  f.launchState.workerPrelude = `{
+    const rename = paFs.renameSync;
+    paFs.renameSync = function(from, to) {
+      if (to === ${JSON.stringify(final)}) {
+        if (${JSON.stringify(phase)} === 'after') rename.apply(this, arguments);
+        throw Object.assign(new Error('interrupted'), {code:'EIO'});
+      }
+      return rename.apply(this, arguments);
+    };
+    paSync();
+  }`;
+  await expect(create!(f.options).installRelease(f.peer, f.input)).rejects.toMatchObject({ code: "release-install-failed" });
+  expect(existsSync(final)).toBe(phase === "after");
+  const calls = readFileSync(log, "utf8").trim().split("\n").length;
+  const before = phase === "after" ? lstatSync(join(f.releaseRoot, "dist/extension.js")) : undefined;
+  f.launchState.workerPrelude = "";
+  await expect(create!({ ...f.options, operationId: "op-2" }).installRelease(f.peer, f.input))
+    .resolves.toMatchObject({ cli: f.peer.cli });
+  if (before) {
+    const after = lstatSync(join(f.releaseRoot, "dist/extension.js"));
+    expect([after.ino, after.mtimeMs]).toEqual([before.ino, before.mtimeMs]);
+    expect(readFileSync(log, "utf8").trim().split("\n")).toHaveLength(calls + 1);
+  }
+}, 10_000);
+
+it("moves an old incomplete directory aside without deleting its contents", async () => {
+  const f = fixture(), final = join(f.npmPrefix, "spider-releases", f.input.sha256);
+  mkdirSync(final, { recursive: true, mode: 0o700 });
+  writeFileSync(join(final, "unfinished"), "keep this", { mode: 0o600 });
+  releaseNpm(f);
+  await expect(create!(f.options).installRelease(f.peer, f.input)).resolves.toMatchObject({ cli: f.peer.cli });
+  expect(existsSync(join(final, "unfinished"))).toBe(false);
+  const retained = readdirSync(dirname(final)).filter(name => name !== f.input.sha256)
+    .map(name => join(dirname(final), name, "unfinished")).filter(existsSync);
+  expect(retained).toHaveLength(1);
+  expect(readFileSync(retained[0], "utf8")).toBe("keep this");
+}, 10_000);
+
+it.each(["once", "node", "dependency"] as const)("keeps an installed release when a %s load check fails", async kind => {
+  const f = fixture(), log = releaseNpm(f);
+  await create!(f.options).installRelease(f.peer, f.input);
+  if (kind === "once") {
+    const stderr = join(f.root, "npm-error"); writeFileSync(stderr, "npm ERR! code ENOTFOUND\n");
+    releaseNpm(f, false, { stage: "release", file: stderr, fail: true });
+  }
+  const file = join(f.releaseRoot, "dist/extension.js"), before = lstatSync(file), calls = readFileSync(log, "utf8");
+  if (kind === "dependency") rmSync(join(f.npmPrefix, "spider-releases", f.input.sha256, "node_modules/transitive"), { recursive: true });
+  else f.launchState.workerPrelude = `{ let n=0; const spawn = paCp.spawnSync; paCp.spawnSync = function(file, args, ...rest) {
+    if (args?.includes('--input-type=module') && (${JSON.stringify(kind)} === 'once' ? ++n === 2 : String(args.at(-1)).includes('/spider-releases/') && !String(args.at(-1)).includes('.tmp-'))) return {status:1, signal:null};
+    return spawn.call(this, file, args, ...rest); }; paSync(); }`;
+  await expect(create!({ ...f.options, operationId: "op-2" }).installRelease(f.peer, f.input)).resolves.toMatchObject({ cli: f.peer.cli });
+  const after = lstatSync(file);
+  expect([after.ino, after.mtimeMs]).toEqual([before.ino, before.mtimeMs]);
+  expect(readFileSync(log, "utf8")).toBe(calls);
+}, 10_000);
+
+it("installs on a new box when sqlite-vec cannot load", async () => {
+  const f = fixture(), executable = join(f.bin, "npm"); releaseNpm(f);
+  publishExecutable(executable, readFileSync(executable, "utf8").replace("exports.getLoadablePath=()=>", "exports.getLoadablePath=()=>{throw new Error('incompatible')};exports.x=()=>"));
+  await expect(create!(f.options).installRelease(f.peer, f.input)).resolves.toMatchObject({ cli: f.peer.cli });
+  expect(existsSync(f.peer.cli)).toBe(true);
+}, 10_000);
+
+it("cleans a killed install and isolates its surviving npm child", async () => {
+  const f = fixture({ spawnCore: true }), executable = join(f.bin, "npm"), releases = join(f.npmPrefix, "spider-releases");
+  let socket!: Socket, connected!: (socket: Socket) => void;
+  const connection = new Promise<Socket>(resolve => { connected = resolve; });
+  const server = createServer(client => { socket = client; connected(client); });
+  onTestFinished(() => { socket?.destroy(); if (server.listening) server.close(); });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address(); if (!address || typeof address === "string") throw new Error("missing fixture listener");
+  releaseNpm(f);
+  publishExecutable(executable, readFileSync(executable, "utf8").replace("const prefix=a[a.indexOf('--prefix')+1];", `
+    const prefix=a[a.indexOf('--prefix')+1];
+    if (!a.includes('--global')) {
+      fs.writeFileSync(path.join(prefix,'partial'),'partial'); process.kill(process.ppid,'SIGKILL');
+      await new Promise((resolve,reject) => import('node:net').then(net => {
+        const socket=net.connect(${address.port},'127.0.0.1'); socket.on('error',reject); socket.on('end',()=>reject(new Error('fixture closed')));
+        socket.on('data',()=>{fs.mkdirSync(prefix,{recursive:true});fs.writeFileSync(path.join(prefix,'late'),'late');socket.end('done');resolve();});
+      })); process.exit(0);
+    }`));
+  f.remote.launchRelease = async (_peer, _operationId, requestFile) => await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ["--input-type=module", "-e", remoteProgram!, requestFile], {
+      env: { ...process.env, HOME: f.home, PATH: f.bin, SPIDER_GLOBAL_ROOT: f.globalRoot }, stdio: "ignore",
+    });
+    onTestFinished(() => { if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); });
+    child.on("error", reject); child.on("exit", code => code === 0 ? resolve({ terminal: "fixture" }) : reject(new HerdrError("consent-required", "Worker stopped")));
+  });
+  await expect(create!(f.options).installRelease(f.peer, f.input)).rejects.toMatchObject({ code: "consent-required" });
+  socket = await connection;
+  const stale = readdirSync(releases).filter(name => name.startsWith(f.input.sha256 + ".tmp-"));
+  expect(stale).toHaveLength(1); expect(existsSync(join(releases, f.input.sha256))).toBe(false);
+  releaseNpm(f);
+  await create!({ ...f.options, operationId: "op-2" }).installRelease(f.peer, f.input);
+  expect(existsSync(join(releases, stale[0]))).toBe(false);
+  const file = join(f.releaseRoot, "dist/extension.js"), before = lstatSync(file);
+  const done = new Promise<void>(resolve => socket.once("data", () => resolve())); socket.write("go"); await done;
+  expect([lstatSync(file).ino, lstatSync(file).mtimeMs]).toEqual([before.ino, before.mtimeMs]);
+  const late = readdirSync(releases).find(name => name.startsWith(f.input.sha256 + ".tmp-"));
+  expect(late).toBeDefined(); expect(readFileSync(join(releases, late!, "late"), "utf8")).toBe("late");
+  await create!({ ...f.options, operationId: "op-3" }).installRelease(f.peer, f.input);
+  expect(existsSync(join(releases, late!))).toBe(false);
+  expect(readdirSync(join(f.globalRoot, "roam/release-install")).filter(name => name.endsWith(".lock"))).toEqual([]);
+}, 15_000);
+
+it("serializes two installers without replacing the first published release", async () => {
+  const f = fixture({ spawnCore: true }), executable = join(f.bin, "npm"), log = releaseNpm(f);
+  let socket!: Socket, connected!: () => void, secondStarted!: () => void;
+  const connection = new Promise<void>(resolve => { connected = resolve; });
+  const second = new Promise<void>(resolve => { secondStarted = resolve; });
+  const server = createServer(client => { if (!socket) { socket = client; connected(); } else client.end("go"); });
+  onTestFinished(() => { socket?.destroy(); if (server.listening) server.close(); });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address(); if (!address || typeof address === "string") throw new Error("missing fixture listener");
+  publishExecutable(executable, readFileSync(executable, "utf8").replace("const prefix=a[a.indexOf('--prefix')+1];", `
+    const prefix=a[a.indexOf('--prefix')+1];
+    if (!a.includes('--global')) await new Promise((resolve,reject) => import('node:net').then(net => {
+      const socket=net.connect(${address.port},'127.0.0.1'); socket.on('data',resolve); socket.on('error',reject); socket.on('end',()=>reject(new Error('fixture closed')));
+    }));`));
+  let count = 0;
+  f.remote.launchRelease = async (_peer, _operationId, requestFile) => await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ["--input-type=module", "-e", remoteProgram!, requestFile], {
+      env: { ...process.env, HOME: f.home, PATH: f.bin, SPIDER_GLOBAL_ROOT: f.globalRoot }, stdio: "ignore",
+    });
+    if (++count === 2) child.once("spawn", secondStarted);
+    onTestFinished(() => { if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); });
+    child.on("error", reject); child.on("exit", code => code === 0 ? resolve({ terminal: "fixture" }) : reject(new Error(`worker exited ${code}`)));
+  });
+  const first = create!(f.options).installRelease(f.peer, f.input);
+  await connection;
+  const other = create!({ ...f.options, operationId: "op-2" }).installRelease(f.peer, f.input);
+  await second; socket.end("go");
+  await Promise.all([first, other]);
+  const calls = readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line).args as string[]);
+  expect(calls.filter(args => !args.includes("--global"))).toHaveLength(1);
+  expect(calls.filter(args => args.includes("--global"))).toHaveLength(1);
+  expect(existsSync(f.peer.cli)).toBe(true);
+}, 15_000);
+
+it.each(["dist/extension.js", "dist/roam/cli.mjs"])("does not replace a fleet-deployed build with different %s", async relative => {
+  const f = fixture(), log = releaseNpm(f);
+  await create!(f.options).installRelease(f.peer, f.input);
+  const dir = join(f.root, "deploy"), staged = join(dir, "package");
+  mkdirSync(dir, { mode: 0o700 }); cpSync(f.releaseRoot, staged, { recursive: true });
+  const marker = "SPIDER_BUILD_ID=abcdef2@2026-01-02T00:00:00.000Z v1.2.4", deployed = `// ${marker}\nnew build\n`;
+  writeFileSync(join(staged, relative), deployed);
+  if (relative === "dist/extension.js") writeFileSync(join(staged, "dist/extension.js.ready"), marker + "\n");
+  if (relative === "dist/extension.js") writeFileSync(join(staged, "package.json"), JSON.stringify({ ...fixtureManifest, dependencies: { ...fixtureManifest.dependencies, missing: "*" } }));
+  mkdirSync(join(f.agentDir, "extensions"), { mode: 0o700 });
+  writeFileSync(join(f.agentDir, "extensions/spider.ts"), "old shim", { mode: 0o600 });
+  await switchPackage({ pkg: f.releaseRoot, dir, run: "fixture", agentDir: f.agentDir, root: f.globalRoot,
+    trial: true, machine: f.peer.machineId, alias: f.peer.alias, controller: "" }, false);
+  const file = join(f.releaseRoot, relative), before = lstatSync(file), calls = readFileSync(log, "utf8");
+  await expect(create!({ ...f.options, operationId: "op-2" }).installRelease(f.peer, f.input))
+    .rejects.toMatchObject({ code: "release-differs" });
+  expect([lstatSync(file).ino, lstatSync(file).mtimeMs]).toEqual([before.ino, before.mtimeMs]);
+  expect(readFileSync(file, "utf8")).toBe(deployed);
+  expect(readFileSync(log, "utf8")).toBe(calls);
+}, 10_000);
+
+
+it("reuses a matching package after fleet deploy", async () => {
+  const f = fixture(), log = releaseNpm(f);
+  await create!(f.options).installRelease(f.peer, f.input);
+  const dir = join(f.root, "deploy"), staged = join(dir, "package");
+  mkdirSync(dir, { mode: 0o700 }); cpSync(f.releaseRoot, staged, { recursive: true });
+  mkdirSync(join(f.agentDir, "extensions"), { mode: 0o700 });
+  writeFileSync(join(f.agentDir, "extensions/spider.ts"), "old shim", { mode: 0o600 });
+  await switchPackage({ pkg: f.releaseRoot, dir, run: "fixture", agentDir: f.agentDir, root: f.globalRoot,
+    trial: true, machine: f.peer.machineId, alias: f.peer.alias, controller: "" }, false);
+  const file = join(f.releaseRoot, "dist/extension.js"), before = lstatSync(file), calls = readFileSync(log, "utf8");
+  await expect(create!({ ...f.options, operationId: "op-2" }).installRelease(f.peer, f.input)).resolves.toMatchObject({ cli: f.peer.cli });
+  expect([lstatSync(file).ino, lstatSync(file).mtimeMs]).toEqual([before.ino, before.mtimeMs]);
+  expect(readFileSync(log, "utf8")).toBe(calls);
+}, 10_000);
 
 it.each([
   { name: "enrollment process", running: 1, enabled: false, override: false, same: false, refused: true },
@@ -219,7 +504,7 @@ it.each([
     await expect(next.installRelease(f.peer, { ...input, allowRunningPi: true })).resolves.toMatchObject({ pi: f.peer.pi });
   } else {
     await expect(install).resolves.toMatchObject({ pi: f.peer.pi });
-    expect(readFileSync(log, "utf8")).toContain('"--global"');
+    expect(readFileSync(log, "utf8").includes('"--global"')).toBe(!same);
   }
   if (same || override) expect(usage).not.toHaveBeenCalled();
   else expect(usage).toHaveBeenCalledExactlyOnceWith({ running, roamingEnabled: enabled, skipped: 3 });
@@ -252,7 +537,7 @@ it("upgrades an existing global pi without changing its path or reusing its old 
   const reportedPi = () => spawnSync(f.peer.pi, ["--version"], { encoding: "utf8" }).stdout.trim();
   expect(reportedPi()).toBe("1.2.0");
 
-  const bytes = Buffer.from("new fixture archive"), sha256 = createHash("sha256").update(bytes).digest("hex");
+  const bytes = releaseArchive(f.root, fixtureBundle + "new release\n"), sha256 = createHash("sha256").update(bytes).digest("hex");
   const cli = join(f.npmPrefix, "spider-releases", sha256, "node_modules/@guru-irl/spider/dist/roam/cli.mjs");
   const supervisor = join(dirname(cli), "supervisor.mjs"), peer = { ...f.peer, cli };
   const next = create!({ ...f.options, peer, operationId: "op-2", destination: { ...f.destination, supervisor } });
@@ -313,8 +598,11 @@ it.each([false, true])("runs both npm installs at low priority (ionice available
   if (hasIonice) writeFileSync(join(f.bin, "ionice"), `#!/bin/sh\nprintf 'ionice:%s:%s\\n' "$1" "$2" >> '${priorityLog}'\nshift\nexec "$@"\n`, { mode: 0o700 });
   await expect(create!(f.options).installRelease(f.peer, f.input)).resolves.toMatchObject({ pi: f.peer.pi, cli: f.peer.cli });
   const npm = readFileSync(npmLog, "utf8").trim().split("\n").map(line => JSON.parse(line));
+  const temporary = npm[0].args[2];
+  expect(dirname(temporary)).toBe(join(f.npmPrefix, "spider-releases"));
+  expect(basename(temporary)).toMatch(new RegExp(`^${f.input.sha256}\\.tmp-[a-f0-9-]{36}$`));
   expect(npm.map(call => call.args)).toEqual([
-    ["install", "--prefix", join(f.npmPrefix, "spider-releases", f.input.sha256), "--no-audit", "--no-fund", join(f.globalRoot, "roam/provision/op-1/release-release.tgz")],
+    ["install", "--prefix", temporary, "--no-audit", "--no-fund", join(f.globalRoot, "roam/provision/op-1/release-release.tgz")],
     ["install", "--global", "--prefix", f.npmPrefix, "--no-audit", "--no-fund", "@earendil-works/pi-coding-agent@1.2.0"],
   ]);
   expect(npm.map(call => [call.root, call.cuda, call.color, call.loglevel])).toEqual(Array(2).fill([f.globalRoot, "skip", "false", "notice"]));
@@ -342,7 +630,8 @@ if(args.includes('--global')) {
 } else {
   const root=path.join(prefix,'node_modules/@guru-irl/spider');
   write(path.join(root,'package.json'),JSON.stringify({name:'@guru-irl/spider',version:'0.1.0'}));
-  for(const name of ['dist/extension.js','dist/intercom/broker.mjs','dist/roam/cli.mjs','dist/roam/supervisor.mjs','scripts/intercom-switchover.mjs','scripts/extension-shim.mjs','scripts/package-extension.ts']) write(path.join(root,name),'fixture');
+  for(const name of ['dist/extension.js','dist/extension.js.ready','dist/intercom/broker.mjs','dist/roam/cli.mjs','dist/roam/supervisor.mjs','scripts/intercom-switchover.mjs','scripts/extension-shim.mjs','scripts/package-extension.ts']) write(path.join(root,name),name==='dist/extension.js'?${JSON.stringify(fixtureBundle)}:name==='dist/extension.js.ready'?${JSON.stringify(fixtureMarker + "\n")}: 'fixture');
+  ${fixtureDependencies}
 }\n`;
   writeFileSync(join(f.bin, "npm"), npm, { mode: 0o700 });
   return log;
@@ -427,7 +716,12 @@ it("tightens hundreds of retained installer entries in one reuse without touchin
   }
   expect(lstatSync(outside).mode & 0o777).toBe(0o777);
   const receipt = JSON.parse(readFileSync(join(roots[1], "permission-tightening.json"), "utf8"));
-  expect(receipt).toEqual({ version: 1, changed: 1502 });
+  expect(receipt).toEqual({ version: 1, changed: 1002 });
+  for (let i = 0; i < 250; i++) {
+    const dir = join(dirname(dirname(dirname(f.releaseRoot))), `old-${i}`);
+    expect(lstatSync(dir).mode & 0o777).toBe(0o777);
+    expect(lstatSync(join(dir, "file")).mode & 0o777).toBe(0o666);
+  }
   writeFileSync(join(roots[1], "permission-tightening.json"), JSON.stringify({ version: 1, changed: 999_999 }), { mode: 0o600 });
   chmodSync(join(f.npmPrefix, "old-0/file"), 0o666);
   chmodSync(join(f.npmPrefix, "old-1/file"), 0o666);
@@ -533,13 +827,13 @@ it("repairs old-umask npm output in both installer trees in one provisioning rou
   expect(installedInventory(f)).toMatchObject({ pi: f.peer.pi, spider: { installed: true } });
 }, 10_000);
 
-it("tightens an installer release inside a pre-existing user prefix", async () => {
+it("does not tighten a complete release inside a private user prefix", async () => {
   const f = fixture(); releaseNpmWithDefaultModes(f);
   const adapter = create!(f.options); await adapter.installRelease(f.peer, f.input);
   const release = join(f.npmPrefix, "spider-releases", f.input.sha256), file = join(f.releaseRoot, "package.json");
   chmodSync(release, 0o775); chmodSync(file, 0o666);
   await expect(adapter.installRelease(f.peer, f.input)).resolves.toMatchObject({ cli: f.peer.cli });
-  expect(lstatSync(release).mode & 0o777).toBe(0o755); expect(lstatSync(file).mode & 0o777).toBe(0o644);
+  expect(lstatSync(release).mode & 0o777).toBe(0o775); expect(lstatSync(file).mode & 0o777).toBe(0o666);
   expect(lstatSync(f.npmPrefix).mode & 0o777).toBe(0o700);
 }, 10_000);
 
@@ -769,8 +1063,8 @@ it.each(["global", "release"] as const)("records structured fields when the %s n
   const messages = [
     `npm error code ${stage === "global" ? "E404" : "1"}`,
     `npm error path /home/example/work/node_modules/${stage === "global" ? "@example/tool" : "onnxruntime-node"}`,
-    "npm error GET https://box-1.invalid/download?token=fixture-url-value",
-    "npm error //box-1.invalid/:_authToken=fixture-auth-value",
+    "npm error GET https://box-1.fixture.invalid/download?token=fixture-url-value",
+    "npm error //box-1.fixture.invalid/:_authToken=fixture-auth-value",
     "npm error password=fixture-password-value",
     "npm error Authorization: Bearer fixture-bearer-value",
     "npm error API_KEY=fixture-key-value",
@@ -810,8 +1104,8 @@ it("does not persist credentials or URLs from npm stderr", async () => {
     'npm error "key": "fixtureKeyFieldValue"',
     "npm error service_access_key_id=fixtureAccessIdValue",
     "npm error username=fixtureUserName",
-    "npm error GET https%3A%2F%2Fbox-1.invalid%2Ffile",
-    "npm error guest:creds@box-1.invalid",
+    "npm error GET https%3A%2F%2Fbox-1.fixture.invalid%2Ffile",
+    "npm error guest:creds@box-1.fixture.invalid",
     "npm error secret_token:",
     "",
     "fixtureMultiLineValue",
@@ -832,7 +1126,7 @@ it("does not persist credentials or URLs from npm stderr", async () => {
 
 it("does not persist scheme-free URLs or token-shaped npm output", async () => {
   const f = fixture(), adapter = create!(f.options), stderr = join(f.root, "npm-stderr");
-  const hidden = ["box-1.invalid/path", "192.0.2.1/path", "tok_A1b2C3d4E5f6"];
+  const hidden = ["box-1.fixture.invalid/path", "192.0.2.1/path", "tok_A1b2C3d4E5f6"];
   writeFileSync(stderr, hidden.map(value => `npm error ${value}`).join("\n") + "\nnpm error code E404\n");
   releaseNpm(f, false, { stage: "global", file: stderr, fail: true });
   await expect(adapter.installRelease(f.peer, f.input)).rejects.toMatchObject({ code: "npm-install-failed" });
@@ -863,7 +1157,7 @@ it.each([
   "/home/example/node_modules/bad%20name",
   "/home/example/node_modules/@scope",
   "/home/example/node_modules/good/../../private",
-  "https://box-1.invalid/node_modules/good",
+  "https://box-1.fixture.invalid/node_modules/good",
   "/home/example/other/package",
 ])("does not persist an invalid npm path: %s", async path => {
   const f = fixture(), adapter = create!(f.options), stderr = join(f.root, "npm-stderr");
@@ -1006,7 +1300,7 @@ it("remote enrollment refuses malformed matching configuration without replacing
 
 it("reconciles a lost release-launch reply and never runs a duplicate installation", async () => {
   expect(create).toBeTypeOf("function"); expect(remoteProgram).toBeTypeOf("string");
-  const f = fixture({ chunkBytes: 32 }), adapter = create!(f.options), log = releaseNpm(f); f.launchState.loseReply = true;
+  const f = fixture({ chunkBytes: 256 }), adapter = create!(f.options), log = releaseNpm(f); f.launchState.loseReply = true;
   const installed = await adapter.installRelease(f.peer, f.input);
   expect(installed).toEqual({ pi: f.peer.pi, cli: f.peer.cli, supervisor: f.destination.supervisor });
   const calls = readFileSync(log, "utf8").trim().split("\n").map(line => JSON.parse(line) as { args: string[]; root: string });
@@ -1019,7 +1313,8 @@ it("reconciles a lost release-launch reply and never runs a duplicate installati
   expect(existsSync(f.calls)).toBe(false);
   expect(f.requests.some(row => ["systemctl", "unit-write", "verify", "switchover"].includes(row.action))).toBe(false);
   expect(JSON.stringify(calls)).not.toContain("npm:pi-intercom");
-  expect(f.writes.every(item => item.bytes.length <= 32)).toBe(true);
+  expect(f.writes.length).toBeGreaterThan(1);
+  expect(f.writes.every(item => item.bytes.length <= 256)).toBe(true);
   expect(readdirSync(join(f.globalRoot, "roam", "provision", "op-1")).filter(name => /^release-[a-f0-9]{32}-\d+$/.test(name))).toEqual([]);
   expect(await adapter.installRelease(f.peer, f.input)).toEqual(installed);
   expect(f.launches).toHaveLength(1);
@@ -1377,6 +1672,10 @@ import { dirname as installDir, join as installPath } from 'node:path';
     for (const target of files) {
       paFs.mkdirSync(installDir(target), { recursive: true, mode: 0o700 });
       paFs.writeFileSync(target, 'fixture', { mode: global ? 0o700 : 0o600 });
+    }
+    if (!global) {
+      const fs=paFs, path={join:installPath, dirname:installDir};
+      ${fixtureDependencies}
     }
     paFs.appendFileSync(${JSON.stringify(log)}, (global ? 'pi' : 'release') + '\\n');
     const child = new InstallChild();

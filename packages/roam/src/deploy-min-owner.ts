@@ -15,6 +15,7 @@ import type { Part } from './deploy-min-facts';
 import { warnForeignStore } from './deploy-min-data';
 import { routerTimerUnits, stoppedRouterTimers } from './deploy-min-agents';
 import { usageWarnings } from './deploy-min-usage';
+import { keepHerdrNames } from './deploy-min-names';
 export function usageReplyWarnings(output: string): string[] {
   try { const line = output.split('\n').findLast(text => text.startsWith('SPIDER_USAGE_WARNINGS '));
     const rows: unknown = JSON.parse(line?.slice('SPIDER_USAGE_WARNINGS '.length) ?? '[]');
@@ -198,6 +199,6 @@ async function ownOnce(hub: Site, times: ReturnType<typeof createDeployTimes>): 
       }
       stepDone();
     }
-  }, site => site.alias); succeeded = true;
+  }, site => site.alias, keepHerdrNames(hub.dir, () => localHerdrConnection(hub.root), join(homedir(), '.local/bin/herdr-app'))); succeeded = true;
   } finally { completeDeploy(hub.run, stopped, usage, succeeded); }
 }

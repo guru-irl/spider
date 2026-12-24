@@ -236,7 +236,7 @@ it('logs skipped stores per peer without failing deploy or leaking paths', async
 });
 
 // Rounds are quiet, changed, down (code 3), gone (box unreachable, code 1), mixed, failed or a lost hub request.
-type SyncRound = 'quiet' | 'changed' | 'down' | 'gone' | 'mixed' | 'failed' | 'exited' | 'unexplained' | 'lost';
+type SyncRound = 'quiet' | 'changed' | 'down' | 'gone' | 'mixed' | 'holder' | 'failed' | 'exited' | 'unexplained' | 'lost';
 function syncRounds(rounds: readonly SyncRound[], roundMs = 0) {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
   const base = { operationId: '', home: null, epoch: null, repairCommand: null };
@@ -244,6 +244,8 @@ function syncRounds(rounds: readonly SyncRound[], roundMs = 0) {
   const pending = row(3, 'Peer operation is pending reconciliation'), refused = row(1, 'Peer store is quarantined');
   const outcomes = { quiet: [], changed: [row(0, 'pushed')], down: [pending], mixed: [pending, row(1, 'Peer command failed (unavailable) (global)')],
     gone: [row(1, 'Peer command failed (unavailable)'), row(1, 'Peer command failed (unreachable) (global)')], failed: [refused, row(1, 'Peer command failed (unavailable)')],
+    holder: [row(1, 'Ledger holder unavailable'), row(1, 'Peer command failed (unavailable)'), row(1, 'Ledger holder unavailable (repo:fixture)'),
+      row(1, 'Global synchronization did not complete')],
     exited: [row(1, 'Peer command failed (exit 1)')], unexplained: [] };
   const seen = { calls: 0 };
   const request = vi.spyOn(service, 'requestV0Services').mockReturnValue({ sync: async () => {
@@ -266,6 +268,7 @@ it.each([
   ['a dropped link', ['down', 'quiet'], 2, undefined],
   ['an unreachable box', ['gone', 'quiet'], 2, undefined],
   ['a dropped link with other boxes unreachable', ['mixed', 'quiet'], 2, undefined],
+  ['stores held back by a dropped link', ['quiet', 'down', 'holder', 'quiet'], 4, undefined],
   ['a dropped link before changes', ['down', 'changed', 'quiet'], 3, undefined],
   ['dropped links after changes', ['changed', 'down', 'gone', 'quiet'], 4, undefined],
   ['a link that stays down', ['gone', ...Array<SyncRound>(20).fill('down')], 21, 'Synchronization needs attention'],
@@ -330,7 +333,7 @@ it.each([true, false])('warns only in trials that the installed supervisor is no
   expect(warnings.filter(warning => warning === 'supervisor from installed release; launches not serialized')).toHaveLength(trial ? 1 : 0);
 });
 
-it.each(['stop', 'restart'] as const)('runs a box %s in a detached unit that a retry can reattach to', async step => {
+it.each(['quiet', 'stop', 'backup', 'install', 'collect', 'convert', 'repos', 'restore', 'revert', 'services', 'restart'] as const)('runs a box %s in a detached unit that a retry can reattach to', async step => {
   const dir = mkdtempSync(join(process.env.SPIDER_GLOBAL_ROOT!, 'restart-detached-'));
   const site: Site = { root: dir, dir, machine: 'fixture.invalid', alias: 'box', agentDir: dir, pkg: dir, trial: true, controller: '', run: 'fixture' };
   const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;

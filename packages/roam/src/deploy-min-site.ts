@@ -11,7 +11,7 @@ import type { Part } from './deploy-min-facts';
 import { requestV0Services, type V0SyncOutcome } from './relocate/service';
 import { safeControlOutcome } from './commands';
 import { isPeerFailureReason, recoveryRefusalCode } from './peer-errors';
-import { fixedSyncReasons } from './sync-reason';
+import { fixedSyncReasons, globalChanged, globalIncomplete, holderUnavailable } from './sync-reason';
 import { parseSyncTiming, type PeerSyncTiming } from './sync-timing';
 
 export type Site = { machine: string; root: string; alias: string; agentDir: string; dir: string; pkg: string;
@@ -90,9 +90,11 @@ export async function runDeploySite(site: Site, step: Step, token?: string): Pro
   // A step whose caller gave up may still be writing. Leave its files alone.
   if ((step === 'restore' || step === 'cleanup') && earlierStepRunning(site.dir, token, alive))
     throw Error(`An earlier step is still running; not ${step === 'restore' ? 'restoring' : 'cleaning up'}`);
-  if (process.platform === 'linux' && detached.has(step) && !process.env.SPIDER_DEPLOY_DETACHED) {
-    const keys = ['SPIDER_GLOBAL_ROOT', 'PI_CODING_AGENT_DIR', 'SPIDER_ROAM_PI',
-      ...(step === 'stop' || step === 'restart' ? ['HC_SOCKET', 'HC_SESSION', 'SPIDER_ROAM_HC', 'PI_INTERCOM_SCOPE_ID', 'HOME', 'PATH', 'XDG_RUNTIME_DIR', 'XDG_CONFIG_HOME', 'XDG_STATE_HOME'] : [])];
+  // Herdr kills an exec's processes when its connection drops, so box steps run
+  // in their own user unit and outlive it. Cleanup removes the step's markers.
+  if (process.platform === 'linux' && step !== 'cleanup' && !process.env.SPIDER_DEPLOY_DETACHED) {
+    const keys = ['SPIDER_GLOBAL_ROOT', 'PI_CODING_AGENT_DIR', 'SPIDER_ROAM_PI', 'HC_SOCKET', 'HC_SESSION', 'SPIDER_ROAM_HC',
+      'PI_INTERCOM_SCOPE_ID', 'HOME', 'PATH', 'XDG_RUNTIME_DIR', 'XDG_CONFIG_HOME', 'XDG_STATE_HOME'];
     const env = keys.flatMap(key => process.env[key] === undefined ? [] : [`${key}=${process.env[key]}`]);
     return waitDetached(files, () => {
       const run = spawnSync('systemd-run', ['--user', '--quiet', '--collect', `--unit=spider-deploy-${token}`, '--',
@@ -125,10 +127,6 @@ export function earlierStepRunning(dir: string, token: string, alive: (pid: numb
 }
 
 export const stepScript = `const mod = await import(process.argv[1]); await mod.runDeploySite(JSON.parse(process.argv[2]),process.argv[3],process.argv[4])`;
-// Long steps on boxes. Herdr kills an exec's processes when its
-// connection drops, so these run in their own user unit and outlive it.
-const detached = new Set<Step>(['stop', 'backup', 'collect', 'convert', 'repos', 'restore', 'restart']);
-
 /** Start the step once, then wait for its done or failed marker. A retry after
  * a dropped connection finds the step running and only waits. */
 export async function waitDetached(files: { done: string; busy: string; failed: string }, launch: () => void, io: {
@@ -173,7 +171,9 @@ const withoutStore = (reason: string): string => isPeerFailureReason(reason) ? r
 function linkDropped(result: V0SyncOutcome): boolean {
   if (result.code === 3) return true;
   const failed = result.value?.outcomes.filter(row => row.code !== 0) ?? [];
-  return failed.length > 0 && failed.every(row => linkFailure.test(row.reason));
+  // One dropped link also holds back the stores and the global copy that need it.
+  const heldBack: string[] = [holderUnavailable, globalIncomplete, globalChanged];
+  return failed.length > 0 && failed.every(row => linkFailure.test(row.reason) || heldBack.includes(withoutStore(row.reason)));
 }
 
 async function syncDeploy(root: string): Promise<void> {

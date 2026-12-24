@@ -41,6 +41,8 @@ node dist/roam/cli.mjs roam deploy --release /absolute/path/to/the.tgz
 
 This switches the release and migrates legacy databases. Stores already at schema 15 are checked and reported without re-conversion. Starting this command is the approval. Future runs can use `spider roam deploy --release /absolute/path/to/the.tgz`.
 
+The runner stops the detached usage dashboard and backs up `usage.db` with its WAL and shared-memory files before upgrading it. If the upgrade fails, the runner prints the reason and a command for a later upgrade, and continues when it is safe to do so. A trial skips the usage upgrade and does not replace the live usage files.
+
 The runner stops before commit if it finds an unknown or incomplete store, a mismatched catalog binding, or a mixture of active legacy and migrated stores. It names the store in the error. A later schema release needs an explicit conversion path in the deploy runner before it can use this command.
 
 After every site completes the repository pass, the runner commits the migration. It starts and checks the hub first, then starts the box supervisors. A box supervisor launches its local running homes as it starts. The runner starts both router timers once their service is active. The autostart timer launches the router. The runner waits up to five minutes for each supervisor-owned home to appear and up to eight minutes for the router's first launch. A transient refusal permits one more wait. The runner checks that the same process remains live for at least 35 seconds, then restores its keep setting and saved pane labels. It warns if the supervisor's argv differs from the saved launch. The runner replays other saved sessions unless a live process already owns the session. The controller restarts last.

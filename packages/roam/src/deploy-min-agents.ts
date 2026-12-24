@@ -273,13 +273,12 @@ export async function restartSaved(items: RestartItem[], ports: RestartPorts,
   const journal = restartJournal(options.runDirectory);
   const ordered = [...items.filter(item => item.launcher !== 'deploy'), ...items.filter(item => item.launcher === 'deploy')];
   const pending: Promise<RestartFailure | null>[] = [];
-  let lane = Promise.resolve();
+  let available = 3;
+  const waiting: (() => void)[] = [];
   async function takeLane(): Promise<() => void> {
-    const previous = lane;
-    let release!: () => void;
-    lane = new Promise<void>(resolve => { release = resolve; });
-    await previous;
-    return release;
+    if (available) available--;
+    else await new Promise<void>(resolve => waiting.push(resolve));
+    return () => { const next = waiting.shift(); if (next) next(); else available++; };
   }
   async function restartOne(item: RestartItem, initialLane: () => void, release: () => void): Promise<RestartFailure | null> {
     let releaseLane: (() => void) | undefined = initialLane, initialReleased = false;
@@ -475,11 +474,17 @@ export async function restartSaved(items: RestartItem[], ports: RestartPorts,
       return { session: item.session, reason: error instanceof Error ? error.message : String(error), ...(causeCode && { causeCode }) };
     } finally { next(); }
   }
+  const ownedAdmissions: Promise<void>[] = [];
+  let startingNative = false;
   for (const item of ordered) {
+    if (item.launcher === 'deploy' && !startingNative) {
+      startingNative = true;
+      await Promise.all(ownedAdmissions);
+    }
     let release!: () => void;
     const settled = new Promise<void>(resolve => { release = resolve; });
     pending.push(restartOne(item, await takeLane(), release));
-    await settled;
+    if (item.launcher !== 'deploy') ownedAdmissions.push(settled);
   }
   const results = await Promise.all(pending);
   return results.filter((result): result is RestartFailure => result !== null);

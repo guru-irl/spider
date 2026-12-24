@@ -236,7 +236,7 @@ it('logs skipped stores per peer without failing deploy or leaking paths', async
 });
 
 // Rounds are quiet, changed, down (code 3), gone (box unreachable, code 1), mixed, failed or a lost hub request.
-type SyncRound = 'quiet' | 'changed' | 'down' | 'gone' | 'mixed' | 'holder' | 'failed' | 'exited' | 'unexplained' | 'lost';
+type SyncRound = 'quiet' | 'changed' | 'down' | 'gone' | 'mixed' | 'holder' | 'held-back' | 'failed' | 'exited' | 'unexplained' | 'lost';
 function syncRounds(rounds: readonly SyncRound[], roundMs = 0) {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
   const base = { operationId: '', home: null, epoch: null, repairCommand: null };
@@ -246,8 +246,9 @@ function syncRounds(rounds: readonly SyncRound[], roundMs = 0) {
     gone: [row(1, 'Peer command failed (unavailable)'), row(1, 'Peer command failed (unreachable) (global)')], failed: [refused, row(1, 'Peer command failed (unavailable)')],
     holder: [row(1, 'Ledger holder unavailable'), row(1, 'Peer command failed (unavailable)'), row(1, 'Ledger holder unavailable (repo:fixture)'),
       row(1, 'Global synchronization did not complete')],
+    'held-back': [row(1, 'Ledger holder unavailable (repo:fixture)')],
     exited: [row(1, 'Peer command failed (exit 1)')], unexplained: [] };
-  const seen = { calls: 0 };
+  const seen = { calls: 0, reverted: false };
   const request = vi.spyOn(service, 'requestV0Services').mockReturnValue({ sync: async () => {
     const round = rounds[seen.calls++];
     if (roundMs) await new Promise(done => setTimeout(done, roundMs));
@@ -259,7 +260,10 @@ function syncRounds(rounds: readonly SyncRound[], roundMs = 0) {
   onTestFinished(() => { vi.useRealTimers(); request.mockRestore(); log.mockRestore(); });
   const dir = process.env.SPIDER_GLOBAL_ROOT!;
   const site: Site = { root: dir, dir, machine: 'fixture.invalid', alias: 'hub', agentDir: dir, pkg: dir, trial: true, controller: '', run: 'fixture' };
-  const done = runDeploySite(site, 'sync').then(() => undefined, (error: Error) => error.message);
+  const done = deployFleet([site], false, async (site, step) => {
+    if (step === 'sync') await runDeploySite(site, step);
+    if (step === 'revert') seen.reverted = true;
+  }).then(() => undefined, (error: Error) => error.message);
   return { seen, done, output: () => log.mock.calls.map(args => args.join(' ')).join('\n') };
 }
 
@@ -273,6 +277,7 @@ it.each([
   ['dropped links after changes', ['changed', 'down', 'gone', 'quiet'], 4, undefined],
   ['a link that stays down', ['gone', ...Array<SyncRound>(20).fill('down')], 21, 'Synchronization needs attention'],
   ['too many drops between changes', ['down', 'changed', ...Array<SyncRound>(20).fill('down')], 22, 'Synchronization needs attention'],
+  ['a held-back store without a dropped link', ['held-back', 'quiet'], 1, 'Synchronization needs attention'],
   ['a real failure beside an unreachable box', ['failed'], 1, 'Synchronization needs attention'],
   ['a real failure after a dropped link', ['down', 'failed'], 2, 'Synchronization needs attention'],
   ['a failed command on a box', ['exited'], 1, 'Synchronization needs attention'],
@@ -283,6 +288,7 @@ it.each([
   await vi.advanceTimersByTimeAsync(30 * 60_000);
   expect(await done).toBe(message);
   expect(seen.calls).toBe(expected);
+  expect(seen.reverted).toBe(message !== undefined);
 });
 
 it('waits half a minute before it retries a dropped link and names the cause', async () => {

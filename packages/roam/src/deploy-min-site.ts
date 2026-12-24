@@ -173,7 +173,8 @@ function linkDropped(result: V0SyncOutcome): boolean {
   const failed = result.value?.outcomes.filter(row => row.code !== 0) ?? [];
   // One dropped link also holds back the stores and the global copy that need it.
   const heldBack: string[] = [holderUnavailable, globalIncomplete, globalChanged];
-  return failed.length > 0 && failed.every(row => linkFailure.test(row.reason) || heldBack.includes(withoutStore(row.reason)));
+  return failed.some(row => linkFailure.test(row.reason)) &&
+    failed.every(row => linkFailure.test(row.reason) || heldBack.includes(withoutStore(row.reason)));
 }
 
 async function syncDeploy(root: string): Promise<void> {

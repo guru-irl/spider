@@ -11,7 +11,7 @@ import { replicaPath } from "@spider/db-core/roam/catalog";
 import { writeLocal } from "@spider/db-core/roam/local-state";
 import { assignStoreKey } from "@spider/db-core/roam/ledger-seed";
 import { canonicalScopedJson, scopedFileIdentity } from "@spider/db-core/roam/scoped-prefix";
-import { assertPlannedStore, isUnprovedSeed, readBinding, readUpgrade } from "@spider/db-core/roam/upgrade-state";
+import { assertPlannedStore, assertStoreMayCreate, isUnprovedSeed, readBinding, readUpgrade } from "@spider/db-core/roam/upgrade-state";
 import { HUB, BOX, nativeInput } from "../../../db-core/src/__tests__/fixtures/upgrade-plan";
 import { createReplica } from "../../../db-core/src/__tests__/roam-v14-replica";
 import { transfer } from "../../../db-core/src/__tests__/roam-apply-fixture";
@@ -83,6 +83,97 @@ function fleet(withForeignRun = false) {
   const close = () => { adapter.close(); source.close(); boxDb.close(); hubDb.close(); };
   return { hub, box, hubDb, boxDb, boxConfig, source, adapter, ports, transport, close, hubConfig: config(HUB, "hub") };
 }
+
+function registerOldProject(f: ReturnType<typeof fleet>, name: string) {
+  const project = join(f.box.root, name), dir = join(project, ".spider");
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const work = createReplica("worktree", BOX), repo = createReplica("repo", BOX);
+  work.db.prepare("UPDATE roam_meta SET store_key=?").run("worktree:older-project:old-workspace");
+  repo.db.prepare("UPDATE roam_meta SET store_key=?").run("repo:older-project");
+  work.db.close(); repo.db.close();
+  const workFile = join(dir, "project.db"), repoFile = join(dir, "repo.db");
+  renameSync(join(work.root, "store.db"), workFile);
+  renameSync(join(repo.root, "store.db"), repoFile);
+  f.boxDb.prepare("INSERT INTO projects(project_key,real_path,git_common_dir,repo_key,db_path,created_at,last_seen_at) VALUES (?,?,NULL,NULL,?,1,1)")
+    .run(project, project, workFile);
+  return { project, workFile, repoFile };
+}
+
+it("joins both stores beside a different registered v14 project, but refuses matching keys", async () => {
+  const f = fleet(), work = openDb(f.hub.projects[0].path);
+  try {
+    const old = registerOldProject(f, "older-project");
+    for (const [file, key, original] of [[old.repoFile, KEY, "repo:older-project"],
+      [old.workFile, WORK, "worktree:older-project:old-workspace"]] as const) {
+      const registered = openDb(file);
+      try {
+        expect(Number(registered.pragma("user_version"))).toBe(14);
+        registered.prepare("UPDATE roam_meta SET store_key=?").run(key);
+        expect(() => assertStoreMayCreate(f.boxDb, key, { hubSaysUnplanned: true })).toThrow("Registered store is present or unfinished");
+        expect(readStoreLink(f.boxDb, key)).toBeUndefined();
+        registered.prepare("UPDATE roam_meta SET store_key=?").run(original);
+      } finally { registered.close(); }
+    }
+    for (const key of [KEY, WORK] as const) {
+      expect(() => assertStoreMayCreate(f.boxDb, key, { hubSaysUnplanned: true })).not.toThrow();
+    }
+    assignStoreKey(work, WORK);
+    const streamId = work.prepare("SELECT stream_id FROM roam_meta").pluck().get() as string;
+    const stat = statSync(work.raw.name, { bigint: true });
+    linkVerifiedStore(f.hubDb, { key: WORK, file: work.raw.name, storage: "native", machineId: HUB,
+      streamId, dev: String(stat.dev), ino: String(stat.ino) });
+    for (const key of [KEY, WORK] as const) {
+      await joinUnplannedStore({ config: f.hubConfig, globalDb: f.hubDb, peer, key,
+        transport: f.transport, operationId: `join-older-${key === KEY ? "repo" : "work"}` });
+      expect(readStoreLink(f.boxDb, key)?.storage).toBe("private");
+      expect(() => assertPlannedStore(f.boxDb, key, f.adapter.openStore(key).db)).not.toThrow();
+    }
+    for (const [file, original] of [[old.repoFile, "repo:older-project"], [old.workFile, "worktree:older-project:old-workspace"]] as const) {
+      const registered = openDb(file);
+      try {
+        expect(Number(registered.pragma("user_version"))).toBe(14);
+        expect(registered.prepare("SELECT store_key FROM roam_meta WHERE id=1").pluck().get()).toBe(original);
+      } finally { registered.close(); }
+    }
+  } finally { work.close(); f.close(); }
+}, 60_000);
+
+it("accepts registered stores with null keys at current and older schemas", () => {
+  const f = fleet();
+  try {
+    const old = registerOldProject(f, "null-key-project");
+    const registered = openDb(old.repoFile);
+    try {
+      registered.exec("UPDATE roam_meta SET store_key=NULL");
+      registered.pragma("user_version = 15");
+      expect(() => assertStoreMayCreate(f.boxDb, KEY, { hubSaysUnplanned: true })).not.toThrow();
+      registered.pragma("user_version = 14");
+      expect(() => assertStoreMayCreate(f.boxDb, KEY, { hubSaysUnplanned: true })).not.toThrow();
+    } finally { registered.close(); }
+  } finally { f.close(); }
+}, 60_000);
+
+it("refuses missing metadata, unreadable and newer registered stores", () => {
+  const f = fleet();
+  try {
+    for (const kind of ["old-no-row", "old-no-table", "current-no-row", "current-no-table", "newer", "unreadable"] as const) {
+      const old = registerOldProject(f, `case-${kind}`);
+      if (kind === "unreadable") writeFileSync(old.repoFile, "not a database");
+      else {
+        const registered = openDb(old.repoFile);
+        try {
+          if (kind.startsWith("current")) registered.pragma("user_version = 15");
+          if (kind === "newer") registered.pragma("user_version = 16");
+          if (kind.endsWith("no-row")) registered.exec("DELETE FROM roam_meta");
+          if (kind.endsWith("no-table")) registered.exec("DROP TABLE roam_meta");
+        } finally { registered.close(); }
+      }
+      expect(() => assertStoreMayCreate(f.boxDb, KEY, { hubSaysUnplanned: true }), kind).toThrow();
+      expect(readStoreLink(f.boxDb, KEY)).toBeUndefined();
+      f.boxDb.prepare("DELETE FROM projects WHERE project_key=?").run(old.project);
+    }
+  } finally { f.close(); }
+}, 60_000);
 
 it("accepts a fresh joined receiver only with a matching upgraded home and parent row", async () => {
   const f = fleet(), work = openDb(f.hub.projects[0].path);

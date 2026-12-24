@@ -1,6 +1,6 @@
 // The converted fixture is shared; each case converts independent physical stores.
 import { OTHER, convertedFixture, sessionData } from "./relocate-converted-fixture";
-import { lstatSync } from "node:fs";
+import { lstatSync, mkdirSync, renameSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { openDb, openDbReadOnly } from "@spider/db-core";
@@ -12,10 +12,27 @@ import { assignStoreKey } from "@spider/db-core/roam/ledger-seed";
 import { enableMemoryCapture, seedSession } from "@spider/db-core/roam/seed";
 import { readUpgrade } from "@spider/db-core/roam/upgrade-state";
 import { HUB, BOX } from "../../../db-core/src/__tests__/fixtures/upgrade-plan";
+import { createReplica } from "../../../db-core/src/__tests__/roam-v14-replica";
+
+function registerUnrelatedV14(f: Awaited<ReturnType<typeof convertedFixture>>, machine: string) {
+  const global = f.runtimes.get(machine)!.options.globalDb;
+  const project = join(f.f.root, machine, "unrelated-old"), dir = join(project, ".spider");
+  mkdirSync(dir, { recursive: true });
+  const work = createReplica("worktree", machine), repo = createReplica("repo", machine);
+  work.db.prepare("UPDATE roam_meta SET store_key=?").run("worktree:unrelated-old:workspace");
+  repo.db.prepare("UPDATE roam_meta SET store_key=?").run("repo:unrelated-old");
+  work.db.close(); repo.db.close();
+  const file = join(dir, "project.db");
+  renameSync(join(work.root, "store.db"), file);
+  renameSync(join(repo.root, "store.db"), join(dir, "repo.db"));
+  global.prepare("INSERT INTO projects(project_key,real_path,git_common_dir,repo_key,db_path,created_at,last_seen_at) VALUES (?,?,NULL,NULL,?,1,1)")
+    .run(project, project, file);
+}
 
 describe("fresh store safety", () => {
   it("D: moves an unlinked fresh folder out, back, and to a later box with its eligible memory", async () => {
     const f = await convertedFixture(), fresh = f.freshFolder();
+    registerUnrelatedV14(f, HUB); registerUnrelatedV14(f, BOX);
     const workKey = "worktree:new-folder:workspace" as const, repoKey = "repo:new-folder" as const;
     const work = openDb(fresh.projectFile, { fileMustExist: true });
     const repo = openDb(join(fresh.project, ".spider", "repo.db"), { fileMustExist: true });

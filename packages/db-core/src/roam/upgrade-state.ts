@@ -965,7 +965,7 @@ export function assertStoreMayCreate(globalDb: Db, key: StoreKey, options?: { /*
     if (!db) throw new Error("Cannot inspect registered store");
     try {
       const meta = db.prepare("SELECT store_key FROM roam_meta WHERE id=1").get() as { store_key: string | null } | undefined;
-      if (!meta || meta.store_key === key || Number(db.pragma("user_version")) !== SCHEMA_VERSION) throw new Error("Registered store is present or unfinished");
+      if (!meta || meta.store_key === key || Number(db.pragma("user_version")) > SCHEMA_VERSION) throw new Error("Registered store is present or unfinished");
     } finally { db.close(); }
   }
 }

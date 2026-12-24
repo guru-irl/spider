@@ -202,7 +202,7 @@ export function createSync(ports: SyncPorts): SyncAdapter {
   let hubWork: Promise<void> | undefined;
   let cancelHubCycle: (() => void) | undefined;
   const requested = new Set<string>();
-  const backgroundSlots = { active: 0, capacity: Math.min(2, config.limits.peerConcurrency) };
+  const backgroundSlots = { active: 0, capacity: config.limits.peerConcurrency };
   // The trace follows the actual shared peer job, not the caller that joined it.
   const activeTiming = new AsyncLocalStorage<PeerSyncTiming>();
   function timePhase<T>(phase: "transport" | "apply", work: () => Promise<T>): Promise<T> {
@@ -391,15 +391,18 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       releaseJournalArtifact(journal, pending.id);
     } finally { try { release?.(); } finally { releaseArtifact?.(); } }
   }
+  async function releaseExport(peer: Peer, pending: PendingBatch, sha256: string, remaining?: Remaining, move?: MoveTransportScope): Promise<void> {
+    const id = `release-${pending.id}`;
+    try { await remote(peer, "release-export", { exportId: pending.id, sha256 }, id, remaining, move); }
+    catch (error) {
+      // The local store decides what committed. A peer that no longer knows this export has nothing left to release.
+      if (!(error instanceof SyncFailure) || error.code !== 1 || error.causeCode !== "unexpected-release-export") throw error;
+      record(id, "done", { value: { released: null } });
+    }
+  }
   async function supersededPull(peer: Peer, pending: PendingBatch, value: JsonObject | null, movePriority: boolean, remaining?: Remaining, move?: MoveTransportScope): Promise<void> {
     const descriptor = value?.artifact;
-    if (object(descriptor) && typeof descriptor.sha256 === "string") {
-      try { await remote(peer, "release-export", { exportId: pending.id, sha256: descriptor.sha256 }, `release-${pending.id}`, remaining, move); }
-      catch (error) {
-        // A rolled back or repaired peer may no longer have this export.
-        if (!pending.abandonBulk || !(error instanceof SyncFailure) || error.code === 3) throw error;
-      }
-    }
+    if (object(descriptor) && typeof descriptor.sha256 === "string") await releaseExport(peer, pending, descriptor.sha256, remaining, move);
     discardPending(peer, pending, movePriority); complete(peer, "pull", pending);
   }
   async function pull(peer: Peer, key: StoreKey, results: Outcome<ApplyReceipt>[], moveExchange?: MoveExchange, holder?: Pin) {
@@ -438,12 +441,10 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       const pending = attempt(peer, "pull", key, cursor, holder ? info.through as number : exchange?.cut.through,
         { ...(acceptRelayRefs && { relayRefs: "requested" }), ...(memoryReplayBefore !== undefined && { memoryReplayBefore }), ...(offer !== undefined && { bulkBytes: offer }) });
       if (!pending) break;
-      if (pending.abandonBulk) {
-        await supersededPull(peer, pending, pending.exported, movePriority, remaining, move);
-        offer = undefined;
-        continue;
+      if (pending.abandonBulk && !pending.exported) {
+        await supersededPull(peer, pending, null, movePriority, remaining, move); offer = undefined; continue;
       }
-      if (lostBulkOffer(pending, availableBulk) && (cursor === pending.after || !pending.exported)) {
+      if (!pending.abandonBulk && lostBulkOffer(pending, availableBulk) && (cursor === pending.after || !pending.exported)) {
         abandonBulk(peer, "pull", pending); continue;
       }
       let value: JsonObject;
@@ -460,22 +461,27 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       assertBatchHeader(header);
       if (header.storeKey !== key || header.senderMachine !== peer.machineId || header.senderStream !== info.stream || header.after !== pending.after || header.batchId !== pending.id) throw new SyncFailure(1, "Conflicting export header");
       checkpoint(peer, "pull", pending, current => { current.exported ??= value; });
+      const candidate = { header, file: "", sha256: object(value.artifact) ? value.artifact.sha256 as string : "", byteLength: object(value.artifact) ? value.artifact.byteLength as number : 0 };
+      const currentReceipt = () => (stores as Partial<StoreAdapter>).receipt?.(key, candidate) ?? null;
+      const committed = currentReceipt();
+      if (committed && !receiptMatches({ ...committed }, header, candidate.sha256)) throw new SyncFailure(1, "Conflicting local receipt");
+      if (!committed && (stores.cursor(key, peer.machineId, header.senderStream) !== pending.after || pending.abandonBulk ||
+          journal.read(`accept-${pending.id}`).some(row => row.action === "done"))) {
+        // A restored store may be older than the journal and the released export.
+        await supersededPull(peer, pending, value, movePriority, remaining, move);
+        if (pending.abandonBulk) offer = undefined;
+        continue;
+      }
       let bulk: BulkEncoding | undefined;
       if ("bulk" in value) {
         try { bulk = parseBulkEncoding(value.bulk, pending.bulkBytes ?? 0); }
         catch (error) {
-          if (pending.bulkBytes === undefined) throw error;
+          if (committed || pending.bulkBytes === undefined) throw error;
           abandonBulk(peer, "pull", pending); continue;
         }
       }
-      if (pending.relayRefs === "missing-proof") {
+      if (pending.relayRefs === "missing-proof" && !committed) {
         acceptRelayRefs = false;
-        await supersededPull(peer, pending, value, movePriority, remaining, move);
-        continue;
-      }
-      const candidate = { header, file: "", sha256: object(value.artifact) ? value.artifact.sha256 as string : "", byteLength: object(value.artifact) ? value.artifact.byteLength as number : 0 };
-      const currentReceipt = () => (stores as Partial<StoreAdapter>).receipt?.(key, candidate) ?? null;
-      if (stores.cursor(key, peer.machineId, header.senderStream) !== pending.after && !currentReceipt()) {
         await supersededPull(peer, pending, value, movePriority, remaining, move); continue;
       }
       if (header.count === 0) {
@@ -485,8 +491,8 @@ export function createSync(ports: SyncPorts): SyncAdapter {
           throw new SyncFailure(3, "Move source has not reached the saved cut");
         break;
       }
-      let artifact: Awaited<ReturnType<typeof manifest>>;
-      try { artifact = await manifest(peer, value, pending, bulk, remaining, move); }
+      let artifact: Awaited<ReturnType<typeof manifest>> | typeof candidate;
+      try { artifact = committed ? candidate : await manifest(peer, value, pending, bulk, remaining, move); }
       catch (error) {
         if (!(error instanceof InvalidBulkPayload) && !(bulk && bulkRejected(error))) throw error;
         abandonBulk(peer, "pull", pending); continue;
@@ -495,13 +501,14 @@ export function createSync(ports: SyncPorts): SyncAdapter {
       const operation: Operation = { id: receiptId, machineId: config.machineId, expectedEpoch: null, kind: "sync-accept",
         args: { header: { ...header }, sha256: artifact.sha256, ...(bulk && { bulk: { ...bulk } }) } };
       const saved = journal.begin(operation);
-      let receipt: ApplyReceipt;
-      if (saved.kind === "done" && object(saved.result?.value) && receiptMatches(saved.result.value, header, artifact.sha256)) receipt = saved.result.value as unknown as ApplyReceipt;
-      else {
+      let receipt = committed;
+      if (!receipt) {
+        const exportManifest = artifact;
+        if (!("chunks" in exportManifest)) throw new SyncFailure(1, "Export manifest is unavailable");
         let file = journal.read(receiptId).find(row => row.action === "staged")?.result.file;
         if (typeof file !== "string") {
           const limits = remaining ? { ...config.limits, transferMs: Math.min(config.limits.transferMs, remaining()) } : config.limits;
-          const transfer = (budget: Limits) => pullArtifact(peer, artifact,
+          const transfer = (budget: Limits) => pullArtifact(peer, exportManifest,
             { transport, journal, limits: budget, root: syncRoot(), operationId: `pull-${pending.id}`, movePriority });
           const pulled = await timePhase("transport", () => movePriority ? retryMoveArtifact(transfer, limits, clock) : transfer(limits));
           if (bulk && pulled.reason === "Committed artifact is unavailable; reconcile its receipt" && !currentReceipt()) {
@@ -527,19 +534,21 @@ export function createSync(ports: SyncPorts): SyncAdapter {
             checkpoint(peer, "pull", pending, current => { current.relayRefs = "missing-proof"; });
             continue;
           }
-          if (!(error instanceof CursorMismatchError) || stores.cursor(key, peer.machineId, header.senderStream) === pending.after || currentReceipt()) throw error;
-          await supersededPull(peer, pending, value, movePriority, remaining, move); continue;
+          if (error instanceof CursorMismatchError && stores.cursor(key, peer.machineId, header.senderStream) !== pending.after && !currentReceipt()) {
+            await supersededPull(peer, pending, value, movePriority, remaining, move); continue;
+          }
+          throw error;
         }
         if (!receiptMatches({ ...receipt }, header, artifact.sha256)) throw new SyncFailure(1, "Invalid committed local receipt");
-        record(receiptId, "done", { value: { ...receipt } });
       }
+      if (saved.kind !== "done") record(receiptId, "done", { value: { ...receipt } });
       if (exchange && stores.cursor(key, peer.machineId, info.stream) < header.through)
         throw new SyncFailure(3, "Move receiver cursor read-back is below the receipt");
       const timing = activeTiming.getStore();
       if (timing) timing.pulledChanges += header.count;
       results.push(outcome(0, "pulled", receiptId, receipt));
       // A receipt on this hub is the authorization to release the peer's export.
-      await remote(peer, "release-export", { exportId: pending.id, sha256: artifact.sha256 }, `release-${pending.id}`, remaining, move);
+      await releaseExport(peer, pending, artifact.sha256, remaining, move);
       releaseJournalArtifact(journal, pending.id);
       complete(peer, "pull", pending, bulk ? undefined : receipt);
       // A regular result means the snapshot fit below the bulk cutoff. Avoid
@@ -939,17 +948,20 @@ export function createSync(ports: SyncPorts): SyncAdapter {
         throw new SyncFailure(1, holderUnavailable);
       return peer;
     }
-    function transfer(holder: Pin, direction: "pull" | "push") {
+    async function transfer(holder: Pin, direction: "pull" | "push", pushed?: Set<Pin>) {
       let peer: Peer;
       try { peer = peerFor(holder); } catch (error) { throw new AttributedFailure(error, direction, holder.key); }
       const state = results.get(holder.machine)!;
       return queuePeer(timings.peer(peer.machineId), async () => {
+        peer = peerFor(holder);
         const key = holder.key;
         if (direction === "pull") {
           await pull(peer, key, state.results, undefined, holder);
           state.gathered.add(key);
         } else {
+          const before = state.results.length;
           await push(peer, key, state.results, (k, stream, through) => state.cursors.set(k, { stream, through }), undefined, holder);
+          if (pushed && state.results.slice(before).some(result => result.reason === "pushed")) pushed.add(holder);
           if (key === "global") state.globalPushed = true;
         }
       }, holder.machine).catch(error => { throw new AttributedFailure(error, direction, holder.key); });
@@ -957,50 +969,62 @@ export function createSync(ports: SyncPorts): SyncAdapter {
     const globals = plan.holders.filter(p => p.key === "global" && p.machine !== plan.hub);
     for (const holder of globals) results.set(holder.machine, { results: [], gathered: new Set(), cursors: new Map(), globalPushed: false });
     for (const direction of ["pull", "push"] as const) {
-      for (const holder of globals) {
-        if (direction === "push" && !ready.has(holder.machine)) continue;
-        try { await transfer(holder, direction); ready.add(holder.machine); }
-        catch (error) { ready.delete(holder.machine); results.get(holder.machine)!.results.push(failure(error, holder.machine)); }
-      }
+      const holders = globals.filter(holder => direction === "pull" || ready.has(holder.machine));
+      const settled = await Promise.allSettled(holders.map(holder => transfer(holder, direction)));
+      settled.forEach((result, i) => {
+        const holder = holders[i];
+        if (result.status === "fulfilled") ready.add(holder.machine);
+        else { ready.delete(holder.machine); results.get(holder.machine)!.results.push(failure(result.reason, holder.machine)); }
+      });
     }
-    for (const key of new Set(plan.holders.map(p => p.key))) {
+    const keys = [...new Set(plan.holders.map(p => p.key))];
+    async function proveKey(key: StoreKey): Promise<void> {
       const holders = plan.holders.filter(p => p.key === key && p.machine !== plan.hub);
       // Global transfers already ran in pull-all, push-all order above.
-      // A failed transfer has its own outcome and cannot earn an ack.
-      if (key === "global" && holders.some(p => !ready.has(p.machine))) continue;
-      try {
-        // A sole native hub has no roaming cut to acknowledge. Reopen its
-        // admission after inventory; remote holders still require proof.
-        if (key === "global" && !holders.length && readUpgrade(globalDb).kind === "native" &&
-            isDeepStrictEqual(upgradePlan(globalDb), plan)) continue;
-        for (const holder of holders) peerFor(holder);
-        await proveStore({ globalDb, open: k => (stores as StoreAdapter).openStore(k).db,
-          async transfer(holder, direction) {
-            if (key !== "global") return transfer(holder, direction);
-            const state = results.get(holder.machine);
-            if (!state?.gathered.has(key) || !state.globalPushed) throw new SyncFailure(1, holderUnavailable);
-          },
-          exchange(step) {
-            const send = () => exchangeSeed(peerFor(step.receiver), key, step);
-            const timing = timings.peer(step.receiver.machine);
-            return key === "global" ? queuePeer(timing, send, step.receiver.machine) : activeTiming.run(timing, send);
-          } }, plan, key);
-      } catch (error) {
-        if (key === "global" && error instanceof GlobalProofFailures) {
-          for (const [machine, cause] of error.failures)
-            results.get(machine)!.results.push(failure(cause, machine, "gather", key));
-          continue;
-        }
-        for (const holder of holders) {
-          const peer = results.get(holder.machine);
-          if (peer) {
-            const result = failure(error, holder.machine, "gather", key);
-            peer.results.push(result); peerStoreFailures.add(result);
-          }
-        }
-        const result = failure(error, "", "gather", key);
-        failures.push({ ...result, reason: `${result.reason} (${syncStoreLabel(key)})` });
+      if (key === "global" && holders.some(p => !ready.has(p.machine))) return;
+      // A sole native hub has no roaming cut to acknowledge.
+      if (key === "global" && !holders.length && readUpgrade(globalDb).kind === "native" &&
+          isDeepStrictEqual(upgradePlan(globalDb), plan)) return;
+      for (const holder of holders) peerFor(holder);
+      const pushed = new Set<Pin>();
+      await proveStore({ globalDb, open: k => (stores as StoreAdapter).openStore(k).db,
+        async transfer(holder, direction) {
+          if (key !== "global") return transfer(holder, direction, pushed);
+          const state = results.get(holder.machine);
+          if (!state?.gathered.has(key) || !state.globalPushed) throw new SyncFailure(1, holderUnavailable);
+        },
+        exchange(step) {
+          const send = () => exchangeSeed(peerFor(step.receiver), key, step);
+          return queuePeer(timings.peer(step.receiver.machine), send, step.receiver.machine);
+        } }, plan, key);
+      for (const holder of pushed) {
+        try { await transfer(holder, "pull"); }
+        catch (error) { results.get(holder.machine)!.results.push(failure(error, holder.machine)); }
       }
+    }
+    const settled = new Map<StoreKey, PromiseSettledResult<void>>();
+    if (keys.includes("global")) settled.set("global", (await Promise.allSettled([proveKey("global")]))[0]);
+    const others = keys.filter(key => key !== "global");
+    const completed = await Promise.allSettled(others.map(proveKey));
+    others.forEach((key, i) => settled.set(key, completed[i]));
+    for (const key of keys) {
+      const result = settled.get(key)!;
+      if (result.status === "fulfilled") continue;
+      const error = result.reason;
+      if (key === "global" && error instanceof GlobalProofFailures) {
+        for (const [machine, cause] of error.failures)
+          results.get(machine)!.results.push(failure(cause, machine, "gather", key));
+        continue;
+      }
+      for (const holder of plan.holders.filter(p => p.key === key && p.machine !== plan.hub)) {
+        const peer = results.get(holder.machine);
+        if (peer) {
+          const failureResult = failure(error, holder.machine, "gather", key);
+          peer.results.push(failureResult); peerStoreFailures.add(failureResult);
+        }
+      }
+      const failureResult = failure(error, "", "gather", key);
+      failures.push({ ...failureResult, reason: `${failureResult.reason} (${syncStoreLabel(key)})` });
     }
     return { peers: results, failures, peerStoreFailures };
   }

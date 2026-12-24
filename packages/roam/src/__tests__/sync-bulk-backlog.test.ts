@@ -11,7 +11,7 @@ import type { JsonObject } from "@spider/db-core/roam/types";
 import { handleAgentOperation } from "../agent";
 import { pullArtifact, stageArtifact, transferArtifact } from "../artifacts";
 import { parseConfig } from "../config";
-import { loadPeerState } from "../peer-state";
+import { loadPeerState, savePeerState } from "../peer-state";
 import type { ArtifactJournal } from "../journal";
 import { createV0ArtifactTransport, createV0SyncTransport, handleRelocateAgent, type RelocateAgentRequest } from "../relocate/remote";
 import type { CallOptions } from "../contracts";
@@ -231,6 +231,278 @@ it("uses the committed receipt instead of resending bulk to a downgraded peer", 
   await restart().syncGlobal(f.peers[0]);
   expect(outbound).toEqual(["bulk-batch"]);
   expect(remote.global.db.prepare("SELECT through_seq FROM roam_receipts").pluck().all()).toEqual([3]);
+});
+
+it.each(["batch", "bulk-batch"] as const)("recovers a lost %s pull release reply without requesting its deleted manifest", async kind => {
+  const { f, remote, sync, restart, hooks, inbound } = fixture();
+  const rows = kind === "batch" ? ["a"] : ["a", "b", "c"];
+  for (const id of rows) remote.global.db.prepare(insert).run(id, id.repeat(1000));
+  let lost = false;
+  hooks.after = (request, value) => {
+    if (!lost && request.kind === "data" && request.operation.kind === "release-export" && value) {
+      lost = true; throw new Error("Release reply lost after deletion");
+    }
+  };
+  expect(await sync.sync(BOX)).toEqual(expect.arrayContaining([expect.objectContaining({ code: 3 })]));
+  expect(lost).toBe(true);
+  expect(inbound).toEqual([kind]);
+  expect(f.global.db.prepare(ids).pluck().all()).toEqual(rows);
+  const pending = loadPeerState(f.global.db, BOX, f.config.limits.targetBatchBytes).pending["pull:global"];
+  expect(pending?.exported).toBeTruthy();
+  const descriptor = pending.exported!.artifact as JsonObject;
+  const failedPage = await handleAgentOperation({ id: `${pending.id}-page-0`, machineId: BOX, expectedEpoch: null, kind: "split",
+    args: { artifactId: pending.id, manifestDigest: descriptor.manifestDigest, head: descriptor.head, pageBytes: descriptor.pageBytes, index: 0 } }, remote.ports);
+  expect(failedPage.code).toBe(1); // A previous version can already have reached this state.
+  hooks.after = undefined;
+  hooks.before = request => {
+    if (request.kind === "data" && request.operation.kind === "release-export" && request.operation.args.exportId === pending.id)
+      throw new Error("Release retry unavailable");
+  };
+  expect(await restart().sync(BOX)).toEqual(expect.arrayContaining([expect.objectContaining({ code: 3 })]));
+  expect(loadPeerState(f.global.db, BOX, f.config.limits.targetBatchBytes).pending["pull:global"]?.id).toBe(pending.id);
+  let obsoletePages = 0;
+  hooks.before = request => {
+    if (request.kind === "data" && request.operation.kind === "split" && request.operation.args.artifactId === pending.id) obsoletePages++;
+  };
+  const result = await restart().sync(BOX);
+  expect(result.filter(row => row.code)).toEqual([]);
+  expect(result.some(row => row.reason === "pulled")).toBe(true);
+  expect(obsoletePages).toBe(0);
+  expect(loadPeerState(f.global.db, BOX, f.config.limits.targetBatchBytes).pending["pull:global"]).toBeUndefined();
+  expect(f.global.db.prepare("SELECT count(*) FROM roam_receipts WHERE peer_machine=?").pluck().get(BOX)).toBe(1);
+  expect(await restart().sync(BOX)).toEqual([]);
+});
+
+it.each(["batch", "bulk-batch"] as const)("completes a committed %s pull after the peer pruned its release history", async kind => {
+  const { f, remote, sync, restart, hooks } = fixture();
+  const rows = kind === "batch" ? ["a"] : ["a", "b", "c"];
+  for (const id of rows) remote.global.db.prepare(insert).run(id, id.repeat(1000));
+  hooks.after = (request, value) => {
+    if (request.kind === "data" && request.operation.kind === "release-export" && value)
+      throw new Error("Release reply lost after deletion");
+  };
+  expect(await sync.sync(BOX)).toEqual(expect.arrayContaining([expect.objectContaining({ code: 3 })]));
+  const pending = loadPeerState(f.global.db, BOX, f.config.limits.targetBatchBytes).pending["pull:global"];
+  (remote.ports.journal as ArtifactJournal).prune(Date.now() + 10_000, 1);
+  expect(remote.ports.journal.read(pending.id)).toEqual([]);
+  hooks.after = undefined;
+  expect((await restart().sync(BOX)).filter(row => row.code)).toEqual([]);
+  expect(f.global.db.prepare(ids).pluck().all()).toEqual(rows);
+  expect((f.journal as ArtifactJournal).lookupOperation(`release-${pending.id}`)?.state).toBe("done");
+  expect(loadPeerState(f.global.db, BOX, f.config.limits.targetBatchBytes).pending["pull:global"]).toBeUndefined();
+  expect(await restart().sync(BOX)).toEqual([]);
+});
+
+it("recovers a committed bulk pull already marked for abandonment", async () => {
+  const { f, remote, sync, restart, hooks } = fixture();
+  for (const id of ["a", "b", "c"]) remote.global.db.prepare(insert).run(id, id.repeat(1000));
+  hooks.after = (request, value) => {
+    if (request.kind === "data" && request.operation.kind === "release-export" && value)
+      throw new Error("Release reply lost after deletion");
+  };
+  expect(await sync.sync(BOX)).toEqual(expect.arrayContaining([expect.objectContaining({ code: 3 })]));
+  const state = loadPeerState(f.global.db, BOX, f.config.limits.targetBatchBytes);
+  expect(state.pending["pull:global"]?.exported?.bulk).toBeTruthy();
+  state.pending["pull:global"].abandonBulk = true;
+  savePeerState(f.global.db, BOX, state);
+  hooks.after = undefined;
+  const recovered = await restart().sync(BOX);
+  expect(recovered.filter(row => row.code)).toEqual([]);
+  expect(recovered.some(row => row.reason === "pulled")).toBe(true);
+  expect(loadPeerState(f.global.db, BOX, f.config.limits.targetBatchBytes).pending["pull:global"]).toBeUndefined();
+});
+
+it.each([
+  ["batch", "present"], ["batch", "released"], ["batch", "pruned"],
+  ["bulk-batch", "present"], ["bulk-batch", "released"], ["bulk-batch", "pruned"],
+] as const)("recovers a restored store after a %s pull, export %s", async (kind, exportState) => {
+  const { f, remote, sync, hooks, wire, inbound } = fixture();
+  const backup = join(f.global.root, "before-pull.db");
+  await f.global.db.raw.backup(backup);
+  const rows = kind === "batch" ? ["a"] : ["a", "b", "c"];
+  for (const id of rows) remote.global.db.prepare(insert).run(id, id.repeat(1000));
+  if (exportState !== "present") hooks.after = (request, value) => {
+    if (request.kind === "data" && request.operation.kind === "release-export" && value)
+      throw new Error("Release reply lost after deletion");
+  };
+  else hooks.before = request => {
+    if (request.kind === "data" && request.operation.kind === "release-export")
+      throw new Error("Release request lost before deletion");
+  };
+  expect(await sync.sync(BOX)).toEqual(expect.arrayContaining([expect.objectContaining({ code: 3 })]));
+  const pending = loadPeerState(f.global.db, BOX, f.config.limits.targetBatchBytes).pending["pull:global"];
+  expect(inbound).toEqual([kind]);
+  expect(f.journal.read(`accept-${pending.id}`).some(row => row.action === "done")).toBe(true);
+  const outgoing = openOutgoingStaging(remote.ports.root, remote.ports.config.limits, false);
+  try { expect(outgoing.inspect(pending.id).current !== null).toBe(exportState === "present"); } finally { outgoing.close(); }
+  if (exportState === "pruned") {
+    (remote.ports.journal as ArtifactJournal).prune(Date.now() + 10_000, 1);
+    expect(remote.ports.journal.read(pending.id)).toEqual([]);
+    expect(remote.ports.journal.read(`release-${pending.id}`)).toEqual([]);
+    remote.global.db.prepare(insert).run("z", "z".repeat(1000));
+  }
+
+  // Restore the backup in place; preserve the separately retained catalog entry and journal.
+  const savedState = loadPeerState(f.global.db, BOX, f.config.limits.targetBatchBytes);
+  const liveFile = f.global.db.raw.name;
+  f.global.db.close();
+  const snapshot = openDb(backup);
+  try { await snapshot.raw.backup(liveFile); } finally { snapshot.close(); }
+  const restored = f.global.db = openDb(liveFile);
+  onTestFinished(() => restored.close());
+  savePeerState(restored, BOX, savedState);
+  const stores = createStorePort(f.config, restored, { stagingRoot: f.root });
+  onTestFinished(() => stores.close());
+  expect(restored.prepare(ids).all()).toEqual([]);
+  expect(stores.cursor("global", BOX, (pending.exported!.header as JsonObject).senderStream as string)).toBe(0);
+  expect(restored.prepare("SELECT count(*) FROM roam_receipts WHERE peer_machine=?").pluck().get(BOX)).toBe(0);
+  hooks.before = hooks.after = undefined;
+  const resumed = createSync({ ...f, globalDb: restored, stagingRoot: f.root, transport: wire, stores });
+  if (kind === "batch" && exportState === "present") {
+    const read = remote.ports.journal.read.bind(remote.ports.journal);
+    const failure = vi.spyOn(remote.ports.journal, "read").mockImplementation(id => {
+      if (id === pending.id) throw Object.assign(new Error("Unrelated journal read failure"), { code: "SQLITE_IOERR" });
+      return read(id);
+    });
+    try {
+      expect(await resumed.sync(BOX)).toEqual(expect.arrayContaining([expect.objectContaining({ code: 1 })]));
+      expect(loadPeerState(restored, BOX, f.config.limits.targetBatchBytes).pending["pull:global"]?.id).toBe(pending.id);
+      expect(restored.prepare(ids).all()).toEqual([]);
+    } finally { failure.mockRestore(); }
+  }
+  if (kind === "bulk-batch" && exportState === "present") {
+    const state = loadPeerState(restored, BOX, f.config.limits.targetBatchBytes);
+    state.pending["pull:global"].abandonBulk = true; savePeerState(restored, BOX, state);
+    hooks.before = request => {
+      if (request.kind === "data" && request.operation.kind === "release-export") request.operation.args.sha256 = "invalid";
+    };
+    expect(await resumed.sync(BOX)).toEqual(expect.arrayContaining([expect.objectContaining({ code: 2 })]));
+    expect(loadPeerState(restored, BOX, f.config.limits.targetBatchBytes).pending["pull:global"]?.id).toBe(pending.id);
+    expect(restored.prepare(ids).all()).toEqual([]);
+    hooks.before = undefined;
+  }
+  if (exportState === "pruned") {
+    hooks.after = (request, value) => {
+      if (request.kind === "data" && request.operation.kind === "release-export" && value)
+        throw new Error("Second release reply lost after deletion");
+    };
+    expect(await resumed.sync(BOX)).toEqual(expect.arrayContaining([expect.objectContaining({ code: 3 })]));
+    // The forgotten export is dropped at once; its replacement recovers like any lost release.
+    expect(loadPeerState(restored, BOX, f.config.limits.targetBatchBytes).pending["pull:global"]?.id).not.toBe(pending.id);
+    hooks.after = undefined;
+  }
+  const result = await resumed.sync(BOX);
+  const expected = exportState === "pruned" ? [...rows, "z"] : rows;
+  expect(result.filter(row => row.code)).toEqual([]);
+  expect(result.some(row => row.reason === "pulled")).toBe(true);
+  expect(restored.prepare(ids).pluck().all()).toEqual(expected);
+  expect(restored.prepare("SELECT count(*) FROM roam_changes WHERE entity='global_memory'").pluck().get()).toBe(expected.length);
+  expect(stores.cursor("global", BOX, (pending.exported!.header as JsonObject).senderStream as string)).toBe(expected.length);
+  expect(loadPeerState(f.global.db, BOX, f.config.limits.targetBatchBytes).pending["pull:global"]).toBeUndefined();
+  expect(await resumed.sync(BOX)).toEqual([]);
+});
+
+it("re-exports from an advanced cursor when a different batch committed", async () => {
+  const { f, remote, sync, restart, hooks } = fixture();
+  remote.global.db.prepare(insert).run("a", "a".repeat(1000));
+  hooks.read = async () => { throw new Error("First pull interrupted"); };
+  expect(await sync.sync(BOX)).toEqual(expect.arrayContaining([expect.objectContaining({ code: 3 })]));
+  const state = loadPeerState(f.global.db, BOX, f.config.limits.targetBatchBytes);
+  const old = state.pending["pull:global"];
+  delete state.pending["pull:global"]; savePeerState(f.global.db, BOX, state);
+  hooks.read = undefined;
+  expect((await restart().sync(BOX)).filter(row => row.code)).toEqual([]);
+  expect(f.global.db.prepare(ids).pluck().all()).toEqual(["a"]);
+  expect(f.global.db.prepare("SELECT count(*) FROM roam_receipts WHERE batch_id=?").pluck().get(old.id)).toBe(0);
+  remote.global.db.prepare(insert).run("b", "b".repeat(1000));
+  const advanced = loadPeerState(f.global.db, BOX, f.config.limits.targetBatchBytes);
+  advanced.pending["pull:global"] = old; savePeerState(f.global.db, BOX, advanced);
+  expect((await restart().sync(BOX)).filter(row => row.code)).toEqual([]);
+  expect(f.global.db.prepare(ids).pluck().all()).toEqual(["a", "b"]);
+  expect(f.global.db.prepare("SELECT count(*) FROM roam_changes WHERE entity='global_memory'").pluck().get()).toBe(2);
+  expect(loadPeerState(f.global.db, BOX, f.config.limits.targetBatchBytes).pending["pull:global"]).toBeUndefined();
+  expect(await restart().sync(BOX)).toEqual([]);
+});
+
+it("does not treat an unrelated invalid manifest as a released export", async () => {
+  const { f, remote, sync, restart, hooks } = fixture();
+  remote.global.db.prepare(insert).run("a", "a".repeat(1000));
+  hooks.read = async () => { throw new Error("First pull interrupted"); };
+  expect(await sync.sync(BOX)).toEqual(expect.arrayContaining([expect.objectContaining({ code: 3 })]));
+  const pending = loadPeerState(f.global.db, BOX, f.config.limits.targetBatchBytes).pending["pull:global"];
+  hooks.read = undefined;
+  hooks.before = request => {
+    if (request.kind === "data" && request.operation.kind === "split") request.operation.args.head = "f".repeat(64);
+  };
+  const failed = await restart().sync(BOX);
+  expect(failed).toEqual(expect.arrayContaining([expect.objectContaining({ code: 1 })]));
+  expect(loadPeerState(f.global.db, BOX, f.config.limits.targetBatchBytes).pending["pull:global"]?.id).toBe(pending.id);
+  expect(f.global.db.prepare(ids).all()).toEqual([]);
+});
+
+it("uses the store receipt even when the accepted journal result differs", async () => {
+  const { f, remote, sync, restart, hooks } = fixture();
+  remote.global.db.prepare(insert).run("a", "a".repeat(1000));
+  hooks.after = (request, value) => {
+    if (request.kind === "data" && request.operation.kind === "release-export" && value)
+      throw new Error("Release reply lost after deletion");
+  };
+  expect(await sync.sync(BOX)).toEqual(expect.arrayContaining([expect.objectContaining({ code: 3 })]));
+  const pending = loadPeerState(f.global.db, BOX, f.config.limits.targetBatchBytes).pending["pull:global"];
+  const journal = openDb(join(f.global.root, "roam", "journal.db"));
+  try {
+    journal.prepare("UPDATE roam_operations SET result_json=json_set(result_json,'$.value.sha256',?) WHERE operation_id=?")
+      .run("f".repeat(64), `accept-${pending.id}`);
+  } finally { journal.close(); }
+  hooks.after = undefined;
+  expect((await restart().sync(BOX)).filter(row => row.code)).toEqual([]);
+  expect(loadPeerState(f.global.db, BOX, f.config.limits.targetBatchBytes).pending["pull:global"]).toBeUndefined();
+  expect(f.global.db.prepare(ids).pluck().all()).toEqual(["a"]);
+});
+
+it.each([
+  ["peer_stream", "00000000-0000-4000-8000-000000000099"],
+  ["after_seq", 1], ["through_seq", 999], ["sha256", "f".repeat(64)],
+] as const)("does not complete a lost-release pull with a mismatched receipt %s", async (column, badValue) => {
+  const { f, remote, sync, restart, hooks } = fixture();
+  remote.global.db.prepare(insert).run("a", "a".repeat(1000));
+  hooks.after = (request, value) => {
+    if (request.kind === "data" && request.operation.kind === "release-export" && value)
+      throw new Error("Release reply lost after deletion");
+  };
+  expect(await sync.sync(BOX)).toEqual(expect.arrayContaining([expect.objectContaining({ code: 3 })]));
+  const pending = loadPeerState(f.global.db, BOX, f.config.limits.targetBatchBytes).pending["pull:global"];
+  expect(pending).toBeTruthy();
+  f.global.db.prepare(`UPDATE roam_receipts SET ${column}=? WHERE peer_machine=? AND batch_id=?`).run(badValue, BOX, pending.id);
+  let releases = 0;
+  hooks.after = undefined;
+  hooks.before = request => {
+    if (request.kind === "data" && request.operation.kind === "release-export") releases++;
+  };
+  expect((await restart().sync(BOX)).some(row => row.code !== 0)).toBe(true);
+  expect(releases).toBe(0);
+  expect(loadPeerState(f.global.db, BOX, f.config.limits.targetBatchBytes).pending["pull:global"]?.id).toBe(pending.id);
+});
+
+it.each(["batch", "bulk-batch"] as const)("reconciles a lost %s import reply after receiver cleanup", async kind => {
+  const { f, remote, sync, restart, hooks, outbound } = fixture();
+  const rows = kind === "batch" ? ["a"] : ["a", "b", "c"];
+  for (const id of rows) f.global.db.prepare(insert).run(id, id.repeat(1000));
+  let lost = false;
+  hooks.after = (request, value) => {
+    if (!lost && request.kind === "data" && request.operation.kind === "import" && value) {
+      lost = true; throw new Error("Import reply lost after cleanup");
+    }
+  };
+  expect(await sync.sync(BOX)).toEqual(expect.arrayContaining([expect.objectContaining({ code: 3 })]));
+  expect(lost).toBe(true);
+  expect(outbound).toEqual([kind]);
+  expect(remote.global.db.prepare(ids).pluck().all()).toEqual(rows);
+  hooks.after = undefined;
+  expect((await restart().sync(BOX)).filter(row => row.code)).toEqual([]);
+  expect(remote.global.db.prepare("SELECT count(*) FROM roam_receipts WHERE peer_machine=?").pluck().get(HUB)).toBe(1);
+  expect(loadPeerState(f.global.db, BOX, f.config.limits.targetBatchBytes).pending["push:global"]).toBeUndefined();
+  expect(await restart().sync(BOX)).toEqual([]);
 });
 
 it.each(["push", "pull"] as const)("rebuilds an abandoned bulk %s whose source staging is gone", async direction => {

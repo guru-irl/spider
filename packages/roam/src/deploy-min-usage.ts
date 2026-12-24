@@ -16,13 +16,16 @@ function state(site: Site): State | undefined {
       !['backing-up', 'ready', 'running', 'changed', 'restoring', 'restored', 'safe'].includes(value.phase)) throw Error('invalid');
     return value;
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
-    throw Error('Cannot read usage recovery state');
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') warn(site, 'recovery state unreadable; backup retained');
   }
 }
 function save(site: Site, value: State): void {
   const file = stateFile(site), temp = `${file}.${process.pid}.tmp`;
   writeFileSync(temp, JSON.stringify(value), { mode: 0o600 }); renameSync(temp, file);
+}
+function record(site: Site, value: State): boolean {
+  try { save(site, value); return true; }
+  catch { warn(site, 'recovery state could not be recorded; backup retained'); return false; }
 }
 export function usageWarnings(site: Site): string[] {
   try { const rows: unknown = JSON.parse(readFileSync(join(site.dir, 'usage-warnings.json'), 'utf8')); return Array.isArray(rows) ? rows.filter((s): s is string => typeof s === 'string') : []; }
@@ -94,13 +97,12 @@ function holders(file: string): string | undefined {
 export function restoreUsage(site: Site): void {
   const current = state(site);
   if (!current || ['backing-up', 'ready', 'safe', 'restored'].includes(current.phase)) return;
-  if (current.phase === 'running') { warn(site, 'conversion interrupted; child exit is unconfirmed, backup retained'); throw Error('Usage conversion child exit is unconfirmed'); }
   const held = holders(current.file);
-  if (held) { save(site, { ...current, phase: 'safe' }); warn(site, `restore skipped: ${held}; backup retained`); return; }
-  save(site, { ...current, phase: 'restoring' });
+  if (held) { record(site, { ...current, phase: 'safe' }); warn(site, `restore skipped: ${held}; backup retained`); return; }
+  if (!record(site, { ...current, phase: 'restoring' })) return;
   for (const suffix of ['-wal', '-shm']) rmSync(current.file + suffix, { force: true });
   copy(backupFile(site), current.file, true);
-  save(site, { ...current, phase: 'restored' });
+  record(site, { ...current, phase: 'restored' });
 }
 
 const childScript = `import { pathToFileURL } from 'node:url'; const m = await import(pathToFileURL(process.argv[1]).href); const value = typeof m.upgradeUsage === 'function' ? m.upgradeUsage(process.argv[2]) : {status:'unavailable'}; process.stdout.write(JSON.stringify(value));`;
@@ -108,11 +110,9 @@ export function convertUsage(site: Site, limit = 300_000): void {
   const current = state(site);
   if (!current || site.trial) return;
   if (current.phase === 'backing-up') { if (!usageWarnings(site).length) warn(site, 'backup interrupted; conversion skipped'); return; }
-  if (current.phase === 'running') { warn(site, 'conversion interrupted; child exit is unconfirmed, backup retained'); throw Error('Usage conversion child exit is unconfirmed'); }
   if (current.phase === 'restoring') { restoreUsage(site); return; }
-  if (current.phase !== 'ready') return;
-  try { save(site, { ...current, phase: 'running' }); }
-  catch { warn(site, 'conversion skipped: cannot record its start'); return; }
+  if (current.phase !== 'ready' && current.phase !== 'running') return;
+  if (current.phase === 'ready' && !record(site, { ...current, phase: 'running' })) return;
   const child = spawnSync(process.execPath, ['--input-type=module', '-e', childScript, join(site.pkg, 'dist/extension.js'), current.file],
     { encoding: 'utf8', timeout: limit, killSignal: 'SIGKILL', maxBuffer: 64 * 1024 });
   let result: { status?: string; reason?: string } = {}, reason = '';
@@ -123,8 +123,7 @@ export function convertUsage(site: Site, limit = 300_000): void {
   if (result?.status === 'failed') reason = `conversion failed: ${typeof result.reason === 'string' ? result.reason : 'unknown'}`;
   const safe = result?.status === 'unavailable' || result?.status === 'missing' ||
     result?.status === 'failed' && ['locked', 'open-check-unavailable', 'open-check-failed'].includes(result.reason ?? '');
-  try { save(site, { ...current, phase: safe ? 'safe' : reason ? 'restoring' : 'changed' }); }
-  catch { warn(site, 'conversion result could not be recorded; backup retained'); throw Error('Usage conversion result could not be recorded'); }
+  const recorded = record(site, { ...current, phase: safe ? 'safe' : reason ? 'restoring' : 'changed' });
   if (reason) { warn(site, reason); if (!safe) restoreUsage(site); }
-  else console.log(`${site.alias}: usage ${result.status === 'unavailable' ? 'upgrade unavailable; skipped' : result.status}`);
+  else if (recorded) console.log(`${site.alias}: usage ${result.status === 'unavailable' ? 'upgrade unavailable; skipped' : result.status}`);
 }

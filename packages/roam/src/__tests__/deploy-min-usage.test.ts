@@ -4,12 +4,15 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync,
 import nodeFs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
+import { createServer, type Socket } from 'node:net';
+import { fileURLToPath } from 'node:url';
 import { openDb, openDbReadOnly } from '@spider/db-core';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { USAGE_MIGRATIONS } from '../../../host/src/usage/migrate';
 import { HUB, nativeInput } from '../../../db-core/src/__tests__/fixtures/upgrade-plan';
 import { usageProcessIdentity } from '../../../host/src/usage/server-runtime';
 import * as siteModule from '../deploy-min-site';
+import { backupStores, collectStores, convertStores } from '../deploy-min-data';
 import * as usageModule from '../deploy-min-usage';
 import * as ownerModule from '../deploy-min-owner';
 import type { Site } from '../deploy-min-site';
@@ -296,26 +299,169 @@ it('repeats all site usage warnings next to the Complete line', () => {
   expect(lines).toEqual(['site-a: usage locked', 'site-b: usage timeout', 'Complete run-1 Stopped children: {}']);
 });
 
-it('fences a repeated step when an interrupted converter may still be alive', () => {
+// This snapshots the three files without opening SQLite or checkpointing its WAL.
+function image(file: string) {
+  return ['', '-wal', '-shm'].map(suffix => existsSync(file + suffix) ? readFileSync(file + suffix) : null);
+}
+
+async function deployFixture() {
+  vi.stubEnv('GIT_CEILING_DIRECTORIES', process.env.SPIDER_GLOBAL_ROOT!);
+  onTestFinished(() => { vi.unstubAllEnvs(); });
+  const f = fixture(), input = nativeInput(false), source = input.sources[0];
+  for (const suffix of ['', '-wal', '-shm']) copyFileSync(f.file + suffix, join(source.globalRoot, 'usage.db') + suffix);
+  const global = openDb(join(source.globalRoot, 'spider.db'));
+  try { global.exec('UPDATE roam_meta SET capture_enabled=1'); } finally { global.close(); }
+  // Convert the separate Ledger fixture first so a replay tests only optional usage.
+  const stores = backupStores(source.globalRoot, input.control, false);
+  const partBefore = collectStores(source.globalRoot, input.control, HUB, stores, false);
+  const homes = convertStores([partBefore], HUB, 'fixture', null);
+  convertStores([partBefore], HUB, 'fixture', homes);
+  const dir = join(input.root, 'usage-run'); mkdirSync(dir);
+  const site: Site = { ...f.site, root: source.globalRoot, dir, machine: HUB };
+  await siteModule.runDeploySite(site, 'backup');
+  await siteModule.runDeploySite(site, 'collect');
+  const part = siteModule.decode(readFileSync(join(site.dir, 'part.gz')));
+  writeFileSync(join(site.dir, 'parts.gz'), siteModule.encode([part]));
+  return { ...f, site, file: join(site.root, 'usage.db'), backup: join(site.dir, 'backup/usage.db') };
+}
+
+// The first child pauses at a real upgrade boundary; retries run the real upgrade unpaused.
+async function interruptConversion(f: Awaited<ReturnType<typeof deployFixture>>, stage: 'before' | 'during' | 'after') {
+  let socket: Socket | undefined, converterPid = 0;
+  const server = createServer();
+  const ready = new Promise<number>(resolve => server.once('connection', connection => {
+    socket = connection;
+    let pending = '';
+    connection.on('data', data => {
+      pending += data.toString();
+      let end: number;
+      while ((end = pending.indexOf('\n')) !== -1) {
+        const line = pending.slice(0, end); pending = pending.slice(end + 1);
+        if (line.startsWith('pid:')) converterPid = Number(line.slice(4));
+        if (line === 'paused') resolve(converterPid);
+      }
+    });
+  }));
+  onTestFinished(() => { socket?.destroy(); server.close(); });
+  await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
+  const address = server.address();
+  if (!address || typeof address === 'string') throw Error('Missing fixture server address');
+  moduleFor(f.pkg, `
+    import { existsSync, writeFileSync } from 'node:fs';
+    import { createConnection } from 'node:net';
+    import { once } from 'node:events';
+    import { createServer } from 'vite';
+    const first = !existsSync(${JSON.stringify(join(f.site.dir, 'first-child'))});
+    if (first) writeFileSync(${JSON.stringify(join(f.site.dir, 'first-child'))}, 'started', { flag: 'wx' });
+    const socket = first ? createConnection(${address.port}, '127.0.0.1') : null;
+    if (socket) { await once(socket, 'connect'); socket.write('pid:' + process.pid + '\\n'); }
+    const vite = await createServer({ configFile: false, appType: 'custom', logLevel: 'silent',
+      server: { middlewareMode: true, hmr: false, watch: null }, ssr: { noExternal: ['@spider/db-core'] } });
+    const { upgradeUsage: realUpgrade } = await vite.ssrLoadModule('/packages/host/src/usage/migrate.ts');
+    function pause() { socket.write('paused\\n'); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0); }
+    export function upgradeUsage(file) {
+      if (first && ${JSON.stringify(stage)} === 'before') pause();
+      if (first && ${JSON.stringify(stage)} === 'during') {
+        const exec = Database.prototype.exec;
+        Database.prototype.exec = function(sql) {
+          const result = exec.call(this, sql);
+          if (this.name === file && this.inTransaction && sql.includes('CREATE TABLE poll_attempts')) pause();
+          return result;
+        };
+      }
+      const result = realUpgrade(file);
+      if (first && ${JSON.stringify(stage)} === 'after') pause();
+      void vite.close();
+      return result;
+    }
+  `);
+  const child = spawn(process.execPath, [fileURLToPath(new URL('./fixtures/usage-deploy-step-child.mjs', import.meta.url)), JSON.stringify(f.site)],
+    { stdio: ['ignore', 'ignore', 'pipe'] });
+  let stderr = '';
+  child.stderr!.on('data', chunk => { stderr += String(chunk); });
+  const exited = once(child, 'exit');
+  onTestFinished(async () => {
+    if (converterPid) try { process.kill(converterPid, 'SIGKILL'); } catch { /* Already exited. */ }
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    await exited;
+  });
+  converterPid = await Promise.race([ready, exited.then(([code, signal]) => { throw Error(`Step exited early: ${code ?? signal}\n${stderr}`); })]);
+  expect(converterPid).toBeGreaterThan(0);
+  const converterClosed = once(socket!, 'close');
+  expect(child.kill('SIGKILL')).toBe(true);
+  expect((await exited)[1]).toBe('SIGKILL');
+  async function stopConverter() {
+    process.kill(converterPid, 'SIGKILL');
+    await converterClosed;
+    converterPid = 0;
+  }
+  return { pid: converterPid, stopConverter };
+}
+
+it.each(['before', 'during', 'after'] as const)('finishes a repeated convert after the step dies %s child work', async stage => {
+  const f = await deployFixture(), interrupted = await interruptConversion(f, stage);
+  await interrupted.stopConverter();
+  await expect(siteModule.runDeploySite(f.site, 'convert', 'retry')).resolves.toBeUndefined();
+  expect(existsSync(join(f.site.dir, 'step-retry.done'))).toBe(true);
+  expect(contents(f.file)).toEqual({ version: 10, rows: [{ ts: 123, credits_used: 17, raw: 'wal-only' }] });
+  expect(contents(f.backup).version).toBe(7);
+});
+
+it.each(['before', 'during', 'after'] as const)('finishes rollback after the step dies %s child work', async stage => {
+  const f = await deployFixture(), interrupted = await interruptConversion(f, stage);
+  await interrupted.stopConverter();
+  await expect(siteModule.runDeploySite(f.site, 'restore', 'rollback')).resolves.toBeUndefined();
+  expect(existsSync(join(f.site.dir, 'step-rollback.done'))).toBe(true);
+  expect(contents(f.file)).toEqual({ version: 7, rows: [{ ts: 123, credits_used: 17, raw: 'wal-only' }] });
+  expect(contents(f.backup).version).toBe(7);
+});
+
+it.each(['convert', 'restore'] as const)('finishes %s while the interrupted child still holds the file', async step => {
+  const f = await deployFixture(), interrupted = await interruptConversion(f, 'during');
+  const before = image(f.file), backup = image(f.backup);
+  await expect(siteModule.runDeploySite(f.site, step, 'held')).resolves.toBeUndefined();
+  expect(existsSync(join(f.site.dir, 'step-held.done'))).toBe(true);
+  expect(image(f.file)).toEqual(before);
+  expect(image(f.backup)).toEqual(backup);
+  expect(warning(f.site.dir)).toMatch(step === 'restore' ? new RegExp(String(interrupted.pid)) : /locked/i);
+  await interrupted.stopConverter();
+});
+
+it.each([
+  ['convert', '{'], ['restore', '{'], ['convert', '{"file":"relative","phase":"running"}'],
+  ['restore', '{"file":"relative","phase":"running"}'],
+] as const)('finishes %s without touching files when the recovery record is unreadable (%s)', async (step, record) => {
+  const f = await deployFixture(); moduleFor(f.pkg, upgrade);
+  const stateFile = join(f.site.dir, 'usage-state.json');
+  writeFileSync(stateFile, record);
+  const before = image(f.file), backup = image(f.backup);
+  await expect(siteModule.runDeploySite(f.site, step, 'unreadable')).resolves.toBeUndefined();
+  expect(existsSync(join(f.site.dir, 'step-unreadable.done'))).toBe(true);
+  expect(image(f.file)).toEqual(before);
+  expect(image(f.backup)).toEqual(backup);
+  expect(readFileSync(stateFile, 'utf8')).toBe(record);
+  expect(warning(f.site.dir)).toMatch(/state/i);
+});
+
+it('retries a running conversion without rewriting its start record', () => {
   const f = fixture(); moduleFor(f.pkg, upgrade); operation('backupUsage', f.site);
   const stateFile = join(f.dir, 'usage-state.json');
-  expect(existsSync(stateFile)).toBe(true);
   const previous = JSON.parse(readFileSync(stateFile, 'utf8'));
   writeFileSync(stateFile, JSON.stringify({ ...previous, phase: 'running' }));
-  expect(() => operation('convertUsage', f.site)).toThrow(/child.*exit/i);
-  expect(() => operation('restoreUsage', f.site)).toThrow(/child.*exit/i);
-  expect(contents(f.file).version).toBe(7);
+  const original = nodeFs.writeFileSync;
+  const spy = vi.spyOn(nodeFs, 'writeFileSync').mockImplementation((path, data, options) => {
+    if (String(path).includes('usage-state.json') && String(data).includes('"phase":"running"'))
+      throw Object.assign(Error('full'), { code: 'ENOSPC' });
+    return original(path, data, options);
+  });
+  syncBuiltinESMExports();
+  onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
+  operation('convertUsage', f.site);
+  expect(contents(f.file).version).toBe(10);
+  expect(contents(f.backup).version).toBe(7);
 });
 
-it('keeps recovery stopped when the usage state record is unreadable', () => {
-  const f = fixture(); moduleFor(f.pkg, upgrade); operation('backupUsage', f.site);
-  writeFileSync(join(f.dir, 'usage-state.json'), '{');
-  expect(() => operation('convertUsage', f.site)).toThrow(/usage.*state/i);
-  expect(() => operation('restoreUsage', f.site)).toThrow(/usage.*state/i);
-  expect(contents(f.file).version).toBe(7);
-});
-
-it('keeps recovery stopped if the conversion result cannot be recorded', () => {
+it('continues and can restore if the conversion result cannot be recorded', () => {
   const f = fixture(); moduleFor(f.pkg, upgrade); operation('backupUsage', f.site);
   const original = nodeFs.writeFileSync;
   const spy = vi.spyOn(nodeFs, 'writeFileSync').mockImplementation((path, data, options) => {
@@ -325,8 +471,29 @@ it('keeps recovery stopped if the conversion result cannot be recorded', () => {
   });
   syncBuiltinESMExports();
   onTestFinished(() => { spy.mockRestore(); syncBuiltinESMExports(); });
-  expect(() => operation('convertUsage', f.site)).toThrow(/record/i);
-  expect(() => operation('restoreUsage', f.site)).toThrow(/child.*exit/i);
+  expect(() => operation('convertUsage', f.site)).not.toThrow();
+  expect(warning(f.dir)).toMatch(/record/i);
+  expect(() => operation('restoreUsage', f.site)).not.toThrow();
+  expect(contents(f.file).version).toBe(7);
+  expect(contents(f.backup).version).toBe(7);
+});
+
+it.each(['safe', 'restoring', 'restored'] as const)('warns and continues if rollback cannot record %s', phase => {
+  const f = fixture(); moduleFor(f.pkg, upgrade); operation('backupUsage', f.site); operation('convertUsage', f.site);
+  const reader = phase === 'safe' ? openDbReadOnly(f.file)! : undefined;
+  const before = image(f.file), backup = image(f.backup);
+  const original = nodeFs.writeFileSync;
+  const spy = vi.spyOn(nodeFs, 'writeFileSync').mockImplementation((path, data, options) => {
+    if (String(path).includes('usage-state.json') && String(data).includes(`"phase":"${phase}"`))
+      throw Object.assign(Error('full'), { code: 'ENOSPC' });
+    return original(path, data, options);
+  });
+  syncBuiltinESMExports();
+  onTestFinished(() => { reader?.close(); spy.mockRestore(); syncBuiltinESMExports(); });
+  expect(() => operation('restoreUsage', f.site)).not.toThrow();
+  expect(image(f.backup)).toEqual(backup);
+  if (phase !== 'restored') expect(image(f.file)).toEqual(before);
+  if (phase === 'restored') expect(contents(f.file).version).toBe(7);
   expect(warning(f.dir)).toMatch(/record/i);
 });
 
